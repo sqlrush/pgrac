@@ -356,6 +356,38 @@ ctrc_seal_suboperation_valid(uint8 suboperation)
 }
 
 bool
+cluster_ctrc_origin_fullxid_match_v2(const uint8 *bytes, Size length,
+	const ClusterCtrcTxnKeyV1 *key, const ClusterCtrcParticipantIdentity *receiver,
+	uint32 grant, FullTransactionId *out)
+{
+	ClusterCtrcTxnKeyV1 decoded;
+	FullTransactionId full;
+
+	if (out != NULL)
+		*out = InvalidFullTransactionId;
+	if (bytes == NULL || out == NULL || key == NULL || receiver == NULL
+		|| length != CLUSTER_CTRC_ORIGIN_FULLXID_V2_BYTES || grant == 0
+		|| ctrc_get_u16_le(bytes) != CLUSTER_CTRC_ORIGIN_FULLXID_V2_VERSION
+		|| ctrc_get_u16_le(bytes + 2) != CLUSTER_CTRC_ORIGIN_FULLXID_V2_BYTES
+		|| ctrc_get_u32_le(bytes + 4) != grant
+		|| !ctrc_txn_key_decode(bytes + 16, &decoded)
+		|| memcmp(&decoded, key, sizeof(decoded)) != 0
+		|| receiver->reserved16 != 0 || ctrc_get_u16_le(bytes + 114) != 0
+		|| ctrc_get_u16_le(bytes + 112) != receiver->node_id
+		|| ctrc_get_u32_le(bytes + 116) != receiver->capability_record_generation
+		|| ctrc_get_u64_le(bytes + 120) != receiver->boot_incarnation
+		|| ctrc_get_u64_le(bytes + 128) != receiver->formation_epoch
+		|| ctrc_get_u64_le(bytes + 136) != receiver->admission_record_generation)
+		return false;
+	full = FullTransactionIdFromU64(ctrc_get_u64_le(bytes + 8));
+	if (!FullTransactionIdIsNormal(full) || U64FromFullTransactionId(full) == UINT64_MAX
+		|| XidFromFullTransactionId(full) != key->xid)
+		return false;
+	*out = full;
+	return true;
+}
+
+bool
 cluster_ctrc_seal_request_encode(const ClusterCtrcTxnKeyV1 *key, uint64 request_id,
 								 uint32 grant_generation, uint64 seal_generation,
 								 uint32 participant_capability_record_generation,
@@ -6465,6 +6497,42 @@ ctrc_origin_protects_local_receipt_locked(const ClusterCtrcTxnKeyV1 *key,
 		&& XidFromFullTransactionId(origin->original_full_xid) == key->xid)
 		*original_full_xid_out = origin->original_full_xid;
 	return protects;
+}
+
+bool
+cluster_ctrc_origin_fullxid_capture_v2(const ClusterCtrcTxnKeyV1 *key,
+	const ClusterCtrcParticipantIdentity *receiver, uint32 grant,
+	uint8 bytes[CLUSTER_CTRC_ORIGIN_FULLXID_V2_BYTES])
+{
+	FullTransactionId full = InvalidFullTransactionId;
+	bool valid;
+
+	if (bytes == NULL)
+		return false;
+	MemSet(bytes, 0, CLUSTER_CTRC_ORIGIN_FULLXID_V2_BYTES);
+	if (CtrcShared == NULL || key == NULL || receiver == NULL
+		|| cluster_node_id < 0 || key->origin_node_id != (uint16)cluster_node_id
+		|| !ctrc_txn_key_valid(key) || receiver->reserved16 != 0)
+		return false;
+	LWLockAcquire(&CtrcShared->origin_lock, LW_SHARED);
+	valid = ctrc_origin_protects_local_receipt_locked(key, receiver, grant, &full)
+		&& FullTransactionIdIsNormal(full) && U64FromFullTransactionId(full) != UINT64_MAX;
+	if (valid) {
+		ctrc_put_u16_le(bytes, CLUSTER_CTRC_ORIGIN_FULLXID_V2_VERSION);
+		ctrc_put_u16_le(bytes + 2, CLUSTER_CTRC_ORIGIN_FULLXID_V2_BYTES);
+		ctrc_put_u32_le(bytes + 4, grant);
+		ctrc_put_u64_le(bytes + 8, U64FromFullTransactionId(full));
+		valid = ctrc_txn_key_encode(key, bytes + 16);
+		ctrc_put_u16_le(bytes + 112, receiver->node_id);
+		ctrc_put_u32_le(bytes + 116, receiver->capability_record_generation);
+		ctrc_put_u64_le(bytes + 120, receiver->boot_incarnation);
+		ctrc_put_u64_le(bytes + 128, receiver->formation_epoch);
+		ctrc_put_u64_le(bytes + 136, receiver->admission_record_generation);
+	}
+	LWLockRelease(&CtrcShared->origin_lock);
+	if (!valid)
+		MemSet(bytes, 0, CLUSTER_CTRC_ORIGIN_FULLXID_V2_BYTES);
+	return valid;
 }
 
 static ClusterCtrcPrepareResult

@@ -421,6 +421,17 @@ history_peer_valid(const ClusterMxHistoryPeer *p)
 		|| p->admission_generation == 0 || p->admission_generation == UINT64_MAX
 		|| ((p->flags & CLUSTER_MX_HISTORY_HAS_GRANT) != 0) != (p->ctrc_grant != 0))
 		return false;
+	/* An active live operation is the sole owner of an origin grant. */
+	if (p->ctrc_grant != 0) {
+		const uint8 *bytes = p->origin_fullxid_v2;
+		if (p->outcome != CLUSTER_TX_IN_PROGRESS || p->effect != CLUSTER_SAVEPOINT_EFFECT_LIVE
+			|| HREAD16(bytes) != CLUSTER_CTRC_ORIGIN_FULLXID_V2_VERSION
+			|| HREAD16(bytes + 2) != sizeof(p->origin_fullxid_v2)
+			|| HREAD32(bytes + 4) != p->ctrc_grant
+			|| HREAD64(bytes + 8) != U64FromFullTransactionId(p->top_fxid))
+			return false;
+	} else if (!history_zero(p->origin_fullxid_v2, sizeof(p->origin_fullxid_v2)))
+		return false;
 	if (p->record_class == CMXH_FOREIGN_CREATOR)
 		return p->flags == CLUSTER_MX_HISTORY_ORDERED && p->ctrc_grant == 0
 			   && p->commit_scn != UINT64_MAX && p->outcome == CLUSTER_TX_COMMITTED
@@ -479,7 +490,7 @@ cluster_mx_history_peer_encode(const ClusterMxHistoryPeer *peer, ClusterMxHistor
 	HWRITE16(p + 4, peer->record_class == CMXH_FOREIGN_CREATOR
 						? CLUSTER_FOREIGN_CREATOR_HISTORY_VERSION
 						: CLUSTER_MX_HISTORY_VERSION);
-	HWRITE16(p + 6, 136);
+	HWRITE16(p + 6, sizeof(*out));
 #define WRITE_FIELD(n, off, field) history_write(p + off, n, peer->field);
 	HISTORY_PEER_FIELDS(WRITE_FIELD)
 #undef WRITE_FIELD
@@ -487,6 +498,7 @@ cluster_mx_history_peer_encode(const ClusterMxHistoryPeer *peer, ClusterMxHistor
 	HWRITE64(p + 40, U64FromFullTransactionId(peer->operation_fxid));
 	history_uba_write(p + 56, peer->record);
 	history_uba_write(p + 72, peer->previous);
+	memcpy(p + 136, peer->origin_fullxid_v2, sizeof(peer->origin_fullxid_v2));
 	return true;
 }
 
@@ -505,7 +517,7 @@ cluster_mx_history_peer_decode(const ClusterMxHistoryPeerWire *wire, ClusterMxHi
 		|| HREAD16(p + 4)
 			   != (p[12] == CMXH_FOREIGN_CREATOR ? CLUSTER_FOREIGN_CREATOR_HISTORY_VERSION
 												 : CLUSTER_MX_HISTORY_VERSION)
-		|| HREAD16(p + 6) != 136 || HREAD32(p + 132) != 0)
+		|| HREAD16(p + 6) != sizeof(*wire) || HREAD32(p + 132) != 0)
 		return false;
 #define READ_FIELD(n, off, field) peer.field = history_read(p + off, n);
 	HISTORY_PEER_FIELDS(READ_FIELD)
@@ -514,6 +526,7 @@ cluster_mx_history_peer_decode(const ClusterMxHistoryPeerWire *wire, ClusterMxHi
 	peer.operation_fxid = FullTransactionIdFromU64(HREAD64(p + 40));
 	peer.record = history_uba_read(p + 56);
 	peer.previous = history_uba_read(p + 72);
+	memcpy(peer.origin_fullxid_v2, p + 136, sizeof(peer.origin_fullxid_v2));
 	if (!history_peer_valid(&peer))
 		return false;
 	*out = peer;
@@ -580,8 +593,8 @@ cluster_mx_history_reply_encode(const ClusterMxHistoryRequestWire *request, int3
 	memcpy(b + 48, request, 424);
 	memcpy(b + 472, data, 8192);
 	memcpy(b + 8664, auth, 16);
-	memcpy(b + 8680, peer, 136);
-	HWRITE32(b + 24, history_crc(b + 48, 8768));
+	memcpy(b + 8680, peer, sizeof(*peer));
+	HWRITE32(b + 24, history_crc(b + 48, CLUSTER_MX_HISTORY_REPLY_BODY_BYTES));
 	return true;
 }
 
@@ -615,10 +628,10 @@ cluster_mx_history_reply_decode(const void *payload, uint32 length, int32 source
 		*status = code;
 		return true;
 	}
-	if (code != CLUSTER_MX_HISTORY_REPLY_STATUS || length != 8816 || HREAD64(b + 8) == 0
-		|| HREAD32(b + 24) != history_crc(b + 48, 8768) || memcmp(b + 48, expected, 424) != 0)
+	if (code != CLUSTER_MX_HISTORY_REPLY_STATUS || length != CLUSTER_MX_HISTORY_REPLY_BYTES || HREAD64(b + 8) == 0
+		|| HREAD32(b + 24) != history_crc(b + 48, CLUSTER_MX_HISTORY_REPLY_BODY_BYTES) || memcmp(b + 48, expected, 424) != 0)
 		return false;
-	memcpy(&wire, b + 8680, 136);
+	memcpy(&wire, b + 8680, sizeof(wire));
 	if (!cluster_mx_history_peer_decode(&wire, &p)
 		|| !history_reply_binding(&r, &p, b + 472, b + 8664))
 		return false;

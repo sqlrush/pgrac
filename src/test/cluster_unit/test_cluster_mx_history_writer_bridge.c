@@ -1,6 +1,7 @@
 /* Actual dormant writer capture/finish/receipt and successor consumers.
  * Storage, transport, PCM and CTRC identity leaves are controlled; this is
  * not a native physical mutation or SQL test. */
+#define HISTORY_WRITER_HAS_IDENTITY
 #define HISTORY_WALKER_FIXTURE
 #include "test_cluster_mx_history_hot_caller.c"
 #undef main
@@ -21,7 +22,7 @@ cluster_runtime_visibility_active_proof_ctrc_identity_exact(
 	writer_grant_calls++; writer_seen_capability = capability;
 	UT_ASSERT_EQ(key->local_xid, 80); UT_ASSERT_EQ(key->segment_generation, 0);
 	UT_ASSERT_EQ(grant, 47);
-	memset(ctrc, 0, sizeof(*ctrc)); memset(participant, 0, sizeof(*participant));
+	history_fixture_identity(key, cluster_node_id, capability, admission.record_generation, ctrc, participant);
 	return writer_grant_ok;
 }
 static void
@@ -91,11 +92,12 @@ UT_TEST(writer_scoped_successor_consumes_exact_B_under_X)
 		Snapshot s = writer_setup(states[state], true); MxHeapReadout out;
 		HeapTupleData candidate = hot_candidate(); ClusterHeapSuccessorProof next;
 		int result = writer_scoped_call(&out);
+		unsigned before_match = writer_grant_calls;
 		UT_ASSERT_EQ(result, 2);
 		if (result != 2) { writer_clean(s, true); continue; }
 		UT_ASSERT(out.successor.valid && out.successor.writer_valid);
 		UT_ASSERT_EQ(writer_match(&candidate, &out.successor, true), 1);
-		UT_ASSERT_EQ(writer_grant_calls, state == 0 ? 1 : 0);
+		UT_ASSERT_EQ(writer_grant_calls - before_match, state == 0 ? 1 : 0);
 		if (state == 0) UT_ASSERT_EQ(writer_seen_capability, 55);
 		UT_ASSERT(mx_history_recursive_next(&tuple, &next));
 		UT_ASSERT(memcmp(&next, &out.successor, sizeof(next)) == 0);

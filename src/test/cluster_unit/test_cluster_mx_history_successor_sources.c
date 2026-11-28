@@ -70,6 +70,8 @@ source_landing(const ClusterMxHistoryRequestWire *wire, ClusterMxHistoryPeerResu
 			FullTransactionIdFromEpochAndXid(1, 128));
 		peer.canonical.xid = 120;
 		peer.canonical.wrap = 1;
+		peer.top_fxid = FullTransactionIdFromU64(operation.canonical_top_fxid);
+		history_fixture_peer_origin(&peer, r.forward.original_requester_node, r.requester_capability_generation);
 		if (source_fault == 6) history.entries[0].prior.write_scn++;
 	}
 	if (source_shape == SOURCE_GLOBAL_NONPAGE && (block == 5 || block == 6)) {
@@ -115,6 +117,7 @@ source_landing(const ClusterMxHistoryRequestWire *wire, ClusterMxHistoryPeerResu
 	if (operation.effect_state != CLUSTER_SAVEPOINT_EFFECT_LIVE) {
 		peer.flags &= ~CLUSTER_MX_HISTORY_HAS_GRANT;
 		peer.ctrc_grant = 0;
+		memset(peer.origin_fullxid_v2, 0, sizeof(peer.origin_fullxid_v2));
 	}
 	return cluster_mx_history_peer_encode(&peer, &out->peer) ? CMXH_COMPLETE : CMXH_UNKNOWN;
 }

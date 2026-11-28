@@ -214,6 +214,8 @@ history_reply(const ClusterMxHistoryRequestWire *w, int fill)
 		p.commit_scn = 999;
 	}
 
+	history_fixture_peer_origin(&p, ClusterR4WireReadU32(w->bytes + 36),
+								ClusterR4WireReadU32(w->bytes + 128));
 	ClusterR4WireWriteU64(auth, 12);
 	ClusterR4WireWriteU64(auth + 8, 1001);
 	UT_ASSERT(cluster_mx_history_peer_encode(&p, &pw));
@@ -224,7 +226,7 @@ static void
 history_deliver(const ClusterMxHistoryRequestWire *w, int fill)
 {
 	ClusterMxHistoryReplyWire reply = history_reply(w, fill);
-	ClusterICEnvelope env = route_test_envelope(PGRAC_IC_MSG_GCS_BLOCK_REPLY, 1, 2, 8816);
+	ClusterICEnvelope env = route_test_envelope(PGRAC_IC_MSG_GCS_BLOCK_REPLY, 1, 2, CLUSTER_MX_HISTORY_REPLY_BYTES);
 	cluster_gcs_handle_block_reply_envelope(&env, &reply);
 }
 UT_TEST(history_publication_precedes_reentrant_reply)
@@ -313,7 +315,7 @@ UT_TEST(history_wrong_echo_source_and_crc_cannot_publish)
 	ClusterMxHistoryRequestWire w = history_reset_prepare(), wrong = w;
 	ClusterMxHistoryPeerResult r;
 	ClusterMxHistoryReplyWire reply = history_reply(&w, 6);
-	ClusterICEnvelope env = route_test_envelope(PGRAC_IC_MSG_GCS_BLOCK_REPLY, 3, 2, 8816);
+	ClusterICEnvelope env = route_test_envelope(PGRAC_IC_MSG_GCS_BLOCK_REPLY, 3, 2, CLUSTER_MX_HISTORY_REPLY_BYTES);
 	ClusterMxHistoryRequest decoded;
 	UT_ASSERT(cluster_gcs_block_mx_history_submit(&w));
 	cluster_gcs_handle_block_reply_envelope(&env, &reply);
@@ -463,7 +465,7 @@ UT_TEST(history_domain_isolation_and_late_drop_count)
 {
 	ClusterMxHistoryRequestWire w = history_reset_prepare();
 	ClusterMxHistoryReplyWire reply;
-	ClusterICEnvelope env = route_test_envelope(PGRAC_IC_MSG_GCS_BLOCK_REPLY, 1, 2, 8816);
+	ClusterICEnvelope env = route_test_envelope(PGRAC_IC_MSG_GCS_BLOCK_REPLY, 1, 2, CLUSTER_MX_HISTORY_REPLY_BYTES);
 	GcsBlockReplyHeader header;
 	char data[8192];
 	bool received = true;

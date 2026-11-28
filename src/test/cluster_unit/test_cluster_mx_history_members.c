@@ -6,6 +6,14 @@ int members_unused_graph_main(void);
 #include "test_cluster_mx_history_graph.c"
 #include "cluster/cluster_mx_history_member.h"
 
+bool
+cluster_runtime_visibility_active_proof_ctrc_identity_exact(const ClusterCurrentMemberProofKey *key,
+	uint32 grant, uint32 capability, ClusterCtrcTxnKeyV1 *origin, ClusterCtrcParticipantIdentity *receiver)
+{
+	history_fixture_identity(key, cluster_node_id, capability, input.admission.record_generation, origin, receiver);
+	return grant != 0 && capability != 0;
+}
+
 static ClusterSavepointOperationKey member_keys[CLUSTER_CURRENT_MX_MAX_MEMBERS];
 static ClusterCurrentMemberOperationProof member_proofs[CLUSTER_CURRENT_MX_MAX_MEMBERS];
 
@@ -315,6 +323,86 @@ UT_TEST(members_active_and_discarded_never_become_self_or_aborted)
 	}
 }
 
+UT_TEST(members_live_origin_envelope_is_exact_before_proof_publication)
+{
+	ClusterMxHistoryNodeView v;
+	ClusterCurrentMemberOperationProof out;
+	ClusterMxHistoryGraph *g;
+	ClusterMxHistoryPeer altered;
+	ClusterSavepointOperationKey key;
+
+	member_chain(1);
+	input.nmembers = 1;
+	sources[0].outcome = CLUSTER_TX_IN_PROGRESS;
+	sources[0].grant = 47;
+	g = member_begin(1, true);
+	UT_ASSERT(member_assemble(g));
+	if (!cluster_mx_history_graph_view(g, 0, &v)) {
+		UT_ASSERT(false);
+		graph_clean(g);
+		return;
+	}
+	key = member_keys[0];
+	altered = *v.peer;
+	UT_ASSERT_EQ(memcmp(member_proofs[0].base.origin_fullxid_v2, altered.origin_fullxid_v2,
+						sizeof(altered.origin_fullxid_v2)), 0);
+	v.peer = &altered;
+	for (size_t i = 0; i < sizeof(altered.origin_fullxid_v2); i++) {
+		altered.origin_fullxid_v2[i] ^= 1;
+		memset(&out, 0xa5, sizeof(out));
+		UT_ASSERT(!cluster_multixact_current_operation_proof_from_history_peer(
+			&input, &v, 0, &key, &out));
+		UT_ASSERT_EQ(out.base.state, CCM_UNKNOWN);
+		UT_ASSERT_EQ(ClusterCurrentMemberProofGetCtrcGrant(&out.base), 0);
+		UT_ASSERT_EQ(memcmp(out.base.origin_fullxid_v2, (uint8[CLUSTER_CTRC_ORIGIN_FULLXID_V2_BYTES]){0},
+							sizeof(out.base.origin_fullxid_v2)), 0);
+		altered.origin_fullxid_v2[i] ^= 1;
+	}
+	graph_clean(g);
+}
+
+UT_TEST(members_active_top_only_carries_the_same_origin_without_a_child_tail)
+{
+	ClusterMxHistoryGraph *g;
+	ClusterMxHistoryNodeView view;
+	ClusterSavepointOperationKey empty = {0};
+
+	member_chain(1);
+	input.nmembers = 1;
+	input.members[0].xid = sources[0].top;
+	sources[0].kind = CMXH_V1_TOP;
+	sources[0].outcome = CLUSTER_TX_IN_PROGRESS;
+	sources[0].grant = 47;
+	g = member_begin(1, true);
+	UT_ASSERT(member_assemble(g));
+	if (cluster_mx_history_graph_view(g, 0, &view)) {
+		UT_ASSERT_EQ(member_proofs[0].base.state, CCM_ACTIVE);
+		UT_ASSERT_EQ(member_proofs[0].flags, 0);
+		UT_ASSERT_EQ(ClusterCurrentMemberProofGetCtrcGrant(&member_proofs[0].base), 47);
+		UT_ASSERT_EQ(memcmp(&empty, &member_keys[0], sizeof(empty)), 0);
+		UT_ASSERT_EQ(memcmp(member_proofs[0].base.origin_fullxid_v2, view.peer->origin_fullxid_v2,
+							sizeof(view.peer->origin_fullxid_v2)), 0);
+	} else
+		UT_ASSERT(false);
+	graph_clean(g);
+}
+
+UT_TEST(members_rejects_foreign_receiver_even_with_recomputed_reply_crc)
+{
+	ClusterMxHistoryGraph *g;
+
+	member_chain(1);
+	input.nmembers = 1;
+	sources[0].outcome = CLUSTER_TX_IN_PROGRESS;
+	sources[0].grant = 47;
+	/* Same original request and top, different recipient boot incarnation. */
+	graph_changed_receiver = true;
+	g = member_begin(1, true);
+	UT_ASSERT(!member_assemble(g));
+	member_unknown(1);
+	graph_clean(g);
+}
+
 UT_TEST(members_aborted_preserves_independent_disposition)
 {
 	ClusterMxHistoryGraph *g;
@@ -484,7 +572,10 @@ UT_TEST(members_peer_type_identity_and_live_grant_closed)
 int
 main(void)
 {
-	UT_PLAN(17);
+	UT_PLAN(20);
+	UT_RUN(members_active_top_only_carries_the_same_origin_without_a_child_tail);
+	UT_RUN(members_rejects_foreign_receiver_even_with_recomputed_reply_crc);
+	UT_RUN(members_live_origin_envelope_is_exact_before_proof_publication);
 	UT_RUN(members_original_order_and_disposition);
 	UT_RUN(members_newest_uses_page_prior_not_lsn);
 	UT_RUN(members_surviving_live_support_precedes_discarded);

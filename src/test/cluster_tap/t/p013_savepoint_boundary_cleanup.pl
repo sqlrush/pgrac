@@ -23,7 +23,7 @@ sub metadata
 {
 	my ($node) = @_;
 	return $node->safe_psql('postgres', q{
-		SELECT 'REL:' || relname || ':' || oid || ':' || relkind || ':' || pg_relation_filepath(oid)
+		SELECT 'REL:' || relname || ':' || oid || ':' || relkind::text || ':' || pg_relation_filepath(oid)
 		FROM pg_class WHERE oid IN ('p013_boundary_target'::regclass,
 			'p013_boundary_target_pkey'::regclass,'p013_boundary_sequence'::regclass)
 		UNION ALL
@@ -87,11 +87,12 @@ my @cases = (
 	[ 'rewrite', 'ALTER TABLE p013_boundary_target ALTER COLUMN v TYPE varchar(80)', 'storage' ],
 	[ 'cluster', 'CLUSTER p013_boundary_target USING p013_boundary_target_pkey', 'shared-scope' ]
 );
+my %refusal_state = (standalone => '25001', 'shared-scope' => '0A000', storage => '0A000');
 my @kept;
 for my $i (0 .. $#cases)
 {
 	my ($label, $ddl, $producer) = @{$cases[$i]};
-	my $state = $producer eq 'standalone' ? '25001' : '0A000';
+	my $state = $refusal_state{$producer} // BAIL_OUT("unknown refusal producer for $label");
 	my ($parent_id, $after_id, $child_id) = (100 + 2*$i, 101 + 2*$i, 10000 + $i);
 	my ($out, $err) = ('','');
 	my $rc = $nodes[$i % 4]->psql('postgres', qq{
@@ -133,7 +134,8 @@ for my $i (0 .. $#cases)
 	is(scalar(@errors), 1, "$label has exactly one intended error");
 	if ($producer eq 'standalone')
 	{
-		like($err, qr/ERROR:\s+25001:.*shared relation (?:DROP|TRUNCATE) requires a standalone top-level statement/,
+		my $command = uc $label;
+		like($err, qr/ERROR:\s+25001:.*shared relation \Q$command\E requires a standalone top-level statement/,
 			"$label retains the standalone statement refusal");
 		like($err, qr/HINT:.*Execute shared DROP or TRUNCATE outside a transaction block/,
 			"$label retains the standalone statement hint");

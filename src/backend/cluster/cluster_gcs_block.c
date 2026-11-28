@@ -344,7 +344,7 @@ typedef struct GcsMxHistorySlot {
 	uint8 auth[16];
 	uint8 valid, submitted, reply_valid, poisoned, zero[4];
 } GcsMxHistorySlot;
-StaticAssertDecl(sizeof(GcsMxHistorySlot) == 584, "history slot sidecar size");
+StaticAssertDecl(sizeof(GcsMxHistorySlot) == 728, "history slot sidecar size");
 
 typedef struct ClusterGcsBlockOutstandingSlot {
 	bool in_use;
@@ -424,7 +424,7 @@ StaticAssertDecl(offsetof(ClusterGcsBlockOutstandingSlot, reply_domain) == 1,
 StaticAssertDecl(offsetof(ClusterGcsBlockOutstandingSlot, request_id) == 8,
 				 "GCS block slot request_id offset must remain 8");
 StaticAssertDecl(sizeof(ClusterGcsBlockOutstandingSlot)
-					 == 8736 + MAXALIGN(sizeof(GcsFirstFillReceipt)) + 3848 + 584,
+					 == 8736 + MAXALIGN(sizeof(GcsFirstFillReceipt)) + 3848 + sizeof(GcsMxHistorySlot),
 				 "GCS receipt must append to the original requester-slot layout");
 
 typedef struct ClusterGcsBlockBackendBlock {
@@ -4446,7 +4446,7 @@ gcs_mx_history_land(const ClusterICEnvelope *env, const void *payload)
 		return true;
 	}
 	/* An old capture is a late packet, not a conflict in the current capture. */
-	if (status == CLUSTER_MX_HISTORY_REPLY_STATUS && env->payload_length == 8816
+	if (status == CLUSTER_MX_HISTORY_REPLY_STATUS && env->payload_length == CLUSTER_MX_HISTORY_REPLY_BYTES
 		&& memcmp(b + 48, &expected, sizeof(expected)) != 0) {
 		gcs_mx_history_drop();
 		return true;
@@ -10332,9 +10332,23 @@ gcs_block_mx_history_origin_prepare_reply(GcsBlockR4TxOriginContext *context)
 				   && peer.proof_kind == CLUSTER_TX_PROOF_ORIGIN_DURABLE_TT_CLOG
 				   && peer.effect == CLUSTER_SAVEPOINT_EFFECT_LIVE && peer.ctrc_grant == 0
 				   && FullTransactionIdEquals(peer.top_fxid, peer.operation_fxid);
-	if (positive && peer.ctrc_grant != 0)
-		positive = cluster_ctrc_origin_grant_publishable(
-			&context->history_ctrc_key, &context->current_mx_requester_identity, peer.ctrc_grant);
+	if (positive && peer.ctrc_grant != 0) {
+		const ClusterCtrcTxnKeyV1 *key = &context->history_ctrc_key;
+		const ClusterCtrcParticipantIdentity *receiver = &context->current_mx_requester_identity;
+		FullTransactionId retained;
+
+		positive = key->segment_id == peer.canonical.segment_id
+			&& key->slot_offset == peer.canonical.slot_offset && key->slot_wrap == peer.canonical.wrap
+			&& key->xid == peer.canonical.xid && key->segment_generation == peer.canonical_generation
+			&& receiver->node_id == context->forward.base.original_requester_node
+			&& receiver->capability_record_generation == context->requester_capability_generation
+			&& cluster_ctrc_origin_fullxid_capture_v2(key, receiver, peer.ctrc_grant,
+													 peer.origin_fullxid_v2)
+			&& cluster_ctrc_origin_fullxid_match_v2(peer.origin_fullxid_v2,
+				sizeof(peer.origin_fullxid_v2), key, receiver, peer.ctrc_grant, &retained)
+			&& FullTransactionIdEquals(retained, peer.top_fxid)
+			&& cluster_ctrc_origin_grant_publishable(key, receiver, peer.ctrc_grant);
+	}
 	if (positive) {
 		peer.flags = CLUSTER_MX_HISTORY_ORDERED
 					 | (peer.ctrc_grant != 0 ? CLUSTER_MX_HISTORY_HAS_GRANT : 0);

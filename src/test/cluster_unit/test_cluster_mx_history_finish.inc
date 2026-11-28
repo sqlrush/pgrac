@@ -200,6 +200,7 @@ finish_landing_input(const ClusterMxHistoryRequestWire *wire, ClusterMxHistoryPe
 	}
 	peer.formation_epoch = 7;
 	peer.admission_generation = r.admission_generation;
+	history_fixture_peer_origin(&peer, r.forward.original_requester_node, r.requester_capability_generation);
 	if (!cluster_mx_history_peer_encode(&peer, &out->peer))
 		return CMXH_UNKNOWN;
 	out->request = *wire;

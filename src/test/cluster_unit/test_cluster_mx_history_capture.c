@@ -7,6 +7,7 @@ int snapshot_fixture_unused_main(void);
 #include "test_cluster_snapshot_admission.c"
 #undef main
 #include "cluster/cluster_mx_history_graph.h"
+#include "test_cluster_mx_history_origin_fixture.h"
 #include "storage/backendid.h"
 #include "cluster/cluster_tt_local.h"
 #include "storage/ipc.h"
@@ -768,6 +769,16 @@ collector_never_waits_under_content_lock_or_without_pin(void)
 		clean(c, s);
 	}
 }
+#ifndef HISTORY_WRITER_HAS_IDENTITY
+bool
+cluster_runtime_visibility_active_proof_ctrc_identity_exact(const ClusterCurrentMemberProofKey *key,
+	uint32 grant, uint32 capability, ClusterCtrcTxnKeyV1 *origin, ClusterCtrcParticipantIdentity *receiver)
+{
+	history_fixture_identity(key, cluster_node_id, capability, admission.record_generation, origin, receiver);
+	return grant != 0 && capability != 0;
+}
+#endif
+
 #include "test_cluster_mx_history_finish.inc"
 #include "test_cluster_mx_history_local_updater.inc"
 #include "test_cluster_mx_history_wait_capture.inc"

@@ -29,6 +29,7 @@ int graph_backend_unused_main(void);
 #undef cluster_multixact_current_successor_provenance_well_formed
 #include "cluster/cluster_mx_history_graph.h"
 #include "utils/memutils.h"
+#include "test_cluster_mx_history_publish_fixture.h"
 
 static unsigned graph_allocations, graph_fail_allocation;
 void *
@@ -64,6 +65,7 @@ static GraphSource *sources;
 static size_t source_count;
 static unsigned graph_fetches;
 static unsigned malformed_peer, missing_landing;
+static bool graph_changed_receiver;
 static ClusterMxHistoryCapture input;
 
 static GraphSource
@@ -107,6 +109,7 @@ graph_reset(size_t n)
 	history_reset();
 	graph_allocations = graph_fail_allocation = graph_fetches = 0;
 	malformed_peer = missing_landing = 0;
+	graph_changed_receiver = false;
 	sources = calloc(n, sizeof(*sources));
 	source_count = n;
 	memset(&input, 0, sizeof(input));
@@ -307,6 +310,7 @@ graph_deliver(ClusterMxHistoryGraph *g, ClusterMxHistoryRequest r)
 		p.flags |= CLUSTER_MX_HISTORY_HAS_GRANT;
 	p.formation_epoch = r.read_epoch;
 	p.admission_generation = r.admission_generation;
+	history_fixture_peer_origin(&p, r.forward.original_requester_node, r.requester_capability_generation);
 	if (malformed_peer == 1)
 		p.operation_fxid = FullTransactionIdFromEpochAndXid(3, s->child);
 	if (malformed_peer == 2)
@@ -315,10 +319,23 @@ graph_deliver(ClusterMxHistoryGraph *g, ClusterMxHistoryRequest r)
 		p.previous = uba_encode(258, 7, 3, 0);
 	ClusterR4WireWriteU64(auth, p.canonical_generation);
 	ClusterR4WireWriteU64(auth + 8, 1001);
-	UT_ASSERT(cluster_mx_history_peer_encode(&p, &pw));
-	UT_ASSERT(
-		cluster_mx_history_reply_encode(&wire, 1, 130, (uint8 *)data.data, auth, &pw, &reply));
-	env = route_test_envelope(PGRAC_IC_MSG_GCS_BLOCK_REPLY, 1, 2, 8816);
+	if (p.ctrc_grant != 0) {
+		GcsBlockR4TxOriginContext ctx;
+
+		history_publish_context(&ctx, &r, &wire, &p, (const uint8 *) data.data);
+		UT_ASSERT_EQ(gcs_block_mx_history_origin_prepare_reply(&ctx), sizeof(reply));
+		memcpy(&reply, ctx.reply_frame, sizeof(reply));
+		if (graph_changed_receiver) {
+			reply.bytes[8680 + 136 + 120] ^= 1;
+			ClusterR4WireWriteU32(reply.bytes + 24,
+				history_crc(reply.bytes + 48, CLUSTER_MX_HISTORY_REPLY_BODY_BYTES));
+		}
+	} else {
+		UT_ASSERT(cluster_mx_history_peer_encode(&p, &pw));
+		UT_ASSERT(cluster_mx_history_reply_encode(&wire, 1, 130, (uint8 *) data.data,
+												 auth, &pw, &reply));
+	}
+	env = route_test_envelope(PGRAC_IC_MSG_GCS_BLOCK_REPLY, 1, 2, CLUSTER_MX_HISTORY_REPLY_BYTES);
 	cluster_gcs_handle_block_reply_envelope(&env, &reply);
 	UT_ASSERT_EQ(cluster_gcs_block_mx_history_poll(&wire, &result), CMXH_COMPLETE);
 	if (missing_landing == 1)

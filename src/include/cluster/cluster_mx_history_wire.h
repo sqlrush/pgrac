@@ -8,6 +8,7 @@
 #define CLUSTER_MX_HISTORY_WIRE_H
 
 #include "c.h"
+#include "cluster/cluster_ctrc_origin_fullxid.h"
 
 #if defined(USE_PGRAC_CLUSTER) && !defined(FRONTEND)
 #include "cluster/cluster_gcs_block.h"
@@ -15,14 +16,14 @@
 
 #ifdef USE_PGRAC_CLUSTER
 
-#define CLUSTER_MX_HISTORY_VERSION 1
-#define CLUSTER_FOREIGN_CREATOR_HISTORY_VERSION 2
+#define CLUSTER_MX_HISTORY_VERSION 3
+#define CLUSTER_FOREIGN_CREATOR_HISTORY_VERSION 4
 #define CLUSTER_MX_HISTORY_KIND 5
 #define CLUSTER_MX_HISTORY_REPLY_STATUS 31
 #define CLUSTER_MX_HISTORY_REQUEST_BYTES 424
-#define CLUSTER_MX_HISTORY_PEER_BYTES 136
-#define CLUSTER_MX_HISTORY_REPLY_BYTES 8816
-#define CLUSTER_MX_HISTORY_REPLY_BODY_BYTES 8768
+#define CLUSTER_MX_HISTORY_PEER_BYTES 280
+#define CLUSTER_MX_HISTORY_REPLY_BYTES 8960
+#define CLUSTER_MX_HISTORY_REPLY_BODY_BYTES 8912
 #define CLUSTER_MX_HISTORY_EXPECT_OWNER UINT16_C(1)
 #define CLUSTER_MX_HISTORY_EXPECT_DATA_GENERATION UINT16_C(2)
 #define CLUSTER_MX_HISTORY_CANCEL UINT16_C(0x8000)
@@ -47,15 +48,19 @@ typedef struct ClusterMxHistoryRequestWire {
 	uint8 bytes[424];
 } ClusterMxHistoryRequestWire;
 typedef struct ClusterMxHistoryPeerWire {
-	uint8 bytes[136];
+	uint8 bytes[CLUSTER_MX_HISTORY_PEER_BYTES];
 } ClusterMxHistoryPeerWire;
 typedef struct ClusterMxHistoryReplyWire {
-	uint8 bytes[8816];
+	uint8 bytes[CLUSTER_MX_HISTORY_REPLY_BYTES];
 } ClusterMxHistoryReplyWire;
 
+StaticAssertDecl(136 + CLUSTER_CTRC_ORIGIN_FULLXID_V2_BYTES == CLUSTER_MX_HISTORY_PEER_BYTES,
+				 "history peer must carry the complete original envelope");
+StaticAssertDecl(CLUSTER_MX_HISTORY_REPLY_BODY_BYTES + 48 == CLUSTER_MX_HISTORY_REPLY_BYTES,
+				 "checksum covers the complete history reply body");
 StaticAssertDecl(sizeof(ClusterMxHistoryRequestWire) == 424, "history request size");
-StaticAssertDecl(sizeof(ClusterMxHistoryPeerWire) == 136, "history peer size");
-StaticAssertDecl(sizeof(ClusterMxHistoryReplyWire) == 8816, "history reply size");
+StaticAssertDecl(sizeof(ClusterMxHistoryPeerWire) == 280, "history peer size");
+StaticAssertDecl(sizeof(ClusterMxHistoryReplyWire) == 8960, "history reply size");
 
 #ifndef FRONTEND
 
@@ -105,6 +110,7 @@ typedef struct ClusterMxHistoryPeer {
 	SCN commit_scn;
 	uint64 formation_epoch, admission_generation;
 	uint32 ctrc_grant;
+	uint8 origin_fullxid_v2[CLUSTER_CTRC_ORIGIN_FULLXID_V2_BYTES];
 } ClusterMxHistoryPeer;
 
 /* Backend-private landing, not a shared cache or a local TT resolution. */
@@ -124,7 +130,7 @@ typedef struct ClusterForeignCreatorResult {
 	ClusterMxHistoryPeerWire peer;
 	uint8 admitted, consumed, zero[6];
 } ClusterForeignCreatorResult;
-StaticAssertDecl(sizeof(ClusterForeignCreatorResult) == 8776, "private creator result size");
+StaticAssertDecl(sizeof(ClusterForeignCreatorResult) == 8920, "private creator result size");
 StaticAssertDecl(offsetof(ClusterForeignCreatorResult, data) == 424, "creator DATA offset");
 StaticAssertDecl(offsetof(ClusterForeignCreatorResult, peer) == 8632, "creator peer offset");
 
@@ -165,7 +171,7 @@ extern void cluster_gcs_block_mx_history_cancel(const ClusterMxHistoryRequestWir
 extern void cluster_gcs_block_mx_history_send_failed(const void *payload, uint16 length,
 													 int32 origin);
 
-StaticAssertDecl(sizeof(ClusterMxHistoryPeerResult) == 8776, "private history result size");
+StaticAssertDecl(sizeof(ClusterMxHistoryPeerResult) == 8920, "private history result size");
 StaticAssertDecl(offsetof(ClusterMxHistoryPeerResult, data) == 424, "history DATA offset");
 StaticAssertDecl(offsetof(ClusterMxHistoryPeerResult, peer) == 8632, "history peer offset");
 

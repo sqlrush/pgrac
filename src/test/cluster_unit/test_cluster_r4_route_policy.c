@@ -65,6 +65,7 @@
 
 #include "unit_test.h"
 #include "test_cluster_owner_full_fixture.h"
+#include "test_cluster_mx_history_origin_fixture.h"
 extern bool cluster_gcs_block_test_copy_r4_projection(char[BLCKSZ], ClusterR4ProjectionScratch *);
 extern bool cluster_gcs_block_test_bind_r4_projection_request(const BufferTag *, SCN, uint64);
 

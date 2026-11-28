@@ -24,6 +24,7 @@
 #define CLUSTER_TERMINAL_REF_CENSUS_H
 
 #include "c.h"
+#include "cluster/cluster_ctrc_origin_fullxid.h"
 
 #include "access/transam.h"
 #include "access/xlogdefs.h"
@@ -964,6 +965,12 @@ extern void cluster_ctrc_note_publication_after_apply(const ClusterCtrcReceiptHa
 extern bool cluster_ctrc_origin_grant_publishable_entry(
 	const ClusterCtrcOriginEntry *origin, const ClusterCtrcTxnKeyV1 *key,
 	const ClusterCtrcParticipantIdentity *participant, uint32 grant_generation);
+extern bool cluster_ctrc_origin_fullxid_capture_v2(const ClusterCtrcTxnKeyV1 *key,
+	const ClusterCtrcParticipantIdentity *receiver, uint32 grant,
+	uint8 bytes[CLUSTER_CTRC_ORIGIN_FULLXID_V2_BYTES]);
+extern bool cluster_ctrc_origin_fullxid_match_v2(const uint8 *bytes, Size length,
+	const ClusterCtrcTxnKeyV1 *key, const ClusterCtrcParticipantIdentity *receiver,
+	uint32 grant, FullTransactionId *out);
 extern bool cluster_ctrc_origin_grant_publishable(const ClusterCtrcTxnKeyV1 *key,
 												  const ClusterCtrcParticipantIdentity *participant,
 												  uint32 grant_generation);

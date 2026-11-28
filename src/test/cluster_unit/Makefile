@@ -13431,6 +13431,19 @@ TESTS += test_cluster_mx_history_wire
 all: test_cluster_mx_history_wire
 TESTS += test_cluster_mx_history_envelope
 all: test_cluster_mx_history_envelope
+test_cluster_mx_origin_codec.inc: $(top_srcdir)/src/backend/cluster/cluster_terminal_ref_census.c Makefile
+	@awk 'BEGIN {print "#ifndef TEST_CLUSTER_MX_ORIGIN_CODEC_INC\n#define TEST_CLUSTER_MX_ORIGIN_CODEC_INC"} \
+	     /^(ctrc_bytes_zero|ctrc_txn_key_(valid|encode|decode)|ctrc_(put|get)_u(16|32|64)_le|cluster_ctrc_origin_fullxid_match_v2)\(/ { print previous; emit=1; found++ } \
+	     emit { print } emit && /^}$$/ { emit=0 } { previous=$$0 } \
+	     END { if (found != 11 || emit) exit 1; print "#endif" }' $< > $@.tmp
+	mv $@.tmp $@
+
+test_cluster_mx_history_retained.inc: $(top_srcdir)/src/backend/cluster/cluster_terminal_ref_census.c Makefile
+	@awk '/^(cluster_ctrc_origin_has_exact_touch|cluster_ctrc_origin_grant_publishable_entry|ctrc_origin_protects_local_receipt_locked|cluster_ctrc_origin_fullxid_capture_v2)\(/ { print previous; emit=1; found++ } \
+	     emit { print } emit && /^}$$/ { emit=0 } { previous=$$0 } \
+	     END { if (found != 4 || emit) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
 test_cluster_mx_history_envelope: test_cluster_mx_history_wire.c
 
 $(CLUSTER_MX_HISTORY_WIRE_O): $(top_srcdir)/src/backend/cluster/cluster_mx_history_wire.c \
@@ -13697,3 +13710,17 @@ test_cluster_mx_operation_receipt test_cluster_mx_receipt_publication: %: %.c \
 		$(CLUSTER_CR_SERVER_POLICY_O) $(CLUSTER_RUNTIME_VIS_POLICY_O) \
 		test_cluster_r4_multi_resolve_product.o $(R4_RUNTIME_VIS_TEST_DEAD_STRIP) \
 		$(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PORT_LIBS) -o $@
+
+$(filter test_cluster_mx_history_%,$(TESTS)) test_cluster_r4_route_policy test_cluster_mx_origin_envelope: \
+		test_cluster_mx_history_origin_fixture.h test_cluster_mx_origin_codec.inc test_cluster_mx_history_retained.inc
+
+test_cluster_mx_history_publish.inc: $(top_srcdir)/src/backend/cluster/cluster_gcs_block.c Makefile
+	@awk '/^typedef enum GcsBlockR4TxOriginPhase / { types=1 } types {print} \
+	     /^} GcsBlockR4TxOriginContext;/ {types=0; found++} \
+	     /^(gcs_block_r4_tx_origin_resolution_valid|gcs_block_mx_history_origin_prepare_reply)\(/ { print previous; emit=1; found++ } \
+	     emit {print} emit && /^}$$/ {emit=0} {previous=$$0} \
+	     END {if (found != 3 || types || emit) exit 1}' $< > $@.tmp
+	mv $@.tmp $@
+
+test_cluster_mx_history_envelope test_cluster_mx_history_graph test_cluster_mx_history_members: \
+		test_cluster_mx_history_publish_fixture.h test_cluster_mx_history_publish.inc

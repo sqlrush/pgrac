@@ -135,6 +135,7 @@ two_landing(const ClusterMxHistoryRequestWire *wire, ClusterMxHistoryPeerResult 
 			peer.effect = CLUSTER_SAVEPOINT_EFFECT_DISCARDED;
 			peer.flags &= ~CLUSTER_MX_HISTORY_HAS_GRANT; peer.ctrc_grant = 0;
 		}
+		history_fixture_peer_origin(&peer, r.forward.original_requester_node, r.requester_capability_generation);
 		if (!cluster_mx_history_peer_encode(&peer, &out->peer)) return CMXH_UNKNOWN;
 		out->request = *wire; out->admitted = 1;
 		ClusterR4WireWriteU64(out->auth + 8, 101);

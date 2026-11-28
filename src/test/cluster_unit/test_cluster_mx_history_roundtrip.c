@@ -160,7 +160,8 @@ UT_TEST(late_grant_corruption_rejects_whole_collector_batch)
 	UT_ASSERT(roundtrip_plan(&plan));
 	UT_ASSERT(cluster_multixact_operation_wire_encode_reply(
 		&plan.request, 0, 7, CMX_RESOLVE_OK, finish_proofs, 2, NULL, 12, &page));
-	ClusterR4WireWriteU32(page.body + 88 + 40, 47); /* Discarded second member. */
+	ClusterR4WireWriteU32(page.body + sizeof(ClusterCurrentMemberOperationProof)
+		+ offsetof(ClusterCurrentMemberProof, reserved8), 47); /* Discarded second member. */
 	memset(out, 0xa5, sizeof(out));
 	UT_ASSERT(!cluster_multixact_operation_wire_validate_reply(
 		&page, sizeof(page), 0, 7, &plan.request, &result, out, 2, &count, &updater, &capability));

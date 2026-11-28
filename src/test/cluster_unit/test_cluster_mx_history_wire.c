@@ -7,6 +7,7 @@
 #undef printf
 #include "unit_test.h"
 UT_DEFINE_GLOBALS();
+#include "test_cluster_mx_history_origin_fixture.h"
 
 /* A product assertion is a fail-stop fixture error, never a passing case. */
 void
@@ -102,6 +103,7 @@ peer(void)
 	p.formation_epoch = 9;
 	p.admission_generation = 6;
 	p.ctrc_grant = 13;
+	history_fixture_peer_origin(&p, 1, 4);
 	return p;
 }
 
@@ -110,7 +112,7 @@ UT_TEST(request_roundtrip_literal_offsets)
 	ClusterMxHistoryRequest r = request(), d;
 	ClusterMxHistoryRequestWire w;
 	UT_ASSERT(cluster_mx_history_request_encode(&r, &w));
-	UT_ASSERT_EQ(ClusterR4WireReadU16(w.bytes + 96), 1);
+	UT_ASSERT_EQ(ClusterR4WireReadU16(w.bytes + 96), 3);
 	UT_ASSERT_EQ(ClusterR4WireReadU16(w.bytes + 98), 328);
 	UT_ASSERT_EQ(ClusterR4WireReadU16(w.bytes + 196), 256);
 	UT_ASSERT_EQ(ClusterR4WireReadU32(w.bytes + 416), crc(w.bytes, 416));
@@ -245,6 +247,7 @@ UT_TEST(peer_roundtrip_and_invalid_dispositions)
 	p.effect = 0;
 	p.flags = 1;
 	p.ctrc_grant = 0;
+	memset(p.origin_fullxid_v2, 0, sizeof(p.origin_fullxid_v2));
 	UT_ASSERT(cluster_mx_history_peer_encode(&p, &w));
 }
 UT_TEST(reply_echo_data_and_proof_are_one_checked_body)
@@ -263,8 +266,8 @@ UT_TEST(reply_echo_data_and_proof_are_one_checked_body)
 	UT_ASSERT(cluster_mx_history_request_encode(&r, &w));
 	UT_ASSERT(cluster_mx_history_peer_encode(&p, &pw));
 	UT_ASSERT(cluster_mx_history_reply_encode(&w, 0, 130, data, auth, &pw, &rw));
-	UT_ASSERT_EQ(ClusterR4WireReadU32(rw.bytes + 24), crc(rw.bytes + 48, 8768));
-	UT_ASSERT(cluster_mx_history_reply_decode(&rw, 8816, 0, &w, &status, &out));
+	UT_ASSERT_EQ(ClusterR4WireReadU32(rw.bytes + 24), crc(rw.bytes + 48, CLUSTER_MX_HISTORY_REPLY_BODY_BYTES));
+	UT_ASSERT(cluster_mx_history_reply_decode(&rw, CLUSTER_MX_HISTORY_REPLY_BYTES, 0, &w, &status, &out));
 	UT_ASSERT_EQ(status, 31);
 	UT_ASSERT_EQ(out.data[8191], 91);
 	UT_ASSERT_EQ(out.admitted, 0);
@@ -302,7 +305,7 @@ UT_TEST(reply_corrupt_fields_never_publish_partial_output)
 	}
 	r.capture_generation++;
 	UT_ASSERT(cluster_mx_history_request_encode(&r, &w));
-	UT_ASSERT(!cluster_mx_history_reply_decode(&rw, 8816, 0, &w, &status, &out));
+	UT_ASSERT(!cluster_mx_history_reply_decode(&rw, CLUSTER_MX_HISTORY_REPLY_BYTES, 0, &w, &status, &out));
 }
 UT_TEST(negative_reply_has_no_page_or_proof)
 {
@@ -350,13 +353,13 @@ UT_TEST(recomputed_crc_does_not_hide_wrong_slot_or_unsupported_context)
 	UT_ASSERT(cluster_mx_history_peer_encode(&p, &pw));
 	UT_ASSERT(cluster_mx_history_reply_encode(&w, 0, 130, data, auth, &pw, &rw));
 	ClusterR4WireWriteU16(rw.bytes + 8680 + 24, 4);
-	ClusterR4WireWriteU32(rw.bytes + 24, crc(rw.bytes + 48, 8768));
-	UT_ASSERT(!cluster_mx_history_reply_decode(&rw, 8816, 0, &w, &status, &out));
+	ClusterR4WireWriteU32(rw.bytes + 24, crc(rw.bytes + 48, CLUSTER_MX_HISTORY_REPLY_BODY_BYTES));
+	UT_ASSERT(!cluster_mx_history_reply_decode(&rw, CLUSTER_MX_HISTORY_REPLY_BYTES, 0, &w, &status, &out));
 	UT_ASSERT(zero(&out, sizeof(out)));
 	ClusterR4WireWriteU16(rw.bytes + 8680 + 24, 3);
 	ClusterR4WireWriteU32(rw.bytes + 8680 + 16, 1 + CLUSTER_UNDO_SEGS_PER_INSTANCE);
-	ClusterR4WireWriteU32(rw.bytes + 24, crc(rw.bytes + 48, 8768));
-	UT_ASSERT(!cluster_mx_history_reply_decode(&rw, 8816, 0, &w, &status, &out));
+	ClusterR4WireWriteU32(rw.bytes + 24, crc(rw.bytes + 48, CLUSTER_MX_HISTORY_REPLY_BODY_BYTES));
+	UT_ASSERT(!cluster_mx_history_reply_decode(&rw, CLUSTER_MX_HISTORY_REPLY_BYTES, 0, &w, &status, &out));
 	UT_ASSERT(zero(&out, sizeof(out)));
 }
 UT_TEST(unaligned_frames_and_cancelled_request_never_gain_admission)
@@ -367,7 +370,7 @@ UT_TEST(unaligned_frames_and_cancelled_request_never_gain_admission)
 	ClusterMxHistoryPeerWire pw;
 	ClusterMxHistoryReplyWire rw;
 	ClusterMxHistoryPeerResult out;
-	uint8 raw[8817], data[8192] = { 0 }, auth[16] = { 0 }, status = 0;
+	uint8 raw[CLUSTER_MX_HISTORY_REPLY_BYTES + 1], data[8192] = { 0 }, auth[16] = { 0 }, status = 0;
 	p.data_crc = crc(data, sizeof(data));
 	ClusterR4WireWriteU64(auth, 12);
 	ClusterR4WireWriteU64(auth + 8, 1001);
@@ -377,10 +380,10 @@ UT_TEST(unaligned_frames_and_cancelled_request_never_gain_admission)
 	UT_ASSERT(cluster_mx_history_peer_encode(&p, &pw));
 	UT_ASSERT(cluster_mx_history_reply_encode(&w, 0, 130, data, auth, &pw, &rw));
 	memcpy(raw + 1, &rw, sizeof(rw));
-	UT_ASSERT(cluster_mx_history_reply_decode(raw + 1, 8816, 0, &w, &status, &out));
+	UT_ASSERT(cluster_mx_history_reply_decode(raw + 1, CLUSTER_MX_HISTORY_REPLY_BYTES, 0, &w, &status, &out));
 	UT_ASSERT_EQ(out.admitted, 0);
 	UT_ASSERT(cluster_mx_history_request_cancel(&w, &c));
-	UT_ASSERT(!cluster_mx_history_reply_decode(raw + 1, 8816, 0, &c, &status, &out));
+	UT_ASSERT(!cluster_mx_history_reply_decode(raw + 1, CLUSTER_MX_HISTORY_REPLY_BYTES, 0, &c, &status, &out));
 	UT_ASSERT(zero(&out, sizeof(out)));
 }
 
@@ -404,16 +407,17 @@ creator_peer(void)
 	p.outcome = CLUSTER_TX_COMMITTED;
 	p.commit_scn = 999;
 	p.ctrc_grant = 0;
+	memset(p.origin_fullxid_v2, 0, sizeof(p.origin_fullxid_v2));
 	p.operation_fxid = p.top_fxid;
 	p.operation_sequence = 0;
 	return p;
 }
-UT_TEST(creator_v2_exact_request_and_version_separation)
+UT_TEST(creator_v4_exact_request_and_version_separation)
 {
 	ClusterMxHistoryRequest r = creator_request(), d;
 	ClusterMxHistoryRequestWire w, b, c;
 	UT_ASSERT(cluster_mx_history_request_encode(&r, &w));
-	UT_ASSERT_EQ(ClusterR4WireReadU16(w.bytes + 96), 2);
+	UT_ASSERT_EQ(ClusterR4WireReadU16(w.bytes + 96), 4);
 	UT_ASSERT_EQ(w.bytes[198], 1);
 	UT_ASSERT(cluster_mx_history_request_decode(&w, 424, 1, 0, 9, &d));
 	UT_ASSERT(cluster_mx_history_request_cancel(&w, &c));
@@ -447,7 +451,7 @@ UT_TEST(creator_peer_accepts_only_committed_live_top_without_grant)
 	ClusterMxHistoryPeer p = creator_peer(), d;
 	ClusterMxHistoryPeerWire w, b;
 	UT_ASSERT(cluster_mx_history_peer_encode(&p, &w));
-	UT_ASSERT_EQ(ClusterR4WireReadU16(w.bytes + 4), 2);
+	UT_ASSERT_EQ(ClusterR4WireReadU16(w.bytes + 4), 4);
 	UT_ASSERT(cluster_mx_history_peer_decode(&w, &d));
 	p.operation_sequence = 4;
 	UT_ASSERT(cluster_mx_history_peer_encode(&p, &w));
@@ -497,7 +501,7 @@ UT_TEST(creator_reply_cannot_cross_into_mx_strategy)
 	UT_ASSERT(cluster_mx_history_request_encode(&mx, &mw));
 	UT_ASSERT(cluster_mx_history_peer_encode(&p, &pw));
 	UT_ASSERT(cluster_mx_history_reply_encode(&w, 0, 130, data, auth, &pw, &reply));
-	UT_ASSERT(cluster_mx_history_reply_decode(&reply, 8816, 0, &w, &status, &result));
+	UT_ASSERT(cluster_mx_history_reply_decode(&reply, CLUSTER_MX_HISTORY_REPLY_BYTES, 0, &w, &status, &result));
 	UT_ASSERT(!cluster_mx_history_reply_encode(&mw, 0, 130, data, auth, &pw, &reply));
 	p = peer();
 	p.data_crc = crc(data, 8192);
@@ -520,7 +524,7 @@ main(void)
 	UT_RUN(negative_reply_has_no_page_or_proof);
 	UT_RUN(recomputed_crc_does_not_hide_wrong_slot_or_unsupported_context);
 	UT_RUN(unaligned_frames_and_cancelled_request_never_gain_admission);
-	UT_RUN(creator_v2_exact_request_and_version_separation);
+	UT_RUN(creator_v4_exact_request_and_version_separation);
 	UT_RUN(creator_peer_accepts_only_committed_live_top_without_grant);
 	UT_RUN(creator_reply_cannot_cross_into_mx_strategy);
 	UT_DONE();

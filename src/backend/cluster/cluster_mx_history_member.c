@@ -8,6 +8,8 @@
 #include "cluster/cluster_mx_history_member.h"
 #ifdef USE_PGRAC_CLUSTER
 #include "utils/memutils.h"
+#include "cluster/cluster_runtime_visibility.h"
+#include "cluster/cluster_terminal_ref_census.h"
 
 static void
 history_members_reset(ClusterSavepointOperationKey *keys,
@@ -181,6 +183,22 @@ history_member_assemble_peer_target(const ClusterMxHistoryCapture *c, const Clus
 		proof.base.key.local_xid = identity.canonical.xid;
 		ClusterCurrentMemberProofSetCtrcBinding(&proof.base, identity.canonical_generation,
 												identity.canonical.wrap);
+	}
+	if (peer->ctrc_grant != 0) {
+		ClusterCtrcTxnKeyV1 origin;
+		ClusterCtrcParticipantIdentity receiver;
+		FullTransactionId retained;
+
+		if (!cluster_runtime_visibility_active_proof_ctrc_identity_exact(&proof.base.key,
+				peer->ctrc_grant, v->request->requester_capability_generation, &origin, &receiver)
+			|| receiver.node_id != v->request->forward.original_requester_node
+			|| receiver.formation_epoch != c->read_epoch
+			|| receiver.admission_record_generation != c->admission.record_generation
+			|| !cluster_ctrc_origin_fullxid_match_v2(peer->origin_fullxid_v2,
+				sizeof(peer->origin_fullxid_v2), &origin, &receiver, peer->ctrc_grant, &retained)
+			|| !FullTransactionIdEquals(retained, identity.top_fxid))
+			return false;
+		memcpy(proof.base.origin_fullxid_v2, peer->origin_fullxid_v2, sizeof(peer->origin_fullxid_v2));
 	}
 	ClusterCurrentMemberProofSetCtrcGrant(&proof.base, peer->ctrc_grant);
 	if (!v1) {

@@ -50,9 +50,9 @@ cluster_runtime_visibility_active_proof_ctrc_identity_exact(
 	const ClusterCurrentMemberProofKey *key, uint32 grant, uint32 capability,
 	ClusterCtrcTxnKeyV1 *ctrc, ClusterCtrcParticipantIdentity *participant)
 {
-	UT_ASSERT_EQ(key->local_xid, 80); UT_ASSERT_EQ(grant, 47);
-	UT_ASSERT(capability == 21 || capability == 55);
-	publication_identity(80, capability, ctrc, participant);
+	UT_ASSERT((key->local_xid == 80 && grant == 47 && (capability == 21 || capability == 55))
+		|| (key->local_xid == 129 && grant == 73 && capability == 55));
+	history_fixture_identity(key, cluster_node_id, capability, admission.record_generation, ctrc, participant);
 	return writer_grant_ok && !(capability == 21 && publication_A_grant_revoked);
 }
 bool
