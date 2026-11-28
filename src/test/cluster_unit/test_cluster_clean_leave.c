@@ -113,6 +113,23 @@ find_in_order(const char *cursor, const char *end, const char *needle)
 }
 
 
+UT_TEST(test_local_deadline_display_tracks_remaining_time)
+{
+	TimestampTz projected;
+	TimestampTz wall = INT64CONST(800000000000000);
+
+	UT_ASSERT(cluster_clean_leave_deadline_timestamp(7000, 5000, wall, &projected));
+	UT_ASSERT_EQ(projected, wall + 2000);
+	UT_ASSERT(cluster_clean_leave_deadline_timestamp(7000, 8000, wall, &projected));
+	UT_ASSERT_EQ(projected, wall - 1000);
+	UT_ASSERT(!cluster_clean_leave_deadline_timestamp(0, 1, wall, &projected));
+	UT_ASSERT(!cluster_clean_leave_deadline_timestamp(1, 0, wall, &projected));
+	UT_ASSERT(!cluster_clean_leave_deadline_timestamp(UINT64_MAX, 1, wall, &projected));
+	UT_ASSERT(!cluster_clean_leave_deadline_timestamp(2, 1, END_TIMESTAMP - 1, &projected));
+	UT_ASSERT(!cluster_clean_leave_deadline_timestamp(1, 2, MIN_TIMESTAMP, &projected));
+	UT_ASSERT(!cluster_clean_leave_deadline_timestamp(INT64_MAX, 1, wall, &projected));
+}
+
 /* ============================================================
  * U1 — struct-layout invariants
  * ============================================================ */
@@ -1263,7 +1280,8 @@ UT_TEST(test_ic_payload_validation)
 int
 main(void)
 {
-	UT_PLAN(28);
+	UT_PLAN(29);
+	UT_RUN(test_local_deadline_display_tracks_remaining_time);
 	UT_RUN(test_struct_layout);
 	UT_RUN(test_phase_fsm);
 	UT_RUN(test_version_coherent);

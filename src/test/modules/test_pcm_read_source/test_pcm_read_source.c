@@ -95,12 +95,16 @@ read_test_page(Oid oid, bool flush)
 	Relation rel = open_test_relation(oid);
 	Buffer buffer = ReadBuffer(rel, 0);
 	bytea *result = palloc(VARHDRSZ + BLCKSZ);
+	bool trace_hold = !flush && test_pcm_read_source_hold_shared_ms > 0;
+	int node = -1;
+	int64 unlocked_us = 0;
+
 	SET_VARSIZE(result, VARHDRSZ + BLCKSZ);
 	LockBuffer(buffer, BUFFER_LOCK_SHARE);
 	if (flush)
 		FlushOneBuffer(buffer);
-	else if (test_pcm_read_source_hold_shared_ms > 0) {
-		int node = -1;
+	else if (trace_hold)
+	{
 		const int64 hold_us = (int64) test_pcm_read_source_hold_shared_ms * 1000;
 		int64 start_us;
 		int64 now_us;
@@ -131,14 +135,18 @@ read_test_page(Oid oid, bool flush)
 							 (long) ((remaining_us + 999) / 1000), WAIT_EVENT_PG_SLEEP);
 			ResetLatch(MyLatch);
 		}
-		ereport(LOG, (errmsg_internal("TEST_PCM_READ_SOURCE phase=SHARED_RELEASE mono_us=" INT64_FORMAT
-			" node=%d pid=%d tag=%u/%u/%u/0/0 buffer=%d hold_ms=%d",
-			now_us, node, MyProcPid, rel->rd_locator.spcOid,
-			rel->rd_locator.dbOid, rel->rd_locator.relNumber, buffer,
-			test_pcm_read_source_hold_shared_ms)));
 	}
 	memcpy(VARDATA(result), BufferGetPage(buffer), BLCKSZ);
-	UnlockReleaseBuffer(buffer);
+	LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
+	if (trace_hold)
+		unlocked_us = read_test_clock_us();
+	ReleaseBuffer(buffer);
+	if (trace_hold)
+		ereport(LOG, (errmsg_internal("TEST_PCM_READ_SOURCE phase=SHARED_RELEASE mono_us=" INT64_FORMAT
+			" node=%d pid=%d tag=%u/%u/%u/0/0 buffer=%d hold_ms=%d",
+			unlocked_us, node, MyProcPid, rel->rd_locator.spcOid,
+			rel->rd_locator.dbOid, rel->rd_locator.relNumber, buffer,
+			test_pcm_read_source_hold_shared_ms)));
 	relation_close(rel, AccessShareLock);
 	return result;
 }

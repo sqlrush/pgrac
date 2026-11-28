@@ -377,6 +377,7 @@ cluster_page_wal_reset_reuse_locked(BufferDesc *buf)
 	UT_ASSERT((pg_atomic_read_u32(&buf->state) & BM_LOCKED) != 0);
 }
 static bool transition_real_flush;
+static bool transition_hint_dirty_before_output;
 static int transition_error_code;
 static int transition_data_error_drift;
 static unsigned transition_owned_io, transition_io_wakes, transition_io_aborts;
@@ -793,6 +794,23 @@ transition_write_context(void *arg)
 {
 	(void)arg;
 }
+
+static void
+transition_enlarge_buffer_ios(void)
+{
+	if (transition_hint_dirty_before_output)
+	{
+		uint32 state = transition_lock_header(transition_buf);
+
+		/* Interleave a second SHARE holder's hint update after FlushBuffer
+		 * drops the header and before StartBufferIO takes it again. */
+		UT_ASSERT(transition_content_held && transition_content_mode == LW_SHARED);
+		UT_ASSERT_EQ(state & (BM_DIRTY | BM_IO_IN_PROGRESS), 0);
+		UT_ASSERT_EQ(transition_buf->pcm_state, PCM_STATE_X);
+		UnlockBufHdr(transition_buf, state | BM_DIRTY | BM_JUST_DIRTIED);
+		transition_hint_dirty_before_output = false;
+	}
+}
 #undef FlushBuffer
 #define FlushBuffer transition_production_flush
 #undef AbortBufferIO
@@ -804,7 +822,7 @@ transition_write_context(void *arg)
 #define cluster_smart_fusion false
 #define cluster_sf_dep_buffer_flush_blocked(buf) false
 #define cluster_space_recovery_flush_permitted_v1(batch, buffer) false
-#define ResourceOwnerEnlargeBufferIOs(owner) ((void)0)
+#define ResourceOwnerEnlargeBufferIOs(owner) transition_enlarge_buffer_ios()
 #define ResourceOwnerRememberBufferIO(owner, buffer) (transition_owned_io++)
 #define ResourceOwnerForgetBufferIO(owner, buffer) transition_io_forget(buffer)
 #define WaitIO(buf) pg_re_throw()
@@ -6608,6 +6626,74 @@ UT_TEST(test_s08_finish_retry_keeps_exact_foreign_wal_flush_evidence)
 		cluster_shared_config = false;
 	}
 	ClusterPcmOwnArray = saved;
+}
+
+static void
+check_output_io_reservation(uint64 token, bool hint_dirty)
+{
+	static BufferDesc buf;
+	static ClusterPcmOwnEntry entry;
+	ClusterPcmOwnEntry *saved = ClusterPcmOwnArray;
+	ClusterPcmOwnSnapshot ignored;
+	bool corrupt = hint_dirty && token == 0;
+	bool writes = hint_dirty && !corrupt;
+	volatile bool failed = false;
+	FILE *disk = tmpfile();
+
+	UT_ASSERT(disk != NULL);
+	if (!disk)
+		return;
+	transition_fixture(&buf, &entry, &ignored, false);
+	cluster_shared_config = true;
+	transition_native_output = true;
+	buf.pcm_state = hint_dirty ? PCM_STATE_X : PCM_STATE_N;
+	buf.buffer_type = hint_dirty ? BUF_TYPE_XCUR : BUF_TYPE_PI;
+	pg_atomic_write_u64(&entry.reservation_token, token);
+	pg_atomic_fetch_or_u32(&buf.state, BM_PERMANENT | BUF_REFCOUNT_ONE);
+	transition_content_held = true;
+	transition_pin_count = 1;
+	transition_data_fd = fileno(disk);
+	transition_hint_dirty_before_output = hint_dirty;
+	PG_TRY();
+	{
+		transition_production_flush(&buf, NULL, IOOBJECT_RELATION, IOCONTEXT_NORMAL);
+	}
+	PG_CATCH();
+	{
+		failed = true;
+	}
+	PG_END_TRY();
+
+	UT_ASSERT(!transition_hint_dirty_before_output);
+	UT_ASSERT_EQ(failed, corrupt);
+	UT_ASSERT_EQ(transition_wal_calls, writes);
+	UT_ASSERT_EQ(transition_flush_count, writes);
+	UT_ASSERT_EQ(lseek(transition_data_fd, 0, SEEK_END), writes ? BLCKSZ : 0);
+	UT_ASSERT_EQ(transition_owned_io, 0);
+	UT_ASSERT_EQ(pg_atomic_read_u64(&entry.write_io_generation), writes ? 2 : 0);
+	UT_ASSERT_EQ(pg_atomic_read_u32(&buf.state) &
+				 (BM_DIRTY | BM_JUST_DIRTIED | BM_IO_IN_PROGRESS | BM_LOCKED | BM_IO_ERROR),
+				 corrupt ? BM_DIRTY | BM_JUST_DIRTIED : 0);
+	UT_ASSERT_EQ(pg_atomic_read_u32(&entry.flags), PCM_OWN_FLAG_REVOKING);
+	UT_ASSERT_EQ(pg_atomic_read_u64(&entry.reservation_token), token);
+	UT_ASSERT(transition_content_held && transition_pin_count == 1);
+	transition_content_held = false;
+	transition_unpin(&buf);
+	UT_ASSERT_EQ(fclose(disk), 0);
+	transition_data_fd = -1;
+	cluster_shared_config = false;
+	ClusterPcmOwnArray = saved;
+}
+
+UT_TEST(test_output_io_rechecks_hint_dirtied_current_reservation)
+{
+	check_output_io_reservation(0, true);
+	check_output_io_reservation(21, true);
+}
+
+UT_TEST(test_clean_pi_skips_output_io)
+{
+	check_output_io_reservation(0, false);
 }
 
 UT_TEST(test_unbound_fsm_output_retries_after_eio_and_writes_bytes)
@@ -12430,7 +12516,7 @@ UT_TEST(test_published_pi_handoff_busy_waits_without_republishing_or_new_request
 int
 main(void)
 {
-	UT_PLAN(240);
+	UT_PLAN(242);
 	UT_RUN(test_native_flush_refuses_cr_before_starting_io);
 	UT_RUN(test_shared_leave_releases_dirty_and_clean_x_through_exact_owner);
 	UT_RUN(test_shared_leave_write_and_sync_error_keep_x_and_mapping);
@@ -12493,6 +12579,8 @@ main(void)
 	UT_RUN(test_s08_data_retry_never_absorbs_unproved_or_stale_failure);
 	UT_RUN(test_s08_finish_retry_keeps_exact_foreign_wal_flush_evidence);
 	UT_RUN(test_unbound_fsm_output_retries_after_eio_and_writes_bytes);
+	UT_RUN(test_output_io_rechecks_hint_dirtied_current_reservation);
+	UT_RUN(test_clean_pi_skips_output_io);
 	UT_RUN(test_unbound_output_retry_keeps_native_and_pi_boundaries);
 	UT_RUN(test_real_finish_failed_flush_rethrows_without_losing_fence);
 	UT_RUN(test_real_target_prepare_traces_original_refusals_after_unlock);

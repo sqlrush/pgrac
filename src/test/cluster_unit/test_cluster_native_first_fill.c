@@ -56,6 +56,8 @@ uint32 LockBufHdr(BufferDesc *buf) { return request_header_lock(buf); }
 static unsigned ordinary_pauses, ordinary_sends, ordinary_leaves;
 static ResourceXApplyResult ordinary_wait(void);
 static unsigned ordinary_panics;
+/* This fixture registers the permanent PCM hook before ReadBuffer's guards. */
+enum { ordinary_startup_exit_count = 1 };
 /* PANIC terminates the native process without ordinary ERROR unwinding. */
 static void (*ordinary_panic_hook)(void);
 static void ordinary_report(int level)
@@ -289,6 +291,9 @@ static void
 ordinary_start(ClusterBufmgrFirstFill *read, int profile)
 {
 	EvidenceFixture unused;
+
+	cluster_pcm_lock_register_backend_exit_hook();
+	UT_ASSERT_EQ(disk_exit_count, ordinary_startup_exit_count);
 	/* Initialize the existing disk/process leaves without using their
 	 * prepared executor as the subject. Reset only this fresh test fixture. */
 	UT_ASSERT(wait_start(&unused, 0));

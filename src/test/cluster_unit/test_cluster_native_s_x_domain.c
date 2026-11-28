@@ -58,18 +58,20 @@ static void sd_panic(void)
 	/* A terminal PANIC cannot unwind through the abandoned PG_TRY frames.
 	 * Inspect both live owner arguments, then end this fresh requester. */
 	/* The inner cleanup may already have returned to the outer scope. */
-	UT_ASSERT(disk_exit_count == 1 || disk_exit_count == 2);
-	if (disk_exit_count >= 1) {
-		ClusterBufmgrFirstFill *read = (void *)DatumGetPointer(disk_exit_arguments[0]);
-		UT_ASSERT(disk_exit_callbacks[0] == cluster_bufmgr_first_fill_error);
+	int guards = disk_exit_count - ordinary_startup_exit_count;
+
+	UT_ASSERT(guards == 1 || guards == 2);
+	if (guards >= 1) {
+		ClusterBufmgrFirstFill *read = (void *)DatumGetPointer(disk_exit_arguments[ordinary_startup_exit_count]);
+		UT_ASSERT(disk_exit_callbacks[ordinary_startup_exit_count] == cluster_bufmgr_first_fill_error);
 		UT_ASSERT(read != NULL);
 		if (read != NULL) {
 			UT_ASSERT(read->buf == &request_buf && read->owner == CurrentResourceOwner);
 			UT_ASSERT(read->pending && read->delegated);
 			UT_ASSERT(memcmp(&read->request.episode, &prepared_episode, sizeof(prepared_episode)) == 0);
-			if (disk_exit_count == 2) {
-				ClusterAcquireResidentGuard *guard = (void *)DatumGetPointer(disk_exit_arguments[1]);
-				UT_ASSERT(disk_exit_callbacks[1] == cluster_bufmgr_acquire_resident_cleanup);
+			if (guards == 2) {
+				ClusterAcquireResidentGuard *guard = (void *)DatumGetPointer(disk_exit_arguments[ordinary_startup_exit_count + 1]);
+				UT_ASSERT(disk_exit_callbacks[ordinary_startup_exit_count + 1] == cluster_bufmgr_acquire_resident_cleanup);
 				UT_ASSERT(guard != NULL);
 				if (guard != NULL) {
 					UT_ASSERT(guard->original.buf == read->buf && guard->original.owner == read->owner);
@@ -222,7 +224,7 @@ static bool sd_parent(int fd, int mode)
 	UT_ASSERT_EQ(sd_panicked, sd_domain == SD_FREEZE && sd_cut == 3);
 	UT_ASSERT_EQ(ordinary_panics, sd_panicked ? 1 : 0);
 	UT_ASSERT_EQ(ordinary_leaves, sd_panicked ? 0 : 1);
-	UT_ASSERT_EQ(disk_exit_count, sd_panicked ? 1 : 0);
+	UT_ASSERT_EQ(disk_exit_count, ordinary_startup_exit_count + (sd_panicked ? 1 : 0));
 	UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0);
 	UT_ASSERT_EQ(cluster_pcm_own_delivery_attempt_get(0), sd_panicked ? 1 : 0);
 	if (sd_domain == SD_UNAVAILABLE) UT_ASSERT_EQ(ordinary_pauses, sd_cancel_wait ? ordinary_pause_limit : 3);

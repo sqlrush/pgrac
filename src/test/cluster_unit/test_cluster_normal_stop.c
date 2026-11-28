@@ -72,7 +72,8 @@ static bool local_idle;
 static ClusterNormalStopPollResult ctrc_observation;
 static int identity_lock_countdown;
 static uint8 identity_root[CLUSTER_UNDO_ROOT_DESCRIPTOR_BYTES];
-static TimestampTz fixture_now = 1000000;
+static uint64 fixture_now = 1000000; /* local monotonic microseconds */
+static int64 fixture_wall_offset;
 /* Module result/lock boundaries are fixtures here; each underlying original
  * table observer has its own real-C producer/retirement tests. */
 static ClusterNormalStopPollResult module_results[14];
@@ -557,6 +558,7 @@ reset_region(void)
 	ctrc_observation = CLUSTER_NORMAL_STOP_READY;
 	identity_lock_countdown = 0;
 	fixture_now = 1000000;
+	fixture_wall_offset = 0;
 	memset(cl_normal_stop_front_inbox, 0, sizeof(cl_normal_stop_front_inbox));
 	cl_normal_stop_front_read_pending = false;
 	cl_normal_stop_post_read_pending = false;
@@ -1731,6 +1733,12 @@ int cluster_lms_workers = 8;
 int MyProcPid = 2345;
 TimestampTz
 GetCurrentTimestamp(void)
+{
+	return (TimestampTz)fixture_now + fixture_wall_offset;
+}
+
+uint64
+cluster_storage_quorum_now_us(void)
 {
 	return fixture_now;
 }
@@ -4124,6 +4132,87 @@ UT_TEST(test_tail_timer_never_consumes_stopped_or_early_peer_acks)
 	fixture_now = deadline;
 	UT_ASSERT(!cluster_normal_stop_checkpoint_tail_begin(&plan, NULL));
 	UT_ASSERT_EQ(cluster_normal_stop_failure(), CLUSTER_NORMAL_STOP_FAILURE_DEADLINE);
+}
+
+UT_TEST(test_wall_steps_do_not_move_front_cut)
+{
+	for (int sign = -1; sign <= 1; sign += 2) {
+		ClusterPhase1FullStopPlan plan;
+		uint64 deadline, nonce;
+
+		reset_identity();
+		front_local_postmaster_cut(true);
+		fixture_now = UINT64_C(100000000);
+		fixture_wall_offset = INT64CONST(5000000);
+		pg_atomic_write_u64(&cl_state->leave_attempt_nonce, fixture_now);
+		UT_ASSERT_EQ(cluster_normal_stop_fronts_poll(&plan, NULL), CLUSTER_NORMAL_STOP_PENDING);
+		deadline = cl_state->barrier_deadline_us;
+		nonce = pg_atomic_read_u64(&cl_state->leave_attempt_nonce);
+		UT_ASSERT(nonce != 0 && nonce != UINT64_MAX && nonce != fixture_now);
+		UT_ASSERT_EQ(deadline, fixture_now + (uint64)cluster_clean_leave_drain_timeout_ms * 1000);
+
+		fixture_wall_offset += sign * INT64CONST(30000000);
+		fixture_now++;
+		UT_ASSERT_EQ(cluster_normal_stop_fronts_poll(&plan, NULL), CLUSTER_NORMAL_STOP_PENDING);
+		UT_ASSERT_EQ(cl_state->barrier_deadline_us, deadline);
+		UT_ASSERT_EQ(pg_atomic_read_u64(&cl_state->leave_attempt_nonce), nonce);
+		fixture_now = deadline;
+		UT_ASSERT_EQ(cluster_normal_stop_fronts_poll(&plan, NULL), CLUSTER_NORMAL_STOP_INVALID);
+		UT_ASSERT_EQ(cluster_normal_stop_failure(), CLUSTER_NORMAL_STOP_FAILURE_DEADLINE);
+	}
+}
+
+UT_TEST(test_wall_steps_do_not_move_checkpoint_tail)
+{
+	for (int sign = -1; sign <= 1; sign += 2) {
+		ClusterPhase1FullStopPlan plan;
+		uint64 deadline, nonce;
+
+		seed_at_checkpoint(&plan);
+		fixture_now = UINT64_C(100000000);
+		fixture_wall_offset = INT64CONST(5000000);
+		nonce = plan.attempt_nonce;
+		UT_ASSERT(cluster_normal_stop_checkpoint_tail_begin(&plan, NULL));
+		deadline = plan.absolute_deadline_us;
+		UT_ASSERT_EQ(deadline, fixture_now + (uint64)cluster_clean_leave_drain_timeout_ms * 1000);
+		fixture_wall_offset += sign * INT64CONST(30000000);
+		fixture_now++;
+		UT_ASSERT(cluster_normal_stop_checkpoint_tail_begin(&plan, NULL));
+		UT_ASSERT_EQ(cl_normal_stop->post_checkpoint_deadline_us, deadline);
+		UT_ASSERT_EQ(plan.absolute_deadline_us, deadline);
+		UT_ASSERT_EQ(plan.attempt_nonce, nonce);
+		fixture_now = deadline;
+		UT_ASSERT(!cluster_normal_stop_checkpoint_tail_begin(&plan, NULL));
+		UT_ASSERT_EQ(cluster_normal_stop_failure(), CLUSTER_NORMAL_STOP_FAILURE_DEADLINE);
+	}
+}
+
+UT_TEST(test_unavailable_clock_cannot_start_or_extend_stop)
+{
+	for (int armed = 0; armed <= 1; armed++) {
+		ClusterPhase1FullStopPlan plan;
+
+		reset_identity();
+		front_local_postmaster_cut(true);
+		if (armed)
+			UT_ASSERT_EQ(cluster_normal_stop_fronts_poll(&plan, NULL), CLUSTER_NORMAL_STOP_PENDING);
+		fixture_now = 0;
+		fixture_wall_offset = INT64CONST(2000000);
+		UT_ASSERT_EQ(cluster_normal_stop_fronts_poll(&plan, NULL), CLUSTER_NORMAL_STOP_INVALID);
+		UT_ASSERT(cluster_normal_stop_failure() != CLUSTER_NORMAL_STOP_FAILURE_NONE);
+		if (!armed)
+			UT_ASSERT_EQ(cl_state->barrier_deadline_us, 0);
+
+		seed_at_checkpoint(&plan);
+		if (armed)
+			UT_ASSERT(cluster_normal_stop_checkpoint_tail_begin(&plan, NULL));
+		fixture_now = 0;
+		fixture_wall_offset = INT64CONST(2000000);
+		UT_ASSERT(!cluster_normal_stop_checkpoint_tail_begin(&plan, NULL));
+		UT_ASSERT(cluster_normal_stop_failure() != CLUSTER_NORMAL_STOP_FAILURE_NONE);
+		if (!armed)
+			UT_ASSERT_EQ(cl_normal_stop->post_checkpoint_deadline_us, 0);
+	}
 }
 
 UT_TEST(test_post_arm_cannot_start_or_reset_the_checkpoint_tail)
@@ -6600,7 +6689,10 @@ main(void)
 		UT_DONE();
 		return ut_failed_count != 0;
 	}
-	UT_PLAN(168);
+	UT_PLAN(171);
+	UT_RUN(test_wall_steps_do_not_move_front_cut);
+	UT_RUN(test_wall_steps_do_not_move_checkpoint_tail);
+	UT_RUN(test_unavailable_clock_cannot_start_or_extend_stop);
 	UT_RUN(test_normal_stop_peer_trace_is_default_off_and_observes_exact_bits);
 	UT_RUN(test_pre_front_buffer_observation_never_advances_cut);
 	UT_RUN(test_original_continuation_gate_ends_at_seal_or_original_deadline);

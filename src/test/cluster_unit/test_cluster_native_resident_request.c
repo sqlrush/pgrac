@@ -1,5 +1,6 @@
 /* Resident N/CURRENT and N/PI read request responsibility. Actual native,
  * PCM, wire and LMS bodies; authenticated peers and interrupts are leaves. */
+#define PCM_FORKED_WAIT_TEST
 #define NATIVE_RESIDENT_REQUEST_COMPOSITION
 #include "test_cluster_native_first_fill_fixture.inc"
 #undef NATIVE_RESIDENT_REQUEST_COMPOSITION
@@ -150,14 +151,15 @@ UT_TEST(test_resident_empty_wait_slices_keep_one_request)
 	UT_ASSERT_EQ(ordinary_sends, 1); resident_unchanged_bytes();
 	cluster_gcs_block_first_fill_end(&request); complete_idle();
 }
+#include "test_cluster_pcm_wait_foreign_pin.h"
+
 static sigjmp_buf resident_wait_exit;
+static bool resident_table_full;
+static bool resident_wait_fatal;
 
 static void
-exit_during_resident_wait_enrollment(void)
+resident_exit_callbacks(void)
 {
-	UT_ASSERT_EQ(fake_lwlock_depth, 0);
-	UT_ASSERT(fake_cv_prepared);
-	UT_ASSERT_EQ(pg_atomic_read_u32(&request_entry()->wait_refcount), 1);
 	while (disk_exit_count > 0) {
 		int slot = --disk_exit_count;
 		disk_exit_callbacks[slot](1, disk_exit_arguments[slot]);
@@ -165,11 +167,34 @@ exit_during_resident_wait_enrollment(void)
 	siglongjmp(resident_wait_exit, 1);
 }
 
-UT_TEST(test_resident_wait_exit_releases_only_its_enrollment)
+static void
+resident_exit_full(void)
+{
+	resident_table_full = true;
+	resident_exit_callbacks();
+}
+
+static void
+resident_unused_exit_slot(int code, Datum arg)
+{
+}
+
+
+static void
+exit_during_resident_wait_enrollment(void)
+{
+	UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	UT_ASSERT(fake_cv_prepared);
+	UT_ASSERT_EQ(pg_atomic_read_u32(&request_entry()->wait_refcount), 1);
+	if (!resident_wait_fatal)
+		ereport_domain(ERROR, TEXTDOMAIN, (errcode(ERRCODE_QUERY_CANCELED), errmsg("fixture canceled resident wait")));
+	resident_exit_callbacks();
+}
+
+static void
+exercise_resident_wait_exit(bool fatal)
 {
 	ClusterGcsFirstFill request;
-	PcmEntryRef other;
-	PcmEntryAcquireResult acquired;
 	sigjmp_buf *saved_stack = PG_exception_stack;
 	ErrorContextCallback *saved_context = error_context_stack;
 	uint32 pins;
@@ -177,26 +202,50 @@ UT_TEST(test_resident_wait_exit_releases_only_its_enrollment)
 	resident_start(&request, 2);
 	RESIDENT_REQUIRE_EQ(cluster_gcs_block_resident_read_begin(&request_buf, &request_base,
 		request_token, &request), RESOURCE_X_APPLY_APPLIED);
-	UT_ASSERT_EQ(disk_exit_count, 0);
-	UT_ASSERT(pcm_entry_ref_acquire(&request_base.tag, false, &other, &acquired));
+	IsUnderPostmaster = true;
+	cluster_pcm_lock_register_backend_exit_hook();
+	UT_ASSERT_EQ(disk_exit_count, 1);
+	while (disk_exit_count < lengthof(disk_exit_callbacks))
+		before_shmem_exit(resident_unused_exit_slot, 0);
+	foreign_pin_acquire(&request_base.tag);
 	pins = pg_atomic_read_u32(&request_entry()->pin_count);
 	UT_ASSERT_EQ(pg_atomic_read_u32(&request_entry()->wait_refcount), 0);
 	fake_cv_prepare_hook = exit_during_resident_wait_enrollment;
+	resident_wait_fatal = fatal;
+	resident_table_full = false;
+	disk_exit_full = resident_exit_full;
+	fake_error_use_pg_exception_stack = true;
 	if (sigsetjmp(resident_wait_exit, 0) == 0) {
-		(void)cluster_pcm_lock_resource_x_requester_acquire_wait_exact(
-			&request.observation, &request.episode);
-		UT_ASSERT(false);
-	}
+		PG_TRY();
+		{
+			(void)cluster_pcm_lock_resource_x_requester_acquire_wait_exact(
+				&request.observation, &request.episode);
+			UT_ASSERT(false);
+		}
+		PG_CATCH();
+		{
+			UT_ASSERT(!fatal);
+			UT_ASSERT_EQ(fake_last_sqlerrcode, ERRCODE_QUERY_CANCELED);
+		}
+		PG_END_TRY();
+	} else
+		UT_ASSERT(fatal);
+	fake_error_use_pg_exception_stack = false;
+	UT_ASSERT(!resident_table_full);
 	PG_exception_stack = saved_stack;
 	error_context_stack = saved_context;
 	UT_ASSERT(!fake_cv_prepared);
 	UT_ASSERT_EQ(pg_atomic_read_u32(&request_entry()->pin_count), pins);
 	UT_ASSERT_EQ(pg_atomic_read_u32(&request_entry()->wait_refcount), 0);
-	UT_ASSERT_EQ(disk_exit_count, 0);
-	pcm_entry_ref_release(&other);
+	UT_ASSERT_EQ(disk_exit_count, fatal ? 0 : lengthof(disk_exit_callbacks));
+	disk_exit_count = 1;
+	foreign_pin_release();
 	cluster_gcs_block_first_fill_end(&request);
 	complete_idle();
 }
+
+UT_TEST(test_resident_wait_error_releases_only_its_enrollment) { exercise_resident_wait_exit(false); }
+UT_TEST(test_resident_wait_exit_releases_only_its_enrollment) { exercise_resident_wait_exit(true); }
 
 UT_TEST(test_resident_completion_during_wait_enrollment_is_not_lost)
 {
@@ -555,7 +604,8 @@ int
 main(void)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
-	UT_PLAN(22);
+	share_wait_entries();
+	UT_PLAN(23);
 	UT_RUN(test_resident_current_and_PI_issue_once_and_passively_join);
 	UT_RUN(test_resident_empty_wait_slices_keep_one_request);
 	UT_RUN(test_resident_completion_during_wait_enrollment_is_not_lost);
@@ -577,6 +627,7 @@ main(void)
 	UT_RUN(test_resident_PI_DATA_progress_allows_same_episode_one_REQUEST);
 	UT_RUN(test_resident_PI_valid_local_body_precedes_the_only_REQUEST);
 	UT_RUN(test_resident_PI_capture_wait_turnover_and_ERROR_keep_original_duty);
+	UT_RUN(test_resident_wait_error_releases_only_its_enrollment);
 	UT_RUN(test_resident_wait_exit_releases_only_its_enrollment);
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;

@@ -5736,6 +5736,7 @@ test_cluster_pcm_lock test_cluster_pcm_object_retire test_cluster_pcm_stop_cv te
 		$(CLUSTER_UNIT_PORT_LIBS) -o $@
 
 test_cluster_pcm_stop_cv: $(top_srcdir)/src/backend/storage/lmgr/condition_variable.c
+test_cluster_pcm_wait_exit test_cluster_native_resident_request: test_cluster_pcm_wait_foreign_pin.h
 
 # spec-2.36a C1/D5a: the real cluster_pcm_own object is linked against a
 # fake shmem region.  The test also reads the production bufmgr source through

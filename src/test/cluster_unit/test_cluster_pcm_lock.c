@@ -173,14 +173,20 @@ static void (*structural_master_ack_hook)(void);
 /* Controlled IPC leaf, with the same strict LIFO rule as native ipc.c.
  * The real PG_ENSURE_ERROR_CLEANUP macros use this stack. */
 #include "storage/ipc.h"
-static pg_on_exit_callback disk_exit_callbacks[64];
-static Datum disk_exit_arguments[64];
+/* Match ipc.c's per-process before_shmem_exit capacity. */
+static pg_on_exit_callback disk_exit_callbacks[20];
+static Datum disk_exit_arguments[lengthof(disk_exit_callbacks)];
+static void (*disk_exit_full)(void);
 static int disk_exit_count, disk_exit_lifo_errors;
 
 void
 before_shmem_exit(pg_on_exit_callback callback, Datum arg)
 {
-	if (disk_exit_count >= lengthof(disk_exit_callbacks)) abort();
+	if (disk_exit_count == lengthof(disk_exit_callbacks)) {
+		if (disk_exit_full != NULL)
+			disk_exit_full();
+		abort();
+	}
 	disk_exit_callbacks[disk_exit_count] = callback;
 	disk_exit_arguments[disk_exit_count++] = arg;
 }
@@ -590,10 +596,19 @@ static union {
 	char data[2883584];
 } fake_pcm_header;
 
-static union {
+union FakePcmEntries {
 	uint64 force_align;
 	char data[FAKE_PCM_MAX_ENTRIES][FAKE_PCM_ENTRY_BYTES];
-} fake_pcm_entries;
+};
+#ifdef PCM_FORKED_WAIT_TEST
+/* Composed fixtures keep their normal private table unless a wait-exit
+ * test explicitly maps it for the second pin holder. */
+static union FakePcmEntries private_pcm_entries;
+static union FakePcmEntries *shared_pcm_entries = &private_pcm_entries;
+#define fake_pcm_entries (*shared_pcm_entries)
+#else
+static union FakePcmEntries fake_pcm_entries;
+#endif
 
 static char fake_pcm_htab_token;
 static bool fake_pcm_header_found = false;
@@ -759,6 +774,8 @@ pg_re_throw(void)
 {
 	if (PG_exception_stack != NULL)
 		siglongjmp(*PG_exception_stack, 1);
+	if (ut_ereport_jump_armed)
+		siglongjmp(ut_ereport_jump, 1);
 	abort();
 }
 
@@ -1493,7 +1510,7 @@ errfinish(const char *filename pg_attribute_unused(), int lineno pg_attribute_un
 		  const char *funcname pg_attribute_unused())
 {
 	ut_ereport_fired_count++;
-	if (fake_error_use_pg_exception_stack && PG_exception_stack != NULL)
+	if ((fake_error_use_pg_exception_stack || ut_ereport_jump_armed) && PG_exception_stack != NULL)
 		siglongjmp(*PG_exception_stack, 1);
 	if (ut_ereport_jump_armed)
 		siglongjmp(ut_ereport_jump, 1);
@@ -1982,13 +1999,13 @@ UT_TEST(test_pcm_d2_cv_wait_holds_pin_and_exact_wait_reference)
 		= sleep != NULL ? strstr(sleep, "pcm_entry_ref_identity_exact(&wait_context->ref)") : NULL;
 	UT_ASSERT_NOT_NULL(revalidate);
 
-	wrapper = revalidate != NULL ? strstr(revalidate, "\npcm_lock_acquire_local(") : NULL;
+	wrapper = revalidate != NULL ? strstr(revalidate, "\npcm_lock_acquire_local_wait(") : NULL;
 	UT_ASSERT_NOT_NULL(wrapper);
 	UT_ASSERT_NOT_NULL(wrapper != NULL
-						   ? strstr(wrapper, "pcm_entry_ref_acquire(&tag, true, &wait_context.ref,")
+						   ? strstr(wrapper, "pcm_entry_ref_acquire(&tag, true, &wait_context->ref,")
 						   : NULL);
 	finally_cleanup = wrapper != NULL
-						  ? strstr(wrapper, "pcm_entry_wait_context_cleanup(&wait_context);")
+						  ? strstr(wrapper, "pcm_entry_wait_context_cleanup(wait_context);")
 						  : NULL;
 	UT_ASSERT_NOT_NULL(finally_cleanup);
 	UT_ASSERT(finally_cleanup != NULL && wrapper != NULL && finally_cleanup > wrapper);

@@ -24,25 +24,36 @@
 #include "storage/ipc.h"
 
 int pcm_fixture_main(void);
+bool pcm_fixture_cancel_sleep(void);
+void pcm_fixture_prepare_sleep(ConditionVariable *cv);
 void pcm_fixture_sleep(ConditionVariable *cv, uint32 wait_event_info);
 bool pcm_fixture_timed_sleep(ConditionVariable *cv, long timeout, uint32 wait_event_info);
 
+#define ConditionVariablePrepareToSleep pcm_fixture_prepare_sleep
+#define ConditionVariableCancelSleep pcm_fixture_cancel_sleep
+#define PCM_FORKED_WAIT_TEST
 #define main pcm_fixture_main
 #define ConditionVariableSleep pcm_fixture_sleep
 #define ConditionVariableTimedSleep pcm_fixture_timed_sleep
 #include "test_cluster_pcm_lock.c"
+#undef ConditionVariablePrepareToSleep
+#undef ConditionVariableCancelSleep
 #undef main
 #undef ConditionVariableSleep
 #undef ConditionVariableTimedSleep
 
+#include "test_cluster_pcm_wait_foreign_pin.h"
+
 static int persistent_callback_count;
-static enum { WAIT_RETURN, WAIT_ERROR, WAIT_FATAL } wait_exit;
+static bool table_full;
+static enum { WAIT_RETURN, WAIT_ERROR, WAIT_FATAL, WAIT_PREPARE_ERROR } wait_exit;
 static sigjmp_buf fatal_return;
 static bool exit_boundary_seen;
 static struct StopPcmEntryLayout *wait_entry;
 static struct StopPcmEntryLayout expected_entry;
-static PcmEntryRef other_owner_pin;
 static int cancel_count_at_exit;
+static struct StopPcmEntryLayout *nested_outer, *nested_inner;
+static unsigned nested_cancels;
 
 static void
 run_exit_callbacks(void)
@@ -56,7 +67,6 @@ run_exit_callbacks(void)
 static void
 wait_exit_boundary(ConditionVariable *cv)
 {
-	PcmEntryAcquireResult acquired;
 	long i;
 
 	if (wait_exit == WAIT_RETURN)
@@ -76,21 +86,41 @@ wait_exit_boundary(ConditionVariable *cv)
 	UT_ASSERT_EQ(pg_atomic_read_u32(&wait_entry->pin_count), 1);
 	UT_ASSERT_EQ(pg_atomic_read_u32(&wait_entry->wait_refcount), 1);
 	/* Another owner's exact pin must survive the exiting waiter's cleanup. */
-	UT_ASSERT(pcm_entry_ref_acquire(&wait_entry->tag, false, &other_owner_pin, &acquired));
+	foreign_pin_acquire(&wait_entry->tag);
 	expected_entry = *wait_entry;
 	pg_atomic_write_u32(&expected_entry.pin_count, 1);
 	pg_atomic_write_u32(&expected_entry.wait_refcount, 0);
 	cancel_count_at_exit = fake_cv_cancel_count;
-	if (wait_exit == WAIT_ERROR)
-		pg_re_throw();
+	if (wait_exit == WAIT_ERROR || wait_exit == WAIT_PREPARE_ERROR) {
+		fake_error_use_pg_exception_stack = true;
+		ereport(ERROR, (errcode(ERRCODE_QUERY_CANCELED), errmsg("fixture canceled PCM wait")));
+	}
 	/* proc_exit does not unwind PG_TRY/PG_FINALLY. */
 	run_exit_callbacks();
 	siglongjmp(fatal_return, 1);
 }
 
 void
+ConditionVariablePrepareToSleep(ConditionVariable *cv)
+{
+	pcm_fixture_prepare_sleep(cv);
+	if (wait_exit == WAIT_PREPARE_ERROR)
+		wait_exit_boundary(cv);
+}
+
+void
 ConditionVariableSleep(ConditionVariable *cv, uint32 wait_event_info)
 {
+	if (nested_outer != NULL) {
+		if (cv == &nested_outer->wait_cv)
+			cluster_pcm_lock_acquire(nested_inner->tag, PCM_LOCK_MODE_X);
+		else {
+			UT_ASSERT(cv == &nested_inner->wait_cv);
+			UT_ASSERT_EQ(disk_exit_count, persistent_callback_count);
+			run_exit_callbacks();
+			siglongjmp(fatal_return, 1);
+		}
+	}
 	wait_exit_boundary(cv);
 	pcm_fixture_sleep(cv, wait_event_info);
 }
@@ -102,6 +132,97 @@ ConditionVariableTimedSleep(ConditionVariable *cv, long timeout, uint32 wait_eve
 	return pcm_fixture_timed_sleep(cv, timeout, wait_event_info);
 }
 
+bool
+ConditionVariableCancelSleep(void)
+{
+	if (nested_outer != NULL) {
+		/* At the second cancellation the inner owner must already be gone. */
+		UT_ASSERT_EQ(pg_atomic_read_u32(&nested_outer->wait_refcount), 1);
+		UT_ASSERT_EQ(pg_atomic_read_u32(&nested_outer->pin_count), 2);
+		UT_ASSERT_EQ(pg_atomic_read_u32(&nested_inner->wait_refcount), nested_cancels ? 0 : 1);
+		UT_ASSERT_EQ(pg_atomic_read_u32(&nested_inner->pin_count), nested_cancels ? 1 : 2);
+		nested_cancels++;
+	}
+	return pcm_fixture_cancel_sleep();
+}
+
+UT_TEST(test_nested_stack_waits_exit_in_reverse_order)
+{
+	BufferTag outer_tag = make_tag(15), inner_tag = make_tag(16);
+	PcmEntryAcquireResult acquired;
+	PcmEntryRef outer_pin, inner_pin;
+	sigjmp_buf *saved_stack = PG_exception_stack;
+
+	reset_fake_pcm_runtime(4);
+	cluster_pcm_lock_acquire(outer_tag, PCM_LOCK_MODE_X);
+	cluster_pcm_lock_acquire(inner_tag, PCM_LOCK_MODE_X);
+	UT_ASSERT(pcm_entry_ref_acquire(&outer_tag, false, &outer_pin, &acquired));
+	UT_ASSERT(pcm_entry_ref_acquire(&inner_tag, false, &inner_pin, &acquired));
+	nested_outer = (void *)outer_pin.entry;
+	nested_inner = (void *)inner_pin.entry;
+	nested_cancels = 0;
+	cluster_node_id = 1;
+	if (sigsetjmp(fatal_return, 0) == 0)
+		cluster_pcm_lock_acquire(outer_tag, PCM_LOCK_MODE_X);
+	PG_exception_stack = saved_stack;
+	UT_ASSERT_EQ(nested_cancels, 2);
+	UT_ASSERT_EQ(pg_atomic_read_u32(&nested_outer->pin_count), 1);
+	UT_ASSERT_EQ(pg_atomic_read_u32(&nested_outer->wait_refcount), 0);
+	UT_ASSERT_EQ(pg_atomic_read_u32(&nested_inner->pin_count), 1);
+	UT_ASSERT_EQ(pg_atomic_read_u32(&nested_inner->wait_refcount), 0);
+	nested_outer = nested_inner = NULL;
+	pcm_entry_ref_release(&outer_pin);
+	pcm_entry_ref_release(&inner_pin);
+	disk_exit_count = persistent_callback_count;
+}
+
+static void
+exit_table_full(void)
+{
+	table_full = true;
+	run_exit_callbacks();
+	siglongjmp(fatal_return, 1);
+}
+
+static void
+unused_exit_slot(int code, Datum arg)
+{
+}
+
+static void
+fill_exit_table(void)
+{
+	while (disk_exit_count < lengthof(disk_exit_callbacks))
+		before_shmem_exit(unused_exit_slot, 0);
+}
+
+UT_TEST(test_first_registration_failure_owns_no_shared_pin)
+{
+	BufferTag tag = make_tag(14);
+	PcmEntryRef other;
+	PcmEntryAcquireResult acquired;
+	struct StopPcmEntryLayout *entry;
+	sigjmp_buf *saved_stack = PG_exception_stack;
+
+	reset_fake_pcm_runtime(4);
+	IsUnderPostmaster = true;
+	MyBackendType = B_BACKEND;
+	UT_ASSERT(pcm_entry_ref_acquire(&tag, true, &other, &acquired));
+	entry = (void *)other.entry;
+	foreign_pin_acquire(&tag);
+	pcm_entry_ref_release(&other);
+	fill_exit_table();
+	disk_exit_full = exit_table_full;
+	if (sigsetjmp(fatal_return, 0) == 0)
+		cluster_pcm_lock_acquire(tag, PCM_LOCK_MODE_X);
+	PG_exception_stack = saved_stack;
+	UT_ASSERT(table_full);
+	UT_ASSERT_EQ(disk_exit_count, 0);
+	UT_ASSERT_EQ(pg_atomic_read_u32(&entry->pin_count), 1);
+	UT_ASSERT_EQ(pg_atomic_read_u32(&entry->wait_refcount), 0);
+	foreign_pin_release();
+}
+
 static void
 exercise_wait_exit(void (*body)(void), int mode)
 {
@@ -110,10 +231,11 @@ exercise_wait_exit(void (*body)(void), int mode)
 	ErrorContextCallback *saved_error_context = error_context_stack;
 	volatile bool caught = false;
 
+	fill_exit_table();
+	table_full = false;
 	wait_exit = mode;
 	exit_boundary_seen = false;
 	wait_entry = NULL;
-	memset(&other_owner_pin, 0, sizeof(other_owner_pin));
 	PG_exception_stack = &error_return;
 	if (sigsetjmp(error_return, 0) == 0) {
 		if (sigsetjmp(fatal_return, 0) == 0)
@@ -124,12 +246,16 @@ exercise_wait_exit(void (*body)(void), int mode)
 		caught = true;
 	PG_exception_stack = saved_exception_stack;
 	error_context_stack = saved_error_context;
-	if (mode == WAIT_FATAL) {
+	fake_error_use_pg_exception_stack = false;
+	UT_ASSERT(!table_full);
+	if ((mode == WAIT_ERROR || mode == WAIT_PREPARE_ERROR) && !table_full)
+		UT_ASSERT_EQ(fake_last_sqlerrcode, ERRCODE_QUERY_CANCELED);
+	if (mode == WAIT_FATAL || table_full)
 		UT_ASSERT_EQ(disk_exit_count, 0);
-		/* Resume the harness as a new process, retaining its permanent hook. */
-		disk_exit_count = persistent_callback_count;
-	}
-	UT_ASSERT_EQ(disk_exit_count, persistent_callback_count);
+	else
+		UT_ASSERT_EQ(disk_exit_count, lengthof(disk_exit_callbacks));
+	/* Continue with the same startup hook, as in a fresh fixture process. */
+	disk_exit_count = persistent_callback_count;
 	UT_ASSERT_EQ(caught, mode != WAIT_RETURN);
 	UT_ASSERT_EQ(exit_boundary_seen, mode != WAIT_RETURN);
 	UT_ASSERT(!fake_cv_prepared);
@@ -139,10 +265,50 @@ exercise_wait_exit(void (*body)(void), int mode)
 		UT_ASSERT_EQ(fake_cv_cancel_count, cancel_count_at_exit + 1);
 		/* No holder, intent, round, transport or other owner's state changed. */
 		UT_ASSERT_EQ(memcmp(wait_entry, &expected_entry, sizeof(expected_entry)), 0);
-		pcm_entry_ref_release(&other_owner_pin);
+		foreign_pin_release();
 		UT_ASSERT_EQ(pg_atomic_read_u32(&wait_entry->pin_count), 0);
 	}
 	UT_ASSERT_EQ(fake_lwlock_depth, 0);
+}
+
+UT_TEST(test_wait_reference_overflow_cleans_only_acquired_pin)
+{
+	BufferTag tag = make_tag(17);
+	struct StopPcmEntryLayout *entry;
+	volatile bool caught = false;
+
+	wait_exit = WAIT_RETURN;
+	reset_fake_pcm_runtime(4);
+	cluster_pcm_lock_acquire(tag, PCM_LOCK_MODE_X);
+	entry = hash_search((HTAB *)&fake_pcm_htab_token, &tag, HASH_FIND, NULL);
+	foreign_pin_acquire(&tag);
+	/* Registration itself raises ERROR before taking a wait reference. */
+	pg_atomic_write_u32(&entry->wait_refcount, UINT32_MAX);
+	cluster_node_id = 1;
+	fake_error_use_pg_exception_stack = true;
+	PG_TRY();
+	{
+		cluster_pcm_lock_acquire(tag, PCM_LOCK_MODE_X);
+	}
+	PG_CATCH();
+	{
+		caught = true;
+	}
+	PG_END_TRY();
+	fake_error_use_pg_exception_stack = false;
+	UT_ASSERT(caught);
+	UT_ASSERT_EQ(fake_last_sqlerrcode, ERRCODE_DATA_CORRUPTED);
+	UT_ASSERT_EQ(pg_atomic_read_u32(&entry->wait_refcount), UINT32_MAX);
+	UT_ASSERT_EQ(pg_atomic_read_u32(&entry->pin_count), 1);
+	UT_ASSERT(!fake_cv_prepared);
+	foreign_pin_release();
+	UT_ASSERT_EQ(pg_atomic_read_u32(&entry->pin_count), 0);
+}
+
+UT_TEST(test_error_during_bootstrap_cv_enrollment)
+{
+	exercise_wait_exit(test_resource_x_round_wait_rechecks_progress_in_finite_slices,
+					   WAIT_PREPARE_ERROR);
 }
 
 #define WAIT_EXIT_TESTS(name, body) \
@@ -182,30 +348,38 @@ UT_TEST(test_exit_after_blocked_probe_preserves_another_pin)
 	pcm_entry_ref_release(&other);
 }
 
-UT_TEST(test_only_executor_processes_register_once)
+UT_TEST(test_process_hook_precedes_temporary_guards)
 {
+	/* A standalone backend has not acquired a BackendId at BaseInit. */
 	MyBackendId = InvalidBackendId;
-	MyBackendType = B_LMS_WORKER;
+	MyBackendType = B_BACKEND;
 	IsUnderPostmaster = false;
 	cluster_pcm_lock_register_backend_exit_hook();
+	UT_ASSERT_EQ(disk_exit_count, 1);
+	before_shmem_exit(unused_exit_slot, 42);
+	/* Idempotent for backend, worker and auxiliary startup. */
 	IsUnderPostmaster = true;
-	MyBackendType = B_LMON;
+	MyBackendType = B_BG_WORKER;
 	cluster_pcm_lock_register_backend_exit_hook();
-	UT_ASSERT_EQ(disk_exit_count, 0);
 	MyBackendType = B_LMS_WORKER;
 	cluster_pcm_lock_register_backend_exit_hook();
 	MyBackendId = 1;
 	MyBackendType = B_BACKEND;
 	cluster_pcm_lock_register_backend_exit_hook();
-	UT_ASSERT_EQ(disk_exit_count, 1);
+	UT_ASSERT_EQ(disk_exit_count, 2);
+	UT_ASSERT(disk_exit_callbacks[disk_exit_count - 1] == unused_exit_slot);
+	if (disk_exit_callbacks[disk_exit_count - 1] == unused_exit_slot)
+		cancel_before_shmem_exit(unused_exit_slot, 42);
 	persistent_callback_count = disk_exit_count;
 }
 
 int
 main(void)
 {
-	UT_PLAN(14);
-	UT_RUN(test_only_executor_processes_register_once);
+	share_wait_entries();
+	UT_PLAN(18);
+	UT_RUN(test_first_registration_failure_owns_no_shared_pin);
+	UT_RUN(test_process_hook_precedes_temporary_guards);
 	UT_RUN(compatible_return);
 	UT_RUN(compatible_error);
 	UT_RUN(compatible_fatal);
@@ -218,6 +392,10 @@ main(void)
 	UT_RUN(install_return);
 	UT_RUN(install_error);
 	UT_RUN(install_fatal);
+	UT_RUN(test_error_during_bootstrap_cv_enrollment);
+	UT_RUN(test_wait_reference_overflow_cleans_only_acquired_pin);
+	wait_exit = WAIT_RETURN;
+	UT_RUN(test_nested_stack_waits_exit_in_reverse_order);
 	UT_RUN(test_exit_after_blocked_probe_preserves_another_pin);
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;

@@ -5792,10 +5792,26 @@ pcm_resource_x_snapshot_locked(const struct GrdEntry *entry, ResourceXExecutorSn
 }
 
 typedef struct PcmEntryWaitContext {
+	struct PcmEntryWaitContext *previous;
 	PcmEntryRef ref;
 	bool cv_prepared;
 	bool wait_registered;
 } PcmEntryWaitContext;
+
+/* Each stack wait context belongs to the caller of its PG_TRY frame, so its
+ * ownership fields remain defined after siglongjmp.
+ * Only active stack waits are linked. The split-phase executor has its own
+ * process-lifetime context and is cleaned after them. */
+static PcmEntryWaitContext *pcm_process_wait_stack;
+static bool pcm_wait_exit_hook_registered;
+
+static void
+pcm_entry_wait_push(PcmEntryWaitContext *context)
+{
+	cluster_pcm_lock_register_backend_exit_hook();
+	context->previous = pcm_process_wait_stack;
+	pcm_process_wait_stack = context;
+}
 
 static bool
 pcm_entry_ref_identity_exact(const PcmEntryRef *ref)
@@ -5881,15 +5897,16 @@ pcm_entry_wait_context_cleanup(PcmEntryWaitContext *context)
 {
 	if (context == NULL)
 		return;
-	pcm_entry_wait_context_cancel_wait(context);
+	/* Pop before calling a release that can report corrupt shared state:
+	 * a second ERROR must never leave a pointer to an unwound frame. */
+	if (pcm_process_wait_stack == context) {
+		pcm_process_wait_stack = context->previous;
+		context->previous = NULL;
+	}
+	if (context->cv_prepared || context->wait_registered)
+		pcm_entry_wait_context_cancel_wait(context);
 	if (context->ref.pinned)
 		pcm_entry_ref_release(&context->ref);
-}
-
-static void
-pcm_entry_wait_before_shmem_exit(int code pg_attribute_unused(), Datum arg)
-{
-	pcm_entry_wait_context_cleanup((PcmEntryWaitContext *)DatumGetPointer(arg));
 }
 
 static bool
@@ -5924,7 +5941,6 @@ cluster_pcm_lock_check_shutdown_wait(void)
  * but retain only the exact pinned handle and logical Resource-X identity. */
 static PcmEntryWaitContext pcm_resource_x_executor_wait_context;
 static ResourceXAcquisitionRef pcm_resource_x_executor_wait_ref;
-static bool pcm_resource_x_executor_exit_hook_registered;
 
 static bool
 pcm_resource_x_executor_wait_ref_exact(const ResourceXAcquisitionRef *ref)
@@ -5948,6 +5964,8 @@ static void
 pcm_resource_x_executor_before_shmem_exit(int code pg_attribute_unused(),
 										 Datum arg pg_attribute_unused())
 {
+	while (pcm_process_wait_stack != NULL)
+		pcm_entry_wait_context_cleanup(pcm_process_wait_stack);
 	if (pcm_resource_x_executor_wait_context.ref.pinned)
 		pcm_resource_x_executor_wait_cleanup();
 }
@@ -5955,12 +5973,10 @@ pcm_resource_x_executor_before_shmem_exit(int code pg_attribute_unused(),
 void
 cluster_pcm_lock_register_backend_exit_hook(void)
 {
-	if (pcm_resource_x_executor_exit_hook_registered || !IsUnderPostmaster)
-		return;
-	if (MyBackendId <= 0 && MyBackendType != B_LMS && MyBackendType != B_LMS_WORKER)
-		return;
-	before_shmem_exit(pcm_resource_x_executor_before_shmem_exit, (Datum)0);
-	pcm_resource_x_executor_exit_hook_registered = true;
+	if (!pcm_wait_exit_hook_registered) {
+		before_shmem_exit(pcm_resource_x_executor_before_shmem_exit, (Datum)0);
+		pcm_wait_exit_hook_registered = true;
+	}
 }
 
 ResourceXApplyResult
@@ -6059,6 +6075,7 @@ cluster_pcm_lock_resource_x_executor_probe_exact(const ResourceXAcquisitionRef *
 	if (!pcm_resource_x_ref_valid(ref))
 		return RESOURCE_X_EXECUTOR_CHANGED;
 	pcm_resource_x_executor_wait_cleanup();
+	cluster_pcm_lock_register_backend_exit_hook();
 	if (!pcm_entry_ref_acquire(&ref->assertion.resource, false,
 							   &pcm_resource_x_executor_wait_context.ref, &acquire_result))
 		return RESOURCE_X_EXECUTOR_CHANGED;
@@ -6068,8 +6085,8 @@ cluster_pcm_lock_resource_x_executor_probe_exact(const ResourceXAcquisitionRef *
 	 * registration and a possible sleep remains visible.  D2 carries an exact
 	 * pinned handle, never a bare entry pointer, across the API boundary. */
 	pcm_entry_wait_ref_begin(&pcm_resource_x_executor_wait_context);
-	ConditionVariablePrepareToSleep(&entry->wait_cv);
 	pcm_resource_x_executor_wait_context.cv_prepared = true;
+	ConditionVariablePrepareToSleep(&entry->wait_cv);
 	LWLockAcquire(&entry->entry_lock.lock, LW_SHARED);
 	pcm_resource_x_snapshot_locked(entry, out_snapshot);
 	ref_class = pcm_resource_x_ref_classify_locked(entry, ref);
@@ -8831,8 +8848,8 @@ pcm_lock_acquire_local_pinned(BufferTag tag, PcmLockMode mode, PcmAuthoritySnaps
 		/* Incompatible state — wait on CV. */
 		if (!wait_context->cv_prepared) {
 			pcm_entry_wait_ref_begin(wait_context);
-			ConditionVariablePrepareToSleep(&entry->wait_cv);
 			wait_context->cv_prepared = true;
+			ConditionVariablePrepareToSleep(&entry->wait_cv);
 		}
 		LWLockRelease(&entry->entry_lock.lock);
 		if (cluster_trace_tx_identity)
@@ -8860,10 +8877,9 @@ pcm_lock_acquire_local_pinned(BufferTag tag, PcmLockMode mode, PcmAuthoritySnaps
 }
 
 static bool
-pcm_lock_acquire_local(BufferTag tag, PcmLockMode mode, PcmAuthoritySnapshot *remote_x_out,
-					   ClusterPcmReadSource *source)
+pcm_lock_acquire_local_wait(PcmEntryWaitContext *wait_context, BufferTag tag, PcmLockMode mode,
+							PcmAuthoritySnapshot *remote_x_out, ClusterPcmReadSource *source)
 {
-	PcmEntryWaitContext wait_context;
 	PcmEntryAcquireResult acquire_result;
 	bool acquired = false;
 
@@ -8901,23 +8917,34 @@ pcm_lock_acquire_local(BufferTag tag, PcmLockMode mode, PcmAuthoritySnapshot *re
 								  "PGRAC_NODE=%d PGRAC_ATTEMPT=0 ",
 								  cluster_node_id)));
 
-	memset(&wait_context, 0, sizeof(wait_context));
-	if (!pcm_entry_ref_acquire(&tag, true, &wait_context.ref, &acquire_result))
-		ereport(ERROR, (errcode(ERRCODE_OUT_OF_MEMORY),
-						errmsg("cluster_pcm_lock_acquire: PCM GRD entry unavailable "
-							   "(cap=%d result=%d)",
-							   pcm_grd_effective, (int)acquire_result),
-						errdetail("PGRAC_FAMILY=RESOURCE_X PGRAC_REASON=CALLER_CAUSE_UNPROVEN "
-								  "PGRAC_NODE=%d PGRAC_ATTEMPT=0 ",
-								  cluster_node_id)));
-
-	PG_ENSURE_ERROR_CLEANUP(pcm_entry_wait_before_shmem_exit, PointerGetDatum(&wait_context));
+	pcm_entry_wait_push(wait_context);
+	PG_TRY();
 	{
-		acquired = pcm_lock_acquire_local_pinned(tag, mode, remote_x_out, &wait_context, source);
+		if (!pcm_entry_ref_acquire(&tag, true, &wait_context->ref, &acquire_result))
+			ereport(ERROR, (errcode(ERRCODE_OUT_OF_MEMORY),
+							errmsg("cluster_pcm_lock_acquire: PCM GRD entry unavailable "
+								   "(cap=%d result=%d)",
+								   pcm_grd_effective, (int)acquire_result),
+							errdetail("PGRAC_FAMILY=RESOURCE_X PGRAC_REASON=CALLER_CAUSE_UNPROVEN "
+									  "PGRAC_NODE=%d PGRAC_ATTEMPT=0 ",
+									  cluster_node_id)));
+		acquired = pcm_lock_acquire_local_pinned(tag, mode, remote_x_out, wait_context, source);
 	}
-	PG_END_ENSURE_ERROR_CLEANUP(pcm_entry_wait_before_shmem_exit, PointerGetDatum(&wait_context));
-	pcm_entry_wait_context_cleanup(&wait_context);
+	PG_FINALLY();
+	{
+		pcm_entry_wait_context_cleanup(wait_context);
+	}
+	PG_END_TRY();
 	return acquired;
+}
+
+static bool
+pcm_lock_acquire_local(BufferTag tag, PcmLockMode mode, PcmAuthoritySnapshot *remote_x_out,
+					   ClusterPcmReadSource *source)
+{
+	PcmEntryWaitContext wait_context = {0};
+
+	return pcm_lock_acquire_local_wait(&wait_context, tag, mode, remote_x_out, source);
 }
 
 void
@@ -17933,7 +17960,7 @@ cluster_pcm_lock_resource_x_bootstrap_round_accept_ack_delivery_exact(
  * requester round.  Registration precedes the predicate lock, so an ACK/T3
  * broadcast cannot be lost between the exact recheck and the sleep. */
 static ResourceXApplyResult
-pcm_resource_x_bootstrap_round_wait_internal(
+pcm_resource_x_bootstrap_round_wait_internal(PcmEntryWaitContext *wait_context,
 	const ResourceXAssertion *assertion, int32 current_master_node, uint64 resource_formation,
 	uint64 master_session_incarnation, uint64 r4_record_generation,
 	uint32 requester_sender_connection_generation, uint32 master_ingress_connection_generation,
@@ -17942,7 +17969,6 @@ pcm_resource_x_bootstrap_round_wait_internal(
 	ResourceXCallerWitness *caller)
 {
 	ClusterPcmResourceXBootstrapRound *round;
-	PcmEntryWaitContext wait_context;
 	PcmEntryAcquireResult acquire_result;
 	struct GrdEntry *entry;
 	ResourceXApplyResult result;
@@ -17977,114 +18003,113 @@ pcm_resource_x_bootstrap_round_wait_internal(
 				|| caller->master_ingress_connection_generation
 					   != master_ingress_connection_generation)))
 		return RESOURCE_X_APPLY_STALE;
-	memset(&wait_context, 0, sizeof(wait_context));
-	if (!pcm_entry_ref_acquire(&assertion->resource, false, &wait_context.ref, &acquire_result))
-		return RESOURCE_X_APPLY_NOT_FOUND;
-	entry = wait_context.ref.entry;
-
-	/* This stack-only observation owns no authority.  Pin the binding, sample
-	 * its wait predicate, then enroll and compare before any timed sleep. */
-	LWLockAcquire(&entry->entry_lock.lock, LW_SHARED);
-	observed_head_change_generation = entry->resource_x_bootstrap_round.head_change_generation;
-	observed_attempt = entry->resource_x_bootstrap_round.request.assertion_sequence;
-	LWLockRelease(&entry->entry_lock.lock);
-	pcm_entry_wait_ref_begin(&wait_context);
-	ConditionVariablePrepareToSleep(&entry->wait_cv);
-	wait_context.cv_prepared = true;
-	LWLockAcquire(&entry->entry_lock.lock, LW_SHARED);
-	round = &entry->resource_x_bootstrap_round;
-	/* Enrollment and lifetime classification share the predicate lock. A
-	 * detached old caller may only re-observe; no follower clears this head. */
-	if (caller != NULL) {
-		if (round->phase != RESOURCE_X_BOOTSTRAP_ROUND_EMPTY
-			&& !pcm_resource_x_node_request_key_matches_locked(
-				round, assertion, current_master_node, resource_formation,
-				master_session_incarnation, r4_record_generation,
-				requester_sender_connection_generation, master_ingress_connection_generation)) {
-			result = RESOURCE_X_APPLY_STALE;
-			goto round_wait_predicate_done;
-		}
-		history = pcm_resource_x_caller_observe_locked(entry, caller);
-		if (history != RESOURCE_X_APPLY_APPLIED) {
-			result = history;
-			goto round_wait_predicate_done;
-		}
-	}
-	if (round->phase == RESOURCE_X_BOOTSTRAP_ROUND_TERMINAL_X_CACHED) {
-		/* The retained cover is node-level authority.  An ordinary caller has
-		 * no creation-only direct-init token, so use the same relaxed terminal
-		 * identity as step_exact while it re-probes the BufferDesc domain. */
-		bool terminal_identity_matches = pcm_resource_x_node_request_key_matches_locked(
-			round, assertion, current_master_node, resource_formation, master_session_incarnation,
-			r4_record_generation, requester_sender_connection_generation,
-			master_ingress_connection_generation);
-
-		if (!terminal_identity_matches
-			|| !pcm_resource_x_local_owner_valid_locked(&entry->resource_x_local_owner))
-			result = RESOURCE_X_APPLY_STALE;
-		else if (entry->resource_x_local_owner.state != RESOURCE_X_LOCAL_OWNER_EMPTY)
-			result = pcm_resource_x_local_owner_round_exact_locked(entry, round)
-						 ? RESOURCE_X_APPLY_APPLIED
-						 : RESOURCE_X_APPLY_STALE;
-		else if (round->delivery_target.buffer_id_plus_one != 0)
-			result = RESOURCE_X_APPLY_APPLIED;
-		else
-			result = RESOURCE_X_APPLY_DUPLICATE;
-	} else if (direct_init_ownership_generation == 0 && direct_init_reservation_token == 0
-			   && pcm_resource_x_s_predecessor_superseded_unbound_wait_locked(
-				   entry, assertion, current_master_node, master_session_incarnation,
-				   resource_formation)) {
-		/* Retaining an exact remote-S predecessor may atomically cancel the
-		 * non-authoritative REQUEST_DISPATCHED round after its caller selected
-		 * WAIT but before this predicate recheck.  The old wait has then been
-		 * superseded, not failed: return immediately so the caller re-enters
-		 * step_exact under its original absolute deadline and observes
-		 * PREDECESSOR_WAIT.  No pair, direct-init round, bound base or owner is
-		 * admitted through this exception. */
-		result = RESOURCE_X_APPLY_DUPLICATE;
-	} else if (!pcm_resource_x_node_request_key_matches_locked(
-				   round, assertion, current_master_node, resource_formation,
-				   master_session_incarnation, r4_record_generation,
-				   requester_sender_connection_generation, master_ingress_connection_generation)
-			   || (round->install_claim_source != RESOURCE_X_INSTALL_CLAIM_NONE
-				   && direct_init_reservation_token != 0
-				   && (round->install_claim_pending_generation != direct_init_ownership_generation
-					   || round->install_claim_reservation_token
-							  != direct_init_reservation_token))) {
-		result = RESOURCE_X_APPLY_STALE;
-	} else if (round->phase == RESOURCE_X_BOOTSTRAP_ROUND_REQUEST_DISPATCHED
-			   || round->phase == RESOURCE_X_BOOTSTRAP_ROUND_BASE_BOUND
-			   || round->phase == RESOURCE_X_BOOTSTRAP_ROUND_ASSERT_DISPATCHED)
-		result = RESOURCE_X_APPLY_APPLIED;
-	else if (round->phase == RESOURCE_X_BOOTSTRAP_ROUND_FAILED_CLOSED) {
-		result = RESOURCE_X_APPLY_RECOVERY_BLOCKED;
-		if (round->head_failure_reason == RESOURCE_X_HEAD_NO_PROGRESS_EXPIRED)
-			pcm_rx_last_wait_failure = PCM_RX_WAIT_HEAD_NO_PROGRESS_EXPIRED;
-	} else
-		result = RESOURCE_X_APPLY_BAD_STATE;
-round_wait_predicate_done:
-	now_us = pcm_resource_x_monotonic_us();
-	pcm_resource_x_head_margin_note(round, now_us);
-	if (now_us == 0 || now_us == UINT64_MAX)
-		result = RESOURCE_X_APPLY_INVALID;
-	else if (result == RESOURCE_X_APPLY_APPLIED
-			 && (observed_head_change_generation != round->head_change_generation
-				 || observed_attempt != round->request.assertion_sequence))
-		result = RESOURCE_X_APPLY_DUPLICATE;
-	if (cluster_trace_tx_identity && result == RESOURCE_X_APPLY_APPLIED)
-		pcm_trace_round_locked(entry, &wait_request);
-	LWLockRelease(&entry->entry_lock.lock);
-	if (result != RESOURCE_X_APPLY_APPLIED) {
-		pcm_entry_wait_context_cleanup(&wait_context);
-		return result;
-	}
-	/* A finite CV slice permits interrupts and fresh proof checks; expiration
-	 * of the diagnostic threshold neither fails nor retires the head. */
-	remaining_us = Max(retry_slice_us, UINT64_C(1000));
-	timeout_ms = (long)Min((uint64)timeout_ms, remaining_us / UINT64_C(1000));
-
-	PG_ENSURE_ERROR_CLEANUP(pcm_entry_wait_before_shmem_exit, PointerGetDatum(&wait_context));
+	pcm_entry_wait_push(wait_context);
+	PG_TRY();
 	{
+		if (!pcm_entry_ref_acquire(&assertion->resource, false, &wait_context->ref, &acquire_result)) {
+			result = RESOURCE_X_APPLY_NOT_FOUND;
+			goto wait_done;
+		}
+		entry = wait_context->ref.entry;
+
+		/* This stack-only observation owns no authority.  Pin the binding, sample
+		 * its wait predicate, then enroll and compare before any timed sleep. */
+		LWLockAcquire(&entry->entry_lock.lock, LW_SHARED);
+		observed_head_change_generation = entry->resource_x_bootstrap_round.head_change_generation;
+		observed_attempt = entry->resource_x_bootstrap_round.request.assertion_sequence;
+		LWLockRelease(&entry->entry_lock.lock);
+		pcm_entry_wait_ref_begin(wait_context);
+		wait_context->cv_prepared = true;
+		ConditionVariablePrepareToSleep(&entry->wait_cv);
+		LWLockAcquire(&entry->entry_lock.lock, LW_SHARED);
+		round = &entry->resource_x_bootstrap_round;
+		/* Enrollment and lifetime classification share the predicate lock. A
+		 * detached old caller may only re-observe; no follower clears this head. */
+		if (caller != NULL) {
+			if (round->phase != RESOURCE_X_BOOTSTRAP_ROUND_EMPTY
+				&& !pcm_resource_x_node_request_key_matches_locked(
+					round, assertion, current_master_node, resource_formation,
+					master_session_incarnation, r4_record_generation,
+					requester_sender_connection_generation, master_ingress_connection_generation)) {
+				result = RESOURCE_X_APPLY_STALE;
+				goto round_wait_predicate_done;
+			}
+			history = pcm_resource_x_caller_observe_locked(entry, caller);
+			if (history != RESOURCE_X_APPLY_APPLIED) {
+				result = history;
+				goto round_wait_predicate_done;
+			}
+		}
+		if (round->phase == RESOURCE_X_BOOTSTRAP_ROUND_TERMINAL_X_CACHED) {
+			/* The retained cover is node-level authority.  An ordinary caller has
+			 * no creation-only direct-init token, so use the same relaxed terminal
+			 * identity as step_exact while it re-probes the BufferDesc domain. */
+			bool terminal_identity_matches = pcm_resource_x_node_request_key_matches_locked(
+				round, assertion, current_master_node, resource_formation, master_session_incarnation,
+				r4_record_generation, requester_sender_connection_generation,
+				master_ingress_connection_generation);
+
+			if (!terminal_identity_matches
+				|| !pcm_resource_x_local_owner_valid_locked(&entry->resource_x_local_owner))
+				result = RESOURCE_X_APPLY_STALE;
+			else if (entry->resource_x_local_owner.state != RESOURCE_X_LOCAL_OWNER_EMPTY)
+				result = pcm_resource_x_local_owner_round_exact_locked(entry, round)
+							 ? RESOURCE_X_APPLY_APPLIED
+							 : RESOURCE_X_APPLY_STALE;
+			else if (round->delivery_target.buffer_id_plus_one != 0)
+				result = RESOURCE_X_APPLY_APPLIED;
+			else
+				result = RESOURCE_X_APPLY_DUPLICATE;
+		} else if (direct_init_ownership_generation == 0 && direct_init_reservation_token == 0
+				   && pcm_resource_x_s_predecessor_superseded_unbound_wait_locked(
+					   entry, assertion, current_master_node, master_session_incarnation,
+					   resource_formation)) {
+			/* Retaining an exact remote-S predecessor may atomically cancel the
+			 * non-authoritative REQUEST_DISPATCHED round after its caller selected
+			 * WAIT but before this predicate recheck.  The old wait has then been
+			 * superseded, not failed: return immediately so the caller re-enters
+			 * step_exact under its original absolute deadline and observes
+			 * PREDECESSOR_WAIT.  No pair, direct-init round, bound base or owner is
+			 * admitted through this exception. */
+			result = RESOURCE_X_APPLY_DUPLICATE;
+		} else if (!pcm_resource_x_node_request_key_matches_locked(
+					   round, assertion, current_master_node, resource_formation,
+					   master_session_incarnation, r4_record_generation,
+					   requester_sender_connection_generation, master_ingress_connection_generation)
+				   || (round->install_claim_source != RESOURCE_X_INSTALL_CLAIM_NONE
+					   && direct_init_reservation_token != 0
+					   && (round->install_claim_pending_generation != direct_init_ownership_generation
+						   || round->install_claim_reservation_token
+								  != direct_init_reservation_token))) {
+			result = RESOURCE_X_APPLY_STALE;
+		} else if (round->phase == RESOURCE_X_BOOTSTRAP_ROUND_REQUEST_DISPATCHED
+				   || round->phase == RESOURCE_X_BOOTSTRAP_ROUND_BASE_BOUND
+				   || round->phase == RESOURCE_X_BOOTSTRAP_ROUND_ASSERT_DISPATCHED)
+			result = RESOURCE_X_APPLY_APPLIED;
+		else if (round->phase == RESOURCE_X_BOOTSTRAP_ROUND_FAILED_CLOSED) {
+			result = RESOURCE_X_APPLY_RECOVERY_BLOCKED;
+			if (round->head_failure_reason == RESOURCE_X_HEAD_NO_PROGRESS_EXPIRED)
+				pcm_rx_last_wait_failure = PCM_RX_WAIT_HEAD_NO_PROGRESS_EXPIRED;
+		} else
+			result = RESOURCE_X_APPLY_BAD_STATE;
+	round_wait_predicate_done:
+		now_us = pcm_resource_x_monotonic_us();
+		pcm_resource_x_head_margin_note(round, now_us);
+		if (now_us == 0 || now_us == UINT64_MAX)
+			result = RESOURCE_X_APPLY_INVALID;
+		else if (result == RESOURCE_X_APPLY_APPLIED
+				 && (observed_head_change_generation != round->head_change_generation
+					 || observed_attempt != round->request.assertion_sequence))
+			result = RESOURCE_X_APPLY_DUPLICATE;
+		if (cluster_trace_tx_identity && result == RESOURCE_X_APPLY_APPLIED)
+			pcm_trace_round_locked(entry, &wait_request);
+		LWLockRelease(&entry->entry_lock.lock);
+		if (result != RESOURCE_X_APPLY_APPLIED)
+			goto wait_done;
+		/* A finite CV slice permits interrupts and fresh proof checks; expiration
+		 * of the diagnostic threshold neither fails nor retires the head. */
+		remaining_us = Max(retry_slice_us, UINT64_C(1000));
+		timeout_ms = (long)Min((uint64)timeout_ms, remaining_us / UINT64_C(1000));
 		if (cluster_trace_tx_identity)
 			pcm_trace_wait(entry, CLWAIT_SITE_PCM_BOOTSTRAP, PCM_LOCK_MODE_X,
 				current_master_node, assertion->requester_node, observed_attempt, true, false, &wait_request);
@@ -18092,8 +18117,8 @@ round_wait_predicate_done:
 		(void)ConditionVariableTimedSleep(&entry->wait_cv, timeout_ms,
 										  WAIT_EVENT_PCM_COMPATIBLE_STATE_WAIT);
 		pcm_frontend_wait_check_shutdown();
-	cluster_content_trace_wait_clear(CLCONTENT_PCM);
-		if (!pcm_entry_ref_identity_exact(&wait_context.ref)) {
+		cluster_content_trace_wait_clear(CLCONTENT_PCM);
+		if (!pcm_entry_ref_identity_exact(&wait_context->ref)) {
 			pcm_resource_x_reconfig_block();
 			ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
 							errmsg("Resource-X bootstrap waiter entry identity changed "
@@ -18102,10 +18127,15 @@ round_wait_predicate_done:
 									  "PGRAC_NODE=%d PGRAC_ATTEMPT=0 ",
 									  cluster_node_id)));
 		}
+	wait_done:
+		;
 	}
-	PG_END_ENSURE_ERROR_CLEANUP(pcm_entry_wait_before_shmem_exit, PointerGetDatum(&wait_context));
-	pcm_entry_wait_context_cleanup(&wait_context);
-	return RESOURCE_X_APPLY_APPLIED;
+	PG_FINALLY();
+	{
+		pcm_entry_wait_context_cleanup(wait_context);
+	}
+	PG_END_TRY();
+	return result;
 }
 
 ResourceXApplyResult
@@ -18115,8 +18145,10 @@ cluster_pcm_lock_resource_x_bootstrap_round_wait_exact(
 	uint32 requester_sender_connection_generation, uint32 master_ingress_connection_generation,
 	uint64 retry_slice_us, uint64 caller_absolute_deadline_us, long timeout_ms)
 {
+	PcmEntryWaitContext wait_context = {0};
+
 	return pcm_resource_x_bootstrap_round_wait_internal(
-		assertion, current_master_node, resource_formation, master_session_incarnation,
+		&wait_context, assertion, current_master_node, resource_formation, master_session_incarnation,
 		r4_record_generation, requester_sender_connection_generation,
 		master_ingress_connection_generation, retry_slice_us, 0, 0, caller_absolute_deadline_us,
 		timeout_ms, NULL);
@@ -18130,10 +18162,12 @@ cluster_pcm_lock_resource_x_bootstrap_round_wait_caller_exact(
 	uint64 retry_slice_us, uint64 caller_absolute_deadline_us, long timeout_ms,
 	ResourceXCallerWitness *caller)
 {
+	PcmEntryWaitContext wait_context = {0};
+
 	if (caller == NULL)
 		return RESOURCE_X_APPLY_INVALID;
 	return pcm_resource_x_bootstrap_round_wait_internal(
-		assertion, current_master_node, resource_formation, master_session_incarnation,
+		&wait_context, assertion, current_master_node, resource_formation, master_session_incarnation,
 		r4_record_generation, requester_sender_connection_generation,
 		master_ingress_connection_generation, retry_slice_us, 0, 0, caller_absolute_deadline_us,
 		timeout_ms, caller);
@@ -18147,11 +18181,13 @@ cluster_pcm_lock_resource_x_bootstrap_round_wait_direct_init_exact(
 	uint64 retry_slice_us, uint64 direct_init_ownership_generation,
 	uint64 direct_init_reservation_token, uint64 caller_absolute_deadline_us, long timeout_ms)
 {
+	PcmEntryWaitContext wait_context = {0};
+
 	pcm_rx_last_wait_failure = PCM_RX_WAIT_FAILURE_NONE;
 	if (direct_init_reservation_token == 0)
 		return RESOURCE_X_APPLY_INVALID;
 	return pcm_resource_x_bootstrap_round_wait_internal(
-		assertion, current_master_node, resource_formation, master_session_incarnation,
+		&wait_context, assertion, current_master_node, resource_formation, master_session_incarnation,
 		r4_record_generation, requester_sender_connection_generation,
 		master_ingress_connection_generation, retry_slice_us, direct_init_ownership_generation,
 		direct_init_reservation_token, caller_absolute_deadline_us, timeout_ms, NULL);
@@ -18160,8 +18196,8 @@ cluster_pcm_lock_resource_x_bootstrap_round_wait_direct_init_exact(
 /* A predecessor has its own exact settlement identity, not a requester head.
  * Pin the entry, capture that identity, enroll, then recheck both the existing
  * predicate and the captured bytes.  Wake/expiry only requests a fresh probe. */
-ResourceXApplyResult
-cluster_pcm_lock_resource_x_predecessor_wait_exact(const BufferTag *tag, int32 current_master_node,
+static ResourceXApplyResult
+pcm_resource_x_predecessor_wait(PcmEntryWaitContext *wait_context, const BufferTag *tag, int32 current_master_node,
 												   uint64 current_master_session,
 												   uint64 current_formation,
 												   uint64 expected_carrier_generation,
@@ -18172,7 +18208,6 @@ cluster_pcm_lock_resource_x_predecessor_wait_exact(const BufferTag *tag, int32 c
 	ClusterPcmResourceXHolderStatus observed_status;
 	ClusterPcmResourceXHolderImage observed_image;
 	ClusterPcmResourceXMasterState *master_state;
-	PcmEntryWaitContext wait_context;
 	PcmEntryAcquireResult acquire_result;
 	struct GrdEntry *entry;
 	ResourceXApplyResult result;
@@ -18188,67 +18223,68 @@ cluster_pcm_lock_resource_x_predecessor_wait_exact(const BufferTag *tag, int32 c
 		|| caller_absolute_deadline_us == 0 || caller_absolute_deadline_us == UINT64_MAX
 		|| requested_sleep_slice_us == 0 || requested_sleep_slice_us == UINT64_MAX)
 		return RESOURCE_X_APPLY_INVALID;
-	memset(&wait_context, 0, sizeof(wait_context));
-	if (!pcm_entry_ref_acquire(tag, false, &wait_context.ref, &acquire_result))
-		return RESOURCE_X_APPLY_DUPLICATE;
-	entry = wait_context.ref.entry;
-	LWLockAcquire(&entry->entry_lock.lock, LW_SHARED);
-	result = pcm_resource_x_predecessor_wait_observation_locked(
-		entry, current_master_node, current_master_session, current_formation,
-		expected_carrier_generation);
-	if (result == RESOURCE_X_APPLY_APPLIED) {
-		master_state = pcm_resource_x_master_state_for_entry(entry);
-		observed_status = master_state->holder_status;
-		observed_image = master_state->holder_image;
-	}
-	LWLockRelease(&entry->entry_lock.lock);
-	if (result != RESOURCE_X_APPLY_APPLIED) {
-		pcm_entry_ref_release(&wait_context.ref);
-		return result == RESOURCE_X_APPLY_NOT_FOUND ? RESOURCE_X_APPLY_DUPLICATE : result;
-	}
-	pcm_entry_wait_ref_begin(&wait_context);
-	ConditionVariablePrepareToSleep(&entry->wait_cv);
-	wait_context.cv_prepared = true;
-	LWLockAcquire(&entry->entry_lock.lock, LW_SHARED);
-	result = pcm_resource_x_predecessor_wait_observation_locked(
-		entry, current_master_node, current_master_session, current_formation,
-		expected_carrier_generation);
-	master_state = pcm_resource_x_master_state_for_entry(entry);
-	if (result == RESOURCE_X_APPLY_NOT_FOUND)
-		result = RESOURCE_X_APPLY_DUPLICATE;
-	else if (result == RESOURCE_X_APPLY_APPLIED
-			 && (memcmp(&observed_status, &master_state->holder_status, sizeof(observed_status))
-					 != 0
-				 || memcmp(&observed_image, &master_state->holder_image, sizeof(observed_image))
-						!= 0))
-		result = RESOURCE_X_APPLY_DUPLICATE;
-	if (result == RESOURCE_X_APPLY_APPLIED && expected_carrier_generation == 0
-		&& entry->resource_x_bootstrap_round.phase != RESOURCE_X_BOOTSTRAP_ROUND_EMPTY)
-		result = RESOURCE_X_APPLY_DUPLICATE;
-	if (cluster_trace_tx_identity && result == RESOURCE_X_APPLY_APPLIED) {
-		ResourceXDecodedFrame status, image;
-
-		if (pcm_resource_x_holder_pair_decode_locked(master_state, &status, &image)
-			== RESOURCE_X_APPLY_APPLIED) {
-			pcm_trace_request(&wait_request, &status.common, 0, current_master_node, 0);
-			/* Retained STATUS was sent by a holder, not by the requester.
-			 * Its wire sender cannot fill the requester's transport identity. */
-			wait_request.requester_connection = 0;
-			wait_request.acquisition = entry->resource_x_acquisition_generation;
-		}
-	}
-	LWLockRelease(&entry->entry_lock.lock);
-	now_us = pcm_resource_x_monotonic_us();
-	if (now_us == 0 || now_us == UINT64_MAX)
-		result = RESOURCE_X_APPLY_INVALID;
-	if (result != RESOURCE_X_APPLY_APPLIED) {
-		pcm_entry_wait_context_cleanup(&wait_context);
-		return result;
-	}
-	remaining_us = Max(requested_sleep_slice_us, UINT64_C(1000));
-	timeout_ms = (long)Min((uint64)LONG_MAX, remaining_us / UINT64_C(1000));
-	PG_ENSURE_ERROR_CLEANUP(pcm_entry_wait_before_shmem_exit, PointerGetDatum(&wait_context));
+	pcm_entry_wait_push(wait_context);
+	PG_TRY();
 	{
+		if (!pcm_entry_ref_acquire(tag, false, &wait_context->ref, &acquire_result)) {
+			result = RESOURCE_X_APPLY_DUPLICATE;
+			goto wait_done;
+		}
+		entry = wait_context->ref.entry;
+		LWLockAcquire(&entry->entry_lock.lock, LW_SHARED);
+		result = pcm_resource_x_predecessor_wait_observation_locked(
+			entry, current_master_node, current_master_session, current_formation,
+			expected_carrier_generation);
+		if (result == RESOURCE_X_APPLY_APPLIED) {
+			master_state = pcm_resource_x_master_state_for_entry(entry);
+			observed_status = master_state->holder_status;
+			observed_image = master_state->holder_image;
+		}
+		LWLockRelease(&entry->entry_lock.lock);
+		if (result != RESOURCE_X_APPLY_APPLIED) {
+			if (result == RESOURCE_X_APPLY_NOT_FOUND)
+				result = RESOURCE_X_APPLY_DUPLICATE;
+			goto wait_done;
+		}
+		pcm_entry_wait_ref_begin(wait_context);
+		wait_context->cv_prepared = true;
+		ConditionVariablePrepareToSleep(&entry->wait_cv);
+		LWLockAcquire(&entry->entry_lock.lock, LW_SHARED);
+		result = pcm_resource_x_predecessor_wait_observation_locked(
+			entry, current_master_node, current_master_session, current_formation,
+			expected_carrier_generation);
+		master_state = pcm_resource_x_master_state_for_entry(entry);
+		if (result == RESOURCE_X_APPLY_NOT_FOUND)
+			result = RESOURCE_X_APPLY_DUPLICATE;
+		else if (result == RESOURCE_X_APPLY_APPLIED
+				 && (memcmp(&observed_status, &master_state->holder_status, sizeof(observed_status))
+						 != 0
+					 || memcmp(&observed_image, &master_state->holder_image, sizeof(observed_image))
+							!= 0))
+			result = RESOURCE_X_APPLY_DUPLICATE;
+		if (result == RESOURCE_X_APPLY_APPLIED && expected_carrier_generation == 0
+			&& entry->resource_x_bootstrap_round.phase != RESOURCE_X_BOOTSTRAP_ROUND_EMPTY)
+			result = RESOURCE_X_APPLY_DUPLICATE;
+		if (cluster_trace_tx_identity && result == RESOURCE_X_APPLY_APPLIED) {
+			ResourceXDecodedFrame status, image;
+
+			if (pcm_resource_x_holder_pair_decode_locked(master_state, &status, &image)
+				== RESOURCE_X_APPLY_APPLIED) {
+				pcm_trace_request(&wait_request, &status.common, 0, current_master_node, 0);
+				/* Retained STATUS was sent by a holder, not by the requester.
+				 * Its wire sender cannot fill the requester's transport identity. */
+				wait_request.requester_connection = 0;
+				wait_request.acquisition = entry->resource_x_acquisition_generation;
+			}
+		}
+		LWLockRelease(&entry->entry_lock.lock);
+		now_us = pcm_resource_x_monotonic_us();
+		if (now_us == 0 || now_us == UINT64_MAX)
+			result = RESOURCE_X_APPLY_INVALID;
+		if (result != RESOURCE_X_APPLY_APPLIED)
+			goto wait_done;
+		remaining_us = Max(requested_sleep_slice_us, UINT64_C(1000));
+		timeout_ms = (long)Min((uint64)LONG_MAX, remaining_us / UINT64_C(1000));
 		if (cluster_trace_tx_identity)
 			pcm_trace_wait(entry, CLWAIT_SITE_PCM_PREDECESSOR, PCM_LOCK_MODE_X,
 				current_master_node, cluster_node_id, 0, false, false, &wait_request);
@@ -18257,7 +18293,7 @@ cluster_pcm_lock_resource_x_predecessor_wait_exact(const BufferTag *tag, int32 c
 										  WAIT_EVENT_PCM_COMPATIBLE_STATE_WAIT);
 		pcm_frontend_wait_check_shutdown();
 		cluster_content_trace_wait_clear(CLCONTENT_PCM);
-		if (!pcm_entry_ref_identity_exact(&wait_context.ref)) {
+		if (!pcm_entry_ref_identity_exact(&wait_context->ref)) {
 			pcm_resource_x_reconfig_block();
 			ereport(ERROR,
 					(errcode(ERRCODE_DATA_CORRUPTED),
@@ -18266,10 +18302,30 @@ cluster_pcm_lock_resource_x_predecessor_wait_exact(const BufferTag *tag, int32 c
 							   "PGRAC_NODE=%d PGRAC_ATTEMPT=0 ",
 							   cluster_node_id)));
 		}
+	wait_done:
+		;
 	}
-	PG_END_ENSURE_ERROR_CLEANUP(pcm_entry_wait_before_shmem_exit, PointerGetDatum(&wait_context));
-	pcm_entry_wait_context_cleanup(&wait_context);
-	return RESOURCE_X_APPLY_APPLIED;
+	PG_FINALLY();
+	{
+		pcm_entry_wait_context_cleanup(wait_context);
+	}
+	PG_END_TRY();
+	return result;
+}
+
+ResourceXApplyResult
+cluster_pcm_lock_resource_x_predecessor_wait_exact(const BufferTag *tag, int32 current_master_node,
+												   uint64 current_master_session,
+												   uint64 current_formation,
+												   uint64 expected_carrier_generation,
+												   uint64 caller_absolute_deadline_us,
+												   uint64 requested_sleep_slice_us)
+{
+	PcmEntryWaitContext wait_context = {0};
+
+	return pcm_resource_x_predecessor_wait(&wait_context, tag, current_master_node, current_master_session,
+		current_formation, expected_carrier_generation, caller_absolute_deadline_us,
+		requested_sleep_slice_us);
 }
 
 /* The BufferDesc and requester round are separate lock domains.  A direct
@@ -19416,15 +19472,14 @@ pcm_resource_x_target_install_wait_recheck_locked(
  * observed predicate version.  Read the current progress lease under the
  * entry lock, never from a follower's saved observation.  Terminal PREUSE
  * has only the caller's fixed deadline.  Every wake requires a fresh probe. */
-ResourceXApplyResult
-cluster_pcm_lock_resource_x_bootstrap_round_target_install_wait_exact(
+static ResourceXApplyResult
+pcm_resource_x_target_install_wait(PcmEntryWaitContext *wait_context,
 	const ResourceXTargetInstallContinuation *continuation,
 	ResourceXTargetInstallFollowState expected_follow_state, long timeout_ms)
 {
 	ClusterWaitTrace wait_request = {0};
 	ResourceXAssertion assertion;
 	ClusterPcmResourceXBootstrapRound *round;
-	PcmEntryWaitContext wait_context;
 	PcmEntryAcquireResult acquire_result;
 	struct GrdEntry *entry;
 	ResourceXApplyResult result;
@@ -19438,54 +19493,51 @@ cluster_pcm_lock_resource_x_bootstrap_round_target_install_wait_exact(
 			&& expected_follow_state != RESOURCE_X_TARGET_INSTALL_PREUSE_RETRY)
 		|| timeout_ms <= 0)
 		return RESOURCE_X_APPLY_INVALID;
-	memset(&wait_context, 0, sizeof(wait_context));
-	if (!pcm_entry_ref_acquire(&continuation->resource, false, &wait_context.ref, &acquire_result))
-		return RESOURCE_X_APPLY_STALE;
-	if (wait_context.ref.binding_generation != continuation->entry_binding_generation) {
-		pcm_entry_ref_release(&wait_context.ref);
-		return RESOURCE_X_APPLY_STALE;
-	}
-	entry = wait_context.ref.entry;
-	pcm_entry_wait_ref_begin(&wait_context);
-	ConditionVariablePrepareToSleep(&entry->wait_cv);
-	wait_context.cv_prepared = true;
-	LWLockAcquire(&entry->entry_lock.lock, LW_SHARED);
-	round = &entry->resource_x_bootstrap_round;
-	result = pcm_resource_x_target_install_wait_recheck_locked(entry, round, continuation,
-															   &assertion, expected_follow_state);
-	now_us = pcm_resource_x_monotonic_us();
-	if (now_us == 0 || now_us == UINT64_MAX)
-		result = RESOURCE_X_APPLY_INVALID;
-	else if (result == RESOURCE_X_APPLY_APPLIED
-			 && continuation->observed_head_change_generation != round->head_change_generation)
-		result = RESOURCE_X_APPLY_DUPLICATE;
-	if (cluster_trace_tx_identity && result == RESOURCE_X_APPLY_APPLIED) {
-		pcm_trace_round_locked(entry, &wait_request);
-		wait_request.continuation_known = true;
-		wait_request.wait_head_change = continuation->observed_head_change_generation;
-		wait_request.continuation_pending = continuation->pending_ownership_generation;
-		wait_request.continuation_expected_x = continuation->expected_x_ownership_generation;
-		wait_request.continuation_reservation = continuation->reservation_token;
-		wait_request.continuation_claim_pending = continuation->observed_claim_pending_generation;
-		wait_request.continuation_claim_reservation = continuation->observed_claim_reservation_token;
-	}
-	LWLockRelease(&entry->entry_lock.lock);
-	if (result != RESOURCE_X_APPLY_APPLIED) {
-		pcm_entry_wait_context_cleanup(&wait_context);
-		return result;
-	}
-	remaining_us = Max(continuation->requested_sleep_slice_us, UINT64_C(1000));
-	deadline_ms = remaining_us / UINT64_C(1000);
-	if (deadline_ms == 0) {
-		pcm_entry_wait_context_cleanup(&wait_context);
-		return RESOURCE_X_APPLY_APPLIED;
-	}
-	sleep_ms = timeout_ms;
-	if (deadline_ms < (uint64)sleep_ms)
-		sleep_ms = (long)deadline_ms;
-
-	PG_ENSURE_ERROR_CLEANUP(pcm_entry_wait_before_shmem_exit, PointerGetDatum(&wait_context));
+	pcm_entry_wait_push(wait_context);
+	PG_TRY();
 	{
+		if (!pcm_entry_ref_acquire(&continuation->resource, false, &wait_context->ref, &acquire_result)) {
+			result = RESOURCE_X_APPLY_STALE;
+			goto wait_done;
+		}
+		if (wait_context->ref.binding_generation != continuation->entry_binding_generation) {
+			result = RESOURCE_X_APPLY_STALE;
+			goto wait_done;
+		}
+		entry = wait_context->ref.entry;
+		pcm_entry_wait_ref_begin(wait_context);
+		wait_context->cv_prepared = true;
+		ConditionVariablePrepareToSleep(&entry->wait_cv);
+		LWLockAcquire(&entry->entry_lock.lock, LW_SHARED);
+		round = &entry->resource_x_bootstrap_round;
+		result = pcm_resource_x_target_install_wait_recheck_locked(entry, round, continuation,
+																   &assertion, expected_follow_state);
+		now_us = pcm_resource_x_monotonic_us();
+		if (now_us == 0 || now_us == UINT64_MAX)
+			result = RESOURCE_X_APPLY_INVALID;
+		else if (result == RESOURCE_X_APPLY_APPLIED
+				 && continuation->observed_head_change_generation != round->head_change_generation)
+			result = RESOURCE_X_APPLY_DUPLICATE;
+		if (cluster_trace_tx_identity && result == RESOURCE_X_APPLY_APPLIED) {
+			pcm_trace_round_locked(entry, &wait_request);
+			wait_request.continuation_known = true;
+			wait_request.wait_head_change = continuation->observed_head_change_generation;
+			wait_request.continuation_pending = continuation->pending_ownership_generation;
+			wait_request.continuation_expected_x = continuation->expected_x_ownership_generation;
+			wait_request.continuation_reservation = continuation->reservation_token;
+			wait_request.continuation_claim_pending = continuation->observed_claim_pending_generation;
+			wait_request.continuation_claim_reservation = continuation->observed_claim_reservation_token;
+		}
+		LWLockRelease(&entry->entry_lock.lock);
+		if (result != RESOURCE_X_APPLY_APPLIED)
+			goto wait_done;
+		remaining_us = Max(continuation->requested_sleep_slice_us, UINT64_C(1000));
+		deadline_ms = remaining_us / UINT64_C(1000);
+		if (deadline_ms == 0)
+			goto wait_done;
+		sleep_ms = timeout_ms;
+		if (deadline_ms < (uint64)sleep_ms)
+			sleep_ms = (long)deadline_ms;
 		if (cluster_trace_tx_identity)
 			pcm_trace_wait(entry, CLWAIT_SITE_PCM_INSTALL, PCM_LOCK_MODE_X,
 				continuation->master_node, continuation->requester_node, 0, false, false, &wait_request);
@@ -19493,8 +19545,8 @@ cluster_pcm_lock_resource_x_bootstrap_round_target_install_wait_exact(
 		(void)ConditionVariableTimedSleep(&entry->wait_cv, sleep_ms,
 										  WAIT_EVENT_PCM_COMPATIBLE_STATE_WAIT);
 		pcm_frontend_wait_check_shutdown();
-	cluster_content_trace_wait_clear(CLCONTENT_PCM);
-		if (!pcm_entry_ref_identity_exact(&wait_context.ref)) {
+		cluster_content_trace_wait_clear(CLCONTENT_PCM);
+		if (!pcm_entry_ref_identity_exact(&wait_context->ref)) {
 			pcm_resource_x_reconfig_block();
 			ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
 							errmsg("Resource-X target-install waiter entry identity changed "
@@ -19503,10 +19555,26 @@ cluster_pcm_lock_resource_x_bootstrap_round_target_install_wait_exact(
 									  "PGRAC_NODE=%d PGRAC_ATTEMPT=0 ",
 									  cluster_node_id)));
 		}
+	wait_done:
+		;
 	}
-	PG_END_ENSURE_ERROR_CLEANUP(pcm_entry_wait_before_shmem_exit, PointerGetDatum(&wait_context));
-	pcm_entry_wait_context_cleanup(&wait_context);
-	return RESOURCE_X_APPLY_APPLIED;
+	PG_FINALLY();
+	{
+		pcm_entry_wait_context_cleanup(wait_context);
+	}
+	PG_END_TRY();
+	return result;
+}
+
+ResourceXApplyResult
+cluster_pcm_lock_resource_x_bootstrap_round_target_install_wait_exact(
+	const ResourceXTargetInstallContinuation *continuation,
+	ResourceXTargetInstallFollowState expected_follow_state, long timeout_ms)
+{
+	PcmEntryWaitContext wait_context = {0};
+
+	return pcm_resource_x_target_install_wait(&wait_context, continuation, expected_follow_state,
+											 timeout_ms);
 }
 
 ResourceXApplyResult
@@ -31211,12 +31279,13 @@ done:
 /* Incomplete A/I is local waiting, distinct from an invalid stage, broken
  * owner or malformed join. Enrollment precedes the locked predicate so an
  * ingress broadcast between the caller's observation and this wait is kept. */
-ResourceXApplyResult
-cluster_pcm_lock_resource_x_requester_acquire_wait_exact(
+static ResourceXApplyResult
+pcm_resource_x_requester_acquire_wait(PcmEntryWaitContext *context,
 	const ResourceXInstallClaimJoinObservation *observation,
 	const ResourceXDecodedAcquireIntent *episode)
 {
-	PcmEntryWaitContext context;
+	struct GrdEntry *entry;
+	ClusterPcmResourceXMasterState *state;
 	PcmEntryAcquireResult acquired;
 	ResourceXDecodedFrame grant, image;
 	ResourceXRequesterJoinSnapshot snapshot;
@@ -31238,17 +31307,18 @@ cluster_pcm_lock_resource_x_requester_acquire_wait_exact(
 		|| !pcm_resource_x_acquire_identity_valid(&observation->request, episode,
 			observation->r4_record_generation))
 		return RESOURCE_X_APPLY_INVALID;
-	memset(&context, 0, sizeof(context));
-	if (!pcm_entry_ref_acquire(&observation->request.logical_assertion.resource, false,
-		&context.ref, &acquired))
-		return RESOURCE_X_APPLY_STALE;
-	PG_ENSURE_ERROR_CLEANUP(pcm_entry_wait_before_shmem_exit, PointerGetDatum(&context));
+	pcm_entry_wait_push(context);
+	PG_TRY();
 	{
-		struct GrdEntry *entry = context.ref.entry;
-		ClusterPcmResourceXMasterState *state;
+		if (!pcm_entry_ref_acquire(&observation->request.logical_assertion.resource, false,
+			&context->ref, &acquired)) {
+			result = RESOURCE_X_APPLY_STALE;
+			goto wait_done;
+		}
+		entry = context->ref.entry;
 
-		pcm_entry_wait_ref_begin(&context);
-		context.cv_prepared = true;
+		pcm_entry_wait_ref_begin(context);
+		context->cv_prepared = true;
 		ConditionVariablePrepareToSleep(&entry->wait_cv);
 		LWLockAcquire(&entry->entry_lock.lock, LW_SHARED);
 		gate_open = cluster_pcm_lock_resource_x_gate_open_exact(observation->request.resource_formation);
@@ -31300,12 +31370,17 @@ cluster_pcm_lock_resource_x_requester_acquire_wait_exact(
 			(void)ConditionVariableTimedSleep(&entry->wait_cv, 1000,
 				WAIT_EVENT_PCM_COMPATIBLE_STATE_WAIT);
 			pcm_frontend_wait_check_shutdown();
-			if (!pcm_entry_ref_identity_exact(&context.ref))
+			if (!pcm_entry_ref_identity_exact(&context->ref))
 				result = RESOURCE_X_APPLY_STALE;
 		}
+	wait_done:
+		;
 	}
-	PG_END_ENSURE_ERROR_CLEANUP(pcm_entry_wait_before_shmem_exit, PointerGetDatum(&context));
-	pcm_entry_wait_context_cleanup(&context);
+	PG_FINALLY();
+	{
+		pcm_entry_wait_context_cleanup(context);
+	}
+	PG_END_TRY();
 	if (diagnostic != NULL)
 		ereport(LOG, (errmsg_internal("first-fill result6 entry observation"),
 			errdetail_internal("predicate=%s left=0 right=1 tag=%u/%u/%u/%d/%u attempt=" UINT64_FORMAT
@@ -31319,6 +31394,16 @@ cluster_pcm_lock_resource_x_requester_acquire_wait_exact(
 				attempt, formation, floor, purpose, sequence, phase, format, claim_source,
 				local_state, intent, resident_s, handoff, pending)));
 	return result;
+}
+
+ResourceXApplyResult
+cluster_pcm_lock_resource_x_requester_acquire_wait_exact(
+	const ResourceXInstallClaimJoinObservation *observation,
+	const ResourceXDecodedAcquireIntent *episode)
+{
+	PcmEntryWaitContext context = {0};
+
+	return pcm_resource_x_requester_acquire_wait(&context, observation, episode);
 }
 
 /* Claim only the original local executor. Native IO/publication requires

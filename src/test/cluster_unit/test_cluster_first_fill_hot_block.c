@@ -29,6 +29,7 @@ static int64 wall_step_us;
 static int resets;
 static int interrupts;
 static int closes;
+static int unlocked_samples;
 static int messages;
 static int test_pcm_read_source_hold_shared_ms;
 static char logged[1024];
@@ -56,9 +57,21 @@ static void
 fixture_lock(Buffer buffer, int mode)
 {
 	UT_ASSERT_EQ(buffer, 1);
-	UT_ASSERT_EQ(mode, BUFFER_LOCK_SHARE);
-	UT_ASSERT(pinned && !shared);
-	shared = true;
+	UT_ASSERT(pinned);
+	if (mode == BUFFER_LOCK_UNLOCK)
+	{
+		UT_ASSERT(shared);
+		shared = false;
+		/* Distinguish a pre-unlock timestamp or a post-unlock page copy. */
+		mono_us += 42;
+		memset(page, 0xa5, sizeof(page));
+	}
+	else
+	{
+		UT_ASSERT_EQ(mode, BUFFER_LOCK_SHARE);
+		UT_ASSERT(!shared);
+		shared = true;
+	}
 }
 
 static void
@@ -108,7 +121,7 @@ fixture_message(const char *format, ...)
 	size_t used = strlen(logged);
 	int length;
 
-	UT_ASSERT(pinned && shared);
+	UT_ASSERT(messages == 0 ? pinned && shared : !shared);
 	va_start(args, format);
 	length = vsnprintf(logged + used, sizeof(logged) - used, format, args);
 	va_end(args);
@@ -129,8 +142,16 @@ static void
 fixture_release(Buffer buffer)
 {
 	UT_ASSERT_EQ(buffer, 1);
-	UT_ASSERT(pinned && shared);
-	pinned = shared = false;
+	UT_ASSERT(pinned && !shared);
+	pinned = false;
+}
+
+static uint64
+fixture_clock(void)
+{
+	if (pinned && !shared)
+		unlocked_samples++;
+	return (uint64) mono_us;
 }
 
 static void
@@ -148,10 +169,15 @@ fixture_close(Relation rel, LOCKMODE lock)
 #define FlushOneBuffer fixture_flush
 #undef BufferGetPage
 #define BufferGetPage fixture_page
-#define UnlockReleaseBuffer fixture_release
+#define UnlockReleaseBuffer(buffer) \
+	do { \
+		fixture_lock(buffer, BUFFER_LOCK_UNLOCK); \
+		fixture_release(buffer); \
+	} while (0)
+#define ReleaseBuffer fixture_release
 #define relation_close fixture_close
 #define palloc malloc
-#define cluster_storage_quorum_now_us() ((uint64) mono_us)
+#define cluster_storage_quorum_now_us() fixture_clock()
 #define WaitLatch(latch, events, timeout_ms, wait_event) fixture_wait(events, timeout_ms, wait_event)
 #define ResetLatch(latch) ((void) resets++)
 #undef CHECK_FOR_INTERRUPTS
@@ -172,7 +198,7 @@ setup(void)
 	memset(page, 0x31, sizeof(page));
 	wall_us = 20000000;
 	mono_us = 1000000;
-	resets = interrupts = 0;
+	resets = interrupts = unlocked_samples = 0;
 	logged[0] = '\0';
 	pinned = shared = false;
 	flushes = sleeps = closes = messages = 0;
@@ -197,7 +223,7 @@ UT_TEST(unarmed_read_preserves_original_native_page_copy)
 {
 	setup();
 	check_result(read_test_page(123, false), 0x31);
-	UT_ASSERT_EQ(sleeps + messages + flushes, 0);
+	UT_ASSERT_EQ(sleeps + messages + flushes + unlocked_samples, 0);
 }
 
 static void
@@ -211,12 +237,13 @@ check_armed_hold(int64 step)
 	UT_ASSERT_EQ(resets, 2);
 	UT_ASSERT_EQ(interrupts, 3);
 	UT_ASSERT_EQ(messages, 2);
+	UT_ASSERT_EQ(unlocked_samples, 1);
 	UT_ASSERT_EQ(flushes, 0);
 	UT_ASSERT_EQ(wall_us, 35032001 + step);
 	UT_ASSERT_STR_CONTAINS(logged, "phase=SHARED_HELD mono_us=1000000 node=2 pid=4321 tag=1663/5/16392/0/0 ");
-	UT_ASSERT_STR_CONTAINS(logged, "phase=SHARED_RELEASE mono_us=16032001 node=2 pid=4321 tag=1663/5/16392/0/0 ");
+	UT_ASSERT_STR_CONTAINS(logged, "phase=SHARED_RELEASE mono_us=16032043 node=2 pid=4321 tag=1663/5/16392/0/0 ");
 	mono_us += 7;
-	UT_ASSERT_EQ(DatumGetInt64(test_pcm_read_source_monotonic_us(NULL)), 16032008);
+	UT_ASSERT_EQ(DatumGetInt64(test_pcm_read_source_monotonic_us(NULL)), 16032050);
 }
 
 UT_TEST(early_wake_and_wall_rollback_preserve_hold_and_completion_clock)
@@ -235,7 +262,7 @@ UT_TEST(flush_never_uses_the_reader_pause)
 	test_pcm_read_source_hold_shared_ms = 15000;
 	check_result(read_test_page(123, true), 0x31);
 	UT_ASSERT_EQ(flushes, 1);
-	UT_ASSERT_EQ(sleeps + messages, 0);
+	UT_ASSERT_EQ(sleeps + messages + unlocked_samples, 0);
 }
 
 int

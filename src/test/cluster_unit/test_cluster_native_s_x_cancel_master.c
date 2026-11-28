@@ -363,7 +363,21 @@ UT_TEST(test_resident_S_to_X_completes_new_request_once) { sx_run(3, 0, false, f
 UT_TEST(test_resident_S_successor_exit_runs_original_LIFO_cleanup)
 {
 	sx_exiting = true;
-	for (unsigned cut = 0; cut < 3; cut++) sx_run(cut, 0, false, false, false);
+	for (unsigned cut = 0; cut < 3; cut++) {
+		pid_t requester;
+
+		/* Each injected exit ends this requester after it checks retirement. */
+		fflush(NULL);
+		requester = fork();
+		UT_ASSERT(requester >= 0);
+		if (requester == 0) {
+			sx_run(cut, 0, false, false, false);
+			fflush(NULL);
+			_exit(ut_current_failed ? 1 : 0);
+		}
+		if (requester > 0)
+			nm_wait_child(requester);
+	}
 	sx_exiting = false;
 }
 UT_TEST(test_S_X_unarmed_ERROR_preserves_installed_S) { sx_run(0, 0, false, false, false); }

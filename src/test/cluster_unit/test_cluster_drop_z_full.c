@@ -29,6 +29,11 @@ static ClusterLeaveState full_leave;
 static ClusterNormalStopState full_stop;
 static ClusterLeaveState *cl_state=&full_leave;
 static ClusterNormalStopState *cl_normal_stop=&full_stop;
+uint64
+cluster_storage_quorum_now_us(void)
+{
+	return UINT64_C(1000000);
+}
 #include "test_cluster_drop_stop_gate.inc"
 
 static bool full_setup(void)
@@ -43,7 +48,7 @@ static bool full_setup(void)
  local_relation_scan_boundary=NULL;
  if(!z_setup(true)) return false;
  IsUnderPostmaster=true;
- full_leave.barrier_deadline_us=(uint64)GetCurrentTimestamp()+UINT64_C(30000000);
+ full_leave.barrier_deadline_us=cluster_storage_quorum_now_us()+UINT64_C(30000000);
  pg_atomic_write_u32(&full_stop.identity_published,1);
  pg_atomic_write_u32(&full_stop.phase,CLUSTER_NORMAL_STOP_DRAIN);
  pg_atomic_write_u32(&full_stop.requested,1);
@@ -86,7 +91,7 @@ UT_TEST(test_real_stop_cut_refuses_execution_but_keeps_passive_proof)
   uint64 revision;
   if(!full_setup()) return;
   if(mutation==0) pg_atomic_write_u32(&full_stop.service_seal,1);
-  if(mutation==1) full_leave.barrier_deadline_us=(uint64)GetCurrentTimestamp();
+  if(mutation==1) full_leave.barrier_deadline_us=cluster_storage_quorum_now_us();
   if(mutation==2) cluster_normal_stop_fail(CLUSTER_NORMAL_STOP_FAILURE_SERVICE);
   UT_ASSERT(!cluster_normal_stop_continuation_allowed());
   UT_ASSERT(cluster_pi_writeback_local_relation_closed_v3(space_identity.key.locator,current_epoch,&revision));

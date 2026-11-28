@@ -26,17 +26,17 @@ eval $body;
 die "real predicate failed to compile: $@" if $@;
 
 my @releases = 200 .. 207;
-ok(!writer_follows_shared_releases("20|60\nHOT_WRITE_DONE_MONO_US:150\nWRITE_DONE", \@releases),
-	'buffered early writer completion cannot pass after a controller reads late');
-ok(writer_follows_shared_releases("20|60\nHOT_WRITE_DONE_MONO_US:208\nWRITE_DONE", \@releases),
-	'actual completion after all eight native releases passes');
-ok(!writer_follows_shared_releases("20|60\nWRITE_DONE", \@releases),
-	'ordinary row result alone cannot prove completion order');
-ok(!writer_follows_shared_releases("20|60\nHOT_WRITE_DONE_MONO_US:208\nHOT_WRITE_DONE_MONO_US:209", \@releases),
-	'duplicate completion clocks cannot replace the one original result');
-ok(!writer_follows_shared_releases("20|60\nHOT_WRITE_DONE_MONO_US:208", [200 .. 206]),
+ok(!writer_follows_shared_releases("20|60|150\nHOT_WRITE_DONE_MONO_US:999\nWRITE_DONE", \@releases),
+	'a late post-commit sample cannot hide an early update');
+ok(writer_follows_shared_releases("20|60|208\nWRITE_DONE", \@releases),
+	'the earliest updated row follows all eight releases');
+ok(!writer_follows_shared_releases("20|60\nHOT_WRITE_DONE_MONO_US:208", \@releases),
+	'a separate completion query cannot certify the update');
+ok(!writer_follows_shared_releases("20|60|208\n20|60|209", \@releases),
+	'duplicate update results cannot replace the original');
+ok(!writer_follows_shared_releases("20|60|208", [200 .. 206]),
 	'a missing reader release cannot be certified');
-ok(!writer_follows_shared_releases("20|60\nHOT_WRITE_DONE_MONO_US:208", [200 .. 206, 209]),
-	'one still-held reader rejects completion even after seven have released');
-ok(!writer_follows_shared_releases("20|60\nHOT_WRITE_DONE:999999", \@releases),
-	'a legacy wall clock cannot certify completion against monotonic release times');
+ok(!writer_follows_shared_releases("20|60|208", [200 .. 206, 209]),
+	'one still-held reader rejects the update after seven releases');
+ok(!writer_follows_shared_releases("19|57|208", \@releases),
+	'an incomplete update cannot certify the target block');

@@ -24,12 +24,12 @@ static void nr_panic(void)
 {
 	/* Inspect the live arguments before abandoning their stack frames. The
 	 * two enclosing native guards must still belong to this exact caller. */
-	UT_ASSERT_EQ(disk_exit_count, 2);
-	if (disk_exit_count == 2) {
-		ClusterBufmgrFirstFill *read = (void *)DatumGetPointer(disk_exit_arguments[0]);
-		ClusterAcquireResidentGuard *guard = (void *)DatumGetPointer(disk_exit_arguments[1]);
-		UT_ASSERT(disk_exit_callbacks[0] == cluster_bufmgr_first_fill_error);
-		UT_ASSERT(disk_exit_callbacks[1] == cluster_bufmgr_acquire_resident_cleanup);
+	UT_ASSERT_EQ(disk_exit_count, ordinary_startup_exit_count + 2);
+	if (disk_exit_count == ordinary_startup_exit_count + 2) {
+		ClusterBufmgrFirstFill *read = (void *)DatumGetPointer(disk_exit_arguments[ordinary_startup_exit_count]);
+		ClusterAcquireResidentGuard *guard = (void *)DatumGetPointer(disk_exit_arguments[ordinary_startup_exit_count + 1]);
+		UT_ASSERT(disk_exit_callbacks[ordinary_startup_exit_count] == cluster_bufmgr_first_fill_error);
+		UT_ASSERT(disk_exit_callbacks[ordinary_startup_exit_count + 1] == cluster_bufmgr_acquire_resident_cleanup);
 		UT_ASSERT(read != NULL && guard != NULL);
 		if (read != NULL && guard != NULL) {
 			UT_ASSERT(read->buf == &request_buf && guard->original.buf == &request_buf);
@@ -325,7 +325,7 @@ static bool nr_requester(int master, int holder, int mode, int source, uint64 bo
 		ordinary_panic_hook = NULL;
 		UT_ASSERT(nr_panic_caught);
 		UT_ASSERT(!completed);
-		UT_ASSERT_EQ(disk_exit_count, 2);
+		UT_ASSERT_EQ(disk_exit_count, ordinary_startup_exit_count + 2);
 		UT_ASSERT_EQ(fake_lwlock_depth, 0);
 	} else {
 		entry = rx_prepare(NULL); completed = entry != NULL;

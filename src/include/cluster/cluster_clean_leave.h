@@ -166,7 +166,7 @@ typedef struct ClusterLeaveState {
 									 * now uses leave_baseline_others_dead, spec-2.29a
 									 * ②b — the scalar counted the leaving node's own
 									 * expected DEAD and falsely escalated) */
-	uint64 barrier_deadline_us;		/* fail-closed deadline (drain_timeout_ms) */
+	uint64 barrier_deadline_us;		/* local CLOCK_MONOTONIC deadline (drain_timeout_ms) */
 	uint8 ack_bitmap[CLUSTER_CLEAN_LEAVE_ACK_BITMAP_BYTES]; /* survivor acks */
 	/* spec-2.29a ②b: CSSD dead set (EXCLUDING the leaving node) snapshotted when
 	 * the leave was bound; the coherence gate escalates only if a THIRD-PARTY
@@ -373,7 +373,7 @@ typedef struct ClusterPhase1FullStopPlan {
 	uint8 _pad0[7];
 	uint64 epoch;
 	uint64 attempt_nonce;
-	uint64 absolute_deadline_us;
+	uint64 absolute_deadline_us; /* CLOCK_MONOTONIC on this node only. */
 	int64 own_wal_started_at;
 	uint64 member_incarnations[CLUSTER_PHASE1_FULL_STOP_MEMBER_COUNT];
 	/* PGRAC: per-poll selected-root observations, not shared or wire state.
@@ -437,7 +437,7 @@ typedef struct ClusterNormalStopState {
 	pg_atomic_uint32 service_active_mask;
 	pg_atomic_uint32 service_idle_mask;
 	pg_atomic_uint32 service_seal;
-	uint64 post_checkpoint_deadline_us; /* Once-only tail budget; zero before checkpoint return. */
+	uint64 post_checkpoint_deadline_us; /* Local monotonic deadline; zero before checkpoint return. */
 } ClusterNormalStopState;
 
 typedef struct ClusterCleanLeaveSharedState {
@@ -495,6 +495,8 @@ extern bool cluster_clean_leave_phase_valid_transition(ClusterLeavePhase from,
 
 /* canonical lowercase name for a phase (SRF / dump). */
 extern const char *cluster_clean_leave_phase_str(int phase);
+extern bool cluster_clean_leave_deadline_timestamp(uint64 deadline_us, uint64 now_us,
+												   TimestampTz wall_now, TimestampTz *projected);
 
 /* writable-only quiesce gate (U5 / CL-I6): abort iff in a transaction that has
  * a real top-level xid (a writable tx); read-only / idle absorb. */

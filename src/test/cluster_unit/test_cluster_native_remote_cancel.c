@@ -221,7 +221,22 @@ static void rc_run(unsigned cut, int mode, bool late)
 			printf("# Remote cleanup: source=%s target=%s native=%u cut=%u exit=%u order=%d late=%u\n",
 				source == 0 ? "S" : "dirty-X", nt_target_mode == PCM_STATE_S ? "S" : "X",
 				rc_native, rc_cut, rc_exiting, mode, rc_late_callback);
-			nt_run(mode);
+			if (rc_exiting) {
+				pid_t requester;
+
+				/* proc_exit consumes the permanent startup callback as well. */
+				fflush(NULL);
+				requester = fork();
+				UT_ASSERT(requester >= 0);
+				if (requester == 0) {
+					nt_run(mode);
+					fflush(NULL);
+					_exit(ut_current_failed ? 1 : 0);
+				}
+				if (requester > 0)
+					nm_wait_child(requester);
+			} else
+				nt_run(mode);
 		}
 	}
 }

@@ -1391,11 +1391,18 @@ extern bool cluster_enabled;
 extern int cluster_node_id;
 extern bool cluster_recmerge_window_active; /* cluster_recovery_merge.c */
 
+/* Startup must install exit cleanup even if replay temporarily suppresses PCM. */
+static inline bool
+cluster_pcm_is_configured(void)
+{
+	return cluster_enabled && cluster_node_id >= 0 && cluster_conf_has_peers()
+		   && cluster_pcm_grd_max_entries != 0;
+}
+
 static inline bool
 cluster_pcm_is_active(void)
 {
-	return cluster_enabled && cluster_node_id >= 0 && cluster_conf_has_peers()
-		   && cluster_pcm_grd_max_entries != 0 && !cluster_recmerge_window_active;
+	return cluster_pcm_is_configured() && !cluster_recmerge_window_active;
 }
 
 
@@ -2647,7 +2654,7 @@ extern uint64 cluster_pcm_get_trans_s_to_x_cleanout_count(void);
  */
 extern void cluster_pcm_lock_module_init(void);
 
-/* Register the backend-exit cleanup for an exact Resource-X executor wait. */
+/* Register process-exit cleanup for PCM stack waits and the executor probe. */
 extern void cluster_pcm_lock_register_backend_exit_hook(void);
 
 /* ============================================================

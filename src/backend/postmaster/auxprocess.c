@@ -9,6 +9,12 @@
  * IDENTIFICATION
  *	  src/backend/postmaster/auxprocess.c
  *-------------------------------------------------------------------------
+ *
+ * PGRAC MODIFICATIONS
+ * Modified by: SqlRush <sqlrush@gmail.com>
+ * Install PCM wait cleanup before an auxiliary process can wait for a block.
+ *
+ *-------------------------------------------------------------------------
  */
 #include "postgres.h"
 
@@ -301,7 +307,7 @@ AuxiliaryProcessMain(AuxProcType auxtype)
 #ifdef USE_PGRAC_CLUSTER
 	/* Register after ShutdownAuxiliaryProcess so LIFO runs this exact wait
 	 * cleanup before the generic auxiliary-process teardown. */
-	if (MyBackendType == B_LMS || MyBackendType == B_LMS_WORKER)
+	if (MyBackendType == B_LMS || MyBackendType == B_LMS_WORKER || cluster_pcm_is_configured())
 		cluster_pcm_lock_register_backend_exit_hook();
 #endif
 

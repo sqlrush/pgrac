@@ -11,6 +11,12 @@
  *	  src/backend/storage/buffer/bufmgr.c
  *
  *-------------------------------------------------------------------------
+ *
+ * PGRAC MODIFICATIONS
+ * Modified by: SqlRush <sqlrush@gmail.com>
+ * Check an active PCM reservation under the buffer header lock before output I/O.
+ *
+ *-------------------------------------------------------------------------
  */
 /*
  * Principal entry points:
@@ -18021,7 +18027,18 @@ StartBufferIO(BufferDesc *buf, bool forInput)
 #ifdef USE_PGRAC_CLUSTER
 	if (!forInput && ClusterPcmOwnArray != NULL)
 	{
-		ClusterPcmOwnResult result = cluster_pcm_own_write_io_begin(buf->buf_id);
+		uint32		flags = cluster_pcm_own_flags_get(buf->buf_id);
+		ClusterPcmOwnResult result;
+
+		/* A content SHARE holder can hint-dirty the page after FlushBuffer's
+		 * header check. Validate the active reservation under the very header
+		 * lock that publishes this output I/O episode. */
+		if (flags != 0 &&
+			cluster_pcm_own_classify_live_flags(flags, cluster_pcm_own_reservation_token_get(buf->buf_id))
+				== CLUSTER_PCM_OWN_CORRUPT)
+			result = CLUSTER_PCM_OWN_CORRUPT;
+		else
+			result = cluster_pcm_own_write_io_begin(buf->buf_id);
 		if (result != CLUSTER_PCM_OWN_OK)
 		{
 			UnlockBufHdr(buf, buf_state & ~BM_IO_IN_PROGRESS);

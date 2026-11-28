@@ -72,11 +72,11 @@ sub page_digest
 sub writer_follows_shared_releases
 {
 	my ($output, $release_times) = @_;
-	my @done = ($output =~ /^HOT_WRITE_DONE_MONO_US:([1-9][0-9]*)$/mg);
-	return 0 unless $output =~ /^20\|60$/m && @done == 1 && @$release_times == 8;
+	my @first_update = ($output =~ /^20\|60\|([1-9][0-9]*)$/mg);
+	return 0 unless @first_update == 1 && @$release_times == 8;
 	for my $time (@$release_times)
 	{
-		return 0 unless $time =~ /^[1-9][0-9]*$/ && $done[0] >= $time;
+		return 0 unless $time =~ /^[1-9][0-9]*$/ && $first_update[0] >= $time;
 	}
 	return 1;
 }
@@ -129,9 +129,8 @@ $writer->query_safe(q{PREPARE hot_flush AS WITH image AS MATERIALIZED
 	(SELECT hot_source_flush('first_fill_hot_data') AS p)
 	SELECT octet_length(p)::text || ':' || md5(p) FROM image});
 $writer->query_safe(q{PREPARE hot_write AS WITH changed AS
-	(UPDATE first_fill_hot_data SET v=3 RETURNING v) SELECT count(*),sum(v) FROM changed});
-$writer->query_safe(q{PREPARE hot_write_done AS SELECT 'HOT_WRITE_DONE_MONO_US:' ||
-	hot_source_monotonic_us()});
+	(UPDATE first_fill_hot_data SET v=3 RETURNING v, hot_source_monotonic_us() AS written_us)
+	SELECT count(*),sum(v),min(written_us) FROM changed});
 my @readers;
 my @by_node = ([], [], [], []);
 for my $ordinal (0 .. 7)
@@ -208,7 +207,7 @@ for my $reader (@readers)
 }
 my $x_offset = -s $a->logfile;
 $writer->query_until(qr/^WRITE_SENT$/m,
-	"\\echo WRITE_SENT\nEXECUTE hot_write;\nEXECUTE hot_write_done;\n");
+	"\\echo WRITE_SENT\nEXECUTE hot_write;\n");
 # SQL activity is only a live-wait observation. The native PCM row separately
 # binds that wait to the exact block and X mode; it is not an inferred edge.
 wait_sql($observers[0], 'EXECUTE hot_writer_wait', '1', 'the writer is actively waiting');
@@ -228,7 +227,7 @@ for my $reader (@readers)
 	is($hash, $writer_hash, "reader $reader->{pid} sees the complete original current image");
 }
 my $write_output = $writer->query_safe("SELECT 'WRITE_DONE'");
-like($write_output, qr/^20\|60$/m, 'writer completes the original native UPDATE');
+like($write_output, qr/^20\|60\|[1-9][0-9]*$/m, 'writer completes the original native UPDATE');
 
 my @logs = map { log_since($nodes[$_], $offsets[$_]) } 0 .. 3;
 my @release_times;
@@ -241,10 +240,10 @@ for my $reader (@readers)
 	push @release_times, $times[0];
 }
 # All four instances run in this test's single VM and share its kernel clock.
-# This backend clock is sampled after hot_write commits, independently of when
-# the controller happens to consume psql's buffered output.
+# RETURNING samples each row inside the UPDATE. Compare the earliest sample
+# with all eight unlocks, regardless of when psql output reaches the controller.
 ok(writer_follows_shared_releases($write_output, \@release_times),
-	'backend completion follows all eight held-reader release records');
+	'the earliest updated row follows all eight reader unlocks');
 note($write_output);
 my $all_logs = join("\n", @logs);
 for my $node (1 .. 3)

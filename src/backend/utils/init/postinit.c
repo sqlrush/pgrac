@@ -12,6 +12,12 @@
  *
  *
  *-------------------------------------------------------------------------
+ *
+ * PGRAC MODIFICATIONS
+ * Modified by: SqlRush <sqlrush@gmail.com>
+ * Install PCM wait cleanup before standalone recovery or a worker entry point.
+ *
+ *-------------------------------------------------------------------------
  */
 #include "postgres.h"
 
@@ -665,6 +671,12 @@ BaseInit(void)
 	InitSync();
 	smgrinit();
 	InitBufferPoolAccess();
+#ifdef USE_PGRAC_CLUSTER
+	/* Standalone recovery and a worker's entry point can access shared
+	 * buffers before InitPostgres registers the normal backend hooks. */
+	if ((!IsUnderPostmaster || IsBackgroundWorker) && cluster_pcm_is_configured())
+		cluster_pcm_lock_register_backend_exit_hook();
+#endif
 
 	/*
 	 * Initialize temporary file access after pgstat, so that the temporary
@@ -906,8 +918,9 @@ InitPostgres(const char *in_dbname, Oid dboid,
 	 * their calls as no-op backstops for processes that skip InitPostgres.
 	 */
 	cluster_gcs_block_dedup_register_backend_exit_hook();
-	/* Release the executor wait before GRD detaches its entry (LIFO). */
-	cluster_pcm_lock_register_backend_exit_hook();
+	/* Ordinary backends release PCM waits before GRD cleanup (LIFO). */
+	if (IsUnderPostmaster || cluster_pcm_is_configured())
+		cluster_pcm_lock_register_backend_exit_hook();
 #endif
 
 	/* The autovacuum launcher is done here */
