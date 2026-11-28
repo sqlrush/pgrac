@@ -229,10 +229,13 @@ static ResourceXApplyResult holder_peer_result(const ClusterSemanticAdmissionTok
 	return holder_peer_current && admission->entered && ((node == 0 && connection == 61) || (node == holder_requester_node && connection == holder_requester_connection))
 		? RESOURCE_X_APPLY_APPLIED : RESOURCE_X_APPLY_STALE;
 }
-static bool holder_peer_sample(int32 node, uint64 required, uint64 *caps, uint32 *connection)
+static bool holder_peer_sample(int32 node, uint32 required, uint32 *caps, uint32 *connection)
 {
 	UT_ASSERT(node >= 0 && node < RESOURCE_X_PROTOCOL_NODE_LIMIT);
-	*caps = required; *connection = holder_requester_connection; return true;
+	UT_ASSERT_EQ(required, PGRAC_IC_HELLO_CAP_GCS_RESOURCE_X_CONVERT_V1);
+	*caps = required;
+	*connection = holder_requester_connection;
+	return true;
 }
 #define cluster_sf_peer_capability_word_sample holder_peer_sample
 static ErrorData holder_error = { .message = "controlled storage ERROR" };

@@ -1556,9 +1556,13 @@ capture_domain_check(void)
 }
 
 static bool
-capture_peer_sample(uint64 *capability, uint32 *connection)
+capture_peer_sample(int32 node, uint32 required, uint32 *capability, uint32 *connection)
 {
-	*capability = 0; *connection = 83; return !capture_peer_missing;
+	UT_ASSERT_EQ(node, capture_work.request.logical_assertion.requester_node);
+	UT_ASSERT_EQ(required, PGRAC_IC_HELLO_CAP_GCS_RESOURCE_X_CONVERT_V1);
+	*capability = capture_peer_missing ? 0 : required;
+	*connection = capture_peer_missing ? 0 : 83;
+	return !capture_peer_missing;
 }
 
 static bool
@@ -1581,7 +1585,7 @@ capture_coverage_unexpected(void)
 #define cluster_semantic_activation_recheck(token) ((token)->entered)
 #define gcs_block_resource_x_gate_session_recheck_result(...) capture_domain_check()
 #define gcs_block_resource_x_target_peer_result_exact(...) RESOURCE_X_APPLY_APPLIED
-#define cluster_sf_peer_capability_word_sample(node, cap, word, connection) capture_peer_sample(word, connection)
+#define cluster_sf_peer_capability_word_sample capture_peer_sample
 #define gcs_block_pcm_x_resource_x_peer_ready_exact(node, connection) capture_master_sample(connection)
 #define gcs_block_resource_x_fail_closed_current() (source_finish_fuses++)
 #define GetBufferDescriptor(id) ((void)(id), transition_buf)

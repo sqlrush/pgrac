@@ -14952,8 +14952,8 @@ gcs_block_resource_x_acquire_s_source_capture_with_plan(const ResourceXSourceDra
 	PGIOAlignedBlock page;
 	ClusterPageWalBindingV1 wal = {0};
 	XLogRecPtr lsn = InvalidXLogRecPtr;
-	uint64 scn = 0, capabilities = 0;
-	uint32 requester_connection = 0, master_connection = 0;
+	uint64 scn = 0;
+	uint32 capabilities = 0, requester_connection = 0, master_connection = 0;
 	int buffer_id = -1;
 	BufferDesc *buf;
 

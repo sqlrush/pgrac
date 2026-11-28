@@ -190,10 +190,12 @@ UT_TEST(test_continue_wrong_page_bytes_never_commit_or_end_IO)
 UT_TEST(test_continue_page_LSN_and_SCN_must_match_the_retained_I)
 {
 	for (unsigned cut = 0; cut < 3; cut++) for (int n = 0; n < 2; n++) {
-		EvidenceFixture f; PageHeader page;
-		UT_ASSERT(armed_start(&f, cut)); page = (PageHeader)disk_shared.data;
-		if (n == 0) PageSetLSNPreserveOrigin((Page)page, PageGetLSN(page) + 1);
-		else page->pd_block_scn++;
+		EvidenceFixture f;
+		Page page = disk_shared.data;
+
+		UT_ASSERT(armed_start(&f, cut));
+		if (n == 0) PageSetLSNPreserveOrigin(page, PageGetLSN(page) + 1);
+		else ((PageHeader)page)->pd_block_scn++;
 		armed_refused();
 	}
 }
