@@ -10184,8 +10184,10 @@ check_first_fill_hot_block_order:
 	$(PERL) $(srcdir)/test_cluster_first_fill_hot_block_order.pl
 
 test_cluster_first_fill_hot_block.inc: $(top_srcdir)/src/test/modules/test_pcm_read_source/test_pcm_read_source.c Makefile
-	awk '/^read_test_page\(/ { print "static bytea *"; emit=1; n++ } \
-	     emit { print } emit && /^}/ { emit=0 } END { if (n != 1 || emit) exit 1 }' $< > $@.tmp
+	awk '/^read_test_clock_us\(/ { print "static int64"; emit=1; n++ } \
+	     /^test_pcm_read_source_monotonic_us\(/ { print "Datum"; emit=1; n++ } \
+	     /^read_test_page\(/ { print "static bytea *"; emit=1; n++ } \
+	     emit { print } emit && /^}/ { emit=0 } END { if (n != 3 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
 test_cluster_first_fill_hot_block: test_cluster_first_fill_hot_block.c unit_test.h \

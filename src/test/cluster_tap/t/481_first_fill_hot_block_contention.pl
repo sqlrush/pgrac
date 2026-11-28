@@ -72,7 +72,7 @@ sub page_digest
 sub writer_follows_shared_releases
 {
 	my ($output, $release_times) = @_;
-	my @done = ($output =~ /^HOT_WRITE_DONE:([1-9][0-9]*)$/mg);
+	my @done = ($output =~ /^HOT_WRITE_DONE_MONO_US:([1-9][0-9]*)$/mg);
 	return 0 unless $output =~ /^20\|60$/m && @done == 1 && @$release_times == 8;
 	for my $time (@$release_times)
 	{
@@ -96,6 +96,9 @@ for my $name (qw(cached page flush))
 	 AS '\$libdir/test_pcm_read_source', 'test_pcm_read_source_$name'
 	 LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE});
 }
+$a->safe_psql('postgres', q{CREATE FUNCTION hot_source_monotonic_us() RETURNS bigint
+	AS '$libdir/test_pcm_read_source', 'test_pcm_read_source_monotonic_us'
+	LANGUAGE C VOLATILE PARALLEL UNSAFE});
 $a->safe_psql('postgres', q{CREATE TABLE first_fill_hot_data(id int, v int, pad text);
 	INSERT INTO first_fill_hot_data SELECT i,1,repeat(md5(i::text),2)
 	FROM generate_series(1,20)i});
@@ -127,9 +130,8 @@ $writer->query_safe(q{PREPARE hot_flush AS WITH image AS MATERIALIZED
 	SELECT octet_length(p)::text || ':' || md5(p) FROM image});
 $writer->query_safe(q{PREPARE hot_write AS WITH changed AS
 	(UPDATE first_fill_hot_data SET v=3 RETURNING v) SELECT count(*),sum(v) FROM changed});
-$writer->query_safe(q{PREPARE hot_write_done AS SELECT 'HOT_WRITE_DONE:' ||
-	(extract(epoch FROM (clock_timestamp() - TIMESTAMPTZ '2000-01-01 00:00:00+00'))
-	* 1000000)::bigint});
+$writer->query_safe(q{PREPARE hot_write_done AS SELECT 'HOT_WRITE_DONE_MONO_US:' ||
+	hot_source_monotonic_us()});
 my @readers;
 my @by_node = ([], [], [], []);
 for my $ordinal (0 .. 7)
@@ -234,7 +236,7 @@ for my $reader (@readers)
 {
 	my ($node, $pid) = @{$reader}{qw(node pid)};
 	my @times = ($logs[$node] =~
-		/TEST_PCM_READ_SOURCE phase=SHARED_RELEASE time=(\d+) node=$node pid=$pid $target/g);
+		/TEST_PCM_READ_SOURCE phase=SHARED_RELEASE mono_us=(\d+) node=$node pid=$pid $target/g);
 	require_true(@times == 1, "reader $pid must have one native target release record");
 	push @release_times, $times[0];
 }
