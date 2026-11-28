@@ -1,12 +1,58 @@
 """Configuration and prerequisite negatives, never counted as live acceptance."""
 from pathlib import Path
+import json
+import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from cohort import request, quote
-from local_quorum import qualified_status
+from local_quorum import LocalQuorum, qualified_status
 
 
 class CohortTest(unittest.TestCase):
+    def test_veth_migration_failure_removes_owned_host_pair(self):
+        with tempfile.TemporaryDirectory() as tmp, patch('os.geteuid', return_value=0):
+            q = LocalQuorum(Path(tmp)/'run', tmp, 1, 1000, 1000)
+            links = {'unrelated'}
+
+            def command(argv, **kwargs):
+                if argv == ['ip', '-j', 'link', 'show', 'type', 'veth']:
+                    return SimpleNamespace(stdout=json.dumps([dict(ifname=n) for n in links]))
+                if argv[:3] == ['ip', 'link', 'add']:
+                    links.add(argv[3])
+                    if 'peer' in argv:
+                        links.add(argv[-1])
+                if 'netns' in argv:
+                    raise RuntimeError('migration failed')
+                if argv[:3] == ['ip', 'link', 'del']:
+                    links.remove(argv[-1])
+                    if argv[-1] == q.tag+'0':
+                        links.remove(q.tag+'p0')
+                return SimpleNamespace(returncode=0, stdout='')
+
+            # Only the run directory is real; no host network or mount changes.
+            mkdir = Path.mkdir
+            def local_mkdir(path, *args, **kwargs):
+                if path.is_relative_to(q.root):
+                    mkdir(path, *args, **kwargs)
+            stat = Path.stat
+            def local_stat(path, *args, **kwargs):
+                if str(path).startswith('/proc/'):
+                    return SimpleNamespace(st_ino=123)
+                return stat(path, *args, **kwargs)
+            with patch.object(q, 'run', side_effect=command), patch('os.chown'), \
+                 patch('local_quorum.open', create=True), patch('fcntl.flock'), \
+                 patch.object(Path, 'mkdir', local_mkdir), patch.object(Path, 'stat', local_stat), \
+                 patch.object(q, 'spawn', side_effect=lambda *a:(q.root/'ns0/pid').write_text('123')):
+                with self.assertRaisesRegex(RuntimeError, 'migration failed'):
+                    q.start()
+                self.assertIn(q.tag+'0', links)
+                q.stop()
+                self.assertEqual(links, {'unrelated'})
+                q.stop()
+                self.assertEqual(links, {'unrelated'})
+
     def layout(self, count=4):
         return dict(root='/new/test', shared_data_dir='/new/test/shared', wal_root='/new/test/wal',
                     nodes=[dict(id=n, port=19000+n, host='/new/test/sockets') for n in range(count)])

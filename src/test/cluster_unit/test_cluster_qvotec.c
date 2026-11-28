@@ -497,6 +497,9 @@ ShmemInitStruct(const char *name pg_attribute_unused(), Size size, bool *foundPt
 
 #include "datatype/timestamp.h"
 #include <time.h>
+static bool delay_after_read_wall;
+static bool arm_cold_delay;
+static bool delay_before_read_wall;
 static TimestampTz mock_now = 1700000000000000LL;
 static void (*admission_sample_interleave)(void);
 static unsigned admission_clock_reads_to_skip;
@@ -585,7 +588,13 @@ cluster_storage_corosync_sample(ClusterStorageQuorumView *out)
 TimestampTz
 GetCurrentTimestamp(void)
 {
-	return mock_now;
+	TimestampTz sampled = mock_now;
+	if (delay_after_read_wall) {
+		delay_after_read_wall = false;
+		mock_now += 2 * USECS_PER_SEC;
+		fence_mock_monotonic_us += 2 * USECS_PER_SEC;
+	}
+	return delay_before_read_wall ? mock_now : sampled;
 }
 
 void
@@ -2545,6 +2554,8 @@ cluster_qvotec_test_poll_read_slots(int fd, int disk, uint32 first, uint32 count
 									ClusterVotingSlot *out, ClusterVotingDiskIoState *states)
 {
 	cluster_voting_disk_read_slots(fd, disk, first, count, out, states);
+	if (arm_cold_delay && disk == 0)
+		delay_after_read_wall = true;
 	for (uint32 i = 0; i < count; ++i)
 		states[i] = fence_poll_after_read(disk, first + i, states[i]);
 }
@@ -2793,6 +2804,46 @@ UT_TEST(test_cold_slot_accounts_for_io_before_and_after_read)
 	UT_ASSERT(!observed_fresh[26]);
 	mock_now = saved_wall;
 	fence_poll_close(&set);
+}
+
+static void
+check_cold_read_pair(bool delayed_wall_sample)
+{
+	PgsaDiskSet set;
+	ClusterFenceMarker marker;
+	TimestampTz saved_wall = mock_now;
+	const int self = delayed_wall_sample ? 35 : 32;
+
+	mock_now = 100 * USECS_PER_SEC;
+	UT_ASSERT(fence_poll_fixture(&set, &marker));
+	cluster_node_id = self;
+	storage_fixture_ready();
+	fence_poll_write(&set, 0, self - 2, &marker);
+	fence_poll_write(&set, 0, self - 1, &marker);
+	fence_poll_write(&set, 0, self, &marker);
+	mock_now += USECS_PER_SEC;
+	delay_before_read_wall = delayed_wall_sample;
+	arm_cold_delay = true;
+	cluster_qvotec_test_poll_once(set.fds, PGSA_TEST_DISKS, 900);
+	arm_cold_delay = false;
+	delay_before_read_wall = false;
+	UT_ASSERT(!delay_after_read_wall);
+	UT_ASSERT_EQ(mock_now, 103 * USECS_PER_SEC);
+	UT_ASSERT(observed_fresh[self - 1]);
+	UT_ASSERT_STR_EQ(cluster_qvotec_get_collision_state_name(), "observed_older_slot");
+	fence_mock_monotonic_us += USECS_PER_SEC;
+	mock_now += USECS_PER_SEC;
+	cluster_qvotec_test_poll_once(set.fds, PGSA_TEST_DISKS, 900);
+	UT_ASSERT(!observed_fresh[self - 1]);
+	fence_poll_close(&set);
+	cluster_node_id = 0;
+	mock_now = saved_wall;
+}
+
+UT_TEST(test_cold_slots_share_the_disk_completion_sample)
+{
+	check_cold_read_pair(false); /* Preempted on the way to the slot loop. */
+	check_cold_read_pair(true);  /* Preempted between monotonic and wall reads. */
 }
 
 UT_TEST(test_vote_slot_sample_age_includes_remaining_io)
@@ -5692,7 +5743,7 @@ UT_TEST(test_whole_admission_has_one_wait_budget_and_keeps_real_loss)
 int
 main(void)
 {
-	UT_PLAN(116);
+	UT_PLAN(117);
 	UT_RUN(test_voting_slot_size_512);
 	UT_RUN(test_voting_slot_field_offsets);
 	UT_RUN(test_qvotec_preserves_replacement_request_per_disk_fail_closed);
@@ -5725,6 +5776,7 @@ main(void)
 	UT_RUN(test_slot_rejects_retired_incarnation_replays);
 	UT_RUN(test_slot_history_overflow_preserves_uncertain_self_slot);
 	UT_RUN(test_cold_slot_accounts_for_io_before_and_after_read);
+	UT_RUN(test_cold_slots_share_the_disk_completion_sample);
 	UT_RUN(test_vote_slot_sample_age_includes_remaining_io);
 	UT_RUN(test_vote_clock_failure_prevents_self_write);
 	UT_RUN(test_prior_slot_backoff_ages_future_wall_stamp);

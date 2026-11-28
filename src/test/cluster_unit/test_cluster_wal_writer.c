@@ -298,6 +298,7 @@ cluster_wal_thread_stamp(void)
 static void
 WalSndWakeupRequest(void)
 {}
+static void ClusterWALCheckWaitBudget(uint64 *wait_started);
 #include "test_cluster_wal_publish_tail.inc"
 #include "test_cluster_wal_publish_entry.inc"
 
@@ -414,10 +415,10 @@ void
 ResetLatch(Latch *l pg_attribute_unused())
 {}
 static bool
-XLogWrite(NativeResult request, TimeLineID tli, bool flexible pg_attribute_unused())
+XLogWrite(NativeResult request, TimeLineID tli, bool flexible pg_attribute_unused(), uint64 *wait_started)
 {
 	Assert(held && CritSectionCount > 0);
-	if (!native_write_entry(tli)) {
+	if (!native_write_entry(tli, wait_started)) {
 		native_refusals++;
 		return false;
 	}
@@ -430,7 +431,7 @@ XLogWrite(NativeResult request, TimeLineID tli, bool flexible pg_attribute_unuse
 		change_epoch = 0;
 	}
 	LogwrtResult.Write = Max(request.Write, native_ctl.LogwrtResult.Write);
-	return native_flush_tail(tli);
+	return native_flush_tail(tli, wait_started);
 }
 #include "test_cluster_wal_publish_callers.inc"
 #undef XLogCtl
@@ -668,7 +669,7 @@ UT_TEST(test_native_flush_has_no_sidefile_io_or_record_rounddown)
 	LogwrtResult.Write = b.record_start + XLOG_BLCKSZ;
 	expect_panic = true;
 	if (sigsetjmp(native_error, 1) == 0)
-		UT_ASSERT(native_flush_tail(1));
+		UT_ASSERT(native_flush_tail(1, &(uint64){0}));
 	else
 		panicked = true;
 	expect_panic = false;
@@ -703,7 +704,7 @@ native_reconfig_case(int mutation)
 	before = fd_count();
 	expect_panic = true;
 	if (sigsetjmp(native_error, 1) == 0)
-		native_flush_tail(1);
+		native_flush_tail(1, &(uint64){0});
 	else
 		panicked = true;
 	expect_panic = false;
@@ -716,7 +717,7 @@ native_reconfig_case(int mutation)
 	prebump = false;
 	change_epoch = 0;
 	UT_ASSERT_EQ(cluster_wal_writer_begin(1, &writer), 0);
-	native_flush_tail(1);
+	native_flush_tail(1, &(uint64){0});
 	UT_ASSERT_EQ(native_ctl.LogwrtResult.Flush, b.exclusive_end);
 	UT_ASSERT_EQ(rename_calls, 0);
 }
@@ -777,7 +778,7 @@ native_caller_case(bool background, bool lag, bool hang, bool lock_race)
 		failed = true;
 	expect_panic = false;
 	UT_ASSERT_EQ(failed, hang);
-	UT_ASSERT(!held);
+	UT_ASSERT_EQ(held, hang && lock_race);
 	if (hang) {
 		UT_ASSERT_EQ(native_ctl.LogwrtResult.Flush, a.exclusive_end);
 		UT_ASSERT_EQ(native_writes, 0);
@@ -880,8 +881,8 @@ UT_TEST(test_repeated_entry_races_do_not_reset_hang_budget)
 UT_TEST(test_repeated_write_refusals_while_prechecks_succeed)
 {
 	recover_on_unlock = 8;
-	native_caller_case(false, false, false, true);
-	UT_ASSERT_EQ(native_refusals, 8);
+	native_caller_case(false, false, true, true);
+	UT_ASSERT_EQ(native_refusals, 5);
 	recover_on_unlock = 0;
 }
 
@@ -981,10 +982,10 @@ UT_TEST(test_native_device_or_postflush_authority_failure_never_acknowledges)
 		if (sigsetjmp(native_error, 1) == 0) {
 			if (fault == 0) {
 				device_failure = true;
-				(void)XLogWrite((NativeResult){ 256, 256 }, 1, false);
+				(void)XLogWrite((NativeResult){ 256, 256 }, 1, false, &(uint64){0});
 			} else {
 				self_fenced = true;
-				(void)native_flush_tail(1);
+				(void)native_flush_tail(1, &(uint64){0});
 			}
 		} else
 			panicked = true;

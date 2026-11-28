@@ -559,6 +559,33 @@ qvotec_observe_slot(QvotecSlotProgress *progress, const ClusterVotingSlot *slot,
 	return true;
 }
 
+/* Anchor a cold slot's wall age to the first monotonic read after I/O.
+ * A context switch between clock calls must not count toward its age twice.
+ * Retry the wall sample within one monotonic microsecond and translate it
+ * back to the original read. Warm slots use only the original read time. */
+static uint64
+qvotec_slot_read_clocks(uint64 *wall_at_read)
+{
+	uint64 first = cluster_storage_quorum_now_us();
+	uint64 before = first;
+
+	*wall_at_read = 0;
+	for (int attempt = 0; first != 0 && attempt < 8; attempt++) {
+		TimestampTz wall = GetCurrentTimestamp();
+		uint64 after = cluster_storage_quorum_now_us();
+
+		if (after < before)
+			return 0;
+		if (after == before) {
+			if (wall > 0 && (uint64)wall > after - first)
+				*wall_at_read = (uint64)wall - (after - first);
+			break;
+		}
+		before = after;
+	}
+	return first;
+}
+
 
 /*
  * D10 pgstat counter handles, looked up once at startup.  The poll
@@ -3932,6 +3959,7 @@ poll_reject_pending:
 		ClusterVotingDiskIoState slot_states[CLUSTER_MAX_NODES];
 		bool outer_crc_valid[CLUSTER_MAX_NODES] = { false };
 		bool authority_disk_failed = false;
+		uint64 read_wall_us = 0;
 		uint32 node;
 
 		/* Hardening v0.4 P1.2: io_states starts OK and DOWNGRADES on
@@ -3943,7 +3971,7 @@ poll_reject_pending:
 		if (cluster_shared_config) {
 			cluster_voting_disk_read_slots(qvotec_fds[i], i, 0, CLUSTER_MAX_NODES,
 										   &qvotec_slot_matrix[i * CLUSTER_MAX_NODES], slot_states);
-			post_io_mono_us = cluster_storage_quorum_now_us();
+			post_io_mono_us = qvotec_slot_read_clocks(&read_wall_us);
 			if (post_io_mono_us < read_mono_us) {
 				qvotec_abort_poll(qvotec_admission_publish_begin(false));
 				goto poll_reject_pending;
@@ -3961,18 +3989,22 @@ poll_reject_pending:
 			if (rrc == CLUSTER_VOTING_DISK_IO_OK && cell->generation != 0
 				&& io_states[i] == CLUSTER_VOTING_DISK_IO_OK) {
 				QvotecSlotProgress *progress = &qvotec_slot_progress[i][node];
-				uint64 post_read_wall_us;
 
 				if (!cluster_shared_config) {
-					post_io_mono_us = cluster_storage_quorum_now_us();
+					post_io_mono_us = qvotec_slot_read_clocks(&read_wall_us);
 					if (post_io_mono_us < read_mono_us) {
 						qvotec_abort_poll(qvotec_admission_publish_begin(false));
 						goto poll_reject_pending;
 					}
 					read_mono_us = post_io_mono_us;
 				}
-				post_read_wall_us = progress->count == 0 ? (uint64)GetCurrentTimestamp() : 0;
-				if (!qvotec_observe_slot(progress, cell, read_mono_us, post_read_wall_us,
+				/* An unpaired cold ALIVE slot cannot safely count as fresh or stale. */
+				if (progress->count == 0 && read_wall_us == 0
+					&& (cell->flags & CLUSTER_VOTING_SLOT_FLAG_ALIVE)) {
+					qvotec_abort_poll(qvotec_admission_publish_begin(false));
+					goto poll_reject_pending;
+				}
+				if (!qvotec_observe_slot(progress, cell, read_mono_us, read_wall_us,
 										 heartbeat_timeout_us)
 					&& node == (uint32)cluster_node_id && cell->incarnation != qvotec_self_incarnation
 					&& (cell->flags & CLUSTER_VOTING_SLOT_FLAG_ALIVE)) {
@@ -5004,7 +5036,7 @@ qvotec_probe_prior_slots(void)
 		for (d = 0; d < qvotec_n_disks; d++) {
 			ClusterVotingSlot probe;
 			ClusterVotingDiskIoState rrc;
-			uint64 read_mono_us;
+			uint64 read_mono_us, read_wall_us;
 
 			rrc = cluster_voting_disk_read_slot(qvotec_fds[d], d, (uint32)cluster_node_id, &probe);
 			if (rrc != CLUSTER_VOTING_DISK_IO_OK) {
@@ -5032,9 +5064,11 @@ qvotec_probe_prior_slots(void)
 				continue;
 			/* Start the observation before ghost backoff, so an unchanged
 			 * future-dated slot ages out after one local timeout. */
-			read_mono_us = cluster_storage_quorum_now_us();
+			read_mono_us = qvotec_slot_read_clocks(&read_wall_us);
+			if (read_mono_us == 0 || read_wall_us == 0)
+				ereport(FATAL, (errmsg("could not timestamp prior voting slot observation")));
 			(void)qvotec_observe_slot(&qvotec_slot_progress[d][cluster_node_id], &probe,
-									  read_mono_us, (uint64)GetCurrentTimestamp(), heartbeat_timeout_us);
+									  read_mono_us, read_wall_us, heartbeat_timeout_us);
 			if (probe.incarnation == qvotec_self_incarnation)
 				continue;
 			/* Stale ALIVE still means unclean death, never clean exit. */

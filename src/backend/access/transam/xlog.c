@@ -853,7 +853,7 @@ static XLogRecPtr XLogGetReplicationSlotMinimumLSN(void);
 
 static void AdvanceXLInsertBuffer(XLogRecPtr upto, TimeLineID tli,
 								  bool opportunistic);
-static bool XLogWrite(XLogwrtRqst WriteRqst, TimeLineID tli, bool flexible);
+static bool XLogWrite(XLogwrtRqst WriteRqst, TimeLineID tli, bool flexible, uint64 *wait_started);
 #ifdef USE_PGRAC_CLUSTER
 static void ClusterWALNoteWriterWait(TimeLineID tli, uint64 *wait_started);
 static void ClusterWALWaitForWriter(TimeLineID tli, uint64 *wait_started);
@@ -2038,9 +2038,7 @@ AdvanceXLInsertBuffer(XLogRecPtr upto, TimeLineID tli, bool opportunistic)
 	XLogRecPtr	NewPageBeginPtr;
 	XLogPageHeader NewPage;
 	int			npages pg_attribute_unused() = 0;
-#ifdef USE_PGRAC_CLUSTER
 	uint64 publish_wait_started = 0;
-#endif
 
 	LWLockAcquire(WALBufMappingLock, LW_EXCLUSIVE);
 
@@ -2109,7 +2107,7 @@ AdvanceXLInsertBuffer(XLogRecPtr upto, TimeLineID tli, bool opportunistic)
 					TRACE_POSTGRESQL_WAL_BUFFER_WRITE_DIRTY_START();
 					WriteRqst.Write = OldPageRqstPtr;
 					WriteRqst.Flush = 0;
-					completed = XLogWrite(WriteRqst, tli, false);
+					completed = XLogWrite(WriteRqst, tli, false, &publish_wait_started);
 
 					LWLockRelease(WALWriteLock);
 					if (!completed) {
@@ -2394,9 +2392,7 @@ ClusterWALNoteWriterWait(TimeLineID tli, uint64 *wait_started)
 {
 	if (!cluster_enabled || !cluster_shared_config)
 		return;
-	/* A failed write starts the budget even if authority has since returned. */
-	if (*wait_started == 0)
-		ClusterWALCheckWaitBudget(wait_started);
+	/* The actual write refusal has already charged its budget under the lock. */
 	if (ClusterWALWriterNeedsWait(tli))
 		ClusterWALCheckWaitBudget(wait_started);
 }
@@ -2440,7 +2436,7 @@ ClusterWALWaitForWriter(TimeLineID tli, uint64 *wait_started)
  * advance Write, but Flush stays at its independently proven old frontier.
  */
 static bool
-XLogWrite(XLogwrtRqst WriteRqst, TimeLineID tli, bool flexible)
+XLogWrite(XLogwrtRqst WriteRqst, TimeLineID tli, bool flexible, uint64 *wait_started)
 {
 	bool completed = true;
 #ifdef USE_PGRAC_CLUSTER
@@ -2466,8 +2462,10 @@ XLogWrite(XLogwrtRqst WriteRqst, TimeLineID tli, bool flexible)
 	if (cluster_enabled && cluster_shared_config) {
 		ClusterControlRootResult result = cluster_wal_writer_begin(tli, &writer);
 
-		if (result == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT)
+		if (result == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT) {
+			ClusterWALCheckWaitBudget(wait_started);
 			return false;
+		}
 		if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 			ereport(PANIC,
 					(errmsg("native WAL write lost writer authority"),
@@ -2738,6 +2736,7 @@ XLogWrite(XLogwrtRqst WriteRqst, TimeLineID tli, bool flexible)
 	{
 		ClusterControlRootResult result = cluster_wal_writer_check(&writer);
 		if (result == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT) {
+			ClusterWALCheckWaitBudget(wait_started);
 			LogwrtResult.Flush = XLogCtl->LogwrtResult.Flush;
 			completed = false;
 		} else if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
@@ -2764,6 +2763,8 @@ XLogWrite(XLogwrtRqst WriteRqst, TimeLineID tli, bool flexible)
 			XLogCtl->LogwrtRqst.Flush = LogwrtResult.Flush;
 		SpinLockRelease(&XLogCtl->info_lck);
 	}
+	if (completed)
+		*wait_started = 0;
 	return completed;
 }
 
@@ -2933,9 +2934,7 @@ XLogFlush(XLogRecPtr record)
 	XLogRecPtr	WriteRqstPtr;
 	XLogwrtRqst WriteRqst;
 	TimeLineID	insertTLI = XLogCtl->InsertTimeLineID;
-#ifdef USE_PGRAC_CLUSTER
 	uint64 publish_wait_started = 0;
-#endif
 
 	/*
 	 * During REDO, we are reading not writing WAL.  Therefore, instead of
@@ -3062,7 +3061,7 @@ XLogFlush(XLogRecPtr record)
 		WriteRqst.Write = insertpos;
 		WriteRqst.Flush = insertpos;
 
-		if (!XLogWrite(WriteRqst, insertTLI, false)) {
+		if (!XLogWrite(WriteRqst, insertTLI, false, &publish_wait_started)) {
 			LWLockRelease(WALWriteLock);
 #ifdef USE_PGRAC_CLUSTER
 			ClusterWALNoteWriterWait(insertTLI, &publish_wait_started);
@@ -3141,9 +3140,7 @@ XLogBackgroundFlush(void)
 	TimestampTz now;
 	int			flushbytes;
 	TimeLineID	insertTLI;
-#ifdef USE_PGRAC_CLUSTER
 	uint64 publish_wait_started = 0;
-#endif
 
 	/* XLOG doesn't need flushing during recovery */
 	if (RecoveryInProgress())
@@ -3248,7 +3245,7 @@ XLogBackgroundFlush(void)
 		LWLockAcquire(WALWriteLock, LW_EXCLUSIVE);
 		LogwrtResult = XLogCtl->LogwrtResult;
 		if (WriteRqst.Write > LogwrtResult.Write || WriteRqst.Flush > LogwrtResult.Flush)
-			completed = XLogWrite(WriteRqst, insertTLI, flexible);
+			completed = XLogWrite(WriteRqst, insertTLI, flexible, &publish_wait_started);
 		LWLockRelease(WALWriteLock);
 		END_CRIT_SECTION();
 		if (completed)

@@ -8652,7 +8652,7 @@ test_cluster_thread_tail: test_cluster_thread_tail.c unit_test.h wal_test_fixtur
 # PGRAC: actual native flush entry, completion and caller control flow. Author: SqlRush <sqlrush@gmail.com>
 test_cluster_wal_publish_tail.inc: $(top_srcdir)/src/backend/access/transam/xlog.c Makefile
 	awk '/^XLogWrite\(/ { owner=1 } \
-	     owner && /^\t\t\/\* signal that we need to wakeup walsenders later/ { emit=1; count++; print "static bool native_flush_tail(TimeLineID tli pg_attribute_unused()) { bool completed = true; if (true) {"; next } \
+	     owner && /^\t\t\/\* signal that we need to wakeup walsenders later/ { emit=1; count++; print "static bool native_flush_tail(TimeLineID tli pg_attribute_unused(), uint64 *wait_started) { bool completed = true; if (true) {"; next } \
 	     emit { print } /^}/ { owner=0; emit=0 } END { if (count != 1) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
@@ -8669,7 +8669,7 @@ test_cluster_wal_publish_callers.inc: $(top_srcdir)/src/backend/access/transam/x
 
 test_cluster_wal_publish_entry.inc: $(top_srcdir)/src/backend/access/transam/xlog.c Makefile
 	awk '/^XLogWrite\(/ { owner=1 } \
-	     owner && /^\tLogwrtResult = XLogCtl->LogwrtResult;/ { print "static bool native_write_entry(TimeLineID tli) {"; emit=1; count++ } \
+	     owner && /^\tLogwrtResult = XLogCtl->LogwrtResult;/ { print "static bool native_write_entry(TimeLineID tli, uint64 *wait_started) {"; emit=1; count++ } \
 	     emit { print } emit && /^#endif/ { print "return true; }"; emit=0; owner=0 } \
 	     END { if (count != 1) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
