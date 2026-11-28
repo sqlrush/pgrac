@@ -27,6 +27,7 @@
 #include "cluster/cluster_ko.h"
 #include "cluster/cluster_page_wal.h"
 #include "cluster/cluster_pcm_x_bufmgr.h"
+#include "cluster/cluster_semantic_activation.h"
 #include "cluster/cluster_space_storage.h"
 #include "cluster/cluster_wal_thread.h"
 #include "cluster/storage/cluster_smgr.h"
@@ -52,6 +53,26 @@ volatile uint32 CritSectionCount;
 volatile sig_atomic_t InterruptPending;
 bool cluster_recmerge_window_active, cluster_recmerge_apply_foreign;
 uint64 cluster_recmerge_window_scn, cluster_recmerge_window_own_lsn;
+BackendType MyBackendType = B_BACKEND;
+
+/* The copy fixture runs on a ready target. No recovery admission is needed. */
+ClusterNormalStartState
+cluster_semantic_normal_start_state(void)
+{
+	return CLUSTER_NORMAL_START_TARGET_READY;
+}
+
+bool
+cluster_semantic_activation_phase1_pristine(void)
+{
+	return false;
+}
+
+bool
+cluster_semantic_activation_recovered_open_current(void)
+{
+	return false;
+}
 
 static SMgrRelationData source, destination;
 static SMgrRelationData reopened_source, reopened_destination;
@@ -67,11 +88,12 @@ static bool source_available, lose_source_on_insert, capture_permitted;
 static uint32 wait_event;
 uint32 *my_wait_event_info = &wait_event;
 
-/* The file-copy fixture invokes the native producer in a top-level xact. */
+static bool in_child;
+
 bool
 IsSubTransaction(void)
 {
-	return false;
+	return in_child;
 }
 
 Size
@@ -124,6 +146,9 @@ static bool expecting_error;
 static jmp_buf error_jump;
 static char last_error[256];
 static int last_error_level;
+static int last_error_code;
+static char last_hint[256];
+static unsigned block_counts, source_reads;
 static unsigned reservations;
 static bool reservation_refused, invalidate_on_reserve;
 static unsigned copy_storage_checks;
@@ -398,6 +423,7 @@ smgrnblocks(SMgrRelation rel, ForkNumber forknum)
 
 	if (rel != current_src && rel != current_dst)
 		abort();
+	block_counts++;
 	if (rel == current_dst && forknum == SPACE_FORKNUM)
 		return 2;
 	if (forknum != test_fork)
@@ -411,6 +437,7 @@ smgrread(SMgrRelation rel, ForkNumber forknum, BlockNumber block, void *out)
 	if (rel != (handles_retired ? &reopened_source : &source) || forknum != test_fork || block != 0)
 		abort();
 	copy_observe(COPY_READ);
+	source_reads++;
 	memcpy(out, source_page.data, BLCKSZ);
 }
 
@@ -743,22 +770,30 @@ errfinish(const char *file, int line, const char *function)
 int
 errcode(int code)
 {
-	(void)code;
+	last_error_code = code;
 	return 0;
 }
 
 int
 errhint(const char *fmt, ...)
 {
-	(void)fmt;
-	abort();
+	va_list args;
+
+	if (!in_child || !expecting_error)
+		abort();
+	va_start(args, fmt);
+	vsnprintf(last_hint, sizeof(last_hint), fmt, args);
+	va_end(args);
+	return 0;
 }
 
 int
 errdetail(const char *fmt, ...)
 {
 	(void)fmt;
-	abort();
+	if (!in_child || !expecting_error)
+		abort();
+	return 0;
 }
 
 /* Exact original buffer-copy body, not a fixture reimplementation. */
@@ -997,7 +1032,7 @@ run_raw_caller(unsigned caller)
 }
 
 static void
-reset(ForkNumber forknum)
+reset_destination(ForkNumber forknum, RelFileNumber number)
 {
 	PageHeader header;
 	UT_ASSERT(PG_exception_stack == NULL);
@@ -1013,7 +1048,7 @@ reset(ForkNumber forknum)
 	memset(&ref, 0, sizeof(ref));
 	memset(&identity, 0, sizeof(identity));
 	source.smgr_rlocator.locator = (RelFileLocator){ DEFAULTTABLESPACE_OID, 5, 16384 };
-	destination.smgr_rlocator.locator = (RelFileLocator){ DEFAULTTABLESPACE_OID, 5, 16385 };
+	destination.smgr_rlocator.locator = (RelFileLocator){ DEFAULTTABLESPACE_OID, 5, number };
 	source.smgr_rlocator.backend = destination.smgr_rlocator.backend = InvalidBackendId;
 	reopened_source = source;
 	reopened_destination = destination;
@@ -1044,6 +1079,10 @@ reset(ForkNumber forknum)
 	expecting_error = false;
 	last_error[0] = '\0';
 	last_error_level = 0;
+	last_error_code = 0;
+	last_hint[0] = '\0';
+	block_counts = source_reads = 0;
+	in_child = cluster_shared_catalog = false;
 	invalidate_on_read = handles_retired = false;
 	reopens = 0;
 	old_wal = new_wal = edges = writes = syncs = flushes = space_reads = 0;
@@ -1098,6 +1137,77 @@ reset(ForkNumber forknum)
 						   BM_VALID | BM_TAG_VALID | BM_PERMANENT);
 	}
 	cluster_page_wal_shmem_init();
+}
+
+static void
+reset(ForkNumber forknum)
+{
+	reset_destination(forknum, 16385);
+}
+
+static void
+check_child_copy_refusal(char persistence)
+{
+	volatile bool caught = false;
+
+	in_child = expecting_error = true;
+	if (setjmp(error_jump) == 0)
+		RelationCopyStorage(&source, &destination, test_fork, persistence);
+	else
+		caught = true;
+	expecting_error = false;
+	UT_ASSERT(caught);
+	UT_ASSERT_EQ(last_error_level, ERROR);
+	UT_ASSERT_EQ(last_error_code, ERRCODE_FEATURE_NOT_SUPPORTED);
+	UT_ASSERT(strcmp(last_error,
+					 "shared relation storage copy does not support subtransactions") == 0);
+	UT_ASSERT(strstr(last_hint, "top-level transaction") != NULL);
+	UT_ASSERT(strstr(last_hint, "PL/pgSQL EXCEPTION") != NULL);
+	UT_ASSERT_EQ(copy_begins + copy_ends + copy_aborts, 0);
+	UT_ASSERT_EQ(space_reads + reservations + block_counts + source_reads, 0);
+	UT_ASSERT_EQ(old_wal + new_wal + edges + flushes + writes + syncs, 0);
+}
+
+UT_TEST(test_child_copy_refuses_shared_destination_before_owner_or_io)
+{
+	const ForkNumber forks[] = {
+		MAIN_FORKNUM, FSM_FORKNUM, VISIBILITYMAP_FORKNUM, INIT_FORKNUM
+	};
+
+	for (unsigned i = 0; i < lengthof(forks); i++) {
+		reset(forks[i]);
+		/* Only the destination is tracked. Using the source would admit this copy. */
+		source.smgr_rlocator.locator.relNumber = RelationRelationId;
+		reopened_source = source;
+		check_child_copy_refusal(forks[i] == INIT_FORKNUM ? RELPERSISTENCE_UNLOGGED :
+								 RELPERSISTENCE_PERMANENT);
+	}
+}
+
+UT_TEST(test_child_catalog_copy_follows_destination_tracking)
+{
+	reset_destination(MAIN_FORKNUM, RelationRelationId);
+	cluster_shared_catalog = true;
+	check_child_copy_refusal(RELPERSISTENCE_PERMANENT);
+
+	reset_destination(MAIN_FORKNUM, RelationRelationId);
+	in_child = private_storage = true;
+	RelationCopyStorage(&source, &destination, test_fork, RELPERSISTENCE_PERMANENT);
+	UT_ASSERT_EQ(source_reads, 1);
+	UT_ASSERT_EQ(writes, 1);
+	UT_ASSERT_EQ(old_wal, 1);
+	UT_ASSERT_EQ(syncs, 1);
+	UT_ASSERT_EQ(copy_begins + space_reads + reservations + new_wal, 0);
+}
+
+UT_TEST(test_child_temp_copy_keeps_native_io)
+{
+	reset(MAIN_FORKNUM);
+	in_child = temporary_copy = true;
+	RelationCopyStorage(&source, &destination, test_fork, RELPERSISTENCE_TEMP);
+	UT_ASSERT_EQ(source_reads, 1);
+	UT_ASSERT_EQ(writes, 1);
+	UT_ASSERT_EQ(copy_begins + space_reads + reservations + old_wal + new_wal + syncs, 0);
 }
 
 UT_TEST(test_copy_main_has_new_identity_edge_and_wal_before_data)
@@ -2294,7 +2404,10 @@ UT_TEST(test_raw_fork_r1_refusal_remains_before_any_open_or_effect)
 int
 main(void)
 {
-	UT_PLAN(55);
+	UT_PLAN(58);
+	UT_RUN(test_child_copy_refuses_shared_destination_before_owner_or_io);
+	UT_RUN(test_child_catalog_copy_follows_destination_tracking);
+	UT_RUN(test_child_temp_copy_keeps_native_io);
 	UT_RUN(test_raw_fork_both_callers_hold_owner_through_create_and_wal);
 	UT_RUN(test_raw_fork_refusal_precedes_auxiliary_effects);
 	UT_RUN(test_raw_fork_initial_owner_loss_precedes_create);
