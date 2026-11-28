@@ -886,12 +886,16 @@ cssd_deadband_scan_tick(void)
 		old_state = (ClusterCssdPeerState)pg_atomic_read_u32(&CssdShmem->peers[peer].state);
 		if (elapsed_ms >= (uint64)dead_threshold_ms)
 			new_state = CLUSTER_CSSD_PEER_DEAD;
-		else if (elapsed_ms >= (uint64)suspected_threshold_ms)
+		else if (!current_heartbeat) {
+			/* Keep old DEAD evidence; a peer from the previous clock
+			 * generation stays UNKNOWN to readers until it sends again. */
+			if (old_state != CLUSTER_CSSD_PEER_DEAD)
+				continue;
+			new_state = CLUSTER_CSSD_PEER_DEAD;
+		} else if (elapsed_ms >= (uint64)suspected_threshold_ms)
 			new_state = CLUSTER_CSSD_PEER_SUSPECTED;
-		else if (current_heartbeat)
-			new_state = CLUSTER_CSSD_PEER_ALIVE;
 		else
-			continue; /* Await a new heartbeat or a full observed deadband. */
+			new_state = CLUSTER_CSSD_PEER_ALIVE;
 
 		/*
 		 * spec-2.29 D10: test-only bypass for reconfig actor tests.

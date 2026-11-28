@@ -476,7 +476,9 @@ publish_bootstrap_fixture(ClusterVotingSlot *qvotec_slot_matrix,
 			QvotecSlotProgress *progress = &qvotec_slot_progress[disk][index];
 			if (slot->generation != 0 && io_states[disk] == CLUSTER_VOTING_DISK_IO_OK) {
 				qvotec_observe_slot(progress, slot, publish_mono_us, now_us, heartbeat_timeout_us);
-				slot->heartbeat_ts_us = progress->last_progress_mono_us;
+				slot->heartbeat_ts_us = qvotec_slot_is_fresh(progress, slot, publish_mono_us,
+															 heartbeat_timeout_us)
+											? progress->last_progress_mono_us : 0;
 			}
 		}
 	}
@@ -557,7 +559,7 @@ UT_TEST(test_bootstrap_selected_heartbeat_boundary_and_missing_identity)
 	ClusterVotingSlot *selected = &slots[2 * CLUSTER_MAX_NODES + 1];
 	const uint64 timestamps[] = { 0, TEST_NOW_US - TEST_HEARTBEAT_TIMEOUT_US - 1,
 								  TEST_NOW_US - TEST_HEARTBEAT_TIMEOUT_US, TEST_NOW_US + 1, 0 };
-	const bool expected[] = { false, false, true, true, true };
+	const bool expected[] = { false, false, false, true, true };
 	int scenario;
 
 	make_slot(&slots[1], 0, 1, 2000, 1, 0, CLUSTER_VOTING_SLOT_FLAG_ALIVE);

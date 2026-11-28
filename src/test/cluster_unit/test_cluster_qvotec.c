@@ -508,7 +508,7 @@ static bool storage_clock_unavailable;
 extern bool cluster_qvotec_test_admission_publication_open(void);
 static bool sample_during_publication;
 static bool fail_lease_publish_sample;
-static int remaining_lease_clock_reads;
+
 static uint64 observed_fence_expiry;
 static bool storage_sleep_overshoots;
 static ClusterStorageQuorumView storage_sample;
@@ -532,8 +532,9 @@ cluster_qvotec_test_clock_gettime(clockid_t clock_id, struct timespec *out)
 					 : (fence_mock_monotonic_us != 0 ? fence_mock_monotonic_us : (uint64)mock_now);
 
 	Assert(clock_id == CLOCK_MONOTONIC);
-	if (remaining_lease_clock_reads > 0 && --remaining_lease_clock_reads == 0) {
-		sample_during_publication = cluster_qvotec_test_admission_publication_open();
+	if (fail_lease_publish_sample && cluster_qvotec_test_admission_publication_open()) {
+		sample_during_publication = true;
+		fail_lease_publish_sample = false;
 		return -1;
 	}
 	if (storage_clock_unavailable)
@@ -584,10 +585,6 @@ cluster_storage_corosync_sample(ClusterStorageQuorumView *out)
 TimestampTz
 GetCurrentTimestamp(void)
 {
-	if (fail_lease_publish_sample) {
-		remaining_lease_clock_reads = 2;
-		fail_lease_publish_sample = false;
-	}
 	return mock_now;
 }
 
@@ -2501,6 +2498,7 @@ cluster_qvotec_test_pread(int fd, void *buf, size_t size, off_t offset)
 }
 
 static uint64 late_disk_delay_us;
+static uint64 late_disk_wall_delay_us;
 static bool fail_vote_disk_clock;
 static int fence_read_action;
 static char fence_poll_config[PGSA_TEST_DISKS * MAXPGPATH];
@@ -2513,6 +2511,7 @@ fence_poll_after_read(uint32 disk, uint32 node, ClusterVotingDiskIoState rc)
 {
 	if (disk == 1 && node == 0) {
 		fence_mock_monotonic_us += late_disk_delay_us;
+		mock_now += late_disk_wall_delay_us;
 		if (fail_vote_disk_clock)
 			storage_clock_unavailable = true;
 	}
@@ -2638,7 +2637,7 @@ UT_TEST(test_failed_poll_does_not_write)
 	formation_marker_observed = true;
 	fail_lease_publish_sample = true;
 	cluster_qvotec_test_poll_once(set.fds, PGSA_TEST_DISKS, 901);
-	UT_ASSERT_EQ(remaining_lease_clock_reads, 0);
+	UT_ASSERT(!fail_lease_publish_sample);
 	UT_ASSERT(sample_during_publication);
 	UT_ASSERT(!formation_marker_observed);
 	UT_ASSERT_EQ(observed_fence_expiry, 0);
@@ -2710,6 +2709,89 @@ UT_TEST(test_slot_generation_high_water_survives_replay)
 		cluster_qvotec_test_poll_once(set.fds, PGSA_TEST_DISKS, 901);
 		UT_ASSERT_EQ(observed_fresh[peer], replay == 2);
 	}
+	fence_poll_close(&set);
+}
+
+UT_TEST(test_slot_rejects_retired_incarnation_replays)
+{
+	PgsaDiskSet set;
+	ClusterFenceMarker marker;
+	ClusterVotingSlot slot;
+	const uint64 incarnations[] = {101, 102, 101, 101, 101, 102, 102};
+	const uint64 generations[] = {42, 1, 41, 42, 43, 1, 2};
+	const bool fresh[] = {true, true, false, false, true, false, true};
+	const uint32 peer = 23;
+
+	UT_ASSERT(fence_poll_fixture(&set, &marker));
+	fence_poll_write(&set, 0, peer, &marker);
+	UT_ASSERT_EQ(cluster_voting_disk_read_slot(set.fds[0], 0, peer, &slot),
+				 CLUSTER_VOTING_DISK_IO_OK);
+	for (int i = 0; i < lengthof(generations); i++) {
+		slot.generation = generations[i];
+		slot.incarnation = incarnations[i];
+		UT_ASSERT_EQ(cluster_voting_disk_write_slot(set.fds[0], &slot), CLUSTER_VOTING_DISK_IO_OK);
+		cluster_qvotec_test_poll_once(set.fds, PGSA_TEST_DISKS, 901);
+		UT_ASSERT_EQ(observed_fresh[peer], fresh[i]);
+	}
+	fence_poll_close(&set);
+}
+
+UT_TEST(test_slot_history_overflow_preserves_uncertain_self_slot)
+{
+	PgsaDiskSet set;
+	ClusterFenceMarker marker;
+	ClusterVotingSlot slot;
+
+	UT_ASSERT(fence_poll_fixture(&set, &marker));
+	cluster_node_id = 27;
+	storage_fixture_ready();
+	fence_poll_write(&set, 0, cluster_node_id, &marker);
+	UT_ASSERT_EQ(cluster_voting_disk_read_slot(set.fds[0], 0, cluster_node_id, &slot),
+				 CLUSTER_VOTING_DISK_IO_OK);
+	for (uint64 inc = 1000; inc <= 1016; inc++) {
+		slot.incarnation = inc;
+		UT_ASSERT_EQ(cluster_voting_disk_write_slot(set.fds[0], &slot), CLUSTER_VOTING_DISK_IO_OK);
+		cluster_qvotec_test_poll_once(set.fds, PGSA_TEST_DISKS, 901);
+	}
+	/* At capacity, an unrecognized live writer at our own address is
+	 * neither freshness evidence nor permission to overwrite that writer. */
+	slot.incarnation = 899;
+	UT_ASSERT_EQ(cluster_voting_disk_write_slot(set.fds[0], &slot), CLUSTER_VOTING_DISK_IO_OK);
+	cluster_qvotec_test_poll_once(set.fds, PGSA_TEST_DISKS, 901);
+	UT_ASSERT_EQ(cluster_voting_disk_read_slot(set.fds[0], 0, cluster_node_id, &slot),
+				 CLUSTER_VOTING_DISK_IO_OK);
+	UT_ASSERT_EQ(slot.incarnation, 899);
+	UT_ASSERT(!bootstrap_quorum && !observed_fresh[27]);
+	cluster_node_id = 0;
+	fence_poll_close(&set);
+}
+
+UT_TEST(test_cold_slot_accounts_for_io_before_and_after_read)
+{
+	PgsaDiskSet set;
+	ClusterFenceMarker marker;
+	TimestampTz saved_wall = mock_now;
+
+	mock_now = 100 * USECS_PER_SEC;
+	UT_ASSERT(fence_poll_fixture(&set, &marker));
+	fence_poll_write(&set, 0, 24, &marker);
+	fence_poll_write(&set, 1, 25, &marker);
+	mock_now += 2 * USECS_PER_SEC + 1;
+	fence_poll_write(&set, 0, 26, &marker);
+	mock_now += USECS_PER_SEC - 1;
+	late_disk_wall_delay_us = late_disk_delay_us = 3 * USECS_PER_SEC;
+	cluster_qvotec_test_poll_once(set.fds, PGSA_TEST_DISKS, 901);
+	late_disk_wall_delay_us = late_disk_delay_us = 0;
+
+	/* Disk zero was three seconds old at observation and six at publication.
+	 * Disk one was already six seconds old when its read completed. */
+	UT_ASSERT(!observed_fresh[24]);
+	UT_ASSERT(!observed_fresh[25]);
+	UT_ASSERT(observed_fresh[26]); /* One microsecond left at publication. */
+	fence_mock_monotonic_us++;
+	cluster_qvotec_test_poll_once(set.fds, PGSA_TEST_DISKS, 901);
+	UT_ASSERT(!observed_fresh[26]);
+	mock_now = saved_wall;
 	fence_poll_close(&set);
 }
 
@@ -5610,7 +5692,7 @@ UT_TEST(test_whole_admission_has_one_wait_budget_and_keeps_real_loss)
 int
 main(void)
 {
-	UT_PLAN(113);
+	UT_PLAN(116);
 	UT_RUN(test_voting_slot_size_512);
 	UT_RUN(test_voting_slot_field_offsets);
 	UT_RUN(test_qvotec_preserves_replacement_request_per_disk_fail_closed);
@@ -5640,6 +5722,9 @@ main(void)
 	UT_RUN(test_failed_poll_does_not_write);
 	UT_RUN(test_poll_slot_progress_ignores_wall_steps);
 	UT_RUN(test_slot_generation_high_water_survives_replay);
+	UT_RUN(test_slot_rejects_retired_incarnation_replays);
+	UT_RUN(test_slot_history_overflow_preserves_uncertain_self_slot);
+	UT_RUN(test_cold_slot_accounts_for_io_before_and_after_read);
 	UT_RUN(test_vote_slot_sample_age_includes_remaining_io);
 	UT_RUN(test_vote_clock_failure_prevents_self_write);
 	UT_RUN(test_prior_slot_backoff_ages_future_wall_stamp);

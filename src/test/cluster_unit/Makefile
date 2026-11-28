@@ -5259,7 +5259,7 @@ test_cluster_qvotec_initial_trace.inc: $(top_srcdir)/src/backend/cluster/cluster
 	mv $@.tmp $@
 
 test_cluster_qvotec_slot_progress.inc: $(top_srcdir)/src/backend/cluster/cluster_qvotec.c Makefile
-	awk '/^typedef struct QvotecSlotProgress$$/ { emit=1; types++ } \
+	awk '/^#define QVOTEC_SLOT_HISTORY_SIZE / { emit=1; types++ } \
 	     /^qvotec_observe_slot\(/ { observe=1; observers++ } \
 	     emit { print } observe && /^}$$/ { emit=0; observe=0 } \
 	     END { if (types != 1 || observers != 1 || emit) exit 1 }' $< > $@.tmp
@@ -8660,7 +8660,8 @@ test_cluster_wal_publish_tail.inc: $(top_srcdir)/src/backend/access/transam/xlog
 # and scheduler boundaries are supplied by the real-file C fixture.
 test_cluster_wal_publish_callers.inc: $(top_srcdir)/src/backend/access/transam/xlog.c Makefile
 	awk '/^AdvanceXLInsertBuffer\(/ { print "static void"; emit=1; count++ } \
-	     /^ClusterWALNoteWriterWait\(/ || /^ClusterWALWaitForWriter\(/ { print "static void"; emit=1 } \
+	     /^ClusterWALWriterNeedsWait\(/ { print "static bool"; emit=1 } \
+	     /^ClusterWALCheckWaitBudget\(/ || /^ClusterWALNoteWriterWait\(/ || /^ClusterWALWaitForWriter\(/ { print "static void"; emit=1 } \
 	     /^XLogFlush\(/ { print "void"; emit=1; count++ } \
 	     /^XLogBackgroundFlush\(/ { print "bool"; emit=1; count++ } \
 	     emit { print } /^}/ { emit=0 } END { if (count != 3) exit 1 }' $< > $@.tmp

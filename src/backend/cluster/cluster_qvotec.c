@@ -477,48 +477,86 @@ static ClusterVotingSlot *qvotec_slot_matrix = NULL;
 
 /* Local observations survive transient read failures. The durable slot retains
  * its writer's wall timestamp and original CRC. */
+#define QVOTEC_SLOT_HISTORY_SIZE 16
+
 typedef struct QvotecSlotProgress
 {
-	uint64 incarnation;
-	uint64 generation;
+	struct {
+		uint64 incarnation;
+		uint64 generation;
+	} history[QVOTEC_SLOT_HISTORY_SIZE];
+	unsigned int count;
+	unsigned int active;
+	unsigned int next_evict;
+	uint64 highest_incarnation;
 	uint64 heartbeat_ts_us;
 	uint64 last_progress_mono_us;
-	bool initialized;
+	uint64 initial_age_us;
 } QvotecSlotProgress;
 
 static QvotecSlotProgress qvotec_slot_progress[CLUSTER_MAX_VOTING_DISKS][CLUSTER_MAX_NODES];
 
 static bool
-qvotec_slot_is_fresh(const QvotecSlotProgress *progress, uint64 mono_us, uint64 timeout_us)
+qvotec_slot_is_fresh(const QvotecSlotProgress *progress, const ClusterVotingSlot *slot,
+					 uint64 mono_us, uint64 timeout_us)
 {
-	return mono_us != 0 && (timeout_us == 0
+	if (mono_us == 0 || progress->count == 0
+		|| progress->history[progress->active].incarnation != slot->incarnation
+		|| progress->history[progress->active].generation != slot->generation)
+		return false;
+	return timeout_us == 0
 		   || (progress->last_progress_mono_us != 0 && mono_us >= progress->last_progress_mono_us
-			   && mono_us - progress->last_progress_mono_us < timeout_us));
+			   && progress->initial_age_us < timeout_us
+			   && mono_us - progress->last_progress_mono_us < timeout_us - progress->initial_age_us);
 }
 
-static void
+/* False means the bounded history cannot identify this incarnation. */
+static bool
 qvotec_observe_slot(QvotecSlotProgress *progress, const ClusterVotingSlot *slot,
 					uint64 mono_us, uint64 wall_us, uint64 timeout_us)
 {
-	bool new_identity = progress->incarnation != slot->incarnation;
+	bool cold = progress->count == 0;
+	unsigned int i = progress->active;
 
-	if (mono_us == 0)
-		return;
-	/* Preserve the raw CRC-covered image when the decision projection is
-	 * restored, including an older image returned by a disk. */
+	/* Restore the exact CRC-covered image, even for rejected replays. */
 	progress->heartbeat_ts_us = slot->heartbeat_ts_us;
-	if (progress->initialized && !new_identity && slot->generation < progress->generation)
-		return;
-	if ((slot->flags & CLUSTER_VOTING_SLOT_FLAG_ALIVE) == 0)
+	if (mono_us == 0)
+		return true;
+	if (cold || progress->history[i].incarnation != slot->incarnation) {
+		for (i = 0; i < progress->count; i++)
+			if (progress->history[i].incarnation == slot->incarnation)
+				break;
+	}
+	if (i < progress->count) {
+		if (slot->generation < progress->history[i].generation)
+			return true;
+		if (slot->generation == progress->history[i].generation) {
+			if (i == progress->active && !(slot->flags & CLUSTER_VOTING_SLOT_FLAG_ALIVE))
+				progress->last_progress_mono_us = 0;
+			return true;
+		}
+	} else if (progress->count < QVOTEC_SLOT_HISTORY_SIZE)
+		progress->count++;
+	else {
+		/* Beyond capacity we cannot distinguish an unseen lower identifier
+		 * from an evicted incarnation. Only a new high-water mark is safe. */
+		if (slot->incarnation <= progress->highest_incarnation)
+			return false;
+		i = progress->next_evict;
+		progress->next_evict = (i + 1) % QVOTEC_SLOT_HISTORY_SIZE;
+	}
+	progress->history[i].incarnation = slot->incarnation;
+	progress->history[i].generation = slot->generation;
+	progress->active = i;
+	progress->highest_incarnation = Max(progress->highest_incarnation, slot->incarnation);
+	progress->initial_age_us = cold && wall_us > slot->heartbeat_ts_us
+								 ? wall_us - slot->heartbeat_ts_us : 0;
+	progress->last_progress_mono_us = mono_us;
+	if (!(slot->flags & CLUSTER_VOTING_SLOT_FLAG_ALIVE)
+		|| (cold && (slot->heartbeat_ts_us == 0
+					 || (timeout_us != 0 && progress->initial_age_us >= timeout_us))))
 		progress->last_progress_mono_us = 0;
-	else if (progress->initialized
-				 ? new_identity || slot->generation > progress->generation
-				 : slot->heartbeat_ts_us != 0 && (wall_us <= slot->heartbeat_ts_us
-						|| wall_us - slot->heartbeat_ts_us <= timeout_us))
-		progress->last_progress_mono_us = mono_us;
-	progress->initialized = true;
-	progress->incarnation = slot->incarnation;
-	progress->generation = slot->generation;
+	return true;
 }
 
 
@@ -598,9 +636,9 @@ qvotec_publish_quorum_state(uint32 state)
 	qvotec_admission_publish_end(sequence);
 }
 
-/* A poll with an untrustworthy clock cannot extend either local authority. */
+/* A poll without trustworthy time or slot identity cannot extend authority. */
 static void
-qvotec_abort_poll_clock(uint64 sequence)
+qvotec_abort_poll(uint64 sequence)
 {
 	qvotec_admission_note_loss();
 	cluster_write_fence_revoke_lease();
@@ -630,7 +668,7 @@ qvotec_publish_poll_lease(uint64 now_us)
 	uint64 reported_loss;
 
 	if (monotonic_expiry == 0 || monotonic_at >= monotonic_expiry || now_us < previous_mono) {
-		qvotec_abort_poll_clock(sequence);
+		qvotec_abort_poll(sequence);
 		return false;
 	}
 	reported_loss = pg_atomic_exchange_u64(&QvotecShmem->admission_lease_loss_reported, 0);
@@ -3577,7 +3615,6 @@ qvotec_poll_once(void)
 	bool all_slots_read = true;
 	uint64 observed_max_fence_epoch = 0;
 	ClusterQuorumDecision decision;
-	uint64 wall_us;
 	uint64 read_mono_us;
 	uint64 post_io_mono_us;
 	uint64 now_us;
@@ -3674,7 +3711,6 @@ qvotec_poll_once(void)
 	}
 
 	qvotec_diagnostic_phase_enter(QVOTEC_DIAG_LEASE_PENDING);
-	wall_us = (uint64)GetCurrentTimestamp();
 	now_us = cluster_storage_quorum_now_us();
 	fence_lease_expire = now_us ? now_us + (uint64)cluster_write_fence_lease_ms * 1000ULL : 0;
 	heartbeat_timeout_us = (uint64)cluster_quorum_poll_interval_ms * 2 * 1000ULL;
@@ -3909,7 +3945,7 @@ poll_reject_pending:
 										   &qvotec_slot_matrix[i * CLUSTER_MAX_NODES], slot_states);
 			post_io_mono_us = cluster_storage_quorum_now_us();
 			if (post_io_mono_us < read_mono_us) {
-				qvotec_abort_poll_clock(qvotec_admission_publish_begin(false));
+				qvotec_abort_poll(qvotec_admission_publish_begin(false));
 				goto poll_reject_pending;
 			}
 			read_mono_us = post_io_mono_us;
@@ -3924,16 +3960,26 @@ poll_reject_pending:
 					  : cluster_voting_disk_read_slot(qvotec_fds[i], i, node, cell);
 			if (rrc == CLUSTER_VOTING_DISK_IO_OK && cell->generation != 0
 				&& io_states[i] == CLUSTER_VOTING_DISK_IO_OK) {
+				QvotecSlotProgress *progress = &qvotec_slot_progress[i][node];
+				uint64 post_read_wall_us;
+
 				if (!cluster_shared_config) {
 					post_io_mono_us = cluster_storage_quorum_now_us();
 					if (post_io_mono_us < read_mono_us) {
-						qvotec_abort_poll_clock(qvotec_admission_publish_begin(false));
+						qvotec_abort_poll(qvotec_admission_publish_begin(false));
 						goto poll_reject_pending;
 					}
 					read_mono_us = post_io_mono_us;
 				}
-				qvotec_observe_slot(&qvotec_slot_progress[i][node], cell, read_mono_us,
-									wall_us, heartbeat_timeout_us);
+				post_read_wall_us = progress->count == 0 ? (uint64)GetCurrentTimestamp() : 0;
+				if (!qvotec_observe_slot(progress, cell, read_mono_us, post_read_wall_us,
+										 heartbeat_timeout_us)
+					&& node == (uint32)cluster_node_id && cell->incarnation != qvotec_self_incarnation
+					&& (cell->flags & CLUSTER_VOTING_SLOT_FLAG_ALIVE)) {
+					/* An unrecognized live self-slot may belong to another writer. */
+					qvotec_abort_poll(qvotec_admission_publish_begin(false));
+					goto poll_reject_pending;
+				}
 			}
 			if (renew_authority) {
 				if (rrc == CLUSTER_VOTING_DISK_IO_OK) {
@@ -4176,7 +4222,7 @@ poll_reject_pending:
 	 * decision. Restore their original bytes before durable evidence use. */
 	post_io_mono_us = cluster_storage_quorum_now_us();
 	if (post_io_mono_us < read_mono_us) {
-		qvotec_abort_poll_clock(qvotec_admission_publish_begin(false));
+		qvotec_abort_poll(qvotec_admission_publish_begin(false));
 		goto poll_reject_pending;
 	}
 	for (i = 0; i < qvotec_n_disks; i++) {
@@ -4189,8 +4235,7 @@ poll_reject_pending:
 			if (slot->generation == 0)
 				continue;
 			slot->heartbeat_ts_us = 0;
-			if (slot->generation == progress->generation
-				&& qvotec_slot_is_fresh(progress, post_io_mono_us, heartbeat_timeout_us))
+			if (qvotec_slot_is_fresh(progress, slot, post_io_mono_us, heartbeat_timeout_us))
 				slot->heartbeat_ts_us = progress->last_progress_mono_us;
 		}
 	}
@@ -4749,7 +4794,7 @@ poll_reject_pending:
 		uint64 publish_mono_us = cluster_storage_quorum_now_us();
 
 		if (publish_mono_us < post_io_mono_us) {
-			qvotec_abort_poll_clock(qvotec_admission_publish_begin(false));
+			qvotec_abort_poll(qvotec_admission_publish_begin(false));
 			return;
 		}
 		qvotec_diagnostic_phase_enter(QVOTEC_DIAG_BOOTSTRAP);
@@ -4783,9 +4828,8 @@ poll_reject_pending:
 			fresh = (decision.alive_bitmap[node / 8] & (uint8)(1u << (node % 8))) != 0
 					&& best_slot != NULL && io_states[best_disk] == CLUSTER_VOTING_DISK_IO_OK
 					&& (best_slot->flags & CLUSTER_VOTING_SLOT_FLAG_ALIVE) != 0
-					&& best_gen == qvotec_slot_progress[best_disk][node].generation
-					&& qvotec_slot_is_fresh(&qvotec_slot_progress[best_disk][node], publish_mono_us,
-											heartbeat_timeout_us);
+					&& qvotec_slot_is_fresh(&qvotec_slot_progress[best_disk][node], best_slot,
+											publish_mono_us, heartbeat_timeout_us);
 			cluster_reconfig_record_observed_fresh_alive((int32)node, fresh);
 			if (formation_scan && cluster_conf_lookup_node((int32)node) != NULL) {
 				uint64 bit = UINT64_C(1) << (node % 64);
@@ -4952,7 +4996,6 @@ qvotec_probe_prior_slots(void)
 	}
 	if (qvotec_n_disks > 0 && cluster_node_id >= 0 && (uint32)cluster_node_id < CLUSTER_MAX_NODES) {
 		uint64 heartbeat_timeout_us = (uint64)cluster_quorum_poll_interval_ms * 2 * 1000ULL;
-		uint64 now_us = (uint64)GetCurrentTimestamp();
 		bool prior_alive = false;
 		bool have_prior = false;
 		bool all_closed = true;
@@ -4961,6 +5004,7 @@ qvotec_probe_prior_slots(void)
 		for (d = 0; d < qvotec_n_disks; d++) {
 			ClusterVotingSlot probe;
 			ClusterVotingDiskIoState rrc;
+			uint64 read_mono_us;
 
 			rrc = cluster_voting_disk_read_slot(qvotec_fds[d], d, (uint32)cluster_node_id, &probe);
 			if (rrc != CLUSTER_VOTING_DISK_IO_OK) {
@@ -4988,8 +5032,9 @@ qvotec_probe_prior_slots(void)
 				continue;
 			/* Start the observation before ghost backoff, so an unchanged
 			 * future-dated slot ages out after one local timeout. */
-			qvotec_observe_slot(&qvotec_slot_progress[d][cluster_node_id], &probe,
-								cluster_storage_quorum_now_us(), now_us, heartbeat_timeout_us);
+			read_mono_us = cluster_storage_quorum_now_us();
+			(void)qvotec_observe_slot(&qvotec_slot_progress[d][cluster_node_id], &probe,
+									  read_mono_us, (uint64)GetCurrentTimestamp(), heartbeat_timeout_us);
 			if (probe.incarnation == qvotec_self_incarnation)
 				continue;
 			/* Stale ALIVE still means unclean death, never clean exit. */

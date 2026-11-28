@@ -308,7 +308,7 @@ static TimestampTz fake_now;
 static uint64 fake_mono;
 static int64 wall_step;
 static uint64 mono_step;
-static int native_waits, native_writes;
+static int native_waits, native_writes, native_refusals;
 static bool refresh_on_wait = true;
 static bool lag_on_lock, lag_every_lock;
 static unsigned recover_on_unlock;
@@ -350,7 +350,7 @@ XLogFileClose(void)
 {
 	openLogFile = -1;
 }
-static void ClusterWALNoteWriterWait(uint64 *);
+static void ClusterWALNoteWriterWait(TimeLineID, uint64 *);
 static void ClusterWALWaitForWriter(TimeLineID, uint64 *);
 uint64
 cluster_storage_quorum_now_us(void)
@@ -417,8 +417,10 @@ static bool
 XLogWrite(NativeResult request, TimeLineID tli, bool flexible pg_attribute_unused())
 {
 	Assert(held && CritSectionCount > 0);
-	if (!native_write_entry(tli))
+	if (!native_write_entry(tli)) {
+		native_refusals++;
 		return false;
+	}
 	++native_writes;
 	if (device_failure)
 		ereport(PANIC, (errmsg("native device sync failed")));
@@ -745,6 +747,7 @@ native_caller_case(bool background, bool lag, bool hang, bool lock_race)
 {
 	TestWalRecord a, b;
 	volatile bool failed = false;
+	bool unlock_recovery = recover_on_unlock != 0;
 	fixture();
 	a = base_record();
 	b = record_write(a.exclusive_end, a.record_start, 24);
@@ -756,14 +759,14 @@ native_caller_case(bool background, bool lag, bool hang, bool lock_race)
 	native_ctl.InsertTimeLineID = 1;
 	native_ctl.XLogCacheBlck = 1;
 	fake_now = fake_mono = 1000000;
-	native_waits = native_writes = 0;
+	native_waits = native_writes = native_refusals = 0;
 	held = false;
 	CritSectionCount = 0;
 	fence_epoch_lag = lag;
 	change_epoch = (lag || lock_race) ? 0 : 4;
 	refresh_on_wait = !hang || lock_race;
 	lag_on_lock = lock_race;
-	lag_every_lock = hang;
+	lag_every_lock = hang || recover_on_unlock > 1;
 	expect_panic = true;
 	if (sigsetjmp(native_error, 1) == 0) {
 		if (background)
@@ -778,11 +781,14 @@ native_caller_case(bool background, bool lag, bool hang, bool lock_race)
 	if (hang) {
 		UT_ASSERT_EQ(native_ctl.LogwrtResult.Flush, a.exclusive_end);
 		UT_ASSERT_EQ(native_writes, 0);
-		UT_ASSERT(fake_mono >= 11000000 && fake_mono <= (recover_on_unlock ? 13000000 : 11020000));
+		UT_ASSERT_EQ(fake_mono, UINT64_C(11000000));
 	} else {
 		UT_ASSERT_EQ(CritSectionCount, 0);
 		UT_ASSERT_EQ(native_ctl.LogwrtResult.Flush, b.exclusive_end);
-		UT_ASSERT((lag || lock_race) ? native_waits > 0 : native_writes > 1);
+		if (unlock_recovery)
+			UT_ASSERT(native_refusals > 0);
+		else
+			UT_ASSERT((lag || lock_race) ? native_waits > 0 : native_writes > 1);
 	}
 	refresh_on_wait = true;
 	lag_on_lock = lag_every_lock = false;
@@ -812,6 +818,19 @@ UT_TEST(test_writer_regains_authority_at_deadline)
 	native_caller_case(false, true, false, false);
 	wall_step = 0;
 	mono_step = 0;
+}
+
+UT_TEST(test_writer_recovers_on_unlock_across_deadline)
+{
+	for (int background = 0; background <= 1; background++) {
+		mono_step = 9990000;
+		recover_on_unlock = 1;
+		native_caller_case(background, true, false, true);
+		UT_ASSERT_EQ(native_refusals, 1);
+		UT_ASSERT_EQ(native_waits, 1);
+		UT_ASSERT(fake_mono > 11000000);
+		mono_step = 0;
+	}
 }
 
 UT_TEST(test_writer_wait_uses_monotonic_hang_budget)
@@ -861,7 +880,8 @@ UT_TEST(test_repeated_entry_races_do_not_reset_hang_budget)
 UT_TEST(test_repeated_write_refusals_while_prechecks_succeed)
 {
 	recover_on_unlock = 8;
-	native_caller_case(false, false, true, true);
+	native_caller_case(false, false, false, true);
+	UT_ASSERT_EQ(native_refusals, 8);
 	recover_on_unlock = 0;
 }
 
@@ -881,7 +901,7 @@ UT_TEST(test_wal_buffer_reuse_releases_mapping_lock_before_wait)
 	native_ctl.InitializedUpTo = wal_segment_size + 2 * XLOG_BLCKSZ;
 	native_ctl.xlblocks[0] = b.exclusive_end;
 	fake_now = fake_mono = 1000000;
-	native_waits = native_writes = 0;
+	native_waits = native_writes = native_refusals = 0;
 	refresh_on_wait = true;
 	held = false;
 	fence_epoch_lag = true;
@@ -1403,7 +1423,7 @@ UT_TEST(test_requested_background_cut_actively_flushes_fixed_end)
 	held = false;
 	CritSectionCount = 0;
 	MyBackendType = B_BG_WRITER;
-	flush_probe_calls = flush_probe_drift = native_waits = native_writes = 0;
+	flush_probe_calls = flush_probe_drift = native_waits = native_writes = native_refusals = 0;
 	change_epoch = 0;
 	UT_ASSERT_EQ(cluster_wal_writer_sample_v1(&sample), CLUSTER_CONTROL_ROOT_OK_PRIMARY);
 	/* Later insertions cannot move this requested cut. Native Flush waits
@@ -1453,10 +1473,11 @@ UT_TEST(test_requested_flush_rejects_foreign_or_unsafe_context_without_io)
 int
 main(void)
 {
-	UT_PLAN(35);
+	UT_PLAN(36);
 	UT_RUN(test_repeated_write_refusals_while_prechecks_succeed);
 	UT_RUN(test_writer_needs_valid_clock_only_while_waiting);
 	UT_RUN(test_writer_regains_authority_at_deadline);
+	UT_RUN(test_writer_recovers_on_unlock_across_deadline);
 	UT_RUN(test_writer_wait_uses_monotonic_hang_budget);
 	UT_RUN(test_clean_writer_requires_selected_exit_input_and_installed_same_epoch);
 	UT_RUN(test_initialized_writer_requires_selected_input_and_installed_same_epoch);

@@ -855,7 +855,7 @@ static void AdvanceXLInsertBuffer(XLogRecPtr upto, TimeLineID tli,
 								  bool opportunistic);
 static bool XLogWrite(XLogwrtRqst WriteRqst, TimeLineID tli, bool flexible);
 #ifdef USE_PGRAC_CLUSTER
-static void ClusterWALNoteWriterWait(uint64 *wait_started);
+static void ClusterWALNoteWriterWait(TimeLineID tli, uint64 *wait_started);
 static void ClusterWALWaitForWriter(TimeLineID tli, uint64 *wait_started);
 #endif
 static bool InstallXLogFileSegment(XLogSegNo *segno, char *tmppath,
@@ -2103,16 +2103,20 @@ AdvanceXLInsertBuffer(XLogRecPtr upto, TimeLineID tli, bool opportunistic)
 				}
 				else
 				{
+					bool completed;
+
 					/* Have to write it ourselves */
 					TRACE_POSTGRESQL_WAL_BUFFER_WRITE_DIRTY_START();
 					WriteRqst.Write = OldPageRqstPtr;
 					WriteRqst.Flush = 0;
-					if (!XLogWrite(WriteRqst, tli, false)) {
+					completed = XLogWrite(WriteRqst, tli, false);
+
+					LWLockRelease(WALWriteLock);
+					if (!completed) {
 #ifdef USE_PGRAC_CLUSTER
-						ClusterWALNoteWriterWait(&publish_wait_started);
+						ClusterWALNoteWriterWait(tli, &publish_wait_started);
 #endif
 					}
-					LWLockRelease(WALWriteLock);
 					PendingWalStats.wal_buffers_full++;
 					TRACE_POSTGRESQL_WAL_BUFFER_WRITE_DIRTY_DONE();
 				}
@@ -2357,11 +2361,10 @@ XLogCheckpointNeeded(XLogSegNo new_segno)
 /* XLogWrite returns false only for RECONFIG_WAIT. Preserve the same
  * budget even when authority recovers between a failed write and its retry. */
 static void
-ClusterWALNoteWriterWait(uint64 *wait_started)
+ClusterWALCheckWaitBudget(uint64 *wait_started)
 {
-	uint64 now;
+	uint64 now = cluster_storage_quorum_now_us();
 
-	now = cluster_storage_quorum_now_us();
 	if (now == 0 || now < *wait_started)
 		ereport(PANIC, (errmsg("native WAL flush wait clock unavailable"),
 						errdetail("PGRAC_FAMILY=WAL_THREAD PGRAC_REASON=FLUSH_RECONFIG_CLOCK")));
@@ -2370,6 +2373,32 @@ ClusterWALNoteWriterWait(uint64 *wait_started)
 	if (now - *wait_started >= 10 * USECS_PER_SEC)
 		ereport(PANIC, (errmsg("native WAL flush reconfiguration wait did not complete"),
 						errdetail("PGRAC_FAMILY=WAL_THREAD PGRAC_REASON=FLUSH_RECONFIG_HANG")));
+}
+
+static bool
+ClusterWALWriterNeedsWait(TimeLineID tli)
+{
+	ClusterControlRootResult result = cluster_wal_writer_ready(tli);
+
+	if (result == CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+		return false;
+	if (result != CLUSTER_CONTROL_ROOT_RECONFIG_WAIT)
+		ereport(PANIC, (errmsg("native WAL flush lost writer authority"),
+						errdetail("PGRAC_FAMILY=WAL_THREAD PGRAC_REASON=FLUSH_AUTHORITY_UNPROVEN result=%d",
+								  (int)result)));
+	return true;
+}
+
+static void
+ClusterWALNoteWriterWait(TimeLineID tli, uint64 *wait_started)
+{
+	if (!cluster_enabled || !cluster_shared_config)
+		return;
+	/* A failed write starts the budget even if authority has since returned. */
+	if (*wait_started == 0)
+		ClusterWALCheckWaitBudget(wait_started);
+	if (ClusterWALWriterNeedsWait(tli))
+		ClusterWALCheckWaitBudget(wait_started);
 }
 
 /* PGRAC: only a healthy same-writer reconfiguration is waitable. This never
@@ -2386,18 +2415,8 @@ ClusterWALWaitForWriter(TimeLineID tli, uint64 *wait_started)
 		return;
 	Assert(!LWLockHeldByMeInMode(WALWriteLock, LW_EXCLUSIVE));
 	Assert(!LWLockHeldByMeInMode(WALBufMappingLock, LW_EXCLUSIVE));
-	for (;;) {
-		ClusterControlRootResult result = cluster_wal_writer_ready(tli);
-
-		if (result == CLUSTER_CONTROL_ROOT_OK_PRIMARY)
-			return;
-		if (result != CLUSTER_CONTROL_ROOT_RECONFIG_WAIT)
-			ereport(PANIC,
-					(errmsg("native WAL flush lost writer authority"),
-					 errdetail(
-						 "PGRAC_FAMILY=WAL_THREAD PGRAC_REASON=FLUSH_AUTHORITY_UNPROVEN result=%d",
-						 (int)result)));
-		ClusterWALNoteWriterWait(wait_started);
+	while (ClusterWALWriterNeedsWait(tli)) {
+		ClusterWALCheckWaitBudget(wait_started);
 		(void)WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 20,
 						WAIT_EVENT_RECONFIG_FENCE_WAIT);
 		ResetLatch(MyLatch);
@@ -3046,7 +3065,7 @@ XLogFlush(XLogRecPtr record)
 		if (!XLogWrite(WriteRqst, insertTLI, false)) {
 			LWLockRelease(WALWriteLock);
 #ifdef USE_PGRAC_CLUSTER
-			ClusterWALNoteWriterWait(&publish_wait_started);
+			ClusterWALNoteWriterWait(insertTLI, &publish_wait_started);
 #endif
 			continue;
 		}
@@ -3235,7 +3254,7 @@ XLogBackgroundFlush(void)
 		if (completed)
 			break;
 #ifdef USE_PGRAC_CLUSTER
-		ClusterWALNoteWriterWait(&publish_wait_started);
+		ClusterWALNoteWriterWait(insertTLI, &publish_wait_started);
 #endif
 	}
 
