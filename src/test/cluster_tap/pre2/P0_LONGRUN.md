@@ -101,9 +101,13 @@ whole cohort exactly once, logs must reach their recorded end, and measured
 workload time and connection counts must agree with the plan. Missing,
 damaged or contradictory evidence fails the run even when the step journal
 says PASS. A malformed client record fails and does not hide later records.
-Client occurrences through the load step must equal the producer's saved
-cumulative error count, including aggregated records. Truncating a valid
-error log cannot turn recorded errors into a passing zero-error result.
+Each client event is flushed as one complete JSON line. The last line is an EOF
+record. Its count and the cycle journal's final count must both match the number
+of raw events, including events after load. The through-load count is also
+checked against the load step. Older unsealed or aggregated logs cannot pass.
+At more than two million events in one cycle the driver records
+`EVIDENCE_OVERFLOW_ABORT`, keeps the first two million events, stops the
+workload and aborts the run after cleanup.
 
 Each error is given a label from `p0_longrun_rules.py` when one of its rules
 matches: first by quoted message text, then by declared SQLSTATE, then by the

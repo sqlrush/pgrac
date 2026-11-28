@@ -9,7 +9,6 @@ Author: SqlRush <sqlrush@gmail.com>
 from __future__ import annotations
 
 from collections import Counter
-import queue
 import random
 import threading
 import time
@@ -85,12 +84,12 @@ class Worker(threading.Thread):
 
     def __init__(self, endpoint: Endpoint, index: int, rows: int, seed: int,
                  connect: Callable[[Endpoint], object], phase: str,
-                 events: 'queue.SimpleQueue', stop: threading.Event,
+                 emit: Callable[[Dict[str, object]], None], stop: threading.Event,
                  crash_pending: threading.Event) -> None:
         super().__init__(daemon=True, name='load-n%d-c%d' % (endpoint.node, index))
         self.endpoint, self.index, self.rows, self.phase = endpoint, index, rows, phase
         self.random = random.Random(seed)
-        self.connect_factory, self.events = connect, events
+        self.connect_factory, self.emit = connect, emit
         self.stop_requested, self.crash_pending = stop, crash_pending
         self.conn: Optional[object] = None
         self.acked: Counter = Counter()
@@ -122,11 +121,11 @@ class Worker(threading.Thread):
             if self.crash_pending.is_set():
                 return False
             self.counts['connect_failures'] += 1
-            self.events.put(dict(source='client', node=self.endpoint.node, connection=self.index,
-                                 phase=self.phase, stage='CONNECT', severity='CONNECTION',
-                                 sqlstate=None, message=error, detail=None, hint=None,
-                                 location=None, connection_lost=True, backend_pid=None,
-                                 row=None, unix=time.time()))
+            self.emit(dict(source='client', node=self.endpoint.node, connection=self.index,
+                           phase=self.phase, stage='CONNECT', severity='CONNECTION',
+                           sqlstate=None, message=error, detail=None, hint=None,
+                           location=None, connection_lost=True, backend_pid=None,
+                           row=None, unix=time.time()))
             self.stop_requested.wait(1.0)
         return False
 
@@ -149,8 +148,8 @@ class Worker(threading.Thread):
                     if injected and result.connection_lost:
                         self.counts['injected_disconnects'] += 1
                         continue
-                    self.events.put(client_event(self.endpoint.node, self.index, self.phase,
-                                                 stage, result, self.conn.backend_pid, row))
+                    self.emit(client_event(self.endpoint.node, self.index, self.phase,
+                                           stage, result, self.conn.backend_pid, row))
                 if done.link_lost:
                     if injected:
                         return
@@ -159,7 +158,7 @@ class Worker(threading.Thread):
                         return
         except Exception as failure:    # the driver itself broke: never silent
             self.counts[ANOMALY] += 1
-            self.events.put(dict(
+            self.emit(dict(
                 source='client', node=self.endpoint.node, connection=self.index,
                 phase=self.phase, stage=self.activity[0], severity='ANOMALY', sqlstate=None,
                 message='workload client stopped: %s: %s' % (type(failure).__name__, failure),
@@ -188,21 +187,28 @@ def run_load(endpoints: Sequence[Endpoint], clients_per_node: int, seconds: floa
              crash: Optional[Callable[[], object]] = None) -> LoadResult:
     """Run the workload for the requested time. crash, when given, is called
     at the end of that time while every client is still running."""
-    events: 'queue.SimpleQueue' = queue.SimpleQueue()
     stop, crash_pending = threading.Event(), threading.Event()
-    workers = [Worker(endpoint, index, rows, (base_seed + endpoint.node) * 1000 + index,
-                      connect, phase, events, stop, crash_pending)
-               for endpoint in endpoints for index in range(clients_per_node)]
+    event_lock = threading.Lock()
+    accepting_events = True
+    evidence_error: Optional[Exception] = None
 
-    def drain() -> None:
-        batch = []
-        while True:
+    def emit(event: Dict[str, object]) -> None:
+        nonlocal evidence_error
+        # Serialize at the producer. A slow disk applies backpressure to clients.
+        with event_lock:
+            if not accepting_events:
+                # A worker that outlived cancellation already failed the load.
+                return
             try:
-                batch.append(events.get_nowait())
-            except queue.Empty:
-                break
-        if batch:
-            on_events(batch)
+                on_events([event])
+            except Exception as error:
+                if evidence_error is None:
+                    evidence_error = error
+                stop.set()
+
+    workers = [Worker(endpoint, index, rows, (base_seed + endpoint.node) * 1000 + index,
+                      connect, phase, emit, stop, crash_pending)
+               for endpoint in endpoints for index in range(clients_per_node)]
 
     def sample(started: float) -> Dict[str, object]:
         per_node: Dict[int, Counter] = {e.node: Counter() for e in endpoints}
@@ -214,47 +220,58 @@ def run_load(endpoints: Sequence[Endpoint], clients_per_node: int, seconds: floa
                                 in_doubt=c[IN_DOUBT]) for node, c in sorted(per_node.items())])
 
     started = time.monotonic()
-    for worker in workers:
-        worker.start()
-    last_progress, last_total, last_change, stall = started, 0, started, None
-    while time.monotonic() - started < seconds:
-        time.sleep(min(0.5, progress_seconds, max(0.0, seconds - (time.monotonic() - started))))
-        drain()
-        now = time.monotonic()
-        total = sum(worker.completed() for worker in workers)
-        if total != last_total:
-            last_total, last_change = total, now
-        elif stall_abort_seconds > 0 and now - last_change >= stall_abort_seconds:
-            stall = dict(seconds_without_any_completed_transaction=round(now - last_change, 3),
-                         at_elapsed_seconds=round(now - started, 3))
-            break
-        if now - last_progress >= progress_seconds:
-            last_progress = now
-            on_progress(sample(started))
-    crash_report = None
-    if crash is not None and stall is None:
-        crash_pending.set()
-        crash_report = crash()
-    stop.set()
-    limit = time.monotonic() + grace_seconds
-    for worker in workers:
-        worker.join(max(0.0, limit - time.monotonic()))
-    hangs = []
-    for worker in workers:
-        if worker.is_alive():
-            stage, row, since = worker.activity
-            hangs.append(dict(node=worker.endpoint.node, connection=worker.index, stage=stage,
-                              row=row, blocked_seconds=round(time.monotonic() - since, 3),
-                              backend_pid=getattr(worker.conn, 'backend_pid', None),
-                              cancel_sent=bool(worker.conn and worker.conn.cancel())))
-    for worker in workers:
-        if worker.is_alive():
-            worker.join(5.0)
+    started_workers = []
+    try:
+        for worker in workers:
+            worker.start()
+            started_workers.append(worker)
+        last_progress, last_total, last_change, stall = started, 0, started, None
+        while time.monotonic() - started < seconds:
+            remaining = seconds - (time.monotonic() - started)
+            if stop.wait(min(0.5, progress_seconds, max(0.0, remaining))):
+                break
+            now = time.monotonic()
+            total = sum(worker.completed() for worker in workers)
+            if total != last_total:
+                last_total, last_change = total, now
+            elif stall_abort_seconds > 0 and now - last_change >= stall_abort_seconds:
+                stall = dict(seconds_without_any_completed_transaction=round(now - last_change, 3),
+                             at_elapsed_seconds=round(now - started, 3))
+                break
+            if now - last_progress >= progress_seconds:
+                last_progress = now
+                on_progress(sample(started))
+        crash_report = None
+        if crash is not None and stall is None and not stop.is_set():
+            crash_pending.set()
+            crash_report = crash()
+    finally:
+        stop.set()
+        try:
+            limit = time.monotonic() + grace_seconds
+            for worker in started_workers:
+                worker.join(max(0.0, limit - time.monotonic()))
+            hangs = []
+            for worker in started_workers:
+                if worker.is_alive():
+                    stage, row, since = worker.activity
+                    hangs.append(dict(node=worker.endpoint.node, connection=worker.index, stage=stage,
+                                      row=row, blocked_seconds=round(time.monotonic() - since, 3),
+                                      backend_pid=getattr(worker.conn, 'backend_pid', None),
+                                      cancel_sent=bool(worker.conn and worker.conn.cancel())))
+            for worker in started_workers:
+                if worker.is_alive():
+                    worker.join(5.0)
+        finally:
+            # Finish any in-flight write before another phase can use the sink.
+            with event_lock:
+                accepting_events = False
     for hang in hangs:
         owner = next(w for w in workers if (w.endpoint.node, w.index)
                      == (hang['node'], hang['connection']))
         hang['returned_after_cancel'] = not owner.is_alive()
-    drain()
+    if evidence_error is not None:
+        raise evidence_error
     elapsed = time.monotonic() - started
     acked: Counter = Counter()
     doubt: Counter = Counter()

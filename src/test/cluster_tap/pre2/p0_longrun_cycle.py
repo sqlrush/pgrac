@@ -12,8 +12,8 @@ from collections import Counter
 import json
 import logging
 from pathlib import Path
-import re
 import time
+import threading
 from typing import Callable, Dict, List, Mapping, Optional, Sequence
 
 from p0_longrun_cluster import log_offsets
@@ -22,7 +22,8 @@ from p0_longrun_load import TABLE, Endpoint, client_event, reconcile, run_load
 LOG = logging.getLogger('p0_longrun')
 SEED_BATCH = 4096
 FORMAL_ROWS, FORMAL_MIN_BLOCKS = 131072, 300
-FULL_CLIENT_RECORDS = 100000    # per cycle; later errors are counted per distinct form
+MAX_CLIENT_EVENTS = 2_000_000  # per client-errors.jsonl
+OVERFLOW = 'EVIDENCE_OVERFLOW_ABORT'
 
 
 class StepFailed(RuntimeError):
@@ -59,29 +60,29 @@ class Evidence:
             members=[dict(id=m['id'], logfile=str(Path(str(m['logfile'])).resolve()
                                                  .relative_to(Path(cycle_root).resolve())))
                      for m in members])
-        self.errors = (self.directory / 'client-errors.jsonl').open('a')
+        self.errors = (self.directory / 'client-errors.jsonl').open('x', encoding='utf-8')
         self.progress = (self.directory / 'progress.jsonl').open('a')
+        self.error_lock = threading.Lock()
         self.client_error_count = 0
-        self.overflow: Dict[tuple, Dict[str, object]] = {}
+        self.overflow = False
         self.save()
 
     def save(self) -> None:
         write_json(self.directory / 'steps.json', self.journal)
 
     def client_events(self, events: Sequence[Mapping[str, object]]) -> None:
-        for event in events:
-            self.client_error_count += 1
-            if self.client_error_count <= FULL_CLIENT_RECORDS:
-                self.errors.write(json.dumps(event, sort_keys=True) + '\n')
-                continue
-            form = (event.get('node'), event.get('phase'), event.get('stage'),
-                    event.get('severity'), event.get('sqlstate'),
-                    re.sub(r'\d+', 'N', str(event.get('message'))))
-            if form in self.overflow:
-                self.overflow[form]['count'] += 1
-            else:
-                self.overflow[form] = dict(event, count=1)
-        self.errors.flush()
+        with self.error_lock:
+            if self.errors.closed:
+                raise RuntimeError('client evidence already sealed')
+            for event in events:
+                self.client_error_count += 1
+                if self.client_error_count > MAX_CLIENT_EVENTS:
+                    if not self.overflow:
+                        self.overflow = True
+                        (self.directory / OVERFLOW).touch(exist_ok=False)
+                    raise RuntimeError(OVERFLOW)
+                self.errors.write(json.dumps(event) + '\n')
+                self.errors.flush()
 
     def progress_sample(self, sample: Mapping[str, object]) -> None:
         self.progress.write(json.dumps(sample, sort_keys=True) + '\n')
@@ -112,11 +113,11 @@ class Evidence:
         self.save()
 
     def close(self) -> None:
-        # Errors beyond the full-record cap: one record per distinct form,
-        # carrying the exact number of occurrences.
-        for event in self.overflow.values():
-            self.errors.write(json.dumps(event, sort_keys=True) + '\n')
-        self.errors.close()
+        with self.error_lock:
+            self.errors.write(json.dumps(dict(record='EOF', client_errors=self.client_error_count)) + '\n')
+            self.errors.close()
+            self.journal['client_errors_total'] = self.client_error_count
+        self.save()
         self.progress.close()
 
 
@@ -279,20 +280,21 @@ def run_cycle(spec: Mapping[str, object], provider: object,
     blocking = ('init', 'start', 'seed', 'restart', 'stop', 'restart_again')
     try:
         for index, name in enumerate(plan):
-            if evidence.run(name, bodies[name]) or name not in blocking:
+            passed = evidence.run(name, bodies[name])
+            if not evidence.overflow and (passed or name not in blocking):
                 continue
             rest = plan[index + 1:]
-            # A failed seed still owes the running fixture its normal stop.
-            if name == 'seed' and 'stop' in rest:
-                cut = rest.index('stop')
+            # A running fixture still needs a normal stop after a seed failure or overflow.
+            cleanup = next((s for s in rest if s in ('stop', 'stop_again')), None)
+            if cleanup and (name == 'seed' or evidence.overflow and provider.running):
+                cut = rest.index(cleanup)
                 evidence.skip(rest[:cut], 'step %s failed' % name)
-                evidence.run('stop', bodies['stop'])
+                evidence.run(cleanup, bodies[cleanup])
                 rest = rest[cut + 1:]
             evidence.skip(rest, 'step %s failed' % name)
             break
     finally:
         evidence.journal['left_running'] = bool(getattr(provider, 'running', False))
         evidence.journal['log_end'] = log_offsets(provider.members)
-        evidence.save()
         evidence.close()
     return evidence.journal

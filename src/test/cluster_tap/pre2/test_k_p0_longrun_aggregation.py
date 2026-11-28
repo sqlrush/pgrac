@@ -1,17 +1,16 @@
-"""Preserve error classification and allowances across evidence aggregation.
+"""Preserve error classification and allowances in the retained event stream.
 
-Uses the real producer and offline judge. Only the record threshold is
-lowered so the overflow branch can be tested without a large log.
+Uses the real producer and offline judge. The judge reads the stream written by the actual producer.
 Author: SqlRush <sqlrush@gmail.com>
 """
 from __future__ import annotations
 
 import json
 from pathlib import Path
+from shutil import copyfile
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -43,22 +42,32 @@ class AggregatedErrorIdentity(unittest.TestCase):
                      backend_pid=123, row=1, unix=100.0)
         evidence = cycle.Evidence(root / 'producer', dict(cycle=1), [], root)
         try:
-            # One full record, then two records through the production overflow
-            # path. The total count remains three even when identities are lost.
-            with patch.object(cycle, 'FULL_CLIENT_RECORDS', 1):
-                evidence.client_events([event, event, dict(event, message=last_message)])
+            evidence.client_events([event, event, dict(event, message=last_message)])
             self.assertEqual(evidence.client_error_count, 3)
         finally:
             evidence.close()
-        retained = [json.loads(line) for line in
-                    (root / 'producer/client-errors.jsonl').read_text().splitlines()]
-        run = build_run(root / 'run', clean_pieces(), retained)
+        run = build_run(root / 'run', clean_pieces(), [])
+        copyfile(root / 'producer/client-errors.jsonl', run / 'cycle1/evidence/client-errors.jsonl')
         journal_path = run / 'cycle1/evidence/steps.json'
         journal = json.loads(journal_path.read_text())
+        journal['client_errors_total'] = json.loads((root / 'producer/steps.json').read_text())['client_errors_total']
         load = next(step for step in journal['steps'] if step['name'] == 'load')
         load['detail']['client_errors'] = evidence.client_error_count
         journal_path.write_text(json.dumps(journal), encoding='utf-8')
         return run
+
+    def test_every_event_is_readable_in_order_before_close(self):
+        directory = self.root / 'producer'
+        evidence = cycle.Evidence(directory, dict(cycle=1), [], self.root)
+        events = [dict(source='client', message=msg, detail='甲\n乙', node=i,
+                       backend_pid=i + 10, hint=None) for i, msg in enumerate((KNOWN, UNKNOWN, OTHER))]
+        try:
+            for i, event in enumerate(events, 1):
+                evidence.client_events([event])
+                lines = (directory / 'client-errors.jsonl').read_text().splitlines()
+                self.assertEqual([json.loads(line) for line in lines], events[:i])
+        finally:
+            evidence.close()
 
     def test_unknown_numeric_variant_cannot_inherit_a_known_error_identity(self):
         # Digit normalization merges the literal 49 with the rule's literal 48.

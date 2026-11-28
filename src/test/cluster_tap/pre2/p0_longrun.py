@@ -28,7 +28,7 @@ SOURCE = HERE.parents[3]
 
 import p0_longrun_pq as pq                                      # noqa: E402
 from p0_longrun_cluster import CohortProvider, log_offsets, node_layout  # noqa: E402
-from p0_longrun_cycle import run_cycle, write_json              # noqa: E402
+from p0_longrun_cycle import OVERFLOW, run_cycle, write_json              # noqa: E402
 from p0_longrun_judge import NATIVE, SELFTEST, judge            # noqa: E402
 from p0_longrun_load import TABLE, Endpoint                     # noqa: E402
 from p0_longrun_preflight import (failed, formatter_build_command,  # noqa: E402
@@ -279,6 +279,9 @@ def command_run(args: argparse.Namespace) -> int:
                 left = finish_cycle(quorum, full, install)
                 problems += ['cycle %d: %s' % (spec['cycle'], p) for p in left]
                 safe_to_stop = child_reaped and not left
+            if (root / 'evidence' / OVERFLOW).exists():
+                problems.append('cycle %d: %s' % (spec['cycle'], OVERFLOW))
+                break
             if not safe_to_stop:
                 problems.append('later cycles were not run')
                 break

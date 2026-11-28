@@ -6,14 +6,14 @@ Author: SqlRush <sqlrush@gmail.com>
 from __future__ import annotations
 
 from pathlib import Path
-import queue
 import sys
 import threading
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from p0_longrun_load import Endpoint, Worker  # noqa: E402
+from p0_longrun_load import Endpoint, Worker, run_load  # noqa: E402
 from p0_longrun_pq import Connection  # noqa: E402
 
 
@@ -81,15 +81,12 @@ class DisconnectingLibpq:
 
 class ReconnectOwnership(unittest.TestCase):
     def run_worker(self, disconnects):
-        stop, events = threading.Event(), queue.SimpleQueue()
+        stop, records = threading.Event(), []
         native = DisconnectingLibpq(stop, disconnects)
         worker = Worker(Endpoint(0, 'dbname=postgres'), 0, 1, 7,
                         lambda endpoint: Connection(native, endpoint.conninfo),
-                        'load', events, stop, threading.Event())
+                        'load', records.append, stop, threading.Event())
         worker.run()
-        records = []
-        while not events.empty():
-            records.append(events.get_nowait())
         return worker, native, records
 
     def test_reconnect_releases_old_handles_without_losing_error_or_ledger(self):
@@ -119,6 +116,44 @@ class ReconnectOwnership(unittest.TestCase):
                 self.assertEqual(native.freed_cancel,
                                  list(range(3001, 3002 + disconnects)))
                 self.assertEqual(native.results, {})
+
+    def test_hung_worker_cannot_append_after_load_returns_or_raises(self):
+        for crash_fails in (False, True):
+            with self.subTest(crash_fails=crash_fails):
+                release = threading.Event()
+                workers, events = [], []
+
+                class Stuck(Worker):
+                    def run(self):
+                        release.wait()
+                        self.emit({'message': 'late callback'})
+
+                    def join(self, timeout=None):
+                        # Model a native call that outlasts both bounded joins.
+                        workers.append(self)
+
+                def crash():
+                    if crash_fails:
+                        raise RuntimeError('failed crash request')
+                    return True
+
+                try:
+                    with patch('p0_longrun_load.Worker', Stuck):
+                        args = ([Endpoint(0, '')], 1, 0, 1, None, 'load',
+                                events.extend, lambda sample: None)
+                        if crash_fails:
+                            with self.assertRaisesRegex(RuntimeError, 'failed crash request'):
+                                run_load(*args, grace_seconds=0, crash=crash)
+                        else:
+                            result = run_load(*args, grace_seconds=0, crash=crash)
+                            self.assertFalse(result.summary['hangs'][0]['returned_after_cancel'])
+                finally:
+                    release.set()
+                    for worker in workers:
+                        threading.Thread.join(worker, timeout=2)
+                self.assertTrue(workers)
+                self.assertFalse(workers[0].is_alive())
+                self.assertEqual(events, [])
 
     def test_normal_completion_releases_each_handle_once(self):
         worker, native, records = self.run_worker(0)

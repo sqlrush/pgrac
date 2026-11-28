@@ -103,7 +103,8 @@ class Cycle(unittest.TestCase):
         for name in ('steps.json', 'load.json', 'verify.json', 'ledger-node0.txt',
                      'progress.jsonl', 'client-errors.jsonl'):
             self.assertTrue((evidence / name).is_file(), name)
-        self.assertEqual((evidence / 'client-errors.jsonl').read_text(), '')
+        self.assertEqual(json.loads((evidence / 'client-errors.jsonl').read_text()),
+                         dict(record='EOF', client_errors=0))
         self.assertEqual(result['verdict'], 'SELFTEST_OK')
         self.assertFalse(result['acceptance_result'])
         self.assertEqual(len((evidence / 'ledger-node0.txt').read_text().splitlines()),
@@ -125,21 +126,20 @@ class Cycle(unittest.TestCase):
         import p0_longrun_cycle
         self.server.failing_rows = {row: error('XX000', 'unquoted failure %d' % row)
                                     for row in range(1, 65)}
-        saved, p0_longrun_cycle.FULL_CLIENT_RECORDS = p0_longrun_cycle.FULL_CLIENT_RECORDS, 25
-        try:
-            provider, journal, result = self.execute(spec(seconds=0.4))
-        finally:
-            p0_longrun_cycle.FULL_CLIENT_RECORDS = saved
+        from unittest.mock import patch
+        with patch.object(p0_longrun_cycle, 'MAX_CLIENT_EVENTS', 25, create=True):
+            provider, journal, result = self.execute(spec(seconds=2, restart_verify=True))
         records = [json.loads(line) for line in (self.root / 'evidence/client-errors.jsonl')
                    .read_text().splitlines()]
-        attempted = result['cycles'][0]['nodes'][0]['statement_errors']
-        self.assertGreater(attempted, 100)
-        self.assertEqual(len(records), 26)
-        self.assertEqual(records[25]['count'], attempted - 25)
-        self.assertEqual(result['totals']['failing_client_records'], attempted)
-        self.assertEqual(result['unclassified']['count'], attempted)
-        self.assertEqual(result['cycles'][0]['commits'], 0)
-        self.assertIn('NODE_WITHOUT_COMMITS', [f['code'] for f in result['failures']])
+        self.assertEqual(len(records[:-1]), 25)
+        self.assertTrue(all(r['message'] == 'unquoted failure %d' % r['row'] for r in records[:-1]))
+        self.assertGreater(journal['client_errors_total'], 25)
+        self.assertEqual(records[-1], dict(record='EOF', client_errors=journal['client_errors_total']))
+        self.assertEqual(provider.calls, ['init', 'start', 'stop'])
+        self.assertEqual(self.statuses(journal)['verify'], 'NOT_RUN')
+        self.assertEqual(result['unclassified']['count'], 25)
+        self.assertIn('EVIDENCE_OVERFLOW_ABORT', [f['code'] for f in result['failures']])
+        self.assertFalse(result['zero_errors'])
 
     def test_failed_seed_skips_the_load_but_still_stops(self) -> None:
         connect, calls = self.server.connect, []

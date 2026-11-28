@@ -249,15 +249,33 @@ class ClientEvidenceCounts(unittest.TestCase):
         (run / 'cycle1/evidence/client-errors.jsonl').write_text(json.dumps(known) + '\n')
         self.assert_incomplete(run, allow)
 
-    def test_aggregated_occurrences_count_as_records_and_cannot_be_truncated(self) -> None:
-        event = self.event(known=True, count=3)
-        run, allow = self.scenario([event])
-        result = judge(run, allow)
-        self.assertEqual(result['verdict'], 'PASS')
-        self.assertEqual(result['totals']['allowed_records'], 3)
-        (run / 'cycle1/evidence/client-errors.jsonl').write_text(
-            json.dumps(dict(event, count=2)) + '\n')
+    def test_aggregated_occurrences_cannot_substitute_for_original_records(self) -> None:
+        run, allow = self.scenario([self.event(known=True)] * 3)
+        self.assertEqual(judge(run, allow)['totals']['allowed_records'], 3)
+        path = run / 'cycle1/evidence/client-errors.jsonl'
+        path.write_text(json.dumps(self.event(known=True, count=3)) + '\n' +
+                        path.read_text().splitlines(keepends=True)[-1])
         self.assert_incomplete(run, allow)
+
+    def test_seal_is_required_once_at_physical_eof_with_exact_count(self) -> None:
+        event = self.event(known=True, phase='verify')
+        run, allow = self.scenario([event])
+        path = run / 'cycle1/evidence/client-errors.jsonl'
+        line, eof = path.read_text().splitlines(keepends=True)
+        for text in (line, line + eof.rstrip(), line + eof + eof, eof + line,
+                     eof, line + eof + '\n', line + eof.replace('1', 'true')):
+            with self.subTest(text=text):
+                path.write_text(text)
+                self.assert_incomplete(run, allow)
+
+    def test_final_journal_count_covers_errors_after_load(self) -> None:
+        run, allow = self.scenario([self.event(known=True, phase='verify')])
+        p = run / 'cycle1/evidence/steps.json'
+        original = json.loads(p.read_text())
+        for count in (None, True, -1, 0, '1'):
+            with self.subTest(count=count):
+                p.write_text(json.dumps(dict(original, client_errors_total=count)))
+                self.assert_incomplete(run, allow)
 
     def test_the_load_counter_does_not_cover_later_steps(self) -> None:
         run, allow = self.scenario([self.event(known=True, phase='drop')])

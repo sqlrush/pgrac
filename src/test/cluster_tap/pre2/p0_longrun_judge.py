@@ -18,7 +18,7 @@ import re
 from typing import Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 import p0_longrun_rules as rules
-from p0_longrun_cycle import planned_steps
+from p0_longrun_cycle import OVERFLOW, planned_steps
 from p0_longrun_logs import read_events, signature
 
 NEVER_ALLOWED = ('PANIC', 'CRASH', 'ANOMALY')
@@ -88,33 +88,32 @@ class Tally:
         self.failing = Counter()        # by source
 
     def add(self, event: Mapping[str, object], cycle: int) -> None:
-        times = int(event.get('count') or 1)    # aggregated client records carry a count
-        self.severities['%s/%s' % (event['source'], event['severity'])] += times
+        self.severities['%s/%s' % (event['source'], event['severity'])] += 1
         rule = rules.classify(event)
         permit = allowed_by(event, self.allow) if rule is not None else None
         if permit is not None:
-            self.allowed[permit] += times
+            self.allowed[permit] += 1
             if rule is not None:
-                self.buckets[rule.bucket]['allowed'] += times
+                self.buckets[rule.bucket]['allowed'] += 1
             return
-        self.failing[str(event['source'])] += times
+        self.failing[str(event['source'])] += 1
         where = 'cycle %d node %s step %s' % (cycle, event.get('node'), event.get('phase'))
         raw = str(event.get('raw') or json.dumps(
             {k: event.get(k) for k in ('severity', 'sqlstate', 'message', 'detail', 'stage',
                                        'location', 'backend_pid')}, sort_keys=True))
         if rule is None:
-            self.unclassified_count += times
+            self.unclassified_count += 1
             form = signature(event)
             keep = self.unclassified_raw if form not in self.unclassified_signatures \
                 else self.unclassified_more
-            self.unclassified_signatures[form] += times
+            self.unclassified_signatures[form] += 1
             if len(keep) < KEEP_RAW:
                 keep.append('[%s %s] %s' % (event['source'], where, raw))
             return
         bucket = self.buckets[rule.bucket]
-        bucket[str(event['source'])] += times
-        bucket['rules'][rule.rule_id] += times
-        bucket['steps'][str(event.get('phase'))] += times
+        bucket[str(event['source'])] += 1
+        bucket['rules'][rule.rule_id] += 1
+        bucket['steps'][str(event.get('phase'))] += 1
         if bucket['sample'] is None:
             bucket['sample'] = '[%s %s] %s' % (event['source'], where, raw)
 
@@ -163,27 +162,49 @@ def member_coverage(records: object, key: str, members: int, what: str,
     return valid
 
 
-def client_events(path: Path, failures: List[Dict[str, object]]) -> Iterator[Dict[str, object]]:
-    if not path.exists():
+def client_events(path: Path, expected: object,
+                  failures: List[Dict[str, object]]) -> Iterator[Dict[str, object]]:
+    if not path.is_file():
         failures.append(dict(code='EVIDENCE_MISSING', what=path.name))
         return
-    with path.open() as stream:
-        for number, line in enumerate(stream, 1):
-            if not line.strip():
-                continue
-            try:
-                event = json.loads(line)
-                if (not isinstance(event, dict) or event.get('source') != 'client'
-                        or not isinstance(event.get('severity'), str)
-                        or not isinstance(event.get('phase'), str)
-                        or type(event.get('count', 1)) is not int
-                        or event.get('count', 1) <= 0):
-                    raise ValueError('invalid client error record or occurrence count')
-            except ValueError as error:
-                failures.append(dict(code='EVIDENCE_INVALID', what=path.name,
-                                     detail='line %d: %s' % (number, error)))
-                continue
-            yield event
+    records = 0
+    sealed = False
+
+    def invalid(reason: str) -> None:
+        failures.append(dict(code='EVIDENCE_INVALID', what=path.name, detail=reason))
+
+    try:
+        with path.open('rb') as stream:
+            for number, line in enumerate(stream, 1):
+                try:
+                    if sealed:
+                        invalid('data after EOF at line %d' % number)
+                    if not line.endswith(b'\n'):
+                        raise ValueError('truncated line')
+                    event = json.loads(line.decode('utf-8'))
+                    if not isinstance(event, dict):
+                        raise ValueError('expected a JSON object')
+                    if event.get('record') == 'EOF':
+                        sealed = True
+                        if (set(event) != {'record', 'client_errors'}
+                                or type(event['client_errors']) is not int
+                                or event['client_errors'] != records):
+                            raise ValueError('EOF count disagrees with raw records')
+                        continue
+                    if (event.get('source') != 'client' or 'count' in event
+                            or not isinstance(event.get('severity'), str)
+                            or not isinstance(event.get('phase'), str)):
+                        raise ValueError('expected a single client error record')
+                    records += 1
+                    yield event
+                except ValueError as error:
+                    invalid('line %d: %s' % (number, error))
+    except OSError as error:
+        invalid(str(error))
+    if not sealed:
+        invalid('missing EOF')
+    if type(expected) is not int or records != expected:
+        invalid('raw records %d disagree with producer total %r' % (records, expected))
 
 
 def judge_cycle(directory: Path, spec: Mapping[str, object], members: int,
@@ -234,11 +255,14 @@ def judge_cycle(directory: Path, spec: Mapping[str, object], members: int,
             tally.add(event, cycle)
     through_load = set(plan[:plan.index('load') + 1])
     covered_client_records = 0
-    for event in client_events(directory / 'evidence' / 'client-errors.jsonl', failures):
-        occurrences = int(event.get('count') or 1)
-        report['client_records'] += occurrences
+    evidence = directory / 'evidence'
+    if (evidence / OVERFLOW).exists():
+        failures.append(dict(code=OVERFLOW))
+    for event in client_events(evidence / 'client-errors.jsonl',
+                               journal.get('client_errors_total'), failures):
+        report['client_records'] += 1
         if event['phase'] in through_load:
-            covered_client_records += occurrences
+            covered_client_records += 1
         tally.add(event, cycle)
     load_step = done.get('load', {})
     if load_step.get('status') == 'PASS':
@@ -361,7 +385,7 @@ def judge(run: Path, allow_file: Optional[Path] = None) -> Dict[str, object]:
         else ('SELFTEST_OK' if passed else 'SELFTEST_FAILED'),
         acceptance_result=native, mode=plan['mode'],
         zero_errors=not sum(tally.failing.values()) and not any(
-            f['code'] in ('EVIDENCE_MISSING', 'EVIDENCE_INVALID') for f in failures),
+            f['code'] in ('EVIDENCE_MISSING', 'EVIDENCE_INVALID', OVERFLOW) for f in failures),
         failures=failures, cycles=cycles,
         totals=dict(failing_server_records=tally.failing['server'],
                     failing_client_records=tally.failing['client'],

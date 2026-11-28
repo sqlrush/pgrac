@@ -65,7 +65,8 @@ class ChildUnwind(unittest.TestCase):
 
 
 class ControllerUnwind(unittest.TestCase):
-    def exercise(self, interrupted: bool, cleanup_fails: bool, unreaped: bool = False):
+    def exercise(self, interrupted: bool, cleanup_fails: bool, unreaped: bool = False,
+                 overflow: bool = False):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         base = Path(temporary.name).resolve()
@@ -76,7 +77,7 @@ class ControllerUnwind(unittest.TestCase):
             'run', '--install', str(base / 'install'), '--vendor', str(base / 'vendor'),
             '--output', str(output), '--vote-formatter', str(formatter),
             '--uid', str(os.getuid()), '--gid', str(os.getgid()),
-            '--minutes', '10', '--cycles', '1'])
+            '--minutes', '10', '--cycles', '3' if overflow else '1'])
         events, nodes = [], []
         quorum = SimpleNamespace(env={'LD_LIBRARY_PATH': ''}, name='fixture')
         quorum.start = lambda: events.append('quorum-start')
@@ -98,6 +99,11 @@ class ControllerUnwind(unittest.TestCase):
             events.append('child-unreaped' if unreaped else 'child-reaped')
             if unreaped:
                 raise RuntimeError('cycle process not reaped')
+            if overflow:
+                evidence = output / 'cycle1/evidence'
+                evidence.mkdir()
+                (evidence / 'EVIDENCE_OVERFLOW_ABORT').touch()
+                return None
             if interrupted:
                 raise KeyboardInterrupt()
             return 'cycle process exited with status 1'
@@ -131,6 +137,11 @@ class ControllerUnwind(unittest.TestCase):
         self.assertEqual(code, 1)
         record = json.loads((output / 'controller.json').read_text())
         return events, record, output
+
+    def test_overflow_ends_the_run_after_first_cycle_cleanup(self) -> None:
+        events, record, _ = self.exercise(False, False, overflow=True)
+        self.assertEqual(events, ['quorum-start', 'child-reaped', 'database-cleanup', 'quorum-stop'])
+        self.assertTrue(any('EVIDENCE_OVERFLOW_ABORT' in p for p in record['problems']))
 
     def test_interrupt_cleans_members_before_quorum_and_records_failure(self) -> None:
         events, record, output = self.exercise(interrupted=True, cleanup_fails=False)
