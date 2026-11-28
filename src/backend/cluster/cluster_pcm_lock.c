@@ -25794,6 +25794,8 @@ pcm_resource_x_s_source_block_valid(const ResourceXDecodedFrame *block, int32 ma
 
 static bool pcm_resource_x_s_source_block_matches(const ClusterPcmResourceXMasterState *state,
 	const ResourceXDecodedFrame *block);
+static bool pcm_resource_x_s_source_settlement_block_matches(const ClusterPcmResourceXMasterState *state,
+	const ResourceXDecodedFrame *block);
 
 /* The original status capacity holds the complete incoming FORWARD until
  * a native capture exists. This phase is not an ACK, image, or grant. */
@@ -26003,7 +26005,7 @@ cluster_pcm_lock_resource_x_acquire_s_source_forward_exact(const ResourceXDecode
 			|| !pcm_resource_x_pi_prior_settlement_locked(ref.entry, state, &canonical, &prior)
 			|| (state->pi_carrier.pi_refs
 				? (state->holder_status.valid != RESOURCE_X_HOLDER_PAIR_PUBLISHED
-					|| !pcm_resource_x_s_source_block_matches(state, &prior))
+					|| !pcm_resource_x_s_source_settlement_block_matches(state, &prior))
 				: (!pcm_resource_x_s_source_empty(state)
 					|| state->holder_status.valid != 0 || state->holder_image.valid != 0))) {
 			result = RESOURCE_X_APPLY_LOCAL_WAIT; goto done;
@@ -26291,6 +26293,45 @@ pcm_resource_x_s_source_block_matches(const ClusterPcmResourceXMasterState *stat
 	frame.common.outcome = RESOURCE_X_OUTCOME_NONE;
 	frame.common.sender_connection_generation = (uint32)original_connection;
 	frame.body.acquire_decision = a;
+	return cluster_resource_x_wire_encode(RESOURCE_X_MSG_BLOCK_TO_N, &frame,
+		retained, sizeof(retained), &left, &reject)
+		&& cluster_resource_x_wire_encode(RESOURCE_X_MSG_BLOCK_TO_N, block,
+			supplied, sizeof(supplied), &right, &reject)
+		&& left == sizeof(retained) && right == left && memcmp(retained, supplied, left) == 0;
+}
+
+/* A settlement carries the decision but has no copy of the original
+ * forward's sender header. Compare the two full decisions in retained form.
+ * A direct forward must still match the connection on which it arrived. */
+static bool
+pcm_resource_x_s_source_settlement_block_matches(const ClusterPcmResourceXMasterState *state,
+	const ResourceXDecodedFrame *block)
+{
+	ResourceXDecodedFrame frame;
+	ResourceXDecodedAcquireDecision decision;
+	ResourceXWireReject reject;
+	uint8 retained[RESOURCE_X_DECISION_V4_BYTES], supplied[RESOURCE_X_DECISION_V4_BYTES];
+	uint16 left = 0, right = 0;
+	uint64 original_connection;
+
+	if (block == NULL || block->kind != RESOURCE_X_WIRE_BLOCK_TO_N
+		|| !block->has_acquire_decision || block->common.outcome != RESOURCE_X_OUTCOME_NONE
+		|| block->common.sender_connection_generation != PGRAC_RESOURCE_X_RETAINED_SENDER_GENERATION
+		|| !cluster_resource_x_wire_decode(RESOURCE_X_MSG_BLOCKED_TO_N, state->holder_status.payload,
+			state->holder_status.payload_bytes, &frame, &reject)
+		|| frame.kind != RESOURCE_X_WIRE_BLOCKED_TO_N || !frame.has_acquire_decision)
+		return false;
+	original_connection = frame.body.acquire_witness.has_source_proof
+		? frame.body.acquire_witness.original_proof.holder_connection_generation
+		: state->holder_acquire_s_forward_connection;
+	if (original_connection == 0 || original_connection >= UINT32_MAX)
+		return false;
+
+	decision = frame.body.acquire_witness.decision;
+	frame.kind = RESOURCE_X_WIRE_BLOCK_TO_N;
+	frame.common.outcome = RESOURCE_X_OUTCOME_NONE;
+	frame.common.sender_connection_generation = PGRAC_RESOURCE_X_RETAINED_SENDER_GENERATION;
+	frame.body.acquire_decision = decision;
 	return cluster_resource_x_wire_encode(RESOURCE_X_MSG_BLOCK_TO_N, &frame,
 		retained, sizeof(retained), &left, &reject)
 		&& cluster_resource_x_wire_encode(RESOURCE_X_MSG_BLOCK_TO_N, block,
@@ -26922,7 +26963,7 @@ pcm_resource_x_acquire_predecessor_locked(struct GrdEntry *entry,
 	if (!pcm_resource_x_settlement_retry_decode_locked(entry, state, &receipt)
 		|| r->generation == 0 || r->pending || r->running || !receipt.has_acquire_decision
 		|| !pcm_resource_x_read_source_block(&receipt, &frame)
-		|| !pcm_resource_x_s_source_block_matches(state, &frame))
+		|| !pcm_resource_x_s_source_settlement_block_matches(state, &frame))
 		return RESOURCE_X_APPLY_RECOVERY_BLOCKED;
 	a = &receipt.body.acquire_completion.decision;
 	return r->retired_authority == receipt.common.authority_generation
@@ -27230,7 +27271,7 @@ pcm_resource_x_acquire_s_source_prepare_internal(const ResourceXDecodedFrame *bl
 			|| memcmp(&local, &replacement->local, sizeof(local)) != 0
 			|| !pcm_resource_x_s_source_pair_valid(ref.entry, state)
 			|| !pcm_resource_x_pi_prior_settlement_locked(ref.entry, state, &canonical, &prior)
-			|| !pcm_resource_x_s_source_block_matches(state, &prior)
+			|| !pcm_resource_x_s_source_settlement_block_matches(state, &prior)
 			|| (buffer_id == state->holder_acquire_s_buffer_id
 				&& (prepared->generation < state->pi_carrier.completed.generation
 					|| (state->pi_carrier.completed.pcm_state == PCM_STATE_N
@@ -27805,6 +27846,7 @@ pcm_resource_x_read_source_block(const ResourceXDecodedFrame *request,
 
 	source.kind = RESOURCE_X_WIRE_BLOCK_TO_N;
 	source.common.outcome = RESOURCE_X_OUTCOME_NONE;
+	source.common.sender_connection_generation = PGRAC_RESOURCE_X_RETAINED_SENDER_GENERATION;
 	source.body.acquire_decision = request->body.acquire_completion.decision;
 	return cluster_resource_x_wire_encode(RESOURCE_X_MSG_BLOCK_TO_N, &source,
 		bytes, sizeof(bytes), &length, &reject) && length == sizeof(bytes)
@@ -27920,7 +27962,7 @@ cluster_pcm_lock_resource_x_acquire_read_source_settlement_exact(
 		if ((state->holder_status.valid != 0 || state->holder_image.valid != 0
 			 || !pcm_resource_x_s_source_empty(state))
 			&& !(state->pi_carrier.pi_refs == 1 && state->pi_carrier.transport_refs == 0
-				&& pcm_resource_x_s_source_block_matches(state, &block))) {
+				&& pcm_resource_x_s_source_settlement_block_matches(state, &block))) {
 			result = RESOURCE_X_APPLY_LOCAL_WAIT; goto done;
 		}
 		if (!pcm_resource_x_read_source_ack_prepare(&request,
@@ -27938,7 +27980,7 @@ cluster_pcm_lock_resource_x_acquire_read_source_settlement_exact(
 	if (!pcm_resource_x_s_source_pair_valid(ref.entry, state)) {
 		result = RESOURCE_X_APPLY_RECOVERY_BLOCKED; goto done;
 	}
-	if (!pcm_resource_x_s_source_block_matches(state, &block)
+	if (!pcm_resource_x_s_source_settlement_block_matches(state, &block)
 		|| !cluster_resource_x_wire_decode(RESOURCE_X_MSG_BLOCKED_TO_N, state->holder_status.payload,
 			state->holder_status.payload_bytes, &proof, &reject)
 		|| (source && request.common.outcome != RESOURCE_X_OUTCOME_QUIET_NO_IMAGE
@@ -36662,7 +36704,7 @@ pcm_resource_x_acquire_source_ready_locked(struct GrdEntry *entry, const Cluster
 			|| state->holder_status.valid != RESOURCE_X_HOLDER_PAIR_PUBLISHED
 			|| state->pi_carrier.transport_refs != 1 || state->pi_carrier.completed.flags != 0
 			|| !pcm_resource_x_read_source_block(&self, &block)
-			|| !pcm_resource_x_s_source_block_matches(state, &block))
+			|| !pcm_resource_x_s_source_settlement_block_matches(state, &block))
 			return RESOURCE_X_APPLY_LOCAL_WAIT;
 	}
 	if (remote && notice->common.outcome != RESOURCE_X_OUTCOME_QUIET_NO_IMAGE

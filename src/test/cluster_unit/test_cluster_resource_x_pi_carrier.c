@@ -20,8 +20,8 @@ typedef struct PiFixture {
 } PiFixture;
 
 static bool
-pi_start_target_service(PiFixture *f, bool publish, int32 master, PcmState mode, PcmState target,
-	uint64 service_r4)
+pi_start_target_service_connection(PiFixture *f, bool publish, int32 master, PcmState mode, PcmState target,
+	uint64 service_r4, uint32 forward_connection)
 {
 	CleanFixture *s = &f->source;
 	ResourceXDecodedFrame grant;
@@ -39,9 +39,11 @@ pi_start_target_service(PiFixture *f, bool publish, int32 master, PcmState mode,
 		 * This holder has no local master head to manufacture a successor. */
 		s->block.body.acquire_decision.master_node = master;
 		s->block.common.master_session_incarnation = 777;
+		s->block.common.sender_connection_generation = forward_connection;
 		UT_ASSERT(cluster_resource_x_wire_encode(RESOURCE_X_MSG_BLOCK_TO_N, &s->block, bytes, sizeof(bytes), &length, &reject));
 		UT_ASSERT(cluster_resource_x_wire_decode(RESOURCE_X_MSG_BLOCK_TO_N, bytes, length, &s->block, &reject));
-		grant = s->block; grant.kind = RESOURCE_X_WIRE_AUTHORITY_GRANT; grant.common.action_node = 1;
+		grant = s->block; grant.common.sender_connection_generation = PGRAC_RESOURCE_X_RETAINED_SENDER_GENERATION;
+		grant.kind = RESOURCE_X_WIRE_AUTHORITY_GRANT; grant.common.action_node = 1;
 		UT_ASSERT(cluster_resource_x_wire_encode(RESOURCE_X_MSG_IMAGE_OR_GRANT, &grant, bytes, sizeof(bytes), &length, &reject));
 		UT_ASSERT(cluster_resource_x_wire_decode(RESOURCE_X_MSG_IMAGE_OR_GRANT, bytes, length, &grant, &reject));
 		acquire_reset(); fake_gcs_master_node = master;
@@ -134,6 +136,14 @@ pi_start_target_service(PiFixture *f, bool publish, int32 master, PcmState mode,
 		}
 	}
 	return true;
+}
+
+static bool
+pi_start_target_service(PiFixture *f, bool publish, int32 master, PcmState mode, PcmState target,
+	uint64 service_r4)
+{
+	return pi_start_target_service_connection(f, publish, master, mode, target, service_r4,
+		PGRAC_RESOURCE_X_RETAINED_SENDER_GENERATION);
 }
 
 static bool
@@ -744,7 +754,7 @@ pi_resident_round(const ClusterPcmOwnSnapshot *base)
 static bool
 pi_resident_remote(PiFixture *f, ClusterPcmOwnSnapshot *base)
 {
-	if (!pi_start_target(f, true, 2, PCM_STATE_X, PCM_STATE_X)) return false;
+	if (!pi_start_target_service_connection(f, true, 2, PCM_STATE_X, PCM_STATE_X, 0, 2)) return false;
 	*base = f->source.finished; base->flags = 0;
 	return cluster_pcm_lock_resource_x_acquire_s_source_handoff_exact(&f->source.block,
 		2, 7, &f->source.finished, base) == RESOURCE_X_APPLY_APPLIED;

@@ -148,7 +148,7 @@ replace_start_phase(ReplaceFixture *f, unsigned phase)
 {
 	uint8 bytes[RESOURCE_X_DECISION_V4_BYTES]; uint16 length; ResourceXWireReject reject;
 	memset(f, 0, sizeof(*f));
-	if (!pi_start_master(&f->old, true, 2)) return false;
+	if (!pi_start_target_service_connection(&f->old, true, 2, PCM_STATE_S, PCM_STATE_S, 0, 2)) return false;
 	f->request = pi_request(&f->old);
 	if (phase > 0) UT_ASSERT_EQ(clean_receive(&f->request), RESOURCE_X_APPLY_APPLIED);
 	if (phase > 1) clean_send(&f->old.source.m.state->holder_status_intent.slot);
@@ -213,6 +213,7 @@ replace_receipt(ReplaceFixture *f)
 	ResourceXDecodedFrame grant = f->block, request = f->old.source.done, status;
 	uint8 bytes[RESOURCE_X_DECISION_V4_BYTES]; uint16 length; ResourceXWireReject reject;
 	grant.kind = RESOURCE_X_WIRE_AUTHORITY_GRANT;
+	grant.common.sender_connection_generation = PGRAC_RESOURCE_X_RETAINED_SENDER_GENERATION;
 	grant.common.action_node = grant.common.logical_assertion.requester_node;
 	UT_ASSERT(cluster_resource_x_wire_encode(RESOURCE_X_MSG_IMAGE_OR_GRANT, &grant,
 		bytes, sizeof(bytes), &length, &reject));

@@ -173,6 +173,8 @@ ingress_connection_changes_during_observation(int32 node, unsigned read)
 
 UT_TEST(test_ingress_classifier_recognizes_all_complete_carriers)
 {
+	UT_ASSERT(gcs_block_resource_x_frame_diagnostic(RESOURCE_X_WIRE_SOURCE_SETTLEMENT_V2)
+		!= GCS_BLOCK_RESOURCE_X_DIAGNOSTIC_COUNT);
 	UT_ASSERT(gcs_block_resource_x_payload_candidate(RESOURCE_X_MSG_IMAGE_OR_GRANT, RESOURCE_X_DECISION_V4_BYTES));
 	UT_ASSERT(gcs_block_resource_x_payload_candidate(RESOURCE_X_MSG_IMAGE_OR_GRANT, RESOURCE_X_ACQUIRE_IMAGE_V4_BYTES));
 	UT_ASSERT(gcs_block_resource_x_payload_candidate(RESOURCE_X_MSG_BLOCK_TO_N, RESOURCE_X_DECISION_V4_BYTES));

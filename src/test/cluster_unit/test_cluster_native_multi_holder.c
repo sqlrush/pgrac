@@ -40,6 +40,20 @@ static bool mh_master_reject_generation(HolderFixture *f, const ResourceXDecoded
 	}
 	free(before); return valid && !ut_current_failed;
 }
+/* Replace only the actual sender header at the same boundary as LMS. */
+static uint32 mh_forward_connection = PGRAC_RESOURCE_X_RETAINED_SENDER_GENERATION;
+static uint32 mh_peer_forward_connection = PGRAC_RESOURCE_X_RETAINED_SENDER_GENERATION;
+static uint32 mh_done_connection = PGRAC_RESOURCE_X_RETAINED_SENDER_GENERATION;
+static bool mh_bind_frame(uint8 type, ResourceXDecodedFrame *frame, uint32 connection)
+{
+	uint8 bytes[RESOURCE_X_SOURCE_COMPLETE_V11_BYTES];
+	uint16 len;
+	ResourceXWireReject reject;
+
+	return cluster_resource_x_wire_encode(type, frame, bytes, sizeof(bytes), &len, &reject)
+		&& cluster_resource_x_wire_rebind_sender_generation(type, bytes, len, connection, &reject)
+		&& cluster_resource_x_wire_decode(type, bytes, len, frame, &reject);
+}
 static unsigned mh_sent;
 static bool mh_send(int fd, uint16 type, const ResourceXDecodedFrame *frame)
 {
@@ -63,6 +77,7 @@ static bool mh_source_prepare(HolderFixture *f, const ResourceXDecodedFrame *req
 		? RESOURCE_X_ACQUIRE_SOURCE_LOCAL_CURRENT : RESOURCE_X_ACQUIRE_SOURCE_REMOTE_CURRENT);
 	if (!mh_one_holder || mh_resident(mode)) {
 		f->block = publish_decode(f->master.state->block_intents[0].payload, true);
+		NM_REQUIRE(mh_bind_frame(RESOURCE_X_MSG_BLOCK_TO_N, &f->block, mh_forward_connection));
 		NM_REQUIRE(nm_master_callback(&f->master.state->block_intents[0].slot, true));
 		NM_REQUIRE(cluster_pcm_lock_resource_x_gate_snapshot(&f->gate));
 		NM_REQUIRE(cluster_pcm_lock_resource_x_acquire_s_source_forward_exact(&f->block, 0, 77, 61) == RESOURCE_X_APPLY_APPLIED);
@@ -116,6 +131,7 @@ static bool mh_local_cleanup(HolderFixture *f, const ResourceXIntentSlot *pendin
 static bool mh_master(int requester, int holder, int other, int mode)
 {
 	HolderFixture f = {0}; ResourceXDecodedFrame request, block, image, ack0, ack2, done, release, retired, consumed;
+	struct StopPcmEntryLayout *directory;
 	ResourceXIntentSlot image_send, forward, cleanup; ResourceXMasterSnapshot snapshot;
 	/* Actual ordinary reads install each remote S holder and its provenance. */
 	if (!mh_one_holder) {
@@ -136,6 +152,7 @@ static bool mh_master(int requester, int holder, int other, int mode)
 	NM_REQUIRE(mh_source_prepare(&f, &request, mode));
 	for (int node = 2; node <= mh_last_holder(); node++) {
 		block = publish_decode(f.master.state->block_intents[node].payload, true);
+		NM_REQUIRE(mh_bind_frame(RESOURCE_X_MSG_BLOCK_TO_N, &block, mh_peer_forward_connection));
 		NM_REQUIRE(nc_stage(&f.master.state->block_intents[node].slot, &forward));
 		NM_REQUIRE(mh_send(node == 2 ? holder : other, RESOURCE_X_MSG_BLOCK_TO_N, &block));
 		NM_REQUIRE(nc_callback(&forward));
@@ -224,7 +241,11 @@ static bool mh_master(int requester, int holder, int other, int mode)
 	UT_ASSERT_EQ(f.master.state->acquire_settled_holders_bitmap, 0);
 	UT_ASSERT_EQ(f.master.state->source_settlement.intent.slot.state, RESOURCE_X_INTENT_SLOT_EMPTY);
 	UT_ASSERT_EQ(f.master.state->pi_carrier.pi_refs, 0); UT_ASSERT_EQ(f.master.state->pi_carrier.transport_refs, 0);
-	UT_ASSERT_EQ(((struct StopPcmEntryLayout *)fake_pcm_entries.data[0])->x_holder_node, 1);
+	directory = (struct StopPcmEntryLayout *)fake_pcm_entries.data[0];
+	UT_ASSERT_EQ(pg_atomic_read_u32(&directory->master_state), PCM_STATE_X);
+	UT_ASSERT_EQ(pg_atomic_read_u32(&directory->s_holders_bitmap), 0);
+	UT_ASSERT_EQ(directory->master_holder.node_id, 1);
+	UT_ASSERT_EQ(directory->x_holder_node, 1);
 	UT_ASSERT_EQ(mh_sent, (mh_resident(mode) ? 3 : 2) + 2 * (mh_last_holder() - 1));
 	printf("# multi-holder mode=%d role=master socket_frames=%u holders=%d source=%s\n",
 		mode, mh_sent, mh_last_holder(), mh_resident(mode) ? "requester-current" : "master-current");
@@ -282,6 +303,12 @@ static bool mh_holder(int master, int requester, int mode, int node)
 	}
 	NM_REQUIRE(holder_capture(&f) == RESOURCE_X_APPLY_APPLIED); NM_REQUIRE(holder_finish(&f) == RESOURCE_X_APPLY_APPLIED);
 	NM_REQUIRE(cluster_pcm_lock_resource_x_source_drain_complete_exact(&f.work, RESOURCE_X_APPLY_APPLIED) == RESOURCE_X_APPLY_APPLIED);
+	if (block.common.sender_connection_generation != PGRAC_RESOURCE_X_RETAINED_SENDER_GENERATION) {
+		ResourceXDecodedFrame wrong = block;
+		NM_REQUIRE(mh_bind_frame(RESOURCE_X_MSG_BLOCK_TO_N, &wrong, PGRAC_RESOURCE_X_RETAINED_SENDER_GENERATION));
+		NM_REQUIRE(cluster_pcm_lock_resource_x_acquire_s_source_snapshot_exact(&wrong, 0, &id, &native,
+			&witness, &phase) == RESOURCE_X_APPLY_STALE);
+	}
 	NM_REQUIRE(cluster_pcm_lock_resource_x_acquire_s_source_snapshot_exact(&block, 0, &id, &native, &witness, &phase) == RESOURCE_X_APPLY_APPLIED);
 	NM_REQUIRE(cluster_pcm_lock_resource_x_holder_status_exact(&block.common.logical_assertion, &ack) == RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT_EQ(witness.kind, RESOURCE_X_WIRE_BLOCKED_TO_N); UT_ASSERT(!witness.body.acquire_witness.has_source_proof);
@@ -576,6 +603,7 @@ static bool mh_parent(int master, int holder, int other, int mode)
 	NM_REQUIRE(nc_requester_state(&state));
 	NM_REQUIRE(nc_decode(state->requester_settlement_intent.payload, RESOURCE_X_MSG_SETTLEMENT_OR_RELEASE, RESOURCE_X_SOURCE_COMPLETE_V11_BYTES, &done));
 	NM_REQUIRE(nc_stage(&state->requester_settlement_intent.slot, &notice)); NM_REQUIRE(nc_callback(&notice));
+	NM_REQUIRE(mh_bind_frame(RESOURCE_X_MSG_SETTLEMENT_OR_RELEASE, &done, mh_done_connection));
 	NM_REQUIRE(mh_send(master, RESOURCE_X_MSG_SETTLEMENT_OR_RELEASE, &done));
 	NM_REQUIRE(nm_receive(master, RESOURCE_X_MSG_SETTLEMENT_OR_RELEASE, &consumed));
 	env.msg_type = RESOURCE_X_MSG_SETTLEMENT_OR_RELEASE; env.source_node_id = 0; env.dest_node_id = 1;
@@ -686,9 +714,32 @@ UT_TEST(test_one_holder_S_X_grant_first) { mh_run_one(5, MH_FAULT_NONE); }
 UT_TEST(test_one_holder_S_X_witness_first) { mh_run_one(6, MH_FAULT_NONE); }
 UT_TEST(test_one_holder_S_X_busy_keeps_original_service) { mh_run_one(8, MH_FAULT_NONE); }
 UT_TEST(test_one_holder_S_X_DONE_before_master_ACK) { mh_run_one(5, MH_FAULT_LATE_MASTER_ACK); }
+UT_TEST(test_remote_current_multiple_S_holders_settle_original_forward_generation)
+{
+	for (uint32 connection = 2; connection <= 3; connection++) {
+		mh_forward_connection = mh_peer_forward_connection = connection;
+		mh_run(0);
+	}
+	mh_forward_connection = mh_peer_forward_connection = PGRAC_RESOURCE_X_RETAINED_SENDER_GENERATION;
+}
+UT_TEST(test_local_current_master_S_witness_with_remote_DONE_generation)
+{
+	mh_done_connection = 2;
+	mh_run(5);
+	mh_done_connection = PGRAC_RESOURCE_X_RETAINED_SENDER_GENERATION;
+}
+UT_TEST(test_remote_witness_settles_independently_of_master_local_generation)
+{
+	mh_peer_forward_connection = 2;
+	mh_run(5);
+	mh_peer_forward_connection = PGRAC_RESOURCE_X_RETAINED_SENDER_GENERATION;
+}
 int main(void)
 {
-	UT_PLAN(35);
+	UT_PLAN(38);
+	UT_RUN(test_remote_witness_settles_independently_of_master_local_generation);
+	UT_RUN(test_remote_current_multiple_S_holders_settle_original_forward_generation);
+	UT_RUN(test_local_current_master_S_witness_with_remote_DONE_generation);
 	UT_RUN(test_multi_holder_image_first_then_X_writer);
 	UT_RUN(test_multi_holder_witness_first_then_X_writer);
 	UT_RUN(test_multi_holder_cleanup_waits_witness_callback);
