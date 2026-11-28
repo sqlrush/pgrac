@@ -277,6 +277,28 @@ CLOGConfigureManagedIO(SlruCtl ctl)
 	ctl->clog_native_write = SimpleLruNativeClogWriteV2;
 }
 
+static bool
+CLOGNativeCreationTruncateNoop(TransactionId oldestXact)
+{
+	ClusterControlNativeTableInfoV2 selected, current;
+
+	/* The unpublished creator owns only the selected initial CLOG segment.
+	 * A cutoff inside that segment cannot remove any selected file. This is
+	 * a read-only return, not permission to scan or truncate raw filenames. */
+	if (!IsNormalProcessingMode() || InRecovery
+		|| !TransactionIdIsNormal(oldestXact)
+		|| TransactionIdToPage(oldestXact) >= SLRU_PAGES_PER_SEGMENT
+		|| !CLOGNativeCreationFile(0, &selected))
+		return false;
+	for (uint32 i = 1; i < selected.creation.boot_file_count; i++)
+		if (selected.creation.boot_files[i].kind == CLUSTER_RECOVERY_FILE_CLOG_V2)
+			return false;
+	return CLOGNativeCreationFile(0, &current)
+		&& current.table_generation == selected.table_generation
+		&& current.startup_generation == selected.startup_generation
+		&& memcmp(&current.creation, &selected.creation, sizeof(current.creation)) == 0;
+}
+
 /* These lifecycle callers still need their original complete selected-range
  * owner. A raw record, cutoff or segno-only request cannot supply it. */
 static void
@@ -3777,14 +3799,46 @@ ExtendCLOGInternal(TransactionId newestXact, FullTransactionId birth)
 
 		PG_TRY();
 		{
-			(void) SimpleLruNativeClogZeroV2(XactCtl, birth);
+			if (cluster_control_native_files_mode_v2() == CLUSTER_NATIVE_FILES_CREATION_V2)
+			{
+				ClusterControlNativeTableInfoV2 selected, current;
+				ClusterClogPageIdentityV2 *page;
+
+				/* BOOT already created page zero, including its permanent xid 1
+				 * commit. The first SQL xid consumes that exact page; it cannot
+				 * zero it or borrow an online node's page-birth authority. */
+				if (!FullTransactionIdEquals(birth, FullTransactionIdFromU64(FirstNormalTransactionId))
+					|| !IsNormalProcessingMode() || InRecovery || RecoveryInProgress() || !enableFsync
+					|| !CLOGNativeCreationFile(pageno, &selected))
+					ereport(ERROR,
+							(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+							 errmsg("CLOG creation allocation requires its original BOOT page")));
+				slotno = SimpleLruReadPage(XactCtl, pageno, false, newestXact);
+				page = &XactCtl->shared->clog_page_identity[slotno];
+				if (!page->identity.birth_observed
+					|| page->identity.page_generation != U64FromFullTransactionId(birth)
+					|| !FullTransactionIdEquals(page->identity.birth_full_xid, birth)
+					|| !CLOGNativeCreationFile(pageno, &current)
+					|| current.table_generation != selected.table_generation
+					|| current.startup_generation != selected.startup_generation
+					|| memcmp(&current.creation, &selected.creation, sizeof(current.creation)) != 0)
+					ereport(ERROR,
+							(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+							 errmsg("CLOG creation page birth or selected identity changed")));
+			}
+			else
+				(void) SimpleLruNativeClogZeroV2(XactCtl, birth);
 			body_complete = true;
 		}
 		PG_FINALLY();
 		{
-			/* ERROR has reset the holdoff for this still-held family lock. */
-			if (!body_complete)
+			/* ERROR reset all holds; a reader's open catch may subsequently
+			 * reacquire this lock. Normalize before compensating its release,
+			 * as in the original native trim cleanup. */
+			if (!body_complete) {
+				InterruptHoldoffCount = 0;
 				HOLD_INTERRUPTS();
+			}
 			LWLockRelease(XactSLRULock);
 		}
 		PG_END_TRY();
@@ -3867,6 +3921,8 @@ TruncateCLOGInternal(TransactionId oldestXact, Oid oldestxid_datoid, uint64 full
 	int			cutoffPage;
 
 #ifdef USE_PGRAC_CLUSTER
+	if (CLOGNativeCreationTruncateNoop(oldestXact))
+		return;
 	CLOGRequireLegacyLifecycle();
 #endif
 	/*

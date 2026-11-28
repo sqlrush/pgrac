@@ -872,10 +872,24 @@ create_peer_side(const InitdbDirectory *shared, InitdbOrigin *origins,
 		refuse("original native SIDE namespace is invalid");
 	for (int node = 1; node < CLUSTER_CONTROL_ROOT_RECORD_COUNT; node++) {
 		InitdbOrigin *origin = &origins[node];
+		const ClusterRecoveryFileIdentityV2 *clog = NULL;
 		if (!(config->identity.configured[node / 64] & (UINT64CONST(1) << (node % 64))))
 			continue;
 		control_read(origin, node + 1, config->identity.system_identifier, false);
-		if (creation_cancelled || !pgrac_initdb_side_origin_create(origin->data.fd, native, node))
+		if (origin->managed_boot)
+		{
+			if (origin->relmap_registration.boot_file_count > PGRAC_INITDB_BOOT_FILES_V2)
+				refuse("invalid original BOOT file count");
+			for (uint64 i = 0; i < origin->relmap_registration.boot_file_count; ++i)
+				if (origin->relmap_registration.boot_files[i].kind == CLUSTER_RECOVERY_FILE_CLOG_V2)
+				{
+					if (clog != NULL) refuse("duplicate original CLOG identity");
+					clog = &origin->relmap_registration.boot_files[i];
+				}
+		}
+		if (creation_cancelled || (origin->managed_boot
+			? !pgrac_initdb_side_origin_create_v2(origin->data.fd, native, node, clog)
+			: !pgrac_initdb_side_origin_create(origin->data.fd, native, node)))
 			refuse("cannot persist this origin's original native SIDE");
 		control_read(origin, node + 1, config->identity.system_identifier, false);
 		if (fstatat(shared->fd, "native_side", &named, AT_SYMLINK_NOFOLLOW) != 0
