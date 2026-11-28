@@ -74,6 +74,7 @@
 #include "cluster/cluster_semantic_activation.h"
 #include "cluster/cluster_terminal_ref_census.h"
 #include "cluster/cluster_startup_phase.h"
+#include "cluster/cluster_storage_quorum.h"
 #include "cluster/cluster_thread_recovery.h" /* spec-4.11 scope gate for online replay */
 #include "cluster/cluster_tt_durable.h"
 #include "cluster/cluster_xnode_profile.h" /* spec-5.59 D2/D3/D4 profiling buckets */
@@ -665,14 +666,18 @@ cluster_gcs_block_family_on_data_plane(void)
 
 /* Record one completed ship into the histogram (requester context). */
 static void
-gcs_block_ship_hist_record(TimestampTz started_at)
+gcs_block_ship_hist_record(uint64 started_us)
 {
+	uint64 now_us;
 	uint64 elapsed_us;
 	int b = 0;
 
-	if (ClusterGcsBlock == NULL)
+	if (ClusterGcsBlock == NULL || started_us == 0)
 		return;
-	elapsed_us = (uint64)(GetCurrentTimestamp() - started_at);
+	now_us = cluster_storage_quorum_now_us();
+	if (now_us < started_us)
+		return;
+	elapsed_us = now_us - started_us;
 	while (b < CLUSTER_GCS_SHIP_HIST_BUCKETS - 1 && elapsed_us > gcs_ship_hist_bounds_us[b])
 		b++;
 	pg_atomic_fetch_add_u64(&ClusterGcsBlock->ship_latency_hist[b], 1);
@@ -4055,7 +4060,7 @@ gcs_send_block_request_and_wait(BufferDesc *buf, PcmLockTransition transition_id
 	bool xp_is_read;
 	bool xp_is_index;
 	/* PGRAC: spec-7.2 D6 — ship-latency histogram start stamp. */
-	TimestampTz ship_started_at;
+	uint64 ship_started_us;
 
 	Assert(out_retry_denied != NULL);
 	if (out_retry_denied == NULL)
@@ -4163,7 +4168,7 @@ gcs_send_block_request_and_wait(BufferDesc *buf, PcmLockTransition transition_id
 	/* PGRAC: spec-7.2 D6 — ship-latency histogram start stamp (always on,
 	 * unlike the GUC-gated xp scopes above;  the histogram is the value-
 	 * gate ruler so it must not depend on profiling being enabled). */
-	ship_started_at = GetCurrentTimestamp();
+	ship_started_us = cluster_storage_quorum_now_us();
 
 	cluster_gcs_block_dedup_register_backend_exit_hook();
 	slot = gcs_block_reserve_slot(tag, (uint8)transition_id, current_master, &request_id, source != NULL);
@@ -4972,7 +4977,7 @@ gcs_send_block_request_and_wait(BufferDesc *buf, PcmLockTransition transition_id
 	 * usable page;  the terminal-denied tail below ereports and loses the
 	 * sample, mirroring the xp scopes). */
 	if (granted || granted_storage_fallback || read_image)
-		gcs_block_ship_hist_record(ship_started_at);
+		gcs_block_ship_hist_record(ship_started_us);
 
 	if (source == NULL && (granted || granted_storage_fallback || read_image
 		|| (retry_denied && !read_capacity_refused))) {

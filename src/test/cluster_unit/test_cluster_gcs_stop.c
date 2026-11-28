@@ -30,6 +30,8 @@ static bool admit_new_invalidate = true, invalidate_finishes = true, rx_frame_co
 static unsigned invalidate_admissions, invalidate_attempts, discard_calls, misroutes;
 static bool pi_global_cut;
 static unsigned pi_hint_kept, pi_hint_durable;
+static TimestampTz fixture_wall_us = 1000000;
+static uint64 fixture_monotonic_us;
 static void stop_fixture_invalidate_tick(void);
 
 void
@@ -297,7 +299,12 @@ errhint(const char *format, ...)
 TimestampTz
 GetCurrentTimestamp(void)
 {
-	return 1000000;
+	return fixture_wall_us;
+}
+uint64
+cluster_storage_quorum_now_us(void)
+{
+	return fixture_monotonic_us;
 }
 void
 cluster_lever_h_note_write_note(bool overflowed)
@@ -625,10 +632,47 @@ UT_TEST(test_pi_hints_cannot_recreate_debt_after_global_checkpoint_cut)
 	}
 }
 
+UT_TEST(test_ship_latency_uses_elapsed_time_across_clock_changes)
+{
+	const uint64 start_us = 10000000;
+
+	reset_test();
+	fixture_monotonic_us = start_us + 500;
+	fixture_wall_us = start_us + 500 - 3000000;
+	gcs_block_ship_hist_record(start_us);
+	UT_ASSERT_EQ(cluster_gcs_block_ship_hist_count(0), 1);
+
+	fixture_monotonic_us = start_us + 501;
+	fixture_wall_us = start_us + 501 + 3000000;
+	gcs_block_ship_hist_record(start_us);
+	UT_ASSERT_EQ(cluster_gcs_block_ship_hist_count(1), 1);
+
+	fixture_monotonic_us = start_us + 30000001;
+	fixture_wall_us = start_us;
+	gcs_block_ship_hist_record(start_us);
+	for (int i = 0; i < CLUSTER_GCS_SHIP_HIST_BUCKETS; i++)
+		UT_ASSERT_EQ(cluster_gcs_block_ship_hist_count(i),
+					 i < 2 || i == CLUSTER_GCS_SHIP_HIST_BUCKETS - 1);
+	fixture_wall_us = 1000000;
+}
+
+UT_TEST(test_ship_latency_ignores_unavailable_clock_samples)
+{
+	reset_test();
+	fixture_monotonic_us = 2000000;
+	gcs_block_ship_hist_record(0);
+	fixture_monotonic_us = 0;
+	gcs_block_ship_hist_record(1000000);
+	fixture_monotonic_us = 999999;
+	gcs_block_ship_hist_record(1000000);
+	for (int i = 0; i < CLUSTER_GCS_SHIP_HIST_BUCKETS; i++)
+		UT_ASSERT_EQ(cluster_gcs_block_ship_hist_count(i), 0);
+}
+
 int
 main(void)
 {
-	UT_PLAN(10);
+	UT_PLAN(12);
 	UT_RUN(test_uninitialized_is_not_empty);
 	UT_RUN(test_all_three_real_requester_domains_need_original_release);
 	UT_RUN(test_later_orphan_direct_target_is_invalid_not_empty);
@@ -639,6 +683,8 @@ main(void)
 	UT_RUN(test_sealed_invalidate_new_work_vs_exact_parked_completion);
 	UT_RUN(test_invalidate_validation_and_pi_suffix_precede_new_work_seal);
 	UT_RUN(test_pi_hints_cannot_recreate_debt_after_global_checkpoint_cut);
+	UT_RUN(test_ship_latency_uses_elapsed_time_across_clock_changes);
+	UT_RUN(test_ship_latency_ignores_unavailable_clock_samples);
 	UT_DONE();
 	return ut_failed_count != 0;
 }
