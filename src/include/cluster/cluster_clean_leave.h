@@ -892,9 +892,9 @@ cluster_clean_leave_submit_marker(const ClusterLeaveIntentMarker *m);
 extern bool cluster_clean_leave_submit_marker_async(ClusterMarkerAsync *a,
 													const ClusterLeaveIntentMarker *m,
 													ClusterMarkerAsyncKind kind, int32 target_node,
-													TimestampTz now);
+													uint64 now);
 extern ClusterMarkerPollResult cluster_clean_leave_poll_marker_async(ClusterMarkerAsync *a,
-																	 TimestampTz now,
+																	 uint64 now,
 																	 uint32 *out_result,
 																	 uint64 *out_elapsed_us);
 extern bool cluster_clean_leave_qvotec_poll_pending(void *out_slot512);

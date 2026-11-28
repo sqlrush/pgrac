@@ -7936,7 +7936,7 @@ typedef struct FailureInputV2Work {
  * holding PostgreSQL's data-directory interlock; the quorum admitted this
  * boot's strictly newer incarnation of the node as a MEMBER; this boot's
  * pre-heartbeat voting snapshot shows the old incarnation on every disk with
- * a last heartbeat older than both the death threshold and the write lease;
+ * a locally observed unchanged interval covering the death threshold and write lease;
  * and the bootstrap-validated restart input names exactly this root's claim.
  * Residual risk (same node id restarted elsewhere while the old instance,
  * partitioned, still writes) is a deployment limit.  Author: SqlRush
@@ -7971,7 +7971,7 @@ self_predecessor_authorized(const ClusterRecoverySerialRequest *request,
 		return false;
 	return cluster_qvotec_prior_death_observe(
 		(uint32)cluster_node_id, request->duty.origin_owner_incarnation, self,
-		(uint64)GetCurrentTimestamp(), work->self_min_dead_us, &death);
+		work->self_min_dead_us, &death);
 }
 
 static bool

@@ -5406,7 +5406,7 @@ cl_start_lmon_marker_stage(const ClusterLeaveIntentMarker *m, int phase, int32 l
 static ClusterLeaveAsyncMarkerResult
 cl_poll_lmon_marker_stage(void)
 {
-	TimestampTz now;
+	uint64 now;
 	uint32 result = CLUSTER_LEAVE_MARKER_SUBMIT_FAILED;
 	uint64 elapsed_us = 0;
 	ClusterMarkerPollResult pr;
@@ -5415,7 +5415,7 @@ cl_poll_lmon_marker_stage(void)
 	if (!cl_lmon_marker_async.has_staged_event)
 		return CL_LEAVE_ASYNC_FAILED;
 
-	now = GetCurrentTimestamp();
+	now = cluster_storage_quorum_now_us();
 	kind = cl_marker_phase_kind(cl_lmon_marker_phase);
 	if (!cl_lmon_marker_submitted) {
 		if (!cluster_clean_leave_submit_marker_async(&cl_lmon_marker_async, &cl_lmon_marker, kind,
@@ -5523,7 +5523,7 @@ cluster_clean_leave_submit_marker(const ClusterLeaveIntentMarker *m)
 bool
 cluster_clean_leave_submit_marker_async(ClusterMarkerAsync *a, const ClusterLeaveIntentMarker *m,
 										ClusterMarkerAsyncKind kind, int32 target_node,
-										TimestampTz now)
+										uint64 now)
 {
 	int wait_ms;
 
@@ -5543,7 +5543,7 @@ cluster_clean_leave_submit_marker_async(ClusterMarkerAsync *a, const ClusterLeav
 }
 
 ClusterMarkerPollResult
-cluster_clean_leave_poll_marker_async(ClusterMarkerAsync *a, TimestampTz now, uint32 *out_result,
+cluster_clean_leave_poll_marker_async(ClusterMarkerAsync *a, uint64 now, uint32 *out_result,
 									  uint64 *out_elapsed_us)
 {
 	if (cl_state == NULL || a == NULL)
@@ -5742,6 +5742,7 @@ static int32
 cl_compute_coordinator(int32 leaving)
 {
 	int32 i;
+	ClusterCssdPeerState state;
 
 	for (i = 0; i < CLUSTER_MAX_NODES; i++) {
 		if (i == leaving)
@@ -5757,7 +5758,10 @@ cl_compute_coordinator(int32 leaving)
 			continue;
 		if (i == cluster_node_id)
 			return i; /* self is alive by definition */
-		if (cluster_cssd_get_peer_state(i) != CLUSTER_CSSD_PEER_DEAD)
+		state = cluster_cssd_get_peer_state(i);
+		if (state == CLUSTER_CSSD_PEER_UNKNOWN)
+			return -1;
+		if (state != CLUSTER_CSSD_PEER_DEAD)
 			return i;
 	}
 	return -1;

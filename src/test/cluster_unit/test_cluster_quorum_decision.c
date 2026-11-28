@@ -449,6 +449,8 @@ capture_bootstrap_quorum(bool in_quorum)
 
 #include "test_cluster_qvotec_initial_trace.inc"
 
+#include "test_cluster_qvotec_slot_progress.inc"
+
 static void
 publish_bootstrap_fixture(ClusterVotingSlot *qvotec_slot_matrix,
 						  const ClusterVotingDiskIoState *io_states, uint64 now_us,
@@ -462,9 +464,26 @@ publish_bootstrap_fixture(ClusterVotingSlot *qvotec_slot_matrix,
 	uint32 node;
 	int i;
 
+	const uint64 publish_mono_us = UINT64_C(1000000);
+	ClusterVotingSlot projected[N_DISKS * CLUSTER_MAX_NODES];
+
 	memset(&bootstrap_capture, 0, sizeof(bootstrap_capture));
-	(void)decide_quorum_view(qvotec_slot_matrix, io_states, N_DISKS, CLUSTER_MAX_NODES, 0, 1000,
-							 now_us, heartbeat_timeout_us, &decision);
+	memset(qvotec_slot_progress, 0, sizeof(qvotec_slot_progress));
+	memcpy(projected, qvotec_slot_matrix, sizeof(projected));
+	for (int disk = 0; disk < N_DISKS; disk++) {
+		for (uint32 index = 0; index < CLUSTER_MAX_NODES; index++) {
+			ClusterVotingSlot *slot = &projected[disk * CLUSTER_MAX_NODES + index];
+			QvotecSlotProgress *progress = &qvotec_slot_progress[disk][index];
+			if (slot->generation != 0 && io_states[disk] == CLUSTER_VOTING_DISK_IO_OK) {
+				qvotec_observe_slot(progress, slot, publish_mono_us, now_us, heartbeat_timeout_us);
+				slot->heartbeat_ts_us = qvotec_slot_is_fresh(progress, slot, publish_mono_us,
+															 heartbeat_timeout_us)
+											? progress->last_progress_mono_us : 0;
+			}
+		}
+	}
+	(void)decide_quorum_view(projected, io_states, N_DISKS, CLUSTER_MAX_NODES, 0, 1000,
+							 publish_mono_us, heartbeat_timeout_us, &decision);
 #define cluster_reconfig_bootstrap_publish_begin capture_bootstrap_begin
 #define cluster_reconfig_bootstrap_publish_end capture_bootstrap_end
 #define cluster_reconfig_record_observed_slot capture_bootstrap_slot
@@ -540,7 +559,7 @@ UT_TEST(test_bootstrap_selected_heartbeat_boundary_and_missing_identity)
 	ClusterVotingSlot *selected = &slots[2 * CLUSTER_MAX_NODES + 1];
 	const uint64 timestamps[] = { 0, TEST_NOW_US - TEST_HEARTBEAT_TIMEOUT_US - 1,
 								  TEST_NOW_US - TEST_HEARTBEAT_TIMEOUT_US, TEST_NOW_US + 1, 0 };
-	const bool expected[] = { false, false, true, true, true };
+	const bool expected[] = { false, false, false, true, true };
 	int scenario;
 
 	make_slot(&slots[1], 0, 1, 2000, 1, 0, CLUSTER_VOTING_SLOT_FLAG_ALIVE);

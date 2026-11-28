@@ -68,7 +68,7 @@ typedef struct ClusterMarkerAsync {
 	ClusterMarkerAsyncState state;
 	uint64 inflight_seq;
 	uint64 deadline_us;
-	TimestampTz submitted_at;
+	uint64 submitted_at;
 	ClusterMarkerAsyncKind kind;
 	int32 target_node;
 
@@ -136,7 +136,7 @@ cluster_marker_async_mailbox_busy(pg_atomic_uint64 *request_seq, pg_atomic_uint6
 static inline bool
 cluster_marker_async_submit(ClusterMarkerAsync *a, pg_atomic_uint64 *request_seq,
 							pg_atomic_uint64 *completion_seq, struct Latch *qvotec_latch,
-							TimestampTz now, uint64 timeout_us, ClusterMarkerAsyncKind kind,
+							uint64 now, uint64 timeout_us, ClusterMarkerAsyncKind kind,
 							int32 target_node)
 {
 	uint64 seq;
@@ -145,6 +145,8 @@ cluster_marker_async_submit(ClusterMarkerAsync *a, pg_atomic_uint64 *request_seq
 	Assert(request_seq != NULL);
 	Assert(completion_seq != NULL);
 
+	if (now == 0 || timeout_us > UINT64_MAX - now)
+		return false;
 	if (a->state == CLUSTER_MARKER_ASYNC_SUBMITTED)
 		return true;
 	if (cluster_marker_async_mailbox_busy(request_seq, completion_seq))
@@ -157,7 +159,7 @@ cluster_marker_async_submit(ClusterMarkerAsync *a, pg_atomic_uint64 *request_seq
 
 	a->state = CLUSTER_MARKER_ASYNC_SUBMITTED;
 	a->inflight_seq = seq;
-	a->deadline_us = (uint64)now + timeout_us;
+	a->deadline_us = now + timeout_us;
 	a->submitted_at = now;
 	a->kind = kind;
 	a->target_node = target_node;
@@ -166,7 +168,7 @@ cluster_marker_async_submit(ClusterMarkerAsync *a, pg_atomic_uint64 *request_seq
 
 static inline ClusterMarkerPollResult
 cluster_marker_async_poll(ClusterMarkerAsync *a, pg_atomic_uint64 *completion_seq,
-						  pg_atomic_uint32 *result_slot, TimestampTz now, uint32 *out_result,
+						  pg_atomic_uint32 *result_slot, uint64 now, uint32 *out_result,
 						  uint64 *out_elapsed_us)
 {
 	uint64 elapsed;
@@ -182,21 +184,26 @@ cluster_marker_async_poll(ClusterMarkerAsync *a, pg_atomic_uint64 *completion_se
 	if (a->state != CLUSTER_MARKER_ASYNC_SUBMITTED)
 		return CLUSTER_MARKER_POLL_IDLE;
 
+	if (now < a->submitted_at) {
+		a->state = CLUSTER_MARKER_ASYNC_IDLE;
+		return CLUSTER_MARKER_POLL_TIMEOUT;
+	}
+
 	if (pg_atomic_read_u64(completion_seq) == a->inflight_seq) {
 		pg_read_barrier();
 		if (out_result != NULL)
 			*out_result = pg_atomic_read_u32(result_slot);
 		elapsed
-			= ((uint64)now > (uint64)a->submitted_at) ? ((uint64)now - (uint64)a->submitted_at) : 0;
+			= (now > a->submitted_at) ? (now - a->submitted_at) : 0;
 		if (out_elapsed_us != NULL)
 			*out_elapsed_us = elapsed;
 		a->state = CLUSTER_MARKER_ASYNC_IDLE;
 		return CLUSTER_MARKER_POLL_ACKED;
 	}
 
-	if ((uint64)now >= a->deadline_us) {
+	if (now >= a->deadline_us) {
 		elapsed
-			= ((uint64)now > (uint64)a->submitted_at) ? ((uint64)now - (uint64)a->submitted_at) : 0;
+			= (now > a->submitted_at) ? (now - a->submitted_at) : 0;
 		if (out_elapsed_us != NULL)
 			*out_elapsed_us = elapsed;
 		a->state = CLUSTER_MARKER_ASYNC_IDLE;

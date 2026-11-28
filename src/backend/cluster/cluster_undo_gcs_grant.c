@@ -119,7 +119,7 @@ cluster_undo_block_acquire_shared(const ClusterResId *undo_resid, uint32 expecte
 	 * than a hash static master; undo folds into the reconfig episode by reading
 	 * its state, never by joining the hash-shard master map (D1-5).
 	 */
-	if (!cluster_undo_serve_allowed(cluster_cssd_get_peer_state(owner) != CLUSTER_CSSD_PEER_DEAD,
+	if (!cluster_undo_serve_allowed(cluster_cssd_peer_may_serve(cluster_cssd_get_peer_state(owner)),
 									cluster_grd_recovery_in_progress())) {
 		res->status = (uint8)GCS_BLOCK_REPLY_DENIED_RESOURCE_RECOVERING;
 		cluster_undo_gcs_count_remaster_deny(); /* D2-6 */

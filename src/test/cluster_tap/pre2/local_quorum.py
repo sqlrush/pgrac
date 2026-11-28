@@ -45,6 +45,7 @@ class LocalQuorum:
         self.tag = 'bq' + hashlib.sha256(str(self.root).encode()).hexdigest()[:8]
         self.name = 'p3b_' + self.tag
         self.nodes, self.processes, self.loops = [], [], []
+        self.host_links = []
         self.bridge_created = False
         self.owned_root = False
         self.lock = None
@@ -110,6 +111,7 @@ class LocalQuorum:
             self.nodes.append(entry)
             link, peer = f'{self.tag}{index}', f'{self.tag}p{index}'
             self.run(['ip', 'link', 'add', link, 'type', 'veth', 'peer', 'name', peer])
+            self.host_links.append(link)
             self.run(['ip', 'link', 'set', peer, 'netns', str(pid)])
             self.run(['ip', 'link', 'set', link, 'master', self.tag])
             self.run(['ip', 'link', 'set', link, 'up'])
@@ -195,7 +197,7 @@ class LocalQuorum:
 
     def save(self):
         (self.root/'handles.json').write_text(json.dumps(dict(
-            bridge=self.tag, name=self.name, nodes=self.nodes, loops=self.loops,
+            bridge=self.tag, pending_host_links=self.host_links, name=self.name, nodes=self.nodes, loops=self.loops,
             vendor=str(self.vendor), count=self.count, uid=self.uid, gid=self.gid,
             processes=[p.pid for p in self.processes]), indent=2)+'\n')
 
@@ -222,9 +224,20 @@ class LocalQuorum:
                 self.run(['losetup', '-d', loop])
             except Exception as error:
                 errors.append(f'{loop}: {error}')
+        # A failed namespace move leaves both ends on the host, unattached to
+        # the bridge. Deleting the recorded host end also removes its peer.
+        for link in reversed(self.host_links.copy()):
+            try:
+                current = json.loads(self.run(['ip', '-j', 'link', 'show', 'type', 'veth']).stdout)
+                if any(item['ifname'] == link for item in current):
+                    self.run(['ip', 'link', 'del', link])
+                self.host_links.remove(link)
+            except Exception as error:
+                errors.append(f'{link}: {error}')
         if self.bridge_created:
             try:
                 self.run(['ip', 'link', 'del', self.tag])
+                self.bridge_created = False
             except Exception as error:
                 errors.append(f'{self.tag}: {error}')
         self.save()

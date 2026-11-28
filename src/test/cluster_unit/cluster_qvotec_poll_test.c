@@ -45,3 +45,11 @@ cluster_qvotec_test_publish_quorum_state(uint32 state)
 {
 	qvotec_publish_quorum_state(state);
 }
+
+
+extern bool cluster_qvotec_test_admission_publication_open(void);
+bool
+cluster_qvotec_test_admission_publication_open(void)
+{
+	return (pg_atomic_read_u64(&QvotecShmem->admission_sequence) & 1) != 0;
+}

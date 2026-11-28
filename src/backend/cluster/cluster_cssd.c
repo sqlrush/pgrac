@@ -149,6 +149,8 @@ cluster_cssd_peer_state_to_string(ClusterCssdPeerState s)
 		return "suspected";
 	case CLUSTER_CSSD_PEER_DEAD:
 		return "dead";
+	case CLUSTER_CSSD_PEER_UNKNOWN:
+		return "unknown";
 	}
 	return "(unknown)";
 }
@@ -184,9 +186,12 @@ cluster_cssd_shmem_init(void)
 		pg_atomic_init_u64(&CssdShmem->total_heartbeat_recv_count, 0);
 		/* spec-2.29 D19: dead_generation monotonic counter init = 0. */
 		pg_atomic_init_u64(&CssdShmem->dead_generation, 0);
+		pg_atomic_init_u64(&CssdShmem->clock_loss_generation, 0);
 
 		for (peer = 0; peer < CLUSTER_MAX_NODES; peer++) {
 			pg_atomic_init_u32(&CssdShmem->peers[peer].state, CLUSTER_CSSD_PEER_ALIVE);
+			pg_atomic_init_u64(&CssdShmem->peers[peer].recv_clock_generation, 0);
+			pg_atomic_init_u64(&CssdShmem->peers[peer].state_clock_generation, 0);
 			pg_atomic_init_u64(&CssdShmem->peers[peer].last_heartbeat_recv_at_us, 0);
 			pg_atomic_init_u64(&CssdShmem->peers[peer].last_heartbeat_recv_wall_us, 0);
 			pg_atomic_init_u64(&CssdShmem->peers[peer].last_heartbeat_send_at_us, 0);
@@ -354,6 +359,16 @@ cluster_cssd_get_total_heartbeat_recv_count(void)
 	return pg_atomic_read_u64(&CssdShmem->total_heartbeat_recv_count);
 }
 
+static uint64
+cssd_clock_now_us(void)
+{
+	uint64 now_us = cluster_storage_quorum_now_us();
+
+	if (now_us == 0)
+		pg_atomic_add_fetch_u64(&CssdShmem->clock_loss_generation, 1);
+	return now_us;
+}
+
 int
 cluster_cssd_get_alive_peer_count(void)
 {
@@ -376,7 +391,7 @@ cluster_cssd_get_alive_peer_count(void)
 		 */
 		if (cluster_conf_lookup_node(peer) == NULL)
 			continue;
-		if (pg_atomic_read_u32(&CssdShmem->peers[peer].state) == CLUSTER_CSSD_PEER_ALIVE)
+		if (cluster_cssd_get_peer_state(peer) == CLUSTER_CSSD_PEER_ALIVE)
 			alive++;
 	}
 	return alive;
@@ -385,11 +400,20 @@ cluster_cssd_get_alive_peer_count(void)
 ClusterCssdPeerState
 cluster_cssd_get_peer_state(int32 peer_id)
 {
-	if (CssdShmem == NULL)
-		return CLUSTER_CSSD_PEER_ALIVE;
-	if (peer_id < 0 || peer_id >= CLUSTER_MAX_NODES)
-		return CLUSTER_CSSD_PEER_ALIVE;
-	return (ClusterCssdPeerState)pg_atomic_read_u32(&CssdShmem->peers[peer_id].state);
+	ClusterCssdPeerState state;
+	uint64 generation;
+
+	if (CssdShmem == NULL || peer_id < 0 || peer_id >= CLUSTER_MAX_NODES)
+		return CLUSTER_CSSD_PEER_UNKNOWN;
+	if (cssd_clock_now_us() == 0)
+		return CLUSTER_CSSD_PEER_UNKNOWN;
+	generation = pg_atomic_read_u64(&CssdShmem->peers[peer_id].state_clock_generation);
+	pg_read_barrier(); /* Acquire the scan-published peer state. */
+	state = (ClusterCssdPeerState)pg_atomic_read_u32(&CssdShmem->peers[peer_id].state);
+	pg_read_barrier();
+	if (generation != pg_atomic_read_u64(&CssdShmem->clock_loss_generation))
+		return CLUSTER_CSSD_PEER_UNKNOWN;
+	return state;
 }
 
 /*
@@ -440,7 +464,7 @@ cluster_cssd_get_declared_alive_count(void)
 			continue;
 		if (cluster_conf_lookup_node(peer) == NULL)
 			continue;
-		if (pg_atomic_read_u32(&CssdShmem->peers[peer].state) == CLUSTER_CSSD_PEER_ALIVE)
+		if (cluster_cssd_get_peer_state(peer) == CLUSTER_CSSD_PEER_ALIVE)
 			alive++;
 	}
 	return alive;
@@ -462,7 +486,7 @@ cluster_cssd_get_declared_alive_bitmap(uint8 out_bitmap[CLUSTER_CSSD_PEER_ALIVE_
 			continue;
 		if (cluster_conf_lookup_node(peer) == NULL)
 			continue;
-		if (pg_atomic_read_u32(&CssdShmem->peers[peer].state) == CLUSTER_CSSD_PEER_ALIVE)
+		if (cluster_cssd_get_peer_state(peer) == CLUSTER_CSSD_PEER_ALIVE)
 			out_bitmap[peer / 8] |= (uint8)(1u << (peer % 8));
 	}
 }
@@ -559,6 +583,7 @@ cluster_cssd_dispatch_heartbeat(const ClusterICEnvelope *env, const void *payloa
 {
 	int32 sender;
 	uint64 received_us;
+	uint64 generation;
 	ClusterCssdHeartbeatPayload hb;
 
 	if (env == NULL || payload == NULL)
@@ -574,10 +599,13 @@ cluster_cssd_dispatch_heartbeat(const ClusterICEnvelope *env, const void *payloa
 
 	memcpy(&hb, payload, sizeof(hb)); /* L34 unaligned safe */
 
-	received_us = cluster_storage_quorum_now_us();
+	generation = pg_atomic_read_u64(&CssdShmem->clock_loss_generation);
+	received_us = cssd_clock_now_us();
 	if (received_us == 0)
 		return;
 	pg_atomic_write_u64(&CssdShmem->peers[sender].last_heartbeat_recv_at_us, received_us);
+	pg_write_barrier(); /* Publish the receive timestamp before its generation. */
+	pg_atomic_write_u64(&CssdShmem->peers[sender].recv_clock_generation, generation);
 	pg_atomic_write_u64(&CssdShmem->peers[sender].last_heartbeat_recv_wall_us,
 						(uint64)GetCurrentTimestamp());
 	pg_atomic_add_fetch_u64(&CssdShmem->peers[sender].heartbeat_recv_count, 1);
@@ -771,6 +799,7 @@ cssd_deadband_scan_tick(void)
 {
 	uint64 now_us;
 	uint64 grace_until;
+	uint64 generation;
 	int factor;
 	int interval_ms;
 	int suspected_factor;
@@ -781,7 +810,8 @@ cssd_deadband_scan_tick(void)
 	if (CssdShmem == NULL)
 		return;
 
-	now_us = cluster_storage_quorum_now_us();
+	generation = pg_atomic_read_u64(&CssdShmem->clock_loss_generation);
+	now_us = cssd_clock_now_us();
 	/* An unavailable local clock provides no evidence about remote peers. */
 	if (now_us == 0)
 		return;
@@ -801,6 +831,10 @@ cssd_deadband_scan_tick(void)
 		LWLockRelease(&CssdShmem->lwlock);
 		return;
 	}
+	if (generation != CssdShmem->scan_clock_generation) {
+		CssdShmem->scan_clock_generation = generation;
+		CssdShmem->scan_clock_recovered_at_us = now_us;
+	}
 	if (now_us < grace_until)
 		return;
 
@@ -815,13 +849,20 @@ cssd_deadband_scan_tick(void)
 		uint64 elapsed_us;
 		uint64 elapsed_ms;
 		ClusterCssdPeerState old_state, new_state;
+		bool current_heartbeat;
 
 		if (peer == cluster_node_id)
 			continue;
 		if (cluster_conf_lookup_node(peer) == NULL)
 			continue;
 
-		last_recv_us = pg_atomic_read_u64(&CssdShmem->peers[peer].last_heartbeat_recv_at_us);
+		current_heartbeat = pg_atomic_read_u64(&CssdShmem->peers[peer].recv_clock_generation)
+								 == generation;
+		pg_read_barrier();
+
+		last_recv_us = current_heartbeat
+			? pg_atomic_read_u64(&CssdShmem->peers[peer].last_heartbeat_recv_at_us)
+			: CssdShmem->scan_clock_recovered_at_us;
 
 		/* spec-2.5 hardening v1.0.1 F1 (L78 default-state-vs-deadband-
 		 * baseline):  never-received-heartbeat peer must NOT stay ALIVE
@@ -845,7 +886,13 @@ cssd_deadband_scan_tick(void)
 		old_state = (ClusterCssdPeerState)pg_atomic_read_u32(&CssdShmem->peers[peer].state);
 		if (elapsed_ms >= (uint64)dead_threshold_ms)
 			new_state = CLUSTER_CSSD_PEER_DEAD;
-		else if (elapsed_ms >= (uint64)suspected_threshold_ms)
+		else if (!current_heartbeat) {
+			/* Keep old DEAD evidence; a peer from the previous clock
+			 * generation stays UNKNOWN to readers until it sends again. */
+			if (old_state != CLUSTER_CSSD_PEER_DEAD)
+				continue;
+			new_state = CLUSTER_CSSD_PEER_DEAD;
+		} else if (elapsed_ms >= (uint64)suspected_threshold_ms)
 			new_state = CLUSTER_CSSD_PEER_SUSPECTED;
 		else
 			new_state = CLUSTER_CSSD_PEER_ALIVE;
@@ -872,6 +919,8 @@ cssd_deadband_scan_tick(void)
 			pg_atomic_add_fetch_u64(&CssdShmem->dead_generation, 1);
 
 			switch (new_state) {
+			case CLUSTER_CSSD_PEER_UNKNOWN:
+				pg_unreachable(); /* Returned by readers only. */
 			case CLUSTER_CSSD_PEER_SUSPECTED:
 				pg_atomic_write_u64(&CssdShmem->peers[peer].suspected_since_us,
 									(uint64)GetCurrentTimestamp());
@@ -901,6 +950,8 @@ cssd_deadband_scan_tick(void)
 				break;
 			}
 		}
+		pg_write_barrier(); /* Publish the state before its evidence generation. */
+		pg_atomic_write_u64(&CssdShmem->peers[peer].state_clock_generation, generation);
 	}
 }
 
@@ -957,7 +1008,7 @@ CssdMain(void)
 	 * SUSPECTED/DEAD transitions, avoiding spawn-immediate-reconfig
 	 * storm before peer connections finish establishing. */
 	{
-		uint64 ready_us = cluster_storage_quorum_now_us();
+		uint64 ready_us = cssd_clock_now_us();
 		uint64 grace = (uint64)cluster_cssd_dead_deadband_factor
 					   * (uint64)cluster_cssd_heartbeat_interval_ms * 1000ULL;
 
@@ -1001,7 +1052,7 @@ CssdMain(void)
 			/* spec-2.5 §3.2 + v1.0.2 F2: heartbeat broadcast — only fire
 			 * when next_heartbeat_at reached.  next_heartbeat_at == 0
 			 * forces first-tick fire immediately after READY publish. */
-			now_us = cluster_storage_quorum_now_us();
+			now_us = cssd_clock_now_us();
 			if (now_us != 0 && now_us >= next_heartbeat_at) {
 				cssd_heartbeat_broadcast_tick();
 

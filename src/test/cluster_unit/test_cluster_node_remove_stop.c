@@ -7,6 +7,7 @@
 #include "cluster/cluster_node_remove.h"
 #include "cluster/cluster_lmon.h"
 #include "cluster/cluster_reconfig.h"
+#include "cluster/cluster_storage_quorum.h"
 #include "storage/shmem.h"
 #include "storage/lwlock.h"
 #include "utils/timestamp.h"
@@ -18,6 +19,7 @@ bool IsUnderPostmaster = true;
 BackendType MyBackendType = B_LMON;
 int cluster_quorum_poll_interval_ms = 2000;
 static ClusterNodeRemoveState region;
+static const uint64 marker_clock_us = 7000000;
 static unsigned lock_depth, wake_calls;
 static bool foreign_lock;
 void
@@ -90,6 +92,11 @@ TimestampTz
 GetCurrentTimestamp(void)
 {
 	return 1000000;
+}
+uint64
+cluster_storage_quorum_now_us(void)
+{
+	return marker_clock_us;
 }
 void
 cluster_reconfig_note_marker_timeout(ClusterMarkerAsyncKind kind, int32 node, uint64 elapsed)
@@ -172,6 +179,7 @@ UT_TEST(real_marker_stays_owned_after_disk_ack_until_original_consumer)
 	ClusterRemovalMarker disk_input;
 	setup();
 	UT_ASSERT(!nr_write_marker(CLUSTER_REMOVAL_MARKER_REMOVING, 2, 7, 31, 100));
+	UT_ASSERT_EQ(nr_marker_async.submitted_at, marker_clock_us);
 	UT_ASSERT_EQ(poll(&reason), CLUSTER_NORMAL_STOP_PENDING);
 	UT_ASSERT(cluster_node_remove_qvotec_poll_pending(&disk_input));
 	UT_ASSERT_EQ(disk_input.removal_event_id, 100);

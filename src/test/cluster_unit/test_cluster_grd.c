@@ -43,6 +43,7 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "cluster/cluster_cssd.h"
 
 #include <signal.h>
 #include <stdlib.h>
@@ -308,17 +309,16 @@ cluster_cssd_get_dead_generation(void)
 	return ut_cssd_dead_generation;
 }
 
-typedef enum { CSSD_PEER_ALIVE = 0, CSSD_PEER_SUSPECTED = 1, CSSD_PEER_DEAD = 2 } _stub_peer_state;
 static bool ut_real_gcs_routing;
 static uint32 ut_routing_dead_mask;
-int /* ClusterCssdPeerState */
+ClusterCssdPeerState
 cluster_cssd_get_peer_state(int32 peer_id)
 {
 	return peer_id == ut_cssd_dead_node
 				   || (ut_real_gcs_routing && peer_id >= 0 && peer_id < 32
 					   && (ut_routing_dead_mask & (1u << peer_id)))
-			   ? CSSD_PEER_DEAD
-			   : CSSD_PEER_ALIVE;
+			   ? CLUSTER_CSSD_PEER_DEAD
+			   : CLUSTER_CSSD_PEER_ALIVE;
 }
 
 static uint8 ut_removed_bitmap[CLUSTER_RECONFIG_DEAD_BITMAP_BYTES];
@@ -328,10 +328,10 @@ cluster_reconfig_snapshot_removed_bitmap(uint8 *out)
 	memcpy(out, ut_removed_bitmap, sizeof(ut_removed_bitmap));
 }
 
-int /* ClusterCssdStatus */
+ClusterCssdStatus
 cluster_cssd_get_status(void)
 {
-	return 1; /* CLUSTER_CSSD_READY */
+	return CLUSTER_CSSD_READY;
 }
 
 /* Link-only stubs for cluster_grd.o's spec-5.16 join-fence predicates:
@@ -437,12 +437,10 @@ static int ut_mock_routed_master = 0;
  * case; unrelated older tests retain their explicit routing boundary. */
 #define cluster_gcs_lookup_master_static ut_actual_gcs_lookup_master_static
 #define cluster_gcs_lookup_master ut_actual_gcs_lookup_master
-#define CLUSTER_CSSD_PEER_DEAD CSSD_PEER_DEAD
 #ifdef USE_CLUSTER_UNIT
 static int cluster_gcs_test_force_remote_master_node = -1;
 #endif
 #include "test_cluster_grd_routing.inc"
-#undef CLUSTER_CSSD_PEER_DEAD
 #undef cluster_gcs_lookup_master
 #undef cluster_gcs_lookup_master_static
 int

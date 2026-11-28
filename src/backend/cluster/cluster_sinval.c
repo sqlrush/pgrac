@@ -2064,13 +2064,16 @@ cluster_sinval_compute_alive_peer_mask(void)
 {
 	uint32 mask = 0;
 	int32 n;
+	ClusterCssdPeerState state;
 
 	for (n = 0; n < CLUSTER_MAX_NODES; n++) {
 		if (n == cluster_node_id)
 			continue;
 		if (cluster_conf_lookup_node(n) == NULL)
 			continue;
-		if (cluster_cssd_get_peer_state(n) != CLUSTER_CSSD_PEER_ALIVE)
+		/* A peer with unknown liveness must still acknowledge invalidation. */
+		state = cluster_cssd_get_peer_state(n);
+		if (state != CLUSTER_CSSD_PEER_ALIVE && state != CLUSTER_CSSD_PEER_UNKNOWN)
 			continue;
 		mask |= (1u << n);
 	}

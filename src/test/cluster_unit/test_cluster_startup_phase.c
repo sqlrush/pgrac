@@ -271,11 +271,12 @@ GetCurrentTimestamp(void)
 	return phase4_test_now;
 }
 void
-TimestampDifference(TimestampTz start_time pg_attribute_unused(),
-					TimestampTz stop_time pg_attribute_unused(), long *secs, int *microsecs)
+TimestampDifference(TimestampTz start_time, TimestampTz stop_time, long *secs, int *microsecs)
 {
-	*secs = 0;
-	*microsecs = 0;
+	int64 delta = Max(stop_time - start_time, 0);
+
+	*secs = delta / USECS_PER_SEC;
+	*microsecs = delta % USECS_PER_SEC;
 }
 
 bool
@@ -694,9 +695,11 @@ cluster_qvotec_start(void)
 	phase_test_qvotec_status = CLUSTER_QVOTEC_STARTING;
 	return 13;
 }
+static int phase_test_qvotec_wait_ms;
 bool
-cluster_qvotec_wait_for_ready(int timeout_ms pg_attribute_unused())
+cluster_qvotec_wait_for_ready(int timeout_ms)
 {
+	phase_test_qvotec_wait_ms = timeout_ms;
 	record_phase4_event('q');
 	if (!phase_test_qvotec_ready_ok)
 		return false;
@@ -1734,6 +1737,9 @@ UT_TEST(test_phase3_join_readonly_defers_authority_until_post_startup_admission)
 	 * JOIN_READONLY contract, but it must not create recovery or serving
 	 * authority before its exact post-recovery admission. */
 	cluster_run_startup_sequence();
+	/* A prior-instance observation can consume an entire 60s voting lease. */
+	UT_ASSERT(phase_test_qvotec_wait_ms > 60000);
+	UT_ASSERT(phase_test_qvotec_wait_ms <= cluster_phase3_timeout * 1000);
 	UT_ASSERT_STR_EQ(phase4_events, "CcQqV");
 	UT_ASSERT_EQ(phase_test_recovery_control_formation_calls, 0);
 	UT_ASSERT_EQ(phase_test_lms_start_calls, 0);

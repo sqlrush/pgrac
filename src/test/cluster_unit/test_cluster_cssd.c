@@ -694,14 +694,39 @@ advance_deadband_tick(void)
 		env.source_node_id = 1;
 		env.payload_length = sizeof(hb);
 		cluster_cssd_dispatch_heartbeat(&env, &hb);
+		env.source_node_id = 3;
+		cluster_cssd_dispatch_heartbeat(&env, &hb);
 		break;
 	case 5:
 		UT_ASSERT_EQ(cluster_cssd_get_peer_state(2), CLUSTER_CSSD_PEER_DEAD);
 		UT_ASSERT_EQ(cluster_cssd_get_peer_state(1), CLUSTER_CSSD_PEER_ALIVE);
 		mono_now = 0;
 		break;
-	default:
+	case 6:
+		UT_ASSERT_EQ(cluster_cssd_get_peer_state(1), CLUSTER_CSSD_PEER_UNKNOWN);
+		UT_ASSERT_EQ(cluster_cssd_get_peer_state(2), CLUSTER_CSSD_PEER_UNKNOWN);
+		UT_ASSERT_EQ(cluster_cssd_get_alive_peer_count(), 0);
+		mono_now = 200000000;
+		break;
+	case 7:
+		UT_ASSERT_EQ(cluster_cssd_get_peer_state(1), CLUSTER_CSSD_PEER_UNKNOWN);
+		UT_ASSERT_EQ(cluster_cssd_get_peer_state(2), CLUSTER_CSSD_PEER_DEAD);
+		env.source_node_id = 1;
+		env.payload_length = sizeof(hb);
+		cluster_cssd_dispatch_heartbeat(&env, &hb);
+		break;
+	case 8:
 		UT_ASSERT_EQ(cluster_cssd_get_peer_state(1), CLUSTER_CSSD_PEER_ALIVE);
+		UT_ASSERT_EQ(cluster_cssd_get_peer_state(2), CLUSTER_CSSD_PEER_DEAD);
+		mono_now += 2999999;
+		break;
+	case 9:
+		UT_ASSERT_EQ(cluster_cssd_get_peer_state(2), CLUSTER_CSSD_PEER_DEAD);
+		UT_ASSERT_EQ(cluster_cssd_get_peer_state(3), CLUSTER_CSSD_PEER_UNKNOWN);
+		mono_now++;
+		break;
+	default:
+		UT_ASSERT_EQ(cluster_cssd_get_peer_state(3), CLUSTER_CSSD_PEER_DEAD);
 		UT_ASSERT_EQ(cluster_cssd_get_peer_state(2), CLUSTER_CSSD_PEER_DEAD);
 		ShutdownRequestPending = true;
 		break;
@@ -715,6 +740,7 @@ UT_TEST(test_deadband_uses_monotonic_time)
 	memset(ut_declared_set, 0, sizeof(ut_declared_set));
 	ut_declared_set[1] = true;
 	ut_declared_set[2] = true;
+	ut_declared_set[3] = true;
 	IsUnderPostmaster = true;
 	advance_tick = advance_deadband_tick;
 	if (setjmp(cssd_exit) == 0)

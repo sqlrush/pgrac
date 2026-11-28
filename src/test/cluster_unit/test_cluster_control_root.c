@@ -501,10 +501,9 @@ static bool test_death_proven;
 static uint64 test_death_prior, test_death_observer, test_death_min_us;
 static int test_death_calls;
 bool
-cluster_qvotec_prior_death_observe(uint32 node, uint64 prior, uint64 observer, uint64 now_us,
+cluster_qvotec_prior_death_observe(uint32 node, uint64 prior, uint64 observer,
 								   uint64 min_dead_us, ClusterQvotecPriorExitObservation *out)
 {
-	(void)now_us;
 	memset(out, 0, sizeof(*out));
 	test_death_calls++;
 	test_death_prior = prior;

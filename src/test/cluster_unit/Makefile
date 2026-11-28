@@ -5287,6 +5287,13 @@ test_cluster_qvotec_initial_trace.inc: $(top_srcdir)/src/backend/cluster/cluster
 	     END { if (found != 1 || capture) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
+test_cluster_qvotec_slot_progress.inc: $(top_srcdir)/src/backend/cluster/cluster_qvotec.c Makefile
+	awk '/^#define QVOTEC_SLOT_HISTORY_SIZE / { emit=1; types++ } \
+	     /^qvotec_observe_slot\(/ { observe=1; observers++ } \
+	     emit { print } observe && /^}$$/ { emit=0; observe=0 } \
+	     END { if (types != 1 || observers != 1 || emit) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
 test_cluster_qvotec_bootstrap_publish.inc: $(top_srcdir)/src/backend/cluster/cluster_qvotec.c Makefile
 	awk '/cluster_reconfig_bootstrap_publish_begin\(\);/ { emit=1; begin++ } \
 	     emit { print } /cluster_reconfig_bootstrap_publish_end\(\);/ { emit=0; end++ } \
@@ -5295,6 +5302,7 @@ test_cluster_qvotec_bootstrap_publish.inc: $(top_srcdir)/src/backend/cluster/clu
 
 test_cluster_quorum_decision: test_cluster_quorum_decision.c unit_test.h \
 		test_cluster_qvotec_bootstrap_publish.inc test_cluster_qvotec_initial_trace.inc \
+		test_cluster_qvotec_slot_progress.inc \
 		$(CLUSTER_VERSION_O) $(CLUSTER_QUORUM_DECISION_O)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< \
 		$(CLUSTER_VERSION_O) $(CLUSTER_QUORUM_DECISION_O) -o $@
@@ -8683,7 +8691,7 @@ test_cluster_thread_tail: test_cluster_thread_tail.c unit_test.h wal_test_fixtur
 # PGRAC: actual native flush entry, completion and caller control flow. Author: SqlRush <sqlrush@gmail.com>
 test_cluster_wal_publish_tail.inc: $(top_srcdir)/src/backend/access/transam/xlog.c Makefile
 	awk '/^XLogWrite\(/ { owner=1 } \
-	     owner && /^\t\t\/\* signal that we need to wakeup walsenders later/ { emit=1; count++; print "static bool native_flush_tail(TimeLineID tli pg_attribute_unused()) { bool completed = true; if (true) {"; next } \
+	     owner && /^\t\t\/\* signal that we need to wakeup walsenders later/ { emit=1; count++; print "static bool native_flush_tail(TimeLineID tli pg_attribute_unused(), uint64 *wait_started) { bool completed = true; if (true) {"; next } \
 	     emit { print } /^}/ { owner=0; emit=0 } END { if (count != 1) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
@@ -8691,7 +8699,8 @@ test_cluster_wal_publish_tail.inc: $(top_srcdir)/src/backend/access/transam/xlog
 # and scheduler boundaries are supplied by the real-file C fixture.
 test_cluster_wal_publish_callers.inc: $(top_srcdir)/src/backend/access/transam/xlog.c Makefile
 	awk '/^AdvanceXLInsertBuffer\(/ { print "static void"; emit=1; count++ } \
-	     /^ClusterWALWaitForWriter\(/ { print "static void"; emit=1 } \
+	     /^ClusterWALWriterNeedsWait\(/ { print "static bool"; emit=1 } \
+	     /^ClusterWALCheckWaitBudget\(/ || /^ClusterWALNoteWriterWait\(/ || /^ClusterWALWaitForWriter\(/ { print "static void"; emit=1 } \
 	     /^XLogFlush\(/ { print "void"; emit=1; count++ } \
 	     /^XLogBackgroundFlush\(/ { print "bool"; emit=1; count++ } \
 	     emit { print } /^}/ { emit=0 } END { if (count != 3) exit 1 }' $< > $@.tmp
@@ -8699,7 +8708,7 @@ test_cluster_wal_publish_callers.inc: $(top_srcdir)/src/backend/access/transam/x
 
 test_cluster_wal_publish_entry.inc: $(top_srcdir)/src/backend/access/transam/xlog.c Makefile
 	awk '/^XLogWrite\(/ { owner=1 } \
-	     owner && /^\tLogwrtResult = XLogCtl->LogwrtResult;/ { print "static bool native_write_entry(TimeLineID tli) {"; emit=1; count++ } \
+	     owner && /^\tLogwrtResult = XLogCtl->LogwrtResult;/ { print "static bool native_write_entry(TimeLineID tli, uint64 *wait_started) {"; emit=1; count++ } \
 	     emit { print } emit && /^#endif/ { print "return true; }"; emit=0; owner=0 } \
 	     END { if (count != 1) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@

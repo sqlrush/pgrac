@@ -423,9 +423,9 @@ cluster_node_remove_submit_marker(const ClusterRemovalMarker *m);
 extern bool cluster_node_remove_submit_marker_async(ClusterMarkerAsync *a,
 													const ClusterRemovalMarker *m,
 													ClusterMarkerAsyncKind kind, int32 target_node,
-													TimestampTz now);
+													uint64 now);
 extern ClusterMarkerPollResult cluster_node_remove_poll_marker_async(ClusterMarkerAsync *a,
-																	 TimestampTz now,
+																	 uint64 now,
 																	 uint32 *out_result,
 																	 uint64 *out_elapsed_us);
 extern bool cluster_node_remove_qvotec_poll_pending(ClusterRemovalMarker *out);
