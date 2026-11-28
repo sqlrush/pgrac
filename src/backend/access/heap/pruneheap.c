@@ -175,8 +175,8 @@ cluster_heap_prune_floor(uint64 epoch, ClusterUndoHorizonFloor *floor)
 		&& !cluster_undo_horizon_epoch_fence_tripped(epoch);
 }
 
-/* Validate every item the native chain walker may inspect, before resolving
- * anything or passing a page to that walker. This is not an Assert-only gate. */
+/* Validate the HOT walker's inputs and every span PageRepairFragmentation
+ * may move, before resolving any tuple on this page. */
 static bool
 cluster_heap_prune_page_valid(Page page, BlockNumber block)
 {
@@ -190,6 +190,7 @@ cluster_heap_prune_page_valid(Page page, BlockNumber block)
 		|| header->pd_lower > header->pd_upper
 		|| header->pd_upper > header->pd_special
 		|| header->pd_special > BLCKSZ - CLUSTER_ITL_ARRAY_SIZE
+		|| header->pd_special != MAXALIGN(header->pd_special)
 		|| (header->pd_lower - SizeOfPageHeaderData) % sizeof(ItemIdData) != 0)
 		return false;
 	maxoff = PageGetMaxOffsetNumber(page);
@@ -198,27 +199,32 @@ cluster_heap_prune_page_valid(Page page, BlockNumber block)
 	for (off = FirstOffsetNumber; off <= maxoff; off++)
 	{
 		ItemId item = PageGetItemId(page, off);
+		unsigned int length = ItemIdGetLength(item);
 
-		if (ItemIdIsNormal(item))
+		if (ItemIdHasStorage(item))
 		{
-			HeapTupleHeader tuple;
 			unsigned int start = ItemIdGetOffset(item);
-			unsigned int length = ItemIdGetLength(item);
 			unsigned int end = start + MAXALIGN(length);
 			unsigned int unit;
 
-			if (start != MAXALIGN(start) || start < header->pd_upper
-				|| length < SizeofHeapTupleHeader
+			if ((!ItemIdIsNormal(item) && !ItemIdIsDead(item))
+				|| start != MAXALIGN(start) || start < header->pd_upper
 				|| end > header->pd_special)
 				return false;
-			/* Compaction must never move two tuples from shared storage.
-			 * Check aligned spans in linear, page-bounded work. */
+			/* DEAD storage is moved as opaque bytes during compaction. */
 			for (unit = start / MAXIMUM_ALIGNOF; unit < end / MAXIMUM_ALIGNOF; unit++)
 			{
 				if (occupied[unit])
 					return false;
 				occupied[unit] = true;
 			}
+		}
+		if (ItemIdIsNormal(item))
+		{
+			HeapTupleHeader tuple;
+
+			if (length < SizeofHeapTupleHeader)
+				return false;
 			tuple = (HeapTupleHeader) PageGetItem(page, item);
 			if (tuple->t_hoff < SizeofHeapTupleHeader || tuple->t_hoff > length)
 				return false;

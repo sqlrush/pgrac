@@ -7362,6 +7362,114 @@ UT_TEST(test_hot_prune_rejects_overlapping_storage_before_origin_resolution)
 	}
 }
 
+UT_TEST(test_hot_prune_rejects_invalid_compaction_storage_before_resolution)
+{
+	const char payload[2 * MAXIMUM_ALIGNOF - 1] = {1};
+
+	for (int leg = 0; leg < 9; leg++) {
+		UtR4HotProductFixture fixture;
+		HeapHotSearchResult hot;
+		RelationData relation;
+		FormData_pg_class form;
+		PGAlignedBlock before;
+		Page page;
+		PageHeader header;
+		ItemId item;
+
+		ut_prune_begin(&fixture, &hot, &relation, &form);
+		page = (Page)fixture.live_page;
+		header = (PageHeader)page;
+		for (int off = 4; off <= 5; off++) {
+			UT_ASSERT_EQ(PageAddItem(page, (Item)payload, sizeof(payload),
+									 InvalidOffsetNumber, false, true), off);
+			ItemIdMarkDead(PageGetItemId(page, off));
+		}
+		item = PageGetItemId(page, 5);
+		switch (leg) {
+		case 0: /* DEAD aliases NORMAL. */
+			item->lp_off = ItemIdGetOffset(PageGetItemId(page, 3));
+			break;
+		case 1: /* Partial overlap with the preceding DEAD item. */
+			item->lp_off = ItemIdGetOffset(PageGetItemId(page, 4)) - MAXIMUM_ALIGNOF;
+			break;
+		case 2:
+			item->lp_off++;
+			item->lp_len = 1;
+			break;
+		case 3:
+			item->lp_off = header->pd_upper - MAXIMUM_ALIGNOF;
+			break;
+		case 4:
+			item->lp_off = header->pd_special - MAXIMUM_ALIGNOF;
+			break;
+		case 5:
+			item->lp_flags = LP_UNUSED;
+			break;
+		case 6:
+			item->lp_flags = LP_REDIRECT;
+			item->lp_off = 3;
+			break;
+		case 7:
+			ItemIdSetNormal(item, header->pd_upper, 0);
+			break;
+		case 8: /* Keep the old code from reading an unaligned ITL. */
+			for (int off = 1; off <= 2; off++)
+				ut_r4_hot_tuple_at(page, off)->t_infomask2 &= ~HEAP_HOT_UPDATED;
+			header->pd_special++;
+			break;
+		}
+		ut_prune_verdict_kind = CLUSTER_UNDO_VERDICT_UNKNOWN_FAIL_CLOSED;
+		ut_prune_refuse_cleanup_call = 2;
+		memcpy(before.data, page, BLCKSZ);
+		heap_page_prune_opt(&relation, UT_HOT_BUFFER);
+		UT_ASSERT_EQ(ut_prune_resolve_calls, 0);
+		UT_ASSERT_EQ(ut_prune_cleanup_calls, 1);
+		UT_ASSERT_EQ(ut_prune_reclaimed, 0);
+		UT_ASSERT_EQ(ut_prune_wal_records, 0);
+		UT_ASSERT_EQ(memcmp(before.data, page, BLCKSZ), 0);
+		ut_prune_end();
+	}
+}
+
+UT_TEST(test_hot_prune_compacts_dead_storage_and_preserves_empty_items)
+{
+	const char payload[] = "dead";
+	UtR4HotProductFixture fixture;
+	HeapHotSearchResult hot;
+	RelationData relation;
+	FormData_pg_class form;
+	Page page;
+	ItemId stored;
+	ItemOffset old_offset;
+
+	ut_prune_begin(&fixture, &hot, &relation, &form);
+	page = (Page)fixture.live_page;
+	UT_ASSERT_EQ(PageAddItem(page, (Item)payload, sizeof(payload),
+							 InvalidOffsetNumber, false, true), 4);
+	stored = PageGetItemId(page, 4);
+	ItemIdMarkDead(stored);
+	old_offset = ItemIdGetOffset(stored);
+	((PageHeader)page)->pd_lower += 2 * sizeof(ItemIdData);
+	ItemIdSetUnused(PageGetItemId(page, 5));
+	ItemIdSetDead(PageGetItemId(page, 6));
+
+	heap_page_prune_opt(&relation, UT_HOT_BUFFER);
+	UT_ASSERT_EQ(ut_prune_resolve_calls, 2);
+	UT_ASSERT_EQ(ut_prune_reclaimed, 2);
+	UT_ASSERT_EQ(ut_prune_wal_records, 1);
+	UT_ASSERT(ItemIdIsRedirected(PageGetItemId(page, 1)));
+	UT_ASSERT_EQ(ItemIdGetRedirect(PageGetItemId(page, 1)), 3);
+	UT_ASSERT(ItemIdIsDead(stored));
+	UT_ASSERT_EQ(ItemIdGetLength(stored), sizeof(payload));
+	UT_ASSERT_EQ(ItemIdGetOffset(stored), old_offset + 128);
+	UT_ASSERT_EQ(memcmp(PageGetItem(page, stored), payload, sizeof(payload)), 0);
+	UT_ASSERT_EQ(PageGetMaxOffsetNumber(page), 6);
+	UT_ASSERT(!ItemIdIsUsed(PageGetItemId(page, 5)));
+	UT_ASSERT(ItemIdIsDead(PageGetItemId(page, 6)));
+	UT_ASSERT(!ItemIdHasStorage(PageGetItemId(page, 6)));
+	ut_prune_end();
+}
+
 UT_TEST(test_hot_prune_preserves_adjacent_unaligned_tuple_lengths)
 {
 	UtR4HotProductFixture fixture;
@@ -7815,8 +7923,10 @@ UT_TEST(pinned_hot_slot_must_keep_selected_tuple_after_remote_image_replacement)
 int
 main(void)
 {
-	UT_PLAN(159);
+	UT_PLAN(161);
 	UT_RUN(test_hot_prune_rejects_overlapping_storage_before_origin_resolution);
+	UT_RUN(test_hot_prune_rejects_invalid_compaction_storage_before_resolution);
+	UT_RUN(test_hot_prune_compacts_dead_storage_and_preserves_empty_items);
 	UT_RUN(test_hot_prune_preserves_adjacent_unaligned_tuple_lengths);
 	UT_RUN(test_prune_trace_off_keeps_real_prune_quiet);
 	UT_RUN(test_prune_trace_on_records_real_redirect_unused_and_actual_tag);
