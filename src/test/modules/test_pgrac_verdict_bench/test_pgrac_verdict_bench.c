@@ -522,8 +522,8 @@ test_pgrac_vb_evict(PG_FUNCTION_ARGS)
  *	xids are visited round-robin.  With latch_stripe the backend-local xid
  *	stripe runtime is latched for the duration of the run so that xids in
  *	this node's congruence class derive as own, as they do on a striped
- *	cluster; it is unlatched before returning and refused when striping is
- *	genuinely active.  Nothing shared is modified.
+ *	cluster. The temporary latch is available only with cluster.xid_striping
+ *	off and is cleared on both normal and error exits.
  *
  * Inputs: mode, xid array, iteration count, latch flag.
  * Returns: JSON text with nanosecond latency statistics, result-code
@@ -575,10 +575,11 @@ test_pgrac_vb_run(PG_FUNCTION_ARGS)
 		memset(histogram, 0, sizeof(histogram));
 
 		if (latch_stripe) {
-			if (cluster_xid_origin_slot(DatumGetTransactionId(xid_datums[0])) >= 0)
+			/* The postmaster setting owns the real latch, even for pre-floor xids. */
+			if (cluster_xid_striping)
 				ereport(ERROR,
 						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-						 errmsg("xid stripe runtime is already active"),
+						 errmsg("cluster.xid_striping is enabled"),
 						 errhint("Run without the latch on a striped cluster.")));
 			cluster_xid_stripe_latch_runtime(
 				true, cluster_node_id,
