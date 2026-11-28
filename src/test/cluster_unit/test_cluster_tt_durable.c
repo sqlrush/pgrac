@@ -601,6 +601,8 @@ static int g_emit_delay_flags = -1;	 /* MyProc->delayChkptFlags at the 0x60 inse
 static int g_write_delay_flags = -1; /* ... and at the header write */
 static XLogRecPtr g_abort_exact_lsn = (XLogRecPtr)0xfedcba;
 static XLogRecPtr g_flushed_lsn = InvalidXLogRecPtr;
+static XLogRecPtr g_flushed_lsn_at_write;
+static bool g_fail_wal_flush;
 static bool g_abort_flush_seen = false;
 static bool g_require_abort_flush_before_write = false;
 static int g_ctrc_event_sequence = 0;
@@ -862,7 +864,11 @@ cluster_undo_emit_tt_slot_abort_v2(const xl_undo_tt_identity_v2 *identity)
 void
 XLogFlush(XLogRecPtr record)
 {
+	if (g_fail_wal_flush)
+		ereport(ERROR, (errcode(ERRCODE_IO_ERROR), errmsg("injected WAL flush failure")));
 	g_flushed_lsn = record;
+	if (record != g_abort_exact_lsn)
+		return;
 	g_abort_flush_seen = true;
 	if (g_replace_layout_on_abort_flush) {
 		UndoSegmentHeaderDataV2 *h = (UndoSegmentHeaderDataV2 *)g_canned_block;
@@ -1028,6 +1034,7 @@ cluster_undo_smgr_write_header_bytes(ClusterUndoPathIntent intent pg_attribute_u
 									 uint32 len)
 {
 	g_write_hdr_calls++;
+	g_flushed_lsn_at_write = g_flushed_lsn;
 	g_write_delay_flags = MyProc->delayChkptFlags;
 	g_ctrc_write_order = ++g_ctrc_event_sequence;
 	if (g_require_abort_flush_before_write && !g_abort_flush_seen)
@@ -1227,6 +1234,8 @@ reset_current_write_mock(void)
 	g_replace_layout_on_abort_flush = false;
 	memset(&g_last_abort_v2, 0, sizeof(g_last_abort_v2));
 	g_flushed_lsn = InvalidXLogRecPtr;
+	g_flushed_lsn_at_write = InvalidXLogRecPtr;
+	g_fail_wal_flush = false;
 	g_abort_flush_seen = false;
 	g_require_abort_flush_before_write = false;
 	g_ctrc_event_sequence = 0;
@@ -1845,6 +1854,7 @@ UT_TEST(test_active_publish_wal_precedes_identical_disk_and_resident_successor)
 	UT_ASSERT_EQ(g_last_bind.wrap, 0);
 	UT_ASSERT_EQ(g_last_bind.xid, 100);
 	UT_ASSERT_EQ(g_write_hdr_calls, 1);
+	UT_ASSERT_EQ(g_flushed_lsn_at_write, lsn);
 	UT_ASSERT_EQ(successor.status, TT_SLOT_ACTIVE);
 	UT_ASSERT_EQ(successor.xid, 100);
 	UT_ASSERT_EQ(successor.wrap, 0);
@@ -3854,6 +3864,21 @@ active_v2_try(uint32 *generation, TTSlot *successor)
 	return ok;
 }
 
+static void
+seed_active_v2_committed_predecessor(void)
+{
+	UndoSegmentHeaderDataV2 *prior = (UndoSegmentHeaderDataV2 *)g_canned_block;
+
+	active_v2_reset();
+	g_allocator_owner.wrap = 1;
+	prior->tt_slots[7].xid = 99;
+	prior->tt_slots[7].status = TT_SLOT_COMMITTED;
+	prior->tt_slots[7].commit_scn = (SCN)77;
+	prior->tt_slots[7].original_full_xid = UINT64_C(0x600000063);
+	prior->pd_checksum = pg_checksum_page(g_canned_block, 0);
+	memcpy(g_current_resident, g_canned_block, BLCKSZ);
+}
+
 UT_TEST(test_active_v2_original_identity_wal_disk_resident_and_retry)
 {
 	uint32 generation;
@@ -3876,10 +3901,12 @@ UT_TEST(test_active_v2_original_identity_wal_disk_resident_and_retry)
 	UT_ASSERT_EQ(h->pd_checksum, pg_checksum_page(g_canned_block, 0));
 	UT_ASSERT_EQ(g_write_hdr_calls, 1);
 	UT_ASSERT_EQ(g_reserved_identity_reads, 2);
+	UT_ASSERT_EQ(g_flushed_lsn_at_write, g_bind_emit_lsn);
 	UT_ASSERT(g_ctrc_reserve_order < g_ctrc_bind_order);
 	UT_ASSERT(g_ctrc_bind_order < g_ctrc_write_order);
 	UT_ASSERT(g_ctrc_write_order < g_ctrc_open_order);
 	g_ctrc_reserve_result = CLUSTER_CTRC_ORIGIN_RESERVED_EXISTING_OPEN;
+	g_fail_wal_flush = true; /* Exact retry has no physical successor to write. */
 	UT_ASSERT(active_v2_try(&generation, &prefix));
 	UT_ASSERT_EQ(g_write_hdr_calls, 1);
 	UT_ASSERT_EQ(g_bind_v2_emit_calls, 2);
@@ -3889,21 +3916,33 @@ UT_TEST(test_active_v2_original_identity_wal_disk_resident_and_retry)
 	UT_ASSERT(!g_current_active);
 	/* Exact terminal predecessor reuse advances wrap, replacing the full
 	 * identity only after the original reservation admitted the new owner. */
-	active_v2_reset();
-	{
-		UndoSegmentHeaderDataV2 *prior = (UndoSegmentHeaderDataV2 *)g_canned_block;
-		g_allocator_owner.wrap = 1;
-		prior->tt_slots[7].xid = 99;
-		prior->tt_slots[7].status = TT_SLOT_COMMITTED;
-		prior->tt_slots[7].commit_scn = (SCN)77;
-		prior->tt_slots[7].original_full_xid = UINT64_C(0x600000063);
-		prior->pd_checksum = pg_checksum_page(g_canned_block, 0);
-		memcpy(g_current_resident, g_canned_block, BLCKSZ);
-	}
+	seed_active_v2_committed_predecessor();
 	UT_ASSERT(active_v2_try(&generation, &prefix));
 	UT_ASSERT_EQ(h->tt_slots[7].original_full_xid, original);
 	UT_ASSERT_EQ(h->tt_slots[7].wrap, 1);
 	UT_ASSERT_EQ(h->pd_checksum, pg_checksum_page(g_canned_block, 0));
+}
+
+UT_TEST(test_active_v2_bind_flush_error_preserves_complete_committed_predecessor)
+{
+	PGAlignedBlock before;
+	TTSlot successor;
+	uint32 generation;
+
+	seed_active_v2_committed_predecessor();
+	memcpy(before.data, g_canned_block, BLCKSZ);
+	g_fail_wal_flush = true;
+	UT_ASSERT(!active_v2_try(&generation, &successor));
+	UT_ASSERT_EQ(last_ereport_errcode, ERRCODE_IO_ERROR);
+	UT_ASSERT_EQ(g_bind_v2_emit_calls, 1);
+	UT_ASSERT_EQ(g_write_hdr_calls, 0);
+	UT_ASSERT_EQ(memcmp(before.data, g_canned_block, BLCKSZ), 0);
+	UT_ASSERT_EQ(memcmp(before.data, g_current_resident, BLCKSZ), 0);
+	UT_ASSERT_EQ(g_ctrc_cancel_pre_bind_calls, 0);
+	UT_ASSERT_EQ(g_ctrc_block_post_bind_calls, 1);
+	UT_ASSERT_EQ(g_ctrc_open_calls, 0);
+	UT_ASSERT_EQ(g_current_pin_calls, g_current_unpin_calls);
+	UT_ASSERT(!g_current_active);
 }
 
 UT_TEST(test_active_v2_missing_or_cross_epoch_identity_never_binds)
@@ -5031,7 +5070,7 @@ UT_TEST(test_scan_v2_dirty_unused_does_not_export_terminal_prefix)
 int
 main(int argc, char **argv)
 {
-	UT_PLAN(143);
+	UT_PLAN(144);
 
 	UT_RUN(test_layout_sizes);
 
@@ -5157,6 +5196,7 @@ main(int argc, char **argv)
 	UT_RUN(test_revert_delete_identity_mismatch_failclosed);
 
 	UT_RUN(test_active_v2_original_identity_wal_disk_resident_and_retry);
+	UT_RUN(test_active_v2_bind_flush_error_preserves_complete_committed_predecessor);
 	UT_RUN(test_active_v2_missing_or_cross_epoch_identity_never_binds);
 	UT_RUN(test_active_v2_layout_checksum_generation_and_exact_full_preimage);
 	UT_RUN(test_active_v2_prebind_cancel_and_postbind_block_keep_custody);

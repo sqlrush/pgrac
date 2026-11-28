@@ -695,6 +695,40 @@ UT_TEST(test_real_local_postbind_error_stays_failed_without_reallocation)
 	UT_ASSERT_EQ(modifier_leaves, 1);
 }
 
+UT_TEST(test_bind_flush_error_leaves_original_local_binding_failed)
+{
+	ClusterCanonicalTxnBinding result;
+
+	reset_active_owner();
+	g_fail_wal_flush = true;
+	for (int attempt = 0; attempt < 2; attempt++) {
+		volatile bool caught = false;
+
+		PG_TRY();
+		{
+			(void)cluster_tt_local_prepare_canonical_active(100, &result);
+		}
+		PG_CATCH();
+		{
+			caught = true;
+		}
+		PG_END_TRY();
+		UT_ASSERT(caught);
+		if (attempt == 0)
+			UT_ASSERT_EQ(last_ereport_errcode, ERRCODE_IO_ERROR);
+		UT_ASSERT_EQ(g_bind_emit_calls, 1);
+		UT_ASSERT_EQ(g_write_hdr_calls, 0);
+		UT_ASSERT_EQ(g_ctrc_cancel_pre_bind_calls, 0);
+		UT_ASSERT_EQ(g_ctrc_block_post_bind_calls, 1);
+		UT_ASSERT_EQ(cluster_tt_local_binding_count, 1);
+		UT_ASSERT_EQ(cluster_tt_local_bindings[0].publish_state, CLUSTER_CANONICAL_TXN_FAILED);
+		UT_ASSERT(!cluster_tt_local_get_published_binding(100, &result));
+		UT_ASSERT_EQ(modifier_enters, modifier_leaves);
+		UT_ASSERT_EQ(g_current_pin_calls, g_current_unpin_calls);
+		UT_ASSERT(!g_current_active);
+	}
+}
+
 /* Exercise the real finish consumer with an already-published binding. The
  * terminal receipt is supplied by this fixture; durable commit/abort admission
  * is covered separately. Never refresh the binding's identity from the slot. */
@@ -871,7 +905,7 @@ UT_TEST(test_original_local_v2_active_to_commit_or_abort_uses_persistent_fullxid
 int
 main(void)
 {
-	UT_PLAN(23);
+	UT_PLAN(24);
 	UT_RUN(test_binding_memory_error_precedes_allocator_and_cold_selection);
 	UT_RUN(test_binding_growth_error_preserves_existing_reservations);
 	UT_RUN(test_modifier_refusal_precedes_allocation_and_leaves_abort_without_effects);
@@ -889,6 +923,7 @@ main(void)
 	UT_RUN(test_cancel_after_unpublished_rollover_leaves_no_failed_binding);
 	UT_RUN(test_real_allocator_repeated_prebind_rollover_does_not_grow_bindings);
 	UT_RUN(test_real_local_postbind_error_stays_failed_without_reallocation);
+	UT_RUN(test_bind_flush_error_leaves_original_local_binding_failed);
 	UT_RUN(test_real_local_commit_keeps_bound_wrap);
 	UT_RUN(test_real_local_abort_keeps_bound_wrap);
 	UT_RUN(test_original_identity_survives_origin_retirement_and_terminal);

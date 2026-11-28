@@ -741,11 +741,12 @@ cluster_tt_slot_durable_publish_active(const ClusterTTSlotCurrentOwner *expected
 			ctrc_post_bind_block_armed = true;
 		}
 
-		if (tt_v2) {
-			if (memcmp(&disk_v2->tt_slots[expected_owner->slot_offset], &successor_v2,
-					   sizeof(successor_v2)) != 0) {
-				/* Under the original block-zero content-X/current pin, seal one
-				 * private image and publish exactly those successful disk bytes. */
+		/* A direct block-zero write can reach storage before any dependent
+		 * heap WAL. Keep the predecessor under the same content-X pin until
+		 * its replacement BIND is durable. An exact retry writes no bytes. */
+		if (transition == CLUSTER_TT_ACTIVE_APPLY) {
+			XLogFlush(bind_lsn);
+			if (tt_v2) {
 				disk_v2->tt_slots[expected_owner->slot_offset] = successor_v2;
 				disk_v2->pd_checksum = pg_checksum_page(disk_block.data, 0);
 				cluster_tt_durable_io_wait_start();
@@ -757,22 +758,20 @@ cluster_tt_slot_durable_publish_active(const ClusterTTSlotCurrentOwner *expected
 				}
 				cluster_tt_durable_io_wait_end();
 				memcpy(resident_header, disk_block.data, BLCKSZ);
-			}
-		} else if (memcmp(&disk_header->tt_slots[expected_owner->slot_offset], &successor,
-				   sizeof(successor))
-			!= 0) {
-			cluster_tt_durable_io_wait_start();
-			if (!cluster_undo_smgr_write_header_bytes(
-					root.intent, expected_owner->segment_id, owner,
-					tt_slot_file_offset(expected_owner->slot_offset), (const char *)&successor,
-					sizeof(successor))) {
+			} else {
+				cluster_tt_durable_io_wait_start();
+				if (!cluster_undo_smgr_write_header_bytes(
+						root.intent, expected_owner->segment_id, owner,
+						tt_slot_file_offset(expected_owner->slot_offset), (const char *)&successor,
+						sizeof(successor))) {
+					cluster_tt_durable_io_wait_end();
+					ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
+									errmsg("cannot write canonical ACTIVE TT slot")));
+				}
 				cluster_tt_durable_io_wait_end();
-				ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
-								errmsg("cannot write canonical ACTIVE TT slot")));
+				memcpy(&resident_header->tt_slots[expected_owner->slot_offset], &successor,
+					   sizeof(successor));
 			}
-			cluster_tt_durable_io_wait_end();
-			memcpy(&resident_header->tt_slots[expected_owner->slot_offset], &successor,
-				   sizeof(successor));
 		}
 
 		if (!(target_side ? cluster_semantic_activation_resolve_shared_undo_root(

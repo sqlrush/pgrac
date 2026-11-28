@@ -238,9 +238,8 @@ cluster_undo_emit_segment_init(uint8 instance, uint32 segment_id, const char *pa
 
 /*
  * Insert the recovery carrier for an exact canonical ACTIVE TT slot.  The
- * caller holds the matching block-zero current/content authority and writes
- * the ACTIVE successor only after this record has an LSN.  No independent
- * flush is required: the first dependent undo/heap WAL record follows it.
+ * publisher holds the matching block-zero current/content authority and
+ * flushes the returned LSN before writing a successor to the segment file.
  */
 XLogRecPtr
 cluster_undo_emit_tt_slot_bind(uint8 instance, uint32 segment_id, uint32 segment_generation,
