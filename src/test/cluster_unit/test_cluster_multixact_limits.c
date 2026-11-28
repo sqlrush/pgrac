@@ -67,6 +67,7 @@ static int zeroed_offsets[4096];
 static unsigned offset_zeroes;
 static char last_detail[512];
 static MultiXactId changed_next;
+static MultiXactId publish_limit_on_unlock;
 static MultiXactId changed_g, last_read;
 static int deleted[100000];
 static int earliest_page;
@@ -267,6 +268,12 @@ LWLockRelease(LWLock *lock)
 		change_next_on_unlock = false;
 		state.nextMXact = changed_next;
 	}
+	if (lock == MultiXactGenLock && MultiXactIdIsValid(publish_limit_on_unlock)) {
+		MultiXactId oldest = publish_limit_on_unlock;
+
+		publish_limit_on_unlock = InvalidMultiXactId;
+		SetMultiXactIdLimit(oldest, 6, false);
+	}
 	if (lock == MultiXactGenLock && change_slot_on_unlock) {
 		change_slot_on_unlock = false;
 		cluster_node_id++;
@@ -464,6 +471,7 @@ reset_fixture(int slot, MultiXactId floor, MultiXactId lower, MultiXactId next,
 	empty_input = cancel_input_on_recheck = latch_on_header = false;
 	latch_on_unlock = poison_on_unlock = move_cursor_on_observe = false;
 	change_next_on_unlock = change_slot_on_unlock = change_floor_on_unlock = false;
+	publish_limit_on_unlock = InvalidMultiXactId;
 	forget_members_on_unlock = false;
 	offset_zeroes = 0;
 	empty_input_calls = proven_logs = unbound_logs = 0;
@@ -700,6 +708,67 @@ UT_TEST(warning_rechecks_counter_identity_and_member_protection)
 			UT_ASSERT_EQ(zeroes + wal_records, 0);
 		}
 	}
+}
+
+/* Another allocator advances N while the warning reporter has dropped GenLock.
+ * Use the native stop limit, which is reached before the stripe half-space. */
+UT_TEST(warning_rechecks_id_stop_before_reserving)
+{
+	const MultiXactId floors[] = {32, UINT32_MAX - 63};
+	for (unsigned i = 0; i < lengthof(floors); i++) {
+		for (int step = -1; step <= 1; step++) {
+			MultiXactId id = InvalidMultiXactId;
+			MultiXactId stop, candidate;
+
+			reset_fixture(15, floors[i], floors[i], floors[i], 500);
+			SetMultiXactIdLimit(floors[i], 5, false);
+			stop = state.multiStopLimit;
+			candidate = stop + step * CLUSTER_MXID_STRIDE;
+			UT_ASSERT_EQ(stop % CLUSTER_MXID_STRIDE, 15);
+			state.nextMXact = stop - 3 * CLUSTER_MXID_STRIDE + 1;
+			changed_next = candidate - CLUSTER_MXID_STRIDE + 1;
+			change_next_on_unlock = true;
+			IsUnderPostmaster = true;
+			UT_ASSERT_EQ(allocate_error(&id), step >= 0);
+			UT_ASSERT(!change_next_on_unlock);
+			if (step < 0) {
+				UT_ASSERT_EQ(id, candidate);
+				UT_ASSERT_EQ(state.nextMXact, id + 1);
+				UT_ASSERT_EQ(state.nextOffset, 502);
+			} else {
+				UT_ASSERT_EQ(last_error, ERRCODE_PROGRAM_LIMIT_EXCEEDED);
+				UT_ASSERT_EQ(error_gen_lock, 0);
+				UT_ASSERT_EQ(signals, 1);
+				UT_ASSERT_EQ(id, InvalidMultiXactId);
+				UT_ASSERT_EQ(state.nextMXact, changed_next);
+				UT_ASSERT_EQ(state.nextOffset, 500);
+				UT_ASSERT_EQ(zeroes + wal_records + writes, 0);
+			}
+		}
+	}
+}
+
+/* VACUUM can publish a newer safe limit in the same warning window. */
+UT_TEST(warning_allows_id_below_republished_stop)
+{
+	MultiXactId id = InvalidMultiXactId;
+	MultiXactId old_stop;
+
+	reset_fixture(15, 32, 32, 32, 500);
+	SetMultiXactIdLimit(32, 5, false);
+	old_stop = state.multiStopLimit;
+	state.nextMXact = old_stop - 2 * CLUSTER_MXID_STRIDE + 1;
+	changed_next = old_stop - CLUSTER_MXID_STRIDE + 1;
+	change_next_on_unlock = true;
+	publish_limit_on_unlock = 48;
+	put_offset(63, 120);
+	IsUnderPostmaster = true;
+	UT_ASSERT(!allocate_error(&id));
+	UT_ASSERT_EQ(state.multiStopLimit, old_stop + CLUSTER_MXID_STRIDE);
+	UT_ASSERT_EQ(state.oldestMultiXactDB, 6);
+	UT_ASSERT_EQ(id, old_stop);
+	UT_ASSERT_EQ(state.nextMXact, old_stop + 1);
+	UT_ASSERT_EQ(state.nextOffset, 502);
 }
 
 UT_TEST(shared_member_stop_precedes_any_offset_extension)
@@ -1177,7 +1246,7 @@ UT_TEST(single_shared_dense_mode_retains_native_limits_and_allocation)
 int
 main(void)
 {
-	UT_PLAN(35);
+	UT_PLAN(37);
 	UT_RUN(foreign_lower_uses_first_exact_local_id);
 	UT_RUN(local_empty_accepts_zero_and_lower_beyond_next);
 	UT_RUN(native_prefix_requires_qualified_empty_input);
@@ -1191,6 +1260,8 @@ main(void)
 	UT_RUN(allocation_rechecks_lower_bound_after_warning_unlock);
 	UT_RUN(allocation_both_candidates_use_native_order_for_every_stripe);
 	UT_RUN(warning_rechecks_counter_identity_and_member_protection);
+	UT_RUN(warning_rechecks_id_stop_before_reserving);
+	UT_RUN(warning_allows_id_below_republished_stop);
 	UT_RUN(shared_member_stop_precedes_any_offset_extension);
 	UT_RUN(gap_skips_truncated_pages_and_keeps_prepared_next_page);
 	UT_RUN(qualified_empty_floor_gap_extends_each_new_page_once);

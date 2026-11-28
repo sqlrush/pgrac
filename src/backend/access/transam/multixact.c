@@ -1259,6 +1259,39 @@ RecordNewMultiXact(MultiXactId multi, MultiXactOffset offset, int nmembers,
 		&pre_initialized_offsets_page, multi, offset, nmembers, members);
 }
 
+/* Report the wraparound stop with MultiXactGenLock released. */
+static void
+MultiXactIdStopError(Oid oldest_datoid)
+{
+	char *oldest_datname = get_database_name(oldest_datoid);
+
+	/*
+	 * Immediately kick autovacuum into action as we're already in
+	 * ERROR territory.
+	 */
+	SendPostmasterSignal(PMSIGNAL_START_AUTOVAC_LAUNCHER);
+
+	/* complain even if that DB has disappeared */
+	if (oldest_datname)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("database is not accepting commands that generate new MultiXactIds "
+						"to avoid wraparound data loss in database \"%s\"",
+						oldest_datname),
+				 errhint("Execute a database-wide VACUUM in that database.\n"
+						 "You might also need to commit or roll back old prepared "
+						 "transactions, or drop stale replication slots.")));
+	else
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("database is not accepting commands that generate new MultiXactIds "
+						"to avoid wraparound data loss in database with OID %u",
+						oldest_datoid),
+				 errhint("Execute a database-wide VACUUM in that database.\n"
+						 "You might also need to commit or roll back old prepared "
+						 "transactions, or drop stale replication slots.")));
+}
+
 /*
  * GetNewMultiXactId
  *		Get the next MultiXactId.
@@ -1429,35 +1462,8 @@ GetNewMultiXactId(int nmembers, MultiXactOffset *offset)
 
 		LWLockRelease(MultiXactGenLock);
 
-		if (IsUnderPostmaster && !MultiXactIdPrecedes(result, multiStopLimit)) {
-			char *oldest_datname = get_database_name(oldest_datoid);
-
-			/*
-			 * Immediately kick autovacuum into action as we're already in
-			 * ERROR territory.
-			 */
-			SendPostmasterSignal(PMSIGNAL_START_AUTOVAC_LAUNCHER);
-
-			/* complain even if that DB has disappeared */
-			if (oldest_datname)
-				ereport(ERROR,
-						(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-						 errmsg("database is not accepting commands that generate new MultiXactIds "
-								"to avoid wraparound data loss in database \"%s\"",
-								oldest_datname),
-						 errhint("Execute a database-wide VACUUM in that database.\n"
-								 "You might also need to commit or roll back old prepared "
-								 "transactions, or drop stale replication slots.")));
-			else
-				ereport(ERROR,
-						(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-						 errmsg("database is not accepting commands that generate new MultiXactIds "
-								"to avoid wraparound data loss in database with OID %u",
-								oldest_datoid),
-						 errhint("Execute a database-wide VACUUM in that database.\n"
-								 "You might also need to commit or roll back old prepared "
-								 "transactions, or drop stale replication slots.")));
-		}
+		if (IsUnderPostmaster && !MultiXactIdPrecedes(result, multiStopLimit))
+			MultiXactIdStopError(oldest_datoid);
 
 		/*
 		 * To avoid swamping the postmaster with signals, we issue the autovac
@@ -1531,6 +1537,14 @@ GetNewMultiXactId(int nmembers, MultiXactOffset *offset)
 							   (unsigned)floor_mxid),
 					 errhint("The cluster has exhausted its striped multixact id space; "
 							 "re-initialize the cluster to establish a fresh activation floor.")));
+			}
+			/* Other backends may have issued the last safe striped ID
+			 * while we reported the first candidate outside GenLock. */
+			if (cluster_shared_config && IsUnderPostmaster
+				&& !MultiXactIdPrecedes(result, MultiXactState->multiStopLimit)) {
+				oldest_datoid = MultiXactState->oldestMultiXactDB;
+				LWLockRelease(MultiXactGenLock);
+				MultiXactIdStopError(oldest_datoid);
 			}
 		}
 #endif
