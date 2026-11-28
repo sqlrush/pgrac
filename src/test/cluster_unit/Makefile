@@ -10811,8 +10811,16 @@ test_cluster_initdb_relmap: test_cluster_initdb_relmap.c unit_test.h \
 		$(filter-out -lpgcommon -lpgport,$(LIBS)) -o $@
 
 test_cluster_initdb_side: test_cluster_initdb_side.c unit_test.h \
-		$(top_srcdir)/src/bin/initdb/pgrac_side.c $(top_srcdir)/src/bin/initdb/pgrac_side.h
+		$(top_srcdir)/src/bin/initdb/pgrac_side.c $(top_srcdir)/src/bin/initdb/pgrac_side.h \
+		$(top_srcdir)/src/include/common/cluster_recovery_bootstrap.h \
+		$(top_srcdir)/src/include/access/clog_file.h \
+		$(top_srcdir)/src/common/cluster_recovery_bootstrap.c \
+		$(top_srcdir)/src/common/cluster_clog_file.c \
+		$(top_srcdir)/src/common/cluster_recovery_file_identity.c
 	$(CC) $(CFLAGS) $(CPPFLAGS) -DFRONTEND $< $(LDFLAGS) \
+		$(top_srcdir)/src/common/cluster_recovery_bootstrap.c \
+		$(top_srcdir)/src/common/cluster_clog_file.c \
+		$(top_srcdir)/src/common/cluster_recovery_file_identity.c \
 		$(top_builddir)/src/common/libpgcommon.a $(top_builddir)/src/port/libpgport.a \
 		$(filter-out -lpgcommon -lpgport,$(LIBS)) -o $@
 
@@ -18798,6 +18806,7 @@ test_cluster_initdb_registry_publish: test_cluster_initdb_registry_publish.c tes
 		$(top_srcdir)/src/backend/cluster/cluster_initdb_origin.c \
 		$(top_srcdir)/src/backend/cluster/cluster_initdb_origin_private.h \
 		$(top_srcdir)/src/backend/cluster/cluster_initdb_tree_private.h \
+		$(top_srcdir)/src/backend/cluster/cluster_initdb_tree.c \
 		$(top_srcdir)/src/backend/cluster/cluster_control_root_registry.c \
 		$(top_srcdir)/src/backend/cluster/cluster_control_root_registry_private.h \
 		$(top_srcdir)/src/include/common/cluster_recovery_registry.h \
@@ -18805,7 +18814,9 @@ test_cluster_initdb_registry_publish: test_cluster_initdb_registry_publish.c tes
 		$(top_srcdir)/src/include/cluster/cluster_recovery_file_identity.h \
 		$(top_srcdir)/src/include/cluster/cluster_recovery_format.h \
 		$(top_srcdir)/src/common/cluster_recovery_file_identity.c \
-		$(top_srcdir)/src/common/file_perm.c cluster_control_registry_original.o cluster_registry_common_test.o
+		$(top_srcdir)/src/common/file_perm.c cluster_control_registry_original.o cluster_registry_common_test.o \
+		$(top_srcdir)/src/include/common/cluster_recovery_bootstrap.h \
+		$(top_srcdir)/src/include/cluster/cluster_undo_segment.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -I. -ffunction-sections -fdata-sections $< \
 		$(top_srcdir)/src/backend/cluster/cluster_control_root_registry.c \
 		$(top_srcdir)/src/backend/cluster/cluster_initdb_origin.c \
@@ -20800,6 +20811,7 @@ clean-clog-native-birth:
 # Complete allocator gap and successor selection; retain the current allocator's closure.
 TESTS += test_cluster_xid_clog_preparation
 all: test_cluster_xid_clog_preparation
+test_cluster_xid_allocation: $(top_srcdir)/src/include/cluster/cluster_control_native_files.h
 test_cluster_xid_clog_preparation: test_cluster_xid_clog_preparation.c \
 		test_cluster_xid_allocation.c test_cluster_xid_allocation unit_test.h \
 		$(top_srcdir)/src/include/access/clog.h
@@ -20958,3 +20970,23 @@ test_cluster_r4_hot_prune_ahead: test_cluster_r4_hot_prune_ahead.c unit_test.h \
 clean: clean-r4-hot-prune-ahead
 clean-r4-hot-prune-ahead:
 	rm -f test_cluster_r4_hot_prune_ahead test_cluster_r4_hot_prune_ahead.d
+
+# Original shutdown boundary with real CLOG full-frame writeback.
+TESTS += test_cluster_clog_checkpoint_boundary
+all: test_cluster_clog_checkpoint_boundary
+test_cluster_clog_checkpoint_boundary: test_cluster_clog_checkpoint_boundary.c test_cluster_clog_creation
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
+		$(top_srcdir)/src/common/cluster_clog_file.c \
+		$(top_srcdir)/src/common/cluster_clog_wal.c \
+		$(top_srcdir)/src/common/cluster_recovery_file_identity.c \
+		$(CLUSTER_UNIT_CRYPTOHASH_O) $(R4_RUNTIME_VIS_TEST_DEAD_STRIP) \
+		$(CLUSTER_UNIT_PORT_LIBS) $(LDFLAGS) $(filter-out -lpgcommon -lpgport,$(LIBS)) -o $@
+
+test_cluster_clog_checkpoint_boundary_%.inc: $(top_srcdir)/src/backend/access/transam/xlog.c $(srcdir)/extract_cluster_clog_checkpoint_boundary.py
+	python3 $(srcdir)/extract_cluster_clog_checkpoint_boundary.py $< $* $@
+test_cluster_clog_checkpoint_boundary: test_cluster_clog_checkpoint_boundary_prelude.inc test_cluster_clog_checkpoint_boundary_check.inc test_cluster_clog_checkpoint_boundary_guts.inc
+
+.PHONY: clean-clog-checkpoint-boundary
+clean: clean-clog-checkpoint-boundary
+clean-clog-checkpoint-boundary:
+	rm -f test_cluster_clog_checkpoint_boundary test_cluster_clog_checkpoint_boundary.d test_cluster_clog_checkpoint_boundary_*.inc

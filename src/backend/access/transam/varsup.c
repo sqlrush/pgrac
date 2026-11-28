@@ -72,6 +72,7 @@
 /* PGRAC (spec-6.14 D6): shared-catalog OID lease path for GetNewObjectId. */
 #include "cluster/cluster_guc.h"
 #include "cluster/cluster_oid_lease.h"
+#include "cluster/cluster_control_native_files.h"
 #include "cluster/cluster_relmap_recovery.h"
 #include "cluster/cluster_relmap_retention_runtime.h"
 #endif
@@ -537,6 +538,12 @@ retry_cluster_xid_reservation:
 	if (clog && !CLOGAllocationRangeReady(ShmemVariableCache->nextXid, full_xid, clog))
 		ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 						errmsg("CLOG allocation identity changed before storage extension")));
+	/* An authenticated child reuses the original BOOT page at xid 3.
+	 * Keep the issuer's FullXid while its validated borrow pins the table.
+	 * Online allocators retain their existing raw or FULL route. */
+	if (clog && *clog && cluster_node_id == -1
+		&& cluster_control_native_files_mode_v2() == CLUSTER_NATIVE_FILES_CREATION_V2)
+		full_clog = true;
 #endif
 
 	/*

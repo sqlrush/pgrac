@@ -740,8 +740,11 @@ UT_TEST(creation_vacuum_truncate_refuses_other_owners_or_selected_ranges)
 	}
 }
 
+#ifndef CLOG_CREATION_MAIN
+#define CLOG_CREATION_MAIN main
+#endif
 int
-main(void)
+CLOG_CREATION_MAIN(void)
 {
 	strlcpy(directory, "/tmp/pgrac-clog-creation-XXXXXX", sizeof(directory));
 	if (mkdtemp(directory) == NULL) abort();

@@ -20,6 +20,7 @@
 #include "postgres.h"
 #include <setjmp.h>
 #include "access/clog.h"
+#include "cluster/cluster_control_native_files.h"
 #include "access/commit_ts.h"
 #include "access/subtrans.h"
 #include "access/transam.h"
@@ -603,7 +604,13 @@ native_publication_checked(FullTransactionId issued)
 #ifndef CLUSTER_XID_ALLOCATOR_BODY
 #define CLUSTER_XID_ALLOCATOR_BODY "test_cluster_xid_allocation.inc"
 #endif
+#ifndef XID_ALLOCATION_REAL_TABLE_MODE
+#define cluster_control_native_files_mode_v2() CLUSTER_NATIVE_FILES_UNKNOWN_V2
+#endif
 #include CLUSTER_XID_ALLOCATOR_BODY
+#ifndef XID_ALLOCATION_REAL_TABLE_MODE
+#undef cluster_control_native_files_mode_v2
+#endif
 #undef cluster_relmap_recovery_issued_publish
 #ifdef TEST_CLUSTER_EPISODE_ALLOCATOR
 #define cluster_relmap_recovery_issued_publish d3_episode_allocator_cluster_relmap_recovery_issued_publish

@@ -5,6 +5,7 @@ int clog_allocator_original_main(void);
 #define XID_ALLOCATION_EXTENDED() observe_extension()
 #define XID_ALLOCATION_WAITED() observe_wait()
 #define XID_ALLOCATION_CLOG_PROVIDED
+#define XID_ALLOCATION_REAL_TABLE_MODE
 #define XID_ALLOCATION_ALLOW_ERROR_WAIT true
 #define main clog_allocator_original_main
 #include "test_cluster_xid_allocation.c"
@@ -317,15 +318,38 @@ UT_TEST(actual_creation_original_allocator_borrows_registered_boot_page)
 	UT_ASSERT(CLOGNativeFileAcquire(0, &sample));
 	if (sample.private_self) UT_ASSERT(cluster_control_native_file_release_v2(&sample));
 	LWLockRelease(XidGenLock);
+	memset(&full_clog_fixture, 0, sizeof(full_clog_fixture));
+	full_clog_fixture.active = true;
 	allocation_error_expected = true;
 	caught = sigsetjmp(allocation_error_env, 1);
 	if (!caught) UT_ASSERT_EQ(U64FromFullTransactionId(GetNewTransactionId(false)), 2052);
 	allocation_error_expected = false;
+	full_clog_fixture.active = false;
+	UT_ASSERT_EQ(full_clog_fixture.raw_calls, 0);
+	UT_ASSERT_EQ(full_clog_fixture.count, 1);
 	UT_ASSERT_EQ(caught, 0);
 	UT_ASSERT_EQ(control_calls + cf_locks + reserved_files, 0);
 	UT_ASSERT_EQ(acquired_files, 2); UT_ASSERT_EQ(returned_files, 2);
 	UT_ASSERT_EQ(borrowed, 0); UT_ASSERT_EQ(cluster_node_id, -1);
 	UT_ASSERT(cluster_enabled);
+}
+UT_TEST(first_sql_allocation_uses_the_selected_boot_birth)
+{
+	reset_native();
+	select_creation();
+	cluster_shared_catalog = cluster_xid_striping = false;
+	variables.nextXid = FullTransactionIdFromU64(FirstNormalTransactionId);
+	memset(&full_clog_fixture, 0, sizeof(full_clog_fixture));
+	full_clog_fixture.active = true;
+	UT_ASSERT_EQ(U64FromFullTransactionId(GetNewTransactionId(false)), FirstNormalTransactionId);
+	full_clog_fixture.active = false;
+	UT_ASSERT_EQ(full_clog_fixture.raw_calls, 0);
+	UT_ASSERT_EQ(full_clog_fixture.count, 1);
+	UT_ASSERT_EQ(full_clog_fixture.full[0], FirstNormalTransactionId);
+	UT_ASSERT_EQ(full_clog_fixture.early_publication, 0);
+	UT_ASSERT_EQ(acquired_files, 1);
+	UT_ASSERT_EQ(returned_files, 1);
+	UT_ASSERT_EQ(control_calls + cf_locks + borrowed, 0);
 }
 UT_TEST(actual_creation_allocator_refuses_outside_born_page_before_effects)
 {
@@ -346,7 +370,7 @@ UT_TEST(actual_creation_allocator_refuses_outside_born_page_before_effects)
 }
 int main(void)
 {
-	UT_PLAN(14);
+	UT_PLAN(15);
 	UT_RUN(actual_cold_preparation_retains_gap_borrow_through_issue);
 	UT_RUN(actual_warm_available_gap_never_takes_cf);
 	UT_RUN(actual_full_gap_is_not_a_64_file_prefix);
@@ -361,5 +385,6 @@ int main(void)
 	UT_RUN(full_clog_entry_keeps_epoch_and_custody_through_publication);
 	UT_RUN(actual_creation_original_allocator_borrows_registered_boot_page);
 	UT_RUN(actual_creation_allocator_refuses_outside_born_page_before_effects);
+	UT_RUN(first_sql_allocation_uses_the_selected_boot_birth);
 	UT_DONE(); return ut_failed_count != 0;
 }

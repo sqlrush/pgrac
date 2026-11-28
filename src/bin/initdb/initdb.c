@@ -4186,8 +4186,13 @@ pgrac_native_sync(void)
 	free(after);
 	if (pgrac_native_base_fd >= 0 && pgrac_native_thread == 1)
 	{
+		ClusterRecoveryFileIdentityV2 boot[PGRAC_INITDB_BOOT_FILES_V2];
+
 		if (control->track_commit_timestamp
-			|| !pgrac_initdb_side_create(pgrac_native_data_fd, pgrac_native_base_fd))
+			|| (pgrac_native_recovery_requested
+				? (!pgrac_initdb_recovery_boot_v2(&pgrac_native_recovery, boot)
+				   || !pgrac_initdb_side_create_v2(pgrac_native_data_fd, pgrac_native_base_fd, &boot[0]))
+				: !pgrac_initdb_side_create(pgrac_native_data_fd, pgrac_native_base_fd)))
 			pg_fatal("INITDB_SIDE_CREATE: original native SIDE creation failed");
 		if (!pgrac_native_create_relmaps(control))
 			pg_fatal("INITDB_RELMAP_CREATE: original authority creation failed");
