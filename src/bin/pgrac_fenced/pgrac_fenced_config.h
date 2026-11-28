@@ -90,6 +90,8 @@ extern PgracFencedConfigResult pgrac_fenced_config_parse_v1(const uint8 *bytes, 
 															PgracFencedConfigV1 *out);
 extern PgracFencedConfigResult pgrac_fenced_config_parse(const uint8 *bytes, size_t len,
 														 PgracFencedConfigV1 *out);
+/* Returns zero unless the complete signed map belongs to this libvirt configuration. */
+extern uint32 pgrac_fenced_config_libvirt_route_count(const PgracFencedConfigV1 *config, int32 node_id);
 extern bool
 pgrac_fenced_config_protected_set_digest(const PgracFencedConfigV1 *config, int32 node_id,
 										 uint8 digest[PGRAC_FENCED_CONFIG_DIGEST_BYTES]);

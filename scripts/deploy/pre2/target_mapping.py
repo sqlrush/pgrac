@@ -24,6 +24,11 @@ from target_journal import TargetJournalError
 MAX_PAYLOAD = 65536
 MAX_PACKET = MAX_PAYLOAD + 96
 
+KVM_DEPLOYMENT_PROFILE = "pre2-kvm-gfs2-v1"
+LIBVIRT_FENCE_PROFILE = "pacemaker-libvirt-v1"
+PGRAC_LIMA_DEPLOYMENT_PROFILE_V1 = "pre2-lima-gfs2-v1"
+PGRAC_LIMA_FENCE_PROFILE_V1 = "pacemaker-lima-v1"
+
 
 @dataclass(frozen=True)
 class VerifierPin:
@@ -39,6 +44,7 @@ class MapExpected:
     mapping_generation: int
     protected_set_digest: str
     public_key: bytes
+    certification_profile: str = KVM_DEPLOYMENT_PROFILE
 
 
 @dataclass(frozen=True)
@@ -173,7 +179,10 @@ def _payload_map(expected, payload):
     database, storage, authority = fields.uuid(), fields.uuid(), fields.uuid()
     profile, generation = fields.text(), fields.u64()
     hypervisor, guest, count = fields.uuid(), fields.uuid(), fields.u32()
-    if profile != "pre2-kvm-gfs2-v1" or generation != expected.mapping_generation or not 0 < count <= 128:
+    if (profile != expected.certification_profile
+            or profile not in (KVM_DEPLOYMENT_PROFILE, PGRAC_LIMA_DEPLOYMENT_PROFILE_V1)
+            or (profile == PGRAC_LIMA_DEPLOYMENT_PROFILE_V1 and not 0 <= expected.node_id <= 3)
+            or generation != expected.mapping_generation or not 0 < count <= 128):
         raise TargetJournalError("TARGET_MAP_PROFILE")
     routes = []
     for ordinal in range(count):

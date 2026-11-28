@@ -485,13 +485,13 @@ test_hex(const uint8 *bytes, size_t size, char *out)
 	out[size * 2] = '\0';
 }
 
-/* Real signed fixture producer: this tests config name uniqueness, not the
- * common wire codec. Both nodes have independently valid crypto and bindings.
+/* Both nodes carry independently signed maps so the config parser can check
+ * node names and deployment profiles after authenticating their bindings.
  * The synthetic seed is used only by this standalone test executable.
  */
 static void
 append_signed_node(char *raw, size_t capacity, unsigned node, EVP_PKEY *key,
-				   const PgracFencedNodeConfigV1 *source)
+				   const PgracFencedNodeConfigV1 *source, const char *profile)
 {
 	uint8 bytes[4096], digest[32];
 	char encoded[8193], digest_hex[65], guest_hex[33];
@@ -503,6 +503,8 @@ append_signed_node(char *raw, size_t capacity, unsigned node, EVP_PKEY *key,
 		|| !pgrac_protected_set_v2_decode(source->adapter_data + 32, source->adapter_data_len - 96,
 										  &decoded))
 		abort();
+	decoded.set.certification_profile.data = profile;
+	decoded.set.certification_profile.length = strlen(profile);
 	memset(decoded.set.guest_uuid, node + 3, 16);
 	memcpy(bytes, source->adapter_data, 32);
 	bytes[12] = node;
@@ -528,7 +530,7 @@ append_signed_node(char *raw, size_t capacity, unsigned node, EVP_PKEY *key,
 }
 
 static void
-two_node_fixture(char *raw, size_t capacity)
+two_node_fixture(char *raw, size_t capacity, const char *second_profile)
 {
 	const uint8 synthetic_seed[32] = { 0x7a };
 	EVP_PKEY *key = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, synthetic_seed, 32);
@@ -553,8 +555,8 @@ two_node_fixture(char *raw, size_t capacity)
 		abort();
 	*at = '\0';
 	strcpy(raw, temporary);
-	append_signed_node(raw, capacity, 2, key, &source.nodes[2]);
-	append_signed_node(raw, capacity, 3, key, &source.nodes[2]);
+	append_signed_node(raw, capacity, 2, key, &source.nodes[2], "pre2-kvm-gfs2-v1");
+	append_signed_node(raw, capacity, 3, key, &source.nodes[2], second_profile);
 	EVP_PKEY_free(key);
 }
 #endif
@@ -566,7 +568,7 @@ UT_TEST(test_native_config_unique_names_across_valid_signed_nodes)
 	PgracFencedConfigV1 config;
 	PgracFencedCibPolicy policy, zero = { 0 };
 	PgracFencedCibNode nodes[2];
-	two_node_fixture(raw, sizeof(raw));
+	two_node_fixture(raw, sizeof(raw), "pre2-kvm-gfs2-v1");
 	UT_ASSERT_EQ(pgrac_fenced_config_parse((const uint8 *)raw, strlen(raw), &config),
 				 PGRAC_FENCED_CONFIG_OK);
 	UT_ASSERT(pgrac_fenced_config_cib_policy(&config, &policy, nodes, 2));
@@ -583,10 +585,27 @@ UT_TEST(test_native_config_unique_names_across_valid_signed_nodes)
 #endif
 }
 
+UT_TEST(test_libvirt_config_rejects_other_signed_profiles)
+{
+#ifdef USE_OPENSSL
+	const char *const profiles[] = { "pre2-lima-gfs2-v1", "pacemaker-lima-v1",
+									 "pre2-kvm-gfs2-v1-extra" };
+	char raw[16384];
+	PgracFencedConfigV1 config;
+
+	for (size_t i = 0; i < lengthof(profiles); i++) {
+		two_node_fixture(raw, sizeof(raw), profiles[i]);
+		UT_ASSERT_EQ(pgrac_fenced_config_parse((const uint8 *)raw, strlen(raw), &config),
+					 PGRAC_FENCED_CONFIG_VALUE_INVALID);
+		UT_ASSERT_EQ(config.node_count, 0);
+	}
+#endif
+}
+
 int
 main(void)
 {
-	UT_PLAN(15);
+	UT_PLAN(16);
 	UT_RUN(test_config_accepts_exact_canonical_provider_zero);
 	UT_RUN(test_config_rejects_noncanonical_numeric_and_hex);
 	UT_RUN(test_config_rejects_reorder_unknown_blank_and_missing_lf);
@@ -602,6 +621,7 @@ main(void)
 	UT_RUN(test_native_policy_cannot_be_derived_from_legacy_or_insufficient_storage);
 	UT_RUN(test_native_policy_change_requires_config_generation);
 	UT_RUN(test_native_config_unique_names_across_valid_signed_nodes);
+	UT_RUN(test_libvirt_config_rejects_other_signed_profiles);
 	UT_DONE();
 
 	return ut_failed_count == 0 ? 0 : 1;

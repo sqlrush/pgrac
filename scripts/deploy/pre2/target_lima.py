@@ -10,13 +10,11 @@ import time
 
 from target_credentials import _credential_info
 from target_journal import TargetJournalError, _hex, _pairs
-from target_mapping import ProtectedMap
+from target_mapping import PGRAC_LIMA_DEPLOYMENT_PROFILE_V1, ProtectedMap
 from target_registry import _open_registry
 from target_transport import _remaining
 
 SSH_DIRECTORY = "/etc/pgrac/lima-observer"
-# Consumer restriction only. The signed-map verifier owns profile registration.
-LIMA_PROFILE = "pre2-lima-gfs2-v1"
 MAX_REPLY = 160
 
 
@@ -57,7 +55,7 @@ def _process(reply, fields):
 def observe_lima_state(mapping, challenge, deadline):
     """Borrow the sample under pinned SSH configuration until local prepare returns."""
     try:
-        if (type(mapping) is not ProtectedMap or mapping.profile != LIMA_PROFILE
+        if (type(mapping) is not ProtectedMap or mapping.profile != PGRAC_LIMA_DEPLOYMENT_PROFILE_V1
                 or type(mapping.node_id) is not int or not 0 <= mapping.node_id <= 3
                 or not all(_hex(field, 32) for field in
                            (mapping.hypervisor_uuid, mapping.guest_uuid, challenge))):

@@ -12,13 +12,14 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import sys
 import tempfile
 import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from target_journal import TargetJournalError
+from target_journal import TargetJournal, TargetJournalError
 from target_registry import load_registry
 
 
@@ -77,6 +78,85 @@ class TargetRegistryTests(unittest.TestCase):
             return self.load()
         except TargetJournalError as error:
             self.fail(f"complete authenticated registry refused: {error}")
+
+    def use_signed_lima_map(self):
+        # Same authenticated route bytes as the KVM golden fixture. Only the
+        # length-prefixed profile changes. The test retains no signing key.
+        old, new = b"pre2-kvm-gfs2-v1", b"pre2-lima-gfs2-v1"
+        field = struct.pack("<I", len(old)) + old
+        payload = self.packet[32:-64]
+        self.assertEqual(payload.count(field), 1)
+        payload = payload.replace(field, struct.pack("<I", len(new)) + new)
+        header = self.packet[:24] + struct.pack("<I", len(payload)) + self.packet[28:32]
+        signature = bytes.fromhex(
+            "f1b3241510e425a63b0bc868335058cb64386e0fd0fa741dfe7a2808960ea39b"
+            "58874efefc0499fd4f95223a1220350de9c6901d095f9bb989d052485c8c8d0a")
+        self.document["map_public_key"] = "89c45a095a97058ebf4d9fac0f9e90de3a791199ba133d32186c485067225a76"
+        node = self.document["nodes"][0]
+        node["protected_set_digest"] = hashlib.sha256(payload).hexdigest()
+        node["signed_map"] = (header + payload + signature).hex()
+        self.write()
+
+    def test_explicit_lima_selects_the_signed_lima_map(self):
+        self.use_signed_lima_map()
+        self.document["fence_profile"] = "pacemaker-lima-v1"
+        self.write()
+        result = self.load_ok().node(2)
+        self.assertEqual(result.mapping.profile, "pre2-lima-gfs2-v1")
+        self.assertEqual(result.mapping.guest_uuid, "05" * 16)
+        self.assertEqual(len(result.bindings), 4)
+        self.assertEqual(tuple(b.digest for b in result.bindings),
+                         tuple(route.digest for route in result.mapping.routes))
+
+    def test_lima_requires_independent_matching_fence_profile(self):
+        self.use_signed_lima_map()
+        with self.assertRaises(TargetJournalError):
+            self.load()
+        for name in ("pacemaker-libvirt-v1", "pre2-lima-gfs2-v1", "Pacemaker-lima-v1",
+                     "pacemaker-lima-v1-extra", None):
+            self.document["fence_profile"] = name
+            self.write()
+            with self.subTest(name=name), self.assertRaises(TargetJournalError):
+                self.load()
+
+    def test_legacy_map_requires_matching_fence_profile(self):
+        self.document["fence_profile"] = "pacemaker-libvirt-v1"
+        self.write()
+        self.assertEqual(self.load_ok().node(2).mapping.profile, "pre2-kvm-gfs2-v1")
+        self.document["fence_profile"] = "pacemaker-lima-v1"
+        self.write()
+        with self.assertRaises(TargetJournalError):
+            self.load()
+
+    def test_lima_opt_in_does_not_bypass_signature(self):
+        self.use_signed_lima_map()
+        self.document["fence_profile"] = "pacemaker-lima-v1"
+        node = self.document["nodes"][0]
+        signed = bytearray.fromhex(node["signed_map"])
+        signed[-1] ^= 1
+        node["signed_map"] = signed.hex()
+        self.write()
+        with self.assertRaises(TargetJournalError):
+            self.load()
+
+    def test_lima_registry_cannot_inherit_or_erase_a_legacy_deny(self):
+        original = self.load_ok()
+        identity = original.drain_identity(2, "aa" * 16, 1, "bb" * 16, "cc" * 16)
+        uid = os.geteuid()
+        with TargetJournal(self.directory, original.inventory_digest, initialize=True, owner_uid=uid) as journal:
+            journal.deny(identity)
+            recorded = journal.digest
+
+        self.use_signed_lima_map()
+        self.document["fence_profile"] = "pacemaker-lima-v1"
+        self.write()
+        lima = self.load_ok()
+        with self.assertRaisesRegex(TargetJournalError, "^TARGET_JOURNAL_GENESIS$"):
+            with TargetJournal(self.directory, lima.inventory_digest, owner_uid=uid):
+                pass
+        with TargetJournal(self.directory, original.inventory_digest, owner_uid=uid) as journal:
+            self.assertEqual(journal.digest, recorded)
+            self.assertEqual([state.identity for state in journal.denied()], [identity])
 
     def test_complete_registry_preserves_native_locators_and_derived_identity(self):
         registry = self.load_ok()
@@ -221,7 +301,6 @@ class TargetRegistryTests(unittest.TestCase):
         self.write()
         second = self.load_ok()
         self.assertNotEqual(first.inventory_digest, second.inventory_digest)
-        from target_journal import TargetJournal
         with TargetJournal(self.directory, first.inventory_digest, initialize=True, owner_uid=os.geteuid()):
             pass
         with self.assertRaises(TargetJournalError):

@@ -18,7 +18,8 @@ import time
 
 from target_dispatch import _authenticated_command, _bound_operation, _fresh, dispatch_target
 from target_inventory import resolve_routes
-from target_lima import LIMA_PROFILE, observe_lima_state
+from target_lima import observe_lima_state
+from target_mapping import KVM_DEPLOYMENT_PROFILE, PGRAC_LIMA_DEPLOYMENT_PROFILE_V1
 from target_native import _configfs_identity, lio_native_handles
 from target_journal import TargetJournal, TargetJournalError, _directory_fd, _uint
 from target_registry import TargetRegistry
@@ -157,12 +158,12 @@ class TargetWorker:
     def _dispatch_request(self, request):
         # load_registry verifies the common profile across all signed node maps.
         profile = self.registry.nodes[0].mapping.profile
-        if profile == "pre2-kvm-gfs2-v1":
+        if profile == KVM_DEPLOYMENT_PROFILE:
             with self._journal() as journal, self.native_factory() as (root, connection):
                 return dispatch_target(request, self.registry, journal, root, connection,
                                        startup_config=self.startup_config,
                                        closed_reconcile=self.closed_reconcile)
-        if profile != LIMA_PROFILE or self.closed_reconcile:
+        if profile != PGRAC_LIMA_DEPLOYMENT_PROFILE_V1 or self.closed_reconcile:
             raise TargetJournalError("TARGET_WORKER_PROFILE")
         with self._journal() as journal:
             document = _authenticated_command(request, self.registry, journal)

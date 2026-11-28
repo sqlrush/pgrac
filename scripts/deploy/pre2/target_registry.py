@@ -13,7 +13,9 @@ import time
 
 from target_inventory import IQN, RouteBinding, _path, _portal, _uint
 from target_journal import DrainIdentity, TargetJournalError, _canonical, _identity, _pairs
-from target_mapping import (MAX_PACKET, MapExpected, ProtectedMap, ProtectedRoute,
+from target_mapping import (KVM_DEPLOYMENT_PROFILE, LIBVIRT_FENCE_PROFILE, MAX_PACKET,
+                            PGRAC_LIMA_DEPLOYMENT_PROFILE_V1, PGRAC_LIMA_FENCE_PROFILE_V1,
+                            MapExpected, ProtectedMap, ProtectedRoute,
                             VerifierPin, _hex_digest, load_verified_map)
 
 MAX_REGISTRY_BYTES = 4 * 1024 * 1024
@@ -145,7 +147,19 @@ def load_registry(path, deadline_mono_ns, *, owner_uid=0):
                 or deadline_mono_ns <= time.monotonic_ns()):
             raise TargetJournalError("TARGET_REGISTRY_ARGUMENT")
         document = _read_owned(path, owner_uid)
-        _keys(document, {"version", "system_identifier", "mapping_generation", "map_public_key", "verifier", "nodes"})
+        keys = {"version", "system_identifier", "mapping_generation", "map_public_key", "verifier", "nodes"}
+        if type(document) is dict and "fence_profile" in document:
+            keys.add("fence_profile")
+        _keys(document, keys)
+        # Existing registries select libvirt. Only the protected local file may
+        # select Lima; a signed map cannot select its own consuming provider.
+        fence_profile = document.get("fence_profile", LIBVIRT_FENCE_PROFILE)
+        if fence_profile == LIBVIRT_FENCE_PROFILE:
+            deployment_profile = KVM_DEPLOYMENT_PROFILE
+        elif fence_profile == PGRAC_LIMA_FENCE_PROFILE_V1:
+            deployment_profile = PGRAC_LIMA_DEPLOYMENT_PROFILE_V1
+        else:
+            raise TargetJournalError("TARGET_REGISTRY_PROFILE")
         if (type(document["version"]) is not int or document["version"] != 1
                 or not _uint(document["system_identifier"], (1 << 64) - 1, 1)
                 or not _uint(document["mapping_generation"], (1 << 64) - 1, 1)
@@ -164,7 +178,7 @@ def load_registry(path, deadline_mono_ns, *, owner_uid=0):
                     or not re.fullmatch(r"(?:[0-9a-f]{2})+", item["signed_map"])):
                 raise TargetJournalError("TARGET_REGISTRY_NODE")
             expected = MapExpected(document["system_identifier"], item["node_id"], document["mapping_generation"],
-                                   item["protected_set_digest"], key)
+                                   item["protected_set_digest"], key, deployment_profile)
             mapping = load_verified_map(verifier, expected, bytes.fromhex(item["signed_map"]), deadline_mono_ns)
             common = (mapping.database_uuid, mapping.storage_uuid, mapping.authority_uuid,
                       mapping.hypervisor_uuid, mapping.profile)
