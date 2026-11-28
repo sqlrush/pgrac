@@ -665,6 +665,9 @@ UT_TEST(test_fence_lease_uses_monotonic_time)
 	attach_epoch();
 	marker.fence_epoch = cluster_epoch_get_current();
 	cluster_write_fence_refresh_from_marker(&marker, 200);
+	mono_us = 99;
+	UT_ASSERT(!cluster_write_fence_allowed());
+	mono_us = 100;
 	wall_us += 30000000;
 	UT_ASSERT(cluster_write_fence_allowed());
 	wall_us -= 60000000;
@@ -676,6 +679,9 @@ UT_TEST(test_fence_lease_uses_monotonic_time)
 	mono_us = 0;
 	UT_ASSERT(!cluster_write_fence_allowed());
 	mono_us = wall_us = 100;
+	UT_ASSERT(cluster_write_fence_allowed());
+	cluster_write_fence_revoke_lease();
+	UT_ASSERT(!cluster_write_fence_allowed());
 }
 
 UT_TEST(test_passive_fence_snapshot_retains_expiry_without_mutation)

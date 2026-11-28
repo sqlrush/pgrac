@@ -814,6 +814,7 @@ extern void cluster_write_fence_shmem_register(void);
  *	token is left untouched so its lease ages out (fail-closed) if no authority
  *	returns.
  */
+extern void cluster_write_fence_revoke_lease(void);
 extern void cluster_write_fence_refresh_from_marker(const ClusterFenceMarker *m,
 													uint64 lease_expire_us);
 extern void cluster_write_fence_note_minority_marker(void);

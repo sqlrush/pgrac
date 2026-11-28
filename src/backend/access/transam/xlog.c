@@ -260,6 +260,7 @@
 #include "cluster/cluster_wal_retained_cut.h" /* PGRAC: S07 retention lower */
 #include "cluster/cluster_wal_thread.h"
 #include "cluster/cluster_initdb_base.h"
+#include "cluster/cluster_storage_quorum.h"
 #include "cluster/cluster_wal_writer.h" /* PGRAC: durable group-flush promise */
 #include "cluster/cluster_backup.h" /* PGRAC: spec-6.5 durable backup WAL pin */
 #include "cluster/cluster_tt_durable.h" /* PGRAC: spec-4.8 D1 crash-left ACTIVE resolution */
@@ -854,7 +855,8 @@ static void AdvanceXLInsertBuffer(XLogRecPtr upto, TimeLineID tli,
 								  bool opportunistic);
 static bool XLogWrite(XLogwrtRqst WriteRqst, TimeLineID tli, bool flexible);
 #ifdef USE_PGRAC_CLUSTER
-static void ClusterWALWaitForWriter(TimeLineID tli, TimestampTz *wait_started);
+static void ClusterWALNoteWriterWait(uint64 *wait_started);
+static void ClusterWALWaitForWriter(TimeLineID tli, uint64 *wait_started);
 #endif
 static bool InstallXLogFileSegment(XLogSegNo *segno, char *tmppath,
 								   bool find_free, XLogSegNo max_segno,
@@ -2037,7 +2039,7 @@ AdvanceXLInsertBuffer(XLogRecPtr upto, TimeLineID tli, bool opportunistic)
 	XLogPageHeader NewPage;
 	int			npages pg_attribute_unused() = 0;
 #ifdef USE_PGRAC_CLUSTER
-	TimestampTz publish_wait_started = 0;
+	uint64 publish_wait_started = 0;
 #endif
 
 	LWLockAcquire(WALBufMappingLock, LW_EXCLUSIVE);
@@ -2107,8 +2109,7 @@ AdvanceXLInsertBuffer(XLogRecPtr upto, TimeLineID tli, bool opportunistic)
 					WriteRqst.Flush = 0;
 					if (!XLogWrite(WriteRqst, tli, false)) {
 #ifdef USE_PGRAC_CLUSTER
-						if (publish_wait_started == 0)
-							publish_wait_started = GetCurrentTimestamp();
+						ClusterWALNoteWriterWait(&publish_wait_started);
 #endif
 					}
 					LWLockRelease(WALWriteLock);
@@ -2353,6 +2354,24 @@ XLogCheckpointNeeded(XLogSegNo new_segno)
 }
 
 #ifdef USE_PGRAC_CLUSTER
+/* XLogWrite returns false only for RECONFIG_WAIT. Preserve the same
+ * budget even when authority recovers between a failed write and its retry. */
+static void
+ClusterWALNoteWriterWait(uint64 *wait_started)
+{
+	uint64 now;
+
+	now = cluster_storage_quorum_now_us();
+	if (now == 0 || now < *wait_started)
+		ereport(PANIC, (errmsg("native WAL flush wait clock unavailable"),
+						errdetail("PGRAC_FAMILY=WAL_THREAD PGRAC_REASON=FLUSH_RECONFIG_CLOCK")));
+	if (*wait_started == 0)
+		*wait_started = now;
+	if (now - *wait_started >= 10 * USECS_PER_SEC)
+		ereport(PANIC, (errmsg("native WAL flush reconfiguration wait did not complete"),
+						errdetail("PGRAC_FAMILY=WAL_THREAD PGRAC_REASON=FLUSH_RECONFIG_HANG")));
+}
+
 /* PGRAC: only a healthy same-writer reconfiguration is waitable. This never
  * authorizes I/O; XLogWrite rechecks before I/O and after fsync.
  * Callers may already be in a native outer critical section (commit or WAL
@@ -2361,7 +2380,7 @@ XLogCheckpointNeeded(XLogSegNo new_segno)
  * second hang envelope is retained across retries, not renewed by each race.
  * Author: SqlRush <sqlrush@gmail.com> */
 static void
-ClusterWALWaitForWriter(TimeLineID tli, TimestampTz *wait_started)
+ClusterWALWaitForWriter(TimeLineID tli, uint64 *wait_started)
 {
 	if (!cluster_enabled || !cluster_shared_config)
 		return;
@@ -2369,25 +2388,16 @@ ClusterWALWaitForWriter(TimeLineID tli, TimestampTz *wait_started)
 	Assert(!LWLockHeldByMeInMode(WALBufMappingLock, LW_EXCLUSIVE));
 	for (;;) {
 		ClusterControlRootResult result = cluster_wal_writer_ready(tli);
-		TimestampTz now;
 
-		if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY
-			&& result != CLUSTER_CONTROL_ROOT_RECONFIG_WAIT)
+		if (result == CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+			return;
+		if (result != CLUSTER_CONTROL_ROOT_RECONFIG_WAIT)
 			ereport(PANIC,
 					(errmsg("native WAL flush lost writer authority"),
 					 errdetail(
 						 "PGRAC_FAMILY=WAL_THREAD PGRAC_REASON=FLUSH_AUTHORITY_UNPROVEN result=%d",
 						 (int)result)));
-		if (result == CLUSTER_CONTROL_ROOT_OK_PRIMARY && *wait_started == 0)
-			return;
-		now = GetCurrentTimestamp();
-		if (*wait_started == 0)
-			*wait_started = now;
-		if (TimestampDifferenceExceeds(*wait_started, now, 10000))
-			ereport(PANIC, (errmsg("native WAL flush reconfiguration wait did not complete"),
-							errdetail("PGRAC_FAMILY=WAL_THREAD PGRAC_REASON=FLUSH_RECONFIG_HANG")));
-		if (result == CLUSTER_CONTROL_ROOT_OK_PRIMARY)
-			return;
+		ClusterWALNoteWriterWait(wait_started);
 		(void)WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 20,
 						WAIT_EVENT_RECONFIG_FENCE_WAIT);
 		ResetLatch(MyLatch);
@@ -2905,7 +2915,7 @@ XLogFlush(XLogRecPtr record)
 	XLogwrtRqst WriteRqst;
 	TimeLineID	insertTLI = XLogCtl->InsertTimeLineID;
 #ifdef USE_PGRAC_CLUSTER
-	TimestampTz publish_wait_started = 0;
+	uint64 publish_wait_started = 0;
 #endif
 
 	/*
@@ -3036,8 +3046,7 @@ XLogFlush(XLogRecPtr record)
 		if (!XLogWrite(WriteRqst, insertTLI, false)) {
 			LWLockRelease(WALWriteLock);
 #ifdef USE_PGRAC_CLUSTER
-			if (publish_wait_started == 0)
-				publish_wait_started = GetCurrentTimestamp();
+			ClusterWALNoteWriterWait(&publish_wait_started);
 #endif
 			continue;
 		}
@@ -3114,7 +3123,7 @@ XLogBackgroundFlush(void)
 	int			flushbytes;
 	TimeLineID	insertTLI;
 #ifdef USE_PGRAC_CLUSTER
-	TimestampTz publish_wait_started = 0;
+	uint64 publish_wait_started = 0;
 #endif
 
 	/* XLOG doesn't need flushing during recovery */
@@ -3226,8 +3235,7 @@ XLogBackgroundFlush(void)
 		if (completed)
 			break;
 #ifdef USE_PGRAC_CLUSTER
-		if (publish_wait_started == 0)
-			publish_wait_started = GetCurrentTimestamp();
+		ClusterWALNoteWriterWait(&publish_wait_started);
 #endif
 	}
 

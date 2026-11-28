@@ -101,6 +101,7 @@
 #include "cluster/cluster_elog.h"		 /* CLUSTER_LOG (best-effort logging) */
 #include "cluster/cluster_epoch.h"		 /* spec-4.12b D2/D5: current-epoch upper-bound Assert */
 #include "cluster/cluster_epoch_ballot.h"
+#include "cluster_control_bootstrap_private.h"
 #include "cluster/cluster_guc.h" /* cluster_enabled */
 #include "cluster/cluster_inject.h"
 #include "cluster/cluster_replacement_request.h"
@@ -193,6 +194,7 @@ typedef struct ClusterQvotecShmem {
 	pg_atomic_uint64 diagnostic_cycle_started_mono_us;
 	pg_atomic_uint64 diagnostic_cycle_finished_mono_us;
 	pg_atomic_uint64 diagnostic_phase_started_mono_us;
+	uint64 prior_unchanged_us; /* Published with the immutable prior_exit. */
 } ClusterQvotecShmem;
 
 StaticAssertDecl(sizeof(ClusterQvotecShmem) == CLUSTER_QVOTEC_SHMEM_BYTES,
@@ -489,29 +491,34 @@ static QvotecSlotProgress qvotec_slot_progress[CLUSTER_MAX_VOTING_DISKS][CLUSTER
 static bool
 qvotec_slot_is_fresh(const QvotecSlotProgress *progress, uint64 mono_us, uint64 timeout_us)
 {
-	return progress->last_progress_mono_us != 0 && mono_us >= progress->last_progress_mono_us
-		   && mono_us - progress->last_progress_mono_us < timeout_us;
+	return mono_us != 0 && (timeout_us == 0
+		   || (progress->last_progress_mono_us != 0 && mono_us >= progress->last_progress_mono_us
+			   && mono_us - progress->last_progress_mono_us < timeout_us));
 }
 
 static void
 qvotec_observe_slot(QvotecSlotProgress *progress, const ClusterVotingSlot *slot,
 					uint64 mono_us, uint64 wall_us, uint64 timeout_us)
 {
-	bool changed = progress->incarnation != slot->incarnation
-				   || progress->generation != slot->generation;
+	bool new_identity = progress->incarnation != slot->incarnation;
 
 	if (mono_us == 0)
 		return;
+	/* Preserve the raw CRC-covered image when the decision projection is
+	 * restored, including an older image returned by a disk. */
+	progress->heartbeat_ts_us = slot->heartbeat_ts_us;
+	if (progress->initialized && !new_identity && slot->generation < progress->generation)
+		return;
 	if ((slot->flags & CLUSTER_VOTING_SLOT_FLAG_ALIVE) == 0)
 		progress->last_progress_mono_us = 0;
-	else if (progress->initialized ? changed
-			 : slot->heartbeat_ts_us != 0 && (wall_us <= slot->heartbeat_ts_us
-					|| wall_us - slot->heartbeat_ts_us <= timeout_us))
+	else if (progress->initialized
+				 ? new_identity || slot->generation > progress->generation
+				 : slot->heartbeat_ts_us != 0 && (wall_us <= slot->heartbeat_ts_us
+						|| wall_us - slot->heartbeat_ts_us <= timeout_us))
 		progress->last_progress_mono_us = mono_us;
 	progress->initialized = true;
 	progress->incarnation = slot->incarnation;
 	progress->generation = slot->generation;
-	progress->heartbeat_ts_us = slot->heartbeat_ts_us;
 }
 
 
@@ -591,7 +598,23 @@ qvotec_publish_quorum_state(uint32 state)
 	qvotec_admission_publish_end(sequence);
 }
 
+/* A poll with an untrustworthy clock cannot extend either local authority. */
 static void
+qvotec_abort_poll_clock(uint64 sequence)
+{
+	qvotec_admission_note_loss();
+	cluster_write_fence_revoke_lease();
+	pg_atomic_write_u64(&QvotecShmem->lease_expire_at_us, 0);
+	pg_atomic_write_u64(&QvotecShmem->admission_lease_expires_us, 0);
+	pg_atomic_write_u32(&QvotecShmem->quorum_state, CLUSTER_QVOTEC_QUORUM_LOST);
+	cluster_reconfig_bootstrap_revoke();
+	cluster_reconfig_formation_qvotec_clear_observed();
+	cluster_reconfig_formation_qvotec_publish_disk_snapshot(NULL);
+	qvotec_admission_publish_end(sequence);
+	cluster_write_fence_authority_cache_invalidate();
+}
+
+static bool
 qvotec_publish_poll_lease(uint64 now_us)
 {
 	uint64 duration_us
@@ -604,10 +627,15 @@ qvotec_publish_poll_lease(uint64 now_us)
 		= now_us != 0 && now_us <= monotonic_at && now_us <= UINT64_MAX - duration_us
 			  ? now_us + duration_us
 			  : 0;
-	uint64 reported_loss = pg_atomic_exchange_u64(&QvotecShmem->admission_lease_loss_reported, 0);
+	uint64 reported_loss;
 
-	if (reported_loss || previous_mono == 0 || now_us < previous_mono
-		|| monotonic_at >= previous_expiry || monotonic_at >= monotonic_expiry)
+	if (monotonic_expiry == 0 || monotonic_at >= monotonic_expiry || now_us < previous_mono) {
+		qvotec_abort_poll_clock(sequence);
+		return false;
+	}
+	reported_loss = pg_atomic_exchange_u64(&QvotecShmem->admission_lease_loss_reported, 0);
+
+	if (reported_loss || previous_mono == 0 || monotonic_at >= previous_expiry)
 		qvotec_admission_note_loss();
 
 	pg_atomic_write_u64(&QvotecShmem->last_poll_ts_us, now_us);
@@ -615,6 +643,7 @@ qvotec_publish_poll_lease(uint64 now_us)
 	pg_atomic_write_u64(&QvotecShmem->admission_lease_sampled_us, monotonic_at);
 	pg_atomic_write_u64(&QvotecShmem->admission_lease_expires_us, monotonic_expiry);
 	qvotec_admission_publish_end(sequence);
+	return true;
 }
 
 /*
@@ -969,6 +998,7 @@ cluster_qvotec_shmem_init(void)
 		cluster_qvotec_mailbox_restart_reset(&QvotecShmem->mailbox);
 		pg_atomic_init_u32(&QvotecShmem->prior_exit_state, 0);
 		QvotecShmem->prior_exit_pad = 0;
+		QvotecShmem->prior_unchanged_us = 0;
 		memset(&QvotecShmem->prior_exit, 0, sizeof(QvotecShmem->prior_exit));
 		pg_atomic_init_u64(&QvotecShmem->wakeup_latch, 0);
 		pg_atomic_init_u64(&QvotecShmem->admission_sequence, 0);
@@ -1216,17 +1246,12 @@ cluster_qvotec_prior_exit_observe(uint32 node_id, uint64 prior_incarnation,
 }
 
 /*
- * PGRAC (S9P2-05): the boot's own pre-heartbeat snapshot proves `prior_incarnation`
- * of this node dead at now_us only when every configured slot names exactly
- * that incarnation (live, frozen or closed) and its last heartbeat is older
- * than both min_dead_us and this node's write lease: an old instance still
- * running would have lost its commit lease by then.  An old instance still
- * heartbeating meets the Q6 newer-self refusal instead.  Refusal clears the
- * output.  Author: SqlRush <sqlrush@gmail.com>
+ * PGRAC: only the interval witnessed before the first self-slot write
+ * counts toward the predecessor's death threshold and write lease.
  */
 bool
 cluster_qvotec_prior_death_observe(uint32 node_id, uint64 prior_incarnation,
-								   uint64 observing_incarnation, uint64 now_us, uint64 min_dead_us,
+								   uint64 observing_incarnation, uint64 min_dead_us,
 								   ClusterQvotecPriorExitObservation *out)
 {
 	const ClusterQvotecPriorExitObservation *observed;
@@ -1257,7 +1282,8 @@ cluster_qvotec_prior_death_observe(uint32 node_id, uint64 prior_incarnation,
 			|| (slot->flags
 				& ~(CLUSTER_VOTING_SLOT_FLAG_ALIVE | CLUSTER_VOTING_SLOT_FLAG_WRITE_FROZEN))
 				   != 0
-			|| slot->heartbeat_ts_us > now_us || now_us - slot->heartbeat_ts_us <= dead_us
+			|| slot->heartbeat_ts_us == 0 || QvotecShmem->prior_unchanged_us == 0
+			|| QvotecShmem->prior_unchanged_us < dead_us
 			|| slot->crc32c != cluster_voting_disk_compute_crc32c(slot))
 			return false;
 	}
@@ -3542,6 +3568,7 @@ qvotec_poll_once(void)
 	uint64 authority_sequence = UINT64_MAX;
 	uint64 authority_sampled_us = 0;
 	uint64 fence_lease_expire;
+	bool lease_published;
 	ClusterFenceMarker authority_disk_markers[CLUSTER_MAX_VOTING_DISKS];
 	ClusterFenceDiskVoteState authority_disk_states[CLUSTER_MAX_VOTING_DISKS];
 	struct stat authority_disk_stats[CLUSTER_MAX_VOTING_DISKS];
@@ -3551,6 +3578,8 @@ qvotec_poll_once(void)
 	uint64 observed_max_fence_epoch = 0;
 	ClusterQuorumDecision decision;
 	uint64 wall_us;
+	uint64 read_mono_us;
+	uint64 post_io_mono_us;
 	uint64 now_us;
 	uint64 heartbeat_timeout_us;
 	int i;
@@ -3652,7 +3681,7 @@ qvotec_poll_once(void)
 
 	/* Always update the lease + last_poll_ts so the backend helper
 	 * sees recent liveness even on the single-node short-circuit. */
-	qvotec_publish_poll_lease(now_us);
+	lease_published = qvotec_publish_poll_lease(now_us);
 
 	/*
 	 * spec-4.12 D4: pick up a pending fence-marker submit from LMON (latch-woke
@@ -3697,14 +3726,13 @@ qvotec_poll_once(void)
 	apply_lease_winner.owner_node_id = -1;
 	have_apply_lease_request = cluster_mrp_qvotec_poll_apply_lease_request(&apply_lease_request);
 
-	if (qvotec_n_disks == 0 || now_us == 0) {
-		/* Without a local clock we cannot distinguish an old self-slot
-		 * from a serving peer. Leave the durable slots untouched. */
-		if (now_us == 0)
-			qvotec_publish_quorum_state(CLUSTER_QVOTEC_QUORUM_LOST);
-		cluster_reconfig_formation_qvotec_publish_disk_snapshot(NULL);
-		if (renew_authority)
-			cluster_write_fence_authority_cache_invalidate();
+	if (qvotec_n_disks == 0 || !lease_published) {
+		if (lease_published) {
+			cluster_reconfig_formation_qvotec_publish_disk_snapshot(NULL);
+			if (renew_authority)
+				cluster_write_fence_authority_cache_invalidate();
+		}
+poll_reject_pending:
 		/* Single-node compat: no disks, no quorum to decide.  Hold
 		 * quorum_state at INITIALIZING so any explicit consumer that
 		 * does check it stays fail-closed (per Q4 v0.2 default). */
@@ -3862,6 +3890,7 @@ qvotec_poll_once(void)
 	}
 	memset(qvotec_slot_matrix, 0,
 		   sizeof(ClusterVotingSlot) * CLUSTER_MAX_VOTING_DISKS * CLUSTER_MAX_NODES);
+	read_mono_us = now_us;
 	for (i = 0; i < qvotec_n_disks; i++) {
 		ClusterFenceMarker slot_markers[CLUSTER_MAX_NODES];
 		ClusterVotingDiskIoState slot_states[CLUSTER_MAX_NODES];
@@ -3875,9 +3904,16 @@ qvotec_poll_once(void)
 		 * a transient failure recovers, but do NOT ignore write
 		 * failures — they must propagate into the decide() input. */
 		io_states[i] = CLUSTER_VOTING_DISK_IO_OK;
-		if (cluster_shared_config)
+		if (cluster_shared_config) {
 			cluster_voting_disk_read_slots(qvotec_fds[i], i, 0, CLUSTER_MAX_NODES,
 										   &qvotec_slot_matrix[i * CLUSTER_MAX_NODES], slot_states);
+			post_io_mono_us = cluster_storage_quorum_now_us();
+			if (post_io_mono_us < read_mono_us) {
+				qvotec_abort_poll_clock(qvotec_admission_publish_begin(false));
+				goto poll_reject_pending;
+			}
+			read_mono_us = post_io_mono_us;
+		}
 
 		for (node = 0; node < CLUSTER_MAX_NODES; node++) {
 			ClusterVotingSlot *cell = &qvotec_slot_matrix[i * CLUSTER_MAX_NODES + node];
@@ -3886,6 +3922,19 @@ qvotec_poll_once(void)
 			rrc = cluster_shared_config
 					  ? slot_states[node]
 					  : cluster_voting_disk_read_slot(qvotec_fds[i], i, node, cell);
+			if (rrc == CLUSTER_VOTING_DISK_IO_OK && cell->generation != 0
+				&& io_states[i] == CLUSTER_VOTING_DISK_IO_OK) {
+				if (!cluster_shared_config) {
+					post_io_mono_us = cluster_storage_quorum_now_us();
+					if (post_io_mono_us < read_mono_us) {
+						qvotec_abort_poll_clock(qvotec_admission_publish_begin(false));
+						goto poll_reject_pending;
+					}
+					read_mono_us = post_io_mono_us;
+				}
+				qvotec_observe_slot(&qvotec_slot_progress[i][node], cell, read_mono_us,
+									wall_us, heartbeat_timeout_us);
+			}
 			if (renew_authority) {
 				if (rrc == CLUSTER_VOTING_DISK_IO_OK) {
 					memcpy(&slot_markers[node], cell->_reserved1, sizeof(ClusterFenceMarker));
@@ -4125,6 +4174,11 @@ qvotec_poll_once(void)
 	/* ---- 2. decide BEFORE writing self slot ---- */
 	/* Project validated slot copies into the observer's clock domain for the
 	 * decision. Restore their original bytes before durable evidence use. */
+	post_io_mono_us = cluster_storage_quorum_now_us();
+	if (post_io_mono_us < read_mono_us) {
+		qvotec_abort_poll_clock(qvotec_admission_publish_begin(false));
+		goto poll_reject_pending;
+	}
 	for (i = 0; i < qvotec_n_disks; i++) {
 		if (io_states[i] != CLUSTER_VOTING_DISK_IO_OK)
 			continue;
@@ -4134,14 +4188,15 @@ qvotec_poll_once(void)
 
 			if (slot->generation == 0)
 				continue;
-			qvotec_observe_slot(progress, slot, now_us, wall_us, heartbeat_timeout_us);
-			slot->heartbeat_ts_us = qvotec_slot_is_fresh(progress, now_us, heartbeat_timeout_us)
-									? progress->last_progress_mono_us : 0;
+			slot->heartbeat_ts_us = 0;
+			if (slot->generation == progress->generation
+				&& qvotec_slot_is_fresh(progress, post_io_mono_us, heartbeat_timeout_us))
+				slot->heartbeat_ts_us = progress->last_progress_mono_us;
 		}
 	}
 	(void)decide_quorum_view(qvotec_slot_matrix, io_states, (uint32)qvotec_n_disks,
 							 CLUSTER_MAX_NODES, (uint32)cluster_node_id, qvotec_self_incarnation,
-							 now_us, heartbeat_timeout_us, &decision);
+							 post_io_mono_us, heartbeat_timeout_us, &decision);
 	for (i = 0; i < qvotec_n_disks; i++) {
 		if (io_states[i] != CLUSTER_VOTING_DISK_IO_OK)
 			continue;
@@ -4691,7 +4746,12 @@ qvotec_poll_once(void)
 	 */
 	{
 		uint32 node;
+		uint64 publish_mono_us = cluster_storage_quorum_now_us();
 
+		if (publish_mono_us < post_io_mono_us) {
+			qvotec_abort_poll_clock(qvotec_admission_publish_begin(false));
+			return;
+		}
 		qvotec_diagnostic_phase_enter(QVOTEC_DIAG_BOOTSTRAP);
 		cluster_reconfig_bootstrap_publish_begin();
 		for (node = 0; node < CLUSTER_MAX_NODES; node++) {
@@ -4723,7 +4783,8 @@ qvotec_poll_once(void)
 			fresh = (decision.alive_bitmap[node / 8] & (uint8)(1u << (node % 8))) != 0
 					&& best_slot != NULL && io_states[best_disk] == CLUSTER_VOTING_DISK_IO_OK
 					&& (best_slot->flags & CLUSTER_VOTING_SLOT_FLAG_ALIVE) != 0
-					&& qvotec_slot_is_fresh(&qvotec_slot_progress[best_disk][node], now_us,
+					&& best_gen == qvotec_slot_progress[best_disk][node].generation
+					&& qvotec_slot_is_fresh(&qvotec_slot_progress[best_disk][node], publish_mono_us,
 											heartbeat_timeout_us);
 			cluster_reconfig_record_observed_fresh_alive((int32)node, fresh);
 			if (formation_scan && cluster_conf_lookup_node((int32)node) != NULL) {
@@ -4835,9 +4896,42 @@ qvotec_open_disks(void)
 }
 
 
-/* PGRAC: the real pre-heartbeat predecessor read, shared by Main and the
- * actual-file unit adapter. Keep legacy ghost classification unchanged.
+/* PGRAC: capture a common unchanged interval across all configured disks
+ * before QVOTEC can overwrite any predecessor slot.
  * Author: SqlRush <sqlrush@gmail.com> */
+static void
+qvotec_observe_prior_window(uint64 required_us)
+{
+	uint64 started = cluster_storage_quorum_now_us();
+	uint64 sampled = started;
+	uint64 interval = Min((uint64)cluster_quorum_poll_interval_ms * 1000, UINT64_C(1000000));
+
+	if (started == 0 || interval == 0 || required_us == 0)
+		ereport(FATAL, (errmsg("cannot time prior voting observation")));
+	do {
+		uint64 previous = sampled;
+
+		pg_usleep((long)Min(interval, required_us - (sampled - started)));
+		CHECK_FOR_INTERRUPTS();
+		/* Sample before reading any endpoint so slow reads cannot lengthen
+		 * the witnessed interval for a disk that was checked earlier. */
+		sampled = cluster_storage_quorum_now_us();
+		if (sampled == 0 || sampled <= previous)
+			ereport(FATAL, (errmsg("prior voting observation lacks monotonic progress")));
+		for (int d = 0; d < qvotec_n_disks; d++) {
+			ClusterVotingSlot current;
+			const ClusterVotingSlot *prior = &QvotecShmem->prior_exit.slots[d];
+
+			if (cluster_voting_disk_read_slot(qvotec_fds[d], d, cluster_node_id, &current)
+					!= CLUSTER_VOTING_DISK_IO_OK
+				|| memcmp(prior, &current, sizeof(current)) != 0)
+				ereport(FATAL, (errmsg("prior voting slot changed or became unreadable during startup"),
+								errdetail("Node %d, voting disk %d.", cluster_node_id, d)));
+		}
+	} while (sampled - started < required_us);
+	QvotecShmem->prior_unchanged_us = sampled - started;
+}
+
 static void
 qvotec_probe_prior_slots(void)
 {
@@ -4859,7 +4953,9 @@ qvotec_probe_prior_slots(void)
 	if (qvotec_n_disks > 0 && cluster_node_id >= 0 && (uint32)cluster_node_id < CLUSTER_MAX_NODES) {
 		uint64 heartbeat_timeout_us = (uint64)cluster_quorum_poll_interval_ms * 2 * 1000ULL;
 		uint64 now_us = (uint64)GetCurrentTimestamp();
-		bool ghost_fresh = false;
+		bool prior_alive = false;
+		bool have_prior = false;
+		bool all_closed = true;
 		int d;
 
 		for (d = 0; d < qvotec_n_disks; d++) {
@@ -4883,8 +4979,11 @@ qvotec_probe_prior_slots(void)
 			}
 			if (cluster_shared_config)
 				QvotecShmem->prior_exit.slots[d] = probe;
+			if (probe.generation == 0 || probe.flags != 0)
+				all_closed = false;
 			if (probe.generation == 0)
 				continue;
+			have_prior = true;
 			if (!(probe.flags & CLUSTER_VOTING_SLOT_FLAG_ALIVE))
 				continue;
 			/* Start the observation before ghost backoff, so an unchanged
@@ -4896,15 +4995,18 @@ qvotec_probe_prior_slots(void)
 			/* Stale ALIVE still means unclean death, never clean exit. */
 			if (QvotecShmem != NULL)
 				pg_atomic_write_u32(&QvotecShmem->prior_unclean_death, 1);
-			if (probe.heartbeat_ts_us == 0)
-				continue;
-			if (now_us > probe.heartbeat_ts_us
-				&& (now_us - probe.heartbeat_ts_us) > heartbeat_timeout_us)
-				continue;
-			ghost_fresh = true;
+			prior_alive = true;
 		}
-		if (ghost_fresh) {
-			ereport(LOG, (errmsg("qvotec: prior-incarnation self-slot still fresh, "
+		if (have_prior && cluster_shared_config
+			&& !(all_closed && cluster_control_bootstrap_clean_restart())) {
+			uint64 lease_us
+				= (uint64)cluster_quorum_poll_interval_ms * QVOTEC_LEASE_POLL_PERIODS * 1000;
+			uint64 cssd_us
+				= (uint64)cluster_cssd_dead_deadband_factor * cluster_cssd_heartbeat_interval_ms * 1000;
+
+			qvotec_observe_prior_window(Max(lease_us, cssd_us));
+		} else if (prior_alive) {
+			ereport(LOG, (errmsg("qvotec: prior-incarnation self-slot marked ALIVE, "
 								 "waiting %lu ms for it to age out before first "
 								 "poll (avoids fast-restart Q6 newer-self FATAL)",
 								 (unsigned long)(heartbeat_timeout_us / 1000ULL))));
@@ -5529,7 +5631,6 @@ bool
 cluster_qvotec_prior_death_observe(uint32 node_id pg_attribute_unused(),
 								   uint64 prior_incarnation pg_attribute_unused(),
 								   uint64 observing_incarnation pg_attribute_unused(),
-								   uint64 now_us pg_attribute_unused(),
 								   uint64 min_dead_us pg_attribute_unused(),
 								   ClusterQvotecPriorExitObservation *out)
 {

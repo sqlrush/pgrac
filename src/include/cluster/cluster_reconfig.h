@@ -763,6 +763,17 @@ extern bool cluster_reconfig_get_observed_fresh_alive(int32 node_id);
 extern void cluster_reconfig_bootstrap_publish_begin(void);
 extern void cluster_reconfig_bootstrap_publish_in_quorum(bool in_quorum);
 extern void cluster_reconfig_bootstrap_publish_end(void);
+/* The poll owner can lose its clock before reading any new slot evidence. */
+static inline void
+cluster_reconfig_bootstrap_revoke(void)
+{
+	cluster_reconfig_bootstrap_publish_begin();
+	cluster_reconfig_bootstrap_publish_in_quorum(false);
+	for (int node = 0; node < CLUSTER_MAX_NODES; node++)
+		cluster_reconfig_record_observed_fresh_alive(node, false);
+	cluster_reconfig_bootstrap_publish_end();
+}
+
 extern bool cluster_reconfig_bootstrap_proof_node(int32 node_id, uint64 *out_incarnation);
 
 /*
@@ -822,16 +833,16 @@ extern ClusterJoinMarkerSubmitResult
 cluster_reconfig_submit_join_marker(int32 target_node, const ClusterJoinCommitMarker *m);
 extern bool cluster_reconfig_submit_join_marker_async(ClusterMarkerAsync *a, int32 target_node,
 													  const ClusterJoinCommitMarker *m,
-													  ClusterMarkerAsyncKind kind, TimestampTz now);
+													  ClusterMarkerAsyncKind kind, uint64 now);
 extern bool
 cluster_reconfig_submit_replacement_marker_v3_async(ClusterMarkerAsync *a, int32 target_node,
 													const ClusterReplacementCommitMarkerV3 *marker,
-													ClusterMarkerAsyncKind kind, TimestampTz now);
+													ClusterMarkerAsyncKind kind, uint64 now);
 extern bool cluster_reconfig_verify_replacement_committed_closed_async(ClusterMarkerAsync *a,
 																	   int32 target_node,
-																	   TimestampTz now);
+																	   uint64 now);
 extern ClusterMarkerPollResult cluster_reconfig_poll_join_marker_async(ClusterMarkerAsync *a,
-																	   TimestampTz now,
+																	   uint64 now,
 																	   uint32 *out_result,
 																	   uint64 *out_elapsed_us);
 extern bool

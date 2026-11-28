@@ -700,8 +700,29 @@ advance_deadband_tick(void)
 		UT_ASSERT_EQ(cluster_cssd_get_peer_state(1), CLUSTER_CSSD_PEER_ALIVE);
 		mono_now = 0;
 		break;
-	default:
+	case 6:
+		UT_ASSERT_EQ(cluster_cssd_get_peer_state(1), CLUSTER_CSSD_PEER_UNKNOWN);
+		UT_ASSERT_EQ(cluster_cssd_get_peer_state(2), CLUSTER_CSSD_PEER_UNKNOWN);
+		UT_ASSERT_EQ(cluster_cssd_get_alive_peer_count(), 0);
+		mono_now = 200000000;
+		break;
+	case 7:
+		UT_ASSERT_EQ(cluster_cssd_get_peer_state(1), CLUSTER_CSSD_PEER_UNKNOWN);
+		UT_ASSERT_EQ(cluster_cssd_get_peer_state(2), CLUSTER_CSSD_PEER_UNKNOWN);
+		env.source_node_id = 1;
+		env.payload_length = sizeof(hb);
+		cluster_cssd_dispatch_heartbeat(&env, &hb);
+		break;
+	case 8:
 		UT_ASSERT_EQ(cluster_cssd_get_peer_state(1), CLUSTER_CSSD_PEER_ALIVE);
+		UT_ASSERT_EQ(cluster_cssd_get_peer_state(2), CLUSTER_CSSD_PEER_UNKNOWN);
+		mono_now += 2999999;
+		break;
+	case 9:
+		UT_ASSERT_EQ(cluster_cssd_get_peer_state(2), CLUSTER_CSSD_PEER_SUSPECTED);
+		mono_now++;
+		break;
+	default:
 		UT_ASSERT_EQ(cluster_cssd_get_peer_state(2), CLUSTER_CSSD_PEER_DEAD);
 		ShutdownRequestPending = true;
 		break;

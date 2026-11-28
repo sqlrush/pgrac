@@ -2218,6 +2218,7 @@ ClusterGcsBlockPhase
 cluster_gcs_block_phase_for_tag(BufferTag tag)
 {
 	int static_master;
+	ClusterCssdPeerState peer_state;
 
 	if (!cluster_pcm_is_active())
 		return GCS_BLOCK_NORMAL;
@@ -2303,8 +2304,12 @@ cluster_gcs_block_phase_for_tag(BufferTag tag)
 	 * instance recovery: its committed WAL is on shared storage and no
 	 * merged-materialization proof is needed for its blocks.
 	 */
-	if (static_master == cluster_node_id
-		|| cluster_cssd_get_peer_state(static_master) != CLUSTER_CSSD_PEER_DEAD)
+	if (static_master == cluster_node_id)
+		return GCS_BLOCK_NORMAL;
+	peer_state = cluster_cssd_get_peer_state(static_master);
+	if (peer_state == CLUSTER_CSSD_PEER_UNKNOWN)
+		return GCS_BLOCK_RECOVERING;
+	if (peer_state != CLUSTER_CSSD_PEER_DEAD)
 		return GCS_BLOCK_NORMAL;
 
 	/*

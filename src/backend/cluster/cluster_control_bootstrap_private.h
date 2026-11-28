@@ -169,6 +169,8 @@ extern void cluster_control_bootstrap_prepare(const char *pgdata, const char *sh
 											  uint32 node_id, bool reset,
 											  ClusterControlBootstrapPrepared *out);
 
+extern bool cluster_control_bootstrap_clean_restart(void);
+
 /* Postmaster's actual WAL-thread initialization must reobserve the successful
  * early preparation before putting this read-only reference in shared memory.
  * FATAL when unprepared, changed, misrouted or called from a child. */

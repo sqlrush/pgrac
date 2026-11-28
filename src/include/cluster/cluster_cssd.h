@@ -140,10 +140,18 @@ typedef enum ClusterCssdStatus {
 typedef enum ClusterCssdPeerState {
 	CLUSTER_CSSD_PEER_ALIVE = 0,
 	CLUSTER_CSSD_PEER_SUSPECTED = 1,
-	CLUSTER_CSSD_PEER_DEAD = 2
+	CLUSTER_CSSD_PEER_DEAD = 2,
+	CLUSTER_CSSD_PEER_UNKNOWN = 3 /* no current clock-backed evidence */
 } ClusterCssdPeerState;
 
-#define CLUSTER_CSSD_PEER_STATE_LAST CLUSTER_CSSD_PEER_DEAD
+/* Existing serving paths permit SUSPECTED during the deadband. */
+static inline bool
+cluster_cssd_peer_may_serve(ClusterCssdPeerState state)
+{
+	return state == CLUSTER_CSSD_PEER_ALIVE || state == CLUSTER_CSSD_PEER_SUSPECTED;
+}
+
+#define CLUSTER_CSSD_PEER_STATE_LAST CLUSTER_CSSD_PEER_UNKNOWN
 
 
 /*
@@ -222,6 +230,8 @@ typedef struct ClusterCssdOutboundSlot {
  */
 typedef struct ClusterCssdPeerStateShmem {
 	pg_atomic_uint32 state;
+	pg_atomic_uint64 recv_clock_generation;
+	pg_atomic_uint64 state_clock_generation;
 	pg_atomic_uint64 last_heartbeat_recv_at_us;
 	pg_atomic_uint64 last_heartbeat_recv_wall_us; /* TimestampTz for SQL */
 	pg_atomic_uint64 last_heartbeat_send_at_us;
@@ -256,6 +266,11 @@ typedef struct ClusterCssdShmem {
 	 * trigger SUSPECTED/DEAD transitions before the monotonic grace deadline.
 	 * = monotonic time at READY + (cssd_dead_deadband_factor × cssd_heartbeat_interval_ms × 1000) */
 	uint64 first_tick_grace_until_us;
+	/* Clock failures invalidate earlier positive and negative peer evidence.
+	 * Only CSSD writes the scan baseline; readers and receivers can report loss. */
+	pg_atomic_uint64 clock_loss_generation;
+	uint64 scan_clock_generation;
+	uint64 scan_clock_recovered_at_us;
 
 	/* Aggregate counters (across all peers). */
 	pg_atomic_uint64 total_heartbeat_send_count;

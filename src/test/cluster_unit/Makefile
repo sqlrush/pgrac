@@ -5258,6 +5258,13 @@ test_cluster_qvotec_initial_trace.inc: $(top_srcdir)/src/backend/cluster/cluster
 	     END { if (found != 1 || capture) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
+test_cluster_qvotec_slot_progress.inc: $(top_srcdir)/src/backend/cluster/cluster_qvotec.c Makefile
+	awk '/^typedef struct QvotecSlotProgress$$/ { emit=1; types++ } \
+	     /^qvotec_observe_slot\(/ { observe=1; observers++ } \
+	     emit { print } observe && /^}$$/ { emit=0; observe=0 } \
+	     END { if (types != 1 || observers != 1 || emit) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
 test_cluster_qvotec_bootstrap_publish.inc: $(top_srcdir)/src/backend/cluster/cluster_qvotec.c Makefile
 	awk '/cluster_reconfig_bootstrap_publish_begin\(\);/ { emit=1; begin++ } \
 	     emit { print } /cluster_reconfig_bootstrap_publish_end\(\);/ { emit=0; end++ } \
@@ -5266,6 +5273,7 @@ test_cluster_qvotec_bootstrap_publish.inc: $(top_srcdir)/src/backend/cluster/clu
 
 test_cluster_quorum_decision: test_cluster_quorum_decision.c unit_test.h \
 		test_cluster_qvotec_bootstrap_publish.inc test_cluster_qvotec_initial_trace.inc \
+		test_cluster_qvotec_slot_progress.inc \
 		$(CLUSTER_VERSION_O) $(CLUSTER_QUORUM_DECISION_O)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< \
 		$(CLUSTER_VERSION_O) $(CLUSTER_QUORUM_DECISION_O) -o $@
@@ -8652,7 +8660,7 @@ test_cluster_wal_publish_tail.inc: $(top_srcdir)/src/backend/access/transam/xlog
 # and scheduler boundaries are supplied by the real-file C fixture.
 test_cluster_wal_publish_callers.inc: $(top_srcdir)/src/backend/access/transam/xlog.c Makefile
 	awk '/^AdvanceXLInsertBuffer\(/ { print "static void"; emit=1; count++ } \
-	     /^ClusterWALWaitForWriter\(/ { print "static void"; emit=1 } \
+	     /^ClusterWALNoteWriterWait\(/ || /^ClusterWALWaitForWriter\(/ { print "static void"; emit=1 } \
 	     /^XLogFlush\(/ { print "void"; emit=1; count++ } \
 	     /^XLogBackgroundFlush\(/ { print "bool"; emit=1; count++ } \
 	     emit { print } /^}/ { emit=0 } END { if (count != 3) exit 1 }' $< > $@.tmp

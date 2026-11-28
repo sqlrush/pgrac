@@ -42,6 +42,8 @@
  */
 #include "postgres.h"
 
+#include "cluster/cluster_storage_quorum.h"
+
 #include "miscadmin.h"
 #include "storage/ipc.h"
 #include "storage/latch.h"
@@ -313,7 +315,7 @@ cluster_node_remove_submit_marker(const ClusterRemovalMarker *m)
 bool
 cluster_node_remove_submit_marker_async(ClusterMarkerAsync *a, const ClusterRemovalMarker *m,
 										ClusterMarkerAsyncKind kind, int32 target_node,
-										TimestampTz now)
+										uint64 now)
 {
 	int wait_ms;
 
@@ -333,7 +335,7 @@ cluster_node_remove_submit_marker_async(ClusterMarkerAsync *a, const ClusterRemo
 }
 
 ClusterMarkerPollResult
-cluster_node_remove_poll_marker_async(ClusterMarkerAsync *a, TimestampTz now, uint32 *out_result,
+cluster_node_remove_poll_marker_async(ClusterMarkerAsync *a, uint64 now, uint32 *out_result,
 									  uint64 *out_elapsed_us)
 {
 	if (nr_state == NULL || a == NULL)
@@ -433,13 +435,13 @@ nr_write_marker(int phase, int32 node_id, uint64 remove_epoch, uint64 removed_in
 				uint64 removal_event_id)
 {
 	ClusterRemovalMarker m;
-	TimestampTz now;
+	uint64 now;
 	uint32 result = CLUSTER_REMOVAL_MARKER_SUBMIT_FAILED;
 	uint64 elapsed_us = 0;
 	ClusterMarkerPollResult pr;
 	ClusterMarkerAsyncKind kind;
 
-	now = GetCurrentTimestamp();
+	now = cluster_storage_quorum_now_us();
 	kind = nr_marker_phase_kind(phase);
 
 	if (nr_marker_async.has_staged_event

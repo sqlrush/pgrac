@@ -1922,6 +1922,14 @@ UT_TEST(test_reconfig_lmon_tick_dedups_same_event_id)
 	ut_peer_state[1] = CLUSTER_CSSD_PEER_DEAD;
 	ut_dead_generation = 1;
 
+	/* A third member with unavailable CSSD evidence prevents this
+	 * otherwise qualifying death from driving a partial survivor set. */
+	ut_declared_set[2] = true;
+	ut_peer_state[2] = CLUSTER_CSSD_PEER_UNKNOWN;
+	cluster_reconfig_lmon_tick();
+	UT_ASSERT_EQ(cluster_reconfig_get_apply_counter(), 0);
+	ut_peer_state[2] = CLUSTER_CSSD_PEER_ALIVE;
+
 	/* First tick: should fire (apply_counter 0 → 1). */
 	cluster_reconfig_lmon_tick();
 	first_apply = cluster_reconfig_get_apply_counter();
@@ -3999,6 +4007,13 @@ UT_TEST(test_clean_leave_suppresses_late_joiner_classification_and_progress)
 		UT_ASSERT_EQ(ut_xid_stripe_join_progress_calls, 1);
 		UT_ASSERT(state->self_join_deadline_us != 0);
 		first_deadline = state->self_join_deadline_us;
+		UT_ASSERT_EQ(first_deadline, formation_mono_us
+					 + (uint64)cluster_join_convergence_timeout_ms * 1000);
+		formation_wall_us += INT64_C(86400000000);
+		cluster_reconfig_lmon_tick();
+		UT_ASSERT_EQ(state->self_join_failed, 0);
+		formation_wall_us -= INT64_C(172800000000);
+		cluster_reconfig_lmon_tick();
 		UT_ASSERT_EQ(state->self_join_failed, 0);
 
 		/* An already-classified joiner still must not drive a second
@@ -4006,7 +4021,7 @@ UT_TEST(test_clean_leave_suppresses_late_joiner_classification_and_progress)
 		 * absolute deadline remains armed and is never refreshed. */
 		ut_clean_leave_in_progress = true;
 		cluster_reconfig_lmon_tick();
-		UT_ASSERT_EQ(ut_xid_stripe_join_progress_calls, 1);
+		UT_ASSERT_EQ(ut_xid_stripe_join_progress_calls, 3);
 		UT_ASSERT_EQ(state->self_join_deadline_us, first_deadline);
 		UT_ASSERT_EQ(state->self_join_failed, 0);
 		fflush(stdout);
