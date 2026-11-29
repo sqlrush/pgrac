@@ -218,6 +218,10 @@ cluster_cancel_token_consume(void)
 {
 	bool consumed = test_cancel_token_pending;
 
+	if (consumed && test_wait_latch_delivers_cancel) {
+		UT_ASSERT(test_wait_snapshot.active && test_wfg_live);
+		UT_ASSERT_EQ(test_wait_snapshot.wait_seq, test_wfg_waiter.wait_seq);
+	}
 	test_cancel_token_pending = false;
 	return consumed;
 }
@@ -1395,6 +1399,27 @@ UT_TEST(test_current_mx_source_wait_consumes_deadlock_token_after_cleanup)
 	assert_slot_clean();
 }
 
+UT_TEST(test_current_mx_consumes_victim_token_delivered_during_last_wait_slice)
+{
+	ClusterTTStatusKey source = test_source_key();
+	uint64 deadline_mono_us = 0;
+
+	reset_fixture();
+	test_scripted_clock = true;
+	test_advance_by_wait_slice = true;
+	test_wait_latch_delivers_cancel = true;
+	UT_ASSERT_EQ(cluster_tx_enqueue_wait_current_mx(&source, 1000, &deadline_mono_us),
+				 CLUSTER_TXW_DEADLOCK);
+	UT_ASSERT_EQ(test_wait_latch_calls, 1);
+	UT_ASSERT_EQ(test_clock_ms * 1000, deadline_mono_us);
+	UT_ASSERT(!test_cancel_token_pending);
+	UT_ASSERT_EQ(pg_atomic_read_u64(&ClusterTxw->timeout_count), 0);
+	UT_ASSERT_EQ(test_wait_clear_calls, 1);
+	UT_ASSERT_EQ(test_wfg_exact_cancel_calls, 1);
+	UT_ASSERT(!test_wfg_live);
+	assert_slot_clean();
+}
+
 UT_TEST(test_current_mx_active_poll_retries_without_dormant_source)
 {
 	ClusterTTStatusKey source = test_source_key();
@@ -2006,7 +2031,7 @@ UT_TEST(test_wait_snapshot_unavailable_and_invalid_are_not_empty)
 int
 main(void)
 {
-	UT_PLAN(50);
+	UT_PLAN(53);
 	UT_RUN(test_wait_snapshot_copies_real_source_and_target_without_mutation);
 	UT_RUN(test_wait_snapshot_truncation_is_not_empty);
 	UT_RUN(test_wait_snapshot_unavailable_and_invalid_are_not_empty);
@@ -2035,6 +2060,7 @@ main(void)
 	UT_RUN(test_hint_waker_matches_source_discriminant_only);
 	UT_RUN(test_current_mx_waker_counts_only_current_source);
 	UT_RUN(test_current_mx_source_wait_consumes_deadlock_token_after_cleanup);
+	UT_RUN(test_current_mx_consumes_victim_token_delivered_during_last_wait_slice);
 	UT_RUN(test_current_mx_active_poll_retries_without_dormant_source);
 	UT_RUN(test_backend_exit_cleans_exact_target_and_allows_procno_reuse);
 	UT_RUN(test_backend_exit_cleans_exact_source_and_allows_procno_reuse);

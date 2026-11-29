@@ -558,7 +558,9 @@ cluster_tx_enqueue_wait_internal(const ClusterTTStatusKey *holder_key, int effec
 				(void)WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, wait_ms,
 								WAIT_EVENT_GES_TX_ENQUEUE_WAIT);
 				CHECK_FOR_INTERRUPTS();
-				result = CLUSTER_TXW_RETRY;
+				/* A victim signal can wake this slice. Consume it while this
+				 * wait_seq is still published for exact token matching. */
+				result = cluster_cancel_token_consume() ? CLUSTER_TXW_DEADLOCK : CLUSTER_TXW_RETRY;
 				break;
 			}
 

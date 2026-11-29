@@ -11114,20 +11114,21 @@ cluster_heap_writer_wait_target(const ClusterTxLocator *locator, LockWaitPolicy 
 		if (remaining_ms == 0)
 			goto expired;
 		waited = cluster_tx_enqueue_wait_exact(&canonical, remaining_ms, &reason);
-		if (waited == CLUSTER_TXW_TIMEOUT
-			|| cluster_heap_writer_wait_remaining_ms(deadline_us) == 0)
+		if (waited == CLUSTER_TXW_TIMEOUT)
 			goto expired;
 		if (waited == CLUSTER_TXW_DEADLOCK)
 			ereport(ERROR, (errcode(ERRCODE_T_R_DEADLOCK_DETECTED), errmsg("deadlock detected")));
 		if (waited != CLUSTER_TXW_RESOLVED)
 			goto unprovable;
+		/* Preserve the exact failure if wait cleanup crossed the deadline.
+		 * Check the remaining budget before starting the terminal proof. */
+		if (cluster_heap_writer_wait_remaining_ms(deadline_us) == 0)
+			goto expired;
 		/* A wake/tick is not a terminal status, and the wait API deliberately
 		 * returns no visibility verdict. Re-resolve the same canonical proof. */
 		outcome = cluster_tx_resolve_exact(&canonical, CLUSTER_TX_RESOLVE_ROW_WAIT, &resolution,
 										   &reason);
 	}
-	if (*deadline_us != 0 && cluster_heap_writer_wait_remaining_ms(deadline_us) == 0)
-		goto expired;
 	if (!cluster_tx_locator_reply_matches(&canonical, &resolution.locator_echo)
 		|| (outcome != CLUSTER_TX_COMMITTED && outcome != CLUSTER_TX_ABORTED)
 		|| !cluster_tx_outcome_proof_is_valid(outcome, resolution.proof_kind)
@@ -11136,6 +11137,8 @@ cluster_heap_writer_wait_target(const ClusterTxLocator *locator, LockWaitPolicy 
 			reason = CLUSTER_TX_RESOLVE_PROTOCOL;
 		goto unprovable;
 	}
+	if (*deadline_us != 0 && cluster_heap_writer_wait_remaining_ms(deadline_us) == 0)
+		goto expired;
 	proof->evidence = CLUSTER_VIS_EVIDENCE_REMOTE;
 	proof->status
 		= outcome == CLUSTER_TX_COMMITTED ? CLUSTER_TT_STATUS_COMMITTED : CLUSTER_TT_STATUS_ABORTED;
