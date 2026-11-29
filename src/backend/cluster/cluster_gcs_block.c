@@ -17513,11 +17513,24 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(
 					diagnostic_stage = "round-capacity-wait";
 					wait_result = cluster_pcm_lock_wait_for_capacity_exact(
 						&resource, gate.formation, capacity_membership_generation);
-					capacity_ended_us = gcs_block_pcm_x_monotonic_us();
+					if (wait_result == RESOURCE_X_APPLY_APPLIED) {
+						/* The slot is only a hint. A temporarily unavailable
+						 * session sample still belongs to this pre-round wait. */
+						do {
+							wait_result = gcs_block_resource_x_gate_session_recheck_result(
+								&resource, &gate, master_node, master_session);
+							if (!cluster_membership_cut_generation_current(capacity_membership_generation)
+								|| !cluster_semantic_activation_recheck(&admission))
+								wait_result = RESOURCE_X_APPLY_STALE;
+							if (wait_result == RESOURCE_X_APPLY_BAD_STATE)
+								gcs_block_resource_x_observation_pause();
+						} while (wait_result == RESOURCE_X_APPLY_BAD_STATE);
+					}
 					if (wait_result != RESOURCE_X_APPLY_APPLIED) {
 						result = wait_result;
 						break;
 					}
+					capacity_ended_us = gcs_block_pcm_x_monotonic_us();
 					if (capacity_ended_us < capacity_began_us
 						|| capacity_ended_us == UINT64_MAX) {
 						result = RESOURCE_X_APPLY_INVALID;
@@ -17532,14 +17545,6 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(
 					if (absolute_deadline_us_io != NULL)
 						*absolute_deadline_us_io = absolute_deadline_us;
 					wait_diagnostic.threshold_us = absolute_deadline_us;
-					wait_result = gcs_block_resource_x_gate_session_recheck_result(
-						&resource, &gate, master_node, master_session);
-					if (!cluster_semantic_activation_recheck(&admission))
-						wait_result = RESOURCE_X_APPLY_STALE;
-					if (wait_result != RESOURCE_X_APPLY_APPLIED) {
-						result = wait_result;
-						break;
-					}
 					/* Re-enter the original buffer and KO observations. The
 					 * capacity hint itself grants no entry or write authority. */
 					continue;

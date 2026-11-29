@@ -9847,8 +9847,14 @@ test_cluster_pcm_capacity_consumer.inc: $(top_srcdir)/src/backend/cluster/cluste
 	     END { if (begin != 1 || end != 1 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
+test_cluster_pcm_capacity_reporter.inc: $(top_srcdir)/src/backend/storage/buffer/bufmgr.c Makefile
+	awk '/^cluster_bufmgr_resource_x_writer_report_failure\(/ { print "static void"; emit=1; count++ } \
+	     emit { print } /^}/ { emit=0 } END { if (count != 1 || emit) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
 test_cluster_pcm_grd_capacity: test_cluster_pcm_grd_capacity.c test_cluster_pcm_lock.c \
 		test_cluster_pcm_lock test_cluster_pcm_capacity_helpers.inc test_cluster_pcm_capacity_consumer.inc \
+		test_cluster_pcm_capacity_reporter.inc \
 		$(top_srcdir)/src/include/cluster/cluster_pcm_lock.h $(top_srcdir)/src/include/utils/wait_event.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) \
 		-DGCS_BLOCK_SOURCE_PATH='"$(top_srcdir)/src/backend/cluster/cluster_gcs_block.c"' \
@@ -9862,7 +9868,7 @@ test_cluster_pcm_grd_capacity: test_cluster_pcm_grd_capacity.c test_cluster_pcm_
 clean distclean maintainer-clean: clean-pcm-grd-capacity
 .PHONY: clean-pcm-grd-capacity
 clean-pcm-grd-capacity:
-	rm -f test_cluster_pcm_capacity_helpers.inc test_cluster_pcm_capacity_consumer.inc
+	rm -f test_cluster_pcm_capacity_helpers.inc test_cluster_pcm_capacity_consumer.inc test_cluster_pcm_capacity_reporter.inc
 
 # spec-2.36a C1/D5a: the real cluster_pcm_own object is linked against a
 # fake shmem region.  The test also reads the production bufmgr source through
