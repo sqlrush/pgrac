@@ -347,8 +347,10 @@ static int recovery_resolve_calls = 0;
 /* The crash model has no shared filesystem. One owner regression exercises
  * the real resident and smgr against two real, independently opened inodes. */
 int
-cluster_undo_runtime_shared_path_resolve(uint8 owner, uint32 segment, char *buf, size_t len)
+cluster_undo_runtime_shared_path_resolve(uint8 owner, uint32 segment, char *buf, size_t len,
+										 bool *selected)
 {
+	*selected = native_header_path != NULL;
 	if (native_header_path == NULL || owner != 1 || segment != 1)
 		return -1;
 	return strlcpy(buf, native_header_path, len) < len ? 0 : -1;
@@ -361,7 +363,7 @@ cluster_undo_path_resolve(ClusterUndoPathIntent intent, uint8 owner_instance, ui
 	int ret;
 
 	if (native_header_path != NULL && intent == CLUSTER_UNDO_PATH_RUNTIME_SHARED)
-		return cluster_undo_runtime_shared_path_resolve(owner_instance, segment_id, buf, buf_size);
+		return strlcpy(buf, native_header_path, buf_size) < buf_size ? 0 : -1;
 	if (intent == CLUSTER_UNDO_PATH_RECOVERY_SHARED) {
 		recovery_resolve_calls++;
 		if (!recovery_scope_active)
@@ -521,6 +523,19 @@ model_dup(int fd)
 	return fd;
 }
 
+static int native_stat_error;
+
+static int
+native_lstat(const char *path, struct stat *st)
+{
+	if (native_stat_error != 0) {
+		errno = native_stat_error;
+		return -1;
+	}
+	return lstat(path, st);
+}
+
+#define lstat native_lstat
 #undef pg_pwrite
 #define pg_pwrite model_pwrite
 #undef pg_pread
@@ -528,6 +543,7 @@ model_dup(int fd)
 #define close model_close
 #define dup model_dup
 #include "../../backend/cluster/storage/cluster_undo_smgr.c"
+#undef lstat
 #undef dup
 #undef close
 #undef pg_pwrite
@@ -870,7 +886,10 @@ resident_flush_refused(ClusterUndoBlock0Pin *pin, const PGAlignedBlock *successo
 	return refused;
 }
 
-UT_TEST(test_replaced_file_refuses_resident_flush_and_keeps_wal_debt)
+typedef enum NativeHeaderFault { REPLACED, DENIED, IO_FAILED, SHORT_FILE } NativeHeaderFault;
+
+static void
+check_resident_flush_refusal(NativeHeaderFault fault)
 {
 	char directory[] = "/tmp/pgrac-undo-header-XXXXXX";
 	char path[MAXPGPATH], saved[MAXPGPATH];
@@ -912,16 +931,22 @@ UT_TEST(test_replaced_file_refuses_resident_flush_and_keeps_wal_debt)
 	flush.write.expected.generation = (ClusterUndoBlock0Generation){ true, 1 };
 	UT_ASSERT_NOT_NULL(cluster_undo_block0_inventory_pin_image(&pin, &flush.write.expected));
 
-	UT_ASSERT_EQ(rename(path, saved), 0);
 	replacement = before;
-	((UndoSegmentHeaderData *)replacement.data)->tail_block = 17;
-	UT_ASSERT(cluster_undo_segment_header_seal(replacement.data));
-	named_fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
-	UT_ASSERT(named_fd >= 0);
-	UT_ASSERT_EQ(ftruncate(named_fd, UNDO_SEGMENT_SIZE_BYTES), 0);
-	UT_ASSERT_EQ(pwrite(named_fd, replacement.data, BLCKSZ, 0), BLCKSZ);
-	UT_ASSERT_EQ(close(named_fd), 0);
+	if (fault == REPLACED) {
+		UT_ASSERT_EQ(rename(path, saved), 0);
+		((UndoSegmentHeaderData *)replacement.data)->tail_block = 17;
+		UT_ASSERT(cluster_undo_segment_header_seal(replacement.data));
+		named_fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+		UT_ASSERT(named_fd >= 0);
+		UT_ASSERT_EQ(ftruncate(named_fd, UNDO_SEGMENT_SIZE_BYTES), 0);
+		UT_ASSERT_EQ(pwrite(named_fd, replacement.data, BLCKSZ, 0), BLCKSZ);
+		UT_ASSERT_EQ(close(named_fd), 0);
+	} else if (fault == SHORT_FILE)
+		UT_ASSERT_EQ(ftruncate(original_fd, BLCKSZ), 0);
+	else
+		native_stat_error = fault == DENIED ? EACCES : EIO;
 	UT_ASSERT(resident_flush_refused(&pin, &successor, &flush));
+	native_stat_error = 0;
 	UT_ASSERT(!flush.written);
 	UT_ASSERT_EQ(memcmp(resident, before.data, BLCKSZ), 0);
 	UT_ASSERT(pin.observed_generation.known && pin.observed_generation.value == 0);
@@ -935,7 +960,10 @@ UT_TEST(test_replaced_file_refuses_resident_flush_and_keeps_wal_debt)
 
 	/* Restore the original inode. A lower requested LSN must still flush
 	 * the dirty predecessor's outstanding WAL before installing generation 1. */
-	UT_ASSERT_EQ(rename(saved, path), 0);
+	if (fault == REPLACED)
+		UT_ASSERT_EQ(rename(saved, path), 0);
+	else if (fault == SHORT_FILE)
+		UT_ASSERT_EQ(ftruncate(original_fd, UNDO_SEGMENT_SIZE_BYTES), 0);
 	last_flush_lsn = InvalidXLogRecPtr;
 	cluster_undo_block0_flush_sync(&pin, successor.data, 85, false);
 	UT_ASSERT_EQ(last_flush_lsn, 90);
@@ -949,10 +977,23 @@ UT_TEST(test_replaced_file_refuses_resident_flush_and_keeps_wal_debt)
 	UT_ASSERT_EQ(rmdir(directory), 0);
 }
 
+UT_TEST(test_replaced_file_refuses_resident_flush_and_keeps_wal_debt)
+{
+	check_resident_flush_refusal(REPLACED);
+}
+
+UT_TEST(test_unverified_file_refuses_resident_flush_and_keeps_wal_debt)
+{
+	check_resident_flush_refusal(DENIED);
+	check_resident_flush_refusal(IO_FAILED);
+	check_resident_flush_refusal(SHORT_FILE);
+}
+
 int
 main(void)
 {
-	UT_PLAN(12);
+	UT_PLAN(13);
+	UT_RUN(test_unverified_file_refuses_resident_flush_and_keeps_wal_debt);
 	UT_RUN(test_replaced_file_refuses_resident_flush_and_keeps_wal_debt);
 	UT_RUN(test_checkpoint_makes_prior_header_writes_durable);
 	UT_RUN(test_write_after_checkpoint_is_left_to_the_next_checkpoint);

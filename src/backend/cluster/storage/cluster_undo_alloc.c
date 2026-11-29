@@ -77,9 +77,10 @@ undo_path_uses_shared_root(ClusterUndoPathIntent intent)
 
 int
 cluster_undo_runtime_shared_path_resolve(uint8 owner_instance, uint32 segment_id, char *buf,
-										 size_t buf_size)
+										 size_t buf_size, bool *selected)
 {
-	if (!undo_path_uses_shared_root(CLUSTER_UNDO_PATH_RUNTIME_SHARED))
+	*selected = undo_path_uses_shared_root(CLUSTER_UNDO_PATH_RUNTIME_SHARED);
+	if (!*selected)
 		return -1;
 	return cluster_shared_fs_undo_path_resolve(owner_instance, segment_id, buf, buf_size);
 }

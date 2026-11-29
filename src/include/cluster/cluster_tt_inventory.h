@@ -6,6 +6,7 @@
 
 #include "cluster/cluster_undo_smgr.h"
 #include "cluster/storage/cluster_undo_block0.h"
+#include "lib/ilist.h"
 
 typedef struct ClusterTTInventoryScope {
 	int64 startup_time;
@@ -37,10 +38,10 @@ typedef struct ClusterTTInventoryWrite {
 } ClusterTTInventoryWrite;
 
 /* A live CURRENT owner carries the physical writer through its resident
- * installation. The caller must retire it on all exits before dropping X. */
+ * installation. Retire each original handle before dropping X, in any order. */
 typedef struct ClusterTTInventoryFlush {
 	ClusterTTInventoryWrite write;
-	struct ClusterTTInventoryFlush *previous;
+	dlist_node registration;
 	const struct ClusterTTInventorySlotFlush *slot_patch;
 	bool written;
 } ClusterTTInventoryFlush;
@@ -61,7 +62,9 @@ cluster_undo_block0_inventory_pin_image(const ClusterUndoBlock0Pin *pin,
 										const ClusterTTInventoryImageKey *key);
 
 /* fd == -1 selects the ordinary cached descriptor. A NULL handle, or a
- * range other than one complete TT slot, uses ordinary invalidation only. */
+ * range other than one complete TT slot, uses ordinary invalidation only.
+ * A shared whole-slot request with a handle binds the physical write to the
+ * original pin's generation even when its inventory cannot be staged. */
 extern bool cluster_undo_smgr_patch_header(int fd, ClusterUndoPathIntent intent, uint32 segment_id,
 										   uint8 owner_instance, uint32 offset, const char *buf,
 										   uint32 len, ClusterTTInventorySlotFlush *patch);

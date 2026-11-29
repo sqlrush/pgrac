@@ -104,6 +104,11 @@ typedef struct ClusterUndoSmgrRecoveryFileV1 {
 	bool exists;
 } ClusterUndoSmgrRecoveryFileV1;
 
+/* Start with a zeroed file. Bind the owner read to its already-open shared
+ * file on the first call; recheck that same identity on subsequent calls. */
+extern bool cluster_undo_smgr_owner_header_file(ClusterUndoPathIntent intent, uint32 segment,
+												uint8 owner, ClusterUndoSmgrRecoveryFileV1 *file);
+
 extern bool cluster_undo_smgr_recovery_probe_v1(uint32 segment, uint8 instance,
 												ClusterUndoSmgrRecoveryFileV1 *file,
 												char block0[BLCKSZ]);

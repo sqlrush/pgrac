@@ -895,6 +895,25 @@ cluster_undo_smgr_read_block(ClusterUndoPathIntent intent pg_attribute_unused(),
 	return true;
 }
 
+static bool file_initially_replaced;
+static bool file_changed_after_read;
+
+bool
+cluster_undo_smgr_owner_header_file(ClusterUndoPathIntent intent, uint32 segment, uint8 owner,
+									ClusterUndoSmgrRecoveryFileV1 *file)
+{
+	UT_ASSERT_EQ(intent, CLUSTER_UNDO_PATH_RUNTIME_SHARED);
+	UT_ASSERT_EQ(owner, 1);
+	UT_ASSERT_EQ(segment, 1);
+	if (file_initially_replaced || (file_changed_after_read && file->exists))
+		return false;
+	*file = (ClusterUndoSmgrRecoveryFileV1){ .exists = true,
+											 .device = 8,
+											 .inode = 20,
+											 .size = UNDO_SEGMENT_SIZE_BYTES };
+	return true;
+}
+
 void
 cluster_tt_slot_note_gated_recycle_horizon(SCN horizon)
 {
@@ -1246,6 +1265,7 @@ reset_fixture(void)
 	fake_empty_result = CLUSTER_UNDO_BLOCK0_OK;
 	fake_empty_invalidates_authority = false;
 	fake_smgr_read_ok = true;
+	file_initially_replaced = file_changed_after_read = false;
 	fake_resolved_root = test_root();
 	fake_root_resolve_success_limit = -1;
 	fake_frame_result = CLUSTER_UNDO_BLOCK0_OK;
@@ -3771,6 +3791,46 @@ UT_TEST(test_live_owner_lifecycle_mutation_rebases_only_exact_current_tt_bytes)
 	UT_ASSERT(UndoSegmentFlags_is_full(current->segment_flags));
 }
 
+UT_TEST(test_lifecycle_rejects_replaced_file_before_already_or_wal)
+{
+	ClusterUndoBlock0LogicalKey key = test_key(1);
+	ClusterUndoBlock0Generation expected = { true, 7 };
+	PGAlignedBlock before, successor;
+
+	for (int operation = 0; operation < 3; operation++) {
+		for (int late = 0; late <= 1; late++) {
+			reset_fixture();
+			fake_modifier_side = CLUSTER_SEMANTIC_TARGET_SIDE;
+			fake_master = cluster_node_id;
+			fake_grant_action = CLUSTER_GRD_GRANT_NOW;
+			fake_sample_generation = expected;
+			init_recyclable_block0(before.data, 1, 1, expected.value);
+			if (operation == 1)
+				((UndoSegmentHeaderData *)before.data)->segment_state = SEGMENT_COMMITTED;
+			UT_ASSERT(cluster_undo_segment_header_seal(before.data));
+			memcpy(fake_disk_page, before.data, BLCKSZ);
+			memcpy(fake_pin_page, before.data, BLCKSZ);
+			file_initially_replaced = !late;
+			file_changed_after_read = late;
+			if (operation == 2) {
+				init_fresh_successor_block0(successor.data, 1, 1, 8);
+				UT_ASSERT_NE(cluster_undo_block0_current_live_owner_reuse_exact(
+								 &key, &expected, successor.data, 1000),
+							 CLUSTER_UNDO_BLOCK0_OK);
+			} else
+				UT_ASSERT_EQ(cluster_undo_block0_current_live_owner_recycle_exact(&key, 100,
+																				  fake_epoch, 1000),
+							 CLUSTER_UNDO_BLOCK0_RECYCLE_FAILED);
+			UT_ASSERT_EQ(reuse_wal_calls, 0);
+			UT_ASSERT_EQ(recycle_wal_calls, 0);
+			UT_ASSERT_EQ(flush_sync_calls, 0);
+			UT_ASSERT_EQ(noted_recycle_horizon, InvalidScn);
+			UT_ASSERT_EQ(memcmp(fake_disk_page, before.data, BLCKSZ), 0);
+			UT_ASSERT_EQ(memcmp(fake_pin_page, before.data, BLCKSZ), 0);
+		}
+	}
+}
+
 UT_TEST(test_recycle_retry_checks_durable_predecessor_before_repair)
 {
 	enum { DAMAGED, ZERO_SEAL, VALID };
@@ -4338,7 +4398,8 @@ UT_TEST(test_capacity_xcur_scope_cancel_error_and_scur)
 int
 main(void)
 {
-	UT_PLAN(106);
+	UT_PLAN(107);
+	UT_RUN(test_lifecycle_rejects_replaced_file_before_already_or_wal);
 	UT_RUN(test_recycle_retry_checks_durable_predecessor_before_repair);
 	UT_RUN(test_recycle_bound_is_published_before_segment_can_be_wiped);
 	UT_RUN(test_first_publication_deny_preserves_private_bytes_and_can_retry);

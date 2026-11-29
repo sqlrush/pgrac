@@ -1953,8 +1953,10 @@ cluster_undo_block0_flush_sync_capacity_body(ClusterUndoBlock0Pin *pin, const ch
 		&& cluster_undo_block0_inventory_pin_image(pin, &inventory->write.expected) != NULL) {
 		if (!cluster_undo_smgr_write_inventory_header(inventory, &sealed))
 			ereport(ERROR, (errmsg("could not flush undo block zero")));
-	} else if (!cluster_undo_smgr_write_block(meta->resolved_root.intent, meta->logical.segment_id,
-											  meta->logical.owner_instance, 0, sealed.data, true))
+	} else if ((inventory != NULL && inventory->write.expected.file.exists)
+			   || !cluster_undo_smgr_write_block(
+				   meta->resolved_root.intent, meta->logical.segment_id,
+				   meta->logical.owner_instance, 0, sealed.data, true))
 		ereport(ERROR, (errmsg("could not flush undo block zero")));
 
 	cluster_undo_capacity_write_mark();

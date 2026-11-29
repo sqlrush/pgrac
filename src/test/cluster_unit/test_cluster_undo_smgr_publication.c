@@ -162,10 +162,12 @@ cluster_undo_block0_header_write_unlock(uint32 acquired)
 	header_locked = false;
 }
 static bool accept_checkpoint_debt;
+static int checkpoint_calls;
 bool
 cluster_undo_block0_note_unsynced_header(uint32 segment pg_attribute_unused(),
 	uint8 owner pg_attribute_unused(), ClusterUndoPathIntent intent pg_attribute_unused())
 {
+	checkpoint_calls++;
 	return accept_checkpoint_debt;
 }
 
@@ -332,8 +334,10 @@ cluster_undo_path_resolve(ClusterUndoPathIntent intent pg_attribute_unused(), ui
 static bool shared_route_available = true;
 
 int
-cluster_undo_runtime_shared_path_resolve(uint8 owner, uint32 segment, char *path, size_t capacity)
+cluster_undo_runtime_shared_path_resolve(uint8 owner, uint32 segment, char *path, size_t capacity,
+										 bool *selected)
 {
+	*selected = true;
 	if (!shared_route_available)
 		return -1;
 	return cluster_undo_path_resolve(CLUSTER_UNDO_PATH_RUNTIME_SHARED, owner, segment, path,
@@ -349,11 +353,24 @@ cluster_undo_segment_header_identity_ok(const char *blockbuf,
 }
 
 #undef pg_pwrite
+static int header_stat_error;
+static int
+test_lstat(const char *path, struct stat *st)
+{
+	if (header_stat_error != 0) {
+		errno = header_stat_error;
+		return -1;
+	}
+	return lstat(path, st);
+}
+
+#define lstat test_lstat
 #define pg_pwrite test_product_pwrite
 #undef pg_pread
 #define pg_pread test_product_pread
 #define close test_product_close
 #include "../../backend/cluster/storage/cluster_undo_smgr.c"
+#undef lstat
 #undef close
 #undef pg_pwrite
 #undef pg_pread
@@ -1146,7 +1163,7 @@ UT_TEST(test_header_range_writer_preserves_other_slots_under_whole_page_lock)
 	header->tt_slots[47].wrap = 9;
 	header->tt_slots[47].status = TT_SLOT_ACTIVE;
 	/* A zero-checksum legacy page can be updated, never qualified by reading. */
-	write_segment_file(path, page.data, BLCKSZ);
+	write_segment_file(path, page.data, UNDO_SEGMENT_SIZE_BYTES);
 	fd = open(path, O_RDWR);
 	UT_ASSERT(fd >= 0);
 	terminal = header->tt_slots[4];
@@ -1195,7 +1212,7 @@ UT_TEST(test_torn_header_range_write_remains_corrupt_and_blocks_next_patch)
 	resolve_final(path);
 	cluster_undo_segment_make_header_bytes(1, 1, page.data);
 	((PageHeader)page.data)->pd_checksum = pg_checksum_page(page.data, 0);
-	write_segment_file(path, page.data, BLCKSZ);
+	write_segment_file(path, page.data, UNDO_SEGMENT_SIZE_BYTES);
 	fd = open(path, O_RDWR);
 	UT_ASSERT(fd >= 0);
 	header_write_expected = pwrite_half = true;
@@ -1217,35 +1234,52 @@ UT_TEST(test_torn_header_range_write_remains_corrupt_and_blocks_next_patch)
 }
 
 static void
-initialize_inventory_file(ClusterUndoBlock0ResolvedRoot *root, char path[MAXPGPATH])
+reset_inventory_bank(void)
+{
+	free(inventory_memory);
+	inventory_memory = NULL;
+	cluster_tt_slot_shmem_init();
+	cluster_tt_slot_confirm_clean_start(false, 0);
+}
+
+static void
+initialize_inventory_segment(uint32 segment, ClusterTTInventoryImageKey *key, PGAlignedBlock *page,
+							 char path[MAXPGPATH])
 {
 	ClusterUndoRootDescriptorV1 descriptor = { .descriptor_incarnation = 1,
 											   .root_kind = CLUSTER_UNDO_ROOT_KIND_SHARED,
 											   .owner_node = -1,
 											   .root_uuid = { 1 },
 											   .system_identifier = 1 };
+	ClusterUndoBlock0ResolvedRoot root;
 	struct stat file;
-	TTSlot *slot = &((UndoSegmentHeaderData *)original_header.data)->tt_slots[0];
+	TTSlot *slot = &((UndoSegmentHeaderData *)page->data)->tt_slots[0];
 
-	cluster_tt_slot_shmem_init();
-	cluster_tt_slot_confirm_clean_start(false, 0);
 	UT_ASSERT(cluster_undo_root_namespace_id(1, 0, &descriptor.namespace_id));
 	UT_ASSERT(cluster_undo_root_descriptor_resolve(&descriptor, CLUSTER_UNDO_PATH_RUNTIME_SHARED, 1,
-												   1, root));
-	UT_ASSERT(cluster_tt_inventory_local_scope(root, &observed_key.scope));
-	observed_key.segment_id = 1;
-	observed_key.generation = (ClusterUndoBlock0Generation){ true, 0 };
-	cluster_undo_segment_make_header_bytes(1, 1, original_header.data);
+												   segment, &root));
+	UT_ASSERT(cluster_tt_inventory_local_scope(&root, &key->scope));
+	key->segment_id = segment;
+	key->generation = (ClusterUndoBlock0Generation){ true, 0 };
+	cluster_undo_segment_make_header_bytes(segment, 1, page->data);
 	slot->xid = 701;
 	slot->status = TT_SLOT_ACTIVE;
-	UT_ASSERT(cluster_undo_segment_header_seal(original_header.data));
-	resolve_final(path);
-	write_segment_file(path, original_header.data, UNDO_SEGMENT_SIZE_BYTES);
+	UT_ASSERT(cluster_undo_segment_header_seal(page->data));
+	UT_ASSERT_EQ(cluster_undo_path_resolve(root.intent, 1, segment, path, MAXPGPATH), 0);
+	write_segment_file(path, page->data, UNDO_SEGMENT_SIZE_BYTES);
 	UT_ASSERT_EQ(stat(path, &file), 0);
-	observed_key.file = (ClusterUndoSmgrRecoveryFileV1){ .exists = true,
-														 .device = file.st_dev,
-														 .inode = file.st_ino,
-														 .size = file.st_size };
+	key->file = (ClusterUndoSmgrRecoveryFileV1){ .exists = true,
+												 .device = file.st_dev,
+												 .inode = file.st_ino,
+												 .size = file.st_size };
+}
+
+static void
+initialize_inventory_file(ClusterUndoBlock0ResolvedRoot *root, char path[MAXPGPATH])
+{
+	reset_inventory_bank();
+	initialize_inventory_segment(1, &observed_key, &original_header, path);
+	*root = observed_key.scope.root;
 }
 
 UT_TEST(test_shared_header_writers_invalidate_inventory_at_real_io)
@@ -1476,14 +1510,244 @@ UT_TEST(test_unqualified_header_writers_refuse_replaced_cache)
 	remove_if_present(path);
 }
 
-static ClusterUndoBlock0Pin patch_owner;
-static const PGAlignedBlock *patch_frame;
+static ClusterUndoBlock0Pin patch_owners[2];
+static const PGAlignedBlock *patch_frames[2];
 
 const PGAlignedBlock *
 cluster_undo_block0_inventory_pin_image(const ClusterUndoBlock0Pin *pin,
 										const ClusterTTInventoryImageKey *key)
 {
-	return pin == &patch_owner && key->segment_id == observed_key.segment_id ? patch_frame : NULL;
+	for (size_t i = 0; i < lengthof(patch_owners); i++) {
+		if (pin == &patch_owners[i] && key->segment_id == i + 1)
+			return patch_frames[i];
+	}
+	return NULL;
+}
+
+UT_TEST(test_slot_owner_generation_is_checked_before_any_write)
+{
+	enum { CACHED, DEDICATED, COLD_CACHE, STALE_PIN };
+	ClusterUndoBlock0ResolvedRoot root;
+	PGAlignedBlock disk;
+	char path[MAXPGPATH];
+	TTSlot next;
+
+	initialize_inventory_file(&root, path);
+	next = ((UndoSegmentHeaderData *)original_header.data)->tt_slots[0];
+	next.xid++;
+	for (int scenario = CACHED; scenario <= STALE_PIN; scenario++) {
+		ClusterTTInventorySlotFlush patch = { 0 };
+		int fd = cluster_undo_smgr_header_writer_open(root.intent, 1, 1);
+		int sync_before = fsync_calls, checkpoint_before = checkpoint_calls;
+		unsigned writes_before = header_writes;
+
+		UT_ASSERT(fd >= 0);
+		disk = original_header;
+		((UndoSegmentHeaderData *)disk.data)->wrap_count = scenario == STALE_PIN ? 0 : 1;
+		UT_ASSERT(cluster_undo_segment_header_seal(disk.data));
+		UT_ASSERT_EQ(pwrite(fd, disk.data, BLCKSZ, 0), BLCKSZ);
+		patch.flush.write.expected = observed_key;
+		patch.pin = &patch_owners[0];
+		patch_owners[0].observed_generation = observed_key.generation;
+		if (scenario == STALE_PIN)
+			patch_owners[0].observed_generation.value++;
+		patch_frames[0] = &original_header;
+		if (scenario == COLD_CACHE)
+			cluster_undo_smgr_fd_cache_reset();
+		accept_checkpoint_debt = scenario == DEDICATED;
+		header_write_expected = true;
+		UT_ASSERT(!cluster_undo_smgr_patch_header(scenario == DEDICATED ? fd : -1, root.intent, 1,
+												  1, offsetof(UndoSegmentHeaderData, tt_slots),
+												  (const char *)&next, sizeof(next), &patch));
+		header_write_expected = false;
+		accept_checkpoint_debt = false;
+		UT_ASSERT_EQ(header_writes, writes_before);
+		UT_ASSERT_EQ(checkpoint_calls, checkpoint_before);
+		UT_ASSERT_EQ(fsync_calls, sync_before);
+		check_named_header(path, &disk);
+		UT_ASSERT_NULL(patch.flush.write.owner);
+		cluster_undo_smgr_finish_inventory_header(&patch.flush, NULL, NULL, NULL);
+		UT_ASSERT_EQ(close(fd), 0);
+	}
+	patch_frames[0] = NULL;
+	cluster_undo_smgr_fd_cache_reset();
+	remove_if_present(path);
+}
+
+UT_TEST(test_owner_predecessor_file_tracks_the_descriptor_that_supplied_the_page)
+{
+	ClusterUndoBlock0ResolvedRoot root;
+	ClusterUndoSmgrRecoveryFileV1 original = { 0 }, reopened = { 0 };
+	ClusterTTInventorySlotFlush patch = { 0 };
+	TTSlot next;
+	PGAlignedBlock readback;
+	char path[MAXPGPATH], saved[MAXPGPATH];
+	int old_fd;
+
+	initialize_inventory_file(&root, path);
+	((UndoSegmentHeaderData *)original_header.data)->segment_state = SEGMENT_RECYCLABLE;
+	UT_ASSERT(cluster_undo_segment_header_seal(original_header.data));
+	old_fd = open(path, O_RDWR);
+	UT_ASSERT(old_fd >= 0);
+	UT_ASSERT_EQ(pwrite(old_fd, original_header.data, BLCKSZ, 0), BLCKSZ);
+	UT_ASSERT(cluster_undo_smgr_read_block(root.intent, 1, 1, 0, readback.data));
+	UT_ASSERT(cluster_undo_smgr_owner_header_file(root.intent, 1, 1, &original));
+	stage_test_image(&original_header);
+	check_staged_slot(true);
+	UT_ASSERT(snprintf(saved, sizeof(saved), "%s.old", path) < (int)sizeof(saved));
+	UT_ASSERT_EQ(rename(path, saved), 0);
+	write_segment_file(path, original_header.data, UNDO_SEGMENT_SIZE_BYTES);
+	/* Identical valid block-zero bytes cannot establish file identity. */
+	UT_ASSERT(cluster_undo_smgr_read_block(root.intent, 1, 1, 0, readback.data));
+	UT_ASSERT_EQ(memcmp(readback.data, original_header.data, BLCKSZ), 0);
+	UT_ASSERT(!cluster_undo_smgr_owner_header_file(root.intent, 1, 1, &original));
+	check_staged_slot(false);
+	UT_ASSERT(cluster_undo_smgr_read_block(root.intent, 1, 1, 0, readback.data));
+	UT_ASSERT(cluster_undo_smgr_owner_header_file(root.intent, 1, 1, &reopened));
+	UT_ASSERT(original.inode != reopened.inode || original.device != reopened.device);
+	UT_ASSERT(!cluster_undo_smgr_owner_header_file(root.intent, 1, 1, &original));
+	patch.pin = &patch_owners[0];
+	patch_owners[0].observed_generation = observed_key.generation;
+	patch_frames[0] = &original_header;
+	patch.flush.write.expected = observed_key;
+	next = ((UndoSegmentHeaderData *)original_header.data)->tt_slots[0];
+	next.xid++;
+	UT_ASSERT(!cluster_undo_smgr_patch_header(-1, root.intent, 1, 1,
+											  offsetof(UndoSegmentHeaderData, tt_slots),
+											  (const char *)&next, sizeof(next), &patch));
+	cluster_undo_smgr_finish_inventory_header(&patch.flush, NULL, NULL, NULL);
+	patch_frames[0] = NULL;
+	UT_ASSERT_EQ(pread(old_fd, readback.data, BLCKSZ, 0), BLCKSZ);
+	UT_ASSERT_EQ(memcmp(readback.data, original_header.data, BLCKSZ), 0);
+	check_named_header(path, &original_header);
+	UT_ASSERT_EQ(close(old_fd), 0);
+	cluster_undo_smgr_fd_cache_reset();
+	remove_if_present(path);
+	remove_if_present(saved);
+}
+
+UT_TEST(test_shared_header_io_requires_named_full_segment)
+{
+	ClusterUndoBlock0ResolvedRoot root;
+	char path[MAXPGPATH];
+	TTSlot next;
+	int fd;
+
+	initialize_inventory_file(&root, path);
+	fd = cluster_undo_smgr_header_writer_open(root.intent, 1, 1);
+	UT_ASSERT(fd >= 0);
+	next = ((UndoSegmentHeaderData *)original_header.data)->tt_slots[0];
+	next.xid++;
+	for (int fault = 0; fault < 4; fault++) {
+		for (int writer = 0; writer < 3; writer++) {
+			ClusterTTInventorySlotFlush patch = { 0 };
+			PGAlignedBlock successor = original_header;
+			unsigned before = header_writes;
+			int debt = checkpoint_calls, sync = fsync_calls;
+			((UndoSegmentHeaderData *)successor.data)->tt_slots[0] = next;
+			UT_ASSERT_EQ(pwrite(fd, original_header.data, BLCKSZ, 0), BLCKSZ);
+			if (fault == 2)
+				UT_ASSERT_EQ(ftruncate(fd, BLCKSZ), 0);
+			else if (fault == 3)
+				shared_route_available = false;
+			else
+				header_stat_error = fault == 0 ? EACCES : EIO;
+			header_write_expected = true;
+			if (writer == 0)
+				UT_ASSERT(
+					!cluster_undo_smgr_write_block(root.intent, 1, 1, 0, successor.data, true));
+			else {
+				patch.pin = &patch_owners[0];
+				patch_owners[0].observed_generation = observed_key.generation;
+				patch_frames[0] = &original_header;
+				patch.flush.write.expected = observed_key;
+				UT_ASSERT(!cluster_undo_smgr_patch_header(
+					fd, root.intent, 1, 1, offsetof(UndoSegmentHeaderData, tt_slots),
+					(const char *)&next, sizeof(next), writer == 1 ? &patch : NULL));
+				cluster_undo_smgr_finish_inventory_header(&patch.flush, NULL, NULL, NULL);
+			}
+			header_stat_error = 0;
+			shared_route_available = true;
+			header_write_expected = false;
+			UT_ASSERT_EQ(header_writes, before);
+			UT_ASSERT_EQ(checkpoint_calls, debt);
+			UT_ASSERT_EQ(fsync_calls, sync);
+			check_named_header(path, &original_header);
+			UT_ASSERT_EQ(ftruncate(fd, UNDO_SEGMENT_SIZE_BYTES), 0);
+		}
+	}
+	patch_frames[0] = NULL;
+	UT_ASSERT_EQ(close(fd), 0);
+	cluster_undo_smgr_fd_cache_reset();
+	remove_if_present(path);
+}
+
+UT_TEST(test_slot_writers_finish_in_registration_order)
+{
+	enum { FINISH_BOTH, CANCEL_FIRST, EXIT_WITH_SECOND_OPEN, SAME_SEGMENT };
+	ClusterTTInventoryImageKey keys[2];
+	PGAlignedBlock resident[2];
+	char paths[2][MAXPGPATH];
+	int fds[2];
+
+	reset_inventory_bank();
+	for (int i = 0; i < 2; i++) {
+		initialize_inventory_segment(i + 1, &keys[i], &resident[i], paths[i]);
+		fds[i] = open(paths[i], O_RDWR);
+		UT_ASSERT(fds[i] >= 0);
+		patch_owners[i].observed_generation = keys[i].generation;
+		patch_frames[i] = &resident[i];
+	}
+	for (int scenario = FINISH_BOTH; scenario <= SAME_SEGMENT; scenario++) {
+		ClusterTTInventorySlotFlush writes[2] = { 0 };
+		TTSlot slot;
+		uint64 sequence;
+		for (int i = 0; i < 2; i++) {
+			int seg = scenario == SAME_SEGMENT ? 0 : i;
+			TTSlot next = ((UndoSegmentHeaderData *)resident[seg].data)->tt_slots[0];
+
+			next.xid = 721 + i;
+			writes[i].pin = &patch_owners[seg];
+			writes[i].flush.write.expected = keys[seg];
+			UT_ASSERT(cluster_undo_smgr_patch_header(fds[seg], keys[seg].scope.root.intent, seg + 1,
+													 1, offsetof(UndoSegmentHeaderData, tt_slots),
+													 (const char *)&next, sizeof(next),
+													 &writes[i]));
+			UT_ASSERT_NOT_NULL(writes[i].flush.write.owner);
+			UT_ASSERT_EQ(pread(fds[seg], resident[seg].data, BLCKSZ, 0), BLCKSZ);
+		}
+		if (scenario == CANCEL_FIRST)
+			cluster_undo_smgr_finish_inventory_header(&writes[0].flush, NULL, NULL, NULL);
+		else
+			cluster_undo_smgr_finish_inventory_header(&writes[0].flush, &keys[0].scope.root,
+													  &keys[0].generation, &resident[0]);
+		UT_ASSERT_NULL(writes[0].flush.write.owner);
+		UT_ASSERT_NOT_NULL(writes[1].flush.write.owner);
+		UT_ASSERT(!cluster_tt_inventory_candidate(&keys[0], 0, 721, &slot, &sequence));
+		if (scenario == EXIT_WITH_SECOND_OPEN)
+			fd_exit_callback(1, fd_exit_arg);
+		else {
+			int seg = scenario == SAME_SEGMENT ? 0 : 1;
+			cluster_undo_smgr_finish_inventory_header(&writes[1].flush, &keys[seg].scope.root,
+													  &keys[seg].generation, &resident[seg]);
+		}
+		UT_ASSERT_NULL(writes[1].flush.write.owner);
+		UT_ASSERT_EQ(cluster_tt_inventory_candidate(&keys[0], 0, 721, &slot, &sequence),
+					 scenario == FINISH_BOTH || scenario == EXIT_WITH_SECOND_OPEN);
+		if (scenario != SAME_SEGMENT)
+			UT_ASSERT_EQ(cluster_tt_inventory_candidate(&keys[1], 0, 722, &slot, &sequence),
+						 scenario != EXIT_WITH_SECOND_OPEN);
+		else
+			UT_ASSERT(!cluster_tt_inventory_candidate(&keys[0], 0, 722, &slot, &sequence));
+		/* Duplicate cleanup and backend exit may not charge a retired writer again. */
+		cluster_undo_smgr_finish_inventory_header(&writes[0].flush, NULL, NULL, NULL);
+		fd_exit_callback(1, fd_exit_arg);
+	}
+	for (int i = 0; i < 2; i++) {
+		patch_frames[i] = NULL;
+		UT_ASSERT_EQ(close(fds[i]), 0);
+		remove_if_present(paths[i]);
+	}
 }
 
 UT_TEST(test_slot_patch_publishes_only_the_exact_written_page)
@@ -1522,9 +1786,9 @@ UT_TEST(test_slot_patch_publishes_only_the_exact_written_page)
 		UT_ASSERT(cluster_undo_smgr_read_block(root.intent, 1, 1, 0, disk.data));
 		if (scenario == DEDICATED)
 			cluster_undo_smgr_fd_cache_reset();
-		patch_owner.observed_generation = observed_key.generation;
-		patch.pin = &patch_owner;
-		patch_frame = &resident;
+		patch_owners[0].observed_generation = observed_key.generation;
+		patch.pin = &patch_owners[0];
+		patch_frames[0] = &resident;
 		patch.flush.write.expected = observed_key;
 		accept_checkpoint_debt = scenario == CHECKPOINT;
 		sync_before = fsync_calls;
@@ -1554,7 +1818,7 @@ UT_TEST(test_slot_patch_publishes_only_the_exact_written_page)
 			UT_ASSERT(cluster_undo_segment_header_seal(resident.data));
 		}
 		if (scenario == LOST_PIN)
-			patch_frame = NULL;
+			patch_frames[0] = NULL;
 		cluster_undo_smgr_finish_inventory_header(&patch.flush, &root, &observed_key.generation,
 												  &resident);
 		UT_ASSERT_EQ(cluster_tt_inventory_candidate(&observed_key, 0, 702, &found, &sequence),
@@ -1567,7 +1831,7 @@ UT_TEST(test_slot_patch_publishes_only_the_exact_written_page)
 		UT_ASSERT_EQ(close(fd), 0);
 	}
 	cluster_undo_smgr_fd_cache_reset();
-	patch_frame = NULL;
+	patch_frames[0] = NULL;
 	remove_if_present(other_path);
 	remove_if_present(path);
 }
@@ -1579,7 +1843,11 @@ main(void)
 
 	UT_ASSERT_NOT_NULL(mkdtemp(template));
 	strlcpy(publication_dir, template, sizeof(publication_dir));
-	UT_PLAN(36);
+	UT_PLAN(40);
+	UT_RUN(test_owner_predecessor_file_tracks_the_descriptor_that_supplied_the_page);
+	UT_RUN(test_shared_header_io_requires_named_full_segment);
+	UT_RUN(test_slot_owner_generation_is_checked_before_any_write);
+	UT_RUN(test_slot_writers_finish_in_registration_order);
 	UT_RUN(test_unqualified_header_writers_refuse_replaced_cache);
 	UT_RUN(test_slot_patch_publishes_only_the_exact_written_page);
 	UT_RUN(test_owner_flush_stages_only_the_durable_requalified_file);

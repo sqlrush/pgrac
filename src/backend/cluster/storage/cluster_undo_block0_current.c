@@ -2107,12 +2107,25 @@ current_owner_root(const ClusterSemanticAdmissionToken *admission,
 			   root);
 }
 
+/* Record the identity of the cached descriptor that supplied this block.
+ * The owner rechecks that same file after the final admission checks. */
+static bool
+current_owner_read_header(const ClusterUndoBlock0ResolvedRoot *root,
+						  const ClusterUndoBlock0LogicalKey *key, char page[BLCKSZ],
+						  ClusterUndoSmgrRecoveryFileV1 *file)
+{
+	return cluster_undo_smgr_read_block(root->intent, key->segment_id, key->owner_instance, 0, page)
+		   && cluster_undo_smgr_owner_header_file(root->intent, key->segment_id,
+												  key->owner_instance, file);
+}
+
 /* Keep the original admission, CURRENT and content-X pin through disk sync,
  * resident installation and the final identity check. Losing qualification
  * here only withholds the derived inventory image. */
 static void
 current_owner_flush(ClusterSemanticAdmissionToken *admission, ClusterUndoBlock0CurrentGuard *guard,
 					ClusterUndoBlock0Pin *pin, const ClusterUndoBlock0ResolvedRoot *root,
+					const ClusterUndoSmgrRecoveryFileV1 *file,
 					const ClusterUndoBlock0Generation *target, const char *successor,
 					XLogRecPtr wal_lsn, const char *resident)
 {
@@ -2120,16 +2133,20 @@ current_owner_flush(ClusterSemanticAdmissionToken *admission, ClusterUndoBlock0C
 	ClusterTTInventoryFlush *flush = (ClusterTTInventoryFlush *)&holder;
 	ClusterUndoBlock0ResolvedRoot final_root;
 
-	if (!cluster_tt_inventory_local_scope(root, &flush->write.expected.scope)) {
-		cluster_undo_block0_flush_sync(pin, successor, wal_lsn, false);
-		return;
+	bool stage_inventory = cluster_tt_inventory_local_scope(root, &flush->write.expected.scope);
+
+	if (!stage_inventory) {
+		/* Keep the physical predecessor binding even without a staged inventory. */
+		flush->write.expected.scope.root = *root;
+		flush->write.expected.scope.owner_instance = pin->logical.owner_instance;
 	}
 	flush->write.expected.segment_id = pin->logical.segment_id;
 	flush->write.expected.generation = *target;
+	flush->write.expected.file = *file;
 	PG_TRY();
 	{
 		cluster_undo_block0_flush_sync_inventory(pin, successor, wal_lsn, false, flush);
-		if (flush->written && flush->write.owner == &flush->write
+		if (stage_inventory && flush->written && flush->write.owner == &flush->write
 			&& current_owner_root(admission, &pin->logical, &final_root)
 			&& cluster_undo_block0_root_matches(root, &final_root)
 			&& cluster_semantic_activation_modifier_recheck(admission, true)
@@ -2161,6 +2178,7 @@ cluster_undo_block0_current_live_owner_mutate_exact(const ClusterUndoBlock0Logic
 	ClusterUndoBlock0ResolvedRoot root;
 	ClusterUndoBlock0ResolvedRoot final_root;
 	ClusterUndoBlock0Generation observed = { false, 0 };
+	ClusterUndoSmgrRecoveryFileV1 predecessor_file = { 0 };
 	PGAlignedBlock disk_block;
 	PGAlignedBlock rebased_block;
 	UndoSegmentHeaderData *rebased = (UndoSegmentHeaderData *)rebased_block.data;
@@ -2250,8 +2268,7 @@ cluster_undo_block0_current_live_owner_mutate_exact(const ClusterUndoBlock0Logic
 			goto mutate_done;
 		cleanup.pin_held = true;
 
-		if (!cluster_undo_smgr_read_block(root.intent, key->segment_id, key->owner_instance, 0,
-										  disk_block.data)) {
+		if (!current_owner_read_header(&root, key, disk_block.data, &predecessor_file)) {
 			predicate = "DISK_READ";
 			result = CLUSTER_UNDO_BLOCK0_IO_ERROR;
 			goto mutate_done;
@@ -2305,8 +2322,15 @@ cluster_undo_block0_current_live_owner_mutate_exact(const ClusterUndoBlock0Logic
 			goto mutate_done;
 		}
 
-		current_owner_flush(&admission, &guard, &pin, &final_root, expected, publish_page,
-							InvalidXLogRecPtr, resident_page);
+		if (!cluster_undo_smgr_owner_header_file(final_root.intent, key->segment_id,
+												 key->owner_instance, &predecessor_file)) {
+			predicate = "DISK_READ";
+			result = CLUSTER_UNDO_BLOCK0_IO_ERROR;
+			goto mutate_done;
+		}
+
+		current_owner_flush(&admission, &guard, &pin, &final_root, &predecessor_file, expected,
+							publish_page, InvalidXLogRecPtr, resident_page);
 		result = CLUSTER_UNDO_BLOCK0_OK;
 
 	mutate_done:
@@ -2349,6 +2373,7 @@ cluster_undo_block0_current_live_owner_reuse_exact(const ClusterUndoBlock0Logica
 	ClusterUndoBlock0ResolvedRoot final_root;
 	ClusterUndoBlock0Generation observed = { false, 0 };
 	ClusterUndoBlock0Generation successor_generation = { false, 0 };
+	ClusterUndoSmgrRecoveryFileV1 predecessor_file = { 0 };
 	PGAlignedBlock disk_block;
 	char *resident_page = NULL;
 	volatile ClusterUndoBlock0LiveOwnerCleanup cleanup;
@@ -2427,8 +2452,7 @@ cluster_undo_block0_current_live_owner_reuse_exact(const ClusterUndoBlock0Logica
 			goto reuse_done;
 		cleanup.pin_held = true;
 
-		if (!cluster_undo_smgr_read_block(root.intent, key->segment_id, key->owner_instance, 0,
-										  disk_block.data)) {
+		if (!current_owner_read_header(&root, key, disk_block.data, &predecessor_file)) {
 			result = CLUSTER_UNDO_BLOCK0_IO_ERROR;
 			goto reuse_done;
 		}
@@ -2453,6 +2477,11 @@ cluster_undo_block0_current_live_owner_reuse_exact(const ClusterUndoBlock0Logica
 			goto reuse_done;
 		}
 
+		if (!cluster_undo_smgr_owner_header_file(final_root.intent, key->segment_id,
+												 key->owner_instance, &predecessor_file)) {
+			result = CLUSTER_UNDO_BLOCK0_IO_ERROR;
+			goto reuse_done;
+		}
 		reuse_lsn
 			= cluster_undo_emit_segment_reuse(key->owner_instance, key->segment_id, expected->value,
 											  successor_generation.value, successor_page);
@@ -2460,8 +2489,8 @@ cluster_undo_block0_current_live_owner_reuse_exact(const ClusterUndoBlock0Logica
 			result = CLUSTER_UNDO_BLOCK0_IO_ERROR;
 			goto reuse_done;
 		}
-		current_owner_flush(&admission, &guard, &pin, &final_root, &successor_generation,
-							successor_page, reuse_lsn, resident_page);
+		current_owner_flush(&admission, &guard, &pin, &final_root, &predecessor_file,
+							&successor_generation, successor_page, reuse_lsn, resident_page);
 		result = CLUSTER_UNDO_BLOCK0_OK;
 
 	reuse_done:
@@ -2504,6 +2533,7 @@ cluster_undo_block0_current_live_owner_recycle_exact(const ClusterUndoBlock0Logi
 	ClusterUndoBlock0ResolvedRoot root;
 	ClusterUndoBlock0ResolvedRoot final_root;
 	ClusterUndoBlock0Generation observed = { false, 0 };
+	ClusterUndoSmgrRecoveryFileV1 predecessor_file = { 0 };
 	PGAlignedBlock disk_block;
 	PGAlignedBlock successor_block;
 	UndoSegmentHeaderData *disk = (UndoSegmentHeaderData *)disk_block.data;
@@ -2582,8 +2612,7 @@ cluster_undo_block0_current_live_owner_recycle_exact(const ClusterUndoBlock0Logi
 			goto recycle_done;
 		cleanup.pin_held = true;
 
-		if (!cluster_undo_smgr_read_block(root.intent, key->segment_id, key->owner_instance, 0,
-										  disk_block.data)
+		if (!current_owner_read_header(&root, key, disk_block.data, &predecessor_file)
 			|| cluster_undo_segment_header_integrity(disk_block.data) != CLUSTER_UNDO_HEADER_VALID)
 			goto recycle_done;
 		if (!current_recycle_resident_identity(resident_page, key, observed.value)
@@ -2629,10 +2658,13 @@ cluster_undo_block0_current_live_owner_recycle_exact(const ClusterUndoBlock0Logi
 			recycle_result = CLUSTER_UNDO_BLOCK0_RECYCLE_RETAINED;
 			goto recycle_done;
 		}
+		if (!cluster_undo_smgr_owner_header_file(final_root.intent, key->segment_id,
+												 key->owner_instance, &predecessor_file))
+			goto recycle_done;
 		if (already_recyclable) {
 			if (memcmp(disk_block.data, resident_page, BLCKSZ) != 0)
-				current_owner_flush(&admission, &guard, &pin, &final_root, &observed,
-									disk_block.data, InvalidXLogRecPtr, resident_page);
+				current_owner_flush(&admission, &guard, &pin, &final_root, &predecessor_file,
+									&observed, disk_block.data, InvalidXLogRecPtr, resident_page);
 			recycle_result = CLUSTER_UNDO_BLOCK0_RECYCLE_ALREADY;
 			goto recycle_done;
 		}
@@ -2649,8 +2681,8 @@ cluster_undo_block0_current_live_owner_recycle_exact(const ClusterUndoBlock0Logi
 		 * handoff gates above. An I/O error after this conservative upper
 		 * bound is harmless; publishing RECYCLABLE before it is not. */
 		cluster_tt_slot_note_gated_recycle_horizon(horizon);
-		current_owner_flush(&admission, &guard, &pin, &final_root, &observed, successor_block.data,
-							recycle_lsn, resident_page);
+		current_owner_flush(&admission, &guard, &pin, &final_root, &predecessor_file, &observed,
+							successor_block.data, recycle_lsn, resident_page);
 		recycle_result = CLUSTER_UNDO_BLOCK0_RECYCLE_ADVANCED;
 
 	recycle_done:

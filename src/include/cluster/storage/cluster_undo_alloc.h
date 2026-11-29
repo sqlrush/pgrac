@@ -139,9 +139,9 @@ cluster_undo_intent_for_owner(uint8 owner_instance)
 }
 
 
-/* Positive only for the currently selected shared physical route. */
+/* Report the physical route independently of any failure to resolve its name. */
 extern int cluster_undo_runtime_shared_path_resolve(uint8 owner_instance, uint32 segment_id,
-													char *buf, size_t buf_size);
+													char *buf, size_t buf_size, bool *selected);
 
 /*
  * cluster_undo_path_resolve
