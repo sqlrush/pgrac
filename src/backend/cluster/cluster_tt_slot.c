@@ -1746,14 +1746,13 @@ cluster_tt_inventory_local_scope(const ClusterUndoBlock0ResolvedRoot *root,
 }
 
 static uint64
-inventory_key_namespace(const ClusterTTInventoryImageKey *key)
+inventory_key_address_namespace(const ClusterTTInventoryImageKey *key)
 {
 	uint64 namespace_id;
 	uint64 first;
 	int index;
 
-	if (key == NULL || !key->generation.known || key->generation.value == UINT32_MAX
-		|| !key->file.exists || key->file.size != UNDO_SEGMENT_SIZE_BYTES)
+	if (key == NULL || !key->generation.known || key->generation.value == UINT32_MAX)
 		return 0;
 	namespace_id = inventory_scope_namespace(&key->scope, &first);
 	index = inventory_segment_index(key->segment_id);
@@ -1762,16 +1761,29 @@ inventory_key_namespace(const ClusterTTInventoryImageKey *key)
 	return namespace_id;
 }
 
-/* Both keys passed inventory_key_namespace; compare the remaining identity
- * fields by value (the structs may have padding). */
+static uint64
+inventory_key_namespace(const ClusterTTInventoryImageKey *key)
+{
+	if (key == NULL || !key->file.exists || key->file.size != UNDO_SEGMENT_SIZE_BYTES)
+		return 0;
+	return inventory_key_address_namespace(key);
+}
+
+/* Compare logical identities field by field; the structs may have padding. */
 static bool
-inventory_same_key(const ClusterTTInventoryImageKey *a, const ClusterTTInventoryImageKey *b)
+inventory_same_generation(const ClusterTTInventoryImageKey *a, const ClusterTTInventoryImageKey *b)
 {
 	return a->segment_id == b->segment_id && a->scope.startup_time == b->scope.startup_time
 		   && a->scope.cycle == b->scope.cycle && a->scope.owner_instance == b->scope.owner_instance
 		   && a->scope.root.root_id == b->scope.root.root_id
 		   && a->scope.root.root_generation == b->scope.root.root_generation
-		   && a->generation.value == b->generation.value && a->file.device == b->file.device
+		   && a->generation.value == b->generation.value;
+}
+
+static bool
+inventory_same_key(const ClusterTTInventoryImageKey *a, const ClusterTTInventoryImageKey *b)
+{
+	return inventory_same_generation(a, b) && a->file.device == b->file.device
 		   && a->file.inode == b->file.inode;
 }
 
@@ -1935,6 +1947,51 @@ inventory_replace_index(ClusterTTInventoryBank *bank, int index, uint64 new_name
 	return true;
 }
 
+/* All callers hold the inventory lock exclusively. */
+static bool
+inventory_bank_local_cycle(ClusterTTInventoryBank *bank, uint64 cycle)
+{
+	if (bank->sequence == 0) {
+		bank->startup_time = PgStartTime;
+		bank->cycle = cycle;
+		bank->owner_instance = cluster_node_id + 1;
+	}
+	return bank->startup_time == PgStartTime && bank->cycle == cycle
+		   && bank->owner_instance == cluster_node_id + 1;
+}
+
+static void
+inventory_dirty_segment(ClusterTTInventoryBank *bank, ClusterTTInventorySegment *segment)
+{
+	if (segment->staged)
+		bank->dirty_indexed++;
+	segment->staged = false;
+}
+
+/* Replace an unindexed or dirty page. Sequence advancement belongs to the
+ * enclosing writer retirement or successful cold publication. */
+static bool
+inventory_install_image(ClusterTTInventoryBank *bank, int index, uint64 namespace_id,
+						const ClusterTTInventoryImageKey *key, const PGAlignedBlock *image,
+						uint8 stride)
+{
+	ClusterTTInventorySegment *segment = &bank->segments[index];
+
+	Assert(!segment->staged);
+	if (!inventory_replace_index(bank, index, namespace_id, image, stride)) {
+		bank->sequence = UINT64_MAX;
+		return false;
+	}
+	if (segment->indexed_namespace != 0)
+		bank->dirty_indexed--;
+	segment->indexed_namespace = namespace_id;
+	segment->slot_bytes = stride;
+	memcpy(bank->pages[index].data, image->data, BLCKSZ);
+	segment->key = *key;
+	segment->staged = true;
+	return true;
+}
+
 bool
 cluster_tt_inventory_begin(const ClusterTTInventoryImageKey *expected,
 						   ClusterTTInventoryWrite *write)
@@ -1952,19 +2009,11 @@ cluster_tt_inventory_begin(const ClusterTTInventoryImageKey *expected,
 	bank = TTInventory;
 	segment = &bank->segments[index];
 	LWLockAcquire(&bank->lock, LW_EXCLUSIVE);
-	if (bank->sequence == 0) {
-		bank->startup_time = PgStartTime;
-		bank->cycle = cycle;
-		bank->owner_instance = cluster_node_id + 1;
-	}
-	if (bank->startup_time != PgStartTime || bank->cycle != cycle
-		|| bank->owner_instance != cluster_node_id + 1) {
+	if (!inventory_bank_local_cycle(bank, cycle)) {
 		LWLockRelease(&bank->lock);
 		return false;
 	}
-	if (segment->staged)
-		bank->dirty_indexed++;
-	segment->staged = false;
+	inventory_dirty_segment(bank, segment);
 	if (bank->sequence >= UINT64_MAX - 1 || bank->active_writers == UINT32_MAX) {
 		bank->sequence = UINT64_MAX;
 		LWLockRelease(&bank->lock);
@@ -2020,20 +2069,8 @@ cluster_tt_inventory_finish(ClusterTTInventoryWrite *write, const ClusterTTInven
 	}
 	publish = stride != 0 && segment->writers == 1 && !segment->overlapped
 			  && write->sequence == segment->last_begin && bank->sequence < UINT64_MAX - 1;
-	if (publish && !inventory_replace_index(bank, index, namespace_id, image, stride)) {
-		/* An inconsistent index cannot be used for the rest of this bank's life. */
-		bank->sequence = UINT64_MAX;
-		publish = false;
-	}
-	if (publish) {
-		if (segment->indexed_namespace != 0)
-			bank->dirty_indexed--;
-		segment->indexed_namespace = namespace_id;
-		segment->slot_bytes = stride;
-		memcpy(bank->pages[index].data, image->data, BLCKSZ);
-		segment->key = *key;
-	}
-	segment->staged = publish;
+	if (publish)
+		publish = inventory_install_image(bank, index, namespace_id, key, image, stride);
 	segment->writers--;
 	bank->active_writers--;
 	if (bank->sequence != UINT64_MAX)
@@ -2041,6 +2078,93 @@ cluster_tt_inventory_finish(ClusterTTInventoryWrite *write, const ClusterTTInven
 	LWLockRelease(&bank->lock);
 	memset(write, 0, sizeof(*write));
 	return publish;
+}
+
+/* Take q before pathname lookup. The lookup can race a complete publication,
+ * including the very successor that a stale file observation would dirty. */
+uint64
+cluster_tt_inventory_cold_sequence(const ClusterTTInventoryImageKey *key)
+{
+	ClusterTTInventoryBank *bank = TTInventory;
+	uint64 sequence = UINT64_MAX;
+
+	if (inventory_key_address_namespace(key) == 0)
+		return sequence;
+	LWLockAcquire(&bank->lock, LW_SHARED);
+	if (bank->active_writers == 0 && bank->sequence < UINT64_MAX - 1)
+		sequence = bank->sequence;
+	LWLockRelease(&bank->lock);
+	return sequence;
+}
+
+bool
+cluster_tt_inventory_cold_begin(const ClusterTTInventoryImageKey *key, uint64 before_lookup,
+								ClusterTTInventoryColdRead *read)
+{
+	ClusterTTInventoryBank *bank = TTInventory;
+	ClusterTTInventorySegment *segment;
+	bool captured = false;
+	bool file_known;
+
+	if (read == NULL || read->sequence != 0 || inventory_key_address_namespace(key) == 0)
+		return false;
+	file_known = key->file.exists && key->file.size == UNDO_SEGMENT_SIZE_BYTES;
+	segment = &bank->segments[inventory_segment_index(key->segment_id)];
+	LWLockAcquire(&bank->lock, LW_EXCLUSIVE);
+	if (bank->sequence == before_lookup && inventory_bank_local_cycle(bank, key->scope.cycle)
+		&& bank->active_writers == 0 && bank->sequence < UINT64_MAX - 1) {
+		/* A queued request can outlive its generation. Only invalidate a
+		 * staged image when its own file has changed or cannot be verified. */
+		if (segment->staged && inventory_same_generation(&segment->key, key)
+			&& (!file_known || segment->key.file.device != key->file.device
+				|| segment->key.file.inode != key->file.inode)) {
+			inventory_dirty_segment(bank, segment);
+			bank->sequence++;
+		}
+		if (file_known && !segment->staged) {
+			if (bank->sequence == 0)
+				bank->sequence = 1;
+			read->expected = *key;
+			read->sequence = bank->sequence;
+			captured = true;
+		}
+	}
+	LWLockRelease(&bank->lock);
+	return captured;
+}
+
+bool
+cluster_tt_inventory_cold_publish(ClusterTTInventoryColdRead *read,
+								  const ClusterTTInventoryImageKey *observed,
+								  const PGAlignedBlock *image)
+{
+	ClusterTTInventoryBank *bank = TTInventory;
+	uint64 sequence;
+	uint64 namespace_id;
+	int index;
+	bool published = false;
+
+	if (read == NULL || read->sequence == 0)
+		return false;
+	sequence = read->sequence;
+	read->sequence = 0;
+	namespace_id = inventory_key_namespace(observed);
+	if (namespace_id == 0 || inventory_key_namespace(&read->expected) != namespace_id
+		|| !inventory_same_key(&read->expected, observed)
+		|| inventory_image_stride(observed, image) != sizeof(TTSlotV2))
+		return false;
+	index = inventory_segment_index(observed->segment_id);
+	LWLockAcquire(&bank->lock, LW_EXCLUSIVE);
+	if (sequence == bank->sequence && bank->sequence < UINT64_MAX - 1 && bank->active_writers == 0
+		&& !bank->segments[index].staged
+		&& inventory_bank_local_cycle(bank, observed->scope.cycle)) {
+		published
+			= inventory_install_image(bank, index, namespace_id, observed, image, sizeof(TTSlotV2));
+		if (published)
+			bank->sequence++;
+	}
+	LWLockRelease(&bank->lock);
+	return published;
 }
 
 bool

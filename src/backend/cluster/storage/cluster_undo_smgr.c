@@ -82,6 +82,8 @@ static uint8 cached_fd_owner = 0;
  */
 static ClusterUndoPathIntent cached_fd_intent = CLUSTER_UNDO_PATH_RUNTIME_SHARED;
 static int cached_fd = -1;
+/* A reopened file may reuse both the descriptor number and the same inode. */
+static uint64 cached_fd_generation;
 static bool cached_fd_exit_registered = false;
 static uint64 provision_temp_counter = 0;
 
@@ -271,6 +273,8 @@ get_segment_fd(ClusterUndoPathIntent intent, uint32 segment_id, uint8 owner_inst
 	cluster_undo_record_note_smgr_open();
 
 	cached_fd = fd;
+	if (cached_fd_generation != UINT64_MAX)
+		cached_fd_generation++;
 	cached_fd_segment = segment_id;
 	cached_fd_owner = owner_instance;
 	cached_fd_intent = intent;
@@ -550,26 +554,56 @@ header_cached_fd(ClusterUndoPathIntent intent, uint32 segment_id, uint8 owner_in
 }
 
 static HeaderFileStatus
+header_shared_path(ClusterUndoPathIntent intent, uint32 segment_id, uint8 owner_instance,
+				   char path[MAXPGPATH])
+{
+	bool selected;
+
+	if (intent != CLUSTER_UNDO_PATH_RUNTIME_SHARED || cluster_node_id < 0
+		|| owner_instance != cluster_node_id + 1)
+		return HEADER_FILE_UNVERIFIED;
+	if (cluster_undo_runtime_shared_path_resolve(owner_instance, segment_id, path, MAXPGPATH,
+												 &selected)
+		!= 0)
+		return selected ? HEADER_FILE_INVALID : HEADER_FILE_UNVERIFIED;
+	return HEADER_FILE_MATCH;
+}
+
+static bool
+header_named_file(const char *path, ClusterUndoSmgrRecoveryFileV1 *file)
+{
+	struct stat named;
+
+	if (lstat(path, &named) != 0)
+		return false;
+	if (!S_ISREG(named.st_mode) || named.st_size != UNDO_SEGMENT_SIZE_BYTES) {
+		errno = ESTALE;
+		return false;
+	}
+	*file = (ClusterUndoSmgrRecoveryFileV1){ .exists = true,
+											 .device = named.st_dev,
+											 .inode = named.st_ino,
+											 .size = named.st_size };
+	return true;
+}
+
+static HeaderFileStatus
 header_file_status(int fd, ClusterUndoPathIntent intent, uint32 segment_id, uint8 owner_instance,
 				   const ClusterUndoSmgrRecoveryFileV1 *expected,
 				   ClusterUndoSmgrRecoveryFileV1 *file)
 {
 	char path[MAXPGPATH];
-	struct stat named;
-	bool selected;
+	ClusterUndoSmgrRecoveryFileV1 named;
+	HeaderFileStatus status;
 
-	if (fd < 0 || intent != CLUSTER_UNDO_PATH_RUNTIME_SHARED || cluster_node_id < 0
-		|| owner_instance != cluster_node_id + 1)
+	if (fd < 0)
 		return HEADER_FILE_UNVERIFIED;
-	if (cluster_undo_runtime_shared_path_resolve(owner_instance, segment_id, path, sizeof(path),
-												 &selected)
-		!= 0)
-		return selected ? HEADER_FILE_INVALID : HEADER_FILE_UNVERIFIED;
-	if (!undo_recovery_file_stat(fd, file) || lstat(path, &named) != 0)
+	status = header_shared_path(intent, segment_id, owner_instance, path);
+	if (status != HEADER_FILE_MATCH)
+		return status;
+	if (!undo_recovery_file_stat(fd, file) || !header_named_file(path, &named))
 		return HEADER_FILE_INVALID;
-	if (file->device != (uint64)named.st_dev || file->inode != (uint64)named.st_ino
-		|| !S_ISREG(named.st_mode) || named.st_size != UNDO_SEGMENT_SIZE_BYTES
-		|| file->size != UNDO_SEGMENT_SIZE_BYTES
+	if (!undo_recovery_file_same(&named, file)
 		|| (expected != NULL && expected->exists && !undo_recovery_file_same(expected, file))) {
 		errno = ESTALE;
 		return HEADER_FILE_INVALID;
@@ -605,6 +639,67 @@ cluster_undo_smgr_owner_header_file(ClusterUndoPathIntent intent, uint32 segment
 	header_inventory_begin(intent, segment, owner, &dirty);
 	header_inventory_end(&dirty);
 	return reject_header_fd(fd);
+}
+
+bool
+cluster_undo_smgr_begin_cold_inventory(const ClusterUndoBlock0ResolvedRoot *root, uint32 segment_id,
+									   const ClusterUndoBlock0Generation *generation,
+									   ClusterTTInventoryColdRead *read)
+{
+	ClusterTTInventoryImageKey key = { .segment_id = segment_id };
+	char path[MAXPGPATH];
+	uint64 sequence;
+	uint64 fd_generation;
+
+	if (read == NULL || read->sequence != 0 || generation == NULL
+		|| !cluster_tt_inventory_local_scope(root, &key.scope))
+		return false;
+	key.generation = *generation;
+	sequence = cluster_tt_inventory_cold_sequence(&key);
+	if (sequence == UINT64_MAX)
+		return false;
+	if (header_shared_path(root->intent, segment_id, key.scope.owner_instance, path)
+		== HEADER_FILE_MATCH)
+		(void)header_named_file(path, &key.file);
+	/* The ordinary reader reuses this descriptor or installs exactly one
+	 * on a miss. A later eviction cannot vouch for the returned bytes. */
+	fd_generation = cached_fd_generation;
+	if (fd_generation >= UINT64_MAX - 1)
+		return false;
+	if (header_cached_fd(root->intent, segment_id, key.scope.owner_instance) < 0)
+		fd_generation++;
+	if (!cluster_tt_inventory_cold_begin(&key, sequence, read))
+		return false;
+	read->fd_generation = fd_generation;
+	return true;
+}
+
+bool
+cluster_undo_smgr_finish_cold_inventory(ClusterTTInventoryColdRead *read,
+										const ClusterUndoBlock0ResolvedRoot *root,
+										const ClusterUndoBlock0Generation *generation,
+										const PGAlignedBlock *image)
+{
+	ClusterTTInventoryImageKey final;
+	int fd;
+
+	if (read == NULL || read->sequence == 0)
+		return false;
+	/* The managed reader used the cached descriptor. Verify it against the
+	 * still-selected name before taking the inventory lock. A late failure
+	 * only discards this read; a concurrent writer keeps its own publication. */
+	final = read->expected;
+	if (image != NULL && generation != NULL && cached_fd_generation == read->fd_generation
+		&& cluster_tt_inventory_local_scope(root, &final.scope)) {
+		final.generation = *generation;
+		fd = header_cached_fd(root->intent, final.segment_id, final.scope.owner_instance);
+		if (header_file_status(fd, root->intent, final.segment_id, final.scope.owner_instance,
+							   &read->expected.file, &final.file)
+			== HEADER_FILE_MATCH)
+			return cluster_tt_inventory_cold_publish(read, &final, image);
+	}
+	read->sequence = 0;
+	return false;
 }
 
 static bool cluster_undo_smgr_write_block_capacity_body(ClusterUndoPathIntent intent,

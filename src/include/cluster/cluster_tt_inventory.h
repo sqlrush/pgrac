@@ -23,6 +23,14 @@ typedef struct ClusterTTInventoryImageKey {
 	ClusterUndoSmgrRecoveryFileV1 file;
 } ClusterTTInventoryImageKey;
 
+/* Private snapshot for one cold TT40 read. No shared pin, writer or lock
+ * survives capture. Zero-initialize before use; discard on ERROR. */
+typedef struct ClusterTTInventoryColdRead {
+	ClusterTTInventoryImageKey expected;
+	uint64 sequence;
+	uint64 fd_generation; /* process-local cache installation used by this read */
+} ClusterTTInventoryColdRead;
+
 /* Zero-initialized, backend-local, noncopyable handle. Pair each successful begin with finish
  * on all exits, passing NULL on failure. Neither call holds a lock over I/O.
  * Begin under the original owner before the canonical change. Finish with
@@ -79,6 +87,28 @@ extern void cluster_undo_smgr_finish_inventory_header(ClusterTTInventoryFlush *f
 													  const ClusterUndoBlock0ResolvedRoot *root,
 													  const ClusterUndoBlock0Generation *generation,
 													  const PGAlignedBlock *resident);
+
+/* Bracket the original managed cold-header read. The caller keeps its native
+ * file borrow through publication. Recheck that borrow, root and generation
+ * after reading. Pass its returned page on success and NULL on refusal.
+ * A miss does not establish absence. */
+extern bool cluster_undo_smgr_begin_cold_inventory(const ClusterUndoBlock0ResolvedRoot *root,
+												   uint32 segment_id,
+												   const ClusterUndoBlock0Generation *generation,
+												   ClusterTTInventoryColdRead *read);
+extern bool cluster_undo_smgr_finish_cold_inventory(ClusterTTInventoryColdRead *read,
+													const ClusterUndoBlock0ResolvedRoot *root,
+													const ClusterUndoBlock0Generation *generation,
+													const PGAlignedBlock *image);
+
+/* In-memory halves used by the storage owner with the original and freshly
+ * requalified physical identities. */
+extern uint64 cluster_tt_inventory_cold_sequence(const ClusterTTInventoryImageKey *key);
+extern bool cluster_tt_inventory_cold_begin(const ClusterTTInventoryImageKey *key,
+											uint64 before_lookup, ClusterTTInventoryColdRead *read);
+extern bool cluster_tt_inventory_cold_publish(ClusterTTInventoryColdRead *read,
+											  const ClusterTTInventoryImageKey *observed,
+											  const PGAlignedBlock *image);
 
 /* The runtime owner resolves the root. Startup supplies the immutable cutoff. */
 extern bool cluster_tt_inventory_local_scope(const ClusterUndoBlock0ResolvedRoot *root,
