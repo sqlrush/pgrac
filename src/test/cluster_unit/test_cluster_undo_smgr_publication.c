@@ -62,9 +62,7 @@ int pg_file_create_mode = 0600;
 int pg_dir_create_mode = 0700;
 
 /* The file seam runs the production inventory in single-process shared memory. */
-bool cluster_enabled = true;
-TimestampTz PgStartTime = 100;
-static void *inventory_memory;
+#include "cluster_unit_tt_inventory_shmem.h"
 static ClusterTTInventoryImageKey observed_key;
 static bool observe_header_io;
 static bool throw_on_open;
@@ -72,36 +70,6 @@ static bool exit_on_open;
 static PGAlignedBlock original_header;
 static pg_on_exit_callback fd_exit_callback;
 static Datum fd_exit_arg;
-
-void *
-ShmemInitStruct(const char *name, Size size, bool *found)
-{
-	UT_ASSERT_EQ(strcmp(name, "ClusterTTSlotShmem"), 0);
-	*found = inventory_memory != NULL;
-	if (!*found)
-		inventory_memory = calloc(1, size);
-	return inventory_memory;
-}
-
-void
-LWLockInitialize(LWLock *lock pg_attribute_unused(), int tranche pg_attribute_unused())
-{}
-
-bool
-LWLockAcquire(LWLock *lock pg_attribute_unused(), LWLockMode mode pg_attribute_unused())
-{
-	return true;
-}
-
-void
-LWLockRelease(LWLock *lock pg_attribute_unused())
-{}
-
-FullTransactionId
-ReadNextFullTransactionId(void)
-{
-	return FullTransactionIdFromU64(500);
-}
 
 void
 before_shmem_exit(pg_on_exit_callback function, Datum arg)
@@ -1330,15 +1298,6 @@ UT_TEST(test_torn_header_range_write_remains_corrupt_and_blocks_next_patch)
 	header_write_expected = false;
 	UT_ASSERT_EQ(close(fd), 0);
 	remove_if_present(path);
-}
-
-static void
-reset_inventory_bank(void)
-{
-	free(inventory_memory);
-	inventory_memory = NULL;
-	cluster_tt_slot_shmem_init();
-	cluster_tt_slot_confirm_clean_start(false, 0);
 }
 
 static void

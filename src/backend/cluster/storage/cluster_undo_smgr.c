@@ -1185,6 +1185,7 @@ typedef struct RecoveryHeaderStamp {
 	ResourceOwner owner;
 	uint64 token;
 	RecoveryHeaderStampKind kind;
+	ClusterTTInventoryWrite inventory; /* retired before the original held FD is released */
 	bool failed;
 	bool durable;
 	ClusterRecoveryTTAbortV1 record;
@@ -1212,6 +1213,8 @@ recovery_header_stamp_release(void)
 
 	if (fd < 0)
 		return false;
+	/* The ResourceOwner and shmem-exit callbacks also cover an interrupted write. */
+	cluster_tt_inventory_finish(&recovery_header_stamp.inventory, NULL, NULL);
 	memset(&recovery_header_stamp, 0, sizeof(recovery_header_stamp));
 	recovery_header_stamp.fd = -1;
 	ok = close(fd) == 0;
@@ -1374,21 +1377,28 @@ cluster_undo_smgr_recovery_abort_prepare_tx_v1(ClusterWalInputsV1 *inputs,
 }
 
 static bool recovery_header_stamp_write_capacity_body(ClusterUndoSmgrRecoveryStampV1 stamp,
-													  RecoveryHeaderStampKind kind);
+													  RecoveryHeaderStampKind kind,
+													  volatile bool *registered);
 
 static bool
 recovery_header_stamp_write(ClusterUndoSmgrRecoveryStampV1 stamp, RecoveryHeaderStampKind kind)
 {
 	bool entered = cluster_undo_capacity_write_scope_begin();
+	volatile bool registered = false;
 	bool result;
 
 	PG_TRY();
 	{
-		result = recovery_header_stamp_write_capacity_body(stamp, kind);
+		result = recovery_header_stamp_write_capacity_body(stamp, kind, &registered);
 	}
 	PG_FINALLY();
 	{
+		int saved_errno = errno;
+
+		if (registered && recovery_header_stamp.token == stamp.token)
+			cluster_tt_inventory_finish(&recovery_header_stamp.inventory, NULL, NULL);
 		cluster_undo_capacity_write_scope_end(entered);
+		errno = saved_errno;
 	}
 	PG_END_TRY();
 	return result;
@@ -1396,7 +1406,7 @@ recovery_header_stamp_write(ClusterUndoSmgrRecoveryStampV1 stamp, RecoveryHeader
 
 static bool
 recovery_header_stamp_write_capacity_body(ClusterUndoSmgrRecoveryStampV1 stamp,
-										  RecoveryHeaderStampKind kind)
+										  RecoveryHeaderStampKind kind, volatile bool *registered)
 {
 	RecoveryHeaderStamp *stage = &recovery_header_stamp;
 	PGAlignedBlock observed;
@@ -1428,6 +1438,19 @@ recovery_header_stamp_write_capacity_body(ClusterUndoSmgrRecoveryStampV1 stamp,
 		&& !cluster_wal_inputs_tx_abort_authorized_v1(stage->tx_inputs, &stage->record))
 		goto refused;
 	if (memcmp(stage->before.data, stage->after.data, BLCKSZ) != 0) {
+		/* The validated header names the actual target, which may be
+		 * foreign. Only a segment in this bank can acquire a writer.
+		 * Keep it dirty through sync and the original final readback. */
+		ClusterTTInventoryImageKey key = { .segment_id = header->segment_id };
+
+		if (header->owner_instance == cluster_node_id + 1) {
+			*registered = cluster_tt_inventory_begin(&key, &stage->inventory);
+			/* Registration can wait for a publisher. Recheck the original
+			 * post-EOR guard before using the held descriptor. */
+			if (stage->tx_inputs != NULL
+				&& !cluster_wal_inputs_tx_abort_authorized_v1(stage->tx_inputs, &stage->record))
+				goto refused;
+		}
 		cluster_undo_capacity_write_mark();
 		size = pg_pwrite(stage->fd, stage->after.data, BLCKSZ, 0);
 		cluster_undo_record_note_smgr_pwrite();

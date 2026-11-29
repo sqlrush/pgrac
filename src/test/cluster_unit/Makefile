@@ -10383,7 +10383,7 @@ test_cluster_undo_redo_open_native.inc: $(top_srcdir)/src/backend/cluster/storag
 
 # Spec 8.4A P3 first publication: the fixture includes the real smgr source
 # and runs typed final-path/no-replace behavior against a private temp dir.
-test_cluster_undo_smgr_publication: test_cluster_undo_smgr_publication.c unit_test.h \
+test_cluster_undo_smgr_publication: test_cluster_undo_smgr_publication.c unit_test.h cluster_unit_tt_inventory_shmem.h \
 		test_cluster_undo_redo_open_native.inc test_cluster_undo_lifecycle_native.inc test_cluster_undo_bind_native.inc \
 		$(top_srcdir)/src/backend/cluster/storage/cluster_undo_smgr.c \
 		$(top_srcdir)/src/include/cluster/cluster_undo_smgr.h test_cluster_smgr_inventory_slot.o \
@@ -13423,8 +13423,8 @@ test_cluster_ko_space.inc: $(top_srcdir)/src/backend/cluster/cluster_space_stora
 
 # Exact held-FD storage seam; recovery authority/path and ResourceOwner
 # callbacks are fixtures, while the file and smgr operations are real.
-test_cluster_recovery_tt_io: test_cluster_recovery_tt_io.c unit_test.h \
-		test_cluster_undo_segment_init.o test_cluster_d0_native_reader_fixture.h xlogreader_fs.o \
+test_cluster_recovery_tt_io: test_cluster_recovery_tt_io.c unit_test.h cluster_unit_tt_inventory_shmem.h \
+		$(CLUSTER_UNDO_ROOT_DESCRIPTOR_O) test_cluster_smgr_inventory_slot.o test_cluster_undo_segment_init.o test_cluster_d0_native_reader_fixture.h xlogreader_fs.o \
 		$(top_srcdir)/src/backend/cluster/storage/cluster_undo_smgr.c \
 		$(top_srcdir)/src/include/cluster/cluster_undo_smgr.h \
 		$(top_srcdir)/src/include/cluster/cluster_wal_inputs.h \
@@ -13432,7 +13432,7 @@ test_cluster_recovery_tt_io: test_cluster_recovery_tt_io.c unit_test.h \
 		$(top_srcdir)/src/include/cluster/cluster_recovery_ctrc_record.h \
 		test_cluster_recovery_ctrc_record_product.o $(CLUSTER_UNIT_CRYPTOHASH_O) Makefile
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
-		test_cluster_undo_segment_init.o xlogreader_fs.o test_cluster_recovery_ctrc_record_product.o \
+		$(CLUSTER_UNDO_ROOT_DESCRIPTOR_O) test_cluster_smgr_inventory_slot.o test_cluster_undo_segment_init.o xlogreader_fs.o test_cluster_recovery_ctrc_record_product.o \
 		$(CLUSTER_UNDO_TEST_GC_SECTIONS) $(top_builddir)/src/common/libpgcommon_srv.a \
 		$(top_builddir)/src/common/libpgcommon.a $(CLUSTER_UNIT_CRYPTOHASH_O) \
 		$(CLUSTER_UNIT_PORT_LIBS) $(filter-out -lpgcommon -lpgport,$(LIBS)) -o $@

@@ -17,6 +17,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "cluster/cluster_undo_smgr.h"
+#include "cluster/cluster_tt_inventory.h"
 #include "cluster/cluster_wal_inputs.h"
 #include "cluster/cluster_recovery_ctrc_record.h"
 #include "cluster/cluster_undo_segment.h"
@@ -31,6 +32,8 @@
 #undef snprintf
 #include "unit_test.h"
 UT_DEFINE_GLOBALS();
+#include "cluster_unit_tt_inventory_shmem.h"
+int cluster_node_id = 0;
 #include "test_cluster_d0_native_reader_fixture.h"
 
 static char test_dir[MAXPGPATH];
@@ -69,6 +72,16 @@ static const uint64 d0_system = UINT64_C(0x1020304050607080);
 static jmp_buf sync_failure_jump;
 static bool catch_sync_failure;
 static int sync_level, report_level;
+static ClusterTTInventoryImageKey inventory_key;
+static bool observe_inventory_write, throw_sync_error, exit_at_report;
+
+static void
+check_inventory_during_stamp(void)
+{
+	if (observe_inventory_write)
+		UT_ASSERT_EQ(cluster_tt_inventory_cold_sequence(&inventory_key), UINT64_MAX);
+}
+
 static jmp_buf report_jump;
 static bool report_armed, sync_retry;
 static int reported_level, sync_base_level;
@@ -85,6 +98,16 @@ static void
 test_report(int elevel)
 {
 	reported_level = report_level = elevel;
+	if (exit_at_report) {
+		/* Exercise the registered exit callback before PG_FINALLY runs. */
+		check_inventory_during_stamp();
+		UT_ASSERT_NOT_NULL(exit_callback);
+		exit_callback(1, exit_arg);
+		UT_ASSERT_EQ(external_fds, 0);
+		UT_ASSERT(cluster_tt_inventory_cold_sequence(&inventory_key) != UINT64_MAX);
+	}
+	if (throw_sync_error)
+		pg_re_throw();
 	if (report_armed)
 		longjmp(report_jump, 1);
 	if (catch_sync_failure)
@@ -231,6 +254,7 @@ int
 pg_fsync(int fd)
 {
 	syncs++;
+	check_inventory_during_stamp();
 	if (sync_error) {
 		errno = EIO;
 		return -1;
@@ -242,6 +266,8 @@ io_pread(int fd, void *buffer, size_t size, off_t offset)
 {
 	ssize_t result;
 	reads++;
+	if (writes != 0)
+		check_inventory_during_stamp();
 	result = pread(fd, buffer, read_short && size > 0 ? size - 1 : size, offset);
 	if (header_locked && tx_loss_on_read)
 		tx_scope_current = false;
@@ -254,6 +280,7 @@ io_pwrite(int fd, const void *buffer, size_t size, off_t offset)
 {
 	writes++;
 	write_fd = fd;
+	check_inventory_during_stamp();
 	UT_ASSERT(header_locked);
 	UT_ASSERT_EQ(size, BLCKSZ);
 	UT_ASSERT_EQ(offset, 0);
@@ -1848,6 +1875,178 @@ UT_TEST(test_tx_held_descriptor_refuses_lost_ir_before_target_write)
 	}
 }
 
+/* Stage the same ordinal in the local bank even when the record targets
+ * another instance. A foreign recovery write must leave that entry alone. */
+static void
+stage_recovery_inventory(bool foreign)
+{
+	const uint8 owner = foreign ? 1 : 2;
+	const uint32 segment = foreign ? 1 : 257;
+	ClusterUndoRootDescriptorV1 descriptor = { .descriptor_incarnation = 1,
+											   .root_kind = CLUSTER_UNDO_ROOT_KIND_SHARED,
+											   .owner_node = -1,
+											   .root_uuid = { 1 },
+											   .system_identifier = 1 };
+	ClusterUndoBlock0ResolvedRoot root;
+	ClusterTTInventoryWrite writer = { 0 };
+	PGAlignedBlock image = initial;
+	struct stat file;
+
+	cluster_node_id = owner - 1;
+	reset_inventory_bank();
+	if (foreign) {
+		char path[MAXPGPATH];
+		int fd;
+
+		snprintf(path, sizeof(path), "%s/seg_1.dat", test_dir);
+		fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+		UT_ASSERT(fd >= 0);
+		cluster_undo_segment_make_header_bytes(segment, owner, image.data);
+		((UndoSegmentHeaderData *)image.data)->tt_slots[3].xid = 100;
+		((UndoSegmentHeaderData *)image.data)->tt_slots[3].status = TT_SLOT_ACTIVE;
+		UT_ASSERT(cluster_undo_segment_header_seal(image.data));
+		UT_ASSERT_EQ(ftruncate(fd, UNDO_SEGMENT_SIZE_BYTES), 0);
+		UT_ASSERT_EQ(pwrite(fd, image.data, BLCKSZ, 0), BLCKSZ);
+		UT_ASSERT_EQ(fstat(fd, &file), 0);
+		UT_ASSERT_EQ(close(fd), 0);
+	} else
+		UT_ASSERT_EQ(stat(test_file, &file), 0);
+	UT_ASSERT(cluster_undo_root_namespace_id(1, 0, &descriptor.namespace_id));
+	UT_ASSERT(cluster_undo_root_descriptor_resolve(&descriptor, CLUSTER_UNDO_PATH_RUNTIME_SHARED,
+												   owner, segment, &root));
+	UT_ASSERT(cluster_tt_inventory_local_scope(&root, &inventory_key.scope));
+	inventory_key.segment_id = segment;
+	inventory_key.generation = (ClusterUndoBlock0Generation){ true, 0 };
+	inventory_key.file = (ClusterUndoSmgrRecoveryFileV1){ .exists = true,
+														  .device = file.st_dev,
+														  .inode = file.st_ino,
+														  .size = file.st_size };
+	UT_ASSERT(cluster_tt_inventory_begin(&inventory_key, &writer));
+	UT_ASSERT(cluster_tt_inventory_finish(&writer, &inventory_key, &image));
+}
+
+static void
+revoke_tx_during_inventory_registration(void)
+{
+	on_inventory_acquire = NULL;
+	tx_scope_current = false;
+}
+
+UT_TEST(test_tx_abort_rechecks_authority_after_inventory_registration)
+{
+	ClusterUndoSmgrRecoveryStampV1 stamp = { 0 };
+	PGAlignedBlock disk;
+	int fd;
+
+	reset_file(false);
+	stage_recovery_inventory(false);
+	UT_ASSERT(cluster_undo_smgr_recovery_abort_prepare_tx_v1(
+		(ClusterWalInputsV1 *)&tx_scope_storage, &record, &stamp));
+	on_inventory_acquire = revoke_tx_during_inventory_registration;
+	UT_ASSERT(!cluster_undo_smgr_recovery_abort_write_v1(stamp));
+	UT_ASSERT(on_inventory_acquire == NULL);
+	on_inventory_acquire = NULL;
+	UT_ASSERT_EQ(writes + syncs, 0);
+	UT_ASSERT(!header_locked);
+	UT_ASSERT(!cluster_undo_smgr_recovery_abort_durable_v1(stamp, &record));
+	UT_ASSERT(cluster_undo_smgr_recovery_abort_close_v1(stamp));
+	UT_ASSERT_EQ(external_fds, 0);
+	fd = open(test_file, O_RDONLY);
+	UT_ASSERT(fd >= 0);
+	UT_ASSERT_EQ(pread(fd, disk.data, BLCKSZ, 0), BLCKSZ);
+	UT_ASSERT_EQ(memcmp(disk.data, initial.data, BLCKSZ), 0);
+	UT_ASSERT_EQ(close(fd), 0);
+	cluster_node_id = 0;
+}
+
+UT_TEST(test_held_recovery_writes_invalidate_only_changed_local_images)
+{
+	enum {
+		APPLY,
+		ALREADY,
+		FOREIGN,
+		BEFORE_CHANGED,
+		SHORT_WRITE,
+		SYNC_ERROR,
+		EXIT_AT_SYNC,
+		BAD_READBACK
+	};
+	for (int d0 = 0; d0 <= 1; ++d0) {
+		for (int outcome = APPLY; outcome <= BAD_READBACK; ++outcome) {
+			ClusterUndoSmgrRecoveryStampV1 stamp = { 0 };
+			bool changed = outcome != ALREADY && outcome != BEFORE_CHANGED;
+			bool dirty = changed && outcome != FOREIGN;
+			bool ok = outcome == APPLY || outcome == ALREADY || outcome == FOREIGN;
+			volatile bool result = false, caught = false;
+			uint64 before, sequence;
+			TTSlot slot;
+			uint16 count;
+
+			cluster_node_id = outcome == FOREIGN ? 0 : 1;
+			if (d0)
+				reset_d0(true);
+			else
+				reset_file(outcome == ALREADY);
+			UT_ASSERT(d0 ? prepare_d0(&stamp) : prepare(&stamp));
+			if (d0 && outcome == ALREADY) {
+				/* D0 idempotence is a retry of the same admitted handle. */
+				int fd;
+				UT_ASSERT(cluster_undo_smgr_recovery_ctrc_write_bound_v2(stamp, d0_payload,
+																		 sizeof(d0_payload)));
+				fd = open(test_file, O_RDONLY);
+				UT_ASSERT(fd >= 0);
+				UT_ASSERT_EQ(pread(fd, initial.data, BLCKSZ, 0), BLCKSZ);
+				UT_ASSERT_EQ(close(fd), 0);
+				writes = 0;
+			}
+			stage_recovery_inventory(outcome == FOREIGN);
+			UT_ASSERT(cluster_tt_inventory_candidate(&inventory_key, 3, 100, &slot, &before));
+			if (outcome == BEFORE_CHANGED)
+				change_byte(BLCKSZ - 1, 0);
+			write_short = outcome == SHORT_WRITE;
+			exit_at_report = outcome == EXIT_AT_SYNC;
+			throw_sync_error = sync_error = outcome == SYNC_ERROR || exit_at_report;
+			corrupt_postread = outcome == BAD_READBACK;
+			observe_inventory_write = dirty;
+			PG_TRY();
+			{
+				result = d0 ? cluster_undo_smgr_recovery_ctrc_write_bound_v2(stamp, d0_payload,
+																			 sizeof(d0_payload))
+							: cluster_undo_smgr_recovery_abort_write_v1(stamp);
+			}
+			PG_CATCH();
+			{
+				caught = true;
+			}
+			PG_END_TRY();
+			observe_inventory_write = throw_sync_error = exit_at_report = false;
+			UT_ASSERT_EQ(caught, outcome == SYNC_ERROR || outcome == EXIT_AT_SYNC);
+			UT_ASSERT_EQ(result, ok);
+			UT_ASSERT_EQ(writes, changed);
+			UT_ASSERT(!header_locked);
+			sequence = cluster_tt_inventory_cold_sequence(&inventory_key);
+			UT_ASSERT(sequence != UINT64_MAX);
+			UT_ASSERT_EQ(sequence != before, dirty);
+			UT_ASSERT_EQ(cluster_tt_inventory_candidate(&inventory_key, 3, 100, &slot, &sequence),
+						 !dirty);
+			UT_ASSERT_EQ(
+				cluster_tt_inventory_count_staged(&inventory_key.scope, 100, &count, &sequence),
+				!dirty);
+			UT_ASSERT_EQ(count, dirty ? 0 : 1);
+			UT_ASSERT_EQ(d0 ? cluster_undo_smgr_recovery_ctrc_close_v2(stamp)
+							: cluster_undo_smgr_recovery_abort_close_v1(stamp),
+						 outcome != EXIT_AT_SYNC);
+			UT_ASSERT_EQ(external_fds, 0);
+			if (outcome == FOREIGN) {
+				char path[MAXPGPATH];
+				snprintf(path, sizeof(path), "%s/seg_1.dat", test_dir);
+				UT_ASSERT_EQ(unlink(path), 0);
+			}
+		}
+	}
+	cluster_node_id = 0;
+}
+
 int
 main(void)
 {
@@ -1857,7 +2056,9 @@ main(void)
 		return 2;
 	snprintf(test_dir, sizeof(test_dir), "%s", dir);
 	snprintf(test_file, sizeof(test_file), "%s/seg_257.dat", dir);
-	UT_PLAN(36);
+	UT_PLAN(38);
+	UT_RUN(test_tx_abort_rechecks_authority_after_inventory_registration);
+	UT_RUN(test_held_recovery_writes_invalidate_only_changed_local_images);
 	UT_RUN(test_exact_durable_slot_preserves_whole_header_and_head);
 	UT_RUN(test_cold_prepare_uses_exact_tx_scope_without_redo_path_or_writes);
 	UT_RUN(test_cold_prepare_refuses_bad_scope_crc_before_image_and_releases_owner);
