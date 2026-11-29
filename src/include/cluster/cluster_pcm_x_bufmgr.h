@@ -84,6 +84,8 @@ typedef struct ClusterPcmOwnSnapshot {
 	uint8 _reserved[2];
 } ClusterPcmOwnSnapshot;
 
+extern bool cluster_bufmgr_pcm_resident_mapping_absent(int32 buffer_id, const BufferTag *tag);
+
 /* Passive stop diagnostics, sampled under the same header lock as the
  * original stop predicate. Never a reusable permission or owner transfer. */
 typedef struct ClusterBufferStopObservation {

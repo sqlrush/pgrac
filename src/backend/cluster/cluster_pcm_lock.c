@@ -2106,6 +2106,9 @@ static bool pcm_resource_x_read_source_ack_send_valid(struct GrdEntry *entry,
 static bool pcm_resource_x_s_source_empty(const ClusterPcmResourceXMasterState *state);
 static bool pcm_resource_x_acquire_settled_history_locked(struct GrdEntry *entry,
 	const ClusterPcmResourceXMasterState *state);
+static bool pcm_resource_x_acquire_resident_s_proof_locked(struct GrdEntry *entry);
+static void pcm_resource_x_clear_resident_s_locked(struct GrdEntry *entry,
+	ClusterPcmResourceXMasterState *state);
 static bool pcm_resource_x_pi_prior_settlement_locked(struct GrdEntry *entry,
 	const ClusterPcmResourceXMasterState *state, const ResourceXDecodedFrame *next,
 	ResourceXDecodedFrame *prior);
@@ -11966,6 +11969,10 @@ cluster_pcm_lock_resource_x_requester_s_barrier_active_exact(const BufferTag *ta
 			round->r4_record_generation, round->cached_ownership_generation);
 		break;
 	case RESOURCE_X_BOOTSTRAP_ROUND_REQUEST_DISPATCHED:
+		active = !(round->resident_s_authorized == 1 && round->has_acquire_intent == 0
+			&& round->request.target_mode == PCM_STATE_S && round->send.pending == 0
+			&& pcm_resource_x_acquire_resident_s_proof_locked(entry));
+		break;
 	case RESOURCE_X_BOOTSTRAP_ROUND_BASE_BOUND:
 	case RESOURCE_X_BOOTSTRAP_ROUND_ASSERT_DISPATCHED:
 	default:
@@ -13482,7 +13489,7 @@ pcm_resource_x_role_pending_locked(struct GrdEntry *entry,
  * Author: SqlRush <sqlrush@gmail.com> */
 static ClusterPcmPiRelationScanV2
 pcm_ko_local_terminal_discard_locked(struct GrdEntry *entry,
-	const ClusterPcmResourceXMasterState *state, uint64 formation)
+	ClusterPcmResourceXMasterState *state, uint64 formation)
 {
 	static const ClusterPageWalRefV1 empty_pi;
 	static const ResourceXDeliveryTarget empty_delivery;
@@ -13495,6 +13502,9 @@ pcm_ko_local_terminal_discard_locked(struct GrdEntry *entry,
 	uint32 local_bit = UINT32_C(1) << (uint32)cluster_node_id;
 	bool has_pi = entry->local_pi_first.source_flags != 0;
 	bool terminal = round->phase == RESOURCE_X_BOOTSTRAP_ROUND_TERMINAL_X_CACHED;
+	bool settled_s = (mode == PCM_STATE_N || mode == PCM_STATE_S)
+		&& round->resident_s_authorized == 1 && round->resource_formation == formation
+		&& pcm_resource_x_acquire_settled_history_locked(entry, state);
 	bool local_current = (mode == PCM_STATE_X && entry->x_holder_node == cluster_node_id)
 		|| (mode == PCM_STATE_S && (holders & local_bit) != 0);
 	const ClusterPcmResourceXMasterRequest *request = &state->requests[cluster_node_id];
@@ -13531,7 +13541,7 @@ pcm_ko_local_terminal_discard_locked(struct GrdEntry *entry,
 		|| state->settlement_retry.pending || state->settlement_retry.running
 		|| pcm_resource_x_source_settlement_live(state))
 		return CLUSTER_PCM_PI_RELATION_PENDING;
-	if (!pcm_resource_x_requester_join_empty_locked(&state->requester_join)
+	if (!settled_s && !pcm_resource_x_requester_join_empty_locked(&state->requester_join)
 		&& (!pcm_resource_x_requester_join_decode_locked(&state->requester_join, &grant, &image)
 			|| (state->requester_join.grant_valid
 				&& grant.common.logical_assertion.requester_node == cluster_node_id)
@@ -13548,7 +13558,7 @@ pcm_ko_local_terminal_discard_locked(struct GrdEntry *entry,
 		empty_round.cancelled_attempt_floor = round->cancelled_attempt_floor;
 		if (memcmp(round, &empty_round, sizeof(empty_round)) != 0)
 			return CLUSTER_PCM_PI_RELATION_PENDING;
-	} else if (!terminal || round->send.pending != 0
+	} else if (!settled_s && (!terminal || round->send.pending != 0
 		|| memcmp(&round->delivery_target, &empty_delivery, sizeof(empty_delivery)) != 0
 		|| round->delivery_executor_purpose != 0 || round->delivery_executor_sequence == UINT64_MAX
 		|| !pcm_resource_x_install_claim_valid_locked(round)
@@ -13567,12 +13577,17 @@ pcm_ko_local_terminal_discard_locked(struct GrdEntry *entry,
 		|| (mode != PCM_STATE_N && (mode != PCM_STATE_X || entry->x_holder_node != cluster_node_id))
 		|| !pcm_resource_x_bootstrap_round_terminal_cover_exact_locked(entry, round,
 			&round->terminal_ref, round->master_session_incarnation, round->r4_record_generation,
-			round->cached_ownership_generation))
+			round->cached_ownership_generation)))
 		return CLUSTER_PCM_PI_RELATION_PENDING;
 
 	/* The complete decision precedes the first mutation. Keep the master
 	 * sidecar, remote current declarations and all PI bitmap/watermark history.
 	 * Only this node's mirror/bit is consumed; this is not a remote release ACK. */
+	if (settled_s) {
+		if (!pcm_resource_x_intent_mark_dirty())
+			return CLUSTER_PCM_PI_RELATION_INVALID;
+		pcm_resource_x_clear_resident_s_locked(entry, state);
+	}
 	if (has_pi)
 		pcm_local_pi_release_locked(entry);
 	if (terminal)
@@ -13592,7 +13607,7 @@ pcm_ko_local_terminal_discard_locked(struct GrdEntry *entry,
 	}
 	if (local_current)
 		pcm_resource_x_holder_grant_forget_locked(entry, cluster_node_id);
-	if (has_pi || terminal || local_current)
+	if (has_pi || terminal || settled_s || local_current)
 		ConditionVariableBroadcast(&entry->wait_cv);
 	return CLUSTER_PCM_PI_RELATION_EMPTY;
 }
@@ -13650,7 +13665,7 @@ pcm_pi_relation_scan_role(RelFileLocator locator, uint64 formation, uint32 budge
 	LWLockAcquire(&ClusterPcm->htab_lock.lock, LW_SHARED);
 	for (; position < end; position++) {
 		const ClusterPcmResourceXSlot *slot = &cluster_pcm_resource_x_slots[position];
-		const ClusterPcmResourceXMasterState *state
+		ClusterPcmResourceXMasterState *state
 			= &cluster_pcm_resource_x_master_states[position];
 		struct GrdEntry *entry;
 		bool active, retained, valid, pending = false, only_local_pi = false;
@@ -16253,7 +16268,8 @@ pcm_resource_x_caller_observe_locked(struct GrdEntry *entry, ResourceXCallerWitn
 	attempt = caller->joined_request.assertion_sequence;
 	if (attempt != 0 && caller->entry_binding_generation != entry->binding_generation)
 		return RESOURCE_X_APPLY_STALE;
-	if (attempt == 0 && round->phase >= RESOURCE_X_BOOTSTRAP_ROUND_REQUEST_DISPATCHED
+	if (attempt == 0 && round->resident_s_authorized == 0
+		&& round->phase >= RESOURCE_X_BOOTSTRAP_ROUND_REQUEST_DISPATCHED
 		&& round->phase <= RESOURCE_X_BOOTSTRAP_ROUND_ASSERT_DISPATCHED) {
 		caller->joined_request = round->request;
 		caller->entry_binding_generation = entry->binding_generation;
@@ -17043,7 +17059,65 @@ pcm_resource_x_bootstrap_round_invalidate_ownership_loss_locked(
 	return RESOURCE_X_APPLY_APPLIED;
 }
 
-static bool pcm_resource_x_acquire_resident_s_proof_locked(struct GrdEntry *entry);
+static void
+pcm_resource_x_clear_resident_s_locked(struct GrdEntry *entry, ClusterPcmResourceXMasterState *state)
+{
+	ClusterPcmResourceXBootstrapRound *round = &entry->resource_x_bootstrap_round;
+
+	Assert(LWLockHeldByMeInMode(&entry->entry_lock.lock, LW_EXCLUSIVE));
+	memset(&state->requester_settlement_intent, 0, sizeof(state->requester_settlement_intent));
+	memset(&state->requester_join, 0, sizeof(state->requester_join));
+	memset(&round->delivery_target, 0, sizeof(round->delivery_target));
+	round->resident_s_authorized = 0;
+	pcm_resource_x_bootstrap_round_clear_binding_locked(round);
+}
+
+/* Mapping deletion and any required holder release have finished. A later
+ * install in the same descriptor has a newer ownership generation and cannot
+ * be retired by this callback. Other directory debts retain their own pins. */
+void
+cluster_pcm_lock_retire_evicted_s(const BufferTag *tag, int32 buffer_id, PcmLockMode old_mode,
+								  uint64 eviction_generation, uint64 reservation_token)
+{
+	PcmEntryRef ref;
+	PcmEntryAcquireResult result;
+	struct GrdEntry *entry;
+	ClusterPcmResourceXBootstrapRound *round;
+	ClusterPcmResourceXMasterState *state;
+	uint64 binding = 0;
+
+	if (tag == NULL || buffer_id < 0 || eviction_generation == 0 || reservation_token == 0
+		|| (old_mode != PCM_STATE_N && old_mode != PCM_STATE_S)
+		|| ClusterPcm == NULL || cluster_pcm_htab == NULL
+		|| (old_mode == PCM_STATE_S && MyBackendId == InvalidBackendId
+			&& cluster_gcs_lookup_master(*tag) != cluster_node_id)
+		|| !pcm_entry_ref_acquire(tag, false, &ref, &result))
+		return;
+	entry = ref.entry;
+	LWLockAcquire(&entry->entry_lock.lock, LW_EXCLUSIVE);
+	round = &entry->resource_x_bootstrap_round;
+	state = pcm_resource_x_master_state_for_entry(entry);
+	if (round->resident_s_authorized == 1 && round->acquire_intent.buffer_id == buffer_id
+		&& cluster_pcm_lock_resource_x_gate_open_exact(round->resource_formation)
+		&& round->delivery_target.buffer_id_plus_one == (uint32)buffer_id + 1
+		&& round->delivery_target.generation < eviction_generation
+		&& round->delivery_target.reservation_token <= reservation_token
+		&& pcm_resource_x_local_owner_valid_locked(&entry->resource_x_local_owner)
+		&& entry->resource_x_local_owner.state == RESOURCE_X_LOCAL_OWNER_EMPTY
+		&& pcm_resource_x_active_empty_locked(entry)
+		&& pcm_resource_x_acquire_settled_history_locked(entry, state)
+		&& !state->settlement_retry.pending && !state->settlement_retry.running
+		&& !pcm_resource_x_source_settlement_live(state)
+		&& !state->pi_carrier.pi_refs && !state->pi_carrier.transport_refs
+		&& pcm_resource_x_intent_mark_dirty()) {
+		pcm_resource_x_clear_resident_s_locked(entry, state);
+		binding = ref.binding_generation;
+	}
+	LWLockRelease(&entry->entry_lock.lock);
+	pcm_entry_ref_release(&ref);
+	if (binding != 0)
+		(void)pcm_entry_try_retire_exact(tag, binding, PCM_RETIRE_REASON_HOLDER_RELEASE);
+}
 
 /* A higher native reservation is already owned by bufmgr. Match the
  * original resident S generation/token/buffer and the full new E before
@@ -17051,7 +17125,8 @@ static bool pcm_resource_x_acquire_resident_s_proof_locked(struct GrdEntry *entr
  * grants remain unchanged; no legacy caller can perform this transition. */
 static bool
 pcm_resource_x_acquire_s_successor_locked(struct GrdEntry *entry,
-	const ClusterPcmOwnSnapshot *base, const ResourceXDecodedAcquireIntent *episode)
+	const ClusterPcmOwnSnapshot *base, const ResourceXDecodedAcquireIntent *episode,
+	int32 unmapped_buffer)
 {
 	ClusterPcmResourceXBootstrapRound *round = &entry->resource_x_bootstrap_round;
 	ClusterPcmResourceXMasterState *state = pcm_resource_x_master_state_for_entry(entry);
@@ -17063,8 +17138,6 @@ pcm_resource_x_acquire_s_successor_locked(struct GrdEntry *entry,
 		|| base->flags != 0 || base->writer_activation_token != 0 || base->resource_x_activation_generation != 0
 		|| memcmp(base->_reserved, reserved, sizeof(reserved)) != 0
 		|| !BufferTagsEqual(&base->tag, &entry->tag)
-		|| episode->buffer_id != round->acquire_intent.buffer_id
-		|| episode->path != RESOURCE_X_ACQUIRE_RESIDENT
 		|| episode->base_generation != base->generation
 		|| base->reservation_token >= UINT64_MAX - 1
 		|| episode->reservation_token != base->reservation_token + 1
@@ -17072,26 +17145,34 @@ pcm_resource_x_acquire_s_successor_locked(struct GrdEntry *entry,
 		|| episode->requester_incarnation != round->acquire_intent.requester_incarnation
 		|| episode->cluster_epoch != round->acquire_intent.cluster_epoch
 		|| episode->r4_generation != round->r4_record_generation
-		|| (base->semantic_buf_state & (BM_TAG_VALID | BM_VALID)) != (BM_TAG_VALID | BM_VALID)
-		|| (base->semantic_buf_state & ~(BM_TAG_VALID | BM_VALID | BM_DIRTY | BM_JUST_DIRTIED | BM_CHECKPOINT_NEEDED)) != 0
-		|| (base->pcm_state == PCM_STATE_S
-			? base->buffer_type != BUF_TYPE_SCUR || base->generation != round->delivery_target.generation
-				|| base->reservation_token < round->delivery_target.reservation_token
-			: base->pcm_state != PCM_STATE_N || base->generation <= round->delivery_target.generation
-				|| base->reservation_token < round->delivery_target.reservation_token)
 		|| round->send.pending != 0
 		|| memcmp(&state->requester_settlement_intent.slot, &empty, sizeof(empty)) != 0
 		|| !pcm_resource_x_local_owner_valid_locked(&entry->resource_x_local_owner)
 		|| entry->resource_x_local_owner.state != RESOURCE_X_LOCAL_OWNER_EMPTY
 		|| !pcm_resource_x_active_empty_locked(entry))
 		return false;
+	if (episode->path == RESOURCE_X_ACQUIRE_FIRST_FILL) {
+		if (unmapped_buffer < 0 || unmapped_buffer != round->acquire_intent.buffer_id
+			|| !pcm_resource_x_acquire_settled_history_locked(entry, state)
+			|| state->settlement_retry.pending || state->settlement_retry.running
+			|| pcm_resource_x_source_settlement_live(state)
+			|| state->pi_carrier.pi_refs || state->pi_carrier.transport_refs
+			|| base->pcm_state != PCM_STATE_N || base->generation != 0
+			|| base->buffer_type != BUF_TYPE_CURRENT
+			|| base->semantic_buf_state != (BM_TAG_VALID | BM_IO_IN_PROGRESS))
+			return false;
+	} else if (episode->path != RESOURCE_X_ACQUIRE_RESIDENT
+		|| episode->buffer_id != round->acquire_intent.buffer_id
+		|| (base->semantic_buf_state & (BM_TAG_VALID | BM_VALID)) != (BM_TAG_VALID | BM_VALID)
+		|| (base->semantic_buf_state & ~(BM_TAG_VALID | BM_VALID | BM_DIRTY | BM_JUST_DIRTIED | BM_CHECKPOINT_NEEDED)) != 0
+		|| base->reservation_token < round->delivery_target.reservation_token
+		|| (base->pcm_state == PCM_STATE_S
+			? base->buffer_type != BUF_TYPE_SCUR || base->generation != round->delivery_target.generation
+			: base->pcm_state != PCM_STATE_N || base->generation <= round->delivery_target.generation))
+		return false;
 	if (!pcm_resource_x_intent_mark_dirty())
 		return false;
-	memset(&state->requester_settlement_intent, 0, sizeof(state->requester_settlement_intent));
-	memset(&state->requester_join, 0, sizeof(state->requester_join));
-	memset(&round->delivery_target, 0, sizeof(round->delivery_target));
-	round->resident_s_authorized = 0;
-	pcm_resource_x_bootstrap_round_clear_binding_locked(round);
+	pcm_resource_x_clear_resident_s_locked(entry, state);
 	return true;
 }
 
@@ -17136,6 +17217,7 @@ pcm_resource_x_bootstrap_round_step_internal(
 	ResourceXApplyResult caller_history;
 	ClusterWaitRequesterGate rejected;
 	bool report_rejected = false;
+	int32 unmapped_buffer = -1;
 	ClusterKoCurrentAdmissionV3 object_admission;
 	RelFileLocator locator;
 	bool check_object;
@@ -17196,6 +17278,25 @@ pcm_resource_x_bootstrap_round_step_internal(
 	LWLockAcquire(&entry->entry_lock.lock, LW_EXCLUSIVE);
 	pgstat_report_wait_end();
 	round = &entry->resource_x_bootstrap_round;
+	if (acquire_episode != NULL && acquire_episode->path == RESOURCE_X_ACQUIRE_FIRST_FILL
+		&& acquire_base->generation == 0 && round->resident_s_authorized == 1) {
+		int32 old_buffer = round->acquire_intent.buffer_id;
+		uint64 attempt = round->highest_attempt_floor;
+		bool absent;
+
+		/* The caller pins the new input mapping. Sample the old descriptor
+		 * outside the directory lock, then validate the current round anew. */
+		LWLockRelease(&entry->entry_lock.lock);
+		absent = cluster_bufmgr_pcm_resident_mapping_absent(old_buffer, &assertion->resource);
+		pcm_entry_lock_exclusive(entry);
+		if (round->highest_attempt_floor != attempt) {
+			LWLockRelease(&entry->entry_lock.lock);
+			pcm_entry_ref_release(&entry_ref);
+			return RESOURCE_X_BOOTSTRAP_ROUND_BACKPRESSURE;
+		}
+		if (absent)
+			unmapped_buffer = old_buffer;
+	}
 	diagnostic_reject_generation = round->head_change_generation;
 	caller_history = caller != NULL && caller->joined_request.assertion_sequence != 0
 						 ? pcm_resource_x_caller_observe_locked(entry, caller)
@@ -17255,7 +17356,7 @@ pcm_resource_x_bootstrap_round_step_internal(
 	 * priority. Original DATA/send owners retire that duty; this observer
 	 * changes nothing. Already-issued work keeps its completion owner. */
 	if (acquire_episode != NULL && acquire_episode->path == RESOURCE_X_ACQUIRE_RESIDENT
-		&& acquire_base->pcm_state == PCM_STATE_N && !pcm_resource_x_acquire_retained(round)) {
+		&& acquire_base->pcm_state == PCM_STATE_N && round->has_acquire_intent == 0) {
 		ResourceXApplyResult capacity = pcm_resource_x_resident_preserved_locked(entry, acquire_base, NULL);
 		if (capacity != RESOURCE_X_APPLY_APPLIED) {
 			action = capacity == RESOURCE_X_APPLY_LOCAL_WAIT
@@ -17264,7 +17365,7 @@ pcm_resource_x_bootstrap_round_step_internal(
 		}
 	}
 	if (round->resident_s_authorized != 0 && acquire_episode != NULL) {
-		if (!pcm_resource_x_acquire_s_successor_locked(entry, acquire_base, acquire_episode)) {
+		if (!pcm_resource_x_acquire_s_successor_locked(entry, acquire_base, acquire_episode, unmapped_buffer)) {
 			action = RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED;
 			goto round_step_done;
 		}
@@ -36142,12 +36243,12 @@ cluster_pcm_lock_resource_x_outbound_work_probe_exact(uint32 probe_budget,
 				const ClusterPcmResourceXBootstrapRound *round = &entry->resource_x_bootstrap_round;
 				uint64 now_us = pcm_resource_x_monotonic_us();
 				bool pending
-					= round->delivery_target.buffer_id_plus_one != 0
+					= round->resident_s_authorized == 0 && round->delivery_target.buffer_id_plus_one != 0
 					  && round->phase >= RESOURCE_X_BOOTSTRAP_ROUND_REQUEST_DISPATCHED
 					  && round->phase <= RESOURCE_X_BOOTSTRAP_ROUND_TERMINAL_X_CACHED
 					  && cluster_pcm_lock_resource_x_gate_open_exact(round->resource_formation);
 
-				if (round->delivery_target.buffer_id_plus_one != 0 && now_us != UINT64_MAX
+				if (round->resident_s_authorized == 0 && round->delivery_target.buffer_id_plus_one != 0 && now_us != UINT64_MAX
 					&& round->diagnostic_started_us != 0 && now_us >= round->diagnostic_started_us)
 					cluster_pcm_rx_delivery_max_note(PCM_RX_DELIVERY_PENDING_MAX_US,
 													 now_us - round->diagnostic_started_us);

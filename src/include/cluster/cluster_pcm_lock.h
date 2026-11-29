@@ -1549,6 +1549,8 @@ extern bool cluster_pcm_clean_page_xfer_consume(void);
  */
 extern void cluster_pcm_lock_unlock_content_buffer(BufferDesc *buf, PcmLockMode mode);
 extern void cluster_pcm_lock_release_saved_tag_for_eviction(BufferTag tag, PcmLockMode mode);
+extern void cluster_pcm_lock_retire_evicted_s(const BufferTag *tag, int32 buffer_id,
+	PcmLockMode old_mode, uint64 eviction_generation, uint64 reservation_token);
 extern void cluster_pcm_lock_release_buffer_for_eviction(BufferDesc *buf, PcmLockMode mode);
 /* PGRAC: spec-5.2 D11 / P0-26 — commit a local-master X transfer only if the
  * full remote-X authority sampled before the wire round is unchanged.  The

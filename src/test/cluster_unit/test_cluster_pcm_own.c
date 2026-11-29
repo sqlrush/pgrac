@@ -3923,6 +3923,17 @@ eviction_free(BufferDesc *buf)
 #define elog(...) ((void)0)
 #include "test_cluster_pcm_eviction_owner.inc"
 static ResourceXWriterPath eviction_path;
+/* PCM ownership tests stop at the directory handoff. Verify both captured
+ * scalars after the original victim/drop code has released its locks. */
+void
+cluster_pcm_lock_retire_evicted_s(const BufferTag *tag, int32 buffer_id, PcmLockMode mode,
+								  uint64 generation, uint64 token)
+{
+	UT_ASSERT(tag != NULL && buffer_id >= 0);
+	UT_ASSERT_EQ(generation, cluster_pcm_own_gen_get(buffer_id));
+	UT_ASSERT_EQ(token, cluster_pcm_own_reservation_token_get(buffer_id));
+}
+
 static int eviction_legacy_releases;
 static void
 eviction_legacy_release(BufferTag tag, PcmLockMode mode)

@@ -217,3 +217,12 @@ HeapTupleHeaderCommandIdIsAvailable(HeapTupleHeader tuple)
 {
 	abort();
 }
+
+#include "cluster/cluster_pcm_x_bufmgr.h"
+
+/* Fixtures without a buffer pool cannot prove an old mapping absent. */
+__attribute__((weak)) bool
+cluster_bufmgr_pcm_resident_mapping_absent(int32 buffer_id, const BufferTag *tag)
+{
+	return false;
+}

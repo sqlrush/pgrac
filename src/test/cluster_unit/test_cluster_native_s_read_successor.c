@@ -3,15 +3,148 @@
  * Only sockets, authentication, storage and OS scheduling are test leaves.
  * Author: SqlRush <sqlrush@gmail.com> */
 #include "test_cluster_native_remote_x_fixture.inc"
+/* Use both real directory predicates in the buffer reservation loop. */
+#define cluster_gcs_block_resource_x_local_s_barrier_active(tag) \
+	(cluster_pcm_lock_resource_x_s_barrier_active(&(tag)) || \
+	 cluster_pcm_lock_resource_x_requester_s_barrier_active_exact(&(tag)))
 #define NATIVE_RESIDENT_LOCK_REUSE_FIXTURE
 #include "test_cluster_native_resident_lock_fixture.inc"
 #undef NATIVE_RESIDENT_LOCK_REUSE_FIXTURE
+#undef cluster_gcs_block_resource_x_local_s_barrier_active
 
+#include "test_cluster_native_mapping_check.inc"
+
+static bool ss_check_lifecycle;
 static ResourceXDecodedFrame ss_old_consumed;
 static ResourceXIntentSlot ss_old_callback;
+
+/* Exercise committed DROP against an independent copy of each real S and
+ * revoked-N state. The parent goes on to exercise the ordinary successor. */
+static void
+ss_discard_probe(void)
+{
+	ClusterPcmResourceXBootstrapRound *round = &request_entry()->resource_x_bootstrap_round;
+	uint64 formation = round->resource_formation;
+	uint64 floor = round->highest_attempt_floor;
+	uint32 cursor = 0;
+	PcmEntryRef pin;
+	PcmEntryAcquireResult result;
+	pid_t child;
+
+	fflush(NULL);
+	child = fork();
+	UT_ASSERT(child >= 0);
+	if (child == 0) {
+		object_origin_discard = true;
+		object_drop_locator = BufTagGetRelFileLocator(&request_buf.tag);
+		UT_ASSERT(pcm_entry_ref_acquire(&request_buf.tag, false, &pin, &result));
+		UT_ASSERT_EQ(cluster_pcm_lock_ko_local_relation_discard_v4(object_drop_locator,
+			formation, 128, &cursor), CLUSTER_PCM_PI_RELATION_PENDING);
+		UT_ASSERT_EQ(round->resident_s_authorized, 1);
+		pcm_entry_ref_release(&pin);
+		cursor = 0;
+		UT_ASSERT_EQ(cluster_pcm_lock_ko_local_relation_discard_v4(object_drop_locator,
+			formation, 128, &cursor), CLUSTER_PCM_PI_RELATION_EMPTY);
+		UT_ASSERT_EQ(round->phase, 0); /* EMPTY */
+		UT_ASSERT_EQ(round->highest_attempt_floor, floor);
+		fflush(NULL);
+		_exit(ut_current_failed ? 1 : 0);
+	}
+	if (child > 0)
+		nm_wait_child(child);
+}
+/* Run a clean input on a different physical slot, with the old reader's
+ * actual master/session and the original request encoder and DATA ring. */
+static void
+ss_first_fill(const ClusterPcmResourceXBootstrapRound *old, uint8 mode, bool release, bool keep_mapping)
+{
+	BufferDescPadded slots[2] = {0};
+	ClusterPcmOwnEntry own[2] = {0};
+	BufferTag tag = request_buf.tag;
+	ResourceXDecodedFrame prepared;
+	ResourceXAcquisitionRef terminal;
+	ResourceXDecodedAcquireIntent episode;
+	ClusterPcmOwnSnapshot base;
+	ResourceXBootstrapRoundAction action;
+	ResourceXDecodedCommon key = old->request;
+	uint64 generation = cluster_pcm_own_gen_get(0) + 1;
+	uint64 token = cluster_pcm_own_reservation_token_get(0);
+	uint8 old_mode = request_buf.pcm_state;
+	uint32 header;
+	BufferDesc *incoming;
+
+	BufferDescriptors = slots;
+	NBuffers = 2;
+	*GetBufferDescriptor(0) = request_buf;
+	if (!keep_mapping)
+		pg_atomic_write_u32(&GetBufferDescriptor(0)->state, 0);
+	if (release) {
+		cluster_pcm_lock_retire_evicted_s(&tag, 1, old_mode, generation, token);
+		UT_ASSERT_EQ(request_entry()->resource_x_bootstrap_round.resident_s_authorized, 1);
+		cluster_pcm_lock_retire_evicted_s(&tag, 0, old_mode, old->delivery_target.generation, token);
+		UT_ASSERT_EQ(request_entry()->resource_x_bootstrap_round.resident_s_authorized, 1);
+		cluster_pcm_lock_retire_evicted_s(&tag, 0, old_mode, generation, token);
+		UT_ASSERT(request_entry() == NULL);
+	}
+	incoming = GetBufferDescriptor(1);
+	incoming->buf_id = request_buf.buf_id = 1;
+	incoming->tag = tag;
+	incoming->buffer_type = BUF_TYPE_CURRENT;
+	incoming->pcm_state = PCM_STATE_N;
+	pg_atomic_init_u32(&incoming->state, BM_TAG_VALID | BM_IO_IN_PROGRESS | BUF_REFCOUNT_ONE);
+	ClusterPcmOwnArray = own;
+	header = request_header_lock(incoming);
+	cluster_pcm_own_snapshot_locked(incoming, &base);
+	UT_ASSERT_EQ(cluster_pcm_own_reservation_begin_exact(1, 0, PCM_OWN_FLAG_GRANT_PENDING,
+		&token), CLUSTER_PCM_OWN_OK);
+	UnlockBufHdr(incoming, header);
+	UT_ASSERT_EQ(cluster_bufmgr_pcm_own_acquire_intent_exact(incoming, &base, token,
+		RESOURCE_X_ACQUIRE_FIRST_FILL, &request_admission, NULL, &episode), CLUSTER_PCM_OWN_OK);
+	action = cluster_pcm_lock_resource_x_acquire_round_step_exact(&key.logical_assertion,
+		old->current_master_node, old->resource_formation, old->master_session_incarnation,
+		old->r4_record_generation, old->requester_sender_connection_generation,
+		old->master_ingress_connection_generation, 9000000, 8900000, ++fake_pcm_clock_us,
+		10000, &base, &episode, &prepared, &terminal);
+	if (keep_mapping) {
+		UT_ASSERT_EQ(action, RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED);
+		UT_ASSERT_EQ(request_entry()->resource_x_bootstrap_round.resident_s_authorized, 1);
+		return;
+	}
+	UT_ASSERT_EQ(action, RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST);
+	UT_ASSERT_EQ(cluster_lms_outbound_enqueue_resource_x_acquire(old->current_master_node,
+		&prepared, incoming, &base, token, RESOURCE_X_ACQUIRE_FIRST_FILL, mode,
+		&request_admission), CLUSTER_LMS_ENQUEUE_ADMITTED);
+	UT_ASSERT_EQ(request_entry()->resource_x_bootstrap_round.request.target_mode, mode);
+	UT_ASSERT_EQ(request_entry()->resource_x_bootstrap_round.acquire_intent.buffer_id, 1);
+}
+
+static void
+ss_lifecycle_probes(void)
+{
+	ClusterPcmResourceXBootstrapRound old;
+
+	if (!ss_check_lifecycle)
+		return;
+	ss_discard_probe();
+	old = request_entry()->resource_x_bootstrap_round;
+	for (unsigned i = 0; i < 5; i++) {
+		pid_t child;
+		fflush(NULL);
+		child = fork();
+		UT_ASSERT(child >= 0);
+		if (child == 0) {
+			ss_first_fill(&old, i % 2 ? PCM_STATE_X : PCM_STATE_S, i < 2, i == 4);
+			fflush(NULL);
+			_exit(ut_current_failed ? 1 : 0);
+		}
+		if (child > 0)
+			nm_wait_child(child);
+	}
+}
 static void ss_capture(const ResourceXIntentSlot *slot, const ResourceXDecodedFrame *receipt)
 {
 	ss_old_callback = *slot; ss_old_consumed = *receipt;
+	ss_lifecycle_probes();
 }
 static bool ss_seed_kept(int fd, int mode)
 {
@@ -57,6 +190,8 @@ static bool ss_reader(int master, int writer, int mode)
 	/* This N is the result of the preceding real FORWARD, native invalidate,
 	 * holder ACK and source cleanup. Never call the lower S RELEASE tail. */
 	UT_ASSERT_EQ(base.pcm_state, PCM_STATE_N);
+	ss_lifecycle_probes();
+	NM_REQUIRE(!cluster_pcm_lock_resource_x_requester_s_barrier_active_exact(&request_buf.tag));
 	memcpy(old_bytes.data, disk_shared.data, BLCKSZ);
 	memset(&request_shared, 0, sizeof(request_shared));
 	pg_atomic_init_u64(&request_shared.resource_x_transport_mutation_sequence, 1);
@@ -143,13 +278,20 @@ static void ss_run(int mode)
 	nt_requester = ss_reader_role;
 	nt_run(mode);
 }
+UT_TEST(test_settled_S_and_revoked_N_drop_evict_and_first_fill)
+{
+	ss_check_lifecycle = true;
+	ss_run(0);
+	ss_check_lifecycle = false;
+}
 UT_TEST(test_revoked_S_reacquires_S_through_real_peer_writer) { ss_run(0); }
 UT_TEST(test_S_read_successor_DONE_precedes_holder_ACK) { ss_run(2); }
 UT_TEST(test_S_read_successor_retains_inflight_image_and_notice) { ss_run(4); }
 UT_TEST(test_S_read_successor_resumes_original_content_wait) { ss_run(5); }
 int main(void)
 {
-	UT_PLAN(4);
+	UT_PLAN(5);
+	UT_RUN(test_settled_S_and_revoked_N_drop_evict_and_first_fill);
 	UT_RUN(test_revoked_S_reacquires_S_through_real_peer_writer);
 	UT_RUN(test_S_read_successor_DONE_precedes_holder_ACK);
 	UT_RUN(test_S_read_successor_retains_inflight_image_and_notice);

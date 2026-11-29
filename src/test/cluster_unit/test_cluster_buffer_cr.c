@@ -461,6 +461,16 @@ cluster_page_wal_reset_reuse_locked(BufferDesc *buf pg_attribute_unused())
 	wal_resets++;
 }
 
+/* The CR pool has no requester directory. The saved mapping is already gone. */
+void
+cluster_pcm_lock_retire_evicted_s(const BufferTag *tag, int32 buffer_id, PcmLockMode mode,
+								  uint64 generation, uint64 token)
+{
+	UT_ASSERT(buffer_id >= 0 && buffer_id < NBuffers);
+	UT_ASSERT(!BufferTagsEqual(tag, &GetBufferDescriptor(buffer_id)->tag));
+	UT_ASSERT_EQ(mode, PCM_STATE_N);
+}
+
 void
 cluster_pcm_lock_release_saved_tag_for_eviction(BufferTag tag pg_attribute_unused(),
 												PcmLockMode mode pg_attribute_unused())

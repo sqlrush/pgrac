@@ -795,6 +795,23 @@ cluster_pcm_own_fence_matches_locked(BufferDesc *buf, const ClusterPcmOwnSnapsho
 	return cluster_pcm_own_fence_equal_exact(&live, expected);
 }
 
+bool
+cluster_bufmgr_pcm_resident_mapping_absent(int32 buffer_id, const BufferTag *tag)
+{
+	BufferDesc *buf;
+	uint32 state;
+	bool absent;
+
+	if (BufferDescriptors == NULL || buffer_id < 0 || buffer_id >= NBuffers || tag == NULL)
+		return false;
+	buf = GetBufferDescriptor(buffer_id);
+	state = LockBufHdr(buf);
+	absent = buf->buf_id == buffer_id && ((state & BM_VALID) == 0
+		|| ((state & BM_TAG_VALID) != 0 && !BufferTagsEqual(&buf->tag, tag)));
+	UnlockBufHdr(buf, state);
+	return absent;
+}
+
 ClusterPcmOwnResult
 cluster_bufmgr_pcm_own_snapshot(BufferDesc *buf, ClusterPcmOwnSnapshot *out_snapshot)
 {
@@ -9005,6 +9022,10 @@ InvalidateBufferCommitTailLocked(BufferDesc *buf, BufferTag *oldTag, uint32 oldH
 								 uint8 old_pcm_mode, bool release_pcm_holder)
 {
 	uint32		oldFlags;
+#ifdef USE_PGRAC_CLUSTER
+	uint64 generation = cluster_pcm_own_gen_get(buf->buf_id);
+	uint64 token = cluster_pcm_own_reservation_token_get(buf->buf_id);
+#endif
 
 	/*
 	 * Clear out the buffer's tag and flags.  We must do this to ensure that
@@ -9062,6 +9083,10 @@ InvalidateBufferCommitTailLocked(BufferDesc *buf, BufferTag *oldTag, uint32 oldH
 		}
 		PG_END_TRY();
 	}
+	if ((oldFlags & BM_TAG_VALID) && cluster_pcm_is_active()
+		&& cluster_pcm_x_buffer_tag_tracked(oldTag, cluster_shared_catalog))
+		cluster_pcm_lock_retire_evicted_s(oldTag, buf->buf_id, (PcmLockMode)old_pcm_mode,
+										 generation, token);
 #endif
 
 	/*
@@ -9359,6 +9384,9 @@ InvalidateVictimBuffer(BufferDesc *buf_hdr)
 		}
 		PG_END_TRY();
 	}
+	if (cluster_pcm_is_active() && cluster_pcm_x_buffer_tag_tracked(&tag, cluster_shared_catalog))
+		cluster_pcm_lock_retire_evicted_s(&tag, buf_hdr->buf_id, (PcmLockMode)old_pcm_mode,
+										 observed_generation, eviction_capture.reservation_token);
 #endif
 
 	Assert(!(buf_state & (BM_DIRTY | BM_VALID | BM_TAG_VALID)));

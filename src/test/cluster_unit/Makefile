@@ -11967,7 +11967,11 @@ clean-native-s-x-domain:
 # Actual invalidation followed by a new ordinary SHARE on the same descriptor.
 TESTS += test_cluster_native_s_read_successor
 all: test_cluster_native_s_read_successor
-test_cluster_native_s_read_successor: test_cluster_native_s_read_successor.c \
+test_cluster_native_mapping_check.inc: $(top_srcdir)/src/backend/storage/buffer/bufmgr.c
+	awk '/^cluster_bufmgr_pcm_resident_mapping_absent\(/ { print "bool"; emit=1; count++ } \
+	     emit { print } /^}/ { emit=0 } END { if (count != 1) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+test_cluster_native_s_read_successor: test_cluster_native_s_read_successor.c test_cluster_native_mapping_check.inc \
 		test_cluster_native_remote_x test_cluster_native_resident_lock \
 		test_cluster_native_remote_x_fixture.inc test_cluster_native_three_role_fixture.inc \
 		test_cluster_native_resident_lock_fixture.inc
@@ -11986,7 +11990,8 @@ test_cluster_native_remote_x_fixture.inc: test_cluster_native_remote_x.c Makefil
 clean distclean maintainer-clean: clean-native-s-read-successor
 .PHONY: clean-native-s-read-successor
 clean-native-s-read-successor:
-	rm -f test_cluster_native_s_read_successor test_cluster_native_remote_x_fixture.inc \
+	rm -f test_cluster_native_mapping_check.inc test_cluster_native_mapping_check.inc.tmp \
+		test_cluster_native_s_read_successor test_cluster_native_remote_x_fixture.inc \
 		test_cluster_native_remote_x_fixture.inc.tmp
 
 # Exact retirement of resident PI reservations before any protocol producer.
