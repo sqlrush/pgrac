@@ -4531,6 +4531,7 @@ seed_scan_v2_slot(uint16 offset, uint8 status, TransactionId xid, uint32 epoch, 
 	slot->status = status;
 	slot->wrap = 9;
 	slot->commit_scn = scn;
+	UT_ASSERT(cluster_undo_segment_header_seal(g_canned_block));
 }
 
 static void
@@ -4565,6 +4566,23 @@ scan_expect_unavailable_without_output(void)
 	UT_ASSERT_EQ(memcmp(image.data, g_canned_block, BLCKSZ), 0);
 	UT_ASSERT_EQ(g_write_hdr_calls, 0);
 	UT_ASSERT_EQ(g_tt_wal_count, 0);
+}
+
+UT_TEST(test_tt40_scans_require_the_original_whole_page_seal)
+{
+	for (int empty = 0; empty < 2; empty++) {
+		for (int fault = 0; fault < 2; fault++) {
+			scan_v2_reset();
+			if (!empty)
+				seed_scan_v2_slot(0, TT_SLOT_COMMITTED, 100, 0, 77);
+			UT_ASSERT(cluster_undo_segment_header_seal(g_canned_block));
+			if (fault == 0)
+				((PageHeader)g_canned_block)->pd_checksum = 0;
+			else
+				g_canned_block[BLCKSZ - 1] ^= 1;
+			scan_expect_unavailable_without_output();
+		}
+	}
 }
 
 UT_TEST(test_scan_v2_resolve_stride_wrap_unstamped_and_ambiguity)
@@ -4690,6 +4708,8 @@ UT_TEST(test_scan_rejects_bad_or_unknown_header_before_any_output)
 				else g_canned_block[57] = 1;
 				break;
 			}
+			if (v2)
+				UT_ASSERT(cluster_undo_segment_header_seal(g_canned_block));
 			scan_expect_unavailable_without_output();
 		}
 	}
@@ -4716,6 +4736,7 @@ UT_TEST(test_scan_v2_invalid_unrelated_last_slot_poison_is_atomic)
 		case 8: last->status = TT_SLOT_UNUSED; break;
 		case 9: last->status = TT_SLOT_ABORTED; break;
 		}
+		UT_ASSERT(cluster_undo_segment_header_seal(g_canned_block));
 		scan_expect_unavailable_without_output();
 	}
 }
@@ -5078,6 +5099,7 @@ UT_TEST(test_scan_v2_dirty_unused_does_not_export_terminal_prefix)
 		scan_v2_reset();
 		seed_scan_v2_slot(0, TT_SLOT_COMMITTED, 100, 7, 5);
 		((unsigned char *)&header->tt_slots[47])[byte] = 1;
+		UT_ASSERT(cluster_undo_segment_header_seal(g_canned_block));
 		scan_expect_unavailable_without_output();
 	}
 }
@@ -5085,7 +5107,7 @@ UT_TEST(test_scan_v2_dirty_unused_does_not_export_terminal_prefix)
 int
 main(int argc, char **argv)
 {
-	UT_PLAN(144);
+	UT_PLAN(145);
 
 	UT_RUN(test_layout_sizes);
 
@@ -5228,6 +5250,7 @@ main(int argc, char **argv)
 	UT_RUN(test_prepared_v2_bad_framing_identity_or_current_is_atomic);
 	UT_RUN(test_prepared_v2_apply_refuses_preimage_drift_and_release_is_owned);
 	UT_RUN(test_prepared_v2_repeated_terminal_keeps_exact_head_and_refuses_conflict);
+	UT_RUN(test_tt40_scans_require_the_original_whole_page_seal);
 	UT_RUN(test_scan_v2_resolve_stride_wrap_unstamped_and_ambiguity);
 	UT_RUN(test_scan_v2_locate_all_live_states_and_raw_ambiguity);
 	UT_RUN(test_scan_v2_inventory_is_complete_and_readonly);

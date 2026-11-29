@@ -8084,6 +8084,15 @@ test_cluster_tt_durable: test_cluster_tt_durable.c unit_test.h \
 		$(top_builddir)/src/common/libpgcommon_srv.a \
 		$(CLUSTER_UNIT_PORT_LIBS) $(R4_RUNTIME_VIS_TEST_DEAD_STRIP) -o $@
 
+TESTS += test_cluster_tt_cold_header
+all: test_cluster_tt_cold_header
+
+test_cluster_tt_cold_header: test_cluster_tt_cold_header.c unit_test.h $(CLUSTER_TT_DURABLE_O) \
+		$(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PORT_LIBS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(CLUSTER_TT_DURABLE_O) \
+		$(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PORT_LIBS) \
+		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) -o $@
+
 # Includes the real local consumer to seed otherwise unreachable partial
 # publication states; dead stripping removes unrelated local entry points.
 test_cluster_tt_normal_start.inc: $(top_srcdir)/src/backend/cluster/cluster_semantic_activation.c Makefile

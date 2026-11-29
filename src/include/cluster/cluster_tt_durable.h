@@ -42,6 +42,8 @@
 #include "cluster/cluster_tt_startup.h"
 
 typedef struct ClusterSemanticAdmissionToken ClusterSemanticAdmissionToken;
+struct ClusterControlNativeFileBorrowV2;
+struct ClusterUndoBlock0Generation;
 
 /*
  * Pure decision predicates (no I/O) -- shared by the runtime lookup/redo paths
@@ -368,6 +370,14 @@ typedef enum ClusterTTDurableLocate {
 	CLUSTER_TT_DURABLE_LOCATE_AMBIGUOUS,
 	CLUSTER_TT_DURABLE_LOCATE_SCAN_UNAVAILABLE
 } ClusterTTDurableLocate;
+
+/* At most one local managed block0 read. Supply the original file borrow
+ * and a captured generation, outside inventory/content locks. On failure
+ * out is untouched. Before publishing the detached image, the inventory
+ * owner must recheck the root, segment generation and writer sequence. */
+extern bool cluster_tt_durable_read_cold_header(
+	const struct ClusterControlNativeFileBorrowV2 *selected,
+	const struct ClusterUndoBlock0Generation *expected, PGAlignedBlock *out);
 
 /* Recovery projection locator: find exactly one durable ACTIVE/COMMITTED/
  * ABORTED owner without interpreting that state as terminal authority. */

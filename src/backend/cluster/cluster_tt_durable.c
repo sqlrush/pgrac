@@ -39,15 +39,18 @@
 #include "postgres.h"
 #include "cluster/cluster_undo_recovery.h"
 
+#include "access/clog_file.h"
 #include "access/transam.h"
 #include "access/xact.h"
 #include "access/xlog.h"
+#include "access/xlogutils.h"
 #include "miscadmin.h"
 #include "storage/proc.h"
 #include "storage/checksum.h"
 #include "utils/elog.h"
 #include "utils/timestamp.h"
 
+#include "cluster/cluster_control_native_files.h"
 #include "cluster/cluster_guc.h" /* cluster_node_id */
 #include "cluster/cluster_epoch.h"
 #include "cluster/cluster_ges.h"
@@ -2033,7 +2036,6 @@ cluster_tt_slot_durable_abort_startup_local(const ClusterTTStartupLocalContext *
 		|| (MyProc->delayChkptFlags & DELAY_CHKPT_START) != 0
 		|| !durable_scan_header_valid(selected_base, segment_id, logical.owner_instance, &is_v2)
 		|| !is_v2 || ((UndoSegmentHeaderDataV2 *)selected_base)->wrap_count == UINT32_MAX
-		|| cluster_undo_segment_header_integrity(selected_base) != CLUSTER_UNDO_HEADER_VALID
 		|| ((UndoSegmentHeaderDataV2 *)selected_base)->tt_slots[slot_offset].status != TT_SLOT_ACTIVE)
 		ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 						errmsg("TT40 startup ABORT requires an exact local ACTIVE base")));
@@ -2157,8 +2159,7 @@ durable_slot_read(uint32 segment_id, uint16 slot_offset, DurableSlotObservation 
 	read_ok = cluster_undo_smgr_read_header_bytes(cluster_undo_recovery_intent_for_owner(owner),
 												  segment_id, owner, 0, block.data, BLCKSZ);
 	cluster_tt_durable_io_wait_end();
-	if (!read_ok || !durable_scan_header_valid(block.data, segment_id, owner, &is_v2)
-		|| (is_v2 && cluster_undo_segment_header_integrity(block.data) != CLUSTER_UNDO_HEADER_VALID))
+	if (!read_ok || !durable_scan_header_valid(block.data, segment_id, owner, &is_v2))
 		return false;
 
 	memset(out, 0, sizeof(*out));
@@ -2924,6 +2925,8 @@ durable_scan_header_valid(const char block[BLCKSZ], uint32 segment_id, uint8 own
 		return false;
 	if (!UndoSegmentHeaderV2_identity_matches(block, BLCKSZ, segment_id, owner))
 		return UndoSegmentHeader_identity_matches(block, segment_id, owner);
+	if (cluster_undo_segment_header_integrity(block) != CLUSTER_UNDO_HEADER_VALID)
+		return false;
 	for (uint16 i = 0; i < TT_SLOTS_PER_SEGMENT; i++) {
 		const TTSlotV2 *slot = &header->tt_slots[i];
 
@@ -2940,6 +2943,51 @@ durable_scan_header_valid(const char block[BLCKSZ], uint32 segment_id, uint8 own
 			return false;
 	}
 	*is_v2 = true;
+	return true;
+}
+
+bool
+cluster_tt_durable_read_cold_header(const ClusterControlNativeFileBorrowV2 *selected,
+									const ClusterUndoBlock0Generation *expected,
+									PGAlignedBlock *out)
+{
+	PGAlignedBlock page;
+	const ClusterRecoveryFileIdentityV2 *file;
+	uint32 segment_id;
+	uint32 generation;
+	uint8 owner;
+	bool is_v2;
+
+	if (selected == NULL || expected == NULL || out == NULL || !expected->known
+		|| !cluster_enabled || InRecovery || cluster_node_id < 0
+		|| cluster_node_id >= UNDO_OWNER_INSTANCE_MAX
+		|| cluster_control_native_files_mode_v2() != CLUSTER_NATIVE_FILES_MANAGED_V2
+		|| !cluster_control_native_file_current_v2(selected))
+		return false;
+
+	file = &selected->expected;
+	if (file->kind != CLUSTER_RECOVERY_FILE_UNDO_V2 || file->origin != cluster_node_id
+		|| OidIsValid(file->database_oid) || OidIsValid(file->tablespace_oid)
+		|| file->object_id == 0
+		|| file->object_id > UNDO_OWNER_INSTANCE_MAX * CLUSTER_UNDO_SEGS_PER_INSTANCE)
+		return false;
+	segment_id = (uint32)file->object_id;
+	owner = tt_owner_instance_for_segment(segment_id);
+	if (owner != file->origin + 1)
+		return false;
+	generation = expected->value;
+
+	/* A short or stale read cannot export a prefix. The storage owner also
+	 * protects its FD; the caller's original borrow identifies the selection. */
+	if (!cluster_undo_smgr_read_block(CLUSTER_UNDO_PATH_RUNTIME_SHARED, segment_id,
+									  owner, 0, page.data)
+		|| !durable_scan_header_valid(page.data, segment_id, owner, &is_v2) || !is_v2
+		|| ((const UndoSegmentHeaderDataV2 *)page.data)->wrap_count != generation
+		|| !cluster_tt_file_reference_matches_v2(page.data, BLCKSZ, file)
+		|| !cluster_control_native_file_current_v2(selected))
+		return false;
+
+	memcpy(out->data, page.data, BLCKSZ);
 	return true;
 }
 
