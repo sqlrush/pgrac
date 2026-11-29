@@ -2,6 +2,8 @@
  * existing fixture leaves; no server/VM or file-lifetime qualification. */
 #define cluster_control_root_open_lending_v4 test_native_open_lending
 #define cluster_recovery_checkpoint_accept_open_locked_v4 test_native_service_accept
+#define cluster_control_root_peer_open_lending_v4 test_native_peer_lending
+#define cluster_recovery_checkpoint_accept_peer_open_locked_v4 test_native_peer_slot
 #define TEST_CONTROL_RELMAP_CONSUMER 1
 #include "test_cluster_control_relmap_selection.c"
 #include "cluster/cluster_control_native_files.h"
@@ -139,6 +141,54 @@ test_native_service_accept(const struct ClusterRecoveryCheckpointScopeV1 *scope,
 						   const ClusterRecoveredOpenDeltaV4 *d)
 {
 	return open_slot_accept && test_native_open_lending(d);
+}
+
+static const ClusterPeerRecoveredOpenV4 *lent_peer;
+bool test_native_peer_lending(const ClusterPeerRecoveredOpenV4 *p) { return p && p == lent_peer; }
+bool test_native_peer_slot(const ClusterPeerRecoveredOpenV4 *p) { return open_slot_accept && p == lent_peer; }
+
+UT_TEST(independent_peer_bank_requires_original_primary_slot_and_drained_borrows)
+{
+	ClusterPeerRecoveredOpenV4 p = {0};
+	ClusterControlNativeTableInfoV2 info;
+	ClusterControlNativeFileBorrowV2 borrow = {0};
+	ClusterControlFileKeyV2 k = key(0);
+	NativeFileShared *node0;
+
+	table_reset();
+	native_inventory(1);
+	UT_ASSERT_EQ(cluster_control_native_files_publish_locked_v2(&expected_config, 65536, 9), 0);
+	node0 = native_files;
+	native_files = NULL;
+	table_reset();
+	UT_ASSERT_EQ(cluster_control_native_files_publish_locked_v2(&expected_config, 65536, 14), 0);
+	UT_ASSERT(native_files != node0);
+	UT_ASSERT(cluster_control_native_files_info_v2(&info));
+	p.boot = info.startup_generation;
+	p.table = info.table_generation;
+	p.before = p.after = info.control;
+	p.after.root_pair_sha256[0] ^= 1;
+	memcpy(p.previous.primary_sha256, native_files->banks[native_files->active].primary_sha256, 32);
+	UT_ASSERT(memcmp(p.previous.primary_sha256, (uint8[32]){0}, 32));
+	lent_peer = &p;
+	open_slot_accept = false;
+	UT_ASSERT(!cluster_control_native_files_accept_peer_open_v4(&p));
+	open_slot_accept = true;
+	p.previous.primary_sha256[0] ^= 1;
+	UT_ASSERT(!cluster_control_native_files_accept_peer_open_v4(&p));
+	p.previous.primary_sha256[0] ^= 1;
+	UT_ASSERT(cluster_control_native_file_acquire_v2(&k, &borrow));
+	UT_ASSERT(!cluster_control_native_files_accept_peer_open_v4(&p));
+	UT_ASSERT(cluster_control_native_file_release_v2(&borrow));
+	UT_ASSERT(cluster_control_native_files_accept_peer_open_v4(&p));
+	UT_ASSERT(!cluster_control_native_files_accept_peer_open_v4(&p));
+	UT_ASSERT(cluster_control_native_files_info_v2(&info));
+	UT_ASSERT_EQ(info.table_generation, p.table + 1);
+	UT_ASSERT(!memcmp(&p.after, &info.control, sizeof(info.control)));
+	UT_ASSERT(!memcmp(&p.before, &node0->banks[node0->active].info.control, sizeof(p.before)));
+	munmap(node0, registered->size_fn());
+	lent_peer = NULL;
+	selection_end();
 }
 
 UT_TEST(managed_open_carries_only_idle_original_bank_and_confirmed_slot)
@@ -864,8 +914,9 @@ UT_TEST(inventory_snapshot_inflight_publication_and_forged_extent_refuse)
 int
 main(void)
 {
-	UT_PLAN(43);
+	UT_PLAN(44);
 	UT_RUN(managed_open_carries_only_idle_original_bank_and_confirmed_slot);
+	UT_RUN(independent_peer_bank_requires_original_primary_slot_and_drained_borrows);
 	UT_RUN(accept_prepared_requires_idle_original_shared_bank);
 	UT_RUN(test_original_codec_v4_extent_and_exact_reference);
 	UT_RUN(test_v4_refuses_forged_reference_and_record);

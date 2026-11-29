@@ -975,9 +975,9 @@ done:
  * wire image. The checkpointer may read an owned inventory only when every
  * batch is COMMITTED under the same CF-X. Neither output retires debt. */
 static inline bool
-control_debt_store_read_selected_v4(int global, const uint8 *expected, Size length,
+control_debt_store_read_selected_mode_v4(int global, const uint8 *expected, Size length,
 	const uint8 storage[16], uint64 system, Size budget, ControlDebtWireImageV1 **prepared,
-	ClusterRecoveryRegistryDecodedV3 **committed)
+	ClusterRecoveryRegistryDecodedV3 **committed, LOCKMODE mode)
 {
 	ControlDebtWireImageV1 *w = NULL;
 	ClusterRecoveryRegistryDecodedV3 *embedded = NULL;
@@ -996,12 +996,14 @@ control_debt_store_read_selected_v4(int global, const uint8 *expected, Size leng
 		|| !debt_add(&reserve, 1, 66560, budget)
 		|| !debt_add(&reserve, 3, sizeof(*root), budget)) return false;
 	sequence = cluster_cf_attempt_sequence();
-	if (!debt_counter(sequence) || (committed && !cluster_cf_held_is_clusterwide(ExclusiveLock))) return false;
+	if ((mode != ExclusiveLock && mode != ShareLock) || !debt_counter(sequence)
+		|| (committed && !cluster_cf_held_is_clusterwide(mode))) return false;
 	pair = malloc(133120); captured = malloc(133120); root = malloc(sizeof(*root));
 	if (!pair || !captured || !root) goto done;
 	memcpy(captured, expected, length); memcpy(original_storage, storage, 16);
 	if (!cluster_control_root_registry_capture_v4(global, original_storage, system, pair, root)
 		|| memcmp(pair, captured, length)
+		|| (mode == ShareLock && (!committed || root->header.v2.database_state != CLUSTER_CONTROL_ROOT_DATABASE_OPEN))
 		|| !cluster_recovery_registry_debt_reference_valid_v1(pair + 512, CATALOG_VERSION_NO)
 		|| !control_debt_store_load_state_v1(global, pair + 512, budget - reserve, &w,
 			committed ? DEBT_READ_COMMITTED_V1 : DEBT_READ_PREPARED_V1)) goto done;
@@ -1022,7 +1024,7 @@ control_debt_store_read_selected_v4(int global, const uint8 *expected, Size leng
 		&& cluster_control_root_registry_capture_v4(global, original_storage, system, pair, root)
 		&& !memcmp(pair, captured, length) && !memcmp(expected, captured, length)
 		&& !memcmp(storage, original_storage, 16) && cluster_cf_attempt_sequence() == sequence
-		&& (!committed || cluster_cf_held_is_clusterwide(ExclusiveLock));
+		&& (!committed || cluster_cf_held_is_clusterwide(mode));
 done:
 	free(captured); free(pair); free(root);
 	if (ok && committed) { *committed = embedded; embedded = NULL; }
@@ -1030,6 +1032,14 @@ done:
 	cluster_recovery_registry_destroy_v3(&embedded);
 	control_debt_wire_destroy_v1(&w);
 	return ok;
+}
+static inline bool
+control_debt_store_read_selected_v4(int global, const uint8 *expected, Size length,
+	const uint8 storage[16], uint64 system, Size budget, ControlDebtWireImageV1 **prepared,
+	ClusterRecoveryRegistryDecodedV3 **committed)
+{
+	return control_debt_store_read_selected_mode_v4(global, expected, length, storage, system, budget,
+												   prepared, committed, ExclusiveLock);
 }
 static inline bool
 control_debt_store_load_selected_v4(int global, const uint8 *expected, Size length,

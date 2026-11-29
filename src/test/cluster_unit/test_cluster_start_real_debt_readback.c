@@ -19,6 +19,7 @@
  *-------------------------------------------------------------------------
  */
 #define cluster_control_root_open_lending_v4 test_service_open_lending
+#define cluster_control_root_peer_open_lending_v4 test_service_peer_open_lending
 #define main start_real_debt_original_main
 int start_real_debt_original_main(void);
 #include "test_cluster_cold_tx_start.c"
@@ -739,6 +740,44 @@ test_service_open_lending(const ClusterRecoveredOpenDeltaV4 *delta)
 	return delta && delta == lent_service_delta;
 }
 
+static const ClusterPeerRecoveredOpenV4 *lent_peer_service;
+bool
+test_service_peer_open_lending(const ClusterPeerRecoveredOpenV4 *peer)
+{
+	return peer && peer == lent_peer_service;
+}
+
+UT_TEST(peer_open_can_only_carry_its_own_completed_slot)
+{
+	ClusterRecoveryCheckpointObservationV1 obs;
+	ClusterPeerRecoveredOpenV4 peer = {0}, copy;
+	ClusterRecoveryCheckpointSlotV1 *slot = &window_region.checkpoint_owner;
+	uint64 service;
+
+	UT_ASSERT_EQ(run_managed_service_handoff(2, false), 0);
+	serving_actor();
+	UT_ASSERT(cluster_recovery_checkpoint_observe_v1(&obs));
+	peer.owner = &obs;
+	peer.boot = obs.owner.owner_boot;
+	peer.table = start_table_view.table_generation;
+	lent_peer_service = &peer;
+	copy = peer;
+	UT_ASSERT(!cluster_recovery_checkpoint_accept_peer_open_locked_v4(&copy));
+	obs.slot_generation++;
+	UT_ASSERT(!cluster_recovery_checkpoint_accept_peer_open_locked_v4(&peer));
+	obs.slot_generation--;
+	service = slot->ctrc_service_generation;
+	slot->ctrc_service_generation = 0;
+	UT_ASSERT(!cluster_recovery_checkpoint_accept_peer_open_locked_v4(&peer));
+	UT_ASSERT_EQ(slot->service_table_generation, peer.table);
+	slot->ctrc_service_generation = service;
+	UT_ASSERT(cluster_recovery_checkpoint_accept_peer_open_locked_v4(&peer));
+	UT_ASSERT(!cluster_recovery_checkpoint_accept_peer_open_locked_v4(&peer));
+	UT_ASSERT_EQ(slot->service_table_generation, peer.table + 1);
+	lent_peer_service = NULL;
+	startup_actor();
+}
+
 UT_TEST(open_carry_requires_original_slot_service_and_exact_lent_delta)
 {
 	struct ClusterRecoveryCheckpointScopeV1 *scope = NULL;
@@ -937,8 +976,9 @@ int main(void)
 		if (strcmp(phase, "managed-borrow") == 0) return run_managed_service_handoff(2, true);
 		return 1;
 	}
-	UT_PLAN(24);
+	UT_PLAN(25);
 	UT_RUN(open_carry_requires_original_slot_service_and_exact_lent_delta);
+	UT_RUN(peer_open_can_only_carry_its_own_completed_slot);
 	UT_RUN(open_owner_waits_for_startup_release_after_both_components_are_accepted);
 	UT_RUN(open_owner_preserves_receipt_on_control_error_or_late_grant_change);
 	UT_RUN(open_owner_reads_original_released_service_under_its_cf);

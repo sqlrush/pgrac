@@ -1665,6 +1665,31 @@ cluster_recovery_checkpoint_accept_open_locked_v4(const struct ClusterRecoveryCh
 	return same;
 }
 
+/* LMON carries only its local existing completed service. Hold the native
+ * bank lock before the slot lock, exactly as on the publishing instance. */
+bool
+cluster_recovery_checkpoint_accept_peer_open_locked_v4(const ClusterPeerRecoveredOpenV4 *peer)
+{
+	ClusterRecoveryCheckpointSlotV1 *slot;
+	const ClusterRecoveryCheckpointObservationV1 *obs;
+	bool same;
+
+	if (!cluster_control_root_peer_open_lending_v4(peer) || !cluster_recovery_plan_shmem
+		|| !(obs = peer->owner) || obs->owner.owner_boot != peer->boot)
+		return false;
+	slot = &cluster_recovery_plan_shmem->checkpoint_owner;
+	SpinLockAcquire(&slot->lock);
+	same = slot->service_table_generation == peer->table && slot->ctrc_service_generation
+		&& slot->ctrc_service_generation == slot->ctrc_result.result_generation
+		&& recovery_service_results_complete(&slot->tx_result, &slot->ctrc_result)
+		&& recovery_service_slot_same(slot, obs->slot_generation, &obs->owner,
+									 &slot->tx_result, &slot->ctrc_result);
+	if (same)
+		slot->service_table_generation = peer->table + 1;
+	SpinLockRelease(&slot->lock);
+	return same;
+}
+
 uint64
 cluster_recovery_checkpoint_open_service_v4(const struct ClusterRecoveryCheckpointScopeV1 *scope,
 										   ClusterControlRelmapSelectionV2 *selection,

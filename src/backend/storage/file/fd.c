@@ -735,6 +735,15 @@ fsync_fname(const char *fname, bool isdir)
 int
 durable_rename(const char *oldfile, const char *newfile, int elevel)
 {
+	return durable_rename_guarded(oldfile, newfile, elevel, NULL, NULL);
+}
+
+/* The optional namespace operation owns the actual rename, after both
+ * pre-syncs and before either post-sync. A refusal leaves the target intact. */
+int
+durable_rename_guarded(const char *oldfile, const char *newfile, int elevel,
+					   DurableRenameOperation operation, void *context)
+{
 	int			fd;
 
 	/*
@@ -785,7 +794,7 @@ durable_rename(const char *oldfile, const char *newfile, int elevel)
 	}
 
 	/* Time to do the real deal... */
-	if (rename(oldfile, newfile) < 0)
+	if ((operation ? operation(oldfile, newfile, context) : rename(oldfile, newfile)) < 0)
 	{
 		ereport(elevel,
 				(errcode_for_file_access(),

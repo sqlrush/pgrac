@@ -2266,6 +2266,56 @@ read_control_version(const uint8 storage_uuid[16], uint64 system_identifier, Con
 	return result;
 }
 
+/* Read the claim and immutable anchor named by this selection. The caller
+ * owns the CF grant and authenticates the ROOT and common control image. */
+static ClusterControlRootResult
+read_selected_thread_checkpoint(const ClusterControlRootIdentity *self, const ControlRootImage *root,
+								const ControlFileData *common, ControlFileData *out,
+								bool native_input, uint8 native_window[160])
+{
+	ClusterRecoveryAnchorRefV2 ref;
+	ClusterWalThreadClaimRefV2 claim_ref;
+	ClusterWalThreadClaimV2 claim;
+	ClusterControlRootResult result;
+	int index;
+
+	if (!self->origin_thread_id || self->origin_thread_id > CLUSTER_CONTROL_ROOT_RECORD_COUNT)
+		return CLUSTER_CONTROL_ROOT_INVALID_ARGUMENT;
+	index = self->origin_thread_id - 1;
+	if (!root->present[index])
+		return CLUSTER_CONTROL_ROOT_ABSENT;
+	if (!cluster_control_root_identity_equal(self, &root->records[index].identity))
+		return CLUSTER_CONTROL_ROOT_IDENTITY_MISMATCH;
+	/* PGRAC: neither the directory name nor an anchor substitutes for the
+	 * physical root-selected generation claim. Keep the existing CF interval.
+	 * Author: SqlRush <sqlrush@gmail.com>
+	 */
+	memset(&claim_ref, 0, sizeof(claim_ref));
+	claim_ref.identity = root->records[index].identity;
+	claim_ref.database_incarnation = root->header.v2.database_incarnation;
+	claim_ref.max_config_generation = root->header.v2.config_generation;
+	memcpy(claim_ref.claim_sha256, root->refs[index].claim_sha256, 32);
+	result = cluster_wal_claim_v2_read(cluster_wal_threads_dir, &claim_ref, &claim);
+	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+		return result;
+	memset(&ref, 0, sizeof(ref));
+	ref.identity = root->records[index].identity;
+	ref.database_incarnation = root->header.v2.database_incarnation;
+	ref.max_config_generation = root->header.v2.config_generation;
+	ref.anchor_generation = root->refs[index].anchor_generation;
+	memcpy(ref.anchor_sha256, root->refs[index].anchor_sha256, 32);
+	memcpy(ref.claim_sha256, root->refs[index].claim_sha256, 32);
+	if (native_input && native_window != NULL)
+		result = cluster_recovery_anchor_v3_read_native_window_locked(&ref, common, out,
+																	  native_window);
+	else
+		result = native_input ? cluster_recovery_anchor_v2_read_native_locked(&ref, common, out)
+							  : cluster_recovery_anchor_v2_read_locked(&ref, common, out);
+	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+		return result;
+	return cluster_recovery_anchor_v2_thread_state(&ref, &root->records[index], out);
+}
+
 /* PGRAC: root-selected common fields plus this exact thread's restart inputs.
  * All objects are consumed under the caller's existing CF-S/X; no nested CF
  * or compatibility fallback. The returned root remains necessary for the
@@ -2278,11 +2328,7 @@ read_thread_input_window(const ClusterControlRootIdentity *self, ControlRootImag
 						 bool native_input, uint8 native_window[160])
 {
 	ControlFileData common;
-	ClusterRecoveryAnchorRefV2 ref;
-	ClusterWalThreadClaimRefV2 claim_ref;
-	ClusterWalThreadClaimV2 claim;
 	ClusterControlRootResult result, root_result;
-	int index;
 
 	if (native_window != NULL)
 		memset(native_window, 0, 160);
@@ -2309,43 +2355,7 @@ read_thread_input_window(const ClusterControlRootIdentity *self, ControlRootImag
 		result = CLUSTER_CONTROL_ROOT_MIXED_VERSION;
 		goto fail;
 	}
-	index = self->origin_thread_id - 1;
-	if (!root->present[index]) {
-		result = CLUSTER_CONTROL_ROOT_ABSENT;
-		goto fail;
-	}
-	if (!cluster_control_root_identity_equal(self, &root->records[index].identity)) {
-		result = CLUSTER_CONTROL_ROOT_IDENTITY_MISMATCH;
-		goto fail;
-	}
-	/* PGRAC: neither the directory name nor an anchor substitutes for the
-	 * physical root-selected generation claim. Keep the existing CF interval.
-	 * Author: SqlRush <sqlrush@gmail.com>
-	 */
-	memset(&claim_ref, 0, sizeof(claim_ref));
-	claim_ref.identity = root->records[index].identity;
-	claim_ref.database_incarnation = root->header.v2.database_incarnation;
-	claim_ref.max_config_generation = root->header.v2.config_generation;
-	memcpy(claim_ref.claim_sha256, root->refs[index].claim_sha256, 32);
-	result = cluster_wal_claim_v2_read(cluster_wal_threads_dir, &claim_ref, &claim);
-	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
-		goto fail;
-	memset(&ref, 0, sizeof(ref));
-	ref.identity = root->records[index].identity;
-	ref.database_incarnation = root->header.v2.database_incarnation;
-	ref.max_config_generation = root->header.v2.config_generation;
-	ref.anchor_generation = root->refs[index].anchor_generation;
-	memcpy(ref.anchor_sha256, root->refs[index].anchor_sha256, 32);
-	memcpy(ref.claim_sha256, root->refs[index].claim_sha256, 32);
-	if (native_input && native_window != NULL)
-		result = cluster_recovery_anchor_v3_read_native_window_locked(&ref, &common, out,
-																	  native_window);
-	else
-		result = native_input ? cluster_recovery_anchor_v2_read_native_locked(&ref, &common, out)
-							  : cluster_recovery_anchor_v2_read_locked(&ref, &common, out);
-	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
-		goto fail;
-	result = cluster_recovery_anchor_v2_thread_state(&ref, &root->records[index], out);
+	result = read_selected_thread_checkpoint(self, root, &common, out, native_input, native_window);
 	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 		goto fail;
 	return root_result;
@@ -4543,8 +4553,8 @@ fsync_parent_global(void)
 }
 
 static bool
-write_durable_image_size_reserved(const char *final_path, const uint8 *bytes, Size length,
-	uint8 *readback)
+write_durable_image_guarded(const char *final_path, const uint8 *bytes, Size length,
+	uint8 *readback, int (*durable_replace)(const char *, const char *, void *), void *context)
 {
 	uint8 random_bytes[8];
 	char temp_path[MAXPGPATH];
@@ -4593,7 +4603,22 @@ write_durable_image_size_reserved(const char *final_path, const uint8 *bytes, Si
 		goto cleanup_closed;
 	}
 	fd = -1;
-	if (durable_rename(temp_path, final_path, LOG) != 0)
+	if (durable_replace) {
+		volatile int rc = -1;
+
+		PG_TRY();
+		{
+			rc = durable_replace(temp_path, final_path, context);
+		}
+		PG_CATCH();
+		{
+			(void)unlink(temp_path);
+			PG_RE_THROW();
+		}
+		PG_END_TRY();
+		if (rc != 0)
+			goto cleanup_closed;
+	} else if (durable_rename(temp_path, final_path, LOG) != 0)
 		goto cleanup_closed;
 	renamed = true;
 	if (!fsync_parent_global())
@@ -4630,6 +4655,12 @@ cleanup_closed:
 	if (created && !renamed)
 		(void)unlink(temp_path);
 	return false;
+}
+
+static bool
+write_durable_image_size_reserved(const char *path, const uint8 *bytes, Size length, uint8 *readback)
+{
+	return write_durable_image_guarded(path, bytes, length, readback, NULL, NULL);
 }
 
 /* Existing callers keep their writer; protective publication reserves its
@@ -5218,14 +5249,28 @@ typedef struct ServingPublication {
 	ClusterControlRootFileToken selected;
 	uint64 table_generation;
 	ClusterControlRelmapReferenceV2 table_reference;
+	ClusterPeerRecoveredOpenV4 peer;
 } ServingPublication;
 
 static ClusterControlRootResult read_selected_control_locked(
 	const uint8 uuid[16], uint64 system, ControlRootImage *root, ControlFileData *common,
-	ClusterControlRootFileToken *token, ClusterControlRelmapReferenceV2 *reference);
+	ClusterControlRootFileToken *token, ClusterControlRelmapReferenceV2 *reference,
+	ClusterPeerOpenPredecessorV4 *previous);
 
 static const char serving_caller;
 static ServingPublication serving_publication;
+
+/* Only the serving poll can borrow its cooperative CF grant to observe a
+ * committed inventory. Peers hold CF-S; the coordinator already holds CF-X. */
+static bool
+serving_debt_observer_current(const ControlRootImage *root)
+{
+	LOCKMODE mode = cluster_node_id == 0 ? ExclusiveLock : ShareLock;
+
+	return MyBackendType == B_LMON && !CritSectionCount
+		&& root->header.v2.database_state == CLUSTER_CONTROL_ROOT_DATABASE_OPEN
+		&& cluster_cf_held_by(mode, &serving_caller) && cluster_cf_held_is_clusterwide(mode);
+}
 
 static ClusterControlRootResult
 serving_formation_read(const ClusterSemanticActivationRecord *open, uint64 current_epoch,
@@ -5303,6 +5348,14 @@ serving_cut_read(const ClusterSemanticActivationRecord *open, const uint8 *descr
 	return CLUSTER_CONTROL_ROOT_OK_PRIMARY;
 }
 
+static const ClusterPeerRecoveredOpenV4 *peer_open_lent;
+
+bool
+cluster_control_root_peer_open_lending_v4(const ClusterPeerRecoveredOpenV4 *peer)
+{
+	return peer && peer == peer_open_lent && peer == &serving_publication.peer;
+}
+
 static bool
 serving_recovery_owner_current(const ServingCut *cut)
 {
@@ -5342,7 +5395,8 @@ serving_writer_claim_matches(const ControlRootImage *root, unsigned node,
  * History and immutable creation lineage are carried unchanged by the CAS. */
 static ClusterControlRootResult
 serving_member_checkpoints(const ServingPublication *pending, const ControlRootImage *root,
-						   ControlRootImage *scratch, const ClusterControlRootFileToken *token)
+						   ControlRootImage *scratch, const ClusterControlRootFileToken *token,
+						   const ControlFileData *selected_common)
 {
 	ControlFileData view;
 	ClusterControlRootFileToken peer;
@@ -5385,6 +5439,13 @@ serving_member_checkpoints(const ServingPublication *pending, const ControlRootI
 				|| root->records[node].checkpoint_lower_lsn < writer->startup_first_lsn)
 				return CLUSTER_CONTROL_ROOT_LIFECYCLE_INVALID;
 		}
+		if (selected_common) {
+			result = read_selected_thread_checkpoint(&root->records[node].identity, root,
+													 selected_common, &view, false, NULL);
+			if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+				return result;
+			continue;
+		}
 		result = read_thread_version(&root->records[node].identity, scratch, &view, &peer,
 									 token->format_version);
 		if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY
@@ -5404,11 +5465,13 @@ serving_root_read(ServingPublication *pending, const uint8 storage_uuid[16],
 	ControlFileData view;
 	ClusterControlRelmapReferenceV2 reference;
 	ClusterControlRootResult result;
+	bool committed = false;
+	ClusterPeerOpenPredecessorV4 previous = {0};
 
 	if (!serving_recovery_owner_current(&pending->cut))
 		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
 	result = read_selected_control_locked(storage_uuid, GetSystemIdentifier(), root, &view,
-										 token, &reference);
+										 token, &reference, &previous);
 	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY
 		&& result != CLUSTER_CONTROL_ROOT_OK_PRIMARY_DEGRADED)
 		return result;
@@ -5416,20 +5479,61 @@ serving_root_read(ServingPublication *pending, const uint8 storage_uuid[16],
 		uint64 generation = cluster_control_native_files_serving_generation_v2(
 			pending->cut.control.incarnation, &reference);
 
-		if (generation == UINT64_MAX
-			|| (pending->table_generation
-				&& (pending->table_generation != generation
-					|| memcmp(&pending->table_reference, &reference, sizeof(reference)))))
+		if (generation == UINT64_MAX) {
+			ClusterControlNativeTableInfoV2 local;
+			ClusterPeerRecoveredOpenV4 peer = {0};
+
+			if (!cluster_node_id || !pending->cut.recovery_owner_valid
+				|| bytes_are_zero(previous.primary_sha256, sizeof(previous.primary_sha256))
+				|| !cluster_control_native_files_info_v2(&local)
+				|| local.mode != CLUSTER_NATIVE_FILES_MANAGED_V2 || local.borrowed
+				|| local.startup_generation != pending->cut.control.incarnation
+				|| !local.table_generation || local.table_generation >= UINT64_MAX - 1
+				|| memcmp(&local.control.config, &reference.config, sizeof(reference.config))
+				|| local.control.logical_count != reference.logical_count
+				|| local.control.source_count != reference.source_count
+				|| memcmp(local.control.registry_reference, previous.registry_reference,
+						  sizeof(previous.registry_reference)))
+				return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+			peer.before = local.control;
+			peer.after = reference;
+			peer.previous = previous;
+			memcpy(peer.primary_sha256, token->image_sha256, sizeof(peer.primary_sha256));
+			peer.boot = local.startup_generation;
+			peer.table = local.table_generation;
+			peer.owner = &pending->cut.recovery_owner;
+			if (pending->peer.table && memcmp(&pending->peer, &peer, sizeof(peer)))
+				return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+			pending->peer = peer;
+			generation = local.table_generation + 1;
+		} else if (pending->peer.table)
 			return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+		if (pending->table_generation
+			&& (pending->table_generation != generation
+				|| memcmp(&pending->table_reference, &reference, sizeof(reference))))
+			return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+		committed = cluster_recovery_registry_debt_reference_valid_v1(reference.registry_reference,
+																	 CATALOG_VERSION_NO);
 		pending->table_reference = reference;
 		pending->table_generation = generation;
 	} else if (pending->table_generation
 			   || cluster_control_native_files_serving_generation_v2(
 				   pending->cut.control.incarnation, NULL) != 0)
 		return CLUSTER_CONTROL_ROOT_MIXED_VERSION;
-	result = serving_member_checkpoints(pending, root, scratch, token);
+	result = serving_member_checkpoints(pending, root, scratch, token, committed ? &view : NULL);
 	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 		return result;
+	if (committed) {
+		ClusterControlRootFileToken after;
+		ClusterControlRelmapReferenceV2 current;
+
+		result = read_selected_control_locked(storage_uuid, GetSystemIdentifier(), scratch, &view,
+											  &after, &current, NULL);
+		if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+			return result;
+		if (!file_token_equal(token, &after) || memcmp(&current, &reference, sizeof(current)))
+			return CLUSTER_CONTROL_ROOT_CAS_CONFLICT;
+	}
 	if (!serving_recovery_owner_current(&pending->cut))
 		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
 	return CLUSTER_CONTROL_ROOT_OK_PRIMARY;
@@ -5515,6 +5619,26 @@ serving_publish_locked(ServingPublication *pending)
 		&& (!file_token_equal(&pending->selected, &after)
 			|| observed->header.v2.database_state != CLUSTER_CONTROL_ROOT_DATABASE_OPEN))
 		result = CLUSTER_CONTROL_ROOT_POSTREAD_FAILED;
+	if (result == CLUSTER_CONTROL_ROOT_OK_PRIMARY && pending->peer.table) {
+		result = serving_cut_read(&pending->open, pending->descriptor, &now);
+		if (result == CLUSTER_CONTROL_ROOT_OK_PRIMARY) {
+			result = CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+			if (!memcmp(&now, &pending->cut, sizeof(now))
+				&& cluster_cf_held_is_clusterwide(ShareLock)) {
+				PG_TRY();
+				{
+					peer_open_lent = &pending->peer;
+					if (cluster_control_native_files_accept_peer_open_v4(peer_open_lent))
+						result = CLUSTER_CONTROL_ROOT_OK_PRIMARY;
+				}
+				PG_FINALLY();
+				{
+					peer_open_lent = NULL;
+				}
+				PG_END_TRY();
+			}
+		}
+	}
 done:
 	pfree(base);
 	pfree(next);
@@ -13747,6 +13871,9 @@ typedef struct ControlFileSelectionWorkV4 {
 static bool control_recovered_committed_inventory_v4(const ControlFileSelectionWorkV4 *w,
 	Size budget, ClusterRecoveryRegistryDecodedV3 **inventory);
 
+static bool recovered_open_debt_registry(ClusterControlRelmapSelectionV2 *selection,
+	const uint8 predecessor[128], const uint8 expected[128], uint8 staged[128]);
+
 static const ClusterRecoveryRegistryV2 *
 control_file_registry_v4(const ControlFileSelectionWorkV4 *w)
 {
@@ -14362,6 +14489,13 @@ cluster_control_root_relmap_selection_complete_locked_v4(
 }
 
 bool
+cluster_control_root_native_primary_v4(ClusterControlRelmapSelectionV2 *s, uint8 sha[32])
+{
+	return control_relmap_live_v4(s) && control_relmap_distinct_v4(s, sha, 32)
+		&& control_root_sha256(s->work.pair, CLUSTER_RECOVERY_CONTROL_ROOT_FILE_BYTES, sha);
+}
+
+bool
 cluster_control_root_relmap_selection_reference_v4(ClusterControlRelmapSelectionV2 *s,
 	ClusterControlRelmapReferenceV2 *out)
 {
@@ -14379,6 +14513,21 @@ cluster_control_root_relmap_selection_reference_v4(ClusterControlRelmapSelection
 	}
 	*out = value;
 	return true;
+}
+
+/* A committed debt selection authenticates its own inventory and common
+ * image. Recheck that same pair and its dependencies after all member I/O. */
+static bool
+recovered_open_members_current(ClusterControlRelmapSelectionV2 *s, const ServingPublication *pending,
+							   ControlRootImage *scratch, const ClusterControlRootFileToken *token)
+{
+	const ControlFileSelectionWorkV4 *w = &s->work;
+
+	if (serving_member_checkpoints(pending, &w->root, scratch, token,
+								   w->committed_debt ? &w->common : NULL) != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+		return false;
+	return !w->committed_debt
+		|| cluster_control_root_relmap_selection_recheck_locked_v4(s) == CLUSTER_CONTROL_ROOT_OK_PRIMARY;
 }
 
 /* Read all subjects from their original owners under the selection's grant.
@@ -14421,14 +14570,24 @@ recovered_open_before(const struct ClusterRecoveryCheckpointScopeV1 *scope,
 	if (serving_formation_read(&pending.open, stage->semantic.epoch, &pending.cut)
 			!= CLUSTER_CONTROL_ROOT_OK_PRIMARY
 		|| pending.cut.formation != stage->semantic.formation
-		|| serving_member_checkpoints(&pending, &w->root, scratch, &stage->before)
-			!= CLUSTER_CONTROL_ROOT_OK_PRIMARY
+		|| !recovered_open_members_current(s, &pending, scratch, &stage->before)
 		|| !cluster_semantic_recovery_open_input_v1(&after)
 		|| memcmp(&after, &stage->semantic, sizeof(after))
 		|| !cluster_cf_held_is_clusterwide(ExclusiveLock) || !control_relmap_live_v4(s))
 		return false;
 	stage->control = pending.cut.control;
 	return true;
+}
+
+static bool
+recovered_open_stage_registry(ClusterControlRelmapSelectionV2 *s, uint64 sequence, uint8 staged[128])
+{
+	const uint8 *ref = s->work.pair + CLUSTER_RECOVERY_CONTROL_ROOT_REGISTRY_OFFSET;
+
+	if (s->work.committed_debt)
+		return recovered_open_debt_registry(s, ref, NULL, staged);
+	return cluster_recovery_registry_stage_open_v4(s->work.directory, ref, sequence,
+												   s->work.common.catalog_version_no, s->budget, staged);
 }
 
 bool
@@ -14449,9 +14608,7 @@ cluster_control_root_stage_recovered_open_locked_v4(const struct ClusterRecovery
 		if (recovered_open_before(scope, s, scratch, &before)
 			&& (!s->open_inputs.service_generation
 				|| !memcmp(&s->open_inputs, &before, sizeof(before)))
-			&& cluster_recovery_registry_stage_open_v4(s->work.directory,
-				s->work.pair + CLUSTER_RECOVERY_CONTROL_ROOT_REGISTRY_OFFSET, before.before.file_txn_seq,
-				s->work.common.catalog_version_no, s->budget, staged)
+			&& recovered_open_stage_registry(s, before.before.file_txn_seq, staged)
 			&& recovered_open_before(scope, s, scratch, &after)
 			&& !memcmp(&before, &after, sizeof(before))
 			&& (!s->open_inputs.service_generation
@@ -14509,7 +14666,7 @@ cluster_control_debt_basis_current_v2(ClusterControlRelmapSelectionV2 *s, int di
 /* Rebuild the predecessor reference from the authenticated primary inventory.
  * Its digest binds every source, file receipt and RESERVED row. */
 static bool
-serving_open_registry_predecessor(const ClusterControlRelmapSelectionV2 *selection,
+serving_open_registry_predecessor(ClusterControlRelmapSelectionV2 *selection,
 								 const uint8 expected[128])
 {
 	const ControlFileSelectionWorkV4 *work = &selection->work;
@@ -14521,6 +14678,9 @@ serving_open_registry_predecessor(const ClusterControlRelmapSelectionV2 *selecti
 	Size size;
 	bool ok;
 
+	if (work->committed_debt)
+		return recovered_open_debt_registry(selection, expected,
+			work->pair + CLUSTER_RECOVERY_CONTROL_ROOT_REGISTRY_OFFSET, NULL);
 	if (reserved)
 		prior = *reserved;
 	else
@@ -14548,7 +14708,7 @@ serving_open_registry_predecessor(const ClusterControlRelmapSelectionV2 *selecti
  * When backup witnesses the first OPEN, compare the entire control commit.
  * Later OPEN checkpoints follow the ordinary serving and native table checks. */
 static bool
-serving_managed_open_pair_current(const ClusterControlRelmapSelectionV2 *selection)
+serving_managed_open_pair_current(ClusterControlRelmapSelectionV2 *selection)
 {
 	const ControlFileSelectionWorkV4 *work = &selection->work;
 	const uint8 *after = work->pair;
@@ -14663,6 +14823,7 @@ recovered_open_freeze(const struct ClusterRecoveryCheckpointScopeV1 *scope,
 			next.inputs.semantic.system_identifier, &token)
 		|| !control_root_sha256(pair, 2 * n, delta->after.root_pair_sha256))
 		return false;
+	memcpy(delta->primary_sha256, token.image_sha256, sizeof(delta->primary_sha256));
 	recovered_open_commit = next;
 	return true;
 }
@@ -14673,7 +14834,7 @@ recovered_open_freeze(const struct ClusterRecoveryCheckpointScopeV1 *scope,
 static bool
 recovered_open_current(const struct ClusterRecoveryCheckpointScopeV1 *scope,
 					   ClusterControlRelmapSelectionV2 *s, const ClusterControlRelmapReferenceV2 *expected,
-					   ControlRootImage *scratch)
+					   ControlRootImage *scratch, uint64 *renewed_sequence)
 {
 	const RecoveredOpenCommit *c = &recovered_open_commit;
 	const ClusterRecoveredOpenDeltaV4 *d = &c->delta;
@@ -14682,13 +14843,17 @@ recovered_open_current(const struct ClusterRecoveryCheckpointScopeV1 *scope,
 	ClusterControlRelmapReferenceV2 current;
 	ClusterControlRootFileToken token;
 	ServingPublication p = {0};
-	ClusterSemanticRecoveryOpenV1 semantic;
+	ClusterSemanticRecoveryOpenV1 semantic, required = c->inputs.semantic;
 	struct stat dir;
+	bool ok;
 
+	if (!cluster_semantic_recovery_open_input_v1(&semantic))
+		return false;
+	if (renewed_sequence && semantic.publication_seq > required.publication_seq)
+		required.publication_seq = semantic.publication_seq;
 	if (fstat(s->work.directory, &dir) || dir.st_dev != c->device || dir.st_ino != c->inode
 		|| cluster_recovery_checkpoint_open_slot_v4(scope, s->cf_sequence, d->service, generation) != d->slot
-		|| !cluster_semantic_recovery_open_input_v1(&semantic)
-		|| memcmp(&semantic, &c->inputs.semantic, sizeof(semantic))
+		|| memcmp(&semantic, &required, sizeof(semantic))
 		|| cluster_control_native_files_serving_generation_v2(d->boot, installed) != generation
 		|| cluster_control_root_relmap_selection_recheck_locked_v4(s) != CLUSTER_CONTROL_ROOT_OK_PRIMARY
 		|| !cluster_control_root_relmap_selection_reference_v4(s, &current)
@@ -14701,18 +14866,23 @@ recovered_open_current(const struct ClusterRecoveryCheckpointScopeV1 *scope,
 	p.open = semantic.open;
 	p.cut.recovery_owner_valid = true;
 	memcpy(p.cut.members, semantic.members, sizeof(p.cut.members));
-	return serving_formation_read(&p.open, semantic.epoch, &p.cut) == CLUSTER_CONTROL_ROOT_OK_PRIMARY
+	ok = serving_formation_read(&p.open, semantic.epoch, &p.cut) == CLUSTER_CONTROL_ROOT_OK_PRIMARY
 		&& p.cut.formation == semantic.formation
 		&& !memcmp(&p.cut.control, &c->inputs.control, sizeof(p.cut.control))
-		&& serving_member_checkpoints(&p, &s->work.root, scratch, &token) == CLUSTER_CONTROL_ROOT_OK_PRIMARY
+		&& recovered_open_members_current(s, &p, scratch, &token)
 		&& cluster_semantic_recovery_open_input_v1(&semantic)
-		&& !memcmp(&semantic, &c->inputs.semantic, sizeof(semantic))
+		&& !memcmp(&semantic, &required, sizeof(semantic))
 		&& cluster_control_native_files_serving_generation_v2(d->boot, installed) == generation
 		&& cluster_recovery_checkpoint_open_slot_v4(scope, s->cf_sequence, d->service, generation) == d->slot
 		&& control_relmap_live_v4(s) && cluster_cf_held_is_clusterwide(ExclusiveLock);
+	if (ok && renewed_sequence)
+		*renewed_sequence = required.publication_seq;
+	return ok;
 }
 
 typedef struct RecoveredOpenWork {
+	const struct ClusterRecoveryCheckpointScopeV1 *scope;
+	ClusterControlRelmapSelectionV2 *predecessor;
 	ControlRootImage member;
 	uint8 pair[2 * CLUSTER_RECOVERY_CONTROL_ROOT_FILE_BYTES];
 	ClusterControlRelmapSelectionV2 *fresh;
@@ -14726,6 +14896,34 @@ recovered_open_reread(ClusterControlRelmapSelectionV2 *original, RecoveredOpenWo
 			&original->work.expected, original->budget, true, &w->fresh) != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 		return NULL;
 	return w->fresh;
+}
+
+static int
+recovered_open_rename(const char *from, const char *to, void *context)
+{
+	RecoveredOpenWork *w = context;
+	const RecoveredOpenCommit *c = &recovered_open_commit;
+	int result, save_errno;
+
+	if ((w->predecessor->work.committed_debt &&
+		 !recovered_open_debt_registry(w->predecessor, c->delta.before.registry_reference,
+									   c->delta.after.registry_reference, NULL))
+		|| !recovered_open_current(w->scope, w->predecessor, &c->middle, &w->member, NULL)
+		|| !cluster_semantic_recovery_open_lock_v1(&c->inputs.semantic)) {
+		errno = EAGAIN;
+		return -1;
+	}
+	result = rename(from, to);
+	save_errno = errno;
+	cluster_semantic_recovery_open_unlock_v1();
+	errno = save_errno;
+	return result;
+}
+
+static int
+recovered_open_durable_rename(const char *staged, const char *primary, void *context)
+{
+	return durable_rename_guarded(staged, primary, LOG, recovered_open_rename, context);
 }
 
 static ClusterControlRootResult
@@ -14752,7 +14950,7 @@ recovered_open_publish(const struct ClusterRecoveryCheckpointScopeV1 *scope, Clu
 	}
 	if (!landed) {
 		if (c->complete || !recovered_open_current(scope, live,
-				middle ? &c->middle : &c->delta.before, &w->member))
+				middle ? &c->middle : &c->delta.before, &w->member, &c->inputs.semantic.publication_seq))
 			return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
 		if (!middle) {
 			if (!write_durable_image_size(backup, live->work.pair, n))
@@ -14765,15 +14963,17 @@ recovered_open_publish(const struct ClusterRecoveryCheckpointScopeV1 *scope, Clu
 		 * sync. Make its name durable before replacing the primary. */
 		if (!fsync_parent_global())
 			return CLUSTER_CONTROL_ROOT_IO_ERROR;
-		if (!recovered_open_current(scope, live, &c->middle, &w->member))
+		if (!recovered_open_current(scope, live, &c->middle, &w->member, NULL))
 			return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
 		recovered_open_image(c, live->work.pair, w->pair);
-		if (!write_durable_image_size(primary, w->pair, n))
+		w->scope = scope;
+		w->predecessor = live;
+		if (!write_durable_image_guarded(primary, w->pair, n, w->pair + n, recovered_open_durable_rename, w))
 			return CLUSTER_CONTROL_ROOT_IO_ERROR;
 		live = recovered_open_reread(s, w);
 	}
 	if (!live || !fsync_parent_global() || !serving_managed_open_pair_current(live)
-		|| !recovered_open_current(scope, live, &c->delta.after, &w->member))
+		|| !recovered_open_current(scope, live, &c->delta.after, &w->member, NULL))
 		return CLUSTER_CONTROL_ROOT_POSTREAD_FAILED;
 	if (!c->complete) {
 		open_lent = &c->delta;
@@ -14862,9 +15062,10 @@ static ClusterControlRootResult
 control_read_managed_root_locked(const uint8 uuid[16], uint64 system, Size budget,
 								 ClusterControlRelmapFormatV2 *format, ControlRootImage *root,
 								 ControlFileData *common, ClusterControlRootFileToken *token,
-								 ClusterControlRelmapReferenceV2 *reference)
+								 ClusterControlRelmapReferenceV2 *reference, ClusterPeerOpenPredecessorV4 *previous)
 {
 	ClusterControlRelmapReferenceV2 selected_reference;
+	ClusterPeerOpenPredecessorV4 predecessor = {0};
 	ClusterControlRelmapSelectionV2 *selection = NULL;
 	ControlFileSelectionWorkV4 *w;
 	ClusterSharedConfigRef config;
@@ -14892,7 +15093,8 @@ control_read_managed_root_locked(const uint8 uuid[16], uint64 system, Size budge
 		if (w->directory >= 0 && cluster_control_root_registry_capture_v4(
 				w->directory, uuid, system, w->pair, &w->root)) {
 			config_root_reference(&w->root, &config);
-			result = cluster_control_root_relmap_selection_read_locked_v4(&config, budget, &selection);
+			result = control_relmap_selection_read_locked_v4(&config, budget,
+				reference && serving_debt_observer_current(&w->root), &selection);
 		}
 		if (result == CLUSTER_CONTROL_ROOT_OK_PRIMARY) {
 			if (!control_relmap_live_v4(selection) || selection->cf_sequence != sequence ||
@@ -14910,6 +15112,19 @@ control_read_managed_root_locked(const uint8 uuid[16], uint64 system, Size budge
 				if (reference && (!serving_managed_open_pair_current(selection)
 					|| !cluster_control_root_relmap_selection_reference_v4(selection, &selected_reference)))
 					result = CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+				else if (previous && w->root.header.v2.database_state == CLUSTER_CONTROL_ROOT_DATABASE_OPEN) {
+					const uint8 *backup = w->pair + CLUSTER_RECOVERY_CONTROL_ROOT_FILE_BYTES;
+					uint32 state = read_u32_le(backup + 196);
+
+					if (state == CLUSTER_CONTROL_ROOT_DATABASE_RECOVERING ||
+						state == CLUSTER_CONTROL_ROOT_DATABASE_MOUNTED) {
+						memcpy(predecessor.registry_reference, backup + CLUSTER_RECOVERY_CONTROL_ROOT_REGISTRY_OFFSET,
+							   sizeof(predecessor.registry_reference));
+						if (!control_root_sha256(backup, CLUSTER_RECOVERY_CONTROL_ROOT_FILE_BYTES,
+												 predecessor.primary_sha256))
+							result = CLUSTER_CONTROL_ROOT_IO_ERROR;
+					}
+				}
 			} else
 				result = CLUSTER_CONTROL_ROOT_STALE_TOKEN;
 		}
@@ -14943,6 +15158,8 @@ control_read_managed_root_locked(const uint8 uuid[16], uint64 system, Size budge
 			*token = selected_token;
 			if (reference)
 				*reference = selected_reference;
+			if (previous)
+				*previous = predecessor;
 		}
 	}
 	pfree(w);
@@ -14952,7 +15169,7 @@ control_read_managed_root_locked(const uint8 uuid[16], uint64 system, Size budge
 static ClusterControlRootResult
 read_selected_control_locked(const uint8 uuid[16], uint64 system, ControlRootImage *root,
 							 ControlFileData *common, ClusterControlRootFileToken *token,
-							 ClusterControlRelmapReferenceV2 *reference)
+							 ClusterControlRelmapReferenceV2 *reference, ClusterPeerOpenPredecessorV4 *previous)
 {
 	struct stat st;
 	char path[MAXPGPATH];
@@ -14980,7 +15197,7 @@ read_selected_control_locked(const uint8 uuid[16], uint64 system, ControlRootIma
 		return CLUSTER_CONTROL_ROOT_INVALID_ARGUMENT;
 
 	return control_read_managed_root_locked(uuid, system, CLUSTER_NATIVE_FILES_REGISTRY_BUDGET_V2,
-										   NULL, root, common, token, reference);
+										   NULL, root, common, token, reference, previous);
 }
 
 ClusterControlRootResult
@@ -14988,7 +15205,7 @@ cluster_control_root_read_wal_inputs_locked(const uint8 uuid[16], uint64 system,
 										   ControlRootImage *root, ControlFileData *common,
 										   ClusterControlRootFileToken *token)
 {
-	return read_selected_control_locked(uuid, system, root, common, token, NULL);
+	return read_selected_control_locked(uuid, system, root, common, token, NULL, NULL);
 }
 
 /* The complete original control composition selects the format. File size is
@@ -15016,7 +15233,7 @@ cluster_control_root_relmap_format_locked_v2(Size budget, ClusterControlRelmapFo
 		lstat(path, &st) || !S_ISREG(st.st_mode))
 		return CLUSTER_CONTROL_ROOT_IO_ERROR;
 	if (st.st_size == CLUSTER_RECOVERY_CONTROL_ROOT_FILE_BYTES)
-		return control_read_managed_root_locked(uuid, system, budget, out, NULL, NULL, NULL, NULL);
+		return control_read_managed_root_locked(uuid, system, budget, out, NULL, NULL, NULL, NULL, NULL);
 	if (st.st_size != CLUSTER_CONTROL_ROOT_FILE_BYTES)
 		return CLUSTER_CONTROL_ROOT_BAD_SIZE;
 	legacy = palloc(sizeof(*legacy));
@@ -16653,17 +16870,119 @@ cluster_control_relmap_recovery_create_confirm_locked_v2(
 #include "cluster_control_debt_v2.inc"
 
 static bool
+recovered_debt_checkpointer_current(void)
+{
+	return MyBackendType == B_CHECKPOINTER && cluster_node_id == 0 && !CritSectionCount
+		&& cluster_cf_held_is_clusterwide(ExclusiveLock);
+}
+
+static bool
 control_recovered_committed_inventory_v4(const ControlFileSelectionWorkV4 *w,
 	Size budget, ClusterRecoveryRegistryDecodedV3 **inventory)
 {
 #ifndef WIN32
-	if (MyBackendType == B_CHECKPOINTER && cluster_node_id == 0 && !CritSectionCount
-		&& cluster_cf_held_is_clusterwide(ExclusiveLock))
-		return control_debt_store_read_selected_v4(w->directory, w->pair, sizeof(w->pair),
+	if (recovered_debt_checkpointer_current() || serving_debt_observer_current(&w->root))
+		return control_debt_store_read_selected_mode_v4(w->directory, w->pair, sizeof(w->pair),
 			w->expected.identity.storage_uuid, w->expected.identity.system_identifier,
-			budget, NULL, inventory);
+			budget, NULL, inventory, cluster_node_id == 0 ? ExclusiveLock : ShareLock);
 #endif
 	return false;
+}
+
+#ifndef WIN32
+/* An orphan successor from an interrupted stage may already have its final
+ * name. Sync it only after verifying every byte, without rewriting it. */
+static bool
+recovered_open_stage_debt_file(int global, int dir, const char *name, uint8 *bytes,
+							   Size n, uint8 *scratch)
+{
+	const int flags = O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | PG_BINARY;
+	int fd;
+	bool ok;
+
+	fd = openat(dir, name, flags | O_CREAT | O_EXCL, 0600);
+	if (fd >= 0)
+		ok = debt_store_file_current(dir, name, fd, 0) && debt_store_io(fd, bytes, n, true);
+	else {
+		if (errno != EEXIST)
+			return false;
+		fd = openat(dir, name, flags);
+		if (fd < 0)
+			return false;
+		ok = debt_store_file_current(dir, name, fd, n) && debt_store_io(fd, scratch, n, false)
+			&& !memcmp(bytes, scratch, n);
+	}
+	ok = ok && debt_store_file_current(dir, name, fd, n)
+		&& CONTROL_DEBT_STORE_SYNC(fd) == 0 && debt_store_directory_current(global, dir)
+		&& CONTROL_DEBT_STORE_SYNC(dir) == 0 && CONTROL_DEBT_STORE_SYNC(global) == 0;
+	if (close(fd))
+		ok = false;
+	return ok;
+}
+#endif
+
+/* Reconstruct the exact successor from the independently selected, fully read
+ * COMMITTED predecessor. Only the outer sequence and header CRC change.
+ * A readback compares every registry byte, including the historical batches,
+ * embedded inventory and page references. */
+static bool
+recovered_open_debt_registry(ClusterControlRelmapSelectionV2 *s, const uint8 predecessor[128],
+							 const uint8 expected[128], uint8 staged[128])
+{
+#ifndef WIN32
+	const Size gen = CLUSTER_RECOVERY_DEBT_REGISTRY_CONTROL_GENERATION_OFFSET_V1;
+	const Size crc = CLUSTER_RECOVERY_DEBT_REGISTRY_HEADER_CRC32C_OFFSET_V1;
+	const int global = s->work.directory;
+	ControlDebtWireImageV1 *old = NULL;
+	uint64 sequence = debt_get(predecessor, 16, 8);
+	uint64 length = debt_get(predecessor, 24, 8);
+	uint8 reference[128], *successor = NULL;
+	char name[96];
+	int dir = -1;
+	bool ok = false;
+
+	if (!s->work.committed_debt || !control_relmap_live_v4(s)
+		|| !(recovered_debt_checkpointer_current() || (!staged && serving_debt_observer_current(&s->work.root)))
+		|| !enableFsync
+		|| sequence >= UINT64_MAX - 1 || length >= s->budget
+		|| !control_debt_store_load_state_v1(global, predecessor, s->budget - length, &old, DEBT_READ_COMMITTED_V1))
+		return false;
+	successor = malloc(old->registry_bytes);
+	if (!successor)
+		goto done;
+	memcpy(successor, old->registry, old->registry_bytes);
+	debt_put(successor, gen, sequence + 1, 8);
+	debt_put(successor, crc, debt_header_crc(successor, CLUSTER_RECOVERY_DEBT_REGISTRY_BYTES_V1, crc), 4);
+	if (memcmp(successor, old->registry, gen)
+		|| memcmp(successor + gen + 8, old->registry + gen + 8, crc - gen - 8)
+		|| memcmp(successor + crc + 4, old->registry + crc + 4, old->registry_bytes - crc - 4))
+		goto done;
+	debt_root_reference(successor, old->registry_bytes, reference);
+	if (expected && memcmp(reference, expected, sizeof(reference)))
+		goto done;
+	dir = openat(global, "pgrac_recovery_registry", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	debt_store_name(reference + CLUSTER_RECOVERY_DEBT_ROOT_REF_REGISTRY_SHA256_OFFSET_V1, true, name);
+	if (dir < 0 || !debt_store_directory_current(global, dir)
+		|| !control_relmap_live_v4(s)
+		|| !(recovered_debt_checkpointer_current() || (!staged && serving_debt_observer_current(&s->work.root))))
+		goto done;
+	ok = (!staged || recovered_open_stage_debt_file(global, dir, name, successor,
+													old->registry_bytes, old->registry))
+		&& debt_store_object(dir, name, successor, old->registry_bytes, old->registry, false, true)
+		&& debt_store_directory_current(global, dir);
+done:
+	if (dir >= 0 && close(dir))
+		ok = false;
+	free(successor);
+	control_debt_wire_destroy_v1(&old);
+	ok = ok && control_relmap_live_v4(s)
+		&& (recovered_debt_checkpointer_current() || (!staged && serving_debt_observer_current(&s->work.root)));
+	if (ok && staged)
+		memcpy(staged, reference, sizeof(reference));
+	return ok;
+#else
+	return false;
+#endif
 }
 
 #include "cluster_control_debt_transition_v2.inc"

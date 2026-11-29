@@ -1012,6 +1012,9 @@ CloseTransientFile(int fd)
 	return close(fd);
 }
 
+static void (*test_old_primary_sync_hook)(void);
+static bool test_fail_before_backup_rename;
+
 int
 pg_fsync(int fd)
 {
@@ -1026,6 +1029,14 @@ pg_fsync(int fd)
 			errno = EIO;
 			return -1;
 		}
+	}
+	if (test_old_primary_sync_hook && fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+		struct stat primary;
+		char path[MAXPGPATH];
+
+		snprintf(path, sizeof(path), "%s/%s", test_root, CLUSTER_CONTROL_ROOT_REL_PATH);
+		if (!stat(path, &primary) && st.st_dev == primary.st_dev && st.st_ino == primary.st_ino)
+			test_old_primary_sync_hook();
 	}
 	if (test_startup_sync_hook != NULL)
 		test_startup_sync_hook();
@@ -1053,9 +1064,25 @@ pg_fsync(int fd)
 int
 durable_rename(const char *oldfile, const char *newfile, int elevel pg_attribute_unused())
 {
+	return durable_rename_guarded(oldfile, newfile, elevel, NULL, NULL);
+}
+
+int
+durable_rename_guarded(const char *oldfile, const char *newfile, int elevel pg_attribute_unused(),
+					  DurableRenameOperation operation, void *context)
+{
 	int result;
 	bool primary
 		= strstr(newfile, CLUSTER_CONTROL_ROOT_REL_PATH) != NULL && strstr(newfile, ".bak") == NULL;
+	if (primary && test_old_primary_sync_hook) {
+		int target = open(newfile, O_RDWR | O_NOFOLLOW);
+		int synced = target < 0 ? -1 : pg_fsync(target);
+
+		if (target < 0 || close(target) != 0 || synced != 0)
+			return -1;
+	}
+	if (!primary && test_fail_before_backup_rename && strstr(newfile, CLUSTER_CONTROL_ROOT_BAK_REL_PATH))
+		return -1;
 	test_durable_rename_calls++;
 	test_last_rename_order = ++test_order_seq;
 	if (test_fail_primary_rename && strstr(newfile, CLUSTER_CONTROL_ROOT_REL_PATH) != NULL
@@ -1069,7 +1096,7 @@ durable_rename(const char *oldfile, const char *newfile, int elevel pg_attribute
 		if (test_release_after_primary)
 			test_cf_release_confirmed = false;
 	}
-	result = rename(oldfile, newfile);
+	result = operation ? operation(oldfile, newfile, context) : rename(oldfile, newfile);
 	if (test_walr_recovered_strict && primary && result == 0) {
 		UT_ASSERT(test_walr_owner_active && test_walr_set_count == 2);
 		UT_ASSERT_EQ(test_actual_cf, ExclusiveLock);
@@ -25442,7 +25469,7 @@ UT_TEST(test_wal_inputs_cold_selection_and_pin_lifetime_are_exact)
 #include "test_cluster_control_catalog.inc"
 #include "test_cluster_control_root_serving.inc"
 #ifdef TEST_CONTROL_ROOT_SERVING_TABLE
-#define CONTROL_OPEN_DUTY_TESTS 2
+#define CONTROL_OPEN_DUTY_TESTS 4
 #else
 #define CONTROL_OPEN_DUTY_TESTS 0
 #endif
@@ -27348,12 +27375,16 @@ main(int argc, char **argv)
 		return ut_failed_count ? 1 : 0;
 	}
 	if (getenv("PGRAC_PRE2_TEST_SERVING") != NULL) {
-		UT_PLAN(29 + CONTROL_OPEN_DUTY_TESTS);
+		UT_PLAN(31 + CONTROL_OPEN_DUTY_TESTS);
 		UT_RUN(test_serving_managed_open_returns_the_physical_token);
+		UT_RUN(test_open_withdrawn_at_old_primary_sync_keeps_recovering);
+		UT_RUN(test_open_same_slot_recovers_at_new_semantic_sequence_before_backup);
 		UT_RUN(test_checkpointer_publishes_first_managed_open_and_resumes_exact_pair);
 #ifdef TEST_CONTROL_ROOT_SERVING_TABLE
 		UT_RUN(test_checkpointer_idle_duty_uses_ordinary_cf_and_releases_it_before_return);
 		UT_RUN(test_checkpointer_observes_only_terminal_debt_before_service);
+		UT_RUN(test_checkpointer_checks_committed_debt_member_anchors_before_open);
+		UT_RUN(test_checkpointer_opens_committed_debt_with_exact_registry_successor);
 #endif
 		UT_RUN(test_recovered_open_stage_requires_the_complete_before_cut);
 		UT_RUN(test_serving_staged_registry_leaves_recovering_root_selected);
@@ -27586,7 +27617,7 @@ main(int argc, char **argv)
 		UT_DONE();
 		return ut_failed_count ? 1 : 0;
 	}
-	UT_PLAN(655 + CONTROL_OPEN_DUTY_TESTS);
+	UT_PLAN(657 + CONTROL_OPEN_DUTY_TESTS);
 	UT_RUN(test_bootstrap4_actual_files_and_complete_history);
 	UT_RUN(test_bootstrap4_composer_metadata_and_alias_preserve_full_identity);
 	UT_RUN(test_bootstrap4_selected_registry_is_mandatory_and_exact);
@@ -27756,10 +27787,14 @@ main(int argc, char **argv)
 	UT_RUN(test_clean_restart_without_provider_keeps_collective_exit_and_actual_install);
 	UT_RUN(test_clean_restart_without_provider_refuses_missing_exit_formation_and_fence);
 	UT_RUN(test_serving_managed_open_returns_the_physical_token);
+	UT_RUN(test_open_withdrawn_at_old_primary_sync_keeps_recovering);
+	UT_RUN(test_open_same_slot_recovers_at_new_semantic_sequence_before_backup);
 	UT_RUN(test_checkpointer_publishes_first_managed_open_and_resumes_exact_pair);
 #ifdef TEST_CONTROL_ROOT_SERVING_TABLE
 	UT_RUN(test_checkpointer_idle_duty_uses_ordinary_cf_and_releases_it_before_return);
 	UT_RUN(test_checkpointer_observes_only_terminal_debt_before_service);
+	UT_RUN(test_checkpointer_checks_committed_debt_member_anchors_before_open);
+	UT_RUN(test_checkpointer_opens_committed_debt_with_exact_registry_successor);
 #endif
 	UT_RUN(test_recovered_open_stage_requires_the_complete_before_cut);
 	UT_RUN(test_serving_staged_registry_leaves_recovering_root_selected);

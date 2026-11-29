@@ -1442,10 +1442,14 @@ errhint(const char *fmt pg_attribute_unused(), ...)
 /* Exercise the real product-local policy helpers without exporting a test API. */
 #define cluster_undo_block0_r4_prerequisite_snapshot test_r4a_prerequisite_snapshot
 #define pg_usleep test_pg_usleep
+static bool test_open_publication_cf;
+static bool test_semantic_open_cf_held(LOCKMODE mode) { return test_open_publication_cf && mode == ExclusiveLock; }
+#define cluster_cf_held_is_clusterwide test_semantic_open_cf_held
 #ifndef CLUSTER_ACTIVATION_TEST_SOURCE
 #define CLUSTER_ACTIVATION_TEST_SOURCE "../../backend/cluster/cluster_semantic_activation.c"
 #endif
 #include CLUSTER_ACTIVATION_TEST_SOURCE
+#undef cluster_cf_held_is_clusterwide
 #undef pg_usleep
 
 #undef printf

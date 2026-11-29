@@ -17652,7 +17652,7 @@ clean-control-debt-restart:
 
 # Protective ROOT publication component and exact original writer extraction.
 test_cluster_control_debt_writer.inc: $(top_srcdir)/src/backend/cluster/cluster_control_root.c Makefile
-	awk '/^write_durable_image_size_reserved\(/ { print "static bool"; emit=1; entries++ } emit { print } emit && /^}/ { emit=0 } END { if (entries != 1 || emit) exit 1 }' $< > $@.tmp
+	awk '/^write_durable_image_(guarded|size_reserved)\(/ { print "static bool"; emit=1; entries++ } emit { print } emit && /^}/ { emit=0 } END { if (entries != 2 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 TESTS += test_cluster_control_debt_publish
 all: test_cluster_control_debt_publish
