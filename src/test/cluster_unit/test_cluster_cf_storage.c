@@ -181,9 +181,23 @@ CloseTransientFile(int fd)
 	return close(fd);
 }
 
+static struct stat local_global;
+static bool refuse_local_sync;
+static unsigned local_syncs;
+
 int
 pg_fsync(int fd)
 {
+	struct stat st;
+
+	if (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)
+		&& st.st_dev == local_global.st_dev && st.st_ino == local_global.st_ino) {
+		++local_syncs;
+		if (refuse_local_sync) {
+			errno = EIO;
+			return -1;
+		}
+	}
 	return fsync(fd);
 }
 
@@ -225,6 +239,7 @@ cluster_qvotec_in_quorum(void)
 
 /* ---- stubs for the bootstrap-window orchestrator's deps (not exercised) ---- */
 bool cluster_enabled = false;
+static bool single_declared = true;
 
 /* spec-5.6a: migrate/vet reference the per-node recovery anchor; node_id
  * stays -1 here so the seed arm never fires (anchor behavior is covered by
@@ -264,7 +279,7 @@ cluster_conf_node_count(void)
 bool
 cluster_cf_exactly_one_declared_node(void)
 {
-	return true;
+	return single_declared;
 }
 void
 cluster_cf_set_bootstrap_authority(bool on)
@@ -459,6 +474,104 @@ UT_TEST(test_migrate_and_link)
 	/* idempotent: a second call leaves the correct symlink in place */
 	UT_ASSERT(cluster_cf_migrate_and_link(pgdata));
 	UT_ASSERT_EQ(cluster_cf_symlink_status(local, cluster_cf_shared_path()), CLUSTER_CF_SYMLINK_OK);
+}
+
+UT_TEST(test_pair_join_requires_existing_shared_control)
+{
+	char seed[MAXPGPATH], join[MAXPGPATH], local[MAXPGPATH], seed_local[MAXPGPATH];
+	struct stat before, after;
+
+	make_tempdir(shared_root, sizeof(shared_root), "pair_control");
+	cluster_shared_data_dir = shared_root;
+	make_tempdir(join, sizeof(join), "pair_join");
+	snprintf(local, sizeof(local), "%s/global/pg_control", join);
+	write_local_cf(local, 101);
+	UT_ASSERT_EQ(lstat(local, &before), 0);
+	cluster_enabled = true;
+	single_declared = false;
+	UT_ASSERT(!cluster_cf_migrate_and_link(join));
+	UT_ASSERT_EQ(lstat(local, &after), 0);
+	UT_ASSERT_EQ(before.st_ino, after.st_ino);
+	UT_ASSERT(lstat(cluster_cf_shared_path(), &after) != 0 && errno == ENOENT);
+
+	make_tempdir(seed, sizeof(seed), "pair_seed");
+	snprintf(seed_local, sizeof(seed_local), "%s/global/pg_control", seed);
+	write_local_cf(seed_local, 101);
+	single_declared = true;
+	UT_ASSERT(cluster_cf_migrate_and_link(seed));
+	single_declared = false;
+	UT_ASSERT(cluster_cf_migrate_and_link(join));
+	UT_ASSERT_EQ(stat(local, &after), 0);
+	UT_ASSERT_EQ(stat(seed_local, &before), 0);
+	UT_ASSERT_EQ(before.st_dev, after.st_dev);
+	UT_ASSERT_EQ(before.st_ino, after.st_ino);
+	cluster_enabled = false;
+	single_declared = true;
+}
+
+UT_TEST(test_first_control_migration_preserves_local_file_on_refusal)
+{
+	char pgdata[MAXPGPATH], local[MAXPGPATH], staging[MAXPGPATH];
+	struct stat before, after;
+
+	make_tempdir(shared_root, sizeof(shared_root), "attach_shared");
+	cluster_shared_data_dir = shared_root;
+	make_tempdir(pgdata, sizeof(pgdata), "attach_local");
+	snprintf(local, sizeof(local), "%s/global/pg_control", pgdata);
+	snprintf(staging, sizeof(staging), "%s/global/pg_control.link", pgdata);
+	write_local_cf(local, 101);
+	UT_ASSERT_EQ(lstat(local, &before), 0);
+	single_declared = false;
+	cluster_enabled = false;
+	UT_ASSERT(!cluster_cf_migrate_and_link(pgdata));
+	UT_ASSERT(lstat(cluster_cf_shared_path(), &after) != 0 && errno == ENOENT);
+	single_declared = true;
+
+	/* A readable backup alone cannot be the target of the local link. */
+	write_local_cf(cluster_cf_bak_path(), 101);
+	UT_ASSERT(!cluster_cf_migrate_and_link(pgdata));
+	UT_ASSERT_EQ(unlink(cluster_cf_bak_path()), 0);
+	UT_ASSERT_EQ(lstat(local, &after), 0);
+	UT_ASSERT_EQ(before.st_ino, after.st_ino);
+
+	/* Refuse a foreign entry in the staging name. The original regular
+	 * file must still be readable on the next postmaster invocation. */
+	UT_ASSERT_EQ(mkdir(staging, 0700), 0);
+	UT_ASSERT(!cluster_cf_migrate_and_link(pgdata));
+	UT_ASSERT_EQ(lstat(local, &after), 0);
+	UT_ASSERT(S_ISREG(after.st_mode) && before.st_ino == after.st_ino);
+	UT_ASSERT_EQ(rmdir(staging), 0);
+	/* Resume a crash between symlink creation and the atomic rename. */
+	UT_ASSERT_EQ(symlink(cluster_cf_shared_path(), staging), 0);
+	UT_ASSERT(cluster_cf_migrate_and_link(pgdata));
+	UT_ASSERT(lstat(staging, &after) != 0 && errno == ENOENT);
+}
+
+UT_TEST(test_migration_requires_local_link_directory_sync)
+{
+	char pgdata[MAXPGPATH], global[MAXPGPATH], local[MAXPGPATH];
+	struct stat installed, retried;
+
+	make_tempdir(shared_root, sizeof(shared_root), "sync_shared");
+	cluster_shared_data_dir = shared_root;
+	make_tempdir(pgdata, sizeof(pgdata), "sync_node0");
+	snprintf(global, sizeof(global), "%s/global", pgdata);
+	snprintf(local, sizeof(local), "%s/global/pg_control", pgdata);
+	write_local_cf(local, 99);
+	UT_ASSERT_EQ(stat(global, &local_global), 0);
+	refuse_local_sync = true;
+	UT_ASSERT(!cluster_cf_migrate_and_link(pgdata));
+	UT_ASSERT_EQ(lstat(local, &installed), 0);
+	UT_ASSERT(S_ISLNK(installed.st_mode));
+	/* Seeing the new link after a failed sync does not settle the debt. */
+	UT_ASSERT(!cluster_cf_migrate_and_link(pgdata));
+	refuse_local_sync = false;
+	UT_ASSERT(cluster_cf_migrate_and_link(pgdata));
+	UT_ASSERT_EQ(local_syncs, 3);
+	UT_ASSERT_EQ(lstat(local, &retried), 0);
+	UT_ASSERT_EQ(installed.st_ino, retried.st_ino);
+	UT_ASSERT_EQ(cluster_cf_symlink_status(local, cluster_cf_shared_path()), CLUSTER_CF_SYMLINK_OK);
+	memset(&local_global, 0, sizeof(local_global));
 }
 
 /* ======================================================================
@@ -905,11 +1018,14 @@ UT_TEST(test_shared_config_startup_cannot_use_legacy_migration)
 int
 main(void)
 {
-	UT_PLAN(16);
+	UT_PLAN(19);
 	UT_RUN(test_write_allowed);
 	UT_RUN(test_symlink_status);
 	UT_RUN(test_probe_local);
 	UT_RUN(test_migrate_and_link);
+	UT_RUN(test_pair_join_requires_existing_shared_control);
+	UT_RUN(test_first_control_migration_preserves_local_file_on_refusal);
+	UT_RUN(test_migration_requires_local_link_directory_sync);
 	UT_RUN(test_startup_verdict);
 	UT_RUN(test_sole_liveness);
 	UT_RUN(test_bootstrap_gate);

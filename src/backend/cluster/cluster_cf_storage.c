@@ -632,23 +632,41 @@ cluster_cf_storage_probe_local(void)
 }
 
 /*
- * read_local_controlfile -- raw read of a node-local pg_control image,
- * accepted only if structurally valid (CRC/byte order).  No identity check.
+ * Read the regular file we are about to replace or link to. A backup
+ * accepted by the recovery reader cannot serve as the link target.
  */
 static bool
-read_local_controlfile(const char *path, ControlFileData *out)
+read_controlfile_primary(const char *path, ControlFileData *out)
 {
+	struct stat st;
 	int fd;
-	int r;
+	ssize_t n = -1;
 
-	fd = OpenTransientFile(path, O_RDONLY | PG_BINARY);
+	fd = OpenTransientFile(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | PG_BINARY);
 	if (fd < 0)
 		return false;
-	r = read(fd, out, sizeof(ControlFileData));
-	CloseTransientFile(fd);
-	if (r != (int)sizeof(ControlFileData))
+	if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == PG_CONTROL_FILE_SIZE)
+		n = read(fd, out, sizeof(*out));
+	if (CloseTransientFile(fd) != 0 || n != sizeof(*out))
 		return false;
 	return cluster_cf_classify_buffer((char *)out, sizeof(ControlFileData), 0) == CLUSTER_CF_VALID;
+}
+
+/* The local link and the authority can be on different filesystems. */
+static bool
+sync_local_control_directory(const char *pgdata)
+{
+	char dir[MAXPGPATH];
+	int fd;
+	bool synced;
+
+	if (snprintf(dir, sizeof(dir), "%s/global", pgdata) >= sizeof(dir))
+		return false;
+	fd = OpenTransientFile(dir, O_RDONLY | O_DIRECTORY | PG_BINARY);
+	if (fd < 0)
+		return false;
+	synced = pg_fsync(fd) == 0;
+	return CloseTransientFile(fd) == 0 && synced;
 }
 
 /*
@@ -659,6 +677,7 @@ bool
 cluster_cf_migrate_and_link(const char *local_pgdata)
 {
 	char local_path[MAXPGPATH];
+	char staged_link[MAXPGPATH];
 	const char *shared;
 	ClusterCfSymlinkStatus st;
 	ControlFileData local_cf;
@@ -668,12 +687,14 @@ cluster_cf_migrate_and_link(const char *local_pgdata)
 	if (shared == NULL)
 		return false;
 
-	snprintf(local_path, sizeof(local_path), "%s/%s", local_pgdata, CLUSTER_CF_LOCAL_REL);
+	if (snprintf(local_path, sizeof(local_path), "%s/%s", local_pgdata, CLUSTER_CF_LOCAL_REL)
+		>= sizeof(local_path))
+		return false;
 
 	/* Already the correct symlink: the startup identity gate verifies it. */
 	st = cluster_cf_symlink_status(local_path, shared);
 	if (st == CLUSTER_CF_SYMLINK_OK)
-		return true;
+		return sync_local_control_directory(local_pgdata);
 
 	if (st == CLUSTER_CF_SYMLINK_NOT_SYMLINK) {
 		/*
@@ -683,11 +704,20 @@ cluster_cf_migrate_and_link(const char *local_pgdata)
 		 * the local path at it, so every later start can prove it is reading its
 		 * own cluster's authority.
 		 */
-		if (!read_local_controlfile(local_path, &local_cf))
+		if (!read_controlfile_primary(local_path, &local_cf))
 			return false;
-		if (!cluster_cf_authority_read(&shared_cf)) {
+		if (!read_controlfile_primary(shared, &shared_cf)) {
+			struct stat stbuf;
+
+			/* The sole seed creates the authority. Concurrently starting
+			 * members must never enter the uncoordinated pg_control.tmp writer,
+			 * or replace unreadable evidence with a backup's local image. */
+			if (!cluster_cf_exactly_one_declared_node()
+				|| lstat(shared, &stbuf) == 0 || errno != ENOENT
+				|| lstat(cluster_cf_bak_path(), &stbuf) == 0 || errno != ENOENT)
+				return false;
 			cluster_cf_authority_write(&local_cf);
-			if (!cluster_cf_authority_read(&shared_cf))
+			if (!read_controlfile_primary(shared, &shared_cf))
 				return false;
 		}
 		if (local_cf.system_identifier != shared_cf.system_identifier)
@@ -736,31 +766,26 @@ cluster_cf_migrate_and_link(const char *local_pgdata)
 		if (!cluster_cf_contract_persist(local_pgdata, CLUSTER_CF_CONTRACT_LOCAL_PROBED,
 										 shared_cf.system_identifier))
 			return false; /* could not record the identity anchor -> fail-closed */
-		if (unlink(local_path) != 0)
-			return false;
-		if (symlink(shared, local_path) != 0)
-			return false;
-		return true;
-	}
-
-	/*
-	 * WRONG_TARGET or MISSING: an already-provisioned node whose symlink points
-	 * elsewhere or is gone.  Re-link ONLY if the per-node anchor proves the
-	 * current shared authority is this node's own cluster -- never blindly
-	 * re-trust whatever authority now sits at the configured path.
-	 */
-	if (!cluster_cf_authority_read(&shared_cf))
-		return false;
-	if (cluster_cf_contract_identity_check(local_pgdata, shared_cf.system_identifier)
-		!= CLUSTER_CF_IDENTITY_OK)
-		return false;
-	if (st != CLUSTER_CF_SYMLINK_MISSING) {
-		if (unlink(local_path) != 0)
+	} else {
+		/* Repair a missing or misdirected link only after the local anchor
+		 * identifies the shared authority as this node's own cluster. */
+		if (!read_controlfile_primary(shared, &shared_cf)
+			|| cluster_cf_contract_identity_check(local_pgdata, shared_cf.system_identifier)
+				   != CLUSTER_CF_IDENTITY_OK)
 			return false;
 	}
-	if (symlink(shared, local_path) != 0)
+	/* The postmaster already holds the data directory lock. Keep the old
+	 * control file readable until the new link is installed, including
+	 * across a crash. Resume only a staged link to this exact authority. */
+	if (snprintf(staged_link, sizeof(staged_link), "%s.link", local_path) >= sizeof(staged_link))
 		return false;
-	return true;
+	if (symlink(shared, staged_link) != 0
+		&& (errno != EEXIST
+			|| cluster_cf_symlink_status(staged_link, shared) != CLUSTER_CF_SYMLINK_OK))
+		return false;
+	if (rename(staged_link, local_path) != 0)
+		return false;
+	return sync_local_control_directory(local_pgdata);
 }
 
 /*

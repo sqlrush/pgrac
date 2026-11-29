@@ -4511,21 +4511,27 @@ read_source_wal_state(const ClusterControlRootSnapshot *expected_records,
 }
 
 static bool
-fsync_parent_global(void)
+sync_control_path(const char *path, int flags)
 {
-	char path[MAXPGPATH];
-	int fd;
+	int fd = OpenTransientFile(path, flags | PG_BINARY);
 	bool fsync_ok;
 	bool close_ok;
 
-	if (snprintf(path, sizeof(path), "%s/global", cluster_shared_data_dir) <= 0)
-		return false;
-	fd = OpenTransientFile(path, O_RDONLY | PG_BINARY);
 	if (fd < 0)
 		return false;
 	fsync_ok = pg_fsync(fd) == 0;
 	close_ok = CloseTransientFile(fd) == 0;
 	return fsync_ok && close_ok;
+}
+
+static bool
+fsync_parent_global(void)
+{
+	char path[MAXPGPATH];
+
+	if (!build_control_path(path, sizeof(path), "global"))
+		return false;
+	return sync_control_path(path, O_RDONLY);
 }
 
 static bool
@@ -4667,6 +4673,35 @@ publish_updated_image(const ControlRootImage *old_image, const ControlRootImage 
 		return false;
 	return write_durable_image(bak, old_image->bytes)
 		   && write_durable_image(primary, new_image->bytes);
+}
+
+/*
+ * A failed durable_rename can already have replaced the primary. Classify
+ * it while the original CF X still protects both images. Only the exact
+ * preimage can return to the ordinary OPEN retry path. The temp file was
+ * synced before rename; finish the file and directory syncs for the exact
+ * new image, then let the publisher do its usual fresh validated readback.
+ */
+static bool
+finish_visible_thread_close(const ControlRootImage *before, const ControlRootImage *after,
+							uint8 *readback)
+{
+	char path[MAXPGPATH];
+
+	/* The writer can have seen a writeback error. A later fsync may
+	 * succeed even after the kernel discarded dirty data. */
+	if (!data_sync_retry)
+		ereport(PANIC, (errmsg("could not durably publish the control root for thread close")));
+	if (!build_control_path(path, sizeof(path), CLUSTER_CONTROL_ROOT_REL_PATH)
+		|| read_exact_file(path, readback) != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+		ereport(PANIC, (errmsg("could not read the control root after thread close failed")));
+	if (memcmp(readback, before->bytes, CLUSTER_CONTROL_ROOT_FILE_BYTES) == 0)
+		return false;
+	if (memcmp(readback, after->bytes, CLUSTER_CONTROL_ROOT_FILE_BYTES) != 0)
+		ereport(PANIC, (errmsg("control root changed unexpectedly during thread close")));
+	if (!sync_control_path(path, O_RDWR | O_NOFOLLOW) || !fsync_parent_global())
+		ereport(PANIC, (errmsg("could not finish syncing the control root for thread close")));
+	return true;
 }
 
 static void
@@ -12948,6 +12983,7 @@ cluster_control_root_rejoin_compare_and_publish_checked(
 	ClusterWalrReleaseResult walr_release_result;
 	uint16 thread_id;
 	bool require_sealed_pin;
+	bool close_visible = false;
 	bool alias
 		= cluster_shared_config && reason == CLUSTER_CONTROL_ROOT_PUBLISH_RECOVERY_COMPLETE
 		  && (history_ranges_overlap(expected_token, sizeof(*expected_token), out_snapshot,
@@ -13051,13 +13087,16 @@ cluster_control_root_rejoin_compare_and_publish_checked(
 			/* A CF wait and canonical read must not outlive the owning stage. */
 			if (revalidate != NULL && !revalidate(true))
 				result = CLUSTER_CONTROL_ROOT_STALE_TOKEN;
-			else if (!publish_updated_image(primary, updated))
+			else if (!publish_updated_image(primary, updated)
+					 && (reason != CLUSTER_CONTROL_ROOT_PUBLISH_THREAD_CLEAN_CLOSE
+						 || !finish_visible_thread_close(primary, updated, bak->bytes)))
 				result = CLUSTER_CONTROL_ROOT_IO_ERROR;
 			else {
 				ControlRootImage *readback = palloc(sizeof(*readback));
 				uint8 current_uuid[16];
 				char path[MAXPGPATH];
 
+				close_visible = reason == CLUSTER_CONTROL_ROOT_PUBLISH_THREAD_CLEAN_CLOSE;
 				if (!current_storage_uuid(current_uuid)
 					|| !build_control_path(path, sizeof(path), CLUSTER_CONTROL_ROOT_REL_PATH))
 					result = CLUSTER_CONTROL_ROOT_POSTREAD_FAILED;
@@ -13086,6 +13125,9 @@ release_walr:
 		if (walr_release_result != CLUSTER_WALR_RELEASE_CONFIRMED)
 			result = CLUSTER_CONTROL_ROOT_RELEASE_UNCERTAIN;
 	}
+	if (close_visible && result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+		ereport(PANIC, (errmsg("could not confirm the published thread close (result %d)",
+							   (int)result)));
 	if (result == CLUSTER_CONTROL_ROOT_OK_PRIMARY) {
 		if (out_snapshot != NULL)
 			*out_snapshot = snapshot;

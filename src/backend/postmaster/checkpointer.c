@@ -1087,6 +1087,9 @@ HandleCheckpointerInterrupts(void)
 			ereport(LOG,
 					(errmsg("cluster clean-leave: phase-1 full-stop exact "
 							"release/completion complete")));
+		} else if (!wal_stopped_ok && cluster_wal_thread_dir_configured()) {
+			ereport(LOG, (errmsg("cluster clean-leave: WAL STOPPED unconfirmed; "
+								 "skipping handoff and THREAD_CLEAN_CLOSE")));
 		} else {
 			Assert(phase1_full_stop_prepare_result ==
 				   CLUSTER_PHASE1_FULL_STOP_NOT_APPLICABLE);
@@ -1113,9 +1116,9 @@ HandleCheckpointerInterrupts(void)
 		 * never blocking the shutdown, and never requiring a coordinator-
 		 * side repair.
 		 */
-			if (clean_handoff_ok)
+			if (clean_handoff_ok && wal_stopped_ok)
 				(void)cluster_control_root_thread_clean_close_publish_retry();
-			else
+			else if (!clean_handoff_ok)
 				ereport(LOG,
 						(errmsg("cluster clean-leave: shutdown handoff failed; "
 								"skipping THREAD_CLEAN_CLOSE so the survivors run "

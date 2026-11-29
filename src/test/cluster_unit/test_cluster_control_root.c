@@ -729,6 +729,7 @@ static int test_durable_rename_calls = 0;
 static bool test_fail_primary_rename = false;
 static bool test_fail_after_primary_rename = false;
 static bool test_fail_global_sync = false;
+bool data_sync_retry;
 static unsigned test_global_syncs;
 static bool test_create_authorized = true;
 static uint16 test_own_thread = 1;
@@ -4084,6 +4085,76 @@ UT_TEST(test_unconfirmed_release_returns_no_authority)
 				 CLUSTER_CONTROL_ROOT_RELEASE_UNCERTAIN);
 	UT_ASSERT_EQ(snapshot.identity.system_identifier, 0);
 	UT_ASSERT_EQ(token.file_txn_seq, 0);
+}
+
+static void
+refuse_close_directory_sync(void)
+{
+	test_fail_global_sync = true;
+}
+
+UT_TEST(test_node0_close_finishes_visible_rename_under_cf)
+{
+	enum { DEFAULT_SYNC_ERROR, RETRY_SUCCEEDS, RETRY_SYNC_ERROR, RELEASE_UNCONFIRMED };
+	for (int fault = DEFAULT_SYNC_ERROR; fault <= RELEASE_UNCONFIRMED; fault++) {
+		ClusterControlRootMigrationImage image;
+		ClusterControlRootMigrationRoundV1 round;
+		ClusterControlRootFileToken file_token;
+		ClusterControlRootSnapshot before, after;
+		ClusterControlRootReadToken token, after_token;
+		ClusterControlRootPatch patch;
+		volatile bool caught = false;
+		volatile ClusterControlRootResult result = CLUSTER_CONTROL_ROOT_INVALID_ARGUMENT;
+
+		wipe_root_files();
+		build_migration(&image, &round);
+		image.records[0].lifecycle = CLUSTER_CONTROL_ROOT_LIFECYCLE_OPEN;
+		UT_ASSERT_EQ(cluster_control_root_create_prepared(&image, &round, &file_token),
+					 CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+		test_node_count = 2;
+		UT_ASSERT_EQ(
+			cluster_control_root_read_canonical(1, &image.records[0].identity,
+												CLUSTER_CONTROL_ROOT_READ_STRONG, &before, &token),
+			CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+		build_owner_rejoin_patch(&before, 0, 0, &patch);
+		patch.mask = UINT64_C(0x39);
+		patch.expected_lifecycle = CLUSTER_CONTROL_ROOT_LIFECYCLE_OPEN;
+		patch.desired.lifecycle = CLUSTER_CONTROL_ROOT_LIFECYCLE_CLOSED;
+		test_global_syncs = test_durable_rename_calls = 0;
+		test_fail_after_primary_rename = true;
+		data_sync_retry = fault != DEFAULT_SYNC_ERROR;
+		if (fault == RETRY_SYNC_ERROR)
+			test_checkpoint_published_hook = refuse_close_directory_sync;
+		test_release_after_primary = fault == RELEASE_UNCONFIRMED;
+		test_capture_error_level = true;
+		test_last_error_level = 0;
+		PG_TRY();
+		{
+			result = cluster_control_root_compare_and_publish(
+				&token, &patch, CLUSTER_CONTROL_ROOT_PUBLISH_THREAD_CLEAN_CLOSE,
+				&after, &after_token);
+		}
+		PG_CATCH();
+		{
+			caught = true;
+		}
+		PG_END_TRY();
+		test_capture_error_level = false;
+		UT_ASSERT_EQ(test_global_syncs, data_sync_retry ? 2 : 1);
+		UT_ASSERT_EQ(test_durable_rename_calls, 2);
+		if (fault != RETRY_SUCCEEDS) {
+			UT_ASSERT(caught);
+			UT_ASSERT_EQ(test_last_error_level, PANIC);
+		} else {
+			UT_ASSERT(!caught);
+			UT_ASSERT_EQ(result, CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+			UT_ASSERT_EQ(after.lifecycle, CLUSTER_CONTROL_ROOT_LIFECYCLE_CLOSED);
+			UT_ASSERT_EQ(after.identity.root_lineage_seq, before.identity.root_lineage_seq);
+			UT_ASSERT_EQ(after_token.root_publish_seq, token.root_publish_seq + 1);
+		}
+	}
+	data_sync_retry = false;
+	wipe_root_files();
 }
 
 UT_TEST(test_primary_rename_failure_is_not_success)
@@ -26789,6 +26860,12 @@ main(int argc, char **argv)
 	if (argc > 1)
 		return fixture_root_main(argc, argv);
 	setup_fixture();
+	if (getenv("PGRAC_TEST_THREAD_CLEAN_CLOSE") != NULL) {
+		UT_PLAN(1);
+		UT_RUN(test_node0_close_finishes_visible_rename_under_cf);
+		UT_DONE();
+		return ut_failed_count ? 1 : 0;
+	}
 	if (getenv("PGRAC_PRE2_TEST_BOOTSTRAP_V4") != NULL)
 		return bootstrap_v4_tests();
 	if (getenv("PGRAC_PRE2_TEST_CONFIG_OBSERVATION") != NULL) {
@@ -27451,7 +27528,7 @@ main(int argc, char **argv)
 		UT_DONE();
 		return ut_failed_count ? 1 : 0;
 	}
-	UT_PLAN(648);
+	UT_PLAN(649);
 	UT_RUN(test_bootstrap4_actual_files_and_complete_history);
 	UT_RUN(test_bootstrap4_composer_metadata_and_alias_preserve_full_identity);
 	UT_RUN(test_bootstrap4_selected_registry_is_mandatory_and_exact);
@@ -27927,6 +28004,7 @@ main(int argc, char **argv)
 	UT_RUN(test_lifecycle_frozen_shape_matrix);
 	UT_RUN(test_initial_migration_requires_lineage_one);
 	UT_RUN(test_unconfirmed_release_returns_no_authority);
+	UT_RUN(test_node0_close_finishes_visible_rename_under_cf);
 	UT_RUN(test_primary_rename_failure_is_not_success);
 	UT_RUN(test_reserved_bytes_and_symlink_fail_closed);
 	UT_RUN(test_history_exact_empty_and_full_set_preserves_inputs);
