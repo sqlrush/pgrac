@@ -17069,15 +17069,19 @@ test_cluster_content_trace: test_cluster_content_trace.c unit_test.h \
 # Optional observer bodies permit the same fixture to show the parent RED.
 test_cluster_gcs_read_image_trace.inc: $(top_srcdir)/src/backend/cluster/cluster_gcs_block.c Makefile
 	awk '/^typedef struct GcsReadImageTrace/ { emit=1; types++ } \
+	     /^gcs_block_pcm_x_next_request_id\(/ { print "static bool"; emit=1; ids++ } \
+	     /^gcs_block_reserve_slot\(/ { print "static ClusterGcsBlockOutstandingSlot *"; emit=1; reserves++ } \
+	     /^gcs_block_(slot_clear_current_mx_expectation|clear_slot_locked|release_slot)\(/ { print "static void"; emit=1; clears++ } \
 	     /^gcs_block_read_image_trace\(/ { print "static void"; emit=1; loggers++ } \
 	     /^gcs_local_master_read_image_and_wait\(/ { print "static bool"; emit=1; bodies++ } \
 	     /^cluster_gcs_local_master_read_image_and_wait\(/ { print "bool"; emit=1; waiters++ } \
 	     emit { print } \
 	     emit && (/^}$$/ || /^} GcsReadImageTrace;$$/) { emit=0 } \
-	     END { if (waiters != 1 || bodies != 1 || types > 1 || loggers > 1) exit 1 }' $< > $@.tmp
+	     END { if (waiters != 1 || bodies != 1 || ids != 1 || reserves != 1 || clears != 3 || types > 1 || loggers > 1 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
-test_cluster_gcs_read_image_trace: test_cluster_gcs_read_image_trace.c unit_test.h test_cluster_gcs_read_image_trace.inc
+test_cluster_gcs_read_image_trace: test_cluster_gcs_read_image_trace.c unit_test.h \
+		test_cluster_gcs_read_image_trace.inc test_cluster_first_fill_retire_types.inc
 	$(CC) $(CFLAGS) $(PTHREAD_CFLAGS) $(CPPFLAGS) $< -o $@
 
 test_cluster_read_image_publish_owner.inc: $(top_srcdir)/src/backend/storage/buffer/bufmgr.c Makefile
@@ -17088,6 +17092,7 @@ test_cluster_read_image_publish_owner.inc: $(top_srcdir)/src/backend/storage/buf
 
 test_cluster_gcs_read_image_rearm: test_cluster_gcs_read_image_rearm.c \
 		test_cluster_gcs_read_image_trace.c unit_test.h test_cluster_gcs_read_image_trace.inc \
+		test_cluster_first_fill_retire_types.inc \
 		test_cluster_pcm_snapshot_owner.inc test_cluster_gcs_read_rearm_owner.inc \
 		test_cluster_read_image_publish_owner.inc $(CLUSTER_PCM_OWN_O)
 	$(CC) $(CFLAGS) $(PTHREAD_CFLAGS) $(CPPFLAGS) $< $(CLUSTER_PCM_OWN_O) \

@@ -6,13 +6,17 @@
 #include <setjmp.h>
 #include <unistd.h>
 
+#include "miscadmin.h"
 #include "cluster/cluster_block_io_trace.h"
 #include "cluster/cluster_conf.h"
+#include "cluster/cluster_content_trace.h"
 #include "cluster/cluster_cssd.h"
 #include "cluster/cluster_epoch.h"
 #include "cluster/cluster_gcs_block.h"
 #include "cluster/cluster_gcs_block_dedup.h"
+#include "cluster/cluster_gcs_reqid.h"
 #include "cluster/cluster_guc.h"
+#include "cluster/cluster_multixact_current_wire.h"
 #include "cluster/cluster_pcm_lock.h"
 #include "cluster/cluster_sf_dep.h"
 #include "cluster/cluster_xnode_lever.h"
@@ -33,23 +37,8 @@
 
 UT_DEFINE_GLOBALS();
 
-/* Only the private fields touched by the extracted waiter are needed here.
- * Wire headers, authority snapshots and BufferDesc use production types. */
-typedef struct ClusterGcsBlockOutstandingSlot {
-	bool in_use, reply_received, reply_sf_dep_valid, stale, first_fill_revoked;
-	uint8 reply_sf_flags;
-	uint64 request_id, request_epoch;
-	int32 expected_master_node;
-	GcsBlockReplyHeader reply_header;
-	char reply_block_data[GCS_BLOCK_DATA_SIZE];
-	ClusterSfDepVec reply_sf_dep_vec;
-	ConditionVariable reply_cv;
-} ClusterGcsBlockOutstandingSlot;
-
-typedef struct ClusterGcsBlockBackendBlock {
-	LWLockPadded lock;
-	ClusterGcsBlockOutstandingSlot slot;
-} ClusterGcsBlockBackendBlock;
+#define MAX_OUTSTANDING_BLOCK_REQUESTS_PER_BACKEND CLUSTER_GCS_BLOCK_MAX_OUTSTANDING_PER_BACKEND
+#include "test_cluster_first_fill_retire_types.inc"
 
 static struct {
 	pg_atomic_uint64 retransmit_attempt_count, retransmit_send_count;
@@ -64,6 +53,11 @@ bool cluster_read_scache = false;
 bool cluster_trace_normal_stop = false;
 volatile uint32 CritSectionCount = 0;
 BackendId MyBackendId = 3;
+int MaxBackends = 4;
+int MyProcPid = 1234;
+TimestampTz MyStartTimestamp = 1000;
+bool cluster_trace_gcs_capacity = false;
+bool cluster_trace_tx_identity = false;
 PGPROC *MyProc = NULL;
 Latch *MyLatch = NULL;
 sigjmp_buf *PG_exception_stack = NULL;
@@ -81,7 +75,6 @@ static ClusterCssdPeerState fixture_holder_state = CLUSTER_CSSD_PEER_ALIVE;
 static bool caught_error, result, retry_denied;
 static char log_line[4096], logs[65536], error_detail[1024];
 static GcsBlockForwardPayload last_forward;
-static uint64 fixture_next_request_id;
 static void (*fixture_wait_hook)(long timeout, uint32 event);
 
 bool
@@ -178,20 +171,18 @@ bool cluster_gcs_block_resource_x_local_s_barrier_active(BufferTag tag pg_attrib
 { return false; }
 void cluster_gcs_block_dedup_register_backend_exit_hook(void) {}
 static ClusterGcsBlockBackendBlock *gcs_block_my_block(void) { return &fixture_backend; }
-static ClusterGcsBlockOutstandingSlot *
-gcs_block_reserve_slot(BufferTag tag pg_attribute_unused(), uint8 transition pg_attribute_unused(),
-					   int32 master pg_attribute_unused(), uint64 *request_id,
-					   bool local_wait pg_attribute_unused())
+static void gcs_block_clear_slot_locked(ClusterGcsBlockOutstandingSlot *slot);
+void cluster_pcm_lock_check_shutdown_wait(void) { abort(); }
+void cluster_content_trace_gcs_capacity(const ClusterContentTraceGcsCapacity *value pg_attribute_unused())
+{ abort(); }
+void
+ConditionVariableBroadcast(ConditionVariable *cv)
 {
-	fixture_backend.slot.in_use = true;
-	fixture_backend.slot.request_id = *request_id = ++fixture_next_request_id;
-	return &fixture_backend.slot;
+	UT_ASSERT(cv == &fixture_backend.capacity_cv);
+	UT_ASSERT_EQ(lock_depth, 1);
+	releases++;
 }
-static void gcs_block_release_slot(ClusterGcsBlockOutstandingSlot *slot)
-{ releases++; slot->in_use = false; }
 static long gcs_block_backoff_ms_for_retry(int attempt pg_attribute_unused()) { return 1; }
-static bool gcs_block_pcm_x_next_request_id(uint64 *id)
-{ *id = ++fixture_next_request_id; return true; }
 SCN cluster_pcm_lock_pi_watermark_scn_query(BufferTag tag pg_attribute_unused()) { return 99; }
 static uint32 gcs_block_compute_checksum(const char *data pg_attribute_unused()) { return 123; }
 static void
@@ -241,6 +232,11 @@ gcs_block_stage_forward_wait(ClusterGcsBlockOutstandingSlot *slot, int32 holder 
 							 const PcmAuthoritySnapshot *authority pg_attribute_unused(),
 							 bool *denied)
 {
+	UT_ASSERT(slot->in_use && !slot->reply_received);
+	UT_ASSERT(BufferTagsEqual(&slot->tag, &fwd->tag));
+	UT_ASSERT_EQ(slot->request_id, fwd->request_id);
+	UT_ASSERT_EQ(slot->request_epoch, fwd->epoch);
+	UT_ASSERT_EQ(slot->transition_id, fwd->transition_id);
 	sends++;
 	last_forward = *fwd;
 	if (scenario == 4 || scenario == 5) {
@@ -298,7 +294,7 @@ reset_scenario(int selected, bool trace)
 	cluster_trace_normal_stop = trace;
 	cluster_read_scache = selected == 8;
 	cluster_gcs_block_retransmit_max_retries = selected == 9 || selected == 11 ? 1 : 0;
-	fixture_next_request_id = 50;
+	fixture_backend.next_request_id = 51;
 	fixture_wait_hook = NULL;
 }
 
@@ -315,6 +311,18 @@ run_scenario(int selected, bool trace)
 	else
 		caught_error = true;
 	PG_exception_stack = NULL;
+}
+
+static bool
+logged_request_ids(uint64 first, uint64 current)
+{
+	char expected[80];
+
+	snprintf(expected, sizeof(expected), " operation_request_id=" UINT64_FORMAT
+			 " request_id=" UINT64_FORMAT " ",
+			 gcs_reqid_requester(cluster_node_id, MyBackendId - 1, first),
+			 gcs_reqid_requester(cluster_node_id, MyBackendId - 1, current));
+	return strstr(logs, expected) != NULL;
 }
 
 UT_TEST(shared_holder_grant_cannot_satisfy_a_remote_x_read_image)
@@ -345,7 +353,7 @@ UT_TEST(timeout_is_observer_absence_not_server_verdict)
 	UT_ASSERT(strstr(logs, "reply_known=0 status=-1") != NULL);
 	UT_ASSERT(strstr(logs, "status_source=requester_observation") != NULL);
 	UT_ASSERT(strstr(logs, "event=slot.released") != NULL);
-	UT_ASSERT(strstr(logs, "request_id=51") != NULL);
+	UT_ASSERT(logged_request_ids(51, 51));
 	UT_ASSERT(strstr(logs, "request_epoch=71") != NULL);
 }
 
@@ -419,9 +427,8 @@ UT_TEST(retry_uses_new_request_and_same_operation_parent)
 {
 	run_scenario(9, true);
 	UT_ASSERT(!caught_error && !result && installs == 1 && releases == 1 && sends == 2);
-	UT_ASSERT(strstr(logs, "request_id=51") != NULL);
-	UT_ASSERT(strstr(logs, "request_id=52") != NULL);
-	UT_ASSERT(strstr(logs, "operation_request_id=51") != NULL);
+	UT_ASSERT(logged_request_ids(51, 51));
+	UT_ASSERT(logged_request_ids(51, 52));
 }
 
 UT_TEST(critical_trace_gap_is_disclosed_after_safe_reentry)
@@ -444,7 +451,7 @@ UT_TEST(log_error_after_reservation_keeps_original_slot_cleanup)
 	UT_ASSERT(caught_error && error_code == ERRCODE_OUT_OF_MEMORY);
 	UT_ASSERT_EQ(releases, 1);
 	UT_ASSERT_EQ(sends, 0);
-	UT_ASSERT(!fixture_backend.slot.in_use);
+	UT_ASSERT(!fixture_backend.slots[0].in_use);
 }
 
 /* A reply that never arrives is not a verdict.  While the heartbeat layer
@@ -457,7 +464,7 @@ UT_TEST(lost_reply_from_live_holder_rearms_without_error)
 	UT_ASSERT(!result && retry_denied);
 	UT_ASSERT_EQ(sends, 1); UT_ASSERT_EQ(releases, 1); UT_ASSERT_EQ(installs, 0);
 	UT_ASSERT_EQ(cv_waits, 1);
-	UT_ASSERT(!fixture_backend.slot.in_use);
+	UT_ASSERT(!fixture_backend.slots[0].in_use);
 
 	next_holder_state = CLUSTER_CSSD_PEER_SUSPECTED;
 	run_scenario(0, false);

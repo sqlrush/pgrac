@@ -10,7 +10,7 @@
  *
  * NOTES
  *    Transport, clock and admission are controlled boundaries. The waiter,
- *    shared-acquire catch, rearm and publication bodies are production code;
+ *    request slots, shared-acquire catch, rearm and publication use production code;
  *    reservation atomics use the real pcm_own object. This is not a native
  *    LockBuffer, SQL, membership or network test.
  *
@@ -29,7 +29,6 @@ int read_image_trace_fixture_main(void);
 
 int NBuffers = 1;
 bool cluster_gcs_block_local_cache = true;
-bool cluster_trace_tx_identity = false;
 volatile sig_atomic_t InterruptPending = false;
 volatile uint32 InterruptHoldoffCount = 0;
 static ClusterPcmOwnEntry ownership;
@@ -208,7 +207,7 @@ UT_TEST(repeated_missing_reply_then_image_publishes_only_final_reservation)
 	UT_ASSERT(!caught_error && !retry_denied);
 	UT_ASSERT_EQ(installs, 1);
 	UT_ASSERT_EQ(releases, 10);
-	UT_ASSERT_EQ(last_forward.request_id, 60);
+	UT_ASSERT_EQ(last_forward.request_id, gcs_reqid_requester(cluster_node_id, MyBackendId - 1, 60));
 	UT_ASSERT_EQ(yields, 9);
 	UT_ASSERT_EQ(wait_clears, 9);
 	LWLockAcquire(BufferDescriptorGetContentLock(&fixture_buffer), LW_SHARED);
@@ -340,10 +339,88 @@ UT_TEST(pending_x_then_holder_refusal_rechecks_membership_before_rearm)
 	}
 }
 
+UT_TEST(rearm_preserves_neighbor_and_publishes_only_fresh_reply)
+{
+	BufferTag other;
+	ClusterGcsBlockOutstandingSlot *neighbor;
+	ClusterGcsBlockOutstandingSlot before;
+	uint64 neighbor_id, published = 0;
+
+	setup_owner();
+	other = fixture_buffer.tag;
+	other.blockNum++;
+	neighbor = gcs_block_reserve_slot(other, PCM_TRANS_N_TO_X, cluster_node_id,
+									  &neighbor_id, false);
+	memcpy(&before, neighbor, sizeof(before));
+	UT_ASSERT_EQ(neighbor_id, gcs_reqid_requester(cluster_node_id, MyBackendId - 1, 51));
+	UT_ASSERT(!acquire(0));
+	UT_ASSERT(!caught_error && retry_denied && installs == 0);
+	UT_ASSERT_EQ(last_forward.request_id, gcs_reqid_requester(cluster_node_id, MyBackendId - 1, 52));
+	UT_ASSERT_EQ(memcmp(neighbor, &before, sizeof(before)), 0);
+	UT_ASSERT(!fixture_backend.slots[1].in_use && fixture_backend.slots[1].request_id == 0);
+	UT_ASSERT_EQ(rearm(), CLUSTER_BUFMGR_PCM_RETRY_REARMED);
+	UT_ASSERT(!acquire(1));
+	UT_ASSERT(!caught_error && !retry_denied && installs == 1);
+	UT_ASSERT_EQ(last_forward.request_id, gcs_reqid_requester(cluster_node_id, MyBackendId - 1, 53));
+	UT_ASSERT_EQ(memcmp(neighbor, &before, sizeof(before)), 0);
+	UT_ASSERT(!fixture_backend.slots[1].in_use && fixture_backend.slots[1].request_id == 0);
+	UT_ASSERT_EQ(releases, 2);
+	UT_ASSERT_EQ(sends, 2);
+	LWLockAcquire(BufferDescriptorGetContentLock(&fixture_buffer), LW_SHARED);
+	UT_ASSERT_EQ(cluster_pcm_own_publish_read_image_exact(&fixture_buffer, &base, token,
+		&published), CLUSTER_PCM_OWN_OK);
+	LWLockRelease(BufferDescriptorGetContentLock(&fixture_buffer));
+	UT_ASSERT_EQ(published, base.generation + 1);
+	UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0);
+	gcs_block_release_slot(neighbor);
+}
+
+UT_TEST(request_id_exhaustion_after_rearm_retires_only_the_pcm_reservation)
+{
+	setup_owner();
+	fixture_backend.next_request_id = GCS_REQID_REQUESTER_SEQ_MASK;
+	UT_ASSERT(!acquire(0));
+	UT_ASSERT(!caught_error && retry_denied);
+	UT_ASSERT_EQ(last_forward.request_id,
+		gcs_reqid_requester(cluster_node_id, MyBackendId - 1, GCS_REQID_REQUESTER_SEQ_MASK));
+	UT_ASSERT_EQ(rearm(), CLUSTER_BUFMGR_PCM_RETRY_REARMED);
+	UT_ASSERT(!acquire(1));
+	UT_ASSERT(caught_error && !retry_denied);
+	UT_ASSERT_EQ(error_code, ERRCODE_PROGRAM_LIMIT_EXCEEDED);
+	UT_ASSERT_EQ(fixture_backend.next_request_id, GCS_REQID_REQUESTER_SEQ_MASK + 1);
+	UT_ASSERT_EQ(sends, 1);
+	UT_ASSERT_EQ(releases, 1);
+	UT_ASSERT_EQ(installs, 0);
+	UT_ASSERT_EQ(fixture_backend.slots[0].request_id, 0);
+	UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0);
+	UT_ASSERT_EQ(cluster_pcm_own_reservation_token_get(0), 9);
+	UT_ASSERT_EQ(pg_atomic_read_u64(&ownership.generation), base.generation);
+}
+
+UT_TEST(request_id_exhaustion_during_retransmit_retires_both_reservations)
+{
+	setup_owner();
+	fixture_backend.next_request_id = GCS_REQID_REQUESTER_SEQ_MASK;
+	cluster_gcs_block_retransmit_max_retries = 1;
+	fixture_wait_hook = NULL;
+	UT_ASSERT(!acquire(11)); /* Holder declined the last legal requester ID. */
+	UT_ASSERT(caught_error && !retry_denied);
+	UT_ASSERT_EQ(error_code, ERRCODE_PROGRAM_LIMIT_EXCEEDED);
+	UT_ASSERT_EQ(sends, 1);
+	UT_ASSERT_EQ(releases, 1);
+	UT_ASSERT_EQ(installs, 0);
+	UT_ASSERT_EQ(fixture_backend.next_request_id, GCS_REQID_REQUESTER_SEQ_MASK + 1);
+	UT_ASSERT_EQ(fixture_backend.slots[0].request_id, 0);
+	UT_ASSERT(!fixture_backend.slots[0].in_use);
+	UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0);
+	UT_ASSERT_EQ(cluster_pcm_own_reservation_token_get(0), 8);
+	UT_ASSERT_EQ(pg_atomic_read_u64(&ownership.generation), base.generation);
+}
+
 int
 main(void)
 {
-	UT_PLAN(7);
+	UT_PLAN(10);
 	UT_RUN(repeated_missing_reply_then_image_publishes_only_final_reservation);
 	UT_RUN(cancel_after_miss_retires_exact_reservation_before_interrupt);
 	UT_RUN(closed_gate_after_miss_does_not_rearm_or_install);
@@ -351,6 +428,9 @@ main(void)
 	UT_RUN(dead_holder_error_cleans_original_shared_reservation);
 	UT_RUN(checksum_failure_after_retry_cleans_only_rearmed_reservation);
 	UT_RUN(pending_x_then_holder_refusal_rechecks_membership_before_rearm);
+	UT_RUN(rearm_preserves_neighbor_and_publishes_only_fresh_reply);
+	UT_RUN(request_id_exhaustion_after_rearm_retires_only_the_pcm_reservation);
+	UT_RUN(request_id_exhaustion_during_retransmit_retires_both_reservations);
 	UT_DONE();
 	return ut_failed_count > 0 ? 1 : 0;
 }
