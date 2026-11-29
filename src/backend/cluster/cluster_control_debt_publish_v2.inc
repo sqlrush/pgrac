@@ -13,6 +13,149 @@
  *     Spec: 2026-11-01-pre2-e1-format-closure-v1.2-path-c.md
  *-------------------------------------------------------------------------
  */
+#include "cluster/cluster_relmap_terminal_internal.h"
+#include "cluster/cluster_relmap_retention_runtime.h"
+
+/* The physical terminal and the normal retirement directory are independent
+ * witnesses. Only the latter supplies owner_generation and the TT receipt. */
+static inline ClusterRelmapRetentionKey
+debt_replay_key(const ClusterColdRelmapDebtInputV2 *r)
+{
+	return (ClusterRelmapRetentionKey) {
+		.identity = r->identity, .generation = r->pending_generation,
+		.origin = r->pending_owner.node, .top_full_xid = r->pending_owner.top_full_xid,
+		.membership_epoch = r->pending_owner.membership_epoch,
+		.admitted_incarnation = r->pending_owner.admitted_incarnation,
+		.boot_incarnation = r->pending_owner.boot_incarnation
+	};
+}
+
+/* Materialize the persistent row from independently owned observations.
+ * Before ROOT replacement the caller compares every encoded byte against
+ * its proposed transition; neither a wire field nor file size supplies data. */
+static inline bool
+control_debt_relmap_project_row(const ClusterColdRelmapDebtInputV2 *r,
+	const ClusterRecoveryCheckpointCoverageV2 *coverage, uint64 ordinal,
+	ControlDebtWireEntryV1 *out)
+{
+	ControlDebtWireEntryV1 row = {0};
+	ClusterRelmapDebtOwnerV2 owner;
+	ControlDebtRangeV1 range;
+	uint8 file[128], source[136];
+
+	row.pin.key = debt_replay_key(r);
+	debt_source(&r->source, source);
+	if (!coverage || r->pending_owner.wal_end != r->frame.end_rec_ptr
+		|| !cluster_recovery_file_identity_encode_v2(&r->file, file, sizeof(file))
+		|| !debt_registered_range(coverage, file, source, &range)
+		|| !cluster_relmap_retention_runtime_debt_owner_v2(&row.pin.key, r->frame.end_rec_ptr, &owner))
+		return false;
+	row.pin.occupied = true;
+	row.pin.wal_end = r->frame.end_rec_ptr;
+	row.pin.may_be_staged = r->before == RELMAP_CUT_STAGE_STAGE;
+	row.pin.has_tt_binding = owner.has_binding;
+	row.pin.binding = owner.binding;
+	row.entry.ordinal = ordinal;
+	row.entry.file = r->file;
+	row.entry.source = r->source;
+	row.entry.top_full_xid = FullTransactionIdFromU64(row.pin.key.top_full_xid);
+	row.entry.namespace_id = r->identity.dbid;
+	row.entry.object_generation = r->pending_generation;
+	row.entry.first_page = range.first_page;
+	row.entry.page_count = range.page_count;
+	row.entry.retain_start = range.redo;
+	row.entry.retain_end = range.replay_end;
+	row.entry.owner = CLUSTER_RECOVERY_DEBT_OWNER_RELMAP_V2;
+	row.entry.owner_generation = owner.generation;
+	*out = row;
+	return true;
+}
+
+static inline bool
+control_debt_relmap_row_current(const uint8 p[512], const ClusterColdRelmapDebtInputV2 *r,
+	const ClusterRecoveryCheckpointCoverageV2 *coverage)
+{
+	const uint8 *v = p + 352;
+	ClusterRelmapRetentionPin pin = {0};
+	ClusterRelmapDebtOwnerV2 owner;
+	uint8 encoded[512];
+
+	if (r) {
+		ControlDebtWireEntryV1 row;
+		return control_debt_relmap_project_row(r, coverage, debt_get(p, 0, 8), &row)
+			&& debt_entry_encode(&row, encoded) && !memcmp(p, encoded, sizeof(encoded));
+	}
+	/* After primary publication the original before-ROOT cannot be
+	 * reselected. Re-probe the exact key from its immutable verified row. */
+	pin.key.identity.system_identifier = debt_get(v, 0, 8);
+	pin.key.identity.database_incarnation = debt_get(v, 8, 8);
+	pin.key.identity.dbid = debt_get(v, 16, 4);
+	pin.key.identity.shared = v[20] != 0;
+	pin.key.generation = debt_get(v, 24, 8);
+	pin.key.origin = debt_get(v, 32, 2);
+	pin.key.top_full_xid = debt_get(v, 40, 8);
+	pin.key.membership_epoch = debt_get(v, 48, 8);
+	pin.key.admitted_incarnation = debt_get(v, 56, 8);
+	pin.key.boot_incarnation = debt_get(v, 64, 8);
+	pin.wal_end = debt_get(v, 72, 8);
+	pin.may_be_staged = (debt_get(v, 80, 4) & 4) != 0;
+	if (!cluster_relmap_retention_runtime_debt_owner_v2(&pin.key, pin.wal_end, &owner)
+		|| owner.generation != debt_get(p, 336, 8))
+		return false;
+	pin.occupied = true;
+	pin.has_tt_binding = owner.has_binding;
+	pin.binding = owner.binding;
+	debt_pin_encode(&pin, encoded);
+	return !memcmp(v, encoded, 128);
+}
+
+/* The immutable transition has already passed the complete basis and codec
+ * validation. Wire pages restart at batch boundaries, Start pages do not. */
+static inline bool
+control_debt_relmap_rows_current(const ClusterControlDebtTransitionViewV2 *v, bool replay)
+{
+	const ClusterRecoveryCheckpointCoverageV2 *coverage = replay ? control_debt_selected_coverage_v2(v->selection) : NULL;
+	uint64 count = debt_get(v->registry, 152, 8);
+	ClusterColdRelmapDebtPageV2 *page = NULL;
+	uint32 seen = 0;
+	volatile bool ok = false;
+
+	if (!count || count >= UINT32_MAX || !v->page_bytes || v->page_bytes % 33024)
+		return false;
+	if (replay && !(page = malloc(sizeof(*page))))
+		return false;
+	PG_TRY();
+	{
+		for (Size at = 0; at < v->page_bytes; at += 33024) {
+			const uint8 *wire = v->pages + at;
+			uint32 used = debt_get(wire, 72, 4);
+			if (!used || used > 64 || used > count - seen)
+				goto done;
+			for (uint32 i = 0; i < used; ++i, ++seen) {
+				const ClusterColdRelmapDebtInputV2 *r = NULL;
+				if (page) {
+					if (seen % CLUSTER_COLD_RELMAP_MAX_INPUTS == 0
+						&& (!cluster_cold_relmap_pending_debt_page_v2(v->start, seen, page)
+							|| page->offset != seen || page->total_count != count
+							|| page->count != Min(count - seen, CLUSTER_COLD_RELMAP_MAX_INPUTS)))
+						goto done;
+					r = &page->entries[seen - page->offset];
+				}
+				if (!control_debt_relmap_row_current(wire + 256 + (Size)i * 512, r, coverage))
+					goto done;
+			}
+		}
+		ok = seen == count;
+	done:;
+	}
+	PG_FINALLY();
+	{
+		free(page);
+	}
+	PG_END_TRY();
+	return ok;
+}
+
 typedef struct ControlDebtPublishWorkV2 {
 	ControlRootCaptureWorkV4 capture;
 	ControlRootImage metadata;
@@ -54,7 +197,9 @@ control_debt_publish_current_v2(ClusterControlDebtTransitionV2 *t,
 	ClusterControlDebtTransitionViewV2 view;
 	struct stat held, named;
 	return cluster_control_root_debt_transition_get_v2(t, &view)
-		&& (!t->publication_current || t->publication_current(view.start, t, check_holders))
+		&& (!t->publication_current || (t->publication_current(view.start, t, check_holders)
+			&& (!check_holders || (control_debt_relmap_rows_current(&view, true)
+				&& t->publication_current(view.start, t, false)))))
 		&& !fstat(global, &held) && !lstat(w->directory, &named)
 		&& S_ISDIR(named.st_mode) && debt_store_directory_safe(global)
 		&& held.st_dev == w->original_directory.st_dev
@@ -99,6 +244,7 @@ control_debt_transition_publish_files_v2(ClusterControlDebtTransitionV2 *t,
 	t->publish_attempted = true;
 	if (v.batch_count > SIZE_MAX / sizeof(*w->basis)
 		|| !debt_add(&reserve, 1, sizeof(*w), budget)
+		|| (t->publication_current && !debt_add(&reserve, 1, sizeof(ClusterColdRelmapDebtPageV2), budget))
 		|| !debt_add(&reserve, v.batch_count, sizeof(*w->basis), budget)
 		|| !debt_add(&reserve, 1, sizeof(*t), budget)
 		|| !debt_add(&reserve, v.batch_count, sizeof(*t->batches), budget)
@@ -178,7 +324,8 @@ control_debt_transition_publish_files_v2(ClusterControlDebtTransitionV2 *t,
 						ok = debt_store_basis_matches(w->immutable, w->basis + i, w->scratch);
 					ok = ok && debt_store_directory_current(global, w->immutable)
 						&& control_debt_publish_capture_v2(t, global, w)
-						&& !memcmp(w->pair, v.after_root, sizeof(w->pair));
+						&& !memcmp(w->pair, v.after_root, sizeof(w->pair))
+						&& (!t->publication_current || control_debt_relmap_rows_current(&v, false));
 				}
 			}
 		}
@@ -289,7 +436,8 @@ cluster_control_root_debt_transition_readback_v2(const ClusterControlDebtTransit
 				&& debt_store_directory_safe(global)
 				&& cluster_control_root_debt_transition_get_v2(t, &confirmed)
 				&& !memcmp(&v, &confirmed, sizeof(v))
-				&& control_debt_selection_directory_v2(confirmed.selection, global);
+				&& control_debt_selection_directory_v2(confirmed.selection, global)
+				&& control_debt_relmap_rows_current(&confirmed, false);
 		}
 	}
 	PG_FINALLY();

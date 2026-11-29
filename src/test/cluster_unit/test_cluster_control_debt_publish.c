@@ -112,7 +112,67 @@ static int publisher_rename(const char *a, const char *b, int severity)
 int cluster_node_id;
 #endif
 #include "test_cluster_control_debt_writer.inc"
+/* Original Start and normal retention are independent controlled leaves here.
+ * The publisher still traverses its own immutable rows and real ROOT files. */
+#include "cluster/cluster_relmap_terminal_internal.h"
+#include "cluster/cluster_relmap_retention_runtime.h"
+static const ClusterRecoveryCheckpointCoverageV2 *
+control_debt_selected_coverage_v2(const ClusterControlRelmapSelectionV2 *selection)
+{
+	return selection ? &debt_registry.available.coverage : NULL;
+}
+static uint64 owner_fault_generation;
+static bool terminal_drift;
+static int drift_after_rename = -1;
+static bool
+publisher_normal_owner(const ClusterRelmapRetentionKey *key, XLogRecPtr wal_end, ClusterRelmapDebtOwnerV2 *out)
+{
+	const ControlDebtWireEntryV1 *e;
+
+	if (key->generation < 100 || key->generation - 100 >= RESTART_MAX_ENTRIES)
+		return false;
+	e = &restart_entries[key->generation - 100];
+	if (wal_end != e->pin.wal_end || key->top_full_xid != e->pin.key.top_full_xid || key->origin != e->pin.key.origin)
+		return false;
+	out->generation = e->entry.owner_generation + (key->generation == owner_fault_generation
+		&& (drift_after_rename < 0 || publisher_renames >= (unsigned)drift_after_rename));
+	out->has_binding = e->pin.has_tt_binding;
+	out->binding = e->pin.binding;
+	return true;
+}
+static bool
+publisher_terminal_page(const struct ClusterRecoveryStartV1 *start, uint32 offset,
+	ClusterColdRelmapDebtPageV2 *out)
+{
+	uint32 total = 0;
+	for (unsigned b = 0; b < restart_nb; ++b) total += debt_batches[b].entry_count;
+	if (!start || offset >= total) return false;
+	out->total_count = total; out->offset = offset;
+	out->count = Min(total - offset, CLUSTER_COLD_RELMAP_MAX_INPUTS);
+	for (uint32 i = 0; i < out->count; ++i) {
+		const ControlDebtWireEntryV1 *e = &restart_entries[offset + i];
+		ClusterColdRelmapDebtInputV2 *r = &out->entries[i];
+		r->identity = e->pin.key.identity;
+		r->file = e->entry.file; r->source = e->entry.source;
+		r->pending_generation = e->pin.key.generation;
+		r->pending_owner = (ClusterRelmapV2Owner) {
+			.node=e->pin.key.origin, .top_full_xid=e->pin.key.top_full_xid,
+			.membership_epoch=e->pin.key.membership_epoch, .admitted_incarnation=e->pin.key.admitted_incarnation,
+			.boot_incarnation=e->pin.key.boot_incarnation, .wal_end=e->pin.wal_end};
+		r->frame.end_rec_ptr = e->pin.wal_end;
+		r->cut.native_redo = e->entry.retain_start; r->cut.tail_end = e->entry.retain_end;
+		r->before = e->pin.may_be_staged ? RELMAP_CUT_STAGE_STAGE : RELMAP_CUT_OLD_OLD;
+		if (terminal_drift && offset+i == total-1) ++r->source.timeline;
+	}
+	return true;
+}
+#define cluster_relmap_retention_runtime_debt_owner_v2 publisher_normal_owner
+#define cluster_cold_relmap_pending_debt_page_v2 publisher_terminal_page
 static bool control_debt_selection_directory_v2(const ClusterControlRelmapSelectionV2 *, int);
+#ifndef cluster_control_root_debt_transition_readback_v2
+#define cluster_control_root_debt_transition_readback_v2 publisher_component_readback_v2
+bool publisher_component_readback_v2(const ClusterControlDebtTransitionV2 *, int, Size);
+#endif
 #include "../../backend/cluster/cluster_control_debt_publish_v2.inc"
 
 /* The fixture supplies the selection's original pathname and held descriptor.
@@ -122,6 +182,8 @@ control_debt_selection_directory_v2(const ClusterControlRelmapSelectionV2 *selec
 {
 	return selection && control_debt_named_directory_v2(store_path, store_global, directory);
 }
+#undef cluster_relmap_retention_runtime_debt_owner_v2
+#undef cluster_cold_relmap_pending_debt_page_v2
 #undef history_ranges_overlap
 #undef pg_fsync
 #undef durable_rename
@@ -162,6 +224,51 @@ static bool publisher_pair_matches(const uint8 *pair)
 	bool ok = actual && meta && cluster_control_root_registry_capture_v4(store_global,
 		restart_storage, restart_system, actual, meta) && !memcmp(actual, pair, 133120);
 	free(meta); free(actual); return ok;
+}
+UT_TEST(publisher_rechecks_last_relmap_owner_and_original_source)
+{
+	ClusterControlDebtTransitionV2 *t = publisher_begin(130, 2);
+	UT_ASSERT(t != NULL);
+	if (t) {
+		UT_ASSERT(control_debt_relmap_rows_current(&t->view, true));
+		owner_fault_generation = 229;
+		UT_ASSERT(!control_debt_relmap_rows_current(&t->view, true));
+		UT_ASSERT(!control_debt_relmap_rows_current(&t->view, false));
+		owner_fault_generation = 0;
+		terminal_drift = true;
+		UT_ASSERT(!control_debt_relmap_rows_current(&t->view, true));
+		terminal_drift = false;
+	}
+	publisher_end(&t);
+}
+static bool
+publisher_test_current(const struct ClusterRecoveryStartV1 *start,
+	const ClusterControlDebtTransitionV2 *t, bool check_holders)
+{
+	return start == t->view.start && cf_held;
+}
+
+UT_TEST(publisher_refuses_normal_owner_drift_at_each_durable_boundary)
+{
+	for (int cut = 0; cut <= 2; ++cut) {
+		ClusterControlDebtTransitionV2 *t = publisher_begin(65, 1);
+		UT_ASSERT(t != NULL);
+		if (t) {
+			t->publication_current = publisher_test_current;
+			owner_fault_generation = 164;
+			drift_after_rename = cut;
+			UT_ASSERT(!publisher_run(t));
+			UT_ASSERT_EQ(publisher_renames, (unsigned)cut);
+			UT_ASSERT(!publisher_run(t));
+			if (cut == 2) {
+				UT_ASSERT(publisher_pair_matches(restart_after));
+				UT_ASSERT(!cluster_control_root_debt_transition_readback_v2(t, store_global, RESTART_BUDGET));
+			}
+			owner_fault_generation = 0;
+			drift_after_rename = -1;
+		}
+		publisher_end(&t);
+	}
 }
 UT_TEST(publisher_replaces_only_primary_and_reloads_every_batch_page)
 {
@@ -405,7 +512,9 @@ UT_TEST(publisher_killed_after_primary_missing_material_has_no_backup_fallback)
 #endif
 int CONTROL_DEBT_PUBLISH_TEST_MAIN(void)
 {
-	UT_PLAN(11);
+	UT_PLAN(13);
+	UT_RUN(publisher_refuses_normal_owner_drift_at_each_durable_boundary);
+	UT_RUN(publisher_rechecks_last_relmap_owner_and_original_source);
 	UT_RUN(publisher_replaces_only_primary_and_reloads_every_batch_page);
 	UT_RUN(publisher_complete_before_mismatch_writes_nothing_and_cannot_retry);
 	UT_RUN(publisher_lock_or_owner_refusal_precedes_all_mutation);

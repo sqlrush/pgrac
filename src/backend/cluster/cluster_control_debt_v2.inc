@@ -142,6 +142,65 @@ static inline int debt_batch_compare(const void *a, const void *b)
 	if (x->basis != y->basis) return x->basis < y->basis ? -1 : 1;
 	return x->prepare == y->prepare ? 0 : x->prepare < y->prepare ? -1 : 1;
 }
+/* RDB1 has one source interval and one page range per row. Both original
+ * copies must register that same range for the full selected source cut. */
+typedef struct ControlDebtRangeV1 {
+	uint64 first_page, page_count;
+	XLogRecPtr redo, replay_end;
+} ControlDebtRangeV1;
+
+static inline bool
+debt_registered_range(const ClusterRecoveryCheckpointCoverageV2 *coverage,
+	const uint8 file[128], const uint8 source[136], ControlDebtRangeV1 *out)
+{
+	ControlDebtRangeV1 range = {0};
+	uint64 selected = coverage->source_count;
+	unsigned copies = 0;
+
+	for (uint64 i = 0; i < coverage->source_count; ++i) {
+		const ClusterRecoveryCheckpointSourceV2 *s = &coverage->sources[i];
+		uint8 encoded[136];
+
+		debt_source(&s->source, encoded);
+		if (memcmp(encoded, source, sizeof(encoded)) != 0)
+			continue;
+		if (selected != coverage->source_count)
+			return false;
+		selected = i;
+		range.redo = s->redo_start;
+		range.replay_end = s->replay_end;
+	}
+	if (selected == coverage->source_count)
+		return false;
+	for (uint64 i = 0; i < coverage->file_count; ++i) {
+		const ClusterRecoveryCheckpointFileV2 *f = &coverage->files[i];
+		bool found = false;
+
+		if (!cluster_recovery_file_identity_matches_v2(file, 128, &f->identity))
+			continue;
+		if (f->copy_count != 2 || f->copy_index >= 2 || (copies & (1U << f->copy_index))
+			|| (copies && (range.first_page != f->first_page || range.page_count != f->page_count)))
+			return false;
+		for (uint64 j = 0; j < f->source_count; ++j) {
+			const ClusterRecoveryCheckpointFileSourceV2 *s = &f->sources[j];
+
+			if (s->source_index != selected)
+				continue;
+			if (found || s->redo_start != range.redo || s->replay_end != range.replay_end)
+				return false;
+			found = true;
+		}
+		if (!found)
+			return false;
+		range.first_page = f->first_page;
+		range.page_count = f->page_count;
+		copies |= 1U << f->copy_index;
+	}
+	if (copies != 3)
+		return false;
+	*out = range;
+	return true;
+}
 /* Complete old file/source membership, not a new floor/era/lifetime proof. */
 static inline bool
 debt_entry_valid(const uint8 p[512], uint64 ordinal, const ClusterRecoveryRegistryV3 *basis)
@@ -149,10 +208,10 @@ debt_entry_valid(const uint8 p[512], uint64 ordinal, const ClusterRecoveryRegist
 	const ClusterRecoveryRegistryV2 *r = &basis->available;
 	const uint8 *v = p + 352, *tt = v + 88;
 	ClusterRecoveryFileIdentityV2 file;
-	uint64 source_count = 0, first = debt_get(p, 296, 8), count = debt_get(p, 304, 8);
+	uint64 first = debt_get(p, 296, 8), count = debt_get(p, 304, 8);
 	uint64 start = debt_get(p, 312, 8), end = debt_get(p, 320, 8);
 	uint32 flags = debt_get(v, 80, 4);
-	bool file_found = false;
+	ControlDebtRangeV1 range;
 	if (debt_get(p, 0, 8) != ordinal || debt_get(p, 328, 4) != 4
 		|| !debt_counter(debt_get(p, 336, 8)) || !debt_zero(p + 332, 4)
 		|| debt_get(p, 344, 4) != CLUSTER_RECOVERY_DEBT_RELMAP_FORMAT_ID_V1
@@ -196,44 +255,16 @@ debt_entry_valid(const uint8 p[512], uint64 ordinal, const ClusterRecoveryRegist
 			|| !debt_zero(tt + 18, 6) || !debt_get(tt, 24, 8))
 			return false;
 	} else if (!debt_zero(tt, 32)) return false;
-	for (uint64 i = 0; i < r->coverage.source_count; i++) {
-		uint8 source[136];
-		const ClusterRecoveryCheckpointSourceV2 *s = &r->coverage.sources[i];
-		debt_source(&s->source, source);
-		if (!memcmp(p + 136, source, 136)) {
-			if (start < s->redo_start || end > s->replay_end) return false;
-			source_count++;
-		}
-	}
-	for (uint64 i = 0; i < r->coverage.file_count; i++) {
-		const ClusterRecoveryCheckpointFileV2 *f = &r->coverage.files[i];
-		if (cluster_recovery_file_identity_matches_v2(p + 8, 128, &f->identity)
-			&& first >= f->first_page && first - f->first_page <= f->page_count
-			&& count <= f->page_count - (first - f->first_page)) file_found = true;
-	}
-	for (uint64 i = 0; i < basis->reservation_count; i++)
-		if (cluster_recovery_file_identity_matches_v2(p + 8, 128, &basis->reservations[i].expected))
-			file_found = true;
-	return file_found && source_count == 1;
+	return debt_registered_range(&r->coverage, p + 8, p + 136, &range)
+		&& first == range.first_page && count == range.page_count
+		&& start == range.redo && end == range.replay_end;
 }
-static inline bool debt_entry_encode(const ControlDebtWireEntryV1 *in, uint8 p[512])
+static inline void
+debt_pin_encode(const ClusterRelmapRetentionPin *pin, uint8 v[128])
 {
-	const ClusterRecoveryDebtEntryV2 *e = &in->entry;
-	const ClusterRelmapRetentionPin *pin = &in->pin;
 	const ClusterRelmapRetentionKey *k = &pin->key;
 	const ClusterCanonicalTxnBinding *t = &pin->binding;
-	uint8 *v = p + 352;
-	memset(p, 0, 512);
-	debt_put(p, 0, e->ordinal, 8);
-	if (!cluster_recovery_file_identity_encode_v2(&e->file, p + 8, 128)) return false;
-	debt_source(&e->source, p + 136);
-	debt_put(p, 272, U64FromFullTransactionId(e->top_full_xid), 8);
-	debt_put(p, 280, e->namespace_id, 8); debt_put(p, 288, e->object_generation, 8);
-	debt_put(p, 296, e->first_page, 8); debt_put(p, 304, e->page_count, 8);
-	debt_put(p, 312, e->retain_start, 8); debt_put(p, 320, e->retain_end, 8);
-	debt_put(p, 328, e->owner, 4); debt_put(p, 336, e->owner_generation, 8);
-	debt_put(p, 344, CLUSTER_RECOVERY_DEBT_RELMAP_FORMAT_ID_V1, 4);
-	debt_put(p, 348, 1, 2); debt_put(p, 350, 128, 2);
+	memset(v, 0, 128);
 	debt_put(v, 0, k->identity.system_identifier, 8);
 	debt_put(v, 8, k->identity.database_incarnation, 8);
 	debt_put(v, 16, k->identity.dbid, 4); v[20] = k->identity.shared ? 1 : 0;
@@ -249,6 +280,23 @@ static inline bool debt_entry_encode(const ControlDebtWireEntryV1 *in, uint8 p[5
 	debt_put(v, 96, t->xid, 4); debt_put(v, 100, t->slot_offset, 2);
 	debt_put(v, 102, t->slot_wrap, 2); v[104] = t->origin_instance; v[105] = t->publish_state;
 	debt_put(v, 106, t->reserved16, 2); debt_put(v, 112, t->active_lsn, 8);
+}
+
+static inline bool debt_entry_encode(const ControlDebtWireEntryV1 *in, uint8 p[512])
+{
+	const ClusterRecoveryDebtEntryV2 *e = &in->entry;
+	memset(p, 0, 512);
+	debt_put(p, 0, e->ordinal, 8);
+	if (!cluster_recovery_file_identity_encode_v2(&e->file, p + 8, 128)) return false;
+	debt_source(&e->source, p + 136);
+	debt_put(p, 272, U64FromFullTransactionId(e->top_full_xid), 8);
+	debt_put(p, 280, e->namespace_id, 8); debt_put(p, 288, e->object_generation, 8);
+	debt_put(p, 296, e->first_page, 8); debt_put(p, 304, e->page_count, 8);
+	debt_put(p, 312, e->retain_start, 8); debt_put(p, 320, e->retain_end, 8);
+	debt_put(p, 328, e->owner, 4); debt_put(p, 336, e->owner_generation, 8);
+	debt_put(p, 344, CLUSTER_RECOVERY_DEBT_RELMAP_FORMAT_ID_V1, 4);
+	debt_put(p, 348, 1, 2); debt_put(p, 350, 128, 2);
+	debt_pin_encode(&in->pin, p + 352);
 	debt_put(p, 508, debt_crc(p, 508), 4);
 	return true;
 }

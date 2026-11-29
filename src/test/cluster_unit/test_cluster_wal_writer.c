@@ -1525,7 +1525,7 @@ UT_TEST(test_requested_flush_rejects_foreign_or_unsafe_context_without_io)
 int
 main(void)
 {
-	UT_PLAN(122);
+	UT_PLAN(123);
 	UT_RUN(test_relmap_pending_insert_uses_actual_record_end_and_native_payload);
 	UT_RUN(test_relmap_pending_insert_refuses_before_wal_without_original_preparation);
 	UT_RUN(test_relmap_pending_insert_late_refusal_retains_original_obligations);
@@ -1604,6 +1604,7 @@ main(void)
 	UT_RUN(test_relmap_runtime_active_rechecks_original_full_and_native_writer_after_receipt);
 	UT_RUN(test_relmap_runtime_active_same_raw_in_another_era_never_attaches_old_pins);
 	UT_RUN(test_relmap_runtime_active_refuses_a_foreign_directory_identity);
+	UT_RUN(test_debt_borrows_original_generation_and_terminal_tt_observation);
 	UT_RUN(test_relmap_runtime_stage_routes_original_owner_namespace_and_lock);
 	UT_RUN(test_relmap_runtime_stage_keeps_original_mapping_lock_order);
 	UT_RUN(test_relmap_runtime_stage_refuses_unattached_unknown_and_building);

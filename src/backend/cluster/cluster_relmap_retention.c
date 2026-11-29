@@ -103,6 +103,7 @@ enroll_binding(ClusterRelmapRetentionDirectory *directory, uint64 full,
 		if (pin->occupied && pin->key.top_full_xid == full) {
 			pin->binding = *binding;
 			pin->has_tt_binding = true;
+			pin->terminal_no_tt = false;
 		}
 	}
 }
@@ -190,6 +191,7 @@ add_pin(ClusterRelmapRetentionDirectory *directory, const ClusterRelmapRetention
 	free_pin->wal_end = wal_end;
 	memset(&free_pin->binding, 0, sizeof(free_pin->binding));
 	free_pin->has_tt_binding = false;
+	free_pin->terminal_no_tt = false;
 	free_pin->may_be_staged = restoring;
 	free_pin->occupied = true;
 	return CLUSTER_RELMAP_RETENTION_OK;
@@ -390,6 +392,32 @@ snapshot_overlaps(const void *a, Size a_size, const void *b, Size b_size)
 	if (a == NULL || b == NULL)
 		return false;
 	return x <= y ? y - x < a_size : x - y < b_size;
+}
+
+/* Called with the normal directory lock. A restored or never-probed pin is
+ * unresolved even when its binding bytes happen to be zero. */
+bool
+cluster_relmap_retention_debt_owner_v2(const ClusterRelmapRetentionDirectory *directory,
+	const ClusterRelmapRetentionKey *key, XLogRecPtr wal_end, ClusterRelmapDebtOwnerV2 *out)
+{
+	const ClusterRelmapRetentionPin *pin;
+	ClusterRelmapDebtOwnerV2 owner = {0};
+
+	if (!directory || !out || !directory->generation || directory->generation == UINT64_MAX
+		|| directory->state != CLUSTER_RELMAP_RETENTION_COMPLETE
+		|| snapshot_overlaps(out, sizeof(*out), directory, sizeof(*directory))
+		|| snapshot_overlaps(out, sizeof(*out), key, sizeof(*key))
+		|| prepare_pin(directory, key, &pin) != CLUSTER_RELMAP_RETENTION_OK
+		|| !wal_end || (pin->may_be_staged ? pin->wal_end != wal_end : pin->wal_end != 0)
+		|| pin->has_tt_binding == pin->terminal_no_tt
+		|| (pin->terminal_no_tt && !same_binding(&pin->binding, &owner.binding)))
+		return false;
+	owner.generation = directory->generation;
+	owner.has_binding = pin->has_tt_binding;
+	if (owner.has_binding)
+		owner.binding = pin->binding;
+	*out = owner;
+	return true;
 }
 
 ClusterRelmapRetentionResult
