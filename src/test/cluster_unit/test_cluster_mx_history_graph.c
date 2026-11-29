@@ -466,6 +466,40 @@ UT_TEST(graph_control_and_v1_are_distinct)
 	}
 	graph_clean(g);
 }
+UT_TEST(graph_follows_later_start_from_reserved_control_and_rejects_cycle)
+{
+	for (int cycle = 0; cycle <= 1; cycle++) {
+		ClusterMxHistoryGraph *g;
+		ClusterMxHistoryNodeView v;
+
+		graph_reset(3);
+		sources[0] = source_at(9);
+		sources[1] = source_at(6);
+		sources[1].kind = CMXH_ROLLBACK_CONTROL;
+		sources[1].sequence = 1;
+		sources[2] = source_at(7);
+		sources[0].previous = sources[1].address;
+		sources[1].previous = sources[2].address;
+		if (cycle)
+			sources[2].previous = sources[1].address;
+		input.roots[0] = source_head(&sources[0]);
+		g = graph_begin();
+		UT_ASSERT_NOT_NULL(g);
+		if (g != NULL) {
+			UT_ASSERT_EQ(graph_run(g), cycle ? CMXH_UNKNOWN : CMXH_COMPLETE);
+			UT_ASSERT_EQ(graph_fetches, 3);
+			if (cycle)
+				check_hidden(g);
+			else {
+				UT_ASSERT(cluster_mx_history_graph_view(g, 1, &v));
+				UT_ASSERT_EQ(v.global_prev, 2);
+				UT_ASSERT(v.record && v.record->record_class == CMXH_ROLLBACK_CONTROL);
+			}
+		}
+		graph_clean(g);
+	}
+}
+
 UT_TEST(graph_global_cycle_rejected)
 {
 	ClusterMxHistoryGraph *g;
@@ -684,11 +718,12 @@ UT_TEST(graph_routes_actual_backend_and_capacity)
 int
 HISTORY_GRAPH_TEST_MAIN(void)
 {
-	UT_PLAN(14);
+	UT_PLAN(15);
 	UT_RUN(graph_single_root_real_landing);
 	UT_RUN(graph_global_nonpage_and_shared_prior);
 	UT_RUN(graph_multiple_roots_share_done_node);
 	UT_RUN(graph_control_and_v1_are_distinct);
+	UT_RUN(graph_follows_later_start_from_reserved_control_and_rejects_cycle);
 	UT_RUN(graph_global_cycle_rejected);
 	UT_RUN(graph_prior_cycle_rejected);
 	UT_RUN(graph_conflicting_owner_shared_address_rejected);

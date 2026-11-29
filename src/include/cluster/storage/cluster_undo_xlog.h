@@ -383,9 +383,7 @@ cluster_undo_head_operation_matches_control(const xl_undo_tt_slot_set_head_opera
 		   && control->tt_slot_segment_id == record->head.segment_id
 		   && control->tt_slot_id == (uint32)record->head.slot_offset + 1
 		   && control->tt_wrap_plus1 == (uint32)record->head.wrap + 1
-		   && !cluster_undo_record_uba_equal(record->head.first_undo_block, body.start_uba)
-		   && !cluster_undo_record_uba_equal(record->head.first_undo_block, body.stop_uba)
-		   && !cluster_undo_record_uba_equal(record->head.first_undo_block, body.next_uba);
+		   && !cluster_undo_rollback_references_self(&body, record->head.first_undo_block);
 }
 
 /* Spec 8.4D §12.10: field-coded canonical terminal-reference release

@@ -548,8 +548,7 @@ history_record_decode(const ClusterMxHistoryRequest *request, const UndoRecordHe
 		|| (uint32)header->tt_wrap_plus1 - 1 > TT_WRAP_MAX
 		|| (request->locator.tt_wrap != TT_WRAP_INVALID
 			&& request->locator.tt_wrap != header->tt_wrap_plus1 - 1)
-		|| !SCN_VALID(header->write_scn)
-		|| !savepoint_reader_prev_address_valid(request->locator.uba, header))
+		|| !SCN_VALID(header->write_scn))
 		return false;
 	identity->canonical = (ClusterTTSlotPhysicalLocator){ .segment_id = header->tt_slot_segment_id,
 														  .xid = request->locator.xid,
@@ -569,7 +568,8 @@ history_record_decode(const ClusterMxHistoryRequest *request, const UndoRecordHe
 	if (header->record_type == UNDO_RECORD_SAVEPOINT_ROLLBACK) {
 		if (!cluster_undo_record_decode_rollback_payload(header, body, header->payload_length,
 														 &record.control, &record.payload.operation)
-			|| record.control.phase == UNDO_SAVEPOINT_ROLLBACK_RESERVED)
+			|| record.control.phase == UNDO_SAVEPOINT_ROLLBACK_RESERVED
+			|| cluster_undo_rollback_references_self(&record.control, request->locator.uba))
 			return false;
 		record.record_class = CMXH_ROLLBACK_CONTROL;
 		record.payload.body_length = sizeof(record.control);
@@ -578,7 +578,8 @@ history_record_decode(const ClusterMxHistoryRequest *request, const UndoRecordHe
 											.forknum = header->target_fork,
 											.blockno = header->target_block,
 											.offnum = header->target_offset };
-		if (!savepoint_mx_target_valid(&target) || !(header->flags & UNDO_REC_FLAG_HAS_ITL_HISTORY))
+		if (!savepoint_reader_prev_address_valid(request->locator.uba, header)
+			|| !savepoint_mx_target_valid(&target) || !(header->flags & UNDO_REC_FLAG_HAS_ITL_HISTORY))
 			return false;
 		if (header->flags & UNDO_REC_FLAG_HAS_OPERATION) {
 			if (!cluster_undo_record_decode_operation_payload(
