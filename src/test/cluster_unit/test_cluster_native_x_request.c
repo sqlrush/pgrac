@@ -120,6 +120,39 @@ UT_TEST(test_X_intent_issues_once_and_passively_joins_all_native_paths)
 		cluster_gcs_block_first_fill_end(&request); complete_idle();
 	}
 }
+UT_TEST(test_acquire_wait_traces_original_request_and_target_mode)
+{
+	for (unsigned i = 0; i < 2; i++) {
+		ClusterGcsFirstFill request;
+		uint8 target = i == 0 ? PCM_STATE_S : PCM_STATE_X;
+		const ClusterWaitTrace *row = &wait_trace_rows[0];
+		ResourceXApplyResult result;
+
+		x_start(&request, 2);
+		X_REQUIRE(x_begin(&request, target), RESOURCE_X_APPLY_APPLIED);
+		/* Keep the peer reply outstanding through one real entry wait. */
+		fake_cv_prepare_hook = NULL;
+		wait_trace_count = 0;
+		cluster_trace_tx_identity = true;
+		result = cluster_pcm_lock_resource_x_requester_acquire_wait_exact(
+			&request.observation, &request.episode);
+		cluster_trace_tx_identity = false;
+		UT_ASSERT_EQ(result, RESOURCE_X_APPLY_NOT_FOUND);
+		UT_ASSERT(wait_trace_count > 0);
+		UT_ASSERT_EQ(wait_trace_kinds[0], CLWAIT_PCM_WAIT);
+		UT_ASSERT_EQ(row->site, CLWAIT_SITE_PCM_BOOTSTRAP);
+		UT_ASSERT_EQ(row->mode, i == 0 ? PCM_LOCK_MODE_S : PCM_LOCK_MODE_X);
+		UT_ASSERT(row->tag_known && BufferTagsEqual(&row->tag, &request_base.tag));
+		UT_ASSERT_EQ(row->expected_master, request.observation.master_node);
+		UT_ASSERT_EQ(row->requester, cluster_node_id);
+		UT_ASSERT(row->request_known);
+		UT_ASSERT(request.observation.request.assertion_sequence != 0);
+		UT_ASSERT_EQ(row->request_seq, request.observation.request.assertion_sequence);
+		cluster_gcs_block_first_fill_end(&request);
+		complete_idle();
+	}
+}
+
 UT_TEST(test_X_wait_observation_backpressure_never_reissues)
 {
 	ClusterGcsFirstFill request;
@@ -291,8 +324,9 @@ UT_TEST(test_X_disk_quiet_cannot_be_relabelled_as_normal_completion)
 int main(void)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
-	UT_PLAN(13);
+	UT_PLAN(14);
 	UT_RUN(test_X_intent_issues_once_and_passively_joins_all_native_paths);
+	UT_RUN(test_acquire_wait_traces_original_request_and_target_mode);
 	UT_RUN(test_X_wait_observation_backpressure_never_reissues);
 	UT_RUN(test_X_wait_domain_drift_keeps_original_reservation);
 	UT_RUN(test_invalid_acquire_modes_do_not_enter_or_send);

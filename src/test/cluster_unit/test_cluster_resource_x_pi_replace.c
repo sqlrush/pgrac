@@ -785,6 +785,12 @@ replace_non_source_foreign_pi(bool same_resident)
 	UT_ASSERT(cluster_pcm_local_pi_snapshot_v1(f.old.local.resource, &local));
 	UT_ASSERT(cluster_page_wal_same_mutation_v1(&local.last, &foreign));
 	clean_send(&state->holder_status_intent.slot);
+	if (!same_resident) {
+		UT_ASSERT(!cluster_page_wal_same_mutation_v1(&f.last, &body.last));
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&quiet, body.page),
+			RESOURCE_X_APPLY_LOCAL_WAIT);
+		UT_ASSERT_EQ(replace_references, refs);
+	}
 	if (same_resident) {
 		UT_ASSERT(memcmp(body.page, f.page.data, BLCKSZ) == 0);
 		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&quiet, f.page.data),

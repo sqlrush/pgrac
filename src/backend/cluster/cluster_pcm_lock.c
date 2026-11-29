@@ -27652,7 +27652,8 @@ pcm_resource_x_s_source_records(const ResourceXDecodedFrame *block, int32 master
 
 static bool
 pcm_resource_x_s_holder_keep_pi(struct GrdEntry *entry, const ClusterPcmResourceXMasterState *state,
-	const ClusterPcmOwnSnapshot *prepared, const ClusterPageWalBindingV1 *page_wal, bool both_scopes_covered,
+	const ClusterPcmOwnSnapshot *prepared, const char page_bytes[BLCKSZ],
+	const ClusterPageWalBindingV1 *page_wal, bool both_scopes_covered,
 	ClusterPcmResourceXHolderImage *image, uint32 *image_crc)
 {
 	ClusterPcmLocalPiSnapshotV1 scope, local;
@@ -27684,7 +27685,12 @@ pcm_resource_x_s_holder_keep_pi(struct GrdEntry *entry, const ClusterPcmResource
 	body.native = *prepared; body.native.generation++; body.native.pcm_state = PCM_STATE_N;
 	body.native.buffer_type = BUF_TYPE_PI; body.native.flags = 0;
 	body.binding_generation = scope.binding_generation; body.pi_revision = scope.revision;
-	if (both_scopes_covered && local.first.record_start != 0)
+	/* Coverage belongs to the capture's terminal mutation and exact bytes.
+	 * Retaining an older body still owns its PI, but cannot admit a current read. */
+	body.covered_local_revision = 0;
+	if (both_scopes_covered && local.first.record_start != 0
+		&& cluster_page_wal_same_mutation_v1(page_wal, &scope.last)
+		&& memcmp(body.page, page_bytes, BLCKSZ) == 0)
 		body.covered_local_revision = local.revision;
 	body.first = scope.first; body.last = scope.last; body.version = 1;
 	body.crc = 0;
@@ -27789,7 +27795,7 @@ pcm_resource_x_acquire_s_source_prepare_internal(const ResourceXDecodedFrame *bl
 		/* A sealed plan covered both snapshots rechecked above. Their WAL
 		 * endpoints may belong to different threads and retain separate owners. */
 		if (image.kind == RESOURCE_X_WIRE_BLOCKED_TO_N
-			&& !pcm_resource_x_s_holder_keep_pi(ref.entry, state, prepared, page_wal,
+			&& !pcm_resource_x_s_holder_keep_pi(ref.entry, state, prepared, page_bytes, page_wal,
 				replacement != NULL && replacement->coverage_job, &image, &retained_pi_crc)) {
 			result = RESOURCE_X_APPLY_LOCAL_WAIT; goto done;
 		}
@@ -31794,7 +31800,6 @@ pcm_resource_x_requester_acquire_wait(PcmEntryWaitContext *context,
 	PcmEntryAcquireResult acquired;
 	ResourceXDecodedFrame grant, image;
 	ResourceXRequesterJoinSnapshot snapshot;
-	ClusterWaitTrace wait = {0};
 	const char *diagnostic = NULL;
 	uint64 formation = 0, attempt = 0, floor = 0, purpose = 0, sequence = 0;
 	uint32 phase = 0, format = 0, claim_source = 0, local_state = 0;
@@ -31868,9 +31873,10 @@ pcm_resource_x_requester_acquire_wait(PcmEntryWaitContext *context,
 		LWLockRelease(&entry->entry_lock.lock);
 		if (result == RESOURCE_X_APPLY_NOT_FOUND) {
 			if (cluster_trace_tx_identity)
-				pcm_trace_wait(entry, CLWAIT_SITE_PCM_BOOTSTRAP, PCM_LOCK_MODE_S,
+				pcm_trace_wait(entry, CLWAIT_SITE_PCM_BOOTSTRAP,
+					observation->request.target_mode == PCM_STATE_X ? PCM_LOCK_MODE_X : PCM_LOCK_MODE_S,
 					observation->master_node, cluster_node_id,
-					observation->request.assertion_sequence, true, false, &wait);
+					observation->request.assertion_sequence, true, false, NULL);
 			pcm_frontend_wait_check_shutdown();
 			(void)ConditionVariableTimedSleep(&entry->wait_cv, 1000,
 				WAIT_EVENT_PCM_COMPATIBLE_STATE_WAIT);
