@@ -428,3 +428,48 @@ UT_TEST(test_serving_drift_does_not_orphan_inflight_authority_read)
 	UT_ASSERT_EQ(SemanticServingReady->cut.admission_seq, 0);
 	test_first_open_finish();
 }
+
+/* Read Startup's two by-value observations from its separate fixture process.
+ * The ACK table, formation, installed writer and ROOT I/O are local fixtures. */
+static void
+test_startup_service_open(const char *phase)
+{
+	ClusterSemanticActivationRefusal refusal;
+	ClusterWalWriterToken writer;
+	bool expect_open = strcmp(phase, "released") == 0 || strcmp(phase, "released-tt") == 0;
+
+	test_serving_setup(false);
+	UT_ASSERT_EQ(fread(&test_recovered_checkpoint, sizeof(test_recovered_checkpoint), 1, stdin), 1);
+	UT_ASSERT_EQ(fread(&writer, sizeof(writer), 1, stdin), 1);
+	UT_ASSERT_EQ(fread(&test_recovered_tx_result, sizeof(test_recovered_tx_result), 1, stdin), 1);
+	UT_ASSERT_EQ(fread(&test_recovered_ctrc_result, sizeof(test_recovered_ctrc_result), 1, stdin), 1);
+	UT_ASSERT_EQ(fgetc(stdin), EOF);
+	if (strcmp(phase, "released-tt") == 0 || strcmp(phase, "changed-tt") == 0) {
+		UT_ASSERT_EQ(test_recovered_ctrc_result.result.subject_count, 1);
+		UT_ASSERT_EQ(test_recovered_ctrc_result.result.released_count, 1);
+	}
+	test_recovered_checkpoint_observed = true;
+	test_recovered_tx_available = test_recovered_ctrc_available = test_recovered_ctrc_accepted = true;
+	test_first_writer = writer.ref;
+	test_first_writer_epoch = writer.epoch;
+	if (strcmp(phase, "writer-drift") == 0)
+		test_first_writer.claim.claim_sha256[0] ^= 1;
+	test_first_writer_recovered = true;
+	test_clean_admitted = true;
+	test_serving_expected_open.transition_epoch = test_current_epoch - 1;
+	NormalStartCompletion->node_id = cluster_node_id;
+	NormalStartCompletion->system_identifier = test_system_identifier;
+	NormalStartCompletion->boot_incarnation = cluster_qvotec_get_self_incarnation();
+	NormalStartCompletion->epoch = test_current_epoch;
+	memcpy(NormalStartCompletion->pgrd, test_serving_expected_root, sizeof(NormalStartCompletion->pgrd));
+	UT_ASSERT(cluster_semantic_activation_record_encode(&test_serving_expected_open, NormalStartCompletion->pgsa));
+	pg_atomic_write_u32(&NormalStartCompletion->state, CLUSTER_NORMAL_START_EXISTING_OTHER);
+	test_serving_tick();
+	test_serving_complete_read();
+	test_serving_result = CLUSTER_CONTROL_ROOT_OK_PRIMARY;
+	test_serving_tick();
+	UT_ASSERT_EQ(test_serving_calls, expect_open ? 1 : 0);
+	UT_ASSERT_EQ(cluster_semantic_activation_recovered_open_current(), expect_open);
+	UT_ASSERT_EQ(cluster_semantic_activation_startup_poll(&refusal), expect_open);
+	test_first_open_finish();
+}

@@ -5,6 +5,7 @@ static unsigned start_table_acquires, start_table_releases, start_table_formats;
 static unsigned start_table_publishes, start_table_version, start_table_fault;
 static uint64 start_table_boot;
 static bool start_table_managed_fixture;
+static const uint8 *start_table_registry_fixture;
 static unsigned start_table_info_fault, start_table_binds, start_table_bind_fault;
 static unsigned start_table_infos;
 static ClusterControlNativeTableInfoV2 start_table_view, start_table_bound;
@@ -109,6 +110,9 @@ cluster_control_native_files_publish_locked_v2(const ClusterSharedConfigRef *con
 	start_table_view.control.logical_count = 1;
 	start_table_view.control.source_count = 1;
 	start_table_view.control.root_pair_sha256[0] = 41;
+	if (start_table_registry_fixture)
+		memcpy(start_table_view.control.registry_reference, start_table_registry_fixture,
+			   sizeof(start_table_view.control.registry_reference));
 	if (start_table_fault == 6) observed_writer.epoch++;
 	return CLUSTER_NATIVE_FILES_OK_V2;
 }

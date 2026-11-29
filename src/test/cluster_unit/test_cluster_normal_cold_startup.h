@@ -94,6 +94,13 @@ cluster_hw_startup_complete(const char **failure)
 	*failure = startup_hw_ok ? NULL : "HW_FIXTURE_FAILURE";
 	return startup_hw_ok;
 }
+/* Retained cold service has its own complete Start fixture. */
+bool
+ClusterFinishColdRecoveryService(EndOfWalRecoveryInfo *info)
+{
+	abort();
+}
+
 void
 ClusterReleaseColdRecoveryInputs(EndOfWalRecoveryInfo *info)
 {
@@ -112,6 +119,12 @@ ClusterReleaseColdRecoveryInputs(EndOfWalRecoveryInfo *info)
 	} while (0)
 
 #include "test_cluster_tt_startup_local_owner.inc"
+
+/* Normal restart runs outside the initdb child. */
+static bool normal_fixture_creation_startup(void) { return false; }
+#define cluster_undo_smgr_creation_startup_v2 normal_fixture_creation_startup
+#include "test_cluster_native_creation_dispatch.inc"
+#undef cluster_undo_smgr_creation_startup_v2
 
 static void
 startup_actual_capture(bool wasShutdown, XLogRecPtr location, XLogRecPtr redo, uint64 next_xid,

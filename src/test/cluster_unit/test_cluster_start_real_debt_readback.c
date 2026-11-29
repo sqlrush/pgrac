@@ -501,6 +501,7 @@ UT_TEST(accept_prepared_advances_current_owners_and_preserves_historical_census)
 	memcpy(records, files_credential->records, sizeof(records));
 	prepare_test_slots();
 	UT_ASSERT(files_accept());
+	UT_ASSERT(!ClusterColdRecoveryServiceInputsCurrent(&info));
 	UT_ASSERT_EQ(page_selected_file.file_txn_seq, 15);
 	for (uint32 i = 0; i < 2; i++) {
 		for (uint32 k = 0; k < 4; k++) {
@@ -603,9 +604,45 @@ UT_TEST(accepted_directory_current_requires_both_roots_and_every_immutable_depen
 	}
 }
 
+/* Same Startup tail with the control owner's actual disk references. A new
+ * Start has no process-local credential for an inherited PREPARED root. */
+UT_TEST(service_handoff_distinguishes_basis_from_inherited_prepared)
+{
+	ClusterControlDebtTransitionViewV2 view;
+	ClusterRecoveryCtrcResultObservationV1 receipt;
+	uint8 refs[2][128];
+
+	files_begin();
+	UT_ASSERT(cluster_control_root_debt_transition_get_v2(files_transition, &view));
+	memcpy(refs[0], view.basis_reference, sizeof(refs[0]));
+	memcpy(refs[1], view.prepared_reference, sizeof(refs[1]));
+	files_end();
+	for (unsigned prepared = 0; prepared < 2; prepared++) {
+		start_table_managed_fixture = true;
+		start_table_registry_fixture = refs[prepared];
+		ctrc_handoff_fixture(false, true);
+		start_table_registry_fixture = NULL;
+		start_table_managed_fixture = false;
+		fatal_armed = true;
+		if (setjmp(fatal_jump) == 0) {
+			actual_startup_finish_tx(&info);
+			UT_ASSERT(!prepared);
+		} else
+			UT_ASSERT(prepared);
+		fatal_armed = false;
+		UT_ASSERT_EQ(claim_releases, prepared ? 0 : 1);
+		serving_actor();
+		UT_ASSERT(cluster_recovery_ctrc_result_observe_accepted_v1(&receipt));
+		UT_ASSERT_EQ(receipt.service_generation, prepared ? 0 : receipt.result.result_generation);
+		startup_actor();
+		if (prepared) ClusterReleaseColdRecoveryInputs(&info);
+	}
+}
+
 int main(void)
 {
-	UT_PLAN(16);
+	UT_PLAN(17);
+	UT_RUN(service_handoff_distinguishes_basis_from_inherited_prepared);
 	UT_RUN(original_start_reads_all_real_batches_without_mutation_or_token_changes);
 	UT_RUN(original_start_real_root_damage_revokes_without_repair_or_retry);
 	UT_RUN(original_start_missing_final_page_registry_or_basis_keeps_all_protections);

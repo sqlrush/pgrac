@@ -147,6 +147,8 @@ extern EndOfWalRecoveryInfo *FinishWalRecovery(void);
 extern void ShutdownWalRecovery(void);
 #ifdef USE_PGRAC_CLUSTER
 extern void ClusterReleaseColdRecoveryInputs(EndOfWalRecoveryInfo *info);
+extern bool ClusterColdRecoveryServiceInputsCurrent(const EndOfWalRecoveryInfo *info);
+extern bool ClusterFinishColdRecoveryService(EndOfWalRecoveryInfo *info);
 extern bool ClusterBeginColdRecoveryTx(EndOfWalRecoveryInfo *info);
 extern bool ClusterColdRecoveryTxCurrent(const struct ClusterRecoveryStartV1 *start);
 /* Fixed obligation in the original episode; no relmap success certificate.

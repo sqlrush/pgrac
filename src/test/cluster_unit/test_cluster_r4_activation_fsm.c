@@ -9687,6 +9687,7 @@ ut_normal_start_recovered_owner_setup(ClusterSemanticActivationRecord *open,
 	test_recovered_ctrc_result.checkpoint = test_recovered_checkpoint;
 	test_recovered_ctrc_result.result.state = CLUSTER_RECOVERY_CTRC_RESULT_COMPLETE;
 	test_recovered_ctrc_result.result.result_generation = 1;
+	test_recovered_ctrc_result.service_generation = 1;
 	memcpy(test_recovered_ctrc_result.result.input_root_sha256,
 		test_recovered_tx_result.result.input_root_sha256, 32);
 	test_recovered_ctrc_available = true;
@@ -9734,6 +9735,20 @@ UT_TEST(test_recovered_service_consumes_independent_ctrc_completion)
 		UT_ASSERT(!normal_start_service_binding_current(&open, test_normal_pgrd_bytes, &table));
 	}
 	ut_normal_start_recovered_owner_setup(&open, &table);
+	UT_ASSERT(normal_start_service_binding_current(&open, test_normal_pgrd_bytes, &table));
+}
+
+UT_TEST(test_recovered_open_waits_for_same_start_service_handoff)
+{
+	ClusterSemanticActivationRecord open;
+	ClusterSemanticActivationAckTableV1 table;
+
+	ut_normal_start_recovered_owner_setup(&open, &table);
+	test_recovered_ctrc_result.service_generation = 0;
+	UT_ASSERT(!normal_start_service_binding_current(&open, test_normal_pgrd_bytes, &table));
+	test_recovered_ctrc_result.service_generation = 2;
+	UT_ASSERT(!normal_start_service_binding_current(&open, test_normal_pgrd_bytes, &table));
+	test_recovered_ctrc_result.service_generation = test_recovered_ctrc_result.result.result_generation;
 	UT_ASSERT(normal_start_service_binding_current(&open, test_normal_pgrd_bytes, &table));
 }
 
@@ -12239,14 +12254,7 @@ UT_TEST(test_a148_stop_poll_includes_original_phase3_handoff)
 /* The normal-start fixtures carry no retained cold input. Keep the added
  * original CTRC handoff at the same NULL-only boundary as the TX handoff;
  * non-NULL work must not acquire a fabricated positive observation. */
-int cluster_cold_recovery_plan_memory = CLUSTER_COLD_PLAN_MEMORY_DEFAULT_KB;
-
-static bool
-ClusterColdRecoveryCtrcObserve(const struct ClusterRecoveryStartV1 *start,
-							   Size budget pg_attribute_unused())
-{
-	return start == NULL;
-}
+#include "access/xlogrecovery.h"
 
 /* Current Startup adds these original no-cold-input boundaries before the
  * handoff above. Non-NULL work remains outside this fixture. */
@@ -12271,21 +12279,9 @@ ClusterColdRecoveryCtrcPageDrain(const struct ClusterRecoveryStartV1 *start,
 }
 
 bool
-cluster_recovery_ctrc_result_wait_v1(const struct ClusterRecoveryStartV1 *start)
-{
-	return start == NULL;
-}
-
-bool
 cluster_recovery_merge_claim_is_held(void)
 {
 	return false;
-}
-
-void
-cluster_recovery_merge_claim_release_if_held(void)
-{
-	UT_ASSERT(!cluster_recovery_merge_claim_is_held());
 }
 
 #include "test_cluster_normal_cold_startup.h"
@@ -12593,7 +12589,12 @@ UT_TEST(test_prepared_round_fixture_cannot_accept_unmodelled_cold_handoff)
 int
 main(void)
 {
-	UT_PLAN(437);
+	const char *service = getenv("PGRAC_TEST_STARTUP_SERVICE");
+	if (service != NULL) {
+		test_startup_service_open(service);
+		return ut_current_failed != 0;
+	}
+	UT_PLAN(438);
 	UT_RUN(test_prepared_round_published_result_waits_for_original_release_without_replay);
 	UT_RUN(test_prepared_round_completed_result_survives_table_observation_gap);
 	UT_RUN(test_prepared_round_identity_loss_retires_original_debt_without_delivery);
@@ -12971,6 +12972,7 @@ main(void)
 	UT_RUN(test_recovered_prepare_supplies_service_binding_input);
 	UT_RUN(test_recovered_service_consumes_accepted_tx_component);
 	UT_RUN(test_recovered_service_consumes_independent_ctrc_completion);
+	UT_RUN(test_recovered_open_waits_for_same_start_service_handoff);
 	UT_RUN(test_recovered_service_refuses_complete_but_unregistered_ctrc);
 	UT_RUN(test_lmon_registers_ctrc_component_while_recovered_open_is_pending);
 	UT_RUN(test_recovered_prepare_requires_original_pgrd);

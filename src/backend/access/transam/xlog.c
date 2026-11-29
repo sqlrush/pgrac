@@ -8754,24 +8754,19 @@ StartupXLOG(void)
 	 * TX acceptance alone cannot transfer or destroy its private work. */
 	if (!cluster_recovery_ctrc_result_wait_v1(endOfRecoveryInfo->cluster_tx_start))
 		ereport(FATAL, (errmsg("could not complete original Startup CTRC result handoff")));
-	/* Independent service wait may yield after the earlier physical checks.
-	 * Reuse this episode's complete results/FDs before retiring any input. */
-	if (!ClusterColdRecoveryCtrcPageDrain(endOfRecoveryInfo->cluster_tx_start, 0))
-		ereport(FATAL, (errmsg("could not recheck original Startup CTRC PAGE graph after service"),
-			errdetail("%s", ClusterColdRecoveryCtrcObservationRefusal(endOfRecoveryInfo->cluster_tx_start))));
-	if (endOfRecoveryInfo->cluster_cold_inputs != NULL)
+	if (endOfRecoveryInfo->cluster_tx_start != NULL)
 	{
-		/* Full original file validation may yield; recheck the exact Start
-		 * after it, before arbitration or retiring any private input. */
-		if (!cluster_recovery_merge_claim_is_held()
-			|| !ClusterColdRecoveryTxCurrent(endOfRecoveryInfo->cluster_tx_start))
-			ereport(FATAL, (errmsg("original recovery claim changed before service handoff")));
-		cluster_relmap_arbitrate_pendings();
+		if (!ClusterFinishColdRecoveryService(endOfRecoveryInfo))
+			ereport(FATAL, (errmsg("could not complete original Startup CTRC service handoff"),
+				errdetail("%s", ClusterColdRecoveryCtrcObservationRefusal(endOfRecoveryInfo->cluster_tx_start))));
 	}
-	ClusterReleaseColdRecoveryInputs(endOfRecoveryInfo);
-	/* Private-scope cleanup/handoff can fail. Retire the original claim only
-	 * after it succeeds; uncertain unlink/sync/CF release remains fatal debt. */
-	cluster_recovery_merge_claim_release_if_held();
+	else
+	{
+		if (endOfRecoveryInfo->cluster_cold_inputs != NULL)
+			ereport(FATAL, (errmsg("cold recovery inputs have no original Startup owner")));
+		ClusterReleaseColdRecoveryInputs(endOfRecoveryInfo);
+		cluster_recovery_merge_claim_release_if_held();
+	}
 #endif
 }
 

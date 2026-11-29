@@ -11257,6 +11257,8 @@ test_cluster_normal_cold_prepare.inc: $(top_srcdir)/src/backend/access/transam/x
 	@awk '/^StartupXLOG\(/ { fn=1 } fn && /TransactionId \*startup_prepared_xids = NULL;/ { print "{"; emit=1; starts++ } \
 		emit && /^#else/ { done=1; exit } emit { print } END { if (!done || starts != 1) exit 1 }' $< > $@
 
+test_cluster_r4_activation_fsm test_cluster_control_rebind: test_cluster_native_creation_dispatch.inc
+
 test_cluster_normal_cold_postjobs.inc: $(top_srcdir)/src/backend/access/transam/xlog.c Makefile
 	@awk '/^StartupXLOG\(/ { fn=1 } fn && /PGRAC MODIFICATIONS \(spec-4.8 D1\): resolve crash-left/ { print "/*"; emit=1; starts++ } \
 		emit && /^#endif/ { done=1; exit } emit { print } END { if (!done || starts != 1) exit 1 }' $< > $@
@@ -17812,3 +17814,9 @@ clean-start-real-debt-readback:
 		test_cluster_start_debt_files.o test_cluster_start_debt_files.d \
 		test_cluster_start_real_debt_main.o test_cluster_start_real_debt_main.d \
 		test_cluster_start_debt_root.o test_cluster_start_debt_root.d
+
+# Pass original accepted observations between the two native fixture binaries.
+.PHONY: check_recovered_start_open
+check: check_recovered_start_open
+check_recovered_start_open: test_cluster_cold_tx_start test_cluster_r4_activation_fsm
+	python3 $(srcdir)/check_recovered_start_open.py

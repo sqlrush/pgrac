@@ -15577,6 +15577,7 @@ normal_start_recovered_service_binding_current(const ClusterSemanticActivationRe
 		|| memcmp(&tx.checkpoint, &observed, sizeof(observed)) != 0
 		|| !cluster_recovery_ctrc_result_observe_accepted_v1(&ctrc)
 		|| ctrc.result.state != CLUSTER_RECOVERY_CTRC_RESULT_COMPLETE
+		|| ctrc.service_generation == 0 || ctrc.service_generation != ctrc.result.result_generation
 		|| memcmp(&ctrc.checkpoint, &observed, sizeof(observed)) != 0
 		|| memcmp(ctrc.result.input_root_sha256, tx.result.input_root_sha256, 32) != 0
 		|| observed.slot_generation == 0 || observed.slot_generation == UINT64_MAX

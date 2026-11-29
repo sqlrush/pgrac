@@ -56,6 +56,8 @@
 #include "cluster/cluster_reconfig.h"
 #include "cluster/cluster_recovery_duty.h"
 #include "cluster/cluster_recovery_plan.h"
+#include "cluster/cluster_recovery_merge.h"
+#include "cluster/cluster_relmap_arb.h"
 #include "cluster/cluster_page_authority_ctrc.h"
 #include "cluster/cluster_wal_inputs.h"
 #include "cluster/cluster_recovery_ctrc_record.h"
@@ -89,6 +91,7 @@ typedef struct ClusterRecoveryCheckpointSlotV1 {
 	uint64 tx_accepted_generation;
 	ClusterRecoveryCtrcResultValueV1 ctrc_result;
 	uint64 ctrc_accepted_generation;
+	uint64 ctrc_service_generation;
 	bool relmap_required;
 } ClusterRecoveryCheckpointSlotV1;
 
@@ -634,6 +637,7 @@ cluster_recovery_checkpoint_revoke_v1(const struct ClusterRecoveryStartV1 *start
 			slot->tx_accepted_generation = 0;
 			memset(&slot->ctrc_result, 0, sizeof(slot->ctrc_result));
 			slot->ctrc_accepted_generation = 0;
+			slot->ctrc_service_generation = 0;
 			slot->relmap_required = false;
 		}
 		SpinLockRelease(&slot->lock);
@@ -662,6 +666,7 @@ cluster_recovery_checkpoint_register_v1(const struct ClusterRecoveryStartV1 *sta
 		slot->tx_accepted_generation = 0;
 		memset(&slot->ctrc_result, 0, sizeof(slot->ctrc_result));
 		slot->ctrc_accepted_generation = 0;
+		slot->ctrc_service_generation = 0;
 		slot->relmap_required = false;
 		slot->valid = true;
 		published = true;
@@ -801,6 +806,7 @@ cluster_recovery_ctrc_result_collect_v1(const struct ClusterRecoveryStartV1 *sta
 		result.result_generation = slot->ctrc_result.result_generation + 1;
 		slot->ctrc_result = result;
 		slot->ctrc_accepted_generation = 0;
+		slot->ctrc_service_generation = 0;
 		ok = true;
 	}
 	SpinLockRelease(&slot->lock);
@@ -1093,6 +1099,8 @@ cluster_recovery_ctrc_result_observe_accepted_v1(ClusterRecoveryCtrcResultObserv
 		&& memcmp(&slot->ctrc_result, &observed.result, sizeof(slot->ctrc_result)) == 0
 		&& slot->ctrc_accepted_generation == observed.result.result_generation;
 	same = same && !slot->relmap_required;
+	if (same)
+		observed.service_generation = slot->ctrc_service_generation;
 	SpinLockRelease(&slot->lock);
 	if (!same)
 		return false;
@@ -1538,6 +1546,94 @@ cluster_recovery_ctrc_result_wait_v1(const struct ClusterRecoveryStartV1 *start)
 		(void)WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
 			100L, PG_WAIT_EXTENSION);
 	}
+}
+
+/* Called with the checkpoint slot locked. */
+static bool
+recovery_service_slot_same(const ClusterRecoveryCheckpointSlotV1 *slot, uint64 generation,
+						   const ClusterRecoveryCheckpointOwnerV1 *owner,
+						   const ClusterRecoveryTxResultValueV1 *tx,
+						   const ClusterRecoveryCtrcResultValueV1 *ctrc)
+{
+	return slot->valid && !slot->relmap_required && slot->generation == generation
+		&& memcmp(&slot->owner, owner, sizeof(*owner)) == 0
+		&& slot->tx_accepted_generation == tx->result_generation
+		&& memcmp(&slot->tx_result, tx, sizeof(*tx)) == 0
+		&& slot->ctrc_accepted_generation == ctrc->result_generation
+		&& memcmp(&slot->ctrc_result, ctrc, sizeof(*ctrc)) == 0;
+}
+
+/* Startup alone retires the private inputs and the original merge claim.
+ * LMON may have accepted both component results while that work was live. */
+bool
+ClusterFinishColdRecoveryService(EndOfWalRecoveryInfo *info)
+{
+	const struct ClusterRecoveryStartV1 *start;
+	ClusterRecoveryCheckpointSlotV1 *slot;
+	ClusterRecoveryCheckpointOwnerV1 owner;
+	ClusterRecoveryTxResultValueV1 tx;
+	ClusterRecoveryCtrcResultValueV1 ctrc;
+	ClusterWalWriterToken writer;
+	uint8 operation_uuid[16];
+	uint64 install_generation;
+	uint64 generation;
+	bool current;
+
+	if (info == NULL || (start = info->cluster_tx_start) == NULL
+		|| !ClusterColdRecoveryServiceInputsCurrent(info)
+		|| start != checkpoint_registered_start || cluster_recovery_plan_shmem == NULL
+		|| !ClusterColdRecoveryTxCheckpointOwnerV1(start, &owner)
+		|| memcmp(&owner, &checkpoint_registered_owner, sizeof(owner)) != 0)
+		return false;
+	slot = &cluster_recovery_plan_shmem->checkpoint_owner;
+	SpinLockAcquire(&slot->lock);
+	tx = slot->tx_result;
+	ctrc = slot->ctrc_result;
+	generation = slot->generation;
+	current = slot->valid && generation != 0 && !slot->relmap_required
+		&& memcmp(&slot->owner, &owner, sizeof(owner)) == 0
+		&& tx.state == CLUSTER_RECOVERY_TX_RESULT_COMPLETE && tx.result_generation != 0
+		&& slot->tx_accepted_generation == tx.result_generation
+		&& ctrc.state == CLUSTER_RECOVERY_CTRC_RESULT_COMPLETE && ctrc.result_generation != 0
+		&& slot->ctrc_accepted_generation == ctrc.result_generation
+		&& ctrc.released_count == ctrc.subject_count && ctrc.unresolved_count == 0
+		&& ctrc.unqualified_count == 0
+		&& memcmp(tx.input_root_sha256, ctrc.input_root_sha256, sizeof(tx.input_root_sha256)) == 0;
+	SpinLockRelease(&slot->lock);
+	if (!current || !ClusterColdRecoveryCtrcPageDrain(start, 0)
+		|| !cluster_recovery_merge_claim_is_held() || !ClusterColdRecoveryServiceInputsCurrent(info))
+		return false;
+	cluster_relmap_arbitrate_pendings();
+	if (!ClusterColdRecoveryServiceInputsCurrent(info))
+		return false;
+	SpinLockAcquire(&slot->lock);
+	current = recovery_service_slot_same(slot, generation, &owner, &tx, &ctrc);
+	SpinLockRelease(&slot->lock);
+	if (!current)
+		return false;
+	ClusterReleaseColdRecoveryInputs(info);
+	if (!cluster_recovery_merge_claim_is_held())
+		return false;
+	cluster_recovery_merge_claim_release_if_held();
+
+	/* The Start and its borrowed inputs have now been destroyed. Revalidate
+	 * the retained checkpoint slot and installed writer using by-value facts. */
+	if (checkpoint_registered_start != NULL || ShutdownRequestPending || CritSectionCount != 0
+		|| MyBackendType != B_STARTUP || MyProcPid != owner.owner_pid
+		|| cluster_qvotec_get_self_incarnation() != owner.owner_boot
+		|| cluster_epoch_get_current() != owner.writer.epoch
+		|| !ClusterStartupInstalledRecoveryWriterV1(&writer, operation_uuid, &install_generation)
+		|| install_generation != owner.install_generation
+		|| memcmp(operation_uuid, owner.operation_uuid, sizeof(operation_uuid)) != 0
+		|| writer.epoch != owner.writer.epoch || writer.startup_first_lsn != owner.writer.startup_first_lsn
+		|| !checkpoint_ref_same(&writer.ref, &owner.writer.ref))
+		return false;
+	SpinLockAcquire(&slot->lock);
+	current = recovery_service_slot_same(slot, generation, &owner, &tx, &ctrc);
+	if (current)
+		slot->ctrc_service_generation = ctrc.result_generation;
+	SpinLockRelease(&slot->lock);
+	return current;
 }
 
 bool
