@@ -336,26 +336,35 @@ debt_dimensions(Size embedded, const ControlDebtWireBatchV1 *batches, uint64 nb,
 	*registry = r; *pages = p; *entries = ne;
 	return true;
 }
+typedef enum ControlDebtReadStateV1 {
+	DEBT_READ_PREPARED_V1,
+	DEBT_READ_COMMITTED_V1,
+	DEBT_READ_HISTORY_V1
+} ControlDebtReadStateV1;
+
 /* Observing a committed batch is separate from preparing it. Its stored
  * commit belongs to this batch, within the selected control generation. */
 static inline bool
-debt_batch_state_matches(const uint8 *batch, uint64 control, bool committed)
+debt_batch_state_matches(const uint8 *batch, uint64 control, ControlDebtReadStateV1 mode)
 {
 	uint64 commit = debt_get(batch, CLUSTER_RECOVERY_DEBT_BATCH_COMMIT_GENERATION_OFFSET_V1, 8);
 	uint64 prepare = debt_get(batch, CLUSTER_RECOVERY_DEBT_BATCH_PREPARE_GENERATION_OFFSET_V1, 8);
+	uint64 retire = debt_get(batch, CLUSTER_RECOVERY_DEBT_BATCH_RETIRE_GENERATION_OFFSET_V1, 8);
 	uint32 state = debt_get(batch, CLUSTER_RECOVERY_DEBT_BATCH_STATE_OFFSET_V1, 4);
 
-	if (debt_get(batch, CLUSTER_RECOVERY_DEBT_BATCH_RETIRE_GENERATION_OFFSET_V1, 8))
+	if (state == CLUSTER_RECOVERY_DEBT_PREPARED_WIRE_V1)
+		return mode != DEBT_READ_COMMITTED_V1 && !commit && !retire;
+	if (mode == DEBT_READ_PREPARED_V1 || !debt_counter(commit) || commit < prepare || commit > control)
 		return false;
-	if (committed)
-		return state == CLUSTER_RECOVERY_DEBT_COMMITTED_WIRE_V1
-			&& debt_counter(commit) && commit >= prepare && commit <= control;
-	return state == CLUSTER_RECOVERY_DEBT_PREPARED_WIRE_V1 && commit == 0;
+	if (state == CLUSTER_RECOVERY_DEBT_COMMITTED_WIRE_V1)
+		return !retire;
+	return mode == DEBT_READ_HISTORY_V1 && state == CLUSTER_RECOVERY_DEBT_RETIRED_WIRE_V1
+		&& retire >= commit && retire <= control;
 }
 static inline bool
 control_debt_wire_validate_state_v1(const uint8 *p, Size n, const uint8 ref[128],
 	const uint8 *pages, Size pn, const ControlDebtWireBatchV1 *basis, uint64 nb, Size budget,
-	bool committed)
+	ControlDebtReadStateV1 mode)
 {
 	ClusterRecoveryRegistryDecodedV3 *old = NULL, *bd = NULL;
 	const ClusterRecoveryRegistryV3 *embedded;
@@ -420,7 +429,7 @@ control_debt_wire_validate_state_v1(const uint8 *p, Size n, const uint8 ref[128]
 		}
 		if (debt_get(b, 0, 4) != CLUSTER_RECOVERY_DEBT_BATCH_FORMAT_ID_V1
 			|| debt_get(b, 4, 4) != 1 || debt_get(b, 8, 4) != 384
-			|| !debt_batch_state_matches(b, debt_get(p, 72, 8), committed)
+			|| !debt_batch_state_matches(b, debt_get(p, 72, 8), mode)
 			|| !debt_counter(bk[i].episode) || !debt_counter(bk[i].prepare)
 			|| bk[i].episode != basis[i].episode || bk[i].prepare != basis[i].prepare
 			|| bk[i].basis != cluster_recovery_registry_view_v3(bd)->available.coverage.control_generation
@@ -484,7 +493,7 @@ static inline bool
 control_debt_wire_validate_v1(const uint8 *p, Size n, const uint8 ref[128],
 	const uint8 *pages, Size pn, const ControlDebtWireBatchV1 *basis, uint64 nb, Size budget)
 {
-	return control_debt_wire_validate_state_v1(p, n, ref, pages, pn, basis, nb, budget, false);
+	return control_debt_wire_validate_state_v1(p, n, ref, pages, pn, basis, nb, budget, DEBT_READ_PREPARED_V1);
 }
 static inline bool
 control_debt_wire_encode_v1(const uint8 *embedded, Size embedded_n, const uint8 oldref[128],
@@ -789,7 +798,7 @@ done:
 	return ok;
 }
 static inline bool control_debt_store_load_state_v1(int global, const uint8 ref[128], Size budget,
-	ControlDebtWireImageV1 **out, bool committed)
+	ControlDebtWireImageV1 **out, ControlDebtReadStateV1 mode)
 {
 	ControlDebtWireImageV1 *w = NULL;
 	ControlDebtWireBatchV1 *basis = NULL;
@@ -867,7 +876,7 @@ static inline bool control_debt_store_load_state_v1(int global, const uint8 ref[
 		if (!debt_store_basis_matches(dir, basis + i, scratch)) goto done;
 	debt_store_name(ref + 64, true, name);
 	if (!debt_store_object(dir, name, w->registry, n, scratch, false, true)) goto done;
-	ok = control_debt_wire_validate_state_v1(w->registry, n, ref, w->pages, pn, basis, nb, budget, committed)
+	ok = control_debt_wire_validate_state_v1(w->registry, n, ref, w->pages, pn, basis, nb, budget, mode)
 		&& debt_store_directory_current(global, dir);
 done:
 	if (dir >= 0 && close(dir)) ok = false;
@@ -881,7 +890,83 @@ done:
 static inline bool control_debt_store_load_v1(int global, const uint8 ref[128], Size budget,
 	ControlDebtWireImageV1 **out)
 {
-	return control_debt_store_load_state_v1(global, ref, budget, out, false);
+	return control_debt_store_load_state_v1(global, ref, budget, out, DEBT_READ_PREPARED_V1);
+}
+
+/* Both registries have passed full wire, page and basis validation. Their
+ * batch order may differ. The three big-endian key fields occupy [16,40). */
+static inline int
+debt_batch_pointer_compare(const void *left, const void *right)
+{
+	const uint8 *const *a = left;
+	const uint8 *const *b = right;
+
+	return memcmp(*a + 16, *b + 16, 24);
+}
+
+static inline bool
+debt_committed_history_matches(int global, const uint8 backup_ref[128],
+							   const ControlDebtWireImageV1 *primary, Size budget)
+{
+	const uint8 *batches = primary->registry + debt_get(primary->registry, 112, 8);
+	const uint64 backup_generation = debt_get(backup_ref, 16, 8);
+	const uint8 **index = NULL;
+	ControlDebtWireImageV1 *backup = NULL;
+	Size reserved = sizeof(*primary);
+	uint64 earlier = 0, matched = 0;
+	bool ok = false;
+
+	if (!memcmp(primary->reference, backup_ref, 128))
+		return true;
+	for (uint64 i = 0; i < primary->batch_count; i++)
+		if (debt_get(batches + i * CLUSTER_RECOVERY_DEBT_BATCH_BYTES_V1, 32, 8) <= backup_generation)
+			earlier++;
+	/* An ordinary registry contains no persistent debt at that generation. */
+	if (!cluster_recovery_registry_debt_reference_valid_v1(backup_ref, CATALOG_VERSION_NO))
+		return !earlier;
+	if (!debt_add(&reserved, 1, primary->registry_bytes, budget)
+		|| !debt_add(&reserved, 1, primary->page_bytes, budget)
+		|| !debt_add(&reserved, primary->batch_count, sizeof(*index), budget)
+		|| !control_debt_store_load_state_v1(global, backup_ref, budget - reserved,
+											 &backup, DEBT_READ_HISTORY_V1))
+		return false;
+	/* System, database, storage and redo branch must identify the same history. */
+	if (memcmp(primary->registry + 16, backup->registry + 16, 56))
+		goto done;
+	index = malloc((Size)primary->batch_count * sizeof(*index));
+	if (!index)
+		goto done;
+	for (uint64 i = 0; i < primary->batch_count; i++)
+		index[i] = batches + i * CLUSTER_RECOVERY_DEBT_BATCH_BYTES_V1;
+	qsort(index, primary->batch_count, sizeof(*index), debt_batch_pointer_compare);
+	batches = backup->registry + debt_get(backup->registry, 112, 8);
+	for (uint64 i = 0; i < backup->batch_count; i++) {
+		const uint8 *prior = batches + i * CLUSTER_RECOVERY_DEBT_BATCH_BYTES_V1;
+		const uint8 *const *found = bsearch(&prior, index, primary->batch_count, sizeof(*index),
+											debt_batch_pointer_compare);
+		uint32 state = debt_get(prior, 12, 4);
+		uint64 commit;
+
+		if (state == CLUSTER_RECOVERY_DEBT_RETIRED_WIRE_V1) {
+			if (found)
+				goto done;
+			continue;
+		}
+		/* Entry/page counts, lengths, all digests and the original basis
+		 * reference are immutable. FIRST_PAGE_REF may move within a registry. */
+		if (!found || memcmp(prior + 56, *found + 56, 16) || memcmp(prior + 80, *found + 80, 232))
+			goto done;
+		commit = debt_get(*found, 40, 8);
+		if (state == CLUSTER_RECOVERY_DEBT_PREPARED_WIRE_V1 ? commit <= backup_generation
+			: commit != debt_get(prior, 40, 8))
+			goto done;
+		matched++;
+	}
+	ok = matched == earlier;
+done:
+	free(index);
+	control_debt_wire_destroy_v1(&backup);
+	return ok;
 }
 
 #include "cluster_control_root_registry_private.h"
@@ -918,7 +1003,10 @@ control_debt_store_read_selected_v4(int global, const uint8 *expected, Size leng
 	if (!cluster_control_root_registry_capture_v4(global, original_storage, system, pair, root)
 		|| memcmp(pair, captured, length)
 		|| !cluster_recovery_registry_debt_reference_valid_v1(pair + 512, CATALOG_VERSION_NO)
-		|| !control_debt_store_load_state_v1(global, pair + 512, budget - reserve, &w, committed != NULL)) goto done;
+		|| !control_debt_store_load_state_v1(global, pair + 512, budget - reserve, &w,
+			committed ? DEBT_READ_COMMITTED_V1 : DEBT_READ_PREPARED_V1)) goto done;
+	if (committed && !debt_committed_history_matches(global, pair + 66560 + 512, w, budget - reserve))
+		goto done;
 	if (debt_get(w->registry, 16, 8) != system || memcmp(w->registry + 32, original_storage, 16)
 		|| debt_get(w->registry, 24, 8) != root->header.v2.database_incarnation
 		|| debt_get(w->registry, 72, 8) != root->header.file_txn_seq

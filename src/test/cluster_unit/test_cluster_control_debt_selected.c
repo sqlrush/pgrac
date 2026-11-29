@@ -217,13 +217,13 @@ UT_TEST(selected_backup_pair_rules_and_missing_primary_remain_exact)
 /* Install independently sealed test observations. Production COMMITTED has to
  * originate at the joint recovery owner. Keep all four retained pages and
  * both original batches; only the terminal fields and their digests change. */
-static void selected_install_terminal(uint32 state, uint64 commit, uint64 retire)
+static void selected_install_terminal_at(uint64 control, uint32 state, uint64 commit, uint64 retire)
 {
 	char name[96];
 	int dir, fd;
 
 	memcpy(selected_pair + 66560, selected_pair, 66560);
-	debt_put(image->registry, 72, 18, 8);
+	debt_put(image->registry, 72, control, 8);
 	for (uint64 i = 0; i < image->batch_count; ++i) {
 		uint8 *batch = image->registry + debt_get(image->registry, 112, 8) + i * 384;
 		debt_put(batch, 12, i ? state : CLUSTER_RECOVERY_DEBT_COMMITTED_WIRE_V1, 4);
@@ -236,10 +236,15 @@ static void selected_install_terminal(uint32 state, uint64 commit, uint64 retire
 	fd = openat(dir, name, O_WRONLY | O_CREAT | O_EXCL, 0600);
 	if (fd < 0 || !debt_store_io(fd, image->registry, image->registry_bytes, true)
 		|| fsync(fd) || close(fd) || fsync(dir) || close(dir)) abort();
-	fixture_put_le(selected_pair, 16, 18, 8);
+	fixture_put_le(selected_pair, 16, control, 8);
 	memcpy(selected_pair + 512, image->reference, 128);
 	fixture_put_le(selected_pair, 1020, fixture_crc(selected_pair, 1020), 4);
 	selected_write_pair();
+}
+
+static void selected_install_terminal(uint32 state, uint64 commit, uint64 retire)
+{
+	selected_install_terminal_at(18, state, commit, retire);
 }
 
 static bool selected_terminal_inventory(ClusterRecoveryRegistryDecodedV3 **inventory)
@@ -255,7 +260,8 @@ UT_TEST(selected_committed_reload_authenticates_every_batch_and_preserves_invent
 		uint64 commit, retire;
 		bool valid;
 	} cases[] = {
-		{CLUSTER_RECOVERY_DEBT_COMMITTED_WIRE_V1, 16, 0, true},
+		{CLUSTER_RECOVERY_DEBT_COMMITTED_WIRE_V1, 16, 0, false},
+		{CLUSTER_RECOVERY_DEBT_COMMITTED_WIRE_V1, 17, 0, true},
 		{CLUSTER_RECOVERY_DEBT_COMMITTED_WIRE_V1, 18, 0, true},
 		{CLUSTER_RECOVERY_DEBT_PREPARED_WIRE_V1, 0, 0, false},
 		{CLUSTER_RECOVERY_DEBT_RETIRED_WIRE_V1, 17, 18, false},
@@ -278,6 +284,43 @@ UT_TEST(selected_committed_reload_authenticates_every_batch_and_preserves_invent
 			UT_ASSERT(!inventory);
 		UT_ASSERT(!selected_load(&prepared));
 		UT_ASSERT(!prepared && !writes && !syncs);
+		cluster_recovery_registry_destroy_v3(&inventory);
+		selected_end();
+	}
+}
+
+UT_TEST(selected_committed_reload_checks_history_from_the_physical_backup)
+{
+	/* The second batch was prepared at 16. Compare its commit with the
+	 * independently stored backup at 18, even when that backup is mixed. */
+	static const struct {
+		uint32 prior_state;
+		uint64 prior_commit, prior_retire, commit;
+		bool missing, valid;
+	} cases[] = {
+		{CLUSTER_RECOVERY_DEBT_COMMITTED_WIRE_V1, 17, 0, 17, false, true},
+		{CLUSTER_RECOVERY_DEBT_PREPARED_WIRE_V1, 0, 0, 18, false, false},
+		{CLUSTER_RECOVERY_DEBT_PREPARED_WIRE_V1, 0, 0, 19, false, true},
+		{CLUSTER_RECOVERY_DEBT_COMMITTED_WIRE_V1, 17, 0, 18, false, false},
+		{CLUSTER_RECOVERY_DEBT_COMMITTED_WIRE_V1, 17, 0, 17, true, false},
+		{CLUSTER_RECOVERY_DEBT_RETIRED_WIRE_V1, 17, 18, 17, false, false}
+	};
+	for (unsigned i = 0; i < lengthof(cases); ++i) {
+		ClusterRecoveryRegistryDecodedV3 *inventory = NULL;
+
+		selected_begin_batches(2);
+		selected_install_terminal(cases[i].prior_state, cases[i].prior_commit, cases[i].prior_retire);
+		selected_install_terminal_at(19, CLUSTER_RECOVERY_DEBT_COMMITTED_WIRE_V1, cases[i].commit, 0);
+		if (cases[i].missing) {
+			char name[96];
+			int dir = openat(store_global, "pgrac_recovery_registry", O_RDONLY | O_DIRECTORY);
+			debt_store_name(selected_pair + 66560 + 512 + 64, true, name);
+			UT_ASSERT(dir >= 0 && unlinkat(dir, name, 0) == 0 && close(dir) == 0);
+		}
+		reset_faults();
+		UT_ASSERT_EQ(selected_terminal_inventory(&inventory), cases[i].valid);
+		UT_ASSERT_EQ(inventory != NULL, cases[i].valid);
+		UT_ASSERT(!writes && !syncs);
 		cluster_recovery_registry_destroy_v3(&inventory);
 		selected_end();
 	}
@@ -314,8 +357,9 @@ UT_TEST(selected_terminal_rejects_prepared_or_changed_custody_without_writes)
 
 int main(void)
 {
-	UT_PLAN(24);
+	UT_PLAN(25);
 	UT_RUN(selected_committed_reload_authenticates_every_batch_and_preserves_inventory);
+	UT_RUN(selected_committed_reload_checks_history_from_the_physical_backup);
 	UT_RUN(selected_terminal_rejects_prepared_or_changed_custody_without_writes);
 	UT_RUN(test_original_codec_v4_extent_and_exact_reference);
 	UT_RUN(test_v4_refuses_forged_reference_and_record);
