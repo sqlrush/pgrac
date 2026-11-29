@@ -6454,8 +6454,9 @@ test_cluster_r4_route_policy: test_cluster_r4_route_policy.c unit_test.h \
 		test_cluster_current_mx_reply_builder.inc \
 		test_cluster_pcm_snapshot_owner.inc test_cluster_gcs_read_rearm_owner.inc \
 		$(CLUSTER_VERSION_O) $(CLUSTER_R4_GCS_BLOCK_TEST_O) $(CLUSTER_PCM_OWN_O) \
-		$(CLUSTER_RUNTIME_VIS_POLICY_O)
-	$(CC) $(CFLAGS) $(CPPFLAGS) $< \
+		$(CLUSTER_RUNTIME_VIS_POLICY_O) $(top_srcdir)/src/backend/cluster/cluster_storage_quorum.c
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
+		$(top_srcdir)/src/backend/cluster/cluster_storage_quorum.c \
 		$(CLUSTER_VERSION_O) $(CLUSTER_R4_GCS_BLOCK_TEST_O) $(CLUSTER_PCM_OWN_O) \
 		$(CLUSTER_RUNTIME_VIS_POLICY_O) \
 		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) \

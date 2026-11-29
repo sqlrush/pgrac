@@ -68,6 +68,7 @@ static char scratch[MAXPGPATH], generation[MAXPGPATH], prefix_path[MAXPGPATH];
 static const char *scratch_parent = "/tmp";
 static int sync_calls, rename_calls, change_epoch;
 static bool expect_panic, device_failure;
+static bool saw_flush_hang;
 static bool startup_changed;
 static unsigned startup_reads;
 static ClusterControlRootResult route_result;
@@ -190,8 +191,9 @@ errmsg(const char *fmt pg_attribute_unused(), ...)
 	return 0;
 }
 int
-errdetail(const char *fmt pg_attribute_unused(), ...)
+errdetail(const char *fmt, ...)
 {
+	saw_flush_hang = strstr(fmt, "PGRAC_REASON=FLUSH_RECONFIG_HANG") != NULL;
 	if (!expect_panic)
 		abort();
 	return 0;
@@ -313,6 +315,7 @@ static int native_waits, native_writes, native_refusals;
 static bool refresh_on_wait = true;
 static bool lag_on_lock, lag_every_lock;
 static unsigned recover_on_unlock;
+static XLogRecPtr peer_write_on_unlock;
 Latch *MyLatch;
 int CommitDelay, CommitSiblings;
 int WalWriterDelay, WalWriterFlushAfter;
@@ -393,6 +396,12 @@ LWLockRelease(LWLock *l)
 	Assert((l == WALWriteLock || l == WALBufMappingLock) && *state);
 	*state = false;
 	if (l == WALWriteLock && recover_on_unlock && fence_epoch_lag) {
+		if (peer_write_on_unlock != InvalidXLogRecPtr) {
+			/* Peer writes A (without flushing); B will first be seen at 12 s. */
+			native_ctl.LogwrtResult.Write = peer_write_on_unlock;
+			peer_write_on_unlock = InvalidXLogRecPtr;
+			fake_mono += 9 * USECS_PER_SEC;
+		}
 		fake_mono += 2000000;
 		fence_epoch_lag = false;
 		if (--recover_on_unlock == 0)
@@ -913,6 +922,64 @@ UT_TEST(test_wal_buffer_reuse_releases_mapping_lock_before_wait)
 	UT_ASSERT_EQ(native_ctl.LogwrtResult.Flush, b.exclusive_end);
 	UT_ASSERT_EQ(native_waits, 1);
 	UT_ASSERT_EQ(native_writes, 1);
+}
+
+static void
+check_page_reuse_budget(int pages, bool times_out)
+{
+	const XLogRecPtr first = wal_segment_size + XLOG_BLCKSZ;
+	const XLogRecPtr second = first + XLOG_BLCKSZ;
+	const XLogRecPtr initial = wal_segment_size + 2 * XLOG_BLCKSZ;
+	volatile bool panicked = false;
+
+	fixture();
+	memset(&native_ctl, 0, sizeof(native_ctl));
+	native_ctl.XLogCacheBlck = 1;
+	native_ctl.InsertTimeLineID = 1;
+	native_ctl.InitializedUpTo = initial;
+	native_ctl.xlblocks[0] = first;
+	native_ctl.xlblocks[1] = second;
+	LogwrtResult = native_ctl.LogwrtResult;
+	held = false;
+	fake_mono = USECS_PER_SEC;
+	lag_on_lock = lag_every_lock = true;
+	recover_on_unlock = times_out ? 20 : pages;
+	peer_write_on_unlock = pages == 2 ? first : InvalidXLogRecPtr;
+	native_writes = native_refusals = 0;
+	saw_flush_hang = false;
+	expect_panic = true;
+	if (sigsetjmp(native_error, 1) == 0)
+		AdvanceXLInsertBuffer(initial + (pages - 1) * XLOG_BLCKSZ, 1, false);
+	else
+		panicked = true;
+	expect_panic = lag_on_lock = lag_every_lock = false;
+	recover_on_unlock = 0;
+	UT_ASSERT_EQ(panicked, times_out);
+	UT_ASSERT_EQ(saw_flush_hang, times_out);
+	if (times_out) {
+		UT_ASSERT_EQ(fake_mono, (pages == 2 ? 22 : 11) * USECS_PER_SEC);
+		UT_ASSERT_EQ(native_ctl.LogwrtResult.Write, pages == 2 ? first : InvalidXLogRecPtr);
+		UT_ASSERT_EQ(native_ctl.InitializedUpTo, initial + (pages - 1) * XLOG_BLCKSZ);
+		UT_ASSERT_EQ(native_writes, 0);
+	} else {
+		UT_ASSERT_EQ(native_refusals, pages);
+		UT_ASSERT_EQ(native_writes, 1);
+		UT_ASSERT_EQ(native_ctl.LogwrtResult.Write, pages == 2 ? second : first);
+		UT_ASSERT_EQ(native_ctl.InitializedUpTo, initial + pages * XLOG_BLCKSZ);
+		UT_ASSERT(!held && !mapping_held);
+	}
+}
+
+UT_TEST(test_same_buffer_page_keeps_its_wait_budget)
+{
+	check_page_reuse_budget(1, true);
+	check_page_reuse_budget(1, false);
+}
+
+UT_TEST(test_peer_completed_page_does_not_charge_the_next_page)
+{
+	check_page_reuse_budget(2, false);
+	check_page_reuse_budget(2, true);
 }
 
 UT_TEST(test_runtime_refuses_lost_writer_before_and_after_device_io)
@@ -1474,7 +1541,7 @@ UT_TEST(test_requested_flush_rejects_foreign_or_unsafe_context_without_io)
 int
 main(void)
 {
-	UT_PLAN(36);
+	UT_PLAN(38);
 	UT_RUN(test_repeated_write_refusals_while_prechecks_succeed);
 	UT_RUN(test_writer_needs_valid_clock_only_while_waiting);
 	UT_RUN(test_writer_regains_authority_at_deadline);
@@ -1507,6 +1574,8 @@ main(void)
 	UT_RUN(test_background_entry_rechecks_before_physical_write);
 	UT_RUN(test_repeated_entry_races_do_not_reset_hang_budget);
 	UT_RUN(test_wal_buffer_reuse_releases_mapping_lock_before_wait);
+	UT_RUN(test_same_buffer_page_keeps_its_wait_budget);
+	UT_RUN(test_peer_completed_page_does_not_charge_the_next_page);
 	UT_RUN(test_runtime_refuses_lost_writer_before_and_after_device_io);
 	UT_RUN(test_native_device_or_postflush_authority_failure_never_acknowledges);
 	UT_RUN(test_startup_binds_only_revalidated_actual_empty_owner);
