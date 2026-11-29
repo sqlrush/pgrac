@@ -13857,6 +13857,7 @@ UT_TEST(test_operation_head_control_refuses_reserved_and_self_references)
 		PGAlignedBlock image;
 		xl_undo_tt_slot_set_head_operation head = operation_prefix_head(9, 31);
 		UndoRecordHeader record;
+		ClusterRecoveryUndoRecord checked;
 		UndoSavepointRollbackPayload body;
 		RfSideOnlinePlanV1 *plan;
 		RfSideOnlineOperationV1 op;
@@ -13878,7 +13879,11 @@ UT_TEST(test_operation_head_control_refuses_reserved_and_self_references)
 			body.next_uba = head.head.first_undo_block;
 		memcpy(image.data + sizeof(UndoBlockHeader), &record, sizeof(record));
 		memcpy(image.data + sizeof(UndoBlockHeader) + sizeof(record), &body, sizeof(body));
-		head_control_check(&image);
+		/* RESERVED is readable. A link to this very slot is corrupt
+		 * before the head is eligible for publication. */
+		UT_ASSERT_EQ(cluster_recovery_undo_record_read_typed(image.data, BLCKSZ, 514, 9, 3,
+						 head.head.first_undo_block, &checked),
+					 fault == 0 ? CLUSTER_RECOVERY_UNDO_ENTRY : CLUSTER_RECOVERY_UNDO_CORRUPT);
 		plan = head_control_plan(&image, &image, &head, 0);
 		UT_ASSERT(rf_side_online_plan_operation_v1(plan, 1, &op));
 		memset(&out, 0x5a, sizeof(out));
@@ -14013,6 +14018,173 @@ UT_TEST(test_operation_head_cursor_mark_precedes_exact_source_page_cut)
 				UT_ASSERT(memcmp(&out, &sentinel, sizeof(out)) == 0);
 			rf_side_online_plan_destroy_v1(&plan);
 		}
+}
+
+/* Two original MULTI deltas on one undo page. The first changes the child
+ * record, the second advances its control. Read each prefix back from disk. */
+static void
+savepoint_prefix_page(PGAlignedBlock *page, bool marked, XLogRecPtr cursor_mark)
+{
+	UndoRecordHeader control, data;
+	UndoSavepointRollbackPayload body;
+	UndoOperationTrailer operation;
+	UndoItlHistoryTrailer history = {
+		.magic = UNDO_ITL_HISTORY_MAGIC, .version = UNDO_ITL_HISTORY_VERSION, .count = 1
+	};
+	UndoInsertPayload insert = { .inserted_tuple_len = 32 };
+	UndoBlockHeader *block = (UndoBlockHeader *)page->data;
+	UndoSlotDirEntry slot = { 0 };
+	char *at;
+
+	head_control_image(page, UNDO_SAVEPOINT_ROLLBACK_PENDING);
+	at = page->data + sizeof(*block);
+	memcpy(&control, at, sizeof(control));
+	memcpy(&body, at + sizeof(control), sizeof(body));
+	memcpy(&operation, at + sizeof(control) + sizeof(body), sizeof(operation));
+	control.prev_uba = body.start_uba = body.next_uba = uba_encode(513, 9, 4, 1);
+	operation.canonical_segment_generation = 0;
+	if (!XLogRecPtrIsInvalid(cursor_mark)) {
+		body.phase = UNDO_SAVEPOINT_ROLLBACK_MARKING;
+		body.visited_count = 1;
+		body.last_effect_wal_lsn = cursor_mark;
+		body.next_uba = body.stop_uba;
+	}
+	memcpy(at, &control, sizeof(control));
+	memcpy(at + sizeof(control), &body, sizeof(body));
+	memcpy(at + sizeof(control) + sizeof(body), &operation, sizeof(operation));
+
+	data = control;
+	data.record_type = UNDO_RECORD_INSERT;
+	data.flags |= UNDO_REC_FLAG_FIRST_IN_TX | UNDO_REC_FLAG_HAS_ITL_HISTORY;
+	data.prev_uba = (UBA)InvalidUba_init;
+	data.target_locator = (RelFileLocator){ DEFAULTTABLESPACE_OID, 5, 16384 };
+	data.target_offset = 1;
+	data.payload_length = sizeof(insert) + sizeof(history) + sizeof(operation);
+	history.entries[0].after_kind = ITL_FLAG_ACTIVE;
+	history.entries[0].after_write_scn = data.write_scn;
+	operation.operation_sequence++;
+	if (marked)
+		operation.effect_state = CLUSTER_SAVEPOINT_EFFECT_DISCARDED;
+
+	slot.record_offset = block->free_offset;
+	slot.record_length = sizeof(data) + data.payload_length;
+	slot.record_type = data.record_type;
+	slot.flags = data.flags;
+	at = page->data + slot.record_offset;
+	memcpy(at, &data, sizeof(data));
+	memcpy(at + sizeof(data), &insert, sizeof(insert));
+	memcpy(at + sizeof(data) + sizeof(insert), &history, sizeof(history));
+	memcpy(at + sizeof(data) + sizeof(insert) + sizeof(history), &operation, sizeof(operation));
+	memcpy(page->data + UNDO_SLOT_DIR_OFFSET(1), &slot, sizeof(slot));
+	block->slot_count = 2;
+	block->free_offset += slot.record_length;
+}
+
+static void
+savepoint_prefix_feed(RfSideOnlinePlanV1 *plan, XLogRecPtr begin,
+					  const PGAlignedBlock *page, bool fpi, uint16 row)
+{
+	xl_undo_block_write_multi wal = { .instance = 3, .segment_id = 513, .block_no = 9,
+		.has_fpi = fpi };
+	uint8 bytes[sizeof(wal) + BLCKSZ];
+	uint8 *payload = bytes + sizeof(wal);
+	Size length;
+	FakeXactRecord fake;
+
+	if (fpi) {
+		memcpy(payload, page->data, BLCKSZ);
+		length = BLCKSZ;
+	} else {
+		UndoSlotDirEntry slot;
+
+		memcpy(&slot, page->data + UNDO_SLOT_DIR_OFFSET(row), sizeof(slot));
+		wal.rec_off = slot.record_offset;
+		wal.rec_len = slot.record_length;
+		wal.slot_off = UNDO_SLOT_DIR_OFFSET(row);
+		wal.slot_len = sizeof(slot);
+		memcpy(payload, page->data, UNDO_BLOCK_HDR_PREFIX_LEN);
+		memcpy(payload + UNDO_BLOCK_HDR_PREFIX_LEN, page->data + wal.rec_off, wal.rec_len);
+		memcpy(payload + UNDO_BLOCK_HDR_PREFIX_LEN + wal.rec_len, &slot, sizeof(slot));
+		length = UNDO_BLOCK_HDR_PREFIX_LEN + wal.rec_len + sizeof(slot);
+	}
+	memcpy(bytes, &wal, sizeof(wal));
+	make_projection_record(&fake, RM_CLUSTER_UNDO_ID, XLOG_UNDO_BLOCK_WRITE_MULTI,
+						   bytes, sizeof(wal) + length);
+	fake.u.decoded.header.xl_xid = 803;
+	fake.u.decoded.toplevel_xid = 802;
+	undo_header_feed(plan, &fake, begin);
+}
+
+UT_TEST(test_cold_savepoint_replays_mark_before_cursor_on_shared_undo_page)
+{
+	RfSideOnlinePlanV1 *plan = space_online_plan(500);
+	ClusterRecoverySerialGuard guard = { .mode = CLUSTER_RECOVERY_SERIAL_COLD_FORMED };
+	ClusterThreadRecoveryAuthorityV1 authority = { .duty = &canonical_duty, .serial_guard = &guard };
+	RfSideOnlineProductionOwnerV1 owner;
+	PGAlignedBlock header, expected[3], disk;
+	RfSideOnlineOperationV1 op[3];
+	ClusterRecoveryUndoRecord data, control;
+	FakeXactRecord fake;
+
+	undo_header_bind(&fake, 0);
+	undo_header_feed(plan, &fake, 100);
+	savepoint_prefix_page(&expected[0], false, InvalidXLogRecPtr);
+	savepoint_prefix_page(&expected[1], true, InvalidXLogRecPtr);
+	savepoint_prefix_page(&expected[2], true, 400);
+	savepoint_prefix_feed(plan, 200, &expected[0], true, 0);
+	savepoint_prefix_feed(plan, 300, &expected[1], false, 1);
+	savepoint_prefix_feed(plan, 400, &expected[2], false, 0);
+	UT_ASSERT_EQ(rf_side_online_plan_seal_v1(plan), RF_PAGE_PROOF_DETAIL_OK);
+	for (unsigned i = 0; i < 3; i++)
+		UT_ASSERT(rf_side_online_plan_operation_v1(plan, i + 1, &op[i]));
+	cold_undo_block_record_open(&header, &owner, &authority);
+	for (unsigned i = 0; i < 3; i++) {
+		XLogRecPtr cut = 300 + 100 * i;
+
+		UT_ASSERT_EQ(op[i].identity.record.end_rec_ptr, cut);
+		UT_ASSERT_EQ(op[i].source_xid, 803);
+		UT_ASSERT_EQ(op[i].source_top_xid, 802);
+		((UndoBlockHeader *)expected[i].data)->block_lsn = cut;
+		for (unsigned replay = 0; replay < 2; replay++) {
+			canonical_writes = canonical_syncs = cold_source_calls = 0;
+			UT_ASSERT_EQ(rf_side_online_production_apply_record_v1(plan, i + 1,
+							 &op[i].identity, &owner), RF_PAGE_PROOF_DETAIL_OK);
+			UT_ASSERT_EQ(canonical_writes, replay == 0 ? 1 : 0);
+			UT_ASSERT_EQ(canonical_syncs, 1);
+			UT_ASSERT_EQ(pread(fileno(canonical_file), disk.data, BLCKSZ, 9 * BLCKSZ), BLCKSZ);
+			UT_ASSERT(memcmp(disk.data, expected[i].data, BLCKSZ) == 0);
+		}
+		UT_ASSERT_EQ(cluster_recovery_undo_record_read_typed(disk.data, BLCKSZ, 513, 9, 3,
+					 uba_encode(513, 9, 4, 1), &data), CLUSTER_RECOVERY_UNDO_ENTRY);
+		UT_ASSERT_EQ(cluster_recovery_undo_record_read_typed(disk.data, BLCKSZ, 513, 9, 3,
+					 uba_encode(513, 9, 4, 0), &control), CLUSTER_RECOVERY_UNDO_ENTRY);
+		UT_ASSERT_EQ(data.operation.effect_state,
+					 i == 0 ? CLUSTER_SAVEPOINT_EFFECT_LIVE : CLUSTER_SAVEPOINT_EFFECT_DISCARDED);
+		UT_ASSERT_EQ(control.rollback.phase,
+					 i == 2 ? UNDO_SAVEPOINT_ROLLBACK_MARKING : UNDO_SAVEPOINT_ROLLBACK_PENDING);
+		UT_ASSERT_EQ(control.rollback.last_effect_wal_lsn,
+					 i == 2 ? op[1].identity.record.end_rec_ptr : InvalidXLogRecPtr);
+		UT_ASSERT_EQ(control.rollback.visited_count, i == 2 ? 1 : 0);
+		if (i == 1) {
+			/* The mark identity cannot dispatch the next record. */
+			canonical_writes = canonical_syncs = cold_source_calls = 0;
+			UT_ASSERT_NE(rf_side_online_production_apply_record_v1(plan, 3, &op[1].identity,
+						 &owner), RF_PAGE_PROOF_DETAIL_OK);
+			UT_ASSERT_EQ(canonical_writes + canonical_syncs, 0);
+			UT_ASSERT_EQ(pread(fileno(canonical_file), disk.data, BLCKSZ, 9 * BLCKSZ), BLCKSZ);
+			UT_ASSERT(memcmp(disk.data, expected[1].data, BLCKSZ) == 0);
+		}
+	}
+	/* Once the cursor is durable, even the correct older mark identity
+	 * must not put the control back into PENDING. */
+	canonical_writes = canonical_syncs = cold_source_calls = 0;
+	UT_ASSERT_NE(rf_side_online_production_apply_record_v1(plan, 2, &op[1].identity, &owner),
+				 RF_PAGE_PROOF_DETAIL_OK);
+	UT_ASSERT_EQ(canonical_writes + canonical_syncs, 0);
+	UT_ASSERT_EQ(pread(fileno(canonical_file), disk.data, BLCKSZ, 9 * BLCKSZ), BLCKSZ);
+	UT_ASSERT(memcmp(disk.data, expected[2].data, BLCKSZ) == 0);
+	cold_undo_block_record_close(&owner);
+	rf_side_online_plan_destroy_v1(&plan);
 }
 
 /* TT40 native identity and immutable causal input use the original plan. */
@@ -14424,9 +14596,9 @@ main(void)
 		return ut_failed_count != 0;
 	}
 #ifdef TEST_CLUSTER_SIDE_NATIVE_CLOG_OWNER
-	UT_PLAN(229);
+	UT_PLAN(248);
 #else
-	UT_PLAN(225);
+	UT_PLAN(244);
 #endif
 	UT_RUN(test_clog_witness_keeps_complete_native_bytes_after_reader_reuse);
 	UT_RUN(test_clog_witness_refuses_changed_full_header_payload_and_source);
@@ -14672,6 +14844,7 @@ main(void)
 	UT_RUN(test_operation_head_control_cannot_borrow_later_correct_fpi);
 	UT_RUN(test_operation_head_control_accounts_for_nested_private_scratch);
 	UT_RUN(test_operation_head_cursor_mark_precedes_exact_source_page_cut);
+	UT_RUN(test_cold_savepoint_replays_mark_before_cursor_on_shared_undo_page);
 	UT_RUN(test_tt40_native_abort_pair_preserves_exact_original_identity);
 	UT_RUN(test_tt40_native_abort_pair_refuses_raw_reincarnation_and_carrier_drift);
 	UT_RUN(test_tt40_causal_input_preserves_bind_before_later_abort);

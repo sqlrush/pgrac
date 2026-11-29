@@ -6008,9 +6008,14 @@ test_cluster_undo_bind_native.inc: $(top_srcdir)/src/backend/cluster/storage/clu
 	     emit { print } /^}/ { emit=0 } END { if (found != 3) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
-test_cluster_undo_header_identity.inc: $(top_srcdir)/src/backend/cluster/storage/cluster_undo_alloc.c Makefile
-	awk '/^cluster_undo_segment_header_identity_ok\(/ { print "bool"; emit=1; found++ } \
-	     emit { print } /^}/ { emit=0 } END { if (found != 1) exit 1 }' $< > $@.tmp
+test_cluster_undo_header_identity.inc: $(top_srcdir)/src/backend/cluster/storage/cluster_undo_alloc.c Makefile \
+		$(top_srcdir)/src/include/cluster/cluster_undo_segment.h \
+		$(top_srcdir)/src/include/cluster/cluster_tt_slot.h
+	awk '/^typedef struct ClusterUndoLifecycleHeaderView \{/ { emit=1; types++ } \
+	     /^lifecycle_header_view\(/ { print "static bool"; emit=1; views++ } \
+	     /^cluster_undo_segment_header_identity_ok\(/ { print "bool"; emit=1; checks++ } \
+	     emit { print } /^}/ { emit=0 } \
+	     END { if (types != 1 || views != 1 || checks != 1) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
 test_cluster_undo_path_native.inc: $(top_srcdir)/src/backend/cluster/storage/cluster_undo_alloc.c Makefile
@@ -6117,7 +6122,7 @@ test_cluster_side_xact_budget_product.o: $(top_srcdir)/src/backend/cluster/clust
 		-ffunction-sections -fdata-sections -c $< -o $@
 test_cluster_side_xact test_cluster_pi_contribution test_cluster_recovery_c0_plan test_cluster_cold_tt_redo: test_cluster_side_relmap_terminal.inc test_cluster_side_clog_applied.inc test_cluster_side_clog_native_consumed.inc
 test_cluster_side_xact: $(top_builddir)/src/backend/cluster/cluster_wal_claim.o
-test_cluster_side_xact: test_cluster_side_clog_full.inc test_cluster_side_clog_witness.inc
+test_cluster_side_xact: test_cluster_side_clog_full.inc test_cluster_side_clog_witness.inc cluster_unit_page_checksum.o
 ifeq ($(enable_pgrac_cluster),yes)
 test_cluster_side_xact: test_cluster_side_native_clog.o \
 		test_cluster_side_native_clog.inc test_cluster_side_native_clog.h
@@ -6241,7 +6246,7 @@ test_cluster_cold_relmap_side test_cluster_side_xact test_cluster_pi_contributio
 		$(CLUSTER_SIDE_ROUTE_O) $(CLUSTER_RF_ROUTE_O) \
 		$(CLUSTER_COLD_EXTRA_O) \
 		$(if $(and $(filter yes,$(enable_pgrac_cluster)),$(filter test_cluster_side_xact,$@)),test_cluster_side_native_clog.o) \
-		$(filter test_cluster_page_data_stable.o test_cluster_cold_tt_redo_product.o test_cluster_cold_recovery_%.o test_cluster_relmap_retention_census_product.o test_cluster_relmap_pending_side_product.o test_cluster_relmap_pending_product.o test_cluster_relmap_v2_codec_product.o $(CLUSTER_WAL_CLAIM_O) $(CLUSTER_UNIT_CRYPTOHASH_O) $(top_builddir)/src/backend/cluster/cluster_relmap_retention.o $(top_builddir)/src/backend/cluster/cluster_recovery_reference_graph.o,$^) \
+		$(filter cluster_unit_page_checksum.o test_cluster_page_data_stable.o test_cluster_cold_tt_redo_product.o test_cluster_cold_recovery_%.o test_cluster_relmap_retention_census_product.o test_cluster_relmap_pending_side_product.o test_cluster_relmap_pending_product.o test_cluster_relmap_v2_codec_product.o $(CLUSTER_WAL_CLAIM_O) $(CLUSTER_UNIT_CRYPTOHASH_O) $(top_builddir)/src/backend/cluster/cluster_relmap_retention.o $(top_builddir)/src/backend/cluster/cluster_recovery_reference_graph.o,$^) \
 		$(top_builddir)/src/common/libpgcommon.a \
 		$(CLUSTER_UNIT_PORT_LIBS) \
 		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(LDFLAGS) -lssl -lcrypto -o $@
