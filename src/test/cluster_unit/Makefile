@@ -13456,6 +13456,7 @@ test_cluster_r4_lock_order: test_cluster_r4_lock_order.c unit_test.h test_cluste
 
 # PGRAC: keep the real terminal-only resolver in the ITL capacity consumer
 # test. Origin responses and TX wakeups are controlled by the fixture.
+test_cluster_r4_itl_capacity: | test_cluster_r4_tx_outcome
 test_cluster_r4_itl_capacity: test_cluster_r4_itl_capacity.c test_cluster_r4_lock_order.c test_cluster_heap_capacity_vm_unwind.inc \
 		test_cluster_heap_writer_wait_delete.inc test_cluster_heap_writer_wait_update.inc \
 		test_cluster_heap_writer_wait_lock.inc \

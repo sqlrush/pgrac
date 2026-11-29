@@ -43,6 +43,9 @@
 #undef cluster_tx_locator_from_itl
 #undef main
 
+#include <sys/wait.h>
+
+#include "cluster/cluster_gcs_block.h"
 #include "cluster/cluster_runtime_visibility.h"
 #include "cluster/cluster_r4_observe.h"
 #include "cluster/cluster_recovery_merge.h"
@@ -53,6 +56,16 @@ static int origin_fault;
 static bool retained_probe_active;
 static unsigned retained_calls;
 static int retained_fault;
+
+enum CanonicalCapacityCase {
+	CANONICAL_CAPACITY_OFF,
+	CANONICAL_CAPACITY_COMMIT,
+	CANONICAL_CAPACITY_DRIFT,
+	CANONICAL_CAPACITY_OTHER_UBA
+};
+static enum CanonicalCapacityCase canonical_capacity_case;
+static unsigned canonical_visibility_samples;
+static unsigned canonical_census_samples;
 
 /* The included fixture aliases this declaration; use the real allocator. */
 bool cluster_itl_has_allocatable_slot(Buffer buffer, TransactionId top_xid, bool lock_only);
@@ -107,8 +120,54 @@ cluster_r4_observe(ClusterR4Event event, ClusterTxResolveReason reason,
 }
 
 static ClusterTxOutcome
-itl_origin(const ClusterTxLocator *locator, uint64 epoch, ClusterTxResolution *out,
-		   ClusterTxResolveReason *reason)
+sample_capacity_origin(const ClusterTxLocator *locator, ClusterTxResolveMode mode,
+					   ClusterTxResolution *out, ClusterTxResolveReason *reason)
+{
+	bool drift = canonical_capacity_case == CANONICAL_CAPACITY_DRIFT;
+	uint8 page[BLCKSZ];
+	char command[128];
+	FILE *pipe;
+	size_t bytes;
+	int status;
+	bool complete;
+	bool decoded;
+
+	if (mode == CLUSTER_TX_RESOLVE_TERMINAL_CENSUS)
+		canonical_census_samples++;
+	else {
+		UT_ASSERT_EQ(mode, CLUSTER_TX_RESOLVE_VISIBILITY);
+		canonical_visibility_samples++;
+	}
+	*reason = CLUSTER_TX_RESOLVE_AUTHORITY_UNAVAILABLE;
+	snprintf(command, sizeof(command), "./test_cluster_r4_tx_outcome --m2-itl-sample %s %s",
+			 drift ? "drift" : "commit",
+			 mode == CLUSTER_TX_RESOLVE_TERMINAL_CENSUS ? "census" : "visibility");
+	pipe = popen(command, "r");
+	UT_ASSERT(pipe != NULL);
+	if (pipe == NULL)
+		return CLUSTER_TX_UNKNOWN;
+	bytes = fread(page, 1, sizeof(page), pipe);
+	complete = fgetc(pipe) == EOF && !ferror(pipe);
+	status = pclose(pipe);
+	/* An empty verdict is a refusal only if the origin actually witnessed
+	 * generation drift. Unexpected exit, truncation and extra bytes fail TAP. */
+	complete = complete && status != -1 && WIFEXITED(status)
+			   && WEXITSTATUS(status) == (drift ? 3 : 0) && bytes == (drift ? 0 : BLCKSZ);
+	UT_ASSERT(complete);
+	if (!complete || drift)
+		return CLUSTER_TX_UNKNOWN;
+	decoded = ClusterR4TxVerdictPageDecode(page, locator, out);
+	UT_ASSERT_EQ(decoded, canonical_capacity_case == CANONICAL_CAPACITY_COMMIT);
+	if (!decoded)
+		return CLUSTER_TX_UNKNOWN;
+	UT_ASSERT_EQ(out->locator_echo.tt_wrap, 7);
+	*reason = CLUSTER_TX_RESOLVE_NONE;
+	return out->outcome;
+}
+
+static ClusterTxOutcome
+itl_origin(const ClusterTxLocator *locator, ClusterTxResolveMode mode, uint64 epoch,
+		   ClusterTxResolution *out, ClusterTxResolveReason *reason)
 {
 	origin_calls++;
 	UT_ASSERT(!ut_hot_content_lock_held);
@@ -117,6 +176,15 @@ itl_origin(const ClusterTxLocator *locator, uint64 epoch, ClusterTxResolution *o
 		UT_ASSERT(!ut_itl_pair_content_lock_held[1]);
 	}
 	memset(out, 0, sizeof(*out));
+	if (canonical_capacity_case != CANONICAL_CAPACITY_OFF) {
+		if (locator->itl_slot_index == 2)
+			return sample_capacity_origin(locator, mode, out, reason);
+		/* Slot 5 has independent, exact ACTIVE evidence. */
+		if (locator->itl_slot_index != 5) {
+			*reason = CLUSTER_TX_RESOLVE_AUTHORITY_UNAVAILABLE;
+			return CLUSTER_TX_UNKNOWN;
+		}
+	}
 	out->locator_echo = *locator;
 	out->locator_echo.tt_wrap = 42;
 	out->top_xid = locator->xid;
@@ -174,7 +242,7 @@ cluster_runtime_visibility_resolve_exact_origin_admitted(
 {
 	UT_ASSERT(mode == CLUSTER_TX_RESOLVE_VISIBILITY || mode == CLUSTER_TX_RESOLVE_TERMINAL_CENSUS);
 	UT_ASSERT(admission->entered);
-	return itl_origin(locator, admission->formation_epoch, out, reason);
+	return itl_origin(locator, mode, admission->formation_epoch, out, reason);
 }
 
 ClusterTxOutcome
@@ -183,7 +251,7 @@ cluster_runtime_visibility_resolve_exact_origin(const ClusterTxLocator *locator,
 												ClusterTxResolution *out,
 												ClusterTxResolveReason *reason)
 {
-	return itl_origin(locator, epoch, out, reason);
+	return itl_origin(locator, mode, epoch, out, reason);
 }
 
 ClusterTxOutcome
@@ -390,6 +458,75 @@ UT_TEST(test_partial_terminal_apply_leaves_unknown_and_active_slots_unchanged)
 	}
 	UT_ASSERT_EQ(ut_itl_census_dirty_hint_calls, 1);
 	ut_itl_census_end();
+}
+
+static void
+check_canonical_capacity(enum CanonicalCapacityCase scenario)
+{
+	UtR4HotProductFixture fixture;
+	HeapHotSearchResult hot;
+	ClusterItlSlotData *slots;
+	PGAlignedBlock expected;
+	uint64 deadline = 0;
+	const char *reason = NULL;
+	bool committed = scenario == CANONICAL_CAPACITY_COMMIT;
+
+	ut_itl_census_begin(&fixture, &hot, false);
+	canonical_capacity_case = scenario;
+	canonical_visibility_samples = canonical_census_samples = 0;
+	origin_fault = 0;
+	pg_atomic_write_u64(&ut_itl_census_semantic.active_bits,
+						CLUSTER_SEMANTIC_FEATURE_R4_SYNC_CR_V1);
+	slots = ClusterPageGetItlSlots((Page)fixture.live_page);
+	slots[2].xid = 797;
+	slots[2].undo_segment_head = uba_encode(1, 7, 3,
+											scenario == CANONICAL_CAPACITY_OTHER_UBA ? 401 : 400);
+	memcpy(expected.data, fixture.live_page, BLCKSZ);
+
+	UT_ASSERT_EQ(cluster_heap_test_itl_wait_capacity(1, 1, 1, 9900, &deadline, &reason),
+				 committed ? CLUSTER_TXW_RETRY : CLUSTER_TXW_RESOLVED);
+	UT_ASSERT_EQ(canonical_visibility_samples, 1);
+	UT_ASSERT_EQ(canonical_census_samples, 0);
+	UT_ASSERT_EQ(ut_itl_wait_calls, committed ? 0 : 1);
+	if (!committed) {
+		UT_ASSERT_EQ(ut_itl_wait_locator.itl_slot_index, 5);
+		UT_ASSERT_EQ(ut_itl_wait_locator.xid, 1205);
+		UT_ASSERT_EQ(ut_itl_wait_locator.tt_wrap, 42);
+	}
+	UT_ASSERT_EQ(ut_itl_census_dirty_hint_calls, 0);
+	UT_ASSERT_EQ(memcmp(expected.data, fixture.live_page, BLCKSZ), 0);
+
+	LockBuffer(1, BUFFER_LOCK_EXCLUSIVE);
+	UT_ASSERT_EQ(cluster_heap_test_itl_capacity_outcome(1, 9900, false),
+				 committed ? CLUSTER_HEAP_ITL_CAPACITY_READY
+						   : CLUSTER_HEAP_ITL_CAPACITY_EXHAUSTED_OR_REFUSED);
+	UT_ASSERT_EQ(canonical_visibility_samples, 1);
+	UT_ASSERT_EQ(canonical_census_samples, 1);
+	if (committed) {
+		ClusterItlSlotData *terminal = &ClusterPageGetItlSlots((Page)expected.data)[2];
+
+		terminal->flags = ITL_FLAG_COMMITTED;
+		terminal->commit_scn = scn_encode(0, 80);
+	}
+	UT_ASSERT_EQ(ut_itl_census_dirty_hint_calls, committed ? 1 : 0);
+	UT_ASSERT_EQ(memcmp(expected.data, fixture.live_page, BLCKSZ), 0);
+	canonical_capacity_case = CANONICAL_CAPACITY_OFF;
+	ut_itl_census_end();
+}
+
+UT_TEST(test_canonical_resample_cleans_only_the_qualified_data_slot)
+{
+	check_canonical_capacity(CANONICAL_CAPACITY_COMMIT);
+}
+
+UT_TEST(test_canonical_generation_drift_preserves_the_independent_waiter)
+{
+	check_canonical_capacity(CANONICAL_CAPACITY_DRIFT);
+}
+
+UT_TEST(test_canonical_verdict_for_other_uba_cannot_clean_the_slot)
+{
+	check_canonical_capacity(CANONICAL_CAPACITY_OTHER_UBA);
 }
 
 /* A completed foreign DATA slot still anchors materialized history. Repeating
@@ -793,7 +930,7 @@ UT_TEST(test_precommit_current_verdict_keeps_terminal_active_and_prepared_polari
 int
 main(void)
 {
-	UT_PLAN(13);
+	UT_PLAN(16);
 	UT_RUN(test_applied_protected_terminal_rechecks_wait_without_repeated_retry);
 	UT_RUN(test_all_applied_protected_terminals_refuse_without_retry_or_wait);
 	UT_RUN(test_partial_terminal_apply_leaves_unknown_and_active_slots_unchanged);
@@ -807,6 +944,9 @@ main(void)
 	UT_RUN(test_retained_precommit_applies_once_then_waits_or_protects_history);
 	UT_RUN(test_retained_precommit_invalid_proofs_never_mutate_any_slot);
 	UT_RUN(test_precommit_current_verdict_keeps_terminal_active_and_prepared_polarity);
+	UT_RUN(test_canonical_resample_cleans_only_the_qualified_data_slot);
+	UT_RUN(test_canonical_generation_drift_preserves_the_independent_waiter);
+	UT_RUN(test_canonical_verdict_for_other_uba_cannot_clean_the_slot);
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;
 }
