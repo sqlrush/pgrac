@@ -17,7 +17,6 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
-#include "cluster/cluster_epoch.h"
 
 #define FAKE_PCM_MAX_ENTRIES 2048
 #define FAKE_PCM_HEADER_BYTES (128 * 1024 * 1024)
@@ -237,6 +236,145 @@ UT_TEST(full_directory_preserves_settled_history_until_release_is_proven)
 	UT_ASSERT_EQ(stats.live_entries, 4);
 	UT_ASSERT_EQ(stats.reclaim_success_count, 1);
 	UT_ASSERT_EQ(stats.capacity_wait_count, 0);
+}
+
+static PcmEntryRef capacity_last_pin;
+
+/* Model a second backend needing the same tag while the first is parked.
+ * Only the real retirement owner can provide the capacity wake here. */
+static void
+capacity_unpin_and_allocate(void)
+{
+	PcmEntryRef ref;
+	PcmEntryAcquireResult acquired;
+	PcmRetireRefusal refusal;
+	BufferTag old = capacity_last_pin.tag;
+	uint64 generation = capacity_last_pin.binding_generation;
+	int broadcasts;
+
+	UT_ASSERT(fake_cv_prepared);
+	pcm_entry_ref_release(&capacity_last_pin);
+	UT_ASSERT(pcm_entry_retire_classify_exact(&old, generation, &refusal));
+	broadcasts = fake_cv_broadcast_count;
+	if (pcm_entry_ref_acquire(&capacity_target, true, &ref, &acquired))
+		pcm_entry_ref_release(&ref);
+	UT_ASSERT_EQ(acquired, PCM_ENTRY_ACQUIRE_OK);
+	UT_ASSERT_EQ(fake_cv_broadcast_count, broadcasts + 1);
+	UT_ASSERT(fake_cv_signaled);
+}
+
+/* One released writer among 2047 live readers. The writer is outside all
+ * baseline foreground scan windows used here. No LMON tick. */
+UT_TEST(full_directory_reuses_released_writer_after_final_ack_and_unpin)
+{
+	BufferTag old = make_tag(12900), target = make_tag(20000);
+	ResourceXCallerWitness caller = { 0 };
+	ResourceXBootstrapRoundAction action;
+	uint64 deadline = 1000;
+	PcmEntryRef ref;
+	PcmEntryAcquireResult acquired;
+	PcmRetireRefusal refusal;
+	PcmGrdLifecycleStats stats;
+	uint64 generation;
+	uint32 slot, holders;
+	bool found;
+
+	setup_pi_write_master_in_pool(old, 0, FAKE_PCM_MAX_ENTRIES);
+	fake_pcm_clock_us = 100;
+	fake_gcs_master_node = 0;
+	UT_ASSERT(pcm_entry_ref_acquire(&old, false, &capacity_last_pin, &acquired));
+	generation = capacity_last_pin.binding_generation;
+	slot = capacity_last_pin.registry_slot;
+	UT_ASSERT(slot >= 3 * PCM_GRD_SYNC_RECLAIM_BUDGET);
+	for (int i = 0; i < FAKE_PCM_MAX_ENTRIES - 1; i++)
+		UT_ASSERT_EQ(cluster_pcm_lock_apply_disk_read_grant(make_tag(10000 + i), 0),
+					 PCM_GCS_TRANSITION_APPLIED);
+
+	release_pi_write_master_internal(old, false, false);
+	pcm_entry_ref_release(&capacity_last_pin);
+	UT_ASSERT_EQ(capacity_step(target, 1000), RESOURCE_X_BOOTSTRAP_ROUND_NO_CAPACITY);
+	UT_ASSERT(!pcm_entry_retire_classify_exact(&old, generation, &refusal));
+	UT_ASSERT(pcm_entry_ref_acquire(&old, false, &capacity_last_pin, &acquired));
+	UT_ASSERT(cluster_pcm_lock_pi_storage_snapshot_v1(old, &pi_storage_receipt_cut));
+	pi_storage_ack_cut = pi_storage_receipt_cut;
+	pi_storage_receipt_valid = true;
+	pi_ack_available = (1u << 2);
+	UT_ASSERT(cluster_pcm_lock_pi_storage_complete_v1((void *)&pi_receipt_fixture, NULL, NULL,
+													  0, &pi_acks[2], 1, &holders));
+	UT_ASSERT_EQ(holders, 1u << 2);
+	action = capacity_step(target, deadline);
+	UT_ASSERT_EQ(action, RESOURCE_X_BOOTSTRAP_ROUND_NO_CAPACITY);
+	capacity_target = target;
+	capacity_sleep_action = capacity_unpin_and_allocate;
+	capacity_elapsed_us = 100000;
+	capacity_sleep_calls = 0;
+	UT_ASSERT_EQ(capacity_consume(action, &caller, &deadline), RESOURCE_X_APPLY_APPLIED);
+	capacity_sleep_action = NULL;
+	UT_ASSERT_EQ(capacity_sleep_calls, 1);
+	UT_ASSERT_EQ(deadline - fake_pcm_clock_us, 900);
+
+	UT_ASSERT_EQ(capacity_step(target, deadline), RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST);
+	found = pcm_entry_ref_acquire(&old, false, &ref, &acquired);
+	UT_ASSERT(!found);
+	if (found)
+		pcm_entry_ref_release(&ref);
+	found = pcm_entry_ref_acquire(&target, false, &ref, &acquired);
+	UT_ASSERT(found);
+	if (found) {
+		UT_ASSERT_EQ(ref.registry_slot, slot);
+		UT_ASSERT(ref.binding_generation > generation);
+		pcm_entry_ref_release(&ref);
+	}
+	UT_ASSERT(!pcm_entry_try_retire_exact(&target, generation, PCM_RETIRE_REASON_BOUNDED_RECLAIM));
+	UT_ASSERT(!pcm_entry_try_retire_exact(&old, generation, PCM_RETIRE_REASON_BOUNDED_RECLAIM));
+	cluster_pcm_grd_lifecycle_stats_snapshot(&stats);
+	UT_ASSERT_EQ(stats.live_entries, FAKE_PCM_MAX_ENTRIES);
+	UT_ASSERT_EQ(stats.capacity_wait_count, 1);
+	UT_ASSERT_EQ(stats.reclaim_success_count, 1);
+	UT_ASSERT_EQ(ut_ereport_fired_count, 0);
+}
+
+/* Two dense shards and a partial final shard. Positive hints with retained
+ * PI must neither consume the clean binding nor starve its shard. */
+UT_TEST(released_shards_make_progress_past_indebted_hints)
+{
+	const uint32 capacity = 2 * PCM_GRD_SYNC_RECLAIM_BUDGET + 1;
+	BufferTag target = make_tag(20000);
+	PcmEntryRef ref;
+	PcmEntryAcquireResult acquired;
+	PcmGrdLifecycleStats stats;
+	bool allocated = false;
+
+	reset_fake_pcm_runtime(capacity);
+	cluster_node_id = fake_gcs_master_node = 0;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17), RESOURCE_X_APPLY_APPLIED);
+	for (uint32 i = 0; i < capacity; i++) {
+		BufferTag tag = make_tag(10000 + i);
+		uint32 slot;
+
+		UT_ASSERT_EQ(cluster_pcm_lock_apply_gcs_transition_result(tag, PCM_TRANS_N_TO_X, 0),
+					 PCM_GCS_TRANSITION_APPLIED);
+		UT_ASSERT(pcm_entry_ref_acquire(&tag, false, &ref, &acquired));
+		slot = ref.registry_slot;
+		pcm_entry_ref_release(&ref);
+		UT_ASSERT_EQ(cluster_pcm_lock_apply_gcs_transition_result(tag, PCM_TRANS_X_TO_N_RELEASE, 0),
+					 PCM_GCS_TRANSITION_APPLIED);
+		if (slot + 1 < capacity)
+			cluster_pcm_lock_pi_holder_note(tag, 0);
+	}
+	for (int attempt = 0; attempt < 3 && !allocated; attempt++) {
+		allocated = pcm_entry_ref_acquire(&target, true, &ref, &acquired);
+		if (!allocated)
+			UT_ASSERT_EQ(acquired, PCM_ENTRY_ACQUIRE_NO_CAPACITY);
+	}
+	UT_ASSERT(allocated);
+	if (allocated) {
+		UT_ASSERT_EQ(ref.registry_slot, capacity - 1);
+		pcm_entry_ref_release(&ref);
+	}
+	cluster_pcm_grd_lifecycle_stats_snapshot(&stats);
+	UT_ASSERT_EQ(stats.reclaim_success_count, 1);
+	UT_ASSERT_EQ(stats.live_entries, capacity);
 }
 
 UT_TEST(cold_entry_at_registry_64_waits_for_original_lmon)
@@ -475,9 +613,11 @@ UT_TEST(real_cached_x_eviction_preserves_unretired_pi)
 int
 main(void)
 {
-	UT_PLAN(16);
+	UT_PLAN(18);
 	UT_RUN(cold_entries_reclaim_within_original_sync_budget);
 	UT_RUN(full_directory_preserves_settled_history_until_release_is_proven);
+	UT_RUN(full_directory_reuses_released_writer_after_final_ack_and_unpin);
+	UT_RUN(released_shards_make_progress_past_indebted_hints);
 	UT_RUN(cold_entry_at_registry_64_waits_for_original_lmon);
 	UT_RUN(retirement_after_registration_is_not_lost);
 	UT_RUN(spurious_wakes_do_not_reclaim_active_x_or_expire_capacity_wait);

@@ -66,6 +66,7 @@
 #include "cluster/cluster_space_reservation.h"
 #include "miscadmin.h"
 #include "port/atomics.h" /* PGRAC: spec-2.30 D1 — pg_atomic_uint32/64 */
+#include "port/pg_bitutils.h"
 #include "portability/instr_time.h"
 #include "storage/backendid.h" /* PGRAC: spec-6.14 D9 amend — no-backend-identity guard */
 #include "storage/buf_internals.h"
@@ -957,6 +958,14 @@ static HTAB *cluster_pcm_htab = NULL;
 static ClusterPcmResourceXSlot *cluster_pcm_resource_x_slots = NULL;
 static ClusterPcmResourceXMasterState *cluster_pcm_resource_x_master_states = NULL;
 static ResourceXTraceEvent *pcm_rx_trace_events = NULL;
+/* One advisory bit per registry slot, grouped into 64-slot shards. */
+static pg_atomic_uint64 *pcm_released_slots = NULL;
+
+static inline uint32
+pcm_released_shards(uint32 capacity)
+{
+	return (capacity - 1) / 64 + 1;
+}
 /*
  * Resolved (post-HC62) entry count used by HTAB cap + accessor + errmsg.
  *	Set in cluster_pcm_grd_init from pcm_grd_effective_entries(true) ;
@@ -1816,6 +1825,25 @@ pcm_atomic_max_u64(pg_atomic_uint64 *value, uint64 candidate)
 		;
 }
 
+/* The entry lock serializes updates for one binding. Its bit survives
+ * transient pins and PI debt, and is cleared before the slot can be reused. */
+static void
+pcm_released_slot_hint(struct GrdEntry *entry, bool released)
+{
+	uint32 slot = entry->registry_slot;
+	uint64 bit = UINT64_C(1) << (slot % 64);
+	pg_atomic_uint64 *word;
+
+	if (slot >= (uint32)pcm_grd_effective || pcm_released_slots == NULL)
+		return;
+	word = &pcm_released_slots[slot / 64];
+	if (released) {
+		if (!(pg_atomic_read_u64(word) & bit))
+			pg_atomic_fetch_or_u64(word, bit);
+	} else if (pg_atomic_read_u64(word) & bit)
+		pg_atomic_fetch_and_u64(word, ~bit);
+}
+
 static bool
 pcm_entry_mark_quiescing_locked(struct GrdEntry *entry)
 {
@@ -1833,6 +1861,7 @@ pcm_entry_mark_quiescing_locked(struct GrdEntry *entry)
 		pcm_resource_x_reconfig_block();
 		return false;
 	}
+	pcm_released_slot_hint(entry, true);
 	pg_atomic_write_u32(&entry->lifecycle, PCM_ENTRY_QUIESCING);
 	return true;
 }
@@ -2417,6 +2446,7 @@ pcm_entry_try_retire_exact(const BufferTag *tag, uint64 binding_generation, PcmR
 	}
 	memset(state, 0, sizeof(*state));
 	pcm_resource_x_assert_zero_body(state);
+	pcm_released_slot_hint(entry, false);
 	registry_slot->retired_authority_generation = authority_generation;
 	pg_write_barrier();
 	registry_slot->state = PCM_REGISTRY_TOMBSTONE;
@@ -7569,6 +7599,7 @@ pcm_transition_apply_internal(struct GrdEntry *entry, PcmLockTransition trans, i
 		ConditionVariableBroadcast(&entry->wait_cv);
 	}
 
+	pcm_released_slot_hint(entry, pg_atomic_read_u32(&entry->master_state) == PCM_STATE_N);
 	entry->last_transition_at = GetCurrentTimestamp();
 	pg_atomic_fetch_add_u64(&entry->transition_count_local, 1);
 }
@@ -10081,6 +10112,7 @@ cluster_pcm_grd_shmem_size(void)
 	sz = MAXALIGN(sizeof(ClusterPcmShared));
 	sz = add_size(sz, mul_size((Size)eff, sizeof(ClusterPcmResourceXSlot)));
 	sz = add_size(sz, mul_size((Size)eff, sizeof(ClusterPcmResourceXMasterState)));
+	sz = add_size(sz, mul_size(pcm_released_shards(eff), sizeof(pg_atomic_uint64)));
 	sz = add_size(sz, mul_size(pcm_rx_trace_capacity(eff), sizeof(ResourceXTraceEvent)));
 	sz = add_size(sz, hash_estimate_size((Size)eff, sizeof(struct GrdEntry)));
 	return sz;
@@ -10109,6 +10141,8 @@ cluster_pcm_grd_init(void)
 						   mul_size((Size)pcm_grd_effective, sizeof(ClusterPcmResourceXSlot)));
 	header_size = add_size(
 		header_size, mul_size((Size)pcm_grd_effective, sizeof(ClusterPcmResourceXMasterState)));
+	header_size = add_size(header_size, mul_size(pcm_released_shards(pcm_grd_effective),
+												 sizeof(pg_atomic_uint64)));
 	header_size = add_size(header_size, mul_size(pcm_rx_trace_capacity(pcm_grd_effective),
 												 sizeof(ResourceXTraceEvent)));
 
@@ -10123,6 +10157,8 @@ cluster_pcm_grd_init(void)
 														sizeof(ClusterPcmResourceXSlot)));
 	pcm_rx_trace_events
 		= (ResourceXTraceEvent *)(cluster_pcm_resource_x_master_states + pcm_grd_effective);
+	pcm_released_slots = (pg_atomic_uint64 *)(pcm_rx_trace_events
+											  + pcm_rx_trace_capacity(pcm_grd_effective));
 
 	if (!found) {
 		/*
@@ -10131,6 +10167,8 @@ cluster_pcm_grd_init(void)
 		 * by HC60 apply-fail-closed.
 		 */
 		memset(ClusterPcm, 0, header_size);
+		for (uint32 shard = 0; shard < pcm_released_shards(pcm_grd_effective); shard++)
+			pg_atomic_init_u64(&pcm_released_slots[shard], 0);
 #ifdef USE_ASSERT_CHECKING
 		/* Establish EMPTY once; do not revalidate whole bodies in scans. */
 		for (int slot = 0; slot < pcm_grd_effective; slot++)
@@ -10580,11 +10618,56 @@ pcm_get_or_create_entry_under_htab_lock(BufferTag tag, PcmEntryAcquireResult *re
 	return entry;
 }
 
+/* The caller has dropped the directory lock after a full allocation probe.
+ * Prefer released bindings across shards, then spend the remaining budget
+ * on the ordinary scan. Only the exact retire owner can free a slot. */
+static void
+pcm_reclaim_for_allocation(void)
+{
+	static uint32 next_shard;
+	uint32 shards = pcm_released_shards(pcm_grd_effective);
+	uint32 first = next_shard % shards;
+	uint32 budget = PCM_GRD_SYNC_RECLAIM_BUDGET;
+	PcmReclaimBatch batch;
+
+	/* Each shard eventually goes first, even when earlier shards contain
+	 * enough pinned or indebted bindings to exhaust this call's budget. */
+	next_shard = first + 1;
+	for (uint32 i = 0; i < shards && budget > 0; i++) {
+		uint32 shard = (first + i) % shards;
+		uint64 bits = pg_atomic_read_u64(&pcm_released_slots[shard]);
+
+		while (bits != 0 && budget > 0) {
+			int offset = pg_rightmost_one_pos64(bits);
+			uint64 bit = UINT64_C(1) << offset;
+			uint32 slot = shard * 64 + offset;
+			BufferTag tag;
+			uint64 generation = 0;
+
+			bits &= ~bit;
+			budget--;
+			if (slot >= (uint32)pcm_grd_effective)
+				continue;
+			LWLockAcquire(&ClusterPcm->htab_lock.lock, LW_SHARED);
+			if ((pg_atomic_read_u64(&pcm_released_slots[shard]) & bit)
+				&& cluster_pcm_resource_x_slots[slot].state == PCM_REGISTRY_LIVE) {
+				tag = cluster_pcm_resource_x_slots[slot].tag;
+				generation = cluster_pcm_resource_x_slots[slot].binding_generation;
+			}
+			LWLockRelease(&ClusterPcm->htab_lock.lock);
+			if (generation != 0
+				&& pcm_entry_try_retire_exact(&tag, generation, PCM_RETIRE_REASON_BOUNDED_RECLAIM))
+				return;
+		}
+	}
+	if (budget > 0)
+		(void)cluster_pcm_lock_reclaim_bounded(budget, &batch);
+}
+
 bool
 pcm_entry_ref_acquire(const BufferTag *tag, bool create, PcmEntryRef *out,
 					  PcmEntryAcquireResult *result)
 {
-	PcmReclaimBatch reclaim_batch;
 	struct GrdEntry *entry;
 	bool found;
 	bool capacity_retried = false;
@@ -10630,7 +10713,7 @@ retry_create:
 		if (*result == PCM_ENTRY_ACQUIRE_NO_CAPACITY && !capacity_retried) {
 			capacity_retried = true;
 			pg_atomic_fetch_add_u64(&ClusterPcm->reclaim_capacity_retry_count, 1);
-			(void)cluster_pcm_lock_reclaim_bounded(PCM_GRD_SYNC_RECLAIM_BUDGET, &reclaim_batch);
+			pcm_reclaim_for_allocation();
 			goto retry_create;
 		}
 		if (*result == PCM_ENTRY_ACQUIRE_NO_CAPACITY && capacity_retried)
@@ -12756,8 +12839,9 @@ pcm_resource_x_role_pending_locked(struct GrdEntry *entry,
 		if (state->requester_settlement_intent.slot.state != RESOURCE_X_INTENT_SLOT_EMPTY)
 			local = true;
 		if (!pcm_resource_x_requester_join_empty_locked(&state->requester_join)) {
-			PCM_PENDING_NOTE(CLUSTER_PCM_PI_PENDING_REQUESTER_JOIN);
 			ResourceXDecodedFrame grant, image;
+
+			PCM_PENDING_NOTE(CLUSTER_PCM_PI_PENDING_REQUESTER_JOIN);
 			if (!pcm_resource_x_requester_join_decode_locked(&state->requester_join, &grant,
 															 &image))
 				local = directory = true;

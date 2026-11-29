@@ -47,6 +47,7 @@
 #include "cluster/cluster_buffer_desc.h" /* PcmState (1.6) */
 #include "cluster/cluster_clean_leave.h"
 #include "cluster/cluster_content_trace.h"
+#include "cluster/cluster_epoch.h"
 #include "cluster/cluster_cssd.h" /* spec-4.7a D4 — ClusterCssdPeerState for stub */
 #include "cluster/cluster_inject.h"
 #include "cluster/cluster_ic_tier1.h"
@@ -10315,12 +10316,12 @@ UT_TEST(test_resource_x_adapter_head_rebinds_only_before_assert)
 }
 
 static void
-setup_pi_write_master_with_holders(BufferTag tag, uint32 holders)
+setup_pi_write_master_in_pool(BufferTag tag, uint32 holders, int capacity)
 {
 	ResourceXDecodedFrame assertion, settlement;
 	ResourceXDurableProof durable = { 0 };
 	ResourceXMasterSnapshot snapshot;
-	reset_fake_pcm_runtime(4);
+	reset_fake_pcm_runtime(capacity);
 	cluster_node_id = 0;
 	cluster_shared_config = true;
 	pi_receipt_valid = false;
@@ -10379,10 +10380,16 @@ setup_pi_write_master_with_holders(BufferTag tag, uint32 holders)
 	pi_ack_cut = pi_receipt_cut;
 }
 
+static void
+setup_pi_write_master_with_holders(BufferTag tag, uint32 holders)
+{
+	setup_pi_write_master_in_pool(tag, holders, 4);
+}
+
 /* Build a valid local SETTLED directory record, then release its physical
  * N/X state.  The relation-role fixture uses this to prove that terminal
  * history remains directory debt without reopening local work. */
-static void
+static void pg_attribute_unused()
 setup_local_settled_terminal_without_physical(BufferTag tag)
 {
 	ResourceXDecodedFrame assertion, settlement;
