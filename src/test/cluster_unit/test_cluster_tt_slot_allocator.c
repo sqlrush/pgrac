@@ -2056,6 +2056,37 @@ UT_TEST(test_inventory_replaces_at_full_origin_occupancy_and_forgets_on_restart)
 	UT_ASSERT(!cluster_tt_inventory_count_staged(&key.scope, 20000, &count, &q));
 }
 
+UT_TEST(test_inventory_address_sequence_tracks_writers_and_bank_startup)
+{
+	ClusterTTInventoryImageKey key = inventory_key(1, 0);
+	ClusterTTInventoryWrite write = { 0 };
+	PGAlignedBlock image;
+	uint64 before, after;
+
+	inventory_start();
+	inventory_page(&image, &key, 501);
+	UT_ASSERT_EQ(cluster_tt_inventory_address_sequence(&key.scope, 1), 0);
+	UT_ASSERT(cluster_tt_inventory_begin(&key, &write));
+	UT_ASSERT(cluster_tt_inventory_finish(&write, &key, &image));
+	before = cluster_tt_inventory_address_sequence(&key.scope, 1);
+	UT_ASSERT_NE(before, UINT64_MAX);
+	UT_ASSERT(cluster_tt_inventory_begin(&key, &write));
+	UT_ASSERT_EQ(cluster_tt_inventory_address_sequence(&key.scope, 1), UINT64_MAX);
+	UT_ASSERT(cluster_tt_inventory_finish(&write, &key, &image));
+	after = cluster_tt_inventory_address_sequence(&key.scope, 1);
+	UT_ASSERT(after > before && after != UINT64_MAX);
+
+	/* Even a freshly resolved scope with the old numeric cutoff cannot
+	 * use a sequence left by a different postmaster. */
+	PgStartTime++;
+	UT_ASSERT_EQ(cluster_tt_inventory_address_sequence(&key.scope, 1), UINT64_MAX);
+	key.scope.startup_time = PgStartTime;
+	UT_ASSERT_EQ(cluster_tt_inventory_address_sequence(&key.scope, 1), UINT64_MAX);
+	PgStartTime--;
+	key.scope.startup_time = PgStartTime;
+	UT_ASSERT_EQ(cluster_tt_inventory_address_sequence(&key.scope, 1), after);
+}
+
 UT_TEST(test_inventory_open_writer_and_old_cycle_cannot_supply_a_cut)
 {
 	ClusterTTInventoryImageKey first = inventory_key(1, 0);
@@ -2369,7 +2400,7 @@ UT_TEST(test_capacity_real_tt_producers_and_noop)
 int
 main(void)
 {
-	UT_PLAN(79);
+	UT_PLAN(80);
 	UT_RUN(test_inventory_indexes_and_replaces_each_slot_layout);
 	UT_RUN(test_inventory_rejects_unqualified_slot_layouts);
 	UT_RUN(test_inventory_counts_within_descriptor_and_verifies_exact_file_slot);
@@ -2378,6 +2409,7 @@ main(void)
 	UT_RUN(test_inventory_replaces_at_full_origin_occupancy_and_forgets_on_restart);
 	UT_RUN(test_inventory_xid_duplicates_survive_rollover_until_qualified_replacement);
 	UT_RUN(test_inventory_scope_comes_from_recovery_end);
+	UT_RUN(test_inventory_address_sequence_tracks_writers_and_bank_startup);
 	UT_RUN(test_inventory_open_writer_and_old_cycle_cannot_supply_a_cut);
 	UT_RUN(test_inventory_original_recycle_horizon);
 	UT_RUN(test_inventory_old_image_survives_allocator_rollover);

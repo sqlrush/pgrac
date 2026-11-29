@@ -234,6 +234,11 @@ static int unpin_calls;
 static int empty_calls;
 static int root_resolve_calls;
 static bool missing_inventory_scope;
+static uint64 inventory_sequence;
+static uint64 inventory_sequence_after_read;
+static bool change_sequence_at_note;
+static bool change_sequence_at_file_check;
+static int sequence_reads_before_epoch_change;
 static SCN image_recycle_horizon;
 static uint64 image_recycle_epoch;
 static PGAlignedBlock image_recycle_page;
@@ -900,6 +905,7 @@ cluster_undo_smgr_read_block(ClusterUndoPathIntent intent pg_attribute_unused(),
 	if (!fake_smgr_read_ok)
 		return false;
 	memcpy(buf, fake_disk_page, BLCKSZ);
+	inventory_sequence = inventory_sequence_after_read;
 	if (next_header_image != NULL) {
 		memcpy(fake_disk_page, next_header_image, BLCKSZ);
 		next_header_image = NULL;
@@ -921,6 +927,8 @@ cluster_undo_smgr_owner_header_file(ClusterUndoPathIntent intent, uint32 segment
 	UT_ASSERT_EQ(intent, CLUSTER_UNDO_PATH_RUNTIME_SHARED);
 	UT_ASSERT_EQ(owner, 1);
 	UT_ASSERT_EQ(segment, 1);
+	if (change_sequence_at_file_check && file->exists)
+		inventory_sequence++;
 	if (file_initially_replaced || (file_changed_after_read && file->exists))
 		return false;
 	*file = (ClusterUndoSmgrRecoveryFileV1){ .exists = true,
@@ -972,6 +980,18 @@ cluster_tt_inventory_local_scope(const ClusterUndoBlock0ResolvedRoot *root,
 	return true;
 }
 
+uint64
+cluster_tt_inventory_address_sequence(const ClusterTTInventoryScope *scope, uint32 segment_id)
+{
+	UT_ASSERT(held_test_pins > 0);
+	UT_ASSERT(cluster_undo_block0_root_matches(&scope->root, &fake_resolved_root));
+	UT_ASSERT_EQ(scope->owner_instance, cluster_node_id + 1);
+	UT_ASSERT_EQ(segment_id, 1);
+	if (sequence_reads_before_epoch_change > 0 && --sequence_reads_before_epoch_change == 0)
+		fake_epoch++;
+	return inventory_sequence;
+}
+
 SCN
 cluster_tt_inventory_recycle_horizon(const ClusterTTInventoryImageKey *key, uint64 epoch,
 									 const char image[BLCKSZ])
@@ -979,6 +999,8 @@ cluster_tt_inventory_recycle_horizon(const ClusterTTInventoryImageKey *key, uint
 	UT_ASSERT(held_test_pins > 0);
 	UT_ASSERT_EQ(key->segment_id, 1);
 	UT_ASSERT_EQ(key->file.inode, 20);
+	if (change_sequence_at_note)
+		inventory_sequence++;
 	return epoch == image_recycle_epoch && memcmp(image_recycle_page.data, image, BLCKSZ) == 0
 			   ? image_recycle_horizon
 			   : InvalidScn;
@@ -1341,6 +1363,10 @@ reset_fixture(void)
 	noted_recycle_horizon = InvalidScn;
 	image_recycle_horizon = InvalidScn;
 	missing_inventory_scope = false;
+	inventory_sequence = inventory_sequence_after_read = 0;
+	change_sequence_at_note = false;
+	change_sequence_at_file_check = false;
+	sequence_reads_before_epoch_change = 0;
 	check_recycle_bound_before_publication = false;
 	last_flush_lsn = InvalidXLogRecPtr;
 	memset(last_flush_successor, 0, sizeof(last_flush_successor));
@@ -4332,16 +4358,29 @@ typedef enum SegmentPublication {
 	REUSE_GENERATION
 } SegmentPublication;
 
-/* Change the contents of the same named file after the first canonical read.
- * For retry and rebirth, establish the original note via the real mark path. */
+typedef enum RecycleObservationChange {
+	LAST_SLOT,
+	RECORD_DRAIN,
+	PAGE_TAIL,
+	READ_FAILURE,
+	CLOSE_RETENTION,
+	WRITER_AT_ENTRY,
+	WRITER_AT_EXIT,
+	WRITER_FINISHED,
+	WRITER_AT_FILE_CHECK,
+	EPOCH_AT_FINAL_SEQUENCE
+} RecycleObservationChange;
+
+/* Exercise the original marking path to establish the note for both retry
+ * and rebirth before changing the selected observation. */
 static void
-check_final_recycle_image(SegmentPublication operation)
+check_final_recycle_image(SegmentPublication operation, RecycleObservationChange first,
+						  RecycleObservationChange last)
 {
-	enum { LAST_SLOT, RECORD_DRAIN, PAGE_TAIL, READ_FAILURE, CLOSE_RETENTION };
 	ClusterUndoBlock0LogicalKey key = test_key(1);
 	ClusterUndoBlock0Generation generation = { true, 7 };
 
-	for (int change = LAST_SLOT; change <= CLOSE_RETENTION; change++) {
+	for (RecycleObservationChange change = first; change <= last; change++) {
 		PGAlignedBlock changed, resident, successor;
 		UndoSegmentHeaderData *header = (UndoSegmentHeaderData *)changed.data;
 		int initial_marks;
@@ -4385,6 +4424,33 @@ check_final_recycle_image(SegmentPublication operation)
 			expected_mark = CLUSTER_UNDO_BLOCK0_RECYCLE_FAILED;
 			expected_reuse = CLUSTER_UNDO_BLOCK0_IO_ERROR;
 			break;
+		case WRITER_AT_ENTRY:
+			/* The same unavailable sequence at both ends is not a usable cut. */
+			inventory_sequence = inventory_sequence_after_read = UINT64_MAX;
+			expected_reuse = CLUSTER_UNDO_BLOCK0_AUTHORITY_DENIED;
+			break;
+		case WRITER_AT_EXIT:
+			inventory_sequence_after_read = UINT64_MAX;
+			expected_reuse = CLUSTER_UNDO_BLOCK0_AUTHORITY_DENIED;
+			break;
+		case WRITER_FINISHED:
+			/* Same file and bytes. Cover both the header read and the last
+			 * original-note lookup before repair or rebirth. */
+			if (operation == MARK_RECYCLABLE)
+				inventory_sequence_after_read = inventory_sequence + 2;
+			else
+				change_sequence_at_note = true;
+			expected_reuse = CLUSTER_UNDO_BLOCK0_AUTHORITY_DENIED;
+			break;
+		case WRITER_AT_FILE_CHECK:
+			change_sequence_at_file_check = true;
+			expected_reuse = CLUSTER_UNDO_BLOCK0_AUTHORITY_DENIED;
+			break;
+		case EPOCH_AT_FINAL_SEQUENCE:
+			sequence_reads_before_epoch_change = 2;
+			expected_mark = CLUSTER_UNDO_BLOCK0_RECYCLE_FAILED;
+			expected_reuse = CLUSTER_UNDO_BLOCK0_AUTHORITY_DENIED;
+			break;
 		case CLOSE_RETENTION:
 			reads_before_retention_closes = 2;
 			expected_reuse = CLUSTER_UNDO_BLOCK0_AUTHORITY_DENIED;
@@ -4418,17 +4484,23 @@ check_final_recycle_image(SegmentPublication operation)
 
 UT_TEST(test_recycle_rechecks_complete_disk_candidate_before_mark)
 {
-	check_final_recycle_image(MARK_RECYCLABLE);
+	check_final_recycle_image(MARK_RECYCLABLE, LAST_SLOT, CLOSE_RETENTION);
 }
 
 UT_TEST(test_recycle_rechecks_complete_disk_candidate_before_repair)
 {
-	check_final_recycle_image(SYNC_RECYCLABLE);
+	check_final_recycle_image(SYNC_RECYCLABLE, LAST_SLOT, CLOSE_RETENTION);
 }
 
 UT_TEST(test_reuse_rechecks_complete_disk_candidate_before_rebirth)
 {
-	check_final_recycle_image(REUSE_GENERATION);
+	check_final_recycle_image(REUSE_GENERATION, LAST_SLOT, CLOSE_RETENTION);
+}
+
+UT_TEST(test_segment_publication_requires_stable_inventory_and_membership)
+{
+	for (SegmentPublication operation = MARK_RECYCLABLE; operation <= REUSE_GENERATION; operation++)
+		check_final_recycle_image(operation, WRITER_AT_ENTRY, EPOCH_AT_FINAL_SEQUENCE);
 }
 
 static void
@@ -4679,7 +4751,7 @@ UT_TEST(test_capacity_xcur_scope_cancel_error_and_scur)
 int
 main(void)
 {
-	UT_PLAN(113);
+	UT_PLAN(114);
 	UT_RUN(test_lifecycle_rejects_replaced_file_before_already_or_wal);
 	UT_RUN(test_recycle_retry_checks_durable_predecessor_before_repair);
 	UT_RUN(test_recyclable_segment_needs_its_own_note);
@@ -4784,6 +4856,7 @@ main(void)
 	UT_RUN(test_recycle_rechecks_complete_disk_candidate_before_mark);
 	UT_RUN(test_recycle_rechecks_complete_disk_candidate_before_repair);
 	UT_RUN(test_reuse_rechecks_complete_disk_candidate_before_rebirth);
+	UT_RUN(test_segment_publication_requires_stable_inventory_and_membership);
 	UT_RUN(test_retention_off_before_mark);
 	UT_RUN(test_retention_lost_before_mark);
 	UT_RUN(test_retention_off_before_already);

@@ -2182,7 +2182,12 @@ cluster_tt_inventory_address_sequence(const ClusterTTInventoryScope *scope, uint
 	if (inventory_address_namespace(scope, segment_id) == 0)
 		return sequence;
 	LWLockAcquire(&bank->lock, LW_SHARED);
-	if (bank->active_writers == 0 && bank->sequence < UINT64_MAX - 1)
+	/* A pristine bank can supply zero before its first writer. Once bound,
+	 * its sequence belongs to the startup and origin that published it. */
+	if (bank->active_writers == 0 && bank->sequence < UINT64_MAX - 1
+		&& ((bank->sequence == 0 && bank->startup_time == 0)
+			|| (bank->startup_time == scope->startup_time && bank->cycle == scope->cycle
+				&& bank->owner_instance == scope->owner_instance)))
 		sequence = bank->sequence;
 	LWLockRelease(&bank->lock);
 	return sequence;
