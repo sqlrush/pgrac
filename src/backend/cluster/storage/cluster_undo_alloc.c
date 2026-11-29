@@ -68,6 +68,22 @@
 extern int cluster_node_id;
 
 
+static bool
+undo_path_uses_shared_root(ClusterUndoPathIntent intent)
+{
+	return cluster_undo_path_uses_shared_root(intent, cluster_peer_mode_enabled(),
+											  cluster_undo_gcs_coherence);
+}
+
+int
+cluster_undo_runtime_shared_path_resolve(uint8 owner_instance, uint32 segment_id, char *buf,
+										 size_t buf_size)
+{
+	if (!undo_path_uses_shared_root(CLUSTER_UNDO_PATH_RUNTIME_SHARED))
+		return -1;
+	return cluster_shared_fs_undo_path_resolve(owner_instance, segment_id, buf, buf_size);
+}
+
 /*
  * cluster_undo_path_resolve
  *
@@ -148,8 +164,7 @@ cluster_undo_path_resolve(ClusterUndoPathIntent intent, uint8 owner_instance, ui
 	 * every non-coherent mode stay on the local DataDir (P1-3 / 裁决 A).  An
 	 * unset shared root on the shared branch fails closed (resolver -1).
 	 */
-	if (cluster_undo_path_uses_shared_root(intent, cluster_peer_mode_enabled(),
-										   cluster_undo_gcs_coherence))
+	if (undo_path_uses_shared_root(intent))
 		return cluster_shared_fs_undo_path_resolve(owner_instance, segment_id, buf, buf_size);
 
 	/* local DataDir: directory uses cluster_node_id (= owner_instance - 1) */
@@ -185,9 +200,7 @@ ensure_instance_subdir(uint8 owner_instance)
 	 * owners never reach the allocator (single-writer), so only the shared
 	 * branch differs from the pre-D2 local mkdir.
 	 */
-	if (cluster_undo_path_uses_shared_root(cluster_undo_intent_for_owner(owner_instance),
-										   cluster_peer_mode_enabled(),
-										   cluster_undo_gcs_coherence)) {
+	if (undo_path_uses_shared_root(cluster_undo_intent_for_owner(owner_instance))) {
 		if (cluster_shared_fs_undo_instance_dir_resolve(owner_instance, path, sizeof(path)) != 0)
 			ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 							errmsg("undo shared instance subdir unresolved: owner_instance=%u "

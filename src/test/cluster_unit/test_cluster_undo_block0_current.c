@@ -229,6 +229,8 @@ static int pin_calls;
 static int unpin_calls;
 static int empty_calls;
 static int root_resolve_calls;
+static bool observe_flush_inventory;
+static int flush_inventory_publications;
 static int frame_reserve_calls;
 static int frame_release_calls;
 static int provision_calls;
@@ -920,6 +922,50 @@ cluster_undo_block0_flush_sync(ClusterUndoBlock0Pin *pin, const char *successor_
 	memcpy(last_flush_successor, successor_page, BLCKSZ);
 	memcpy(fake_pin_page, successor_page, BLCKSZ);
 	memcpy(fake_disk_page, successor_page, BLCKSZ);
+}
+
+bool
+cluster_tt_inventory_local_scope(const ClusterUndoBlock0ResolvedRoot *root,
+								 ClusterTTInventoryScope *scope)
+{
+	if (!observe_flush_inventory)
+		return false;
+	scope->root = *root;
+	scope->owner_instance = cluster_node_id + 1;
+	return true;
+}
+
+void
+cluster_undo_block0_flush_sync_inventory(ClusterUndoBlock0Pin *pin, const char *successor,
+										 XLogRecPtr lsn, bool fsync_parent,
+										 ClusterTTInventoryFlush *flush)
+{
+	UT_ASSERT_EQ(pin->mode, CLUSTER_UNDO_BLOCK0_EXCLUSIVE);
+	UT_ASSERT_EQ(pin->logical.segment_id, flush->write.expected.segment_id);
+	cluster_undo_block0_flush_sync(pin, successor, lsn, fsync_parent);
+	pin->observed_generation
+		= (ClusterUndoBlock0Generation){ true,
+										 ((const UndoSegmentHeaderData *)successor)->wrap_count };
+	flush->written = true;
+	flush->write.owner = &flush->write;
+}
+
+void
+cluster_undo_smgr_finish_inventory_header(ClusterTTInventoryFlush *flush,
+										  const ClusterUndoBlock0ResolvedRoot *root,
+										  const ClusterUndoBlock0Generation *generation,
+										  const PGAlignedBlock *resident)
+{
+	if (flush->write.owner == &flush->write && root != NULL) {
+		UT_ASSERT(pin_calls > unpin_calls);
+		UT_ASSERT(cluster_undo_block0_root_matches(root, &flush->write.expected.scope.root));
+		UT_ASSERT(
+			cluster_undo_block0_generation_matches(generation, &flush->write.expected.generation));
+		UT_ASSERT(resident->data == fake_pin_page);
+		UT_ASSERT_EQ(memcmp(resident->data, fake_disk_page, BLCKSZ), 0);
+		flush_inventory_publications++;
+	}
+	flush->write.owner = NULL;
 }
 
 XLogRecPtr
@@ -3447,6 +3493,8 @@ UT_TEST(test_live_owner_lifecycle_mutation_flushes_exact_same_generation_success
 	UndoSegmentHeaderData *after = (UndoSegmentHeaderData *)successor.data;
 
 	reset_fixture();
+	observe_flush_inventory = true;
+	flush_inventory_publications = 0;
 	fake_modifier_side = CLUSTER_SEMANTIC_TARGET_SIDE;
 	fake_master = cluster_node_id;
 	fake_grant_action = CLUSTER_GRD_GRANT_NOW;
@@ -3467,6 +3515,18 @@ UT_TEST(test_live_owner_lifecycle_mutation_flushes_exact_same_generation_success
 	UT_ASSERT_EQ(memcmp(last_flush_successor, successor.data, BLCKSZ), 0);
 	UT_ASSERT_EQ(reuse_wal_calls, 0);
 	UT_ASSERT_EQ(recycle_wal_calls, 0);
+	UT_ASSERT_EQ(flush_inventory_publications, 1);
+
+	/* Withdraw root evidence only after the original write becomes durable. */
+	memcpy(fake_disk_page, predecessor.data, BLCKSZ);
+	memcpy(fake_pin_page, predecessor.data, BLCKSZ);
+	fake_root_resolve_success_limit = root_resolve_calls + 2;
+	UT_ASSERT_EQ(cluster_undo_block0_current_live_owner_mutate_exact(
+					 &key, &expected, predecessor.data, successor.data, 1000),
+				 CLUSTER_UNDO_BLOCK0_OK);
+	UT_ASSERT_EQ(flush_sync_calls, 2);
+	UT_ASSERT_EQ(flush_inventory_publications, 1);
+	observe_flush_inventory = false;
 }
 
 UT_TEST(test_fresh_open_and_recovered_open_allow_first_segment_activation)

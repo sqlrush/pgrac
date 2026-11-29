@@ -87,15 +87,10 @@ static uint64 provision_temp_counter = 0;
 
 /* Backend-local, stack-owned registrations. A FATAL takes the shmem exit
  * path without unwinding PG_FINALLY. Retire these before the bank detaches. */
-typedef struct SmgrHeaderInventoryWrite {
-	ClusterTTInventoryWrite write;
-	struct SmgrHeaderInventoryWrite *previous;
-} SmgrHeaderInventoryWrite;
-
-static SmgrHeaderInventoryWrite *active_header_writer;
+static ClusterTTInventoryFlush *active_header_writer;
 
 static void
-header_inventory_end(SmgrHeaderInventoryWrite *writer)
+header_inventory_end(ClusterTTInventoryFlush *writer)
 {
 	if (active_header_writer == writer) {
 		int saved_errno = errno;
@@ -501,31 +496,37 @@ cluster_undo_smgr_read_block(ClusterUndoPathIntent intent, uint32 segment_id, ui
  * generation. Invalidate even on ERROR; only the original owner may restage
  * a qualified image after its entire canonical update has completed. */
 static void
+header_inventory_register(const ClusterTTInventoryImageKey *key, ClusterTTInventoryFlush *writer)
+{
+	cluster_undo_smgr_ensure_exit_hook();
+	if (cluster_tt_inventory_begin(key, &writer->write)) {
+		writer->previous = active_header_writer;
+		active_header_writer = writer;
+	}
+}
+
+static void
 header_inventory_begin(ClusterUndoPathIntent intent, uint32 segment_id, uint8 owner_instance,
-					   SmgrHeaderInventoryWrite *writer)
+					   ClusterTTInventoryFlush *writer)
 {
 	ClusterTTInventoryImageKey key = { .segment_id = segment_id };
 
 	if ((intent != CLUSTER_UNDO_PATH_RUNTIME_SHARED && intent != CLUSTER_UNDO_PATH_RECOVERY_SHARED)
 		|| cluster_node_id < 0 || owner_instance != cluster_node_id + 1)
 		return;
-	cluster_undo_smgr_ensure_exit_hook();
-	if (cluster_tt_inventory_begin(&key, &writer->write)) {
-		writer->previous = active_header_writer;
-		active_header_writer = writer;
-	}
+	header_inventory_register(&key, writer);
 }
 
 static bool cluster_undo_smgr_write_block_capacity_body(ClusterUndoPathIntent intent,
 														uint32 segment_id, uint8 owner_instance,
 														uint32 block_no, const char *buf,
-														bool do_fsync);
+														bool do_fsync, int fd);
 
 bool
 cluster_undo_smgr_write_block(ClusterUndoPathIntent intent, uint32 segment_id, uint8 owner_instance,
 							  uint32 block_no, const char *buf, bool do_fsync)
 {
-	SmgrHeaderInventoryWrite writer;
+	ClusterTTInventoryFlush writer;
 	bool header = buf != NULL && block_no == 0;
 	volatile bool entered = false;
 	bool result;
@@ -538,7 +539,7 @@ cluster_undo_smgr_write_block(ClusterUndoPathIntent intent, uint32 segment_id, u
 	{
 		entered = cluster_undo_capacity_write_scope_begin();
 		result = cluster_undo_smgr_write_block_capacity_body(intent, segment_id, owner_instance,
-															 block_no, buf, do_fsync);
+															 block_no, buf, do_fsync, -1);
 	}
 	PG_FINALLY();
 	{
@@ -553,9 +554,8 @@ cluster_undo_smgr_write_block(ClusterUndoPathIntent intent, uint32 segment_id, u
 static bool
 cluster_undo_smgr_write_block_capacity_body(ClusterUndoPathIntent intent, uint32 segment_id,
 											uint8 owner_instance, uint32 block_no, const char *buf,
-											bool do_fsync)
+											bool do_fsync, int fd)
 {
-	int fd;
 	off_t offset;
 	ssize_t nwritten;
 	bool ok = true;
@@ -564,7 +564,8 @@ cluster_undo_smgr_write_block_capacity_body(ClusterUndoPathIntent intent, uint32
 
 	if (buf == NULL || block_no >= UNDO_BLOCKS_PER_SEGMENT)
 		return false;
-	fd = get_segment_fd(intent, segment_id, owner_instance);
+	if (fd < 0)
+		fd = get_segment_fd(intent, segment_id, owner_instance);
 	if (fd < 0)
 		return false;
 	if (block_no == 0) {
@@ -590,6 +591,67 @@ cluster_undo_smgr_write_block_capacity_body(ClusterUndoPathIntent intent, uint32
 	return ok;
 }
 
+
+/* The pinned owner has already read the predecessor. Match that open file
+ * against the canonical shared name; a cached fd alone can survive rename.
+ * A miss only disqualifies the inventory copy, never the original write. */
+static bool
+header_inventory_file(const ClusterTTInventoryImageKey *key, ClusterUndoSmgrRecoveryFileV1 *file)
+{
+	char path[MAXPGPATH];
+	struct stat named;
+
+	return cached_fd >= 0 && cached_fd_intent == CLUSTER_UNDO_PATH_RUNTIME_SHARED
+		   && cached_fd_segment == key->segment_id && cached_fd_owner == key->scope.owner_instance
+		   && key->scope.root.intent == cached_fd_intent
+		   && cluster_undo_runtime_shared_path_resolve(cached_fd_owner, cached_fd_segment, path,
+													   sizeof(path))
+				  == 0
+		   && lstat(path, &named) == 0 && S_ISREG(named.st_mode)
+		   && named.st_size == UNDO_SEGMENT_SIZE_BYTES && undo_recovery_file_stat(cached_fd, file)
+		   && file->device == (uint64)named.st_dev && file->inode == (uint64)named.st_ino
+		   && file->size == UNDO_SEGMENT_SIZE_BYTES;
+}
+
+bool
+cluster_undo_smgr_write_inventory_header(ClusterTTInventoryFlush *flush,
+										 const PGAlignedBlock *image)
+{
+	ClusterTTInventoryImageKey key = flush->write.expected;
+
+	if (!header_inventory_file(&key, &key.file))
+		return cluster_undo_smgr_write_block(key.scope.root.intent, key.segment_id,
+											 key.scope.owner_instance, 0, image->data, true);
+	header_inventory_register(&key, flush);
+	/* The resident flush owns the capacity scope, fsync, and eventual install. */
+	flush->written = cluster_undo_smgr_write_block_capacity_body(
+		key.scope.root.intent, key.segment_id, key.scope.owner_instance, 0, image->data, true,
+		cached_fd);
+	return flush->written;
+}
+
+void
+cluster_undo_smgr_finish_inventory_header(ClusterTTInventoryFlush *flush,
+										  const ClusterUndoBlock0ResolvedRoot *root,
+										  const ClusterUndoBlock0Generation *generation,
+										  const PGAlignedBlock *resident)
+{
+	ClusterTTInventoryImageKey final;
+	int saved_errno = errno;
+
+	if (flush == NULL || active_header_writer != flush)
+		return;
+	final = flush->write.expected;
+	if (flush->written && root != NULL && generation != NULL && resident != NULL
+		&& cluster_tt_inventory_local_scope(root, &final.scope)
+		&& header_inventory_file(&final, &final.file)) {
+		final.generation = *generation;
+		cluster_tt_inventory_finish(&flush->write, &final, resident);
+		active_header_writer = flush->previous;
+	} else
+		header_inventory_end(flush);
+	errno = saved_errno;
+}
 
 /*
  * cluster_undo_smgr_read_header_bytes / _write_header_bytes (spec-3.11 D2)
@@ -671,7 +733,7 @@ static bool
 smgr_write_header_range(bool open_cached, int fd, ClusterUndoPathIntent intent, uint32 segment_id,
 						uint8 owner_instance, uint32 offset, const char *buf, uint32 len)
 {
-	SmgrHeaderInventoryWrite writer = { 0 };
+	ClusterTTInventoryFlush writer = { 0 };
 	volatile bool entered = false;
 	bool result;
 

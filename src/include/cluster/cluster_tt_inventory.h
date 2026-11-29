@@ -36,6 +36,25 @@ typedef struct ClusterTTInventoryWrite {
 	struct ClusterTTInventoryWrite *owner;
 } ClusterTTInventoryWrite;
 
+/* A live CURRENT owner carries the physical writer through its resident
+ * installation. The caller must retire it on all exits before dropping X. */
+typedef struct ClusterTTInventoryFlush {
+	ClusterTTInventoryWrite write;
+	struct ClusterTTInventoryFlush *previous;
+	bool written;
+} ClusterTTInventoryFlush;
+
+extern void cluster_undo_block0_flush_sync_inventory(ClusterUndoBlock0Pin *pin,
+													 const char *successor_page,
+													 XLogRecPtr required_wal_lsn, bool fsync_parent,
+													 ClusterTTInventoryFlush *flush);
+extern bool cluster_undo_smgr_write_inventory_header(ClusterTTInventoryFlush *flush,
+													 const PGAlignedBlock *image);
+extern void cluster_undo_smgr_finish_inventory_header(ClusterTTInventoryFlush *flush,
+													  const ClusterUndoBlock0ResolvedRoot *root,
+													  const ClusterUndoBlock0Generation *generation,
+													  const PGAlignedBlock *resident);
+
 /* The runtime owner resolves the root. Startup supplies the immutable cutoff. */
 extern bool cluster_tt_inventory_local_scope(const ClusterUndoBlock0ResolvedRoot *root,
 											 ClusterTTInventoryScope *scope);

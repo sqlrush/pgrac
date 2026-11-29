@@ -21,6 +21,15 @@
 #include "cluster/cluster_wait_trace.h"
 #include "cluster/cluster_xnode_profile.h"
 #include "cluster/cluster_storage_quorum.h"
+#include "cluster/cluster_tt_inventory.h"
+
+/* A fixture using a live CURRENT flush must supply its storage boundary. */
+bool __attribute__((weak))
+cluster_undo_smgr_write_inventory_header(ClusterTTInventoryFlush *flush pg_attribute_unused(),
+										 const PGAlignedBlock *image pg_attribute_unused())
+{
+	abort();
+}
 
 /* Profiling-aware product objects can link without a diagnostic backend.
  * Dedicated trace tests override these defaults with the real collector. */

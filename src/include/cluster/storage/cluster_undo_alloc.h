@@ -139,6 +139,10 @@ cluster_undo_intent_for_owner(uint8 owner_instance)
 }
 
 
+/* Positive only for the currently selected shared physical route. */
+extern int cluster_undo_runtime_shared_path_resolve(uint8 owner_instance, uint32 segment_id,
+													char *buf, size_t buf_size);
+
 /*
  * cluster_undo_path_resolve
  *	  Build the segment file path:

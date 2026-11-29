@@ -29,6 +29,7 @@
 #include "cluster/storage/cluster_undo_block0.h"
 #include "cluster/storage/cluster_undo_block0_current.h"
 #include "cluster/cluster_undo_smgr.h"
+#include "cluster/cluster_tt_inventory.h"
 #include "cluster/cluster_undo_segment_init.h"
 #include "port/atomics.h"
 #include "port/pg_pthread.h"
@@ -301,6 +302,18 @@ cluster_undo_smgr_write_block(ClusterUndoPathIntent intent pg_attribute_unused()
 			UT_ASSERT(cluster_undo_segment_header_seal(smgr_written_image));
 	}
 	return smgr_write_ok;
+}
+
+bool
+cluster_undo_smgr_write_inventory_header(ClusterTTInventoryFlush *flush,
+										 const PGAlignedBlock *image)
+{
+	const ClusterTTInventoryImageKey *key = &flush->write.expected;
+
+	UT_ASSERT_EQ(cluster_undo_segment_header_integrity(image->data), CLUSTER_UNDO_HEADER_VALID);
+	flush->written = cluster_undo_smgr_write_block(key->scope.root.intent, key->segment_id,
+												   key->scope.owner_instance, 0, image->data, true);
+	return flush->written;
 }
 
 ClusterUndoSmgrFinalState
@@ -1682,6 +1695,7 @@ UT_TEST(test_block0_flush_publishes_successor_generation)
 	char successor[BLCKSZ];
 	char copied[BLCKSZ];
 	PGAlignedBlock sealed;
+	ClusterTTInventoryFlush flush = { 0 };
 	char *page = NULL;
 
 	fresh_block0_region(1);
@@ -1692,7 +1706,15 @@ UT_TEST(test_block0_flush_publishes_successor_generation)
 				 CLUSTER_UNDO_BLOCK0_OK);
 	memcpy(successor, page, sizeof(successor));
 	((UndoSegmentHeaderData *)successor)->wrap_count = 3;
-	cluster_undo_block0_flush_sync(&pin, successor, InvalidXLogRecPtr, false);
+	flush.write.expected.scope.root = root;
+	flush.write.expected.scope.owner_instance = logical.owner_instance;
+	flush.write.expected.segment_id = logical.segment_id;
+	flush.write.expected.generation = new_generation;
+	header_caller_holds_lock = true;
+	header_caller_lock_mode = LW_EXCLUSIVE;
+	cluster_undo_block0_flush_sync_inventory(&pin, successor, InvalidXLogRecPtr, false, &flush);
+	header_caller_holds_lock = false;
+	UT_ASSERT(flush.written);
 	UT_ASSERT(pin.observed_generation.known);
 	UT_ASSERT_EQ(pin.observed_generation.value, 3);
 	cluster_undo_block0_unpin(&pin);
