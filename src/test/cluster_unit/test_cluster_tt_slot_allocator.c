@@ -1656,44 +1656,142 @@ UT_TEST(test_inventory_xid_duplicates_survive_rollover_until_qualified_replaceme
 	UT_ASSERT_EQ(q, 0);
 }
 
-UT_TEST(test_inventory_rejects_sealed_nonlegacy_slot_layouts)
+static void
+inventory_v2_page(PGAlignedBlock *page, const ClusterTTInventoryImageKey *key, TransactionId xid)
+{
+	UndoSegmentHeaderDataV2 *header = (UndoSegmentHeaderDataV2 *)page->data;
+	TTSlotV2 *last = &header->tt_slots[TT_SLOTS_PER_SEGMENT - 1];
+
+	UT_ASSERT(cluster_undo_segment_make_header_v2_bytes(key->segment_id, key->scope.owner_instance,
+														page->data));
+	header->wrap_count = key->generation.value;
+	header->segment_state = SEGMENT_ACTIVE;
+	header->tt_active_count = 1;
+	header->tt_slots[0]
+		= (TTSlotV2){ .xid = xid, .status = TT_SLOT_ACTIVE, .wrap = 1, .original_full_xid = xid };
+	*last = (TTSlotV2){ .xid = xid,
+						.status = TT_SLOT_COMMITTED,
+						.wrap = 2,
+						.commit_scn = 701,
+						.original_full_xid = (UINT64CONST(1) << 32) | xid };
+	UT_ASSERT(cluster_undo_segment_header_seal(page->data));
+}
+
+UT_TEST(test_inventory_indexes_and_replaces_each_slot_layout)
+{
+	ClusterTTInventoryImageKey first = inventory_key(1, 5);
+	ClusterTTInventoryImageKey other = inventory_key(2, 0);
+	ClusterTTInventoryWrite write = { 0 };
+	PGAlignedBlock image;
+	TTSlot slot;
+	uint16 count;
+	uint64 q;
+	uint64 original = UINT64_MAX;
+
+	inventory_start();
+	inventory_page(&image, &first, 901);
+	UT_ASSERT(cluster_tt_inventory_begin(&first, &write));
+	UT_ASSERT(cluster_tt_inventory_finish(&write, &first, &image));
+	UT_ASSERT(cluster_tt_inventory_read_candidate(&first, 0, 901, &slot, &original, &q));
+	UT_ASSERT_EQ(original, 0);
+	inventory_v2_page(&image, &other, 901);
+	UT_ASSERT(cluster_tt_inventory_begin(&other, &write));
+	UT_ASSERT(cluster_tt_inventory_finish(&write, &other, &image));
+	UT_ASSERT(cluster_tt_inventory_read_candidate(&other, 0, 901, &slot, &original, &q));
+	UT_ASSERT_EQ(slot.status, TT_SLOT_ACTIVE);
+	UT_ASSERT_EQ(original, 901);
+	/* Slot zero's FullXid occupies the legacy slot-one offset. */
+	UT_ASSERT(!cluster_tt_inventory_read_candidate(&other, 1, 901, &slot, &original, &q));
+	UT_ASSERT_EQ(original, 0);
+	UT_ASSERT_EQ(q, 0);
+	UT_ASSERT(cluster_tt_inventory_read_candidate(&other, 47, 901, &slot, &original, &q));
+	UT_ASSERT_EQ(original, (UINT64CONST(1) << 32) | 901);
+	UT_ASSERT_EQ(slot.commit_scn, 701);
+	UT_ASSERT(cluster_tt_inventory_count_staged(&first.scope, 901, &count, &q));
+	UT_ASSERT_EQ(count, 3);
+
+	/* Each replacement removes entries with the previous image's stride. */
+	first.generation.value++;
+	inventory_v2_page(&image, &first, 902);
+	UT_ASSERT(cluster_tt_inventory_begin(&first, &write));
+	UT_ASSERT(cluster_tt_inventory_finish(&write, &first, &image));
+	UT_ASSERT(cluster_tt_inventory_count_staged(&first.scope, 901, &count, &q));
+	UT_ASSERT_EQ(count, 2);
+	UT_ASSERT(cluster_tt_inventory_count_staged(&first.scope, 902, &count, &q));
+	UT_ASSERT_EQ(count, 2);
+	UT_ASSERT(!cluster_tt_inventory_count_staged(&first.scope, 948, &count, &q));
+
+	other.generation.value++;
+	inventory_page(&image, &other, 902);
+	UT_ASSERT(cluster_tt_inventory_begin(&other, &write));
+	UT_ASSERT(cluster_tt_inventory_finish(&write, &other, &image));
+	UT_ASSERT(!cluster_tt_inventory_count_staged(&other.scope, 901, &count, &q));
+	UT_ASSERT(cluster_tt_inventory_count_staged(&other.scope, 902, &count, &q));
+	UT_ASSERT_EQ(count, 3);
+}
+
+UT_TEST(test_inventory_rejects_unqualified_slot_layouts)
 {
 	ClusterTTInventoryImageKey key = inventory_key(1, 0);
 	ClusterTTInventoryWrite write = { 0 };
 	PGAlignedBlock image;
-	TTSlot observed;
+	UndoSegmentHeaderDataV2 *header = (UndoSegmentHeaderDataV2 *)image.data;
+	TTSlot slot;
 	uint16 count;
 	uint64 q;
 
 	inventory_start();
-	for (int variant = 0; variant < 2; variant++) {
-		const TransactionId xid = 901;
-		const uint64 original_full_xid = xid;
-		const uint16 stride = 40;
-
+	for (int variant = 0; variant < 11; variant++) {
 		inventory_page(&image, &key, 501);
 		UT_ASSERT(cluster_tt_inventory_begin(&key, &write));
 		UT_ASSERT(cluster_tt_inventory_finish(&write, &key, &image));
 
-		cluster_undo_segment_make_header_bytes(1, 1, image.data);
-		if (variant == 0) {
-			/* TT40 slot zero: the original FullXid at byte 144 would
-			 * be read as the next TT32 slot's short xid. */
-			image.data[57] = 2;
-			memcpy(image.data + 58, &stride, sizeof(stride));
-			memcpy(image.data + 112, &xid, sizeof(xid));
-			image.data[118] = TT_SLOT_ACTIVE;
-			memcpy(image.data + 144, &original_full_xid, sizeof(original_full_xid));
-		} else {
-			/* An unrecognized reserved byte also disqualifies TT32. */
-			image.data[63] = 1;
+		inventory_v2_page(&image, &key, 901);
+		switch (variant) {
+		case 0:
+			header->tt_layout_version++;
+			break;
+		case 1:
+			header->tt_slot_bytes = sizeof(TTSlot);
+			break;
+		case 2:
+			header->tt_layout_reserved = 1;
+			break;
+		case 3:
+			header->wrap_count++;
+			break;
+		case 4:
+			header->tt_slots[47].original_full_xid++;
+			break;
+		case 5:
+			header->tt_slots[46].wrap = 1; /* residual UNUSED */
+			break;
+		case 6:
+			header->tt_slots[47].flags = 0xff;
+			break;
+		case 7:
+			header->tt_slots[47].status = TT_SLOT_ABORTED; /* still has SCN */
+			break;
+		case 8:
+			cluster_undo_segment_make_header_bytes(1, 1, image.data);
+			image.data[63] = 1; /* unknown tag on an otherwise legacy page */
+			break;
+		case 9:
+			header->tt_next_free_slot = TT_SLOTS_PER_SEGMENT + 1;
+			break;
+		case 10:
+			header->pd_checksum = 0;
+			break;
 		}
-		UT_ASSERT(cluster_undo_segment_header_seal(image.data));
-		UT_ASSERT_EQ(cluster_undo_segment_header_integrity(image.data), CLUSTER_UNDO_HEADER_VALID);
+		if (variant != 10) {
+			UT_ASSERT(cluster_undo_segment_header_seal(image.data));
+			UT_ASSERT_EQ(cluster_undo_segment_header_integrity(image.data),
+						 CLUSTER_UNDO_HEADER_VALID);
+		}
 		UT_ASSERT(cluster_tt_inventory_begin(&key, &write));
 		UT_ASSERT(!cluster_tt_inventory_finish(&write, &key, &image));
-		UT_ASSERT(!cluster_tt_inventory_candidate(&key, 1, xid, &observed, &q));
-		UT_ASSERT(!cluster_tt_inventory_count_staged(&key.scope, xid, &count, &q));
+		UT_ASSERT(!cluster_tt_inventory_candidate(&key, 0, 901, &slot, &q));
+		UT_ASSERT(!cluster_tt_inventory_count_staged(&key.scope, 901, &count, &q));
 		UT_ASSERT(!cluster_tt_inventory_count_staged(&key.scope, 501, &count, &q));
 		UT_ASSERT_EQ(count, 0);
 		UT_ASSERT_EQ(q, 0);
@@ -2157,8 +2255,9 @@ UT_TEST(test_capacity_real_tt_producers_and_noop)
 int
 main(void)
 {
-	UT_PLAN(75);
-	UT_RUN(test_inventory_rejects_sealed_nonlegacy_slot_layouts);
+	UT_PLAN(76);
+	UT_RUN(test_inventory_indexes_and_replaces_each_slot_layout);
+	UT_RUN(test_inventory_rejects_unqualified_slot_layouts);
 	UT_RUN(test_inventory_counts_within_descriptor_and_verifies_exact_file_slot);
 	UT_RUN(test_inventory_rejects_foreign_or_inconsistent_resolved_scope);
 	UT_RUN(test_inventory_does_not_relabel_bytes_across_file_or_namespace_change);

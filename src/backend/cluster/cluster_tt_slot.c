@@ -127,6 +127,7 @@ typedef struct ClusterTTInventorySegment {
 	uint64 last_begin;
 	uint64 indexed_namespace; /* zero until the first qualified image */
 	uint32 writers;
+	uint8 slot_bytes; /* layout of the indexed page, retained while dirty */
 	bool overlapped;
 	bool staged;
 } ClusterTTInventorySegment;
@@ -1774,29 +1775,76 @@ inventory_same_key(const ClusterTTInventoryImageKey *a, const ClusterTTInventory
 		   && a->file.inode == b->file.inode;
 }
 
-static bool
-inventory_image_valid(const ClusterTTInventoryImageKey *key, const PGAlignedBlock *image)
+/* Select the physical layout before reading the generation or indexing slots.
+ * Return a stride only after validating the entire immutable page. */
+static uint8
+inventory_image_stride(const ClusterTTInventoryImageKey *key, const PGAlignedBlock *image)
 {
 #ifdef USE_PGRAC_CLUSTER
-	const UndoSegmentHeaderData *header;
+	const UndoSegmentHeaderDataV2 *v2;
 
 	if (image == NULL
-		|| cluster_undo_segment_header_integrity(image->data) != CLUSTER_UNDO_HEADER_VALID
-		|| !UndoSegmentHeader_identity_matches(image->data, key->segment_id,
-											   key->scope.owner_instance))
-		return false;
-	header = (const UndoSegmentHeaderData *)image->data;
-	if (header->wrap_count != key->generation.value)
-		return false;
-	for (int i = 0; i < TT_SLOTS_PER_SEGMENT; i++) {
-		if (header->tt_slots[i].status > TT_SLOT_RECYCLABLE
-			|| (header->tt_slots[i].flags & ~TT_SLOT_FLAGS_KNOWN) != 0)
-			return false;
+		|| cluster_undo_segment_header_integrity(image->data) != CLUSTER_UNDO_HEADER_VALID)
+		return 0;
+	if (UndoSegmentHeader_identity_matches(image->data, key->segment_id,
+										   key->scope.owner_instance)) {
+		const UndoSegmentHeaderData *header = (const UndoSegmentHeaderData *)image->data;
+
+		if (header->wrap_count != key->generation.value)
+			return 0;
+		for (int i = 0; i < TT_SLOTS_PER_SEGMENT; i++) {
+			if (header->tt_slots[i].status > TT_SLOT_RECYCLABLE
+				|| (header->tt_slots[i].flags & ~TT_SLOT_FLAGS_KNOWN) != 0)
+				return 0;
+		}
+		return sizeof(TTSlot);
 	}
-	return true;
+	if (!UndoSegmentHeaderV2_identity_matches(image->data, BLCKSZ, key->segment_id,
+											  key->scope.owner_instance))
+		return 0;
+	v2 = (const UndoSegmentHeaderDataV2 *)image->data;
+	if (v2->wrap_count != key->generation.value
+		|| (v2->pd_flags & (~PD_VALID_FLAG_BITS | PD_HAS_ITL | PD_SPACE_METADATA)) != 0
+		|| v2->pd_lower != SizeOfPageHeaderData || v2->pd_upper != BLCKSZ
+		|| v2->pd_special != BLCKSZ || (v2->segment_flags & ~UNDO_SEGMENT_FLAG_FULL) != 0)
+		return 0;
+	for (int i = 0; i < TT_SLOTS_PER_SEGMENT; i++) {
+		const TTSlotV2 *slot = &v2->tt_slots[i];
+
+		if (slot->status > TT_SLOT_RECYCLABLE || (slot->flags & ~TT_SLOT_FLAGS_KNOWN) != 0
+			|| slot->wrap == TT_WRAP_INVALID || slot->commit_scn == UINT64_MAX
+			|| (slot->status == TT_SLOT_ABORTED && SCN_VALID(slot->commit_scn)))
+			return 0;
+		if (slot->status == TT_SLOT_UNUSED) {
+			if (!TTSlotV2_is_zero(slot))
+				return 0;
+		} else if (!TransactionIdIsNormal(slot->xid) || slot->original_full_xid == UINT64_MAX
+				   || (TransactionId)slot->original_full_xid != slot->xid)
+			return 0;
+	}
+	return sizeof(TTSlotV2);
 #else
-	return false;
+	return 0;
 #endif
+}
+
+/* The slot prefix is common to both layouts. Only use the stride saved with
+ * this particular page, including when removing entries left by a dirty page. */
+static const char *
+inventory_slot_address(const PGAlignedBlock *page, uint8 stride, uint16 offset)
+{
+	Assert(stride == sizeof(TTSlot) || stride == sizeof(TTSlotV2));
+	Assert(offset < TT_SLOTS_PER_SEGMENT);
+	return page->data + offsetof(UndoSegmentHeaderData, tt_slots) + offset * stride;
+}
+
+static TransactionId
+inventory_slot_xid(const PGAlignedBlock *page, uint8 stride, uint16 offset)
+{
+	TransactionId xid;
+
+	memcpy(&xid, inventory_slot_address(page, stride, offset), sizeof(xid));
+	return xid;
 }
 
 static uint16 *
@@ -1859,11 +1907,10 @@ inventory_adjust_count(ClusterTTInventoryIndex *index, uint64 namespace_id, Tran
 
 static bool
 inventory_replace_index(ClusterTTInventoryBank *bank, int index, uint64 new_namespace,
-						const PGAlignedBlock *image)
+						const PGAlignedBlock *image, uint8 stride)
 {
 	const ClusterTTInventorySegment *segment = &bank->segments[index];
-	const UndoSegmentHeaderData *old = (const UndoSegmentHeaderData *)bank->pages[index].data;
-	const UndoSegmentHeaderData *next = (const UndoSegmentHeaderData *)image->data;
+	const PGAlignedBlock *old = &bank->pages[index];
 	uint64 old_namespace = segment->indexed_namespace;
 	bool same_namespace = old_namespace == new_namespace;
 
@@ -1871,17 +1918,17 @@ inventory_replace_index(ClusterTTInventoryBank *bank, int index, uint64 new_name
 	 * never temporarily require a 12,289th distinct entry. */
 	if (old_namespace != 0) {
 		for (int i = 0; i < TT_SLOTS_PER_SEGMENT; i++) {
-			TransactionId xid = old->tt_slots[i].xid;
+			TransactionId xid = inventory_slot_xid(old, segment->slot_bytes, i);
 
-			if ((!same_namespace || xid != next->tt_slots[i].xid)
+			if ((!same_namespace || xid != inventory_slot_xid(image, stride, i))
 				&& !inventory_adjust_count(&bank->index, old_namespace, xid, false))
 				return false;
 		}
 	}
 	for (int i = 0; i < TT_SLOTS_PER_SEGMENT; i++) {
-		TransactionId xid = next->tt_slots[i].xid;
+		TransactionId xid = inventory_slot_xid(image, stride, i);
 
-		if ((!same_namespace || xid != old->tt_slots[i].xid)
+		if ((!same_namespace || xid != inventory_slot_xid(old, segment->slot_bytes, i))
 			&& !inventory_adjust_count(&bank->index, new_namespace, xid, true))
 			return false;
 	}
@@ -1943,6 +1990,7 @@ cluster_tt_inventory_finish(ClusterTTInventoryWrite *write, const ClusterTTInven
 	ClusterTTInventoryBank *bank;
 	ClusterTTInventorySegment *segment;
 	uint64 namespace_id;
+	uint8 stride = 0;
 	int index;
 	bool publish;
 
@@ -1958,8 +2006,9 @@ cluster_tt_inventory_finish(ClusterTTInventoryWrite *write, const ClusterTTInven
 	/* The complete sealed input is private and immutable. Validate it before
 	 * taking the inventory lock, including on a generation-zero segment. */
 	namespace_id = inventory_key_namespace(key);
-	publish = namespace_id != 0 && inventory_key_namespace(&write->expected) == namespace_id
-			  && inventory_same_key(&write->expected, key) && inventory_image_valid(key, image);
+	if (namespace_id != 0 && inventory_key_namespace(&write->expected) == namespace_id
+		&& inventory_same_key(&write->expected, key))
+		stride = inventory_image_stride(key, image);
 	bank = TTInventory;
 	segment = &bank->segments[index];
 	LWLockAcquire(&bank->lock, LW_EXCLUSIVE);
@@ -1969,9 +2018,9 @@ cluster_tt_inventory_finish(ClusterTTInventoryWrite *write, const ClusterTTInven
 		memset(write, 0, sizeof(*write));
 		return false;
 	}
-	publish = publish && segment->writers == 1 && !segment->overlapped
+	publish = stride != 0 && segment->writers == 1 && !segment->overlapped
 			  && write->sequence == segment->last_begin && bank->sequence < UINT64_MAX - 1;
-	if (publish && !inventory_replace_index(bank, index, namespace_id, image)) {
+	if (publish && !inventory_replace_index(bank, index, namespace_id, image, stride)) {
 		/* An inconsistent index cannot be used for the rest of this bank's life. */
 		bank->sequence = UINT64_MAX;
 		publish = false;
@@ -1980,6 +2029,7 @@ cluster_tt_inventory_finish(ClusterTTInventoryWrite *write, const ClusterTTInven
 		if (segment->indexed_namespace != 0)
 			bank->dirty_indexed--;
 		segment->indexed_namespace = namespace_id;
+		segment->slot_bytes = stride;
 		memcpy(bank->pages[index].data, image->data, BLCKSZ);
 		segment->key = *key;
 	}
@@ -1994,15 +2044,18 @@ cluster_tt_inventory_finish(ClusterTTInventoryWrite *write, const ClusterTTInven
 }
 
 bool
-cluster_tt_inventory_candidate(const ClusterTTInventoryImageKey *key, uint16 offset,
-							   TransactionId xid, TTSlot *slot, uint64 *sequence)
+cluster_tt_inventory_read_candidate(const ClusterTTInventoryImageKey *key, uint16 offset,
+									TransactionId xid, TTSlot *slot, uint64 *original_full_xid,
+									uint64 *sequence)
 {
 	ClusterTTInventoryBank *bank;
 	ClusterTTInventorySegment *segment;
-	const UndoSegmentHeaderData *header;
+	const PGAlignedBlock *page;
 	int index;
 	bool found = false;
 
+	if (original_full_xid != NULL)
+		*original_full_xid = 0;
 	if (slot != NULL)
 		memset(slot, 0, sizeof(*slot));
 	if (sequence != NULL)
@@ -2014,15 +2067,28 @@ cluster_tt_inventory_candidate(const ClusterTTInventoryImageKey *key, uint16 off
 	bank = TTInventory;
 	segment = &bank->segments[index];
 	LWLockAcquire(&bank->lock, LW_SHARED);
-	header = (const UndoSegmentHeaderData *)bank->pages[index].data;
+	page = &bank->pages[index];
 	if (segment->staged && bank->active_writers == 0 && bank->sequence != UINT64_MAX
-		&& inventory_same_key(&segment->key, key) && header->tt_slots[offset].xid == xid) {
-		*slot = header->tt_slots[offset];
+		&& inventory_same_key(&segment->key, key)
+		&& inventory_slot_xid(page, segment->slot_bytes, offset) == xid) {
+		const char *bytes = inventory_slot_address(page, segment->slot_bytes, offset);
+
+		memcpy(slot, bytes, sizeof(*slot));
+		if (original_full_xid != NULL && segment->slot_bytes == sizeof(TTSlotV2))
+			memcpy(original_full_xid, bytes + offsetof(TTSlotV2, original_full_xid),
+				   sizeof(*original_full_xid));
 		*sequence = bank->sequence;
 		found = true;
 	}
 	LWLockRelease(&bank->lock);
 	return found;
+}
+
+bool
+cluster_tt_inventory_candidate(const ClusterTTInventoryImageKey *key, uint16 offset,
+							   TransactionId xid, TTSlot *slot, uint64 *sequence)
+{
+	return cluster_tt_inventory_read_candidate(key, offset, xid, slot, NULL, sequence);
 }
 
 bool

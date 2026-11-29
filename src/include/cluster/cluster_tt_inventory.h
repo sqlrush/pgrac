@@ -88,6 +88,11 @@ extern bool cluster_tt_inventory_begin(const ClusterTTInventoryImageKey *expecte
 extern bool cluster_tt_inventory_finish(ClusterTTInventoryWrite *write,
 										const ClusterTTInventoryImageKey *key,
 										const PGAlignedBlock *image);
+/* Read the same raw-xid candidate and sequence. When requested, return the
+ * original FullXid from its TT40 bytes, or zero on a miss or a legacy page. */
+extern bool cluster_tt_inventory_read_candidate(const ClusterTTInventoryImageKey *key,
+												uint16 offset, TransactionId xid, TTSlot *slot,
+												uint64 *original_full_xid, uint64 *sequence);
 extern bool cluster_tt_inventory_candidate(const ClusterTTInventoryImageKey *key, uint16 offset,
 										   TransactionId xid, TTSlot *slot, uint64 *sequence);
 
