@@ -134,6 +134,7 @@ extern int cluster_smgr_which_for(RelFileLocator rlocator, BackendId backend);
  */
 extern void cluster_smgr_open(SMgrRelation reln);
 extern void cluster_smgr_close(SMgrRelation reln, ForkNumber forknum);
+extern bool cluster_smgr_sync_cold_drop_data(RelFileLocator locator);
 extern void cluster_smgr_create(SMgrRelation reln, ForkNumber forknum, bool isRedo);
 extern bool cluster_smgr_exists(SMgrRelation reln, ForkNumber forknum);
 extern void cluster_smgr_unlink(RelFileLocatorBackend rlocator, ForkNumber forknum, bool isRedo);

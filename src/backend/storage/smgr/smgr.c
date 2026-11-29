@@ -501,15 +501,19 @@ smgrdosyncall(SMgrRelation *rels, int nrels)
  * should not be used during transactional operations, since it can't be
  * undone.
  *
- * If isRedo is true, it is okay for the underlying file(s) to be gone
- * already.
+ * Redo tolerates files already gone. A grouped cold COMMIT keeps shared
+ * SPACE until the data forks of every shared target have been handled.
  */
 void
-smgrdounlinkall(SMgrRelation *rels, int nrels, bool isRedo)
+smgrdounlinkall(SMgrRelation *rels, int nrels, SmgrUnlinkMode mode)
 {
 	int			i = 0;
 	RelFileLocatorBackend *rlocators;
 	ForkNumber	forknum;
+	bool		isRedo = (mode != SMGR_UNLINK_NORMAL);
+#ifdef USE_PGRAC_CLUSTER
+	int			ndeferred = 0;
+#endif
 
 	if (nrels == 0)
 		return;
@@ -648,6 +652,7 @@ smgrdounlinkall(SMgrRelation *rels, int nrels, bool isRedo)
 	for (i = 0; i < nrels; i++)
 	{
 		int			which = rels[i]->smgr_which;
+		ForkNumber	lastfork = MAX_FORKNUM;
 
 #ifdef USE_PGRAC_CLUSTER
 		/* The irreversible shared COMMIT already transferred this exact
@@ -658,10 +663,28 @@ smgrdounlinkall(SMgrRelation *rels, int nrels, bool isRedo)
 			&& !RelFileLocatorBackendIsTemp(rlocators[i])
 			&& cluster_ko_shared_native_drop_deferred_v2(rlocators[i].locator))
 			continue;
+		if (mode == SMGR_UNLINK_COLD_DROP && which == CLUSTER_SMGR_SMGRSW_INDEX
+			&& !RelFileLocatorBackendIsTemp(rlocators[i]))
+		{
+			lastfork = SPACE_FORKNUM - 1;
+			/* Reuse the consumed part of the locator array after invalidation. */
+			rlocators[ndeferred++] = rlocators[i];
+		}
 #endif
-		for (forknum = 0; forknum <= MAX_FORKNUM; forknum++)
+		for (forknum = 0; forknum <= lastfork; forknum++)
 			smgrsw[which].smgr_unlink(rlocators[i], forknum, isRedo);
 	}
+
+#ifdef USE_PGRAC_CLUSTER
+	/* An auxiliary unlink can return after WARNING. Keep every target's
+	 * exact tombstone until the entire COMMIT's data work is durable. */
+	for (i = 0; i < ndeferred; i++)
+		if (!cluster_smgr_sync_cold_drop_data(rlocators[i].locator))
+			break;
+	if (i == ndeferred)
+		for (i = 0; i < ndeferred; i++)
+			smgrsw[CLUSTER_SMGR_SMGRSW_INDEX].smgr_unlink(rlocators[i], SPACE_FORKNUM, true);
+#endif
 
 	pfree(rlocators);
 }

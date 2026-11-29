@@ -2294,7 +2294,8 @@ cluster_space_cold_drop_foreign_v1(XLogReaderState *record, TransactionId xid)
 			&& cluster_undo_recovery_cold_source_synced_v1(origin - 1)
 			&& space_drop_replay_commit(record, xid, true) && cluster_cold_replay_window_active_v1()
 			&& cluster_undo_recovery_cold_source_synced_v1(origin - 1)) {
-			DropRelationFiles(targets, count, true);
+			DropRelationFiles(targets, count, parsed.nspace_drops > 1
+							  ? SMGR_UNLINK_COLD_DROP : SMGR_UNLINK_REDO);
 			ok = cluster_undo_recovery_cold_source_synced_v1(origin - 1)
 				 && space_drop_replay_finish(record, xid, true)
 				 && cluster_undo_recovery_cold_source_synced_v1(origin - 1);

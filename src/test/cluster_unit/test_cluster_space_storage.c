@@ -1340,9 +1340,9 @@ hash_seq_search(HASH_SEQ_STATUS *status)
 	abort();
 }
 void
-smgrdounlinkall(SMgrRelation *rels, int count, bool redo)
+smgrdounlinkall(SMgrRelation *rels, int count, SmgrUnlinkMode mode)
 {
-	if (count != 1 || rels[0] != &storage || redo || !delete_registered)
+	if (count != 1 || rels[0] != &storage || mode != SMGR_UNLINK_NORMAL || !delete_registered)
 		abort();
 	if (abort_writeback_watch)
 		UT_ASSERT_EQ(abort_writeback_calls, 1);
@@ -4526,9 +4526,10 @@ native_commit_redo_prefix(XLogReaderState *record, xl_xact_parsed_commit *parsed
 }
 
 void
-DropRelationFiles(RelFileLocator *locators, int nlocators, bool isRedo)
+DropRelationFiles(RelFileLocator *locators, int nlocators, SmgrUnlinkMode mode)
 {
-	UT_ASSERT(drop_verify_fixture && isRedo);
+	UT_ASSERT(drop_verify_fixture);
+	UT_ASSERT_EQ(mode, drop_group_fixture ? SMGR_UNLINK_COLD_DROP : SMGR_UNLINK_REDO);
 	UT_ASSERT_EQ(nlocators, drop_group_fixture ? 2 : 1);
 	UT_ASSERT(RelFileLocatorEquals(locators[0], locator));
 	UT_ASSERT_EQ(flush_calls, foreign_drop_fixture ? 0 : 1);

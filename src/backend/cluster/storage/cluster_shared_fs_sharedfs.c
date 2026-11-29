@@ -592,7 +592,7 @@ cluster_shared_fs_sharedfs_drop_aux_absent(RelFileLocator locator)
 
 static bool
 sharedfs_drop_namespace_matches(int directory, const char *path, const struct stat *original,
-								const SharedFsDropFork *forks, bool main_zero)
+								const SharedFsDropFork *forks, bool main_zero, bool two_page_space)
 {
 	struct stat current;
 	ForkNumber fork;
@@ -611,7 +611,8 @@ sharedfs_drop_namespace_matches(int directory, const char *path, const struct st
 		} else if (fstatat(directory, f->name, &current, AT_SYMLINK_NOFOLLOW) != 0
 				   || !S_ISREG(current.st_mode) || current.st_nlink != 1
 				   || !sharedfs_drop_same_file(&f->identity, &current)
-				   || (main_zero && fork == MAIN_FORKNUM && current.st_size != 0))
+				   || (main_zero && fork == MAIN_FORKNUM && current.st_size != 0)
+				   || (two_page_space && fork == SPACE_FORKNUM && current.st_size != 2 * BLCKSZ))
 			return false;
 	}
 	return true;
@@ -674,7 +675,7 @@ cluster_shared_fs_sharedfs_drop_durable(const ClusterSpaceIdentity *identity, ui
 			|| f->identity.st_nlink != 1)
 			goto done;
 	}
-	if (!sharedfs_drop_namespace_matches(directory, parent, &parent_identity, forks, false)
+	if (!sharedfs_drop_namespace_matches(directory, parent, &parent_identity, forks, false, false)
 		|| !sharedfs_drop_space_matches(forks[SPACE_FORKNUM].fd, identity, expected_bytes,
 										mutation_token))
 		goto done;
@@ -684,7 +685,7 @@ cluster_shared_fs_sharedfs_drop_durable(const ClusterSpaceIdentity *identity, ui
 	for (fork = 1; fork <= MAX_FORKNUM; fork++) {
 		SharedFsDropFork *f = &forks[fork];
 
-		if (!sharedfs_drop_namespace_matches(directory, parent, &parent_identity, forks, true)
+		if (!sharedfs_drop_namespace_matches(directory, parent, &parent_identity, forks, true, false)
 			|| !sharedfs_drop_space_matches(forks[SPACE_FORKNUM].fd, identity, expected_bytes,
 											mutation_token))
 			goto done;
@@ -695,7 +696,7 @@ cluster_shared_fs_sharedfs_drop_durable(const ClusterSpaceIdentity *identity, ui
 		f->removed = true;
 	}
 	if (pg_fsync(directory) != 0
-		|| !sharedfs_drop_namespace_matches(directory, parent, &parent_identity, forks, true)
+		|| !sharedfs_drop_namespace_matches(directory, parent, &parent_identity, forks, true, false)
 		|| !sharedfs_drop_space_matches(forks[SPACE_FORKNUM].fd, identity, expected_bytes,
 										mutation_token))
 		goto done;
@@ -719,13 +720,11 @@ done:
 	return durable;
 }
 
-/* The cold owner has already executed the exact native DROP and excludes
- * other writers. Sync its existing result only: never truncate, unlink or
- * adopt a replacement here. Two bounded raw descriptors live only within
- * this call; allocate first, then use non-throwing I/O and close on every exit.
- * This physical result is not a replay or recovery-completion certificate. */
-bool
-cluster_shared_fs_sharedfs_sync_drop_result(RelFileLocator locator)
+/* The exclusive cold owner has qualified the exact tombstone. Sync MAIN and
+ * its directory either side of SPACE unlink. While SPACE remains, keep its
+ * descriptor and check the same two-page inode across both syncs. */
+static bool
+sharedfs_sync_drop(RelFileLocator locator, bool retain_space)
 {
 	SharedFsDropFork forks[MAX_FORKNUM + 1];
 	char *paths[MAX_FORKNUM + 1];
@@ -753,31 +752,51 @@ cluster_shared_fs_sharedfs_sync_drop_result(RelFileLocator locator)
 	forks[MAIN_FORKNUM].fd
 		= openat(directory, forks[MAIN_FORKNUM].name, O_RDWR | O_NOFOLLOW | O_NONBLOCK | PG_BINARY);
 	if (forks[MAIN_FORKNUM].fd < 0
-		|| fstat(forks[MAIN_FORKNUM].fd, &forks[MAIN_FORKNUM].identity) != 0
-		|| !sharedfs_drop_namespace_matches(directory, parent, &parent_identity, forks, true))
+		|| fstat(forks[MAIN_FORKNUM].fd, &forks[MAIN_FORKNUM].identity) != 0)
 		goto done;
-	if (pg_fsync(forks[MAIN_FORKNUM].fd) != 0
-		|| !sharedfs_drop_namespace_matches(directory, parent, &parent_identity, forks, true)
+	if (retain_space) {
+		SharedFsDropFork *space = &forks[SPACE_FORKNUM];
+
+		space->fd = openat(directory, space->name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | PG_BINARY);
+		if (space->fd < 0 || fstat(space->fd, &space->identity) != 0)
+			goto done;
+	}
+	if (!sharedfs_drop_namespace_matches(directory, parent, &parent_identity, forks, true, retain_space)
+		|| pg_fsync(forks[MAIN_FORKNUM].fd) != 0
+		|| !sharedfs_drop_namespace_matches(directory, parent, &parent_identity, forks, true, retain_space)
 		|| pg_fsync(directory) != 0
-		|| !sharedfs_drop_namespace_matches(directory, parent, &parent_identity, forks, true))
+		|| !sharedfs_drop_namespace_matches(directory, parent, &parent_identity, forks, true, retain_space))
 		goto done;
 	synced = true;
 
 done:
 	saved_errno = errno != 0 ? errno : EIO;
-	if (forks[MAIN_FORKNUM].fd >= 0 && close(forks[MAIN_FORKNUM].fd) != 0) {
-		synced = false;
-		saved_errno = errno;
+	for (ForkNumber fork = MAIN_FORKNUM; fork <= MAX_FORKNUM; fork++) {
+		if (forks[fork].fd >= 0 && close(forks[fork].fd) != 0) {
+			synced = false;
+			saved_errno = errno;
+		}
+		pfree(paths[fork]);
 	}
 	if (directory >= 0 && close(directory) != 0) {
 		synced = false;
 		saved_errno = errno;
 	}
-	for (ForkNumber fork = MAIN_FORKNUM; fork <= MAX_FORKNUM; fork++)
-		pfree(paths[fork]);
 	pfree(parent);
 	errno = synced ? 0 : saved_errno;
 	return synced;
+}
+
+bool
+cluster_shared_fs_sharedfs_sync_drop_data(RelFileLocator locator)
+{
+	return sharedfs_sync_drop(locator, true);
+}
+
+bool
+cluster_shared_fs_sharedfs_sync_drop_result(RelFileLocator locator)
+{
+	return sharedfs_sync_drop(locator, false);
 }
 
 typedef struct SharedFsCreateDirectory {

@@ -514,10 +514,10 @@ smgrnblocks(SMgrRelation r, ForkNumber f)
 	return existing_blocks;
 }
 void
-DropRelationFiles(RelFileLocator *locators, int count, bool redo)
+DropRelationFiles(RelFileLocator *locators, int count, SmgrUnlinkMode mode)
 {
 	UT_ASSERT(cold_protected() && CurrentResourceOwner == source_owner);
-	UT_ASSERT(!pins && !locks && !hw_held && redo && count == 1);
+	UT_ASSERT(!pins && !locks && !hw_held && mode == SMGR_UNLINK_REDO && count == 1);
 	UT_ASSERT(RelFileLocatorEquals(locators[0], key.locator));
 	UT_ASSERT_EQ(source_sync_mask, 1);
 	abort_deletes++;

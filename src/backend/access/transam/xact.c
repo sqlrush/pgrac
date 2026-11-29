@@ -7403,7 +7403,8 @@ xact_redo_commit(XLogReaderState *record, xl_xact_parsed_commit *parsed,
 				pfree(targets);
 				elog(PANIC, "xact_redo: incomplete native SPACE deletion target set");
 			}
-			DropRelationFiles(targets, count, true);
+			DropRelationFiles(targets, count, parsed->nspace_drops > 1
+							  ? SMGR_UNLINK_COLD_DROP : SMGR_UNLINK_REDO);
 			pfree(targets);
 		}
 		else

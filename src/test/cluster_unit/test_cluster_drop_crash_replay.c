@@ -24,13 +24,24 @@
 #include "test_cluster_drop_crash_space.h"
 
 static ClusterSpaceIdentityKey restart_key;
-static SMgrRelationData handle;
+static SMgrRelationData handles[2];
+static unsigned handle_count, sync_mask;
 unsigned drop_crash_native_calls, drop_crash_sync_calls;
 
 void
-drop_crash_replay_begin(const ClusterSpaceIdentityKey *key)
+drop_crash_replay_begin(const ClusterSpaceIdentityKey *key, const RelFileLocator *targets,
+						unsigned count)
 {
+	if (!count || count > lengthof(handles))
+		abort();
 	restart_key = *key;
+	handle_count = count;
+	sync_mask = 0;
+	memset(handles, 0, sizeof(handles));
+	for (unsigned i = 0; i < count; i++) {
+		handles[i].smgr_rlocator = (RelFileLocatorBackend){targets[i], InvalidBackendId};
+		handles[i].smgr_which = CLUSTER_SMGR_SMGRSW_INDEX;
+	}
 	drop_crash_native_calls = drop_crash_sync_calls = 0;
 }
 
@@ -48,11 +59,11 @@ restart_source(ClusterWalSourceRef *ref)
 static SMgrRelation
 open_target(RelFileLocator locator, BackendId backend)
 {
-	if (backend != InvalidBackendId || !RelFileLocatorEquals(locator, restart_key.locator))
-		abort();
-	handle.smgr_rlocator = (RelFileLocatorBackend){locator, backend};
-	handle.smgr_which = CLUSTER_SMGR_SMGRSW_INDEX;
-	return &handle;
+	if (backend == InvalidBackendId)
+		for (unsigned i = 0; i < handle_count; i++)
+			if (RelFileLocatorEquals(locator, handles[i].smgr_rlocator.locator))
+				return &handles[i];
+	abort();
 }
 
 static BlockNumber
@@ -71,16 +82,22 @@ static void
 drop_buffers(SMgrRelation *rels, int count)
 {
 	drop_crash_before_delete();
-	if (count != 1 || rels[0] != &handle)
+	if (count != (int)handle_count)
 		abort();
+	for (int i = 0; i < count; i++)
+		if (rels[i] != &handles[i])
+			abort();
 	drop_crash_native_calls++;
 }
 
 static bool
 sync_target(RelFileLocator locator)
 {
-	if (!drop_files_sync(locator))
+	unsigned index = open_target(locator, InvalidBackendId) - handles;
+
+	if ((sync_mask & (1u << index)) != 0 || !drop_files_sync(locator))
 		return false;
+	sync_mask |= 1u << index;
 	drop_crash_sync_calls++;
 	return true;
 }
@@ -112,7 +129,8 @@ static const ClusterSharedFsOps storage_ops = { .id = CLUSTER_SHARED_FS_BACKEND_
 static void
 close_fork(SMgrRelation rel, ForkNumber fork)
 {
-	if (rel != &handle || fork < MAIN_FORKNUM || fork > MAX_FORKNUM)
+	if (rel != open_target(rel->smgr_rlocator.locator, InvalidBackendId)
+		|| fork < MAIN_FORKNUM || fork > MAX_FORKNUM)
 		abort();
 }
 

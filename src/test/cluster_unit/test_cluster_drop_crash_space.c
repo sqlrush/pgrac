@@ -90,17 +90,24 @@ drop_crash_space_install(const RfSideOnlinePlanV1 *side, uint32 index)
 	DropCrashSpaceRequest request = { 0 };
 
 	if (!rf_side_online_plan_operation_v1(side, index, &op) || op.history_only
-		|| op.kind != RF_SIDE_ONLINE_OPERATION_XACT || op.xact.space_drop_count != 1
-		|| !rf_side_online_plan_space_contribution_v1(side, index, 0, &contribution)
+		|| op.kind != RF_SIDE_ONLINE_OPERATION_XACT || op.xact.space_drop_count == 0
 		|| op.xact.space_drop_offset > op.owned_payload_length
-		|| op.owned_payload_length - op.xact.space_drop_offset != sizeof(request.payload))
+		|| op.owned_payload_length - op.xact.space_drop_offset
+			!= (uint64)op.xact.space_drop_count * sizeof(request.payload))
 		return false;
-	request.key = contribution.result.key;
 	request.retained_tail = retained_tail;
 	request.source.origin_thread = op.identity.record.origin_thread;
 	request.source.end_rec_ptr = op.identity.record.end_rec_ptr;
-	memcpy(request.payload, op.owned_payload + op.xact.space_drop_offset, sizeof(request.payload));
-	return drop_space_run("install", &request);
+	for (uint32 i = 0; i < op.xact.space_drop_count; i++) {
+		if (!rf_side_online_plan_space_contribution_v1(side, index, i, &contribution))
+			return false;
+		request.key = contribution.result.key;
+		memcpy(request.payload, op.owned_payload + op.xact.space_drop_offset
+			   + (Size)i * sizeof(request.payload), sizeof(request.payload));
+		if (!drop_space_run("install", &request))
+			return false;
+	}
+	return true;
 }
 
 bool

@@ -89,7 +89,16 @@ extern void smgrrelease(SMgrRelation reln);
 extern void smgrreleaseall(void);
 extern void smgrcreate(SMgrRelation reln, ForkNumber forknum, bool isRedo);
 extern void smgrdosyncall(SMgrRelation *rels, int nrels);
-extern void smgrdounlinkall(SMgrRelation *rels, int nrels, bool isRedo);
+/* Keep the one-byte argument and values used by ordinary isRedo callers. */
+typedef uint8 SmgrUnlinkMode;
+#define SMGR_UNLINK_NORMAL		0
+#define SMGR_UNLINK_REDO		1
+#ifdef USE_PGRAC_CLUSTER
+/* Only a preflighted cold COMMIT with multiple typed DROP targets. */
+#define SMGR_UNLINK_COLD_DROP	2
+#endif
+
+extern void smgrdounlinkall(SMgrRelation *rels, int nrels, SmgrUnlinkMode mode);
 extern void smgrextend(SMgrRelation reln, ForkNumber forknum,
 					   BlockNumber blocknum, const void *buffer, bool skipFsync);
 extern void smgrzeroextend(SMgrRelation reln, ForkNumber forknum,

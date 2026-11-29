@@ -731,6 +731,14 @@ cluster_smgr_drop_work_poll(uint32 *cursor, bool *completed)
 	return true;
 }
 
+bool
+cluster_smgr_sync_cold_drop_data(RelFileLocator locator)
+{
+	return cluster_shared_config && !IsBinaryUpgrade && cluster_cold_replay_window_active_v1()
+		&& cluster_shared_fs_get_active_ops() == &cluster_shared_fs_sharedfs_ops
+		&& cluster_shared_fs_sharedfs_sync_drop_data(locator);
+}
+
 void
 cluster_smgr_unlink(RelFileLocatorBackend rlocator, ForkNumber forknum, bool isRedo)
 {
