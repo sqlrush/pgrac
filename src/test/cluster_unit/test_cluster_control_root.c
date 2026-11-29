@@ -66,6 +66,12 @@
 #include "utils/timestamp.h"
 #include "utils/wait_event.h"
 
+/* The standalone ROOT suite links the SIDE operation decoder. Embedded
+ * fixtures select their own SCN provider. */
+#ifndef main
+#include "test_cluster_heap_small_scn.inc"
+#endif
+
 #include "../../backend/cluster/cluster_control_root_private.h"
 #include "../../backend/cluster/cluster_control_bootstrap_private.h"
 #include "../../backend/cluster/cluster_recovery_anchor_private.h"

@@ -185,6 +185,10 @@
 #include <unistd.h>
 
 #include "access/clog.h"
+#ifdef USE_PGRAC_CLUSTER
+#include "common/pgrac_initdb_recovery.h"
+#include "common/cluster_recovery_bootstrap.h"
+#endif
 #include "access/commit_ts.h"
 #include "access/heaptoast.h"
 #include "access/multixact.h"
@@ -5810,6 +5814,40 @@ XLOGShmemInit(void)
  * This func must be called ONCE on system install.  It creates pg_control
  * and the initial XLOG segment.
  */
+#ifdef USE_PGRAC_CLUSTER
+/* Same original child/creation identity; BOOT has no normal WAL producer.
+ * Full family sync/readback precedes the creator's registry/ROOT publication. */
+static void
+BootStrapCLOGWithIdentity(const CheckPoint *checkpoint, uint64 system)
+{
+	const PgracInitdbRecoveryContext *request = cluster_wal_thread_initdb_recovery_context();
+	PgracInitdbRecoveryContext captured;
+	ClusterRecoveryFileIdentityV2 boot[2];
+	ClusterRecoveryBootFileV2 result;
+	if (request == NULL) {
+		BootStrapCLOG();
+		return;
+	}
+	captured = *request;
+	if (!checkpoint || !pgrac_initdb_recovery_boot_v2(&captured, boot)
+		|| captured.first.system_identifier != system
+		|| captured.first.redo_timeline != checkpoint->ThisTimeLineID
+		|| U64FromFullTransactionId(checkpoint->nextXid) != FirstNormalTransactionId)
+		ereport(FATAL,
+				(errmsg("INITDB_BOOT_CLOG: original identity differs from native checkpoint")));
+	if (!BootStrapCLOGManagedV2(&boot[0], checkpoint->nextXid, &result)
+		|| !cluster_recovery_boot_file_matches_v2(&boot[0], &result)
+		|| result.synced_bytes
+			   < CLUSTER_RECOVERY_CLOG_SEGMENT_HEADER_V2_BYTES + CLUSTER_RECOVERY_CLOG_PAGE_BYTES_V2
+		|| !result.page.birth_observed
+		|| U64FromFullTransactionId(result.page.birth_full_xid)
+			   != U64FromFullTransactionId(checkpoint->nextXid)
+		|| result.page.page_lsn != InvalidXLogRecPtr
+		|| memcmp(&captured, request, sizeof(captured)))
+		ereport(FATAL, (errmsg("INITDB_BOOT_CLOG: complete original file creation refused")));
+}
+#endif
+
 void
 BootStrapXLOG(void)
 {
@@ -5982,7 +6020,11 @@ BootStrapXLOG(void)
 	WriteControlFile();
 
 	/* Bootstrap the commit log, too */
+#ifdef USE_PGRAC_CLUSTER
+	BootStrapCLOGWithIdentity(&checkPoint, sysidentifier);
+#else
 	BootStrapCLOG();
+#endif
 	BootStrapCommitTs();
 	BootStrapSUBTRANS();
 	BootStrapMultiXact();
@@ -7371,6 +7413,45 @@ ClusterTTResolveActiveLocalStartup(void)
 	return resolved;
 }
 /* STARTUP_LOCAL owner end */
+
+/* Creation validates only its unpublished registered initial set. It cannot
+ * mint a Startup owner or run crash-recovery jobs over a guessed local origin. */
+static void
+ClusterTTStartupPostJobs(void)
+{
+	if (cluster_undo_smgr_creation_startup_v2())
+		return;
+	if (!cluster_shared_config
+		&& cluster_semantic_normal_start_state() != CLUSTER_NORMAL_START_TARGET_LOADING)
+		(void)ClusterTTResolveActiveLocalStartup();
+
+	/*
+	 * PGRAC MODIFICATIONS (spec-4.8 D5, L222): advance cluster_scn to the
+	 * durable TT commit_scn high-watermark so a reader's read_scn taken after
+	 * crash-restart is not left below the durable commit/retention bound (which
+	 * over-fail-closes CR "snapshot too old" until organic SCN advance catches
+	 * up).  Lamport-monotonic, so it can only advance cluster_scn.
+	 */
+	if (cluster_semantic_normal_start_state() != CLUSTER_NORMAL_START_TARGET_LOADING)
+		cluster_tt_recovery_observe_scn_highwater();
+	cluster_backup_recovery_observe_highwater();
+
+	/*
+	 * PGRAC MODIFICATIONS (spec-4.8 D7): index-safe physical rollback of
+	 * aborted transactions' DELETE writes (durably-ABORTED TT slot chains).
+	 * Clears the aborted deleter's xmax (HEAP_XMAX_INVALID hint -- WAL-free,
+	 * idempotent, no index op so no dangling entry), restoring the tuple to
+	 * live.  INSERT/UPDATE and crash-left in-flight xacts are matrix
+	 * fail-closed (MVCC-invisible + vacuum reclaim).  Best-effort cleanout;
+	 * correctness never depends on it.
+	 */
+	/* Shared recovery uses the typed PAGE/SIDE/undo owners. This optional
+	 * legacy DELETE cleanout is WAL-free and has no page-version edge;
+	 * it must remain unreachable even after typed cold startup is enabled. */
+	if (!cluster_shared_config
+		&& cluster_semantic_normal_start_state() != CLUSTER_NORMAL_START_TARGET_LOADING)
+		cluster_tt_recovery_physical_rollback();
+}
 #endif
 
 void
@@ -8576,36 +8657,7 @@ StartupXLOG(void)
 	 */
 	/* A classified normal TARGET validates terminal history without changing
 	 * it. Its strict complete census below replaces these recovery-only jobs. */
-	if (!cluster_shared_config
-		&& cluster_semantic_normal_start_state() != CLUSTER_NORMAL_START_TARGET_LOADING)
-		(void)ClusterTTResolveActiveLocalStartup();
-
-	/*
-	 * PGRAC MODIFICATIONS (spec-4.8 D5, L222): advance cluster_scn to the
-	 * durable TT commit_scn high-watermark so a reader's read_scn taken after
-	 * crash-restart is not left below the durable commit/retention bound (which
-	 * over-fail-closes CR "snapshot too old" until organic SCN advance catches
-	 * up).  Lamport-monotonic, so it can only advance cluster_scn.
-	 */
-	if (cluster_semantic_normal_start_state() != CLUSTER_NORMAL_START_TARGET_LOADING)
-		cluster_tt_recovery_observe_scn_highwater();
-	cluster_backup_recovery_observe_highwater();
-
-	/*
-	 * PGRAC MODIFICATIONS (spec-4.8 D7): index-safe physical rollback of
-	 * aborted transactions' DELETE writes (durably-ABORTED TT slot chains).
-	 * Clears the aborted deleter's xmax (HEAP_XMAX_INVALID hint -- WAL-free,
-	 * idempotent, no index op so no dangling entry), restoring the tuple to
-	 * live.  INSERT/UPDATE and crash-left in-flight xacts are matrix
-	 * fail-closed (MVCC-invisible + vacuum reclaim).  Best-effort cleanout;
-	 * correctness never depends on it.
-	 */
-	/* Shared recovery uses the typed PAGE/SIDE/undo owners. This optional
-	 * legacy DELETE cleanout is WAL-free and has no page-version edge;
-	 * it must remain unreachable even after typed cold startup is enabled. */
-	if (!cluster_shared_config
-		&& cluster_semantic_normal_start_state() != CLUSTER_NORMAL_START_TARGET_LOADING)
-		cluster_tt_recovery_physical_rollback();
+	ClusterTTStartupPostJobs();
 #endif
 
 	/*
@@ -10141,6 +10193,15 @@ CreateCheckPoint(int flags)
 	 * checkpoint is needed.
 	 */
 	SyncPreCheckpoint();
+
+#ifdef USE_PGRAC_CLUSTER
+	/* Managed CLOG writeback can emit full-image WAL. A shutdown checkpoint
+	 * must drain it before fixing REDO at the checkpoint record's own start.
+	 * Keep the normal Guts flush and the final concurrent-WAL cross-check:
+	 * a later redirty or writer is still a shutdown failure. */
+	if (flags & CHECKPOINT_IS_SHUTDOWN)
+		CheckPointCLOG();
+#endif
 
 #ifdef USE_PGRAC_CLUSTER
 

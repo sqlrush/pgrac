@@ -6638,6 +6638,10 @@ test_cluster_recovery_episode_side_owner.o: test_cluster_recovery_episode_side_o
 
 test_cluster_recovery_episode_clog.o: test_cluster_recovery_episode_clog.c \
         test_cluster_recovery_episode_clog.h test_cluster_recovery_episode_clog_namespace.h \
+        $(top_srcdir)/src/include/access/clog_storage.h \
+        $(top_srcdir)/src/include/cluster/cluster_control_native_files.h \
+        $(top_srcdir)/src/include/cluster/cluster_wal_thread.h \
+        $(top_srcdir)/src/include/miscadmin.h \
         test_cluster_clog_recovery.c test_cluster_clog_relmap_participant.inc \
         test_cluster_clog_relmap_mutation.inc \
         test_cluster_clog_relmap_shared_mutation.inc \
@@ -8229,14 +8233,19 @@ test_cluster_subtrans_order: test_cluster_subtrans_order.c unit_test.h test_clus
 		$(top_srcdir)/src/backend/storage/sync/sync.c \
 		$(top_srcdir)/src/backend/postmaster/checkpointer.c \
 		$(top_srcdir)/src/backend/utils/hash/dynahash.c \
-		$(top_srcdir)/src/backend/nodes/list.c $(top_srcdir)/src/common/hashfn.c
+		$(top_srcdir)/src/backend/nodes/list.c $(top_srcdir)/src/common/hashfn.c \
+		$(top_builddir)/src/backend/cluster/cluster_xid_stripe.o
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections \
-		$< $(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(CLUSTER_UNIT_PORT_LIBS) $(LDFLAGS) -o $@
+		$< $(top_builddir)/src/backend/cluster/cluster_xid_stripe.o \
+		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(CLUSTER_UNIT_PORT_LIBS) $(LDFLAGS) -o $@
 
 # PGRAC: actual native startup/trim, explicit memory SLRU boundaries.
 # Author: SqlRush <sqlrush@gmail.com>
 test_cluster_clog_startup: test_cluster_clog_startup.c unit_test.h \
-		$(top_srcdir)/src/backend/access/transam/clog.c
+		$(top_srcdir)/src/backend/access/transam/clog.c \
+		$(top_srcdir)/src/include/access/slru.h \
+		$(top_srcdir)/src/include/cluster/cluster_native_startup.h \
+		$(top_srcdir)/src/include/cluster/cluster_control_native_files.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections \
 		$< $(R4_RUNTIME_VIS_TEST_DEAD_STRIP) -o $@
 
@@ -10873,8 +10882,16 @@ test_cluster_initdb_relmap: test_cluster_initdb_relmap.c unit_test.h \
 		$(filter-out -lpgcommon -lpgport,$(LIBS)) -o $@
 
 test_cluster_initdb_side: test_cluster_initdb_side.c unit_test.h \
-		$(top_srcdir)/src/bin/initdb/pgrac_side.c $(top_srcdir)/src/bin/initdb/pgrac_side.h
+		$(top_srcdir)/src/bin/initdb/pgrac_side.c $(top_srcdir)/src/bin/initdb/pgrac_side.h \
+		$(top_srcdir)/src/include/common/cluster_recovery_bootstrap.h \
+		$(top_srcdir)/src/include/access/clog_file.h \
+		$(top_srcdir)/src/common/cluster_recovery_bootstrap.c \
+		$(top_srcdir)/src/common/cluster_clog_file.c \
+		$(top_srcdir)/src/common/cluster_recovery_file_identity.c
 	$(CC) $(CFLAGS) $(CPPFLAGS) -DFRONTEND $< $(LDFLAGS) \
+		$(top_srcdir)/src/common/cluster_recovery_bootstrap.c \
+		$(top_srcdir)/src/common/cluster_clog_file.c \
+		$(top_srcdir)/src/common/cluster_recovery_file_identity.c \
 		$(top_builddir)/src/common/libpgcommon.a $(top_builddir)/src/port/libpgport.a \
 		$(filter-out -lpgcommon -lpgport,$(LIBS)) -o $@
 
@@ -14689,14 +14706,14 @@ test_cluster_xid_allocation.inc: $(top_srcdir)/src/backend/access/transam/varsup
 		$(top_srcdir)/src/backend/storage/ipc/procarray.c Makefile
 	awk '/^typedef struct RelmapXidAllocationV2 / { emit=1; types++ } \
 	     /^(publish_new_transaction_id|relmap_xid_publication|relmap_xid_candidate_check)\(/ { print "static void"; emit=1; found++ } \
-	     /^get_new_transaction_id\(/ { print "static FullTransactionId"; emit=1; found++ } \
+	     /^(GetNewTransactionIdCandidate|get_new_transaction_id(_internal)?)\(/ { print "static FullTransactionId"; emit=1; found++ } \
 	     /^(GetNewTransactionId(FullCLOG)?|cluster_relmap_retention_allocate_xid_v2)\(/ { print "FullTransactionId"; emit=1; found++ } \
 	     /^TransactionId(Precedes|FollowsOrEquals)\(/ { print "bool"; emit=1; found++ } \
 	     /^ProcArrayGetActiveFullXidSample\(/ { print "bool"; emit=1; found++ } \
 	     /^MarkAsPreparingGuts\(/ { print "static void"; emit=1; found++ } \
 	     /^ProcArrayClearTransaction\(/ { print "void"; emit=1; found++ } \
 	     /^ProcArrayEndTransactionInternal\(/ { print "static void"; emit=1; found++ } \
-	     emit { print } /^}/ { emit=0 } END { if (types != 1 || found != 13) exit 1 }' $(filter %.c,$^) > $@.tmp
+	     emit { print } /^}/ { emit=0 } END { if (types != 1 || found != 15) exit 1 }' $(filter %.c,$^) > $@.tmp
 	mv $@.tmp $@
 
 test_cluster_xid_allocation_stripe.inc: $(top_srcdir)/src/backend/cluster/cluster_xid_stripe_boot.c Makefile
@@ -18972,6 +18989,7 @@ test_cluster_initdb_registry_publish: test_cluster_initdb_registry_publish.c tes
 		$(top_srcdir)/src/backend/cluster/cluster_initdb_origin.c \
 		$(top_srcdir)/src/backend/cluster/cluster_initdb_origin_private.h \
 		$(top_srcdir)/src/backend/cluster/cluster_initdb_tree_private.h \
+		$(top_srcdir)/src/backend/cluster/cluster_initdb_tree.c \
 		$(top_srcdir)/src/backend/cluster/cluster_control_root_registry.c \
 		$(top_srcdir)/src/backend/cluster/cluster_control_root_registry_private.h \
 		$(top_srcdir)/src/include/common/cluster_recovery_registry.h \
@@ -18979,7 +18997,9 @@ test_cluster_initdb_registry_publish: test_cluster_initdb_registry_publish.c tes
 		$(top_srcdir)/src/include/cluster/cluster_recovery_file_identity.h \
 		$(top_srcdir)/src/include/cluster/cluster_recovery_format.h \
 		$(top_srcdir)/src/common/cluster_recovery_file_identity.c \
-		$(top_srcdir)/src/common/file_perm.c cluster_control_registry_original.o cluster_registry_common_test.o
+		$(top_srcdir)/src/common/file_perm.c cluster_control_registry_original.o cluster_registry_common_test.o \
+		$(top_srcdir)/src/include/common/cluster_recovery_bootstrap.h \
+		$(top_srcdir)/src/include/cluster/cluster_undo_segment.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -I. -ffunction-sections -fdata-sections $< \
 		$(top_srcdir)/src/backend/cluster/cluster_control_root_registry.c \
 		$(top_srcdir)/src/backend/cluster/cluster_initdb_origin.c \
@@ -19766,6 +19786,35 @@ clean: clean-initdb-main
 .PHONY: clean-initdb-main
 clean-initdb-main:
 	rm -f test_cluster_initdb_main test_cluster_initdb_main.d test_cluster_initdb_main.stamp test_cluster_initdb_main_types.inc test_cluster_initdb_main_helpers.inc test_cluster_initdb_main_body.inc
+
+# Original BOOT dispatch, with controlled family/control-file producers.
+# Author: SqlRush <sqlrush@gmail.com>
+TESTS += test_cluster_initdb_boot
+all: test_cluster_initdb_boot
+test_cluster_initdb_boot_entries.inc: $(top_srcdir)/src/backend/access/transam/xlog.c $(top_srcdir)/src/bin/initdb/initdb.c $(top_srcdir)/src/backend/cluster/cluster_wal_thread.c $(srcdir)/extract_cluster_initdb_boot.py
+	python3 $(srcdir)/extract_cluster_initdb_boot.py $(word 1,$^) $(word 2,$^) $(word 3,$^) $@
+test_cluster_initdb_boot: test_cluster_initdb_boot.c test_cluster_initdb_boot_entries.inc unit_test.h \
+	$(top_srcdir)/src/include/access/xlog_internal.h \
+	$(top_srcdir)/src/include/catalog/pg_control.h \
+	$(top_srcdir)/src/include/catalog/catversion.h \
+	$(top_srcdir)/src/include/cluster/cluster_initdb_config.h \
+	$(top_srcdir)/src/include/cluster/cluster_xlog.h \
+	$(top_srcdir)/src/include/common/cluster_recovery_bootstrap.h \
+	$(top_srcdir)/src/include/common/pgrac_initdb_recovery.h \
+	$(top_srcdir)/src/include/common/pgrac_initdb_wal.h \
+	$(top_srcdir)/src/include/cluster/cluster_recovery_file_identity.h \
+	$(top_srcdir)/src/include/cluster/cluster_recovery_format.h \
+	$(top_srcdir)/src/include/cluster/cluster_recovery_checkpoint_coverage.h \
+	$(top_srcdir)/src/include/cluster/cluster_undo_segment.h \
+	$(top_srcdir)/src/common/pgrac_initdb_recovery.c \
+	$(top_builddir)/src/common/libpgcommon.a $(top_builddir)/src/port/libpgport.a
+	$(CC) $(CFLAGS) $(CPPFLAGS) -I$(srcdir) $< $(top_srcdir)/src/common/pgrac_initdb_recovery.c $(LDFLAGS) \
+		$(top_builddir)/src/common/libpgcommon.a $(top_builddir)/src/port/libpgport.a $(filter-out -lpgcommon -lpgport,$(LIBS)) -o $@
+clean: clean-initdb-boot
+.PHONY: clean-initdb-boot
+clean-initdb-boot:
+	rm -f test_cluster_initdb_boot test_cluster_initdb_boot.d test_cluster_initdb_boot_entries.inc test_cluster_initdb_boot_entries.tmp
+
 # Independent CREATE bytes are shared by the original copy consumer and replay.
 test_cluster_relmap_create_copy: test_cluster_relmap_create_replay.inc \
         $(top_srcdir)/src/include/common/cryptohash.h
@@ -20484,6 +20533,7 @@ $(top_builddir)/src/backend/storage/lmgr/lock.o:
 test_cluster_r4_route_policy test_cluster_mx_history_backend \
         test_cluster_mx_history_gcs test_cluster_mx_origin_envelope \
         test_cluster_mx_history_graph test_cluster_mx_history_members: \
+        test_cluster_tt_locator_family.inc \
         $(top_srcdir)/src/backend/cluster/cluster_multixact_current_wire.c \
         $(top_srcdir)/src/include/cluster/cluster_multixact_operation_wire.h
 
@@ -20913,3 +20963,635 @@ test_cluster_mx_history_prepare_origin.inc: $(top_srcdir)/src/backend/cluster/cl
 	     emit {print} emit && /^}$$/ {emit=0} {previous=$$0} \
 	     END {if (found != 1 || emit) exit 1}' $< > $@.tmp
 	mv $@.tmp $@
+
+# Complete native CLOG descriptor with common file/record codecs.
+TESTS += test_cluster_clog_wal
+all: test_cluster_clog_wal
+test_cluster_clog_wal: test_cluster_clog_wal.c unit_test.h \
+        $(top_srcdir)/src/backend/access/rmgrdesc/clogdesc.c \
+        $(top_srcdir)/src/common/cluster_clog_wal.c \
+        $(top_srcdir)/src/common/cluster_clog_file.c \
+        $(top_srcdir)/src/common/cluster_recovery_file_identity.c \
+        $(top_srcdir)/src/include/access/clog_wal.h \
+        $(top_srcdir)/src/include/access/clog_file.h \
+        $(top_srcdir)/src/include/cluster/cluster_recovery_format.h \
+        $(top_builddir)/src/common/libpgcommon.a $(top_builddir)/src/port/libpgport.a
+	$(CC) $(CFLAGS) $(CPPFLAGS) -DFRONTEND $< \
+		$(top_srcdir)/src/backend/access/rmgrdesc/clogdesc.c \
+		$(top_srcdir)/src/common/cluster_clog_wal.c \
+		$(top_srcdir)/src/common/cluster_clog_file.c \
+		$(top_srcdir)/src/common/cluster_recovery_file_identity.c \
+		$(top_builddir)/src/common/libpgcommon.a $(top_builddir)/src/port/libpgport.a -o $@
+clean: clean-clog-wal-observation
+.PHONY: clean-clog-wal-observation
+clean-clog-wal-observation:
+	rm -f test_cluster_clog_wal test_cluster_clog_wal.d
+
+# Actual borrowed-FD CLOG reads; fault timing wraps the real pread only.
+TESTS += test_cluster_clog_storage
+all: test_cluster_clog_storage
+test_cluster_clog_storage: test_cluster_clog_storage.c unit_test.h \
+		$(top_srcdir)/src/backend/access/transam/clog_storage.c \
+		$(top_srcdir)/src/common/cluster_clog_file.c \
+		$(top_srcdir)/src/common/cluster_recovery_file_identity.c \
+		$(top_srcdir)/src/include/access/clog_storage.h \
+		$(top_srcdir)/src/include/access/clog_file.h \
+		$(top_srcdir)/src/include/cluster/cluster_recovery_format.h \
+		$(top_srcdir)/src/include/cluster/cluster_recovery_file_identity.h \
+		$(CLUSTER_UNIT_PORT_LIBS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< \
+		$(top_srcdir)/src/common/cluster_clog_file.c \
+		$(top_srcdir)/src/common/cluster_recovery_file_identity.c \
+		$(CLUSTER_UNIT_PORT_LIBS) $(LDFLAGS) -o $@
+clean: clean-clog-storage-read
+.PHONY: clean-clog-storage-read
+clean-clog-storage-read:
+	rm -f test_cluster_clog_storage test_cluster_clog_storage.d
+
+# Native-WAL-first existing-frame writes, with actual temporary-file I/O.
+TESTS += test_cluster_clog_write
+all: test_cluster_clog_write
+test_cluster_clog_write: test_cluster_clog_write.c unit_test.h \
+		$(top_srcdir)/src/backend/access/transam/clog_write.c \
+		$(top_srcdir)/src/backend/access/transam/clog_storage.c \
+		$(top_srcdir)/src/common/cluster_clog_file.c \
+		$(top_srcdir)/src/common/cluster_clog_wal.c \
+		$(top_srcdir)/src/common/cluster_recovery_file_identity.c \
+		$(top_srcdir)/src/include/access/clog_storage.h \
+		$(top_srcdir)/src/include/access/clog_file.h \
+		$(top_srcdir)/src/include/access/clog_wal.h \
+		$(top_srcdir)/src/include/cluster/cluster_recovery_format.h \
+		$(CLUSTER_UNIT_PORT_LIBS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< \
+		$(top_srcdir)/src/backend/access/transam/clog_storage.c \
+		$(top_srcdir)/src/common/cluster_clog_file.c \
+		$(top_srcdir)/src/common/cluster_clog_wal.c \
+		$(top_srcdir)/src/common/cluster_recovery_file_identity.c \
+		$(CLUSTER_UNIT_PORT_LIBS) $(LDFLAGS) -o $@
+clean: clean-clog-storage-write
+.PHONY: clean-clog-storage-write
+clean-clog-storage-write:
+	rm -f test_cluster_clog_write test_cluster_clog_write.d
+
+# Native-WAL-first header and first-frame initialization of an empty local FD.
+TESTS += test_cluster_clog_initialize
+all: test_cluster_clog_initialize
+test_cluster_clog_initialize: test_cluster_clog_initialize.c unit_test.h \
+		$(top_srcdir)/src/backend/access/transam/clog_write.c \
+		$(top_srcdir)/src/backend/access/transam/clog_storage.c \
+		$(top_srcdir)/src/common/cluster_clog_file.c \
+		$(top_srcdir)/src/common/cluster_clog_wal.c \
+		$(top_srcdir)/src/common/cluster_recovery_file_identity.c \
+		$(top_srcdir)/src/include/access/clog_storage.h \
+		$(top_srcdir)/src/include/access/clog_file.h \
+		$(top_srcdir)/src/include/access/clog_wal.h \
+		$(top_srcdir)/src/include/cluster/cluster_recovery_format.h \
+		$(CLUSTER_UNIT_PORT_LIBS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< \
+		$(top_srcdir)/src/backend/access/transam/clog_storage.c \
+		$(top_srcdir)/src/common/cluster_clog_file.c \
+		$(top_srcdir)/src/common/cluster_clog_wal.c \
+		$(top_srcdir)/src/common/cluster_recovery_file_identity.c \
+		$(CLUSTER_UNIT_PORT_LIBS) $(LDFLAGS) -o $@
+clean: clean-clog-storage-initialize
+.PHONY: clean-clog-storage-initialize
+clean-clog-storage-initialize:
+	rm -f test_cluster_clog_initialize test_cluster_clog_initialize.d
+
+# Native full-image reconstruction preserves earlier same-birth terminal redo.
+TESTS += test_cluster_clog_image_restore
+all: test_cluster_clog_image_restore
+test_cluster_clog_image_restore: test_cluster_clog_image_restore.c unit_test.h \
+		$(top_srcdir)/src/common/cluster_clog_wal.c \
+		$(top_srcdir)/src/common/cluster_clog_file.c \
+		$(top_srcdir)/src/common/cluster_recovery_file_identity.c \
+		$(top_srcdir)/src/include/access/clog.h \
+		$(top_srcdir)/src/include/access/clog_wal.h \
+		$(top_srcdir)/src/include/access/clog_file.h \
+		$(top_srcdir)/src/include/cluster/cluster_recovery_format.h \
+		$(top_srcdir)/src/include/cluster/cluster_recovery_file_identity.h \
+		$(CLUSTER_UNIT_PORT_LIBS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< \
+		$(top_srcdir)/src/common/cluster_clog_file.c \
+		$(top_srcdir)/src/common/cluster_recovery_file_identity.c \
+		$(CLUSTER_UNIT_PORT_LIBS) $(LDFLAGS) -o $@
+clean: clean-clog-image-restore
+.PHONY: clean-clog-image-restore
+clean-clog-image-restore:
+	rm -f test_cluster_clog_image_restore test_cluster_clog_image_restore.d
+
+# Selected native CLOG header/full-frame recovery through a borrowed owner FD.
+TESTS += test_cluster_clog_replay
+all: test_cluster_clog_replay
+test_cluster_clog_replay: test_cluster_clog_replay.c unit_test.h \
+		$(top_srcdir)/src/backend/access/transam/clog_replay.c \
+		$(top_srcdir)/src/backend/access/transam/clog_storage.c \
+		$(top_srcdir)/src/common/cluster_clog_file.c \
+		$(top_srcdir)/src/common/cluster_clog_wal.c \
+		$(top_srcdir)/src/common/cluster_recovery_file_identity.c \
+		$(top_srcdir)/src/include/access/clog_storage.h \
+		$(top_srcdir)/src/include/access/clog_wal.h \
+		$(CLUSTER_UNIT_PORT_LIBS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
+		$(top_srcdir)/src/common/cluster_clog_file.c \
+		$(top_srcdir)/src/common/cluster_clog_wal.c \
+		$(top_srcdir)/src/common/cluster_recovery_file_identity.c \
+		$(CLUSTER_UNIT_GC_SECTIONS) $(CLUSTER_UNIT_PORT_LIBS) $(LDFLAGS) -o $@
+
+.PHONY: clean-clog-replay
+clean: clean-clog-replay
+clean-clog-replay:
+	rm -f test_cluster_clog_replay test_cluster_clog_replay.d
+
+# All CLOG observation paths consume the same complete file/page identity.
+test_cluster_clog_storage test_cluster_clog_write test_cluster_clog_initialize \
+ test_cluster_clog_image_restore test_cluster_clog_replay test_cluster_clog_wal: \
+	$(top_srcdir)/src/include/access/clog.h \
+	$(top_srcdir)/src/include/access/transam.h \
+	$(top_srcdir)/src/include/access/xlog.h \
+	$(top_srcdir)/src/include/access/xloginsert.h \
+	$(top_srcdir)/src/include/access/xlogutils.h \
+	$(top_srcdir)/src/include/miscadmin.h \
+	$(top_srcdir)/src/include/storage/proc.h \
+	$(top_srcdir)/src/include/storage/fd.h \
+	$(top_srcdir)/src/include/cluster/cluster_guc.h \
+	$(top_srcdir)/src/include/access/clog_file.h \
+	$(top_srcdir)/src/include/cluster/cluster_recovery_file_identity.h \
+	$(top_srcdir)/src/include/cluster/cluster_recovery_format.h
+
+# CLOG page/WAL dependency snapshot through the complete native SLRU writer.
+TESTS += test_cluster_clog_write_snapshot
+all: test_cluster_clog_write_snapshot
+test_cluster_clog_write_snapshot: test_cluster_clog_write_snapshot.c unit_test.h \
+		$(top_srcdir)/src/backend/access/transam/slru.c \
+		$(top_srcdir)/src/include/access/slru.h \
+		$(top_srcdir)/src/include/access/clog_storage.h \
+		$(top_srcdir)/src/include/access/clog_file.h $(CLUSTER_UNIT_PORT_LIBS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
+		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(CLUSTER_UNIT_PORT_LIBS) $(LDFLAGS) -o $@
+
+# Managed SLRU state transitions with the actual WAL-first CLOG writer.
+TESTS += test_cluster_slru_clog_managed_write
+all: test_cluster_slru_clog_managed_write
+test_cluster_slru_clog_managed_write: test_cluster_slru_clog_managed_write.c \
+		test_cluster_clog_write_snapshot.c unit_test.h \
+		$(top_srcdir)/src/backend/access/transam/slru.c \
+		$(top_srcdir)/src/backend/access/transam/clog_write.c \
+		$(top_srcdir)/src/backend/access/transam/clog_storage.c \
+		$(top_srcdir)/src/common/cluster_clog_file.c \
+		$(top_srcdir)/src/common/cluster_clog_wal.c \
+		$(top_srcdir)/src/common/cluster_recovery_file_identity.c \
+		$(top_srcdir)/src/include/access/slru.h \
+		$(top_srcdir)/src/include/access/clog_storage.h \
+		$(top_srcdir)/src/include/access/clog_file.h \
+		$(top_srcdir)/src/include/access/clog_wal.h \
+		$(top_srcdir)/src/include/cluster/cluster_recovery_file_identity.h \
+		$(top_srcdir)/src/include/cluster/cluster_recovery_format.h \
+		$(CLUSTER_UNIT_PORT_LIBS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
+		$(top_srcdir)/src/common/cluster_clog_file.c \
+		$(top_srcdir)/src/common/cluster_clog_wal.c \
+		$(top_srcdir)/src/common/cluster_recovery_file_identity.c \
+		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(CLUSTER_UNIT_PORT_LIBS) $(LDFLAGS) -o $@
+clean: clean-slru-clog-managed-write
+.PHONY: clean-slru-clog-managed-write
+clean-slru-clog-managed-write:
+	rm -f test_cluster_slru_clog_managed_write test_cluster_slru_clog_managed_write.d
+
+clean: clean-clog-write-snapshot
+.PHONY: clean-clog-write-snapshot
+clean-clog-write-snapshot:
+	rm -f test_cluster_clog_write_snapshot test_cluster_clog_write_snapshot.d
+
+# These executable recipes include complete SLRU and physical writer bodies.
+test_cluster_clog_write_snapshot test_cluster_slru_clog_managed_write: \
+	$(top_srcdir)/src/include/access/transam.h \
+	$(top_srcdir)/src/include/access/slrudefs.h \
+	$(top_srcdir)/src/include/access/xlog.h \
+	$(top_srcdir)/src/include/access/xloginsert.h \
+	$(top_srcdir)/src/include/access/xlogutils.h \
+	$(top_srcdir)/src/include/miscadmin.h \
+	$(top_srcdir)/src/include/storage/proc.h \
+	$(top_srcdir)/src/include/storage/fd.h \
+	$(top_srcdir)/src/include/cluster/cluster_guc.h \
+	$(top_srcdir)/src/include/cluster/cluster_recovery_format.h
+
+# SUBTRANS fixtures include SLRU directly and share its private write signature.
+test_cluster_subtrans_durability test_cluster_subtrans_order: \
+	$(top_srcdir)/src/include/access/slru.h \
+	$(top_srcdir)/src/include/access/clog_file.h \
+	$(top_srcdir)/src/include/cluster/cluster_recovery_file_identity.h \
+	$(top_srcdir)/src/include/cluster/cluster_recovery_format.h
+
+# Whole framed-file sync/readback; actual SHA256 and temporary file I/O.
+TESTS += test_cluster_clog_sync
+all: test_cluster_clog_sync
+test_cluster_clog_sync: test_cluster_clog_sync.c test_cluster_clog_storage.c unit_test.h \
+		$(top_srcdir)/src/backend/access/transam/clog_sync.c \
+		$(top_srcdir)/src/backend/access/transam/clog_storage.c \
+		$(top_srcdir)/src/common/cluster_clog_file.c \
+		$(top_srcdir)/src/common/cluster_recovery_file_identity.c \
+		$(top_srcdir)/src/include/access/clog_storage.h \
+		$(top_srcdir)/src/include/access/clog_file.h \
+		$(top_srcdir)/src/include/cluster/cluster_recovery_format.h \
+		$(top_srcdir)/src/include/cluster/cluster_recovery_file_identity.h \
+		$(CLUSTER_UNIT_CRYPTOHASH_O) $(CLUSTER_UNIT_PORT_LIBS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< \
+		$(top_srcdir)/src/common/cluster_clog_file.c \
+		$(top_srcdir)/src/common/cluster_recovery_file_identity.c \
+		$(CLUSTER_UNIT_CRYPTOHASH_O) $(CLUSTER_UNIT_PORT_LIBS) $(LDFLAGS) \
+		$(filter-out -lpgcommon -lpgport,$(LIBS)) -o $@
+clean: clean-clog-storage-sync
+.PHONY: clean-clog-storage-sync
+clean-clog-storage-sync:
+	rm -f test_cluster_clog_sync test_cluster_clog_sync.d
+
+test_cluster_clog_sync: \
+	$(top_srcdir)/src/include/common/cryptohash.h \
+	$(top_srcdir)/src/include/miscadmin.h \
+	$(top_srcdir)/src/include/storage/fd.h \
+	$(top_srcdir)/src/include/cluster/cluster_undo_segment.h \
+	$(top_srcdir)/src/include/cluster/cluster_tt_slot.h \
+	$(top_srcdir)/src/include/cluster/storage/cluster_undo_alloc.h
+
+# Real native CLOG status calls through managed SLRU I/O.
+TESTS += test_cluster_clog_native_io
+all: test_cluster_clog_native_io
+test_cluster_clog_native_io: test_cluster_clog_native_io.c test_cluster_slru_clog_managed_write \
+		test_cluster_slru_clog_managed_write.c test_cluster_clog_write_snapshot.c \
+		$(top_srcdir)/src/include/access/slru.h \
+		$(top_srcdir)/src/include/access/clog_file.h \
+		$(top_srcdir)/src/include/cluster/cluster_control_native_files.h \
+		$(top_srcdir)/src/include/cluster/cluster_control_file_identity.h \
+		$(top_srcdir)/src/include/cluster/cluster_recovery_file_identity.h \
+		$(top_srcdir)/src/include/cluster/cluster_recovery_format.h \
+		$(top_srcdir)/src/include/access/clog.h \
+		$(top_srcdir)/src/include/access/clog_storage.h \
+		$(top_srcdir)/src/backend/access/transam/clog.c \
+		$(top_srcdir)/src/backend/access/transam/slru.c \
+		$(top_srcdir)/src/backend/access/transam/clog_write.c \
+		$(top_srcdir)/src/backend/access/transam/clog_storage.c \
+		$(top_srcdir)/src/common/cluster_clog_file.c \
+		$(top_srcdir)/src/common/cluster_clog_wal.c \
+		$(top_srcdir)/src/common/cluster_recovery_file_identity.c $(CLUSTER_UNIT_PORT_LIBS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
+		$(top_srcdir)/src/common/cluster_clog_file.c \
+		$(top_srcdir)/src/common/cluster_clog_wal.c \
+		$(top_srcdir)/src/common/cluster_recovery_file_identity.c \
+		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(CLUSTER_UNIT_PORT_LIBS) $(LDFLAGS) -o $@
+.PHONY: clean-clog-native-io
+clean: clean-clog-native-io
+clean-clog-native-io:
+	rm -f test_cluster_clog_native_io test_cluster_clog_native_io.d
+
+# The original raw FULL fixture explicitly supplies its isolated UNKNOWN mode.
+test_cluster_xid_native_clog.o: \
+	$(top_srcdir)/src/include/cluster/cluster_control_native_files.h \
+	$(top_srcdir)/src/include/miscadmin.h \
+	$(top_srcdir)/src/include/access/slru.h
+
+# Validate the complete native page request before changing status or group LSNs.
+TESTS += test_cluster_clog_native_status
+all: test_cluster_clog_native_status
+test_cluster_clog_native_status: test_cluster_clog_native_status.c \
+		test_cluster_clog_native_io test_cluster_clog_native_io.c \
+		test_cluster_slru_clog_managed_write.c test_cluster_clog_write_snapshot.c unit_test.h \
+		$(top_srcdir)/src/backend/access/transam/clog.c \
+		$(top_srcdir)/src/backend/access/transam/slru.c \
+		$(top_srcdir)/src/backend/access/transam/clog_storage.c \
+		$(top_srcdir)/src/backend/access/transam/clog_write.c \
+		$(top_srcdir)/src/common/cluster_clog_file.c \
+		$(top_srcdir)/src/common/cluster_clog_wal.c \
+		$(top_srcdir)/src/common/cluster_recovery_file_identity.c \
+		$(top_srcdir)/src/include/cluster/cluster_control_native_files.h \
+		$(top_srcdir)/src/include/access/clog.h \
+		$(top_srcdir)/src/include/access/slru.h \
+		$(top_srcdir)/src/include/access/clog_file.h \
+		$(top_srcdir)/src/include/access/clog_storage.h \
+		cluster_catalog_trace_test.o $(CLUSTER_UNIT_PORT_LIBS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
+		$(top_srcdir)/src/common/cluster_clog_file.c \
+		$(top_srcdir)/src/common/cluster_clog_wal.c \
+		$(top_srcdir)/src/common/cluster_recovery_file_identity.c \
+		cluster_catalog_trace_test.o \
+		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(CLUSTER_UNIT_PORT_LIBS) $(LDFLAGS) -o $@
+.PHONY: clean-clog-native-status
+clean: clean-clog-native-status
+clean-clog-native-status:
+	rm -f test_cluster_clog_native_status test_cluster_clog_native_status.d
+
+# Complete native checkpoint inventory through the original CLOG/SLRU owners.
+TESTS += test_cluster_clog_checkpoint
+all: test_cluster_clog_checkpoint
+test_cluster_clog_checkpoint: test_cluster_clog_checkpoint.c unit_test.h \
+		test_cluster_clog_native_io test_cluster_clog_sync test_cluster_clog_native_io.c \
+		test_cluster_slru_clog_managed_write.c test_cluster_clog_write_snapshot.c \
+		$(top_srcdir)/src/include/access/slru.h \
+		$(top_srcdir)/src/include/access/clog_storage.h \
+		$(top_srcdir)/src/include/access/clog_file.h \
+		$(top_srcdir)/src/include/cluster/cluster_control_native_files.h \
+		$(top_srcdir)/src/backend/access/transam/clog.c \
+		$(top_srcdir)/src/backend/access/transam/slru.c \
+		$(top_srcdir)/src/backend/access/transam/clog_sync.c \
+		$(top_srcdir)/src/backend/access/transam/clog_write.c \
+		$(top_srcdir)/src/backend/access/transam/clog_storage.c \
+		$(top_srcdir)/src/common/cluster_clog_file.c \
+		$(top_srcdir)/src/common/cluster_clog_wal.c \
+		$(top_srcdir)/src/common/cluster_recovery_file_identity.c \
+		$(CLUSTER_UNIT_CRYPTOHASH_O) $(CLUSTER_UNIT_PORT_LIBS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
+		$(top_srcdir)/src/common/cluster_clog_file.c \
+		$(top_srcdir)/src/common/cluster_clog_wal.c \
+		$(top_srcdir)/src/common/cluster_recovery_file_identity.c \
+		$(CLUSTER_UNIT_CRYPTOHASH_O) $(R4_RUNTIME_VIS_TEST_DEAD_STRIP) \
+		$(CLUSTER_UNIT_PORT_LIBS) $(LDFLAGS) \
+		$(filter-out -lpgcommon -lpgport,$(LIBS)) -o $@
+.PHONY: clean-clog-checkpoint
+clean: clean-clog-checkpoint
+clean-clog-checkpoint:
+	rm -f test_cluster_clog_checkpoint test_cluster_clog_checkpoint.d
+
+# Original Startup CLOG segment/page rmgr through selected SLRU/file replay.
+# The raw FULL fixture supplies abort-only, namespaced managed-replay leaves.
+test_cluster_xid_native_clog.o: $(top_srcdir)/src/include/access/clog_file.h \
+		$(top_srcdir)/src/include/access/clog_storage.h \
+		$(top_srcdir)/src/include/access/clog_wal.h \
+		$(top_srcdir)/src/include/cluster/cluster_recovery_format.h
+TESTS += test_cluster_clog_native_redo
+all: test_cluster_clog_native_redo
+test_cluster_clog_native_redo: test_cluster_clog_native_redo.c unit_test.h \
+		test_cluster_slru_clog_managed_write test_cluster_slru_clog_managed_write.c \
+		test_cluster_clog_write_snapshot.c \
+		$(top_srcdir)/src/backend/access/transam/clog.c \
+		$(top_srcdir)/src/backend/access/transam/slru.c \
+		$(top_srcdir)/src/backend/access/transam/clog_replay.c \
+		$(top_srcdir)/src/backend/access/transam/clog_storage.c \
+		$(top_srcdir)/src/backend/access/transam/clog_write.c \
+		$(top_srcdir)/src/include/access/slru.h \
+		$(top_srcdir)/src/include/access/clog_storage.h \
+		$(top_srcdir)/src/include/access/clog_wal.h \
+		$(top_srcdir)/src/include/access/clog.h \
+		$(top_srcdir)/src/include/cluster/cluster_control_native_files.h \
+		$(top_srcdir)/src/common/cluster_clog_file.c \
+		$(top_srcdir)/src/common/cluster_clog_wal.c \
+		$(top_srcdir)/src/common/cluster_recovery_file_identity.c $(CLUSTER_UNIT_PORT_LIBS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
+		$(top_srcdir)/src/common/cluster_clog_file.c \
+		$(top_srcdir)/src/common/cluster_clog_wal.c \
+		$(top_srcdir)/src/common/cluster_recovery_file_identity.c \
+		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(CLUSTER_UNIT_PORT_LIBS) $(LDFLAGS) -o $@
+.PHONY: clean-clog-native-redo
+clean: clean-clog-native-redo
+clean-clog-native-redo:
+	rm -f test_cluster_clog_native_redo test_cluster_clog_native_redo.d
+
+# Managed transaction reads retain the original selected CLOG identity checks.
+test_cluster_clog_native_transam: test_cluster_clog_native_transam.c \
+		test_cluster_clog_native_io test_cluster_clog_native_io.c test_cluster_slru_clog_managed_write.c \
+		test_cluster_clog_write_snapshot.c unit_test.h \
+		$(top_srcdir)/src/backend/access/transam/transam.c \
+		$(top_srcdir)/src/backend/access/transam/clog.c \
+		$(top_srcdir)/src/backend/access/transam/slru.c \
+		$(top_srcdir)/src/backend/access/transam/clog_storage.c \
+		$(top_srcdir)/src/backend/access/transam/clog_write.c \
+		$(top_srcdir)/src/common/cluster_clog_file.c \
+		$(top_srcdir)/src/common/cluster_clog_wal.c \
+		$(top_srcdir)/src/common/cluster_recovery_file_identity.c \
+		$(top_srcdir)/src/include/cluster/cluster_control_native_files.h \
+		$(top_srcdir)/src/include/cluster/cluster_guc.h \
+		$(top_srcdir)/src/include/access/transam.h \
+		$(top_srcdir)/src/include/access/subtrans.h \
+		cluster_catalog_trace_test.o $(CLUSTER_UNIT_PORT_LIBS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
+		$(top_srcdir)/src/common/cluster_clog_file.c \
+		$(top_srcdir)/src/common/cluster_clog_wal.c \
+		$(top_srcdir)/src/common/cluster_recovery_file_identity.c \
+		cluster_catalog_trace_test.o \
+		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(CLUSTER_UNIT_PORT_LIBS) $(LDFLAGS) -o $@
+
+TESTS += test_cluster_clog_native_transam
+all: test_cluster_clog_native_transam
+clean-clog-native-transam:
+	rm -f test_cluster_clog_native_transam test_cluster_clog_native_transam.d
+clean: clean-clog-native-transam
+.PHONY: clean-clog-native-transam
+
+# Original Startup exact FullXid trim, whole current CLOG/SLRU/file writers.
+TESTS += test_cluster_clog_native_trim
+all: test_cluster_clog_native_trim
+test_cluster_clog_native_trim: test_cluster_clog_native_trim.c unit_test.h \
+		test_cluster_slru_clog_managed_write test_cluster_slru_clog_managed_write.c \
+		test_cluster_clog_write_snapshot.c \
+		$(top_srcdir)/src/backend/access/transam/clog.c \
+		$(top_srcdir)/src/backend/access/transam/slru.c \
+		$(top_srcdir)/src/backend/access/transam/clog_write.c \
+		$(top_srcdir)/src/backend/access/transam/clog_storage.c \
+		$(top_srcdir)/src/common/cluster_clog_file.c \
+		$(top_srcdir)/src/common/cluster_clog_wal.c \
+		$(top_srcdir)/src/common/cluster_recovery_file_identity.c \
+		$(top_srcdir)/src/include/access/clog.h \
+		$(top_srcdir)/src/include/access/slru.h \
+		$(top_srcdir)/src/include/cluster/cluster_native_startup.h \
+		$(top_srcdir)/src/include/cluster/cluster_control_native_files.h \
+		$(CLUSTER_UNIT_PORT_LIBS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
+		$(top_srcdir)/src/common/cluster_clog_file.c \
+		$(top_srcdir)/src/common/cluster_clog_wal.c \
+		$(top_srcdir)/src/common/cluster_recovery_file_identity.c \
+		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(CLUSTER_UNIT_PORT_LIBS) $(LDFLAGS) -o $@
+.PHONY: clean-clog-native-trim
+clean: clean-clog-native-trim
+clean-clog-native-trim:
+	rm -f test_cluster_clog_native_trim test_cluster_clog_native_trim.d
+
+# Original issuer FullXid birth with the complete current CLOG and SLRU TUs.
+TESTS += test_cluster_clog_native_birth
+all: test_cluster_clog_native_birth
+test_cluster_clog_native_birth: test_cluster_clog_native_birth.c unit_test.h \
+        test_cluster_slru_clog_managed_write test_cluster_slru_clog_managed_write.c \
+        test_cluster_clog_write_snapshot.c \
+        $(top_srcdir)/src/backend/access/transam/clog.c \
+        $(top_srcdir)/src/backend/access/transam/slru.c \
+        $(top_srcdir)/src/backend/access/transam/clog_write.c \
+        $(top_srcdir)/src/backend/access/transam/clog_storage.c \
+        $(top_srcdir)/src/common/cluster_clog_file.c \
+        $(top_srcdir)/src/common/cluster_clog_wal.c \
+        $(top_srcdir)/src/common/cluster_recovery_file_identity.c \
+        $(top_srcdir)/src/include/access/clog.h \
+        $(top_srcdir)/src/include/access/slru.h \
+        $(top_srcdir)/src/include/access/clog_storage.h \
+        $(top_srcdir)/src/include/access/clog_wal.h \
+        $(top_srcdir)/src/include/access/xloginsert.h \
+        $(top_srcdir)/src/include/storage/proc.h \
+        $(top_srcdir)/src/include/cluster/cluster_guc.h \
+        $(top_srcdir)/src/include/cluster/cluster_control_native_files.h $(CLUSTER_UNIT_PORT_LIBS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
+        $(top_srcdir)/src/common/cluster_clog_file.c \
+        $(top_srcdir)/src/common/cluster_clog_wal.c \
+        $(top_srcdir)/src/common/cluster_recovery_file_identity.c \
+        $(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(CLUSTER_UNIT_PORT_LIBS) $(LDFLAGS) -o $@
+.PHONY: clean-clog-native-birth
+clean: clean-clog-native-birth
+clean-clog-native-birth:
+	rm -f test_cluster_clog_native_birth test_cluster_clog_native_birth.d
+
+# Complete allocator gap and successor selection; retain the current allocator's closure.
+TESTS += test_cluster_xid_clog_preparation
+all: test_cluster_xid_clog_preparation
+test_cluster_xid_allocation: $(top_srcdir)/src/include/cluster/cluster_control_native_files.h
+test_cluster_xid_clog_preparation: test_cluster_xid_clog_preparation.c \
+		test_cluster_xid_allocation.c test_cluster_xid_allocation unit_test.h \
+		$(top_srcdir)/src/include/access/clog.h
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(CLUSTER_XID_STRIPE_O) $(CLUSTER_UNIT_PORT_LIBS) -o $@
+
+test_cluster_clog_allocation_prepare.inc: $(top_srcdir)/src/backend/access/transam/clog.c Makefile
+	awk '/^#define CLOG_(BITS_PER_XACT|XACTS_PER_BYTE|XACTS_PER_PAGE)[ \t]/ { print; constants++ } \
+	     /^struct ClusterClogAllocationV2 / { emit=1; types++ } \
+	     /^CLOG(NativeIORequired|NativeCreationFile|NativeFileAcquire|AllocationSegments|AllocationPresence)\(/ { print "static bool"; emit=1; found++ } \
+	     /^CLOG(AllocationRequired|AllocationRangeReady)\(/ { print "bool"; emit=1; found++ } \
+	     /^CLOG(FinishAllocation|PrepareForAllocation)\(/ { print "void"; emit=1; found++ } \
+	     emit { print } /^}/ { emit=0 } END { if (found != 9 || types != 1 || constants != 3) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
+TESTS += test_cluster_clog_allocation_prepare
+all: test_cluster_clog_allocation_prepare
+test_cluster_clog_allocation_prepare: test_cluster_clog_allocation_prepare.c \
+		test_cluster_xid_allocation.c test_cluster_xid_allocation unit_test.h test_cluster_xid_allocation.inc \
+		test_cluster_xid_allocation_stripe.inc test_cluster_pgproc_active_types.inc \
+		test_cluster_clog_allocation_prepare.inc $(top_srcdir)/src/include/access/clog.h \
+		$(top_srcdir)/src/include/access/clog_file.h \
+		$(top_srcdir)/src/include/access/slru.h \
+		$(top_srcdir)/src/include/cluster/cluster_cf_enqueue.h \
+		$(top_srcdir)/src/include/cluster/cluster_control_native_files.h \
+		$(top_srcdir)/src/include/cluster/cluster_recovery_file_identity.h \
+		$(top_srcdir)/src/include/cluster/cluster_recovery_format.h \
+		$(top_srcdir)/src/include/cluster/cluster_undo_segment.h \
+		$(top_srcdir)/src/include/cluster/storage/cluster_undo_alloc.h \
+		$(top_srcdir)/src/common/cluster_recovery_file_identity.c $(CLUSTER_XID_STRIPE_O) $(CLUSTER_UNIT_PORT_LIBS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< \
+		$(top_srcdir)/src/common/cluster_recovery_file_identity.c \
+		$(CLUSTER_XID_STRIPE_O) $(CLUSTER_UNIT_PORT_LIBS) -o $@
+clean: clean-clog-allocation-prepare
+.PHONY: clean-clog-allocation-prepare
+clean-clog-allocation-prepare:
+	rm -f test_cluster_clog_allocation_prepare test_cluster_clog_allocation_prepare.d \
+		test_cluster_clog_allocation_prepare.inc test_cluster_clog_allocation_prepare.inc.tmp
+
+# Authenticated original creation child through BOOT and first SQL CLOG.
+TESTS += test_cluster_clog_creation
+all: test_cluster_clog_creation
+test_cluster_clog_creation: test_cluster_clog_creation.c test_cluster_clog_checkpoint.c unit_test.h \
+		test_cluster_clog_creation_support.h test_cluster_clog_no_creation.h \
+		$(top_srcdir)/src/include/cluster/cluster_wal_thread.h \
+		test_cluster_clog_native_io test_cluster_clog_sync test_cluster_clog_native_io.c \
+		test_cluster_slru_clog_managed_write.c test_cluster_clog_write_snapshot.c \
+		$(top_srcdir)/src/include/access/slru.h \
+		$(top_srcdir)/src/include/access/clog_storage.h \
+		$(top_srcdir)/src/include/access/clog_file.h \
+		$(top_srcdir)/src/include/cluster/cluster_control_native_files.h \
+		$(top_srcdir)/src/backend/access/transam/clog.c \
+		$(top_srcdir)/src/backend/access/transam/slru.c \
+		$(top_srcdir)/src/backend/access/transam/clog_sync.c \
+		$(top_srcdir)/src/backend/access/transam/clog_write.c \
+		$(top_srcdir)/src/backend/access/transam/clog_storage.c \
+		$(top_srcdir)/src/common/cluster_clog_file.c \
+		$(top_srcdir)/src/common/cluster_clog_wal.c \
+		$(top_srcdir)/src/common/cluster_recovery_file_identity.c \
+		$(CLUSTER_UNIT_CRYPTOHASH_O) $(CLUSTER_UNIT_PORT_LIBS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
+		$(top_srcdir)/src/common/cluster_clog_file.c \
+		$(top_srcdir)/src/common/cluster_clog_wal.c \
+		$(top_srcdir)/src/common/cluster_recovery_file_identity.c \
+		$(CLUSTER_UNIT_CRYPTOHASH_O) $(R4_RUNTIME_VIS_TEST_DEAD_STRIP) \
+		$(CLUSTER_UNIT_PORT_LIBS) $(LDFLAGS) \
+		$(filter-out -lpgcommon -lpgport,$(LIBS)) -o $@
+clean: clean-clog-creation
+.PHONY: clean-clog-creation
+clean-clog-creation:
+	rm -f test_cluster_clog_creation test_cluster_clog_creation.d
+
+# Direct binary recipes do not inherit object-file automatic dependencies.
+test_cluster_clog_creation \
+	test_cluster_clog_native_io \
+	test_cluster_clog_checkpoint \
+	test_cluster_clog_native_birth \
+	test_cluster_clog_native_trim \
+	test_cluster_clog_native_redo \
+	test_cluster_clog_native_status \
+	test_cluster_clog_native_transam \
+	test_cluster_slru_clog_managed_write \
+	test_cluster_clog_write \
+	test_cluster_clog_initialize \
+	test_cluster_clog_allocation_prepare: test_cluster_clog_creation_support.h test_cluster_clog_no_creation.h \
+		$(top_srcdir)/src/include/cluster/cluster_wal_thread.h \
+		$(top_srcdir)/src/include/common/pgrac_initdb_recovery.h \
+		$(top_srcdir)/src/include/common/pgrac_initdb_wal.h \
+		$(top_srcdir)/src/include/cluster/cluster_recovery_file_identity.h \
+		$(top_srcdir)/src/include/cluster/cluster_recovery_format.h \
+		$(top_srcdir)/src/include/cluster/cluster_recovery_checkpoint_coverage.h
+
+# Authenticated unpublished creation validates registered pristine TT only.
+TESTS += test_cluster_native_creation_startup
+all: test_cluster_native_creation_startup
+test_cluster_native_creation_check.inc: $(top_srcdir)/src/backend/cluster/storage/cluster_undo_smgr.c Makefile
+	awk '/^cluster_undo_smgr_creation_startup_v2\(/ { print "bool"; emit=1; found++ } \
+	     emit { print } emit && /^}/ { emit=0 } \
+	     END { if (found != 1 || emit) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+test_cluster_native_creation_dispatch.inc: $(top_srcdir)/src/backend/access/transam/xlog.c Makefile
+	awk '/^ClusterTTStartupPostJobs\(/ { print "static void"; emit=1; found++ } \
+	     emit { print } emit && /^}/ { emit=0 } \
+	     END { if (found != 1 || emit) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+test_cluster_native_creation_startup: test_cluster_native_creation_startup.c unit_test.h \
+		test_cluster_native_creation_check.inc test_cluster_native_creation_dispatch.inc \
+		test_cluster_tt_startup_local_owner.inc \
+		$(top_srcdir)/src/common/pgrac_initdb_recovery.c \
+		$(BOOTSTRAP_TEST_SOURCES) $(BOOTSTRAP_TEST_DEPS) \
+		$(top_srcdir)/src/include/cluster/cluster_undo_smgr.h \
+		$(top_srcdir)/src/include/cluster/cluster_control_native_files.h \
+		$(top_srcdir)/src/include/cluster/cluster_control_file_identity.h \
+		$(top_srcdir)/src/include/cluster/cluster_shared_config.h \
+		$(top_srcdir)/src/include/common/cluster_recovery_reservations.h \
+		$(top_srcdir)/src/include/cluster/cluster_wal_thread.h \
+		$(top_srcdir)/src/include/common/pgrac_initdb_recovery.h \
+		$(top_srcdir)/src/include/common/pgrac_initdb_wal.h \
+		$(top_srcdir)/src/include/cluster/cluster_recovery_file_identity.h \
+		$(top_srcdir)/src/include/cluster/cluster_recovery_checkpoint_coverage.h \
+		$(top_srcdir)/src/include/cluster/cluster_semantic_activation.h \
+		$(top_srcdir)/src/include/cluster/cluster_tt_durable.h \
+		$(top_srcdir)/src/include/cluster/cluster_backup.h \
+		$(top_srcdir)/src/include/cluster/cluster_guc.h \
+		$(top_srcdir)/src/include/cluster/storage/cluster_undo_alloc.h \
+		$(CLUSTER_UBA_O) $(top_builddir)/src/common/libpgcommon_srv.a
+	$(CC) $(CFLAGS) $(CPPFLAGS) -I$(srcdir) -ffunction-sections -fdata-sections $< \
+		$(top_srcdir)/src/common/pgrac_initdb_recovery.c \
+		$(top_srcdir)/src/common/cluster_recovery_bootstrap.c $(BOOTSTRAP_TEST_SOURCES) \
+		$(CLUSTER_UBA_O) $(R4_RUNTIME_VIS_TEST_DEAD_STRIP) \
+		$(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PORT_LIBS) $(LDFLAGS) -o $@
+clean: clean-native-creation-startup
+.PHONY: clean-native-creation-startup
+clean-native-creation-startup:
+	rm -f test_cluster_native_creation_startup test_cluster_native_creation_startup.d \
+		test_cluster_native_creation_check.inc test_cluster_native_creation_dispatch.inc \
+		test_cluster_native_creation_check.inc.tmp test_cluster_native_creation_dispatch.inc.tmp
+
+# Original shutdown boundary with real CLOG full-frame writeback.
+TESTS += test_cluster_clog_checkpoint_boundary
+all: test_cluster_clog_checkpoint_boundary
+test_cluster_clog_checkpoint_boundary: test_cluster_clog_checkpoint_boundary.c test_cluster_clog_creation
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
+		$(top_srcdir)/src/common/cluster_clog_file.c \
+		$(top_srcdir)/src/common/cluster_clog_wal.c \
+		$(top_srcdir)/src/common/cluster_recovery_file_identity.c \
+		$(CLUSTER_UNIT_CRYPTOHASH_O) $(R4_RUNTIME_VIS_TEST_DEAD_STRIP) \
+		$(CLUSTER_UNIT_PORT_LIBS) $(LDFLAGS) $(filter-out -lpgcommon -lpgport,$(LIBS)) -o $@
+
+test_cluster_clog_checkpoint_boundary_%.inc: $(top_srcdir)/src/backend/access/transam/xlog.c $(srcdir)/extract_cluster_clog_checkpoint_boundary.py
+	python3 $(srcdir)/extract_cluster_clog_checkpoint_boundary.py $< $* $@
+test_cluster_clog_checkpoint_boundary: test_cluster_clog_checkpoint_boundary_prelude.inc test_cluster_clog_checkpoint_boundary_check.inc test_cluster_clog_checkpoint_boundary_guts.inc
+
+.PHONY: clean-clog-checkpoint-boundary
+clean: clean-clog-checkpoint-boundary
+clean-clog-checkpoint-boundary:
+	rm -f test_cluster_clog_checkpoint_boundary test_cluster_clog_checkpoint_boundary.d test_cluster_clog_checkpoint_boundary_*.inc

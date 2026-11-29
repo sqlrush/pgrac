@@ -813,12 +813,29 @@ static FILE *
 popen_check(const char *command, const char *mode)
 {
 	FILE	   *cmdfd;
+#if defined(USE_PGRAC_CLUSTER) && !defined(WIN32)
+	char	   *native_command = NULL;
+
+	/* A redirection can keep popen's shell alive as the backend's parent.
+	 * The closed creator request requires initdb to remain that parent. */
+	if (pgrac_native_thread >= 1)
+	{
+		size_t bytes = strlen(command) + sizeof("exec ");
+
+		native_command = pg_malloc(bytes);
+		snprintf(native_command, bytes, "exec %s", command);
+		command = native_command;
+	}
+#endif
 
 	fflush(NULL);
 	errno = 0;
 	cmdfd = popen(command, mode);
 	if (cmdfd == NULL)
 		pg_log_error("could not execute command \"%s\": %m", command);
+#if defined(USE_PGRAC_CLUSTER) && !defined(WIN32)
+	pg_free(native_command);
+#endif
 	return cmdfd;
 }
 
@@ -4169,8 +4186,13 @@ pgrac_native_sync(void)
 	free(after);
 	if (pgrac_native_base_fd >= 0 && pgrac_native_thread == 1)
 	{
+		ClusterRecoveryFileIdentityV2 boot[PGRAC_INITDB_BOOT_FILES_V2];
+
 		if (control->track_commit_timestamp
-			|| !pgrac_initdb_side_create(pgrac_native_data_fd, pgrac_native_base_fd))
+			|| (pgrac_native_recovery_requested
+				? (!pgrac_initdb_recovery_boot_v2(&pgrac_native_recovery, boot)
+				   || !pgrac_initdb_side_create_v2(pgrac_native_data_fd, pgrac_native_base_fd, &boot[0]))
+				: !pgrac_initdb_side_create(pgrac_native_data_fd, pgrac_native_base_fd)))
 			pg_fatal("INITDB_SIDE_CREATE: original native SIDE creation failed");
 		if (!pgrac_native_create_relmaps(control))
 			pg_fatal("INITDB_RELMAP_CREATE: original authority creation failed");
