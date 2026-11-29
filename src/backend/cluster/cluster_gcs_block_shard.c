@@ -31,8 +31,10 @@
 #include "cluster/cluster_gcs_block.h"
 #include "cluster/cluster_ic_envelope.h"
 #include "cluster/cluster_lms_shard.h"
+#include "cluster/cluster_mx_history_wire.h"
 #include "cluster/cluster_multixact_current_wire.h"
 #include "cluster/cluster_multixact_range.h"
+#include "cluster/cluster_multixact_operation_wire.h"
 #include "cluster/cluster_resource_x_node_wire.h"
 #include "cluster/cluster_terminal_ref_census.h"
 #include "storage/buf_internals.h"
@@ -179,15 +181,47 @@ cluster_gcs_block_payload_shard(uint8 msg_type, const void *payload, uint16 payl
 		tag = &resource_x_tag;
 		break;
 	case PGRAC_IC_MSG_GCS_BLOCK_FORWARD:
+		if (payload_len == CLUSTER_MX_HISTORY_REQUEST_BYTES) {
+			const uint8 *bytes = payload;
+			ClusterMxHistoryRequest request;
+			if (!cluster_mx_history_request_decode(payload, payload_len,
+												   (int32)ClusterR4WireReadU32(bytes + 36),
+												   (int32)ClusterR4WireReadU32(bytes + 44),
+												   ClusterR4WireReadU64(bytes + 8), &request))
+				return -1;
+			/* Exact history and its CANCEL share the original origin driver. */
+			return n_workers > 0 ? 0 : -1;
+		}
 		if (payload_len == sizeof(GcsBlockFirstFillForwardPayload)) {
 			if (!GcsBlockFirstFillForwardPayloadValid(payload, payload_len))
 				return -1;
 			tag = &((const GcsBlockFirstFillForwardPayload *)payload)->forward.tag;
 			break;
 		}
-		if (payload_len == CLUSTER_CTRC_SEAL_REQUEST_BYTES) {
-			if (!cluster_ctrc_payload_route_tag(payload, payload_len, &route_tag))
+		/* The new CR carrier and CTRC are both 136 bytes. Decode CTRC's
+		 * explicit format before considering the independent CR shape. */
+		if (payload_len == CLUSTER_CTRC_SEAL_REQUEST_BYTES
+			&& cluster_ctrc_payload_route_tag(payload, payload_len, &route_tag)) {
+			tag = &route_tag;
+			break;
+		}
+		if (payload_len == sizeof(ClusterCurrentMxOperationForwardV6)) {
+			ClusterCurrentMxOperationForwardV6 frame = { 0 };
+
+			/* Routing is not proof validation. The origin validates every
+			 * entry before admitting its immutable continuation. */
+			memcpy(&frame, payload, offsetof(ClusterCurrentMxOperationForwardV6, body));
+			if (frame.magic != CLUSTER_CURRENT_MX_WIRE_MAGIC
+				|| frame.version != CLUSTER_CURRENT_MX_OPERATION_WIRE_VERSION
+				|| frame.reserved16 != 0 || frame.prefix.flags != 0
+				|| frame.prefix.kind != GCS_BLOCK_FORWARD_KIND_CURRENT_MX_MEMBER_PROOF
+				|| frame.prefix.request_id == 0 || frame.prefix.epoch == 0
+				|| frame.prefix.original_requester_node < 0
+				|| frame.prefix.original_requester_node >= CLUSTER_MAX_NODES
+				|| frame.prefix.requester_backend_id <= 0)
 				return -1;
+			route_tag = GcsBlockCurrentMxRouteTagMake(frame.prefix.request_id, frame.prefix.epoch,
+				frame.prefix.original_requester_node, frame.prefix.requester_backend_id);
 			tag = &route_tag;
 			break;
 		}
@@ -207,8 +241,23 @@ cluster_gcs_block_payload_shard(uint8 msg_type, const void *payload, uint16 payl
 			tag = &route_tag;
 			break;
 		}
+		if (payload_len == sizeof(ClusterR4OperationForwardPayload)) {
+			ClusterR4InternalForwardPayload prefix;
+			const ClusterR4InternalForwardPayload *r4 = &prefix;
+			ClusterR4OperationRequest request;
+			const ClusterR4OperationContextWire *wire
+				= (const ClusterR4OperationContextWire *)((const uint8 *)payload + sizeof(*r4));
+			memcpy(&prefix, payload, sizeof(prefix));
+			if (r4->extension.r4_version != CLUSTER_R4_WIRE_VERSION
+				|| r4->extension.r4_kind != CLUSTER_R4_WIRE_UNDO_DATA_FETCH
+				|| r4->base.requester_backend_id != CLUSTER_GCS_BLOCK_R4_INTERNAL_ENDPOINT
+				|| !ClusterR4OperationContextDecode(wire, &request))
+				return -1;
+			return n_workers > 0 ? 0 : -1;
+		}
 		if (payload_len != sizeof(GcsBlockForwardPayload)
-			&& payload_len != sizeof(ClusterR4CrForwardPayload))
+			&& payload_len != sizeof(ClusterR4CrForwardPayload)
+			&& payload_len != sizeof(ClusterR4InternalForwardPayload))
 			return -1;
 		if (payload_len == sizeof(GcsBlockForwardPayload)
 			&& GcsBlockForwardPayloadIsFirstFillS(payload))
@@ -218,14 +267,26 @@ cluster_gcs_block_payload_shard(uint8 msg_type, const void *payload, uint16 payl
 		 * Kind-4 additionally requires its internal endpoint; kind-2 keeps
 		 * the positive backend id of the physical R4_CR reply slot.  Every
 		 * other exact FORWARD96 retains the legacy tag shard. */
-		if (payload_len == sizeof(ClusterR4CrForwardPayload)) {
-			const ClusterR4CrForwardPayload *r4 = (const ClusterR4CrForwardPayload *)payload;
+		if (payload_len == sizeof(ClusterR4InternalForwardPayload)) {
+			const ClusterR4InternalForwardPayload *r4 = payload;
 
-			if (r4->extension.r4_version == CLUSTER_R4_WIRE_VERSION
-				&& (r4->extension.r4_kind == CLUSTER_R4_WIRE_TX_RESOLVE
-					|| (r4->base.requester_backend_id == CLUSTER_GCS_BLOCK_R4_INTERNAL_ENDPOINT
-						&& r4->extension.r4_kind == CLUSTER_R4_WIRE_UNDO_DATA_FETCH)))
+			if (r4->extension.r4_version != CLUSTER_R4_WIRE_VERSION
+				|| (r4->extension.r4_kind != CLUSTER_R4_WIRE_TX_RESOLVE
+					&& r4->extension.r4_kind != CLUSTER_R4_WIRE_UNDO_DATA_FETCH))
+				return -1;
+			if (r4->extension.r4_kind == CLUSTER_R4_WIRE_TX_RESOLVE
+				|| r4->base.requester_backend_id == CLUSTER_GCS_BLOCK_R4_INTERNAL_ENDPOINT)
 				return n_workers > 0 ? 0 : -1;
+		}
+		if (payload_len == sizeof(ClusterR4CrForwardPayload)) {
+			const ClusterR4CrForwardPayload *r4 = payload;
+			ClusterR4CrOwnerChallenge owner;
+
+			if (r4->extension.r4_version != CLUSTER_R4_WIRE_VERSION
+				|| r4->extension.r4_kind != CLUSTER_R4_WIRE_CR_BUILD
+				|| !ClusterR4CrOwnerWireGet(&r4->requester_owner, &owner)
+				|| !ClusterR4CrOwnerForRequester(&owner, r4->base.original_requester_node))
+				return -1;
 		}
 		tag = &((const GcsBlockForwardPayload *)payload)->tag;
 		break;

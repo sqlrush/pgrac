@@ -470,7 +470,8 @@ UT_TEST(test_bad_edge_mixed_side_and_unclassified_opcode_do_not_finish_roots)
 int
 main(void)
 {
-	UT_PLAN(63);
+	UT_PLAN(67);
+
 	UT_RUN(test_page_and_rebuildable_fsm_keep_all_file_targets);
 	UT_RUN(test_typed_structure_keeps_all_forks_and_space_pages);
 	UT_RUN(test_native_create_and_truncate_do_not_invent_page_requirements);
@@ -534,6 +535,10 @@ main(void)
 	UT_RUN(test_creation_targets_preserve_short_missing_and_unrelated_physical_files);
 	UT_RUN(test_creation_targets_refuse_forged_carriers_and_partial_union);
 	UT_RUN(test_creation_effect_envelope_keeps_both_unresolved_owner_duties);
+	UT_RUN(test_operation_head_keeps_canonical_and_physical_roots_distinct);
+	UT_RUN(test_operation_head_union_keeps_short_missing_and_maximum_extents);
+	UT_RUN(test_operation_head_bad_identity_or_capacity_revokes_the_whole_union);
+	UT_RUN(test_legacy_head_keeps_its_single_segment_gate);
 	UT_DONE();
 	return ut_failed_count != 0;
 }

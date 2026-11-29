@@ -37,6 +37,12 @@
 #include "storage/shm_toc.h"
 #include "utils/relcache.h"
 #include "utils/snapshot.h"
+#ifdef USE_PGRAC_CLUSTER
+#include "cluster/cluster_r4_projection.h"
+#include "cluster/cluster_pcm_x_bufmgr.h"
+#include "cluster/cluster_savepoint_reader.h"
+#include "cluster/cluster_multixact_current.h"
+#endif
 
 
 /* "options" flag bits for heap_insert */
@@ -62,6 +68,34 @@ extern bool cluster_heap_preflight_write(Relation relation, const char *operatio
  * against the successor's live ITL/TT binding while holding a content lock;
  * tuple-lock consumers additionally require PCM-X.
  */
+/* Read-only typed-history variant, private to this content-lock bracket.
+ * Exact page/tuple/roots plus fresh read qualification replace no raw gate:
+ * legacy proofs retain their original ITL equality. Mutation rejects this
+ * variant; the separate writer delivery below owns its exact scope/grant. */
+typedef struct ClusterHeapSuccessorHistory
+{
+	ClusterPcmOwnSnapshot pcm;
+	XLogRecPtr page_lsn;
+	ItemIdData line_pointer;
+	uint16 tuple_len;
+	uint8 tuple_header[SizeofHeapTupleHeader];
+	ClusterItlSlotData roots[CLUSTER_ITL_INITRANS_DEFAULT];
+	FullTransactionId top_fxid, operation_fxid;
+	uint32 canonical_generation;
+} ClusterHeapSuccessorHistory;
+
+/* Independent writer delivery; never inferred from a read-only handoff. */
+typedef struct ClusterHeapSuccessorWriter
+{
+	ClusterSavepointOperationKey key;
+	ClusterCurrentMemberOperationProof member;
+	ClusterCurrentMxKey mxkey;
+	ClusterCurrentMxMemberDesc descriptor;
+	uint32 capability_generation;
+	uint64 snapshot_identity, read_epoch, admission_generation, scope_generation;
+	SCN read_scn;
+} ClusterHeapSuccessorWriter;
+
 typedef struct ClusterHeapSuccessorProof
 {
 	ItemPointerData tid;
@@ -74,6 +108,10 @@ typedef struct ClusterHeapSuccessorProof
 	uint16		locator_tt_wrap;
 	uint8		locator_itl_kind;
 	uint8		locator_itl_slot_index;
+	ClusterHeapSuccessorHistory history;
+	ClusterHeapSuccessorWriter writer;
+	bool		writer_valid;
+	bool		history_valid;
 	bool		valid;
 } ClusterHeapSuccessorProof;
 #endif
@@ -110,14 +148,17 @@ typedef struct HeapScanDescData
 	 */
 	ParallelBlockTableScanWorkerData *rs_parallelworkerdata;
 
-	/* these fields only used in page-at-a-time mode and for bitmap scans */
+	/* Also used by private R4 FULL row-mode scans. */
 	int			rs_cindex;		/* current tuple's index in vistuples */
 	int			rs_ntuples;		/* number of visible tuples on page */
 	OffsetNumber rs_vistuples[MaxHeapTuplesPerPage];	/* their offsets */
 #ifdef USE_PGRAC_CLUSTER
 	/* Private scan result bytes; no shared-memory or persisted layout. */
-	uint8 rs_owned_kind; /* 0 absent, 1 visibility-matched page, 2 selected row */
+	uint8 rs_owned_kind; /* 0 absent, 1 captured page, 2 selected row, 3 R4 FULL */
 	char rs_owned_page[BLCKSZ] pg_attribute_aligned(MAXIMUM_ALIGNOF);
+	ClusterR4ProjectionScratch rs_projection;
+	Snapshot rs_full_snapshot;
+	CommandId rs_full_curcid;
 #endif
 }			HeapScanDescData;
 typedef struct HeapScanDescData *HeapScanDesc;

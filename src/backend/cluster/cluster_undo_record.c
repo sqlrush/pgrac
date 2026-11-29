@@ -67,6 +67,7 @@
 #include "miscadmin.h"
 #include "access/twophase.h" /* spec-4.12a D1: prepared-xact retention guard */
 #include "access/xact.h"
+#include "cluster/cluster_inject.h"
 #include "port/atomics.h"
 #include "storage/fd.h"
 #include "storage/ipc.h"
@@ -74,6 +75,7 @@
 #include "storage/proc.h" /* spec-3.18 D2b MyProc->delayChkptFlags (DELAY_CHKPT_START) */
 #include "storage/shmem.h"
 #include "utils/elog.h"
+#include "utils/memutils.h"
 #include "utils/timestamp.h"
 #include "utils/wait_event.h" /* spec-3.18 D7: ClusterUndoExtentClaim wait event */
 
@@ -84,6 +86,7 @@
 #include "cluster/cluster_terminal_ref_census.h"
 #include "cluster/cluster_tt_status.h"
 #include "cluster/cluster_tt_local.h"		/* PGRAC: spec-4.5a G4 peek binding wrap */
+#include "cluster/cluster_tt_durable.h"
 #include "cluster/cluster_recovery_merge.h" /* PGRAC: spec-4.5a is_materialized */
 #include "cluster/cluster_scn.h"
 #include "cluster/cluster_shmem.h"
@@ -352,6 +355,10 @@ typedef struct ClusterUndoRecordReservation {
 	bool owns_ref;
 	bool consume_locked;
 	bool apply_attempted;
+	bool apply_evidence_ready;
+	uint8 apply_attempted_mask;
+	uint8 zero_effect_mask;
+	ClusterCtrcApplyEvidence apply_evidence[CLUSTER_UNDO_RECORD_CTRC_TARGETS];
 	uint64 sequence;
 	int ref_slot;
 	int consume_local_head_idx;
@@ -363,6 +370,71 @@ typedef struct ClusterUndoRecordReservation {
 static ClusterUndoRecordReservation cluster_undo_record_reservation
 	= { .ref_slot = -1, .consume_local_head_idx = -1 };
 static uint64 cluster_undo_record_reservation_floor = 0;
+
+/* Original buffer references, owned until the unused frame releases them or
+ * top cleanup retires them. Nodes stay in TopTransactionContext, even after
+ * release, so an old handle cannot be dereferenced after free within a top. */
+struct ClusterUndoSavepointControl {
+	ClusterSavepointOperation operation;
+	UBA uba;
+	UBA stop_uba; /* original top head before this scope's first data effect */
+	int ref_slot;
+	bool owns_ref;
+	bool reserved;
+	XLogRecPtr pending_lsn; /* staged WAL cut, not a durable head or effect proof */
+	/* Local compare state for this live writer; the physical control remains
+	 * authoritative and is re-read before every cursor publication. */
+	XLogRecPtr head_lsn;
+	XLogRecPtr cursor_lsn;
+	SCN record_scn;
+	UndoSavepointRollbackPayload cursor;
+	UBA cursor_checkpoint;
+	uint64 cursor_power;
+	uint64 cursor_period;
+	struct ClusterUndoSavepointControl *next;
+};
+static ClusterUndoSavepointControl *undo_savepoint_controls;
+
+static void
+undo_savepoint_control_unref(ClusterUndoSavepointControl *control)
+{
+	if (control->owns_ref) {
+		cluster_undo_buf_unref_slot(control->ref_slot);
+		control->owns_ref = false;
+		control->ref_slot = -1;
+	}
+}
+
+void
+cluster_undo_record_release_savepoint_controls_at_xact_end(void)
+{
+	ClusterUndoSavepointControl *control = undo_savepoint_controls;
+
+	undo_savepoint_controls = NULL;
+	while (control != NULL) {
+		ClusterUndoSavepointControl *next = control->next;
+
+		undo_savepoint_control_unref(control);
+		control = next;
+	}
+}
+
+static uint32
+undo_savepoint_control_group_count(const ClusterUndoExtent *ext, uint32 requested)
+{
+	uint32 offset = ext->cur_free_offset;
+	uint16 slots = ext->cur_slot_count;
+	uint32 count = 0;
+	const uint32 bytes = sizeof(UndoRecordHeader) + UNDO_SAVEPOINT_ROLLBACK_PAYLOAD_LENGTH;
+
+	while (count < requested && cluster_undo_block_has_space(offset, slots, bytes)) {
+		offset += bytes;
+		slots++;
+		count++;
+	}
+	return count;
+}
+
 
 static const char *cluster_undo_receipt_reason = "NONE";
 /* Before-cancel diagnostics only; never consulted to authorize a mutation. */
@@ -401,6 +473,7 @@ cluster_undo_record_receipt_last_reason(void)
 }
 
 static bool cluster_undo_pending_flush_internal(bool error_on_fail);
+static void undo_savepoint_precommit_check(void);
 static void cluster_undo_record_observation_apply_locked(uint8 owner_instance);
 
 /*
@@ -982,6 +1055,7 @@ cluster_undo_try_mark_record_segment_committed_owned_capacity_body(uint32 seg, u
 	UndoSegmentHeaderData *next;
 	ClusterUndoBlock0LogicalKey key;
 	ClusterUndoBlock0Generation generation;
+	uint32 header_generation;
 	bool dirty = false;
 	bool advanced = false;
 	ClusterUndoBlock0Result result;
@@ -1001,7 +1075,12 @@ cluster_undo_try_mark_record_segment_committed_owned_capacity_body(uint32 seg, u
 		return; /* L212: identity, not template bytes -> retain */
 	}
 	hdr = (UndoSegmentHeaderData *)predecessor.data;
-	if (hdr->wrap_count == UINT32_MAX) {
+	/* Identity validation has selected the complete layout. In TT40 the
+	 * legacy generation offset belongs to the block bitmap. */
+	header_generation = (uint8)predecessor.data[57] == CLUSTER_UNDO_TT_LAYOUT_V2
+							? ((const UndoSegmentHeaderDataV2 *)predecessor.data)->wrap_count
+							: hdr->wrap_count;
+	if (header_generation == UINT32_MAX) {
 		LWLockRelease(&UndoRecordShared->lifecycle_lock.lock);
 		return;
 	}
@@ -1062,7 +1141,7 @@ cluster_undo_try_mark_record_segment_committed_owned_capacity_body(uint32 seg, u
 	key.segment_id = seg;
 	key.owner_instance = owner_instance;
 	generation.known = true;
-	generation.value = hdr->wrap_count;
+	generation.value = header_generation;
 	result = cluster_undo_block0_current_live_owner_mutate_exact(
 		&key, &generation, predecessor.data, successor.data, 10000);
 	if (advanced && result == CLUSTER_UNDO_BLOCK0_OK)
@@ -1136,9 +1215,15 @@ undo_record_total_length(uint8 record_type, uint16 payload_len)
 }
 
 static inline uint32
-undo_prepared_record_total_length(uint16 body_length)
+undo_prepared_record_total_length(const ClusterSavepointOperation *operation, uint16 body_length)
 {
-	return sizeof(UndoRecordHeader) + (uint32)body_length + sizeof(UndoItlHistoryTrailer);
+	uint32 length = sizeof(UndoRecordHeader) + (uint32)body_length + sizeof(UndoItlHistoryTrailer);
+
+	/* The immutable capture determines the complete record footprint before
+	 * any APPLY.  All geometry checks use this same widened calculation. */
+	if (!FullTransactionIdEquals(operation->operation_fxid, operation->top_fxid))
+		length += sizeof(UndoOperationTrailer);
+	return length;
 }
 
 
@@ -2887,8 +2972,46 @@ undo_receipt_prepare_owner_trace(const char *event,
 
 
 static void
+cluster_undo_record_prepared_storage_finish(const ClusterUndoRecordPrepareReceipt *receipt,
+											const char image[BLCKSZ])
+{
+	ClusterUndoRecordReservation *reservation = &cluster_undo_record_reservation;
+	const UndoBlockHeader *header = (const UndoBlockHeader *)image;
+	uint16 first = receipt->extent.cur_slot_count;
+	uint16 last = header->slot_count - 1;
+
+	if (cluster_shared_config) {
+		cluster_undo_buf_unref_slot(reservation->ref_slot);
+		reservation->owns_ref = false;
+	} else {
+		if (!cluster_undo_pending.active) {
+			cluster_undo_pending.active = true;
+			cluster_undo_pending.owner_instance = receipt->owner_instance;
+			cluster_undo_pending.segment_id = receipt->actual_segment_id;
+			cluster_undo_pending.block_no = receipt->extent.cur_block;
+			cluster_undo_pending.old_block_lsn
+				= ((UndoBlockHeader *)reservation->block.data)->block_lsn;
+			cluster_undo_pending.rec_lo = receipt->extent.cur_free_offset;
+			cluster_undo_pending.rec_hi = receipt->extent.cur_free_offset;
+			cluster_undo_pending.slot_min_off = PG_UINT16_MAX;
+			cluster_undo_pending.slot_max_off = 0;
+			cluster_undo_pending.nrecords = 0;
+			cluster_undo_pending.ref_slot = reservation->ref_slot;
+			reservation->owns_ref = false;
+		}
+		memcpy(cluster_undo_pending.buf, image, BLCKSZ);
+		cluster_undo_pending.rec_hi = header->free_offset;
+		if ((uint16)UNDO_SLOT_DIR_OFFSET(last) < cluster_undo_pending.slot_min_off)
+			cluster_undo_pending.slot_min_off = (uint16)UNDO_SLOT_DIR_OFFSET(last);
+		if ((uint16)UNDO_SLOT_DIR_OFFSET(first) > cluster_undo_pending.slot_max_off)
+			cluster_undo_pending.slot_max_off = (uint16)UNDO_SLOT_DIR_OFFSET(first);
+		cluster_undo_pending.nrecords += header->slot_count - first;
+	}
+}
+
+static void
 cluster_undo_record_install_prepared_resident_locked(const ClusterUndoRecordPrepareReceipt *receipt,
-													 char image[BLCKSZ])
+													 char image[BLCKSZ], uint16 nrecords)
 {
 	ClusterUndoRecordReservation *reservation = &cluster_undo_record_reservation;
 
@@ -2914,8 +3037,8 @@ cluster_undo_record_install_prepared_resident_locked(const ClusterUndoRecordPrep
 				receipt->owner_instance, receipt->actual_segment_id, receipt->extent.cur_block,
 				image, ((UndoBlockHeader *)reservation->block.data)->block_lsn, rec_off,
 				(uint16)(header->free_offset - rec_off),
-				(uint16)UNDO_SLOT_DIR_OFFSET(receipt->extent.cur_slot_count),
-				sizeof(UndoSlotDirEntry));
+				(uint16)UNDO_SLOT_DIR_OFFSET(receipt->extent.cur_slot_count + nrecords - 1),
+				(uint16)(nrecords * sizeof(UndoSlotDirEntry)));
 
 			header->block_lsn = lsn;
 			cluster_undo_buf_install_wal_ref_locked(
@@ -2935,9 +3058,40 @@ cluster_undo_record_install_prepared_resident_locked(const ClusterUndoRecordPrep
 }
 
 
+/* Capture runs outside all content locks and before retiring an older
+ * reservation. Until operation-tail readers are connected, only the original
+ * top-only format is writable, even if an upper-layer child guard is missed. */
+static bool
+undo_record_capture_operation(uint16 tt_segment, uint16 tt_offset,
+							  ClusterSavepointOperation *out)
+{
+	ClusterSavepointOperation operation;
+
+	if (out == NULL)
+		return false;
+	memset(out, 0, sizeof(*out));
+	if (!cluster_savepoint_capture_operation(&operation)
+		|| operation.top.segment_id != tt_segment || operation.top.slot_offset != tt_offset
+		|| !FullTransactionIdEquals(operation.operation_fxid, operation.top_fxid))
+		return false;
+	*out = operation;
+	return true;
+}
+
+static bool
+undo_record_operation_matches(const ClusterUndoRecordPrepareReceipt *receipt)
+{
+	return receipt != NULL && receipt->owner_instance == receipt->operation.top.origin_instance
+		&& receipt->tt_slot_segment_id == receipt->operation.top.segment_id
+		&& receipt->tt_slot_offset == receipt->operation.top.slot_offset
+		&& FullTransactionIdEquals(receipt->operation.operation_fxid, receipt->operation.top_fxid)
+		&& cluster_savepoint_operation_matches_current(&receipt->operation);
+}
+
 static ClusterUndoRecordPrepareResult cluster_undo_record_prepare_trace_impl(
 	uint8 record_type, uint16 payload_capacity, uint16 tt_slot_segment_id, uint16 tt_slot_offset,
-	UBA prev_uba, uint64 absolute_deadline_us, ClusterUndoRecordPrepareReceipt *receipt);
+	UBA prev_uba, uint64 absolute_deadline_us, ClusterUndoRecordPrepareReceipt *receipt,
+	ClusterUndoSavepointControl *controls, uint32 requested, uint32 *group_count);
 
 /* PGRAC: observational scope only; preserve every result and exception. */
 ClusterUndoRecordPrepareResult
@@ -2951,14 +3105,14 @@ cluster_undo_record_prepare(uint8 record_type, uint16 payload_capacity, uint16 t
 	if (likely(!cluster_update_trace_enabled && !cluster_xnode_profile_enabled)) {
 		return cluster_undo_record_prepare_trace_impl(record_type, payload_capacity,
 													  tt_slot_segment_id, tt_slot_offset, prev_uba,
-													  absolute_deadline_us, receipt);
+													  absolute_deadline_us, receipt, NULL, 0, NULL);
 	}
 	cluster_xp_begin(&trace, CLXP_UNDO_RECEIPT_PREPARE);
 	PG_TRY();
 	{
-		result = cluster_undo_record_prepare_trace_impl(record_type, payload_capacity,
-														tt_slot_segment_id, tt_slot_offset,
-														prev_uba, absolute_deadline_us, receipt);
+		result = cluster_undo_record_prepare_trace_impl(
+			record_type, payload_capacity, tt_slot_segment_id, tt_slot_offset, prev_uba,
+			absolute_deadline_us, receipt, NULL, 0, NULL);
 	}
 	PG_FINALLY();
 	{
@@ -2972,12 +3126,15 @@ static ClusterUndoRecordPrepareResult
 cluster_undo_record_prepare_trace_impl(uint8 record_type, uint16 payload_capacity,
 									   uint16 tt_slot_segment_id, uint16 tt_slot_offset,
 									   UBA prev_uba, uint64 absolute_deadline_us,
-									   ClusterUndoRecordPrepareReceipt *receipt)
+									   ClusterUndoRecordPrepareReceipt *receipt,
+									   ClusterUndoSavepointControl *controls, uint32 requested,
+									   uint32 *group_count)
 {
 	ClusterUndoRecordReservation *reservation = &cluster_undo_record_reservation;
 	ClusterSemanticAdmissionToken modifier_admission = { 0 };
 	ClusterSemanticAdmissionResult admission;
 	ClusterUndoBlock0LiveOwnerPublication publication;
+	ClusterSavepointOperation operation;
 	ClusterUndoBufPin pin;
 	ClusterUndoExtent *ext = &cluster_undo_current_extent;
 	UndoBlockHeader *blkhdr;
@@ -2998,7 +3155,10 @@ cluster_undo_record_prepare_trace_impl(uint8 record_type, uint16 payload_capacit
 		&& cluster_semantic_normal_start_state() == CLUSTER_NORMAL_START_EXISTING_OTHER
 		&& !cluster_semantic_activation_recovered_open_current())
 		return CLUSTER_UNDO_RECORD_PREPARE_REFUSED;
-	if (record_type == UNDO_RECORD_INVALID || record_type > UNDO_RECORD_ITL
+	if ((controls == NULL ? (record_type == UNDO_RECORD_INVALID || record_type > UNDO_RECORD_ITL)
+						  : (record_type != UNDO_RECORD_SAVEPOINT_ROLLBACK || requested == 0
+							 || group_count == NULL || reservation->active || reservation->owns_ref
+							 || payload_capacity != UNDO_SAVEPOINT_ROLLBACK_LENGTH))
 		|| payload_capacity > (uint16)cluster_undo_record_inline_max_bytes
 		|| UndoRecordShared == NULL || absolute_deadline_us == 0)
 		return CLUSTER_UNDO_RECORD_PREPARE_REFUSED;
@@ -3007,7 +3167,20 @@ cluster_undo_record_prepare_trace_impl(uint8 record_type, uint16 payload_capacit
 		cluster_undo_receipt_reason = "PREPARE_TIMEOUT_BEFORE_READY";
 		return CLUSTER_UNDO_RECORD_PREPARE_REFUSED;
 	}
-	record_length = undo_prepared_record_total_length(payload_capacity);
+	if (controls != NULL)
+		operation = controls[0].operation;
+	if (controls != NULL
+			? (!cluster_savepoint_operation_matches_frame(&operation)
+			   || operation.top.segment_id != tt_slot_segment_id
+			   || operation.top.slot_offset != tt_slot_offset)
+			: !undo_record_capture_operation(tt_slot_segment_id, tt_slot_offset, &operation)) {
+		cluster_undo_receipt_reason = "OPERATION_IDENTITY_UNPROVEN";
+		return CLUSTER_UNDO_RECORD_PREPARE_REFUSED;
+	}
+
+	record_length = controls != NULL
+						? sizeof(UndoRecordHeader) + UNDO_SAVEPOINT_ROLLBACK_PAYLOAD_LENGTH
+						: undo_prepared_record_total_length(&operation, payload_capacity);
 	if (record_length > UNDO_RECORD_HARD_CAP_BYTES) {
 		cluster_undo_receipt_metric_add(CLUSTER_UNDO_RECEIPT_CAPACITY_REFUSAL);
 		cluster_undo_receipt_reason = "CAPACITY_REFUSAL";
@@ -3093,6 +3266,8 @@ cluster_undo_record_prepare_trace_impl(uint8 record_type, uint16 payload_capacit
 	reservation->consume_local_head_idx = -1;
 	reservation->consume_effective_prev_uba = InvalidUba;
 	if (cluster_undo_pending.active) {
+		if (controls != NULL)
+			return CLUSTER_UNDO_RECORD_PREPARE_REFUSED;
 		if (cluster_undo_pending.ref_slot < 0)
 			return CLUSTER_UNDO_RECORD_PREPARE_REFUSED;
 		memcpy(reservation->block.data, cluster_undo_pending.buf, BLCKSZ);
@@ -3104,6 +3279,16 @@ cluster_undo_record_prepare_trace_impl(uint8 record_type, uint16 payload_capacit
 			return CLUSTER_UNDO_RECORD_PREPARE_REFUSED;
 		memcpy(reservation->block.data, resident, BLCKSZ);
 		cluster_undo_buf_addref(&pin);
+		if (controls != NULL) {
+			uint32 count = undo_savepoint_control_group_count(ext, requested);
+
+			for (uint32 i = 0; i < count; i++) {
+				cluster_undo_buf_addref(&pin);
+				controls[i].ref_slot = pin.slot;
+				controls[i].owns_ref = true;
+			}
+			*group_count = count;
+		}
 		reservation->ref_slot = pin.slot;
 		reservation->owns_ref = true;
 		cluster_undo_buf_unpin(&pin);
@@ -3144,6 +3329,8 @@ cluster_undo_record_prepare_trace_impl(uint8 record_type, uint16 payload_capacit
 
 	reservation->sequence = ++cluster_undo_record_reservation_floor;
 	reservation->apply_attempted = false;
+	reservation->apply_evidence_ready = false;
+	reservation->apply_attempted_mask = reservation->zero_effect_mask = 0;
 	memset(&reservation->receipt, 0, sizeof(reservation->receipt));
 	reservation->receipt.magic = CLUSTER_UNDO_RECORD_RECEIPT_MAGIC;
 	reservation->receipt.record_type = record_type;
@@ -3154,6 +3341,7 @@ cluster_undo_record_prepare_trace_impl(uint8 record_type, uint16 payload_capacit
 	reservation->receipt.actual_segment_id = ext->segment_id;
 	reservation->receipt.reservation_sequence = reservation->sequence;
 	reservation->receipt.absolute_deadline_us = absolute_deadline_us;
+	reservation->receipt.operation = operation;
 	reservation->receipt.ctrc_attempt_generation = 1;
 	reservation->receipt.extent = *ext;
 	reservation->receipt.block0_publication = publication;
@@ -3175,7 +3363,11 @@ cluster_undo_record_receipt_sync(ClusterUndoRecordPrepareReceipt *receipt)
 	ClusterUndoRecordReservation *reservation = &cluster_undo_record_reservation;
 
 	if (receipt == NULL || !reservation->active || receipt->reservation_sequence == 0
-		|| receipt->reservation_sequence != reservation->sequence)
+		|| receipt->reservation_sequence != reservation->sequence
+		|| receipt->record_type != reservation->receipt.record_type
+		|| receipt->payload_capacity != reservation->receipt.payload_capacity
+		|| memcmp(&receipt->operation, &reservation->receipt.operation, sizeof(receipt->operation))
+			   != 0)
 		return false;
 	reservation->receipt = *receipt;
 	return true;
@@ -3194,6 +3386,102 @@ cluster_undo_record_bytes_zero(const void *address, Size length)
 			return false;
 	return true;
 }
+
+/* Validate only the captured representation. Native scope, current ownership
+ * and durability remain the caller's original receipt/publication duties. */
+static bool
+undo_prepared_record_operation(const ClusterUndoRecordPrepareReceipt *receipt,
+							   const UndoRecordHeader *record, UndoOperationTrailer *out)
+{
+	const ClusterSavepointOperation *operation = &receipt->operation;
+	bool child = !FullTransactionIdEquals(operation->operation_fxid, operation->top_fxid);
+
+	memset(out, 0, sizeof(*out));
+	if (receipt->owner_instance == 0 || receipt->owner_instance != operation->top.origin_instance
+		|| record->origin_node_id + 1 != receipt->owner_instance
+		|| receipt->tt_slot_segment_id != operation->top.segment_id
+		|| receipt->tt_slot_offset != operation->top.slot_offset
+		|| record->tt_slot_segment_id != receipt->tt_slot_segment_id
+		|| record->tt_slot_id != cluster_tt_slot_offset_to_id(receipt->tt_slot_offset)
+		|| operation->top.slot_wrap == PG_UINT16_MAX
+		|| record->tt_wrap_plus1 != (uint16)(operation->top.slot_wrap + 1)
+		|| operation->top.xid != XidFromFullTransactionId(operation->top_fxid)
+		|| !TransactionIdIsNormal(operation->top.xid)
+		|| record->xid != XidFromFullTransactionId(operation->operation_fxid)
+		|| !TransactionIdIsNormal(record->xid) || operation->top.segment_generation == PG_UINT32_MAX
+		|| operation->operation_sequence == 0 || operation->command_id == InvalidCommandId
+		|| (child ? (operation->subid <= TopSubTransactionId
+					 || !FullTransactionIdFollows(operation->operation_fxid, operation->top_fxid))
+				  : operation->subid != TopSubTransactionId))
+		return false;
+	if (!child)
+		return true;
+	out->version = UNDO_OPERATION_TRAILER_VERSION;
+	out->length = UNDO_OPERATION_TRAILER_LENGTH;
+	out->effect_state = CLUSTER_SAVEPOINT_EFFECT_LIVE;
+	out->canonical_top_fxid = U64FromFullTransactionId(operation->top_fxid);
+	out->operation_fxid = U64FromFullTransactionId(operation->operation_fxid);
+	out->operation_sequence = operation->operation_sequence;
+	out->canonical_segment_generation = operation->top.segment_generation;
+	out->command_id = operation->command_id;
+	out->subid = operation->subid;
+	return true;
+}
+
+/* Build only a bounded private candidate. Top-only bytes retain V1; a child
+ * adds the immutable operation after the original history, never inside the
+ * operation body. No shared publication or native admission occurs here. */
+static bool
+undo_prepared_record_encode_payload(const ClusterUndoRecordPrepareReceipt *receipt,
+									UndoRecordHeader *record, const void *payload,
+									uint16 payload_len, char *destination, size_t capacity)
+{
+	UndoOperationTrailer operation, decoded_operation;
+	UndoItlHistoryTrailer history = { 0 }, decoded_history;
+	UndoRecordHeader encoded;
+	uint32 total;
+	uint16 decoded_body;
+	bool child, valid;
+
+	if (receipt == NULL || record == NULL || payload == NULL || destination == NULL
+		|| payload_len > receipt->payload_capacity || record->record_type != receipt->record_type
+		|| record->record_type < UNDO_RECORD_INSERT || record->record_type > UNDO_RECORD_ITL
+		|| (record->flags & ~UNDO_REC_FLAG_FIRST_IN_TX) != 0
+		|| (receipt->itl_history_mask != 1 && receipt->itl_history_mask != 3)
+		|| !cluster_undo_record_bytes_zero(receipt->itl_history_reserved,
+										   sizeof(receipt->itl_history_reserved)))
+		return false;
+	total = undo_prepared_record_total_length(&receipt->operation, payload_len);
+	if (total > UNDO_RECORD_HARD_CAP_BYTES || total - sizeof(*record) > capacity
+		|| !undo_prepared_record_operation(receipt, record, &operation))
+		return false;
+	child
+		= !FullTransactionIdEquals(receipt->operation.operation_fxid, receipt->operation.top_fxid);
+	history.magic = UNDO_ITL_HISTORY_MAGIC;
+	history.version = UNDO_ITL_HISTORY_VERSION;
+	history.count = receipt->itl_history_mask == 3 ? 2 : 1;
+	memcpy(history.entries, receipt->itl_history, sizeof(history.entries));
+	encoded = *record;
+	encoded.flags |= UNDO_REC_FLAG_HAS_ITL_HISTORY | (child ? UNDO_REC_FLAG_HAS_OPERATION : 0);
+	encoded.payload_length = (uint16)(total - sizeof(*record));
+	memcpy(destination, payload, payload_len);
+	memcpy(destination + payload_len, &history, sizeof(history));
+	if (child) {
+		memcpy(destination + payload_len + sizeof(history), &operation, sizeof(operation));
+		valid = cluster_undo_record_decode_operation_payload(&encoded, destination,
+															 encoded.payload_length, &decoded_body,
+															 &decoded_history, &decoded_operation);
+	} else
+		valid = cluster_undo_record_decode_payload(&encoded, destination, encoded.payload_length,
+												   &decoded_body, &decoded_history);
+	if (!valid || decoded_body != payload_len
+		|| memcmp(&history, &decoded_history, sizeof(history)) != 0
+		|| (child && memcmp(&operation, &decoded_operation, sizeof(operation)) != 0))
+		return false;
+	*record = encoded;
+	return true;
+}
+
 
 bool
 cluster_undo_record_stage_history(ClusterUndoRecordPrepareReceipt *receipt, uint8 target_ordinal,
@@ -3385,7 +3673,8 @@ cluster_undo_record_ctrc_prepare_pending(ClusterUndoRecordPrepareReceipt *receip
 		|| (receipt->ctrc_applied_mask & target_bit) != 0
 		|| (receipt->ctrc_reuse_mask & target_bit) != 0
 		|| receipt->ctrc_handles[target_ordinal].valid || !TransactionIdIsValid(xid)
-		|| MyBackendId <= 0 || !cluster_undo_record_receipt_extent_matches(receipt)) {
+		|| MyBackendId <= 0 || !cluster_undo_record_receipt_extent_matches(receipt)
+		|| !undo_record_operation_matches(receipt)) {
 		if (cluster_trace_normal_stop)
 			undo_receipt_prepare_local_reject(receipt, target_ordinal, xid);
 		return false;
@@ -3488,6 +3777,7 @@ cluster_undo_record_ctrc_apply_prepared(ClusterUndoRecordPrepareReceipt *receipt
 										ClusterCtrcApplyToken *token)
 {
 	ClusterCtrcApplyResult result;
+	ClusterCtrcApplyEvidence evidence;
 	uint8 target_bit;
 
 	if (target_ordinal >= CLUSTER_UNDO_RECORD_CTRC_TARGETS)
@@ -3497,15 +3787,19 @@ cluster_undo_record_ctrc_apply_prepared(ClusterUndoRecordPrepareReceipt *receipt
 		|| (receipt->ctrc_pending_mask & target_bit) == 0
 		|| (receipt->ctrc_prepared_mask & target_bit) == 0
 		|| (receipt->ctrc_applied_mask & target_bit) != 0
+		|| (cluster_undo_record_reservation.apply_attempted_mask & target_bit) != 0
 		|| !receipt->ctrc_handles[target_ordinal].valid
 		|| receipt->itl_history_mask != receipt->ctrc_pending_mask
 		|| receipt->itl_history[target_ordinal].block != final_target->block_number
 		|| receipt->itl_history[target_ordinal].slot_index != final_target->itl_slot_index
-		|| !cluster_undo_record_receipt_extent_matches(receipt))
+		|| !cluster_undo_record_receipt_extent_matches(receipt)
+		|| !undo_record_operation_matches(receipt))
 		return CLUSTER_CTRC_APPLY_FAIL_CLOSED;
 	/* PGRAC: even a refusal or failed local mask sync cannot prove that
 	 * an attempted shared APPLY/retarget had no effect. */
 	cluster_undo_record_reservation.apply_attempted = true;
+	cluster_undo_record_reservation.apply_attempted_mask |= target_bit;
+	cluster_undo_record_reservation.zero_effect_mask &= ~target_bit;
 	if (cluster_trace_normal_stop)
 		undo_receipt_consumer_trace_begin(receipt, target_ordinal, final_target);
 	result = (receipt->ctrc_reuse_mask & target_bit) != 0
@@ -3514,8 +3808,25 @@ cluster_undo_record_ctrc_apply_prepared(ClusterUndoRecordPrepareReceipt *receipt
 					   &receipt->ctrc_pending_targets[target_ordinal], final_target, token)
 				 : cluster_ctrc_receipt_apply_shared(&receipt->ctrc_handles[target_ordinal],
 													 final_target, token);
+	/* Keep the original branch proof before any diagnostic can throw ERROR.
+	 * A snapshot, RETRY result, or zero local mask cannot create this proof. */
+	evidence = token->evidence;
+	evidence.reservation_sequence = receipt->reservation_sequence;
+	evidence.ordinal = target_ordinal;
+	if (result != CLUSTER_CTRC_APPLY_APPLIED
+		&& evidence.effect == CLUSTER_CTRC_EFFECT_ZERO_NO_MUTATION
+		&& cluster_undo_record_reservation.apply_evidence_ready) {
+		evidence.effect = CLUSTER_CTRC_EFFECT_UNKNOWN;
+		if (memcmp(&evidence, &cluster_undo_record_reservation.apply_evidence[target_ordinal],
+				   sizeof(evidence)) == 0)
+			cluster_undo_record_reservation.zero_effect_mask |= target_bit;
+	}
 	if (cluster_trace_normal_stop)
 		undo_receipt_consumer_trace_result(receipt, target_ordinal, result, -1);
+	/* ERROR must see the original branch proof already registered. No hook
+	 * is allowed inside a critical section or without diagnostic opt-in. */
+	if (cluster_trace_normal_stop && CritSectionCount == 0)
+		CLUSTER_INJECTION_POINT("cluster-undo-ctrc-apply-return");
 	if (result != CLUSTER_CTRC_APPLY_APPLIED)
 		return result;
 	receipt->ctrc_applied_mask |= target_bit;
@@ -3544,6 +3855,8 @@ cluster_undo_record_prepared_recheck(const ClusterUndoRecordPrepareReceipt *rece
 		reason = "CAPACITY_REFUSAL";
 	else if (!cluster_undo_record_receipt_extent_matches(receipt))
 		reason = "RESERVATION_MISMATCH";
+	else if (!undo_record_operation_matches(receipt))
+		reason = "OPERATION_IDENTITY_MISMATCH";
 	else if (!cluster_semantic_activation_modifier_recheck(
 				 &receipt->modifier_admission, cluster_undo_record_writable_admission()))
 		reason = "MODIFIER_ADMISSION_CHANGED";
@@ -3680,7 +3993,8 @@ cluster_undo_record_requalify_for_retry(ClusterUndoRecordPrepareReceipt *receipt
 		cluster_undo_receipt_reason = "RESERVATION_MISMATCH";
 		return CLUSTER_UNDO_RECORD_PREPARE_REFUSED;
 	}
-	if (receipt->ctrc_applied_mask != 0 || cluster_undo_record_reservation.consume_locked) {
+	if (receipt->ctrc_applied_mask != 0 || cluster_undo_record_reservation.consume_locked
+		|| cluster_undo_record_reservation.apply_attempted) {
 		cluster_undo_receipt_metric_add(CLUSTER_UNDO_RECEIPT_POST_APPLY_REPREPARE);
 		cluster_undo_receipt_reason = "POST_APPLY_REPREPARE_REFUSED";
 		return CLUSTER_UNDO_RECORD_PREPARE_REFUSED;
@@ -3745,9 +4059,11 @@ cluster_undo_record_prepared_uba_exact(const ClusterUndoRecordPrepareReceipt *re
 	if (receipt == NULL || uba_out == NULL || payload_len > receipt->payload_capacity
 		|| !cluster_undo_record_receipt_extent_matches(receipt))
 		return false;
-	record_length = undo_prepared_record_total_length(payload_len);
-	if (!cluster_undo_block_has_space(receipt->extent.cur_free_offset,
-									  receipt->extent.cur_slot_count, record_length))
+	record_length = undo_prepared_record_total_length(&receipt->operation, payload_len);
+	/* The page-space API takes uint16; reject the widened size first. */
+	if (record_length > UNDO_RECORD_HARD_CAP_BYTES
+		|| !cluster_undo_block_has_space(receipt->extent.cur_free_offset,
+										 receipt->extent.cur_slot_count, record_length))
 		return false;
 	uba = uba_encode(receipt->actual_segment_id, receipt->extent.cur_block, receipt->tt_slot_offset,
 					 receipt->extent.cur_slot_count);
@@ -3837,6 +4153,62 @@ cluster_undo_record_cancel_prepared(ClusterUndoRecordPrepareReceipt *receipt)
 }
 
 
+/* The branch result and unchanged baselines must agree for every ordinal.
+ * Nonattempted borrowed APPLIED receipts remain owned by their original
+ * publication; only this reservation's new work is being retired. */
+static bool
+undo_record_zero_effect_exact(const ClusterUndoRecordPrepareReceipt *receipt)
+{
+	const ClusterUndoRecordReservation *reservation = &cluster_undo_record_reservation;
+	uint8 ordinal;
+
+	if (!reservation->apply_evidence_ready || !cluster_undo_record_receipt_extent_matches(receipt)
+		|| receipt->ctrc_pending_mask == 0
+		|| (receipt->ctrc_pending_mask & ~((1U << CLUSTER_UNDO_RECORD_CTRC_TARGETS) - 1)) != 0
+		|| receipt->ctrc_prepared_mask != receipt->ctrc_pending_mask
+		|| (receipt->ctrc_reuse_mask & ~receipt->ctrc_pending_mask) != 0
+		|| (reservation->apply_attempted_mask & ~receipt->ctrc_pending_mask) != 0
+		|| receipt->ctrc_applied_mask != 0
+		|| (reservation->apply_attempted_mask & ~reservation->zero_effect_mask) != 0)
+		return false;
+	for (ordinal = 0; ordinal < CLUSTER_UNDO_RECORD_CTRC_TARGETS; ordinal++) {
+		const ClusterCtrcApplyEvidence *evidence = &reservation->apply_evidence[ordinal];
+		uint8 bit = UINT8_C(1) << ordinal;
+		bool reuse = (receipt->ctrc_reuse_mask & bit) != 0;
+
+		if ((receipt->ctrc_pending_mask & bit) == 0)
+			continue;
+		if ((receipt->ctrc_prepared_mask & bit) == 0
+			|| evidence->reservation_sequence != receipt->reservation_sequence
+			|| evidence->ordinal != ordinal
+			|| evidence->state_before != (reuse ? CTRC_RECEIPT_APPLIED : CTRC_RECEIPT_PREPARED)
+			|| memcmp(&evidence->handle, &receipt->ctrc_handles[ordinal], sizeof(evidence->handle)) != 0
+			|| evidence->publication.requester_backend_id != MyBackendId
+			|| (!reuse && (memcmp(&evidence->prior_target, &receipt->ctrc_pending_targets[ordinal],
+								 sizeof(evidence->prior_target)) != 0
+				|| evidence->publication.wire_request_id != receipt->reservation_sequence
+				|| evidence->publication.attempt_generation != receipt->ctrc_attempt_generation))
+			|| !cluster_ctrc_receipt_apply_evidence_recheck(evidence))
+			return false;
+	}
+	return true;
+}
+
+bool
+cluster_undo_record_release_zero_effect_preflight(ClusterUndoRecordPrepareReceipt *receipt)
+{
+	ClusterUndoRecordReservation *reservation = &cluster_undo_record_reservation;
+
+	if (!reservation->consume_locked || !undo_record_zero_effect_exact(receipt))
+		return false;
+	cluster_undo_buf_unlock_ref(reservation->ref_slot);
+	reservation->consume_locked = false;
+	reservation->consume_local_head_idx = -1;
+	reservation->consume_effective_prev_uba = InvalidUba;
+	reservation->apply_attempted = false;
+	return true;
+}
+
 /* PGRAC: called only after PG has released all LWLocks during abort.
  * Reconcile lock-only bookkeeping, never unlock twice or withdraw an
  * obligation whose shared APPLY may already have taken effect. */
@@ -3847,18 +4219,57 @@ cluster_undo_record_abort_prepared_after_lwlock_release(void)
 
 	if (!reservation->active)
 		return;
+	if (reservation->apply_attempted && undo_record_zero_effect_exact(&reservation->receipt))
+		reservation->apply_attempted = false;
 	reservation->consume_locked = false;
 	reservation->consume_local_head_idx = -1;
 	reservation->consume_effective_prev_uba = InvalidUba;
-	if (reservation->apply_attempted || reservation->receipt.ctrc_applied_mask != 0)
+	if (reservation->apply_attempted || reservation->receipt.ctrc_applied_mask != 0) {
+		const UndoReceiptConsumerTrace *sample = &undo_receipt_consumer_trace;
+		uint8 sample_mask = 0;
+		uint8 shared_known;
+
+		/* A native return-point ERROR can precede the local applied bit.
+		 * Attribute only this owner's already captured result, without any
+		 * shared dereference or change to its fatal cleanup obligation. */
+		if (cluster_trace_normal_stop && sample->valid
+			&& sample->sequence == reservation->sequence
+			&& sample->sequence == reservation->receipt.reservation_sequence
+			&& sample->attempt == reservation->receipt.ctrc_attempt_generation) {
+			for (uint8 ordinal = 0; ordinal < CLUSTER_UNDO_RECORD_CTRC_TARGETS; ordinal++) {
+				uint8 bit = UINT8_C(1) << ordinal;
+
+				if ((sample->attempted & reservation->apply_attempted_mask
+					 & reservation->receipt.ctrc_pending_mask
+					 & reservation->receipt.ctrc_prepared_mask & bit) != 0
+					&& memcmp(&sample->handles[ordinal],
+						&reservation->receipt.ctrc_handles[ordinal],
+						sizeof(sample->handles[ordinal])) == 0)
+					sample_mask |= bit;
+			}
+		}
+		shared_known = sample->shared_known & sample_mask;
 		ereport(PANIC,
 				(errcode(ERRCODE_INTERNAL_ERROR),
 				 errmsg("cluster undo abort cannot retire an attempted shared effect"),
 				 errdetail("PGRAC_REASON=UNDO_ABORT_EFFECT_UNCERTAIN "
-						   "sequence=" UINT64_FORMAT " apply_attempted=%d applied=%u reuse=%u",
+						   "sequence=" UINT64_FORMAT " apply_attempted=%d applied=%u reuse=%u "
+						   "attempted_mask=%u zero_effect_mask=%u pending_mask=%u prepared_mask=%u "
+						   "attempt=%u trace_sample_mask=%u shared_result_known_mask=%u "
+						   "shared_result_0=%d shared_result_1=%d "
+						   "apply_call_count_0=%u apply_call_count_1=%u authoritative=0",
 						   reservation->sequence, reservation->apply_attempted,
 						   reservation->receipt.ctrc_applied_mask,
-						   reservation->receipt.ctrc_reuse_mask)));
+						   reservation->receipt.ctrc_reuse_mask,
+						   reservation->apply_attempted_mask, reservation->zero_effect_mask,
+						   reservation->receipt.ctrc_pending_mask,
+						   reservation->receipt.ctrc_prepared_mask,
+						   reservation->receipt.ctrc_attempt_generation, sample_mask, shared_known,
+						   (shared_known & 1) != 0 ? sample->shared_result[0] : 0,
+						   (shared_known & 2) != 0 ? sample->shared_result[1] : 0,
+						   (sample_mask & 1) != 0 ? sample->apply_calls[0] : 0,
+						   (sample_mask & 2) != 0 ? sample->apply_calls[1] : 0)));
+	}
 
 	/* No APPLY was attempted.  Keep the original cancellation policy:
 	 * borrowed handles and failed cancellation CAS retain their shared owner. */
@@ -3872,9 +4283,11 @@ cluster_undo_record_consume_preflight(ClusterUndoRecordPrepareReceipt *receipt, 
 	ClusterUndoRecordReservation *reservation = &cluster_undo_record_reservation;
 	uint32 record_length;
 	int local_head_idx;
+	uint8 ordinal;
 
 	if (receipt == NULL || payload_len > receipt->payload_capacity || reservation->consume_locked
-		|| receipt->ctrc_applied_mask != 0)
+		|| reservation->apply_attempted
+		|| receipt->ctrc_applied_mask != 0 || !undo_record_operation_matches(receipt))
 		return CLUSTER_UNDO_RECORD_CONSUME_PREFLIGHT_REFUSED;
 	if (!cluster_undo_record_receipt_extent_matches(receipt)
 		|| !cluster_undo_block0_current_live_owner_publication_recheck_conditional(
@@ -3885,9 +4298,10 @@ cluster_undo_record_consume_preflight(ClusterUndoRecordPrepareReceipt *receipt, 
 		return CLUSTER_UNDO_RECORD_CONSUME_PREFLIGHT_RETRY_REQUIRED;
 	}
 
-	record_length = undo_prepared_record_total_length(payload_len);
-	if (!cluster_undo_block_has_space(receipt->extent.cur_free_offset,
-									  receipt->extent.cur_slot_count, record_length)
+	record_length = undo_prepared_record_total_length(&receipt->operation, payload_len);
+	if (record_length > UNDO_RECORD_HARD_CAP_BYTES
+		|| !cluster_undo_block_has_space(receipt->extent.cur_free_offset,
+										 receipt->extent.cur_slot_count, record_length)
 		|| !cluster_undo_local_head_ensure(receipt->tt_slot_segment_id, receipt->tt_slot_offset,
 										   &local_head_idx)) {
 		cluster_undo_receipt_metric_add(CLUSTER_UNDO_RECEIPT_CAPACITY_REFUSAL);
@@ -3910,6 +4324,25 @@ cluster_undo_record_consume_preflight(ClusterUndoRecordPrepareReceipt *receipt, 
 		cluster_undo_buf_unlock_ref(reservation->ref_slot);
 		return CLUSTER_UNDO_RECORD_CONSUME_PREFLIGHT_RETRY_REQUIRED;
 	}
+	reservation->apply_evidence_ready = false;
+	reservation->apply_attempted_mask = reservation->zero_effect_mask = 0;
+	for (ordinal = 0; ordinal < CLUSTER_UNDO_RECORD_CTRC_TARGETS; ordinal++) {
+		ClusterCtrcApplyEvidence *evidence = &reservation->apply_evidence[ordinal];
+		uint8 bit = UINT8_C(1) << ordinal;
+
+		if ((receipt->ctrc_pending_mask & bit) == 0)
+			continue;
+		if (!cluster_ctrc_receipt_capture_apply_evidence(&receipt->ctrc_handles[ordinal],
+				&receipt->ctrc_pending_targets[ordinal], (receipt->ctrc_reuse_mask & bit) != 0,
+				evidence)) {
+			cluster_undo_buf_unlock_ref(reservation->ref_slot);
+			/* A missing handle/provenance is not contention or zero proof. */
+			return CLUSTER_UNDO_RECORD_CONSUME_PREFLIGHT_REFUSED;
+		}
+		evidence->reservation_sequence = receipt->reservation_sequence;
+		evidence->ordinal = ordinal;
+	}
+	reservation->apply_evidence_ready = true;
 	reservation->consume_locked = true;
 	reservation->consume_local_head_idx = local_head_idx;
 	reservation->consume_effective_prev_uba = cluster_undo_local_heads[local_head_idx].head;
@@ -3925,15 +4358,13 @@ cluster_undo_record_consume_prepared(ClusterUndoRecordPrepareReceipt *receipt,
 	ClusterUndoRecordReservation *reservation = &cluster_undo_record_reservation;
 	PGAlignedBlock successor;
 	UndoBlockHeader *blkhdr;
+	UndoRecordHeader record;
 	UndoRecordHeader *rechdr;
 	UndoSlotDirEntry *slot;
 	UBA effective_prev_uba = InvalidUba;
 	UBA result;
 	SCN current_scn;
 	uint32 record_length;
-	UndoItlHistoryTrailer history = { 0 };
-	UndoItlHistoryTrailer decoded_history;
-	uint16 decoded_body_length;
 	uint16 new_slot_idx;
 	uint32 free_offset;
 	uint16 slot_count;
@@ -3943,7 +4374,8 @@ cluster_undo_record_consume_prepared(ClusterUndoRecordPrepareReceipt *receipt,
 	if (out_uba != NULL)
 		*out_uba = InvalidUba;
 	if (receipt == NULL || target == NULL || payload == NULL || out_uba == NULL
-		|| payload_len > receipt->payload_capacity || !reservation->consume_locked)
+		|| payload_len > receipt->payload_capacity || !reservation->consume_locked
+		|| !undo_record_operation_matches(receipt))
 		return CLUSTER_UNDO_RECORD_CONSUME_REFUSED;
 	if (!cluster_undo_record_receipt_extent_matches(receipt))
 		return CLUSTER_UNDO_RECORD_CONSUME_REFUSED;
@@ -3954,17 +4386,14 @@ cluster_undo_record_consume_prepared(ClusterUndoRecordPrepareReceipt *receipt,
 		|| !cluster_undo_record_bytes_zero(receipt->itl_history_reserved,
 										   sizeof(receipt->itl_history_reserved)))
 		return CLUSTER_UNDO_RECORD_CONSUME_REFUSED;
-	history.magic = UNDO_ITL_HISTORY_MAGIC;
-	history.version = UNDO_ITL_HISTORY_VERSION;
-	history.count = receipt->itl_history_mask == 3 ? 2 : 1;
-	memcpy(history.entries, receipt->itl_history, sizeof(history.entries));
 
-	record_length = undo_prepared_record_total_length(payload_len);
+	record_length = undo_prepared_record_total_length(&receipt->operation, payload_len);
 	free_offset = receipt->extent.cur_free_offset;
 	slot_count = receipt->extent.cur_slot_count;
 	local_head_idx = reservation->consume_local_head_idx;
-	if (!cluster_undo_block_has_space(free_offset, slot_count, record_length) || local_head_idx < 0
-		|| (uint32)local_head_idx >= cluster_undo_local_head_count
+	if (record_length > UNDO_RECORD_HARD_CAP_BYTES
+		|| !cluster_undo_block_has_space(free_offset, slot_count, record_length)
+		|| local_head_idx < 0 || (uint32)local_head_idx >= cluster_undo_local_head_count
 		|| cluster_undo_local_heads[local_head_idx].tt_slot_segment_id
 			   != receipt->tt_slot_segment_id
 		|| cluster_undo_local_heads[local_head_idx].tt_slot_offset != receipt->tt_slot_offset
@@ -3983,41 +4412,26 @@ cluster_undo_record_consume_prepared(ClusterUndoRecordPrepareReceipt *receipt,
 		blkhdr->first_change_scn = current_scn;
 		blkhdr->first_change_lsn = GetXLogWriteRecPtr();
 	}
-	rechdr = (UndoRecordHeader *)(successor.data + free_offset);
+	rechdr = &record;
 	memset(rechdr, 0, sizeof(*rechdr));
 	rechdr->record_type = receipt->record_type;
-	rechdr->flags = (first_in_tx ? UNDO_REC_FLAG_FIRST_IN_TX : 0) | UNDO_REC_FLAG_HAS_ITL_HISTORY;
-	rechdr->payload_length = payload_len + sizeof(history);
-	rechdr->xid = GetCurrentTransactionIdIfAny();
+	rechdr->flags = first_in_tx ? UNDO_REC_FLAG_FIRST_IN_TX : 0;
+	rechdr->xid = XidFromFullTransactionId(receipt->operation.operation_fxid);
 	rechdr->origin_node_id = (uint16)cluster_node_id;
 	rechdr->tt_slot_segment_id = receipt->tt_slot_segment_id;
 	rechdr->tt_slot_id = cluster_tt_slot_offset_to_id(receipt->tt_slot_offset);
-	{
-		uint32 bind_seg;
-		uint16 bind_off;
-		uint32 bind_tt_id;
-		uint32 bind_epoch;
-		uint16 bind_wrap;
-
-		if (cluster_tt_local_peek_binding(rechdr->xid, &bind_seg, &bind_off, &bind_tt_id,
-										  &bind_epoch, &bind_wrap)
-			&& bind_seg == (uint32)receipt->tt_slot_segment_id
-			&& bind_off == receipt->tt_slot_offset)
-			rechdr->tt_wrap_plus1 = (uint16)(bind_wrap + 1);
-	}
+	rechdr->tt_wrap_plus1 = (uint16)(receipt->operation.top.slot_wrap + 1);
 	rechdr->write_scn = current_scn;
 	rechdr->prev_uba = effective_prev_uba;
 	rechdr->target_locator = target->locator;
 	rechdr->target_fork = target->forknum;
 	rechdr->target_block = target->blockno;
 	rechdr->target_offset = target->offnum;
-	memcpy(successor.data + free_offset + sizeof(*rechdr), payload, payload_len);
-	memcpy(successor.data + free_offset + sizeof(*rechdr) + payload_len, &history, sizeof(history));
-	if (!cluster_undo_record_decode_payload(rechdr, successor.data + free_offset + sizeof(*rechdr),
-											rechdr->payload_length, &decoded_body_length,
-											&decoded_history)
-		|| rechdr->tt_wrap_plus1 == 0)
+	if (!undo_prepared_record_encode_payload(receipt, rechdr, payload, payload_len,
+											 successor.data + free_offset + sizeof(*rechdr),
+											 record_length - sizeof(*rechdr)))
 		return CLUSTER_UNDO_RECORD_CONSUME_REFUSED;
+	memcpy(successor.data + free_offset, rechdr, sizeof(*rechdr));
 	new_slot_idx = slot_count;
 	slot = UNDO_SLOT_DIR_PTR(successor.data, new_slot_idx);
 	slot->record_offset = free_offset;
@@ -4027,37 +4441,9 @@ cluster_undo_record_consume_prepared(ClusterUndoRecordPrepareReceipt *receipt,
 	blkhdr->slot_count = (uint16)(slot_count + 1);
 	blkhdr->free_offset = free_offset + record_length;
 
-	cluster_undo_record_install_prepared_resident_locked(receipt, successor.data);
+	cluster_undo_record_install_prepared_resident_locked(receipt, successor.data, 1);
 
-	if (cluster_shared_config) {
-		/* The original checkpoint-visible slot owns durability after install;
-		 * this reservation no longer needs a process-local pending reference. */
-		cluster_undo_buf_unref_slot(reservation->ref_slot);
-		reservation->owns_ref = false;
-	} else {
-		if (!cluster_undo_pending.active) {
-			cluster_undo_pending.active = true;
-			cluster_undo_pending.owner_instance = receipt->owner_instance;
-			cluster_undo_pending.segment_id = receipt->actual_segment_id;
-			cluster_undo_pending.block_no = receipt->extent.cur_block;
-			cluster_undo_pending.old_block_lsn
-				= ((UndoBlockHeader *)reservation->block.data)->block_lsn;
-			cluster_undo_pending.rec_lo = (uint16)free_offset;
-			cluster_undo_pending.rec_hi = (uint16)free_offset;
-			cluster_undo_pending.slot_min_off = PG_UINT16_MAX;
-			cluster_undo_pending.slot_max_off = 0;
-			cluster_undo_pending.nrecords = 0;
-			cluster_undo_pending.ref_slot = reservation->ref_slot;
-			reservation->owns_ref = false;
-		}
-		memcpy(cluster_undo_pending.buf, successor.data, BLCKSZ);
-		cluster_undo_pending.rec_hi = (uint16)(free_offset + record_length);
-		if ((uint16)UNDO_SLOT_DIR_OFFSET(new_slot_idx) < cluster_undo_pending.slot_min_off)
-			cluster_undo_pending.slot_min_off = (uint16)UNDO_SLOT_DIR_OFFSET(new_slot_idx);
-		if ((uint16)UNDO_SLOT_DIR_OFFSET(new_slot_idx) > cluster_undo_pending.slot_max_off)
-			cluster_undo_pending.slot_max_off = (uint16)UNDO_SLOT_DIR_OFFSET(new_slot_idx);
-		cluster_undo_pending.nrecords++;
-	}
+	cluster_undo_record_prepared_storage_finish(receipt, successor.data);
 
 	cluster_semantic_activation_leave(&cluster_undo_record_reservation.receipt.modifier_admission);
 	cluster_undo_record_reservation.active = false;
@@ -4250,6 +4636,7 @@ cluster_undo_xact_precommit_flush(void)
 								"flush failure.")));
 
 	undo_receipt_consumer_trace_flush("precommit_after_pending");
+	undo_savepoint_precommit_check();
 
 	if (cluster_undo_touched_seg_count == 0)
 		return;
@@ -5176,4 +5563,1611 @@ cluster_undo_segment_reuse_count(void)
 	if (UndoRecordShared == NULL)
 		return 0;
 	return pg_atomic_read_u64(&UndoRecordShared->segment_reuse_count);
+}
+
+
+static ClusterUndoSavepointControl *
+undo_savepoint_control_find(const ClusterUndoSavepointControl *control)
+{
+	ClusterUndoSavepointControl *owned;
+
+	for (owned = undo_savepoint_controls; owned != NULL; owned = owned->next)
+		if (owned == control)
+			return owned;
+	return NULL;
+}
+
+void
+cluster_undo_record_release_savepoint_control(ClusterUndoSavepointControl *control)
+{
+	ClusterUndoSavepointControl *owned = undo_savepoint_control_find(control);
+
+	/* Once WAL staging starts, frame cleanup cannot cancel the original ref.
+	 * The top list keeps it through the later head/cursor publication. */
+	if (owned != NULL && owned->reserved && XLogRecPtrIsInvalid(owned->pending_lsn))
+		undo_savepoint_control_unref(owned);
+}
+
+bool
+cluster_undo_record_savepoint_control_owned(const ClusterUndoSavepointControl *control)
+{
+	const ClusterUndoSavepointControl *owned = undo_savepoint_control_find(control);
+
+	return owned != NULL && owned->owns_ref && owned->reserved && owned->ref_slot >= 0
+		   && XLogRecPtrIsInvalid(owned->pending_lsn) && !UBA_is_invalid(owned->uba)
+		   && cluster_savepoint_operation_matches_frame(&owned->operation);
+}
+
+static bool
+undo_savepoint_control_encode(const ClusterUndoSavepointControl *control, SCN scn, void *dst)
+{
+	const ClusterSavepointOperation *source = &control->operation;
+	UndoRecordHeader header = { 0 };
+	UndoSavepointRollbackPayload body = { 0 };
+	UndoOperationTrailer operation = { 0 };
+
+	header.record_type = UNDO_RECORD_SAVEPOINT_ROLLBACK;
+	header.flags = UNDO_REC_FLAG_FIRST_IN_TX | UNDO_REC_FLAG_HAS_OPERATION;
+	header.xid = XidFromFullTransactionId(source->operation_fxid);
+	header.origin_node_id = (uint16)cluster_node_id;
+	header.tt_slot_segment_id = source->top.segment_id;
+	header.tt_slot_id = cluster_tt_slot_offset_to_id(source->top.slot_offset);
+	header.tt_wrap_plus1 = (uint16)(source->top.slot_wrap + 1);
+	header.write_scn = scn;
+	header.prev_uba = InvalidUba;
+	header.payload_length = UNDO_SAVEPOINT_ROLLBACK_PAYLOAD_LENGTH;
+	body.version = UNDO_SAVEPOINT_ROLLBACK_VERSION;
+	body.length = UNDO_SAVEPOINT_ROLLBACK_LENGTH;
+	body.phase = UNDO_SAVEPOINT_ROLLBACK_RESERVED;
+	/* The shared top-monotone operation allocator supplies a unique reserved
+	 * rollback sequence too; it is never inferred from raw xid ordering. */
+	body.rollback_sequence = source->operation_sequence;
+	body.start_uba = body.stop_uba = body.next_uba = InvalidUba;
+	body.scope_child_fxid = U64FromFullTransactionId(source->operation_fxid);
+	operation.version = UNDO_OPERATION_TRAILER_VERSION;
+	operation.length = UNDO_OPERATION_TRAILER_LENGTH;
+	operation.effect_state = CLUSTER_SAVEPOINT_EFFECT_LIVE;
+	operation.canonical_top_fxid = U64FromFullTransactionId(source->top_fxid);
+	operation.operation_fxid = body.scope_child_fxid;
+	operation.operation_sequence = source->operation_sequence;
+	operation.canonical_segment_generation = source->top.segment_generation;
+	operation.command_id = source->command_id;
+	operation.subid = source->subid;
+	if (!cluster_undo_record_encode_rollback_payload(&header, &body, &operation,
+													 (char *)dst + sizeof(header),
+													 UNDO_SAVEPOINT_ROLLBACK_PAYLOAD_LENGTH))
+		return false;
+	memcpy(dst, &header, sizeof(header));
+	return true;
+}
+
+static bool
+undo_savepoint_control_group_recheck(const ClusterUndoRecordPrepareReceipt *receipt,
+									 const ClusterUndoSavepointControl *controls, uint32 count)
+{
+	const ClusterUndoRecordReservation *reservation = &cluster_undo_record_reservation;
+
+	if (count == 0 || receipt->record_type != UNDO_RECORD_SAVEPOINT_ROLLBACK
+		|| !reservation->owns_ref || !cluster_undo_record_receipt_extent_matches(receipt)
+		|| !cluster_undo_block0_current_live_owner_publication_recheck_conditional(
+			&receipt->block0_publication)
+		|| !cluster_semantic_activation_modifier_recheck(&receipt->modifier_admission,
+														 cluster_undo_record_writable_admission())
+		|| undo_savepoint_control_group_count(&receipt->extent, count) != count)
+		return false;
+	for (uint32 i = 0; i < count; i++)
+		if (!controls[i].owns_ref || controls[i].ref_slot != reservation->ref_slot
+			|| memcmp(&controls[i].operation.top, &receipt->operation.top,
+					  sizeof(receipt->operation.top))
+				   != 0
+			|| !FullTransactionIdEquals(controls[i].operation.top_fxid, receipt->operation.top_fxid)
+			|| !cluster_savepoint_operation_matches_frame(&controls[i].operation))
+			return false;
+	return true;
+}
+
+static bool
+undo_savepoint_control_store_group(ClusterUndoRecordPrepareReceipt *receipt,
+								   ClusterUndoSavepointControl *controls, uint32 count)
+{
+	ClusterUndoRecordReservation *reservation = &cluster_undo_record_reservation;
+	PGAlignedBlock successor;
+	UndoBlockHeader *header = (UndoBlockHeader *)successor.data;
+	const uint32 bytes = sizeof(UndoRecordHeader) + UNDO_SAVEPOINT_ROLLBACK_PAYLOAD_LENGTH;
+	SCN scn;
+	bool installed = false;
+
+	if (!undo_savepoint_control_group_recheck(receipt, controls, count)
+		|| !cluster_undo_buf_lock_ref_conditional(reservation->ref_slot, receipt->actual_segment_id,
+												  receipt->owner_instance,
+												  receipt->extent.cur_block))
+		return false;
+	reservation->consume_locked = true;
+	PG_TRY();
+	{
+		if (undo_savepoint_control_group_recheck(receipt, controls, count)) {
+			bool valid = true;
+
+			memcpy(successor.data, reservation->block.data, BLCKSZ);
+			scn = cluster_scn_advance();
+			if (header->slot_count == 0) {
+				header->first_change_scn = scn;
+				header->first_change_lsn = GetXLogWriteRecPtr();
+			}
+			for (uint32 i = 0; i < count; i++) {
+				UndoSlotDirEntry *slot = UNDO_SLOT_DIR_PTR(successor.data, header->slot_count);
+
+				if (!undo_savepoint_control_encode(&controls[i], scn,
+												   successor.data + header->free_offset)) {
+					valid = false;
+					break;
+				}
+				slot->record_offset = header->free_offset;
+				slot->record_length = bytes;
+				slot->record_type = UNDO_RECORD_SAVEPOINT_ROLLBACK;
+				slot->flags = UNDO_REC_FLAG_FIRST_IN_TX | UNDO_REC_FLAG_HAS_OPERATION;
+				header->slot_count++;
+				header->free_offset += bytes;
+			}
+			if (valid) {
+				cluster_undo_record_install_prepared_resident_locked(receipt, successor.data,
+																	 count);
+				cluster_undo_record_prepared_storage_finish(receipt, successor.data);
+				installed = true;
+			}
+		}
+	}
+	PG_FINALLY();
+	{
+		if (reservation->consume_locked) {
+			cluster_undo_buf_unlock_ref(reservation->ref_slot);
+			reservation->consume_locked = false;
+		}
+	}
+	PG_END_TRY();
+	if (!installed)
+		return false;
+	for (uint32 i = 0; i < count; i++) {
+		controls[i].uba = uba_encode(receipt->actual_segment_id, receipt->extent.cur_block,
+									 receipt->tt_slot_offset, receipt->extent.cur_slot_count + i);
+		controls[i].reserved = true;
+	}
+	cluster_undo_current_extent.cur_free_offset = header->free_offset;
+	cluster_undo_current_extent.cur_slot_count = header->slot_count;
+	pg_atomic_fetch_add_u64(&UndoRecordShared->record_alloc_count, count);
+	cluster_undo_touched_in_xact = true;
+	cluster_semantic_activation_leave(&reservation->receipt.modifier_admission);
+	reservation->active = false;
+	reservation->ref_slot = -1;
+	memset(&reservation->receipt, 0, sizeof(reservation->receipt));
+	return true;
+}
+
+static void
+undo_savepoint_control_cancel_batch(ClusterUndoSavepointControl *controls, uint32 count,
+									ClusterUndoSavepointControl *previous)
+{
+	ClusterUndoRecordReservation *reservation = &cluster_undo_record_reservation;
+
+	if (reservation->active)
+		cluster_undo_record_cancel_prepared(&reservation->receipt);
+	else if (reservation->owns_ref && reservation->ref_slot >= 0) {
+		cluster_undo_buf_unref_slot(reservation->ref_slot);
+		reservation->owns_ref = false;
+		reservation->ref_slot = -1;
+	}
+	for (uint32 i = 0; i < count; i++)
+		undo_savepoint_control_unref(&controls[i]);
+	undo_savepoint_controls = previous;
+	pfree(controls);
+}
+
+static bool
+undo_savepoint_control_address_valid(const ClusterSavepointOperation *operation, UBA address,
+									 bool allow_invalid)
+{
+	UndoRecordHeader header = { 0 };
+
+	header.origin_node_id = operation->top.origin_instance - 1;
+	header.tt_slot_id = cluster_tt_slot_offset_to_id(operation->top.slot_offset);
+	return cluster_undo_rollback_address_valid(&header, address, allow_invalid);
+}
+
+static bool
+undo_savepoint_control_read_head(const ClusterSavepointOperation *operation, UBA *out)
+{
+	UBA head = cluster_undo_local_head_get(operation->top.segment_id, operation->top.slot_offset);
+
+	if (!undo_savepoint_control_address_valid(operation, head, true))
+		return false;
+	*out = head;
+	return true;
+}
+
+static bool
+undo_savepoint_control_inputs_valid(const ClusterSavepointOperation *operations, uint32 count)
+{
+	if (operations == NULL)
+		return false;
+	for (uint32 i = 0; i < count; i++) {
+		const ClusterUndoSavepointControl *owned;
+
+		if (!cluster_savepoint_operation_matches_frame(&operations[i])
+			|| !FullTransactionIdEquals(operations[0].top_fxid, operations[i].top_fxid)
+			|| memcmp(&operations[0].top, &operations[i].top, sizeof(operations[i].top)) != 0)
+			return false;
+		for (uint32 j = 0; j < i; j++)
+			if (operations[j].subid == operations[i].subid
+				|| operations[j].operation_sequence == operations[i].operation_sequence)
+				return false;
+		for (owned = undo_savepoint_controls; owned != NULL; owned = owned->next)
+			if (owned->owns_ref
+				&& (owned->operation.subid == operations[i].subid
+					|| owned->operation.operation_sequence == operations[i].operation_sequence))
+				return false;
+	}
+	return true;
+}
+
+bool
+cluster_undo_record_reserve_savepoint_controls(const ClusterSavepointOperation *operations,
+											   uint32 count, uint64 absolute_deadline_us,
+											   ClusterUndoSavepointControl **out)
+{
+	ClusterUndoSavepointControl *controls;
+	ClusterUndoSavepointControl *previous = undo_savepoint_controls;
+	UBA stop, after;
+	volatile bool complete = false;
+
+	if (out == NULL || count == 0 || count > MaxAllocSize / sizeof(*controls))
+		return false;
+	memset(out, 0, count * sizeof(*out));
+	if (CritSectionCount != 0 || TopTransactionContext == NULL
+		|| cluster_undo_record_reservation.active || cluster_undo_record_reservation.owns_ref
+		|| absolute_deadline_us == 0 || absolute_deadline_us <= (uint64)GetCurrentTimestamp()
+		|| !undo_savepoint_control_inputs_valid(operations, count)
+		|| !undo_savepoint_control_read_head(&operations[0], &stop))
+		return false;
+	controls = MemoryContextAllocZero(TopTransactionContext, count * sizeof(*controls));
+	for (uint32 i = 0; i < count; i++) {
+		controls[i].operation = operations[i];
+		controls[i].ref_slot = -1;
+		controls[i].uba = InvalidUba;
+		controls[i].stop_uba = stop;
+		controls[i].next = undo_savepoint_controls;
+		undo_savepoint_controls = &controls[i];
+	}
+	PG_TRY();
+	{
+		uint32 done = 0;
+
+		/* The old pending owner drains its own bytes/ref. New groups either
+		 * finish this block or force the original change-of-block drain. */
+		if (!cluster_undo_pending.active || cluster_undo_pending_flush_internal(false)) {
+			while (done < count) {
+				ClusterUndoRecordPrepareReceipt receipt;
+				uint32 group_count = 0;
+				const ClusterCanonicalTxnBinding *top = &operations[done].top;
+
+				if (cluster_undo_record_prepare_trace_impl(
+						UNDO_RECORD_SAVEPOINT_ROLLBACK, UNDO_SAVEPOINT_ROLLBACK_LENGTH,
+						top->segment_id, top->slot_offset, InvalidUba, absolute_deadline_us,
+						&receipt, &controls[done], count - done, &group_count)
+						!= CLUSTER_UNDO_RECORD_PREPARE_READY
+					|| group_count == 0
+					|| !undo_savepoint_control_store_group(&receipt, &controls[done], group_count))
+					break;
+				done += group_count;
+			}
+			complete = done == count;
+			for (uint32 i = 0; complete && i < count; i++)
+				complete = cluster_undo_record_savepoint_control_owned(&controls[i])
+						   && !cluster_undo_record_uba_equal(controls[i].stop_uba, controls[i].uba);
+			if (complete)
+				complete = undo_savepoint_control_read_head(&operations[0], &after)
+						   && cluster_undo_record_uba_equal(stop, after);
+		}
+	}
+	PG_CATCH();
+	{
+		undo_savepoint_control_cancel_batch(controls, count, previous);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	if (!complete) {
+		undo_savepoint_control_cancel_batch(controls, count, previous);
+		return false;
+	}
+	for (uint32 i = 0; i < count; i++)
+		out[i] = &controls[i];
+	return true;
+}
+
+/* A local snapshot, never a substitute for the original chain/current owner.
+ * All new ancestors captured the same head while their scopes were empty;
+ * an existing ancestor keeps its earlier boundary through child releases. */
+bool
+cluster_undo_record_savepoint_control_bounds(const ClusterUndoSavepointControl *control,
+											 ClusterUndoSavepointBounds *out)
+{
+	const ClusterUndoRecordReservation *reservation = &cluster_undo_record_reservation;
+	ClusterUndoSavepointBounds candidate = { 0 };
+
+	if (out == NULL)
+		return false;
+	memset(out, 0, sizeof(*out));
+	if (CritSectionCount != 0 || reservation->active || reservation->owns_ref
+		|| reservation->consume_locked || !cluster_undo_record_savepoint_control_owned(control))
+		return false;
+	if (!undo_savepoint_control_address_valid(&control->operation, control->uba, false)
+		|| !undo_savepoint_control_address_valid(&control->operation, control->stop_uba, true)
+		|| !undo_savepoint_control_read_head(&control->operation, &candidate.current_head)
+		|| cluster_undo_record_uba_equal(control->uba, control->stop_uba)
+		|| cluster_undo_record_uba_equal(control->uba, candidate.current_head)
+		|| (!UBA_is_invalid(control->stop_uba) && UBA_is_invalid(candidate.current_head)))
+		return false;
+	candidate.operation = control->operation;
+	candidate.control_uba = control->uba;
+	candidate.stop_uba = control->stop_uba;
+	*out = candidate;
+	return true;
+}
+
+/* A staged control is no longer a first-effect reservation. Its existing
+ * list node and reference belong to the top until the original finisher runs.
+ * Spec: 2026-10-26-pre2-p013-full-savepoint-design.md */
+static bool
+undo_savepoint_pending_inputs(const ClusterUndoSavepointControl *control,
+							  const ClusterUndoSavepointBounds *expected)
+{
+	const ClusterUndoRecordReservation *reservation = &cluster_undo_record_reservation;
+	UBA head;
+
+	return expected != NULL && CritSectionCount == 0 && !reservation->active
+		   && !reservation->owns_ref && !reservation->consume_locked
+		   && reservation->receipt.ctrc_pending_mask == 0
+		   && reservation->receipt.ctrc_prepared_mask == 0
+		   && reservation->receipt.ctrc_applied_mask == 0
+		   && !reservation->receipt.modifier_admission.entered && !cluster_undo_pending.active
+		   && control->owns_ref && control->ref_slot >= 0
+		   && (control->reserved == XLogRecPtrIsInvalid(control->pending_lsn))
+		   && cluster_savepoint_operation_matches_frame(&control->operation)
+		   && memcmp(&control->operation, &expected->operation, sizeof(control->operation)) == 0
+		   && cluster_undo_record_uba_equal(control->uba, expected->control_uba)
+		   && cluster_undo_record_uba_equal(control->stop_uba, expected->stop_uba)
+		   && undo_savepoint_control_address_valid(&control->operation, control->uba, false)
+		   && undo_savepoint_control_address_valid(&control->operation, control->stop_uba, true)
+		   && undo_savepoint_control_read_head(&control->operation, &head) && !UBA_is_invalid(head)
+		   && cluster_undo_record_uba_equal(head, expected->current_head)
+		   && !cluster_undo_record_uba_equal(head, control->stop_uba)
+		   && !cluster_undo_record_uba_equal(head, control->uba)
+		   && !cluster_undo_record_uba_equal(control->stop_uba, control->uba);
+}
+
+/* Build a private successor of an existing slot, never an append. Full-byte
+ * comparison preserves every immutable field and rejects unknown phases. */
+static bool
+undo_savepoint_pending_image(const ClusterUndoSavepointControl *control,
+							 const ClusterUndoSavepointBounds *expected, char image[BLCKSZ],
+							 uint16 row, uint16 *record_offset)
+{
+	UndoBlockHeader *block = (UndoBlockHeader *)image;
+	UndoSlotDirEntry *slot;
+	UndoRecordHeader header;
+	UndoOperationTrailer operation;
+	char reserved[UNDO_REC_SAVEPOINT_ROLLBACK_TOTAL_LEN];
+	char pending[UNDO_REC_SAVEPOINT_ROLLBACK_TOTAL_LEN];
+	bool already = !XLogRecPtrIsInvalid(control->pending_lsn);
+
+	if (block->magic != PGRAC_UNDO_BLOCK_MAGIC || block->block_version != UNDO_BLOCK_VERSION_1
+		|| XLogRecPtrIsInvalid(block->block_lsn)
+		|| !cluster_undo_record_slot_index_valid(block->slot_count, row))
+		return false;
+	slot = UNDO_SLOT_DIR_PTR(image, row);
+	if (!cluster_undo_record_slot_range_valid(block->slot_count, row, slot->record_offset,
+											  slot->record_length)
+		|| slot->record_length != sizeof(reserved)
+		|| (uint64)slot->record_offset + slot->record_length > block->free_offset
+		|| block->free_offset > BLCKSZ - (uint32)block->slot_count * sizeof(*slot))
+		return false;
+	memcpy(&header, image + slot->record_offset, sizeof(header));
+	if (slot->record_type != header.record_type || slot->flags != header.flags
+		|| !undo_savepoint_control_encode(control, header.write_scn, reserved))
+		return false;
+	memcpy(&operation, reserved + sizeof(header) + UNDO_SAVEPOINT_ROLLBACK_LENGTH,
+		   sizeof(operation));
+	if (!cluster_undo_record_build_pending_rollback(
+			reserved, sizeof(reserved), &operation, control->operation.operation_sequence,
+			control->uba, expected->current_head, control->stop_uba, pending, sizeof(pending))
+		|| memcmp(image + slot->record_offset, already ? pending : reserved, sizeof(reserved)) != 0
+		|| (already && block->block_lsn < control->pending_lsn))
+		return false;
+	*record_offset = slot->record_offset;
+	memcpy(image + slot->record_offset, pending, sizeof(pending));
+	memcpy(&header, pending, sizeof(header));
+	slot->flags = header.flags;
+	return true;
+}
+
+/* This is the original native origin WAL/ref publication window. The
+ * reserved record is still off-chain; no TT/content guard is nested here. */
+static void
+undo_savepoint_pending_install(ClusterUndoSavepointControl *control, uint32 segment,
+							   uint32 block_no, uint16 row, uint16 record_offset,
+							   char image[BLCKSZ])
+{
+	UndoBlockHeader *block = (UndoBlockHeader *)image;
+	int saved_delay_flags = MyProc->delayChkptFlags;
+	XLogRecPtr lsn;
+
+	START_CRIT_SECTION();
+	MyProc->delayChkptFlags = saved_delay_flags | DELAY_CHKPT_START;
+	PG_TRY();
+	{
+		lsn = cluster_undo_emit_block_write_multi(
+			control->operation.top.origin_instance, segment, block_no, image, block->block_lsn,
+			record_offset, UNDO_REC_SAVEPOINT_ROLLBACK_TOTAL_LEN, (uint16)UNDO_SLOT_DIR_OFFSET(row),
+			sizeof(UndoSlotDirEntry));
+		if (XLogRecPtrIsInvalid(lsn))
+			ereport(PANIC, (errcode(ERRCODE_INTERNAL_ERROR),
+							errmsg("savepoint control staging has no WAL record"),
+							errhint("Restart recovery before continuing the transaction.")));
+		/* Latch ownership before the infallible resident install. A fatal
+		 * failure must not make frame cleanup treat this as unused again. */
+		control->pending_lsn = lsn;
+		control->reserved = false;
+		control->cursor_lsn = lsn;
+		memcpy(&control->record_scn, image + record_offset + offsetof(UndoRecordHeader, write_scn),
+			   sizeof(control->record_scn));
+		memcpy(&control->cursor, image + record_offset + sizeof(UndoRecordHeader),
+			   sizeof(control->cursor));
+		control->cursor_checkpoint = control->cursor.start_uba;
+		control->cursor_power = 1;
+		control->cursor_period = 0;
+		block->block_lsn = lsn;
+		cluster_undo_buf_install_wal_ref_locked(control->ref_slot, segment,
+												control->operation.top.origin_instance, block_no,
+												image, lsn);
+	}
+	PG_FINALLY();
+	{
+		MyProc->delayChkptFlags = saved_delay_flags;
+	}
+	PG_END_TRY();
+	END_CRIT_SECTION();
+}
+
+bool
+cluster_undo_record_stage_savepoint_pending(ClusterUndoSavepointControl *control,
+											const ClusterUndoSavepointBounds *expected,
+											uint64 absolute_deadline_us, XLogRecPtr *cut_out)
+{
+	ClusterUndoSavepointControl *owned = undo_savepoint_control_find(control);
+	ClusterSemanticAdmissionToken admission = { 0 };
+	ClusterUndoBlock0LiveOwnerPublication publication;
+	volatile ClusterUndoBufPin pin = { .slot = -1 };
+	PGAlignedBlock successor;
+	uint32 segment, block;
+	uint16 tt, row, record_offset;
+	char *resident;
+	volatile bool complete = false;
+
+	if (cut_out == NULL)
+		return false;
+	*cut_out = InvalidXLogRecPtr;
+	if (owned == NULL || !cluster_shared_config || !cluster_enabled || MyProc == NULL
+		|| !LocalTransactionIdIsValid(MyProc->lxid) || cluster_node_id < 0
+		|| owned->operation.top.origin_instance != (uint8)(cluster_node_id + 1)
+		|| absolute_deadline_us <= (uint64)GetCurrentTimestamp()
+		|| !undo_savepoint_pending_inputs(owned, expected)
+		|| !uba_decode_record(owned->uba, &segment, &block, &tt, &row)
+		|| cluster_semantic_activation_modifier_enter(true, &admission)
+			   != CLUSTER_SEMANTIC_ADMISSION_OK)
+		return false;
+	PG_TRY();
+	{
+		if (cluster_undo_record_ensure_block0_current(owned->operation.top.origin_instance, segment,
+													  absolute_deadline_us, &publication)) {
+			resident = cluster_undo_buf_pin(segment, owned->operation.top.origin_instance, block,
+											CLUSTER_UNDO_BUF_EXCLUSIVE, (ClusterUndoBufPin *)&pin);
+			if (resident != NULL && pin.slot == owned->ref_slot
+				&& undo_savepoint_pending_inputs(owned, expected)
+				&& cluster_semantic_activation_modifier_recheck(&admission, true)
+				&& cluster_undo_block0_current_live_owner_publication_recheck_conditional(
+					&publication)) {
+				memcpy(successor.data, resident, BLCKSZ);
+				if (undo_savepoint_pending_image(owned, expected, successor.data, row,
+												 &record_offset)) {
+					if (XLogRecPtrIsInvalid(owned->pending_lsn))
+						undo_savepoint_pending_install(owned, segment, block, row, record_offset,
+													   successor.data);
+					*cut_out = owned->pending_lsn;
+					complete = true;
+				}
+			}
+		}
+	}
+	PG_FINALLY();
+	{
+		if (pin.slot >= 0)
+			cluster_undo_buf_unpin((ClusterUndoBufPin *)&pin);
+		cluster_semantic_activation_leave(&admission);
+	}
+	PG_END_TRY();
+	return complete;
+}
+
+/* Execution-local inputs for the original owners, not a second TT service
+ * or a retention/rollback authority. No pointer escapes this call. */
+typedef struct UndoSavepointHeadPublish {
+	ClusterUndoSavepointControl *control;
+	ClusterUndoSavepointBounds bounds;
+	UBA expected_tt_head;
+	xl_undo_tt_slot_set_head_operation request;
+	const ClusterSemanticAdmissionToken *admission;
+	PGPROC *proc;
+	LocalTransactionId lxid;
+	int local_head_idx;
+	XLogRecPtr chain_lsn;
+} UndoSavepointHeadPublish;
+
+static bool
+undo_savepoint_head_request(UndoSavepointHeadPublish *stage)
+{
+	const ClusterUndoSavepointControl *control = stage->control;
+	const ClusterSavepointOperation *operation = &control->operation;
+	char reserved[UNDO_REC_SAVEPOINT_ROLLBACK_TOTAL_LEN];
+	xl_undo_tt_slot_set_head_operation *request = &stage->request;
+
+	if (!undo_savepoint_control_encode(control, 1, reserved))
+		return false;
+	memset(request, 0, sizeof(*request));
+	request->head.segment_id = operation->top.segment_id;
+	request->head.slot_offset = operation->top.slot_offset;
+	request->head.wrap = operation->top.slot_wrap;
+	request->head.xid = operation->top.xid;
+	request->head.instance = operation->top.origin_instance;
+	request->head._pad[0] = CLUSTER_UNDO_TT_SET_HEAD_OPERATION_FLAG;
+	request->head.first_undo_block = control->uba;
+	memcpy(&request->operation,
+		   reserved + sizeof(UndoRecordHeader) + UNDO_SAVEPOINT_ROLLBACK_LENGTH,
+		   sizeof(request->operation));
+	return cluster_undo_head_operation_valid(request);
+}
+
+static bool
+undo_savepoint_head_recheck(const UndoSavepointHeadPublish *stage)
+{
+	return MyProc == stage->proc && MyProc != NULL && MyProc->lxid == stage->lxid
+		   && undo_savepoint_pending_inputs(stage->control, &stage->bounds)
+		   && stage->local_head_idx
+				  == cluster_undo_local_head_find(stage->control->operation.top.segment_id,
+												  stage->control->operation.top.slot_offset)
+		   && cluster_semantic_activation_modifier_recheck(stage->admission, true);
+}
+
+/* Disposition is deliberately not a visibility decision here. A discarded
+ * DATA record or old COMPLETE control remains part of the retained chain. */
+static bool
+undo_savepoint_chain_payload(const UndoSavepointHeadPublish *stage, UBA address,
+							 const UndoRecordHeader *member, const char *payload)
+{
+	const xl_undo_tt_slot_set_head_operation *request = &stage->request;
+	UndoOperationTrailer operation;
+	UndoSavepointRollbackPayload body;
+	UndoItlHistoryTrailer history;
+	uint16 body_length;
+
+	if (member->record_type == UNDO_RECORD_SAVEPOINT_ROLLBACK) {
+		xl_undo_tt_slot_set_head_operation present = *request;
+
+		if (!cluster_undo_record_decode_rollback_payload(member, payload, member->payload_length,
+														 &body, &operation))
+			return false;
+		present.head.first_undo_block = address;
+		present.operation = operation;
+		if (!cluster_undo_head_operation_matches_control(&present, member, payload,
+														 member->payload_length))
+			return false;
+	} else if ((member->flags & UNDO_REC_FLAG_HAS_OPERATION) != 0) {
+		if (!cluster_undo_record_decode_operation_payload(member, payload, member->payload_length,
+														  &body_length, &history, &operation))
+			return false;
+	} else
+		return member->xid == request->head.xid
+			   && cluster_undo_record_decode_payload(member, payload, member->payload_length,
+													 &body_length, &history);
+	return operation.canonical_top_fxid == request->operation.canonical_top_fxid
+		   && operation.canonical_segment_generation
+				  == request->operation.canonical_segment_generation
+		   && operation.operation_sequence != request->operation.operation_sequence;
+}
+
+static bool
+undo_savepoint_chain_member(UndoSavepointHeadPublish *stage, UBA address, const char image[BLCKSZ],
+							uint16 row, UBA *previous)
+{
+	const UndoBlockHeader *block = (const UndoBlockHeader *)image;
+	const xl_undo_tt_slot_set_head *owner = &stage->request.head;
+	const UndoSlotDirEntry *slot;
+	UndoRecordHeader member;
+
+	if (block->magic != PGRAC_UNDO_BLOCK_MAGIC || block->block_version != UNDO_BLOCK_VERSION_1
+		|| XLogRecPtrIsInvalid(block->block_lsn)
+		|| !cluster_undo_record_slot_index_valid(block->slot_count, row))
+		return false;
+	slot = UNDO_SLOT_DIR_PTR(image, row);
+	if (!cluster_undo_record_slot_range_valid(block->slot_count, row, slot->record_offset,
+											  slot->record_length)
+		|| slot->record_length < sizeof(member)
+		|| (uint64)slot->record_offset + slot->record_length > block->free_offset
+		|| block->free_offset > BLCKSZ - (uint32)block->slot_count * sizeof(*slot))
+		return false;
+	memcpy(&member, image + slot->record_offset, sizeof(member));
+	if (slot->record_type != member.record_type || slot->flags != member.flags
+		|| member.payload_length != slot->record_length - sizeof(member)
+		|| member.origin_node_id != owner->instance - 1
+		|| member.tt_slot_segment_id != owner->segment_id
+		|| member.tt_slot_id != (uint32)owner->slot_offset + 1
+		|| member.tt_wrap_plus1 != (uint32)owner->wrap + 1 || !TransactionIdIsNormal(member.xid)
+		|| !SCN_VALID(member.write_scn)
+		|| !cluster_undo_rollback_address_valid(&member, member.prev_uba, true)
+		|| cluster_undo_record_uba_equal(address, member.prev_uba)
+		|| (cluster_undo_record_uba_equal(address, stage->expected_tt_head)
+			&& member.record_type != UNDO_RECORD_SAVEPOINT_ROLLBACK)
+		|| !undo_savepoint_chain_payload(stage, address, &member,
+										 image + slot->record_offset + sizeof(member)))
+		return false;
+	stage->chain_lsn = Max(stage->chain_lsn, block->block_lsn);
+	*previous = member.prev_uba;
+	return true;
+}
+
+/* Same original origin owner as DATA production: a current segment
+ * publication plus its pool S pin. No disabled-pool or recovery smgr bypass.
+ * Keep the producer's integrity policy; decoding cannot invent a CRC proof. */
+static bool
+undo_savepoint_chain_read(UndoSavepointHeadPublish *stage, UBA address, uint64 deadline,
+						  UBA *previous)
+{
+	ClusterUndoBlock0LiveOwnerPublication publication;
+	volatile ClusterUndoBufPin pin = { .slot = -1 };
+	uint32 segment, block;
+	uint16 tt, row;
+	volatile bool valid = false;
+	const char *resident;
+
+	if (!undo_savepoint_control_address_valid(&stage->control->operation, address, false)
+		|| cluster_undo_record_uba_equal(address, stage->control->uba)
+		|| !uba_decode_record(address, &segment, &block, &tt, &row)
+		|| !undo_savepoint_head_recheck(stage)
+		|| !cluster_undo_record_ensure_block0_current(stage->request.head.instance, segment,
+													  deadline, &publication))
+		return false;
+	PG_TRY();
+	{
+		resident = cluster_undo_buf_pin(segment, stage->request.head.instance, block,
+										CLUSTER_UNDO_BUF_SHARED, (ClusterUndoBufPin *)&pin);
+		if (resident != NULL && pin.slot >= 0 && undo_savepoint_head_recheck(stage)
+			&& cluster_undo_block0_current_live_owner_publication_recheck_conditional(&publication))
+			valid = undo_savepoint_chain_member(stage, address, resident, row, previous);
+	}
+	PG_FINALLY();
+	{
+		if (pin.slot >= 0)
+			cluster_undo_buf_unpin((ClusterUndoBufPin *)&pin);
+	}
+	PG_END_TRY();
+	return valid;
+}
+
+/* Validate the suffix below both boundaries too. Brent's constant-memory
+ * detector proves termination without a fixed prefix cap or UBA ordering. */
+static bool
+undo_savepoint_chain_prove(UndoSavepointHeadPublish *stage, uint64 deadline)
+{
+	UBA current = stage->bounds.current_head, checkpoint = current;
+	uint64 power = 1, period = 0;
+	bool stop_found = UBA_is_invalid(stage->bounds.stop_uba);
+	bool head_found = UBA_is_invalid(stage->expected_tt_head);
+
+	while (!UBA_is_invalid(current)) {
+		UBA previous;
+
+		CHECK_FOR_INTERRUPTS();
+		if (!undo_savepoint_chain_read(stage, current, deadline, &previous))
+			return false;
+		stop_found |= cluster_undo_record_uba_equal(current, stage->bounds.stop_uba);
+		head_found |= cluster_undo_record_uba_equal(current, stage->expected_tt_head);
+		current = previous;
+		period++;
+		if (cluster_undo_record_uba_equal(current, checkpoint))
+			return false;
+		if (period == power) {
+			checkpoint = current;
+			period = 0;
+			if (power > UINT64_MAX / 2)
+				return false;
+			power *= 2;
+		}
+	}
+	return stop_found && head_found && undo_savepoint_head_recheck(stage);
+}
+
+static void undo_savepoint_head_fail(void) pg_attribute_noreturn();
+
+static void
+undo_savepoint_head_fail(void)
+{
+	ereport(PANIC, (errcode(ERRCODE_DATA_CORRUPTED),
+					errmsg("cannot finish staged savepoint undo head publication"),
+					errhint("Restart recovery with the transaction's retained undo before "
+							"continuing rollback.")));
+	pg_unreachable();
+}
+
+/* Spec: 2026-10-26-pre2-p013-full-savepoint-design.md. This deliberately
+ * stops at head publication; only a durable cursor/mark owner can authorize
+ * rollback completion or native subtransaction cleanup. */
+static bool
+undo_savepoint_publish_pending(ClusterUndoSavepointControl *control,
+							   const ClusterUndoSavepointBounds *expected, UBA expected_tt_head,
+							   bool sample_head, uint64 deadline, XLogRecPtr *cut_out)
+{
+	ClusterUndoSavepointControl *owned = undo_savepoint_control_find(control);
+	UndoSavepointHeadPublish stage = { 0 };
+	ClusterSemanticAdmissionToken admission = { 0 };
+	volatile bool complete = false;
+
+	if (cut_out == NULL)
+		return false;
+	*cut_out = InvalidXLogRecPtr;
+	if (owned == NULL || !cluster_shared_config || !cluster_enabled || MyProc == NULL
+		|| !LocalTransactionIdIsValid(MyProc->lxid) || cluster_node_id < 0
+		|| owned->operation.top.origin_instance != (uint8)(cluster_node_id + 1) || !owned->reserved
+		|| !XLogRecPtrIsInvalid(owned->pending_lsn) || deadline <= (uint64)GetCurrentTimestamp()
+		|| !undo_savepoint_pending_inputs(owned, expected)
+		|| !undo_savepoint_control_address_valid(&owned->operation, expected_tt_head, true)
+		|| cluster_undo_record_uba_equal(owned->uba, expected_tt_head))
+		return false;
+	stage.control = owned;
+	stage.bounds = *expected;
+	stage.expected_tt_head = expected_tt_head;
+	stage.proc = MyProc;
+	stage.lxid = MyProc->lxid;
+	stage.admission = &admission;
+	stage.local_head_idx = cluster_undo_local_head_find(owned->operation.top.segment_id,
+														owned->operation.top.slot_offset);
+	if (stage.local_head_idx < 0 || !undo_savepoint_head_request(&stage)
+		|| cluster_semantic_activation_modifier_enter(true, &admission)
+			   != CLUSTER_SEMANTIC_ADMISSION_OK)
+		return false;
+	PG_TRY();
+	{
+		XLogRecPtr pending_cut, head_cut;
+
+		if (sample_head
+			&& (!cluster_tt_slot_durable_sample_operation_head(&stage.request, &admission,
+															   &stage.expected_tt_head)
+				|| !undo_savepoint_control_address_valid(&owned->operation, stage.expected_tt_head,
+														 true)
+				|| cluster_undo_record_uba_equal(owned->uba, stage.expected_tt_head)))
+			undo_savepoint_head_fail();
+		if (undo_savepoint_chain_prove(&stage, deadline)
+			&& cluster_undo_record_stage_savepoint_pending(owned, &stage.bounds, deadline,
+														   &pending_cut)) {
+			if (XLogRecPtrIsInvalid(pending_cut) || pending_cut <= stage.chain_lsn
+				|| !undo_savepoint_head_recheck(&stage))
+				undo_savepoint_head_fail();
+			head_cut = cluster_tt_slot_durable_publish_operation_head(
+				&stage.request, stage.expected_tt_head, pending_cut, &admission);
+			if (XLogRecPtrIsInvalid(head_cut) || head_cut <= pending_cut
+				|| GetFlushRecPtr(NULL) < head_cut || !undo_savepoint_head_recheck(&stage))
+				undo_savepoint_head_fail();
+			START_CRIT_SECTION();
+			cluster_undo_local_heads[stage.local_head_idx].head = owned->uba;
+			owned->head_lsn = head_cut;
+			*cut_out = head_cut;
+			complete = true;
+			END_CRIT_SECTION();
+		} else if (!XLogRecPtrIsInvalid(owned->pending_lsn))
+			undo_savepoint_head_fail();
+	}
+	PG_CATCH();
+	{
+		cluster_semantic_activation_leave(&admission);
+		if (!XLogRecPtrIsInvalid(owned->pending_lsn))
+			undo_savepoint_head_fail();
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	cluster_semantic_activation_leave(&admission);
+	return complete;
+}
+
+bool
+cluster_undo_record_publish_savepoint_pending(ClusterUndoSavepointControl *control,
+											  const ClusterUndoSavepointBounds *expected,
+											  UBA expected_tt_head, uint64 deadline,
+											  XLogRecPtr *cut_out)
+{
+	return undo_savepoint_publish_pending(control, expected, expected_tt_head, false, deadline,
+										  cut_out);
+}
+
+typedef struct UndoSavepointCursorAdvance {
+	UndoSavepointHeadPublish owner;
+	const ClusterCanonicalTxnBinding *precommit_top;
+	PGAlignedBlock image;
+	UBA next;
+	uint64 visited;
+	UBA checkpoint;
+	uint64 power;
+	uint64 period;
+	uint16 record_lo;
+	uint16 record_hi;
+	uint16 slot_lo;
+	uint16 slot_hi;
+} UndoSavepointCursorAdvance;
+
+static bool undo_savepoint_cursor_active;
+static void undo_savepoint_cursor_fail(void) pg_attribute_noreturn();
+
+static void
+undo_savepoint_cursor_fail(void)
+{
+	ereport(PANIC, (errcode(ERRCODE_DATA_CORRUPTED),
+					errmsg("cannot advance the published savepoint rollback cursor"),
+					errhint("Retain the original undo and recover the top transaction before "
+							"continuing.")));
+	pg_unreachable();
+}
+
+static bool
+undo_savepoint_precommit_binding_equal(const ClusterCanonicalTxnBinding *a,
+									   const ClusterCanonicalTxnBinding *b)
+{
+	return a->segment_id == b->segment_id && a->segment_generation == b->segment_generation
+		   && a->xid == b->xid && a->slot_offset == b->slot_offset && a->slot_wrap == b->slot_wrap
+		   && a->origin_instance == b->origin_instance
+		   && a->publish_state == CLUSTER_CANONICAL_TXN_PUBLISHED
+		   && b->publish_state == CLUSTER_CANONICAL_TXN_PUBLISHED && a->reserved16 == 0
+		   && b->reserved16 == 0 && !XLogRecPtrIsInvalid(a->active_lsn)
+		   && a->active_lsn == b->active_lsn;
+}
+
+/* Child frames may be gone at precommit. Requalify the native top and its
+ * original local publication instead; this is not TT terminal authority. */
+static bool
+undo_savepoint_precommit_actor(const UndoSavepointCursorAdvance *stage)
+{
+	const ClusterSavepointOperation *operation = &stage->owner.control->operation;
+	ClusterCanonicalTxnBinding current;
+
+	return GetCurrentTransactionNestLevel() == 1
+		   && FullTransactionIdEquals(GetTopFullTransactionIdIfAny(), operation->top_fxid)
+		   && GetTopTransactionIdIfAny() == stage->precommit_top->xid
+		   && undo_savepoint_precommit_binding_equal(&operation->top, stage->precommit_top)
+		   && cluster_tt_local_get_published_binding(stage->precommit_top->xid, &current)
+		   && undo_savepoint_precommit_binding_equal(&current, stage->precommit_top);
+}
+
+static bool
+undo_savepoint_cursor_recheck(const UndoSavepointCursorAdvance *stage)
+{
+	const ClusterUndoSavepointControl *control = stage->owner.control;
+	const ClusterUndoRecordReservation *reservation = &cluster_undo_record_reservation;
+	UBA head;
+
+	return cluster_shared_config && cluster_enabled && CritSectionCount == 0
+		   && MyProc == stage->owner.proc && MyProc != NULL && MyProc->lxid == stage->owner.lxid
+		   && !reservation->active && !reservation->owns_ref && !reservation->consume_locked
+		   && reservation->receipt.ctrc_pending_mask == 0
+		   && reservation->receipt.ctrc_prepared_mask == 0
+		   && reservation->receipt.ctrc_applied_mask == 0
+		   && !reservation->receipt.modifier_admission.entered && !cluster_undo_pending.active
+		   && control->owns_ref && control->ref_slot >= 0 && !control->reserved
+		   && control->head_lsn > control->pending_lsn && !XLogRecPtrIsInvalid(control->pending_lsn)
+		   && control->cursor_lsn >= control->pending_lsn
+		   && (stage->precommit_top == NULL
+				   ? cluster_savepoint_operation_matches_frame(&control->operation)
+				   : undo_savepoint_precommit_actor(stage))
+		   && undo_savepoint_control_read_head(&control->operation, &head)
+		   && cluster_undo_record_uba_equal(
+			   head, stage->precommit_top == NULL ? control->uba : stage->owner.bounds.current_head)
+		   && cluster_semantic_activation_modifier_recheck(stage->owner.admission, true);
+}
+
+/* The local copy is only a compare-before-write expectation. Reconstruct
+ * and compare all 208 physical bytes under the original control reference. */
+static uint16
+undo_savepoint_cursor_control_image(UndoSavepointCursorAdvance *stage, bool allow_complete)
+{
+	ClusterUndoSavepointControl *control = stage->owner.control;
+	UndoBlockHeader *block = (UndoBlockHeader *)stage->image.data;
+	UndoSlotDirEntry *slot;
+	UndoRecordHeader header;
+	UndoOperationTrailer operation;
+	char expected[UNDO_REC_SAVEPOINT_ROLLBACK_TOTAL_LEN];
+	uint32 segment, block_no;
+	uint16 tt, row;
+
+	if (!uba_decode_record(control->uba, &segment, &block_no, &tt, &row)
+		|| block->magic != PGRAC_UNDO_BLOCK_MAGIC || block->block_version != UNDO_BLOCK_VERSION_1
+		|| block->block_lsn < control->cursor_lsn || control->cursor_power == 0
+		|| control->cursor_period >= control->cursor_power
+		|| !cluster_undo_record_slot_index_valid(block->slot_count, row)
+		|| (control->cursor.phase != UNDO_SAVEPOINT_ROLLBACK_PENDING
+			&& control->cursor.phase != UNDO_SAVEPOINT_ROLLBACK_MARKING
+			&& (!allow_complete || control->cursor.phase != UNDO_SAVEPOINT_ROLLBACK_COMPLETE))
+		|| !cluster_undo_record_uba_equal(control->cursor.stop_uba, control->stop_uba)
+		|| !undo_savepoint_control_encode(control, control->record_scn, expected))
+		undo_savepoint_cursor_fail();
+	slot = UNDO_SLOT_DIR_PTR(stage->image.data, row);
+	if (!cluster_undo_record_slot_range_valid(block->slot_count, row, slot->record_offset,
+											  slot->record_length)
+		|| slot->record_length != sizeof(expected)
+		|| (uint64)slot->record_offset + slot->record_length > block->free_offset
+		|| block->free_offset > BLCKSZ - (uint32)block->slot_count * sizeof(*slot))
+		undo_savepoint_cursor_fail();
+	memcpy(&header, expected, sizeof(header));
+	memcpy(&operation, expected + sizeof(header) + UNDO_SAVEPOINT_ROLLBACK_LENGTH,
+		   sizeof(operation));
+	header.flags &= ~UNDO_REC_FLAG_FIRST_IN_TX;
+	header.prev_uba = control->cursor.start_uba;
+	memcpy(expected, &header, sizeof(header));
+	if (!cluster_undo_record_encode_rollback_payload(&header, &control->cursor, &operation,
+													 expected + sizeof(header),
+													 UNDO_SAVEPOINT_ROLLBACK_PAYLOAD_LENGTH)
+		|| !cluster_undo_head_operation_matches_control(
+			&stage->owner.request, &header, expected + sizeof(header), header.payload_length)
+		|| slot->record_type != header.record_type || slot->flags != header.flags
+		|| memcmp(stage->image.data + slot->record_offset, expected, sizeof(expected)) != 0)
+		undo_savepoint_cursor_fail();
+	return slot->record_offset;
+}
+
+/* Native origin publication, through the existing WAL/dirty/checkpoint
+ * owner. The slot directory is carried unchanged by the original codec. */
+static XLogRecPtr
+undo_savepoint_cursor_write(UndoSavepointCursorAdvance *stage, const ClusterUndoBufPin *pin,
+							uint16 record_off, uint16 record_len, uint16 slot_off, uint16 slot_len,
+							XLogRecPtr predecessor)
+{
+	UndoBlockHeader *block = (UndoBlockHeader *)stage->image.data;
+	PGPROC *proc = stage->owner.proc;
+	uint32 saved_critical = CritSectionCount;
+	int saved_flags = proc->delayChkptFlags;
+	volatile XLogRecPtr cut = InvalidXLogRecPtr;
+
+	if (!undo_savepoint_cursor_recheck(stage))
+		undo_savepoint_cursor_fail();
+	predecessor = Max(predecessor, block->block_lsn);
+	START_CRIT_SECTION();
+	proc->delayChkptFlags |= DELAY_CHKPT_START;
+	PG_TRY();
+	{
+		cut = cluster_undo_emit_block_write_multi(pin->owner, pin->segment_id, pin->block_no,
+												  stage->image.data, block->block_lsn, record_off,
+												  record_len, slot_off, slot_len);
+		if (XLogRecPtrIsInvalid(cut) || cut <= predecessor)
+			undo_savepoint_cursor_fail();
+		block->block_lsn = cut;
+		cluster_undo_buf_install_wal_ref_locked(pin->slot, pin->segment_id, pin->owner,
+												pin->block_no, stage->image.data, cut);
+		END_CRIT_SECTION();
+	}
+	PG_FINALLY();
+	{
+		proc->delayChkptFlags = saved_flags;
+		CritSectionCount = saved_critical;
+	}
+	PG_END_TRY();
+	return cut;
+}
+
+/* Read the same physical control before effects and again after releasing
+ * the DATA lock. No two undo content locks are held together. */
+static XLogRecPtr
+undo_savepoint_cursor_control(UndoSavepointCursorAdvance *stage, uint64 deadline,
+							  const UndoSavepointRollbackPayload *successor, XLogRecPtr mark_cut,
+							  bool allow_complete)
+{
+	ClusterUndoSavepointControl *control = stage->owner.control;
+	ClusterUndoBlock0LiveOwnerPublication publication;
+	volatile ClusterUndoBufPin pin = { .slot = -1 };
+	uint32 segment, block;
+	uint16 tt, row, offset;
+	const char *resident;
+	volatile XLogRecPtr cut = control->cursor_lsn;
+
+	if (stage->precommit_top != NULL)
+		deadline = cluster_undo_record_prepare_deadline_us();
+	if (!uba_decode_record(control->uba, &segment, &block, &tt, &row)
+		|| !cluster_undo_record_ensure_block0_current(control->operation.top.origin_instance,
+													  segment, deadline, &publication))
+		undo_savepoint_cursor_fail();
+	PG_TRY();
+	{
+		resident = cluster_undo_buf_pin(segment, control->operation.top.origin_instance, block,
+										successor == NULL ? CLUSTER_UNDO_BUF_SHARED
+														  : CLUSTER_UNDO_BUF_EXCLUSIVE,
+										(ClusterUndoBufPin *)&pin);
+		if (resident == NULL || pin.slot != control->ref_slot
+			|| !undo_savepoint_cursor_recheck(stage)
+			|| !cluster_undo_block0_current_live_owner_publication_recheck_conditional(
+				&publication))
+			undo_savepoint_cursor_fail();
+		memcpy(stage->image.data, resident, BLCKSZ);
+		offset = undo_savepoint_cursor_control_image(stage, allow_complete);
+		if (successor != NULL) {
+			UndoRecordHeader header;
+			UndoOperationTrailer operation;
+			char *record = stage->image.data + offset;
+
+			memcpy(&header, record, sizeof(header));
+			memcpy(&operation, record + sizeof(header) + UNDO_SAVEPOINT_ROLLBACK_LENGTH,
+				   sizeof(operation));
+			if (!cluster_undo_record_encode_rollback_payload(
+					&header, successor, &operation, record + sizeof(header), header.payload_length))
+				undo_savepoint_cursor_fail();
+			cut = undo_savepoint_cursor_write(stage, (const ClusterUndoBufPin *)&pin, offset,
+											  UNDO_REC_SAVEPOINT_ROLLBACK_TOTAL_LEN,
+											  (uint16)UNDO_SLOT_DIR_OFFSET(row),
+											  sizeof(UndoSlotDirEntry), mark_cut);
+			control->cursor = *successor;
+			control->cursor_lsn = cut;
+			control->cursor_checkpoint = stage->checkpoint;
+			control->cursor_power = stage->power;
+			control->cursor_period = stage->period;
+		}
+	}
+	PG_FINALLY();
+	{
+		if (pin.slot >= 0)
+			cluster_undo_buf_unpin((ClusterUndoBufPin *)&pin);
+	}
+	PG_END_TRY();
+	return cut;
+}
+
+static void
+undo_savepoint_cursor_mark_member(UndoSavepointCursorAdvance *stage, uint16 row)
+{
+	UndoSlotDirEntry *slot = UNDO_SLOT_DIR_PTR(stage->image.data, row);
+	UndoRecordHeader member;
+	char *payload = stage->image.data + slot->record_offset + sizeof(member);
+	UndoSavepointRollbackPayload body;
+	UndoOperationTrailer operation;
+
+	memcpy(&member, stage->image.data + slot->record_offset, sizeof(member));
+	if (member.record_type == UNDO_RECORD_SAVEPOINT_ROLLBACK) {
+		if (!cluster_undo_record_decode_rollback_payload(&member, payload, member.payload_length,
+														 &body, &operation)
+			|| body.phase != UNDO_SAVEPOINT_ROLLBACK_COMPLETE)
+			undo_savepoint_cursor_fail();
+	} else {
+		if ((member.flags & UNDO_REC_FLAG_HAS_OPERATION) == 0)
+			undo_savepoint_cursor_fail();
+		/* The common decoder already validated the complete immutable tail,
+		 * raw writer, body and ITL history before this single-byte change. */
+		payload[member.payload_length - sizeof(operation)
+				+ offsetof(UndoOperationTrailer, effect_state)]
+			= CLUSTER_SAVEPOINT_EFFECT_DISCARDED;
+	}
+	stage->record_lo = Min(stage->record_lo, slot->record_offset);
+	stage->record_hi = Max(stage->record_hi, slot->record_offset + slot->record_length);
+	stage->slot_lo = Min(stage->slot_lo, UNDO_SLOT_DIR_OFFSET(row));
+	stage->slot_hi = Max(stage->slot_hi, UNDO_SLOT_DIR_OFFSET(row) + sizeof(*slot));
+}
+
+/* Keep cycle detection across physical block batches, in the original
+ * live execution owner only. Source recovery never consumes this RAM. */
+static void
+undo_savepoint_cursor_cycle_step(UndoSavepointCursorAdvance *stage)
+{
+	stage->period++;
+	if (cluster_undo_record_uba_equal(stage->next, stage->checkpoint))
+		undo_savepoint_cursor_fail();
+	if (stage->period == stage->power) {
+		stage->checkpoint = stage->next;
+		stage->period = 0;
+		if (stage->power > UINT64_MAX / 2)
+			undo_savepoint_cursor_fail();
+		stage->power *= 2;
+	}
+}
+
+/* One batch follows actual prev edges within one physical block. The slot
+ * count bounds unique members of that block; it is never a stop proof. */
+static void
+undo_savepoint_cursor_mark_image(UndoSavepointCursorAdvance *stage, uint32 segment, uint32 block)
+{
+	ClusterUndoSavepointControl *control = stage->owner.control;
+	UndoBlockHeader *header = (UndoBlockHeader *)stage->image.data;
+	uint32 next_segment, next_block;
+	uint16 tt, row;
+	UBA previous;
+
+	stage->next = control->cursor.next_uba;
+	stage->visited = 0;
+	stage->checkpoint = control->cursor_checkpoint;
+	stage->power = control->cursor_power;
+	stage->period = control->cursor_period;
+	stage->record_lo = stage->slot_lo = BLCKSZ;
+	stage->record_hi = stage->slot_hi = 0;
+	while (!cluster_undo_record_uba_equal(stage->next, control->stop_uba)) {
+		CHECK_FOR_INTERRUPTS();
+		if (cluster_undo_record_uba_equal(stage->next, control->uba)
+			|| !undo_savepoint_control_address_valid(&control->operation, stage->next, false)
+			|| !uba_decode_record(stage->next, &next_segment, &next_block, &tt, &row))
+			undo_savepoint_cursor_fail();
+		if (next_segment != segment || next_block != block)
+			break;
+		if (stage->visited >= header->slot_count
+			|| !undo_savepoint_chain_member(&stage->owner, stage->next, stage->image.data, row,
+											&previous))
+			undo_savepoint_cursor_fail();
+		undo_savepoint_cursor_mark_member(stage, row);
+		stage->next = previous;
+		stage->visited++;
+		undo_savepoint_cursor_cycle_step(stage);
+	}
+	if (stage->visited == 0 || control->cursor.visited_count > UINT64_MAX - stage->visited)
+		undo_savepoint_cursor_fail();
+}
+
+static XLogRecPtr
+undo_savepoint_cursor_mark(UndoSavepointCursorAdvance *stage, uint64 deadline)
+{
+	ClusterUndoSavepointControl *control = stage->owner.control;
+	ClusterUndoBlock0LiveOwnerPublication publication;
+	volatile ClusterUndoBufPin pin = { .slot = -1 };
+	uint32 segment, block;
+	uint16 tt, row;
+	const char *resident;
+	volatile XLogRecPtr cut = InvalidXLogRecPtr;
+
+	if (!undo_savepoint_control_address_valid(&control->operation, control->cursor.next_uba, false)
+		|| !uba_decode_record(control->cursor.next_uba, &segment, &block, &tt, &row)
+		|| !cluster_undo_record_ensure_block0_current(control->operation.top.origin_instance,
+													  segment, deadline, &publication))
+		undo_savepoint_cursor_fail();
+	PG_TRY();
+	{
+		resident = cluster_undo_buf_pin(segment, control->operation.top.origin_instance, block,
+										CLUSTER_UNDO_BUF_EXCLUSIVE, (ClusterUndoBufPin *)&pin);
+		if (resident == NULL || pin.slot < 0 || !undo_savepoint_cursor_recheck(stage)
+			|| !cluster_undo_block0_current_live_owner_publication_recheck_conditional(
+				&publication))
+			undo_savepoint_cursor_fail();
+		memcpy(stage->image.data, resident, BLCKSZ);
+		undo_savepoint_cursor_mark_image(stage, segment, block);
+		cut = undo_savepoint_cursor_write(stage, (const ClusterUndoBufPin *)&pin, stage->record_lo,
+										  stage->record_hi - stage->record_lo, stage->slot_lo,
+										  stage->slot_hi - stage->slot_lo,
+										  Max(control->head_lsn, control->cursor_lsn));
+	}
+	PG_FINALLY();
+	{
+		if (pin.slot >= 0)
+			cluster_undo_buf_unpin((ClusterUndoBufPin *)&pin);
+	}
+	PG_END_TRY();
+	return cut;
+}
+
+/* Spec: 2026-10-26-pre2-p013-full-savepoint-design.md */
+bool
+cluster_undo_record_advance_savepoint(ClusterUndoSavepointControl *control, uint64 deadline,
+									  XLogRecPtr *cut_out, bool *at_stop_out)
+{
+	ClusterUndoSavepointControl *owned = undo_savepoint_control_find(control);
+	ClusterSemanticAdmissionToken admission = { 0 };
+	UndoSavepointCursorAdvance stage = { 0 };
+	volatile XLogRecPtr cut = InvalidXLogRecPtr;
+
+	if (cut_out != NULL)
+		*cut_out = InvalidXLogRecPtr;
+	if (at_stop_out != NULL)
+		*at_stop_out = false;
+	if (cut_out == NULL || at_stop_out == NULL || owned == NULL
+		|| XLogRecPtrIsInvalid(owned->head_lsn))
+		return false;
+	stage.owner.control = owned;
+	stage.owner.proc = MyProc;
+	stage.owner.lxid = MyProc == NULL ? InvalidLocalTransactionId : MyProc->lxid;
+	stage.owner.admission = &admission;
+	if (undo_savepoint_cursor_active || CritSectionCount != 0 || MyProc == NULL
+		|| !LocalTransactionIdIsValid(MyProc->lxid) || cluster_node_id < 0
+		|| owned->operation.top.origin_instance != (uint8)(cluster_node_id + 1)
+		|| deadline <= (uint64)GetCurrentTimestamp() || !undo_savepoint_head_request(&stage.owner)
+		|| cluster_semantic_activation_modifier_enter(true, &admission)
+			   != CLUSTER_SEMANTIC_ADMISSION_OK)
+		undo_savepoint_cursor_fail();
+	undo_savepoint_cursor_active = true;
+	PG_TRY();
+	{
+		UndoSavepointRollbackPayload successor;
+		XLogRecPtr mark_cut;
+
+		if (!undo_savepoint_cursor_recheck(&stage) || GetFlushRecPtr(NULL) < owned->head_lsn)
+			undo_savepoint_cursor_fail();
+		cut = undo_savepoint_cursor_control(&stage, deadline, NULL, InvalidXLogRecPtr, false);
+		if (!cluster_undo_record_uba_equal(owned->cursor.next_uba, owned->stop_uba)) {
+			mark_cut = undo_savepoint_cursor_mark(&stage, deadline);
+			successor = owned->cursor;
+			successor.phase = UNDO_SAVEPOINT_ROLLBACK_MARKING;
+			successor.next_uba = stage.next;
+			successor.visited_count += stage.visited;
+			successor.last_effect_wal_lsn = mark_cut;
+			cut = undo_savepoint_cursor_control(&stage, deadline, &successor, mark_cut, false);
+			XLogFlush(cut);
+		}
+		if (GetFlushRecPtr(NULL) < cut || !undo_savepoint_cursor_recheck(&stage))
+			undo_savepoint_cursor_fail();
+	}
+	PG_CATCH();
+	{
+		undo_savepoint_cursor_active = false;
+		cluster_semantic_activation_leave(&admission);
+		undo_savepoint_cursor_fail();
+	}
+	PG_END_TRY();
+	undo_savepoint_cursor_active = false;
+	cluster_semantic_activation_leave(&admission);
+	*cut_out = cut;
+	*at_stop_out = cluster_undo_record_uba_equal(owned->cursor.next_uba, owned->stop_uba);
+	return true;
+}
+
+/* Reuse the retained-chain decoder, then require the actual disposition.
+ * Neither a cached COMPLETE nor visited_count can supply this evidence. */
+static UBA
+undo_savepoint_complete_member(UndoSavepointCursorAdvance *stage, UBA address,
+							   const char image[BLCKSZ], uint16 row, bool require_discarded)
+{
+	const UndoSlotDirEntry *slot;
+	UndoRecordHeader member;
+	UndoOperationTrailer operation;
+	UndoSavepointRollbackPayload body;
+	UndoItlHistoryTrailer history;
+	uint16 body_length;
+	const char *payload;
+	UBA previous;
+
+	if (!undo_savepoint_chain_member(&stage->owner, address, image, row, &previous))
+		undo_savepoint_cursor_fail();
+	slot = UNDO_SLOT_DIR_PTR(image, row);
+	memcpy(&member, image + slot->record_offset, sizeof(member));
+	payload = image + slot->record_offset + sizeof(member);
+	if (member.record_type == UNDO_RECORD_SAVEPOINT_ROLLBACK) {
+		if (!cluster_undo_record_decode_rollback_payload(&member, payload, member.payload_length,
+														 &body, &operation)
+			|| body.phase != UNDO_SAVEPOINT_ROLLBACK_COMPLETE)
+			undo_savepoint_cursor_fail();
+	} else if (require_discarded
+			   && ((member.flags & UNDO_REC_FLAG_HAS_OPERATION) == 0
+				   || !cluster_undo_record_decode_operation_payload(
+					   &member, payload, member.payload_length, &body_length, &history, &operation)
+				   || operation.effect_state != CLUSTER_SAVEPOINT_EFFECT_DISCARDED))
+		undo_savepoint_cursor_fail();
+	return previous;
+}
+
+static void
+undo_savepoint_complete_read(UndoSavepointCursorAdvance *stage, uint64 deadline,
+							 bool require_discarded)
+{
+	ClusterUndoSavepointControl *control = stage->owner.control;
+	ClusterUndoBlock0LiveOwnerPublication publication;
+	volatile ClusterUndoBufPin pin = { .slot = -1 };
+	uint32 segment, block;
+	uint16 tt, row;
+	const char *resident;
+
+	if (stage->precommit_top != NULL)
+		deadline = cluster_undo_record_prepare_deadline_us();
+	if (!undo_savepoint_control_address_valid(&control->operation, stage->next, false)
+		|| cluster_undo_record_uba_equal(stage->next, control->uba)
+		|| !uba_decode_record(stage->next, &segment, &block, &tt, &row)
+		|| !undo_savepoint_cursor_recheck(stage)
+		|| !cluster_undo_record_ensure_block0_current(control->operation.top.origin_instance,
+													  segment, deadline, &publication))
+		undo_savepoint_cursor_fail();
+	PG_TRY();
+	{
+		resident = cluster_undo_buf_pin(segment, control->operation.top.origin_instance, block,
+										CLUSTER_UNDO_BUF_SHARED, (ClusterUndoBufPin *)&pin);
+		if (resident == NULL || pin.slot < 0 || !undo_savepoint_cursor_recheck(stage)
+			|| !cluster_undo_block0_current_live_owner_publication_recheck_conditional(
+				&publication))
+			undo_savepoint_cursor_fail();
+		stage->next
+			= undo_savepoint_complete_member(stage, stage->next, resident, row, require_discarded);
+	}
+	PG_FINALLY();
+	{
+		if (pin.slot >= 0)
+			cluster_undo_buf_unpin((ClusterUndoBufPin *)&pin);
+	}
+	PG_END_TRY();
+}
+
+/* Follow the complete exclusive range under current qualifications. Its
+ * exact stop and acyclic prev edges prove completion; count corroborates. */
+static void
+undo_savepoint_complete_prove(UndoSavepointCursorAdvance *stage, uint64 deadline)
+{
+	ClusterUndoSavepointControl *control = stage->owner.control;
+
+	stage->next = stage->checkpoint = control->cursor.start_uba;
+	stage->power = 1;
+	stage->period = stage->visited = 0;
+	stage->owner.chain_lsn = InvalidXLogRecPtr;
+	while (!cluster_undo_record_uba_equal(stage->next, control->stop_uba)) {
+		CHECK_FOR_INTERRUPTS();
+		undo_savepoint_complete_read(stage, deadline, true);
+		if (stage->visited == UINT64_MAX)
+			undo_savepoint_cursor_fail();
+		stage->visited++;
+		undo_savepoint_cursor_cycle_step(stage);
+	}
+	if (stage->visited == 0 || stage->visited != control->cursor.visited_count)
+		undo_savepoint_cursor_fail();
+}
+
+/* Spec: 2026-10-26-pre2-p013-full-savepoint-design.md */
+bool
+cluster_undo_record_complete_savepoint(ClusterUndoSavepointControl *control, uint64 deadline,
+									   XLogRecPtr *cut_out)
+{
+	ClusterUndoSavepointControl *owned = undo_savepoint_control_find(control);
+	ClusterSemanticAdmissionToken admission = { 0 };
+	UndoSavepointCursorAdvance stage = { 0 };
+	volatile XLogRecPtr cut = InvalidXLogRecPtr;
+
+	if (cut_out != NULL)
+		*cut_out = InvalidXLogRecPtr;
+	if (cut_out == NULL || owned == NULL || XLogRecPtrIsInvalid(owned->head_lsn))
+		return false;
+	stage.owner.control = owned;
+	stage.owner.proc = MyProc;
+	stage.owner.lxid = MyProc == NULL ? InvalidLocalTransactionId : MyProc->lxid;
+	stage.owner.admission = &admission;
+	if (undo_savepoint_cursor_active || CritSectionCount != 0 || MyProc == NULL
+		|| !LocalTransactionIdIsValid(MyProc->lxid) || cluster_node_id < 0
+		|| owned->operation.top.origin_instance != (uint8)(cluster_node_id + 1)
+		|| deadline <= (uint64)GetCurrentTimestamp() || !undo_savepoint_head_request(&stage.owner)
+		|| cluster_semantic_activation_modifier_enter(true, &admission)
+			   != CLUSTER_SEMANTIC_ADMISSION_OK)
+		undo_savepoint_cursor_fail();
+	undo_savepoint_cursor_active = true;
+	PG_TRY();
+	{
+		UndoSavepointRollbackPayload successor;
+
+		if (!undo_savepoint_cursor_recheck(&stage) || GetFlushRecPtr(NULL) < owned->cursor_lsn)
+			undo_savepoint_cursor_fail();
+		cut = undo_savepoint_cursor_control(&stage, deadline, NULL, InvalidXLogRecPtr, true);
+		if ((owned->cursor.phase != UNDO_SAVEPOINT_ROLLBACK_MARKING
+			 && owned->cursor.phase != UNDO_SAVEPOINT_ROLLBACK_COMPLETE)
+			|| !cluster_undo_record_uba_equal(owned->cursor.next_uba, owned->stop_uba)
+			|| owned->cursor.last_effect_wal_lsn <= owned->head_lsn
+			|| owned->cursor_lsn <= owned->cursor.last_effect_wal_lsn)
+			undo_savepoint_cursor_fail();
+		undo_savepoint_complete_prove(&stage, deadline);
+		if (owned->cursor.phase != UNDO_SAVEPOINT_ROLLBACK_COMPLETE) {
+			successor = owned->cursor;
+			successor.phase = UNDO_SAVEPOINT_ROLLBACK_COMPLETE;
+			cut = undo_savepoint_cursor_control(
+				&stage, deadline, &successor, Max(owned->cursor_lsn, stage.owner.chain_lsn), true);
+			XLogFlush(cut);
+			undo_savepoint_complete_prove(&stage, deadline);
+		}
+		if (undo_savepoint_cursor_control(&stage, deadline, NULL, InvalidXLogRecPtr, true) != cut
+			|| GetFlushRecPtr(NULL) < cut || !undo_savepoint_cursor_recheck(&stage))
+			undo_savepoint_cursor_fail();
+	}
+	PG_CATCH();
+	{
+		undo_savepoint_cursor_active = false;
+		cluster_semantic_activation_leave(&admission);
+		undo_savepoint_cursor_fail();
+	}
+	PG_END_TRY();
+	undo_savepoint_cursor_active = false;
+	cluster_semantic_activation_leave(&admission);
+	*cut_out = cut;
+	return true;
+}
+
+static bool
+undo_savepoint_rollback_quiesced(void)
+{
+	const ClusterUndoRecordReservation *reservation = &cluster_undo_record_reservation;
+
+	return CritSectionCount == 0 && !undo_savepoint_cursor_active && !reservation->active
+		   && !reservation->owns_ref && !reservation->consume_locked
+		   && reservation->receipt.ctrc_pending_mask == 0
+		   && reservation->receipt.ctrc_prepared_mask == 0
+		   && reservation->receipt.ctrc_applied_mask == 0
+		   && !reservation->receipt.modifier_admission.entered;
+}
+
+/* Keep cursor batching and termination in the original owner. In particular,
+ * at_stop is only a position; COMPLETE still proves the full discarded range. */
+static XLogRecPtr
+undo_savepoint_rollback_finish(ClusterUndoSavepointControl *control, uint64 deadline)
+{
+	XLogRecPtr cut;
+	bool at_stop = false;
+
+	while (control->cursor.phase != UNDO_SAVEPOINT_ROLLBACK_COMPLETE && !at_stop) {
+		CHECK_FOR_INTERRUPTS();
+		if (!cluster_undo_record_advance_savepoint(control, deadline, &cut, &at_stop))
+			undo_savepoint_cursor_fail();
+	}
+	if (!cluster_undo_record_complete_savepoint(control, deadline, &cut) || XLogRecPtrIsInvalid(cut)
+		|| GetFlushRecPtr(NULL) < cut)
+		undo_savepoint_cursor_fail();
+	return cut;
+}
+
+/* Spec: 2026-10-26-pre2-p013-full-savepoint-design.md, J-C2.
+ * Own the whole live rollback error boundary. Component preparation can return
+ * false or ERROR before PENDING, but this caller already owns accepted DATA;
+ * native child cleanup must never turn that refusal into parent continuation. */
+static bool
+undo_savepoint_rollback(ClusterUndoSavepointControl *control, UBA expected_tt_head,
+						bool sample_head, uint64 deadline, XLogRecPtr *cut_out)
+{
+	ClusterUndoSavepointControl *owned = undo_savepoint_control_find(control);
+	ClusterUndoSavepointBounds bounds;
+	XLogRecPtr complete_cut = InvalidXLogRecPtr;
+
+	if (cut_out == NULL)
+		return false;
+	*cut_out = InvalidXLogRecPtr;
+	if (owned == NULL || !cluster_shared_config || !cluster_enabled || !owned->owns_ref
+		|| owned->ref_slot < 0 || !cluster_savepoint_operation_matches_frame(&owned->operation))
+		return false;
+	PG_TRY();
+	{
+		if (!undo_savepoint_rollback_quiesced() || deadline <= (uint64)GetCurrentTimestamp()
+			|| (cluster_undo_pending.active && !cluster_undo_pending_flush_internal(false))
+			|| !undo_savepoint_rollback_quiesced() || cluster_undo_pending.active)
+			undo_savepoint_cursor_fail();
+		if (owned->reserved) {
+			XLogRecPtr head_cut;
+
+			if (!XLogRecPtrIsInvalid(owned->pending_lsn) || !XLogRecPtrIsInvalid(owned->head_lsn)
+				|| !XLogRecPtrIsInvalid(owned->cursor_lsn)
+				|| !cluster_undo_record_savepoint_control_bounds(owned, &bounds))
+				undo_savepoint_cursor_fail();
+			if (!cluster_undo_record_uba_equal(bounds.current_head, bounds.stop_uba)) {
+				if (!undo_savepoint_publish_pending(owned, &bounds, expected_tt_head, sample_head,
+													deadline, &head_cut)
+					|| XLogRecPtrIsInvalid(head_cut))
+					undo_savepoint_cursor_fail();
+				complete_cut = undo_savepoint_rollback_finish(owned, deadline);
+			}
+		} else
+			complete_cut = undo_savepoint_rollback_finish(owned, deadline);
+	}
+	PG_CATCH();
+	{
+		/* Original component owners have released their locks/admission.
+		 * Retained controls and APPLIED responsibilities still belong to top. */
+		undo_savepoint_cursor_fail();
+	}
+	PG_END_TRY();
+	*cut_out = complete_cut;
+	return true;
+}
+
+bool
+cluster_undo_record_rollback_savepoint(ClusterUndoSavepointControl *control, UBA expected_tt_head,
+									   uint64 deadline, XLogRecPtr *cut_out)
+{
+	return undo_savepoint_rollback(control, expected_tt_head, false, deadline, cut_out);
+}
+
+bool
+cluster_undo_record_rollback_savepoint_current(ClusterUndoSavepointControl *control,
+											   uint64 deadline, XLogRecPtr *cut_out)
+{
+	return undo_savepoint_rollback(control, InvalidUba, true, deadline, cut_out);
+}
+
+/* Surviving LIVE operations may precede the original completed control.
+ * Prove actual retained ancestry, never numeric UBA or sequence order. */
+static void
+undo_savepoint_precommit_prefix(UndoSavepointCursorAdvance *stage)
+{
+	stage->next = stage->checkpoint = stage->owner.bounds.current_head;
+	stage->power = 1;
+	stage->period = 0;
+	stage->owner.chain_lsn = InvalidXLogRecPtr;
+	while (!cluster_undo_record_uba_equal(stage->next, stage->owner.control->uba)) {
+		CHECK_FOR_INTERRUPTS();
+		undo_savepoint_complete_read(stage, 0, false);
+		undo_savepoint_cursor_cycle_step(stage);
+	}
+}
+
+/* The preallocated handle supplies expectations, not a completion receipt.
+ * Read its whole control and discarded range under the original owner. */
+static void
+undo_savepoint_precommit_control(UndoSavepointCursorAdvance *stage,
+								 ClusterUndoSavepointControl *control)
+{
+	XLogRecPtr cut;
+
+	stage->owner.control = control;
+	if (control->operation.top.origin_instance != (uint8)(cluster_node_id + 1)
+		|| !undo_savepoint_head_request(&stage->owner)
+		|| !undo_savepoint_control_read_head(&control->operation, &stage->owner.bounds.current_head)
+		|| !undo_savepoint_cursor_recheck(stage)
+		|| control->cursor.phase != UNDO_SAVEPOINT_ROLLBACK_COMPLETE
+		|| !cluster_undo_record_uba_equal(control->cursor.next_uba, control->stop_uba)
+		|| control->cursor.last_effect_wal_lsn <= control->head_lsn
+		|| control->cursor_lsn <= control->cursor.last_effect_wal_lsn
+		|| GetFlushRecPtr(NULL) < control->cursor_lsn)
+		undo_savepoint_cursor_fail();
+	cut = undo_savepoint_cursor_control(stage, 0, NULL, InvalidXLogRecPtr, true);
+	undo_savepoint_precommit_prefix(stage);
+	undo_savepoint_complete_prove(stage, 0);
+	if (undo_savepoint_cursor_control(stage, 0, NULL, InvalidXLogRecPtr, true) != cut
+		|| GetFlushRecPtr(NULL) < cut || !undo_savepoint_cursor_recheck(stage))
+		undo_savepoint_cursor_fail();
+}
+
+/* Spec: 2026-10-26-pre2-p013-full-savepoint-design.md
+ * Run before commit fold and either old synchronization early return.
+ * Unused off-chain reservations do not acquire a fake COMPLETE state. */
+static void
+undo_savepoint_precommit_check(void)
+{
+	ClusterUndoSavepointControl *control;
+	ClusterSemanticAdmissionToken admission = { 0 };
+	ClusterCanonicalTxnBinding top;
+	UndoSavepointCursorAdvance stage = { 0 };
+	bool pending = false;
+
+	for (control = undo_savepoint_controls; control != NULL; control = control->next) {
+		if (!XLogRecPtrIsInvalid(control->pending_lsn))
+			pending = true;
+		else if (!XLogRecPtrIsInvalid(control->head_lsn)
+				 || !XLogRecPtrIsInvalid(control->cursor_lsn))
+			undo_savepoint_cursor_fail();
+	}
+	if (!pending)
+		return;
+	if (undo_savepoint_cursor_active || CritSectionCount != 0 || MyProc == NULL
+		|| !LocalTransactionIdIsValid(MyProc->lxid) || cluster_node_id < 0
+		|| !cluster_tt_local_get_published_binding(GetTopTransactionIdIfAny(), &top)
+		|| cluster_semantic_activation_modifier_enter(true, &admission)
+			   != CLUSTER_SEMANTIC_ADMISSION_OK)
+		undo_savepoint_cursor_fail();
+	stage.owner.proc = MyProc;
+	stage.owner.lxid = MyProc->lxid;
+	stage.owner.admission = &admission;
+	stage.precommit_top = &top;
+	undo_savepoint_cursor_active = true;
+	PG_TRY();
+	{
+		for (control = undo_savepoint_controls; control != NULL; control = control->next)
+			if (!XLogRecPtrIsInvalid(control->pending_lsn))
+				undo_savepoint_precommit_control(&stage, control);
+	}
+	PG_CATCH();
+	{
+		undo_savepoint_cursor_active = false;
+		cluster_semantic_activation_leave(&admission);
+		undo_savepoint_cursor_fail();
+	}
+	PG_END_TRY();
+	undo_savepoint_cursor_active = false;
+	cluster_semantic_activation_leave(&admission);
 }

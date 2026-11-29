@@ -32,12 +32,19 @@
 #undef snprintf
 
 #include "unit_test.h"
+#include "test_cluster_owner_full_fixture.h"
 
 #ifndef CR_SERVER_SOURCE_PATH
 #error "CR_SERVER_SOURCE_PATH must identify cluster_cr_server.c"
 #endif
 
 UT_DEFINE_GLOBALS();
+
+#include "test_cluster_operation_refusal_boundary.inc"
+#include "cluster/cluster_undo_record_api.h"
+
+bool cluster_trace_normal_stop;
+volatile uint32 CritSectionCount;
 
 int cluster_gcs_reply_timeout_ms = 3000;
 static TimestampTz ut_now = INT64CONST(1000000);
@@ -221,6 +228,7 @@ static uint32 ut_state_at_enter;
 static uint32 ut_state_at_recheck;
 static uint32 ut_state_at_peer_open[2];
 static bool ut_peer_open_ok;
+static uint32 ut_origin_capability_generation = 29;
 static int ut_peer_open_calls;
 static int32 ut_peer_open_peers[2];
 static uint32 ut_peer_open_required[2];
@@ -271,7 +279,7 @@ static uint8 ut_send_msg_type;
 static int32 ut_send_dest;
 static uint32 ut_send_length;
 static uint32 ut_state_at_send;
-static char ut_send_payload[GCS_BLOCK_REPLY_PAYLOAD_TOTAL_SIZE];
+static char ut_send_payload[CLUSTER_R4_CR_FULL_PAYLOAD_SIZE];
 static int ut_note_send_calls;
 static GcsBlockSendFamily ut_note_send_family;
 static ClusterICSendResult ut_note_send_result;
@@ -287,7 +295,7 @@ static int ut_local_dispatch_calls;
 static int ut_local_dispatch_sequence;
 static int32 ut_local_dispatch_peer;
 static uint32 ut_state_at_local_dispatch;
-static char ut_local_dispatch_payload[GCS_BLOCK_REPLY_PAYLOAD_TOTAL_SIZE];
+static char ut_local_dispatch_payload[CLUSTER_R4_CR_FULL_PAYLOAD_SIZE];
 static bool ut_write_fence_enforcing;
 static bool ut_write_fence_allowed;
 static int ut_checksum_calls;
@@ -310,11 +318,39 @@ static ClusterTxLocator ut_extract_locator;
 static bool ut_reclaim_race_on_proof;
 static bool ut_reclaim_race_injected;
 static bool ut_real_builder;
+static bool ut_projection_pipeline;
+static TestOwnerFullFixture ut_projection_fixture;
+extern bool continuation_real_projection(uint32, uint64, int32, const ClusterR4CrSlotExtension *,
+										 const char *, ClusterR4ProjectionWire *, unsigned *);
+
+bool
+cluster_cr_build_on_holder_projection(uint32 index, uint64 generation, int32 requester,
+									  const ClusterR4CrSlotExtension *extension,
+									  const char page[BLCKSZ], ClusterR4ProjectionWire *wire,
+									  unsigned *count)
+{
+	if (ut_real_builder)
+		return continuation_real_projection(index, generation, requester, extension, page, wire,
+											count);
+	memset(wire, 0, sizeof(*wire));
+	*count = 0;
+	if (ut_projection_pipeline) {
+		UT_ASSERT_EQ(memcmp(page, ut_projection_fixture.full.data, BLCKSZ), 0);
+		UT_ASSERT_EQ(generation, 1000);
+		UT_ASSERT_EQ(extension->owner.builder_incarnation, 9000);
+		*wire = ut_projection_fixture.projection.wire;
+		*count = ClusterR4OperationRead(wire->bytes + 8, 2);
+	}
+	/* Existing server controls double the builder boundary only. */
+	return true;
+}
+
 int cluster_cr_chain_walk_max_steps = 4096;
 MemoryContext TopMemoryContext = (MemoryContext)0x1;
-extern ClusterR4CrBuildStepResult continuation_real_step(uint32, uint64, bool,
-														 ClusterR4CrSlotExtension *, char *,
-														 const char *, ClusterCrBuildReason *);
+extern ClusterR4CrBuildStepResult
+continuation_real_step_admitted(uint32, uint64, bool, ClusterR4CrSlotExtension *, char *,
+								const char *, const ClusterSemanticAdmissionToken *,
+								ClusterCrBuildReason *);
 extern void continuation_real_forget(uint32, uint64);
 extern bool continuation_real_pending(uint32, uint64, ClusterTxLocator *);
 extern bool continuation_real_extract(const char *, const ClusterTxLocator *, char *, size_t *,
@@ -427,12 +463,18 @@ cluster_cr_r4_extract_resident_record(const char resident_undo_page[BLCKSZ],
 }
 
 ClusterR4CrBuildStepResult
-cluster_cr_build_on_holder_step(uint32 slot_index, uint64 slot_generation, bool foreign_undo_ready,
-								ClusterR4CrSlotExtension *extension, char result_page[BLCKSZ],
-								const char foreign_undo_page[BLCKSZ],
-								ClusterCrBuildReason *reason_out)
+cluster_cr_build_on_holder_step_admitted(uint32 slot_index, uint64 slot_generation,
+										 bool foreign_undo_ready,
+										 ClusterR4CrSlotExtension *extension,
+										 char result_page[BLCKSZ],
+										 const char foreign_undo_page[BLCKSZ],
+										 const ClusterSemanticAdmissionToken *admission,
+										 ClusterCrBuildReason *reason_out)
 {
 	UBA foreign_uba;
+
+	UT_ASSERT_NOT_NULL(admission);
+	UT_ASSERT(admission->entered);
 
 	ut_builder_step_calls++;
 	ut_builder_slot_index = slot_index;
@@ -443,8 +485,9 @@ cluster_cr_build_on_holder_step(uint32 slot_index, uint64 slot_generation, bool 
 	ut_builder_foreign_page = foreign_undo_page;
 	ut_state_at_builder_step = pg_atomic_read_u32(&ut_cr_server_shared.slots[slot_index].state);
 	if (ut_real_builder)
-		return continuation_real_step(slot_index, slot_generation, foreign_undo_ready, extension,
-									  result_page, foreign_undo_page, reason_out);
+		return continuation_real_step_admitted(slot_index, slot_generation, foreign_undo_ready,
+											   extension, result_page, foreign_undo_page, admission,
+											   reason_out);
 	if (ut_builder_throw_query_cancel) {
 		ut_builder_error_code = ERRCODE_QUERY_CANCELED;
 		CurrentMemoryContext = (MemoryContext)&ut_error_memory_context_storage;
@@ -643,7 +686,7 @@ cluster_gcs_block_compute_checksum(const char *block_data)
 {
 	ut_checksum_calls++;
 	UT_ASSERT_NOT_NULL(block_data);
-	return ut_checksum_value;
+	return ut_projection_pipeline ? ClusterR4ProjectionCrc(block_data, BLCKSZ) : ut_checksum_value;
 }
 
 ClusterICSendResult
@@ -807,6 +850,18 @@ cluster_semantic_activation_recheck(const ClusterSemanticAdmissionToken *token)
 }
 
 bool
+cluster_sf_peer_capability_family_sample(int32 peer, uint32 required, uint32 optional,
+										 bool *supported, uint32 *generation)
+{
+	(void)peer;
+	UT_ASSERT_EQ(required, UT_R4_REQUIRED_CAPABILITIES);
+	UT_ASSERT_EQ(optional, 0);
+	*supported = false;
+	*generation = ut_origin_capability_generation;
+	return true;
+}
+
+bool
 cluster_semantic_activation_peer_open_matches(const ClusterSemanticAdmissionToken *token,
 											  int32 authenticated_peer_node_id,
 											  uint32 required_hello_caps,
@@ -916,7 +971,7 @@ static ClusterR4CrForwardPayload
 submit_test_forward96(void)
 {
 	static const uint8 extension_bytes[32]
-		= { 0x01, 0x01, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00,
+		= { 0x04, 0x01, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00,
 			0x00, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x22, 0x22,
 			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
 	ClusterR4CrForwardPayload forward;
@@ -933,6 +988,7 @@ submit_test_forward96(void)
 	forward.base.expected_pi_watermark_scn_bytes[1] = 0x12;
 	forward.base.reserved_0[4] = 1;
 	memcpy(&forward.extension, extension_bytes, sizeof(extension_bytes));
+	forward.requester_owner.bytes[36] = 1;
 	return forward;
 }
 
@@ -1005,6 +1061,7 @@ reset_submit_fixture(ClusterLmsSharedState *state)
 	ut_state_at_recheck = UINT32_MAX;
 	memset(ut_state_at_peer_open, 0xff, sizeof(ut_state_at_peer_open));
 	ut_peer_open_ok = true;
+	ut_origin_capability_generation = 29;
 	ut_peer_open_calls = 0;
 	memset(ut_peer_open_peers, 0, sizeof(ut_peer_open_peers));
 	memset(ut_peer_open_required, 0, sizeof(ut_peer_open_required));
@@ -1112,6 +1169,7 @@ reset_submit_fixture(ClusterLmsSharedState *state)
 	ut_reclaim_race_on_proof = false;
 	ut_reclaim_race_injected = false;
 	ut_real_builder = false;
+	ut_projection_pipeline = false;
 	cluster_cr_server_test_r4_reset_contexts();
 
 	cluster_cr_server_shmem_register();
@@ -1200,7 +1258,7 @@ prepare_exact_drain_ack(ClusterLmsSharedState *state, uint64 worker_incarnation,
 }
 
 static ClusterLmsCrSlot *
-prepare_worker0_claim(ClusterLmsSharedState *state)
+prepare_worker0_claim_owner(ClusterLmsSharedState *state, const ClusterR4CrOwnerWire *owner)
 {
 	ClusterR4CrForwardPayload forward = submit_test_forward96();
 	ClusterSemanticAdmissionToken admission = submit_test_admission();
@@ -1208,6 +1266,8 @@ prepare_worker0_claim(ClusterLmsSharedState *state)
 	ClusterCrBuildResult result;
 
 	reset_submit_fixture(state);
+	if (owner != NULL)
+		forward.requester_owner = *owner;
 	result = cluster_lms_cr_submit_r4(&forward, &admission, UT_REQUESTER_CAPABILITY_GENERATION,
 									  UT_MASTER_CAPABILITY_GENERATION, &reason);
 	UT_ASSERT_EQ(result, CLUSTER_CR_BUILD_FULL);
@@ -1229,6 +1289,7 @@ prepare_worker0_claim(ClusterLmsSharedState *state)
 	ut_state_at_recheck = UINT32_MAX;
 	memset(ut_state_at_peer_open, 0xff, sizeof(ut_state_at_peer_open));
 	ut_peer_open_ok = true;
+	ut_origin_capability_generation = 29;
 	ut_peer_open_calls = 0;
 	memset(ut_peer_open_peers, 0, sizeof(ut_peer_open_peers));
 	memset(ut_peer_open_required, 0, sizeof(ut_peer_open_required));
@@ -1238,6 +1299,12 @@ prepare_worker0_claim(ClusterLmsSharedState *state)
 	ut_wake_calls = 0;
 	ut_watch_submit_lock = false;
 	return &ut_cr_server_shared.slots[0];
+}
+
+static ClusterLmsCrSlot *
+prepare_worker0_claim(ClusterLmsSharedState *state)
+{
+	return prepare_worker0_claim_owner(state, NULL);
 }
 
 static ClusterLmsCrSlot *
@@ -1321,14 +1388,15 @@ static void
 assert_exact_foreign_undo_forward96(void)
 {
 	static const uint8 extension_bytes[32]
-		= { 0x01, 0x04, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x09, 0x00, 0x00,
+		= { 0x04, 0x04, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x09, 0x00, 0x00,
 			0x00, 0x03, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1d, 0x03,
 			0x00, 0x00, 0x07, 0x00, 0x01, 0x00, 0x04, 0x03, 0x02, 0x01 };
-	const ClusterR4CrForwardPayload *forward = (const ClusterR4CrForwardPayload *)ut_send_payload;
+	const ClusterR4InternalForwardPayload *forward
+		= (const ClusterR4InternalForwardPayload *)ut_send_payload;
 
 	UT_ASSERT_EQ(ut_send_msg_type, PGRAC_IC_MSG_GCS_BLOCK_FORWARD);
 	UT_ASSERT_EQ(ut_send_dest, 1);
-	UT_ASSERT_EQ(ut_send_length, sizeof(ClusterR4CrForwardPayload));
+	UT_ASSERT_EQ(ut_send_length, sizeof(ClusterR4InternalForwardPayload));
 	UT_ASSERT_EQ(forward->base.request_id, UINT64CONST(262144));
 	UT_ASSERT_EQ(forward->base.epoch, UT_FORMATION_EPOCH);
 	UT_ASSERT_EQ(forward->base.tag.spcOid, GCS_BLOCK_UNDO_FETCH_TAG_MAGIC);
@@ -1940,6 +2008,41 @@ UT_TEST(test_r4_worker0_build_step_publishes_ready_full)
 	UT_ASSERT_EQ(ut_leave_calls, 0);
 }
 
+UT_TEST(test_r4_worker0_pending_keeps_building_until_final_full)
+{
+	ClusterLmsSharedState state;
+	ClusterLmsCrSlot *slot = prepare_worker0_claim(&state);
+
+	UT_ASSERT(cluster_cr_server_test_r4_claim_queued(0));
+	ut_builder_step_result = CLUSTER_R4_CR_STEP_PENDING;
+	for (int tick = 0; tick < 3; tick++) {
+		UT_ASSERT(!cluster_cr_server_test_r4_build_step(0));
+		UT_ASSERT_EQ(pg_atomic_read_u32(&slot->state), CLUSTER_LMS_CR_R4_BUILDING);
+		UT_ASSERT_EQ(ut_builder_step_calls, tick + 1);
+		UT_ASSERT_EQ(ut_send_calls, 0);
+		UT_ASSERT_EQ(ut_forget_calls, 0);
+		UT_ASSERT_EQ(ut_leave_calls, 0);
+	}
+	ut_builder_step_result = CLUSTER_R4_CR_STEP_FULL;
+	UT_ASSERT(cluster_cr_server_test_r4_build_step(0));
+	UT_ASSERT_EQ(pg_atomic_read_u32(&slot->state), CLUSTER_LMS_CR_R4_READY_FULL);
+	UT_ASSERT_EQ(slot->r4.terminal_reason, CLUSTER_CR_BUILD_NONE);
+}
+
+UT_TEST(test_r4_worker0_pending_with_reason_fails_closed)
+{
+	ClusterLmsSharedState state;
+	ClusterLmsCrSlot *slot = prepare_worker0_claim(&state);
+
+	UT_ASSERT(cluster_cr_server_test_r4_claim_queued(0));
+	ut_builder_step_result = CLUSTER_R4_CR_STEP_PENDING;
+	ut_builder_step_reason = CLUSTER_CR_BUILD_BAD_UNDO;
+	UT_ASSERT(cluster_cr_server_test_r4_build_step(0));
+	UT_ASSERT_EQ(pg_atomic_read_u32(&slot->state), CLUSTER_LMS_CR_R4_READY_FAIL);
+	UT_ASSERT_EQ(slot->r4.terminal_reason, CLUSTER_CR_BUILD_PROTOCOL);
+	UT_ASSERT_EQ(ut_send_calls, 0);
+}
+
 /* A complete builder-owned foreign tuple must become visible before worker 0
  * release-publishes BUILDING->NEED_UNDO.  This step only yields the slot; it
  * does not send, forget, wake, or leave the retained TARGET episode. */
@@ -2037,7 +2140,7 @@ UT_TEST(test_r4_worker0_query_cancel_terminalizes_exact_building_slot)
 
 	UT_ASSERT(cluster_cr_server_test_r4_ship_terminal(0));
 	UT_ASSERT_EQ(ut_send_calls, 1);
-	UT_ASSERT_EQ(ut_send_length, GCS_BLOCK_REPLY_PAYLOAD_TOTAL_SIZE);
+	UT_ASSERT_EQ(ut_send_length, CLUSTER_R4_CR_REPLY_PAYLOAD_SIZE);
 	header = (GcsBlockReplyHeader *)ut_send_payload;
 	UT_ASSERT_EQ(header->status, GCS_BLOCK_REPLY_R4_DENIED);
 	UT_ASSERT_EQ(header->page_lsn, 0);
@@ -2500,7 +2603,7 @@ UT_TEST(test_r4_worker0_remote_full_ship_transfers_frame_and_cleans_context)
 		UT_ASSERT_EQ(ut_send_calls, 1);
 		UT_ASSERT_EQ(ut_send_msg_type, PGRAC_IC_MSG_GCS_BLOCK_REPLY);
 		UT_ASSERT_EQ(ut_send_dest, UT_REQUESTER_NODE);
-		UT_ASSERT_EQ(ut_send_length, GCS_BLOCK_REPLY_PAYLOAD_TOTAL_SIZE);
+		UT_ASSERT_EQ(ut_send_length, CLUSTER_R4_CR_FULL_PAYLOAD_SIZE);
 		header = (GcsBlockReplyHeader *)ut_send_payload;
 		UT_ASSERT_EQ(header->request_id, UT_REQUEST_ID);
 		UT_ASSERT_EQ(header->page_lsn, UT_COPIED_PAGE_LSN);
@@ -2553,7 +2656,7 @@ UT_TEST(test_r4_worker0_local_full_uses_registered_dispatch_and_cleans_context)
 	UT_ASSERT_EQ(ut_envelope_msg_type, PGRAC_IC_MSG_GCS_BLOCK_REPLY);
 	UT_ASSERT_EQ(ut_envelope_source, UT_HOLDER_NODE);
 	UT_ASSERT_EQ(ut_envelope_dest, UT_HOLDER_NODE);
-	UT_ASSERT_EQ(ut_envelope_payload_length, GCS_BLOCK_REPLY_PAYLOAD_TOTAL_SIZE);
+	UT_ASSERT_EQ(ut_envelope_payload_length, CLUSTER_R4_CR_FULL_PAYLOAD_SIZE);
 	UT_ASSERT_EQ(ut_local_dispatch_calls, 1);
 	UT_ASSERT_EQ(ut_local_dispatch_peer, UT_HOLDER_NODE);
 	UT_ASSERT_EQ(ut_state_at_local_dispatch, CLUSTER_LMS_CR_R4_SHIPPING);
@@ -2617,7 +2720,7 @@ UT_TEST(test_r4_worker0_retry_and_fail_ship_zero_body_without_image_fence)
 		UT_ASSERT_EQ(ut_send_calls, 1);
 		UT_ASSERT_EQ(ut_send_msg_type, PGRAC_IC_MSG_GCS_BLOCK_REPLY);
 		UT_ASSERT_EQ(ut_send_dest, UT_REQUESTER_NODE);
-		UT_ASSERT_EQ(ut_send_length, GCS_BLOCK_REPLY_PAYLOAD_TOTAL_SIZE);
+		UT_ASSERT_EQ(ut_send_length, CLUSTER_R4_CR_REPLY_PAYLOAD_SIZE);
 		header = (GcsBlockReplyHeader *)ut_send_payload;
 		UT_ASSERT_EQ(header->request_id, UT_REQUEST_ID);
 		UT_ASSERT_EQ(header->page_lsn, 0);
@@ -2771,6 +2874,244 @@ UT_TEST(test_all_four_legacy_submitters_use_common_reserver)
 	free(source);
 }
 
+/* Original server enqueue/landing, real record decoder; builder and physical
+ * current authority are explicit fixture boundaries. */
+static ClusterLmsCrSlot *
+prepare_peer_landing(ClusterLmsSharedState *state, PGAlignedBlock *page,
+					 GcsBlockReplyHeader *header, ClusterGcsUndoAuthTrailer *auth,
+					 ClusterICEnvelope *env, ClusterR4PeerOperationWire *wire)
+{
+	ClusterLmsCrSlot *slot = prepare_worker0_need_undo(state);
+	ClusterR4OperationRequest request = { 0 };
+	ClusterR4PeerOperationProof peer = { 0 };
+	UndoBlockHeader *block = (UndoBlockHeader *)page->data;
+	UndoRecordHeader *record = (UndoRecordHeader *)(block + 1);
+	UndoInsertPayload insert = { UT_READ_SCN + 1, 0 };
+	UndoItlHistoryTrailer history = { 0 };
+	UndoOperationTrailer tail = { 0 };
+	UndoSlotDirEntry *directory;
+	char *body = (char *)(record + 1);
+
+	request.tag = slot->tag;
+	request.head.xid = ut_pending_locator.xid;
+	request.head.flags = ut_pending_locator.itl_kind;
+	request.head.wrap = 8;
+	request.head.undo_segment_head = ut_pending_locator.uba;
+	request.head.write_scn = UT_READ_SCN + 10;
+	UT_ASSERT(ClusterR4OperationContextEncode(&slot->r4.foreign_operation, &request));
+	UT_ASSERT(cluster_cr_server_test_r4_send_foreign_undo(0));
+	UT_ASSERT_EQ(ut_send_length, 196);
+	make_foreign_undo_reply(header, auth, env, page->data);
+	env->payload_length = CLUSTER_R4_OPERATION_REPLY_SIZE;
+	memset(page->data, 0, BLCKSZ);
+	block->magic = PGRAC_UNDO_BLOCK_MAGIC;
+	block->block_version = UNDO_BLOCK_VERSION_1;
+	block->slot_count = 7;
+	record->record_type = UNDO_RECORD_INSERT;
+	record->flags
+		= UNDO_REC_FLAG_FIRST_IN_TX | UNDO_REC_FLAG_HAS_ITL_HISTORY | UNDO_REC_FLAG_HAS_OPERATION;
+	record->xid = request.head.xid + 1;
+	record->origin_node_id = 1;
+	record->tt_slot_segment_id = 258;
+	record->tt_slot_id = 4;
+	record->tt_wrap_plus1 = 8;
+	record->write_scn = request.head.write_scn;
+	record->target_locator
+		= (RelFileLocator){ request.tag.spcOid, request.tag.dbOid, request.tag.relNumber };
+	record->target_fork = request.tag.forkNum;
+	record->target_block = request.tag.blockNum;
+	record->target_offset = 1;
+	history.magic = UNDO_ITL_HISTORY_MAGIC;
+	history.version = UNDO_ITL_HISTORY_VERSION;
+	history.count = 1;
+	history.entries[0].block = request.tag.blockNum;
+	history.entries[0].slot_index = ut_pending_locator.itl_slot_index;
+	history.entries[0].after_kind = ITL_FLAG_ACTIVE;
+	history.entries[0].after_write_scn = record->write_scn;
+	history.entries[0].prior.wrap = request.head.wrap;
+	tail.version = UNDO_OPERATION_TRAILER_VERSION;
+	tail.length = sizeof(tail);
+	tail.effect_state = CLUSTER_SAVEPOINT_EFFECT_DISCARDED;
+	tail.canonical_top_fxid
+		= U64FromFullTransactionId(FullTransactionIdFromEpochAndXid(9, request.head.xid));
+	tail.operation_fxid = tail.canonical_top_fxid + 1;
+	tail.operation_sequence = 12;
+	tail.canonical_segment_generation = 23;
+	tail.command_id = 8;
+	tail.subid = 4;
+	record->payload_length = sizeof(insert) + sizeof(history) + sizeof(tail);
+	memcpy(body, &insert, sizeof(insert));
+	memcpy(body + sizeof(insert), &history, sizeof(history));
+	memcpy(body + sizeof(insert) + sizeof(history), &tail, sizeof(tail));
+	block->free_offset = sizeof(*block) + sizeof(*record) + record->payload_length;
+	directory = UNDO_SLOT_DIR_PTR(page->data, 6);
+	directory->record_offset = sizeof(*block);
+	directory->record_length = sizeof(*record) + record->payload_length;
+	directory->record_type = record->record_type;
+	directory->flags = record->flags;
+	peer.identity.canonical = (ClusterTTSlotPhysicalLocator){ .segment_id = 258,
+															  .xid = request.head.xid,
+															  .slot_offset = 3,
+															  .wrap = 7 };
+	peer.identity.canonical_generation = 23;
+	peer.identity.top_fxid = FullTransactionIdFromU64(tail.canonical_top_fxid);
+	peer.identity.operation_fxid = FullTransactionIdFromU64(tail.operation_fxid);
+	peer.identity.operation_sequence = 12;
+	peer.identity.command_id = 8;
+	peer.identity.subid = 4;
+	peer.flags = CLUSTER_R4_OPERATION_ORDERED | CLUSTER_R4_OPERATION_CHILD;
+	peer.effect = tail.effect_state;
+	peer.record_format = 2;
+	peer.outcome = CLUSTER_TX_COMMITTED;
+	peer.proof_kind = CLUSTER_TX_PROOF_ORIGIN_DURABLE_TT_CLOG;
+	peer.commit_scn = UT_READ_SCN + 20;
+	peer.admission_generation = UT_ACTIVATION_GENERATION;
+	peer.uba = request.head.undo_segment_head;
+	UT_ASSERT(ClusterR4PeerOperationEncode(wire, &peer));
+	header->checksum = ClusterR4OperationChecksum(page->data, auth, wire);
+	return slot;
+}
+
+UT_TEST(test_peer_operation_original_enqueue_and_landing_publish_exact_ready)
+{
+	ClusterLmsSharedState state;
+	PGAlignedBlock page;
+	GcsBlockReplyHeader header;
+	ClusterICEnvelope env;
+	struct {
+		ClusterGcsUndoAuthTrailer auth;
+		ClusterR4PeerOperationWire proof;
+	} tail;
+	ClusterLmsCrSlot *slot
+		= prepare_peer_landing(&state, &page, &header, &tail.auth, &env, &tail.proof);
+
+	UT_ASSERT(!cluster_cr_server_r4_land_foreign_undo(&env, &header, page.data, &tail.auth));
+	UT_ASSERT(cluster_cr_server_r4_land_peer_operation(&env, &header, page.data, &tail.auth,
+													   &tail.proof));
+	UT_ASSERT_EQ(pg_atomic_read_u32(&slot->state), CLUSTER_LMS_CR_R4_UNDO_READY);
+	UT_ASSERT_EQ(memcmp(&slot->r4.peer_operation, &tail.proof, sizeof(tail.proof)), 0);
+	UT_ASSERT_EQ(memcmp(slot->foreign_undo_page, page.data, BLCKSZ), 0);
+	UT_ASSERT(!cluster_cr_server_r4_land_peer_operation(&env, &header, page.data, &tail.auth,
+														&tail.proof));
+}
+
+UT_TEST(test_peer_operation_landing_rejects_changed_context_and_payload)
+{
+	for (unsigned variant = 0; variant < 21; variant++) {
+		ClusterLmsSharedState state;
+		PGAlignedBlock page;
+		GcsBlockReplyHeader header;
+		ClusterICEnvelope env;
+		struct {
+			ClusterGcsUndoAuthTrailer auth;
+			ClusterR4PeerOperationWire proof;
+		} tail;
+		ClusterLmsCrSlot *slot
+			= prepare_peer_landing(&state, &page, &header, &tail.auth, &env, &tail.proof);
+		switch (variant) {
+		case 0:
+			ut_peer_open_ok = false;
+			break;
+		case 1:
+			slot->r4.route_proof.master_authority_generation++;
+			break;
+		case 2:
+			ut_recheck_ok = false;
+			break;
+		case 3:
+			slot->r4.slot_generation++;
+			break;
+		case 4:
+			slot->r4.owner.builder_incarnation++;
+			break;
+		case 5:
+			slot->r4.owner.edge_owner_worker_id++;
+			break;
+		case 6:
+			env.source_node_id++;
+			break;
+		case 7:
+			header.request_id += CLUSTER_LMS_CR_SLOTS;
+			break;
+		case 8:
+			((uint8 *)&tail.auth)[0] ^= 1;
+			break; /* CRC includes auth */
+		case 9:
+			tail.proof.bytes[40] ^= 1;
+			break; /* CRC includes proof */
+		case 10:
+			env.payload_length--;
+			break;
+		case 11:
+			slot->r4.foreign_operation.bytes[96] ^= 1;
+			break;
+		case 12:
+			page.data[sizeof(UndoBlockHeader) + offsetof(UndoRecordHeader, target_block)] ^= 1;
+			break;
+		case 13:
+			tail.proof.bytes[32] ^= 1;
+			break;
+		case 14:
+			tail.proof.bytes[16] ^= 1;
+			break;
+		case 15:
+			tail.proof.bytes[80] ^= 1;
+			break;
+		case 16:
+			tail.proof.bytes[28] = CLUSTER_SAVEPOINT_EFFECT_LIVE;
+			break;
+		case 17:
+			tail.proof.bytes[8] = CLUSTER_R4_OPERATION_CHILD;
+			break;
+		case 18:
+			tail.proof.bytes[72] ^= 1;
+			break;
+		case 19:
+			slot->r4.route_proof.master_resource_transition_count++;
+			break;
+		case 20:
+			ut_origin_capability_generation++;
+			break;
+		}
+		if (variant >= 12)
+			header.checksum = ClusterR4OperationChecksum(page.data, &tail.auth, &tail.proof);
+		UT_ASSERT(!cluster_cr_server_r4_land_peer_operation(&env, &header, page.data, &tail.auth,
+															&tail.proof));
+		UT_ASSERT_EQ(pg_atomic_read_u32(&slot->state), CLUSTER_LMS_CR_R4_UNDO_INFLIGHT);
+		UT_ASSERT(bytes_are(slot->foreign_undo_page, BLCKSZ, 0));
+		UT_ASSERT(bytes_are((char *)&slot->r4.peer_operation, sizeof(slot->r4.peer_operation), 0));
+	}
+}
+
+UT_TEST(test_peer_operation_ready_cleanup_and_cancel_forget_both_values)
+{
+	for (unsigned cancel = 0; cancel < 2; cancel++) {
+		ClusterLmsSharedState state;
+		PGAlignedBlock page;
+		GcsBlockReplyHeader header;
+		ClusterICEnvelope env;
+		struct {
+			ClusterGcsUndoAuthTrailer auth;
+			ClusterR4PeerOperationWire proof;
+		} tail;
+		ClusterLmsCrSlot *slot
+			= prepare_peer_landing(&state, &page, &header, &tail.auth, &env, &tail.proof);
+		UT_ASSERT(cluster_cr_server_r4_land_peer_operation(&env, &header, page.data, &tail.auth,
+														   &tail.proof));
+		ut_builder_publish_foreign_pause = false;
+		ut_builder_step_result = CLUSTER_R4_CR_STEP_FULL;
+		ut_builder_throw_query_cancel = cancel;
+		UT_ASSERT(cluster_cr_server_test_r4_build_step(0));
+		UT_ASSERT(bytes_are(slot->foreign_undo_page, BLCKSZ, 0));
+		UT_ASSERT(bytes_are((char *)&slot->r4.peer_operation, sizeof(slot->r4.peer_operation), 0));
+		UT_ASSERT(cluster_cr_server_test_r4_ship_terminal(0));
+		UT_ASSERT_EQ(pg_atomic_read_u32(&slot->state), CLUSTER_LMS_CR_FREE);
+		UT_ASSERT_EQ(ut_forget_calls, 1);
+		UT_ASSERT(!cluster_cr_server_r4_land_peer_operation(&env, &header, page.data, &tail.auth,
+															&tail.proof));
+	}
+}
+
 UT_TEST(test_r4_worker0_ready_undo_resumes_and_releases_original_owner)
 {
 	ClusterLmsSharedState state;
@@ -2917,6 +3258,7 @@ UT_TEST(test_r4_worker0_foreign_dependency_preserves_current_zero_epoch_open)
 	 * formation; changing the token after claim would be a stale test. */
 	ut_expected_admission.formation_epoch = 0;
 	slot->epoch = slot->r4.route_proof.formation_epoch = 0;
+	slot->r4.route_proof.master_authority_generation = 4;
 	UT_ASSERT(cluster_cr_server_test_r4_claim_queued(0));
 	ut_builder_step_result = CLUSTER_R4_CR_STEP_NEED_UNDO;
 	ut_builder_step_reason = CLUSTER_CR_BUILD_NONE;
@@ -3308,10 +3650,99 @@ UT_TEST(test_normal_stop_cr_r4_seal_precedes_reservation_and_copy)
 	UT_ASSERT_EQ(memcmp(&ut_cr_server_shared, &before, sizeof(before)), 0);
 }
 
-int
-main(void)
+UT_TEST(test_owner_challenge_survives_holder_full_and_cancel_terminal_cleanup)
 {
-	UT_PLAN(52);
+	ClusterR4CrOwnerChallenge owner
+		= { .top_fxid = FullTransactionIdFromEpochAndXid(9, 100),
+			.active_lsn = 123,
+			.segment_id = (uint32)UT_REQUESTER_NODE * CLUSTER_UNDO_SEGS_PER_INSTANCE + 1,
+			.segment_generation = 23,
+			.top_xid = 100,
+			.slot_offset = 3,
+			.slot_wrap = 8,
+			.origin_instance = UT_REQUESTER_NODE + 1,
+			.publish_state = CLUSTER_CANONICAL_TXN_PUBLISHED,
+			.flags = CLUSTER_R4_CR_OWNER_PRESENT };
+	ClusterR4CrOwnerWire wire;
+
+	UT_ASSERT(ClusterR4CrOwnerWireSet(&wire, &owner));
+	for (int cancel = 0; cancel < 2; cancel++) {
+		ClusterLmsSharedState state;
+		ClusterLmsCrSlot *slot = prepare_worker0_claim_owner(&state, &wire);
+		ClusterR4CrOwnerChallenge echoed;
+		GcsBlockReplyHeader *header;
+
+		UT_ASSERT(ClusterR4CrOwnerEqual(&owner, &slot->r4.route_proof.requester_owner));
+		UT_ASSERT(cluster_cr_server_test_r4_claim_queued(0));
+		ut_builder_throw_query_cancel = cancel != 0;
+		UT_ASSERT(cluster_cr_server_test_r4_build_step(0));
+		ut_builder_throw_query_cancel = false;
+		UT_ASSERT_EQ(pg_atomic_read_u32(&slot->state),
+					 cancel ? CLUSTER_LMS_CR_R4_CANCELLED : CLUSTER_LMS_CR_R4_READY_FULL);
+		UT_ASSERT(cluster_cr_server_test_r4_ship_terminal(0));
+		UT_ASSERT_EQ(ut_send_calls, 1);
+		UT_ASSERT_EQ(ut_send_dest, UT_REQUESTER_NODE);
+		UT_ASSERT_EQ(ut_send_length,
+					 cancel ? CLUSTER_R4_CR_REPLY_PAYLOAD_SIZE : CLUSTER_R4_CR_FULL_PAYLOAD_SIZE);
+		header = (GcsBlockReplyHeader *)ut_send_payload;
+		UT_ASSERT_EQ(header->status,
+					 cancel ? GCS_BLOCK_REPLY_R4_DENIED : GCS_BLOCK_REPLY_R4_CR_FULL);
+		UT_ASSERT(bytes_are(ut_send_payload + sizeof(*header), BLCKSZ, cancel ? 0 : 0x5a));
+		UT_ASSERT(ClusterR4CrOwnerWireGet(
+			(const ClusterR4CrOwnerWire *)(ut_send_payload + GCS_BLOCK_REPLY_PAYLOAD_TOTAL_SIZE),
+			&echoed));
+		UT_ASSERT(ClusterR4CrOwnerEqual(&owner, &echoed));
+		UT_ASSERT_EQ(ut_forget_calls, 1);
+		UT_ASSERT_EQ(ut_leave_calls, 1);
+		UT_ASSERT(slot_is_canonical_free_with_generation(slot, 1));
+		UT_ASSERT(cluster_cr_server_test_r4_context_matches(0, false, 0, 0, NULL));
+	}
+}
+
+/* The page and typed receipts are produced by the real holder in another
+ * host process. Only that builder boundary is supplied here; the original
+ * server claim, shipment, route binding and cleanup execute unchanged. */
+static int
+peer_projection_ship(FILE *input, FILE *output)
+{
+	TestOwnerFullFixture fixture;
+	TestPeerFullFrame frame = { 0 };
+	ClusterLmsSharedState state;
+	ClusterLmsCrSlot *slot;
+	if (fread(&fixture, sizeof(fixture), 1, input) != 1 || !fixture.projection.valid)
+		return 1;
+	slot = prepare_worker0_claim(&state);
+	ut_projection_fixture = fixture;
+	ut_projection_pipeline = true;
+	slot->tag = fixture.tag;
+	slot->read_scn = fixture.read_scn;
+	slot->requester_backend = 1;
+	slot->r4.route_proof.tag = fixture.tag;
+	slot->r4.route_proof.read_scn = fixture.read_scn;
+	slot->r4.route_proof.expected_page_scn = 70;
+	slot->r4.slot_generation = 1000;
+	state.r4_controls.data_worker_incarnation[0] = 9000;
+	memcpy(slot->result_page, fixture.full.data, BLCKSZ);
+	slot->r4.copied_page_lsn = 0;
+	if (!cluster_cr_server_test_r4_claim_queued(0) || !cluster_cr_server_test_r4_build_step(0)
+		|| !cluster_cr_server_test_r4_ship_terminal(0))
+		return 1;
+	if (ut_send_length != CLUSTER_R4_CR_FULL_PAYLOAD_SIZE
+		|| ((GcsBlockReplyHeader *)ut_send_payload)->status != GCS_BLOCK_REPLY_R4_CR_FULL
+		|| !slot_is_canonical_free_with_generation(slot, 1000) || ut_failed_count != 0)
+		return 1;
+	frame.fixture = fixture;
+	frame.length = ut_send_length;
+	memcpy(frame.bytes, ut_send_payload, frame.length);
+	return fwrite(&frame, sizeof(frame), 1, output) == 1 ? 0 : 1;
+}
+
+int
+main(int argc, char **argv)
+{
+	if (argc == 2 && strcmp(argv[1], "--peer-full-frame-fixture") == 0)
+		return peer_projection_ship(stdin, stdout);
+	UT_PLAN(58);
 	UT_RUN(test_normal_stop_cr_requires_initialized_actual_owner);
 	UT_RUN(test_normal_stop_cr_all_owned_states_not_recovery_drain);
 	UT_RUN(test_normal_stop_cr_original_terminal_must_release_local_context);
@@ -3338,6 +3769,8 @@ main(void)
 	UT_RUN(test_r4_lmon_reclaim_refuses_unproved_or_legacy_slot_without_mutation);
 	UT_RUN(test_r4_worker0_claim_all_local_uses_token_without_peer_matcher);
 	UT_RUN(test_r4_worker0_build_step_publishes_ready_full);
+	UT_RUN(test_r4_worker0_pending_keeps_building_until_final_full);
+	UT_RUN(test_r4_worker0_pending_with_reason_fails_closed);
 	UT_RUN(test_r4_worker0_build_step_publishes_one_need_undo);
 	UT_RUN(test_r4_worker0_query_cancel_terminalizes_exact_building_slot);
 	UT_RUN(test_r4_worker0_foreign_undo_requests_origin_selection_without_local_scur);
@@ -3364,6 +3797,10 @@ main(void)
 	UT_RUN(test_r4_worker0_terminal_hard_error_closes_data_peer_before_cleanup);
 	UT_RUN(test_all_four_legacy_submitters_use_common_reserver);
 	UT_RUN(test_r4_protocol_detail_budget_never_changes_terminal);
+	UT_RUN(test_owner_challenge_survives_holder_full_and_cancel_terminal_cleanup);
+	UT_RUN(test_peer_operation_original_enqueue_and_landing_publish_exact_ready);
+	UT_RUN(test_peer_operation_landing_rejects_changed_context_and_payload);
+	UT_RUN(test_peer_operation_ready_cleanup_and_cancel_forget_both_values);
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;
 }

@@ -74,10 +74,12 @@
 #include "cluster/cluster_lms_shard.h" /* PGRAC: spec-7.3 P2-1 — tag->worker shard */
 #include "cluster/cluster_multixact_current_wire.h"
 #include "cluster/cluster_multixact_range.h"
+#include "cluster/cluster_multixact_operation_wire.h"
 #include "cluster/cluster_mxid_stripe.h" /* cluster_mxid_is_mine (spec-7.1 D3-b) */
 #include "cluster/cluster_scn.h" /* cluster_scn_current (spec-7.1a authority_scn co-sample) */
 #include "cluster/cluster_semantic_activation.h"
 #include "cluster/cluster_shmem.h"
+#include "cluster/cluster_sf_dep.h"
 #include "cluster/cluster_conf.h"		/* CLUSTER_MAX_NODES (D4-6 owner range) */
 #include "cluster/cluster_tt_durable.h" /* resolve_by_xid (D-i4 complete scan) */
 #include "cluster/cluster_tt_status.h"
@@ -128,6 +130,11 @@ typedef struct ClusterR4CrWorkerContext {
 	uint32 expected_foreign_physical_generation;
 	bool foreign_physical_generation_frozen;
 	uint8 reserved[2];
+	ClusterR4CrOwnerChallenge requester_owner;
+	ClusterR4OperationContextWire foreign_operation;
+	ClusterR4CrRouteProof foreign_route;
+	uint32 foreign_capability_generation;
+	int32 foreign_origin_node;
 } ClusterR4CrWorkerContext;
 
 /* Immutable finite diagnostic events; never consulted by the slot owner. */
@@ -227,6 +234,25 @@ cr_server_r4_identity_open_matches(const ClusterSemanticAdmissionToken *admissio
 		return cr_server_r4_local_open_generation_matches(admission, stored_generation);
 	return cluster_semantic_activation_peer_open_matches(
 		admission, identity_node, CR_SERVER_R4_REQUIRED_HELLO_CAPS, stored_generation);
+}
+
+/* Connection samples are process-local observations, never peer authority
+ * caches. The original dependency and its route remain the only consumer. */
+static bool
+cr_server_r4_peer_dependency_current(const ClusterLmsCrSlot *slot,
+									 const ClusterR4CrWorkerContext *context)
+{
+	uint32 generation = 0;
+	bool optional = false;
+	return context->foreign_origin_node == slot->r4.foreign_origin_node
+		   && memcmp(&context->foreign_route, &slot->r4.route_proof, sizeof(context->foreign_route))
+				  == 0
+		   && cluster_sf_peer_capability_family_sample(context->foreign_origin_node,
+													   CR_SERVER_R4_REQUIRED_HELLO_CAPS, 0,
+													   &optional, &generation)
+		   && generation != 0 && generation == context->foreign_capability_generation
+		   && cr_server_r4_identity_open_matches(&context->admission, context->foreign_origin_node,
+												 generation);
 }
 
 const char *
@@ -673,7 +699,7 @@ cluster_lms_cr_submit_r4(const ClusterR4CrForwardPayload *forward,
 {
 	ClusterLmsSharedState *lms_state;
 	ClusterLmsCrSlot *slot = NULL;
-	ClusterR4CrRouteProof route_proof;
+	ClusterR4CrRouteProof route_proof = { 0 };
 	ClusterBufmgrGcsCopyRefusal copy_refusal = CLUSTER_BUFMGR_GCS_COPY_REFUSAL_NONE;
 	XLogRecPtr copied_page_lsn = InvalidXLogRecPtr;
 	SCN copied_page_scn = InvalidScn;
@@ -721,12 +747,14 @@ cluster_lms_cr_submit_r4(const ClusterR4CrForwardPayload *forward,
 
 	read_scn = GcsBlockForwardPayloadGetExpectedPiWatermarkScn(&forward->base);
 	if (!SCN_VALID(read_scn)
+		|| !ClusterR4CrOwnerWireGet(&forward->requester_owner, &route_proof.requester_owner)
+		|| !ClusterR4CrOwnerForRequester(&route_proof.requester_owner,
+										 forward->base.original_requester_node)
 		|| !ClusterR4ForwardExtensionGetCrProof(
 			&forward->extension, forward->base.epoch, &master_authority_generation,
 			&master_resource_transition_count, &copied_page_scn))
 		return CLUSTER_CR_BUILD_FAIL_CLOSED;
 
-	memset(&route_proof, 0, sizeof(route_proof));
 	route_proof.tag = forward->base.tag;
 	route_proof.read_scn = read_scn;
 	route_proof.formation_epoch = forward->base.epoch;
@@ -1032,6 +1060,8 @@ cr_server_r4_queued_identity_valid(const ClusterLmsCrSlot *slot,
 		|| slot->reply_master_node != slot->r4.route_proof.real_master_node
 		|| slot->r4.route_proof.selected_holder_node != cluster_node_id || slot->requester_node < 0
 		|| slot->requester_node >= RESOURCE_X_PROTOCOL_NODE_LIMIT || slot->requester_backend <= 0
+		|| !ClusterR4CrOwnerForRequester(&slot->r4.route_proof.requester_owner,
+										 slot->requester_node)
 		|| slot->reply_master_node < 0 || slot->reply_master_node >= RESOURCE_X_PROTOCOL_NODE_LIMIT
 		|| slot->transition_id != (uint8)PCM_TRANS_N_TO_S
 		|| slot->r4.requester_capability_generation == 0
@@ -1123,6 +1153,7 @@ cr_server_r4_claim_queued(uint32 slot_index)
 	context->requester_node = slot->requester_node;
 	context->requester_backend_id = slot->requester_backend;
 	context->request_id = slot->request_id;
+	context->requester_owner = slot->r4.route_proof.requester_owner;
 	context->admission = admission;
 	pg_write_barrier();
 	context->in_use = true;
@@ -1155,7 +1186,8 @@ cr_server_r4_terminalize_build_error(uint32 slot_index, ClusterLmsCrSlot *slot,
 		|| slot->r4.owner.builder_pid != MyProcPid || slot->r4.owner.builder_worker_id != 0
 		|| slot->requester_node != key->requester_node
 		|| slot->requester_backend != key->requester_backend_id
-		|| slot->request_id != key->request_id)
+		|| slot->request_id != key->request_id
+		|| !ClusterR4CrOwnerEqual(&key->requester_owner, &slot->r4.route_proof.requester_owner))
 		return false;
 
 	if (sqlerrcode == ERRCODE_QUERY_CANCELED) {
@@ -1168,6 +1200,7 @@ cr_server_r4_terminalize_build_error(uint32 slot_index, ClusterLmsCrSlot *slot,
 
 	memset(slot->result_page, 0, sizeof(slot->result_page));
 	memset(slot->foreign_undo_page, 0, sizeof(slot->foreign_undo_page));
+	memset(&slot->r4.peer_operation, 0, sizeof(slot->r4.peer_operation));
 	cluster_cr_build_on_holder_forget(slot_index, key->slot_generation);
 	context->builder_forgotten = true;
 	slot->r4.terminal_reason = (uint8)reason;
@@ -1213,6 +1246,7 @@ cr_server_r4_build_step(uint32 slot_index)
 		|| context->builder_incarnation != slot->r4.owner.builder_incarnation
 		|| context->requester_node != slot->requester_node
 		|| context->requester_backend_id != slot->requester_backend
+		|| !ClusterR4CrOwnerEqual(&context->requester_owner, &slot->r4.route_proof.requester_owner)
 		|| context->request_id != slot->request_id)
 		return false;
 	if (foreign_undo_ready) {
@@ -1234,6 +1268,8 @@ cr_server_r4_build_step(uint32 slot_index)
 			|| slot->epoch != slot->r4.route_proof.formation_epoch
 			|| !BufferTagsEqual(&slot->tag, &slot->r4.route_proof.tag)
 			|| slot->read_scn != slot->r4.route_proof.read_scn
+			|| (context->foreign_operation.bytes[0] != 0
+				&& !cr_server_r4_peer_dependency_current(slot, context))
 			|| !context->foreign_physical_generation_frozen
 			|| context->expected_foreign_physical_generation == UINT32_MAX
 			|| slot->r4.foreign_request_id == 0 || slot->r4.foreign_wrap > TT_WRAP_MAX
@@ -1257,12 +1293,13 @@ cr_server_r4_build_step(uint32 slot_index)
 
 	PG_TRY();
 	{
-		step_result = cluster_cr_build_on_holder_step(
+		step_result = cluster_cr_build_on_holder_step_admitted(
 			slot_index, key.slot_generation, foreign_undo_ready, &slot->r4, slot->result_page,
-			slot->foreign_undo_page, &step_reason);
+			slot->foreign_undo_page, &context->admission, &step_reason);
 		reason = step_reason;
 		if (foreign_undo_ready) {
 			memset(slot->foreign_undo_page, 0, BLCKSZ);
+			memset(&slot->r4.peer_operation, 0, sizeof(slot->r4.peer_operation));
 			context->foreign_physical_generation_frozen = false;
 			context->expected_foreign_physical_generation = 0;
 		}
@@ -1302,6 +1339,12 @@ cr_server_r4_build_step(uint32 slot_index)
 		if (reason == CLUSTER_CR_BUILD_NONE
 			|| cluster_cr_build_result_for_reason(reason) != CLUSTER_CR_BUILD_FAIL_CLOSED)
 			reason = CLUSTER_CR_BUILD_PROTOCOL;
+		terminal_state = CLUSTER_LMS_CR_R4_READY_FAIL;
+		break;
+	case CLUSTER_R4_CR_STEP_PENDING:
+		if (reason == CLUSTER_CR_BUILD_NONE)
+			return false; /* original BUILDING; next worker tick polls again */
+		reason = CLUSTER_CR_BUILD_PROTOCOL;
 		terminal_state = CLUSTER_LMS_CR_R4_READY_FAIL;
 		break;
 	case CLUSTER_R4_CR_STEP_NEED_UNDO:
@@ -1361,6 +1404,7 @@ cr_server_r4_foreign_request_valid(uint32 slot_index, const ClusterLmsCrSlot *sl
 		|| context->builder_incarnation != slot->r4.owner.builder_incarnation
 		|| context->requester_node != slot->requester_node
 		|| context->requester_backend_id != slot->requester_backend
+		|| !ClusterR4CrOwnerEqual(&context->requester_owner, &slot->r4.route_proof.requester_owner)
 		|| context->request_id != slot->request_id
 		|| (slot->epoch == 0 && cluster_conf_node_count() != 4)
 		|| slot->epoch != context->admission.formation_epoch
@@ -1405,7 +1449,10 @@ cr_server_r4_send_foreign_undo(uint32 slot_index)
 {
 	ClusterLmsCrSlot *slot;
 	ClusterR4CrWorkerContext *context;
-	ClusterR4CrForwardPayload forward;
+	ClusterR4InternalForwardPayload forward;
+	ClusterR4OperationForwardPayload operation_frame;
+	ClusterR4OperationRequest operation_request;
+	bool has_operation;
 	ClusterTxLocator locator;
 	ClusterICSendResult send_result;
 	uint32 request_generation;
@@ -1462,6 +1509,30 @@ cr_server_r4_send_foreign_undo(uint32 slot_index)
 													 CLUSTER_CR_BUILD_PROTOCOL);
 	}
 
+	has_operation = slot->r4.foreign_operation.bytes[0] != 0;
+	if (has_operation
+		&& !ClusterR4OperationContextDecode(&slot->r4.foreign_operation, &operation_request))
+		return cr_server_r4_publish_foreign_terminal(slot, CLUSTER_LMS_CR_R4_NEED_UNDO,
+													 CLUSTER_LMS_CR_R4_READY_FAIL,
+													 CLUSTER_CR_BUILD_PROTOCOL);
+	context->foreign_operation = slot->r4.foreign_operation;
+	if (has_operation) {
+		bool optional = false;
+		context->foreign_route = slot->r4.route_proof;
+		context->foreign_origin_node = slot->r4.foreign_origin_node;
+		if (!cluster_sf_peer_capability_family_sample(
+				context->foreign_origin_node, CR_SERVER_R4_REQUIRED_HELLO_CAPS, 0, &optional,
+				&context->foreign_capability_generation)
+			|| !cr_server_r4_peer_dependency_current(slot, context)
+			|| !cluster_semantic_activation_recheck(&context->admission))
+			return cr_server_r4_publish_foreign_terminal(slot, CLUSTER_LMS_CR_R4_NEED_UNDO,
+														 CLUSTER_LMS_CR_R4_READY_FAIL,
+														 CLUSTER_CR_BUILD_PROTOCOL);
+		memcpy(operation_frame.bytes, &forward, sizeof(forward));
+		memcpy(operation_frame.bytes + sizeof(forward), &slot->r4.foreign_operation,
+			   sizeof(slot->r4.foreign_operation));
+	}
+
 	expected = CLUSTER_LMS_CR_R4_NEED_UNDO;
 	if (!pg_atomic_compare_exchange_u32(&slot->state, &expected, CLUSTER_LMS_CR_R4_UNDO_INFLIGHT))
 		return false;
@@ -1480,8 +1551,10 @@ cr_server_r4_send_foreign_undo(uint32 slot_index)
 	pg_read_barrier();
 	context->foreign_reply_deadline
 		= TimestampTzPlusMilliseconds(GetCurrentTimestamp(), Max(cluster_gcs_reply_timeout_ms, 1));
-	send_result = cluster_ic_send_envelope(PGRAC_IC_MSG_GCS_BLOCK_FORWARD,
-										   slot->r4.foreign_origin_node, &forward, sizeof(forward));
+	send_result = cluster_ic_send_envelope(
+		PGRAC_IC_MSG_GCS_BLOCK_FORWARD, slot->r4.foreign_origin_node,
+		has_operation ? (const void *)&operation_frame : (const void *)&forward,
+		has_operation ? sizeof(operation_frame) : sizeof(forward));
 	cluster_gcs_block_note_send_outcome(GCS_BLOCK_SEND_FAMILY_FORWARD, send_result);
 	switch (send_result) {
 	case CLUSTER_IC_SEND_DONE:
@@ -1526,7 +1599,18 @@ cr_server_r4_foreign_landing_key_valid(uint32 slot_index, ClusterLmsCrSlot *slot
 		   && cr_server_bytes_zero(slot->r4.owner.reserved, sizeof(slot->r4.owner.reserved))
 		   && context->requester_node == slot->requester_node
 		   && context->requester_backend_id == slot->requester_backend
+		   && ClusterR4CrOwnerEqual(&context->requester_owner,
+									&slot->r4.route_proof.requester_owner)
 		   && context->request_id == slot->request_id
+		   && memcmp(&context->foreign_operation, &slot->r4.foreign_operation,
+					 sizeof(context->foreign_operation))
+				  == 0
+		   && cr_server_bytes_zero(&slot->r4.peer_operation, sizeof(slot->r4.peer_operation))
+		   && (context->foreign_operation.bytes[0] == 0
+			   || (memcmp(&context->foreign_route, &slot->r4.route_proof,
+						  sizeof(context->foreign_route))
+					   == 0
+				   && context->foreign_origin_node == slot->r4.foreign_origin_node))
 		   && slot->r4.foreign_request_id
 				  == cluster_cr_r4_dependency_request_id(slot_index, context->slot_generation,
 														 slot->r4.build_steps)
@@ -1545,11 +1629,11 @@ cr_server_r4_foreign_landing_key_valid(uint32 slot_index, ClusterLmsCrSlot *slot
 		   && cr_server_bytes_zero(slot->r4.reserved, sizeof(slot->r4.reserved));
 }
 
-bool
-cluster_cr_server_r4_land_foreign_undo(const ClusterICEnvelope *env,
-									   const GcsBlockReplyHeader *header,
-									   const char undo_page[BLCKSZ],
-									   const ClusterGcsUndoAuthTrailer *undo_auth)
+static bool
+cr_server_r4_land_undo_internal(const ClusterICEnvelope *env, const GcsBlockReplyHeader *header,
+								const char undo_page[BLCKSZ],
+								const ClusterGcsUndoAuthTrailer *undo_auth,
+								const ClusterR4PeerOperationWire *peer_wire)
 {
 	ClusterLmsCrSlot *slot;
 	ClusterR4CrWorkerContext *context;
@@ -1578,6 +1662,7 @@ cluster_cr_server_r4_land_foreign_undo(const ClusterICEnvelope *env,
 		|| env->payload_length
 			   != GCS_BLOCK_REPLY_PAYLOAD_TOTAL_SIZE
 					  + (refusal ? 0 : (uint32)sizeof(ClusterGcsUndoAuthTrailer))
+					  + (peer_wire != NULL ? sizeof(*peer_wire) : 0)
 		|| env->dest_node_id != (uint32)cluster_node_id || env->epoch != header->epoch
 		|| (!refusal && header->status != (uint8)GCS_BLOCK_REPLY_R4_UNDO_DATA_RESULT)
 		|| header->requester_backend_id != CLUSTER_GCS_BLOCK_R4_INTERNAL_ENDPOINT
@@ -1592,7 +1677,10 @@ cluster_cr_server_r4_land_foreign_undo(const ClusterICEnvelope *env,
 					: header->page_lsn == InvalidXLogRecPtr)
 		|| header->request_id == 0
 		|| (!refusal && !GcsBlockReplyHeaderGetR4UndoGeneration(header, &physical_generation))
-		|| header->checksum != cluster_gcs_block_compute_checksum(undo_page))
+		|| (refusal && peer_wire != NULL)
+		|| header->checksum
+			   != (peer_wire != NULL ? ClusterR4OperationChecksum(undo_page, undo_auth, peer_wire)
+									 : cluster_gcs_block_compute_checksum(undo_page)))
 		return false;
 
 	slot_index = (uint32)(header->request_id & (CLUSTER_LMS_CR_SLOTS - 1));
@@ -1618,8 +1706,13 @@ cluster_cr_server_r4_land_foreign_undo(const ClusterICEnvelope *env,
 	authority_scn = refusal ? InvalidScn : (SCN)ClusterGcsUndoAuthTrailerGetAuthorityScn(undo_auth);
 	if (!refusal
 		&& (!SCN_VALID(authority_scn) || scn_time_cmp(authority_scn, slot->read_scn) < 0
-			|| !cluster_cr_r4_extract_resident_record(undo_page, &locator, record.data,
-													  &record_length, &canonical_locator)
+			|| !(peer_wire != NULL
+					 ? cluster_r4_peer_operation_extract(
+						   &context->foreign_operation, peer_wire, &locator,
+						   context->admission.record_generation, undo_page, record.data,
+						   &record_length, &canonical_locator)
+					 : cluster_cr_r4_extract_resident_record(undo_page, &locator, record.data,
+															 &record_length, &canonical_locator))
 			|| record_length == 0 || canonical_locator.uba.raw[0] != locator.uba.raw[0]
 			|| canonical_locator.uba.raw[1] != locator.uba.raw[1]
 			|| canonical_locator.xid != locator.xid
@@ -1642,6 +1735,8 @@ cluster_cr_server_r4_land_foreign_undo(const ClusterICEnvelope *env,
 	if (receive_admission.record_generation != frozen_context.admission.record_generation
 		|| receive_admission.formation_epoch != header->epoch
 		|| !cluster_semantic_activation_recheck(&receive_admission)
+		|| (context->foreign_operation.bytes[0] != 0
+			&& !cr_server_r4_peer_dependency_current(slot, context))
 		|| !cr_server_r4_foreign_landing_key_valid(slot_index, slot, context, &frozen_context))
 		goto out;
 
@@ -1661,6 +1756,8 @@ cluster_cr_server_r4_land_foreign_undo(const ClusterICEnvelope *env,
 	context->expected_foreign_physical_generation = physical_generation;
 	context->foreign_physical_generation_frozen = true;
 	memcpy(slot->foreign_undo_page, undo_page, BLCKSZ);
+	if (peer_wire != NULL)
+		slot->r4.peer_operation = *peer_wire;
 	slot->r4.foreign_wrap = canonical_locator.tt_wrap;
 	slot->r4.origin_live_hwm_lsn = header->page_lsn;
 	slot->r4.origin_tt_generation = tt_generation;
@@ -1677,6 +1774,27 @@ out:
 	if (landed)
 		cr_server_wake_lms();
 	return landed;
+}
+
+bool
+cluster_cr_server_r4_land_peer_operation(const ClusterICEnvelope *env,
+										 const GcsBlockReplyHeader *header,
+										 const char undo_page[BLCKSZ],
+										 const ClusterGcsUndoAuthTrailer *undo_auth,
+										 const ClusterR4PeerOperationWire *peer_wire)
+{
+	if (env == NULL || env->payload_length != CLUSTER_R4_OPERATION_REPLY_SIZE || peer_wire == NULL)
+		return false;
+	return cr_server_r4_land_undo_internal(env, header, undo_page, undo_auth, peer_wire);
+}
+
+bool
+cluster_cr_server_r4_land_foreign_undo(const ClusterICEnvelope *env,
+									   const GcsBlockReplyHeader *header,
+									   const char undo_page[BLCKSZ],
+									   const ClusterGcsUndoAuthTrailer *undo_auth)
+{
+	return cr_server_r4_land_undo_internal(env, header, undo_page, undo_auth, NULL);
 }
 
 static bool
@@ -1709,7 +1827,11 @@ cr_server_r4_ship_terminal(uint32 slot_index)
 {
 	ClusterLmsCrSlot *slot;
 	ClusterR4CrWorkerContext *context;
-	char frame[GCS_BLOCK_REPLY_PAYLOAD_TOTAL_SIZE];
+	char frame[CLUSTER_R4_CR_FULL_PAYLOAD_SIZE];
+	uint32 frame_size = CLUSTER_R4_CR_REPLY_PAYLOAD_SIZE;
+	ClusterR4ProjectionWire *projection
+		= (ClusterR4ProjectionWire *)(frame + CLUSTER_R4_CR_REPLY_PAYLOAD_SIZE);
+	unsigned projection_count = 0;
 	GcsBlockReplyHeader *header = (GcsBlockReplyHeader *)frame;
 	ClusterICEnvelope envelope;
 	ClusterICSendResult send_result;
@@ -1758,6 +1880,7 @@ cr_server_r4_ship_terminal(uint32 slot_index)
 		|| context->builder_incarnation != slot->r4.owner.builder_incarnation
 		|| context->requester_node != slot->requester_node
 		|| context->requester_backend_id != slot->requester_backend
+		|| !ClusterR4CrOwnerEqual(&context->requester_owner, &slot->r4.route_proof.requester_owner)
 		|| context->request_id != slot->request_id)
 		return false;
 
@@ -1769,6 +1892,10 @@ cr_server_r4_ship_terminal(uint32 slot_index)
 	pg_read_barrier();
 
 	memset(frame, 0, sizeof(frame));
+	if (!ClusterR4CrOwnerWireSet(
+			(ClusterR4CrOwnerWire *)(frame + GCS_BLOCK_REPLY_PAYLOAD_TOTAL_SIZE),
+			&context->requester_owner))
+		return cr_server_r4_release_terminal(slot_index, slot_generation);
 	header->request_id = slot->request_id;
 	header->epoch = slot->epoch;
 	header->sender_node = cluster_node_id;
@@ -1781,6 +1908,45 @@ cr_server_r4_ship_terminal(uint32 slot_index)
 		memcpy(frame + sizeof(*header), slot->result_page, BLCKSZ);
 	}
 	header->checksum = cluster_gcs_block_compute_checksum(frame + sizeof(*header));
+	if (terminal_state == CLUSTER_LMS_CR_R4_READY_FULL) {
+		ClusterR4ProjectionBinding binding = { 0 };
+		const ClusterR4CrRouteProof *route = &slot->r4.route_proof;
+		binding.tag = route->tag;
+		binding.read_scn = route->read_scn;
+		binding.request_id = slot->request_id;
+		binding.formation_epoch = route->formation_epoch;
+		binding.activation_generation = route->activation_generation;
+		binding.master_generation = route->master_authority_generation;
+		binding.master_transition = route->master_resource_transition_count;
+		binding.expected_page_scn = route->expected_page_scn;
+		binding.master = route->real_master_node;
+		binding.holder = route->selected_holder_node;
+		binding.requester = slot->requester_node;
+		binding.backend = slot->requester_backend;
+		binding.slot_generation = slot_generation;
+		binding.builder_incarnation = context->builder_incarnation;
+		binding.admission_generation = context->admission.record_generation;
+		binding.capability_generation = slot->r4.requester_capability_generation;
+		binding.page_lsn = header->page_lsn;
+		memcpy(binding.owner, frame + GCS_BLOCK_REPLY_PAYLOAD_TOTAL_SIZE, 40);
+		if (context->builder_forgotten
+			|| !cluster_cr_build_on_holder_projection(
+				slot_index, slot_generation, slot->requester_node, &slot->r4, slot->result_page,
+				projection, &projection_count)
+			|| !ClusterR4ProjectionSeal(projection, projection_count, &binding, header,
+										frame + sizeof(*header))) {
+			terminal_state = CLUSTER_LMS_CR_R4_READY_FAIL;
+			terminal_reason = CLUSTER_CR_BUILD_BAD_UNDO;
+			slot->r4.terminal_reason = terminal_reason;
+			header->status = GCS_BLOCK_REPLY_R4_DENIED;
+			header->page_lsn = 0;
+			memset(frame + sizeof(*header), 0, BLCKSZ);
+			memset(projection, 0, sizeof(*projection));
+			header->checksum = cluster_gcs_block_compute_checksum(frame + sizeof(*header));
+		} else
+			frame_size = CLUSTER_R4_CR_FULL_PAYLOAD_SIZE;
+	}
+
 	if (!cr_server_r4_identity_open_matches(&context->admission, slot->requester_node,
 											slot->r4.requester_capability_generation)
 		|| !cluster_semantic_activation_recheck(&context->admission))
@@ -1793,6 +1959,8 @@ cr_server_r4_ship_terminal(uint32 slot_index)
 		terminal_state = CLUSTER_LMS_CR_R4_READY_RETRY;
 		terminal_reason = CLUSTER_CR_BUILD_HOLDER_MOVED;
 		slot->r4.terminal_reason = (uint8)terminal_reason;
+		frame_size = CLUSTER_R4_CR_REPLY_PAYLOAD_SIZE;
+		memset(projection, 0, sizeof(*projection));
 		header->status = (uint8)GCS_BLOCK_REPLY_R4_RETRYABLE_HOLDER_MOVED;
 		header->page_lsn = 0;
 		memset(frame + sizeof(*header), 0, BLCKSZ);
@@ -1807,14 +1975,14 @@ cr_server_r4_ship_terminal(uint32 slot_index)
 	if (slot->requester_node == cluster_node_id) {
 		if (!cluster_ic_envelope_build(&envelope, PGRAC_IC_MSG_GCS_BLOCK_REPLY,
 									   (uint32)cluster_node_id, (uint32)cluster_node_id, frame,
-									   sizeof(frame)))
+									   frame_size))
 			send_result = CLUSTER_IC_SEND_HARD_ERROR;
 		else
 			send_result = cluster_ic_dispatch_send_result(
 				cluster_ic_dispatch_envelope(&envelope, frame, cluster_node_id));
 	} else
 		send_result = cluster_ic_send_envelope(PGRAC_IC_MSG_GCS_BLOCK_REPLY, slot->requester_node,
-											   frame, sizeof(frame));
+											   frame, frame_size);
 	cluster_gcs_block_note_send_outcome(GCS_BLOCK_SEND_FAMILY_REPLY, send_result);
 	switch (send_result) {
 	case CLUSTER_IC_SEND_DONE:
@@ -1921,6 +2089,7 @@ cluster_cr_server_test_r4_freeze_foreign_generation(uint32 slot_index, uint32 ph
 		|| context->builder_incarnation != slot->r4.owner.builder_incarnation
 		|| context->requester_node != slot->requester_node
 		|| context->requester_backend_id != slot->requester_backend
+		|| !ClusterR4CrOwnerEqual(&context->requester_owner, &slot->r4.route_proof.requester_owner)
 		|| context->request_id != slot->request_id)
 		return false;
 	context->expected_foreign_physical_generation = physical_generation;
@@ -1964,6 +2133,8 @@ cluster_cr_server_test_r4_context_matches(uint32 slot_index, bool expect_present
 		   && context->builder_incarnation == builder_incarnation
 		   && context->requester_node == slot->requester_node
 		   && context->requester_backend_id == slot->requester_backend
+		   && ClusterR4CrOwnerEqual(&context->requester_owner,
+									&slot->r4.route_proof.requester_owner)
 		   && context->request_id == slot->request_id
 		   && memcmp(&context->admission, admission, sizeof(*admission)) == 0;
 }
@@ -4037,11 +4208,12 @@ cluster_lms_cr_drain(void)
 	/* M4 Candidate-2 origin work shares this existing worker-0 tick and is
 	 * process-local, so it must progress even when the legacy CR table is
 	 * absent. */
-	cluster_gcs_block_r4_tx_resolve_drain();
+	if (!cluster_cr_build_on_holder_origin_active())
+		cluster_gcs_block_r4_tx_resolve_drain();
 	cr_server_r4_maintain_dependencies();
 	origin_active = cluster_gcs_block_r4_tx_resolve_active();
 	cr_server_trace_origin_gate(origin_active);
-	if (origin_active) {
+	if (origin_active && !cluster_cr_build_on_holder_origin_active()) {
 		cr_server_r4_note_origin_deferral();
 		return;
 	}
@@ -4074,6 +4246,11 @@ cluster_lms_cr_drain(void)
 			(void)cr_server_r4_ship_terminal((uint32)i);
 		}
 	}
+
+	/* Original origin and legacy consumers cannot enter another current
+	 * acquisition while the operation reader retains this process's turn. */
+	if (origin_active || cluster_cr_build_on_holder_origin_active())
+		return;
 
 	/*
 	 * A complete-TT legacy verdict may perform a synchronous durable scan.
@@ -4278,6 +4455,25 @@ cluster_cr_server_current_mx_build_proof_page(
 	page->header.wire_length = (uint16)wire_length;
 	page->header.result = (uint8)CMX_RESOLVE_OK;
 	return CMX_RESOLVE_OK;
+}
+
+ClusterMxResolveResult
+cluster_cr_server_current_mx_build_operation_proof_page(
+	uint16 source, const ClusterCurrentMxOperationForwardV6 *request,
+	ClusterMxResolveResult result, uint32 capability,
+	const ClusterCurrentMemberOperationProof *proofs, uint16 count,
+	const ClusterCurrentUpdaterProof *updater, ClusterCurrentMxOperationReplyPageV6 *page)
+{
+	const ClusterCurrentUpdaterProof *published_updater = NULL;
+
+	if (result == CMX_RESOLVE_OK && request != NULL
+		&& request->prefix.body_kind == CLUSTER_CURRENT_MX_PROOF_BODY_UPDATER_CHALLENGE)
+		published_updater = updater;
+	if (!cluster_multixact_operation_wire_encode_reply(request, source,
+			request != NULL ? request->prefix.epoch : 0, result, proofs, count,
+			published_updater, capability, page))
+		return CMX_RESOLVE_UNKNOWN;
+	return result;
 }
 
 #ifdef USE_CLUSTER_UNIT

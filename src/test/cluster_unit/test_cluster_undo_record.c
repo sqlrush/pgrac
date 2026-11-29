@@ -42,9 +42,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "access/htup_details.h"
 #include "access/twophase.h"
 #include "access/xlog.h"
 #include "cluster/cluster_conf.h"
+#include "cluster/cluster_savepoint.h"
+#include "cluster/cluster_inject.h"
 #include "cluster/cluster_shmem.h"
 #include "cluster/cluster_undo_gcs.h"
 #include "cluster/cluster_undo_format.h"
@@ -56,6 +59,7 @@
 #include "cluster/storage/cluster_shared_fs.h"
 #include "cluster/storage/cluster_undo_alloc.h"
 #include "cluster/storage/cluster_undo_block0_current.h"
+#include "cluster/storage/cluster_undo_buf.h"
 #include "cluster/cluster_undo_smgr.h"
 #include "storage/backendid.h"
 #include "storage/fd.h"
@@ -70,6 +74,9 @@
 #include "unit_test.h"
 
 UT_DEFINE_GLOBALS();
+
+#include "test_cluster_undo_operation.inc"
+#include "test_cluster_undo_rollback.inc"
 
 /* Let the exact parent caller run, so missing observations are behavioral
  * failures rather than an absent-type compile failure. */
@@ -107,7 +114,70 @@ typedef enum ClusterCtrcPreparePath {
 
 /* Compile the exact owner, including its backend-local reservation, without
  * exposing test-only product APIs.  Section GC retains only exercised paths. */
+#define RESERVE_TEST_MAX 40
+static ClusterSavepointOperation reserve_test_operations[RESERVE_TEST_MAX];
+static bool reserve_test_scope_valid, reserve_test_mode;
+static int reserve_test_refs, reserve_test_pins, reserve_test_io;
+static PGAlignedBlock reserve_test_images[2];
+static int reserve_test_wal, reserve_test_installs;
+static uint16 reserve_test_wal_slots[2];
+static bool reserve_test_fail_lock, reserve_test_throw_wal;
+static int reserve_test_throw_wal_at;
+static UBA reserve_test_head_during_wal;
+static bool reserve_test_invalidate_scope_after_lock, reserve_test_expire_at_pin;
+static PGPROC reserve_test_proc;
+static bool pending_test_mode, pending_test_pin_fail, pending_test_wrong_slot;
+static bool pending_test_scope_drift, pending_test_current_drift, pending_test_modifier_drift;
+static bool pending_test_head_drift, pending_test_wal_throw, pending_test_wal_invalid;
+static bool pending_test_install_throw;
+static int pending_test_wal_calls, pending_test_install_calls;
+static PGAlignedBlock pending_test_wal_image;
+static uint16 pending_test_record_offset, pending_test_slot_offset;
+static bool head_pipeline_test_mode;
+static int head_pipeline_test_reads, head_pipeline_test_drift, head_pipeline_test_tt_mode;
+static int head_pipeline_test_tt_calls;
+static XLogRecPtr head_pipeline_test_flushed;
+static void head_pipeline_test_after_pin(ClusterUndoBufPin *pin);
+static bool cursor_test_mode;
+static int cursor_test_wal_calls, cursor_test_install_calls, cursor_test_flush_calls;
+static int cursor_test_throw_wal_at, cursor_test_throw_install_at;
+static int cursor_test_bad_cut_at, cursor_test_drift_pin, cursor_test_drift_kind;
+static bool cursor_test_flush_throw, cursor_test_flush_short;
+static XLogRecPtr cursor_test_last_lsn;
+static bool complete_test_mode;
+static bool rollback_driver_test_mode;
+static int rollback_driver_test_fault;
+static UBA rollback_driver_test_expected;
+static int rollback_driver_test_samples;
+static int rollback_driver_test_sample_fault;
+static void rollback_driver_test_after_head(void);
+static void rollback_driver_test_after_cursor(void);
+static bool precommit_test_mode, precommit_test_binding_missing, precommit_test_refuse_current;
+static int precommit_test_level = 1;
+static int precommit_test_pins, precommit_test_binding_calls;
+static int precommit_test_drift_at, precommit_test_drift_kind;
+static FullTransactionId precommit_test_top;
+static ClusterCanonicalTxnBinding precommit_test_binding;
+static void precommit_test_after_pin(void);
+static int complete_test_pins, complete_test_drift_at, complete_test_drift_kind;
+static int complete_test_flush_drift;
+static void complete_test_after_pin(void);
+static void complete_test_after_flush(void);
+static void complete_test_emit(const char *image, uint32 block, uint16 rec_off, uint16 rec_len,
+							   uint16 slot_off, uint16 slot_len);
+static void cursor_test_after_pin(ClusterUndoBufPin *pin);
+static XLogRecPtr cursor_test_emit(uint8 instance, uint32 segment, uint32 block, const char *image,
+								   XLogRecPtr old_lsn, uint16 rec_off, uint16 rec_len,
+								   uint16 slot_off, uint16 slot_len);
+static void pending_test_after_pin(ClusterUndoBufPin *pin);
+static XLogRecPtr pending_test_emit(uint8 instance, uint32 segment, uint32 block, const char *image,
+									XLogRecPtr old_lsn, uint16 rec_off, uint16 rec_len,
+									uint16 slot_off, uint16 slot_len);
+
+static uint32 reserve_test_active_segment(int node);
+#define cluster_undo_active_segment_for_node_or_create reserve_test_active_segment
 #include UNDO_RECORD_SOURCE_PATH
+#undef cluster_undo_active_segment_for_node_or_create
 
 /* Keep the drain predicate seam below, but run the real unchanged recycle
  * predicate on the producer's actual successor, not a test-side imitation. */
@@ -137,6 +207,8 @@ static int undo_test_stop_lock_depth;
 static uint32 undo_test_wait_event_info;
 static PGAlignedBlock undo_test_lifecycle_disk;
 static bool undo_test_publish_tt_after_block0_read;
+static bool undo_test_supply_reads_files;
+static void undo_test_segment_path(uint32 segment_id, char *path, size_t path_size);
 static TimestampTz receipt_clock_us;
 static TimestampTz receipt_clock_after_unref;
 static bool receipt_log_enabled;
@@ -179,6 +251,19 @@ static char receipt_error_detail[1024];
 static ClusterCtrcApplyResult receipt_apply_result = CLUSTER_CTRC_APPLY_APPLIED;
 static bool receipt_fail_sync_after_apply;
 static bool receipt_throw_apply;
+static bool receipt_zero_evidence;
+static bool receipt_evidence_valid = true;
+static unsigned receipt_after_apply_injection_hits;
+int cluster_injection_armed_count;
+
+void
+cluster_injection_run(const char *name)
+{
+	if (strcmp(name, "cluster-undo-ctrc-apply-return") != 0)
+		abort();
+	receipt_after_apply_injection_hits++;
+	ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR), errmsg("injected after shared return")));
+}
 
 
 char *DataDir = NULL;
@@ -300,8 +385,11 @@ errfinish(const char *filename pg_attribute_unused(), int lineno pg_attribute_un
 		if (receipt_fail_log_event != NULL && strstr(receipt_last_log, receipt_fail_log_event) != NULL)
 			siglongjmp(receipt_error_jump, 1);
 	}
-	if (receipt_trap_error && receipt_error_level >= ERROR)
+	if (receipt_trap_error && receipt_error_level >= ERROR) {
+		if (pending_test_mode && PG_exception_stack != NULL)
+			siglongjmp(*PG_exception_stack, 1);
 		siglongjmp(receipt_error_jump, 1);
+	}
 }
 
 int
@@ -385,6 +473,19 @@ cluster_undo_block0_current_live_owner_publication_recheck(
 bool
 cluster_undo_buf_lock_ref_conditional(int slot, uint32 segment_id, uint8 owner, uint32 block_no)
 {
+	if (reserve_test_mode) {
+		UT_ASSERT_EQ(slot, (int)block_no + 6);
+		UT_ASSERT_EQ(segment_id, 1);
+		UT_ASSERT_EQ(owner, 1);
+		if (reserve_test_fail_lock)
+			return false;
+		UT_ASSERT(!receipt_buffer_locked);
+		receipt_buffer_locked = true;
+		if (reserve_test_invalidate_scope_after_lock)
+			reserve_test_scope_valid = false;
+		return true;
+	}
+
 	UT_ASSERT_EQ(slot, 7);
 	UT_ASSERT_EQ(segment_id, 1);
 	UT_ASSERT_EQ(owner, 1);
@@ -401,6 +502,13 @@ cluster_undo_buf_lock_ref_conditional(int slot, uint32 segment_id, uint8 owner, 
 void
 cluster_undo_buf_unlock_ref(int slot)
 {
+	if (reserve_test_mode) {
+		UT_ASSERT(slot == 7 || slot == 8);
+		UT_ASSERT(receipt_buffer_locked);
+		receipt_buffer_locked = false;
+		return;
+	}
+
 	UT_ASSERT_EQ(slot, 7);
 	UT_ASSERT(receipt_buffer_locked);
 	receipt_buffer_locked = false;
@@ -409,6 +517,12 @@ cluster_undo_buf_unlock_ref(int slot)
 void
 cluster_undo_buf_unref_slot(int slot)
 {
+	if (reserve_test_mode) {
+		UT_ASSERT(slot == 7 || slot == 8);
+		UT_ASSERT(reserve_test_refs > 0);
+		reserve_test_refs--;
+		return;
+	}
 	UT_ASSERT_EQ(slot, 7);
 	receipt_unref_calls++;
 	if (receipt_clock_after_unref != 0)
@@ -419,6 +533,29 @@ void
 cluster_undo_buf_install_ref_locked(int slot, uint32 segment_id, uint8 owner, uint32 block_no,
 									const char image[BLCKSZ])
 {
+	if (reserve_test_mode) {
+		UT_ASSERT_EQ(slot, (int)block_no + 6);
+		UT_ASSERT_EQ(segment_id, 1);
+		UT_ASSERT_EQ(owner, 1);
+		UT_ASSERT(receipt_buffer_locked);
+		UT_ASSERT(block_no >= 1 && block_no <= 2);
+		memcpy(reserve_test_images[block_no - 1].data, image, BLCKSZ);
+		reserve_test_installs++;
+		if (cursor_test_mode) {
+			cursor_test_install_calls++;
+			UT_ASSERT_EQ(cursor_test_install_calls, cursor_test_wal_calls);
+			UT_ASSERT(CritSectionCount > 0);
+			if (cursor_test_install_calls == cursor_test_throw_install_at)
+				siglongjmp(*PG_exception_stack, 1);
+		} else if (pending_test_mode) {
+			pending_test_install_calls++;
+			UT_ASSERT_EQ(pending_test_wal_calls, 1);
+			UT_ASSERT(CritSectionCount > 0);
+			if (pending_test_install_throw)
+				siglongjmp(*PG_exception_stack, 1);
+		}
+		return;
+	}
 	UT_ASSERT_EQ(slot, 7);
 	UT_ASSERT_EQ(segment_id, 1);
 	UT_ASSERT_EQ(owner, 1);
@@ -434,6 +571,50 @@ cluster_undo_emit_block_write_multi(uint8 instance, uint32 segment_id, uint32 bl
 								 const char *image, XLogRecPtr old_lsn, uint16 rec_off,
 								 uint16 rec_len, uint16 slot_off, uint16 slot_len)
 {
+	if (cursor_test_mode)
+		return cursor_test_emit(instance, segment_id, block_no, image, old_lsn, rec_off, rec_len,
+								slot_off, slot_len);
+	if (pending_test_mode)
+		return pending_test_emit(instance, segment_id, block_no, image, old_lsn, rec_off, rec_len,
+								 slot_off, slot_len);
+	if (reserve_test_mode) {
+		const UndoBlockHeader *header = (const UndoBlockHeader *)image;
+
+		if (cluster_shared_config) {
+			UT_ASSERT(receipt_buffer_locked);
+			UT_ASSERT(MyProc != NULL && (MyProc->delayChkptFlags & DELAY_CHKPT_START) != 0);
+		} else
+			UT_ASSERT(!receipt_buffer_locked);
+
+		UT_ASSERT_EQ(instance, 1);
+		UT_ASSERT_EQ(segment_id, 1);
+		UT_ASSERT(block_no >= 1 && block_no <= 2);
+		if (cluster_shared_config) {
+			const UndoBlockHeader *before
+				= (const UndoBlockHeader *)reserve_test_images[block_no - 1].data;
+			UT_ASSERT_EQ(old_lsn, before->block_lsn);
+			UT_ASSERT_EQ(rec_off,
+						 before->magic == PGRAC_UNDO_BLOCK_MAGIC ? before->free_offset : 48);
+		} else {
+			UT_ASSERT_EQ(old_lsn, InvalidXLogRecPtr);
+			UT_ASSERT_EQ(rec_off, 48);
+		}
+		UT_ASSERT_EQ(rec_len, header->free_offset - rec_off);
+		UT_ASSERT_EQ(slot_off, 8192 - 8 * header->slot_count);
+		reserve_test_wal_slots[block_no - 1] = slot_len;
+		reserve_test_wal++;
+		if (!UBA_is_invalid(reserve_test_head_during_wal)) {
+			int index = -1;
+
+			UT_ASSERT(cluster_undo_local_head_ensure(1, 0, &index));
+			if (index >= 0)
+				cluster_undo_local_heads[index].head = reserve_test_head_during_wal;
+			reserve_test_head_during_wal = InvalidUba;
+		}
+		if (reserve_test_throw_wal || reserve_test_wal == reserve_test_throw_wal_at)
+			siglongjmp(*PG_exception_stack, 1);
+		return 500 + reserve_test_wal;
+	}
 	UT_ASSERT(cluster_shared_config);
 	UT_ASSERT(receipt_buffer_locked);
 	UT_ASSERT(MyProc != NULL && (MyProc->delayChkptFlags & DELAY_CHKPT_START) != 0);
@@ -459,6 +640,12 @@ void
 cluster_undo_buf_install_wal_ref_locked(int slot, uint32 segment_id, uint8 owner,
 									  uint32 block_no, const char image[BLCKSZ], XLogRecPtr wal_lsn)
 {
+	if (reserve_test_mode) {
+		UT_ASSERT_EQ(wal_lsn, cursor_test_mode ? cursor_test_last_lsn : 500 + reserve_test_wal);
+		UT_ASSERT_EQ(((const UndoBlockHeader *)image)->block_lsn, wal_lsn);
+		cluster_undo_buf_install_ref_locked(slot, segment_id, owner, block_no, image);
+		return;
+	}
 	UT_ASSERT_EQ(receipt_wal_calls, 1);
 	UT_ASSERT_EQ(wal_lsn, 500);
 	UT_ASSERT_EQ(((const UndoBlockHeader *)image)->block_lsn, wal_lsn);
@@ -475,10 +662,55 @@ pg_re_throw(void)
 	abort();
 }
 
+#ifdef CLUSTER_SAVEPOINT_OPERATION_PRESENT
+static ClusterSavepointOperation receipt_operation;
+static bool receipt_capture_ok;
+static bool receipt_scope_valid;
+static int receipt_capture_calls;
+
+bool
+cluster_savepoint_capture_operation(ClusterSavepointOperation *out)
+{
+	receipt_capture_calls++;
+	memset(out, 0, sizeof(*out));
+	if (!receipt_capture_ok)
+		return false;
+	*out = receipt_operation;
+	return true;
+}
+bool
+cluster_savepoint_operation_matches_current(const ClusterSavepointOperation *operation)
+{
+	return receipt_scope_valid && memcmp(operation, &receipt_operation, sizeof(*operation)) == 0;
+}
+#endif
+
 TransactionId
 GetTopTransactionIdIfAny(void)
 {
 	return (TransactionId)700;
+}
+
+FullTransactionId
+GetTopFullTransactionIdIfAny(void)
+{
+	return precommit_test_mode ? precommit_test_top : receipt_operation.top_fxid;
+}
+
+int
+GetCurrentTransactionNestLevel(void)
+{
+	return precommit_test_mode ? precommit_test_level : 1;
+}
+
+bool
+cluster_tt_local_get_published_binding(TransactionId xid, ClusterCanonicalTxnBinding *out)
+{
+	precommit_test_binding_calls++;
+	if (precommit_test_mode && precommit_test_binding_missing)
+		return false;
+	*out = precommit_test_mode ? precommit_test_binding : receipt_operation.top;
+	return xid == out->xid;
 }
 
 TransactionId
@@ -616,8 +848,38 @@ cluster_ctrc_receipt_apply_shared(const ClusterCtrcReceiptHandle *handle,
 		siglongjmp(receipt_error_jump, 1);
 	if (receipt_fail_sync_after_apply)
 		cluster_undo_record_reservation.sequence++;
+	/* Only an explicit branch proof can distinguish RETRY from unknown. */
+#ifdef CLUSTER_CTRC_APPLY_EVIDENCE_PRESENT
+	if (receipt_zero_evidence) {
+		token->evidence = cluster_undo_record_reservation.apply_evidence[0];
+		token->evidence.effect = CLUSTER_CTRC_EFFECT_ZERO_NO_MUTATION;
+	}
+#endif
 	return receipt_apply_result;
 }
+
+#ifdef CLUSTER_CTRC_APPLY_EVIDENCE_PRESENT
+bool
+cluster_ctrc_receipt_capture_apply_evidence(const ClusterCtrcReceiptHandle *handle,
+	const ClusterCtrcTargetV1 *pending, bool reuse, ClusterCtrcApplyEvidence *out)
+{
+	memset(out, 0, sizeof(*out));
+	out->handle = *handle;
+	out->prior_target = *pending;
+	out->state_before = reuse ? CTRC_RECEIPT_APPLIED : CTRC_RECEIPT_PREPARED;
+	out->publication.requester_backend_id = MyBackendId;
+	out->publication.wire_request_id = cluster_undo_record_reservation.sequence;
+	out->publication.attempt_generation = cluster_undo_record_reservation.receipt.ctrc_attempt_generation;
+	return receipt_evidence_valid;
+}
+
+bool
+cluster_ctrc_receipt_apply_evidence_recheck(const ClusterCtrcApplyEvidence *evidence)
+{
+	(void)evidence;
+	return receipt_evidence_valid;
+}
+#endif
 
 ClusterCtrcApplyResult
 cluster_ctrc_receipt_retarget_itl_shared(const ClusterCtrcReceiptHandle *handle,
@@ -780,6 +1042,25 @@ cluster_undo_smgr_read_block(ClusterUndoPathIntent intent pg_attribute_unused(),
 {
 	UndoSegmentHeaderData *disk = (UndoSegmentHeaderData *)undo_test_lifecycle_disk.data;
 
+	/* Only the new restart-selection tests read their own temporary pool.
+	 * The original lifecycle provider below remains the default. */
+	if (undo_test_supply_reads_files) {
+		char path[MAXPGPATH];
+		ssize_t nread;
+		int fd;
+
+		if (owner_instance != 1 || segment_id < 1
+			|| segment_id > CLUSTER_UNDO_SEGS_PER_INSTANCE || block_no != 0 || buf == NULL)
+			return false;
+		undo_test_segment_path(segment_id, path, sizeof(path));
+		fd = BasicOpenFile(path, O_RDONLY | PG_BINARY);
+		if (fd < 0)
+			return false;
+		nread = pg_pread(fd, buf, BLCKSZ, 0);
+		close(fd);
+		return nread == BLCKSZ;
+	}
+
 	if (segment_id != disk->segment_id || owner_instance != disk->owner_instance || block_no != 0
 		|| buf == NULL)
 		return false;
@@ -839,6 +1120,11 @@ cluster_undo_block0_current_live_owner_ensure_resident(const ClusterUndoBlock0Lo
 }
 
 static unsigned undo_test_lifecycle_mutate_calls;
+static bool undo_test_record_v2_capture;
+static uint32 undo_test_record_v2_generation;
+static PGAlignedBlock undo_test_record_v2_predecessor;
+static PGAlignedBlock undo_test_record_v2_successor;
+static ClusterUndoBlock0Result undo_test_record_v2_result;
 
 ClusterUndoBlock0Result
 cluster_undo_block0_current_live_owner_mutate_exact(const ClusterUndoBlock0LogicalKey *key,
@@ -853,6 +1139,18 @@ cluster_undo_block0_current_live_owner_mutate_exact(const ClusterUndoBlock0Logic
 	const UndoSegmentHeaderData *requested = (const UndoSegmentHeaderData *)successor_page;
 
 	undo_test_lifecycle_mutate_calls++;
+	/* New tests inspect the real record owner's exact request. The original
+	 * current owner is covered by its own real-owner unit, not imitated here. */
+	if (undo_test_record_v2_capture) {
+		if (key == NULL || expected == NULL || !expected->known || predecessor_page == NULL
+			|| successor_page == NULL || timeout_ms != 10000 || key->segment_id != 2
+			|| key->owner_instance != 1)
+			return CLUSTER_UNDO_BLOCK0_IDENTITY_MISMATCH;
+		undo_test_record_v2_generation = expected->value;
+		memcpy(undo_test_record_v2_predecessor.data, predecessor_page, BLCKSZ);
+		memcpy(undo_test_record_v2_successor.data, successor_page, BLCKSZ);
+		return undo_test_record_v2_result;
+	}
 
 	if (key == NULL || expected == NULL || !expected->known || predecessor_page == NULL
 		|| successor_page == NULL || timeout_ms <= 0 || key->segment_id != current->segment_id
@@ -2053,7 +2351,7 @@ UT_TEST(test_prepared_consume_lock_precedes_first_receipt_apply)
 
 	boundary = strstr(heap_source, "/* One caller-owned final boundary.");
 	boundary
-		= boundary == NULL ? NULL : strstr(boundary, "\ncluster_heap_no_retry_boundary_apply(");
+		= boundary == NULL ? NULL : strstr(boundary, "\ncluster_heap_no_retry_boundary_preflight(");
 	boundary_end = boundary == NULL ? NULL : strstr(boundary, "\n}\n\n\n#ifdef USE_CLUSTER_UNIT");
 	boundary_preflight
 		= boundary == NULL ? NULL : strstr(boundary, "cluster_undo_record_consume_preflight(");
@@ -2143,7 +2441,7 @@ UT_TEST(test_terminal_census_precedes_final_receipt_recheck_and_itl_allocation)
 
 	boundary = strstr(source, "/* One caller-owned final boundary.");
 	boundary
-		= boundary == NULL ? NULL : strstr(boundary, "\ncluster_heap_no_retry_boundary_apply(");
+		= boundary == NULL ? NULL : strstr(boundary, "\ncluster_heap_no_retry_boundary_preflight(");
 	boundary_end = boundary == NULL ? NULL : strstr(boundary, "\n}\n\n\n#ifdef USE_CLUSTER_UNIT");
 	boundary_recheck
 		= boundary == NULL ? NULL : strstr(boundary, "cluster_heap_boundary_undo_target_recheck(");
@@ -2393,7 +2691,7 @@ UT_TEST(test_inlock_consume_preserves_retry_required_for_heap_unwind)
 
 	boundary = strstr(source, "/* One caller-owned final boundary.");
 	boundary
-		= boundary == NULL ? NULL : strstr(boundary, "\ncluster_heap_no_retry_boundary_apply(");
+		= boundary == NULL ? NULL : strstr(boundary, "\ncluster_heap_no_retry_boundary_preflight(");
 	boundary_end = boundary == NULL ? NULL : strstr(boundary, "\n}\n\n\n#ifdef USE_CLUSTER_UNIT");
 	preflight
 		= boundary == NULL ? NULL : strstr(boundary, "cluster_undo_record_consume_preflight(");
@@ -2616,9 +2914,11 @@ UT_TEST(test_prepared_receipt_retains_exact_admission_until_close)
 	}
 	if (recheck != NULL && recheck_end != NULL) {
 		const char *exact = strstr(recheck, "cluster_semantic_activation_modifier_recheck(");
+		const char *fresh = strstr(recheck, "cluster_undo_record_prepare_deadline_us(");
 
 		UT_ASSERT(exact != NULL && exact < recheck_end);
-		UT_ASSERT(strstr(recheck, "cluster_undo_record_prepare_deadline_us(") == NULL);
+		/* Later readers own independent acquisitions, outside this receipt. */
+		UT_ASSERT(fresh == NULL || fresh >= recheck_end);
 	}
 	if (cancel != NULL && cancel_end != NULL) {
 		const char *leave = strstr(cancel, "cluster_semantic_activation_leave(");
@@ -2627,17 +2927,19 @@ UT_TEST(test_prepared_receipt_retains_exact_admission_until_close)
 	}
 	if (preflight != NULL && preflight_end != NULL) {
 		const char *exact = strstr(preflight, "cluster_semantic_activation_modifier_recheck(");
+		const char *fresh = strstr(preflight, "cluster_undo_record_prepare_deadline_us(");
 
 		UT_ASSERT(exact != NULL && exact < preflight_end);
-		UT_ASSERT(strstr(preflight, "cluster_undo_record_prepare_deadline_us(") == NULL);
+		UT_ASSERT(fresh == NULL || fresh >= preflight_end);
 	}
 	if (consume != NULL && consume_end != NULL) {
 		const char *leave = strstr(consume, "cluster_semantic_activation_leave(");
 		const char *enter = strstr(consume, "cluster_semantic_activation_modifier_enter(");
+		const char *fresh = strstr(consume, "cluster_undo_record_prepare_deadline_us(");
 
 		UT_ASSERT(leave != NULL && leave < consume_end);
 		UT_ASSERT(enter == NULL || enter >= consume_end);
-		UT_ASSERT(strstr(consume, "cluster_undo_record_prepare_deadline_us(") == NULL);
+		UT_ASSERT(fresh == NULL || fresh >= consume_end);
 	}
 	free(source);
 }
@@ -2866,6 +3168,10 @@ receipt_fixture_ready(uint8 record_type, ClusterUndoRecordPrepareReceipt *receip
 	receipt_apply_result = CLUSTER_CTRC_APPLY_APPLIED;
 	receipt_fail_sync_after_apply = false;
 	receipt_throw_apply = false;
+	receipt_zero_evidence = false;
+	receipt_evidence_valid = true;
+	cluster_injection_armed_count = 0;
+	receipt_after_apply_injection_hits = 0;
 	receipt_clock_us = 99;
 	receipt_clock_after_unref = 0;
 	receipt_log_enabled = false;
@@ -2915,6 +3221,24 @@ receipt_fixture_ready(uint8 record_type, ClusterUndoRecordPrepareReceipt *receip
 	receipt->ctrc_attempt_generation = 1;
 	receipt->extent = cluster_undo_current_extent;
 	receipt->modifier_admission.entered = true;
+#ifdef CLUSTER_UNDO_OPERATION_CAPTURE_PRESENT
+	memset(&receipt_operation, 0, sizeof(receipt_operation));
+	receipt_operation.top.segment_id = 1;
+	receipt_operation.top.segment_generation = 0;
+	receipt_operation.top.xid = 700;
+	receipt_operation.top.slot_wrap = 7;
+	receipt_operation.top.origin_instance = 1;
+	receipt_operation.top.publish_state = CLUSTER_CANONICAL_TXN_PUBLISHED;
+	receipt_operation.top.active_lsn = 100;
+	receipt_operation.top_fxid = FullTransactionIdFromEpochAndXid(5, 700);
+	receipt_operation.operation_fxid = receipt_operation.top_fxid;
+	receipt_operation.operation_sequence = 31;
+	receipt_operation.command_id = 9;
+	receipt_operation.subid = TopSubTransactionId;
+	receipt->operation = receipt_operation;
+	receipt_capture_ok = receipt_scope_valid = true;
+	receipt_capture_calls = 0;
+#endif
 	reservation->active = true;
 	reservation->owns_ref = true;
 	reservation->ref_slot = 7;
@@ -3510,7 +3834,11 @@ UT_TEST(test_update_target_retry_refuses_authority_and_publication_drift)
 			targets[1].block_number--;
 			break;
 		}
-		UT_ASSERT(cluster_undo_record_receipt_sync(&receipt));
+		/* A changed prepared type is now rejected at staging as well. */
+		if (leg == 0)
+			UT_ASSERT(!cluster_undo_record_receipt_sync(&receipt));
+		else
+			UT_ASSERT(cluster_undo_record_receipt_sync(&receipt));
 		before = receipt;
 		UT_ASSERT(!cluster_undo_record_reset_update_targets(&receipt, targets, mask));
 		UT_ASSERT_EQ(memcmp(&receipt, &before, sizeof(receipt)), 0);
@@ -3923,6 +4251,277 @@ UT_TEST(test_history_planned_uba_accounts_for_footer_capacity)
 	cluster_undo_record_cancel_prepared(&receipt);
 }
 
+/* Only the local geometry fixture is given a child identity here. This is
+ * not native parent proof or a way through the production child guards. */
+UT_TEST(test_operation_planned_uba_reserves_the_complete_child_tail)
+{
+	const uint16 bodies[] = { sizeof(UndoInsertPayload), sizeof(UndoUpdatePayload) + 32,
+							  sizeof(UndoDeletePayload) + 32, sizeof(UndoItlPayload) };
+
+	for (unsigned type = UNDO_RECORD_INSERT; type <= UNDO_RECORD_ITL; type++) {
+		ClusterUndoRecordPrepareReceipt receipt;
+		UBA uba;
+		uint16 body = bodies[type - UNDO_RECORD_INSERT];
+		uint32 legacy_bytes = sizeof(UndoRecordHeader) + body + sizeof(UndoItlHistoryTrailer);
+
+		receipt_fixture_ready(type, &receipt);
+		receipt.extent.cur_slot_count = 0;
+		receipt.extent.cur_free_offset
+			= BLCKSZ - sizeof(UndoSlotDirEntry) - legacy_bytes - (sizeof(UndoOperationTrailer) - 1);
+		cluster_undo_current_extent = receipt.extent;
+		UT_ASSERT(cluster_undo_record_receipt_sync(&receipt));
+		UT_ASSERT(cluster_undo_record_prepared_uba_exact(&receipt, body, &uba));
+		UT_ASSERT(!UBA_is_invalid(uba));
+		receipt.operation.operation_fxid = FullTransactionIdFromEpochAndXid(5, 701);
+		receipt.operation.subid = 2;
+		cluster_undo_record_reservation.receipt.operation = receipt.operation;
+		UT_ASSERT(!cluster_undo_record_prepared_uba_exact(&receipt, body, &uba));
+		UT_ASSERT(UBA_is_invalid(uba));
+		/* Exactly the 48th byte makes the original block geometry fit. */
+		receipt.extent.cur_free_offset--;
+		cluster_undo_current_extent = receipt.extent;
+		UT_ASSERT(cluster_undo_record_receipt_sync(&receipt));
+		UT_ASSERT(cluster_undo_record_prepared_uba_exact(&receipt, body, &uba));
+		UT_ASSERT(!UBA_is_invalid(uba));
+		UT_ASSERT_EQ(receipt_prepare_calls + receipt_apply_calls, 0);
+		cluster_undo_record_cancel_prepared(&receipt);
+	}
+}
+
+UT_TEST(test_operation_planned_uba_does_not_wrap_maximum_body_size)
+{
+	ClusterUndoRecordPrepareReceipt receipt;
+	UBA uba;
+	uint16 body
+		= UNDO_RECORD_HARD_CAP_BYTES - sizeof(UndoRecordHeader) - sizeof(UndoItlHistoryTrailer);
+
+	receipt_fixture_ready(UNDO_RECORD_DELETE, &receipt);
+	/* Geometry only: install the large body bound in both local snapshots. */
+	receipt.payload_capacity = PG_UINT16_MAX;
+	receipt.extent.cur_slot_count = 0;
+	receipt.extent.cur_free_offset = sizeof(UndoBlockHeader);
+	cluster_undo_current_extent = receipt.extent;
+	cluster_undo_record_reservation.receipt = receipt;
+	UT_ASSERT(cluster_undo_record_prepared_uba_exact(&receipt, body, &uba));
+	receipt.operation.operation_fxid = FullTransactionIdFromEpochAndXid(5, 701);
+	receipt.operation.subid = 2;
+	cluster_undo_record_reservation.receipt.operation = receipt.operation;
+	UT_ASSERT(!cluster_undo_record_prepared_uba_exact(&receipt, body, &uba));
+	UT_ASSERT(UBA_is_invalid(uba));
+	UT_ASSERT(!cluster_undo_record_prepared_uba_exact(&receipt, PG_UINT16_MAX, &uba));
+	UT_ASSERT(UBA_is_invalid(uba));
+	UT_ASSERT_EQ(receipt_prepare_calls + receipt_apply_calls, 0);
+	cluster_undo_record_cancel_prepared(&receipt);
+}
+
+/* Structural encoding fixtures do not authorize a native child write. */
+static void
+receipt_encoding_fixture(UndoRecordType type, bool child, OperationCodecFixture *f,
+						 ClusterUndoRecordPrepareReceipt *receipt)
+{
+	operation_codec_init(f, type);
+	receipt_fixture_ready(type, receipt);
+	receipt->payload_capacity = f->body_length;
+	receipt->operation.top.xid = 100;
+	receipt->operation.top.slot_wrap = 0;
+	receipt->operation.top_fxid = FullTransactionIdFromEpochAndXid(5, 100);
+	receipt->operation.operation_fxid = FullTransactionIdFromEpochAndXid(5, child ? 101 : 100);
+	receipt->operation.subid = child ? 2 : TopSubTransactionId;
+	receipt->itl_history_mask = f->history.count == 2 ? 3 : 1;
+	memcpy(receipt->itl_history, f->history.entries, sizeof(receipt->itl_history));
+	f->record.flags = UNDO_REC_FLAG_FIRST_IN_TX;
+	f->record.xid = XidFromFullTransactionId(receipt->operation.operation_fxid);
+	f->operation.canonical_top_fxid = U64FromFullTransactionId(receipt->operation.top_fxid);
+	f->operation.operation_fxid = U64FromFullTransactionId(receipt->operation.operation_fxid);
+	f->operation.operation_sequence = receipt->operation.operation_sequence;
+	f->operation.command_id = receipt->operation.command_id;
+	if (type == UNDO_RECORD_ITL) {
+		UndoItlPayload itl;
+
+		memcpy(&itl, f->storage + 1, sizeof(itl));
+		itl.lock_xid = f->record.xid;
+		memcpy(f->storage + 1, &itl, sizeof(itl));
+	}
+}
+
+UT_TEST(test_payload_encoder_preserves_v1_and_emits_exact_child_tail)
+{
+	for (unsigned type = UNDO_RECORD_INSERT; type <= UNDO_RECORD_ITL; type++) {
+		for (unsigned child = 0; child < 2; child++) {
+			OperationCodecFixture f;
+			ClusterUndoRecordPrepareReceipt receipt, saved;
+			char output[512];
+			char *encoded = output + 1;
+			UndoItlHistoryTrailer history;
+			UndoOperationTrailer operation;
+			uint16 body = 0;
+			size_t bytes;
+			bool ok;
+
+			receipt_encoding_fixture(type, child != 0, &f, &receipt);
+			saved = receipt;
+			bytes = f.body_length + sizeof(history) + (child ? sizeof(operation) : 0);
+			memset(output, 0xa5, sizeof(output));
+			ok = undo_prepared_record_encode_payload(&receipt, &f.record, f.storage + 1,
+													 f.body_length, encoded, bytes);
+			UT_ASSERT(ok);
+			if (!ok)
+				continue;
+			UT_ASSERT_EQ(f.record.payload_length, bytes);
+			UT_ASSERT_EQ(f.record.flags, UNDO_REC_FLAG_FIRST_IN_TX | UNDO_REC_FLAG_HAS_ITL_HISTORY
+											 | (child ? UNDO_REC_FLAG_HAS_OPERATION : 0));
+			UT_ASSERT_EQ(memcmp(encoded, f.storage + 1, f.body_length), 0);
+			UT_ASSERT_EQ(memcmp(encoded + f.body_length, &f.history, sizeof(history)), 0);
+			UT_ASSERT_EQ((unsigned char)output[0], 0xa5);
+			UT_ASSERT_EQ((unsigned char)encoded[bytes], 0xa5);
+			if (child) {
+				UT_ASSERT_EQ(memcmp(encoded + f.body_length + sizeof(history), &f.operation,
+									sizeof(operation)),
+							 0);
+				UT_ASSERT(cluster_undo_record_decode_operation_payload(
+					&f.record, encoded, bytes, &body, &history, &operation));
+				UT_ASSERT(!cluster_undo_record_decode_payload(&f.record, encoded, bytes, &body,
+															  &history));
+			} else {
+				UT_ASSERT(
+					cluster_undo_record_decode_payload(&f.record, encoded, bytes, &body, &history));
+				UT_ASSERT_EQ(body, f.body_length);
+			}
+			UT_ASSERT_EQ(memcmp(&receipt, &saved, sizeof(saved)), 0);
+			UT_ASSERT_EQ(receipt_prepare_calls + receipt_apply_calls + receipt_install_calls, 0);
+		}
+	}
+}
+
+UT_TEST(test_payload_encoder_refuses_short_candidate_before_any_copy)
+{
+	OperationCodecFixture f;
+	ClusterUndoRecordPrepareReceipt receipt;
+	UndoRecordHeader original;
+	char output[512], before[512];
+	size_t bytes;
+
+	receipt_encoding_fixture(UNDO_RECORD_UPDATE, true, &f, &receipt);
+	original = f.record;
+	bytes = f.body_length + sizeof(f.history) + sizeof(f.operation);
+	memset(output, 0xa5, sizeof(output));
+	memcpy(before, output, sizeof(before));
+	UT_ASSERT(!undo_prepared_record_encode_payload(&receipt, &f.record, f.storage + 1,
+												   f.body_length, output + 1, bytes - 1));
+	UT_ASSERT_EQ(memcmp(output, before, sizeof(output)), 0);
+	UT_ASSERT_EQ(memcmp(&f.record, &original, sizeof(original)), 0);
+	UT_ASSERT(undo_prepared_record_encode_payload(&receipt, &f.record, f.storage + 1, f.body_length,
+												  output + 1, bytes));
+	UT_ASSERT_EQ(receipt_install_calls + receipt_wal_calls + receipt_apply_calls, 0);
+}
+
+UT_TEST(test_payload_encoder_rejects_malformed_operation_or_body)
+{
+	for (unsigned variant = 0; variant < 15; variant++) {
+		OperationCodecFixture f;
+		ClusterUndoRecordPrepareReceipt receipt;
+		char output[512];
+
+		receipt_encoding_fixture(UNDO_RECORD_INSERT, true, &f, &receipt);
+		switch (variant) {
+		case 0:
+			receipt.operation.operation_sequence = 0;
+			break;
+		case 1:
+			receipt.operation.command_id = InvalidCommandId;
+			break;
+		case 2:
+			receipt.operation.subid = TopSubTransactionId;
+			break;
+		case 3:
+			receipt.operation.top.segment_generation = PG_UINT32_MAX;
+			break;
+		case 4:
+			receipt.operation.operation_fxid = receipt.operation.top_fxid;
+			break;
+		case 5:
+			receipt.operation.top.xid++;
+			break;
+		case 6:
+			receipt.operation.top.segment_id++;
+			break;
+		case 7:
+			receipt.operation.top.slot_offset++;
+			break;
+		case 8:
+			receipt.operation.top.origin_instance++;
+			break;
+		case 9:
+			receipt.operation.top.slot_wrap++;
+			break;
+		case 10:
+			f.record.xid++;
+			break;
+		case 11:
+			f.record.record_type = UNDO_RECORD_DELETE;
+			break;
+		case 12:
+			receipt.payload_capacity--;
+			break;
+		case 13:
+			receipt.itl_history_mask = 0;
+			break;
+		case 14:
+			receipt.itl_history[0].block++;
+			break;
+		}
+		UT_ASSERT(!undo_prepared_record_encode_payload(&receipt, &f.record, f.storage + 1,
+													   f.body_length, output, sizeof(output)));
+		UT_ASSERT_EQ(receipt_install_calls + receipt_wal_calls + receipt_apply_calls, 0);
+	}
+}
+
+UT_TEST(test_payload_encoder_carries_the_maximum_legal_old_tuple)
+{
+	const UndoRecordType types[] = { UNDO_RECORD_UPDATE, UNDO_RECORD_DELETE };
+
+	for (unsigned i = 0; i < lengthof(types); i++) {
+		for (unsigned child = 0; child < 2; child++) {
+			OperationCodecFixture f;
+			ClusterUndoRecordPrepareReceipt receipt;
+			char payload[BLCKSZ], output[BLCKSZ];
+			uint16 body;
+			size_t bytes;
+			bool ok;
+
+			receipt_encoding_fixture(types[i], child != 0, &f, &receipt);
+			memset(payload, 0x5a, sizeof(payload));
+			if (types[i] == UNDO_RECORD_UPDATE) {
+				UndoUpdatePayload update
+					= { 38, 2, MaxHeapTupleSize, sizeof(UndoUpdatePayload), 0 };
+
+				body = sizeof(update) + MaxHeapTupleSize;
+				memcpy(payload, &update, sizeof(update));
+			} else {
+				UndoDeletePayload deleted = { MaxHeapTupleSize, sizeof(UndoDeletePayload), 0 };
+
+				body = sizeof(deleted) + MaxHeapTupleSize;
+				memcpy(payload, &deleted, sizeof(deleted));
+			}
+			receipt.payload_capacity = body;
+			bytes = body + sizeof(f.history) + (child ? sizeof(f.operation) : 0);
+			UT_ASSERT(sizeof(UndoRecordHeader) + bytes <= UNDO_RECORD_HARD_CAP_BYTES);
+			UT_ASSERT(cluster_undo_block_has_space(sizeof(UndoBlockHeader), 0,
+												   sizeof(UndoRecordHeader) + bytes));
+			memset(output, 0xa5, sizeof(output));
+			ok = undo_prepared_record_encode_payload(&receipt, &f.record, payload, body, output + 1,
+													 bytes);
+			UT_ASSERT(ok);
+			if (!ok)
+				continue;
+			UT_ASSERT_EQ(memcmp(output + 1, payload, body), 0);
+			UT_ASSERT_EQ((unsigned char)output[0], 0xa5);
+			UT_ASSERT_EQ((unsigned char)output[bytes + 1], 0xa5);
+			UT_ASSERT_EQ(f.record.payload_length, bytes);
+		}
+	}
+}
+
 UT_TEST(test_history_codec_unaligned_complete_prior_and_logical_body)
 {
 	UndoRecordHeader record;
@@ -4221,6 +4820,464 @@ UT_TEST(test_a148_undo_stop_does_not_confuse_extent_and_cursor_cache_with_writer
 	UT_ASSERT_EQ(cluster_undo_active_write_normal_stop_poll(NULL, NULL),
 				 CLUSTER_NORMAL_STOP_INVALID);
 	undo_stop_fixture_done();
+}
+
+/* Independent TT40 fixtures: explicit framing, actual generation and all48
+ * complete slots. No allocator initializer or receiver-side epoch inference. */
+static void
+undo_test_make_supply_v2(uint32 segment_id, uint8 state, uint32 generation, char *page)
+{
+	UndoSegmentHeaderDataV2 *header = (UndoSegmentHeaderDataV2 *)page;
+
+	undo_test_make_header(segment_id, 1, state, page);
+	header->tt_layout_version = 2;
+	header->tt_slot_bytes = 40;
+	header->wrap_count = generation;
+	/* Poison the old TT32 generation offset, which is V2 bitmap data. */
+	((UndoSegmentHeaderData *)page)->wrap_count = 91;
+}
+
+static bool
+undo_test_write_supply_page(uint32 segment_id, const char *page)
+{
+	char path[MAXPGPATH];
+	ssize_t written;
+	int fd;
+	int close_rc;
+
+	undo_test_segment_path(segment_id, path, sizeof(path));
+	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR);
+	if (fd < 0)
+		return false;
+	written = write(fd, page, BLCKSZ);
+	close_rc = close(fd);
+	return written == BLCKSZ && close_rc == 0;
+}
+
+static bool
+undo_test_supply_page_unchanged(uint32 segment_id, const char *expected)
+{
+	PGAlignedBlock page;
+	char path[MAXPGPATH];
+	ssize_t nread;
+	int fd;
+
+	undo_test_segment_path(segment_id, path, sizeof(path));
+	fd = open(path, O_RDONLY);
+	if (fd < 0)
+		return false;
+	nread = read(fd, page.data, BLCKSZ);
+	close(fd);
+	return nread == BLCKSZ && memcmp(page.data, expected, BLCKSZ) == 0;
+}
+
+UT_TEST(test_tt40_supply_requires_all_complete_slots_empty_and_actual_generation)
+{
+	PGAlignedBlock first;
+	PGAlignedBlock second;
+	UndoSegmentHeaderDataV2 *header = (UndoSegmentHeaderDataV2 *)first.data;
+	ClusterUndoSegmentExtendPlan plan;
+	unsigned mutate_calls = undo_test_lifecycle_mutate_calls;
+
+	if (!undo_test_fixture_begin())
+		return;
+	undo_test_make_supply_v2(1, SEGMENT_ALLOCATED, 7, first.data);
+	undo_test_make_header(2, 1, SEGMENT_ALLOCATED, second.data);
+	UT_ASSERT(undo_test_write_supply_page(1, first.data));
+	UT_ASSERT(undo_test_write_supply_page(2, second.data));
+	UT_ASSERT(cluster_undo_segment_extend_or_create(1, &plan));
+	UT_ASSERT_EQ(plan.segment_id, 1);
+	UT_ASSERT_EQ(plan.generation, 7);
+	UT_ASSERT(!plan.needs_reuse && !plan.needs_provision && !plan.at_hard_cap);
+	UT_ASSERT(undo_test_supply_page_unchanged(1, first.data));
+	/* Last TT40 slot lies beyond the old 48x32B range. Both an occupied
+	 * slot and nonzero UNUSED bytes must prevent fresh supply selection. */
+	for (unsigned variant = 0; variant < 2; variant++) {
+		TTSlotV2 *last = &header->tt_slots[47];
+
+		memset(last, 0, sizeof(*last));
+		last->xid = 701;
+		if (variant == 0) {
+			last->status = TT_SLOT_ACTIVE;
+			last->wrap = 4;
+			last->original_full_xid = (UINT64CONST(2) << 32) | 701;
+		}
+		UT_ASSERT(undo_test_write_supply_page(1, first.data));
+		UT_ASSERT(cluster_undo_segment_extend_or_create(1, &plan));
+		UT_ASSERT_EQ(plan.segment_id, 2);
+		UT_ASSERT_EQ(plan.generation, 0);
+		UT_ASSERT(!plan.needs_reuse && !plan.needs_provision);
+		UT_ASSERT(undo_test_supply_page_unchanged(1, first.data));
+		UT_ASSERT(undo_test_supply_page_unchanged(2, second.data));
+	}
+	UT_ASSERT_EQ(undo_test_lifecycle_mutate_calls, mutate_calls);
+	undo_test_fixture_end();
+}
+
+UT_TEST(test_tt40_recyclable_supply_preserves_original_selection_order_without_writes)
+{
+	PGAlignedBlock first;
+	PGAlignedBlock second;
+	ClusterUndoSegmentExtendPlan plan;
+	unsigned mutate_calls = undo_test_lifecycle_mutate_calls;
+
+	if (!undo_test_fixture_begin())
+		return;
+	undo_test_make_header(1, 1, SEGMENT_COMMITTED, first.data);
+	undo_test_make_supply_v2(2, SEGMENT_RECYCLABLE, 19, second.data);
+	UT_ASSERT(undo_test_write_supply_page(1, first.data));
+	UT_ASSERT(undo_test_write_supply_page(2, second.data));
+	UT_ASSERT(cluster_undo_segment_extend_or_create(1, &plan));
+	UT_ASSERT_EQ(plan.segment_id, 2);
+	UT_ASSERT_EQ(plan.generation, 19);
+	UT_ASSERT(plan.needs_reuse && !plan.needs_provision);
+	UT_ASSERT(undo_test_supply_page_unchanged(1, first.data));
+	UT_ASSERT(undo_test_supply_page_unchanged(2, second.data));
+	((UndoSegmentHeaderData *)first.data)->segment_state = SEGMENT_RECYCLABLE;
+	((UndoSegmentHeaderData *)first.data)->wrap_count = 11;
+	UT_ASSERT(undo_test_write_supply_page(1, first.data));
+	UT_ASSERT(cluster_undo_segment_extend_or_create(1, &plan));
+	UT_ASSERT_EQ(plan.segment_id, 1);
+	UT_ASSERT_EQ(plan.generation, 11);
+	UT_ASSERT(plan.needs_reuse && !plan.needs_provision);
+	UT_ASSERT(undo_test_supply_page_unchanged(1, first.data));
+	UT_ASSERT(undo_test_supply_page_unchanged(2, second.data));
+	UT_ASSERT_EQ(undo_test_lifecycle_mutate_calls, mutate_calls);
+	undo_test_fixture_end();
+}
+
+UT_TEST(test_tt40_bad_supply_is_taken_and_pool_observation_refuses_atomic_output)
+{
+	PGAlignedBlock bad;
+	PGAlignedBlock good;
+	ClusterUndoSegmentExtendPlan plan;
+	ClusterUndoPoolObservation observation;
+	unsigned mutate_calls = undo_test_lifecycle_mutate_calls;
+
+	if (!undo_test_fixture_begin())
+		return;
+	undo_test_make_supply_v2(2, SEGMENT_ALLOCATED, 17, good.data);
+	UT_ASSERT(undo_test_write_supply_page(2, good.data));
+	for (unsigned variant = 0; variant < 15; variant++) {
+		UndoSegmentHeaderDataV2 *header = (UndoSegmentHeaderDataV2 *)bad.data;
+		TTSlotV2 *last = &header->tt_slots[47];
+
+		undo_test_make_supply_v2(1, SEGMENT_ALLOCATED, 7, bad.data);
+		switch (variant) {
+		case 0: header->tt_layout_version = 3; break;
+		case 1: header->tt_slot_bytes = 32; break;
+		case 2: header->tt_layout_reserved = 1; break;
+		case 3: header->tt_slots_count = 47; break;
+		case 4: header->tt_next_free_slot = 49; break;
+		case 5: header->tt_active_count = 49; break;
+		case 6: last->status = UINT8_MAX; break;
+		case 7: last->flags = UINT8_MAX; break;
+		case 8: last->wrap = TT_WRAP_INVALID; break;
+		case 9: last->commit_scn = UINT64_MAX; break;
+		case 10:
+			last->status = TT_SLOT_ACTIVE;
+			last->xid = 2;
+			last->original_full_xid = (UINT64CONST(2) << 32) | 2;
+			break;
+		case 11:
+			last->status = TT_SLOT_ACTIVE;
+			last->xid = 701;
+			last->original_full_xid = UINT64_MAX;
+			break;
+		case 12:
+			last->status = TT_SLOT_ACTIVE;
+			last->xid = 701;
+			last->original_full_xid = (UINT64CONST(2) << 32) | 702;
+			break;
+		case 13: last->original_full_xid = (UINT64CONST(2) << 32) | 701; break;
+		case 14:
+			last->status = TT_SLOT_ABORTED;
+			last->xid = 701;
+			last->original_full_xid = (UINT64CONST(2) << 32) | 701;
+			last->commit_scn = scn_encode(0, 70);
+			break;
+		}
+		UT_ASSERT(undo_test_write_supply_page(1, bad.data));
+		UT_ASSERT(cluster_undo_segment_extend_or_create(1, &plan));
+		UT_ASSERT_EQ(plan.segment_id, 2);
+		UT_ASSERT_EQ(plan.generation, 17);
+		UT_ASSERT(!plan.needs_reuse && !plan.needs_provision);
+		memset(&observation, 0xff, sizeof(observation));
+		UT_ASSERT_EQ(cluster_undo_segment_observe_pool(1, &observation),
+					 CLUSTER_UNDO_POOL_OBS_INVALID_HEADER);
+		UT_ASSERT_EQ(observation.allocated_count, 0);
+		UT_ASSERT_EQ(observation.configured_cap, 0);
+		UT_ASSERT_EQ(observation.effective_cap, 0);
+		UT_ASSERT(undo_test_supply_page_unchanged(1, bad.data));
+		UT_ASSERT(undo_test_supply_page_unchanged(2, good.data));
+	}
+	UT_ASSERT_EQ(undo_test_lifecycle_mutate_calls, mutate_calls);
+	undo_test_fixture_end();
+}
+
+UT_TEST(test_tt40_complete_pool_observation_counts_mixed_layouts_across_gaps)
+{
+	PGAlignedBlock first;
+	PGAlignedBlock third;
+	PGAlignedBlock last;
+	UndoSegmentHeaderDataV2 *header = (UndoSegmentHeaderDataV2 *)third.data;
+	ClusterUndoPoolObservation observation;
+	unsigned mutate_calls = undo_test_lifecycle_mutate_calls;
+
+	if (!undo_test_fixture_begin())
+		return;
+	undo_test_make_header(1, 1, SEGMENT_ACTIVE, first.data);
+	undo_test_make_supply_v2(3, SEGMENT_COMMITTED, 7, third.data);
+	header->tt_slots[47].status = TT_SLOT_COMMITTED;
+	header->tt_slots[47].xid = 701;
+	header->tt_slots[47].original_full_xid = (UINT64CONST(2) << 32) | 701;
+	header->tt_slots[47].commit_scn = scn_encode(0, 70);
+	undo_test_make_supply_v2(256, SEGMENT_RECYCLABLE, 19, last.data);
+	UT_ASSERT(undo_test_write_supply_page(1, first.data));
+	UT_ASSERT(undo_test_write_supply_page(3, third.data));
+	UT_ASSERT(undo_test_write_supply_page(256, last.data));
+	cluster_undo_segments_max_per_instance = 2;
+	undo_test_track_observer_opens = true;
+	UT_ASSERT_EQ(cluster_undo_segment_observe_pool(1, &observation), CLUSTER_UNDO_POOL_OBS_OK);
+	undo_test_track_observer_opens = false;
+	UT_ASSERT_EQ(undo_test_observer_open_calls, 256);
+	UT_ASSERT_EQ(observation.allocated_count, 3);
+	UT_ASSERT_EQ(observation.configured_cap, 16);
+	UT_ASSERT_EQ(observation.effective_cap, 16);
+	UT_ASSERT(undo_test_supply_page_unchanged(1, first.data));
+	UT_ASSERT(undo_test_supply_page_unchanged(3, third.data));
+	UT_ASSERT(undo_test_supply_page_unchanged(256, last.data));
+	undo_test_segment_path(3, undo_test_open_fail_path, sizeof(undo_test_open_fail_path));
+	memset(&observation, 0xff, sizeof(observation));
+	UT_ASSERT_EQ(cluster_undo_segment_observe_pool(1, &observation), CLUSTER_UNDO_POOL_OBS_IO_ERROR);
+	UT_ASSERT_EQ(observation.allocated_count, 0);
+	UT_ASSERT_EQ(observation.configured_cap, 0);
+	UT_ASSERT_EQ(observation.effective_cap, 0);
+	UT_ASSERT_EQ(undo_test_lifecycle_mutate_calls, mutate_calls);
+	undo_test_fixture_end();
+}
+
+UT_TEST(test_tt40_restart_selects_unique_writable_active_with_original_gap_rule)
+{
+	PGAlignedBlock first;
+	PGAlignedBlock second;
+	PGAlignedBlock third;
+	char path[MAXPGPATH];
+	unsigned mutate_calls = undo_test_lifecycle_mutate_calls;
+
+	if (!undo_test_fixture_begin())
+		return;
+	undo_test_make_header(1, 1, SEGMENT_COMMITTED, first.data);
+	undo_test_make_supply_v2(2, SEGMENT_ACTIVE, 7, second.data);
+	undo_test_make_supply_v2(3, SEGMENT_ACTIVE, 19, third.data);
+	((UndoSegmentHeaderDataV2 *)third.data)->segment_flags = UNDO_SEGMENT_FLAG_FULL;
+	UT_ASSERT(undo_test_write_supply_page(1, first.data));
+	UT_ASSERT(undo_test_write_supply_page(2, second.data));
+	UT_ASSERT(undo_test_write_supply_page(3, third.data));
+	undo_test_supply_reads_files = true;
+	UT_ASSERT_EQ(cluster_undo_segment_scan_resumable_active(1), 2);
+	UT_ASSERT(undo_test_supply_page_unchanged(2, second.data));
+	undo_test_make_header(3, 1, SEGMENT_ACTIVE, third.data);
+	UT_ASSERT(undo_test_write_supply_page(3, third.data));
+	UT_ASSERT_EQ(cluster_undo_segment_scan_resumable_active(1), 0);
+	((UndoSegmentHeaderData *)third.data)->segment_state = SEGMENT_COMMITTED;
+	((UndoSegmentHeaderDataV2 *)second.data)->segment_flags = UNDO_SEGMENT_FLAG_FULL;
+	UT_ASSERT(undo_test_write_supply_page(2, second.data));
+	UT_ASSERT(undo_test_write_supply_page(3, third.data));
+	UT_ASSERT_EQ(cluster_undo_segment_scan_resumable_active(1), 0);
+	((UndoSegmentHeaderDataV2 *)second.data)->segment_flags = 0;
+	UT_ASSERT(undo_test_write_supply_page(2, second.data));
+	UT_ASSERT_EQ(cluster_undo_segment_scan_resumable_active(1), 2);
+	undo_test_segment_path(1, path, sizeof(path));
+	UT_ASSERT_EQ(unlink(path), 0);
+	UT_ASSERT_EQ(cluster_undo_segment_scan_resumable_active(1), 0);
+	UT_ASSERT_EQ(cluster_undo_segment_scan_resumable_active(0), 0);
+	UT_ASSERT(undo_test_supply_page_unchanged(2, second.data));
+	UT_ASSERT(undo_test_supply_page_unchanged(3, third.data));
+	undo_test_supply_reads_files = false;
+	UT_ASSERT_EQ(undo_test_lifecycle_mutate_calls, mutate_calls);
+	undo_test_fixture_end();
+}
+
+UT_TEST(test_tt40_restart_rejects_present_bad_header_after_an_earlier_candidate)
+{
+	PGAlignedBlock first;
+	PGAlignedBlock second;
+	PGAlignedBlock third;
+	unsigned mutate_calls = undo_test_lifecycle_mutate_calls;
+
+	if (!undo_test_fixture_begin())
+		return;
+	undo_test_make_supply_v2(1, SEGMENT_ACTIVE, 7, first.data);
+	undo_test_make_header(2, 1, SEGMENT_COMMITTED, second.data);
+	UT_ASSERT(undo_test_write_supply_page(1, first.data));
+	UT_ASSERT(undo_test_write_supply_page(2, second.data));
+	undo_test_supply_reads_files = true;
+	for (unsigned variant = 0; variant < 3; variant++) {
+		UndoSegmentHeaderDataV2 *header = (UndoSegmentHeaderDataV2 *)third.data;
+
+		undo_test_make_supply_v2(3, SEGMENT_COMMITTED, 19, third.data);
+		if (variant == 0)
+			header->tt_layout_version = 3;
+		else if (variant == 1)
+			header->tt_slot_bytes = 32;
+		else {
+			header->tt_slots[47].status = TT_SLOT_ACTIVE;
+			header->tt_slots[47].xid = 701;
+			header->tt_slots[47].original_full_xid = (UINT64CONST(2) << 32) | 702;
+		}
+		UT_ASSERT(undo_test_write_supply_page(3, third.data));
+		UT_ASSERT_EQ(cluster_undo_segment_scan_resumable_active(1), 0);
+		UT_ASSERT(undo_test_supply_page_unchanged(1, first.data));
+		UT_ASSERT(undo_test_supply_page_unchanged(2, second.data));
+		UT_ASSERT(undo_test_supply_page_unchanged(3, third.data));
+	}
+	undo_test_supply_reads_files = false;
+	UT_ASSERT_EQ(undo_test_lifecycle_mutate_calls, mutate_calls);
+	undo_test_fixture_end();
+}
+
+UT_TEST(test_public_segment_identity_accepts_explicit_complete_tt40_without_mutation)
+{
+	PGAlignedBlock page;
+	PGAlignedBlock before;
+	UndoSegmentHeaderDataV2 *header = (UndoSegmentHeaderDataV2 *)page.data;
+	const uint8 states[] = { TT_SLOT_ACTIVE, TT_SLOT_COMMITTED, TT_SLOT_ABORTED,
+							TT_SLOT_RECYCLABLE };
+
+	undo_test_make_header(2, 1, SEGMENT_ACTIVE, page.data);
+	UT_ASSERT(cluster_undo_segment_header_identity_ok(page.data, 2, 1));
+	undo_test_make_supply_v2(2, SEGMENT_ACTIVE, 7, page.data);
+	for (unsigned i = 0; i < lengthof(states); i++) {
+		TTSlotV2 *slot = &header->tt_slots[i == 3 ? 47 : i];
+
+		slot->status = states[i];
+		slot->xid = 700 + i;
+		slot->wrap = 4;
+		slot->original_full_xid = i == 0 ? 700 : (UINT64CONST(2) << 32) | (700 + i);
+		if (slot->status == TT_SLOT_COMMITTED)
+			slot->commit_scn = 70;
+	}
+	memcpy(before.data, page.data, BLCKSZ);
+	UT_ASSERT(cluster_undo_segment_header_identity_ok(page.data, 2, 1));
+	UT_ASSERT(!cluster_undo_segment_header_identity_ok(page.data, 3, 1));
+	UT_ASSERT(!cluster_undo_segment_header_identity_ok(page.data, 2, 2));
+	UT_ASSERT(!cluster_undo_segment_header_identity_ok(NULL, 2, 1));
+	header->tt_slots[47].original_full_xid ^= 1;
+	UT_ASSERT(!cluster_undo_segment_header_identity_ok(page.data, 2, 1));
+	header->tt_slots[47].original_full_xid ^= 1;
+	UT_ASSERT_EQ(memcmp(before.data, page.data, BLCKSZ), 0);
+}
+
+static void
+undo_test_record_v2_fixture(void)
+{
+	UndoSegmentHeaderDataV2 *header = (UndoSegmentHeaderDataV2 *)undo_test_lifecycle_disk.data;
+
+	undo_test_reset_record_shmem();
+	undo_test_make_supply_v2(2, SEGMENT_ACTIVE, 7, undo_test_lifecycle_disk.data);
+	((UndoSegmentHeaderData *)header)->wrap_count = UINT32_MAX;
+	header->tt_slots[0].status = TT_SLOT_ACTIVE;
+	header->tt_slots[0].xid = 700;
+	header->tt_slots[0].wrap = 3;
+	header->tt_slots[0].original_full_xid = (UINT64CONST(2) << 32) | 700;
+	header->tt_slots[47].status = TT_SLOT_COMMITTED;
+	header->tt_slots[47].xid = 701;
+	header->tt_slots[47].wrap = 4;
+	header->tt_slots[47].commit_scn = 70;
+	header->tt_slots[47].original_full_xid = (UINT64CONST(2) << 32) | 701;
+	undo_test_record_v2_capture = true;
+	undo_test_record_v2_generation = UINT32_MAX;
+	undo_test_record_v2_result = CLUSTER_UNDO_BLOCK0_OK;
+	undo_test_lifecycle_mutate_calls = 0;
+	undo_test_publish_tt_after_block0_read = false;
+	undo_test_drain_allowed = false;
+}
+
+UT_TEST(test_tt40_record_seal_uses_actual_generation_and_retains_every_full_slot)
+{
+	PGAlignedBlock before;
+	PGAlignedBlock expected;
+
+	undo_test_record_v2_fixture();
+	memcpy(before.data, undo_test_lifecycle_disk.data, BLCKSZ);
+	memcpy(expected.data, before.data, BLCKSZ);
+	UndoSegmentHeader_set_record_seal_upper_scn((UndoSegmentHeaderData *)expected.data, 42);
+	cluster_undo_try_mark_record_segment_committed(2, 1, 42);
+	UT_ASSERT_EQ(undo_test_lifecycle_mutate_calls, 1);
+	UT_ASSERT_EQ(undo_test_record_v2_generation, 7);
+	UT_ASSERT_EQ(memcmp(undo_test_record_v2_predecessor.data, before.data, BLCKSZ), 0);
+	UT_ASSERT_EQ(memcmp(undo_test_record_v2_successor.data, expected.data, BLCKSZ), 0);
+	UT_ASSERT_EQ(cluster_undo_record_segments_committed_count(), 0);
+	/* Model the existing owner's completed publication, then prove the
+	 * original seal is not replaced by a later clock. */
+	memcpy(undo_test_lifecycle_disk.data, expected.data, BLCKSZ);
+	cluster_undo_try_mark_record_segment_committed(2, 1, 200);
+	UT_ASSERT_EQ(undo_test_lifecycle_mutate_calls, 1);
+	UT_ASSERT_EQ(memcmp(undo_test_lifecycle_disk.data, expected.data, BLCKSZ), 0);
+	undo_test_record_v2_capture = false;
+}
+
+UT_TEST(test_tt40_record_drain_keeps_original_gate_current_result_and_counters)
+{
+	for (unsigned variant = 0; variant < 2; variant++) {
+		PGAlignedBlock before;
+		PGAlignedBlock expected;
+		UndoSegmentHeaderData *disk = (UndoSegmentHeaderData *)undo_test_lifecycle_disk.data;
+
+		undo_test_record_v2_fixture();
+		UndoSegmentHeader_set_record_seal_upper_scn(disk, 42);
+		memcpy(before.data, disk, BLCKSZ);
+		memcpy(expected.data, before.data, BLCKSZ);
+		UndoSegmentHeader_set_record_drain_upper_scn((UndoSegmentHeaderData *)expected.data, 1000);
+		((UndoSegmentHeaderData *)expected.data)->segment_state = SEGMENT_COMMITTED;
+		cluster_undo_try_mark_record_segment_committed(2, 1, InvalidScn);
+		UT_ASSERT_EQ(undo_test_lifecycle_mutate_calls, 0);
+		undo_test_drain_allowed = true;
+		if (variant == 0)
+			undo_test_record_v2_result = CLUSTER_UNDO_BLOCK0_IDENTITY_MISMATCH;
+		cluster_undo_try_mark_record_segment_committed(2, 1, InvalidScn);
+		UT_ASSERT_EQ(undo_test_lifecycle_mutate_calls, 1);
+		UT_ASSERT_EQ(undo_test_record_v2_generation, 7);
+		UT_ASSERT_EQ(memcmp(undo_test_record_v2_predecessor.data, before.data, BLCKSZ), 0);
+		UT_ASSERT_EQ(memcmp(undo_test_record_v2_successor.data, expected.data, BLCKSZ), 0);
+		UT_ASSERT_EQ(cluster_undo_record_segments_committed_count(), variant);
+		/* This test captures a request only; the real current owner remains
+		 * the sole checksum/rebase/publication authority. */
+		UT_ASSERT_EQ(memcmp(undo_test_lifecycle_disk.data, before.data, BLCKSZ), 0);
+		undo_test_drain_allowed = false;
+		undo_test_record_v2_capture = false;
+	}
+}
+
+UT_TEST(test_tt40_record_refuses_bad_identity_actual_generation_or_nonactive_state)
+{
+	for (unsigned variant = 0; variant < 7; variant++) {
+		PGAlignedBlock before;
+		UndoSegmentHeaderDataV2 *header = (UndoSegmentHeaderDataV2 *)undo_test_lifecycle_disk.data;
+
+		undo_test_record_v2_fixture();
+		switch (variant) {
+		case 0: header->tt_layout_version = 3; break;
+		case 1: header->tt_slot_bytes = 32; break;
+		case 2: header->tt_slots[47].original_full_xid ^= 1; break;
+		case 3: header->tt_slots[47].status = UINT8_MAX; break;
+		case 4:
+			header->wrap_count = UINT32_MAX;
+			((UndoSegmentHeaderData *)header)->wrap_count = 0;
+			break;
+		case 5: header->segment_state = SEGMENT_COMMITTED; break;
+		case 6: header->segment_state = SEGMENT_ALLOCATED; break;
+		}
+		memcpy(before.data, header, BLCKSZ);
+		undo_test_drain_allowed = true;
+		cluster_undo_try_mark_record_segment_committed(2, 1, 42);
+		UT_ASSERT_EQ(undo_test_lifecycle_mutate_calls, 0);
+		UT_ASSERT_EQ(memcmp(undo_test_lifecycle_disk.data, before.data, BLCKSZ), 0);
+		UT_ASSERT_EQ(cluster_undo_record_segments_committed_count(), 0);
+		undo_test_drain_allowed = false;
+		undo_test_record_v2_capture = false;
+	}
 }
 
 UT_TEST(test_ctrc_prepare_diagnostic_is_off_by_default_and_observation_only)
@@ -4922,10 +5979,21 @@ UT_TEST(test_receipt_consumer_later_apply_error_cannot_reuse_earlier_result)
 #ifdef CLUSTER_UNDO_RECEIPT_CONSUME_TRACE_PRESENT
 	ClusterUndoRecordPrepareReceipt receipt;
 	ClusterCtrcApplyToken token;
-	receipt_consumer_fixture(&receipt, 1, false);
-	receipt_apply_result = CLUSTER_CTRC_APPLY_FAIL_CLOSED;
+	receipt_consumer_fixture(&receipt, 1, true);
+	receipt_apply_result = CLUSTER_CTRC_APPLY_RETRY_REQUIRED;
+	receipt_zero_evidence = true;
 	UT_ASSERT_EQ(cluster_undo_record_ctrc_apply_prepared(&receipt, 0,
-		&receipt.ctrc_pending_targets[0], &token), CLUSTER_CTRC_APPLY_FAIL_CLOSED);
+		&receipt.ctrc_pending_targets[0], &token), CLUSTER_CTRC_APPLY_RETRY_REQUIRED);
+#ifdef CLUSTER_CTRC_APPLY_EVIDENCE_PRESENT
+	/* The second call is a legitimate new preflight, not an overwrite of
+	 * earlier uncertainty on the same ordinal. Its trace must start unknown. */
+	UT_ASSERT(cluster_undo_record_release_zero_effect_preflight(&receipt));
+	UT_ASSERT_EQ(cluster_undo_record_requalify_for_retry(&receipt, 32, false),
+		CLUSTER_UNDO_RECORD_PREPARE_READY);
+	UT_ASSERT_EQ(cluster_undo_record_consume_preflight(&receipt, 32),
+		CLUSTER_UNDO_RECORD_CONSUME_PREFLIGHT_READY);
+#endif
+	receipt_zero_evidence = false;
 	receipt_throw_apply = true;
 	if (sigsetjmp(receipt_error_jump, 1) == 0) {
 		(void)cluster_undo_record_ctrc_apply_prepared(&receipt, 0,
@@ -4933,6 +6001,9 @@ UT_TEST(test_receipt_consumer_later_apply_error_cannot_reuse_earlier_result)
 		UT_ASSERT(false);
 	}
 	receipt_throw_apply = false;
+	/* ERROR unwinding drops native LWLocks before this safe diagnostic drain;
+	 * retain the reservation's stale lock bit and unknown-effect obligation. */
+	receipt_buffer_locked = false;
 	undo_receipt_consumer_trace_flush("unit.later_error");
 	UT_ASSERT(strstr(receipt_last_log, "apply_call_count=2 shared_result_known=0") != NULL);
 	UT_ASSERT(strstr(receipt_last_log, "local_sync_known=0 local_sync_ok=0") != NULL);
@@ -4943,10 +6014,821 @@ UT_TEST(test_receipt_consumer_later_apply_error_cannot_reuse_earlier_result)
 #endif
 }
 
+static bool
+receipt_release_exact_zero(ClusterUndoRecordPrepareReceipt *receipt)
+{
+#ifdef CLUSTER_CTRC_APPLY_EVIDENCE_PRESENT
+	return cluster_undo_record_release_zero_effect_preflight(receipt);
+#else
+	/* Baseline's original owner cannot requalify after consume_preflight. */
+	return cluster_undo_record_requalify_for_retry(receipt, 32, false)
+		== CLUSTER_UNDO_RECORD_PREPARE_READY;
+#endif
+}
+
+UT_TEST(test_exact_zero_releases_preflight_once_then_requalifies)
+{
+	ClusterUndoRecordPrepareReceipt receipt;
+	ClusterUndoRecordPrepareReceipt before;
+	ClusterCtrcApplyToken token;
+	ClusterCtrcTargetV1 target = { 0 };
+	bool released;
+
+	receipt_abort_fixture(&receipt);
+	before = receipt;
+	target.block_number = 37;
+	receipt_apply_result = CLUSTER_CTRC_APPLY_RETRY_REQUIRED;
+	receipt_zero_evidence = true;
+	UT_ASSERT_EQ(cluster_undo_record_ctrc_apply_prepared(&receipt, 0, &target, &token),
+		CLUSTER_CTRC_APPLY_RETRY_REQUIRED);
+	released = receipt_release_exact_zero(&receipt);
+	UT_ASSERT(released);
+	if (!released)
+		return;
+	UT_ASSERT(!receipt_buffer_locked);
+	UT_ASSERT(!cluster_undo_record_reservation.consume_locked);
+	UT_ASSERT(cluster_undo_record_reservation.active);
+	UT_ASSERT_EQ(receipt_cancel_calls + receipt_unref_calls + receipt_leave_calls, 0);
+	UT_ASSERT_EQ(memcmp(&before, &receipt, sizeof(receipt)), 0);
+	UT_ASSERT(!receipt_release_exact_zero(&receipt));
+	UT_ASSERT_EQ(cluster_undo_record_requalify_for_retry(&receipt, 32, false),
+		CLUSTER_UNDO_RECORD_PREPARE_READY);
+	UT_ASSERT_EQ(memcmp(&before, &receipt, sizeof(receipt)), 0);
+	/* A new preflight can retry the same ordinal; it cannot inherit an old
+	 * attempt's proof or renew its reservation/deadline. */
+	UT_ASSERT_EQ(cluster_undo_record_consume_preflight(&receipt, 32),
+		CLUSTER_UNDO_RECORD_CONSUME_PREFLIGHT_READY);
+	UT_ASSERT_EQ(cluster_undo_record_ctrc_apply_prepared(&receipt, 0, &target, &token),
+		CLUSTER_CTRC_APPLY_RETRY_REQUIRED);
+	UT_ASSERT(receipt_release_exact_zero(&receipt));
+	UT_ASSERT_EQ(memcmp(&before, &receipt, sizeof(receipt)), 0);
+	cluster_undo_record_cancel_prepared(&receipt);
+}
+
+UT_TEST(test_exact_zero_abort_after_lwlock_release_is_cleanup_not_panic)
+{
+	ClusterUndoRecordPrepareReceipt receipt;
+	ClusterCtrcApplyToken token;
+	ClusterCtrcTargetV1 target = { 0 };
+
+	receipt_abort_fixture(&receipt);
+	target.block_number = 37;
+	receipt_apply_result = CLUSTER_CTRC_APPLY_RETRY_REQUIRED;
+	receipt_zero_evidence = true;
+	(void)cluster_undo_record_ctrc_apply_prepared(&receipt, 0, &target, &token);
+	receipt_trap_error = true;
+	if (sigsetjmp(receipt_error_jump, 1) == 0)
+		receipt_abort_after_lwlock_release();
+	else
+		UT_ASSERT(false);
+	receipt_trap_error = false;
+	if (cluster_undo_record_reservation.active)
+		return;
+	UT_ASSERT_EQ(receipt_cancel_calls, 1);
+	UT_ASSERT_EQ(receipt_unref_calls, 1);
+	UT_ASSERT_EQ(receipt_leave_calls, 1);
+	receipt_abort_after_lwlock_release();
+	UT_ASSERT_EQ(receipt_cancel_calls + receipt_unref_calls + receipt_leave_calls, 3);
+}
+
+UT_TEST(test_native_after_apply_error_keeps_original_branch_cleanup_polarity)
+{
+	for (unsigned variant = 0; variant < 5; variant++) {
+		ClusterUndoRecordPrepareReceipt receipt;
+		ClusterCtrcApplyToken token;
+		ClusterCtrcTargetV1 target = { 0 };
+		bool injected = false;
+		bool should_inject = variant != 3 && variant != 4;
+		bool safe = variant == 0 || variant == 3 || variant == 4;
+
+		receipt_abort_fixture(&receipt);
+		target.block_number = 37;
+		receipt_apply_result = variant == 2 ? CLUSTER_CTRC_APPLY_APPLIED
+			: CLUSTER_CTRC_APPLY_RETRY_REQUIRED;
+		receipt_zero_evidence = variant != 1 && variant != 2;
+		cluster_trace_normal_stop = variant != 3;
+		CritSectionCount = variant == 4 ? 1 : 0;
+		cluster_injection_armed_count = 1;
+		receipt_trap_error = true;
+		if (sigsetjmp(receipt_error_jump, 1) == 0)
+			(void)cluster_undo_record_ctrc_apply_prepared(&receipt, 0, &target, &token);
+		else
+			injected = true;
+		UT_ASSERT_EQ(injected, should_inject);
+		UT_ASSERT_EQ(receipt_after_apply_injection_hits, should_inject ? 1 : 0);
+		cluster_trace_normal_stop = false;
+		CritSectionCount = 0;
+		cluster_injection_armed_count = 0;
+		receipt_error_level = 0;
+		if (sigsetjmp(receipt_error_jump, 1) == 0) {
+			receipt_abort_after_lwlock_release();
+			UT_ASSERT(safe);
+		} else {
+			UT_ASSERT(variant == 1 || variant == 2);
+			UT_ASSERT_EQ(receipt_error_level, PANIC);
+			UT_ASSERT_EQ(receipt_cancel_calls + receipt_unref_calls + receipt_leave_calls, 0);
+		}
+		receipt_trap_error = false;
+		if (safe) {
+			UT_ASSERT(!cluster_undo_record_reservation.active);
+			UT_ASSERT_EQ(receipt_cancel_calls + receipt_unref_calls + receipt_leave_calls, 3);
+		}
+	}
+}
+
+UT_TEST(test_exact_zero_never_accepts_unknown_drift_or_new_apply)
+{
+	int variant;
+	for (variant = 0; variant < 6; variant++) {
+		ClusterUndoRecordPrepareReceipt receipt;
+		ClusterCtrcApplyToken token;
+		ClusterCtrcTargetV1 target = { 0 };
+
+		receipt_abort_fixture(&receipt);
+		target.block_number = 37;
+		receipt_apply_result = variant == 2 ? CLUSTER_CTRC_APPLY_APPLIED
+			: CLUSTER_CTRC_APPLY_RETRY_REQUIRED;
+		receipt_zero_evidence = variant != 0 && variant != 2;
+		(void)cluster_undo_record_ctrc_apply_prepared(&receipt, 0, &target, &token);
+		if (variant == 5) {
+			UT_ASSERT(receipt_release_exact_zero(&receipt));
+			receipt_evidence_valid = false;
+			UT_ASSERT_EQ(cluster_undo_record_consume_preflight(&receipt, 32),
+				CLUSTER_UNDO_RECORD_CONSUME_PREFLIGHT_REFUSED);
+			UT_ASSERT(!receipt_buffer_locked);
+			continue;
+		}
+		if (variant == 1)
+			receipt_evidence_valid = false;
+		if (variant == 3) {
+			receipt.ctrc_handles[0].journal_slot_generation++;
+			UT_ASSERT(cluster_undo_record_receipt_sync(&receipt));
+		}
+		if (variant == 4) {
+			receipt.ctrc_pending_mask |= 4; /* Unsupported ordinal cannot be ignored. */
+			UT_ASSERT(cluster_undo_record_receipt_sync(&receipt));
+		}
+		UT_ASSERT(!receipt_release_exact_zero(&receipt));
+		UT_ASSERT(receipt_buffer_locked);
+		UT_ASSERT(cluster_undo_record_reservation.active);
+		receipt_trap_error = true;
+		if (sigsetjmp(receipt_error_jump, 1) == 0) {
+			receipt_abort_after_lwlock_release();
+			UT_ASSERT(false);
+		} else
+			UT_ASSERT_EQ(receipt_error_level, PANIC);
+		receipt_trap_error = false;
+		UT_ASSERT_EQ(receipt_cancel_calls + receipt_unref_calls + receipt_leave_calls, 0);
+	}
+}
+
+UT_TEST(test_exact_zero_cannot_overwrite_an_earlier_unknown_call)
+{
+	ClusterUndoRecordPrepareReceipt receipt;
+	ClusterCtrcApplyToken token;
+	ClusterCtrcTargetV1 target = { 0 };
+
+	receipt_abort_fixture(&receipt);
+	target.block_number = 37;
+	receipt_apply_result = CLUSTER_CTRC_APPLY_RETRY_REQUIRED;
+	UT_ASSERT_EQ(cluster_undo_record_ctrc_apply_prepared(&receipt, 0, &target, &token),
+		CLUSTER_CTRC_APPLY_RETRY_REQUIRED); /* UNKNOWN: may have performed a CAS. */
+	receipt_zero_evidence = true;
+	UT_ASSERT_EQ(cluster_undo_record_ctrc_apply_prepared(&receipt, 0, &target, &token),
+		CLUSTER_CTRC_APPLY_FAIL_CLOSED);
+	UT_ASSERT_EQ(receipt_apply_calls, 1);
+	UT_ASSERT(!receipt_release_exact_zero(&receipt));
+}
+
+static void
+receipt_zero_two_target_fixture(ClusterUndoRecordPrepareReceipt *receipt, uint8 reuse)
+{
+	uint8 ordinal;
+	receipt_fixture_ready(UNDO_RECORD_UPDATE, receipt);
+	receipt->ctrc_pending_mask = 3;
+	for (ordinal = 0; ordinal < 2; ordinal++) {
+		UndoItlHistoryEntry history = { 0 };
+		receipt->ctrc_pending_targets[ordinal].block_number = 37 + ordinal;
+		receipt->ctrc_pending_targets[ordinal].itl_slot_index = ordinal;
+		UT_ASSERT(cluster_undo_record_receipt_sync(receipt));
+		UT_ASSERT(cluster_undo_record_ctrc_prepare_pending(receipt, ordinal));
+		history.block = 37 + ordinal;
+		history.slot_index = ordinal;
+		history.after_kind = ITL_FLAG_ACTIVE;
+		history.after_write_scn = 999;
+		UT_ASSERT(cluster_undo_record_stage_history(receipt, ordinal, &history));
+	}
+	/* Runtime-boundary fixture supplies original borrowed APPLIED handles. */
+	receipt->ctrc_reuse_mask = reuse;
+	UT_ASSERT(cluster_undo_record_receipt_sync(receipt));
+	UT_ASSERT_EQ(cluster_undo_record_consume_preflight(receipt, 32),
+		CLUSTER_UNDO_RECORD_CONSUME_PREFLIGHT_READY);
+}
+
+UT_TEST(test_exact_zero_all_ordinals_keep_unattempted_and_borrowed_owners)
+{
+	uint8 reuse;
+	for (reuse = 0; reuse < 4; reuse++) {
+		ClusterUndoRecordPrepareReceipt receipt;
+		ClusterCtrcApplyToken token;
+		ClusterCtrcTargetV1 target = { 0 };
+		bool released;
+
+		receipt_zero_two_target_fixture(&receipt, reuse);
+		target.block_number = 37;
+		receipt_zero_evidence = true;
+		receipt_apply_result = CLUSTER_CTRC_APPLY_RETRY_REQUIRED;
+		UT_ASSERT_EQ(cluster_undo_record_ctrc_apply_prepared(&receipt, 0, &target, &token),
+			CLUSTER_CTRC_APPLY_RETRY_REQUIRED);
+		released = receipt_release_exact_zero(&receipt);
+		UT_ASSERT(released);
+		if (!released)
+			continue;
+		UT_ASSERT_EQ(cluster_undo_record_requalify_for_retry(&receipt, 32, false),
+			CLUSTER_UNDO_RECORD_PREPARE_READY);
+		cluster_undo_record_cancel_prepared(&receipt);
+		UT_ASSERT_EQ(receipt_cancel_calls, 2 - ((reuse & 1) != 0) - ((reuse & 2) != 0));
+	}
+}
+
+UT_TEST(test_exact_zero_later_ordinal_does_not_erase_first_apply)
+{
+	ClusterUndoRecordPrepareReceipt receipt;
+	ClusterCtrcApplyToken token;
+	ClusterCtrcTargetV1 target = { 0 };
+
+	receipt_zero_two_target_fixture(&receipt, 0);
+	target.block_number = 37;
+	UT_ASSERT_EQ(cluster_undo_record_ctrc_apply_prepared(&receipt, 0, &target, &token),
+		CLUSTER_CTRC_APPLY_APPLIED);
+	target.block_number = 38;
+	target.itl_slot_index = 1;
+	receipt_zero_evidence = true;
+	receipt_apply_result = CLUSTER_CTRC_APPLY_RETRY_REQUIRED;
+	(void)cluster_undo_record_ctrc_apply_prepared(&receipt, 1, &target, &token);
+	UT_ASSERT(!receipt_release_exact_zero(&receipt));
+	UT_ASSERT_EQ(receipt.ctrc_applied_mask, 1);
+	UT_ASSERT(receipt_buffer_locked);
+	receipt_trap_error = true;
+	if (sigsetjmp(receipt_error_jump, 1) == 0) {
+		receipt_abort_after_lwlock_release();
+		UT_ASSERT(false);
+	} else
+		UT_ASSERT_EQ(receipt_error_level, PANIC);
+	receipt_trap_error = false;
+	UT_ASSERT_EQ(receipt_cancel_calls + receipt_unref_calls + receipt_leave_calls, 0);
+}
+
+static void
+receipt_assert_uncertain_abort(void)
+{
+	receipt_error_level = 0;
+	receipt_error_detail[0] = '\0';
+	receipt_trap_error = true;
+	if (sigsetjmp(receipt_error_jump, 1) == 0) {
+		receipt_abort_after_lwlock_release();
+		UT_ASSERT(false);
+	} else {
+		UT_ASSERT_EQ(receipt_error_level, PANIC);
+		UT_ASSERT(strstr(receipt_error_detail, "PGRAC_REASON=UNDO_ABORT_EFFECT_UNCERTAIN ") != NULL);
+	}
+	receipt_trap_error = false;
+	UT_ASSERT(cluster_undo_record_reservation.active);
+	UT_ASSERT_EQ(receipt_cancel_calls + receipt_unref_calls + receipt_leave_calls, 0);
+}
+
+/* The native return-point ERROR precedes the local applied bit. A PANIC
+ * without the original shared result must not stand in for an APPLIED cut. */
+UT_TEST(test_abort_detail_identifies_applied_before_local_accounting)
+{
+	ClusterUndoRecordPrepareReceipt receipt;
+	ClusterCtrcApplyToken token;
+	ClusterCtrcTargetV1 target = { 0 };
+
+	receipt_abort_fixture(&receipt);
+	target.block_number = 37;
+	cluster_trace_normal_stop = true;
+	cluster_injection_armed_count = 1;
+	receipt_trap_error = true;
+	if (sigsetjmp(receipt_error_jump, 1) == 0) {
+		(void)cluster_undo_record_ctrc_apply_prepared(&receipt, 0, &target, &token);
+		UT_ASSERT(false);
+	} else
+		UT_ASSERT_EQ(receipt_error_level, ERROR);
+	cluster_injection_armed_count = 0;
+	UT_ASSERT_EQ(receipt.ctrc_applied_mask, 0);
+	receipt_assert_uncertain_abort();
+	UT_ASSERT(strstr(receipt_error_detail, "attempted_mask=1 zero_effect_mask=0 pending_mask=1 prepared_mask=1 ") != NULL);
+	UT_ASSERT(strstr(receipt_error_detail, "trace_sample_mask=1 shared_result_known_mask=1 shared_result_0=1 shared_result_1=0 apply_call_count_0=1 apply_call_count_1=0 authoritative=0") != NULL);
+}
+
+UT_TEST(test_abort_detail_does_not_invent_a_shared_result_after_error)
+{
+	ClusterUndoRecordPrepareReceipt receipt;
+	ClusterCtrcApplyToken token;
+	ClusterCtrcTargetV1 target = { 0 };
+
+	receipt_abort_fixture(&receipt);
+	target.block_number = 37;
+	cluster_trace_normal_stop = true;
+	receipt_throw_apply = true;
+	receipt_trap_error = true;
+	if (sigsetjmp(receipt_error_jump, 1) == 0) {
+		(void)cluster_undo_record_ctrc_apply_prepared(&receipt, 0, &target, &token);
+		UT_ASSERT(false);
+	}
+	receipt_throw_apply = false;
+	UT_ASSERT_EQ(receipt_apply_calls, 1);
+	receipt_assert_uncertain_abort();
+	UT_ASSERT(strstr(receipt_error_detail, "trace_sample_mask=1 shared_result_known_mask=0 shared_result_0=0 shared_result_1=0 apply_call_count_0=1 apply_call_count_1=0 authoritative=0") != NULL);
+}
+
+UT_TEST(test_abort_detail_keeps_both_ordinals_at_second_return_error)
+{
+	ClusterUndoRecordPrepareReceipt receipt;
+	ClusterCtrcApplyToken token;
+	ClusterCtrcTargetV1 target = { 0 };
+
+	receipt_zero_two_target_fixture(&receipt, 0);
+	cluster_trace_normal_stop = true;
+	target.block_number = 37;
+	UT_ASSERT_EQ(cluster_undo_record_ctrc_apply_prepared(&receipt, 0, &target, &token),
+		CLUSTER_CTRC_APPLY_APPLIED);
+	target.block_number = 38;
+	target.itl_slot_index = 1;
+	cluster_injection_armed_count = 1;
+	receipt_trap_error = true;
+	if (sigsetjmp(receipt_error_jump, 1) == 0) {
+		(void)cluster_undo_record_ctrc_apply_prepared(&receipt, 1, &target, &token);
+		UT_ASSERT(false);
+	} else
+		UT_ASSERT_EQ(receipt_error_level, ERROR);
+	cluster_injection_armed_count = 0;
+	UT_ASSERT_EQ(receipt.ctrc_applied_mask, 1);
+	receipt_assert_uncertain_abort();
+	UT_ASSERT(strstr(receipt_error_detail, "applied=1 reuse=0 attempted_mask=3 zero_effect_mask=0 pending_mask=3 prepared_mask=3 ") != NULL);
+	UT_ASSERT(strstr(receipt_error_detail, "trace_sample_mask=3 shared_result_known_mask=3 shared_result_0=1 shared_result_1=1 apply_call_count_0=1 apply_call_count_1=1 authoritative=0") != NULL);
+}
+
+UT_TEST(test_abort_detail_refuses_stale_or_disabled_sample_identity)
+{
+	for (unsigned variant = 0; variant < 7; variant++) {
+		ClusterUndoRecordPrepareReceipt receipt;
+		ClusterCtrcApplyToken token;
+		ClusterCtrcTargetV1 target = { 0 };
+
+		receipt_abort_fixture(&receipt);
+		target.block_number = 37;
+		cluster_trace_normal_stop = true;
+		UT_ASSERT_EQ(cluster_undo_record_ctrc_apply_prepared(&receipt, 0, &target, &token),
+			CLUSTER_CTRC_APPLY_APPLIED);
+		switch (variant) {
+			case 0: cluster_trace_normal_stop = false; break;
+			case 1: undo_receipt_consumer_trace.valid = false; break;
+			case 2: undo_receipt_consumer_trace.sequence++; break;
+			case 3: undo_receipt_consumer_trace.attempt++; break;
+			case 4: undo_receipt_consumer_trace.handles[0].journal_slot_generation++; break;
+			case 5: undo_receipt_consumer_trace.attempted = 0; break;
+			case 6: cluster_undo_record_reservation.receipt.reservation_sequence++; break;
+		}
+		receipt_assert_uncertain_abort();
+		UT_ASSERT(strstr(receipt_error_detail, "trace_sample_mask=0 shared_result_known_mask=0 shared_result_0=0 shared_result_1=0 apply_call_count_0=0 apply_call_count_1=0 authoritative=0") != NULL);
+	}
+}
+
+/* Capture itself is exercised with actual native frames in
+ * test_cluster_savepoint. Here those boundaries are explicit stubs, while
+ * receipt validation, APPLY, abort and the record consumer are actual code. */
+UT_TEST(test_operation_capture_precedes_reservation_side_effects)
+{
+	char *source = read_undo_record_source();
+	const char *prepare = source == NULL ? NULL : strstr(source,
+		"\ncluster_undo_record_prepare_trace_impl(uint8 record_type");
+	const char *capture = prepare == NULL ? NULL : strstr(prepare, "undo_record_capture_operation(");
+	const char *size
+		= prepare == NULL ? NULL : strstr(prepare, "undo_prepared_record_total_length(");
+	const char *cancel = prepare == NULL ? NULL : strstr(prepare, "cluster_undo_record_cancel_prepared(");
+	const char *create = prepare == NULL ? NULL : strstr(prepare,
+		"cluster_undo_active_segment_for_node_or_create(");
+	UT_ASSERT_NOT_NULL(capture);
+	UT_ASSERT_NOT_NULL(size);
+	UT_ASSERT_NOT_NULL(cancel);
+	UT_ASSERT_NOT_NULL(create);
+	if (capture != NULL && cancel != NULL && create != NULL)
+		UT_ASSERT(capture < cancel && capture < create);
+	if (capture != NULL && size != NULL)
+		UT_ASSERT(capture < size);
+#ifdef CLUSTER_UNDO_OPERATION_CAPTURE_PRESENT
+	{
+		ClusterUndoRecordPrepareReceipt receipt;
+		ClusterSavepointOperation captured;
+		receipt_fixture_ready(UNDO_RECORD_UPDATE, &receipt);
+		UT_ASSERT(undo_record_capture_operation(1, 0, &captured));
+		UT_ASSERT_EQ(memcmp(&captured, &receipt_operation, sizeof(captured)), 0);
+		UT_ASSERT_EQ(receipt_capture_calls, 1);
+		UT_ASSERT_EQ(receipt_prepare_calls + receipt_apply_calls + receipt_cancel_calls, 0);
+	}
+#endif
+	free(source);
+}
+
+UT_TEST(test_operation_capture_refuses_unproved_owner_and_old_format_child)
+{
+#ifdef CLUSTER_UNDO_OPERATION_CAPTURE_PRESENT
+	for (unsigned variant = 0; variant < 4; variant++) {
+		ClusterUndoRecordPrepareReceipt receipt;
+		ClusterSavepointOperation captured;
+		ClusterSavepointOperation empty = { 0 };
+		receipt_fixture_ready(UNDO_RECORD_UPDATE, &receipt);
+		switch (variant) {
+			case 0: receipt_capture_ok = false; break;
+			case 1: receipt_operation.top.segment_id++; break;
+			case 2: receipt_operation.top.slot_offset++; break;
+			case 3:
+				receipt_operation.operation_fxid = FullTransactionIdFromEpochAndXid(5, 701);
+				receipt_operation.subid++;
+				break;
+		}
+		memset(&captured, 0xa5, sizeof(captured));
+		UT_ASSERT(!undo_record_capture_operation(1, 0, &captured));
+		UT_ASSERT_EQ(memcmp(&captured, &empty, sizeof(captured)), 0);
+		UT_ASSERT_EQ(receipt_capture_calls, 1);
+		UT_ASSERT_EQ(receipt_prepare_calls + receipt_apply_calls + receipt_cancel_calls
+			+ receipt_leave_calls + receipt_unref_calls, 0);
+		UT_ASSERT(cluster_undo_record_reservation.active);
+	}
+#else
+	UT_ASSERT(false);
+#endif
+}
+
+UT_TEST(test_receipt_sync_cannot_replace_frozen_operation)
+{
+#ifdef CLUSTER_UNDO_OPERATION_CAPTURE_PRESENT
+	ClusterUndoRecordPrepareReceipt receipt;
+	ClusterUndoRecordPrepareReceipt original;
+	receipt_fixture_ready(UNDO_RECORD_UPDATE, &receipt);
+	original = receipt;
+	receipt.operation.operation_sequence++;
+	UT_ASSERT(!cluster_undo_record_receipt_sync(&receipt));
+	UT_ASSERT_EQ(memcmp(&cluster_undo_record_reservation.receipt,
+		&original, sizeof(original)), 0);
+	cluster_undo_record_cancel_prepared(&original);
+	UT_ASSERT(!cluster_undo_record_reservation.active);
+#else
+	UT_ASSERT(false);
+#endif
+}
+
+UT_TEST(test_receipt_sync_cannot_replace_the_prepared_payload_shape)
+{
+	for (unsigned variant = 0; variant < 4; variant++) {
+		ClusterUndoRecordPrepareReceipt receipt;
+		ClusterUndoRecordPrepareReceipt original;
+
+		receipt_fixture_ready(UNDO_RECORD_UPDATE, &receipt);
+		original = receipt;
+		switch (variant) {
+		case 0:
+			receipt.payload_capacity++;
+			break;
+		case 1:
+			receipt.payload_capacity--;
+			break;
+		case 2:
+			receipt.payload_capacity = PG_UINT16_MAX;
+			break;
+		case 3:
+			receipt.record_type = UNDO_RECORD_INSERT;
+			break;
+		}
+		UT_ASSERT(!cluster_undo_record_receipt_sync(&receipt));
+		UT_ASSERT_EQ(memcmp(&cluster_undo_record_reservation.receipt, &original, sizeof(original)),
+					 0);
+		cluster_undo_record_cancel_prepared(&original);
+		UT_ASSERT(!cluster_undo_record_reservation.active);
+		UT_ASSERT_EQ(receipt_leave_calls, 1);
+	}
+}
+
+UT_TEST(test_payload_shape_sync_after_apply_keeps_the_original_debt)
+{
+	for (unsigned variant = 0; variant < 2; variant++) {
+		ClusterUndoRecordPrepareReceipt receipt;
+		ClusterUndoRecordPrepareReceipt original;
+
+		receipt_consumer_fixture(&receipt, 1, true);
+		receipt_consumer_apply(&receipt, 0);
+		original = receipt;
+		if (variant == 0)
+			receipt.payload_capacity++;
+		else
+			receipt.record_type = UNDO_RECORD_UPDATE;
+		UT_ASSERT(!cluster_undo_record_receipt_sync(&receipt));
+		UT_ASSERT_EQ(memcmp(&cluster_undo_record_reservation.receipt, &original, sizeof(original)),
+					 0);
+		UT_ASSERT_EQ(cluster_undo_record_reservation.receipt.ctrc_applied_mask, 1);
+		receipt_assert_uncertain_abort();
+	}
+}
+
+UT_TEST(test_prepared_operation_recheck_refuses_scope_and_full_identity_drift)
+{
+#ifdef CLUSTER_UNDO_OPERATION_CAPTURE_PRESENT
+	for (unsigned variant = 0; variant < 6; variant++) {
+		ClusterUndoRecordPrepareReceipt receipt;
+		receipt_fixture_ready(UNDO_RECORD_UPDATE, &receipt);
+		switch (variant) {
+			case 0: receipt_scope_valid = false; break;
+			case 1: receipt_operation.operation_fxid = FullTransactionIdFromEpochAndXid(6, 700); break;
+			case 2: receipt_operation.top_fxid = FullTransactionIdFromEpochAndXid(6, 700); break;
+			case 3: receipt_operation.subid++; break;
+			case 4: receipt_operation.top.segment_generation++; break;
+			case 5: receipt_operation.top.slot_wrap++; break;
+		}
+		UT_ASSERT(!cluster_undo_record_prepared_recheck(&receipt, 32));
+		UT_ASSERT_EQ(receipt_capture_calls, 0);
+		UT_ASSERT_EQ(receipt_prepare_calls + receipt_apply_calls, 0);
+		/* Scope drift cannot steal the original reservation's cleanup. */
+		cluster_undo_record_cancel_prepared(&receipt);
+		UT_ASSERT(!cluster_undo_record_reservation.active);
+		UT_ASSERT_EQ(receipt_leave_calls, 1);
+	}
+#else
+	UT_ASSERT(false);
+#endif
+}
+
+UT_TEST(test_ctrc_prepare_cannot_rebind_receipt_to_current_scope)
+{
+#ifdef CLUSTER_UNDO_OPERATION_CAPTURE_PRESENT
+	ClusterUndoRecordPrepareReceipt receipt;
+	receipt_fixture_ready(UNDO_RECORD_UPDATE, &receipt);
+	receipt.ctrc_pending_mask = 1;
+	receipt.ctrc_pending_targets[0].block_number = 37;
+	UT_ASSERT(cluster_undo_record_receipt_sync(&receipt));
+	receipt_operation.subid++;
+	UT_ASSERT(!cluster_undo_record_ctrc_prepare_pending(&receipt, 0));
+	UT_ASSERT_EQ(receipt_prepare_calls + receipt_owner_calls, 0);
+	UT_ASSERT_EQ(receipt.ctrc_prepared_mask, 0);
+	cluster_undo_record_cancel_prepared(&receipt);
+	UT_ASSERT_EQ(receipt_cancel_calls, 0);
+	UT_ASSERT_EQ(receipt_leave_calls, 1);
+#else
+	UT_ASSERT(false);
+#endif
+}
+
+UT_TEST(test_preflight_and_apply_refuse_scope_drift_before_shared_mutation)
+{
+#ifdef CLUSTER_UNDO_OPERATION_CAPTURE_PRESENT
+	ClusterUndoRecordPrepareReceipt receipt;
+	ClusterCtrcApplyToken token;
+	ClusterCtrcTargetV1 target;
+	receipt_consumer_fixture(&receipt, 1, false);
+	receipt_scope_valid = false;
+	UT_ASSERT_EQ(cluster_undo_record_consume_preflight(&receipt, sizeof(UndoInsertPayload)),
+		CLUSTER_UNDO_RECORD_CONSUME_PREFLIGHT_REFUSED);
+	UT_ASSERT(!receipt_buffer_locked);
+	UT_ASSERT_EQ(receipt_apply_calls, 0);
+	cluster_undo_record_cancel_prepared(&receipt);
+	receipt_consumer_fixture(&receipt, 1, true);
+	target = receipt.ctrc_pending_targets[0];
+	receipt_scope_valid = false;
+	UT_ASSERT_EQ(cluster_undo_record_ctrc_apply_prepared(&receipt, 0, &target, &token),
+		CLUSTER_CTRC_APPLY_FAIL_CLOSED);
+	UT_ASSERT(!cluster_undo_record_reservation.apply_attempted);
+	UT_ASSERT_EQ(receipt_apply_calls, 0);
+	receipt_abort_after_lwlock_release();
+	UT_ASSERT(!cluster_undo_record_reservation.active);
+	UT_ASSERT_EQ(receipt_cancel_calls, 1);
+#else
+	UT_ASSERT(false);
+#endif
+}
+
+UT_TEST(test_consumer_uses_frozen_writer_and_canonical_wrap)
+{
+#ifdef CLUSTER_UNDO_OPERATION_CAPTURE_PRESENT
+	ClusterUndoRecordPrepareReceipt receipt;
+	ClusterSavepointOperation captured;
+	UBA uba;
+	const UndoSlotDirEntry *slot;
+	const UndoRecordHeader *record;
+	receipt_consumer_fixture(&receipt, 1, true);
+	captured = receipt.operation;
+	receipt_consumer_apply(&receipt, 0);
+	receipt_consumer_finish(&receipt, &uba);
+	UT_ASSERT(!UBA_is_invalid(uba));
+	slot = UNDO_SLOT_DIR_PTR(cluster_undo_pending.buf, 0);
+	record = (const UndoRecordHeader *)(cluster_undo_pending.buf + slot->record_offset);
+	UT_ASSERT_EQ(record->xid, XidFromFullTransactionId(captured.operation_fxid));
+	/* The old current-binding probe returns wrap=1 in this fixture. */
+	UT_ASSERT_EQ(record->tt_wrap_plus1, captured.top.slot_wrap + 1);
+	UT_ASSERT_EQ(record->payload_length, sizeof(UndoInsertPayload) + sizeof(UndoItlHistoryTrailer));
+	UT_ASSERT_EQ(record->flags & ~UNDO_REC_FLAG_FIRST_IN_TX, UNDO_REC_FLAG_HAS_ITL_HISTORY);
+#else
+	UT_ASSERT(false);
+#endif
+}
+
+UT_TEST(test_post_apply_identity_drift_retains_original_fail_stop_duty)
+{
+#ifdef CLUSTER_UNDO_OPERATION_CAPTURE_PRESENT
+	ClusterUndoRecordPrepareReceipt receipt;
+	ClusterUndoRecordTarget target = { 0 };
+	UndoInsertPayload payload = { 0 };
+	UBA uba;
+	receipt_consumer_fixture(&receipt, 1, true);
+	receipt_consumer_apply(&receipt, 0);
+	receipt_scope_valid = false;
+	UT_ASSERT_EQ(cluster_undo_record_consume_prepared(&receipt, &target, &payload,
+		sizeof(payload), &uba), CLUSTER_UNDO_RECORD_CONSUME_REFUSED);
+	UT_ASSERT(UBA_is_invalid(uba));
+	UT_ASSERT_EQ(receipt_install_calls, 0);
+	receipt_assert_uncertain_abort();
+#else
+	UT_ASSERT(false);
+#endif
+}
+
+UT_TEST(test_exact_zero_abort_keeps_cleanup_after_native_scope_ends)
+{
+#ifdef CLUSTER_UNDO_OPERATION_CAPTURE_PRESENT
+	ClusterUndoRecordPrepareReceipt receipt;
+	ClusterCtrcApplyToken token;
+	ClusterCtrcTargetV1 target = { 0 };
+	receipt_abort_fixture(&receipt);
+	target.block_number = 37;
+	receipt_apply_result = CLUSTER_CTRC_APPLY_RETRY_REQUIRED;
+	receipt_zero_evidence = true;
+	UT_ASSERT_EQ(cluster_undo_record_ctrc_apply_prepared(&receipt, 0, &target, &token),
+		CLUSTER_CTRC_APPLY_RETRY_REQUIRED);
+	receipt_scope_valid = false;
+	receipt_abort_after_lwlock_release();
+	UT_ASSERT(!cluster_undo_record_reservation.active);
+	UT_ASSERT_EQ(receipt_cancel_calls, 1);
+	UT_ASSERT_EQ(receipt_unref_calls, 1);
+	UT_ASSERT_EQ(receipt_leave_calls, 1);
+#else
+	UT_ASSERT(false);
+#endif
+}
+
+#include "test_cluster_undo_savepoint_reserve.inc"
+#include "test_cluster_undo_savepoint_pending.inc"
+#include "test_cluster_undo_savepoint_head.inc"
+#include "test_cluster_undo_savepoint_cursor.inc"
+#include "test_cluster_undo_savepoint_complete.inc"
+#include "test_cluster_undo_savepoint_precommit.inc"
+#include "test_cluster_undo_savepoint_driver.inc"
+
 int
 main(int argc, char **argv)
 {
-	UT_PLAN(115);
+	UT_PLAN(258);
+
+	UT_RUN(test_rollback_driver_publishes_marks_and_reads_complete);
+	UT_RUN(test_rollback_driver_empty_range_keeps_unused_reservation);
+	UT_RUN(test_rollback_driver_runs_every_physical_block);
+	UT_RUN(test_rollback_driver_repeat_requires_actual_complete_readback);
+	UT_RUN(test_rollback_driver_unknown_handles_clear_output);
+	UT_RUN(test_rollback_driver_never_cancels_unsettled_data);
+	UT_RUN(test_rollback_driver_prepublication_refusal_cannot_resume_parent);
+	UT_RUN(test_rollback_driver_stage_failures_keep_original_responsibility);
+	UT_RUN(test_rollback_driver_post_complete_corruption_is_fatal);
+	UT_RUN(test_precommit_qualifies_complete_after_child_frame_is_gone);
+	UT_RUN(test_precommit_allows_live_prefix_but_requires_control_reachable);
+	UT_RUN(test_precommit_refuses_native_or_canonical_identity_drift);
+	UT_RUN(test_precommit_cannot_commit_pending_or_marking_control);
+	UT_RUN(test_precommit_refuses_staged_unpublished_control);
+	UT_RUN(test_precommit_rechecks_actual_control_and_discarded_range);
+	UT_RUN(test_precommit_rechecks_current_native_head_and_binding_at_each_pin);
+	UT_RUN(test_precommit_repeat_still_reads_real_disposition);
+	UT_RUN(test_precommit_unused_reservations_and_empty_list_are_not_completed);
+	UT_RUN(test_precommit_checks_all_controls_in_original_list);
+	UT_RUN(test_complete_publishes_exact_body_after_all_marks_read_back);
+	UT_RUN(test_complete_repeat_requalifies_without_new_wal);
+	UT_RUN(test_complete_rejects_incomplete_published_cursor);
+	UT_RUN(test_complete_refuses_actual_live_unknown_or_bad_chain);
+	UT_RUN(test_complete_does_not_use_visited_count_as_stop_proof);
+	UT_RUN(test_complete_rechecks_native_current_and_frame);
+	UT_RUN(test_complete_requires_actual_flushed_mark_and_cursor);
+	UT_RUN(test_complete_wal_install_and_flush_failures_keep_refs);
+	UT_RUN(test_complete_post_flush_readback_cannot_trust_cache);
+	UT_RUN(test_complete_unknown_and_unpublished_clear_output);
+	UT_RUN(test_complete_cross_block_readback_follows_actual_prev);
+	UT_RUN(test_complete_cannot_be_advanced_as_marking);
+	UT_RUN(test_cursor_caches_unaligned_control_without_header_dereference);
+	UT_RUN(test_cursor_cross_block_progress_follows_actual_prev);
+	UT_RUN(test_cursor_cross_block_cycle_cannot_reset_at_batch_boundary);
+	UT_RUN(test_cursor_marks_one_block_before_progress_and_flush);
+	UT_RUN(test_cursor_already_discarded_data_is_idempotent);
+	UT_RUN(test_cursor_exact_stop_repeat_is_not_complete);
+	UT_RUN(test_cursor_traverses_old_complete_control_without_effect);
+	UT_RUN(test_cursor_rejects_legacy_data_without_scope_proof);
+	UT_RUN(test_cursor_rechecks_actual_control_before_marking);
+	UT_RUN(test_cursor_rejects_malformed_next_before_publication);
+	UT_RUN(test_cursor_rechecks_original_current_native_and_scope);
+	UT_RUN(test_cursor_failures_between_mark_and_cursor_keep_pending_owner);
+	UT_RUN(test_cursor_flush_failures_cannot_resume_parent);
+	UT_RUN(test_cursor_requires_actual_head_publication);
+	UT_RUN(test_cursor_respects_same_block_control_and_data);
+	UT_RUN(test_control_head_pipeline_publishes_after_complete_chain_proof);
+	UT_RUN(test_control_head_pipeline_nil_tt_and_stop_preserve_full_chain);
+	UT_RUN(test_control_head_pipeline_rejects_malformed_retained_members);
+	UT_RUN(test_control_head_pipeline_requires_stop_and_canonical_ancestry);
+	UT_RUN(test_control_head_pipeline_validates_below_stop);
+	UT_RUN(test_control_head_pipeline_rechecks_original_pin_publication);
+	UT_RUN(test_control_head_pipeline_refuses_unknown_preparation_debt);
+	UT_RUN(test_control_head_pipeline_promotes_tt_errors_after_pending);
+	UT_RUN(test_control_head_pipeline_requires_later_durable_cut);
+	UT_RUN(test_control_head_pipeline_rechecks_scope_and_local_owner_after_tt);
+	UT_RUN(test_control_head_pipeline_refuses_second_publication);
+	UT_RUN(test_control_head_pipeline_reserved_controls_are_off_chain);
+	UT_RUN(test_control_pending_installs_literal_image_before_head_publication);
+	UT_RUN(test_control_pending_repeat_requires_identical_pending_bytes);
+	UT_RUN(test_control_pending_refuses_changed_bounds_without_effects);
+	UT_RUN(test_control_pending_rejects_malformed_original_material);
+	UT_RUN(test_control_pending_rechecks_current_scope_and_modifier);
+	UT_RUN(test_control_pending_critical_wal_failures_keep_owner_and_cleanup);
+	UT_RUN(test_control_pending_updates_old_block_without_rewinding_allocator);
+	UT_RUN(test_control_pending_empty_scope_does_not_claim_completion);
+	UT_RUN(test_control_pending_preserves_success_diagnostics_and_refuses_unknown_debt);
+	UT_RUN(test_pending_candidate_exact_bytes_keep_reserved_source);
+	UT_RUN(test_pending_candidate_requires_full_expected_operation);
+	UT_RUN(test_pending_candidate_cannot_rearm_a_phase_or_change_sequence);
+	UT_RUN(test_pending_candidate_rejects_self_empty_and_bad_addresses);
+	UT_RUN(test_pending_candidate_preserves_original_codec_domain);
+	UT_RUN(test_pending_candidate_bounds_nulls_and_failure_no_copy);
+	UT_RUN(test_pending_candidate_private_alias_and_counter_limits);
+
+	UT_RUN(test_control_bounds_refuse_reserved_self_stop);
+	UT_RUN(test_control_bounds_freeze_empty_stop_without_io);
+	UT_RUN(test_control_bounds_keep_parent_and_new_ancestor_stops);
+	UT_RUN(test_control_bounds_reservation_rejects_malformed_original_head);
+	UT_RUN(test_control_bounds_preserve_outstanding_data_ownership);
+	UT_RUN(test_control_bounds_reject_unknown_retired_and_changed_scope);
+	UT_RUN(test_control_bounds_reject_self_head_and_lost_stop);
+	UT_RUN(test_control_bounds_reserve_drift_keeps_original_parent);
+	UT_RUN(test_reserved_controls_later_batch_error_keeps_prior_parent);
+	UT_RUN(test_reserved_controls_nonshared_pending_keeps_its_original_ref);
+	UT_RUN(test_reserved_control_is_physical_but_not_top_head);
+	UT_RUN(test_reserved_controls_batch_with_independent_refs);
+	UT_RUN(test_reserved_controls_refuse_existing_data_reservation);
+	UT_RUN(test_reserved_controls_refuse_unproved_scope_before_storage);
+	UT_RUN(test_reserved_controls_fail_before_install_without_leaking_refs);
+	UT_RUN(test_reserved_controls_wal_error_preserves_original_cleanup);
+	UT_RUN(test_reserved_controls_cross_block_and_release_only_owned_refs);
+	UT_RUN(test_reserved_controls_top_teardown_retires_all_unused_refs);
+	UT_RUN(test_rollback_codec_reserved_unaligned_zero_progress);
+	UT_RUN(test_rollback_codec_active_phases_and_cross_segment_stops);
+	UT_RUN(test_rollback_codec_marking_initial_and_last_cursor_cut);
+	UT_RUN(test_rollback_codec_full_xid_wrap_and_counter_boundaries);
+	UT_RUN(test_rollback_codec_rejects_body_domain_drift);
+	UT_RUN(test_rollback_codec_rejects_owner_tail_drift);
+	UT_RUN(test_rollback_codec_rejects_header_domain_drift);
+	UT_RUN(test_rollback_codec_rejects_nonrecord_or_foreign_cursor_addresses);
+	UT_RUN(test_rollback_codec_rejects_phase_progress_contradictions);
+	UT_RUN(test_rollback_codec_short_null_and_missing_outputs);
+	UT_RUN(test_rollback_encoder_exact_bytes_and_capacity_before_copy);
+	UT_RUN(test_rollback_codec_legacy_data_consumers_stay_closed);
+	UT_RUN(test_payload_encoder_preserves_v1_and_emits_exact_child_tail);
+	UT_RUN(test_payload_encoder_refuses_short_candidate_before_any_copy);
+	UT_RUN(test_payload_encoder_rejects_malformed_operation_or_body);
+	UT_RUN(test_payload_encoder_carries_the_maximum_legal_old_tuple);
+	UT_RUN(test_operation_planned_uba_reserves_the_complete_child_tail);
+	UT_RUN(test_operation_planned_uba_does_not_wrap_maximum_body_size);
+	UT_RUN(test_receipt_sync_cannot_replace_the_prepared_payload_shape);
+	UT_RUN(test_payload_shape_sync_after_apply_keeps_the_original_debt);
+	UT_RUN(test_operation_codec_unaligned_live_and_discarded);
+	UT_RUN(test_operation_codec_all_original_body_shapes);
+	UT_RUN(test_operation_codec_epoch_and_counter_boundaries);
+	UT_RUN(test_operation_codec_rejects_unproved_tail_fields);
+	UT_RUN(test_operation_codec_rejects_record_domain_drift);
+	UT_RUN(test_operation_codec_short_null_and_missing_outputs);
+	UT_RUN(test_operation_codec_keeps_original_body_and_history_guards);
+	UT_RUN(test_operation_codec_legacy_consumers_stay_closed);
+	UT_RUN(test_receipt_sync_cannot_replace_frozen_operation);
+	UT_RUN(test_operation_capture_precedes_reservation_side_effects);
+	UT_RUN(test_operation_capture_refuses_unproved_owner_and_old_format_child);
+	UT_RUN(test_prepared_operation_recheck_refuses_scope_and_full_identity_drift);
+	UT_RUN(test_ctrc_prepare_cannot_rebind_receipt_to_current_scope);
+	UT_RUN(test_preflight_and_apply_refuse_scope_drift_before_shared_mutation);
+	UT_RUN(test_consumer_uses_frozen_writer_and_canonical_wrap);
+	UT_RUN(test_post_apply_identity_drift_retains_original_fail_stop_duty);
+	UT_RUN(test_exact_zero_abort_keeps_cleanup_after_native_scope_ends);
+	UT_RUN(test_abort_detail_identifies_applied_before_local_accounting);
+	UT_RUN(test_abort_detail_does_not_invent_a_shared_result_after_error);
+	UT_RUN(test_abort_detail_keeps_both_ordinals_at_second_return_error);
+	UT_RUN(test_abort_detail_refuses_stale_or_disabled_sample_identity);
+	UT_RUN(test_native_after_apply_error_keeps_original_branch_cleanup_polarity);
+	UT_RUN(test_exact_zero_later_ordinal_does_not_erase_first_apply);
+	UT_RUN(test_exact_zero_cannot_overwrite_an_earlier_unknown_call);
+	UT_RUN(test_exact_zero_all_ordinals_keep_unattempted_and_borrowed_owners);
+	UT_RUN(test_exact_zero_releases_preflight_once_then_requalifies);
+	UT_RUN(test_exact_zero_abort_after_lwlock_release_is_cleanup_not_panic);
+	UT_RUN(test_exact_zero_never_accepts_unknown_drift_or_new_apply);
 	UT_RUN(test_lifecycle_activation_refusal_reports_original_current_stage);
 	UT_RUN(test_receipt_lifecycle_reports_original_shared_path_without_replay);
 	UT_RUN(test_receipt_lifecycle_begin_unknown_and_cancel_do_not_borrow_shared_path);
@@ -5066,6 +6948,19 @@ main(int argc, char **argv)
 	UT_RUN(test_receipt_lifecycle_critical_and_held_lock_gaps_do_not_change_prepare);
 	UT_RUN(test_receipt_lifecycle_two_targets_keep_distinct_publication_operations);
 	UT_RUN(test_receipt_lifecycle_cancel_is_idempotent_and_does_not_read_shared_pointer);
+	UT_RUN(test_current_rollback_driver_samples_exact_canonical_head_once);
+	UT_RUN(test_current_rollback_driver_empty_range_does_not_sample_tt);
+	UT_RUN(test_current_rollback_driver_unproven_sample_cannot_resume_parent);
 	UT_DONE();
+	UT_RUN(test_tt40_supply_requires_all_complete_slots_empty_and_actual_generation);
+	UT_RUN(test_tt40_recyclable_supply_preserves_original_selection_order_without_writes);
+	UT_RUN(test_tt40_bad_supply_is_taken_and_pool_observation_refuses_atomic_output);
+	UT_RUN(test_tt40_complete_pool_observation_counts_mixed_layouts_across_gaps);
+	UT_RUN(test_tt40_restart_selects_unique_writable_active_with_original_gap_rule);
+	UT_RUN(test_tt40_restart_rejects_present_bad_header_after_an_earlier_candidate);
+	UT_RUN(test_tt40_record_seal_uses_actual_generation_and_retains_every_full_slot);
+	UT_RUN(test_tt40_record_drain_keeps_original_gate_current_result_and_counters);
+	UT_RUN(test_tt40_record_refuses_bad_identity_actual_generation_or_nonactive_state);
+
 	return ut_failed_count != 0 ? 1 : 0;
 }

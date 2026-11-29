@@ -39,6 +39,8 @@
 #include "cluster/cluster_tt_durable.h"
 #include "cluster/cluster_tt_status.h"
 #include "cluster/cluster_tx_resolve.h"
+#include "cluster/cluster_savepoint_reader.h"
+#include "cluster/cluster_undo_horizon.h"
 #include "cluster/cluster_undo_verdict.h"
 #include "cluster/cluster_visibility_resolve.h"
 #include "cluster/cluster_xid_authority.h"
@@ -1041,6 +1043,54 @@ errfinish(const char *filename pg_attribute_unused(), int lineno pg_attribute_un
 	}
 }
 
+/* Backend top ownership and operation-origin I/O are explicit boundaries. */
+FullTransactionId
+GetTopFullTransactionIdIfAny(void)
+{
+	return InvalidFullTransactionId;
+}
+
+extern ClusterTxOutcome cluster_tx_resolve_operation_head(
+	const ClusterTxLocator *, const ClusterItlSlotData *, const BufferTag *,
+	const ClusterSavepointOperation *, ClusterSavepointReaderIdentity *, ClusterTxResolution *,
+	ClusterSavepointReaderRecord *, char[BLCKSZ], ClusterTxResolveReason *);
+
+ClusterTxOutcome
+cluster_tx_resolve_operation_head(const ClusterTxLocator *locator pg_attribute_unused(),
+								  const ClusterItlSlotData *head pg_attribute_unused(),
+								  const BufferTag *tag pg_attribute_unused(),
+								  const ClusterSavepointOperation *owner pg_attribute_unused(),
+								  ClusterSavepointReaderIdentity *identity pg_attribute_unused(),
+								  ClusterTxResolution *top pg_attribute_unused(),
+								  ClusterSavepointReaderRecord *operation pg_attribute_unused(),
+								  char data[BLCKSZ] pg_attribute_unused(),
+								  ClusterTxResolveReason *reason pg_attribute_unused())
+{
+	UT_ASSERT(false);
+	return CLUSTER_TX_UNKNOWN;
+}
+
+extern ClusterTxOutcome cluster_tx_resolve_retained_operation_head(
+	const ClusterTxLocator *locator, const ClusterItlSlotData *head, const BufferTag *tag,
+	const ClusterSavepointReaderIdentity *retained, ClusterSavepointReaderIdentity *identity,
+	ClusterTxResolution *top, ClusterSavepointReaderRecord *operation, char data[BLCKSZ],
+	ClusterTxResolveReason *reason);
+
+ClusterTxOutcome
+cluster_tx_resolve_retained_operation_head(
+	const ClusterTxLocator *locator pg_attribute_unused(),
+	const ClusterItlSlotData *head pg_attribute_unused(),
+	const BufferTag *tag pg_attribute_unused(),
+	const ClusterSavepointReaderIdentity *retained pg_attribute_unused(),
+	ClusterSavepointReaderIdentity *identity pg_attribute_unused(),
+	ClusterTxResolution *top pg_attribute_unused(),
+	ClusterSavepointReaderRecord *operation pg_attribute_unused(),
+	char data[BLCKSZ] pg_attribute_unused(), ClusterTxResolveReason *reason pg_attribute_unused())
+{
+	UT_ASSERT(false);
+	return CLUSTER_TX_UNKNOWN;
+}
+
 bool
 cluster_itl_get_tt_ref(Page page, uint8 index, ClusterUndoTTSlotRef *out)
 {
@@ -1110,9 +1160,12 @@ BufferGetTag(Buffer buffer pg_attribute_unused(), RelFileLocator *rlocator, Fork
 void
 cluster_catalog_stats_vis_resolve_inc(void)
 {}
+static unsigned ut_vis_unknown_count;
 void
 cluster_catalog_stats_vis_unknown_inc(void)
-{}
+{
+	ut_vis_unknown_count++;
+}
 
 /* Native transaction and page-mutation boundaries are traps in these legs.
  * The real resolver above supplies the status; these never manufacture it. */

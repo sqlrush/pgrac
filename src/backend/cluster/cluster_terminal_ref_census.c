@@ -55,6 +55,7 @@
 #include "cluster/cluster_epoch.h"
 #include "cluster/cluster_gcs_block.h"
 #include "cluster/cluster_guc.h"
+#include "cluster/cluster_inject.h"
 #include "cluster/cluster_space_storage.h"
 #include "cluster/cluster_itl.h"
 #include "cluster/cluster_ko.h"
@@ -82,6 +83,7 @@
 #include "storage/buf_internals.h"
 #include "storage/backendid.h"
 #include "storage/bufpage.h"
+#include "storage/checksum.h"
 #include "storage/proc.h"
 #include "storage/procarray.h"
 #include "storage/smgr.h"
@@ -2732,6 +2734,45 @@ cluster_ctrc_origin_original_full_xid_shared(const ClusterCtrcTxnKeyV1 *key,
 	LWLockAcquire(&CtrcShared->origin_lock, LW_SHARED);
 	valid = cluster_ctrc_origin_original_full_xid_exact(&ctrc_origin_entries()[origin_index],
 																				key, full_xid_out);
+	LWLockRelease(&CtrcShared->origin_lock);
+	return valid;
+}
+
+bool
+cluster_ctrc_origin_reserved_full_xid(const ClusterCtrcOriginReservation *reservation,
+									FullTransactionId *full_xid_out)
+{
+	const ClusterCtrcOriginEntry *origin;
+	uint64 index;
+	bool valid;
+
+	if (full_xid_out != NULL)
+		*full_xid_out = InvalidFullTransactionId;
+	if (reservation == NULL || full_xid_out == NULL || !reservation->valid
+		|| (reservation->kind != CTRC_ORIGIN_RESERVATION_PENDING_OWNED
+			&& reservation->kind != CTRC_ORIGIN_RESERVATION_EXISTING_OPEN)
+		|| reservation->reservation_generation == 0
+		|| reservation->reservation_generation == UINT64_MAX
+		|| !FullTransactionIdIsNormal(reservation->original_full_xid)
+		|| U64FromFullTransactionId(reservation->original_full_xid) == UINT64_MAX
+		|| XidFromFullTransactionId(reservation->original_full_xid) != reservation->key.xid
+		|| !ctrc_bytes_zero(reservation->reserved8, sizeof(reservation->reserved8))
+		|| cluster_node_id < 0 || reservation->key.origin_node_id != cluster_node_id
+		|| !cluster_ctrc_shmem_ready() || !ctrc_origin_index(&reservation->key, &index)
+		|| index != reservation->origin_index)
+		return false;
+
+	LWLockAcquire(&CtrcShared->origin_lock, LW_SHARED);
+	origin = &ctrc_origin_entries()[index];
+	valid = origin->reservation_generation == reservation->reservation_generation
+		&& FullTransactionIdEquals(origin->original_full_xid, reservation->original_full_xid)
+		&& memcmp(&origin->key, &reservation->key, sizeof(origin->key)) == 0
+		&& ((reservation->kind == CTRC_ORIGIN_RESERVATION_PENDING_OWNED
+			 && origin->state == CTRC_ORIGIN_EMPTY && origin->grant_generation == 0)
+			|| (reservation->kind == CTRC_ORIGIN_RESERVATION_EXISTING_OPEN
+				&& origin->state == CTRC_ORIGIN_OPEN && origin->grant_generation != 0));
+	if (valid)
+		*full_xid_out = origin->original_full_xid;
 	LWLockRelease(&CtrcShared->origin_lock);
 	return valid;
 }
@@ -5637,6 +5678,48 @@ static bool ctrc_capacity_history_inventory(unsigned budget, ClusterCapacityObse
 
 #ifndef CLUSTER_CTRC_UNIT_TEST
 static bool
+ctrc_terminal_slot_read(char *page, uint32 segment_id, uint8 owner_instance,
+					   uint32 generation, uint16 slot_offset, TTSlot *slot,
+					   uint64 *original_full_xid)
+{
+	const uint8 legacy_reserved[7] = { 0 };
+	TTSlot projected;
+	uint64 original = 0;
+
+	if (page == NULL || slot == NULL || slot_offset >= TT_SLOTS_PER_SEGMENT)
+		return false;
+	if ((uint8)page[57] != 0) {
+		const UndoSegmentHeaderDataV2 *header = (const UndoSegmentHeaderDataV2 *)page;
+		const TTSlotV2 *v2;
+
+		if (!UndoSegmentHeaderV2_identity_matches(page, BLCKSZ, segment_id, owner_instance)
+			|| header->wrap_count != generation || generation == UINT32_MAX
+			|| PageIsNew((Page)page)
+			|| header->pd_checksum != pg_checksum_page(page, 0))
+			return false;
+		v2 = &header->tt_slots[slot_offset];
+		original = v2->original_full_xid;
+		if (!TransactionIdIsNormal((TransactionId)original) || original == UINT64_MAX
+			|| (TransactionId)original != v2->xid || v2->commit_scn == UINT64_MAX)
+			return false;
+		memcpy(&projected, v2, sizeof(projected));
+	} else {
+		const UndoSegmentHeaderData *header = (const UndoSegmentHeaderData *)page;
+
+		if (memcmp(page + 57, legacy_reserved, sizeof(legacy_reserved)) != 0
+			|| header->segment_id != segment_id || header->owner_instance != owner_instance
+			|| header->wrap_count != generation || header->tt_slots_count != TT_SLOTS_PER_SEGMENT)
+			return false;
+		projected = header->tt_slots[slot_offset];
+	}
+	*slot = projected;
+	if (original_full_xid != NULL)
+		*original_full_xid = original;
+	return true;
+}
+
+
+static bool
 ctrc_cleaner_terminal_sample_mode(const ClusterCtrcTxnKeyV1 *key, bool capacity_probe,
 								  ClusterCtrcTerminalStatus *status_out, SCN *commit_scn_out,
 								  bool *released_out, PGAlignedBlock *header_out)
@@ -5740,13 +5823,9 @@ ctrc_cleaner_terminal_sample_mode(const ClusterCtrcTxnKeyV1 *key, bool capacity_
 		native_commit_before = TransactionIdDidCommit(key->xid);
 		native_abort_before = TransactionIdDidAbort(key->xid);
 		native_progress_before = TransactionIdIsInProgress(key->xid);
-		header = (const UndoSegmentHeaderData *)page.data;
-		if (!ctrc_cleaner_observation_guard(header->segment_id == key->segment_id, "terminal.header_segment")
-			|| !ctrc_cleaner_observation_guard(header->owner_instance == key->owner_instance, "terminal.header_owner")
-			|| !ctrc_cleaner_observation_guard(header->wrap_count == key->segment_generation, "terminal.header_generation")
-			|| !ctrc_cleaner_observation_guard(header->tt_slots_count == TT_SLOTS_PER_SEGMENT, "terminal.header_slots"))
+		if (!ctrc_terminal_slot_read(page.data, key->segment_id, key->owner_instance,
+								 key->segment_generation, key->slot_offset, &slot, NULL))
 			goto sample_done;
-		slot = header->tt_slots[key->slot_offset];
 		native_commit_after = TransactionIdDidCommit(key->xid);
 		native_abort_after = TransactionIdDidAbort(key->xid);
 		native_progress_after = TransactionIdIsInProgress(key->xid);
@@ -7250,7 +7329,10 @@ bool
 cluster_ctrc_reuse_handoff_complete(const UndoSegmentHeaderData *header, uint16 slot_offset)
 {
 #ifndef CLUSTER_CTRC_UNIT_TEST
+	const UndoSegmentHeaderDataV2 *v2 = NULL;
+	const uint8 legacy_reserved[7] = { 0 };
 	uint32 first;
+	uint32 generation;
 	uint64 start;
 	bool complete = true;
 	unsigned begin = slot_offset == INVALID_TT_SLOT_OFFSET ? 0 : slot_offset;
@@ -7258,10 +7340,30 @@ cluster_ctrc_reuse_handoff_complete(const UndoSegmentHeaderData *header, uint16 
 
 	if (header == NULL || cluster_node_id < 0 || cluster_node_id >= CLUSTER_CTRC_MAX_PARTICIPANTS
 		|| header->owner_instance != (uint8)(cluster_node_id + 1)
-		|| header->tt_slots_count != TT_SLOTS_PER_SEGMENT || header->wrap_count == UINT32_MAX
+		|| header->tt_slots_count != TT_SLOTS_PER_SEGMENT
 		|| begin >= TT_SLOTS_PER_SEGMENT || end > TT_SLOTS_PER_SEGMENT
 		|| !cluster_ctrc_shmem_ready())
 		return false;
+	if ((uint8)((const char *)header)[57] != 0) {
+		PGAlignedBlock checksum_image;
+
+		v2 = (const UndoSegmentHeaderDataV2 *)header;
+		if (!UndoSegmentHeaderV2_identity_matches((const char *)header, BLCKSZ,
+				header->segment_id, header->owner_instance)
+			|| PageIsNew((Page)header) || v2->wrap_count == UINT32_MAX)
+			return false;
+		/* The supplied snapshot is const. Do not transiently zero its
+		 * checksum, and do all checksum work before the origin lock. */
+		memcpy(checksum_image.data, header, BLCKSZ);
+		if (v2->pd_checksum != pg_checksum_page(checksum_image.data, 0))
+			return false;
+		generation = v2->wrap_count;
+	} else {
+		if (memcmp(header->_pad_57, legacy_reserved, sizeof(legacy_reserved)) != 0
+			|| header->wrap_count == UINT32_MAX)
+			return false;
+		generation = header->wrap_count;
+	}
 	first = (uint32)cluster_node_id * CLUSTER_UNDO_SEGS_PER_INSTANCE + 1;
 	if (header->segment_id < first || header->segment_id - first >= CLUSTER_UNDO_SEGS_PER_INSTANCE)
 		return false;
@@ -7272,15 +7374,30 @@ cluster_ctrc_reuse_handoff_complete(const UndoSegmentHeaderData *header, uint16 
 	for (unsigned i = begin; i < end; i++) {
 		const ClusterCtrcOriginEntry *origin = &ctrc_origin_entries()[start + i];
 		const ClusterCtrcTxnKeyV1 *key = &origin->key;
-		const TTSlot *slot = &header->tt_slots[i];
+		TTSlot projected;
+		const TTSlot *slot;
 
 		if (ctrc_bytes_zero(origin, sizeof(*origin)))
 			continue;
+		if (v2 != NULL) {
+			const TTSlotV2 *persistent = &v2->tt_slots[i];
+
+			if (persistent->original_full_xid == UINT64_MAX
+				|| !TransactionIdIsNormal((TransactionId)persistent->original_full_xid)
+				|| (TransactionId)persistent->original_full_xid != persistent->xid
+				|| persistent->original_full_xid != U64FromFullTransactionId(origin->original_full_xid)) {
+				complete = false;
+				break;
+			}
+			memcpy(&projected, persistent, sizeof(projected));
+			slot = &projected;
+		} else
+			slot = &header->tt_slots[i];
 		if (origin->state != CTRC_ORIGIN_RELEASE_PROVEN || !ctrc_txn_key_valid(key)
 			|| key->owner_instance != header->owner_instance
 			|| key->origin_node_id != (uint16)cluster_node_id
 			|| key->segment_id != header->segment_id
-			|| key->segment_generation != header->wrap_count || key->slot_offset != i
+			|| key->segment_generation != generation || key->slot_offset != i
 			|| key->slot_wrap != slot->wrap || key->xid != slot->xid) {
 			complete = false;
 			break;
@@ -7392,11 +7509,9 @@ cluster_ctrc_terminal_release_sample_exact(uint32 segment_id, uint16 slot_offset
 		native_abort_before = TransactionIdDidAbort(xid);
 		native_progress_before = TransactionIdIsInProgress(xid);
 		header = (const UndoSegmentHeaderData *)page.data;
-		if (header->segment_id != segment_id || header->owner_instance != owner_instance
-			|| header->wrap_count != generation.value
-			|| header->tt_slots_count != TT_SLOTS_PER_SEGMENT)
+		if (!ctrc_terminal_slot_read(page.data, segment_id, owner_instance,
+								 generation.value, slot_offset, &slot, NULL))
 			goto release_sample_done;
-		slot = header->tt_slots[slot_offset];
 		native_commit_after = TransactionIdDidCommit(xid);
 		native_abort_after = TransactionIdDidAbort(xid);
 		native_progress_after = TransactionIdIsInProgress(xid);
@@ -7465,6 +7580,33 @@ cluster_ctrc_terminal_release_sample_exact(uint32 segment_id, uint16 slot_offset
 }
 
 #ifndef CLUSTER_CTRC_UNIT_TEST
+/* The publisher additionally binds the persistent V2 identity to its
+ * protected retained origin, before WAL and again after exact readback. */
+static bool
+ctrc_certificate_slot_read(char *page, const ClusterCtrcTxnKeyV1 *key,
+						   FullTransactionId original, bool *tt_v2, TTSlot *slot)
+{
+	uint64 persistent_original;
+
+	if (key == NULL || tt_v2 == NULL
+		|| !ctrc_terminal_slot_read(page, key->segment_id, key->owner_instance,
+				key->segment_generation, key->slot_offset, slot, &persistent_original))
+		return false;
+	if ((uint8)page[57] != 0
+		&& (key->segment_generation == 0
+			|| key->cluster_epoch == 0 || key->formation_epoch == 0
+			|| !FullTransactionIdIsNormal(original)
+			|| U64FromFullTransactionId(original) == UINT64_MAX
+			|| XidFromFullTransactionId(original) != key->xid
+			|| persistent_original != U64FromFullTransactionId(original)))
+		return false;
+	*tt_v2 = (uint8)page[57] != 0;
+	return slot->xid == key->xid && slot->wrap == key->slot_wrap
+		&& (slot->status == TT_SLOT_COMMITTED || slot->status == TT_SLOT_ABORTED)
+		&& ((slot->status == TT_SLOT_COMMITTED) == SCN_VALID(slot->commit_scn))
+		&& (slot->flags & ~TT_SLOT_FLAGS_KNOWN) == 0;
+}
+
 static bool
 ctrc_cleaner_publish_certificate_capacity_internal(
 	const ClusterCtrcOriginCertificateSnapshot *snapshot)
@@ -7482,11 +7624,12 @@ ctrc_cleaner_publish_certificate_capacity_internal(
 	PGAlignedBlock disk_block;
 	PGAlignedBlock successor_block;
 	PGAlignedBlock final_disk_block;
-	const UndoSegmentHeaderData *disk_header;
 	UndoSegmentHeaderData *successor_header;
-	const UndoSegmentHeaderData *final_disk_header;
-	const TTSlot *disk_slot;
-	const TTSlot *final_disk_slot;
+	TTSlot disk_slot;
+	TTSlot final_disk_slot;
+	bool tt_v2 = false;
+	bool final_tt_v2 = false;
+	xl_undo_tt_slot_ctrc_release_v2 record_v2;
 	xl_undo_tt_slot_ctrc_release_v1 record;
 	ClusterUndoTtCtrcReleaseRedoDecision decision = CLUSTER_UNDO_TT_CTRC_RELEASE_REDO_CONFLICT;
 	const ClusterCtrcTxnKeyV1 *key;
@@ -7585,17 +7728,8 @@ ctrc_cleaner_publish_certificate_capacity_internal(
 										  disk_block.data)
 			|| memcmp(disk_block.data, resident_page, BLCKSZ) != 0)
 			goto certificate_done;
-		disk_header = (const UndoSegmentHeaderData *)disk_block.data;
-		if (disk_header->segment_id != key->segment_id
-			|| disk_header->owner_instance != key->owner_instance
-			|| disk_header->wrap_count != key->segment_generation
-			|| disk_header->tt_slots_count != TT_SLOTS_PER_SEGMENT)
-			goto certificate_done;
-		disk_slot = &disk_header->tt_slots[key->slot_offset];
-		if (disk_slot->xid != key->xid || disk_slot->wrap != key->slot_wrap
-			|| (disk_slot->status != TT_SLOT_COMMITTED && disk_slot->status != TT_SLOT_ABORTED)
-			|| (disk_slot->status == TT_SLOT_COMMITTED) != SCN_VALID(disk_slot->commit_scn)
-			|| (disk_slot->flags & ~TT_SLOT_FLAGS_KNOWN) != 0)
+		if (!ctrc_certificate_slot_read(disk_block.data, key,
+				snapshot->origin.original_full_xid, &tt_v2, &disk_slot))
 			goto certificate_done;
 
 		record.segment_id = key->segment_id;
@@ -7613,11 +7747,11 @@ ctrc_cleaner_publish_certificate_capacity_internal(
 		record.slot_offset = key->slot_offset;
 		record.slot_wrap = key->slot_wrap;
 		record.owner_instance = key->owner_instance;
-		record.terminal_status = disk_slot->status;
+		record.terminal_status = disk_slot.status;
 		record.format_version = CLUSTER_UNDO_TT_CTRC_RELEASE_VERSION;
 		record.flags = CLUSTER_UNDO_TT_CTRC_RELEASE_ALL_TOUCHED_ACKED;
 		decision
-			= cluster_undo_tt_ctrc_release_redo_decide(disk_header->wrap_count, disk_slot, &record);
+			= cluster_undo_tt_ctrc_release_redo_decide(key->segment_generation, &disk_slot, &record);
 		if (decision != CLUSTER_UNDO_TT_CTRC_RELEASE_REDO_APPLY
 			&& decision != CLUSTER_UNDO_TT_CTRC_RELEASE_REDO_IDEMPOTENT)
 			goto certificate_done;
@@ -7636,9 +7770,20 @@ ctrc_cleaner_publish_certificate_capacity_internal(
 
 		if (decision == CLUSTER_UNDO_TT_CTRC_RELEASE_REDO_APPLY) {
 			memcpy(successor_block.data, disk_block.data, BLCKSZ);
-			successor_header = (UndoSegmentHeaderData *)successor_block.data;
-			successor_header->tt_slots[key->slot_offset].flags = TT_SLOT_FLAG_CTRC_RELEASE_PROVEN;
-			certificate_lsn = cluster_undo_xlog_insert_tt_ctrc_release(&record);
+			if (tt_v2) {
+				UndoSegmentHeaderDataV2 *v2 = (UndoSegmentHeaderDataV2 *)successor_block.data;
+
+				v2->tt_slots[key->slot_offset].flags = TT_SLOT_FLAG_CTRC_RELEASE_PROVEN;
+				v2->pd_checksum = pg_checksum_page(successor_block.data, 0);
+				record_v2.release = record;
+				record_v2.release.format_version = CLUSTER_UNDO_TT_CTRC_RELEASE_V2_VERSION;
+				record_v2.original_full_xid = U64FromFullTransactionId(snapshot->origin.original_full_xid);
+				certificate_lsn = cluster_undo_xlog_insert_tt_ctrc_release_v2(&record_v2);
+			} else {
+				successor_header = (UndoSegmentHeaderData *)successor_block.data;
+				successor_header->tt_slots[key->slot_offset].flags = TT_SLOT_FLAG_CTRC_RELEASE_PROVEN;
+				certificate_lsn = cluster_undo_xlog_insert_tt_ctrc_release(&record);
+			}
 			if (XLogRecPtrIsInvalid(certificate_lsn))
 				goto certificate_done;
 			cluster_undo_capacity_write_mark();
@@ -7649,14 +7794,14 @@ ctrc_cleaner_publish_certificate_capacity_internal(
 										  final_disk_block.data)
 			|| memcmp(final_disk_block.data, resident_page, BLCKSZ) != 0)
 			goto certificate_done;
-		final_disk_header = (const UndoSegmentHeaderData *)final_disk_block.data;
-		final_disk_slot = &final_disk_header->tt_slots[key->slot_offset];
-		if (final_disk_header->segment_id != key->segment_id
-			|| final_disk_header->owner_instance != key->owner_instance
-			|| final_disk_header->wrap_count != key->segment_generation
-			|| final_disk_header->tt_slots_count != TT_SLOTS_PER_SEGMENT
-			|| cluster_undo_tt_ctrc_release_redo_decide(final_disk_header->wrap_count,
-														final_disk_slot, &record)
+		if (!ctrc_certificate_slot_read(final_disk_block.data, key,
+				snapshot->origin.original_full_xid, &final_tt_v2, &final_disk_slot)
+			|| final_tt_v2 != tt_v2
+			|| (tt_v2 && memcmp(final_disk_block.data,
+								decision == CLUSTER_UNDO_TT_CTRC_RELEASE_REDO_APPLY
+									? successor_block.data : disk_block.data, BLCKSZ) != 0)
+			|| cluster_undo_tt_ctrc_release_redo_decide(key->segment_generation,
+													 &final_disk_slot, &record)
 				   != CLUSTER_UNDO_TT_CTRC_RELEASE_REDO_IDEMPOTENT
 			/* The EXCLUSIVE resident pin is still held, so its sampled
 			 * generation cannot change.  Calling the sampling API here would
@@ -8563,6 +8708,65 @@ ctrc_receipt_prepare_existing_locked(ClusterCtrcParticipantEntry *participant,
 }
 #endif
 
+bool
+cluster_ctrc_receipt_apply_evidence_recheck(const ClusterCtrcApplyEvidence *evidence)
+{
+#ifndef CLUSTER_CTRC_UNIT_TEST
+	const ClusterCtrcReceiptHandle *handle;
+	const ClusterCtrcReceipt *receipt;
+
+	if (evidence == NULL || !ctrc_receipt_handle_exact(&evidence->handle)
+		|| (evidence->state_before != CTRC_RECEIPT_PREPARED
+			&& evidence->state_before != CTRC_RECEIPT_APPLIED))
+		return false;
+	handle = &evidence->handle;
+	receipt = handle->receipt;
+	if (pg_atomic_read_u32((pg_atomic_uint32 *)&receipt->state) != evidence->state_before
+		|| handle->participant->grant_generation != evidence->grant_generation
+		|| receipt->publication.grant_generation != evidence->grant_generation
+		|| memcmp(&receipt->publication, &evidence->publication, sizeof(receipt->publication)) != 0
+		|| memcmp(&receipt->target, &evidence->prior_target, sizeof(receipt->target)) != 0
+		|| receipt->disposition != CTRC_RELEASE_NONE
+		|| !XLogRecPtrIsInvalid(receipt->highest_local_wal_lsn)
+		|| !ctrc_bytes_zero(receipt->required_lsn, sizeof(receipt->required_lsn)))
+		return false;
+	pg_read_barrier();
+	return ctrc_receipt_handle_exact(handle)
+		&& pg_atomic_read_u32((pg_atomic_uint32 *)&receipt->state) == evidence->state_before;
+#else
+	(void)evidence;
+	return false;
+#endif
+}
+
+bool
+cluster_ctrc_receipt_capture_apply_evidence(const ClusterCtrcReceiptHandle *handle,
+	const ClusterCtrcTargetV1 *pending, bool reuse, ClusterCtrcApplyEvidence *out)
+{
+	if (out == NULL)
+		return false;
+	MemSet(out, 0, sizeof(*out));
+#ifndef CLUSTER_CTRC_UNIT_TEST
+	if (!ctrc_receipt_handle_exact(handle) || pending == NULL)
+		return false;
+	out->handle = *handle;
+	out->publication = handle->receipt->publication;
+	out->prior_target = handle->receipt->target;
+	out->grant_generation = handle->participant->grant_generation;
+	out->state_before = reuse ? CTRC_RECEIPT_APPLIED : CTRC_RECEIPT_PREPARED;
+	return out->publication.reference_kind == CTRC_REF_HEAP_ITL_UBA
+		&& out->publication.journal_sequence != 0 && out->publication.key_sequence != 0
+		&& (reuse ? ctrc_target_exact_itl_valid(&handle->key, &out->prior_target)
+			: memcmp(&out->prior_target, pending, sizeof(*pending)) == 0)
+		&& cluster_ctrc_receipt_apply_evidence_recheck(out);
+#else
+	(void)handle;
+	(void)pending;
+	(void)reuse;
+	return false;
+#endif
+}
+
 /* Passive exact-handle observation for safe caller diagnostics. */
 #ifndef CLUSTER_CTRC_UNIT_TEST
 static void
@@ -9053,10 +9257,13 @@ cluster_ctrc_receipt_apply_prepared(ClusterCtrcParticipantEntry *participant,
 						   ? ctrc_target_itl_finalizes_prepared(&receipt->target, final_target)
 						   : ctrc_target_offnum_finalizes_exact(&receipt->publication,
 																&receipt->target, final_target);
-	if (participant->state != CTRC_PARTICIPANT_OPEN || !target_finalizes)
+	if (participant->state != CTRC_PARTICIPANT_OPEN || !target_finalizes) {
+		token->evidence.effect = CLUSTER_CTRC_EFFECT_ZERO_NO_MUTATION;
 		return CLUSTER_CTRC_APPLY_RETRY_REQUIRED;
+	}
 
 	ctrc_capacity_write_mark(receipt);
+	token->evidence.effect = CLUSTER_CTRC_EFFECT_CHANGED;
 	receipt->target = *final_target;
 	pg_write_barrier();
 	expected = CTRC_RECEIPT_PREPARED;
@@ -9073,6 +9280,24 @@ cluster_ctrc_receipt_apply_prepared(ClusterCtrcParticipantEntry *participant,
 	return CLUSTER_CTRC_APPLY_APPLIED;
 }
 
+#ifndef CLUSTER_CTRC_UNIT_TEST
+/* Diagnostic-only denial at the real shared boundary. The caller must first
+ * capture the original exact handle; no target, CAS or count is modified. */
+static bool
+ctrc_inject_zero_apply_denial(ClusterCtrcApplyToken *token)
+{
+	if (!cluster_trace_normal_stop || CritSectionCount != 0
+		|| cluster_injection_armed_count == 0)
+		return false;
+	CLUSTER_INJECTION_POINT("cluster-undo-itl-apply-zero-deny");
+	if (!cluster_injection_should_skip("cluster-undo-itl-apply-zero-deny"))
+		return false;
+	MemSet(token, 0, sizeof(*token));
+	token->evidence.effect = CLUSTER_CTRC_EFFECT_ZERO_NO_MUTATION;
+	return true;
+}
+#endif
+
 static ClusterCtrcApplyResult
 cluster_ctrc_receipt_apply_shared_capacity_internal(const ClusterCtrcReceiptHandle *handle,
 													const ClusterCtrcTargetV1 *final_target,
@@ -9081,6 +9306,8 @@ cluster_ctrc_receipt_apply_shared_capacity_internal(const ClusterCtrcReceiptHand
 #ifndef CLUSTER_CTRC_UNIT_TEST
 	ClusterCtrcApplyResult result;
 	uint32 state_before;
+	ClusterCtrcApplyEvidence evidence;
+	bool captured;
 
 	if (!ctrc_receipt_handle_exact(handle)) {
 		if (token != NULL)
@@ -9088,8 +9315,20 @@ cluster_ctrc_receipt_apply_shared_capacity_internal(const ClusterCtrcReceiptHand
 		return CLUSTER_CTRC_APPLY_FAIL_CLOSED;
 	}
 	state_before = pg_atomic_read_u32((pg_atomic_uint32 *)&handle->receipt->state);
-	result = cluster_ctrc_receipt_apply_prepared(handle->participant, handle->receipt, final_target,
+	captured = cluster_ctrc_receipt_capture_apply_evidence(
+		handle, &handle->receipt->target, false, &evidence);
+	result = captured && token != NULL && final_target != NULL
+		&& ctrc_inject_zero_apply_denial(token)
+		? CLUSTER_CTRC_APPLY_RETRY_REQUIRED
+		: cluster_ctrc_receipt_apply_prepared(handle->participant, handle->receipt, final_target,
 												 token);
+	if (token != NULL) {
+		evidence.effect = token->evidence.effect;
+		if (!captured || (evidence.effect == CLUSTER_CTRC_EFFECT_ZERO_NO_MUTATION
+			&& !cluster_ctrc_receipt_apply_evidence_recheck(&evidence)))
+			evidence.effect = CLUSTER_CTRC_EFFECT_UNKNOWN;
+		token->evidence = evidence;
+	}
 	if (result == CLUSTER_CTRC_APPLY_APPLIED && state_before == CTRC_RECEIPT_PREPARED)
 		cluster_ctrc_stat_bump(CTRC_STAT_RECEIPT_APPLIED);
 	return result;
@@ -9192,6 +9431,13 @@ cluster_ctrc_receipt_retarget_itl(ClusterCtrcParticipantEntry *participant,
 		|| receipt->publication.grant_generation != participant->grant_generation)
 		return CLUSTER_CTRC_APPLY_FAIL_CLOSED;
 
+	/* This rejection has not attempted even a transient state CAS. Keep the
+	 * original post-CAS identity check as well: a CAS/revert is not zero. */
+	if (pg_atomic_read_u32((pg_atomic_uint32 *)&receipt->state) == CTRC_RECEIPT_APPLIED
+		&& !ctrc_receipt_retarget_itl_exact(participant, receipt, pending_target, final_target)) {
+		token->evidence.effect = CLUSTER_CTRC_EFFECT_ZERO_NO_MUTATION;
+		return CLUSTER_CTRC_APPLY_RETRY_REQUIRED;
+	}
 	expected = CTRC_RECEIPT_APPLIED;
 	/* RETARGETING may return to APPLIED concurrently; a pre-read cannot
 	 * condition registration for this reversible CAS edge. */
@@ -9215,6 +9461,7 @@ cluster_ctrc_receipt_retarget_itl(ClusterCtrcParticipantEntry *participant,
 	}
 
 	ctrc_capacity_write_mark(receipt);
+	token->evidence.effect = CLUSTER_CTRC_EFFECT_CHANGED;
 	receipt->target = *final_target;
 	pg_write_barrier();
 	expected = CTRC_RECEIPT_RETARGETING;
@@ -9234,13 +9481,29 @@ cluster_ctrc_receipt_retarget_itl_shared_capacity_internal(
 	const ClusterCtrcTargetV1 *final_target, ClusterCtrcApplyToken *token)
 {
 #ifndef CLUSTER_CTRC_UNIT_TEST
+	ClusterCtrcApplyEvidence evidence;
+	ClusterCtrcApplyResult result;
+	bool captured;
+
 	if (!ctrc_receipt_handle_exact(handle)) {
 		if (token != NULL)
 			MemSet(token, 0, sizeof(*token));
 		return CLUSTER_CTRC_APPLY_RETRY_REQUIRED;
 	}
-	return cluster_ctrc_receipt_retarget_itl(handle->participant, handle->receipt, pending_target,
-											 final_target, token);
+	captured = cluster_ctrc_receipt_capture_apply_evidence(handle, pending_target, true, &evidence);
+	result = captured && token != NULL && final_target != NULL
+		&& ctrc_inject_zero_apply_denial(token)
+		? CLUSTER_CTRC_APPLY_RETRY_REQUIRED
+		: cluster_ctrc_receipt_retarget_itl(handle->participant, handle->receipt, pending_target,
+												 final_target, token);
+	if (token != NULL) {
+		evidence.effect = token->evidence.effect;
+		if (!captured || (evidence.effect == CLUSTER_CTRC_EFFECT_ZERO_NO_MUTATION
+			&& !cluster_ctrc_receipt_apply_evidence_recheck(&evidence)))
+			evidence.effect = CLUSTER_CTRC_EFFECT_UNKNOWN;
+		token->evidence = evidence;
+	}
+	return result;
 #else
 	(void)handle;
 	(void)pending_target;

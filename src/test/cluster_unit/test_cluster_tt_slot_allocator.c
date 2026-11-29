@@ -321,6 +321,7 @@ s_lock(volatile slock_t *lock, const char *file, int line, const char *func)
 /* spec-3.12: the shmem size/init now gate on cluster being enabled (so bootstrap
  * skips the ~96 KB region); the standalone test runs as an enabled node. */
 bool cluster_enabled = true;
+bool cluster_shared_config = false;
 int cluster_node_id = 0;
 bool IsUnderPostmaster = false;
 BackendType MyBackendType = B_INVALID;
@@ -383,6 +384,7 @@ reset_allocator(void)
 	mock_retention_horizon = InvalidScn;
 	cluster_undo_retention_horizon_enabled = true;
 	mock_cluster_conf.node_count = 1;
+	cluster_shared_config = false;
 }
 
 
@@ -1660,14 +1662,22 @@ UT_TEST(test_capacity_real_tt_producers_and_noop)
 	UT_ASSERT(cluster_undo_capacity_change_sample(&after));
 	cluster_undo_capacity_fence_attach(NULL);
 }
+#include "test_cluster_tt_slot_shared_retained.inc"
 
 int
 main(void)
 {
-	UT_PLAN(63);
+	UT_PLAN(68);
 	UT_RUN(test_capacity_real_tt_producers_and_noop);
+
 	cluster_tt_slot_shmem_init(); /* one-time init for tests that
 										   don't call reset_allocator */
+
+	UT_RUN(test_shared_solo_terminal_is_not_direct_allocator_capacity);
+	UT_RUN(test_shared_solo_gc_refusal_preserves_original_owner);
+	UT_RUN(test_shared_solo_gc_reopens_only_with_original_release_sample);
+	UT_RUN(test_shared_solo_gc_rejects_binding_aba_after_sample);
+	UT_RUN(test_shared_solo_free_and_own_active_need_no_release_sample);
 
 	UT_RUN(test_t1_invalid_offset_sentinel);
 	UT_RUN(test_t2_slots_per_segment);

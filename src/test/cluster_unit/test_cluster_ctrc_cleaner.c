@@ -36,6 +36,7 @@
 #include "storage/proc.h"
 #include "storage/spin.h"
 #include "cluster/cluster_undo_capacity.h"
+#include "cluster/cluster_inject.h"
 #include "test_cluster_pgproc_active_types.inc"
 
 static int observe_busy_kind;
@@ -75,6 +76,46 @@ pg_attribute_unused() test_spin_release(volatile slock_t *lock)
 #define SpinLockRelease(lock) test_spin_release(lock)
 
 static int test_clock_gettime(clockid_t clock_id, struct timespec *ts);
+static pg_atomic_uint32 *zero_cas_target;
+static unsigned zero_cas_failures, zero_cas_attempts;
+static unsigned zero_deny_remaining, zero_deny_hits;
+static bool zero_deny_pending;
+int cluster_injection_armed_count;
+
+void
+cluster_injection_run(const char *name)
+{
+	if (strcmp(name, "cluster-undo-itl-apply-zero-deny") != 0)
+		abort();
+	zero_deny_hits++;
+	zero_deny_pending = zero_deny_remaining > 0;
+	if (zero_deny_pending)
+		zero_deny_remaining--;
+}
+
+bool
+cluster_injection_should_skip(const char *name)
+{
+	bool pending = zero_deny_pending;
+
+	if (strcmp(name, "cluster-undo-itl-apply-zero-deny") != 0)
+		abort();
+	zero_deny_pending = false;
+	return pending;
+}
+static bool
+test_zero_compare_exchange(pg_atomic_uint32 *ptr, uint32 *expected, uint32 value)
+{
+	if (ptr == zero_cas_target) {
+		zero_cas_attempts++;
+		if (zero_cas_failures > 0) {
+			zero_cas_failures--;
+			*expected = pg_atomic_read_u32(ptr);
+			return false;
+		}
+	}
+	return pg_atomic_compare_exchange_u32(ptr, expected, value);
+}
 static Size table_visits[6];
 static Size shared_validation_writer_visits;
 static void test_table_visit(unsigned kind);
@@ -82,7 +123,9 @@ static void test_pool_upgrade(void);
 #define CLUSTER_CTRC_TEST_TABLE_VISIT(kind) test_table_visit(kind)
 #define CLUSTER_CTRC_TEST_POOL_UPGRADE() test_pool_upgrade()
 #define clock_gettime test_clock_gettime
+#define pg_atomic_compare_exchange_u32 test_zero_compare_exchange
 #include "../../backend/cluster/cluster_terminal_ref_census.c"
+#undef pg_atomic_compare_exchange_u32
 #undef clock_gettime
 #include "storage/proc.h"
 
@@ -2098,6 +2141,161 @@ prepare_fixture_receipt(ClusterCtrcOriginEntry *origin, uint64 operation_id,
 	fixture_receipt_inputs(origin, operation_id, &publication, &target);
 	return cluster_ctrc_receipt_prepare_shared(
 		&origin->key, &origin->touched[0], origin->grant_generation, &publication, &target, handle);
+}
+
+static void
+zero_shared_fixture(ClusterCtrcReceiptHandle *handle, ClusterCtrcTargetV1 *target)
+{
+	ClusterCtrcOriginEntry *origin;
+	reset_fixture();
+	origin = seed_origin(0, 1);
+	UT_ASSERT_EQ(prepare_fixture_receipt(origin, 901, handle), CLUSTER_CTRC_PREPARE_READY);
+	*target = handle->receipt->target;
+	target->kind = CTRC_TARGET_EXACT_ITL_SLOT;
+	target->itl_xid = origin->key.xid;
+	target->itl_class = 1;
+	target->itl_slot_wrap = 1;
+	target->uba[0] = 1;
+	target->planned_predecessor_sha256[0] = 1;
+	target->planned_successor_sha256[0] = 2;
+	zero_cas_target = (pg_atomic_uint32 *)&handle->receipt->state;
+	zero_cas_attempts = zero_cas_failures = 0;
+}
+
+UT_TEST(test_shared_exact_zero_binds_original_handle_target_and_generation)
+{
+	ClusterCtrcReceiptHandle handle;
+	ClusterCtrcTargetV1 target, pending;
+	ClusterCtrcApplyEvidence baseline;
+	ClusterCtrcApplyToken token;
+	uint64 generation;
+
+	zero_shared_fixture(&handle, &target);
+	pending = handle.receipt->target;
+	UT_ASSERT(cluster_ctrc_receipt_capture_apply_evidence(&handle, &pending, false, &baseline));
+	target.block_number++;
+	UT_ASSERT_EQ(cluster_ctrc_receipt_apply_shared(&handle, &target, &token),
+		CLUSTER_CTRC_APPLY_RETRY_REQUIRED);
+	UT_ASSERT_EQ(token.evidence.effect, CLUSTER_CTRC_EFFECT_ZERO_NO_MUTATION);
+	UT_ASSERT_EQ(zero_cas_attempts, 0);
+	UT_ASSERT(cluster_ctrc_receipt_apply_evidence_recheck(&token.evidence));
+	UT_ASSERT_EQ(memcmp(&baseline.prior_target, &token.evidence.prior_target, sizeof(pending)), 0);
+	generation = handle.receipt->publication.journal_slot_generation;
+	handle.receipt->publication.journal_slot_generation++;
+	UT_ASSERT(!cluster_ctrc_receipt_apply_evidence_recheck(&token.evidence));
+	handle.receipt->publication.journal_slot_generation = generation;
+	token.evidence.prior_target.block_number++;
+	UT_ASSERT(!cluster_ctrc_receipt_apply_evidence_recheck(&token.evidence));
+
+	target.block_number--;
+	UT_ASSERT_EQ(cluster_ctrc_receipt_apply_shared(&handle, &target, &token), CLUSTER_CTRC_APPLY_APPLIED);
+	UT_ASSERT(!cluster_ctrc_receipt_apply_evidence_recheck(&baseline));
+	UT_ASSERT(cluster_ctrc_receipt_capture_apply_evidence(&handle, &pending, true, &baseline));
+	zero_cas_attempts = 0;
+	target.planned_predecessor_sha256[0] ^= 1;
+	UT_ASSERT_EQ(cluster_ctrc_receipt_retarget_itl_shared(&handle, &pending, &target, &token),
+		CLUSTER_CTRC_APPLY_RETRY_REQUIRED);
+	UT_ASSERT_EQ(token.evidence.effect, CLUSTER_CTRC_EFFECT_ZERO_NO_MUTATION);
+	UT_ASSERT_EQ(zero_cas_attempts, 0);
+	UT_ASSERT(cluster_ctrc_receipt_apply_evidence_recheck(&token.evidence));
+	UT_ASSERT_EQ(handle.participant->applied_count, 1);
+	UT_ASSERT_EQ(handle.participant->prepared_count, 0);
+	zero_cas_target = NULL;
+}
+
+UT_TEST(test_shared_failed_cas_and_later_equality_never_produce_zero)
+{
+	ClusterCtrcReceiptHandle handle;
+	ClusterCtrcTargetV1 target, pending;
+	ClusterCtrcApplyEvidence baseline;
+	ClusterCtrcApplyToken token;
+
+	zero_shared_fixture(&handle, &target);
+	pending = handle.receipt->target;
+	UT_ASSERT(cluster_ctrc_receipt_capture_apply_evidence(&handle, &pending, false, &baseline));
+	zero_cas_failures = 1;
+	UT_ASSERT_EQ(cluster_ctrc_receipt_apply_shared(&handle, &target, &token),
+		CLUSTER_CTRC_APPLY_RETRY_REQUIRED);
+	UT_ASSERT_EQ(zero_cas_attempts, 1);
+	UT_ASSERT_EQ(handle.receipt->state, CTRC_RECEIPT_PREPARED);
+	UT_ASSERT_EQ(token.evidence.effect, CLUSTER_CTRC_EFFECT_CHANGED);
+	UT_ASSERT(!cluster_ctrc_receipt_apply_evidence_recheck(&baseline));
+	/* Equality after the fact does not change the original branch result. */
+	handle.receipt->target = baseline.prior_target;
+	UT_ASSERT(cluster_ctrc_receipt_apply_evidence_recheck(&baseline));
+	UT_ASSERT_EQ(token.evidence.effect, CLUSTER_CTRC_EFFECT_CHANGED);
+	UT_ASSERT_EQ(cluster_ctrc_receipt_apply_shared(&handle, &target, &token), CLUSTER_CTRC_APPLY_APPLIED);
+	UT_ASSERT(cluster_ctrc_receipt_capture_apply_evidence(&handle, &pending, true, &baseline));
+	memcpy(target.planned_predecessor_sha256, target.planned_successor_sha256,
+		sizeof(target.planned_predecessor_sha256));
+	target.uba[0]++;
+	target.planned_successor_sha256[0]++;
+	zero_cas_failures = 1;
+	zero_cas_attempts = 0;
+	UT_ASSERT_EQ(cluster_ctrc_receipt_retarget_itl_shared(&handle, &pending, &target, &token),
+		CLUSTER_CTRC_APPLY_FAIL_CLOSED);
+	UT_ASSERT_EQ(zero_cas_attempts, 1);
+	UT_ASSERT_EQ(token.evidence.effect, CLUSTER_CTRC_EFFECT_UNKNOWN);
+	UT_ASSERT(cluster_ctrc_receipt_apply_evidence_recheck(&baseline));
+	zero_cas_target = NULL;
+}
+
+UT_TEST(test_native_zero_denial_is_gated_and_preserves_original_shared_owner)
+{
+	for (unsigned variant = 0; variant < 8; variant++) {
+		ClusterCtrcReceiptHandle handle;
+		ClusterCtrcTargetV1 target, pending;
+		ClusterCtrcReceipt before;
+		ClusterCtrcApplyToken token;
+		bool reuse = (variant & 1) != 0;
+		bool deny = (variant & 2) != 0 && (variant & 4) == 0;
+		uint64 prepared, applied;
+		ClusterCtrcApplyResult result;
+
+		zero_shared_fixture(&handle, &target);
+		pending = handle.receipt->target;
+		cluster_injection_armed_count = 0;
+		if (reuse) {
+			UT_ASSERT_EQ(cluster_ctrc_receipt_apply_shared(&handle, &target, &token),
+				CLUSTER_CTRC_APPLY_APPLIED);
+			memcpy(target.planned_predecessor_sha256, target.planned_successor_sha256, 32);
+			target.planned_successor_sha256[0]++;
+			target.uba[0]++;
+		}
+		before = *handle.receipt;
+		prepared = handle.participant->prepared_count;
+		applied = handle.participant->applied_count;
+		zero_cas_attempts = zero_deny_hits = 0;
+		zero_deny_remaining = 1;
+		zero_deny_pending = false;
+		cluster_injection_armed_count = 1;
+		cluster_trace_normal_stop = (variant & 2) != 0;
+		CritSectionCount = (variant & 4) != 0;
+		result = reuse
+			? cluster_ctrc_receipt_retarget_itl_shared(&handle, &pending, &target, &token)
+			: cluster_ctrc_receipt_apply_shared(&handle, &target, &token);
+		UT_ASSERT_EQ(result, deny ? CLUSTER_CTRC_APPLY_RETRY_REQUIRED : CLUSTER_CTRC_APPLY_APPLIED);
+		UT_ASSERT_EQ(zero_deny_hits, deny ? 1 : 0);
+		if (deny) {
+			UT_ASSERT_EQ(token.evidence.effect, CLUSTER_CTRC_EFFECT_ZERO_NO_MUTATION);
+			UT_ASSERT(!token.valid);
+			UT_ASSERT_EQ(zero_cas_attempts, 0);
+			UT_ASSERT_EQ(memcmp(&before, handle.receipt, sizeof(before)), 0);
+			UT_ASSERT_EQ(handle.participant->prepared_count, prepared);
+			UT_ASSERT_EQ(handle.participant->applied_count, applied);
+			UT_ASSERT(cluster_ctrc_receipt_apply_evidence_recheck(&token.evidence));
+			/* The next call is the original APPLY/retarget, not injected success. */
+			UT_ASSERT_EQ(reuse
+				? cluster_ctrc_receipt_retarget_itl_shared(&handle, &pending, &target, &token)
+				: cluster_ctrc_receipt_apply_shared(&handle, &target, &token),
+				CLUSTER_CTRC_APPLY_APPLIED);
+			UT_ASSERT(zero_cas_attempts > 0);
+		}
+		cluster_injection_armed_count = 0;
+		cluster_trace_normal_stop = false;
+		CritSectionCount = 0;
+		zero_cas_target = NULL;
+	}
 }
 
 UT_TEST(test_local_receipt_refuses_missing_or_aliased_origin_protection)
@@ -9110,6 +9308,93 @@ UT_TEST(test_origin_fullxid_v2_refuses_raw_only_receiver_backfill)
 	UT_ASSERT_EQ(held_count, 0);
 }
 
+
+UT_TEST(test_reserved_original_fullxid_is_read_only_under_original_origin_lock)
+{
+	ClusterCtrcTxnKeyV1 key;
+	ClusterCtrcOriginReservation reservation, replay;
+	ClusterCtrcOriginEntry before;
+	ClusterCtrcSharedHeader header_before;
+	FullTransactionId full;
+	uint32 grant;
+	unsigned locks, reads;
+
+	reset_fixture();
+	cluster_node_id = 0;
+	key = fresh_origin_key();
+	test_my_proc.xid = key.xid;
+	test_top_full = FullTransactionIdFromEpochAndXid(7, key.xid);
+	pg_atomic_write_u64(&test_my_proc.cluster_top_full_xid_atomic,
+		U64FromFullTransactionId(test_top_full));
+	UT_ASSERT_EQ(cluster_ctrc_origin_reserve_active(&key, &reservation),
+		CLUSTER_CTRC_ORIGIN_RESERVED_PENDING);
+	for (unsigned phase = 0; phase < 2; phase++) {
+		if (phase) {
+			UT_ASSERT(cluster_ctrc_origin_open_reserved(&reservation, &grant));
+			UT_ASSERT_EQ(cluster_ctrc_origin_reserve_active(&key, &replay),
+				CLUSTER_CTRC_ORIGIN_RESERVED_EXISTING_OPEN);
+			reservation = replay;
+		}
+		before = ctrc_origin_entries()[0];
+		header_before = *CtrcShared;
+		locks = sleepable_acquisitions;
+		reads = top_full_reads;
+		full = InvalidFullTransactionId;
+		UT_ASSERT(cluster_ctrc_origin_reserved_full_xid(&reservation, &full));
+		UT_ASSERT(FullTransactionIdEquals(full, test_top_full));
+		UT_ASSERT_EQ(sleepable_acquisitions, locks + 1);
+		UT_ASSERT_EQ(top_full_reads, reads);
+		UT_ASSERT_EQ(held_count, 0);
+		UT_ASSERT(memcmp(&before, &ctrc_origin_entries()[0], sizeof(before)) == 0);
+		UT_ASSERT(memcmp(&header_before, CtrcShared, sizeof(header_before)) == 0);
+	}
+}
+
+UT_TEST(test_reserved_original_fullxid_refuses_stale_and_foreign_without_mutation)
+{
+	for (unsigned fault = 0; fault < 14; fault++) {
+		ClusterCtrcTxnKeyV1 key;
+		ClusterCtrcOriginReservation reservation;
+		ClusterCtrcOriginEntry before;
+		ClusterCtrcSharedHeader header_before;
+		FullTransactionId full = FullTransactionIdFromU64(123);
+
+		reset_fixture();
+		cluster_node_id = 0;
+		key = fresh_origin_key();
+		test_my_proc.xid = key.xid;
+		test_top_full = FullTransactionIdFromEpochAndXid(7, key.xid);
+		pg_atomic_write_u64(&test_my_proc.cluster_top_full_xid_atomic,
+			U64FromFullTransactionId(test_top_full));
+		UT_ASSERT_EQ(cluster_ctrc_origin_reserve_active(&key, &reservation),
+			CLUSTER_CTRC_ORIGIN_RESERVED_PENDING);
+		switch (fault) {
+		case 0: reservation.valid = false; break;
+		case 1: reservation.kind = 99; break;
+		case 2: reservation.reservation_generation++; break;
+		case 3: reservation.origin_index++; break;
+		case 4: reservation.key.origin_boot_incarnation++; break;
+		case 5: reservation.original_full_xid = FullTransactionIdFromEpochAndXid(8, key.xid); break;
+		case 6: reservation.reserved8[0] = 1; break;
+		case 7: ctrc_origin_entries()[0].state = CTRC_ORIGIN_BLOCKED; break;
+		case 8: ctrc_origin_entries()[0].grant_generation = 1; break;
+		case 9: reservation.kind = CTRC_ORIGIN_RESERVATION_EXISTING_OPEN; break;
+		case 10: cluster_node_id = 1; break;
+		case 11: reservation.original_full_xid = FullTransactionIdFromU64(UINT64_MAX); break;
+		case 12: break; /* NULL reservation */
+		case 13: break; /* NULL output */
+		}
+		before = ctrc_origin_entries()[0];
+		header_before = *CtrcShared;
+		UT_ASSERT(!cluster_ctrc_origin_reserved_full_xid(fault == 12 ? NULL : &reservation,
+			fault == 13 ? NULL : &full));
+		if (fault != 13) UT_ASSERT_EQ(U64FromFullTransactionId(full), 0);
+		UT_ASSERT(memcmp(&before, &ctrc_origin_entries()[0], sizeof(before)) == 0);
+		UT_ASSERT(memcmp(&header_before, CtrcShared, sizeof(header_before)) == 0);
+		UT_ASSERT_EQ(held_count, 0);
+	}
+}
+
 int
 main(void)
 {
@@ -9117,7 +9402,7 @@ main(void)
 
 	if (!cluster_ctrc_capacity_compute(NBuffers, MaxBackends, 4, &capacity))
 		abort();
-	UT_PLAN(211);
+	UT_PLAN(216);
 	UT_RUN(test_capacity_fence_receipt_apply_cancel_and_reclaim_use_original_producers);
 	UT_RUN(test_capacity_fence_empty_selector_exception_retires_lazy_scope);
 	UT_RUN(test_capacity_fence_tracks_actual_origin_producers_only);
@@ -9139,6 +9424,10 @@ main(void)
 	UT_RUN(test_participant_stop_trace_ack_first_failure_is_not_overwritten);
 	UT_RUN(test_participant_stop_trace_toggle_preserves_original_shared_effects);
 	UT_RUN(test_participant_stop_trace_unsafe_context_suppresses_output);
+
+	UT_RUN(test_native_zero_denial_is_gated_and_preserves_original_shared_owner);
+	UT_RUN(test_shared_exact_zero_binds_original_handle_target_and_generation);
+	UT_RUN(test_shared_failed_cas_and_later_equality_never_produce_zero);
 	UT_RUN(test_receipt_observed_identity_refusal_precedes_chain_blocking);
 	UT_RUN(test_receipt_original_identity_refusal_precedes_chain_blocking);
 	UT_RUN(test_prepare_path_namespace_precedes_input_and_resets_output);
@@ -9334,6 +9623,8 @@ main(void)
 	UT_RUN(test_origin_fullxid_v2_foreign_receiver_retains_source);
 	UT_RUN(test_origin_fullxid_v2_rejects_missing_or_mismatched_identity);
 	UT_RUN(test_origin_fullxid_v2_refuses_raw_only_receiver_backfill);
+	UT_RUN(test_reserved_original_fullxid_is_read_only_under_original_origin_lock);
+	UT_RUN(test_reserved_original_fullxid_refuses_stale_and_foreign_without_mutation);
 	free(CtrcShared);
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;

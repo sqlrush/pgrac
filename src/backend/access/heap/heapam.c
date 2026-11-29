@@ -81,8 +81,10 @@
 #include "storage/spin.h"
 #include "storage/standby.h"
 #include "utils/datum.h"
+#include "utils/combocid.h"
 #include "utils/inval.h"
 #include "utils/lsyscache.h"
+#include "utils/memutils.h"
 #include "utils/relcache.h"
 #include "utils/snapmgr.h"
 #include "utils/spccache.h"
@@ -102,8 +104,9 @@
 #include "cluster/cluster_pcm_lock.h" /* final holder/master authority */
 #include "cluster/cluster_gcs_block.h" /* ACTIVE local writer ledger */
 #include "cluster/cluster_itl.h"		/* alloc_or_reuse_slot / stamp_active */
-#include "cluster/cluster_multixact_current.h"
-#include "cluster/cluster_multixact_range.h" /* current-DML authority */
+#include "cluster/cluster_multixact_current.h" /* current-DML authority */
+#include "cluster/cluster_multixact_range.h"
+#include "cluster/cluster_mx_history_member.h"
 #include "cluster/cluster_multixact_current_stats.h" /* authority counters */
 #include "cluster/cluster_mxid_stripe.h" /* derived-own guard for local pg_multixact decode */
 #include "cluster/cluster_pcm_x_bufmgr.h" /* tuple/PCM ABA fingerprint */
@@ -484,6 +487,19 @@ cluster_heap_prepare_undo_record_call(
 #define cluster_heap_prepare_undo_record_call cluster_undo_record_prepare
 #endif
 
+/* PGRAC: a reservation bound can exceed every legal heap body when the
+ * GUC is large. Bound only the reservation, identically on prepare/retry;
+ * actual tuple images and their lengths are never shortened. */
+static uint16
+cluster_heap_undo_payload_capacity(uint8 record_type, uint16 requested)
+{
+	if (record_type == UNDO_RECORD_UPDATE)
+		return Min(requested, MaxHeapTupleSize + sizeof(UndoUpdatePayload));
+	if (record_type == UNDO_RECORD_DELETE)
+		return Min(requested, MaxHeapTupleSize + sizeof(UndoDeletePayload));
+	return requested;
+}
+
 static bool
 cluster_heap_prepare_undo_record_exact(uint8 record_type,
 								   uint16 payload_capacity,
@@ -493,6 +509,7 @@ cluster_heap_prepare_undo_record_exact(uint8 record_type,
 								   uint64 absolute_deadline_us,
 								   ClusterUndoRecordPrepareReceipt *receipt)
 {
+	payload_capacity = cluster_heap_undo_payload_capacity(record_type, payload_capacity);
 	for (;;)
 	{
 		ClusterUndoRecordPrepareResult result;
@@ -526,6 +543,7 @@ cluster_heap_retry_undo_record_exact(uint8 record_type, uint16 payload_capacity,
 
 	if (receipt == NULL)
 		return false;
+	payload_capacity = cluster_heap_undo_payload_capacity(record_type, payload_capacity);
 	targets_invalidated = targets_invalidated || receipt->record_type != record_type
 						  || receipt->tt_slot_segment_id != tt_slot_segment_id
 						  || receipt->tt_slot_offset != tt_slot_offset;
@@ -2544,16 +2562,23 @@ static void compute_new_xmax_infomask(TransactionId xmax, uint16 old_infomask,
 									  LockTupleMode mode, bool is_update,
 									  TransactionId *result_xmax, uint16 *result_infomask,
 									  uint16 *result_infomask2);
+#ifdef USE_PGRAC_CLUSTER
+struct ClusterCurrentMxLockScope;
+#endif
 static TM_Result heap_lock_updated_tuple(Relation rel,
 										 uint16 prior_infomask,
 										 TransactionId prior_rawxmax,
 										 const ItemPointerData *prior_ctid,
 										 TransactionId xid,
-										 LockTupleMode mode);
+										 LockTupleMode mode
+#ifdef USE_PGRAC_CLUSTER
+						 , struct ClusterCurrentMxLockScope *history_scope
+#endif
+						 );
 #ifdef USE_PGRAC_CLUSTER
 static TM_Result heap_lock_updated_tuple_authoritative(
 	Relation rel, const ClusterHeapSuccessorProof *successor,
-	TransactionId xid, LockTupleMode mode);
+	TransactionId xid, LockTupleMode mode, struct ClusterCurrentMxLockScope *history_scope);
 #endif
 static int	heap_log_freeze_plan(HeapTupleFreeze *tuples, int ntuples,
 								 xl_heap_freeze_plan *plans_out,
@@ -2612,6 +2637,10 @@ static bool cluster_current_mx_hot_updater_for_chain(
 	Relation relation, Buffer buffer, HeapTuple tuple,
 	TransactionId *updater_xid, bool *restart,
 	ClusterHeapSuccessorProof *successor_proof,
+	ClusterCurrentMxOperationState *operation);
+static bool cluster_current_mx_history_hot_updater_for_chain_caller(
+	Relation relation, Buffer buffer, HeapTuple tuple, Snapshot actual,
+	TransactionId *updater, bool *restart, ClusterHeapSuccessorProof *successor,
 	ClusterCurrentMxOperationState *operation);
 static bool cluster_current_mx_successor_key_matches(
 	Buffer buffer, HeapTuple tuple, const ClusterHeapSuccessorProof *proof);
@@ -2876,7 +2905,9 @@ initscan(HeapScanDesc scan, ScanKey key, bool keep_startblock)
 	scan->rs_numblocks = InvalidBlockNumber;
 	scan->rs_inited = false;
 #ifdef USE_PGRAC_CLUSTER
-	scan->rs_owned_kind = 0;
+	if (!keep_startblock)
+		scan->rs_owned_kind = 0; /* The descriptor was allocated with palloc. */
+	cluster_heap_scan_forget_owned(scan);
 #endif
 	scan->rs_ctup.t_data = NULL;
 	ItemPointerSetInvalid(&scan->rs_ctup.t_self);
@@ -3000,6 +3031,116 @@ cluster_heap_page_all_visible(Relation relation, Buffer buffer, Page page,
 	PG_END_TRY();
 	return valid;
 }
+
+static bool heap_hot_r4_scratch_page_valid(Page page);
+
+/* Select every row before exposing any of this private FULL observation. */
+static void
+cluster_heap_scan_select_full(HeapScanDesc scan)
+{
+	ClusterR4HotScratchTestContext context = { 0 };
+	Page page = cluster_heap_scan_page(scan);
+	OffsetNumber off, maxoff = PageGetMaxOffsetNumber(page);
+
+	context.scratch_page = page;
+	InitBufferTag(&context.tag, &scan->rs_base.rs_rd->rd_locator, MAIN_FORKNUM, scan->rs_cblock);
+	context.read_scn = scan->rs_base.rs_snapshot->read_scn;
+	context.already_full = true;
+	context.projection = &scan->rs_projection;
+	scan->rs_ntuples = 0;
+	for (off = FirstOffsetNumber; off <= maxoff; off++) {
+		ItemId item = PageGetItemId(page, off);
+		HeapTupleData tuple;
+
+		if (!ItemIdIsNormal(item))
+			continue;
+		tuple.t_tableOid = RelationGetRelid(scan->rs_base.rs_rd);
+		tuple.t_data = (HeapTupleHeader)PageGetItem(page, item);
+		tuple.t_len = ItemIdGetLength(item);
+		ItemPointerSet(&tuple.t_self, scan->rs_cblock, off);
+		context.logical_root = tuple.t_self;
+		if (HeapTupleSatisfiesMVCCScratch(&tuple, scan->rs_base.rs_snapshot, &context))
+			scan->rs_vistuples[scan->rs_ntuples++] = off;
+	}
+}
+
+/* One original CR request, outside content locks; no raw or live-page fallback. */
+static bool
+cluster_heap_scan_fetch_full(HeapScanDesc scan)
+{
+	Snapshot snapshot = scan->rs_base.rs_snapshot;
+	ClusterSnapshotReadScopeV1 scope;
+	ClusterCrBuildReason reason = CLUSTER_CR_BUILD_NONE;
+	BufferTag tag;
+	volatile bool full = false;
+
+	if (!cluster_heap_read_needs_copy(scan->rs_base.rs_rd)
+		|| !(scan->rs_base.rs_flags
+			 & (SO_TYPE_SEQSCAN | SO_TYPE_TIDRANGESCAN | SO_TYPE_BITMAPSCAN | SO_TYPE_TIDSCAN
+				| SO_TYPE_SAMPLESCAN))
+		|| snapshot == NULL || snapshot->snapshot_type != SNAPSHOT_MVCC
+		|| snapshot->cluster_source != SNAPSHOT_SOURCE_CLUSTER)
+		return false;
+
+	InitBufferTag(&tag, &scan->rs_base.rs_rd->rd_locator, MAIN_FORKNUM, scan->rs_cblock);
+	cluster_snapshot_read_enter_v1(&scope, snapshot);
+	scan->rs_owned_kind = 3;
+	scan->rs_full_snapshot = snapshot;
+	scan->rs_full_curcid = snapshot->curcid;
+	PG_TRY();
+	{
+		ClusterCrBuildResult result = cluster_gcs_block_cr_fetch_projection(
+			tag, snapshot->read_scn, scan->rs_owned_page, &scan->rs_projection, &reason);
+
+		if (!(result == CLUSTER_CR_BUILD_RETRYABLE && reason == CLUSTER_CR_BUILD_TARGET_DISABLED)) {
+			if (reason == CLUSTER_CR_BUILD_SNAPSHOT_TOO_OLD)
+				ereport(ERROR,
+						(errcode(ERRCODE_CLUSTER_CR_SNAPSHOT_TOO_OLD),
+						 errmsg("cluster heap scan is older than the retained undo horizon")));
+			if (result != CLUSTER_CR_BUILD_FULL || reason != CLUSTER_CR_BUILD_NONE
+				|| !heap_hot_r4_scratch_page_valid(scan->rs_owned_page))
+				cluster_heap_scan_full_unknown(scan);
+			/* As in HOT scratch, FULL cannot preserve the native SSI checks. */
+			if (IsolationIsSerializable())
+				cluster_heap_scan_full_unknown(scan);
+			if (SCN_VALID(ClusterPageGetItlHeader(scan->rs_owned_page)->itl_recycle_watermark_scn)
+				&& scn_time_cmp(
+					   ClusterPageGetItlHeader(scan->rs_owned_page)->itl_recycle_watermark_scn,
+					   snapshot->read_scn)
+					   > 0)
+				ereport(ERROR,
+						(errcode(ERRCODE_CLUSTER_CR_SNAPSHOT_TOO_OLD),
+						 errmsg("cluster heap scan is older than its page recycle horizon")));
+			cluster_heap_scan_select_full(scan);
+			full = true;
+		}
+	}
+	PG_FINALLY();
+	{
+		if (!full)
+			cluster_heap_scan_forget_owned(scan);
+		cluster_snapshot_read_exit_v1(&scope);
+	}
+	PG_END_TRY();
+	return full;
+}
+
+/* Row mode consumes the same sorted selection as page mode, without I/O. */
+static bool
+cluster_heap_scan_r4_visible(HeapScanDesc scan, OffsetNumber offset)
+{
+	int low = 0, high = scan->rs_ntuples;
+
+	while (low < high) {
+		int middle = low + (high - low) / 2;
+
+		if (scan->rs_vistuples[middle] < offset)
+			low = middle + 1;
+		else
+			high = middle;
+	}
+	return low < scan->rs_ntuples && scan->rs_vistuples[low] == offset;
+}
 #endif
 
 /*
@@ -3026,7 +3167,7 @@ heapgetpage(TableScanDesc sscan, BlockNumber block)
 
 	Assert(block < scan->rs_nblocks);
 #ifdef USE_PGRAC_CLUSTER
-	scan->rs_owned_kind = 0;
+	cluster_heap_scan_forget_owned(scan);
 #endif
 
 	/* release previous scan buffer, if any */
@@ -3054,6 +3195,11 @@ heapgetpage(TableScanDesc sscan, BlockNumber block)
 									   RBM_NORMAL, scan->rs_strategy);
 	scan->rs_cblock = block;
 
+#ifdef USE_PGRAC_CLUSTER
+	/* FULL selection owns its bytes and proof in both scan modes. */
+	if (cluster_heap_scan_fetch_full(scan))
+		return;
+#endif
 	if (!(scan->rs_base.rs_flags & SO_ALLOW_PAGEMODE))
 		return;
 
@@ -3222,7 +3368,11 @@ heapgettup_start_page(HeapScanDesc scan, ScanDirection dir, int *linesleft,
 	Assert(BufferIsValid(scan->rs_cbuf));
 
 	/* Caller is responsible for ensuring buffer is locked if needed */
-	page = BufferGetPage(scan->rs_cbuf);
+	page =
+#ifdef USE_PGRAC_CLUSTER
+		scan->rs_owned_kind == 3 ? cluster_heap_scan_page(scan) :
+#endif
+								 BufferGetPage(scan->rs_cbuf);
 
 	TestForOldSnapshot(scan->rs_base.rs_snapshot, scan->rs_base.rs_rd, page);
 
@@ -3255,7 +3405,11 @@ heapgettup_continue_page(HeapScanDesc scan, ScanDirection dir, int *linesleft,
 	Assert(BufferIsValid(scan->rs_cbuf));
 
 	/* Caller is responsible for ensuring buffer is locked if needed */
-	page = BufferGetPage(scan->rs_cbuf);
+	page =
+#ifdef USE_PGRAC_CLUSTER
+		scan->rs_owned_kind == 3 ? cluster_heap_scan_page(scan) :
+#endif
+								 BufferGetPage(scan->rs_cbuf);
 
 	TestForOldSnapshot(scan->rs_base.rs_snapshot, scan->rs_base.rs_rd, page);
 
@@ -3395,6 +3549,9 @@ heapgettup(HeapScanDesc scan,
 	Page		page;
 	OffsetNumber lineoff;
 	int			linesleft;
+#ifdef USE_PGRAC_CLUSTER
+	bool private_full;
+#endif
 
 	if (unlikely(!scan->rs_inited))
 	{
@@ -3408,7 +3565,13 @@ heapgettup(HeapScanDesc scan,
 		/* continue from previously returned page/tuple */
 		block = scan->rs_cblock;
 
-		LockBuffer(scan->rs_cbuf, BUFFER_LOCK_SHARE);
+#ifdef USE_PGRAC_CLUSTER
+		private_full = scan->rs_owned_kind == 3;
+		if (private_full)
+			(void)cluster_heap_scan_page(scan); /* Fail before a content lock. */
+		else
+#endif
+			LockBuffer(scan->rs_cbuf, BUFFER_LOCK_SHARE);
 		page = heapgettup_continue_page(scan, dir, &linesleft, &lineoff);
 		goto continue_page;
 	}
@@ -3420,7 +3583,11 @@ heapgettup(HeapScanDesc scan,
 	while (block != InvalidBlockNumber)
 	{
 		heapgetpage((TableScanDesc) scan, block);
-		LockBuffer(scan->rs_cbuf, BUFFER_LOCK_SHARE);
+#ifdef USE_PGRAC_CLUSTER
+		private_full = scan->rs_owned_kind == 3;
+		if (!private_full)
+#endif
+			LockBuffer(scan->rs_cbuf, BUFFER_LOCK_SHARE);
 		page = heapgettup_start_page(scan, dir, &linesleft, &lineoff);
 continue_page:
 
@@ -3443,9 +3610,13 @@ continue_page:
 			tuple->t_len = ItemIdGetLength(lpp);
 			ItemPointerSet(&(tuple->t_self), block, lineoff);
 
-			visible = HeapTupleSatisfiesVisibility(tuple,
-												   scan->rs_base.rs_snapshot,
-												   scan->rs_cbuf);
+			visible =
+#ifdef USE_PGRAC_CLUSTER
+				private_full
+					? cluster_heap_scan_r4_visible(scan, lineoff)
+					:
+#endif
+					HeapTupleSatisfiesVisibility(tuple, scan->rs_base.rs_snapshot, scan->rs_cbuf);
 
 			HeapCheckForSerializableConflictOut(visible, scan->rs_base.rs_rd,
 												tuple, scan->rs_cbuf,
@@ -3463,6 +3634,7 @@ continue_page:
 
 #ifdef USE_PGRAC_CLUSTER
 			cluster_heap_scan_capture_tuple(scan);
+			if (!private_full)
 #endif
 			LockBuffer(scan->rs_cbuf, BUFFER_LOCK_UNLOCK);
 			scan->rs_coffset = lineoff;
@@ -3473,7 +3645,10 @@ continue_page:
 		 * if we get here, it means we've exhausted the items on this page and
 		 * it's time to move to the next.
 		 */
-		LockBuffer(scan->rs_cbuf, BUFFER_LOCK_UNLOCK);
+#ifdef USE_PGRAC_CLUSTER
+		if (!private_full)
+#endif
+			LockBuffer(scan->rs_cbuf, BUFFER_LOCK_UNLOCK);
 
 		/* get the BlockNumber to scan next */
 		block = heapgettup_advance_block(scan, block, dir);
@@ -3488,7 +3663,7 @@ continue_page:
 	tuple->t_data = NULL;
 	scan->rs_inited = false;
 #ifdef USE_PGRAC_CLUSTER
-	scan->rs_owned_kind = 0;
+	cluster_heap_scan_forget_owned(scan);
 #endif
 }
 
@@ -3601,7 +3776,7 @@ continue_page:
 	tuple->t_data = NULL;
 	scan->rs_inited = false;
 #ifdef USE_PGRAC_CLUSTER
-	scan->rs_owned_kind = 0;
+	cluster_heap_scan_forget_owned(scan);
 #endif
 }
 
@@ -3747,6 +3922,9 @@ heap_endscan(TableScanDesc sscan)
 	if (BufferIsValid(scan->rs_cbuf))
 		ReleaseBuffer(scan->rs_cbuf);
 
+#ifdef USE_PGRAC_CLUSTER
+	cluster_heap_scan_forget_owned(scan);
+#endif
 	/*
 	 * decrement relation reference count and free scan descriptor storage
 	 */
@@ -3959,8 +4137,19 @@ heap_getnextslot_tidrange(TableScanDesc sscan, ScanDirection direction,
 			 * Future tuples in this direction will be lower still, so we can
 			 * just return false to indicate there will be no more tuples.
 			 */
-			if (ScanDirectionIsBackward(direction))
+			if (ScanDirectionIsBackward(direction)) {
+#ifdef USE_PGRAC_CLUSTER
+				/* The range is exhausted; retire its private page with the pin. */
+				if (scan->rs_owned_kind == 3) {
+					cluster_heap_scan_forget_owned(scan);
+					ReleaseBuffer(scan->rs_cbuf);
+					scan->rs_cbuf = InvalidBuffer;
+					scan->rs_cblock = InvalidBlockNumber;
+					scan->rs_inited = false;
+				}
+#endif
 				return false;
+			}
 
 			continue;
 		}
@@ -3978,8 +4167,18 @@ heap_getnextslot_tidrange(TableScanDesc sscan, ScanDirection direction,
 			 * Future tuples in this direction will be higher still, so we can
 			 * just return false to indicate there will be no more tuples.
 			 */
-			if (ScanDirectionIsForward(direction))
+			if (ScanDirectionIsForward(direction)) {
+#ifdef USE_PGRAC_CLUSTER
+				if (scan->rs_owned_kind == 3) {
+					cluster_heap_scan_forget_owned(scan);
+					ReleaseBuffer(scan->rs_cbuf);
+					scan->rs_cbuf = InvalidBuffer;
+					scan->rs_cblock = InvalidBlockNumber;
+					scan->rs_inited = false;
+				}
+#endif
 				return false;
+			}
 			continue;
 		}
 
@@ -3999,6 +4198,76 @@ heap_getnextslot_tidrange(TableScanDesc sscan, ScanDirection direction,
 #endif
 	return true;
 }
+
+#ifdef USE_PGRAC_CLUSTER
+/* Exact point reads reuse the scan FULL owner only for this call. A mapping
+ * pin cannot own private tuple bytes; the existing owned API supplies storage. */
+static bool
+cluster_heap_fetch_full(Relation relation, Snapshot snapshot, HeapTuple tuple, Buffer buffer,
+						Buffer *userbuf, bool keep_buf, char *storage, bool *visible)
+{
+	HeapScanDescData scan;
+	volatile bool handled = false;
+	volatile bool completed = false;
+
+	if (!cluster_heap_read_needs_copy(relation) || snapshot == NULL
+		|| snapshot->snapshot_type != SNAPSHOT_MVCC
+		|| snapshot->cluster_source != SNAPSHOT_SOURCE_CLUSTER)
+		return false;
+
+	memset(&scan, 0, sizeof(scan));
+	scan.rs_base.rs_rd = relation;
+	scan.rs_base.rs_snapshot = snapshot;
+	scan.rs_base.rs_flags = SO_TYPE_TIDSCAN;
+	scan.rs_cblock = ItemPointerGetBlockNumber(&tuple->t_self);
+	scan.rs_cbuf = buffer;
+	tuple->t_data = NULL;
+	*userbuf = InvalidBuffer;
+	PG_TRY();
+	{
+		if (cluster_heap_scan_fetch_full(&scan)) {
+			Page page = cluster_heap_scan_page(&scan);
+			OffsetNumber off = ItemPointerGetOffsetNumber(&tuple->t_self);
+			ItemId item = NULL;
+
+			handled = true;
+			*visible = false;
+			if (off >= FirstOffsetNumber && off <= PageGetMaxOffsetNumber(page))
+				item = PageGetItemId(page, off);
+			if (item != NULL && ItemIdIsNormal(item)) {
+				*visible = cluster_heap_scan_r4_visible(&scan, off);
+				if (*visible || keep_buf) {
+					if (storage == NULL)
+						cluster_heap_scan_full_unknown(&scan);
+					tuple->t_data = (HeapTupleHeader)PageGetItem(page, item);
+					tuple->t_len = ItemIdGetLength(item);
+					tuple->t_tableOid = RelationGetRelid(relation);
+					cluster_heap_copy_read_tuple(storage, tuple);
+					tuple->t_data = (HeapTupleHeader)storage;
+				}
+			}
+			if (tuple->t_data != NULL)
+				*userbuf = buffer;
+			else
+				ReleaseBuffer(buffer);
+		}
+		completed = true;
+	}
+	PG_FINALLY();
+	{
+		/* Retire the entire automatic owner without inspecting fields that
+		 * may have changed across longjmp. Nothing in it escapes this call. */
+		memset(&scan, 0, sizeof(scan));
+		if (!completed) {
+			tuple->t_data = NULL;
+			*userbuf = InvalidBuffer;
+			ReleaseBuffer(buffer);
+		}
+	}
+	PG_END_TRY();
+	return handled;
+}
+#endif
 
 /*
  *	heap_fetch		- retrieve tuple with given tid
@@ -4023,6 +4292,8 @@ heap_getnextslot_tidrange(TableScanDesc sscan, ScanDirection direction,
  *
  * heap_fetch does not follow HOT chains: only the exact TID requested will
  * be fetched.
+ * Cluster MVCC FULL tuples require the owned entrypoint's caller storage;
+ * buffer-only entrypoints fail closed rather than return private page pointers.
  *
  * It is somewhat inconsistent that we ereport() on invalid block number but
  * return false on invalid item number.  There are a couple of reasons though.
@@ -4061,6 +4332,13 @@ heap_fetch_internal(Relation relation, Snapshot snapshot, HeapTuple tuple, Buffe
 	 * Fetch and pin the appropriate page of the relation.
 	 */
 	buffer = ReadBuffer(relation, ItemPointerGetBlockNumber(tid));
+
+#ifdef USE_PGRAC_CLUSTER
+	/* FULL fetch and visibility run outside the live page's content lock. */
+	if (cluster_heap_fetch_full(relation, snapshot, tuple, buffer, userbuf, keep_buf, owned_storage,
+								&valid))
+		return valid;
+#endif
 
 	/*
 	 * Need share lock on buffer to examine tuple commit status.
@@ -4282,10 +4560,16 @@ extern bool cluster_heap_test_r4_surely_dead(HeapTuple tuple,
  * Unlike heap_fetch, the caller must already have pin and (at least) share
  * lock on the buffer; it is still pinned/locked at exit.
  */
+/* Both modes use the native traversal. Public dispatch stays legacy until
+ * the complete operation-aware family can be activated together. */
 static bool
 heap_hot_search_buffer_impl(ItemPointer tid, Relation relation, Buffer buffer,
 					   Snapshot snapshot, HeapTuple heapTuple,
-					   bool *all_dead, bool first_call, bool all_visible)
+					   bool *all_dead, bool first_call, bool all_visible
+#ifdef USE_PGRAC_CLUSTER
+					   , bool history
+#endif
+					   )
 {
 	Page		page = BufferGetPage(buffer);
 	TransactionId prev_xmax = InvalidTransactionId;
@@ -4467,10 +4751,15 @@ cluster_hot_search_restart:
 				 * authority.  This traversal is read-only: the proof helper
 				 * preserves and returns the caller's SHARE/SCUR contract.
 				 */
-				if (!cluster_current_mx_hot_updater_for_chain(
+				if (!(history
+					? cluster_current_mx_history_hot_updater_for_chain_caller(
+						relation, buffer, heapTuple, snapshot, &prev_xmax, &restart,
+						&cluster_expected_successor,
+						&cluster_current_mx_operation)
+					: cluster_current_mx_hot_updater_for_chain(
 						relation, buffer, heapTuple, &prev_xmax, &restart,
 						&cluster_expected_successor,
-						&cluster_current_mx_operation))
+						&cluster_current_mx_operation)))
 				{
 					Assert(restart);
 					goto cluster_hot_search_restart;
@@ -4493,12 +4782,25 @@ cluster_hot_search_restart:
 
 bool
 heap_hot_search_buffer(ItemPointer tid, Relation relation, Buffer buffer,
-					   Snapshot snapshot, HeapTuple heapTuple,
-					   bool *all_dead, bool first_call)
+	Snapshot snapshot, HeapTuple heapTuple, bool *all_dead, bool first_call)
 {
 	return heap_hot_search_buffer_impl(tid, relation, buffer, snapshot, heapTuple,
-									   all_dead, first_call, false);
+		all_dead, first_call, false
+#ifdef USE_PGRAC_CLUSTER
+		, false
+#endif
+		);
 }
+
+#ifdef USE_PGRAC_CLUSTER
+static bool pg_attribute_unused()
+heap_hot_search_buffer_scoped(ItemPointer tid, Relation relation, Buffer buffer,
+	Snapshot snapshot, HeapTuple tuple, bool *all_dead, bool first_call, bool history)
+{
+	return heap_hot_search_buffer_impl(tid, relation, buffer, snapshot, tuple,
+		all_dead, first_call, false, history);
+}
+#endif
 
 #ifdef USE_PGRAC_CLUSTER
 /* Bitmap's qualified entry is first-call-only and never asks for all_dead.
@@ -4514,7 +4816,7 @@ cluster_heap_hot_search_buffer(ItemPointer tid, Relation relation, Buffer buffer
 														   BufferGetPage(buffer), snapshot, observation);
 
 	return heap_hot_search_buffer_impl(tid, relation, buffer, snapshot, heapTuple,
-									   NULL, true, all_visible);
+									   NULL, true, all_visible, false);
 }
 
 typedef enum HeapHotR4CycleOutcome
@@ -4566,8 +4868,18 @@ typedef struct HeapHotCurrentMxSuccessorProof
 	ClusterCurrentMxSuccessorAlias alias;
 	ClusterTxLocator locator;
 	TransactionId updater_xid;
+	ClusterHeapSuccessorHistory history;
+	bool		history_valid;
 	bool		valid;
 } HeapHotCurrentMxSuccessorProof;
+
+static bool cluster_current_mx_history_successor_matches(Buffer buffer, HeapTuple tuple,
+	const ItemPointerData *tid, TransactionId updater, const ClusterHeapSuccessorHistory *history);
+
+static bool heap_hot_current_mx_history_resolve_updater_caller(
+	Relation relation, Buffer buffer, HeapTuple tuple, Snapshot actual,
+	TransactionId *updater, bool *restart, HeapHotCurrentMxSuccessorProof *successor,
+	ClusterCurrentMxOperationState *operation);
 
 /* Temporary PRE diagnosis; removed after the four-node witness closes. */
 static int	heap_hot_current_mx_capture_diagnostic_budget = 16;
@@ -4795,6 +5107,11 @@ heap_hot_current_mx_successor_matches(
 	ClusterUndoTTSlotRef ref;
 	ClusterCurrentMxSuccessorAlias alias;
 	ClusterTxLocator locator;
+
+	if (proof != NULL && proof->valid && proof->history_valid)
+		return proof->alias.cluster_epoch == cluster_epoch_get_current()
+			&& cluster_current_mx_history_successor_matches(buffer, tuple, &proof->tid,
+				proof->updater_xid, &proof->history);
 
 	if (proof == NULL || !proof->valid
 		|| !ItemPointerEquals(&tuple->t_self, (ItemPointer) &proof->tid)
@@ -5183,12 +5500,20 @@ heap_hot_r4_updated_xmin_needs_full(Page page, HeapTuple tuple,
 				   && scn_time_cmp(slot->write_scn, snapshot->read_scn) > 0));
 }
 
+/* Preserve HOT errors for index callers; bitmap owns its UNKNOWN counter
+ * and must retire the retained FULL before throwing. */
+static pg_attribute_noreturn() void heap_hot_r4_scan_unknown(HeapScanDesc scan, const char *reason)
+{
+	if (scan != NULL)
+		cluster_heap_scan_full_unknown(scan);
+	heap_hot_r4_unknown(reason);
+}
+
 /* Consume one immutable FULL page.  There is deliberately no Buffer input. */
 static bool
-heap_hot_r4_search_scratch(const BufferTag *tag,
-						   const ItemPointerData *logical_root,
-						   Relation relation, Snapshot snapshot,
-						   HeapHotSearchResult *result, bool scoped_full)
+heap_hot_r4_search_scratch_page(const BufferTag *tag, const ItemPointerData *logical_root,
+								Relation relation, Snapshot snapshot, HeapHotSearchResult *result,
+								bool scoped_full, HeapScanDesc preselected)
 {
 	ClusterR4HotScratchTestContext context;
 	Page		page = (Page) result->scratch_page;
@@ -5201,7 +5526,7 @@ heap_hot_r4_search_scratch(const BufferTag *tag,
 	int		depth = 0;
 
 	if (!heap_hot_r4_scratch_page_valid(page))
-		heap_hot_r4_unknown("malformed FULL page");
+		heap_hot_r4_scan_unknown(preselected, "malformed FULL page");
 
 	header = (PageHeader) page;
 	if (SCN_VALID(ClusterPageGetItlHeader(page)->itl_recycle_watermark_scn)
@@ -5212,11 +5537,11 @@ heap_hot_r4_search_scratch(const BufferTag *tag,
 			ClusterPageGetItlHeader(page)->itl_recycle_watermark_scn);
 
 	if (!ItemPointerIsValid(logical_root))
-		heap_hot_r4_unknown("invalid logical HOT root");
+		heap_hot_r4_scan_unknown(preselected, "invalid logical HOT root");
 	blkno = ItemPointerGetBlockNumber(logical_root);
 	offnum = ItemPointerGetOffsetNumber(logical_root);
 	if (blkno != tag->blockNum)
-		heap_hot_r4_unknown("logical HOT root belongs to another block");
+		heap_hot_r4_scan_unknown(preselected, "logical HOT root belongs to another block");
 
 	memset(visited, 0, sizeof(visited));
 	memset(&context, 0, sizeof(context));
@@ -5228,6 +5553,7 @@ heap_hot_r4_search_scratch(const BufferTag *tag,
 	context.allow_hint = false;
 	context.allow_cleanout = false;
 	context.visibility_trace = &result->visibility_trace;
+	context.projection = result->projection.valid ? &result->projection : NULL;
 
 	for (;;)
 	{
@@ -5245,12 +5571,12 @@ heap_hot_r4_search_scratch(const BufferTag *tag,
 				&& offnum > PageGetMaxOffsetNumber(page)
 				&& offnum <= MaxHeapTuplesPerPage)
 				return false;
-			heap_hot_r4_unknown("HOT offset is absent from the FULL page");
+			heap_hot_r4_scan_unknown(preselected, "HOT offset is absent from the FULL page");
 		}
 		if (offnum > MaxHeapTuplesPerPage || visited[offnum])
-			heap_hot_r4_unknown("HOT chain contains a cycle");
+			heap_hot_r4_scan_unknown(preselected, "HOT chain contains a cycle");
 		if (++depth > MaxHeapTuplesPerPage)
-			heap_hot_r4_unknown("HOT chain exceeds the bounded page depth");
+			heap_hot_r4_scan_unknown(preselected, "HOT chain exceeds the bounded page depth");
 		visited[offnum] = true;
 
 		lp = PageGetItemId(page, offnum);
@@ -5271,7 +5597,7 @@ heap_hot_r4_search_scratch(const BufferTag *tag,
 				at_chain_start = false;
 				continue;
 			}
-			heap_hot_r4_unknown("HOT root or member is unused or unprovable");
+			heap_hot_r4_scan_unknown(preselected, "HOT root or member is unused or unprovable");
 		}
 
 		item_offset = ItemIdGetOffset(lp);
@@ -5280,7 +5606,8 @@ heap_hot_r4_search_scratch(const BufferTag *tag,
 			|| item_offset < header->pd_upper
 			|| item_offset > header->pd_special
 			|| item_length > (Size) (header->pd_special - item_offset))
-			heap_hot_r4_unknown("HOT member lies outside the FULL page tuple area");
+			heap_hot_r4_scan_unknown(preselected,
+									 "HOT member lies outside the FULL page tuple area");
 
 		result->tuple.t_data = (HeapTupleHeader) ((char *) page + item_offset);
 		result->tuple.t_len = item_length;
@@ -5288,14 +5615,14 @@ heap_hot_r4_search_scratch(const BufferTag *tag,
 		ItemPointerSet(&result->tuple.t_self, blkno, offnum);
 		if (result->tuple.t_data->t_hoff < SizeofHeapTupleHeader
 			|| result->tuple.t_data->t_hoff > result->tuple.t_len)
-			heap_hot_r4_unknown("HOT member has a malformed tuple header");
+			heap_hot_r4_scan_unknown(preselected, "HOT member has a malformed tuple header");
 
 		if (at_chain_start && HeapTupleIsHeapOnly(&result->tuple))
-			heap_hot_r4_unknown("logical HOT root is heap-only");
+			heap_hot_r4_scan_unknown(preselected, "logical HOT root is heap-only");
 		if (TransactionIdIsValid(prev_xmax)
 			&& !TransactionIdEquals(
 				prev_xmax, HeapTupleHeaderGetXmin(result->tuple.t_data)))
-			heap_hot_r4_unknown("HOT predecessor identity does not match xmin");
+			heap_hot_r4_scan_unknown(preselected, "HOT predecessor identity does not match xmin");
 
 		/* This optional cache has no current authority for MultiXact I/O.
 		 * Return to the original visibility owner before evaluating this
@@ -5309,14 +5636,16 @@ heap_hot_r4_search_scratch(const BufferTag *tag,
 			return false;
 		}
 
-		if (HeapTupleSatisfiesMVCCScratch(&result->tuple, snapshot, &context))
+		/* Bitmap already proved every normal tuple in this same FULL. */
+		if (preselected != NULL ? cluster_heap_scan_r4_visible(preselected, offnum)
+								: HeapTupleSatisfiesMVCCScratch(&result->tuple, snapshot, &context))
 			return true;
 
 		if (!HeapTupleIsHotUpdated(&result->tuple))
 			return false;
 		if (!ItemPointerIsValid(&result->tuple.t_data->t_ctid)
 			|| ItemPointerGetBlockNumber(&result->tuple.t_data->t_ctid) != blkno)
-			heap_hot_r4_unknown("HOT chain crosses the reconstructed block");
+			heap_hot_r4_scan_unknown(preselected, "HOT chain crosses the reconstructed block");
 		if ((result->tuple.t_data->t_infomask & HEAP_XMAX_IS_MULTI) != 0)
 		{
 			if (scoped_full)
@@ -5324,15 +5653,82 @@ heap_hot_r4_search_scratch(const BufferTag *tag,
 				result->cr_unsupported = true;
 				return false;
 			}
-			heap_hot_r4_unknown("scratch HOT predecessor requires MultiXact I/O");
+			heap_hot_r4_scan_unknown(preselected, "scratch HOT predecessor requires MultiXact I/O");
 		}
 
 		offnum = ItemPointerGetOffsetNumber(&result->tuple.t_data->t_ctid);
 		at_chain_start = false;
 		prev_xmax = HeapTupleHeaderGetRawXmax(result->tuple.t_data);
 		if (!TransactionIdIsNormal(prev_xmax))
-			heap_hot_r4_unknown("scratch HOT predecessor has no exact xid");
+			heap_hot_r4_scan_unknown(preselected, "scratch HOT predecessor has no exact xid");
 	}
+}
+
+/* Existing index callers retain the original per-tuple scratch evaluator. */
+static bool
+heap_hot_r4_search_scratch(const BufferTag *tag, const ItemPointerData *logical_root,
+						   Relation relation, Snapshot snapshot, HeapHotSearchResult *result,
+						   bool scoped_full)
+{
+	return heap_hot_r4_search_scratch_page(tag, logical_root, relation, snapshot, result,
+										   scoped_full, NULL);
+}
+
+/* A bitmap selection belongs to one immutable FULL observation. Exact inputs
+ * name index roots, so reuse bounded HOT traversal over the proved tuple set.
+ * No root starts another CR request or origin observation. */
+bool
+cluster_heap_scan_bitmap_full(HeapScanDesc scan, int ntuples, const OffsetNumber *offsets)
+{
+	HeapHotSearchResult result = { 0 };
+	OffsetNumber selected[MaxHeapTuplesPerPage];
+	volatile bool complete = false;
+	int count = 0;
+	BufferTag tag;
+
+	if (!cluster_heap_scan_fetch_full(scan))
+		return false;
+	PG_TRY();
+	{
+		if (ntuples < -1 || ntuples > MaxHeapTuplesPerPage || (ntuples > 0 && offsets == NULL))
+			cluster_heap_scan_full_unknown(scan);
+		if (ntuples >= 0) {
+			Page page = cluster_heap_scan_page(scan);
+
+			InitBufferTag(&tag, &scan->rs_base.rs_rd->rd_locator, MAIN_FORKNUM, scan->rs_cblock);
+			memcpy(result.scratch_page, page, BLCKSZ);
+			result.projection = scan->rs_projection;
+			for (int i = 0; i < ntuples; i++) {
+				ItemPointerData root;
+
+				if (offsets[i] < FirstOffsetNumber || offsets[i] > MaxHeapTuplesPerPage
+					|| (i > 0 && offsets[i] <= offsets[i - 1]))
+					cluster_heap_scan_full_unknown(scan);
+				ItemPointerSet(&root, scan->rs_cblock, offsets[i]);
+				if (heap_hot_r4_search_scratch_page(&tag, &root, scan->rs_base.rs_rd,
+													scan->rs_base.rs_snapshot, &result, true, scan))
+					selected[count++] = ItemPointerGetOffsetNumber(&result.tuple.t_self);
+				if (result.cr_unsupported)
+					cluster_heap_scan_full_unknown(scan);
+			}
+			/* Keep the sorted preselection intact until all roots are proved. */
+			(void)cluster_heap_scan_page(scan);
+			memcpy(scan->rs_vistuples, selected, count * sizeof(OffsetNumber));
+			scan->rs_ntuples = count;
+		}
+		if (scan->rs_ntuples == 0)
+			cluster_heap_scan_forget_owned(scan);
+		complete = true;
+	}
+	PG_FINALLY();
+	{
+		ClusterR4ProjectionForget(&result.projection);
+		memset(result.scratch_page, 0, BLCKSZ);
+		if (!complete)
+			cluster_heap_scan_forget_owned(scan);
+	}
+	PG_END_TRY();
+	return true;
 }
 
 static BufferTag
@@ -5711,6 +6107,7 @@ heap_hot_r4_full_cycle(Buffer buffer, const BufferTag *tag,
 	volatile ClusterCrBuildResult build_result = CLUSTER_CR_BUILD_FAIL_CLOSED;
 	volatile ClusterCrBuildReason build_reason = CLUSTER_CR_BUILD_PROTOCOL;
 	uint64 trace_cycle = 0;
+	volatile bool completed = false;
 
 	memset(result, 0, sizeof(*result));
 	result->kind = HEAP_HOT_SEARCH_NOT_FOUND;
@@ -5721,9 +6118,8 @@ heap_hot_r4_full_cycle(Buffer buffer, const BufferTag *tag,
 		heap_hot_r4_full_trace(buffer, tag, logical_root, queried, before,
 							   snapshot, result, false, build_result, build_reason,
 							   false, &trace_cycle, "full.fetch.begin");
-		build_result = cluster_gcs_block_cr_fetch_and_wait(
-			*tag, snapshot->read_scn, result->scratch_page,
-			&raw_reason);
+		build_result = cluster_gcs_block_cr_fetch_projection(
+			*tag, snapshot->read_scn, result->scratch_page, &result->projection, &raw_reason);
 		build_reason = raw_reason;
 		heap_hot_r4_full_trace(buffer, tag, logical_root, queried, before,
 							   snapshot, result, true, build_result, build_reason,
@@ -5731,6 +6127,10 @@ heap_hot_r4_full_cycle(Buffer buffer, const BufferTag *tag,
 		if (build_result == CLUSTER_CR_BUILD_FULL
 			&& build_reason == CLUSTER_CR_BUILD_NONE)
 		{
+			/* Forgetting proof must not make its dependent page cacheable. */
+			result->cr_private_projection
+				= result->projection.valid
+				  && ClusterR4OperationRead(result->projection.wire.bytes + 8, 2) != 0;
 			if (heap_hot_r4_search_scratch(tag, logical_root, relation,
 										 snapshot, result, false))
 				result->kind = HEAP_HOT_SEARCH_OWNED_SCRATCH;
@@ -5738,9 +6138,13 @@ heap_hot_r4_full_cycle(Buffer buffer, const BufferTag *tag,
 								   snapshot, result, true, build_result, build_reason,
 								   true, &trace_cycle, "full.search.end");
 		}
+		completed = true;
 	}
 	PG_FINALLY();
 	{
+		if (!completed || result->kind != HEAP_HOT_SEARCH_OWNED_SCRATCH) {
+			ClusterR4ProjectionForget(&result->projection);
+		}
 		LockBuffer(buffer, BUFFER_LOCK_SHARE);
 	}
 	PG_END_TRY();
@@ -5966,8 +6370,11 @@ heap_index_publish_cr_result(IndexFetchHeapData *hscan, BlockNumber block,
 	BufferCrKey key;
 	Buffer volatile reservation = InvalidBuffer;
 
-	if (!result->cr_full_page || hscan->cr_scope.scan_id == 0
-		|| !heap_index_cr_page_supported((Page) result->scratch_page))
+	if (!result->cr_full_page || result->cr_private_projection
+		|| (result->projection.valid
+			&& ClusterR4OperationRead(result->projection.wire.bytes + 8, 2) != 0)
+		|| hscan->cr_scope.scan_id == 0
+		|| !heap_index_cr_page_supported((Page)result->scratch_page))
 		return;
 	if (cluster_semantic_activation_enter(CLUSTER_SEMANTIC_FEATURE_R4_SYNC_CR_V1,
 										 CLUSTER_SEMANTIC_TARGET_SIDE, &admission)
@@ -6027,10 +6434,14 @@ extern bool cluster_heap_test_r4_surely_dead(HeapTuple tuple,
  * byte-for-byte compatible; this closed result domain additionally carries a
  * request-owned FULL tuple until heapam_handler.c copies it into the slot.
  */
-HeapHotSearchResultKind
-heap_hot_search_buffer_result(ItemPointer tid, Relation relation, Buffer buffer,
+static HeapHotSearchResultKind
+heap_hot_search_buffer_result_scoped(ItemPointer tid, Relation relation, Buffer buffer,
 							  Snapshot snapshot, HeapHotSearchResult *result,
-							  bool *all_dead, bool first_call)
+							  bool *all_dead, bool first_call
+#ifdef USE_PGRAC_CLUSTER
+	, bool history
+#endif
+	)
 {
 	Page		page;
 	TransactionId prev_xmax;
@@ -6045,6 +6456,7 @@ heap_hot_search_buffer_result(ItemPointer tid, Relation relation, Buffer buffer,
 	bool		r4_target_dormant = false;
 	HeapHotCurrentMxSuccessorProof current_mx_successor;
 	TimestampTz current_mx_proof_deadline = 0;
+	ClusterCurrentMxOperationState cluster_current_mx_operation = {0};
 #endif
 
 	Assert(result != NULL);
@@ -6155,6 +6567,7 @@ restart_live_search:
 					*tid = result->tuple.t_self;
 					if (all_dead)
 						*all_dead = false;
+					cluster_current_mx_operation_finish(&cluster_current_mx_operation);
 					return HEAP_HOT_SEARCH_OWNED_SCRATCH;
 				}
 				if (outcome == HEAP_HOT_R4_CYCLE_NOT_FOUND)
@@ -6168,6 +6581,7 @@ restart_live_search:
 											 : ItemPointerGetOffsetNumber(&logical_root),
 										 (Page)result->scratch_page, false,
 										 &result->visibility_trace);
+					cluster_current_mx_operation_finish(&cluster_current_mx_operation);
 					return HEAP_HOT_SEARCH_NOT_FOUND;
 				}
 
@@ -6215,6 +6629,9 @@ restart_live_search:
 					result->kind = HEAP_HOT_SEARCH_OWNED_CURRENT;
 				}
 #endif
+#ifdef USE_PGRAC_CLUSTER
+				cluster_current_mx_operation_finish(&cluster_current_mx_operation);
+#endif
 				return result->kind;
 			}
 		}
@@ -6250,10 +6667,14 @@ restart_live_search:
 			{
 				bool		restart = false;
 
-				if (!heap_hot_current_mx_resolve_updater(
+				if (!(history
+					? heap_hot_current_mx_history_resolve_updater_caller(
+						relation, buffer, &result->tuple, snapshot, &prev_xmax,
+						&restart, &current_mx_successor, &cluster_current_mx_operation)
+					: heap_hot_current_mx_resolve_updater(
 						relation, buffer, &result->tuple, &prev_xmax,
 						&restart, &current_mx_successor,
-						&current_mx_proof_deadline))
+						&current_mx_proof_deadline)))
 				{
 					Assert(restart);
 					CHECK_FOR_INTERRUPTS();
@@ -6275,7 +6696,24 @@ restart_live_search:
 		heap_hot_r4_log_miss(relation, buffer, snapshot, &logical_root, offnum, NULL,
 							 all_dead != NULL && *all_dead, NULL);
 #endif
+#ifdef USE_PGRAC_CLUSTER
+	cluster_current_mx_operation_finish(&cluster_current_mx_operation);
+#endif
 	return result->kind;
+}
+
+/* Production dispatch stays on the original path until the family is ready. */
+HeapHotSearchResultKind
+heap_hot_search_buffer_result(ItemPointer tid, Relation relation, Buffer buffer,
+							  Snapshot snapshot, HeapHotSearchResult *result,
+							  bool *all_dead, bool first_call)
+{
+	return heap_hot_search_buffer_result_scoped(tid, relation, buffer, snapshot,
+		result, all_dead, first_call
+#ifdef USE_PGRAC_CLUSTER
+		, false
+#endif
+		);
 }
 
 /*
@@ -6289,9 +6727,12 @@ restart_live_search:
  * show the latest version of the row.  Note that it will not be changed
  * if no version of the row passes the snapshot test.
  */
-void
-heap_get_latest_tid(TableScanDesc sscan,
-					ItemPointer tid)
+static void
+heap_get_latest_tid_scoped(TableScanDesc sscan, ItemPointer tid
+#ifdef USE_PGRAC_CLUSTER
+	, bool history
+#endif
+	)
 {
 	Relation	relation = sscan->rs_rd;
 	Snapshot	snapshot = sscan->rs_snapshot;
@@ -6437,10 +6878,15 @@ cluster_latest_tid_recheck:
 			 * proof never authorizes the later heap_update mutation, and never
 			 * decodes a foreign mxid against this node's pg_multixact.
 			 */
-			if (!cluster_current_mx_hot_updater_for_chain(
+			if (!(history
+				? cluster_current_mx_history_hot_updater_for_chain_caller(
+					relation, buffer, &tp, snapshot, &priorXmax, &restart,
+					&cluster_expected_successor,
+					&cluster_current_mx_operation)
+				: cluster_current_mx_hot_updater_for_chain(
 					relation, buffer, &tp, &priorXmax, &restart,
 					&cluster_expected_successor,
-					&cluster_current_mx_operation))
+					&cluster_current_mx_operation)))
 			{
 				Assert(restart);
 				goto cluster_latest_tid_recheck;
@@ -6463,6 +6909,16 @@ cluster_latest_tid_recheck:
 	cluster_current_mx_operation_finish(
 		&cluster_current_mx_operation);
 #endif
+}
+
+void
+heap_get_latest_tid(TableScanDesc scan, ItemPointer tid)
+{
+	heap_get_latest_tid_scoped(scan, tid
+#ifdef USE_PGRAC_CLUSTER
+		, false
+#endif
+		);
 }
 
 
@@ -8128,6 +8584,7 @@ cluster_writer_chain_probe_new_version(Relation relation, Buffer oldbuf,
  * page-ITL, and PCM ownership fingerprint closes each unlocked window.
  */
 static uint64 cluster_current_mx_next_operation_id;
+static uint64 cluster_current_mx_next_scope_id;
 static bool cluster_current_mx_capture_equal(
 	const ClusterCurrentMxHeapFingerprint *left,
 	const ClusterCurrentMxHeapFingerprint *right);
@@ -8153,6 +8610,28 @@ typedef struct ClusterCurrentMxHeapResult
 	bool		follow_updated_chain;
 	ClusterHeapSuccessorProof successor_proof;
 } ClusterCurrentMxHeapResult;
+
+/* One native call owns this bracket; the original caller owns its Snapshot. */
+typedef struct ClusterCurrentMxLockScope
+{
+	Snapshot actual;
+	ResourceOwner owner;
+	uint64 identity;
+	uint64 binding_id;
+	SCN read_scn;
+	uint64 read_epoch;
+	ClusterSemanticAdmissionToken admission;
+	ClusterSnapshotReadScopeV1 evaluation;
+	bool evaluation_entered;
+	struct ClusterCurrentMxTransition *transition;
+	ClusterCurrentMxOperationState operation;
+} ClusterCurrentMxLockScope;
+
+static void cluster_current_mx_lock_scope_require(ClusterCurrentMxLockScope *scope);
+static void cluster_current_mx_transition_clear(ClusterCurrentMxLockScope *scope);
+static int cluster_current_mx_transition_consume(Buffer buffer, HeapTuple tuple,
+	const ClusterHeapSuccessorProof *proof, ClusterCurrentMxLockScope *scope);
+
 
 typedef enum ClusterCurrentMxStampKind
 {
@@ -8234,6 +8713,82 @@ cluster_current_mx_result_retain_proofs(
 	heap_result->proof_count = proof_count;
 	heap_result->operation_id = operation->operation_id;
 	heap_result->attempt_generation = (uint32)attempt;
+	return true;
+}
+
+/* Dormant operation-aware receipt bridge.  The caller must have accepted
+ * the same-attempt operation decision before retaining its survivor set.
+ * Typed effects are consumed before projecting canonical top identities for
+ * CTRC; this projection must never be used to infer SQL visibility or SELF.
+ */
+static bool pg_attribute_unused()
+cluster_current_mx_result_retain_operations(
+	ClusterCurrentMxHeapResult *heap_result,
+	const ClusterCurrentMxKey *key,
+	const ClusterCurrentMxMemberDesc *members,
+	const struct ClusterSavepointOperationKey *keys,
+	const ClusterCurrentMemberOperationProof *proofs,
+	const uint32 *proof_capability_generations, uint16 proof_count,
+	TransactionId requester_xid, MultiXactStatus requester_status,
+	const ClusterCurrentMxOperationState *operation)
+{
+	uint16 i;
+
+	if (heap_result == NULL)
+		return false;
+	/* No partially retained authority survives a bad member, capability,
+	 * attempt, or bounded recomposition.  Other decision fields belong to
+	 * the caller and are deliberately not changed here. */
+	memset(heap_result->normalized, 0, sizeof(heap_result->normalized));
+	memset(heap_result->proofs, 0, sizeof(heap_result->proofs));
+	memset(heap_result->proof_capability_generations, 0,
+		   sizeof(heap_result->proof_capability_generations));
+	heap_result->normalized_count = 0;
+	heap_result->proof_count = 0;
+	heap_result->operation_id = 0;
+	heap_result->attempt_generation = 0;
+	if (proof_capability_generations == NULL || operation == NULL
+		|| operation->operation_id == 0 || operation->restarts == UINT32_MAX)
+		return false;
+
+	/* This validates the complete typed set before any base proof can be
+	 * consumed by the old receipt path.  DISCARDED and terminal lockers
+	 * are removed; surviving member xids stay raw child xids. */
+	if (cluster_multixact_current_recompose_operations(
+			key, members, keys, proofs, proof_count, requester_xid,
+			requester_status, heap_result->normalized,
+			CLUSTER_CURRENT_MX_MAX_MEMBERS, &heap_result->normalized_count)
+		!= CMX_RECOMPOSE_OK)
+		return false;
+	/* Validate every retained capability before copying even one proof. */
+	for (i = 0; i < proof_count; i++)
+		if (proofs[i].base.state == CCM_ACTIVE
+			&& (proofs[i].flags == 0
+				|| proofs[i].effect_state == CLUSTER_SAVEPOINT_EFFECT_LIVE)
+			&& proof_capability_generations[i] == 0)
+		{
+			memset(heap_result->normalized, 0,
+				   sizeof(heap_result->normalized));
+			heap_result->normalized_count = 0;
+			return false;
+		}
+	for (i = 0; i < proof_count; i++)
+	{
+		uint16 retained;
+
+		if (proofs[i].base.state != CCM_ACTIVE
+			|| (proofs[i].flags != 0
+				&& proofs[i].effect_state == CLUSTER_SAVEPOINT_EFFECT_DISCARDED))
+			continue;
+		retained = heap_result->proof_count++;
+		/* Keep canonical top key and original descriptor ordinal together;
+		 * stamp PREPARE will bind them to the normalized receipt ordinal. */
+		heap_result->proofs[retained] = proofs[i].base;
+		heap_result->proof_capability_generations[retained]
+			= proof_capability_generations[i];
+	}
+	heap_result->operation_id = operation->operation_id;
+	heap_result->attempt_generation = operation->restarts + 1;
 	return true;
 }
 
@@ -8430,6 +8985,72 @@ cluster_current_mx_read_capture_equal(
 				  sizeof(left->itl_slots)) == 0;
 }
 
+/* Reconstruct only the actual same-page candidate, with all bounds checked
+ * before header access. This selects no canonical slot or history address. */
+static bool
+cluster_current_mx_history_candidate(Buffer buffer, const ItemPointerData *tid,
+	Oid tableoid, HeapTupleData *candidate)
+{
+	Page page;
+	PageHeader ph;
+	ItemId lp;
+	OffsetNumber off;
+	BufferDesc *desc;
+	if (buffer <= 0 || buffer > NBuffers || !BufferIsPinnedByMe(buffer) || tid == NULL)
+		return false;
+	desc = GetBufferDescriptor(buffer - 1);
+	if (!LWLockHeldByMeInMode(BufferDescriptorGetContentLock(desc), LW_SHARED)
+		&& !LWLockHeldByMeInMode(BufferDescriptorGetContentLock(desc), LW_EXCLUSIVE))
+		return false;
+	page = BufferGetPage(buffer);
+	ph = (PageHeader)page;
+	off = ItemPointerGetOffsetNumber(tid);
+	if (ItemPointerGetBlockNumber(tid) != desc->tag.blockNum || !PageHasItl(page)
+		|| PageGetPageSize(page) != BLCKSZ
+		|| PageGetPageLayoutVersion(page) != PG_PAGE_LAYOUT_VERSION
+		|| ph->pd_lower < SizeOfPageHeaderData || ph->pd_lower > ph->pd_upper
+		|| ph->pd_upper > ph->pd_special || ph->pd_special > BLCKSZ
+		|| PageGetSpecialSize(page) < CLUSTER_ITL_SPECIAL_SIZE
+		|| off < FirstOffsetNumber || off > PageGetMaxOffsetNumber(page))
+		return false;
+	lp = PageGetItemId(page, off);
+	if (!ItemIdIsNormal(lp) || ItemIdGetLength(lp) < SizeofHeapTupleHeader
+		|| ItemIdGetOffset(lp) < ph->pd_upper
+		|| (Size)ItemIdGetOffset(lp) + ItemIdGetLength(lp) > ph->pd_special)
+		return false;
+	memset(candidate, 0, sizeof(*candidate));
+	candidate->t_self = *tid;
+	candidate->t_tableOid = tableoid;
+	candidate->t_data = (HeapTupleHeader)PageGetItem(page, lp);
+	candidate->t_len = ItemIdGetLength(lp);
+	return candidate->t_data->t_hoff >= SizeofHeapTupleHeader
+		&& candidate->t_data->t_hoff <= candidate->t_len;
+}
+
+/* No unlocked lifetime, remote cache or mutation authority. The producer
+ * saved the post-relock read qualification; an image/ownership change now
+ * invalidates the handoff before any successor visibility evaluation. */
+static bool
+cluster_current_mx_history_successor_matches(Buffer buffer, HeapTuple tuple,
+	const ItemPointerData *tid, TransactionId updater, const ClusterHeapSuccessorHistory *history)
+{
+	ClusterCurrentMxHeapFingerprint live;
+	HeapTupleData candidate;
+	if (tuple == NULL || tuple->t_data == NULL || !ItemPointerEquals(&tuple->t_self, (ItemPointer)tid)
+		|| !cluster_current_mx_history_candidate(buffer, tid, tuple->t_tableOid, &candidate)
+		|| candidate.t_data != tuple->t_data || candidate.t_len != tuple->t_len
+		|| HeapTupleHeaderGetRawXmin(candidate.t_data) != updater
+		|| XidFromFullTransactionId(history->operation_fxid) != updater
+		|| !FullTransactionIdFollows(history->operation_fxid, history->top_fxid)
+		|| !cluster_current_mx_read_capture(buffer, &candidate, &live))
+		return false;
+	return cluster_pcm_own_snapshot_equal_exact(&history->pcm, &live.pcm)
+		&& history->page_lsn == live.page_lsn && history->tuple_len == live.tuple_len
+		&& memcmp(&history->line_pointer, &live.line_pointer, sizeof(live.line_pointer)) == 0
+		&& memcmp(history->tuple_header, live.tuple_header, sizeof(live.tuple_header)) == 0
+		&& memcmp(history->roots, live.itl_slots, sizeof(live.itl_slots)) == 0;
+}
+
 static void
 cluster_current_mx_set_successor_proof(
 	ClusterHeapSuccessorProof *proof, const ItemPointerData *tid,
@@ -8457,6 +9078,182 @@ cluster_current_mx_set_successor_proof(
 	proof->valid = true;
 }
 
+/* Dormant until the complete operation-aware requester family is enabled.
+ * The caller owns the original relocked tuple and retained Snapshot; these
+ * are the consume-once keys/A/B/capabilities from that same attempt. */
+static ClusterCurrentMxDecision pg_attribute_unused()
+cluster_current_mx_result_consume_operations_mode(
+	ClusterCurrentMxHeapResult *heap_result,
+	const ClusterCurrentMxMemberDesc *members,
+	const ClusterSavepointOperationKey *keys,
+	const ClusterCurrentMemberOperationProof *proofs,
+	const uint32 *capabilities, uint16 nmembers,
+	const ClusterCurrentMxRequestContext *ctx,
+	const ClusterR4CrOwnerChallenge *owner,
+	const ClusterCurrentUpdaterChallenge *challenge,
+	const ClusterCurrentUpdaterProof *updater,
+	const ItemPointerData *successor_tid,
+	const ClusterCurrentMxOperationState *operation,
+	ClusterTTStatusKey *wait_key, ClusterCurrentMxDecisionTrace *trace,
+	const ClusterUndoRecordTarget *target, const ClusterMxHistorySuccessorProof *successor)
+{
+	ClusterCurrentMxDecision decision;
+	int updater_ordinal = -1;
+	uint16 i;
+
+	if (wait_key != NULL)
+		memset(wait_key, 0, sizeof(*wait_key));
+	if (trace != NULL)
+	{
+		trace->unknown_reason = CMX_UNKNOWN_PROOF_ENTRY;
+		trace->member_ordinal = -1;
+	}
+	if (heap_result == NULL)
+		return CMDL_UNKNOWN;
+	memset(heap_result, 0, sizeof(*heap_result));
+	heap_result->result = TM_BeingModified;
+	if (operation == NULL || operation->operation_id == 0
+		|| operation->restarts == UINT32_MAX || capabilities == NULL
+		|| wait_key == NULL)
+		return CMDL_UNKNOWN;
+
+	/* Only this typed decision may project exact canonical ownership to
+	 * SELF. Never pass base proofs to the legacy SQL decision compositor. */
+	if (successor != NULL) {
+		if (successor->requester_capability_generation == 0)
+			goto invalid;
+		decision = cluster_multixact_current_decide_operations_with_successor(members, keys,
+			proofs, nmembers, ctx, owner, target, &successor->key, &successor->member,
+			wait_key, trace);
+	} else
+		decision = cluster_multixact_current_decide_operations(members, keys, proofs,
+			nmembers, ctx, owner, challenge, updater, wait_key, trace);
+	if (decision == CMDL_UNKNOWN)
+		goto unknown;
+	for (i = 0; i < nmembers; i++)
+	{
+		bool live = proofs[i].flags == 0
+			|| proofs[i].effect_state == CLUSTER_SAVEPOINT_EFFECT_LIVE;
+
+		if (ISUPDATE_from_mxstatus(members[i].member_status))
+		{
+			updater_ordinal = i;
+			if (live)
+				heap_result->authoritative_updater = members[i].xid;
+		}
+		if (live && proofs[i].base.state == CCM_ACTIVE && capabilities[i] == 0)
+			goto invalid;
+	}
+
+	/* B was independently obtained in this same Snapshot/attempt. Require
+	 * that exact delivered result even when A is discarded, compatible, or
+	 * does not require chain following; do not manufacture B from A/echo.
+	 * The original qualified landing proves its source; this is its final
+	 * binding comparison against the freshly relocked successor challenge. */
+	if (ctx->tuple_shape == CCM_SHAPE_UPDATED && successor == NULL)
+	{
+		if (updater_ordinal < 0 || challenge == NULL || updater == NULL
+			|| successor_tid == NULL || !ItemPointerIsValid(successor_tid)
+			|| !BlockNumberIsValid(ItemPointerGetBlockNumber(successor_tid))
+			|| challenge->reserved16 != 0 || updater->reserved8 != 0
+			|| updater->verdict != CUCP_MATCH
+			|| updater->mxkey.origin_node_id != ctx->mxkey.origin_node_id
+			|| updater->mxkey.multixact_id != ctx->mxkey.multixact_id
+			|| updater->mxkey.cluster_epoch != ctx->mxkey.cluster_epoch
+			|| challenge->member_ordinal != (uint16) updater_ordinal
+			|| updater->member_ordinal != (uint16) updater_ordinal
+			|| challenge->updater_xid != members[updater_ordinal].xid
+			|| updater->updater_xid != members[updater_ordinal].xid
+			|| !cluster_multixact_current_successor_provenance_well_formed(
+				&challenge->candidate_next_xmin_alias,
+				&challenge->candidate_next_xmin_locator,
+				members[updater_ordinal].xid, (uint16)ctx->updater_origin_node_id,
+				ctx->mxkey.cluster_epoch)
+			|| memcmp(&challenge->candidate_next_xmin_alias,
+				&updater->candidate_next_xmin_alias,
+				sizeof(ClusterCurrentMxSuccessorAlias)) != 0
+			|| updater->candidate_next_xmin_locator.tt_wrap > TT_WRAP_MAX
+			|| !cluster_tx_locator_reply_matches(
+				&challenge->candidate_next_xmin_locator,
+				&updater->candidate_next_xmin_locator))
+			goto invalid;
+	}
+	else if (ctx->tuple_shape != CCM_SHAPE_UPDATED && (challenge != NULL || successor != NULL))
+		goto invalid;
+
+	switch (decision)
+	{
+		case CMDL_CONTINUE:
+		case CMDL_FOLLOW_UPDATED:
+			if (!cluster_current_mx_result_retain_operations(heap_result,
+					&ctx->mxkey, members, keys, proofs, capabilities, nmembers,
+					ctx->current_member_xid, ctx->desired_status, operation))
+				goto invalid;
+			heap_result->result = TM_Ok;
+			if (decision == CMDL_FOLLOW_UPDATED)
+				heap_result->follow_updated_chain = true;
+			break;
+		case CMDL_INVISIBLE:
+			heap_result->result = TM_Invisible;
+			break;
+		case CMDL_SELF_MODIFIED:
+			heap_result->result = TM_SelfModified;
+			break;
+		case CMDL_WOULD_BLOCK:
+			heap_result->result = TM_WouldBlock;
+			break;
+		case CMDL_UPDATED:
+			heap_result->result = TM_Updated;
+			break;
+		case CMDL_DELETED:
+			heap_result->result = TM_Deleted;
+			break;
+		case CMDL_BEING_MODIFIED:
+		case CMDL_WAIT_MEMBER:
+		case CMDL_LOCK_NOT_AVAILABLE:
+			/* The original caller performs TX wait or raises the SQL error;
+			 * none of these decisions may carry a mutation receipt. */
+			break;
+		case CMDL_UNKNOWN:
+			goto unknown;
+	}
+	if (successor == NULL && (decision == CMDL_UPDATED || decision == CMDL_FOLLOW_UPDATED
+		|| (decision == CMDL_SELF_MODIFIED && ctx->tuple_shape == CCM_SHAPE_UPDATED)))
+		cluster_current_mx_set_successor_proof(&heap_result->successor_proof,
+			successor_tid, heap_result->authoritative_updater,
+			&challenge->candidate_next_xmin_alias,
+			&updater->candidate_next_xmin_locator);
+	return decision;
+
+invalid:
+	if (trace != NULL)
+	{
+		trace->unknown_reason = CMX_UNKNOWN_PROOF_ENTRY;
+		trace->member_ordinal = -1;
+	}
+unknown:
+	memset(heap_result, 0, sizeof(*heap_result));
+	heap_result->result = TM_BeingModified;
+	memset(wait_key, 0, sizeof(*wait_key));
+	return CMDL_UNKNOWN;
+}
+
+/* Original V1/raw consumer keeps its proof gate and receipt behavior. */
+static ClusterCurrentMxDecision pg_attribute_unused()
+cluster_current_mx_result_consume_operations(
+	ClusterCurrentMxHeapResult *heap_result, const ClusterCurrentMxMemberDesc *members,
+	const ClusterSavepointOperationKey *keys, const ClusterCurrentMemberOperationProof *proofs,
+	const uint32 *capabilities, uint16 nmembers, const ClusterCurrentMxRequestContext *ctx,
+	const ClusterR4CrOwnerChallenge *owner, const ClusterCurrentUpdaterChallenge *challenge,
+	const ClusterCurrentUpdaterProof *updater, const ItemPointerData *successor_tid,
+	const ClusterCurrentMxOperationState *operation, ClusterTTStatusKey *wait_key,
+	ClusterCurrentMxDecisionTrace *trace)
+{
+	return cluster_current_mx_result_consume_operations_mode(heap_result, members, keys, proofs,
+		capabilities, nmembers, ctx, owner, challenge, updater, successor_tid, operation,
+		wait_key, trace, NULL, NULL);
+}
+
 /*
  * Compare an authority-proven successor under a held content lock.  Raw xmin
  * equality is insufficient: the live tuple must still carry the exact
@@ -8469,6 +9266,13 @@ cluster_current_mx_successor_key_matches(
 	ClusterUndoTTSlotRef ref;
 	ClusterTxLocator locator;
 	ClusterTxLocator canonical_locator;
+
+	if (proof != NULL && proof->writer_valid)
+		return false;
+	if (proof != NULL && proof->valid && proof->history_valid)
+		return proof->cluster_epoch == cluster_epoch_get_current()
+			&& cluster_current_mx_history_successor_matches(buffer, tuple, &proof->tid,
+				proof->updater_xid, &proof->history);
 
 	if (proof == NULL || !proof->valid
 		|| ItemPointerGetBlockNumber(&tuple->t_self)
@@ -8498,13 +9302,101 @@ cluster_current_mx_successor_key_matches(
 		&& cluster_tx_locator_reply_matches(&locator, &canonical_locator);
 }
 
+/* Exact writer image, not a read proof promotion. Any intervening page or
+ * root write requalifies the original attempt; never rebase a saved proof. */
+static bool
+cluster_current_mx_writer_successor_matches_image(Buffer buffer, HeapTuple tuple,
+	const ClusterHeapSuccessorProof *proof, ClusterCurrentMxLockScope *scope,
+	const ClusterHeapSuccessorHistory *image)
+{
+	const ClusterHeapSuccessorWriter *w = &proof->writer;
+	const ClusterCurrentMemberProofKey *key = &w->member.base.key;
+	ClusterCurrentMemberOperationProof single = w->member;
+	ClusterCurrentMxHeapFingerprint live;
+	HeapTupleData candidate;
+	ClusterCtrcTxnKeyV1 ctrc;
+	ClusterCtrcParticipantIdentity participant;
+	BufferTag *tag;
+
+	if (!proof->valid || !proof->writer_valid || proof->history_valid || scope == NULL
+		|| buffer <= 0 || buffer > NBuffers || !BufferIsPinnedByMe(buffer)
+		|| !LWLockHeldByMeInMode(BufferDescriptorGetContentLock(GetBufferDescriptor(buffer - 1)),
+			LW_EXCLUSIVE))
+		return false;
+	cluster_current_mx_lock_scope_require(scope);
+	tag = &GetBufferDescriptor(buffer - 1)->tag;
+	single.base.member_ordinal = 0;
+	if (w->scope_generation == 0 || w->scope_generation != scope->binding_id
+		|| w->snapshot_identity != scope->identity || w->read_scn != scope->read_scn
+		|| w->read_epoch != scope->read_epoch
+		|| w->admission_generation != scope->admission.record_generation
+		|| proof->cluster_epoch != cluster_epoch_get_current()
+		|| w->capability_generation == 0 || w->member.flags != CLUSTER_CURRENT_OPERATION_PROOF_EXACT
+		|| w->member.effect_state != CLUSTER_SAVEPOINT_EFFECT_LIVE
+		|| (w->member.base.state != CCM_ACTIVE && w->member.base.state != CCM_COMMITTED)
+		|| cluster_multixact_current_validate_operation_proof_set(&w->mxkey, &w->descriptor,
+			&w->key, &single, 1) != CMX_RESOLVE_OK
+		|| proof->updater_xid != w->descriptor.xid || proof->origin_node_id != key->origin_node_id
+		|| proof->undo_record_segment_id != key->undo_segment_id || proof->tt_slot_id != key->tt_slot_id
+		|| proof->cluster_epoch != key->cluster_epoch
+		|| proof->locator_uba_raw[0] != w->key.locator.uba.raw[0]
+		|| proof->locator_uba_raw[1] != w->key.locator.uba.raw[1]
+		|| proof->locator_tt_wrap != w->key.locator.tt_wrap
+		|| proof->locator_itl_kind != w->key.locator.itl_kind
+		|| proof->locator_itl_slot_index != w->key.locator.itl_slot_index
+		|| proof->history.canonical_generation != key->segment_generation
+		|| !FullTransactionIdEquals(proof->history.top_fxid, w->member.top_fxid)
+		|| !FullTransactionIdEquals(proof->history.operation_fxid, w->member.operation_fxid)
+		|| w->key.target.locator.spcOid != tag->spcOid
+		|| w->key.target.locator.dbOid != tag->dbOid
+		|| w->key.target.locator.relNumber != tag->relNumber || w->key.target.forknum != tag->forkNum
+		|| w->key.target.blockno != tag->blockNum
+		|| w->key.target.blockno != ItemPointerGetBlockNumber(&proof->tid)
+		|| w->key.target.offnum != ItemPointerGetOffsetNumber(&proof->tid)
+		|| tuple == NULL || tuple->t_data == NULL
+		|| !ItemPointerEquals(&tuple->t_self, (ItemPointer)&proof->tid)
+		|| !cluster_current_mx_history_candidate(buffer, &proof->tid, tuple->t_tableOid, &candidate)
+		|| candidate.t_data != tuple->t_data || candidate.t_len != tuple->t_len
+		|| HeapTupleHeaderGetRawXmin(tuple->t_data) != proof->updater_xid
+		|| !cluster_current_mx_capture(buffer, tuple, &live)
+		|| !cluster_pcm_x_activation_fence_open(live.pcm.writer_activation_token,
+			live.pcm.resource_x_activation_generation)
+		|| !cluster_heap_pcm_authority_equal(&proof->history.pcm, &live.pcm)
+		|| image->page_lsn != live.page_lsn || image->tuple_len != live.tuple_len
+		|| memcmp(&image->line_pointer, &live.line_pointer, sizeof(live.line_pointer)) != 0
+		|| memcmp(image->tuple_header, live.tuple_header, sizeof(live.tuple_header)) != 0
+		|| memcmp(image->roots, live.itl_slots, sizeof(live.itl_slots)) != 0)
+		return false;
+	return w->member.base.state != CCM_ACTIVE
+		|| cluster_runtime_visibility_active_proof_ctrc_identity_exact(key,
+			ClusterCurrentMemberProofGetCtrcGrant(&w->member.base), w->capability_generation,
+			&ctrc, &participant);
+}
+
+/* No-transition callers retain the original strict image gate. */
+static bool
+cluster_current_mx_writer_successor_matches(Buffer buffer, HeapTuple tuple,
+	const ClusterHeapSuccessorProof *proof, ClusterCurrentMxLockScope *scope)
+{
+	return cluster_current_mx_writer_successor_matches_image(buffer, tuple,
+		proof, scope, &proof->history);
+}
+
 static bool
 cluster_current_mx_successor_matches(
-	Buffer buffer, HeapTuple tuple, const ClusterHeapSuccessorProof *proof)
+	Buffer buffer, HeapTuple tuple, const ClusterHeapSuccessorProof *proof,
+	ClusterCurrentMxLockScope *scope)
 {
 	ClusterPcmOwnSnapshot pcm;
 
-	return cluster_current_mx_successor_key_matches(buffer, tuple, proof)
+	if (proof != NULL && proof->writer_valid) {
+		int transition = cluster_current_mx_transition_consume(buffer, tuple, proof, scope);
+		if (transition >= 0)
+			return transition != 0;
+		return cluster_current_mx_writer_successor_matches(buffer, tuple, proof, scope);
+	}
+	return proof != NULL && !proof->history_valid
+		&& cluster_current_mx_successor_key_matches(buffer, tuple, proof)
 		&& cluster_bufmgr_pcm_own_snapshot(GetBufferDescriptor(buffer - 1),
 										  &pcm) == CLUSTER_PCM_OWN_OK
 		&& pcm.pcm_state == (uint8) PCM_STATE_X && pcm.flags == 0;
@@ -8637,6 +9529,98 @@ cluster_current_mx_build_hot_challenge(
 }
 
 static bool
+cluster_current_mx_build_history_challenge(Relation relation, Buffer buffer, HeapTuple root,
+	TransactionId updater, uint16 ordinal, ClusterMxHistorySuccessorChallenge *challenge,
+	ClusterCurrentMxHeapFingerprint *capture, bool read_only)
+{
+	HeapTupleData candidate;
+	BufferTag *tag = &GetBufferDescriptor(buffer - 1)->tag;
+	if (ItemPointerEquals(&root->t_self, &root->t_data->t_ctid)
+		|| ItemPointerIndicatesMovedPartitions(&root->t_data->t_ctid)
+		|| !cluster_current_mx_history_candidate(buffer, &root->t_data->t_ctid,
+			RelationGetRelid(relation), &candidate)
+		|| HeapTupleHeaderGetRawXmin(candidate.t_data) != updater
+		|| !cluster_current_mx_capture_mode(buffer, &candidate, capture, read_only))
+		return false;
+	memset(challenge, 0, sizeof(*challenge));
+	challenge->target.locator = BufTagGetRelFileLocator(tag);
+	challenge->target.forknum = tag->forkNum;
+	challenge->target.blockno = ItemPointerGetBlockNumber(&candidate.t_self);
+	challenge->target.offnum = ItemPointerGetOffsetNumber(&candidate.t_self);
+	challenge->xmin = updater;
+	challenge->member_ordinal = ordinal;
+	return true;
+}
+
+static bool
+cluster_current_mx_set_history_successor(ClusterHeapSuccessorProof *out,
+	Buffer buffer, Relation relation, const ItemPointerData *tid, TransactionId updater,
+	const ClusterMxHistorySuccessorProof *b)
+{
+	ClusterCurrentMxHeapFingerprint fresh;
+	HeapTupleData candidate;
+	const ClusterCurrentMemberProofKey *key = &b->member.base.key;
+	if (!cluster_current_mx_history_candidate(buffer, tid, RelationGetRelid(relation), &candidate)
+		|| !cluster_current_mx_read_capture(buffer, &candidate, &fresh))
+		return false;
+	memset(out, 0, sizeof(*out));
+	out->tid = *tid;
+	out->updater_xid = updater;
+	out->origin_node_id = key->origin_node_id;
+	out->undo_record_segment_id = key->undo_segment_id;
+	out->tt_slot_id = key->tt_slot_id;
+	out->cluster_epoch = key->cluster_epoch;
+	out->locator_uba_raw[0] = b->key.locator.uba.raw[0];
+	out->locator_uba_raw[1] = b->key.locator.uba.raw[1];
+	out->locator_tt_wrap = b->key.locator.tt_wrap;
+	out->locator_itl_kind = b->key.locator.itl_kind;
+	out->locator_itl_slot_index = b->key.locator.itl_slot_index;
+	out->history.pcm = fresh.pcm;
+	out->history.page_lsn = fresh.page_lsn;
+	out->history.line_pointer = fresh.line_pointer;
+	out->history.tuple_len = fresh.tuple_len;
+	memcpy(out->history.tuple_header, fresh.tuple_header, sizeof(fresh.tuple_header));
+	memcpy(out->history.roots, fresh.itl_slots, sizeof(fresh.itl_slots));
+	out->history.top_fxid = b->member.top_fxid;
+	out->history.operation_fxid = b->member.operation_fxid;
+	out->history.canonical_generation = key->segment_generation;
+	out->history_valid = out->valid = true;
+	return true;
+}
+
+static bool
+cluster_current_mx_set_writer_successor(ClusterHeapSuccessorProof *out,
+	Buffer buffer, Relation relation, const ItemPointerData *tid, TransactionId updater,
+	const ClusterMxHistoryCapture *capture, const ClusterMxHistorySuccessorProof *b)
+{
+	HeapTupleData candidate;
+	ClusterCurrentMxHeapFingerprint fresh;
+	ClusterHeapSuccessorWriter *w;
+	uint16 ordinal = b->member.base.member_ordinal;
+
+	/* The read builder supplies only bytes here; writer qualification is
+	 * independently required from this exact EXCLUSIVE collector attempt. */
+	if (capture->read_only || ordinal >= capture->nmembers
+		|| !cluster_current_mx_history_candidate(buffer, tid, RelationGetRelid(relation), &candidate)
+		|| !cluster_current_mx_capture(buffer, &candidate, &fresh)
+		|| !cluster_current_mx_set_history_successor(out, buffer, relation, tid, updater, b))
+		return false;
+	out->history_valid = false;
+	w = &out->writer;
+	w->key = b->key;
+	w->member = b->member;
+	w->mxkey = capture->mxkey;
+	w->descriptor = capture->members[ordinal];
+	w->capability_generation = b->requester_capability_generation;
+	w->snapshot_identity = capture->snapshot_identity;
+	w->read_epoch = capture->read_epoch;
+	w->read_scn = capture->read_scn;
+	w->admission_generation = capture->admission.record_generation;
+	out->writer_valid = true;
+	return true;
+}
+
+static bool
 cluster_current_mx_hot_capture_still_exact(
 	Buffer buffer, Relation relation, const ItemPointerData *next_tid,
 	const ClusterCurrentMxHeapFingerprint *expected, bool read_only)
@@ -8664,16 +9648,302 @@ cluster_current_mx_hot_capture_still_exact(
 			: cluster_current_mx_capture_equal(expected, &live));
 }
 
+/* Private staging only; the complete requester family selects this bridge
+ * together. Fixed batch storage is allocated outside critical sections. */
+typedef struct ClusterCurrentMxHistoryBatch
+{
+	ClusterMxHistoryCollector *collector;
+	ClusterMxHistoryCapture capture;
+	ClusterSavepointOperationKey *keys;
+	ClusterCurrentMemberOperationProof *proofs;
+	uint32 *capabilities;
+	ClusterCurrentUpdaterChallenge challenge;
+	ClusterCurrentUpdaterChallenge fresh_challenge;
+	ClusterCurrentUpdaterProof updater;
+	ClusterMxHistorySuccessorChallenge target_challenge, fresh_target;
+	ClusterMxHistorySuccessorProof typed_successor;
+	bool legacy_challenge;
+	ClusterCurrentMxHeapFingerprint candidate;
+	ClusterCurrentMxRequestContext ctx;
+	ItemPointerData successor;
+} ClusterCurrentMxHistoryBatch;
+
+static void
+cluster_current_mx_history_batch_release(ClusterCurrentMxHistoryBatch **batch)
+{
+	if (*batch != NULL) {
+		cluster_mx_history_cancel((*batch)->collector);
+		pfree(*batch);
+		*batch = NULL;
+	}
+}
+
+/* Complete capture -> unlock -> wait -> relock -> typed consume bracket.
+ * Caller passes its actual live Snapshot, immutable descriptor and native
+ * request options. Its input top/CID/shape values supply no authority. Normal
+ * returns preserve the original content lock; ERROR uses native cleanup.
+ * Deployed callers remain unchanged until whole-family activation. */
+static bool cluster_current_mx_relock_with_vm(Relation relation, Buffer buffer,
+	Buffer *vmbuffer, Buffer recent_vm);
+
+static ClusterMxHistoryStep pg_attribute_unused()
+cluster_current_mx_history_collect_mode(Relation relation, Buffer buffer, HeapTuple tuple,
+	bool read_only,
+	Snapshot actual, const ClusterSemanticAdmissionToken *admission,
+	const ClusterCurrentMxKey *key, const ClusterCurrentMxMemberDesc *members, uint16 nmembers,
+	const ClusterCurrentMxRequestContext *requested, const ClusterCurrentMxOperationState *operation,
+	ClusterCurrentMxHeapResult *heap_result, ClusterCurrentMxDecision *decision,
+	ClusterTTStatusKey *wait_key, ClusterCurrentMxDecisionTrace *trace,
+	ClusterCurrentMxHistoryBatch **retained, Buffer *vmbuffer)
+{
+	ClusterCurrentMxHistoryBatch *batch;
+	volatile ClusterMxHistoryStep step = CMXH_UNKNOWN;
+	Size batch_bytes, key_bytes, proof_bytes;
+	int updater = -1;
+	bool have_challenge;
+	Buffer recent_vm = vmbuffer != NULL ? *vmbuffer : InvalidBuffer;
+
+	if (retained != NULL)
+		*retained = NULL;
+	if (decision != NULL)
+		*decision = CMDL_UNKNOWN;
+	if (wait_key != NULL)
+		memset(wait_key, 0, sizeof(*wait_key));
+	if (trace != NULL) {
+		trace->unknown_reason = CMX_UNKNOWN_PROOF_ENTRY;
+		trace->member_ordinal = -1;
+	}
+	if (heap_result == NULL)
+		return CMXH_UNKNOWN;
+	memset(heap_result, 0, sizeof(*heap_result));
+	heap_result->result = TM_BeingModified;
+	if (CritSectionCount != 0 || relation == NULL || tuple == NULL || tuple->t_data == NULL
+		|| actual == NULL || key == NULL || members == NULL || nmembers == 0
+		|| nmembers > CLUSTER_CURRENT_MX_MAX_MEMBERS || (!read_only && requested == NULL)
+		|| operation == NULL || operation->operation_id == 0 || operation->restarts == UINT32_MAX
+		|| decision == NULL || wait_key == NULL || buffer <= 0 || buffer > NBuffers
+		|| !BufferIsPinnedByMe(buffer) || TopTransactionContext == NULL
+		|| !LWLockHeldByMeInMode(BufferDescriptorGetContentLock(GetBufferDescriptor(buffer - 1)),
+			read_only ? LW_SHARED : LW_EXCLUSIVE))
+		return CMXH_UNKNOWN;
+	for (uint16 i = 0; i < nmembers; i++) {
+		if (ISUPDATE_from_mxstatus(members[i].member_status)) {
+			if (updater >= 0)
+				return CMXH_UNKNOWN;
+			updater = i;
+		}
+	}
+	key_bytes = MAXALIGN(nmembers * sizeof(*batch->keys));
+	proof_bytes = MAXALIGN(nmembers * sizeof(*batch->proofs));
+	batch_bytes = MAXALIGN(sizeof(*batch)) + key_bytes + proof_bytes
+		+ nmembers * sizeof(*batch->capabilities);
+	batch = MemoryContextAllocExtended(TopTransactionContext, batch_bytes, MCXT_ALLOC_NO_OOM);
+	if (batch == NULL)
+		return CMXH_UNKNOWN;
+	memset(batch, 0, batch_bytes);
+	batch->keys = (ClusterSavepointOperationKey *)((char *)batch + MAXALIGN(sizeof(*batch)));
+	batch->proofs = (ClusterCurrentMemberOperationProof *)((char *)batch->keys + key_bytes);
+	batch->capabilities = (uint32 *)((char *)batch->proofs + proof_bytes);
+	PG_TRY();
+	{
+		do {
+			ClusterMxHistoryStep collected;
+			ClusterCurrentMxDecision probe;
+			ClusterTTStatusKey probe_wait;
+
+			have_challenge = updater >= 0
+				&& !HEAP_XMAX_IS_LOCKED_ONLY(tuple->t_data->t_infomask)
+				&& !ItemPointerEquals(&tuple->t_self, &tuple->t_data->t_ctid);
+			if (read_only && !have_challenge)
+				break;
+			batch->successor = tuple->t_data->t_ctid;
+			if (have_challenge) {
+				ClusterCurrentMxHeapFingerprint legacy_capture;
+				if (!cluster_current_mx_build_history_challenge(relation, buffer, tuple,
+					members[updater].xid, (uint16)updater, &batch->target_challenge,
+					&batch->candidate, read_only))
+					break;
+				/* Only V1 may consume this optional original raw challenge. */
+				batch->legacy_challenge = cluster_current_mx_build_hot_challenge(relation,
+					buffer, tuple, members[updater].xid, (uint16)updater, &batch->challenge,
+					&legacy_capture, read_only);
+				if (!cluster_mx_history_capture_begin_with_successor(relation, buffer, tuple,
+					actual, key, members, nmembers, admission, &batch->target_challenge,
+					batch->legacy_challenge ? &batch->challenge : NULL, &batch->collector))
+					break;
+			} else if (!cluster_mx_history_capture_begin(relation, buffer, tuple, actual,
+				key, members, nmembers, admission, &batch->collector))
+				break;
+			if (!cluster_mx_history_capture_read(batch->collector, &batch->capture))
+				break;
+			if (!read_only)
+				cluster_heap_release_vm_pins_for_wait(relation, vmbuffer, NULL);
+			LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
+			collected = cluster_mx_history_wait(batch->collector);
+			if (read_only)
+				LockBuffer(buffer, BUFFER_LOCK_SHARE);
+			else if (!cluster_current_mx_relock_with_vm(relation, buffer, vmbuffer, recent_vm)) {
+				step = CMXH_REQUALIFY;
+				break;
+			}
+			if (collected != CMXH_COMPLETE) {
+				step = collected == CMXH_REQUALIFY ? CMXH_REQUALIFY : CMXH_UNKNOWN;
+				break;
+			}
+			if (have_challenge) {
+				ClusterCurrentMxHeapFingerprint fresh;
+				bool exact = cluster_current_mx_hot_capture_still_exact(buffer, relation,
+					&batch->successor, &batch->candidate, read_only);
+				if (exact)
+					exact = cluster_current_mx_build_history_challenge(relation, buffer, tuple,
+						members[updater].xid, (uint16)updater, &batch->fresh_target, &fresh, read_only);
+				if (exact && batch->legacy_challenge)
+					exact = cluster_current_mx_build_hot_challenge(relation, buffer, tuple,
+						members[updater].xid, (uint16)updater, &batch->fresh_challenge, &fresh, read_only);
+				if (!exact) {
+					step = CMXH_REQUALIFY;
+					break;
+				}
+			}
+			if (have_challenge)
+				collected = cluster_mx_history_recheck_and_finish_with_successor(batch->collector,
+					relation, buffer, tuple, key, members, nmembers, batch->keys, batch->proofs,
+					batch->capabilities, nmembers, &batch->fresh_target,
+					batch->legacy_challenge ? &batch->fresh_challenge : NULL, &batch->updater,
+					&batch->typed_successor);
+			else
+				collected = cluster_mx_history_recheck_and_finish_for_receipts(batch->collector,
+					relation, buffer, tuple, key, members, nmembers, batch->keys, batch->proofs,
+					batch->capabilities, nmembers, have_challenge ? &batch->fresh_challenge : NULL,
+					&batch->updater);
+			if (collected != CMXH_COMPLETE) {
+				step = collected == CMXH_REQUALIFY ? CMXH_REQUALIFY : CMXH_UNKNOWN;
+				break;
+			}
+			if (read_only) {
+				if (batch->typed_successor.member.flags == CLUSTER_CURRENT_OPERATION_PROOF_EXACT) {
+					if (!cluster_mx_history_validate_successor(&batch->capture, batch->keys,
+						batch->proofs, &batch->fresh_target, &batch->typed_successor)
+						|| batch->typed_successor.member.base.state != CCM_COMMITTED
+						|| !cluster_current_mx_set_history_successor(&heap_result->successor_proof,
+							buffer, relation, &batch->successor, members[updater].xid, &batch->typed_successor))
+						break;
+				} else {
+					int origin = cluster_xid_origin_slot(members[updater].xid);
+					if (!batch->legacy_challenge || origin < 0 || origin >= CLUSTER_MAX_NODES
+						|| batch->proofs[updater].flags != 0
+						|| !cluster_multixact_current_validate_operation_updater(key, members,
+							batch->keys, batch->proofs, nmembers, &batch->fresh_challenge,
+							&batch->updater, (uint16)origin))
+						break;
+					cluster_current_mx_set_successor_proof(&heap_result->successor_proof,
+						&batch->successor, members[updater].xid,
+						&batch->fresh_challenge.candidate_next_xmin_alias,
+						&batch->updater.candidate_next_xmin_locator);
+				}
+				/* Read continuation only: no SELF/CID, wait, receipt or X grant. */
+				heap_result->authoritative_updater = members[updater].xid;
+				heap_result->result = TM_Updated;
+				*decision = CMDL_UPDATED;
+				step = CMXH_COMPLETE;
+				break;
+			}
+			batch->ctx = *requested;
+			batch->ctx.mxkey = *key;
+			batch->ctx.top_xid = XidFromFullTransactionId(GetTopFullTransactionIdIfAny());
+			batch->ctx.curcid = GetCurrentCommandId(false);
+			batch->ctx.tuple_cmax = InvalidCommandId;
+			batch->ctx.precheck_result = TM_BeingModified;
+			batch->ctx.tuple_shape = HEAP_XMAX_IS_LOCKED_ONLY(tuple->t_data->t_infomask)
+				? CCM_SHAPE_LOCK_ONLY : have_challenge ? CCM_SHAPE_UPDATED : CCM_SHAPE_DELETED;
+			batch->ctx.updater_origin_node_id = updater < 0 ? -1
+				: cluster_xid_origin_slot(members[updater].xid);
+			/* A complete typed probe with neutral precheck can report SELF_MODIFIED
+			 * only for an exact owned live updater. Do not decode any raw/foreign
+			 * combo ID, or use native GetCmax's raw MultiXact assertion lookup. */
+			if (batch->typed_successor.member.flags == CLUSTER_CURRENT_OPERATION_PROOF_EXACT) {
+				if (!cluster_mx_history_validate_successor(&batch->capture, batch->keys,
+					batch->proofs, &batch->fresh_target, &batch->typed_successor))
+					break;
+				probe = cluster_multixact_current_decide_operations_with_successor(members,
+					batch->keys, batch->proofs, nmembers, &batch->ctx, &batch->capture.requester_owner,
+					&batch->fresh_target.target, &batch->typed_successor.key,
+					&batch->typed_successor.member, &probe_wait, trace);
+			} else
+			probe = cluster_multixact_current_decide_operations(members, batch->keys, batch->proofs,
+				nmembers, &batch->ctx, &batch->capture.requester_owner,
+				have_challenge ? &batch->fresh_challenge : NULL, &batch->updater, &probe_wait, trace);
+			if (probe == CMDL_UNKNOWN)
+				break;
+			if (probe == CMDL_SELF_MODIFIED
+				&& !cluster_combo_cmax_local(tuple->t_data, &batch->ctx.tuple_cmax)) {
+				if (trace != NULL) {
+					trace->unknown_reason = CMX_UNKNOWN_REQUEST_CONTEXT;
+					trace->member_ordinal = updater;
+				}
+				break;
+			}
+			*decision = cluster_current_mx_result_consume_operations_mode(heap_result, members,
+				batch->keys, batch->proofs, batch->capabilities, nmembers, &batch->ctx,
+				&batch->capture.requester_owner, have_challenge ? &batch->fresh_challenge : NULL,
+				&batch->updater, have_challenge ? &batch->successor : NULL, operation, wait_key, trace,
+				&batch->fresh_target.target,
+				batch->typed_successor.member.flags == CLUSTER_CURRENT_OPERATION_PROOF_EXACT
+					? &batch->typed_successor : NULL);
+			if (*decision == CMDL_UNKNOWN)
+				break;
+			if (batch->typed_successor.member.flags == CLUSTER_CURRENT_OPERATION_PROOF_EXACT
+				&& (*decision == CMDL_UPDATED || *decision == CMDL_FOLLOW_UPDATED
+					|| *decision == CMDL_SELF_MODIFIED)
+				&& !cluster_current_mx_set_writer_successor(&heap_result->successor_proof,
+					buffer, relation, &batch->successor, members[updater].xid,
+					&batch->capture, &batch->typed_successor))
+				break;
+			step = CMXH_COMPLETE;
+		} while (false);
+	}
+	PG_FINALLY();
+	{
+		/* The last typed/receipt consumer runs while the native lease is held. */
+		if (step == CMXH_COMPLETE && retained != NULL
+			&& heap_result->result == TM_Ok && heap_result->successor_proof.writer_valid)
+			*retained = batch; /* Original capture/registration and complete A+B. */
+		else
+			cluster_current_mx_history_batch_release(&batch);
+		if (step != CMXH_COMPLETE) {
+			memset(heap_result, 0, sizeof(*heap_result));
+			heap_result->result = TM_BeingModified;
+			*decision = CMDL_UNKNOWN;
+			memset(wait_key, 0, sizeof(*wait_key));
+		}
+	}
+	PG_END_TRY();
+	return step;
+}
+
+/* Writer entry keeps its original EXCLUSIVE/typed-DML contract. */
+static ClusterMxHistoryStep pg_attribute_unused()
+cluster_current_mx_history_decide(Relation relation, Buffer buffer, HeapTuple tuple,
+	Snapshot actual, const ClusterSemanticAdmissionToken *admission,
+	const ClusterCurrentMxKey *key, const ClusterCurrentMxMemberDesc *members, uint16 nmembers,
+	const ClusterCurrentMxRequestContext *requested, const ClusterCurrentMxOperationState *operation,
+	ClusterCurrentMxHeapResult *heap_result, ClusterCurrentMxDecision *decision,
+	ClusterTTStatusKey *wait_key, ClusterCurrentMxDecisionTrace *trace)
+{
+	return cluster_current_mx_history_collect_mode(relation, buffer, tuple, false, actual,
+		admission, key, members, nmembers, requested, operation, heap_result, decision, wait_key, trace, NULL, NULL);
+}
+
 /*
  * Resolve the updater needed by heap_get_latest_tid without touching local
- * pg_multixact storage for a foreign current MultiXact.  The caller holds the
- * buffer EXCLUSIVE with PCM-X.  Each RPC drops that content lock and this
- * helper returns with it EXCLUSIVE again; a changed tuple/page/ITL fingerprint
- * asks the caller to restart from the current TID.
+ * pg_multixact storage for a foreign current MultiXact. The caller holds
+ * content SHARE with current read authority. Each RPC returns under SHARE;
+ * a changed tuple/page/ITL fingerprint asks the caller to restart the TID.
  */
 static bool
-cluster_current_mx_hot_updater_for_chain(
+cluster_current_mx_hot_updater_for_chain_scoped(
 	Relation relation, Buffer buffer, HeapTuple tuple,
+	bool history, Snapshot actual, const ClusterSemanticAdmissionToken *admission,
 	TransactionId *updater_xid, bool *restart,
 	ClusterHeapSuccessorProof *successor_proof,
 	ClusterCurrentMxOperationState *operation)
@@ -8815,6 +10085,31 @@ cluster_current_mx_hot_updater_for_chain(
 			CCMH_FAIL_HOT_PROOF,
 			"the HOT chain updater origin is not derivable");
 
+	if (history) {
+		ClusterCurrentMxHeapResult result;
+		ClusterCurrentMxDecision decision;
+		ClusterTTStatusKey wait_key;
+		ClusterMxHistoryStep step;
+
+		step = cluster_current_mx_history_collect_mode(relation, buffer, tuple, true, actual,
+			admission, &key, members, nmembers, NULL, operation, &result, &decision, &wait_key, NULL, NULL, NULL);
+		if (step == CMXH_REQUALIFY) {
+			cluster_multixact_current_stats_bump(CMX_STAT_ABA_RESTART);
+			cluster_current_mx_operation_restart(operation);
+			*restart = true;
+			return false;
+		}
+		if (step != CMXH_COMPLETE || decision != CMDL_UPDATED)
+			cluster_current_mx_failclosed(operation, CCMH_FAIL_HOT_PROOF,
+				"the scoped HOT history proof set was denied or incomplete");
+		*updater_xid = result.authoritative_updater;
+		if (successor_proof != NULL)
+			*successor_proof = result.successor_proof;
+		cluster_multixact_current_stats_bump(CMX_STAT_HOT_PROOF_HIT);
+		cluster_current_mx_operation_finish(operation);
+		return true;
+	}
+
 	memset(&challenge, 0, sizeof(challenge));
 	memset(&candidate_before, 0, sizeof(candidate_before));
 	candidate_tid = tuple->t_data->t_ctid;
@@ -8900,6 +10195,96 @@ cluster_current_mx_relock_with_vm(Relation relation, Buffer buffer, Buffer *vmbu
 	LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
 	cluster_heap_lock_with_vm_repin(relation, BufferGetBlockNumber(buffer), buffer, vmbuffer);
 	return false;
+}
+
+/* Existing native callers retain the legacy family until atomic activation. */
+static bool
+cluster_current_mx_hot_updater_for_chain(Relation relation, Buffer buffer, HeapTuple tuple,
+	TransactionId *updater_xid, bool *restart, ClusterHeapSuccessorProof *successor_proof,
+	ClusterCurrentMxOperationState *operation)
+{
+	return cluster_current_mx_hot_updater_for_chain_scoped(relation, buffer, tuple, false, NULL,
+		NULL, updater_xid, restart, successor_proof, operation);
+}
+
+/* Dormant complete-family read entry; no legacy fallback on missing scope. */
+static bool pg_attribute_unused()
+cluster_current_mx_history_hot_updater_for_chain(Relation relation, Buffer buffer,
+	HeapTuple tuple, Snapshot actual, const ClusterSemanticAdmissionToken *admission,
+	TransactionId *updater_xid, bool *restart, ClusterHeapSuccessorProof *successor,
+	ClusterCurrentMxOperationState *operation)
+{
+	volatile bool result = false;
+
+	*updater_xid = InvalidTransactionId;
+	*restart = false;
+	if (successor != NULL)
+		memset(successor, 0, sizeof(*successor));
+	/* Refuse invalid caller brackets before descriptor RPC/allocation. */
+	if (CritSectionCount != 0 || buffer <= 0 || buffer > NBuffers
+		|| !BufferIsPinnedByMe(buffer)
+		|| !LWLockHeldByMeInMode(BufferDescriptorGetContentLock(GetBufferDescriptor(buffer - 1)),
+			LW_SHARED))
+		cluster_current_mx_failclosed(operation, CCMH_FAIL_HOT_PROOF,
+			"the HOT history reader requires its original noncritical SHARE bracket");
+	PG_TRY();
+	{
+		result = cluster_current_mx_hot_updater_for_chain_scoped(relation, buffer, tuple, true,
+			actual, admission, updater_xid, restart, successor, operation);
+	}
+	PG_CATCH();
+	{
+		cluster_current_mx_operation_finish(operation);
+		*updater_xid = InvalidTransactionId;
+		*restart = false;
+		if (successor != NULL)
+			memset(successor, 0, sizeof(*successor));
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	return result;
+}
+
+/* Project an already verified successor without another history request. */
+static void
+cluster_current_mx_hot_successor_project(const ClusterHeapSuccessorProof *proof,
+	HeapHotCurrentMxSuccessorProof *successor)
+{
+	successor->tid = proof->tid;
+	successor->updater_xid = proof->updater_xid;
+	successor->alias.origin_node_id = proof->origin_node_id;
+	successor->alias.undo_record_segment_id = proof->undo_record_segment_id;
+	successor->alias.tt_slot_id = proof->tt_slot_id;
+	successor->alias.cluster_epoch = proof->cluster_epoch;
+	successor->alias.local_xid = proof->history_valid
+		? XidFromFullTransactionId(proof->history.top_fxid) : proof->updater_xid;
+	successor->locator.uba.raw[0] = proof->locator_uba_raw[0];
+	successor->locator.uba.raw[1] = proof->locator_uba_raw[1];
+	successor->locator.xid = successor->alias.local_xid;
+	successor->locator.tt_wrap = proof->locator_tt_wrap;
+	successor->locator.itl_kind = proof->locator_itl_kind;
+	successor->locator.itl_slot_index = proof->locator_itl_slot_index;
+	successor->history = proof->history;
+	successor->history_valid = proof->history_valid;
+	successor->valid = true;
+}
+
+/* The existing FULL HOT evaluator uses a separate native proof shape.
+ * Translate only the already verified successor; do not rerun history. */
+static bool pg_attribute_unused()
+heap_hot_current_mx_history_resolve_updater(Relation relation, Buffer buffer,
+	HeapTuple tuple, Snapshot actual, const ClusterSemanticAdmissionToken *admission,
+	TransactionId *updater_xid, bool *restart, HeapHotCurrentMxSuccessorProof *successor,
+	ClusterCurrentMxOperationState *operation)
+{
+	ClusterHeapSuccessorProof proof;
+
+	memset(successor, 0, sizeof(*successor));
+	if (!cluster_current_mx_history_hot_updater_for_chain(relation, buffer, tuple, actual,
+			admission, updater_xid, restart, &proof, operation))
+		return false;
+	cluster_current_mx_hot_successor_project(&proof, successor);
+	return true;
 }
 
 /*
@@ -9095,15 +10480,81 @@ cluster_current_mx_compose_remote_single(
 	return CCMH_DECIDED;
 }
 
+/* Shared native TX wait: no history proof survives the mandatory restart. */
 static ClusterCurrentMxHeapDisposition
-cluster_current_mx_authorize(Relation relation, Buffer buffer, HeapTuple tuple,
+cluster_current_mx_wait(Relation relation, Buffer buffer, const ClusterTTStatusKey *wait_key,
+	ClusterCurrentMxOperationState *operation, Buffer *vmbuffer)
+{
+	ClusterTxwResult txw;
+	Buffer recent_vm = vmbuffer != NULL ? *vmbuffer : InvalidBuffer;
+
+	cluster_multixact_current_stats_bump(CMX_STAT_WAIT);
+	cluster_heap_release_vm_pins_for_wait(relation, vmbuffer, NULL);
+	LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
+	PG_TRY();
+	{
+		txw = cluster_tx_enqueue_wait_current_mx(
+			wait_key, cluster_ges_request_timeout_ms,
+			&operation->wait_deadline_mono_us);
+	}
+	PG_CATCH();
+	{
+		cluster_multixact_current_stats_bump(
+			CMX_STAT_WAIT_INTERRUPTED);
+		cluster_current_mx_operation_finish(operation);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	switch (txw)
+	{
+		case CLUSTER_TXW_RESOLVED:
+			cluster_multixact_current_stats_bump(CMX_STAT_WAIT_RESOLVED);
+			break;
+		case CLUSTER_TXW_DEAD_HOLDER:
+			cluster_multixact_current_stats_bump(CMX_STAT_WAIT_DEAD_HOLDER);
+			break;
+		case CLUSTER_TXW_RETRY:
+			cluster_multixact_current_stats_bump(CMX_STAT_WAIT_RETRY);
+			break;
+		case CLUSTER_TXW_TIMEOUT:
+			cluster_multixact_current_stats_bump(CMX_STAT_WAIT_TIMEOUT);
+			cluster_current_mx_operation_finish(operation);
+			ereport(ERROR,
+					(errcode(ERRCODE_CLUSTER_GES_TIMEOUT),
+					 errmsg("timed out waiting for a current MultiXact member")));
+			break;
+		case CLUSTER_TXW_UNPROVABLE:
+			cluster_multixact_current_stats_bump(CMX_STAT_WAIT_INTERRUPTED);
+			cluster_current_mx_failclosed(
+				operation, CCMH_FAIL_WAIT,
+				"the exact current MultiXact TX wait could not be admitted");
+			break;
+		case CLUSTER_TXW_DEADLOCK:
+			cluster_multixact_current_stats_bump(CMX_STAT_DEADLOCK_VICTIM);
+			cluster_current_mx_operation_finish(operation);
+			ereport(ERROR,
+					(errcode(ERRCODE_T_R_DEADLOCK_DETECTED),
+					 errmsg("deadlock detected"),
+					 errdetail("The current MultiXact TX wait was selected as the victim.")));
+			break;
+	}
+	(void)cluster_current_mx_relock_with_vm(relation, buffer, vmbuffer, recent_vm);
+	cluster_current_mx_operation_restart(operation);
+	return CCMH_RESTART;
+}
+
+static ClusterCurrentMxHeapDisposition
+cluster_current_mx_authorize_scoped(Relation relation, Buffer buffer, HeapTuple tuple,
+							 bool history, Snapshot actual,
+							 const ClusterSemanticAdmissionToken *admission,
 							 TransactionId requester_xid,
 							 ClusterCurrentTupleAction action,
 							 LockTupleMode lock_mode, bool is_update,
 							 LockWaitPolicy wait_policy, bool wait_for_conflict,
 							 bool follow_updates,
 							 ClusterCurrentMxHeapResult *heap_result,
-							 ClusterCurrentMxOperationState *operation, Buffer *vmbuffer)
+							 ClusterCurrentMxOperationState *operation,
+							 ClusterCurrentMxHistoryBatch **retained, Buffer *vmbuffer)
 {
 	Buffer recent_vm = vmbuffer != NULL ? *vmbuffer : InvalidBuffer;
 	ClusterCurrentMxHeapFingerprint before;
@@ -9223,6 +10674,62 @@ cluster_current_mx_authorize(Relation relation, Buffer buffer, HeapTuple tuple,
 			operation,
 			CCMH_FAIL_DESCRIBE,
 			"the immutable MultiXact descriptor could not be memoized");
+
+	if (history) {
+		ClusterMxHistoryStep step;
+
+		/* Only request options are caller claims. The bracket captures the
+		 * actual Snapshot, owner, command ID and post-relock tuple shape. */
+		memset(&ctx, 0, sizeof(ctx));
+		ctx.current_member_xid = requester_xid;
+		ctx.desired_status = get_mxact_status_for_lock(lock_mode, is_update);
+		ctx.lock_mode = lock_mode;
+		ctx.wait_policy = wait_policy;
+		ctx.action = (uint8)action;
+		ctx.follow_updates = follow_updates;
+		ctx.wait_for_conflict = wait_for_conflict;
+		step = cluster_current_mx_history_collect_mode(relation, buffer, tuple, false,
+			actual, admission, &key, members, nmembers, &ctx, operation,
+			heap_result, &decision, &wait_key, &decision_trace, retained, vmbuffer);
+		if (step == CMXH_REQUALIFY) {
+			memset(heap_result, 0, sizeof(*heap_result));
+			heap_result->result = TM_BeingModified;
+			cluster_multixact_current_stats_bump(CMX_STAT_ABA_RESTART);
+			cluster_current_mx_operation_restart(operation);
+			return CCMH_RESTART;
+		}
+		if (step != CMXH_COMPLETE || decision == CMDL_UNKNOWN)
+			cluster_current_mx_failclosed(operation, CCMH_FAIL_MEMBER_PROOF,
+				"the scoped history proof set was denied or incomplete");
+		switch (decision) {
+		case CMDL_CONTINUE:
+		case CMDL_INVISIBLE:
+		case CMDL_SELF_MODIFIED:
+		case CMDL_BEING_MODIFIED:
+		case CMDL_WOULD_BLOCK:
+		case CMDL_UPDATED:
+		case CMDL_DELETED:
+			cluster_current_mx_operation_finish(operation);
+			return CCMH_DECIDED;
+		case CMDL_FOLLOW_UPDATED:
+			/* The existing native follow caller owns final operation finish. */
+			return CCMH_DECIDED;
+		case CMDL_LOCK_NOT_AVAILABLE:
+			cluster_current_mx_operation_finish(operation);
+			ereport(ERROR,
+				(errcode(ERRCODE_LOCK_NOT_AVAILABLE),
+				 errmsg("could not obtain lock on row in relation \"%s\"",
+					RelationGetRelationName(relation))));
+			break;
+		case CMDL_WAIT_MEMBER:
+			memset(heap_result, 0, sizeof(*heap_result));
+			heap_result->result = TM_BeingModified;
+			return cluster_current_mx_wait(relation, buffer, &wait_key, operation, vmbuffer);
+		case CMDL_UNKNOWN:
+			pg_unreachable();
+		}
+		pg_unreachable();
+	}
 
 	for (i = 0; i < nmembers; i++)
 		if (ISUPDATE_from_mxstatus(members[i].member_status)) {
@@ -9428,63 +10935,7 @@ cluster_current_mx_authorize(Relation relation, Buffer buffer, HeapTuple tuple,
 			heap_result->result = TM_Ok;
 			return CCMH_DECIDED;
 		case CMDL_WAIT_MEMBER:
-		{
-			ClusterTxwResult txw;
-
-			cluster_multixact_current_stats_bump(CMX_STAT_WAIT);
-			cluster_heap_release_vm_pins_for_wait(relation, vmbuffer, NULL);
-			LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
-			PG_TRY();
-			{
-				txw = cluster_tx_enqueue_wait_current_mx(
-					&wait_key, cluster_ges_request_timeout_ms,
-					&operation->wait_deadline_mono_us);
-			}
-			PG_CATCH();
-			{
-				cluster_multixact_current_stats_bump(
-					CMX_STAT_WAIT_INTERRUPTED);
-				cluster_current_mx_operation_finish(operation);
-				PG_RE_THROW();
-			}
-			PG_END_TRY();
-			switch (txw)
-			{
-				case CLUSTER_TXW_RESOLVED:
-					cluster_multixact_current_stats_bump(CMX_STAT_WAIT_RESOLVED);
-					break;
-				case CLUSTER_TXW_DEAD_HOLDER:
-					cluster_multixact_current_stats_bump(CMX_STAT_WAIT_DEAD_HOLDER);
-					break;
-				case CLUSTER_TXW_RETRY:
-					cluster_multixact_current_stats_bump(CMX_STAT_WAIT_RETRY);
-					break;
-				case CLUSTER_TXW_TIMEOUT:
-					cluster_multixact_current_stats_bump(CMX_STAT_WAIT_TIMEOUT);
-					cluster_current_mx_operation_finish(operation);
-					ereport(ERROR,
-							(errcode(ERRCODE_CLUSTER_GES_TIMEOUT),
-							 errmsg("timed out waiting for a current MultiXact member")));
-					break;
-				case CLUSTER_TXW_UNPROVABLE:
-					cluster_multixact_current_stats_bump(CMX_STAT_WAIT_INTERRUPTED);
-					cluster_current_mx_failclosed(
-						operation, CCMH_FAIL_WAIT,
-						"the exact current MultiXact TX wait could not be admitted");
-					break;
-				case CLUSTER_TXW_DEADLOCK:
-					cluster_multixact_current_stats_bump(CMX_STAT_DEADLOCK_VICTIM);
-					cluster_current_mx_operation_finish(operation);
-					ereport(ERROR,
-							(errcode(ERRCODE_T_R_DEADLOCK_DETECTED),
-							 errmsg("deadlock detected"),
-							 errdetail("The current MultiXact TX wait was selected as the victim.")));
-					break;
-			}
-			(void)cluster_current_mx_relock_with_vm(relation, buffer, vmbuffer, recent_vm);
-			cluster_current_mx_operation_restart(operation);
-			return CCMH_RESTART;
-		}
+			return cluster_current_mx_wait(relation, buffer, &wait_key, operation, vmbuffer);
 		case CMDL_UNKNOWN:
 			ereport(LOG,
 					(errmsg_internal(
@@ -9526,6 +10977,325 @@ cluster_current_mx_authorize(Relation relation, Buffer buffer, HeapTuple tuple,
 	}
 
 	pg_unreachable();
+}
+
+static ClusterCurrentMxHeapDisposition
+cluster_current_mx_authorize(Relation relation, Buffer buffer, HeapTuple tuple,
+	TransactionId requester_xid, ClusterCurrentTupleAction action,
+	LockTupleMode lock_mode, bool is_update, LockWaitPolicy wait_policy,
+	bool wait_for_conflict, bool follow_updates, ClusterCurrentMxHeapResult *heap_result,
+	ClusterCurrentMxOperationState *operation, Buffer *vmbuffer)
+{
+	return cluster_current_mx_authorize_scoped(relation, buffer, tuple, false, NULL, NULL,
+		requester_xid, action, lock_mode, is_update, wait_policy, wait_for_conflict,
+		follow_updates, heap_result, operation, NULL, vmbuffer);
+}
+
+/* Selected only together with the complete operation-aware wire family.
+ * Keep an explicit mode: a missing Snapshot/token must never select legacy. */
+static ClusterCurrentMxHeapDisposition pg_attribute_unused()
+cluster_current_mx_history_authorize_retained(Relation relation, Buffer buffer, HeapTuple tuple,
+	Snapshot actual, const ClusterSemanticAdmissionToken *admission, TransactionId requester_xid,
+	ClusterCurrentTupleAction action, LockTupleMode lock_mode, bool is_update,
+	LockWaitPolicy wait_policy, bool wait_for_conflict, bool follow_updates,
+	ClusterCurrentMxHeapResult *heap_result, ClusterCurrentMxOperationState *operation,
+	ClusterCurrentMxHistoryBatch **retained, Buffer *vmbuffer)
+{
+	volatile ClusterCurrentMxHeapDisposition result = CCMH_NOT_APPLICABLE;
+
+	PG_TRY();
+	{
+		result = cluster_current_mx_authorize_scoped(relation, buffer, tuple, true, actual,
+			admission, requester_xid, action, lock_mode, is_update, wait_policy,
+			wait_for_conflict, follow_updates, heap_result, operation, retained, vmbuffer);
+	}
+	PG_CATCH();
+	{
+		/* The original native ERROR cleanup owns any dropped content lock. */
+		cluster_current_mx_operation_finish(operation);
+		memset(heap_result, 0, sizeof(*heap_result));
+		heap_result->result = TM_BeingModified;
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	return result;
+}
+
+static ClusterCurrentMxHeapDisposition
+cluster_current_mx_history_authorize(Relation relation, Buffer buffer, HeapTuple tuple,
+	Snapshot actual, const ClusterSemanticAdmissionToken *admission, TransactionId requester_xid,
+	ClusterCurrentTupleAction action, LockTupleMode lock_mode, bool is_update,
+	LockWaitPolicy wait_policy, bool wait_for_conflict, bool follow_updates,
+	ClusterCurrentMxHeapResult *heap_result, ClusterCurrentMxOperationState *operation, Buffer *vmbuffer)
+{
+	return cluster_current_mx_history_authorize_retained(relation, buffer, tuple, actual,
+		admission, requester_xid, action, lock_mode, is_update, wait_policy,
+		wait_for_conflict, follow_updates, heap_result, operation, NULL, vmbuffer);
+}
+
+/* Container membership and original retention evidence precede descriptor
+ * dispatch. This evaluation scope does not manufacture a native reference. */
+static bool
+cluster_current_mx_caller_snapshot(Snapshot actual, uint64 *identity)
+{
+	ClusterSnapshotReadScopeV1 scope;
+	volatile bool valid = false;
+
+	cluster_snapshot_read_enter_v1(&scope, actual);
+	PG_TRY();
+	{
+		valid = cluster_snapshot_cr_identity_v1(actual, identity);
+	}
+	PG_FINALLY();
+	{
+		cluster_snapshot_read_exit_v1(&scope);
+	}
+	PG_END_TRY();
+	return valid;
+}
+
+static void
+cluster_current_mx_lock_scope_begin(ClusterCurrentMxLockScope *scope, Snapshot actual)
+{
+	scope->transition = NULL;
+	if (actual == NULL && ActiveSnapshotSet())
+		actual = GetActiveSnapshot();
+	if (CritSectionCount != 0 || CurrentResourceOwner == NULL
+		|| !cluster_current_mx_caller_snapshot(actual, &scope->identity))
+		cluster_current_mx_failclosed(&scope->operation, CCMH_FAIL_MEMBER_PROOF,
+			"the tuple-lock caller has no exact retained statement Snapshot");
+	if (cluster_current_mx_next_scope_id == UINT64_MAX)
+		cluster_current_mx_failclosed(&scope->operation, CCMH_FAIL_MEMBER_PROOF,
+			"the tuple-lock scope identity is exhausted");
+	scope->binding_id = ++cluster_current_mx_next_scope_id;
+	scope->actual = actual;
+	scope->owner = CurrentResourceOwner;
+	scope->read_scn = actual->read_scn;
+	scope->read_epoch = actual->read_epoch;
+	if (cluster_semantic_activation_enter(CLUSTER_SEMANTIC_FEATURE_R4_SYNC_CR_V1,
+			CLUSTER_SEMANTIC_TARGET_SIDE, &scope->admission) != CLUSTER_SEMANTIC_ADMISSION_OK)
+		cluster_current_mx_failclosed(&scope->operation, CCMH_FAIL_MEMBER_PROOF,
+			"the tuple-lock history admission is closed");
+	cluster_snapshot_read_enter_v1(&scope->evaluation, actual);
+	scope->evaluation_entered = true;
+}
+
+static void
+cluster_current_mx_lock_scope_require(ClusterCurrentMxLockScope *scope)
+{
+	uint64 identity = 0;
+
+	if (scope == NULL)
+		return;
+	/* Membership/retention is checked before dereferencing actual. */
+	if (scope->binding_id == 0 || !scope->evaluation_entered || CurrentResourceOwner != scope->owner
+		|| !cluster_semantic_activation_recheck(&scope->admission)
+		|| !cluster_snapshot_cr_identity_v1(scope->actual, &identity)
+		|| identity != scope->identity || scope->actual->read_scn != scope->read_scn
+		|| scope->actual->read_epoch != scope->read_epoch)
+		cluster_current_mx_failclosed(&scope->operation, CCMH_FAIL_MEMBER_PROOF,
+			"the tuple-lock statement scope changed before consumption");
+}
+
+/* Only the actual long-lived native scope may bind a delivered writer edge.
+ * A collector or transient caller cannot invent a new follow lifetime. */
+static void
+cluster_current_mx_bind_writer_scope(ClusterCurrentMxLockScope *scope,
+	ClusterCurrentMxHeapResult *current)
+{
+	ClusterHeapSuccessorWriter *w = &current->successor_proof.writer;
+
+	if (!current->successor_proof.writer_valid)
+		return;
+	cluster_current_mx_lock_scope_require(scope);
+	if (scope == NULL || w->snapshot_identity != scope->identity
+		|| w->read_scn != scope->read_scn || w->read_epoch != scope->read_epoch
+		|| w->admission_generation != scope->admission.record_generation
+		|| (w->scope_generation != 0 && w->scope_generation != scope->binding_id))
+		cluster_current_mx_failclosed(scope != NULL ? &scope->operation : NULL,
+			CCMH_FAIL_HOT_PROOF, "the writer successor belongs to a different native scope");
+	w->scope_generation = scope->binding_id;
+}
+
+static void
+cluster_current_mx_lock_scope_end(ClusterCurrentMxLockScope *scope)
+{
+	cluster_current_mx_transition_clear(scope);
+	cluster_current_mx_operation_finish(&scope->operation);
+	scope->binding_id = 0;
+	if (scope->evaluation_entered) {
+		cluster_snapshot_read_exit_v1(&scope->evaluation);
+		scope->evaluation_entered = false;
+	}
+	if (scope->admission.entered)
+		cluster_semantic_activation_leave(&scope->admission);
+}
+
+/* Dormant native caller front door, selected only with the complete family.
+ * Explicit actual is the caller's retained statement Snapshot. NULL selects
+ * only the current ActiveSnapshot, never crosscheck, oldest registered or a
+ * newly acquired Snapshot. The caller keeps its original reference; the
+ * collector owns its separate registration across history unlocks. */
+static ClusterCurrentMxHeapDisposition pg_attribute_unused()
+cluster_current_mx_history_authorize_caller(Relation relation, Buffer buffer, HeapTuple tuple,
+	Snapshot actual, TransactionId requester_xid, ClusterCurrentTupleAction action,
+	LockTupleMode lock_mode, bool is_update, LockWaitPolicy wait_policy,
+	bool wait_for_conflict, bool follow_updates, ClusterCurrentMxHeapResult *heap_result,
+	ClusterCurrentMxOperationState *operation, Buffer *vmbuffer)
+{
+	ClusterSemanticAdmissionToken admission;
+	ClusterSnapshotReadScopeV1 scope;
+	uint64 identity = 0;
+	volatile ClusterCurrentMxHeapDisposition result = CCMH_NOT_APPLICABLE;
+
+	memset(heap_result, 0, sizeof(*heap_result));
+	heap_result->result = TM_BeingModified;
+	if (actual == NULL && ActiveSnapshotSet())
+		actual = GetActiveSnapshot();
+	if (CritSectionCount != 0 || CurrentResourceOwner == NULL
+		|| !cluster_current_mx_caller_snapshot(actual, &identity)) {
+		cluster_current_mx_failclosed(operation, CCMH_FAIL_MEMBER_PROOF,
+			"the caller has no exact retained statement Snapshot");
+		return CCMH_NOT_APPLICABLE;
+	}
+	if (cluster_semantic_activation_enter(CLUSTER_SEMANTIC_FEATURE_R4_SYNC_CR_V1,
+			CLUSTER_SEMANTIC_TARGET_SIDE, &admission) != CLUSTER_SEMANTIC_ADMISSION_OK) {
+		cluster_current_mx_failclosed(operation, CCMH_FAIL_MEMBER_PROOF,
+			"the caller history admission is closed");
+		return CCMH_NOT_APPLICABLE;
+	}
+	/* Both objects are initialized before setjmp and remain unchanged until
+	 * FINALLY; ERROR cannot leak admission debt or the evaluator stack. */
+	cluster_snapshot_read_enter_v1(&scope, actual);
+	PG_TRY();
+	{
+		uint64 live_identity = 0;
+
+		result = cluster_current_mx_history_authorize(relation, buffer, tuple, actual,
+			&admission, requester_xid, action, lock_mode, is_update, wait_policy,
+			wait_for_conflict, follow_updates, heap_result, operation, vmbuffer);
+		if (!cluster_semantic_activation_recheck(&admission)
+			|| !cluster_snapshot_cr_identity_v1(actual, &live_identity)
+			|| live_identity != identity) {
+			memset(heap_result, 0, sizeof(*heap_result));
+			heap_result->result = TM_BeingModified;
+			cluster_current_mx_failclosed(operation, CCMH_FAIL_MEMBER_PROOF,
+				"the caller read scope changed before history consumption");
+		}
+	}
+	PG_FINALLY();
+	{
+		cluster_snapshot_read_exit_v1(&scope);
+		cluster_semantic_activation_leave(&admission);
+	}
+	PG_END_TRY();
+	return result;
+}
+
+/* Recursive current-MX front door; NULL scope keeps the original guard. */
+static ClusterCurrentMxHeapDisposition
+cluster_current_mx_chain_authorize(ClusterCurrentMxLockScope *scope,
+	Relation relation, Buffer buffer, HeapTuple tuple, TransactionId requester,
+	LockTupleMode mode, ClusterCurrentMxHeapResult *current,
+	ClusterCurrentMxOperationState *operation, ClusterCurrentMxHistoryBatch **retained, Buffer *vmbuffer)
+{
+	if (scope != NULL) {
+		ClusterCurrentMxHeapDisposition disposition;
+
+		memset(current, 0, sizeof(*current));
+		current->result = TM_BeingModified;
+		cluster_current_mx_lock_scope_require(scope);
+		disposition = cluster_current_mx_history_authorize_retained(relation, buffer, tuple,
+			scope->actual, &scope->admission, requester, CCM_ACTION_LOCK, mode,
+			false, LockWaitBlock, true, true, current, operation, retained, vmbuffer);
+		cluster_current_mx_lock_scope_require(scope);
+		cluster_current_mx_bind_writer_scope(scope, current);
+		return disposition;
+	}
+	if (cluster_peer_mode_enabled()
+		&& !(tuple->t_data->t_infomask & HEAP_XMAX_INVALID)
+		&& (tuple->t_data->t_infomask & HEAP_XMAX_IS_MULTI))
+		cluster_current_mx_failclosed(operation, CCMH_FAIL_HOT_PROOF,
+			"a recursive update-chain hop carries an unproven current MultiXact");
+	return CCMH_NOT_APPLICABLE;
+}
+
+/* Dormant native read front door. The explicit statement Snapshot or current
+ * ActiveSnapshot remains owned by the caller. Both HOT representations use
+ * this same bracket; only a complete typed result can leave it. */
+static bool pg_attribute_unused()
+cluster_current_mx_history_hot_updater_for_chain_caller(Relation relation, Buffer buffer,
+	HeapTuple tuple, Snapshot actual, TransactionId *updater, bool *restart,
+	ClusterHeapSuccessorProof *successor, ClusterCurrentMxOperationState *operation)
+{
+	ClusterSemanticAdmissionToken admission;
+	ClusterSnapshotReadScopeV1 scope;
+	uint64 identity = 0;
+	volatile bool result = false;
+	volatile bool completed = false;
+
+	*updater = InvalidTransactionId;
+	*restart = false;
+	if (successor != NULL)
+		memset(successor, 0, sizeof(*successor));
+	if (actual == NULL && ActiveSnapshotSet())
+		actual = GetActiveSnapshot();
+	if (CritSectionCount != 0 || CurrentResourceOwner == NULL
+		|| !cluster_current_mx_caller_snapshot(actual, &identity)) {
+		cluster_current_mx_failclosed(operation, CCMH_FAIL_HOT_PROOF,
+			"the HOT caller has no exact retained statement Snapshot");
+		return false;
+	}
+	if (cluster_semantic_activation_enter(CLUSTER_SEMANTIC_FEATURE_R4_SYNC_CR_V1,
+			CLUSTER_SEMANTIC_TARGET_SIDE, &admission) != CLUSTER_SEMANTIC_ADMISSION_OK) {
+		cluster_current_mx_failclosed(operation, CCMH_FAIL_HOT_PROOF,
+			"the HOT caller history admission is closed");
+		return false;
+	}
+	/* Initialize before setjmp, and restore both obligations even on ERROR. */
+	cluster_snapshot_read_enter_v1(&scope, actual);
+	PG_TRY();
+	{
+		uint64 live_identity = 0;
+
+		result = cluster_current_mx_history_hot_updater_for_chain(relation, buffer, tuple,
+			actual, &admission, updater, restart, successor, operation);
+		if (!cluster_semantic_activation_recheck(&admission)
+			|| !cluster_snapshot_cr_identity_v1(actual, &live_identity)
+			|| live_identity != identity)
+			cluster_current_mx_failclosed(operation, CCMH_FAIL_HOT_PROOF,
+				"the HOT caller read scope changed before history consumption");
+		completed = true;
+	}
+	PG_FINALLY();
+	{
+		if (!completed) {
+			cluster_current_mx_operation_finish(operation);
+			*updater = InvalidTransactionId;
+			*restart = false;
+			if (successor != NULL)
+				memset(successor, 0, sizeof(*successor));
+		}
+		cluster_snapshot_read_exit_v1(&scope);
+		cluster_semantic_activation_leave(&admission);
+	}
+	PG_END_TRY();
+	return result;
+}
+
+static bool pg_attribute_unused()
+heap_hot_current_mx_history_resolve_updater_caller(Relation relation, Buffer buffer,
+	HeapTuple tuple, Snapshot actual, TransactionId *updater, bool *restart,
+	HeapHotCurrentMxSuccessorProof *successor, ClusterCurrentMxOperationState *operation)
+{
+	ClusterHeapSuccessorProof proof;
+
+	memset(successor, 0, sizeof(*successor));
+	if (!cluster_current_mx_history_hot_updater_for_chain_caller(relation, buffer, tuple,
+			actual, updater, restart, &proof, operation))
+		return false;
+	cluster_current_mx_hot_successor_project(&proof, successor);
+	return true;
 }
 
 #ifdef USE_CLUSTER_UNIT
@@ -10317,7 +12087,12 @@ cluster_current_mx_stamp_apply_exact_publication(
 			if (token.valid)
 				continue;
 		}
-		cluster_current_mx_stamp_cancel(plan);
+		/* Once any original boundary leg applied, keep every receipt
+		 * with its original retirement owner; this attempt is terminal. */
+		if (*any_applied)
+			plan->active = false;
+		else
+			cluster_current_mx_stamp_cancel(plan);
 		return !*any_applied
 			&& result == CLUSTER_CTRC_APPLY_RETRY_REQUIRED
 			? CLUSTER_HEAP_BOUNDARY_ZERO_APPLY_RETRY
@@ -10326,7 +12101,12 @@ cluster_current_mx_stamp_apply_exact_publication(
 	if (!cluster_multixact_current_heap_publish_transition(
 			plan->stage, CMX_HEAP_EVENT_APPLY, &next_stage))
 	{
-		cluster_current_mx_stamp_cancel(plan);
+		/* Once any original boundary leg applied, keep every receipt
+		 * with its original retirement owner; this attempt is terminal. */
+		if (*any_applied)
+			plan->active = false;
+		else
+			cluster_current_mx_stamp_cancel(plan);
 		return CLUSTER_HEAP_BOUNDARY_REFUSED;
 	}
 	plan->stage = next_stage;
@@ -10487,18 +12267,25 @@ cluster_heap_boundary_consume_undo(
 #endif
 
 
-/* One caller-owned final boundary.  Every page/tuple/ITL/current-MX target is
- * rechecked before the first APPLY.  A zero-APPLY drift may retry; once any
- * receipt is APPLIED, every later failure is terminal for this attempt. */
+/* One caller-owned final boundary. Preflight and APPLY remain ordered;
+ * a same-page typed continuation may be sealed between them. Other
+ * callers use the unchanged combined boundary below. No receipt is applied
+ * by the preflight helper, despite its successful legacy result name. */
+typedef struct ClusterHeapBoundaryPreflight
+{
+	bool any_applied;
+	UBA planned_uba;
+} ClusterHeapBoundaryPreflight;
+
 static ClusterHeapNoRetryBoundaryResult
-cluster_heap_no_retry_boundary_apply(
+cluster_heap_no_retry_boundary_preflight(
 	Relation relation,
 	ClusterUndoRecordPrepareReceipt *undo_receipt,
 	ClusterHeapPreparedUndoTargetPlan *undo_plans, uint8 undo_plan_count,
 	const ClusterUndoRecordTarget *undo_target, void *undo_payload,
 	uint16 undo_payload_len, UBA *undo_uba_out,
 	ClusterHeapCurrentMxExactPublication *mx_publications,
-	uint8 mx_publication_count)
+	uint8 mx_publication_count, ClusterHeapBoundaryPreflight *checked)
 {
 	bool any_applied = false;
 	UBA planned_uba = InvalidUba_init;
@@ -10573,6 +12360,25 @@ cluster_heap_no_retry_boundary_apply(
 				: CLUSTER_HEAP_BOUNDARY_REFUSED;
 	}
 
+	checked->any_applied = any_applied;
+	checked->planned_uba = planned_uba;
+	return CLUSTER_HEAP_BOUNDARY_APPLIED;
+}
+
+static ClusterHeapNoRetryBoundaryResult
+cluster_heap_no_retry_boundary_apply_preflighted(
+	Relation relation,
+	ClusterUndoRecordPrepareReceipt *undo_receipt,
+	ClusterHeapPreparedUndoTargetPlan *undo_plans, uint8 undo_plan_count,
+	const ClusterUndoRecordTarget *undo_target, void *undo_payload,
+	uint16 undo_payload_len, UBA *undo_uba_out,
+	ClusterHeapCurrentMxExactPublication *mx_publications,
+	uint8 mx_publication_count, const ClusterHeapBoundaryPreflight *checked)
+{
+	bool any_applied = checked->any_applied;
+	UBA planned_uba = checked->planned_uba;
+	uint8 i;
+
 	for (i = 0; i < undo_plan_count; i++)
 	{
 		ClusterCtrcApplyResult result;
@@ -10582,6 +12388,7 @@ cluster_heap_no_retry_boundary_apply(
 		if (result != CLUSTER_CTRC_APPLY_APPLIED)
 			return !any_applied
 				&& result == CLUSTER_CTRC_APPLY_RETRY_REQUIRED
+				&& cluster_undo_record_release_zero_effect_preflight(undo_receipt)
 				? CLUSTER_HEAP_BOUNDARY_ZERO_APPLY_RETRY
 				: CLUSTER_HEAP_BOUNDARY_REFUSED;
 	}
@@ -10601,6 +12408,32 @@ cluster_heap_no_retry_boundary_apply(
 			!= CLUSTER_HEAP_PREPARED_UNDO_APPLIED)
 		return CLUSTER_HEAP_BOUNDARY_REFUSED;
 	return CLUSTER_HEAP_BOUNDARY_APPLIED;
+}
+
+/* One caller-owned final boundary: zero-effect drift alone may retry. */
+static ClusterHeapNoRetryBoundaryResult
+cluster_heap_no_retry_boundary_apply(
+	Relation relation,
+	ClusterUndoRecordPrepareReceipt *undo_receipt,
+	ClusterHeapPreparedUndoTargetPlan *undo_plans, uint8 undo_plan_count,
+	const ClusterUndoRecordTarget *undo_target, void *undo_payload,
+	uint16 undo_payload_len, UBA *undo_uba_out,
+	ClusterHeapCurrentMxExactPublication *mx_publications,
+	uint8 mx_publication_count)
+{
+	ClusterHeapBoundaryPreflight checked;
+	ClusterHeapNoRetryBoundaryResult result;
+
+	result = cluster_heap_no_retry_boundary_preflight(
+		relation, undo_receipt, undo_plans, undo_plan_count,
+		undo_target, undo_payload, undo_payload_len, undo_uba_out,
+		mx_publications, mx_publication_count, &checked);
+	if (result != CLUSTER_HEAP_BOUNDARY_APPLIED)
+		return result;
+	return cluster_heap_no_retry_boundary_apply_preflighted(
+		relation, undo_receipt, undo_plans, undo_plan_count,
+		undo_target, undo_payload, undo_payload_len, undo_uba_out,
+		mx_publications, mx_publication_count, &checked);
 }
 
 
@@ -16667,6 +18500,64 @@ cluster_heap_rebind_locked_tuple(Relation relation, Buffer buffer,
 }
 #endif
 
+#ifdef USE_PGRAC_CLUSTER
+static bool
+cluster_current_mx_lock_successor_valid(HeapTuple tuple,
+	const ClusterCurrentMxHeapResult *current)
+{
+	return current->successor_proof.valid
+		&& TransactionIdIsNormal(current->authoritative_updater)
+		&& current->successor_proof.updater_xid == current->authoritative_updater
+		&& ItemPointerIsValid(&current->successor_proof.tid)
+		&& ItemPointerIsValid(&tuple->t_data->t_ctid)
+		&& !ItemPointerEquals(&tuple->t_self, &tuple->t_data->t_ctid)
+		&& ItemPointerGetBlockNumber(&current->successor_proof.tid)
+			== ItemPointerGetBlockNumber(&tuple->t_data->t_ctid)
+		&& ItemPointerGetOffsetNumber(&current->successor_proof.tid)
+			== ItemPointerGetOffsetNumber(&tuple->t_data->t_ctid);
+}
+
+/* One native failure channel for both current-MX producer families. */
+static void
+cluster_current_mx_lock_failure(HeapTuple tuple, TM_Result result, bool handled,
+	const ClusterCurrentMxHeapResult *current, ClusterCurrentMxOperationState *operation,
+	TM_FailureData *tmfd, ClusterHeapSuccessorProof *next_successor)
+{
+	/* A typed UPDATED decision must not fall through TableAM's raw-xid
+	 * chain path because its separate B proof was absent or mixed. This
+	 * binds the already verified result; the destination still consumes the
+	 * complete ITL/TT key under its own PCM-X before touching the tuple. */
+	if (handled && result == TM_Updated
+		&& !cluster_current_mx_lock_successor_valid(tuple, current))
+	{
+		ItemPointerSetInvalid(&tmfd->ctid);
+		tmfd->xmax = InvalidTransactionId;
+		tmfd->cmax = InvalidCommandId;
+		if (next_successor != NULL)
+			memset(next_successor, 0, sizeof(*next_successor));
+		cluster_current_mx_failclosed(operation, CCMH_FAIL_HOT_PROOF,
+			"the tuple-lock UPDATED handoff lacks its exact successor proof");
+	}
+	tmfd->ctid = tuple->t_data->t_ctid;
+	if (handled)
+	{
+		tmfd->xmax = current->authoritative_updater;
+		if (next_successor != NULL
+			&& current->successor_proof.valid)
+			*next_successor = current->successor_proof;
+	}
+	else if (cluster_peer_mode_enabled()
+			 && (tuple->t_data->t_infomask & HEAP_XMAX_IS_MULTI))
+		tmfd->xmax = InvalidTransactionId;
+	else
+		tmfd->xmax = HeapTupleHeaderGetUpdateXid(tuple->t_data);
+	if (result == TM_SelfModified)
+		tmfd->cmax = HeapTupleHeaderGetCmax(tuple->t_data);
+	else
+		tmfd->cmax = InvalidCommandId;
+}
+#endif
+
 static void
 heap_lock_tuple_buffer(Relation relation, Buffer buffer, HeapTuple tuple,
 					   TransactionId *creation_xmin, Buffer *vmbuffer)
@@ -16684,6 +18575,545 @@ heap_lock_tuple_buffer(Relation relation, Buffer buffer, HeapTuple tuple,
 	cluster_heap_rebind_locked_tuple(relation, buffer, tuple, creation_xmin);
 #endif
 }
+
+#ifdef USE_PGRAC_CLUSTER
+typedef struct ClusterCurrentMxChainState
+{
+	ClusterCurrentMxOperationState operation;
+	ClusterCurrentMxHeapResult current;
+	ClusterCurrentMxStampPlan plan;
+	ClusterCurrentMxHistoryBatch *history;
+	ClusterCurrentMxHeapFingerprint history_image;
+	PGAlignedBlock history_page;
+	uint64 history_scope;
+	TransactionId history_requester;
+	LockTupleMode history_mode;
+	ResourceXAuxiliaryAcquireContext vm_context;
+	bool handled;
+	bool edge_consumed;
+	bool next_ready;
+	ClusterHeapSuccessorProof next;
+	/* One hop continues its original consume across preparatory unlocks.
+	 * Copy only the already-sealed image, never a post-write recapture. */
+	bool successor_continuation;
+	ClusterHeapSuccessorProof consumed_successor;
+	ClusterHeapSuccessorHistory consumed_image;
+	PGAlignedBlock consumed_page;
+	uint8 header[SizeofHeapTupleHeader] pg_attribute_aligned(MAXIMUM_ALIGNOF);
+} ClusterCurrentMxChainState;
+
+/* A reservation/PREPARE relock consumes the delivered set in the same hop.
+ * The original capture owns all A keys/effects/capabilities and independent B;
+ * this private continuation cannot serve another operation or attempt. */
+static ClusterCurrentMxHeapDisposition
+cluster_current_mx_chain_hop_authorize(ClusterCurrentMxLockScope *scope,
+	Relation relation, Buffer buffer, HeapTuple tuple, TransactionId requester,
+	LockTupleMode mode, ClusterCurrentMxChainState *state, Buffer *vmbuffer)
+{
+	ClusterCurrentMxHistoryBatch *b = state->history;
+	ClusterCurrentMxHeapResult *current = &state->current;
+	ClusterCurrentMxOperationState *operation = &state->operation;
+	ClusterCurrentMxHeapFingerprint live;
+	HeapTupleData candidate;
+	ClusterCurrentMxHeapDisposition disposition;
+
+	cluster_current_mx_lock_scope_require(scope);
+	if (b != NULL && (current->operation_id != operation->operation_id
+		|| operation->restarts == UINT32_MAX
+		|| current->attempt_generation != operation->restarts + 1)) {
+		/* Only an explicit proven-zero retry may replace this set. */
+		cluster_current_mx_history_batch_release(&state->history);
+		b = NULL;
+	}
+	if (b != NULL) {
+		bool exact = state->history_scope == scope->binding_id
+			&& state->history_requester == requester && state->history_mode == mode
+			&& current->result == TM_Ok && current->successor_proof.writer_valid
+			&& b->capture.nmembers > 0
+			&& b->capture.nmembers <= CLUSTER_CURRENT_MX_MAX_MEMBERS
+			&& cluster_current_mx_capture(buffer, tuple, &live)
+			&& cluster_current_mx_capture_equal(&state->history_image, &live)
+			&& memcmp(state->history_page.data, BufferGetPage(buffer), BLCKSZ) == 0
+			&& cluster_mx_history_capture_recheck(b->collector, relation, buffer, tuple,
+				&b->capture.mxkey, b->capture.members, b->capture.nmembers)
+			&& cluster_mx_history_validate_successor(&b->capture, b->keys, b->proofs,
+				&b->fresh_target, &b->typed_successor);
+
+		/* A's LIVE canonical grant is independent of B's grant, even for
+		 * the same top. Neither an echo nor B can establish A freshness. */
+		for (uint16 i = 0; exact && i < b->capture.nmembers; i++) {
+			ClusterCurrentMemberOperationProof *a = &b->proofs[i];
+			ClusterCtrcTxnKeyV1 key;
+			ClusterCtrcParticipantIdentity participant;
+
+			if (a->base.state == CCM_ACTIVE && (a->flags == 0
+				|| a->effect_state == CLUSTER_SAVEPOINT_EFFECT_LIVE))
+				exact = b->capabilities[i] != 0
+					&& ClusterCurrentMemberProofGetCtrcGrant(&a->base) != 0
+					&& cluster_runtime_visibility_active_proof_ctrc_identity_exact(&a->base.key,
+						ClusterCurrentMemberProofGetCtrcGrant(&a->base), b->capabilities[i],
+						&key, &participant);
+		}
+		exact = exact && cluster_current_mx_history_candidate(buffer,
+			&current->successor_proof.tid, tuple->t_tableOid, &candidate)
+			&& cluster_current_mx_writer_successor_matches_image(buffer, &candidate,
+				&current->successor_proof, scope, &current->successor_proof.history);
+		if (!exact) {
+			cluster_current_mx_history_batch_release(&state->history);
+			memset(current, 0, sizeof(*current));
+			cluster_current_mx_failclosed(operation, CCMH_FAIL_MEMBER_PROOF,
+				"the original recursive A+B capture or grants changed before reuse");
+		}
+		return CCMH_DECIDED;
+	}
+	disposition = cluster_current_mx_chain_authorize(scope, relation, buffer, tuple,
+		requester, mode, current, operation, &state->history, vmbuffer);
+	if (state->history != NULL) {
+		if (!cluster_current_mx_capture(buffer, tuple, &state->history_image))
+			cluster_current_mx_failclosed(operation, CCMH_FAIL_MEMBER_PROOF,
+				"the delivered recursive A+B has no exact current image");
+		memcpy(state->history_page.data, BufferGetPage(buffer), BLCKSZ);
+		state->history_scope = scope->binding_id;
+		state->history_requester = requester;
+		state->history_mode = mode;
+	}
+	return disposition;
+}
+
+/* LOCK_UPDATED preserves the forward link, cid and tuple ITL index. Its
+ * WAL record only changes xmax and the two xmax hint masks. */
+static bool
+cluster_current_mx_chain_plan_header(HeapTuple tuple, TransactionId xmax,
+	uint16 infomask, uint16 infomask2, uint8 output[SizeofHeapTupleHeader])
+{
+	HeapTupleHeader planned = (HeapTupleHeader)output;
+
+	if (tuple == NULL || tuple->t_data == NULL || output == NULL
+		|| !MultiXactIdIsValid((MultiXactId)xmax)
+		|| !(infomask & HEAP_XMAX_IS_MULTI)
+		|| (infomask & ~HEAP_XMAX_BITS) != 0
+		|| (infomask2 & ~HEAP_KEYS_UPDATED) != 0
+		|| (tuple->t_data->t_infomask & HEAP_MOVED) != 0)
+		return false;
+	memcpy(output, tuple->t_data, SizeofHeapTupleHeader);
+	HeapTupleHeaderSetXmax(planned, xmax);
+	planned->t_infomask &= ~HEAP_XMAX_BITS;
+	planned->t_infomask2 &= ~HEAP_KEYS_UPDATED;
+	planned->t_infomask |= infomask;
+	planned->t_infomask2 |= infomask2;
+	return true;
+}
+
+/* One local causal witness. Neither B nor its grant is rewritten. The full
+ * expected page is derived before APPLY; only the native WAL return is filled
+ * at completion. No current-page recapture can mint a continuation.
+ * Producer wiring belongs to the original unified publication boundary. */
+typedef struct ClusterCurrentMxTransition
+{
+	ClusterHeapSuccessorProof successor;
+	ClusterHeapSuccessorHistory image;
+	ClusterHeapCurrentMxExactPublication publication;
+	ClusterHeapPreparedUndoTargetPlan undo;
+	ClusterCurrentMxStampPlan mx;
+	ClusterCtrcReceiptHandle undo_handle;
+	RfPageProducerBatchV1 versions;
+	const ClusterHeapCurrentMxExactPublication *publication_source;
+	const ClusterHeapPreparedUndoTargetPlan *undo_source;
+	RfPageProducerBatchV1 *versions_source;
+	uint64 scope_id;
+	bool wal_required;
+	int wal_origin;
+	uint8 state; /* 1 planned, 2 ready, 3 consumed, 4 refused */
+	PGAlignedBlock before;
+	PGAlignedBlock expected;
+} ClusterCurrentMxTransition;
+
+static void
+cluster_current_mx_transition_clear(ClusterCurrentMxLockScope *scope)
+{
+	if (scope->transition != NULL) {
+		pfree(scope->transition);
+		scope->transition = NULL;
+	}
+}
+
+/* The terminal-lock projection below can visit any tuple, so validate every
+ * line before invoking that original page-local helper, also in release. */
+static bool
+cluster_current_mx_transition_page_sane(Page page)
+{
+	PageHeader ph = (PageHeader)page;
+	OffsetNumber off;
+
+	if (ph->pd_lower < SizeOfPageHeaderData || ph->pd_lower > ph->pd_upper
+		|| ph->pd_upper > ph->pd_special || ph->pd_special > BLCKSZ)
+		return false;
+	for (off = FirstOffsetNumber; off <= PageGetMaxOffsetNumber(page); off++) {
+		ItemId lp = PageGetItemId(page, off);
+		HeapTupleHeader header;
+		if (!ItemIdIsNormal(lp))
+			continue;
+		if (ItemIdGetLength(lp) < SizeofHeapTupleHeader
+			|| ItemIdGetOffset(lp) < ph->pd_upper
+			|| (Size)ItemIdGetOffset(lp) + ItemIdGetLength(lp) > ph->pd_special)
+			return false;
+		header = (HeapTupleHeader)PageGetItem(page, lp);
+		if (header->t_hoff < SizeofHeapTupleHeader || header->t_hoff > ItemIdGetLength(lp))
+			return false;
+	}
+	return true;
+}
+
+static bool
+cluster_current_mx_transition_plan(ClusterCurrentMxLockScope *scope,
+	Buffer buffer, HeapTuple root, const ClusterHeapSuccessorProof *successor,
+	const ClusterHeapCurrentMxExactPublication *publication,
+	const ClusterHeapPreparedUndoTargetPlan *undo,
+	const ClusterCtrcReceiptHandle *undo_prepared_handle,
+	RfPageProducerBatchV1 *versions, bool wal_required)
+{
+	ClusterCurrentMxTransition *t;
+	HeapTupleData candidate;
+	Page page;
+	ItemId lp;
+	ClusterItlSlotData *slot;
+	uint8 header[SizeofHeapTupleHeader] pg_attribute_aligned(MAXIMUM_ALIGNOF);
+	HeapTupleHeader planned;
+	unsigned matched = 0;
+
+	if (CritSectionCount != 0 || scope == NULL || root == NULL || root->t_data == NULL || successor == NULL
+		|| (wal_required && (cluster_node_id < 0
+			|| cluster_node_id > PGRAC_PAGE_LSN_ORIGIN_MAX))
+		|| publication == NULL || undo == NULL || !publication->valid
+		|| publication->plan == NULL || !publication->plan->active
+		|| publication->plan->apply_started
+		|| publication->plan->stage != CMX_HEAP_STAGE_RECEIPT_PREPARED
+		|| publication->plan->receipt_count == 0
+		|| publication->plan->receipt_count > CLUSTER_CURRENT_MX_MAX_MEMBERS
+		|| !undo->valid || !undo->lock_only || undo->applied_handle.valid
+		|| undo_prepared_handle == NULL || !undo_prepared_handle->valid
+		|| undo_prepared_handle->key.xid != undo->xid
+		|| undo->slot_index >= CLUSTER_ITL_INITRANS_DEFAULT
+		|| !TransactionIdIsNormal(undo->xid) || !SCN_VALID(undo->write_scn)
+		|| UBA_is_invalid(undo->planned_uba)
+		|| publication->buffer != buffer || undo->buffer != buffer
+		|| publication->offnum != ItemPointerGetOffsetNumber(&root->t_self)
+		|| ItemPointerEquals(&root->t_self, (ItemPointer)&successor->tid)
+		|| !cluster_current_mx_history_candidate(buffer, &successor->tid,
+			root->t_tableOid, &candidate)
+		|| !cluster_current_mx_writer_successor_matches(buffer, &candidate, successor, scope))
+		return false;
+	if (scope->transition != NULL && scope->transition->state != 3)
+		return false;
+	page = BufferGetPage(buffer);
+	if (!cluster_current_mx_transition_page_sane(page)
+		|| ItemPointerGetBlockNumber(&root->t_self) != BufferGetBlockNumber(buffer)
+		|| publication->offnum < FirstOffsetNumber
+		|| publication->offnum > PageGetMaxOffsetNumber(page))
+		return false;
+	lp = PageGetItemId(page, publication->offnum);
+	if (!ItemIdIsNormal(lp) || PageGetItem(page, lp) != (char *)root->t_data
+		|| memcmp(lp, &publication->line_pointer, sizeof(*lp)) != 0
+		|| publication->final_target.kind != CTRC_TARGET_EXACT_TID
+		|| publication->final_target.block_number != BufferGetBlockNumber(buffer)
+		|| publication->final_target.offset_number != publication->offnum
+		|| publication->final_target.multixact_id != publication->plan->descriptor_mxid
+		|| publication->final_target.descriptor_hash != publication->plan->descriptor_hash
+		|| undo->history.block != BufferGetBlockNumber(buffer)
+		|| undo->history.slot_index != undo->slot_index
+		|| undo->history.after_kind != ITL_FLAG_LOCK_ONLY_ACTIVE
+		|| undo->history.after_write_scn != undo->write_scn
+		|| memcmp(&undo->history.prior, &ClusterPageGetItlSlots(page)[undo->slot_index],
+			sizeof(undo->history.prior)) != 0)
+		return false;
+	planned = (HeapTupleHeader)publication->planned_header;
+	if (!cluster_current_mx_chain_plan_header(root, publication->plan->descriptor_mxid,
+			planned->t_infomask & HEAP_XMAX_BITS,
+			planned->t_infomask2 & HEAP_KEYS_UPDATED, header)
+		|| memcmp(header, publication->planned_header, sizeof(header)) != 0)
+		return false;
+	if (versions != NULL) {
+		if (!versions->prepared || versions->stamped || versions->result_token == 0
+			|| versions->entry_count == 0
+			|| versions->entry_count > RF_PAGE_PRODUCER_MAX_COMPONENTS)
+			return false;
+		for (unsigned i = 0; i < versions->entry_count; i++)
+			if (versions->ordinary_pages[i] == page) {
+				if (versions->entries[i].page_class != RF_PAGE_CLASS_ORDINARY
+					|| versions->entries[i].before.mutation_token != (uint64)((PageHeader)page)->pd_block_scn)
+					return false;
+				matched++;
+			}
+		if (matched != 1)
+			return false;
+	}
+	cluster_current_mx_transition_clear(scope);
+	t = palloc0(sizeof(*t)); /* Before APPLY, outside CRIT; bounded to this scope. */
+	scope->transition = t;
+	t->successor = *successor;
+	t->image = successor->history;
+	t->scope_id = scope->binding_id;
+	t->publication = *publication;
+	t->undo = *undo;
+	t->mx = *publication->plan;
+	t->undo_handle = *undo_prepared_handle;
+	t->publication_source = publication;
+	t->undo_source = undo;
+	t->versions_source = versions;
+	t->wal_required = wal_required;
+	t->wal_origin = cluster_node_id;
+	if (versions != NULL)
+		t->versions = *versions;
+	memcpy(t->before.data, page, BLCKSZ);
+	memcpy(t->expected.data, page, BLCKSZ);
+	page = t->expected.data;
+	if (wal_required)
+		(void)PageSetLSNOrigin(page, t->wal_origin);
+	if (versions != NULL)
+		((PageHeader)page)->pd_block_scn = (SCN)versions->result_token;
+	memcpy(PageGetItem(page, PageGetItemId(page, publication->offnum)),
+		publication->planned_header, SizeofHeapTupleHeader);
+	slot = &ClusterPageGetItlSlots(page)[undo->slot_index];
+	if (ITL_FLAG_IS_LOCK_ONLY_COMPLETED(slot->flags))
+		(void)cluster_itl_clear_terminal_lock_refs(page, slot);
+	if (slot->flags != ITL_FLAG_FREE
+		&& !(slot->flags == ITL_FLAG_LOCK_ONLY_ACTIVE && slot->xid == undo->xid))
+		slot->wrap++;
+	slot->xid = undo->xid;
+	slot->flags = ITL_FLAG_LOCK_ONLY_ACTIVE;
+	slot->lock_count = 0;
+	slot->undo_segment_head = undo->planned_uba;
+	slot->commit_scn = InvalidScn;
+	slot->write_scn = undo->write_scn;
+	slot->first_change_lsn = InvalidXLogRecPtr;
+	if (!cluster_shared_config && scn_time_cmp(undo->write_scn, ((PageHeader)page)->pd_block_scn) > 0)
+		((PageHeader)page)->pd_block_scn = undo->write_scn;
+	lp = PageGetItemId(page, ItemPointerGetOffsetNumber(&successor->tid));
+	t->image.line_pointer = *lp;
+	t->image.tuple_len = ItemIdGetLength(lp);
+	memcpy(t->image.tuple_header, PageGetItem(page, lp), sizeof(t->image.tuple_header));
+	memcpy(t->image.roots, ClusterPageGetItlSlots(page), sizeof(t->image.roots));
+	t->state = 1;
+	return true;
+}
+
+static bool
+cluster_current_mx_transition_complete(ClusterCurrentMxLockScope *scope, Buffer buffer,
+	bool whole_boundary_applied, XLogRecPtr actual_wal_lsn)
+{
+	ClusterCurrentMxTransition *t = scope == NULL ? NULL : scope->transition;
+	ClusterCurrentMxStampPlan mx;
+	ClusterHeapPreparedUndoTargetPlan undo;
+	RfPageProducerBatchV1 versions;
+
+	if (t == NULL || t->state != 1)
+		return false;
+	t->state = 4; /* A failed or late completion can never be retried. */
+	cluster_current_mx_lock_scope_require(scope);
+	if (!whole_boundary_applied || scope->binding_id != t->scope_id
+		|| buffer != t->publication.buffer
+		|| memcmp(&t->publication, t->publication_source, sizeof(t->publication)) != 0
+		|| !t->undo_source->applied_handle.valid
+		|| memcmp(&t->undo_source->applied_handle, &t->undo_handle,
+			sizeof(t->undo_handle)) != 0)
+		return false;
+	mx = t->mx;
+	mx.apply_started = true;
+	mx.stage = CMX_HEAP_STAGE_RECEIPT_APPLIED;
+	if (memcmp(&mx, t->publication_source->plan, sizeof(mx)) != 0)
+		return false;
+	undo = *t->undo_source;
+	memset(&undo.applied_handle, 0, sizeof(undo.applied_handle));
+	if (memcmp(&undo, &t->undo, sizeof(undo)) != 0)
+		return false;
+	if (t->versions_source != NULL) {
+		versions = t->versions;
+		versions.stamped = true;
+		if (memcmp(&versions, t->versions_source, sizeof(versions)) != 0)
+			return false;
+	}
+	if (t->wal_required) {
+		int origin;
+		bool foreign = PageGetLSNOrigin(t->before.data, &origin)
+			&& origin != t->wal_origin;
+
+		if (actual_wal_lsn == InvalidXLogRecPtr
+			|| cluster_node_id != t->wal_origin
+			|| (!foreign && actual_wal_lsn <= PageGetLSN(t->before.data)))
+			return false;
+		PageXLogRecPtrSet(((PageHeader)t->expected.data)->pd_lsn, actual_wal_lsn);
+	} else if (actual_wal_lsn != PageGetLSN(t->before.data))
+		return false;
+	if (memcmp(t->expected.data, BufferGetPage(buffer), BLCKSZ) != 0)
+		return false;
+	t->image.page_lsn = PageGetLSN(t->expected.data);
+	t->state = 2;
+	return true;
+}
+
+/* The native recursive publication owns these source plans through WAL.
+ * Only an independent typed same-page B needs a private delta witness. */
+static ClusterHeapNoRetryBoundaryResult
+cluster_current_mx_chain_apply_boundary(ClusterCurrentMxLockScope *scope,
+	Relation relation, Buffer buffer, HeapTuple root,
+	const ClusterHeapSuccessorProof *next,
+	ClusterUndoRecordPrepareReceipt *receipt,
+	ClusterHeapPreparedUndoTargetPlan *undo,
+	const ClusterUndoRecordTarget *target, void *payload, uint16 payload_len,
+	UBA *uba_out, ClusterHeapCurrentMxExactPublication *publication,
+	RfPageProducerBatchV1 *versions, bool *transition_planned)
+{
+	ClusterHeapBoundaryPreflight checked;
+	ClusterHeapNoRetryBoundaryResult result;
+
+	*transition_planned = false;
+	if (next == NULL || !next->valid || !next->writer_valid || next->history_valid
+		|| ItemPointerGetBlockNumber(&next->tid) != BufferGetBlockNumber(buffer))
+		return cluster_heap_no_retry_boundary_apply(relation, receipt, undo, 1,
+			target, payload, payload_len, uba_out, publication, 1);
+	result = cluster_heap_no_retry_boundary_preflight(relation, receipt, undo, 1,
+		target, payload, payload_len, uba_out, publication, 1, &checked);
+	if (result != CLUSTER_HEAP_BOUNDARY_APPLIED)
+		return result;
+	/* Preflight established the ordinal bounds and original PREPARED mask.
+	 * Seal the independent undo handle before consume clears the receipt. */
+	if (!cluster_current_mx_transition_plan(scope, buffer, root, next, publication,
+			undo, &receipt->ctrc_handles[undo->target_ordinal], versions,
+			RelationNeedsWAL(relation)))
+		return CLUSTER_HEAP_BOUNDARY_REFUSED;
+	*transition_planned = true;
+	result = cluster_heap_no_retry_boundary_apply_preflighted(relation, receipt,
+		undo, 1, target, payload, payload_len, uba_out, publication, 1, &checked);
+	if (result == CLUSTER_HEAP_BOUNDARY_ZERO_APPLY_RETRY) {
+		/* Only the original boundary's proven zero-effect branch may retry.
+		 * It owns reservation requalification; drop just our private witness. */
+		cluster_current_mx_transition_clear(scope);
+		*transition_planned = false;
+	}
+	return result;
+}
+
+/* -1 means no witness applies. A present witness is terminal on its first
+ * consume attempt, including scope/grant/page refusal or ERROR. */
+static int
+cluster_current_mx_transition_consume(Buffer buffer, HeapTuple tuple,
+	const ClusterHeapSuccessorProof *proof, ClusterCurrentMxLockScope *scope)
+{
+	ClusterCurrentMxTransition *t = scope == NULL ? NULL : scope->transition;
+	uint8 state;
+
+	if (t == NULL)
+		return -1;
+	if (t->state == 3 && memcmp(proof, &t->successor, sizeof(*proof)) != 0)
+		return -1; /* A subsequent independently captured edge uses its own gate. */
+	state = t->state;
+	t->state = 4;
+	if (state != 2 || scope->binding_id != t->scope_id
+		|| buffer != t->publication.buffer
+		|| memcmp(proof, &t->successor, sizeof(*proof)) != 0)
+		return 0;
+	cluster_current_mx_lock_scope_require(scope);
+	if (!cluster_current_mx_writer_successor_matches_image(buffer, tuple,
+			proof, scope, &t->image)
+		|| memcmp(t->expected.data, BufferGetPage(buffer), BLCKSZ) != 0)
+		return 0;
+	t->state = 3;
+	return 1;
+}
+
+/* The native caller may unlock for undo reservation/PREPARE after consuming
+ * B. Recheck the exact original image and fresh authority within that hop;
+ * do not consume B again or make its one-use transition replayable. */
+static bool
+cluster_current_mx_chain_successor_recheck(Buffer buffer, HeapTuple tuple,
+	const ClusterHeapSuccessorProof *proof, ClusterCurrentMxLockScope *scope,
+	ClusterCurrentMxChainState *state)
+{
+	ClusterCurrentMxTransition *transition;
+
+	if (state == NULL || !state->successor_continuation) {
+		if (!cluster_current_mx_successor_matches(buffer, tuple, proof, scope))
+			return false;
+		transition = scope == NULL ? NULL : scope->transition;
+		if (state != NULL && proof->writer_valid && transition != NULL
+			&& transition->state == 3
+			&& memcmp(proof, &transition->successor, sizeof(*proof)) == 0) {
+			state->consumed_successor = *proof;
+			state->consumed_image = transition->image;
+			memcpy(state->consumed_page.data, transition->expected.data, BLCKSZ);
+			state->successor_continuation = true;
+		}
+		return true;
+	}
+	return memcmp(proof, &state->consumed_successor, sizeof(*proof)) == 0
+		&& cluster_current_mx_writer_successor_matches_image(buffer, tuple,
+			proof, scope, &state->consumed_image)
+		&& memcmp(state->consumed_page.data, BufferGetPage(buffer), BLCKSZ) == 0;
+}
+
+/* An edge consumes the complete already-validated B once. */
+static bool
+cluster_current_mx_chain_next(ClusterCurrentMxLockScope *scope, HeapTuple tuple,
+	const ClusterCurrentMxHeapResult *current, ClusterCurrentMxOperationState *operation,
+	bool *consumed, ClusterHeapSuccessorProof *next)
+{
+	memset(next, 0, sizeof(*next));
+	cluster_current_mx_lock_scope_require(scope);
+	if (tuple->t_data->t_infomask & HEAP_XMAX_INVALID
+		|| HeapTupleHeaderIndicatesMovedPartitions(tuple->t_data)
+		|| ItemPointerEquals(&tuple->t_self, &tuple->t_data->t_ctid)
+		|| HEAP_XMAX_IS_LOCKED_ONLY(tuple->t_data->t_infomask))
+		return false;
+	if (*consumed || !cluster_current_mx_lock_successor_valid(tuple, current))
+		cluster_current_mx_failclosed(operation, CCMH_FAIL_HOT_PROOF,
+			"the recursive update-chain edge lacks its exact unused successor proof");
+	*next = current->successor_proof;
+	*consumed = true;
+	return true;
+}
+static void
+cluster_current_mx_chain_missing(ClusterCurrentMxLockScope *scope,
+	const ClusterHeapSuccessorProof *expected)
+{
+	if (scope != NULL && expected != NULL && expected->valid) {
+		cluster_current_mx_lock_scope_require(scope);
+		cluster_current_mx_failclosed(NULL, CCMH_FAIL_HOT_PROOF,
+			"the proved recursive successor is absent from the physical fetch");
+	}
+}
+
+static void
+cluster_current_mx_lock_follow_capture(ClusterCurrentMxLockScope *scope,
+	Buffer buffer, HeapTuple tuple, const ClusterCurrentMxHeapResult *current,
+	ClusterCurrentMxHeapFingerprint *before)
+{
+	cluster_current_mx_lock_scope_require(scope);
+	if (!cluster_current_mx_lock_successor_valid(tuple, current)
+		|| !cluster_current_mx_capture(buffer, tuple, before))
+		cluster_current_mx_failclosed(&scope->operation, CCMH_FAIL_HOT_PROOF,
+			"the tuple-lock follow lacks its exact root or successor proof");
+}
+
+static bool
+cluster_current_mx_lock_follow_recheck(ClusterCurrentMxLockScope *scope,
+	Buffer buffer, HeapTuple tuple, const ClusterCurrentMxHeapFingerprint *before,
+	ClusterCurrentMxHeapResult *current)
+{
+	ClusterCurrentMxHeapFingerprint live;
+
+	cluster_current_mx_lock_scope_require(scope);
+	if (!cluster_current_mx_capture(buffer, tuple, &live)
+		|| !cluster_current_mx_capture_equal(before, &live)) {
+		memset(current, 0, sizeof(*current));
+		current->result = TM_BeingModified;
+		cluster_multixact_current_stats_bump(CMX_STAT_ABA_RESTART);
+		cluster_current_mx_memo_purge(&scope->operation);
+		cluster_current_mx_operation_restart(&scope->operation);
+		return false;
+	}
+	return true;
+}
+#endif
 
 /*
  *	heap_lock_tuple - lock a tuple in shared or exclusive mode
@@ -16725,6 +19155,7 @@ heap_lock_tuple_internal(Relation relation, HeapTuple tuple,
 				, const ClusterHeapSuccessorProof *expected_successor
 				, ClusterHeapSuccessorProof *next_successor
 				, char *owned_storage
+				, ClusterCurrentMxLockScope *history_scope
 #endif
 				)
 {
@@ -16762,7 +19193,9 @@ heap_lock_tuple_internal(Relation relation, HeapTuple tuple,
 	UBA			cluster_lock_uba = InvalidUba_init;
 	SCN			cluster_lock_write_scn = InvalidScn;
 	ClusterCurrentMxHeapResult cluster_current_mx;
-	ClusterCurrentMxOperationState cluster_current_mx_operation = {0};
+	ClusterCurrentMxOperationState legacy_operation = {0};
+	ClusterCurrentMxOperationState *operation = history_scope != NULL
+		? &history_scope->operation : &legacy_operation;
 	ClusterCurrentMxStampPlan cluster_current_mx_lock_plan = {0};
 	uint8		cluster_current_mx_lock_header[SizeofHeapTupleHeader]
 		pg_attribute_aligned(MAXIMUM_ALIGNOF);
@@ -16834,13 +19267,14 @@ heap_lock_tuple_internal(Relation relation, HeapTuple tuple,
 
 l3:
 #ifdef USE_PGRAC_CLUSTER
+	cluster_current_mx_lock_scope_require(history_scope);
 	cluster_heap_rebind_locked_tuple(relation, *buffer, tuple, &creation_xmin);
 	if (expected_successor != NULL && expected_successor->valid)
 	{
 		if (!cluster_current_mx_successor_matches(
-				*buffer, tuple, expected_successor))
+				*buffer, tuple, expected_successor, history_scope))
 			cluster_current_mx_failclosed(
-				&cluster_current_mx_operation,
+				operation,
 				CCMH_FAIL_ABA_FENCE,
 				"the update-chain successor no longer matches its full-key proof");
 	}
@@ -16868,7 +19302,7 @@ l3:
 	if (result != TM_BeingModified && result != TM_Updated
 		&& result != TM_Deleted)
 		cluster_current_mx_operation_finish(
-			&cluster_current_mx_operation);
+			operation);
 #endif
 
 	if (result == TM_Invisible)
@@ -16905,11 +19339,20 @@ l3:
 		{
 			ClusterCurrentMxHeapDisposition current_mx_disposition;
 
+			if (history_scope != NULL) {
+				current_mx_disposition = cluster_current_mx_history_authorize(
+					relation, *buffer, tuple, history_scope->actual,
+					&history_scope->admission, GetCurrentTransactionId(),
+					CCM_ACTION_LOCK, mode, false, wait_policy, true,
+					follow_updates, &cluster_current_mx, operation, &vmbuffer);
+				cluster_current_mx_bind_writer_scope(history_scope, &cluster_current_mx);
+			}
+			else
 			current_mx_disposition = cluster_current_mx_authorize(
 				relation, *buffer, tuple, GetCurrentTransactionId(),
 				CCM_ACTION_LOCK, mode, false, wait_policy, true,
 				follow_updates, &cluster_current_mx,
-				&cluster_current_mx_operation, &vmbuffer);
+				operation, &vmbuffer);
 			if (current_mx_disposition == CCMH_RESTART)
 				goto l3;
 			if (current_mx_disposition == CCMH_DECIDED)
@@ -16917,7 +19360,11 @@ l3:
 				if (cluster_current_mx.follow_updated_chain)
 				{
 					TM_Result follow_result;
+					ClusterCurrentMxHeapFingerprint follow_root;
 
+					if (history_scope != NULL)
+						cluster_current_mx_lock_follow_capture(history_scope,
+							*buffer, tuple, &cluster_current_mx, &follow_root);
 					Assert(cluster_current_mx.successor_proof.valid);
 					LockBuffer(*buffer, BUFFER_LOCK_UNLOCK);
 					/* The child must not retain the caller's VM pin. */
@@ -16928,9 +19375,14 @@ l3:
 					}
 					follow_result = heap_lock_updated_tuple_authoritative(
 						relation, &cluster_current_mx.successor_proof,
-						GetCurrentTransactionId(), mode);
+						GetCurrentTransactionId(), mode, history_scope);
 					heap_lock_tuple_buffer(relation, *buffer, tuple, &creation_xmin, &vmbuffer);
-					if (xmax_infomask_changed(tuple->t_data->t_infomask,
+					if (history_scope != NULL) {
+						if (!cluster_current_mx_lock_follow_recheck(history_scope,
+								*buffer, tuple, &follow_root, &cluster_current_mx))
+							goto l3;
+					}
+					else if (xmax_infomask_changed(tuple->t_data->t_infomask,
 											 infomask)
 						|| !TransactionIdEquals(
 							HeapTupleHeaderGetRawXmax(tuple->t_data), xwait)
@@ -16940,19 +19392,21 @@ l3:
 						cluster_multixact_current_stats_bump(
 							CMX_STAT_ABA_RESTART);
 						cluster_current_mx_operation_restart(
-							&cluster_current_mx_operation);
+							operation);
 						goto l3;
 					}
 					if (follow_result != TM_Ok)
 					{
 						cluster_current_mx_operation_finish(
-							&cluster_current_mx_operation);
+							operation);
 						result = follow_result;
+						if (history_scope != NULL)
+							cluster_current_mx_handled = true;
 						goto failed;
 					}
 				}
 				cluster_current_mx_operation_finish(
-					&cluster_current_mx_operation);
+					operation);
 				cluster_current_mx_handled = true;
 				cluster_current_mx_recomposed = cluster_current_mx.result == TM_Ok;
 				result = cluster_current_mx.result;
@@ -16960,10 +19414,10 @@ l3:
 			}
 
 			cluster_current_mx_operation_finish(
-				&cluster_current_mx_operation);
+				operation);
 			current_mx_disposition = cluster_current_mx_compose_remote_single(
 				*buffer, tuple, GetCurrentTransactionId(), mode, false,
-				&cluster_current_mx, &cluster_current_mx_operation, relation, &vmbuffer);
+				&cluster_current_mx, operation, relation, &vmbuffer);
 			if (current_mx_disposition == CCMH_RESTART)
 				goto l3;
 			if (current_mx_disposition == CCMH_DECIDED)
@@ -16974,7 +19428,7 @@ l3:
 				goto failed;
 			}
 			cluster_current_mx_operation_finish(
-				&cluster_current_mx_operation);
+				operation);
 		}
 
 		/*
@@ -17189,7 +19643,11 @@ l3:
 					res = heap_lock_updated_tuple(relation,
 												  infomask, xwait, &t_ctid,
 												  GetCurrentTransactionId(),
-												  mode);
+												  mode
+#ifdef USE_PGRAC_CLUSTER
+											 , history_scope
+#endif
+											 );
 					if (res != TM_Ok)
 					{
 						result = res;
@@ -17583,7 +20041,11 @@ l3:
 				res = heap_lock_updated_tuple(relation,
 											  infomask, xwait, &t_ctid,
 											  GetCurrentTransactionId(),
-											  mode);
+											  mode
+#ifdef USE_PGRAC_CLUSTER
+											 , history_scope
+#endif
+											 );
 				if (res != TM_Ok)
 				{
 					result = res;
@@ -17654,25 +20116,17 @@ failed:
 			   !(tuple->t_data->t_infomask & HEAP_XMAX_INVALID));
 		Assert(result != TM_Updated ||
 			   !ItemPointerEquals(&tuple->t_self, &tuple->t_data->t_ctid));
-		tmfd->ctid = tuple->t_data->t_ctid;
 #ifdef USE_PGRAC_CLUSTER
-		if (cluster_current_mx_handled)
-		{
-			tmfd->xmax = cluster_current_mx.authoritative_updater;
-			if (next_successor != NULL
-				&& cluster_current_mx.successor_proof.valid)
-				*next_successor = cluster_current_mx.successor_proof;
-		}
-		else if (cluster_peer_mode_enabled()
-				 && (tuple->t_data->t_infomask & HEAP_XMAX_IS_MULTI))
-			tmfd->xmax = InvalidTransactionId;
-		else
-#endif
+		cluster_current_mx_lock_failure(tuple, result, cluster_current_mx_handled,
+			&cluster_current_mx, operation, tmfd, next_successor);
+#else
+		tmfd->ctid = tuple->t_data->t_ctid;
 		tmfd->xmax = HeapTupleHeaderGetUpdateXid(tuple->t_data);
 		if (result == TM_SelfModified)
 			tmfd->cmax = HeapTupleHeaderGetCmax(tuple->t_data);
 		else
 			tmfd->cmax = InvalidCommandId;
+#endif
 		goto out_locked;
 	}
 
@@ -18007,7 +20461,7 @@ failed:
 				&cluster_current_mx_lock_plan, &xid,
 				&new_infomask, &new_infomask2))
 		{
-			cluster_current_mx_operation_restart(&cluster_current_mx_operation);
+			cluster_current_mx_operation_restart(operation);
 			goto l3;
 		}
 		if (new_infomask != expected_infomask
@@ -18034,7 +20488,7 @@ failed:
 		if (!cluster_heap_vm_tuple_writer_lock(&vmbuffer, cluster_page_versioned,
 				&cluster_vm_state, &cluster_vm_context, &cluster_current_mx_lock_plan)) {
 			cluster_current_mx_stamp_cancel(&cluster_current_mx_lock_plan);
-			cluster_current_mx_operation_restart(&cluster_current_mx_operation);
+			cluster_current_mx_operation_restart(operation);
 			cluster_did_lock_stamp = false;
 			cluster_lock_needs_itl_slot = false;
 			cluster_lock_undo_ready = false;
@@ -18170,6 +20624,7 @@ failed:
 				mx_publication_count = 1;
 		}
 
+		cluster_current_mx_lock_scope_require(history_scope);
 		boundary_result = zero_apply_retry
 			? CLUSTER_HEAP_BOUNDARY_ZERO_APPLY_RETRY
 			: cluster_heap_no_retry_boundary_apply(
@@ -18193,7 +20648,7 @@ failed:
 				vm_locked = false;
 			}
 			cluster_current_mx_stamp_cancel(&cluster_current_mx_lock_plan);
-			cluster_current_mx_operation_restart(&cluster_current_mx_operation);
+			cluster_current_mx_operation_restart(operation);
 			cluster_did_lock_stamp = false;
 			cluster_lock_needs_itl_slot = false;
 			cluster_lock_undo_ready = false;
@@ -18523,7 +20978,7 @@ heap_lock_tuple(Relation relation, HeapTuple tuple,
 	return heap_lock_tuple_internal(relation, tuple, cid, mode, wait_policy,
 		follow_updates, buffer, tmfd
 #ifdef USE_PGRAC_CLUSTER
-		, expected_successor, next_successor, NULL
+		, expected_successor, next_successor, NULL, NULL
 #endif
 		);
 }
@@ -18536,8 +20991,88 @@ cluster_heap_lock_tuple_owned(Relation relation, HeapTuple tuple,
 	ClusterHeapSuccessorProof *next_successor, char storage[BLCKSZ])
 {
 	return heap_lock_tuple_internal(relation, tuple, cid, mode, wait_policy,
-		follow_updates, buffer, tmfd, expected_successor, next_successor, storage);
+		follow_updates, buffer, tmfd, expected_successor, next_successor, storage, NULL);
 }
+
+ClusterCurrentMxLockScope *
+cluster_heap_lock_history_scope_begin(Snapshot actual)
+{
+	ClusterCurrentMxLockScope *scope = palloc0(sizeof(*scope));
+
+	PG_TRY();
+	{
+		cluster_current_mx_lock_scope_begin(scope, actual);
+	}
+	PG_CATCH();
+	{
+		cluster_current_mx_lock_scope_end(scope);
+		pfree(scope);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	return scope;
+}
+
+void
+cluster_heap_lock_history_scope_end(ClusterCurrentMxLockScope *scope)
+{
+	if (scope == NULL)
+		return;
+	cluster_current_mx_lock_scope_end(scope);
+	pfree(scope);
+}
+
+/* The enclosing TableAM or standalone wrapper owns scope cleanup. */
+TM_Result
+cluster_heap_lock_tuple_history_in_scope(Relation relation, HeapTuple tuple,
+	CommandId cid, LockTupleMode mode, LockWaitPolicy wait_policy, bool follow_updates,
+	Buffer *buffer, TM_FailureData *tmfd, const ClusterHeapSuccessorProof *expected_successor,
+	ClusterHeapSuccessorProof *next_successor, char storage[BLCKSZ],
+	ClusterCurrentMxLockScope *scope)
+{
+	TM_Result result;
+
+	if (scope == NULL)
+		cluster_current_mx_failclosed(NULL, CCMH_FAIL_MEMBER_PROOF,
+			"the tuple-lock history scope is absent");
+	cluster_current_mx_lock_scope_require(scope);
+	cluster_current_mx_operation_finish(&scope->operation);
+	result = heap_lock_tuple_internal(relation, tuple, cid, mode, wait_policy,
+		follow_updates, buffer, tmfd, expected_successor, next_successor, storage, scope);
+	cluster_current_mx_lock_scope_require(scope);
+	cluster_current_mx_operation_finish(&scope->operation);
+	return result;
+}
+
+/* Standalone entry owns the same bracket used by the whole TableAM walk. */
+TM_Result
+cluster_heap_lock_tuple_history_owned(Relation relation, HeapTuple tuple,
+	CommandId cid, LockTupleMode mode, LockWaitPolicy wait_policy, bool follow_updates,
+	Buffer *buffer, TM_FailureData *tmfd, const ClusterHeapSuccessorProof *expected_successor,
+	ClusterHeapSuccessorProof *next_successor, char storage[BLCKSZ], Snapshot actual)
+{
+	ClusterCurrentMxLockScope *volatile scope = NULL;
+	volatile TM_Result result = TM_BeingModified;
+	volatile bool completed = false;
+
+	PG_TRY();
+	{
+		scope = cluster_heap_lock_history_scope_begin(actual);
+		result = cluster_heap_lock_tuple_history_in_scope(relation, tuple, cid, mode,
+			wait_policy, follow_updates, buffer, tmfd, expected_successor,
+			next_successor, storage, scope);
+		completed = true;
+	}
+	PG_FINALLY();
+	{
+		if (!completed && next_successor != NULL)
+			memset(next_successor, 0, sizeof(*next_successor));
+		cluster_heap_lock_history_scope_end(scope);
+	}
+	PG_END_TRY();
+	return result;
+}
+
 #endif
 
 /*
@@ -18980,6 +21515,8 @@ heap_lock_updated_tuple_rec(Relation rel, TransactionId priorXmax,
 #ifdef USE_PGRAC_CLUSTER
 							, TransactionId canonical_xid
 							, const ClusterHeapSuccessorProof *initial_successor
+							, ClusterCurrentMxLockScope *history_scope
+							, ClusterCurrentMxChainState *history_state
 #endif
 							)
 {
@@ -19017,6 +21554,10 @@ heap_lock_updated_tuple_rec(Relation rel, TransactionId priorXmax,
 	ClusterUndoRecordPrepareReceipt cluster_chain_receipt = {0};
 	ClusterCtrcReceiptHandle cluster_chain_ctrc_handle = {0};
 	ClusterHeapSuccessorProof expected_successor;
+	ClusterHeapPreparedUndoTargetPlan cluster_chain_undo_plan;
+	ClusterHeapCurrentMxExactPublication cluster_chain_mx_publication;
+	bool cluster_chain_transition_planned = false;
+	XLogRecPtr cluster_chain_wal_return = InvalidXLogRecPtr;
 #endif
 
 	ItemPointerCopy(tid, &tupid);
@@ -19037,6 +21578,16 @@ heap_lock_updated_tuple_rec(Relation rel, TransactionId priorXmax,
 
 	for (;;)
 	{
+#ifdef USE_PGRAC_CLUSTER
+		if (history_state != NULL) {
+			cluster_current_mx_operation_finish(&history_state->operation);
+			cluster_current_mx_stamp_cancel(&history_state->plan);
+			cluster_current_mx_history_batch_release(&history_state->history);
+			memset(&history_state->plan, 0, sizeof(history_state->plan));
+			history_state->successor_continuation = false;
+			cluster_current_mx_lock_scope_require(history_scope);
+		}
+#endif
 		creation_xmin = InvalidTransactionId;
 		new_infomask = 0;
 		new_xmax = InvalidTransactionId;
@@ -19046,6 +21597,8 @@ heap_lock_updated_tuple_rec(Relation rel, TransactionId priorXmax,
 #ifdef USE_PGRAC_CLUSTER
 		Assert(!cluster_chain_receipt_owned);
 		cluster_chain_lock_stamp = false;
+		cluster_chain_transition_planned = false;
+		cluster_chain_wal_return = InvalidXLogRecPtr;
 		cluster_chain_needs_itl = false;
 		cluster_chain_vm_locked = false;
 		MemSet(&cluster_chain_vm_context, 0, sizeof(cluster_chain_vm_context));
@@ -19074,6 +21627,9 @@ heap_lock_updated_tuple_rec(Relation rel, TransactionId priorXmax,
 			 * chain, and there's no further tuple to lock: return success to
 			 * caller.
 			 */
+#ifdef USE_PGRAC_CLUSTER
+			cluster_current_mx_chain_missing(history_scope, &expected_successor);
+#endif
 			result = TM_Ok;
 			goto out_unlocked;
 		}
@@ -19085,6 +21641,18 @@ heap_lock_updated_tuple_rec(Relation rel, TransactionId priorXmax,
 l4:
 		/* Retry entry owns neither heap nor VM content locks. */
 		CHECK_FOR_INTERRUPTS();
+#ifdef USE_PGRAC_CLUSTER
+		if (history_state != NULL) {
+			cluster_current_mx_stamp_cancel(&history_state->plan);
+			history_state->handled = false;
+			history_state->edge_consumed = false;
+			history_state->next_ready = false;
+			memset(&history_state->next, 0, sizeof(history_state->next));
+			if (history_state->history == NULL)
+				memset(&history_state->current, 0, sizeof(history_state->current));
+			cluster_current_mx_lock_scope_require(history_scope);
+		}
+#endif
 
 		/*
 		 * Before locking the buffer, pin the visibility map page if it
@@ -19127,8 +21695,8 @@ l4:
 
 #ifdef USE_PGRAC_CLUSTER
 		if (expected_successor.valid
-			&& !cluster_current_mx_successor_matches(
-				buf, &mytup, &expected_successor))
+			&& !cluster_current_mx_chain_successor_recheck(
+				buf, &mytup, &expected_successor, history_scope, history_state))
 			cluster_current_mx_failclosed(
 				NULL,
 				CCMH_FAIL_ABA_FENCE,
@@ -19139,7 +21707,11 @@ l4:
 		 * Check the tuple XMIN against prior XMAX, if any.  If we reached the
 		 * end of the chain, we're done, so return success.
 		 */
-		if (TransactionIdIsValid(priorXmax) &&
+		if (
+#ifdef USE_PGRAC_CLUSTER
+			!(history_scope != NULL && expected_successor.valid) &&
+#endif
+			TransactionIdIsValid(priorXmax) &&
 			!TransactionIdEquals(HeapTupleHeaderGetXmin(mytup.t_data),
 								 priorXmax))
 		{
@@ -19189,21 +21761,32 @@ l4:
 		xmax = HeapTupleHeaderGetRawXmax(mytup.t_data);
 
 #ifdef USE_PGRAC_CLUSTER
-		/*
-		 * The first successor may be consumed from the explicit full-key
-		 * handoff above.  A further current MultiXact on that successor is a
-		 * new authority operation; this recursive native walker has no heap
-		 * result channel for a second descriptor/proof set.  Fail closed
-		 * before any GetMultiXactIdMembers call instead of reducing that hop
-		 * to a raw updater xid.
-		 */
-		if (cluster_peer_mode_enabled()
-			&& !(old_infomask & HEAP_XMAX_INVALID)
-			&& (old_infomask & HEAP_XMAX_IS_MULTI))
-			cluster_current_mx_failclosed(
-				NULL,
-				CCMH_FAIL_HOT_PROOF,
-				"a recursive update-chain hop carries an unproven current MultiXact");
+		if (history_state != NULL) {
+			ClusterCurrentMxHeapDisposition disposition;
+
+			disposition = cluster_current_mx_chain_hop_authorize(history_scope, rel, buf,
+				&mytup, xid, mode, history_state, &vmbuffer);
+			if (disposition == CCMH_RESTART) {
+				LockBuffer(buf, BUFFER_LOCK_UNLOCK);
+				goto l4;
+			}
+			if (disposition == CCMH_DECIDED) {
+				history_state->handled = true;
+				result = history_state->current.result;
+				if (result == TM_SelfModified)
+					goto next;
+				if (result == TM_Updated || result == TM_Deleted)
+					goto out_locked;
+				if (result != TM_Ok)
+					cluster_current_mx_failclosed(&history_state->operation,
+						CCMH_FAIL_RECOMPOSE, "the recursive history decision cannot publish a lock");
+				goto history_compute;
+			}
+		}
+		/* NULL scope retains the original current-MX guard. A scoped
+		 * current MX also cannot fall through on NOT_APPLICABLE. */
+		(void)cluster_current_mx_chain_authorize(NULL, rel, buf, &mytup,
+			xid, mode, NULL, NULL, NULL, &vmbuffer);
 
 		/*
 		 * PGRAC: spec-7.1a D5 -- the same foreign-class floor for the chain
@@ -19393,6 +21976,15 @@ l4:
 		}
 
 		/* compute the new Xmax and infomask values for the tuple ... */
+#ifdef USE_PGRAC_CLUSTER
+history_compute:
+		if (history_state != NULL && history_state->handled) {
+			if (!cluster_current_mx_stamp_hint_bits(&history_state->current,
+					xid, CCMH_STAMP_TEMP_LOCK, mode, &new_infomask, &new_infomask2))
+				cluster_current_mx_failclosed(&history_state->operation,
+					CCMH_FAIL_RECOMPOSE, "the recursive lock has no normalized member set");
+		} else
+#endif
 		compute_new_xmax_infomask(xmax, old_infomask, mytup.t_data->t_infomask2,
 								  xid, mode, false,
 								  &new_xmax, &new_infomask, &new_infomask2);
@@ -19405,13 +21997,17 @@ l4:
 		 */
 		cluster_chain_needs_itl = cluster_itl_lock_path_enabled(rel)
 			&& PageHasItl(BufferGetPage(buf));
+		if (history_state != NULL && history_state->handled && !cluster_chain_needs_itl)
+			cluster_current_mx_failclosed(&history_state->operation, CCMH_FAIL_RECOMPOSE,
+				"the recursive current-MX lock lacks its original ITL receipt path");
 		if (cluster_chain_needs_itl)
 		{
 			ClusterHeapPreparedUndoResult undo_result;
 			bool targets_invalidated;
 			bool content_unlocked = false;
 
-			if (new_infomask & HEAP_XMAX_IS_MULTI)
+			if ((new_infomask & HEAP_XMAX_IS_MULTI)
+				&& !(history_state != NULL && history_state->handled))
 			{
 				cluster_itl_bump_multixact_lock_reject_count();
 				ereport(ERROR,
@@ -19458,6 +22054,8 @@ l4:
 							 errmsg("cluster undo reservation failed before update-chain lock"),
 							 cluster_heap_undo_receipt_errdetail(false)));
 				cluster_chain_receipt_owned = true;
+				if (history_scope == NULL)
+					heap_lock_tuple_buffer(rel, buf, &mytup, &creation_xmin, &vmbuffer);
 				goto l4;
 			}
 
@@ -19500,6 +22098,8 @@ l4:
 										   cluster_node_id)));
 					cluster_chain_receipt_owned = requalified == CLUSTER_UNDO_RECORD_PREPARE_READY;
 				}
+				if (history_scope == NULL)
+					heap_lock_tuple_buffer(rel, buf, &mytup, &creation_xmin, &vmbuffer);
 				goto l4;
 			}
 			if (undo_result != CLUSTER_HEAP_PREPARED_UNDO_READY)
@@ -19513,15 +22113,43 @@ l4:
 								   cluster_node_id)));
 			}
 
+			if (history_state != NULL && history_state->handled) {
+				uint16 expected_mask = new_infomask;
+				uint16 expected_mask2 = new_infomask2;
+
+				if (!cluster_current_mx_stamp_prepare_existing(rel, buf, &mytup,
+						&history_state->current, xid, CCMH_STAMP_TEMP_LOCK, mode,
+						&history_state->plan, &new_xmax, &new_infomask, &new_infomask2)) {
+					cluster_current_mx_operation_restart(&history_state->operation);
+					LockBuffer(buf, BUFFER_LOCK_UNLOCK);
+					goto l4;
+				}
+				if (new_infomask != expected_mask || new_infomask2 != expected_mask2)
+					cluster_current_mx_failclosed(&history_state->operation,
+						CCMH_FAIL_RECOMPOSE, "the recursive normalized lock hint plan changed");
+			}
+
 			if (PageIsAllVisible(BufferGetPage(buf))
 				&& BufferIsValid(vmbuffer)
 				&& (!cluster_page_versioned
 					|| cluster_heap_lock_vm_needs_clear(rel, block, vmbuffer)))
 			{
-				if (!cluster_heap_vm_mutation_lock(&vmbuffer, cluster_page_versioned,
-						&cluster_chain_vm_state, &cluster_chain_vm_context))
+				ResourceXAuxiliaryAcquireContext *vm_context
+					= history_state != NULL && history_state->handled && !cluster_page_versioned
+						? &history_state->vm_context : &cluster_chain_vm_context;
+				bool vm_locked = history_state != NULL && history_state->handled
+					? cluster_heap_vm_tuple_writer_lock(&vmbuffer, cluster_page_versioned,
+						&cluster_chain_vm_state, vm_context, &history_state->plan)
+					: cluster_heap_vm_mutation_lock(&vmbuffer, cluster_page_versioned,
+						&cluster_chain_vm_state, vm_context);
+
+				if (!vm_locked)
 				{
 					/* Retry from the unlocked tuple check before receipt APPLY. */
+					if (history_state != NULL && history_state->handled) {
+						cluster_current_mx_stamp_cancel(&history_state->plan);
+						cluster_current_mx_operation_restart(&history_state->operation);
+					}
 					LockBuffer(buf, BUFFER_LOCK_UNLOCK);
 					if (cluster_page_versioned)
 					{
@@ -19535,7 +22163,7 @@ l4:
 						}
 					}
 					else
-						cluster_heap_vm_barrier_warm(&vmbuffer, NULL, &cluster_chain_vm_context);
+						cluster_heap_vm_barrier_warm(&vmbuffer, NULL, vm_context);
 					goto l4;
 				}
 				cluster_chain_vm_locked = true;
@@ -19557,14 +22185,15 @@ l4:
 			}
 
 			{
-				ClusterHeapPreparedUndoTargetPlan undo_plan;
+				uint8 mx_count = 0;
 				ClusterUndoRecordTarget undo_target;
 				ClusterHeapNoRetryBoundaryResult boundary_result;
 				ClusterHeapPreparedUndoResult plan_result;
 				UndoItlPayload undo_payload;
 				UBA undo_uba = InvalidUba_init;
 
-				MemSet(&undo_plan, 0, sizeof(undo_plan));
+				MemSet(&cluster_chain_undo_plan, 0, sizeof(cluster_chain_undo_plan));
+				MemSet(&cluster_chain_mx_publication, 0, sizeof(cluster_chain_mx_publication));
 				MemSet(&undo_target, 0, sizeof(undo_target));
 				MemSet(&undo_payload, 0, sizeof(undo_payload));
 				undo_target.locator
@@ -19583,17 +22212,53 @@ l4:
 				plan_result = cluster_heap_itl_plan_prepared_undo_target(
 					rel, buf, &mytup, canonical_xid, true, false,
 					&cluster_chain_receipt, 0, &undo_payload,
-					sizeof(undo_payload), &undo_plan);
+					sizeof(undo_payload), &cluster_chain_undo_plan);
 				if (plan_result
 					== CLUSTER_HEAP_PREPARED_UNDO_RETRY_REQUIRED)
 					boundary_result = CLUSTER_HEAP_BOUNDARY_ZERO_APPLY_RETRY;
 				else if (plan_result != CLUSTER_HEAP_PREPARED_UNDO_READY)
 					boundary_result = CLUSTER_HEAP_BOUNDARY_REFUSED;
-				else
-					boundary_result = cluster_heap_no_retry_boundary_apply(
-						rel, &cluster_chain_receipt, &undo_plan, 1,
-						&undo_target, &undo_payload, sizeof(undo_payload),
-						&undo_uba, NULL, 0);
+				else {
+					bool exact = true;
+
+					if (history_state != NULL && history_state->handled) {
+						if (!cluster_current_mx_chain_plan_header(&mytup, new_xmax,
+								new_infomask, new_infomask2, history_state->header))
+							cluster_current_mx_failclosed(&history_state->operation,
+								CCMH_FAIL_RECOMPOSE, "the recursive LOCK_UPDATED header is invalid");
+						{
+							HeapTupleData planned = mytup;
+
+							planned.t_data = (HeapTupleHeader)history_state->header;
+							(void)cluster_current_mx_chain_next(history_scope, &planned,
+								&history_state->current, &history_state->operation,
+								&history_state->edge_consumed, &history_state->next);
+							history_state->next_ready = true;
+						}
+						exact = cluster_current_mx_stamp_prepare_exact_publication(rel, buf,
+							ItemPointerGetOffsetNumber(&mytup.t_self),
+							PageGetItemId(BufferGetPage(buf), ItemPointerGetOffsetNumber(&mytup.t_self)),
+							history_state->header, &history_state->plan, &cluster_chain_mx_publication);
+						mx_count = exact ? 1 : 0;
+					}
+					cluster_current_mx_lock_scope_require(history_scope);
+					cluster_chain_wal_return = PageGetLSN(BufferGetPage(buf));
+					if (!exact)
+						boundary_result = CLUSTER_HEAP_BOUNDARY_ZERO_APPLY_RETRY;
+					else if (mx_count != 0)
+						boundary_result = cluster_current_mx_chain_apply_boundary(
+							history_scope, rel, buf, &mytup, &history_state->next,
+							&cluster_chain_receipt, &cluster_chain_undo_plan,
+							&undo_target, &undo_payload, sizeof(undo_payload),
+							&undo_uba, &cluster_chain_mx_publication,
+							cluster_page_versioned ? &cluster_page_versions : NULL,
+							&cluster_chain_transition_planned);
+					else
+						boundary_result = cluster_heap_no_retry_boundary_apply(
+							rel, &cluster_chain_receipt, &cluster_chain_undo_plan, 1,
+							&undo_target, &undo_payload, sizeof(undo_payload),
+							&undo_uba, NULL, 0);
+				}
 
 				if (boundary_result
 					== CLUSTER_HEAP_BOUNDARY_ZERO_APPLY_RETRY)
@@ -19604,6 +22269,10 @@ l4:
 					{
 						LockBuffer(vmbuffer, BUFFER_LOCK_UNLOCK);
 						cluster_chain_vm_locked = false;
+					}
+					if (history_state != NULL) {
+						cluster_current_mx_stamp_cancel(&history_state->plan);
+						cluster_current_mx_operation_restart(&history_state->operation);
 					}
 					LockBuffer(buf, BUFFER_LOCK_UNLOCK);
 					if (cluster_heap_read_needs_copy(rel) && BufferIsValid(vmbuffer))
@@ -19621,6 +22290,8 @@ l4:
 												  cluster_undo_record_receipt_last_reason(),
 												  cluster_node_id)));
 					cluster_chain_receipt_owned = requalified == CLUSTER_UNDO_RECORD_PREPARE_READY;
+					if (history_scope == NULL)
+						heap_lock_tuple_buffer(rel, buf, &mytup, &creation_xmin, &vmbuffer);
 					goto l4;
 				}
 				if (boundary_result != CLUSTER_HEAP_BOUNDARY_APPLIED)
@@ -19640,10 +22311,10 @@ l4:
 						 errdetail("PGRAC_FAMILY=UNDO_RECEIPT PGRAC_REASON=CALLER_CAUSE_UNPROVEN "
 								   "PGRAC_NODE=%d PGRAC_ATTEMPT=0 ",
 								   cluster_node_id)));
-				cluster_chain_slot_idx = undo_plan.slot_index;
-				cluster_chain_write_scn = undo_plan.write_scn;
+				cluster_chain_slot_idx = cluster_chain_undo_plan.slot_index;
+				cluster_chain_write_scn = cluster_chain_undo_plan.write_scn;
 				cluster_chain_uba = undo_uba;
-				cluster_chain_ctrc_handle = undo_plan.applied_handle;
+				cluster_chain_ctrc_handle = cluster_chain_undo_plan.applied_handle;
 				cluster_chain_lock_stamp = true;
 			}
 		}
@@ -19709,12 +22380,20 @@ l4:
 		}
 #endif
 
-		/* ... and set them */
-		HeapTupleHeaderSetXmax(mytup.t_data, new_xmax);
-		mytup.t_data->t_infomask &= ~HEAP_XMAX_BITS;
-		mytup.t_data->t_infomask2 &= ~HEAP_KEYS_UPDATED;
-		mytup.t_data->t_infomask |= new_infomask;
-		mytup.t_data->t_infomask2 |= new_infomask2;
+		/* ... and set them. Typed publication applies exactly the bytes
+		 * bound to its descriptor receipts; LOCK_UPDATED retains the edge. */
+#ifdef USE_PGRAC_CLUSTER
+		if (history_state != NULL && history_state->handled)
+			memcpy(mytup.t_data, history_state->header, SizeofHeapTupleHeader);
+		else
+#endif
+		{
+			HeapTupleHeaderSetXmax(mytup.t_data, new_xmax);
+			mytup.t_data->t_infomask &= ~HEAP_XMAX_BITS;
+			mytup.t_data->t_infomask2 &= ~HEAP_KEYS_UPDATED;
+			mytup.t_data->t_infomask |= new_infomask;
+			mytup.t_data->t_infomask2 |= new_infomask2;
+		}
 
 #ifdef USE_PGRAC_CLUSTER
 		/*
@@ -19791,6 +22470,9 @@ l4:
 			}
 #endif
 			recptr = XLogInsert(RM_HEAP2_ID, XLOG_HEAP2_LOCK_UPDATED);
+#ifdef USE_PGRAC_CLUSTER
+			cluster_chain_wal_return = recptr; /* Actual return, never a recapture. */
+#endif
 
 			PageSetLSN(page, recptr);
 #ifdef USE_PGRAC_CLUSTER
@@ -19802,6 +22484,9 @@ l4:
 		END_CRIT_SECTION();
 
 #ifdef USE_PGRAC_CLUSTER
+		if (!cluster_chain_transition_planned
+			&& history_state != NULL && history_state->handled)
+			cluster_current_mx_stamp_published(&history_state->plan);
 		if (cluster_chain_vm_locked)
 		{
 			LockBuffer(vmbuffer, BUFFER_LOCK_UNLOCK);
@@ -19830,6 +22515,18 @@ l4:
 					&cluster_chain_ctrc_handle),
 				cluster_page_versioned ? &cluster_page_identity : NULL);
 		}
+		if (cluster_chain_transition_planned) {
+			/* Retain the original APPLIED handle's census duty even if the
+			 * completion's scope check raises ERROR. Source plans remain live
+			 * until this comparison, before stamp_published retires the MX. */
+			bool completed = cluster_current_mx_transition_complete(
+				history_scope, buf, true, cluster_chain_wal_return);
+
+			cluster_current_mx_stamp_published(&history_state->plan);
+			if (!completed)
+				cluster_current_mx_failclosed(&history_state->operation,
+					CCMH_FAIL_RECOMPOSE, "the recursive publication delta is unproven");
+		}
 #endif
 
 next:
@@ -19844,6 +22541,25 @@ next:
 					 errdetail("PGRAC_FAMILY=UNDO_RECEIPT PGRAC_REASON=CALLER_CAUSE_UNPROVEN "
 							   "PGRAC_NODE=%d PGRAC_ATTEMPT=0 ",
 							   cluster_node_id)));
+		if (history_state != NULL && history_state->handled) {
+			/* SELF has no publication; every publishing hop already checked
+			 * its planned edge before APPLY. Consume that saved edge once. */
+			if (!history_state->next_ready) {
+				(void)cluster_current_mx_chain_next(history_scope, &mytup,
+					&history_state->current, &history_state->operation,
+					&history_state->edge_consumed, &history_state->next);
+				history_state->next_ready = true;
+			}
+			expected_successor = history_state->next;
+			if (!expected_successor.valid) {
+				result = TM_Ok;
+				goto out_locked;
+			}
+			priorXmax = expected_successor.updater_xid;
+			tupid = expected_successor.tid;
+			UnlockReleaseBuffer(buf);
+			continue;
+		}
 #endif
 		/* if we find the end of update chain, we're done. */
 		if (mytup.t_data->t_infomask & HEAP_XMAX_INVALID ||
@@ -19899,6 +22615,41 @@ out_unlocked:
 	return result;
 }
 
+#ifdef USE_PGRAC_CLUSTER
+/* One reusable per-walk state lives across setjmp; the enclosing scope owns
+ * Snapshot/admission, while this bracket owns recursive operations/receipts. */
+static TM_Result
+heap_lock_updated_tuple_rec_scoped(Relation rel, TransactionId prior_xmax,
+	const ItemPointerData *tid, TransactionId xid, LockTupleMode mode,
+	TransactionId canonical_xid, const ClusterHeapSuccessorProof *successor,
+	ClusterCurrentMxLockScope *scope)
+{
+	ClusterCurrentMxChainState *state;
+	volatile TM_Result result = TM_BeingModified;
+
+	if (scope == NULL)
+		return heap_lock_updated_tuple_rec(rel, prior_xmax, tid, xid, mode,
+			canonical_xid, successor, NULL, NULL);
+	state = palloc0(sizeof(*state));
+	PG_TRY();
+	{
+		cluster_current_mx_lock_scope_require(scope);
+		result = heap_lock_updated_tuple_rec(rel, prior_xmax, tid, xid, mode,
+			canonical_xid, successor, scope, state);
+		cluster_current_mx_lock_scope_require(scope);
+	}
+	PG_FINALLY();
+	{
+		cluster_current_mx_operation_finish(&state->operation);
+		cluster_current_mx_stamp_cancel(&state->plan);
+		cluster_current_mx_history_batch_release(&state->history);
+		pfree(state);
+	}
+	PG_END_TRY();
+	return result;
+}
+#endif
+
 /*
  * heap_lock_updated_tuple
  *		Follow update chain when locking an updated tuple, acquiring locks (row
@@ -19929,7 +22680,11 @@ heap_lock_updated_tuple(Relation rel,
 						uint16 prior_infomask,
 						TransactionId prior_raw_xmax,
 						const ItemPointerData *prior_ctid,
-						TransactionId xid, LockTupleMode mode)
+						TransactionId xid, LockTupleMode mode
+#ifdef USE_PGRAC_CLUSTER
+						, ClusterCurrentMxLockScope *history_scope
+#endif
+						)
 {
 	/*
 	 * If the tuple has moved into another partition (effectively a delete)
@@ -19983,12 +22738,12 @@ heap_lock_updated_tuple(Relation rel,
 
 		prior_xmax = (prior_infomask & HEAP_XMAX_IS_MULTI) ?
 			MultiXactIdGetUpdateXid(prior_raw_xmax, prior_infomask) : prior_raw_xmax;
-		return heap_lock_updated_tuple_rec(rel, prior_xmax, prior_ctid, xid, mode
 #ifdef USE_PGRAC_CLUSTER
-										   , canonical_xid
-										   , NULL
+		return heap_lock_updated_tuple_rec_scoped(rel, prior_xmax, prior_ctid,
+			xid, mode, canonical_xid, NULL, history_scope);
+#else
+		return heap_lock_updated_tuple_rec(rel, prior_xmax, prior_ctid, xid, mode);
 #endif
-										   );
 	}
 
 	/* nothing to lock */
@@ -20004,7 +22759,7 @@ heap_lock_updated_tuple(Relation rel,
 static TM_Result
 heap_lock_updated_tuple_authoritative(
 	Relation rel, const ClusterHeapSuccessorProof *successor,
-	TransactionId xid, LockTupleMode mode)
+	TransactionId xid, LockTupleMode mode, ClusterCurrentMxLockScope *history_scope)
 {
 	ClusterCanonicalTxnBinding canonical_binding = {0};
 	TransactionId canonical_xid;
@@ -20024,9 +22779,9 @@ heap_lock_updated_tuple_authoritative(
 				 errmsg("canonical ACTIVE publication failed before authoritative update-chain lock")));
 
 	MultiXactIdSetOldestMember();
-	return heap_lock_updated_tuple_rec(
+	return heap_lock_updated_tuple_rec_scoped(
 		rel, successor->updater_xid, &successor->tid, xid, mode,
-		canonical_xid, successor);
+		canonical_xid, successor, history_scope);
 }
 #endif
 

@@ -18,6 +18,8 @@
  *
  *	Modified by: SqlRush <sqlrush@gmail.com>
  *	Reconcile prepared undo ownership after abort releases LWLocks.
+ *	Finish live savepoint rollback before native child abort publication.
+ *	Spec: 2026-10-26-pre2-p013-full-savepoint-design.md
  *	Defer DROP SPACE dirty marking until the committed publication.
  *	Spec: 2026-10-16-pre2-p014-am05-shared-ddl-autocommit.md
  *	Spec: spec-1.16-local-scn-maintenance.md (commit/abort SCN advance)
@@ -188,6 +190,7 @@
 #include "cluster/cluster_itl_touch.h" /* PGRAC: spec-3.4a D6 pre-commit/abort */
 #include "cluster/cluster_tt_2pc.h"	 /* PGRAC: spec-3.15 PREPARE record */
 #include "cluster/cluster_subtrans.h"  /* PGRAC: spec-3.5 D7 subxact lifecycle hook */
+#include "cluster/cluster_savepoint.h" /* PGRAC: savepoint frame/name lifecycle */
 #include "cluster/cluster_undo_record_api.h"  /* PGRAC: undo xact lifecycle */
 #include "cluster/cluster_touched_peers.h"	  /* PGRAC: spec-5.14 D1 per-tx reset */
 #include "cluster/cluster_visibility_resolve.h" /* PGRAC: spec-6.14 D8 depth reset */
@@ -715,6 +718,30 @@ GetCurrentFullTransactionIdIfAny(void)
 {
 	return CurrentTransactionState->fullTransactionId;
 }
+
+#ifdef USE_PGRAC_CLUSTER
+/*
+ * PGRAC: exact live-native child identity for savepoint control preparation.
+ * Never assign an xid, consult SUBTRANS, or infer an owner from raw xid order.
+ */
+FullTransactionId
+GetFullTransactionIdForSubTransactionIfAny(SubTransactionId subid)
+{
+	TransactionState s;
+
+	if (subid <= TopSubTransactionId || !IsTransactionState())
+		return InvalidFullTransactionId;
+	for (s = CurrentTransactionState; s->parent != NULL; s = s->parent) {
+		if (s->subTransactionId != subid)
+			continue;
+		if (s->state == TRANS_INPROGRESS
+			&& TransactionIdIsNormal(XidFromFullTransactionId(s->fullTransactionId)))
+			return s->fullTransactionId;
+		return InvalidFullTransactionId;
+	}
+	return InvalidFullTransactionId;
+}
+#endif
 
 /*
  *	MarkCurrentTransactionIdLoggedIfAny
@@ -1698,7 +1725,7 @@ RecordTransactionCommit(
 		bool		replorigin;
 		SCN			commit_scn = InvalidScn;	/* PGRAC: spec-1.18 */
 		bool		has_tt_fold = false;		/* PGRAC: spec-3.18 D4.1 */
-		xl_xact_tt_commit tt_fold;				/* PGRAC: spec-3.18 D4.1 (valid iff has_tt_fold) */
+		xl_xact_tt_commit_v2 tt_fold;				/* PGRAC: spec-3.18 D4.1 (valid iff has_tt_fold) */
 
 		/*
 		 * Are we using the replication origins feature?  Or, in other words,
@@ -2357,18 +2384,6 @@ RecordTransactionAbort(bool isSubXact)
 			 */
 			if (cluster_itl_touch_has_pending())
 				cluster_itl_xact_abort_finish(xid);
-		}
-		else
-		{
-			/*
-			 * PGRAC spec-3.5 hardening: subxact DML now stamps ITL slots.
-			 * Abort only the current subxact range and truncate it so a
-			 * later parent commit cannot stamp aborted child slots
-			 * COMMITTED.  Subxact abort keeps abort_scn InvalidScn per
-			 * spec-1.16 Q4.
-			 */
-			if (cluster_itl_touch_has_pending())
-				cluster_itl_xact_subabort_finish(xid, CurrentTransactionState->subTransactionId);
 		}
 	}
 #endif
@@ -4348,6 +4363,10 @@ CommitTransactionCommand(void)
 				s->name = name;
 				s->savepointLevel = savepointLevel;
 
+#ifdef USE_PGRAC_CLUSTER
+				cluster_savepoint_define(s->subTransactionId, &s->name, s->savepointLevel);
+#endif
+
 				/* This is the same as TBLOCK_SUBBEGIN case */
 				Assert(s->blockState == TBLOCK_SUBBEGIN);
 				StartSubTransaction();
@@ -4375,6 +4394,10 @@ CommitTransactionCommand(void)
 				s = CurrentTransactionState;	/* changed by push */
 				s->name = name;
 				s->savepointLevel = savepointLevel;
+
+#ifdef USE_PGRAC_CLUSTER
+				cluster_savepoint_define(s->subTransactionId, &s->name, s->savepointLevel);
+#endif
 
 				/* This is the same as TBLOCK_SUBBEGIN case */
 				Assert(s->blockState == TBLOCK_SUBBEGIN);
@@ -5332,7 +5355,12 @@ DefineSavepoint(const char *name)
 			 * in TopTransactionContext.
 			 */
 			if (name)
+			{
 				s->name = MemoryContextStrdup(TopTransactionContext, name);
+#ifdef USE_PGRAC_CLUSTER
+				cluster_savepoint_define(s->subTransactionId, &s->name, s->savepointLevel);
+#endif
+			}
 			break;
 
 			/*
@@ -6019,10 +6047,9 @@ StartSubTransaction(void)
 
 #ifdef USE_PGRAC_CLUSTER
 	/*
-	 * PGRAC spec-3.5 hardening: mark the current touch_count as this
-	 * subxact's ITL ownership boundary.  Subcommit promotes the range to
-	 * the parent; subabort stamps/truncates only this range before the
-	 * abort record is written.
+	 * PGRAC: scope touch registration and receipt reuse to this subxact.
+	 * Subcommit and subabort pop only this boundary; exact touches remain
+	 * owned by the top transaction until its real terminal path.
 	 */
 	cluster_itl_touch_subxact_start(s->subTransactionId);
 #endif
@@ -6174,6 +6201,11 @@ CommitSubTransaction(void)
 
 /*
  * AbortSubTransaction
+ *
+ * PGRAC modifications by SqlRush <sqlrush@gmail.com>:
+ * What changed: finish original savepoint rollback before TRANS_ABORT.
+ * Why: child terminal publication must follow proven undo completion.
+ * Spec: 2026-10-26-pre2-p013-full-savepoint-design.md
  */
 static void
 AbortSubTransaction(void)
@@ -6250,6 +6282,12 @@ AbortSubTransaction(void)
 		elog(WARNING, "AbortSubTransaction while in %s state",
 			 TransStateAsString(s->state));
 
+#ifdef USE_PGRAC_CLUSTER
+	/* PGRAC: finish local undo while the native frame is still provable.
+	 * Child WAL/CLOG and resource teardown must follow durable completion.
+	 * Spec: 2026-10-26-pre2-p013-full-savepoint-design.md */
+	cluster_savepoint_subabort(s->subTransactionId);
+#endif
 	s->state = TRANS_ABORT;
 
 	/*
@@ -6275,6 +6313,18 @@ AbortSubTransaction(void)
 		AtEOSubXact_Parallel(false, s->subTransactionId);
 		s->parallelModeLevel = 0;
 	}
+
+#ifdef USE_PGRAC_CLUSTER
+	/*
+	 * PGRAC: retire local touch metadata even for an empty/xidless scope
+	 * or a partial start.  RecordTransactionAbort() may return before its
+	 * hooks in those cases.  No terminal stamp or shared cleanup occurs
+	 * here: successful captures and APPLIED references stay with the top.
+	 */
+	if (cluster_storage_mode_enabled())
+		cluster_itl_xact_subabort_finish(XidFromFullTransactionId(s->fullTransactionId),
+										 s->subTransactionId);
+#endif
 
 	/*
 	 * We can skip all this stuff if the subxact failed before creating a
@@ -6444,6 +6494,9 @@ PushTransaction(void)
 	 * assume that it necessarily has a transaction context, resource owner,
 	 * or XID.
 	 */
+#ifdef USE_PGRAC_CLUSTER
+	cluster_savepoint_start(s->subTransactionId);
+#endif
 }
 
 /*
@@ -6464,6 +6517,11 @@ PopTransaction(void)
 
 	if (s->parent == NULL)
 		elog(FATAL, "PopTransaction with no parent");
+
+#ifdef USE_PGRAC_CLUSTER
+	/* Retire metadata before freeing the native name slot, for every exit. */
+	cluster_savepoint_forget(s->subTransactionId);
+#endif
 
 	CurrentTransactionState = s->parent;
 
@@ -6790,7 +6848,7 @@ XactLogCommitRecord(TimestampTz commit_time,
 					int xactflags, TransactionId twophase_xid,
 					const char *twophase_gid,
 					SCN commit_scn,		/* PGRAC: spec-1.18 */
-					const xl_xact_tt_commit *tt_commit,
+					const xl_xact_tt_commit_v2 *tt_commit,
 					const char *space_drop_data, uint32 space_drop_len)
 {
 	xl_xact_commit xlrec;
@@ -6803,7 +6861,8 @@ XactLogCommitRecord(TimestampTz commit_time,
 	xl_xact_twophase xl_twophase;
 	xl_xact_origin xl_origin;
 	xl_xact_scn xl_scn;			/* PGRAC: spec-1.18 */
-	xl_xact_tt_commit xl_tt;	/* PGRAC: spec-3.18 D4.1 */
+	xl_xact_tt_commit_v2 xl_tt;	/* PGRAC: spec-3.18 D4.1 */
+	Size tt_bytes = 0;
 	uint8		info;
 
 	Assert(CritSectionCount > 0);
@@ -6917,8 +6976,20 @@ XactLogCommitRecord(TimestampTz commit_time,
 	 */
 	if (tt_commit != NULL)
 	{
+		/* A typed carrier must not discard an original identity by relabeling
+		 * its prefix as V1. Legacy producers explicitly supply zero here. */
+		if (tt_commit->delta.format_version == CLUSTER_XACT_TT_COMMIT_VERSION
+			&& tt_commit->original_full_xid != 0)
+			ereport(PANIC, (errcode(ERRCODE_DATA_CORRUPTED),
+							errmsg("canonical TT V1 commit cannot discard an original FullXid")));
+		tt_bytes = tt_commit->delta.format_version == CLUSTER_XACT_TT_COMMIT_VERSION
+			? sizeof(xl_xact_tt_commit) : sizeof(xl_xact_tt_commit_v2);
+		if (cluster_xact_tt_commit_read(tt_commit, tt_bytes, &xl_tt) != tt_bytes
+			|| (xl_tt.delta.format_version == CLUSTER_XACT_TT_COMMIT_V2_VERSION
+				&& xl_tt.delta.commit_scn != commit_scn))
+			ereport(PANIC, (errcode(ERRCODE_DATA_CORRUPTED),
+							errmsg("invalid canonical TT commit identity before WAL insertion")));
 		xl_xinfo.xinfo |= XACT_XINFO_HAS_TT_COMMIT;
-		xl_tt = *tt_commit;
 	}
 	if (space_drop_len != 0)
 	{
@@ -6997,7 +7068,7 @@ XactLogCommitRecord(TimestampTz commit_time,
 	 * the read order in ParseCommitRecord (origin -> scn -> tt_commit).
 	 */
 	if (xl_xinfo.xinfo & XACT_XINFO_HAS_TT_COMMIT)
-		XLogRegisterData((char *) (&xl_tt), sizeof(xl_xact_tt_commit));
+		XLogRegisterData((char *) (&xl_tt), tt_bytes);
 	if (xl_xinfo.xinfo & XACT_XINFO_HAS_SPACE_DROP)
 		XLogRegisterData(unconstify(char *, space_drop_data), space_drop_len);
 
@@ -7211,6 +7282,17 @@ xact_redo_commit(XLogReaderState *record, xl_xact_parsed_commit *parsed,
 	Assert(TransactionIdIsValid(xid));
 
 #ifdef USE_PGRAC_CLUSTER
+	if (parsed->has_tt_commit) {
+		xl_xact_tt_commit_v2 carrier, validated;
+
+		carrier.delta = parsed->tt_commit;
+		carrier.original_full_xid = parsed->tt_original_full_xid;
+		if (cluster_xact_tt_commit_read(&carrier, sizeof(carrier), &validated) == 0
+			|| (carrier.delta.format_version == CLUSTER_XACT_TT_COMMIT_VERSION
+				&& carrier.original_full_xid != 0))
+			ereport(PANIC, (errcode(ERRCODE_DATA_CORRUPTED),
+							errmsg("invalid folded TT commit identity before native replay")));
+	}
 	if (cluster_shared_config && (parsed->nrels != 0 || parsed->nspace_drops != 0)
 		&& !cluster_space_drop_replay_commit(record, xid))
 		elog(PANIC, "xact_redo: exact SPACE deletion commit refused");
@@ -7243,13 +7325,7 @@ xact_redo_commit(XLogReaderState *record, xl_xact_parsed_commit *parsed,
 	 * ordering violation, same contract as the 0x30 redo).
 	 */
 	if (parsed->has_tt_commit)
-		cluster_tt_durable_redo_stamp_slot_exact(parsed->tt_commit.instance,
-										   parsed->tt_commit.segment_id,
-										   parsed->tt_commit.segment_generation,
-										   parsed->tt_commit.slot_offset,
-										   parsed->tt_commit.wrap,
-										   parsed->tt_commit.xid,
-										   parsed->tt_commit.commit_scn);
+		cluster_tt_durable_redo_xact_commit(&parsed->tt_commit, parsed->tt_original_full_xid);
 #endif
 
 	max_xid = TransactionIdLatest(xid, parsed->nsubxacts, parsed->subxacts);

@@ -50,6 +50,7 @@
 #include "common/relpath.h"			  /* ForkNumber */
 #include "cluster/cluster_itl_slot.h" /* UBA */
 #include "cluster/cluster_semantic_activation.h"
+#include "cluster/cluster_savepoint.h"
 #include "cluster/cluster_terminal_ref_census.h"
 #include "cluster/cluster_undo_record.h"		/* UndoRecordType */
 #include "cluster/cluster_undo_extent.h"		/* ClusterUndoExtent */
@@ -93,13 +94,152 @@ typedef enum ClusterUndoRecordConsumePreflightResult {
 } ClusterUndoRecordConsumePreflightResult;
 
 #define CLUSTER_UNDO_RECORD_CTRC_TARGETS 2
+#define CLUSTER_UNDO_OPERATION_CAPTURE_PRESENT 1
+#define CLUSTER_UNDO_SAVEPOINT_RESERVE_PRESENT 1
+#define CLUSTER_UNDO_SAVEPOINT_BOUNDS_PRESENT 1
+#define CLUSTER_UNDO_SAVEPOINT_PENDING_PRESENT 1
+#define CLUSTER_UNDO_SAVEPOINT_HEAD_PRESENT 1
+#define CLUSTER_UNDO_SAVEPOINT_CURSOR_PRESENT 1
+#define CLUSTER_UNDO_SAVEPOINT_COMPLETE_PRESENT 1
+
+typedef struct ClusterUndoSavepointControl ClusterUndoSavepointControl;
+/* Before any data effect or DATA receipt, with no content/entry lock held.
+ * Each returned handle owns an original pool reference to physical RESERVED
+ * bytes, not a top-chain head or rollback completion. Failure clears every
+ * output and retires only this batch's unused references; ERROR is rethrown.
+ * Caller storage for the outputs must cover count entries. */
+extern bool
+cluster_undo_record_reserve_savepoint_controls(const ClusterSavepointOperation *operations,
+											   uint32 count, uint64 absolute_deadline_us,
+											   ClusterUndoSavepointControl **out);
+/* No scope lookup/allocation: exact owned cleanup survives native scope pop. */
+extern void cluster_undo_record_release_savepoint_control(ClusterUndoSavepointControl *control);
+/* Live-frame preparation recheck only; not a durable or cleanup authority. */
+extern bool cluster_undo_record_savepoint_control_owned(const ClusterUndoSavepointControl *control);
+/* Native frame xact callback, before TopTransactionContext is deleted. */
+extern void cluster_undo_record_release_savepoint_controls_at_xact_end(void);
+
+/* Backend-local first-effect stop and a current head snapshot. The physical
+ * RESERVED control still has invalid roots. No field is a chain-reachability,
+ * current/CRC, durability or recovery proof, and this does not activate it. */
+typedef struct ClusterUndoSavepointBounds {
+	ClusterSavepointOperation operation;
+	UBA control_uba;
+	UBA stop_uba;
+	UBA current_head;
+} ClusterUndoSavepointBounds;
+/* Live scope only, outside critical sections, with no active DATA reservation
+ * or consume/ref ownership. Consumed APPLIED responsibilities remain intact.
+ * No allocation, xid assignment, storage, WAL or receipt cleanup.
+ * false zeroes *out; true with head==stop denotes an empty local range.
+ * A caller must stop effects and prove the actual retained chain before use. */
+extern bool cluster_undo_record_savepoint_control_bounds(const ClusterUndoSavepointControl *control,
+														 ClusterUndoSavepointBounds *out);
+
+/* Shared origin only, while the original frame is live and DATA is quiesced.
+ * Install the exact RESERVED control as PENDING through the original segment
+ * current publication, pool content-X and WAL/debt owner. The captured local
+ * bounds must still match. A repeated stage requires the identical PENDING
+ * image and original local WAL cut. false clears *cut_out without publication;
+ * failures after WAL insertion are fatal. No new allocation or receipt cleanup.
+ *
+ * The original reference transfers to top cleanup, surviving frame release.
+ * This stage does NOT publish either head, flush WAL, prove chain reachability
+ * or grant rollback effects. The caller must complete original TT/head/ref and
+ * durability publication before advancing a cursor or returning from rollback. */
+extern bool cluster_undo_record_stage_savepoint_pending(ClusterUndoSavepointControl *control,
+														const ClusterUndoSavepointBounds *expected,
+														uint64 absolute_deadline_us,
+														XLogRecPtr *cut_out);
+
+/* First activation only, before rollback effects and outside content locks.
+ * Validate the full original retained chain, including below the exclusive
+ * stop, using original live-owner publications and own-origin pool pins.
+ * expected_tt_head is a compare input, not authority: the original canonical
+ * TT owner must prove it again. Nonempty expected heads must be retained
+ * activated controls, never a DATA address or an operation-sequence guess.
+ *
+ * Install PENDING, publish/flush its canonical ACTIVE head through the original
+ * TT owner, then advance the existing local head to this retained control.
+ * Original control refs remain owned by top cleanup. false clears *cut_out
+ * before staging; an uncertain failure after PENDING is fatal, not catchable
+ * by a parent EXCEPTION block. Success proves head publication only: it does
+ * not discard an operation, advance a cursor, complete rollback, or permit
+ * native child cleanup. A second activation requires a new reserved control. */
+extern bool cluster_undo_record_publish_savepoint_pending(
+	ClusterUndoSavepointControl *control, const ClusterUndoSavepointBounds *expected,
+	UBA expected_tt_head, uint64 absolute_deadline_us, XLogRecPtr *cut_out);
+
+/* Advance one original undo block of an already published live control.
+ * The original handle's compare copy must match the current physical control;
+ * it is not a recovery/resume credential. Extended DATA is marked DISCARDED
+ * under the original own-origin publication/pool X pin, then that pin is
+ * released before cursor WAL and flush. Existing top references stay owned.
+ *
+ * false clears outputs for unknown or not-yet-published handles. Once a live
+ * published control is accepted, uncertainty is fatal, never parent cleanup.
+ * Success returns a flushed original-thread cut. at_stop means exact position
+ * only: this leaves phase MARKING, does not publish COMPLETE, release locks or
+ * permit native subtransaction cleanup. No allocation, top terminal stamp,
+ * receipt cancellation, heap/index deletion, or foreign write is performed. */
+extern bool cluster_undo_record_advance_savepoint(ClusterUndoSavepointControl *control,
+												  uint64 absolute_deadline_us, XLogRecPtr *cut_out,
+												  bool *at_stop_out);
+
+/* Requalify the exact original range and require all DATA DISCARDED before
+ * publishing COMPLETE through the original WAL/dirty owner. Flush, re-read
+ * that range and compare the physical control before returning its source
+ * cut. A repeated COMPLETE requalifies without new WAL or a new flush.
+ * Unknown/unpublished handles return false with a cleared output; accepted
+ * published uncertainty is fatal and retains original top references.
+ * This result alone does not authorize native subtransaction cleanup, SQL
+ * return, top terminal publication or commit acknowledgement. No top/ITL
+ * terminal stamp, receipt cancellation or reference release is performed. */
+extern bool cluster_undo_record_complete_savepoint(ClusterUndoSavepointControl *control,
+												   uint64 absolute_deadline_us,
+												   XLogRecPtr *cut_out);
+
+#define CLUSTER_UNDO_SAVEPOINT_DRIVER_PRESENT 1
+
+/* Drive the original live control from its reserved range through all mark
+ * batches and current COMPLETE readback. Drain the original deferred DATA
+ * owner first; never cancel an unresolved receipt or release a retained ref.
+ * expected_tt_head is only the first-publication compare input described
+ * above, not a second head authority. An already published handle remains
+ * qualified by its original live frame and physical control, not this input.
+ *
+ * Unknown/unowned handles return false and clear *cut_out; false never grants
+ * native cleanup. Once an owned live handle is accepted, uncertainty is fatal,
+ * including refusal before PENDING: accepted DATA cannot resume in its parent.
+ * true with cut=0 proves only an unchanged empty local range, keeping its
+ * unused reservation for native frame cleanup. Otherwise the cut covers
+ * COMPLETE and its actual readback. Repetition requalifies that physical state.
+ * No allocation or native cleanup, top/ITL terminal stamp or retention release
+ * is performed. This entry alone does not open child DML or authorize a parent
+ * handler; the native caller must still finish all original child cleanup. */
+extern bool cluster_undo_record_rollback_savepoint(ClusterUndoSavepointControl *control,
+												   UBA expected_tt_head,
+												   uint64 absolute_deadline_us,
+												   XLogRecPtr *cut_out);
+
+/* Live native cleanup entry. Sample the predecessor through the original TT
+ * current owner, then independently recheck it in the existing publisher.
+ * The frame must still be active. Same completion/fail-stop contract as above;
+ * empty scopes and already completed controls need no new TT sample. */
+#define CLUSTER_UNDO_SAVEPOINT_CURRENT_DRIVER_PRESENT 1
+extern bool cluster_undo_record_rollback_savepoint_current(ClusterUndoSavepointControl *control,
+														   uint64 absolute_deadline_us,
+														   XLogRecPtr *cut_out);
+
 
 /* Stack-only identity for one backend-local prepared DATA reservation.  It is
  * neither shared state nor authority: the block0 publication is a retained
  * exact proof, while reservation_sequence names the sole backend-local owner.
  * The absolute deadline bounds preparation only.  Once READY, it is a
  * historical diagnostic stamp, not a lease.  An exact invalidation that
- * requires a new preparation still uses that original, never-refreshed budget. */
+ * requires a new preparation still uses that original, never-refreshed budget.
+ * Record type and body capacity are immutable after preparation.  Capacity
+ * excludes history/operation trailers, whose space is accounted internally. */
 typedef struct ClusterUndoRecordPrepareReceipt {
 	uint32 magic;
 	uint8 record_type;
@@ -110,6 +250,7 @@ typedef struct ClusterUndoRecordPrepareReceipt {
 	uint32 actual_segment_id;
 	uint64 reservation_sequence;
 	uint64 absolute_deadline_us;
+	ClusterSavepointOperation operation; /* immutable before any shared APPLY */
 	ClusterUndoExtent extent;
 	ClusterUndoBlock0LiveOwnerPublication block0_publication;
 	ClusterSemanticAdmissionToken modifier_admission;
@@ -206,6 +347,10 @@ extern ClusterCtrcApplyResult cluster_undo_record_ctrc_apply_prepared(
 extern void cluster_undo_record_cancel_prepared(ClusterUndoRecordPrepareReceipt *receipt);
 /* PGRAC: abort-only; the caller must have completed LWLockReleaseAll(). */
 extern void cluster_undo_record_abort_prepared_after_lwlock_release(void);
+/* Release only a branch-proven zero-effect preflight, once. Retain the
+ * reservation, deadline and refs for the original out-of-heap requalifier. */
+extern bool cluster_undo_record_release_zero_effect_preflight(
+	ClusterUndoRecordPrepareReceipt *receipt);
 extern ClusterUndoRecordConsumePreflightResult
 cluster_undo_record_consume_preflight(ClusterUndoRecordPrepareReceipt *receipt, uint16 payload_len);
 extern ClusterUndoRecordConsumeResult
@@ -311,6 +456,9 @@ extern bool cluster_undo_record_is_touched(void);
  *	on fsync failure (runs before the commit critical section -> clean abort).
  *	No-op for a xact that wrote no undo.  A release-build runtime guard rejects
  *	any deferred block that remains pending after the flush.
+ *	Published local rollback controls must also pass current COMPLETE and
+ *	discarded-range readback before either synchronization early return.
+ *	Their child frames may have ended; the native top binding is rechecked.
  */
 extern void cluster_undo_xact_precommit_flush(void);
 

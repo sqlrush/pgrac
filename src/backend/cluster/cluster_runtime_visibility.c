@@ -64,6 +64,9 @@
 #include "cluster/cluster_multixact_current.h"
 #include "cluster/cluster_reconfig.h"
 #include "cluster/cluster_runtime_visibility.h"
+#include "cluster/cluster_savepoint_reader.h"
+#include "cluster/cluster_mx_history_record.h"
+#include "cluster/cluster_r4_operation.h"
 #include "cluster/cluster_recovery_merge.h"
 #include "cluster/cluster_qvotec.h"
 #include "cluster/cluster_semantic_activation.h"
@@ -88,6 +91,7 @@
 #include "cluster/storage/cluster_undo_block0_current.h"
 #include "cluster/storage/cluster_undo_buf.h"
 #include "miscadmin.h"
+#include "portability/instr_time.h"
 #include "storage/ipc.h"
 #include "storage/lwlock.h"
 #include "storage/procarray.h"
@@ -774,6 +778,10 @@ static void cluster_runtime_visibility_terminal_publish_physical(
 	const ClusterTTSlotPhysicalLocator *locator, uint32 generation,
 	const ClusterUndoBlock0ResolvedRoot *root, ClusterTxOutcome outcome,
 	ClusterTxProofKind proof_kind, TransactionId top_xid, SCN commit_scn);
+static bool cluster_runtime_visibility_tt_identity_matches_live(
+	const ClusterTTSlotCurrentOwner *owner, const ClusterUndoBlock0Generation *generation,
+	const ClusterUndoBlock0ResolvedRoot *root, const ClusterSemanticAdmissionToken *admission,
+	FullTransactionId persisted_original);
 
 bool
 cluster_runtime_visibility_physical_locator_sample_held(
@@ -787,6 +795,7 @@ cluster_runtime_visibility_physical_locator_sample_held(
 	ClusterUndoBlock0ResolvedRoot final_root;
 	ClusterTTSlotCurrentOwner current_owner;
 	ClusterTTSlotCurrentOwner final_owner;
+	ClusterTTSlotCurrentOwner physical_owner = {0};
 	ClusterTxLocator tx_locator;
 	ClusterTxResolveReason reason = CLUSTER_TX_RESOLVE_AUTHORITY_UNAVAILABLE;
 	ClusterTxOutcome outcome;
@@ -794,8 +803,8 @@ cluster_runtime_visibility_physical_locator_sample_held(
 	TransactionId top_xid = InvalidTransactionId;
 	SCN commit_scn = InvalidScn;
 	PGAlignedBlock block0;
-	const UndoSegmentHeaderData *header;
 	TTSlot exact_slot;
+	FullTransactionId persisted_original = InvalidFullTransactionId;
 	uint32 current_segment;
 	uint32 final_current_segment;
 	uint64 epoch;
@@ -848,8 +857,17 @@ cluster_runtime_visibility_physical_locator_sample_held(
 		|| cluster_undo_block0_current_copy_resident(guard, root, &generation, block0.data)
 			   != CLUSTER_UNDO_BLOCK0_OK)
 		return false;
-	header = (const UndoSegmentHeaderData *)block0.data;
-	exact_slot = header->tt_slots[locator->slot_offset];
+	if (!cluster_vis_tt_block_slot_read(block0.data, locator->segment_id,
+			(uint8)((uint32)cluster_node_id + 1), generation.value, locator->slot_offset,
+			&exact_slot, &persisted_original))
+		return false;
+	physical_owner.segment_id = locator->segment_id;
+	physical_owner.xid = locator->xid;
+	physical_owner.slot_offset = locator->slot_offset;
+	physical_owner.wrap = locator->wrap;
+	if (!cluster_runtime_visibility_tt_identity_matches_live(&physical_owner, &generation,
+			root, admission, persisted_original))
+		return false;
 	tx_locator.xid = locator->xid;
 	tx_locator.tt_wrap = locator->wrap;
 	outcome = cluster_runtime_visibility_terminal_lookup(
@@ -1000,8 +1018,8 @@ cluster_runtime_visibility_current_owner_sample_held_internal(
 	TransactionId top_xid = InvalidTransactionId;
 	SCN commit_scn = InvalidScn;
 	PGAlignedBlock block0;
-	const UndoSegmentHeaderData *header;
 	TTSlot exact_slot;
+	FullTransactionId persisted_original = InvalidFullTransactionId;
 	uint64 epoch;
 
 	if (key_out != NULL)
@@ -1032,8 +1050,12 @@ cluster_runtime_visibility_current_owner_sample_held_internal(
 		|| cluster_undo_block0_current_copy_resident(guard, root, &generation, block0.data)
 			   != CLUSTER_UNDO_BLOCK0_OK)
 		return false;
-	header = (const UndoSegmentHeaderData *)block0.data;
-	exact_slot = header->tt_slots[expected_owner->slot_offset];
+	if (!cluster_vis_tt_block_slot_read(block0.data, expected_owner->segment_id,
+			(uint8)((uint32)cluster_node_id + 1), generation.value, expected_owner->slot_offset,
+			&exact_slot, &persisted_original)
+		|| !cluster_runtime_visibility_tt_identity_matches_live(expected_owner, &generation,
+			root, admission, persisted_original))
+		return false;
 	locator.xid = xid;
 	locator.tt_wrap = expected_owner->wrap;
 	outcome = cluster_runtime_visibility_candidate_decide_current(
@@ -1139,33 +1161,81 @@ cluster_runtime_visibility_ctrc_key_fill(const ClusterTTSlotCurrentOwner *owner,
 	return true;
 }
 
-/* Optional provenance is sampled before the caller's original final
- * generation/root/admission checks, while its canonical guard remains held. */
-static FullTransactionId
+/* The held status readers must not discard a TT40 identity conflict before
+ * their native/memo lookup. Live sources are optional corroboration only;
+ * no source, companion or grant is created here. The caller retains SCUR
+ * and performs its original final generation/owner/ROOT/admission checks. */
+static bool
+cluster_runtime_visibility_tt_identity_matches_live(
+	const ClusterTTSlotCurrentOwner *owner, const ClusterUndoBlock0Generation *generation,
+	const ClusterUndoBlock0ResolvedRoot *root, const ClusterSemanticAdmissionToken *admission,
+	FullTransactionId persisted_original)
+{
+	ClusterCtrcTxnKeyV1 key;
+	FullTransactionId origin = InvalidFullTransactionId;
+	FullTransactionId retained = InvalidFullTransactionId;
+	bool origin_found;
+	bool retained_found;
+
+	/* TT32 has no persistent FullXid; preserve its existing status contract. */
+	if (!FullTransactionIdIsValid(persisted_original))
+		return true;
+	if (!FullTransactionIdIsNormal(persisted_original)
+		|| U64FromFullTransactionId(persisted_original) == UINT64_MAX
+		|| XidFromFullTransactionId(persisted_original) != owner->xid
+		|| !cluster_runtime_visibility_ctrc_key_fill(owner, generation, root, admission, &key))
+		return false;
+	origin_found = cluster_ctrc_origin_original_full_xid_shared(&key, &origin);
+	retained_found = cluster_tt_slot_origin_identity_read(&key, &retained);
+	return (!origin_found || FullTransactionIdEquals(origin, persisted_original))
+		   && (!retained_found || FullTransactionIdEquals(retained, persisted_original))
+		   && cluster_qvotec_get_self_incarnation() == key.origin_boot_incarnation;
+}
+
+/* Identity is sampled before the caller's original final generation/root/
+ * admission checks, while its canonical guard remains held. Persisted TT40
+ * conflicts refuse the attempt; absent optional live sources do not. */
+static bool
 cluster_runtime_visibility_origin_original_full_xid(
-	const ClusterTxResolution *candidate, ClusterTxResolveMode mode,
+	ClusterTxResolution *candidate, ClusterTxResolveMode mode,
 	const ClusterSemanticAdmissionToken *admission,
-	const ClusterUndoBlock0ResolvedRoot *root)
+	const ClusterUndoBlock0ResolvedRoot *root, bool operation_aware,
+	FullTransactionId persisted_original)
 {
 	ClusterTTSlotCurrentOwner owner = {0};
 	ClusterUndoBlock0Generation generation = {false, 0};
 	ClusterCtrcTxnKeyV1 key;
 	FullTransactionId original = InvalidFullTransactionId;
+	FullTransactionId retained = InvalidFullTransactionId;
+	bool persisted = FullTransactionIdIsValid(persisted_original);
+	bool origin_found;
+	bool retained_found = false;
+
+	if (candidate != NULL) {
+		candidate->local_original_full_xid = InvalidFullTransactionId;
+	}
 
 	/* Optional local observation only. Its absence must not change the
 	 * transaction verdict or invoke another TT/DATA read or acquisition. */
-	if (mode != CLUSTER_TX_RESOLVE_TERMINAL_CENSUS || candidate == NULL
+	if ((mode != CLUSTER_TX_RESOLVE_TERMINAL_CENSUS
+		 && (!operation_aware || mode != CLUSTER_TX_RESOLVE_VISIBILITY)) || candidate == NULL
 		|| admission == NULL || root == NULL || !admission->entered
-		|| candidate->outcome != CLUSTER_TX_COMMITTED
+		|| (candidate->outcome != CLUSTER_TX_COMMITTED
+			&& !(operation_aware
+				 && (candidate->outcome == CLUSTER_TX_ABORTED
+					 || (candidate->outcome == CLUSTER_TX_IN_PROGRESS
+						 && mode == CLUSTER_TX_RESOLVE_VISIBILITY))))
 		|| candidate->proof_kind != CLUSTER_TX_PROOF_ORIGIN_DURABLE_TT_CLOG
-		|| !SCN_VALID(candidate->commit_scn) || !candidate->local_canonical_valid
+		|| (candidate->outcome == CLUSTER_TX_COMMITTED
+				? !SCN_VALID(candidate->commit_scn) : candidate->commit_scn != InvalidScn)
+		|| !candidate->local_canonical_valid
 		|| candidate->top_xid != candidate->locator_echo.xid
 		|| candidate->local_canonical.xid != candidate->locator_echo.xid
 		|| candidate->local_canonical.wrap != candidate->locator_echo.tt_wrap
 		|| candidate->local_canonical.wrap == TT_WRAP_INVALID
 		|| candidate->local_canonical.wrap > TT_WRAP_MAX
 		|| candidate->local_canonical.reserved32 != 0
-		|| candidate->local_canonical_generation == 0
+		|| (!persisted && candidate->local_canonical_generation == 0)
 		|| candidate->local_canonical_generation == UINT32_MAX
 		|| candidate->local_canonical.segment_id == 0
 		|| candidate->local_canonical.segment_id > UINT16_MAX
@@ -1173,7 +1243,7 @@ cluster_runtime_visibility_origin_original_full_xid(
 		|| cluster_node_id < 0 || cluster_node_id >= CLUSTER_MAX_NODES
 		|| (candidate->local_canonical.segment_id - 1) / CLUSTER_UNDO_SEGS_PER_INSTANCE
 			!= (uint32) cluster_node_id)
-		return InvalidFullTransactionId;
+		return true;
 	owner.segment_id = candidate->local_canonical.segment_id;
 	owner.xid = candidate->local_canonical.xid;
 	owner.slot_offset = candidate->local_canonical.slot_offset;
@@ -1181,18 +1251,31 @@ cluster_runtime_visibility_origin_original_full_xid(
 	generation.known = true;
 	generation.value = candidate->local_canonical_generation;
 	if (!cluster_runtime_visibility_ctrc_key_fill(&owner, &generation, root, admission, &key))
-		return InvalidFullTransactionId;
-	/* The original origin row may already be retired.  Only the exact
-	 * original ACTIVE slot handoff is an alternative local source; neither
-	 * miss changes the verdict or obtains new canonical/current authority. */
-	if ((!cluster_ctrc_origin_original_full_xid_shared(&key, &original)
-		 && !cluster_tt_slot_origin_identity_read(&key, &original))
-		|| !FullTransactionIdIsNormal(original)
+		return true;
+	/* TT40 is the historical source. Existing live sources remain optional,
+	 * but every source that returns a value must agree with its full identity.
+	 * Read both on TT40 so an origin hit cannot hide a conflicting ACTIVE handoff. */
+	origin_found = cluster_ctrc_origin_original_full_xid_shared(&key, &original);
+	if (persisted || !origin_found)
+		retained_found = cluster_tt_slot_origin_identity_read(&key, &retained);
+	if (persisted) {
+		if ((origin_found && !FullTransactionIdEquals(original, persisted_original))
+			|| (retained_found && !FullTransactionIdEquals(retained, persisted_original)))
+			return false;
+		original = persisted_original;
+	} else if (!origin_found) {
+		if (!retained_found)
+			return true;
+		original = retained;
+	}
+	if (!FullTransactionIdIsNormal(original)
 		|| U64FromFullTransactionId(original) == UINT64_MAX
-		|| XidFromFullTransactionId(original) != owner.xid
-		|| cluster_qvotec_get_self_incarnation() != key.origin_boot_incarnation)
-		return InvalidFullTransactionId;
-	return original;
+		|| XidFromFullTransactionId(original) != owner.xid)
+		return !persisted;
+	if (cluster_qvotec_get_self_incarnation() != key.origin_boot_incarnation)
+		return true;
+	candidate->local_original_full_xid = original;
+	return true;
 }
 
 /* A raw-xid-only scan needs a caller-owned interpretation scope. */
@@ -2019,12 +2102,19 @@ cluster_runtime_visibility_terminal_publish(const ClusterTxResolution *candidate
 }
 
 #define CLUSTER_RUNTIME_VISIBILITY_ORIGIN_PLAN_MAGIC UINT32_C(0x52564f50)
+#define ORIGIN_PLAN_OPERATION 1
+#define ORIGIN_PLAN_HISTORY_V1_UNKNOWN 2
+#define ORIGIN_PLAN_HISTORY_V1_OWNER 3
+#define ORIGIN_PLAN_HISTORY_OPERATION 4
+#define ORIGIN_PLAN_HISTORY_CONTROL 5
 
 typedef struct ClusterRuntimeVisibilityOriginPlanData {
 	uint32 magic;
 	bool valid;
 	bool candidate_valid;
 	bool candidate_recycled_abort;
+	uint8 operation_plan;
+	ClusterSavepointReaderIdentity operation;
 	ClusterTxResolveMode mode;
 	ClusterTxLocator locator;
 	ClusterTxLocator canonical_locator;
@@ -2035,6 +2125,7 @@ typedef struct ClusterRuntimeVisibilityOriginPlanData {
 	ClusterUndoBlock0Generation data_generation;
 	uint32 data_block_no;
 	uint16 tt_slot_offset;
+	uint16 record_offset;
 	size_t record_length;
 	ClusterRuntimeVisibilityCanonicalDiagnostic canonical_diagnostic;
 	ClusterTxResolution candidate;
@@ -2332,9 +2423,9 @@ cluster_runtime_visibility_origin_plan_freeze_data_internal(
 	PGAlignedBlock block0;
 	PGAlignedBlock data_page;
 	PGAlignedBlock record_buf;
-	const UndoSegmentHeaderData *header;
 	const UndoRecordHeader *record;
 	TTSlot exact_slot;
+	FullTransactionId persisted_original = InvalidFullTransactionId;
 	TransactionId top_xid = InvalidTransactionId;
 	SCN commit_scn = InvalidScn;
 	NodeId origin = InvalidNodeId;
@@ -2481,8 +2572,10 @@ cluster_runtime_visibility_origin_plan_freeze_data_internal(
 	}
 
 	failure = CLUSTER_RUNTIME_VISIBILITY_DATA_FAILURE_CANONICAL;
-	header = (const UndoSegmentHeaderData *)block0.data;
-	exact_slot = header->tt_slots[tt_slot_offset];
+	if (!cluster_vis_tt_block_slot_read(block0.data, plan_data->tt_logical.segment_id,
+			plan_data->tt_logical.owner_instance, generation.value, tt_slot_offset,
+			&exact_slot, &persisted_original))
+		goto failed;
 	outcome = cluster_runtime_visibility_origin_candidate_decide(
 		"freeze_data", &canonical_locator, mode, tt_segment_id, generation.value, tt_slot_offset,
 		root, guard, &exact_slot, &top_xid, &proof_kind, &commit_scn, &reason, NULL);
@@ -2510,9 +2603,9 @@ cluster_runtime_visibility_origin_plan_freeze_data_internal(
 	plan_data->candidate.local_canonical.wrap = plan_data->canonical_locator.tt_wrap;
 	plan_data->candidate.local_canonical_generation = generation.value;
 	plan_data->candidate.local_canonical_valid = true;
-	plan_data->candidate.local_original_full_xid
-		= cluster_runtime_visibility_origin_original_full_xid(
-			&plan_data->candidate, mode, admission, root);
+	if (!cluster_runtime_visibility_origin_original_full_xid(
+			&plan_data->candidate, mode, admission, root, false, persisted_original))
+		goto failed;
 	failure = CLUSTER_RUNTIME_VISIBILITY_DATA_FAILURE_FINAL_RECHECK;
 	if (plan_data->candidate.authority.origin_epoch != admission->formation_epoch
 		|| XLogRecPtrIsInvalid(plan_data->candidate.authority.live_hwm_lsn)
@@ -2578,6 +2671,143 @@ cluster_runtime_visibility_origin_plan_freeze_data_observed_held(
 		diagnostic);
 }
 
+/* Discovery contributes identity only. The canonical sample must precede a
+ * subsequent original DATA current acquisition, even for the same segment. */
+static ClusterRuntimeVisibilityOriginStep
+cluster_runtime_visibility_origin_plan_freeze_operation_internal(
+	const ClusterTxLocator *locator, const ClusterSavepointOperation *expected,
+	const ClusterSavepointReaderIdentity *retained, const ClusterItlSlotData *head,
+	const BufferTag *tag, ClusterTxResolveMode mode, const ClusterSemanticAdmissionToken *admission,
+	const ClusterUndoBlock0Generation *expected_generation, ClusterUndoBlock0CurrentGuard *guard,
+	const ClusterUndoBlock0ResolvedRoot *root, ClusterRuntimeVisibilityOriginPlan *plan,
+	ClusterTxResolveReason *reason_out, bool allow_readthrough,
+	const ClusterSavepointOperationKey *mx_key)
+{
+	ClusterRuntimeVisibilityOriginPlanData *data;
+	ClusterUndoBlock0Generation generation = { 0 };
+	ClusterSavepointReaderRecord decoded;
+	bool discovered;
+	PGAlignedBlock page;
+	uint32 segment, block;
+	uint16 slot, row;
+	ClusterTxResolveReason reason = CLUSTER_TX_RESOLVE_AUTHORITY_UNAVAILABLE;
+
+	if (plan != NULL)
+		memset(plan, 0, sizeof(*plan));
+	if (locator == NULL || (mx_key == NULL && expected == NULL && (head == NULL || tag == NULL))
+		|| admission == NULL
+		|| (mx_key != NULL && (expected != NULL || retained != NULL || head != NULL || tag != NULL))
+		|| (expected != NULL && retained != NULL) || guard == NULL || root == NULL || plan == NULL
+		|| (mode != CLUSTER_TX_RESOLVE_VISIBILITY && mode != CLUSTER_TX_RESOLVE_TERMINAL_CENSUS)) {
+		reason = CLUSTER_TX_RESOLVE_PROTOCOL;
+		goto failed;
+	}
+	if (!cluster_runtime_visibility_admission_current(mode, admission)
+		|| !uba_decode_record(locator->uba, &segment, &block, &slot, &row) || cluster_node_id < 0
+		|| cluster_node_id >= CLUSTER_MAX_NODES
+		|| uba_origin_node_id(locator->uba) != (NodeId)cluster_node_id)
+		goto failed;
+	data = cluster_runtime_visibility_origin_plan_data(plan);
+	data->data_logical.owner_instance = (uint8)(cluster_node_id + 1);
+	data->data_logical.segment_id = segment;
+	if (cluster_undo_block0_current_sample_generation(guard, root, &generation)
+			!= CLUSTER_UNDO_BLOCK0_OK
+		|| !generation.known || generation.value == UINT32_MAX
+		|| (expected_generation != NULL
+			&& (!expected_generation->known || expected_generation->value != generation.value))
+		|| !cluster_runtime_visibility_origin_data_copy(segment, data->data_logical.owner_instance,
+														block, page.data, allow_readthrough, NULL))
+		goto failed;
+	if (mx_key != NULL)
+		discovered
+			= cluster_savepoint_reader_discover_mx_operation(mx_key, page.data, &data->operation);
+	else if (retained != NULL)
+		discovered = cluster_savepoint_reader_discover_retained_head(retained, head, tag, locator,
+																	 page.data, &data->operation);
+	else if (expected != NULL)
+		discovered = expected->operation_sequence == 0
+						 ? cluster_savepoint_reader_discover_own_head(expected, head, tag, locator,
+																	  page.data, &data->operation)
+						 : cluster_savepoint_reader_identity_from_operation(expected, locator,
+																			&data->operation);
+	else
+		discovered = cluster_savepoint_reader_discover_head(head, tag, locator, page.data,
+															&data->operation);
+	if (!discovered)
+		goto failed;
+	data->locator = data->canonical_locator = *locator;
+	data->locator.tt_wrap = data->canonical_locator.tt_wrap = data->operation.canonical.wrap;
+	if (!cluster_savepoint_reader_extract_identity(&data->operation, &data->locator, page.data,
+												   data->record_buf.data, &data->record_length,
+												   &decoded))
+		goto failed;
+	data->magic = CLUSTER_RUNTIME_VISIBILITY_ORIGIN_PLAN_MAGIC;
+	data->valid = true;
+	data->operation_plan = true;
+	data->mode = mode;
+	data->data_root = *root;
+	data->data_generation = generation;
+	data->data_block_no = block;
+	data->tt_slot_offset = slot;
+	data->tt_logical.segment_id = data->operation.canonical.segment_id;
+	data->tt_logical.owner_instance
+		= (uint8)((data->tt_logical.segment_id - 1) / CLUSTER_UNDO_SEGS_PER_INSTANCE + 1);
+	if (reason_out != NULL)
+		*reason_out = CLUSTER_TX_RESOLVE_NONE;
+	return CLUSTER_RUNTIME_VISIBILITY_ORIGIN_NEEDS_CANONICAL;
+
+failed:
+	if (plan != NULL)
+		memset(plan, 0, sizeof(*plan));
+	if (reason_out != NULL)
+		*reason_out = reason;
+	return CLUSTER_RUNTIME_VISIBILITY_ORIGIN_FAILED;
+}
+
+ClusterRuntimeVisibilityOriginStep
+cluster_runtime_visibility_origin_plan_freeze_operation_held(
+	const ClusterTxLocator *locator, const ClusterSavepointOperation *expected,
+	ClusterTxResolveMode mode, const ClusterSemanticAdmissionToken *admission,
+	const ClusterUndoBlock0Generation *expected_generation, ClusterUndoBlock0CurrentGuard *guard,
+	const ClusterUndoBlock0ResolvedRoot *root, ClusterRuntimeVisibilityOriginPlan *plan,
+	ClusterTxResolveReason *reason_out)
+{
+	return cluster_runtime_visibility_origin_plan_freeze_operation_internal(
+		locator, expected, NULL, NULL, NULL, mode, admission, expected_generation, guard, root,
+		plan, reason_out, false, NULL);
+}
+
+ClusterRuntimeVisibilityOriginStep
+cluster_runtime_visibility_origin_plan_discover_operation_head_held(
+	const ClusterTxLocator *locator, const ClusterItlSlotData *head, const BufferTag *tag,
+	ClusterTxResolveMode mode, const ClusterSemanticAdmissionToken *admission,
+	const ClusterUndoBlock0Generation *expected_generation, ClusterUndoBlock0CurrentGuard *guard,
+	const ClusterUndoBlock0ResolvedRoot *root, ClusterRuntimeVisibilityOriginPlan *plan,
+	ClusterTxResolveReason *reason_out)
+{
+	return cluster_runtime_visibility_origin_plan_freeze_operation_internal(
+		locator, NULL, NULL, head, tag, mode, admission, expected_generation, guard, root, plan,
+		reason_out, false, NULL);
+}
+
+ClusterRuntimeVisibilityOriginStep
+cluster_runtime_visibility_origin_plan_discover_peer_held(
+	const ClusterTxLocator *locator, const ClusterR4OperationRequest *request,
+	ClusterTxResolveMode mode, const ClusterSemanticAdmissionToken *admission,
+	const ClusterUndoBlock0Generation *expected_generation, ClusterUndoBlock0CurrentGuard *guard,
+	const ClusterUndoBlock0ResolvedRoot *root, ClusterRuntimeVisibilityOriginPlan *plan,
+	ClusterTxResolveReason *reason_out)
+{
+	if (!ClusterR4OperationRequestValid(request)) {
+		if (reason_out != NULL)
+			*reason_out = CLUSTER_TX_RESOLVE_PROTOCOL;
+		return CLUSTER_RUNTIME_VISIBILITY_ORIGIN_FAILED;
+	}
+	return cluster_runtime_visibility_origin_plan_freeze_operation_internal(
+		locator, NULL, request->retained ? &request->identity : NULL, &request->head, &request->tag,
+		mode, admission, expected_generation, guard, root, plan, reason_out, false, NULL);
+}
+
 bool
 cluster_runtime_visibility_origin_plan_canonical_logical(
 	const ClusterRuntimeVisibilityOriginPlan *plan, ClusterUndoBlock0LogicalKey *logical_out)
@@ -2588,7 +2818,8 @@ cluster_runtime_visibility_origin_plan_canonical_logical(
 	if (plan_data == NULL || logical_out == NULL
 		|| plan_data->magic != CLUSTER_RUNTIME_VISIBILITY_ORIGIN_PLAN_MAGIC || !plan_data->valid
 		|| plan_data->candidate_valid
-		|| plan_data->tt_logical.segment_id == plan_data->data_logical.segment_id)
+		|| (!plan_data->operation_plan
+			&& plan_data->tt_logical.segment_id == plan_data->data_logical.segment_id))
 		return false;
 	*logical_out = plan_data->tt_logical;
 	return true;
@@ -2638,8 +2869,8 @@ cluster_runtime_visibility_origin_plan_sample_canonical_held(
 	ClusterTxOutcome outcome;
 	ClusterTxProofKind proof_kind = CLUSTER_TX_PROOF_ORIGIN_DURABLE_TT_CLOG;
 	PGAlignedBlock block0;
-	const UndoSegmentHeaderData *header;
 	TTSlot exact_slot;
+	FullTransactionId persisted_original = InvalidFullTransactionId;
 	TransactionId top_xid = InvalidTransactionId;
 	SCN commit_scn = InvalidScn;
 	ClusterUndoBlock0Result generation_result;
@@ -2655,7 +2886,8 @@ cluster_runtime_visibility_origin_plan_sample_canonical_held(
 	if (plan_data == NULL || admission == NULL || guard == NULL || root == NULL
 		|| plan_data->magic != CLUSTER_RUNTIME_VISIBILITY_ORIGIN_PLAN_MAGIC || !plan_data->valid
 		|| plan_data->candidate_valid || plan_data->mode != mode
-		|| plan_data->tt_logical.segment_id == plan_data->data_logical.segment_id) {
+		|| (!plan_data->operation_plan
+			&& plan_data->tt_logical.segment_id == plan_data->data_logical.segment_id)) {
 		reason = CLUSTER_TX_RESOLVE_AUTHORITY_STALE;
 		goto failed;
 	}
@@ -2702,13 +2934,27 @@ cluster_runtime_visibility_origin_plan_sample_canonical_held(
 			= CLUSTER_RUNTIME_VISIBILITY_CANONICAL_FAILURE_RESIDENT_COPY;
 		goto failed;
 	}
-	header = (const UndoSegmentHeaderData *)block0.data;
-	exact_slot = header->tt_slots[plan_data->tt_slot_offset];
+	if (!cluster_vis_tt_block_slot_read(block0.data, plan_data->tt_logical.segment_id,
+			plan_data->tt_logical.owner_instance, generation.value, plan_data->tt_slot_offset,
+			&exact_slot, &persisted_original)) {
+		plan_data->canonical_diagnostic.first_failure
+			= CLUSTER_RUNTIME_VISIBILITY_CANONICAL_FAILURE_SLOT_DOMAIN;
+		goto failed;
+	}
+	/* Never admit a recycled/raw-xid fallback or another native parent as
+	 * the canonical owner of this independently qualified operation. */
+	if (plan_data->operation_plan
+		&& ((plan_data->operation_plan != ORIGIN_PLAN_HISTORY_V1_UNKNOWN
+			 && generation.value != plan_data->operation.canonical_generation)
+			|| exact_slot.xid != plan_data->operation.canonical.xid
+			|| exact_slot.wrap != plan_data->operation.canonical.wrap
+			|| exact_slot.status < TT_SLOT_ACTIVE || exact_slot.status > TT_SLOT_ABORTED))
+		goto failed;
 	outcome = cluster_runtime_visibility_origin_candidate_decide(
 		"sample_canonical", &plan_data->canonical_locator, mode, plan_data->tt_logical.segment_id,
 		generation.value, plan_data->tt_slot_offset, root, guard, &exact_slot, &top_xid,
 		&proof_kind, &commit_scn, &reason, &plan_data->canonical_diagnostic);
-	if (outcome == CLUSTER_TX_UNKNOWN
+	if (outcome == CLUSTER_TX_UNKNOWN && !plan_data->operation_plan
 		&& cluster_runtime_visibility_origin_recycled_abort_candidate(
 			&plan_data->canonical_locator, mode, &exact_slot, generation.value,
 			&plan_data->canonical_diagnostic)) {
@@ -2719,6 +2965,10 @@ cluster_runtime_visibility_origin_plan_sample_canonical_held(
 		plan_data->candidate_recycled_abort = true;
 	}
 	if (outcome == CLUSTER_TX_UNKNOWN)
+		goto failed;
+	if (plan_data->operation_plan
+		&& (top_xid != plan_data->operation.canonical.xid
+			|| proof_kind == CLUSTER_TX_PROOF_ORIGIN_SUBTRANS_TOP))
 		goto failed;
 	memset(&plan_data->candidate, 0, sizeof(plan_data->candidate));
 	plan_data->candidate.locator_echo = plan_data->canonical_locator;
@@ -2734,9 +2984,12 @@ cluster_runtime_visibility_origin_plan_sample_canonical_held(
 	plan_data->candidate.local_canonical.wrap = plan_data->canonical_locator.tt_wrap;
 	plan_data->candidate.local_canonical_generation = generation.value;
 	plan_data->candidate.local_canonical_valid = true;
-	plan_data->candidate.local_original_full_xid
-		= cluster_runtime_visibility_origin_original_full_xid(
-			&plan_data->candidate, mode, admission, root);
+	if (!cluster_runtime_visibility_origin_original_full_xid(
+			&plan_data->candidate, mode, admission, root, plan_data->operation_plan != 0, persisted_original)) {
+		plan_data->canonical_diagnostic.first_failure
+			= CLUSTER_RUNTIME_VISIBILITY_CANONICAL_FAILURE_SLOT_IDENTITY;
+		goto failed;
+	}
 	if (plan_data->candidate.authority.origin_epoch != admission->formation_epoch
 		|| XLogRecPtrIsInvalid(plan_data->candidate.authority.live_hwm_lsn)
 		|| !SCN_VALID(plan_data->candidate.authority.authority_scn)) {
@@ -2836,7 +3089,7 @@ cluster_runtime_visibility_origin_plan_recheck_data_internal(
 	memset(&rechecked_locator, 0, sizeof(rechecked_locator));
 	if (plan_data == NULL || admission == NULL || guard == NULL || root == NULL || out == NULL
 		|| plan_data->magic != CLUSTER_RUNTIME_VISIBILITY_ORIGIN_PLAN_MAGIC || !plan_data->valid
-		|| !plan_data->candidate_valid || plan_data->mode != mode
+		|| plan_data->operation_plan || !plan_data->candidate_valid || plan_data->mode != mode
 		|| !cluster_runtime_visibility_candidate_root_matches(&plan_data->data_root, root)
 		|| !cluster_runtime_visibility_admission_current(mode, admission)) {
 		reason = CLUSTER_TX_RESOLVE_AUTHORITY_STALE;
@@ -2916,6 +3169,1351 @@ cluster_runtime_visibility_origin_plan_copy_data_held(
 	}
 	return cluster_runtime_visibility_origin_plan_recheck_data_internal(
 		plan, mode, admission, guard, root, out, data_out, reason_out, false);
+}
+
+/* Only the single disposition byte may change, and never DISCARDED->LIVE.
+ * Both records have already passed the exact operation decoder. */
+static bool
+cluster_runtime_visibility_operation_record_matches(
+	const ClusterRuntimeVisibilityOriginPlanData *plan, const char *current, size_t length)
+{
+	size_t effect;
+	uint8 previous;
+	uint8 next;
+
+	if (plan->operation.operation_sequence == 0)
+		return length == plan->record_length && memcmp(plan->record_buf.data, current, length) == 0;
+	if (length != plan->record_length || length < sizeof(UndoOperationTrailer))
+		return false;
+	effect = length - sizeof(UndoOperationTrailer) + offsetof(UndoOperationTrailer, effect_state);
+	previous = (uint8)plan->record_buf.data[effect];
+	next = (uint8)current[effect];
+	return (previous == CLUSTER_SAVEPOINT_EFFECT_LIVE || previous == next)
+		   && memcmp(plan->record_buf.data, current, effect) == 0
+		   && memcmp(plan->record_buf.data + effect + 1, current + effect + 1, length - effect - 1)
+				  == 0;
+}
+
+static ClusterTxOutcome
+cluster_runtime_visibility_origin_plan_copy_operation_internal(
+	ClusterRuntimeVisibilityOriginPlan *plan, ClusterTxResolveMode mode,
+	const ClusterSemanticAdmissionToken *admission, ClusterUndoBlock0CurrentGuard *guard,
+	const ClusterUndoBlock0ResolvedRoot *root, ClusterTxResolution *top_out,
+	ClusterSavepointReaderRecord *operation_out, char data_out[BLCKSZ],
+	ClusterTxResolveReason *reason_out, bool allow_readthrough)
+{
+	ClusterRuntimeVisibilityOriginPlanData *data
+		= cluster_runtime_visibility_origin_plan_data(plan);
+	ClusterUndoBlock0ResolvedRoot final_root;
+	ClusterUndoBlock0Generation generation = { 0 }, final_generation = { 0 };
+	ClusterSavepointReaderRecord decoded;
+	ClusterTxResolveReason reason = CLUSTER_TX_RESOLVE_AUTHORITY_STALE;
+	PGAlignedBlock page;
+	PGAlignedBlock record;
+	size_t length;
+
+	if (top_out != NULL)
+		memset(top_out, 0, sizeof(*top_out));
+	if (operation_out != NULL)
+		memset(operation_out, 0, sizeof(*operation_out));
+	if (data == NULL || admission == NULL || guard == NULL || root == NULL || top_out == NULL
+		|| operation_out == NULL || data_out == NULL
+		|| data->magic != CLUSTER_RUNTIME_VISIBILITY_ORIGIN_PLAN_MAGIC || !data->valid
+		|| data->operation_plan != ORIGIN_PLAN_OPERATION || !data->candidate_valid
+		|| data->candidate_recycled_abort || data->mode != mode
+		|| !cluster_runtime_visibility_candidate_root_matches(&data->data_root, root)
+		|| !cluster_runtime_visibility_admission_current(mode, admission))
+		goto failed;
+	if (cluster_undo_block0_current_sample_generation(guard, root, &generation)
+			!= CLUSTER_UNDO_BLOCK0_OK
+		|| !generation.known || generation.value != data->data_generation.value
+		|| !cluster_runtime_visibility_origin_data_copy(
+			data->data_logical.segment_id, data->data_logical.owner_instance, data->data_block_no,
+			page.data, allow_readthrough, NULL)
+		|| !cluster_savepoint_reader_extract_identity(&data->operation, &data->locator, page.data,
+													  record.data, &length, &decoded)
+		|| !cluster_runtime_visibility_operation_record_matches(data, record.data, length)
+		|| cluster_undo_block0_current_sample_generation(guard, root, &final_generation)
+			   != CLUSTER_UNDO_BLOCK0_OK
+		|| !final_generation.known || final_generation.value != data->data_generation.value
+		|| !cluster_runtime_visibility_resolve_root_admitted(
+			mode, admission, CLUSTER_UNDO_PATH_RUNTIME_SHARED, data->data_logical.owner_instance,
+			data->data_logical.segment_id, &final_root)
+		|| !cluster_runtime_visibility_candidate_root_matches(root, &final_root)
+		|| !cluster_runtime_visibility_admission_current(mode, admission))
+		goto failed;
+	/* Publish the sampled top and newly read disposition together. Do not
+	 * upgrade ACTIVE, synthesize child ABORTED, or populate ordinary memo/
+	 * creation/xmax projections whose consumers cannot interpret operations. */
+	*top_out = data->candidate;
+	*operation_out = decoded;
+	memcpy(data_out, page.data, BLCKSZ);
+	data->valid = false;
+	if (reason_out != NULL)
+		*reason_out = CLUSTER_TX_RESOLVE_NONE;
+	return top_out->outcome;
+
+failed:
+	if (reason_out != NULL)
+		*reason_out = reason;
+	return CLUSTER_TX_UNKNOWN;
+}
+
+ClusterTxOutcome
+cluster_runtime_visibility_origin_plan_copy_operation_held(
+	ClusterRuntimeVisibilityOriginPlan *plan, ClusterTxResolveMode mode,
+	const ClusterSemanticAdmissionToken *admission, ClusterUndoBlock0CurrentGuard *guard,
+	const ClusterUndoBlock0ResolvedRoot *root, ClusterTxResolution *top_out,
+	ClusterSavepointReaderRecord *operation_out, char data_out[BLCKSZ],
+	ClusterTxResolveReason *reason_out)
+{
+	return cluster_runtime_visibility_origin_plan_copy_operation_internal(
+		plan, mode, admission, guard, root, top_out, operation_out, data_out, reason_out, false);
+}
+
+ClusterTxOutcome
+cluster_runtime_visibility_origin_plan_copy_peer_held(
+	ClusterRuntimeVisibilityOriginPlan *plan, ClusterTxResolveMode mode,
+	const ClusterSemanticAdmissionToken *admission, ClusterUndoBlock0CurrentGuard *guard,
+	const ClusterUndoBlock0ResolvedRoot *root, ClusterTxResolution *top_out,
+	ClusterR4PeerOperationProof *peer_out, char data_out[BLCKSZ],
+	ClusterTxResolveReason *reason_out)
+{
+	ClusterRuntimeVisibilityOriginPlanData *data
+		= cluster_runtime_visibility_origin_plan_data(plan);
+	ClusterSavepointReaderRecord decoded;
+	ClusterTxOutcome outcome;
+	if (peer_out != NULL)
+		memset(peer_out, 0, sizeof(*peer_out));
+	/* The DATA tail is a compare challenge, never its own FullXid source.
+	 * F's exact original/retained source must have been sampled under TT;
+	 * absence cannot cause another acquisition or a raw-xid fallback. */
+	if (data == NULL || peer_out == NULL || top_out == NULL
+		|| data->magic != CLUSTER_RUNTIME_VISIBILITY_ORIGIN_PLAN_MAGIC || !data->valid
+		|| data->operation_plan != ORIGIN_PLAN_OPERATION || !data->candidate_valid
+		|| !FullTransactionIdIsNormal(data->candidate.local_original_full_xid)
+		|| !FullTransactionIdEquals(data->candidate.local_original_full_xid,
+									data->operation.top_fxid)) {
+		if (top_out != NULL)
+			memset(top_out, 0, sizeof(*top_out));
+		if (reason_out != NULL)
+			*reason_out = CLUSTER_TX_RESOLVE_AUTHORITY_UNAVAILABLE;
+		return CLUSTER_TX_UNKNOWN;
+	}
+	outcome = cluster_runtime_visibility_origin_plan_copy_operation_held(
+		plan, mode, admission, guard, root, top_out, &decoded, data_out, reason_out);
+	if (outcome == CLUSTER_TX_UNKNOWN)
+		return outcome;
+	peer_out->identity = data->operation;
+	peer_out->flags = data->operation.operation_sequence != 0 ? CLUSTER_R4_OPERATION_CHILD
+															  : CLUSTER_R4_OPERATION_V1;
+	peer_out->effect = data->operation.operation_sequence != 0 ? decoded.operation.effect_state : 0;
+	peer_out->record_format = data->operation.operation_sequence != 0 ? 2 : 1;
+	peer_out->outcome = outcome;
+	peer_out->proof_kind = top_out->proof_kind;
+	peer_out->commit_scn = top_out->commit_scn;
+	peer_out->admission_generation = admission->record_generation;
+	peer_out->uba = data->locator.uba;
+	return outcome;
+}
+
+#define CLUSTER_OPERATION_ORIGIN_READ_MAGIC UINT32_C(0x4f505244)
+
+/* History is a strategy of the original plan, not a second authority
+ * service. A V1 DATA capture intentionally has no original FullXid. */
+static bool
+cluster_runtime_visibility_history_scope_current(const ClusterMxHistoryRequest *request,
+												 ClusterTxResolveMode mode,
+												 const ClusterSemanticAdmissionToken *admission)
+{
+	return request != NULL && admission != NULL
+		   && (mode == CLUSTER_TX_RESOLVE_VISIBILITY || mode == CLUSTER_TX_RESOLVE_TERMINAL_CENSUS)
+		   && (request->edge_kind != CMXH_CREATOR_ROOT
+			   || mode == CLUSTER_TX_RESOLVE_TERMINAL_CENSUS)
+		   && !(request->flags & CLUSTER_MX_HISTORY_CANCEL)
+		   && request->feature_bit == admission->feature_bit
+		   && request->admission_generation == admission->record_generation
+		   && request->read_epoch == admission->formation_epoch
+		   && request->forward.epoch == admission->formation_epoch
+		   && request->forward.master_node == cluster_node_id
+		   && cluster_runtime_visibility_admission_current(mode, admission);
+}
+
+static bool
+cluster_runtime_visibility_history_plan(const ClusterRuntimeVisibilityOriginPlanData *data)
+{
+	return data != NULL && data->magic == CLUSTER_RUNTIME_VISIBILITY_ORIGIN_PLAN_MAGIC
+		   && data->operation_plan >= ORIGIN_PLAN_HISTORY_V1_UNKNOWN
+		   && data->operation_plan <= ORIGIN_PLAN_HISTORY_CONTROL;
+}
+
+static ClusterHistoryColdStats history_cold_stats;
+StaticAssertDecl(sizeof(ClusterHistoryColdStats) == 128, "history cold observation size");
+static const uint64 history_cold_bounds_us[CLUSTER_HISTORY_COLD_HIST_BUCKETS]
+	= { 10, 50, 100, 500, 1000, 5000, 10000, 50000, 100000, 1000000, UINT64_MAX };
+
+static ClusterHistoryDataStep
+cluster_runtime_visibility_history_prepare_locator_held(const ClusterTxLocator *locator,
+	bool expect_generation, uint32 expected_generation, ClusterTxResolveMode mode,
+	const ClusterSemanticAdmissionToken *admission, ClusterUndoBlock0CurrentGuard *guard,
+	const ClusterUndoBlock0ResolvedRoot *root, volatile bool *cold_read_available)
+{
+	ClusterUndoBlock0Generation generation = { false, 0 }, final_generation = { false, 0 };
+	ClusterUndoBlock0ResolvedRoot current_root;
+	ClusterUndoBufPin pin;
+	volatile ClusterUndoBufReadObservation observation = { false, 0 };
+	volatile bool pool_ok = false;
+	PGAlignedBlock page;
+	instr_time start, elapsed;
+	uint32 segment, block;
+	uint16 slot, row;
+	uint8 owner;
+
+	if (CritSectionCount != 0 || locator == NULL || cold_read_available == NULL
+		|| guard == NULL || root == NULL
+		|| !uba_decode_record(locator->uba, &segment, &block, &slot, &row)
+		|| cluster_node_id < 0 || cluster_node_id >= CLUSTER_MAX_NODES
+		|| uba_origin_node_id(locator->uba) != (NodeId)cluster_node_id)
+		return CLUSTER_HISTORY_DATA_FAILED;
+	owner = (uint8)(cluster_node_id + 1);
+	if (!cluster_runtime_visibility_resolve_root_admitted(
+			mode, admission, CLUSTER_UNDO_PATH_RUNTIME_SHARED, owner, segment, &current_root)
+		|| !cluster_runtime_visibility_candidate_root_matches(root, &current_root)
+		|| cluster_undo_block0_current_sample_generation(guard, root, &generation)
+			   != CLUSTER_UNDO_BLOCK0_OK
+		|| !generation.known || generation.value == UINT32_MAX
+		|| (expect_generation && expected_generation != generation.value))
+		return CLUSTER_HISTORY_DATA_FAILED;
+	if (cluster_undo_buf_copy_resident(segment, owner, block, page.data))
+		return CLUSTER_HISTORY_DATA_READY;
+	if (!*cold_read_available)
+		return CLUSTER_HISTORY_DATA_DEFERRED;
+	/* Consume before the call: ERROR and cache races cannot reset the budget. */
+	*cold_read_available = false;
+	INSTR_TIME_SET_CURRENT(start);
+	PG_TRY();
+	{
+		char *bytes = cluster_undo_buf_pin_observed(segment, owner, block, CLUSTER_UNDO_BUF_SHARED,
+													&pin, &observation);
+		if (bytes != NULL) {
+			cluster_undo_buf_unpin(&pin);
+			pool_ok = true;
+		}
+	}
+	PG_FINALLY();
+	{
+		INSTR_TIME_SET_CURRENT(elapsed);
+		INSTR_TIME_SUBTRACT(elapsed, start);
+		history_cold_stats.drain_ns += Max(INT64CONST(0), INSTR_TIME_GET_NANOSEC(elapsed));
+		if (observation.read_started) {
+			uint64 us = observation.read_ns / 1000 + (observation.read_ns % 1000 != 0);
+			history_cold_stats.reads++;
+			history_cold_stats.read_failures += !pool_ok;
+			history_cold_stats.read_ns += observation.read_ns;
+			history_cold_stats.max_read_ns
+				= Max(history_cold_stats.max_read_ns, observation.read_ns);
+			for (int i = 0; i < CLUSTER_HISTORY_COLD_HIST_BUCKETS; i++)
+				if (us <= history_cold_bounds_us[i]) {
+					history_cold_stats.histogram[i]++;
+					break;
+				}
+		}
+	}
+	PG_END_TRY();
+	if (!pool_ok
+		|| cluster_undo_block0_current_sample_generation(guard, root, &final_generation)
+			   != CLUSTER_UNDO_BLOCK0_OK
+		|| !final_generation.known || final_generation.value != generation.value
+		|| !cluster_runtime_visibility_resolve_root_admitted(
+			mode, admission, CLUSTER_UNDO_PATH_RUNTIME_SHARED, owner, segment, &current_root)
+		|| !cluster_runtime_visibility_candidate_root_matches(root, &current_root))
+		return CLUSTER_HISTORY_DATA_FAILED;
+	return CLUSTER_HISTORY_DATA_READY;
+}
+
+ClusterHistoryDataStep
+cluster_runtime_visibility_history_prepare_data_held(const ClusterMxHistoryRequest *request,
+	ClusterTxResolveMode mode, const ClusterSemanticAdmissionToken *admission,
+	ClusterUndoBlock0CurrentGuard *guard, const ClusterUndoBlock0ResolvedRoot *root,
+	volatile bool *cold_read_available)
+{
+	ClusterHistoryDataStep step;
+	if (!cluster_runtime_visibility_history_scope_current(request, mode, admission))
+		return CLUSTER_HISTORY_DATA_FAILED;
+	step = cluster_runtime_visibility_history_prepare_locator_held(&request->locator,
+		(request->flags & CLUSTER_MX_HISTORY_EXPECT_DATA_GENERATION) != 0,
+		request->expected_data_generation, mode, admission, guard, root, cold_read_available);
+	return step == CLUSTER_HISTORY_DATA_READY
+		&& !cluster_runtime_visibility_history_scope_current(request, mode, admission)
+		? CLUSTER_HISTORY_DATA_FAILED : step;
+}
+
+ClusterHistoryDataStep
+cluster_runtime_visibility_mx_history_prepare_data_held(const ClusterTxLocator *locator,
+	ClusterTxResolveMode mode, const ClusterSemanticAdmissionToken *admission,
+	ClusterUndoBlock0CurrentGuard *guard, const ClusterUndoBlock0ResolvedRoot *root,
+	volatile bool *cold_read_available)
+{
+	ClusterHistoryDataStep step;
+	if ((mode != CLUSTER_TX_RESOLVE_VISIBILITY && mode != CLUSTER_TX_RESOLVE_TERMINAL_CENSUS)
+		|| !cluster_runtime_visibility_admission_current(mode, admission))
+		return CLUSTER_HISTORY_DATA_FAILED;
+	step = cluster_runtime_visibility_history_prepare_locator_held(locator, false, 0,
+		mode, admission, guard, root, cold_read_available);
+	return step == CLUSTER_HISTORY_DATA_READY
+		&& !cluster_runtime_visibility_admission_current(mode, admission)
+		? CLUSTER_HISTORY_DATA_FAILED : step;
+}
+
+void
+cluster_runtime_visibility_history_cold_snapshot(ClusterHistoryColdStats *out)
+{
+	if (out != NULL)
+		*out = history_cold_stats;
+}
+
+static uint64
+history_cold_quantile_upper_us(unsigned percent)
+{
+	uint64 rank = (history_cold_stats.reads / 100) * percent
+				  + ((history_cold_stats.reads % 100) * percent + 99) / 100;
+	uint64 count = 0;
+	uint64 max_us
+		= history_cold_stats.max_read_ns / 1000 + (history_cold_stats.max_read_ns % 1000 != 0);
+	if (rank == 0)
+		return 0;
+	for (int i = 0; i < CLUSTER_HISTORY_COLD_HIST_BUCKETS; i++) {
+		count += history_cold_stats.histogram[i];
+		if (count >= rank)
+			return Min(history_cold_bounds_us[i], max_us);
+	}
+	return max_us;
+}
+
+void
+cluster_runtime_visibility_history_cold_dump(char *out, Size capacity)
+{
+	if (out == NULL || capacity == 0)
+		return;
+	snprintf(out, capacity,
+			 "reads=" UINT64_FORMAT " read_failures=" UINT64_FORMAT " read_ns=" UINT64_FORMAT
+			 " drain_ns=" UINT64_FORMAT " p50_le_us=" UINT64_FORMAT " p99_le_us=" UINT64_FORMAT
+			 " max_read_ns=" UINT64_FORMAT,
+			 history_cold_stats.reads, history_cold_stats.read_failures, history_cold_stats.read_ns,
+			 history_cold_stats.drain_ns, history_cold_quantile_upper_us(50),
+			 history_cold_quantile_upper_us(99), history_cold_stats.max_read_ns);
+}
+
+ClusterRuntimeVisibilityOriginStep
+cluster_runtime_visibility_origin_plan_freeze_history_held(
+	const ClusterMxHistoryRequest *request, ClusterTxResolveMode mode,
+	const ClusterSemanticAdmissionToken *admission, ClusterUndoBlock0CurrentGuard *guard,
+	const ClusterUndoBlock0ResolvedRoot *root, ClusterRuntimeVisibilityOriginPlan *plan,
+	ClusterMxHistoryRecord *record_out, ClusterTxResolveReason *reason_out)
+{
+	ClusterRuntimeVisibilityOriginPlanData *data;
+	ClusterUndoBlock0Generation generation = { false, 0 }, final_generation = { false, 0 };
+	ClusterMxHistoryRecord record;
+	PGAlignedBlock page;
+	uint32 segment, block;
+	uint16 slot, row;
+	ClusterTxResolveReason reason = CLUSTER_TX_RESOLVE_AUTHORITY_UNAVAILABLE;
+
+	if (record_out != NULL)
+		memset(record_out, 0, sizeof(*record_out));
+	if (plan != NULL)
+		memset(plan, 0, sizeof(*plan));
+	if (plan == NULL || guard == NULL || root == NULL
+		|| !cluster_runtime_visibility_history_scope_current(request, mode, admission)
+		|| !uba_decode_record(request->locator.uba, &segment, &block, &slot, &row)
+		|| cluster_node_id < 0 || cluster_node_id >= CLUSTER_MAX_NODES
+		|| uba_origin_node_id(request->locator.uba) != (NodeId)cluster_node_id)
+		goto failed;
+	data = cluster_runtime_visibility_origin_plan_data(plan);
+	data->data_logical.owner_instance = (uint8)(cluster_node_id + 1);
+	data->data_logical.segment_id = segment;
+	if (cluster_undo_block0_current_sample_generation(guard, root, &generation)
+			!= CLUSTER_UNDO_BLOCK0_OK
+		|| !generation.known || generation.value == UINT32_MAX
+		|| ((request->flags & CLUSTER_MX_HISTORY_EXPECT_DATA_GENERATION)
+			&& request->expected_data_generation != generation.value)
+		|| !cluster_runtime_visibility_origin_data_copy(segment, data->data_logical.owner_instance,
+														block, page.data, false, NULL)
+		|| !cluster_mx_history_record_capture(request, page.data, data->record_buf.data, &record)
+		|| cluster_undo_block0_current_sample_generation(guard, root, &final_generation)
+			   != CLUSTER_UNDO_BLOCK0_OK
+		|| !final_generation.known || generation.value != final_generation.value
+		|| !cluster_runtime_visibility_history_scope_current(request, mode, admission))
+		goto failed;
+	data->operation = record.identity;
+	data->operation_plan
+		= record.record_class == CMXH_V1_TOP
+			  ? (record.canonical_generation_known ? ORIGIN_PLAN_HISTORY_V1_OWNER
+												   : ORIGIN_PLAN_HISTORY_V1_UNKNOWN)
+			  : (record.record_class == CMXH_OPERATION ? ORIGIN_PLAN_HISTORY_OPERATION
+													   : ORIGIN_PLAN_HISTORY_CONTROL);
+	data->locator = data->canonical_locator = request->locator;
+	data->locator.tt_wrap = data->canonical_locator.tt_wrap = record.identity.canonical.wrap;
+	data->magic = CLUSTER_RUNTIME_VISIBILITY_ORIGIN_PLAN_MAGIC;
+	data->valid = true;
+	data->mode = mode;
+	data->data_root = *root;
+	data->data_generation = generation;
+	data->data_block_no = block;
+	data->record_offset = record.record_offset;
+	data->record_length = record.record_length;
+	data->tt_slot_offset = slot;
+	data->tt_logical.segment_id = record.identity.canonical.segment_id;
+	data->tt_logical.owner_instance
+		= (uint8)((data->tt_logical.segment_id - 1) / CLUSTER_UNDO_SEGS_PER_INSTANCE + 1);
+	if (reason_out != NULL)
+		*reason_out = CLUSTER_TX_RESOLVE_NONE;
+	if (record_out != NULL)
+		*record_out = record;
+	return CLUSTER_RUNTIME_VISIBILITY_ORIGIN_NEEDS_CANONICAL;
+failed:
+	if (plan != NULL)
+		memset(plan, 0, sizeof(*plan));
+	if (reason_out != NULL)
+		*reason_out = reason;
+	return CLUSTER_RUNTIME_VISIBILITY_ORIGIN_FAILED;
+}
+
+bool
+cluster_runtime_visibility_origin_plan_sample_history_held(
+	ClusterRuntimeVisibilityOriginPlan *plan, const ClusterMxHistoryRequest *request,
+	ClusterTxResolveMode mode, const ClusterSemanticAdmissionToken *admission,
+	ClusterUndoBlock0CurrentGuard *guard, const ClusterUndoBlock0ResolvedRoot *root,
+	ClusterTxResolution *top_out, ClusterTxResolveReason *reason_out)
+{
+	ClusterRuntimeVisibilityOriginPlanData *data
+		= cluster_runtime_visibility_origin_plan_data(plan);
+	ClusterMxHistoryRecord record = { 0 };
+	ClusterSavepointReaderIdentity identity;
+	if (top_out != NULL)
+		memset(top_out, 0, sizeof(*top_out));
+	if (!cluster_runtime_visibility_history_plan(data) || top_out == NULL
+		|| !cluster_runtime_visibility_history_scope_current(request, mode, admission)
+		|| !cluster_tx_locator_reply_matches(&request->locator, &data->locator))
+		goto failed;
+	if (!cluster_runtime_visibility_origin_plan_sample_canonical_held(plan, mode, admission, guard,
+																	  root, reason_out))
+		return false;
+	if (request->edge_kind == CMXH_CREATOR_ROOT) {
+		XLogRecPtr commit_lsn;
+		ClusterUndoBlock0Generation generation = { false, 0 };
+		ClusterUndoBlock0ResolvedRoot final_root;
+		/* Native CLOG's group LSN covers this exact xid's commit record.
+		 * Zero means synchronous/already-persisted CLOG, not an arbitrary flush
+		 * pointer. Never flush or wait in LMS to make precommit evidence pass. */
+		if (data->candidate.outcome != CLUSTER_TX_COMMITTED
+			|| TransactionIdGetStatus(data->candidate.top_xid, &commit_lsn)
+				   != TRANSACTION_STATUS_COMMITTED
+			|| commit_lsn > GetFlushRecPtr(NULL)
+			|| cluster_undo_block0_current_sample_generation(guard, root, &generation)
+				   != CLUSTER_UNDO_BLOCK0_OK
+			|| !generation.known || generation.value != data->candidate.local_canonical_generation
+			|| !cluster_runtime_visibility_resolve_root_admitted(
+				mode, admission, CLUSTER_UNDO_PATH_RUNTIME_SHARED, data->tt_logical.owner_instance,
+				data->tt_logical.segment_id, &final_root)
+			|| !cluster_runtime_visibility_candidate_root_matches(root, &final_root))
+			goto failed;
+	}
+	record.identity = data->operation;
+	record.record_class
+		= data->operation_plan <= ORIGIN_PLAN_HISTORY_V1_OWNER
+			  ? CMXH_V1_TOP
+			  : (data->operation_plan == ORIGIN_PLAN_HISTORY_OPERATION ? CMXH_OPERATION
+																	   : CMXH_ROLLBACK_CONTROL);
+	record.canonical_generation_known = data->operation_plan != ORIGIN_PLAN_HISTORY_V1_UNKNOWN;
+	if (!cluster_mx_history_record_bind_top(request, &record, &data->candidate, &identity)
+		|| !cluster_runtime_visibility_history_scope_current(request, mode, admission))
+		goto failed;
+	data->operation = identity;
+	*top_out = data->candidate;
+	if (reason_out != NULL)
+		*reason_out = CLUSTER_TX_RESOLVE_NONE;
+	return true;
+failed:
+	if (cluster_runtime_visibility_history_plan(data))
+		data->candidate_valid = false;
+	if (reason_out != NULL)
+		*reason_out = CLUSTER_TX_RESOLVE_AUTHORITY_UNAVAILABLE;
+	return false;
+}
+
+ClusterTxOutcome
+cluster_runtime_visibility_origin_plan_copy_history_held(
+	ClusterRuntimeVisibilityOriginPlan *plan, const ClusterMxHistoryRequest *request,
+	ClusterTxResolveMode mode, const ClusterSemanticAdmissionToken *admission,
+	ClusterUndoBlock0CurrentGuard *guard, const ClusterUndoBlock0ResolvedRoot *root,
+	ClusterTxResolution *top_out, ClusterMxHistoryRecord *record_out, uint32 *data_generation_out,
+	char data_out[BLCKSZ], ClusterTxResolveReason *reason_out)
+{
+	ClusterRuntimeVisibilityOriginPlanData *data
+		= cluster_runtime_visibility_origin_plan_data(plan);
+	ClusterMxHistoryRecord first = { 0 }, record;
+	ClusterSavepointReaderIdentity identity;
+	ClusterUndoBlock0Generation generation = { false, 0 }, final_generation = { false, 0 };
+	ClusterUndoBlock0ResolvedRoot final_root;
+	PGAlignedBlock page, bytes;
+
+	if (top_out != NULL)
+		memset(top_out, 0, sizeof(*top_out));
+	if (record_out != NULL)
+		memset(record_out, 0, sizeof(*record_out));
+	if (data_generation_out != NULL)
+		*data_generation_out = 0;
+	if (!cluster_runtime_visibility_history_plan(data) || !data->valid || !data->candidate_valid
+		|| data->candidate_recycled_abort || data->mode != mode || guard == NULL || root == NULL
+		|| top_out == NULL || record_out == NULL || data_generation_out == NULL || data_out == NULL
+		|| !cluster_runtime_visibility_history_scope_current(request, mode, admission)
+		|| !cluster_tx_locator_reply_matches(&request->locator, &data->locator)
+		|| !cluster_runtime_visibility_candidate_root_matches(&data->data_root, root))
+		goto failed;
+	first.record_offset = data->record_offset;
+	first.record_length = data->record_length;
+	if (cluster_undo_block0_current_sample_generation(guard, root, &generation)
+			!= CLUSTER_UNDO_BLOCK0_OK
+		|| !generation.known || generation.value != data->data_generation.value
+		|| !cluster_runtime_visibility_origin_data_copy(data->data_logical.segment_id,
+														data->data_logical.owner_instance,
+														data->data_block_no, page.data, false, NULL)
+		|| !cluster_mx_history_record_recheck(request, &first, data->record_buf.data,
+											  data->record_length, page.data, bytes.data, &record)
+		|| !cluster_mx_history_record_bind_top(request, &record, &data->candidate, &identity)
+		|| cluster_undo_block0_current_sample_generation(guard, root, &final_generation)
+			   != CLUSTER_UNDO_BLOCK0_OK
+		|| !final_generation.known || final_generation.value != generation.value
+		|| !cluster_runtime_visibility_resolve_root_admitted(
+			mode, admission, CLUSTER_UNDO_PATH_RUNTIME_SHARED, data->data_logical.owner_instance,
+			data->data_logical.segment_id, &final_root)
+		|| !cluster_runtime_visibility_candidate_root_matches(root, &final_root)
+		|| !cluster_runtime_visibility_history_scope_current(request, mode, admission))
+		goto failed;
+	record.identity = identity;
+	record.canonical_generation_known = true;
+	*top_out = data->candidate;
+	*record_out = record;
+	*data_generation_out = generation.value;
+	memcpy(data_out, page.data, BLCKSZ);
+	data->valid = false;
+	if (reason_out != NULL)
+		*reason_out = CLUSTER_TX_RESOLVE_NONE;
+	return top_out->outcome;
+failed:
+	if (reason_out != NULL)
+		*reason_out = CLUSTER_TX_RESOLVE_AUTHORITY_UNAVAILABLE;
+	return CLUSTER_TX_UNKNOWN;
+}
+
+typedef enum ClusterOperationOriginPhase {
+	OPERATION_ORIGIN_ACQUIRE = 0,
+	OPERATION_ORIGIN_ACQUIRE_POLL,
+	OPERATION_ORIGIN_OBSERVE,
+	OPERATION_ORIGIN_RELEASE,
+	OPERATION_ORIGIN_RELEASE_POLL,
+	OPERATION_ORIGIN_FINISH
+} ClusterOperationOriginPhase;
+
+typedef struct ClusterOperationOriginRead {
+	uint32 magic;
+	ClusterOperationOriginPhase state;
+	int phase;
+	bool active;
+	bool observed;
+	bool has_expected;
+	bool has_head;
+	bool has_retained;
+	bool has_mx_key;
+	bool has_history;
+	bool allow_readthrough;
+	bool wait_pending;
+	ClusterTxLocator locator;
+	ClusterSavepointOperationKey mx_key;
+	ClusterMxHistoryRequestWire history;
+	ClusterSavepointOperation expected;
+	ClusterItlSlotData head;
+	BufferTag tag;
+	ClusterSavepointReaderIdentity identity;
+	ClusterSemanticAdmissionToken admission;
+	ClusterTxResolveMode mode;
+	ClusterTxResolveReason reason;
+	ClusterUndoBlock0LogicalKey data_logical;
+	ClusterUndoBlock0LogicalKey tt_logical;
+	ClusterUndoBlock0ResolvedRoot data_root;
+	ClusterUndoBlock0ResolvedRoot root;
+	ClusterUndoBlock0CurrentGuard guard;
+	ClusterRuntimeVisibilityOriginPlan plan;
+	ClusterTxResolution top;
+	ClusterSavepointReaderRecord operation;
+	PGAlignedBlock page;
+} ClusterOperationOriginRead;
+
+StaticAssertDecl(sizeof(ClusterOperationOriginRead)
+					 <= CLUSTER_RUNTIME_VISIBILITY_OPERATION_READ_BYTES,
+				 "operation origin continuation exceeds its process-local envelope");
+
+static ClusterOperationOriginRead *
+cluster_runtime_visibility_operation_read_data(ClusterRuntimeVisibilityOperationRead *read)
+{
+	return (ClusterOperationOriginRead *)read;
+}
+
+void
+cluster_runtime_visibility_operation_origin_read_cancel(ClusterRuntimeVisibilityOperationRead *read)
+{
+	ClusterOperationOriginRead *data = cluster_runtime_visibility_operation_read_data(read);
+
+	if (data == NULL)
+		return;
+	if (data->magic == CLUSTER_OPERATION_ORIGIN_READ_MAGIC && data->active)
+		cluster_undo_block0_current_cancel(&data->guard);
+	memset(read, 0, sizeof(*read));
+}
+
+static void
+cluster_runtime_visibility_operation_read_cleanup(int code, Datum arg)
+{
+	(void)code;
+	cluster_runtime_visibility_operation_origin_read_cancel(
+		(ClusterRuntimeVisibilityOperationRead *)DatumGetPointer(arg));
+}
+
+static bool
+cluster_runtime_visibility_operation_read_begin_internal(
+	ClusterRuntimeVisibilityOperationRead *state, const ClusterTxLocator *locator,
+	const ClusterSavepointOperation *expected, const ClusterSavepointReaderIdentity *retained,
+	const ClusterItlSlotData *head, const BufferTag *tag, ClusterTxResolveMode mode,
+	const ClusterSemanticAdmissionToken *admission, ClusterTxResolveReason *reason_out,
+	bool allow_readthrough, const ClusterSavepointOperationKey *mx_key,
+	const ClusterMxHistoryRequestWire *history)
+{
+	ClusterOperationOriginRead *read = cluster_runtime_visibility_operation_read_data(state);
+	uint32 segment, block;
+	uint16 slot, row;
+	ClusterTxResolveReason reason = CLUSTER_TX_RESOLVE_PROTOCOL;
+
+	if (state == NULL || locator == NULL
+		|| (history == NULL && mx_key == NULL && expected == NULL && (head == NULL || tag == NULL))
+		|| (history != NULL
+			&& (mx_key != NULL || expected != NULL || retained != NULL || head != NULL
+				|| tag != NULL))
+		|| (mx_key != NULL && (expected != NULL || retained != NULL || head != NULL || tag != NULL))
+		|| admission == NULL || read->magic != 0 || (expected != NULL && retained != NULL)
+		|| (mode != CLUSTER_TX_RESOLVE_VISIBILITY && mode != CLUSTER_TX_RESOLVE_TERMINAL_CENSUS))
+		goto failed;
+	reason = CLUSTER_TX_RESOLVE_AUTHORITY_UNAVAILABLE;
+	if (cluster_node_id < 0 || cluster_node_id >= CLUSTER_MAX_NODES
+		|| !uba_decode_record(locator->uba, &segment, &block, &slot, &row)
+		|| uba_origin_node_id(locator->uba) != (NodeId)cluster_node_id
+		|| !cluster_runtime_visibility_admission_current(mode, admission))
+		goto failed;
+	memset(state, 0, sizeof(*state));
+	read->magic = CLUSTER_OPERATION_ORIGIN_READ_MAGIC;
+	read->locator = *locator;
+	read->has_history = history != NULL;
+	if (history != NULL)
+		read->history = *history;
+	read->has_mx_key = mx_key != NULL;
+	if (mx_key != NULL)
+		read->mx_key = *mx_key;
+	read->has_expected = expected != NULL;
+	read->has_retained = retained != NULL;
+	if (retained != NULL)
+		read->identity = *retained;
+	read->has_head = head != NULL && tag != NULL;
+	if (expected != NULL)
+		read->expected = *expected;
+	if (read->has_head) {
+		read->head = *head;
+		read->tag = *tag;
+	}
+	read->mode = mode;
+	read->admission = *admission;
+	read->allow_readthrough = allow_readthrough;
+	read->data_logical.owner_instance = (uint8)(cluster_node_id + 1);
+	read->data_logical.segment_id = segment;
+	read->reason = CLUSTER_TX_RESOLVE_AUTHORITY_UNAVAILABLE;
+	cluster_runtime_visibility_ensure_exit_hooks();
+	if (reason_out != NULL)
+		*reason_out = CLUSTER_TX_RESOLVE_NONE;
+	return true;
+
+failed:
+	if (reason_out != NULL)
+		*reason_out = reason;
+	return false;
+}
+
+bool
+cluster_runtime_visibility_operation_origin_read_begin(
+	ClusterRuntimeVisibilityOperationRead *read, const ClusterTxLocator *locator,
+	const ClusterSavepointOperation *expected, const ClusterItlSlotData *head, const BufferTag *tag,
+	ClusterTxResolveMode mode, const ClusterSemanticAdmissionToken *admission,
+	ClusterTxResolveReason *reason_out)
+{
+	return cluster_runtime_visibility_operation_read_begin_internal(
+		read, locator, expected, NULL, head, tag, mode, admission, reason_out, false, NULL, NULL);
+}
+
+bool
+cluster_runtime_visibility_mx_operation_origin_read_begin(
+	ClusterRuntimeVisibilityOperationRead *state, const ClusterSavepointOperationKey *key,
+	ClusterTxResolveMode mode, const ClusterSemanticAdmissionToken *admission,
+	ClusterTxResolveReason *reason_out)
+{
+	return cluster_runtime_visibility_operation_read_begin_internal(
+		state, key != NULL ? &key->locator : NULL, NULL, NULL, NULL, NULL, mode, admission,
+		reason_out, false, key, NULL);
+}
+
+/* Retained canonical compare inputs, without a fabricated backend binding. */
+bool
+cluster_runtime_visibility_operation_origin_read_begin_retained(
+	ClusterRuntimeVisibilityOperationRead *read, const ClusterTxLocator *locator,
+	const ClusterSavepointReaderIdentity *owner, const ClusterItlSlotData *head,
+	const BufferTag *tag, ClusterTxResolveMode mode, const ClusterSemanticAdmissionToken *admission,
+	ClusterTxResolveReason *reason_out)
+{
+	if (owner == NULL) {
+		if (reason_out != NULL)
+			*reason_out = CLUSTER_TX_RESOLVE_PROTOCOL;
+		return false;
+	}
+	return cluster_runtime_visibility_operation_read_begin_internal(
+		read, locator, NULL, owner, head, tag, mode, admission, reason_out, false, NULL, NULL);
+}
+
+static bool
+cluster_runtime_visibility_history_request_decode(const ClusterMxHistoryRequestWire *wire,
+												  ClusterTxResolveMode mode,
+												  const ClusterSemanticAdmissionToken *admission,
+												  ClusterMxHistoryRequest *request)
+{
+	/* Claimed source is only a codec comparison here. GCS owns authenticated
+	 * transport/capability/participant qualification before calling us. */
+	return wire != NULL && admission != NULL
+		   && cluster_mx_history_request_decode(
+			   wire, sizeof(*wire), (int32)ClusterR4WireReadU32(wire->bytes + 36), cluster_node_id,
+			   admission->formation_epoch, request)
+		   && cluster_runtime_visibility_history_scope_current(request, mode, admission);
+}
+
+bool
+cluster_runtime_visibility_history_origin_read_begin(ClusterRuntimeVisibilityOperationRead *state,
+													 const ClusterMxHistoryRequestWire *wire,
+													 ClusterTxResolveMode mode,
+													 const ClusterSemanticAdmissionToken *admission,
+													 ClusterTxResolveReason *reason_out)
+{
+	ClusterMxHistoryRequest request;
+	if (!cluster_runtime_visibility_history_request_decode(wire, mode, admission, &request)) {
+		if (reason_out != NULL)
+			*reason_out = CLUSTER_TX_RESOLVE_PROTOCOL;
+		return false;
+	}
+	return cluster_runtime_visibility_operation_read_begin_internal(
+		state, &request.locator, NULL, NULL, NULL, NULL, mode, admission, reason_out, false, NULL,
+		wire);
+}
+
+/* Three held observations share the original acquire/release/cancel FSM. */
+static bool
+cluster_runtime_visibility_history_origin_observe(ClusterOperationOriginRead *read)
+{
+	ClusterMxHistoryRequest request;
+	ClusterMxHistoryRecord record;
+	uint32 generation;
+	if (!cluster_runtime_visibility_history_request_decode(&read->history, read->mode,
+														   &read->admission, &request)) {
+		read->reason = CLUSTER_TX_RESOLVE_AUTHORITY_STALE;
+		return false;
+	}
+	if (read->phase == 0) {
+		read->data_root = read->root;
+		return cluster_runtime_visibility_origin_plan_freeze_history_held(
+				   &request, read->mode, &read->admission, &read->guard, &read->root, &read->plan,
+				   NULL, &read->reason)
+				   == CLUSTER_RUNTIME_VISIBILITY_ORIGIN_NEEDS_CANONICAL
+			   && cluster_runtime_visibility_origin_plan_canonical_logical(&read->plan,
+																		   &read->tt_logical);
+	}
+	if (read->phase == 1)
+		return cluster_runtime_visibility_origin_plan_sample_history_held(
+			&read->plan, &request, read->mode, &read->admission, &read->guard, &read->root,
+			&read->top, &read->reason);
+	return read->phase == 2
+		   && cluster_runtime_visibility_origin_plan_copy_history_held(
+				  &read->plan, &request, read->mode, &read->admission, &read->guard, &read->root,
+				  &read->top, &record, &generation, read->page.data, &read->reason)
+				  != CLUSTER_TX_UNKNOWN;
+}
+
+/* These are the original held-only operations. No guard or DATA pin spans
+ * phases, including DATA and TT in the same segment. */
+static bool
+cluster_runtime_visibility_operation_origin_observe(ClusterOperationOriginRead *read)
+{
+	if (read->has_history)
+		return cluster_runtime_visibility_history_origin_observe(read);
+	if (read->phase == 0) {
+		bool frozen;
+
+		read->data_root = read->root;
+		frozen
+			= cluster_runtime_visibility_origin_plan_freeze_operation_internal(
+				  &read->locator, read->has_expected ? &read->expected : NULL,
+				  read->has_retained ? &read->identity : NULL, read->has_head ? &read->head : NULL,
+				  read->has_head ? &read->tag : NULL, read->mode, &read->admission, NULL,
+				  &read->guard, &read->root, &read->plan, &read->reason, read->allow_readthrough,
+				  read->has_mx_key ? &read->mx_key : NULL)
+				  == CLUSTER_RUNTIME_VISIBILITY_ORIGIN_NEEDS_CANONICAL
+			  && cluster_runtime_visibility_origin_plan_canonical_logical(&read->plan,
+																		  &read->tt_logical);
+		if (frozen)
+			read->identity = cluster_runtime_visibility_origin_plan_data(&read->plan)->operation;
+		return frozen;
+	}
+	if (read->phase == 1) {
+		const ClusterRuntimeVisibilityOriginPlanData *data;
+		if (!cluster_runtime_visibility_origin_plan_sample_canonical_held(
+				&read->plan, read->mode, &read->admission, &read->guard, &read->root,
+				&read->reason))
+			return false;
+		data = cluster_runtime_visibility_origin_plan_data(&read->plan);
+		/* The first DATA tail is only a challenge. Original TT provenance,
+		 * never that tail/raw xid, must independently bind the high epoch. */
+		if (read->has_mx_key
+			&& (!FullTransactionIdIsNormal(data->candidate.local_original_full_xid)
+				|| !FullTransactionIdEquals(data->candidate.local_original_full_xid,
+											read->mx_key.top_fxid))) {
+			read->reason = CLUSTER_TX_RESOLVE_AUTHORITY_UNAVAILABLE;
+			return false;
+		}
+		return true;
+	}
+	return cluster_runtime_visibility_origin_plan_copy_operation_internal(
+			   &read->plan, read->mode, &read->admission, &read->guard, &read->root, &read->top,
+			   &read->operation, read->page.data, &read->reason, read->allow_readthrough)
+		   != CLUSTER_TX_UNKNOWN;
+}
+
+static ClusterUndoBlock0CurrentStep
+cluster_runtime_visibility_operation_read_acquire(ClusterOperationOriginRead *read)
+{
+	const ClusterUndoBlock0LogicalKey *logical
+		= read->phase == 1 ? &read->tt_logical : &read->data_logical;
+	ClusterUndoBlock0Result failure;
+	ClusterUndoBlock0CurrentStep step;
+
+	if (!cluster_runtime_visibility_resolve_root_admitted(
+			read->mode, &read->admission, CLUSTER_UNDO_PATH_RUNTIME_SHARED, logical->owner_instance,
+			logical->segment_id, &read->root)
+		|| (read->phase == 2
+			&& !cluster_runtime_visibility_candidate_root_matches(&read->data_root, &read->root)))
+		return CLUSTER_UNDO_BLOCK0_CURRENT_FAILED;
+	memset(&read->guard, 0, sizeof(read->guard));
+	/* ERROR after registration still detaches this address-stable guard. */
+	read->active = true;
+	step = cluster_undo_block0_current_acquire_begin_admitted(
+		logical, CLUSTER_UNDO_BLOCK0_SCUR, 0, &read->admission, &read->guard, &failure);
+	if (step == CLUSTER_UNDO_BLOCK0_CURRENT_FAILED)
+		read->active = false;
+	return step;
+}
+
+/* One invocation performs at most one current begin/poll or held observation.
+ * A wake is not a grant; neither acquisition nor release is retried inline. */
+static ClusterRuntimeVisibilityOperationStep
+cluster_runtime_visibility_operation_read_advance(ClusterOperationOriginRead *read)
+{
+	ClusterUndoBlock0CurrentStep step;
+	ClusterUndoBlock0Result failure;
+
+	read->wait_pending = false;
+	if (!cluster_runtime_visibility_admission_current(read->mode, &read->admission)) {
+		read->reason = CLUSTER_TX_RESOLVE_AUTHORITY_STALE;
+		return CLUSTER_RUNTIME_VISIBILITY_OPERATION_FAILED;
+	}
+	switch (read->state) {
+	case OPERATION_ORIGIN_ACQUIRE:
+	case OPERATION_ORIGIN_ACQUIRE_POLL:
+		read->reason = CLUSTER_TX_RESOLVE_AUTHORITY_UNAVAILABLE;
+		if (read->state == OPERATION_ORIGIN_ACQUIRE)
+			step = cluster_runtime_visibility_operation_read_acquire(read);
+		else
+			step = cluster_undo_block0_current_acquire_poll(&read->guard, &failure);
+		if (step == CLUSTER_UNDO_BLOCK0_CURRENT_FAILED)
+			return CLUSTER_RUNTIME_VISIBILITY_OPERATION_FAILED;
+		if (step != CLUSTER_UNDO_BLOCK0_CURRENT_HELD
+			&& step != CLUSTER_UNDO_BLOCK0_CURRENT_PENDING) {
+			read->reason = CLUSTER_TX_RESOLVE_PROTOCOL;
+			return CLUSTER_RUNTIME_VISIBILITY_OPERATION_FAILED;
+		}
+		read->wait_pending = read->state == OPERATION_ORIGIN_ACQUIRE_POLL
+							 && step == CLUSTER_UNDO_BLOCK0_CURRENT_PENDING;
+		read->state = step == CLUSTER_UNDO_BLOCK0_CURRENT_HELD ? OPERATION_ORIGIN_OBSERVE
+															   : OPERATION_ORIGIN_ACQUIRE_POLL;
+		break;
+	case OPERATION_ORIGIN_OBSERVE:
+		read->observed = cluster_runtime_visibility_operation_origin_observe(read);
+		read->state = OPERATION_ORIGIN_RELEASE;
+		break;
+	case OPERATION_ORIGIN_RELEASE:
+	case OPERATION_ORIGIN_RELEASE_POLL:
+		if (read->state == OPERATION_ORIGIN_RELEASE)
+			step = cluster_undo_block0_current_release_begin(&read->guard, &failure);
+		else
+			step = cluster_undo_block0_current_release_poll(&read->guard, &failure);
+		if (step == CLUSTER_UNDO_BLOCK0_CURRENT_FAILED)
+			return CLUSTER_RUNTIME_VISIBILITY_OPERATION_FAILED;
+		if (step != CLUSTER_UNDO_BLOCK0_CURRENT_RELEASED
+			&& step != CLUSTER_UNDO_BLOCK0_CURRENT_PENDING) {
+			read->reason = CLUSTER_TX_RESOLVE_PROTOCOL;
+			return CLUSTER_RUNTIME_VISIBILITY_OPERATION_FAILED;
+		}
+		read->wait_pending = read->state == OPERATION_ORIGIN_RELEASE_POLL
+							 && step == CLUSTER_UNDO_BLOCK0_CURRENT_PENDING;
+		read->state = OPERATION_ORIGIN_RELEASE_POLL;
+		if (step == CLUSTER_UNDO_BLOCK0_CURRENT_PENDING)
+			break;
+		read->active = false;
+		if (!read->observed)
+			return CLUSTER_RUNTIME_VISIBILITY_OPERATION_FAILED;
+		read->state = ++read->phase == 3 ? OPERATION_ORIGIN_FINISH : OPERATION_ORIGIN_ACQUIRE;
+		break;
+	case OPERATION_ORIGIN_FINISH:
+		return CLUSTER_RUNTIME_VISIBILITY_OPERATION_COMPLETE;
+	default:
+		read->reason = CLUSTER_TX_RESOLVE_PROTOCOL;
+		return CLUSTER_RUNTIME_VISIBILITY_OPERATION_FAILED;
+	}
+	return CLUSTER_RUNTIME_VISIBILITY_OPERATION_PENDING;
+}
+
+ClusterRuntimeVisibilityOperationStep
+cluster_runtime_visibility_operation_origin_read_poll(ClusterRuntimeVisibilityOperationRead *state,
+													  ClusterSavepointReaderIdentity *identity_out,
+													  ClusterTxResolution *top_out,
+													  ClusterSavepointReaderRecord *operation_out,
+													  char data_out[BLCKSZ],
+													  ClusterTxResolveReason *reason_out)
+{
+	ClusterOperationOriginRead *read = cluster_runtime_visibility_operation_read_data(state);
+	ClusterRuntimeVisibilityOperationStep step = CLUSTER_RUNTIME_VISIBILITY_OPERATION_FAILED;
+	ClusterTxResolveReason reason = CLUSTER_TX_RESOLVE_PROTOCOL;
+
+	if (identity_out != NULL)
+		memset(identity_out, 0, sizeof(*identity_out));
+	if (top_out != NULL)
+		memset(top_out, 0, sizeof(*top_out));
+	if (operation_out != NULL)
+		memset(operation_out, 0, sizeof(*operation_out));
+	if (read == NULL || read->magic != CLUSTER_OPERATION_ORIGIN_READ_MAGIC || read->has_history
+		|| identity_out == NULL || top_out == NULL || operation_out == NULL || data_out == NULL)
+		goto failed;
+	PG_ENSURE_ERROR_CLEANUP(cluster_runtime_visibility_operation_read_cleanup,
+							PointerGetDatum(state));
+	{
+		step = cluster_runtime_visibility_operation_read_advance(read);
+	}
+	PG_END_ENSURE_ERROR_CLEANUP(cluster_runtime_visibility_operation_read_cleanup,
+								PointerGetDatum(state));
+	if (step == CLUSTER_RUNTIME_VISIBILITY_OPERATION_FAILED) {
+		reason = read->reason == CLUSTER_TX_RESOLVE_NONE ? CLUSTER_TX_RESOLVE_AUTHORITY_UNAVAILABLE
+														 : read->reason;
+		goto failed;
+	}
+	if (step == CLUSTER_RUNTIME_VISIBILITY_OPERATION_COMPLETE) {
+		*identity_out = read->identity;
+		*top_out = read->top;
+		*operation_out = read->operation;
+		memcpy(data_out, read->page.data, BLCKSZ);
+		cluster_runtime_visibility_operation_origin_read_cancel(state);
+	}
+	if (reason_out != NULL)
+		*reason_out = CLUSTER_TX_RESOLVE_NONE;
+	return step;
+
+failed:
+	cluster_runtime_visibility_operation_origin_read_cancel(state);
+	if (reason_out != NULL)
+		*reason_out = reason;
+	return CLUSTER_RUNTIME_VISIBILITY_OPERATION_FAILED;
+}
+
+ClusterRuntimeVisibilityOperationStep
+cluster_runtime_visibility_history_origin_read_poll(ClusterRuntimeVisibilityOperationRead *state,
+													ClusterTxResolution *top_out,
+													ClusterMxHistoryRecord *record_out,
+													uint32 *data_generation_out,
+													char data_out[BLCKSZ],
+													ClusterTxResolveReason *reason_out)
+{
+	ClusterOperationOriginRead *read = cluster_runtime_visibility_operation_read_data(state);
+	ClusterRuntimeVisibilityOperationStep step;
+	ClusterTxResolveReason reason = CLUSTER_TX_RESOLVE_PROTOCOL;
+	ClusterMxHistoryRequest request;
+	ClusterMxHistoryRecord record;
+	ClusterSavepointReaderIdentity identity;
+	PGAlignedBlock bytes;
+
+	if (top_out != NULL)
+		memset(top_out, 0, sizeof(*top_out));
+	if (record_out != NULL)
+		memset(record_out, 0, sizeof(*record_out));
+	if (data_generation_out != NULL)
+		*data_generation_out = 0;
+	if (read == NULL || read->magic != CLUSTER_OPERATION_ORIGIN_READ_MAGIC || !read->has_history
+		|| top_out == NULL || record_out == NULL || data_generation_out == NULL || data_out == NULL)
+		goto failed;
+	PG_ENSURE_ERROR_CLEANUP(cluster_runtime_visibility_operation_read_cleanup,
+							PointerGetDatum(state));
+	{
+		step = cluster_runtime_visibility_operation_read_advance(read);
+	}
+	PG_END_ENSURE_ERROR_CLEANUP(cluster_runtime_visibility_operation_read_cleanup,
+								PointerGetDatum(state));
+	if (step == CLUSTER_RUNTIME_VISIBILITY_OPERATION_FAILED) {
+		reason = read->reason == CLUSTER_TX_RESOLVE_NONE ? CLUSTER_TX_RESOLVE_AUTHORITY_UNAVAILABLE
+														 : read->reason;
+		goto failed;
+	}
+	if (step == CLUSTER_RUNTIME_VISIBILITY_OPERATION_COMPLETE) {
+		/* The page is the private final protected snapshot, not another DATA
+		 * fetch. Publish only after original final release/admission. */
+		if (!cluster_runtime_visibility_history_request_decode(&read->history, read->mode,
+															   &read->admission, &request)
+			|| !cluster_mx_history_record_capture(&request, read->page.data, bytes.data, &record)
+			|| !cluster_mx_history_record_bind_top(&request, &record, &read->top, &identity)
+			|| !cluster_runtime_visibility_history_scope_current(&request, read->mode,
+																 &read->admission)) {
+			reason = CLUSTER_TX_RESOLVE_AUTHORITY_UNAVAILABLE;
+			goto failed;
+		}
+		record.identity = identity;
+		record.canonical_generation_known = true;
+		*record_out = record;
+		*top_out = read->top;
+		*data_generation_out
+			= cluster_runtime_visibility_origin_plan_data(&read->plan)->data_generation.value;
+		memcpy(data_out, read->page.data, BLCKSZ);
+		cluster_runtime_visibility_operation_origin_read_cancel(state);
+	}
+	if (reason_out != NULL)
+		*reason_out = CLUSTER_TX_RESOLVE_NONE;
+	return step;
+failed:
+	cluster_runtime_visibility_operation_origin_read_cancel(state);
+	if (reason_out != NULL)
+		*reason_out = reason;
+	return CLUSTER_RUNTIME_VISIBILITY_OPERATION_FAILED;
+}
+
+ClusterRuntimeVisibilityOriginStep
+cluster_runtime_visibility_origin_plan_freeze_mx_operation_held(
+	const ClusterSavepointOperationKey *key, ClusterTxResolveMode mode,
+	const ClusterSemanticAdmissionToken *admission, ClusterUndoBlock0CurrentGuard *guard,
+	const ClusterUndoBlock0ResolvedRoot *root, ClusterRuntimeVisibilityOriginPlan *plan,
+	ClusterTxResolveReason *reason)
+{
+	if (key == NULL) {
+		if (plan != NULL)
+			memset(plan, 0, sizeof(*plan));
+		if (reason != NULL)
+			*reason = CLUSTER_TX_RESOLVE_PROTOCOL;
+		return CLUSTER_RUNTIME_VISIBILITY_ORIGIN_FAILED;
+	}
+	return cluster_runtime_visibility_origin_plan_freeze_operation_internal(
+		&key->locator, NULL, NULL, NULL, NULL, mode, admission, NULL, guard, root, plan,
+		reason, false, key);
+}
+
+bool
+cluster_runtime_visibility_origin_plan_sample_mx_operation_held(
+	ClusterRuntimeVisibilityOriginPlan *plan, const ClusterSavepointOperationKey *key,
+	ClusterTxResolveMode mode, const ClusterSemanticAdmissionToken *admission,
+	ClusterUndoBlock0CurrentGuard *guard, const ClusterUndoBlock0ResolvedRoot *root,
+	bool *live, ClusterTxResolveReason *reason)
+{
+	const ClusterRuntimeVisibilityOriginPlanData *data;
+	UndoOperationTrailer tail;
+
+	if (live != NULL)
+		*live = false;
+	if (live == NULL || key == NULL
+		|| !cluster_runtime_visibility_origin_plan_sample_canonical_held(
+			plan, mode, admission, guard, root, reason))
+		return false;
+	data = cluster_runtime_visibility_origin_plan_data_const(plan);
+	if (!FullTransactionIdIsNormal(data->candidate.local_original_full_xid)
+		|| !FullTransactionIdEquals(data->candidate.local_original_full_xid, key->top_fxid)
+		|| data->record_length < sizeof(UndoOperationTrailer)) {
+		if (reason != NULL)
+			*reason = CLUSTER_TX_RESOLVE_AUTHORITY_UNAVAILABLE;
+		return false;
+	}
+	/* Already decoded and identity-bound in the first DATA phase. Packed
+	 * record bodies do not guarantee the trailer's native alignment. */
+	memcpy(&tail, data->record_buf.data + data->record_length - sizeof(tail), sizeof(tail));
+	*live = tail.effect_state == CLUSTER_SAVEPOINT_EFFECT_LIVE;
+	return true;
+}
+
+bool
+cluster_runtime_visibility_origin_plan_mx_sampled_top(
+	const ClusterRuntimeVisibilityOriginPlan *plan, ClusterTxResolution *top,
+	bool *physical_active)
+{
+	const ClusterRuntimeVisibilityOriginPlanData *data
+		= cluster_runtime_visibility_origin_plan_data_const(plan);
+	if (top != NULL)
+		memset(top, 0, sizeof(*top));
+	if (physical_active != NULL)
+		*physical_active = false;
+	if (data == NULL || top == NULL || physical_active == NULL
+		|| data->magic != CLUSTER_RUNTIME_VISIBILITY_ORIGIN_PLAN_MAGIC || !data->valid
+		|| data->operation_plan != ORIGIN_PLAN_OPERATION || !data->candidate_valid
+		|| !FullTransactionIdIsNormal(data->candidate.local_original_full_xid)
+		|| !FullTransactionIdEquals(data->candidate.local_original_full_xid,
+			data->operation.top_fxid))
+		return false;
+	*top = data->candidate;
+	*physical_active = data->canonical_diagnostic.slot_status == TT_SLOT_ACTIVE
+		&& data->canonical_diagnostic.slot_commit_scn == InvalidScn
+		&& data->candidate.outcome == CLUSTER_TX_IN_PROGRESS;
+	return true;
+}
+
+bool
+cluster_runtime_visibility_origin_plan_copy_mx_operation_held(
+	ClusterRuntimeVisibilityOriginPlan *plan, const ClusterSavepointOperationKey *key,
+	ClusterTxResolveMode mode, const ClusterSemanticAdmissionToken *admission,
+	ClusterUndoBlock0CurrentGuard *guard, const ClusterUndoBlock0ResolvedRoot *root,
+	ClusterTxResolution *top, ClusterSavepointEffectProof *effect, ClusterTxResolveReason *reason)
+{
+	ClusterSavepointReaderRecord operation;
+	PGAlignedBlock page;
+
+	if (effect != NULL)
+		memset(effect, 0, sizeof(*effect));
+	if (key == NULL || effect == NULL || top == NULL
+		|| cluster_runtime_visibility_origin_plan_copy_operation_held(plan, mode, admission,
+			guard, root, top, &operation, page.data, reason) == CLUSTER_TX_UNKNOWN
+		|| !cluster_savepoint_reader_mx_effect(key, top, page.data, effect)) {
+		if (top != NULL)
+			memset(top, 0, sizeof(*top));
+		if (reason != NULL)
+			*reason = CLUSTER_TX_RESOLVE_AUTHORITY_UNAVAILABLE;
+		return false;
+	}
+	return true;
+}
+
+ClusterRuntimeVisibilityOperationStep
+cluster_runtime_visibility_mx_operation_origin_read_poll(
+	ClusterRuntimeVisibilityOperationRead *state, ClusterSavepointEffectProof *effect_out,
+	ClusterTxResolveReason *reason_out)
+{
+	ClusterOperationOriginRead *read = cluster_runtime_visibility_operation_read_data(state);
+	ClusterSavepointOperationKey key;
+	ClusterSemanticAdmissionToken admission;
+	ClusterTxResolveMode mode;
+	ClusterSavepointReaderIdentity identity;
+	ClusterTxResolution top;
+	ClusterSavepointReaderRecord operation;
+	ClusterSavepointEffectProof effect;
+	ClusterRuntimeVisibilityOperationStep step;
+	PGAlignedBlock page;
+
+	if (effect_out != NULL)
+		memset(effect_out, 0, sizeof(*effect_out));
+	if (read == NULL || read->magic != CLUSTER_OPERATION_ORIGIN_READ_MAGIC || !read->has_mx_key
+		|| effect_out == NULL) {
+		cluster_runtime_visibility_operation_origin_read_cancel(state);
+		if (reason_out != NULL)
+			*reason_out = CLUSTER_TX_RESOLVE_PROTOCOL;
+		return CLUSTER_RUNTIME_VISIBILITY_OPERATION_FAILED;
+	}
+	/* The original poll consumes its state after the final current release.
+	 * Keep only these immutable begin inputs; publish no intermediate result. */
+	key = read->mx_key;
+	admission = read->admission;
+	mode = read->mode;
+	step = cluster_runtime_visibility_operation_origin_read_poll(state, &identity, &top, &operation,
+																 page.data, reason_out);
+	if (step != CLUSTER_RUNTIME_VISIBILITY_OPERATION_COMPLETE)
+		return step;
+	if (!cluster_savepoint_reader_mx_effect(&key, &top, page.data, &effect)
+		|| !cluster_runtime_visibility_admission_current(mode, &admission)) {
+		if (reason_out != NULL)
+			*reason_out = CLUSTER_TX_RESOLVE_AUTHORITY_UNAVAILABLE;
+		return CLUSTER_RUNTIME_VISIBILITY_OPERATION_FAILED;
+	}
+	*effect_out = effect;
+	return CLUSTER_RUNTIME_VISIBILITY_OPERATION_COMPLETE;
+}
+
+/* Waiting belongs only to the existing blocking owner, outside every
+ * resident-only poll. A wake always returns to the next original poll. */
+static void
+cluster_runtime_visibility_operation_read_wait(ClusterOperationOriginRead *read)
+{
+	ClusterUndoBlock0ReplyWaitSite site;
+
+	CHECK_FOR_INTERRUPTS();
+	if (!read->wait_pending)
+		return;
+	site = read->state == OPERATION_ORIGIN_ACQUIRE_POLL
+			   ? CLUSTER_UNDO_BLOCK0_WAIT_RUNTIME_VIS_ACQUIRE
+			   : CLUSTER_UNDO_BLOCK0_WAIT_RUNTIME_VIS_RELEASE;
+	cluster_vis_evidence_note(CLUSTER_VIS_METRIC_TRANSIENT_PENDING);
+	if (!cluster_undo_block0_current_wait_reply(&read->guard, site))
+		pg_usleep(1000L);
+}
+
+bool
+cluster_runtime_visibility_resolve_mx_operation_origin_admitted(
+	const ClusterSavepointOperationKey *key, ClusterTxResolveMode mode,
+	const ClusterSemanticAdmissionToken *admission, ClusterSavepointEffectProof *effect_out,
+	ClusterTxResolveReason *reason_out)
+{
+	ClusterRuntimeVisibilityOperationRead state = { 0 };
+	ClusterOperationOriginRead *read = cluster_runtime_visibility_operation_read_data(&state);
+	ClusterTxResolveReason reason = CLUSTER_TX_RESOLVE_PROTOCOL;
+	ClusterRuntimeVisibilityOperationStep step = CLUSTER_RUNTIME_VISIBILITY_OPERATION_FAILED;
+
+	if (effect_out != NULL)
+		memset(effect_out, 0, sizeof(*effect_out));
+	if (effect_out == NULL
+		|| !cluster_runtime_visibility_operation_read_begin_internal(
+			&state, key != NULL ? &key->locator : NULL, NULL, NULL, NULL, NULL, mode, admission,
+			&reason, true, key, NULL))
+		goto done;
+	PG_ENSURE_ERROR_CLEANUP(cluster_runtime_visibility_operation_read_cleanup,
+							PointerGetDatum(&state));
+	{
+		do {
+			step = cluster_runtime_visibility_mx_operation_origin_read_poll(&state, effect_out,
+																			&reason);
+			if (step == CLUSTER_RUNTIME_VISIBILITY_OPERATION_PENDING)
+				cluster_runtime_visibility_operation_read_wait(read);
+		} while (step == CLUSTER_RUNTIME_VISIBILITY_OPERATION_PENDING);
+	}
+	PG_END_ENSURE_ERROR_CLEANUP(cluster_runtime_visibility_operation_read_cleanup,
+								PointerGetDatum(&state));
+
+done:
+	if (reason_out != NULL)
+		*reason_out = reason;
+	return step == CLUSTER_RUNTIME_VISIBILITY_OPERATION_COMPLETE;
+}
+
+/* Only the existing blocking owner waits or fills cold DATA. It shares every
+ * state edge, output fence and cancellation path with the resident-only API. */
+static ClusterTxOutcome
+cluster_runtime_visibility_resolve_operation_origin_internal(
+	const ClusterTxLocator *locator, const ClusterSavepointOperation *expected,
+	const ClusterSavepointReaderIdentity *retained, const ClusterItlSlotData *head,
+	const BufferTag *tag, ClusterTxResolveMode mode, const ClusterSemanticAdmissionToken *admission,
+	ClusterSavepointReaderIdentity *identity_out, ClusterTxResolution *top_out,
+	ClusterSavepointReaderRecord *operation_out, char data_out[BLCKSZ],
+	ClusterTxResolveReason *reason_out)
+{
+	ClusterRuntimeVisibilityOperationRead state = { 0 };
+	ClusterOperationOriginRead *read = cluster_runtime_visibility_operation_read_data(&state);
+	ClusterSavepointReaderIdentity identity;
+	ClusterTxResolveReason reason = CLUSTER_TX_RESOLVE_PROTOCOL;
+	ClusterRuntimeVisibilityOperationStep step = CLUSTER_RUNTIME_VISIBILITY_OPERATION_FAILED;
+
+	if (identity_out != NULL)
+		memset(identity_out, 0, sizeof(*identity_out));
+	if (top_out != NULL)
+		memset(top_out, 0, sizeof(*top_out));
+	if (operation_out != NULL)
+		memset(operation_out, 0, sizeof(*operation_out));
+	if ((expected == NULL && identity_out == NULL) || top_out == NULL || operation_out == NULL
+		|| data_out == NULL
+		|| !cluster_runtime_visibility_operation_read_begin_internal(
+			&state, locator, expected, retained, head, tag, mode, admission, &reason, true, NULL,
+			NULL))
+		goto done;
+	PG_ENSURE_ERROR_CLEANUP(cluster_runtime_visibility_operation_read_cleanup,
+							PointerGetDatum(&state));
+	{
+		do {
+			step = cluster_runtime_visibility_operation_origin_read_poll(
+				&state, &identity, top_out, operation_out, data_out, &reason);
+			if (step == CLUSTER_RUNTIME_VISIBILITY_OPERATION_PENDING)
+				cluster_runtime_visibility_operation_read_wait(read);
+		} while (step == CLUSTER_RUNTIME_VISIBILITY_OPERATION_PENDING);
+	}
+	PG_END_ENSURE_ERROR_CLEANUP(cluster_runtime_visibility_operation_read_cleanup,
+								PointerGetDatum(&state));
+	if (step == CLUSTER_RUNTIME_VISIBILITY_OPERATION_COMPLETE && identity_out != NULL)
+		*identity_out = identity;
+
+done:
+	if (reason_out != NULL)
+		*reason_out = reason;
+	return step == CLUSTER_RUNTIME_VISIBILITY_OPERATION_COMPLETE ? top_out->outcome
+																 : CLUSTER_TX_UNKNOWN;
+}
+
+ClusterTxOutcome
+cluster_runtime_visibility_resolve_operation_origin_admitted(
+	const ClusterTxLocator *locator, const ClusterSavepointOperation *expected,
+	ClusterTxResolveMode mode, const ClusterSemanticAdmissionToken *admission,
+	ClusterTxResolution *top_out, ClusterSavepointReaderRecord *operation_out,
+	char data_out[BLCKSZ], ClusterTxResolveReason *reason_out)
+{
+	return cluster_runtime_visibility_resolve_operation_origin_internal(
+		locator, expected, NULL, NULL, NULL, mode, admission, NULL, top_out, operation_out,
+		data_out, reason_out);
+}
+
+ClusterTxOutcome
+cluster_runtime_visibility_resolve_operation_head_origin_admitted(
+	const ClusterTxLocator *locator, const ClusterItlSlotData *head, const BufferTag *tag,
+	ClusterTxResolveMode mode, const ClusterSemanticAdmissionToken *admission,
+	ClusterSavepointReaderIdentity *identity_out, ClusterTxResolution *top_out,
+	ClusterSavepointReaderRecord *operation_out, char data_out[BLCKSZ],
+	ClusterTxResolveReason *reason_out)
+{
+	return cluster_runtime_visibility_resolve_operation_origin_internal(
+		locator, NULL, NULL, head, tag, mode, admission, identity_out, top_out, operation_out,
+		data_out, reason_out);
+}
+
+/* This opt-in keeps the old operation-only head readers unchanged. */
+ClusterTxOutcome
+cluster_runtime_visibility_resolve_own_operation_head_origin_admitted(
+	const ClusterTxLocator *locator, const ClusterItlSlotData *head, const BufferTag *tag,
+	const ClusterSavepointOperation *owner, ClusterTxResolveMode mode,
+	const ClusterSemanticAdmissionToken *admission, ClusterSavepointReaderIdentity *identity_out,
+	ClusterTxResolution *top_out, ClusterSavepointReaderRecord *operation_out,
+	char data_out[BLCKSZ], ClusterTxResolveReason *reason_out)
+{
+	return cluster_runtime_visibility_resolve_operation_origin_internal(
+		locator, owner, NULL, owner != NULL ? head : NULL, tag, mode, admission, identity_out,
+		top_out, operation_out, data_out, reason_out);
+}
+
+
+/* NULL retained discovers an operation head; a later V1 link requires the
+ * canonical identity already qualified by this same construction. */
+ClusterTxOutcome
+cluster_runtime_visibility_resolve_retained_operation_head_origin_admitted(
+	const ClusterTxLocator *locator, const ClusterItlSlotData *head, const BufferTag *tag,
+	const ClusterSavepointReaderIdentity *retained, ClusterTxResolveMode mode,
+	const ClusterSemanticAdmissionToken *admission, ClusterSavepointReaderIdentity *identity_out,
+	ClusterTxResolution *top_out, ClusterSavepointReaderRecord *operation_out,
+	char data_out[BLCKSZ], ClusterTxResolveReason *reason_out)
+{
+	return cluster_runtime_visibility_resolve_operation_origin_internal(
+		locator, NULL, retained, head, tag, mode, admission, identity_out, top_out, operation_out,
+		data_out, reason_out);
 }
 
 bool
@@ -3909,9 +5507,10 @@ cluster_runtime_visibility_remote_exact_tt_batch(int origin_node, uint32 segment
 		return false;
 
 	for (uint32 i = 0; i < request_count; i++) {
-		batch.proofs[i] = cluster_vis_tt_block_exact_proof(
+		batch.proofs[i] = cluster_vis_tt_block_exact_fact(
 			page.data, segment_id, (uint8)((uint32)origin_node + 1), segment_generation,
-			requests[i].slot_offset, requests[i].xid, requests[i].slot_wrap, &batch.commit_scns[i]);
+			requests[i].slot_offset, requests[i].xid, requests[i].slot_wrap, &batch.commit_scns[i],
+			&batch.original_full_xids[i]);
 		if (batch.proofs[i] == CLUSTER_VIS_TT_PROOF_NONE)
 			return false;
 	}

@@ -16,6 +16,9 @@
 
 UT_DEFINE_GLOBALS();
 
+#include "test_cluster_undo_operation.inc"
+#include "test_cluster_undo_rollback.inc"
+
 UT_TEST(test_frontend_time_comparison_matches_original_backend)
 {
 	const uint64 times[] = {0, 1, 255, SCN_MAX_LOCAL - 1, SCN_MAX_LOCAL};
@@ -90,7 +93,35 @@ UT_TEST(test_frontend_original_undo_history_guards_keep_time_order)
 int
 main(void)
 {
-	UT_PLAN(3);
+	UT_PLAN(30);
+	UT_RUN(test_pending_candidate_exact_bytes_keep_reserved_source);
+	UT_RUN(test_pending_candidate_requires_full_expected_operation);
+	UT_RUN(test_pending_candidate_cannot_rearm_a_phase_or_change_sequence);
+	UT_RUN(test_pending_candidate_rejects_self_empty_and_bad_addresses);
+	UT_RUN(test_pending_candidate_preserves_original_codec_domain);
+	UT_RUN(test_pending_candidate_bounds_nulls_and_failure_no_copy);
+	UT_RUN(test_pending_candidate_private_alias_and_counter_limits);
+
+	UT_RUN(test_rollback_codec_reserved_unaligned_zero_progress);
+	UT_RUN(test_rollback_codec_active_phases_and_cross_segment_stops);
+	UT_RUN(test_rollback_codec_marking_initial_and_last_cursor_cut);
+	UT_RUN(test_rollback_codec_full_xid_wrap_and_counter_boundaries);
+	UT_RUN(test_rollback_codec_rejects_body_domain_drift);
+	UT_RUN(test_rollback_codec_rejects_owner_tail_drift);
+	UT_RUN(test_rollback_codec_rejects_header_domain_drift);
+	UT_RUN(test_rollback_codec_rejects_nonrecord_or_foreign_cursor_addresses);
+	UT_RUN(test_rollback_codec_rejects_phase_progress_contradictions);
+	UT_RUN(test_rollback_codec_short_null_and_missing_outputs);
+	UT_RUN(test_rollback_encoder_exact_bytes_and_capacity_before_copy);
+	UT_RUN(test_rollback_codec_legacy_data_consumers_stay_closed);
+	UT_RUN(test_operation_codec_unaligned_live_and_discarded);
+	UT_RUN(test_operation_codec_all_original_body_shapes);
+	UT_RUN(test_operation_codec_epoch_and_counter_boundaries);
+	UT_RUN(test_operation_codec_rejects_unproved_tail_fields);
+	UT_RUN(test_operation_codec_rejects_record_domain_drift);
+	UT_RUN(test_operation_codec_short_null_and_missing_outputs);
+	UT_RUN(test_operation_codec_keeps_original_body_and_history_guards);
+	UT_RUN(test_operation_codec_legacy_consumers_stay_closed);
 	UT_RUN(test_frontend_time_comparison_matches_original_backend);
 	UT_RUN(test_frontend_time_comparison_ignores_node_tie_break);
 	UT_RUN(test_frontend_original_undo_history_guards_keep_time_order);

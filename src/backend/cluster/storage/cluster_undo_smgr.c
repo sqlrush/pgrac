@@ -399,7 +399,9 @@ cluster_undo_smgr_recovery_materialize_v1_capacity_body(
 	bool ok;
 
 	if (expected == NULL || block0 == NULL || final_header == NULL
-		|| !cluster_undo_segment_header_identity_ok(final_header, segment, instance)
+		|| !((uint8)final_header[57] == CLUSTER_UNDO_TT_LAYOUT_V2
+				 ? UndoSegmentHeaderV2_identity_matches(final_header, BLCKSZ, segment, instance)
+				 : cluster_undo_segment_header_identity_ok(final_header, segment, instance))
 		|| cluster_undo_path_resolve(CLUSTER_UNDO_PATH_RECOVERY_SHARED, instance, segment, path,
 									 sizeof(path))
 			   != 0)
@@ -647,10 +649,31 @@ cluster_undo_smgr_header_writer_write_capacity_body(int fd, ClusterUndoPathInten
 		goto done;
 	}
 	cluster_undo_record_note_smgr_pread();
-	if (cluster_undo_segment_header_integrity(page.data) == CLUSTER_UNDO_HEADER_CORRUPT
-		|| !UndoSegmentHeader_identity_matches(page.data, segment_id, owner_instance))
-		goto done;
-	memcpy(page.data + offset, buf, len);
+	if ((uint8)page.data[57] == CLUSTER_UNDO_TT_LAYOUT_V2) {
+		uint32 generation;
+
+		/* TT40 callers freeze the complete protected header. A legacy range
+		 * must never address its differently placed slots or generation. */
+		if (offset != 0 || len != BLCKSZ
+			|| cluster_undo_segment_header_integrity(page.data) != CLUSTER_UNDO_HEADER_VALID
+			|| !cluster_undo_segment_header_identity_ok(page.data, segment_id, owner_instance))
+			goto done;
+		generation = ((UndoSegmentHeaderDataV2 *)page.data)->wrap_count;
+		memcpy(page.data, buf, BLCKSZ);
+		if ((uint8)page.data[57] != CLUSTER_UNDO_TT_LAYOUT_V2
+			|| cluster_undo_segment_header_integrity(page.data) != CLUSTER_UNDO_HEADER_VALID
+			|| !cluster_undo_segment_header_identity_ok(page.data, segment_id, owner_instance)
+			|| ((UndoSegmentHeaderDataV2 *)page.data)->wrap_count != generation)
+			goto done;
+	} else {
+		if (cluster_undo_segment_header_integrity(page.data) == CLUSTER_UNDO_HEADER_CORRUPT
+			|| !UndoSegmentHeader_identity_matches(page.data, segment_id, owner_instance))
+			goto done;
+		memcpy(page.data + offset, buf, len);
+		/* This writer updates an existing layout; it cannot convert it. */
+		if (!UndoSegmentHeader_identity_matches(page.data, segment_id, owner_instance))
+			goto done;
+	}
 	if (!cluster_undo_segment_header_seal(page.data))
 		goto done;
 	cluster_undo_capacity_write_mark();

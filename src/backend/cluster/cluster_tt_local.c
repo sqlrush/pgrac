@@ -921,6 +921,32 @@ cluster_tt_local_get_published_binding(TransactionId top_xid,
 		   && cluster_tt_local_copy_published(&cluster_tt_local_bindings[idx], binding_out);
 }
 
+/* Only the dispatching backend may capture its publication state. This is a
+ * routing challenge; the receiver still proves canonical current TT/DATA. */
+ClusterCanonicalTxnPublishState
+cluster_tt_local_capture_canonical_binding(TransactionId top_xid,
+										   ClusterCanonicalTxnBinding *binding_out)
+{
+	int idx;
+	ClusterCanonicalTxnPublishState state;
+
+	if (binding_out == NULL)
+		return CLUSTER_CANONICAL_TXN_FAILED;
+	memset(binding_out, 0, sizeof(*binding_out));
+	if (!cluster_enabled || cluster_node_id < 0 || !TransactionIdIsNormal(top_xid))
+		return CLUSTER_CANONICAL_TXN_FAILED;
+	idx = cluster_tt_local_find_binding(top_xid);
+	if (idx < 0)
+		return CLUSTER_CANONICAL_TXN_NONE;
+	state = (ClusterCanonicalTxnPublishState)cluster_tt_local_bindings[idx].publish_state;
+	if (state < CLUSTER_CANONICAL_TXN_RESERVED || state > CLUSTER_CANONICAL_TXN_FAILED)
+		return CLUSTER_CANONICAL_TXN_FAILED;
+	if (state == CLUSTER_CANONICAL_TXN_PUBLISHED
+		&& !cluster_tt_local_copy_published(&cluster_tt_local_bindings[idx], binding_out))
+		return CLUSTER_CANONICAL_TXN_FAILED;
+	return state;
+}
+
 /* Only called after the publisher's normal, zero-side-effect retry result.
  * The old allocator has rolled away, so do not free/abort an old physical slot
  * or touch another backend's CURRENT.  Remove just this local candidate. */
@@ -1201,7 +1227,7 @@ cluster_tt_local_get_or_create_binding(TransactionId top_xid, uint32 *out_segmen
 
 bool
 cluster_tt_local_precommit_durable_finish(TransactionId xid, SCN commit_scn,
-										  xl_xact_tt_commit *out_fold)
+										  xl_xact_tt_commit_v2 *out_fold)
 {
 	ClusterSemanticAdmissionToken modifier_token;
 	ClusterSemanticAdmissionResult admission;
@@ -1210,7 +1236,6 @@ cluster_tt_local_precommit_durable_finish(TransactionId xid, SCN commit_scn,
 	uint32 segment_generation;
 	uint16 slot_offset;
 	uint16 wrap;
-	uint8 owner;
 	TTSlot successor;
 	int idx;
 
@@ -1263,25 +1288,10 @@ cluster_tt_local_precommit_durable_finish(TransactionId xid, SCN commit_scn,
 		 * the whole xact, so its wrap cannot have changed.
 		 */
 		cluster_tt_local_modifier_recheck_or_error(&modifier_token);
-		owner
-			= cluster_tt_slot_durable_commit_stage(segment_id, segment_generation, slot_offset, xid,
+		(void)cluster_tt_slot_durable_commit_stage(segment_id, segment_generation, slot_offset, xid,
 												   wrap, commit_scn, &modifier_token, &successor);
 
-		/*
-		 * Build the fold delta (mirrors xl_undo_tt_slot_commit fields).  xid is the
-		 * committing top-xid (== slot owner for a non-prepared xact); instance is
-		 * the slot's owner instance, needed for path resolution at redo.
-		 */
-		out_fold->segment_id = segment_id;
-		out_fold->segment_generation = segment_generation;
-		out_fold->xid = successor.xid;
-		out_fold->slot_offset = slot_offset;
-		out_fold->wrap = successor.wrap;
-		out_fold->instance = owner;
-		out_fold->format_version = CLUSTER_XACT_TT_COMMIT_VERSION;
-		out_fold->flags = 0;
-		out_fold->reserved = 0;
-		out_fold->commit_scn = successor.commit_scn;
+		cluster_tt_slot_durable_commit_fold(out_fold);
 		cluster_tt_local_bindings[idx].terminal_state = CLUSTER_TT_LOCAL_TERMINAL_COMMIT_STAGED;
 	}
 	PG_CATCH();
@@ -1361,10 +1371,11 @@ cluster_tt_local_preabort_durable_finish(TransactionId xid)
 		cluster_tt_local_modifier_recheck_or_error(&modifier_token);
 		if (XLogRecPtrIsInvalid(abort_lsn) || successor.status != TT_SLOT_ABORTED
 			|| successor.xid != binding->top_xid || successor.wrap != binding->wrap
-			|| successor.flags != TT_FLAGS_RESERVED || SCN_VALID(successor.commit_scn)
-			|| !UBA_is_invalid(successor.first_undo_block))
+			|| successor.flags != TT_FLAGS_RESERVED || SCN_VALID(successor.commit_scn))
 			ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
 							errmsg("canonical abort publisher returned an invalid successor")));
+		/* The qualified producer preserves a nonempty retained head. The
+		 * original retention/release owner, not abort, decides its retirement. */
 		binding->terminal_state = CLUSTER_TT_LOCAL_TERMINAL_ABORT_DURABLE;
 	}
 	PG_FINALLY();

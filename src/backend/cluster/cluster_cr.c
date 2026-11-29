@@ -52,6 +52,7 @@
 #include "cluster/cluster_cr_admit.h" /* spec-5.52 D2: insert-side admission gate */
 #include "cluster/cluster_cr_apply.h"
 #include "cluster/cluster_cr_history.h"
+#include "cluster/cluster_runtime_visibility.h"
 #include "cluster/cluster_cr_cache.h"
 #include "cluster/cluster_cr_coordinator_stat.h" /* spec-5.57 D2/D3: coordinator boundary */
 #include "cluster/cluster_cr_pool.h"			 /* spec-5.51 D4: shared L2 CR pool */
@@ -569,6 +570,8 @@ cr_r4_clear_foreign_request(ClusterR4CrSlotExtension *extension, ClusterR4CrBuil
 	extension->foreign_wrap = 0;
 	extension->foreign_tt_slot_offset = 0;
 	extension->foreign_row_offset = 0;
+	memset(&extension->foreign_operation, 0, sizeof(extension->foreign_operation));
+	memset(&extension->peer_operation, 0, sizeof(extension->peer_operation));
 	memset(&context->pending_locator, 0, sizeof(context->pending_locator));
 	context->pending_locator_valid = false;
 }
@@ -771,6 +774,935 @@ cr_r4_history_reselect(ClusterR4CrBuildContext *context, Page page, SCN read_scn
 	return true;
 }
 
+/* Only private construction observations: no TT ownership or retention pin. */
+typedef struct CrR4OperationTop {
+	struct CrR4OperationTop *next;
+	ClusterTTSlotPhysicalLocator canonical;
+	uint32 generation;
+	ClusterTxOutcome terminal_outcome;
+	FullTransactionId top_fxid;
+	uint64 last_sequence;
+	SCN terminal_commit_scn;
+	bool conservative;
+} CrR4OperationTop;
+
+/* Kept effects may precede their qualified creator in the retained walk. */
+typedef struct CrR4KeptTuple {
+	struct CrR4KeptTuple *next;
+	ClusterSavepointReaderIdentity creator;
+	UBA creator_uba;
+	TransactionId xid;
+	OffsetNumber offset;
+	uint16 length;
+	uint16 creator_type;
+	bool creation_bound;
+} CrR4KeptTuple;
+
+StaticAssertDecl(sizeof(CrR4KeptTuple) <= 128, "R4 kept tuple exceeds its local node budget");
+
+typedef struct CrR4OperationCoverage {
+	bool target;
+	bool creation;
+} CrR4OperationCoverage;
+
+typedef struct CrR4OperationContext {
+	bool enabled, reading, operation_mode, pending;
+	bool current_owner;
+	uint64 slot_generation, builder_incarnation;
+	ClusterR4CrRouteProof route;
+	ClusterSemanticAdmissionToken admission;
+	ClusterRuntimeVisibilityOperationRead read;
+	ClusterTxLocator locator;
+	PGAlignedBlock source;
+	ClusterSavepointReaderIdentity identity;
+	ClusterTxResolution top;
+	ClusterSavepointReaderRecord operation;
+	ClusterR4OperationContextWire peer_request;
+	ClusterR4PeerOperationWire current_projection_proof;
+	ClusterR4ProjectionEntry receipts[CLUSTER_R4_PROJECTION_CAPACITY];
+	unsigned receipt_count;
+	bool receipt_overflow;
+	CrR4OperationTop *tops;
+	CrR4KeptTuple *kept_tuples;
+	uint32 top_count;
+	PGAlignedBlock *walk;
+	char *result_page; /* Borrowed only during the admitted call. */
+	uint8 kept_slots;
+	uint8 kept_offsets[(MaxHeapTuplesPerPage + 7) / 8];
+	uint8 kept_modified_offsets[(MaxHeapTuplesPerPage + 7) / 8];
+} CrR4OperationContext;
+
+static CrR4OperationContext CrR4OperationContexts[CLUSTER_LMS_CR_SLOTS];
+
+static void
+cr_r4_operation_abort(CrR4OperationContext *operation)
+{
+	if (operation->reading)
+		cluster_runtime_visibility_operation_origin_read_cancel(&operation->read);
+	operation->reading = operation->pending = false;
+	operation->current_owner = false;
+	operation->result_page = NULL;
+}
+
+static void
+cr_r4_operation_forget(uint32 index, uint64 generation)
+{
+	CrR4OperationContext *operation = &CrR4OperationContexts[index];
+
+	if (!operation->enabled || operation->slot_generation != generation)
+		return;
+	cr_r4_operation_abort(operation);
+	while (operation->tops != NULL) {
+		CrR4OperationTop *next = operation->tops->next;
+
+		pfree(operation->tops);
+		operation->tops = next;
+	}
+	while (operation->kept_tuples != NULL) {
+		CrR4KeptTuple *next = operation->kept_tuples->next;
+
+		pfree(operation->kept_tuples);
+		operation->kept_tuples = next;
+	}
+	if (operation->walk != NULL)
+		pfree(operation->walk);
+	memset(operation, 0, sizeof(*operation));
+}
+
+long
+cluster_cr_build_on_holder_wait_timeout(long idle_timeout_ms)
+{
+	if (idle_timeout_ms <= 0)
+		return idle_timeout_ms;
+	for (unsigned i = 0; i < CLUSTER_LMS_CR_SLOTS; i++)
+		if (CrR4OperationContexts[i].pending)
+			return Min(idle_timeout_ms, 1L);
+	return idle_timeout_ms;
+}
+
+/* The original current adapter permits one guard per resource per process.
+ * Keep a reader's three phases together; competing slots wait locally. */
+bool
+cluster_cr_build_on_holder_origin_active(void)
+{
+	for (unsigned i = 0; i < CLUSTER_LMS_CR_SLOTS; i++)
+		if (CrR4OperationContexts[i].current_owner)
+			return true;
+	return false;
+}
+
+/* A repeated canonical slot must keep the same complete transaction identity
+ * and visit older operation sequences. ACTIVE remains conservative even if a
+ * later original TT sample observes COMMITTED for this construction. A
+ * terminal sample cannot change under that same complete identity. */
+static bool
+cr_r4_operation_top(CrR4OperationContext *operation, uint32 limit, ClusterTxOutcome outcome,
+					SCN commit_scn, bool *conservative)
+{
+	const ClusterSavepointReaderIdentity *identity = &operation->identity;
+	CrR4OperationTop *top;
+
+	for (top = operation->tops; top != NULL; top = top->next) {
+		if (top->canonical.segment_id != identity->canonical.segment_id
+			|| top->canonical.xid != identity->canonical.xid
+			|| top->canonical.slot_offset != identity->canonical.slot_offset
+			|| top->canonical.wrap != identity->canonical.wrap
+			|| top->generation != identity->canonical_generation)
+			continue;
+		if (!FullTransactionIdEquals(top->top_fxid, identity->top_fxid)
+			|| (identity->operation_sequence != 0 && top->last_sequence != 0
+				&& identity->operation_sequence >= top->last_sequence))
+			return false;
+		break;
+	}
+	if (top == NULL) {
+		if (operation->top_count >= limit)
+			return false;
+		top = MemoryContextAllocZero(TopMemoryContext, sizeof(*top));
+		top->canonical = identity->canonical;
+		top->generation = identity->canonical_generation;
+		top->top_fxid = identity->top_fxid;
+		top->next = operation->tops;
+		operation->tops = top;
+		operation->top_count++;
+	}
+	if (top->terminal_outcome != CLUSTER_TX_UNKNOWN
+		&& (top->terminal_outcome != outcome
+			|| (top->terminal_outcome == CLUSTER_TX_COMMITTED
+				&& top->terminal_commit_scn != commit_scn)))
+		return false;
+	if (outcome != CLUSTER_TX_IN_PROGRESS) {
+		top->terminal_outcome = outcome;
+		top->terminal_commit_scn = commit_scn;
+	}
+	if (identity->operation_sequence != 0)
+		top->last_sequence = identity->operation_sequence;
+	top->conservative |= outcome == CLUSTER_TX_IN_PROGRESS;
+	*conservative = top->conservative;
+	return true;
+}
+
+/* Every tuple an inverse can change on this page. Disjointness is only a
+ * conservative projection boundary, never a transaction visibility proof. */
+static unsigned
+cr_r4_operation_offsets(const UndoRecordHeader *record, const BufferTag *tag, const char *body,
+						OffsetNumber offsets[2])
+{
+	unsigned count = 0;
+
+	if (record->target_block == tag->blockNum)
+		offsets[count++] = record->target_offset;
+	if (record->record_type == UNDO_RECORD_UPDATE) {
+		UndoUpdatePayload update;
+
+		memcpy(&update, body, sizeof(update));
+		if (update.new_block == tag->blockNum)
+			offsets[count++] = update.new_offset;
+	} else if (record->record_type != UNDO_RECORD_INSERT
+			   && record->record_type != UNDO_RECORD_DELETE
+			   && record->record_type != UNDO_RECORD_ITL)
+		return 0;
+	for (unsigned i = 0; i < count; i++)
+		if (offsets[i] < FirstOffsetNumber || offsets[i] > MaxHeapTuplesPerPage)
+			return 0;
+	return count;
+}
+
+/* Two modifiers may share a TID only for the same immutable creation. Their
+ * xmax/command/HOT headers differ, but the creator and stored value cannot. */
+static bool
+cr_r4_operation_same_creation(char walk_bytes[BLCKSZ], char result_bytes[BLCKSZ],
+							  OffsetNumber offset)
+{
+	Page pages[2] = { (Page)walk_bytes, (Page)result_bytes };
+	HeapTupleHeader tuples[2];
+	uint16 lengths[2];
+	const uint16 attributes = HEAP_HASNULL | HEAP_HASVARWIDTH | HEAP_HASEXTERNAL | HEAP_HASOID_OLD;
+
+	for (unsigned i = 0; i < lengthof(pages); i++) {
+		PageHeader header = (PageHeader)pages[i];
+		ItemId item;
+
+		if (offset > PageGetMaxOffsetNumber(pages[i]))
+			return false;
+		item = PageGetItemId(pages[i], offset);
+		if (!ItemIdIsNormal(item) || ItemIdGetLength(item) < SizeofHeapTupleHeader
+			|| ItemIdGetOffset(item) < header->pd_upper
+			|| (size_t)ItemIdGetOffset(item) + ItemIdGetLength(item) > header->pd_special)
+			return false;
+		lengths[i] = ItemIdGetLength(item);
+		tuples[i] = (HeapTupleHeader)PageGetItem(pages[i], item);
+		if (tuples[i]->t_hoff < SizeofHeapTupleHeader || tuples[i]->t_hoff > lengths[i]
+			|| (tuples[i]->t_infomask & HEAP_XMAX_IS_MULTI) != 0)
+			return false;
+	}
+	return lengths[0] == lengths[1] && tuples[0]->t_hoff == tuples[1]->t_hoff
+		   && HeapTupleHeaderGetRawXmin(tuples[0]) == HeapTupleHeaderGetRawXmin(tuples[1])
+		   && ((tuples[0]->t_infomask ^ tuples[1]->t_infomask) & attributes) == 0
+		   && ((tuples[0]->t_infomask2 ^ tuples[1]->t_infomask2) & HEAP_NATTS_MASK) == 0
+		   && memcmp((char *)tuples[0] + SizeofHeapTupleHeader,
+					 (char *)tuples[1] + SizeofHeapTupleHeader, lengths[0] - SizeofHeapTupleHeader)
+				  == 0;
+}
+
+/* A newer kept UPDATE/DELETE covers the prior xmax of this same version.
+ * It cannot cover an older creation or an overlapping replacement TID. */
+static bool
+cr_r4_operation_covers_target(const CrR4OperationContext *operation, const UndoRecordHeader *record,
+							  const BufferTag *tag)
+{
+	unsigned target_bit = record->target_offset - FirstOffsetNumber;
+
+	if (operation->walk == NULL || record->target_block != tag->blockNum
+		|| record->record_type == UNDO_RECORD_INSERT
+		|| (operation->kept_modified_offsets[target_bit / 8] & (1U << (target_bit % 8))) == 0)
+		return false;
+	return cr_r4_operation_same_creation(operation->walk->data, operation->result_page,
+										 record->target_offset);
+}
+
+static OffsetNumber
+cr_r4_operation_creation_offset(const UndoRecordHeader *record, const BufferTag *tag)
+{
+	if (record->record_type == UNDO_RECORD_INSERT && record->target_block == tag->blockNum)
+		return record->target_offset;
+	if (record->record_type == UNDO_RECORD_UPDATE) {
+		UndoUpdatePayload update;
+
+		memcpy(&update, record + 1, sizeof(update));
+		if (update.new_block == tag->blockNum)
+			return update.new_offset;
+	}
+	return InvalidOffsetNumber;
+}
+
+static CrR4KeptTuple *
+cr_r4_operation_kept_tuple(const CrR4OperationContext *operation, OffsetNumber offset)
+{
+	for (CrR4KeptTuple *kept = operation->kept_tuples; kept != NULL; kept = kept->next)
+		if (kept->offset == offset)
+			return kept;
+	return NULL;
+}
+
+static bool
+cr_r4_operation_creation_matches(const CrR4OperationContext *operation,
+								 const CrR4KeptTuple *creation)
+{
+	Page page = (Page)operation->result_page;
+	PageHeader header = (PageHeader)page;
+	ItemId item;
+	HeapTupleHeader tuple;
+
+	if (creation->offset < FirstOffsetNumber || creation->offset > PageGetMaxOffsetNumber(page))
+		return false;
+	item = PageGetItemId(page, creation->offset);
+	if (!ItemIdIsNormal(item) || ItemIdGetLength(item) < SizeofHeapTupleHeader
+		|| ItemIdGetLength(item) != creation->length || ItemIdGetOffset(item) < header->pd_upper
+		|| (size_t)ItemIdGetOffset(item) + ItemIdGetLength(item) > header->pd_special)
+		return false;
+	tuple = (HeapTupleHeader)PageGetItem(page, item);
+	return tuple->t_hoff >= SizeofHeapTupleHeader && tuple->t_hoff <= creation->length
+		   && (tuple->t_infomask & HEAP_XMAX_IS_MULTI) == 0
+		   && HeapTupleHeaderGetRawXmin(tuple) == creation->xid;
+}
+
+static bool
+cr_r4_operation_stage_tuple(const CrR4OperationContext *operation, OffsetNumber offset,
+							bool is_creation, CrR4KeptTuple *staged)
+{
+	Page page = (Page)operation->result_page;
+	PageHeader header = (PageHeader)page;
+	CrR4KeptTuple *stored = cr_r4_operation_kept_tuple(operation, offset);
+	ItemId item;
+
+	if (stored != NULL) {
+		*staged = *stored;
+		return cr_r4_operation_creation_matches(operation, staged);
+	}
+	if (offset < FirstOffsetNumber)
+		return false;
+	memset(staged, 0, sizeof(*staged));
+	/* A missing old target still needs the full inverse, but supplies no
+	 * tuple identity. A retained creation must have a resident version. */
+	if (offset > PageGetMaxOffsetNumber(page))
+		return !is_creation;
+	item = PageGetItemId(page, offset);
+	if (!ItemIdIsNormal(item))
+		return !is_creation;
+	if (ItemIdGetLength(item) < SizeofHeapTupleHeader || ItemIdGetOffset(item) < header->pd_upper
+		|| (size_t)ItemIdGetOffset(item) + ItemIdGetLength(item) > header->pd_special)
+		return false;
+	staged->offset = offset;
+	staged->length = ItemIdGetLength(item);
+	staged->xid = HeapTupleHeaderGetRawXmin((HeapTupleHeader)PageGetItem(page, item));
+	return cr_r4_operation_creation_matches(operation, staged);
+}
+
+/* Capture before the inverse. A touched TID is not yet a creator proof;
+ * only its first qualified retained creation may bind that kept version. */
+static bool
+cr_r4_operation_stage_kept(const CrR4OperationContext *operation, char walk[BLCKSZ],
+						   const UndoRecordHeader *record, const BufferTag *tag,
+						   const OffsetNumber offsets[2], unsigned count, CrR4KeptTuple staged[2])
+{
+	OffsetNumber creation_offset = cr_r4_operation_creation_offset(record, tag);
+	uint16 expected_length = 0;
+
+	if (record->record_type == UNDO_RECORD_INSERT) {
+		UndoInsertPayload insert;
+
+		memcpy(&insert, record + 1, sizeof(insert));
+		expected_length = insert.inserted_tuple_len;
+	}
+	for (unsigned i = 0; i < count; i++) {
+		if (!cr_r4_operation_stage_tuple(operation, offsets[i], offsets[i] == creation_offset,
+										 &staged[i]))
+			return false;
+		if (offsets[i] != creation_offset || staged[i].creation_bound)
+			continue;
+		if (staged[i].xid != record->xid
+			|| (expected_length != 0 && expected_length != staged[i].length)
+			|| !cr_r4_operation_same_creation(walk, operation->result_page, creation_offset))
+			return false;
+		staged[i].creator = operation->identity;
+		staged[i].creator_uba = operation->locator.uba;
+		staged[i].creator_type = record->record_type;
+		staged[i].creation_bound = true;
+	}
+	return true;
+}
+
+/* All staged bindings have passed the complete original inverse and admission
+ * recheck. Preserve the per-context list, including for duplicate offsets. */
+static void
+cr_r4_operation_publish_kept(CrR4OperationContext *operation, const CrR4KeptTuple staged[2],
+							 unsigned count)
+{
+	for (unsigned i = 0; i < count; i++) {
+		CrR4KeptTuple *stored;
+		CrR4KeptTuple *next;
+
+		if (staged[i].offset == InvalidOffsetNumber)
+			continue;
+		stored = cr_r4_operation_kept_tuple(operation, staged[i].offset);
+		if (stored == NULL) {
+			stored = MemoryContextAllocZero(TopMemoryContext, sizeof(*stored));
+			stored->next = operation->kept_tuples;
+			operation->kept_tuples = stored;
+		}
+		next = stored->next;
+		*stored = staged[i];
+		stored->next = next;
+	}
+}
+
+/* An absent walk TID is useful only with an explicit distinct kept creator. */
+static bool
+cr_r4_operation_covers_creation(const CrR4OperationContext *operation,
+								const UndoRecordHeader *record, OffsetNumber offset)
+{
+	Page walk = operation->walk != NULL ? (Page)operation->walk->data : NULL;
+
+	if (walk == NULL || offset < FirstOffsetNumber || offset > PageGetMaxOffsetNumber(walk)
+		|| ItemIdIsUsed(PageGetItemId(walk, offset)))
+		return false;
+	for (const CrR4KeptTuple *creation = operation->kept_tuples; creation != NULL;
+		 creation = creation->next)
+		if (creation->creation_bound && creation->offset == offset && creation->xid != record->xid
+			&& !FullTransactionIdEquals(creation->creator.operation_fxid,
+										operation->identity.operation_fxid)
+			&& !cluster_undo_record_uba_equal(creation->creator_uba, operation->locator.uba))
+			return cr_r4_operation_creation_matches(operation, creation);
+	return false;
+}
+
+/* A LIVE overlap needs an exact walk predecessor or a distinct kept creation.
+ * The inverse's idempotent absent-creation success alone proves no lineage.
+ * Reject unqualified MX before an inverse can clear its flag; raw numeric
+ * equality is not a member proof. The inverse still checks raw identities. */
+static bool
+cr_r4_operation_projection_safe(const CrR4OperationContext *operation, char page_bytes[BLCKSZ],
+								const UndoRecordHeader *record, const BufferTag *tag,
+								const OffsetNumber offsets[2], unsigned count, bool keep,
+								CrR4OperationCoverage *coverage)
+{
+	Page page = (Page)(operation->walk != NULL ? operation->walk->data : page_bytes);
+	PageHeader header = (PageHeader)page;
+	OffsetNumber creation_offset = cr_r4_operation_creation_offset(record, tag);
+
+	memset(coverage, 0, sizeof(*coverage));
+	for (unsigned i = 0; i < count; i++) {
+		unsigned bit = offsets[i] - FirstOffsetNumber;
+		bool overlap = (operation->kept_offsets[bit / 8] & (1U << (bit % 8))) != 0;
+		bool covered = false;
+		ItemId item;
+		HeapTupleHeader tuple;
+
+		if (overlap) {
+			if (offsets[i] == creation_offset)
+				covered = coverage->creation
+					= cr_r4_operation_covers_creation(operation, record, creation_offset);
+			else if (!keep)
+				covered = coverage->target = cr_r4_operation_covers_target(operation, record, tag);
+			if (!keep && !covered)
+				return false;
+		}
+		if (offsets[i] > PageGetMaxOffsetNumber(page)
+			|| !ItemIdIsNormal(PageGetItemId(page, offsets[i]))) {
+			if (overlap && !covered)
+				return false;
+			continue;
+		}
+		item = PageGetItemId(page, offsets[i]);
+		if (ItemIdGetLength(item) < SizeofHeapTupleHeader
+			|| ItemIdGetOffset(item) < header->pd_upper
+			|| (size_t)ItemIdGetOffset(item) + ItemIdGetLength(item) > header->pd_special)
+			return false;
+		tuple = (HeapTupleHeader)PageGetItem(page, item);
+		if (tuple->t_hoff < SizeofHeapTupleHeader || tuple->t_hoff > ItemIdGetLength(item)
+			|| (tuple->t_infomask & HEAP_XMAX_IS_MULTI) != 0)
+			return false;
+	}
+	return true;
+}
+
+/* The complete WALK inverse has passed. Apply each uncovered RESULT role
+ * through its original primitive, without changing a covered counterpart. */
+static bool
+cr_r4_operation_project_covered(const CrR4OperationContext *operation,
+								const UndoRecordHeader *record, const BufferTag *tag,
+								const ClusterTxLocator *locator,
+								const CrR4OperationCoverage *coverage, char candidate[BLCKSZ])
+{
+	if (record->record_type == UNDO_RECORD_UPDATE) {
+		UndoUpdatePayload update;
+		const char *body = (const char *)(record + 1);
+
+		memcpy(&update, body, sizeof(update));
+		if (!coverage->target
+			&& !cluster_cr_history_operation_modify_identity(candidate, tag, record, body))
+			return false;
+		if (update.new_block == tag->blockNum && !coverage->creation
+			&& !cluster_cr_history_remove_creation(candidate, update.new_offset, record->xid, 0))
+			return false;
+		if (record->target_block == tag->blockNum && !coverage->target) {
+			cluster_cr_history_make_restore_space((Page)candidate, record->target_offset,
+												  update.old_tuple_length);
+			if (!cluster_cr_apply_update_inverse(candidate, record, &update,
+												 body + update.old_tuple_offset,
+												 update.old_tuple_length))
+				return false;
+		}
+	}
+	if ((operation->kept_slots & (1U << locator->itl_slot_index)) == 0)
+		ClusterPageGetItlSlots((Page)candidate)[locator->itl_slot_index]
+			= ClusterPageGetItlSlots((Page)operation->walk->data)[locator->itl_slot_index];
+	return true;
+}
+
+/* Walk every qualified record, but keep visible LIVE effects in the result.
+ * A newer full modification may cover an older mutation of the same root.
+ * The result's newest kept ITL is independent of the older walk cursor. */
+/* Save only a role addressed by this qualified record. Reverse traversal
+ * keeps the newest retained writer; a later creator may fill its other role.
+ * Full-page CRCs are taken only after the whole projection is complete. */
+static unsigned
+cr_r4_operation_stage_receipts(const CrR4OperationContext *operation,
+							   const UndoRecordHeader *record, const BufferTag *tag,
+							   ClusterR4ProjectionEntry staged[2])
+{
+	ClusterR4PeerOperationProof proof;
+	OffsetNumber creation = cr_r4_operation_creation_offset(record, tag);
+	unsigned count = 0;
+	if (!ClusterR4PeerOperationDecode(&operation->current_projection_proof, &proof))
+		return 0;
+	for (uint8 role = CLUSTER_R4_PROJECTION_XMIN; role <= CLUSTER_R4_PROJECTION_XMAX; role++) {
+		OffsetNumber off = role == CLUSTER_R4_PROJECTION_XMIN ? creation : record->target_offset;
+		Page page = (Page)operation->result_page;
+		ItemId item;
+		HeapTupleHeader tuple;
+		bool present = false;
+		if (role == CLUSTER_R4_PROJECTION_XMAX
+			&& (record->target_block != tag->blockNum
+				|| (record->record_type != UNDO_RECORD_UPDATE
+					&& record->record_type != UNDO_RECORD_DELETE)))
+			continue;
+		if (off < FirstOffsetNumber || off > PageGetMaxOffsetNumber(page))
+			continue;
+		item = PageGetItemId(page, off);
+		if (!ItemIdIsNormal(item))
+			continue;
+		tuple = (HeapTupleHeader)PageGetItem(page, item);
+		if ((role == CLUSTER_R4_PROJECTION_XMIN ? HeapTupleHeaderGetRawXmin(tuple)
+												: HeapTupleHeaderGetRawXmax(tuple))
+				!= record->xid
+			|| (role == CLUSTER_R4_PROJECTION_XMAX
+				&& ((tuple->t_infomask & (HEAP_XMAX_INVALID | HEAP_XMAX_IS_MULTI)) != 0
+					|| HEAP_XMAX_IS_LOCKED_ONLY(tuple->t_infomask))))
+			continue;
+		for (unsigned i = 0; i < operation->receipt_count; i++)
+			present |= operation->receipts[i].offset == off && operation->receipts[i].role == role;
+		if (present)
+			continue;
+		staged[count++]
+			= (ClusterR4ProjectionEntry){ .operation = proof,
+										  .offset = off,
+										  .length = ItemIdGetLength(item),
+										  .record_type = record->record_type,
+										  .role = role,
+										  .itl_index = operation->locator.itl_slot_index,
+										  .raw_xid = record->xid };
+	}
+	return count;
+}
+
+static bool
+cr_r4_operation_project(CrR4OperationContext *operation, ClusterR4CrSlotExtension *extension,
+						const ClusterTxLocator *locator, const UndoRecordHeader *record,
+						char page[BLCKSZ], bool keep)
+{
+	const BufferTag *tag = &extension->route_proof.tag;
+	const char *body = (const char *)(record + 1);
+	OffsetNumber offsets[2];
+	unsigned count;
+	CrR4OperationCoverage coverage;
+	ClusterItlSlotData after;
+	PGAlignedBlock candidate;
+	CrR4KeptTuple staged[2];
+	ClusterR4ProjectionEntry receipts[2];
+	unsigned receipt_count = 0;
+
+	count = cr_r4_operation_offsets(record, tag, body, offsets);
+	if (count == 0
+		|| !cr_r4_operation_projection_safe(operation, page, record, tag, offsets, count, keep,
+											&coverage))
+		return false;
+	if (keep
+		&& !cr_r4_operation_stage_kept(operation,
+									   operation->walk != NULL ? operation->walk->data : page,
+									   record, tag, offsets, count, staged))
+		return false;
+	if (keep)
+		receipt_count = cr_r4_operation_stage_receipts(operation, record, tag, receipts);
+	if (operation->walk == NULL && !keep)
+		return cluster_cr_history_inverse_operation_identity(page, tag, locator, locator->uba,
+															 record, body, record->payload_length,
+															 &operation->identity)
+			   && cluster_semantic_activation_recheck(&operation->admission);
+	if (operation->walk == NULL) {
+		operation->walk = MemoryContextAllocZero(TopMemoryContext, sizeof(*operation->walk));
+		memcpy(operation->walk->data, page, BLCKSZ);
+	}
+	page = operation->walk->data;
+	after = ClusterPageGetItlSlots((Page)page)[locator->itl_slot_index];
+	if (!cluster_cr_history_inverse_operation_identity(page, tag, locator, locator->uba, record,
+													   body, record->payload_length,
+													   &operation->identity))
+		return false;
+	if (keep) {
+		if (!cluster_semantic_activation_recheck(&operation->admission))
+			return false;
+		cr_r4_operation_publish_kept(operation, staged, count);
+		for (unsigned i = 0; i < receipt_count; i++) {
+			if (operation->receipt_count == CLUSTER_R4_PROJECTION_CAPACITY)
+				operation->receipt_overflow = true;
+			else
+				operation->receipts[operation->receipt_count++] = receipts[i];
+		}
+		if ((operation->kept_slots & (1U << locator->itl_slot_index)) == 0)
+			ClusterPageGetItlSlots((Page)operation->result_page)[locator->itl_slot_index] = after;
+		operation->kept_slots |= 1U << locator->itl_slot_index;
+		for (unsigned i = 0; i < count; i++) {
+			unsigned bit = offsets[i] - FirstOffsetNumber;
+
+			if ((operation->kept_offsets[bit / 8] & (1U << (bit % 8))) == 0
+				&& offsets[i] == record->target_offset && record->target_block == tag->blockNum
+				&& (record->record_type == UNDO_RECORD_UPDATE
+					|| record->record_type == UNDO_RECORD_DELETE))
+				operation->kept_modified_offsets[bit / 8] |= 1U << (bit % 8);
+			operation->kept_offsets[bit / 8] |= 1U << (bit % 8);
+		}
+		return true;
+	}
+	memcpy(candidate.data, operation->result_page, BLCKSZ);
+	if (coverage.target || coverage.creation) {
+		if (!cr_r4_operation_project_covered(operation, record, tag, locator, &coverage,
+											 candidate.data))
+			return false;
+	} else {
+		ClusterPageGetItlSlots((Page)candidate.data)[locator->itl_slot_index] = after;
+		if (!cluster_cr_history_inverse_operation_identity(
+				candidate.data, tag, locator, locator->uba, record, body, record->payload_length,
+				&operation->identity))
+			return false;
+	}
+	if (!cluster_semantic_activation_recheck(&operation->admission))
+		return false;
+	if ((operation->kept_slots & (1U << locator->itl_slot_index)) != 0)
+		ClusterPageGetItlSlots((Page)candidate.data)[locator->itl_slot_index]
+			= ClusterPageGetItlSlots((Page)operation->result_page)[locator->itl_slot_index];
+	memcpy(operation->result_page, candidate.data, BLCKSZ);
+	return true;
+}
+
+/* The requester supplies a challenge only. The original current TT/DATA
+ * reader above independently qualified this exact top and operation. A raw
+ * owner alias cannot be silently treated as another transaction's history. */
+static bool
+cr_r4_operation_owner(const CrR4OperationContext *operation,
+					  const ClusterR4CrSlotExtension *extension, ClusterTxOutcome outcome,
+					  bool *owned)
+{
+	const ClusterR4CrOwnerChallenge *owner = &extension->route_proof.requester_owner;
+	const ClusterSavepointReaderIdentity *identity = &operation->identity;
+
+	*owned = false;
+	if (!ClusterR4CrOwnerValid(owner))
+		return false;
+	if (owner->flags == 0 || owner->top_xid != identity->canonical.xid)
+		return true;
+	if (!FullTransactionIdEquals(owner->top_fxid, identity->top_fxid)
+		|| owner->segment_id != identity->canonical.segment_id
+		|| owner->segment_generation != identity->canonical_generation
+		|| owner->slot_offset != identity->canonical.slot_offset
+		|| owner->slot_wrap != identity->canonical.wrap
+		|| owner->origin_instance
+			   != (uint8)((uint32)uba_origin_node_id(operation->locator.uba) + 1))
+		return false;
+	*owned = outcome == CLUSTER_TX_IN_PROGRESS;
+	return true;
+}
+
+static bool
+cr_r4_operation_apply_proved(CrR4OperationContext *operation, ClusterR4CrBuildContext *context,
+							 ClusterTxLocator *locator, ClusterR4CrSlotExtension *extension,
+							 char page[BLCKSZ], char record_bytes[BLCKSZ],
+							 const ClusterTxLocator *exact, ClusterTxOutcome outcome,
+							 SCN commit_scn)
+{
+	UndoRecordHeader *record;
+	bool conservative, keep, owned;
+
+	if (operation->result_page == NULL
+		|| memcmp(operation->result_page, operation->source.data, BLCKSZ) != 0
+		|| outcome == CLUSTER_TX_PREPARED
+		|| (outcome != CLUSTER_TX_IN_PROGRESS && outcome != CLUSTER_TX_COMMITTED
+			&& outcome != CLUSTER_TX_ABORTED)
+		|| !cr_r4_operation_top(operation, context->max_steps, outcome, commit_scn, &conservative)
+		|| !cr_r4_operation_owner(operation, extension, outcome, &owned))
+		return false;
+	record = (UndoRecordHeader *)record_bytes;
+	keep = (operation->identity.operation_sequence == 0
+			|| operation->operation.operation.effect_state == CLUSTER_SAVEPOINT_EFFECT_LIVE)
+		   && (owned
+			   || (!conservative && outcome == CLUSTER_TX_COMMITTED
+				   && scn_time_cmp(commit_scn, extension->route_proof.read_scn) <= 0));
+	*locator = *exact;
+	if (!cr_r4_operation_project(operation, extension, locator, record, page, keep))
+		return false;
+	operation->operation_mode = true;
+	context->record_format = 2;
+	return true;
+}
+
+static bool
+cr_r4_operation_apply(CrR4OperationContext *operation, ClusterR4CrBuildContext *context,
+					  ClusterTxLocator *locator, ClusterR4CrSlotExtension *extension,
+					  char page[BLCKSZ], char record_bytes[BLCKSZ])
+{
+	size_t length;
+	if (!cluster_savepoint_reader_extract_identity(&operation->identity,
+												   &operation->top.locator_echo, record_bytes,
+												   record_bytes, &length, &operation->operation))
+		return false;
+	memset(&operation->current_projection_proof, 0, sizeof(operation->current_projection_proof));
+	/* The operation tail is not an independent original top FullXid source.
+	 * Until TT40 is integrated, a local build may not export such a receipt. */
+	if (FullTransactionIdIsNormal(operation->top.local_original_full_xid)
+		&& FullTransactionIdEquals(operation->top.local_original_full_xid,
+								   operation->identity.top_fxid)) {
+		ClusterR4PeerOperationProof proof
+			= { .identity = operation->identity,
+				.flags = CLUSTER_R4_OPERATION_ORDERED,
+				.record_format = operation->identity.operation_sequence != 0 ? 2 : 1,
+				.outcome = operation->top.outcome,
+				.proof_kind = operation->top.proof_kind,
+				.commit_scn = operation->top.commit_scn,
+				.admission_generation = operation->admission.record_generation,
+				.uba = operation->top.locator_echo.uba };
+		proof.flags
+			|= proof.record_format == 2 ? CLUSTER_R4_OPERATION_CHILD : CLUSTER_R4_OPERATION_V1;
+		proof.effect = proof.record_format == 2 ? operation->operation.operation.effect_state : 0;
+		(void)ClusterR4PeerOperationEncode(&operation->current_projection_proof, &proof);
+	}
+	return cr_r4_operation_apply_proved(operation, context, locator, extension, page, record_bytes,
+										&operation->top.locator_echo, operation->top.outcome,
+										operation->top.commit_scn);
+}
+
+/* The preliminary record selects an existing compare identity only. Original
+ * DATA/TT/fresh DATA must independently requalify that same canonical top. */
+static const CrR4OperationTop *
+cr_r4_operation_retained_top(const CrR4OperationContext *operation, const ClusterTxLocator *locator,
+							 const UndoRecordHeader *record)
+{
+	uint32 segment, block;
+	uint16 offset, row;
+
+	if (!uba_decode_record(locator->uba, &segment, &block, &offset, &row)
+		|| record->tt_wrap_plus1 == 0)
+		return NULL;
+	for (const CrR4OperationTop *top = operation->tops; top != NULL; top = top->next)
+		if (top->canonical.segment_id == record->tt_slot_segment_id
+			&& top->canonical.xid == locator->xid && top->canonical.slot_offset == offset
+			&& top->canonical.wrap == record->tt_wrap_plus1 - 1)
+			return top;
+	return NULL;
+}
+
+static bool
+cr_r4_operation_begin(CrR4OperationContext *operation, const ClusterTxLocator *locator,
+					  const ClusterR4CrSlotExtension *extension, Page page,
+					  const UndoRecordHeader *record)
+{
+	const ClusterItlSlotData *head = &ClusterPageGetItlSlots(page)[locator->itl_slot_index];
+	const BufferTag *tag = &extension->route_proof.tag;
+	ClusterTxResolveReason reason;
+	const CrR4OperationTop *top;
+	ClusterSavepointReaderIdentity owner = { 0 };
+
+	if (record->flags & UNDO_REC_FLAG_HAS_OPERATION)
+		return cluster_runtime_visibility_operation_origin_read_begin(
+			&operation->read, locator, NULL, head, tag, CLUSTER_TX_RESOLVE_VISIBILITY,
+			&operation->admission, &reason);
+	top = cr_r4_operation_retained_top(operation, locator, record);
+	if (top == NULL)
+		return false;
+	owner.canonical = top->canonical;
+	owner.canonical_generation = top->generation;
+	owner.top_fxid = owner.operation_fxid = top->top_fxid;
+	owner.command_id = InvalidCommandId;
+	owner.subid = TopSubTransactionId;
+	return cluster_runtime_visibility_operation_origin_read_begin_retained(
+		&operation->read, locator, &owner, head, tag, CLUSTER_TX_RESOLVE_VISIBILITY,
+		&operation->admission, &reason);
+}
+
+/* false is a typed refusal, including a foreign operation. The preliminary
+ * getter only selects this branch; original current TT/DATA must requalify it. */
+static ClusterR4CrBuildStepResult
+cr_r4_operation_step(uint32 index, ClusterR4CrBuildContext *context, ClusterTxLocator *locator,
+					 ClusterR4CrSlotExtension *extension, char page[BLCKSZ],
+					 char record_bytes[BLCKSZ], bool *applied)
+{
+	CrR4OperationContext *operation = &CrR4OperationContexts[index];
+	ClusterTxResolveReason reason;
+	ClusterRuntimeVisibilityOperationStep step;
+
+	*applied = false;
+	if (!operation->enabled || operation->result_page == NULL || context->have_previous
+		|| context->record_format == 1
+		|| uba_origin_node_id(locator->uba) != (NodeId)cluster_node_id)
+		return CLUSTER_R4_CR_STEP_FAIL;
+	if (!operation->reading) {
+		operation->locator = *locator;
+		memcpy(operation->source.data, operation->result_page, BLCKSZ);
+		if (!cr_r4_operation_begin(operation, locator, extension, (Page)page,
+								   (UndoRecordHeader *)record_bytes))
+			return CLUSTER_R4_CR_STEP_FAIL;
+		operation->reading = true;
+		return CLUSTER_R4_CR_STEP_PENDING;
+	}
+	if (memcmp(locator, &operation->locator, sizeof(*locator)) != 0)
+		return CLUSTER_R4_CR_STEP_FAIL;
+	if (!operation->current_owner && cluster_cr_build_on_holder_origin_active())
+		return CLUSTER_R4_CR_STEP_PENDING;
+	operation->current_owner = true;
+	step = cluster_runtime_visibility_operation_origin_read_poll(
+		&operation->read, &operation->identity, &operation->top, &operation->operation,
+		record_bytes, &reason);
+	if (step == CLUSTER_RUNTIME_VISIBILITY_OPERATION_PENDING)
+		return CLUSTER_R4_CR_STEP_PENDING;
+	operation->reading = false;
+	operation->current_owner = false;
+	if (step != CLUSTER_RUNTIME_VISIBILITY_OPERATION_COMPLETE
+		|| !cr_r4_operation_apply(operation, context, locator, extension, page, record_bytes))
+		return CLUSTER_R4_CR_STEP_FAIL;
+	*applied = true;
+	return CLUSTER_R4_CR_STEP_PENDING;
+}
+
+/* Once an operation is seen, its restored old head is not a read-SCN horizon.
+ * Inspect every retained head. A V1 survivor needs this construction's exact
+ * previously-qualified canonical owner; an unknown owner stays refused. */
+static bool
+cr_r4_operation_reselect(ClusterR4CrBuildContext *context, Page page)
+{
+	const ClusterItlSlotData *slots = ClusterPageGetItlSlots(page);
+	unsigned count = 0;
+
+	for (unsigned i = 0; i < CLUSTER_ITL_INITRANS_DEFAULT; i++) {
+		if (slots[i].flags == ITL_FLAG_FREE)
+			continue;
+		if (!SCN_VALID(slots[i].write_scn))
+			return false;
+		context->candidates[count++]
+			= (ClusterCRCandidateChain){ .slot_idx = i,
+										 .xid = slots[i].xid,
+										 .write_scn = slots[i].write_scn,
+										 .undo_segment_head = slots[i].undo_segment_head };
+	}
+	qsort(context->candidates, count, sizeof(context->candidates[0]),
+		  cluster_cr_chain_cmp_by_write_scn_desc);
+	context->candidate_count = count;
+	context->candidate_cursor = context->covered_candidate_mask = 0;
+	context->have_previous = false;
+	for (unsigned i = 0; i < count; i++) {
+		if (!cluster_tx_locator_from_itl(page, context->candidates[i].slot_idx,
+										 &context->locators[i], NULL))
+			return false;
+		context->locators[i].tt_wrap = TT_WRAP_INVALID;
+	}
+	return true;
+}
+
+static ClusterR4CrBuildStepResult
+cr_r4_operation_continue(uint32 index, ClusterR4CrBuildContext *context, ClusterTxLocator *locator,
+						 ClusterR4CrSlotExtension *extension, char page[BLCKSZ],
+						 char record_bytes[BLCKSZ], CrR4UndoTrace *trace,
+						 ClusterCrBuildReason *reason)
+{
+	CrR4OperationContext *operation = &CrR4OperationContexts[index];
+	bool applied;
+
+	*reason = CLUSTER_CR_BUILD_BAD_UNDO;
+	if (cr_r4_operation_step(index, context, locator, extension, page, record_bytes, &applied)
+		== CLUSTER_R4_CR_STEP_FAIL)
+		return CLUSTER_R4_CR_STEP_FAIL;
+	if (applied
+		&& !cr_r4_operation_reselect(
+			context, (Page)(operation->walk != NULL ? operation->walk->data : page)))
+		return CLUSTER_R4_CR_STEP_FAIL;
+	*reason = CLUSTER_CR_BUILD_NONE;
+	if (!applied || context->candidate_count > 0)
+		return CLUSTER_R4_CR_STEP_PENDING;
+	if (trace != NULL)
+		trace->page = (Page)operation->result_page;
+	cr_r4_undo_trace(trace, "build.full", "OPERATION_WALK_COMPLETED", 1);
+	return CLUSTER_R4_CR_STEP_FULL;
+}
+
+ClusterR4CrBuildStepResult
+cluster_cr_build_on_holder_step_admitted(uint32 index, uint64 generation, bool foreign_ready,
+										 ClusterR4CrSlotExtension *extension, char page[BLCKSZ],
+										 const char foreign_page[BLCKSZ],
+										 const ClusterSemanticAdmissionToken *admission,
+										 ClusterCrBuildReason *reason)
+{
+	CrR4OperationContext *operation;
+	ClusterR4CrBuildStepResult result;
+	bool same_key;
+
+	if (reason == NULL)
+		return CLUSTER_R4_CR_STEP_FAIL;
+	*reason = CLUSTER_CR_BUILD_PROTOCOL;
+	if (index >= CLUSTER_LMS_CR_SLOTS || generation == 0 || extension == NULL)
+		return CLUSTER_R4_CR_STEP_FAIL;
+	operation = &CrR4OperationContexts[index];
+	same_key = operation->enabled && operation->slot_generation == generation
+			   && operation->builder_incarnation == extension->owner.builder_incarnation;
+	if (!ClusterR4CrOwnerValid(&extension->route_proof.requester_owner) || admission == NULL
+		|| !admission->entered || admission->feature_bit != CLUSTER_SEMANTIC_FEATURE_R4_SYNC_CR_V1
+		|| admission->side != CLUSTER_SEMANTIC_TARGET_SIDE
+		|| admission->formation_epoch != extension->route_proof.formation_epoch
+		|| admission->record_generation != extension->route_proof.activation_generation
+		|| !cluster_semantic_activation_recheck(admission)
+		|| (operation->enabled
+			&& (!same_key || memcmp(&operation->admission, admission, sizeof(*admission)) != 0
+				|| memcmp(&operation->route, &extension->route_proof, sizeof(operation->route))
+					   != 0))) {
+		if (same_key)
+			cr_r4_operation_abort(operation);
+		return CLUSTER_R4_CR_STEP_FAIL;
+	}
+	if (!operation->enabled) {
+		operation->enabled = true;
+		operation->slot_generation = generation;
+		operation->builder_incarnation = extension->owner.builder_incarnation;
+		memcpy(&operation->admission, admission, sizeof(*admission));
+		memcpy(&operation->route, &extension->route_proof, sizeof(operation->route));
+	}
+	operation->result_page = page;
+	result = cluster_cr_build_on_holder_step(index, generation, foreign_ready, extension, page,
+											 foreign_page, reason);
+	operation->result_page = NULL;
+	operation->pending = result == CLUSTER_R4_CR_STEP_PENDING;
+	if (result == CLUSTER_R4_CR_STEP_FAIL || result == CLUSTER_R4_CR_STEP_RETRY)
+		cr_r4_operation_abort(operation);
+	return result;
+}
+
 /*
  * cluster_cr_build_on_holder_step -- build from the immutable slot page only.
  *
@@ -783,10 +1715,11 @@ cr_r4_history_reselect(ClusterR4CrBuildContext *context, Page page, SCN read_scn
  */
 ClusterR4CrBuildStepResult
 cluster_cr_build_on_holder_step(uint32 slot_index, uint64 slot_generation, bool foreign_undo_ready,
-								ClusterR4CrSlotExtension *extension, char result_page[BLCKSZ],
+								ClusterR4CrSlotExtension *extension, char caller_page[BLCKSZ],
 								const char foreign_undo_page[BLCKSZ],
 								ClusterCrBuildReason *reason_out)
 {
+	char *result_page = caller_page;
 	ClusterR4CrBuildContext *context;
 	CrR4UndoTrace trace_storage, *trace = NULL;
 	PageHeader page_header;
@@ -808,16 +1741,22 @@ cluster_cr_build_on_holder_step(uint32 slot_index, uint64 slot_generation, bool 
 	if (context->in_use) {
 		ClusterTxLocator *locator;
 
-		if (!foreign_undo_ready || context->slot_generation != slot_generation
+		if ((!foreign_undo_ready && !CrR4OperationContexts[slot_index].reading
+			 && !CrR4OperationContexts[slot_index].operation_mode)
+			|| context->slot_generation != slot_generation
 			|| context->builder_incarnation != extension->owner.builder_incarnation
 			|| context->candidate_cursor >= context->candidate_count)
 			return CLUSTER_R4_CR_STEP_FAIL;
 		locator = &context->locators[context->candidate_cursor];
-		if (!cr_r4_foreign_request_matches(slot_index, slot_generation, extension, context,
-										   locator))
+		if (foreign_undo_ready
+			&& !cr_r4_foreign_request_matches(slot_index, slot_generation, extension, context,
+											  locator))
 			return CLUSTER_R4_CR_STEP_FAIL;
 	} else if (foreign_undo_ready)
 		return CLUSTER_R4_CR_STEP_FAIL;
+
+	if (CrR4OperationContexts[slot_index].walk != NULL)
+		result_page = CrR4OperationContexts[slot_index].walk->data;
 
 	if (cluster_trace_normal_stop) {
 		memset(&trace_storage, 0, sizeof(trace_storage));
@@ -922,6 +1861,7 @@ cluster_cr_build_on_holder_step(uint32 slot_index, uint64 slot_generation, bool 
 			bool chain_complete;
 			bool horizon_reached;
 			bool record_from_foreign_page = supplied_foreign_record;
+			bool record_from_operation = CrR4OperationContexts[slot_index].reading;
 			bool terminal;
 			uint32 foreign_segment;
 			uint32 foreign_block;
@@ -943,7 +1883,7 @@ cluster_cr_build_on_holder_step(uint32 slot_index, uint64 slot_generation, bool 
 				*reason_out = CLUSTER_CR_BUILD_BAD_UNDO;
 				return CLUSTER_R4_CR_STEP_FAIL;
 			}
-			if (!record_from_foreign_page) {
+			if (!record_from_foreign_page && !record_from_operation) {
 				if (extension->build_steps >= context->max_steps) {
 					cr_r4_undo_trace(trace, "undo.reject", "CHAIN_LIMIT", 0);
 					*reason_out = CLUSTER_CR_BUILD_CHAIN_LIMIT;
@@ -964,7 +1904,8 @@ cluster_cr_build_on_holder_step(uint32 slot_index, uint64 slot_generation, bool 
 				}
 				context->visited_ubas[context->visited_count++] = current_uba;
 			}
-			if (origin != (NodeId)cluster_node_id && !record_from_foreign_page) {
+			if (origin != (NodeId)cluster_node_id && !record_from_foreign_page
+				&& !record_from_operation) {
 				if (!uba_decode(current_uba, &foreign_segment, &foreign_block, &foreign_tt_offset,
 								&foreign_row)
 					|| foreign_block == 0
@@ -999,6 +1940,37 @@ cluster_cr_build_on_holder_step(uint32 slot_index, uint64 slot_generation, bool 
 				context->pending_locator = *locator;
 				context->pending_locator.uba = current_uba;
 				context->pending_locator_valid = true;
+				if (CrR4OperationContexts[slot_index].enabled) {
+					CrR4OperationContext *operation = &CrR4OperationContexts[slot_index];
+					ClusterR4OperationRequest request = { 0 };
+					request.tag = extension->route_proof.tag;
+					request.head
+						= ClusterPageGetItlSlots((Page)result_page)[locator->itl_slot_index];
+					for (const CrR4OperationTop *top = operation->tops; top != NULL;
+						 top = top->next) {
+						if (top->canonical.xid != locator->xid
+							|| top->canonical.slot_offset != foreign_tt_offset
+							|| (top->canonical.segment_id - 1) / CLUSTER_UNDO_SEGS_PER_INSTANCE
+								   != (uint32)origin)
+							continue;
+						if (request.retained) {
+							*reason_out = CLUSTER_CR_BUILD_BAD_UNDO;
+							return CLUSTER_R4_CR_STEP_FAIL;
+						}
+						request.retained = true;
+						request.identity.canonical = top->canonical;
+						request.identity.canonical_generation = top->generation;
+						request.identity.top_fxid = request.identity.operation_fxid = top->top_fxid;
+						request.identity.command_id = InvalidCommandId;
+						request.identity.subid = TopSubTransactionId;
+					}
+					if (!ClusterR4OperationContextEncode(&extension->foreign_operation, &request)) {
+						*reason_out = CLUSTER_CR_BUILD_BAD_UNDO;
+						return CLUSTER_R4_CR_STEP_FAIL;
+					}
+					operation->peer_request = extension->foreign_operation;
+				}
+
 				cr_r4_undo_trace(trace, "undo.need", "PREPARED_FOREIGN_REQUEST", -1);
 				*reason_out = CLUSTER_CR_BUILD_NONE;
 				return CLUSTER_R4_CR_STEP_NEED_UNDO;
@@ -1009,8 +1981,50 @@ cluster_cr_build_on_holder_step(uint32 slot_index, uint64 slot_generation, bool 
 				return CLUSTER_R4_CR_STEP_FAIL;
 			}
 
+			if (record_from_operation)
+				return cr_r4_operation_continue(slot_index, context, locator, extension,
+												result_page, record_buffer.data, trace, reason_out);
 			cr_r4_undo_trace(trace, "undo.read.begin", "COPY_BOUNDARY", -1);
 			if (record_from_foreign_page) {
+				CrR4OperationContext *operation = &CrR4OperationContexts[slot_index];
+				if (extension->peer_operation.bytes[0] != 0) {
+					ClusterR4PeerOperationProof peer;
+					*reason_out = CLUSTER_CR_BUILD_BAD_UNDO;
+					if (!operation->enabled || context->have_previous || context->record_format == 1
+						|| memcmp(&operation->peer_request, &extension->foreign_operation,
+								  sizeof(operation->peer_request))
+							   != 0
+						|| !ClusterR4PeerOperationDecode(&extension->peer_operation, &peer)
+						|| !cluster_r4_peer_operation_extract(
+							&extension->foreign_operation, &extension->peer_operation,
+							&context->pending_locator, operation->admission.record_generation,
+							foreign_undo_page, record_buffer.data, &record_length,
+							&canonical_locator))
+						return CLUSTER_R4_CR_STEP_FAIL;
+					operation->identity = peer.identity;
+					operation->current_projection_proof = extension->peer_operation;
+					operation->locator = canonical_locator;
+					memcpy(operation->source.data, operation->result_page, BLCKSZ);
+					if (!cluster_savepoint_reader_decode_identity(
+							&peer.identity, &canonical_locator, canonical_locator.uba,
+							(UndoRecordHeader *)record_buffer.data,
+							record_buffer.data + sizeof(UndoRecordHeader),
+							((UndoRecordHeader *)record_buffer.data)->payload_length,
+							&operation->operation)
+						|| !cr_r4_operation_apply_proved(
+							operation, context, locator, extension, result_page, record_buffer.data,
+							&canonical_locator, peer.outcome, peer.commit_scn))
+						return CLUSTER_R4_CR_STEP_FAIL;
+					cr_r4_clear_foreign_request(extension, context);
+					if (!cr_r4_operation_reselect(
+							context,
+							(Page)(operation->walk != NULL ? operation->walk->data : result_page)))
+						return CLUSTER_R4_CR_STEP_FAIL;
+					*reason_out = CLUSTER_CR_BUILD_NONE;
+					return context->candidate_count == 0 ? CLUSTER_R4_CR_STEP_FULL
+														 : CLUSTER_R4_CR_STEP_PENDING;
+				}
+
 				record_length = 0;
 				if (cluster_cr_r4_extract_resident_record(
 						foreign_undo_page, &context->pending_locator, record_buffer.data,
@@ -1047,6 +2061,28 @@ cluster_cr_build_on_holder_step(uint32 slot_index, uint64 slot_generation, bool 
 			}
 			if (record_length < sizeof(UndoRecordHeader)) {
 				cr_r4_undo_trace(trace, "record.header.reject", "SHORT_HEADER", 0);
+				*reason_out = CLUSTER_CR_BUILD_BAD_UNDO;
+				return CLUSTER_R4_CR_STEP_FAIL;
+			}
+			record = (UndoRecordHeader *)record_buffer.data;
+			if ((record->flags & UNDO_REC_FLAG_HAS_OPERATION) != 0
+				|| (CrR4OperationContexts[slot_index].operation_mode
+					&& cr_r4_operation_retained_top(&CrR4OperationContexts[slot_index], locator,
+													record)
+						   != NULL)) {
+				*reason_out = CLUSTER_CR_BUILD_BAD_UNDO;
+				if (record_from_foreign_page)
+					return CLUSTER_R4_CR_STEP_FAIL;
+				return cr_r4_operation_continue(slot_index, context, locator, extension,
+												result_page, record_buffer.data, trace, reason_out);
+			}
+			if (CrR4OperationContexts[slot_index].walk != NULL
+				|| (CrR4OperationContexts[slot_index].operation_mode
+					&& scn_time_cmp(
+						   ClusterPageGetItlSlots((Page)result_page)[locator->itl_slot_index]
+							   .write_scn,
+						   extension->route_proof.read_scn)
+						   <= 0)) {
 				*reason_out = CLUSTER_CR_BUILD_BAD_UNDO;
 				return CLUSTER_R4_CR_STEP_FAIL;
 			}
@@ -1105,8 +2141,10 @@ cluster_cr_build_on_holder_step(uint32 slot_index, uint64 slot_generation, bool 
 					cr_r4_clear_foreign_request(extension, context);
 					supplied_foreign_record = false;
 				}
-				if (!cr_r4_history_reselect(context, (Page)result_page,
-											extension->route_proof.read_scn)) {
+				if (!(CrR4OperationContexts[slot_index].operation_mode
+						  ? cr_r4_operation_reselect(context, (Page)result_page)
+						  : cr_r4_history_reselect(context, (Page)result_page,
+												   extension->route_proof.read_scn))) {
 					*reason_out = CLUSTER_CR_BUILD_BAD_LOCATOR;
 					return CLUSTER_R4_CR_STEP_FAIL;
 				}
@@ -1288,6 +2326,62 @@ cluster_cr_build_on_holder_step(uint32 slot_index, uint64 slot_generation, bool 
 	return CLUSTER_R4_CR_STEP_FULL;
 }
 
+/* Export before exact forget, from this same admitted construction only.
+ * This does no origin I/O and never manufactures a FullXid from a raw xid. */
+bool
+cluster_cr_build_on_holder_projection(uint32 index, uint64 generation, int32 requester,
+									  const ClusterR4CrSlotExtension *extension,
+									  const char page[BLCKSZ], ClusterR4ProjectionWire *projection,
+									  unsigned *count)
+{
+	CrR4OperationContext *operation;
+	ClusterR4CrOwnerWire owner;
+	if (projection != NULL)
+		memset(projection, 0, sizeof(*projection));
+	if (count != NULL)
+		*count = 0;
+	if (index >= CLUSTER_LMS_CR_SLOTS || extension == NULL || page == NULL || projection == NULL
+		|| count == NULL)
+		return false;
+	operation = &CrR4OperationContexts[index];
+	if (!operation->enabled || operation->slot_generation != generation || generation == 0
+		|| operation->builder_incarnation != extension->owner.builder_incarnation
+		|| memcmp(&operation->route, &extension->route_proof, sizeof(operation->route)) != 0
+		|| !operation->admission.entered || operation->receipt_overflow
+		|| !cluster_semantic_activation_recheck(&operation->admission))
+		return false;
+	for (unsigned i = 0; i < operation->receipt_count; i++) {
+		ClusterR4ProjectionEntry entry = operation->receipts[i];
+		Page result = (Page)page;
+		ItemId item;
+		HeapTupleHeader tuple;
+		uint32 origin
+			= (entry.operation.identity.canonical.segment_id - 1) / CLUSTER_UNDO_SEGS_PER_INSTANCE;
+		if ((int32)origin == requester)
+			continue;
+		if (entry.offset > PageGetMaxOffsetNumber(result))
+			continue;
+		item = PageGetItemId(result, entry.offset);
+		if (!ItemIdIsNormal(item) || ItemIdGetLength(item) != entry.length)
+			continue;
+		tuple = (HeapTupleHeader)PageGetItem(result, item);
+		if ((entry.role == CLUSTER_R4_PROJECTION_XMIN ? HeapTupleHeaderGetRawXmin(tuple)
+													  : HeapTupleHeaderGetRawXmax(tuple))
+			!= entry.raw_xid)
+			continue;
+		entry.tuple_crc = ClusterR4ProjectionCrc(tuple, entry.length);
+		if (!ClusterR4ProjectionEntryPut(projection, *count, &entry))
+			return false;
+		(*count)++;
+	}
+	if (!ClusterR4CrOwnerWireSet(&owner, &extension->route_proof.requester_owner))
+		return false;
+	memcpy(projection->bytes + 140, &owner, sizeof(owner));
+	ClusterR4OperationWrite(projection->bytes + 8, 2, *count);
+	return ClusterR4ProjectionPageComplete(projection, (Page)page, extension->route_proof.read_scn,
+										   requester);
+}
+
 bool
 cluster_cr_build_on_holder_pending_locator(uint32 slot_index, uint64 slot_generation,
 										   ClusterTxLocator *locator_out)
@@ -1313,6 +2407,7 @@ cluster_cr_build_on_holder_forget(uint32 slot_index, uint64 slot_generation)
 
 	if (slot_index >= CLUSTER_LMS_CR_SLOTS || slot_generation == 0)
 		return;
+	cr_r4_operation_forget(slot_index, slot_generation);
 	context = &CrR4BuildContexts[slot_index];
 	if (!context->in_use || context->slot_generation != slot_generation)
 		return;
@@ -2567,6 +3662,96 @@ cr_construct_retained_history(char *page, SCN read_scn, const BufferTag *tag, bo
 	}
 	PG_END_TRY();
 	return handled;
+}
+
+/* Validate the exact head through the original inverse even when LIVE survives
+ * the snapshot. All mutations remain private until the complete result exists. */
+bool
+cluster_cr_apply_operation_origin_admitted(const char source_page[BLCKSZ], const BufferTag *tag,
+										   SCN read_scn, const ClusterTxLocator *locator,
+										   const ClusterSavepointOperation *expected,
+										   const ClusterSemanticAdmissionToken *admission,
+										   char result_page[BLCKSZ], ClusterTxResolution *top_out,
+										   ClusterSavepointReaderRecord *operation_out,
+										   ClusterTxResolveReason *reason_out)
+{
+	PGAlignedBlock data, scratch;
+	ClusterTxResolution top;
+	ClusterSavepointReaderRecord operation;
+	ClusterSavepointReaderIdentity identity;
+	ClusterTxResolveReason reason = CLUSTER_TX_RESOLVE_AUTHORITY_UNAVAILABLE;
+	const PageHeaderData *header = (const PageHeaderData *)source_page;
+	const UndoRecordHeader *record;
+	size_t length;
+	bool inverse;
+
+	if (top_out != NULL)
+		memset(top_out, 0, sizeof(*top_out));
+	if (operation_out != NULL)
+		memset(operation_out, 0, sizeof(*operation_out));
+	if (reason_out != NULL)
+		*reason_out = reason;
+	if (source_page == NULL || tag == NULL || locator == NULL || admission == NULL
+		|| result_page == NULL || top_out == NULL || operation_out == NULL
+		|| !SCN_VALID(read_scn)) {
+		reason = CLUSTER_TX_RESOLVE_PROTOCOL;
+		goto failed;
+	}
+	reason = CLUSTER_TX_RESOLVE_BAD_COMPOSITION;
+	if (!PageHasItl((Page)source_page) || header->pd_lower < SizeOfPageHeaderData
+		|| header->pd_lower > header->pd_upper || header->pd_upper > header->pd_special
+		|| header->pd_special < SizeOfPageHeaderData || header->pd_special > BLCKSZ
+		|| BLCKSZ - header->pd_special < CLUSTER_ITL_SPECIAL_SIZE
+		|| locator->itl_slot_index >= CLUSTER_ITL_INITRANS_DEFAULT)
+		goto failed;
+	if (expected != NULL) {
+		if (!cluster_savepoint_reader_identity_from_operation(expected, locator, &identity)
+			|| cluster_runtime_visibility_resolve_operation_origin_admitted(
+				   locator, expected, CLUSTER_TX_RESOLVE_VISIBILITY, admission, &top, &operation,
+				   data.data, &reason)
+				   == CLUSTER_TX_UNKNOWN)
+			goto failed;
+	} else if (cluster_runtime_visibility_resolve_operation_head_origin_admitted(
+				   locator, &ClusterPageGetItlSlots((Page)source_page)[locator->itl_slot_index],
+				   tag, CLUSTER_TX_RESOLVE_VISIBILITY, admission, &identity, &top, &operation,
+				   data.data, &reason)
+			   == CLUSTER_TX_UNKNOWN)
+		goto failed;
+	if (top.outcome == CLUSTER_TX_PREPARED) {
+		reason = CLUSTER_TX_RESOLVE_TWOPHASE_CONFLICT;
+		goto failed;
+	}
+	reason = CLUSTER_TX_RESOLVE_BAD_COMPOSITION;
+	/* The extractor supports overlap and leaves an aligned record at DATA's
+	 * front, avoiding another block-sized buffer or any new acquisition. */
+	if (!cluster_savepoint_reader_extract_identity(&identity, &top.locator_echo, data.data,
+												   data.data, &length, &operation))
+		goto failed;
+	record = (const UndoRecordHeader *)data.data;
+	memcpy(scratch.data, source_page, BLCKSZ);
+	if (!cluster_cr_history_inverse_operation_identity(
+			scratch.data, tag, &top.locator_echo, locator->uba, record, data.data + sizeof(*record),
+			record->payload_length, &identity))
+		goto failed;
+	inverse = operation.operation.effect_state == CLUSTER_SAVEPOINT_EFFECT_DISCARDED
+			  || top.outcome != CLUSTER_TX_COMMITTED || scn_time_cmp(top.commit_scn, read_scn) > 0;
+	if (!inverse)
+		memcpy(scratch.data, source_page, BLCKSZ);
+	if (!cluster_semantic_activation_recheck(admission)) {
+		reason = CLUSTER_TX_RESOLVE_AUTHORITY_STALE;
+		goto failed;
+	}
+	memcpy(result_page, scratch.data, BLCKSZ);
+	*top_out = top;
+	*operation_out = operation;
+	if (reason_out != NULL)
+		*reason_out = CLUSTER_TX_RESOLVE_NONE;
+	return true;
+
+failed:
+	if (reason_out != NULL)
+		*reason_out = reason;
+	return false;
 }
 
 static void
@@ -4434,6 +5619,13 @@ cluster_cr_tuple_verdict(Buffer buf, HeapTuple htup, Snapshot snapshot, bool *ou
 			goto fallback;
 		}
 		hdr = (const UndoRecordHeader *)record_buf.data;
+
+		/* Retained history and operation disposition require the full-page
+		 * reader, even before an old-SCN stop or an unrelated-block skip. */
+		if ((hdr->flags & (UNDO_REC_FLAG_HAS_ITL_HISTORY | UNDO_REC_FLAG_HAS_OPERATION)) != 0) {
+			reason = CR_TUPLE_OUTCOME_FALLBACK_UNCERTAIN;
+			goto fallback;
+		}
 
 		if (hdr->origin_node_id != (uint16)cluster_node_id
 			&& !cluster_merged_instance_is_materialized((int)hdr->origin_node_id)) {

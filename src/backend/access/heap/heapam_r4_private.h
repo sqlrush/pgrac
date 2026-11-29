@@ -27,7 +27,10 @@
 #include "access/tableam.h"
 #include "cluster/cluster_scn.h"
 #ifdef USE_PGRAC_CLUSTER
+#include "cluster/cluster_catalog_stats.h"
+#include "cluster/cluster_epoch.h"
 #include "cluster/cluster_mode.h"
+#include "cluster/cluster_r4_projection.h"
 #include "cluster/cluster_pcm_x_bufmgr.h"
 #include "cluster/cluster_space_storage.h"
 #include "cluster/cluster_tx_resolve.h"
@@ -77,8 +80,23 @@ extern TM_Result cluster_heap_lock_tuple_owned(Relation relation, HeapTuple tupl
 	CommandId cid, LockTupleMode mode, LockWaitPolicy wait_policy, bool follow_updates,
 	Buffer *buffer, TM_FailureData *tmfd, const ClusterHeapSuccessorProof *expected_successor,
 	ClusterHeapSuccessorProof *next_successor, char storage[BLCKSZ]);
+typedef struct ClusterCurrentMxLockScope ClusterCurrentMxLockScope;
+extern ClusterCurrentMxLockScope *cluster_heap_lock_history_scope_begin(Snapshot actual);
+extern void cluster_heap_lock_history_scope_end(ClusterCurrentMxLockScope *scope);
+extern TM_Result cluster_heap_lock_tuple_history_in_scope(Relation relation, HeapTuple tuple,
+	CommandId cid, LockTupleMode mode, LockWaitPolicy wait_policy, bool follow_updates,
+	Buffer *buffer, TM_FailureData *tmfd, const ClusterHeapSuccessorProof *expected_successor,
+	ClusterHeapSuccessorProof *next_successor, char storage[BLCKSZ], ClusterCurrentMxLockScope *scope);
+extern TM_Result cluster_heap_lock_tuple_history_owned(Relation relation, HeapTuple tuple,
+	CommandId cid, LockTupleMode mode, LockWaitPolicy wait_policy, bool follow_updates,
+	Buffer *buffer, TM_FailureData *tmfd, const ClusterHeapSuccessorProof *expected_successor,
+	ClusterHeapSuccessorProof *next_successor, char storage[BLCKSZ], Snapshot actual);
 extern void cluster_heap_rebind_locked_tuple(Relation relation, Buffer buffer,
 	HeapTuple tuple, TransactionId *creation_xmin);
+
+/* Private bitmap consumer; true means FULL handled, including an empty page. */
+extern bool cluster_heap_scan_bitmap_full(HeapScanDesc scan, int ntuples,
+										  const OffsetNumber *offsets);
 
 /* A pin protects the mapping, not tuple byte offsets across GCS installs. */
 static inline bool
@@ -98,10 +116,34 @@ cluster_heap_copy_read_tuple(char storage[BLCKSZ], HeapTuple tuple)
 }
 
 static inline void
+cluster_heap_scan_forget_owned(HeapScanDesc scan)
+{
+	if (scan->rs_owned_kind == 3) {
+		memset(scan->rs_owned_page, 0, BLCKSZ);
+		scan->rs_ctup.t_data = NULL;
+	}
+	ClusterR4ProjectionForget(&scan->rs_projection);
+	scan->rs_full_snapshot = NULL;
+	scan->rs_full_curcid = InvalidCommandId;
+	scan->rs_owned_kind = 0;
+}
+
+static inline pg_attribute_noreturn() void cluster_heap_scan_full_unknown(HeapScanDesc scan)
+{
+	cluster_heap_scan_forget_owned(scan);
+	cluster_catalog_stats_vis_unknown_inc();
+	ereport(ERROR, (errcode(ERRCODE_CLUSTER_TT_STATUS_UNKNOWN),
+					errmsg("cluster heap scan cannot prove its private FULL page"),
+					errdetail("PGRAC_FAMILY=TT_AUTHORITY PGRAC_REASON=CALLER_CAUSE_UNPROVEN "
+							  "PGRAC_NODE=%d PGRAC_ATTEMPT=0",
+							  cluster_node_id)));
+	pg_unreachable();
+}
+
+static inline void
 cluster_heap_scan_capture_page(HeapScanDesc scan)
 {
-	if (cluster_heap_read_needs_copy(scan->rs_base.rs_rd))
-	{
+	if (scan->rs_owned_kind != 3 && cluster_heap_read_needs_copy(scan->rs_base.rs_rd)) {
 		memcpy(scan->rs_owned_page, BufferGetPage(scan->rs_cbuf), BLCKSZ);
 		scan->rs_owned_kind = 1;
 	}
@@ -110,8 +152,7 @@ cluster_heap_scan_capture_page(HeapScanDesc scan)
 static inline void
 cluster_heap_scan_capture_tuple(HeapScanDesc scan)
 {
-	if (cluster_heap_read_needs_copy(scan->rs_base.rs_rd))
-	{
+	if (scan->rs_owned_kind != 3 && cluster_heap_read_needs_copy(scan->rs_base.rs_rd)) {
 		cluster_heap_copy_read_tuple(scan->rs_owned_page, &scan->rs_ctup);
 		scan->rs_ctup.t_data = (HeapTupleHeader) scan->rs_owned_page;
 		scan->rs_owned_kind = 2;
@@ -121,6 +162,22 @@ cluster_heap_scan_capture_tuple(HeapScanDesc scan)
 static inline Page
 cluster_heap_scan_page(HeapScanDesc scan)
 {
+	if (scan->rs_owned_kind == 3) {
+		Snapshot snapshot = scan->rs_base.rs_snapshot;
+		BufferTag tag;
+
+		InitBufferTag(&tag, &scan->rs_base.rs_rd->rd_locator, MAIN_FORKNUM, scan->rs_cblock);
+		if (!cluster_heap_read_needs_copy(scan->rs_base.rs_rd) || snapshot == NULL
+			|| snapshot != scan->rs_full_snapshot || snapshot->snapshot_type != SNAPSHOT_MVCC
+			|| snapshot->cluster_source != SNAPSHOT_SOURCE_CLUSTER
+			|| snapshot->curcid != scan->rs_full_curcid
+			|| snapshot->read_epoch != cluster_epoch_get_current()
+			|| !ClusterR4ProjectionScratchValid(&scan->rs_projection, scan->rs_owned_page, &tag,
+												snapshot->read_scn, snapshot->read_epoch,
+												cluster_node_id))
+			cluster_heap_scan_full_unknown(scan);
+		return (Page)scan->rs_owned_page;
+	}
 	if (cluster_heap_read_needs_copy(scan->rs_base.rs_rd))
 	{
 		Assert(scan->rs_owned_kind == 1);
@@ -132,6 +189,9 @@ cluster_heap_scan_page(HeapScanDesc scan)
 static inline void
 cluster_heap_scan_store(HeapScanDesc scan, TupleTableSlot *slot)
 {
+	/* Recheck the original binding before the executor owns the copied row. */
+	if (scan->rs_owned_kind == 3)
+		(void)cluster_heap_scan_page(scan);
 	if (cluster_heap_read_needs_copy(scan->rs_base.rs_rd))
 	{
 		HeapTupleData selected = scan->rs_ctup;
@@ -196,9 +256,11 @@ typedef struct HeapHotSearchResult
 #ifdef USE_PGRAC_CLUSTER
 	bool		remote_xmax_wait;
 	bool		cr_full_page; /* Original FULL, after live-input revalidation. */
+	bool cr_private_projection; /* Page cannot outlive its private proof. */
 	bool		cr_unsupported; /* Optional cache cannot evaluate this shape. */
 	ClusterTxLocator remote_wait_locator;
 	ClusterR4ScratchTrace visibility_trace;
+	ClusterR4ProjectionScratch projection;
 #endif
 	char scratch_page[BLCKSZ] pg_attribute_aligned(MAXIMUM_ALIGNOF);
 } HeapHotSearchResult;
@@ -221,6 +283,7 @@ typedef struct ClusterR4HotScratchTestContext
 	bool allow_cleanout;
 #ifdef USE_PGRAC_CLUSTER
 	ClusterR4ScratchTrace *visibility_trace;
+	const ClusterR4ProjectionScratch *projection;
 #endif
 } ClusterR4HotScratchTestContext;
 

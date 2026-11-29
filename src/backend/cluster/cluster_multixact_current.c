@@ -31,6 +31,7 @@
 #include "cluster/cluster_multixact_current_stats.h"
 #include "cluster/cluster_mxid_stripe.h"
 #include "cluster/cluster_runtime_visibility.h"
+#include "cluster/cluster_savepoint_reader.h"
 #include "cluster/cluster_terminal_ref_census.h"
 #include "cluster/cluster_undo_format.h"
 #include "cluster/storage/cluster_undo_alloc.h"
@@ -236,6 +237,121 @@ unknown:
 	memset(proof, 0, sizeof(*proof));
 	proof->state = CCM_UNKNOWN;
 	return false;
+}
+
+bool
+cluster_multixact_current_resolve_operation_member_proof(const ClusterCurrentMxMemberDesc *member,
+														 uint16 ordinal,
+														 const ClusterTTStatusKey *top_key,
+														 const ClusterTTStatusResult *top_result,
+														 const ClusterSavepointEffectProof *effect,
+														 ClusterCurrentMemberOperationProof *out)
+{
+	ClusterCurrentMemberOperationProof proof = { 0 };
+	static const ClusterTTStatusKey no_parent;
+	const ClusterSavepointReaderIdentity *identity;
+	uint16 origin;
+
+	if (out != NULL) {
+		memset(out, 0, sizeof(*out));
+		out->base.state = CCM_UNKNOWN;
+		out->format_version = CLUSTER_CURRENT_OPERATION_PROOF_VERSION;
+	}
+	if (out == NULL || member == NULL || top_key == NULL || top_result == NULL
+		|| !cluster_savepoint_reader_mx_effect_valid(effect) || !TransactionIdIsNormal(member->xid)
+		|| member->member_status > MaxMultiXactStatus || member->reserved8[0] != 0
+		|| member->reserved8[1] != 0 || member->reserved8[2] != 0
+		|| ordinal >= CLUSTER_CURRENT_MX_MAX_MEMBERS
+		|| member->xid != XidFromFullTransactionId(effect->key.operation_fxid))
+		return false;
+	identity = &effect->identity;
+	origin = (uint16)((identity->canonical.segment_id - 1) / CLUSTER_UNDO_SEGS_PER_INSTANCE);
+	if (!tt_key_valid(top_key, identity->canonical.xid, effect->cluster_epoch, origin)
+		|| top_key->undo_segment_id != identity->canonical.segment_id
+		|| top_key->tt_slot_id != cluster_tt_slot_offset_to_id(identity->canonical.slot_offset)
+		|| !top_result->authoritative || top_result->status_epoch != effect->cluster_epoch
+		|| top_result->has_parent_key
+		|| memcmp(&top_result->parent_key, &no_parent, sizeof(no_parent)) != 0
+		|| top_result->commit_scn != effect->top_commit_scn)
+		return false;
+	switch (top_result->status) {
+	case CLUSTER_TT_STATUS_IN_PROGRESS:
+		if (effect->top_outcome != CLUSTER_TX_IN_PROGRESS)
+			return false;
+		/* SELF is a requester-local projection, never an origin TT state. */
+		proof.base.state = CCM_ACTIVE;
+		break;
+	case CLUSTER_TT_STATUS_COMMITTED:
+	case CLUSTER_TT_STATUS_CLEANED_OUT:
+		if (effect->top_outcome != CLUSTER_TX_COMMITTED)
+			return false;
+		proof.base.state = CCM_COMMITTED;
+		proof.base.commit_scn = effect->top_commit_scn;
+		break;
+	case CLUSTER_TT_STATUS_ABORTED:
+		if (effect->top_outcome != CLUSTER_TX_ABORTED)
+			return false;
+		proof.base.state = CCM_ABORTED;
+		break;
+	default:
+		return false;
+	}
+	proof_key_set_unbound(&proof.base.key, top_key);
+	ClusterCurrentMemberProofSetCtrcBinding(&proof.base, identity->canonical_generation,
+											identity->canonical.wrap);
+	proof.base.member_xid = member->xid;
+	proof.base.member_ordinal = ordinal;
+	proof.base.member_status = member->member_status;
+	proof.operation_uba = effect->key.locator.uba;
+	proof.top_fxid = effect->key.top_fxid;
+	proof.operation_fxid = effect->key.operation_fxid;
+	proof.effect_state = effect->effect_state;
+	proof.format_version = CLUSTER_CURRENT_OPERATION_PROOF_VERSION;
+	proof.flags = CLUSTER_CURRENT_OPERATION_PROOF_EXACT;
+	*out = proof;
+	return true;
+}
+
+bool
+cluster_multixact_current_operation_member_proof_bind_ctrc(
+	ClusterCurrentMemberOperationProof *proof, const ClusterCtrcTxnKeyV1 *ctrc_key)
+{
+	uint32 segment, block;
+	uint16 tt_offset, row;
+	ClusterTTStatusKey key;
+	uint32 generation;
+	uint16 wrap;
+
+	if (proof == NULL || ctrc_key == NULL
+		|| proof->format_version != CLUSTER_CURRENT_OPERATION_PROOF_VERSION
+		|| proof->flags != CLUSTER_CURRENT_OPERATION_PROOF_EXACT || proof->reserved != 0
+		|| (proof->effect_state != CLUSTER_SAVEPOINT_EFFECT_LIVE
+			&& proof->effect_state != CLUSTER_SAVEPOINT_EFFECT_DISCARDED)
+		|| proof->base.commit_scn != InvalidScn
+		|| proof->base.member_ordinal >= CLUSTER_CURRENT_MX_MAX_MEMBERS
+		|| proof->base.member_status > MaxMultiXactStatus
+		|| !TransactionIdIsNormal(proof->base.member_xid)
+		|| !TransactionIdIsNormal(XidFromFullTransactionId(proof->top_fxid))
+		|| U64FromFullTransactionId(proof->top_fxid) == UINT64_MAX
+		|| U64FromFullTransactionId(proof->operation_fxid) == UINT64_MAX
+		|| U64FromFullTransactionId(proof->operation_fxid)
+			   <= U64FromFullTransactionId(proof->top_fxid)
+		|| XidFromFullTransactionId(proof->top_fxid) != proof->base.key.local_xid
+		|| XidFromFullTransactionId(proof->operation_fxid) != proof->base.member_xid
+		|| !ClusterCurrentMemberProofGetStatusKey(&proof->base, &key, &generation, &wrap)
+		|| !tt_key_valid(&key, proof->base.key.local_xid, ctrc_key->cluster_epoch,
+						 ctrc_key->origin_node_id)
+		|| proof->base.key.undo_segment_id == 0
+		|| (proof->base.key.undo_segment_id - 1) / CLUSTER_UNDO_SEGS_PER_INSTANCE
+			   != proof->base.key.origin_node_id
+		|| !uba_decode_record(proof->operation_uba, &segment, &block, &tt_offset, &row)
+		|| uba_origin_node_id(proof->operation_uba) != proof->base.key.origin_node_id
+		|| cluster_tt_slot_offset_to_id(tt_offset) != proof->base.key.tt_slot_id
+		/* The old binder assigns these fields. It must not replace the
+		 * independent current-DATA proof with a different CTRC incarnation. */
+		|| generation != ctrc_key->segment_generation || wrap != ctrc_key->slot_wrap)
+		return false;
+	return cluster_multixact_current_member_proof_bind_ctrc(&proof->base, ctrc_key);
 }
 
 
@@ -750,7 +866,7 @@ validate_updater_proof_state(const ClusterCurrentMxKey *key,
 							 const ClusterCurrentUpdaterChallenge *challenge,
 							 const ClusterCurrentUpdaterProof *updater_proof,
 							 uint16 updater_origin_node_id,
-							 ClusterCurrentMemberState expected_state)
+							 ClusterCurrentMemberState expected_state, const uint8 *effects)
 {
 	int updater_ordinal = -1;
 	uint16 i;
@@ -763,10 +879,12 @@ validate_updater_proof_state(const ClusterCurrentMxKey *key,
 		return false;
 
 	for (i = 0; i < nmembers; i++) {
-		if (!proof_entry_semantic_valid(&proofs[i], &members[i], i, key->cluster_epoch, -1)
+		if ((effects == NULL
+			 && !proof_entry_semantic_valid(&proofs[i], &members[i], i, key->cluster_epoch, -1))
 			|| proofs[i].state == CCM_UNKNOWN)
 			return false;
-		if (ISUPDATE_from_mxstatus(members[i].member_status))
+		if (ISUPDATE_from_mxstatus(members[i].member_status)
+			&& (effects == NULL || effects[i] == CLUSTER_SAVEPOINT_EFFECT_LIVE))
 			updater_ordinal = i;
 	}
 
@@ -799,7 +917,7 @@ cluster_multixact_current_validate_updater_proof(const ClusterCurrentMxKey *key,
 												 uint16 updater_origin_node_id)
 {
 	return validate_updater_proof_state(key, members, proofs, nmembers, challenge, updater_proof,
-										updater_origin_node_id, CCM_COMMITTED);
+										updater_origin_node_id, CCM_COMMITTED, NULL);
 }
 
 
@@ -966,14 +1084,15 @@ current_mx_unknown(ClusterCurrentMxDecisionTrace *trace, ClusterCurrentMxUnknown
 }
 
 
-ClusterCurrentMxDecision
-cluster_multixact_current_decide_observed(const ClusterCurrentMxMemberDesc *members,
-										  const ClusterCurrentMemberProof *proofs, uint16 nmembers,
-										  const ClusterCurrentMxRequestContext *ctx,
-										  const ClusterCurrentUpdaterChallenge *challenge,
-										  const ClusterCurrentUpdaterProof *updater_proof,
-										  ClusterTTStatusKey *wait_key,
-										  ClusterCurrentMxDecisionTrace *trace)
+static ClusterCurrentMxDecision
+current_mx_decide_internal(const ClusterCurrentMxMemberDesc *members,
+						   const ClusterCurrentMemberProof *proofs, uint16 nmembers,
+						   const ClusterCurrentMxRequestContext *ctx,
+						   const ClusterCurrentUpdaterChallenge *challenge,
+						   const ClusterCurrentUpdaterProof *updater_proof,
+						   ClusterTTStatusKey *wait_key, ClusterCurrentMxDecisionTrace *trace,
+						   const uint8 *effects,
+						   const ClusterCurrentMemberOperationProof *successor)
 {
 	ClusterTTStatusKey selected_wait_key;
 	ClusterCurrentMxDecision self_result = CMDL_CONTINUE;
@@ -1005,8 +1124,13 @@ cluster_multixact_current_decide_observed(const ClusterCurrentMxMemberDesc *memb
 		bool conflicts;
 		bool valid;
 
-		if (!proof_entry_semantic_valid(&proofs[i], &members[i], i, ctx->mxkey.cluster_epoch, -1))
+		if (effects == NULL
+			&& !proof_entry_semantic_valid(&proofs[i], &members[i], i, ctx->mxkey.cluster_epoch,
+										   -1))
 			return current_mx_unknown(trace, CMX_UNKNOWN_PROOF_ENTRY, i);
+
+		if (effects != NULL && effects[i] == CLUSTER_SAVEPOINT_EFFECT_DISCARDED)
+			continue;
 
 		conflicts = cluster_multixact_current_status_conflicts(members[i].member_status,
 															   ctx->lock_mode, &valid);
@@ -1015,7 +1139,7 @@ cluster_multixact_current_decide_observed(const ClusterCurrentMxMemberDesc *memb
 
 		switch ((ClusterCurrentMemberState)proofs[i].state) {
 		case CCM_SELF:
-			if (proofs[i].member_xid != ctx->current_member_xid
+			if (effects == NULL && proofs[i].member_xid != ctx->current_member_xid
 				&& proofs[i].member_xid != ctx->top_xid)
 				return current_mx_unknown(trace, CMX_UNKNOWN_SELF_XID, i);
 			if (ISUPDATE_from_mxstatus(members[i].member_status)
@@ -1085,9 +1209,11 @@ cluster_multixact_current_decide_observed(const ClusterCurrentMxMemberDesc *memb
 		if (ctx->tuple_shape != CCM_SHAPE_UPDATED)
 			return current_mx_unknown(trace, CMX_UNKNOWN_COMMITTED_UPDATER_SHAPE,
 									  committed_updater);
-		if (!cluster_multixact_current_validate_updater_proof(&ctx->mxkey, members, proofs,
-															  nmembers, challenge, updater_proof,
-															  (uint16)ctx->updater_origin_node_id))
+		if (successor != NULL
+			? successor->base.state != CCM_COMMITTED
+				|| successor->base.member_ordinal != (uint16)committed_updater
+			: !validate_updater_proof_state(&ctx->mxkey, members, proofs, nmembers, challenge,
+				updater_proof, (uint16)ctx->updater_origin_node_id, CCM_COMMITTED, effects))
 			return current_mx_unknown(trace, CMX_UNKNOWN_COMMITTED_UPDATER_PROOF,
 									  committed_updater);
 		return CMDL_UPDATED;
@@ -1105,9 +1231,11 @@ cluster_multixact_current_decide_observed(const ClusterCurrentMxMemberDesc *memb
 		&& ctx->follow_updates) {
 		if (ctx->tuple_shape != CCM_SHAPE_UPDATED)
 			return current_mx_unknown(trace, CMX_UNKNOWN_ACTIVE_UPDATER_SHAPE, active_updater);
-		if (!validate_updater_proof_state(&ctx->mxkey, members, proofs, nmembers, challenge,
-										  updater_proof, (uint16)ctx->updater_origin_node_id,
-										  CCM_ACTIVE))
+		if (successor != NULL
+			? successor->base.state != CCM_ACTIVE
+				|| successor->base.member_ordinal != (uint16)active_updater
+			: !validate_updater_proof_state(&ctx->mxkey, members, proofs, nmembers, challenge,
+				updater_proof, (uint16)ctx->updater_origin_node_id, CCM_ACTIVE, effects))
 			return current_mx_unknown(trace, CMX_UNKNOWN_ACTIVE_UPDATER_PROOF, active_updater);
 		return CMDL_FOLLOW_UPDATED;
 	}
@@ -1116,6 +1244,20 @@ cluster_multixact_current_decide_observed(const ClusterCurrentMxMemberDesc *memb
 		return active_conflict_decision(ctx, &selected_wait_key, wait_key);
 
 	return CMDL_CONTINUE;
+}
+
+
+ClusterCurrentMxDecision
+cluster_multixact_current_decide_observed(const ClusterCurrentMxMemberDesc *members,
+										  const ClusterCurrentMemberProof *proofs, uint16 nmembers,
+										  const ClusterCurrentMxRequestContext *ctx,
+										  const ClusterCurrentUpdaterChallenge *challenge,
+										  const ClusterCurrentUpdaterProof *updater_proof,
+										  ClusterTTStatusKey *wait_key,
+										  ClusterCurrentMxDecisionTrace *trace)
+{
+	return current_mx_decide_internal(members, proofs, nmembers, ctx, challenge, updater_proof,
+									  wait_key, trace, NULL, NULL);
 }
 
 
@@ -1578,12 +1720,12 @@ cluster_multixact_current_members_resolve_until(
 }
 
 
-ClusterMxRecomposeResult
-cluster_multixact_current_recompose(const ClusterCurrentMxMemberDesc *members,
-									const ClusterCurrentMemberProof *proofs, uint16 nmembers,
-									TransactionId requester_xid, MultiXactStatus requester_status,
-									MultiXactMember *normalized_members, uint16 normalized_cap,
-									uint16 *normalized_count)
+static ClusterMxRecomposeResult
+current_mx_recompose_internal(const ClusterCurrentMxMemberDesc *members,
+							  const ClusterCurrentMemberProof *proofs, uint16 nmembers,
+							  TransactionId requester_xid, MultiXactStatus requester_status,
+							  MultiXactMember *normalized_members, uint16 normalized_cap,
+							  uint16 *normalized_count, const uint8 *effects)
 {
 	MultiXactMember scratch[CLUSTER_CURRENT_MX_MAX_MEMBERS];
 	uint16 out_count = 0;
@@ -1614,17 +1756,22 @@ cluster_multixact_current_recompose(const ClusterCurrentMxMemberDesc *members,
 			|| proof->member_status != members[i].member_status || proof->state > CCM_UNKNOWN)
 			return CMX_RECOMPOSE_UNKNOWN;
 
+		if (effects != NULL && effects[i] == CLUSTER_SAVEPOINT_EFFECT_DISCARDED)
+			continue;
+
 		switch ((ClusterCurrentMemberState)proof->state) {
 		case CCM_SELF:
 		case CCM_ACTIVE:
 			if (ClusterCurrentMemberProofGetCtrcGrant(proof) == 0 || proof->commit_scn != InvalidScn
-				|| !proof_key_valid_holder(proof, proof->member_xid, proof->key.cluster_epoch,
-										   proof->key.origin_node_id))
+				|| (effects == NULL
+					&& !proof_key_valid_holder(proof, proof->member_xid, proof->key.cluster_epoch,
+											   proof->key.origin_node_id)))
 				return CMX_RECOMPOSE_UNKNOWN;
 			keep = true;
 			break;
 		case CCM_COMMITTED:
-			if (ClusterCurrentMemberProofGetCtrcGrant(proof) != 0 || !proof_key_is_zero(&proof->key)
+			if (ClusterCurrentMemberProofGetCtrcGrant(proof) != 0
+				|| (effects == NULL && !proof_key_is_zero(&proof->key))
 				|| !SCN_VALID(proof->commit_scn))
 				return CMX_RECOMPOSE_UNKNOWN;
 			/*
@@ -1636,7 +1783,8 @@ cluster_multixact_current_recompose(const ClusterCurrentMxMemberDesc *members,
 				return CMX_RECOMPOSE_DENIED;
 			break;
 		case CCM_ABORTED:
-			if (ClusterCurrentMemberProofGetCtrcGrant(proof) != 0 || !proof_key_is_zero(&proof->key)
+			if (ClusterCurrentMemberProofGetCtrcGrant(proof) != 0
+				|| (effects == NULL && !proof_key_is_zero(&proof->key))
 				|| proof->commit_scn != InvalidScn)
 				return CMX_RECOMPOSE_UNKNOWN;
 			break;
@@ -1736,4 +1884,307 @@ cluster_multixact_current_recompose(const ClusterCurrentMxMemberDesc *members,
 	memcpy(normalized_members, scratch, sizeof(*normalized_members) * out_count);
 	*normalized_count = out_count;
 	return CMX_RECOMPOSE_OK;
+}
+
+
+ClusterMxRecomposeResult
+cluster_multixact_current_recompose(const ClusterCurrentMxMemberDesc *members,
+									const ClusterCurrentMemberProof *proofs, uint16 nmembers,
+									TransactionId requester_xid, MultiXactStatus requester_status,
+									MultiXactMember *normalized_members, uint16 normalized_cap,
+									uint16 *normalized_count)
+{
+	return current_mx_recompose_internal(members, proofs, nmembers, requester_xid, requester_status,
+										 normalized_members, normalized_cap, normalized_count,
+										 NULL);
+}
+
+static bool
+operation_proof_entry_valid(const ClusterCurrentMxMemberDesc *member,
+							const ClusterSavepointOperationKey *key,
+							const ClusterCurrentMemberOperationProof *p, uint16 ordinal,
+							uint32 epoch)
+{
+	static const ClusterSavepointOperationKey zero;
+	uint32 segment, block;
+	uint16 slot, row;
+	int origin = cluster_xid_origin_slot(member->xid);
+	const ClusterCurrentMemberProofKey *binding = &p->base.key;
+	uint32 grant = ClusterCurrentMemberProofGetCtrcGrant(&p->base);
+
+	if (origin < 0 || origin >= CLUSTER_MAX_NODES || p->format_version != CLUSTER_CURRENT_OPERATION_PROOF_VERSION || p->reserved != 0
+		|| p->base.member_xid != member->xid || p->base.member_status != member->member_status
+		|| p->base.member_ordinal != ordinal || p->base.state == CCM_SELF
+		|| p->base.state >= CCM_UNKNOWN)
+		return false;
+	/* A V1 proof has no operation identity. It must name the actual top,
+	 * including when the requester later compares its canonical owner. */
+	if (p->flags == 0)
+		return memcmp(key, &zero, sizeof(zero)) == 0 && UBA_is_invalid(p->operation_uba)
+			   && U64FromFullTransactionId(p->top_fxid) == 0
+			   && U64FromFullTransactionId(p->operation_fxid) == 0 && p->effect_state == 0
+			   && (p->base.state != CCM_ACTIVE || binding->local_xid == member->xid)
+			   && proof_entry_semantic_valid(&p->base, member, ordinal, epoch, origin);
+	if (p->flags != CLUSTER_CURRENT_OPERATION_PROOF_EXACT
+		|| (p->effect_state != CLUSTER_SAVEPOINT_EFFECT_LIVE
+			&& p->effect_state != CLUSTER_SAVEPOINT_EFFECT_DISCARDED)
+		|| !FullTransactionIdEquals(key->top_fxid, p->top_fxid)
+		|| !FullTransactionIdEquals(key->operation_fxid, p->operation_fxid)
+		|| !FullTransactionIdFollows(p->operation_fxid, p->top_fxid)
+		|| U64FromFullTransactionId(p->top_fxid) == UINT64_MAX
+		|| U64FromFullTransactionId(p->operation_fxid) == UINT64_MAX
+		|| !TransactionIdIsNormal(key->locator.xid)
+		|| XidFromFullTransactionId(p->top_fxid) != key->locator.xid
+		|| XidFromFullTransactionId(p->operation_fxid) != member->xid
+		|| cluster_xid_origin_slot(key->locator.xid) != origin
+		|| !cluster_undo_record_uba_equal(key->locator.uba, p->operation_uba)
+		|| !uba_decode_record(p->operation_uba, &segment, &block, &slot, &row)
+		|| (segment - 1) / CLUSTER_UNDO_SEGS_PER_INSTANCE != origin
+		|| key->locator.tt_wrap > TT_WRAP_MAX
+		|| key->locator.itl_slot_index >= CLUSTER_ITL_INITRANS_DEFAULT
+		|| !((key->locator.itl_kind >= ITL_FLAG_ACTIVE
+			  && key->locator.itl_kind <= ITL_FLAG_NEEDS_CLEANOUT)
+			 || ITL_FLAG_IS_LOCK_ONLY(key->locator.itl_kind))
+		|| key->target._pad != 0 || !RelFileNumberIsValid(key->target.locator.relNumber)
+		|| key->target.forknum != MAIN_FORKNUM || key->target.blockno == InvalidBlockNumber
+		|| !OffsetNumberIsValid(key->target.offnum) || binding->origin_node_id != origin
+		|| binding->undo_segment_id == 0
+		|| (binding->undo_segment_id - 1) / CLUSTER_UNDO_SEGS_PER_INSTANCE != origin
+		|| binding->tt_slot_id != (uint32)slot + 1 || binding->cluster_epoch != epoch
+		|| binding->local_xid != key->locator.xid || binding->slot_wrap != key->locator.tt_wrap
+		|| binding->segment_generation == UINT32_MAX
+		|| binding->binding_version != CLUSTER_CURRENT_MEMBER_PROOF_BINDING_VERSION)
+		return false;
+	/* Top outcome and data disposition are independent, including an
+	 * ACTIVE top with no LIVE grant after its child operation was discarded. */
+	if ((p->base.state == CCM_ACTIVE && p->effect_state == CLUSTER_SAVEPOINT_EFFECT_LIVE)
+		!= (grant != 0))
+		return false;
+	return p->base.state == CCM_COMMITTED ? SCN_VALID(p->base.commit_scn)
+										  : p->base.commit_scn == InvalidScn;
+}
+
+ClusterMxResolveResult
+cluster_multixact_current_validate_operation_proof_set(
+	const ClusterCurrentMxKey *key, const ClusterCurrentMxMemberDesc *members,
+	const ClusterSavepointOperationKey *keys, const ClusterCurrentMemberOperationProof *proofs,
+	uint16 nmembers)
+{
+	const ClusterUndoRecordTarget *target = NULL;
+	if (nmembers > CLUSTER_CURRENT_MX_MAX_MEMBERS)
+		return CMX_RESOLVE_SUPPORTED_LIMIT;
+	if (!current_mx_key_valid(key) || key->cluster_epoch == 0
+		|| !descriptor_entries_valid(members, nmembers) || keys == NULL || proofs == NULL)
+		return CMX_RESOLVE_UNKNOWN;
+	for (uint16 i = 0; i < nmembers; ++i) {
+		if (!operation_proof_entry_valid(&members[i], &keys[i], &proofs[i], i, key->cluster_epoch))
+			return CMX_RESOLVE_UNKNOWN;
+		if (proofs[i].flags == 0)
+			continue;
+		if (target != NULL
+			&& (target->locator.spcOid != keys[i].target.locator.spcOid
+				|| target->locator.dbOid != keys[i].target.locator.dbOid
+				|| target->locator.relNumber != keys[i].target.locator.relNumber
+				|| target->forknum != keys[i].target.forknum
+				|| target->blockno != keys[i].target.blockno
+				|| target->offnum != keys[i].target.offnum))
+			return CMX_RESOLVE_UNKNOWN;
+		target = &keys[i].target;
+	}
+	return CMX_RESOLVE_OK;
+}
+
+bool
+cluster_multixact_current_validate_operation_updater(
+	const ClusterCurrentMxKey *key, const ClusterCurrentMxMemberDesc *members,
+	const ClusterSavepointOperationKey *keys, const ClusterCurrentMemberOperationProof *proofs,
+	uint16 nmembers, const ClusterCurrentUpdaterChallenge *challenge,
+	const ClusterCurrentUpdaterProof *updater, uint16 updater_origin_node_id)
+{
+	ClusterCurrentMemberProof base[CLUSTER_CURRENT_MX_MAX_MEMBERS];
+	uint8 effects[CLUSTER_CURRENT_MX_MAX_MEMBERS];
+
+	if (cluster_multixact_current_validate_operation_proof_set(key, members, keys, proofs, nmembers)
+		!= CMX_RESOLVE_OK)
+		return false;
+	for (uint16 i = 0; i < nmembers; i++) {
+		base[i] = proofs[i].base;
+		effects[i] = proofs[i].flags == 0 ? CLUSTER_SAVEPOINT_EFFECT_LIVE : proofs[i].effect_state;
+	}
+	/* The complete typed set has already checked canonical top/child and
+	 * disposition. Do not downgrade it to the legacy raw-xid validator. */
+	return validate_updater_proof_state(key, members, base, nmembers, challenge, updater,
+		updater_origin_node_id, CCM_COMMITTED, effects);
+}
+
+/* A complete independently qualified creation B, never a synthesized raw
+ * challenge. The actual relock target is only a compare input. Source role,
+ * current grants, capture and mutation authority remain caller obligations. */
+static bool
+operation_successor_valid(const ClusterCurrentMxMemberDesc *members,
+	const ClusterSavepointOperationKey *keys, const ClusterCurrentMemberOperationProof *proofs,
+	uint16 nmembers, const ClusterCurrentMxRequestContext *ctx,
+	const ClusterUndoRecordTarget *target, const ClusterSavepointOperationKey *key,
+	const ClusterCurrentMemberOperationProof *b)
+{
+	const ClusterCurrentMemberOperationProof *a;
+	const ClusterUndoRecordTarget *root;
+	int ordinal = -1;
+	if (target == NULL || key == NULL || b == NULL || ctx->tuple_shape != CCM_SHAPE_UPDATED
+		|| memcmp(target, &key->target, sizeof(*target)) != 0)
+		return false;
+	for (uint16 i = 0; i < nmembers; ++i) {
+		if (!ISUPDATE_from_mxstatus(members[i].member_status))
+			continue;
+		if (ordinal >= 0) return false;
+		ordinal = i;
+	}
+	if (ordinal < 0) return false;
+	a = &proofs[ordinal];
+	root = &keys[ordinal].target;
+	return a->flags == CLUSTER_CURRENT_OPERATION_PROOF_EXACT
+		&& a->effect_state == CLUSTER_SAVEPOINT_EFFECT_LIVE
+		&& b->flags == CLUSTER_CURRENT_OPERATION_PROOF_EXACT
+		&& b->effect_state == CLUSTER_SAVEPOINT_EFFECT_LIVE
+		&& ctx->updater_origin_node_id == a->base.key.origin_node_id
+		&& operation_proof_entry_valid(&members[ordinal], key, b, ordinal, ctx->mxkey.cluster_epoch)
+		&& memcmp(&b->base.key, &a->base.key, sizeof(a->base.key)) == 0
+		&& FullTransactionIdEquals(a->top_fxid, b->top_fxid)
+		&& FullTransactionIdEquals(a->operation_fxid, b->operation_fxid)
+		&& a->base.state == b->base.state && a->base.commit_scn == b->base.commit_scn
+		&& RelFileLocatorEquals(root->locator, target->locator)
+		&& root->forknum == target->forknum
+		&& (root->blockno != target->blockno || root->offnum != target->offnum);
+}
+
+static ClusterCurrentMxDecision
+current_mx_decide_operations(
+	const ClusterCurrentMxMemberDesc *members, const ClusterSavepointOperationKey *keys,
+	const ClusterCurrentMemberOperationProof *proofs, uint16 nmembers,
+	const ClusterCurrentMxRequestContext *ctx, const ClusterR4CrOwnerChallenge *owner,
+	const ClusterCurrentUpdaterChallenge *challenge, const ClusterCurrentUpdaterProof *updater,
+	ClusterTTStatusKey *wait_key, ClusterCurrentMxDecisionTrace *trace,
+	bool typed_successor, const ClusterUndoRecordTarget *target,
+	const ClusterSavepointOperationKey *successor_key,
+	const ClusterCurrentMemberOperationProof *successor)
+{
+	ClusterCurrentMemberProof base[CLUSTER_CURRENT_MX_MAX_MEMBERS];
+	uint8 effects[CLUSTER_CURRENT_MX_MAX_MEMBERS];
+	if (wait_key != NULL)
+		memset(wait_key, 0, sizeof(*wait_key));
+	if (trace != NULL) {
+		trace->unknown_reason = CMX_UNKNOWN_PROOF_ENTRY;
+		trace->member_ordinal = -1;
+	}
+	if (!request_context_valid(ctx) || !ClusterR4CrOwnerForRequester(owner, cluster_node_id)
+		|| (owner->flags != 0 && owner->top_xid != ctx->top_xid)
+		|| cluster_multixact_current_validate_operation_proof_set(&ctx->mxkey, members, keys,
+																  proofs, nmembers)
+			   != CMX_RESOLVE_OK)
+		return CMDL_UNKNOWN;
+	if (typed_successor && !operation_successor_valid(members, keys, proofs, nmembers,
+		ctx, target, successor_key, successor))
+		return current_mx_unknown(trace, CMX_UNKNOWN_PROOF_ENTRY, -1);
+	for (uint16 i = 0; i < nmembers; ++i) {
+		const ClusterCurrentMemberOperationProof *p = &proofs[i];
+		const ClusterCurrentMemberProofKey *b = &p->base.key;
+		base[i] = p->base;
+		effects[i] = p->flags == 0 ? CLUSTER_SAVEPOINT_EFFECT_LIVE : p->effect_state;
+		if (effects[i] == CLUSTER_SAVEPOINT_EFFECT_DISCARDED || p->base.state != CCM_ACTIVE)
+			continue;
+		if (b->local_xid == ctx->top_xid || p->base.member_xid == ctx->current_member_xid) {
+			if (owner->flags == 0 || b->local_xid != owner->top_xid
+				|| (p->flags != 0 && !FullTransactionIdEquals(p->top_fxid, owner->top_fxid))
+				|| b->origin_node_id + 1 != owner->origin_instance
+				|| b->undo_segment_id != owner->segment_id
+				|| b->segment_generation != owner->segment_generation
+				|| b->tt_slot_id != (uint32)owner->slot_offset + 1
+				|| b->slot_wrap != owner->slot_wrap)
+				return current_mx_unknown(trace, CMX_UNKNOWN_SELF_XID, i);
+			base[i].state = CCM_SELF;
+		}
+	}
+	return current_mx_decide_internal(members, base, nmembers, ctx, challenge, updater, wait_key,
+									  trace, effects, typed_successor ? successor : NULL);
+}
+
+/* Original V1/raw entry: its proof gate and behavior remain unchanged. */
+ClusterCurrentMxDecision
+cluster_multixact_current_decide_operations(
+	const ClusterCurrentMxMemberDesc *members, const ClusterSavepointOperationKey *keys,
+	const ClusterCurrentMemberOperationProof *proofs, uint16 nmembers,
+	const ClusterCurrentMxRequestContext *ctx, const ClusterR4CrOwnerChallenge *owner,
+	const ClusterCurrentUpdaterChallenge *challenge, const ClusterCurrentUpdaterProof *updater,
+	ClusterTTStatusKey *wait_key, ClusterCurrentMxDecisionTrace *trace)
+{
+	return current_mx_decide_operations(members, keys, proofs, nmembers, ctx, owner, challenge,
+		updater, wait_key, trace, false, NULL, NULL, NULL);
+}
+
+ClusterCurrentMxDecision
+cluster_multixact_current_decide_operations_with_successor(
+	const ClusterCurrentMxMemberDesc *members, const ClusterSavepointOperationKey *keys,
+	const ClusterCurrentMemberOperationProof *proofs, uint16 nmembers,
+	const ClusterCurrentMxRequestContext *ctx, const ClusterR4CrOwnerChallenge *owner,
+	const ClusterUndoRecordTarget *target, const ClusterSavepointOperationKey *successor_key,
+	const ClusterCurrentMemberOperationProof *successor,
+	ClusterTTStatusKey *wait_key, ClusterCurrentMxDecisionTrace *trace)
+{
+	return current_mx_decide_operations(members, keys, proofs, nmembers, ctx, owner, NULL,
+		NULL, wait_key, trace, true, target, successor_key, successor);
+}
+
+ClusterMxRecomposeResult
+cluster_multixact_current_recompose_operations(
+	const ClusterCurrentMxKey *key, const ClusterCurrentMxMemberDesc *members,
+	const ClusterSavepointOperationKey *keys, const ClusterCurrentMemberOperationProof *proofs,
+	uint16 nmembers, TransactionId requester_xid, MultiXactStatus requester_status,
+	MultiXactMember *normalized, uint16 capacity, uint16 *count)
+{
+	ClusterCurrentMemberProof base[CLUSTER_CURRENT_MX_MAX_MEMBERS];
+	uint8 effects[CLUSTER_CURRENT_MX_MAX_MEMBERS];
+	if (count != NULL)
+		*count = 0;
+	if (capacity > CLUSTER_CURRENT_MX_MAX_MEMBERS)
+		return CMX_RECOMPOSE_SUPPORTED_LIMIT;
+	if (normalized != NULL)
+		memset(normalized, 0, sizeof(*normalized) * capacity);
+	if (cluster_multixact_current_validate_operation_proof_set(key, members, keys, proofs, nmembers)
+		!= CMX_RESOLVE_OK)
+		return nmembers > CLUSTER_CURRENT_MX_MAX_MEMBERS ? CMX_RECOMPOSE_SUPPORTED_LIMIT
+														 : CMX_RECOMPOSE_UNKNOWN;
+	for (uint16 i = 0; i < nmembers; ++i) {
+		base[i] = proofs[i].base;
+		effects[i] = proofs[i].flags == 0 ? CLUSTER_SAVEPOINT_EFFECT_LIVE : proofs[i].effect_state;
+	}
+	return current_mx_recompose_internal(members, base, nmembers, requester_xid, requester_status,
+										 normalized, capacity, count, effects);
+}
+
+bool
+cluster_multixact_current_operation_grants_current(const ClusterCurrentMxKey *key,
+												   const ClusterCurrentMxMemberDesc *members,
+												   const ClusterSavepointOperationKey *keys,
+												   const ClusterCurrentMemberOperationProof *proofs,
+												   uint16 nmembers,
+												   uint32 requester_capability_generation)
+{
+	if (requester_capability_generation == 0
+		|| cluster_multixact_current_validate_operation_proof_set(key, members, keys, proofs,
+																  nmembers)
+			   != CMX_RESOLVE_OK)
+		return false;
+	for (uint16 i = 0; i < nmembers; ++i) {
+		ClusterCtrcTxnKeyV1 ctrc;
+		ClusterCtrcParticipantIdentity participant;
+		const ClusterCurrentMemberOperationProof *p = &proofs[i];
+		if (p->base.state != CCM_ACTIVE
+			|| (p->flags != 0 && p->effect_state == CLUSTER_SAVEPOINT_EFFECT_DISCARDED))
+			continue;
+		if (!cluster_runtime_visibility_active_proof_ctrc_identity_exact(
+				&p->base.key, ClusterCurrentMemberProofGetCtrcGrant(&p->base),
+				requester_capability_generation, &ctrc, &participant))
+			return false;
+	}
+	return true;
 }

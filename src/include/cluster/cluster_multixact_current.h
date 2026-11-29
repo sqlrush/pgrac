@@ -102,6 +102,22 @@ typedef struct ClusterCurrentMemberProof {
 	uint8 origin_fullxid_v2[CLUSTER_CTRC_ORIGIN_FULLXID_V2_BYTES];
 } ClusterCurrentMemberProof;
 
+#define CLUSTER_CURRENT_OPERATION_PROOF_VERSION UINT8_C(3)
+#define CLUSTER_CURRENT_OPERATION_PROOF_EXACT UINT16_C(1)
+
+/* Exact-operation format; not accepted by the existing wire-5 family.
+ * Canonical top state and operation disposition remain independent. */
+typedef struct ClusterCurrentMemberOperationProof {
+	ClusterCurrentMemberProof base;
+	ClusterUndoByteAddress operation_uba;
+	FullTransactionId top_fxid;
+	FullTransactionId operation_fxid;
+	uint8 effect_state;
+	uint8 format_version;
+	uint16 flags;
+	uint32 reserved;
+} ClusterCurrentMemberOperationProof;
+
 
 static inline void
 ClusterCurrentMemberProofSetCtrcBinding(ClusterCurrentMemberProof *proof, uint32 segment_generation,
@@ -383,6 +399,16 @@ StaticAssertDecl(sizeof(ClusterCurrentMemberProofKey) == 24,
 				 "ClusterCurrentMemberProofKey must remain 24 bytes");
 StaticAssertDecl(sizeof(ClusterCurrentMemberProof) == 192,
 				 "V6 ClusterCurrentMemberProof must remain 192 bytes");
+StaticAssertDecl(sizeof(ClusterCurrentMemberOperationProof) == 232,
+				 "V3 operation proof must remain 232 bytes");
+StaticAssertDecl(offsetof(ClusterCurrentMemberOperationProof, operation_uba) == 192
+					 && offsetof(ClusterCurrentMemberOperationProof, top_fxid) == 208
+					 && offsetof(ClusterCurrentMemberOperationProof, operation_fxid) == 216
+					 && offsetof(ClusterCurrentMemberOperationProof, effect_state) == 224
+					 && offsetof(ClusterCurrentMemberOperationProof, format_version) == 225
+					 && offsetof(ClusterCurrentMemberOperationProof, flags) == 226
+					 && offsetof(ClusterCurrentMemberOperationProof, reserved) == 228,
+				 "Exact operation proof offsets must remain fixed");
 StaticAssertDecl(sizeof(ClusterCurrentMxSuccessorAlias) == 24,
 				 "ClusterCurrentMxSuccessorAlias must remain 24 bytes");
 StaticAssertDecl(sizeof(ClusterCurrentUpdaterProof) == 72,
@@ -416,6 +442,13 @@ extern bool cluster_multixact_current_member_proof_bind_origin_v2(
 	ClusterCurrentMemberProof *proof, const struct ClusterCtrcTxnKeyV1 *key,
 	const struct ClusterCtrcParticipantIdentity *receiver);
 
+struct ClusterSavepointEffectProof;
+extern bool cluster_multixact_current_resolve_operation_member_proof(
+	const ClusterCurrentMxMemberDesc *member, uint16 ordinal, const ClusterTTStatusKey *top_key,
+	const ClusterTTStatusResult *top_result, const struct ClusterSavepointEffectProof *effect,
+	ClusterCurrentMemberOperationProof *out);
+extern bool cluster_multixact_current_operation_member_proof_bind_ctrc(
+	ClusterCurrentMemberOperationProof *proof, const struct ClusterCtrcTxnKeyV1 *ctrc_key);
 extern ClusterUpdaterCandidateVerdict cluster_multixact_current_updater_candidate_verdict(
 	const ClusterTTStatusKey *candidate, TransactionId updater_xid, uint16 updater_origin_node,
 	uint32 current_epoch, ClusterTTStatusKey *current_binding,
@@ -460,6 +493,57 @@ extern ClusterMxRecomposeResult cluster_multixact_current_recompose(
 	const ClusterCurrentMxMemberDesc *members, const ClusterCurrentMemberProof *proofs,
 	uint16 nmembers, TransactionId requester_xid, MultiXactStatus requester_status,
 	MultiXactMember *normalized_members, uint16 normalized_cap, uint16 *normalized_count);
+/* Exact operation consumers are dormant until the complete wire family is
+ * installed. Inputs remain private to the original collector/snapshot scope.
+ * Validation is whole-set; a discarded operation never changes top state.
+ * Inputs and outputs must not overlap. These functions grant no retention. */
+struct ClusterSavepointOperationKey;
+struct ClusterR4CrOwnerChallenge;
+extern ClusterMxResolveResult cluster_multixact_current_validate_operation_proof_set(
+	const ClusterCurrentMxKey *key, const ClusterCurrentMxMemberDesc *members,
+	const struct ClusterSavepointOperationKey *keys,
+	const ClusterCurrentMemberOperationProof *proofs, uint16 nmembers);
+/* Read-only HOT continuation: whole typed set and committed LIVE updater,
+ * bound to the same exact successor challenge. Grants no mutation receipt. */
+extern bool cluster_multixact_current_validate_operation_updater(
+	const ClusterCurrentMxKey *key, const ClusterCurrentMxMemberDesc *members,
+	const struct ClusterSavepointOperationKey *keys,
+	const ClusterCurrentMemberOperationProof *proofs, uint16 nmembers,
+	const ClusterCurrentUpdaterChallenge *challenge, const ClusterCurrentUpdaterProof *updater,
+	uint16 updater_origin_node_id);
+extern ClusterCurrentMxDecision cluster_multixact_current_decide_operations(
+	const ClusterCurrentMxMemberDesc *members, const struct ClusterSavepointOperationKey *keys,
+	const ClusterCurrentMemberOperationProof *proofs, uint16 nmembers,
+	const ClusterCurrentMxRequestContext *ctx, const struct ClusterR4CrOwnerChallenge *owner,
+	const ClusterCurrentUpdaterChallenge *challenge, const ClusterCurrentUpdaterProof *updater,
+	ClusterTTStatusKey *wait_key, ClusterCurrentMxDecisionTrace *trace);
+/* Independent typed creation B for an actual, freshly relocked target.
+ * Pure decision only: the caller retains capture/source/retention, original
+ * request capabilities, mutation receipts and before-mutation checks. The
+ * target is a compare input, never canonical identity. No raw B coercion. */
+struct ClusterUndoRecordTarget;
+extern ClusterCurrentMxDecision cluster_multixact_current_decide_operations_with_successor(
+	const ClusterCurrentMxMemberDesc *members, const struct ClusterSavepointOperationKey *keys,
+	const ClusterCurrentMemberOperationProof *proofs, uint16 nmembers,
+	const ClusterCurrentMxRequestContext *ctx, const struct ClusterR4CrOwnerChallenge *owner,
+	const struct ClusterUndoRecordTarget *target,
+	const struct ClusterSavepointOperationKey *successor_key,
+	const ClusterCurrentMemberOperationProof *successor,
+	ClusterTTStatusKey *wait_key, ClusterCurrentMxDecisionTrace *trace);
+extern ClusterMxRecomposeResult cluster_multixact_current_recompose_operations(
+	const ClusterCurrentMxKey *key, const ClusterCurrentMxMemberDesc *members,
+	const struct ClusterSavepointOperationKey *keys,
+	const ClusterCurrentMemberOperationProof *proofs, uint16 nmembers, TransactionId requester_xid,
+	MultiXactStatus requester_status, MultiXactMember *normalized, uint16 capacity, uint16 *count);
+/* Recheck original admission/root/membership/CTRC identity for each LIVE
+ * ACTIVE member. This does not replace heap relock or receipt PREPARE/APPLY.
+ * It acquires no DATA/TT current and gives no retirement permission. */
+extern bool cluster_multixact_current_operation_grants_current(
+	const ClusterCurrentMxKey *key, const ClusterCurrentMxMemberDesc *members,
+	const struct ClusterSavepointOperationKey *keys,
+	const ClusterCurrentMemberOperationProof *proofs, uint16 nmembers,
+	uint32 requester_capability_generation);
+
 extern bool cluster_multixact_current_plan_heap_header(const void *base_header, Size header_size,
 													   const ClusterCurrentMxHeapHeaderPlan *plan,
 													   void *planned_header);

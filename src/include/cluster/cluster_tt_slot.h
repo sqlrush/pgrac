@@ -122,6 +122,31 @@ StaticAssertDecl(offsetof(TTSlot, commit_scn) == 8, "spec-1.20 invariant: commit
 StaticAssertDecl(offsetof(TTSlot, first_undo_block) == 16,
 				 "spec-1.20 invariant: first_undo_block at byte 16");
 
+/* Explicit new-cluster layout. The live TTSlot alias remains V1 until the
+ * complete V2 producer/recovery batch switches all readers together. */
+typedef struct TTSlotV2 {
+	TransactionId xid;
+	uint16 wrap;
+	uint8 status;
+	uint8 flags;
+	SCN commit_scn;
+	UBA first_undo_block;
+	uint64 original_full_xid;
+} TTSlotV2;
+
+StaticAssertDecl(sizeof(TTSlotV2) == 40, "TT V2 slot must be exactly 40 bytes");
+StaticAssertDecl(offsetof(TTSlotV2, xid) == 0, "TT V2 xid offset must remain fixed");
+StaticAssertDecl(offsetof(TTSlotV2, wrap) == 4, "TT V2 wrap offset must remain fixed");
+StaticAssertDecl(offsetof(TTSlotV2, status) == 6, "TT V2 status offset must remain fixed");
+StaticAssertDecl(offsetof(TTSlotV2, flags) == 7, "TT V2 flags offset must remain fixed");
+StaticAssertDecl(offsetof(TTSlotV2, commit_scn) == 8, "TT V2 SCN offset must remain fixed");
+StaticAssertDecl(offsetof(TTSlotV2, first_undo_block) == 16, "TT V2 UBA offset must remain fixed");
+StaticAssertDecl(offsetof(TTSlotV2, original_full_xid) == 32,
+				 "TT V2 original FullXid must be at byte 32");
+StaticAssertDecl(sizeof(((TTSlotV2 *)0)->original_full_xid) == 8
+				 && offsetof(TTSlotV2, original_full_xid) % 8 == 0 && sizeof(TTSlotV2) % 8 == 0,
+				 "TT V2 original FullXid must occupy an aligned eight bytes");
+
 
 /*
  * Sentinel constants.  Stage 2+ extensions MUST NOT reassign value 0
@@ -164,6 +189,15 @@ static inline bool
 TTSlot_is_committed(const TTSlot *slot)
 {
 	return slot->status == TT_SLOT_COMMITTED && SCN_VALID(slot->commit_scn);
+}
+
+/* An UNUSED V2 slot has no residual transaction, SCN, flags or undo head. */
+static inline bool
+TTSlotV2_is_zero(const TTSlotV2 *slot)
+{
+	static const TTSlotV2 zero = { 0 };
+
+	return memcmp(slot, &zero, sizeof(*slot)) == 0;
 }
 
 
@@ -270,7 +304,7 @@ typedef enum ClusterTTSlotAllocStatus {
 	CTS_FREE = 0,	   /* available for allocation */
 	CTS_ACTIVE = 1,	   /* owned by an in-flight xact */
 	CTS_COMMITTED = 2, /* committed; recyclable once commit_scn is older than horizon */
-	CTS_ABORTED = 3	   /* aborted; C7 local reuse or peer canonical retention */
+	CTS_ABORTED = 3	   /* aborted; local C7 or shared/peer canonical retention */
 } ClusterTTSlotAllocStatus;
 
 /* Stack-only read snapshot of one exact owner in the allocator's current
@@ -336,9 +370,10 @@ cluster_tt_slot_id_to_offset(uint32 tt_slot_id)
  *	    1) reuse a slot already owned by `top_xid` (idempotent)
  *	    2) take any FREE slot
  *	    3) recycle a COMMITTED / ABORTED slot, wrap++
- *	  In peer mode, direct Pass-2 reuse is limited to ABORTED.  COMMITTED
- *	  evidence is first recycled to FREE by the epoch-fenced cluster-horizon
- *	  cleaner, then consumed through Pass 1.
+ *	  Shared storage, including a deployment without peers, and peer mode
+ *	  never reuse terminal entries directly in Pass 2. The original cleaner
+ *	  must sample exact canonical release and retire them to FREE under its
+ *	  horizon/epoch/binding checks; Pass 1 then consumes that proven capacity.
  *	  Returns offset in [0, TT_SLOTS_PER_SEGMENT) on success, or
  *	  INVALID_TT_SLOT_OFFSET when all slots are ACTIVE.  Caller MUST be
  *	  outside critical section (function takes LWLock).
@@ -384,8 +419,9 @@ extern uint16 cluster_tt_slot_get_wrap(uint32 segment_id, uint16 slot_offset);
  *	  the spec-3.4b commit-time cluster_tt_slot_free().
  *
  *	cluster_tt_slot_mark_aborted:
- *	  ACTIVE -> ABORTED; commit_scn is cleared.  Single-node C7 permits immediate
- *	  reuse, while peer mode retains the canonical slot until exact release.
+ *	  ACTIVE -> ABORTED; commit_scn is cleared. Nonshared local C7 permits
+ *	  immediate reuse; shared/peer storage retains the slot until exact
+ *	  canonical release, independent of peer count or the horizon GUC.
  *
  *	Both are idempotent / defensive: only an ACTIVE slot with the caller's
  *	bound xid and valid expected_wrap may transition. Callers must not refresh

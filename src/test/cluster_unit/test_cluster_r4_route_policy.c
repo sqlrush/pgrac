@@ -30,6 +30,8 @@
 #include "cluster/cluster_lms_shard.h"
 #include "cluster/cluster_membership.h"
 #include "cluster/cluster_multixact_current_wire.h"
+#include "cluster/cluster_multixact_operation_wire.h"
+#include "cluster/cluster_multixact_range.h"
 #include "cluster/cluster_inject.h"
 #include "cluster/cluster_gcs.h"
 #include "cluster/cluster_ic_rdma.h"
@@ -63,6 +65,10 @@
 #undef printf
 
 #include "unit_test.h"
+#include "test_cluster_owner_full_fixture.h"
+#include "test_cluster_mx_history_origin_fixture.h"
+extern bool cluster_gcs_block_test_copy_r4_projection(char[BLCKSZ], ClusterR4ProjectionScratch *);
+extern bool cluster_gcs_block_test_bind_r4_projection_request(const BufferTag *, SCN, uint64);
 
 UT_DEFINE_GLOBALS();
 
@@ -401,6 +407,15 @@ cluster_multixact_current_member_proof_bind_ctrc(ClusterCurrentMemberProof *proo
 }
 
 static bool mx_origin_sample_enabled;
+static int mx_v6_origin_override = -1;
+static bool mx_exact_enabled;
+static int mx_exact_fault, mx_exact_stage, mx_exact_b_freezes;
+static unsigned mx_cold_mask, mx_cold_reads, mx_cold_fault_at, mx_cold_fault;
+static bool mx_exact_initial_live = true;
+static uint8 mx_exact_final_effect = CLUSTER_SAVEPOINT_EFFECT_LIVE;
+static ClusterSavepointOperationKey mx_exact_key;
+static int mx_v6_samples;
+static bool mx_v6_enqueue_reply(const void *, uint16, uint32);
 static ClusterTTStatus mx_origin_sample_status;
 static bool mx_origin_physical_active;
 static bool mx_origin_precommit_sample;
@@ -413,8 +428,10 @@ static bool mx_origin_release_failed;
 static int mx_origin_release_poll_calls;
 
 #define cluster_cr_server_current_mx_build_proof_page test_actual_current_mx_build_proof_page
+#define cluster_cr_server_current_mx_build_operation_proof_page test_actual_current_mx_build_operation_proof_page
 #include "test_cluster_current_mx_reply_builder.inc"
 #undef cluster_cr_server_current_mx_build_proof_page
+#undef cluster_cr_server_current_mx_build_operation_proof_page
 
 ClusterMxResolveResult
 cluster_cr_server_current_mx_build_proof_page(
@@ -445,6 +462,54 @@ cluster_cr_server_current_mx_build_proof_page(
 	return built;
 }
 
+/* Shared ingress fixture leaves: first-fill allocation and foreign range
+ * execution are outside this target and must not fabricate successful output. */
+MemoryContext TopMemoryContext;
+void *
+MemoryContextAllocZero(MemoryContext context pg_attribute_unused(),
+					   Size size pg_attribute_unused())
+{
+	abort();
+}
+void
+cluster_gcs_current_mx_range_serve_inline(const ClusterICEnvelope *env pg_attribute_unused(),
+										 const void *payload pg_attribute_unused())
+{
+	abort();
+}
+
+#include "test_cluster_mx_origin_codec.inc"
+
+#ifndef MX_ORIGIN_ENVELOPE_EXTERNAL_BINDER
+/* The route suite controls retained storage along with TT/current leaves.
+ * The envelope target replaces this leaf with the original product binders. */
+bool
+cluster_multixact_current_member_proof_bind_origin_v2(ClusterCurrentMemberProof *proof,
+	const ClusterCtrcTxnKeyV1 *key, const ClusterCtrcParticipantIdentity *receiver)
+{
+	uint8 *bytes;
+	uint32 grant = ClusterCurrentMemberProofGetCtrcGrant(proof);
+	if (!mx_exact_enabled || grant != 71 || receiver == NULL
+		|| !FullTransactionIdIsNormal(mx_exact_key.top_fxid)
+		|| !cluster_multixact_current_member_proof_bind_ctrc(proof, key))
+		return false;
+	bytes = proof->origin_fullxid_v2;
+	memset(bytes, 0, sizeof(proof->origin_fullxid_v2));
+	ctrc_put_u16_le(bytes, CLUSTER_CTRC_ORIGIN_FULLXID_V2_VERSION);
+	ctrc_put_u16_le(bytes + 2, sizeof(proof->origin_fullxid_v2));
+	ctrc_put_u32_le(bytes + 4, grant);
+	ctrc_put_u64_le(bytes + 8, U64FromFullTransactionId(mx_exact_key.top_fxid));
+	if (!ctrc_txn_key_encode(key, bytes + 16))
+		return false;
+	ctrc_put_u16_le(bytes + 112, receiver->node_id);
+	ctrc_put_u32_le(bytes + 116, receiver->capability_record_generation);
+	ctrc_put_u64_le(bytes + 120, receiver->boot_incarnation);
+	ctrc_put_u64_le(bytes + 128, receiver->formation_epoch);
+	ctrc_put_u64_le(bytes + 136, receiver->admission_record_generation);
+	return true;
+}
+#endif
+
 bool
 cluster_ctrc_origin_ack_land_shared(uint64 request_id pg_attribute_unused(),
 									const ClusterCtrcLocalReleaseAckV1 *ack pg_attribute_unused())
@@ -458,7 +523,7 @@ cluster_ctrc_origin_grant_publishable(const ClusterCtrcTxnKeyV1 *key pg_attribut
 										  pg_attribute_unused(),
 									  uint32 grant_generation pg_attribute_unused())
 {
-	return false;
+	return mx_exact_enabled && mx_exact_fault != 8 && grant_generation == 71;
 }
 
 bool
@@ -496,6 +561,10 @@ cluster_ctrc_origin_touch_exact(const ClusterCtrcTxnKeyV1 *key pg_attribute_unus
 								ClusterCtrcProofClass proof_class pg_attribute_unused(),
 								uint32 *grant_out pg_attribute_unused())
 {
+	if (mx_exact_enabled && mx_exact_fault != 9) {
+		*grant_out = 71;
+		return CLUSTER_CTRC_TOUCH_RECORDED;
+	}
 	return CLUSTER_CTRC_TOUCH_REFUSED;
 }
 
@@ -543,6 +612,18 @@ cluster_membership_is_member(int32 node_id pg_attribute_unused())
 	return true;
 }
 
+ClusterMxResolveResult
+cluster_cr_server_current_mx_build_operation_proof_page(
+	uint16 source, const ClusterCurrentMxOperationForwardV6 *request,
+	ClusterMxResolveResult result, uint32 capability,
+	const ClusterCurrentMemberOperationProof *proofs, uint16 count,
+	const ClusterCurrentUpdaterProof *updater, ClusterCurrentMxOperationReplyPageV6 *page)
+{
+	UT_ASSERT_EQ(mx_origin_guard_held, 0);
+	return test_actual_current_mx_build_operation_proof_page(source, request, result,
+		capability, proofs, count, updater, page);
+}
+
 bool
 cluster_multixact_current_resolve_origin_member_proof(
 	TransactionId member_xid pg_attribute_unused(), uint8 member_status pg_attribute_unused(),
@@ -558,6 +639,10 @@ cluster_multixact_current_resolve_origin_member_proof(
 		|| initial_result->status == CLUSTER_TT_STATUS_UNKNOWN)
 		return false;
 	memset(proof, 0, sizeof(*proof));
+	proof->member_xid = member_xid;
+	proof->member_status = member_status;
+	proof->member_ordinal = member_ordinal;
+	proof->commit_scn = initial_result->commit_scn;
 	proof->state = initial_result->status == CLUSTER_TT_STATUS_IN_PROGRESS ? CCM_ACTIVE
 				   : initial_result->status == CLUSTER_TT_STATUS_COMMITTED ? CCM_COMMITTED
 																		   : CCM_ABORTED;
@@ -623,11 +708,12 @@ cluster_runtime_visibility_origin_plan_canonical_physical(
 
 		memcpy(&data, plan->opaque + 8, sizeof(data));
 		memset(locator_out, 0, sizeof(*locator_out));
-		locator_out->segment_id = 5;
+		locator_out->segment_id = mx_exact_enabled
+			? cluster_node_id * CLUSTER_UNDO_SEGS_PER_INSTANCE + 2 : 5;
 		locator_out->xid = data.xid;
-		locator_out->slot_offset = 3;
-		locator_out->wrap = 7;
-		*same_segment_out = true;
+		locator_out->slot_offset = mx_exact_enabled && mx_exact_stage < 3 ? 2 : 3;
+		locator_out->wrap = mx_exact_enabled && mx_exact_stage < 3 ? 3 : 7;
+		*same_segment_out = !mx_exact_enabled;
 		return true;
 	}
 	return false;
@@ -645,6 +731,7 @@ cluster_runtime_visibility_physical_locator_sample_held(
 {
 	if (!mx_origin_sample_enabled)
 		return false;
+	mx_v6_samples++;
 	UT_ASSERT_EQ(mx_origin_guard_held, 1);
 	memset(key_out, 0, sizeof(*key_out));
 	key_out->origin_node_id = (uint16)cluster_node_id;
@@ -716,7 +803,8 @@ cluster_undo_block0_current_sample_generation(ClusterUndoBlock0CurrentGuard *gua
 		siglongjmp(*PG_exception_stack, 1);
 	}
 	if (!origin_generation_sample_enabled || guard == NULL || root == NULL
-		|| root->root_id != UINT64_C(0x8000) || observed == NULL)
+		|| (root->root_id != UINT64_C(0x8000)
+			&& !(mx_exact_enabled && root->root_id == UINT64_C(0x8001))) || observed == NULL)
 		return CLUSTER_UNDO_BLOCK0_NOT_FOUND;
 	observed->known = origin_generation_sample_known;
 	observed->value = origin_generation_sample_value;
@@ -734,7 +822,7 @@ cluster_undo_block0_root_matches(const ClusterUndoBlock0ResolvedRoot *observed,
 int
 cluster_xid_origin_slot(TransactionId xid pg_attribute_unused())
 {
-	return cluster_node_id;
+	return mx_v6_origin_override >= 0 ? mx_v6_origin_override : cluster_node_id;
 }
 
 static int reply_lock_acquire_calls;
@@ -905,6 +993,8 @@ typedef struct RouteSeamCapture {
 	bool current_mx_reply_enabled;
 	ClusterMxDescribeResult current_mx_validate_result;
 	bool current_mx_proof_reply_enabled;
+	bool mx_v6_reply_enabled;
+	int mx_v6_reply_fault;
 	ClusterMxResolveResult current_mx_proof_validate_result;
 	GcsBlockR4RouteArmResult arm_result;
 	bool enqueue_ok;
@@ -1011,7 +1101,7 @@ typedef struct RouteSeamCapture {
 	uint16 enqueue_payload_len;
 	uint32 enqueue_required_capability;
 	uint32 enqueue_connection_generation;
-	uint8 enqueue_payload[128];
+	uint8 enqueue_payload[sizeof(ClusterCurrentMxOperationForwardV6)];
 
 	int refusal_enqueue_worker;
 	uint32 refusal_enqueue_dest;
@@ -1021,7 +1111,7 @@ typedef struct RouteSeamCapture {
 	ClusterICEnvelope local_dispatch_envelope;
 	int32 local_dispatch_peer;
 	uint32 local_dispatch_payload_len;
-	uint8 local_dispatch_payload[128];
+	uint8 local_dispatch_payload[sizeof(ClusterR4CrForwardPayload)];
 	ClusterICEnvelope foreign_undo_env;
 	GcsBlockReplyHeader foreign_undo_header;
 	char foreign_undo_page[BLCKSZ];
@@ -1044,6 +1134,13 @@ typedef struct RouteSeamCapture {
 } RouteSeamCapture;
 
 static RouteSeamCapture route_seam;
+static bool peer_origin_enabled, peer_origin_missing_full;
+static int peer_discover_calls, peer_copy_calls;
+static int peer_release_fail_at;
+static ClusterR4OperationRequest peer_origin_request;
+static ClusterR4PeerOperationWire peer_sent_proof;
+static ClusterGcsUndoAuthTrailer peer_sent_auth;
+
 static bool stop_new_read_allowed = true;
 static int stop_new_read_calls;
 
@@ -1069,6 +1166,18 @@ cluster_cr_server_r4_land_foreign_undo(const ClusterICEnvelope *env,
 	memcpy(route_seam.foreign_undo_page, undo_page, sizeof(route_seam.foreign_undo_page));
 	route_seam.foreign_undo_auth = *undo_auth;
 	return true;
+}
+
+bool
+cluster_cr_server_r4_land_peer_operation(const ClusterICEnvelope *env,
+										 const GcsBlockReplyHeader *header, const char page[BLCKSZ],
+										 const ClusterGcsUndoAuthTrailer *auth,
+										 const ClusterR4PeerOperationWire *proof)
+{
+	ClusterR4PeerOperationProof decoded;
+	if (!ClusterR4PeerOperationDecode(proof, &decoded))
+		return false;
+	return cluster_cr_server_r4_land_foreign_undo(env, header, page, auth);
 }
 
 void
@@ -1111,7 +1220,7 @@ typedef struct RequesterSendCapture {
 	uint32 dest_node;
 	uint16 payload_len;
 	ClusterR4CrRequestPayload request;
-	ClusterR4CrForwardPayload tx_forward;
+	ClusterR4InternalForwardPayload tx_forward;
 	bool tx_kind2;
 	bool tx_denied_reply;
 	bool tx_bad_verdict;
@@ -1142,6 +1251,29 @@ typedef struct RequesterSendCapture {
 	bool slot_armed_by_call[REQUESTER_REPLY_SCRIPT_CAPACITY];
 	uint8 slot_domain_by_call[REQUESTER_REPLY_SCRIPT_CAPACITY];
 } RequesterSendCapture;
+
+
+static FullTransactionId requester_top_fxid;
+static ClusterCanonicalTxnPublishState requester_publish_state = CLUSTER_CANONICAL_TXN_NONE;
+static ClusterCanonicalTxnBinding requester_binding;
+static int requester_owner_drift;
+
+FullTransactionId
+GetTopFullTransactionIdIfAny(void)
+{
+	return requester_top_fxid;
+}
+
+ClusterCanonicalTxnPublishState
+cluster_tt_local_capture_canonical_binding(TransactionId xid, ClusterCanonicalTxnBinding *out)
+{
+	UT_ASSERT_EQ(xid, XidFromFullTransactionId(requester_top_fxid));
+	memset(out, 0, sizeof(*out));
+	if (requester_publish_state == CLUSTER_CANONICAL_TXN_PUBLISHED)
+		*out = requester_binding;
+	return requester_publish_state;
+}
+
 
 static RequesterSendCapture requester_send;
 static bool capacity_acquire_success;
@@ -1291,9 +1423,19 @@ route_test_capability_generation(int32 peer_id)
 	return 0;
 }
 
+static uint64 route_history_stream_generation = 101;
+
+uint64
+cluster_ic_tier1_resource_x_stream_generation(int32 peer pg_attribute_unused(),
+											  int channel pg_attribute_unused())
+{
+	return route_history_stream_generation;
+}
+
 static void
 route_seam_reset(void)
 {
+	route_history_stream_generation = 101;
 	stop_new_read_allowed = true;
 	stop_new_read_calls = 0;
 	mx_origin_sample_enabled = false;
@@ -1378,6 +1520,41 @@ route_test_envelope(uint8 msg_type, uint32 source, uint32 dest, uint32 payload_l
 	return env;
 }
 
+/* Existing route controls double the holder boundary. The independent
+ * pipeline below supplies actual nonempty holder projection receipts. */
+static void
+route_seal_full(void *payload, const BufferTag *tag, SCN read_scn)
+{
+	GcsBlockReplyHeader *header = payload;
+	char *page = (char *)payload + sizeof(*header);
+	ClusterR4ProjectionWire *wire
+		= (ClusterR4ProjectionWire *)((char *)payload + CLUSTER_R4_CR_REPLY_PAYLOAD_SIZE);
+	ClusterR4ProjectionBinding binding = { 0 };
+	if (header->status != GCS_BLOCK_REPLY_R4_CR_FULL)
+		return;
+	binding.tag = tag != NULL ? *tag : route_test_tag();
+	binding.read_scn = read_scn;
+	binding.request_id = header->request_id;
+	binding.formation_epoch = header->epoch;
+	binding.activation_generation = route_seam.activation_generation != 0
+										? route_seam.activation_generation
+										: UT_ACTIVATION_GENERATION;
+	binding.admission_generation = binding.activation_generation;
+	binding.master_generation = (header->epoch << 32) | 4;
+	binding.master_transition = 7;
+	binding.expected_page_scn = 70;
+	binding.master = GcsBlockReplyHeaderGetForwardingMasterNode(header);
+	binding.holder = header->sender_node;
+	binding.requester = cluster_node_id;
+	binding.backend = header->requester_backend_id;
+	binding.slot_generation = 1000;
+	binding.builder_incarnation = 9000;
+	binding.capability_generation = 42;
+	binding.page_lsn = header->page_lsn;
+	memcpy(binding.owner, page + BLCKSZ, 40);
+	UT_ASSERT(ClusterR4ProjectionSeal(wire, 0, &binding, header, page));
+}
+
 bool
 cluster_ic_envelope_build(ClusterICEnvelope *out_env, uint8 msg_type, uint32 source_node_id,
 						  uint32 dest_node_id, const void *payload, uint32 payload_length)
@@ -1396,6 +1573,8 @@ cluster_ic_dispatch_envelope(const ClusterICEnvelope *env, const void *payload, 
 	typedef struct TestR4Reply8240 {
 		GcsBlockReplyHeader header;
 		char block_data[GCS_BLOCK_DATA_SIZE];
+		ClusterR4CrOwnerWire requester_owner;
+		ClusterR4ProjectionWire projection;
 	} TestR4Reply8240;
 	const ClusterR4CrRequestPayload *request;
 	TestR4Reply8240 reply;
@@ -1444,8 +1623,11 @@ cluster_ic_dispatch_envelope(const ClusterICEnvelope *env, const void *payload, 
 		reply.header.transition_id = request->base.transition_id;
 		reply.header.status = GCS_BLOCK_REPLY_R4_CR_FULL;
 		GcsBlockReplyHeaderSetForwardingMasterNode(&reply.header, (int32)env->dest_node_id);
+		reply.requester_owner = request->requester_owner;
 		memset(reply.block_data, 0x6d, sizeof(reply.block_data));
 		reply.header.checksum = cluster_gcs_block_compute_checksum(reply.block_data);
+		route_seal_full(&reply, &request->base.tag,
+						ClusterR4OperationRead(request->extension.read_scn_le, 8));
 		reply_env = route_test_envelope(PGRAC_IC_MSG_GCS_BLOCK_REPLY, UT_HOLDER_NODE,
 										(uint32)cluster_node_id, sizeof(reply));
 		cluster_gcs_handle_block_reply_envelope(&reply_env, &reply);
@@ -1463,11 +1645,18 @@ cluster_ic_send_envelope(uint8 msg_type, int32 dest_node_id, const void *payload
 	route_seam.raw_send_payload_len = payload_len;
 	if (payload != NULL
 		&& (payload_len == GCS_BLOCK_REPLY_PAYLOAD_TOTAL_SIZE
-			|| payload_len
-				   == GCS_BLOCK_REPLY_PAYLOAD_TOTAL_SIZE + sizeof(ClusterGcsUndoAuthTrailer))) {
+			|| payload_len == GCS_BLOCK_REPLY_PAYLOAD_TOTAL_SIZE + sizeof(ClusterGcsUndoAuthTrailer)
+			|| payload_len == CLUSTER_R4_OPERATION_REPLY_SIZE)) {
 		memcpy(&route_seam.raw_send_header, payload, sizeof(route_seam.raw_send_header));
 		memcpy(route_seam.raw_send_page, ((const char *)payload) + sizeof(GcsBlockReplyHeader),
 			   sizeof(route_seam.raw_send_page));
+		if (payload_len == CLUSTER_R4_OPERATION_REPLY_SIZE) {
+			memcpy(&peer_sent_auth, (const char *)payload + GCS_BLOCK_REPLY_PAYLOAD_TOTAL_SIZE,
+				   sizeof(peer_sent_auth));
+			memcpy(&peer_sent_proof,
+				   (const char *)payload + GCS_BLOCK_REPLY_PAYLOAD_TOTAL_SIZE + 16,
+				   sizeof(peer_sent_proof));
+		}
 	}
 	return route_seam.raw_send_result;
 }
@@ -1503,6 +1692,8 @@ cluster_grd_outbound_enqueue_backend_msg(uint8 msg_type, uint32 dest_node_id, co
 	typedef struct TestR4Reply8240 {
 		GcsBlockReplyHeader header;
 		char block_data[GCS_BLOCK_DATA_SIZE];
+		ClusterR4CrOwnerWire requester_owner;
+		ClusterR4ProjectionWire projection;
 	} TestR4Reply8240;
 	TestR4Reply8240 reply;
 	ClusterICEnvelope env;
@@ -1680,7 +1871,7 @@ cluster_grd_outbound_enqueue_backend_msg(uint8 msg_type, uint32 dest_node_id, co
 		}
 		reply.header.checksum = cluster_gcs_block_compute_checksum(reply.block_data);
 		env = route_test_envelope(PGRAC_IC_MSG_GCS_BLOCK_REPLY, dest_node_id,
-								  (uint32)cluster_node_id, sizeof(reply));
+								  (uint32)cluster_node_id, GCS_BLOCK_REPLY_PAYLOAD_TOTAL_SIZE);
 		cluster_gcs_handle_block_reply_envelope(&env, &reply);
 		if (requester_send.tx_epoch_drift)
 			route_test_epoch++;
@@ -1724,16 +1915,29 @@ cluster_grd_outbound_enqueue_backend_msg(uint8 msg_type, uint32 dest_node_id, co
 	reply.header.transition_id = requester_send.request.base.transition_id;
 	reply.header.status = (uint8)reply_step.status;
 	GcsBlockReplyHeaderSetForwardingMasterNode(&reply.header, reply_step.forwarding_master_node);
+	reply.requester_owner = requester_send.request.requester_owner;
 	memset(reply.block_data, reply_step.block_fill, sizeof(reply.block_data));
 	memcpy(requester_send.reply_page, reply.block_data, sizeof(reply.block_data));
 	reply.header.checksum = cluster_gcs_block_compute_checksum(reply.block_data);
+	route_seal_full(&reply, &requester_send.request.base.tag,
+					ClusterR4OperationRead(requester_send.request.extension.read_scn_le, 8));
 	if (requester_send.corrupt_reply_checksum)
 		reply.header.checksum ^= UINT32_C(1);
 	if (requester_send.corrupt_reply_identity)
 		reply.header.request_id++;
-	env = route_test_envelope(PGRAC_IC_MSG_GCS_BLOCK_REPLY, reply_step.envelope_source_node,
-							  (uint32)cluster_node_id, sizeof(reply));
+	env = route_test_envelope(
+		PGRAC_IC_MSG_GCS_BLOCK_REPLY, reply_step.envelope_source_node, (uint32)cluster_node_id,
+		requester_send.legacy_read ? GCS_BLOCK_REPLY_PAYLOAD_TOTAL_SIZE
+								   : (reply.header.status == GCS_BLOCK_REPLY_R4_CR_FULL
+										  ? sizeof(reply)
+										  : CLUSTER_R4_CR_REPLY_PAYLOAD_SIZE));
 	cluster_gcs_handle_block_reply_envelope(&env, &reply);
+	if (requester_owner_drift == 1)
+		requester_top_fxid = FullTransactionIdFromEpochAndXid(10, requester_binding.xid);
+	if (requester_owner_drift == 2)
+		requester_binding.segment_generation++;
+	if (requester_owner_drift == 3)
+		requester_publish_state = CLUSTER_CANONICAL_TXN_RESERVED;
 	return true;
 }
 
@@ -1756,10 +1960,11 @@ route_test_request80(void)
 	request.base.reserved_0[2] = 0xe8;
 	request.base.reserved_0[3] = 0x03;
 	extension = (uint8 *)&request.extension;
-	extension[0] = 1;
+	extension[0] = 4;
 	extension[1] = 1;
 	extension[4] = 0x34;
 	extension[5] = 0x12;
+	request.requester_owner.bytes[36] = 1;
 	return request;
 }
 
@@ -1767,7 +1972,7 @@ static ClusterR4CrForwardPayload
 route_test_forward96(void)
 {
 	static const uint8 extension_bytes[32]
-		= { 0x01, 0x01, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00,
+		= { 0x04, 0x01, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00,
 			0x00, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x22, 0x22,
 			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
 	ClusterR4CrForwardPayload forward;
@@ -1784,6 +1989,7 @@ route_test_forward96(void)
 	forward.base.expected_pi_watermark_scn_bytes[1] = 0x12;
 	forward.base.reserved_0[4] = 1;
 	memcpy(&forward.extension, extension_bytes, sizeof(extension_bytes));
+	forward.requester_owner.bytes[36] = 1;
 	return forward;
 }
 
@@ -2142,11 +2348,14 @@ cluster_semantic_activation_resolve_shared_undo_root(const ClusterSemanticAdmiss
 {
 	if (token == NULL || !token->entered || out == NULL
 		|| intent != CLUSTER_UNDO_PATH_RUNTIME_SHARED
-		|| owner_instance != (uint32)UT_MASTER_NODE + 1 || (segment_id != 5 && segment_id != 6))
+		|| owner_instance != (uint32)UT_MASTER_NODE + 1 || (segment_id != 5 && segment_id != 6
+			&& !(mx_exact_enabled && (segment_id == UT_MASTER_NODE * CLUSTER_UNDO_SEGS_PER_INSTANCE + 1
+				|| segment_id == UT_MASTER_NODE * CLUSTER_UNDO_SEGS_PER_INSTANCE + 2))))
 		return false;
 	memset(out, 0, sizeof(*out));
 	out->intent = intent;
-	out->root_id = UINT64_C(0x8000) + segment_id - 5;
+	out->root_id = UINT64_C(0x8000) + segment_id
+		- (segment_id > 256 ? UT_MASTER_NODE * CLUSTER_UNDO_SEGS_PER_INSTANCE + 1 : 5);
 	out->root_generation = UINT64_C(3);
 	return true;
 }
@@ -2159,11 +2368,14 @@ cluster_semantic_activation_resolve_shared_undo_root_r4_terminal_census(
 	route_seam.terminal_census_root_calls++;
 	if (token == NULL || !token->entered || out == NULL
 		|| intent != CLUSTER_UNDO_PATH_RUNTIME_SHARED
-		|| owner_instance != (uint32)UT_MASTER_NODE + 1 || (segment_id != 5 && segment_id != 6))
+		|| owner_instance != (uint32)UT_MASTER_NODE + 1 || (segment_id != 5 && segment_id != 6
+			&& !(mx_exact_enabled && (segment_id == UT_MASTER_NODE * CLUSTER_UNDO_SEGS_PER_INSTANCE + 1
+				|| segment_id == UT_MASTER_NODE * CLUSTER_UNDO_SEGS_PER_INSTANCE + 2))))
 		return false;
 	memset(out, 0, sizeof(*out));
 	out->intent = intent;
-	out->root_id = UINT64_C(0x8000) + segment_id - 5;
+	out->root_id = UINT64_C(0x8000) + segment_id
+		- (segment_id > 256 ? UT_MASTER_NODE * CLUSTER_UNDO_SEGS_PER_INSTANCE + 1 : 5);
 	out->root_generation = UINT64_C(3);
 	return true;
 }
@@ -2186,7 +2398,9 @@ cluster_undo_block0_current_acquire_begin_admitted(const ClusterUndoBlock0Logica
 	if (failure != NULL)
 		*failure = CLUSTER_UNDO_BLOCK0_OK;
 	if (key == NULL || key->owner_instance != (uint8)(UT_MASTER_NODE + 1)
-		|| (key->segment_id != 5 && key->segment_id != 6) || mode != CLUSTER_UNDO_BLOCK0_SCUR
+		|| (key->segment_id != 5 && key->segment_id != 6
+			&& !(mx_exact_enabled && (key->segment_id == UT_MASTER_NODE * CLUSTER_UNDO_SEGS_PER_INSTANCE + 1
+				|| key->segment_id == UT_MASTER_NODE * CLUSTER_UNDO_SEGS_PER_INSTANCE + 2))) || mode != CLUSTER_UNDO_BLOCK0_SCUR
 		|| admission == NULL || !admission->entered || guard == NULL)
 		return CLUSTER_UNDO_BLOCK0_CURRENT_FAILED;
 	if (mx_origin_sample_enabled)
@@ -2214,6 +2428,10 @@ cluster_undo_block0_current_release_begin(ClusterUndoBlock0CurrentGuard *guard,
 										  ClusterUndoBlock0Result *failure)
 {
 	route_seam.candidate_release_begin_calls++;
+	if (peer_origin_enabled && peer_release_fail_at == route_seam.candidate_release_begin_calls) {
+		*failure = CLUSTER_UNDO_BLOCK0_AUTHORITY_DENIED;
+		return CLUSTER_UNDO_BLOCK0_CURRENT_FAILED;
+	}
 	if (failure != NULL)
 		*failure = CLUSTER_UNDO_BLOCK0_OK;
 	if (mx_origin_sample_enabled) {
@@ -2269,6 +2487,114 @@ route_test_fill_origin_resolution(const ClusterTxLocator *locator,
 	return route_seam.candidate_outcome;
 }
 
+/* Controlled cold-pool boundary; real held qualification is tested by the
+ * runtime fixture. Missing bytes also make the old resident reader fail. */
+static unsigned
+mx_exact_cold_bit(void)
+{
+	switch (route_seam.candidate_acquire_begin_calls) {
+	case 1: return 1;
+	case 3: return 2;
+	case 4: return 4;
+	case 6: return 8;
+	default: return 0;
+	}
+}
+ClusterHistoryDataStep cluster_runtime_visibility_mx_history_prepare_data_held(
+	const ClusterTxLocator *, ClusterTxResolveMode, const ClusterSemanticAdmissionToken *,
+	ClusterUndoBlock0CurrentGuard *, const ClusterUndoBlock0ResolvedRoot *, volatile bool *);
+ClusterHistoryDataStep
+cluster_runtime_visibility_mx_history_prepare_data_held(const ClusterTxLocator *locator,
+	ClusterTxResolveMode mode, const ClusterSemanticAdmissionToken *admission,
+	ClusterUndoBlock0CurrentGuard *guard, const ClusterUndoBlock0ResolvedRoot *root,
+	volatile bool *available)
+{
+	unsigned bit = mx_exact_cold_bit();
+	UT_ASSERT(mx_exact_enabled);
+	UT_ASSERT(locator && guard && root && admission && admission->entered && available);
+	UT_ASSERT(mode == CLUSTER_TX_RESOLVE_TERMINAL_CENSUS || mode == CLUSTER_TX_RESOLVE_VISIBILITY);
+	UT_ASSERT_EQ(mx_origin_guard_held, 1);
+	if (mx_cold_mask == 0) return CLUSTER_HISTORY_DATA_READY;
+	UT_ASSERT(bit != 0);
+	if (!(mx_cold_mask & bit)) return CLUSTER_HISTORY_DATA_READY;
+	if (!*available) return CLUSTER_HISTORY_DATA_DEFERRED;
+	*available = false; mx_cold_reads++;
+	if (mx_cold_reads == mx_cold_fault_at) {
+		if (mx_cold_fault == 1) return CLUSTER_HISTORY_DATA_FAILED;
+		if (mx_cold_fault == 2) pg_re_throw();
+		if (mx_cold_fault == 3) route_seam.recheck_ok = false;
+	}
+	mx_cold_mask &= ~bit;
+	return CLUSTER_HISTORY_DATA_READY;
+}
+
+/* This route fixture supplies no history DATA/FullXid authority. The real
+ * held history provider has its own original-current integration tests. */
+ClusterHistoryDataStep
+cluster_runtime_visibility_history_prepare_data_held(
+	const ClusterMxHistoryRequest *request pg_attribute_unused(),
+	ClusterTxResolveMode mode pg_attribute_unused(),
+	const ClusterSemanticAdmissionToken *admission pg_attribute_unused(),
+	ClusterUndoBlock0CurrentGuard *guard pg_attribute_unused(),
+	const ClusterUndoBlock0ResolvedRoot *root pg_attribute_unused(),
+	volatile bool *available pg_attribute_unused())
+{
+	return CLUSTER_HISTORY_DATA_FAILED;
+}
+void
+cluster_runtime_visibility_history_cold_snapshot(ClusterHistoryColdStats *out)
+{
+	memset(out, 0, sizeof(*out));
+}
+void
+cluster_runtime_visibility_history_cold_dump(char *out, Size capacity)
+{
+	if (capacity > 0)
+		out[0] = '\0';
+}
+
+ClusterRuntimeVisibilityOriginStep
+cluster_runtime_visibility_origin_plan_freeze_history_held(
+	const ClusterMxHistoryRequest *request pg_attribute_unused(),
+	ClusterTxResolveMode mode pg_attribute_unused(),
+	const ClusterSemanticAdmissionToken *admission pg_attribute_unused(),
+	ClusterUndoBlock0CurrentGuard *guard pg_attribute_unused(),
+	const ClusterUndoBlock0ResolvedRoot *root pg_attribute_unused(),
+	ClusterRuntimeVisibilityOriginPlan *plan pg_attribute_unused(),
+	ClusterMxHistoryRecord *record pg_attribute_unused(), ClusterTxResolveReason *reason)
+{
+	*reason = CLUSTER_TX_RESOLVE_AUTHORITY_UNAVAILABLE;
+	return CLUSTER_RUNTIME_VISIBILITY_ORIGIN_FAILED;
+}
+bool
+cluster_runtime_visibility_origin_plan_sample_history_held(
+	ClusterRuntimeVisibilityOriginPlan *plan pg_attribute_unused(),
+	const ClusterMxHistoryRequest *request pg_attribute_unused(),
+	ClusterTxResolveMode mode pg_attribute_unused(),
+	const ClusterSemanticAdmissionToken *admission pg_attribute_unused(),
+	ClusterUndoBlock0CurrentGuard *guard pg_attribute_unused(),
+	const ClusterUndoBlock0ResolvedRoot *root pg_attribute_unused(),
+	ClusterTxResolution *top pg_attribute_unused(), ClusterTxResolveReason *reason)
+{
+	*reason = CLUSTER_TX_RESOLVE_AUTHORITY_UNAVAILABLE;
+	return false;
+}
+ClusterTxOutcome
+cluster_runtime_visibility_origin_plan_copy_history_held(
+	ClusterRuntimeVisibilityOriginPlan *plan pg_attribute_unused(),
+	const ClusterMxHistoryRequest *request pg_attribute_unused(),
+	ClusterTxResolveMode mode pg_attribute_unused(),
+	const ClusterSemanticAdmissionToken *admission pg_attribute_unused(),
+	ClusterUndoBlock0CurrentGuard *guard pg_attribute_unused(),
+	const ClusterUndoBlock0ResolvedRoot *root pg_attribute_unused(),
+	ClusterTxResolution *top pg_attribute_unused(),
+	ClusterMxHistoryRecord *record pg_attribute_unused(), uint32 *generation pg_attribute_unused(),
+	char page[BLCKSZ] pg_attribute_unused(), ClusterTxResolveReason *reason)
+{
+	*reason = CLUSTER_TX_RESOLVE_AUTHORITY_UNAVAILABLE;
+	return CLUSTER_TX_UNKNOWN;
+}
+
 ClusterRuntimeVisibilityOriginStep
 cluster_runtime_visibility_origin_plan_freeze_data_held(
 	const ClusterTxLocator *locator, ClusterTxResolveMode mode,
@@ -2278,6 +2604,18 @@ cluster_runtime_visibility_origin_plan_freeze_data_held(
 	ClusterTxResolution *out, ClusterTxResolveReason *reason_out)
 {
 	route_seam.candidate_resolve_calls++;
+	if (mx_exact_enabled) {
+		UT_ASSERT_EQ(mx_exact_stage, 3);
+		UT_ASSERT_EQ(route_seam.candidate_release_begin_calls, 3);
+		mx_exact_b_freezes++;
+		if (mx_exact_fault == 7 || (mx_cold_mask & mx_exact_cold_bit()))
+			return CLUSTER_RUNTIME_VISIBILITY_ORIGIN_FAILED;
+		memset(plan, 0, sizeof(*plan));
+		plan->opaque[0] = 1;
+		memcpy(plan->opaque + 8, locator, sizeof(*locator));
+		return CLUSTER_RUNTIME_VISIBILITY_ORIGIN_NEEDS_CANONICAL;
+	}
+
 	if (mx_origin_sample_enabled && expected_generation == NULL
 		&& mode == CLUSTER_TX_RESOLVE_VISIBILITY && locator != NULL && admission != NULL
 		&& admission->entered && guard != NULL && root != NULL && root->root_id == UINT64_C(0x8000)
@@ -2327,7 +2665,8 @@ cluster_runtime_visibility_origin_plan_canonical_logical(
 	if (plan == NULL || logical_out == NULL || plan->opaque[0] != 1)
 		return false;
 	logical_out->owner_instance = (uint8)(UT_MASTER_NODE + 1);
-	logical_out->segment_id = 6;
+	logical_out->segment_id = mx_exact_enabled
+		? UT_MASTER_NODE * CLUSTER_UNDO_SEGS_PER_INSTANCE + 2 : 6;
 	return true;
 }
 
@@ -2359,8 +2698,12 @@ cluster_runtime_visibility_origin_plan_recheck_data_held(
 
 	route_seam.candidate_data_recheck_calls++;
 	if (plan == NULL || plan->opaque[0] != 1 || plan->opaque[1] != 1
-		|| mode != CLUSTER_TX_RESOLVE_TERMINAL_CENSUS || admission == NULL || !admission->entered
+		|| (mode != CLUSTER_TX_RESOLVE_TERMINAL_CENSUS
+			&& !(mx_exact_enabled && mode == CLUSTER_TX_RESOLVE_VISIBILITY))
+		|| admission == NULL || !admission->entered
 		|| guard == NULL || root == NULL || root->root_id != UINT64_C(0x8000))
+		return CLUSTER_TX_UNKNOWN;
+	if (mx_exact_enabled && (mx_exact_fault == 10 || (mx_cold_mask & mx_exact_cold_bit())))
 		return CLUSTER_TX_UNKNOWN;
 	memcpy(&locator, plan->opaque + 8, sizeof(locator));
 	return route_test_fill_origin_resolution(&locator, admission, out, reason_out);
@@ -2388,6 +2731,71 @@ cluster_runtime_visibility_origin_plan_copy_data_held(
 	memcpy(&locator, plan->opaque + 8, sizeof(locator));
 	memset(data_out, 0x5a, BLCKSZ);
 	return route_test_fill_origin_resolution(&locator, admission, out, reason_out);
+}
+
+/* Typed runtime boundary: test the actual original FSM, not TT40 provenance.
+ * The real sampler's missing-FullXid refusal is exercised in tx_outcome. */
+ClusterRuntimeVisibilityOriginStep
+cluster_runtime_visibility_origin_plan_discover_peer_held(
+	const ClusterTxLocator *locator, const ClusterR4OperationRequest *request,
+	ClusterTxResolveMode mode, const ClusterSemanticAdmissionToken *admission,
+	const ClusterUndoBlock0Generation *generation, ClusterUndoBlock0CurrentGuard *guard,
+	const ClusterUndoBlock0ResolvedRoot *root, ClusterRuntimeVisibilityOriginPlan *plan,
+	ClusterTxResolveReason *reason)
+{
+	ClusterTxResolution unused;
+	bool previous = route_seam.candidate_cross_segment;
+	ClusterRuntimeVisibilityOriginStep step;
+	if (!peer_origin_enabled)
+		return CLUSTER_RUNTIME_VISIBILITY_ORIGIN_FAILED;
+	peer_discover_calls++;
+	peer_origin_request = *request;
+	route_seam.candidate_cross_segment = true;
+	step = cluster_runtime_visibility_origin_plan_freeze_data_held(
+		locator, mode, admission, generation, guard, root, plan, &unused, reason);
+	route_seam.candidate_cross_segment = previous;
+	return step;
+}
+
+ClusterTxOutcome
+cluster_runtime_visibility_origin_plan_copy_peer_held(
+	ClusterRuntimeVisibilityOriginPlan *plan, ClusterTxResolveMode mode,
+	const ClusterSemanticAdmissionToken *admission, ClusterUndoBlock0CurrentGuard *guard,
+	const ClusterUndoBlock0ResolvedRoot *root, ClusterTxResolution *out,
+	ClusterR4PeerOperationProof *peer, char page[BLCKSZ], ClusterTxResolveReason *reason)
+{
+	ClusterTxLocator locator;
+	(void)mode;
+	(void)guard;
+	(void)root;
+	peer_copy_calls++;
+	memset(peer, 0, sizeof(*peer));
+	if (!peer_origin_enabled || plan->opaque[1] != 1 || peer_origin_missing_full) {
+		*reason = CLUSTER_TX_RESOLVE_AUTHORITY_UNAVAILABLE;
+		return CLUSTER_TX_UNKNOWN;
+	}
+	memcpy(&locator, plan->opaque + 8, sizeof(locator));
+	route_test_fill_origin_resolution(&locator, admission, out, reason);
+	peer->identity.canonical = (ClusterTTSlotPhysicalLocator){ .segment_id = 6,
+															   .xid = locator.xid,
+															   .slot_offset = 6,
+															   .wrap = 19 };
+	peer->identity.canonical_generation = 23;
+	peer->identity.top_fxid = FullTransactionIdFromEpochAndXid(9, locator.xid);
+	peer->identity.operation_fxid = FullTransactionIdFromEpochAndXid(9, locator.xid + 1);
+	peer->identity.operation_sequence = 12;
+	peer->identity.command_id = 8;
+	peer->identity.subid = 4;
+	peer->flags = CLUSTER_R4_OPERATION_CHILD;
+	peer->record_format = 2;
+	peer->effect = CLUSTER_SAVEPOINT_EFFECT_DISCARDED;
+	peer->outcome = out->outcome;
+	peer->proof_kind = out->proof_kind;
+	peer->commit_scn = out->commit_scn;
+	peer->admission_generation = admission->record_generation;
+	peer->uba = locator.uba;
+	memset(page, 0x5a, BLCKSZ);
+	return out->outcome;
 }
 
 ClusterTxOutcome
@@ -2741,6 +3149,7 @@ cluster_lms_outbound_enqueue_cap_bound(int worker_id, uint8 msg_type, uint32 des
 										(uint32)cluster_node_id, sizeof(reply));
 		cluster_gcs_handle_block_reply_envelope(&reply_env, &reply);
 	}
+	(void)mx_v6_enqueue_reply(payload, payload_len, dest_node_id);
 	return route_seam.enqueue_ok;
 }
 
@@ -2846,6 +3255,20 @@ cluster_lms_outbound_enqueue_zero_block_reply_cap_bound(int worker_id, uint32 de
 	if (header != NULL)
 		route_seam.refusal_header = *header;
 	return route_seam.refusal_enqueue_ok;
+}
+
+bool
+cluster_lms_outbound_enqueue_r4_refusal_cap_bound(int worker, uint32 node,
+												  const GcsBlockReplyHeader *header,
+												  const ClusterR4CrOwnerWire *wire,
+												  uint32 capability, uint32 generation)
+{
+	ClusterR4CrOwnerChallenge owner;
+
+	UT_ASSERT(ClusterR4CrOwnerWireGet(wire, &owner));
+	UT_ASSERT(ClusterR4CrOwnerForRequester(&owner, node));
+	return cluster_lms_outbound_enqueue_zero_block_reply_cap_bound(worker, node, header, capability,
+																   generation);
 }
 
 static void
@@ -3179,12 +3602,14 @@ UT_TEST(test_r4_refusal_decoder_requires_exact_domain_identity_and_zero_body)
 	typedef struct TestR4Reply {
 		GcsBlockReplyHeader header;
 		char block_data[GCS_BLOCK_DATA_SIZE];
+		ClusterR4CrOwnerWire requester_owner;
 	} TestR4Reply;
 	TestR4Reply reply;
 	ClusterICEnvelope env = route_test_envelope(PGRAC_IC_MSG_GCS_BLOCK_REPLY, UT_REQUESTER_NODE,
 												UT_MASTER_NODE, sizeof(reply));
 
 	memset(&reply, 0, sizeof(reply));
+	reply.requester_owner.bytes[36] = 1;
 	reply.header.request_id = UT_REQUEST_ID;
 	reply.header.epoch = UT_FORMATION_EPOCH;
 	reply.header.sender_node = UT_REQUESTER_NODE;
@@ -3235,27 +3660,33 @@ UT_TEST(test_r4_refusal_decoder_requires_exact_domain_identity_and_zero_body)
 
 /* Removing the expected R4 domain gate, accepting a status at the other
  * physical length, or treating status 24 as an ordinary backend reply makes
- * at least one row below fail.  The fixtures use literal 8240/8256 shapes and
+ * at least one row below fail.  The fixtures use literal 8280/8256 shapes and
  * call the production decoder seam, not the production encoder. */
 UT_TEST(test_r4_reply_decoder_binds_domain_status_length_and_undo_authority)
 {
 	typedef struct TestR4Reply8240 {
 		GcsBlockReplyHeader header;
 		char block_data[GCS_BLOCK_DATA_SIZE];
+		ClusterR4CrOwnerWire requester_owner;
+		ClusterR4ProjectionWire projection;
 	} TestR4Reply8240;
 	typedef struct TestR4Reply8256 {
-		TestR4Reply8240 base;
+		struct {
+			GcsBlockReplyHeader header;
+			char block_data[GCS_BLOCK_DATA_SIZE];
+		} base;
 		ClusterGcsUndoAuthTrailer auth;
 	} TestR4Reply8256;
 	TestR4Reply8240 reply8240;
 	TestR4Reply8256 reply8256;
 	ClusterICEnvelope env;
 
-	UT_ASSERT_EQ(sizeof(reply8240), 8240);
+	UT_ASSERT_EQ(sizeof(reply8240), CLUSTER_R4_CR_FULL_PAYLOAD_SIZE);
 	UT_ASSERT_EQ(sizeof(reply8256), 8256);
 
-	/* A holder's finished CR is an exact 8240-byte R4_CR-domain reply. */
+	/* A holder's finished CR is an exact 8280-byte R4_CR-domain reply. */
 	memset(&reply8240, 0, sizeof(reply8240));
+	reply8240.requester_owner.bytes[36] = 1;
 	reply8240.header.request_id = UT_REQUEST_ID;
 	reply8240.header.epoch = UT_FORMATION_EPOCH;
 	reply8240.header.sender_node = UT_HOLDER_NODE;
@@ -3265,6 +3696,7 @@ UT_TEST(test_r4_reply_decoder_binds_domain_status_length_and_undo_authority)
 	GcsBlockReplyHeaderSetForwardingMasterNode(&reply8240.header, UT_MASTER_NODE);
 	reply8240.block_data[0] = 0x5a;
 	reply8240.header.checksum = cluster_gcs_block_compute_checksum(reply8240.block_data);
+	route_seal_full(&reply8240, NULL, UT_READ_SCN);
 	env = route_test_envelope(PGRAC_IC_MSG_GCS_BLOCK_REPLY, UT_HOLDER_NODE, cluster_node_id,
 							  sizeof(reply8240));
 	UT_ASSERT(cluster_gcs_block_test_decode_r4_reply(
@@ -3279,7 +3711,7 @@ UT_TEST(test_r4_reply_decoder_binds_domain_status_length_and_undo_authority)
 
 	/* The same status must not alias the authenticated 8256-byte undo shape. */
 	memset(&reply8256, 0, sizeof(reply8256));
-	reply8256.base = reply8240;
+	memcpy(&reply8256.base, &reply8240, sizeof(reply8256.base));
 	env.payload_length = sizeof(reply8256);
 	UT_ASSERT(!cluster_gcs_block_test_decode_r4_reply(
 		&env, &reply8256, UT_REQUEST_ID, UT_FORMATION_EPOCH, UT_REQUESTER_BACKEND, PCM_TRANS_N_TO_S,
@@ -3328,7 +3760,7 @@ UT_TEST(test_r4_reply_decoder_binds_domain_status_length_and_undo_authority)
 
 	/* A short frame is not status 24. Initial rollover generation zero is
 	 * valid when the complete authenticated authority trailer is present. */
-	env.payload_length = sizeof(reply8240);
+	env.payload_length = 8240;
 	UT_ASSERT(!cluster_gcs_block_test_decode_r4_reply(
 		&env, &reply8256, UT_REQUEST_ID, UT_FORMATION_EPOCH, UT_R4_INTERNAL_ENDPOINT,
 		PCM_TRANS_N_TO_S, UT_HOLDER_NODE, GCS_BLOCK_REPLY_NO_FORWARDING_MASTER,
@@ -3346,8 +3778,9 @@ UT_TEST(test_r4_reply_decoder_binds_domain_status_length_and_undo_authority)
 		PCM_TRANS_N_TO_S, UT_HOLDER_NODE, GCS_BLOCK_REPLY_NO_FORWARDING_MASTER,
 		UT_REPLY_DOMAIN_R4_CR));
 
-	/* The two existing typed refusal statuses retain the exact 8240 shape. */
+	/* The two existing typed refusal statuses carry the exact 8280 CR shape. */
 	memset(&reply8240, 0, sizeof(reply8240));
+	reply8240.requester_owner.bytes[36] = 1;
 	reply8240.header.request_id = UT_REQUEST_ID;
 	reply8240.header.epoch = UT_FORMATION_EPOCH;
 	reply8240.header.sender_node = UT_MASTER_NODE;
@@ -3357,7 +3790,7 @@ UT_TEST(test_r4_reply_decoder_binds_domain_status_length_and_undo_authority)
 											   GCS_BLOCK_REPLY_NO_FORWARDING_MASTER);
 	reply8240.header.checksum = cluster_gcs_block_compute_checksum(reply8240.block_data);
 	env = route_test_envelope(PGRAC_IC_MSG_GCS_BLOCK_REPLY, UT_MASTER_NODE, cluster_node_id,
-							  sizeof(reply8240));
+							  CLUSTER_R4_CR_REPLY_PAYLOAD_SIZE);
 	reply8240.header.status = GCS_BLOCK_REPLY_R4_RETRYABLE_HOLDER_MOVED;
 	UT_ASSERT(cluster_gcs_block_test_decode_r4_reply(
 		&env, &reply8240, UT_REQUEST_ID, UT_FORMATION_EPOCH, UT_REQUESTER_BACKEND, PCM_TRANS_N_TO_S,
@@ -3469,14 +3902,15 @@ UT_TEST(test_r4_reply_decoder_checks_minimum_length_before_header_read)
 }
 
 /* The registered reply handler must select the R4 decoder from the armed
- * slot domain before the legacy 8240-byte decoder rejects status 21.  Once
- * landed, an authenticated duplicate is first-reply-wins and cannot tear the
- * page already visible to the waiting backend. */
+ * slot domain before the legacy 8240-byte decoder rejects status 21.  A duplicate while the requester owns the slot invalidates
+ * the projection before private consumption. */
 UT_TEST(test_r4_full_reply_lands_once_in_armed_r4_slot)
 {
 	typedef struct TestR4Reply8240 {
 		GcsBlockReplyHeader header;
 		char block_data[GCS_BLOCK_DATA_SIZE];
+		ClusterR4CrOwnerWire requester_owner;
+		ClusterR4ProjectionWire projection;
 	} TestR4Reply8240;
 	TestR4Reply8240 first;
 	TestR4Reply8240 duplicate;
@@ -3487,6 +3921,7 @@ UT_TEST(test_r4_full_reply_lands_once_in_armed_r4_slot)
 	uint64 stale_drop_count = 0;
 
 	memset(&first, 0, sizeof(first));
+	first.requester_owner.bytes[36] = 1;
 	first.header.request_id = UT_REQUEST_ID;
 	first.header.epoch = UT_FORMATION_EPOCH;
 	first.header.page_lsn = UINT64_C(0x12345678);
@@ -3497,6 +3932,7 @@ UT_TEST(test_r4_full_reply_lands_once_in_armed_r4_slot)
 	GcsBlockReplyHeaderSetForwardingMasterNode(&first.header, UT_MASTER_NODE);
 	memset(first.block_data, 0x5a, sizeof(first.block_data));
 	first.header.checksum = cluster_gcs_block_compute_checksum(first.block_data);
+	route_seal_full(&first, NULL, UT_READ_SCN);
 	env = route_test_envelope(PGRAC_IC_MSG_GCS_BLOCK_REPLY, UT_HOLDER_NODE, cluster_node_id,
 							  sizeof(first));
 
@@ -3524,11 +3960,12 @@ UT_TEST(test_r4_full_reply_lands_once_in_armed_r4_slot)
 	UT_ASSERT(cluster_gcs_block_test_snapshot_r4_reply_slot(&landed_header, landed_block,
 															&reply_received, &stale_drop_count));
 	UT_ASSERT(reply_received);
-	UT_ASSERT_EQ(memcmp(&landed_header, &first.header, sizeof(first.header)), 0);
-	UT_ASSERT_EQ(memcmp(landed_block, first.block_data, sizeof(landed_block)), 0);
+	UT_ASSERT_EQ(landed_header.status, GCS_BLOCK_REPLY_R4_DENIED);
+	UT_ASSERT_EQ(ClusterR4ProjectionCrc(landed_block, BLCKSZ),
+				 ClusterR4ProjectionCrc((char[BLCKSZ]){ 0 }, BLCKSZ));
 	UT_ASSERT_EQ(reply_lock_acquire_calls, 2);
 	UT_ASSERT_EQ(reply_lock_release_calls, 2);
-	UT_ASSERT_EQ(reply_cv_signal_calls, 1);
+	UT_ASSERT_EQ(reply_cv_signal_calls, 2);
 	UT_ASSERT_EQ(stale_drop_count, 1);
 }
 
@@ -3939,6 +4376,644 @@ init_current_mx_origin_request(ClusterCurrentMxProofForwardV2 *request, ClusterI
 	request->trailer.body.asks[0].member_status = MultiXactStatusForShare;
 	*env = route_test_envelope(PGRAC_IC_MSG_GCS_BLOCK_FORWARD, UT_REQUESTER_NODE, UT_MASTER_NODE,
 							   sizeof(*request));
+}
+
+bool
+TransactionIdPrecedes(TransactionId a, TransactionId b)
+{
+	if (!TransactionIdIsNormal(a) || !TransactionIdIsNormal(b))
+		return a < b;
+	return (int32)(a - b) < 0;
+}
+bool route_actual_validate_proof_forward(const void *, uint32, int32, int32, uint64,
+										ClusterCurrentMxProofForwardV2 *);
+bool route_actual_validate_proof_reply_frame(const void *, uint32, int32, uint64,
+	const ClusterCurrentMxProofForwardV2 *, ClusterMxResolveResult *,
+	ClusterCurrentMemberProof *, uint16, uint16 *, ClusterCurrentUpdaterProof *, uint32 *);
+ClusterMxDescribeResult route_actual_validate_describe_reply(const void *, uint32,
+	int32, uint64, uint64, const ClusterCurrentMxKey *, ClusterCurrentMxMemberDesc *,
+	uint16, uint16 *, uint32 *);
+
+/* Keep the legacy controlled validators, but execute the real V6 codec. */
+#define cluster_multixact_current_wire_validate_proof_forward route_actual_validate_proof_forward
+#define cluster_multixact_current_wire_validate_proof_reply_frame route_actual_validate_proof_reply_frame
+#define cluster_multixact_current_wire_validate_describe_reply route_actual_validate_describe_reply
+#include "../../backend/cluster/cluster_multixact_current_wire.c"
+#undef cluster_multixact_current_wire_validate_proof_forward
+#undef cluster_multixact_current_wire_validate_proof_reply_frame
+#undef cluster_multixact_current_wire_validate_describe_reply
+
+/* External runtime leaves only; exact reader/canonical provenance has its
+ * own real-runtime tests. These counters qualify transport sequencing. */
+ClusterRuntimeVisibilityOriginStep
+cluster_runtime_visibility_origin_plan_freeze_mx_operation_held(
+	const ClusterSavepointOperationKey *key, ClusterTxResolveMode mode pg_attribute_unused(),
+	const ClusterSemanticAdmissionToken *admission pg_attribute_unused(),
+	ClusterUndoBlock0CurrentGuard *guard pg_attribute_unused(),
+	const ClusterUndoBlock0ResolvedRoot *root pg_attribute_unused(),
+	ClusterRuntimeVisibilityOriginPlan *plan, ClusterTxResolveReason *reason pg_attribute_unused())
+{
+	if (!mx_exact_enabled || mx_exact_fault == 1 || (mx_cold_mask & mx_exact_cold_bit()))
+		return CLUSTER_RUNTIME_VISIBILITY_ORIGIN_FAILED;
+	UT_ASSERT(mx_exact_stage == 0 || mx_exact_stage == 3);
+	UT_ASSERT_EQ(mx_origin_guard_held, 1);
+	mx_exact_key = *key;
+	mx_exact_stage = 1;
+	memset(plan, 0, sizeof(*plan));
+	plan->opaque[0] = 1;
+	memcpy(plan->opaque + 8, &key->locator, sizeof(key->locator));
+	return CLUSTER_RUNTIME_VISIBILITY_ORIGIN_NEEDS_CANONICAL;
+}
+
+bool
+cluster_runtime_visibility_origin_plan_sample_mx_operation_held(
+	ClusterRuntimeVisibilityOriginPlan *plan pg_attribute_unused(),
+	const ClusterSavepointOperationKey *key pg_attribute_unused(),
+	ClusterTxResolveMode mode pg_attribute_unused(),
+	const ClusterSemanticAdmissionToken *admission pg_attribute_unused(),
+	ClusterUndoBlock0CurrentGuard *guard pg_attribute_unused(),
+	const ClusterUndoBlock0ResolvedRoot *root pg_attribute_unused(), bool *live,
+	ClusterTxResolveReason *reason pg_attribute_unused())
+{
+	UT_ASSERT_EQ(mx_exact_stage, 1);
+	UT_ASSERT_EQ(mx_origin_guard_held, 1);
+	mx_exact_stage = 2;
+	*live = mx_exact_initial_live;
+	return mx_exact_fault != 2;
+}
+
+static void
+mx_exact_fill_top(ClusterTxResolution *top)
+{
+	memset(top, 0, sizeof(*top));
+	top->outcome = mx_origin_sample_status == CLUSTER_TT_STATUS_IN_PROGRESS
+		? CLUSTER_TX_IN_PROGRESS : CLUSTER_TX_COMMITTED;
+	top->commit_scn = top->outcome == CLUSTER_TX_COMMITTED ? 101 : InvalidScn;
+	top->local_canonical = (ClusterTTSlotPhysicalLocator){
+		.segment_id = UT_MASTER_NODE * CLUSTER_UNDO_SEGS_PER_INSTANCE + 2,
+		.xid = mx_exact_key.locator.xid, .slot_offset = 2, .wrap = 3 };
+	top->local_canonical_generation = 9;
+	top->local_canonical_valid = true;
+	top->local_original_full_xid = mx_exact_key.top_fxid;
+}
+
+bool
+cluster_runtime_visibility_origin_plan_mx_sampled_top(
+	const ClusterRuntimeVisibilityOriginPlan *plan pg_attribute_unused(),
+	ClusterTxResolution *top, bool *physical_active)
+{
+	mx_exact_fill_top(top);
+	*physical_active = mx_origin_physical_active;
+	return mx_exact_fault != 3;
+}
+
+bool
+cluster_runtime_visibility_origin_plan_copy_mx_operation_held(
+	ClusterRuntimeVisibilityOriginPlan *plan pg_attribute_unused(),
+	const ClusterSavepointOperationKey *key, ClusterTxResolveMode mode pg_attribute_unused(),
+	const ClusterSemanticAdmissionToken *admission pg_attribute_unused(),
+	ClusterUndoBlock0CurrentGuard *guard pg_attribute_unused(),
+	const ClusterUndoBlock0ResolvedRoot *root pg_attribute_unused(), ClusterTxResolution *top,
+	ClusterSavepointEffectProof *effect, ClusterTxResolveReason *reason pg_attribute_unused())
+{
+	UT_ASSERT_EQ(mx_exact_stage, 2);
+	UT_ASSERT_EQ(mx_origin_guard_held, 1);
+	mx_exact_stage = 3;
+	mx_exact_fill_top(top);
+	memset(effect, 0, sizeof(*effect));
+	effect->key = *key;
+	effect->identity.canonical = top->local_canonical;
+	effect->identity.canonical_generation = top->local_canonical_generation;
+	effect->top_outcome = top->outcome;
+	effect->top_commit_scn = top->commit_scn;
+	effect->effect_state = mx_exact_final_effect;
+	return mx_exact_fault != 4 && !(mx_cold_mask & mx_exact_cold_bit());
+}
+
+bool
+cluster_multixact_current_resolve_operation_member_proof(const ClusterCurrentMxMemberDesc *member,
+	uint16 ordinal, const ClusterTTStatusKey *key, const ClusterTTStatusResult *result,
+	const ClusterSavepointEffectProof *effect, ClusterCurrentMemberOperationProof *out)
+{
+	memset(out, 0, sizeof(*out));
+	out->base.key = (ClusterCurrentMemberProofKey){ .origin_node_id = key->origin_node_id,
+		.undo_segment_id = key->undo_segment_id, .tt_slot_id = key->tt_slot_id,
+		.cluster_epoch = key->cluster_epoch, .local_xid = key->local_xid };
+	ClusterCurrentMemberProofSetCtrcBinding(&out->base, 9, 3);
+	out->base.member_xid = member->xid;
+	out->base.member_ordinal = ordinal;
+	out->base.member_status = member->member_status;
+	out->base.state = result->status == CLUSTER_TT_STATUS_IN_PROGRESS ? CCM_ACTIVE : CCM_COMMITTED;
+	out->base.commit_scn = result->commit_scn;
+	out->format_version = CLUSTER_CURRENT_OPERATION_PROOF_VERSION;
+	out->flags = CLUSTER_CURRENT_OPERATION_PROOF_EXACT;
+	out->effect_state = effect->effect_state;
+	out->operation_uba = effect->key.locator.uba;
+	out->top_fxid = effect->key.top_fxid;
+	out->operation_fxid = effect->key.operation_fxid;
+	return true;
+}
+
+bool
+cluster_multixact_current_operation_member_proof_bind_ctrc(
+	ClusterCurrentMemberOperationProof *proof, const ClusterCtrcTxnKeyV1 *key)
+{
+	return cluster_multixact_current_member_proof_bind_ctrc(&proof->base, key);
+}
+
+static void
+init_current_mx_v6_request(ClusterCurrentMxOperationForwardV6 *wire, ClusterICEnvelope *env)
+{
+	ClusterCurrentMxProofForwardV2 request;
+	init_current_mx_origin_request(&request, env);
+	UT_ASSERT(cluster_multixact_operation_wire_upgrade_top_request(&request,
+		UT_REQUESTER_NODE, UT_MASTER_NODE, UT_FORMATION_EPOCH, wire));
+	env->payload_length = sizeof(*wire);
+}
+
+static bool
+mx_v6_enqueue_reply(const void *payload, uint16 length, uint32 origin)
+{
+	const ClusterCurrentMxOperationForwardV6 *request = payload;
+	struct { GcsBlockReplyHeader header; ClusterCurrentMxOperationReplyPageV6 page; } reply;
+	ClusterICEnvelope env;
+	ClusterCurrentMemberOperationProof proof = { 0 };
+	ClusterCurrentMxOperationAsk ask;
+
+	if (!route_seam.mx_v6_reply_enabled || length != sizeof(*request))
+		return false;
+	memset(&reply, 0, sizeof(reply));
+	UT_ASSERT(cluster_multixact_operation_wire_get_ask(request, 0, &ask));
+	proof.base.member_xid = ask.member.xid;
+	proof.base.member_status = ask.member.member_status;
+	proof.base.member_ordinal = ask.member.member_ordinal;
+	proof.base.state = CCM_COMMITTED;
+	proof.base.commit_scn = 101;
+	proof.format_version = CLUSTER_CURRENT_OPERATION_PROOF_VERSION;
+	UT_ASSERT(cluster_multixact_operation_wire_encode_reply(request, origin,
+		request->prefix.epoch, CMX_RESOLVE_OK, &proof, 1, NULL,
+		UT_CURRENT_MX_CAPABILITY_GENERATION, &reply.page));
+	reply.header.request_id = request->prefix.request_id;
+	reply.header.epoch = request->prefix.epoch;
+	reply.header.sender_node = origin;
+	reply.header.requester_backend_id = request->prefix.requester_backend_id;
+	reply.header.status = GCS_BLOCK_REPLY_CURRENT_MX_MEMBER_PROOF_RESULT;
+	GcsBlockReplyHeaderSetForwardingMasterNode(&reply.header,
+		GCS_BLOCK_REPLY_NO_FORWARDING_MASTER);
+	switch (route_seam.mx_v6_reply_fault) {
+	case 1: reply.page.header.version = CLUSTER_CURRENT_MX_WIRE_VERSION; break;
+	case 2: reply.page.reserved[0] = 1; break;
+	case 3: reply.header.request_id++; break;
+	default: break;
+	}
+	reply.header.checksum = cluster_gcs_block_compute_checksum((const char *)&reply.page);
+	env = route_test_envelope(PGRAC_IC_MSG_GCS_BLOCK_REPLY, origin,
+		cluster_node_id, sizeof(reply));
+	if (route_seam.mx_v6_reply_fault == 4)
+		env.source_node_id++;
+	cluster_gcs_handle_block_reply_envelope(&env, &reply);
+	return true;
+}
+
+UT_TEST(test_current_mx_v6_requester_landing_and_rejection)
+{
+	int saved = cluster_node_id;
+	for (int fault = 0; fault <= 4; ++fault) {
+		ClusterCurrentMxOperationForwardV6 request;
+		ClusterCurrentMemberOperationProof proof[7];
+		ClusterCurrentUpdaterProof updater;
+		ClusterICEnvelope env;
+		uint16 count = 55;
+		uint32 capability = 77;
+		ClusterMxResolveResult result;
+
+		route_seam_reset();
+		cluster_node_id = UT_MASTER_NODE;
+		init_current_mx_v6_request(&request, &env);
+		mx_v6_origin_override = UT_MASTER_NODE;
+		cluster_node_id = UT_REQUESTER_NODE;
+		route_seam.mx_v6_reply_enabled = true;
+		route_seam.mx_v6_reply_fault = fault;
+		memset(proof, 0xa5, sizeof(proof));
+		result = cluster_gcs_current_mx_operation_proof_fetch_and_wait(UT_MASTER_NODE,
+			&request, proof, lengthof(proof), &count, &updater, &capability,
+			GetCurrentTimestamp() + (TimestampTz)cluster_gcs_reply_timeout_ms * 10000);
+		UT_ASSERT_EQ(result, fault == 0 ? CMX_RESOLVE_OK : CMX_RESOLVE_TIMEOUT);
+		UT_ASSERT_EQ(route_seam.enqueue_payload_len, sizeof(request));
+		UT_ASSERT_EQ(count, fault == 0 ? 1 : 0);
+		UT_ASSERT_EQ(capability, fault == 0 ? UT_CURRENT_MX_CAPABILITY_GENERATION : 0);
+		UT_ASSERT_EQ(proof[0].base.state, fault == 0 ? CCM_COMMITTED : CCM_UNKNOWN);
+		UT_ASSERT_EQ(updater.verdict, CUCP_UNKNOWN);
+		UT_ASSERT(cluster_gcs_block_test_release_r4_requester_slot());
+		mx_v6_origin_override = -1;
+	}
+	cluster_node_id = saved;
+}
+
+UT_TEST(test_current_mx_v6_origin_positive_conflict_and_release)
+{
+	int saved = cluster_node_id;
+	for (int fault = 0; fault < 3; ++fault) {
+		ClusterCurrentMxOperationForwardV6 request;
+		ClusterCurrentMxOperationReplyPageV6 *page;
+		ClusterICEnvelope env;
+		cluster_node_id = UT_MASTER_NODE;
+		route_seam_reset();
+		mx_origin_sample_enabled = true;
+		mx_origin_sample_status = CLUSTER_TT_STATUS_COMMITTED;
+		init_current_mx_v6_request(&request, &env);
+		UT_ASSERT(cluster_gcs_block_test_current_mx_forward128(&env, &request));
+		if (fault == 1) {
+			request.body[0] ^= 1;
+			UT_ASSERT(cluster_gcs_block_test_current_mx_forward128(&env, &request));
+		}
+		if (fault == 2)
+			mx_origin_release_failed = true;
+		cluster_gcs_block_test_r4_tx_origin_drain();
+		page = (void *)route_seam.raw_send_page;
+		UT_ASSERT_EQ(page->header.version, CLUSTER_CURRENT_MX_OPERATION_WIRE_VERSION);
+		UT_ASSERT_EQ(page->header.result, fault == 0 ? CMX_RESOLVE_OK : CMX_RESOLVE_UNKNOWN);
+		UT_ASSERT_EQ(page->header.entry_count, fault == 0 ? 1 : 0);
+		UT_ASSERT_EQ(mx_origin_guard_held, 0);
+		UT_ASSERT_EQ(cluster_gcs_block_test_r4_tx_origin_context_count(), 0);
+		mx_origin_sample_enabled = false;
+	}
+	cluster_node_id = saved;
+}
+
+
+UT_TEST(test_current_mx_v6_wait_error_cancels_cv_and_clears_slot)
+{
+	ClusterCurrentMxOperationForwardV6 request;
+	ClusterCurrentMemberOperationProof proofs[7];
+	ClusterCurrentUpdaterProof updater;
+	ClusterICEnvelope env;
+	uint16 count = 55;
+	uint32 capability = 77;
+	volatile bool caught = false;
+	bool in_use = true, prepared;
+	uint8 domain, transition;
+	uint64 id, epoch;
+	int32 peer;
+	BufferTag tag;
+	ClusterGcsBlockDirectState direct;
+	int saved = cluster_node_id;
+
+	route_seam_reset();
+	cluster_node_id = UT_MASTER_NODE;
+	init_current_mx_v6_request(&request, &env);
+	cluster_node_id = UT_REQUESTER_NODE;
+	mx_v6_origin_override = UT_MASTER_NODE;
+	reply_cv_prepare_calls = reply_cv_timed_sleep_calls = reply_cv_cancel_calls = 0;
+	reply_cv_timed_sleep_raise = true;
+	reply_cv_sleep_raise_after = 1;
+	PG_TRY();
+	{
+		(void)cluster_gcs_current_mx_operation_proof_fetch_and_wait(UT_MASTER_NODE,
+			&request, proofs, lengthof(proofs), &count, &updater, &capability,
+			GetCurrentTimestamp() + (TimestampTz)cluster_gcs_reply_timeout_ms * 10000);
+	}
+	PG_CATCH();
+	{
+		caught = true;
+	}
+	PG_END_TRY();
+	reply_cv_timed_sleep_raise = false;
+	mx_v6_origin_override = -1;
+	cluster_node_id = saved;
+	UT_ASSERT(caught);
+	UT_ASSERT_EQ(reply_cv_prepare_calls, 1);
+	UT_ASSERT_EQ(reply_cv_cancel_calls, 1);
+	UT_ASSERT_EQ(count, 0);
+	UT_ASSERT_EQ(capability, 0);
+	UT_ASSERT(cluster_gcs_block_test_snapshot_r4_requester_slot(&in_use, &domain,
+		&id, &transition, &tag, &epoch, &peer, &direct, &prepared));
+	UT_ASSERT(!in_use);
+	UT_ASSERT_EQ(id, 0);
+}
+
+UT_TEST(test_current_mx_v6_exact_request_never_uses_raw_sampler)
+{
+	ClusterCurrentMxOperationForwardV6 request;
+	ClusterCurrentMxOperationAsk ask;
+	ClusterICEnvelope env;
+	int saved = cluster_node_id;
+	cluster_node_id = UT_MASTER_NODE;
+	route_seam_reset();
+	mx_origin_sample_enabled = true;
+	mx_origin_sample_status = CLUSTER_TT_STATUS_COMMITTED;
+	mx_v6_samples = 0;
+	init_current_mx_v6_request(&request, &env);
+	UT_ASSERT(cluster_multixact_operation_wire_get_ask(&request, 0, &ask));
+	ask.operation = (ClusterSavepointOperationKey){
+		.locator = { .uba = uba_encode(cluster_node_id * CLUSTER_UNDO_SEGS_PER_INSTANCE + 1,
+									  2, 2, 0), .xid = 500, .tt_wrap = 3,
+					 .itl_kind = ITL_FLAG_ACTIVE },
+		.target = { .locator = { 1663, 42, 123 }, .forknum = MAIN_FORKNUM,
+					.blockno = 17, .offnum = 7 },
+		.top_fxid = FullTransactionIdFromEpochAndXid(2, 500),
+		.operation_fxid = FullTransactionIdFromEpochAndXid(2, ask.member.xid)
+	};
+	operation_wire_write_ask(request.body, &ask.member, &ask.operation);
+	UT_ASSERT(cluster_gcs_block_test_current_mx_forward128(&env, &request));
+	cluster_gcs_block_test_r4_tx_origin_drain();
+	UT_ASSERT_EQ(mx_v6_samples, 0);
+	UT_ASSERT_EQ(((ClusterCurrentMxProofReplyHeader *)route_seam.raw_send_page)->result,
+				 CMX_RESOLVE_UNKNOWN);
+	UT_ASSERT_EQ(mx_origin_guard_held, 0);
+	mx_origin_sample_enabled = false;
+	cluster_node_id = saved;
+}
+
+UT_TEST(test_current_mx_v6_exact_origin_qualifies_before_reply)
+{
+	ClusterCurrentMxOperationForwardV6 request;
+	ClusterCurrentMxOperationAsk ask;
+	ClusterICEnvelope env;
+	int saved = cluster_node_id;
+	cluster_node_id = UT_MASTER_NODE;
+	route_seam_reset();
+	mx_origin_sample_enabled = true;
+	mx_origin_sample_status = CLUSTER_TT_STATUS_COMMITTED;
+	mx_v6_samples = 0;
+	mx_exact_enabled = true;
+	mx_exact_stage = mx_exact_fault = 0;
+	mx_exact_final_effect = CLUSTER_SAVEPOINT_EFFECT_LIVE;
+	init_current_mx_v6_request(&request, &env);
+	UT_ASSERT(cluster_multixact_operation_wire_get_ask(&request, 0, &ask));
+	ask.operation = (ClusterSavepointOperationKey){
+		.locator = { .uba = uba_encode(cluster_node_id * CLUSTER_UNDO_SEGS_PER_INSTANCE + 1,
+									  2, 2, 0), .xid = 500, .tt_wrap = 3,
+					 .itl_kind = ITL_FLAG_ACTIVE },
+		.target = { .locator = { 1663, 42, 123 }, .forknum = MAIN_FORKNUM,
+					.blockno = 17, .offnum = 7 },
+		.top_fxid = FullTransactionIdFromEpochAndXid(2, 500),
+		.operation_fxid = FullTransactionIdFromEpochAndXid(2, ask.member.xid)
+	};
+	operation_wire_write_ask(request.body, &ask.member, &ask.operation);
+	UT_ASSERT(cluster_gcs_block_test_current_mx_forward128(&env, &request));
+	for (int drain = 0; drain < 8; ++drain)
+		cluster_gcs_block_test_r4_tx_origin_drain();
+	UT_ASSERT_EQ(route_seam.raw_send_calls, 1);
+	UT_ASSERT_EQ(cluster_gcs_block_test_r4_tx_origin_context_count(), 0);
+	UT_ASSERT_EQ(mx_v6_samples, 0);
+	UT_ASSERT_EQ(mx_exact_stage, 3);
+	UT_ASSERT_EQ(route_seam.candidate_acquire_begin_calls, 3);
+	UT_ASSERT_EQ(((ClusterCurrentMxProofReplyHeader *)route_seam.raw_send_page)->result,
+				 CMX_RESOLVE_OK);
+	UT_ASSERT_EQ(mx_origin_guard_held, 0);
+	mx_origin_sample_enabled = false;
+	mx_exact_enabled = false;
+	cluster_node_id = saved;
+}
+
+static void
+mx_exact_request(ClusterCurrentMxOperationForwardV6 *request, ClusterICEnvelope *env,
+	bool updater)
+{
+	ClusterCurrentMxOperationAsk ask;
+	route_seam_reset();
+	mx_origin_sample_enabled = mx_exact_enabled = true;
+	mx_origin_sample_status = CLUSTER_TT_STATUS_COMMITTED;
+	mx_exact_stage = mx_exact_fault = mx_exact_b_freezes = 0;
+	mx_exact_initial_live = true;
+	mx_exact_final_effect = CLUSTER_SAVEPOINT_EFFECT_LIVE;
+	origin_generation_sample_enabled = true;
+	init_current_mx_v6_request(request, env);
+	UT_ASSERT(cluster_multixact_operation_wire_get_ask(request, 0, &ask));
+	ask.operation = (ClusterSavepointOperationKey){
+		.locator = { .uba = uba_encode(UT_MASTER_NODE * CLUSTER_UNDO_SEGS_PER_INSTANCE + 1,
+			2, 2, 0), .xid = 500, .tt_wrap = 3, .itl_kind = ITL_FLAG_ACTIVE },
+		.target = { .locator = {1663,42,123}, .forknum = MAIN_FORKNUM,
+			.blockno = 17, .offnum = 7 },
+		.top_fxid = FullTransactionIdFromEpochAndXid(2, 500),
+		.operation_fxid = FullTransactionIdFromEpochAndXid(2, ask.member.xid)
+	};
+	if (updater) {
+		ClusterCurrentMxUpdaterChallengeWire challenge = {0};
+		challenge.updater_xid = ask.member.xid;
+		challenge.member_status = ask.member.member_status = MultiXactStatusNoKeyUpdate;
+		challenge.candidate_next_xmin_alias = (ClusterCurrentMxSuccessorAlias){
+			.origin_node_id = UT_MASTER_NODE,
+			.undo_record_segment_id = UT_MASTER_NODE * CLUSTER_UNDO_SEGS_PER_INSTANCE + 1,
+			.tt_slot_id = 4, .local_xid = ask.member.xid, .cluster_epoch = UT_FORMATION_EPOCH };
+		challenge.candidate_next_xmin_locator = (ClusterTxLocator){
+			.uba = uba_encode(challenge.candidate_next_xmin_alias.undo_record_segment_id, 4, 3, 1),
+			.xid = ask.member.xid, .tt_wrap = TT_WRAP_INVALID, .itl_kind = ITL_FLAG_ACTIVE };
+		request->prefix.body_kind = CLUSTER_CURRENT_MX_PROOF_BODY_UPDATER_CHALLENGE;
+		memset(request->body, 0, sizeof(request->body));
+		memcpy(request->body, &challenge, sizeof(challenge));
+	}
+	operation_wire_write_ask(request->body + (updater ? 56 : 0), &ask.member, &ask.operation);
+}
+
+static void
+mx_exact_drain(void)
+{
+	for (int drain = 0; drain < 16; ++drain)
+		cluster_gcs_block_test_r4_tx_origin_drain();
+	UT_ASSERT_EQ(mx_origin_guard_held, 0);
+	UT_ASSERT_EQ(cluster_gcs_block_test_r4_tx_origin_context_count(), 0);
+	UT_ASSERT_EQ(route_seam.raw_send_calls, 1);
+}
+
+UT_TEST(test_current_mx_v6_exact_updater_a_before_independent_b)
+{
+	int saved = cluster_node_id;
+	for (int fault = 0; fault < 11; ++fault) {
+		ClusterCurrentMxOperationForwardV6 request;
+		ClusterCurrentMemberOperationProof proof[7];
+		ClusterCurrentUpdaterProof updater;
+		ClusterMxResolveResult result;
+		ClusterICEnvelope env;
+		uint16 count;
+		uint32 capability;
+		if (fault == 5 || fault == 6 || fault == 8 || fault == 9)
+			continue;
+		cluster_node_id = UT_MASTER_NODE;
+		mx_exact_request(&request, &env, true);
+		mx_exact_fault = fault;
+		mx_v6_samples = 0;
+		UT_ASSERT(cluster_gcs_block_test_current_mx_forward128(&env, &request));
+		mx_exact_drain();
+		UT_ASSERT(cluster_multixact_operation_wire_validate_reply(route_seam.raw_send_page,
+			BLCKSZ, UT_MASTER_NODE, UT_FORMATION_EPOCH, &request, &result,
+			proof, lengthof(proof), &count, &updater, &capability));
+		UT_ASSERT_EQ(result, fault == 0 ? CMX_RESOLVE_OK : CMX_RESOLVE_UNKNOWN);
+		UT_ASSERT_EQ(count, fault == 0 ? 1 : 0);
+		UT_ASSERT_EQ(updater.verdict, fault == 0 ? CUCP_MATCH : CUCP_UNKNOWN);
+		UT_ASSERT_EQ(mx_exact_b_freezes, fault == 0 || fault == 7 || fault == 10 ? 1 : 0);
+		if (fault == 0) {
+			UT_ASSERT_EQ(route_seam.candidate_acquire_begin_calls, 6);
+			UT_ASSERT_EQ(route_seam.candidate_release_begin_calls, 6);
+			UT_ASSERT_EQ(mx_v6_samples, 1); /* only B's original top sampler */
+			UT_ASSERT_EQ(proof[0].flags, CLUSTER_CURRENT_OPERATION_PROOF_EXACT);
+		}
+		mx_origin_sample_enabled = mx_exact_enabled = false;
+	}
+	cluster_node_id = saved;
+}
+
+UT_TEST(test_current_mx_v6_exact_active_discard_and_grant_polarity)
+{
+	int saved = cluster_node_id;
+	for (int variant = 0; variant < 7; ++variant) {
+		ClusterCurrentMxOperationForwardV6 request;
+		ClusterCurrentMemberOperationProof proof[7];
+		ClusterCurrentUpdaterProof updater;
+		ClusterMxResolveResult result;
+		ClusterICEnvelope env;
+		uint16 count;
+		uint32 capability;
+		cluster_node_id = UT_MASTER_NODE;
+		mx_exact_request(&request, &env, false);
+		mx_origin_sample_status = CLUSTER_TT_STATUS_IN_PROGRESS;
+		mx_origin_physical_active = variant != 2 && variant != 6;
+		mx_exact_initial_live = variant != 6;
+		mx_exact_final_effect = variant == 1 || variant == 6 ? CLUSTER_SAVEPOINT_EFFECT_DISCARDED
+			: CLUSTER_SAVEPOINT_EFFECT_LIVE;
+		mx_exact_fault = variant == 3 ? 8 : variant == 4 ? 9 : 0;
+		mx_origin_release_failed = variant == 5;
+		UT_ASSERT(cluster_gcs_block_test_current_mx_forward128(&env, &request));
+		mx_exact_drain();
+		UT_ASSERT(cluster_multixact_operation_wire_validate_reply(route_seam.raw_send_page,
+			BLCKSZ, UT_MASTER_NODE, UT_FORMATION_EPOCH, &request, &result,
+			proof, lengthof(proof), &count, &updater, &capability));
+		UT_ASSERT_EQ(result, variant < 2 || variant == 6 ? CMX_RESOLVE_OK
+			: variant == 2 || variant == 3 ? CMX_RESOLVE_RETRY : CMX_RESOLVE_UNKNOWN);
+		UT_ASSERT_EQ(count, variant < 2 || variant == 6 ? 1 : 0);
+		if (variant < 2 || variant == 6) {
+			UT_ASSERT_EQ(proof[0].base.state, CCM_ACTIVE);
+			UT_ASSERT_EQ(ClusterCurrentMemberProofGetCtrcGrant(&proof[0].base), variant == 0 ? 71 : 0);
+		}
+		mx_origin_sample_enabled = mx_exact_enabled = false;
+	}
+	cluster_node_id = saved;
+}
+
+UT_TEST(test_current_mx_v6_exact_release_and_conflict_do_not_publish_a_only)
+{
+	int saved = cluster_node_id;
+	for (int conflict = 0; conflict < 2; ++conflict) {
+		ClusterCurrentMxOperationForwardV6 request;
+		ClusterICEnvelope env;
+		ClusterCurrentMxProofReplyHeader *header;
+		cluster_node_id = UT_MASTER_NODE;
+		mx_exact_request(&request, &env, true);
+		mx_origin_release_pending = true;
+		UT_ASSERT(cluster_gcs_block_test_current_mx_forward128(&env, &request));
+		cluster_gcs_block_test_r4_tx_origin_drain();
+		UT_ASSERT_EQ(mx_exact_stage, 1);
+		UT_ASSERT_EQ(mx_exact_b_freezes, 0);
+		UT_ASSERT_EQ(route_seam.raw_send_calls, 0);
+		UT_ASSERT_EQ(mx_origin_guard_held, 1);
+		UT_ASSERT_EQ(mx_origin_release_poll_calls, 1);
+		if (conflict) {
+			ClusterCurrentMxOperationAsk ask;
+			UT_ASSERT(cluster_multixact_operation_wire_get_ask(&request, 0, &ask));
+			ask.operation.target.offnum++;
+			operation_wire_write_ask(request.body + 56, &ask.member, &ask.operation);
+			UT_ASSERT(cluster_gcs_block_test_current_mx_forward128(&env, &request));
+		}
+		mx_origin_release_pending = false;
+		mx_exact_drain();
+		header = (void *)route_seam.raw_send_page;
+		UT_ASSERT_EQ(header->result, conflict ? CMX_RESOLVE_UNKNOWN : CMX_RESOLVE_OK);
+		UT_ASSERT_EQ(header->entry_count, conflict ? 0 : 1);
+		UT_ASSERT_EQ(mx_exact_b_freezes, conflict ? 0 : 1);
+		UT_ASSERT_EQ(mx_origin_release_poll_calls, 2);
+		mx_origin_sample_enabled = mx_exact_enabled = false;
+	}
+	cluster_node_id = saved;
+}
+
+UT_TEST(test_current_mx_v6_exact_and_top_cohort_keeps_every_ordinal)
+{
+	int saved = cluster_node_id;
+	for (int layout = 0; layout < 3; ++layout) {
+		ClusterCurrentMxOperationForwardV6 request;
+		ClusterCurrentMxOperationAsk first;
+		ClusterCurrentMemberOperationProof proof[7];
+		ClusterCurrentUpdaterProof updater;
+		ClusterMxResolveResult result;
+		ClusterICEnvelope env;
+		uint16 count;
+		uint32 capability;
+		int exact_count = 0;
+		cluster_node_id = UT_MASTER_NODE;
+		mx_exact_request(&request, &env, false);
+		UT_ASSERT(cluster_multixact_operation_wire_get_ask(&request, 0, &first));
+		memset(request.body, 0, sizeof(request.body));
+		request.prefix.total_count = request.prefix.entry_count = 7;
+		for (int i = 0; i < 7; ++i) {
+			ClusterCurrentMxOperationAsk ask = first;
+			bool exact = layout == 0 || (layout == 1 ? i % 2 == 0 : i % 2 != 0);
+			ask.member.xid += i;
+			ask.member.member_ordinal = i;
+			ask.operation.locator.uba = uba_encode(UT_MASTER_NODE * CLUSTER_UNDO_SEGS_PER_INSTANCE + 1,
+				2 + i, 2, 0);
+			ask.operation.operation_fxid = FullTransactionIdFromEpochAndXid(2, ask.member.xid);
+			operation_wire_write_ask(request.body + i * 96, &ask.member, exact ? &ask.operation : NULL);
+			exact_count += exact;
+		}
+		mx_v6_samples = 0;
+		UT_ASSERT(cluster_gcs_block_test_current_mx_forward128(&env, &request));
+		mx_exact_drain();
+		UT_ASSERT(cluster_multixact_operation_wire_validate_reply(route_seam.raw_send_page,
+			BLCKSZ, UT_MASTER_NODE, UT_FORMATION_EPOCH, &request, &result,
+			proof, lengthof(proof), &count, &updater, &capability));
+		UT_ASSERT_EQ(result, CMX_RESOLVE_OK);
+		UT_ASSERT_EQ(count, 7);
+		UT_ASSERT_EQ(route_seam.candidate_acquire_begin_calls, exact_count * 3 + 7 - exact_count);
+		UT_ASSERT_EQ(mx_v6_samples, 7 - exact_count);
+		for (int i = 0; i < 7; ++i) {
+			bool exact = layout == 0 || (layout == 1 ? i % 2 == 0 : i % 2 != 0);
+			UT_ASSERT_EQ(proof[i].base.member_ordinal, i);
+			UT_ASSERT_EQ(proof[i].base.member_xid, first.member.xid + i);
+			UT_ASSERT_EQ(proof[i].flags, exact ? CLUSTER_CURRENT_OPERATION_PROOF_EXACT : 0);
+		}
+		mx_origin_sample_enabled = mx_exact_enabled = false;
+	}
+	cluster_node_id = saved;
+}
+
+UT_TEST(test_current_mx_v6_origin_and_negative_reply_are_paired)
+{
+	ClusterCurrentMxOperationForwardV6 request;
+	ClusterICEnvelope env;
+	int saved = cluster_node_id;
+	cluster_node_id = UT_MASTER_NODE;
+	route_seam_reset();
+	init_current_mx_v6_request(&request, &env);
+	cluster_gcs_handle_block_forward_envelope(&env, &request);
+	UT_ASSERT_EQ(cluster_gcs_block_test_r4_tx_origin_context_count(), 1);
+	cluster_gcs_block_test_r4_tx_origin_drain();
+	UT_ASSERT_EQ(cluster_gcs_block_test_r4_tx_origin_context_count(), 0);
+	UT_ASSERT_EQ(route_seam.raw_send_calls, 1);
+	UT_ASSERT_EQ(((ClusterCurrentMxProofReplyHeader *)route_seam.raw_send_page)->version,
+		CLUSTER_CURRENT_MX_OPERATION_WIRE_VERSION);
+	UT_ASSERT_EQ(((ClusterCurrentMxProofReplyHeader *)route_seam.raw_send_page)->result,
+				 CMX_RESOLVE_UNKNOWN);
+	UT_ASSERT_EQ(route_seam.current_mx_proof_serve_calls, 0);
+	cluster_node_id = saved;
+}
+
+UT_TEST(test_current_mx_v6_forward_rejects_malformed_without_raw_fallback)
+{
+	ClusterCurrentMxOperationForwardV6 request;
+	ClusterICEnvelope env;
+	int saved = cluster_node_id;
+	cluster_node_id = UT_MASTER_NODE;
+	route_seam_reset();
+	init_current_mx_v6_request(&request, &env);
+	request.reserved[0] = 1;
+	UT_ASSERT(cluster_gcs_block_test_current_mx_forward128(&env, &request));
+	UT_ASSERT_EQ(cluster_gcs_block_test_r4_tx_origin_context_count(), 0);
+	UT_ASSERT_EQ(route_seam.raw_send_calls, 0);
+	UT_ASSERT_EQ(route_seam.current_mx_proof_serve_calls, 0);
+	env.payload_length--;
+	UT_ASSERT(!cluster_gcs_block_test_current_mx_forward128(&env, &request));
+	cluster_node_id = saved;
 }
 
 UT_TEST(test_current_mx_precommit_origin_releases_before_retry)
@@ -4400,6 +5475,10 @@ route_test_reset_public_target_requester(void)
 	if (armed)
 		UT_ASSERT(cluster_gcs_block_test_release_r4_requester_slot());
 	route_seam_reset();
+	requester_top_fxid = InvalidFullTransactionId;
+	requester_publish_state = CLUSTER_CANONICAL_TXN_NONE;
+	memset(&requester_binding, 0, sizeof(requester_binding));
+	requester_owner_drift = 0;
 	memset(&requester_send, 0, sizeof(requester_send));
 	reply_lock_acquire_calls = 0;
 	reply_lock_release_calls = 0;
@@ -5668,13 +6747,13 @@ UT_TEST(test_target_wrapper_denied_and_corrupt_full_never_publish)
 		} else
 			caught = true;
 		PG_exception_stack = saved_stack;
-		UT_ASSERT_EQ(caught, mode != 0);
-		if (mode == 0) {
+		UT_ASSERT_EQ(caught, mode == 2);
+		if (mode != 2) {
 			UT_ASSERT_EQ(result, CLUSTER_CR_BUILD_FAIL_CLOSED);
 			UT_ASSERT_EQ(reason, CLUSTER_CR_BUILD_PROTOCOL);
 		}
 		UT_ASSERT_EQ(requester_send.calls, 1);
-		UT_ASSERT_EQ(requester_send.done_calls, mode == 0 ? 1 : 0);
+		UT_ASSERT_EQ(requester_send.done_calls, mode != 2 ? 1 : 0);
 		UT_ASSERT_EQ(route_seam.enter_calls, 1);
 		UT_ASSERT_EQ(route_seam.leave_calls, 1);
 		UT_ASSERT_EQ(memcmp(page, before, sizeof(page)), 0);
@@ -5861,7 +6940,7 @@ UT_TEST(test_target_wrapper_recheck_drift_keeps_dst_and_canonicalizes_slot)
 UT_TEST(test_request80_routes_stored_proof_to_real_forward96_handler)
 {
 	static const uint8 expected_extension[32]
-		= { 0x01, 0x01, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00,
+		= { 0x04, 0x01, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00,
 			0x00, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x22, 0x22,
 			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
 	ClusterR4CrRequestPayload request = route_test_request80();
@@ -6426,7 +7505,7 @@ UT_TEST(test_request80_sender_mismatch_is_consumed_without_route_mutation)
 
 	request.base.sender_node = UT_HOLDER_NODE;
 	route_seam_reset();
-	UT_ASSERT_EQ(env.payload_length, 80);
+	UT_ASSERT_EQ(env.payload_length, 120);
 	UT_ASSERT(cluster_gcs_block_test_r4_request80(&env, &request));
 	UT_ASSERT_EQ(route_seam.capability_calls, 1);
 	UT_ASSERT_EQ(route_seam.capability_peers[0], UT_REQUESTER_NODE);
@@ -6450,7 +7529,7 @@ UT_TEST(test_request80_reserved_extension_is_consumed_without_route_mutation)
 
 	request.extension.reserved[0] = 1;
 	route_seam_reset();
-	UT_ASSERT_EQ(env.payload_length, 80);
+	UT_ASSERT_EQ(env.payload_length, 120);
 	UT_ASSERT(cluster_gcs_block_test_r4_request80(&env, &request));
 	UT_ASSERT_EQ(route_seam.capability_calls, 1);
 	UT_ASSERT_EQ(route_seam.enter_calls, 1);
@@ -6473,7 +7552,7 @@ UT_TEST(test_request80_epoch_mismatch_is_consumed_without_route_mutation)
 
 	request.base.epoch = UT_FORMATION_EPOCH + 1;
 	route_seam_reset();
-	UT_ASSERT_EQ(env.payload_length, 80);
+	UT_ASSERT_EQ(env.payload_length, 120);
 	UT_ASSERT(cluster_gcs_block_test_r4_request80(&env, &request));
 	UT_ASSERT_EQ(route_seam.capability_calls, 1);
 	UT_ASSERT_EQ(route_seam.enter_calls, 1);
@@ -6496,7 +7575,7 @@ UT_TEST(test_request80_wrong_master_is_consumed_before_snapshot)
 
 	route_seam_reset();
 	route_seam.lookup_master_node = 0;
-	UT_ASSERT_EQ(env.payload_length, 80);
+	UT_ASSERT_EQ(env.payload_length, 120);
 	UT_ASSERT(cluster_gcs_block_test_r4_request80(&env, &request));
 	UT_ASSERT_EQ(route_seam.capability_calls, 1);
 	UT_ASSERT_EQ(route_seam.enter_calls, 1);
@@ -6519,7 +7598,7 @@ UT_TEST(test_request80_snapshot_failure_stops_before_route_arm)
 
 	route_seam_reset();
 	route_seam.snapshot_ok = false;
-	UT_ASSERT_EQ(env.payload_length, 80);
+	UT_ASSERT_EQ(env.payload_length, 120);
 	UT_ASSERT(cluster_gcs_block_test_r4_request80(&env, &request));
 	UT_ASSERT_EQ(route_seam.capability_calls, 1);
 	UT_ASSERT_EQ(route_seam.enter_calls, 1);
@@ -6543,7 +7622,7 @@ UT_TEST(test_request80_arm_full_stops_before_publication)
 
 	route_seam_reset();
 	route_seam.arm_result = GCS_BLOCK_R4_ROUTE_ARM_FULL;
-	UT_ASSERT_EQ(env.payload_length, 80);
+	UT_ASSERT_EQ(env.payload_length, 120);
 	UT_ASSERT(cluster_gcs_block_test_r4_request80(&env, &request));
 	UT_ASSERT_EQ(route_seam.capability_calls, 2);
 	UT_ASSERT_EQ(route_seam.peer_open_calls, 2);
@@ -6569,7 +7648,7 @@ UT_TEST(test_request80_enqueue_refusal_finishes_unadmitted_once)
 	route_seam_reset();
 	route_seam.enqueue_ok = false;
 	route_seam.finish_result = GCS_BLOCK_R4_ROUTE_SEND_RETRYABLE;
-	UT_ASSERT_EQ(env.payload_length, 80);
+	UT_ASSERT_EQ(env.payload_length, 120);
 	UT_ASSERT(cluster_gcs_block_test_r4_request80(&env, &request));
 	UT_ASSERT_EQ(route_seam.capability_calls, 2);
 	UT_ASSERT_EQ(route_seam.peer_open_calls, 2);
@@ -6598,7 +7677,7 @@ UT_TEST(test_request80_final_recheck_failure_leaves_after_one_publication)
 
 	route_seam_reset();
 	route_seam.recheck_ok = false;
-	UT_ASSERT_EQ(env.payload_length, 80);
+	UT_ASSERT_EQ(env.payload_length, 120);
 	UT_ASSERT(cluster_gcs_block_test_r4_request80(&env, &request));
 	UT_ASSERT_EQ(route_seam.capability_calls, 2);
 	UT_ASSERT_EQ(route_seam.peer_open_calls, 2);
@@ -6628,7 +7707,7 @@ UT_TEST(test_forward96_master_mismatch_is_consumed_without_holder_submit)
 	forward.base.master_node = UT_HOLDER_NODE;
 	cluster_node_id = UT_HOLDER_NODE;
 	route_seam_reset();
-	UT_ASSERT_EQ(env.payload_length, 96);
+	UT_ASSERT_EQ(env.payload_length, 136);
 	UT_ASSERT(cluster_gcs_block_test_r4_forward96(&env, &forward));
 	UT_ASSERT_EQ(route_seam.capability_calls, 2);
 	UT_ASSERT_EQ(route_seam.capability_peers[0], UT_MASTER_NODE);
@@ -6657,7 +7736,7 @@ UT_TEST(test_forward96_proof_epoch_mismatch_is_consumed_without_holder_submit)
 	forward.extension.kind.cr.master_authority_generation_le[4] = (uint8)(UT_FORMATION_EPOCH + 1);
 	cluster_node_id = UT_HOLDER_NODE;
 	route_seam_reset();
-	UT_ASSERT_EQ(env.payload_length, 96);
+	UT_ASSERT_EQ(env.payload_length, 136);
 	UT_ASSERT(cluster_gcs_block_test_r4_forward96(&env, &forward));
 	UT_ASSERT_EQ(route_seam.capability_calls, 2);
 	UT_ASSERT_EQ(route_seam.capability_peers[0], UT_MASTER_NODE);
@@ -6719,7 +7798,7 @@ test_kind2_requester_generation_roundtrip(uint32 requested_generation)
 	UT_ASSERT_EQ(requester_send.calls, 1);
 	UT_ASSERT(requester_send.tx_kind2);
 	UT_ASSERT(requester_send.slot_armed);
-	UT_ASSERT_EQ(requester_send.payload_len, sizeof(ClusterR4CrForwardPayload));
+	UT_ASSERT_EQ(requester_send.payload_len, sizeof(ClusterR4InternalForwardPayload));
 	UT_ASSERT_EQ(requester_send.dest_node, UT_MASTER_NODE);
 	UT_ASSERT_EQ(requester_send.tx_forward.base.original_requester_node, UT_REQUESTER_NODE);
 	UT_ASSERT_EQ(requester_send.tx_forward.base.master_node, UT_MASTER_NODE);
@@ -6977,7 +8056,7 @@ UT_TEST(test_kind2_requester_sleep_error_cancels_cv_before_slot_release)
 
 UT_TEST(test_kind2_origin_runs_candidate2_cooperatively_and_ships_exact_status22)
 {
-	ClusterR4CrForwardPayload forward;
+	ClusterR4InternalForwardPayload forward;
 	ClusterICEnvelope env;
 	ClusterTxLocator locator;
 	ClusterTxResolution decoded;
@@ -7099,7 +8178,7 @@ UT_TEST(test_kind2_origin_runs_candidate2_cooperatively_and_ships_exact_status22
 
 UT_TEST(test_kind2_origin_capacity_covers_three_remote_c32_bursts)
 {
-	ClusterR4CrForwardPayload forward;
+	ClusterR4InternalForwardPayload forward;
 	ClusterICEnvelope env;
 	ClusterTxLocator locator;
 	int saved_max_backends = MaxBackends;
@@ -7169,10 +8248,10 @@ UT_TEST(test_kind2_origin_capacity_covers_three_remote_c32_bursts)
 	cluster_node_id = saved_node_id;
 }
 
-static ClusterR4CrForwardPayload
+static ClusterR4InternalForwardPayload
 route_test_undo_forward(uint16 wrap)
 {
-	ClusterR4CrForwardPayload forward;
+	ClusterR4InternalForwardPayload forward;
 	ClusterTxLocator locator;
 	memset(&locator, 0, sizeof(locator));
 	locator.uba = uba_encode(5, 408, 6, 1);
@@ -7195,10 +8274,10 @@ route_test_undo_forward(uint16 wrap)
 	return forward;
 }
 
-static ClusterR4CrForwardPayload
+static ClusterR4InternalForwardPayload
 route_test_tx_forward(uint32 generation)
 {
-	ClusterR4CrForwardPayload forward = route_test_undo_forward(TT_WRAP_INVALID);
+	ClusterR4InternalForwardPayload forward = route_test_undo_forward(TT_WRAP_INVALID);
 
 	forward.base.requester_backend_id = UT_REQUESTER_BACKEND;
 	forward.base.master_node = UT_MASTER_NODE;
@@ -7218,8 +8297,9 @@ UT_TEST(test_seal_two_blocks_new_tx_and_undo_contexts_but_not_original_drain)
 
 	cluster_node_id = UT_MASTER_NODE;
 	for (int domain = 0; domain < 2; domain++) {
-		ClusterR4CrForwardPayload forward = domain == 0 ? route_test_tx_forward(UINT32_MAX)
-														: route_test_undo_forward(TT_WRAP_INVALID);
+		ClusterR4InternalForwardPayload forward = domain == 0
+													  ? route_test_tx_forward(UINT32_MAX)
+													  : route_test_undo_forward(TT_WRAP_INVALID);
 		ClusterICEnvelope env = route_test_envelope(
 			PGRAC_IC_MSG_GCS_BLOCK_FORWARD, UT_REQUESTER_NODE, UT_MASTER_NODE, sizeof(forward));
 
@@ -7261,7 +8341,7 @@ UT_TEST(test_kind2_origin_generation_selection_and_strict_known_negatives)
 	for (variant = 0; variant < 10; variant++) {
 		bool known = variant == 1 || variant == 2;
 		bool positive = variant < 5 && variant != 2;
-		ClusterR4CrForwardPayload forward = route_test_tx_forward(known ? 0 : UINT32_MAX);
+		ClusterR4InternalForwardPayload forward = route_test_tx_forward(known ? 0 : UINT32_MAX);
 		ClusterICEnvelope env = route_test_envelope(
 			PGRAC_IC_MSG_GCS_BLOCK_FORWARD, UT_REQUESTER_NODE, UT_MASTER_NODE, sizeof(forward));
 		ClusterTxLocator locator;
@@ -7320,7 +8400,7 @@ UT_TEST(test_kind2_origin_generation_selection_and_strict_known_negatives)
 
 UT_TEST(test_kind2_origin_backpressure_does_not_reselect_or_duplicate)
 {
-	ClusterR4CrForwardPayload forward = route_test_tx_forward(UINT32_MAX);
+	ClusterR4InternalForwardPayload forward = route_test_tx_forward(UINT32_MAX);
 	ClusterICEnvelope env = route_test_envelope(PGRAC_IC_MSG_GCS_BLOCK_FORWARD, UT_REQUESTER_NODE,
 												UT_MASTER_NODE, sizeof(forward));
 	GcsBlockReplyHeader header;
@@ -7360,7 +8440,7 @@ UT_TEST(test_kind2_origin_backpressure_does_not_reselect_or_duplicate)
 
 UT_TEST(test_kind4_origin_selects_generation_for_cold_holder)
 {
-	ClusterR4CrForwardPayload forward = route_test_undo_forward(TT_WRAP_INVALID);
+	ClusterR4InternalForwardPayload forward = route_test_undo_forward(TT_WRAP_INVALID);
 	ClusterICEnvelope env = route_test_envelope(PGRAC_IC_MSG_GCS_BLOCK_FORWARD, UT_REQUESTER_NODE,
 												UT_MASTER_NODE, sizeof(forward));
 	uint32 generation = 0;
@@ -7399,7 +8479,7 @@ UT_TEST(test_kind4_origin_generation_sample_failure_never_publishes_data)
 
 	cluster_node_id = UT_MASTER_NODE;
 	for (variant = 0; variant < 6; variant++) {
-		ClusterR4CrForwardPayload forward = route_test_undo_forward(TT_WRAP_INVALID);
+		ClusterR4InternalForwardPayload forward = route_test_undo_forward(TT_WRAP_INVALID);
 		ClusterICEnvelope env = route_test_envelope(
 			PGRAC_IC_MSG_GCS_BLOCK_FORWARD, UT_REQUESTER_NODE, UT_MASTER_NODE, sizeof(forward));
 		uint32 generation = UINT32_MAX;
@@ -7442,7 +8522,7 @@ UT_TEST(test_kind4_origin_generation_sample_failure_never_publishes_data)
 
 UT_TEST(test_kind4_origin_error_releases_guard_and_returns_correlated_refusal)
 {
-	ClusterR4CrForwardPayload forward = route_test_undo_forward(TT_WRAP_INVALID);
+	ClusterR4InternalForwardPayload forward = route_test_undo_forward(TT_WRAP_INVALID);
 	ClusterICEnvelope env = route_test_envelope(PGRAC_IC_MSG_GCS_BLOCK_FORWARD, UT_REQUESTER_NODE,
 												UT_MASTER_NODE, sizeof(forward));
 	int saved_node = cluster_node_id;
@@ -7467,7 +8547,7 @@ UT_TEST(test_kind4_origin_error_releases_guard_and_returns_correlated_refusal)
 
 UT_TEST(test_kind4_origin_backpressure_retains_same_proven_page_without_reacquiring)
 {
-	ClusterR4CrForwardPayload forward = route_test_undo_forward(TT_WRAP_INVALID);
+	ClusterR4InternalForwardPayload forward = route_test_undo_forward(TT_WRAP_INVALID);
 	ClusterICEnvelope env = route_test_envelope(PGRAC_IC_MSG_GCS_BLOCK_FORWARD, UT_REQUESTER_NODE,
 												UT_MASTER_NODE, sizeof(forward));
 	GcsBlockReplyHeader first_header;
@@ -7514,7 +8594,7 @@ UT_TEST(test_kind4_origin_requires_exact_current_open_and_internal_shape)
 	int variant;
 	cluster_node_id = UT_MASTER_NODE;
 	for (variant = 0; variant < 12; variant++) {
-		ClusterR4CrForwardPayload forward = route_test_undo_forward(TT_WRAP_INVALID);
+		ClusterR4InternalForwardPayload forward = route_test_undo_forward(TT_WRAP_INVALID);
 		ClusterICEnvelope env = route_test_envelope(
 			PGRAC_IC_MSG_GCS_BLOCK_FORWARD, UT_REQUESTER_NODE, UT_MASTER_NODE, sizeof(forward));
 		int i;
@@ -7578,7 +8658,7 @@ UT_TEST(test_kind4_origin_requires_exact_current_open_and_internal_shape)
 
 UT_TEST(test_kind4_origin_reuses_owned_data_tt_data_and_returns_internal_page)
 {
-	ClusterR4CrForwardPayload forward;
+	ClusterR4InternalForwardPayload forward;
 	ClusterICEnvelope env;
 	ClusterTxLocator locator;
 	int saved_node_id = cluster_node_id;
@@ -7636,6 +8716,189 @@ UT_TEST(test_kind4_origin_reuses_owned_data_tt_data_and_returns_internal_page)
 		UT_ASSERT_EQ(cluster_gcs_block_test_r4_tx_origin_context_count(), 0);
 	}
 	cluster_node_id = saved_node_id;
+}
+
+static void
+prepare_peer_origin(ClusterICEnvelope *env_out, ClusterR4OperationForwardPayload *frame_out)
+{
+	ClusterR4InternalForwardPayload forward = { 0 };
+	ClusterR4OperationForwardPayload frame;
+	ClusterR4OperationRequest request = { 0 };
+	ClusterR4OperationContextWire wire;
+	ClusterICEnvelope env;
+	ClusterTxLocator locator = { 0 };
+
+	cluster_node_id = UT_MASTER_NODE;
+	route_seam_reset();
+	peer_origin_enabled = true;
+	peer_origin_missing_full = false;
+	peer_release_fail_at = 0;
+	peer_discover_calls = peer_copy_calls = 0;
+	route_seam.raw_send_result = CLUSTER_IC_SEND_DONE;
+	locator.uba = uba_encode(5, 408, 6, 1);
+	locator.xid = 798;
+	locator.tt_wrap = TT_WRAP_INVALID;
+	locator.itl_kind = ITL_FLAG_ACTIVE;
+	locator.itl_slot_index = 3;
+	forward.base.request_id = 262145;
+	forward.base.epoch = UT_FORMATION_EPOCH;
+	forward.base.tag = GcsBlockUndoFetchTagMake(5, 408);
+	forward.base.original_requester_node = UT_REQUESTER_NODE;
+	forward.base.requester_backend_id = UT_R4_INTERNAL_ENDPOINT;
+	forward.base.master_node = UT_REQUESTER_NODE;
+	forward.base.transition_id = PCM_TRANS_N_TO_S;
+	forward.base.reserved_0[6] = CLUSTER_R4_FORWARD_EXTENDED;
+	GcsBlockForwardPayloadSetExpectedPiWatermarkScn(&forward.base, 100);
+	UT_ASSERT(ClusterR4ForwardExtensionSetLocatorGeneration(
+		&forward.extension, CLUSTER_R4_WIRE_UNDO_DATA_FETCH, &locator, 9));
+	request.tag = route_test_tag();
+	request.head.xid = locator.xid;
+	request.head.flags = locator.itl_kind;
+	request.head.undo_segment_head = locator.uba;
+	request.head.write_scn = 101;
+	UT_ASSERT(ClusterR4OperationContextEncode(&wire, &request));
+	memcpy(frame.bytes, &forward, sizeof(forward));
+	memcpy(frame.bytes + sizeof(forward), &wire, sizeof(wire));
+	env = route_test_envelope(PGRAC_IC_MSG_GCS_BLOCK_FORWARD, UT_REQUESTER_NODE, UT_MASTER_NODE,
+							  sizeof(frame));
+	*env_out = env;
+	*frame_out = frame;
+}
+
+UT_TEST(test_operation_forward196_enters_original_three_phase_origin)
+{
+	ClusterICEnvelope env;
+	ClusterR4OperationForwardPayload frame;
+	int saved_node = cluster_node_id;
+	prepare_peer_origin(&env, &frame);
+	cluster_gcs_handle_block_forward_envelope(&env, &frame);
+	UT_ASSERT_EQ(cluster_gcs_block_test_r4_tx_origin_context_count(), 1);
+	UT_ASSERT_EQ(route_seam.enter_calls, 1);
+	UT_ASSERT(cluster_gcs_block_test_r4_forward96(&env, &frame));
+	UT_ASSERT_EQ(route_seam.enter_calls, 1);
+	for (unsigned i = 0; i < 4; i++)
+		cluster_gcs_block_test_r4_tx_origin_drain();
+	UT_ASSERT_EQ(cluster_gcs_block_test_r4_tx_origin_context_count(), 0);
+	UT_ASSERT_EQ(route_seam.candidate_acquire_begin_calls, 3);
+	UT_ASSERT_EQ(route_seam.candidate_release_begin_calls, 3);
+	UT_ASSERT_EQ(peer_discover_calls, 1);
+	UT_ASSERT_EQ(peer_copy_calls, 1);
+	UT_ASSERT_EQ(route_seam.raw_send_payload_len, CLUSTER_R4_OPERATION_REPLY_SIZE);
+	UT_ASSERT_EQ(route_seam.raw_send_header.status, GCS_BLOCK_REPLY_R4_UNDO_DATA_RESULT);
+	UT_ASSERT_EQ(
+		route_seam.raw_send_header.checksum,
+		ClusterR4OperationChecksum(route_seam.raw_send_page, &peer_sent_auth, &peer_sent_proof));
+	{
+		ClusterR4PeerOperationProof peer;
+		UT_ASSERT(ClusterR4PeerOperationDecode(&peer_sent_proof, &peer));
+		UT_ASSERT_EQ(peer.flags, CLUSTER_R4_OPERATION_ORDERED | CLUSTER_R4_OPERATION_CHILD);
+	}
+	{
+		struct {
+			GcsBlockReplyHeader header;
+			char page[BLCKSZ];
+			ClusterGcsUndoAuthTrailer auth;
+			ClusterR4PeerOperationWire proof;
+		} reply;
+		reply.header = route_seam.raw_send_header;
+		memcpy(reply.page, route_seam.raw_send_page, BLCKSZ);
+		reply.auth = peer_sent_auth;
+		reply.proof = peer_sent_proof;
+		env = route_test_envelope(PGRAC_IC_MSG_GCS_BLOCK_REPLY, UT_MASTER_NODE, UT_REQUESTER_NODE,
+								  sizeof(reply));
+		cluster_node_id = UT_REQUESTER_NODE;
+		cluster_gcs_handle_block_reply_envelope(&env, &reply);
+		UT_ASSERT_EQ(route_seam.foreign_undo_land_calls, 1);
+		UT_ASSERT_EQ(route_seam.foreign_undo_env.payload_length, CLUSTER_R4_OPERATION_REPLY_SIZE);
+		UT_ASSERT_EQ(memcmp(route_seam.foreign_undo_page, reply.page, BLCKSZ), 0);
+	}
+	peer_origin_enabled = false;
+	cluster_node_id = saved_node;
+}
+
+/* A queued positive result must never survive a conflicting body. */
+UT_TEST(test_peer_operation_conflicts_and_failed_release_never_publish_proof)
+{
+	int saved_node = cluster_node_id;
+	for (unsigned variant = 0; variant < 5; variant++) {
+		ClusterICEnvelope env;
+		ClusterR4OperationForwardPayload frame;
+		prepare_peer_origin(&env, &frame);
+		route_seam.raw_send_result = CLUSTER_IC_SEND_NOT_ADMITTED;
+		cluster_gcs_handle_block_forward_envelope(&env, &frame);
+		if (variant == 3)
+			peer_origin_missing_full = true;
+		if (variant == 4)
+			peer_release_fail_at = 3;
+		for (unsigned i = 0; i < 4; i++)
+			cluster_gcs_block_test_r4_tx_origin_drain();
+		UT_ASSERT_EQ(cluster_gcs_block_test_r4_tx_origin_context_count(), 1);
+		UT_ASSERT_EQ(route_seam.candidate_acquire_begin_calls, 3);
+		if (variant < 3) {
+			UT_ASSERT_EQ(route_seam.raw_send_payload_len, CLUSTER_R4_OPERATION_REPLY_SIZE);
+			if (variant == 0)
+				frame.bytes[96 + 8] ^= 1; /* valid different target */
+			if (variant == 1)
+				frame.bytes[96] ^= 1; /* malformed context */
+			if (variant == 2) {
+				ClusterR4InternalForwardPayload prefix;
+				memcpy(&prefix, &frame, sizeof(prefix));
+				prefix.base.reserved_0[0] = 1;
+				memcpy(&frame, &prefix, sizeof(prefix));
+			}
+			cluster_gcs_handle_block_forward_envelope(&env, &frame);
+			UT_ASSERT_EQ(route_seam.enter_calls, 1);
+		}
+		route_seam.raw_send_result = CLUSTER_IC_SEND_DONE;
+		cluster_gcs_block_test_r4_tx_origin_drain();
+		UT_ASSERT_EQ(route_seam.raw_send_payload_len, GCS_BLOCK_REPLY_PAYLOAD_TOTAL_SIZE);
+		UT_ASSERT(GcsBlockReplyStatusIsR4Refusal(route_seam.raw_send_header.status));
+		{
+			char zero[BLCKSZ] = { 0 };
+			UT_ASSERT_EQ(memcmp(route_seam.raw_send_page, zero, BLCKSZ), 0);
+		}
+		UT_ASSERT_EQ(cluster_gcs_block_test_r4_tx_origin_context_count(), 0);
+		UT_ASSERT_EQ(route_seam.candidate_acquire_begin_calls, 3);
+		UT_ASSERT_EQ(route_seam.leave_calls, 1);
+	}
+	peer_origin_enabled = peer_origin_missing_full = false;
+	peer_release_fail_at = 0;
+	cluster_node_id = saved_node;
+}
+
+UT_TEST(test_peer_operation_backpressure_rotation_forgets_original_context)
+{
+	int saved_node = cluster_node_id;
+	for (unsigned variant = 0; variant < 4; variant++) {
+		ClusterICEnvelope env;
+		ClusterR4OperationForwardPayload frame;
+		ClusterR4PeerOperationWire original;
+		int sends;
+		prepare_peer_origin(&env, &frame);
+		route_seam.raw_send_result = CLUSTER_IC_SEND_NOT_ADMITTED;
+		cluster_gcs_handle_block_forward_envelope(&env, &frame);
+		for (unsigned i = 0; i < 4; i++)
+			cluster_gcs_block_test_r4_tx_origin_drain();
+		original = peer_sent_proof;
+		sends = route_seam.raw_send_calls;
+		UT_ASSERT_EQ(cluster_gcs_block_test_r4_tx_origin_context_count(), 1);
+		if (variant == 0)
+			route_seam.recheck_ok = false;
+		if (variant == 1)
+			route_seam.capability_ok = false;
+		if (variant == 2)
+			route_test_epoch++;
+		route_seam.raw_send_result = CLUSTER_IC_SEND_DONE;
+		cluster_gcs_block_test_r4_tx_origin_drain();
+		UT_ASSERT_EQ(cluster_gcs_block_test_r4_tx_origin_context_count(), 0);
+		UT_ASSERT_EQ(route_seam.candidate_acquire_begin_calls, 3);
+		UT_ASSERT_EQ(route_seam.candidate_release_begin_calls, 3);
+		UT_ASSERT_EQ(route_seam.leave_calls, 1);
+		UT_ASSERT_EQ(route_seam.raw_send_calls, sends + (variant == 3));
+		UT_ASSERT_EQ(memcmp(&original, &peer_sent_proof, sizeof(original)), 0);
+	}
+	peer_origin_enabled = false;
+	cluster_node_id = saved_node;
 }
 
 UT_TEST(test_internal_origin_refusals_do_not_enter_backend_reply_table)
@@ -7717,10 +8980,322 @@ UT_TEST(test_native_retry_trace_samples_owner_generation_and_clears)
 	ClusterPcmOwnArray = saved_own; NBuffers = saved_buffers;
 }
 
-int
-main(void)
+static void
+route_test_set_requester_owner(void)
 {
-	UT_PLAN(157);
+	requester_top_fxid = FullTransactionIdFromEpochAndXid(9, 100);
+	requester_publish_state = CLUSTER_CANONICAL_TXN_PUBLISHED;
+	requester_binding = (ClusterCanonicalTxnBinding){
+		.segment_id = (uint32)cluster_node_id * CLUSTER_UNDO_SEGS_PER_INSTANCE + 1,
+		.segment_generation = 23,
+		.xid = 100,
+		.slot_offset = 3,
+		.slot_wrap = 8,
+		.origin_instance = cluster_node_id + 1,
+		.publish_state = CLUSTER_CANONICAL_TXN_PUBLISHED,
+		.active_lsn = 123
+	};
+}
+
+UT_TEST(test_owner_dispatch_captures_exact_binding_or_explicit_no_owner)
+{
+	int saved_node = cluster_node_id;
+
+	cluster_node_id = UT_REQUESTER_NODE;
+	for (int mode = 0; mode < 3; mode++) {
+		char page[BLCKSZ];
+		ClusterR4CrOwnerChallenge owner;
+		ClusterCrBuildReason reason;
+
+		route_test_reset_public_target_requester();
+		if (mode != 0)
+			route_test_set_requester_owner();
+		if (mode == 1)
+			requester_publish_state = CLUSTER_CANONICAL_TXN_NONE;
+		memset(page, 0xa7, sizeof(page));
+		UT_ASSERT_EQ(
+			cluster_gcs_block_cr_fetch_and_wait(route_test_tag(), UT_READ_SCN, page, &reason),
+			CLUSTER_CR_BUILD_FULL);
+		UT_ASSERT_EQ(reason, CLUSTER_CR_BUILD_NONE);
+		UT_ASSERT_EQ(requester_send.calls, 1);
+		UT_ASSERT(ClusterR4CrOwnerWireGet(&requester_send.request.requester_owner, &owner));
+		UT_ASSERT_EQ(owner.flags, mode == 2 ? CLUSTER_R4_CR_OWNER_PRESENT : 0);
+		if (mode == 2) {
+			UT_ASSERT(FullTransactionIdEquals(owner.top_fxid, requester_top_fxid));
+			UT_ASSERT_EQ(owner.segment_id, requester_binding.segment_id);
+			UT_ASSERT_EQ(owner.segment_generation, requester_binding.segment_generation);
+			UT_ASSERT_EQ(owner.slot_offset, requester_binding.slot_offset);
+			UT_ASSERT_EQ(owner.slot_wrap, requester_binding.slot_wrap);
+			UT_ASSERT_EQ(owner.active_lsn, requester_binding.active_lsn);
+			UT_ASSERT_EQ(owner.origin_instance, requester_binding.origin_instance);
+		}
+		UT_ASSERT_EQ(memcmp(page, requester_send.reply_page, BLCKSZ), 0);
+		route_test_assert_public_target_slot_is_canonical();
+	}
+	route_test_reset_public_target_requester();
+	cluster_node_id = saved_node;
+}
+
+UT_TEST(test_owner_dispatch_partial_or_invalid_publication_never_sends)
+{
+	int saved_node = cluster_node_id;
+
+	cluster_node_id = UT_REQUESTER_NODE;
+	for (int fault = 0; fault < 8; fault++) {
+		char page[BLCKSZ], before[BLCKSZ];
+		ClusterCrBuildReason reason;
+
+		route_test_reset_public_target_requester();
+		route_test_set_requester_owner();
+		switch (fault) {
+		case 0:
+			requester_publish_state = CLUSTER_CANONICAL_TXN_RESERVED;
+			break;
+		case 1:
+			requester_publish_state = CLUSTER_CANONICAL_TXN_PUBLISHING;
+			break;
+		case 2:
+			requester_publish_state = CLUSTER_CANONICAL_TXN_FAILED;
+			break;
+		case 3:
+			requester_binding.active_lsn = InvalidXLogRecPtr;
+			break;
+		case 4:
+			requester_binding.reserved16 = 1;
+			break;
+		case 5:
+			requester_binding.xid++;
+			break;
+		case 6:
+			requester_binding.origin_instance++;
+			break;
+		case 7:
+			requester_binding.publish_state = CLUSTER_CANONICAL_TXN_NONE;
+			break;
+		}
+		memset(page, 0xa7, sizeof(page));
+		memcpy(before, page, sizeof(page));
+		UT_ASSERT_EQ(
+			cluster_gcs_block_cr_fetch_and_wait(route_test_tag(), UT_READ_SCN, page, &reason),
+			CLUSTER_CR_BUILD_FAIL_CLOSED);
+		UT_ASSERT_EQ(reason, CLUSTER_CR_BUILD_PROTOCOL);
+		UT_ASSERT_EQ(requester_send.calls, 0);
+		UT_ASSERT_EQ(memcmp(page, before, BLCKSZ), 0);
+		UT_ASSERT_EQ(route_seam.enter_calls, route_seam.leave_calls);
+		route_test_assert_public_target_slot_is_canonical();
+	}
+	route_test_reset_public_target_requester();
+	cluster_node_id = saved_node;
+}
+
+UT_TEST(test_owner_full_is_not_consumed_after_top_or_receipt_drift)
+{
+	int saved_node = cluster_node_id;
+
+	cluster_node_id = UT_REQUESTER_NODE;
+	for (int drift = 1; drift <= 3; drift++) {
+		char page[BLCKSZ], before[BLCKSZ];
+		ClusterCrBuildReason reason;
+
+		route_test_reset_public_target_requester();
+		route_test_set_requester_owner();
+		requester_owner_drift = drift;
+		memset(page, 0xa7, sizeof(page));
+		memcpy(before, page, sizeof(page));
+		UT_ASSERT_EQ(
+			cluster_gcs_block_cr_fetch_and_wait(route_test_tag(), UT_READ_SCN, page, &reason),
+			CLUSTER_CR_BUILD_FAIL_CLOSED);
+		UT_ASSERT_EQ(reason, CLUSTER_CR_BUILD_PROTOCOL);
+		UT_ASSERT_EQ(requester_send.calls, 1);
+		UT_ASSERT_EQ(memcmp(page, before, BLCKSZ), 0);
+		UT_ASSERT_EQ(route_seam.enter_calls, route_seam.leave_calls);
+		route_test_assert_public_target_slot_is_canonical();
+	}
+	route_test_reset_public_target_requester();
+	cluster_node_id = saved_node;
+}
+
+#include "test_cluster_r4_forward_ingress_boundaries.inc"
+
+/* Exercise the registered ingress, where CR and CTRC now share a length.
+ * A length-only CTRC claim must not swallow the original CR route/challenge. */
+UT_TEST(test_registered_forward_ingress_delivers_cr_owner_challenge)
+{
+	int saved_node = cluster_node_id;
+
+	cluster_node_id = UT_HOLDER_NODE;
+	for (int mode = 0; mode < 2; mode++) {
+		ClusterR4CrForwardPayload forward = route_test_forward96();
+		ClusterICEnvelope env = route_test_envelope(PGRAC_IC_MSG_GCS_BLOCK_FORWARD, UT_MASTER_NODE,
+													UT_HOLDER_NODE, sizeof(forward));
+		ClusterR4CrOwnerChallenge owner = { 0 };
+
+		if (mode == 1) {
+			owner.top_fxid = FullTransactionIdFromEpochAndXid(9, 100);
+			owner.active_lsn = 123;
+			owner.segment_id = UT_REQUESTER_NODE * CLUSTER_UNDO_SEGS_PER_INSTANCE + 1;
+			owner.segment_generation = 23;
+			owner.top_xid = 100;
+			owner.slot_offset = 3;
+			owner.slot_wrap = 8;
+			owner.origin_instance = UT_REQUESTER_NODE + 1;
+			owner.publish_state = CLUSTER_CANONICAL_TXN_PUBLISHED;
+			owner.flags = CLUSTER_R4_CR_OWNER_PRESENT;
+		}
+		UT_ASSERT(ClusterR4CrOwnerWireSet(&forward.requester_owner, &owner));
+		route_seam_reset();
+		route_ctrc_decode_calls = 0;
+		cluster_gcs_handle_block_forward_envelope(&env, &forward);
+		UT_ASSERT_EQ(route_seam.holder_submit_calls, 1);
+		UT_ASSERT_EQ(memcmp(&route_seam.submitted_forward, &forward, sizeof(forward)), 0);
+		UT_ASSERT_EQ(route_seam.enter_calls, 1);
+		UT_ASSERT_EQ(route_seam.leave_calls, 1);
+		UT_ASSERT_EQ(route_ctrc_decode_calls, 0);
+	}
+	cluster_node_id = saved_node;
+}
+
+UT_TEST(test_registered_forward_ingress_keeps_foreign_or_malformed_frames_closed)
+{
+	int saved_node = cluster_node_id;
+
+	cluster_node_id = UT_HOLDER_NODE;
+	for (int fault = 0; fault < 6; fault++) {
+		ClusterR4CrForwardPayload forward = route_test_forward96();
+		ClusterICEnvelope env = route_test_envelope(PGRAC_IC_MSG_GCS_BLOCK_FORWARD, UT_MASTER_NODE,
+													UT_HOLDER_NODE, sizeof(forward));
+		uint8 *bytes = (uint8 *)&forward;
+
+		if (fault < 3) {
+			bytes[62] = fault == 1 ? 2 : 1;
+			bytes[63] = fault == 2 ? 12 : 11;
+		} else if (fault == 3)
+			bytes[64] = 1;
+		else if (fault == 4)
+			env.msg_type = PGRAC_IC_MSG_GCS_BLOCK_REPLY;
+		else
+			env.payload_length--;
+		route_seam_reset();
+		route_ctrc_decode_calls = 0;
+		cluster_gcs_handle_block_forward_envelope(&env, &forward);
+		UT_ASSERT_EQ(route_seam.holder_submit_calls, 0);
+		/* The existing R4 handler acquires its token before decoding the
+		 * extension; malformed frames must still release it without work. */
+		UT_ASSERT_EQ(route_seam.enter_calls, fault >= 1 && fault <= 3 ? 1 : 0);
+		UT_ASSERT_EQ(route_seam.leave_calls, route_seam.enter_calls);
+		UT_ASSERT_EQ(route_seam.raw_send_calls, 0);
+		UT_ASSERT_EQ(route_ctrc_decode_calls, fault == 0 ? 1 : 0);
+	}
+	cluster_node_id = saved_node;
+}
+
+UT_TEST(test_peer_full_registered_landing_rejects_corrupt_stale_replayed_and_cancelled_frames)
+{
+	TestPeerFullFrame original, frame;
+	FILE *producer = popen("./test_cluster_r4_tx_outcome --peer-full-proof-fixture | "
+						   "./test_cluster_r4_slot_reservation --peer-full-frame-fixture",
+						   "r");
+	bool received = producer != NULL && fread(&original, sizeof(original), 1, producer) == 1;
+	int rc = producer != NULL ? pclose(producer) : -1;
+	int saved_node = cluster_node_id;
+	UT_ASSERT(received && rc == 0);
+	if (!received || rc != 0)
+		return;
+	for (unsigned fault = 0; fault < 11; fault++) {
+		ClusterICEnvelope env;
+		GcsBlockReplyHeader *header;
+		ClusterR4ProjectionWire *wire;
+		ClusterR4ProjectionBinding binding;
+		ClusterR4ProjectionScratch result = { 0 };
+		PGAlignedBlock page;
+		GcsBlockReplyHeader landed;
+		bool terminal;
+		uint64 drops;
+		frame = original;
+		header = (GcsBlockReplyHeader *)frame.bytes;
+		wire = (ClusterR4ProjectionWire *)(frame.bytes + CLUSTER_R4_CR_REPLY_PAYLOAD_SIZE);
+		route_seam_reset();
+		cluster_node_id = 2;
+		UT_ASSERT(cluster_gcs_block_test_arm_r4_reply_slot(header->request_id, header->epoch, 1,
+														   header->transition_id, 1));
+		UT_ASSERT(cluster_gcs_block_test_bind_r4_projection_request(&frame.fixture.tag,
+																	frame.fixture.read_scn, 12));
+		env = route_test_envelope(PGRAC_IC_MSG_GCS_BLOCK_REPLY, 3, 2, frame.length);
+		UT_ASSERT(ClusterR4ProjectionDecode(wire, header, frame.bytes + 48, frame.bytes + 8240,
+											&binding));
+		if (fault == 1)
+			wire->bytes[12] ^= 1;
+		if (fault == 2)
+			env.payload_length--;
+		if (fault == 3)
+			binding.tag.relNumber++;
+		if (fault == 4)
+			binding.read_scn++;
+		if (fault == 5)
+			binding.holder = 0;
+		if (fault == 6)
+			binding.activation_generation = ++binding.admission_generation;
+		if (fault == 7)
+			binding.requester = 1;
+		if (fault >= 3 && fault <= 7)
+			UT_ASSERT(ClusterR4ProjectionSeal(wire, ClusterR4OperationRead(wire->bytes + 8, 2),
+											  &binding, header, frame.bytes + 48));
+		if (fault == 8)
+			UT_ASSERT(cluster_gcs_block_test_release_r4_requester_slot());
+		cluster_gcs_handle_block_reply_envelope(&env, frame.bytes);
+		if (fault == 9)
+			cluster_gcs_handle_block_reply_envelope(&env, frame.bytes);
+		if (fault == 10) {
+			UT_ASSERT(cluster_gcs_block_test_copy_r4_projection(page.data, &result));
+			ClusterR4ProjectionForget(&result);
+			cluster_gcs_handle_block_reply_envelope(&env, frame.bytes);
+		}
+		UT_ASSERT_EQ(
+			cluster_gcs_block_test_snapshot_r4_reply_slot(&landed, page.data, &terminal, &drops),
+			fault != 8 && fault != 10);
+		drops = cluster_gcs_get_block_stale_reply_drop_count();
+		UT_ASSERT_EQ(cluster_gcs_block_test_copy_r4_projection(page.data, &result), fault == 0);
+		UT_ASSERT_EQ(result.valid, fault == 0);
+		UT_ASSERT_EQ(drops, fault == 0 ? 0 : 1);
+	}
+	cluster_node_id = saved_node;
+}
+
+static int
+peer_projection_land(FILE *input, FILE *output)
+{
+	TestPeerFullFrame frame;
+	ClusterICEnvelope env;
+	GcsBlockReplyHeader *header;
+	if (fread(&frame, sizeof(frame), 1, input) != 1
+		|| frame.length != CLUSTER_R4_CR_FULL_PAYLOAD_SIZE)
+		return 1;
+	header = (GcsBlockReplyHeader *)frame.bytes;
+	route_seam_reset();
+	cluster_node_id = 2;
+	if (!cluster_gcs_block_test_arm_r4_reply_slot(header->request_id, header->epoch, 1,
+												  header->transition_id, 1))
+		return 1;
+	if (!cluster_gcs_block_test_bind_r4_projection_request(&frame.fixture.tag,
+														   frame.fixture.read_scn, 12))
+		return 1;
+	env = route_test_envelope(PGRAC_IC_MSG_GCS_BLOCK_REPLY, 3, 2, frame.length);
+	cluster_gcs_handle_block_reply_envelope(&env, frame.bytes);
+	if (!cluster_gcs_block_test_copy_r4_projection(frame.fixture.full.data,
+												   &frame.fixture.projection)
+		|| ut_failed_count != 0)
+		return 1;
+	return fwrite(&frame.fixture, sizeof(frame.fixture), 1, output) == 1 ? 0 : 1;
+}
+
+#include "test_cluster_mx_exact_cold_route.inc"
+
+int
+main(int argc, char **argv)
+{
+	if (argc == 2 && strcmp(argv[1], "--peer-full-land-fixture") == 0)
+		return peer_projection_land(stdin, stdout);
+	UT_PLAN(180);
 	UT_RUN(test_native_retry_trace_samples_owner_generation_and_clears);
 	UT_RUN(test_current_mx_updater_precommit_final_release_failure_is_unknown);
 	UT_RUN(test_current_mx_origin_retry_keeps_unknown_release_and_deadline_fences);
@@ -7847,6 +9422,9 @@ main(void)
 	UT_RUN(test_kind2_origin_runs_candidate2_cooperatively_and_ships_exact_status22);
 	UT_RUN(test_kind2_origin_capacity_covers_three_remote_c32_bursts);
 	UT_RUN(test_kind4_origin_reuses_owned_data_tt_data_and_returns_internal_page);
+	UT_RUN(test_operation_forward196_enters_original_three_phase_origin);
+	UT_RUN(test_peer_operation_conflicts_and_failed_release_never_publish_proof);
+	UT_RUN(test_peer_operation_backpressure_rotation_forgets_original_context);
 	UT_RUN(test_internal_origin_refusals_do_not_enter_backend_reply_table);
 	UT_RUN(test_kind4_origin_error_releases_guard_and_returns_correlated_refusal);
 	UT_RUN(test_kind4_origin_backpressure_retains_same_proven_page_without_reacquiring);
@@ -7878,6 +9456,35 @@ main(void)
 	UT_RUN(test_read_image_full_holder_change_returns_outer_reobserve);
 	UT_RUN(test_undo_full_with_content_lock_honors_cancel_before_admission);
 	UT_RUN(test_undo_full_with_content_lock_honors_termination_before_admission);
+	UT_RUN(test_owner_dispatch_captures_exact_binding_or_explicit_no_owner);
+	UT_RUN(test_owner_dispatch_partial_or_invalid_publication_never_sends);
+	UT_RUN(test_owner_full_is_not_consumed_after_top_or_receipt_drift);
+	UT_RUN(test_registered_forward_ingress_delivers_cr_owner_challenge);
+	UT_RUN(test_registered_forward_ingress_keeps_foreign_or_malformed_frames_closed);
+	UT_RUN(test_peer_full_registered_landing_rejects_corrupt_stale_replayed_and_cancelled_frames);
+	UT_RUN(test_current_mx_v6_origin_and_negative_reply_are_paired);
+	UT_RUN(test_current_mx_v6_forward_rejects_malformed_without_raw_fallback);
+	UT_RUN(test_current_mx_v6_requester_landing_and_rejection);
+	UT_RUN(test_current_mx_v6_origin_positive_conflict_and_release);
+	UT_RUN(test_current_mx_v6_exact_request_never_uses_raw_sampler);
+	UT_RUN(test_current_mx_v6_exact_origin_qualifies_before_reply);
+	UT_RUN(test_exact_cold_A_and_B_share_one_read_per_drain);
+	UT_RUN(test_exact_cold_failure_and_error_never_publish_A);
+	UT_RUN(test_exact_cold_post_load_scope_drift_is_unknown);
+	UT_RUN(test_current_mx_v6_exact_updater_a_before_independent_b);
+	UT_RUN(test_current_mx_v6_exact_active_discard_and_grant_polarity);
+	UT_RUN(test_current_mx_v6_exact_release_and_conflict_do_not_publish_a_only);
+	UT_RUN(test_current_mx_v6_exact_and_top_cohort_keeps_every_ordinal);
+	UT_RUN(test_current_mx_v6_wait_error_cancels_cv_and_clears_slot);
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;
 }
+
+/* The separate foreign-MX range transport is outside this fixture. */
+bool
+cluster_mx_range_transport_candidate(const void *wire pg_attribute_unused(),
+ uint32 bytes pg_attribute_unused(), uint8 type pg_attribute_unused()) { return false; }
+bool
+cluster_mx_range_transport_route(const void *wire pg_attribute_unused(),
+ uint32 bytes pg_attribute_unused(), uint8 type pg_attribute_unused(),
+ ClusterMxRangeRoute *route pg_attribute_unused(), BufferTag *tag pg_attribute_unused()) { abort(); }

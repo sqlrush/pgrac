@@ -53,6 +53,7 @@
 #include "cluster/cluster_recovery_merge.h"		/* spec-4.5a G6: materialized authority gate */
 #include "cluster/cluster_remote_xact.h"		/* spec-4.5a G6: wrap-checked authority */
 #include "cluster/cluster_runtime_visibility.h" /* spec-6.12i CP3: active-runtime resolve */
+#include "cluster/cluster_savepoint_reader.h"
 #include "cluster/cluster_subtrans.h"			/* SUBCOMMITTED parent follow */
 #include "cluster/cluster_tt_local.h"
 #include "cluster/cluster_tt_durable.h"			/* spec-4.8 D2 remote_active_failclosed counter */
@@ -1294,6 +1295,383 @@ vis_scratch_self_proven(const ClusterUndoTTSlotRef *ref, const ClusterTxLocator 
 		&& binding.publish_state == CLUSTER_CANONICAL_TXN_PUBLISHED
 		&& binding.reserved16 == 0 && !XLogRecPtrIsInvalid(binding.active_lsn)
 		&& cluster_epoch_get_current() == epoch;
+}
+
+/* UPDATE creation and modification use different physical targets. */
+static bool
+vis_scratch_update_operation_target(HeapTuple tuple, const BufferTag *tag, ClusterVisXidKind which,
+									const UndoRecordHeader *record, const char *body)
+{
+	UndoUpdatePayload update;
+	HeapTupleHeaderData old;
+	OffsetNumber offset = ItemPointerGetOffsetNumber(&tuple->t_self);
+
+	memcpy(&update, body, sizeof(update));
+	if (update.old_tuple_length < SizeofHeapTupleHeader)
+		return false;
+	memcpy(&old, body + update.old_tuple_offset, SizeofHeapTupleHeader);
+	if (old.t_hoff < SizeofHeapTupleHeader || old.t_hoff > update.old_tuple_length)
+		return false;
+	if (which == CLUSTER_VIS_XMIN)
+		return update.new_block == tag->blockNum && update.new_offset == offset;
+	return which == CLUSTER_VIS_XMAX_UPDATE && record->target_block == tag->blockNum
+		   && record->target_offset == offset && update.old_tuple_length == tuple->t_len
+		   && HeapTupleHeaderGetRawXmin(&old) == HeapTupleHeaderGetRawXmin(tuple->t_data);
+}
+
+/* Match a normal tuple to the exact head's operation-specific target role. */
+static bool
+vis_scratch_operation_target(Page page, HeapTuple tuple, const BufferTag *tag,
+							 ClusterVisXidKind which, TransactionId raw_xid,
+							 const UndoRecordHeader *record)
+{
+	OffsetNumber offset = ItemPointerGetOffsetNumber(&tuple->t_self);
+	PageHeader header = (PageHeader)page;
+	ItemId item;
+	const char *body = (const char *)record + sizeof(*record);
+	bool old_target;
+
+	if (tag == NULL || ItemPointerGetBlockNumber(&tuple->t_self) != tag->blockNum
+		|| offset < FirstOffsetNumber || offset > PageGetMaxOffsetNumber(page)
+		|| record->xid != raw_xid)
+		return false;
+	item = PageGetItemId(page, offset);
+	if (!ItemIdIsNormal(item) || ItemIdGetLength(item) != tuple->t_len
+		|| ItemIdGetOffset(item) < header->pd_upper
+		|| (size_t)ItemIdGetOffset(item) + tuple->t_len > header->pd_special
+		|| PageGetItem(page, item) != (Item)tuple->t_data)
+		return false;
+	if (record->record_type == UNDO_RECORD_UPDATE)
+		return vis_scratch_update_operation_target(tuple, tag, which, record, body);
+	old_target = record->target_block == tag->blockNum && record->target_offset == offset;
+	if (which == CLUSTER_VIS_XMIN && record->record_type == UNDO_RECORD_INSERT) {
+		UndoInsertPayload inserted;
+
+		memcpy(&inserted, body, sizeof(inserted));
+		return old_target && inserted.inserted_tuple_len == tuple->t_len;
+	}
+	if (which == CLUSTER_VIS_XMAX_UPDATE && record->record_type == UNDO_RECORD_DELETE) {
+		UndoDeletePayload deleted;
+		HeapTupleHeaderData old;
+
+		memcpy(&deleted, body, sizeof(deleted));
+		memcpy(&old, body + deleted.full_tuple_offset, SizeofHeapTupleHeader);
+		return old_target && deleted.full_tuple_length == tuple->t_len
+			   && HeapTupleHeaderGetRawXmin(&old) == HeapTupleHeaderGetRawXmin(tuple->t_data);
+	}
+	return false;
+}
+
+/* A matching role must be proved or refused, never skipped as another row. */
+static bool
+vis_scratch_operation_addresses_tuple(HeapTuple tuple, const BufferTag *tag,
+									  ClusterVisXidKind which, TransactionId raw_xid,
+									  const UndoRecordHeader *record)
+{
+	OffsetNumber offset = ItemPointerGetOffsetNumber(&tuple->t_self);
+
+	if (record->xid != raw_xid)
+		return false;
+	if (record->record_type == UNDO_RECORD_UPDATE && which == CLUSTER_VIS_XMIN) {
+		UndoUpdatePayload update;
+		memcpy(&update, (const char *)record + sizeof(*record), sizeof(update));
+		return update.new_block == tag->blockNum && update.new_offset == offset;
+	}
+	return ((which == CLUSTER_VIS_XMIN && record->record_type == UNDO_RECORD_INSERT)
+			|| (which == CLUSTER_VIS_XMAX_UPDATE
+				&& (record->record_type == UNDO_RECORD_UPDATE
+					|| record->record_type == UNDO_RECORD_DELETE)))
+		   && record->target_block == tag->blockNum && record->target_offset == offset;
+}
+
+/* Only a freshly proved page prior can supply the next retained head. */
+static bool
+vis_scratch_operation_prior(const ClusterSavepointReaderRecord *operation, const BufferTag *tag,
+							const UndoRecordHeader *record, ClusterTxLocator *locator,
+							ClusterItlSlotData *head)
+{
+	for (unsigned i = 0; i < operation->history.count; i++) {
+		const UndoItlHistoryEntry *entry = &operation->history.entries[i];
+		const ClusterItlSlotData *prior = &entry->prior;
+		if (entry->block != tag->blockNum || entry->slot_index != locator->itl_slot_index)
+			continue;
+		if (prior->xid != locator->xid
+			|| (prior->flags != ITL_FLAG_ACTIVE && prior->flags != ITL_FLAG_LOCK_ONLY_ACTIVE)
+			|| !cluster_undo_rollback_address_valid(record, prior->undo_segment_head, false)
+			|| cluster_undo_record_uba_equal(prior->undo_segment_head, locator->uba))
+			return false;
+		*head = *prior;
+		locator->uba = prior->undo_segment_head;
+		locator->itl_kind = prior->flags;
+		return true;
+	}
+	return false;
+}
+
+/* Walk retained page history without replaying the FULL result as a WALK page.
+ * Every head is independently qualified before its prior or tuple role is used. */
+static void
+vis_scratch_own_operation(Page page, HeapTuple tuple, const BufferTag *tag, uint8 slot_index,
+						  ClusterVisXidKind which, TransactionId raw_xid,
+						  FullTransactionId top_fxid, const ClusterUndoTTSlotRef *ref,
+						  ClusterVisResolve *out)
+{
+	ClusterTxLocator locator;
+	ClusterTxLocator unused_wait;
+	ClusterTxResolution top;
+	ClusterSavepointReaderIdentity identity;
+	ClusterSavepointOperation owner = { 0 };
+	ClusterSavepointReaderRecord operation;
+	ClusterItlSlotData head = ClusterPageGetItlSlots(page)[slot_index];
+	ClusterTxResolveReason reason;
+	ClusterTxOutcome outcome;
+	PGAlignedBlock data;
+	size_t length;
+	uint64 sequence = 0;
+	uint64 epoch = cluster_epoch_get_current();
+	uint64 top_value = U64FromFullTransactionId(top_fxid);
+	uint32 delta = raw_xid - XidFromFullTransactionId(top_fxid);
+
+	owner.top_fxid = owner.operation_fxid = top_fxid;
+	owner.command_id = InvalidCommandId;
+	owner.subid = TopSubTransactionId;
+	if (!cluster_tt_local_get_published_binding(ref->local_xid, &owner.top)
+		|| !cluster_vis_exact_locators_for_ref(page, slot_index, CLUSTER_VIS_XMIN, ref->local_xid,
+											   ref, &locator, &unused_wait)
+		|| delta == 0 || delta >= (uint32)0x80000000 || top_value > UINT64_MAX - delta)
+		return;
+	for (;;) {
+		const UndoRecordHeader *record = (const UndoRecordHeader *)data.data;
+		cluster_vis_resolve_depth++;
+		PG_TRY();
+		{
+			outcome = cluster_tx_resolve_operation_head(&locator, &head, tag, &owner, &identity,
+														&top, &operation, data.data, &reason);
+		}
+		PG_FINALLY();
+		{
+			cluster_vis_resolve_depth--;
+		}
+		PG_END_TRY();
+		if (outcome != CLUSTER_TX_IN_PROGRESS
+			|| !vis_scratch_self_proven(ref, &locator, &top, epoch)
+			|| U64FromFullTransactionId(identity.top_fxid) != top_value
+			|| identity.canonical.segment_id != top.local_canonical.segment_id
+			|| identity.canonical.xid != top.local_canonical.xid
+			|| identity.canonical.slot_offset != top.local_canonical.slot_offset
+			|| identity.canonical.wrap != top.local_canonical.wrap
+			|| identity.canonical_generation != top.local_canonical_generation
+			|| (sequence != 0 && identity.operation_sequence != 0
+				&& identity.operation_sequence >= sequence)
+			|| U64FromFullTransactionId(GetTopFullTransactionIdIfAny()) != top_value
+			|| !cluster_savepoint_reader_extract_identity(&identity, &top.locator_echo, data.data,
+														  data.data, &length, &operation))
+			return;
+		if (vis_scratch_operation_addresses_tuple(tuple, tag, which, raw_xid, record)) {
+			if (U64FromFullTransactionId(identity.operation_fxid) != top_value + delta
+				|| operation.operation.effect_state != CLUSTER_SAVEPOINT_EFFECT_LIVE
+				|| !vis_scratch_operation_target(page, tuple, tag, which, raw_xid, record))
+				return;
+			out->evidence = CLUSTER_VIS_EVIDENCE_REMOTE;
+			out->status = CLUSTER_TT_STATUS_IN_PROGRESS;
+			out->scratch_self = true;
+			out->scratch_operation_cid_valid = true;
+			out->scratch_operation_cid = operation.operation.command_id;
+			out->diagnostic_reason = NULL;
+			return;
+		}
+		if (identity.operation_sequence != 0)
+			sequence = identity.operation_sequence;
+		locator = top.locator_echo;
+		if (!vis_scratch_operation_prior(&operation, tag, record, &locator, &head))
+			return;
+	}
+}
+
+/* Private same-construction identity, never a published receipt or cache. */
+typedef struct VisScratchOperationChain {
+	ClusterSavepointReaderIdentity owner;
+	ClusterTxOutcome terminal;
+	SCN commit_scn;
+	uint64 sequence;
+	bool conservative;
+} VisScratchOperationChain;
+
+static bool
+vis_scratch_other_top_proven(const ClusterUndoTTSlotRef *ref, const ClusterTxLocator *locator,
+							 const ClusterSavepointReaderIdentity *identity,
+							 const ClusterTxResolution *top, uint64 epoch,
+							 VisScratchOperationChain *chain)
+{
+	const ClusterSavepointReaderIdentity *owner = &chain->owner;
+
+	if (epoch > UINT32_MAX || ref->cluster_epoch != (uint32)epoch
+		|| cluster_epoch_get_current() != epoch || top->authority.origin_epoch != epoch
+		|| !SCN_VALID(top->authority.authority_scn)
+		|| top->proof_kind != CLUSTER_TX_PROOF_ORIGIN_DURABLE_TT_CLOG
+		|| !cluster_tx_locator_reply_matches(locator, &top->locator_echo)
+		|| !top->local_canonical_valid || top->top_xid != ref->local_xid
+		|| XidFromFullTransactionId(identity->top_fxid) != ref->local_xid
+		|| identity->canonical.segment_id != top->local_canonical.segment_id
+		|| identity->canonical.xid != top->local_canonical.xid
+		|| identity->canonical.slot_offset != top->local_canonical.slot_offset
+		|| identity->canonical.wrap != top->local_canonical.wrap
+		|| identity->canonical_generation != top->local_canonical_generation
+		|| (top->outcome != CLUSTER_TX_IN_PROGRESS && top->outcome != CLUSTER_TX_ABORTED
+			&& top->outcome != CLUSTER_TX_COMMITTED)
+		|| (top->outcome == CLUSTER_TX_COMMITTED && !SCN_VALID(top->commit_scn)))
+		return false;
+	if (owner->canonical.segment_id != 0
+		&& (!FullTransactionIdEquals(owner->top_fxid, identity->top_fxid)
+			|| owner->canonical.segment_id != identity->canonical.segment_id
+			|| owner->canonical.xid != identity->canonical.xid
+			|| owner->canonical.slot_offset != identity->canonical.slot_offset
+			|| owner->canonical.wrap != identity->canonical.wrap
+			|| owner->canonical_generation != identity->canonical_generation))
+		return false;
+	if ((chain->sequence != 0 && identity->operation_sequence != 0
+		 && identity->operation_sequence >= chain->sequence)
+		|| (chain->terminal != CLUSTER_TX_UNKNOWN
+			&& (chain->terminal != top->outcome
+				|| (chain->terminal == CLUSTER_TX_COMMITTED
+					&& chain->commit_scn != top->commit_scn))))
+		return false;
+	chain->owner = *identity;
+	chain->owner.operation_fxid = identity->top_fxid;
+	chain->owner.operation_sequence = 0;
+	chain->owner.command_id = InvalidCommandId;
+	chain->owner.subid = TopSubTransactionId;
+	if (identity->operation_sequence != 0)
+		chain->sequence = identity->operation_sequence;
+	if (top->outcome != CLUSTER_TX_IN_PROGRESS) {
+		chain->terminal = top->outcome;
+		chain->commit_scn = top->commit_scn;
+	}
+	chain->conservative |= top->outcome == CLUSTER_TX_IN_PROGRESS;
+	return true;
+}
+
+/* FULL is already projected: prove the retained role without applying undo
+ * to it. A matching DISCARDED effect remaining in FULL is inconsistent,
+ * not evidence that the shared top transaction aborted. */
+static void
+vis_scratch_other_operation(Page page, HeapTuple tuple, const BufferTag *tag, uint8 slot_index,
+							ClusterVisXidKind which, TransactionId raw_xid,
+							const ClusterUndoTTSlotRef *ref, ClusterVisResolve *out)
+{
+	VisScratchOperationChain chain = { 0 };
+	ClusterTxLocator locator;
+	ClusterTxLocator unused_wait;
+	ClusterTxResolution top;
+	ClusterSavepointReaderIdentity identity;
+	ClusterSavepointReaderRecord operation;
+	ClusterItlSlotData head = ClusterPageGetItlSlots(page)[slot_index];
+	ClusterTxResolveReason reason;
+	ClusterTxOutcome outcome;
+	PGAlignedBlock data;
+	size_t length;
+	uint64 epoch = cluster_epoch_get_current();
+	uint32 delta = raw_xid - ref->local_xid;
+
+	if (!cluster_vis_exact_locators_for_ref(page, slot_index, CLUSTER_VIS_XMIN, ref->local_xid, ref,
+											&locator, &unused_wait))
+		return;
+	for (;;) {
+		const UndoRecordHeader *record = (const UndoRecordHeader *)data.data;
+		uint64 top_value;
+
+		cluster_vis_resolve_depth++;
+		PG_TRY();
+		{
+			outcome = cluster_tx_resolve_retained_operation_head(
+				&locator, &head, tag, chain.owner.canonical.segment_id != 0 ? &chain.owner : NULL,
+				&identity, &top, &operation, data.data, &reason);
+		}
+		PG_FINALLY();
+		{
+			cluster_vis_resolve_depth--;
+		}
+		PG_END_TRY();
+		if (outcome != top.outcome
+			|| !vis_scratch_other_top_proven(ref, &locator, &identity, &top, epoch, &chain)
+			|| !cluster_savepoint_reader_extract_identity(&identity, &top.locator_echo, data.data,
+														  data.data, &length, &operation))
+			return;
+		top_value = U64FromFullTransactionId(identity.top_fxid);
+		if (vis_scratch_operation_addresses_tuple(tuple, tag, which, raw_xid, record)) {
+			if (top_value > UINT64_MAX - delta
+				|| U64FromFullTransactionId(identity.operation_fxid) != top_value + delta
+				|| operation.operation.effect_state != CLUSTER_SAVEPOINT_EFFECT_LIVE
+				|| !vis_scratch_operation_target(page, tuple, tag, which, raw_xid, record)
+				|| !cluster_vis_from_exact_tx_resolution(outcome, &top, out))
+				return;
+			if (chain.conservative) {
+				out->status = CLUSTER_TT_STATUS_IN_PROGRESS;
+				out->commit_scn = InvalidScn;
+			}
+			out->diagnostic_reason = NULL;
+			return;
+		}
+		locator = top.locator_echo;
+		if (!vis_scratch_operation_prior(&operation, tag, record, &locator, &head))
+			return;
+	}
+}
+
+void
+cluster_visibility_resolve_scratch_tuple_scn(Page page, HeapTuple tuple, const BufferTag *tag,
+											 uint8 slot_index, ClusterVisXidKind which,
+											 SCN read_scn, ClusterVisResolve *out)
+{
+	ClusterUndoTTSlotRef ref;
+	FullTransactionId top_fxid;
+	TransactionId raw_xid;
+
+	if (out == NULL)
+		return;
+	memset(out, 0, sizeof(*out));
+	out->evidence = CLUSTER_VIS_EVIDENCE_STALE_OR_AMBIGUOUS;
+	out->status = CLUSTER_TT_STATUS_UNKNOWN;
+	out->diagnostic_reason = "OWN_OPERATION_UNPROVABLE";
+	if (tuple == NULL || tuple->t_data == NULL
+		|| (which != CLUSTER_VIS_XMIN && which != CLUSTER_VIS_XMAX_UPDATE))
+		return;
+	raw_xid = which == CLUSTER_VIS_XMIN ? HeapTupleHeaderGetRawXmin(tuple->t_data)
+										: HeapTupleHeaderGetRawXmax(tuple->t_data);
+	/* Native membership selects a branch, never a parent/status authority. */
+	if (page != NULL && tag != NULL && SCN_VALID(read_scn) && TransactionIdIsNormal(raw_xid)
+		&& PageHasItl(page) && PageGetSpecialSize(page) >= CLUSTER_ITL_ARRAY_SIZE
+		&& slot_index < CLUSTER_ITL_INITRANS_DEFAULT
+		&& cluster_itl_get_tt_ref(page, slot_index, &ref) && ref.local_xid != raw_xid
+		&& ref.origin_node_id == cluster_node_id
+		&& FullTransactionIdIsValid(top_fxid = GetTopFullTransactionIdIfAny())
+		&& ref.local_xid == XidFromFullTransactionId(top_fxid)
+		&& TransactionIdIsCurrentTransactionId(raw_xid)) {
+		out->ref = ref;
+		vis_scratch_own_operation(page, tuple, tag, slot_index, which, raw_xid, top_fxid, &ref,
+								  out);
+		return;
+	}
+	/* A possible child is only a branch selector. The exact operation chain
+	 * supplies FullXid/role/disposition; failure cannot fall back to a raw-xid
+	 * historical verdict that would lose the operation's rollback state. */
+	if (page != NULL && tag != NULL && SCN_VALID(read_scn) && TransactionIdIsNormal(raw_xid)
+		&& PageHasItl(page) && PageGetSpecialSize(page) >= CLUSTER_ITL_ARRAY_SIZE
+		&& slot_index < CLUSTER_ITL_INITRANS_DEFAULT
+		&& cluster_itl_get_tt_ref(page, slot_index, &ref) && ref.local_xid != raw_xid
+		&& (uint32)(raw_xid - ref.local_xid) < (uint32)0x80000000) {
+		out->ref = ref;
+		if (ref.origin_node_id != cluster_node_id) {
+			/* The holder's peer receipt is not part of the FULL page.
+			 * Raw child history cannot replace that operation proof. */
+			out->diagnostic_reason = "PEER_OPERATION_UNPROVABLE";
+			return;
+		}
+		out->diagnostic_reason = "OPERATION_UNPROVABLE";
+		vis_scratch_other_operation(page, tuple, tag, slot_index, which, raw_xid, &ref, out);
+		return;
+	}
+	cluster_visibility_resolve_scratch_scn(page, slot_index, raw_xid, read_scn, out);
 }
 
 void

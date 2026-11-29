@@ -641,6 +641,225 @@ UT_TEST(test_read_and_final_recheck_failures_poison_already_borrowed_graph)
 #include "test_cluster_recovery_relation_census.inc"
 #include "test_cluster_recovery_page_roots.inc"
 
+static void
+store_tt40_header(int fd, uint32 segment, uint32 epoch)
+{
+	UndoSegmentHeaderData legacy;
+	UndoSegmentHeaderDataV2 header;
+
+	load_store_header(fd, segment, &legacy);
+	UT_ASSERT(cluster_undo_segment_make_header_v2_bytes(segment, 2, (char *)&header));
+	header.wrap_count = legacy.wrap_count;
+	for (unsigned i = 0; i < TT_SLOTS_PER_SEGMENT; i++) {
+		memcpy(&header.tt_slots[i], &legacy.tt_slots[i], sizeof(TTSlot));
+		if (header.tt_slots[i].status != TT_SLOT_UNUSED)
+			header.tt_slots[i].original_full_xid
+				= ((uint64)epoch << 32) | header.tt_slots[i].xid;
+	}
+	UT_ASSERT(cluster_undo_segment_header_seal(&header));
+	replace_store_header(fd, segment, (const UndoSegmentHeaderData *)&header);
+}
+
+UT_TEST(test_tt40_inventory_and_saved_indexes_keep_all_exact_original_identities)
+{
+	int fd = store_files();
+	ClusterRecoveryRootSet *roots;
+	ClusterRecoveryUndoStore *store;
+	ClusterRecoveryUndoEntry entry;
+	ClusterRecoveryGraphResult result = CLUSTER_RECOVERY_GRAPH_INVALID;
+	unsigned slots = 0;
+	bool exact = true;
+
+	store_tt40_header(fd, 257, 0);
+	store_tt40_header(fd, 258, 9);
+	roots = store_roots(fd);
+	store = open_store(roots);
+	for (unsigned i = 0; i < 1000; i++) {
+		result = cluster_recovery_undo_store_next(store, &entry);
+		if (result == CLUSTER_RECOVERY_GRAPH_RECORD) {
+			uint32 segment = slots < 48 ? 257 : 258;
+			uint16 offset = slots % 48;
+			uint64 full = offset == 47 ? UINT64CONST(4195144)
+						 : segment == 257 && offset == 6 ? UINT64CONST(4195136) : 0;
+
+			if (full != 0 && segment == 258)
+				full |= UINT64CONST(9) << 32;
+			exact = exact && entry.segment_id == segment && entry.slot_offset == offset
+					&& entry.segment_generation == (segment == 257 ? 0 : 7)
+					&& entry.owner_instance == 2 && entry.tt_layout_version == 2
+					&& entry.original_full_xid == full;
+			slots++;
+		} else if (result != CLUSTER_RECOVERY_GRAPH_MORE)
+			break;
+	}
+	UT_ASSERT_EQ(result, CLUSTER_RECOVERY_GRAPH_DRAINED);
+	UT_ASSERT_EQ(slots, 96);
+	UT_ASSERT(exact);
+	UT_ASSERT_EQ(cluster_recovery_undo_store_at(store, 6, &entry),
+				 CLUSTER_RECOVERY_GRAPH_RECORD);
+	UT_ASSERT_EQ(entry.segment_generation, 0);
+	UT_ASSERT_EQ(entry.slot.xid, 4195136);
+	UT_ASSERT_EQ(entry.slot.wrap, 1);
+	UT_ASSERT_EQ(entry.slot.status, TT_SLOT_COMMITTED);
+	UT_ASSERT_EQ(entry.slot.commit_scn, 100);
+	UT_ASSERT_EQ(entry.tt_layout_version, 2);
+	UT_ASSERT_EQ(entry.original_full_xid, UINT64CONST(4195136));
+	UT_ASSERT_EQ(cluster_recovery_undo_store_at(store, 95, &entry),
+				 CLUSTER_RECOVERY_GRAPH_RECORD);
+	UT_ASSERT_EQ(entry.segment_generation, 7);
+	UT_ASSERT_EQ(entry.slot.status, TT_SLOT_RECYCLABLE);
+	UT_ASSERT_EQ(entry.original_full_xid, (UINT64CONST(9) << 32) | UINT64CONST(4195144));
+	memset(&entry, 0x77, sizeof(entry));
+	UT_ASSERT_EQ(cluster_recovery_undo_store_at(store, 96, &entry),
+				 CLUSTER_RECOVERY_GRAPH_DRAINED);
+	UT_ASSERT_EQ(entry.original_full_xid, 0);
+	UT_ASSERT_EQ(entry.tt_layout_version, 0);
+	cluster_recovery_undo_store_destroy(store);
+	cluster_recovery_root_set_destroy(roots);
+	remove_root(fd);
+}
+
+UT_TEST(test_tt40_canonical_base_and_physical_uba_generations_remain_distinct)
+{
+	for (unsigned mixed = 0; mixed < 2; mixed++) {
+		int fd = store_files();
+		ClusterRecoveryRootSet *roots;
+		ClusterRecoveryUndoStore *store;
+		ClusterRecoveryReferenceGraph *graph;
+		ClusterRecoveryUndoRecord record;
+		ClusterRecoveryTxnKey key = store_key(), base;
+		ClusterRecoveryUndoEntry entry;
+		unsigned slots = 0, records = 0;
+		uint32 generation = 99;
+
+		store_tt40_header(fd, 257, 0);
+		if (!mixed)
+			store_tt40_header(fd, 258, 9);
+		roots = store_roots(fd);
+		store = open_store(roots);
+		UT_ASSERT_EQ(cluster_recovery_undo_store_graph_begin(store, 817, 91, 1024 * 1024),
+					 CLUSTER_RECOVERY_GRAPH_MORE);
+		UT_ASSERT_EQ(inventory(store, &slots), CLUSTER_RECOVERY_GRAPH_DRAINED);
+		UT_ASSERT_EQ(slots, 96);
+		graph = cluster_recovery_undo_store_graph(store);
+		UT_ASSERT(graph != NULL);
+		if (graph == NULL)
+			goto done;
+		UT_ASSERT_EQ(drain_store_graph(graph, &records), CLUSTER_RECOVERY_GRAPH_DRAINED);
+		UT_ASSERT_EQ(records, 2);
+		UT_ASSERT_EQ(cluster_recovery_undo_store_read(store, &key, uba_encode(258, 1, 6, 0),
+													  &record, &generation),
+					 CLUSTER_RECOVERY_GRAPH_RECORD);
+		UT_ASSERT_EQ(generation, 7);
+		UT_ASSERT_EQ(record.header.xid, 4195136);
+		UT_ASSERT_EQ(record.header.tt_slot_segment_id, 257);
+		UT_ASSERT_EQ(cluster_recovery_undo_store_read_base(store, uba_encode(258, 1, 6, 0),
+														   4195136, &base, &record, &generation),
+					 CLUSTER_RECOVERY_GRAPH_RECORD);
+		UT_ASSERT_EQ(base.segment_id, 257);
+		UT_ASSERT_EQ(base.segment_generation, 0);
+		UT_ASSERT_EQ(base.slot_offset, 6);
+		UT_ASSERT_EQ(base.slot_wrap, 1);
+		UT_ASSERT_EQ(generation, 7);
+		UT_ASSERT_EQ(cluster_recovery_undo_store_at(store, 6, &entry),
+					 CLUSTER_RECOVERY_GRAPH_RECORD);
+		UT_ASSERT_EQ(entry.original_full_xid, UINT64CONST(4195136));
+		UT_ASSERT_EQ(cluster_recovery_undo_store_at(store, 95, &entry),
+					 CLUSTER_RECOVERY_GRAPH_RECORD);
+		UT_ASSERT_EQ(entry.tt_layout_version, mixed ? 0 : 2);
+		UT_ASSERT_EQ(entry.original_full_xid,
+					 mixed ? 0 : (UINT64CONST(9) << 32) | UINT64CONST(4195144));
+		UT_ASSERT_EQ(cluster_recovery_undo_store_recheck(store), CLUSTER_RECOVERY_GRAPH_MORE);
+		UT_ASSERT_EQ(cluster_recovery_undo_store_recheck(store), CLUSTER_RECOVERY_GRAPH_MORE);
+		UT_ASSERT_EQ(cluster_recovery_undo_store_recheck(store), CLUSTER_RECOVERY_GRAPH_DRAINED);
+	done:
+		cluster_recovery_undo_store_destroy(store);
+		cluster_recovery_root_set_destroy(roots);
+		remove_root(fd);
+	}
+}
+
+UT_TEST(test_tt40_full_identity_only_drift_revokes_the_saved_store_and_graph)
+{
+	int fd = store_files();
+	UndoSegmentHeaderDataV2 header;
+	ClusterRecoveryRootSet *roots;
+	ClusterRecoveryUndoStore *store;
+	ClusterRecoveryReferenceGraph *graph;
+	ClusterRecoveryUndoEntry entry;
+	ClusterRecoveryGraphRecord record;
+	unsigned slots = 0, records = 0;
+
+	store_tt40_header(fd, 257, 0);
+	store_tt40_header(fd, 258, 9);
+	roots = store_roots(fd);
+	store = open_store(roots);
+	UT_ASSERT_EQ(cluster_recovery_undo_store_graph_begin(store, 817, 91, 1024 * 1024),
+				 CLUSTER_RECOVERY_GRAPH_MORE);
+	UT_ASSERT_EQ(inventory(store, &slots), CLUSTER_RECOVERY_GRAPH_DRAINED);
+	graph = cluster_recovery_undo_store_graph(store);
+	UT_ASSERT(graph != NULL);
+	if (graph == NULL)
+		goto done;
+	UT_ASSERT_EQ(drain_store_graph(graph, &records), CLUSTER_RECOVERY_GRAPH_DRAINED);
+	UT_ASSERT_EQ(records, 2);
+	load_store_header(fd, 257, (UndoSegmentHeaderData *)&header);
+	header.tt_slots[6].original_full_xid |= UINT64CONST(1) << 32;
+	UT_ASSERT(cluster_undo_segment_header_seal(&header));
+	replace_store_header(fd, 257, (const UndoSegmentHeaderData *)&header);
+	UT_ASSERT_EQ(cluster_recovery_undo_store_recheck(store), CLUSTER_RECOVERY_GRAPH_CHANGED);
+	UT_ASSERT(cluster_recovery_undo_store_graph(store) == NULL);
+	memset(&entry, 0x77, sizeof(entry));
+	UT_ASSERT_EQ(cluster_recovery_undo_store_at(store, 6, &entry), CLUSTER_RECOVERY_GRAPH_CHANGED);
+	UT_ASSERT_EQ(entry.original_full_xid, 0);
+	UT_ASSERT_EQ(entry.tt_layout_version, 0);
+	UT_ASSERT_EQ(cluster_recovery_reference_graph_step(graph, &record),
+				 CLUSTER_RECOVERY_GRAPH_INVALID);
+	UT_ASSERT(record.record == NULL);
+	done:
+	cluster_recovery_undo_store_destroy(store);
+	cluster_recovery_root_set_destroy(roots);
+	remove_root(fd);
+}
+
+UT_TEST(test_bad_late_tt40_identity_exports_no_prefix_and_stays_failed)
+{
+	for (unsigned mode = 0; mode < 4; mode++) {
+		int fd = store_files();
+		UndoSegmentHeaderDataV2 header;
+		ClusterRecoveryRootSet *roots;
+		ClusterRecoveryUndoStore *store;
+		ClusterRecoveryUndoEntry entry;
+		unsigned slots = 0;
+
+		store_tt40_header(fd, 257, 0);
+		load_store_header(fd, 257, (UndoSegmentHeaderData *)&header);
+		if (mode == 0)
+			header.tt_slots[47].original_full_xid = 0;
+		else if (mode == 1)
+			header.tt_slots[47].original_full_xid++;
+		else if (mode == 2)
+			header.tt_slot_bytes = 32;
+		else
+			header.tt_layout_version = 99;
+		UT_ASSERT(cluster_undo_segment_header_seal(&header));
+		replace_store_header(fd, 257, (const UndoSegmentHeaderData *)&header);
+		roots = store_roots(fd);
+		store = open_store(roots);
+		UT_ASSERT_EQ(inventory(store, &slots), CLUSTER_RECOVERY_GRAPH_CORRUPT);
+		UT_ASSERT_EQ(slots, 0);
+		UT_ASSERT(cluster_recovery_undo_store_header(store, 257) == NULL);
+		memset(&entry, 0x77, sizeof(entry));
+		UT_ASSERT_EQ(cluster_recovery_undo_store_next(store, &entry),
+					 CLUSTER_RECOVERY_GRAPH_CORRUPT);
+		UT_ASSERT_EQ(entry.original_full_xid, 0);
+		UT_ASSERT_EQ(entry.tt_layout_version, 0);
+		cluster_recovery_undo_store_destroy(store);
+		cluster_recovery_root_set_destroy(roots);
+		remove_root(fd);
+	}
+}
+
 int
 main(void)
 {
@@ -676,6 +895,10 @@ main(void)
 	UT_RUN(test_whole_relation_arguments_and_owned_budget);
 	UT_RUN(test_whole_relation_many_nonrelation_roots_remain_stepwise);
 	UT_RUN(test_page_reference_retains_complete_current_and_inverse_versions);
+	UT_RUN(test_tt40_inventory_and_saved_indexes_keep_all_exact_original_identities);
+	UT_RUN(test_tt40_canonical_base_and_physical_uba_generations_remain_distinct);
+	UT_RUN(test_tt40_full_identity_only_drift_revokes_the_saved_store_and_graph);
+	UT_RUN(test_bad_late_tt40_identity_exports_no_prefix_and_stays_failed);
 	UT_DONE();
 	return ut_failed_count != 0;
 }

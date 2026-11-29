@@ -813,6 +813,18 @@ cluster_visibility_resolve_scratch_scn(Page page, uint8 slot_index, TransactionI
 											read_scn, out);
 }
 
+void
+cluster_visibility_resolve_scratch_tuple_scn(Page page, HeapTuple tuple,
+											 const BufferTag *tag pg_attribute_unused(),
+											 uint8 slot_index, ClusterVisXidKind which,
+											 SCN read_scn, ClusterVisResolve *out)
+{
+	TransactionId raw = which == CLUSTER_VIS_XMIN ? HeapTupleHeaderGetRawXmin(tuple->t_data)
+												  : HeapTupleHeaderGetRawXmax(tuple->t_data);
+
+	cluster_visibility_resolve_scratch_scn(page, slot_index, raw, read_scn, out);
+}
+
 bool cluster_crossnode_write_write = true;
 bool cluster_tx_enqueue_wait_enabled = true;
 ClusterTxwResult
@@ -1869,6 +1881,15 @@ cluster_undo_record_consume_preflight(ClusterUndoRecordPrepareReceipt *receipt, 
 	return CLUSTER_UNDO_RECORD_CONSUME_PREFLIGHT_READY;
 }
 
+bool
+cluster_undo_record_release_zero_effect_preflight(ClusterUndoRecordPrepareReceipt *receipt)
+{
+	/* This boundary fixture supplies no real shared APPLY proof. A RETRY
+	 * from its mocked publisher cannot authorize the new zero-effect exit. */
+	(void)receipt;
+	return false;
+}
+
 ClusterMxRecomposeResult
 cluster_multixact_current_recompose(const ClusterCurrentMxMemberDesc *members,
 									const ClusterCurrentMemberProof *proofs, uint16 nmembers,
@@ -2775,6 +2796,21 @@ cluster_gcs_block_cr_fetch_and_wait(BufferTag tag, SCN read_scn, char dst_page[B
 	return CLUSTER_CR_BUILD_FULL;
 }
 
+void cluster_catalog_stats_vis_unknown_inc(void);
+void
+cluster_catalog_stats_vis_unknown_inc(void)
+{}
+
+ClusterCrBuildResult
+cluster_gcs_block_cr_fetch_projection(BufferTag tag, SCN read_scn, char dst_page[BLCKSZ],
+									  ClusterR4ProjectionScratch *projection,
+									  ClusterCrBuildReason *reason)
+{
+	ClusterR4ProjectionForget(projection);
+	return cluster_gcs_block_cr_fetch_and_wait(tag, read_scn, dst_page, reason);
+}
+
+
 static HeapTupleHeader
 ut_r4_hot_tuple_at(Page page, OffsetNumber offnum)
 {
@@ -3141,9 +3177,14 @@ UT_TEST(test_34_owned_scratch_result_survives_source_and_live_poison)
 	buffer_slot = (BufferHeapTupleTableSlot *)slot;
 	call_again = true;
 	all_dead = true;
+	memset(&result.projection, 0x5a, sizeof(result.projection));
+	result.projection.valid = true;
 	stored = cluster_heap_test_r4_store_hot_result(&result, slot, UT_HOT_BUFFER, &call_again,
 												   &all_dead);
 	UT_ASSERT_EQ(stored, TABLE_INDEX_FETCH_FOUND);
+	UT_ASSERT(!result.projection.valid);
+	UT_ASSERT_EQ(ClusterR4ProjectionCrc(result.scratch_page, BLCKSZ),
+				 ClusterR4ProjectionCrc((char[BLCKSZ]){ 0 }, BLCKSZ));
 	UT_ASSERT(!call_again);
 	UT_ASSERT(!all_dead);
 	UT_ASSERT_EQ(buffer_slot->buffer, InvalidBuffer);

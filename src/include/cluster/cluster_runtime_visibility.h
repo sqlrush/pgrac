@@ -34,12 +34,18 @@
 #ifndef CLUSTER_RUNTIME_VISIBILITY_H
 #define CLUSTER_RUNTIME_VISIBILITY_H
 
+#include "access/transam.h"
 #include "access/xlogdefs.h"
 #include "cluster/cluster_itl_slot.h" /* UBA */
 #include "cluster/cluster_scn.h"	  /* SCN */
+#include "cluster/cluster_tt_slot.h" /* TTSlot observation */
 #include "utils/timestamp.h"
 
 #ifdef USE_PGRAC_CLUSTER
+typedef struct ClusterMxHistoryRequest ClusterMxHistoryRequest;
+typedef struct ClusterMxHistoryRequestWire ClusterMxHistoryRequestWire;
+typedef struct ClusterMxHistoryRecord ClusterMxHistoryRecord;
+
 /*
  * Forward declarations for the R4 exact durable-origin provider.  The exact
  * value domains and structures are defined by cluster_tx_resolve.h; keeping
@@ -51,6 +57,14 @@ typedef enum ClusterTxResolveReason ClusterTxResolveReason;
 typedef enum ClusterTxOutcome ClusterTxOutcome;
 typedef struct ClusterTxLocator ClusterTxLocator;
 typedef struct ClusterTxResolution ClusterTxResolution;
+typedef struct ClusterSavepointOperation ClusterSavepointOperation;
+typedef struct ClusterSavepointOperationKey ClusterSavepointOperationKey;
+typedef struct ClusterSavepointEffectProof ClusterSavepointEffectProof;
+typedef struct ClusterSavepointReaderRecord ClusterSavepointReaderRecord;
+typedef struct ClusterSavepointReaderIdentity ClusterSavepointReaderIdentity;
+typedef struct ClusterR4OperationRequest ClusterR4OperationRequest;
+typedef struct ClusterR4PeerOperationProof ClusterR4PeerOperationProof;
+typedef struct buftag BufferTag;
 typedef struct ClusterSemanticAdmissionToken ClusterSemanticAdmissionToken;
 typedef struct ClusterUndoBlock0Generation ClusterUndoBlock0Generation;
 typedef union ClusterUndoBlock0CurrentGuard ClusterUndoBlock0CurrentGuard;
@@ -97,7 +111,7 @@ typedef struct ClusterCurrentMemberProofKey ClusterCurrentMemberProofKey;
 /* Stack/process-local continuation for the exact origin DATA -> canonical TT
  * -> DATA proof.  The representation is private to the provider; it is not a
  * wire or shared-memory ABI and never grants authority by itself. */
-#define CLUSTER_RUNTIME_VISIBILITY_ORIGIN_PLAN_BYTES 8704
+#define CLUSTER_RUNTIME_VISIBILITY_ORIGIN_PLAN_BYTES 8720
 typedef union ClusterRuntimeVisibilityOriginPlan {
 	uint64 align;
 	uint8 opaque[CLUSTER_RUNTIME_VISIBILITY_ORIGIN_PLAN_BYTES];
@@ -238,6 +252,255 @@ cluster_runtime_visibility_origin_plan_freeze_data_observed_held(
 	const ClusterUndoBlock0ResolvedRoot *root, ClusterRuntimeVisibilityOriginPlan *plan,
 	ClusterTxResolution *out, ClusterTxResolveReason *reason_out,
 	ClusterRuntimeVisibilityDataDiagnostic *diagnostic);
+
+/* Process-local continuation, no wire or transaction-parent service. expected
+ * must be independently qualified by the caller's original reader scope.
+ * Discovery never publishes: release DATA, acquire/sample canonical TT through
+ * sample_canonical_held, release TT, reacquire current DATA, then copy_operation.
+ * This order also applies when DATA and TT use the same segment. No guard or
+ * pin is retained by the plan. ACTIVE is never upgraded in this construction.
+ * Ordinary data-copy/recheck entries refuse these plans: disposition must not
+ * be dropped. Missing proof remains UNKNOWN, never an invisible success. */
+extern ClusterRuntimeVisibilityOriginStep
+cluster_runtime_visibility_origin_plan_freeze_operation_held(
+	const ClusterTxLocator *locator, const ClusterSavepointOperation *expected,
+	ClusterTxResolveMode mode, const ClusterSemanticAdmissionToken *admission,
+	const ClusterUndoBlock0Generation *expected_generation, ClusterUndoBlock0CurrentGuard *guard,
+	const ClusterUndoBlock0ResolvedRoot *root, ClusterRuntimeVisibilityOriginPlan *plan,
+	ClusterTxResolveReason *reason_out);
+
+/* Discovery from this exact immutable page/PI head uses a historical compare
+ * identity, never a fabricated backend publication receipt. Caller owns the
+ * source/retention scope. This is the same DATA->TT->fresh DATA continuation;
+ * no top/disposition is published by discovery alone. */
+extern ClusterRuntimeVisibilityOriginStep
+cluster_runtime_visibility_origin_plan_discover_operation_head_held(
+	const ClusterTxLocator *locator, const ClusterItlSlotData *head, const BufferTag *tag,
+	ClusterTxResolveMode mode, const ClusterSemanticAdmissionToken *admission,
+	const ClusterUndoBlock0Generation *expected_generation, ClusterUndoBlock0CurrentGuard *guard,
+	const ClusterUndoBlock0ResolvedRoot *root, ClusterRuntimeVisibilityOriginPlan *plan,
+	ClusterTxResolveReason *reason_out);
+extern ClusterTxOutcome cluster_runtime_visibility_origin_plan_copy_operation_held(
+	ClusterRuntimeVisibilityOriginPlan *plan, ClusterTxResolveMode mode,
+	const ClusterSemanticAdmissionToken *admission, ClusterUndoBlock0CurrentGuard *guard,
+	const ClusterUndoBlock0ResolvedRoot *root, ClusterTxResolution *top_out,
+	ClusterSavepointReaderRecord *operation_out, char data_out[BLCKSZ],
+	ClusterTxResolveReason *reason_out);
+
+extern ClusterRuntimeVisibilityOriginStep cluster_runtime_visibility_origin_plan_discover_peer_held(
+	const ClusterTxLocator *locator, const ClusterR4OperationRequest *request,
+	ClusterTxResolveMode mode, const ClusterSemanticAdmissionToken *admission,
+	const ClusterUndoBlock0Generation *expected_generation, ClusterUndoBlock0CurrentGuard *guard,
+	const ClusterUndoBlock0ResolvedRoot *root, ClusterRuntimeVisibilityOriginPlan *plan,
+	ClusterTxResolveReason *reason_out);
+/* Stages an unordered peer value. Only the original FSM may mark it ordered
+ * after the final release and qualification. Missing original FullXid refuses. */
+extern ClusterTxOutcome cluster_runtime_visibility_origin_plan_copy_peer_held(
+	ClusterRuntimeVisibilityOriginPlan *plan, ClusterTxResolveMode mode,
+	const ClusterSemanticAdmissionToken *admission, ClusterUndoBlock0CurrentGuard *guard,
+	const ClusterUndoBlock0ResolvedRoot *root, ClusterTxResolution *top_out,
+	ClusterR4PeerOperationProof *peer_out, char data_out[BLCKSZ],
+	ClusterTxResolveReason *reason_out);
+
+/* Process-local, address-stable continuation. Zero-initialize before begin;
+ * never copy/move it while active. The caller retains its original admission
+ * and reader/retention scope until completion or cancellation. Inputs are
+ * copied at begin; a NULL expected selects the immutable head/tag challenge.
+ * Poll advances one bounded current step, never waits/sleeps or fills cold
+ * DATA. Pending/refusal clear metadata and leave data_out unchanged. Complete
+ * consumes the state and publishes only after final release/admission.
+ * Cancel is idempotent, detaches an active guard through original no-wait
+ * cleanup, and grants no physical-retirement proof. ERROR cancels/rethrows.
+ * This is an origin lifecycle, not a whole-page or tuple visibility verdict. */
+#define CLUSTER_RUNTIME_VISIBILITY_OPERATION_READ_BYTES 18432
+typedef union ClusterRuntimeVisibilityOperationRead {
+	uint64 align;
+	uint8 opaque[CLUSTER_RUNTIME_VISIBILITY_OPERATION_READ_BYTES];
+} ClusterRuntimeVisibilityOperationRead;
+
+typedef enum ClusterRuntimeVisibilityOperationStep {
+	CLUSTER_RUNTIME_VISIBILITY_OPERATION_FAILED = 0,
+	CLUSTER_RUNTIME_VISIBILITY_OPERATION_PENDING,
+	CLUSTER_RUNTIME_VISIBILITY_OPERATION_COMPLETE
+} ClusterRuntimeVisibilityOperationStep;
+
+extern bool cluster_runtime_visibility_operation_origin_read_begin(
+	ClusterRuntimeVisibilityOperationRead *read, const ClusterTxLocator *locator,
+	const ClusterSavepointOperation *expected, const ClusterItlSlotData *head, const BufferTag *tag,
+	ClusterTxResolveMode mode, const ClusterSemanticAdmissionToken *admission,
+	ClusterTxResolveReason *reason_out);
+/* Only an already-qualified canonical owner from this retained construction
+ * may supply V1's missing generation/FullXid. All three phases still run;
+ * every V1 byte must be unchanged, and no current publication is invented. */
+extern bool cluster_runtime_visibility_operation_origin_read_begin_retained(
+	ClusterRuntimeVisibilityOperationRead *read, const ClusterTxLocator *locator,
+	const ClusterSavepointReaderIdentity *owner, const ClusterItlSlotData *head,
+	const BufferTag *tag, ClusterTxResolveMode mode, const ClusterSemanticAdmissionToken *admission,
+	ClusterTxResolveReason *reason_out);
+extern ClusterRuntimeVisibilityOperationStep cluster_runtime_visibility_operation_origin_read_poll(
+	ClusterRuntimeVisibilityOperationRead *read, ClusterSavepointReaderIdentity *identity_out,
+	ClusterTxResolution *top_out, ClusterSavepointReaderRecord *operation_out,
+	char data_out[BLCKSZ], ClusterTxResolveReason *reason_out);
+extern void cluster_runtime_visibility_operation_origin_read_cancel(
+	ClusterRuntimeVisibilityOperationRead *read);
+
+typedef enum ClusterHistoryDataStep {
+	CLUSTER_HISTORY_DATA_FAILED,
+	CLUSTER_HISTORY_DATA_READY,
+	CLUSTER_HISTORY_DATA_DEFERRED
+} ClusterHistoryDataStep;
+
+/* Only the admitted origin LMS history drain may enable this pre-load.
+ * A resident hit leaves the per-drain budget intact; a miss consumes it
+ * before calling the original pool, including ERROR/cache-race cases.
+ * DEFERRED retains the held guard and publishes nothing. No new current.
+ * The original freeze/copy must still qualify the resulting DATA bytes. */
+extern ClusterHistoryDataStep cluster_runtime_visibility_history_prepare_data_held(
+	const ClusterMxHistoryRequest *request, ClusterTxResolveMode mode,
+	const ClusterSemanticAdmissionToken *admission, ClusterUndoBlock0CurrentGuard *guard,
+	const ClusterUndoBlock0ResolvedRoot *root, volatile bool *cold_read_available);
+
+/* Same pool preload for already-qualified operation-aware MX A/B origin
+ * contexts only. Caller keeps the original exact-request/capture authority;
+ * this supplies candidate bytes, never a proof. Share the history per-drain
+ * budget/statistics; do not enable legacy resident-only operation readers. */
+extern ClusterHistoryDataStep cluster_runtime_visibility_mx_history_prepare_data_held(
+	const ClusterTxLocator *locator, ClusterTxResolveMode mode,
+	const ClusterSemanticAdmissionToken *admission, ClusterUndoBlock0CurrentGuard *guard,
+	const ClusterUndoBlock0ResolvedRoot *root, volatile bool *cold_read_available);
+
+#define CLUSTER_HISTORY_COLD_HIST_BUCKETS 11
+typedef struct ClusterHistoryColdStats {
+	uint64 reads, read_failures, read_ns, drain_ns, max_read_ns;
+	uint64 histogram[CLUSTER_HISTORY_COLD_HIST_BUCKETS];
+} ClusterHistoryColdStats;
+/* Process-local lifetime totals. Quantiles in dump are bucket upper bounds;
+ * maximum and cumulative nanoseconds are measured, not bucket estimates. */
+extern void cluster_runtime_visibility_history_cold_snapshot(ClusterHistoryColdStats *out);
+extern void cluster_runtime_visibility_history_cold_dump(char *out, Size capacity);
+
+/* Typed history strategy for the same three-current origin plan. request has
+ * passed the history codec and remains immutable across held calls, which
+ * stage private values only. The caller
+ * owns retention/admission, all releases and any LIVE CTRC touch under TT.
+ * No ordering, peer publication or retirement permission is conferred here.
+ * Canonical sampling requires independent original FullXid even for V1.
+ * Optional freeze record_out is provisional and cleared on failure. */
+extern ClusterRuntimeVisibilityOriginStep
+cluster_runtime_visibility_origin_plan_freeze_history_held(
+	const ClusterMxHistoryRequest *request, ClusterTxResolveMode mode,
+	const ClusterSemanticAdmissionToken *admission, ClusterUndoBlock0CurrentGuard *guard,
+	const ClusterUndoBlock0ResolvedRoot *root, ClusterRuntimeVisibilityOriginPlan *plan,
+	ClusterMxHistoryRecord *record_out, ClusterTxResolveReason *reason_out);
+extern bool cluster_runtime_visibility_origin_plan_sample_history_held(
+	ClusterRuntimeVisibilityOriginPlan *plan, const ClusterMxHistoryRequest *request,
+	ClusterTxResolveMode mode, const ClusterSemanticAdmissionToken *admission,
+	ClusterUndoBlock0CurrentGuard *guard, const ClusterUndoBlock0ResolvedRoot *root,
+	ClusterTxResolution *top_out, ClusterTxResolveReason *reason_out);
+extern ClusterTxOutcome cluster_runtime_visibility_origin_plan_copy_history_held(
+	ClusterRuntimeVisibilityOriginPlan *plan, const ClusterMxHistoryRequest *request,
+	ClusterTxResolveMode mode, const ClusterSemanticAdmissionToken *admission,
+	ClusterUndoBlock0CurrentGuard *guard, const ClusterUndoBlock0ResolvedRoot *root,
+	ClusterTxResolution *top_out, ClusterMxHistoryRecord *record_out, uint32 *data_generation_out,
+	char data_out[BLCKSZ], ClusterTxResolveReason *reason_out);
+
+/* Exact wire/scope is copied before acquisition. Poll shares the original
+ * one-step FSM and cancellation/ERROR cleanup; it never waits or reads cold
+ * DATA. Pending/failure clear metadata and leave DATA unchanged. Completion
+ * consumes state only after final release and admission recheck. A local
+ * result is not a peer proof: GCS must still qualify and publish its reply. */
+extern bool cluster_runtime_visibility_history_origin_read_begin(
+	ClusterRuntimeVisibilityOperationRead *state, const ClusterMxHistoryRequestWire *request,
+	ClusterTxResolveMode mode, const ClusterSemanticAdmissionToken *admission,
+	ClusterTxResolveReason *reason_out);
+extern ClusterRuntimeVisibilityOperationStep cluster_runtime_visibility_history_origin_read_poll(
+	ClusterRuntimeVisibilityOperationRead *state, ClusterTxResolution *top_out,
+	ClusterMxHistoryRecord *record_out, uint32 *data_generation_out, char data_out[BLCKSZ],
+	ClusterTxResolveReason *reason_out);
+
+/* Held strategy for the original LMS origin context; never acquires/releases
+ * a guard or reads cold DATA. Pass the same exact key through all phases.
+ * sample's LIVE is provisional first-DATA input for conservative CTRC touch,
+ * not an effect proof. Original TT FullXid must independently match the key.
+ * copy consumes the plan once and clears top/effect on failure. The caller
+ * must finish guard release and final admission checks before publication. */
+extern ClusterRuntimeVisibilityOriginStep
+cluster_runtime_visibility_origin_plan_freeze_mx_operation_held(
+	const ClusterSavepointOperationKey *key, ClusterTxResolveMode mode,
+	const ClusterSemanticAdmissionToken *admission, ClusterUndoBlock0CurrentGuard *guard,
+	const ClusterUndoBlock0ResolvedRoot *root, ClusterRuntimeVisibilityOriginPlan *plan,
+	ClusterTxResolveReason *reason);
+extern bool cluster_runtime_visibility_origin_plan_sample_mx_operation_held(
+	ClusterRuntimeVisibilityOriginPlan *plan, const ClusterSavepointOperationKey *key,
+	ClusterTxResolveMode mode, const ClusterSemanticAdmissionToken *admission,
+	ClusterUndoBlock0CurrentGuard *guard, const ClusterUndoBlock0ResolvedRoot *root,
+	bool *live, ClusterTxResolveReason *reason);
+/* Provisional copy of the already sampled TT candidate, for a conservative
+ * CTRC touch under the same held guard. No lookup or final effect authority. */
+extern bool cluster_runtime_visibility_origin_plan_mx_sampled_top(
+	const ClusterRuntimeVisibilityOriginPlan *plan, ClusterTxResolution *top,
+	bool *physical_active);
+extern bool cluster_runtime_visibility_origin_plan_copy_mx_operation_held(
+	ClusterRuntimeVisibilityOriginPlan *plan, const ClusterSavepointOperationKey *key,
+	ClusterTxResolveMode mode, const ClusterSemanticAdmissionToken *admission,
+	ClusterUndoBlock0CurrentGuard *guard, const ClusterUndoBlock0ResolvedRoot *root,
+	ClusterTxResolution *top, ClusterSavepointEffectProof *effect, ClusterTxResolveReason *reason);
+
+/* Exact MX compare inputs use the same original DATA/TT/fresh-DATA guard
+ * lifecycle. The caller zeroes the address-stable state before begin and
+ * owns cancellation. Pending/failure clears effect; resident poll never
+ * waits or reads through. Only the blocking variant may wait/read through. */
+extern bool cluster_runtime_visibility_mx_operation_origin_read_begin(
+	ClusterRuntimeVisibilityOperationRead *state, const ClusterSavepointOperationKey *key,
+	ClusterTxResolveMode mode, const ClusterSemanticAdmissionToken *admission,
+	ClusterTxResolveReason *reason_out);
+extern ClusterRuntimeVisibilityOperationStep
+cluster_runtime_visibility_mx_operation_origin_read_poll(
+	ClusterRuntimeVisibilityOperationRead *state, ClusterSavepointEffectProof *effect_out,
+	ClusterTxResolveReason *reason_out);
+extern bool cluster_runtime_visibility_resolve_mx_operation_origin_admitted(
+	const ClusterSavepointOperationKey *key, ClusterTxResolveMode mode,
+	const ClusterSemanticAdmissionToken *admission, ClusterSavepointEffectProof *effect_out,
+	ClusterTxResolveReason *reason_out);
+
+/* Synchronous local-origin owner for the explicit operation plan. It performs
+ * three original SCUR acquisitions, releases every phase and stages outputs
+ * through final release/admission. Cold DATA uses the original pool only in
+ * DATA phases; no pin/guard spans the TT sample. Caller owns independent
+ * expected identity and reader/retention scope. Foreign requests remain
+ * UNKNOWN until an operation-aware peer consumer exists; no ordinary RPC
+ * fallback may discard disposition. It drives the same continuation with
+ * original event waits and synchronous-only cold DATA read-through. */
+extern ClusterTxOutcome cluster_runtime_visibility_resolve_operation_origin_admitted(
+	const ClusterTxLocator *locator, const ClusterSavepointOperation *expected,
+	ClusterTxResolveMode mode, const ClusterSemanticAdmissionToken *admission,
+	ClusterTxResolution *top_out, ClusterSavepointReaderRecord *operation_out,
+	char data_out[BLCKSZ], ClusterTxResolveReason *reason_out);
+/* Blocking original origin owner for immutable-head discovery. The identity
+ * is compare data, not a parent mapping or terminal/cache/reclamation proof.
+ * All outputs remain private through the final release/admission fence. */
+/* Explicit current-top challenge permits V1 links in own-operation history. */
+extern ClusterTxOutcome cluster_runtime_visibility_resolve_own_operation_head_origin_admitted(
+	const ClusterTxLocator *locator, const ClusterItlSlotData *head, const BufferTag *tag,
+	const ClusterSavepointOperation *owner, ClusterTxResolveMode mode,
+	const ClusterSemanticAdmissionToken *admission, ClusterSavepointReaderIdentity *identity_out,
+	ClusterTxResolution *top_out, ClusterSavepointReaderRecord *operation_out,
+	char data_out[BLCKSZ], ClusterTxResolveReason *reason_out);
+extern ClusterTxOutcome cluster_runtime_visibility_resolve_operation_head_origin_admitted(
+	const ClusterTxLocator *locator, const ClusterItlSlotData *head, const BufferTag *tag,
+	ClusterTxResolveMode mode, const ClusterSemanticAdmissionToken *admission,
+	ClusterSavepointReaderIdentity *identity_out, ClusterTxResolution *top_out,
+	ClusterSavepointReaderRecord *operation_out, char data_out[BLCKSZ],
+	ClusterTxResolveReason *reason_out);
+/* Same blocking lifecycle without a backend publication receipt. NULL retained
+ * permits only an operation-bearing first head; V1 needs a qualified identity
+ * from this construction and still repeats every original current phase. */
+extern ClusterTxOutcome cluster_runtime_visibility_resolve_retained_operation_head_origin_admitted(
+	const ClusterTxLocator *locator, const ClusterItlSlotData *head, const BufferTag *tag,
+	const ClusterSavepointReaderIdentity *retained, ClusterTxResolveMode mode,
+	const ClusterSemanticAdmissionToken *admission, ClusterSavepointReaderIdentity *identity_out,
+	ClusterTxResolution *top_out, ClusterSavepointReaderRecord *operation_out,
+	char data_out[BLCKSZ], ClusterTxResolveReason *reason_out);
 extern bool cluster_runtime_visibility_origin_plan_canonical_logical(
 	const ClusterRuntimeVisibilityOriginPlan *plan, ClusterUndoBlock0LogicalKey *logical_out);
 extern bool cluster_runtime_visibility_origin_plan_canonical_physical(
@@ -461,6 +724,25 @@ extern ClusterVisTtProof cluster_vis_tt_block_exact_proof(
 	uint32 expected_segment_generation, uint16 expected_slot_offset,
 	TransactionId expected_xid, uint16 expected_wrap, SCN *out_commit_scn);
 
+/* Copy one slot only after explicit TT32/TT40 framing, owner and generation
+ * checks. TT40 additionally validates the stored original identity. This is
+ * an observation, not a transaction verdict or a live-origin grant; callers
+ * retain their exact xid/wrap, C1b and final current/ROOT/admission checks.
+ * TT32 leaves FullXid invalid. Refusal clears both outputs. */
+extern bool cluster_vis_tt_block_slot_read(
+	const char *block, uint32 expected_segment_id, uint8 expected_owner_instance,
+	uint32 expected_segment_generation, uint16 expected_slot_offset,
+	TTSlot *out_slot, FullTransactionId *out_original_full_xid);
+
+/* Same exact predicate, additionally copying the persisted TT40 FullXid.
+ * TT32 leaves it invalid; no epoch is inferred. NONE clears both outputs.
+ * A known FullXid from an independent carrier must still match in full. */
+extern ClusterVisTtProof cluster_vis_tt_block_exact_fact(
+	const char *block, uint32 expected_segment_id, uint8 expected_owner_instance,
+	uint32 expected_segment_generation, uint16 expected_slot_offset,
+	TransactionId expected_xid, uint16 expected_wrap, SCN *out_commit_scn,
+	FullTransactionId *out_original_full_xid);
+
 /* A local, bounded same-header batch; no wire or persistent layout. */
 #define CLUSTER_VIS_TT_EXACT_BATCH_MAX CLUSTER_ITL_INITRANS_DEFAULT
 
@@ -474,6 +756,8 @@ typedef struct ClusterVisTtExactBatch {
 	uint32 count;
 	ClusterVisTtProof proofs[CLUSTER_VIS_TT_EXACT_BATCH_MAX];
 	SCN commit_scns[CLUSTER_VIS_TT_EXACT_BATCH_MAX];
+	/* Same exact TT40 bytes; legacy TT32 leaves these invalid. No grant. */
+	FullTransactionId original_full_xids[CLUSTER_VIS_TT_EXACT_BATCH_MAX];
 	ClusterLiveAuthority authority;
 } ClusterVisTtExactBatch;
 
@@ -484,6 +768,8 @@ typedef struct ClusterVisTtExactBatch {
  * in request order; any missing/mismatching fact refuses the complete batch
  * and zeroes out.  Input and output must not overlap.  Equal xids are never
  * coalesced: each slot/wrap is checked independently against the same bytes.
+ * TT40 also returns that exact slot's persisted FullXid; TT32 leaves it
+ * invalid. A known caller FullXid must match in full before consumption.
  *
  * These are TT facts, not row terminal verdicts: COMMITTED remains precommit
  * evidence requiring the origin's C1b finalization.  The caller must still

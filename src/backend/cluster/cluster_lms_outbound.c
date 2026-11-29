@@ -41,6 +41,7 @@
 #include "cluster/cluster_guc.h"
 #include "cluster/cluster_epoch.h"
 #include "cluster/cluster_membership.h"
+#include "cluster/cluster_mx_history_wire.h"
 #include "cluster/cluster_clean_leave.h"
 #include "cluster/cluster_ic.h"
 #include "cluster/cluster_ic_envelope.h"
@@ -60,7 +61,8 @@
 #ifdef USE_PGRAC_CLUSTER
 
 #define PGRAC_LMS_OUTBOUND_CAPACITY 256
-#define PGRAC_LMS_OUTBOUND_PAYLOAD_MAX RESOURCE_X_PROOF_V1_BYTES
+/* Same FIFO owns history requests and complete operation-MX frames too. */
+#define PGRAC_LMS_OUTBOUND_PAYLOAD_MAX 768
 #define PGRAC_LMS_RESOURCE_X_PROBE_BUDGET 4
 #define PGRAC_LMS_RESOURCE_X_CALLS_PER_TICK 16
 
@@ -97,15 +99,16 @@ typedef struct ClusterLmsOutboundSlot {
 
 StaticAssertDecl(PGRAC_LMS_OUTBOUND_PAYLOAD_MAX >= RESOURCE_X_PROOF_V1_BYTES,
 				 "LMS outbound slot must hold a Resource-X proof ACK");
-StaticAssertDecl(sizeof(ClusterLmsOutboundSlot) == 408,
+StaticAssertDecl(sizeof(ClusterLmsOutboundSlot) == 864,
 				 "LMS outbound slot capability guard layout changed");
 
 typedef struct ClusterLmsZeroBlockReplyWire {
 	GcsBlockReplyHeader header;
 	char block_data[GCS_BLOCK_DATA_SIZE];
+	ClusterR4CrOwnerWire requester_owner;
 } ClusterLmsZeroBlockReplyWire;
 
-StaticAssertDecl(sizeof(ClusterLmsZeroBlockReplyWire) == GCS_BLOCK_REPLY_PAYLOAD_TOTAL_SIZE,
+StaticAssertDecl(sizeof(ClusterLmsZeroBlockReplyWire) == CLUSTER_R4_CR_REPLY_PAYLOAD_SIZE,
 				 "staged zero-block reply must preserve the GCS reply wire size");
 
 typedef struct ClusterLmsOutboundState {
@@ -910,7 +913,8 @@ static bool
 lms_outbound_enqueue_zero_block_reply_internal(int worker_id, uint32 dest_node_id,
 											   const GcsBlockReplyHeader *header, bool direct_land,
 											   uint32 required_capability,
-											   uint32 connection_generation)
+											   uint32 connection_generation,
+											   const ClusterR4CrOwnerWire *owner)
 {
 	ClusterLmsOutboundState *ring;
 	LWLock *lock;
@@ -925,6 +929,13 @@ lms_outbound_enqueue_zero_block_reply_internal(int worker_id, uint32 dest_node_i
 			return false;
 	} else if (header->status != (uint8)GCS_BLOCK_REPLY_DENIED_PENDING_X)
 		return false;
+	if (owner != NULL) {
+		ClusterR4CrOwnerChallenge decoded;
+
+		if (!r4_cap_bound || !ClusterR4CrOwnerWireGet(owner, &decoded)
+			|| !ClusterR4CrOwnerForRequester(&decoded, (int32)dest_node_id))
+			return false;
+	}
 	if (cluster_lms_outbound_rings == NULL || OB_LOCK(worker_id) == NULL)
 		return false;
 
@@ -940,10 +951,12 @@ lms_outbound_enqueue_zero_block_reply_internal(int worker_id, uint32 dest_node_i
 	slot->msg_type = PGRAC_IC_MSG_GCS_BLOCK_REPLY;
 	slot->kind = (uint8)(direct_land ? CLUSTER_LMS_OUTBOUND_DIRECT_ZERO_BLOCK_REPLY
 									 : CLUSTER_LMS_OUTBOUND_ZERO_BLOCK_REPLY);
-	slot->payload_len = sizeof(*header);
+	slot->payload_len = sizeof(*header) + (owner != NULL ? sizeof(*owner) : 0);
 	slot->required_capability = required_capability;
 	slot->connection_generation = connection_generation;
 	memcpy(slot->payload, header, sizeof(*header));
+	if (owner != NULL)
+		memcpy(slot->payload + sizeof(*header), owner, sizeof(*owner));
 	ring->head = (ring->head + 1) % PGRAC_LMS_OUTBOUND_CAPACITY;
 	ring->count++;
 	LWLockRelease(lock);
@@ -958,11 +971,11 @@ cluster_lms_outbound_enqueue_zero_block_reply(int worker_id, uint32 dest_node_id
 											  const GcsBlockReplyHeader *header, bool direct_land)
 {
 	return lms_outbound_enqueue_zero_block_reply_internal(worker_id, dest_node_id, header,
-														  direct_land, 0, 0);
+														  direct_land, 0, 0, NULL);
 }
 
 /* PGRAC R4 adaptation: stage a typed 25/26 refusal on the requester's exact
- * HELLO-authenticated connection.  The existing DATA slot remains 144 bytes;
+ * HELLO-authenticated connection.  The existing DATA slot is unchanged;
  * only the 48-byte header is retained until drain expands the zero page. */
 bool
 cluster_lms_outbound_enqueue_zero_block_reply_cap_bound(int worker_id, uint32 dest_node_id,
@@ -973,7 +986,35 @@ cluster_lms_outbound_enqueue_zero_block_reply_cap_bound(int worker_id, uint32 de
 	if (required_capability == 0)
 		return false;
 	return lms_outbound_enqueue_zero_block_reply_internal(
-		worker_id, dest_node_id, header, false, required_capability, connection_generation);
+		worker_id, dest_node_id, header, false, required_capability, connection_generation, NULL);
+}
+
+/* CR refusals echo the same requester challenge; internal verdict refusals
+ * retain their original header-only staging and wire length. */
+bool
+cluster_lms_outbound_enqueue_r4_refusal_cap_bound(int worker_id, uint32 dest_node_id,
+												  const GcsBlockReplyHeader *header,
+												  const ClusterR4CrOwnerWire *owner,
+												  uint32 required_capability,
+												  uint32 connection_generation)
+{
+	if (required_capability == 0 || owner == NULL)
+		return false;
+	return lms_outbound_enqueue_zero_block_reply_internal(
+		worker_id, dest_node_id, header, false, required_capability, connection_generation, owner);
+}
+
+/* Notify only the exact history family. The GCS owner revalidates all 424
+ * bytes before marking its original slot stale; this is not a wire reply. */
+static void
+lms_outbound_history_discard(const ClusterLmsOutboundSlot *slot)
+{
+	if (slot->kind == (uint8)CLUSTER_LMS_OUTBOUND_FRAME
+		&& slot->msg_type == PGRAC_IC_MSG_GCS_BLOCK_FORWARD
+		&& slot->payload_len == CLUSTER_MX_HISTORY_REQUEST_BYTES && slot->payload[64] == 4
+		&& slot->payload[65] == CLUSTER_MX_HISTORY_KIND)
+		cluster_gcs_block_mx_history_send_failed(slot->payload, slot->payload_len,
+												 (int32)slot->dest_node_id);
 }
 
 /* A missing first DATA stream leaves the logical request owned by this ring.
@@ -1312,7 +1353,9 @@ cluster_lms_outbound_drain_send(int worker_id)
 		} else if (slot.kind == (uint8)CLUSTER_LMS_OUTBOUND_ZERO_BLOCK_REPLY
 				   || slot.kind == (uint8)CLUSTER_LMS_OUTBOUND_DIRECT_ZERO_BLOCK_REPLY) {
 			if (slot.msg_type != PGRAC_IC_MSG_GCS_BLOCK_REPLY
-				|| slot.payload_len != sizeof(GcsBlockReplyHeader)) {
+				|| (slot.payload_len != sizeof(GcsBlockReplyHeader)
+					&& slot.payload_len
+						   != sizeof(GcsBlockReplyHeader) + CLUSTER_R4_CR_OWNER_WIRE_BYTES)) {
 				rc = CLUSTER_IC_SEND_HARD_ERROR;
 				goto handle_send_result;
 			}
@@ -1328,9 +1371,23 @@ cluster_lms_outbound_drain_send(int worker_id)
 				rc = CLUSTER_IC_SEND_HARD_ERROR;
 				goto handle_send_result;
 			}
+			if (slot.payload_len != sizeof(GcsBlockReplyHeader)) {
+				ClusterR4CrOwnerChallenge decoded;
+
+				memcpy(&zero_reply.requester_owner, slot.payload + sizeof(GcsBlockReplyHeader),
+					   sizeof(zero_reply.requester_owner));
+				if (slot.required_capability == 0
+					|| !ClusterR4CrOwnerWireGet(&zero_reply.requester_owner, &decoded)
+					|| !ClusterR4CrOwnerForRequester(&decoded, (int32)slot.dest_node_id)) {
+					rc = CLUSTER_IC_SEND_HARD_ERROR;
+					goto handle_send_result;
+				}
+			}
 			zero_reply.header.checksum = cluster_gcs_block_compute_checksum(zero_reply.block_data);
 			send_payload = &zero_reply;
-			send_payload_len = sizeof(zero_reply);
+			send_payload_len = slot.payload_len == sizeof(GcsBlockReplyHeader)
+								   ? GCS_BLOCK_REPLY_PAYLOAD_TOTAL_SIZE
+								   : sizeof(zero_reply);
 		} else if (slot.kind != (uint8)CLUSTER_LMS_OUTBOUND_FRAME
 				   && slot.kind != (uint8)CLUSTER_LMS_OUTBOUND_BLOCK_REQUEST) {
 			rc = CLUSTER_IC_SEND_HARD_ERROR;
@@ -1352,6 +1409,7 @@ cluster_lms_outbound_drain_send(int worker_id)
 			&& !lms_outbound_frame_current(&slot, worker_id)) {
 			lms_outbound_ordinary_tt_capture(observations, lengthof(observations), &n_observations,
 											 &slot, "FRAME_STALE", -1);
+			lms_outbound_history_discard(&slot);
 			continue;
 		}
 
@@ -1466,6 +1524,7 @@ cluster_lms_outbound_drain_send(int worker_id)
 			cluster_lms_obs_note_outbound_not_admitted(worker_id);
 			break;
 		case CLUSTER_IC_SEND_HARD_ERROR:
+			lms_outbound_history_discard(&slot);
 			/* The remote-S status is the sole retained proof after the exact
 			 * local downgrade, so even a hard transport error keeps its ring
 			 * owner.  Generic requests retain their original self-heal rule. */

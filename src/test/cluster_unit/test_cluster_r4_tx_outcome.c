@@ -20,12 +20,17 @@
 #include "postgres.h"
 
 #include "access/clog.h"
+#include "access/heapam.h"
 #include "access/xact.h"
 #include "access/subtrans.h"
 #include "access/twophase.h"
 #include "access/xlog.h"
 #include "cluster/cluster_epoch.h"
 #include "cluster/cluster_inject.h"
+#include "cluster/cluster_heap_freeze.h"
+#include "cluster/cluster_qvotec.h"
+#include "cluster/cluster_reconfig.h"
+#include "cluster/cluster_membership.h"
 #include "cluster/cluster_multixact_current_stats.h"
 #include "cluster/cluster_multixact_current_wire.h"
 #include "cluster/cluster_runtime_visibility.h"
@@ -35,6 +40,10 @@
 #include "cluster/cluster_uba.h"
 #include "cluster/cluster_undo_record.h"
 #include "cluster/cluster_undo_record_api.h"
+#include "cluster/cluster_savepoint_reader.h"
+#include "cluster/cluster_qvotec.h"
+#include "cluster/cluster_reconfig.h"
+#include "cluster/cluster_membership.h"
 #include "cluster/cluster_semantic_activation.h"
 #include "cluster/cluster_terminal_ref_census.h"
 #include "cluster/cluster_undo_segment.h"
@@ -62,6 +71,7 @@ bool cluster_trace_normal_stop = false;
 volatile uint32 CritSectionCount;
 PGPROC *MyProc;
 int MyProcPid = 7411;
+#define FIXTURE_HAS_MY_PROC_PID 1
 
 /* This fixture exercises the original producer with diagnostics disabled. */
 void
@@ -166,6 +176,9 @@ static bool test_twophase_prepared;
 static TransactionId test_twophase_xid;
 static int test_twophase_calls;
 static TTSlot test_tt_slot;
+static bool test_mixed_top_enabled;
+static TTSlot test_mixed_top_slot;
+static XidStatus test_mixed_top_native_status;
 static SCN test_commit_scn;
 static uint64 test_formation_epoch;
 static ClusterNormalStartState test_normal_start_state;
@@ -199,11 +212,41 @@ static int test_candidate_wait_calls;
 static int test_candidate_wakes_before_terminal;
 static uint64 test_vis_evidence[CLUSTER_VIS_METRIC_COUNT];
 static int test_candidate_exit_hooks_ensure_calls;
-static uint32 test_candidate_acquire_segments[8];
+static uint32 test_candidate_acquire_segments[144];
 static int test_candidate_held_count;
 static int test_candidate_max_held_count;
 static int test_candidate_extract_calls;
 static bool test_candidate_mutate_record_on_recheck;
+static bool test_operation_page_enabled;
+static bool test_operation_worker_enabled;
+static bool test_operation_worker_current_busy;
+static PGAlignedBlock test_operation_page;
+static bool test_operation_multidata_enabled;
+static bool test_operation_multidata_cold;
+static unsigned test_operation_multidata_mask;
+static PGAlignedBlock test_operation_multidata_pages[2];
+static uint32 test_operation_multidata_requests[144];
+static unsigned test_operation_multidata_request_count;
+static int test_operation_acquire_failure_call;
+static int test_operation_pin_depth;
+static int test_operation_release_pending_call;
+static int test_operation_release_poll_count;
+static bool test_operation_release_poll_failed;
+static int test_operation_release_wait_count;
+static void (*test_operation_release_observer)(void);
+static bool test_operation_cr_revoke_on_decision;
+
+/* Existing pending-receipt tests model the backend-local top capture only;
+ * they do not execute the live frame/capture implementation. */
+bool
+cluster_savepoint_operation_matches_current(const ClusterSavepointOperation *operation)
+{
+	return operation != NULL && operation->top.xid == TEST_ORIGIN_XID
+		   && operation->top.origin_instance == 1 && operation->operation_sequence == 1
+		   && operation->subid == TopSubTransactionId
+		   && U64FromFullTransactionId(operation->top_fxid) == TEST_ORIGIN_XID
+		   && FullTransactionIdEquals(operation->top_fxid, operation->operation_fxid);
+}
 static ClusterUndoBlock0Result test_candidate_sample_result;
 static bool test_candidate_sample_known;
 static bool test_candidate_extract_result;
@@ -211,6 +254,9 @@ static bool test_candidate_extract_short;
 static uint32 test_candidate_data_generation;
 static uint32 test_candidate_tt_generation;
 static bool test_candidate_copy_physical_slot;
+static bool test_candidate_tt_v2;
+static uint64 test_candidate_persisted_full;
+static int test_candidate_tt_fault;
 static bool test_current_owner_available;
 static bool test_current_owner_drift_on_recheck;
 static int test_current_owner_calls;
@@ -347,6 +393,12 @@ cluster_scn_observe(SCN remote_scn pg_attribute_unused())
 int
 scn_time_cmp(SCN a, SCN b)
 {
+	/* Model an external admission change after origin has released, while
+	 * the new CR consumer makes its local publication decision. */
+	if (test_operation_cr_revoke_on_decision && test_candidate_release_calls == 3) {
+		test_admission_revoked = true;
+		test_operation_cr_revoke_on_decision = false;
+	}
 	return scn_local(a) == scn_local(b) ? 0 : (scn_local(a) > scn_local(b) ? 1 : -1);
 }
 
@@ -397,10 +449,58 @@ test_uba_equal(UBA left, UBA right)
 	return left.raw[0] == right.raw[0] && left.raw[1] == right.raw[1];
 }
 
+/* Opt-in storage images; the ordinary fixture still requires DATA block7. */
+static char *
+test_operation_data_page(uint32 block, bool current)
+{
+	if (!test_operation_multidata_enabled) {
+		UT_ASSERT_EQ(block, 7);
+		return test_operation_page.data;
+	}
+	if (current) {
+		UT_ASSERT(test_operation_multidata_request_count
+				  < lengthof(test_operation_multidata_requests));
+		if (test_operation_multidata_request_count < lengthof(test_operation_multidata_requests))
+			test_operation_multidata_requests[test_operation_multidata_request_count++] = block;
+	}
+	if (block < 7 || block > 9 || !(test_operation_multidata_mask & (1U << (block - 7))))
+		return NULL;
+	return block == 7 ? test_operation_page.data : test_operation_multidata_pages[block - 8].data;
+}
+
 size_t
 cluster_undo_get_record(UBA uba, void *out_buffer, size_t buffer_size)
 {
 	test_undo_read_calls++;
+	if (test_operation_worker_enabled) {
+		uint32 segment, block;
+		uint16 tt, row;
+		UndoBlockHeader header;
+		UndoSlotDirEntry slot;
+		uint32 directory;
+		const char *page = test_operation_page.data;
+
+		if (!uba_decode_record(uba, &segment, &block, &tt, &row)
+			|| (!test_operation_multidata_enabled && block != 7))
+			return 0;
+		if (test_operation_multidata_enabled)
+			page = test_operation_data_page(block, false);
+		if (page == NULL)
+			return 0;
+		memcpy(&header, page, sizeof(header));
+		if (header.slot_count == 0 || header.slot_count > (BLCKSZ - sizeof(header)) / sizeof(slot)
+			|| row >= header.slot_count)
+			return 0;
+		directory = BLCKSZ - (uint32)header.slot_count * sizeof(slot);
+		memcpy(&slot, page + BLCKSZ - ((uint32)row + 1) * sizeof(slot), sizeof(slot));
+		if (header.free_offset < sizeof(header) || header.free_offset > directory
+			|| slot.record_offset < sizeof(header) || slot.record_offset > header.free_offset
+			|| slot.record_length > header.free_offset - slot.record_offset
+			|| slot.record_length > buffer_size)
+			return 0;
+		memcpy(out_buffer, page + slot.record_offset, slot.record_length);
+		return slot.record_length;
+	}
 	UT_ASSERT(test_uba_equal(uba, test_origin_locator.uba));
 	UT_ASSERT(out_buffer != NULL);
 	UT_ASSERT(buffer_size >= sizeof(test_origin_record));
@@ -485,10 +585,15 @@ cluster_tt_slot_durable_locate_any_by_xid_origin(int origin_node, TransactionId 
 }
 
 #include "test_cluster_tt_locator_family.inc"
+/* Explicit child-origin input for exact-operation consumer tests. */
+static TransactionId test_operation_consumer_child;
 
 int
 cluster_xid_origin_slot(TransactionId xid)
 {
+	if (TransactionIdIsNormal(test_operation_consumer_child)
+		&& xid == test_operation_consumer_child)
+		return 0;
 	if (test_mx_batch_enabled && xid == TEST_ORIGIN_XID + 1)
 		return 1;
 	UT_ASSERT_EQ((int)xid, (int)TEST_ORIGIN_XID);
@@ -651,7 +756,9 @@ TransactionIdGetStatus(TransactionId xid, XLogRecPtr *lsn)
 		pg_re_throw();
 	if (lsn != NULL)
 		*lsn = test_flush_lsn;
-	if (test_native_script_pos < test_native_script_count) {
+	if (test_mixed_top_enabled && xid == TEST_ORIGIN_XID + 2)
+		status = test_mixed_top_native_status;
+	else if (test_native_script_pos < test_native_script_count) {
 		UT_ASSERT_EQ((int)xid, (int)test_native_script_xids[test_native_script_pos]);
 		status = test_native_script_statuses[test_native_script_pos++];
 	} else {
@@ -796,6 +903,8 @@ cluster_undo_block0_current_acquire_begin_admitted(
 	ClusterUndoBlock0Result *failure pg_attribute_unused())
 {
 	UT_ASSERT(test_candidate_acquire_calls < (int)lengthof(test_candidate_acquire_segments));
+	if (test_candidate_acquire_calls >= (int)lengthof(test_candidate_acquire_segments))
+		return CLUSTER_UNDO_BLOCK0_CURRENT_FAILED;
 	test_candidate_acquire_segments[test_candidate_acquire_calls] = key->segment_id;
 	test_candidate_acquire_calls++;
 	UT_ASSERT_EQ(key->owner_instance, 1);
@@ -803,6 +912,16 @@ cluster_undo_block0_current_acquire_begin_admitted(
 	UT_ASSERT_EQ(mode, CLUSTER_UNDO_BLOCK0_SCUR);
 	UT_ASSERT_EQ(test_xact_lock_depth, 0);
 	UT_ASSERT(test_admission_token_exact(admission));
+	if (test_operation_release_pending_call != 0
+		&& test_operation_release_pending_call == test_candidate_release_calls)
+		UT_ASSERT_EQ(test_operation_release_poll_count, 2);
+	/* Model original current_resid_already_active() for the cohort test. */
+	if (test_operation_worker_current_busy && test_candidate_held_count != 0) {
+		*failure = CLUSTER_UNDO_BLOCK0_AUTHORITY_DENIED;
+		return CLUSTER_UNDO_BLOCK0_CURRENT_FAILED;
+	}
+	if (test_operation_acquire_failure_call == test_candidate_acquire_calls)
+		return CLUSTER_UNDO_BLOCK0_CURRENT_FAILED;
 	if (test_candidate_acquire_step == CLUSTER_UNDO_BLOCK0_CURRENT_HELD) {
 		test_candidate_held_count++;
 		if (test_candidate_max_held_count < test_candidate_held_count)
@@ -830,6 +949,13 @@ cluster_undo_block0_current_wait_reply(ClusterUndoBlock0CurrentGuard *guard pg_a
 {
 	UT_ASSERT(site == CLUSTER_UNDO_BLOCK0_WAIT_RUNTIME_VIS_ACQUIRE
 			  || site == CLUSTER_UNDO_BLOCK0_WAIT_RUNTIME_VIS_RELEASE);
+	if (site == CLUSTER_UNDO_BLOCK0_WAIT_RUNTIME_VIS_RELEASE) {
+		test_operation_release_wait_count++;
+		UT_ASSERT_EQ(test_operation_release_poll_count, 1);
+		if (test_operation_release_observer != NULL)
+			test_operation_release_observer();
+		return true;
+	}
 	test_candidate_wait_calls++;
 	UT_ASSERT_EQ(test_candidate_poll_calls, test_candidate_wait_calls);
 	/* A wake alone is not a grant: the product must repoll each time. */
@@ -868,8 +994,43 @@ cluster_undo_block0_current_copy_resident(
 	UT_ASSERT_EQ(expected->value, root->root_id == 91 ? test_candidate_data_generation
 													  : test_candidate_tt_generation);
 	memset(private_page, 0, BLCKSZ);
+	/* Supply the real identity prefix, not just a slot-shaped byte array. */
+	header->pd_flags = PD_UNDO_SEG_HEADER;
+	header->pd_pagesize_version = BLCKSZ | PG_PAGE_LAYOUT_VERSION;
+	header->segment_id = root->root_id == 91 ? TEST_RECORD_SEGMENT : TEST_TT_SEGMENT;
+	header->segment_size_bytes = UNDO_SEGMENT_SIZE_BYTES;
+	header->segment_state = SEGMENT_ACTIVE;
+	header->owner_instance = 1;
+	header->tt_slots_count = TT_SLOTS_PER_SEGMENT;
+	header->wrap_count = expected->value;
 	if (test_candidate_copy_physical_slot)
 		header->tt_slots[TEST_TT_OFFSET] = test_tt_slot;
+	if (test_candidate_copy_physical_slot && test_mixed_top_enabled)
+		header->tt_slots[TEST_TT_OFFSET + 1] = test_mixed_top_slot;
+	if (test_candidate_tt_v2) {
+		UndoSegmentHeaderDataV2 *v2 = (UndoSegmentHeaderDataV2 *)private_page;
+
+		memset(private_page + offsetof(UndoSegmentHeaderData, tt_slots), 0,
+			   BLCKSZ - offsetof(UndoSegmentHeaderData, tt_slots));
+		v2->tt_layout_version = CLUSTER_UNDO_TT_LAYOUT_V2;
+		v2->tt_slot_bytes = CLUSTER_UNDO_TT_SLOT_V2_BYTES;
+		v2->wrap_count = expected->value;
+		if (test_candidate_copy_physical_slot) {
+			memcpy(&v2->tt_slots[TEST_TT_OFFSET], &test_tt_slot, sizeof(test_tt_slot));
+			v2->tt_slots[TEST_TT_OFFSET].original_full_xid = test_candidate_persisted_full;
+		}
+		switch (test_candidate_tt_fault) {
+		case 1: v2->tt_slot_bytes--; break;
+		case 2: v2->tt_layout_version++; break;
+		case 3: v2->tt_layout_reserved = 1; break;
+		case 4: v2->wrap_count++; break;
+		case 5: v2->owner_instance++; break;
+		case 6: v2->tt_slots[TEST_TT_OFFSET].original_full_xid = 0; break;
+		case 7: v2->tt_slots[TEST_TT_OFFSET].original_full_xid = UINT64_MAX; break;
+		case 8: v2->tt_slots[TEST_TT_OFFSET].original_full_xid++; break;
+		default: break;
+		}
+	}
 	if (test_candidate_copy_generation_drift)
 		test_candidate_tt_generation++;
 	if (test_candidate_after_block0_copy != NULL)
@@ -1176,14 +1337,20 @@ LWLockReleaseAll(void)
 bool
 cluster_undo_buf_copy_resident(uint32 segment_id, uint8 owner, uint32 block_no, char dst[BLCKSZ])
 {
+	const char *page;
+
 	test_candidate_data_copy_calls++;
 	UT_ASSERT_EQ(segment_id, TEST_RECORD_SEGMENT);
 	UT_ASSERT_EQ(owner, 1);
-	UT_ASSERT_EQ(block_no, 7);
+	page = test_operation_data_page(block_no, true);
+	if (page == NULL || (test_operation_multidata_enabled && test_operation_multidata_cold))
+		return false;
 	if (test_candidate_data_copy_calls <= 2
 		&& (test_candidate_cold_copy_mask & (1u << (test_candidate_data_copy_calls - 1))) != 0)
 		return false;
 	memset(dst, 0x5a, BLCKSZ);
+	if (test_operation_page_enabled)
+		memcpy(dst, page, BLCKSZ);
 	return true;
 }
 
@@ -1203,21 +1370,27 @@ char *
 cluster_undo_buf_pin(uint32 segment_id, uint8 owner, uint32 block_no, ClusterUndoBufMode mode,
 					 ClusterUndoBufPin *pin)
 {
+	const char *page;
+
 	test_candidate_data_pin_calls++;
 	UT_ASSERT_EQ(cluster_node_id, 0);
 	UT_ASSERT_EQ(segment_id, TEST_RECORD_SEGMENT);
 	UT_ASSERT_EQ(owner, 1);
-	UT_ASSERT_EQ(block_no, 7);
+	page = test_operation_data_page(block_no, true);
 	UT_ASSERT_EQ(mode, CLUSTER_UNDO_BUF_SHARED);
 	UT_ASSERT_EQ(test_candidate_held_count, 1);
 	pin->slot = -1;
 	if (test_candidate_data_io_throw)
 		pg_re_throw();
-	if (test_candidate_data_pool_disabled)
+	if (test_candidate_data_pool_disabled || page == NULL)
 		return NULL;
 	pin->slot = 0;
 	pin->mode = mode;
+	if (test_operation_page_enabled)
+		test_operation_pin_depth++;
 	memset(test_candidate_io_page.data, 0x5a, BLCKSZ);
+	if (test_operation_page_enabled)
+		memcpy(test_candidate_io_page.data, page, BLCKSZ);
 	if (test_candidate_data_io_generation_drift && test_candidate_data_pin_calls == 2)
 		test_candidate_data_generation++;
 	return test_candidate_io_page.data;
@@ -1230,6 +1403,8 @@ cluster_undo_buf_unpin(ClusterUndoBufPin *pin)
 	UT_ASSERT_EQ(pin->mode, CLUSTER_UNDO_BUF_SHARED);
 	UT_ASSERT_EQ(test_candidate_held_count, 1);
 	test_candidate_data_unpin_calls++;
+	if (test_operation_page_enabled)
+		test_operation_pin_depth--;
 	pin->slot = -1;
 }
 
@@ -1240,6 +1415,11 @@ cluster_cr_r4_extract_resident_record(const char resident_undo_page[BLCKSZ] pg_a
 									  ClusterTxLocator *canonical_locator_out)
 {
 	test_candidate_extract_calls++;
+	if (test_operation_page_enabled
+		&& !cluster_undo_record_validate_identity(
+			request_locator, request_locator->uba,
+			(const UndoRecordHeader *)(test_operation_page.data + sizeof(UndoBlockHeader)), NULL))
+		return false;
 	UT_ASSERT_EQ(request_locator->tt_wrap, TT_WRAP_INVALID);
 	if (!test_candidate_extract_result)
 		return false;
@@ -1265,6 +1445,8 @@ cluster_undo_block0_current_release_begin(ClusterUndoBlock0CurrentGuard *guard
 		UT_ASSERT(!*test_updater_retry_observer);
 	UT_ASSERT(test_candidate_held_count > 0);
 	test_candidate_held_count--;
+	if (test_operation_release_observer != NULL)
+		test_operation_release_observer();
 	if (test_candidate_release_fault_call != 0
 		&& test_candidate_release_calls != test_candidate_release_fault_call)
 		return CLUSTER_UNDO_BLOCK0_CURRENT_RELEASED;
@@ -1327,6 +1509,8 @@ cluster_undo_block0_current_release_begin(ClusterUndoBlock0CurrentGuard *guard
 	}
 	if (test_candidate_release_failed)
 		return CLUSTER_UNDO_BLOCK0_CURRENT_FAILED;
+	if (test_candidate_release_calls == test_operation_release_pending_call)
+		return CLUSTER_UNDO_BLOCK0_CURRENT_PENDING;
 	return CLUSTER_UNDO_BLOCK0_CURRENT_RELEASED;
 }
 
@@ -1334,6 +1518,13 @@ ClusterUndoBlock0CurrentStep
 cluster_undo_block0_current_release_poll(ClusterUndoBlock0CurrentGuard *guard pg_attribute_unused(),
 										 ClusterUndoBlock0Result *failure pg_attribute_unused())
 {
+	if (test_operation_release_pending_call != 0) {
+		test_operation_release_poll_count++;
+		if (test_operation_release_poll_failed)
+			return CLUSTER_UNDO_BLOCK0_CURRENT_FAILED;
+		return test_operation_release_poll_count == 1 ? CLUSTER_UNDO_BLOCK0_CURRENT_PENDING
+													  : CLUSTER_UNDO_BLOCK0_CURRENT_RELEASED;
+	}
 	UT_ASSERT(false);
 	return CLUSTER_UNDO_BLOCK0_CURRENT_FAILED;
 }
@@ -1381,6 +1572,7 @@ cluster_gcs_block_r4_tx_resolve_fetch_and_wait(int32 origin_node, const ClusterT
 static void
 reset_exact_origin_fixture(void)
 {
+	test_operation_consumer_child = InvalidTransactionId;
 	cluster_runtime_visibility_exact_counters_reset();
 	memset(&test_origin_locator, 0, sizeof(test_origin_locator));
 	test_origin_locator.uba = uba_encode(TEST_RECORD_SEGMENT, 7, TEST_TT_OFFSET, 400);
@@ -1490,6 +1682,19 @@ reset_exact_origin_fixture(void)
 	test_candidate_max_held_count = 0;
 	test_candidate_extract_calls = 0;
 	test_candidate_mutate_record_on_recheck = false;
+	test_operation_page_enabled = false;
+	test_operation_worker_enabled = false;
+	test_operation_multidata_enabled = false;
+	test_mixed_top_enabled = false;
+	test_operation_worker_current_busy = false;
+	test_operation_acquire_failure_call = 0;
+	test_operation_pin_depth = 0;
+	test_operation_release_pending_call = 0;
+	test_operation_release_poll_count = 0;
+	test_operation_release_poll_failed = false;
+	test_operation_release_wait_count = 0;
+	test_operation_release_observer = NULL;
+	test_operation_cr_revoke_on_decision = false;
 	test_candidate_sample_result = CLUSTER_UNDO_BLOCK0_OK;
 	test_candidate_sample_known = true;
 	test_candidate_extract_result = true;
@@ -1497,6 +1702,9 @@ reset_exact_origin_fixture(void)
 	test_candidate_data_generation = 17;
 	test_candidate_tt_generation = 23;
 	test_candidate_copy_physical_slot = true;
+	test_candidate_tt_v2 = false;
+	test_candidate_persisted_full = 0;
+	test_candidate_tt_fault = 0;
 	test_current_owner_available = false;
 	test_current_owner_drift_on_recheck = false;
 	test_current_owner_calls = 0;
@@ -7504,7 +7712,10 @@ UT_TEST(test_aborted_modification_projection_rejects_malformed_record_image)
 				else ((UndoDeletePayload *)test_origin_payload)->full_tuple_offset = BLCKSZ;
 				break;
 			case 7: test_origin_payload[old_offset + offsetof(HeapTupleHeaderData, t_hoff)] = 0; break;
-			case 8: test_origin_payload[old_offset + offsetof(HeapTupleHeaderData, t_hoff)] = UINT8_MAX; break;
+			case 8:
+				test_origin_payload[old_offset + offsetof(HeapTupleHeaderData, t_hoff)]
+					= (char)UINT8_MAX;
+				break;
 			case 9: test_origin_record.flags = 0; break;
 			}
 			resolve_creation_record(false, 0, &resolution);
@@ -7836,14 +8047,572 @@ UT_TEST(test_retained_slot_identity_does_not_escape_original_final_fences)
 }
 
 #include "test_cluster_r4_canonical_sampling.h"
+#include "test_cluster_savepoint_origin_plan.inc"
+#include "test_cluster_savepoint_origin_driver.inc"
+#include "test_cluster_savepoint_cr_consumer.inc"
+#include "test_cluster_savepoint_origin_poll.inc"
+#include "test_cluster_savepoint_origin_worker.inc"
+#include "test_cluster_owner_full_fixture.h"
+#include "test_cluster_savepoint_owner_worker.inc"
+#include "test_cluster_savepoint_peer_worker.inc"
+
+/* The persisted TT identity is historical evidence, not a new live grant. */
+UT_TEST(test_tt40_canonical_persisted_identity_without_live_source)
+{
+	for (int variant = 0; variant < 4; variant++) {
+		int same = variant & 1;
+		ClusterTxResolution resolution;
+
+		setup_original_full_xid(same);
+		test_candidate_tt_v2 = true;
+		test_candidate_persisted_full = U64FromFullTransactionId(test_original_full_xid);
+		test_original_available = false;
+		if (variant >= 2)
+			test_candidate_data_generation = test_candidate_tt_generation = 0;
+		UT_ASSERT_EQ(resolve_original_full_xid(CLUSTER_TX_RESOLVE_TERMINAL_CENSUS,
+			&resolution), CLUSTER_TX_COMMITTED);
+		UT_ASSERT_EQ(U64FromFullTransactionId(resolution.local_original_full_xid),
+			test_candidate_persisted_full);
+		UT_ASSERT(resolution.local_creation_target.valid);
+		UT_ASSERT_EQ(test_original_calls, 1);
+		UT_ASSERT_EQ(g_retained_origin_reads, 1);
+		UT_ASSERT_EQ(test_candidate_max_held_count, 1);
+		UT_ASSERT_EQ(test_candidate_held_count, 0);
+		UT_ASSERT_EQ(test_candidate_acquire_calls, same ? 1 : 3);
+	}
+}
+
+UT_TEST(test_tt40_canonical_live_sources_match_persisted_full_identity)
+{
+	for (int same = 0; same < 2; same++) {
+		for (int sources = 1; sources < 4; sources++) {
+			ClusterTxResolution resolution;
+
+			setup_original_full_xid(same);
+			test_candidate_tt_v2 = true;
+			test_candidate_persisted_full = U64FromFullTransactionId(test_original_full_xid);
+			test_original_available = (sources & 1) != 0;
+			g_retained_origin_available = (sources & 2) != 0;
+			g_retained_origin_full = test_original_full_xid;
+			UT_ASSERT_EQ(resolve_original_full_xid(CLUSTER_TX_RESOLVE_TERMINAL_CENSUS,
+				&resolution), CLUSTER_TX_COMMITTED);
+			UT_ASSERT_EQ(U64FromFullTransactionId(resolution.local_original_full_xid),
+				test_candidate_persisted_full);
+			UT_ASSERT_EQ(g_retained_origin_reads, 1);
+			UT_ASSERT_EQ(test_candidate_held_count, 0);
+		}
+	}
+}
+
+UT_TEST(test_tt40_canonical_same_raw_different_full_identity_refuses)
+{
+	for (int same = 0; same < 2; same++) {
+		for (int source = 0; source < 2; source++) {
+			ClusterTxResolution resolution;
+
+			setup_original_full_xid(same);
+			test_candidate_tt_v2 = true;
+			test_candidate_persisted_full = U64FromFullTransactionId(test_original_full_xid);
+			if (source == 0)
+				test_original_full_xid = FullTransactionIdFromEpochAndXid(10, TEST_ORIGIN_XID);
+			else {
+				g_retained_origin_available = true;
+				g_retained_origin_full = FullTransactionIdFromEpochAndXid(10, TEST_ORIGIN_XID);
+			}
+			UT_ASSERT_EQ(resolve_original_full_xid(CLUSTER_TX_RESOLVE_TERMINAL_CENSUS,
+				&resolution), CLUSTER_TX_UNKNOWN);
+			UT_ASSERT(!FullTransactionIdIsValid(resolution.local_original_full_xid));
+			UT_ASSERT(!resolution.local_creation_target.valid);
+			UT_ASSERT_EQ(test_candidate_held_count, 0);
+		}
+	}
+}
+
+UT_TEST(test_tt40_canonical_malformed_slot_refuses_before_native_lookup)
+{
+	for (int same = 0; same < 2; same++) {
+		for (int fault = 1; fault <= 8; fault++) {
+			ClusterTxResolution resolution;
+
+			setup_original_full_xid(same);
+			test_candidate_tt_v2 = true;
+			test_candidate_persisted_full = U64FromFullTransactionId(test_original_full_xid);
+			test_candidate_tt_fault = fault;
+			UT_ASSERT_EQ(resolve_original_full_xid(CLUSTER_TX_RESOLVE_TERMINAL_CENSUS,
+				&resolution), CLUSTER_TX_UNKNOWN);
+			UT_ASSERT(!FullTransactionIdIsValid(resolution.local_original_full_xid));
+			UT_ASSERT_EQ(test_original_calls, 0);
+			UT_ASSERT_EQ(test_native_status_calls, 0);
+			UT_ASSERT_EQ(test_candidate_held_count, 0);
+		}
+	}
+}
+
+UT_TEST(test_tt40_canonical_original_final_fences_still_clear_identity)
+{
+	for (int same = 0; same < 2; same++) {
+		for (int drift = 1; drift <= 4; drift++) {
+			ClusterTxResolution resolution;
+
+			setup_original_full_xid(same);
+			test_candidate_tt_v2 = true;
+			test_candidate_persisted_full = U64FromFullTransactionId(test_original_full_xid);
+			if (drift == 2)
+				test_regular_root_resolve_calls = 2;
+			test_original_drift = drift;
+			UT_ASSERT_EQ(resolve_original_full_xid(CLUSTER_TX_RESOLVE_TERMINAL_CENSUS,
+				&resolution), drift == 4 ? CLUSTER_TX_COMMITTED : CLUSTER_TX_UNKNOWN);
+			UT_ASSERT(!FullTransactionIdIsValid(resolution.local_original_full_xid));
+			UT_ASSERT_EQ(test_candidate_held_count, 0);
+		}
+	}
+}
+
+UT_TEST(test_tt40_held_physical_and_current_owner_status_readers)
+{
+	for (int physical = 0; physical < 2; physical++) {
+		for (int state = 0; state < 3; state++) {
+			ClusterSemanticAdmissionToken admission = {
+				.feature_bit = CLUSTER_SEMANTIC_FEATURE_R4_SYNC_CR_V1,
+				.record_generation = 5, .formation_epoch = 42,
+				.side = CLUSTER_SEMANTIC_TARGET_SIDE, .entered = true
+			};
+			ClusterUndoBlock0CurrentGuard guard = {0};
+			ClusterUndoBlock0ResolvedRoot root = {
+				.intent = CLUSTER_UNDO_PATH_RUNTIME_SHARED, .root_id = 92, .root_generation = 7
+			};
+			ClusterTTSlotPhysicalLocator locator = {
+				.segment_id = TEST_TT_SEGMENT, .xid = TEST_ORIGIN_XID,
+				.slot_offset = TEST_TT_OFFSET, .wrap = TEST_ORIGIN_WRAP
+			};
+			ClusterTTStatusKey key;
+			ClusterTTStatusResult result;
+			bool physical_active;
+
+			reset_exact_origin_fixture();
+			test_candidate_tt_v2 = true;
+			test_candidate_persisted_full = U64FromFullTransactionId(
+				FullTransactionIdFromEpochAndXid(9, TEST_ORIGIN_XID));
+			test_current_owner_available = true;
+			if (state == 0) {
+				test_tt_slot.status = TT_SLOT_ACTIVE;
+				test_tt_slot.commit_scn = InvalidScn;
+				test_current_owner.status = CTS_ACTIVE;
+				test_native_status = TRANSACTION_STATUS_IN_PROGRESS;
+				test_twophase_xid = TEST_ORIGIN_XID;
+			} else if (state == 1) {
+				test_current_owner.status = CTS_COMMITTED;
+				test_current_owner.commit_scn = test_tt_slot.commit_scn;
+			} else if (state == 2) {
+				test_tt_slot.status = TT_SLOT_ABORTED;
+				test_tt_slot.commit_scn = InvalidScn;
+				test_current_owner.status = CTS_ABORTED;
+				test_native_status = TRANSACTION_STATUS_ABORTED;
+			}
+			if (physical)
+				UT_ASSERT(cluster_runtime_visibility_physical_locator_sample_held(&locator,
+					&admission, &guard, &root, &key, &result, &physical_active, NULL));
+			else
+				UT_ASSERT(cluster_runtime_visibility_current_owner_sample_held(TEST_ORIGIN_XID,
+					&test_current_owner, &admission, &guard, &root, &key, &result, &physical_active));
+			UT_ASSERT_EQ(result.status, state == 0 ? CLUSTER_TT_STATUS_IN_PROGRESS :
+				state == 1 ? CLUSTER_TT_STATUS_COMMITTED : CLUSTER_TT_STATUS_ABORTED);
+			UT_ASSERT_EQ(physical_active, state == 0);
+			UT_ASSERT_EQ(test_candidate_block0_copy_calls, 1);
+			for (int fault = 1; fault <= 8; fault++) {
+				test_candidate_tt_fault = fault;
+				test_native_status_calls = 0;
+				if (physical)
+					UT_ASSERT(!cluster_runtime_visibility_physical_locator_sample_held(&locator,
+						&admission, &guard, &root, &key, &result, &physical_active, NULL));
+				else
+					UT_ASSERT(!cluster_runtime_visibility_current_owner_sample_held(TEST_ORIGIN_XID,
+						&test_current_owner, &admission, &guard, &root, &key, &result, &physical_active));
+				UT_ASSERT_EQ(result.status, CLUSTER_TT_STATUS_UNKNOWN);
+				UT_ASSERT(!result.authoritative);
+				UT_ASSERT(!physical_active);
+				UT_ASSERT_EQ(test_native_status_calls, 0);
+			}
+		}
+	}
+}
+
+/* Use the real canonical TT40 producer and freeze CU. Page/final-owner facts
+ * are caller inputs here; this does not exercise a live VACUUM lifetime. */
+static void
+init_tt40_freeze_consumer(bool same_segment, unsigned zero_fields,
+	ClusterHeapFreezePageBatchV1 *page, ClusterHeapFreezeProofBatchV1 *proofs,
+	ClusterHeapFreezeFinalFenceV1 *fence)
+{
+	ClusterTxResolution resolution;
+	ClusterSemanticAdmissionToken admission = {
+		.feature_bit = CLUSTER_SEMANTIC_FEATURE_R4_SYNC_CR_V1,
+		.record_generation = 5, .side = CLUSTER_SEMANTIC_TARGET_SIDE, .entered = true
+	};
+	ClusterHeapFreezeTupleInputV1 *tuple;
+	ClusterTxResolveReason reason;
+
+	setup_original_full_xid(same_segment);
+	test_candidate_tt_v2 = true;
+	test_candidate_persisted_full = U64FromFullTransactionId(test_original_full_xid);
+	test_original_available = false;
+	if (zero_fields & 1)
+		test_candidate_data_generation = test_candidate_tt_generation = 0;
+	if (zero_fields & 2)
+		test_tt_generation = 0;
+	if (zero_fields & 4)
+		test_formation_epoch = CLUSTER_EPOCH_INITIAL;
+	admission.formation_epoch = test_formation_epoch;
+	UT_ASSERT_EQ(cluster_runtime_visibility_resolve_exact_origin_admitted(
+		&test_origin_locator, CLUSTER_TX_RESOLVE_TERMINAL_CENSUS, &admission,
+		&resolution, &reason), CLUSTER_TX_COMMITTED);
+	UT_ASSERT(resolution.local_canonical_valid);
+	UT_ASSERT(resolution.local_creation_target.valid);
+	UT_ASSERT_EQ(U64FromFullTransactionId(resolution.local_original_full_xid),
+		test_candidate_persisted_full);
+	UT_ASSERT_EQ(resolution.local_canonical_generation,
+		same_segment ? test_candidate_data_generation : test_candidate_tt_generation);
+	UT_ASSERT_EQ(resolution.authority.origin_epoch, test_formation_epoch);
+	UT_ASSERT_EQ(resolution.authority.tt_generation, test_tt_generation);
+	UT_ASSERT_EQ(test_candidate_held_count, 0);
+
+	memset(page, 0, sizeof(*page));
+	memset(proofs, 0, sizeof(*proofs));
+	memset(fence, 0, sizeof(*fence));
+	fence->identity.state = CLUSTER_SPACE_IDENTITY_LIVE;
+	fence->identity.key.locator = resolution.local_creation_target.locator;
+	fence->identity.sequence = 1;
+	fence->block = resolution.local_creation_target.block;
+	fence->page_lsn = 0x987654321ULL;
+	fence->page_version = scn_encode(0, 90);
+	fence->holder_sequence = 11;
+	fence->master_sequence = 12;
+	fence->admission_generation = 5;
+	proofs->proof_count = 1;
+	UT_ASSERT(cluster_heap_freeze_build_canonical_proof_v1(&test_origin_locator,
+		&resolution, fence, fence, true, true, true, &proofs->proofs[0]));
+	page->identity = fence->identity;
+	page->block = fence->block;
+	page->page_lsn = fence->page_lsn;
+	page->page_version = fence->page_version;
+	page->carrier_request_count = 1;
+	page->carrier_requests[0].locator = test_origin_locator;
+	page->carrier_requests[0].carrier.xid = test_origin_locator.xid;
+	page->carrier_requests[0].carrier.undo_segment_head = test_origin_locator.uba;
+	page->tuple_count = 1;
+	tuple = &page->tuples[0];
+	tuple->offset = resolution.local_creation_target.offset;
+	tuple->tuple_offset = MAXALIGN(SizeOfPageHeaderData);
+	tuple->tuple_length = resolution.local_creation_target.tuple_length;
+	tuple->header_length = SizeofHeapTupleHeader;
+	tuple->raw_xmin = test_origin_locator.xid;
+	tuple->infomask = HEAP_XMAX_INVALID;
+	tuple->infomask2 = 5;
+	tuple->has_carrier = true;
+	tuple->itl_slot_index = test_origin_locator.itl_slot_index;
+	tuple->carrier = page->carrier_requests[0].carrier;
+	tuple->creation_target_proof_index = CLUSTER_HEAP_FREEZE_NO_CREATION_TARGET;
+}
+
+static void
+check_tt40_initial_freeze_consumer(unsigned zero_fields)
+{
+	for (int same = 0; same < 2; same++) {
+		ClusterHeapFreezePageBatchV1 page;
+		ClusterHeapFreezeProofBatchV1 proofs;
+		ClusterHeapFreezeFinalFenceV1 fence;
+		ClusterHeapFreezeXminCandidateBatchV1 candidates;
+		HeapTupleFreeze single, batch;
+		TransactionId horizon = InvalidTransactionId;
+		FullTransactionId limit = FullTransactionIdFromEpochAndXid(9, 900);
+		SCN h = scn_encode(0, 200);
+		int acquires;
+
+		init_tt40_freeze_consumer(same, zero_fields, &page, &proofs, &fence);
+		acquires = test_candidate_acquire_calls;
+		UT_ASSERT_EQ(cluster_heap_freeze_validate_canonical_proof_v1(&proofs.proofs[0]),
+			CLUSTER_HEAP_FREEZE_PROOF_PROVEN);
+		UT_ASSERT_EQ(cluster_heap_freeze_bind_creation_targets_v1(&page, &proofs, &fence), 1);
+		UT_ASSERT_EQ(U64FromFullTransactionId(page.tuples[0].original_creator_full_xid),
+			test_candidate_persisted_full);
+		UT_ASSERT(cluster_heap_freeze_select_xmin_candidates_v1(&page, &proofs, &fence,
+			limit, h, &candidates));
+		UT_ASSERT_EQ(candidates.target_count, 1);
+		UT_ASSERT(cluster_heap_freeze_prepare_xmin_v1(&page, &proofs, &fence, 0,
+			candidates.targets[0].original_creator_full_xid, limit, h, &single));
+		UT_ASSERT(cluster_heap_freeze_prepare_xmin_batch_v1(&page, &proofs, &fence,
+			candidates.targets, 1, limit, h, &batch, 1, &horizon));
+		UT_ASSERT_EQ(single.offset, page.tuples[0].offset);
+		UT_ASSERT_EQ(single.t_infomask, page.tuples[0].infomask | HEAP_XMIN_FROZEN);
+		UT_ASSERT_EQ(single.t_infomask2, page.tuples[0].infomask2);
+		UT_ASSERT_EQ(single.xmax, page.tuples[0].raw_xmax);
+		UT_ASSERT(memcmp(&single, &batch, sizeof(single)) == 0);
+		UT_ASSERT_EQ(horizon, TEST_ORIGIN_XID);
+		UT_ASSERT_EQ(test_candidate_acquire_calls, acquires);
+		UT_ASSERT_EQ(test_candidate_held_count, 0);
+	}
+}
+
+UT_TEST(test_tt40_known_generation_zero_reaches_freeze_plan)
+{
+	check_tt40_initial_freeze_consumer(0);
+	check_tt40_initial_freeze_consumer(1);
+}
+
+UT_TEST(test_tt40_zero_rollover_count_reaches_freeze_plan)
+{
+	check_tt40_initial_freeze_consumer(2);
+}
+
+UT_TEST(test_tt40_initial_epoch_and_all_zero_counters_reach_freeze_plan)
+{
+	check_tt40_initial_freeze_consumer(4);
+	check_tt40_initial_freeze_consumer(7);
+}
+
+UT_TEST(test_tt40_initial_counters_keep_identity_current_and_strict_bounds)
+{
+	for (int fault = 0; fault < 15; fault++) {
+		ClusterHeapFreezePageBatchV1 page;
+		ClusterHeapFreezeProofBatchV1 proofs;
+		ClusterHeapFreezeFinalFenceV1 fence;
+		ClusterHeapFreezeXminCandidateBatchV1 candidates;
+		HeapTupleFreeze plan, saved_plan;
+		FullTransactionId original = FullTransactionIdFromEpochAndXid(9, TEST_ORIGIN_XID);
+		FullTransactionId limit = FullTransactionIdFromEpochAndXid(9, 900);
+		SCN h = scn_encode(0, 200);
+
+		init_tt40_freeze_consumer(false, 7, &page, &proofs, &fence);
+		UT_ASSERT_EQ(cluster_heap_freeze_validate_canonical_proof_v1(&proofs.proofs[0]),
+			CLUSTER_HEAP_FREEZE_PROOF_PROVEN);
+		switch (fault) {
+		case 0: proofs.proofs[0].c1b_finalized = false; break;
+		case 1: proofs.proofs[0].authority_current = false; break;
+		case 2: proofs.proofs[0].admission_current = false; break;
+		case 3: proofs.proofs[0].current_fence.page_lsn++; break;
+		case 4: proofs.proofs[0].resolution.local_canonical_generation = UINT32_MAX; break;
+		case 5: proofs.proofs[0].resolution.local_canonical.xid++; break;
+		case 6: proofs.proofs[0].resolution.local_canonical.wrap++; break;
+		case 7: proofs.proofs[0].resolution.local_canonical_valid = false; break;
+		case 8: proofs.proofs[0].resolution.local_original_full_xid = InvalidFullTransactionId; break;
+		case 9: proofs.proofs[0].resolution.local_creation_target.offset++; break;
+		case 10: limit = original; break;
+		case 11: limit = FullTransactionIdFromEpochAndXid(8, 900); break;
+		case 12: h = proofs.proofs[0].resolution.commit_scn; break;
+		case 13: original = FullTransactionIdFromEpochAndXid(10, TEST_ORIGIN_XID); break;
+		case 14: proofs.proofs[0].resolution.authority.live_hwm_lsn = InvalidXLogRecPtr; break;
+		}
+		cluster_heap_freeze_bind_creation_targets_v1(&page, &proofs, &fence);
+		memset(&candidates, 0xA5, sizeof(candidates));
+		if (cluster_heap_freeze_select_xmin_candidates_v1(&page, &proofs, &fence,
+			limit, h, &candidates))
+			UT_ASSERT_EQ(candidates.target_count, fault == 13 ? 1 : 0);
+		memset(&plan, 0xA5, sizeof(plan)); saved_plan = plan;
+		UT_ASSERT(!cluster_heap_freeze_prepare_xmin_v1(&page, &proofs, &fence, 0,
+			original, limit, h, &plan));
+		UT_ASSERT(memcmp(&plan, &saved_plan, sizeof(plan)) == 0);
+		UT_ASSERT_EQ(test_candidate_held_count, 0);
+	}
+}
+
+static void
+init_tt40_held_status_fixture(int state)
+{
+	setup_original_full_xid(false);
+	test_candidate_tt_v2 = true;
+	test_candidate_persisted_full = U64FromFullTransactionId(test_original_full_xid);
+	test_candidate_held_count = 1;
+	test_current_owner_available = true;
+	if (state == 0) {
+		test_tt_slot.status = TT_SLOT_ACTIVE;
+		test_tt_slot.commit_scn = InvalidScn;
+		test_current_owner.status = CTS_ACTIVE;
+		test_native_status = TRANSACTION_STATUS_IN_PROGRESS;
+		test_twophase_xid = TEST_ORIGIN_XID;
+	} else if (state == 1) {
+		test_current_owner.status = CTS_COMMITTED;
+		test_current_owner.commit_scn = test_tt_slot.commit_scn;
+	} else {
+		test_tt_slot.status = TT_SLOT_ABORTED;
+		test_tt_slot.commit_scn = InvalidScn;
+		test_current_owner.status = CTS_ABORTED;
+		test_native_status = TRANSACTION_STATUS_ABORTED;
+	}
+}
+
+static bool
+sample_tt40_held_status(bool physical, ClusterTTStatusKey *key, ClusterTTStatusResult *result,
+						bool *active, bool *retry)
+{
+	ClusterSemanticAdmissionToken admission = {
+		.feature_bit = CLUSTER_SEMANTIC_FEATURE_R4_SYNC_CR_V1,
+		.record_generation = 5, .formation_epoch = 42,
+		.side = CLUSTER_SEMANTIC_TARGET_SIDE, .entered = true
+	};
+	ClusterUndoBlock0CurrentGuard guard = {0};
+	ClusterUndoBlock0ResolvedRoot root = {
+		.intent = CLUSTER_UNDO_PATH_RUNTIME_SHARED, .root_id = 92, .root_generation = 7
+	};
+	ClusterTTSlotPhysicalLocator locator = {
+		.segment_id = TEST_TT_SEGMENT, .xid = TEST_ORIGIN_XID,
+		.slot_offset = TEST_TT_OFFSET, .wrap = TEST_ORIGIN_WRAP
+	};
+
+	if (physical) {
+		test_current_segment = TEST_TT_SEGMENT + 1;
+		return cluster_runtime_visibility_physical_locator_sample_held(&locator, &admission,
+			&guard, &root, key, result, active, retry);
+	}
+	return cluster_runtime_visibility_current_owner_sample_held(TEST_ORIGIN_XID,
+		&test_current_owner, &admission, &guard, &root, key, result, active);
+}
+
+/* A valid TT40 page with the same raw xid cannot hide an exact live-source
+ * FullXid conflict in either current-MX status sampler. */
+UT_TEST(test_tt40_held_status_rejects_live_same_raw_different_epoch)
+{
+	for (int physical = 0; physical < 2; physical++) {
+		for (int state = 0; state < 3; state++) {
+			for (int source = 0; source < 2; source++) {
+				ClusterTTStatusKey key;
+				ClusterTTStatusResult result;
+				ClusterRuntimeVisibilityCounters counters;
+				bool active = true, retry = true;
+
+				init_tt40_held_status_fixture(state);
+				g_retained_origin_available = true;
+				g_retained_origin_full = test_original_full_xid;
+				if (source == 0)
+					test_original_full_xid = FullTransactionIdFromEpochAndXid(10, TEST_ORIGIN_XID);
+				else
+					g_retained_origin_full = FullTransactionIdFromEpochAndXid(10, TEST_ORIGIN_XID);
+				memset(&key, 0xa5, sizeof(key));
+				memset(&result, 0xa5, sizeof(result));
+				UT_ASSERT(!sample_tt40_held_status(physical, &key, &result, &active, &retry));
+				UT_ASSERT_EQ(key.local_xid, InvalidTransactionId);
+				UT_ASSERT_EQ(result.status, CLUSTER_TT_STATUS_UNKNOWN);
+				UT_ASSERT(!result.authoritative);
+				UT_ASSERT_EQ(result.commit_scn, InvalidScn);
+				UT_ASSERT(!active);
+				if (physical) UT_ASSERT(!retry);
+				UT_ASSERT_EQ(test_native_status_calls, 0);
+				UT_ASSERT_EQ(test_candidate_held_count, 1);
+				UT_ASSERT_EQ(test_ctrc_touch_calls, 0);
+				cluster_runtime_visibility_exact_counters_snapshot(&counters);
+				UT_ASSERT_EQ(counters.local_memo_publishes, 0);
+			}
+		}
+	}
+}
+
+UT_TEST(test_tt40_held_status_keeps_optional_sources_and_legacy_behavior)
+{
+	for (int physical = 0; physical < 2; physical++) {
+		for (int state = 0; state < 3; state++) {
+			for (int sources = 0; sources < 5; sources++) {
+				ClusterTTStatusKey key;
+				ClusterTTStatusResult result;
+				bool active = false, retry = false;
+
+				init_tt40_held_status_fixture(state);
+				test_original_available = (sources & 1) != 0;
+				g_retained_origin_available = (sources & 2) != 0;
+				g_retained_origin_full = test_original_full_xid;
+				if (sources == 4) {
+					/* Legacy status has no persisted FullXid to cross-check. */
+					test_candidate_tt_v2 = false;
+					test_original_available = g_retained_origin_available = true;
+					test_original_full_xid = g_retained_origin_full
+						= FullTransactionIdFromEpochAndXid(10, TEST_ORIGIN_XID);
+				} else if (sources == 0) {
+					test_candidate_tt_generation = 0;
+					test_original_key.segment_generation = 0;
+				}
+				UT_ASSERT(sample_tt40_held_status(physical, &key, &result, &active, &retry));
+				UT_ASSERT_EQ(result.status, state == 0 ? CLUSTER_TT_STATUS_IN_PROGRESS :
+					state == 1 ? CLUSTER_TT_STATUS_COMMITTED : CLUSTER_TT_STATUS_ABORTED);
+				UT_ASSERT(result.authoritative);
+				UT_ASSERT_EQ(active, state == 0);
+				UT_ASSERT(!retry);
+				UT_ASSERT_EQ(test_candidate_held_count, 1);
+				UT_ASSERT_EQ(test_ctrc_touch_calls, 0);
+				if (sources == 4) {
+					UT_ASSERT_EQ(test_original_calls, 0);
+					UT_ASSERT_EQ(g_retained_origin_reads, 0);
+				}
+			}
+		}
+	}
+}
+
+UT_TEST(test_tt40_held_status_source_drift_cannot_escape_original_fences)
+{
+	for (int physical = 0; physical < 2; physical++) {
+		for (int source = 0; source < 2; source++) {
+			for (int drift = 1; drift <= 4; drift++) {
+				ClusterTTStatusKey key;
+				ClusterTTStatusResult result;
+				bool active = true, retry = true;
+
+				init_tt40_held_status_fixture(1);
+				/* The shared root provider drifts on its third observation. */
+				if (drift == 2)
+					test_regular_root_resolve_calls = 2;
+				if (source == 0)
+					test_original_drift = drift;
+				else {
+					g_retained_origin_available = true;
+					g_retained_origin_full = test_original_full_xid;
+					g_retained_origin_drift = drift;
+				}
+				UT_ASSERT(!sample_tt40_held_status(physical, &key, &result, &active, &retry));
+				UT_ASSERT_EQ(result.status, CLUSTER_TT_STATUS_UNKNOWN);
+				UT_ASSERT(!result.authoritative);
+				UT_ASSERT(!active);
+				if (physical) UT_ASSERT(!retry);
+				UT_ASSERT_EQ(test_candidate_held_count, 1);
+				UT_ASSERT_EQ(test_candidate_cancel_calls + test_candidate_release_calls, 0);
+			}
+		}
+	}
+}
+
+UT_TEST(test_tt40_physical_memo_cannot_hide_later_fullxid_conflict)
+{
+	ClusterTTStatusKey key;
+	ClusterTTStatusResult result;
+	ClusterRuntimeVisibilityCounters before, after;
+	bool active = false, retry = false;
+
+	init_tt40_held_status_fixture(1);
+	UT_ASSERT(sample_tt40_held_status(true, &key, &result, &active, &retry));
+	cluster_runtime_visibility_exact_counters_snapshot(&before);
+	UT_ASSERT_EQ(before.local_memo_publishes, 1);
+	test_original_full_xid = FullTransactionIdFromEpochAndXid(10, TEST_ORIGIN_XID);
+	UT_ASSERT(!sample_tt40_held_status(true, &key, &result, &active, &retry));
+	UT_ASSERT_EQ(result.status, CLUSTER_TT_STATUS_UNKNOWN);
+	UT_ASSERT(!result.authoritative);
+	cluster_runtime_visibility_exact_counters_snapshot(&after);
+	UT_ASSERT_EQ(after.local_memo_hits, before.local_memo_hits);
+	UT_ASSERT_EQ(after.local_memo_publishes, before.local_memo_publishes);
+}
 
 int
-main(void)
+main(int argc, char **argv)
 {
+	/* Binary fixture mode must not emit the ordinary TAP stream. */
+	if (argc == 2 && strcmp(argv[1], "--owner-full-fixture") == 0)
+		return owner_worker_export_full(stdout);
+	if ((argc == 2 || argc == 3) && strcmp(argv[1], "--peer-full-proof-fixture") == 0) {
+		peer_projection_kind = argc == 3 ? (unsigned)atoi(argv[2]) : 0;
+		return peer_worker_export_full_mode(stdout, true);
+	}
+	if (argc == 2 && strcmp(argv[1], "--peer-full-fixture") == 0)
+		return peer_worker_export_full(stdout);
 #ifdef USE_ASSERT_CHECKING
-	UT_PLAN(235);
+	UT_PLAN(439);
 #else
-	UT_PLAN(234);
+	UT_PLAN(438);
 #endif
 	UT_RUN(test_canonical_trace_identifies_four_real_callers_and_recopies);
 	UT_RUN(test_canonical_pause_cancel_releases_original_guard);
@@ -7872,6 +8641,148 @@ main(void)
 	UT_RUN(test_canonical_preabort_preserves_current_allocator_corroboration);
 	UT_RUN(test_canonical_preabort_rechecks_data_and_guard_exit);
 	UT_RUN(test_canonical_commit_resample_rechecks_data_and_guard_exit);
+	UT_RUN(test_operation_worker_real_builder_yields_before_visibility);
+	UT_RUN(test_operation_worker_real_origin_completes_private_inverse);
+	UT_RUN(test_operation_worker_pending_current_is_bounded_and_counts_once);
+	UT_RUN(test_operation_worker_exact_forget_cancels_every_reader_phase);
+	UT_RUN(test_operation_worker_stale_admission_cancels_original_guard);
+	UT_RUN(test_operation_worker_wrong_owner_does_not_cancel_other_key);
+	UT_RUN(test_operation_worker_changed_route_cancels_exact_key);
+	UT_RUN(test_operation_worker_changed_private_source_never_publishes_full);
+	UT_RUN(test_operation_worker_unknown_prepared_and_cold_refuse);
+	UT_RUN(test_operation_worker_reselects_discarded_head_below_read_scn);
+	UT_RUN(test_operation_worker_sequence_regression_and_cycle_refuse);
+	UT_RUN(test_operation_worker_chain_limit_never_counts_pending_ticks);
+	UT_RUN(test_operation_worker_unadmitted_operation_has_no_authority);
+	UT_RUN(test_operation_worker_active_sample_survives_later_commit);
+	UT_RUN(test_operation_worker_changed_commit_scn_refuses_older_inverse);
+	UT_RUN(test_operation_worker_committed_regression_refuses_older_inverse);
+	UT_RUN(test_operation_worker_aborted_to_commit_refuses_older_inverse);
+	UT_RUN(test_operation_worker_stable_abort_allows_older_inverse);
+	UT_RUN(test_operation_worker_active_to_abort_remains_conservative);
+	UT_RUN(test_operation_worker_error_then_original_forget_is_idempotent);
+	UT_RUN(test_operation_worker_single_surviving_live_preserves_source);
+	UT_RUN(test_operation_worker_same_segment_cohort_waits_and_cancel_hands_off);
+	UT_RUN(test_operation_worker_live_head_keeps_result_while_older_insert_is_discarded);
+	UT_RUN(test_operation_worker_discarded_head_keeps_older_live_history);
+	UT_RUN(test_operation_worker_live_result_survives_disjoint_update_delete_and_lock);
+	UT_RUN(test_operation_worker_surviving_tid_overlap_refuses_older_projection);
+	UT_RUN(test_operation_worker_surviving_result_rejects_unknown_older_top);
+	UT_RUN(test_operation_worker_surviving_result_mutation_refuses_publication);
+	UT_RUN(test_operation_worker_exact_forget_frees_survivor_walk_and_original_guard);
+	UT_RUN(test_operation_worker_cohort_keeps_separate_survivor_pages);
+	UT_RUN(test_operation_worker_live_insert_update_preserves_same_tid_and_hot_chain);
+	UT_RUN(test_operation_worker_live_insert_delete_and_lock_keep_same_tid);
+	UT_RUN(test_operation_worker_overlapping_live_missing_creation_is_not_lineage);
+	UT_RUN(test_operation_worker_overlapping_live_validates_raw_predecessor_and_length);
+	UT_RUN(test_operation_worker_discarded_overlap_does_not_erase_live_successor);
+	UT_RUN(test_operation_worker_unqualified_multi_lock_never_publishes_survivor);
+	UT_RUN(test_operation_worker_live_update_preserves_root_over_discarded_update);
+	UT_RUN(test_operation_worker_live_delete_preserves_root_over_discarded_mutations);
+	UT_RUN(test_operation_worker_live_update_covers_discarded_delete_and_lock);
+	UT_RUN(test_operation_worker_live_root_projection_requires_identical_creation_bytes);
+	UT_RUN(test_operation_worker_kept_lock_does_not_grant_full_modify_coverage);
+	UT_RUN(test_operation_worker_root_overlap_never_bypasses_unknown_older_top);
+	UT_RUN(test_operation_worker_cross_page_discard_restores_each_exact_role);
+	UT_RUN(test_operation_worker_cross_page_live_keeps_both_roles);
+	UT_RUN(test_operation_worker_cross_page_late_live_inverses_both_roles);
+	UT_RUN(test_operation_worker_cross_page_role_and_tuple_mismatches_refuse);
+	UT_RUN(test_operation_worker_cross_page_cohort_keeps_role_proofs_separate);
+	UT_RUN(test_operation_worker_mixed_top_prior_restores_previous_owner);
+	UT_RUN(test_operation_worker_mixed_top_preserves_old_live_owner);
+	UT_RUN(test_operation_worker_mixed_top_late_live_keeps_discard_independent);
+	UT_RUN(test_operation_worker_mixed_top_old_active_is_conservative);
+	UT_RUN(test_operation_worker_mixed_top_exact_identity_refusals);
+	UT_RUN(test_operation_worker_mixed_top_cohort_has_private_observations);
+	UT_RUN(test_operation_worker_malformed_transaction_prev_preserves_output);
+	UT_RUN(test_operation_worker_kept_insert_covers_discarded_reused_creation);
+	UT_RUN(test_operation_worker_kept_insert_covers_visible_reused_creation);
+	UT_RUN(test_operation_worker_unkept_reused_creation_needs_no_witness);
+	UT_RUN(test_operation_worker_reused_creation_witness_mismatch_refuses);
+	UT_RUN(test_operation_worker_reused_creation_never_bypasses_unknown_top);
+	UT_RUN(test_operation_worker_reused_creation_cohort_has_private_witnesses);
+	UT_RUN(test_operation_worker_kept_update_covers_discarded_reused_creation);
+	UT_RUN(test_operation_worker_kept_update_covers_visible_reused_creation);
+	UT_RUN(test_operation_worker_kept_update_old_page_does_not_create_replacement);
+	UT_RUN(test_operation_worker_unkept_update_removes_reused_creation);
+	UT_RUN(test_operation_worker_update_creation_witness_mismatch_refuses);
+	UT_RUN(test_operation_worker_update_creation_cohort_is_private);
+	UT_RUN(test_operation_worker_long_discarded_chain_reaches_original_end);
+	UT_RUN(test_operation_worker_long_live_chain_preserves_literal_survivors);
+	UT_RUN(test_operation_worker_long_active_sample_never_promotes);
+	UT_RUN(test_operation_worker_long_chain_limit_is_exact);
+	UT_RUN(test_operation_worker_long_deep_history_refusals);
+	UT_RUN(test_operation_worker_long_cohort_has_private_progress);
+
+	UT_RUN(test_operation_poll_does_not_complete_inline);
+	UT_RUN(test_operation_poll_stages_outputs);
+	UT_RUN(test_operation_poll_same_and_cross_segment_complete);
+	UT_RUN(test_operation_poll_pending_acquire_never_waits);
+	UT_RUN(test_operation_poll_pending_release_is_not_complete);
+	UT_RUN(test_operation_poll_preserves_active_and_post_top_discard);
+	UT_RUN(test_operation_poll_copies_begin_inputs);
+	UT_RUN(test_operation_poll_cancel_every_phase);
+	UT_RUN(test_operation_poll_cancel_pending_guard);
+	UT_RUN(test_operation_poll_cold_data_is_resident_only);
+	UT_RUN(test_operation_poll_release_and_final_fences);
+	UT_RUN(test_operation_poll_stale_data_and_malformed_record);
+	UT_RUN(test_operation_poll_current_failures);
+	UT_RUN(test_operation_poll_error_cleanup_is_terminal);
+	UT_RUN(test_operation_poll_rebegin_does_not_lose_guard);
+	UT_RUN(test_operation_poll_duplicate_completion_cannot_publish);
+	UT_RUN(test_operation_poll_release_poll_failure_detaches);
+	UT_RUN(test_operation_poll_invalid_inputs_do_not_acquire);
+	UT_RUN(test_operation_poll_invalid_output_cancels_active);
+	UT_RUN(test_operation_head_without_backend_binding);
+	UT_RUN(test_operation_head_unknown_tt_wrap);
+	UT_RUN(test_operation_head_prior_owner_and_role_wrap);
+	UT_RUN(test_operation_head_live_keeps_validated_source);
+	UT_RUN(test_operation_head_post_top_discard);
+	UT_RUN(test_operation_head_preserves_sampled_active);
+	UT_RUN(test_operation_head_prepared_refuses);
+	UT_RUN(test_operation_head_exact_root_required);
+	UT_RUN(test_operation_head_tail_cannot_choose_other_owner);
+	UT_RUN(test_operation_head_canonical_not_self_certified);
+	UT_RUN(test_operation_head_fresh_data_and_release_fences);
+	UT_RUN(test_operation_head_source_result_alias);
+	UT_RUN(test_operation_head_final_admission_fence);
+	UT_RUN(test_operation_head_cold_reads_and_missing_data);
+	UT_RUN(test_operation_head_error_never_publishes);
+	UT_RUN(test_operation_cr_final_admission_fence);
+	UT_RUN(test_operation_cr_discarded_before_snapshot_is_inverse);
+	UT_RUN(test_operation_cr_live_uses_top_commit_boundary);
+	UT_RUN(test_operation_cr_active_stays_conservative);
+	UT_RUN(test_operation_cr_exact_top_abort_is_inverse);
+	UT_RUN(test_operation_cr_prepared_never_publishes_image);
+	UT_RUN(test_operation_cr_unknown_retains_input_and_output);
+	UT_RUN(test_operation_cr_keep_still_validates_exact_head);
+	UT_RUN(test_operation_cr_source_result_alias);
+	UT_RUN(test_operation_cr_uses_post_top_discard);
+	UT_RUN(test_operation_cr_error_does_not_publish);
+	UT_RUN(test_operation_driver_three_current_phases);
+	UT_RUN(test_operation_driver_post_top_discard);
+	UT_RUN(test_operation_driver_preserves_sampled_active);
+	UT_RUN(test_operation_driver_acquire_failures);
+	UT_RUN(test_operation_driver_release_failures);
+	UT_RUN(test_operation_driver_release_authority_fences);
+	UT_RUN(test_operation_driver_changed_data_refuses);
+	UT_RUN(test_operation_driver_cold_reads);
+	UT_RUN(test_operation_driver_cold_miss_refuses);
+	UT_RUN(test_operation_driver_error_cleanup);
+	UT_RUN(test_operation_driver_pending_waits);
+	UT_RUN(test_operation_driver_bad_and_foreign_inputs);
+	UT_RUN(test_operation_plan_requires_three_phases);
+	UT_RUN(test_operation_plan_consumes_post_top_discard);
+	UT_RUN(test_operation_plan_keeps_sampled_active);
+	UT_RUN(test_operation_plan_keeps_exact_abort);
+	UT_RUN(test_operation_plan_preserves_prepared);
+	UT_RUN(test_operation_plan_rejects_immutable_changes);
+	UT_RUN(test_operation_plan_rejects_discard_reversal);
+	UT_RUN(test_operation_plan_requires_exact_canonical);
+	UT_RUN(test_operation_plan_preserves_final_fences);
+	UT_RUN(test_operation_plan_cannot_escape_ordinary_api);
+	UT_RUN(test_operation_plan_rejects_bad_inputs);
+	UT_RUN(test_operation_plan_rejects_malformed_page);
 	UT_RUN(test_original_full_xid_reaches_same_and_cross_segment_census_result);
 	UT_RUN(test_original_full_xid_missing_or_key_alias_keeps_verdict_without_identity);
 	UT_RUN(test_original_full_xid_not_queried_for_other_roles_or_abort);
@@ -8082,6 +8993,69 @@ main(void)
 	UT_RUN(test_update_creation_target_names_replacement_not_old_tuple);
 	UT_RUN(test_noncreation_or_malformed_payload_keeps_verdict_without_target);
 	UT_RUN(test_creation_target_is_not_exported_after_final_data_fence_drift);
+	UT_RUN(test_creation_challenge_latest_live_lock_keeps_creator);
+	UT_RUN(test_creation_challenge_discarded_lock_does_not_hide_creator);
+	UT_RUN(test_operation_worker_kept_missing_old_target_uses_original_inverse);
+	UT_RUN(test_update_role_kept_creation_preserves_only_new_role);
+	UT_RUN(test_update_role_unkept_creation_runs_whole_inverse);
+	UT_RUN(test_update_role_kept_target_and_creation_are_independent);
+	UT_RUN(test_update_role_kept_lock_is_not_full_target_coverage);
+	UT_RUN(test_update_creation_latest_live_lock_keeps_creator);
+	UT_RUN(test_update_creation_discarded_lock_does_not_hide_creator);
+	UT_RUN(test_update_creation_late_lock_and_creator_run_whole_inverse);
+	UT_RUN(test_update_creation_locked_old_page_does_not_bind_new_role);
+	UT_RUN(test_update_creation_active_lock_and_creator_remain_invisible);
+	UT_RUN(test_update_creation_active_sample_survives_visible_commit);
+	UT_RUN(test_update_creation_active_canonical_drift_preserves_last_inverse);
+	UT_RUN(test_update_repack_kept_creation_uses_result_tuple_positions);
+	UT_RUN(test_update_repack_full_result_refuses_without_partial_publish);
+	UT_RUN(test_update_repack_unkept_creation_leaves_restore_capacity);
+	UT_RUN(test_operation_worker_multidata_preserves_literal_survivors);
+	UT_RUN(test_operation_worker_multidata_refuses_broken_middle_page);
+	UT_RUN(test_operation_worker_multitop_data_keeps_independent_survivors);
+	UT_RUN(test_operation_worker_multitop_data_refuses_old_owner_alias);
+	UT_RUN(test_operation_worker_retained_generation_rejects_stale_cleanup);
+	UT_RUN(test_operation_worker_waiter_forget_preserves_retained_holder);
+	UT_RUN(test_operation_worker_retained_release_error_hands_off_waiter);
+	UT_RUN(test_operation_worker_retained_native_error_hands_off_waiter);
+	UT_RUN(test_update_multidata_old_roles_keep_projection_independent);
+	UT_RUN(test_update_multidata_old_target_requires_full_modifier_coverage);
+	UT_RUN(test_update_multidata_latest_lock_keeps_exact_creation_roles);
+	UT_RUN(test_update_multidata_old_page_lock_does_not_create_new_role);
+	UT_RUN(test_operation_own_top_head_uses_original_three_current_phases);
+	UT_RUN(test_operation_own_top_head_keeps_identity_and_fresh_data_fences);
+	UT_RUN(test_operation_own_top_head_error_cleanup_and_old_entry_refusal);
+	UT_RUN(test_holder_mixed_v1_keeps_qualified_survivors);
+	UT_RUN(test_holder_mixed_v1_refuses_drift_without_partial_result);
+	UT_RUN(test_holder_mixed_v1_requires_exact_retained_top_and_sequence);
+	UT_RUN(test_holder_mixed_v1_release_error_cleans_exact_reader);
+	UT_RUN(test_holder_mixed_v1_projects_all_modifier_roles);
+	UT_RUN(test_holder_mixed_v1_keeps_active_sample_conservative);
+	UT_RUN(test_holder_mixed_v1_cross_update_keeps_page_roles_independent);
+	UT_RUN(test_holder_mixed_v1_does_not_invent_another_top_identity);
+	UT_RUN(test_operation_retained_blocking_head_repeats_three_current_phases);
+	UT_RUN(test_operation_retained_blocking_refusal_and_error_cleanup);
+	UT_RUN(test_owner_worker_active_live_keeps_own_full);
+	UT_RUN(test_owner_worker_discarded_and_other_active_are_inversed);
+	UT_RUN(test_owner_worker_raw_alias_is_explicit_refusal);
+	UT_RUN(test_owner_worker_challenge_drift_cannot_finish_old_builder);
+	UT_RUN(test_peer_operation_discarded_completes_foreign_holder);
+	UT_RUN(test_peer_operation_real_sampler_refuses_missing_original_full_id);
+	UT_RUN(test_peer_operation_mixed_history_keeps_only_qualified_effects);
+	UT_RUN(test_tt40_canonical_persisted_identity_without_live_source);
+	UT_RUN(test_tt40_canonical_live_sources_match_persisted_full_identity);
+	UT_RUN(test_tt40_canonical_same_raw_different_full_identity_refuses);
+	UT_RUN(test_tt40_canonical_malformed_slot_refuses_before_native_lookup);
+	UT_RUN(test_tt40_canonical_original_final_fences_still_clear_identity);
+	UT_RUN(test_tt40_held_physical_and_current_owner_status_readers);
+	UT_RUN(test_tt40_known_generation_zero_reaches_freeze_plan);
+	UT_RUN(test_tt40_zero_rollover_count_reaches_freeze_plan);
+	UT_RUN(test_tt40_initial_epoch_and_all_zero_counters_reach_freeze_plan);
+	UT_RUN(test_tt40_initial_counters_keep_identity_current_and_strict_bounds);
+	UT_RUN(test_tt40_held_status_rejects_live_same_raw_different_epoch);
+	UT_RUN(test_tt40_held_status_keeps_optional_sources_and_legacy_behavior);
+	UT_RUN(test_tt40_held_status_source_drift_cannot_escape_original_fences);
+	UT_RUN(test_tt40_physical_memo_cannot_hide_later_fullxid_conflict);
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;
 }

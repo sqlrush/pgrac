@@ -23,8 +23,8 @@ L3_COMMIT = "cc1c5a554276542a05c15f5f1e0e0c7317fba66e"
 L3_TREE = "be71cb8fa6bba4164f8f9b57e54adcc6ef2a34b5"
 CURRENT_PRODUCT_SNAPSHOT = {
     "algorithm": "sha256-canonical-path-blob-v1",
-    "path_count": 2502,
-    "sha256": "a695823bc714a8466f3db25fb8fb1b81959086784dc2504175b96c1b21137cc4"
+    "path_count": 2520,
+    "sha256": "d66252010e3c1375a6229d2551af5089241e5d7d8e55292fc33b46017bad32f6"
 }
 
 

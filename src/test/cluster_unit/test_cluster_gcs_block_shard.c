@@ -52,7 +52,9 @@
 #include "cluster/cluster_gcs_block.h"
 #include "cluster/cluster_ic_envelope.h"
 #include "cluster/cluster_lms_shard.h"
+#include "cluster/cluster_mx_history_wire.h"
 #include "cluster/cluster_multixact_current_wire.h"
+#include "cluster/cluster_multixact_operation_wire.h"
 #include "cluster/cluster_terminal_ref_census.h"
 #include "cluster/cluster_resource_x_node_wire.h"
 #include "storage/buf_internals.h"
@@ -389,9 +391,9 @@ UT_TEST(test_route_ignores_non_tag_fields)
 enum {
 	GCS_BLOCK_ROUTE_TAG_OFFSET = 16,
 	GCS_BLOCK_LEGACY_ROUTE_LEN = 64,
-	GCS_BLOCK_R4_REQUEST_ROUTE_LEN = 80,
-	GCS_BLOCK_R4_FORWARD_ROUTE_LEN = 96,
-	GCS_BLOCK_R4_ROUTE_PROBE_LEN = 97
+	GCS_BLOCK_R4_REQUEST_ROUTE_LEN = 120,
+	GCS_BLOCK_R4_FORWARD_ROUTE_LEN = 136,
+	GCS_BLOCK_R4_ROUTE_PROBE_LEN = 160
 };
 
 static void
@@ -399,6 +401,15 @@ make_r4_route_frame(uint8 *frame, Size frame_len, BufferTag tag, uint8 fill)
 {
 	memset(frame, fill, frame_len);
 	memcpy(frame + GCS_BLOCK_ROUTE_TAG_OFFSET, &tag, sizeof(tag));
+	if (frame_len == GCS_BLOCK_R4_FORWARD_ROUTE_LEN) {
+		ClusterR4CrForwardPayload *forward = (ClusterR4CrForwardPayload *)frame;
+
+		forward->base.original_requester_node = 0;
+		forward->extension.r4_version = CLUSTER_R4_WIRE_VERSION;
+		forward->extension.r4_kind = CLUSTER_R4_WIRE_CR_BUILD;
+		memset(&forward->requester_owner, 0, sizeof(forward->requester_owner));
+		forward->requester_owner.bytes[36] = 1;
+	}
 }
 
 /* ======================================================================
@@ -455,9 +466,53 @@ UT_TEST(test_r4_extended_route_exact_lengths_and_tag_affinity)
  * directions.  Either half alone remains ordinary tag-sharded, and adjacent
  * lengths remain unroutable.
  * ====================================================================== */
+UT_TEST(test_operation_kind4_196_routes_only_complete_context_to_worker0)
+{
+	ClusterR4InternalForwardPayload prefix = { 0 };
+	ClusterR4OperationRequest request = { 0 };
+	ClusterR4OperationContextWire wire;
+	ClusterR4OperationForwardPayload frame;
+	prefix.base.requester_backend_id = CLUSTER_GCS_BLOCK_R4_INTERNAL_ENDPOINT;
+	prefix.extension.r4_version = CLUSTER_R4_WIRE_VERSION;
+	prefix.extension.r4_kind = CLUSTER_R4_WIRE_UNDO_DATA_FETCH;
+	request.tag = make_tag(1663, 5, 26000, MAIN_FORKNUM, 101);
+	request.head = (ClusterItlSlotData){ .xid = 798,
+										 .flags = ITL_FLAG_ACTIVE,
+										 .write_scn = 100,
+										 .undo_segment_head = uba_encode(1, 7, 3, 1) };
+	UT_ASSERT(ClusterR4OperationContextEncode(&wire, &request));
+	memcpy(frame.bytes, &prefix, sizeof(prefix));
+	memcpy(frame.bytes + sizeof(prefix), &wire, sizeof(wire));
+	UT_ASSERT_EQ(cluster_gcs_block_payload_shard(PGRAC_IC_MSG_GCS_BLOCK_FORWARD, &frame,
+												 sizeof(frame), CLUSTER_LMS_MAX_WORKERS),
+				 0);
+	UT_ASSERT_EQ(cluster_gcs_block_payload_shard(PGRAC_IC_MSG_GCS_BLOCK_FORWARD, &frame,
+												 sizeof(frame) - 1, CLUSTER_LMS_MAX_WORKERS),
+				 -1);
+	for (unsigned variant = 0; variant < 4; variant++) {
+		ClusterR4OperationForwardPayload bad = frame;
+		if (variant == 0)
+			bad.bytes[96] ^= 1;
+		if (variant == 1)
+			bad.bytes[96 + 4] = 0x80;
+		if (variant == 2) {
+			prefix.extension.r4_kind = CLUSTER_R4_WIRE_CR_BUILD;
+			memcpy(bad.bytes, &prefix, sizeof(prefix));
+		}
+		if (variant == 3) {
+			prefix.extension.r4_kind = CLUSTER_R4_WIRE_UNDO_DATA_FETCH;
+			prefix.base.requester_backend_id = 1;
+			memcpy(bad.bytes, &prefix, sizeof(prefix));
+		}
+		UT_ASSERT_EQ(cluster_gcs_block_payload_shard(PGRAC_IC_MSG_GCS_BLOCK_FORWARD, &bad,
+													 sizeof(bad), CLUSTER_LMS_MAX_WORKERS),
+					 -1);
+	}
+}
+
 UT_TEST(test_r4_kind4_internal_endpoint_routes_only_to_data_worker0)
 {
-	ClusterR4CrForwardPayload forward;
+	ClusterR4InternalForwardPayload forward;
 	BufferTag tag;
 	int ordinary_shard = 0;
 	int i;
@@ -485,7 +540,7 @@ UT_TEST(test_r4_kind4_internal_endpoint_routes_only_to_data_worker0)
 	forward.extension.r4_kind = CLUSTER_R4_WIRE_CR_BUILD;
 	UT_ASSERT_EQ(cluster_gcs_block_payload_shard(PGRAC_IC_MSG_GCS_BLOCK_FORWARD, &forward,
 												 sizeof(forward), CLUSTER_LMS_MAX_WORKERS),
-				 ordinary_shard);
+				 -1);
 	forward.extension.r4_kind = CLUSTER_R4_WIRE_UNDO_DATA_FETCH;
 	UT_ASSERT_EQ(cluster_gcs_block_payload_shard(PGRAC_IC_MSG_GCS_BLOCK_FORWARD, &forward,
 												 sizeof(forward) - 1, CLUSTER_LMS_MAX_WORKERS),
@@ -501,7 +556,7 @@ UT_TEST(test_r4_kind4_internal_endpoint_routes_only_to_data_worker0)
  * -- is the frozen routing discriminator. */
 UT_TEST(test_r4_kind2_terminal_census_routes_to_existing_data_worker0)
 {
-	ClusterR4CrForwardPayload forward;
+	ClusterR4InternalForwardPayload forward;
 	BufferTag tag;
 	int ordinary_shard = 0;
 	int i;
@@ -523,12 +578,12 @@ UT_TEST(test_r4_kind2_terminal_census_routes_to_existing_data_worker0)
 	forward.extension.r4_version = 0;
 	UT_ASSERT_EQ(cluster_gcs_block_payload_shard(PGRAC_IC_MSG_GCS_BLOCK_FORWARD, &forward,
 												 sizeof(forward), CLUSTER_LMS_MAX_WORKERS),
-				 ordinary_shard);
+				 -1);
 	forward.extension.r4_version = CLUSTER_R4_WIRE_VERSION;
 	forward.extension.r4_kind = CLUSTER_R4_WIRE_CR_BUILD;
 	UT_ASSERT_EQ(cluster_gcs_block_payload_shard(PGRAC_IC_MSG_GCS_BLOCK_FORWARD, &forward,
 												 sizeof(forward), CLUSTER_LMS_MAX_WORKERS),
-				 ordinary_shard);
+				 -1);
 	UT_ASSERT_EQ(cluster_gcs_block_payload_shard(PGRAC_IC_MSG_GCS_BLOCK_FORWARD, &forward,
 												 sizeof(forward) - 1, CLUSTER_LMS_MAX_WORKERS),
 				 -1);
@@ -914,10 +969,107 @@ UT_TEST(test_first_fill_service_wire_routes_only_canonical_extension)
 		&service, sizeof(service), 4), -1);
 }
 
+UT_TEST(test_history424_exact_codec_routes_to_original_data0)
+{
+	ClusterMxHistoryRequest r = { 0 };
+	ClusterMxHistoryRequestWire wire, cancel;
+	r.forward = (GcsBlockForwardPayload){ .request_id = 51,
+										  .epoch = 9,
+										  .original_requester_node = 2,
+										  .requester_backend_id = 1,
+										  .master_node = 1,
+										  .transition_id = PCM_TRANS_N_TO_S,
+										  .tag = GcsBlockUndoFetchTagMake(257, 2) };
+	r.locator = (ClusterTxLocator){ .uba = uba_encode(257, 2, 3, 1),
+									.xid = 100,
+									.tt_wrap = 2,
+									.itl_kind = ITL_FLAG_ACTIVE,
+									.itl_slot_index = 1 };
+	r.edge_kind = CMXH_ROOT;
+	r.root_ordinal = r.edge_itl_slot = 1;
+	r.collector_id = 1;
+	r.capture_generation = 2;
+	r.backend_incarnation = 1000;
+	r.requester_capability_generation = 42;
+	r.origin_capability_generation = 12;
+	r.feature_bit = CLUSTER_SEMANTIC_FEATURE_R4_SYNC_CR_V1;
+	r.admission_generation = 12;
+	r.read_scn = 1000;
+	r.read_epoch = 9;
+	r.retained_floor = 900;
+	r.snapshot_identity = 8;
+	r.descriptor_hash = 9;
+	r.multixact_id = 10;
+	r.member_count = 256;
+	r.target_locator = (RelFileLocator){ 1663, 42, 99 };
+	r.target_fork = MAIN_FORKNUM;
+	r.target_block = 17;
+	r.target_offset = 2;
+	r.root = (ClusterItlSlotData){ .xid = 100,
+								   .wrap = 2,
+								   .flags = ITL_FLAG_ACTIVE,
+								   .undo_segment_head = r.locator.uba,
+								   .write_scn = 100 };
+	r.edge = r.root;
+	UT_ASSERT(cluster_mx_history_request_encode(&r, &wire));
+	UT_ASSERT(cluster_mx_history_request_cancel(&wire, &cancel));
+	for (int workers = 1; workers <= CLUSTER_LMS_MAX_WORKERS; workers++) {
+		UT_ASSERT_EQ(cluster_gcs_block_payload_shard(PGRAC_IC_MSG_GCS_BLOCK_FORWARD, &wire,
+													 sizeof(wire), workers),
+					 0);
+		UT_ASSERT_EQ(cluster_gcs_block_payload_shard(PGRAC_IC_MSG_GCS_BLOCK_FORWARD, &cancel,
+													 sizeof(cancel), workers),
+					 0);
+	}
+	UT_ASSERT_EQ(
+		cluster_gcs_block_payload_shard(PGRAC_IC_MSG_GCS_BLOCK_FORWARD, &wire, sizeof(wire), 0),
+		-1);
+	wire.bytes[416] ^= 1;
+	UT_ASSERT_EQ(
+		cluster_gcs_block_payload_shard(PGRAC_IC_MSG_GCS_BLOCK_FORWARD, &wire, sizeof(wire), 4),
+		-1);
+}
+
+UT_TEST(test_current_mx_operation768_routes_by_identity_without_legacy_alias)
+{
+	ClusterCurrentMxOperationForwardV6 frame = { 0 };
+	BufferTag tag;
+	uint8 unaligned[sizeof(frame) + 1];
+	int expected;
+
+	frame.prefix.request_id = 12345;
+	frame.prefix.epoch = 9;
+	frame.prefix.original_requester_node = 2;
+	frame.prefix.requester_backend_id = 19;
+	frame.prefix.kind = GCS_BLOCK_FORWARD_KIND_CURRENT_MX_MEMBER_PROOF;
+	frame.magic = CLUSTER_CURRENT_MX_WIRE_MAGIC;
+	frame.version = CLUSTER_CURRENT_MX_OPERATION_WIRE_VERSION;
+	tag = GcsBlockCurrentMxRouteTagMake(12345, 9, 2, 19);
+	expected = cluster_lms_shard_for_tag(&tag, CLUSTER_LMS_MAX_WORKERS);
+	for (int fault = 0; fault <= 9; ++fault) {
+		ClusterCurrentMxOperationForwardV6 candidate = frame;
+		uint16 length = sizeof(frame);
+		switch (fault) {
+		case 1: candidate.magic ^= 1; break;
+		case 2: candidate.version = 5; break;
+		case 3: candidate.prefix.kind = GCS_BLOCK_FORWARD_KIND_CURRENT_MX_STATS; break;
+		case 4: candidate.reserved16 = 1; break;
+		case 5: candidate.prefix.requester_backend_id = 0; break;
+		case 6: candidate.prefix.request_id = 0; break;
+		case 7: candidate.prefix.original_requester_node = CLUSTER_MAX_NODES; break;
+		case 8: candidate.prefix.flags = 1; break;
+		case 9: length--; break;
+		}
+		memcpy(unaligned + 1, &candidate, sizeof(candidate));
+		UT_ASSERT_EQ(cluster_gcs_block_payload_shard(PGRAC_IC_MSG_GCS_BLOCK_FORWARD,
+			unaligned + 1, length, CLUSTER_LMS_MAX_WORKERS), fault == 0 ? expected : -1);
+	}
+}
+
 int
 main(void)
 {
-	UT_PLAN(17);
+	UT_PLAN(20);
 	UT_RUN(test_first_fill_service_wire_routes_only_canonical_extension);
 	UT_RUN(test_route_matches_shard_for_tag);
 	UT_RUN(test_route_ack_request_interleave_affinity);
@@ -928,6 +1080,7 @@ main(void)
 	UT_RUN(test_route_ignores_non_tag_fields);
 	UT_RUN(test_r4_extended_route_exact_lengths_and_tag_affinity);
 	UT_RUN(test_r4_kind4_internal_endpoint_routes_only_to_data_worker0);
+	UT_RUN(test_operation_kind4_196_routes_only_complete_context_to_worker0);
 	UT_RUN(test_r4_kind2_terminal_census_routes_to_existing_data_worker0);
 	UT_RUN(test_r4_extended_route_length_mismatch_refused);
 	UT_RUN(test_current_mx_forward128_routes_by_request_identity);
@@ -935,6 +1088,8 @@ main(void)
 	UT_RUN(test_pi_durable_note_routes_to_exact_tag_worker);
 	UT_RUN(test_resource_x_reused_types_route_only_after_strict_domain_decode);
 	UT_RUN(test_resource_x_length_collisions_preserve_legacy_domains);
+	UT_RUN(test_history424_exact_codec_routes_to_original_data0);
+	UT_RUN(test_current_mx_operation768_routes_by_identity_without_legacy_alias);
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;
 }

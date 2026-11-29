@@ -89,9 +89,8 @@ static TableIndexFetchTupleResult heapam_index_fetch_cluster_hot(
  * buffer slot; OWNED_SCRATCH is copied while the scratch page is alive.
  */
 static TableIndexFetchTupleResult
-heapam_store_hot_search_result(HeapHotSearchResult *result,
-							   TupleTableSlot *slot, Buffer buffer,
-							   bool *call_again, bool *all_dead)
+heapam_store_hot_search_result_internal(HeapHotSearchResult *result, TupleTableSlot *slot,
+										Buffer buffer, bool *call_again, bool *all_dead)
 {
 	BufferHeapTupleTableSlot *bslot = (BufferHeapTupleTableSlot *) slot;
 
@@ -130,6 +129,28 @@ heapam_store_hot_search_result(HeapHotSearchResult *result,
 		*all_dead = false;
 
 	return TABLE_INDEX_FETCH_FOUND;
+}
+
+static TableIndexFetchTupleResult
+heapam_store_hot_search_result(HeapHotSearchResult *result, TupleTableSlot *slot, Buffer buffer,
+							   bool *call_again, bool *all_dead)
+{
+	TableIndexFetchTupleResult outcome;
+	PG_TRY();
+	{
+		outcome
+			= heapam_store_hot_search_result_internal(result, slot, buffer, call_again, all_dead);
+	}
+	PG_FINALLY();
+	{
+#ifdef USE_PGRAC_CLUSTER
+		ClusterR4ProjectionForget(&result->projection);
+		if (result->kind == HEAP_HOT_SEARCH_OWNED_SCRATCH)
+			memset(result->scratch_page, 0, sizeof(result->scratch_page));
+#endif
+	}
+	PG_END_TRY();
+	return outcome;
 }
 
 #ifdef USE_PGRAC_CLUSTER
@@ -436,10 +457,17 @@ heapam_fetch_row_version(Relation relation,
 		{
 			HeapTupleData tuple = bslot->base.tupdata;
 
-			ExecForceStoreHeapTuple(&tuple, slot, false);
-			slot->tts_tid = tuple.t_self;
-			slot->tts_tableOid = tuple.t_tableOid;
-			ReleaseBuffer(buffer);
+			PG_TRY();
+			{
+				ExecForceStoreHeapTuple(&tuple, slot, false);
+				slot->tts_tid = tuple.t_self;
+				slot->tts_tableOid = tuple.t_tableOid;
+			}
+			PG_FINALLY();
+			{
+				ReleaseBuffer(buffer);
+			}
+			PG_END_TRY();
 			return true;
 		}
 #endif
@@ -655,10 +683,14 @@ heapam_tuple_update(Relation relation, ItemPointer otid, TupleTableSlot *slot,
 }
 
 static TM_Result
-heapam_tuple_lock(Relation relation, ItemPointer tid, Snapshot snapshot,
+heapam_tuple_lock_internal(Relation relation, ItemPointer tid, Snapshot snapshot,
 				  TupleTableSlot *slot, CommandId cid, LockTupleMode mode,
 				  LockWaitPolicy wait_policy, uint8 flags,
-				  TM_FailureData *tmfd)
+				  TM_FailureData *tmfd
+#ifdef USE_PGRAC_CLUSTER
+				  , ClusterCurrentMxLockScope *history_scope
+#endif
+				  )
 {
 	BufferHeapTupleTableSlot *bslot = (BufferHeapTupleTableSlot *) slot;
 	TM_Result	result;
@@ -684,6 +716,14 @@ heapam_tuple_lock(Relation relation, ItemPointer tid, Snapshot snapshot,
 
 tuple_lock_retry:
 	tuple->t_self = *tid;
+#ifdef USE_PGRAC_CLUSTER
+	if (history_scope != NULL)
+		result = cluster_heap_lock_tuple_history_in_scope(relation, tuple, cid, mode,
+			wait_policy, follow_updates, &buffer, tmfd,
+			expected_successor.valid ? &expected_successor : NULL, &next_successor,
+			owned ? fetched_row.data : NULL, history_scope);
+	else
+#endif
 	result =
 #ifdef USE_PGRAC_CLUSTER
 		cluster_heap_lock_tuple_owned
@@ -947,6 +987,43 @@ tuple_lock_retry:
  * DDL related callbacks for heap AM.
  * ------------------------------------------------------------------------
  */
+
+static TM_Result
+heapam_tuple_lock(Relation relation, ItemPointer tid, Snapshot snapshot,
+	TupleTableSlot *slot, CommandId cid, LockTupleMode mode,
+	LockWaitPolicy wait_policy, uint8 flags, TM_FailureData *tmfd)
+{
+	return heapam_tuple_lock_internal(relation, tid, snapshot, slot, cid, mode,
+		wait_policy, flags, tmfd
+#ifdef USE_PGRAC_CLUSTER
+		, NULL
+#endif
+		);
+}
+
+#ifdef USE_PGRAC_CLUSTER
+/* Enable only with the complete operation-aware family. */
+static TM_Result pg_attribute_unused()
+heapam_tuple_lock_history(Relation relation, ItemPointer tid, Snapshot snapshot,
+	TupleTableSlot *slot, CommandId cid, LockTupleMode mode,
+	LockWaitPolicy wait_policy, uint8 flags, TM_FailureData *tmfd)
+{
+	ClusterCurrentMxLockScope *scope = cluster_heap_lock_history_scope_begin(snapshot);
+	volatile TM_Result result = TM_BeingModified;
+
+	PG_TRY();
+	{
+		result = heapam_tuple_lock_internal(relation, tid, snapshot, slot, cid, mode,
+			wait_policy, flags, tmfd, scope);
+	}
+	PG_FINALLY();
+	{
+		cluster_heap_lock_history_scope_end(scope);
+	}
+	PG_END_TRY();
+	return result;
+}
+#endif
 
 static void
 heapam_relation_set_new_filelocator(Relation rel,
@@ -2613,7 +2690,7 @@ heapam_scan_bitmap_next_block(TableScanDesc scan,
 	hscan->rs_cindex = 0;
 	hscan->rs_ntuples = 0;
 #ifdef USE_PGRAC_CLUSTER
-	hscan->rs_owned_kind = 0;
+	cluster_heap_scan_forget_owned(hscan);
 #endif
 
 	/*
@@ -2643,6 +2720,10 @@ heapam_scan_bitmap_next_block(TableScanDesc scan,
 	hscan->rs_cblock = block;
 	buffer = hscan->rs_cbuf;
 	snapshot = scan->rs_snapshot;
+#ifdef USE_PGRAC_CLUSTER
+	if (cluster_heap_scan_bitmap_full(hscan, tbmres->ntuples, tbmres->offsets))
+		return hscan->rs_ntuples > 0;
+#endif
 
 	ntup = 0;
 
@@ -2754,8 +2835,13 @@ heapam_scan_bitmap_next_tuple(TableScanDesc scan,
 	/*
 	 * Out of range?  If so, nothing more to look at on this page
 	 */
-	if (hscan->rs_cindex < 0 || hscan->rs_cindex >= hscan->rs_ntuples)
+	if (hscan->rs_cindex < 0 || hscan->rs_cindex >= hscan->rs_ntuples) {
+#ifdef USE_PGRAC_CLUSTER
+		if (hscan->rs_owned_kind == 3)
+			cluster_heap_scan_forget_owned(hscan);
+#endif
 		return false;
+	}
 
 	targoffset = hscan->rs_vistuples[hscan->rs_cindex];
 #ifdef USE_PGRAC_CLUSTER
@@ -2796,6 +2882,11 @@ heapam_scan_sample_next_block(TableScanDesc scan, SampleScanState *scanstate)
 	HeapScanDesc hscan = (HeapScanDesc) scan;
 	TsmRoutine *tsm = scanstate->tsmroutine;
 	BlockNumber blockno;
+
+#ifdef USE_PGRAC_CLUSTER
+	/* Retire the previous observation even if the sampler ends or errors. */
+	cluster_heap_scan_forget_owned(hscan);
+#endif
 
 	/* return false immediately if relation is empty */
 	if (hscan->rs_nblocks == 0)
@@ -2867,6 +2958,61 @@ heapam_scan_sample_next_block(TableScanDesc scan, SampleScanState *scanstate)
 	return true;
 }
 
+#ifdef USE_PGRAC_CLUSTER
+/* Sample offsets retain their original order over the same private FULL. */
+static bool
+cluster_heap_scan_sample_next_tuple_full(HeapScanDesc hscan, SampleScanState *scanstate,
+										 TupleTableSlot *slot)
+{
+	volatile bool finished = false;
+	volatile bool found = false;
+
+	PG_TRY();
+	{
+		Page page = cluster_heap_scan_page(hscan);
+		OffsetNumber maxoffset = PageGetMaxOffsetNumber(page);
+
+		for (;;) {
+			OffsetNumber offset;
+			ItemId item;
+			HeapTuple tuple = &hscan->rs_ctup;
+
+			CHECK_FOR_INTERRUPTS();
+			offset = scanstate->tsmroutine->NextSampleTuple(scanstate, hscan->rs_cblock, maxoffset);
+			/* The callback may cancel or invalidate this observation. */
+			page = cluster_heap_scan_page(hscan);
+			if (!OffsetNumberIsValid(offset)) {
+				cluster_heap_scan_forget_owned(hscan);
+				ExecClearTuple(slot);
+				break;
+			}
+			if (offset > maxoffset)
+				cluster_heap_scan_full_unknown(hscan);
+			item = PageGetItemId(page, offset);
+			if (!ItemIdIsNormal(item))
+				continue;
+			tuple->t_data = (HeapTupleHeader)PageGetItem(page, item);
+			tuple->t_len = ItemIdGetLength(item);
+			ItemPointerSet(&tuple->t_self, hscan->rs_cblock, offset);
+			if (!SampleHeapTupleVisible((TableScanDesc)hscan, hscan->rs_cbuf, tuple, offset))
+				continue;
+			cluster_heap_scan_store(hscan, slot);
+			pgstat_count_heap_getnext(hscan->rs_base.rs_rd);
+			found = true;
+			break;
+		}
+		finished = true;
+	}
+	PG_FINALLY();
+	{
+		if (!finished)
+			cluster_heap_scan_forget_owned(hscan);
+	}
+	PG_END_TRY();
+	return found;
+}
+#endif
+
 static bool
 heapam_scan_sample_next_tuple(TableScanDesc scan, SampleScanState *scanstate,
 							  TupleTableSlot *slot)
@@ -2881,6 +3027,11 @@ heapam_scan_sample_next_tuple(TableScanDesc scan, SampleScanState *scanstate,
 	OffsetNumber maxoffset;
 #ifdef USE_PGRAC_CLUSTER
 	ClusterHeapPageVisibility visibility = {0};
+#endif
+
+#ifdef USE_PGRAC_CLUSTER
+	if (hscan->rs_owned_kind == 3)
+		return cluster_heap_scan_sample_next_tuple_full(hscan, scanstate, slot);
 #endif
 
 	/*
@@ -3049,9 +3200,13 @@ SampleHeapTupleVisible(TableScanDesc scan, Buffer buffer,
 					   OffsetNumber tupoffset)
 {
 	HeapScanDesc hscan = (HeapScanDesc) scan;
+	bool preselected = (scan->rs_flags & SO_ALLOW_PAGEMODE) != 0;
 
-	if (scan->rs_flags & SO_ALLOW_PAGEMODE)
-	{
+#ifdef USE_PGRAC_CLUSTER
+	/* FULL selection covers the entire page in row mode too. */
+	preselected |= hscan->rs_owned_kind == 3;
+#endif
+	if (preselected) {
 		/*
 		 * In pageatatime mode, heapgetpage() already did visibility checks,
 		 * so just look at the info it left in rs_vistuples[].
@@ -3078,9 +3233,7 @@ SampleHeapTupleVisible(TableScanDesc scan, Buffer buffer,
 		}
 
 		return false;
-	}
-	else
-	{
+	} else {
 		/* Otherwise, we have to check the tuple individually. */
 		return HeapTupleSatisfiesVisibility(tuple, scan->rs_snapshot,
 											buffer);

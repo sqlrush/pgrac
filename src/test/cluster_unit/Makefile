@@ -98,7 +98,7 @@ TESTS = test_cluster_shared_fs_page test_cluster_relmap_lock test_cluster_vm_rea
 		test_cluster_r4_d10_hint_source test_cluster_r4_d10_tt_source test_cluster_r4_d10_multi_source \
         test_cluster_undo_format \
         test_cluster_recovery_c0_plan test_cluster_checkpoint_stamp test_cluster_recovery_stamp test_cluster_recovery_tt_record test_cluster_recovery_ctrc_record test_cluster_d0_native_reader test_cluster_recovery_tt_io \
-		test_cluster_undo_record test_cluster_undo_lifecycle test_cluster_undo_block0 test_cluster_undo_block0_current test_cluster_undo_smgr_publication test_cluster_terminal_ref_census test_cluster_cr test_cluster_cr_cache test_cluster_cr_shared_route test_cluster_cr_key test_cluster_cr_pool test_cluster_cr_lifecycle test_cluster_cr_admit test_cluster_cr_admit_stat test_cluster_cr_tuple test_cluster_cr_tuple_stat test_cluster_resolver_cache test_cluster_cr_coordinator test_cluster_r4_static_model test_cluster_r4_tx_locator test_cluster_r4_tx_outcome test_cluster_r4_tx_enqueue test_cluster_r4_wire_codec test_cluster_r4_route_policy test_cluster_r4_slot_machine test_cluster_r4_lms_controls test_cluster_r4_slot_reservation test_cluster_r4_observe test_cluster_r4_cr_walk test_cluster_r4_multi_subx_2pc test_cluster_r4_activation_record test_cluster_r4_activation_fsm test_cluster_r4_lock_order test_cluster_r4_scratch_resolver test_cluster_tt_durable test_cluster_terminal_authority test_cluster_sf_dep \
+		test_cluster_undo_record test_cluster_undo_lifecycle test_cluster_undo_block0 test_cluster_undo_block0_current test_cluster_undo_smgr_publication test_cluster_terminal_ref_census test_cluster_cr test_cluster_cr_cache test_cluster_cr_shared_route test_cluster_cr_key test_cluster_cr_pool test_cluster_cr_lifecycle test_cluster_cr_admit test_cluster_cr_admit_stat test_cluster_cr_tuple test_cluster_cr_tuple_stat test_cluster_resolver_cache test_cluster_cr_coordinator test_cluster_r4_static_model test_cluster_r4_tx_locator test_cluster_r4_tx_outcome test_cluster_r4_tx_enqueue test_cluster_r4_wire_codec test_cluster_r4_owner_challenge test_cluster_r4_route_policy test_cluster_r4_slot_machine test_cluster_r4_lms_controls test_cluster_r4_slot_reservation test_cluster_r4_observe test_cluster_r4_cr_walk test_cluster_r4_multi_subx_2pc test_cluster_r4_activation_record test_cluster_r4_activation_fsm test_cluster_r4_lock_order test_cluster_r4_scratch_resolver test_cluster_tt_durable test_cluster_terminal_authority test_cluster_sf_dep \
         test_cluster_r4_itl_capacity test_cluster_heap_itl_retry test_cluster_m2_sample_diagnostic \
         test_cluster_retention test_cluster_undo_cleaner test_cluster_visibility_variants test_cluster_writer_chain test_cluster_tt_2pc \
         test_cluster_stage3_acceptance test_cluster_undo_buf test_cluster_undo_extent test_cluster_undo_extent_claim \
@@ -240,6 +240,7 @@ TESTS += test_cluster_recovery_plan_merge
 TESTS += test_cluster_tt_checkpoint_publish
 TESTS += test_cluster_tt_2pc_finish
 TESTS += test_cluster_tt_rollback_entry
+TESTS += test_cluster_tt_startup_local
 TESTS += test_cluster_cr_native_origin test_cluster_cr_mvcc_origin
 TESTS += test_cluster_resident_record_batch test_cluster_freeze_writer_context
 # Keep registration before all expands its prerequisite list.
@@ -270,6 +271,9 @@ CLUSTER_ELOG_O = $(top_builddir)/src/backend/cluster/cluster_elog.o
 # Include path for unit_test.h (this dir) and cluster headers.
 override CPPFLAGS := -I. -I$(top_srcdir)/src/include $(CPPFLAGS)
 
+TESTS += test_cluster_savepoint
+TESTS += test_cluster_savepoint_reader
+
 
 # ----------
 # Default target: build all tests
@@ -279,6 +283,14 @@ TESTS += test_cluster_ctrc_native_fpi test_cluster_ctrc_page_cache
 TESTS += test_cluster_current_mx_publication_cassert test_cluster_current_mx_publication_nocassert
 
 all: $(TESTS) check_resource_x_send_c1
+
+test_cluster_savepoint_native.inc: $(top_srcdir)/src/backend/access/transam/xact.c $(srcdir)/extract_cluster_savepoint_xact.py Makefile
+	python3 $(srcdir)/extract_cluster_savepoint_xact.py $< $@
+
+test_cluster_savepoint: test_cluster_savepoint.c test_cluster_savepoint_native.inc unit_test.h $(top_srcdir)/src/backend/cluster/cluster_savepoint.c $(top_srcdir)/src/include/cluster/cluster_savepoint.h $(top_srcdir)/src/include/cluster/cluster_tt_local.h $(top_srcdir)/src/include/cluster/cluster_tt_slot.h $(top_builddir)/src/port/libpgport_srv.a \
+	test_cluster_savepoint_reserve.inc test_cluster_savepoint_subabort.inc \
+	$(top_srcdir)/src/include/cluster/cluster_undo_record_api.h
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(top_builddir)/src/port/libpgport_srv.a $(LDFLAGS) -o $@
 
 cluster_unit_port_stubs.o: cluster_unit_port_stubs.c
 
@@ -412,10 +424,13 @@ CLUSTER_GCS_BLOCK_SHARD_O = $(top_builddir)/src/backend/cluster/cluster_gcs_bloc
 	$(top_builddir)/src/backend/cluster/cluster_multixact_range_wire.o
 test_cluster_gcs_block_shard: test_cluster_gcs_block_shard.c unit_test.h $(CLUSTER_VERSION_O) \
 		$(CLUSTER_GCS_BLOCK_SHARD_O) $(CLUSTER_LMS_SHARD_O) \
-		$(CLUSTER_RESOURCE_X_IDENTITY_O) $(CLUSTER_RESOURCE_X_NODE_WIRE_O)
+		$(CLUSTER_RESOURCE_X_IDENTITY_O) $(CLUSTER_RESOURCE_X_NODE_WIRE_O) \
+		$(top_builddir)/src/backend/cluster/cluster_uba.o
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< \
 		$(CLUSTER_VERSION_O) $(CLUSTER_GCS_BLOCK_SHARD_O) $(CLUSTER_LMS_SHARD_O) \
 		$(CLUSTER_RESOURCE_X_IDENTITY_O) $(CLUSTER_RESOURCE_X_NODE_WIRE_O) \
+		$(top_builddir)/src/backend/cluster/cluster_uba.o \
+		$(CLUSTER_MX_HISTORY_WIRE_O) \
 		$(top_builddir)/src/common/libpgcommon_srv.a \
 		$(CLUSTER_UNIT_PORT_LIBS) -o $@
 
@@ -494,6 +509,8 @@ SIMPLE_TESTS := $(filter-out test_cluster_heap_horizon,$(SIMPLE_TESTS))
 SIMPLE_TESTS := $(filter-out test_cluster_abort_exit_guard,$(SIMPLE_TESTS))
 SIMPLE_TESTS := $(filter-out test_cluster_resident_record_batch,$(SIMPLE_TESTS))
 SIMPLE_TESTS := $(filter-out test_cluster_tt_terminal_route,$(SIMPLE_TESTS))
+SIMPLE_TESTS := $(filter-out test_cluster_tt_normal_start,$(SIMPLE_TESTS))
+SIMPLE_TESTS := $(filter-out test_cluster_recovery_undo_scan,$(SIMPLE_TESTS))
 SIMPLE_TESTS := $(filter-out test_pgrac_protected_set test_pgrac_fenced_drain test_pgrac_fenced_map_filter test_pgrac_fenced_drain_sign_filter,$(SIMPLE_TESTS))
 SIMPLE_TESTS := $(filter-out test_pgrac_fenced_pacemaker test_pgrac_fenced_cib,$(SIMPLE_TESTS))
 # PGRAC: production journal validation is linked into target command tests.
@@ -505,6 +522,7 @@ SIMPLE_TESTS := $(filter-out test_cluster_hw_handoff,$(SIMPLE_TESTS))
 SIMPLE_TESTS := $(filter-out test_cluster_page_edge_reader,$(SIMPLE_TESTS))
 SIMPLE_TESTS := $(filter-out test_cluster_heap_epq_wait,$(SIMPLE_TESTS))
 SIMPLE_TESTS := $(filter-out test_cluster_undo_extent_claim,$(SIMPLE_TESTS))
+SIMPLE_TESTS := $(filter-out test_cluster_undo_segment,$(SIMPLE_TESTS))
 SIMPLE_TESTS := $(filter-out test_cluster_rf_route,$(SIMPLE_TESTS))
 SIMPLE_TESTS := $(filter-out test_cluster_page_detached,$(SIMPLE_TESTS))
 SIMPLE_TESTS := $(filter-out test_cluster_page_guard test_cluster_page_ctrc_capacity,$(SIMPLE_TESTS))
@@ -542,6 +560,7 @@ TESTS += test_cluster_heap_small_redo
 TESTS += test_cluster_btree_redo test_cluster_cold_init_redo
 TESTS += test_cluster_page_dependency
 TESTS += test_cluster_undo_producer
+TESTS += test_cluster_recovery_undo_scan
 TESTS += test_cluster_undo_native_lifecycle
 TESTS += test_cluster_recovery_c0_apply
 TESTS += test_cluster_undo_recovery
@@ -600,6 +619,8 @@ SIMPLE_TESTS := $(filter-out test_cluster_service_observe,$(SIMPLE_TESTS))
 SIMPLE_TESTS := $(filter-out test_pgrac_control_binding,$(SIMPLE_TESTS))
 SIMPLE_TESTS := $(filter-out test_cluster_catalog_manifest test_cluster_catalog_init test_cluster_catalog_startup,$(SIMPLE_TESTS))
 SIMPLE_TESTS := $(filter-out test_cluster_relmap_init,$(SIMPLE_TESTS))
+TESTS += test_cluster_relmap_subtransaction
+SIMPLE_TESTS := $(filter-out test_cluster_relmap_subtransaction,$(SIMPLE_TESTS))
 TESTS += test_cluster_relmap_xid_order
 SIMPLE_TESTS := $(filter-out test_cluster_relmap_xid_order,$(SIMPLE_TESTS))
 TESTS += test_cluster_relmap_arb
@@ -957,7 +978,8 @@ test_cluster_recovery_frontend_compare.inc: $(top_srcdir)/src/backend/cluster/cl
 	mv $@.tmp $@
 
 test_cluster_recovery_frontend: test_cluster_recovery_frontend.c \
-		test_cluster_recovery_frontend_compare.inc unit_test.h \
+		test_cluster_recovery_frontend_compare.inc test_cluster_undo_operation.inc \
+		test_cluster_undo_rollback.inc unit_test.h \
 		$(top_srcdir)/src/backend/cluster/cluster_uba.c \
 		$(top_srcdir)/src/include/cluster/cluster_scn.h \
 		$(top_srcdir)/src/include/cluster/cluster_undo_record.h \
@@ -5957,16 +5979,18 @@ CLUSTER_SIDE_UNDO_O = test_cluster_side_xact_undo_product.o
 # header preparation tests. The extracted functions retain their real bodies.
 test_cluster_undo_tt_transition.inc: $(top_srcdir)/src/backend/cluster/cluster_tt_durable.c Makefile
 	awk 'BEGIN { print "#include \"postgres.h\""; print "#include \"cluster/cluster_tt_durable.h\""; \
-	             print "#include \"cluster/cluster_uba.h\"" } \
+	             print "#include \"cluster/cluster_uba.h\""; \
+	             print "#include \"cluster/cluster_undo_record.h\"" } \
 	     /^cluster_tt_durable_redo_decide\(/ { print "ClusterTTRedoDecision"; emit=1; found++ } \
 	     /^cluster_tt_active_transition_decide\(/ { print "ClusterTTActiveTransitionDecision"; emit=1; found++ } \
 	     /^cluster_tt_terminal_transition_decide\(/ { print "ClusterTTTerminalTransitionDecision"; emit=1; found++ } \
-	     emit { print } /^}/ { emit=0 } END { if (found != 3) exit 1 }' $< > $@.tmp
+	     /^cluster_tt_terminal_retained_transition_decide\(/ { print "ClusterTTTerminalTransitionDecision"; emit=1; found++ } \
+	     emit { print } /^}/ { emit=0 } END { if (found != 4) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 test_cluster_undo_producer_owner.inc: $(top_srcdir)/src/backend/cluster/storage/cluster_undo_xlog.c Makefile
 	awk '/^(cluster_undo_emit_[a-z_]+|cluster_hw_emit_reserve|cluster_undo_xlog_insert_tt_ctrc_release)\(/ \
 	     { print "XLogRecPtr"; emit=1; found++ } emit { print } /^}/ { emit=0 } \
-	     END { if (found != 12) exit 1 }' $< > $@.tmp
+	     END { if (found != 13) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
 test_cluster_undo_block_native.inc: $(top_srcdir)/src/backend/cluster/storage/cluster_undo_xlog.c Makefile
@@ -6039,6 +6063,8 @@ test_cluster_undo_recovery: test_cluster_undo_recovery.c unit_test.h \
 		$(LDFLAGS) $(R4_RUNTIME_VIS_TEST_DEAD_STRIP) -o $@
 
 test_cluster_undo_native_lifecycle: test_cluster_undo_native_lifecycle.c unit_test.h \
+		$(srcdir)/test_cluster_segment_native_retained.inc \
+		$(srcdir)/test_cluster_undo_commit_retained.inc \
 		test_cluster_undo_lifecycle_native.inc test_cluster_undo_header_identity.inc \
 		test_cluster_undo_bind_native.inc \
 		$(top_srcdir)/src/include/cluster/cluster_undo_segment_init.h \
@@ -6051,22 +6077,26 @@ test_cluster_undo_native_lifecycle: test_cluster_undo_native_lifecycle.c unit_te
 		$(LDFLAGS) $(R4_RUNTIME_VIS_TEST_DEAD_STRIP) -o $@
 
 test_cluster_undo_producer: test_cluster_undo_producer.c unit_test.h \
+		$(srcdir)/test_cluster_undo_head_operation.inc \
 		test_cluster_undo_producer_owner.inc test_cluster_undo_block_native.inc \
 		$(top_srcdir)/src/include/cluster/storage/cluster_undo_xlog.h \
 		$(top_srcdir)/src/include/cluster/cluster_side_undo.h \
 		test_cluster_side_xact_undo_product.o $(CLUSTER_SIDE_ROUTE_O) $(CLUSTER_RF_ROUTE_O) \
-		xlogreader_fs.o
+		xlogreader_fs.o \
+		$(top_builddir)/src/backend/cluster/cluster_uba.o
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< test_cluster_side_xact_undo_product.o \
 		$(CLUSTER_SIDE_ROUTE_O) $(CLUSTER_RF_ROUTE_O) xlogreader_fs.o \
 		$(top_builddir)/src/common/libpgcommon.a $(CLUSTER_UNIT_PORT_LIBS) \
-		$(LDFLAGS) $(R4_RUNTIME_VIS_TEST_DEAD_STRIP) -lssl -lcrypto $(filter -llz4 -lzstd,$(LIBS)) -o $@
+		$(LDFLAGS) $(R4_RUNTIME_VIS_TEST_DEAD_STRIP) -lssl -lcrypto $(filter -llz4 -lzstd,$(LIBS)) $(top_builddir)/src/backend/cluster/cluster_uba.o -o $@
 
 test_cluster_side_undo: test_cluster_side_undo.c unit_test.h \
+		$(srcdir)/test_cluster_undo_head_operation.inc \
 		$(top_srcdir)/src/include/cluster/cluster_recovery_tt_record.h \
-		$(CLUSTER_SIDE_UNDO_O) $(CLUSTER_SIDE_ROUTE_O) $(CLUSTER_RF_ROUTE_O)
+		$(CLUSTER_SIDE_UNDO_O) $(CLUSTER_SIDE_ROUTE_O) $(CLUSTER_RF_ROUTE_O) \
+		$(top_builddir)/src/backend/cluster/cluster_uba.o test_cluster_undo_segment_init.o
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(CLUSTER_SIDE_UNDO_O) $(CLUSTER_SIDE_ROUTE_O) \
 		$(CLUSTER_RF_ROUTE_O) \
-		$(CLUSTER_UNIT_PORT_LIBS) -o $@
+		$(CLUSTER_UNIT_PORT_LIBS) $(top_builddir)/src/backend/cluster/cluster_uba.o test_cluster_undo_segment_init.o -o $@
 
 CLUSTER_SIDE_XACT_O = test_cluster_side_xact_product.o
 CLUSTER_REMOTE_XACT_IDENTITY_O = \
@@ -6115,6 +6145,7 @@ $(CLUSTER_SIDE_ONLINE_PLAN_TEST_O): \
 		$(top_srcdir)/src/backend/cluster/cluster_side_online_plan.c \
 		$(top_srcdir)/src/backend/cluster/cluster_side_online_plan_internal.h \
 		Makefile \
+		$(top_srcdir)/src/include/cluster/cluster_recovery_undo_scan.h \
 		$(top_srcdir)/src/include/cluster/cluster_recovery_tt_record.h \
 		$(top_srcdir)/src/include/access/clog.h \
 		$(top_srcdir)/src/include/cluster/cluster_side_online_plan.h \
@@ -7928,6 +7959,7 @@ test_cluster_writer_chain: test_cluster_writer_chain.c unit_test.h \
 		$(CLUSTER_WRITER_CHAIN_O) \
 		$(CLUSTER_UNIT_PORT_LIBS) -o $@
 test_cluster_retention: test_cluster_retention.c unit_test.h \
+		$(srcdir)/test_cluster_segment_retained.inc \
 		$(CLUSTER_UNDO_RETENTION_O)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< \
 		$(CLUSTER_UNDO_RETENTION_O) \
@@ -8113,7 +8145,7 @@ test_cluster_thread_orchestrator: test_cluster_thread_orchestrator.c unit_test.h
 # judge cluster_write_fence_decide (a header inline -- no cluster object needed;
 # only libpgcommon/libpgport for the unit harness).  The token region + qvotec
 # refresh + hot-path gating land as cluster_tap (D8).
-SIMPLE_TESTS := $(filter-out test_cluster_cold_xid_native_completion test_cluster_same_host_fence test_cluster_same_host_provider,$(SIMPLE_TESTS))
+SIMPLE_TESTS := $(filter-out test_cluster_tt_normal_start test_cluster_tt_startup_local test_cluster_savepoint test_cluster_savepoint_reader test_cluster_cold_xid_native_completion test_cluster_same_host_fence test_cluster_same_host_provider,$(SIMPLE_TESTS))
 
 test_cluster_write_fence: test_cluster_write_fence.c unit_test.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< \
@@ -9145,6 +9177,7 @@ clean distclean maintainer-clean:
 		test_cluster_heap_update_owned.inc test_cluster_heap_toast_capture.inc \
 		test_cluster_heap_toast_consume.inc \
 		test_cluster_heap_lock_strength.inc test_cluster_heap_scan_lifetime.inc \
+		test_cluster_heap_scan_r4.inc \
 		test_cluster_heap_scan_consumers.inc test_cluster_heap_snapshot_consumer.inc \
 		test_cluster_heap_index_recheck.inc test_cluster_heap_index_recapture.inc \
 		test_cluster_heap_copy_entry.inc test_cluster_heap_copy_exit.inc \
@@ -10427,7 +10460,9 @@ test_cluster_retained_remote: test_cluster_retained_remote.c test_cluster_retain
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(top_builddir)/src/backend/cluster/cluster_uba.o \
 		$(CLUSTER_UNIT_PORT_LIBS) -o $@
 
+CLUSTER_MX_HISTORY_WIRE_O = $(top_builddir)/src/backend/cluster/cluster_mx_history_wire.o
 CLUSTER_R4_RUNTIME_VIS_TEST_O = test_cluster_r4_runtime_visibility_exact.o
+CLUSTER_SAVEPOINT_READER_O = $(top_builddir)/src/backend/cluster/cluster_savepoint_reader.o
 CLUSTER_R4_RUNTIME_VIS_UBA_O = $(top_builddir)/src/backend/cluster/cluster_uba.o
 CLUSTER_MULTIXACT_CURRENT_O = $(top_builddir)/src/backend/cluster/cluster_multixact_current.o
 CLUSTER_MULTIXACT_CURRENT_WIRE_O = \
@@ -10437,6 +10472,8 @@ CLUSTER_MULTIXACT_CURRENT_WIRE_O = \
 $(CLUSTER_MULTIXACT_CURRENT_O) $(CLUSTER_MULTIXACT_CURRENT_WIRE_O) \
 		test_cluster_undo_pending_product.o: $(top_srcdir)/src/include/cluster/cluster_tx_resolve.h
 $(CLUSTER_R4_RUNTIME_VIS_TEST_O): $(top_srcdir)/src/backend/cluster/cluster_runtime_visibility.c \
+		$(top_srcdir)/src/include/cluster/cluster_runtime_visibility.h \
+		$(top_srcdir)/src/include/cluster/cluster_savepoint_reader.h \
 		$(top_srcdir)/src/include/cluster/cluster_tx_resolve.h \
 		$(top_srcdir)/src/include/cluster/cluster_undo_record.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -DUSE_CLUSTER_UNIT -ffunction-sections -fdata-sections -c $< -o $@
@@ -10453,22 +10490,84 @@ test_cluster_undo_pending_product.o: test_cluster_undo_pending_product.c \
 		$(top_srcdir)/src/include/cluster/cluster_undo_record_api.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
 
+# The exact consumer body shares the origin fixture's existing external
+# boundaries without importing unrelated CR globals or replacing predicates.
+test_cluster_operation_cr_entry.inc: $(top_srcdir)/src/backend/cluster/cluster_cr.c Makefile
+	awk '/^cluster_cr_apply_operation_origin_admitted\(/ { print "bool"; emit=1; found++ } \
+	     emit { print } /^}/ { emit=0 } \
+	     END { if (found != 1 || emit) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
+# Original holder body plus real origin reader in one explicit boundary fixture.
+CLUSTER_OPERATION_WORKER_TEST_O = test_cluster_operation_worker_product.o
+$(CLUSTER_OPERATION_WORKER_TEST_O): test_cluster_operation_worker_product.c \
+        $(top_srcdir)/src/backend/cluster/cluster_cr.c \
+        $(top_srcdir)/src/include/cluster/cluster_cr.h \
+        $(top_srcdir)/src/include/cluster/cluster_cr_server.h \
+        $(top_srcdir)/src/include/cluster/cluster_cr_history.h \
+        $(top_srcdir)/src/include/cluster/cluster_runtime_visibility.h \
+        $(top_srcdir)/src/include/cluster/cluster_savepoint_reader.h
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
+
 test_cluster_r4_tx_outcome: test_cluster_r4_tx_outcome.c test_cluster_r4_canonical_sampling.h unit_test.h \
+		test_cluster_savepoint_origin_plan.inc $(CLUSTER_SAVEPOINT_READER_O) \
+		test_cluster_savepoint_origin_driver.inc \
+		test_cluster_savepoint_cr_consumer.inc test_cluster_savepoint_origin_poll.inc \
+		test_cluster_savepoint_origin_worker.inc test_cluster_savepoint_owner_worker.inc test_cluster_savepoint_peer_worker.inc test_cluster_owner_full_fixture.h $(CLUSTER_OPERATION_WORKER_TEST_O) \
+		test_cluster_hot_bufpage_product.o test_cluster_operation_cr_entry.inc \
+		$(top_builddir)/src/backend/cluster/cluster_cr_apply.o \
+		$(top_srcdir)/src/include/cluster/cluster_cr.h \
+		$(top_srcdir)/src/include/cluster/cluster_cr_history.h \
+		$(top_srcdir)/src/include/cluster/cluster_runtime_visibility.h \
+		$(top_srcdir)/src/include/cluster/cluster_savepoint_reader.h \
 		$(top_srcdir)/src/include/cluster/cluster_tx_resolve.h \
 		$(top_srcdir)/src/include/cluster/cluster_undo_record.h \
 		test_cluster_current_mx_local_sample.inc \
 		test_cluster_undo_pending_product.o \
-		$(CLUSTER_R4_RUNTIME_VIS_TEST_O) $(CLUSTER_R4_RUNTIME_VIS_UBA_O) \
+		$(CLUSTER_R4_RUNTIME_VIS_TEST_O) $(CLUSTER_MX_HISTORY_WIRE_O) $(CLUSTER_R4_RUNTIME_VIS_UBA_O) \
 		$(CLUSTER_MULTIXACT_CURRENT_O) $(CLUSTER_MULTIXACT_CURRENT_WIRE_O) \
-		$(CLUSTER_CR_SERVER_POLICY_O) $(CLUSTER_RUNTIME_VIS_POLICY_O)
-	$(CC) $(CFLAGS) $(CPPFLAGS) $< \
+		$(CLUSTER_CR_SERVER_POLICY_O) $(CLUSTER_RUNTIME_VIS_POLICY_O) test_cluster_r4_multi_resolve_product.o \
+		$(CLUSTER_UNIT_PORT_LIBS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(CLUSTER_OPERATION_WORKER_TEST_O) \
+		$(top_srcdir)/src/backend/cluster/cluster_heap_freeze.c \
+		$(CLUSTER_SAVEPOINT_READER_O) \
+		test_cluster_hot_bufpage_product.o \
+		$(top_builddir)/src/backend/cluster/cluster_cr_apply.o \
 		test_cluster_undo_pending_product.o \
-		$(CLUSTER_R4_RUNTIME_VIS_TEST_O) $(CLUSTER_R4_RUNTIME_VIS_UBA_O) \
+		$(CLUSTER_R4_RUNTIME_VIS_TEST_O) $(CLUSTER_MX_HISTORY_WIRE_O) $(CLUSTER_R4_RUNTIME_VIS_UBA_O) \
 		$(CLUSTER_MULTIXACT_CURRENT_O) $(CLUSTER_MULTIXACT_CURRENT_WIRE_O) \
-		$(CLUSTER_CR_SERVER_POLICY_O) $(CLUSTER_RUNTIME_VIS_POLICY_O) \
+		$(CLUSTER_CR_SERVER_POLICY_O) $(CLUSTER_RUNTIME_VIS_POLICY_O) test_cluster_r4_multi_resolve_product.o \
 		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) \
 		$(top_builddir)/src/common/libpgcommon_srv.a \
 		$(CLUSTER_UNIT_PORT_LIBS) -o $@
+
+# Reuse the complete origin fixture and real provider for exact MX context.
+test_cluster_mx_operation_origin: test_cluster_mx_operation_origin.c test_cluster_r4_tx_outcome
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(CLUSTER_OPERATION_WORKER_TEST_O) \
+		$(CLUSTER_SAVEPOINT_READER_O) test_cluster_hot_bufpage_product.o \
+		$(top_builddir)/src/backend/cluster/cluster_cr_apply.o \
+		test_cluster_undo_pending_product.o \
+		$(CLUSTER_R4_RUNTIME_VIS_TEST_O) $(CLUSTER_MX_HISTORY_WIRE_O) $(CLUSTER_R4_RUNTIME_VIS_UBA_O) \
+		$(CLUSTER_MULTIXACT_CURRENT_O) $(CLUSTER_MULTIXACT_CURRENT_WIRE_O) \
+		$(CLUSTER_CR_SERVER_POLICY_O) $(CLUSTER_RUNTIME_VIS_POLICY_O) test_cluster_r4_multi_resolve_product.o \
+		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) \
+		$(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PORT_LIBS) -o $@
+
+# Typed history reuses the real origin continuation and complete fixture.
+TESTS += test_cluster_mx_history_origin
+all: test_cluster_mx_history_origin
+
+test_cluster_mx_history_origin: test_cluster_mx_history_origin.c test_cluster_mx_exact_cold_runtime.inc test_cluster_mx_operation_origin.c \
+		test_cluster_r4_tx_outcome $(top_builddir)/src/backend/cluster/cluster_mx_history_wire.o
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(CLUSTER_OPERATION_WORKER_TEST_O) \
+		$(CLUSTER_SAVEPOINT_READER_O) test_cluster_hot_bufpage_product.o \
+		$(top_builddir)/src/backend/cluster/cluster_cr_apply.o \
+		test_cluster_undo_pending_product.o \
+		$(CLUSTER_R4_RUNTIME_VIS_TEST_O) $(CLUSTER_MX_HISTORY_WIRE_O) $(CLUSTER_R4_RUNTIME_VIS_UBA_O) \
+		$(CLUSTER_MULTIXACT_CURRENT_O) $(CLUSTER_MULTIXACT_CURRENT_WIRE_O) \
+		$(CLUSTER_CR_SERVER_POLICY_O) $(CLUSTER_RUNTIME_VIS_POLICY_O) test_cluster_r4_multi_resolve_product.o \
+		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) \
+		$(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PORT_LIBS) -o $@
 
 # Real CR shared predicate plus real stripe derivation, with only the
 # process/lock/nextXid boundaries supplied by the fixture.
@@ -10510,6 +10609,8 @@ test_cluster_sf_dep: test_cluster_sf_dep.c unit_test.h test_cluster_sf_cap_cut_a
 # handlers; function sections keep the fixture independent of legacy GCS code.
 CLUSTER_R4_GCS_BLOCK_TEST_O = test_cluster_r4_gcs_block_product.o
 $(CLUSTER_R4_GCS_BLOCK_TEST_O): $(top_srcdir)/src/backend/cluster/cluster_gcs_block.c \
+		$(top_srcdir)/src/include/cluster/cluster_runtime_visibility.h \
+		$(top_srcdir)/src/include/cluster/cluster_mx_history_wire.h \
 		$(top_srcdir)/src/include/cluster/cluster_gcs_block.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -DUSE_CLUSTER_UNIT \
 		-DCLUSTER_R4_ROUTE_POLICY_UNIT -ffunction-sections -fdata-sections \
@@ -10534,19 +10635,21 @@ test_cluster_gcs_read_rearm_owner.inc: $(top_srcdir)/src/backend/storage/buffer/
 	mv $@.tmp $@
 
 test_cluster_current_mx_reply_builder.inc: $(top_srcdir)/src/backend/cluster/cluster_cr_server.c Makefile
-	awk '/^cluster_cr_server_current_mx_build_proof_page\(/ { print "static ClusterMxResolveResult"; emit=1; found++ } \
+	awk '/^cluster_cr_server_current_mx_build_(operation_)?proof_page\(/ { print "static ClusterMxResolveResult"; emit=1; found++ } \
 	     emit { print } /^}/ { emit=0 } \
-	     END { if (found != 1 || emit) exit 1 }' $< > $@.tmp
+	     END { if (found != 2 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
-test_cluster_r4_route_policy: test_cluster_r4_route_policy.c unit_test.h \
+test_cluster_r4_route_policy: test_cluster_r4_route_policy.c test_cluster_mx_exact_cold_route.inc unit_test.h \
+		test_cluster_r4_forward_ingress_boundaries.inc \
+		$(top_srcdir)/src/include/cluster/cluster_runtime_visibility.h \
 		test_cluster_current_mx_reply_builder.inc \
 		test_cluster_pcm_snapshot_owner.inc test_cluster_gcs_read_rearm_owner.inc \
 		$(CLUSTER_VERSION_O) $(CLUSTER_R4_GCS_BLOCK_TEST_O) $(CLUSTER_PCM_OWN_O) \
 		$(CLUSTER_RUNTIME_VIS_POLICY_O)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< \
 		$(CLUSTER_VERSION_O) $(CLUSTER_R4_GCS_BLOCK_TEST_O) $(CLUSTER_PCM_OWN_O) \
-		$(CLUSTER_RUNTIME_VIS_POLICY_O) \
+		$(CLUSTER_RUNTIME_VIS_POLICY_O) $(CLUSTER_MX_HISTORY_WIRE_O) \
 		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) \
 		$(top_builddir)/src/common/libpgcommon_srv.a \
 		$(CLUSTER_UNIT_PORT_LIBS) -o $@
@@ -10642,10 +10745,14 @@ $(CLUSTER_R4_CONTINUATION_PAGE_O): $(top_srcdir)/src/backend/storage/page/bufpag
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
 $(CLUSTER_R4_CONTINUATION_CR_O): $(top_srcdir)/src/backend/cluster/cluster_cr.c \
 		$(top_srcdir)/src/include/cluster/cluster_cr.h \
-		$(top_srcdir)/src/include/cluster/cluster_cr_history.h
+		$(top_srcdir)/src/include/cluster/cluster_cr_history.h \
+		$(top_srcdir)/src/include/cluster/cluster_runtime_visibility.h \
+		$(top_srcdir)/src/include/cluster/cluster_savepoint_reader.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections \
 		-Dcluster_cr_build_on_holder_step=continuation_real_step \
+		-Dcluster_cr_build_on_holder_step_admitted=continuation_real_step_admitted \
 		-Dcluster_cr_build_on_holder_forget=continuation_real_forget \
+        -Dcluster_cr_build_on_holder_projection=continuation_real_projection \
 		-Dcluster_cr_build_on_holder_pending_locator=continuation_real_pending \
 		-Dcluster_cr_r4_extract_resident_record=continuation_real_extract \
 		-c $< -o $@
@@ -10656,7 +10763,7 @@ test_cluster_cr_dependency_drain.inc: $(top_srcdir)/src/backend/cluster/cluster_
 	mv $@.tmp $@
 
 test_cluster_cr_dependency: test_cluster_cr_dependency.c test_cluster_cr_dependency_drain.inc \
-		test_cluster_r4_slot_reservation.c unit_test.h \
+		test_cluster_r4_slot_reservation.c unit_test.h test_cluster_operation_refusal_boundary.inc $(CLUSTER_SAVEPOINT_READER_O) \
 		$(CLUSTER_R4_SLOT_RESERVATION_TEST_O) $(CLUSTER_R4_LMS_DATA_PLANE_TEST_O) \
 		$(CLUSTER_R4_SLOT_RESERVATION_UBA_O) $(CLUSTER_R4_CONTINUATION_CR_O) \
 		test_cluster_r4_multi_resolve_product.o $(CLUSTER_CR_APPLY_O) $(CLUSTER_R4_CONTINUATION_PAGE_O)
@@ -10665,10 +10772,11 @@ test_cluster_cr_dependency: test_cluster_cr_dependency.c test_cluster_cr_depende
 		$< $(CLUSTER_R4_SLOT_RESERVATION_TEST_O) $(CLUSTER_R4_LMS_DATA_PLANE_TEST_O) \
 		$(CLUSTER_R4_SLOT_RESERVATION_UBA_O) $(CLUSTER_R4_CONTINUATION_CR_O) \
 		test_cluster_r4_multi_resolve_product.o $(CLUSTER_CR_APPLY_O) $(CLUSTER_R4_CONTINUATION_PAGE_O) \
-		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(top_builddir)/src/common/libpgcommon_srv.a \
+		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(CLUSTER_SAVEPOINT_READER_O) $(top_builddir)/src/common/libpgcommon_srv.a \
 		$(CLUSTER_UNIT_PORT_LIBS) -o $@
 
-test_cluster_r4_slot_reservation: test_cluster_r4_slot_reservation.c unit_test.h \
+test_cluster_r4_slot_reservation: test_cluster_r4_slot_reservation.c unit_test.h $(CLUSTER_SAVEPOINT_READER_O) \
+        test_cluster_operation_refusal_boundary.inc \
 		$(CLUSTER_R4_SLOT_RESERVATION_TEST_O) $(CLUSTER_R4_LMS_DATA_PLANE_TEST_O) \
 		$(CLUSTER_R4_SLOT_RESERVATION_UBA_O) $(CLUSTER_R4_CONTINUATION_CR_O) \
 		test_cluster_r4_multi_resolve_product.o $(CLUSTER_CR_APPLY_O) $(CLUSTER_R4_CONTINUATION_PAGE_O)
@@ -10678,7 +10786,7 @@ test_cluster_r4_slot_reservation: test_cluster_r4_slot_reservation.c unit_test.h
 		$(CLUSTER_R4_SLOT_RESERVATION_UBA_O) $(CLUSTER_R4_CONTINUATION_CR_O) \
 		test_cluster_r4_multi_resolve_product.o $(CLUSTER_CR_APPLY_O) $(CLUSTER_R4_CONTINUATION_PAGE_O) \
 		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) \
-		$(top_builddir)/src/common/libpgcommon_srv.a \
+		$(CLUSTER_SAVEPOINT_READER_O) $(top_builddir)/src/common/libpgcommon_srv.a \
 		$(CLUSTER_UNIT_PORT_LIBS) -o $@
 
 # Stage 8 R4 D11: exercise the thin observation adapter and the real holder
@@ -10717,7 +10825,9 @@ $(CLUSTER_R4_CR_WALK_TEST_O): test_cluster_r4_cr_walk_product.c \
 		$(top_srcdir)/src/backend/cluster/cluster_cr.c \
 		$(top_srcdir)/src/include/cluster/cluster_cr.h \
 		$(top_srcdir)/src/include/cluster/cluster_cr_history.h \
-		$(top_srcdir)/src/include/cluster/cluster_undo_record.h
+		$(top_srcdir)/src/include/cluster/cluster_undo_record.h \
+		$(top_srcdir)/src/include/cluster/cluster_runtime_visibility.h \
+		$(top_srcdir)/src/include/cluster/cluster_savepoint_reader.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
 
 test_cluster_resident_record_batch: test_cluster_resident_record_batch.c unit_test.h \
@@ -10729,7 +10839,8 @@ test_cluster_resident_record_batch: test_cluster_resident_record_batch.c unit_te
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(CLUSTER_R4_CR_WALK_TEST_O) \
 		$(CLUSTER_UBA_O) $(R4_RUNTIME_VIS_TEST_DEAD_STRIP) -o $@
 
-test_cluster_r4_cr_walk: test_cluster_r4_cr_walk.c unit_test.h \
+test_cluster_r4_cr_walk: test_cluster_r4_cr_walk.c unit_test.h $(CLUSTER_SAVEPOINT_READER_O) \
+        test_cluster_operation_refusal_boundary.inc \
 		test_cluster_hot_bufpage_product.o \
 		$(CLUSTER_VERSION_O) $(CLUSTER_UBA_O) $(CLUSTER_CR_APPLY_O) \
 		$(CLUSTER_R4_CR_WALK_TEST_O) $(CLUSTER_R4_MULTI_RESOLVE_TEST_O)
@@ -10738,7 +10849,7 @@ test_cluster_r4_cr_walk: test_cluster_r4_cr_walk.c unit_test.h \
 		$(CLUSTER_HOT_BUFPAGE_TEST_O) \
 		$(CLUSTER_R4_CR_WALK_TEST_O) $(CLUSTER_R4_MULTI_RESOLVE_TEST_O) \
 		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) \
-		$(top_builddir)/src/common/libpgcommon_srv.a \
+		$(CLUSTER_SAVEPOINT_READER_O) $(top_builddir)/src/common/libpgcommon_srv.a \
 		$(CLUSTER_UNIT_PORT_LIBS) -o $@
 
 test_cluster_initdb_relmap: test_cluster_initdb_relmap.c unit_test.h \
@@ -11093,7 +11204,8 @@ test_cluster_control_transport: test_cluster_control_transport.c test_cluster_ic
 # (admitted frame never resubmitted, refused frame retained in per-peer
 # order, blocked peer never head-of-line blocks the batch).
 CLUSTER_LMS_OUTBOUND_O = $(top_builddir)/src/backend/cluster/cluster_lms_outbound.o
-cluster_lms_outbound_test.o: $(top_srcdir)/src/backend/cluster/cluster_lms_outbound.c
+cluster_lms_outbound_test.o: $(top_srcdir)/src/backend/cluster/cluster_lms_outbound.c \
+        $(top_srcdir)/src/include/cluster/cluster_mx_history_wire.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -DCLUSTER_LMS_OUTBOUND_UNIT_TEST -c $< -o $@
 
 # Run the real refusal producers and decoder against the real outbound ring.
@@ -11114,6 +11226,7 @@ test_cluster_r4_refusal_handoff.inc: $(top_srcdir)/src/backend/cluster/cluster_g
 	mv $@.tmp $@
 
 test_cluster_lms_outbound: test_cluster_lms_outbound.c unit_test.h \
+		$(top_srcdir)/src/include/cluster/cluster_mx_history_wire.h \
 		test_cluster_r4_refusal_handoff.inc $(CLUSTER_VERSION_O) cluster_lms_outbound_test.o
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< \
 		$(CLUSTER_VERSION_O) cluster_lms_outbound_test.o \
@@ -11654,17 +11767,31 @@ test_cluster_tt_locator_stats.inc: $(top_srcdir)/src/backend/cluster/cluster_tt_
 test_cluster_tt_durable test_cluster_tt_abort_owner test_cluster_tt_active_owner \
 		test_cluster_tt_rollback_entry test_cluster_tt_terminal_trace \
 		test_cluster_relmap_native_tt.o: test_cluster_tt_locator_stats.inc
+test_cluster_tt_durable test_cluster_tt_rollback_entry test_cluster_tt_abort_owner \
+test_cluster_tt_active_owner test_cluster_tt_terminal_trace test_cluster_relmap_native_tt.o: \
+		$(srcdir)/test_cluster_tt_live_head.inc \
+		$(srcdir)/test_cluster_tt_live_head_v2.inc \
+		$(srcdir)/test_cluster_tt_sample_head.inc \
+		$(srcdir)/test_cluster_tt_abort_retained.inc \
+		$(srcdir)/test_cluster_tt_commit_retained.inc
 
 # spec-3.11 D2/D9: test_cluster_tt_durable — pure decision predicates
 # (redo wrap table / slot match) + lookup / by-xid scan with a mocked
 # cluster_undo_smgr.  File-I/O behavior is e2e in cluster_tap t/219.
 test_cluster_tt_durable: test_cluster_tt_durable.c unit_test.h \
+		$(srcdir)/test_cluster_undo_head_operation.inc \
+		$(srcdir)/test_cluster_tt_head_chain.inc \
 		$(top_srcdir)/src/include/cluster/cluster_undo_segment_init.h \
-		$(CLUSTER_TT_DURABLE_O)
+		$(CLUSTER_TT_DURABLE_O) \
+		test_cluster_tt_reader_side_product.o $(CLUSTER_SIDE_ROUTE_O) $(CLUSTER_RF_ROUTE_O) \
+		test_cluster_undo_segment_init_backend.o cluster_unit_page_checksum.o \
+		$(top_builddir)/src/backend/cluster/cluster_uba.o
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< \
 		$(CLUSTER_TT_DURABLE_O) \
-		$(top_builddir)/src/common/libpgcommon_srv.a \
-		$(CLUSTER_UNIT_PORT_LIBS) -o $@
+		test_cluster_tt_reader_side_product.o $(CLUSTER_SIDE_ROUTE_O) $(CLUSTER_RF_ROUTE_O) \
+		test_cluster_undo_segment_init_backend.o cluster_unit_page_checksum.o \
+		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(top_builddir)/src/common/libpgcommon_srv.a \
+		$(CLUSTER_UNIT_PORT_LIBS) $(top_builddir)/src/backend/cluster/cluster_uba.o -o $@
 
 # Keep the wrapper and its shared layout exact; no backend init dependencies.
 test_cluster_tt_locator_family.inc: $(top_srcdir)/src/backend/cluster/cluster_tt_durable_stat.c \
@@ -12024,6 +12151,7 @@ test_cluster_tt_rollover_preflight: test_cluster_tt_rollover_preflight.c unit_te
 		$(CLUSTER_UNIT_PORT_LIBS) -o $@
 
 test_cluster_tt_slot_allocator: test_cluster_tt_slot_allocator.c unit_test.h \
+		$(srcdir)/test_cluster_tt_slot_shared_retained.inc \
 		$(CLUSTER_VERSION_O) $(CLUSTER_TT_SLOT_O) $(CLUSTER_UNDO_RETENTION_O)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< \
 		$(CLUSTER_VERSION_O) $(CLUSTER_TT_SLOT_O) $(CLUSTER_UNDO_RETENTION_O) \
@@ -12366,7 +12494,9 @@ endif
 $(CLUSTER_UNDO_RECORD_TEST_O): $(top_srcdir)/src/backend/cluster/cluster_undo_record.c \
 		$(top_srcdir)/src/include/cluster/cluster_undo_record.h \
 		$(top_srcdir)/src/include/cluster/cluster_undo_record_api.h \
-		$(top_srcdir)/src/include/cluster/storage/cluster_undo_alloc.h
+		$(top_srcdir)/src/include/cluster/storage/cluster_undo_alloc.h \
+		$(top_srcdir)/src/include/cluster/cluster_savepoint.h \
+		$(top_srcdir)/src/include/cluster/cluster_tt_local.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
 
 $(CLUSTER_UNDO_ALLOC_TEST_O): $(top_srcdir)/src/backend/cluster/storage/cluster_undo_alloc.c \
@@ -12402,13 +12532,14 @@ test_cluster_undo_block0: test_cluster_undo_block0.c unit_test.h \
 
 # Spec 8.4A Candidate-2: the fixture includes the exact current owner source
 # so it can pin private key/phase invariants without exporting test-only ABI.
-# The fixture stubs every adjacent seam and includes the current owner source, so
-# the production objects are compile prerequisites only.  Linking those objects
-# as well would create duplicate definitions instead of adding coverage.
+# The fixture includes the current owner and links the real pure retention
+# predicate. Other adjacent seams are stubbed, so their production objects are
+# compile prerequisites only; linking them would create duplicate definitions.
 test_cluster_undo_block0_current: test_cluster_undo_block0_current.c unit_test.h \
+		$(srcdir)/test_cluster_segment_current_retained.inc $(CLUSTER_UNDO_RETENTION_O) \
 		$(CLUSTER_UNDO_BLOCK0_CURRENT_O) $(CLUSTER_UNDO_BLOCK0_O) \
 		$(CLUSTER_UNDO_BLOCK0_RESIDENT_O) $(CLUSTER_GES_REPLY_WAIT_O) $(CLUSTER_GES_O)
-	$(CC) $(CFLAGS) $(CPPFLAGS) $< \
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(CLUSTER_UNDO_RETENTION_O) \
 		$(top_builddir)/src/common/libpgcommon_srv.a \
 		$(CLUSTER_UNIT_PORT_LIBS) -o $@
 
@@ -12528,6 +12659,7 @@ test_cluster_undo_smgr_publication: test_cluster_undo_smgr_publication.c unit_te
 		$(top_srcdir)/src/backend/cluster/storage/cluster_undo_smgr.c \
 		$(top_srcdir)/src/include/cluster/cluster_undo_smgr.h cluster_unit_page_checksum.o
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< cluster_unit_page_checksum.o \
+		test_cluster_undo_publication_alloc_product.o \
 		$(CLUSTER_UNDO_TEST_GC_SECTIONS) \
 		$(top_builddir)/src/common/libpgcommon_srv.a \
 		$(CLUSTER_UNIT_PORT_LIBS) -o $@
@@ -12742,7 +12874,8 @@ $(CLUSTER_R4_HOT_HANDLER_TEST_O): $(top_srcdir)/src/backend/access/heap/heapam_h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -DUSE_CLUSTER_UNIT -ffunction-sections -fdata-sections \
 		-c $< -o $@
 
-$(CLUSTER_R4_HOT_VIS_TEST_O): $(top_srcdir)/src/backend/access/heap/heapam_visibility.c
+$(CLUSTER_R4_HOT_VIS_TEST_O): $(top_srcdir)/src/backend/access/heap/heapam_visibility.c \
+		$(top_srcdir)/src/include/cluster/cluster_visibility_resolve.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -DUSE_CLUSTER_UNIT \
 		-DCLUSTER_R4_VISIBILITY_EXTERNAL_HINT_STUB \
 		-ffunction-sections -fdata-sections \
@@ -12814,9 +12947,10 @@ test_cluster_heap_epq_consumer.inc: $(top_srcdir)/src/backend/access/heap/heapam
 	mv $@.tmp $@
 
 test_cluster_heap_fetch_consumer.inc: $(top_srcdir)/src/backend/access/heap/heapam.c Makefile
-	awk '/^heap_fetch_internal\(/ { print "static bool"; emit=1; found++ } \
+	awk 'BEGIN { print "static bool cluster_heap_scan_fetch_full(HeapScanDesc scan);"; print "static bool cluster_heap_scan_r4_visible(HeapScanDesc scan, OffsetNumber offset);" } \
+	     /^(cluster_heap_fetch_full|heap_fetch_internal)\(/ { print "static bool"; emit=1; found++ } \
 	     /^(heap_fetch|cluster_heap_fetch_waitable|cluster_heap_fetch_owned)\(/ { print "bool"; emit=1; found++ } \
-	     emit { print } /^}/ { emit=0 } END { if (found != 4) exit 1 }' $< > $@.tmp
+	     emit { print } /^}/ { emit=0 } END { if (found != 5) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
 test_cluster_heap_lock_dispatch.inc: $(top_srcdir)/src/backend/access/heap/heapam.c Makefile
@@ -13036,7 +13170,8 @@ test_cluster_heap_scan_lifetime.inc: $(top_srcdir)/src/backend/access/heap/heapa
 
 test_cluster_heap_scan_consumers.inc: $(top_srcdir)/src/backend/access/heap/heapam_handler.c Makefile
 	awk '/^(heapam_scan_bitmap_next_block|heapam_scan_bitmap_next_tuple|heapam_scan_sample_next_tuple|SampleHeapTupleVisible)\(/ { print "static bool"; emit=1; found++ } \
-	     emit { print } /^}/ { emit=0 } END { if (found != 4) exit 1 }' $< > $@.tmp
+	     /^cluster_heap_scan_sample_next_tuple_full\(/ { print "static bool"; emit=1; extra++ } \
+	     emit { print } /^}/ { emit=0 } END { if (found != 4 || extra != 1 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
 test_cluster_heap_snapshot_consumer.inc: $(top_srcdir)/src/backend/access/heap/heapam_handler.c Makefile
@@ -13344,28 +13479,53 @@ test_cluster_cr_mvcc_origin: test_cluster_cr_mvcc_origin.c test_cluster_cr_mvcc_
 		$(top_srcdir)/src/backend/cluster/cluster_itl_cleanout.c \
 		$(top_srcdir)/src/backend/cluster/cluster_tt_status_hint.c \
 		$(CLUSTER_R4_SCRATCH_RESOLVER_TEST_O) $(CLUSTER_VIS_VERDICT_O) \
-		$(CLUSTER_R4_HOT_VIS_TEST_O)
+		$(CLUSTER_R4_HOT_VIS_TEST_O) $(CLUSTER_SAVEPOINT_READER_O)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
 		$(CLUSTER_R4_SCRATCH_RESOLVER_TEST_O) $(CLUSTER_VIS_VERDICT_O) \
 		$(CLUSTER_R4_HOT_VIS_TEST_O) $(R4_RUNTIME_VIS_TEST_DEAD_STRIP) \
+		$(CLUSTER_SAVEPOINT_READER_O) \
 		$(top_builddir)/src/common/libpgcommon_srv.a \
 		$(CLUSTER_UNIT_PORT_LIBS) -o $@
 
 $(CLUSTER_R4_SCRATCH_RESOLVER_TEST_O): \
-		$(top_srcdir)/src/backend/cluster/cluster_visibility_resolve.c
+		$(top_srcdir)/src/backend/cluster/cluster_visibility_resolve.c \
+		$(top_srcdir)/src/include/cluster/cluster_visibility_resolve.h \
+		$(top_srcdir)/src/include/cluster/cluster_tx_resolve.h \
+		$(top_srcdir)/src/include/cluster/cluster_savepoint_reader.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections \
 		-DCLUSTER_CTRC_UNIT_TEST=1 -c $< -o $@
 
 # Real FULL/SELF evaluator and original raw/combo CID getters; origin I/O is fixture-owned.
+test_cluster_scratch_operation_entry.inc: $(top_srcdir)/src/backend/cluster/cluster_tx_resolve.c
+	awk '/^cluster_tx_resolve_recovered_open_admitted\(/ { print "static bool"; emit=1; n++ } \
+	     /^cluster_tx_resolve_operation_head\(/ { print "ClusterTxOutcome"; emit=1; n++ } \
+	     /^cluster_tx_resolve_retained_operation_head\(/ { print "ClusterTxOutcome"; emit=1; n++ } \
+	     emit { print } /^}/ { emit=0 } END { if (n != 3) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
 TESTS += test_cluster_scratch_self
 all: test_cluster_scratch_self
+test_cluster_scratch_itl_ref.inc: $(top_srcdir)/src/backend/cluster/cluster_itl.c \
+		$(top_srcdir)/src/backend/cluster/cluster_tx_resolve.c
+	awk '/^cluster_itl_get_tt_ref\(/ { n++; if (n == 1) { print "static bool"; emit=1 } } \
+	     /^cluster_tx_locator_from_itl\(/ { print "static bool"; emit=1; locator++ } \
+	     emit { print } /^}/ { emit=0 } END { if (n != 2 || locator != 1) exit 1 }' $^ > $@.tmp
+	mv $@.tmp $@
+
 test_cluster_scratch_self: test_cluster_scratch_self.c test_cluster_r4_scratch_resolver.c \
+        test_cluster_owner_full_fixture.h test_cluster_r4_tx_outcome test_cluster_r4_slot_reservation test_cluster_r4_route_policy \
+        test_cluster_scratch_itl_ref.inc \
+        test_cluster_scratch_nonowner.inc \
+        test_cluster_scratch_peer.inc test_cluster_scratch_projection.inc \
+        test_cluster_scratch_operation_entry.inc \
         test_cluster_native_prehistory_proof.inc cluster_snapshot_test_stubs.h unit_test.h \
         $(top_srcdir)/src/backend/utils/time/combocid.c \
         $(top_srcdir)/src/backend/cluster/cluster_uba.c \
-        $(CLUSTER_R4_SCRATCH_RESOLVER_TEST_O) $(CLUSTER_VIS_VERDICT_O) $(CLUSTER_R4_HOT_VIS_TEST_O)
+        $(CLUSTER_R4_SCRATCH_RESOLVER_TEST_O) $(CLUSTER_VIS_VERDICT_O) $(CLUSTER_R4_HOT_VIS_TEST_O) \
+        $(CLUSTER_SAVEPOINT_READER_O)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
         $(CLUSTER_R4_SCRATCH_RESOLVER_TEST_O) $(CLUSTER_VIS_VERDICT_O) $(CLUSTER_R4_HOT_VIS_TEST_O) \
+        $(CLUSTER_SAVEPOINT_READER_O) \
         $(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(top_builddir)/src/common/libpgcommon_srv.a \
         $(CLUSTER_UNIT_PORT_LIBS) -o $@
 
@@ -13374,10 +13534,11 @@ test_cluster_r4_scratch_resolver: test_cluster_r4_scratch_resolver.c unit_test.h
 		cluster_snapshot_test_stubs.h \
 		$(top_srcdir)/src/backend/cluster/cluster_tt_status_hint.c \
 		$(CLUSTER_R4_SCRATCH_RESOLVER_TEST_O) $(CLUSTER_VIS_VERDICT_O) \
-		$(CLUSTER_R4_HOT_VIS_TEST_O)
+		$(CLUSTER_R4_HOT_VIS_TEST_O) $(CLUSTER_SAVEPOINT_READER_O)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
 		$(CLUSTER_R4_SCRATCH_RESOLVER_TEST_O) $(CLUSTER_VIS_VERDICT_O) \
 		$(CLUSTER_R4_HOT_VIS_TEST_O) \
+		$(CLUSTER_SAVEPOINT_READER_O) \
 		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) \
 		$(top_builddir)/src/common/libpgcommon_srv.a \
 		$(CLUSTER_UNIT_PORT_LIBS) -o $@
@@ -13394,15 +13555,27 @@ test_cluster_undo_ctrc_product.o: $(top_srcdir)/src/backend/cluster/cluster_term
 		-Dcluster_ctrc_receipt_retarget_itl_shared=undo_ctrc_unavailable_retarget_shared \
 		-Dcluster_ctrc_receipt_cancel_shared=undo_ctrc_unavailable_cancel_shared \
 		-Dcluster_ctrc_receipt_observe_shared=undo_ctrc_unavailable_observe_shared \
+		-Dcluster_ctrc_receipt_capture_apply_evidence=undo_ctrc_unavailable_capture_apply_evidence \
+		-Dcluster_ctrc_receipt_apply_evidence_recheck=undo_ctrc_unavailable_apply_evidence_recheck \
 		-c $< -o $@
 
-test_cluster_undo_record: test_cluster_undo_record.c unit_test.h \
+test_cluster_undo_record: test_cluster_undo_record.c test_cluster_undo_operation.inc \
+		test_cluster_undo_rollback.inc test_cluster_undo_savepoint_reserve.inc unit_test.h \
+		test_cluster_undo_savepoint_pending.inc \
+		test_cluster_undo_savepoint_head.inc \
+		test_cluster_undo_savepoint_cursor.inc \
+		test_cluster_undo_savepoint_complete.inc \
+		test_cluster_undo_savepoint_precommit.inc \
+		test_cluster_undo_savepoint_driver.inc \
 		$(top_srcdir)/src/backend/cluster/cluster_undo_retention.c \
 		test_cluster_undo_ctrc_product.o \
 		$(CLUSTER_UBA_O) \
+		$(top_srcdir)/src/include/cluster/cluster_undo_record.h \
 		../../../src/include/cluster/cluster_undo_record_api.h \
 		../../../src/include/cluster/storage/cluster_undo_alloc.h \
-		$(CLUSTER_VERSION_O) $(CLUSTER_UNDO_RECORD_TEST_O) $(CLUSTER_UNDO_ALLOC_TEST_O)
+		$(CLUSTER_VERSION_O) $(CLUSTER_UNDO_RECORD_TEST_O) $(CLUSTER_UNDO_ALLOC_TEST_O) \
+		$(top_srcdir)/src/include/cluster/cluster_savepoint.h \
+		$(top_srcdir)/src/include/cluster/cluster_tt_local.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections \
 		-DUNDO_RECORD_SOURCE_PATH='"$(abspath $(top_srcdir))/src/backend/cluster/cluster_undo_record.c"' \
 		-DUNDO_ALLOC_SOURCE_PATH='"$(abspath $(top_srcdir))/src/backend/cluster/storage/cluster_undo_alloc.c"' \
@@ -13455,16 +13628,29 @@ test_cluster_heap_itl_retry: test_cluster_heap_itl_retry.c test_cluster_undo_rec
 test_cluster_heap_receipt_product.o: test_cluster_heap_receipt_product.c \
 		$(top_srcdir)/src/backend/access/heap/heapam.c \
 		$(top_srcdir)/src/include/cluster/cluster_terminal_ref_census.h \
-		$(top_srcdir)/src/include/cluster/cluster_undo_record_api.h
+		$(top_srcdir)/src/include/cluster/cluster_undo_record_api.h \
+		$(top_srcdir)/src/include/cluster/cluster_savepoint.h \
+		$(top_srcdir)/src/include/cluster/cluster_tt_local.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
 
 test_cluster_heap_receipt: test_cluster_heap_receipt.c test_cluster_undo_record.c \
+		test_cluster_undo_operation.inc test_cluster_undo_rollback.inc \
+		test_cluster_undo_savepoint_reserve.inc \
+		test_cluster_undo_savepoint_pending.inc \
+		test_cluster_undo_savepoint_head.inc \
+		test_cluster_undo_savepoint_cursor.inc \
+		test_cluster_undo_savepoint_complete.inc \
+		test_cluster_undo_savepoint_precommit.inc \
+		test_cluster_undo_savepoint_driver.inc \
+		$(top_srcdir)/src/include/cluster/cluster_undo_record.h \
 		$(top_srcdir)/src/backend/cluster/cluster_undo_retention.c \
 		$(CLUSTER_UBA_O) \
 		test_cluster_heap_receipt_product.o $(CLUSTER_HOT_BUFPAGE_TEST_O) \
 		test_cluster_undo_ctrc_product.o $(CLUSTER_VERSION_O) $(CLUSTER_UNDO_ALLOC_TEST_O) \
 		$(top_srcdir)/src/backend/cluster/cluster_undo_record.c \
-		$(top_srcdir)/src/include/cluster/cluster_undo_record_api.h
+		$(top_srcdir)/src/include/cluster/cluster_undo_record_api.h \
+		$(top_srcdir)/src/include/cluster/cluster_savepoint.h \
+		$(top_srcdir)/src/include/cluster/cluster_tt_local.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections \
 		-DUNDO_RECORD_SOURCE_PATH='"$(abspath $(top_srcdir))/src/backend/cluster/cluster_undo_record.c"' \
 		-DUNDO_ALLOC_SOURCE_PATH='"$(abspath $(top_srcdir))/src/backend/cluster/storage/cluster_undo_alloc.c"' \
@@ -13729,6 +13915,7 @@ clean-ctrc-capacity-wait:
 
 test_cluster_ctrc_capacity: test_cluster_ctrc_capacity.c test_cluster_ctrc_cleaner.c test_cluster_ctrc_run_pass.inc \
 		test_cluster_ctrc_capacity_wait.inc \
+		$(srcdir)/test_cluster_ctrc_slot_retained.inc \
 		$(top_srcdir)/src/backend/cluster/cluster_terminal_ref_census.c \
 		$(top_srcdir)/src/include/cluster/cluster_terminal_ref_census.h unit_test.h $(CLUSTER_UNDO_RETENTION_O) \
 		$(top_srcdir)/src/include/cluster/cluster_undo_record_api.h \
@@ -14235,12 +14422,37 @@ test_cluster_undo_lifecycle: test_cluster_undo_lifecycle.c unit_test.h \
 # helpers (cluster_cr_apply.o) on a synthetic ITL page.  Chain walker /
 # tuple remap / visibility / MVCC gate coverage lives in cluster_tap t/215.
 CLUSTER_CR_APPLY_O = $(top_builddir)/src/backend/cluster/cluster_cr_apply.o
+test_cluster_savepoint_reader: test_cluster_savepoint_reader.c unit_test.h \
+		$(top_srcdir)/src/include/cluster/cluster_cr_history.h \
+		$(top_srcdir)/src/include/cluster/cluster_savepoint_reader.h \
+		$(CLUSTER_CR_APPLY_O) $(CLUSTER_R4_CONTINUATION_PAGE_O) \
+		$(CLUSTER_R4_SLOT_RESERVATION_UBA_O) $(CLUSTER_SAVEPOINT_READER_O)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< \
+		$(CLUSTER_CR_APPLY_O) $(CLUSTER_R4_CONTINUATION_PAGE_O) \
+		$(CLUSTER_R4_SLOT_RESERVATION_UBA_O) $(CLUSTER_SAVEPOINT_READER_O) \
+		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) \
+		$(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PORT_LIBS) -o $@
+
 test_cluster_cr: test_cluster_cr.c unit_test.h \
 		$(CLUSTER_CR_APPLY_O)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< \
 		$(CLUSTER_CR_APPLY_O) \
 		$(top_builddir)/src/common/libpgcommon_srv.a \
 		$(CLUSTER_UNIT_PORT_LIBS) -o $@
+
+# Pure history decoding and fresh-record comparison on real undo bytes.
+TESTS += test_cluster_mx_history_record
+all: test_cluster_mx_history_record
+
+test_cluster_mx_history_record: test_cluster_mx_history_record.c test_cluster_savepoint_reader.c \
+		unit_test.h $(top_srcdir)/src/include/cluster/cluster_mx_history_record.h \
+		$(CLUSTER_CR_APPLY_O) $(CLUSTER_R4_CONTINUATION_PAGE_O) \
+		$(CLUSTER_R4_SLOT_RESERVATION_UBA_O) $(CLUSTER_SAVEPOINT_READER_O)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< \
+		$(CLUSTER_CR_APPLY_O) $(CLUSTER_R4_CONTINUATION_PAGE_O) \
+		$(CLUSTER_R4_SLOT_RESERVATION_UBA_O) $(CLUSTER_SAVEPOINT_READER_O) \
+		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) \
+		$(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PORT_LIBS) -o $@
 
 # Native current/CR mapping with shared allocation and hash storage stubs.
 CLUSTER_BUFFER_MAPPING_O = $(top_builddir)/src/backend/storage/buffer/buf_table.o
@@ -14421,10 +14633,17 @@ test_cluster_cr_tuple_stat: test_cluster_cr_tuple_stat.c unit_test.h \
 
 # spec-5.54 D7: test_cluster_cr_tuple — D1 static eligibility predicate + D2
 # TargetTupleCrState per-record transitions on a synthetic ITL page.  Links
-# cluster_cr_tuple.o + cluster_cr_apply.o; stubs scn_time_cmp + the walk-driver
-# heavy deps (undo reader / verdict-on-image) the per-record logic does not use.
+# cluster_cr_tuple.o + cluster_cr_apply.o and the extracted production walk.
+# Buffer/storage/allocation/final-verdict boundaries are scripted.
+# Exact production tuple-walk entry; only its backend boundaries are scripted.
+test_cluster_cr_tuple_walk.inc: $(top_srcdir)/src/backend/cluster/cluster_cr.c
+	awk '/^cluster_cr_tuple_verdict\(/ { print "ClusterCrVerdict"; emit=1; n++ } \
+	     emit { print } /^}/ { emit=0 } END { if (n != 1) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
 CLUSTER_CR_TUPLE_O = $(top_builddir)/src/backend/cluster/cluster_cr_tuple.o
-test_cluster_cr_tuple: test_cluster_cr_tuple.c unit_test.h \
+test_cluster_cr_tuple: test_cluster_cr_tuple.c unit_test.h test_cluster_cr_tuple_walk.inc \
+		$(top_srcdir)/src/backend/cluster/cluster_uba.c \
 		$(CLUSTER_CR_TUPLE_O) $(CLUSTER_CR_APPLY_O)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< \
 		$(CLUSTER_CR_TUPLE_O) $(CLUSTER_CR_APPLY_O) \
@@ -15102,8 +15321,8 @@ test_cluster_port_runtime: test_cluster_port_runtime.c unit_test.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(CLUSTER_UNIT_PORT_LIBS) -o $@
 
 # Append after the source prerequisites so recipes using $< still compile
-# their test source. Changes to the logging boundary must relink every test.
-$(TESTS): cluster_unit_port_stubs.o
+# their test source. The savepoint fixture supplies its own error boundary.
+$(filter-out test_cluster_savepoint,$(TESTS)): cluster_unit_port_stubs.o
 
 # PGRAC: value-owned recovery carriers require consistent test/product layouts.
 # Author: SqlRush <sqlrush@gmail.com>
@@ -15201,16 +15420,18 @@ $(CLUSTER_COLD_DECODE_O): $(top_srcdir)/src/backend/cluster/cluster_cold_recover
 
 test_cluster_cold_recovery_decode: test_cluster_cold_recovery_decode.c unit_test.h $(CLUSTER_COLD_DECODE_O) \
 		test_cluster_cold_recovery_replay_core.o $(CLUSTER_COLD_PLAN_O) \
+		$(srcdir)/test_cluster_undo_head_operation.inc \
 		$(CLUSTER_SIDE_ONLINE_PLAN_TEST_O) \
 		$(CLUSTER_SIDE_UNDO_O) $(CLUSTER_SIDE_ROUTE_O) $(CLUSTER_RF_ROUTE_O) \
 		$(top_builddir)/src/common/libpgcommon_srv.a \
-		cluster_unit_port_stubs.o $(top_srcdir)/src/include/cluster/cluster_cold_recovery.h
+		cluster_unit_port_stubs.o $(top_srcdir)/src/include/cluster/cluster_cold_recovery.h \
+		$(top_builddir)/src/backend/cluster/cluster_uba.o
 	$(CC) $(CFLAGS) $(CPPFLAGS) -DUSE_CLUSTER_UNIT $< $(CLUSTER_COLD_DECODE_O) \
 		test_cluster_cold_recovery_replay_core.o $(CLUSTER_COLD_PLAN_O) \
 		$(CLUSTER_SIDE_ONLINE_PLAN_TEST_O) \
 		$(CLUSTER_SIDE_UNDO_O) $(CLUSTER_SIDE_ROUTE_O) $(CLUSTER_RF_ROUTE_O) \
 		$(top_builddir)/src/common/libpgcommon_srv.a \
-		$(CLUSTER_UNIT_PORT_LIBS) $(LDFLAGS) $(R4_RUNTIME_VIS_TEST_DEAD_STRIP) -o $@
+		$(CLUSTER_UNIT_PORT_LIBS) $(LDFLAGS) $(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(top_builddir)/src/backend/cluster/cluster_uba.o -o $@
 
 test_cluster_cold_xid_completion_children.inc: $(top_srcdir)/src/backend/cluster/cluster_side_xact.c Makefile
 	awk '/^rf_side_xact_children_preflight_v1\(/ { print "bool"; emit=1; count++ } \
@@ -15910,11 +16131,13 @@ test_cluster_recovery_wal_targets: test_cluster_recovery_wal_targets.c \
 		$(top_srcdir)/src/include/cluster/cluster_recovery_namespace.h \
 		$(CLUSTER_SIDE_XACT_O) $(SIDE_XACT_XACTDESC_O) $(CLUSTER_UNIT_CRYPTOHASH_O) \
 		$(CLUSTER_PAGE_DETACHED_O) $(CLUSTER_RF_ROUTE_O) $(CLUSTER_SIDE_UNDO_O) $(CLUSTER_SIDE_ROUTE_O) \
+		$(CLUSTER_UBA_O) \
 		$(top_builddir)/src/backend/cluster/cluster_page_stable_base.o \
 		$(top_builddir)/src/backend/cluster/cluster_wal_claim.o \
 		$(top_builddir)/src/common/libpgcommon_srv.a cluster_unit_port_stubs.o
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(CLUSTER_SIDE_XACT_O) $(SIDE_XACT_XACTDESC_O) \
 		$(CLUSTER_PAGE_DETACHED_O) $(CLUSTER_RF_ROUTE_O) $(CLUSTER_SIDE_UNDO_O) $(CLUSTER_SIDE_ROUTE_O) \
+		$(CLUSTER_UBA_O) \
 		$(top_builddir)/src/backend/cluster/cluster_page_stable_base.o \
 		$(top_builddir)/src/backend/cluster/cluster_wal_claim.o $(CLUSTER_UNIT_CRYPTOHASH_O) \
 		$(top_builddir)/src/common/libpgcommon_srv.a \
@@ -16058,8 +16281,9 @@ test_cluster_heap_cr_reuse_handler.inc: $(top_srcdir)/src/backend/access/heap/he
 
 
 test_cluster_heap_cr_reuse_scratch.inc: $(top_srcdir)/src/backend/access/heap/heapam.c Makefile
-	awk '/^(heap_hot_r4_scratch_page_valid|heap_hot_r4_search_scratch)\(/ { print "static bool"; emit=1; found++ } \
-	     emit { print } /^}/ { emit=0 } END { if (found != 2) exit 1 }' $< > $@.tmp
+	awk '/^(cluster_heap_scan_r4_visible|heap_hot_r4_scratch_page_valid|heap_hot_r4_search_scratch_page|heap_hot_r4_search_scratch)\(/ { print "static bool"; emit=1; found++ } \
+	     /^(static pg_attribute_noreturn\(\) void )?heap_hot_r4_scan_unknown\(/ { if ($$0 ~ /^heap_/) print "static pg_attribute_noreturn() void"; emit=1; found++ } \
+	     emit { print } /^}/ { emit=0 } END { if (found != 5) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
 # PGRAC: execute the real two-branch VACUUM scan and cutoff publication.
@@ -19824,3 +20048,857 @@ clean-initdb-managed-catalog:
 	rm -f test_cluster_initdb_managed_catalog test_cluster_initdb_managed_catalog.d
 clean-clog-frame:
 	rm -f test_cluster_clog_frame test_cluster_clog_frame.d
+# Exact new-cluster requester owner carrier (the generic standalone recipe).
+test_cluster_r4_owner_challenge: $(top_srcdir)/src/include/cluster/cluster_gcs_block.h \
+		$(top_srcdir)/src/include/cluster/cluster_grd_outbound.h
+
+# Peer operation codecs are header-only and must invalidate every consumer.
+test_cluster_r4_wire_codec test_cluster_r4_route_policy test_cluster_r4_slot_machine \
+        test_cluster_r4_slot_reservation test_cluster_r4_tx_outcome \
+        test_cluster_gcs_block_shard test_cluster_r4_gcs_block_product.o \
+        test_cluster_r4_slot_reservation_product.o test_cluster_r4_continuation_cr_product.o \
+        test_cluster_operation_worker_product.o test_cluster_r4_runtime_visibility_exact.o: \
+        $(top_srcdir)/src/include/cluster/cluster_r4_operation.h
+
+$(CLUSTER_OPERATION_WORKER_TEST_O) $(CLUSTER_R4_GCS_BLOCK_TEST_O) $(CLUSTER_R4_SLOT_RESERVATION_TEST_O) $(CLUSTER_R4_HOT_VIS_TEST_O): $(top_srcdir)/src/include/cluster/cluster_r4_projection.h
+
+# Nonempty FULL transport fixture uses the original holder and server programs.
+test_cluster_r4_route_policy: test_cluster_r4_tx_outcome test_cluster_r4_slot_reservation
+$(CLUSTER_R4_CONTINUATION_CR_O): $(top_srcdir)/src/include/cluster/cluster_r4_projection.h
+
+$(CLUSTER_R4_HOT_HEAPAM_TEST_O) $(CLUSTER_R4_HOT_HANDLER_TEST_O) $(CLUSTER_R4_HOT_VIS_TEST_O) test_cluster_heap_cr_reuse test_cluster_heap_hot_full_trace: $(top_srcdir)/src/backend/access/heap/heapam_r4_private.h
+
+TESTS += test_cluster_heap_scan_full
+all: test_cluster_heap_scan_full
+
+test_cluster_heap_epq_wait: test_cluster_heap_scan_r4.inc test_cluster_heap_maintenance_policy.inc \
+        $(top_srcdir)/src/backend/access/heap/heapam_r4_private.h cluster_snapshot_test_stubs.h
+
+test_cluster_heap_scan_r4.inc: $(top_srcdir)/src/backend/access/heap/heapam.c Makefile
+	awk 'BEGIN { print "static bool heap_hot_r4_scratch_page_valid(Page page);" } \
+	     /^(cluster_heap_scan_fetch_full|cluster_heap_scan_r4_visible|heap_hot_r4_scratch_page_valid|heap_hot_r4_search_scratch_page)\(/ { print "static bool"; emit=1; found++ } \
+	     /^cluster_heap_scan_select_full\(/ { print "static void"; emit=1; found++ } \
+	     /^heap_endscan\(/ { print "void"; emit=1; found++ } \
+	     /^(heap_hot_r4_unknown|heap_hot_r4_snapshot_too_old)\(/ { print "static pg_attribute_noreturn() void"; emit=1; found++ } \
+	     /^(static pg_attribute_noreturn\(\) void )?heap_hot_r4_scan_unknown\(/ { if ($$0 ~ /^heap_/) print "static pg_attribute_noreturn() void"; emit=1; found++ } \
+	     /^cluster_heap_scan_bitmap_full\(/ { print "bool"; emit=1; found++ } \
+	     emit { print } /^}/ { emit=0 } END { if (found != 10) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
+test_cluster_heap_scan_full: test_cluster_heap_scan_full.c test_cluster_scratch_self.c \
+        test_cluster_r4_scratch_resolver.c test_cluster_heap_scan_r4.inc \
+        test_cluster_heap_scan_lifetime.inc test_cluster_heap_maintenance_policy.inc test_cluster_scratch_self \
+        $(top_srcdir)/src/backend/access/heap/heapam_r4_private.h \
+        $(top_srcdir)/src/include/access/heapam.h
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
+        $(CLUSTER_R4_SCRATCH_RESOLVER_TEST_O) $(CLUSTER_VIS_VERDICT_O) $(CLUSTER_R4_HOT_VIS_TEST_O) \
+        $(CLUSTER_SAVEPOINT_READER_O) \
+        $(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(top_builddir)/src/common/libpgcommon_srv.a \
+        $(CLUSTER_UNIT_PORT_LIBS) -o $@
+
+TESTS += test_cluster_heap_bitmap_full
+all: test_cluster_heap_bitmap_full
+
+test_cluster_heap_bitmap_callbacks.inc: $(top_srcdir)/src/backend/access/heap/heapam_handler.c Makefile
+	awk '/^heapam_scan_bitmap_next_(block|tuple)\(/ { print "static bool"; emit=1; found++ } \
+	     emit { print } /^}/ { emit=0 } END { if (found != 2) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
+test_cluster_heap_bitmap_full: test_cluster_heap_bitmap_full.c test_cluster_heap_scan_full.c \
+        test_cluster_scratch_self.c test_cluster_r4_scratch_resolver.c \
+        test_cluster_heap_bitmap_callbacks.inc test_cluster_heap_scan_r4.inc \
+        test_cluster_heap_scan_lifetime.inc test_cluster_heap_maintenance_policy.inc \
+        test_cluster_scratch_self $(top_srcdir)/src/backend/access/heap/heapam_r4_private.h \
+        $(top_srcdir)/src/include/access/heapam.h
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
+        $(CLUSTER_R4_SCRATCH_RESOLVER_TEST_O) $(CLUSTER_VIS_VERDICT_O) $(CLUSTER_R4_HOT_VIS_TEST_O) \
+        $(CLUSTER_SAVEPOINT_READER_O) \
+        $(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(top_builddir)/src/common/libpgcommon_srv.a \
+        $(CLUSTER_UNIT_PORT_LIBS) -o $@
+
+TESTS += test_cluster_heap_point_full
+all: test_cluster_heap_point_full
+
+test_cluster_heap_point_callback.inc: $(top_srcdir)/src/backend/access/heap/heapam_handler.c Makefile
+	awk '/^heapam_fetch_row_version\(/ { print "static bool"; emit=1; found++ } \
+	     emit { print } /^}/ { emit=0 } END { if (found != 1) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
+test_cluster_heap_point_full: test_cluster_heap_point_full.c test_cluster_heap_scan_full.c \
+        test_cluster_scratch_self.c test_cluster_r4_scratch_resolver.c \
+        test_cluster_heap_point_callback.inc test_cluster_heap_fetch_consumer.inc \
+        test_cluster_heap_scan_r4.inc test_cluster_heap_scan_lifetime.inc \
+        test_cluster_heap_maintenance_policy.inc test_cluster_scratch_self \
+        $(top_srcdir)/src/backend/access/heap/heapam_r4_private.h \
+        $(top_srcdir)/src/include/access/heapam.h
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
+        $(CLUSTER_R4_SCRATCH_RESOLVER_TEST_O) $(CLUSTER_VIS_VERDICT_O) $(CLUSTER_R4_HOT_VIS_TEST_O) \
+        $(CLUSTER_SAVEPOINT_READER_O) \
+        $(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(top_builddir)/src/common/libpgcommon_srv.a \
+        $(CLUSTER_UNIT_PORT_LIBS) -o $@
+
+TESTS += test_cluster_heap_sample_full
+all: test_cluster_heap_sample_full
+
+test_cluster_heap_sample_callbacks.inc: $(top_srcdir)/src/backend/access/heap/heapam_handler.c Makefile
+	awk '/^(heapam_scan_sample_next_block|heapam_scan_sample_next_tuple|SampleHeapTupleVisible)\(/ { print "static bool"; emit=1; found++ } \
+	     /^cluster_heap_scan_sample_next_tuple_full\(/ { print "static bool"; emit=1; extra++ } \
+	     emit { print } /^}/ { emit=0 } END { if (found != 3 || extra != 1 || emit) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
+test_cluster_heap_sample_full: test_cluster_heap_sample_full.c test_cluster_heap_scan_full.c \
+        test_cluster_scratch_self.c test_cluster_r4_scratch_resolver.c \
+        test_cluster_heap_sample_callbacks.inc test_cluster_heap_scan_r4.inc \
+        test_cluster_heap_scan_lifetime.inc test_cluster_heap_maintenance_policy.inc \
+        test_cluster_scratch_self $(top_srcdir)/src/backend/access/heap/heapam_r4_private.h \
+        $(top_srcdir)/src/include/access/heapam.h
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
+        $(CLUSTER_R4_SCRATCH_RESOLVER_TEST_O) $(CLUSTER_VIS_VERDICT_O) $(CLUSTER_R4_HOT_VIS_TEST_O) \
+        $(CLUSTER_SAVEPOINT_READER_O) \
+        $(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(top_builddir)/src/common/libpgcommon_srv.a \
+        $(CLUSTER_UNIT_PORT_LIBS) -o $@
+
+TESTS += test_cluster_mx_operation_core test_cluster_mx_operation_origin
+all: test_cluster_mx_operation_core test_cluster_mx_operation_origin
+
+$(CLUSTER_SAVEPOINT_READER_O): $(top_srcdir)/src/include/cluster/cluster_savepoint_reader.h \
+        $(top_srcdir)/src/include/cluster/cluster_mx_history_record.h \
+        $(top_srcdir)/src/include/cluster/cluster_mx_history_wire.h \
+        $(top_srcdir)/src/include/cluster/cluster_undo_record_api.h
+$(CLUSTER_MULTIXACT_CURRENT_O): $(top_srcdir)/src/include/cluster/cluster_multixact_current.h \
+        $(top_srcdir)/src/include/cluster/cluster_savepoint_reader.h
+$(CLUSTER_MULTIXACT_CURRENT_WIRE_O): $(top_srcdir)/src/include/cluster/cluster_multixact_current.h
+
+test_cluster_mx_operation_core: test_cluster_mx_operation_core.c test_cluster_savepoint_reader.c \
+        unit_test.h $(top_srcdir)/src/include/cluster/cluster_savepoint_reader.h \
+        $(top_srcdir)/src/include/cluster/cluster_multixact_current.h \
+        $(CLUSTER_CR_APPLY_O) $(CLUSTER_R4_CONTINUATION_PAGE_O) \
+        $(CLUSTER_R4_SLOT_RESERVATION_UBA_O) $(CLUSTER_SAVEPOINT_READER_O) \
+        $(CLUSTER_MULTIXACT_CURRENT_O)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
+        $(CLUSTER_CR_APPLY_O) $(CLUSTER_R4_CONTINUATION_PAGE_O) \
+        $(CLUSTER_R4_SLOT_RESERVATION_UBA_O) $(CLUSTER_SAVEPOINT_READER_O) \
+        $(CLUSTER_MULTIXACT_CURRENT_O) $(R4_RUNTIME_VIS_TEST_DEAD_STRIP) \
+        $(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PORT_LIBS) -o $@
+
+# Dormant operation wire codecs; transport activation is a separate whole-family change.
+TESTS += test_cluster_mx_operation_wire
+all: test_cluster_mx_operation_wire
+
+test_cluster_mx_operation_wire: test_cluster_mx_operation_wire.c \
+        test_cluster_multixact_current.c test_cluster_multixact_current \
+        $(top_srcdir)/src/include/cluster/cluster_multixact_operation_wire.h
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< \
+		-DHEAPAM_CURRENT_MX_SOURCE_PATH='"$(top_srcdir)/src/backend/access/heap/heapam.c"' \
+		-DMULTIXACT_SOURCE_PATH='"$(top_srcdir)/src/backend/access/transam/multixact.c"' \
+		$(CLUSTER_MULTIXACT_CURRENT_O) $(CLUSTER_MULTIXACT_CURRENT_WIRE_O) \
+		$(CLUSTER_CR_SERVER_C0_TEST_O) $(CLUSTER_MULTIXACT_MATERIALIZER_TEST_O) \
+		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) \
+		$(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PGPORT) -o $@
+
+$(CLUSTER_MULTIXACT_CURRENT_WIRE_O): \
+        $(top_srcdir)/src/include/cluster/cluster_multixact_operation_wire.h \
+        $(top_srcdir)/src/include/cluster/cluster_savepoint_reader.h
+
+TESTS += test_cluster_mx_history_wire
+all: test_cluster_mx_history_wire
+TESTS += test_cluster_mx_history_envelope
+all: test_cluster_mx_history_envelope
+test_cluster_mx_history_envelope: test_cluster_mx_history_wire.c
+
+$(CLUSTER_MX_HISTORY_WIRE_O): $(top_srcdir)/src/backend/cluster/cluster_mx_history_wire.c \
+        $(top_srcdir)/src/include/cluster/cluster_mx_history_wire.h
+	$(MAKE) -C $(top_builddir)/src/backend/cluster cluster_mx_history_wire.o
+
+test_cluster_mx_history_wire test_cluster_mx_history_envelope: %: %.c unit_test.h \
+        $(CLUSTER_MX_HISTORY_WIRE_O) $(CLUSTER_R4_SLOT_RESERVATION_UBA_O) \
+        $(CLUSTER_UNIT_PORT_LIBS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(CLUSTER_MX_HISTORY_WIRE_O) \
+        $(CLUSTER_R4_SLOT_RESERVATION_UBA_O) \
+        $(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PORT_LIBS) -o $@
+
+# The history landing exercises the registered production handler and original
+# requester table. Only transport, scheduling and admission are fixture seams.
+TESTS += test_cluster_mx_history_backend
+all: test_cluster_mx_history_backend
+TESTS += test_cluster_mx_history_gcs
+all: test_cluster_mx_history_gcs
+TESTS += test_cluster_mx_origin_envelope
+all: test_cluster_mx_origin_envelope
+test_cluster_mx_origin_codec.inc: $(top_srcdir)/src/backend/cluster/cluster_terminal_ref_census.c Makefile
+	@awk 'BEGIN {print "#ifndef TEST_CLUSTER_MX_ORIGIN_CODEC_INC\n#define TEST_CLUSTER_MX_ORIGIN_CODEC_INC"} \
+	     /^(ctrc_bytes_zero|ctrc_txn_key_(valid|encode|decode)|ctrc_(put|get)_u(16|32|64)_le|cluster_ctrc_origin_fullxid_match_v2)\(/ { print previous; emit=1; found++ } \
+	     emit { print } emit && /^}$$/ { emit=0 } { previous=$$0 } \
+	     END { if (found != 11 || emit) exit 1; print "#endif" }' $< > $@.tmp
+	mv $@.tmp $@
+
+test_cluster_mx_history_retained.inc: $(top_srcdir)/src/backend/cluster/cluster_terminal_ref_census.c Makefile
+	@awk '/^(cluster_ctrc_origin_has_exact_touch|cluster_ctrc_origin_grant_publishable_entry|ctrc_origin_protects_local_receipt_locked|cluster_ctrc_origin_fullxid_capture_v2)\(/ { print previous; emit=1; found++ } \
+	     emit { print } emit && /^}$$/ { emit=0 } { previous=$$0 } \
+	     END { if (found != 4 || emit) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
+test_cluster_mx_origin_binding.inc: $(top_srcdir)/src/backend/cluster/cluster_multixact_current.c \
+        $(top_srcdir)/src/backend/cluster/cluster_terminal_ref_census.c Makefile
+	@awk '/^(tt_key_valid|cluster_multixact_current_member_proof_bind_(ctrc|origin_v2)|cluster_multixact_current_operation_member_proof_bind_ctrc)\(/ { print previous; emit=1; found++ } \
+	     emit { print } emit && /^}$$/ { emit=0 } { previous=$$0 } \
+	     END { if (found != 4 || emit) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
+test_cluster_mx_origin_envelope: test_cluster_mx_origin_binding.inc \
+        $(top_srcdir)/src/include/cluster/cluster_tt_slot.h \
+        $(top_srcdir)/src/include/cluster/cluster_terminal_ref_census.h \
+        $(top_srcdir)/src/include/cluster/cluster_multixact_current.h \
+        $(CLUSTER_UNIT_PORT_LIBS)
+test_cluster_r4_route_policy: $(CLUSTER_MX_HISTORY_WIRE_O)
+test_cluster_gcs_block_shard: $(CLUSTER_MX_HISTORY_WIRE_O)
+
+test_cluster_mx_history_backend test_cluster_mx_history_gcs test_cluster_mx_origin_envelope: %: %.c \
+        test_cluster_mx_history_backend.c test_cluster_mx_history_wait_backend.inc \
+        test_cluster_r4_route_policy.c test_cluster_mx_exact_cold_route.inc unit_test.h \
+        $(top_srcdir)/src/include/cluster/cluster_mx_history_wire.h \
+        test_cluster_r4_forward_ingress_boundaries.inc \
+        test_cluster_current_mx_reply_builder.inc test_cluster_pcm_snapshot_owner.inc \
+        test_cluster_gcs_read_rearm_owner.inc $(CLUSTER_VERSION_O) \
+        $(CLUSTER_R4_GCS_BLOCK_TEST_O) $(CLUSTER_PCM_OWN_O) \
+        $(CLUSTER_RUNTIME_VIS_POLICY_O) $(CLUSTER_MX_HISTORY_WIRE_O)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< \
+        $(CLUSTER_VERSION_O) $(CLUSTER_R4_GCS_BLOCK_TEST_O) $(CLUSTER_PCM_OWN_O) \
+        $(CLUSTER_RUNTIME_VIS_POLICY_O) $(CLUSTER_MX_HISTORY_WIRE_O) \
+        $(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(top_builddir)/src/common/libpgcommon_srv.a \
+        $(CLUSTER_UNIT_PORT_LIBS) -o $@
+
+# Collector qualification includes the dormant original B carrier and graph assembler.
+$(top_builddir)/src/backend/cluster/cluster_mx_history.o: \
+        $(top_srcdir)/src/include/cluster/cluster_mx_history.h \
+        $(top_srcdir)/src/include/cluster/cluster_mx_history_member.h \
+        $(top_srcdir)/src/include/cluster/cluster_multixact_operation_wire.h \
+        $(top_srcdir)/src/include/cluster/cluster_cr_server.h
+$(top_builddir)/src/backend/cluster/cluster_mx_history_member.o: \
+        $(top_srcdir)/src/include/cluster/cluster_mx_history.h \
+        $(top_srcdir)/src/include/cluster/cluster_mx_history_member.h
+
+# Actual snapshot retention and exact capture lifecycle.
+TESTS += test_cluster_mx_history_capture
+all: test_cluster_mx_history_capture
+TESTS += test_cluster_mx_history_successor_sources
+all: test_cluster_mx_history_successor_sources
+
+test_cluster_mx_history_successor_sources: $(top_srcdir)/src/backend/storage/page/itemptr.c
+
+test_cluster_mx_history_admission.inc: $(top_srcdir)/src/backend/cluster/cluster_semantic_activation.c Makefile
+	@awk '/^semantic_activation_snapshot\(/ { print "static bool"; emit=1; count++ } \
+	     emit { print } /^}$$/ { emit=0 } \
+	     END { if (count != 1 || emit) exit 1 }' $< > $@
+
+test_cluster_mx_history_capture test_cluster_mx_history_successor_sources: %: %.c test_cluster_mx_history_capture.c test_cluster_snapshot_admission.c unit_test.h \
+		test_cluster_mx_history_finish.inc test_cluster_mx_history_local_updater.inc test_cluster_mx_history_wait_capture.inc test_cluster_mx_history_successor.inc $(top_srcdir)/src/include/cluster/cluster_mx_history_member.h \
+		test_cluster_active_sample_types.inc test_cluster_heap_freeze_admission_current.inc \
+		test_cluster_mx_history_admission.inc $(CLUSTER_MULTIXACT_CURRENT_O) $(CLUSTER_MULTIXACT_CURRENT_WIRE_O) \
+		$(top_srcdir)/src/include/cluster/cluster_mx_history.h \
+		$(top_builddir)/src/backend/cluster/cluster_mx_history.o \
+		$(top_builddir)/src/backend/cluster/cluster_mx_history_graph.o \
+		$(top_builddir)/src/backend/cluster/cluster_mx_history_member.o \
+		$(CLUSTER_CR_APPLY_O) $(CLUSTER_SAVEPOINT_READER_O) $(CLUSTER_R4_SLOT_RESERVATION_UBA_O) \
+		$(CLUSTER_RUNTIME_VIS_POLICY_O) $(CLUSTER_MX_HISTORY_WIRE_O) \
+		test_cluster_snapshot_import_xmin.inc test_cluster_snapshot_import_compare.inc \
+		$(srcdir)/test_cluster_snapshot_import_fixture.inc \
+		$(srcdir)/test_cluster_snapshot_export_fixture.inc \
+		test_cluster_pgproc_active_types.inc test_cluster_retention_sample.inc \
+		$(top_srcdir)/src/include/cluster/cluster_undo_retention.h $(CLUSTER_UNDO_RETENTION_O) \
+		$(srcdir)/test_cluster_snapshot_vacuum_fixture.inc test_cluster_snapshot_admission_vacuum.inc \
+		test_cluster_snapshot_admission_horizon.inc test_cluster_snapshot_admission_refresh.inc \
+		$(top_srcdir)/src/include/cluster/cluster_xid_stripe.h \
+		$(top_srcdir)/src/include/cluster/cluster_xid_stripe_boot.h $(CLUSTER_XID_STRIPE_O) \
+		$(top_srcdir)/src/backend/utils/time/snapmgr.c $(top_srcdir)/src/include/utils/snapmgr.h \
+		$(top_builddir)/src/backend/lib/pairingheap.o \
+		$(top_builddir)/src/backend/nodes/list.o $(top_builddir)/src/common/stringinfo_srv.o \
+		$(top_builddir)/src/common/psprintf_srv.o
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
+		$(top_builddir)/src/backend/lib/pairingheap.o $(CLUSTER_XID_STRIPE_O) $(CLUSTER_UNDO_RETENTION_O) \
+		$(top_builddir)/src/backend/nodes/list.o $(top_builddir)/src/common/stringinfo_srv.o \
+		$(top_builddir)/src/common/psprintf_srv.o \
+		$(CLUSTER_MULTIXACT_CURRENT_O) $(CLUSTER_MULTIXACT_CURRENT_WIRE_O) $(top_builddir)/src/backend/cluster/cluster_mx_history.o \
+		$(top_builddir)/src/backend/cluster/cluster_mx_history_graph.o \
+		$(top_builddir)/src/backend/cluster/cluster_mx_history_member.o \
+		$(CLUSTER_CR_APPLY_O) $(CLUSTER_SAVEPOINT_READER_O) $(CLUSTER_R4_SLOT_RESERVATION_UBA_O) \
+		$(CLUSTER_RUNTIME_VIS_POLICY_O) $(CLUSTER_MX_HISTORY_WIRE_O) \
+		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(CLUSTER_UNIT_PORT_LIBS) -o $@
+
+# Real requester/landing plus exact undo decoders drive the graph.
+TESTS += test_cluster_mx_history_graph
+all: test_cluster_mx_history_graph
+
+test_cluster_mx_history_graph: test_cluster_mx_history_graph.c \
+		test_cluster_mx_history_backend.c test_cluster_mx_history_wait_backend.inc test_cluster_r4_route_policy.c test_cluster_mx_exact_cold_route.inc unit_test.h \
+		test_cluster_r4_forward_ingress_boundaries.inc test_cluster_current_mx_reply_builder.inc \
+		test_cluster_pcm_snapshot_owner.inc test_cluster_gcs_read_rearm_owner.inc \
+		$(top_srcdir)/src/include/cluster/cluster_mx_history_graph.h \
+		$(top_builddir)/src/backend/cluster/cluster_mx_history_graph.o \
+		$(CLUSTER_MULTIXACT_CURRENT_O) $(CLUSTER_CR_APPLY_O) $(CLUSTER_SAVEPOINT_READER_O) \
+		$(CLUSTER_VERSION_O) $(CLUSTER_R4_GCS_BLOCK_TEST_O) $(CLUSTER_PCM_OWN_O) \
+		$(CLUSTER_R4_CONTINUATION_PAGE_O) $(CLUSTER_R4_SLOT_RESERVATION_UBA_O) \
+		$(CLUSTER_RUNTIME_VIS_POLICY_O) $(CLUSTER_MX_HISTORY_WIRE_O)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -DUSE_CLUSTER_UNIT $< \
+		$(top_builddir)/src/backend/cluster/cluster_mx_history_graph.o \
+		$(CLUSTER_MULTIXACT_CURRENT_O) $(CLUSTER_CR_APPLY_O) $(CLUSTER_SAVEPOINT_READER_O) \
+		$(CLUSTER_VERSION_O) $(CLUSTER_R4_GCS_BLOCK_TEST_O) $(CLUSTER_PCM_OWN_O) \
+		$(CLUSTER_R4_CONTINUATION_PAGE_O) $(CLUSTER_R4_SLOT_RESERVATION_UBA_O) \
+		$(CLUSTER_RUNTIME_VIS_POLICY_O) $(CLUSTER_MX_HISTORY_WIRE_O) \
+		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(top_builddir)/src/common/libpgcommon_srv.a \
+		$(CLUSTER_UNIT_PORT_LIBS) -o $@
+
+TESTS += test_cluster_mx_history_members
+all: test_cluster_mx_history_members
+
+test_cluster_mx_history_members: test_cluster_mx_history_members.c test_cluster_mx_history_graph.c \
+		test_cluster_mx_history_backend.c test_cluster_mx_history_wait_backend.inc test_cluster_r4_route_policy.c test_cluster_mx_exact_cold_route.inc unit_test.h \
+		test_cluster_r4_forward_ingress_boundaries.inc test_cluster_current_mx_reply_builder.inc \
+		test_cluster_pcm_snapshot_owner.inc test_cluster_gcs_read_rearm_owner.inc \
+		$(top_srcdir)/src/include/cluster/cluster_mx_history_graph.h \
+		$(top_srcdir)/src/include/cluster/cluster_mx_history_member.h \
+		$(top_builddir)/src/backend/cluster/cluster_mx_history_member.o \
+		$(top_builddir)/src/backend/cluster/cluster_mx_history_graph.o \
+		$(CLUSTER_MULTIXACT_CURRENT_O) $(CLUSTER_CR_APPLY_O) $(CLUSTER_SAVEPOINT_READER_O) \
+		$(CLUSTER_VERSION_O) $(CLUSTER_R4_GCS_BLOCK_TEST_O) $(CLUSTER_PCM_OWN_O) \
+		$(CLUSTER_R4_CONTINUATION_PAGE_O) $(CLUSTER_R4_SLOT_RESERVATION_UBA_O) \
+		$(CLUSTER_RUNTIME_VIS_POLICY_O) $(CLUSTER_MX_HISTORY_WIRE_O)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -DUSE_CLUSTER_UNIT $< \
+		$(top_builddir)/src/backend/cluster/cluster_mx_history_member.o \
+		$(top_builddir)/src/backend/cluster/cluster_mx_history_graph.o \
+		$(CLUSTER_MULTIXACT_CURRENT_O) $(CLUSTER_CR_APPLY_O) $(CLUSTER_SAVEPOINT_READER_O) \
+		$(CLUSTER_VERSION_O) $(CLUSTER_R4_GCS_BLOCK_TEST_O) $(CLUSTER_PCM_OWN_O) \
+		$(CLUSTER_R4_CONTINUATION_PAGE_O) $(CLUSTER_R4_SLOT_RESERVATION_UBA_O) \
+		$(CLUSTER_RUNTIME_VIS_POLICY_O) $(CLUSTER_MX_HISTORY_WIRE_O) \
+		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(top_builddir)/src/common/libpgcommon_srv.a \
+		$(CLUSTER_UNIT_PORT_LIBS) -o $@
+
+# Dormant complete-set operation consumers; production family remains gated.
+TESTS += test_cluster_mx_operation_consumer
+all: test_cluster_mx_operation_consumer
+
+test_cluster_mx_operation_consumer: test_cluster_mx_operation_consumer.c \
+        test_cluster_multixact_current.c test_cluster_multixact_current \
+        $(top_srcdir)/src/include/cluster/cluster_savepoint_reader.h
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< \
+		-DHEAPAM_CURRENT_MX_SOURCE_PATH='"$(top_srcdir)/src/backend/access/heap/heapam.c"' \
+		-DMULTIXACT_SOURCE_PATH='"$(top_srcdir)/src/backend/access/transam/multixact.c"' \
+		$(CLUSTER_MULTIXACT_CURRENT_O) $(CLUSTER_MULTIXACT_CURRENT_WIRE_O) \
+		$(CLUSTER_CR_SERVER_C0_TEST_O) $(CLUSTER_MULTIXACT_MATERIALIZER_TEST_O) \
+		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) \
+		$(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PGPORT) -o $@
+
+TESTS += test_cluster_mx_history_writer_decision
+all: test_cluster_mx_history_writer_decision
+TESTS += test_cluster_mx_history_writer_bridge
+all: test_cluster_mx_history_writer_bridge
+TESTS += test_cluster_mx_history_native_apply
+all: test_cluster_mx_history_native_apply
+TESTS += test_cluster_mx_history_writer_publication test_cluster_mx_history_two_hop test_cluster_mx_history_boundary_transition test_cluster_mx_history_native_recursive
+all: test_cluster_mx_history_writer_publication test_cluster_mx_history_two_hop test_cluster_mx_history_boundary_transition test_cluster_mx_history_native_recursive
+
+# Collector results consumed through the actual dormant codecs and operation core.
+TESTS += test_cluster_mx_history_roundtrip test_cluster_mx_history_authorize test_cluster_mx_history_hot test_cluster_mx_history_caller test_cluster_mx_history_hot_caller
+all: test_cluster_mx_history_roundtrip test_cluster_mx_history_authorize test_cluster_mx_history_hot test_cluster_mx_history_caller test_cluster_mx_history_hot_caller
+
+TESTS += test_cluster_mx_history_native_walk test_cluster_mx_history_full_companion test_cluster_mx_history_lock_handoff test_cluster_mx_history_lock_scope test_cluster_mx_history_recursive_lock
+all: test_cluster_mx_history_native_walk test_cluster_mx_history_full_companion test_cluster_mx_history_lock_handoff test_cluster_mx_history_lock_scope test_cluster_mx_history_recursive_lock
+
+test_cluster_mx_history_roundtrip test_cluster_mx_history_authorize test_cluster_mx_history_hot test_cluster_mx_history_caller test_cluster_mx_history_hot_caller test_cluster_mx_history_native_walk test_cluster_mx_history_full_companion test_cluster_mx_history_lock_handoff test_cluster_mx_history_lock_scope test_cluster_mx_history_recursive_lock test_cluster_mx_history_writer_decision test_cluster_mx_history_writer_bridge test_cluster_mx_history_writer_publication test_cluster_mx_history_two_hop test_cluster_mx_history_boundary_transition test_cluster_mx_history_native_recursive test_cluster_mx_history_native_apply: %: %.c \
+		test_cluster_mx_history_writer_bridge.c test_cluster_mx_history_writer_publication.c \
+		test_cluster_mx_receipt_origin_fixture.h test_cluster_mx_history_prepare_origin.inc test_cluster_mx_origin_codec.inc \
+		test_cluster_mx_history_typed_hot.inc test_cluster_mx_history_native_walk.c test_cluster_mx_history_hot_caller.c test_cluster_mx_history_hot.c test_cluster_mx_history_authorize.c test_cluster_mx_history_roundtrip.c test_cluster_mx_history_heap_bridge.inc \
+		$(top_srcdir)/src/backend/cluster/cluster_visibility_verdict.c \
+		$(top_srcdir)/src/backend/utils/time/combocid.c $(top_srcdir)/src/include/utils/combocid.h \
+		$(top_srcdir)/src/backend/storage/page/itemptr.c \
+		$(CLUSTER_ITL_O) $(CLUSTER_TX_RESOLVE_O) $(CLUSTER_MXID_STRIPE_O) $(CLUSTER_MULTIXACT_CURRENT_STATS_O) \
+		test_cluster_mx_operation_receipt_product.o test_cluster_mx_operation_receipt.h \
+		test_cluster_mx_history_capture.c test_cluster_snapshot_admission.c unit_test.h \
+		test_cluster_shared_admission_observe.inc test_cluster_backend_return_gate.inc \
+		test_cluster_survivor_buffer_type.inc test_cluster_survivor_buffer_native.inc \
+		test_cluster_survivor_producer_backend.inc \
+		test_cluster_space_identity_observation_available.inc \
+		test_cluster_vm_snapshot_read.inc test_cluster_vm_native_chain.inc \
+		test_cluster_mx_history_finish.inc test_cluster_mx_history_local_updater.inc test_cluster_mx_history_wait_capture.inc test_cluster_mx_history_successor.inc $(top_srcdir)/src/include/cluster/cluster_mx_history_member.h \
+		test_cluster_active_sample_types.inc test_cluster_heap_freeze_admission_current.inc \
+		test_cluster_mx_history_admission.inc $(top_builddir)/src/backend/storage/lmgr/lock.o \
+		$(CLUSTER_MULTIXACT_CURRENT_O) $(CLUSTER_MULTIXACT_CURRENT_WIRE_O) \
+		$(top_srcdir)/src/include/cluster/cluster_mx_history.h \
+		$(top_builddir)/src/backend/cluster/cluster_mx_history.o \
+		$(top_builddir)/src/backend/cluster/cluster_mx_history_graph.o \
+		$(top_builddir)/src/backend/cluster/cluster_mx_history_member.o \
+		$(CLUSTER_CR_APPLY_O) $(CLUSTER_SAVEPOINT_READER_O) $(CLUSTER_R4_SLOT_RESERVATION_UBA_O) \
+		$(CLUSTER_RUNTIME_VIS_POLICY_O) $(CLUSTER_MX_HISTORY_WIRE_O) \
+		test_cluster_snapshot_import_xmin.inc test_cluster_snapshot_import_compare.inc \
+		$(srcdir)/test_cluster_snapshot_import_fixture.inc \
+		$(srcdir)/test_cluster_snapshot_export_fixture.inc \
+		test_cluster_pgproc_active_types.inc test_cluster_retention_sample.inc \
+		$(top_srcdir)/src/include/cluster/cluster_undo_retention.h $(CLUSTER_UNDO_RETENTION_O) \
+		$(srcdir)/test_cluster_snapshot_vacuum_fixture.inc test_cluster_snapshot_admission_vacuum.inc \
+		test_cluster_snapshot_admission_horizon.inc test_cluster_snapshot_admission_refresh.inc \
+		$(top_srcdir)/src/include/cluster/cluster_xid_stripe.h \
+		$(top_srcdir)/src/include/cluster/cluster_xid_stripe_boot.h $(CLUSTER_XID_STRIPE_O) \
+		$(top_srcdir)/src/backend/utils/time/snapmgr.c $(top_srcdir)/src/include/utils/snapmgr.h \
+		$(top_builddir)/src/backend/lib/pairingheap.o \
+		$(top_builddir)/src/backend/nodes/list.o $(top_builddir)/src/common/stringinfo_srv.o \
+		$(top_builddir)/src/common/psprintf_srv.o
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< test_cluster_mx_operation_receipt_product.o \
+		$(CLUSTER_MXID_STRIPE_O) $(CLUSTER_MULTIXACT_CURRENT_STATS_O) \
+		$(top_builddir)/src/backend/lib/pairingheap.o $(CLUSTER_XID_STRIPE_O) $(CLUSTER_UNDO_RETENTION_O) \
+		$(top_builddir)/src/backend/nodes/list.o $(top_builddir)/src/common/stringinfo_srv.o \
+		$(top_builddir)/src/common/psprintf_srv.o \
+		$(top_builddir)/src/backend/storage/lmgr/lock.o $(CLUSTER_ITL_O) $(CLUSTER_TX_RESOLVE_O) \
+		$(CLUSTER_MULTIXACT_CURRENT_O) $(CLUSTER_MULTIXACT_CURRENT_WIRE_O) $(top_builddir)/src/backend/cluster/cluster_mx_history.o \
+		$(top_builddir)/src/backend/cluster/cluster_mx_history_graph.o \
+		$(top_builddir)/src/backend/cluster/cluster_mx_history_member.o \
+		$(CLUSTER_CR_APPLY_O) $(CLUSTER_SAVEPOINT_READER_O) $(CLUSTER_R4_SLOT_RESERVATION_UBA_O) \
+		$(CLUSTER_RUNTIME_VIS_POLICY_O) $(CLUSTER_MX_HISTORY_WIRE_O) \
+		$(HISTORY_BOUNDARY_EXTRA_LIBS) $(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(CLUSTER_UNIT_PORT_LIBS) -o $@
+
+test_cluster_mx_history_boundary_transition: HISTORY_BOUNDARY_EXTRA_LIBS = $(top_builddir)/src/common/sha2_srv.o
+test_cluster_mx_history_boundary_transition: $(top_builddir)/src/common/sha2_srv.o
+
+test_cluster_mx_history_native_apply: HISTORY_BOUNDARY_EXTRA_LIBS = $(top_builddir)/src/common/sha2_srv.o
+test_cluster_mx_history_native_apply: $(top_builddir)/src/common/sha2_srv.o \
+		test_cluster_mx_history_native_recursive.c test_cluster_mx_history_two_hop.c \
+		test_cluster_mx_history_native_recursive_leaves.inc
+
+test_cluster_mx_history_native_recursive: test_cluster_mx_history_two_hop.c \
+		test_cluster_mx_history_native_recursive_leaves.inc
+
+$(top_builddir)/src/backend/storage/lmgr/lock.o:
+	$(MAKE) -C $(top_builddir)/src/backend/storage/lmgr lock.o
+
+# V6 tests execute the real codecs alongside the legacy controlled validators.
+test_cluster_r4_route_policy test_cluster_mx_history_backend \
+        test_cluster_mx_history_gcs test_cluster_mx_origin_envelope \
+        test_cluster_mx_history_graph test_cluster_mx_history_members: \
+        $(top_srcdir)/src/backend/cluster/cluster_multixact_current_wire.c \
+        $(top_srcdir)/src/include/cluster/cluster_multixact_operation_wire.h
+
+# Dormant typed survivor identities through the original heap receipt consumer.
+TESTS += test_cluster_mx_operation_receipt test_cluster_mx_receipt_publication
+all: test_cluster_mx_operation_receipt test_cluster_mx_receipt_publication
+
+test_cluster_mx_operation_receipt_product.o: test_cluster_mx_operation_receipt_product.c \
+		test_cluster_mx_operation_receipt.h $(top_srcdir)/src/backend/access/heap/heapam.c \
+		$(top_srcdir)/src/include/access/heapam.h
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
+
+test_cluster_mx_operation_receipt test_cluster_mx_receipt_publication: %: %.c \
+		test_cluster_mx_receipt_origin_fixture.h test_cluster_mx_history_prepare_origin.inc test_cluster_mx_origin_codec.inc \
+		test_cluster_mx_operation_receipt.c \
+		test_cluster_mx_operation_receipt.h test_cluster_mx_operation_heap.inc test_cluster_r4_tx_outcome \
+		test_cluster_mx_operation_receipt_product.o $(CLUSTER_MXID_STRIPE_O) $(top_builddir)/src/backend/storage/lmgr/lock.o
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< test_cluster_mx_operation_receipt_product.o \
+		$(CLUSTER_OPERATION_WORKER_TEST_O) $(CLUSTER_SAVEPOINT_READER_O) \
+		test_cluster_hot_bufpage_product.o $(top_builddir)/src/backend/cluster/cluster_cr_apply.o \
+		test_cluster_undo_pending_product.o $(CLUSTER_R4_RUNTIME_VIS_TEST_O) \
+		$(CLUSTER_MX_HISTORY_WIRE_O) $(CLUSTER_R4_RUNTIME_VIS_UBA_O) \
+		$(CLUSTER_MULTIXACT_CURRENT_O) $(CLUSTER_MULTIXACT_CURRENT_WIRE_O) \
+		$(CLUSTER_MXID_STRIPE_O) \
+		$(top_builddir)/src/backend/storage/lmgr/lock.o \
+		$(CLUSTER_CR_SERVER_POLICY_O) $(CLUSTER_RUNTIME_VIS_POLICY_O) \
+		test_cluster_r4_multi_resolve_product.o $(R4_RUNTIME_VIS_TEST_DEAD_STRIP) \
+		$(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PORT_LIBS) -o $@
+
+# Original subtransaction entry, with backend context supplied by the fixture.
+all: test_cluster_relmap_subtransaction
+test_cluster_relmap_subtransaction: test_cluster_relmap_subtransaction.c unit_test.h \
+		$(top_srcdir)/src/backend/utils/cache/relmapper.c $(top_builddir)/src/port/libpgport_srv.a
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
+		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(LDFLAGS) $(top_builddir)/src/port/libpgport_srv.a -o $@
+
+# History fixtures include the actual snapshot fixture and its generated inputs.
+test_cluster_mx_history_capture test_cluster_mx_history_roundtrip \
+ test_cluster_mx_history_authorize test_cluster_mx_history_caller \
+ test_cluster_mx_history_lock_scope: test_cluster_snapshot_admission
+
+# TT40 targets composed with the recipient layout and existing providers.
+UNDO_HEADER_INIT_DEPS = $(top_srcdir)/src/common/cluster_undo_segment_init.c \
+	$(top_srcdir)/src/include/cluster/cluster_undo_segment_init.h \
+	$(top_srcdir)/src/include/cluster/cluster_undo_segment.h \
+	$(top_srcdir)/src/include/cluster/cluster_tt_slot.h
+UNDO_OPERATION_HEADER_DEPS = $(top_srcdir)/src/include/cluster/cluster_undo_record.h \
+	$(top_srcdir)/src/include/cluster/storage/cluster_undo_xlog.h \
+	$(top_srcdir)/src/include/cluster/cluster_side_undo.h
+
+test_cluster_undo_segment_init_backend.o: $(UNDO_HEADER_INIT_DEPS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
+
+test_cluster_undo_segment_init_frontend.o: $(UNDO_HEADER_INIT_DEPS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -DFRONTEND \
+		-Dcluster_undo_segment_make_header_bytes=test_frontend_undo_header_v1 \
+		-Dcluster_undo_segment_make_header_v2_bytes=test_frontend_undo_header_v2 \
+		-c $< -o $@
+
+test_cluster_undo_segment: test_cluster_undo_segment.c unit_test.h $(UNDO_HEADER_INIT_DEPS) \
+		test_cluster_undo_segment_init_backend.o test_cluster_undo_segment_init_frontend.o
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< test_cluster_undo_segment_init_backend.o \
+		test_cluster_undo_segment_init_frontend.o -o $@
+
+test_cluster_undo_dispatch_native.inc: $(top_srcdir)/src/backend/cluster/storage/cluster_undo_xlog.c Makefile
+	awk '/^cluster_undo_redo\(/ { print "void"; emit=1; found++ } \
+	     emit { print } /^}/ { emit=0 } END { if (found != 1) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
+test_cluster_undo_head_operation_native.inc: $(top_srcdir)/src/backend/cluster/cluster_tt_durable.c Makefile
+	awk '/^tt_slot_file_offset\(/ { print "static inline uint32"; emit=1; found++ } \
+	     /^tt_head_operation_(member_payload|read_member|walk)\(/ { print "static bool"; emit=1; found++ } \
+	     /^tt_head_operation_(existing_order|target)\(/ { print "static ClusterUndoHeadOperationDecision"; emit=1; found++ } \
+	     /^cluster_tt_durable_set_head_operation(_v2)?_preflight\(/ { print "ClusterUndoHeadOperationDecision"; emit=1; found++ } \
+	     /^cluster_tt_durable_redo_set_head_operation\(/ { print "void"; emit=1; found++ } \
+	     emit { print } /^}/ { emit=0 } END { if (found != 9) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
+test_cluster_undo_tt_v2_native.inc: $(top_srcdir)/src/backend/cluster/storage/cluster_undo_xlog.c Makefile
+	awk '/^cluster_tt_durable_redo_(tt_v2|xact_commit)\(/ { print "void"; emit=1; found++ } \
+	     emit { print } /^}/ { emit=0 } END { if (found != 2) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
+test_cluster_undo_desc_product.o: $(top_srcdir)/src/backend/access/rmgrdesc/clusterundodesc.c \
+		$(top_srcdir)/src/include/cluster/storage/cluster_undo_xlog.h
+	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
+
+test_cluster_side_online_plan.o: \
+		$(top_srcdir)/src/backend/cluster/cluster_side_online_plan.c \
+		Makefile \
+		$(top_srcdir)/src/include/cluster/cluster_side_online_plan.h \
+		$(top_srcdir)/src/include/cluster/cluster_side_xact.h \
+		$(top_srcdir)/src/include/cluster/cluster_side_undo.h \
+		$(top_srcdir)/src/include/cluster/cluster_undo_segment.h \
+		$(top_srcdir)/src/include/cluster/storage/cluster_undo_xlog.h
+
+test_cluster_tt_reader_side_product.o: $(top_srcdir)/src/backend/cluster/cluster_side_undo.c \
+		$(top_srcdir)/src/include/cluster/cluster_side_undo.h \
+		$(top_srcdir)/src/include/cluster/cluster_tt_durable.h \
+		$(top_srcdir)/src/include/cluster/cluster_undo_segment.h \
+		$(top_srcdir)/src/include/cluster/storage/cluster_undo_xlog.h
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
+
+test_cluster_tt_normal_start.inc: $(top_srcdir)/src/backend/cluster/cluster_semantic_activation.c Makefile
+	awk '/^normal_start_terminal_header\(/ { print "static bool"; emit=1; found++ } \
+	     emit { print } emit && /^}/ { emit=0 } \
+	     END { if (found != 1) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
+test_cluster_tt_normal_start: test_cluster_tt_normal_start.c unit_test.h \
+		test_cluster_tt_normal_start.inc test_cluster_normal_cold_scn.inc \
+		$(top_srcdir)/src/include/cluster/cluster_undo_segment.h \
+		$(top_srcdir)/src/include/cluster/cluster_tt_slot.h \
+		$(top_srcdir)/src/include/cluster/cluster_undo_segment_init.h \
+		test_cluster_undo_segment_init_backend.o $(CLUSTER_UBA_O)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< test_cluster_undo_segment_init_backend.o $(CLUSTER_UBA_O) \
+		$(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PORT_LIBS) -o $@
+
+test_cluster_tt_startup_local_owner.inc: $(top_srcdir)/src/backend/access/transam/xlog.c Makefile
+	awk '/^\/\* STARTUP_LOCAL owner begin \*\// { emit=1; found++; next } \
+	     /^\/\* STARTUP_LOCAL owner end \*\// { emit=0; ended++; next } \
+	     emit { print } END { if (found != 1 || ended != 1) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
+test_cluster_tt_startup_local: test_cluster_tt_startup_local.c test_cluster_undo_block0.c \
+		unit_test.h test_cluster_tt_startup_local_owner.inc $(CLUSTER_TT_DURABLE_O) \
+		$(top_builddir)/src/backend/cluster/cluster_tt_recovery.o \
+		$(top_builddir)/src/backend/cluster/cluster_version.o \
+		$(top_builddir)/src/backend/cluster/storage/cluster_undo_block0.o \
+		$(top_builddir)/src/backend/cluster/storage/cluster_undo_block0_resident.o \
+		$(top_builddir)/src/backend/cluster/cluster_undo_root_descriptor.o \
+		$(top_srcdir)/src/include/cluster/cluster_tt_startup.h
+	$(CC) $(CFLAGS) $(PTHREAD_CFLAGS) $(CPPFLAGS) $< $(CLUSTER_TT_DURABLE_O) \
+		$(top_builddir)/src/backend/cluster/cluster_tt_recovery.o \
+		$(CLUSTER_VERSION_O) $(CLUSTER_UNDO_BLOCK0_O) $(CLUSTER_UNDO_BLOCK0_RESIDENT_O) \
+		$(CLUSTER_UNDO_ROOT_DESCRIPTOR_O) $(R4_RUNTIME_VIS_TEST_DEAD_STRIP) \
+		$(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PORT_LIBS) $(PTHREAD_LIBS) -o $@
+
+test_cluster_undo_publication_alloc_product.o: $(top_srcdir)/src/backend/cluster/storage/cluster_undo_alloc.c \
+		$(top_srcdir)/src/include/cluster/storage/cluster_undo_alloc.h Makefile
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections \
+		-Dcluster_undo_path_resolve=undo_publication_unused_path_resolve \
+		-c $< -o $@
+
+clean-foreign-creation-deps:
+	rm -f test_cluster_heap_ctrc_creator_dependencies.inc test_cluster_heap_ctrc_creator_dependencies.inc.tmp
+
+clean-cold-undo-scan:
+	rm -f cluster_unit_page_checksum.o
+
+test_cluster_page_dependency: test_cluster_page_dependency.c unit_test.h \
+		$(top_srcdir)/src/include/storage/bufpage.h \
+		$(CLUSTER_THREAD_RECOVERY_FABRIC_SCAN_O) $(CLUSTER_THREAD_RECOVERY_FABRIC_PLAN_O) \
+		$(CLUSTER_PAGE_ONLINE_PLAN_O) $(CLUSTER_PAGE_DETACHED_O) $(CLUSTER_RF_ROUTE_O) \
+		$(CLUSTER_BLOCK_APPLY_O) test_cluster_space_bufpage_product.o \
+		test_cluster_page_dependency_base.o xlogreader_fs.o $(XLOG_PAGE_EDGE_ENCODER_O)
+test_cluster_heap_ctrc_durable_certificate.inc: $(top_srcdir)/src/backend/cluster/cluster_terminal_ref_census.c $(top_srcdir)/src/backend/cluster/storage/cluster_undo_block0.c Makefile
+test_cluster_heap_maintenance_version: test_cluster_heap_maintenance_version.c \
+		test_cluster_heap_ctrc_creator_dependencies.inc \
+		test_cluster_heap_ctrc_registration.inc \
+		test_cluster_heap_ctrc_attachment.inc \
+		test_cluster_heap_ctrc_ready.inc \
+		test_cluster_heap_ctrc_init_state.inc test_cluster_heap_ctrc_lwlock_init.inc \
+		test_cluster_heap_ctrc_init.inc $(top_srcdir)/src/include/storage/proclist.h \
+		$(top_srcdir)/src/include/storage/proclist_types.h $(top_srcdir)/src/include/storage/lwlock.h \
+		test_cluster_heap_ctrc_types.inc test_cluster_heap_ctrc_begin.inc \
+		test_cluster_heap_ctrc_step.inc test_cluster_heap_ctrc_origin.inc \
+		test_cluster_heap_ctrc_origin_v2.inc \
+		test_cluster_heap_ctrc_publication_domain.inc \
+		test_cluster_heap_ctrc_participant.inc test_cluster_heap_ctrc_terminal.inc \
+		test_cluster_heap_itl_finish_discharge.inc \
+		test_cluster_heap_itl_publication.inc \
+		test_cluster_heap_touch_authority.inc \
+		test_cluster_heap_resident_stamp_types.inc test_cluster_heap_resident_stamp.inc \
+		test_cluster_heap_resource_owner.inc $(top_srcdir)/src/include/common/hashfn.h \
+		$(top_srcdir)/src/include/storage/lock.h \
+		test_cluster_heap_private_ref.inc $(top_srcdir)/src/include/utils/hsearch.h \
+		test_cluster_heap_primitive_pin.inc \
+		test_cluster_heap_lookup_pin.inc $(top_srcdir)/src/include/utils/memdebug.h \
+		$(top_srcdir)/src/include/utils/resowner.h \
+		$(top_srcdir)/src/include/utils/memutils.h \
+		$(top_srcdir)/src/include/utils/palloc.h \
+		$(top_srcdir)/src/include/cluster/cluster_itl_touch.h \
+		$(top_srcdir)/src/include/cluster/cluster_sf_dep.h \
+		$(top_srcdir)/src/include/access/generic_xlog.h \
+		$(top_srcdir)/src/include/cluster/cluster_itl.h \
+		test_cluster_heap_ctrc_delegation.inc test_cluster_heap_ctrc_delegation_merge.inc \
+		test_cluster_heap_ctrc_delegation_path.inc \
+		test_cluster_heap_ctrc_certificate.inc $(top_srcdir)/src/include/port/pg_crc32c.h \
+		test_cluster_heap_ctrc_g_scan_relock.inc \
+		test_cluster_heap_ctrc_ack.inc $(top_srcdir)/src/common/sha2_int.h \
+		test_cluster_heap_ctrc_origin_reply.inc \
+		test_cluster_heap_ctrc_g_required_ack_decl.inc \
+		test_cluster_heap_ctrc_g_required_ack_body.inc \
+		test_cluster_heap_ctrc_origin_reply_trace_types.inc \
+		test_cluster_heap_ctrc_durable_certificate.inc $(top_srcdir)/src/include/storage/checksum.h \
+		$(top_srcdir)/src/include/utils/memutils.h \
+		test_cluster_heap_freeze_cohort_current.inc \
+		test_cluster_heap_freeze_cohort_backend.inc \
+		test_cluster_heap_freeze_cohort_observe.inc \
+		test_cluster_heap_freeze_local_history.inc test_cluster_retention_sample.inc \
+		test_cluster_heap_freeze_retention_min.inc \
+		test_cluster_heap_freeze_mrp_source.inc \
+		test_cluster_heap_freeze_scn_total.inc \
+		$(top_srcdir)/src/include/cluster/cluster_mrp.h \
+		$(top_srcdir)/src/include/cluster/cluster_undo_retention.h \
+		test_cluster_heap_freeze_worker_current.inc \
+		test_cluster_heap_freeze_worker_getter.inc \
+		test_cluster_heap_freeze_worker_publisher.inc \
+		test_cluster_heap_freeze_worker_pass.inc \
+		test_cluster_heap_freeze_pgproc_types.inc test_cluster_heap_freeze_pgproc_sample.inc \
+		test_cluster_heap_freeze_pgproc_exit.inc \
+		test_cluster_ctrc_native_group_exit.inc \
+		test_cluster_heap_freeze_stripe_future.inc \
+		$(top_srcdir)/src/include/storage/proc.h $(top_srcdir)/src/include/access/transam.h \
+		test_cluster_heap_freeze_lease_current.inc \
+		$(top_srcdir)/src/include/cluster/cluster_xid_stripe.h \
+		test_cluster_active_sample_types.inc test_cluster_active_sample_fence.inc \
+		test_cluster_heap_freeze_admission_current.inc \
+		test_cluster_heap_freeze_admission_lifecycle.inc \
+		$(top_srcdir)/src/include/cluster/cluster_wal_thread.h \
+		test_cluster_heap_freeze_startup_types.inc test_cluster_heap_freeze_startup_source.inc \
+		$(top_srcdir)/src/include/cluster/cluster_reconfig.h \
+		$(top_srcdir)/src/include/cluster/cluster_undo_cleaner.h \
+		$(top_srcdir)/src/include/cluster/cluster_undo_horizon.h \
+		$(top_srcdir)/src/include/cluster/cluster_conf.h \
+		test_cluster_heap_freeze_policy_current.inc \
+		$(top_srcdir)/src/include/cluster/cluster_xid_stripe_boot.h \
+		test_cluster_vacuum_observed_bounds.inc test_cluster_vacuum_freeze_bound_observer.inc \
+		test_cluster_vacuum_admitted_phase.inc \
+		test_cluster_vacuum_proof_owner.inc \
+		test_cluster_vacuum_resident_recheck.inc \
+		test_cluster_vacuum_freeze_cleanout.inc test_cluster_vacuum_proof_cleanout.inc \
+		$(top_srcdir)/src/include/cluster/cluster_itl_cleanout.h \
+		test_cluster_vacuum_recent_pin.inc \
+		test_cluster_vacuum_resident_release.inc \
+		test_cluster_freeze_writer_context.inc $(CLUSTER_RESOURCE_X_IDENTITY_O) test_cluster_heap_maintenance_policy.inc unit_test.h \
+		test_cluster_heap_borrowed_pin.inc $(top_srcdir)/src/include/storage/bufmgr.h \
+		test_cluster_vacuum_freeze_locators.inc \
+		$(top_srcdir)/src/include/cluster/cluster_heap_horizon.h \
+		$(top_srcdir)/src/include/cluster/cluster_scn.h test_cluster_heap_small_scn.inc \
+		$(top_srcdir)/src/include/cluster/cluster_heap_freeze.h \
+		$(top_srcdir)/src/include/cluster/cluster_pcm_lock.h \
+		$(top_srcdir)/src/include/cluster/cluster_gcs_block.h \
+		$(top_srcdir)/src/include/cluster/cluster_pcm_own.h \
+		$(top_srcdir)/src/include/cluster/cluster_ko.h \
+		$(top_srcdir)/src/include/cluster/cluster_ic.h \
+		$(top_srcdir)/src/include/cluster/storage/cluster_smgr.h \
+		$(top_srcdir)/src/include/cluster/cluster_semantic_activation.h \
+		$(top_srcdir)/src/include/storage/buf_internals.h \
+		$(top_srcdir)/src/backend/cluster/cluster_heap_freeze.c \
+		test_cluster_heap_maintenance_identity.inc \
+		test_cluster_heap_prune_version.inc test_cluster_heap_prune_helpers.inc \
+		test_cluster_heap_freeze_body.inc test_cluster_heap_freeze_helpers.inc \
+		test_cluster_heap_freeze_apply.inc test_cluster_heap_freeze_redo.inc \
+		test_cluster_heap_freeze_xmin_apply.inc \
+		test_cluster_heap_vacuum_version.inc test_cluster_space_bufpage_product.o \
+		test_cluster_space_producer_product.o test_cluster_space_storage_product.o \
+		test_cluster_inplace_itemptr_product.o \
+		$(top_builddir)/src/backend/storage/page/checksum.o \
+		$(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PORT_LIBS)
+test_cluster_heap_insert_version: test_cluster_heap_lock_vm_needed.inc
+test_cluster_pi_writeback: test_cluster_pi_writeback_v2.inc $(CLUSTER_KO_O)
+test_cluster_pi_writeback: test_cluster_pi_writeback.c test_cluster_page_data.c \
+		$(top_srcdir)/src/backend/cluster/cluster_pi_rebuild.c \
+		$(top_srcdir)/src/include/cluster/cluster_pi_rebuild.h \
+		$(top_srcdir)/src/backend/cluster/cluster_pi_writeback.c \
+		$(top_srcdir)/src/backend/cluster/cluster_pi_data_wire.h
+test_cluster_space_recovery: test_cluster_space_recovery.c unit_test.h test_cluster_space_recovery_flush.inc \
+		test_cluster_space_recovery_product.o test_cluster_space_storage_product.o $(CLUSTER_HW_O) $(CLUSTER_UNIT_CRYPTOHASH_O) \
+		$(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PORT_LIBS)
+test_cluster_space_storage_product.o: $(top_srcdir)/src/backend/cluster/cluster_space_storage.c \
+		$(top_srcdir)/src/include/access/xact.h \
+		$(top_srcdir)/src/include/cluster/cluster_space_storage.h \
+		$(top_srcdir)/src/include/cluster/cluster_grd.h \
+        $(top_srcdir)/src/include/cluster/cluster_ges_handoff.h \
+		$(top_srcdir)/src/include/cluster/cluster_hw.h \
+		$(top_srcdir)/src/include/cluster/cluster_lock_acquire.h \
+		$(top_srcdir)/src/include/cluster/cluster_space_storage.h \
+		$(top_srcdir)/src/include/cluster/cluster_page_wal.h
+test_cluster_undo_producer_owner.inc: $(top_srcdir)/src/backend/cluster/storage/cluster_undo_xlog.c Makefile
+test_cluster_undo_lifecycle_native.inc: $(top_srcdir)/src/backend/cluster/storage/cluster_undo_xlog.c Makefile
+test_cluster_undo_header_identity.inc: $(top_srcdir)/src/backend/cluster/storage/cluster_undo_alloc.c Makefile
+test_cluster_undo_native_lifecycle: test_cluster_undo_native_lifecycle.c unit_test.h $(CLUSTER_UBA_O) \
+		test_cluster_undo_lifecycle_native.inc test_cluster_undo_header_identity.inc \
+		test_cluster_undo_bind_native.inc test_cluster_undo_dispatch_native.inc \
+		test_cluster_undo_tt_v2_native.inc test_cluster_undo_head_operation_native.inc \
+		test_cluster_heap_small_scn.inc \
+		$(top_srcdir)/src/include/access/xact.h \
+		$(top_srcdir)/src/include/cluster/storage/cluster_undo_xlog.h \
+		$(top_srcdir)/src/include/cluster/cluster_side_undo.h \
+		$(top_srcdir)/src/include/cluster/cluster_undo_segment.h \
+		$(top_builddir)/src/backend/storage/page/checksum.o \
+		test_cluster_undo_segment_init_backend.o \
+		test_cluster_side_xact_undo_product.o $(CLUSTER_SIDE_ROUTE_O) $(CLUSTER_RF_ROUTE_O)
+test_cluster_undo_producer: test_cluster_undo_producer.c unit_test.h $(CLUSTER_UBA_O) \
+		test_cluster_undo_producer_owner.inc test_cluster_undo_block_native.inc \
+		$(top_srcdir)/src/include/cluster/storage/cluster_undo_xlog.h \
+		$(top_srcdir)/src/include/cluster/cluster_side_undo.h \
+		test_cluster_side_xact_undo_product.o $(CLUSTER_SIDE_ROUTE_O) $(CLUSTER_RF_ROUTE_O) \
+		xlogreader_fs.o
+test_cluster_side_undo: test_cluster_side_undo.c unit_test.h $(CLUSTER_UBA_O) \
+		$(top_srcdir)/src/include/cluster/cluster_side_undo.h \
+		$(top_srcdir)/src/include/cluster/storage/cluster_undo_xlog.h \
+		test_cluster_undo_desc_product.o \
+		test_cluster_undo_segment_init_backend.o \
+		$(top_builddir)/src/common/libpgcommon.a \
+		$(CLUSTER_SIDE_UNDO_O) $(CLUSTER_SIDE_ROUTE_O) $(CLUSTER_RF_ROUTE_O)
+test_cluster_commit_ts_startup: $(top_srcdir)/src/include/cluster/cluster_native_startup.h
+test_cluster_subtrans_order: test_cluster_subtrans_order.c unit_test.h test_cluster_subtrans_sync_elevel.inc \
+		test_cluster_subtrans_order_fixture.h \
+		$(top_srcdir)/src/backend/access/transam/slru.c \
+		$(top_srcdir)/src/backend/access/transam/subtrans.c \
+		$(top_srcdir)/src/backend/storage/sync/sync.c \
+		$(top_srcdir)/src/backend/postmaster/checkpointer.c \
+		$(top_srcdir)/src/backend/utils/hash/dynahash.c \
+		$(top_srcdir)/src/backend/nodes/list.c $(top_srcdir)/src/common/hashfn.c \
+		$(top_builddir)/src/backend/cluster/cluster_xid_stripe.o
+test_cluster_r4_tx_outcome: test_cluster_r4_tx_outcome.c unit_test.h \
+		$(top_srcdir)/src/include/cluster/cluster_tx_resolve.h \
+		$(top_srcdir)/src/include/cluster/cluster_heap_freeze.h \
+		$(top_srcdir)/src/backend/cluster/cluster_heap_freeze.c \
+		$(top_srcdir)/src/include/cluster/cluster_gcs_block.h \
+		$(top_srcdir)/src/include/cluster/cluster_ctrc_origin_fullxid.h \
+		$(top_srcdir)/src/include/cluster/cluster_undo_record.h \
+		test_cluster_current_mx_local_sample.inc \
+		test_cluster_undo_pending_product.o \
+		$(CLUSTER_R4_RUNTIME_VIS_TEST_O) $(CLUSTER_R4_RUNTIME_VIS_UBA_O) \
+		$(CLUSTER_MULTIXACT_CURRENT_O) $(CLUSTER_MULTIXACT_CURRENT_WIRE_O) \
+		$(CLUSTER_CR_SERVER_POLICY_O) $(CLUSTER_RUNTIME_VIS_POLICY_O)
+test_cluster_tt_durable: test_cluster_tt_durable.c unit_test.h \
+		$(CLUSTER_TT_DURABLE_O) test_cluster_tt_reader_side_product.o \
+		$(CLUSTER_SIDE_ROUTE_O) $(CLUSTER_RF_ROUTE_O)
+test_cluster_tt_rollback_entry.inc: $(top_srcdir)/src/backend/cluster/cluster_tt_recovery.c Makefile
+test_cluster_tt_rollback_entry: test_cluster_tt_rollback_entry.c test_cluster_tt_durable.c \
+		unit_test.h test_cluster_tt_rollback_entry.inc $(CLUSTER_TT_DURABLE_O)
+test_cluster_current_mx_publication_cassert: MX_PUBLICATION_MODE = cassert
+test_cluster_current_mx_publication_cassert: MX_PUBLICATION_CPPFLAGS = -DPUBLICATION_EXPECT_CASSERT
+test_cluster_current_mx_publication_nocassert: MX_PUBLICATION_MODE = nocassert
+test_cluster_undo_block0: test_cluster_undo_block0.c unit_test.h \
+		$(CLUSTER_VERSION_O) $(CLUSTER_UNDO_BLOCK0_O) $(CLUSTER_UNDO_BLOCK0_RESIDENT_O) \
+		$(CLUSTER_UNDO_ROOT_DESCRIPTOR_O) test_cluster_undo_segment_init_backend.o
+test_cluster_undo_block0_current: test_cluster_undo_block0_current.c unit_test.h \
+		$(CLUSTER_UNDO_BLOCK0_CURRENT_O) $(CLUSTER_UNDO_BLOCK0_O) \
+		$(CLUSTER_UNDO_BLOCK0_RESIDENT_O) $(CLUSTER_GES_REPLY_WAIT_O) $(CLUSTER_GES_O) \
+		test_cluster_undo_segment_init_backend.o $(CLUSTER_UNDO_ALLOC_TEST_O) $(CLUSTER_UNDO_RETENTION_O)
+test_cluster_undo_smgr_publication: test_cluster_undo_smgr_publication.c unit_test.h \
+		$(top_srcdir)/src/backend/cluster/storage/cluster_undo_smgr.c \
+		$(top_srcdir)/src/include/cluster/cluster_undo_smgr.h \
+		test_cluster_undo_publication_alloc_product.o
+test_cluster_ctrc_capacity: test_cluster_ctrc_capacity.c test_cluster_ctrc_cleaner.c test_cluster_ctrc_run_pass.inc $(top_srcdir)/src/include/storage/checksum.h \
+		$(top_srcdir)/src/backend/cluster/cluster_terminal_ref_census.c \
+		$(top_srcdir)/src/include/cluster/cluster_terminal_ref_census.h unit_test.h \
+		$(top_builddir)/src/backend/storage/page/checksum.o
+test_cluster_wal_writer: test_cluster_wal_writer.c
+test_cluster_ko_drop_io: test_cluster_ko_raw_io.inc
+test_cluster_drop_z_full: DROP_CHAIN_EXTRA_OBJS = test_cluster_z_pcm_runtime.o test_cluster_z_pcm_fixture.o $(CLUSTER_VERSION_O) test_cluster_page_wal_product.o test_cluster_page_data_stable.o $(CLUSTER_RESOURCE_X_IDENTITY_O) $(CLUSTER_RESOURCE_X_NODE_WIRE_O)
+test_cluster_drop_z_full: test_cluster_drop_z_wb.c test_cluster_drop_z.c test_cluster_drop_lmon_observe.inc test_cluster_z_pcm_runtime.o test_cluster_z_pcm_fixture.o $(CLUSTER_VERSION_O) test_cluster_page_wal_product.o test_cluster_page_data_stable.o $(CLUSTER_RESOURCE_X_IDENTITY_O) $(CLUSTER_RESOURCE_X_NODE_WIRE_O)
+test_cluster_pi_writeback: test_cluster_bgwriter_flush_cut.inc
+cluster_unit_page_checksum.o: $(top_srcdir)/src/backend/storage/page/checksum.c \
+		$(top_srcdir)/src/include/storage/checksum_impl.h
+test_cluster_recovery_undo_scan: test_cluster_recovery_undo_scan.c unit_test.h \
+		$(top_srcdir)/src/backend/cluster/cluster_recovery_undo_scan.c \
+		$(top_srcdir)/src/include/cluster/cluster_recovery_undo_scan.h \
+		$(top_srcdir)/src/include/cluster/cluster_undo_record.h \
+		$(top_srcdir)/src/include/cluster/cluster_undo_format.h \
+		$(top_srcdir)/src/backend/cluster/cluster_uba.c \
+		$(top_srcdir)/src/common/cluster_undo_segment_init.c \
+		$(top_srcdir)/src/include/cluster/cluster_undo_segment_init.h \
+		$(top_srcdir)/src/include/cluster/cluster_undo_segment.h \
+		$(top_srcdir)/src/include/cluster/cluster_tt_slot.h \
+		$(top_srcdir)/src/include/storage/checksum_impl.h \
+		test_cluster_heap_small_scn.inc cluster_unit_port_stubs.o cluster_unit_page_checksum.o
+
+TESTS += test_cluster_tt_normal_start test_cluster_tt_startup_local
+SIMPLE_TESTS := $(filter-out test_cluster_tt_normal_start test_cluster_tt_startup_local,$(SIMPLE_TESTS))
+all: test_cluster_tt_normal_start test_cluster_tt_startup_local
+
+test_cluster_control_debt_wire: $(top_srcdir)/src/include/cluster/cluster_tt_slot.h
+
+# Original CLOG/TT BOOT I/O: no bootstrap WAL or control publication.
+TESTS += test_cluster_recovery_bootstrap test_cluster_clog_bootstrap
+all: test_cluster_recovery_bootstrap test_cluster_clog_bootstrap
+BOOTSTRAP_TEST_SOURCES = $(top_srcdir)/src/common/cluster_clog_file.c \
+	$(top_srcdir)/src/common/cluster_recovery_file_identity.c \
+	$(top_srcdir)/src/common/cluster_undo_segment_init.c $(top_srcdir)/src/common/sha2.c
+BOOTSTRAP_TEST_DEPS = $(top_srcdir)/src/common/cluster_recovery_bootstrap.c \
+	$(top_srcdir)/src/include/common/cluster_recovery_bootstrap.h \
+	$(top_srcdir)/src/include/cluster/cluster_undo_segment_init.h \
+	$(top_srcdir)/src/include/cluster/cluster_undo_segment.h \
+	$(top_srcdir)/src/include/cluster/cluster_tt_slot.h \
+	$(top_srcdir)/src/include/cluster/cluster_recovery_format.h \
+	$(top_srcdir)/src/include/access/clog_file.h \
+	$(top_srcdir)/src/common/sha2_int.h $(CLUSTER_UNIT_PORT_LIBS)
+test_cluster_recovery_bootstrap: test_cluster_recovery_bootstrap.c unit_test.h \
+		$(BOOTSTRAP_TEST_SOURCES) $(BOOTSTRAP_TEST_DEPS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
+		$(BOOTSTRAP_TEST_SOURCES) $(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(CLUSTER_UNIT_PORT_LIBS) $(LDFLAGS) -o $@
+test_cluster_clog_bootstrap: test_cluster_clog_bootstrap.c unit_test.h \
+		$(BOOTSTRAP_TEST_SOURCES) $(BOOTSTRAP_TEST_DEPS) \
+		$(top_srcdir)/src/backend/access/transam/clog.c
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
+		$(top_srcdir)/src/common/cluster_recovery_bootstrap.c $(BOOTSTRAP_TEST_SOURCES) \
+		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(CLUSTER_UNIT_PORT_LIBS) $(LDFLAGS) -o $@
+.PHONY: clean-recovery-bootstrap
+clean: clean-recovery-bootstrap
+clean-recovery-bootstrap:
+	rm -f test_cluster_recovery_bootstrap test_cluster_recovery_bootstrap.d \
+		test_cluster_clog_bootstrap test_cluster_clog_bootstrap.d
+
+$(filter test_cluster_mx_history_%,$(TESTS)) test_cluster_r4_route_policy test_cluster_mx_origin_envelope: \
+		test_cluster_mx_history_origin_fixture.h test_cluster_mx_origin_codec.inc test_cluster_mx_history_retained.inc
+
+test_cluster_mx_history_publish.inc: $(top_srcdir)/src/backend/cluster/cluster_gcs_block.c Makefile
+	@awk '/^typedef enum GcsBlockR4TxOriginPhase / { types=1 } types {print} \
+	     /^} GcsBlockR4TxOriginContext;/ {types=0; found++} \
+	     /^(gcs_block_r4_tx_origin_resolution_valid|gcs_block_mx_history_origin_prepare_reply)\(/ { print previous; emit=1; found++ } \
+	     emit {print} emit && /^}$$/ {emit=0} {previous=$$0} \
+	     END {if (found != 3 || types || emit) exit 1}' $< > $@.tmp
+	mv $@.tmp $@
+
+test_cluster_mx_history_envelope test_cluster_mx_history_graph test_cluster_mx_history_members: \
+		test_cluster_mx_history_publish_fixture.h test_cluster_mx_history_publish.inc
+
+test_cluster_mx_history_prepare_origin.inc: $(top_srcdir)/src/backend/cluster/cluster_terminal_ref_census.c Makefile
+	@awk '/^cluster_ctrc_receipt_prepare_origin_v2\(/ {print previous; emit=1; found++} \
+	     emit {print} emit && /^}$$/ {emit=0} {previous=$$0} \
+	     END {if (found != 1 || emit) exit 1}' $< > $@.tmp
+	mv $@.tmp $@

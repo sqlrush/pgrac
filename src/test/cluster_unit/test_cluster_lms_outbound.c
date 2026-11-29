@@ -51,6 +51,8 @@
 
 #include "cluster/cluster_epoch.h"
 #include "cluster/cluster_gcs_block.h"
+#include "cluster/cluster_mx_history_wire.h"
+#include "cluster/cluster_epoch.h"
 #include "cluster/cluster_ic.h"
 #include "cluster/cluster_ic_tier1.h"
 #include "cluster/cluster_ic_router.h" /* cluster_ic_send_envelope prototype */
@@ -884,7 +886,7 @@ static int ut_checksum_call_count = 0;
 static int ut_refill_worker = -1;
 static int ut_refill_admitted = 0;
 static bool ut_r4_real_checksum = false;
-static char ut_r4_reply_payload[GCS_BLOCK_REPLY_PAYLOAD_TOTAL_SIZE];
+static char ut_r4_reply_payload[CLUSTER_R4_CR_REPLY_PAYLOAD_SIZE];
 
 /* Production bodies, including their capability mask and CRC, extracted by
  * the Makefile. Only observation and the final transport are fixture seams. */
@@ -932,6 +934,9 @@ cluster_ic_dispatch_envelope(const ClusterICEnvelope *env, const void *payload, 
 	return true;
 }
 
+static uint8 ut_large_payload[768];
+static uint32 ut_large_payload_len;
+
 ClusterICSendResult
 cluster_ic_send_envelope(uint8 msg_type, int32 dest_node_id, const void *payload,
 						 uint32 payload_len)
@@ -939,6 +944,10 @@ cluster_ic_send_envelope(uint8 msg_type, int32 dest_node_id, const void *payload
 	if (ut_tt_diag_enabled && msg_type == PGRAC_IC_MSG_GCS_BLOCK_FORWARD
 		&& payload_len == sizeof(ut_tt_diag_sent))
 		memcpy(&ut_tt_diag_sent, payload, sizeof(ut_tt_diag_sent));
+	if (payload_len >= 424 && payload_len <= sizeof(ut_large_payload)) {
+		memcpy(ut_large_payload, payload, payload_len);
+		ut_large_payload_len = payload_len;
+	}
 	if (ut_sent_n < (int)lengthof(ut_sent_log)) {
 		ut_sent_log[ut_sent_n].msg_type = msg_type;
 		ut_sent_log[ut_sent_n].dest = dest_node_id;
@@ -953,7 +962,8 @@ cluster_ic_send_envelope(uint8 msg_type, int32 dest_node_id, const void *payload
 			if (payload_len == sizeof(ut_r4_reply_payload))
 				memcpy(ut_r4_reply_payload, payload, payload_len);
 			ut_sent_log[ut_sent_n].reply_block_zero
-				= payload_len == GCS_BLOCK_REPLY_PAYLOAD_TOTAL_SIZE;
+				= payload_len == GCS_BLOCK_REPLY_PAYLOAD_TOTAL_SIZE
+				  || payload_len == CLUSTER_R4_CR_REPLY_PAYLOAD_SIZE;
 			for (i = 0; ut_sent_log[ut_sent_n].reply_block_zero && i < GCS_BLOCK_DATA_SIZE; i++)
 				if (block_data[i] != 0)
 					ut_sent_log[ut_sent_n].reply_block_zero = false;
@@ -1448,6 +1458,7 @@ UT_TEST(test_r4_real_refusal_producers_cross_outbound_and_requester_boundary)
 			ut_peer_rc[UT_PEER_X] = CLUSTER_IC_SEND_DONE;
 			ut_peer_capabilities[UT_PEER_X] = R4_CR_REQUIRED_HELLO_CAPS;
 			ut_peer_cap_generation[UT_PEER_X] = 42;
+			forward.requester_owner.bytes[36] = 1;
 			forward.base.request_id = 123;
 			forward.base.epoch = 9;
 			forward.base.master_node = masters[m];
@@ -1474,6 +1485,7 @@ UT_TEST(test_r4_real_refusal_producers_cross_outbound_and_requester_boundary)
 			expected.requester_backend_id = forward.base.requester_backend_id;
 			expected.transition_id = PCM_TRANS_N_TO_S;
 			expected.reply_domain = CLUSTER_GCS_BLOCK_REPLY_DOMAIN_R4_CR;
+			expected.owner_bound = true;
 			env.msg_type = PGRAC_IC_MSG_GCS_BLOCK_REPLY;
 			env.source_node_id = cluster_node_id;
 			env.dest_node_id = UT_PEER_X;
@@ -1503,6 +1515,7 @@ UT_TEST(test_r4_real_master_refusal_preserves_redirect)
 	ut_reset_log();
 	ut_peer_capabilities[UT_PEER_X] = R4_CR_REQUIRED_HELLO_CAPS;
 	ut_peer_cap_generation[UT_PEER_X] = 42;
+	request.requester_owner.bytes[36] = 1;
 	request.base.request_id = 321;
 	request.base.epoch = 9;
 	request.base.requester_backend_id = 17;
@@ -3070,15 +3083,162 @@ UT_TEST(test_ordinary_tt_full_batch_and_output_bound_preserve_all_frames)
 	UT_ASSERT_EQ(ut_sent_n, 71);
 	UT_ASSERT_EQ(ut_tt_diag_total, 64);
 	UT_ASSERT_EQ(ut_not_admitted_count, failures + 1);
+UT_TEST(test_owner_refusal_echo_is_bound_and_old_or_changed_owner_is_rejected)
+{
+	ClusterR4CrOwnerChallenge owner = { .top_fxid = FullTransactionIdFromEpochAndXid(9, 100),
+										.active_lsn = 123,
+										.segment_id = 1,
+										.segment_generation = 23,
+										.top_xid = 100,
+										.slot_offset = 3,
+										.slot_wrap = 8,
+										.origin_instance = UT_PEER_X + 1,
+										.publish_state = CLUSTER_CANONICAL_TXN_PUBLISHED,
+										.flags = CLUSTER_R4_CR_OWNER_PRESENT };
+	ClusterR4CrOwnerWire wire;
+	GcsBlockReplyHeader hdr = ut_r4_refusal_header(GCS_BLOCK_REPLY_R4_DENIED, 0);
+	GcsBlockR4ReplyExpectation expected = { 0 };
+	ClusterICEnvelope env = { 0 };
+
+	ut_reset_log();
+	ut_r4_real_checksum = true;
+	ut_peer_capabilities[UT_PEER_X] = R4_CR_REQUIRED_HELLO_CAPS;
+	ut_peer_cap_generation[UT_PEER_X] = 42;
+	UT_ASSERT(ClusterR4CrOwnerWireSet(&wire, &owner));
+	UT_ASSERT(cluster_lms_outbound_enqueue_r4_refusal_cap_bound(2, UT_PEER_X, &hdr, &wire,
+																R4_CR_REQUIRED_HELLO_CAPS, 42));
+	UT_ASSERT_EQ(cluster_lms_outbound_drain_send(2), 1);
+	UT_ASSERT_EQ(ut_sent_log[0].payload_len, CLUSTER_R4_CR_REPLY_PAYLOAD_SIZE);
+	expected.request_id = hdr.request_id;
+	expected.epoch = hdr.epoch;
+	expected.requester_backend_id = hdr.requester_backend_id;
+	expected.sender_node = hdr.sender_node;
+	expected.transition_id = hdr.transition_id;
+	expected.forwarding_master_node = GCS_BLOCK_REPLY_NO_FORWARDING_MASTER;
+	expected.reply_domain = CLUSTER_GCS_BLOCK_REPLY_DOMAIN_R4_CR;
+	expected.owner_bound = true;
+	expected.requester_owner = owner;
+	env.msg_type = PGRAC_IC_MSG_GCS_BLOCK_REPLY;
+	env.source_node_id = hdr.sender_node;
+	env.dest_node_id = UT_PEER_X;
+	env.payload_length = sizeof(ut_r4_reply_payload);
+	cluster_node_id = UT_PEER_X;
+	UT_ASSERT(gcs_block_decode_r4_reply_payload(&env, ut_r4_reply_payload, &expected));
+	expected.requester_owner.segment_generation++;
+	UT_ASSERT(!gcs_block_decode_r4_reply_payload(&env, ut_r4_reply_payload, &expected));
+	expected.requester_owner = owner;
+	env.payload_length = GCS_BLOCK_REPLY_PAYLOAD_TOTAL_SIZE;
+	UT_ASSERT(!gcs_block_decode_r4_reply_payload(&env, ut_r4_reply_payload, &expected));
+	cluster_node_id = 0;
+	wire.bytes[36] = 0;
+	UT_ASSERT(!cluster_lms_outbound_enqueue_r4_refusal_cap_bound(2, UT_PEER_X, &hdr, &wire,
+																 R4_CR_REQUIRED_HELLO_CAPS, 42));
+}
+
+static unsigned ut_history_failed;
+static uint8 ut_history_failed_payload[424];
+void
+cluster_gcs_block_mx_history_send_failed(const void *payload, uint16 length, int32 origin)
+{
+	UT_ASSERT_EQ(length, 424);
+	UT_ASSERT_EQ(origin, UT_PEER_X);
+	memcpy(ut_history_failed_payload, payload, 424);
+	ut_history_failed++;
+}
+
+UT_TEST(test_history_carrier_disposal_notifies_exact_requester)
+{
+	for (int fault = 0; fault < 3; fault++) {
+		uint8 request[424] = { 0 };
+		ut_captured_region->init_fn();
+		ut_reset_log();
+		ut_history_failed = 0;
+		request[0] = 0x71;
+		request[64] = 4;
+		request[65] = 5;
+		UT_ASSERT(cluster_lms_outbound_enqueue(1, PGRAC_IC_MSG_GCS_BLOCK_FORWARD, UT_PEER_X,
+											   request, sizeof(request)));
+		if (fault == 0)
+			ut_data_stream[UT_PEER_X]++;
+		else if (fault == 1)
+			ut_peer_rc[UT_PEER_X] = CLUSTER_IC_SEND_HARD_ERROR;
+		else {
+			ut_peer_rc[UT_PEER_X] = CLUSTER_IC_SEND_NOT_ADMITTED;
+			UT_ASSERT_EQ(cluster_lms_outbound_drain_send(1), 0);
+			UT_ASSERT_EQ(cluster_lms_outbound_depth(1), 1);
+			UT_ASSERT_EQ(ut_history_failed, 0);
+			ut_member_cut++;
+		}
+		UT_ASSERT_EQ(cluster_lms_outbound_drain_send(1), 0);
+		UT_ASSERT_EQ(cluster_lms_outbound_depth(1), 0);
+		UT_ASSERT_EQ(ut_history_failed, 1);
+		UT_ASSERT(memcmp(request, ut_history_failed_payload, 424) == 0);
+	}
+}
+UT_TEST(test_history_disposal_does_not_claim_other_frame_families)
+{
+	uint8 request[424] = { 0 };
+	ut_captured_region->init_fn();
+	ut_reset_log();
+	ut_history_failed = 0;
+	request[64] = 4;
+	request[65] = 4;
+	UT_ASSERT(cluster_lms_outbound_enqueue(1, PGRAC_IC_MSG_GCS_BLOCK_FORWARD, UT_PEER_X, request,
+										   sizeof(request)));
+	ut_peer_rc[UT_PEER_X] = CLUSTER_IC_SEND_HARD_ERROR;
+	UT_ASSERT_EQ(cluster_lms_outbound_drain_send(1), 0);
+	UT_ASSERT_EQ(cluster_lms_outbound_depth(1), 0);
+	UT_ASSERT_EQ(ut_history_failed, 0);
+}
+
+UT_TEST(test_history_and_operation_carriers_preserve_all_bytes)
+{
+	uint8 data[768];
+	ut_reset_log();
+	for (unsigned i = 0; i < sizeof(data); i++)
+		data[i] = (uint8)(i * 17 + 3);
+	UT_ASSERT(cluster_lms_outbound_enqueue(1, UT_MSG_TYPE, UT_PEER_X, data, 424));
+	memset(ut_large_payload, 0, sizeof(ut_large_payload));
+	(void)cluster_lms_outbound_drain_send(1);
+	UT_ASSERT_EQ(ut_large_payload_len, 424);
+	UT_ASSERT(memcmp(ut_large_payload, data, 424) == 0);
+	UT_ASSERT(cluster_lms_outbound_enqueue(1, UT_MSG_TYPE, UT_PEER_X, data, 768));
+	(void)cluster_lms_outbound_drain_send(1);
+	UT_ASSERT_EQ(ut_large_payload_len, 768);
+	UT_ASSERT(memcmp(ut_large_payload, data, 768) == 0);
+}
+
+UT_TEST(test_large_carrier_refusal_keeps_private_copy_and_exact_capacity)
+{
+	uint8 data[769], saved[768];
+	ut_reset_log();
+	memset(data, 0x35, sizeof(data));
+	memcpy(saved, data, sizeof(saved));
+	UT_ASSERT(!cluster_lms_outbound_enqueue(1, UT_MSG_TYPE, UT_PEER_X, data, 769));
+	UT_ASSERT_EQ(cluster_lms_outbound_depth(1), 0);
+	UT_ASSERT(cluster_lms_outbound_enqueue(1, UT_MSG_TYPE, UT_PEER_X, data, 768));
+	memset(data, 0x99, sizeof(data));
+	ut_peer_rc[UT_PEER_X] = CLUSTER_IC_SEND_NOT_ADMITTED;
+	(void)cluster_lms_outbound_drain_send(1);
+	UT_ASSERT_EQ(cluster_lms_outbound_depth(1), 1);
+	UT_ASSERT(memcmp(ut_large_payload, saved, sizeof(saved)) == 0);
+	ut_peer_rc[UT_PEER_X] = CLUSTER_IC_SEND_DONE;
+	(void)cluster_lms_outbound_drain_send(1);
+	UT_ASSERT_EQ(cluster_lms_outbound_depth(1), 0);
+	UT_ASSERT(memcmp(ut_large_payload, saved, sizeof(saved)) == 0);
 }
 
 int
 main(void)
 {
-	UT_PLAN(68);
+	UT_PLAN(73);
+
 
 	UT_RUN(test_normal_stop_missing_outbound_is_not_empty);
 	UT_RUN(test_ring_shmem_init);
+	UT_RUN(test_history_and_operation_carriers_preserve_all_bytes);
+	UT_RUN(test_large_carrier_refusal_keeps_private_copy_and_exact_capacity);
+	UT_RUN(test_owner_refusal_echo_is_bound_and_old_or_changed_owner_is_rejected);
 	UT_RUN(test_admitted_frame_is_never_resubmitted);
 	UT_RUN(test_blocked_peer_does_not_starve_other_peer);
 	UT_RUN(test_refused_frame_retained_and_delivered);
@@ -3146,6 +3306,8 @@ main(void)
 	UT_RUN(test_ordinary_tt_log_exception_follows_original_batch_cleanup);
 	UT_RUN(test_ordinary_tt_full_batch_and_output_bound_preserve_all_frames);
 
+	UT_RUN(test_history_carrier_disposal_notifies_exact_requester);
+	UT_RUN(test_history_disposal_does_not_claim_other_frame_families);
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;
 }
