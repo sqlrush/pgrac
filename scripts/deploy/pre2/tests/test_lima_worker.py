@@ -273,6 +273,28 @@ class LimaWorkerTests(unittest.TestCase):
                     pass
             launch.assert_not_called()
 
+    def test_unavailable_pinned_key_never_selects_account_identities(self):
+        import target_lima
+        directory = self.ssh_files()
+        with patch.object(target_lima, "SSH_DIRECTORY", str(directory)), \
+                patch.object(target_lima, "_exchange", side_effect=TargetJournalError("offline")) as exchange, \
+                self.assertRaises(TargetJournalError), target_lima.observe_lima_state(
+                    self.mapping, self.f.document["challenge"], time.monotonic_ns() + 5_000_000_000):
+            self.fail("unavailable observer produced a sample")
+
+        # Model an unreadable /proc/<worker>/fd from the client's side on either OS.
+        # OpenSSH -G evaluates the worker's command without starting a connection.
+        missing = directory / "unavailable-fds"
+        fd_prefix = f"/proc/{os.getpid()}/fd/"
+        argv = [arg.replace(fd_prefix, str(missing) + "/") for arg in exchange.call_args.args[0]]
+        config = subprocess.run([argv[0], "-G", *argv[1:]], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=5, check=True)
+        keys = [line.split(" ", 1)[1] for line in config.stdout.splitlines()
+                if line.startswith("identityfile ")]
+        self.assertEqual(len(keys), 1, "OpenSSH selected additional login identities")
+        self.assertEqual(Path(keys[0]).parent, missing)
+        self.assertFalse(Path(keys[0]).exists())
+
     def test_restricted_ssh_reply_and_command(self):
         import target_lima
         directory = self.ssh_files()
@@ -296,7 +318,8 @@ class LimaWorkerTests(unittest.TestCase):
                              f"HostKeyAlias=pgrac-lima-{self.mapping.hypervisor_uuid}"):
                     self.assertIn(flag, argv)
                 known = next(value.split("=", 1)[1] for value in argv if value.startswith("UserKnownHostsFile="))
-                for path, name in ((argv[argv.index("-i") + 1], "id_ed25519"), (known, "known_hosts")):
+                key = next(value.split("=", 1)[1] for value in argv if value.startswith("IdentityFile="))
+                for path, name in ((key, "id_ed25519"), (known, "known_hosts")):
                     self.assertEqual(Path(path).parent, Path(f"/proc/{os.getpid()}/fd"))
                     self.assertTrue(os.path.samestat(os.fstat(int(Path(path).name)), (directory / name).stat()))
                 self.assertEqual(argv[-2], "host.lima.internal")

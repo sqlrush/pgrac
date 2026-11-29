@@ -110,7 +110,8 @@ def observe_lima_state(mapping, challenge, deadline):
                     "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no",
                     "-o", "GlobalKnownHostsFile=/dev/null", "-o", f"UserKnownHostsFile={known}",
                     "-o", f"HostKeyAlias={alias}", "-o", "HostKeyAlgorithms=ssh-ed25519",
-                    "-i", key, "-l", login["user"], "host.lima.internal",
+                    # -i discards inaccessible paths, allowing default account keys back in.
+                    "-o", f"IdentityFile={key}", "-l", login["user"], "host.lima.internal",
                     f"pgrac-lima-v1 state {fields} {millis}"]
             sample = _process(_exchange(argv, deadline), fields)
             check_pins()
