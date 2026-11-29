@@ -2038,6 +2038,7 @@ AdvanceXLInsertBuffer(XLogRecPtr upto, TimeLineID tli, bool opportunistic)
 	XLogRecPtr	NewPageBeginPtr;
 	XLogPageHeader NewPage;
 	int			npages pg_attribute_unused() = 0;
+	XLogRecPtr publish_wait_target = InvalidXLogRecPtr;
 	uint64 publish_wait_started = 0;
 
 	LWLockAcquire(WALBufMappingLock, LW_EXCLUSIVE);
@@ -2056,6 +2057,11 @@ AdvanceXLInsertBuffer(XLogRecPtr upto, TimeLineID tli, bool opportunistic)
 		 * already written out.
 		 */
 		OldPageRqstPtr = XLogCtl->xlblocks[nextidx];
+		if (OldPageRqstPtr != publish_wait_target)
+		{
+			publish_wait_target = OldPageRqstPtr;
+			publish_wait_started = 0;
+		}
 		if (LogwrtResult.Write < OldPageRqstPtr)
 		{
 			/*
@@ -2097,6 +2103,7 @@ AdvanceXLInsertBuffer(XLogRecPtr upto, TimeLineID tli, bool opportunistic)
 				if (LogwrtResult.Write >= OldPageRqstPtr)
 				{
 					/* OK, someone wrote it already */
+					publish_wait_started = 0;
 					LWLockRelease(WALWriteLock);
 				}
 				else
@@ -2123,6 +2130,9 @@ AdvanceXLInsertBuffer(XLogRecPtr upto, TimeLineID tli, bool opportunistic)
 				continue;
 			}
 		}
+
+		/* Either the local or the shared Write frontier already covers this page. */
+		publish_wait_started = 0;
 
 		/*
 		 * Now the next buffer slot is free and we can set it up to be the

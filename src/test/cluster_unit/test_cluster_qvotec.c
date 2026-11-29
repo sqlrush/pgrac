@@ -500,6 +500,8 @@ ShmemInitStruct(const char *name pg_attribute_unused(), Size size, bool *foundPt
 static bool delay_after_read_wall;
 static bool arm_cold_delay;
 static bool delay_before_read_wall;
+/* Signed latency, negative when the wall value is captured before the delay. */
+static int wall_read_latency_us;
 static TimestampTz mock_now = 1700000000000000LL;
 static void (*admission_sample_interleave)(void);
 static unsigned admission_clock_reads_to_skip;
@@ -594,7 +596,15 @@ GetCurrentTimestamp(void)
 		mock_now += 2 * USECS_PER_SEC;
 		fence_mock_monotonic_us += 2 * USECS_PER_SEC;
 	}
-	return delay_before_read_wall ? mock_now : sampled;
+	if (wall_read_latency_us) {
+		uint64 elapsed = abs(wall_read_latency_us);
+
+		mock_now += elapsed;
+		fence_mock_monotonic_us += elapsed;
+		if (fence_mock_storage_us)
+			fence_mock_storage_us += elapsed;
+	}
+	return delay_before_read_wall || wall_read_latency_us > 0 ? mock_now : sampled;
 }
 
 void
@@ -3202,6 +3212,62 @@ normal_stop_startup_probe(const PgsaDiskSet *set, bool *unclean)
 	return true;
 }
 
+static void
+check_clock_span_at_poll(int latency, int peer, bool accepted)
+{
+	PgsaDiskSet set;
+	ClusterFenceMarker marker;
+	TimestampTz saved_wall = mock_now;
+	bool fresh, quorum;
+
+	mock_now = 100 * USECS_PER_SEC;
+	UT_ASSERT(fence_poll_fixture(&set, &marker));
+	fence_poll_write(&set, 0, peer, &marker);
+	mock_now += USECS_PER_SEC;
+	wall_read_latency_us = latency;
+	cluster_qvotec_test_poll_once(set.fds, PGSA_TEST_DISKS, 901);
+	fresh = observed_fresh[peer];
+	quorum = bootstrap_quorum;
+	wall_read_latency_us = 0;
+	if (accepted) {
+		fence_mock_monotonic_us = 4 * USECS_PER_SEC;
+		mock_now = 104 * USECS_PER_SEC;
+		cluster_qvotec_test_poll_once(set.fds, PGSA_TEST_DISKS, 901);
+		UT_ASSERT(!observed_fresh[peer]);
+	}
+	fence_poll_close(&set);
+	mock_now = saved_wall;
+	UT_ASSERT_EQ(quorum, accepted);
+	UT_ASSERT_EQ(fresh, accepted);
+}
+
+UT_TEST(test_cold_slot_with_bounded_clock_read_latency)
+{
+	check_clock_span_at_poll(1, 81, true);
+	check_clock_span_at_poll(-2, 82, true);
+	check_clock_span_at_poll(1000, 83, true);
+	check_clock_span_at_poll(1001, 84, false);
+}
+
+UT_TEST(test_prior_alive_with_healthy_clock_reads)
+{
+	for (int i = 0; i < 2; i++) {
+		PgsaDiskSet set;
+		ClusterFenceMarker marker;
+		TimestampTz saved_wall = mock_now;
+		bool unclean, ok;
+
+		UT_ASSERT(fence_poll_fixture(&set, &marker));
+		wall_read_latency_us = i == 0 ? 1 : -2;
+		ok = normal_stop_startup_probe(&set, &unclean);
+		wall_read_latency_us = 0;
+		fence_poll_close(&set);
+		mock_now = saved_wall;
+		UT_ASSERT(ok && unclean);
+		UT_ASSERT_EQ(startup_error_level, 0);
+	}
+}
+
 UT_TEST(test_prior_slot_backoff_ages_future_wall_stamp)
 {
 	PgsaDiskSet set;
@@ -5743,7 +5809,7 @@ UT_TEST(test_whole_admission_has_one_wait_budget_and_keeps_real_loss)
 int
 main(void)
 {
-	UT_PLAN(117);
+	UT_PLAN(119);
 	UT_RUN(test_voting_slot_size_512);
 	UT_RUN(test_voting_slot_field_offsets);
 	UT_RUN(test_qvotec_preserves_replacement_request_per_disk_fail_closed);
@@ -5780,6 +5846,8 @@ main(void)
 	UT_RUN(test_vote_slot_sample_age_includes_remaining_io);
 	UT_RUN(test_vote_clock_failure_prevents_self_write);
 	UT_RUN(test_prior_slot_backoff_ages_future_wall_stamp);
+	UT_RUN(test_cold_slot_with_bounded_clock_read_latency);
+	UT_RUN(test_prior_alive_with_healthy_clock_reads);
 	UT_RUN(test_qvotec_status_enum_values);
 	UT_RUN(test_quorum_state_enum_values);
 	UT_RUN(test_voting_disk_io_state_enum_values);

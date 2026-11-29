@@ -559,10 +559,12 @@ qvotec_observe_slot(QvotecSlotProgress *progress, const ClusterVotingSlot *slot,
 	return true;
 }
 
+#define QVOTEC_CLOCK_PAIR_MAX_SPAN_US UINT64CONST(1000)
+
 /* Anchor a cold slot's wall age to the first monotonic read after I/O.
  * A context switch between clock calls must not count toward its age twice.
- * Retry the wall sample within one monotonic microsecond and translate it
- * back to the original read. Warm slots use only the original read time. */
+ * Subtract only the time known to precede the wall sample. This bounds
+ * excess age by the accepted span without understating the initial age. */
 static uint64
 qvotec_slot_read_clocks(uint64 *wall_at_read)
 {
@@ -576,9 +578,9 @@ qvotec_slot_read_clocks(uint64 *wall_at_read)
 
 		if (after < before)
 			return 0;
-		if (after == before) {
-			if (wall > 0 && (uint64)wall > after - first)
-				*wall_at_read = (uint64)wall - (after - first);
+		if (after - before <= QVOTEC_CLOCK_PAIR_MAX_SPAN_US) {
+			if (wall > 0 && (uint64)wall > before - first)
+				*wall_at_read = (uint64)wall - (before - first);
 			break;
 		}
 		before = after;

@@ -1,5 +1,6 @@
 """Configuration and prerequisite negatives, never counted as live acceptance."""
 from pathlib import Path
+import errno
 import json
 import tempfile
 import unittest
@@ -11,27 +12,44 @@ from local_quorum import LocalQuorum, qualified_status
 
 
 class CohortTest(unittest.TestCase):
-    def test_veth_migration_failure_removes_owned_host_pair(self):
+    def check_link_cleanup(self, fault):
         with tempfile.TemporaryDirectory() as tmp, patch('os.geteuid', return_value=0):
             q = LocalQuorum(Path(tmp)/'run', tmp, 1, 1000, 1000)
+            link, peer = q.tag+'0', q.tag+'p0'
             links = {'unrelated'}
+            if fault == 'existing':
+                links.add(link)
+            original = links.copy()
+            log_full = False
 
             def command(argv, **kwargs):
+                nonlocal log_full
                 if argv == ['ip', '-j', 'link', 'show', 'type', 'veth']:
-                    return SimpleNamespace(stdout=json.dumps([dict(ifname=n) for n in links]))
+                    return SimpleNamespace(returncode=0, stderr='', stdout=json.dumps(
+                        [dict(ifname=n) for n in links]))
                 if argv[:3] == ['ip', 'link', 'add']:
+                    if argv[3] in links:
+                        return SimpleNamespace(returncode=2, stderr='already exists', stdout='')
                     links.add(argv[3])
                     if 'peer' in argv:
-                        links.add(argv[-1])
-                if 'netns' in argv:
-                    raise RuntimeError('migration failed')
+                        links.add(peer)
+                        log_full = fault == 'veth-log'
+                    elif fault == 'bridge-log':
+                        log_full = True
+                if ('netns' in argv and fault == 'migration') or ('master' in argv and fault == 'master'):
+                    return SimpleNamespace(returncode=1, stderr=fault, stdout='')
                 if argv[:3] == ['ip', 'link', 'del']:
                     links.remove(argv[-1])
-                    if argv[-1] == q.tag+'0':
-                        links.remove(q.tag+'p0')
-                return SimpleNamespace(returncode=0, stdout='')
+                    if argv[-1] == link:
+                        links.remove(peer)
+                return SimpleNamespace(returncode=0, stderr='', stdout='')
 
-            # Only the run directory is real; no host network or mount changes.
+            # Only files in the temporary directory and the real command logger are used.
+            path_open = Path.open
+            def open_log(path, *args, **kwargs):
+                if path.name == 'commands.jsonl' and log_full:
+                    raise OSError(errno.ENOSPC, 'command log full')
+                return path_open(path, *args, **kwargs)
             mkdir = Path.mkdir
             def local_mkdir(path, *args, **kwargs):
                 if path.is_relative_to(q.root):
@@ -41,17 +59,59 @@ class CohortTest(unittest.TestCase):
                 if str(path).startswith('/proc/'):
                     return SimpleNamespace(st_ino=123)
                 return stat(path, *args, **kwargs)
-            with patch.object(q, 'run', side_effect=command), patch('os.chown'), \
-                 patch('local_quorum.open', create=True), patch('fcntl.flock'), \
-                 patch.object(Path, 'mkdir', local_mkdir), patch.object(Path, 'stat', local_stat), \
+            with patch('local_quorum.subprocess.run', side_effect=command), patch('os.chown'), \
+                 patch('local_quorum.open', create=True, side_effect=lambda *a: open(Path(tmp)/'lock','a')), \
+                 patch.object(Path, 'open', open_log), patch.object(Path, 'mkdir', local_mkdir), \
+                 patch.object(Path, 'stat', local_stat), \
                  patch.object(q, 'spawn', side_effect=lambda *a:(q.root/'ns0/pid').write_text('123')):
-                with self.assertRaisesRegex(RuntimeError, 'migration failed'):
-                    q.start()
-                self.assertIn(q.tag+'0', links)
+                if fault.endswith('-log'):
+                    with self.assertRaises(OSError) as raised:
+                        q.start()
+                    self.assertEqual(raised.exception.errno, errno.ENOSPC)
+                else:
+                    reason = 'already exists' if fault == 'existing' else fault
+                    with self.assertRaisesRegex(RuntimeError, reason):
+                        q.start()
+                if fault in ('veth-log', 'master', 'migration'):
+                    self.assertTrue({link, peer} <= links)
+                lock = q.lock
+                q.stop()  # commands.jsonl may still be full throughout cleanup.
+                self.assertEqual(links, original)
+                self.assertTrue(lock.closed)
+                log_full = False
                 q.stop()
-                self.assertEqual(links, {'unrelated'})
+                self.assertEqual(links, original)
+                self.assertEqual(json.loads((q.root/'handles.json').read_text())['pending_host_links'], [])
+
+    def test_veth_migration_failure_removes_owned_host_pair(self):
+        for fault in ('migration', 'master', 'existing'):
+            with self.subTest(fault=fault):
+                self.check_link_cleanup(fault)
+
+    def test_log_full_after_link_creation(self):
+        for fault in ('veth-log', 'bridge-log'):
+            with self.subTest(fault=fault):
+                self.check_link_cleanup(fault)
+
+    def test_loop_allocation_survives_full_log_and_handle_save(self):
+        with tempfile.TemporaryDirectory() as tmp, patch('os.geteuid', return_value=0):
+            q = LocalQuorum(tmp, tmp, 1, 1000, 1000)
+            q.owned_root = True
+            lock = q.lock = open(Path(tmp)/'lock', 'a')
+            full = OSError(errno.ENOSPC, 'full')
+            result = SimpleNamespace(returncode=0, stdout='/dev/loop42\n', stderr='')
+            with patch('local_quorum.subprocess.run', return_value=result) as proc, \
+                 patch.object(Path, 'open', side_effect=full):
+                with self.assertRaises(OSError):
+                    q.attach_vote(Path(tmp)/'vote')
+                self.assertEqual(q.loops, ['/dev/loop42'])
+                with self.assertRaisesRegex(RuntimeError, 'full'):
+                    q.stop()
+                self.assertEqual(proc.call_args.args[0], ['losetup', '-d', '/dev/loop42'])
+                self.assertTrue(lock.closed)
+            with patch('local_quorum.subprocess.run') as proc:
                 q.stop()
-                self.assertEqual(links, {'unrelated'})
+                proc.assert_not_called()
 
     def layout(self, count=4):
         return dict(root='/new/test', shared_data_dir='/new/test/shared', wal_root='/new/test/wal',
