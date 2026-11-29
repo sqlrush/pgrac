@@ -24074,7 +24074,8 @@ UT_TEST(test_wal_inputs_live_refuses_foreign_writer_and_changed_owner)
 /* Upgrade the exact two-origin WAL fixture with a registered shared pair.
  * Anchors, claims, checkpoint WAL and the selected control/config stay real. */
 static bool
-inputs_write_managed_roots(const ControlRootImage *root, const ClusterRecoveryAnchorV2 anchors[2])
+inputs_write_managed_roots(const ControlRootImage *root, const ClusterRecoveryAnchorV2 anchors[2],
+						   uint64 registration_generation)
 {
 	ClusterRecoveryRegistryV2 registry = {0};
 	ClusterRecoveryCheckpointSourceV2 sources[2] = {0};
@@ -24091,7 +24092,7 @@ inputs_write_managed_roots(const ControlRootImage *root, const ClusterRecoveryAn
 	memset(registry.redo_branch_uuid, 0x31, 16);
 	registry.redo_branch_generation = 1;
 	registry.coverage.control_generation = root->header.file_txn_seq;
-	registry.coverage.registration_generation = 15;
+	registry.coverage.registration_generation = registration_generation;
 	registry.coverage.checkpoint_generation = 16;
 	registry.coverage.commit_generation = 17;
 	registry.coverage.sources = sources;
@@ -24190,7 +24191,7 @@ inputs_check_all_origins_exact_native_anchor(bool cold, bool managed)
 	}
 	UT_ASSERT_EQ(cluster_control_root_v3_encode(&root), 0);
 	if (managed) {
-		bool installed = inputs_write_managed_roots(&root, anchors);
+		bool installed = inputs_write_managed_roots(&root, anchors, 15);
 		UT_ASSERT(installed);
 		if (!installed) return;
 	} else
@@ -27339,7 +27340,9 @@ main(int argc, char **argv)
 		return ut_failed_count ? 1 : 0;
 	}
 	if (getenv("PGRAC_PRE2_TEST_SERVING") != NULL) {
-		UT_PLAN(19);
+		UT_PLAN(21);
+		UT_RUN(test_serving_managed_open_returns_the_physical_token);
+		UT_RUN(test_serving_managed_open_requires_both_roots_registry_peer_checkpoint_and_sync);
 		UT_RUN(test_serving_local_advanced_checkpoint_requires_original_recovered_owner);
 		UT_RUN(test_serving_advanced_checkpoint_cannot_borrow_missing_foreign_or_wrong_local_owner);
 		UT_RUN(test_serving_recovered_state_requires_owner_observation);
@@ -27563,7 +27566,7 @@ main(int argc, char **argv)
 		UT_DONE();
 		return ut_failed_count ? 1 : 0;
 	}
-	UT_PLAN(645);
+	UT_PLAN(647);
 	UT_RUN(test_bootstrap4_actual_files_and_complete_history);
 	UT_RUN(test_bootstrap4_composer_metadata_and_alias_preserve_full_identity);
 	UT_RUN(test_bootstrap4_selected_registry_is_mandatory_and_exact);
@@ -27732,6 +27735,8 @@ main(int argc, char **argv)
 	UT_RUN(test_checkpoint_cf_refusal_cannot_hide_staging_discard_failure);
 	UT_RUN(test_clean_restart_without_provider_keeps_collective_exit_and_actual_install);
 	UT_RUN(test_clean_restart_without_provider_refuses_missing_exit_formation_and_fence);
+	UT_RUN(test_serving_managed_open_returns_the_physical_token);
+	UT_RUN(test_serving_managed_open_requires_both_roots_registry_peer_checkpoint_and_sync);
 	UT_RUN(test_serving_clean_restart_keeps_old_open_with_current_epoch);
 	UT_RUN(test_serving_current_epoch_is_required_before_any_publication);
 	UT_RUN(test_serving_requires_coordinator_publish_then_startup_is_active);

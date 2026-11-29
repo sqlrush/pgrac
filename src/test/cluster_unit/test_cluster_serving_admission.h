@@ -190,7 +190,7 @@ UT_TEST(test_recovered_readers_reject_changed_serving_cut)
 
 UT_TEST(test_serving_rejects_failed_or_empty_completion)
 {
-	for (unsigned fault = 0; fault < 3; fault++) {
+	for (unsigned fault = 0; fault < 5; fault++) {
 		ClusterSemanticActivationRefusal refusal;
 		test_serving_setup(false);
 		test_serving_tick();
@@ -201,6 +201,12 @@ UT_TEST(test_serving_rejects_failed_or_empty_completion)
 			memset(&test_serving_token, 0, sizeof(test_serving_token));
 		if (fault == 2)
 			test_serving_token.system_identifier++;
+		if (fault == 3)
+			test_serving_token.format_version = 4; /* incomplete record directory */
+		if (fault == 4) {
+			test_serving_token.format_version = 5;
+			test_serving_token.record_count = CLUSTER_CONTROL_ROOT_RECORD_COUNT;
+		}
 		test_serving_tick();
 		UT_ASSERT_EQ(test_serving_calls, 1);
 		UT_ASSERT(!cluster_semantic_activation_startup_poll(&refusal));
@@ -440,6 +446,10 @@ test_startup_service_open(const char *phase)
 		|| strcmp(phase, "managed-borrow") == 0;
 
 	test_serving_setup(false);
+	if (strncmp(phase, "managed-", 8) == 0) {
+		test_serving_token.format_version = CLUSTER_RECOVERY_CONTROL_ROOT_HEADER_VERSION;
+		test_serving_token.record_count = CLUSTER_CONTROL_ROOT_RECORD_COUNT;
+	}
 	UT_ASSERT_EQ(fread(&test_recovered_checkpoint, sizeof(test_recovered_checkpoint), 1, stdin), 1);
 	UT_ASSERT_EQ(fread(&writer, sizeof(writer), 1, stdin), 1);
 	UT_ASSERT_EQ(fread(&test_recovered_tx_result, sizeof(test_recovered_tx_result), 1, stdin), 1);

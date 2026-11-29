@@ -10,6 +10,8 @@ static uint64 serving_current_epoch;
 static ClusterNormalStopPollResult serving_epoch_result;
 static void (*serving_match_hook)(void);
 static bool serving_recovery_observed;
+#include "cluster/cluster_control_native_files.h"
+static ClusterControlNativeModeV2 serving_table_mode;
 static ClusterRecoveryCheckpointObservationV1 serving_recovery_owner;
 static unsigned serving_recovery_reads, serving_recovery_change_at, serving_recovery_fault;
 static ClusterNormalStartState serving_normal_start_state = CLUSTER_NORMAL_START_UNCLASSIFIED;
@@ -113,6 +115,7 @@ serving_fixture_installed(uint8 before[66048], ControlRootImage *root, bool all)
 	ClusterControlRootFileToken token;
 	char path[MAXPGPATH];
 	serving_recovery_observed = false;
+	serving_table_mode = CLUSTER_NATIVE_FILES_UNKNOWN_V2;
 	memset(&serving_recovery_owner, 0, sizeof(serving_recovery_owner));
 	serving_recovery_reads = serving_recovery_change_at = serving_recovery_fault = 0;
 	serving_normal_start_state = CLUSTER_NORMAL_START_UNCLASSIFIED;
@@ -217,6 +220,177 @@ serving_recovery_fixture(uint8 before[66048], ControlRootImage *root, uint32 sta
 	test_recovered_writer_epoch = test_epoch;
 	owner->owner_pid = 81;
 	serving_recovery_observed = true;
+}
+
+static ClusterControlRelmapReferenceV2 serving_table_reference;
+static uint64 serving_table_boot, serving_table_generation;
+static uint64 serving_registry_generation = 100;
+
+#ifdef TEST_CONTROL_ROOT_SERVING_TABLE
+uint64
+cluster_control_native_files_serving_generation_v2(uint64 boot,
+												  const ClusterControlRelmapReferenceV2 *reference)
+{
+	if (!reference)
+		return serving_table_mode == CLUSTER_NATIVE_FILES_UNKNOWN_V2 ? 0 : UINT64_MAX;
+	return serving_table_mode == CLUSTER_NATIVE_FILES_MANAGED_V2 && boot == serving_table_boot
+		&& !memcmp(reference, &serving_table_reference, sizeof(*reference))
+		? serving_table_generation : UINT64_MAX;
+}
+#endif
+
+/* Keep both installed generations and their real checkpoint/claim files. */
+static void
+serving_managed_fixture(ControlRootImage *root, bool opened)
+{
+	uint8 before[66048];
+	ClusterRecoveryAnchorV2 anchors[2] = {0};
+
+	serving_recovery_fixture(before, root, CLUSTER_CONTROL_ROOT_DATABASE_RECOVERING);
+	if (ut_current_failed)
+		return;
+	for (unsigned i = 0; i < lengthof(anchors); i++) {
+		unsigned node = i * 3;
+		ControlRootImage selected;
+		ControlFileData view;
+		ClusterControlRootFileToken token;
+		test_cf_mode = test_actual_cf = ShareLock;
+		UT_ASSERT_EQ(cluster_control_root_v3_read_thread_locked(&root->records[node].identity,
+																&selected, &view, &token), 0);
+		test_cf_mode = test_actual_cf = NoLock;
+		anchors[i].identity = root->records[node].identity;
+		anchors[i].checkpoint = view.checkPoint;
+		anchors[i].checkpoint_copy = view.checkPointCopy;
+		memcpy(anchors[i].claim_sha256, root->refs[node].claim_sha256, 32);
+	}
+	root->header.lineage_kind = PGRAC_CONTROL_LINEAGE_CREATION_V1;
+	root->header.migration_prepare_generation = 1;
+	root->header.migration_transition_epoch = 0;
+	root->header.source_feature_bitmap = 0;
+	if (opened) {
+		root->header.v2.database_state = CLUSTER_CONTROL_ROOT_DATABASE_OPEN;
+		root->header.v2.formation_seq = test_reserve_formation.startup_formation_generation;
+		root->header.v2.serving[0] = serving_open.admitted_members_lo;
+	}
+	UT_ASSERT(inputs_write_managed_roots(root, anchors, ++serving_registry_generation));
+	if (!ut_current_failed) {
+		ClusterControlRelmapFormatV2 format = {0};
+		ClusterControlRelmapSelectionV2 *selection = NULL;
+		test_cf_mode = test_actual_cf = ExclusiveLock;
+		UT_ASSERT_EQ(cluster_control_root_relmap_format_locked_v2(65536, &format), 0);
+		UT_ASSERT_EQ(cluster_control_root_relmap_selection_read_locked_v4(&format.config, 65536, &selection), 0);
+		UT_ASSERT(cluster_control_root_relmap_selection_reference_v4(selection, &serving_table_reference));
+		cluster_control_root_relmap_selection_destroy_v4(&selection);
+		test_cf_mode = test_actual_cf = NoLock;
+		serving_table_mode = CLUSTER_NATIVE_FILES_MANAGED_V2;
+		serving_table_generation = 1;
+		serving_table_boot = test_self_incarnation;
+	}
+}
+
+UT_TEST(test_serving_managed_open_returns_the_physical_token)
+{
+	ControlRootImage root;
+	ClusterControlRootFileToken expected, token;
+	uint8 bytes[CLUSTER_RECOVERY_CONTROL_ROOT_FILE_BYTES];
+	char path[MAXPGPATH];
+	int writes;
+
+	serving_managed_fixture(&root, true);
+	if (ut_current_failed)
+		return;
+	path_for(path, sizeof(path), CLUSTER_CONTROL_ROOT_REL_PATH);
+	read_all_or_abort(path, bytes, sizeof(bytes));
+	UT_ASSERT(cluster_control_root_registry_file_token_v4(bytes, sizeof(bytes), v2_storage,
+														  TEST_SYSID, &expected));
+	writes = test_durable_rename_calls;
+	UT_ASSERT_EQ(cluster_control_root_v3_serving_poll(&serving_open, serving_descriptor, &token), 0);
+	UT_ASSERT_EQ(token.format_version, 4);
+	UT_ASSERT(memcmp(&token, &expected, sizeof(token)) == 0);
+	UT_ASSERT_EQ(test_durable_rename_calls, writes);
+	UT_ASSERT_EQ(test_actual_cf, NoLock);
+}
+
+UT_TEST(test_serving_managed_open_requires_both_roots_registry_peer_checkpoint_and_sync)
+{
+	for (unsigned fault = 0; fault < 9; fault++) {
+		ControlRootImage root;
+		ClusterControlRootFileToken token;
+		uint8 before[CLUSTER_RECOVERY_CONTROL_ROOT_FILE_BYTES], after[sizeof(before)];
+		char path[MAXPGPATH];
+		Size size = sizeof(before);
+		int writes;
+
+		serving_managed_fixture(&root, fault != 4);
+		if (ut_current_failed)
+			return;
+		path_for(path, sizeof(path), CLUSTER_CONTROL_ROOT_REL_PATH);
+		read_all_or_abort(path, before, sizeof(before));
+		writes = test_durable_rename_calls;
+		switch (fault) {
+			case 0:
+				path_for(path, sizeof(path), CLUSTER_CONTROL_ROOT_BAK_REL_PATH);
+				UT_ASSERT_EQ(truncate(path, sizeof(before) - 1), 0);
+				break;
+			case 1:
+				snprintf(path, sizeof(path), "%s/global/pgrac_recovery_registry/"
+						 "%016llx-0000000000000010-0000000000000011.v2", test_root,
+						 (unsigned long long)serving_registry_generation);
+				UT_ASSERT_EQ(unlink(path), 0);
+				break;
+			case 2: {
+				char hex[65];
+				bootstrap_hex(root.refs[3].anchor_sha256, hex);
+				snprintf(path, sizeof(path), "%s/global/anchor_images/thread_4/generation_"
+						 UINT64_FORMAT "/anchor_" UINT64_FORMAT "-%s.bin", test_root,
+						 root.records[3].identity.origin_owner_incarnation,
+						 root.refs[3].anchor_generation, hex);
+				UT_ASSERT_EQ(unlink(path), 0);
+				break;
+			}
+			case 3:
+				test_fail_global_sync = true;
+				break;
+			case 4:
+				/* The registry still selects RECOVERING. */
+				break;
+			case 5:
+				serving_table_reference.root_pair_sha256[0] ^= 1;
+				break;
+			case 6:
+				serving_table_boot++;
+				break;
+			case 7:
+				test_cf_release_confirmed = false;
+				UT_ASSERT_EQ(cluster_control_root_v3_serving_poll(&serving_open, serving_descriptor,
+																 &token), CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE);
+				UT_ASSERT(v2_zero(&token, sizeof(token)));
+				serving_table_generation++;
+				test_cf_release_confirmed = true;
+				break;
+			case 8:
+				/* Both legacy copies decode, but the installed table is managed. */
+				UT_ASSERT_EQ(cluster_control_root_v3_encode(&root), 0);
+				v2_write_roots(root.bytes);
+				size = sizeof(root.bytes);
+				memcpy(before, root.bytes, size);
+				break;
+		}
+		{
+			ClusterControlRootResult result =
+				cluster_control_root_v3_serving_poll(&serving_open, serving_descriptor, &token);
+			UT_ASSERT_NE(result, CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+			if (fault == 4)
+				UT_ASSERT_EQ(result, CLUSTER_CONTROL_ROOT_RECONFIG_WAIT);
+		}
+		test_fail_global_sync = false;
+		UT_ASSERT(v2_zero(&token, sizeof(token)));
+		UT_ASSERT_EQ(test_actual_cf, NoLock);
+		UT_ASSERT_EQ(test_durable_rename_calls, writes);
+		path_for(path, sizeof(path), CLUSTER_CONTROL_ROOT_REL_PATH);
+		read_all_or_abort(path, after, size);
+		UT_ASSERT(memcmp(before, after, size) == 0);
+	}
 }
 
 UT_TEST(test_serving_local_advanced_checkpoint_requires_original_recovered_owner)

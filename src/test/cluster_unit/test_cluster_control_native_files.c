@@ -216,11 +216,22 @@ UT_TEST(addition_waits_for_borrow_and_reidentity_always_refuses)
 	ClusterControlNativeTableInfoV2 info;
 	ClusterControlFileKeyV2 k = key(0);
 	table_reset();
+	UT_ASSERT_EQ(cluster_control_native_files_serving_generation_v2(9, NULL), 0);
 	native_inventory(2);
 	UT_ASSERT_EQ(cluster_control_native_files_publish_locked_v2(&expected_config, 65536, 9), 0);
+	UT_ASSERT_EQ(cluster_control_native_files_serving_generation_v2(9, NULL), UINT64_MAX);
 	UT_ASSERT(cluster_control_native_file_acquire_v2(&k, &b));
 	UT_ASSERT(cluster_control_native_files_generation_current_v2(9, 1));
 	UT_ASSERT(!cluster_control_native_files_generation_current_v2(10, 1));
+	UT_ASSERT(cluster_control_native_files_info_v2(&info));
+	UT_ASSERT_EQ(cluster_control_native_files_serving_generation_v2(9, &info.control), 1);
+	UT_ASSERT_EQ(cluster_control_native_files_serving_generation_v2(10, &info.control), UINT64_MAX);
+	native_files->publishing = true;
+	UT_ASSERT_EQ(cluster_control_native_files_serving_generation_v2(9, &info.control), UINT64_MAX);
+	native_files->publishing = false;
+	info.control.registry_reference[0] ^= 1;
+	UT_ASSERT_EQ(cluster_control_native_files_serving_generation_v2(9, &info.control), UINT64_MAX);
+	info.control.registry_reference[0] ^= 1;
 	inventory[4] = inventory[3];
 	inventory[4].identity.object_id = 2;
 	reg.coverage.file_count = 5;
@@ -231,7 +242,9 @@ UT_TEST(addition_waits_for_borrow_and_reidentity_always_refuses)
 	UT_ASSERT(cluster_control_native_file_release_v2(&b));
 	UT_ASSERT_EQ(
 		cluster_control_native_files_preregister_locked_v2(&expected_config, 65536, 9, 0, 0, 2), 0);
+	UT_ASSERT_EQ(cluster_control_native_files_serving_generation_v2(9, &info.control), UINT64_MAX);
 	UT_ASSERT(cluster_control_native_files_info_v2(&info));
+	UT_ASSERT_EQ(cluster_control_native_files_serving_generation_v2(9, &info.control), 2);
 	UT_ASSERT_EQ(info.table_generation, 2);
 	UT_ASSERT(!cluster_control_native_files_generation_current_v2(9, 1));
 	UT_ASSERT(cluster_control_native_files_generation_current_v2(9, 2));

@@ -64,6 +64,12 @@ extern ClusterControlNativeModeV2 cluster_control_native_files_mode_v2(void);
 /* Memory-only observation of the same published MANAGED selection. A real
  * change advances table_generation under the bank lock, including debt adoption. */
 extern bool cluster_control_native_files_generation_current_v2(uint64 startup_generation, uint64 table_generation);
+/* LMON has already authenticated the ROOT format under CF. A managed
+ * selection must match the complete published reference. NULL denotes a
+ * verified legacy ROOT and requires an empty table. Return the managed
+ * generation, zero for legacy, or UINT64_MAX on conflict/publication. */
+extern uint64 cluster_control_native_files_serving_generation_v2(uint64 startup_generation,
+												   const ClusterControlRelmapReferenceV2 *reference);
 extern bool cluster_control_native_files_info_v2(ClusterControlNativeTableInfoV2 *out);
 /* Complete local observation for the original checkpoint/file owner. Both
  * vectors are copied by value from one published MANAGED table; no 64-row

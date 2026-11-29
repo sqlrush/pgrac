@@ -43,6 +43,7 @@
 #include "cluster/cluster_write_fence.h"
 #include "cluster/cluster_terminal_ref_census.h"
 #include "cluster/cluster_control_root.h" /* bit22 feature bit (contract OPEN_APPLIED) */
+#include "cluster/cluster_recovery_format.h"
 #include "cluster/cluster_control_root_prepared.h"
 #include "cluster/cluster_undo_smgr.h"
 #include "cluster/cluster_uba.h"
@@ -15017,7 +15018,9 @@ static bool
 semantic_serving_token_valid(const ClusterControlRootFileToken *token, uint64 system_identifier)
 {
 	return token->file_txn_seq != 0 && token->file_txn_seq != UINT64_MAX
-		   && token->format_version == 3
+		   && (token->format_version == 3
+			   || (token->format_version == CLUSTER_RECOVERY_CONTROL_ROOT_HEADER_VERSION
+				   && token->record_count == CLUSTER_CONTROL_ROOT_RECORD_COUNT))
 		   && token->activation_state == CLUSTER_CONTROL_ROOT_ACTIVATION_ACTIVE
 		   && token->record_count != 0 && token->system_identifier == system_identifier
 		   && !semantic_activation_bytes_are_zero(token->authority_uuid,
