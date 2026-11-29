@@ -26,6 +26,7 @@
 #include "access/twophase.h"
 #include "access/xlog.h"
 #include "cluster/cluster_epoch.h"
+#include "cluster/cluster_gcs_block.h"
 #include "cluster/cluster_inject.h"
 #include "cluster/cluster_heap_freeze.h"
 #include "cluster/cluster_qvotec.h"
@@ -8597,10 +8598,65 @@ UT_TEST(test_tt40_physical_memo_cannot_hide_later_fullxid_conflict)
 	UT_ASSERT_EQ(after.local_memo_publishes, before.local_memo_publishes);
 }
 
+/* Keep DATA stable while the canonical segment changes generation between
+ * the ACTIVE copy and the commit recheck. */
+static void
+canonical_itl_reuse_after_copy(uint64 root_id)
+{
+	canonical_after_copy(root_id);
+	if (root_id == canonical_copy_root && canonical_copy_count == 1)
+		test_candidate_tt_generation++;
+}
+
+static int
+export_canonical_itl_sample(const char *scenario, const char *purpose)
+{
+	bool drift = strcmp(scenario, "drift") == 0;
+	ClusterTxResolveMode mode;
+	ClusterTxOutcome outcome;
+	uint32 tt_generation;
+	uint8 page[BLCKSZ];
+
+	if (!drift && strcmp(scenario, "commit") != 0)
+		return 1;
+	if (strcmp(purpose, "census") == 0)
+		mode = CLUSTER_TX_RESOLVE_TERMINAL_CENSUS;
+	else if (strcmp(purpose, "visibility") == 0)
+		mode = CLUSTER_TX_RESOLVE_VISIBILITY;
+	else
+		return 1;
+
+	canonical_commit_input(CANONICAL_SPLIT_SEGMENT);
+	test_formation_epoch = 9; /* The ITL capacity fixture's admitted epoch. */
+	tt_generation = test_candidate_tt_generation;
+	if (drift)
+		test_candidate_after_block0_copy = canonical_itl_reuse_after_copy;
+	outcome = canonical_sample(CANONICAL_SPLIT_SEGMENT, mode);
+	if (drift) {
+		UT_ASSERT_EQ(outcome, CLUSTER_TX_UNKNOWN);
+		UT_ASSERT_NE(canonical_reason, CLUSTER_TX_RESOLVE_NONE);
+		UT_ASSERT_EQ(test_candidate_tt_generation, tt_generation + 1);
+		UT_ASSERT_EQ(canonical_copy_count, 1);
+		UT_ASSERT_EQ(canonical_resolution.commit_scn, InvalidScn);
+		/* A refused request has no verdict page. Distinguish this tested
+		 * result from failure to run the sampler or write its output. */
+		return ut_current_failed ? 1 : 3;
+	}
+	UT_ASSERT_EQ(outcome, CLUSTER_TX_COMMITTED);
+	UT_ASSERT_EQ(canonical_reason, CLUSTER_TX_RESOLVE_NONE);
+	UT_ASSERT_EQ(canonical_copy_count, 2);
+	UT_ASSERT_EQ(canonical_resolution.commit_scn, test_commit_scn);
+	if (ut_current_failed || !ClusterR4TxVerdictPageEncode(page, &canonical_resolution))
+		return 1;
+	return fwrite(page, 1, sizeof(page), stdout) == sizeof(page) && fflush(stdout) == 0 ? 0 : 1;
+}
+
 int
 main(int argc, char **argv)
 {
 	/* Binary fixture mode must not emit the ordinary TAP stream. */
+	if (argc >= 2 && strcmp(argv[1], "--m2-itl-sample") == 0)
+		return argc == 4 ? export_canonical_itl_sample(argv[2], argv[3]) : 1;
 	if (argc == 2 && strcmp(argv[1], "--owner-full-fixture") == 0)
 		return owner_worker_export_full(stdout);
 	if ((argc == 2 || argc == 3) && strcmp(argv[1], "--peer-full-proof-fixture") == 0) {
