@@ -169,12 +169,17 @@ ctrc_local_done(ClusterWalInputsV1 **inputs)
 UT_TEST(test_ctrc_local_cut_reads_installed_writer_and_all_original_history)
 {
 	ClusterWalInputsV1 *inputs = NULL;
+	ClusterControlRootFileToken selected;
 	XLogRecPtr fixed;
 
 	ctrc_local_fixture(false);
 	test_insert = test_flush = ctrc_local_append(ctrc_local_checkpoint, ctrc_local_checkpoint_end);
 	fixed = test_insert;
 	UT_ASSERT_EQ(ctrc_inputs_begin(&inputs), 0);
+	UT_ASSERT_EQ(cluster_wal_inputs_root_token_v1(inputs, &selected), 0);
+	UT_ASSERT(selected.file_txn_seq > tx_inputs_typed.census_root.file_txn_seq);
+	UT_ASSERT(memcmp(selected.image_sha256, tx_inputs_typed.census_root.image_sha256,
+		sizeof(selected.image_sha256)) != 0);
 	for (unsigned pass = 0; pass < 2; pass++) {
 		CtrcLocalCensus work = { 0 };
 		uint64 records = 99;

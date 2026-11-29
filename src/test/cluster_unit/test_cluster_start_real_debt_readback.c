@@ -46,6 +46,15 @@ start_debt_files_read_step(void)
 	files_fault = 0;
 	if (fault == 1) page_source_request_delta[2]++;
 	if (fault == 2) pg_re_throw();
+	if (fault == 3) page_pin_crc_delta++;
+	if (fault == 4) {
+		typed.census_root.record_count++;
+		info.cluster_tx_start->ctrc_observation_root.record_count++;
+	}
+	if (fault == 5) {
+		start_table_view.table_generation++;
+		info.cluster_tx_start->relmap_table.table_generation++;
+	}
 }
 
 static bool files_readback(void)
@@ -110,6 +119,15 @@ UT_TEST(original_start_reads_all_real_batches_without_mutation_or_token_changes)
 	UT_ASSERT(!memcmp(&table, &start_table_view, sizeof(table)));
 	UT_ASSERT(!memcmp(&token, &typed.census_root, sizeof(token)));
 	UT_ASSERT(!files_credential->failed);
+	UT_ASSERT(files_credential->input_count == page_source_input_count);
+	UT_ASSERT(files_credential->selected_root.file_txn_seq == 24);
+	for (uint32 i = 0; i < files_credential->input_count; i++) {
+		const ClusterRecoveryDebtRecordRootsV2 *roots = &files_credential->records[i];
+		UT_ASSERT(roots->request.file_txn_seq == 20 && roots->retained.file_txn_seq == 21);
+		UT_ASSERT(roots->request.record_crc32c == 97 && roots->retained.record_crc32c == 101);
+		UT_ASSERT(!ClusterColdRecoveryStartOutputDistinct(info.cluster_tx_start,
+			&roots->retained.record_crc32c, sizeof(roots->retained.record_crc32c)));
+	}
 	files_end();
 }
 
@@ -165,12 +183,88 @@ UT_TEST(original_start_real_file_late_holder_change_and_error_are_sticky)
 	}
 }
 
+UT_TEST(original_debt_current_rejects_matching_holder_drift_since_begin)
+{
+	for (unsigned fault = 0; fault < 5; fault++) {
+		ClusterRecoveryDebtStartV2 *credential = NULL;
+
+		start_debt_many_ready();
+		UT_ASSERT(ClusterColdRecoveryDebtBeginV2(info.cluster_tx_start,
+			(ClusterControlRelmapSelectionV2 *)&debt_selection_object, &credential));
+		UT_ASSERT(ClusterColdRecoveryDebtCurrentV2(info.cluster_tx_start, credential));
+		if (fault == 0) {
+			typed.census_root.file_txn_seq++;
+			info.cluster_tx_start->ctrc_observation_root.file_txn_seq++;
+		} else if (fault == 1) {
+			start_table_view.table_generation++;
+			info.cluster_tx_start->relmap_table.table_generation++;
+		} else if (fault == 2)
+			page_pin_sequence_delta++;
+		else if (fault == 3)
+			page_pin_crc_delta++;
+		else
+			page_selected_sequence_delta++;
+		UT_ASSERT(!ClusterColdRecoveryDebtCurrentV2(info.cluster_tx_start, credential));
+		UT_ASSERT(credential->failed && observation_scope_live && observation_cursor_live);
+		start_table_cf_held = false;
+		ClusterReleaseColdRecoveryInputs(&info);
+	}
+}
+
+UT_TEST(original_start_after_readback_rechecks_original_file_table_and_pin)
+{
+	for (unsigned fault = 3; fault <= 5; fault++) {
+		unsigned r, w, s;
+
+		files_begin();
+		files_fault = fault;
+		UT_ASSERT(!files_readback() && files_credential->failed);
+		UT_ASSERT(files_fault == 0 && !files_readback());
+		start_debt_files_counts(&r, &w, &s);
+		UT_ASSERT(r > 0 && w == 0 && s == 0);
+		files_end();
+	}
+}
+
+static void change_both_census_roots(void)
+{
+	page_source_step = NULL;
+	typed.census_root.image_sha256[31]++;
+	info.cluster_tx_start->ctrc_observation_root.image_sha256[31]++;
+}
+
+UT_TEST(original_start_begin_failure_preserves_holders_and_refuses_retry)
+{
+	for (unsigned fault = 0; fault < 2; fault++) {
+		ClusterRecoveryDebtStartV2 *credential = NULL;
+		ClusterControlRelmapSelectionV2 *selection =
+			(ClusterControlRelmapSelectionV2 *)&debt_selection_object;
+
+		start_debt_many_ready();
+		if (fault == 0)
+			allocation_ok = false;
+		else
+			page_source_step = change_both_census_roots;
+		UT_ASSERT(!ClusterColdRecoveryDebtBeginV2(info.cluster_tx_start, selection, &credential));
+		allocation_ok = true;
+		UT_ASSERT(credential == NULL && info.cluster_tx_start->debt_start.failed);
+		UT_ASSERT(page_source_step == NULL && observation_scope_live && observation_cursor_live);
+		UT_ASSERT_EQ(observation_scope_releases + observation_census_destroys, 0);
+		UT_ASSERT(!ClusterColdRecoveryDebtBeginV2(info.cluster_tx_start, selection, &credential));
+		start_table_cf_held = false;
+		ClusterReleaseColdRecoveryInputs(&info);
+	}
+}
+
 int main(void)
 {
-	UT_PLAN(4);
+	UT_PLAN(7);
 	UT_RUN(original_start_reads_all_real_batches_without_mutation_or_token_changes);
 	UT_RUN(original_start_real_root_damage_revokes_without_repair_or_retry);
 	UT_RUN(original_start_missing_final_page_registry_or_basis_keeps_all_protections);
 	UT_RUN(original_start_real_file_late_holder_change_and_error_are_sticky);
+	UT_RUN(original_debt_current_rejects_matching_holder_drift_since_begin);
+	UT_RUN(original_start_after_readback_rechecks_original_file_table_and_pin);
+	UT_RUN(original_start_begin_failure_preserves_holders_and_refuses_retry);
 	UT_DONE(); return ut_failed_count != 0;
 }

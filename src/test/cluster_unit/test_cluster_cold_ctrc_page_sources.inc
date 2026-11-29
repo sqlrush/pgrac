@@ -18,11 +18,35 @@ static void (*page_source_step)(void);
 static uint64 page_source_request_delta[CLUSTER_WAL_INPUTS_MAX];
 static uint64 page_source_scope_delta, page_source_retention_delta;
 
+/* The native guard and the continuous pin refer to different ROOT records.
+ * The original merge/retention tests exercise their real storage. */
+static uint32 page_pin_crc_delta;
+static uint64 page_pin_sequence_delta;
+static uint64 page_selected_sequence_delta;
+
+ClusterControlRootReadToken
+cluster_wal_retention_pin_root_read_v1(ClusterWalRetentionPin *pin, uint16 thread)
+{
+	ClusterControlRootReadToken token = {0};
+
+	UT_ASSERT(pin == (ClusterWalRetentionPin *)&tx_fence_object);
+	token.authority_uuid[0] = 7;
+	token.origin_thread_id = thread;
+	token.lifecycle = CLUSTER_CONTROL_ROOT_LIFECYCLE_RECOVERY_COMPLETE;
+	token.root_publish_seq = 11;
+	token.file_txn_seq = 21 + page_pin_sequence_delta;
+	token.record_crc32c = 101 + page_pin_crc_delta;
+	return token;
+}
+
 static void
 page_source_fixture_reset(void)
 {
 	page_source_fault = page_source_factories = 0;
 	page_source_input_count = 1;
+	page_pin_crc_delta = 0;
+	page_pin_sequence_delta = 0;
+	page_selected_sequence_delta = 0;
 	page_source_error = page_source_current_error = false; page_source_native_current = true;
 	page_source_current_step = NULL;
 	page_source_step = NULL;
@@ -50,6 +74,16 @@ page_source_value(ClusterWalInputsV1 *scope, uint32 index)
 	value.scope = scope; value.ir_request_id = 817;
 	value.ir_request_id += page_source_request_delta[index];
 	value.scope_generation = 19 + page_source_scope_delta;
+	value.root.authority_uuid[0] = 7;
+	value.root.file_txn_seq = 24 + page_selected_sequence_delta;
+	value.root.image_sha256[0] = 37;
+	value.input_owner.recovery_pin = (ClusterWalRetentionPin *)&tx_fence_object;
+	value.replay_token.authority_uuid[0] = 7;
+	value.replay_token.origin_thread_id = observed->source.claim.identity.origin_thread_id;
+	value.replay_token.lifecycle = CLUSTER_CONTROL_ROOT_LIFECYCLE_RECOVERY_REQUIRED;
+	value.replay_token.file_txn_seq = 20;
+	value.replay_token.root_publish_seq = 10;
+	value.replay_token.record_crc32c = 97;
 	value.input_owner.recovery_generation = 23 + page_source_retention_delta;
 	value.work_generation = native_ctrc_work.generation;
 	value.replay_count = 1; value.generation_count = page_source_input_count;

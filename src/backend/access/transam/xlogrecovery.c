@@ -736,10 +736,19 @@ typedef struct ClusterColdCtrcPageProgressV1 {
  * stay in inputs; writer is a separate, actual installed successor. */
 /* Owned process-local protection credential. The original Start owns all
  * sources and replay inputs; this adds no purpose, scope or native holder. */
+typedef struct ClusterRecoveryDebtRecordRootsV2 {
+	ClusterControlRootReadToken request;
+	ClusterControlRootReadToken retained;
+} ClusterRecoveryDebtRecordRootsV2;
+
 struct ClusterRecoveryDebtStartV2 {
 	const struct ClusterRecoveryStartV1 *start;
 	ClusterControlRelmapSelectionV2 *selection;
-	ClusterControlRelmapReferenceV2 baseline;
+	ClusterControlNativeTableInfoV2 original_table;
+	ClusterControlRootFileToken census_root;
+	ClusterControlRootFileToken selected_root;
+	ClusterWalInputsV1 *scope;
+	ClusterRecoveryDebtRecordRootsV2 *records;
 	uint64 cf_sequence;
 	uint32 input_count;
 	uint8 input_sha256[PG_SHA256_DIGEST_LENGTH];
@@ -883,6 +892,8 @@ cluster_recovery_cold_inputs_cleanup(int code, Datum arg)
 		cluster_recovery_checkpoint_revoke_v1(cluster_recovery_cold_start);
 		cluster_recovery_cold_start->revoked = true;
 		cluster_recovery_cold_observation_close(cluster_recovery_cold_start);
+		if (cluster_recovery_cold_start->debt_start.records != NULL)
+			pfree(cluster_recovery_cold_start->debt_start.records);
 		pfree(cluster_recovery_cold_start);
 		cluster_recovery_cold_start = NULL;
 	}
@@ -1104,12 +1115,11 @@ bool
 ClusterColdRecoveryStartOutputDistinct(const struct ClusterRecoveryStartV1 *start,
 	const void *out, Size bytes)
 {
-	uintptr_t a = (uintptr_t)out, b = (uintptr_t)start;
-
-	/* Keep the opaque extent at its owner. No dereference, writer validation
-	 * or authority is implied by this storage-only check. */
+	/* Check storage ranges before any authority or writer callback. */
 	return start != NULL && start == cluster_recovery_cold_start && out != NULL && bytes != 0
-		&& (a <= b ? b - a >= bytes : a - b >= sizeof(*start))
+		&& !cold_relmap_storage_overlap(out, bytes, start, sizeof(*start))
+		&& !cold_relmap_storage_overlap(out, bytes, start->debt_start.records,
+			(Size)start->debt_start.input_count * sizeof(*start->debt_start.records))
 		&& cold_relmap_output_distinct(start->inputs, out, bytes);
 }
 
@@ -1635,13 +1645,53 @@ ClusterColdRecoveryDebtControlCurrentV2(const struct ClusterRecoveryStartV1 *sta
 		&& cluster_recovery_cold_ctrc_replays_current(start, start->ctrc_observation_work, scope);
 }
 
+/* A comparison between two live copies misses a change made to both.
+ * The creator's census cut and the post-install file selection can also
+ * legitimately differ. Keep each original value in its own domain. */
+static bool
+cluster_recovery_cold_debt_roots_current(const struct ClusterRecoveryStartV1 *start,
+	const ClusterRecoveryDebtStartV2 *credential)
+{
+	return start == cluster_recovery_cold_start && !start->revoked && !credential->failed
+		&& start->inputs != NULL && start->inputs == cluster_recovery_cold_inputs
+		&& start->inputs->census_root_captured && start->ctrc_observation_complete
+		&& start->ctrc_observation_inputs == credential->scope
+		&& memcmp(&start->inputs->census_root, &credential->census_root,
+			sizeof(credential->census_root)) == 0
+		&& memcmp(&start->ctrc_observation_root, &credential->census_root,
+			sizeof(credential->census_root)) == 0
+		&& memcmp(&start->relmap_table, &credential->original_table,
+			sizeof(credential->original_table)) == 0;
+}
+
+static bool
+cluster_recovery_cold_debt_record_roots(const ClusterRecoveryCtrcReplaySetSourceV1 *source,
+	ClusterRecoveryDebtRecordRootsV2 *roots)
+{
+	uint16 thread = source->generation.source.claim.identity.origin_thread_id;
+
+	if (thread == 0 || source->input_owner.recovery_pin == NULL
+		|| source->input_owner.recovery_generation == 0 || source->replay_token.file_txn_seq == 0
+		|| source->replay_token.origin_thread_id != thread
+		|| source->replay_token.lifecycle != CLUSTER_CONTROL_ROOT_LIFECYCLE_RECOVERY_REQUIRED)
+		return false;
+	/* The original input validation matched the merge request against the
+	 * held IR guard. Obtain the COMPLETE record from its separate WALR owner. */
+	roots->request = source->replay_token;
+	roots->retained = cluster_wal_retention_pin_root_read_v1(source->input_owner.recovery_pin, thread);
+	return roots->retained.origin_thread_id == thread && roots->retained.file_txn_seq != 0
+		&& roots->retained.lifecycle == CLUSTER_CONTROL_ROOT_LIFECYCLE_RECOVERY_COMPLETE
+		&& memcmp(roots->retained.authority_uuid, roots->request.authority_uuid,
+			sizeof(roots->request.authority_uuid)) == 0;
+}
+
 /* Freeze the original input protections, not merely their current validity.
  * The existing by-value producer binds every selected generation to its
  * actual replay IR request and the continuous native WALR incarnation. No
  * ROOT access, protection acquisition or replacement happens in this walk. */
 static bool
 cluster_recovery_cold_debt_input_digest(const struct ClusterRecoveryStartV1 *start,
-	uint32 *out_count, uint8 out_sha256[PG_SHA256_DIGEST_LENGTH])
+	ClusterRecoveryDebtStartV2 *credential, bool capture, uint8 out_sha256[PG_SHA256_DIGEST_LENGTH])
 {
 	struct ClusterWalInputsV1 *scope;
 	pg_cryptohash_ctx *hash;
@@ -1649,13 +1699,23 @@ cluster_recovery_cold_debt_input_digest(const struct ClusterRecoveryStartV1 *sta
 	uint8 digest[PG_SHA256_DIGEST_LENGTH];
 	volatile bool valid = false;
 
-	if (!cluster_recovery_cold_ctrc_replays_actor())
+	if (!cluster_recovery_cold_ctrc_replays_actor()
+		|| !cluster_recovery_cold_debt_roots_current(start, credential))
 		return false;
 	scope = ClusterColdRecoveryCtrcScope(start, start->ctrc_observation_work);
-	if (scope == NULL || !cluster_wal_inputs_ctrc_replays_authorized_v1(scope))
+	if (scope == NULL || scope != credential->scope
+		|| !cluster_wal_inputs_ctrc_replays_authorized_v1(scope))
 		return false;
 	count = cluster_wal_inputs_count_v1(scope);
 	if (count == 0 || count > CLUSTER_WAL_INPUTS_MAX)
+		return false;
+	if (capture) {
+		credential->records = MemoryContextAllocExtended(TopMemoryContext,
+			(Size)count * sizeof(*credential->records), MCXT_ALLOC_NO_OOM | MCXT_ALLOC_ZERO);
+		if (credential->records == NULL)
+			return false;
+		credential->input_count = count;
+	} else if (credential->records == NULL || credential->input_count != count)
 		return false;
 	hash = pg_cryptohash_create(PG_SHA256);
 	if (hash == NULL)
@@ -1667,13 +1727,23 @@ cluster_recovery_cold_debt_input_digest(const struct ClusterRecoveryStartV1 *sta
 				|| pg_cryptohash_update(hash, (const uint8 *)&count, sizeof(count)) < 0)
 				break;
 			for (uint32 i = 0; i < count; i++) {
+				ClusterRecoveryDebtRecordRootsV2 roots;
 				ClusterRecoveryCtrcReplaySetSourceV1 source
 					= cluster_wal_inputs_ctrc_generation_v1(scope, i);
 
 				if (source.scope != scope || source.ir_request_id == 0
 					|| source.generation_count != count || source.generation_index != i
 					|| !cluster_wal_inputs_ctrc_replays_source_current_v1(&source)
+					|| !cluster_recovery_cold_debt_record_roots(&source, &roots)
 					|| pg_cryptohash_update(hash, (const uint8 *)&source, sizeof(source)) < 0)
+					break;
+				if (capture) {
+					credential->records[i] = roots;
+					if (i == 0)
+						credential->selected_root = source.root;
+				} else if (memcmp(&credential->records[i], &roots, sizeof(roots)) != 0)
+					break;
+				if (memcmp(&credential->selected_root, &source.root, sizeof(source.root)) != 0)
 					break;
 				if (i + 1 == count)
 					valid = true;
@@ -1684,7 +1754,8 @@ cluster_recovery_cold_debt_input_digest(const struct ClusterRecoveryStartV1 *sta
 				&& cluster_wal_inputs_ctrc_replays_authorized_v1(scope)
 				&& cluster_wal_inputs_count_v1(scope) == count
 				&& cluster_recovery_cold_ctrc_replays_actor()
-				&& pg_cryptohash_final(hash, digest, sizeof(digest)) == 0;
+				&& pg_cryptohash_final(hash, digest, sizeof(digest)) == 0
+				&& cluster_recovery_cold_debt_roots_current(start, credential);
 		} while (0);
 	}
 	PG_FINALLY();
@@ -1694,7 +1765,6 @@ cluster_recovery_cold_debt_input_digest(const struct ClusterRecoveryStartV1 *sta
 	PG_END_TRY();
 	if (!valid)
 		return false;
-	*out_count = count;
 	memcpy(out_sha256, digest, sizeof(digest));
 	return true;
 }
@@ -1705,7 +1775,7 @@ ClusterColdRecoveryDebtBeginV2(const struct ClusterRecoveryStartV1 *start,
 {
 	struct ClusterRecoveryStartV1 *state;
 	ClusterRecoveryDebtStartV2 *credential;
-	uint32 confirmed_count;
+	ClusterControlRelmapReferenceV2 selected;
 	uint8 confirmed_sha256[PG_SHA256_DIGEST_LENGTH];
 	volatile bool accepted = false;
 
@@ -1726,17 +1796,20 @@ ClusterColdRecoveryDebtBeginV2(const struct ClusterRecoveryStartV1 *start,
 	credential->start = start;
 	credential->selection = selection;
 	credential->cf_sequence = cluster_cf_attempt_sequence();
+	credential->scope = start->ctrc_observation_inputs;
+	credential->census_root = start->ctrc_observation_root;
+	credential->original_table = start->relmap_table;
 	PG_TRY();
 	{
 		accepted = credential->cf_sequence != 0
 			&& cluster_recovery_cold_debt_input_digest(start,
-				&credential->input_count, credential->input_sha256)
+				credential, true, credential->input_sha256)
 			&& ClusterColdRecoveryDebtControlCurrentV2(start, selection)
-			&& cluster_control_root_relmap_selection_reference_v4(selection, &credential->baseline)
+			&& cluster_control_root_relmap_selection_reference_v4(selection, &selected)
+			&& memcmp(&selected, &credential->original_table.control, sizeof(selected)) == 0
 			&& credential->cf_sequence == cluster_cf_attempt_sequence()
 			&& ClusterColdRecoveryDebtControlCurrentV2(start, selection)
-			&& cluster_recovery_cold_debt_input_digest(start, &confirmed_count, confirmed_sha256)
-			&& confirmed_count == credential->input_count
+			&& cluster_recovery_cold_debt_input_digest(start, credential, false, confirmed_sha256)
 			&& memcmp(confirmed_sha256, credential->input_sha256, sizeof(confirmed_sha256)) == 0
 			&& credential->cf_sequence == cluster_cf_attempt_sequence();
 	}
@@ -1761,7 +1834,6 @@ ClusterColdRecoveryDebtCurrentV2(const struct ClusterRecoveryStartV1 *start,
 {
 	ClusterControlRelmapReferenceV2 selected;
 	ClusterRecoveryDebtStartV2 *state;
-	uint32 count, confirmed_count;
 	uint8 digest[PG_SHA256_DIGEST_LENGTH], confirmed[PG_SHA256_DIGEST_LENGTH];
 	volatile bool current = false;
 
@@ -1776,15 +1848,14 @@ ClusterColdRecoveryDebtCurrentV2(const struct ClusterRecoveryStartV1 *start,
 	state = &cluster_recovery_cold_start->debt_start;
 	PG_TRY();
 	{
-		current = cluster_recovery_cold_debt_input_digest(start, &count, digest)
-			&& count == credential->input_count
+		current = cluster_recovery_cold_debt_input_digest(start, state, false, digest)
 			&& memcmp(digest, credential->input_sha256, sizeof(digest)) == 0
 			&& ClusterColdRecoveryDebtControlCurrentV2(start, credential->selection)
 			&& cluster_control_root_relmap_selection_reference_v4(credential->selection, &selected)
-			&& memcmp(&selected, &credential->baseline, sizeof(selected)) == 0
+			&& memcmp(&selected, &credential->original_table.control, sizeof(selected)) == 0
 			&& credential->cf_sequence == cluster_cf_attempt_sequence()
-			&& cluster_recovery_cold_debt_input_digest(start, &confirmed_count, confirmed)
-			&& confirmed_count == count && memcmp(confirmed, digest, sizeof(digest)) == 0
+			&& cluster_recovery_cold_debt_input_digest(start, state, false, confirmed)
+			&& memcmp(confirmed, digest, sizeof(digest)) == 0
 			&& credential->cf_sequence == cluster_cf_attempt_sequence();
 	}
 	PG_CATCH();
@@ -1822,9 +1893,9 @@ cluster_recovery_cold_debt_readback_binding(const struct ClusterRecoveryStartV1 
 		return false;
 	table.borrowed = original.borrowed = 0;
 	if (memcmp(&table, &original, sizeof(table)) != 0
-		|| memcmp(&original.control, &credential->baseline, sizeof(credential->baseline)) != 0
+		|| memcmp(&original.control, &credential->original_table.control, sizeof(original.control)) != 0
 		|| !cluster_control_root_relmap_selection_reference_v4(credential->selection, &selected)
-		|| memcmp(&selected, &credential->baseline, sizeof(selected)) != 0
+		|| memcmp(&selected, &credential->original_table.control, sizeof(selected)) != 0
 		|| !cluster_control_root_debt_transition_get_v2(transition, view)
 		|| view->start != start || view->selection != credential->selection
 		|| view->cf_sequence != credential->cf_sequence
@@ -1839,7 +1910,7 @@ cluster_recovery_cold_debt_readback_binding(const struct ClusterRecoveryStartV1 
 		matched = pg_cryptohash_init(hash) == 0
 			&& pg_cryptohash_update(hash, view->before_root, view->root_pair_bytes) == 0
 			&& pg_cryptohash_final(hash, digest, sizeof(digest)) == 0
-			&& memcmp(digest, credential->baseline.root_pair_sha256, sizeof(digest)) == 0;
+			&& memcmp(digest, credential->original_table.control.root_pair_sha256, sizeof(digest)) == 0;
 	}
 	PG_FINALLY();
 	{
@@ -1856,7 +1927,6 @@ ClusterColdRecoveryDebtReadbackV2(const struct ClusterRecoveryStartV1 *start,
 {
 	ClusterRecoveryDebtStartV2 *state;
 	ClusterControlDebtTransitionViewV2 view, confirmed;
-	uint32 count;
 	uint8 digest[PG_SHA256_DIGEST_LENGTH];
 	volatile bool current = false;
 
@@ -1879,15 +1949,13 @@ ClusterColdRecoveryDebtReadbackV2(const struct ClusterRecoveryStartV1 *start,
 	PG_TRY();
 	{
 		current = transition != NULL && global_directory >= 0 && byte_budget != 0
-			&& cluster_recovery_cold_debt_input_digest(start, &count, digest)
-			&& count == credential->input_count
+			&& cluster_recovery_cold_debt_input_digest(start, state, false, digest)
 			&& memcmp(digest, credential->input_sha256, sizeof(digest)) == 0
 			&& cluster_recovery_cold_debt_readback_binding(start, credential, transition, &view)
 			&& cluster_control_root_debt_transition_readback_v2(transition, global_directory, byte_budget)
 			&& cluster_recovery_cold_debt_readback_binding(start, credential, transition, &confirmed)
 			&& memcmp(&view, &confirmed, sizeof(view)) == 0
-			&& cluster_recovery_cold_debt_input_digest(start, &count, digest)
-			&& count == credential->input_count
+			&& cluster_recovery_cold_debt_input_digest(start, state, false, digest)
 			&& memcmp(digest, credential->input_sha256, sizeof(digest)) == 0
 			&& !state->failed && cluster_recovery_cold_ctrc_replays_actor()
 			&& cluster_cf_held_is_clusterwide(ExclusiveLock)
