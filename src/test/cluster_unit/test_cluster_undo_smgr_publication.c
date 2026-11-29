@@ -20,6 +20,7 @@
 #include "cluster/storage/cluster_undo_alloc.h"
 #include "cluster/cluster_undo_capacity.h"
 #include "cluster/cluster_tt_inventory.h"
+#include "cluster/cluster_tt_durable.h"
 #include "access/transam.h"
 #include "storage/ipc.h"
 #include "storage/lwlock.h"
@@ -140,6 +141,7 @@ static bool redo_race_create;
 static int redo_failed_fd = -1;
 static bool redo_extend_error;
 static bool redo_throw_on_extend;
+static bool redo_throw_on_write;
 static unsigned redo_extend_calls;
 static int fsync_fail_on_call = 0;
 static bool pwrite_forced_error = false;
@@ -330,6 +332,10 @@ test_product_pwrite(int fd, const void *buf, size_t nbytes, off_t offset)
 		UT_ASSERT_EQ(offset, 0);
 		header_writes++;
 	}
+	if (redo_throw_on_write) {
+		redo_failed_fd = fd;
+		pg_re_throw();
+	}
 	if (pwrite_forced_error) {
 		errno = EIO;
 		return -1;
@@ -452,6 +458,10 @@ test_redo_sync_directory(const char *path, bool is_dir)
 #undef ereport
 #define ereport(level, rest) siglongjmp(*PG_exception_stack, 1)
 #include "test_cluster_undo_lifecycle_native.inc"
+#define cluster_tt_durable_count_redo_apply() ((void)0)
+static const UBA InvalidUbaVal = InvalidUba_init;
+#include "test_cluster_undo_bind_native.inc"
+#undef cluster_tt_durable_count_redo_apply
 #pragma pop_macro("ereport")
 #undef fsync_fname
 #undef build_undo_segment_path
@@ -1554,6 +1564,112 @@ make_provision_image(uint32 segment, uint8 owner, PGAlignedBlock *page)
 /* Use the same held segment-1 read across mutations on segment 2. Also
  * stage slot 0 of an existing target to distinguish global invalidation
  * from actually removing the target's stale candidate. */
+UT_TEST(test_transaction_slot_redo_invalidates_inventory_only_on_write)
+{
+	enum { BIND, LEGACY_COMMIT, EXACT_COMMIT };
+	enum { APPLY, SHORT_WRITE, WRITE_ERROR, SYNC_ERROR, WRITE_EXCEPTION, CONFLICT, ALREADY };
+	static const struct {
+		int operation;
+		int outcome;
+	} cases[] = { { BIND, APPLY },
+				  { LEGACY_COMMIT, APPLY },
+				  { EXACT_COMMIT, APPLY },
+				  { BIND, SHORT_WRITE },
+				  { BIND, WRITE_ERROR },
+				  { EXACT_COMMIT, SYNC_ERROR },
+				  { LEGACY_COMMIT, WRITE_EXCEPTION },
+				  { EXACT_COMMIT, CONFLICT },
+				  { BIND, ALREADY } };
+
+	for (size_t i = 0; i < lengthof(cases); i++) {
+		int operation = cases[i].operation, outcome = cases[i].outcome;
+		bool writes = outcome != CONFLICT && outcome != ALREADY;
+		ClusterTTInventoryColdRead read = { 0 };
+		ClusterTTInventoryWrite writer = { 0 };
+		ClusterTTInventoryImageKey key = { 0 };
+		PGAlignedBlock prior, copy;
+		char old_path[MAXPGPATH], target[MAXPGPATH];
+		TTSlot slot;
+		uint64 sequence, before;
+		volatile bool caught = false;
+
+		initialize_cold_inventory_file(old_path);
+		initialize_inventory_segment(2, &key, &prior, target);
+		redo_open_intent = key.scope.root.intent;
+		UT_ASSERT(cluster_tt_inventory_begin(&key, &writer));
+		UT_ASSERT(cluster_tt_inventory_finish(&writer, &key, &prior));
+		UT_ASSERT(cluster_tt_inventory_candidate(&key, 0, 701, &slot, &sequence));
+		UT_ASSERT(cluster_undo_smgr_begin_cold_inventory(&observed_key.scope.root, 1,
+														 &observed_key.generation, &read));
+		UT_ASSERT(cluster_undo_smgr_read_block(redo_open_intent, 1, 1, 0, copy.data));
+
+		before = cluster_tt_inventory_cold_sequence(&observed_key);
+		lifecycle_applies = 0;
+		header_writes = 0;
+		header_write_expected = true;
+		observe_file_writer = writes;
+		pwrite_half = outcome == SHORT_WRITE;
+		pwrite_forced_error = outcome == WRITE_ERROR;
+		redo_throw_on_write = outcome == WRITE_EXCEPTION;
+		if (outcome == SYNC_ERROR)
+			fsync_fail_on_call = fsync_calls + 1;
+		PG_TRY();
+		{
+			if (operation == BIND) {
+				if (outcome == ALREADY)
+					cluster_tt_durable_redo_bind_slot(1, 2, 0, 0, 0, 701);
+				else
+					cluster_tt_durable_redo_bind_slot(1, 2, 0, 3, 0, 702);
+			} else if (operation == LEGACY_COMMIT)
+				cluster_tt_durable_redo_stamp_slot(1, 2, 0, 0, 701, 804);
+			else
+				cluster_tt_durable_redo_stamp_slot_exact(1, 2, 0, 0, 0,
+														 outcome == CONFLICT ? 703 : 701, 804);
+		}
+		PG_CATCH();
+		{
+			caught = true;
+		}
+		PG_END_TRY();
+		header_write_expected = observe_file_writer = pwrite_half = redo_throw_on_write = false;
+		pwrite_forced_error = false;
+		if (outcome == WRITE_EXCEPTION) {
+			UT_ASSERT_EQ(fcntl(redo_failed_fd, F_GETFD), -1);
+			UT_ASSERT_EQ(errno, EBADF);
+			redo_failed_fd = -1;
+		}
+		fsync_fail_on_call = 0;
+		UT_ASSERT(!header_locked);
+		UT_ASSERT_EQ(caught, outcome != APPLY && outcome != ALREADY);
+		UT_ASSERT_EQ(lifecycle_applies, outcome == APPLY);
+		UT_ASSERT_EQ(header_writes, writes);
+		UT_ASSERT(cluster_tt_inventory_cold_sequence(&observed_key) != UINT64_MAX);
+		UT_ASSERT_EQ(cluster_tt_inventory_cold_sequence(&observed_key) != before, writes);
+		/* ALREADY uses the managed FD to sync segment 2, replacing the
+		 * descriptor captured for the detached read of segment 1. */
+		UT_ASSERT_EQ(cluster_undo_smgr_finish_cold_inventory(&read, &observed_key.scope.root,
+															 &observed_key.generation, &copy),
+					 outcome == CONFLICT);
+		UT_ASSERT_EQ(cluster_tt_inventory_candidate(&key, 0, 701, &slot, &sequence), !writes);
+		if (outcome == APPLY) {
+			PGAlignedBlock disk;
+			int fd = open(target, O_RDONLY);
+			UT_ASSERT(fd >= 0);
+			UT_ASSERT_EQ(pread(fd, disk.data, BLCKSZ, 0), BLCKSZ);
+			UT_ASSERT_EQ(close(fd), 0);
+			UT_ASSERT(cluster_undo_segment_header_integrity(disk.data)
+					  == CLUSTER_UNDO_HEADER_VALID);
+			slot = ((UndoSegmentHeaderData *)disk.data)->tt_slots[operation == BIND ? 3 : 0];
+			UT_ASSERT_EQ(slot.xid, operation == BIND ? 702 : 701);
+			UT_ASSERT_EQ(slot.status, operation == BIND ? TT_SLOT_ACTIVE : TT_SLOT_COMMITTED);
+			UT_ASSERT_EQ(slot.commit_scn, operation == BIND ? InvalidScn : 804);
+		}
+		cluster_undo_smgr_fd_cache_reset();
+		remove_if_present(target);
+		remove_if_present(old_path);
+	}
+}
+
 UT_TEST(test_redo_segment_lifecycle_brackets_file_changes)
 {
 	enum { NEW_FILE, EXISTING, STALE, BAD_SOURCE, FILE_SYNC_ERROR, DIR_SYNC_ERROR };
@@ -2543,7 +2659,8 @@ main(void)
 
 	UT_ASSERT_NOT_NULL(mkdtemp(template));
 	strlcpy(publication_dir, template, sizeof(publication_dir));
-	UT_PLAN(50);
+	UT_PLAN(51);
+	UT_RUN(test_transaction_slot_redo_invalidates_inventory_only_on_write);
 	UT_RUN(test_redo_segment_lifecycle_brackets_file_changes);
 	UT_RUN(test_redo_first_touch_rejects_path_change_and_retires_on_error);
 	UT_RUN(test_redo_first_touch_invalidates_detached_reads_before_creation);

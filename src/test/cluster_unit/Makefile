@@ -4609,8 +4609,9 @@ test_cluster_undo_lifecycle_native.inc: $(top_srcdir)/src/backend/cluster/storag
 	mv $@.tmp $@
 
 test_cluster_undo_bind_native.inc: $(top_srcdir)/src/backend/cluster/storage/cluster_undo_xlog.c Makefile
-	awk '/^cluster_tt_durable_redo_(bind_slot|stamp_slot|stamp_slot_exact)\(/ { print "void"; emit=1; found++ } \
-	     emit { print } /^}/ { emit=0 } END { if (found != 3) exit 1 }' $< > $@.tmp
+	awk '/^redo_write_tt_header\(/ { print "static void"; emit=1; helpers++ } \
+	     /^cluster_tt_durable_redo_(bind_slot|stamp_slot|stamp_slot_exact)\(/ { print "void"; emit=1; found++ } \
+	     emit { print } /^}/ { emit=0 } END { if (found != 3 || helpers != 1) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
 test_cluster_undo_header_identity.inc: $(top_srcdir)/src/backend/cluster/storage/cluster_undo_alloc.c Makefile
@@ -10318,9 +10319,10 @@ test_cluster_tt_checkpoint_wait.inc: $(top_srcdir)/src/backend/access/transam/xl
 
 test_cluster_tt_checkpoint_redo.inc: $(top_srcdir)/src/backend/cluster/storage/cluster_undo_xlog.c Makefile
 	awk '/^build_undo_segment_path\(/ { print "static int"; emit=1; paths++ } \
+	     /^redo_write_tt_header\(/ { print "static void"; emit=1; helpers++ } \
 	     /^cluster_tt_durable_redo_stamp_slot_exact\(/ { print "void"; emit=1; stamps++ } \
 	     emit { print } emit && /^}/ { emit=0 } \
-	     END { if (paths != 1 || stamps != 1 || emit) exit 1 }' $< > $@.tmp
+	     END { if (paths != 1 || stamps != 1 || helpers != 1 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
 test_cluster_tt_checkpoint_native: test_cluster_tt_checkpoint_native.inc test_cluster_space_commit_emit.inc test_cluster_side_xact_xactdesc.o
@@ -10382,7 +10384,7 @@ test_cluster_undo_redo_open_native.inc: $(top_srcdir)/src/backend/cluster/storag
 # Spec 8.4A P3 first publication: the fixture includes the real smgr source
 # and runs typed final-path/no-replace behavior against a private temp dir.
 test_cluster_undo_smgr_publication: test_cluster_undo_smgr_publication.c unit_test.h \
-		test_cluster_undo_redo_open_native.inc test_cluster_undo_lifecycle_native.inc \
+		test_cluster_undo_redo_open_native.inc test_cluster_undo_lifecycle_native.inc test_cluster_undo_bind_native.inc \
 		$(top_srcdir)/src/backend/cluster/storage/cluster_undo_smgr.c \
 		$(top_srcdir)/src/include/cluster/cluster_undo_smgr.h test_cluster_smgr_inventory_slot.o \
 		$(CLUSTER_UNDO_ROOT_DESCRIPTOR_O) cluster_unit_page_checksum.o \

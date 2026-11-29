@@ -855,6 +855,56 @@ cluster_undo_redo_segment_init(const ClusterUndoDecoded *decoded, const uint8 *p
 static const UBA InvalidUbaVal = InvalidUba_init;
 
 /*
+ * The caller holds the header lock and owns fd. An attempted write makes
+ * the staged inventory stale even if the kernel only writes part of the
+ * page. Keep the writer registered through fsync. On failure, release both
+ * resources before propagating the error; on success the caller owns them.
+ */
+static void
+redo_write_tt_header(ClusterUndoPathIntent intent, uint8 instance, uint32 segment_id, int fd,
+					 uint32 acquired_slot, const char *page, const char *path,
+					 const char *operation)
+{
+	volatile ClusterTTInventoryFlush writer = { 0 };
+	volatile bool synced = false;
+	ssize_t written;
+
+	PG_TRY();
+	{
+		cluster_undo_smgr_begin_redo_header(intent, segment_id, instance,
+											(ClusterTTInventoryFlush *)&writer);
+		written = pg_pwrite(fd, page, BLCKSZ, 0);
+		synced = written == BLCKSZ && pg_fsync(fd) == 0;
+	}
+	PG_FINALLY();
+	{
+		int saved_errno = errno;
+
+		if (!synced) {
+			cluster_undo_block0_header_write_unlock(acquired_slot);
+			(void)close(fd);
+		}
+		cluster_undo_smgr_finish_inventory_header((ClusterTTInventoryFlush *)&writer, NULL, NULL,
+												  NULL);
+		errno = saved_errno;
+	}
+	PG_END_TRY();
+	if (written < 0)
+		ereport(PANIC, (errcode_for_file_access(),
+						errmsg("could not write undo segment \"%s\" during %s redo: %m", path,
+							   operation)));
+	if (written != BLCKSZ)
+		ereport(PANIC,
+				(errcode_for_file_access(),
+				 errmsg("could not write undo segment \"%s\" during %s redo: wrote %zd of %d bytes",
+						path, operation, written, BLCKSZ)));
+	if (!synced)
+		ereport(PANIC, (errcode_for_file_access(),
+						errmsg("could not fsync undo segment \"%s\" during %s redo: %m", path,
+							   operation)));
+}
+
+/*
  * Replay one exact canonical ACTIVE binding.  Unlike the historical terminal
  * last-writer table, BIND never overwrites a same-incarnation different xid.
  * Segment generation orders stale records; an equal-generation collision is
@@ -867,6 +917,7 @@ cluster_tt_durable_redo_bind_slot(uint8 instance, uint32 segment_id, uint32 segm
 								  uint16 slot_offset, uint16 wrap, TransactionId xid)
 {
 	char path[MAXPGPATH];
+	ClusterUndoPathIntent intent;
 	int fd;
 	uint32 acquired_slot = UINT32_MAX;
 	PGAlignedBlock blockbuf, prepared;
@@ -881,9 +932,8 @@ cluster_tt_durable_redo_bind_slot(uint8 instance, uint32 segment_id, uint32 segm
 		|| (uint8)(((segment_id - 1) / CLUSTER_UNDO_SEGS_PER_INSTANCE) + 1) != instance)
 		ereport(PANIC, (errcode(ERRCODE_DATA_CORRUPTED),
 						errmsg("invalid canonical TT ACTIVE identity during redo")));
-	if (build_undo_segment_path(cluster_undo_recovery_intent_for_owner(instance), instance,
-								segment_id, path, sizeof(path))
-		!= 0)
+	intent = cluster_undo_recovery_intent_for_owner(instance);
+	if (build_undo_segment_path(intent, instance, segment_id, path, sizeof(path)) != 0)
 		ereport(PANIC, (errmsg("undo segment path too long for TT ACTIVE redo: instance=%u seg=%u",
 							   instance, segment_id)));
 
@@ -958,26 +1008,8 @@ cluster_tt_durable_redo_bind_slot(uint8 instance, uint32 segment_id, uint32 segm
 			close(fd);
 			ereport(PANIC, (errmsg("could not checksum TT ACTIVE redo header")));
 		}
-		if (pg_pwrite(fd, prepared.data, BLCKSZ, 0) != BLCKSZ) {
-			int save_errno = errno;
-
-			cluster_undo_block0_header_write_unlock(acquired_slot);
-			close(fd);
-			errno = save_errno;
-			ereport(PANIC,
-					(errcode_for_file_access(),
-					 errmsg("could not write undo segment \"%s\" TT ACTIVE slot: %m", path)));
-		}
-		if (pg_fsync(fd) != 0) {
-			int save_errno = errno;
-
-			cluster_undo_block0_header_write_unlock(acquired_slot);
-			close(fd);
-			errno = save_errno;
-			ereport(PANIC,
-					(errcode_for_file_access(),
-					 errmsg("could not fsync undo segment \"%s\" after TT ACTIVE redo: %m", path)));
-		}
+		redo_write_tt_header(intent, instance, segment_id, fd, acquired_slot, prepared.data, path,
+							 "TT ACTIVE");
 		cluster_vis_bump_recovery_undo_redo_applies();
 		break;
 	case CLUSTER_UNDO_HEADER_BLOCKED:
@@ -1035,6 +1067,7 @@ cluster_tt_durable_redo_stamp_slot(uint8 instance, uint32 segment_id, uint16 slo
 								   uint16 wrap, TransactionId xid, SCN commit_scn)
 {
 	char path[MAXPGPATH];
+	ClusterUndoPathIntent intent;
 	int fd;
 	uint32 acquired_slot = UINT32_MAX;
 	PGAlignedBlock blockbuf;
@@ -1046,9 +1079,8 @@ cluster_tt_durable_redo_stamp_slot(uint8 instance, uint32 segment_id, uint16 slo
 		ereport(PANIC, (errmsg("TT slot commit redo: slot_offset %u out of range (max %d)",
 							   slot_offset, TT_SLOTS_PER_SEGMENT - 1)));
 
-	if (build_undo_segment_path(cluster_undo_recovery_intent_for_owner(instance), instance,
-								segment_id, path, sizeof(path))
-		!= 0)
+	intent = cluster_undo_recovery_intent_for_owner(instance);
+	if (build_undo_segment_path(intent, instance, segment_id, path, sizeof(path)) != 0)
 		ereport(PANIC,
 				(errmsg("undo segment path too long: instance=%u seg=%u", instance, segment_id)));
 
@@ -1113,8 +1145,6 @@ cluster_tt_durable_redo_stamp_slot(uint8 instance, uint32 segment_id, uint16 slo
 		cluster_vis_bump_recovery_undo_redo_skips(); /* spec-3.16 D5 */
 		break;
 	case CLUSTER_TT_REDO_APPLY: {
-		ssize_t written;
-
 		/* overwrite (recycle-then-commit) or idempotent same-owner. */
 		slot->xid = xid;
 		slot->wrap = wrap;
@@ -1128,28 +1158,8 @@ cluster_tt_durable_redo_stamp_slot(uint8 instance, uint32 segment_id, uint16 slo
 			close(fd);
 			ereport(PANIC, (errmsg("could not checksum TT/undo redo header")));
 		}
-		written = pg_pwrite(fd, blockbuf.data, BLCKSZ, 0);
-		if (written != BLCKSZ) {
-			int save_errno = errno;
-
-			cluster_undo_block0_header_write_unlock(acquired_slot);
-			close(fd);
-			errno = save_errno;
-			ereport(PANIC, (errcode_for_file_access(),
-							errmsg("could not write undo segment \"%s\" TT slot commit: "
-								   "wrote %zd of %d bytes",
-								   path, written, BLCKSZ)));
-		}
-		if (pg_fsync(fd) != 0) {
-			int save_errno = errno;
-
-			cluster_undo_block0_header_write_unlock(acquired_slot);
-			close(fd);
-			errno = save_errno;
-			ereport(PANIC,
-					(errcode_for_file_access(),
-					 errmsg("could not fsync undo segment \"%s\" after TT slot commit: %m", path)));
-		}
+		redo_write_tt_header(intent, instance, segment_id, fd, acquired_slot, blockbuf.data, path,
+							 "TT slot commit");
 		cluster_tt_durable_count_redo_apply();		   /* spec-3.11 D8 observability */
 		cluster_vis_bump_recovery_undo_redo_applies(); /* spec-3.16 D5 */
 		break;
@@ -1168,6 +1178,7 @@ cluster_tt_durable_redo_stamp_slot_exact(uint8 instance, uint32 segment_id,
 										 TransactionId xid, SCN commit_scn)
 {
 	char path[MAXPGPATH];
+	ClusterUndoPathIntent intent;
 	int fd;
 	uint32 acquired_slot = UINT32_MAX;
 	PGAlignedBlock blockbuf;
@@ -1180,9 +1191,8 @@ cluster_tt_durable_redo_stamp_slot_exact(uint8 instance, uint32 segment_id,
 		|| !TransactionIdIsNormal(xid) || !SCN_VALID(commit_scn))
 		ereport(PANIC, (errcode(ERRCODE_DATA_CORRUPTED),
 						errmsg("invalid exact canonical TT commit redo identity")));
-	if (build_undo_segment_path(cluster_undo_recovery_intent_for_owner(instance), instance,
-								segment_id, path, sizeof(path))
-		!= 0)
+	intent = cluster_undo_recovery_intent_for_owner(instance);
+	if (build_undo_segment_path(intent, instance, segment_id, path, sizeof(path)) != 0)
 		ereport(PANIC,
 				(errmsg("undo segment path too long: instance=%u seg=%u", instance, segment_id)));
 
@@ -1241,38 +1251,13 @@ cluster_tt_durable_redo_stamp_slot_exact(uint8 instance, uint32 segment_id,
 		if (decision == CLUSTER_UNDO_HEADER_SKIP_STALE)
 			cluster_vis_bump_recovery_undo_redo_skips();
 	} else if (decision == CLUSTER_UNDO_HEADER_APPLY) {
-		ssize_t written;
-
 		if (!cluster_undo_segment_header_seal(blockbuf.data)) {
 			cluster_undo_block0_header_write_unlock(acquired_slot);
 			close(fd);
 			ereport(PANIC, (errmsg("could not checksum TT/undo redo header")));
 		}
-		written = pg_pwrite(fd, blockbuf.data, BLCKSZ, 0);
-		if (written != BLCKSZ) {
-			int save_errno = errno;
-
-			cluster_undo_block0_header_write_unlock(acquired_slot);
-			close(fd);
-			errno = save_errno;
-			ereport(
-				PANIC,
-				(errcode_for_file_access(),
-				 errmsg(
-					 "could not write undo segment \"%s\" exact TT commit: wrote %zd of %d bytes",
-					 path, written, BLCKSZ)));
-		}
-		if (pg_fsync(fd) != 0) {
-			int save_errno = errno;
-
-			cluster_undo_block0_header_write_unlock(acquired_slot);
-			close(fd);
-			errno = save_errno;
-			ereport(PANIC,
-					(errcode_for_file_access(),
-					 errmsg("could not fsync undo segment \"%s\" after exact TT commit redo: %m",
-							path)));
-		}
+		redo_write_tt_header(intent, instance, segment_id, fd, acquired_slot, blockbuf.data, path,
+							 "exact TT commit");
 		cluster_tt_durable_count_redo_apply();
 		cluster_vis_bump_recovery_undo_redo_applies();
 	} else {
