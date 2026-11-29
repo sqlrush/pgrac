@@ -11,6 +11,7 @@
 #include "cluster/cluster_wal_writer.h"
 #include "cluster/cluster_config_members.h"
 #include "cluster/cluster_recovery_merge.h"
+#include "cluster/cluster_recovery_debt_internal.h"
 #include "cluster/cluster_reconfig.h"
 #include "cluster/cluster_recovery_duty.h"
 #include "cluster/cluster_wal_inputs.h"
@@ -2000,8 +2001,18 @@ cluster_wal_read_pin_owner_current_v1(const ClusterWalReadPinOwnerV1 *owner)
 	return owner->generation == input_pin_generation
 		   && cluster_wal_read_pin_covers_v1(owner->pin, 1);
 }
+/* This pre-prepare fixture never owns an adopted debt projection. */
 ClusterControlRootResult
-cluster_control_root_v3_read_control_locked(const uint8 uuid[16], uint64 system_id,
+cluster_control_debt_read_inputs_locked_v2(const ClusterRecoveryDebtProjectionV2 *projection,
+	const uint8 uuid[16], uint64 system, ControlRootImage *root, ControlFileData *common,
+	ClusterControlRootFileToken *token)
+{
+	UT_ASSERT(false);
+	return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+}
+
+ClusterControlRootResult
+cluster_control_root_read_wal_inputs_locked(const uint8 uuid[16], uint64 system_id,
 											ControlRootImage *root, ControlFileData *common,
 											ClusterControlRootFileToken *token)
 {

@@ -286,6 +286,12 @@ typedef struct ClusterControlRootFileToken {
 	uint8 image_sha256[32];
 } ClusterControlRootFileToken;
 
+/* Observe one complete ROOTv4 image against independently supplied storage
+ * identity. The token covers the physical image including its registry
+ * reference. It does not establish selection, durability or ownership. */
+extern bool cluster_control_root_registry_file_token_v4(const uint8 *bytes, Size length,
+	const uint8 storage_uuid[16], uint64 system_identifier, ClusterControlRootFileToken *out);
+
 /* PGRAC: original LMON consumes the durable PGSA OPEN and its exact PGRD
  * (CLUSTER_UNDO_ROOT_DESCRIPTOR_BYTES bytes). The live OPEN_APPLIED/formation
  * owners are rechecked here; caller bytes alone never authorize publication.

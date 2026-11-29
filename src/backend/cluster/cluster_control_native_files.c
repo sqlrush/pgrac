@@ -8,6 +8,7 @@
 #include "cluster/cluster_cf_enqueue.h"
 #include "cluster/cluster_recovery_format.h"
 #include "cluster/cluster_control_native_files.h"
+#include "cluster/cluster_recovery_debt_internal.h"
 #include "cluster/cluster_shmem.h"
 #include "cluster/cluster_guc.h"
 #include "cluster/cluster_wal_thread.h"
@@ -750,6 +751,22 @@ cluster_control_native_files_preregister_locked_v2(const ClusterSharedConfigRef 
 												   uint64 first, uint64 last)
 {
 	return native_publish(expected, budget, startup, true, origin, first, last);
+}
+
+/* New control reference, same identities and no removal. Preserve the native
+ * table's existing rule that a changed generation cannot strand borrowers. */
+bool
+cluster_control_native_files_accept_debt_v2(ClusterRecoveryDebtTransferV2 *w)
+{
+	bool ok;
+
+	if (!native_files || !ClusterColdRecoveryDebtCollectingV2(w))
+		return false;
+	SpinLockAcquire(&native_files->lock);
+	ok = !native_files->publishing && native_files->borrowed == 0
+		&& ClusterColdRecoveryDebtFinishLockedV2(w, &native_files->banks[native_files->active].info);
+	SpinLockRelease(&native_files->lock);
+	return ok;
 }
 
 /* Control producer alias check; no table state or authority is observed. */

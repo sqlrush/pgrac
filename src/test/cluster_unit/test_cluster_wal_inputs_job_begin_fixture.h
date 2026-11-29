@@ -66,7 +66,7 @@ GetSystemIdentifier(void)
 }
 
 ClusterControlRootResult
-cluster_control_root_v3_read_control_locked(const uint8 uuid[16], uint64 system_identifier,
+cluster_control_root_read_wal_inputs_locked(const uint8 uuid[16], uint64 system_identifier,
 	ControlRootImage *root, ControlFileData *common, ClusterControlRootFileToken *token)
 {
 	UT_ASSERT(cluster_cf_held_is_clusterwide(ShareLock));

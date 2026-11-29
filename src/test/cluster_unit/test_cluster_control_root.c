@@ -67,6 +67,8 @@
 #include "utils/wait_event.h"
 
 #include "../../backend/cluster/cluster_control_root_private.h"
+#include "../../backend/cluster/cluster_control_root_registry_private.h"
+#include "catalog/pg_tablespace_d.h"
 #include "../../backend/cluster/cluster_control_bootstrap_private.h"
 #include "../../backend/cluster/cluster_recovery_anchor_private.h"
 #include "../../backend/cluster/cluster_wal_inputs_job_private.h"
@@ -816,7 +818,7 @@ HandleStartupProcInterrupts(void)
 bool
 LWLockHeldByMe(LWLock *lock)
 {
-	UT_ASSERT(lock == ControlFileLock);
+	UT_ASSERT(lock == ControlFileLock || lock == RelationMappingLock);
 	return false;
 }
 
@@ -5308,6 +5310,13 @@ UT_TEST(test_startup_encoder_matches_literal_phases_without_publishing)
 		UT_ASSERT_EQ(
 			cluster_control_root_v3_startup_decode(expected, sizeof(expected), &root, 0, &input),
 			0);
+		root.header.format_version = 4;
+		root.header.target_feature_bitmap |= CLUSTER_RECOVERY_CONTROL_ROOT_FEATURE;
+		UT_ASSERT_EQ(cluster_control_root_v3_startup_decode(expected, sizeof(expected), &root, 0, &input), 0);
+		UT_ASSERT_EQ(cluster_control_root_v3_startup_encode(&root, 0, &input, actual, &ref),
+					 CLUSTER_CONTROL_ROOT_BAD_VERSION);
+		root.header.format_version = 3;
+		root.header.target_feature_bitmap &= ~CLUSTER_RECOVERY_CONTROL_ROOT_FEATURE;
 		selected = root.startup[0];
 		memset(&root.startup[0], 0, sizeof(root.startup[0]));
 		before = root;
@@ -5397,6 +5406,13 @@ UT_TEST(test_terminal_literal_is_distinct_from_checkpoint_or_active_writer)
 					 0);
 		UT_ASSERT(memcmp(encoded, bytes, sizeof(bytes)) == 0);
 		UT_ASSERT(memcmp(&ref, &encoded_ref, sizeof(ref)) == 0);
+		root.header.format_version = 4;
+		root.header.target_feature_bitmap |= CLUSTER_RECOVERY_CONTROL_ROOT_FEATURE;
+		UT_ASSERT_EQ(cluster_wal_terminal_decode(bytes, sizeof(bytes), &root, 0, &history, &ref, &out), 0);
+		UT_ASSERT_EQ(cluster_wal_terminal_encode(&root, 0, &history, &out, encoded, &encoded_ref),
+					 CLUSTER_CONTROL_ROOT_BAD_VERSION);
+		root.header.format_version = 3;
+		root.header.target_feature_bitmap &= ~CLUSTER_RECOVERY_CONTROL_ROOT_FEATURE;
 		UT_ASSERT_EQ(
 			cluster_control_root_v3_startup_decode(bytes, sizeof(bytes), &root, 0, &active),
 			CLUSTER_CONTROL_ROOT_BAD_SIZE);
@@ -18157,6 +18173,14 @@ UT_TEST(test_terminal_history_literal_union_and_old_reader_refusal)
 	UT_ASSERT_EQ(cluster_control_root_v3_history_encode(&root, 0, &out, encoded, &used), 0);
 	UT_ASSERT_EQ(used, len);
 	UT_ASSERT(memcmp(encoded, bytes, len) == 0);
+	root.header.format_version = 4;
+	UT_ASSERT_EQ(cluster_control_root_v3_history_decode(bytes, len, &root, 0, &out),
+				 CLUSTER_CONTROL_ROOT_BAD_VERSION);
+	root.header.target_feature_bitmap |= CLUSTER_RECOVERY_CONTROL_ROOT_FEATURE;
+	UT_ASSERT_EQ(cluster_control_root_v3_history_decode(bytes, len, &root, 0, &out), 0);
+	UT_ASSERT_EQ(out.terminal_count, 1);
+	UT_ASSERT_EQ(cluster_control_root_v3_history_encode(&root, 0, &out, encoded, &used),
+				 CLUSTER_CONTROL_ROOT_BAD_VERSION);
 	root.header.format_version = 2;
 	UT_ASSERT_EQ(cluster_control_root_v2_history_decode(bytes, len, &root, 0, &out),
 				 CLUSTER_CONTROL_ROOT_BAD_VERSION);
@@ -24047,8 +24071,89 @@ UT_TEST(test_wal_inputs_live_refuses_foreign_writer_and_changed_owner)
 	}
 }
 
+/* Upgrade the exact two-origin WAL fixture with a registered shared pair.
+ * Anchors, claims, checkpoint WAL and the selected control/config stay real. */
+static bool
+inputs_write_managed_roots(const ControlRootImage *root, const ClusterRecoveryAnchorV2 anchors[2])
+{
+	ClusterRecoveryRegistryV2 registry = {0};
+	ClusterRecoveryCheckpointSourceV2 sources[2] = {0};
+	ClusterRecoveryCheckpointFileV2 copies[2] = {0};
+	ClusterRecoveryCheckpointFileSourceV2 ranges[2] = {0};
+	uint8 ref[128], bytes[CLUSTER_RECOVERY_CONTROL_ROOT_FILE_BYTES];
+	char path[MAXPGPATH];
+	int dir;
+	bool ok;
+
+	registry.system_identifier = root->header.system_identifier;
+	registry.database_incarnation = root->header.v2.database_incarnation;
+	memcpy(registry.storage_uuid, root->header.storage_uuid, 16);
+	memset(registry.redo_branch_uuid, 0x31, 16);
+	registry.redo_branch_generation = 1;
+	registry.coverage.control_generation = root->header.file_txn_seq;
+	registry.coverage.registration_generation = 15;
+	registry.coverage.checkpoint_generation = 16;
+	registry.coverage.commit_generation = 17;
+	registry.coverage.sources = sources;
+	registry.coverage.source_count = lengthof(sources);
+	registry.coverage.files = copies;
+	registry.coverage.file_count = lengthof(copies);
+	for (unsigned i = 0; i < lengthof(sources); i++) {
+		const ClusterRecoveryAnchorV2 *a = &anchors[i];
+		unsigned node = a->identity.origin_node_id;
+		ClusterRecoveryCheckpointSourceV2 *s = &sources[i];
+		ClusterRecoveryCheckpointFileV2 *f = &copies[i];
+		s->source.claim.identity = a->identity;
+		s->source.claim.database_incarnation = registry.database_incarnation;
+		s->source.claim.max_config_generation = root->header.v2.config_generation;
+		memcpy(s->source.claim.claim_sha256, a->claim_sha256, 32);
+		s->source.timeline = root->records[node].checkpoint_tli;
+		s->checkpoint = a->checkpoint_copy;
+		s->checkpoint_start = a->checkpoint;
+		s->checkpoint_end = a->checkpoint + MAXALIGN(SizeOfXLogRecord + 2 + sizeof(CheckPoint));
+		s->redo_start = a->checkpoint_copy.redo;
+		s->replay_end = s->checkpoint_end;
+		ranges[i].source_index = i;
+		ranges[i].redo_start = s->redo_start;
+		ranges[i].replay_end = s->replay_end;
+
+		f->identity.kind = CLUSTER_RECOVERY_FILE_RELMAP_V2;
+		f->identity.format_id = CLUSTER_RECOVERY_FORMAT_ID_V2;
+		f->identity.format_version = 2;
+		f->identity.system_identifier = registry.system_identifier;
+		f->identity.database_incarnation = registry.database_incarnation;
+		memcpy(f->identity.storage_uuid, registry.storage_uuid, 16);
+		memcpy(f->identity.redo_branch_uuid, registry.redo_branch_uuid, 16);
+		f->identity.redo_branch_generation = registry.redo_branch_generation;
+		f->identity.redo_timeline = 1;
+		f->identity.creation_generation = 1;
+		f->identity.registration_generation = registry.coverage.registration_generation;
+		f->identity.tablespace_oid = GLOBALTABLESPACE_OID;
+		f->copy_index = i;
+		f->copy_count = 2;
+		f->synced_bytes = 2304;
+		f->page_count = 1;
+		memset(f->image_digest, 0x61, sizeof(f->image_digest));
+		f->sources = ranges;
+		f->source_count = lengthof(ranges);
+	}
+	path_for(path, sizeof(path), "global");
+	dir = open(path, O_RDONLY | O_DIRECTORY);
+	if (dir < 0)
+		return false;
+	ok = cluster_recovery_registry_create_v2(dir, &registry, 65536, ref);
+	if (close(dir) || !ok || !cluster_control_root_registry_encode_v4(root, &registry, ref,
+			bytes, sizeof(bytes)))
+		return false;
+	path_for(path, sizeof(path), CLUSTER_CONTROL_ROOT_REL_PATH);
+	write_all_or_abort(path, bytes, sizeof(bytes));
+	path_for(path, sizeof(path), CLUSTER_CONTROL_ROOT_BAK_REL_PATH);
+	write_all_or_abort(path, bytes, sizeof(bytes));
+	return true;
+}
+
 static void
-inputs_check_all_origins_exact_native_anchor(bool cold)
+inputs_check_all_origins_exact_native_anchor(bool cold, bool managed)
 {
 	uint8 bytes[66048];
 	ClusterRecoveryAnchorV2 anchors[2];
@@ -24077,8 +24182,19 @@ inputs_check_all_origins_exact_native_anchor(bool cold)
 	root.records[127].tail_last_record_lsn = anchors[1].checkpoint;
 	root.records[127].validated_tail_lsn_exclusive = anchors[1].checkpoint + 128;
 	root.records[127].tail_last_record_crc32c = root.records[127].checkpoint_record_crc32c;
+	if (managed) {
+		root.header.lineage_kind = PGRAC_CONTROL_LINEAGE_CREATION_V1;
+		root.header.migration_prepare_generation = 1;
+		root.header.migration_transition_epoch = 0;
+		root.header.source_feature_bitmap = 0;
+	}
 	UT_ASSERT_EQ(cluster_control_root_v3_encode(&root), 0);
-	v2_write_roots(root.bytes);
+	if (managed) {
+		bool installed = inputs_write_managed_roots(&root, anchors);
+		UT_ASSERT(installed);
+		if (!installed) return;
+	} else
+		v2_write_roots(root.bytes);
 	UT_ASSERT_EQ(inputs_begin_for_role(cold, &inputs), 0);
 	UT_ASSERT(inputs != NULL && inputs_pin_held);
 	if (inputs == NULL)
@@ -24115,14 +24231,15 @@ inputs_check_all_origins_exact_native_anchor(bool cold)
 
 UT_TEST(test_wal_inputs_all_origins_exact_native_anchor)
 {
-	inputs_check_all_origins_exact_native_anchor(false);
+	inputs_check_all_origins_exact_native_anchor(false, false);
 }
 
 UT_TEST(test_wal_inputs_cold_all_origins_exact_native_anchor)
 {
 	int saved_node = cluster_node_id;
 	test_inputs_startup_cf = true;
-	inputs_check_all_origins_exact_native_anchor(true);
+	inputs_check_all_origins_exact_native_anchor(true, false);
+	inputs_check_all_origins_exact_native_anchor(true, true);
 	test_inputs_startup_cf = false;
 	cluster_node_id = saved_node;
 }
@@ -27036,7 +27153,7 @@ main(int argc, char **argv)
 		UT_DONE(); return ut_failed_count != 0;
 	}
 	if (getenv("PGRAC_PRE2_TEST_CTRC_REPLAY_SET") != NULL) {
-		UT_PLAN(10);
+		UT_PLAN(13);
 		UT_RUN(test_ctrc_set_holds_unordered_original_origins_without_tt_subjects);
 		UT_RUN(test_ctrc_set_partial_native_wait_withholds_every_source_view);
 		UT_RUN(test_ctrc_set_postgrant_cf_wait_keeps_all_original_holders);
@@ -27047,6 +27164,9 @@ main(int argc, char **argv)
 		UT_RUN(test_ctrc_set_native_error_keeps_exact_holders_and_original_purpose);
 		UT_RUN(test_ctrc_set_full_preflight_refusal_can_retire_original_scope);
 		UT_RUN(test_ctrc_set_full_preflight_error_can_retire_original_scope);
+		UT_RUN(test_ctrc_set_requires_each_guard_at_its_original_request);
+		UT_RUN(test_debt_adoption_keeps_sealed_sources_current_only_with_exact_native_guards);
+		UT_RUN(test_ctrc_set_wrong_first_grant_stops_before_next_origin);
 		UT_DONE();
 		return ut_failed_count ? 1 : 0;
 	}
@@ -27451,7 +27571,7 @@ main(int argc, char **argv)
 		UT_DONE();
 		return ut_failed_count ? 1 : 0;
 	}
-	UT_PLAN(648);
+	UT_PLAN(651);
 	UT_RUN(test_bootstrap4_actual_files_and_complete_history);
 	UT_RUN(test_bootstrap4_composer_metadata_and_alias_preserve_full_identity);
 	UT_RUN(test_bootstrap4_selected_registry_is_mandatory_and_exact);
@@ -27534,6 +27654,9 @@ main(int argc, char **argv)
 	UT_RUN(test_ctrc_set_native_error_keeps_exact_holders_and_original_purpose);
 	UT_RUN(test_ctrc_set_full_preflight_refusal_can_retire_original_scope);
 	UT_RUN(test_ctrc_set_full_preflight_error_can_retire_original_scope);
+	UT_RUN(test_ctrc_set_requires_each_guard_at_its_original_request);
+	UT_RUN(test_debt_adoption_keeps_sealed_sources_current_only_with_exact_native_guards);
+	UT_RUN(test_ctrc_set_wrong_first_grant_stops_before_next_origin);
 
 	UT_RUN(test_ctrc_source_plan_preserves_unchanged_local_scope);
 	UT_RUN(test_ctrc_source_plan_rejects_every_source_and_participant_byte);

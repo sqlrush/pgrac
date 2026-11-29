@@ -14,6 +14,7 @@
 #include "postmaster/interrupt.h"
 #include "postmaster/startup.h"
 #ifdef USE_PGRAC_CLUSTER
+#include "cluster/cluster_recovery_debt_internal.h"
 struct ClusterRecoveryCensus {
 	ClusterWalInputsV1 *inputs;
 	ClusterRecoveryRootSet *roots;
@@ -26,6 +27,7 @@ struct ClusterRecoveryCensus {
 	ClusterRecoverySlruScan *slru;
 	ClusterRecoveryRelmapScan *relmap;
 	bool managed_relmap;
+	const ClusterRecoveryDebtProjectionV2 *debt_projection;
 	ClusterControlNativeTableInfoV2 relmap_table;
 	ClusterRecoveryCensusPagesV1 *pages;
 	uint32 page_count, page_capacity;
@@ -122,8 +124,34 @@ census_relmap_current(ClusterRecoveryCensus *census)
 		return true;
 	if (!cluster_control_native_files_info_v2(&now))
 		return false;
+	if (census->debt_projection) {
+		const ClusterRecoveryDebtProjectionV2 *p = census->debt_projection;
+		expected.borrowed = p->table_before.borrowed;
+		if (memcmp(&expected, &p->table_before, sizeof(expected)) != 0)
+			return false;
+		expected = p->table_after;
+	}
 	now.borrowed = expected.borrowed = 0;
 	return memcmp(&now, &expected, sizeof(now)) == 0;
+}
+
+bool
+cluster_recovery_census_debt_target_v2(ClusterRecoveryCensus *census, ClusterWalInputsV1 *inputs,
+	ClusterRecoveryDebtTransferV2 *w)
+{
+	ClusterControlNativeTableInfoV2 original;
+
+	if (!ClusterColdRecoveryDebtCollectingV2(w) || !census || census->inputs != inputs
+		|| !census->managed_relmap || census->debt_projection || census->relmap
+		|| census->status != CLUSTER_RECOVERY_CENSUS_DRAINED
+		|| census->diag.phase != CLUSTER_RECOVERY_CENSUS_DONE || !census_relmap_current(census))
+		return false;
+	original = census->relmap_table;
+	original.borrowed = w->projection.table_before.borrowed;
+	if (memcmp(&original, &w->projection.table_before, sizeof(original)) != 0)
+		return false;
+	w->census_projection = &census->debt_projection;
+	return true;
 }
 
 bool

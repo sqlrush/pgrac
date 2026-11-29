@@ -22,10 +22,16 @@
 #include "postgres.h"
 #include "miscadmin.h"
 #include <unistd.h>
+#include "storage/fd.h"
 #include "unit_test.h"
 #include "test_cluster_start_debt_files.h"
+#include "cluster/cluster_recovery_debt_internal.h"
 #undef UT_DEFINE_GLOBALS
-#define UT_DEFINE_GLOBALS() /* The original Start fixture owns TAP bookkeeping. */
+#define UT_DEFINE_GLOBALS() /* The ROOT object also links its native durable-file path. */
+bool enableFsync = true;
+int pg_fsync(int fd) { return fsync(fd); }
+
+/* The original Start fixture owns TAP bookkeeping. */
 
 /* The original Start fixture uses PID 81 throughout its complete inputs. */
 static pid_t start_debt_files_process(void) { return 81; }
@@ -47,13 +53,33 @@ cluster_control_root_debt_transition_get_v2(const ClusterControlDebtTransitionV2
 }
 
 int
-start_debt_files_before(uint8 *pair, Size bytes)
+start_debt_files_before(uint8 *pair, Size bytes, ClusterControlRootFileToken *primary,
+	uint8 storage[16])
 {
-	if (bytes != sizeof(restart_before)) abort();
+	ControlRootImage *meta = malloc(sizeof(*meta));
+	pg_crc32c crc;
+	if (!meta || bytes != sizeof(restart_before)) abort();
 	restart_distinct_bases = true;
 	restart_begin(130, 2);
 	if (snprintf(publisher_primary, sizeof(publisher_primary), "%s/pgrac_control_root", store_path) >= sizeof(publisher_primary)
 		|| snprintf(publisher_backup, sizeof(publisher_backup), "%s/pgrac_control_root.bak", store_path) >= sizeof(publisher_backup)) abort();
+	if (!cluster_control_root_registry_decode_v4(restart_before, bytes / 2,
+		restart_storage, restart_system, meta)) abort();
+	memset(primary, 0, sizeof(*primary));
+	memcpy(storage, restart_storage, 16);
+	memcpy(primary->authority_uuid, meta->header.authority_uuid, 16);
+	primary->format_version = 4;
+	primary->record_count = CLUSTER_CONTROL_ROOT_RECORD_COUNT;
+	primary->file_txn_seq = meta->header.file_txn_seq;
+	primary->system_identifier = restart_system;
+	primary->activation_state = meta->header.activation_state;
+	primary->body_crc32c = meta->header.body_crc32c;
+	INIT_CRC32C(crc);
+	COMP_CRC32C(crc, restart_before, CLUSTER_RECOVERY_CONTROL_ROOT_HEADER_BYTES - 4);
+	FIN_CRC32C(crc);
+	primary->header_crc32c = crc;
+	debt_sha(restart_before, bytes / 2, primary->image_sha256);
+	free(meta);
 	memcpy(pair, restart_before, bytes);
 	return store_global;
 }
@@ -67,6 +93,12 @@ start_debt_files_build(const struct ClusterRecoveryStartV1 *start,
 }
 
 bool start_debt_files_publish(ClusterControlDebtTransitionV2 *t) { return publisher_run(t); }
+bool
+cluster_control_debt_publish_selected_v2(ClusterControlDebtTransitionV2 *t, int directory, Size budget)
+{
+	return directory == store_global && control_debt_publish_bound_v2(t, directory, store_path, budget);
+}
+
 void start_debt_files_reset(void) { reset_faults(); }
 void
 start_debt_files_counts(unsigned *r, unsigned *w, unsigned *s)
@@ -105,4 +137,18 @@ start_debt_files_end(ClusterControlDebtTransitionV2 **t)
 {
 	control_debt_transition_destroy_v2(t);
 	restart_end();
+}
+
+/* Exercise the same post-Accept directory reader as the retained WAL scope. */
+bool
+start_debt_files_selected(const struct ClusterRecoveryDebtProjectionV2 *accepted)
+{
+	ControlRootImage *meta = malloc(sizeof(*meta));
+	uint8 *pair = malloc(sizeof(restart_before));
+	ClusterControlRootFileToken token;
+	bool ok = meta && pair && cluster_control_debt_read_selected_v2(accepted, store_global,
+		restart_storage, restart_system, pair, meta, &token);
+	free(pair);
+	free(meta);
+	return ok;
 }

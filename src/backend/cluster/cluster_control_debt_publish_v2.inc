@@ -40,6 +40,7 @@ control_debt_publish_current_v2(ClusterControlDebtTransitionV2 *t,
 	ClusterControlDebtTransitionViewV2 view;
 	struct stat held, named;
 	return cluster_control_root_debt_transition_get_v2(t, &view)
+		&& (!t->publication_current || t->publication_current(view.start, t))
 		&& !fstat(global, &held) && !lstat(w->directory, &named)
 		&& S_ISDIR(named.st_mode) && debt_store_directory_safe(global)
 		&& held.st_dev == w->original_directory.st_dev
@@ -172,6 +173,28 @@ control_debt_transition_publish_files_v2(ClusterControlDebtTransitionV2 *t,
 	}
 	PG_END_TRY();
 	return ok;
+}
+
+/* Use the path and FD of the same private selection. The original Start must
+ * still authorize this particular transition at each ROOT publication step. */
+static inline bool
+control_debt_publish_bound_v2(ClusterControlDebtTransitionV2 *transition, int directory,
+	const char *selected_path, Size budget)
+{
+	ClusterControlDebtTransitionViewV2 view;
+	char primary[MAXPGPATH], backup[MAXPGPATH];
+	int nprimary, nbackup;
+
+	if (!selected_path || !cluster_control_root_debt_transition_get_v2(transition, &view)
+		|| !ClusterColdRecoveryDebtPublishingV2(view.start, transition))
+		return false;
+	nprimary = snprintf(primary, sizeof(primary), "%s/pgrac_control_root", selected_path);
+	nbackup = snprintf(backup, sizeof(backup), "%s/pgrac_control_root.bak", selected_path);
+	if (nprimary < 0 || (Size)nprimary >= sizeof(primary)
+		|| nbackup < 0 || (Size)nbackup >= sizeof(backup))
+		return false;
+	transition->publication_current = ClusterColdRecoveryDebtPublishingV2;
+	return control_debt_transition_publish_files_v2(transition, directory, primary, backup, budget);
 }
 
 /* This independent observer is deliberately separate from the publisher's

@@ -23,6 +23,9 @@
 #include "miscadmin.h"
 
 #include "cluster/cluster_cf_enqueue.h"
+#ifdef USE_PGRAC_CLUSTER
+#include "cluster/cluster_recovery_debt_internal.h"
+#endif
 #include "cluster/cluster_epoch.h"
 #include "cluster/cluster_grd.h"
 #include "cluster/cluster_guc.h"
@@ -1699,6 +1702,29 @@ cluster_wal_retention_pin_root_read_v1(ClusterWalRetentionPin *pin, uint16 threa
 		return empty;
 	return thread->root_read;
 }
+
+#ifdef USE_PGRAC_CLUSTER
+
+bool
+cluster_wal_retention_debt_targets_v2(ClusterRecoveryDebtTransferV2 *w)
+{
+	ClusterWalRetentionPin *pin;
+
+	if (!ClusterColdRecoveryDebtCollectingV2(w) || !cluster_wal_read_pin_owner_current_v1(&w->pin))
+		return false;
+	pin = w->pin.recovery_pin;
+	if (pin == NULL || pin->nthreads != w->projection.count)
+		return false;
+	for (uint32 i = 0; i < w->projection.count; i++) {
+		ClusterWalPinThread *thread = pin_find_thread(pin, w->projection.records[i].retained.origin_thread_id);
+		if (!thread)
+			return false;
+		w->locations[i].retained = &thread->root_read;
+	}
+	return true;
+}
+
+#endif
 
 bool
 cluster_wal_read_pin_owner_current_v1(const ClusterWalReadPinOwnerV1 *owner)

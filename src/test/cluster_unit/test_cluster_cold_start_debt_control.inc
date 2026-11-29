@@ -19,7 +19,6 @@ cluster_cf_attempt_sequence(void)
 
 /* Selection/storage are controlled leaves here; Start, its original effects,
  * scope, all-replay authorization and late owner checks are the product body. */
-static int debt_selection_object;
 static ClusterControlRelmapReferenceV2 debt_selection_reference;
 static unsigned debt_selection_reads, debt_selection_rechecks, debt_selection_fault;
 

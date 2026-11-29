@@ -1045,7 +1045,7 @@ cluster_wal_history_read_locked(const ControlRootImage *root, uint32 node,
 	if (!cluster_cf_held_is_clusterwide(ShareLock)
 		&& !cluster_cf_held_is_clusterwide(ExclusiveLock))
 		return CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE;
-	if (root->header.format_version != 2 && root->header.format_version != 3)
+	if (root->header.format_version != 2 && !control_root_has_v3_records(root))
 		return CLUSTER_CONTROL_ROOT_BAD_VERSION;
 	if (!root->present[node] || root->refs[node].history_generation == 0)
 		return CLUSTER_CONTROL_ROOT_ABSENT;
@@ -1057,7 +1057,7 @@ cluster_wal_history_read_locked(const ControlRootImage *root, uint32 node,
 	result = history_read_selected(node, WAL_OBJECT_HISTORY, &selected, bytes);
 	if (result == CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 		result
-			= root->header.format_version == 3
+			= control_root_has_v3_records(root)
 				  ? cluster_control_root_v3_history_decode(bytes, selected.length, root, node, out)
 				  : cluster_control_root_v2_history_decode(bytes, selected.length, root, node, out);
 	pfree(bytes);
@@ -1083,7 +1083,7 @@ cluster_wal_startup_read_locked(const ControlRootImage *root, uint32 node,
 	if (!cluster_cf_held_is_clusterwide(ShareLock)
 		&& !cluster_cf_held_is_clusterwide(ExclusiveLock))
 		return CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE;
-	if (root->header.format_version != 3)
+	if (!control_root_has_v3_records(root))
 		return CLUSTER_CONTROL_ROOT_BAD_VERSION;
 	if (!root->present[node])
 		return CLUSTER_CONTROL_ROOT_ABSENT;
@@ -1152,7 +1152,7 @@ cluster_wal_origin_inputs_read_locked(const ControlRootImage *root, uint32 node,
 	if (!cluster_cf_held_is_clusterwide(ShareLock)
 		&& !cluster_cf_held_is_clusterwide(ExclusiveLock))
 		return CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE;
-	if (root->header.format_version != 3)
+	if (!control_root_has_v3_records(root))
 		return CLUSTER_CONTROL_ROOT_BAD_VERSION;
 	if (!root->present[node])
 		return CLUSTER_CONTROL_ROOT_ABSENT;

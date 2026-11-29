@@ -397,7 +397,7 @@ ClusterCfReleaseResult cluster_cf_unlock_confirmed(LOCKMODE mode)
 	if (cold_release_result == CLUSTER_CF_RELEASE_CONFIRMED) cold_cf_held = false;
 	return cold_release_result;
 }
-ClusterControlRootResult cluster_control_root_v3_read_control_locked(const uint8 uuid[16],
+ClusterControlRootResult cluster_control_root_read_wal_inputs_locked(const uint8 uuid[16],
 	uint64 system_id, ControlRootImage *out, ControlFileData *common,
 	ClusterControlRootFileToken *file_token)
 {

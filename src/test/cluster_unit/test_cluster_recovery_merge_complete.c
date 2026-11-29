@@ -512,6 +512,43 @@ UT_TEST(test_tx_original_proof_or_resource_loss_is_sticky)
 	}
 }
 
+static const ClusterRecoveryDebtTransferV2 *collecting_transfer;
+bool
+ClusterColdRecoveryDebtCollectingV2(const ClusterRecoveryDebtTransferV2 *w)
+{
+	return w && w == collecting_transfer;
+}
+
+static void
+verify_debt_merge_targets(ClusterRecoveryFencePlan *plan, const ClusterWalSourceRef *sources)
+{
+	ClusterColdTypedV1 *typed = calloc(1, sizeof(*typed));
+	ClusterRecoveryDebtTransferV2 work = {0};
+	ClusterRecoveryDebtLocationsV2 locations[NODES] = {0};
+	ClusterRecoverySerialRequest request;
+
+	UT_ASSERT(typed && plan->origin_count > 0 && plan->origin_count <= NODES);
+	if (!typed) return;
+	work.typed = typed;
+	work.pin = plan->tx_owner;
+	work.locations = locations;
+	work.projection.count = plan->origin_count;
+	for (uint32 i = 0; i < work.projection.count; i++)
+		typed->sources[i] = sources[work.projection.count - i - 1];
+	UT_ASSERT(!cluster_recovery_merge_debt_targets_v2(plan, &work));
+	collecting_transfer = &work;
+	UT_ASSERT(cluster_recovery_merge_debt_targets_v2(plan, &work));
+	for (uint32 i = 0; i < work.projection.count; i++) {
+		UT_ASSERT(locations[i].merge == &plan->origins[work.projection.count - i - 1].root_token);
+		if (!locations[i].merge) continue;
+		locations[i].merge->file_txn_seq++;
+		UT_ASSERT(cluster_recovery_merge_fence_plan_tx_request_v1(plan, &typed->sources[i], &request));
+		UT_ASSERT(!memcmp(locations[i].merge, &request.expected_root_token, sizeof(*locations[i].merge)));
+	}
+	collecting_transfer = NULL;
+	free(typed);
+}
+
 UT_TEST(test_tx_request_borrows_only_exact_completed_old_subject_proofs)
 {
 	ClusterRecoveryFencePlan *plan = replayed_plan();
@@ -526,6 +563,7 @@ UT_TEST(test_tx_request_borrows_only_exact_completed_old_subject_proofs)
 	UT_ASSERT(memcmp(&request, &saved, sizeof(request)) == 0);
 	UT_ASSERT(cluster_recovery_merge_fence_plan_bind_tx_inputs_v1(plan, sources, plan->origin_count));
 	UT_ASSERT_EQ(complete(plan, &thread, &detail), CLUSTER_RECOVERY_FENCE_COMPLETE_OK);
+	verify_debt_merge_targets(plan, sources);
 	UT_ASSERT(cluster_recovery_merge_fence_plan_tx_request_v1(plan, &sources[0], &request));
 	UT_ASSERT_EQ(request.mode, CLUSTER_RECOVERY_SERIAL_TX_CLOSURE);
 	UT_ASSERT(request.tx_closure_scope == NULL);

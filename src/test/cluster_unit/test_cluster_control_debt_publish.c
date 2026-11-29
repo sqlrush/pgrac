@@ -18,6 +18,7 @@ int debt_publish_old_restart_main(void);
 #include "utils/resowner.h"
 #include "storage/lwlock.h"
 #include "cluster/cluster_control_debt_transition.h"
+#include "cluster/cluster_recovery_debt_internal.h"
 
 #ifndef CONTROL_DEBT_SHARED_ACTOR_TEST
 ResourceOwner CurrentResourceOwner = (ResourceOwner)(uintptr_t)1;

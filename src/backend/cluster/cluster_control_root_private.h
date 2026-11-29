@@ -10,6 +10,7 @@
 
 #include "catalog/pg_control.h"
 #include "cluster/cluster_control_root.h"
+#include "cluster/cluster_recovery_format.h"
 #include "cluster/cluster_wal_source.h"
 #include "cluster/cluster_wal_tail.h"
 #include "cluster/cluster_startup_exit.h"
@@ -84,6 +85,16 @@ typedef struct ControlRootImage {
 	uint32 record_crc32c[CLUSTER_CONTROL_ROOT_RECORD_COUNT];
 	bool present[CLUSTER_CONTROL_ROOT_RECORD_COUNT];
 } ControlRootImage;
+
+/* The registry extends the ROOT header. The per-origin records and their
+ * selected history, startup and terminal objects retain the v3 contract. */
+static inline bool
+control_root_has_v3_records(const ControlRootImage *root)
+{
+	return root->header.format_version == CLUSTER_RECOVERY_CONTROL_ROOT_RECORD_VERSION
+		|| (root->header.format_version == CLUSTER_RECOVERY_CONTROL_ROOT_HEADER_VERSION
+			&& (root->header.target_feature_bitmap & CLUSTER_RECOVERY_CONTROL_ROOT_FEATURE));
+}
 
 StaticAssertDecl(sizeof(ControlRootCommonV2) == 184, "root-v2 logical common carrier");
 StaticAssertDecl(sizeof(ControlRootRecordRefsV2) == 112, "root-v2 logical record references");
@@ -519,6 +530,20 @@ cluster_control_root_v2_read_thread_locked(const ClusterControlRootIdentity *sel
 
 /* Explicit startup-capable readers. Preserve pending references; a current
  * thread projection is not a complete recovery/retention input census. */
+struct ClusterRecoveryDebtProjectionV2;
+/* Private scratch for the already selected directory. The caller publishes
+ * outputs only after dependency, directory and CF revalidation. */
+extern bool cluster_control_debt_read_selected_v2(const struct ClusterRecoveryDebtProjectionV2 *,
+	int directory, const uint8 storage_uuid[16], uint64 system_identifier,
+	uint8 pair[133120], ControlRootImage *image, ClusterControlRootFileToken *token);
+extern ClusterControlRootResult
+cluster_control_debt_read_inputs_locked_v2(const struct ClusterRecoveryDebtProjectionV2 *accepted,
+	const uint8 storage_uuid[16], uint64 system_identifier, ControlRootImage *root,
+	ControlFileData *common, ClusterControlRootFileToken *token);
+extern ClusterControlRootResult
+cluster_control_root_read_wal_inputs_locked(const uint8 storage_uuid[16], uint64 system_identifier,
+										   ControlRootImage *root, ControlFileData *common,
+										   ClusterControlRootFileToken *token);
 extern ClusterControlRootResult
 cluster_control_root_v3_read_control_locked(const uint8 storage_uuid[16], uint64 system_identifier,
 											ControlRootImage *root, ControlFileData *common,

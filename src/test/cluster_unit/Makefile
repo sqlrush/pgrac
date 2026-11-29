@@ -2429,11 +2429,12 @@ test_cluster_typed_root_budget.inc: $(top_srcdir)/src/backend/cluster/cluster_re
 
 # Actual cold preflight classification, linked to ROOT and CF.
 test_cluster_classification_cf.inc: $(top_srcdir)/src/backend/cluster/cluster_recovery_merge.c Makefile
-	awk '/^(recovery_fence_deadline_begin|recovery_fence_classify_origins)\(/ { print "static void"; emit=1; n++ } \
+	awk '/^static uint64 recovery_fence_episode_id;$$/ { print; counter++ } \
+	     /^(recovery_fence_deadline_begin|recovery_fence_classify_origins)\(/ { print "static void"; emit=1; n++ } \
 	     /^recovery_fence_origin_input_acceptable\(/ { print "static bool"; emit=1; n++ } \
 	     /^cluster_recovery_merge_preflight_readonly\(/ { print "ClusterMergeEngage"; emit=1; n++ } \
 	     emit { print } /^}/ { emit=0 } \
-	     END { if (n != 4 || emit) exit 1 }' $< > $@.tmp
+	     END { if (counter != 1 || n != 4 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
 # Actual cold seal caller, linked to the failure-input publisher and CF.
@@ -6857,14 +6858,14 @@ test_cluster_relmap_original_authority.o: $(top_srcdir)/src/backend/cluster/clus
 		test_cluster_relmap_original_authority_namespace.h \
 		$(top_srcdir)/src/include/cluster/cluster_thread_recovery_authority.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections \
-		-include test_cluster_relmap_original_authority_namespace.h -c $< -o $@
+		-include $(srcdir)/test_cluster_relmap_original_authority_namespace.h -c $< -o $@
 
 # Compose the original scope without sharing its controlled authority leaves.
 test_cluster_relmap_original_scope.o: $(top_srcdir)/src/backend/cluster/cluster_undo_recovery.c \
 		test_cluster_relmap_original_scope_namespace.h \
 		$(top_srcdir)/src/include/cluster/cluster_undo_recovery.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections \
-		-include test_cluster_relmap_original_scope_namespace.h -c $< -o $@
+		-include $(srcdir)/test_cluster_relmap_original_scope_namespace.h -c $< -o $@
 
 # Compose the cold executor with the actual native arbiter and pair storage.
 test_cluster_relmap_native_owner.o: test_cluster_relmap_native_owner.c \
@@ -19843,15 +19844,23 @@ all: test_cluster_start_real_debt_readback
 test_cluster_start_debt_files.o: test_cluster_start_debt_files.c \
 		test_cluster_start_debt_files.h test_cluster_control_debt_readback
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
+# The Start owner, native collectors and their source-inclusion fixtures use
+# this process-local layout. Rebuild them together when it changes.
+$(CLUSTER_WAL_RETENTION_O) test_cluster_cold_tx_start test_cluster_start_real_debt_main.o test_cluster_start_debt_root.o \
+test_cluster_wal_inputs_product.o test_cluster_control_native_files test_cluster_control_relmap_selection \
+test_cluster_control_root test_cluster_wal_retention test_cluster_recovery_merge_complete: \
+	$(top_srcdir)/src/include/cluster/cluster_recovery_debt_internal.h
 test_cluster_start_real_debt_main.o: test_cluster_start_real_debt_readback.c \
 		test_cluster_start_debt_files.h test_cluster_cold_tx_start
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(STARTUP_NATIVE_CTRC_TEST_CPPFLAGS) \
 		-Drf_page_stable_base_proof_destroy_v1=start_prefix_proof_destroy_v1 \
 		-ffunction-sections -fdata-sections -c $< -o $@
 # Keep unused ROOT owner exports distinct from the original Start providers.
-# The bridge uses this object's original v3 codecs, not its selection owner.
+# The bridge uses the original codecs and post-adoption disk reader.
 test_cluster_start_debt_root.o: $(top_srcdir)/src/backend/cluster/cluster_control_root.c cluster_control_registry_original.o
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections \
+		-Dcluster_control_debt_publish_selected_v2=start_debt_root_publish_selected_v2 \
+		-Dcluster_control_debt_basis_current_v2=start_debt_root_basis_current_v2 \
 		-Dcluster_control_root_identity_equal=start_debt_root_identity_equal \
 		-Dcluster_control_root_debt_transition_get_v2=start_debt_root_transition_get_v2 \
 		-Dcluster_control_root_debt_transition_readback_v2=start_debt_root_transition_readback_v2 \
@@ -19861,7 +19870,8 @@ test_cluster_start_debt_root.o: $(top_srcdir)/src/backend/cluster/cluster_contro
 		-Dcluster_control_root_relmap_selection_reference_v4=start_debt_root_selection_reference_v4 \
 		-c $< -o $@
 test_cluster_start_real_debt_readback: test_cluster_start_real_debt_main.o \
-		test_cluster_start_debt_files.o test_cluster_start_debt_root.o
+		test_cluster_start_debt_files.o test_cluster_start_debt_root.o \
+	$(top_srcdir)/src/backend/cluster/cluster_control_root_registry.c
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< test_cluster_start_debt_files.o \
 		$(top_srcdir)/src/backend/cluster/cluster_control_root_registry.c \
 		cluster_registry_common_test.o test_cluster_start_debt_root.o \

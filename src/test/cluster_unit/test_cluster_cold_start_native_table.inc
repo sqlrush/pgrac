@@ -414,3 +414,65 @@ UT_TEST(test_start_cannot_rebase_prepared_registry_or_table)
 		typed.native_registry = NULL;
 	}
 }
+
+/* The file-composition target uses real D bytes. Native ownership leaves
+ * below expose distinct live slots, as the real participant modules do. */
+static ClusterControlRootReadToken debt_test_targets[CLUSTER_COLD_MAX_PARTICIPANTS][4];
+static const ClusterRecoveryDebtProjectionV2 *debt_test_scope, *debt_test_census;
+static unsigned debt_target_fault;
+
+bool
+cluster_control_debt_basis_current_v2(ClusterControlRelmapSelectionV2 *s, int directory)
+{
+	return directory >= 0 && s == (ClusterControlRelmapSelectionV2 *)&debt_selection_object
+		&& debt_target_fault != 1;
+}
+
+bool
+cluster_wal_inputs_debt_targets_v2(ClusterWalInputsV1 *scope, ClusterRecoveryDebtTransferV2 *w)
+{
+	if (!ClusterColdRecoveryDebtCollectingV2(w) || scope != info.cluster_tx_start->ctrc_observation_inputs)
+		return false;
+	w->scope_projection = &debt_test_scope;
+	w->file = &page_selected_file;
+	for (uint32 i = 0; i < w->projection.count; i++) {
+		w->locations[i].request = &debt_test_targets[i][1];
+		w->locations[i].guard = &debt_test_targets[i][2];
+	}
+	return debt_target_fault != 2;
+}
+
+bool
+cluster_recovery_merge_debt_targets_v2(ClusterRecoveryFencePlan *plan, ClusterRecoveryDebtTransferV2 *w)
+{
+	if (!ClusterColdRecoveryDebtCollectingV2(w) || plan != info.cluster_tx_start->tx_fence) return false;
+	for (uint32 i = 0; i < w->projection.count; i++)
+		w->locations[i].merge = &debt_test_targets[i][0];
+	return debt_target_fault != 3;
+}
+
+bool
+cluster_wal_retention_debt_targets_v2(ClusterRecoveryDebtTransferV2 *w)
+{
+	if (!ClusterColdRecoveryDebtCollectingV2(w)) return false;
+	for (uint32 i = 0; i < w->projection.count; i++)
+		w->locations[i].retained = &debt_test_targets[i][3];
+	return debt_target_fault != 4;
+}
+
+bool
+cluster_recovery_census_debt_target_v2(ClusterRecoveryCensus *cursor, ClusterWalInputsV1 *scope,
+	ClusterRecoveryDebtTransferV2 *w)
+{
+	if (!ClusterColdRecoveryDebtCollectingV2(w) || cursor != info.cluster_tx_start->ctrc_observation_census
+		|| scope != info.cluster_tx_start->ctrc_observation_inputs) return false;
+	if (debt_target_fault == 7) pg_re_throw();
+	w->census_projection = &debt_test_census;
+	return debt_target_fault != 5;
+}
+
+bool
+cluster_control_native_files_accept_debt_v2(ClusterRecoveryDebtTransferV2 *w)
+{
+	return debt_target_fault != 6 && !start_table_view.borrowed && ClusterColdRecoveryDebtFinishLockedV2(w, &start_table_view);
+}

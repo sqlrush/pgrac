@@ -15,6 +15,7 @@
 #include "cluster/cluster_cold_relmap.h"
 #include "cluster/cluster_control_native_files.h"
 #include "cluster/cluster_control_debt_transition.h"
+#include "cluster/cluster_recovery_debt_internal.h"
 #include "common/cryptohash.h"
 #include "common/sha2.h"
 #include "cluster/cluster_cf_enqueue.h"
@@ -127,6 +128,9 @@ cluster_recovery_merge_fence_plan_tx_owner_v1(struct ClusterRecoveryFencePlan *p
 	return owner;
 }
 
+static ClusterControlRootReadToken page_request_root(uint16 thread);
+static uint32 merge_request_crc_delta;
+
 bool
 cluster_recovery_merge_fence_plan_tx_request_v1(struct ClusterRecoveryFencePlan *plan,
 	const ClusterWalSourceRef *source, ClusterRecoverySerialRequest *out)
@@ -141,6 +145,8 @@ cluster_recovery_merge_fence_plan_tx_request_v1(struct ClusterRecoveryFencePlan 
 	memset(out, 0, sizeof(*out));
 	out->mode = CLUSTER_RECOVERY_SERIAL_TX_CLOSURE;
 	out->duty = source->claim.identity;
+	out->expected_root_token = page_request_root(out->duty.origin_thread_id);
+	out->expected_root_token.record_crc32c += merge_request_crc_delta;
 	out->formation = (const ClusterFormationWitnessV1 *)&tx_fence_object;
 	out->fence_need_set = (const PgracExternalFenceNeedSetV1 *)&tx_fence_object;
 	out->fence_admission_set = (const PgracExternalFenceAdmissionSetV1 *)&tx_fence_object;
@@ -744,6 +750,8 @@ bool cluster_undo_smgr_recovery_abort_write_v1(ClusterUndoSmgrRecoveryStampV1 st
 	return stamp_write_ok;
 }
 
+static const ClusterControlRootFileToken *fixture_census_root;
+
 static void reset(void)
 {
 	start_native_table_reset();
@@ -844,6 +852,10 @@ static void reset(void)
 	typed.census_root_captured = true;
 	typed.census_root.system_identifier = 91;
 	memset(typed.census_root.image_sha256, 0x3c, sizeof(typed.census_root.image_sha256));
+	if (fixture_census_root) {
+		typed.census_root = *fixture_census_root;
+		clusterStartupWriter.claim.identity.system_identifier = typed.census_root.system_identifier;
+	}
 	memset(clusterStartupWriter.claim.identity.storage_uuid, 1, 16);
 	memset(clusterStartupWriter.claim.identity.authority_uuid, 2, 16);
 	clusterStartupWriter.claim.identity.thread_claim_created_at = 100;
@@ -1208,6 +1220,8 @@ UT_TEST(test_effects_accessor_requires_complete_receipt_and_live_owner)
 
 /* Two complete endpoint inputs, with the history endpoint providing N.
  * The victim and installed writer deliberately have different identities. */
+static void (*configure_c0_sources)(void);
+
 static void c0_subject(void)
 {
 	ClusterColdTopTxCensusEntryV1 *entry;
@@ -1235,6 +1249,7 @@ static void c0_subject(void)
 	typed.xid_receipt.next_xid[0] = (UINT64_C(7) << 32) | 110;
 	typed.xid_receipt.next_xid[1] = (UINT64_C(8) << 32) | 150;
 	typed.xid_next_after_redo = typed.xid_receipt.next_xid[1];
+	if (configure_c0_sources != NULL) configure_c0_sources();
 	xid_ready = effects_ready = true;
 	retain();
 	UT_ASSERT(ClusterBeginColdRecoveryTx(&info));
@@ -2593,6 +2608,7 @@ static void startup_local_empty_reset(void);
 
 #include "test_cluster_cold_tx_relmap_handoff.inc"
 #include "test_cluster_cold_ctrc_relmap_gate.inc"
+static int debt_selection_object;
 #include "test_cluster_cold_start_native_table.inc"
 #include "test_cluster_cold_start_debt_control.inc"
 #ifdef TEST_CLUSTER_STARTUP_RELMAP_FILES

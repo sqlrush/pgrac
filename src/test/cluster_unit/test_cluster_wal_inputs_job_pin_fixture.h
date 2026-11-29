@@ -77,4 +77,11 @@ cluster_lock_acquire_s7_cleanup(const ClusterLockAcquireRequest *request)
 /* Counts registration calls only; this leaf cannot confirm any cleanup. */
 static void walr_resource_ensure_callback(void) { ++pin_registrations; }
 #include "test_cluster_control_walr.inc"
+/* Online jobs own read pins. Entering the recovery-only post-IR path is a test failure. */
+static bool
+pin_post_ir_current(ClusterWalRetentionPin *pin)
+{
+	abort();
+}
+
 #include "test_cluster_wal_inputs_job_pin_bodies.inc"
