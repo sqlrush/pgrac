@@ -34,7 +34,8 @@ enum CrashWindow
 	OTHER_RECORD,
 	REPEATED_TARGET,
 	SOURCE_UNAVAILABLE,
-	AUX_UNLINK_FAILURE
+	AUX_UNLINK_FAILURE,
+	DANGLING_AUX_UNLINK_FAILURE
 };
 
 static pg_crc32c
@@ -198,41 +199,50 @@ cluster_remote_xact_store_terminal_v2(int origin, TransactionId xid, bool prepar
 
 /* Compare all bytes and inode identities, including the target that carries
  * another incarnation at the same locator. */
+typedef struct ForkImage {
+	dev_t device;
+	ino_t inode;
+	off_t size;
+	char bytes[2 * BLCKSZ];
+} ForkImage;
+
 typedef struct ForkImages {
-	struct {
-		dev_t device;
-		ino_t inode;
-		off_t size;
-		char bytes[2 * BLCKSZ];
-	} forks[MAX_FORKNUM + 1];
+	ForkImage forks[MAX_FORKNUM + 1];
 } ForkImages;
+
+static bool
+read_image(RelFileLocator locator, ForkNumber fork, ForkImage *image)
+{
+	char path[MAXPGPATH];
+	struct stat st;
+	int fd;
+	bool ok;
+
+	memset(image, 0, sizeof(*image));
+	if (!drop_files_path(locator, fork, path) || (fd = open(path, O_RDONLY)) < 0)
+		return false;
+	ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode)
+		&& st.st_size == BLCKSZ * (fork == SPACE_FORKNUM ? 2 : 1)
+		&& pread(fd, image->bytes, st.st_size, 0) == st.st_size;
+	if (close(fd) != 0 || !ok)
+		return false;
+	image->device = st.st_dev;
+	image->inode = st.st_ino;
+	image->size = st.st_size;
+	return true;
+}
 
 static bool
 read_images(RelFileLocator locator, ForkImages *images)
 {
-	memset(images, 0, sizeof(*images));
-	for (ForkNumber f = MAIN_FORKNUM; f <= MAX_FORKNUM; f++) {
-		char path[MAXPGPATH];
-		struct stat st;
-		int fd;
-		bool ok;
-
-		if (!drop_files_path(locator, f, path) || (fd = open(path, O_RDONLY)) < 0)
+	for (ForkNumber f = MAIN_FORKNUM; f <= MAX_FORKNUM; f++)
+		if (!read_image(locator, f, &images->forks[f]))
 			return false;
-		ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode)
-			&& st.st_size == BLCKSZ * (f == SPACE_FORKNUM ? 2 : 1)
-			&& pread(fd, images->forks[f].bytes, st.st_size, 0) == st.st_size;
-		if (close(fd) != 0 || !ok)
-			return false;
-		images->forks[f].device = st.st_dev;
-		images->forks[f].inode = st.st_ino;
-		images->forks[f].size = st.st_size;
-	}
 	return true;
 }
 
 static void
-check_window(enum CrashWindow window)
+check_window_at_aux(enum CrashWindow window, ForkNumber aux_fork)
 {
 	char root[] = "/tmp/pgrac-drop-crash-XXXXXX", mainpath[MAXPGPATH], aux[MAXPGPATH];
 	ClusterSpaceStructureChange drop = space_drop_fixture(16384);
@@ -243,8 +253,9 @@ check_window(enum CrashWindow window)
 	RfSideOnlinePlanV1 *plan = NULL;
 	PGAlignedBlock header;
 	FILE *wal = tmpfile();
-	struct stat retained;
+	struct stat retained, link_before;
 	ForkImages before, saved_survivor, after;
+	bool aux_failure = window == AUX_UNLINK_FAILURE || window == DANGLING_AUX_UNLINK_FAILURE;
 	bool installed;
 	RfPageProofDetailV1 detail;
 
@@ -253,7 +264,7 @@ check_window(enum CrashWindow window)
 	target = drop.identity.result.key.locator;
 	UT_ASSERT(drop_files_seed(target));
 	UT_ASSERT(drop_files_path(target, MAIN_FORKNUM, mainpath));
-	UT_ASSERT(drop_files_path(target, FSM_FORKNUM, aux));
+	UT_ASSERT(drop_files_path(target, aux_fork, aux));
 	UT_ASSERT(stat(mainpath, &main_before) == 0 && main_before.st_size > 0);
 	UT_ASSERT(leave_committed_record(fileno(wal), &drop, window));
 	if (fstat(fileno(wal), &retained) != 0)
@@ -276,7 +287,7 @@ check_window(enum CrashWindow window)
 	UT_ASSERT_EQ(installed, window != OTHER_INCARNATION);
 	/* A valid SPACE installation changes the two pages. Measure these
 	 * negative cases at the point where the selected SIDE record takes over. */
-	if (window == SOURCE_UNAVAILABLE || window == OTHER_RECORD)
+	if (window == SOURCE_UNAVAILABLE || window == OTHER_RECORD || aux_failure)
 		UT_ASSERT(read_images(target, &before));
 	if (window == AFTER_SPACE || window == PARTIAL_UNLINK) {
 		/* Lose the first recoverer's plan; retain only its on-disk work. */
@@ -290,8 +301,12 @@ check_window(enum CrashWindow window)
 		UT_ASSERT(false);
 		goto done;
 	}
-	if (window == AUX_UNLINK_FAILURE)
-		UT_ASSERT(unlink(aux) == 0 && mkdir(aux, 0700) == 0);
+	if (window == DANGLING_AUX_UNLINK_FAILURE) {
+		UT_ASSERT(unlink(aux) == 0 && symlink("missing-target", aux) == 0);
+		UT_ASSERT(lstat(aux, &link_before) == 0 && S_ISLNK(link_before.st_mode));
+	}
+	if (aux_failure)
+		drop_files_set_unlink_fault(aux);
 	if (window == OTHER_RECORD)
 		op.identity.record.record_crc++;
 	native_commit_record_open(&header, &owner, &authority, true);
@@ -299,16 +314,28 @@ check_window(enum CrashWindow window)
 	drop_crash_replay_begin(&drop.identity.result.key);
 	detail = rf_side_online_production_apply_record_v1(plan, 1, &op.identity, &owner);
 	if (window == OTHER_RECORD || window == OTHER_INCARNATION || window == SOURCE_UNAVAILABLE
-		|| window == AUX_UNLINK_FAILURE) {
+		|| aux_failure) {
 		UT_ASSERT_NE(detail, RF_PAGE_PROOF_DETAIL_OK);
 		UT_ASSERT_EQ(prepare_apply.terminal_projection_stores + cold_stats_calls + drop_crash_sync_calls, 0);
-		UT_ASSERT_EQ(drop_crash_native_calls, window == AUX_UNLINK_FAILURE);
-		if (window != AUX_UNLINK_FAILURE)
+		UT_ASSERT_EQ(drop_crash_native_calls, aux_failure);
+		if (!aux_failure)
 			UT_ASSERT_EQ(canonical_writes + cold_clog_applies, 0);
 		else {
-			UT_ASSERT(reserved_main() && drop_files_exists(target, FSM_FORKNUM));
-			UT_ASSERT(drop_files_exists(target, SPACE_FORKNUM));
-			UT_ASSERT_EQ(rmdir(aux), 0);
+			ForkImage retained_fork;
+
+			drop_files_set_unlink_fault(NULL);
+			UT_ASSERT(reserved_main());
+			if (window == DANGLING_AUX_UNLINK_FAILURE) {
+				struct stat remaining;
+
+				UT_ASSERT(lstat(aux, &remaining) == 0 && S_ISLNK(remaining.st_mode) &&
+						  remaining.st_dev == link_before.st_dev && remaining.st_ino == link_before.st_ino);
+			} else {
+				UT_ASSERT(read_image(target, aux_fork, &retained_fork) &&
+						  memcmp(&before.forks[aux_fork], &retained_fork, sizeof(retained_fork)) == 0);
+			}
+			UT_ASSERT(read_image(target, SPACE_FORKNUM, &retained_fork) &&
+					  memcmp(&before.forks[SPACE_FORKNUM], &retained_fork, sizeof(retained_fork)) == 0);
 			rf_side_online_plan_destroy_v1(&plan);
 			plan = read_commit_plan(fileno(wal));
 			UT_ASSERT(plan != NULL && drop_crash_space_install(plan, 1));
@@ -324,6 +351,7 @@ check_window(enum CrashWindow window)
 							 RF_PAGE_PROOF_DETAIL_OK);
 				UT_ASSERT_EQ(canonical_writes, 0);
 				UT_ASSERT_EQ(prepare_apply.terminal_projection_stores, 1);
+				UT_ASSERT(lstat(aux, &retained) < 0 && errno == ENOENT);
 			}
 		}
 	} else {
@@ -349,6 +377,12 @@ done:
 	UT_ASSERT(rmtree(root, true));
 }
 
+static void
+check_window(enum CrashWindow window)
+{
+	check_window_at_aux(window, FSM_FORKNUM);
+}
+
 UT_TEST(test_commit_crash_before_file_work) { check_window(AFTER_COMMIT); }
 UT_TEST(test_restart_after_durable_space) { check_window(AFTER_SPACE); }
 UT_TEST(test_restart_with_partial_native_unlink) { check_window(PARTIAL_UNLINK); }
@@ -356,14 +390,17 @@ UT_TEST(test_other_incarnation_preserves_files) { check_window(OTHER_INCARNATION
 UT_TEST(test_other_commit_crc_never_deletes) { check_window(OTHER_RECORD); }
 UT_TEST(test_duplicate_member_deletes_one_file_set) { check_window(REPEATED_TARGET); }
 UT_TEST(test_source_sync_failure_preserves_files) { check_window(SOURCE_UNAVAILABLE); }
-UT_TEST(test_failed_auxiliary_unlink_blocks_projection) { check_window(AUX_UNLINK_FAILURE); }
+UT_TEST(test_retry_after_fsm_unlink_failure) { check_window_at_aux(AUX_UNLINK_FAILURE, FSM_FORKNUM); }
+UT_TEST(test_retry_after_vm_unlink_failure) { check_window_at_aux(AUX_UNLINK_FAILURE, VISIBILITYMAP_FORKNUM); }
+UT_TEST(test_retry_after_init_unlink_failure) { check_window_at_aux(AUX_UNLINK_FAILURE, INIT_FORKNUM); }
+UT_TEST(test_retry_after_dangling_aux_unlink_failure) { check_window(DANGLING_AUX_UNLINK_FAILURE); }
 
 int
 main(int argc, char **argv)
 {
 	if (argc != 1 || !drop_crash_space_program(argv[0]))
 		return 1;
-	UT_PLAN(8);
+	UT_PLAN(11);
 	UT_RUN(test_commit_crash_before_file_work);
 	UT_RUN(test_restart_after_durable_space);
 	UT_RUN(test_restart_with_partial_native_unlink);
@@ -371,7 +408,10 @@ main(int argc, char **argv)
 	UT_RUN(test_other_commit_crc_never_deletes);
 	UT_RUN(test_duplicate_member_deletes_one_file_set);
 	UT_RUN(test_source_sync_failure_preserves_files);
-	UT_RUN(test_failed_auxiliary_unlink_blocks_projection);
+	UT_RUN(test_retry_after_fsm_unlink_failure);
+	UT_RUN(test_retry_after_vm_unlink_failure);
+	UT_RUN(test_retry_after_init_unlink_failure);
+	UT_RUN(test_retry_after_dangling_aux_unlink_failure);
 	UT_DONE();
 	return ut_failed_count != 0;
 }

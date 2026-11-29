@@ -569,6 +569,28 @@ sharedfs_drop_space_matches(int fd, const ClusterSpaceIdentity *expected,
 }
 
 static bool
+sharedfs_drop_name_absent(int directory, const char *name)
+{
+	struct stat current;
+
+	return fstatat(directory, name, &current, AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT;
+}
+
+bool
+cluster_shared_fs_sharedfs_drop_aux_absent(RelFileLocator locator)
+{
+	for (ForkNumber f = MAIN_FORKNUM + 1; f < SPACE_FORKNUM; f++) {
+		char *path = cluster_shared_fs_sharedfs_relpath(locator, f);
+		bool absent = sharedfs_drop_name_absent(AT_FDCWD, path);
+
+		pfree(path);
+		if (!absent)
+			return false;
+	}
+	return true;
+}
+
+static bool
 sharedfs_drop_namespace_matches(int directory, const char *path, const struct stat *original,
 								const SharedFsDropFork *forks, bool main_zero)
 {
@@ -582,7 +604,7 @@ sharedfs_drop_namespace_matches(int directory, const char *path, const struct st
 		const SharedFsDropFork *f = &forks[fork];
 
 		if (f->fd < 0 || f->removed) {
-			if (fstatat(directory, f->name, &current, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT)
+			if (!sharedfs_drop_name_absent(directory, f->name))
 				return false;
 			if (f->fd >= 0 && (fstat(f->fd, &current) != 0 || current.st_nlink != 0))
 				return false;

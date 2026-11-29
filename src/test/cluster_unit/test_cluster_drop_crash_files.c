@@ -26,6 +26,23 @@ static char drop_root[MAXPGPATH];
 static RelFileLocator next_candidate;
 static bool coupled_candidate;
 static volatile uint32 drop_interrupt_holdoff, drop_cancel_holdoff, drop_crit_section;
+static const char *failed_unlink_path;
+
+void
+drop_files_set_unlink_fault(const char *path)
+{
+	failed_unlink_path = path;
+}
+
+static int
+drop_unlink(const char *path)
+{
+	if (failed_unlink_path != NULL && strcmp(path, failed_unlink_path) == 0) {
+		errno = EACCES;
+		return -1;
+	}
+	return unlink(path);
+}
 
 /* All temporary allocations here use libc or the frontend allocator. */
 static MemoryContext
@@ -75,7 +92,9 @@ static char *drop_root_pointer = drop_root;
 #undef CLUSTER_INJECTION_POINT
 #define CLUSTER_INJECTION_POINT(name) ((void) 0)
 
+#define unlink(path) drop_unlink(path)
 #include "../../backend/cluster/storage/cluster_shared_fs_sharedfs.c"
+#undef unlink
 
 /* Bind the original smgr's dispatch to its actual cluster_fs implementations.
  * No normal-commit owner or open-handle cache exists on this cold restart. */
@@ -91,6 +110,7 @@ static char *drop_root_pointer = drop_root;
 #define cluster_shared_fs_truncate cluster_shared_fs_sharedfs_truncate
 #define cluster_shared_fs_unlink cluster_shared_fs_sharedfs_unlink
 #define cluster_shared_fs_close cluster_shared_fs_sharedfs_close
+#define cluster_shared_fs_get_active_ops() (&cluster_shared_fs_sharedfs_ops)
 #define RegisterSyncRequest drop_forget
 #define cluster_smgr_user_relations true
 #define cluster_shared_storage_backend CLUSTER_SHARED_FS_BACKEND_CLUSTER_FS
@@ -167,26 +187,6 @@ bool
 drop_files_exists(RelFileLocator locator, ForkNumber fork)
 {
 	return cluster_shared_fs_sharedfs_exists(locator, fork);
-}
-
-bool
-drop_files_remove(RelFileLocator locator)
-{
-	volatile bool removed = false;
-
-	PG_TRY();
-	{
-		RelFileLocatorBackend backend_locator = {locator, InvalidBackendId};
-
-		cluster_smgr_unlink(backend_locator, InvalidForkNumber, true);
-		removed = true;
-	}
-	PG_CATCH();
-	{
-		/* The fixture's error boundary owns no backend ErrorData. */
-	}
-	PG_END_TRY();
-	return removed;
 }
 
 bool

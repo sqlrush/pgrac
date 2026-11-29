@@ -8,7 +8,7 @@ extern bool drop_files_setup(const char *root);
 extern bool drop_files_seed(RelFileLocator locator);
 extern bool drop_files_path(RelFileLocator locator, ForkNumber fork, char path[MAXPGPATH]);
 extern bool drop_files_exists(RelFileLocator locator, ForkNumber fork);
-extern bool drop_files_remove(RelFileLocator locator);
+extern void drop_files_set_unlink_fault(const char *path);
 extern bool drop_files_sync(RelFileLocator locator);
 extern RelFileNumber drop_files_allocate(RelFileLocator start, bool coupled);
 

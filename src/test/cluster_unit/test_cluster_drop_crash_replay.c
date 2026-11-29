@@ -51,6 +51,7 @@ open_target(RelFileLocator locator, BackendId backend)
 	if (backend != InvalidBackendId || !RelFileLocatorEquals(locator, restart_key.locator))
 		abort();
 	handle.smgr_rlocator = (RelFileLocatorBackend){locator, backend};
+	handle.smgr_which = CLUSTER_SMGR_SMGRSW_INDEX;
 	return &handle;
 }
 
@@ -67,14 +68,12 @@ target_blocks(SMgrRelation rel, ForkNumber fork)
 }
 
 static void
-unlink_targets(SMgrRelation *rels, int count, bool redo)
+drop_buffers(SMgrRelation *rels, int count)
 {
 	drop_crash_before_delete();
-	if (count != 1 || !redo || rels[0] != &handle)
+	if (count != 1 || rels[0] != &handle)
 		abort();
 	drop_crash_native_calls++;
-	if (!drop_files_remove(rels[0]->smgr_rlocator.locator))
-		pg_re_throw();
 }
 
 static bool
@@ -103,11 +102,38 @@ static const ClusterSharedFsOps storage_ops = { .id = CLUSTER_SHARED_FS_BACKEND_
 #define smgrclose(rel) ((void)(rel))
 #define smgrexists(rel, fork) drop_files_exists((rel)->smgr_rlocator.locator, fork)
 #define smgrnblocks target_blocks
-#define smgrdounlinkall unlink_targets
 #define XLogDropRelation(loc, fork) ((void)(loc), (void)(fork))
 #define palloc malloc
 #define palloc0(bytes) calloc(1, bytes)
 #define pfree free
+
+/* Execute smgr.c's complete dispatcher. The cold fixture has no cached
+ * descriptors, resident relation buffers, online KO handoff or CR pool. */
+static void
+close_fork(SMgrRelation rel, ForkNumber fork)
+{
+	if (rel != &handle || fork < MAIN_FORKNUM || fork > MAX_FORKNUM)
+		abort();
+}
+
+static const struct {
+	void (*smgr_close)(SMgrRelation, ForkNumber);
+	void (*smgr_unlink)(RelFileLocatorBackend, ForkNumber, bool);
+} smgrsw[] = { [CLUSTER_SMGR_SMGRSW_INDEX] = { close_fork, cluster_smgr_unlink } };
+
+#define smgrdounlinkall drop_crash_smgrdounlinkall
+#define DropRelationsAllBuffers drop_buffers
+#define CacheInvalidateSmgr(loc) ((void)(loc))
+#define cluster_ko_shared_native_prepare_drop_v2(loc) false
+#define cluster_ko_shared_native_drop_buffers_released_v2(loc) ((void)(loc))
+#define cluster_ko_shared_native_drop_deferred_v2(loc) (abort(), false)
+#define cluster_smgr_invalidate_unlink_pending(loc) ((void)(loc))
+#define CLUSTER_INJECTION_POINT(name) ((void)0)
+#define cluster_injection_should_skip(name) false
+#define cluster_cr_pool_rel_generation_enabled() false
+#define cluster_cr_pool_unlink_locator(loc) ((void)(loc))
+#define cluster_cr_pool_bump_epoch() ((void)0)
+#include "test_cluster_ko_unlink.inc"
 
 /* Cold ALREADY owns no live buffer or cached prepared entry. */
 #define cluster_space_drop_finish(state) do { \

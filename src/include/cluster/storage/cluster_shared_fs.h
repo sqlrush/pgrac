@@ -376,6 +376,8 @@ extern bool cluster_shared_fs_sharedfs_drop_durable(const struct ClusterSpaceIde
  * No mutation, replay authority, receipt or completion publication. The caller
  * must retain the original exclusive cold scope and exact executed DROP proof. */
 extern bool cluster_shared_fs_sharedfs_sync_drop_result(RelFileLocator locator);
+/* Before cold SPACE unlink, prove every other auxiliary name is absent. */
+extern bool cluster_shared_fs_sharedfs_drop_aux_absent(RelFileLocator locator);
 
 /* Original exclusive cold CREATE owner only. Sync the existing MAIN/SPACE
  * file and every directory from its parent through the configured root.

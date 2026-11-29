@@ -596,6 +596,16 @@ cluster_smgr_unlink_fork(RelFileLocatorBackend rlocator, ForkNumber forknum, boo
 		return;
 	}
 
+	/* smgrdounlinkall calls us separately for each fork. An auxiliary
+	 * unlink can return after WARNING. Keep the cold identity pages until
+	 * all preceding auxiliary names are gone, so the COMMIT can retry. */
+	if (forknum == SPACE_FORKNUM && isRedo && cluster_shared_config && !IsBinaryUpgrade
+		&& !RelFileLocatorBackendIsTemp(rlocator) && cluster_cold_replay_window_active_v1()) {
+		if (cluster_shared_fs_get_active_ops() != &cluster_shared_fs_sharedfs_ops
+			|| !cluster_shared_fs_sharedfs_drop_aux_absent(rlocator.locator))
+			return;
+	}
+
 	cluster_smgr_forget_fsync(rlocator.locator, forknum);
 	cluster_shared_fs_unlink(rlocator.locator, forknum);
 }
@@ -754,20 +764,9 @@ cluster_smgr_unlink(RelFileLocatorBackend rlocator, ForkNumber forknum, bool isR
 
 		if (!(cluster_shared_config && !isRedo && !IsBinaryUpgrade
 			  && !RelFileLocatorBackendIsTemp(rlocator)
-			  && cluster_smgr_unlink_committed_drop(rlocator.locator))) {
-			bool cold_drop = isRedo && cluster_shared_config && !RelFileLocatorBackendIsTemp(rlocator)
-							 && !IsBinaryUpgrade && cluster_cold_replay_window_active_v1();
-
-			for (f = MAIN_FORKNUM; f <= MAX_FORKNUM; f++) {
+			  && cluster_smgr_unlink_committed_drop(rlocator.locator)))
+			for (f = MAIN_FORKNUM; f <= MAX_FORKNUM; f++)
 				cluster_smgr_unlink_fork(rlocator, f, isRedo);
-				/* An auxiliary unlink can return after reporting WARNING.
-				 * Keep the typed SPACE pages for the next cold attempt. The
-				 * COMMIT owner independently verifies the whole file set. */
-				if (cold_drop && f > MAIN_FORKNUM && f < SPACE_FORKNUM
-					&& cluster_shared_fs_exists(rlocator.locator, f))
-					break;
-			}
-		}
 
 		/* No backend handles remain, including the retained MAIN tombstone. */
 		if (cluster_smgr_relations != NULL)

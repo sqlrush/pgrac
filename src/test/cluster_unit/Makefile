@@ -6235,7 +6235,7 @@ test_cluster_drop_crash: $(DROP_CRASH_FIXTURE_OBJS) test_cluster_drop_crash_repl
 test_cluster_drop_crash: test_cluster_drop_crash_replay.o $(top_builddir)/src/backend/cluster/cluster_wal_claim.o xlogreader_fs.o
 test_cluster_drop_crash: CLUSTER_COLD_EXTRA_O = test_cluster_drop_crash_replay.o xlogreader_fs.o $(DROP_CRASH_FIXTURE_OBJS)
 
-test_cluster_drop_crash_replay.o: test_cluster_drop_crash_replay.c test_cluster_drop_crash_files.h test_cluster_drop_crash_replay.h test_cluster_drop_crash_space.h test_cluster_drop_crash_native.inc
+test_cluster_drop_crash_replay.o: test_cluster_drop_crash_replay.c test_cluster_drop_crash_files.h test_cluster_drop_crash_replay.h test_cluster_drop_crash_space.h test_cluster_drop_crash_native.inc test_cluster_ko_unlink.inc
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
 
 test_cluster_drop_crash_native.inc: $(top_srcdir)/src/backend/cluster/cluster_space_storage.c $(top_srcdir)/src/backend/storage/smgr/md.c Makefile
