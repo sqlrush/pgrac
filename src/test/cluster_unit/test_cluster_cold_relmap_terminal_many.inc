@@ -25,6 +25,8 @@ terminal_many_setup(uint32 count, bool aborted)
 	terminal_namespace_records = calloc(count, sizeof(*terminal_namespace_records));
 	terminal_many_inputs = calloc(count, sizeof(*terminal_many_inputs));
 	terminal_many_count = count;
+	if (cold_cohort_shape == COLD_COHORT_FOUNDER_FOREIGN_EMPTY)
+		cold_original_feed = terminal_managed_side_feed;
 #ifdef TEST_TERMINAL_REAL_START
 	/* The original Start bridge intentionally retains its creation refusal.
 	 * Its batch starts pending-only; the other target tests the mixed plan. */
@@ -34,6 +36,7 @@ terminal_many_setup(uint32 count, bool aborted)
 	pending_terminal_setup(aborted);
 	terminal_many_creation_count = 1;
 #endif
+	cold_original_feed = NULL;
 	terminal_namespace_count = 0;
 	fd = open(test_root, O_RDONLY | O_DIRECTORY); UT_ASSERT(fd >= 0);
 	for (uint32 i = 0; i < count; ++i) {
@@ -518,10 +521,11 @@ UT_TEST(test_start_managed_debt_pages_bind_the_whole_batch)
 	managed_namespace_batch = true;
 	managed_namespace_index = 1;
 	managed_wal_birth = 91;
-	/* The fixture's first legacy WAL record stays in the physical stream.
-	 * The independent managed inventory declares the following 65 entries. */
+	/* The legacy frame ends at redo. All 65 replay updates are managed. */
 	cold_cohort_shape = COLD_COHORT_FOUNDER_FOREIGN_EMPTY;
 	terminal_many_setup(count + 1, false);
+	UT_ASSERT_EQ(terminal_namespace_records[0].exclusive_end, prefix_base_expected.native_redo);
+	UT_ASSERT_EQ(terminal_namespace_records[1].record_start, prefix_base_expected.native_redo);
 	terminal_plan.relmap_inputs = terminal_many_inputs + 1;
 	terminal_plan.relmap_count = terminal_plan.relmap_input_capacity = count;
 	terminal_pins.count = terminal_pins.expected = count;
@@ -580,6 +584,43 @@ UT_TEST(test_start_managed_debt_pages_bind_the_whole_batch)
 	free(files);
 	free(page);
 	terminal_many_done();
+}
+
+/* The WAL is intact in all cases. Vary the sealed witness set or the
+ * declared birth without changing the original pending bytes on disk. */
+UT_TEST(test_managed_terminal_requires_exact_sealed_side)
+{
+	enum { MISSING, EXTRA, WRONG_BIRTH };
+	for (unsigned fault = MISSING; fault <= WRONG_BIRTH; ++fault) {
+		ColdRelmapInput *entry;
+
+		managed_namespace_index = 1;
+		managed_namespace_batch = true;
+		managed_wal_birth = 91;
+		cold_cohort_shape = COLD_COHORT_FOUNDER_FOREIGN_EMPTY;
+		omit_managed_side_witness = fault == MISSING;
+		terminal_many_setup(fault == EXTRA ? 3 : 2, false);
+		omit_managed_side_witness = false;
+		entry = &terminal_many_inputs[1];
+		terminal_plan.relmap_inputs = entry;
+		terminal_plan.relmap_count = terminal_plan.relmap_input_capacity = 1;
+		terminal_pins.images[0] = entry->input.staged;
+		terminal_pins.count = terminal_pins.expected = 1;
+		terminal_managed_cohort();
+		if (fault == WRONG_BIRTH)
+			++entry->input.file_identity.creation_generation;
+		UT_ASSERT_EQ(terminal_side_count(cold_original_plan, &entry->input.source),
+					 fault == EXTRA ? 2 : fault == MISSING ? 0 : 1);
+		UT_ASSERT_EQ(terminal_side_input(cold_original_plan, &entry->input), fault == EXTRA);
+		terminal_exclusive_grants = 0;
+		UT_ASSERT(!cluster_cold_relmap_pending_terminal_capture_v1(&terminal_typed, terminal_fence));
+		UT_ASSERT(terminal_plan.relmap_failed && terminal_plan.relmap_terminal_attempted);
+		UT_ASSERT(!cluster_cold_relmap_pending_terminal_capture_v1(&terminal_typed, terminal_fence));
+		UT_ASSERT_EQ(test_relmap_native_clog_stats().calls, 0);
+		UT_ASSERT_EQ(terminal_exclusive_grants, 0);
+		UT_ASSERT(terminal_pins.count == 1 && !terminal_pins.transferred);
+		terminal_many_done();
+	}
 }
 
 UT_TEST(test_start_debt_page_refuses_unclassified_pending)

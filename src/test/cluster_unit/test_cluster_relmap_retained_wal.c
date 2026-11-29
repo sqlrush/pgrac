@@ -66,6 +66,7 @@ static bool cold_native_real_storage;
 static bool cold_native_real_pin, cold_pin_postwrite_loss, cold_pin_unknown_loss;
 static void cold_original_pin_setup(void);
 static void cold_original_scope_setup(void);
+static ClusterWalRecordVisitor cold_original_feed;
 static void cold_original_scope_done(void);
 static void cold_original_protection_setup(void);
 static void cold_original_authority_postwrite(void);
@@ -2260,6 +2261,13 @@ terminal_prefix_fixture(bool aborting, unsigned fault)
 	a->checkpoint = at;
 	a->checkpoint_copy.redo
 		= fault == 6 ? lower + MAXALIGN(SizeOfXLogRecord + 2 + sizeof(timestamp)) : lower;
+#ifdef TEST_TERMINAL_NAMESPACE_BATCH
+	/* The legacy prefix ends at redo. Every following relmap update belongs
+	 * to the managed replay batch. Bind this cut into the checkpoint itself. */
+	if (cold_original_feed)
+		a->checkpoint_copy.redo = terminal_namespace_end(lower,
+			SizeOfXLogRecord + 5 + MinSizeOfRelmapUpdate + sizeof(RelMapFile));
+#endif
 	native.state = a->state;
 	native.checkPoint = a->checkpoint;
 	native.checkPointCopy = a->checkpoint_copy;

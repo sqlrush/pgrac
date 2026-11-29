@@ -1,6 +1,6 @@
 /* Real retained WAL/terminal/CLOG through the cross-stage participant.
- * Start, declared relmap SIDE witnesses and installed-writer leaves remain
- * controlled. Author: SqlRush <sqlrush@gmail.com> */
+ * The managed cohort captures SIDE from WAL. Other fixtures may isolate
+ * the declared SIDE, Start and installed-writer leaves. Author: SqlRush <sqlrush@gmail.com> */
 int terminal_retained_fixture_main(int argc, char **argv);
 #define TEST_TERMINAL_NAMESPACE_BATCH
 #define TEST_RELMAP_RETAINED_MAIN terminal_retained_fixture_main
@@ -8,6 +8,8 @@ int terminal_retained_fixture_main(int argc, char **argv);
 #include "cluster/cluster_cold_recovery_plan_internal.h"
 #include "cluster/cluster_recovery_plan.h"
 #include "test_cluster_cold_relmap_terminal_namespace.h"
+#undef rf_side_online_plan_relmap_input_matches_v1
+#undef rf_side_online_plan_relmap_count_v1
 #include "cluster/cluster_relmap_terminal_internal.h"
 #include "cluster/cluster_thread_recovery.h"
 #include "cluster/cluster_ir.h"
@@ -46,10 +48,68 @@ void terminal_lock_release(LWLock *lock)
 	retained_mapping_shared = false;
 }
 
+static bool omit_managed_side_witness;
+
 static uint32
 terminal_wal_participant(void)
 {
 	return cold_cohort_shape == COLD_COHORT_FOUNDER_FOREIGN_EMPTY ? 1 : 0;
+}
+
+/* The original ROOT reader supplies the witness while the SIDE plan is
+ * open, before terminal_setup creates the separate replay declaration. */
+static bool
+terminal_managed_side_feed(XLogReaderState *reader, void *arg)
+{
+	const RelmapRetainedSideFeed *feed = arg;
+	const ClusterRelmapPendingSideSource *stream = feed->input;
+	ClusterColdRelmapInputV1 input = {0};
+	RfPageOnlineRecordIdentityV1 identity = {0};
+	RfDetachedRecordPlanV1 record = {0};
+
+	if (XLogRecGetRmid(reader) != RM_RELMAP_ID)
+		return relmap_retained_side_feed(reader, arg);
+	if (reader->EndRecPtr <= prefix_base_expected.native_redo)
+		return true;
+	if (reader->ReadRecPtr < prefix_base_expected.native_redo
+		|| XLogRecGetInfo(reader) != XLOG_RELMAP_UPDATE_V2)
+		return false;
+	if (omit_managed_side_witness)
+		return true;
+	if (!cluster_relmap_wal_observe_intent_v2(XLogRecGetData(reader), XLogRecGetDataLen(reader),
+											  &input.file_identity, &input.staged))
+		return false;
+	input.source = stream->source;
+	input.participant = terminal_wal_participant();
+	input.cut = (ClusterColdParticipantV1){
+		.thread_id = stream->cut.failed_thread, .timeline = stream->cut.timeline_id,
+		.owner_incarnation = stream->cut.origin_owner_incarnation,
+		.physical_lower = stream->cut.scan_begin_inclusive, .native_redo = prefix_base_expected.native_redo,
+		.tail_end = stream->cut.scan_end_exclusive
+	};
+	input.frame = (ClusterColdRecordFrameV1){
+		.read_rec_ptr = reader->ReadRecPtr, .end_rec_ptr = reader->EndRecPtr,
+		.record_crc = reader->record->header.xl_crc, .participant = input.participant,
+		.source_xid = XLogRecGetXid(reader), .source_top_xid = reader->record->toplevel_xid,
+		.rmid = XLogRecGetRmid(reader), .info = XLogRecGetInfo(reader)
+	};
+	input.staged.pending_owner.wal_end = reader->EndRecPtr;
+	identity.participant_index = feed->participant;
+	identity.record.system_identifier = reader->system_identifier;
+	memcpy(identity.record.storage_uuid, stream->source.claim.identity.storage_uuid, 16);
+	identity.record.origin_thread = reader->cluster_expected_thread_id;
+	identity.record.timeline_id = reader->seg.ws_tli;
+	identity.record.read_rec_ptr = input.frame.read_rec_ptr;
+	identity.record.end_rec_ptr = input.frame.end_rec_ptr;
+	identity.record.record_crc = input.frame.record_crc;
+	identity.record.rmid = input.frame.rmid;
+	identity.record.info = input.frame.info;
+	record.source_record = reader;
+	record.preflight_complete = true;
+	return rf_opcode_route_lookup_v1(input.frame.rmid, input.frame.info, false, true,
+									 &record.route) == RF_OPCODE_ROUTE_OK
+		&& rf_side_online_plan_feed_relmap_v1(cold_original_plan, &record, &identity, &input)
+			== RF_PAGE_PROOF_DETAIL_OK;
 }
 
 bool terminal_checkpoint(const ClusterColdTypedV1 *typed, uint32 p,
@@ -205,6 +265,8 @@ bool terminal_registry_current(ClusterColdTypedV1 *typed, struct ClusterRecovery
 }
 bool terminal_side_input(const RfSideOnlinePlanV1 *side, const ClusterColdRelmapInputV1 *input)
 {
+	if (cold_cohort_shape == COLD_COHORT_FOUNDER_FOREIGN_EMPTY)
+		return rf_side_online_plan_relmap_input_matches_v1(side, input);
 	if (side != cold_original_plan) return false;
 	for (uint32 i = 0; i < terminal_plan.relmap_count; ++i)
 		if (memcmp(input, &terminal_plan.relmap_inputs[i].input, sizeof(*input)) == 0)
@@ -213,6 +275,8 @@ bool terminal_side_input(const RfSideOnlinePlanV1 *side, const ClusterColdRelmap
 }
 uint32 terminal_side_count(const RfSideOnlinePlanV1 *side, const ClusterWalSourceRef *source)
 {
+	if (cold_cohort_shape == COLD_COHORT_FOUNDER_FOREIGN_EMPTY)
+		return rf_side_online_plan_relmap_count_v1(side, source);
 	return side == cold_original_plan && memcmp(source, &terminal_typed.sources[terminal_wal_participant()], sizeof(*source)) == 0
 		? terminal_plan.relmap_count : UINT32_MAX;
 }
@@ -780,9 +844,10 @@ int main(int argc, char **argv)
 {
 	test_program_path = argv[0]; setup_fixture();
 #ifdef TEST_TERMINAL_REAL_START
-	UT_PLAN(25);
+	UT_PLAN(26);
 	UT_RUN(test_start_debt_page_refuses_unclassified_pending);
 	UT_RUN(test_start_managed_debt_pages_bind_the_whole_batch);
+	UT_RUN(test_managed_terminal_requires_exact_sealed_side);
 	UT_RUN(test_deferred_cut_uses_original_terminal);
 	UT_RUN(test_managed_terminal_uses_original_wal_and_file_birth);
 	UT_RUN(test_terminal_episode_after_scope_commit);
@@ -838,9 +903,10 @@ int main(int argc, char **argv)
 		UT_RUN(test_terminal_many_partial_capture_error_keeps_all_debt);
 		UT_DONE(); return ut_failed_count != 0;
 	}
-	UT_PLAN(36);
+	UT_PLAN(37);
 	UT_RUN(test_start_debt_page_refuses_unclassified_pending);
 	UT_RUN(test_start_managed_debt_pages_bind_the_whole_batch);
+	UT_RUN(test_managed_terminal_requires_exact_sealed_side);
 	UT_RUN(test_deferred_cut_uses_original_terminal);
 	UT_RUN(test_managed_terminal_page_guards_the_entire_output);
 	UT_RUN(test_managed_terminal_uses_original_wal_and_file_birth);
