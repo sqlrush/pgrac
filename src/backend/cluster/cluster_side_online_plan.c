@@ -2916,12 +2916,47 @@ side_undo_mark_predecessor(const RfSideOnlinePlanV1 *plan, uint32 mark_index,
 }
 
 static bool
+side_undo_segment_birth(const RfSideOnlineOperationV1 *op)
+{
+	return op->kind == RF_SIDE_ONLINE_OPERATION_UNDO
+		   && (op->undo.kind == CLUSTER_UNDO_KIND_SEGMENT_INIT
+			   || op->undo.kind == CLUSTER_UNDO_KIND_SEGMENT_REUSE);
+}
+
+/* The last visited batch can be on neither the immutable start segment
+ * nor the next segment. Take its physical identity from the original WAL. */
+static bool
+side_undo_mark_range_survives(const RfSideOnlinePlanV1 *plan, uint32 first_birth,
+							  uint32 cursor_index, uint32 mark_segment,
+							  const UndoSavepointRollbackPayload *body)
+{
+	const RfSideOnlineOperationV1 *cursor = &plan->operations[cursor_index];
+
+	for (uint32 i = first_birth; i < cursor_index; i++) {
+		const RfSideOnlineOperationV1 *op = &plan->operations[i];
+		uint32 segment;
+
+		if (op->identity.participant_index != cursor->identity.participant_index
+			|| !side_undo_segment_birth(op))
+			continue;
+		segment = op->undo.segment_id;
+		if (segment == mark_segment || segment == cursor->undo.segment_id
+			|| segment == uba_get_segment_id(body->start_uba)
+			|| (!UBA_is_invalid(body->next_uba) && segment == uba_get_segment_id(body->next_uba))
+			|| (!UBA_is_invalid(body->stop_uba) && segment == uba_get_segment_id(body->stop_uba)))
+			return false;
+	}
+	return true;
+}
+
+static bool
 side_undo_cursor_mark(const RfSideOnlinePlanV1 *plan, uint32 index, uint16 row,
 					  const UndoRecordHeader *control, const UndoOperationTrailer *owner,
 					  const UndoSavepointRollbackPayload *body)
 {
 	const RfSideOnlineOperationV1 *cursor = &plan->operations[index];
 	uint32 participant = cursor->identity.participant_index;
+	uint32 first_birth = index;
 	XLogRecPtr cut = body->last_effect_wal_lsn;
 
 	/* Pre-redo progress belongs to the original checkpoint/base owner.
@@ -2939,11 +2974,8 @@ side_undo_cursor_mark(const RfSideOnlinePlanV1 *plan, uint32 index, uint16 row,
 		if (mark->identity.participant_index != participant)
 			continue;
 		if (mark->identity.record.end_rec_ptr > cut) {
-			if (mark->kind == RF_SIDE_ONLINE_OPERATION_UNDO
-				&& mark->undo.segment_id == cursor->undo.segment_id
-				&& (mark->undo.kind == CLUSTER_UNDO_KIND_SEGMENT_INIT
-					|| mark->undo.kind == CLUSTER_UNDO_KIND_SEGMENT_REUSE))
-				return false;
+			if (side_undo_segment_birth(mark))
+				first_birth = i - 1;
 			continue;
 		}
 		if (mark->identity.record.end_rec_ptr != cut || mark->kind != RF_SIDE_ONLINE_OPERATION_UNDO
@@ -2952,6 +2984,7 @@ side_undo_cursor_mark(const RfSideOnlinePlanV1 *plan, uint32 index, uint16 row,
 			|| mark->source_xid != (TransactionId)owner->operation_fxid
 			|| (TransactionIdIsValid(mark->source_top_xid)
 				&& mark->source_top_xid != (TransactionId)owner->canonical_top_fxid)
+			|| !side_undo_mark_range_survives(plan, first_birth, index, mark->undo.segment_id, body)
 			|| !side_undo_wal_rows(plan, mark, &rows)
 			|| !side_undo_mark_predecessor(plan, i - 1, cursor, row, control, owner,
 										   body, &next, &visited)
