@@ -12,7 +12,6 @@
  */
 #include "postgres_fe.h"
 #include <time.h>
-#include "common/pgrac_fence_map.h"
 #include "pgrac_fenced_config.h"
 #include "pgrac_fenced_target_client.h"
 #include "pgrac_fenced_target_request.h"
@@ -31,8 +30,6 @@ static bool
 target_map(const PgracFencedConfigV1 *config, const PgracFencedTargetV1 *target,
 		   const PgracFencedJournalRecordV1 *record, uint32 *routes)
 {
-	PgracFenceMapExpectedV2 expected = { 0 };
-	PgracProtectedSetDecodedV2 decoded;
 	const PgracFencedNodeConfigV1 *node;
 	static const uint8 zero[32] = { 0 };
 	if (config == NULL || target == NULL || !config->native.present || config->format_version != 2
@@ -59,18 +56,8 @@ target_map(const PgracFencedConfigV1 *config, const PgracFencedTargetV1 *target,
 				|| memcmp(record->intent.protected_set_digest, node->protected_set_digest, 32)
 					   != 0)))
 		return false;
-	expected.system_identifier = config->system_identifier;
-	expected.victim_node_id = target->victim_node_id;
-	expected.mapping_generation = config->mapping_generation;
-	memcpy(expected.protected_set_digest, node->protected_set_digest, 32);
-	if (pgrac_fence_map_v2_verify(node->adapter_data, node->adapter_data_len,
-								  config->map_public_key, &expected, &decoded)
-			!= PGRAC_FENCE_MAP_OK
-		|| memcmp(decoded.set.guest_uuid, node->target_uuid, 16) != 0
-		|| memcmp(decoded.set.storage_uuid, config->storage_uuid, 16) != 0)
-		return false;
-	*routes = decoded.set.route_count;
-	return true;
+	*routes = pgrac_fenced_config_libvirt_route_count(config, target->victim_node_id);
+	return *routes != 0;
 }
 
 /* Each leg uses the original owner deadline, including decode and publication. */

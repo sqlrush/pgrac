@@ -530,14 +530,42 @@ pgrac_fenced_config_parse(const uint8 *bytes, size_t len, PgracFencedConfigV1 *o
 	return parse_config(bytes, len, version, out);
 }
 
-bool
-pgrac_fenced_config_protected_set_digest(const PgracFencedConfigV1 *config,
-	int32 node_id, uint8 digest[32])
+/* Verify the map in the context of its native consumer. The generic map
+ * verifier also serves other deployments and does not select a provider. */
+uint32
+pgrac_fenced_config_libvirt_route_count(const PgracFencedConfigV1 *config, int32 node_id)
 {
-	PgracFenceMapExpectedV2 expected;
+	static const char profile[] = "pre2-kvm-gfs2-v1";
+	PgracFenceMapExpectedV2 expected = { 0 };
 	PgracProtectedSetDecodedV2 decoded;
 	const PgracFencedNodeConfigV1 *node;
 
+	if (config == NULL || config->format_version != 2
+		|| config->storage_backend_id != 3
+		|| config->provider_id != PGRAC_FENCED_PROVIDER_ID_PACEMAKER_LIBVIRT_V1
+		|| node_id < 0 || node_id >= PGRAC_FENCED_MAX_NODES)
+		return 0;
+	node = &config->nodes[node_id];
+	if (!node->present || node->adapter_data_len > sizeof(node->adapter_data))
+		return 0;
+	expected.system_identifier = config->system_identifier;
+	expected.victim_node_id = (uint32)node_id;
+	expected.mapping_generation = config->mapping_generation;
+	memcpy(expected.protected_set_digest, node->protected_set_digest, 32);
+	if (pgrac_fence_map_v2_verify(node->adapter_data, node->adapter_data_len,
+		config->map_public_key, &expected, &decoded) != PGRAC_FENCE_MAP_OK
+		|| decoded.set.certification_profile.length != sizeof(profile) - 1
+		|| memcmp(decoded.set.certification_profile.data, profile, sizeof(profile) - 1) != 0
+		|| memcmp(decoded.set.guest_uuid, node->target_uuid, 16) != 0
+		|| memcmp(decoded.set.storage_uuid, config->storage_uuid, 16) != 0)
+		return 0;
+	return decoded.set.route_count;
+}
+
+bool
+pgrac_fenced_config_protected_set_digest(const PgracFencedConfigV1 *config,
+										int32 node_id, uint8 digest[32])
+{
 	if (digest == NULL)
 		return false;
 	memset(digest, 0, PGRAC_FENCED_CONFIG_DIGEST_BYTES);
@@ -548,23 +576,9 @@ pgrac_fenced_config_protected_set_digest(const PgracFencedConfigV1 *config,
 		&& config->provider_id != PGRAC_FENCED_PROVIDER_ID_PACEMAKER_LIBVIRT_V1)
 		return pgrac_external_fence_protected_set_digest_v1(config->storage_backend_id,
 			config->storage_uuid, digest);
-	if (config->format_version != 2 || config->storage_backend_id != 3
-		|| config->provider_id != PGRAC_FENCED_PROVIDER_ID_PACEMAKER_LIBVIRT_V1)
+	if (pgrac_fenced_config_libvirt_route_count(config, node_id) == 0)
 		return false;
-	node = &config->nodes[node_id];
-	if (node->adapter_data_len > sizeof(node->adapter_data))
-		return false;
-	memset(&expected, 0, sizeof(expected));
-	expected.system_identifier = config->system_identifier;
-	expected.victim_node_id = node_id;
-	expected.mapping_generation = config->mapping_generation;
-	memcpy(expected.protected_set_digest, node->protected_set_digest, 32);
-	if (pgrac_fence_map_v2_verify(node->adapter_data, node->adapter_data_len,
-		config->map_public_key, &expected, &decoded) != PGRAC_FENCE_MAP_OK
-		|| memcmp(decoded.set.guest_uuid, node->target_uuid, 16) != 0
-		|| memcmp(decoded.set.storage_uuid, config->storage_uuid, 16) != 0)
-		return false;
-	memcpy(digest, expected.protected_set_digest, 32);
+	memcpy(digest, config->nodes[node_id].protected_set_digest, 32);
 	return true;
 }
 
