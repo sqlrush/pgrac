@@ -610,6 +610,11 @@ typedef struct ClusterPcmResourceXControlIntent {
 	uint8 payload[RESOURCE_X_PROOF_V1_BYTES];
 } ClusterPcmResourceXControlIntent;
 
+typedef struct ClusterPcmResourceXRequesterSettlementIntent {
+	ResourceXIntentSlot slot;
+	uint8 payload[RESOURCE_X_SHORT_V1_BYTES];
+} ClusterPcmResourceXRequesterSettlementIntent;
+
 typedef struct ClusterPcmResourceXSourceSettlement {
 	ClusterPcmResourceXControlIntent intent;
 	uint64 last_loss_send_us;
@@ -736,7 +741,7 @@ typedef struct ClusterPcmResourceXMasterState {
 	ClusterPcmResourceXControlIntent grant_intent;
 	ClusterPcmResourceXRequesterJoin requester_join;
 	ClusterPcmResourceXDeferredSettlement deferred_settlement;
-	ClusterPcmResourceXControlIntent requester_settlement_intent;
+	ClusterPcmResourceXRequesterSettlementIntent requester_settlement_intent;
 	ClusterPcmResourceXSourceSettlement source_settlement;
 	ClusterPcmResourceXSettlementRetry settlement_retry;
 	ClusterPcmResourceXHolderImage holder_image;
@@ -785,7 +790,7 @@ StaticAssertDecl(sizeof(ClusterPcmResourceXRequesterJoin) == 9120,
 				 "Resource-X requester join layout must remain 9120 bytes");
 StaticAssertDecl(sizeof(ClusterPcmResourceXDeferredSettlement) == 160,
 				 "Resource-X deferred settlement must remain bounded");
-StaticAssertDecl(sizeof(ClusterPcmResourceXMasterState) == 51504,
+StaticAssertDecl(sizeof(ClusterPcmResourceXMasterState) == 51344,
 				 "D4 Resource-X master state must bind object generation");
 
 typedef struct ClusterPcmShared {
@@ -25117,7 +25122,7 @@ pcm_resource_x_requester_retirement_prepare_locked(struct GrdEntry *entry,
 }
 
 static void
-pcm_resource_x_requester_settlement_clear(ClusterPcmResourceXControlIntent *intent)
+pcm_resource_x_requester_settlement_clear(ClusterPcmResourceXRequesterSettlementIntent *intent)
 {
 	Assert(intent != NULL);
 	memset(intent, 0, sizeof(*intent));
@@ -25130,7 +25135,7 @@ pcm_resource_x_requester_settlement_arm_locked(struct GrdEntry *entry,
 {
 	ClusterPcmResourceXMasterState *state;
 	ClusterPcmResourceXRequesterJoin *join;
-	ClusterPcmResourceXControlIntent *intent;
+	ClusterPcmResourceXRequesterSettlementIntent *intent;
 	ResourceXDecodedFrame grant;
 	ResourceXDecodedFrame image;
 	ResourceXDecodedFrame settlement;
