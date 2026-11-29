@@ -8,6 +8,8 @@ For database-account IPC also capture db-quorumN.json on each guest using
 sudo -u pgrac python3 -I capture_lab_db_quorum.py and supply --db-ids UID GID.
 For the witness check, collect LC_ALL=C corosync-qnetd-tool -s and -l -v on
 the storage guest as qnetd-status.txt and qnetd-clients.txt and use --witness-tls.
+For DLM placement capture LC_ALL=C crm_mon --one-shot --inactive
+--output-as=xml on each database guest as pacemakerN.xml and use --dlm-nodes.
 """
 
 import argparse
@@ -242,11 +244,16 @@ def main():
                         help="also require four IPC captures from this database UID and primary GID")
     parser.add_argument("--witness-tls", action="store_true",
                         help="require qnetd to report a verified client certificate for each member")
+    parser.add_argument("--dlm-nodes", nargs=4, metavar="NAME",
+                        help="verify the Started DLM clone on these Pacemaker names in address order")
     args = parser.parse_args()
     try:
         views = [tuple((args.directory / f"{name}{i}.txt").read_text(encoding="utf-8")
                        for name in ("quorum", "qdevice", "cmap")) for i in range(4)]
         ids = check_views(views, args.addresses, args.cluster, args.qnetd)
+        if args.dlm_nodes:
+            from check_lab_dlm_status import check_dlm_views
+            check_dlm_views(args.directory, args.dlm_nodes, ids)
         ring = field(views[0][0], "Ring ID")
         if args.witness_tls:
             status = (args.directory / "qnetd-status.txt").read_text(encoding="utf-8")
@@ -263,7 +270,8 @@ def main():
     db = f" db_uid={args.db_ids[0]} db_gid={args.db_ids[1]}" if args.db_ids else ""
     tls = " qnetd_cert=verified" if args.witness_tls else ""
     for i, (address, member) in enumerate(zip(args.addresses, ids)):
-        print(f"node{i} {address} corosync_id={member}{db}{tls}")
+        dlm = f" dlm_started={args.dlm_nodes[i]}" if args.dlm_nodes else ""
+        print(f"node{i} {address} corosync_id={member}{db}{tls}{dlm}")
 
 
 if __name__ == "__main__":
