@@ -1324,6 +1324,18 @@ UT_TEST(test_shared_header_writers_invalidate_inventory_at_real_io)
 	remove_if_present(path);
 }
 
+static void
+check_named_header(const char *path, const PGAlignedBlock *expected)
+{
+	PGAlignedBlock disk;
+	int fd = open(path, O_RDONLY);
+
+	UT_ASSERT(fd >= 0);
+	UT_ASSERT_EQ(pread(fd, disk.data, BLCKSZ, 0), BLCKSZ);
+	UT_ASSERT_EQ(memcmp(disk.data, expected->data, BLCKSZ), 0);
+	UT_ASSERT_EQ(close(fd), 0);
+}
+
 UT_TEST(test_owner_flush_stages_only_the_durable_requalified_file)
 {
 	enum {
@@ -1333,11 +1345,12 @@ UT_TEST(test_owner_flush_stages_only_the_durable_requalified_file)
 		SYNC_FAILED,
 		OVERLAPPED,
 		PREFILE_REPLACED,
+		PREFILE_ABSENT,
 		EXIT_AFTER_FSYNC,
 		ROUTE_WITHDRAWN
 	};
 	ClusterUndoBlock0ResolvedRoot root;
-	PGAlignedBlock successor, disk;
+	PGAlignedBlock successor, replacement, disk;
 	char path[MAXPGPATH], moved[MAXPGPATH];
 	TTSlot slot;
 	uint16 count;
@@ -1351,10 +1364,15 @@ UT_TEST(test_owner_flush_stages_only_the_durable_requalified_file)
 	successor = original_header;
 	((UndoSegmentHeaderData *)successor.data)->tt_slots[0].xid = 702;
 	UT_ASSERT(cluster_undo_segment_header_seal(successor.data));
+	replacement = original_header;
+	((UndoSegmentHeaderData *)replacement.data)->tt_slots[1].xid = 704;
+	UT_ASSERT(cluster_undo_segment_header_seal(replacement.data));
 	for (int scenario = MATCH; scenario <= ROUTE_WITHDRAWN; scenario++) {
 		ClusterTTInventoryFlush flush = { 0 };
 		ClusterUndoBlock0Generation final = observed_key.generation;
 		ClusterTTInventoryWrite other = { 0 };
+		int sync_before = fsync_calls;
+		bool conflict = scenario == PREFILE_REPLACED || scenario == PREFILE_ABSENT;
 
 		UT_ASSERT_EQ(pwrite(fd, original_header.data, BLCKSZ, 0), BLCKSZ);
 		stage_test_image(&original_header);
@@ -1362,14 +1380,16 @@ UT_TEST(test_owner_flush_stages_only_the_durable_requalified_file)
 		UT_ASSERT_EQ(memcmp(disk.data, original_header.data, BLCKSZ), 0);
 		flush.write.expected = observed_key;
 		memset(&flush.write.expected.file, 0, sizeof(flush.write.expected.file));
-		if (scenario == PREFILE_REPLACED) {
+		if (conflict) {
 			UT_ASSERT_EQ(rename(path, moved), 0);
-			write_segment_file(path, original_header.data, UNDO_SEGMENT_SIZE_BYTES);
+			if (scenario == PREFILE_REPLACED)
+				write_segment_file(path, replacement.data, UNDO_SEGMENT_SIZE_BYTES);
 		}
 		observe_header_io = true;
 		fsync_fail_on_call = scenario == SYNC_FAILED ? fsync_calls + 1 : 0;
 		UT_ASSERT_EQ(cluster_undo_smgr_write_inventory_header(&flush, &successor),
-					 scenario != SYNC_FAILED);
+					 scenario != SYNC_FAILED && !conflict);
+		UT_ASSERT_EQ(fsync_calls - sync_before, conflict ? 0 : 1);
 		fsync_fail_on_call = 0;
 		observe_header_io = false;
 		check_staged_slot(false);
@@ -1377,7 +1397,7 @@ UT_TEST(test_owner_flush_stages_only_the_durable_requalified_file)
 		UT_ASSERT(!cluster_tt_inventory_count_staged(&observed_key.scope, 702, &count, &sequence));
 		if (scenario == REPLACED) {
 			UT_ASSERT_EQ(rename(path, moved), 0);
-			write_segment_file(path, original_header.data, UNDO_SEGMENT_SIZE_BYTES);
+			write_segment_file(path, replacement.data, UNDO_SEGMENT_SIZE_BYTES);
 		} else if (scenario == GENERATION_CHANGED)
 			final.value++;
 		else if (scenario == OVERLAPPED) {
@@ -1385,7 +1405,8 @@ UT_TEST(test_owner_flush_stages_only_the_durable_requalified_file)
 			UT_ASSERT(!cluster_tt_inventory_finish(&other, NULL, NULL));
 		}
 		UT_ASSERT_EQ(pread(fd, disk.data, BLCKSZ, 0), BLCKSZ);
-		UT_ASSERT_EQ(memcmp(disk.data, successor.data, BLCKSZ), 0);
+		UT_ASSERT_EQ(memcmp(disk.data, conflict ? original_header.data : successor.data, BLCKSZ),
+					 0);
 		if (scenario == EXIT_AFTER_FSYNC) {
 			UT_ASSERT_NOT_NULL(fd_exit_callback);
 			fd_exit_callback(1, fd_exit_arg);
@@ -1401,13 +1422,57 @@ UT_TEST(test_owner_flush_stages_only_the_durable_requalified_file)
 					 scenario == MATCH);
 		UT_ASSERT_EQ(count, scenario == MATCH ? 1 : 0);
 		check_staged_slot(false);
-		if (scenario == REPLACED || scenario == PREFILE_REPLACED) {
+		if (scenario == PREFILE_ABSENT) {
+			UT_ASSERT(access(path, F_OK) < 0 && errno == ENOENT);
+			UT_ASSERT_EQ(rename(moved, path), 0);
+		} else if (scenario == REPLACED || scenario == PREFILE_REPLACED) {
+			check_named_header(path, &replacement);
 			UT_ASSERT_EQ(unlink(path), 0);
 			UT_ASSERT_EQ(rename(moved, path), 0);
 		}
 	}
 	UT_ASSERT_EQ(close(fd), 0);
 	cluster_undo_smgr_fd_cache_reset();
+	remove_if_present(path);
+}
+
+UT_TEST(test_unqualified_header_writers_refuse_replaced_cache)
+{
+	ClusterUndoBlock0ResolvedRoot root;
+	PGAlignedBlock replacement, disk;
+	char path[MAXPGPATH], saved[MAXPGPATH];
+
+	initialize_inventory_file(&root, path);
+	UT_ASSERT(snprintf(saved, sizeof(saved), "%s.old", path) < (int)sizeof(saved));
+	replacement = original_header;
+	((UndoSegmentHeaderData *)replacement.data)->tail_block = 17;
+	UT_ASSERT(cluster_undo_segment_header_seal(replacement.data));
+	for (int patch = 0; patch <= 1; patch++) {
+		int fd = open(path, O_RDONLY);
+		int sync_before = fsync_calls;
+
+		UT_ASSERT(fd >= 0);
+		stage_test_image(&original_header);
+		UT_ASSERT(cluster_undo_smgr_read_block(root.intent, 1, 1, 0, disk.data));
+		UT_ASSERT_EQ(rename(path, saved), 0);
+		write_segment_file(path, replacement.data, UNDO_SEGMENT_SIZE_BYTES);
+		if (patch)
+			UT_ASSERT(!cluster_undo_smgr_write_header_bytes(
+				root.intent, 1, 1, offsetof(UndoSegmentHeaderData, tail_block),
+				replacement.data + offsetof(UndoSegmentHeaderData, tail_block), sizeof(uint32)));
+		else
+			UT_ASSERT(!cluster_undo_smgr_write_block(root.intent, 1, 1, 0, replacement.data, true));
+		UT_ASSERT_EQ(fsync_calls, sync_before);
+		check_staged_slot(false);
+		UT_ASSERT_EQ(pread(fd, disk.data, BLCKSZ, 0), BLCKSZ);
+		UT_ASSERT_EQ(memcmp(disk.data, original_header.data, BLCKSZ), 0);
+		check_named_header(path, &replacement);
+		UT_ASSERT(cluster_undo_smgr_read_block(root.intent, 1, 1, 0, disk.data));
+		UT_ASSERT_EQ(memcmp(disk.data, replacement.data, BLCKSZ), 0);
+		UT_ASSERT_EQ(close(fd), 0);
+		cluster_undo_smgr_fd_cache_reset();
+		UT_ASSERT_EQ(rename(saved, path), 0);
+	}
 	remove_if_present(path);
 }
 
@@ -1468,9 +1533,10 @@ UT_TEST(test_slot_patch_publishes_only_the_exact_written_page)
 		UT_ASSERT_EQ(cluster_undo_smgr_patch_header(scenario == CACHED ? -1 : fd, root.intent, 1, 1,
 													offsetof(UndoSegmentHeaderData, tt_slots),
 													(const char *)&next, sizeof(next), &patch),
-					 scenario != FAILED_SYNC);
+					 scenario != FAILED_SYNC && scenario != WRONG_FILE);
 		accept_checkpoint_debt = false;
-		UT_ASSERT_EQ(fsync_calls - sync_before, scenario == CHECKPOINT ? 0 : 1);
+		UT_ASSERT_EQ(fsync_calls - sync_before,
+					 scenario == CHECKPOINT || scenario == WRONG_FILE ? 0 : 1);
 		fsync_fail_on_call = 0;
 		observe_header_io = false;
 		check_staged_slot(false);
@@ -1479,7 +1545,10 @@ UT_TEST(test_slot_patch_publishes_only_the_exact_written_page)
 		((UndoSegmentHeaderData *)resident.data)->tt_slots[0] = next;
 		UT_ASSERT(cluster_undo_segment_header_seal(resident.data));
 		UT_ASSERT_EQ(pread(fd, disk.data, BLCKSZ, 0), BLCKSZ);
-		UT_ASSERT_EQ(memcmp(disk.data, resident.data, BLCKSZ), 0);
+		UT_ASSERT_EQ(
+			memcmp(disk.data, scenario == WRONG_FILE ? before.data : resident.data, BLCKSZ), 0);
+		if (scenario == WRONG_FILE)
+			check_named_header(path, &before);
 		if (scenario == OTHER_SLOT) {
 			((UndoSegmentHeaderData *)resident.data)->tt_slots[1].xid = 703;
 			UT_ASSERT(cluster_undo_segment_header_seal(resident.data));
@@ -1510,7 +1579,8 @@ main(void)
 
 	UT_ASSERT_NOT_NULL(mkdtemp(template));
 	strlcpy(publication_dir, template, sizeof(publication_dir));
-	UT_PLAN(35);
+	UT_PLAN(36);
+	UT_RUN(test_unqualified_header_writers_refuse_replaced_cache);
 	UT_RUN(test_slot_patch_publishes_only_the_exact_written_page);
 	UT_RUN(test_owner_flush_stages_only_the_durable_requalified_file);
 	UT_RUN(test_shared_header_writers_invalidate_inventory_at_real_io);

@@ -1998,7 +1998,8 @@ current_reuse_predecessor_exact(const char disk_page[BLCKSZ], const char residen
 	const UndoSegmentHeaderData *disk = (const UndoSegmentHeaderData *)disk_page;
 	uint32 i;
 
-	if (!current_reuse_page_identity(disk_page, key, generation, SEGMENT_RECYCLABLE)
+	if (cluster_undo_segment_header_integrity(disk_page) != CLUSTER_UNDO_HEADER_VALID
+		|| !current_reuse_page_identity(disk_page, key, generation, SEGMENT_RECYCLABLE)
 		|| !current_reuse_page_identity(resident_page, key, generation, SEGMENT_RECYCLABLE)
 		|| memcmp(disk_page, resident_page, BLCKSZ) != 0)
 		return false;
@@ -2582,7 +2583,8 @@ cluster_undo_block0_current_live_owner_recycle_exact(const ClusterUndoBlock0Logi
 		cleanup.pin_held = true;
 
 		if (!cluster_undo_smgr_read_block(root.intent, key->segment_id, key->owner_instance, 0,
-										  disk_block.data))
+										  disk_block.data)
+			|| cluster_undo_segment_header_integrity(disk_block.data) != CLUSTER_UNDO_HEADER_VALID)
 			goto recycle_done;
 		if (!current_recycle_resident_identity(resident_page, key, observed.value)
 			|| memcmp(disk->tt_slots, ((UndoSegmentHeaderData *)resident_page)->tt_slots,
