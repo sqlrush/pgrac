@@ -41,6 +41,70 @@ static bool refuse_resolution, revoke_on_recheck;
 static unsigned owner_lookups;
 static const PGAlignedBlock *publish_on_lookup;
 
+/* Model the original table's complete AVAILABLE and RESERVED vectors. */
+static ClusterControlNativeInventoryV2 table_copy;
+static ClusterRecoveryFileReservationV1 reservation;
+static uint64 reserved_segment;
+static bool table_busy, copy_live;
+static uint64 table_generation = 41, startup_generation = 1;
+static bool advance_table, advance_startup, stale_copy;
+static unsigned table_copies;
+
+bool
+cluster_control_native_files_info_v2(ClusterControlNativeTableInfoV2 *out)
+{
+	memset(out, 0, sizeof(*out));
+	out->mode = selected_mode;
+	out->table_generation = table_generation;
+	out->startup_generation = startup_generation;
+	return selected_mode != CLUSTER_NATIVE_FILES_UNKNOWN_V2;
+}
+
+ClusterControlNativeResultV2
+cluster_control_native_files_inventory_v2(Size budget, ClusterControlNativeInventoryV2 **out)
+{
+	UT_ASSERT_EQ(budget, CLUSTER_NATIVE_FILES_REGISTRY_BUDGET_V2);
+	UT_ASSERT(*out == NULL && !copy_live && selected_borrows == 0);
+	table_copies++;
+	if (table_busy || selected_mode != CLUSTER_NATIVE_FILES_MANAGED_V2)
+		return CLUSTER_NATIVE_FILES_BUSY_V2;
+	if (advance_table)
+		table_generation++;
+	if (advance_startup)
+		startup_generation++;
+	memset(&table_copy, 0, sizeof(table_copy));
+	cluster_control_native_files_info_v2(&table_copy.info);
+	table_copy.info.count = selected_missing ? 0 : 1;
+	table_copy.files = &selected;
+	reservation.expected = selected;
+	if (reserved_segment) {
+		reservation.expected.object_id = reserved_segment;
+		reservation.expected.origin = (reserved_segment - 1) / CLUSTER_UNDO_SEGS_PER_INSTANCE;
+		reservation.state = CLUSTER_RECOVERY_FILE_RESERVED_V1;
+	}
+	table_copy.info.reservation_count = reserved_segment ? 1 : 0;
+	table_copy.reservations = &reservation;
+	copy_live = true;
+	*out = &table_copy;
+	return CLUSTER_NATIVE_FILES_OK_V2;
+}
+
+bool
+cluster_control_native_files_inventory_current_v2(const ClusterControlNativeInventoryV2 *saved)
+{
+	UT_ASSERT(copy_live && saved == &table_copy);
+	return !stale_copy && saved->info.table_generation == table_generation
+		&& saved->info.startup_generation == startup_generation;
+}
+
+void
+cluster_control_native_inventory_destroy_v2(ClusterControlNativeInventoryV2 **saved)
+{
+	UT_ASSERT(copy_live && *saved == &table_copy);
+	copy_live = false;
+	*saved = NULL;
+}
+
 ClusterConf *ClusterConfShmem;
 bool cluster_undo_path_uses_shared_root(ClusterUndoPathIntent intent, bool peers, bool coherence)
 { return true; }
@@ -136,6 +200,31 @@ check_scan(bool complete)
 	UT_ASSERT_EQ(status, 14);
 }
 
+UT_TEST(registered_committed_segment_lost_on_disk_makes_both_scans_unavailable)
+{
+	char path[MAXPGPATH];
+	PGAlignedBlock page;
+	SCN scn = InvalidScn;
+	uint16 segment = 0, slot = 3;
+	uint8 state = 0;
+
+	reset_selected(&page, path);
+	commit_first_slot(&page);
+	remove_if_present(path);
+	write_segment_file(path, page.data, BLCKSZ);
+	UT_ASSERT_EQ(cluster_tt_slot_durable_resolve_by_xid_origin(0, 700, CLUSTER_TT_WRAP_ANY,
+				 &scn, &segment, &slot, NULL), CLUSTER_TT_DURABLE_RESOLVED_SCN);
+	UT_ASSERT_EQ(scn, 80);
+	UT_ASSERT_EQ(cluster_tt_slot_durable_locate_any_by_xid_origin(0, 700, &segment,
+				 &slot, NULL, &state), CLUSTER_TT_DURABLE_LOCATE_FOUND);
+	UT_ASSERT_EQ(segment, 1);
+	UT_ASSERT_EQ(slot, 0);
+	UT_ASSERT_EQ(state, TT_SLOT_COMMITTED);
+	UT_ASSERT_EQ(unlink(path), 0);
+	check_scan(false);
+	finish_selected(path);
+}
+
 UT_TEST(only_a_missing_leaf_in_the_selected_directory_completes_both_scans)
 {
 	char path[MAXPGPATH], saved_dir[MAXPGPATH];
@@ -143,6 +232,7 @@ UT_TEST(only_a_missing_leaf_in_the_selected_directory_completes_both_scans)
 
 	reset_selected(&page, path);
 	remove_if_present(path);
+	selected_missing = true; /* No registered row and no leaf. */
 	check_scan(true);
 	refuse_resolution = true;
 	check_scan(false);
@@ -157,6 +247,7 @@ UT_TEST(only_a_missing_leaf_in_the_selected_directory_completes_both_scans)
 	UT_ASSERT_EQ(symlink("absent-target", path), 0);
 	check_scan(false);
 	remove_if_present(path);
+	selected_missing = false;
 	commit_first_slot(&page);
 	write_segment_file(path, page.data, BLCKSZ);
 	/* Also exercise refusal under privileged test runners. */
@@ -169,6 +260,62 @@ UT_TEST(only_a_missing_leaf_in_the_selected_directory_completes_both_scans)
 		check_scan(false);
 		UT_ASSERT_EQ(chmod(publication_dir, 0700), 0);
 	}
+	finish_selected(path);
+}
+
+UT_TEST(incomplete_or_changed_table_cannot_certify_missing_leaves)
+{
+	char path[MAXPGPATH];
+	PGAlignedBlock page;
+
+	reset_selected(&page, path);
+	remove_if_present(path);
+	selected_missing = true;
+	table_copies = 0;
+	reserved_segment = selected.object_id;
+	check_scan(false);
+	reserved_segment = 0;
+	table_busy = true;
+	check_scan(false);
+	table_busy = false;
+	advance_table = true;
+	check_scan(false);
+	advance_table = false;
+	advance_startup = true;
+	check_scan(false);
+	advance_startup = false;
+	stale_copy = true;
+	check_scan(false);
+	stale_copy = false;
+	check_scan(true);
+	UT_ASSERT_EQ(table_copies, 12);
+	UT_ASSERT(!copy_live);
+	selected_mode = CLUSTER_NATIVE_FILES_UNKNOWN_V2;
+	check_scan(false);
+	selected_mode = CLUSTER_NATIVE_FILES_CREATION_V2;
+	check_scan(false);
+	finish_selected(path);
+}
+
+UT_TEST(missing_last_segment_invalidates_a_match_in_the_first_segment)
+{
+	char path[MAXPGPATH];
+	PGAlignedBlock page;
+	SCN scn = InvalidScn;
+
+	reset_selected(&page, path);
+	commit_first_slot(&page);
+	remove_if_present(path);
+	write_segment_file(path, page.data, BLCKSZ);
+	reserved_segment = CLUSTER_UNDO_SEGS_PER_INSTANCE;
+	check_scan(false);
+	reserved_segment = CLUSTER_UNDO_SEGS_PER_INSTANCE + 1;
+	UT_ASSERT_EQ(cluster_tt_slot_durable_resolve_by_xid_origin(0, 700, CLUSTER_TT_WRAP_ANY,
+				 &scn, NULL, NULL, NULL), CLUSTER_TT_DURABLE_RESOLVED_SCN);
+	UT_ASSERT_EQ(scn, 80);
+	UT_ASSERT_EQ(cluster_tt_slot_durable_locate_any_by_xid_origin(0, 700, NULL, NULL,
+				 NULL, NULL), CLUSTER_TT_DURABLE_LOCATE_FOUND);
+	reserved_segment = 0;
 	finish_selected(path);
 }
 
@@ -196,6 +343,7 @@ UT_TEST(segment_first_published_during_probe_is_read_by_both_scans)
 		UT_ASSERT_EQ(segment, 1);
 		UT_ASSERT_EQ(offset, 0);
 		UT_ASSERT(publish_on_lookup == NULL);
+		UT_ASSERT_EQ(selected_acquires, CLUSTER_UNDO_SEGS_PER_INSTANCE + 1);
 		UT_ASSERT_EQ(file_reads, 1);
 		finish_selected(path);
 	}
@@ -209,9 +357,12 @@ main(void)
 	if (!mkdtemp(dir))
 		return 1;
 	strlcpy(publication_dir, dir, sizeof(publication_dir));
-	UT_PLAN(3);
+	UT_PLAN(6);
 	UT_RUN(cold_read_rejects_a_replaced_name_before_or_during_the_single_pread);
+	UT_RUN(registered_committed_segment_lost_on_disk_makes_both_scans_unavailable);
 	UT_RUN(only_a_missing_leaf_in_the_selected_directory_completes_both_scans);
+	UT_RUN(incomplete_or_changed_table_cannot_certify_missing_leaves);
+	UT_RUN(missing_last_segment_invalidates_a_match_in_the_first_segment);
 	UT_RUN(segment_first_published_during_probe_is_read_by_both_scans);
 	if (rmdir(dir) != 0) {
 		perror("remove test directory");

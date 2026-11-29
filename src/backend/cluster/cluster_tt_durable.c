@@ -3011,7 +3011,8 @@ durable_scan_slot(const char block[BLCKSZ], bool is_v2, uint16 offset)
  * before declaring the scan incomplete; never skip an existing unreadable
  * segment or treat the earlier absence as a terminal transaction proof. */
 static bool
-durable_scan_read_header(uint8 owner, uint32 segment_id, char block[BLCKSZ], bool *scan_complete)
+durable_scan_read_header(uint8 owner, uint32 segment_id, char block[BLCKSZ],
+						 ClusterUndoSegmentScan *scan, bool *scan_complete)
 {
 	ClusterUndoPathIntent intent = cluster_undo_recovery_intent_for_owner(owner);
 	ClusterUndoSegmentPresence presence;
@@ -3019,8 +3020,10 @@ durable_scan_read_header(uint8 owner, uint32 segment_id, char block[BLCKSZ], boo
 	if (cluster_undo_smgr_read_block(intent, segment_id, owner, 0, block))
 		return true;
 	presence = cluster_undo_segment_file_presence(intent, owner, segment_id);
-	if (presence == CLUSTER_UNDO_SEGMENT_ABSENT)
+	if (presence == CLUSTER_UNDO_SEGMENT_ABSENT) {
+		scan->missing[(segment_id - 1) % CLUSTER_UNDO_SEGS_PER_INSTANCE] = true;
 		return false;
+	}
 	if (presence == CLUSTER_UNDO_SEGMENT_PRESENT
 		&& cluster_undo_smgr_read_block(intent, segment_id, owner, 0, block))
 		return true;
@@ -3052,6 +3055,7 @@ cluster_tt_slot_durable_resolve_by_xid_origin(int origin_node, TransactionId xid
 	int xid_matches = 0;
 	bool match_has_valid_scn = false;
 	bool scan_complete = true;
+	ClusterUndoSegmentScan scan;
 	SCN found = InvalidScn;
 	/* spec-5.55 D1: identity of the resolved match (only meaningful on RESOLVED_SCN,
 	 * which the classifier guarantees is exactly one valid-scn match). */
@@ -3092,16 +3096,17 @@ cluster_tt_slot_durable_resolve_by_xid_origin(int origin_node, TransactionId xid
 	 *
 	 * Distinguishing "segment absent" (sound skip) from "existing but unreadable"
 	 * (incomplete scan): cluster_undo_smgr_read_block returns false for both, so
-	 * on a miss we probe the leaf in the selected directory.  Cost is O(local
-	 * segments) as before; spec-3.13's xid index is the scan-cost optimization
+	 * on a miss we probe the selected directory, then check all missing leaves
+	 * against one complete file table. The xid index is the scan-cost optimization
 	 * (§6 R4), not a correctness change.
 	 */
+	cluster_undo_segment_scan_begin(&scan);
 	cluster_tt_durable_io_wait_start();
 	for (segment_id = seg_lo; segment_id <= seg_hi; segment_id++) {
 		bool is_v2;
 		uint16 i;
 
-		if (!durable_scan_read_header(owner, segment_id, blockbuf.data, &scan_complete))
+		if (!durable_scan_read_header(owner, segment_id, blockbuf.data, &scan, &scan_complete))
 			continue;
 
 		if (!durable_scan_header_valid(blockbuf.data, segment_id, owner, &is_v2)) {
@@ -3136,6 +3141,8 @@ cluster_tt_slot_durable_resolve_by_xid_origin(int origin_node, TransactionId xid
 		}
 	}
 	cluster_tt_durable_io_wait_end();
+	if (scan_complete)
+		scan_complete = cluster_undo_segment_scan_confirm_missing(&scan, owner);
 
 	result = cluster_tt_durable_classify(xid_matches, match_has_valid_scn, scan_complete);
 	if (result == CLUSTER_TT_DURABLE_RESOLVED_SCN) {
@@ -3162,6 +3169,7 @@ cluster_tt_slot_durable_locate_any_by_xid_origin(int origin_node, TransactionId 
 	PGAlignedBlock blockbuf;
 	uint32 matches = 0;
 	bool scan_complete = true;
+	ClusterUndoSegmentScan scan;
 	uint16 matched_seg = 0;
 	uint16 matched_slot = 0;
 	uint16 matched_wrap = 0;
@@ -3173,12 +3181,13 @@ cluster_tt_slot_durable_locate_any_by_xid_origin(int origin_node, TransactionId 
 	seg_lo = (uint32)origin_node * CLUSTER_UNDO_SEGS_PER_INSTANCE + 1;
 	seg_hi = seg_lo + CLUSTER_UNDO_SEGS_PER_INSTANCE - 1;
 	cluster_tt_durable_count_by_xid_scan();
+	cluster_undo_segment_scan_begin(&scan);
 	cluster_tt_durable_io_wait_start();
 	for (segment_id = seg_lo; segment_id <= seg_hi; segment_id++) {
 		bool is_v2;
 		uint16 i;
 
-		if (!durable_scan_read_header(owner, segment_id, blockbuf.data, &scan_complete))
+		if (!durable_scan_read_header(owner, segment_id, blockbuf.data, &scan, &scan_complete))
 			continue;
 		if (!durable_scan_header_valid(blockbuf.data, segment_id, owner, &is_v2)) {
 			scan_complete = false;
@@ -3200,6 +3209,8 @@ cluster_tt_slot_durable_locate_any_by_xid_origin(int origin_node, TransactionId 
 		}
 	}
 	cluster_tt_durable_io_wait_end();
+	if (scan_complete)
+		scan_complete = cluster_undo_segment_scan_confirm_missing(&scan, owner);
 	if (matches > 1)
 		return CLUSTER_TT_DURABLE_LOCATE_AMBIGUOUS;
 	if (!scan_complete)

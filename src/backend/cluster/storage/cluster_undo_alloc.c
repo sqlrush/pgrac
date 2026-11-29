@@ -39,6 +39,9 @@
 
 #include "access/xlog.h"
 #include "cluster/cluster_conf.h"
+#ifdef USE_PGRAC_CLUSTER
+#include "cluster/cluster_control_native_files.h"
+#endif
 #include "cluster/cluster_guc.h"	  /* cluster_undo_gcs_coherence */
 #include "cluster/cluster_mode.h"	  /* cluster_peer_mode_enabled */
 #include "common/file_perm.h"		  /* pg_mkdir_p / pg_dir_create_mode (shared subdir, D2-2) */
@@ -1059,6 +1062,82 @@ cluster_undo_segment_scan_max_existing(uint8 owner_instance)
 	return max_found;
 }
 
+
+void
+cluster_undo_segment_scan_begin(ClusterUndoSegmentScan *scan)
+{
+#ifdef USE_PGRAC_CLUSTER
+	ClusterControlNativeTableInfoV2 info;
+#endif
+
+	memset(scan, 0, sizeof(*scan));
+#ifdef USE_PGRAC_CLUSTER
+	/* Match block-zero I/O's original choice of managed versus raw files. */
+	if (cluster_enabled ||
+		cluster_control_native_files_mode_v2() != CLUSTER_NATIVE_FILES_UNKNOWN_V2)
+	{
+		if (cluster_control_native_files_info_v2(&info) &&
+			info.mode == CLUSTER_NATIVE_FILES_MANAGED_V2)
+		{
+			scan->table_generation = info.table_generation;
+			scan->startup_generation = info.startup_generation;
+		}
+		return;
+	}
+#endif
+	scan->unmanaged = true;
+}
+
+#ifdef USE_PGRAC_CLUSTER
+static bool
+undo_scan_missing_row(const ClusterUndoSegmentScan *scan, uint32 first,
+					  const ClusterRecoveryFileIdentityV2 *row)
+{
+	/* Segment numbers are global. A conflicting origin at the same address
+	 * cannot establish absence either. Check bounds before narrowing. */
+	return row->kind == CLUSTER_RECOVERY_FILE_UNDO_V2 && row->object_id >= first &&
+		row->object_id - first < CLUSTER_UNDO_SEGS_PER_INSTANCE &&
+		scan->missing[row->object_id - first];
+}
+#endif
+
+bool
+cluster_undo_segment_scan_confirm_missing(const ClusterUndoSegmentScan *scan, uint8 owner)
+{
+#ifdef USE_PGRAC_CLUSTER
+	ClusterControlNativeInventoryV2 *inventory = NULL;
+	uint32		first;
+	bool		ok;
+#endif
+
+	if (owner == 0 || owner > UNDO_OWNER_INSTANCE_MAX)
+		return false;
+	if (memchr(scan->missing, true, sizeof(scan->missing)) == NULL)
+		return true;
+#ifdef USE_PGRAC_CLUSTER
+	if (scan->unmanaged)
+		return !cluster_enabled &&
+			cluster_control_native_files_mode_v2() == CLUSTER_NATIVE_FILES_UNKNOWN_V2;
+	if (!scan->table_generation || !scan->startup_generation ||
+		cluster_control_native_files_inventory_v2(CLUSTER_NATIVE_FILES_REGISTRY_BUDGET_V2,
+												 &inventory) != CLUSTER_NATIVE_FILES_OK_V2)
+		return false;
+	first = (uint32) (owner - 1) * CLUSTER_UNDO_SEGS_PER_INSTANCE + 1;
+	ok = inventory->info.mode == CLUSTER_NATIVE_FILES_MANAGED_V2 &&
+		inventory->info.table_generation == scan->table_generation &&
+		inventory->info.startup_generation == scan->startup_generation;
+	for (uint64 i = 0; ok && i < inventory->info.count; i++)
+		ok = !undo_scan_missing_row(scan, first, &inventory->files[i]);
+	for (uint64 i = 0; ok && i < inventory->info.reservation_count; i++)
+		ok = !undo_scan_missing_row(scan, first, &inventory->reservations[i].expected);
+	if (ok)
+		ok = cluster_control_native_files_inventory_current_v2(inventory);
+	cluster_control_native_inventory_destroy_v2(&inventory);
+	return ok;
+#else
+	return scan->unmanaged;
+#endif
+}
 
 /* Only ENOENT for the leaf in a selected, still-named owner directory can
  * account for a missing segment in a complete scan. In particular, ENOENT

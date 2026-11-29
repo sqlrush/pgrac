@@ -1144,6 +1144,26 @@ cluster_undo_smgr_read_block(ClusterUndoPathIntent intent pg_attribute_unused(),
  */
 static uint32 g_unreadable_existing_segment = 0;
 
+/* This V1 fixture owns a single raw segment. The namespace fixture drives
+ * these scan operations with the real allocator and a selected native table. */
+void
+cluster_undo_segment_scan_begin(ClusterUndoSegmentScan *scan)
+{
+	memset(scan, 0, sizeof(*scan));
+	scan->unmanaged = true;
+}
+
+bool
+cluster_undo_segment_scan_confirm_missing(const ClusterUndoSegmentScan *scan, uint8 owner)
+{
+	uint32 first = (uint32) (owner - 1) * CLUSTER_UNDO_SEGS_PER_INSTANCE + 1;
+
+	if (g_read_block_ok && g_canned_block_segment >= first &&
+		g_canned_block_segment - first < CLUSTER_UNDO_SEGS_PER_INSTANCE)
+		return !scan->missing[g_canned_block_segment - first];
+	return scan->unmanaged;
+}
+
 ClusterUndoSegmentPresence
 cluster_undo_segment_file_presence(ClusterUndoPathIntent intent pg_attribute_unused(),
 								   uint8 owner_instance pg_attribute_unused(), uint32 segment_id)

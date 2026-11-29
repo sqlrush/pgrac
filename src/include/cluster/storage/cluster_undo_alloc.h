@@ -265,6 +265,21 @@ typedef enum ClusterUndoSegmentPresence
 	CLUSTER_UNDO_SEGMENT_PRESENT
 } ClusterUndoSegmentPresence;
 
+/* Physical misses are provisional until checked against the original file
+ * table for this scan. Offsets in missing[] are relative to the owner's first
+ * segment. No borrow or heap allocation survives a file probe. */
+typedef struct ClusterUndoSegmentScan
+{
+	uint64		table_generation;
+	uint64		startup_generation;
+	bool		unmanaged;
+	bool		missing[CLUSTER_UNDO_SEGS_PER_INSTANCE];
+} ClusterUndoSegmentScan;
+
+extern void cluster_undo_segment_scan_begin(ClusterUndoSegmentScan *scan);
+extern bool cluster_undo_segment_scan_confirm_missing(const ClusterUndoSegmentScan *scan,
+													 uint8 owner);
+
 /* ABSENT requires a missing leaf inside the selected owner directory. */
 extern ClusterUndoSegmentPresence cluster_undo_segment_file_presence(ClusterUndoPathIntent intent,
 																	uint8 owner, uint32 segment_id);
