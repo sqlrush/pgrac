@@ -1077,6 +1077,14 @@ UT_TEST(test_local_PI_stop_census_keeps_valid_recovery_debt)
 	cluster_pcm_grd_protocol_debt_snapshot(&debt);
 	UT_ASSERT_EQ(debt.invalid_entry_count, 0);
 	UT_ASSERT(debt.retained_entry_count != 0);
+	UT_ASSERT_EQ(stop_pcm_poll(false, NULL, NULL, NULL), CLUSTER_NORMAL_STOP_READY);
+	UT_ASSERT_EQ(stop_pcm_poll(true, NULL, NULL, NULL), CLUSTER_NORMAL_STOP_PENDING);
+	MyAuxProcType = CheckpointerProcess;
+	stop_pi_cut_allowed = false;
+	UT_ASSERT_EQ(stop_pcm_retire(), CLUSTER_NORMAL_STOP_INVALID);
+	stop_pi_cut_allowed = true;
+	UT_ASSERT_EQ(stop_pcm_retire(), CLUSTER_NORMAL_STOP_READY);
+	UT_ASSERT_EQ(stop_pcm_poll(true, NULL, NULL, NULL), CLUSTER_NORMAL_STOP_READY);
 	pi_end();
 }
 

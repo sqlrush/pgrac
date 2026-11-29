@@ -8,6 +8,8 @@
  * and keep its actual modified bytes instead of the clean fixture image. */
 static PcmState nt_source_mode = PCM_STATE_S, nt_target_mode = PCM_STATE_S;
 static bool nt_keep_seed_bytes;
+static void (*nt_install_source_wal)(void);
+static void (*nt_source_ack_staged)(const ClusterPcmResourceXMasterState *);
 static bool (*nt_seed_holder)(int, int, int) = nm_parent_as;
 static bool (*nt_requester)(int, int, int, int, uint64) = nc_parent_from;
 static void (*nt_source_finished)(void);
@@ -110,6 +112,7 @@ static bool nt_holder(int master, int requester, int mode)
 	NM_REQUIRE(nt_seed_holder(master, 0, nt_holder_node));
 	/* Preserve the actual installed mode, generation and local PCM owner. */
 	UT_ASSERT_EQ(cluster_node_id, nt_holder_node); UT_ASSERT_EQ(request_buf.pcm_state, nt_source_mode);
+	if (nt_install_source_wal) nt_install_source_wal();
 	base = cluster_pcm_own_gen_get(0);
 	holder_pins = holder_fuses = 0; holder_content_busy = false;
 	holder_after_prepare = NULL; holder_peer_current = true; holder_write_error = false;
@@ -168,8 +171,11 @@ static bool nt_holder(int master, int requester, int mode)
 		RESOURCE_X_SOURCE_COMPLETE_V11_BYTES, &retired));
 	NM_REQUIRE(nc_stage(&state->holder_status_intent.slot, &retired_send));
 	NM_REQUIRE(nm_send(master, RESOURCE_X_MSG_BLOCKED_TO_N, &retired));
+	if (nt_source_ack_staged) nt_source_ack_staged(state);
 	NM_REQUIRE(nc_callback(&retired_send));
-	UT_ASSERT_EQ(state->holder_image.valid, 0); UT_ASSERT_EQ(state->holder_status.valid, 0);
+	uint8 expected_pair = nt_install_source_wal && nt_source_mode == PCM_STATE_X
+		? RESOURCE_X_HOLDER_PAIR_PUBLISHED : 0;
+	UT_ASSERT_EQ(state->holder_image.valid, expected_pair); UT_ASSERT_EQ(state->holder_status.valid, expected_pair);
 	UT_ASSERT_EQ(state->settlement_retry.pending, 0); UT_ASSERT_EQ(state->pi_carrier.transport_refs, 0);
 	UT_ASSERT_EQ(state->holder_image_intent.state, RESOURCE_X_INTENT_SLOT_EMPTY);
 	UT_ASSERT_EQ(state->holder_status_intent.slot.state, RESOURCE_X_INTENT_SLOT_EMPTY);

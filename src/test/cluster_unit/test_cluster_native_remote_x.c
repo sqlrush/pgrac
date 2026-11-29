@@ -77,7 +77,9 @@ static void xt_source_finished(void)
 {
 	PGAlignedBlock actual;
 	UT_ASSERT_EQ(holder_writes, 1); UT_ASSERT_EQ(holder_write_notes, 1);
-	UT_ASSERT_EQ(holder_wal_flushes, 1); UT_ASSERT_EQ(holder_written_wal_flushes, 1);
+	/* The installed WAL carrier already proves its source flush. */
+	UT_ASSERT_EQ(holder_wal_flushes, nt_install_source_wal ? 0 : 1);
+	UT_ASSERT_EQ(holder_written_wal_flushes, holder_wal_flushes);
 	UT_ASSERT_EQ(holder_output_wakes, 1);
 	UT_ASSERT_EQ(pg_atomic_read_u64(&request_own.write_io_generation), 2);
 	UT_ASSERT_EQ(pread(fileno(disk_file), actual.data, BLCKSZ, 0), BLCKSZ);

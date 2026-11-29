@@ -232,34 +232,6 @@ UT_TEST(write_ERROR_aborts_only_original_output_and_preserves_failed_dirty_sourc
 	UT_ASSERT_EQ(f.master.state->holder_image.valid, 0); writeback_idle();
 }
 
-/* Certified PAGE/WAL input is a provider boundary, not a fabricated DATA
- * receipt. Actual install, source flush gates, local PI and carrier run below. */
-static ClusterPageWalBindingV1 writeback_install_wal(void)
-{
-	ClusterPageWalBindingV1 wal = {0}; ClusterPageWalInstallV1 install = {0};
-	wal.source.claim.identity.system_identifier = 123;
-	wal.source.claim.identity.origin_node_id = 0; wal.source.claim.identity.origin_thread_id = 1;
-	wal.source.claim.identity.origin_owner_incarnation = cluster_qvotec_get_self_incarnation();
-	wal.source.claim.identity.thread_claim_created_at = 8; wal.source.claim.identity.root_lineage_seq = 9;
-	wal.source.claim.identity.storage_uuid[0] = 10; wal.source.claim.identity.authority_uuid[0] = 11;
-	wal.source.claim.database_incarnation = 12; wal.source.claim.max_config_generation = 13;
-	wal.source.claim.claim_sha256[0] = 14; wal.source.timeline = 1;
-	wal.identity.system_identifier = 123;
-	memcpy(wal.identity.storage_uuid, wal.source.claim.identity.storage_uuid, 16);
-	wal.identity.locator = BufTagGetRelFileLocator(&request_buf.tag);
-	wal.identity.forknum = request_buf.tag.forkNum; wal.identity.blockno = request_buf.tag.blockNum;
-	wal.version.segment_incarnation[0] = 15; wal.version.mutation_token = 93;
-	wal.record_start = 100; wal.record_end = 12345; wal.record_crc = 30; wal.rmid = RM_HEAP_ID;
-	wal.flags = CLUSTER_PAGE_WAL_NATIVE_FLUSHED;
-	local_pi_writer = wal.source; local_pi_writer_ready = true;
-	pg_atomic_fetch_or_u32(&request_buf.state, BM_PERMANENT);
-	LWLockAcquire(BufferDescriptorGetContentLock(&request_buf), LW_EXCLUSIVE);
-	UT_ASSERT(PageSetLSNOrigin(disk_shared.data, 0));
-	UT_ASSERT(cluster_page_wal_prepare_install_v1(1, &wal, disk_shared.data, &install));
-	UT_ASSERT(cluster_page_wal_publish_install_v1(1, &install));
-	LWLockRelease(BufferDescriptorGetContentLock(&request_buf));
-	return wal;
-}
 UT_TEST(written_PAGE_WAL_and_PI_survive_holder_delivery_without_DATA_receipt)
 {
 	for (int target = PCM_STATE_S; target <= PCM_STATE_X; target++) {

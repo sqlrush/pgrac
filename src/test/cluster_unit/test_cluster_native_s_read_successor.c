@@ -48,6 +48,14 @@ ss_discard_probe(void)
 			formation, 128, &cursor), CLUSTER_PCM_PI_RELATION_EMPTY);
 		UT_ASSERT_EQ(round->phase, 0); /* EMPTY */
 		UT_ASSERT_EQ(round->highest_attempt_floor, floor);
+		if (nt_install_source_wal) {
+			ClusterPcmLocalPiSnapshotV1 pi;
+			ClusterPcmLocalPiFloorV1 cover;
+			UT_ASSERT(cluster_pcm_local_pi_snapshot_v1(request_buf.tag, &pi));
+			UT_ASSERT_EQ(pi.first.record_start, 0);
+			UT_ASSERT(cluster_pcm_local_pi_floor_v1(&local_pi_writer, &cover));
+			UT_ASSERT_EQ(cover.bounded, 0);
+		}
 		fflush(NULL);
 		_exit(ut_current_failed ? 1 : 0);
 	}
@@ -86,7 +94,14 @@ ss_first_fill(const ClusterPcmResourceXBootstrapRound *old, uint8 mode, bool rel
 		cluster_pcm_lock_retire_evicted_s(&tag, 0, old_mode, old->delivery_target.generation, token);
 		UT_ASSERT(memcmp(&request_entry()->resource_x_bootstrap_round, old, sizeof(*old)) == 0);
 		cluster_pcm_lock_retire_evicted_s(&tag, 0, old_mode, generation, token);
-		UT_ASSERT(request_entry() == NULL);
+		if (nt_install_source_wal) {
+			ClusterPcmLocalPiSnapshotV1 pi;
+			UT_ASSERT(request_entry() != NULL);
+			UT_ASSERT_EQ(request_entry()->resource_x_bootstrap_round.phase, 0);
+			UT_ASSERT(cluster_pcm_local_pi_snapshot_v1(tag, &pi));
+			UT_ASSERT(pi.first.record_start != 0);
+		} else
+			UT_ASSERT(request_entry() == NULL);
 	}
 	incoming = GetBufferDescriptor(1);
 	incoming->buf_id = request_buf.buf_id = 1;
@@ -127,6 +142,11 @@ ss_first_fill(const ClusterPcmResourceXBootstrapRound *old, uint8 mode, bool rel
 		&request_admission), CLUSTER_LMS_ENQUEUE_ADMITTED);
 	UT_ASSERT_EQ(request_entry()->resource_x_bootstrap_round.request.target_mode, mode);
 	UT_ASSERT_EQ(request_entry()->resource_x_bootstrap_round.acquire_intent.buffer_id, 1);
+	if (nt_install_source_wal) {
+		ClusterPcmLocalPiFloorV1 cover;
+		UT_ASSERT(cluster_pcm_local_pi_floor_v1(&local_pi_writer, &cover));
+		UT_ASSERT_EQ(cover.bounded, 2);
+	}
 }
 
 static void

@@ -231,7 +231,7 @@ ns_x_successor_probes(void)
  * Its S->X needs this former X holder's invalidation witness. Transport the
  * typed peer frames through the real codec and the original holder FSM. */
 static bool
-ns_x_s_n_stop(void)
+ns_downgraded_source_stop(bool compatible)
 {
 	ClusterPcmResourceXMasterState *state = NULL;
 	ResourceXDecodedFrame release, grant = {0};
@@ -274,6 +274,18 @@ ns_x_s_n_stop(void)
 	a->source_service_generation = grant.common.authority_generation;
 	a->required_holders_bitmap = UINT32_C(1) << cluster_node_id;
 	a->enqueue_order++;
+	if (compatible) {
+		/* A third node reads from this same downgraded holder. */
+		grant.common.logical_assertion.requester_node = 3;
+		grant.common.action_node = 3;
+		grant.common.observed_mode = PCM_STATE_N;
+		grant.common.target_mode = PCM_STATE_S;
+		a->episode.path = RESOURCE_X_ACQUIRE_FIRST_FILL;
+		a->source_kind = RESOURCE_X_ACQUIRE_SOURCE_REMOTE_CURRENT;
+		a->source_node = cluster_node_id;
+		a->required_holders_bitmap = 0;
+		holder_requester_node = 3;
+	}
 	NM_REQUIRE(cluster_resource_x_wire_encode(RESOURCE_X_MSG_IMAGE_OR_GRANT, &grant,
 		bytes, sizeof(bytes), &len, &reject));
 	NM_REQUIRE(nc_decode(bytes, RESOURCE_X_MSG_IMAGE_OR_GRANT, len, &grant));
@@ -310,11 +322,74 @@ ns_x_s_n_stop(void)
 	env.epoch = 17; env.payload_length = len;
 	NM_REQUIRE(gcs_block_resource_x_source_settlement_ingress(&env, &release, 61) == RESOURCE_X_APPLY_APPLIED);
 	NM_REQUIRE(nc_stage(&state->holder_status_intent.slot, &send)); NM_REQUIRE(nc_callback(&send));
-	UT_ASSERT_EQ(request_buf.pcm_state, PCM_STATE_N);
-	UT_ASSERT_EQ(ns_pcm("X-S-N-after-source-ACK"), CLUSTER_NORMAL_STOP_READY);
+	UT_ASSERT_EQ(request_buf.pcm_state, compatible ? PCM_STATE_S : PCM_STATE_N);
+	UT_ASSERT_EQ(ns_pcm(compatible ? "X-S-S-after-source-ACK" : "X-S-N-after-source-ACK"),
+		CLUSTER_NORMAL_STOP_READY);
 	return ns_settled_boundaries();
 }
 
+static void ns_install_source_wal(void)
+{
+	if (nt_source_mode == PCM_STATE_X)
+		(void) writeback_install_wal();
+	else
+	{
+		/* The other process has its own writer identity in the same database. */
+		local_pi_writer.claim.identity.system_identifier = 123;
+		local_pi_writer.claim.identity.storage_uuid[0] = 10;
+		local_pi_writer.claim.database_incarnation = 12;
+		local_pi_writer_ready = true;
+		pg_atomic_fetch_or_u32(&request_buf.state, BM_PERMANENT);
+	}
+}
+
+static void ns_staged_source_ack(const ClusterPcmResourceXMasterState *state)
+{
+	if (nt_source_mode == PCM_STATE_X) {
+		UT_ASSERT_EQ(state->pi_carrier.pi_refs, 1);
+		UT_ASSERT_EQ(state->holder_status_intent.slot.state, RESOURCE_X_INTENT_SLOT_STAGED);
+		UT_ASSERT_EQ(stop_pcm_poll(false, NULL, NULL, NULL), CLUSTER_NORMAL_STOP_PENDING);
+	}
+}
+
+static bool ns_pi_checkpoint(void)
+{
+	ClusterPcmResourceXMasterState *state = NULL;
+	ClusterPcmLocalPiSnapshotV1 pi;
+	NM_REQUIRE(ns_settled_state(&state));
+	NM_REQUIRE(cluster_pcm_local_pi_snapshot_v1(request_buf.tag, &pi));
+	UT_ASSERT_EQ(state->pi_carrier.pi_refs, 1);
+	UT_ASSERT_EQ(state->pi_carrier.transport_refs, 0);
+	UT_ASSERT_EQ(stop_pcm_poll(true, NULL, NULL, NULL), CLUSTER_NORMAL_STOP_PENDING);
+	state->pi_carrier.transport_refs = 1;
+	UT_ASSERT_NE(stop_pcm_poll(false, NULL, NULL, NULL), CLUSTER_NORMAL_STOP_READY);
+	state->pi_carrier.transport_refs = 0;
+	state->settlement_retry.pending = 1;
+	UT_ASSERT_NE(stop_pcm_poll(false, NULL, NULL, NULL), CLUSTER_NORMAL_STOP_READY);
+	state->settlement_retry.pending = 0;
+	{
+		bool under = IsUnderPostmaster;
+		IsUnderPostmaster = true;
+		UT_ASSERT_EQ(cluster_pcm_normal_stop_local_checkpoint_poll(NULL, NULL, NULL),
+			CLUSTER_NORMAL_STOP_READY);
+		IsUnderPostmaster = under;
+	}
+	UT_ASSERT_EQ(ns_pcm("PI-only-before-checkpoint"), CLUSTER_NORMAL_STOP_READY);
+	ns_x_successor_probes();
+	MyAuxProcType = CheckpointerProcess;
+	stop_pi_cut_allowed = false;
+	UT_ASSERT_EQ(stop_pcm_retire(), CLUSTER_NORMAL_STOP_INVALID);
+	UT_ASSERT_EQ(state->pi_carrier.pi_refs, 1);
+	stop_pi_cut_allowed = true;
+	UT_ASSERT_EQ(stop_pcm_retire(), CLUSTER_NORMAL_STOP_READY);
+	UT_ASSERT_EQ(state->pi_carrier.pi_refs, 0);
+	UT_ASSERT_EQ(state->holder_image.valid, 0);
+	UT_ASSERT(cluster_pcm_local_pi_snapshot_v1(request_buf.tag, &pi));
+	UT_ASSERT_EQ(pi.first.record_start, 0);
+	UT_ASSERT_EQ(pi.last.record_start, 0);
+	UT_ASSERT_EQ(stop_pcm_poll(true, NULL, NULL, NULL), CLUSTER_NORMAL_STOP_READY);
+	return true;
+}
 static bool ns_writer(int master, int reader, int mode)
 {
 	if (ns_successor_x) {
@@ -327,17 +402,19 @@ static bool ns_writer(int master, int reader, int mode)
 		local_pi_writer_ready = local_pi_covered = false;
 		BufferDescriptorGetContentLock(&request_buf)->tranche = LWTRANCHE_BUFFER_CONTENT;
 		ns_roles(true); NM_REQUIRE(nt_holder(master, reader, mode));
+		if (nt_install_source_wal) return ns_pi_checkpoint();
 		NM_REQUIRE(ns_settled_boundaries());
 		ns_x_successor_probes();
 		return true;
 	}
 	NM_REQUIRE(hc_writer(master, reader, mode));
+	if (nt_install_source_wal) return ns_pi_checkpoint();
 	UT_ASSERT_EQ(ns_seen[NS_PARK], 1); UT_ASSERT_EQ(ns_seen[NS_ACK], 1);
 	UT_ASSERT_EQ(ns_seen[NS_ACK_SENT], 1);
 	if (hc_order == 0 && !hc_inject_error) ns_x_successor_probes();
 	UT_ASSERT_EQ(ns_pcm("writer-settled"), CLUSTER_NORMAL_STOP_READY);
 	NM_REQUIRE(ns_settled_boundaries());
-	if (hc_order == 0 && !hc_inject_error) NM_REQUIRE(ns_x_s_n_stop());
+	if (!hc_inject_error) NM_REQUIRE(ns_downgraded_source_stop(hc_order != 0));
 	return true;
 }
 static void ns_run(int order, bool error)
@@ -357,14 +434,34 @@ UT_TEST(test_stop_accepts_new_X_after_original_S_source_retirement)
 {
 	ns_successor_x = true; ns_run(0, false); ns_successor_x = false;
 }
+UT_TEST(test_downgraded_X_checkpoint_retires_WAL_PI)
+{
+	nt_source_ack_staged = ns_staged_source_ack;
+	nt_install_source_wal = ns_install_source_wal;
+	ns_run(0, false);
+	nt_install_source_wal = NULL;
+	nt_source_ack_staged = NULL;
+}
+UT_TEST(test_revoked_X_checkpoint_retires_WAL_PI)
+{
+	nt_source_ack_staged = ns_staged_source_ack;
+	nt_install_source_wal = ns_install_source_wal;
+	ns_successor_x = true;
+	ns_run(0, false);
+	ns_successor_x = false;
+	nt_install_source_wal = NULL;
+	nt_source_ack_staged = NULL;
+}
 int main(void)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
-	UT_PLAN(5);
+	UT_PLAN(7);
 	UT_RUN(test_stop_observes_forward_reader_drain_and_unoffered_ACK);
 	UT_RUN(test_stop_observes_reverse_reader_drain_and_unoffered_ACK);
 	UT_RUN(test_stop_observes_forward_reader_ERROR_without_clearing_debt);
 	UT_RUN(test_stop_observes_reverse_reader_ERROR_without_clearing_debt);
 	UT_RUN(test_stop_accepts_new_X_after_original_S_source_retirement);
+	UT_RUN(test_downgraded_X_checkpoint_retires_WAL_PI);
+	UT_RUN(test_revoked_X_checkpoint_retires_WAL_PI);
 	UT_DONE(); return ut_failed_count == 0 ? 0 : 1;
 }

@@ -1240,6 +1240,37 @@ UT_TEST(test_holder_all_roles_frozen_callbacks_keep_native_and_semantic_debt)
 		UT_ASSERT(!cluster_resource_x_reconfig_thaw_exact(&token)); holder_no_debt();
 	}
 }
+#ifdef NATIVE_HOLDER_WRITEBACK
+/* Certified PAGE/WAL input is a provider boundary, not a fabricated DATA
+ * receipt. Actual install, source flush gates, local PI and carrier run below. */
+static ClusterPageWalBindingV1 writeback_install_wal(void)
+{
+	ClusterPageWalBindingV1 wal = {0}; ClusterPageWalInstallV1 install = {0};
+	wal.source.claim.identity.system_identifier = 123;
+	wal.source.claim.identity.origin_node_id = cluster_node_id; wal.source.claim.identity.origin_thread_id = cluster_node_id + 1;
+	wal.source.claim.identity.origin_owner_incarnation = cluster_qvotec_get_self_incarnation();
+	wal.source.claim.identity.thread_claim_created_at = 8; wal.source.claim.identity.root_lineage_seq = 9;
+	wal.source.claim.identity.storage_uuid[0] = 10; wal.source.claim.identity.authority_uuid[0] = 11;
+	wal.source.claim.database_incarnation = 12; wal.source.claim.max_config_generation = 13;
+	wal.source.claim.claim_sha256[0] = 14; wal.source.timeline = 1;
+	wal.identity.system_identifier = 123;
+	memcpy(wal.identity.storage_uuid, wal.source.claim.identity.storage_uuid, 16);
+	wal.identity.locator = BufTagGetRelFileLocator(&request_buf.tag);
+	wal.identity.forknum = request_buf.tag.forkNum; wal.identity.blockno = request_buf.tag.blockNum;
+	wal.version.segment_incarnation[0] = 15; wal.version.mutation_token = ((PageHeader)disk_shared.data)->pd_block_scn;
+	wal.record_start = 100; wal.record_end = PageGetLSN(disk_shared.data); wal.record_crc = 30; wal.rmid = RM_HEAP_ID;
+	wal.flags = CLUSTER_PAGE_WAL_NATIVE_FLUSHED;
+	local_pi_writer = wal.source; local_pi_writer_ready = true;
+	pg_atomic_fetch_or_u32(&request_buf.state, BM_PERMANENT);
+	LWLockAcquire(BufferDescriptorGetContentLock(&request_buf), LW_EXCLUSIVE);
+	UT_ASSERT(PageSetLSNOrigin(disk_shared.data, cluster_node_id));
+	UT_ASSERT(cluster_page_wal_prepare_install_v1(1, &wal, disk_shared.data, &install));
+	UT_ASSERT(cluster_page_wal_publish_install_v1(1, &install));
+	LWLockRelease(BufferDescriptorGetContentLock(&request_buf));
+	return wal;
+}
+#endif
+
 #if defined(NATIVE_HOLDER_WRITEBACK) || defined(NATIVE_MASTER_HOLDER_COMPOSITION)
 int holder_clean_fixture_main(void)
 #else

@@ -1167,6 +1167,8 @@ static void pcm_local_pi_release_locked(struct GrdEntry *entry);
 static bool pcm_local_pi_snapshot_locked(struct GrdEntry *entry,
 										ClusterPcmLocalPiSnapshotV1 *out);
 static bool pcm_local_pi_source_equal(const ClusterWalSourceRef *a, const ClusterWalSourceRef *b);
+static bool pcm_resource_x_pi_only_carrier_locked(struct GrdEntry *entry,
+	const ClusterPcmResourceXMasterState *state);
 static bool pcm_resource_x_pi_carrier_decode_locked(const struct GrdEntry *entry,
 	const ClusterPcmResourceXMasterState *state, ClusterPcmLocalPiSnapshotV1 *scope);
 static bool pcm_resource_x_local_pi_body_decode(const struct GrdEntry *entry,
@@ -2323,7 +2325,7 @@ pcm_resource_x_source_settlement_live(const ClusterPcmResourceXMasterState *stat
  * helper is deliberately read-only; D4 owns sidecar clearing and HASH_REMOVE.
  */
 static bool pcm_resource_x_terminal_state_locked(struct GrdEntry *,
-	const ClusterPcmResourceXMasterState *, bool, bool, bool, uint64 *, uint64 *,
+	const ClusterPcmResourceXMasterState *, bool, bool, bool, bool, uint64 *, uint64 *,
 	PcmNormalStopRefusalV1 *);
 static bool pcm_resource_x_terminal_request_identity_valid(
 	const ClusterPcmResourceXMasterRequest *, bool);
@@ -2586,7 +2588,7 @@ pcm_entry_retire_eligible_locked(struct GrdEntry *entry, uint64 expected_generat
 	 * history, without inventing a release, receipt or DATA proof. */
 	if (settled) {
 		uint64 terminal_count = 0, digest = PGRAC_RESOURCE_X_PROOF_DIGEST_OFFSET;
-		if (!pcm_resource_x_terminal_state_locked(entry, state, true, true, true,
+		if (!pcm_resource_x_terminal_state_locked(entry, state, true, true, true, false,
 			&terminal_count, &digest, NULL)) {
 			*why = PCM_RETIRE_REFUSAL_SIDECAR_NOT_TERMINAL;
 			return false;
@@ -4505,7 +4507,7 @@ static bool
 pcm_resource_x_terminal_state_locked(struct GrdEntry *entry,
 									 const ClusterPcmResourceXMasterState *state,
 									 bool allow_stable_residency, bool allow_drained_pair_history,
-									 bool allow_retired_n, uint64 *terminal_request_count_io,
+									 bool allow_retired_n, bool pi_only, uint64 *terminal_request_count_io,
 									 uint64 *digest_io, PcmNormalStopRefusalV1 *diagnostic)
 {
 	static const ClusterPcmResourceXMasterRequest empty_request;
@@ -4559,17 +4561,17 @@ pcm_resource_x_terminal_state_locked(struct GrdEntry *entry,
 		return pcm_protocol_refuse(diagnostic, 220, __LINE__, -1);
 	/* D S09 R-A22: a PENDING first record is unretired WAL responsibility. */
 	if (!pcm_resource_x_pi_carrier_decode_locked(entry, state, NULL)
-		|| state->pi_carrier.transport_refs || state->pi_carrier.pi_refs
+		|| state->pi_carrier.transport_refs || (state->pi_carrier.pi_refs && !pi_only)
 		|| state->holder_pi_first.source_flags != 0)
 		return pcm_protocol_refuse(diagnostic, 203, __LINE__, -1);
 	if (state->holder_status.valid != 0 || state->holder_image.valid != 0
 		|| state->holder_status_intent.slot.state != RESOURCE_X_INTENT_SLOT_EMPTY
 		|| state->holder_image_intent.state != RESOURCE_X_INTENT_SLOT_EMPTY) {
-		if (!allow_drained_pair_history
+		if (!pi_only && (!allow_drained_pair_history
 			|| !pcm_resource_x_holder_pair_drained_history_locked(entry, state, &drained_status,
-																  &drained_image))
+																  &drained_image)))
 			return pcm_protocol_refuse(diagnostic, 204, __LINE__, -1);
-		drained_pair_history = true;
+		drained_pair_history = !pi_only;
 	}
 	if (!pcm_resource_x_active_empty_locked(entry)
 		|| !pcm_resource_x_local_owner_valid_locked(&entry->resource_x_local_owner)
@@ -4598,6 +4600,10 @@ pcm_resource_x_terminal_state_locked(struct GrdEntry *entry,
 	digest = pcm_resource_x_proof_digest_u64(
 		digest, entry->resource_x_local_owner.highest_owner_generation);
 	digest = pcm_resource_x_proof_digest_u64(digest, (uint64)state->source_settlement.state);
+	if (pi_only) {
+		digest = pcm_resource_x_proof_digest_u64(digest, state->pi_carrier.pi_revision);
+		digest = pcm_resource_x_proof_digest_u64(digest, state->pi_carrier.image_crc);
+	}
 	if (drained_pair_history) {
 		(*terminal_request_count_io)++;
 		digest = pcm_resource_x_proof_digest_u64(digest, drained_status.common.assertion_sequence);
@@ -4718,7 +4724,7 @@ pcm_resource_x_clean_state_locked(struct GrdEntry *entry,
 								  const ClusterPcmResourceXMasterState *state,
 								  uint64 *terminal_request_count_io, uint64 *digest_io)
 {
-	return pcm_resource_x_terminal_state_locked(entry, state, false, false, false,
+	return pcm_resource_x_terminal_state_locked(entry, state, false, false, false, false,
 												terminal_request_count_io, digest_io, NULL);
 }
 
@@ -10020,6 +10026,9 @@ cluster_pcm_grd_lifecycle_stats_snapshot(PcmGrdLifecycleStats *out)
 }
 
 
+static bool pcm_resource_x_protocol_state_for_cut_locked(struct GrdEntry *entry,
+	bool *active_out, bool *retained_out, bool allow_retired_n, bool allow_quiescent_pi,
+	PcmNormalStopRefusalV1 *diagnostic);
 static bool pcm_resource_x_protocol_state_locked(struct GrdEntry *entry, bool *active_out,
 												 bool *retained_out, bool allow_retired_n,
 	PcmNormalStopRefusalV1 *diagnostic);
@@ -10281,8 +10290,8 @@ pcm_normal_stop_scan(bool require_pi_retired, bool retire_pi, BufferTag *tag_out
 		/* Directory S keeps this original entry and its sidecar alive,
 		 * without creating a lookup pin or invoking a retire path. */
 		LWLockAcquire(&entry->entry_lock.lock, retire_pi ? LW_EXCLUSIVE : LW_SHARED);
-		valid = pcm_resource_x_protocol_state_locked(entry, &active, &retained, durable_stop_cut,
-			&failure);
+		valid = pcm_resource_x_protocol_state_for_cut_locked(entry, &active, &retained, durable_stop_cut,
+			!require_pi_retired, &failure);
 		if (!valid || entry->binding_generation == 0 || entry->binding_generation == UINT64_MAX
 			|| entry->resource_x_bootstrap_round.phase
 				   == RESOURCE_X_BOOTSTRAP_ROUND_FAILED_CLOSED) {
@@ -10348,6 +10357,16 @@ pcm_normal_stop_scan(bool require_pi_retired, bool retire_pi, BufferTag *tag_out
 					   || entry->local_pi_last.source_flags != 0)) {
 			current = CLUSTER_NORMAL_STOP_PENDING;
 			current_reason = "PCM_PI_DURABILITY";
+		}
+		if (retire_pi && current == CLUSTER_NORMAL_STOP_READY) {
+			ClusterPcmResourceXMasterState *state = pcm_resource_x_master_state_for_entry(entry);
+
+			if (state != NULL && state->pi_carrier.pi_refs
+				&& !pcm_resource_x_pi_carrier_release_locked(entry, state, &state->pi_carrier)) {
+				current = CLUSTER_NORMAL_STOP_INVALID;
+				current_reason = "PCM_PROTOCOL_INVALID";
+				(void)pcm_protocol_refuse(&failure, 303, __LINE__, -1);
+			}
 		}
 		if (retire_pi && current == CLUSTER_NORMAL_STOP_READY) {
 			/* All current holders have really checkpointed this sealed
@@ -10471,6 +10490,15 @@ static bool
 pcm_resource_x_protocol_state_locked(struct GrdEntry *entry, bool *active_out, bool *retained_out,
 									 bool allow_retired_n, PcmNormalStopRefusalV1 *diagnostic)
 {
+	return pcm_resource_x_protocol_state_for_cut_locked(entry, active_out, retained_out,
+		allow_retired_n, false, diagnostic);
+}
+
+static bool
+pcm_resource_x_protocol_state_for_cut_locked(struct GrdEntry *entry, bool *active_out,
+	bool *retained_out, bool allow_retired_n, bool allow_quiescent_pi,
+	PcmNormalStopRefusalV1 *diagnostic)
+{
 	ClusterPcmResourceXMasterState *state = NULL;
 	ClusterPcmResourceXBootstrapRound *round;
 	ClusterPcmResourceXLocalOwner *owner;
@@ -10526,11 +10554,13 @@ pcm_resource_x_protocol_state_locked(struct GrdEntry *entry, bool *active_out, b
 	}
 
 	if (state != NULL) {
+		bool pi_only = allow_quiescent_pi && pcm_resource_x_pi_only_carrier_locked(entry, state);
+
 		settled_acquire_history = !invalid
 			&& pcm_resource_x_acquire_settled_history_locked(entry, state);
 		if (!pcm_resource_x_pi_carrier_decode_locked(entry, state, NULL))
 			PCM_PROTOCOL_INVALID(146, -1);
-		if (state->pi_carrier.transport_refs || state->pi_carrier.pi_refs)
+		if (state->pi_carrier.transport_refs || (state->pi_carrier.pi_refs && !pi_only))
 			retained = true;
 		if (!pcm_read_grant_state_valid(state))
 			PCM_PROTOCOL_INVALID(145, -1);
@@ -10538,7 +10568,7 @@ pcm_resource_x_protocol_state_locked(struct GrdEntry *entry, bool *active_out, b
 			active = retained = true;
 		drained_pair_history
 			= pcm_resource_x_holder_pair_drained_history_locked(entry, state, NULL, NULL);
-		if ((!drained_pair_history
+		if ((!drained_pair_history && !pi_only
 			 && (state->holder_status.valid != 0 || state->holder_image.valid != 0
 				 || state->holder_status_intent.slot.state != RESOURCE_X_INTENT_SLOT_EMPTY
 				 || state->holder_image_intent.state != RESOURCE_X_INTENT_SLOT_EMPTY))
@@ -10612,7 +10642,7 @@ pcm_resource_x_protocol_state_locked(struct GrdEntry *entry, bool *active_out, b
 			uint64 terminal_count = 0;
 			uint64 digest = PGRAC_RESOURCE_X_PROOF_DIGEST_OFFSET;
 
-			if (!pcm_resource_x_terminal_state_locked(entry, state, true, true, allow_retired_n,
+			if (!pcm_resource_x_terminal_state_locked(entry, state, true, true, allow_retired_n, pi_only,
 													  &terminal_count, &digest, diagnostic))
 				PCM_PROTOCOL_INVALID(115, -1);
 		}
@@ -13330,6 +13360,7 @@ pcm_resource_x_role_pending_locked(struct GrdEntry *entry,
 	const ClusterPcmResourceXBootstrapRound *round = &entry->resource_x_bootstrap_round;
 	bool local = false;
 	bool local_pi = false;
+	bool pi_only = pcm_resource_x_pi_only_carrier_locked(entry, state);
 	bool directory = false;
 	uint32 mode = pg_atomic_read_u32(&entry->master_state);
 	uint32 s_holders = pg_atomic_read_u32(&entry->s_holders_bitmap);
@@ -13449,12 +13480,15 @@ pcm_resource_x_role_pending_locked(struct GrdEntry *entry,
 		if (state->holder_status.valid != 0 || state->holder_image.valid != 0
 			|| state->holder_status_intent.slot.state != RESOURCE_X_INTENT_SLOT_EMPTY
 			|| state->holder_image_intent.state != RESOURCE_X_INTENT_SLOT_EMPTY) {
-			if (!pcm_resource_x_holder_pair_drained_history_locked(entry, state, NULL, NULL)) {
+			if (!pi_only && !pcm_resource_x_holder_pair_drained_history_locked(entry, state, NULL, NULL)) {
 				directory = true;
 				PCM_PENDING_NOTE(CLUSTER_PCM_PI_PENDING_HOLDER_PAIR);
 			}
 		}
-		if (state->holder_pi_first.source_flags != 0
+		if (pi_only) {
+			local_pi = true;
+			PCM_PENDING_NOTE(CLUSTER_PCM_PI_PENDING_LOCAL_PI);
+		} else if (state->holder_pi_first.source_flags != 0
 			|| state->pi_carrier.pi_refs || state->pi_carrier.transport_refs
 			|| !pcm_resource_x_pi_carrier_decode_locked(entry, state, NULL)) {
 			local = directory = true;
@@ -13545,8 +13579,8 @@ pcm_ko_local_terminal_discard_locked(struct GrdEntry *entry,
 		|| (request->phase != RESOURCE_X_MASTER_NONE
 			&& request->phase != RESOURCE_X_MASTER_SETTLED
 			&& request->phase != RESOURCE_X_MASTER_RELEASED)
-		|| state->holder_pi_first.source_flags != 0
-		|| state->pi_carrier.pi_refs || state->pi_carrier.transport_refs
+		|| state->holder_pi_first.source_flags != 0 || state->pi_carrier.transport_refs
+		|| (state->pi_carrier.pi_refs && !pcm_resource_x_pi_only_carrier_locked(entry, state))
 		|| !pcm_resource_x_pi_carrier_decode_locked(entry, state, NULL)
 		|| state->requester_settlement_intent.slot.state != RESOURCE_X_INTENT_SLOT_EMPTY
 		|| state->settlement_retry.pending || state->settlement_retry.running
@@ -13594,11 +13628,14 @@ pcm_ko_local_terminal_discard_locked(struct GrdEntry *entry,
 	/* The complete decision precedes the first mutation. Keep the master
 	 * sidecar, remote current declarations and all PI bitmap/watermark history.
 	 * Only this node's mirror/bit is consumed; this is not a remote release ACK. */
-	if (settled_requester) {
-		if (!pcm_resource_x_intent_mark_dirty())
+	if (state->pi_carrier.pi_refs) {
+		/* Release validates and marks dirty before consuming its WAL references. */
+		if (!pcm_resource_x_pi_carrier_release_locked(entry, state, &state->pi_carrier))
 			return CLUSTER_PCM_PI_RELATION_INVALID;
+	} else if (settled_requester && !pcm_resource_x_intent_mark_dirty())
+		return CLUSTER_PCM_PI_RELATION_INVALID;
+	if (settled_requester)
 		pcm_resource_x_clear_settled_requester_locked(entry, state);
-	}
 	if (has_pi)
 		pcm_local_pi_release_locked(entry);
 	if (terminal && !settled_requester)
@@ -17090,7 +17127,8 @@ pcm_resource_x_settled_requester_releasable_locked(struct GrdEntry *entry,
 {
 	return state != NULL && !state->settlement_retry.pending && !state->settlement_retry.running
 		&& !pcm_resource_x_source_settlement_live(state)
-		&& !state->pi_carrier.pi_refs && !state->pi_carrier.transport_refs
+		&& !state->pi_carrier.transport_refs
+		&& (!state->pi_carrier.pi_refs || pcm_resource_x_pi_only_carrier_locked(entry, state))
 		&& pcm_resource_x_acquire_settled_history_locked(entry, state);
 }
 
@@ -17413,7 +17451,8 @@ pcm_resource_x_bootstrap_round_step_internal(
 		if (round->has_acquire_intent && state != NULL
 			&& (state->settlement_retry.pending || state->settlement_retry.running
 				|| pcm_resource_x_source_settlement_live(state)
-				|| state->pi_carrier.pi_refs || state->pi_carrier.transport_refs
+				|| state->pi_carrier.transport_refs
+				|| (state->pi_carrier.pi_refs && !pcm_resource_x_pi_only_carrier_locked(entry, state))
 				|| entry->resource_x_local_owner.state != RESOURCE_X_LOCAL_OWNER_EMPTY)) {
 			action = RESOURCE_X_BOOTSTRAP_ROUND_WAIT;
 			goto round_step_done;
@@ -27010,6 +27049,47 @@ cluster_pcm_lock_resource_x_resident_image_preserved_exact(
 	return result;
 }
 
+/* Only local durability remains after this source has consumed its exact
+ * settlement and returned both physical sends. A bare PI bit is not proof. */
+static bool
+pcm_resource_x_pi_only_carrier_locked(struct GrdEntry *entry,
+	const ClusterPcmResourceXMasterState *state)
+{
+	ResourceXSourceDrainWork empty = {0};
+	ResourceXDecodedFrame receipt, block;
+	const ClusterPcmResourceXSettlementRetry *retry;
+
+	if (entry == NULL || state == NULL || state->pi_carrier.pi_refs != 1
+		|| state->pi_carrier.transport_refs || state->pi_carrier.completed.flags
+		|| state->holder_pi_first.source_flags || state->holder_coverage_forward.valid
+		|| !pcm_resource_x_s_source_intent_empty(&state->holder_status_intent.slot)
+		|| !pcm_resource_x_s_source_intent_empty(&state->holder_image_intent)
+		|| state->settlement_retry.pending || state->settlement_retry.running
+		|| pcm_resource_x_source_settlement_live(state))
+		return false;
+	empty.attempt_generation = entry->resource_x_source_drain.attempt_generation;
+	if ((empty.attempt_generation & 1) || entry->resource_x_source_drain_release_generation
+		|| memcmp(&empty, &entry->resource_x_source_drain, sizeof(empty)) != 0
+		|| !pcm_resource_x_pi_carrier_decode_locked(entry, state, NULL))
+		return false;
+	if (state->holder_image.valid == RESOURCE_X_HOLDER_LOCAL_PI)
+		return true;
+	retry = &state->settlement_retry;
+	return state->holder_status.valid == RESOURCE_X_HOLDER_PAIR_PUBLISHED
+		&& state->holder_image.valid == RESOURCE_X_HOLDER_PAIR_PUBLISHED
+		&& state->holder_image.kind == RESOURCE_X_WIRE_IMAGE_ENVELOPE
+		&& pcm_resource_x_s_source_pair_valid(entry, state)
+		&& retry->generation != 0
+		&& pcm_resource_x_settlement_retry_decode_locked(entry, state, &receipt)
+		&& receipt.has_acquire_decision && pcm_resource_x_read_source_block(&receipt, &block)
+		&& pcm_resource_x_s_source_settlement_block_matches(state, &block)
+		&& retry->retired_authority == receipt.common.authority_generation
+		&& retry->retired_master == receipt.body.acquire_completion.decision.master_node
+		&& retry->retired_resource_binding == receipt.body.acquire_completion.decision.resource_binding
+		&& retry->retired_master_session == receipt.common.master_session_incarnation
+		&& retry->retired_formation == receipt.common.resource_formation;
+}
+
 static bool
 pcm_resource_x_pi_carrier_release_locked(struct GrdEntry *entry,
 	ClusterPcmResourceXMasterState *state, const ClusterPcmResourceXPiCarrier *observed)
@@ -33143,8 +33223,12 @@ pcm_resource_x_acquire_x_source_history_locked(struct GrdEntry *entry,
 	if (a->directory_mode == PCM_STATE_X)
 		return a->source_node == cluster_node_id
 			&& (receipt.common.target_mode == PCM_STATE_S || receipt.common.target_mode == PCM_STATE_X);
-	return a->directory_mode == PCM_STATE_S && receipt.common.target_mode == PCM_STATE_X
-		&& (a->required_holders_bitmap & a->holders_bitmap & pcm_holder_bit(cluster_node_id)) != 0;
+	if (a->directory_mode != PCM_STATE_S || !(a->holders_bitmap & pcm_holder_bit(cluster_node_id)))
+		return false;
+	if (receipt.common.target_mode == PCM_STATE_S)
+		return a->source_node == cluster_node_id;
+	return receipt.common.target_mode == PCM_STATE_X
+		&& (a->required_holders_bitmap & pcm_holder_bit(cluster_node_id)) != 0;
 }
 
 /* A retained E/A/I is history only after the native handoff, the master's
