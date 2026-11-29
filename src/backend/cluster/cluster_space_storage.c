@@ -1346,6 +1346,24 @@ space_locator_compare(const void *a, const void *b)
 	return 0;
 }
 
+/* Prepare the execution list separately from the immutable COMMIT. smgropen
+ * returns the same handle for duplicate locators; native deletion closes
+ * each supplied handle. Both cold consumers must supply it exactly once. */
+RelFileLocator *
+cluster_space_drop_distinct_targets(const RelFileLocator *locators, int nrels, int *count)
+{
+	RelFileLocator *targets = palloc((Size)nrels * sizeof(*targets));
+	int distinct = 0;
+
+	memcpy(targets, locators, (Size)nrels * sizeof(*targets));
+	qsort(targets, nrels, sizeof(*targets), space_locator_compare);
+	for (int i = 0; i < nrels; i++)
+		if (distinct == 0 || !RelFileLocatorEquals(targets[i], targets[distinct - 1]))
+			targets[distinct++] = targets[i];
+	*count = distinct;
+	return targets;
+}
+
 ClusterSpaceDropState *
 cluster_space_drop_prepare(const RelFileLocator *locators, int count)
 {
@@ -2248,7 +2266,7 @@ cluster_space_cold_drop_foreign_v1(XLogReaderState *record, TransactionId xid)
 {
 	xl_xact_parsed_commit parsed;
 	RelFileLocator *targets;
-	uint32 count = 0;
+	int count;
 	uint16 origin;
 	volatile bool ok = false;
 
@@ -2265,14 +2283,9 @@ cluster_space_cold_drop_foreign_v1(XLogReaderState *record, TransactionId xid)
 	 * proves distinct targets. Keep the original record for every check, but
 	 * never pass duplicate SMgrRelation handles to native close/unlink. The
 	 * complete preflight above bounds nrels before this private allocation. */
-	targets = palloc((Size)parsed.nrels * sizeof(*targets));
+	targets = cluster_space_drop_distinct_targets(parsed.xlocators, parsed.nrels, &count);
 	PG_TRY();
 	{
-		memcpy(targets, parsed.xlocators, (Size)parsed.nrels * sizeof(*targets));
-		qsort(targets, parsed.nrels, sizeof(*targets), space_locator_compare);
-		for (int i = 0; i < parsed.nrels; i++)
-			if (count == 0 || !RelFileLocatorEquals(targets[i], targets[count - 1]))
-				targets[count++] = targets[i];
 		/* Sync the actual retained source outside CF, then prove every target
 		 * again. A source/namespace/tombstone lost during that I/O cannot delete.
 		 * Never flush this foreign record through local XLogFlush or alter the

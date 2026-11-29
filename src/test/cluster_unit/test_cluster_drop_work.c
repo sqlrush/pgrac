@@ -329,7 +329,10 @@ int cluster_smgr_which_for(RelFileLocator locator, BackendId backend);
 /* Keep the original storage ERROR boundary separate from the native
  * committed-window error-state consumer supplied by test_cluster_ko_stop. */
 #define FlushErrorState drop_storage_flush_error
+#include "cluster/cluster_cold_recovery.h"
+#define cluster_cold_replay_window_active_v1() false
 #include "../../backend/cluster/storage/cluster_smgr.c"
+#undef cluster_cold_replay_window_active_v1
 #undef FlushErrorState
 
 static int
@@ -387,7 +390,7 @@ prepare_v3_postcommit(void)
 }
 
 static bool
-work_setup_impl(const char *name, unsigned native, bool stale)
+work_setup_impl(const char *name, bool native, bool stale)
 {
 	ClusterPageWalBindingV1 binding;
 	uint8 wal[CLUSTER_SPACE_STRUCTURE_WAL_BYTES];
@@ -408,14 +411,11 @@ work_setup_impl(const char *name, unsigned native, bool stale)
 		exit_callback(0, (Datum)0);
 	external_fds = 0;
 	external_fd_limit = 1024;
-	work_native_v3 = native == 2;
+	work_native_v3 = native;
 	work_main_sync_observe = NULL;
 	finish_local_drift = 0;
 	if (native) {
-		if (native == 2)
-			prepare_v3_postcommit();
-		else
-			prepare_postcommit(true);
+		prepare_v3_postcommit();
 		binding = postcommit_binding;
 		memcpy(wal, postcommit_wal, sizeof(wal));
 	} else
@@ -454,18 +454,9 @@ work_setup_impl(const char *name, unsigned native, bool stale)
 			return true;
 		}
 		UT_ASSERT_EQ(cluster_ko_shared_native_promote_v2(), CLUSTER_KO_STRUCTURE_PROGRESS);
-		work_slot = 0;
-	}
-	return true;
-}
+	} else
+		return true;
 
-/* Real native v3 owner/marker and retained file executor. PCM/WB census,
- * GES, SPACE durability and native buffer cleanup remain explicit fixtures. */
-static bool
-work_setup_v3(const char *name)
-{
-	if (!work_setup_impl(name, 2, false))
-		return false;
 	/* v3 retains its AX context independently. Select the promoted native
 	 * continuation, not the earlier origin transport slot. */
 	for (work_slot = 0; work_slot < CLUSTER_KO_SHARED_CAPACITY; work_slot++)
@@ -482,6 +473,14 @@ work_setup_v3(const char *name)
 	local_relation_scan_calls = 0;
 	local_relation_scan_advance = 128;
 	return true;
+}
+
+/* Real native v3 owner/marker and retained file executor. PCM/WB census,
+ * GES, SPACE durability and native buffer cleanup remain explicit fixtures. */
+static bool
+work_setup_v3(const char *name)
+{
+	return work_setup_impl(name, true, false);
 }
 
 static bool
@@ -1014,7 +1013,9 @@ UT_TEST(test_native_commit_and_real_smgr_defer_io_to_original_work)
 				uint32 cursor = 0;
 				struct stat st;
 				UT_ASSERT(!cluster_smgr_drop_work_poll(&cursor, &completed));
-				UT_ASSERT(!completed && !storage.contexts[0].used);
+				UT_ASSERT(!completed);
+				for (unsigned i = 0; i < CLUSTER_KO_SHARED_CAPACITY; i++)
+					UT_ASSERT(!storage.contexts[i].structure_drop_pending);
 				UT_ASSERT_EQ(opens + truncates + main_syncs + dir_syncs + unlinks + closes, 0);
 				for (unsigned f = 0; f <= MAX_FORKNUM; f++) {
 					UT_ASSERT(stat(work_paths[f], &st) == 0);
@@ -1057,33 +1058,35 @@ UT_TEST(test_native_commit_and_real_smgr_defer_io_to_original_work)
 UT_TEST(test_native_checkpointer_poll_has_bounded_visible_failure_and_retry)
 {
 	uint64 failures;
-	if (!work_setup_impl("native_poll", true, false))
+	if (!work_setup_v3("native_poll"))
 		return;
 	ko_drop_poll_boundary = cluster_smgr_drop_work_poll;
 	MyBackendType = B_BACKEND;
 	UT_ASSERT(!run_native_checkpointer());
 	MyBackendType = B_CHECKPOINTER;
-	native_commit_active = false;
+	v3_route_live = native_commit_active = false;
 	UT_ASSERT(!run_native_checkpointer());
 	UT_ASSERT_EQ(opens + truncates + main_syncs + dir_syncs + unlinks + closes, 0);
-	native_commit_active = true;
+	v3_route_live = native_commit_active = true;
 	/* A failed unlink which left the same original inode can be retried.
 	 * Unlike fsync failure, it does not lose a prior durability guarantee. */
 	work_fault = WORK_AUX;
 	failures = cluster_ko_failclosed_count();
-	UT_ASSERT(!run_native_checkpointer());
+	/* The first tick advances the v3 local scan, but leaves the physical
+	 * obligation pending after the unsuccessful unlink. */
+	UT_ASSERT(run_native_checkpointer());
+	UT_ASSERT(storage.contexts[work_slot].structure_drop_pending);
+	UT_ASSERT(ko_drop_work[work_slot] != NULL && ko_drop_work[work_slot]->local_scan_progress);
 	UT_ASSERT_EQ(unlinks, 1);
 	UT_ASSERT_EQ(cluster_ko_failclosed_count(), failures + 1);
 	UT_ASSERT_EQ(fixture_log_events, 1);
-	/* A failed item advances the cursor; there is no retry loop this tick. */
-	UT_ASSERT(!run_native_checkpointer());
-	UT_ASSERT_EQ(unlinks, 1);
+	/* A tick can wrap the scan cursor and select one item. It retries
+	 * the failed unlink once, on the following tick. */
 	UT_ASSERT(!run_native_checkpointer());
 	UT_ASSERT_EQ(unlinks, 2);
 	UT_ASSERT_EQ(cluster_ko_failclosed_count(), failures + 2);
 	UT_ASSERT_EQ(fixture_log_events, 1);
 	work_fault = WORK_OK;
-	UT_ASSERT(!run_native_checkpointer());
 	UT_ASSERT(run_native_checkpointer());
 	assert_finished();
 	UT_ASSERT_EQ(truncates, 1);

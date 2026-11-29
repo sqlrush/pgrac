@@ -3519,7 +3519,8 @@ cold_record_drops_match(const ClusterColdRecordV1 *record, const RfSideOnlineOpe
 	if (operation->kind != RF_SIDE_ONLINE_OPERATION_XACT
 		|| operation->xact.kind != RF_SIDE_XACT_COMMIT || !operation->xact.cold_completion_effects
 		|| record->space_ops == NULL || operation->xact.space_drop_count != record->space_count
-		|| operation->xact.relation_count != record->space_count || operation->owned_payload == NULL
+		/* The sealed decoder accounts for every repeated native locator. */
+		|| operation->xact.relation_count < record->space_count || operation->owned_payload == NULL
 		|| offset > operation->owned_payload_length
 		|| record->space_count
 			   > (operation->owned_payload_length - offset) / CLUSTER_SPACE_STRUCTURE_WAL_BYTES)

@@ -62,6 +62,7 @@
 #include "utils/memutils.h"
 
 #include "cluster/cluster_guc.h"
+#include "cluster/cluster_cold_recovery.h"
 #include "cluster/cluster_inject.h"
 #include "cluster/cluster_ko.h"
 #include "cluster/cluster_mrp.h" /* spec-6.4 INV-ADG5 — standby write gate */
@@ -753,9 +754,20 @@ cluster_smgr_unlink(RelFileLocatorBackend rlocator, ForkNumber forknum, bool isR
 
 		if (!(cluster_shared_config && !isRedo && !IsBinaryUpgrade
 			  && !RelFileLocatorBackendIsTemp(rlocator)
-			  && cluster_smgr_unlink_committed_drop(rlocator.locator)))
-			for (f = 0; f <= MAX_FORKNUM; f++)
+			  && cluster_smgr_unlink_committed_drop(rlocator.locator))) {
+			bool cold_drop = isRedo && cluster_shared_config && !RelFileLocatorBackendIsTemp(rlocator)
+							 && !IsBinaryUpgrade && cluster_cold_replay_window_active_v1();
+
+			for (f = MAIN_FORKNUM; f <= MAX_FORKNUM; f++) {
 				cluster_smgr_unlink_fork(rlocator, f, isRedo);
+				/* An auxiliary unlink can return after reporting WARNING.
+				 * Keep the typed SPACE pages for the next cold attempt. The
+				 * COMMIT owner independently verifies the whole file set. */
+				if (cold_drop && f > MAIN_FORKNUM && f < SPACE_FORKNUM
+					&& cluster_shared_fs_exists(rlocator.locator, f))
+					break;
+			}
+		}
 
 		/* No backend handles remain, including the retained MAIN tombstone. */
 		if (cluster_smgr_relations != NULL)

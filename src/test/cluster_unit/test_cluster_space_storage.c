@@ -5259,7 +5259,7 @@ UT_TEST(test_cold_native_drop_sync_rejects_changed_complete_record)
 		UT_ASSERT(caught);
 		UT_ASSERT_EQ(reported_level, PANIC);
 		UT_ASSERT_EQ(final_sync_calls, 0);
-		UT_ASSERT_EQ(post_drop_calls, 1);
+		UT_ASSERT_EQ(post_drop_calls, fault == 3 ? 0 : 1);
 		UT_ASSERT(!pinned && !locked);
 		FreeFakeRelcacheEntry(rel);
 	}
@@ -5385,31 +5385,43 @@ UT_TEST(test_cold_foreign_drop_checks_all_targets_before_and_after_sync)
 	}
 }
 
-UT_TEST(test_cold_foreign_drop_deduplicates_execution_not_original_record)
+UT_TEST(test_cold_drop_deduplicates_execution_not_original_record)
 {
-	XLogReaderState reader;
-	DecodedXLogRecord decoded;
-	Relation rel = cold_foreign_drop_record(&reader, &decoded, true);
-	xl_xact_parsed_commit parsed;
-	uint8 saved[sizeof(commit_bytes)];
-	uint32 one = 1;
+	for (int foreign = 0; foreign <= 1; foreign++) {
+		XLogReaderState reader;
+		DecodedXLogRecord decoded;
+		Relation rel = drop_replay_record(&reader, &decoded);
+		xl_xact_parsed_commit parsed;
+		uint8 saved[sizeof(commit_bytes)];
+		uint32 one = 1;
 
-	UT_ASSERT(ParseCommitRecord(wal_info, (xl_xact_commit *)commit_bytes, commit_len, &parsed));
-	parsed.xlocators[1] = parsed.xlocators[0];
-	memcpy((char *)parsed.space_drops - sizeof(one), &one, sizeof(one));
-	commit_len -= CLUSTER_SPACE_STRUCTURE_WAL_BYTES;
-	decoded.main_data_len = commit_len;
-	drop_group_fixture = false;
-	memcpy(saved, commit_bytes, commit_len);
-	UT_ASSERT(cluster_space_cold_drop_foreign_v1(&reader, 501));
-	UT_ASSERT_EQ(cold_drop_checks, 2);
-	UT_ASSERT_EQ(post_drop_calls, 1);
-	UT_ASSERT_EQ(final_sync_calls, 1);
-	UT_ASSERT(memcmp(saved, commit_bytes, commit_len) == 0);
-	UT_ASSERT(ParseCommitRecord(wal_info, (xl_xact_commit *)commit_bytes, commit_len, &parsed));
-	UT_ASSERT_EQ(parsed.nrels, 2);
-	UT_ASSERT_EQ(parsed.nspace_drops, 1);
-	FreeFakeRelcacheEntry(rel);
+		cold_drop_add_second(&decoded);
+		cold_commit_window = cold_drop_proven = drop_verify_fixture = true;
+		foreign_drop_fixture = foreign_drop_authorized = cluster_recmerge_apply_foreign = foreign;
+		reader.cluster_expected_thread_id = foreign ? 2 : 1;
+		post_drop_forks = 1U << MAIN_FORKNUM;
+		main_blocks = 0;
+		UT_ASSERT(ParseCommitRecord(wal_info, (xl_xact_commit *)commit_bytes, commit_len, &parsed));
+		parsed.xlocators[1] = parsed.xlocators[0];
+		memcpy((char *)parsed.space_drops - sizeof(one), &one, sizeof(one));
+		commit_len -= CLUSTER_SPACE_STRUCTURE_WAL_BYTES;
+		decoded.main_data_len = commit_len;
+		memcpy(saved, commit_bytes, commit_len);
+		UT_ASSERT(ParseCommitRecord(wal_info, (xl_xact_commit *)commit_bytes, commit_len, &parsed));
+		if (foreign)
+			UT_ASSERT(cluster_space_cold_drop_foreign_v1(&reader, 501));
+		else {
+			native_commit_redo_prefix(&reader, &parsed, 501);
+			native_commit_redo_drop(&reader, &parsed, 501);
+		}
+		UT_ASSERT_EQ(cold_drop_checks, foreign ? 2 : 1);
+		UT_ASSERT_EQ(post_drop_calls, 1);
+		UT_ASSERT_EQ(final_sync_calls, 1);
+		UT_ASSERT(memcmp(saved, commit_bytes, commit_len) == 0);
+		UT_ASSERT_EQ(parsed.nrels, 2);
+		UT_ASSERT_EQ(parsed.nspace_drops, 1);
+		FreeFakeRelcacheEntry(rel);
+	}
 }
 
 UT_TEST(test_cold_foreign_drop_requires_active_exact_cold_source)
@@ -6043,7 +6055,7 @@ main(void)
 	UT_RUN(test_cold_foreign_drop_executes_exact_source_without_local_flush);
 	UT_RUN(test_cold_foreign_drop_preflight_proves_whole_group_without_mutation);
 	UT_RUN(test_cold_foreign_drop_checks_all_targets_before_and_after_sync);
-	UT_RUN(test_cold_foreign_drop_deduplicates_execution_not_original_record);
+	UT_RUN(test_cold_drop_deduplicates_execution_not_original_record);
 	UT_RUN(test_cold_foreign_drop_requires_active_exact_cold_source);
 	UT_RUN(test_cold_foreign_drop_keeps_native_foreign_refusal);
 	UT_RUN(test_cold_foreign_drop_refuses_partial_or_mixed_target_proof);

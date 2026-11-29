@@ -39,6 +39,7 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "cluster/cluster_cold_recovery.h"
 
 #include <stdarg.h>
 
@@ -713,6 +714,12 @@ pg_crc32c (*pg_comp_crc32c)(pg_crc32c crc, const void *data, size_t len) = pg_co
 
 
 UT_DEFINE_GLOBALS();
+
+bool
+cluster_cold_replay_window_active_v1(void)
+{
+	return false;
+}
 
 
 /* ============================================================

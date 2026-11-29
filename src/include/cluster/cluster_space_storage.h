@@ -266,6 +266,9 @@ extern bool cluster_space_drop_authorize(ClusterSpaceDropState *state);
 extern void cluster_space_drop_publish(ClusterSpaceDropState *state, XLogRecPtr commit_lsn);
 extern void cluster_space_drop_finish(ClusterSpaceDropState *state);
 
+/* A caller-owned, sorted copy of a preflighted COMMIT's native targets. */
+extern RelFileLocator *cluster_space_drop_distinct_targets(const RelFileLocator *locators,
+														   int nrels, int *count);
 /* Native local recovery: all deletion identities are in this COMMIT itself.
  * No previous record or process-local intent is required at a checkpoint cut. */
 extern bool cluster_space_drop_replay_commit(XLogReaderState *record, TransactionId xid);

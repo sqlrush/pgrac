@@ -4263,6 +4263,59 @@ UT_TEST(test_cold_compound_drop_classifies_the_complete_native_record)
 	}
 }
 
+static bool
+append_native_drop_member(FakeXactRecord *fake, RelFileLocator member)
+{
+	xl_xact_parsed_commit parsed;
+	char *extra;
+	int nrels;
+
+	if (fake->u.decoded.main_data_len > sizeof(fake->data) - sizeof(member)
+		|| !ParseCommitRecord(XLogRecGetInfo(&fake->reader), (xl_xact_commit *)fake->data,
+							  fake->u.decoded.main_data_len, &parsed) || parsed.nrels <= 0)
+		return false;
+	nrels = parsed.nrels + 1;
+	extra = (char *)(parsed.xlocators + parsed.nrels);
+	memmove(extra + sizeof(member), extra,
+			fake->u.decoded.main_data_len - (extra - (char *)fake->data));
+	memcpy(extra, &member, sizeof(member));
+	memcpy((char *)parsed.xlocators - sizeof(nrels), &nrels, sizeof(nrels));
+	fake->u.decoded.main_data_len += sizeof(member);
+	return true;
+}
+
+/* The native pending-delete array may repeat a locator, while the producer
+ * writes one sorted tombstone per distinct shared target.  An additional
+ * uncovered locator is still actual native deletion work. */
+UT_TEST(test_cold_drop_covers_each_native_locator_including_repeats)
+{
+	ClusterSpaceStructureChange drops[2] = { space_drop_fixture(16384), space_drop_fixture(16385) };
+
+	for (int fault = 0; fault < 3; fault++) {
+		FakeXactRecord fake;
+		xl_xact_parsed_commit parsed;
+		RfSideXactOperationV1 op;
+		RelFileLocator member = drops[0].identity.result.key.locator;
+
+		cold_drop_commit(&fake, drops, 2, 4);
+		UT_ASSERT(ParseCommitRecord(XLogRecGetInfo(&fake.reader), (xl_xact_commit *)fake.data,
+									fake.u.decoded.main_data_len, &parsed));
+		if (fault == 1)
+			member.relNumber += 2; /* A third, untyped target. */
+		if (fault == 2)
+			parsed.xlocators[1] = member; /* An extra tombstone with no native target. */
+		UT_ASSERT(append_native_drop_member(&fake, member));
+		UT_ASSERT_EQ(rf_side_xact_decode_recovery_v1(&fake.reader, UINT64_C(0x11223344), 3, &op),
+					 fault == 0);
+		if (fault == 0) {
+			UT_ASSERT_EQ(op.relation_count, 3);
+			UT_ASSERT_EQ(op.space_drop_count, 2);
+			UT_ASSERT(rf_side_xact_cold_completion_preflight_v1(&op, fake.data,
+																fake.u.decoded.main_data_len));
+		}
+	}
+}
+
 UT_TEST(test_cold_compound_drop_rejects_partial_or_unknown_effects)
 {
 	for (int fault = 0; fault < 13; fault++) {
@@ -12913,9 +12966,9 @@ main(void)
 		return ut_failed_count != 0;
 	}
 #ifdef TEST_CLUSTER_SIDE_NATIVE_CLOG_OWNER
-	UT_PLAN(216);
+	UT_PLAN(217);
 #else
-	UT_PLAN(212);
+	UT_PLAN(213);
 #endif
 	UT_RUN(test_clog_witness_keeps_complete_native_bytes_after_reader_reuse);
 	UT_RUN(test_clog_witness_refuses_changed_full_header_payload_and_source);
@@ -12997,6 +13050,7 @@ main(void)
 	UT_RUN(test_record_plan_selector_refuses_history_pi_and_nonlocal_effects);
 	UT_RUN(test_cold_record_dispatch_executes_only_selected_native_projection);
 	UT_RUN(test_cold_compound_drop_classifies_the_complete_native_record);
+	UT_RUN(test_cold_drop_covers_each_native_locator_including_repeats);
 	UT_RUN(test_cold_compound_drop_rejects_partial_or_unknown_effects);
 	UT_RUN(test_cold_compound_drop_owns_all_effects_and_original_space_inputs);
 	UT_RUN(test_cold_compound_drop_cannot_project_without_structural_consumer);

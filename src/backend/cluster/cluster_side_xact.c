@@ -339,9 +339,11 @@ side_xact_no_commit_effects(const xl_xact_parsed_commit *parsed)
 /* This validates source membership, not the right to unlink any target.
  * Preserve native side effects in the owned COMMIT for their actual owners. */
 static bool
-side_xact_space_drops_valid(const xl_xact_parsed_commit *parsed, uint64 system_identifier)
+side_xact_space_drops_valid(const xl_xact_parsed_commit *parsed, uint64 system_identifier,
+							bool cover_repeats)
 {
 	RelFileLocator previous = { 0 };
+	uint32 covered = 0;
 
 	if (parsed->nspace_drops == 0 || parsed->nrels <= 0
 		|| parsed->nspace_drops > (uint32)parsed->nrels || parsed->space_drops == NULL)
@@ -371,14 +373,18 @@ side_xact_space_drops_valid(const xl_xact_parsed_commit *parsed, uint64 system_i
 			memcpy(&member, &parsed->xlocators[j], sizeof(member));
 			if (RelFileLocatorEquals(locator, member)) {
 				found = true;
-				break;
+				if (!cover_repeats)
+					break;
+				covered++;
 			}
 		}
 		if (!found)
 			return false;
 		previous = locator;
 	}
-	return true;
+	/* Each typed locator is unique. Counting every native member matched by
+	 * it proves that repeated entries did not hide another untombstoned file. */
+	return !cover_repeats || covered == (uint32)parsed->nrels;
 }
 
 static bool
@@ -507,8 +513,10 @@ side_xact_pi_effects_valid(const xl_xact_parsed_commit *parsed, uint64 system_id
 	/* Every physical deletion must have its typed identity and version pair;
 	 * a prefix of the locator array cannot discharge the rest. */
 	if (parsed->nrels != 0 || parsed->nspace_drops != 0) {
-		if (parsed->nrels <= 0 || parsed->nspace_drops != (uint32)parsed->nrels
-			|| !side_xact_space_drops_valid(parsed, system_identifier))
+		bool counts_differ = parsed->nspace_drops != (uint32)parsed->nrels;
+
+		if (parsed->nrels <= 0 || (counts_differ && !cold_completion)
+			|| !side_xact_space_drops_valid(parsed, system_identifier, counts_differ))
 			return false;
 	}
 	if ((parsed->nmsgs != 0 || XactCompletionRelcacheInitFileInval(parsed->xinfo))
@@ -848,7 +856,7 @@ side_xact_decode(XLogReaderState *record, uint64 system_identifier, uint16 origi
 		if ((pi_read_only ? !side_xact_pi_effects_valid(&parsed, system_identifier, cold_completion,
 														&candidate)
 						  : (!side_xact_no_commit_effects(&parsed)
-							 && !side_xact_space_drops_valid(&parsed, system_identifier)))
+							 && !side_xact_space_drops_valid(&parsed, system_identifier, false)))
 			|| (cold_completion
 				&& !rf_side_xact_children_preflight_v1(xid, parsed.nsubxacts, parsed.subxacts))
 			|| (parsed.xinfo & XACT_XINFO_HAS_TWOPHASE) != 0 || !SCN_VALID(parsed.scn)

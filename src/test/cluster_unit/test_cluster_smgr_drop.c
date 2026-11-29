@@ -285,7 +285,10 @@ cluster_ko_shared_observe_drop_v2(ClusterKoCompletionV2 *completion)
 	return setter_ok;
 }
 
+#include "cluster/cluster_cold_recovery.h"
+#define cluster_cold_replay_window_active_v1() false
 #include "../../backend/cluster/storage/cluster_smgr.c"
+#undef cluster_cold_replay_window_active_v1
 
 static ClusterSmgrRelationState open_state;
 void *
