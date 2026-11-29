@@ -12,10 +12,13 @@
 #include "postgres.h"
 
 #include "cluster/cluster_inject.h"
+#include "cluster/cluster_undo_record_api.h"
 #include "cluster/cluster_undo_segment.h"
 #include "cluster/cluster_uba.h"
 #include "cluster/cluster_undo_segment_init.h"
 #include "cluster/storage/cluster_undo_block0_current.h"
+#include "cluster/storage/cluster_undo_alloc.h"
+#include "cluster/storage/cluster_undo_buf.h"
 
 extern ClusterUndoBlock0Result cluster_undo_block0_current_pin_exclusive(
 	ClusterUndoBlock0CurrentGuard *guard, const ClusterUndoBlock0ResolvedRoot *root,
@@ -235,6 +238,11 @@ static int provision_abort_calls;
 static int flush_sync_calls;
 static char last_flush_successor[BLCKSZ];
 static XLogRecPtr last_flush_lsn;
+static uint32 target_owner_segment;
+static uint32 invalidated_segment;
+static uint8 invalidated_owner;
+static int data_invalidations;
+static int reuse_notifications;
 static int reuse_wal_calls;
 static int recycle_wal_calls;
 static XLogRecPtr fake_reuse_lsn;
@@ -504,7 +512,8 @@ cluster_semantic_activation_resolve_shared_undo_root(const ClusterSemanticAdmiss
 	if (token == NULL || !token->entered || token->side != CLUSTER_SEMANTIC_TARGET_SIDE
 		|| intent != CLUSTER_UNDO_PATH_RUNTIME_SHARED
 		|| owner_instance != (uint32)cluster_node_id + 1
-		|| segment_id != (owner_instance - 1) * CLUSTER_UNDO_SEGS_PER_INSTANCE + 1 || out == NULL)
+		|| segment_id != (owner_instance - 1) * CLUSTER_UNDO_SEGS_PER_INSTANCE + target_owner_segment
+		|| out == NULL)
 		return false;
 	*out = fake_resolved_root;
 	return true;
@@ -902,6 +911,23 @@ cluster_undo_block0_flush_sync(ClusterUndoBlock0Pin *pin, const char *successor_
 	memcpy(fake_disk_page, successor_page, BLCKSZ);
 }
 
+/* Observe allocator notifications at the DATA pool boundary. */
+void
+cluster_undo_buf_invalidate_segment(uint32 segment_id, uint8 owner)
+{
+	data_invalidations++;
+	invalidated_segment = segment_id;
+	invalidated_owner = owner;
+	UT_ASSERT_EQ(last_flush_lsn, fake_reuse_lsn);
+}
+
+void
+cluster_undo_record_note_segment_reuse(void)
+{
+	reuse_notifications++;
+	UT_ASSERT_EQ(data_invalidations, reuse_notifications);
+}
+
 XLogRecPtr
 cluster_undo_emit_segment_reuse(uint8 instance pg_attribute_unused(),
 								uint32 segment_id pg_attribute_unused(),
@@ -1181,6 +1207,9 @@ reset_fixture(void)
 	flush_sync_calls = 0;
 	last_flush_lsn = InvalidXLogRecPtr;
 	memset(last_flush_successor, 0, sizeof(last_flush_successor));
+	target_owner_segment = 1;
+	data_invalidations = reuse_notifications = 0;
+	invalidated_segment = invalidated_owner = 0;
 	reuse_wal_calls = recycle_wal_calls = 0;
 	fake_reuse_lsn = UINT64_C(0x01000020);
 	fake_recycle_lsn = UINT64_C(0x01000040);
@@ -3825,6 +3854,74 @@ UT_TEST(test_terminal_reuse_chain_preserves_refs_and_horizon_before_generation_r
 	UT_ASSERT_EQ(flush_sync_calls, 2);
 }
 
+UT_TEST(test_drained_record_segment_recycles_and_invalidates_only_on_rebirth)
+{
+	const uint8 owner = 1;
+	const uint32 segment = 2;
+	PGAlignedBlock drained;
+	PGAlignedBlock fresh;
+	UndoSegmentHeaderData *header = (UndoSegmentHeaderData *)drained.data;
+	uint32 generation;
+	SCN drain;
+
+	reset_fixture();
+	fake_modifier_side = CLUSTER_SEMANTIC_TARGET_SIDE;
+	fake_master = cluster_node_id;
+	fake_grant_action = CLUSTER_GRD_GRANT_NOW;
+	target_owner_segment = segment;
+	fake_reuse_lsn = fake_recycle_lsn + 1;
+
+	/* The control record lives outside the top transaction's TT segment. */
+	init_fresh_successor_block0(drained.data, segment, owner, 7);
+	header->segment_state = SEGMENT_COMMITTED;
+	header->tail_block = 1;
+	(void)UndoSegmentBitmap_mark_used(header->free_block_bitmap, 1);
+	UndoSegmentHeader_set_record_seal_upper_scn(header, 20);
+	UndoSegmentHeader_set_record_drain_upper_scn(header, 30);
+	generation = header->wrap_count;
+	drain = UndoSegmentHeader_record_drain_upper_scn(header);
+	fake_sample_generation = (ClusterUndoBlock0Generation){ true, generation };
+	memcpy(fake_disk_page, drained.data, BLCKSZ);
+	memcpy(fake_pin_page, drained.data, BLCKSZ);
+
+	UT_ASSERT_EQ(cluster_undo_segment_try_mark_recyclable(segment, owner, drain, fake_epoch),
+				 CLUSTER_SEG_RECYCLE_RETAINED);
+	UT_ASSERT_EQ(cluster_undo_segment_reuse_in_place(segment, owner, generation), 0);
+	UT_ASSERT_EQ(recycle_wal_calls, 0);
+	UT_ASSERT_EQ(reuse_wal_calls, 0);
+	UT_ASSERT_EQ(flush_sync_calls, 0);
+	UT_ASSERT_EQ(data_invalidations, 0);
+	UT_ASSERT_EQ(reuse_notifications, 0);
+	UT_ASSERT_EQ(memcmp(fake_disk_page, drained.data, BLCKSZ), 0);
+	UT_ASSERT_EQ(memcmp(fake_pin_page, drained.data, BLCKSZ), 0);
+
+	UT_ASSERT_EQ(cluster_undo_segment_try_mark_recyclable(segment, owner, drain + 1, fake_epoch),
+				 CLUSTER_SEG_RECYCLE_ADVANCED);
+	UT_ASSERT_EQ(cluster_undo_segment_try_mark_recyclable(segment, owner, drain + 1, fake_epoch),
+				 CLUSTER_SEG_RECYCLE_ALREADY);
+	header->segment_state = SEGMENT_RECYCLABLE;
+	UT_ASSERT_EQ(memcmp(fake_disk_page, drained.data, BLCKSZ), 0);
+	UT_ASSERT_EQ(memcmp(fake_pin_page, drained.data, BLCKSZ), 0);
+	UT_ASSERT_EQ(recycle_wal_calls, 1);
+	UT_ASSERT_EQ(reuse_wal_calls, 0);
+	UT_ASSERT_EQ(flush_sync_calls, 1);
+	UT_ASSERT_EQ(last_flush_lsn, fake_recycle_lsn);
+	UT_ASSERT_EQ(data_invalidations, 0);
+
+	init_fresh_successor_block0(fresh.data, segment, owner, generation + 1);
+	UT_ASSERT_EQ(cluster_undo_segment_reuse_in_place(segment, owner, generation), segment);
+	fake_sample_generation.value = ((UndoSegmentHeaderData *)fake_pin_page)->wrap_count;
+	UT_ASSERT_EQ(cluster_undo_segment_reuse_in_place(segment, owner, generation), 0);
+	UT_ASSERT_EQ(reuse_wal_calls, 1);
+	UT_ASSERT_EQ(flush_sync_calls, 2);
+	UT_ASSERT_EQ(memcmp(fake_disk_page, fresh.data, BLCKSZ), 0);
+	UT_ASSERT_EQ(memcmp(fake_pin_page, fresh.data, BLCKSZ), 0);
+	UT_ASSERT_EQ(data_invalidations, 1);
+	UT_ASSERT_EQ(invalidated_segment, segment);
+	UT_ASSERT_EQ(invalidated_owner, owner);
+	UT_ASSERT_EQ(reuse_notifications, 1);
+}
+
 UT_TEST(test_live_owner_recycle_aborted_needs_release_not_scn_age)
 {
 	ClusterUndoBlock0LogicalKey key = test_key(1);
@@ -3952,7 +4049,7 @@ UT_TEST(test_readiness_denial_names_first_false_gate_without_side_effects)
 int
 main(void)
 {
-	UT_PLAN(98);
+	UT_PLAN(99);
 	UT_RUN(test_live_recycle_and_already_retain_undo_head_in_both_modes);
 	UT_RUN(test_live_direct_reuse_rejects_retained_head_before_generation_wal);
 	UT_RUN(test_live_segment_capacity_reopens_only_after_original_head_retirement);
@@ -3977,6 +4074,7 @@ main(void)
 	UT_RUN(test_release_retries_keep_mirror_until_live_budget_ack);
 	UT_RUN(test_readiness_denial_names_first_false_gate_without_side_effects);
 	UT_RUN(test_terminal_reuse_chain_preserves_refs_and_horizon_before_generation_rebirth);
+	UT_RUN(test_drained_record_segment_recycles_and_invalidates_only_on_rebirth);
 	UT_RUN(test_key_guard_and_phase_abi);
 	UT_RUN(test_wait_reply_uses_exact_acquire_and_release_keys);
 	UT_RUN(test_wait_reply_never_rounds_up_remaining_deadline);
