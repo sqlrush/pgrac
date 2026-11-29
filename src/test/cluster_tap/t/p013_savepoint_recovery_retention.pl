@@ -20,6 +20,11 @@ my $base = '0:base,1:base,2:base,3:base';
 my $winners = $base . ',100:parent,102:parent,400:after,402:after,602:handler';
 my $rows_sql = q{SELECT coalesce(string_agg(id::text || ':' || v, ',' ORDER BY id),'')
 	FROM p013_recovery_data};
+my $churn_sql = q{SELECT string_agg(id::text || ':' || v, ',' ORDER BY id)
+	FROM p013_recovery_churn};
+my $original_churn = '0:0,1:0,2:0,3:0';
+my $committed_churn = '0:12,1:12,2:12,3:12';
+my $recovered_rows = $winners . ',903:after-checkpoint';
 
 sub session
 {
@@ -27,6 +32,56 @@ sub session
 	my $s = $node->background_psql('postgres', timeout => 60);
 	$s->set_query_timer_restart;
 	return $s;
+}
+
+sub write_churn_batch
+{
+	my ($node, $id) = @_;
+	for (1 .. 11)
+	{
+		$node->safe_psql('postgres',
+			"UPDATE p013_recovery_churn SET v=v+1 WHERE id=$id", timeout => 30);
+	}
+
+	# The twelfth commit retains a child version of the same row. Verify that
+	# rolling back its nested update restores both the value and its writer.
+	my $s = session($node);
+	my $version = q{v, xmin, xmin::text::numeric <>
+		mod(pg_current_xact_id_if_assigned()::text::numeric, 4294967296)};
+	my $trace = $s->query_safe(qq{
+		BEGIN;
+		SAVEPOINT keep_version;
+		UPDATE p013_recovery_churn SET v=v+1 WHERE id=$id RETURNING $version;
+		SAVEPOINT discard_version;
+		UPDATE p013_recovery_churn SET v=v+1000 WHERE id=$id RETURNING $version;
+		ROLLBACK TO discard_version;
+		SELECT $version FROM p013_recovery_churn WHERE id=$id;
+		RELEASE keep_version;
+		COMMIT;
+	});
+	$s->quit;
+	my @rows = split /\n/, $trace;
+	is(scalar @rows, 3, "node$id observes both updates and the restored row")
+		or die "incomplete churn trace: $trace";
+	my ($kept) = $rows[0] =~ /^12\|(\d+)\|t$/;
+	my ($discarded) = $rows[1] =~ /^1012\|(\d+)\|t$/;
+	ok(defined($kept) && defined($discarded) && $kept ne $discarded,
+		"node$id installed two distinct child writers") or die "wrong churn writers: $trace";
+	is($rows[2], $rows[0], "node$id restores the outer child's value and writer before commit")
+		or die "wrong restored churn version: $trace";
+	return $kept;
+}
+
+sub check_churn_writers
+{
+	my ($node, $writers, $stage) = @_;
+	my $expected = join(',', map { "$_:$writers->[$_]" } 0 .. 3);
+	my $actual = $node->safe_psql('postgres', q{
+		SELECT string_agg(id::text || ':' || xmin::text, ',' ORDER BY id)
+		FROM p013_recovery_churn
+	}, timeout => 30);
+	is($actual, $expected, $node->name . " retains all four released child writers $stage")
+		or die "churn writer mismatch $stage";
 }
 
 sub all_rows
@@ -130,7 +185,7 @@ my ($cluster, @readers, @parents);
 my $completed = eval {
 	$cluster = PostgreSQL::Test::ClusterPRE2->new_cluster('p013_recovery_retention',
 		nodes => 4, blackbox => 1, extra_conf => [
-			'autovacuum = off', 'restart_after_crash = off',
+			'autovacuum = off', 'restart_after_crash = off', 'fsync = on', 'synchronous_commit = on',
 			'log_error_verbosity = verbose', 'shared_buffers = 16MB',
 			'cluster.merged_recovery = on', 'cluster.undo_retention_horizon_enabled = on',
 			'cluster.cf_enqueue_timeout_ms = 30000',
@@ -152,19 +207,24 @@ my $completed = eval {
 		$s->query_safe('BEGIN ISOLATION LEVEL REPEATABLE READ');
 		is($s->query_safe($rows_sql), $base, "node$i pins the original snapshot")
 			or die 'old snapshot not materialized';
+		is($s->query_safe($churn_sql), $original_churn, "node$i sees all four rows before churn")
+			or die 'initial churn versions missing';
+		is($s->query_safe(q{SELECT current_setting('fsync'), current_setting('synchronous_commit')}),
+			'on|on', "node$i uses durable acknowledgements for the crash run")
+			or die 'crash durability settings changed';
 		is($nodes[$i]->safe_psql('postgres', 'SHOW cluster.undo_retention_horizon_enabled'),
 			'on', "node$i keeps the real retention gate enabled") or die 'retention disabled';
 		undo_observation($nodes[$i], 'before_writes');
 	}
 
-	my @top_xids;
+	my (@top_xids, @kept_xmins);
 	for my $i (0 .. 3)
 	{
 		my $s = session($nodes[$i]);
 		push @parents, $s;
 		my ($parent, $child, $nested, $after) = (100 + $i, 200 + $i, 300 + $i, 400 + $i);
 		$s->query_safe(qq{
-			BEGIN; INSERT INTO p013_recovery_data VALUES ($parent,'parent');
+			BEGIN ISOLATION LEVEL READ COMMITTED; INSERT INTO p013_recovery_data VALUES ($parent,'parent');
 			SAVEPOINT mutate;
 			UPDATE p013_recovery_data SET v='discard' WHERE id=$i;
 			DELETE FROM p013_recovery_data WHERE id=$parent;
@@ -235,26 +295,40 @@ my $completed = eval {
 	# update is a separate top transaction; no configured retention bypass.
 	for my $i (0 .. 3)
 	{
-		for (1 .. 12)
-		{
-			$nodes[$i]->safe_psql('postgres',
-				"UPDATE p013_recovery_churn SET v=v+1 WHERE id=$i", timeout => 30);
-		}
-		is($nodes[$i]->safe_psql('postgres', "SELECT v FROM p013_recovery_churn WHERE id=$i"),
-			'12', "node$i completed twelve distinct top transactions") or die 'churn incomplete';
+		$kept_xmins[$i] = write_churn_batch($nodes[$i], $i);
+		my $current = join(',', map { $_ . ':' . ($_ <= $i ? 12 : 0) } 0 .. 3);
+		is($nodes[$i]->safe_psql('postgres', $churn_sql, timeout => 30), $current,
+			"node$i sees the committed versions after its twelve transactions") or die 'churn incomplete';
 		undo_observation($nodes[$i], 'readers_still_held');
 		for my $j (0 .. 3)
 		{
 			is($readers[$j]->query_safe($rows_sql), $base,
 				"node$j old snapshot survives node$i history churn") or die 'protected history lost';
+			is($readers[$j]->query_safe($churn_sql), $original_churn,
+				"node$j old snapshot still sees pre-update rows after node$i commits")
+				or die 'old snapshot lost a churn version';
 		}
 	}
+	# A live child from node1 overwrites a released node2 version before checkpoint.
+	my (undef, $live_xmin) = split /\|/, $live;
+	isnt($live_xmin, $kept_xmins[2], 'the live child differs from the released node2 writer')
+		or die 'pre-checkpoint writers are indistinguishable';
+	is($parents[1]->query_safe('SELECT v,xmin FROM p013_recovery_churn WHERE id=2'),
+		"12|$kept_xmins[2]", 'node1 sees the acknowledged node2 child before updating it')
+		or die 'wrong pre-checkpoint predecessor';
+	is($parents[1]->query_safe(
+		'UPDATE p013_recovery_churn SET v=v+1000 WHERE id=2 RETURNING v,xmin'),
+		"1012|$live_xmin", 'the same unfinished child installed the pre-checkpoint update')
+		or die 'pre-checkpoint loser update missing';
 	$_->safe_psql('postgres', 'CHECKPOINT', timeout => 60) for @nodes;
 	for my $i (0 .. 3)
 	{
 		is($readers[$i]->query_safe($rows_sql), $base,
 			"node$i old snapshot still reads protected versions after checkpoint")
 			or die 'checkpoint lost protected history';
+		is($readers[$i]->query_safe($churn_sql), $original_churn,
+			"node$i old snapshot reads all four overwritten rows after checkpoint")
+			or die 'checkpoint lost a churn version';
 	}
 	for my $i (1, 3)
 	{
@@ -267,6 +341,39 @@ my $completed = eval {
 	}
 	is($parents[1]->query_safe('SELECT v FROM p013_recovery_data WHERE id=501'),
 		'live-child', 'node1 live child remains installed after checkpoint') or die 'live child not held';
+	is($parents[1]->query_safe('SELECT v,xmin FROM p013_recovery_churn WHERE id=2'),
+		"1012|$live_xmin", 'the child still owns its overwritten row after checkpoint')
+		or die 'checkpoint lost the open child update';
+
+	# This loser writes the same value after checkpoint. Values alone cannot
+	# distinguish its tuple from the released node0 version during recovery.
+	is($parents[3]->query_safe('SELECT v,xmin FROM p013_recovery_churn WHERE id=0'),
+		"12|$kept_xmins[0]", 'node3 sees the acknowledged node0 child after checkpoint')
+		or die 'wrong post-checkpoint predecessor';
+	my $before = $parents[3]->query_safe('SELECT pg_current_wal_insert_lsn()');
+	is($parents[3]->query_safe(qq{
+		UPDATE p013_recovery_churn SET v=v WHERE id=0
+		RETURNING v, pg_current_xact_id_if_assigned(),
+			xmin::text::numeric = mod(pg_current_xact_id_if_assigned()::text::numeric, 4294967296)
+			AND xmin::text <> '$kept_xmins[0]'
+	}), "12|$top_xids[3]|t", 'the original unfinished top owns the same-value update')
+		or die 'post-checkpoint loser update missing';
+	my $after = $parents[3]->query_safe('SELECT pg_current_wal_insert_lsn()');
+	for my $cut ($before, $after)
+	{
+		die "invalid origin WAL position $cut" unless $cut =~ m{\A[0-9A-F]+/[0-9A-F]+\z};
+	}
+
+	# A separate acknowledged commit on the same origin flushes the loser's
+	# WAL as well. The observed positions bound the update, not a single record.
+	$nodes[3]->safe_psql('postgres', q{
+		INSERT INTO p013_recovery_data VALUES (903,'after-checkpoint')
+	}, timeout => 30);
+	is($nodes[3]->safe_psql('postgres', qq{
+		SELECT '$before'::pg_lsn < '$after'::pg_lsn AND pg_current_wal_flush_lsn() >= '$after'::pg_lsn
+	}, timeout => 30), 't', "node3 flushed through its unfinished update ($before to $after)")
+		or die 'post-checkpoint loser WAL was not covered by the surviving commit';
+	check_churn_writers($_, \@kept_xmins, 'with both losers still open') for @nodes;
 	my $data_identity = $cluster->_data_identity;
 	my @writers = map { +{%$_} } @{$cluster->{writers}};
 	my $generation = $cluster->{selected_root}{generation};
@@ -276,7 +383,8 @@ my $completed = eval {
 		my $lsn = $nodes[$i]->safe_psql('postgres',
 			'SELECT pg_current_wal_insert_lsn(),pg_current_wal_flush_lsn()', timeout => 30);
 		diag('P013_PRECRASH ' . $json->encode({node => $i, writer => $writers[$i],
-			data_identity => $data_identity, root_generation => $generation, sql_wal_lsn => $lsn}));
+			released_churn_xmin => $kept_xmins[$i], data_identity => $data_identity,
+			root_generation => $generation, sql_wal_lsn => $lsn}));
 	}
 	crash_all($cluster);
 	pass('all four captured postmasters and their owned descendants have exited');
@@ -302,18 +410,26 @@ my $completed = eval {
 		unlike(slurp_file($nodes[$i]->logfile, $offsets[$i]), qr/PANIC:|TRAP:/,
 			"node$i has no PANIC or assertion through cold recovery");
 	}
-	all_rows($cluster, $winners, 'cold recovery keeps winners, discards loser tops and never revives rolled-back children');
+	all_rows($cluster, $recovered_rows, 'cold recovery keeps winners, discards loser tops and never revives rolled-back children');
 	for my $node (@nodes)
 	{
-		is($node->safe_psql('postgres',
-			'SELECT string_agg(id::text || chr(58) || v, chr(44) ORDER BY id) FROM p013_recovery_churn',
-			timeout => 30), '0:12,1:12,2:12,3:12', $node->name . ' retains every acknowledged churn write');
+		is($node->safe_psql('postgres', $churn_sql, timeout => 30), $committed_churn,
+			$node->name . ' cold recovery retains every acknowledged churn write')
+			or die 'cold recovery lost a churn version';
+		check_churn_writers($node, \@kept_xmins, 'after cold recovery');
 		$node->safe_psql('postgres', 'CHECKPOINT', timeout => 60);
 	}
 	$cluster->stop_cluster;
 	$cluster->restart_cluster;
 	is($cluster->_data_identity, $data_identity, 'normal restart still uses the same recovered disks');
-	all_rows($cluster, $winners, 'checkpoint and normal restart preserve recovered operation dispositions');
+	all_rows($cluster, $recovered_rows, 'checkpoint and normal restart preserve recovered operation dispositions');
+	for my $node (@nodes)
+	{
+		is($node->safe_psql('postgres', $churn_sql, timeout => 30), $committed_churn,
+			$node->name . ' normal restart retains the released child versions')
+			or die 'normal restart lost a churn version';
+		check_churn_writers($node, \@kept_xmins, 'after normal restart');
+	}
 	$cluster->stop_cluster;
 	for my $i (0 .. 3)
 	{
