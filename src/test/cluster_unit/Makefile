@@ -6240,7 +6240,8 @@ test_cluster_cold_relmap_side test_cluster_side_xact test_cluster_pi_contributio
 		$(CLUSTER_REMOTE_XACT_IDENTITY_O) \
 		$(SIDE_XACT_XACTDESC_O) $(SIDE_XACT_TT_2PC_RECORD_O) \
 		test_cluster_side_xact_undo_product.o $(CLUSTER_SIDE_ROUTE_O) $(CLUSTER_RF_ROUTE_O)
-	$(CC) $(CFLAGS) $(CPPFLAGS) $(if $(and $(filter yes,$(enable_pgrac_cluster)),$(filter test_cluster_side_xact,$@)),-DTEST_CLUSTER_SIDE_NATIVE_CLOG_OWNER) $< test_cluster_side_xact_budget_product.o \
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(if $(filter test_cluster_side_xact,$@),-DTEST_CLUSTER_SIDE_SAVEPOINT_RESTART) \
+		$(if $(and $(filter yes,$(enable_pgrac_cluster)),$(filter test_cluster_side_xact,$@)),-DTEST_CLUSTER_SIDE_NATIVE_CLOG_OWNER) $< test_cluster_side_xact_budget_product.o \
 		test_cluster_side_online_owner_product.o $(CLUSTER_SIDE_HEAD_READER_O) \
 		$(CLUSTER_SIDE_ONLINE_PLAN_TEST_O) $(SIDE_XACT_XACTDESC_O) \
 		$(CLUSTER_REMOTE_XACT_IDENTITY_O) \
@@ -8973,7 +8974,8 @@ M2_REGRESSION_TESTS = test_cluster_r4_tx_outcome test_cluster_r4_itl_capacity \
 
 .PHONY: check_m2_regression
 check_m2_regression: $(M2_REGRESSION_TESTS) check_r11_source_removal_census_unit check_r11_source_removal_census
-	$(PERL) $(srcdir)/run_m2_regression.pl $(addprefix ./,$(M2_REGRESSION_TESTS))
+	$(PERL) $(srcdir)/run_m2_regression.pl $(addprefix ./,$(M2_REGRESSION_TESTS)) \
+		$(srcdir)/test_m2_savepoint_restart.pl
 
 # ----------
 # Standard PG targets
@@ -18125,7 +18127,7 @@ test_cluster_typed_pass2_select.inc: $(top_srcdir)/src/backend/cluster/cluster_w
 	mv $@.tmp $@
 
 # Original cold declaration and SIDE input coexistence; no live activation.
-test_cluster_cold_relmap_side: $(CLUSTER_COLD_PLAN_O) $(CLUSTER_WAL_CLAIM_O) test_cluster_cold_relmap_side.inc \
+test_cluster_cold_relmap_side: $(CLUSTER_COLD_PLAN_O) $(CLUSTER_WAL_CLAIM_O) cluster_unit_page_checksum.o test_cluster_cold_relmap_side.inc \
 		test_cluster_relmap_create_side.inc \
 		$(top_srcdir)/src/include/cluster/cluster_cold_relmap.h
 .PHONY: clean-cold-relmap-side
