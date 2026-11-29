@@ -1928,7 +1928,8 @@ current_reuse_predecessor_exact(const char disk_page[BLCKSZ], const char residen
 
 	if (!current_reuse_page_identity(disk_page, key, generation, SEGMENT_RECYCLABLE)
 		|| !current_reuse_page_identity(resident_page, key, generation, SEGMENT_RECYCLABLE)
-		|| memcmp(disk_page, resident_page, BLCKSZ) != 0)
+		|| memcmp(disk_page, resident_page, BLCKSZ) != 0
+		|| !UndoSegmentHeader_undo_heads_empty(disk))
 		return false;
 	for (i = 0; i < TT_SLOTS_PER_SEGMENT; i++) {
 		uint8 status = (uint8)disk_page[57] == CLUSTER_UNDO_TT_LAYOUT_V2
@@ -2580,6 +2581,12 @@ cluster_undo_block0_current_live_owner_recycle_exact(const ClusterUndoBlock0Logi
 							  : sizeof(disk->tt_slots))
 				   != 0)
 			goto recycle_done;
+
+		/* A previously marked RECYCLABLE image must also be free of heads. */
+		if (!UndoSegmentHeader_undo_heads_empty(disk)) {
+			recycle_result = CLUSTER_UNDO_BLOCK0_RECYCLE_RETAINED;
+			goto recycle_done;
+		}
 
 		/* Parallel certificate workers can have durable flags while their
 		 * exact shared-origin handoff is still pending. Never expose the

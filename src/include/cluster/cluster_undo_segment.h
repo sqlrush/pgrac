@@ -601,6 +601,16 @@ UndoSegmentBitmap_first_free_block(const uint8 *bitmap, uint32 blocks_per_segmen
 	return first_free; /* 0 => segment full (no free data block) */
 }
 
+/* In TT32 the version, stride and reserved bytes are all zero. */
+static inline bool
+UndoSegmentHeader_has_legacy_slot_layout(const UndoSegmentHeaderData *hdr)
+{
+	const uint8 legacy_reserved[7] = { 0 };
+
+	return hdr->tt_slots_count == TT_SLOTS_PER_SEGMENT
+		   && memcmp(hdr->_pad_57, legacy_reserved, sizeof(legacy_reserved)) == 0;
+}
+
 #ifdef USE_PGRAC_CLUSTER
 /* Mutable segment headers retain identity across TT/bitmap/state changes.
  * Caller supplies a complete aligned block; this predicate grants no I/O or
@@ -610,15 +620,14 @@ UndoSegmentHeader_identity_matches(const char *blockbuf, uint32 segment_id, uint
 {
 	PageHeader ph = (PageHeader)blockbuf;
 	const UndoSegmentHeaderData *hdr = (const UndoSegmentHeaderData *)blockbuf;
-	const uint8 legacy_reserved[7] = { 0 };
 
 	/* Reject new/unknown framing before a caller can use the V1 slot stride. */
-	if (blockbuf == NULL || memcmp(hdr->_pad_57, legacy_reserved, sizeof(legacy_reserved)) != 0)
+	if (blockbuf == NULL || !UndoSegmentHeader_has_legacy_slot_layout(hdr))
 		return false;
 	if ((ph->pd_flags & PD_UNDO_SEG_HEADER) == 0 || PageGetPageSize((Page)blockbuf) != BLCKSZ
 		|| PageGetPageLayoutVersion((Page)blockbuf) != PG_PAGE_LAYOUT_VERSION
 		|| hdr->segment_id != segment_id || hdr->segment_size_bytes != UNDO_SEGMENT_SIZE_BYTES
-		|| hdr->owner_instance != owner_instance || hdr->tt_slots_count != TT_SLOTS_PER_SEGMENT)
+		|| hdr->owner_instance != owner_instance)
 		return false;
 	return hdr->segment_state == SEGMENT_ALLOCATED || hdr->segment_state == SEGMENT_ACTIVE
 		   || hdr->segment_state == SEGMENT_COMMITTED || hdr->segment_state == SEGMENT_RECYCLABLE;
@@ -655,6 +664,33 @@ UndoSegmentHeaderV2_identity_matches(const char *blockbuf, Size length, uint32 s
 		   || hdr->segment_state == SEGMENT_COMMITTED || hdr->segment_state == SEGMENT_RECYCLABLE;
 }
 #endif
+
+/* A live undo head retains its segment regardless of the slot state. Check
+ * the complete layout tag before indexing either physical slot array. */
+static inline bool
+UndoSegmentHeader_undo_heads_empty(const UndoSegmentHeaderData *hdr)
+{
+	if (hdr == NULL)
+		return false;
+	if (UndoSegmentHeader_has_legacy_slot_layout(hdr)) {
+		for (unsigned i = 0; i < TT_SLOTS_PER_SEGMENT; i++)
+			if (!UBA_is_invalid(hdr->tt_slots[i].first_undo_block))
+				return false;
+		return true;
+	}
+#ifdef USE_PGRAC_CLUSTER
+	if (UndoSegmentHeaderV2_identity_matches((const char *)hdr, BLCKSZ,
+											hdr->segment_id, hdr->owner_instance)) {
+		const UndoSegmentHeaderDataV2 *v2 = (const UndoSegmentHeaderDataV2 *)hdr;
+
+		for (unsigned i = 0; i < TT_SLOTS_PER_SEGMENT; i++)
+			if (!UBA_is_invalid(v2->tt_slots[i].first_undo_block))
+				return false;
+		return true;
+	}
+#endif
+	return false;
+}
 
 static inline bool
 UndoSegmentState_can_become_active(uint8 state)

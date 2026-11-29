@@ -1063,7 +1063,8 @@ undo_prepare_lifecycle_header_v2(const ClusterUndoDecoded *decoded, const uint8 
 															before->segment_state, &record);
 		if (decision == CLUSTER_SEGRECYCLE_REDO_SKIP_STALE)
 			return CLUSTER_UNDO_HEADER_SKIP_STALE;
-		if (decision != CLUSTER_SEGRECYCLE_REDO_APPLY)
+		if (decision != CLUSTER_SEGRECYCLE_REDO_APPLY
+			|| !UndoSegmentHeader_undo_heads_empty((const UndoSegmentHeaderData *)before))
 			return CLUSTER_UNDO_HEADER_BLOCKED;
 		prepared = prior;
 		header->segment_state = decoded->new_state;
@@ -1095,6 +1096,9 @@ undo_prepare_lifecycle_header_v2(const ClusterUndoDecoded *decoded, const uint8 
 			if (decision == CLUSTER_SEGREUSE_REDO_SKIP_STALE)
 				return CLUSTER_UNDO_HEADER_SKIP_STALE;
 			if (decision != CLUSTER_SEGREUSE_REDO_APPLY)
+				return CLUSTER_UNDO_HEADER_BLOCKED;
+			if (base_valid && before->wrap_count == decoded->expected_generation
+				&& !UndoSegmentHeader_undo_heads_empty((const UndoSegmentHeaderData *)before))
 				return CLUSTER_UNDO_HEADER_BLOCKED;
 		}
 	} else
@@ -1133,7 +1137,8 @@ undo_prepare_legacy_header(const ClusterUndoDecoded *decoded, const uint8 *paylo
 															before->segment_state, &record);
 		if (decision == CLUSTER_SEGRECYCLE_REDO_SKIP_STALE)
 			return CLUSTER_UNDO_HEADER_SKIP_STALE;
-		if (decision != CLUSTER_SEGRECYCLE_REDO_APPLY)
+		if (decision != CLUSTER_SEGRECYCLE_REDO_APPLY
+			|| !UndoSegmentHeader_undo_heads_empty(before))
 			return CLUSTER_UNDO_HEADER_BLOCKED;
 		prepared = prior;
 		header->segment_state = decoded->new_state;
@@ -1147,12 +1152,18 @@ undo_prepare_legacy_header(const ClusterUndoDecoded *decoded, const uint8 *paylo
 			|| header->segment_state != SEGMENT_ALLOCATED
 			|| header->wrap_count
 				   != (decoded->kind == CLUSTER_UNDO_KIND_SEGMENT_INIT ? 0
-																	   : decoded->new_generation))
+																	   : decoded->new_generation)
+			|| !UndoSegmentHeader_undo_heads_empty(header))
 			return CLUSTER_UNDO_HEADER_BLOCKED;
 		if (decoded->kind == CLUSTER_UNDO_KIND_SEGMENT_REUSE) {
 			xl_undo_segment_reuse record = { 0 };
 			ClusterUndoSegReuseRedo decision;
 
+			/* The fresh/torn fallback cannot authorize reuse of a recognized
+			 * segment header with an indeterminate slot layout. */
+			if (base != NULL && (before->pd_flags & PD_UNDO_SEG_HEADER) != 0
+				&& !UndoSegmentHeader_has_legacy_slot_layout(before))
+				return CLUSTER_UNDO_HEADER_BLOCKED;
 			record.old_generation = decoded->expected_generation;
 			record.new_generation = decoded->new_generation;
 			decision = cluster_undo_segment_reuse_redo_decide(
@@ -1160,6 +1171,9 @@ undo_prepare_legacy_header(const ClusterUndoDecoded *decoded, const uint8 *paylo
 			if (decision == CLUSTER_SEGREUSE_REDO_SKIP_STALE)
 				return CLUSTER_UNDO_HEADER_SKIP_STALE;
 			if (decision != CLUSTER_SEGREUSE_REDO_APPLY)
+				return CLUSTER_UNDO_HEADER_BLOCKED;
+			if (base_valid && before->wrap_count == decoded->expected_generation
+				&& !UndoSegmentHeader_undo_heads_empty(before))
 				return CLUSTER_UNDO_HEADER_BLOCKED;
 		}
 	} else {

@@ -4496,7 +4496,7 @@ UT_TEST(test_tt40_retention_uses_original_terminal_release_and_horizon_policy)
 		case 4: h->tt_slots[47].status = TT_SLOT_INVALID; local = peer = false; break;
 		case 5: h->tt_slots[0].flags = 0; peer = false; break;
 		case 6: h->tt_slots[47].flags = 0; peer = false; break;
-		case 7: h->tt_slots[0].first_undo_block = uba_encode(1, 1, 0, 0); peer = false; break;
+		case 7: h->tt_slots[0].first_undo_block = uba_encode(1, 1, 0, 0); local = peer = false; break;
 		case 8: h->tt_slots[0].commit_scn = InvalidScn; local = peer = false; break;
 		case 9: h->tt_slots[47].commit_scn = 1; local = peer = false; break;
 		case 10: h->tt_slots[47].flags = 0x80; local = peer = false; break;
@@ -4528,9 +4528,49 @@ UT_TEST(test_tt40_retention_uses_original_terminal_release_and_horizon_policy)
 	}
 }
 
+UT_TEST(test_retained_head_keeps_every_physical_slot_in_both_layouts)
+{
+	const UBA empty = InvalidUba_init;
+
+	for (int v2 = 0; v2 < 2; v2++) {
+		PGAlignedBlock image;
+		UndoSegmentHeaderData *hdr = (UndoSegmentHeaderData *)image.data;
+		UndoSegmentHeaderDataV2 *hdr2 = (UndoSegmentHeaderDataV2 *)image.data;
+
+		if (v2)
+			UT_ASSERT(cluster_undo_segment_make_header_v2_bytes(1, 1, image.data));
+		else
+			cluster_undo_segment_make_header_bytes(1, 1, image.data);
+		hdr->segment_state = SEGMENT_COMMITTED;
+		for (uint16 i = 0; i < TT_SLOTS_PER_SEGMENT; i++) {
+			TTSlot terminal = { .xid = 700 + i, .status = TT_SLOT_COMMITTED, .wrap = 3,
+				.flags = TT_SLOT_FLAG_CTRC_RELEASE_PROVEN, .commit_scn = 90 };
+			UBA *head;
+
+			if (v2) {
+				memcpy(&hdr2->tt_slots[i], &terminal, sizeof(terminal));
+				hdr2->tt_slots[i].original_full_xid = (UINT64_C(7) << 32) | terminal.xid;
+				head = &hdr2->tt_slots[i].first_undo_block;
+			} else {
+				hdr->tt_slots[i] = terminal;
+				head = &hdr->tt_slots[i].first_undo_block;
+			}
+			*head = uba_encode(1, 1, i, 0);
+			UT_ASSERT(!cluster_undo_segment_recyclable_for_mode(hdr, 100, false));
+			UT_ASSERT(!cluster_undo_segment_recyclable_for_mode(hdr, 100, true));
+			*head = empty;
+			UT_ASSERT(cluster_undo_segment_recyclable_for_mode(hdr, 100, false));
+			UT_ASSERT(cluster_undo_segment_recyclable_for_mode(hdr, 100, true));
+		}
+		hdr->tt_slots_count--;
+		UT_ASSERT(!cluster_undo_segment_recyclable_for_mode(hdr, 100, false));
+		UT_ASSERT(!cluster_undo_segment_recyclable_for_mode(hdr, 100, true));
+	}
+}
+
 UT_TEST(test_tt40_recycle_keeps_full_slots_and_original_retention_handoff)
 {
-	for (int fault = 0; fault < 6; fault++) {
+	for (int fault = 0; fault < 7; fault++) {
 		PGAlignedBlock before, want;
 		ClusterUndoBlock0LogicalKey key = test_key(1);
 		UndoSegmentHeaderDataV2 *h = (UndoSegmentHeaderDataV2 *)before.data;
@@ -4542,6 +4582,11 @@ UT_TEST(test_tt40_recycle_keeps_full_slots_and_original_retention_handoff)
 		if (fault == 3) { h->tt_slots[0].commit_scn = 101; expected = CLUSTER_UNDO_BLOCK0_RECYCLE_RETAINED; }
 		if (fault == 4) { h->segment_state = SEGMENT_RECYCLABLE; expected = CLUSTER_UNDO_BLOCK0_RECYCLE_ALREADY; }
 		if (fault == 5) { h->tail_block = 9; h->oldest_active_scn = 80; h->commit_horizon_scn = 90; }
+		if (fault == 6) {
+			h->segment_state = SEGMENT_RECYCLABLE;
+			h->tt_slots[47].first_undo_block = uba_encode(1, 1, 47, 0);
+			expected = CLUSTER_UNDO_BLOCK0_RECYCLE_RETAINED;
+		}
 		memcpy(fake_disk_page, before.data, BLCKSZ);
 		memcpy(fake_pin_page, before.data, BLCKSZ);
 		memcpy(want.data, before.data, BLCKSZ);
@@ -4623,7 +4668,7 @@ UT_TEST(test_allocator_reuse_rebirths_same_layout_and_clears_complete_tt40)
 
 UT_TEST(test_tt40_reuse_refuses_bad_fresh_image_and_cross_layout)
 {
-	for (int fault = 0; fault < 11; fault++) {
+	for (int fault = 0; fault < 12; fault++) {
 		PGAlignedBlock before, successor, disk;
 		ClusterUndoBlock0LogicalKey key = test_key(1);
 		ClusterUndoBlock0Generation expected = { true, 7 };
@@ -4644,6 +4689,9 @@ UT_TEST(test_tt40_reuse_refuses_bad_fresh_image_and_cross_layout)
 		if (fault == 8) ((UndoSegmentHeaderDataV2 *)before.data)->tt_slots[47].original_full_xid ^= 1;
 		if (fault == 9) expected.value = UINT32_MAX;
 		if (fault == 10) ((UndoSegmentHeaderDataV2 *)before.data)->wrap_count = 8;
+		if (fault == 11)
+			((UndoSegmentHeaderDataV2 *)before.data)->tt_slots[47].first_undo_block =
+				uba_encode(1, 1, 47, 0);
 		memcpy(fake_pin_page, before.data, BLCKSZ);
 		memcpy(fake_disk_page, before.data, BLCKSZ);
 		memcpy(disk.data, before.data, BLCKSZ);
@@ -4773,7 +4821,7 @@ UT_TEST(test_tt40_lifecycle_publishes_sealed_images_and_same_reuse_wal)
 int
 main(void)
 {
-	UT_PLAN(113);
+	UT_PLAN(114);
 	UT_RUN(test_first_publication_deny_preserves_private_bytes_and_can_retry);
 	UT_RUN(test_first_publication_deny_does_not_intercept_existing_or_rejected_owners);
 	UT_RUN(test_first_publication_injected_error_uses_original_owner_cleanup);
@@ -4881,6 +4929,7 @@ main(void)
 	UT_RUN(test_alloc_lifecycle_preserves_real_canonical_tt40_rebase);
 	UT_RUN(test_alloc_lifecycle_ignores_legacy_generation_bitmap_alias);
 	UT_RUN(test_tt40_retention_uses_original_terminal_release_and_horizon_policy);
+	UT_RUN(test_retained_head_keeps_every_physical_slot_in_both_layouts);
 	UT_RUN(test_tt40_recycle_keeps_full_slots_and_original_retention_handoff);
 	UT_RUN(test_tt40_recycle_refuses_last_slot_fullxid_and_layout_drift);
 	UT_RUN(test_allocator_reuse_rebirths_same_layout_and_clears_complete_tt40);

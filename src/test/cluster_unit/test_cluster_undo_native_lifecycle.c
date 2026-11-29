@@ -828,6 +828,21 @@ UT_TEST(test_private_header_decision_preserves_native_generation_and_output)
 						 generation == 8 || generation == 9 ? image.data : unchanged.data, BLCKSZ)
 				  == 0);
 	}
+	/* A recognizable base with damaged slot framing is not a missing page. */
+	for (int fault = 0; fault < 2; fault++) {
+		UndoSegmentHeaderData *header = (UndoSegmentHeaderData *)base.data;
+
+		cluster_undo_segment_make_header_bytes(513, 3, base.data);
+		header->wrap_count = 8;
+		if (fault == 0)
+			header->_pad_57[1] = sizeof(TTSlotV2);
+		else
+			header->tt_slots_count--;
+		output = unchanged;
+		UT_ASSERT_EQ(cluster_undo_prepare_header_v1(&decoded, (const uint8 *)image.data,
+			BLCKSZ, base.data, output.data), CLUSTER_UNDO_HEADER_BLOCKED);
+		UT_ASSERT(memcmp(output.data, unchanged.data, BLCKSZ) == 0);
+	}
 	decoded.expected_generation = UINT32_MAX;
 	decoded.new_generation = 0;
 	UT_ASSERT(!cluster_undo_preflight(&decoded));
@@ -1364,6 +1379,17 @@ UT_TEST(test_native_init_cannot_upgrade_or_downgrade_existing_layout)
 	}
 }
 
+static void
+native_v2_retain_last_head(void)
+{
+	UndoSegmentHeaderDataV2 *header = (UndoSegmentHeaderDataV2 *)disk.data;
+
+	header->tt_slots[47] = header->tt_slots[4];
+	memset(&header->tt_slots[4], 0, sizeof(TTSlotV2));
+	header->tt_slots[47].first_undo_block = uba_encode(513, 1, 47, 64);
+	header->pd_checksum = pg_checksum_page(disk.data, 0);
+}
+
 UT_TEST(test_native_v2_reuse_generation_and_format_are_exact)
 {
 	struct { xl_undo_segment_reuse header; uint8 image[BLCKSZ]; } wal = { 0 };
@@ -1377,11 +1403,12 @@ UT_TEST(test_native_v2_reuse_generation_and_format_are_exact)
 	((UndoSegmentHeaderDataV2 *)image.data)->wrap_count = 9;
 	((PageHeader)image.data)->pd_checksum = pg_checksum_page(image.data, 0);
 	memcpy(wal.image, image.data, BLCKSZ);
-	for (int state = 0; state < 7; state++) {
+	for (int state = 0; state < 8; state++) {
 		native_v2_base((UINT64_C(7) << 32) | 701, TT_SLOT_ABORTED);
 		((UndoSegmentHeaderDataV2 *)disk.data)->wrap_count = state < 4 ? 7 + state : 8;
 		if (state == 4) cluster_undo_segment_make_header_bytes(513, 3, disk.data);
 		if (state == 5) ((UndoSegmentHeaderDataV2 *)disk.data)->tt_layout_version = 3;
+		if (state == 7) native_v2_retain_last_head();
 		((PageHeader)disk.data)->pd_checksum = pg_checksum_page(disk.data, 0);
 		if (state == 6) disk.data[BLCKSZ - 1] ^= 1;
 		before = disk;
@@ -1411,8 +1438,9 @@ UT_TEST(test_native_v2_recycle_keeps_all_full_xids_and_checks_readback)
 	rec.expected_generation = 9;
 	rec.old_state = SEGMENT_COMMITTED;
 	rec.new_state = SEGMENT_RECYCLABLE;
-	for (int fault = 0; fault < 3; fault++) {
+	for (int fault = 0; fault < 4; fault++) {
 		native_v2_base((UINT64_C(7) << 32) | 701, TT_SLOT_ABORTED);
+		if (fault == 3) native_v2_retain_last_head();
 		before = disk;
 		expected = disk;
 		((UndoSegmentHeaderDataV2 *)expected.data)->segment_state = SEGMENT_RECYCLABLE;
@@ -1421,6 +1449,10 @@ UT_TEST(test_native_v2_recycle_keeps_all_full_xids_and_checks_readback)
 		corrupt_post_read = fault == 2;
 		UT_ASSERT_EQ(replay_v2_record(XLOG_UNDO_SEGMENT_RECYCLE, &rec, sizeof(rec)), fault == 0);
 		UT_ASSERT_EQ(applies, fault == 0 ? 1 : 0);
+		if (fault == 3) {
+			UT_ASSERT_EQ(writes + extends + syncs, 0);
+			UT_ASSERT(memcmp(disk.data, before.data, BLCKSZ) == 0);
+		}
 		if (fault == 0) {
 			UT_ASSERT(memcmp(disk.data, expected.data, BLCKSZ) == 0);
 			UT_ASSERT(memcmp(durable.data, expected.data, BLCKSZ) == 0);
