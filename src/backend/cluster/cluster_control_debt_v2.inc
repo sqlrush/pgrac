@@ -656,16 +656,29 @@ done:
 	return ok && fstatat(dir, name, &after, AT_SYMLINK_NOFOLLOW) == 0
 		&& debt_store_stat_same(&before, &after);
 }
-static inline bool control_debt_store_create_v1(int global, const ControlDebtWireImageV1 *w,
-	const ControlDebtWireBatchV1 *basis, uint64 nb, Size budget,
-	ControlDebtStoreAttemptV1 *attempt, uint8 output[128])
+/* Keep the checked directory open across the publishing owner's last
+ * holder check. Both normal failure and ERROR dispose of the same work. */
+typedef struct ControlDebtStoreWorkV1 {
+	int dir;
+	uint8 *scratch;
+} ControlDebtStoreWorkV1;
+
+static inline bool
+control_debt_store_close_v1(ControlDebtStoreWorkV1 *store)
 {
-	uint8 *scratch = NULL;
+	bool ok = store->dir < 0 || close(store->dir) == 0;
+	free(store->scratch);
+	store->dir = -1;
+	store->scratch = NULL;
+	return ok;
+}
+
+static inline bool control_debt_store_prepare_v1(int global, const ControlDebtWireImageV1 *w,
+	const ControlDebtWireBatchV1 *basis, uint64 nb, Size budget,
+	ControlDebtStoreAttemptV1 *attempt, uint8 output[128], ControlDebtStoreWorkV1 *store)
+{
 	Size scratch_n = 33024, work = 0;
-	int dir = -1;
-	char name[96];
-	bool ok = false;
-	if (!w || !attempt || !output || !basis || !nb || nb > budget / sizeof(*basis)
+	if (!w || !attempt || !basis || !nb || nb > budget / sizeof(*basis)
 		|| debt_overlap(output, 128, attempt, sizeof(*attempt))
 		|| debt_overlap(w, sizeof(*w), attempt, sizeof(*attempt))
 		|| debt_overlap(w, sizeof(*w), output, 128)
@@ -691,35 +704,53 @@ static inline bool control_debt_store_create_v1(int global, const ControlDebtWir
 		|| !debt_add(&work, w->page_bytes, 1, budget) || !debt_add(&work, scratch_n, 1, budget)
 		|| !control_debt_wire_validate_v1(w->registry, w->registry_bytes, w->reference,
 			w->pages, w->page_bytes, basis, nb, budget - scratch_n)) return false;
-	scratch = malloc(scratch_n);
-	if (!scratch) return false;
-	dir = openat(global, "pgrac_recovery_registry", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-	if (dir < 0 || !debt_store_directory_current(global, dir)) goto done;
-	/* This read-only preflight grants no new authority. Once mutation starts,
-	 * any later failure preserves files and the latched original attempt. */
+	store->scratch = malloc(scratch_n);
+	if (!store->scratch) return false;
+	store->dir = openat(global, "pgrac_recovery_registry", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (store->dir < 0 || !debt_store_directory_current(global, store->dir)) return false;
 	attempt->attempted = true;
 	for (uint64 i = 0; i < nb; i++)
-		if (!debt_store_basis_matches(dir, basis + i, scratch)) goto done;
+		if (!debt_store_basis_matches(store->dir, basis + i, store->scratch)) return false;
+	return true;
+}
+
+static inline bool
+control_debt_store_install_v1(int global, const ControlDebtWireImageV1 *w,
+	const ControlDebtWireBatchV1 *basis, uint64 nb, const ControlDebtStoreWorkV1 *store)
+{
+	int dir = store->dir;
+	uint8 *scratch = store->scratch;
+	char name[96];
+
+	if (!debt_store_directory_current(global, dir)) return false;
 	for (Size at = 0; at < w->page_bytes; at += 33024) {
 		uint8 hash[32]; debt_sha(w->pages + at, 33024, hash); debt_store_name(hash, false, name);
-		if (!debt_store_object(dir, name, w->pages + at, 33024, scratch, true, true)) goto done;
+		if (!debt_store_object(dir, name, w->pages + at, 33024, scratch, true, true)) return false;
 	}
 	debt_store_name(w->reference + 64, true, name);
 	if (!debt_store_object(dir, name, w->registry, w->registry_bytes, scratch, true, true)
-		|| CONTROL_DEBT_STORE_SYNC(dir) || CONTROL_DEBT_STORE_SYNC(global)) goto done;
+		|| CONTROL_DEBT_STORE_SYNC(dir) || CONTROL_DEBT_STORE_SYNC(global)) return false;
 	/* Entire set revisited after every durable create, not a successful prefix. */
 	for (Size at = 0; at < w->page_bytes; at += 33024) {
 		uint8 hash[32]; debt_sha(w->pages + at, 33024, hash); debt_store_name(hash, false, name);
-		if (!debt_store_object(dir, name, w->pages + at, 33024, scratch, false, true)) goto done;
+		if (!debt_store_object(dir, name, w->pages + at, 33024, scratch, false, true)) return false;
 	}
 	debt_store_name(w->reference + 64, true, name);
-	if (!debt_store_object(dir, name, w->registry, w->registry_bytes, scratch, false, true)) goto done;
+	if (!debt_store_object(dir, name, w->registry, w->registry_bytes, scratch, false, true)) return false;
 	for (uint64 i = 0; i < nb; i++)
-		if (!debt_store_basis_matches(dir, basis + i, scratch)) goto done;
-	ok = debt_store_directory_current(global, dir);
-done:
-	if (dir >= 0 && close(dir)) ok = false;
-	free(scratch);
+		if (!debt_store_basis_matches(dir, basis + i, scratch)) return false;
+	return debt_store_directory_current(global, dir);
+}
+
+static inline bool control_debt_store_create_v1(int global, const ControlDebtWireImageV1 *w,
+	const ControlDebtWireBatchV1 *basis, uint64 nb, Size budget,
+	ControlDebtStoreAttemptV1 *attempt, uint8 output[128])
+{
+	ControlDebtStoreWorkV1 store = {-1, NULL};
+	bool ok = output && control_debt_store_prepare_v1(global, w, basis, nb, budget, attempt, output, &store)
+		&& control_debt_store_install_v1(global, w, basis, nb, &store);
+
+	if (!control_debt_store_close_v1(&store)) ok = false;
 	if (ok) memcpy(output, w->reference, 128);
 	return ok;
 }

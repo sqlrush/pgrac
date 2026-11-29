@@ -21,7 +21,7 @@ struct ClusterControlDebtTransitionV2 {
 	int pid;
 	bool publish_attempted;
 	bool (*publication_current)(const struct ClusterRecoveryStartV1 *,
-		const struct ClusterControlDebtTransitionV2 *);
+		const struct ClusterControlDebtTransitionV2 *, bool check_holders);
 	ClusterControlDebtTransitionViewV2 view;
 	uint8 *bytes;
 	Size byte_count;

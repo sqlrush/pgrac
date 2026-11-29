@@ -2199,14 +2199,34 @@ cluster_recovery_cold_debt_readback(const struct ClusterRecoveryStartV1 *start,
 
 /* A publication borrows the Start and the current exclusive CF grant. Only
  * this stack frame can authorize the control owner's first durable write. */
-bool
-ClusterColdRecoveryDebtPublishingV2(const struct ClusterRecoveryStartV1 *start,
+static bool
+cluster_recovery_debt_publication_bound(const struct ClusterRecoveryStartV1 *start,
 	const ClusterControlDebtTransitionV2 *transition)
 {
 	return transition && start && start == cluster_recovery_cold_start
 		&& start->debt_start.publishing == transition && !start->debt_start.failed
 		&& !start->revoked && cluster_cf_held_is_clusterwide(ExclusiveLock)
 		&& start->debt_start.cf_sequence == cluster_cf_attempt_sequence();
+}
+
+/* Before a durable mutation the old selection still owns every origin.
+ * After primary publication only the bound Start/CF and successor readback
+ * apply: revalidating the predecessor ROOT there would reject the change. */
+bool
+ClusterColdRecoveryDebtPublishingV2(const struct ClusterRecoveryStartV1 *start,
+	const ClusterControlDebtTransitionV2 *transition, bool check_holders)
+{
+	uint8 digest[PG_SHA256_DIGEST_LENGTH];
+	ClusterRecoveryDebtStartV2 *state;
+
+	if (!cluster_recovery_debt_publication_bound(start, transition))
+		return false;
+	if (!check_holders)
+		return true;
+	state = &cluster_recovery_cold_start->debt_start;
+	return cluster_recovery_cold_debt_input_digest(start, state, false, digest)
+		&& memcmp(digest, state->input_sha256, sizeof(digest)) == 0
+		&& cluster_recovery_debt_publication_bound(start, transition);
 }
 
 bool
@@ -2238,9 +2258,9 @@ ClusterColdRecoveryDebtPrepareV2(const struct ClusterRecoveryStartV1 *start,
 			&& cluster_recovery_cold_debt_readback_binding(start, state, transition,
 				&view, &successor, digest)
 			&& cluster_control_debt_basis_current_v2(state->selection, directory)
-			&& ClusterColdRecoveryDebtPublishingV2(start, transition)
+			&& cluster_recovery_debt_publication_bound(start, transition)
 			&& cluster_control_debt_publish_selected_v2(transition, directory, budget)
-			&& ClusterColdRecoveryDebtPublishingV2(start, transition))
+			&& cluster_recovery_debt_publication_bound(start, transition))
 		{
 			state->publishing = NULL;
 			accepted = ClusterColdRecoveryDebtAcceptPreparedV2(start, state, transition,

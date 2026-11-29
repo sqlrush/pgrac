@@ -29,6 +29,21 @@ static ClusterRecoveryDebtStartV2 *files_credential;
 static ClusterControlDebtTransitionV2 *files_transition;
 static int files_directory;
 static unsigned files_fault, after_publication_fault;
+static unsigned invalidate_after_root, invalidate_after_basis;
+static bool holder_invalidated, second_ir_lost, change_merge_request, holder_check_error;
+
+void
+start_debt_files_root_step(void)
+{
+	if (invalidate_after_root && --invalidate_after_root == 0) {
+		if (change_merge_request)
+			++merge_request_crc_delta;
+		else
+			second_ir_lost = true;
+		holder_invalidated = true;
+	}
+}
+
 static uint8 files_before[2 * CLUSTER_RECOVERY_CONTROL_ROOT_FILE_BYTES];
 
 /* Only forward: the original control implementation owns the entire read. */
@@ -47,6 +62,13 @@ void
 start_debt_files_read_step(void)
 {
 	unsigned fault = files_fault;
+	if (invalidate_after_basis && --invalidate_after_basis == 0) {
+		if (holder_check_error)
+			page_source_current_error = true;
+		else
+			++page_pin_crc_delta;
+		holder_invalidated = true;
+	}
 	files_fault = 0;
 	if (fault == 8) start_debt_files_move_directory();
 	if (fault == 1) page_source_request_delta[2]++;
@@ -86,6 +108,7 @@ static void files_setup(unsigned binding_fault, bool publish)
 	uint8 storage[16];
 
 	files_fault = 0;
+	second_ir_lost = change_merge_request = false;
 	files_directory = start_debt_files_before(files_before, sizeof(files_before), &selected, storage);
 	history = selected;
 	history.file_txn_seq -= 3;
@@ -458,7 +481,7 @@ debt_origin_source(ClusterRecoveryCtrcReplaySetSourceV1 *source)
 	source->selected.source = typed.sources[origin];
 	source->selected.checkpoint.identity = source->selected.source.claim.identity;
 	source->replay_token = page_request_root(source->selected.checkpoint.identity.origin_thread_id);
-	source->ir_request_id = 817 + origin;
+	source->ir_request_id = origin && second_ir_lost ? 0 : 817 + origin;
 }
 
 UT_TEST(original_start_keeps_one_record_pair_per_origin_in_interleaved_history)
@@ -666,6 +689,94 @@ UT_TEST(prepare_refuses_stale_holder_before_writing_and_late_drift_keeps_debt)
 	}
 }
 
+UT_TEST(prepare_rechecks_original_holders_after_both_roots_and_last_basis_read)
+{
+	for (unsigned basis = 0; basis < 2; ++basis) {
+		uint8 before[32], after[32];
+		unsigned reads, writes, syncs;
+		uint64 count;
+
+		files_setup(10, false);
+		prepare_test_slots();
+		count = start_debt_files_digest(before);
+		start_debt_files_reset();
+		holder_invalidated = false;
+		if (basis)
+			invalidate_after_basis = 4; /* two original bases, each read twice */
+		else
+			invalidate_after_root = 1;
+		UT_ASSERT(!ClusterColdRecoveryDebtPrepareV2(info.cluster_tx_start,
+			files_credential, files_transition, files_directory, START_DEBT_FILES_BUDGET));
+		start_debt_files_counts(&reads, &writes, &syncs);
+		UT_ASSERT(holder_invalidated && files_credential->failed && info.cluster_tx_start->revoked);
+		UT_ASSERT(writes == 0 && syncs == 0);
+		UT_ASSERT_EQ(start_debt_files_digest(after), count);
+		UT_ASSERT(!memcmp(before, after, sizeof(before)));
+		UT_ASSERT(!ClusterColdRecoveryDebtPrepareV2(info.cluster_tx_start,
+			files_credential, files_transition, files_directory, START_DEBT_FILES_BUDGET));
+		files_end();
+	}
+}
+
+UT_TEST(prepare_holder_error_after_basis_closes_directory_and_preserves_debt)
+{
+	volatile bool caught = false;
+	unsigned reads, writes, syncs;
+	int before, after;
+
+	files_setup(10, false);
+	prepare_test_slots();
+	before = dup(files_directory);
+	UT_ASSERT(before >= 0 && close(before) == 0);
+	holder_invalidated = false;
+	holder_check_error = true;
+	invalidate_after_basis = 4;
+	PG_TRY();
+	{
+		(void) ClusterColdRecoveryDebtPrepareV2(info.cluster_tx_start,
+			files_credential, files_transition, files_directory, START_DEBT_FILES_BUDGET);
+	}
+	PG_CATCH(); { caught = true; }
+	PG_END_TRY();
+	holder_check_error = page_source_current_error = false;
+	after = dup(files_directory);
+	UT_ASSERT(after == before && after >= 0);
+	if (after >= 0) close(after);
+	start_debt_files_counts(&reads, &writes, &syncs);
+	UT_ASSERT(caught && holder_invalidated && writes == 0 && syncs == 0);
+	UT_ASSERT(files_credential->failed && !files_credential->publishing && info.cluster_tx_start->revoked);
+	UT_ASSERT(!ClusterColdRecoveryDebtPrepareV2(info.cluster_tx_start,
+		files_credential, files_transition, files_directory, START_DEBT_FILES_BUDGET));
+	files_end();
+}
+
+UT_TEST(prepare_rechecks_original_holders_after_backup_before_primary)
+{
+	for (unsigned fault = 0; fault < 2; ++fault) {
+		unsigned reads, writes, syncs;
+
+		files_setup(10, false);
+		prepare_test_slots();
+		holder_invalidated = false;
+		change_merge_request = fault != 0;
+		/* Old pair, old pair after immutable sync, then normalized backup. */
+		invalidate_after_root = 3;
+		UT_ASSERT(!ClusterColdRecoveryDebtPrepareV2(info.cluster_tx_start,
+			files_credential, files_transition, files_directory, START_DEBT_FILES_BUDGET));
+		start_debt_files_counts(&reads, &writes, &syncs);
+		UT_ASSERT(holder_invalidated && files_credential->failed && info.cluster_tx_start->revoked);
+		UT_ASSERT(writes > 0 && syncs > 0 && start_debt_files_immutable_current());
+		UT_ASSERT(start_debt_files_old_primary());
+		UT_ASSERT(!debt_test_scope && !debt_test_census);
+		start_debt_files_reset();
+		UT_ASSERT(!ClusterColdRecoveryDebtPrepareV2(info.cluster_tx_start,
+			files_credential, files_transition, files_directory, START_DEBT_FILES_BUDGET));
+		start_debt_files_counts(&reads, &writes, &syncs);
+		UT_ASSERT(writes == 0 && syncs == 0 && start_debt_files_old_primary());
+		files_end();
+	}
+}
+
 UT_TEST(prepare_rejects_reacquired_cf_and_propagates_after_read_error)
 {
 	for (unsigned error = 0; error <= 1; error++) {
@@ -724,7 +835,10 @@ UT_TEST(original_start_refuses_if_selected_name_changes_during_readback)
 
 int main(void)
 {
-	UT_PLAN(20);
+	UT_PLAN(23);
+	UT_RUN(prepare_holder_error_after_basis_closes_directory_and_preserves_debt);
+	UT_RUN(prepare_rechecks_original_holders_after_both_roots_and_last_basis_read);
+	UT_RUN(prepare_rechecks_original_holders_after_backup_before_primary);
 	UT_RUN(original_start_refuses_if_selected_name_changes_during_readback);
 	UT_RUN(prepare_rejects_reacquired_cf_and_propagates_after_read_error);
 	UT_RUN(prepare_publishes_then_adopts_under_the_original_grant);

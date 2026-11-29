@@ -33,6 +33,19 @@ int pg_fsync(int fd) { return fsync(fd); }
 
 /* The original Start fixture owns TAP bookkeeping. */
 
+#include "../../backend/cluster/cluster_control_root_registry_private.h"
+
+/* Deliver the fault only after the real reader reread and closed both ROOTs. */
+static bool
+start_debt_files_capture_pair(int dir, const uint8 storage[16], uint64 sys,
+	uint8 pair[133120], ControlRootImage *metadata, ControlRootCaptureWorkV4 *work)
+{
+	if (!cluster_control_root_registry_capture_reserved_v4(dir, storage, sys, pair, metadata, work))
+		return false;
+	start_debt_files_root_step();
+	return true;
+}
+
 /* The original Start fixture uses PID 81 throughout its complete inputs. */
 static pid_t start_debt_files_process(void) { return 81; }
 #define getpid start_debt_files_process
@@ -41,7 +54,9 @@ static pid_t start_debt_files_process(void) { return 81; }
 #define CONTROL_DEBT_PUBLISH_TEST_MAIN start_debt_files_old_main
 int start_debt_files_old_main(void);
 #define cluster_control_root_debt_transition_readback_v2 start_debt_files_readback_v2
+#define cluster_control_root_registry_capture_reserved_v4 start_debt_files_capture_pair
 #include "test_cluster_control_debt_publish.c"
+#undef cluster_control_root_registry_capture_reserved_v4
 #undef cluster_control_root_debt_transition_readback_v2
 #undef getpid
 
@@ -113,6 +128,31 @@ void
 start_debt_files_restore_directory(void)
 {
 	if (rename(moved_directory, store_path)) abort();
+}
+
+bool
+start_debt_files_old_primary(void)
+{
+	uint8 *pair = malloc(sizeof(restart_before));
+	ControlRootImage *metadata = malloc(sizeof(*metadata));
+	bool ok = pair && metadata && cluster_control_root_registry_capture_v4(store_global,
+		restart_storage, restart_system, pair, metadata) && !memcmp(pair, restart_before, 66560);
+
+	free(metadata);
+	free(pair);
+	return ok;
+}
+
+bool
+start_debt_files_immutable_current(void)
+{
+	ControlDebtWireImageV1 *loaded = NULL;
+	bool ok = control_debt_store_load_v1(store_global, image->reference, START_DEBT_FILES_BUDGET, &loaded)
+		&& loaded->page_bytes == image->page_bytes && !memcmp(loaded->pages, image->pages, image->page_bytes)
+		&& loaded->registry_bytes == image->registry_bytes && !memcmp(loaded->registry, image->registry, image->registry_bytes);
+
+	control_debt_wire_destroy_v1(&loaded);
+	return ok;
 }
 
 void start_debt_files_reset(void) { reset_faults(); }
