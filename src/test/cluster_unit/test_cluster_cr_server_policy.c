@@ -134,6 +134,7 @@ typedef enum C0TestEvent {
 static C0TestEvent c0_events[32];
 static int c0_event_count;
 static ClusterTTDurableResolve c0_resolve;
+static bool c0_pair_owner_retained;
 static SCN c0_resolved_scn;
 static SCN c0_horizon_scn;
 static SCN c0_startup_bound;
@@ -204,6 +205,7 @@ c0_reset(void)
 {
 	memset(c0_events, 0, sizeof(c0_events));
 	c0_event_count = 0;
+	c0_pair_owner_retained = false;
 	c0_resolve = CLUSTER_TT_DURABLE_RECYCLED_ZERO_MATCH;
 	c0_resolved_scn = InvalidScn;
 	c0_horizon_scn = (SCN)100;
@@ -261,6 +263,19 @@ cluster_tt_slot_durable_resolve_by_xid(TransactionId xid pg_attribute_unused(),
 	if (out_wrap != NULL)
 		*out_wrap = 0;
 	return c0_resolve;
+}
+
+ClusterTTDurableResolve
+cluster_tt_slot_durable_resolve_pair_xid(TransactionId xid, SCN *commit_scn, uint16 *out_seg,
+										 uint16 *out_slot, uint16 *out_wrap)
+{
+	if (c0_pair_owner_retained) {
+		c0_note(C0_EV_SCAN);
+		*commit_scn = InvalidScn;
+		return CLUSTER_TT_DURABLE_SCAN_UNAVAILABLE;
+	}
+	return cluster_tt_slot_durable_resolve_by_xid(xid, CLUSTER_TT_WRAP_ANY, commit_scn, out_seg,
+												  out_slot, out_wrap);
 }
 
 bool
@@ -1032,6 +1047,23 @@ UT_TEST(test_freshref_c1b_pair_real_resolver_holds_no_reuse_through_c1b)
 	UT_ASSERT_EQ((int)result.kind, (int)CLUSTER_UNDO_VERDICT_UNKNOWN_FAIL_CLOSED);
 	UT_ASSERT_EQ(c0_raw_clog_calls, 0);
 	UT_ASSERT_EQ(c0_retention_calls, 0);
+	UT_ASSERT_EQ(c0_native_lock_depth, 0);
+}
+
+UT_TEST(test_freshref_pair_refuses_retained_owner_before_reading_clog)
+{
+	ClusterUndoVerdictResult result;
+
+	c0_reset();
+	c0_pair_owner_retained = true;
+	c0_raw_status = TRANSACTION_STATUS_COMMITTED;
+	c0_retention_ok = true;
+	c0_horizon_scn = 100;
+	result = cluster_cr_server_test_own_xid_pair_verdict(4195136, 7, 1, 90);
+	UT_ASSERT_EQ(result.kind, CLUSTER_UNDO_VERDICT_UNKNOWN_FAIL_CLOSED);
+	UT_ASSERT_EQ(result.commit_scn, InvalidScn);
+	UT_ASSERT_EQ(c0_raw_clog_calls, 0);
+	UT_ASSERT_EQ(c0_bound_calls, 0);
 	UT_ASSERT_EQ(c0_native_lock_depth, 0);
 }
 
@@ -2035,7 +2067,7 @@ UT_TEST(test_normal_ordinary_clog_error_releases_the_complete_lock_stack)
 int
 main(void)
 {
-	UT_PLAN(44);
+	UT_PLAN(45);
 	UT_RUN(test_zero_native_history_preserves_ordinary_committed_bound);
 	UT_RUN(test_normal_ordinary_remote_uses_the_same_terminal_proof);
 	UT_RUN(test_normal_ordinary_permission_does_not_widen_other_roles);
@@ -2060,6 +2092,7 @@ main(void)
 	UT_RUN(test_c0_zero_match_positive_proof_table);
 	UT_RUN(test_freshref_c1b_pair_exact_truth_table);
 	UT_RUN(test_freshref_c1b_pair_real_resolver_holds_no_reuse_through_c1b);
+	UT_RUN(test_freshref_pair_refuses_retained_owner_before_reading_clog);
 	UT_RUN(test_freshref_c1b_pair_request_canonical_decode);
 	UT_RUN(test_freshref_pair_diagnostic_preserves_exact_and_alias_refusal);
 	UT_RUN(test_freshref_pair_diagnostic_negative_matrix);

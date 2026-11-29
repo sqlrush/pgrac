@@ -2411,9 +2411,8 @@ lms_resolve_own_xid_freshref_c1b_pair(TransactionId xid, uint32 expected_segment
 		diagnostic->own_xid = xid_is_mine;
 
 		if (xid_is_mine) {
-			resolve = cluster_tt_slot_durable_resolve_by_xid(xid, CLUSTER_TT_WRAP_ANY,
-															 &resolved_scn, &matched_segment,
-															 &matched_slot, &matched_wrap);
+			resolve = cluster_tt_slot_durable_resolve_pair_xid(xid, &resolved_scn, &matched_segment,
+															   &matched_slot, &matched_wrap);
 			diagnostic->scan_sampled = true;
 			diagnostic->resolve = resolve;
 			diagnostic->matched_segment = matched_segment;

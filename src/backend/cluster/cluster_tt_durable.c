@@ -3031,20 +3031,25 @@ durable_scan_read_header(uint8 owner, uint32 segment_id, char block[BLCKSZ],
 	return false;
 }
 
-/*
- * cluster_tt_slot_durable_resolve_by_xid_origin -- spec-4.5a G6 (P1 #2): the
- * origin-qualified durable by-xid scan.  A materialized foreign read cannot
- * derive the durable slot offset from the live/CR-image ITL slot (the 8-slot
- * heap cache is reused, so the tuple's slot may point at a NEWER xact's
- * durable slot -- the spec-3.11 offset path is unreliable here).  Scan the
- * origin's whole segment range for COMMITTED slots owning (xid, expected_wrap)
- * instead: exactly one resolved match is the authority, anything else (0 /
- * >1 / unstamped / incomplete scan) fails closed at the caller.
- */
-ClusterTTDurableResolve
-cluster_tt_slot_durable_resolve_by_xid_origin(int origin_node, TransactionId xid,
-											  uint32 expected_wrap, SCN *commit_scn,
-											  uint16 *out_seg, uint16 *out_slot, uint16 *out_wrap)
+static bool
+durable_pair_v1_slot_valid(const TTSlot *slot)
+{
+	static const TTSlot unused = { 0 };
+
+	if (slot->status == TT_SLOT_UNUSED)
+		return memcmp(slot, &unused, sizeof(unused)) == 0;
+	return slot->status <= TT_SLOT_RECYCLABLE && TransactionIdIsNormal(slot->xid)
+		   && (slot->flags & ~TT_SLOT_FLAGS_KNOWN) == 0 && slot->wrap != TT_WRAP_INVALID
+		   && slot->commit_scn != UINT64_MAX
+		   && (slot->status != TT_SLOT_ABORTED || !SCN_VALID(slot->commit_scn));
+}
+
+/* The legacy resolver selects COMMITTED slots matching the requested wrap.
+ * The C1b pair must exclude every retained owner of the raw xid before it
+ * can consume zero matches. Both use one traversal of the same namespace. */
+static ClusterTTDurableResolve
+durable_resolve_by_xid(int origin_node, TransactionId xid, uint32 expected_wrap, bool all_states,
+					   SCN *commit_scn, uint16 *out_seg, uint16 *out_slot, uint16 *out_wrap)
 {
 	int node;
 	uint8 owner;
@@ -3053,6 +3058,7 @@ cluster_tt_slot_durable_resolve_by_xid_origin(int origin_node, TransactionId xid
 	uint32 segment_id;
 	PGAlignedBlock blockbuf;
 	int xid_matches = 0;
+	bool retained_noncommit = false;
 	bool match_has_valid_scn = false;
 	bool scan_complete = true;
 	ClusterUndoSegmentScan scan;
@@ -3079,27 +3085,8 @@ cluster_tt_slot_durable_resolve_by_xid_origin(int origin_node, TransactionId xid
 
 	cluster_tt_durable_count_by_xid_scan();
 
-	/*
-	 * spec-3.22: scan the local node's segment headers for COMMITTED slots owned
-	 * by xid, counting them INDEPENDENT of commit_scn validity (§2.4).  This is
-	 * the soundness split the xmax gate needs:
-	 *   - 0 xid-matches after a COMPLETE scan = the slot was recycled to a new
-	 *     owner; spec-3.12 only recycles a COMMITTED slot once its commit_scn is
-	 *     strictly below the retention horizon, so a 0-match is provably below
-	 *     horizon (the caller's retention proof then turns it INVISIBLE);
-	 *   - 1 xid-match with an UNSTAMPED commit_scn = a delayed-cleanout slot that
-	 *     is RETAINED (not recycled), so it is NOT below horizon -- it must stay
-	 *     fail-closed, never be conflated with a 0-match;
-	 *   - >1 = raw-xid wrap residue (ambiguous);
-	 *   - an EXISTING but unreadable segment makes the scan incomplete, so a
-	 *     0-match cannot be trusted (规则 8.A) -> SCAN_UNAVAILABLE.
-	 *
-	 * Distinguishing "segment absent" (sound skip) from "existing but unreadable"
-	 * (incomplete scan): cluster_undo_smgr_read_block returns false for both, so
-	 * on a miss we probe the selected directory, then check all missing leaves
-	 * against one complete file table. The xid index is the scan-cost optimization
-	 * (§6 R4), not a correctness change.
-	 */
+	/* Count matching owners independently of their stamp. A complete scan
+	 * must authenticate every missing leaf against the same file table. */
 	cluster_undo_segment_scan_begin(&scan);
 	cluster_tt_durable_io_wait_start();
 	for (segment_id = seg_lo; segment_id <= seg_hi; segment_id++) {
@@ -3117,26 +3104,31 @@ cluster_tt_slot_durable_resolve_by_xid_origin(int origin_node, TransactionId xid
 			TTSlot observed = durable_scan_slot(blockbuf.data, is_v2, i);
 			const TTSlot *s = &observed;
 
-			/* spec-4.5a G4 (F3): a known expected_wrap excludes a slot recycled
-			 * to a same-valued xid of a NEWER generation -- that exclusion turns
-			 * the dangerous false 1-match into a sound 0-match (RECYCLED, the
-			 * retention theorem then applies).  WRAP_ANY = pre-4.5a behaviour. */
-			if (s->status == (uint8)TT_SLOT_COMMITTED && s->xid == xid
-				&& (expected_wrap == CLUSTER_TT_WRAP_ANY || s->wrap == (uint16)expected_wrap)) {
-				xid_matches++;
-				if (SCN_VALID(s->commit_scn)) {
-					match_has_valid_scn = true;
-					found = s->commit_scn;
-					/* spec-5.55 D1: capture the match identity.  segment_id is
-					 * bounded by CLUSTER_MAX_NODES * CLUSTER_UNDO_SEGS_PER_INSTANCE
-					 * = 32768 < UINT16_MAX (cluster_undo_alloc.h), so the uint16
-					 * cast never truncates.  On >1 matches the classifier returns
-					 * AMBIGUOUS_WRAP and these are NOT reported (out_* untouched
-					 * unless RESOLVED_SCN). */
-					matched_seg = (uint16)segment_id;
-					matched_slot = i;
-					matched_wrap = s->wrap;
-				}
+			/* V2 validated all slots before traversal. A legacy header has
+			 * only passed its layout check, so a pair cannot infer absence
+			 * from an unrecognized V1 slot, even for an unrelated xid. */
+			if (all_states && !is_v2 && !durable_pair_v1_slot_valid(s)) {
+				scan_complete = false;
+				continue;
+			}
+			if (s->xid != xid)
+				continue;
+			if (!all_states
+				&& (s->status != TT_SLOT_COMMITTED
+					|| (expected_wrap != CLUSTER_TT_WRAP_ANY && s->wrap != (uint16)expected_wrap)))
+				continue;
+
+			xid_matches++;
+			if (s->status != TT_SLOT_COMMITTED) {
+				retained_noncommit = true;
+				continue;
+			}
+			if (SCN_VALID(s->commit_scn)) {
+				match_has_valid_scn = true;
+				found = s->commit_scn;
+				matched_seg = (uint16)segment_id;
+				matched_slot = i;
+				matched_wrap = s->wrap;
 			}
 		}
 	}
@@ -3144,6 +3136,8 @@ cluster_tt_slot_durable_resolve_by_xid_origin(int origin_node, TransactionId xid
 	if (scan_complete)
 		scan_complete = cluster_undo_segment_scan_confirm_missing(&scan, owner);
 
+	if (xid_matches == 1 && retained_noncommit)
+		return CLUSTER_TT_DURABLE_SCAN_UNAVAILABLE;
 	result = cluster_tt_durable_classify(xid_matches, match_has_valid_scn, scan_complete);
 	if (result == CLUSTER_TT_DURABLE_RESOLVED_SCN) {
 		*commit_scn = found;
@@ -3155,6 +3149,23 @@ cluster_tt_slot_durable_resolve_by_xid_origin(int origin_node, TransactionId xid
 			*out_wrap = matched_wrap;
 	}
 	return result;
+}
+
+ClusterTTDurableResolve
+cluster_tt_slot_durable_resolve_by_xid_origin(int origin_node, TransactionId xid,
+											  uint32 expected_wrap, SCN *commit_scn,
+											  uint16 *out_seg, uint16 *out_slot, uint16 *out_wrap)
+{
+	return durable_resolve_by_xid(origin_node, xid, expected_wrap, false, commit_scn, out_seg,
+								  out_slot, out_wrap);
+}
+
+ClusterTTDurableResolve
+cluster_tt_slot_durable_resolve_pair_xid(TransactionId xid, SCN *commit_scn, uint16 *out_seg,
+										 uint16 *out_slot, uint16 *out_wrap)
+{
+	return durable_resolve_by_xid(cluster_node_id, xid, CLUSTER_TT_WRAP_ANY, true, commit_scn,
+								  out_seg, out_slot, out_wrap);
 }
 
 ClusterTTDurableLocate

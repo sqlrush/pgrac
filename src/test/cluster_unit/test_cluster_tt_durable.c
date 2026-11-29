@@ -4648,6 +4648,74 @@ UT_TEST(test_scan_v2_resolve_stride_wrap_unstamped_and_ambiguity)
 	}
 }
 
+UT_TEST(test_pair_scan_requires_absence_in_every_slot_state)
+{
+	const uint8 states[] = { TT_SLOT_ACTIVE, TT_SLOT_ABORTED, TT_SLOT_RECYCLABLE, TT_SLOT_UNUSED };
+
+	for (int tt40 = 0; tt40 < 2; tt40++) {
+		for (int i = 0; i < lengthof(states); i++) {
+			SCN scn = 99;
+			uint16 seg = 23, offset = 24, wrap = 25;
+
+			scan_v2_reset();
+			if (tt40)
+				seed_scan_v2_slot(47, states[i], 100, 7, InvalidScn);
+			else {
+				seed_scan_header_v1();
+				seed_block_slot(47, states[i], 100, InvalidScn);
+			}
+			UT_ASSERT_EQ(cluster_tt_slot_durable_resolve_pair_xid(100, &scn, &seg, &offset, &wrap),
+						 CLUSTER_TT_DURABLE_SCAN_UNAVAILABLE);
+			UT_ASSERT_EQ(scn, InvalidScn);
+			UT_ASSERT_EQ(seg, 23);
+			UT_ASSERT_EQ(offset, 24);
+			UT_ASSERT_EQ(wrap, 25);
+		}
+	}
+}
+
+UT_TEST(test_pair_scan_mixed_state_duplicate_cannot_export_a_commit)
+{
+	for (int reverse = 0; reverse < 2; reverse++) {
+		SCN scn = 99;
+		uint16 seg = 23, offset = 24, wrap = 25;
+
+		scan_v2_reset();
+		seed_scan_v2_slot(reverse ? 47 : 0, TT_SLOT_COMMITTED, 100, 7, 80);
+		seed_scan_v2_slot(reverse ? 0 : 47, TT_SLOT_ACTIVE, 100, 8, InvalidScn);
+		UT_ASSERT_EQ(cluster_tt_slot_durable_resolve_pair_xid(100, &scn, &seg, &offset, &wrap),
+					 CLUSTER_TT_DURABLE_AMBIGUOUS_WRAP);
+		UT_ASSERT_EQ(scn, InvalidScn);
+		UT_ASSERT_EQ(seg, 23);
+		UT_ASSERT_EQ(offset, 24);
+		UT_ASSERT_EQ(wrap, 25);
+	}
+}
+
+UT_TEST(test_pair_scan_keeps_real_absence_and_exact_identity)
+{
+	SCN scn = 99;
+	uint16 seg = 23, offset = 24, wrap = 25;
+
+	scan_v2_reset();
+	seed_scan_v2_slot(0, TT_SLOT_ACTIVE, 101, 7, InvalidScn);
+	UT_ASSERT_EQ(cluster_tt_slot_durable_resolve_pair_xid(100, &scn, &seg, &offset, &wrap),
+				 CLUSTER_TT_DURABLE_RECYCLED_ZERO_MATCH);
+	UT_ASSERT_EQ(scn, InvalidScn);
+	seed_scan_v2_slot(47, TT_SLOT_COMMITTED, 100, 7, 80);
+	UT_ASSERT_EQ(cluster_tt_slot_durable_resolve_pair_xid(100, &scn, &seg, &offset, &wrap),
+				 CLUSTER_TT_DURABLE_RESOLVED_SCN);
+	UT_ASSERT_EQ(scn, 80);
+	UT_ASSERT_EQ(seg, 1);
+	UT_ASSERT_EQ(offset, 47);
+	UT_ASSERT_EQ(wrap, 9);
+	seed_scan_header_v1();
+	seed_block_slot(0, TT_SLOT_INVALID, 101, InvalidScn);
+	UT_ASSERT_EQ(cluster_tt_slot_durable_resolve_pair_xid(100, &scn, &seg, &offset, &wrap),
+				 CLUSTER_TT_DURABLE_SCAN_UNAVAILABLE);
+	UT_ASSERT_EQ(scn, InvalidScn);
+}
+
 UT_TEST(test_scan_v2_locate_all_live_states_and_raw_ambiguity)
 {
 	const uint8 states[] = { TT_SLOT_ACTIVE, TT_SLOT_COMMITTED, TT_SLOT_ABORTED };
@@ -5129,7 +5197,7 @@ UT_TEST(test_scan_v2_dirty_unused_does_not_export_terminal_prefix)
 int
 main(int argc, char **argv)
 {
-	UT_PLAN(145);
+	UT_PLAN(148);
 
 	UT_RUN(test_layout_sizes);
 
@@ -5274,6 +5342,9 @@ main(int argc, char **argv)
 	UT_RUN(test_prepared_v2_repeated_terminal_keeps_exact_head_and_refuses_conflict);
 	UT_RUN(test_tt40_scans_require_the_original_whole_page_seal);
 	UT_RUN(test_scan_v2_resolve_stride_wrap_unstamped_and_ambiguity);
+	UT_RUN(test_pair_scan_requires_absence_in_every_slot_state);
+	UT_RUN(test_pair_scan_mixed_state_duplicate_cannot_export_a_commit);
+	UT_RUN(test_pair_scan_keeps_real_absence_and_exact_identity);
 	UT_RUN(test_scan_v2_locate_all_live_states_and_raw_ambiguity);
 	UT_RUN(test_scan_v2_inventory_is_complete_and_readonly);
 	UT_RUN(test_scan_rejects_bad_or_unknown_header_before_any_output);

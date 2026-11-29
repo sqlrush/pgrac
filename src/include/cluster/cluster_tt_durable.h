@@ -364,6 +364,12 @@ cluster_tt_slot_durable_resolve_by_xid_origin(int origin_node, TransactionId xid
 											  uint32 expected_wrap, SCN *commit_scn,
 											  uint16 *out_seg, uint16 *out_slot, uint16 *out_wrap);
 
+/* Local origin C1b scan. Any retained slot with this xid prevents an absence
+ * result. A single non-COMMITTED owner refuses, multiple owners are ambiguous. */
+extern ClusterTTDurableResolve
+cluster_tt_slot_durable_resolve_pair_xid(TransactionId xid, SCN *commit_scn, uint16 *out_seg,
+										 uint16 *out_slot, uint16 *out_wrap);
+
 typedef enum ClusterTTDurableLocate {
 	CLUSTER_TT_DURABLE_LOCATE_FOUND = 0,
 	CLUSTER_TT_DURABLE_LOCATE_MISSING,
