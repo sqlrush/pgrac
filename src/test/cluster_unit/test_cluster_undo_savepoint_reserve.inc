@@ -38,7 +38,7 @@ cluster_undo_buf_pin(uint32 segment_id, uint8 owner, uint32 block_no, ClusterUnd
 {
 	(void)mode;
 	UT_ASSERT(reserve_test_mode);
-	UT_ASSERT_EQ(segment_id, 1);
+	UT_ASSERT_EQ(segment_id, reserve_test_segment);
 	UT_ASSERT_EQ(owner, 1);
 	UT_ASSERT(block_no >= 1 && block_no <= 2);
 	pin->slot = 7 + block_no - 1;
@@ -129,7 +129,7 @@ reserve_test_active_segment(int node)
 	if (!reserve_test_mode)
 		return cluster_undo_active_segment_for_node_or_create(node);
 	UT_ASSERT_EQ(node, 0);
-	return 1;
+	return reserve_test_segment;
 }
 ClusterNormalStartState
 cluster_semantic_normal_start_state(void)
@@ -207,7 +207,7 @@ cluster_savepoint_operation_matches_frame(const ClusterSavepointOperation *opera
 }
 
 static void
-reserve_test_fixture(void)
+reserve_test_fixture_on_segment(uint32 segment)
 {
 	ClusterUndoRecordPrepareReceipt receipt;
 
@@ -226,16 +226,24 @@ reserve_test_fixture(void)
 	memset(&reserve_test_proc, 0, sizeof(reserve_test_proc));
 	MyProc = &reserve_test_proc;
 	cluster_shared_config = cluster_enabled = true;
-	UndoRecordShared->active_segment_id = 1;
+	reserve_test_segment = segment;
+	UndoRecordShared->active_segment_id = segment;
 	cluster_undo_residual_validated_this_xact = true;
+	cluster_undo_current_extent.segment_id = segment;
 	cluster_undo_current_extent.nblocks = 2;
-	cluster_undo_record_block0_publication_segment_id = 1;
+	cluster_undo_record_block0_publication_segment_id = segment;
 	for (unsigned i = 0; i < RESERVE_TEST_MAX; i++) {
 		reserve_test_operations[i] = receipt_operation;
 		reserve_test_operations[i].operation_fxid = FullTransactionIdFromEpochAndXid(5, 701 + i);
 		reserve_test_operations[i].subid = 2 + i;
 		reserve_test_operations[i].operation_sequence = 31 + i;
 	}
+}
+
+static void
+reserve_test_fixture(void)
+{
+	reserve_test_fixture_on_segment(1);
 }
 
 static void
@@ -408,6 +416,61 @@ UT_TEST(test_releasing_child_control_retains_first_writer_boundary)
 	cluster_undo_record_xact_commit_release();
 	UT_ASSERT(cluster_undo_active_write_boundary().infinite);
 	reserve_test_current_scn = first;
+	reserve_test_done();
+}
+
+UT_TEST(test_control_segment_drain_waits_for_top_and_recycle_waits_for_reader)
+{
+	ClusterUndoSavepointControl *control = NULL;
+	UndoSegmentHeaderData *header = (UndoSegmentHeaderData *)undo_test_lifecycle_disk.data;
+	PGAlignedBlock sealed;
+	SCN initial_scn = reserve_test_current_scn;
+	SCN seal, drain;
+	uint32 source;
+
+	/* Segment 1 holds the top TT slot. Store the control on a separate
+	 * record segment so the fixed-segment exclusion cannot mask a bad drain. */
+	reserve_test_fixture_on_segment(2);
+	undo_test_make_header(2, 1, SEGMENT_ACTIVE, undo_test_lifecycle_disk.data);
+	reserve_test_tick_scn = true;
+	UT_ASSERT(cluster_undo_record_reserve_savepoint_controls(reserve_test_operations, 1, 100,
+															 &control));
+	UT_ASSERT_NOT_NULL(control);
+	if (control != NULL) {
+		source = uba_get_segment_id(control->uba);
+		UT_ASSERT_EQ(source, 2);
+		UT_ASSERT_EQ(reserve_test_refs, 1);
+		UT_ASSERT_EQ(reserve_test_installs, 1);
+		/* The allocator has moved on. The cleaner seals the source and
+		 * sweeps it again, first with the child ref and then without it. */
+		UndoRecordShared->active_segment_id = 3;
+		seal = cluster_scn_current();
+		UT_ASSERT_EQ(((UndoBlockHeader *)reserve_test_images[0].data)->first_change_scn, seal);
+		cluster_undo_segment_advance_committed(source);
+		UT_ASSERT_EQ(UndoSegmentHeader_record_seal_upper_scn(header), seal);
+		UT_ASSERT_EQ(header->segment_state, SEGMENT_ACTIVE);
+		memcpy(sealed.data, header, BLCKSZ);
+		cluster_undo_segment_advance_committed(source);
+		UT_ASSERT_EQ(memcmp(header, sealed.data, BLCKSZ), 0);
+		cluster_undo_record_release_savepoint_control(control);
+		UT_ASSERT_EQ(reserve_test_refs, 0);
+		cluster_undo_segment_advance_committed(source);
+		UT_ASSERT_EQ(memcmp(header, sealed.data, BLCKSZ), 0);
+		UT_ASSERT(!cluster_undo_segment_recyclable_for_mode(header, seal + 10, true));
+
+		cluster_undo_record_release_savepoint_controls_at_xact_end();
+		cluster_undo_record_xact_commit_release();
+		cluster_undo_segment_advance_committed(source);
+		drain = UndoSegmentHeader_record_drain_upper_scn(header);
+		UT_ASSERT_EQ(header->segment_state, SEGMENT_COMMITTED);
+		UT_ASSERT_EQ(UndoSegmentHeader_record_seal_upper_scn(header), seal);
+		UT_ASSERT(drain > seal);
+		UT_ASSERT(!cluster_undo_segment_recyclable_for_mode(header, seal, true));
+		UT_ASSERT(!cluster_undo_segment_recyclable_for_mode(header, drain, true));
+		UT_ASSERT(cluster_undo_segment_recyclable_for_mode(header, drain + 1, true));
+	}
+	reserve_test_tick_scn = false;
+	reserve_test_current_scn = initial_scn;
 	reserve_test_done();
 }
 

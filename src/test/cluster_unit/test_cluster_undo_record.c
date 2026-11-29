@@ -118,6 +118,8 @@ typedef enum ClusterCtrcPreparePath {
 static ClusterSavepointOperation reserve_test_operations[RESERVE_TEST_MAX];
 static bool reserve_test_scope_valid, reserve_test_mode;
 static SCN reserve_test_current_scn = 900;
+static bool reserve_test_tick_scn;
+static uint32 reserve_test_segment;
 static int reserve_test_refs, reserve_test_pins, reserve_test_io;
 static PGAlignedBlock reserve_test_images[2];
 static int reserve_test_wal, reserve_test_installs;
@@ -180,16 +182,7 @@ static uint32 reserve_test_active_segment(int node);
 #include UNDO_RECORD_SOURCE_PATH
 #undef cluster_undo_active_segment_for_node_or_create
 
-/* Keep the drain predicate seam below, but run the real unchanged recycle
- * predicate on the producer's actual successor, not a test-side imitation. */
-bool undo_test_real_drain_predicate(const UndoSegmentHeaderData *hdr,
-									ClusterUndoActiveBoundary boundary,
-									bool any_unresolved_prepared, uint32 fixed_first_segment_id,
-									uint32 active_record_segment_id, uint32 active_tt_segment_id,
-									bool recovery_in_progress);
-#define cluster_undo_record_segment_drainable undo_test_real_drain_predicate
 #include "../../backend/cluster/cluster_undo_retention.c"
-#undef cluster_undo_record_segment_drainable
 
 
 #define UNDO_TEST_SHMEM_BYTES 16384
@@ -474,7 +467,7 @@ cluster_undo_buf_lock_ref_conditional(int slot, uint32 segment_id, uint8 owner, 
 {
 	if (reserve_test_mode) {
 		UT_ASSERT_EQ(slot, (int)block_no + 6);
-		UT_ASSERT_EQ(segment_id, 1);
+		UT_ASSERT_EQ(segment_id, reserve_test_segment);
 		UT_ASSERT_EQ(owner, 1);
 		if (reserve_test_fail_lock)
 			return false;
@@ -534,7 +527,7 @@ cluster_undo_buf_install_ref_locked(int slot, uint32 segment_id, uint8 owner, ui
 {
 	if (reserve_test_mode) {
 		UT_ASSERT_EQ(slot, (int)block_no + 6);
-		UT_ASSERT_EQ(segment_id, 1);
+		UT_ASSERT_EQ(segment_id, reserve_test_segment);
 		UT_ASSERT_EQ(owner, 1);
 		UT_ASSERT(receipt_buffer_locked);
 		UT_ASSERT(block_no >= 1 && block_no <= 2);
@@ -586,7 +579,7 @@ cluster_undo_emit_block_write_multi(uint8 instance, uint32 segment_id, uint32 bl
 			UT_ASSERT(!receipt_buffer_locked);
 
 		UT_ASSERT_EQ(instance, 1);
-		UT_ASSERT_EQ(segment_id, 1);
+		UT_ASSERT_EQ(segment_id, reserve_test_segment);
 		UT_ASSERT(block_no >= 1 && block_no <= 2);
 		if (cluster_shared_config) {
 			const UndoBlockHeader *before
@@ -721,6 +714,8 @@ GetCurrentTransactionIdIfAny(void)
 SCN
 cluster_scn_advance(void)
 {
+	if (reserve_test_tick_scn)
+		return ++reserve_test_current_scn;
 	return (SCN)1000;
 }
 
@@ -1144,20 +1139,6 @@ uint32
 cluster_tt_slot_current_segment(int node_id pg_attribute_unused())
 {
 	return 0;
-}
-
-static bool undo_test_drain_allowed;
-
-bool
-cluster_undo_record_segment_drainable(const UndoSegmentHeaderData *hdr pg_attribute_unused(),
-									  ClusterUndoActiveBoundary boundary pg_attribute_unused(),
-									  bool any_unresolved_prepared pg_attribute_unused(),
-									  uint32 fixed_first_segment_id pg_attribute_unused(),
-									  uint32 active_record_segment_id pg_attribute_unused(),
-									  uint32 active_tt_segment_id pg_attribute_unused(),
-									  bool recovery_in_progress pg_attribute_unused())
-{
-	return undo_test_drain_allowed;
 }
 
 int
@@ -2958,8 +2939,7 @@ UT_TEST(test_record_segment_seal_preserves_concurrent_canonical_tt_slot)
 	UT_ASSERT_EQ((long long)UndoSegmentHeader_record_seal_upper_scn(disk), 42LL);
 }
 
-/* The six-gate predicate is covered by the real retention suite. Here its
- * result is the runtime seam: exercise the real record-owner publication. */
+/* Draining must wait until the record cursor has left the sealed segment. */
 UT_TEST(test_record_drain_owner_stamps_only_after_gate)
 {
 	UndoSegmentHeaderData *disk = (UndoSegmentHeaderData *)undo_test_lifecycle_disk.data;
@@ -2968,13 +2948,12 @@ UT_TEST(test_record_drain_owner_stamps_only_after_gate)
 	undo_test_reset_record_shmem();
 	undo_test_make_header(2, 1, SEGMENT_ACTIVE, undo_test_lifecycle_disk.data);
 	UndoSegmentHeader_set_record_seal_upper_scn(disk, 42);
-	undo_test_drain_allowed = false;
+	UndoRecordShared->active_segment_id = 2;
 	memcpy(retained.data, disk, BLCKSZ);
 	cluster_undo_try_mark_record_segment_committed(2, 1, InvalidScn);
 	UT_ASSERT_EQ(memcmp(retained.data, disk, BLCKSZ), 0);
-	undo_test_drain_allowed = true;
+	UndoRecordShared->active_segment_id = 3;
 	cluster_undo_try_mark_record_segment_committed(2, 1, InvalidScn);
-	undo_test_drain_allowed = false;
 	UT_ASSERT_EQ(disk->segment_state, SEGMENT_COMMITTED);
 	UT_ASSERT_EQ(UndoSegmentHeader_record_seal_upper_scn(disk), 42);
 	UT_ASSERT_EQ(UndoSegmentHeader_record_drain_upper_scn(disk), 1000);
@@ -2985,9 +2964,7 @@ UT_TEST(test_record_drain_owner_stamps_only_after_gate)
 	undo_test_make_header(2, 1, SEGMENT_ACTIVE, undo_test_lifecycle_disk.data);
 	UndoSegmentHeader_set_record_seal_upper_scn(disk, 1001);
 	memcpy(retained.data, disk, BLCKSZ);
-	undo_test_drain_allowed = true;
 	cluster_undo_try_mark_record_segment_committed(2, 1, InvalidScn);
-	undo_test_drain_allowed = false;
 	UT_ASSERT_EQ(memcmp(retained.data, disk, BLCKSZ), 0);
 }
 
@@ -6148,7 +6125,7 @@ UT_TEST(test_exact_zero_abort_keeps_cleanup_after_native_scope_ends)
 int
 main(int argc, char **argv)
 {
-	UT_PLAN(259);
+	UT_PLAN(260);
 	UT_RUN(test_rollback_driver_publishes_marks_and_reads_complete);
 	UT_RUN(test_rollback_driver_empty_range_keeps_unused_reservation);
 	UT_RUN(test_rollback_driver_runs_every_physical_block);
@@ -6241,6 +6218,7 @@ main(int argc, char **argv)
 	UT_RUN(test_reserved_controls_refuse_unproved_scope_before_storage);
 	UT_RUN(test_reserved_control_requires_writer_boundary_before_storage);
 	UT_RUN(test_releasing_child_control_retains_first_writer_boundary);
+	UT_RUN(test_control_segment_drain_waits_for_top_and_recycle_waits_for_reader);
 	UT_RUN(test_reserved_controls_fail_before_install_without_leaking_refs);
 	UT_RUN(test_reserved_controls_wal_error_preserves_original_cleanup);
 	UT_RUN(test_reserved_controls_cross_block_and_release_only_owned_refs);
