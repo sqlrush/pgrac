@@ -4,10 +4,13 @@ Capture LC_ALL=C corosync-quorumtool -s, corosync-qdevice-tool -s, and
 corosync-cmapctl as quorumN.txt, qdeviceN.txt, and cmapN.txt on each guest.
 N is the database node number. This offline check reports the observed node ID
 mapping. Live command success, collection provenance, and fencing are separate.
+For database-account IPC also capture db-quorumN.json on each guest using
+sudo -u pgrac python3 -I capture_lab_db_quorum.py and supply --db-ids UID GID.
 """
 
 import argparse
 from ipaddress import IPv4Address
+import json
 from pathlib import Path
 import re
 
@@ -108,6 +111,21 @@ def check_device_members(report, members):
         raise ValueError("qdevice configured or active membership disagrees with CMAP")
 
 
+def quorum_ring(report, members, local):
+    ring = field(report, "Ring ID")
+    # Corosync prints both Ring ID components in hex, even in decimal node display mode.
+    parts = re.fullmatch(r"([0-9a-f]{1,8})\.([0-9a-f]{1,16})", ring)
+    if not parts or int(parts[1], 16) not in members:
+        raise ValueError("invalid votequorum ring")
+    for key, expected in (("Quorum provider", "corosync_votequorum"), ("Nodes", "4"),
+                          ("Quorate", "Yes"), ("Node ID", str(local)), ("Expected votes", "7"),
+                          ("Total votes", "7"), ("Quorum", "4")):
+        if field(report, key) != expected:
+            raise ValueError(f"votequorum {key} mismatch for member {local}")
+    check_vote_rows(report, members, local)
+    return ring
+
+
 def check_views(views, addresses, cluster, witness):
     if (len(views) != 4 or len(addresses) != 4 or not cluster or
             len({IPv4Address(address) for address in (*addresses, witness)}) != 5):
@@ -119,18 +137,9 @@ def check_views(views, addresses, cluster, witness):
         if (set(members) != set(addresses) or members[addresses[slot]] != local or
                 (first_members is not None and first_members != members)):
             raise ValueError(f"CMAP roster or local address mismatch for guest {slot}")
-        ring = field(quorum, "Ring ID")
-        # Corosync prints both Ring ID components in hex, even in decimal node display mode.
-        parts = re.fullmatch(r"([0-9a-f]{1,8})\.([0-9a-f]{1,16})", ring)
-        if (not parts or int(parts[1], 16) not in members.values() or
-                (first_ring is not None and first_ring != ring)):
+        ring = quorum_ring(quorum, members.values(), local)
+        if first_ring is not None and first_ring != ring:
             raise ValueError("four guest reports must cover the same ring")
-        for key, expected in (("Quorum provider", "corosync_votequorum"), ("Nodes", "4"),
-                              ("Quorate", "Yes"), ("Node ID", str(local)), ("Expected votes", "7"),
-                              ("Total votes", "7"), ("Quorum", "4")):
-            if field(quorum, key) != expected:
-                raise ValueError(f"votequorum {key} mismatch for guest {slot}")
-        check_vote_rows(quorum, members.values(), local)
         for key, expected in (("Node ID", str(local)), ("Cluster name", cluster),
                               ("Model", "Net"), ("Algorithm", "LMS"), ("State", "Connected"),
                               ("QNetd host", f"{witness}:5403")):
@@ -142,21 +151,49 @@ def check_views(views, addresses, cluster, witness):
     return tuple(result)
 
 
+def check_db_read(report, uid, gid, members, local, cluster, ring):
+    if (not isinstance(report, dict) or report.keys() != {"uid", "gid", "cluster", "local", "quorum"}
+            or type(report["uid"]) is not int or type(report["gid"]) is not int
+            or (report["uid"], report["gid"]) != (uid, gid) or min(uid, gid) <= 0):
+        raise ValueError(f"database account mismatch for member {local}")
+    if (report["cluster"] != f"totem.cluster_name (str) = {cluster}\n"
+            or report["local"] != f"runtime.votequorum.this_node_id (u32) = {local}\n"):
+        raise ValueError(f"database CMAP read mismatch for member {local}")
+    if not isinstance(report["quorum"], str) or quorum_ring(report["quorum"], members, local) != ring:
+        raise ValueError(f"database votequorum read mismatch for member {local}")
+
+
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("repeated field in database-account capture")
+    return fields
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--addresses", required=True, nargs=4, metavar="IP")
     parser.add_argument("--cluster", required=True)
     parser.add_argument("--qnetd", required=True, metavar="IP")
+    parser.add_argument("--db-ids", nargs=2, type=int, metavar=("UID", "GID"),
+                        help="also require four IPC captures from this database UID and primary GID")
     args = parser.parse_args()
     try:
         views = [tuple((args.directory / f"{name}{i}.txt").read_text(encoding="utf-8")
                        for name in ("quorum", "qdevice", "cmap")) for i in range(4)]
         ids = check_views(views, args.addresses, args.cluster, args.qnetd)
+        if args.db_ids:
+            ring = field(views[0][0], "Ring ID")
+            for slot, member in enumerate(ids):
+                path = args.directory / f"db-quorum{slot}.json"
+                report = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
+                check_db_read(report, *args.db_ids, ids, member, args.cluster, ring)
     except (OSError, ValueError) as error:
         parser.exit(1, f"quorum views refused: {error}\n")
+    db = f" db_uid={args.db_ids[0]} db_gid={args.db_ids[1]}" if args.db_ids else ""
     for i, (address, member) in enumerate(zip(args.addresses, ids)):
-        print(f"node{i} {address} corosync_id={member}")
+        print(f"node{i} {address} corosync_id={member}{db}")
 
 
 if __name__ == "__main__":
