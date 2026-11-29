@@ -7,6 +7,8 @@ provider map. This test never restores exports, clears debt or admits a guest.
 """
 
 from dataclasses import replace
+import hashlib
+import json
 import os
 from pathlib import Path
 import sys
@@ -24,20 +26,41 @@ from target_registry import _keys, _read_owned
 CASE = Path(sys.argv.pop(1)) if __name__ == "__main__" and len(sys.argv) > 1 else None
 
 
+def fixture_bytes(value):
+    # The lab producer hashed compact JSON without a trailing newline.
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("ascii")
+
+
+def read_restart_fixture(path, *, owner_uid):
+    fixture = _read_owned(str(path), owner_uid)
+    _keys(fixture, {"inventory_digest", "identity", "inventory", "bindings"})
+    inventory = fixture["inventory"]
+    if (type(inventory) is not dict or
+            inventory.get("kind") != "LAB_NATIVE_REGRESSION_ONLY_NO_AUTHENTICATED_PROVIDER"):
+        raise RuntimeError("requires the retained lab component-test fixture")
+    raw = dict(fixture["identity"])
+    raw["route_digests"] = tuple(raw["route_digests"])
+    identity = _identity(DrainIdentity(**raw))
+    digest = hashlib.sha256(fixture_bytes(inventory)).hexdigest()
+    if (digest != fixture["inventory_digest"] or inventory.get("actual_vz_uuid") != identity.guest_uuid
+            or fixture_bytes(inventory.get("bindings")) != fixture_bytes(fixture["bindings"])):
+        raise ValueError("fixture differs from retained inventory")
+    for route in fixture["bindings"]:
+        fields = {key: value for key, value in route.items() if key != "digest"}
+        if hashlib.sha256(fixture_bytes(fields)).hexdigest() != route.get("digest"):
+            raise ValueError("route fields differ from retained inventory digest")
+    bindings = tuple(RouteBinding(**route) for route in fixture["bindings"])
+    if tuple(route.digest for route in bindings) != identity.route_digests:
+        raise ValueError("owner routes differ from retained inventory")
+    return identity, bindings, digest
+
+
 class RestartDeniedTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         if sys.platform != "linux" or os.geteuid() != 0 or CASE is None:
             raise RuntimeError("requires Linux root and an explicit retained case directory")
-        fixture = _read_owned(str(CASE / "fixture.json"), 0)
-        _keys(fixture, {"inventory_digest", "identity", "inventory", "bindings"})
-        if fixture["inventory"].get("kind") != "LAB_NATIVE_REGRESSION_ONLY_NO_AUTHENTICATED_PROVIDER":
-            raise RuntimeError("requires the retained lab component-test fixture")
-        raw = dict(fixture["identity"])
-        raw["route_digests"] = tuple(raw["route_digests"])
-        cls.identity = _identity(DrainIdentity(**raw))
-        cls.bindings = tuple(RouteBinding(**x) for x in fixture["bindings"])
-        cls.inventory = fixture["inventory_digest"]
+        cls.identity, cls.bindings, cls.inventory = read_restart_fixture(CASE / "fixture.json", owner_uid=0)
         cls.boot = _kernel_boot_id()
         if cls.boot == cls.identity.target_boot_id:
             raise RuntimeError("target has not actually restarted")
