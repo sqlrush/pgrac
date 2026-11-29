@@ -16,6 +16,7 @@
 #-------------------------------------------------------------------------
 use strict;
 use warnings;
+use Digest::MD5 qw(md5_hex);
 use Errno qw(ENOENT);
 use FindBin;
 use lib "$FindBin::RealBin/../../perl";
@@ -67,6 +68,48 @@ sub file_removed
 		or diag(@stat ? "$file still exists ($stat[7] bytes)" : "lstat($file): $!");
 }
 
+sub private_large_object
+{
+	my ($node, $s, $profile) = @_;
+	local_file($node, $s, 'pg_catalog.pg_largeobject', 0, "$profile large object catalog");
+	local_file($node, $s, 'pg_catalog.pg_largeobject_metadata', 0, "$profile large object metadata");
+	# pg_largeobject stores up to BLCKSZ / 4 bytes per catalog row.
+	my $page_size = $s->query_safe(q{SELECT current_setting('block_size')::int / 4});
+	$page_size =~ /^[1-9]\d*$/ or die "invalid large object page size: $page_size";
+	$s->query_safe('BEGIN');
+	my $oid = $s->query_safe("SELECT lo_from_bytea(0, convert_to(repeat('a',$page_size) || 'b','UTF8'))");
+	$oid =~ /^[1-9]\d*$/ or die "invalid large object OID: $oid";
+	my $state_sql = "SELECT md5(lo_get($oid)), string_agg(pageno::text || ':' || octet_length(data),
+		',' ORDER BY pageno) FROM pg_catalog.pg_largeobject WHERE loid=$oid";
+	my $original = md5_hex(('a' x $page_size) . 'b') . "|0:$page_size,1:1";
+	is($s->query_safe($state_sql), $original, "$profile parent creates two large object pages");
+
+	$s->query_safe("SAVEPOINT lo_write;
+		SELECT lo_put($oid, $page_size-1, convert_to(repeat('c',$page_size+4),'UTF8'))");
+	my $changed = md5_hex(('a' x ($page_size-1)) . ('c' x ($page_size+4))) . "|0:$page_size,1:$page_size,2:3";
+	is($s->query_safe($state_sql), $changed, "$profile child overwrites two pages and adds a third");
+	is($s->query_safe("SELECT count(DISTINCT xmin::text),
+		bool_and(xmin::text::numeric <> mod(pg_current_xact_id_if_assigned()::text::numeric,4294967296))
+		FROM pg_catalog.pg_largeobject WHERE loid=$oid"), '1|t',
+		"$profile all three catalog rows have the same child writer");
+	$s->query_safe('ROLLBACK TO lo_write');
+	is($s->query_safe($state_sql), $original, "$profile rollback restores both pages and removes the third");
+	$s->query_safe("SELECT lo_put($oid, $page_size-1, convert_to('KE','UTF8')); RELEASE lo_write; COMMIT");
+	my $kept = md5_hex(('a' x ($page_size-1)) . 'KE') . "|0:$page_size,1:1";
+	is($s->query_safe($state_sql), $kept, "$profile released cross-page write survives commit");
+
+	$s->query_safe('BEGIN; SAVEPOINT lo_drop');
+	is($s->query_safe("SELECT lo_unlink($oid)"), '1', "$profile child deletes the large object");
+	$s->query_safe('RELEASE lo_drop');
+	is($s->query_safe("SELECT (SELECT count(*) FROM pg_catalog.pg_largeobject_metadata WHERE oid=$oid),
+		(SELECT count(*) FROM pg_catalog.pg_largeobject WHERE loid=$oid)"), '0|0',
+		"$profile released deletion removes metadata and every data page");
+	$s->query_safe('ROLLBACK');
+	is($node->safe_psql('postgres', $state_sql, timeout => 30), $kept,
+		"$profile parent abort restores the large object for a fresh backend");
+	return ($state_sql, $kept);
+}
+
 my ($configure, $error) = ('', '');
 run(['pg_config', '--configure'], '>', \$configure, '2>', \$error)
 	 or BAIL_OUT("cannot identify the tested build: $error");
@@ -109,6 +152,7 @@ for my $profile (@profiles)
 			't', "$profile has no compiled cluster setting");
 	}
 	local_file($node, $s, 'pg_catalog.pg_class', 0, "$profile catalog");
+	my ($lo_sql, $lo_kept) = private_large_object($node, $s, $profile);
 	$s->query_safe(q{
 		CREATE TEMP TABLE p013_private_temp(id int PRIMARY KEY,v text NOT NULL) ON COMMIT PRESERVE ROWS;
 		INSERT INTO p013_private_temp VALUES (0,'origin');
@@ -211,6 +255,8 @@ for my $profile (@profiles)
 	$node->safe_psql('postgres', 'CHECKPOINT', timeout => 30);
 	file_removed($aborted_file, "$profile checkpoint removes the aborted permanent heap file");
 	$node->restart;
+	is($node->safe_psql('postgres', $lo_sql, timeout => 30), $lo_kept,
+		"$profile same-DATA restart retains large object identity, bytes and page lengths");
 	is($node->safe_psql('postgres', rows_sql('p013_private_data'), timeout => 30), $kept, "$profile same-DATA restart retains exact rows");
 	is($node->safe_psql('postgres', metadata_sql(), timeout => 30), $metadata, "$profile same-DATA restart retains catalog identities");
 	is($node->safe_psql('postgres', q{SELECT to_regclass('p013_private_aborted') IS NULL}, timeout => 30),
