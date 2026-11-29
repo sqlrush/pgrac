@@ -540,7 +540,11 @@ UndoSegmentHeader_identity_matches(const char *blockbuf, uint32 segment_id, uint
 {
 	PageHeader ph = (PageHeader)blockbuf;
 	const UndoSegmentHeaderData *hdr = (const UndoSegmentHeaderData *)blockbuf;
+	const uint8 legacy_reserved[7] = { 0 };
 
+	/* Reject new/unknown framing before a caller can use the V1 slot stride. */
+	if (blockbuf == NULL || memcmp(hdr->_pad_57, legacy_reserved, sizeof(legacy_reserved)) != 0)
+		return false;
 	if ((ph->pd_flags & PD_UNDO_SEG_HEADER) == 0 || PageGetPageSize((Page)blockbuf) != BLCKSZ
 		|| PageGetPageLayoutVersion((Page)blockbuf) != PG_PAGE_LAYOUT_VERSION
 		|| hdr->segment_id != segment_id || hdr->segment_size_bytes != UNDO_SEGMENT_SIZE_BYTES

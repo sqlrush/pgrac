@@ -10,6 +10,7 @@
 typedef struct ClusterTTInventoryScope {
 	int64 startup_time;
 	uint64 cycle;
+	/* Resolved file in this local namespace. Image keys require the exact segment. */
 	ClusterUndoBlock0ResolvedRoot root;
 	uint8 owner_instance;
 } ClusterTTInventoryScope;

@@ -125,20 +125,19 @@ typedef struct ClusterTTSlotAllocPerSegment {
 typedef struct ClusterTTInventorySegment {
 	ClusterTTInventoryImageKey key;
 	uint64 last_begin;
+	uint64 indexed_namespace; /* zero until the first qualified image */
 	uint32 writers;
 	bool overlapped;
-	bool indexed;
 	bool staged;
 } ClusterTTInventorySegment;
 
 #define TT_INVENTORY_BUCKETS 32768
 #define TT_INVENTORY_MAX_XIDS (CLUSTER_UNDO_SEGS_PER_INSTANCE * TT_SLOTS_PER_SEGMENT)
 
-/* Zero links terminate chains. A distinct xid in one root consumes at most
+/* Zero links terminate chains. A distinct xid in one namespace consumes at most
  * one entry per physical slot, even if all 256 segments are populated. */
 typedef struct ClusterTTInventoryCount {
-	uint64 root_id;
-	uint64 root_generation;
+	uint64 namespace_id;
 	TransactionId xid;
 	uint16 occurrences;
 	uint16 next;
@@ -1697,15 +1696,30 @@ inventory_same_cycle(int64 startup_time, uint64 cycle)
 		   && cycle == pg_atomic_read_u64(&ClusterTTSlotShm->startup_cycle_next_xid);
 }
 
-static bool
-inventory_scope_valid(const ClusterTTInventoryScope *scope)
+/* PGRD resolves a distinct root_id for every file. The xid census spans
+ * all files in the local owner's shared namespace; an individual image
+ * additionally requires the exact file slot. Use the descriptor producer's
+ * checked arithmetic for both identities. */
+static uint64
+inventory_scope_namespace(const ClusterTTInventoryScope *scope, uint64 *first_file_id)
 {
-	return TTInventory != NULL && scope != NULL && cluster_node_id >= 0
-		   && cluster_node_id < CLUSTER_TT_SLOT_MAX_NODES
-		   && scope->owner_instance == cluster_node_id + 1
-		   && inventory_same_cycle(scope->startup_time, scope->cycle)
-		   && scope->root.intent == CLUSTER_UNDO_PATH_RUNTIME_SHARED && scope->root.root_id != 0
-		   && scope->root.root_generation != 0;
+	uint64 namespace_id;
+	uint64 first;
+	uint32 first_slot;
+
+	if (TTInventory == NULL || scope == NULL || cluster_node_id < 0
+		|| cluster_node_id >= CLUSTER_TT_SLOT_MAX_NODES
+		|| scope->owner_instance != cluster_node_id + 1
+		|| !inventory_same_cycle(scope->startup_time, scope->cycle)
+		|| scope->root.intent != CLUSTER_UNDO_PATH_RUNTIME_SHARED
+		|| !cluster_undo_root_namespace_id(scope->root.root_generation, 0, &namespace_id)
+		|| !cluster_undo_root_file_slot(scope->owner_instance, 0, &first_slot)
+		|| !cluster_undo_root_id(namespace_id, first_slot, &first) || scope->root.root_id < first
+		|| scope->root.root_id - first >= CLUSTER_UNDO_SEGS_PER_INSTANCE)
+		return 0;
+	if (first_file_id != NULL)
+		*first_file_id = first;
+	return namespace_id;
 }
 
 bool
@@ -1721,7 +1735,7 @@ cluster_tt_inventory_local_scope(const ClusterUndoBlock0ResolvedRoot *root,
 		observed.owner_instance = cluster_node_id + 1;
 		observed.startup_time = PgStartTime;
 		observed.cycle = pg_atomic_read_u64(&ClusterTTSlotShm->startup_cycle_next_xid);
-		if (inventory_scope_valid(&observed)) {
+		if (inventory_scope_namespace(&observed, NULL) != 0) {
 			*scope = observed;
 			return true;
 		}
@@ -1730,16 +1744,24 @@ cluster_tt_inventory_local_scope(const ClusterUndoBlock0ResolvedRoot *root,
 	return false;
 }
 
-static bool
-inventory_key_valid(const ClusterTTInventoryImageKey *key)
+static uint64
+inventory_key_namespace(const ClusterTTInventoryImageKey *key)
 {
-	return key != NULL && inventory_segment_index(key->segment_id) >= 0
-		   && inventory_scope_valid(&key->scope) && key->generation.known
-		   && key->generation.value != UINT32_MAX && key->file.exists
-		   && key->file.size == UNDO_SEGMENT_SIZE_BYTES;
+	uint64 namespace_id;
+	uint64 first;
+	int index;
+
+	if (key == NULL || !key->generation.known || key->generation.value == UINT32_MAX
+		|| !key->file.exists || key->file.size != UNDO_SEGMENT_SIZE_BYTES)
+		return 0;
+	namespace_id = inventory_scope_namespace(&key->scope, &first);
+	index = inventory_segment_index(key->segment_id);
+	if (namespace_id == 0 || index < 0 || key->scope.root.root_id - first != (uint32)index)
+		return 0;
+	return namespace_id;
 }
 
-/* Both keys passed inventory_key_valid; compare the remaining identity
+/* Both keys passed inventory_key_namespace; compare the remaining identity
  * fields by value (the structs may have padding). */
 static bool
 inventory_same_key(const ClusterTTInventoryImageKey *a, const ClusterTTInventoryImageKey *b)
@@ -1758,7 +1780,7 @@ inventory_image_valid(const ClusterTTInventoryImageKey *key, const PGAlignedBloc
 #ifdef USE_PGRAC_CLUSTER
 	const UndoSegmentHeaderData *header;
 
-	if (!inventory_key_valid(key) || image == NULL
+	if (image == NULL
 		|| cluster_undo_segment_header_integrity(image->data) != CLUSTER_UNDO_HEADER_VALID
 		|| !UndoSegmentHeader_identity_matches(image->data, key->segment_id,
 											   key->scope.owner_instance))
@@ -1778,16 +1800,14 @@ inventory_image_valid(const ClusterTTInventoryImageKey *key, const PGAlignedBloc
 }
 
 static uint16 *
-inventory_xid_link(ClusterTTInventoryIndex *index, const ClusterUndoBlock0ResolvedRoot *root,
-				   TransactionId xid)
+inventory_xid_link(ClusterTTInventoryIndex *index, uint64 namespace_id, TransactionId xid)
 {
 	uint16 *link = &index->buckets[hash_bytes_uint32(xid) % TT_INVENTORY_BUCKETS];
 
 	while (*link != 0) {
 		ClusterTTInventoryCount *entry = &index->entries[*link - 1];
 
-		if (entry->xid == xid && entry->root_id == root->root_id
-			&& entry->root_generation == root->root_generation)
+		if (entry->xid == xid && entry->namespace_id == namespace_id)
 			break;
 		link = &entry->next;
 	}
@@ -1795,15 +1815,15 @@ inventory_xid_link(ClusterTTInventoryIndex *index, const ClusterUndoBlock0Resolv
 }
 
 static bool
-inventory_adjust_count(ClusterTTInventoryIndex *index, const ClusterUndoBlock0ResolvedRoot *root,
-					   TransactionId xid, bool adding)
+inventory_adjust_count(ClusterTTInventoryIndex *index, uint64 namespace_id, TransactionId xid,
+					   bool adding)
 {
 	uint16 *link;
 	ClusterTTInventoryCount *entry;
 
 	if (!TransactionIdIsValid(xid))
 		return true;
-	link = inventory_xid_link(index, root, xid);
+	link = inventory_xid_link(index, namespace_id, xid);
 	if (adding && *link == 0) {
 		uint16 ordinal = index->free_head;
 
@@ -1814,8 +1834,7 @@ inventory_adjust_count(ClusterTTInventoryIndex *index, const ClusterUndoBlock0Re
 		else
 			return false;
 		entry = &index->entries[ordinal - 1];
-		*entry = (ClusterTTInventoryCount){ .root_id = root->root_id,
-											.root_generation = root->root_generation,
+		*entry = (ClusterTTInventoryCount){ .namespace_id = namespace_id,
 											.xid = xid,
 											.occurrences = 1 };
 		*link = ordinal;
@@ -1839,31 +1858,31 @@ inventory_adjust_count(ClusterTTInventoryIndex *index, const ClusterUndoBlock0Re
 }
 
 static bool
-inventory_replace_index(ClusterTTInventoryBank *bank, int index,
-						const ClusterTTInventoryImageKey *key, const PGAlignedBlock *image)
+inventory_replace_index(ClusterTTInventoryBank *bank, int index, uint64 new_namespace,
+						const PGAlignedBlock *image)
 {
 	const ClusterTTInventorySegment *segment = &bank->segments[index];
 	const UndoSegmentHeaderData *old = (const UndoSegmentHeaderData *)bank->pages[index].data;
 	const UndoSegmentHeaderData *next = (const UndoSegmentHeaderData *)image->data;
-	bool same_root = segment->indexed && segment->key.scope.root.root_id == key->scope.root.root_id
-					 && segment->key.scope.root.root_generation == key->scope.root.root_generation;
+	uint64 old_namespace = segment->indexed_namespace;
+	bool same_namespace = old_namespace == new_namespace;
 
 	/* Remove before adding: at maximum occupancy a full replacement must
 	 * never temporarily require a 12,289th distinct entry. */
-	if (segment->indexed) {
+	if (old_namespace != 0) {
 		for (int i = 0; i < TT_SLOTS_PER_SEGMENT; i++) {
 			TransactionId xid = old->tt_slots[i].xid;
 
-			if ((!same_root || xid != next->tt_slots[i].xid)
-				&& !inventory_adjust_count(&bank->index, &segment->key.scope.root, xid, false))
+			if ((!same_namespace || xid != next->tt_slots[i].xid)
+				&& !inventory_adjust_count(&bank->index, old_namespace, xid, false))
 				return false;
 		}
 	}
 	for (int i = 0; i < TT_SLOTS_PER_SEGMENT; i++) {
 		TransactionId xid = next->tt_slots[i].xid;
 
-		if ((!same_root || xid != old->tt_slots[i].xid)
-			&& !inventory_adjust_count(&bank->index, &key->scope.root, xid, true))
+		if ((!same_namespace || xid != old->tt_slots[i].xid)
+			&& !inventory_adjust_count(&bank->index, new_namespace, xid, true))
 			return false;
 	}
 	return true;
@@ -1923,6 +1942,7 @@ cluster_tt_inventory_finish(ClusterTTInventoryWrite *write, const ClusterTTInven
 {
 	ClusterTTInventoryBank *bank;
 	ClusterTTInventorySegment *segment;
+	uint64 namespace_id;
 	int index;
 	bool publish;
 
@@ -1937,8 +1957,9 @@ cluster_tt_inventory_finish(ClusterTTInventoryWrite *write, const ClusterTTInven
 	index = (write->expected.segment_id - 1) % CLUSTER_UNDO_SEGS_PER_INSTANCE;
 	/* The complete sealed input is private and immutable. Validate it before
 	 * taking the inventory lock, including on a generation-zero segment. */
-	publish = inventory_key_valid(&write->expected) && inventory_image_valid(key, image)
-			  && inventory_same_key(&write->expected, key);
+	namespace_id = inventory_key_namespace(key);
+	publish = namespace_id != 0 && inventory_key_namespace(&write->expected) == namespace_id
+			  && inventory_same_key(&write->expected, key) && inventory_image_valid(key, image);
 	bank = TTInventory;
 	segment = &bank->segments[index];
 	LWLockAcquire(&bank->lock, LW_EXCLUSIVE);
@@ -1950,15 +1971,15 @@ cluster_tt_inventory_finish(ClusterTTInventoryWrite *write, const ClusterTTInven
 	}
 	publish = publish && segment->writers == 1 && !segment->overlapped
 			  && write->sequence == segment->last_begin && bank->sequence < UINT64_MAX - 1;
-	if (publish && !inventory_replace_index(bank, index, key, image)) {
+	if (publish && !inventory_replace_index(bank, index, namespace_id, image)) {
 		/* An inconsistent index cannot be used for the rest of this bank's life. */
 		bank->sequence = UINT64_MAX;
 		publish = false;
 	}
 	if (publish) {
-		if (segment->indexed)
+		if (segment->indexed_namespace != 0)
 			bank->dirty_indexed--;
-		segment->indexed = true;
+		segment->indexed_namespace = namespace_id;
 		memcpy(bank->pages[index].data, image->data, BLCKSZ);
 		segment->key = *key;
 	}
@@ -1987,7 +2008,7 @@ cluster_tt_inventory_candidate(const ClusterTTInventoryImageKey *key, uint16 off
 	if (sequence != NULL)
 		*sequence = 0;
 	if (slot == NULL || sequence == NULL || !TransactionIdIsValid(xid)
-		|| offset >= TT_SLOTS_PER_SEGMENT || !inventory_key_valid(key))
+		|| offset >= TT_SLOTS_PER_SEGMENT || inventory_key_namespace(key) == 0)
 		return false;
 	index = inventory_segment_index(key->segment_id);
 	bank = TTInventory;
@@ -2010,20 +2031,21 @@ cluster_tt_inventory_count_staged(const ClusterTTInventoryScope *scope, Transact
 {
 	ClusterTTInventoryBank *bank;
 	uint16 ordinal = 0;
+	uint64 namespace_id;
 
 	if (count != NULL)
 		*count = 0;
 	if (sequence != NULL)
 		*sequence = 0;
-	if (count == NULL || sequence == NULL || !TransactionIdIsValid(xid)
-		|| !inventory_scope_valid(scope))
+	namespace_id = inventory_scope_namespace(scope, NULL);
+	if (count == NULL || sequence == NULL || !TransactionIdIsValid(xid) || namespace_id == 0)
 		return false;
 	bank = TTInventory;
 	LWLockAcquire(&bank->lock, LW_SHARED);
 	if (bank->sequence != UINT64_MAX && bank->active_writers == 0 && bank->dirty_indexed == 0
 		&& bank->startup_time == scope->startup_time && bank->cycle == scope->cycle
 		&& bank->owner_instance == scope->owner_instance)
-		ordinal = *inventory_xid_link(&bank->index, &scope->root, xid);
+		ordinal = *inventory_xid_link(&bank->index, namespace_id, xid);
 	if (ordinal != 0) {
 		*count = bank->index.entries[ordinal - 1].occurrences;
 		*sequence = bank->sequence;
