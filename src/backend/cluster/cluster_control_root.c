@@ -14329,6 +14329,80 @@ cluster_control_debt_basis_current_v2(ClusterControlRelmapSelectionV2 *s, int di
 		&& control_relmap_live_v4(s) && cluster_cf_held_is_clusterwide(ExclusiveLock);
 }
 
+/* Rebuild the predecessor reference from the authenticated primary inventory.
+ * Its digest binds every source, file receipt and RESERVED row. */
+static bool
+serving_open_registry_predecessor(const ClusterControlRelmapSelectionV2 *selection,
+								 const uint8 expected[128])
+{
+	const ControlFileSelectionWorkV4 *work = &selection->work;
+	const ClusterRecoveryRegistryV3 *reserved = cluster_recovery_registry_view_v3(work->reservations);
+	ClusterRecoveryRegistryV3 prior = {0};
+	ClusterRecoveryCheckpointCoverageV2 *coverage = &prior.available.coverage;
+	uint8 reference[128];
+	uint8 *bytes;
+	Size size;
+	bool ok;
+
+	if (reserved)
+		prior = *reserved;
+	else
+		prior.available = *control_file_registry_v4(work);
+	if (coverage->control_generation <= 1 || coverage->commit_generation <= 1)
+		return false;
+	coverage->control_generation--;
+	coverage->commit_generation--;
+	if (reserved)
+		ok = cluster_recovery_registry_size_v3(&prior, selection->budget, &size);
+	else
+		ok = cluster_recovery_registry_size_v2(&prior.available, selection->budget, &size);
+	if (!ok)
+		return false;
+	bytes = palloc(size);
+	if (reserved)
+		ok = cluster_recovery_registry_encode_v3(&prior, bytes, size, reference);
+	else
+		ok = cluster_recovery_registry_encode_v2(&prior.available, bytes, size, reference);
+	pfree(bytes);
+	return ok && memcmp(expected, reference, sizeof(reference)) == 0;
+}
+
+/* Both physical images and their CRCs have been checked under the same CF.
+ * When backup witnesses the first OPEN, compare the entire control commit.
+ * Later OPEN checkpoints follow the ordinary serving and native table checks. */
+static bool
+serving_managed_open_pair_current(const ClusterControlRelmapSelectionV2 *selection)
+{
+	const ControlFileSelectionWorkV4 *work = &selection->work;
+	const uint8 *after = work->pair;
+	const uint8 *before = after + CLUSTER_RECOVERY_CONTROL_ROOT_FILE_BYTES;
+	const ControlRootHeader *header = &work->root.header;
+	uint32 state = read_u32_le(before + 196);
+	uint8 expected[CLUSTER_RECOVERY_CONTROL_ROOT_HEADER_BYTES];
+	const Size registry = CLUSTER_RECOVERY_CONTROL_ROOT_REGISTRY_OFFSET;
+	const Size records = CLUSTER_RECOVERY_CONTROL_ROOT_RECORD_OFFSET;
+
+	if (header->v2.database_state != CLUSTER_CONTROL_ROOT_DATABASE_OPEN
+		|| state == CLUSTER_CONTROL_ROOT_DATABASE_OPEN)
+		return true;
+	if ((state != CLUSTER_CONTROL_ROOT_DATABASE_MOUNTED &&
+		 state != CLUSTER_CONTROL_ROOT_DATABASE_RECOVERING)
+		|| read_u64_le(before + 16) != header->file_txn_seq - 1
+		|| read_u64_le(before + 208) > header->v2.formation_seq
+		|| read_u64_le(before + 232) || read_u64_le(before + 240)
+		|| memcmp(before + records, after + records, CLUSTER_RECOVERY_CONTROL_ROOT_FILE_BYTES - records))
+		return false;
+	memcpy(expected, before, sizeof(expected));
+	write_u64_le(expected + 16, header->file_txn_seq);
+	write_u64_le(expected + 88, header->published_at_usec);
+	write_u32_le(expected + 196, CLUSTER_CONTROL_ROOT_DATABASE_OPEN);
+	write_u64_le(expected + 208, header->v2.formation_seq);
+	write_u64_le(expected + 232, header->v2.serving[0]);
+	memcpy(expected + registry, after + registry, 128);
+	return memcmp(expected, after, sizeof(expected) - sizeof(uint32)) == 0
+		&& serving_open_registry_predecessor(selection, before + registry);
+}
+
 /* Both native format dispatch and WAL input observation select the original
  * registry under CF. Publish outputs only after both captures match and the
  * directory descriptors close under the same grant. */
@@ -14381,8 +14455,8 @@ control_read_managed_root_locked(const uint8 uuid[16], uint64 system, Size budge
 						   CLUSTER_RECOVERY_CONTROL_ROOT_FILE_BYTES, uuid, system, &selected_token)) {
 				w->root.header.header_crc32c = selected_token.header_crc32c;
 				w->common = selection->work.common;
-				if (reference && !cluster_control_root_relmap_selection_reference_v4(
-									selection, &selected_reference))
+				if (reference && (!serving_managed_open_pair_current(selection)
+					|| !cluster_control_root_relmap_selection_reference_v4(selection, &selected_reference)))
 					result = CLUSTER_CONTROL_ROOT_STALE_TOKEN;
 			} else
 				result = CLUSTER_CONTROL_ROOT_STALE_TOKEN;

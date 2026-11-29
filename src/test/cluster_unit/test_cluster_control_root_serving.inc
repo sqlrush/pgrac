@@ -330,6 +330,137 @@ UT_TEST(test_serving_staged_registry_leaves_recovering_root_selected)
 	UT_ASSERT_EQ(test_actual_cf, NoLock);
 }
 
+static void
+serving_check_landed_open(uint64 sequence, bool refuse)
+{
+	ClusterControlRelmapFormatV2 format = {0};
+	ClusterControlRelmapSelectionV2 *selection = NULL;
+	ClusterControlRootFileToken token;
+	int writes;
+
+	UT_ASSERT_EQ(cluster_control_root_relmap_format_locked_v2(65536, &format), 0);
+	UT_ASSERT_EQ(cluster_control_root_relmap_selection_read_locked_v4(&format.config, 65536, &selection), 0);
+	UT_ASSERT(cluster_control_root_relmap_selection_reference_v4(selection, &serving_table_reference));
+	cluster_control_root_relmap_selection_destroy_v4(&selection);
+	serving_table_generation++;
+	test_cf_mode = test_actual_cf = NoLock;
+	writes = test_durable_rename_calls;
+	if (refuse) {
+		UT_ASSERT_NE(cluster_control_root_v3_serving_poll(&serving_open, serving_descriptor, &token), 0);
+		UT_ASSERT(v2_zero(&token, sizeof(token)));
+	} else {
+		UT_ASSERT_EQ(cluster_control_root_v3_serving_poll(&serving_open, serving_descriptor, &token), 0);
+		UT_ASSERT_EQ(token.file_txn_seq, sequence);
+	}
+	UT_ASSERT_EQ(test_durable_rename_calls, writes);
+}
+
+/* Exercise the landed primary with the actual predecessor still in backup.
+ * The ordinary encoder deliberately permits other valid control updates. */
+static void
+serving_managed_first_open(bool change_scn, bool change_registration)
+{
+	ControlRootImage root;
+	ClusterRecoveryRegistryDecodedV2 *registry = NULL;
+	uint8 reference[128], image[CLUSTER_RECOVERY_CONTROL_ROOT_FILE_BYTES];
+	char path[MAXPGPATH];
+	int directory;
+
+	serving_managed_fixture(&root, false);
+	if (ut_current_failed)
+		return;
+	test_cf_mode = test_actual_cf = ExclusiveLock;
+	path_for(path, sizeof(path), "global");
+	directory = open(path, O_RDONLY | O_DIRECTORY);
+	UT_ASSERT(directory >= 0);
+	UT_ASSERT(cluster_recovery_registry_stage_open_v4(directory,
+				serving_table_reference.registry_reference, root.header.file_txn_seq,
+				CATALOG_VERSION_NO, 65536, reference));
+	UT_ASSERT(cluster_recovery_registry_load_selected_v2(directory, reference, 65536, &registry));
+	if (change_registration) {
+		ClusterRecoveryRegistryV2 other = *cluster_recovery_registry_view_v2(registry);
+		other.coverage.registration_generation++;
+		UT_ASSERT(cluster_recovery_registry_create_v2(directory, &other, 65536, reference));
+		cluster_recovery_registry_destroy_v2(&registry);
+		UT_ASSERT(cluster_recovery_registry_load_selected_v2(directory, reference, 65536, &registry));
+	}
+	root.header.file_txn_seq++;
+	root.header.v2.database_state = CLUSTER_CONTROL_ROOT_DATABASE_OPEN;
+	root.header.v2.formation_seq = test_reserve_formation.startup_formation_generation;
+	root.header.v2.serving[0] = serving_open.admitted_members_lo;
+	if (change_scn)
+		root.header.v2.global_scn_high_water++;
+	UT_ASSERT(cluster_control_root_registry_encode_v4(&root, cluster_recovery_registry_view_v2(registry),
+				reference, image, sizeof(image)));
+	cluster_recovery_registry_destroy_v2(&registry);
+	UT_ASSERT_EQ(close(directory), 0);
+	path_for(path, sizeof(path), CLUSTER_CONTROL_ROOT_REL_PATH);
+	write_all_or_abort(path, image, sizeof(image));
+	serving_check_landed_open(root.header.file_txn_seq, change_scn || change_registration);
+}
+UT_TEST(test_serving_exact_first_managed_open) { serving_managed_first_open(false, false); }
+UT_TEST(test_serving_first_open_rejects_unrelated_root_update) { serving_managed_first_open(true, false); }
+UT_TEST(test_serving_first_open_rejects_unrelated_inventory) { serving_managed_first_open(false, true); }
+
+/* Make two independently valid V3 registries with identical generation
+ * advances and test whether the original reservation batch survived. */
+static void
+serving_open_with_reservation(bool replace_batch)
+{
+	ControlRootImage root;
+	ClusterRecoveryRegistryDecodedV2 *decoded = NULL;
+	ClusterRecoveryRegistryV3 registry = {0};
+	ClusterRecoveryFileReservationV1 row = {0};
+	uint8 ref[128], image[CLUSTER_RECOVERY_CONTROL_ROOT_FILE_BYTES];
+	char path[MAXPGPATH];
+	int directory;
+
+	serving_managed_fixture(&root, false);
+	if (ut_current_failed)
+		return;
+	test_cf_mode = test_actual_cf = ExclusiveLock;
+	path_for(path, sizeof(path), "global");
+	directory = open(path, O_RDONLY | O_DIRECTORY);
+	UT_ASSERT(directory >= 0);
+	UT_ASSERT(cluster_recovery_registry_load_selected_v2(directory,
+				serving_table_reference.registry_reference, 65536, &decoded));
+	registry.available = *cluster_recovery_registry_view_v2(decoded);
+	registry.available.coverage.registration_generation += 10000;
+	registry.catalog_version = CATALOG_VERSION_NO;
+	registry.reservations = &row;
+	registry.reservation_count = 1;
+	row.expected = registry.available.coverage.files[0].identity;
+	row.expected.kind = CLUSTER_RECOVERY_FILE_CLOG_V2;
+	row.expected.object_id = 7;
+	row.expected.tablespace_oid = 0;
+	row.creation_owner = registry.available.coverage.sources[0].source.claim.identity;
+	row.owner_generation = 19;
+	row.batch_uuid[0] = 4;
+	row.state = CLUSTER_RECOVERY_FILE_RESERVED_V1;
+
+	UT_ASSERT(cluster_recovery_registry_create_v3(directory, &registry, 65536, ref));
+	UT_ASSERT(cluster_control_root_reservations_encode_v4(&root, &registry, ref, image, sizeof(image)));
+	path_for(path, sizeof(path), CLUSTER_CONTROL_ROOT_BAK_REL_PATH);
+	write_all_or_abort(path, image, sizeof(image));
+	if (replace_batch)
+		row.batch_uuid[0]++;
+	registry.available.coverage.control_generation++;
+	registry.available.coverage.commit_generation++;
+	root.header.file_txn_seq++;
+	root.header.v2.database_state = CLUSTER_CONTROL_ROOT_DATABASE_OPEN;
+	root.header.v2.formation_seq = test_reserve_formation.startup_formation_generation;
+	root.header.v2.serving[0] = serving_open.admitted_members_lo;
+	UT_ASSERT(cluster_recovery_registry_create_v3(directory, &registry, 65536, ref));
+	UT_ASSERT(cluster_control_root_reservations_encode_v4(&root, &registry, ref, image, sizeof(image)));
+	path_for(path, sizeof(path), CLUSTER_CONTROL_ROOT_REL_PATH);
+	write_all_or_abort(path, image, sizeof(image));
+	cluster_recovery_registry_destroy_v2(&decoded);
+	UT_ASSERT_EQ(close(directory), 0);
+	serving_check_landed_open(root.header.file_txn_seq, replace_batch);
+}
+UT_TEST(test_serving_first_open_preserves_reserved_batch) { serving_open_with_reservation(false); }
+UT_TEST(test_serving_first_open_rejects_replaced_batch) { serving_open_with_reservation(true); }
+
 UT_TEST(test_serving_managed_open_returns_the_physical_token)
 {
 	ControlRootImage root;
