@@ -20,9 +20,11 @@
 #include "utils/rel.h"
 
 #ifdef USE_PGRAC_CLUSTER
+#include "cluster/cluster_heap_horizon.h"
 #include "cluster/cluster_hw.h"
 #include "cluster/cluster_grd.h"
 #include "storage/ipc.h"
+#include "utils/xid8.h"
 
 static HwLock probe_hw_lock;
 static bool probe_hw_callbacks_registered;
@@ -50,6 +52,20 @@ PG_FUNCTION_INFO_V1(test_pgrac_r4_subtrans_parent);
 PG_FUNCTION_INFO_V1(test_pgrac_hw_lock);
 PG_FUNCTION_INFO_V1(test_pgrac_hw_unlock);
 PG_FUNCTION_INFO_V1(test_pgrac_hw_master);
+PG_FUNCTION_INFO_V1(test_pgrac_published_freeze_floor);
+
+/* Sample the publisher on this instance without requesting advancement. */
+Datum
+test_pgrac_published_freeze_floor(PG_FUNCTION_ARGS)
+{
+#ifdef USE_PGRAC_CLUSTER
+	ClusterHeapFreezeWatermark watermark;
+
+	if (cluster_heap_freeze_watermark_sample(&watermark))
+		PG_RETURN_FULLTRANSACTIONID(FullTransactionIdFromU64(watermark.active_full_xid_min));
+#endif
+	PG_RETURN_NULL();
+}
 
 /* Optional test module only. This does not allocate/extend/write relation data,
  * and is never installed into the canonical benchmark schema. Hold lifetime is

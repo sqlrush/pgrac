@@ -10,11 +10,12 @@ use Test::More;
 use JSON::PP;
 use IPC::Run qw(run timeout);
 use Cwd qw(abs_path);
+use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC sleep);
 
 my $cluster;
 my $stop_attempted = 0;
 my @clients;
-my $evidence = {version => 2, writer_node => 2, ios => [], normal_stop => JSON::PP::false};
+my $evidence = {version => 3, writer_node => 2, ios => [], normal_stop => JSON::PP::false};
 my $directory = $ENV{TESTLOGDIR} // '.';
 my $judge = "$FindBin::RealBin/k_vm_native_chain.py";
 my $root = abs_path("$FindBin::RealBin/../../../..");
@@ -65,8 +66,11 @@ sub invoke_judge
 sub vm_flags
 {
 	my ($node) = @_;
-	return decode_json($node->safe_psql('postgres', q{SELECT row_to_json(v)
+	my $flags = decode_json($node->safe_psql('postgres', q{SELECT row_to_json(v)
 		FROM pg_visibility_map('k_vm_native'::regclass, 0) AS v}));
+	require_true(JSON::PP::is_bool($flags->{all_visible}) && JSON::PP::is_bool($flags->{all_frozen}),
+		'known VM flags required');
+	return $flags;
 }
 
 sub metrics
@@ -87,17 +91,74 @@ sub session
 sub record_ios
 {
 	my ($node, $ordinal, $stage) = @_;
+	my $key = $stage eq 'published' ? 1 : 42;
 	# A separate backend also on the writer node must not see its uncommitted row.
 	my $client = session($node);
 	$client->query_safe('SET enable_seqscan=off; SET enable_bitmapscan=off; SET enable_indexonlyscan=on');
 	my $vm = decode_json($client->query_safe(q{SELECT row_to_json(v)
 		FROM pg_visibility_map('k_vm_native'::regclass, 0) AS v}));
-	my $plan = decode_json($client->query_safe(q{EXPLAIN
+	my $plan = decode_json($client->query_safe(qq{EXPLAIN
 		(ANALYZE, COSTS OFF, TIMING OFF, FORMAT JSON)
-		SELECT id FROM k_vm_native WHERE id=42}));
-	my $rows = $client->query_safe('SELECT id FROM k_vm_native WHERE id=42');
+		SELECT id FROM k_vm_native WHERE id=$key}));
+	my $rows = $client->query_safe("SELECT id FROM k_vm_native WHERE id=$key");
 	push @{$evidence->{ios}}, {node => $ordinal, stage => $stage,
 		vm => $vm, plan => $plan, rows => $rows};
+	$client->quit;
+	pop @clients;
+	save_evidence();
+}
+
+# Observe committed versions from a separate session. FullXid comes from
+# each original INSERT transaction; a tuple's raw xmin cannot supply its epoch.
+sub seed_nonempty_page
+{
+	my ($node) = @_;
+	my $client = session($node);
+	my %xid;
+	for my $id (1, 2)
+	{
+		$client->query_safe('BEGIN');
+		$client->query_safe("INSERT INTO k_vm_native VALUES($id,$id)");
+		$xid{$id} = $client->query_safe('SELECT pg_current_xact_id()::text');
+		require_true($xid{$id} =~ /^[1-9][0-9]*$/, 'original seed FullXid');
+		$client->query_safe('COMMIT');
+	}
+	$client->quit;
+	pop @clients;
+	my $rows = decode_json($node->safe_psql('postgres', q{SELECT json_agg(
+		json_build_object('id', id, 'ctid', ctid::text, 'xmin', xmin::text) ORDER BY id)
+		FROM k_vm_native}));
+	require_true(ref($rows) eq 'ARRAY' && @$rows == 2, 'both seed rows committed');
+	for my $row (@$rows)
+	{
+		require_true(exists $xid{$row->{id}} && $row->{ctid} =~ /^\(0,[1-9][0-9]*\)$/,
+			'seed tuple on the original heap block');
+		$row->{creator_xid} = $xid{$row->{id}};
+	}
+	$evidence->{creators} = $rows;
+	$evidence->{before_vacuum} = vm_flags($node);
+	save_evidence();
+	require_true(!$evidence->{before_vacuum}{all_visible} && !$evidence->{before_vacuum}{all_frozen},
+		'nonempty seed starts with clear flags');
+
+	# Compare as xid8 on the server; observe the same sample we export.
+	# Each poll is a new statement and holds no snapshot while sleeping.
+	my $poller = session($node);
+	$poller->query_safe("SET statement_timeout='5s'");
+	my $deadline = clock_gettime(CLOCK_MONOTONIC) + 60;
+	while (1)
+	{
+		my $sample = decode_json($poller->query_safe(qq{SELECT json_build_object(
+			'floor', f::text, 'advanced', f > GREATEST('$xid{1}'::xid8,'$xid{2}'::xid8))
+			FROM test_pgrac_published_freeze_floor() AS f}));
+		$evidence->{published_floor} = $sample->{floor};
+		require_true(clock_gettime(CLOCK_MONOTONIC) < $deadline,
+			'published FullXid floor did not pass both seed creators in 60s');
+		last if $sample->{advanced};
+		sleep 0.5;
+	}
+	$poller->quit;
+	pop @clients;
 	save_evidence();
 }
 
@@ -115,8 +176,8 @@ my $ok = eval {
 	$cluster->start_cluster;
 	my @nodes = $cluster->nodes;
 	my ($publisher, $reader, $writer_node) = @nodes[0, 1, 2];
-	# Shared mode does not install extension objects. Bind only the two original
-	# diagnostic entry points; their modules must already be installed.
+	# Shared mode does not install extension objects. Bind read-only probes from the installed
+	# pg_visibility, pg_walinspect and test_pgrac_r4_native_tx modules.
 	$publisher->safe_psql('postgres', q{
 		CREATE FUNCTION pg_visibility_map(regclass, blkno bigint,
 			all_visible OUT boolean, all_frozen OUT boolean)
@@ -141,10 +202,12 @@ my $ok = eval {
 		AS '$libdir/pg_walinspect', 'pg_get_wal_records_info'
 		LANGUAGE C STRICT PARALLEL SAFE;
 		REVOKE EXECUTE ON FUNCTION pg_get_wal_records_info(pg_lsn, pg_lsn) FROM PUBLIC;
-		CREATE TABLE k_vm_native(id int PRIMARY KEY, v int);
-		INSERT INTO k_vm_native VALUES(1,1);
-		DELETE FROM k_vm_native WHERE id=1});
-	# Keep the physically initialized empty target instead of truncating it.
+		CREATE FUNCTION test_pgrac_published_freeze_floor() RETURNS xid8
+		AS '$libdir/test_pgrac_r4_native_tx', 'test_pgrac_published_freeze_floor'
+		LANGUAGE C VOLATILE;
+		REVOKE ALL ON FUNCTION test_pgrac_published_freeze_floor() FROM PUBLIC;
+		CREATE TABLE k_vm_native(id int PRIMARY KEY, v int)});
+	seed_nonempty_page($publisher);
 	$publisher->safe_psql('postgres', 'VACUUM(TRUNCATE OFF) k_vm_native');
 	my $locator = $publisher->safe_psql('postgres', q{SELECT
 		COALESCE(NULLIF(c.reltablespace,0),d.dattablespace)::text || '/' ||
@@ -159,16 +222,20 @@ my $ok = eval {
 		d.oid::text || '/' || pg_relation_filenode(c.oid)::text
 		FROM pg_class c, pg_database d WHERE c.oid='k_vm_native_pkey'::regclass
 		AND d.datname=current_database()});
-	require_true($publisher->safe_psql('postgres', q{SELECT pg_relation_size('k_vm_native')}) eq '8192',
-		'one initialized empty heap block');
+	$evidence->{heap_blocks} = $publisher->safe_psql('postgres', q{SELECT
+		pg_relation_size('k_vm_native') / current_setting('block_size')::bigint});
+	require_true($evidence->{heap_blocks} eq '1', 'one nonempty heap block');
 	$evidence->{published} = vm_flags($publisher);
 	$evidence->{retained} = vm_flags($reader);
 	for my $stage (qw(published retained))
 	{
-		require_true($evidence->{$stage}{all_visible} && $evidence->{$stage}{all_frozen},
-			"empty qualified publication must be present at $stage");
+		require_true($evidence->{$stage}{all_visible}, "nonempty AV must be present at $stage");
 	}
-	pass('original empty publisher and remote VM reader both observe AV/AF');
+	for my $ordinal (0 .. 3)
+	{
+		record_ios($nodes[$ordinal], $ordinal, 'published');
+	}
+	pass('VACUUM published AV on the committed seed page and a peer observed it');
 	$evidence->{before} = metrics($writer_node);
 	my $writer = session($writer_node);
 	$evidence->{writer_pid} = $writer->query_safe('SELECT pg_backend_pid()');
@@ -180,7 +247,7 @@ my $ok = eval {
 	$evidence->{xid} = $writer->query_safe(q{SELECT
 		(pg_current_xact_id()::text::numeric % 4294967296)::text});
 	require_true($evidence->{xid} =~ /^[1-9][0-9]*$/, 'original WAL transaction id');
-	$evidence->{uncommitted_count} = $reader->safe_psql('postgres', 'SELECT count(*) FROM k_vm_native');
+	$evidence->{uncommitted_count} = $reader->safe_psql('postgres', 'SELECT count(*) FROM k_vm_native WHERE id=42');
 	$evidence->{cleared} = vm_flags($reader);
 	for my $ordinal (0 .. 3)
 	{
@@ -224,11 +291,11 @@ my $ok = eval {
 	$evidence->{verdict} = $verdict;
 	save_evidence();
 	require_true($accepted, encode_json($verdict));
-	require_true($verdict->{status} eq 'NATIVE_CHAIN_IOS_FALLBACK_OBSERVED',
+	require_true($verdict->{status} eq 'NATIVE_NONEMPTY_CHAIN_IOS_OBSERVED',
 		'IOS verdict cannot be replaced by legacy chain evidence');
 	pass('native remote VM X completion and clear precede exact heap/VM WAL, index WAL and COMMIT');
 	pass('uncommitted row stays hidden, all four ordinary index reads agree, original normal stop succeeds');
-	pass('all four IOS consumers hide the uncommitted row and fetch heap after VM clear');
+	pass('all four IOS consumers avoid the heap for the published seed and fetch heap after VM clear');
 	1;
 };
 if (!$ok)

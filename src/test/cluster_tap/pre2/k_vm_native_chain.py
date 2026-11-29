@@ -49,44 +49,77 @@ def source_precheck(root):
     return {"status": "SOURCE_RED" if missing else "SOURCE_ENTRIES_PRESENT", "missing": missing}
 
 
-def ios_fallbacks(evidence):
+def check_creators(e):
+    # The floor is the original publisher's FullXid observation. It is never
+    # a protected SCN or a decision that VACUUM may publish this page.
+    require(integer(e.get("heap_blocks")) == 1, "one initialized seed heap block required")
+    floor = integer(e.get("published_floor"))
+    require(floor < 0xffffffffffffffff and (floor & 0xffffffff) >= 3, "invalid published floor")
+    initial = mapping(e.get("before_vacuum"))
+    require(initial.get("all_visible") is False and initial.get("all_frozen") is False,
+            "seed page must start with both VM flags clear")
+    rows = e.get("creators")
+    require(isinstance(rows, list) and len(rows) == 2, "both committed seed rows required")
+    ids, offsets, creators = set(), set(), set()
+    for row in rows:
+        row = mapping(row)
+        require(type(row.get("id")) is int, "invalid seed id")
+        ids.add(row["id"])
+        tid = re.fullmatch(r"\(0,([1-9][0-9]{0,4})\)", str(row.get("ctid")))
+        require(tid is not None and int(tid[1]) < 65535, "seed outside target block")
+        offsets.add(tid[1])
+        creator = integer(row.get("creator_xid"))
+        require(creator < floor and (creator & 0xffffffff) >= 3,
+                "published FullXid floor must strictly pass each seed transaction")
+        require(integer(row.get("xmin")) == (creator & 0xffffffff), "seed creator mismatch")
+        creators.add(creator)
+    require(ids == {1, 2} and len(offsets) == len(creators) == 2, "wrong or duplicate seed tuple")
+
+
+def check_ios(evidence):
+    stages = {"uncommitted", "committed"}
+    if evidence["version"] == 3:
+        stages.add("published")
+    required = {(node, stage) for node in range(4) for stage in stages}
     scans = evidence.get("ios")
-    require(isinstance(scans, list) and len(scans) == 8, "eight IOS observations required")
-    seen = set()
-    for scan in scans:
+    require(isinstance(scans, list) and len(scans) == len(required), "incomplete IOS observations")
+    for ordinal, scan in enumerate(scans):
         scan = mapping(scan)
         node, stage = scan.get("node"), scan.get("stage")
-        require(type(node) is int and 0 <= node < 4, "wrong IOS node")
-        require(stage in ("uncommitted", "committed"), "wrong IOS stage")
-        require((node, stage) not in seen, "duplicate IOS observation")
-        seen.add((node, stage))
+        require(type(node) is int and isinstance(stage, str) and (node, stage) in required,
+                "duplicate or unexpected IOS observation")
+        if evidence["version"] == 3:
+            require(stage == ("published", "uncommitted", "committed")[ordinal // 4],
+                    "IOS observations out of execution order")
+        required.remove((node, stage))
+        positive = stage == "published"
+        key = 1 if positive else 42
         vm = mapping(scan.get("vm"))
-        require(vm.get("all_visible") is False and vm.get("all_frozen") is False,
-                "IOS must observe known clear VM flags")
+        require(vm.get("all_visible") is positive
+                and vm.get("all_frozen") is (evidence["published"]["all_frozen"] if positive else False),
+                "IOS flags disagree with publication or clear")
         plans = scan.get("plan")
         require(isinstance(plans, list) and len(plans) == 1, "one JSON EXPLAIN required")
         plan = mapping(mapping(plans[0]).get("Plan"))
         require(plan.get("Node Type") == "Index Only Scan"
                 and plan.get("Relation Name") == "k_vm_native"
                 and plan.get("Index Name") == "k_vm_native_pkey"
-                and plan.get("Index Cond") == "(id = 42)"
+                and plan.get("Index Cond") == f"(id = {key})"
                 and plan.get("Plans", []) == [], "exact leaf IOS plan required")
-        expected = 1 if stage == "committed" else 0
+        expected_rows = 0 if stage == "uncommitted" else 1
         require(type(plan.get("Actual Loops")) is int and plan["Actual Loops"] == 1,
                 "IOS ANALYZE must execute once")
-        require(type(plan.get("Actual Rows")) is int and plan["Actual Rows"] == expected,
+        require(type(plan.get("Actual Rows")) is int and plan["Actual Rows"] == expected_rows,
                 "wrong IOS ANALYZE visibility")
-        require(type(plan.get("Heap Fetches")) is int and 0 < plan["Heap Fetches"] <= 0xffffffffffffffff,
-                "cleared VM requires actual heap visibility")
-        require(scan.get("rows") == ("42" if expected else ""), "wrong IOS row visibility")
-    require(seen == {(node, stage) for node in range(4) for stage in ("uncommitted", "committed")},
-            "missing IOS member or stage")
-    return len(scans)
+        fetches = plan.get("Heap Fetches")
+        require(type(fetches) is int and 0 <= fetches <= 0xffffffffffffffff
+                and (fetches == 0) == positive, "wrong IOS heap fetch count")
+        require(scan.get("rows") == (str(key) if expected_rows else ""), "wrong IOS row visibility")
 
 
 def evaluate(evidence):
     e = mapping(evidence)
-    require(type(e.get("version")) is int and e["version"] in (1, 2), "invalid evidence version")
+    require(type(e.get("version")) is int and e["version"] in (1, 2, 3), "invalid evidence version")
     require(type(e.get("writer_node")) is int and e["writer_node"] == 2, "wrong writer node")
     heap = e.get("heap_tag", "")
     match = re.fullmatch(r"([1-9][0-9]*/[1-9][0-9]*/[1-9][0-9]*)/0/0", heap)
@@ -96,10 +129,15 @@ def evaluate(evidence):
     index = e.get("index_locator", "")
     require(re.fullmatch(r"[1-9][0-9]*/[1-9][0-9]*/[1-9][0-9]*", index) is not None
             and index != locator and index.rsplit("/", 1)[0] == locator.rsplit("/", 1)[0], "wrong index locator")
+    natural = e["version"] == 3
+    if natural:
+        check_creators(e)
+    published_af = mapping(e.get("published")).get("all_frozen")
+    require(type(published_af) is bool and (natural or published_af), "missing published AF evidence")
     for stage in ("published", "retained", "cleared"):
         view = mapping(e.get(stage))
         expected = stage != "cleared"
-        require(view.get("all_visible") is expected and view.get("all_frozen") is expected,
+        require(view.get("all_visible") is expected and view.get("all_frozen") is (expected and published_af),
                 "missing exact VM flags at " + stage)
     before, after = mapping(e.get("before")), mapping(e.get("after"))
     require(before.get("vm_stats_available") == after.get("vm_stats_available") == "true", "VM metrics unavailable")
@@ -167,8 +205,12 @@ def evaluate(evidence):
     require(e.get("normal_stop") is True, "normal stop not proven")
     result = {"status": "NATIVE_CHAIN_OBSERVED", "heap_wal_lsn": h["start"],
               "index_wal_lsn": i["start"], "commit_lsn": c["start"], "vm_deltas": delta}
-    if e["version"] == 2:
-        result.update(status="NATIVE_CHAIN_IOS_FALLBACK_OBSERVED", ios_heap_fallbacks=ios_fallbacks(e),
+    if e["version"] >= 2:
+        check_ios(e)
+    if natural:
+        result.update(status="NATIVE_NONEMPTY_CHAIN_IOS_OBSERVED", ios_zero_heap_fetches=4, ios_heap_fallbacks=8)
+    elif e["version"] == 2:
+        result.update(status="NATIVE_CHAIN_IOS_FALLBACK_OBSERVED", ios_heap_fallbacks=8,
                       qualified_zero_heap_fetch="NOT_EXERCISED")
     return result
 
@@ -183,7 +225,7 @@ def main():
         result = {"status": "REFUSED", "reason": str(error)}
     print(json.dumps(result, sort_keys=True))
     return 0 if result["status"] in ("NATIVE_CHAIN_OBSERVED", "NATIVE_CHAIN_IOS_FALLBACK_OBSERVED",
-                                    "SOURCE_ENTRIES_PRESENT") else 1
+                                    "NATIVE_NONEMPTY_CHAIN_IOS_OBSERVED", "SOURCE_ENTRIES_PRESENT") else 1
 
 
 if __name__ == "__main__":

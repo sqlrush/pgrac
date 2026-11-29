@@ -52,6 +52,107 @@ def ios_sample():
     return evidence
 
 
+def natural_sample():
+    e = ios_sample()
+    e.update(version=3, heap_blocks=1, published_floor="4294968001",
+             creators=[{"id": k, "ctid": f"(0,{k})", "xmin": str(702 + k),
+                        "creator_xid": str(4294967998 + k)} for k in (1, 2)],
+             before_vacuum={"all_visible": False, "all_frozen": False})
+    for key in ("published", "retained"):
+        e[key]["all_frozen"] = False
+    published = []
+    for node in range(4):
+        scan = copy.deepcopy(e["ios"][4 + node])
+        scan.update(stage="published", rows="1", vm=dict(e["published"]))
+        scan["plan"][0]["Plan"].update({"Index Cond": "(id = 1)", "Heap Fetches": 0})
+        published.append(scan)
+    e["ios"] = published + e["ios"]
+    return e
+
+
+class NaturalPublicationJudge(unittest.TestCase):
+    def test_nonempty_av_alone_and_independently_frozen_page(self):
+        for frozen in (False, True):
+            e = natural_sample()
+            for view in [e["published"], e["retained"]] + [s["vm"] for s in e["ios"][:4]]:
+                view["all_frozen"] = frozen
+            result = evaluate(e)
+            self.assertEqual(result["status"], "NATIVE_NONEMPTY_CHAIN_IOS_OBSERVED")
+            self.assertEqual(result["ios_zero_heap_fetches"], 4)
+            self.assertEqual(result["ios_heap_fallbacks"], 8)
+
+    def test_full_xid_floor_must_strictly_pass_every_committed_creator(self):
+        for floor in (None, "705", "4294968000", "18446744073709551615",
+                      "18446744073709551616", "8589934593"):
+            with self.subTest(floor=floor), self.assertRaises(ValueError):
+                e = natural_sample()
+                e["published_floor"] = floor
+                evaluate(e)
+        for key, value in (("before_vacuum", {"all_visible": True, "all_frozen": False}),
+                           ("creators", [])):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                e = natural_sample()
+                e[key] = value
+                evaluate(e)
+
+    def test_missing_or_multiple_heap_blocks_refuse(self):
+        for blocks in (None, 0, 2, True):
+            with self.subTest(blocks=blocks), self.assertRaises(ValueError):
+                e = natural_sample()
+                e["heap_blocks"] = blocks
+                evaluate(e)
+
+    def test_cli_accepts_valid_full_xid_epoch_carry(self):
+        e = natural_sample()
+        e["creators"][0].update(creator_xid="4294967295", xmin="4294967295")
+        e["creators"][1].update(creator_xid="4294967299", xmin="3")
+        e["published_floor"] = "4294967300"
+        command = [sys.executable, "-B", str(Path(__file__).with_name("k_vm_native_chain.py"))]
+        result = subprocess.run(command, input=json.dumps(e), text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(json.loads(result.stdout)["status"], "NATIVE_NONEMPTY_CHAIN_IOS_OBSERVED")
+
+    def test_creators_are_distinct_rows_on_the_target_heap_page(self):
+        for key, value in (("id", 1), ("id", True), ("ctid", "(1,2)"),
+                           ("ctid", "(0,1)"), ("ctid", "(0,0)"), ("xmin", "705"),
+                           ("creator_xid", None), ("creator_xid", "4294967298")):
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                e = natural_sample()
+                e["creators"][1][key] = value
+                evaluate(e)
+
+    def test_zero_fetch_requires_live_exact_row_and_observed_published_bits(self):
+        for node in range(4):
+            for key, value in (("Heap Fetches", 1), ("Heap Fetches", False),
+                               ("Actual Rows", 0), ("Actual Loops", 0), ("Index Cond", "(id = 42)")):
+                with self.subTest(node=node, key=key), self.assertRaises(ValueError):
+                    e = natural_sample()
+                    e["ios"][node]["plan"][0]["Plan"][key] = value
+                    evaluate(e)
+            for key, value in (("rows", ""), ("stage", "committed"), ("vm", {}),
+                               ("vm", {"all_visible": True, "all_frozen": True})):
+                with self.subTest(node=node, key=key), self.assertRaises(ValueError):
+                    e = natural_sample()
+                    e["ios"][node][key] = value
+                    evaluate(e)
+
+    def test_observations_must_follow_publication_clear_then_commit(self):
+        for left, right in ((0, 4), (3, 11), (7, 8)):
+            with self.subTest(left=left, right=right), self.assertRaises(ValueError):
+                e = natural_sample()
+                scans = e["ios"]
+                scans[left], scans[right] = scans[right], scans[left]
+                evaluate(e)
+
+    def test_positive_scan_cannot_replace_writer_clear_and_fallbacks(self):
+        for field, value in (("wal", []), ("normal_stop", False), ("retained", {}),
+                             ("ios", natural_sample()["ios"][1:])):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                e = natural_sample()
+                e[field] = value
+                evaluate(e)
+
+
 class NativeIosFallbackJudge(unittest.TestCase):
     def reject(self, evidence):
         with self.assertRaises(ValueError):
