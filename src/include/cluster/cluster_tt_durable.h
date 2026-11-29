@@ -253,6 +253,12 @@ extern uint8 cluster_tt_slot_durable_commit_stage(uint32 segment_id, uint32 segm
 												  uint16 wrap, SCN commit_scn,
 												  const ClusterSemanticAdmissionToken *admission,
 												  TTSlot *successor_out);
+/* A published top BIND requires its saved FullXid in a TT40 slot.
+ * Bindings created through the older publisher supply InvalidFullTransactionId. */
+extern uint8 cluster_tt_slot_durable_commit_stage_bound(
+	uint32 segment_id, uint32 segment_generation, uint16 slot_offset, TransactionId xid,
+	uint16 wrap, SCN commit_scn, FullTransactionId original_top,
+	const ClusterSemanticAdmissionToken *admission, TTSlot *successor_out);
 /* True when exactly this transaction's slot stamp is staged and unwritten. */
 extern bool cluster_tt_slot_durable_commit_staged(uint32 segment_id, uint16 slot_offset,
 												  TransactionId xid, uint16 wrap);
@@ -269,6 +275,11 @@ extern void cluster_tt_slot_durable_commit_unstage(void);
 extern XLogRecPtr cluster_tt_slot_durable_abort_exact(
 	uint32 segment_id, uint32 segment_generation, uint16 slot_offset, TransactionId xid,
 	uint16 wrap, const ClusterSemanticAdmissionToken *admission, TTSlot *successor_out);
+/* Same binding contract as commit_stage_bound, checked before ABORT WAL. */
+extern XLogRecPtr cluster_tt_slot_durable_abort_bound(
+	uint32 segment_id, uint32 segment_generation, uint16 slot_offset, TransactionId xid,
+	uint16 wrap, FullTransactionId original_top, const ClusterSemanticAdmissionToken *admission,
+	TTSlot *successor_out);
 
 /*
  * cluster_tt_slot_durable_abort -- spec-3.15 D5.  Stamps TT_SLOT_ABORTED

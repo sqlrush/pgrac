@@ -1078,8 +1078,9 @@ cluster_tt_local_precommit_durable_finish(TransactionId xid, SCN commit_scn,
 		 * the whole xact, so its wrap cannot have changed.
 		 */
 		cluster_tt_local_modifier_recheck_or_error(&modifier_token);
-		(void)cluster_tt_slot_durable_commit_stage(segment_id, segment_generation, slot_offset, xid,
-												   wrap, commit_scn, &modifier_token, &successor);
+		(void)cluster_tt_slot_durable_commit_stage_bound(
+			segment_id, segment_generation, slot_offset, xid, wrap, commit_scn,
+			cluster_tt_local_bindings[idx].original_top, &modifier_token, &successor);
 
 		cluster_tt_slot_durable_commit_fold(out_fold);
 		cluster_tt_local_bindings[idx].terminal_state = CLUSTER_TT_LOCAL_TERMINAL_COMMIT_STAGED;
@@ -1156,9 +1157,9 @@ cluster_tt_local_preabort_durable_finish(TransactionId xid)
 	PG_TRY();
 	{
 		cluster_tt_local_modifier_recheck_or_error(&modifier_token);
-		abort_lsn = cluster_tt_slot_durable_abort_exact(
+		abort_lsn = cluster_tt_slot_durable_abort_bound(
 			binding->segment_id, binding->segment_generation, binding->slot_offset,
-			binding->top_xid, binding->wrap, &modifier_token, &successor);
+			binding->top_xid, binding->wrap, binding->original_top, &modifier_token, &successor);
 		cluster_tt_local_modifier_recheck_or_error(&modifier_token);
 		if (XLogRecPtrIsInvalid(abort_lsn) || successor.status != TT_SLOT_ABORTED
 			|| successor.xid != binding->top_xid || successor.wrap != binding->wrap

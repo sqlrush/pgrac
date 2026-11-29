@@ -585,7 +585,7 @@ UT_TEST(test_normal_commit_stamp_is_modifier_gated_and_error_safe)
 	enter = start == NULL ? NULL : strstr(start, "cluster_semantic_activation_modifier_enter(");
 	try_block = start == NULL ? NULL : strstr(start, "PG_TRY();");
 	recheck = start == NULL ? NULL : strstr(start, "cluster_tt_local_modifier_recheck_or_error(");
-	durable = recheck == NULL ? NULL : strstr(recheck, "cluster_tt_slot_durable_commit_stage(");
+	durable = recheck == NULL ? NULL : strstr(recheck, "cluster_tt_slot_durable_commit_stage_bound(");
 	catch_block = start == NULL ? NULL : strstr(start, "PG_CATCH();");
 	unstage = catch_block == NULL
 				  ? NULL
@@ -656,7 +656,7 @@ UT_TEST(test_ordinary_abort_durable_receipt_precedes_allocator_reuse)
 		= strstr(tt_source, "cluster_tt_local_preabort_durable_finish(TransactionId xid)");
 	exact_abort = local_preabort == NULL
 					  ? NULL
-					  : strstr(local_preabort, "cluster_tt_slot_durable_abort_exact(");
+					  : strstr(local_preabort, "cluster_tt_slot_durable_abort_bound(");
 	receipt = exact_abort == NULL ? NULL
 								  : strstr(exact_abort, "CLUSTER_TT_LOCAL_TERMINAL_ABORT_DURABLE");
 	finish = strstr(tt_source, "cluster_tt_local_finish_bindings(bool committed");

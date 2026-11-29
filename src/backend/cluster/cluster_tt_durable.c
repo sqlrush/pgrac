@@ -1199,8 +1199,9 @@ static uint8 tt_slot_durable_terminal_exact(
 	uint32 segment_id, uint32 segment_generation, uint16 slot_offset, TransactionId xid,
 	uint16 wrap, uint8 terminal_status, SCN terminal_scn, bool apply_transition,
 	const ClusterSemanticAdmissionToken *admission, TTCommitStage *stage,
-	TTSlot *successor_out, const xl_undo_tt_identity_v2 *expected_identity,
-	xl_undo_tt_identity_v2 *identity_out, const UBA *prepared_head);
+	TTSlot *successor_out, FullTransactionId original_top,
+	const xl_undo_tt_identity_v2 *expected_identity, xl_undo_tt_identity_v2 *identity_out,
+	const UBA *prepared_head);
 static void tt_staged_terminal_apply(TTCommitStage *stage);
 
 /*
@@ -1290,7 +1291,7 @@ cluster_tt_slot_durable_prepared_stage(uint32 segment_id, uint16 slot_offset, Tr
 			(void)tt_slot_durable_terminal_exact(
 				segment_id, generation, slot_offset, xid, wrap,
 				commit ? TT_SLOT_COMMITTED : TT_SLOT_ABORTED, commit_scn, false,
-				admission, canonical, &stage->successor, NULL, NULL, &head);
+				admission, canonical, &stage->successor, InvalidFullTransactionId, NULL, NULL, &head);
 			/* A layout replacement cannot silently fall back to a raw-only stage. */
 			if (!canonical->tt_v2)
 				ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
@@ -1455,7 +1456,8 @@ tt_slot_durable_terminal_exact(uint32 segment_id, uint32 segment_generation, uin
 							   TransactionId xid, uint16 wrap, uint8 terminal_status,
 							   SCN terminal_scn, bool apply_transition,
 							   const ClusterSemanticAdmissionToken *admission, TTCommitStage *stage,
-							   TTSlot *successor_out, const xl_undo_tt_identity_v2 *expected_identity,
+							   TTSlot *successor_out, FullTransactionId original_top,
+							   const xl_undo_tt_identity_v2 *expected_identity,
 							   xl_undo_tt_identity_v2 *identity_out, const UBA *prepared_head)
 {
 	uint8 owner = tt_owner_instance_for_segment(segment_id);
@@ -1605,7 +1607,8 @@ tt_slot_durable_terminal_exact(uint32 segment_id, uint32 segment_generation, uin
 		tt_v2 = (uint8)disk_block.data[57] == CLUSTER_UNDO_TT_LAYOUT_V2;
 		resident_v2 = (UndoSegmentHeaderDataV2 *)resident_header;
 		/* Dispatch framing before indexing a slot: V1 and V2 have different
-		 * strides. Only the canonical protected page supplies FullXid. */
+		 * strides. A top BIND must match its saved FullXid here, before its
+		 * terminal WAL can take the identity from this protected page. */
 		if (tt_v2) {
 			if (!UndoSegmentHeaderV2_identity_matches(disk_block.data, BLCKSZ, segment_id, owner)
 				|| disk_v2->wrap_count != segment_generation
@@ -1619,6 +1622,8 @@ tt_slot_durable_terminal_exact(uint32 segment_id, uint32 segment_generation, uin
 				|| (TransactionId)predecessor_v2.original_full_xid != predecessor_v2.xid
 				|| (predecessor_v2.flags & ~TT_SLOT_FLAGS_KNOWN) != 0
 				|| predecessor_v2.commit_scn == UINT64_MAX
+				|| (FullTransactionIdIsValid(original_top)
+					&& predecessor_v2.original_full_xid != U64FromFullTransactionId(original_top))
 				|| (expected_identity != NULL
 					&& (expected_identity->format_version != CLUSTER_UNDO_TT_IDENTITY_V2_VERSION
 						|| predecessor_v2.original_full_xid != expected_identity->original_full_xid)))
@@ -1626,7 +1631,8 @@ tt_slot_durable_terminal_exact(uint32 segment_id, uint32 segment_generation, uin
 								errmsg("canonical TT V2 terminal FullXid is not exact")));
 			memcpy(&predecessor, &predecessor_v2, sizeof(predecessor));
 		} else {
-			if ((expected_identity != NULL && expected_identity->format_version != 0)
+			if (FullTransactionIdIsValid(original_top)
+				|| (expected_identity != NULL && expected_identity->format_version != 0)
 				|| memcmp(disk_header->_pad_57, legacy_reserved, sizeof(legacy_reserved)) != 0
 				|| disk_header->segment_id != segment_id || disk_header->owner_instance != owner
 				|| disk_header->tt_slots_count != TT_SLOTS_PER_SEGMENT
@@ -1795,12 +1801,21 @@ cluster_tt_slot_durable_commit_stage(uint32 segment_id, uint32 segment_generatio
 									 SCN commit_scn, const ClusterSemanticAdmissionToken *admission,
 									 TTSlot *successor_out)
 {
+	return cluster_tt_slot_durable_commit_stage_bound(segment_id, segment_generation, slot_offset,
+		xid, wrap, commit_scn, InvalidFullTransactionId, admission, successor_out);
+}
+
+uint8
+cluster_tt_slot_durable_commit_stage_bound(uint32 segment_id, uint32 segment_generation,
+	uint16 slot_offset, TransactionId xid, uint16 wrap, SCN commit_scn, FullTransactionId original_top,
+	const ClusterSemanticAdmissionToken *admission, TTSlot *successor_out)
+{
 	if (tt_commit_stage.armed)
 		ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR),
 						errmsg("a canonical TT commit stamp is already staged")));
 	return tt_slot_durable_terminal_exact(segment_id, segment_generation, slot_offset, xid, wrap,
 										  TT_SLOT_COMMITTED, commit_scn, false, admission,
-										  &tt_commit_stage, successor_out, NULL, NULL, NULL);
+										  &tt_commit_stage, successor_out, original_top, NULL, NULL, NULL);
 }
 
 bool
@@ -1947,6 +1962,15 @@ cluster_tt_slot_durable_abort_exact(uint32 segment_id, uint32 segment_generation
 									const ClusterSemanticAdmissionToken *admission,
 									TTSlot *successor_out)
 {
+	return cluster_tt_slot_durable_abort_bound(segment_id, segment_generation, slot_offset, xid,
+		wrap, InvalidFullTransactionId, admission, successor_out);
+}
+
+XLogRecPtr
+cluster_tt_slot_durable_abort_bound(uint32 segment_id, uint32 segment_generation,
+	uint16 slot_offset, TransactionId xid, uint16 wrap, FullTransactionId original_top,
+	const ClusterSemanticAdmissionToken *admission, TTSlot *successor_out)
+{
 	TTSlot prepared_successor;
 	xl_undo_tt_identity_v2 identity;
 	XLogRecPtr abort_lsn;
@@ -1954,7 +1978,7 @@ cluster_tt_slot_durable_abort_exact(uint32 segment_id, uint32 segment_generation
 
 	owner = tt_slot_durable_terminal_exact(segment_id, segment_generation, slot_offset, xid, wrap,
 										   TT_SLOT_ABORTED, InvalidScn, false, admission, NULL,
-										   &prepared_successor, NULL, &identity, NULL);
+										   &prepared_successor, original_top, NULL, &identity, NULL);
 
 	/*
 	 * The record is inserted outside the block-zero content lock: from its
@@ -1973,7 +1997,7 @@ cluster_tt_slot_durable_abort_exact(uint32 segment_id, uint32 segment_generation
 		XLogFlush(abort_lsn);
 		(void)tt_slot_durable_terminal_exact(segment_id, segment_generation, slot_offset, xid, wrap,
 											 TT_SLOT_ABORTED, InvalidScn, true, admission, NULL,
-											 successor_out, &identity, NULL, NULL);
+											 successor_out, original_top, &identity, NULL, NULL);
 	}
 	PG_FINALLY();
 	{
