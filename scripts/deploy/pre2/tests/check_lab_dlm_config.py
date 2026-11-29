@@ -19,7 +19,8 @@ def interval_ms(value):
     seconds = re.fullmatch(r"PT([0-9]+)S", value)
     if seconds:
         return int(seconds[1]) * 1000
-    match = re.fullmatch(r"([0-9]+)\s*([a-z]*)", value.strip().lower())
+    # crm_get_msec() skips only these ASCII whitespace characters.
+    match = re.fullmatch(r"([0-9]+)[ \t\n\r\f]*([a-z]*)", value.strip(" \t\n\r\f").lower())
     if match:
         number, unit = int(match[1]), match[2]
         if unit in ("us", "usec"):

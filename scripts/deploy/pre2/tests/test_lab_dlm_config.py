@@ -46,6 +46,20 @@ class DlmConfigTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("pre2-dlm monitor=30s on-fail=fence interleave=true", result.stdout)
 
+    def test_monitor_intervals_use_pacemaker_whitespace(self):
+        for xml, seconds, args in ((RESOURCES, "30", ()),
+                                   (self.filesystem_config(), "10", ("--data-wwn", self.DATA_WWN))):
+            for spelling, accepted in ((" {}&#9;SEC ", True), ("{} s", True),
+                                       ("{}&#160;s", False), ("&#160;{}s", False),
+                                       ("{}&#160;", False)):
+                interval = spelling.format(seconds)
+                with self.subTest(seconds=seconds, interval=interval):
+                    result = self.check(xml.replace(f'interval="{seconds}s"', f'interval="{interval}"'), *args)
+                    self.assertEqual(result.returncode, 0 if accepted else 1, result.stderr)
+                    if not accepted:
+                        self.assertEqual(result.stdout, "")
+                        self.assertIn("monitor interval", result.stderr)
+
     def test_accepts_equivalent_interleave_and_an_independent_monitor(self):
         xml = ET.fromstring(RESOURCES)
         xml.find("clone/meta_attributes/nvpair").set("value", "yes")

@@ -139,8 +139,8 @@ def compare(views, members, data_wwn, table, fs_uuid):
         if observed_uuid != expected_uuid:
             raise ValueError("observed filesystem UUID differs from the formatted DATA filesystem")
         journals.add(journal)
-    if len(journals) != 4:
-        raise ValueError("expected four distinct assigned journals")
+    if journals != {0, 1, 2, 3}:
+        raise ValueError("expected the four formatted DATA journals 0 through 3")
     return expected_uuid
 
 

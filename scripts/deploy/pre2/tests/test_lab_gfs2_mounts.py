@@ -4,6 +4,7 @@ import copy
 import json
 import os
 from contextlib import nullcontext
+from itertools import permutations
 from pathlib import Path
 import subprocess
 import sys
@@ -75,6 +76,17 @@ class MountedDataTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.compare(views)
         self.views[1]["mount"]["uuid"] = self.views[1]["gfs2"]["uuid"] = str(UUID(int=2))
+        with self.assertRaises(ValueError):
+            self.compare(self.views)
+
+    def test_journals_cover_the_formatted_set_in_any_assignment(self):
+        for assignment in permutations(("0", "1", "2", "3")):
+            with self.subTest(assignment=assignment):
+                for view, jid in zip(self.views, assignment):
+                    view["gfs2"]["jid"] = jid
+                self.assertEqual(self.compare(self.views), FS)
+        for view, jid in zip(self.views, ("0", "1", "2", "4")):
+            view["gfs2"]["jid"] = jid
         with self.assertRaises(ValueError):
             self.compare(self.views)
 
