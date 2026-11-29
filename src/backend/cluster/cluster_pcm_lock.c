@@ -626,10 +626,16 @@ typedef struct ClusterPcmResourceXSourceSettlement {
 	uint8 reserved[1];
 } ClusterPcmResourceXSourceSettlement;
 
+/* The two retained incoming settlements have a fixed outcome for their kind,
+ * zero flags and zero reserved bytes. Keep the original full-frame CRC. */
+#define PCM_SETTLEMENT_OUTCOME_OFFSET offsetof(ResourceXWireCommonV1, outcome)
+#define PCM_SETTLEMENT_AUTHORITY_OFFSET offsetof(ResourceXWireCommonV1, authority_generation)
+#define PCM_SETTLEMENT_FIXED_BYTES (PCM_SETTLEMENT_AUTHORITY_OFFSET - PCM_SETTLEMENT_OUTCOME_OFFSET)
+
 /* A validated incoming request remains owned while BufferDesc is BUSY.
  * Canonical bytes retain no pointer or fresh grant. The pair remains authority. */
 typedef struct ClusterPcmResourceXSettlementRetry {
-	uint8 payload[RESOURCE_X_PROOF_V1_BYTES];
+	uint8 payload[RESOURCE_X_PROOF_V1_BYTES - PCM_SETTLEMENT_FIXED_BYTES];
 	uint64 generation;
 	int32 master;
 	uint32 peer_generation;
@@ -698,7 +704,7 @@ typedef struct ClusterPcmResourceXRequesterJoin {
 
 /* Unverified requester bookkeeping, never a grant or reusable authority. */
 typedef struct ClusterPcmResourceXDeferredSettlement {
-	uint8 payload[RESOURCE_X_SHORT_V1_BYTES];
+	uint8 payload[RESOURCE_X_SHORT_V1_BYTES - PCM_SETTLEMENT_FIXED_BYTES];
 	int32 authenticated_sender;
 	uint32 present;
 } ClusterPcmResourceXDeferredSettlement;
@@ -788,9 +794,11 @@ StaticAssertDecl(sizeof(ClusterPcmResourceXHolderImage) == 8824,
 				 "Resource-X holder image layout must remain 8824 bytes");
 StaticAssertDecl(sizeof(ClusterPcmResourceXRequesterJoin) == 9120,
 				 "Resource-X requester join layout must remain 9120 bytes");
-StaticAssertDecl(sizeof(ClusterPcmResourceXDeferredSettlement) == 160,
+StaticAssertDecl(sizeof(ClusterPcmResourceXDeferredSettlement) == 152,
 				 "Resource-X deferred settlement must remain bounded");
-StaticAssertDecl(sizeof(ClusterPcmResourceXMasterState) == 51344,
+StaticAssertDecl(sizeof(ClusterPcmResourceXSettlementRetry) == 328,
+				 "Resource-X settlement retry must remain bounded");
+StaticAssertDecl(sizeof(ClusterPcmResourceXMasterState) == 51328,
 				 "D4 Resource-X master state must bind object generation");
 
 typedef struct ClusterPcmShared {
@@ -1914,6 +1922,31 @@ static bool
 pcm_resource_x_source_settlement_ack_matches_retained(const ResourceXDecodedFrame *ack,
 													  const ResourceXDecodedFrame *retained);
 
+/* Compact only the local encoder's output. Check the omitted bytes before
+ * retaining it so a future header change cannot silently lose information. */
+static bool
+pcm_resource_x_compact_settlement(uint8 *wire, Size wire_bytes, uint8 outcome)
+{
+	const uint8 fixed[PCM_SETTLEMENT_FIXED_BYTES] = {outcome};
+
+	if (memcmp(wire + PCM_SETTLEMENT_OUTCOME_OFFSET, fixed, sizeof(fixed)) != 0)
+		return false;
+	memmove(wire + PCM_SETTLEMENT_OUTCOME_OFFSET, wire + PCM_SETTLEMENT_AUTHORITY_OFFSET,
+			wire_bytes - PCM_SETTLEMENT_AUTHORITY_OFFSET);
+	return true;
+}
+
+static void
+pcm_resource_x_expand_settlement(uint8 *wire, Size wire_bytes, const uint8 *retained, uint8 outcome)
+{
+	const uint8 fixed[PCM_SETTLEMENT_FIXED_BYTES] = {outcome};
+
+	memcpy(wire, retained, PCM_SETTLEMENT_OUTCOME_OFFSET);
+	memcpy(wire + PCM_SETTLEMENT_OUTCOME_OFFSET, fixed, sizeof(fixed));
+	memcpy(wire + PCM_SETTLEMENT_AUTHORITY_OFFSET, retained + PCM_SETTLEMENT_OUTCOME_OFFSET,
+		   wire_bytes - PCM_SETTLEMENT_AUTHORITY_OFFSET);
+}
+
 static bool
 pcm_resource_x_settlement_retry_decode_locked(struct GrdEntry *entry,
 											  const ClusterPcmResourceXMasterState *state,
@@ -1923,6 +1956,7 @@ pcm_resource_x_settlement_retry_decode_locked(struct GrdEntry *entry,
 	ClusterPcmResourceXSettlementRetry empty = { 0 };
 	ResourceXWireReject reject;
 	ResourceXDecodedFrame decoded;
+	uint8 wire[RESOURCE_X_PROOF_V1_BYTES];
 
 	if (retry->generation == UINT64_MAX || retry->pending > 1 || retry->running > 1
 		|| memcmp(retry->reserved, empty.reserved, sizeof(retry->reserved)) != 0)
@@ -1930,10 +1964,11 @@ pcm_resource_x_settlement_retry_decode_locked(struct GrdEntry *entry,
 	if (retry->generation == 0) {
 		return memcmp(retry, &empty, sizeof(empty)) == 0;
 	}
+	pcm_resource_x_expand_settlement(wire, sizeof(wire), retry->payload, RESOURCE_X_OUTCOME_NONE);
 	if ((!retry->pending && retry->running) || retry->master < 0
 		|| retry->master >= RESOURCE_X_PROTOCOL_NODE_LIMIT || retry->peer_generation == 0
-		|| !cluster_resource_x_wire_decode(RESOURCE_X_MSG_BLOCK_TO_N, retry->payload,
-										   sizeof(retry->payload), &decoded, &reject)
+		|| !cluster_resource_x_wire_decode(RESOURCE_X_MSG_BLOCK_TO_N, wire,
+										   sizeof(wire), &decoded, &reject)
 		|| decoded.kind != RESOURCE_X_WIRE_SOURCE_SETTLEMENT_V2
 		|| !BufferTagsEqual(&decoded.common.logical_assertion.resource, &entry->tag))
 		return false;
@@ -24413,16 +24448,17 @@ source_prepare_done:
 			|| !pcm_resource_x_settlement_retry_decode_locked(entry, state, NULL)
 			|| !cluster_resource_x_wire_encode(RESOURCE_X_MSG_BLOCK_TO_N, &canonical, payload,
 											   sizeof(payload), &length, &reject)
-			|| length != sizeof(payload))
+			|| length != sizeof(payload)
+			|| !pcm_resource_x_compact_settlement(payload, sizeof(payload), RESOURCE_X_OUTCOME_NONE))
 			result = RESOURCE_X_APPLY_STALE;
 		else if (result == RESOURCE_X_APPLY_DUPLICATE && retry->generation != 0
 				 && (retry->master != authenticated_master_node
-					 || memcmp(retry->payload, payload, sizeof(payload)) != 0))
+					 || memcmp(retry->payload, payload, sizeof(retry->payload)) != 0))
 			result = RESOURCE_X_APPLY_STALE;
 		else if (retry->running
 				 || (retry->pending
 					 && (retry->master != authenticated_master_node
-						 || memcmp(retry->payload, payload, sizeof(payload)) != 0)))
+						 || memcmp(retry->payload, payload, sizeof(retry->payload)) != 0)))
 			result = RESOURCE_X_APPLY_BAD_STATE;
 		else if (result == RESOURCE_X_APPLY_DUPLICATE
 				 && state->holder_status_intent.slot.state != RESOURCE_X_INTENT_SLOT_EMPTY) {
@@ -24450,7 +24486,7 @@ source_prepare_done:
 			retry->master = authenticated_master_node;
 			retry->peer_generation = peer_generation;
 			retry->pending = retry->running = 1;
-			memcpy(retry->payload, payload, sizeof(payload));
+			memcpy(retry->payload, payload, sizeof(retry->payload));
 			*claim_out = retry->generation;
 		}
 	}
@@ -28344,10 +28380,13 @@ pcm_resource_x_deferred_settlement_decode_locked(const ClusterPcmResourceXMaster
 {
 	const ClusterPcmResourceXDeferredSettlement *pending = &state->deferred_settlement;
 	ResourceXWireReject reject = RESOURCE_X_WIRE_REJECT_NONE;
+	uint8 wire[RESOURCE_X_SHORT_V1_BYTES];
 
-	return pending->present == 1
-		   && cluster_resource_x_wire_decode(RESOURCE_X_MSG_SETTLEMENT_OR_RELEASE, pending->payload,
-											 sizeof(pending->payload), out, &reject)
+	if (pending->present != 1)
+		return false;
+	pcm_resource_x_expand_settlement(wire, sizeof(wire), pending->payload, RESOURCE_X_OUTCOME_OK);
+	return cluster_resource_x_wire_decode(RESOURCE_X_MSG_SETTLEMENT_OR_RELEASE, wire,
+										  sizeof(wire), out, &reject)
 		   && pcm_resource_x_install_settlement_valid(out, pending->authenticated_sender);
 }
 
@@ -28445,6 +28484,7 @@ pcm_resource_x_deferred_settlement_keep_locked(ClusterPcmResourceXMasterState *s
 	ClusterPcmResourceXDeferredSettlement candidate = { 0 };
 	ResourceXDecodedFrame normalized = *settlement;
 	ResourceXWireReject reject = RESOURCE_X_WIRE_REJECT_NONE;
+	uint8 wire[RESOURCE_X_SHORT_V1_BYTES];
 	int32 head_node = -1;
 	uint16 bytes = 0;
 
@@ -28463,10 +28503,11 @@ pcm_resource_x_deferred_settlement_keep_locked(ClusterPcmResourceXMasterState *s
 		return RESOURCE_X_APPLY_STALE;
 	normalized.common.sender_connection_generation = PGRAC_RESOURCE_X_RETAINED_SENDER_GENERATION;
 	if (!cluster_resource_x_wire_encode(RESOURCE_X_MSG_SETTLEMENT_OR_RELEASE, &normalized,
-										candidate.payload, sizeof(candidate.payload), &bytes,
-										&reject)
-		|| bytes != sizeof(candidate.payload))
+										wire, sizeof(wire), &bytes, &reject)
+		|| bytes != sizeof(wire)
+		|| !pcm_resource_x_compact_settlement(wire, sizeof(wire), RESOURCE_X_OUTCOME_OK))
 		return RESOURCE_X_APPLY_INVALID;
+	memcpy(candidate.payload, wire, sizeof(candidate.payload));
 	candidate.authenticated_sender = requester_node;
 	candidate.present = 1;
 	if (state->deferred_settlement.present != 0)

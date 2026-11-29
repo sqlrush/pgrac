@@ -524,7 +524,7 @@ cluster_lms_wakeup(int worker_id)
 #define FAKE_PCM_HEADER_BYTES 2097152
 #endif
 #define FAKE_PCM_ENTRY_BYTES 1456
-#define FAKE_PCM_MASTER_STATE_BYTES 51344
+#define FAKE_PCM_MASTER_STATE_BYTES 51328
 StaticAssertDecl(sizeof(struct StopPcmEntryLayout) == FAKE_PCM_ENTRY_BYTES,
 				 "negative fixture field offsets must match the generated original entry");
 
@@ -12059,6 +12059,14 @@ UT_TEST(test_resource_x_early_install_notice_is_bookkeeping_until_source_proof)
 		notice.body.install_settlement.terminal_state = RESOURCE_X_SETTLEMENT_TERMINAL_INSTALLED;
 		if (mismatch)
 			notice.body.install_settlement.source_proof_crc32c++;
+		wrong = notice;
+		wrong.common.outcome = RESOURCE_X_OUTCOME_DUPLICATE;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_install_settlement_exact(&wrong, 2, &snapshot),
+					 RESOURCE_X_APPLY_INVALID);
+		wrong = notice;
+		wrong.common.flags = RESOURCE_X_COMMON_FLAG_REMOTE_ADMISSION;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_install_settlement_exact(&wrong, 2, &snapshot),
+					 RESOURCE_X_APPLY_INVALID);
 		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_install_settlement_exact(&notice, 2, &snapshot),
 					 RESOURCE_X_APPLY_APPLIED);
 		UT_ASSERT_EQ(snapshot.phase, RESOURCE_X_MASTER_WAIT_BLOCKERS);
@@ -17463,6 +17471,46 @@ check_resource_x_source_settlement_drains_only_the_exact_retained_pair(bool dele
 			UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_settlement_receive_snapshot_exact(
 							 &retry_ref, &received, &peer, &peer_generation),
 						 RESOURCE_X_APPLY_APPLIED);
+		}
+		{
+			uint8 expected[RESOURCE_X_PROOF_V1_BYTES], replay[RESOURCE_X_PROOF_V1_BYTES];
+			uint16 expected_bytes, replay_bytes;
+			const Size prefix = offsetof(ResourceXWireCommonV1, outcome);
+			char *stored_crc = NULL;
+			unsigned matches = 0;
+
+			/* The retained sender is normalized before computing the original CRC. */
+			stale = settlement;
+			stale.common.sender_connection_generation = 1;
+			UT_ASSERT(cluster_resource_x_wire_encode(RESOURCE_X_MSG_BLOCK_TO_N, &stale, expected,
+													 sizeof(expected), &expected_bytes, &reject));
+			UT_ASSERT(cluster_resource_x_wire_decode(RESOURCE_X_MSG_BLOCK_TO_N, expected,
+													 expected_bytes, &stale, &reject));
+			UT_ASSERT_EQ(received.common.semantic_crc32c, stale.common.semantic_crc32c);
+			UT_ASSERT(cluster_resource_x_wire_encode(RESOURCE_X_MSG_BLOCK_TO_N, &received, replay,
+													 sizeof(replay), &replay_bytes, &reject));
+			UT_ASSERT_EQ(expected_bytes, sizeof(expected));
+			UT_ASSERT_EQ(replay_bytes, sizeof(replay));
+			UT_ASSERT_EQ(memcmp(expected, replay, sizeof(expected)), 0);
+			UT_ASSERT_EQ(peer, 0);
+			UT_ASSERT_EQ(peer_generation, 61);
+
+			/* A damaged retained CRC must survive expansion and fail decoding. */
+			for (Size off = 0; off + prefix <= fake_pcm_header_requested_size; off++) {
+				if (memcmp(fake_pcm_header.data + off, expected, prefix) == 0) {
+					stored_crc = fake_pcm_header.data + off
+								 + offsetof(ResourceXWireCommonV1, semantic_crc32c);
+					matches++;
+				}
+			}
+			UT_ASSERT_EQ(matches, 1);
+			if (matches == 1) {
+				*stored_crc ^= 1;
+				UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_settlement_receive_snapshot_exact(
+								 &retry_ref, &received, &peer, &peer_generation),
+							 RESOURCE_X_APPLY_STALE);
+				*stored_crc ^= 1;
+			}
 		}
 		UT_ASSERT_EQ(gcs_block_resource_x_source_settlement_ingress(&env, &settlement, 61),
 					 RESOURCE_X_APPLY_BAD_STATE);
