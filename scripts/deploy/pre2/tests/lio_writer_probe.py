@@ -1,7 +1,8 @@
 """Lab scratch witness: keep one FD open across an externally owned drain.
 
 Author: SqlRush <sqlrush@gmail.com>
-This test tool reports native write/flush results, never isolation authority.
+Use --read-marker ROUTE SERIAL to read the existing restart marker on the scratch
+LUN without opening it for writing. ROUTE SERIAL runs the held-writer probe.
 It does not revoke routes, alter recovery timeouts, reopen a device or retry I/O.
 """
 
@@ -19,6 +20,7 @@ import uuid
 
 PAGE = 4096
 OFFSET = 524288
+MARKER_OFFSET = 262144
 SCRATCH_BYTES = 1 << 30
 
 
@@ -72,10 +74,11 @@ def serve_fd(fd, commands, output, identity):
             sequence += 1
 
 
-def open_scratch(route, serial):
+def open_scratch(route, serial, *, read_only=False):
     check_request(route, serial)
+    hostname = socket.gethostname()
     if (sys.platform != "linux" or os.geteuid() != 0
-            or not re.fullmatch(r"lima-pgrac-lab4-node[0-3]", socket.gethostname())):
+            or not re.fullmatch(r"lima-pgrac-lab4-node[0-3]", hostname)):
         raise ValueError("LAB_NATIVE_OWNER_REQUIRED")
     path = Path(route).resolve(strict=True)
     before = path.stat(follow_symlinks=False)
@@ -98,7 +101,8 @@ def open_scratch(route, serial):
             or any(Path(line.split()[0]).resolve() == path
                    for line in Path("/proc/swaps").read_text().splitlines()[1:])):
         raise ValueError("LAB_SCRATCH_IN_USE_OR_MISMATCH")
-    fd = os.open(path, os.O_RDWR | os.O_DIRECT | os.O_DSYNC | os.O_NOFOLLOW | os.O_CLOEXEC)
+    access = os.O_RDONLY if read_only else os.O_RDWR | os.O_DSYNC
+    fd = os.open(path, access | os.O_DIRECT | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         after = os.fstat(fd)
         if ((before.st_dev, before.st_ino, before.st_rdev) !=
@@ -108,24 +112,47 @@ def open_scratch(route, serial):
         start_ticks = int(process[process.rindex(")") + 2:].split()[19])
         identity = dict(pid=os.getpid(), start_ticks=start_ticks,
                         boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
-                        hostname=socket.gethostname(), route=route, device=str(path),
+                        hostname=hostname, route=route, device=str(path),
                         serial=serial, major=major, minor=minor, inode=after.st_ino,
-                        open_flags="O_RDWR|O_DIRECT|O_DSYNC|O_NOFOLLOW|O_CLOEXEC")
+                        open_flags=("O_RDONLY|O_DIRECT|O_NOFOLLOW|O_CLOEXEC" if read_only else
+                                    "O_RDWR|O_DIRECT|O_DSYNC|O_NOFOLLOW|O_CLOEXEC"))
         return fd, identity
     except BaseException:
         os.close(fd)
         raise
 
 
+def read_marker(fd, identity):
+    target = identity["route"].split("-iscsi-", 1)[1].removesuffix("-lun-4")
+    generation = target.rsplit(":", 1)[1]
+    expected = f"PGRAC EMPTY LAB SCRATCH {generation} NODE0 DIRECT IO\n".encode().ljust(PAGE, b"\0")
+    with mmap.mmap(-1, PAGE) as page:
+        count = os.preadv(fd, [page], MARKER_OFFSET)
+        if count != PAGE or page[:] != expected:
+            raise ValueError("LAB_MARKER_MISMATCH")
+    return dict(node=int(identity["hostname"][-1]), operation="read", direct=True, dsync=False,
+                fsync=False, target=target, serial=identity["serial"], offset=MARKER_OFFSET,
+                bytes=count, readback_matches=True, boot_id=identity["boot_id"])
+
+
 def main():
-    if len(sys.argv) != 3:
+    marker = sys.argv[1:2] == ["--read-marker"]
+    if len(sys.argv) != (4 if marker else 3):
         return 2
     try:
-        fd, identity = open_scratch(sys.argv[1], sys.argv[2])
+        fd, identity = open_scratch(*sys.argv[-2:], read_only=marker)
     except Exception:
         print(json.dumps(dict(event="REFUSED", reason="LAB_SCRATCH_UNPROVEN")), flush=True)
         return 2
     try:
+        if marker:
+            try:
+                record = read_marker(fd, identity)
+            except (OSError, ValueError):
+                print(json.dumps(dict(event="REFUSED", reason="LAB_MARKER_UNPROVEN")), flush=True)
+                return 1
+            print(json.dumps(record), flush=True)
+            return 0
         return serve_fd(fd, sys.stdin, sys.stdout, identity)
     finally:
         os.close(fd)
