@@ -12,6 +12,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 if importlib.util.find_spec("lio_writer_probe") is not None:
@@ -84,7 +85,60 @@ class HeldWriterTests(unittest.TestCase):
         self.assertEqual(events[0]["operation"], "pwrite")
         self.assertEqual(events[0]["errno"], errno.EBADF)
         self.assertEqual(events[0]["sequence"], 0)
+        self.assertLessEqual(events[0]["pwrite_started_monotonic_ns"], events[0]["monotonic_ns"])
         self.assertNotIn("write_excluded", events[0])
+
+    def test_denial_timer_starts_after_write_command_and_before_pwrite(self):
+        clock = 100
+        write = os.pwrite
+
+        def release_command():
+            nonlocal clock
+            clock = 5000
+
+        def write_or_deny(fd, page, offset):
+            nonlocal clock
+            if clock == 5000:
+                clock += 17
+                raise OSError(errno.EIO, "refused write")
+            return write(fd, page, offset)
+
+        with patch.object(probe.time, "monotonic_ns", side_effect=lambda: clock), \
+             patch.object(probe.os, "pwrite", side_effect=write_or_deny) as writes:
+            code, events = self.run_probe(CommandStream("WRITE\n", release_command))
+        self.assertEqual(code, 1)
+        self.assertEqual(writes.call_count, 2)
+        self.assertEqual([e["event"] for e in events], ["READY", "IO_ERROR"])
+        self.assertEqual(events[0]["monotonic_ns"], 100)
+        self.assertEqual(events[1]["pwrite_started_monotonic_ns"], 5000)
+        self.assertEqual(events[1]["monotonic_ns"], 5017)
+
+    def test_flush_error_does_not_report_a_denied_pwrite_interval(self):
+        with patch.object(probe.os, "fsync", side_effect=OSError(errno.EIO, "flush failed")):
+            code, events = self.run_probe(io.StringIO("WRITE\n"))
+        self.assertEqual(code, 1)
+        self.assertEqual(len(events), 1)
+        self.assertEqual((events[0]["event"], events[0]["operation"]), ("IO_ERROR", "fsync"))
+        self.assertNotIn("pwrite_started_monotonic_ns", events[0])
+
+    def test_output_error_while_reporting_a_short_write_cannot_witness_denial(self):
+        class ShortWriteLog(io.StringIO):
+            def write(self, line):
+                if json.loads(line)["event"] == "IO_INCOMPLETE":
+                    raise OSError(errno.EIO, "log write failed")
+                return super().write(line)
+
+        self.out = ShortWriteLog()
+        write = os.pwrite
+
+        def short_second(fd, data, offset):
+            return write(fd, data[:512] if self.out.tell() else data, offset)
+
+        with patch.object(probe.os, "pwrite", side_effect=short_second):
+            with self.assertRaises(OSError) as caught:
+                self.run_probe(io.StringIO("WRITE\n"))
+        self.assertEqual(caught.exception.errno, errno.EIO)
+        self.assertEqual([json.loads(s)["event"] for s in self.out.getvalue().splitlines()], ["READY"])
 
     def test_invalid_command_does_not_issue_another_write(self):
         code, events = self.run_probe(io.StringIO("REOPEN\nWRITE\n"))

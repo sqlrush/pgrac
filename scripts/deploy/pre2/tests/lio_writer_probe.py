@@ -44,16 +44,20 @@ def serve_fd(fd, commands, output, identity):
         sequence = 0
         while True:
             page[:] = (f"PGRAC LAB SCRATCH HELD FD sequence={sequence}\n".encode()).ljust(PAGE, b"\0")
-            operation = "pwrite"
+            write_started = time.monotonic_ns()
             try:
                 count = os.pwrite(fd, page, OFFSET)
-                if count != PAGE:
-                    emit("IO_INCOMPLETE", sequence=sequence, operation=operation, bytes=count)
-                    return 1
-                operation = "fsync"
+            except OSError as error:
+                emit("IO_ERROR", sequence=sequence, operation="pwrite", errno=error.errno,
+                     pwrite_started_monotonic_ns=write_started)
+                return 1
+            if count != PAGE:
+                emit("IO_INCOMPLETE", sequence=sequence, operation="pwrite", bytes=count)
+                return 1
+            try:
                 os.fsync(fd)
             except OSError as error:
-                emit("IO_ERROR", sequence=sequence, operation=operation, errno=error.errno)
+                emit("IO_ERROR", sequence=sequence, operation="fsync", errno=error.errno)
                 return 1
             emit("READY" if sequence == 0 else "WROTE", sequence=sequence, bytes=count,
                  offset=OFFSET)

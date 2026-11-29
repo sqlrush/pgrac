@@ -76,6 +76,32 @@ class HeldWriterReadbackTests(unittest.TestCase):
                 self.save(traces)
                 self.refuses()
 
+    def test_timed_readback_measures_only_the_denied_attempt(self):
+        ready, denied = self.traces[3]
+        ready["monotonic_ns"] = 100
+        denied.update(pwrite_started_monotonic_ns=5000, monotonic_ns=5017)
+        self.save(self.traces)
+        result = self.check("--require-denial-timing")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines()[-1], "node3 denied pwrite elapsed_ns=17")
+
+    def test_legacy_events_prove_only_the_io_result(self):
+        self.traces[3][1].pop("pwrite_started_monotonic_ns", None)
+        self.save(self.traces)
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(result.stdout.splitlines()), 2)
+        self.refuses("--require-denial-timing")
+
+    def test_malformed_or_out_of_order_denial_timing_refuses_the_capture(self):
+        ready, denied = self.traces[3]
+        ready["monotonic_ns"], denied["monotonic_ns"] = 100, 5017
+        for value in (None, True, "5000", 5000.0, 99, 5018):
+            with self.subTest(value=value):
+                denied["pwrite_started_monotonic_ns"] = value
+                self.save(self.traces)
+                self.refuses()
+
     def test_requires_full_survivor_write_at_original_offset_and_clean_close(self):
         for index, change in ((0, {"bytes": 0}), (1, {"event": "IO_ERROR"}),
                               (1, {"offset": 0}), (1, {"bytes": 1}), (2, {"event": "WROTE"})):

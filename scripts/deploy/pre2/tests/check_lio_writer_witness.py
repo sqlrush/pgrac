@@ -51,11 +51,16 @@ def read_writer(directory, node, route, serial, denied):
 
     original = None
     last_time = 0
+    denied_elapsed = None
     with (directory / f"node{node}-writer.jsonl").open(encoding="utf-8") as stream:
         for required in expected:
             row = json.loads(stream.readline(), object_pairs_hook=unique_fields)
-            if not isinstance(row, dict) or row.keys() != required.keys() | {
-                    "identity", "monotonic_ns", "realtime_ns"}:
+            if not isinstance(row, dict):
+                raise ValueError(f"expected writer record for node{node}")
+            fields = row.keys()
+            if denied and required["event"] == "IO_ERROR":
+                fields = fields - {"pwrite_started_monotonic_ns"}
+            if fields != required.keys() | {"identity", "monotonic_ns", "realtime_ns"}:
                 raise ValueError(f"unexpected fields for node{node} {required['event']}")
             for key, value in required.items():
                 if type(row[key]) is not type(value) or row[key] != value:
@@ -68,10 +73,15 @@ def read_writer(directory, node, route, serial, denied):
             timestamp = row["monotonic_ns"]
             if type(timestamp) is not int or timestamp <= 0 or timestamp < last_time:
                 raise ValueError(f"node{node} writer sequence has inconsistent local times")
+            if "pwrite_started_monotonic_ns" in row:
+                start = row["pwrite_started_monotonic_ns"]
+                if type(start) is not int or not last_time <= start <= timestamp:
+                    raise ValueError(f"node{node} denied pwrite start lies outside the writer sequence")
+                denied_elapsed = timestamp - start
             last_time = timestamp
         if stream.read(1):
             raise ValueError(f"node{node} has an extra writer event")
-    return original["boot_id"]
+    return original["boot_id"], denied_elapsed
 
 
 def main():
@@ -79,18 +89,24 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("--route", required=True)
     parser.add_argument("--serial", required=True)
+    parser.add_argument("--require-denial-timing", action="store_true",
+                        help="require and report the writer-local interval from pwrite entry to its EIO record")
     args = parser.parse_args()
     try:
         check_request(args.route, args.serial)
-        victim_boot = read_writer(args.directory, 3, args.route, args.serial, denied=True)
-        survivor_boot = read_writer(args.directory, 0, args.route, args.serial, denied=False)
+        victim_boot, denied_elapsed = read_writer(args.directory, 3, args.route, args.serial, denied=True)
+        survivor_boot, _ = read_writer(args.directory, 0, args.route, args.serial, denied=False)
         if victim_boot == survivor_boot:
             raise ValueError("two distinct guest boots required")
+        if args.require_denial_timing and denied_elapsed is None:
+            raise ValueError("node3 capture lacks the start time of the denied pwrite")
     except (OSError, ValueError) as error:
         parser.exit(1, f"scratch-writer readback refused: {error}\n")
 
     print("node3 pwrite EIO")
     print(f"node0 pwrite {PAGE} bytes and fsync succeeded")
+    if args.require_denial_timing:
+        print(f"node3 denied pwrite elapsed_ns={denied_elapsed}")
 
 
 if __name__ == "__main__":
