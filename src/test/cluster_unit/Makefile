@@ -12541,14 +12541,14 @@ test_cluster_undo_block0: test_cluster_undo_block0.c unit_test.h \
 
 # Spec 8.4A Candidate-2: the fixture includes the exact current owner source
 # so it can pin private key/phase invariants without exporting test-only ABI.
-# The fixture includes the current owner and links the real pure retention
-# predicate. Other adjacent seams are stubbed, so their production objects are
-# compile prerequisites only; linking them would create duplicate definitions.
+# Link the allocator entry points and the retention predicate. The fixture
+# supplies the storage, WAL and cache-notification boundaries.
 test_cluster_undo_block0_current: test_cluster_undo_block0_current.c unit_test.h \
 		$(srcdir)/test_cluster_segment_current_retained.inc $(CLUSTER_UNDO_RETENTION_O) \
 		$(CLUSTER_UNDO_BLOCK0_CURRENT_O) $(CLUSTER_UNDO_BLOCK0_O) \
 		$(CLUSTER_UNDO_BLOCK0_RESIDENT_O) $(CLUSTER_GES_REPLY_WAIT_O) $(CLUSTER_GES_O)
-	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(CLUSTER_UNDO_RETENTION_O) \
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(CLUSTER_UNDO_RETENTION_O) $(CLUSTER_UNDO_ALLOC_TEST_O) \
+		$(CLUSTER_UNDO_TEST_GC_SECTIONS) \
 		$(top_builddir)/src/common/libpgcommon_srv.a \
 		$(CLUSTER_UNIT_PORT_LIBS) -o $@
 
