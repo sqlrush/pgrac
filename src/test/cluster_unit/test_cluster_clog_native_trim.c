@@ -4,13 +4,14 @@
 #include "storage/lwlock.h"
 static bool trim_count_holds;
 static bool trim_open_error;
+static bool trim_read_error;
 static LWLock *trim_control_lock(void);
 static void trim_error_reset(void);
 int trim_snapshot_open(const char *, int);
 #undef XactSLRULock
 #define XactSLRULock trim_control_lock()
 #define SLRU_FIXTURE_COUNT_HOLDOFF() trim_count_holds
-#define SLRU_FIXTURE_ERROR_LOCKS() (!io_held || control_held)
+#define SLRU_FIXTURE_ERROR_LOCKS() (!io_held || control_held || trim_read_error)
 #define SLRU_FIXTURE_ERROR_RESET() trim_error_reset()
 #define SLRU_FIXTURE_OPEN trim_snapshot_open
 #define CLOG_MANAGED_MAIN trim_managed_fixture_main
@@ -81,6 +82,9 @@ static bool trim_current(const ClusterControlNativeFileBorrowV2 *borrow)
 }
 static bool trim_release(ClusterControlNativeFileBorrowV2 *borrow)
 {
+	UT_ASSERT(control_held && !io_held);
+	if (trim_read_error)
+		UT_ASSERT_EQ(InterruptHoldoffCount, 0);
 	UT_ASSERT_EQ(borrow->private_self, (uintptr_t)borrow);
 	trim_releases++; memset(borrow, 0, sizeof(*borrow)); return true;
 }
@@ -264,6 +268,72 @@ UT_TEST(actual_error_zero_holdoff_releases_only_the_new_family_lock)
 		UT_ASSERT_EQ(inserts + writes, 0); trim_finish();
 	}
 }
+
+static void
+trim_fail_during_read(void)
+{
+	trim_read_error = true;
+	ereport(ERROR, (errcode(ERRCODE_IO_ERROR), errmsg("injected cold CLOG read error")));
+}
+
+static bool
+trim_fail_before_install(const ClusterControlNativeFileBorrowV2 *borrow)
+{
+	bool current = trim_current(borrow);
+
+	if (io_held)
+	{
+		UT_ASSERT(control_held && states[0] == SLRU_PAGE_READ_IN_PROGRESS);
+		trim_fail_during_read();
+	}
+	return current;
+}
+
+UT_TEST(cold_read_error_retires_reservation_before_returning_file_borrow)
+{
+	uint8 payload[BLCKSZ] = {1};
+
+	for (unsigned fault = 0; fault < 2; fault++)
+	{
+		PGAlignedBlock before;
+
+		trim_reset(true, 7, 3 * 32768 + 101);
+		trim_disk(FullTransactionIdFromEpochAndXid(7, 3 * 32768), payload);
+		before = page;
+		if (fault == 0)
+			managed_read_hook = trim_fail_during_read;
+		else
+			ctl.clog_native_current = trim_fail_before_install;
+		UT_ASSERT(!trim_run());
+		UT_ASSERT(trim_read_error);
+		UT_ASSERT_EQ(reads, fault == 0 ? 1 : 3);
+		UT_ASSERT_EQ(states[0], SLRU_PAGE_EMPTY);
+		UT_ASSERT(!io_held && !control_held && !dirty[0]);
+		UT_ASSERT_EQ(InterruptHoldoffCount, 0);
+		UT_ASSERT_EQ(cached_bindings[0].identity.format_id, 0);
+		UT_ASSERT(!identities[0].identity.birth_observed);
+		UT_ASSERT_EQ(memcmp(&before, &page, sizeof(page)), 0);
+		UT_ASSERT_EQ(trim_borrows, 1);
+		UT_ASSERT_EQ(trim_releases, 1);
+		UT_ASSERT_EQ(closes, 1);
+		UT_ASSERT_EQ(inserts + writes, 0);
+
+		managed_read_hook = NULL;
+		trim_read_error = false;
+		ctl.clog_native_current = trim_current;
+		if (!io_held && states[0] == SLRU_PAGE_EMPTY)
+		{
+			UT_ASSERT(trim_run());
+			UT_ASSERT_EQ(states[0], SLRU_PAGE_VALID);
+			UT_ASSERT_EQ(memcmp(page.data, payload, BLCKSZ), 0);
+			UT_ASSERT_EQ(trim_borrows, 2);
+			UT_ASSERT_EQ(trim_releases, 2);
+			UT_ASSERT_EQ(closes, 2);
+			UT_ASSERT_EQ(InterruptHoldoffCount, 0);
+		}
+		trim_finish();
+	}
+}
 static void trim_creation_reset(bool shared, bool bootstrap)
 {
 	uint8 payload[BLCKSZ] = {1};
@@ -340,7 +410,7 @@ int main(void)
 	strlcpy(directory, "/tmp/pgrac-clog-trim-XXXXXX", sizeof(directory));
 	if (mkdtemp(directory) == NULL) abort();
 	snprintf(filename, sizeof(filename), "%s/0000", directory);
-	UT_PLAN(11);
+	UT_PLAN(12);
 	UT_RUN(nonshared_exact_full_cut_preserves_prefix_and_writes_native_frame);
 	UT_RUN(shared_exact_cut_is_readonly_and_nonzero_suffix_stays_closed);
 	UT_RUN(equal_raw_page_from_other_epoch_never_trims_or_certifies_unused);
@@ -352,5 +422,6 @@ int main(void)
 	UT_RUN(original_creation_child_verifies_boot_suffix_without_mutation_or_wal);
 	UT_RUN(creation_mode_requires_original_private_request_and_exact_table);
 	UT_RUN(creation_rechecks_table_and_refuses_nonzero_suffix_without_erasing_it);
+	UT_RUN(cold_read_error_retires_reservation_before_returning_file_borrow);
 	rmdir(directory); UT_DONE(); return ut_failed_count != 0;
 }

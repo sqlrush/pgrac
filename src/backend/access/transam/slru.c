@@ -1538,6 +1538,7 @@ SlruReadClogPage(SlruCtl ctl, int slotno, int pageno, int fd,
 	ClusterClogPageIdentityV2 observed;
 	PGAlignedBlock payload;
 	bool ok = false;
+	volatile bool control_reacquired = false;
 
 	if (ctl == NULL || expected == NULL || fd < 0 || pageno < 0 || pageno >= 131072 ||
 		ctl->sync_handler != SYNC_HANDLER_CLOG || (shared = ctl->shared) == NULL ||
@@ -1593,27 +1594,34 @@ SlruReadClogPage(SlruCtl ctl, int slotno, int pageno, int fd,
 				held.st_ino == named.st_ino;
 		}
 		pgstat_report_wait_end();
+		LWLockAcquire(shared->ControlLock, LW_EXCLUSIVE);
+		control_reacquired = true;
+		if (shared->page_status[slotno] != SLRU_PAGE_READ_IN_PROGRESS ||
+			shared->page_number[slotno] != pageno || shared->page_dirty[slotno])
+			ok = false;
+#ifdef USE_PGRAC_CLUSTER
+		/* Recheck the borrow under ControlLock before publishing any bytes.
+		 * An ERROR here still belongs to this read's I/O reservation. */
+		if (ok && borrow != NULL)
+			ok = ctl->clog_native_current(borrow);
+#endif
 	}
 	PG_CATCH();
 	{
 		pgstat_report_wait_end();
-		LWLockAcquire(shared->ControlLock, LW_EXCLUSIVE);
+		if (!control_reacquired)
+			LWLockAcquire(shared->ControlLock, LW_EXCLUSIVE);
 		memset(&shared->clog_file_binding[slotno], 0, sizeof(ClusterClogFileBindingV2));
 		shared->page_status[slotno] = SLRU_PAGE_EMPTY;
+		/* ERROR cleared the holdoff for the I/O lock. Return the family
+		 * lock to the caller with the usual post-ERROR holdoff count. */
+		HOLD_INTERRUPTS();
 		LWLockRelease(&shared->buffer_locks[slotno].lock);
+		if (!control_reacquired)
+			RESUME_INTERRUPTS();
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
-	LWLockAcquire(shared->ControlLock, LW_EXCLUSIVE);
-	if (shared->page_status[slotno] != SLRU_PAGE_READ_IN_PROGRESS ||
-		shared->page_number[slotno] != pageno || shared->page_dirty[slotno])
-		ok = false;
-#ifdef USE_PGRAC_CLUSTER
-	/* Reacquiring ControlLock can wait. Validate the original table borrow
-	 * at installation, while the payload is still private. */
-	if (ok && borrow != NULL)
-		ok = ctl->clog_native_current(borrow);
-#endif
 	if (ok)
 	{
 		memcpy(shared->page_buffer[slotno], payload.data, BLCKSZ);
