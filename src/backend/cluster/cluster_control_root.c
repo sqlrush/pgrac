@@ -14259,30 +14259,34 @@ cluster_control_root_relmap_selection_reference_v4(ClusterControlRelmapSelection
 /* PREPARED still contains the original inventory as an immutable basis.
  * Check that basis and its named directory under the original selection.
  * The transition owner independently reads the outer registry and ROOT pair. */
+static bool control_debt_named_directory_v2(const char *path, int original_fd, int directory);
+
 static bool
 control_debt_directory_matches_v2(const char *original_path, int original_fd, int directory)
 {
-	struct stat used, held, named;
 	char path[MAXPGPATH];
 	int n = snprintf(path, sizeof(path), "%s/global", cluster_shared_data_dir);
 
 	return n > 0 && n < sizeof(path) && strcmp(path, original_path) == 0
-		&& fstat(directory, &used) == 0 && fstat(original_fd, &held) == 0
-		&& lstat(path, &named) == 0 && S_ISDIR(named.st_mode)
-		&& used.st_dev == held.st_dev && used.st_ino == held.st_ino
-		&& named.st_dev == held.st_dev && named.st_ino == held.st_ino;
+		&& control_debt_named_directory_v2(original_path, original_fd, directory);
+}
+
+static bool
+control_debt_selection_directory_v2(const ClusterControlRelmapSelectionV2 *s, int directory)
+{
+	return control_debt_directory_matches_v2(s->path, s->work.directory, directory);
 }
 
 bool
 cluster_control_debt_basis_current_v2(ClusterControlRelmapSelectionV2 *s, int directory)
 {
 	return control_relmap_live_v4(s) && cluster_cf_held_is_clusterwide(ExclusiveLock)
-		&& control_debt_directory_matches_v2(s->path, s->work.directory, directory)
+		&& control_debt_selection_directory_v2(s, directory)
 		&& storage_contract_check(s->work.expected.identity.storage_uuid, false) == CLUSTER_CONTROL_ROOT_OK_PRIMARY
 		&& cluster_cf_contract_load(DataDir) == CLUSTER_CF_CONTRACT_CROSSNODE_VERIFIED
 		&& control_file_dependencies_v4(&s->work.expected, &s->work) == CLUSTER_CONTROL_ROOT_OK_PRIMARY
 		&& control_file_registry_read_v4(&s->work, s->budget)
-		&& control_debt_directory_matches_v2(s->path, s->work.directory, directory)
+		&& control_debt_selection_directory_v2(s, directory)
 		&& control_relmap_live_v4(s) && cluster_cf_held_is_clusterwide(ExclusiveLock);
 }
 
@@ -16146,8 +16150,7 @@ cluster_control_debt_publish_selected_v2(ClusterControlDebtTransitionV2 *transit
 	ClusterControlDebtTransitionViewV2 view;
 
 	return cluster_control_root_debt_transition_get_v2(transition, &view)
-		&& control_debt_directory_matches_v2(view.selection->path,
-			view.selection->work.directory, directory)
+		&& control_debt_selection_directory_v2(view.selection, directory)
 		&& control_debt_publish_bound_v2(transition, directory, view.selection->path, budget);
 }
 

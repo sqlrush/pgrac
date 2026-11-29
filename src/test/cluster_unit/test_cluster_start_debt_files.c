@@ -99,6 +99,22 @@ cluster_control_debt_publish_selected_v2(ClusterControlDebtTransitionV2 *t, int 
 	return directory == store_global && control_debt_publish_bound_v2(t, directory, store_path, budget);
 }
 
+static char moved_directory[MAXPGPATH];
+
+void
+start_debt_files_move_directory(void)
+{
+	strlcpy(moved_directory, "/tmp/pgrac-debt-moved-XXXXXX", sizeof(moved_directory));
+	if (!mkdtemp(moved_directory) || rename(store_path, moved_directory) || mkdir(store_path, 0700))
+		abort();
+}
+
+void
+start_debt_files_restore_directory(void)
+{
+	if (rename(moved_directory, store_path)) abort();
+}
+
 void start_debt_files_reset(void) { reset_faults(); }
 void
 start_debt_files_counts(unsigned *r, unsigned *w, unsigned *s)

@@ -48,6 +48,7 @@ start_debt_files_read_step(void)
 {
 	unsigned fault = files_fault;
 	files_fault = 0;
+	if (fault == 8) start_debt_files_move_directory();
 	if (fault == 1) page_source_request_delta[2]++;
 	if (fault == 2) pg_re_throw();
 	if (fault == 3) page_pin_crc_delta++;
@@ -699,9 +700,32 @@ UT_TEST(prepare_rejects_reacquired_cf_and_propagates_after_read_error)
 	}
 }
 
+UT_TEST(original_start_refuses_if_selected_name_changes_during_readback)
+{
+	uint8 before[32], after[32];
+	unsigned reads, writes, syncs;
+	uint64 count;
+
+	files_begin();
+	count = start_debt_files_digest(before);
+	start_debt_files_reset();
+	files_fault = 8;
+	UT_ASSERT(!files_readback());
+	UT_ASSERT_EQ(files_fault, 0);
+	start_debt_files_restore_directory();
+	start_debt_files_counts(&reads, &writes, &syncs);
+	UT_ASSERT(reads > 0 && writes == 0 && syncs == 0);
+	UT_ASSERT_EQ(count, start_debt_files_digest(after));
+	UT_ASSERT(!memcmp(before, after, sizeof(before)));
+	UT_ASSERT(files_credential->failed && info.cluster_tx_start->revoked);
+	UT_ASSERT(!files_readback());
+	files_end();
+}
+
 int main(void)
 {
-	UT_PLAN(19);
+	UT_PLAN(20);
+	UT_RUN(original_start_refuses_if_selected_name_changes_during_readback);
 	UT_RUN(prepare_rejects_reacquired_cf_and_propagates_after_read_error);
 	UT_RUN(prepare_publishes_then_adopts_under_the_original_grant);
 	UT_RUN(prepare_refuses_stale_holder_before_writing_and_late_drift_keeps_debt);

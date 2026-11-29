@@ -160,9 +160,42 @@ UT_TEST(readback_owner_or_cf_change_during_io_refuses_without_repair)
 	}
 }
 
+UT_TEST(readback_requires_the_selected_directory_even_with_the_complete_file_set)
+{
+	static const char *const files[] = {"pgrac_control_root", "pgrac_control_root.bak",
+		"pgrac_recovery_registry"};
+	ClusterControlDebtTransitionV2 *t = publisher_begin(65, 1);
+	char path[] = "/tmp/pgrac-debt-other-XXXXXX";
+	ControlDebtWireImageV1 *observed = NULL;
+	int other, same;
+
+	UT_ASSERT(t && publisher_run(t));
+	same = open(store_path, O_RDONLY | O_DIRECTORY);
+	UT_ASSERT(same >= 0 && debt_readback_fixture_v2(t, same, RESTART_BUDGET));
+	UT_ASSERT(mkdtemp(path) != NULL);
+	other = open(path, O_RDONLY | O_DIRECTORY);
+	UT_ASSERT(other >= 0);
+	for (unsigned i = 0; i < lengthof(files); i++)
+		if (renameat(store_global, files[i], other, files[i])) abort();
+	/* The same two ROOT files and all immutable dependencies still validate. */
+	UT_ASSERT(control_debt_store_load_selected_v4(other, restart_after, sizeof(restart_after),
+		restart_storage, restart_system, RESTART_BUDGET, &observed));
+	control_debt_wire_destroy_v1(&observed);
+	reset_faults();
+	UT_ASSERT(!debt_readback_fixture_v2(t, other, RESTART_BUDGET));
+	UT_ASSERT_EQ(reads + writes + syncs, 0);
+	for (unsigned i = 0; i < lengthof(files); i++)
+		if (renameat(other, files[i], store_global, files[i])) abort();
+	UT_ASSERT_EQ(close(other), 0);
+	UT_ASSERT_EQ(rmdir(path), 0);
+	UT_ASSERT_EQ(close(same), 0);
+	publisher_end(&t);
+}
+
 int main(void)
 {
-	UT_PLAN(8);
+	UT_PLAN(9);
+	UT_RUN(readback_requires_the_selected_directory_even_with_the_complete_file_set);
 	UT_RUN(readback_requires_real_published_whole_pair_not_candidate);
 	UT_RUN(readback_keeps_all_batches_and_more_than_sixty_four_pages);
 	UT_RUN(readback_missing_last_page_or_basis_or_registry_never_falls_back);

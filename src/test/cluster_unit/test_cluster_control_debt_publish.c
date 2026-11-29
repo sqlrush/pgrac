@@ -112,7 +112,16 @@ static int publisher_rename(const char *a, const char *b, int severity)
 int cluster_node_id;
 #endif
 #include "test_cluster_control_debt_writer.inc"
+static bool control_debt_selection_directory_v2(const ClusterControlRelmapSelectionV2 *, int);
 #include "../../backend/cluster/cluster_control_debt_publish_v2.inc"
+
+/* The fixture supplies the selection's original pathname and held descriptor.
+ * Real descriptors and the production identity check cover name replacement. */
+static bool
+control_debt_selection_directory_v2(const ClusterControlRelmapSelectionV2 *selection, int directory)
+{
+	return selection && control_debt_named_directory_v2(store_path, store_global, directory);
+}
 #undef history_ranges_overlap
 #undef pg_fsync
 #undef durable_rename

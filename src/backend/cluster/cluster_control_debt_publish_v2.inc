@@ -24,6 +24,19 @@ typedef struct ControlDebtPublishWorkV2 {
 	int immutable;
 } ControlDebtPublishWorkV2;
 
+/* Compare directory identity, so a separately opened FD for the same
+ * directory is valid while an identical file set in another directory is not. */
+static bool
+control_debt_named_directory_v2(const char *path, int original_fd, int directory)
+{
+	struct stat used, held, named;
+
+	return fstat(directory, &used) == 0 && fstat(original_fd, &held) == 0
+		&& lstat(path, &named) == 0 && S_ISDIR(named.st_mode)
+		&& used.st_dev == held.st_dev && used.st_ino == held.st_ino
+		&& named.st_dev == held.st_dev && named.st_ino == held.st_ino;
+}
+
 static void
 control_debt_held_lwlock_v2(LWLock *lock, LWLockMode mode, void *held)
 {
@@ -226,7 +239,8 @@ cluster_control_root_debt_transition_readback_v2(const ClusterControlDebtTransit
 		|| !debt_add(&reserve, v.batch_count, sizeof(*t->batches), budget)
 		|| !debt_add(&reserve, v.batch_count, sizeof(*w->basis), budget)
 		|| fstat(global, &directory) || !S_ISDIR(directory.st_mode)
-		|| !debt_store_directory_safe(global))
+		|| !debt_store_directory_safe(global)
+		|| !control_debt_selection_directory_v2(v.selection, global))
 		return false;
 	w = calloc(1, sizeof(*w));
 	if (!w)
@@ -268,7 +282,8 @@ cluster_control_root_debt_transition_readback_v2(const ClusterControlDebtTransit
 				&& directory.st_ino == final_directory.st_ino
 				&& debt_store_directory_safe(global)
 				&& cluster_control_root_debt_transition_get_v2(t, &confirmed)
-				&& !memcmp(&v, &confirmed, sizeof(v));
+				&& !memcmp(&v, &confirmed, sizeof(v))
+				&& control_debt_selection_directory_v2(confirmed.selection, global);
 		}
 	}
 	PG_FINALLY();
