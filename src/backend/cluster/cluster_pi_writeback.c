@@ -82,6 +82,9 @@ typedef struct WritebackShared {
 		ClusterPiWritebackMessageV1 reply;
 		ClusterPiWritebackMessageV2 reply_v2;
 	};
+	/* Throttle waits across notice release/reacquisition for this exact slot revision. */
+	uint64 source_deferred_revision;
+	uint64 source_failure_revision;
 	TimestampTz source_started;
 	int32 bgwriter_procno;
 	int32 bgwriter_pid;
@@ -1976,7 +1979,9 @@ wb_source_tick(void)
 	TimestampTz started, now;
 	bool restart = false;
 	bool queued, claimed = false;
-	ClusterControlRootResult result;
+	bool trace_defer, trace_coverage;
+	const char *branch, *coverage_failure = NULL;
+	int result;
 	ResourceXApplyResult applied;
 	ResourceXDecodedFrame current, forward;
 	ResourceXWireReject reject;
@@ -1991,6 +1996,8 @@ wb_source_tick(void)
 	request = wb_shared->source_request;
 	started = wb_shared->source_started;
 	revision = wb_shared->inbound_revision;
+	trace_defer = cluster_trace_tx_identity && wb_shared->source_deferred_revision != revision;
+	trace_coverage = cluster_trace_tx_identity && wb_shared->source_failure_revision != revision;
 	queued = wb_shared->inbound_state == WB_QUEUED && wb_shared->inbound_pid == 0;
 	SpinLockRelease(&wb_shared->lock);
 	if (queued && wb_notice == NULL) {
@@ -2010,22 +2017,33 @@ wb_source_tick(void)
 	}
 	if (wb_notice == NULL || wb_notice->version != WB_LOCAL_SOURCE
 		|| wb_notice->revision != revision || wb_notice->pid != getpid()
-		|| wb_notice->owner != CurrentResourceOwner) return true;
+		|| wb_notice->owner != CurrentResourceOwner) {
+		branch = "notice_owner";
+		result = 0;
+		goto deferred;
+	}
 	if (!cluster_resource_x_wire_decode(RESOURCE_X_MSG_BLOCK_TO_N, request.forward,
-		sizeof(request.forward), &forward, &reject)) return true;
+		sizeof(request.forward), &forward, &reject)) {
+		branch = "forward_decode";
+		result = (int)reject;
+		goto deferred;
+	}
 	applied = cluster_pcm_lock_resource_x_source_coverage_snapshot_exact(&request.work, &current);
 	if (applied != RESOURCE_X_APPLY_APPLIED || memcmp(&forward, &current, sizeof(current)) != 0)
 		goto cancel;
 	if (wb_notice->inputs == NULL) {
+		branch = "inputs_begin";
 		result = cluster_wal_inputs_begin_v1(request.source.claim.identity.storage_uuid,
 			request.source.claim.identity.system_identifier, &wb_notice->inputs);
-		if (result == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT || result == CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE) return true;
+		if (result == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT || result == CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE) goto deferred;
 		if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY) goto retry;
 	}
+	branch = "inputs_resume";
 	result = cluster_wal_inputs_resume_v1(wb_notice->inputs);
 	if (result == CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE) goto wait;
 	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY) goto retry;
 	if (wb_notice->plan == NULL) {
+		branch = "contributions";
 		result = cluster_wal_inputs_contributions_v1(wb_notice->inputs, true,
 			&wb_notice->plan, &records, &detail);
 		wb_plan_rejected(result, detail, &request.work.request.logical_assertion.resource,
@@ -2034,11 +2052,19 @@ wb_source_tick(void)
 		if (result == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT) goto wait;
 		if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY) goto retry;
 	}
-	if (cluster_wal_inputs_revalidate_v1(wb_notice->inputs) != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+	branch = "inputs_revalidate";
+	result = cluster_wal_inputs_revalidate_v1(wb_notice->inputs);
+	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 		goto retry;
 	page = cluster_thread_recovery_fabric_page_plan_v1(wb_notice->plan);
-	if (page == NULL) goto retry;
-	applied = cluster_gcs_block_resource_x_source_coverage_capture(&request.work, &forward, page);
+	if (page == NULL) {
+		branch = "page_plan";
+		goto retry;
+	}
+	branch = "source_capture";
+	applied = cluster_gcs_block_resource_x_source_coverage_capture(&request.work, &forward, page,
+		trace_coverage ? &coverage_failure : NULL);
+	result = (int)applied;
 	if (applied == RESOURCE_X_APPLY_BAD_STATE || applied == RESOURCE_X_APPLY_LOCAL_WAIT) goto retry;
 	if (applied == RESOURCE_X_APPLY_STALE || applied == RESOURCE_X_APPLY_NOT_FOUND) goto cancel;
 	if (applied != RESOURCE_X_APPLY_APPLIED && applied != RESOURCE_X_APPLY_DUPLICATE) goto retry;
@@ -2047,9 +2073,15 @@ wb_source_tick(void)
 	(void)cluster_pcm_lock_resource_x_source_drain_complete_exact(&request.work, RESOURCE_X_APPLY_BAD_STATE);
 	goto done;
 wait:
-	if (wb_notice->inputs == NULL
-		|| cluster_wal_inputs_suspend_v1(wb_notice->inputs) == CLUSTER_CONTROL_ROOT_OK_PRIMARY)
-		return true;
+	if (wb_notice->inputs == NULL)
+		goto deferred;
+	{
+		ClusterControlRootResult suspended = cluster_wal_inputs_suspend_v1(wb_notice->inputs);
+		if (suspended == CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+			goto deferred;
+		branch = "inputs_suspend";
+		result = (int)suspended;
+	}
 retry:
 	restart = true;
 	goto done;
@@ -2068,16 +2100,49 @@ done:
 		if (!restart) memset(&wb_shared->source_request, 0, sizeof(wb_shared->source_request));
 	}
 	SpinLockRelease(&wb_shared->lock);
-	if (!restart) {
-		cluster_pcm_lock_resource_x_source_drain_content_released();
-		if (cluster_trace_tx_identity) {
-			now = GetCurrentTimestamp();
-			elog(LOG, "PGRAC_SOURCE_COVERAGE phase=END node=%d requester=%d sequence=" UINT64_FORMAT
-				 " attempt=" UINT64_FORMAT " result=%d plan_us=" INT64_FORMAT,
-				 cluster_node_id, request.work.request.logical_assertion.requester_node,
-				 request.work.request.assertion_sequence, request.work.attempt_generation,
-				 (int)applied, now >= started ? now - started : (int64)-1);
+	if (restart)
+		goto deferred;
+	cluster_pcm_lock_resource_x_source_drain_content_released();
+	if (cluster_trace_tx_identity) {
+		now = GetCurrentTimestamp();
+		elog(LOG, "PGRAC_SOURCE_COVERAGE phase=END node=%d requester=%d sequence=" UINT64_FORMAT
+			 " attempt=" UINT64_FORMAT " result=%d plan_us=" INT64_FORMAT,
+			 cluster_node_id, request.work.request.logical_assertion.requester_node,
+			 request.work.request.assertion_sequence, request.work.attempt_generation,
+			 (int)applied, now >= started ? now - started : (int64)-1);
+	}
+	return true;
+
+deferred:
+	/* A transient first wait must not mask a later image comparison failure.
+	 * These marks survive a requeue or bgwriter replacement, without changing
+	 * the parked request, local_revision or its RUNNING/QUEUED state. */
+	if (trace_defer || (trace_coverage && coverage_failure != NULL)) {
+		const BufferTag *tag = &request.work.request.logical_assertion.resource;
+		bool log = false;
+
+		SpinLockAcquire(&wb_shared->lock);
+		if (wb_shared->inbound_version == WB_LOCAL_SOURCE && wb_shared->inbound_revision == revision
+			&& (wb_shared->inbound_state == WB_RUNNING || wb_shared->inbound_state == WB_QUEUED)) {
+			if (wb_shared->source_deferred_revision != revision) {
+				wb_shared->source_deferred_revision = revision;
+				log = true;
+			}
+			if (coverage_failure != NULL && wb_shared->source_failure_revision != revision) {
+				wb_shared->source_failure_revision = revision;
+				log = true;
+			}
 		}
+		SpinLockRelease(&wb_shared->lock);
+		if (log)
+			elog(LOG, "PGRAC_SOURCE_COVERAGE phase=DEFER node=%d revision=" UINT64_FORMAT
+				 " requester=%d sequence=" UINT64_FORMAT " attempt=" UINT64_FORMAT
+				 " resource=%u/%u/%u/%u/%u action=%s branch=%s result=%d plan_detail=%d coverage=%s",
+				 cluster_node_id, revision, request.work.request.logical_assertion.requester_node,
+				 request.work.request.assertion_sequence, request.work.attempt_generation,
+				 tag->spcOid, tag->dbOid, tag->relNumber, tag->forkNum, tag->blockNum,
+				 restart ? "REQUEUE" : "WAIT", branch, result, (int)detail,
+				 coverage_failure != NULL ? coverage_failure : "none");
 	}
 	return true;
 }

@@ -31,10 +31,12 @@ ClusterPcmOwnResult cluster_bufmgr_pcm_own_prepare_x_source_image(BufferDesc *bu
 	ClusterPcmOwnSourcePrepareRefusal *refusal, uint64 *write_generation)
 {
 	*refusal = CLUSTER_PCM_OWN_SOURCE_PREPARE_REFUSAL_NONE;
-	UT_ASSERT_EQ(fake_lwlock_depth, 0); UT_ASSERT(coverage_input_pinned);
+	UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	UT_ASSERT(MyBackendType == B_BG_WRITER || MyBackendType == B_LMS);
+	UT_ASSERT_EQ(coverage_input_pinned, MyBackendType == B_BG_WRITER);
 	if (coverage_capture_error) { coverage_capture_error = false; pg_re_throw(); }
 	*out = coverage_fixture->prepared; memcpy(page, coverage_fixture->page.data, BLCKSZ);
-	if (coverage_corrupt_page) page[BLCKSZ - 1] ^= 1;
+	if (coverage_corrupt_page) ((PageHeader)page)->pd_prune_xid ^= 1;
 	*wal = coverage_fixture->last; return CLUSTER_PCM_OWN_OK;
 }
 ClusterPcmOwnResult cluster_bufmgr_pcm_own_prepare_s_source_image(BufferDesc *buf,
@@ -88,7 +90,27 @@ static void wb_cancel(ClusterPiWritebackJobV1 *job) { UT_ASSERT(job == NULL); }
 /* No DATA batch is created by these source-job cases. The original exit
  * hook still calls this independent owner even when its pointer is NULL. */
 static void wb_forget_batch(void) { UT_ASSERT(wb_batch == NULL); }
+static unsigned coverage_deferred_logs;
+static char coverage_last_deferred[512];
+static void coverage_job_log(int level, const char *format, ...) pg_attribute_printf(2, 3);
+
+static void
+coverage_job_log(int level, const char *format, ...)
+{
+	va_list args;
+	UT_ASSERT_EQ(level, LOG);
+	UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	if (strstr(format, "phase=DEFER") == NULL)
+		return;
+	va_start(args, format);
+	vsnprintf(coverage_last_deferred, sizeof(coverage_last_deferred), format, args);
+	va_end(args);
+	coverage_deferred_logs++;
+}
+#undef elog
+#define elog coverage_job_log
 #include "test_cluster_source_coverage_job.inc"
+#undef elog
 ClusterControlRootResult cluster_wal_inputs_begin_v1(const uint8 uuid[16], uint64 sysid, ClusterWalInputsV1 **out)
 {
 	UT_ASSERT_EQ(MyBackendType, B_BG_WRITER); UT_ASSERT_EQ(fake_lwlock_depth, 0);
@@ -147,18 +169,29 @@ static void coverage_end(ReplaceFixture *f)
 	}
 	free(wb_shared); wb_shared = NULL; replace_end(f); coverage_fixture = NULL;
 }
-UT_TEST(test_original_holder_park_job_carrier_and_LMS_resume)
+static ResourceXApplyResult
+coverage_lms_capture(ReplaceFixture *f, const ResourceXSourceDrainWork *work)
 {
-	ReplaceFixture f; ResourceXSourceDrainWork work, next = {0}; ResourceXGateSnapshot gate;
-	ClusterSemanticAdmissionToken admission = {0}; ResourceXDecodedFrame block;
-	int refs;
-	if (!coverage_start(&f, &work)) { UT_ASSERT(false); return; }
-	refs = replace_references;
+	ClusterSemanticAdmissionToken admission = {0};
+	ResourceXGateSnapshot gate;
+	ResourceXApplyResult result;
+
+	UT_ASSERT_EQ(MyBackendType, B_LMS);
 	UT_ASSERT(cluster_pcm_lock_resource_x_gate_snapshot(&gate));
 	UT_ASSERT_EQ(cluster_semantic_activation_enter(CLUSTER_SEMANTIC_FEATURE_R11_RESOURCE_X_D5_CUTOVER_V1,
 		CLUSTER_SEMANTIC_TARGET_SIDE, &admission), CLUSTER_SEMANTIC_ADMISSION_OK);
-	UT_ASSERT_EQ(gcs_block_resource_x_acquire_s_source_capture_owned(&work, &f.block, &admission, &gate), RESOURCE_X_APPLY_BAD_STATE);
+	result = gcs_block_resource_x_acquire_s_source_capture_owned(work, &f->block, &admission, &gate);
 	cluster_semantic_activation_leave(&admission);
+	return result;
+}
+UT_TEST(test_original_holder_park_job_carrier_and_LMS_resume)
+{
+	ReplaceFixture f; ResourceXSourceDrainWork work, next = {0}; ResourceXDecodedFrame block;
+	int refs;
+	if (!coverage_start(&f, &work)) { UT_ASSERT(false); return; }
+	refs = replace_references;
+	UT_ASSERT_EQ(coverage_lms_capture(&f, &work), RESOURCE_X_APPLY_BAD_STATE);
+	UT_ASSERT_EQ(coverage_aborts, 1);
 	UT_ASSERT_EQ(wb_shared->inbound_state, WB_QUEUED); UT_ASSERT_EQ(coverage_plans, 0);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_drain_complete_exact(&work, RESOURCE_X_APPLY_BAD_STATE), RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_coverage_snapshot_exact(&work, &block), RESOURCE_X_APPLY_APPLIED);
@@ -198,6 +231,52 @@ UT_TEST(test_ROOT_lock_contention_keeps_the_same_service_and_PI)
 	UT_ASSERT_EQ(wb_shared->inbound_state, WB_RUNNING);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_coverage_snapshot_exact(&work, &block), RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT_EQ(f.old.source.m.state->pi_carrier.pi_refs, 1); UT_ASSERT_EQ(replace_references, refs);
+	coverage_end(&f);
+}
+UT_TEST(test_source_wait_trace_follows_the_original_job_across_requeues)
+{
+	ReplaceFixture f;
+	ResourceXSourceDrainWork work;
+	BufferTag *tag;
+	char identity[192];
+
+	if (!coverage_start(&f, &work)) { UT_ASSERT(false); return; }
+	coverage_enqueue(&f, &work);
+	tag = &work.request.logical_assertion.resource;
+	snprintf(identity, sizeof(identity), "revision=" UINT64_FORMAT " requester=%d sequence=" UINT64_FORMAT
+			 " attempt=" UINT64_FORMAT " resource=%u/%u/%u/%u/%u", wb_shared->inbound_revision,
+			 work.request.logical_assertion.requester_node, work.request.assertion_sequence,
+			 work.attempt_generation, tag->spcOid, tag->dbOid, tag->relNumber, tag->forkNum, tag->blockNum);
+	MyBackendType = B_BG_WRITER;
+	coverage_begin_result = CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE;
+	coverage_deferred_logs = 0;
+	UT_ASSERT(wb_source_tick());
+	UT_ASSERT_EQ(coverage_deferred_logs, 0);
+
+	cluster_trace_tx_identity = true;
+	UT_ASSERT(wb_source_tick());
+	UT_ASSERT_EQ(coverage_deferred_logs, 1);
+	UT_ASSERT(strstr(coverage_last_deferred, "action=WAIT branch=inputs_begin") != NULL);
+	UT_ASSERT(strstr(coverage_last_deferred, identity) != NULL);
+	UT_ASSERT(wb_source_tick());
+	UT_ASSERT_EQ(coverage_deferred_logs, 1);
+	UT_ASSERT_EQ(wb_shared->inbound_state, WB_RUNNING);
+
+	coverage_begin_result = CLUSTER_CONTROL_ROOT_OK_PRIMARY;
+	coverage_corrupt_page = true;
+	UT_ASSERT(wb_source_tick());
+	UT_ASSERT_EQ(coverage_deferred_logs, 2);
+	UT_ASSERT(strstr(coverage_last_deferred, "action=REQUEUE branch=source_capture") != NULL);
+	UT_ASSERT(strstr(coverage_last_deferred, "coverage=page_header") != NULL);
+	UT_ASSERT(strstr(coverage_last_deferred, identity) != NULL);
+	UT_ASSERT(wb_source_tick());
+	UT_ASSERT_EQ(coverage_deferred_logs, 2);
+	UT_ASSERT_EQ(wb_shared->inbound_state, WB_QUEUED);
+
+	coverage_corrupt_page = false;
+	UT_ASSERT(wb_source_tick());
+	UT_ASSERT_EQ(wb_shared->inbound_state, WB_EMPTY);
+	cluster_trace_tx_identity = false;
 	coverage_end(&f);
 }
 UT_TEST(test_old_DATA_completion_does_not_hide_the_new_FORWARD)
@@ -335,15 +414,24 @@ static void capacity_wait(ReplaceFixture *f, const ResourceXSourceDrainWork *wor
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_drain_complete_exact(work,
 		RESOURCE_X_APPLY_BAD_STATE), RESOURCE_X_APPLY_APPLIED);
 }
-static void capacity_finish(ReplaceFixture *f)
+static void capacity_finish(ReplaceFixture *f, bool wal_proof_needed)
 {
 	ResourceXSourceDrainWork next;
 	if (!replace_claim(&next)) UT_ASSERT(replace_claim(&next));
-	UT_ASSERT(coverage_enqueue(f, &next));
-	MyBackendType = B_BG_WRITER; UT_ASSERT(wb_source_tick());
-	UT_ASSERT_EQ(coverage_plans, 1); UT_ASSERT_EQ(wb_shared->inbound_state, WB_EMPTY);
-	MyBackendType = B_LMS;
-	if (!replace_claim(&next)) UT_ASSERT(replace_claim(&next));
+	if (wal_proof_needed) {
+		UT_ASSERT_EQ(coverage_lms_capture(f, &next), RESOURCE_X_APPLY_BAD_STATE);
+		UT_ASSERT_EQ(wb_shared->inbound_state, WB_QUEUED);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_drain_complete_exact(&next,
+			RESOURCE_X_APPLY_BAD_STATE), RESOURCE_X_APPLY_APPLIED);
+		MyBackendType = B_BG_WRITER; UT_ASSERT(wb_source_tick());
+		UT_ASSERT_EQ(coverage_plans, 1);
+		MyBackendType = B_LMS;
+		if (!replace_claim(&next)) UT_ASSERT(replace_claim(&next));
+	} else {
+		UT_ASSERT_EQ(coverage_lms_capture(f, &next), RESOURCE_X_APPLY_APPLIED);
+		UT_ASSERT_EQ(coverage_plans, 0);
+	}
+	UT_ASSERT_EQ(wb_shared->inbound_state, WB_EMPTY);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_publish_exact(&f->block, 2, 7,
 		&f->prepared, &f->finished), RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_drain_complete_exact(&next,
@@ -364,7 +452,7 @@ UT_TEST(test_remote_successor_waits_for_original_ACK_callback)
 		UT_ASSERT_EQ(replace_references, refs); UT_ASSERT(!replace_claim(&next));
 		if (!staged) ack = clean_stage(&f.old.source.m.state->holder_status_intent.slot);
 		UT_ASSERT(cluster_pcm_lock_resource_x_outbound_transport_complete_exact(&ack, true, ++fake_pcm_clock_us));
-		capacity_finish(&f); UT_ASSERT_EQ(replace_references, refs); coverage_end(&f);
+		capacity_finish(&f, true); UT_ASSERT_EQ(replace_references, refs); coverage_end(&f);
 	}
 }
 UT_TEST(test_failed_ACK_keeps_old_send_and_new_service)
@@ -381,7 +469,7 @@ UT_TEST(test_failed_ACK_keeps_old_send_and_new_service)
 	fake_pcm_clock_us += 500000;
 	ack = clean_stage(&f.old.source.m.state->holder_status_intent.slot);
 	UT_ASSERT(cluster_pcm_lock_resource_x_outbound_transport_complete_exact(&ack, true, ++fake_pcm_clock_us));
-	capacity_finish(&f); coverage_end(&f);
+	capacity_finish(&f, true); coverage_end(&f);
 }
 UT_TEST(test_DATA_before_ACK_keeps_successor_and_finishes_without_old_body)
 {
@@ -391,7 +479,7 @@ UT_TEST(test_DATA_before_ACK_keeps_successor_and_finishes_without_old_body)
 	local_pi_covered = true; UT_ASSERT(pi_retire(&f.old, false));
 	UT_ASSERT_EQ(f.old.source.m.state->pi_carrier.pi_refs, 0); UT_ASSERT(!replace_claim(&next));
 	UT_ASSERT(cluster_pcm_lock_resource_x_outbound_transport_complete_exact(&ack, true, ++fake_pcm_clock_us));
-	capacity_finish(&f); coverage_end(&f);
+	capacity_finish(&f, false); coverage_end(&f);
 }
 UT_TEST(test_duplicate_FORWARD_and_old_settlement_preserve_parked_service)
 {
@@ -418,7 +506,7 @@ UT_TEST(test_cancel_preserves_old_ACK_PI_and_rejects_late_callback)
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_coverage_snapshot_exact(&work, &block), RESOURCE_X_APPLY_STALE);
 	UT_ASSERT(cluster_pcm_lock_resource_x_outbound_transport_complete_exact(&ack, true, ++fake_pcm_clock_us));
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_forward_exact(&f.block, 2, 77, 61), RESOURCE_X_APPLY_APPLIED);
-	capacity_finish(&f);
+	capacity_finish(&f, true);
 	UT_ASSERT(!cluster_pcm_lock_resource_x_outbound_transport_complete_exact(&ack, true, ++fake_pcm_clock_us));
 	coverage_end(&f);
 }
@@ -431,7 +519,7 @@ UT_TEST(test_ACK_release_between_busy_and_rearm_is_not_lost)
 	UT_ASSERT(cluster_pcm_lock_resource_x_outbound_transport_complete_exact(&ack, true, ++fake_pcm_clock_us));
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_drain_complete_exact(&work,
 		RESOURCE_X_APPLY_BAD_STATE), RESOURCE_X_APPLY_APPLIED);
-	capacity_finish(&f); coverage_end(&f);
+	capacity_finish(&f, true); coverage_end(&f);
 }
 UT_TEST(test_malformed_ACK_cannot_admit_successor)
 {
@@ -459,7 +547,7 @@ UT_TEST(test_DATA_already_retired_before_FORWARD_keeps_ACK_owner)
 	UT_ASSERT_EQ(f.old.source.m.state->pi_carrier.pi_refs, 0);
 	ack = clean_stage(&f.old.source.m.state->holder_status_intent.slot); capacity_wait(&f, &work);
 	UT_ASSERT(cluster_pcm_lock_resource_x_outbound_transport_complete_exact(&ack, true, ++fake_pcm_clock_us));
-	capacity_finish(&f); coverage_end(&f);
+	capacity_finish(&f, false); coverage_end(&f);
 }
 UT_TEST(test_original_intent_completion_also_releases_capacity)
 {
@@ -467,7 +555,7 @@ UT_TEST(test_original_intent_completion_also_releases_capacity)
 	if (!capacity_start(&f, &work)) { coverage_end(&f); return; }
 	ack = clean_stage(&f.old.source.m.state->holder_status_intent.slot); capacity_wait(&f, &work);
 	UT_ASSERT(cluster_pcm_lock_resource_x_outbound_intent_complete_exact(&ack));
-	capacity_finish(&f); coverage_end(&f);
+	capacity_finish(&f, true); coverage_end(&f);
 }
 UT_TEST(test_unproved_prior_domain_cannot_use_ACK_capacity)
 {
@@ -715,8 +803,9 @@ UT_TEST(test_old_owner_cleanup_cannot_consume_replacement_BG_notice)
 
 int main(void)
 {
-	UT_PLAN(33); UT_RUN(test_original_holder_park_job_carrier_and_LMS_resume);
+	UT_PLAN(34); UT_RUN(test_original_holder_park_job_carrier_and_LMS_resume);
 	UT_RUN(test_ROOT_lock_contention_keeps_the_same_service_and_PI);
+	UT_RUN(test_source_wait_trace_follows_the_original_job_across_requeues);
 	UT_RUN(test_old_DATA_completion_does_not_hide_the_new_FORWARD);
 	UT_RUN(test_ordinary_job_capacity_release_wakes_the_parked_source);
 	UT_RUN(test_incomplete_input_waits_then_finishes_once);

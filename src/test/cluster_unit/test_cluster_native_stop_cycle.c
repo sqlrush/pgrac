@@ -266,6 +266,8 @@ ns_downgraded_source_stop(bool compatible)
 	a->episode.base_generation = release.body.acquire_completion.native_generation;
 	a->episode.reservation_token++;
 	a->directory_mode = PCM_STATE_S;
+	/* The directory still records this former X holder's past image. */
+	a->pi_holders_bitmap |= UINT32_C(1) << cluster_node_id;
 	a->holders_bitmap |= UINT32_C(1) << reader;
 	a->holders[reader].grant_generation = release.common.authority_generation;
 	a->holders[reader].boot_incarnation = a->episode.requester_incarnation;
@@ -352,6 +354,8 @@ static void ns_staged_source_ack(const ClusterPcmResourceXMasterState *state)
 	}
 }
 
+/* Run a second service while the original local PI is still outstanding. */
+static int ns_next_share_service;
 static bool ns_pi_checkpoint(void)
 {
 	ClusterPcmResourceXMasterState *state = NULL;
@@ -375,7 +379,12 @@ static bool ns_pi_checkpoint(void)
 		IsUnderPostmaster = under;
 	}
 	UT_ASSERT_EQ(ns_pcm("PI-only-before-checkpoint"), CLUSTER_NORMAL_STOP_READY);
-	ns_x_successor_probes();
+	if (ns_next_share_service != 0) {
+		NM_REQUIRE(ns_downgraded_source_stop(ns_next_share_service == 1));
+		UT_ASSERT_EQ(state->pi_carrier.pi_refs, 1);
+		UT_ASSERT_EQ(state->pi_carrier.transport_refs, 0);
+	} else
+		ns_x_successor_probes();
 	MyAuxProcType = CheckpointerProcess;
 	stop_pi_cut_allowed = false;
 	UT_ASSERT_EQ(stop_pcm_retire(), CLUSTER_NORMAL_STOP_INVALID);
@@ -442,6 +451,22 @@ UT_TEST(test_downgraded_X_checkpoint_retires_WAL_PI)
 	nt_install_source_wal = NULL;
 	nt_source_ack_staged = NULL;
 }
+UT_TEST(test_unchanged_shared_source_serves_next_reader_before_PI_checkpoint)
+{
+	ns_next_share_service = 1;
+	nt_install_source_wal = ns_install_source_wal;
+	ns_run(0, false);
+	nt_install_source_wal = NULL;
+	ns_next_share_service = 0;
+}
+UT_TEST(test_invalidated_non_source_keeps_local_PI_until_checkpoint)
+{
+	ns_next_share_service = 2;
+	nt_install_source_wal = ns_install_source_wal;
+	ns_run(0, false);
+	nt_install_source_wal = NULL;
+	ns_next_share_service = 0;
+}
 UT_TEST(test_revoked_X_checkpoint_retires_WAL_PI)
 {
 	nt_source_ack_staged = ns_staged_source_ack;
@@ -455,7 +480,7 @@ UT_TEST(test_revoked_X_checkpoint_retires_WAL_PI)
 int main(void)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
-	UT_PLAN(7);
+	UT_PLAN(9);
 	UT_RUN(test_stop_observes_forward_reader_drain_and_unoffered_ACK);
 	UT_RUN(test_stop_observes_reverse_reader_drain_and_unoffered_ACK);
 	UT_RUN(test_stop_observes_forward_reader_ERROR_without_clearing_debt);
@@ -463,5 +488,7 @@ int main(void)
 	UT_RUN(test_stop_accepts_new_X_after_original_S_source_retirement);
 	UT_RUN(test_downgraded_X_checkpoint_retires_WAL_PI);
 	UT_RUN(test_revoked_X_checkpoint_retires_WAL_PI);
+	UT_RUN(test_unchanged_shared_source_serves_next_reader_before_PI_checkpoint);
+	UT_RUN(test_invalidated_non_source_keeps_local_PI_until_checkpoint);
 	UT_DONE(); return ut_failed_count == 0 ? 0 : 1;
 }

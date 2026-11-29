@@ -109,6 +109,14 @@ extern bool rf_page_online_plan_image_covers_v1(
 	const RfPageOnlinePlanV1 *plan, const struct ClusterPageWalBindingV1 *image,
 	const char page[BLCKSZ], const struct ClusterPageWalBindingV1 *first,
 	const struct ClusterPageWalBindingV1 *last);
+/* For a stable copy of the actual holder buffer. Retains the same endpoint
+ * proof; tolerates a verified checksum from a checksums-enabled cluster and
+ * unused space on positively identified MAIN slot pages. If supplied, reason
+ * receives a static failure description or NULL on success. */
+extern bool rf_page_online_plan_holder_image_covers_v1(
+	const RfPageOnlinePlanV1 *plan, const struct ClusterPageWalBindingV1 *image,
+	const char page[BLCKSZ], const struct ClusterPageWalBindingV1 *first,
+	const struct ClusterPageWalBindingV1 *last, bool checksums_enabled, const char **reason);
 /* Pure, sealed-input projection. Coverage must be sorted by page identity,
  * unique and already qualified by the physical owner. Unknown versions never
  * imply coverage; every failure leaves the output unchanged. No data I/O,

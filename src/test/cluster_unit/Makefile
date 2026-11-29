@@ -1551,9 +1551,15 @@ test_cluster_pi_contribution_stream: test_cluster_pi_contribution_stream.c unit_
 		$(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PORT_LIBS) \
 		$(LDFLAGS) -lssl -lcrypto -o $@
 
-CLUSTER_PAGE_ONLINE_PLAN_O = cluster_page_online_plan_test.o
+CLUSTER_PAGE_ONLINE_PLAN_O = cluster_page_online_plan_test.o libcluster_page_checksum.a
 
-$(CLUSTER_PAGE_ONLINE_PLAN_O): \
+# Some component fixtures provide pg_checksum_page from its exported implementation.
+# Let the linker select the native checksum leaf only when still unresolved.
+libcluster_page_checksum.a: $(top_srcdir)/src/backend/storage/page/checksum.c
+	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o cluster_page_checksum_test.o
+	$(AR) $(AROPT) $@ cluster_page_checksum_test.o
+
+cluster_page_online_plan_test.o: \
 		$(top_srcdir)/src/backend/cluster/cluster_page_online_plan.c \
 		$(top_srcdir)/src/include/cluster/cluster_page_online_plan.h \
 		$(top_srcdir)/src/include/cluster/cluster_page_wal.h
@@ -1584,7 +1590,7 @@ test_cluster_page_image_coverage: test_cluster_page_image_coverage.c unit_test.h
 clean distclean maintainer-clean: clean-page-image-coverage
 .PHONY: clean-page-image-coverage
 clean-page-image-coverage:
-	rm -f test_cluster_page_image_coverage test_cluster_page_online_plan_fixture.inc \
+	rm -f libcluster_page_checksum.a cluster_page_checksum_test.o test_cluster_page_image_coverage test_cluster_page_online_plan_fixture.inc \
 		test_cluster_page_online_plan_fixture.inc.tmp
 
 test_cluster_page_dependency_base.o: $(top_srcdir)/src/backend/cluster/cluster_page_stable_base.c

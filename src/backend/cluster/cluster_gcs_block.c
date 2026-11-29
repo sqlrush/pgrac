@@ -14948,7 +14948,7 @@ cluster_gcs_block_resource_x_source_finish_tick(const ResourceXAcquisitionRef *r
 static ResourceXApplyResult
 gcs_block_resource_x_acquire_s_source_capture_with_plan(const ResourceXSourceDrainWork *work,
 	const ResourceXDecodedFrame *block, const ClusterSemanticAdmissionToken *admission,
-	const ResourceXGateSnapshot *gate, const RfPageOnlinePlanV1 *coverage)
+	const ResourceXGateSnapshot *gate, const RfPageOnlinePlanV1 *coverage, const char **coverage_failure)
 {
 	ClusterPcmOwnSnapshot current, prepared;
 	volatile ClusterPcmOwnSnapshot owned_prepared;
@@ -14958,6 +14958,7 @@ gcs_block_resource_x_acquire_s_source_capture_with_plan(const ResourceXSourceDra
 	ClusterPcmOwnResult own;
 	volatile ResourceXApplyResult result = RESOURCE_X_APPLY_RECOVERY_BLOCKED;
 	volatile bool native_prepared = false, handed_off = false;
+	bool retained_forward = false, needs_plan = false;
 	PGIOAlignedBlock page;
 	ClusterPageWalBindingV1 wal = {0};
 	XLogRecPtr lsn = InvalidXLogRecPtr;
@@ -15001,11 +15002,9 @@ gcs_block_resource_x_acquire_s_source_capture_with_plan(const ResourceXSourceDra
 		ResourceXDecodedFrame retained;
 		result = cluster_pcm_lock_resource_x_source_coverage_snapshot_exact(work, &retained);
 		if (result == RESOURCE_X_APPLY_APPLIED) {
-			ClusterControlRootResult queued = cluster_pi_writeback_source_begin_v1(work, &retained);
-			return queued == CLUSTER_CONTROL_ROOT_OK_PRIMARY || queued == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT
-				? RESOURCE_X_APPLY_BAD_STATE : RESOURCE_X_APPLY_RECOVERY_BLOCKED;
-		}
-		if (result != RESOURCE_X_APPLY_NOT_FOUND) return result;
+			if (memcmp(block, &retained, sizeof(retained)) != 0) return RESOURCE_X_APPLY_STALE;
+			retained_forward = true;
+		} else if (result != RESOURCE_X_APPLY_NOT_FOUND) return result;
 	}
 	own = cluster_bufmgr_pcm_own_snapshot_by_tag(&work->request.logical_assertion.resource, &buffer_id, &current);
 	if (own == CLUSTER_PCM_OWN_BUSY) return RESOURCE_X_APPLY_BAD_STATE;
@@ -15039,9 +15038,10 @@ gcs_block_resource_x_acquire_s_source_capture_with_plan(const ResourceXSourceDra
 				result = gcs_block_resource_x_target_peer_result_exact(admission,
 					block->common.logical_assertion.requester_node, requester_connection);
 			if (result == RESOURCE_X_APPLY_APPLIED) {
-				result = coverage != NULL
+				result = retained_forward || coverage != NULL
 					? cluster_pcm_lock_resource_x_acquire_s_source_covered_capture_exact(work,
-						buffer_id, &prepared, page.data, &wal, requester_connection, master_connection, coverage)
+						buffer_id, &prepared, page.data, &wal, requester_connection, master_connection, coverage,
+						&needs_plan, coverage_failure)
 					: cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(work,
 						buffer_id, &prepared, page.data, &wal, requester_connection, master_connection);
 				/* This nonthrowing assignment must precede any notification or
@@ -15073,6 +15073,12 @@ gcs_block_resource_x_acquire_s_source_capture_with_plan(const ResourceXSourceDra
 		}
 	}
 	PG_END_TRY();
+	if (needs_plan && result == RESOURCE_X_APPLY_LOCAL_WAIT) {
+		ClusterControlRootResult queued = cluster_pi_writeback_source_begin_v1(work, block);
+
+		return queued == CLUSTER_CONTROL_ROOT_OK_PRIMARY || queued == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT
+			? RESOURCE_X_APPLY_BAD_STATE : RESOURCE_X_APPLY_RECOVERY_BLOCKED;
+	}
 	if (result != RESOURCE_X_APPLY_RECOVERY_BLOCKED) return result;
 fail_closed:
 	gcs_block_resource_x_fail_closed_current();
@@ -15084,12 +15090,12 @@ gcs_block_resource_x_acquire_s_source_capture_owned(const ResourceXSourceDrainWo
 	const ResourceXDecodedFrame *block, const ClusterSemanticAdmissionToken *admission,
 	const ResourceXGateSnapshot *gate)
 {
-	return gcs_block_resource_x_acquire_s_source_capture_with_plan(work, block, admission, gate, NULL);
+	return gcs_block_resource_x_acquire_s_source_capture_with_plan(work, block, admission, gate, NULL, NULL);
 }
 
 ResourceXApplyResult
 cluster_gcs_block_resource_x_source_coverage_capture(const ResourceXSourceDrainWork *work,
-	const ResourceXDecodedFrame *expected, const RfPageOnlinePlanV1 *coverage)
+	const ResourceXDecodedFrame *expected, const RfPageOnlinePlanV1 *coverage, const char **coverage_failure)
 {
 	ClusterSemanticAdmissionToken admission = {0};
 	ResourceXGateSnapshot gate = {0};
@@ -15112,7 +15118,7 @@ cluster_gcs_block_resource_x_source_coverage_capture(const ResourceXSourceDrainW
 			if (result == RESOURCE_X_APPLY_APPLIED) {
 				if (memcmp(expected, &block, sizeof(block)) != 0) result = RESOURCE_X_APPLY_STALE;
 				else result = gcs_block_resource_x_acquire_s_source_capture_with_plan(work,
-					&block, &admission, &gate, coverage);
+					&block, &admission, &gate, coverage, coverage_failure);
 			}
 		}
 	}

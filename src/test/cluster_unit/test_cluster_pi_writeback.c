@@ -1009,8 +1009,9 @@ ResourceXApplyResult cluster_pcm_lock_resource_x_source_drain_complete_exact(
 	const ResourceXSourceDrainWork *work, ResourceXApplyResult result)
 { (void)work; (void)result; UT_ASSERT(false); return RESOURCE_X_APPLY_INVALID; }
 ResourceXApplyResult cluster_gcs_block_resource_x_source_coverage_capture(
-	const ResourceXSourceDrainWork *work, const ResourceXDecodedFrame *block, const RfPageOnlinePlanV1 *page)
-{ (void)work; (void)block; (void)page; UT_ASSERT(false); return RESOURCE_X_APPLY_INVALID; }
+	const ResourceXSourceDrainWork *work, const ResourceXDecodedFrame *block, const RfPageOnlinePlanV1 *page,
+	const char **coverage_failure)
+{ (void)work; (void)block; (void)page; (void)coverage_failure; UT_ASSERT(false); return RESOURCE_X_APPLY_INVALID; }
 void cluster_pcm_lock_resource_x_source_drain_content_released(void) { }
 #include "../../backend/cluster/cluster_pi_writeback.c"
 #undef cluster_page_structural_pi_fact_v2

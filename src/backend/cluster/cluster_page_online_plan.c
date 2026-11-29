@@ -7,10 +7,12 @@
  */
 #include "postgres.h"
 
+#include "access/nbtree.h"
 #include "common/cryptohash.h"
 #include "cluster/cluster_page_online_plan.h"
 #include "cluster/cluster_page_wal.h"
 #include "storage/bufpage.h"
+#include "storage/checksum.h"
 
 #ifdef USE_CLUSTER_UNIT
 #define online_alloc0(size_) calloc(1, (size_))
@@ -1061,10 +1063,98 @@ image_edge_matches(const RfPageOnlinePlanV1 *plan, const RfPageStableEdgeInputV1
 		   && record->rmid == binding->rmid && record->info == binding->info;
 }
 
-bool
-rf_page_online_plan_image_covers_v1(const RfPageOnlinePlanV1 *plan,
+/*
+ * Header bounds alone do not identify a slot page. For example, VM payload
+ * starts after the header, and a B-tree metapage has a private fixed body.
+ * Inspect the sealed bytes, never layout hints supplied by the candidate.
+ */
+static bool
+holder_has_slot_hole(const ClusterPageWalBindingV1 *image, const char *canonical)
+{
+	const PageHeaderData *h = (const PageHeaderData *)canonical;
+	bool heap;
+	OffsetNumber slots;
+
+	if (image->identity.forknum != MAIN_FORKNUM ||
+		(h->pd_flags & (PD_UNDO_SEG_HEADER | PD_SPACE_METADATA)) != 0 ||
+		(h->pd_lower - SizeOfPageHeaderData) % sizeof(ItemIdData) != 0 ||
+		h->pd_upper != MAXALIGN(h->pd_upper) || h->pd_upper == h->pd_lower)
+		return false;
+	heap = (h->pd_flags & PD_HAS_ITL) != 0;
+	if (heap) {
+		if (h->pd_special != BLCKSZ - MAXALIGN(CLUSTER_ITL_SPECIAL_SIZE))
+			return false;
+	} else if (image->rmid == RM_HEAP_ID || image->rmid == RM_HEAP2_ID) {
+		if (h->pd_special != BLCKSZ)
+			return false;
+		heap = true;
+	} else if (image->rmid == RM_BTREE_ID && image->identity.blockno != BTREE_METAPAGE &&
+			   h->pd_special == BLCKSZ - MAXALIGN(sizeof(BTPageOpaqueData))) {
+		const BTPageOpaqueData *opaque = (const BTPageOpaqueData *)(canonical + h->pd_special);
+
+		if (P_ISMETA(opaque) || P_IGNORE(opaque) || P_HAS_FULLXID(opaque))
+			return false;
+	} else
+		return false;
+
+	slots = (h->pd_lower - SizeOfPageHeaderData) / sizeof(ItemIdData);
+	for (OffsetNumber i = 0; i < slots; i++) {
+		const ItemIdData *item = &h->pd_linp[i];
+
+		if (ItemIdHasStorage(item)) {
+			Size start = ItemIdGetOffset(item);
+
+			if ((!ItemIdIsNormal(item) && !ItemIdIsDead(item)) || start != MAXALIGN(start) ||
+				start < h->pd_upper || start + MAXALIGN(ItemIdGetLength(item)) > h->pd_special)
+				return false;
+		} else if (!heap || ItemIdIsNormal(item) ||
+				   (ItemIdIsRedirected(item) ?
+					(ItemIdGetRedirect(item) == 0 || ItemIdGetRedirect(item) > slots) :
+					ItemIdGetOffset(item) != 0))
+			return false;
+	}
+	return true;
+}
+
+static const char *
+holder_image_difference(const ClusterPageWalBindingV1 *image, const char *page,
+						const char *canonical, bool checksums_enabled)
+{
+	const PageHeaderData *h = (const PageHeaderData *)canonical;
+	const PageHeaderData *held = (const PageHeaderData *)page;
+	const Size checksum_start = offsetof(PageHeaderData, pd_checksum);
+	const Size checksum_end = checksum_start + sizeof(h->pd_checksum);
+
+	if (memcmp(page, canonical, checksum_start) != 0 ||
+		memcmp(page + checksum_end, canonical + checksum_end, SizeOfPageHeaderData - checksum_end) != 0)
+		return "page_header";
+	if (held->pd_checksum != h->pd_checksum) {
+		PGAlignedBlock scratch;
+
+		if (!checksums_enabled)
+			return "checksum_disabled";
+		/* pg_checksum_page temporarily clears the checksum. The holder and the
+		 * sealed plan are immutable even if they share storage with a caller. */
+		memcpy(scratch.data, page, BLCKSZ);
+		if (pg_checksum_page(scratch.data, image->identity.blockno) != held->pd_checksum)
+			return "checksum";
+	}
+	if (memcmp(page + SizeOfPageHeaderData, canonical + SizeOfPageHeaderData,
+			   h->pd_lower - SizeOfPageHeaderData) != 0)
+		return "line_pointer_or_header_data";
+	if (memcmp(page + h->pd_upper, canonical + h->pd_upper, BLCKSZ - h->pd_upper) != 0)
+		return "tuple_or_special";
+	if (memcmp(page + h->pd_lower, canonical + h->pd_lower, h->pd_upper - h->pd_lower) != 0 &&
+		!holder_has_slot_hole(image, canonical))
+		return "page_payload";
+	return NULL;
+}
+
+static const char *
+image_coverage_failure(const RfPageOnlinePlanV1 *plan,
 	const ClusterPageWalBindingV1 *image, const char page[BLCKSZ],
-	const ClusterPageWalBindingV1 *first, const ClusterPageWalBindingV1 *last)
+	const ClusterPageWalBindingV1 *first, const ClusterPageWalBindingV1 *last,
+	bool holder, bool checksums_enabled)
 {
 	if (plan == NULL || plan->magic != RF_PAGE_ONLINE_PLAN_MAGIC || !plan->sealed
 		|| plan->sources == NULL || page == NULL || !cluster_page_wal_binding_shape_v1(image)
@@ -1082,7 +1172,7 @@ rf_page_online_plan_image_covers_v1(const RfPageOnlinePlanV1 *plan,
 		|| last->identity.reserved_zero != 0 || !page_layout_valid(page)
 		|| !cluster_page_wal_binding_matches_v1(image, image->identity.locator,
 			image->identity.forknum, image->identity.blockno, (Page)page))
-		return false;
+		return "image_binding";
 	for (uint32 i = 0; i < plan->target_count; i++) {
 		const RfPageOnlineTargetV1 *target = plan->targets[i];
 		uint32 first_index = UINT32_MAX, last_index = UINT32_MAX;
@@ -1091,9 +1181,16 @@ rf_page_online_plan_image_covers_v1(const RfPageOnlinePlanV1 *plan,
 			continue;
 		if (target->view.history_only || target->edge_count == 0
 			|| !rf_page_version_equal_v1(&image->version, &target->view.expected_result)
-			|| memcmp(page, target->canonical.data, BLCKSZ) != 0
 			|| !image_edge_matches(plan, &target->edges[target->edge_count - 1], image))
-			return false;
+			return "terminal_record";
+		if (holder) {
+			const char *difference = holder_image_difference(image, page, target->canonical.data,
+															 checksums_enabled);
+
+			if (difference != NULL)
+				return difference;
+		} else if (memcmp(page, target->canonical.data, BLCKSZ) != 0)
+			return "image_bytes";
 		/* Sealing already proved a complete, unique chain. Locate both full
 		 * original records on it; endpoint magnitudes establish no ancestry. */
 		for (uint32 j = 0; j < target->edge_count; j++) {
@@ -1102,10 +1199,33 @@ rf_page_online_plan_image_covers_v1(const RfPageOnlinePlanV1 *plan,
 			if (image_edge_matches(plan, edge, first)) first_index = j;
 			if (image_edge_matches(plan, edge, last)) last_index = j;
 		}
-		return first_index != UINT32_MAX && last_index != UINT32_MAX
-			   && first_index <= last_index;
+		if (first_index == UINT32_MAX || last_index == UINT32_MAX || first_index > last_index)
+			return "endpoint_ancestry";
+		return NULL;
 	}
-	return false;
+	return "target_missing";
+}
+
+bool
+rf_page_online_plan_image_covers_v1(const RfPageOnlinePlanV1 *plan,
+	const ClusterPageWalBindingV1 *image, const char page[BLCKSZ],
+	const ClusterPageWalBindingV1 *first, const ClusterPageWalBindingV1 *last)
+{
+	return image_coverage_failure(plan, image, page, first, last, false, false) == NULL;
+}
+
+bool
+rf_page_online_plan_holder_image_covers_v1(const RfPageOnlinePlanV1 *plan,
+	const ClusterPageWalBindingV1 *image, const char page[BLCKSZ],
+	const ClusterPageWalBindingV1 *first, const ClusterPageWalBindingV1 *last,
+	bool checksums_enabled, const char **reason)
+{
+	const char *failure = image_coverage_failure(plan, image, page, first, last, true,
+												 checksums_enabled);
+
+	if (reason != NULL)
+		*reason = failure;
+	return failure == NULL;
 }
 
 bool

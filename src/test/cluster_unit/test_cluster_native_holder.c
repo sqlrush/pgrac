@@ -22,6 +22,19 @@
 #include "cluster/cluster_page_online_plan.h"
 #include "cluster/cluster_pi_writeback.h"
 #include "test_cluster_native_holder_itl.inc"
+/* This fixture executes the in-memory holder handoff. Only the separate
+ * source-coverage suite supplies a sealed bgwriter PAGE plan. */
+void *(palloc)(Size size) { return malloc(size); }
+void (pfree)(void *pointer) { free(pointer); }
+bool
+rf_page_online_plan_holder_image_covers_v1(const RfPageOnlinePlanV1 *plan,
+	const ClusterPageWalBindingV1 *image, const char page[BLCKSZ],
+	const ClusterPageWalBindingV1 *first, const ClusterPageWalBindingV1 *last,
+	bool checksums_enabled, const char **reason)
+{
+	UT_ASSERT(false);
+	return false;
+}
 static LWLock holder_mapping_lock;
 static bool holder_content_busy;
 static unsigned holder_pins, holder_fuses;

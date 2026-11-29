@@ -36,6 +36,7 @@ typedef struct ReplaceFixture {
 } ReplaceFixture;
 
 /* Standalone allocation and version comparison leaves for the actual plan. */
+bool DataChecksumsEnabled(void) { return false; }
 static int replace_allocations, replace_references;
 static bool replace_cancel_after_retain;
 extern bool cluster_page_wal_ref_retain_v1(const ClusterPageWalBindingV1 *, ClusterPageWalRefV1 *);
@@ -428,7 +429,7 @@ UT_TEST(test_bad_full_page_or_source_never_drops_old_body)
 		if (!replace_start(&f, true)) { UT_ASSERT(false); return; }
 		before = *f.old.source.m.state; plan = f.plan;
 		switch (fault) {
-		case 0: f.page.data[BLCKSZ - 1]++; break;
+		case 0: ((PageHeader)f.page.data)->pd_prune_xid++; break;
 		case 1: f.last.source.claim.claim_sha256[0]++; break;
 		case 2: f.last.version.segment_incarnation[0]++; break;
 		case 3: f.last.record_crc++; break;
@@ -833,7 +834,7 @@ UT_TEST(test_parked_forward_coverage_consumes_the_original_claim)
 #ifdef CLUSTER_PCM_SOURCE_COVERAGE_JOB_V1
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_coverage_claim_exact(&work, &f.block, true, false), RESOURCE_X_APPLY_APPLIED);
 	result = cluster_pcm_lock_resource_x_acquire_s_source_covered_capture_exact(&work,
-		7, &f.prepared, f.page.data, &f.last, 83, 61, f.plan);
+		7, &f.prepared, f.page.data, &f.last, 83, 61, f.plan, NULL, NULL);
 #else
 	result = cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(&work,
 		7, &f.prepared, f.page.data, &f.last, 83, 61);
