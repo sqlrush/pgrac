@@ -100,6 +100,75 @@ static void writeback_existing_output_end(bool error)
 	} else holder_output_abort(1);
 	holder_lock_release(lock);
 }
+/* Observe the park call at the holder service's trace boundary. */
+static unsigned park_count;
+static const ResourceXDecodedFrame *park_frame;
+static uint64 park_write_generation;
+static bool park_content_busy;
+
+void
+cluster_block_io_trace_acquire_park(const ResourceXDecodedFrame *frame,
+	uint64 generation, bool content_busy)
+{
+	if (cluster_trace_block_io) {
+		park_count++;
+		park_frame = frame;
+		park_write_generation = generation;
+		park_content_busy = content_busy;
+	}
+}
+
+UT_TEST(shared_source_parks_only_while_original_output_is_active)
+{
+	HolderFixture f;
+	ResourceXSourceDrainWork next;
+	volatile bool caught = false;
+	volatile ResourceXApplyResult result = RESOURCE_X_APPLY_BAD_STATE;
+	uint64 generation;
+	bool started = holder_start_mode(&f, PCM_STATE_S);
+
+	UT_ASSERT(started);
+	if (!started) return;
+	writeback_dirty();
+	UT_ASSERT(holder_output_start(&request_buf, false));
+	generation = pg_atomic_read_u64(&request_own.write_io_generation);
+	UT_ASSERT((generation & 1) != 0);
+	park_count = 0;
+	cluster_trace_block_io = true;
+	PG_TRY(); { result = holder_capture(&f); }
+	PG_CATCH(); { caught = true; }
+	PG_END_TRY();
+	cluster_trace_block_io = false;
+	UT_ASSERT(!caught);
+	UT_ASSERT_EQ(result, RESOURCE_X_APPLY_BAD_STATE);
+	UT_ASSERT_EQ(park_count, 1);
+	UT_ASSERT(park_frame == &f.block);
+	UT_ASSERT_EQ(park_write_generation, generation);
+	UT_ASSERT(!park_content_busy);
+	UT_ASSERT(ResourceOwnerHasBufferIO(CurrentResourceOwner, 1));
+	UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0);
+	if (caught) return;
+
+	HOLDER_EQ(cluster_pcm_lock_resource_x_source_drain_complete_exact(&f.work, result),
+		RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT(!holder_probe(&next));
+	writeback_existing_output_end(false);
+	WRITEBACK_PROBE(&next);
+	UT_ASSERT(memcmp(&f.work.request, &next.request, sizeof(next.request)) == 0);
+	f.work = next;
+
+	/* The same now-clean SCUR is available and must not produce a second park. */
+	UT_ASSERT_EQ(request_buf.buffer_type, BUF_TYPE_SCUR);
+	UT_ASSERT((pg_atomic_read_u32(&request_buf.state) & (BM_DIRTY | BM_IO_IN_PROGRESS)) == 0);
+	cluster_trace_block_io = true;
+	result = holder_capture(&f);
+	cluster_trace_block_io = false;
+	UT_ASSERT_EQ(result, RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(park_count, 1);
+	HOLDER_EQ(holder_finish(&f), RESOURCE_X_APPLY_APPLIED);
+	writeback_idle();
+}
+
 UT_TEST(existing_output_event_releases_same_parked_service_without_new_request)
 {
 	for (int target = PCM_STATE_S; target <= PCM_STATE_X; target++) {
@@ -316,9 +385,10 @@ UT_TEST(dirty_activation_fence_refuses_before_output_IO_or_file_write)
 
 int main(void)
 {
-	UT_PLAN(12);
+	UT_PLAN(13);
 	UT_RUN(dirty_current_write_completes_before_original_holder_publication);
 	UT_RUN(permanent_current_flushes_WAL_before_DATA_without_changing_shared_checksum);
+	UT_RUN(shared_source_parks_only_while_original_output_is_active);
 	UT_RUN(existing_output_event_releases_same_parked_service_without_new_request);
 	UT_RUN(output_release_before_BUSY_return_is_not_lost);
 	UT_RUN(redirty_during_write_retains_same_source_and_requires_its_next_write);
