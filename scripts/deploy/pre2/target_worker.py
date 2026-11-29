@@ -6,7 +6,7 @@ The listener supplies protected, frozen configuration. Native handles must be
 opened by its factory *inside* the authenticated worker, never in the parent.
 """
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import ctypes
 import fcntl
 import os
@@ -16,8 +16,13 @@ import sys
 import threading
 import time
 
-from target_dispatch import dispatch_target
+from target_dispatch import _authenticated_command, _bound_operation, _fresh, dispatch_target
+from target_inventory import resolve_routes
+from target_lima import observe_lima_state
+from target_mapping import KVM_DEPLOYMENT_PROFILE, PGRAC_LIMA_DEPLOYMENT_PROFILE_V1
+from target_native import _configfs_identity, lio_native_handles
 from target_journal import TargetJournal, TargetJournalError, _directory_fd, _uint
+import target_operation
 from target_registry import TargetRegistry
 from target_transport import _policy, serve_one
 
@@ -148,6 +153,59 @@ class TargetWorker:
                 # No LOCK_UN: a forked worker shares this open description.
                 os.close(fd)
 
+    def _journal(self):
+        return TargetJournal(self.directory, self.registry.inventory_digest, owner_uid=self.owner_uid)
+
+    def _dispatch_request(self, request):
+        # load_registry verifies the common profile across all signed node maps.
+        profile = self.registry.nodes[0].mapping.profile
+        if profile == KVM_DEPLOYMENT_PROFILE:
+            with self._journal() as journal, self.native_factory() as (root, connection):
+                return dispatch_target(request, self.registry, journal, root, connection,
+                                       startup_config=self.startup_config,
+                                       closed_reconcile=self.closed_reconcile)
+        if profile != PGRAC_LIMA_DEPLOYMENT_PROFILE_V1:
+            raise TargetJournalError("TARGET_WORKER_PROFILE")
+        with self._journal() as journal:
+            document = _authenticated_command(request, self.registry, journal)
+            if document["action"] == "identity":
+                # Closed identity must pass the original whole-export census.
+                handles = (lio_native_handles(target_operation._kernel_boot_id())
+                           if self.closed_reconcile else nullcontext(None))
+                with handles as root:
+                    return dispatch_target(request, self.registry, journal, root, None,
+                                           startup_config=self.startup_config,
+                                           closed_reconcile=self.closed_reconcile)
+            if self.closed_reconcile or document["action"] != "prepare_deny":
+                raise TargetJournalError("TARGET_LIMA_ACTION_UNPROVEN")
+            boot = document["target_boot_id"]
+            _fresh(request.deadline_mono_ns, boot)
+            node, identity = _bound_operation(document, self.registry, boot)
+            with lio_native_handles(boot) as root, resolve_routes(root, journal, identity, node.bindings):
+                before = self._prepare_cut(journal, node)
+        # No LIO handles, backing-file pins or journal lock while SSH is live.
+        # STOPPED is a current observation; it cannot complete an OFF or drain.
+        with observe_lima_state(node.mapping, document["challenge"], request.deadline_mono_ns) as process:
+            if process is None:
+                raise TargetJournalError("TARGET_LIMA_ORIGINAL_PROCESS_MISSING")
+            with self._journal() as journal:
+                _fresh(request.deadline_mono_ns, boot)
+                # Original prepare rechecks the full request, map and native routes,
+                # then fsyncs DENY before constructing its existing acknowledgement.
+                with lio_native_handles(boot) as root:
+                    if self._prepare_cut(journal, self.registry.node(document["node_id"])) != before:
+                        raise TargetJournalError("TARGET_LIMA_PREPARE_CHANGED")
+                    return dispatch_target(request, self.registry, journal, root, None)
+
+    def _prepare_cut(self, journal, node):
+        self._lock_status()
+        directory, pinned = os.fstat(journal.directory_fd), os.fstat(self.directory_fd)
+        if (directory.st_dev, directory.st_ino) != (pinned.st_dev, pinned.st_ino):
+            raise TargetJournalError("TARGET_WORKER_FILE")
+        info = os.fstat(journal.fd)
+        return (node, _configfs_identity(), info.st_dev, info.st_ino,
+                journal.inventory, journal.sequence, journal.digest)
+
     def _child(self, connection, deadline, signal_mask):
         result = 1
         try:
@@ -156,14 +214,7 @@ class TargetWorker:
             # Detached helpers remain prohibited by the fixed native profile.
             os.set_inheritable(self.lock_fd, True)
             signal.pthread_sigmask(signal.SIG_SETMASK, signal_mask)
-            def dispatch(request):
-                with TargetJournal(self.directory, self.registry.inventory_digest,
-                                   owner_uid=self.owner_uid) as journal:
-                    with self.native_factory() as (root, native_connection):
-                        return dispatch_target(request, self.registry, journal, root, native_connection,
-                                               startup_config=self.startup_config,
-                                               closed_reconcile=self.closed_reconcile)
-            serve_one(connection, self.context, self.peer_pins, deadline, dispatch)
+            serve_one(connection, self.context, self.peer_pins, deadline, self._dispatch_request)
             result = 0
         except BaseException:
             # No TLS/request/native diagnostic material in process output.

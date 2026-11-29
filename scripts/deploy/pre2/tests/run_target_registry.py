@@ -12,14 +12,18 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import sys
 import tempfile
 import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from target_journal import TargetJournalError
+from target_journal import TargetJournal, TargetJournalError
 from target_registry import load_registry
+
+
+GOLDEN_ROUTE_BYTES = 176
 
 
 class TargetRegistryTests(unittest.TestCase):
@@ -44,9 +48,9 @@ class TargetRegistryTests(unittest.TestCase):
             file = self.directory / f"disk{i}"
             file.write_bytes(b"d" * 4096)
             info = file.stat()
-            start = 32 + 174 + 176 * i
+            start = 32 + 174 + GOLDEN_ROUTE_BYTES * i
             route_digest = hashlib.sha256(b"PGRAC-TARGET-ROUTE-V1\0" + i.to_bytes(4, "little")
-                                          + self.packet[start:start + 176]).hexdigest()
+                                          + self.packet[start:start + GOLDEN_ROUTE_BYTES]).hexdigest()
             routes.append({"ordinal": i, "digest": route_digest, "kind": 1,
                            "initiator": "iqn.2026-09.test:guest0", "credential_ref": "cred-1",
                            "target": "iqn.2026-09.test:target", "endpoint": "10.0.0.10:3260",
@@ -77,6 +81,163 @@ class TargetRegistryTests(unittest.TestCase):
             return self.load()
         except TargetJournalError as error:
             self.fail(f"complete authenticated registry refused: {error}")
+
+    def use_signed_lima_map(self):
+        # Same authenticated route bytes as the KVM golden fixture. Only the
+        # length-prefixed profile changes. The test retains no signing key.
+        old, new = b"pre2-kvm-gfs2-v1", b"pre2-lima-gfs2-v1"
+        field = struct.pack("<I", len(old)) + old
+        payload = self.packet[32:-64]
+        self.assertEqual(payload.count(field), 1)
+        payload = payload.replace(field, struct.pack("<I", len(new)) + new)
+        header = self.packet[:24] + struct.pack("<I", len(payload)) + self.packet[28:32]
+        signature = bytes.fromhex(
+            "cf022e6ed31454020977714abfb286cb4f0be6342cdd793b614c0dfb23f24aeb"
+            "526c586592c03dfb41b5896748fd0e06dec07a4262768e080e9618610e4c1703")
+        self.document["map_public_key"] = "01a35086ef0f16413f6b9730bc598e01241285696dc0519bb8c92f01144a1910"
+        node = self.document["nodes"][0]
+        node["protected_set_digest"] = hashlib.sha256(payload).hexdigest()
+        node["signed_map"] = (header + payload + signature).hex()
+        self.write()
+
+    def add_signed_lima_peer(self, acl_layout):
+        self.use_signed_lima_map()
+        self.document["fence_profile"] = "pacemaker-lima-v1"
+        peer = deepcopy(self.document["nodes"][0])
+        packet = bytes.fromhex(peer["signed_map"])
+        header = bytearray(packet[:32])
+        peer["node_id"] = 3
+        struct.pack_into("<I", header, 12, peer["node_id"])
+        payload = packet[32:-64]
+        prefix_end = len(payload) - len(peer["routes"]) * GOLDEN_ROUTE_BYTES
+        prefix = payload[:prefix_end].replace(bytes([5]) * 16, bytes([6]) * 16)
+        chunks = [prefix]
+        for ordinal, route in enumerate(peer["routes"]):
+            start = prefix_end + ordinal * GOLDEN_ROUTE_BYTES
+            chunk = payload[start:start + GOLDEN_ROUTE_BYTES]
+            if acl_layout == "identical":
+                chunks.append(chunk)
+                continue
+            old = route["endpoint"].encode() + struct.pack("<II", 4, route["tpg"])
+            if acl_layout == "one_shared":
+                route["endpoint"] = "10.0.0.11:3260"
+            route.update(tpg=1, mapped_lun=ordinal + 1)
+            self.assertEqual(chunk.count(old), 1)
+            chunk = chunk.replace(old, route["endpoint"].encode() + struct.pack("<II", 4, route["tpg"]))
+            if acl_layout == "independent" or ordinal != 0:
+                old_initiator = route["initiator"].encode()
+                route["initiator"] = "iqn.2026-09.test:guest1"
+                chunk = chunk.replace(old_initiator, route["initiator"].encode())
+            route["digest"] = hashlib.sha256(b"PGRAC-TARGET-ROUTE-V1\0" + struct.pack("<I", ordinal)
+                                             + chunk).hexdigest()
+            chunks.append(chunk)
+        payload = b"".join(chunks)
+        signatures = {
+            "independent": ("8b018c4378e4a694d8f779bc1cfa9b28f6ea5979431aa77986140ef0f565f703"
+                            "8cc6899428ac245e25537ee4c7deabe6fd165b27672d7bca05576c2465a78c01"),
+            "one_shared": ("640a14babfa6ef5bce5fca728ac84bfee109de3151f64423bf24ab8e37366de5"
+                           "4f5a89d324334d33256349b87e2a380f4f541d7f4be4bb5bcb0a5aa336fa9d07"),
+            "identical": ("3a2e98ca78e045e38de0776d501c027c10e8bb1707c4a393079b8f21b83c3aa7"
+                          "12824890a53e95278682cb47d27f3ba36199916bce2949330cf65e9be1675b08"),
+        }
+        peer["signed_map"] = (header + payload + bytes.fromhex(signatures[acl_layout])).hex()
+        peer["protected_set_digest"] = hashlib.sha256(payload).hexdigest()
+        self.document["nodes"].append(peer)
+        self.write()
+
+    def test_lima_nodes_can_share_storage_and_one_guest_can_group_luns(self):
+        self.add_signed_lima_peer("independent")
+        registry = self.load_ok()
+        original, peer = registry.node(2), registry.node(3)
+        self.assertNotEqual(original.mapping.guest_uuid, peer.mapping.guest_uuid)
+        self.assertEqual([b.storage_path for b in original.bindings], [b.storage_path for b in peer.bindings])
+        self.assertEqual({(b.portal, b.port) for b in original.bindings + peer.bindings},
+                         {("10.0.0.10", 3260)})
+        self.assertEqual({(b.target, b.tpg, b.initiator) for b in peer.bindings},
+                         {("iqn.2026-09.test:target", 1, "iqn.2026-09.test:guest1")})
+        self.assertEqual([b.mapped_lun for b in peer.bindings], [1, 2, 3, 4])
+
+    def check_shared_lima_acl_refuses(self, acl_layout):
+        self.add_signed_lima_peer(acl_layout)
+        nodes = self.document["nodes"]
+        # Each signed node is valid on its own. Only the pair shares an ACL.
+        for node in nodes:
+            self.document["nodes"] = [node]
+            self.write()
+            self.assertEqual(len(self.load_ok().node(node["node_id"]).bindings), 4)
+        for order in (nodes, list(reversed(nodes))):
+            self.document["nodes"] = order
+            self.write()
+            with self.subTest(first=order[0]["node_id"]), self.assertRaisesRegex(
+                    TargetJournalError, "^TARGET_REGISTRY_SHARED_ACL$"):
+                self.load()
+
+    def test_lima_nodes_cannot_share_one_acl_across_portals_and_mapped_luns(self):
+        self.check_shared_lima_acl_refuses("one_shared")
+
+    def test_lima_nodes_cannot_claim_identical_native_routes(self):
+        self.check_shared_lima_acl_refuses("identical")
+
+    def test_explicit_lima_selects_the_signed_lima_map(self):
+        self.use_signed_lima_map()
+        self.document["fence_profile"] = "pacemaker-lima-v1"
+        self.write()
+        result = self.load_ok().node(2)
+        self.assertEqual(result.mapping.profile, "pre2-lima-gfs2-v1")
+        self.assertEqual(result.mapping.guest_uuid, "05" * 16)
+        self.assertEqual(len(result.bindings), 4)
+        self.assertEqual(tuple(b.digest for b in result.bindings),
+                         tuple(route.digest for route in result.mapping.routes))
+
+    def test_lima_requires_independent_matching_fence_profile(self):
+        self.use_signed_lima_map()
+        with self.assertRaises(TargetJournalError):
+            self.load()
+        for name in ("pacemaker-libvirt-v1", "pre2-lima-gfs2-v1", "Pacemaker-lima-v1",
+                     "pacemaker-lima-v1-extra", None):
+            self.document["fence_profile"] = name
+            self.write()
+            with self.subTest(name=name), self.assertRaises(TargetJournalError):
+                self.load()
+
+    def test_legacy_map_requires_matching_fence_profile(self):
+        self.document["fence_profile"] = "pacemaker-libvirt-v1"
+        self.write()
+        self.assertEqual(self.load_ok().node(2).mapping.profile, "pre2-kvm-gfs2-v1")
+        self.document["fence_profile"] = "pacemaker-lima-v1"
+        self.write()
+        with self.assertRaises(TargetJournalError):
+            self.load()
+
+    def test_lima_opt_in_does_not_bypass_signature(self):
+        self.use_signed_lima_map()
+        self.document["fence_profile"] = "pacemaker-lima-v1"
+        node = self.document["nodes"][0]
+        signed = bytearray.fromhex(node["signed_map"])
+        signed[-1] ^= 1
+        node["signed_map"] = signed.hex()
+        self.write()
+        with self.assertRaises(TargetJournalError):
+            self.load()
+
+    def test_lima_registry_cannot_inherit_or_erase_a_legacy_deny(self):
+        original = self.load_ok()
+        identity = original.drain_identity(2, "aa" * 16, 1, "bb" * 16, "cc" * 16)
+        uid = os.geteuid()
+        with TargetJournal(self.directory, original.inventory_digest, initialize=True, owner_uid=uid) as journal:
+            journal.deny(identity)
+            recorded = journal.digest
+
+        self.use_signed_lima_map()
+        self.document["fence_profile"] = "pacemaker-lima-v1"
+        self.write()
+        lima = self.load_ok()
+        with self.assertRaisesRegex(TargetJournalError, "^TARGET_JOURNAL_GENESIS$"):
+            with TargetJournal(self.directory, lima.inventory_digest, owner_uid=uid):
+                pass
+        with TargetJournal(self.directory, original.inventory_digest, owner_uid=uid) as journal:
+            self.assertEqual(journal.digest, recorded)
+            self.assertEqual([state.identity for state in journal.denied()], [identity])
 
     def test_complete_registry_preserves_native_locators_and_derived_identity(self):
         registry = self.load_ok()
@@ -221,7 +382,6 @@ class TargetRegistryTests(unittest.TestCase):
         self.write()
         second = self.load_ok()
         self.assertNotEqual(first.inventory_digest, second.inventory_digest)
-        from target_journal import TargetJournal
         with TargetJournal(self.directory, first.inventory_digest, initialize=True, owner_uid=os.geteuid()):
             pass
         with self.assertRaises(TargetJournalError):

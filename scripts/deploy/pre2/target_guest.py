@@ -10,7 +10,7 @@ import uuid
 import xml.etree.ElementTree as ET
 
 from target_journal import TargetJournalError, _hex
-from target_mapping import ProtectedMap
+from target_mapping import KVM_DEPLOYMENT_PROFILE, ProtectedMap
 
 LIBVIRT_VERSION = 10000000
 DOMAIN_SHUTOFF = 5
@@ -106,7 +106,7 @@ def observe_running(connection, mapping, deadline_mono_ns):
 
 def _observe(connection, mapping, deadline_mono_ns, *, running):
     try:
-        if (type(mapping) is not ProtectedMap or mapping.profile != "pre2-kvm-gfs2-v1"
+        if (type(mapping) is not ProtectedMap or mapping.profile != KVM_DEPLOYMENT_PROFILE
                 or not _hex(mapping.hypervisor_uuid, 32) or not _hex(mapping.guest_uuid, 32)
                 or type(deadline_mono_ns) is not int or not 0 < deadline_mono_ns < 1 << 64
                 or time.monotonic_ns() >= deadline_mono_ns):

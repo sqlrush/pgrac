@@ -15,9 +15,36 @@ from target_registry import TargetRegistry
 from target_rejoin_operation import rejoin_operation
 from target_transport import AuthenticatedTargetRequest, MAX_FRAME_BYTES
 
+
 def _fresh(deadline, target_boot_id):
     if time.monotonic_ns() >= deadline or operation._kernel_boot_id() != target_boot_id:
         raise TargetJournalError("TARGET_COMMAND_CHANGED")
+
+
+def _authenticated_command(request, registry, journal):
+    if (type(request) is not AuthenticatedTargetRequest
+            or not _hex(request.peer_sha256, 64)
+            or not _uint(request.deadline_mono_ns)
+            or time.monotonic_ns() >= request.deadline_mono_ns
+            or type(request.payload) is not bytes
+            or not 1 <= len(request.payload) <= MAX_FRAME_BYTES
+            or type(registry) is not TargetRegistry or type(journal) is not TargetJournal
+            or registry.inventory_digest != journal.inventory):
+        raise TargetJournalError("TARGET_COMMAND_CONTEXT")
+    return decode_command(request.payload)
+
+
+def _bound_operation(document, registry, target_boot):
+    node = registry.node(document["node_id"])
+    for key in ("system_identifier", "mapping_generation", "protected_set_digest"):
+        expected = getattr(node.mapping, key)
+        if type(document[key]) is not type(expected) or document[key] != expected:
+            raise TargetJournalError("TARGET_COMMAND_BINDING")
+    if document["target_boot_id"] != target_boot:
+        raise TargetJournalError("TARGET_COMMAND_BOOT")
+    identity = registry.drain_identity(document["node_id"], document["operation_id"],
+                                      document["attempt"], document["daemon_boot_id"], target_boot)
+    return node, identity
 
 
 def dispatch_target(request, registry, journal, root, connection, *, startup_config=None, closed_reconcile=False):
@@ -29,16 +56,9 @@ def dispatch_target(request, registry, journal, root, connection, *, startup_con
     The enclosing owner must bound native calls with its worker watchdog.
     """
     try:
-        if (type(closed_reconcile) is not bool or type(request) is not AuthenticatedTargetRequest
-                or not _hex(request.peer_sha256, 64)
-                or not _uint(request.deadline_mono_ns)
-                or time.monotonic_ns() >= request.deadline_mono_ns
-                or type(request.payload) is not bytes
-                or not 1 <= len(request.payload) <= MAX_FRAME_BYTES
-                or type(registry) is not TargetRegistry or type(journal) is not TargetJournal
-                or registry.inventory_digest != journal.inventory):
+        if type(closed_reconcile) is not bool:
             raise TargetJournalError("TARGET_COMMAND_CONTEXT")
-        document = decode_command(request.payload)
+        document = _authenticated_command(request, registry, journal)
         action = document["action"]
         if closed_reconcile and action not in ("identity", "prepare_deny", "complete_off",
                                                "rejoin_prepare_revoke", "rejoin_complete_off"):
@@ -57,15 +77,7 @@ def dispatch_target(request, registry, journal, root, connection, *, startup_con
                                "challenge": document["challenge"], "target_boot_id": target_boot,
                                "inventory_digest": registry.inventory_digest})
 
-        node = registry.node(document["node_id"])
-        for key in ("system_identifier", "mapping_generation", "protected_set_digest"):
-            expected = getattr(node.mapping, key)
-            if type(document[key]) is not type(expected) or document[key] != expected:
-                raise TargetJournalError("TARGET_COMMAND_BINDING")
-        if document["target_boot_id"] != target_boot:
-            raise TargetJournalError("TARGET_COMMAND_BOOT")
-        identity = registry.drain_identity(document["node_id"], document["operation_id"],
-                                           document["attempt"], document["daemon_boot_id"], target_boot)
+        node, identity = _bound_operation(document, registry, target_boot)
         _fresh(request.deadline_mono_ns, target_boot)
         if closed_reconcile:
             intent = rejoin_intent(document) if action in REJOIN_ACTIONS else None
