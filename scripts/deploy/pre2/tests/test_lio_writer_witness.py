@@ -59,12 +59,88 @@ class HeldWriterReadbackTests(unittest.TestCase):
         result = self.check(*extra)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(result.stdout, "")
+        self.assertTrue(result.stderr.startswith("scratch-writer readback refused:"), result.stderr)
 
     def test_reads_both_native_event_sequences(self):
         result = self.check()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines(),
                          ["node3 pwrite EIO", "node0 pwrite 4096 bytes and fsync succeeded"])
+
+    def connection(self, node):
+        writer = self.traces[node][0]["identity"]
+        return dict(node=node, boot_id=writer["boot_id"], target=TARGET,
+                    generation=TARGET.split(":")[-1],
+                    session="\n".join((f"Target: {TARGET} (non-flash)",
+                                       "Current Portal: 192.168.117.1:3260,1",
+                                       "Persistent Portal: 192.168.117.1:3260,1",
+                                       "Iface Transport: tcp",
+                                       f"Iface Initiatorname: iqn.2026-11.org.pgrac.lab4:node{node}",
+                                       "iSCSI Connection State: LOGGED IN",
+                                       "iSCSI Session State: LOGGED_IN")),
+                    devices=[dict(name="scratch", lun=4, type="disk", path=writer["device"],
+                                  by_path=ROUTE, serial=SERIAL, wwn="0x6001405" + "a" * 25,
+                                  size=1073741824, mountpoints=[None])])
+
+    def save_connections(self, *reports):
+        for node, report in zip((3, 0), reports):
+            (self.root / f"node{node}-connect.log").write_text(json.dumps(report))
+
+    def test_binds_each_local_device_to_one_shared_scratch_disk(self):
+        for row in self.traces[0]:
+            row["identity"].update(device="/dev/sdc", minor=32)
+        self.save(self.traces)
+        self.save_connections(self.connection(3), self.connection(0))
+        result = self.check("--require-initiator-binding", "--require-denial-timing")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("0x6001405" + "a" * 25, result.stdout)
+
+    def test_rejects_consistent_writer_on_wrong_device_or_guest_boot(self):
+        self.save_connections(self.connection(3), self.connection(0))
+        for node, key, value in ((3, "device", "/dev/sdz"), (0, "boot_id", SERIAL)):
+            with self.subTest(node=node):
+                traces = copy.deepcopy(self.traces)
+                for row in traces[node]:
+                    row["identity"][key] = value
+                self.save(traces)
+                self.assertEqual(self.check().returncode, 0)
+                self.refuses("--require-initiator-binding")
+
+    def test_binding_requires_both_reports_and_one_live_target_session(self):
+        report = self.connection(3)
+        self.save_connections(report)
+        self.refuses("--require-initiator-binding")
+        for old, new in ((TARGET, "other"), ("3260,1", "3260,2"), ("node3", "node0"),
+                         ("tcp", "iser"), ("LOGGED_IN", "FAILED"), ("LOGGED IN", "FREE"),
+                         ("Target:", "Target: wrong\nTarget:")):
+            with self.subTest(field=old):
+                self.save_connections(dict(report, session=report["session"].replace(old, new)),
+                                      self.connection(0))
+                self.refuses("--require-initiator-binding")
+
+    def test_refuses_unbound_or_ambiguous_inventory(self):
+        report = self.connection(0)
+        disk = report["devices"][0]
+        changes = [dict(node=False), dict(target="other"), dict(generation="old"), dict(devices=[]),
+                   dict(devices=[disk, dict(name="vote0", path=disk["path"])]),
+                   dict(devices=[disk, dict(name="vote0", wwn=disk["wwn"])])]
+        for update in (dict(lun=4.0), dict(serial="other"), dict(type="part"), dict(size=512),
+                       dict(size=1073741824.0), dict(mountpoints=["/mnt"]), dict(mountpoints=[]),
+                       dict(by_path=ROUTE[:-1] + "1"), dict(wwn=""), dict(wwn="0x" + "c" * 32)):
+            changes.append(dict(devices=[dict(disk, **update)]))
+        for change in changes:
+            with self.subTest(change=change):
+                self.save_connections(self.connection(3), dict(report, **change))
+                self.refuses("--require-initiator-binding")
+
+    def test_requires_persistent_portal_for_the_writer_by_path(self):
+        report = self.connection(3)
+        expected = "Persistent Portal: 192.168.117.1:3260,1"
+        for other in ("", "Persistent Portal: 192.0.2.9:3260,1", expected + "\n" + expected):
+            with self.subTest(portal=other):
+                self.save_connections(dict(report, session=report["session"].replace(expected, other)),
+                                      self.connection(0))
+                self.refuses("--require-initiator-binding")
 
     def test_requires_eio_from_pwrite_after_ready(self):
         for change in ({"errno": errno.EBADF}, {"errno": errno.ETIMEDOUT}, {"errno": 5.0},

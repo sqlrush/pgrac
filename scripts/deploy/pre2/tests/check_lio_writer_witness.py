@@ -1,23 +1,24 @@
 """Read the node3 denied writer and node0 surviving writer from the four-node lab test.
 
-Supply the scratch route and serial independently from the storage layout. This
-reports the writers' syscalls only. Run provenance, the drain, power observations
-and provider receipts are verified separately by their respective owners.
+Supply the scratch route and serial independently from the storage layout.
+Optionally bind the writers to their pre-drain iSCSI and block-device reports.
+Run provenance, drain completion and power observations require separate evidence.
 """
 
 import argparse
 import errno
 import json
 from pathlib import Path
+import re
 import uuid
 
-from lio_writer_probe import OFFSET, PAGE, check_request
+from lio_writer_probe import OFFSET, PAGE, SCRATCH_BYTES, check_request
 
 
 def unique_fields(pairs):
     fields = dict(pairs)
     if len(fields) != len(pairs):
-        raise ValueError("duplicate writer field")
+        raise ValueError("duplicate evidence field")
     return fields
 
 
@@ -81,7 +82,52 @@ def read_writer(directory, node, route, serial, denied):
             last_time = timestamp
         if stream.read(1):
             raise ValueError(f"node{node} has an extra writer event")
-    return original["boot_id"], denied_elapsed
+    return original, denied_elapsed
+
+
+def initiator_disk(directory, node, writer):
+    with (directory / f"node{node}-connect.log").open(encoding="utf-8") as stream:
+        report = json.load(stream, object_pairs_hook=unique_fields)
+    portal, target = Path(writer["route"]).name.removeprefix("ip-").removesuffix("-lun-4").split("-iscsi-")
+    if (not isinstance(report, dict) or type(report.get("node")) is not int
+            or report["node"] != node or report.get("boot_id") != writer["boot_id"]
+            or report.get("target") != target or report.get("generation") != target.split(":")[-1]):
+        raise ValueError(f"node{node} connection report differs from writer boot or target")
+
+    expected = {"Target": f"{target} (non-flash)", "Current Portal": f"{portal},1",
+                "Persistent Portal": f"{portal},1",
+                "Iface Transport": "tcp", "Iface Initiatorname": f"{target.split(':')[0]}:node{node}",
+                "iSCSI Connection State": "LOGGED IN", "iSCSI Session State": "LOGGED_IN"}
+    session = report.get("session")
+    if not isinstance(session, str):
+        raise ValueError(f"node{node} missing iSCSI session")
+    fields = (line.strip().partition(":") for line in session.splitlines())
+    observed = unique_fields([(key, value.strip()) for key, _, value in fields if key in expected])
+    if observed != expected:
+        raise ValueError(f"node{node} iSCSI session differs from expected initiator or target")
+
+    devices = report.get("devices")
+    if not isinstance(devices, list) or not all(isinstance(d, dict) for d in devices):
+        raise ValueError(f"node{node} missing block-device inventory")
+    identity = {"name": "scratch", "lun": 4, "by_path": writer["route"],
+                "path": writer["device"], "serial": writer["serial"]}
+    # Each identifier must select the same, unique inventory row.
+    matches = [d for d in devices if any(d.get(k) == v for k, v in identity.items())]
+    if len(matches) != 1:
+        raise ValueError(f"node{node} expected one scratch disk")
+    disk = matches[0]
+    if (disk.get("type") != "disk" or type(disk.get("lun")) is not int
+            or any(disk.get(k) != v for k, v in identity.items())):
+        raise ValueError(f"node{node} writer does not match one scratch disk")
+    mounts = disk.get("mountpoints")
+    if (type(disk.get("size")) is not int or disk["size"] != SCRATCH_BYTES
+            or not isinstance(mounts, list) or not mounts or any(m is not None for m in mounts)):
+        raise ValueError(f"node{node} expected the unmounted lab scratch disk of {SCRATCH_BYTES} bytes")
+    wwn = disk.get("wwn")
+    if (not isinstance(wwn, str) or not re.fullmatch(r"0x[0-9a-f]{32}", wwn)
+            or not int(wwn, 16) or sum(d.get("wwn") == wwn for d in devices) != 1):
+        raise ValueError(f"node{node} scratch disk lacks a unique WWN")
+    return wwn
 
 
 def main():
@@ -89,15 +135,21 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("--route", required=True)
     parser.add_argument("--serial", required=True)
+    parser.add_argument("--require-initiator-binding", action="store_true",
+                        help="match each writer to its nodeN-connect.log session and scratch disk")
     parser.add_argument("--require-denial-timing", action="store_true",
                         help="require and report the writer-local interval from pwrite entry to its EIO record")
     args = parser.parse_args()
     try:
         check_request(args.route, args.serial)
-        victim_boot, denied_elapsed = read_writer(args.directory, 3, args.route, args.serial, denied=True)
-        survivor_boot, _ = read_writer(args.directory, 0, args.route, args.serial, denied=False)
-        if victim_boot == survivor_boot:
+        victim, denied_elapsed = read_writer(args.directory, 3, args.route, args.serial, denied=True)
+        survivor, _ = read_writer(args.directory, 0, args.route, args.serial, denied=False)
+        if victim["boot_id"] == survivor["boot_id"]:
             raise ValueError("two distinct guest boots required")
+        if args.require_initiator_binding:
+            wwn = initiator_disk(args.directory, 3, victim)
+            if wwn != initiator_disk(args.directory, 0, survivor):
+                raise ValueError("initiators report different scratch disk WWNs")
         if args.require_denial_timing and denied_elapsed is None:
             raise ValueError("node3 capture lacks the start time of the denied pwrite")
     except (OSError, ValueError) as error:
@@ -105,6 +157,8 @@ def main():
 
     print("node3 pwrite EIO")
     print(f"node0 pwrite {PAGE} bytes and fsync succeeded")
+    if args.require_initiator_binding:
+        print(f"node3 and node0 writers match pre-drain initiator reports for scratch WWN {wwn}")
     if args.require_denial_timing:
         print(f"node3 denied pwrite elapsed_ns={denied_elapsed}")
 

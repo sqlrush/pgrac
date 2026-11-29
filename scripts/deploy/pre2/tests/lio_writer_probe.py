@@ -19,6 +19,7 @@ import uuid
 
 PAGE = 4096
 OFFSET = 524288
+SCRATCH_BYTES = 1 << 30
 
 
 def check_request(route, serial):
@@ -84,7 +85,7 @@ def open_scratch(route, serial):
         ["lsblk", "--json", "--bytes", "--output", "PATH,TYPE,SIZE,SERIAL,MOUNTPOINTS",
          "--", str(path)], text=True, timeout=10))["blockdevices"]
     if (len(devices) != 1 or devices[0]["path"] != str(path)
-            or devices[0]["type"] != "disk" or devices[0]["size"] != 1073741824
+            or devices[0]["type"] != "disk" or devices[0]["size"] != SCRATCH_BYTES
             or devices[0]["serial"] != serial or devices[0].get("children")
             or not devices[0]["mountpoints"]
             or any(x is not None for x in devices[0]["mountpoints"])):
