@@ -855,6 +855,7 @@ extern ClusterNormalStopPollResult cluster_hw_normal_stop_poll(const char **doma
 extern ClusterNormalStopPollResult cluster_undo_block0_normal_stop_poll(
 	bool post_checkpoint, const uint8 root_descriptor[CLUSTER_UNDO_ROOT_DESCRIPTOR_BYTES],
 	uint64 expected_epoch, uint32 *segment_out, int *tt_slot_out, const char **reason_out);
+extern void cluster_bufmgr_retire_failed_reads(void);
 struct ClusterBufferStopObservation;
 extern ClusterNormalStopPollResult cluster_bufmgr_normal_stop_observed(
 	bool post_checkpoint, bool require_pi_retired, struct buftag *tag_out,

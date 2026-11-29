@@ -9482,23 +9482,39 @@ cluster_bufmgr_failed_read_unpin_lock(BufferDesc *buf, BufferTag *tag, uint32 *h
 }
 
 static void
-cluster_bufmgr_failed_read_unpin_finish(BufferDesc *buf, BufferTag *tag, uint32 hash,
-									   LWLock *partition)
+cluster_bufmgr_retire_failed_read_locked(BufferDesc *buf, BufferTag *tag, uint32 hash,
+										LWLock *partition, const ClusterPcmOwnSnapshot *expected)
 {
 	ClusterPcmOwnSnapshot own;
+	ClusterPageWalRefV1 first;
 	uint32 state = LockBufHdr(buf);
 
+	/* A scanned descriptor has no protecting pin. Prove the slot beneath
+	 * mapping-X before indexing any per-slot ownership state. */
+	if (buf->buf_id < 0 || buf->buf_id >= NBuffers ||
+		BufTableLookup(tag, hash) != buf->buf_id || GetBufferDescriptor(buf->buf_id) != buf) {
+		UnlockBufHdr(buf, state);
+		LWLockRelease(partition);
+		return;
+	}
 	cluster_pcm_own_snapshot_post_state_locked(buf, state, &own);
 	if (BUF_STATE_GET_REFCOUNT(state) == 0 && BufferTagsEqual(&buf->tag, tag)
 		&& (state & (BM_TAG_VALID | BM_IO_ERROR)) == (BM_TAG_VALID | BM_IO_ERROR)
 		&& (state & (BM_VALID | BM_IO_IN_PROGRESS | BM_DIRTY | BM_JUST_DIRTIED
 					| BM_CHECKPOINT_NEEDED | BM_PIN_COUNT_WAITER)) == 0
+		&& (expected == NULL || cluster_pcm_own_snapshot_equal_exact(expected, &own))
 		&& own.buffer_type == (uint8) BUF_TYPE_CURRENT
 		&& own.pcm_state == (uint8) PCM_STATE_N
 		&& own.flags == 0 && own.writer_activation_token == 0
 		&& own.resource_x_activation_generation == 0
 		&& own.generation < UINT64_MAX - 1 && own.reservation_token != UINT64_MAX
-		&& cluster_pcm_own_delivery_attempt_get(buf->buf_id) == 0) {
+		&& cluster_pcm_own_delivery_attempt_get(buf->buf_id) == 0
+		&& (pg_atomic_read_u64(&ClusterPcmOwnArray[buf->buf_id].write_io_generation) & 1) == 0
+		&& ClusterPcmOwnArray[buf->buf_id].service_waiters == 0
+		&& buf->pi_flags == 0 && buf->pi_buf_id == INVALID_BUFFER_ID
+		&& buf->cr_chain_head == INVALID_BUFFER_ID && buf->cr_chain_next == INVALID_BUFFER_ID
+		&& buf->cf_state == CF_STATE_NONE && buf->cf_request_count == 0
+		&& cluster_page_wal_first_observe_locked_v1(buf, &first) == CLUSTER_PAGE_WAL_FIRST_ABSENT) {
 		/* This N-only, unpinned commit cannot release a foreign holder or
 		 * write data. It owns the original tag/flag reset, mapping removal
 		 * and free-list publication, and releases both locks itself. */
@@ -9507,6 +9523,45 @@ cluster_bufmgr_failed_read_unpin_finish(BufferDesc *buf, BufferTag *tag, uint32 
 	}
 	UnlockBufHdr(buf, state);
 	LWLockRelease(partition);
+}
+
+/* A final releaser carrying an LWLock or inside a critical section cannot
+ * acquire mapping-X. After frontend exit, retire any such unpinned input
+ * errors before the first independent normal-stop observation. */
+void
+cluster_bufmgr_retire_failed_reads(void)
+{
+	bool held_lock = false;
+
+	if (CritSectionCount != 0 || BufferDescriptors == NULL || ClusterPcmOwnArray == NULL)
+		return;
+	ForEachLWLockHeldByMe(cluster_bufmgr_failed_read_held_lock, &held_lock);
+	if (held_lock)
+		return;
+
+	for (int i = 0; i < NBuffers; i++) {
+		BufferDesc *buf = GetBufferDescriptor(i);
+		ClusterPcmOwnSnapshot observed;
+		const uint32 mask = BM_TAG_VALID | BM_VALID | BM_IO_ERROR | BUF_REFCOUNT_MASK
+			| BM_DIRTY | BM_JUST_DIRTIED | BM_CHECKPOINT_NEEDED | BM_IO_IN_PROGRESS
+			| BM_PIN_COUNT_WAITER;
+		uint32 state, hash;
+		LWLock *partition;
+
+		if ((pg_atomic_read_u32(&buf->state) & mask) != (BM_TAG_VALID | BM_IO_ERROR))
+			continue;
+		state = LockBufHdr(buf);
+		if (buf->buf_id != i || (state & mask) != (BM_TAG_VALID | BM_IO_ERROR)) {
+			UnlockBufHdr(buf, state);
+			continue;
+		}
+		cluster_pcm_own_snapshot_post_state_locked(buf, state, &observed);
+		UnlockBufHdr(buf, state);
+		hash = BufTableHashCode(&observed.tag);
+		partition = BufMappingPartitionLock(hash);
+		LWLockAcquire(partition, LW_EXCLUSIVE);
+		cluster_bufmgr_retire_failed_read_locked(buf, &observed.tag, hash, partition, &observed);
+	}
 }
 #endif
 
@@ -9607,8 +9662,8 @@ UnpinBuffer(BufferDesc *buf)
 		}
 #ifdef USE_PGRAC_CLUSTER
 		if (failed_read_partition != NULL)
-			cluster_bufmgr_failed_read_unpin_finish(
-				buf, &failed_read_tag, failed_read_hash, failed_read_partition);
+			cluster_bufmgr_retire_failed_read_locked(
+				buf, &failed_read_tag, failed_read_hash, failed_read_partition, NULL);
 #endif
 		ForgetPrivateRefCountEntry(ref);
 	}
@@ -17729,6 +17784,7 @@ cluster_bufmgr_pcm_own_reclaim_read_image_for_delivery_exact(int expected_buffer
 	ClusterPcmOwnSnapshot live;
 	ClusterPcmOwnResult result = CLUSTER_PCM_OWN_BUSY;
 	BufferDesc *buf;
+	BufferTag lookup_tag;
 	LWLock *partition_lock;
 	LWLock *content_lock;
 	uint32 hashcode, buf_state;
@@ -17761,10 +17817,11 @@ cluster_bufmgr_pcm_own_reclaim_read_image_for_delivery_exact(int expected_buffer
 	if (LWLockHeldByMe(content_lock))
 		return CLUSTER_PCM_OWN_BUSY;
 
-	hashcode = BufTableHashCode(&published->tag);
+	lookup_tag = published->tag;
+	hashcode = BufTableHashCode(&lookup_tag);
 	partition_lock = BufMappingPartitionLock(hashcode);
 	LWLockAcquire(partition_lock, LW_SHARED);
-	buffer_id = BufTableLookup(&published->tag, hashcode);
+	buffer_id = BufTableLookup(&lookup_tag, hashcode);
 	if (buffer_id != expected_buffer_id) {
 		LWLockRelease(partition_lock);
 		return CLUSTER_PCM_OWN_STALE;
@@ -22164,7 +22221,7 @@ cluster_bufmgr_pcm_own_begin_x_revoke_held_by_tag(
 	uint32 hashcode;
 	uint32 buf_state;
 	int buffer_id;
-	bool caller_pinned = false;
+	bool caller_pinned PG_USED_FOR_ASSERTS_ONLY = false;
 
 	if (held_out != NULL)
 		memset(held_out, 0, sizeof(*held_out));

@@ -539,6 +539,8 @@ transition_lock_acquire(LWLock *lock, LWLockMode mode)
 			transition_buf->tag.blockNum++;
 		else if (failed_read_lock_drift == 4)
 			pg_atomic_write_u64(&ClusterPcmOwnArray[0].generation, UINT64_MAX);
+		else if (failed_read_lock_drift == 5)
+			pg_atomic_fetch_add_u64(&ClusterPcmOwnArray[0].generation, 1);
 		failed_read_lock_drift = 0;
 	} else {
 		UT_ASSERT(lock == BufferDescriptorGetContentLock(transition_buf));
@@ -1695,6 +1697,7 @@ n_predecessor_fixture(BufferDesc *buf, ClusterPcmOwnEntry *entry, uint8 image)
 	buf->tag.relNumber = 16393;
 	buf->tag.forkNum = VISIBILITYMAP_FORKNUM;
 	buf->buffer_type = image;
+	buf->pi_buf_id = buf->cr_chain_head = buf->cr_chain_next = INVALID_BUFFER_ID;
 	buf->pcm_state = PCM_STATE_N;
 	pg_atomic_init_u32(&buf->state, BM_TAG_VALID | BM_VALID);
 	pg_atomic_init_u64(&entry->generation, 48);

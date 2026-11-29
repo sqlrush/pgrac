@@ -4358,7 +4358,7 @@ test_cluster_heap_private_ref.inc: $(top_srcdir)/src/backend/storage/buffer/bufm
 test_cluster_heap_primitive_pin.inc: $(top_srcdir)/src/backend/storage/buffer/bufmgr.c Makefile
 	@awk '/^cluster_pcm_own_snapshot_post_state_locked\(/ { print "static inline void"; emit=1; found++ } \
 	     /^PinBuffer\(/ { print "static bool"; emit=1; found++ } \
-	     /^(UnpinBuffer|cluster_bufmgr_failed_read_held_lock|cluster_bufmgr_failed_read_unpin_finish)\(/ { print "static void"; emit=1; found++ } \
+	     /^(UnpinBuffer|cluster_bufmgr_failed_read_held_lock|cluster_bufmgr_retire_failed_read_locked)\(/ { print "static void"; emit=1; found++ } \
 	     /^cluster_bufmgr_failed_read_unpin_lock\(/ { print "static LWLock *"; emit=1; found++ } \
 	     emit { print } emit && /^}/ { emit=0; done++ } \
 	     END { if (found != 6 || done != 6 || emit) exit 1 }' $< > $@.tmp
@@ -8975,6 +8975,7 @@ clean distclean maintainer-clean:
 		test_cluster_first_fill_holder.inc test_cluster_first_fill_holder.inc.tmp \
 		test_cluster_pcm_first_fill_master.inc test_cluster_pcm_first_fill_master.inc.tmp
 	rm -f test_cluster_pcm_read_source_owner.inc test_cluster_pcm_read_source_owner.inc.tmp
+	rm -f test_cluster_pcm_failed_read_prepare.inc test_cluster_pcm_failed_read_prepare.inc.tmp
 	rm -f test_cluster_pcm_read_source_stop.inc test_cluster_pcm_read_source_stop.inc.tmp \
 		test_cluster_pcm_failed_read_eviction.inc test_cluster_pcm_failed_read_eviction.inc.tmp
 	rm -f test_cluster_ko_writeback_io.inc test_cluster_ko_writeback_io.inc.tmp \
@@ -9938,7 +9939,7 @@ test_cluster_pcm_abort_read_image.inc: $(top_srcdir)/src/backend/storage/buffer/
 	awk '/^cluster_bufmgr_pcm_read_image_last_pin\(/ { print "static void"; emit=1; retire++ } \
 	     /^cluster_bufmgr_failed_read_held_lock\(/ { print "static void"; emit=1; held++ } \
 	     /^cluster_bufmgr_failed_read_unpin_lock\(/ { print "static LWLock *"; emit=1; lock++ } \
-	     /^cluster_bufmgr_failed_read_unpin_finish\(/ { print "static void"; emit=1; finish++ } \
+	     /^cluster_bufmgr_retire_failed_read_locked\(/ { print "static void"; emit=1; finish++ } \
 	     /^UnpinBuffer\(/ { print "static void"; emit=1; unpin++ } \
 	     emit { print } /^}/ { emit=0 } \
 	     END { if (unpin != 1 || retire != 1 || held != 1 || lock != 1 || finish != 1 || emit) exit 1 }' $< > $@.tmp
@@ -16919,11 +16920,18 @@ test_cluster_pcm_read_source_owner.inc: $(top_srcdir)/src/backend/storage/buffer
 test_cluster_pcm_read_source_stop.inc: $(top_srcdir)/src/backend/storage/buffer/bufmgr.c Makefile
 	awk '/^cluster_bufmgr_stop_held_lock\(/ { print "static void"; emit=1; held++ } \
 	     /^cluster_bufmgr_stop_poll\(/ { print "static ClusterNormalStopPollResult"; emit=1; scan++ } \
+	     /^cluster_bufmgr_retire_failed_reads\(/ { print "void"; emit=1; retire++ } \
 	     emit { print } /^}/ { emit=0 } \
-	     END { if (held != 1 || scan != 1 || emit) exit 1 }' $< > $@.tmp
+	     END { if (held != 1 || scan != 1 || retire != 1 || emit) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
+test_cluster_pcm_failed_read_prepare.inc: $(top_srcdir)/src/backend/cluster/cluster_clean_leave.c Makefile
+	awk '/^cluster_normal_stop_checkpoint_prepare\(/ { print "bool"; emit=1; found++ } \
+	     emit { print } /^}/ { emit=0 } END { if (found != 1 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
 test_cluster_pcm_read_source: test_cluster_pcm_read_source.c test_cluster_pcm_own \
+		test_cluster_pcm_failed_read_prepare.inc \
 		test_cluster_pcm_read_source_stop.inc \
 		test_cluster_pcm_read_source_owner.inc \
 		$(top_srcdir)/src/backend/cluster/cluster_block_io_trace.c \
@@ -18928,7 +18936,7 @@ test_cluster_survivor_buffer_native.inc: $(top_srcdir)/src/backend/storage/buffe
 	     /^(ReservePrivateRefCountEntry|ForgetPrivateRefCountEntry)\(/ { print "static void"; emit=1; refs++ } \
 	     /^(NewPrivateRefCountEntry|GetPrivateRefCountEntry)\(/ { print "static PrivateRefCountEntry *"; emit=1; lookup++ } \
 	     /^PinBuffer\(/ { print "static bool"; emit=1; pin++ } \
-	     /^(UnpinBuffer|cluster_bufmgr_pcm_read_image_last_pin|cluster_bufmgr_failed_read_held_lock|cluster_bufmgr_failed_read_unpin_finish)\(/ { print "static void"; emit=1; unpin++ } \
+	     /^(UnpinBuffer|cluster_bufmgr_pcm_read_image_last_pin|cluster_bufmgr_failed_read_held_lock|cluster_bufmgr_retire_failed_read_locked)\(/ { print "static void"; emit=1; unpin++ } \
 	     /^cluster_bufmgr_failed_read_unpin_lock\(/ { print "static LWLock *"; emit=1; release++ } \
 	     emit { print } /^}/ { emit=0 } \
 	     END { if (snap != 2 || observe != 1 || refs != 2 || lookup != 2 || pin != 1 || unpin != 4 || release != 1 || emit) exit 1 }' $< > $@.tmp

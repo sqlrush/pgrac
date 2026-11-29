@@ -37,6 +37,7 @@
 #include "storage/buf_internals.h"
 #include "utils/memutils.h"
 #include "utils/resowner.h"
+#include "cluster/cluster_semantic_survivor_local.h"
 #include "../../backend/cluster/cluster_clean_leave.c"
 #include "test_cluster_pi_empty_batch_fixture.h"
 #include "../../backend/cluster/cluster_service_observe.c"
@@ -446,6 +447,12 @@ ClusterNormalStopPollResult
 cluster_bufmgr_normal_stop_local_checkpoint_poll(BufferTag *tag, int *buffer, const char **reason)
 {
 	return cluster_bufmgr_normal_stop_poll(false, tag, buffer, reason);
+}
+
+void
+cluster_bufmgr_retire_failed_reads(void)
+{
+	/* This fixture supplies the BUFMGR observation. */
 }
 
 ClusterNormalStopPollResult

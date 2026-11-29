@@ -221,7 +221,13 @@ fixture_source_complete(BufferDesc *buf, ClusterPcmReadSource *source, bool inst
 #define NBuffers 1
 #define GetBufferDescriptor(id) ((void)(id), transition_buf)
 #define LockBufHdr transition_lock_header
+#define BufTableHashCode(tag) ((void)(tag), 0U)
+#define BufMappingPartitionLock(hash) ((void)(hash), &transition_mapping_lock)
+#define LWLockAcquire transition_lock_acquire
 #include "test_cluster_pcm_read_source_stop.inc"
+#undef LWLockAcquire
+#undef BufMappingPartitionLock
+#undef BufTableHashCode
 #undef LockBufHdr
 #undef GetBufferDescriptor
 #undef NBuffers
@@ -359,6 +365,129 @@ UT_TEST(test_failed_read_last_pin_preserves_unretired_frames)
 	cluster_enabled = saved_enabled;
 	cluster_shared_config = saved_shared;
 	ClusterPcmOwnArray = saved;
+}
+
+/* Keep the real prepare entry and strict BUFMGR observer. The other
+ * shutdown modules and their distributed barrier are outside this fixture. */
+static bool
+cl_normal_stop_checkpoint_run(ClusterPhase1FullStopPlan *plan,
+							  ClusterNormalStopModuleObservation *observation,
+							  bool after_checkpoint)
+{
+	UT_ASSERT(!after_checkpoint && plan != NULL);
+	return cluster_bufmgr_stop_poll(false, false, NULL, NULL, &observation->reason, NULL)
+		== CLUSTER_NORMAL_STOP_READY;
+}
+
+static ClusterNormalStopState stop_control;
+static ClusterNormalStopState *cl_normal_stop = &stop_control;
+AuxProcType MyAuxProcType = CheckpointerProcess;
+#define cluster_normal_stop_requested() true
+#define cluster_normal_stop_failure() CLUSTER_NORMAL_STOP_FAILURE_NONE
+#include "test_cluster_pcm_failed_read_prepare.inc"
+#undef cluster_normal_stop_failure
+#undef cluster_normal_stop_requested
+
+UT_TEST(test_prepare_retires_aborted_input_after_locked_final_unpin)
+{
+	ClusterPcmOwnEntry *saved = ClusterPcmOwnArray;
+	bool saved_shared = cluster_shared_config;
+	BufferDesc buf;
+	ClusterPcmOwnEntry entry;
+	ClusterPhase1FullStopPlan plan = {0};
+	ClusterNormalStopModuleObservation observation = {0};
+
+	pg_atomic_init_u32(&stop_control.frontends_gone, 0);
+	for (int output = 0; output < 2; output++) {
+		uint32 state;
+
+		failed_read_fixture(&buf, &entry);
+		state = BM_TAG_VALID | BUF_REFCOUNT_ONE;
+		if (output)
+			state |= BM_VALID | BM_DIRTY;
+		pg_atomic_write_u32(&buf.state, state);
+		transition_owned_io = transition_io_wakes = 0;
+		UT_ASSERT(StartBufferIO(&buf, !output));
+		transition_production_abort(BufferDescriptorGetBuffer(&buf));
+		transition_mapping_held = true;
+		abort_read_image_unpin(&buf);
+		UT_ASSERT(transition_mapping_held);
+		transition_mapping_held = false;
+		state = pg_atomic_read_u32(&buf.state);
+		UT_ASSERT(state & BM_IO_ERROR);
+		UT_ASSERT_EQ(BUF_STATE_GET_REFCOUNT(state), 0);
+		UT_ASSERT_EQ(cluster_bufmgr_stop_poll(false, false, NULL, NULL, NULL, NULL),
+					 CLUSTER_NORMAL_STOP_INVALID);
+		pg_atomic_write_u32(&stop_control.frontends_gone, 0);
+		UT_ASSERT(!cluster_normal_stop_checkpoint_prepare(&plan, &observation));
+		UT_ASSERT_EQ(failed_read_deletes + failed_read_frees, 0);
+		pg_atomic_write_u32(&stop_control.frontends_gone, 1);
+		UT_ASSERT_EQ(cluster_normal_stop_checkpoint_prepare(&plan, &observation), !output);
+		UT_ASSERT_EQ(cluster_normal_stop_checkpoint_prepare(&plan, &observation), !output);
+		UT_ASSERT_EQ(failed_read_deletes, !output);
+		UT_ASSERT_EQ(failed_read_frees, !output);
+		UT_ASSERT_EQ(pg_atomic_read_u32(&buf.state), output ? state : 0);
+		UT_ASSERT(strcmp(observation.reason, output ? "BUFMGR_SHAPE_INVALID" : "BUFMGR_READY") == 0);
+	}
+	ClusterPcmOwnArray = saved;
+	cluster_shared_config = saved_shared;
+}
+
+UT_TEST(test_stop_preserves_a_successor_or_unretired_responsibility)
+{
+	ClusterPcmOwnEntry *saved = ClusterPcmOwnArray;
+	bool saved_shared = cluster_shared_config;
+	ClusterPhase1FullStopPlan plan = {0};
+	ClusterNormalStopModuleObservation observation = {0};
+
+	pg_atomic_write_u32(&stop_control.frontends_gone, 1);
+	for (int scenario = 0; scenario < 8; scenario++) {
+		BufferDesc buf;
+		ClusterPcmOwnEntry entry;
+		BufferTag tag;
+
+		failed_read_fixture(&buf, &entry);
+		transition_mapping_held = true;
+		abort_read_image_unpin(&buf);
+		transition_mapping_held = false;
+		tag = buf.tag;
+		switch (scenario) {
+			case 0: failed_read_lock_drift = 5; break; /* same tag, next generation */
+			case 1: entry.service_waiters = 1; break;
+			case 2: transition_first_state = CLUSTER_PAGE_WAL_FIRST_PRESENT; break;
+			case 3: pg_atomic_write_u32(&entry.flags, PCM_OWN_FLAG_GRANT_PENDING); break;
+			case 4: pg_atomic_write_u64(&entry.delivery_attempt, 19); break;
+			case 5: buf.pi_buf_id = 1; break;
+			case 6: buf.cr_chain_head = 1; break;
+			case 7: buf.cf_request_count = 1; break;
+		}
+		UT_ASSERT(!cluster_normal_stop_checkpoint_prepare(&plan, &observation));
+		UT_ASSERT_EQ(failed_read_deletes + failed_read_frees, 0);
+		UT_ASSERT_EQ(pg_atomic_read_u32(&buf.state), BM_IO_ERROR | BM_TAG_VALID);
+		UT_ASSERT(BufferTagsEqual(&tag, &buf.tag));
+		UT_ASSERT(strcmp(observation.reason, "BUFMGR_SHAPE_INVALID") == 0);
+		transition_first_state = CLUSTER_PAGE_WAL_FIRST_ABSENT;
+	}
+	ClusterPcmOwnArray = saved;
+	cluster_shared_config = saved_shared;
+}
+
+UT_TEST(test_failed_input_cannot_retire_an_output_episode)
+{
+	ClusterPcmOwnEntry *saved = ClusterPcmOwnArray;
+	bool saved_shared = cluster_shared_config;
+	ClusterPcmOwnEntry entry;
+	BufferDesc buf;
+
+	failed_read_fixture(&buf, &entry);
+	UT_ASSERT_EQ(cluster_pcm_own_write_io_begin(0), CLUSTER_PCM_OWN_OK);
+	abort_read_image_unpin(&buf);
+	UT_ASSERT_EQ(failed_read_deletes + failed_read_frees, 0);
+	UT_ASSERT(pg_atomic_read_u32(&buf.state) & BM_IO_ERROR);
+	UT_ASSERT_EQ(cluster_bufmgr_stop_poll(false, false, NULL, NULL, NULL, NULL),
+				 CLUSTER_NORMAL_STOP_INVALID);
+	ClusterPcmOwnArray = saved;
+	cluster_shared_config = saved_shared;
 }
 
 UT_TEST(test_failed_read_multiple_pins_retire_only_on_final_release)
@@ -993,7 +1122,10 @@ UT_TEST(test_quiet_receipt_count_trace_is_default_off_and_reports_consumption_dr
 int
 main(void)
 {
-	UT_PLAN(20);
+	UT_PLAN(23);
+	UT_RUN(test_stop_preserves_a_successor_or_unretired_responsibility);
+	UT_RUN(test_prepare_retires_aborted_input_after_locked_final_unpin);
+	UT_RUN(test_failed_input_cannot_retire_an_output_episode);
 	UT_RUN(test_cancelled_first_fill_last_pin_closes_strict_stop);
 	UT_RUN(test_failed_read_last_pin_preserves_unretired_frames);
 	UT_RUN(test_failed_read_multiple_pins_retire_only_on_final_release);

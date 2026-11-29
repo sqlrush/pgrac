@@ -4257,6 +4257,11 @@ bool
 cluster_normal_stop_checkpoint_prepare(ClusterPhase1FullStopPlan *plan,
 									   ClusterNormalStopModuleObservation *observation)
 {
+	if (plan != NULL && IsUnderPostmaster && AmCheckpointerProcess() && cluster_enabled
+		&& cluster_shared_config && cluster_normal_stop_requested()
+		&& pg_atomic_read_u32(&cl_normal_stop->frontends_gone) == 1
+		&& cluster_normal_stop_failure() == CLUSTER_NORMAL_STOP_FAILURE_NONE)
+		cluster_bufmgr_retire_failed_reads();
 	return cl_normal_stop_checkpoint_run(plan, observation, false);
 }
 

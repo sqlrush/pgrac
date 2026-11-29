@@ -13239,7 +13239,12 @@ InvalidateBufferCommitLocked(BufferDesc *buf, BufferTag *tag, uint32 hash,
 	UT_ASSERT(false);
 	return false;
 }
+#define BufTableLookup(tag, hash) ((void)(tag), (void)(hash), abort(), -1)
+#define cluster_page_wal_first_observe_locked_v1(buf, first) \
+	((void)(buf), (void)(first), abort(), CLUSTER_PAGE_WAL_FIRST_INVALID)
 #include "test_cluster_heap_primitive_pin.inc"
+#undef cluster_page_wal_first_observe_locked_v1
+#undef BufTableLookup
 #undef LWLockAcquire
 #undef ForEachLWLockHeldByMe
 #undef BufTableHashCode
