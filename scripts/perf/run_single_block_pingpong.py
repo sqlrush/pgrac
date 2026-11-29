@@ -1,0 +1,367 @@
+#!/usr/bin/env python3
+"""Drive an existing four-node cluster. See single_block_pingpong.md for setup."""
+import argparse
+import asyncio
+from contextlib import AsyncExitStack, contextmanager
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import time
+from datetime import datetime, timezone
+
+from pingpong_metrics import (EvidenceError, MIN_RATE, MIN_SECONDS, Measurements, NODES, SECOND,
+                             account, decode, gates, wait_error)
+
+
+MAX_GROUPS = 3
+GROUP_SECONDS = 600
+TURNS_PER_EXPORT = 1024  # rotate between complete four-node rounds
+SCENARIOS = [('heap', 'pingpong.micro_heap', 0, 0), ('vm', 'pingpong.aux_mutate', 2, 0),
+             ('fsm', 'pingpong.aux_mutate', 1, 2)]
+HEAP_SQL = "SELECT pingpong.heap_step('pingpong.micro_heap', %s::integer)"
+AUX_SQL = "SELECT pingpong.aux_step('pingpong.aux_mutate', %s::integer, %s::integer)"
+# Hash on the server so that pg_settings values (including secrets) never leave it.
+IDENTITY = """
+SELECT current_setting('cluster.node_id')::int AS node,
+       pg_backend_pid() AS pid, pg_postmaster_start_time()::text AS started,
+       (SELECT system_identifier::text FROM pg_control_system()) AS system_id,
+       (SELECT oid::int8 FROM pg_database WHERE datname = current_database()) AS db,
+       encode(sha256(pg_read_binary_file('/proc/self/exe')), 'hex') AS binary_sha256,
+       encode(sha256(convert_to((SELECT jsonb_agg(jsonb_build_array(name,setting,unit)
+           ORDER BY name)::text FROM pg_settings), 'UTF8')), 'hex') AS settings_sha256
+"""
+TAG_SQL = """
+SELECT COALESCE(NULLIF(c.reltablespace,0), d.dattablespace), d.oid,
+       pg_relation_filenode(c.oid) FROM pg_class c, pg_database d
+WHERE c.oid = %s::regclass AND d.datname = current_database()
+"""
+
+
+def digest(blob):
+    return hashlib.sha256(blob).hexdigest()
+
+
+def save_json(path, value):
+    # Durable checkpoints. A killed run retains the reservation and last verdict.
+    tmp = path.with_suffix('.tmp')
+    with tmp.open('w', encoding='utf8') as f:
+        json.dump(value, f, indent=2, sort_keys=True, allow_nan=False)
+        f.write('\n')
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    sync_directory(path.parent)
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def reserve(campaign, shape, build):
+    campaign.mkdir(parents=True, exist_ok=True)
+    with (campaign / 'campaign.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        groups = sorted(campaign.glob('group-*'))
+        if len(groups) >= MAX_GROUPS:
+            raise EvidenceError('the three campaign groups are spent')
+        for i, path in enumerate(groups, 1):
+            if path.name != 'group-%d' % i or json.loads((path/'ledger.json').read_text())['shape'] != shape:
+                raise EvidenceError('campaign history or frozen run shape differs')
+        number = len(groups) + 1
+        path = campaign / ('group-%d' % number)
+        path.mkdir()
+        sync_directory(campaign)
+        save_json(path/'ledger.json', dict(group=number, shape=shape, build=build, status='INCOMPLETE'))
+        yield path
+
+
+def worker_for(ordinal, clients_per_node):
+    return ordinal % 4, ordinal // 4 % clients_per_node
+
+
+def build_manifest(path):
+    blob = path.read_bytes()
+    build = json.loads(blob)
+    if not isinstance(build, dict) or any(
+        not isinstance(build.get(key), str) or not re.fullmatch('[0-9a-f]{%d}' % size, build[key])
+        for key, size in [('binary_sha256', 64), ('source_commit', 40)]
+    ):
+        raise EvidenceError('build manifest needs binary_sha256 and full source_commit')
+    return dict(binary_sha256=build['binary_sha256'], source_commit=build['source_commit'],
+                manifest_sha256=digest(blob))
+
+
+async def one(conn, query, params=()):
+    async with conn.cursor(binary=True) as cur:
+        await cur.execute(query, params)
+        row = await cur.fetchone()
+        if row is None or len(row) != 1:
+            raise EvidenceError('missing scalar query result')
+        return row[0]
+
+
+async def identify(conn, node, build):
+    cur = await conn.execute(IDENTITY)
+    row = dict(zip([col.name for col in cur.description], await cur.fetchone()))
+    if row['node'] != node or row['binary_sha256'] != build['binary_sha256']:
+        raise EvidenceError('unexpected connected node or running executable on node %d' % node)
+    return row
+
+
+def settings_id(nodes):
+    return digest(json.dumps([n['settings_sha256'] for n in nodes]).encode())
+
+
+async def tag_for(conn, rel, fork, block):
+    row = await (await conn.execute(TAG_SQL, (rel,))).fetchone()
+    if not row or not all(row):
+        raise EvidenceError('missing permanent fixture')
+    return (*row, fork, block)
+
+
+async def capture(conn, epoch, node, folder):
+    if not await one(conn, 'SELECT pingpong.trace_seal(%s)', (epoch,)):
+        raise EvidenceError('trace seal refused')
+    raw = bytes(await one(conn, 'SELECT pingpong.trace_export(%s)', (epoch,)))
+    stats = json.loads(await one(conn, 'SELECT pingpong.trace_stats()'))
+    with (folder / ('node-%d.bin' % node)).open('xb') as f:
+        f.write(raw)
+        f.flush()
+        os.fsync(f.fileno())
+    stats['sha256'] = digest(raw)
+    save_json(folder / ('node-%d.json' % node), stats)
+    if not await one(conn, 'SELECT pingpong.trace_release(%s)', (epoch,)):
+        raise EvidenceError('trace release refused')
+    # Decode from the persisted capture later, one node at a time.
+    return stats
+
+
+async def collect_segment(scenario, folder, controls, workers, sequences, clients_per_node,
+                          sql_error, ordinal, remaining_ns, epoch):
+    _, rel, fork, block = scenario
+    armed, clients = [], {}
+    log = dict(epoch=epoch, wait_to_error=None)
+    folder.mkdir()
+    try:
+        for node, control in enumerate(controls):
+            if not await one(control, 'SELECT pingpong.trace_begin(%s::regclass,%s::int,%s::int,%s)',
+                             (rel, fork, block, epoch)):
+                raise EvidenceError('trace selector busy or unavailable on node %d' % node)
+            armed.append(node)
+        log['start_ns'] = time.monotonic_ns()
+        deadline = log['start_ns'] + remaining_ns
+        wait_errors = 0
+        # Commit acknowledgement precedes the next turn, including at an export boundary.
+        while len(clients) < TURNS_PER_EXPORT and time.monotonic_ns() < deadline:
+            node, slot = worker_for(ordinal + len(clients), clients_per_node)
+            conn = workers[node, slot]
+            worker = slot * 4 + node
+            operand = worker + 1 if fork == 0 else worker
+            seq = sequences[node, slot] + 1
+            try:
+                if fork == 0:
+                    await conn.execute(HEAP_SQL, (operand,))
+                else:
+                    await conn.execute(AUX_SQL, (operand, fork))
+            except sql_error as exc:
+                detail = exc.diag.message_detail or ''
+                log['failed_turn'] = dict(node=node, pid=conn.info.backend_pid, sequence=seq,
+                                          sqlstate=exc.sqlstate, detail=detail)
+                wait_errors = 1 if wait_error(detail) else None
+                break
+            clients[node, conn.info.backend_pid, seq] = operand
+            sequences[node, slot] = seq
+        log.update(end_ns=time.monotonic_ns(), successful_calls=len(clients), wait_to_error=wait_errors)
+    finally:
+        # Persist the client outcomes even when the deadline interrupts an in-flight turn.
+        save_json(folder / 'turns.json', [[*key, operand] for key, operand in clients.items()])
+        exports = await asyncio.gather(*(asyncio.wait_for(
+            capture(controls[n], epoch, n, folder), timeout=45) for n in armed),
+            return_exceptions=True)
+        for node, exported in zip(armed, exports):
+            if isinstance(exported, BaseException):
+                log.setdefault('capture_errors', {})[node] = error_text(exported)
+            elif any(exported[k] for k in ('overflow', 'suppressed', 'late_events')):
+                log.setdefault('capture_errors', {})[node] = 'trace loss'
+        save_json(folder / 'segment.json', log)
+    return log
+
+
+def score_segment(folder, log, tag, nodes, totals, emit):
+    rows = json.loads((folder / 'turns.json').read_text())
+    clients = {(n, pid, seq): operand for n, pid, seq, operand in rows}
+    if len(clients) != len(rows) or len(rows) != log['successful_calls']:
+        raise EvidenceError('duplicate or missing client outcome')
+    metadata = [json.loads((folder / ('node-%d.json' % n)).read_text()) for n in NODES]
+
+    def events():
+        for n in NODES:
+            stats = metadata[n]
+            raw = (folder / ('node-%d.bin' % n)).read_bytes()
+            if digest(raw) != stats['sha256']:
+                raise EvidenceError('persisted trace digest mismatch')
+            yield from decode(raw, stats, tag, n, log['epoch'], nodes[n]['pid'])
+
+    sealed = {n: stats['sealed_us'] for n, stats in enumerate(metadata)}
+    account(events(), clients, sealed, totals, failed_turn=log.get('failed_turn'), on_handoff=emit)
+
+
+async def phase(scenario, folder, controls, workers, nodes, sequences, clients_per_node, sql_error):
+    name, rel, fork, block = scenario
+    folder.mkdir()
+    report = dict(scenario=name, status='INCOMPLETE', wait_to_error=None)
+    save_json(folder / 'result.json', report)
+    tags = [await tag_for(c, rel, fork, block) for c in controls]
+    if len(set(tags)) != 1:
+        raise EvidenceError('the four fixture BufferTags differ')
+    tag = tags[0]
+    report['tag'] = tag
+    active_ns = calls = 0
+    segments = []
+    epoch = time.time_ns()
+    while active_ns < MIN_SECONDS * SECOND:
+        batch = folder / ('segment-%04d' % (len(segments) + 1))
+        log = await collect_segment(scenario, batch, controls, workers, sequences, clients_per_node,
+                                    sql_error, calls, MIN_SECONDS * SECOND - active_ns, epoch)
+        segments.append((batch, log))
+        epoch += 1
+        active_ns += log['end_ns'] - log['start_ns']
+        calls += log['successful_calls']
+        elapsed = log['end_ns'] - segments[0][1]['start_ns']
+        report.update(segments=len(segments), active_ns=active_ns, elapsed_ns=elapsed,
+                      successful_calls=calls, wait_to_error=log['wait_to_error'])
+        for field in ('failed_turn', 'capture_errors'):
+            if field in log:
+                report[field] = log[field]
+        save_json(folder / 'result.json', report)
+        if 'capture_errors' in log:
+            raise EvidenceError('incomplete capture in ' + batch.name)
+        if 'failed_turn' in log:
+            break
+
+    totals = Measurements()
+    try:
+        with (folder / 'handoffs.jsonl').open('x') as f:
+            def write_handoff(row):
+                f.write(json.dumps(row, separators=(',', ':')) + '\n')
+
+            for batch, log in segments:
+                score_segment(batch, log, tag, nodes, totals, write_handoff)
+        checks = gates(totals.counts, elapsed, report['wait_to_error'], totals.head_ok,
+                       'failed_turn' not in report)
+        checks.update(active_duration=active_ns >= MIN_SECONDS * SECOND,
+                      isolated=totals.other_backend_installs == 0)
+        report.update(totals.summary(), handoffs_per_second=sum(totals.counts)*SECOND/elapsed,
+                      gates=checks, status='PASS' if all(checks.values()) else 'FAIL')
+    except EvidenceError as exc:
+        report.update(status='FAIL', evidence_error=str(exc))
+    save_json(folder / 'result.json', report)
+    return report
+
+
+def error_text(exc):
+    # libpq connection errors can contain supplied connection information.
+    if isinstance(exc, (EvidenceError, OSError, TimeoutError)):
+        return str(exc) or type(exc).__name__
+    return type(exc).__name__
+
+
+async def run(args, folder, build, ledger):
+    import psycopg
+    controls, workers, nodes, sequences = [], {}, [], {}
+    # Leave time inside the group cap for the final sealed export on an interrupted call.
+    work_deadline = asyncio.get_running_loop().time() + GROUP_SECONDS - 50
+    async with AsyncExitStack() as stack:
+        async def connect(node):
+            conn = await psycopg.AsyncConnection.connect(service=args.service[node], autocommit=True,
+                                                         application_name='single_block_pingpong',
+                                                         connect_timeout=5)
+            stack.push_async_callback(conn.close)
+            return conn
+
+        for n in NODES:
+            control = await connect(n)
+            controls.append(control)
+            nodes.append(await identify(control, n, build))
+        if len({(n['system_id'], n['db']) for n in nodes}) != 1:
+            raise EvidenceError('nodes belong to different databases')
+        ledger.update(nodes=nodes, config_sha256=settings_id(nodes))
+        save_json(folder/'ledger.json', ledger)
+        for previous in sorted(folder.parent.glob('group-*/ledger.json')):
+            old = json.loads(previous.read_text())
+            if old.get('config_sha256', ledger['config_sha256']) != ledger['config_sha256']:
+                raise EvidenceError('configuration changed within the campaign')
+        for slot in range(args.clients_per_node):
+            for n in NODES:
+                worker = await connect(n)
+                ident = await identify(worker, n, build)
+                if {**ident, 'pid':nodes[n]['pid']} != nodes[n]:
+                    raise EvidenceError('worker and control identities differ')
+                workers[n, slot], sequences[n, slot] = worker, 0
+        for scenario in SCENARIOS:
+            result_file = folder / scenario[0] / 'result.json'
+            try:
+                async with asyncio.timeout_at(work_deadline):
+                    result = await phase(scenario, result_file.parent, controls, workers, nodes,
+                                         sequences, args.clients_per_node, psycopg.Error)
+            finally:
+                if result_file.exists():
+                    ledger['scenarios'].append(json.loads(result_file.read_text()))
+                    save_json(folder/'ledger.json', ledger)
+            if ('failed_turn' in result or 'evidence_error' in result
+                    or not result['heads_within_budget']):
+                break
+        after = [await identify(c,n,build) for n,c in enumerate(controls)]
+        if after != nodes:
+            raise EvidenceError('server or effective configuration changed during measurement')
+    return len(ledger['scenarios']) == 3 and all(r['status'] == 'PASS' for r in ledger['scenarios'])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--service', action='append', required=True, help='libpq service, node order 0..3')
+    parser.add_argument('--clients-per-node', type=int, choices=range(1,5), default=1)
+    parser.add_argument('--build-manifest', type=Path, required=True)
+    parser.add_argument('--campaign', type=Path, required=True)
+    args = parser.parse_args()
+    if len(args.service) != 4 or len(set(args.service)) != 4:
+        parser.error('four distinct services in node order required')
+    if sys.version_info < (3, 11):
+        parser.error('driver requires Python 3.11 or newer')
+    import psycopg  # fail before spending a group if runtime dependency is missing
+    build = build_manifest(args.build_manifest)
+    shape = dict(clients_per_node=args.clients_per_node, seconds_per_scenario=MIN_SECONDS,
+                 group_limit_seconds=GROUP_SECONDS, turns_per_export=TURNS_PER_EXPORT,
+                 minimum_handoffs_per_second=MIN_RATE,
+                 maximum_wait_to_error=0, forks=[s[0] for s in SCENARIOS])
+    with reserve(args.campaign, shape, build) as folder:
+        ledger = json.loads((folder/'ledger.json').read_text())
+        group_start = time.monotonic_ns()
+        ledger.update(schema_version=1, scenarios=[], started_utc=datetime.now(timezone.utc).isoformat())
+        save_json(folder/'ledger.json', ledger)
+        async def bounded():
+            async with asyncio.timeout(GROUP_SECONDS):
+                return await run(args, folder, build, ledger)
+        try:
+            passed = asyncio.run(bounded())
+        except (Exception, KeyboardInterrupt) as exc:
+            passed = False
+            ledger['error'] = error_text(exc)
+        ledger['elapsed_ns'] = time.monotonic_ns() - group_start
+        ledger['status'] = 'PASS' if passed and ledger['elapsed_ns'] <= GROUP_SECONDS * SECOND else 'FAIL'
+        save_json(folder/'ledger.json', ledger)
+        print(ledger['status'], folder/'ledger.json')
+        return 0 if ledger['status'] == 'PASS' else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())
