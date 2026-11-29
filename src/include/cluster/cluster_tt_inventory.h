@@ -1,5 +1,5 @@
-/* Local canonical TT image staging. This interface supplies positive candidates
- * only. A miss, including a cold or dirty image, proves nothing about an xid.
+/* Local canonical TT images. A candidate miss does not establish xid absence.
+ * Count the full namespace only through the directory-qualified census.
  */
 #ifndef CLUSTER_TT_INVENTORY_H
 #define CLUSTER_TT_INVENTORY_H
@@ -124,6 +124,11 @@ extern bool cluster_undo_smgr_finish_cold_inventory(ClusterTTInventoryColdRead *
 extern bool cluster_undo_smgr_stage_missing_inventory(const ClusterUndoBlock0ResolvedRoot *root,
 													  uint32 segment_id, int instance_dirfd);
 
+/* Cold worker: visit one leaf in that same directory. A present file needs
+ * an already staged, sealed TT40 page of the same file identity. */
+extern bool cluster_undo_smgr_stage_inventory_entry(const ClusterUndoBlock0ResolvedRoot *root,
+													uint32 segment_id, int instance_dirfd);
+
 typedef struct ClusterTTInventoryDirectory {
 	uint64 device;
 	uint64 inode;
@@ -135,6 +140,21 @@ extern uint64 cluster_tt_inventory_address_sequence(const ClusterTTInventoryScop
 extern bool cluster_tt_inventory_finish_missing(const ClusterTTInventoryScope *scope,
 												uint32 segment_id, uint64 sequence,
 												const ClusterTTInventoryDirectory *directory);
+
+extern bool cluster_tt_inventory_finish_entry(const ClusterTTInventoryScope *scope,
+											  uint32 segment_id, uint64 sequence,
+											  const ClusterTTInventoryDirectory *directory,
+											  const ClusterUndoSmgrRecoveryFileV1 *file);
+
+/* Caller holds the admitted namespace and supplies its authenticated directory
+ * identity by value. Pass zero for an initial cut, then the returned sequence
+ * with the same scope, directory and xid after the external observations.
+ * True returns the raw-xid count, including zero. Runtime verdicts additionally
+ * require all canonical writers to participate and the original outcome gates. */
+extern bool cluster_tt_inventory_count_complete(const ClusterTTInventoryScope *scope,
+												const ClusterTTInventoryDirectory *directory,
+												TransactionId xid, uint64 expected_sequence,
+												uint16 *count, uint64 *sequence);
 
 /* In-memory halves used by the storage owner with the original and freshly
  * requalified physical identities. */

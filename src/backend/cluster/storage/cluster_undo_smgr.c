@@ -753,8 +753,8 @@ inventory_directory_matches(const char *path, const struct stat *held)
 }
 
 static bool
-inventory_leaf_missing(const ClusterTTInventoryScope *scope, uint32 segment_id, int dirfd,
-					   ClusterTTInventoryDirectory *directory)
+inventory_lookup_leaf(const ClusterTTInventoryScope *scope, uint32 segment_id, int dirfd,
+					  ClusterTTInventoryDirectory *directory, ClusterUndoSmgrRecoveryFileV1 *file)
 {
 	char path[MAXPGPATH];
 	char selected[MAXPGPATH];
@@ -771,9 +771,18 @@ inventory_leaf_missing(const ClusterTTInventoryScope *scope, uint32 segment_id, 
 		return false;
 	*leaf++ = '\0';
 	if (fstat(dirfd, &held) != 0 || !S_ISDIR(held.st_mode) || held.st_nlink == 0
-		|| !inventory_directory_matches(path, &held)
-		|| fstatat(dirfd, leaf, &entry, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT
 		|| !inventory_directory_matches(path, &held))
+		return false;
+	if (fstatat(dirfd, leaf, &entry, AT_SYMLINK_NOFOLLOW) == 0) {
+		if (!S_ISREG(entry.st_mode) || entry.st_size != UNDO_SEGMENT_SIZE_BYTES)
+			return false;
+		*file = (ClusterUndoSmgrRecoveryFileV1){ .exists = true,
+												 .device = entry.st_dev,
+												 .inode = entry.st_ino,
+												 .size = entry.st_size };
+	} else if (errno != ENOENT)
+		return false;
+	if (!inventory_directory_matches(path, &held))
 		return false;
 	leaf[-1] = '/';
 	if (header_shared_path(scope->root.intent, segment_id, scope->owner_instance, selected)
@@ -785,23 +794,39 @@ inventory_leaf_missing(const ClusterTTInventoryScope *scope, uint32 segment_id, 
 	return true;
 }
 
-bool
-cluster_undo_smgr_stage_missing_inventory(const ClusterUndoBlock0ResolvedRoot *root,
-										  uint32 segment_id, int instance_dirfd)
+static bool
+stage_inventory_entry(const ClusterUndoBlock0ResolvedRoot *root, uint32 segment_id,
+					  int instance_dirfd, bool missing_only)
 {
 	ClusterTTInventoryScope scope;
 	ClusterTTInventoryDirectory directory;
 	uint64 sequence;
-	bool missing;
+	ClusterUndoSmgrRecoveryFileV1 file = { 0 };
+	bool verified;
 
 	if (!cluster_tt_inventory_local_scope(root, &scope))
 		return false;
 	sequence = cluster_tt_inventory_address_sequence(&scope, segment_id);
 	if (sequence == UINT64_MAX)
 		return false;
-	missing = inventory_leaf_missing(&scope, segment_id, instance_dirfd, &directory);
-	return cluster_tt_inventory_finish_missing(&scope, segment_id, sequence,
-											   missing ? &directory : NULL);
+	verified = inventory_lookup_leaf(&scope, segment_id, instance_dirfd, &directory, &file);
+	return cluster_tt_inventory_finish_entry(&scope, segment_id, sequence,
+											 verified ? &directory : NULL, &file)
+		   && (!missing_only || !file.exists);
+}
+
+bool
+cluster_undo_smgr_stage_inventory_entry(const ClusterUndoBlock0ResolvedRoot *root,
+										uint32 segment_id, int instance_dirfd)
+{
+	return stage_inventory_entry(root, segment_id, instance_dirfd, false);
+}
+
+bool
+cluster_undo_smgr_stage_missing_inventory(const ClusterUndoBlock0ResolvedRoot *root,
+										  uint32 segment_id, int instance_dirfd)
+{
+	return stage_inventory_entry(root, segment_id, instance_dirfd, true);
 }
 
 bool

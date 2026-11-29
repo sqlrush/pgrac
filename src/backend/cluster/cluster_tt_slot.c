@@ -126,12 +126,11 @@ typedef struct ClusterTTInventorySegment {
 	ClusterTTInventoryImageKey key;
 	uint64 last_begin;
 	uint64 indexed_namespace; /* zero until the first qualified image */
-	ClusterTTInventoryDirectory directory; /* valid only while missing */
 	uint32 writers;
 	uint8 slot_bytes; /* layout of the indexed page, retained while dirty */
 	bool overlapped;
 	bool staged;
-	bool missing;
+	bool covered_write; /* the sole writer began on this directory-qualified file */
 } ClusterTTInventorySegment;
 
 #define TT_INVENTORY_BUCKETS 32768
@@ -165,11 +164,16 @@ typedef struct ClusterTTInventoryBank {
 	uint64 cycle;
 	uint32 active_writers;
 	uint32 dirty_indexed;
+	uint64 covered_namespace;
+	ClusterTTInventoryDirectory directory;
+	uint64 covered[CLUSTER_UNDO_SEGS_PER_INSTANCE / 64];
 	uint8 owner_instance;
 	ClusterTTInventorySegment segments[CLUSTER_UNDO_SEGS_PER_INSTANCE];
 	PGAlignedBlock pages[CLUSTER_UNDO_SEGS_PER_INSTANCE];
 } ClusterTTInventoryBank;
 
+StaticAssertDecl(CLUSTER_UNDO_SEGS_PER_INSTANCE % 64 == 0,
+				 "every bit in the directory coverage map must identify a segment");
 StaticAssertDecl(sizeof(((ClusterTTInventoryBank *)0)->pages) == 2 * 1024 * 1024,
 				 "local TT inventory mirrors must fit in two MiB");
 
@@ -1966,13 +1970,44 @@ inventory_bank_local_cycle(ClusterTTInventoryBank *bank, uint64 cycle)
 		   && bank->owner_instance == cluster_node_id + 1;
 }
 
-static void
-inventory_dirty_segment(ClusterTTInventoryBank *bank, ClusterTTInventorySegment *segment)
+static bool
+inventory_covered(const ClusterTTInventoryBank *bank, int index)
 {
+	return (bank->covered[index / 64] & (UINT64CONST(1) << (index % 64))) != 0;
+}
+
+static bool
+inventory_set_covered(ClusterTTInventoryBank *bank, int index, bool covered)
+{
+	uint64 mask = UINT64CONST(1) << (index % 64);
+	uint64 *word = &bank->covered[index / 64];
+
+	if (((*word & mask) != 0) == covered)
+		return false;
+	if (covered)
+		*word |= mask;
+	else
+		*word &= ~mask;
+	return true;
+}
+
+static bool
+inventory_same_directory(const ClusterTTInventoryBank *bank, uint64 namespace_id,
+						 const ClusterTTInventoryDirectory *directory)
+{
+	return bank->covered_namespace == namespace_id && bank->directory.device == directory->device
+		   && bank->directory.inode == directory->inode;
+}
+
+static void
+inventory_dirty_segment(ClusterTTInventoryBank *bank, int index)
+{
+	ClusterTTInventorySegment *segment = &bank->segments[index];
+
 	if (segment->staged)
 		bank->dirty_indexed++;
 	segment->staged = false;
-	segment->missing = false;
+	inventory_set_covered(bank, index, false);
 }
 
 /* Replace an unindexed or dirty page. Sequence advancement belongs to the
@@ -1993,9 +2028,11 @@ inventory_install_image(ClusterTTInventoryBank *bank, int index, uint64 namespac
 		bank->dirty_indexed--;
 	segment->indexed_namespace = namespace_id;
 	segment->slot_bytes = stride;
+	/* Installing bytes does not establish that this name was seen in the
+	 * held directory. Only the qualified in-place writer can restore it. */
+	inventory_set_covered(bank, index, false);
 	memcpy(bank->pages[index].data, image->data, BLCKSZ);
 	segment->key = *key;
-	segment->missing = false;
 	segment->staged = true;
 	return true;
 }
@@ -2021,7 +2058,13 @@ cluster_tt_inventory_begin(const ClusterTTInventoryImageKey *expected,
 		LWLockRelease(&bank->lock);
 		return false;
 	}
-	inventory_dirty_segment(bank, segment);
+	/* While a writer is active, no cold probe can select another directory.
+	 * Only a successful in-place update of this same qualified file may
+	 * restore its bit without another directory lookup. */
+	segment->covered_write = inventory_covered(bank, index) && segment->staged
+							 && inventory_key_namespace(expected) == segment->indexed_namespace
+							 && inventory_same_key(&segment->key, expected);
+	inventory_dirty_segment(bank, index);
 	if (bank->sequence >= UINT64_MAX - 1 || bank->active_writers == UINT32_MAX) {
 		bank->sequence = UINT64_MAX;
 		LWLockRelease(&bank->lock);
@@ -2050,6 +2093,7 @@ cluster_tt_inventory_finish(ClusterTTInventoryWrite *write, const ClusterTTInven
 	uint8 stride = 0;
 	int index;
 	bool publish;
+	bool retain_coverage;
 
 	if (write == NULL || write->owner != write)
 		return false;
@@ -2077,8 +2121,13 @@ cluster_tt_inventory_finish(ClusterTTInventoryWrite *write, const ClusterTTInven
 	}
 	publish = stride != 0 && segment->writers == 1 && !segment->overlapped
 			  && write->sequence == segment->last_begin && bank->sequence < UINT64_MAX - 1;
+	retain_coverage = publish && segment->covered_write && stride == sizeof(TTSlotV2)
+					  && bank->covered_namespace == namespace_id
+					  && inventory_same_key(&segment->key, key);
 	if (publish)
 		publish = inventory_install_image(bank, index, namespace_id, key, image, stride);
+	if (publish && retain_coverage)
+		inventory_set_covered(bank, index, true);
 	segment->writers--;
 	bank->active_writers--;
 	if (bank->sequence != UINT64_MAX)
@@ -2114,43 +2163,61 @@ cluster_tt_inventory_cold_sequence(const ClusterTTInventoryImageKey *key)
 }
 
 bool
-cluster_tt_inventory_finish_missing(const ClusterTTInventoryScope *scope, uint32 segment_id,
-									uint64 sequence, const ClusterTTInventoryDirectory *directory)
+cluster_tt_inventory_finish_entry(const ClusterTTInventoryScope *scope, uint32 segment_id,
+								  uint64 sequence, const ClusterTTInventoryDirectory *directory,
+								  const ClusterUndoSmgrRecoveryFileV1 *file)
 {
 	ClusterTTInventoryBank *bank = TTInventory;
 	uint64 namespace_id = inventory_address_namespace(scope, segment_id);
+	int index = inventory_segment_index(segment_id);
 	ClusterTTInventorySegment *segment;
-	bool published = false;
+	bool covered = false;
+	bool changed = false;
 
-	if (namespace_id == 0)
+	if (namespace_id == 0 || file == NULL)
 		return false;
-	segment = &bank->segments[inventory_segment_index(segment_id)];
+	segment = &bank->segments[index];
 	LWLockAcquire(&bank->lock, LW_EXCLUSIVE);
-	if (sequence == bank->sequence && sequence < UINT64_MAX - 1 && bank->active_writers == 0
-		&& inventory_bank_local_cycle(bank, scope->cycle)) {
-		if (directory == NULL) {
-			if (segment->missing && segment->key.scope.root.root_id == scope->root.root_id) {
-				segment->missing = false;
-				bank->sequence++;
-			}
-		} else if (segment->indexed_namespace == 0) {
-			if (!segment->missing || segment->key.scope.root.root_id != scope->root.root_id
-				|| segment->directory.device != directory->device
-				|| segment->directory.inode != directory->inode) {
-				segment->key.scope = *scope;
-				segment->directory = *directory;
-				segment->missing = true;
-				bank->sequence++;
-			}
-			published = true;
-		} else if (segment->staged && segment->indexed_namespace == namespace_id) {
-			/* A lost indexed file is a dirty image. Retain its xid entries. */
-			inventory_dirty_segment(bank, segment);
-			bank->sequence++;
-		}
+	if (sequence != bank->sequence || sequence >= UINT64_MAX - 1 || bank->active_writers != 0
+		|| !inventory_bank_local_cycle(bank, scope->cycle))
+		goto done;
+
+	if (directory != NULL && !inventory_same_directory(bank, namespace_id, directory)) {
+		memset(bank->covered, 0, sizeof(bank->covered));
+		bank->covered_namespace = namespace_id;
+		bank->directory = *directory;
+		changed = true;
 	}
+	if (bank->covered_namespace != namespace_id)
+		goto done;
+
+	if (segment->staged && segment->indexed_namespace == namespace_id) {
+		if (directory != NULL && file->exists && file->size == UNDO_SEGMENT_SIZE_BYTES
+			&& segment->key.file.device == file->device && segment->key.file.inode == file->inode)
+			covered = segment->slot_bytes == sizeof(TTSlotV2);
+		else {
+			/* Lost or unverified file. Keep the xid entries until repair. */
+			inventory_dirty_segment(bank, index);
+			changed = true;
+		}
+	} else
+		covered = directory != NULL && !file->exists && segment->indexed_namespace == 0;
+
+	changed |= inventory_set_covered(bank, index, covered);
+	if (changed)
+		bank->sequence++;
+done:
 	LWLockRelease(&bank->lock);
-	return published;
+	return covered;
+}
+
+bool
+cluster_tt_inventory_finish_missing(const ClusterTTInventoryScope *scope, uint32 segment_id,
+									uint64 sequence, const ClusterTTInventoryDirectory *directory)
+{
+	const ClusterUndoSmgrRecoveryFileV1 absent = { 0 };
+
+	return cluster_tt_inventory_finish_entry(scope, segment_id, sequence, directory, &absent);
 }
 
 bool
@@ -2159,26 +2226,27 @@ cluster_tt_inventory_cold_begin(const ClusterTTInventoryImageKey *key, uint64 be
 {
 	ClusterTTInventoryBank *bank = TTInventory;
 	ClusterTTInventorySegment *segment;
+	uint64 namespace_id = inventory_key_address_namespace(key);
+	int index;
 	bool captured = false;
 	bool file_known;
 
-	if (read == NULL || read->sequence != 0 || inventory_key_address_namespace(key) == 0)
+	if (read == NULL || read->sequence != 0 || namespace_id == 0)
 		return false;
 	file_known = key->file.exists && key->file.size == UNDO_SEGMENT_SIZE_BYTES;
-	segment = &bank->segments[inventory_segment_index(key->segment_id)];
+	index = inventory_segment_index(key->segment_id);
+	segment = &bank->segments[index];
 	LWLockAcquire(&bank->lock, LW_EXCLUSIVE);
 	if (bank->sequence == before_lookup && inventory_bank_local_cycle(bank, key->scope.cycle)
 		&& bank->active_writers == 0 && bank->sequence < UINT64_MAX - 1) {
 		/* A queued request can outlive its generation. Only invalidate a
 		 * staged image when its own file has changed or cannot be verified. */
-		if (segment->missing && segment->key.scope.root.root_id == key->scope.root.root_id) {
-			segment->missing = false;
+		if (segment->indexed_namespace == 0 && inventory_set_covered(bank, index, false))
 			bank->sequence++;
-		}
 		if (segment->staged && inventory_same_generation(&segment->key, key)
 			&& (!file_known || segment->key.file.device != key->file.device
 				|| segment->key.file.inode != key->file.inode)) {
-			inventory_dirty_segment(bank, segment);
+			inventory_dirty_segment(bank, index);
 			bank->sequence++;
 		}
 		if (file_known && !segment->staged) {
@@ -2302,6 +2370,45 @@ cluster_tt_inventory_count_staged(const ClusterTTInventoryScope *scope, Transact
 	}
 	LWLockRelease(&bank->lock);
 	return ordinal != 0;
+}
+
+/* Four words cover all directory positions. No page access or segment walk
+ * is needed under the reader lock, including on the final sequence check. */
+bool
+cluster_tt_inventory_count_complete(const ClusterTTInventoryScope *scope,
+									const ClusterTTInventoryDirectory *directory, TransactionId xid,
+									uint64 expected_sequence, uint16 *count, uint64 *sequence)
+{
+	ClusterTTInventoryBank *bank = TTInventory;
+	uint64 namespace_id = inventory_scope_namespace(scope, NULL);
+	uint16 ordinal;
+	bool complete = false;
+
+	if (count != NULL)
+		*count = 0;
+	if (sequence != NULL)
+		*sequence = 0;
+	if (namespace_id == 0 || directory == NULL || !TransactionIdIsNormal(xid) || count == NULL
+		|| sequence == NULL)
+		return false;
+	LWLockAcquire(&bank->lock, LW_SHARED);
+	if (bank->sequence == 0 || bank->sequence >= UINT64_MAX - 1 || bank->active_writers != 0
+		|| bank->dirty_indexed != 0 || bank->startup_time != scope->startup_time
+		|| bank->cycle != scope->cycle || bank->owner_instance != scope->owner_instance
+		|| !inventory_same_directory(bank, namespace_id, directory)
+		|| (expected_sequence != 0 && bank->sequence != expected_sequence))
+		goto done;
+	for (unsigned int i = 0; i < lengthof(bank->covered); i++) {
+		if (bank->covered[i] != UINT64_MAX)
+			goto done;
+	}
+	ordinal = *inventory_xid_link(&bank->index, namespace_id, xid);
+	*count = ordinal == 0 ? 0 : bank->index.entries[ordinal - 1].occurrences;
+	*sequence = bank->sequence;
+	complete = true;
+done:
+	LWLockRelease(&bank->lock);
+	return complete;
 }
 
 /* ===== shmem lifecycle ===== */
