@@ -16920,10 +16920,19 @@ test_cluster_pcm_read_source_owner.inc: $(top_srcdir)/src/backend/storage/buffer
 test_cluster_pcm_read_source_stop.inc: $(top_srcdir)/src/backend/storage/buffer/bufmgr.c Makefile
 	awk '/^cluster_bufmgr_stop_held_lock\(/ { print "static void"; emit=1; held++ } \
 	     /^cluster_bufmgr_stop_poll\(/ { print "static ClusterNormalStopPollResult"; emit=1; scan++ } \
-	     /^cluster_bufmgr_retire_failed_reads\(/ { print "void"; emit=1; retire++ } \
+	     /^cluster_bufmgr_normal_stop_observed\(/ { print "ClusterNormalStopPollResult"; emit=1; observed++ } \
+	     /^cluster_bufmgr_drain_failed_read\(/ { print "static uint32"; emit=1; retire++ } \
+	     /^cluster_bufmgr_normal_stop_drain\(/ { print "ClusterNormalStopPollResult"; emit=1; drain++ } \
 	     /^cluster_bufmgr_(pin_for_gcs_locked|unpin_for_gcs)\(/ { print "static void"; emit=1; raw++ } \
 	     emit { print } /^}/ { emit=0 } \
-	     END { if (held != 1 || scan != 1 || retire != 1 || raw != 2 || emit) exit 1 }' $< > $@.tmp
+	     END { if (held != 1 || scan != 1 || observed != 1 || retire != 1 || drain != 1 || raw != 2 || emit) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
+test_cluster_pcm_read_source_census.inc: $(top_srcdir)/src/backend/cluster/cluster_clean_leave.c Makefile
+	awk '/^cl_shared_native_observe\(/ { owner=1 } \
+	     owner && /^[ \t]*case 9: \{/ { emit=1; found++ } \
+	     emit && /^[ \t]*case 10:/ { emit=0; owner=0 } \
+	     emit { print } END { if (found != 1 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
 test_cluster_pcm_failed_read_prepare.inc: $(top_srcdir)/src/backend/cluster/cluster_clean_leave.c Makefile
@@ -16932,7 +16941,7 @@ test_cluster_pcm_failed_read_prepare.inc: $(top_srcdir)/src/backend/cluster/clus
 	mv $@.tmp $@
 
 test_cluster_pcm_read_source: test_cluster_pcm_read_source.c test_cluster_pcm_own \
-		test_cluster_block_redeclare_scan.inc \
+		test_cluster_block_redeclare_scan.inc test_cluster_pcm_read_source_census.inc \
 		test_cluster_pcm_failed_read_prepare.inc \
 		test_cluster_pcm_read_source_stop.inc \
 		test_cluster_pcm_read_source_owner.inc \

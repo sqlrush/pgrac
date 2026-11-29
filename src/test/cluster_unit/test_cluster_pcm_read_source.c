@@ -362,7 +362,7 @@ UT_TEST(test_cancelled_first_fill_last_pin_closes_strict_stop)
 	state = pg_atomic_read_u32(&buf.state);
 	UT_ASSERT((state & (BM_TAG_VALID | BM_IO_ERROR)) == (BM_TAG_VALID | BM_IO_ERROR));
 	UT_ASSERT((state & (BM_VALID | BM_IO_IN_PROGRESS)) == 0);
-	UT_ASSERT_EQ(cluster_bufmgr_stop_poll(false, false, NULL, NULL, &reason, NULL),
+	UT_ASSERT_EQ(cluster_bufmgr_normal_stop_observed(false, false, NULL, NULL, &reason, NULL),
 				 CLUSTER_NORMAL_STOP_INVALID);
 	UT_ASSERT(strcmp(reason, "BUFMGR_SHAPE_INVALID") == 0);
 	abort_read_image_pin.refcount = 1;
@@ -372,7 +372,7 @@ UT_TEST(test_cancelled_first_fill_last_pin_closes_strict_stop)
 	UT_ASSERT_EQ(abort_read_image_forgets, 1);
 	UT_ASSERT_EQ(abort_read_image_freed, 1);
 	UT_ASSERT_EQ(BUF_STATE_GET_REFCOUNT(pg_atomic_read_u32(&buf.state)), 0);
-	UT_ASSERT_EQ(cluster_bufmgr_stop_poll(false, false, NULL, NULL, &reason, NULL),
+	UT_ASSERT_EQ(cluster_bufmgr_normal_stop_observed(false, false, NULL, NULL, &reason, NULL),
 				 CLUSTER_NORMAL_STOP_READY);
 	UT_ASSERT_EQ(failed_read_deletes, 1);
 	UT_ASSERT_EQ(failed_read_frees, 1);
@@ -438,26 +438,103 @@ UT_TEST(test_failed_read_last_pin_preserves_unretired_frames)
 	ClusterPcmOwnArray = saved;
 }
 
-/* Keep the real prepare entry and strict BUFMGR observer. The other
- * shutdown modules and their distributed barrier are outside this fixture. */
+static ClusterNormalStopState stop_control;
+static ClusterNormalStopState *cl_normal_stop = &stop_control;
+AuxProcType MyAuxProcType = CheckpointerProcess;
+static bool release_raw_pin_before_census;
+
+/* Run the coordinator's real BUFMGR arm. The other inventory owners and
+ * the distributed barrier are outside this one-descriptor fixture. */
+static ClusterNormalStopPollResult
+fixture_buffer_census(bool normal_stop, bool post_checkpoint, bool require_pi_retired,
+					  ClusterNormalStopModuleObservation *observation)
+{
+	ClusterNormalStopModuleObservation current = {0};
+	ClusterNormalStopPollResult result = CLUSTER_NORMAL_STOP_INVALID;
+	BufferTag tag = {0};
+	int backend = -1;
+
+	switch (9) {
+#include "test_cluster_pcm_read_source_census.inc"
+	}
+	*observation = current;
+	return result;
+}
+
 static bool
 cl_normal_stop_checkpoint_run(ClusterPhase1FullStopPlan *plan,
 							  ClusterNormalStopModuleObservation *observation,
 							  bool after_checkpoint)
 {
 	UT_ASSERT(!after_checkpoint && plan != NULL);
-	return cluster_bufmgr_stop_poll(false, false, NULL, NULL, &observation->reason, NULL)
-		== CLUSTER_NORMAL_STOP_READY;
+	if (release_raw_pin_before_census) {
+		uint32 state = pg_atomic_read_u32(&transition_buf->state);
+
+		UT_ASSERT_EQ(BUF_STATE_GET_REFCOUNT(state), 1);
+		UT_ASSERT_EQ(failed_read_frees, 0);
+		failed_read_mapping_contended = true;
+		cluster_bufmgr_unpin_for_gcs(transition_buf);
+		failed_read_mapping_contended = false;
+		UT_ASSERT_EQ(pg_atomic_read_u32(&transition_buf->state), state - BUF_REFCOUNT_ONE);
+		UT_ASSERT(state & BM_IO_ERROR);
+		UT_ASSERT_EQ(fixture_buffer_census(false, false, false, observation),
+					 CLUSTER_NORMAL_STOP_INVALID);
+		UT_ASSERT_EQ(fixture_buffer_census(true, true, true, observation),
+					 CLUSTER_NORMAL_STOP_INVALID);
+		UT_ASSERT_EQ(failed_read_frees, 0);
+		release_raw_pin_before_census = false;
+	}
+	return fixture_buffer_census(true, false, true, observation) == CLUSTER_NORMAL_STOP_READY;
 }
 
-static ClusterNormalStopState stop_control;
-static ClusterNormalStopState *cl_normal_stop = &stop_control;
-AuxProcType MyAuxProcType = CheckpointerProcess;
-#define cluster_normal_stop_requested() true
-#define cluster_normal_stop_failure() CLUSTER_NORMAL_STOP_FAILURE_NONE
 #include "test_cluster_pcm_failed_read_prepare.inc"
-#undef cluster_normal_stop_failure
-#undef cluster_normal_stop_requested
+
+UT_TEST(test_formal_stop_handles_contended_last_unpin_after_prepare)
+{
+	enum { CLEAN_INPUT, ACTIVE_WRITE, DELIVERY, DIRTY_OUTPUT };
+	ClusterPcmOwnEntry *saved = ClusterPcmOwnArray;
+	bool saved_shared = cluster_shared_config;
+	ClusterPhase1FullStopPlan plan = {0};
+	ClusterNormalStopModuleObservation observation = {0};
+
+	pg_atomic_write_u32(&stop_control.frontends_gone, 1);
+	for (int scenario = CLEAN_INPUT; scenario <= DIRTY_OUTPUT; scenario++) {
+		BufferDesc buf;
+		ClusterPcmOwnEntry entry, before;
+		BufferTag tag;
+		uint32 state = BM_TAG_VALID | BUF_REFCOUNT_ONE;
+		bool clean = scenario == CLEAN_INPUT;
+
+		failed_read_fixture(&buf, &entry);
+		if (scenario == DIRTY_OUTPUT)
+			state |= BM_VALID | BM_DIRTY;
+		pg_atomic_write_u32(&buf.state, state);
+		cluster_bufmgr_pin_for_gcs_locked(&buf, transition_lock_header(&buf));
+		transition_owned_io = transition_io_wakes = 0;
+		UT_ASSERT(StartBufferIO(&buf, scenario != DIRTY_OUTPUT));
+		transition_production_abort(BufferDescriptorGetBuffer(&buf));
+		abort_read_image_unpin(&buf);
+		if (scenario == ACTIVE_WRITE)
+			UT_ASSERT_EQ(cluster_pcm_own_write_io_begin(0), CLUSTER_PCM_OWN_OK);
+		if (scenario == DELIVERY)
+			pg_atomic_write_u64(&entry.delivery_attempt, 49);
+		tag = buf.tag;
+		memcpy(&before, &entry, sizeof(before));
+		release_raw_pin_before_census = true;
+		UT_ASSERT_EQ(cluster_normal_stop_checkpoint_prepare(&plan, &observation), clean);
+		UT_ASSERT(!release_raw_pin_before_census);
+		UT_ASSERT_EQ(failed_read_deletes, clean);
+		UT_ASSERT_EQ(failed_read_frees, clean);
+		UT_ASSERT(strcmp(observation.reason, clean ? "BUFMGR_READY" : "BUFMGR_SHAPE_INVALID") == 0);
+		UT_ASSERT_EQ(pg_atomic_read_u32(&buf.state), clean ? 0 : (state - BUF_REFCOUNT_ONE) | BM_IO_ERROR);
+		if (!clean) {
+			UT_ASSERT(BufferTagsEqual(&tag, &buf.tag));
+			UT_ASSERT_EQ(memcmp(&before, &entry, sizeof(before)), 0);
+		}
+	}
+	ClusterPcmOwnArray = saved;
+	cluster_shared_config = saved_shared;
+}
 
 UT_TEST(test_prepare_retires_aborted_input_after_locked_final_unpin)
 {
@@ -487,7 +564,7 @@ UT_TEST(test_prepare_retires_aborted_input_after_locked_final_unpin)
 		state = pg_atomic_read_u32(&buf.state);
 		UT_ASSERT(state & BM_IO_ERROR);
 		UT_ASSERT_EQ(BUF_STATE_GET_REFCOUNT(state), 0);
-		UT_ASSERT_EQ(cluster_bufmgr_stop_poll(false, false, NULL, NULL, NULL, NULL),
+		UT_ASSERT_EQ(cluster_bufmgr_normal_stop_observed(false, false, NULL, NULL, NULL, NULL),
 					 CLUSTER_NORMAL_STOP_INVALID);
 		pg_atomic_write_u32(&stop_control.frontends_gone, 0);
 		UT_ASSERT(!cluster_normal_stop_checkpoint_prepare(&plan, &observation));
@@ -539,11 +616,12 @@ UT_TEST(test_redeclare_last_raw_pin_retires_only_an_aborted_clean_reread)
 		UT_ASSERT_EQ(failed_read_deletes, retired);
 		UT_ASSERT_EQ(failed_read_frees, retired);
 		UT_ASSERT_EQ(state, retired ? 0 : BM_TAG_VALID | BM_PERMANENT | BM_IO_ERROR);
-		UT_ASSERT_EQ(cluster_bufmgr_stop_poll(false, false, NULL, NULL, NULL, NULL),
+		UT_ASSERT_EQ(cluster_bufmgr_normal_stop_observed(false, false, NULL, NULL, NULL, NULL),
 					 retired ? CLUSTER_NORMAL_STOP_READY : CLUSTER_NORMAL_STOP_INVALID);
 
 		failed_read_mapping_contended = false;
-		cluster_bufmgr_retire_failed_reads();
+		UT_ASSERT_EQ(cluster_bufmgr_normal_stop_drain(NULL, NULL, NULL, NULL),
+					 scenario == WAL_PRESENT ? CLUSTER_NORMAL_STOP_INVALID : CLUSTER_NORMAL_STOP_READY);
 		UT_ASSERT_EQ(failed_read_frees, scenario != WAL_PRESENT);
 		if (scenario == WAL_PRESENT)
 			UT_ASSERT(pg_atomic_read_u32(&buf.state) & BM_IO_ERROR);
@@ -572,7 +650,7 @@ UT_TEST(test_raw_last_pin_keeps_failed_dirty_output)
 	UT_ASSERT_EQ(pg_atomic_read_u32(&buf.state), state | BM_IO_ERROR);
 	UT_ASSERT_EQ(failed_read_lock_acquires, 0);
 	UT_ASSERT_EQ(failed_read_deletes + failed_read_frees, 0);
-	UT_ASSERT_EQ(cluster_bufmgr_stop_poll(false, false, NULL, NULL, NULL, NULL),
+	UT_ASSERT_EQ(cluster_bufmgr_normal_stop_observed(false, false, NULL, NULL, NULL, NULL),
 				 CLUSTER_NORMAL_STOP_INVALID);
 	ClusterPcmOwnArray = saved;
 	cluster_shared_config = saved_shared;
@@ -629,7 +707,7 @@ UT_TEST(test_failed_input_cannot_retire_an_output_episode)
 	abort_read_image_unpin(&buf);
 	UT_ASSERT_EQ(failed_read_deletes + failed_read_frees, 0);
 	UT_ASSERT(pg_atomic_read_u32(&buf.state) & BM_IO_ERROR);
-	UT_ASSERT_EQ(cluster_bufmgr_stop_poll(false, false, NULL, NULL, NULL, NULL),
+	UT_ASSERT_EQ(cluster_bufmgr_normal_stop_observed(false, false, NULL, NULL, NULL, NULL),
 				 CLUSTER_NORMAL_STOP_INVALID);
 	ClusterPcmOwnArray = saved;
 	cluster_shared_config = saved_shared;
@@ -662,7 +740,7 @@ UT_TEST(test_failed_read_multiple_pins_retire_only_on_final_release)
 		UT_ASSERT_EQ(failed_read_deletes, 1);
 		UT_ASSERT_EQ(failed_read_frees, 1);
 		UT_ASSERT_EQ(pg_atomic_read_u32(&buf.state) & (BUF_FLAG_MASK | BUF_REFCOUNT_MASK), 0);
-		UT_ASSERT_EQ(cluster_bufmgr_stop_poll(false, false, NULL, NULL, NULL, NULL),
+		UT_ASSERT_EQ(cluster_bufmgr_normal_stop_observed(false, false, NULL, NULL, NULL, NULL),
 					 CLUSTER_NORMAL_STOP_READY);
 		UT_ASSERT(!transition_mapping_held);
 	}
@@ -717,7 +795,7 @@ UT_TEST(test_failed_read_revalidates_under_mapping_lock)
 		UT_ASSERT_EQ(failed_read_deletes + failed_read_frees, 0);
 		UT_ASSERT(pg_atomic_read_u32(&buf.state) & BM_IO_ERROR);
 		UT_ASSERT(!transition_mapping_held);
-		UT_ASSERT_EQ(cluster_bufmgr_stop_poll(false, false, NULL, NULL, NULL, NULL),
+		UT_ASSERT_EQ(cluster_bufmgr_normal_stop_observed(false, false, NULL, NULL, NULL, NULL),
 					 CLUSTER_NORMAL_STOP_INVALID);
 	}
 	cluster_shared_config = saved_shared;
@@ -748,7 +826,7 @@ UT_TEST(test_io_abort_crossing_last_pin_probe_still_retires_frame)
 	UT_ASSERT_EQ(failed_read_deletes, 1);
 	UT_ASSERT_EQ(failed_read_frees, 1);
 	UT_ASSERT_EQ(failed_read_lock_acquires, 2);
-	UT_ASSERT_EQ(cluster_bufmgr_stop_poll(false, false, NULL, NULL, NULL, NULL),
+	UT_ASSERT_EQ(cluster_bufmgr_normal_stop_observed(false, false, NULL, NULL, NULL, NULL),
 				 CLUSTER_NORMAL_STOP_READY);
 	failed_read_other_pin_deferred = false;
 	cluster_shared_config = saved_shared;
@@ -1267,7 +1345,8 @@ UT_TEST(test_quiet_receipt_count_trace_is_default_off_and_reports_consumption_dr
 int
 main(void)
 {
-	UT_PLAN(25);
+	UT_PLAN(26);
+	UT_RUN(test_formal_stop_handles_contended_last_unpin_after_prepare);
 	UT_RUN(test_raw_last_pin_keeps_failed_dirty_output);
 	UT_RUN(test_redeclare_last_raw_pin_retires_only_an_aborted_clean_reread);
 	UT_RUN(test_stop_preserves_a_successor_or_unretired_responsibility);

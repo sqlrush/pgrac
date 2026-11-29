@@ -231,7 +231,10 @@ cluster_block_io_trace_pi_retired(BufferTag tag, int buffer_id, uint64 generatio
 
 #include "test_cluster_pcm_snapshot_owner.inc"
 #define BufHdrGetBlock(buf) ((Block)fixture_pages[(buf)->buf_id].data)
+/* These callers are passive. Any attempt to mutate a slot is a failure. */
+#define cluster_bufmgr_drain_failed_read(buf, slot, state) (abort(), (uint32)0)
 #include "test_cluster_bufmgr_stop_owner.inc"
+#undef cluster_bufmgr_drain_failed_read
 #undef BufHdrGetBlock
 
 static void
