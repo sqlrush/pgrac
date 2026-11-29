@@ -916,11 +916,20 @@ debt_committed_history_matches(int global, const uint8 backup_ref[128],
 	uint64 earlier = 0, matched = 0;
 	bool ok = false;
 
+	/* A durable PREPARED selection precedes the joint commit, even when
+	 * both ROOTs now reference the same committed registry. */
+	for (uint64 i = 0; i < primary->batch_count; i++) {
+		const uint8 *batch = batches + i * CLUSTER_RECOVERY_DEBT_BATCH_BYTES_V1;
+		uint64 prepare = debt_get(batch, CLUSTER_RECOVERY_DEBT_BATCH_PREPARE_GENERATION_OFFSET_V1, 8);
+		uint64 commit = debt_get(batch, CLUSTER_RECOVERY_DEBT_BATCH_COMMIT_GENERATION_OFFSET_V1, 8);
+
+		if (prepare >= commit)
+			return false;
+		if (prepare <= backup_generation)
+			earlier++;
+	}
 	if (!memcmp(primary->reference, backup_ref, 128))
 		return true;
-	for (uint64 i = 0; i < primary->batch_count; i++)
-		if (debt_get(batches + i * CLUSTER_RECOVERY_DEBT_BATCH_BYTES_V1, 32, 8) <= backup_generation)
-			earlier++;
 	/* An ordinary registry contains no persistent debt at that generation. */
 	if (!cluster_recovery_registry_debt_reference_valid_v1(backup_ref, CATALOG_VERSION_NO))
 		return !earlier;
