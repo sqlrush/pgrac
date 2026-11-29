@@ -13,6 +13,7 @@ import sys
 import time
 from datetime import datetime, timezone
 
+import pingpong_lms_cpu as cpu
 from pingpong_metrics import (EvidenceError, MIN_RATE, MIN_SECONDS, Measurements, NODES, SECOND,
                              account, decode, gates, wait_error)
 
@@ -146,7 +147,7 @@ async def capture(conn, epoch, node, folder):
 
 
 async def collect_segment(scenario, folder, controls, workers, sequences, clients_per_node,
-                          sql_error, ordinal, remaining_ns, epoch):
+                          sql_error, ordinal, remaining_ns, epoch, lms_cpu=False):
     _, rel, fork, block = scenario
     armed, clients = [], {}
     log = dict(epoch=epoch, wait_to_error=None)
@@ -157,6 +158,12 @@ async def collect_segment(scenario, folder, controls, workers, sequences, client
                              (rel, fork, block, epoch)):
                 raise EvidenceError('trace selector busy or unavailable on node %d' % node)
             armed.append(node)
+        if lms_cpu:
+            try:
+                log['lms_cpu_before'] = await cpu.sample(controls)
+            except EvidenceError as exc:
+                log['lms_cpu_error'] = str(exc)
+                return log
         log['start_ns'] = time.monotonic_ns()
         deadline = log['start_ns'] + remaining_ns
         wait_errors = 0
@@ -181,6 +188,11 @@ async def collect_segment(scenario, folder, controls, workers, sequences, client
             clients[node, conn.info.backend_pid, seq] = operand
             sequences[node, slot] = seq
         log.update(end_ns=time.monotonic_ns(), successful_calls=len(clients), wait_to_error=wait_errors)
+        if lms_cpu:
+            try:
+                log['lms_cpu_after'] = await cpu.sample(controls)
+            except EvidenceError as exc:
+                log['lms_cpu_error'] = str(exc)
     finally:
         # Persist the client outcomes even when the deadline interrupts an in-flight turn.
         save_json(folder / 'turns.json', [[*key, operand] for key, operand in clients.items()])
@@ -215,7 +227,8 @@ def score_segment(folder, log, tag, nodes, totals, emit):
     account(events(), clients, sealed, totals, failed_turn=log.get('failed_turn'), on_handoff=emit)
 
 
-async def phase(scenario, folder, controls, workers, nodes, sequences, clients_per_node, sql_error):
+async def phase(scenario, folder, controls, workers, nodes, sequences, clients_per_node, sql_error,
+                lms_cpu=False):
     name, rel, fork, block = scenario
     folder.mkdir()
     report = dict(scenario=name, status='INCOMPLETE', wait_to_error=None)
@@ -231,8 +244,12 @@ async def phase(scenario, folder, controls, workers, nodes, sequences, clients_p
     while active_ns < MIN_SECONDS * SECOND:
         batch = folder / ('segment-%04d' % (len(segments) + 1))
         log = await collect_segment(scenario, batch, controls, workers, sequences, clients_per_node,
-                                    sql_error, calls, MIN_SECONDS * SECOND - active_ns, epoch)
+                                    sql_error, calls, MIN_SECONDS * SECOND - active_ns, epoch, lms_cpu)
         segments.append((batch, log))
+        if 'lms_cpu_error' in log and 'start_ns' not in log:
+            report.update(status='FAIL', segments=len(segments), evidence_error=log['lms_cpu_error'])
+            save_json(folder / 'result.json', report)
+            return report
         epoch += 1
         active_ns += log['end_ns'] - log['start_ns']
         calls += log['successful_calls']
@@ -245,7 +262,7 @@ async def phase(scenario, folder, controls, workers, nodes, sequences, clients_p
         save_json(folder / 'result.json', report)
         if 'capture_errors' in log:
             raise EvidenceError('incomplete capture in ' + batch.name)
-        if 'failed_turn' in log:
+        if 'failed_turn' in log or 'lms_cpu_error' in log:
             break
 
     totals = Measurements()
@@ -256,12 +273,16 @@ async def phase(scenario, folder, controls, workers, nodes, sequences, clients_p
 
             for batch, log in segments:
                 score_segment(batch, log, tag, nodes, totals, write_handoff)
+        report.update(totals.summary(), handoffs_per_second=sum(totals.counts)*SECOND/elapsed)
+        if lms_cpu:
+            if 'lms_cpu_error' in log:
+                raise EvidenceError(log['lms_cpu_error'])
+            report['lms_cpu_by_node'] = cpu.summarize([segment for _, segment in segments])
         checks = gates(totals.counts, elapsed, report['wait_to_error'], totals.head_ok,
                        'failed_turn' not in report)
         checks.update(active_duration=active_ns >= MIN_SECONDS * SECOND,
                       isolated=totals.other_backend_installs == 0)
-        report.update(totals.summary(), handoffs_per_second=sum(totals.counts)*SECOND/elapsed,
-                      gates=checks, status='PASS' if all(checks.values()) else 'FAIL')
+        report.update(gates=checks, status='PASS' if all(checks.values()) else 'FAIL')
     except EvidenceError as exc:
         report.update(status='FAIL', evidence_error=str(exc))
     save_json(folder / 'result.json', report)
@@ -312,7 +333,7 @@ async def run(args, folder, build, ledger):
             try:
                 async with asyncio.timeout_at(work_deadline):
                     result = await phase(scenario, result_file.parent, controls, workers, nodes,
-                                         sequences, args.clients_per_node, psycopg.Error)
+                                         sequences, args.clients_per_node, psycopg.Error, args.lms_cpu)
             finally:
                 if result_file.exists():
                     ledger['scenarios'].append(json.loads(result_file.read_text()))
@@ -330,6 +351,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--service', action='append', required=True, help='libpq service, node order 0..3')
     parser.add_argument('--clients-per-node', type=int, choices=range(1,5), default=1)
+    parser.add_argument('--lms-cpu', action='store_true',
+                        help='measure all LMS workers on each Linux node around each timed segment')
     parser.add_argument('--build-manifest', type=Path, required=True)
     parser.add_argument('--campaign', type=Path, required=True)
     args = parser.parse_args()
@@ -343,6 +366,8 @@ def main():
                  group_limit_seconds=GROUP_SECONDS, turns_per_export=TURNS_PER_EXPORT,
                  minimum_handoffs_per_second=MIN_RATE,
                  maximum_wait_to_error=0, forks=[s[0] for s in SCENARIOS])
+    if args.lms_cpu:
+        shape['lms_cpu'] = True
     with reserve(args.campaign, shape, build) as folder:
         ledger = json.loads((folder/'ledger.json').read_text())
         group_start = time.monotonic_ns()

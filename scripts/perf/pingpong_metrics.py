@@ -100,7 +100,17 @@ def head_intervals(history, end_us):
     return maximum, ok
 
 
-def critical_messages(retired, frames):
+class CriticalPath(NamedTuple):
+    messages: int
+    delivered_frames: int
+    serial_hops: int
+
+    @property
+    def round_trip_bound(self):
+        return (self.serial_hops + 1) // 2
+
+
+def critical_path(retired, frames):
     """Reconcile typed transport edges, counting logical dependencies once.
     The master's loopback costs zero. A split grant depends on the source
     proof. Delegated image authority removes that proof from the critical path.
@@ -148,7 +158,11 @@ def critical_messages(retired, frames):
         raise EvidenceError('incomplete or unknown critical message path')
     unique = sum(src != dst for _, src, dst, *_ in expected)
     delivered = sum(copies for edge, copies in received.items() if edge[1] != edge[2])
-    return unique, delivered
+    # After BLOCK, IMAGE and (in split mode) PROOF -> GRANT are parallel.
+    # Only the longer return chain extends the serial dependency depth.
+    prefix = sum(src != dst for kind, src, dst, *_ in edges if kind in (BOOT, ASSERT, BLOCK))
+    proof_and_grant = 0 if delegated else int(s != master) + int(master != r)
+    return CriticalPath(unique, delivered, prefix + max(int(s != r), proof_and_grant))
 
 
 class Measurements:
@@ -157,6 +171,8 @@ class Measurements:
         self.counts = [0] * 4
         self.latencies = []
         self.messages = Counter()
+        self.handoff_rounds = Counter()
+        self.turn_rounds = Counter()
         self.head_max = 0
         self.head_ok = True
         self.other_backend_installs = 0
@@ -167,13 +183,19 @@ class Measurements:
         self.seen.add(ref)
         self.counts[node] += 1
         self.latencies.append(latency)
-        self.messages[critical] += 1
+        self.messages[critical.messages] += 1
+        self.handoff_rounds[critical.round_trip_bound] += 1
 
     def summary(self):
         n = len(self.latencies)
+        committed = sum(self.turn_rounds.values())
+        bounds_sum = sum(bound * turns for bound, turns in self.turn_rounds.items())
         return dict(handoffs=n, handoffs_by_node=self.counts, latency_us=percentiles(self.latencies),
                     critical_messages_histogram=dict(self.messages),
                     critical_messages_per_handoff=sum(k*v for k,v in self.messages.items())/n if n else None,
+                    handoff_round_trip_bound_histogram=dict(self.handoff_rounds),
+                    committed_turn_round_trip_bound_histogram=dict(self.turn_rounds),
+                    handoff_round_trip_bound_per_committed_turn=bounds_sum / committed if committed else None,
                     head_max_no_progress_us=self.head_max, heads_within_budget=self.head_ok,
                     other_backend_installs=self.other_backend_installs)
 
@@ -248,6 +270,7 @@ def account(events, clients, sealed_us, totals, failed_turn=None, on_handoff=Non
         maximum, within = head_intervals(history, sealed_us[node])
         totals.head_max = max(totals.head_max, maximum)
         totals.head_ok = totals.head_ok and within
+    rounds_by_turn = dict.fromkeys(clients, 0)
     for ref, e in retirements.items():
         if failed_start is not None and e.node == failed[0] and e.values[3] >= failed_start:
             continue
@@ -271,11 +294,15 @@ def account(events, clients, sealed_us, totals, failed_turn=None, on_handoff=Non
                 continue
             raise EvidenceError('remote X did not reach its initiating operation')
         use, op = min(matches)
-        critical, delivered = critical_messages(e, frames[ref])
+        critical = critical_path(e, frames[ref])
+        rounds_by_turn[op] += critical.round_trip_bound
         totals.record(ref, e.node, use - request, critical)
         if on_handoff is not None:
             on_handoff(dict(requester=e.node, source=e.peer, pid=op[1], operation=op[2],
                             formation=e.formation, master_session=e.session, attempt=e.attempt,
                             base_generation=e.base, final_generation=e.final,
-                            latency_us=use - request, critical_messages=critical,
-                            delivered_critical_frames=delivered))
+                            latency_us=use - request, critical_messages=critical.messages,
+                            delivered_critical_frames=critical.delivered_frames,
+                            serial_remote_hops=critical.serial_hops,
+                            round_trip_upper_bound=critical.round_trip_bound))
+    totals.turn_rounds.update(rounds_by_turn.values())

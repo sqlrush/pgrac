@@ -22,5 +22,7 @@ CREATE FUNCTION pingpong.trace_export(bigint) RETURNS bytea
   AS '$libdir/test_pgrac_aux_consumer', 'test_pgrac_rx_trace_export' LANGUAGE C STRICT;
 CREATE FUNCTION pingpong.trace_release(bigint) RETURNS boolean
   AS '$libdir/test_pgrac_aux_consumer', 'test_pgrac_rx_trace_release' LANGUAGE C STRICT;
+CREATE FUNCTION pingpong.clock_ticks() RETURNS bigint
+  AS '$libdir/test_pgrac_aux_consumer', 'test_pgrac_clock_ticks' LANGUAGE C STABLE;
 COMMIT;
 VACUUM (FREEZE, ANALYZE) pingpong.aux_mutate;

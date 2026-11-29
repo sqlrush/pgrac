@@ -78,11 +78,34 @@ class Accounting(unittest.TestCase):
                 self.assertEqual(stats['head_max_no_progress_us'], 20)
                 self.assertTrue(stats['heads_within_budget'])
 
+    def test_serial_depth_and_round_trip_bound_follow_typed_branches(self):
+        for master, split, fallback, hops, rounds in [
+            (1, False, False, 3, 2), (0, False, False, 2, 1), (3, False, False, 2, 1),
+            (1, False, True, 5, 3), (0, False, True, 2, 1), (3, False, True, 4, 2),
+            (1, True, False, 6, 3), (0, True, False, 2, 1), (3, True, False, 4, 2),
+        ]:
+            rows = episode(master, split)
+            if fallback:
+                rows += [e for e in episode(master, True) if e.kind in (m.SEND, m.RECEIVE)
+                         and (e.detail == m.ASSERT or (e.detail == m.BOOT and e.base != 0))]
+            # A delivered retry adds a frame, while its logical dependency is already satisfied.
+            rows += [e for e in rows if e.kind in (m.SEND, m.RECEIVE) and e.detail == m.IMAGE]
+            receipts = []
+            with self.subTest(master=master, split=split, fallback=fallback):
+                stats = account(rows, {(0,20,1):1}, dict.fromkeys(range(4),400000),
+                                on_handoff=receipts.append)
+                self.assertEqual(receipts[0]['serial_remote_hops'], hops)
+                self.assertEqual(receipts[0]['round_trip_upper_bound'], rounds)
+                self.assertEqual(stats['handoff_round_trip_bound_histogram'], {rounds: 1})
+                self.assertEqual(stats['handoff_round_trip_bound_per_committed_turn'], rounds)
+
     def test_cached_x_and_join_never_count(self):
         rows = [e for e in episode() if e.kind in (m.BEGIN, m.PREUSE, m.UNLOCK, m.DONE)]
         stats = measure(rows + [event(m.JOIN, 12)])
         self.assertEqual(stats['handoffs_by_node'], [0] * 4)
         self.assertIsNone(stats['latency_us']['p99'])
+        self.assertEqual(stats['handoff_round_trip_bound_histogram'], {})
+        self.assertEqual(stats['committed_turn_round_trip_bound_histogram'], {0: 1})
         self.assertEqual(stats['critical_messages_histogram'], {})
 
     def test_remote_requires_full_join(self):
@@ -128,10 +151,14 @@ class Accounting(unittest.TestCase):
         clients[0,20,2] = 1
         stats = account(rows + extra, clients, dict.fromkeys(range(4), 150))
         self.assertEqual(sum(stats['handoffs_by_node']), 1)
+        self.assertEqual(stats['handoff_round_trip_bound_per_committed_turn'], 2/5)
+        self.assertEqual(stats['committed_turn_round_trip_bound_histogram'], {0:4, 2:1})
 
     def test_stalled_head_includes_unfinished_tail(self):
         rows = [e for e in episode() if e.kind == m.HEAD and e.detail == 1]
         stats = account(rows, {}, dict.fromkeys(range(4), 65))
+        self.assertIsNone(stats['handoff_round_trip_bound_per_committed_turn'])
+        self.assertEqual(stats['committed_turn_round_trip_bound_histogram'], {})
         self.assertEqual(stats['head_max_no_progress_us'], 55)
         self.assertFalse(stats['heads_within_budget'])
 
@@ -205,6 +232,127 @@ class Accounting(unittest.TestCase):
                     self.fail('fourth group admitted')
 
 
+def cpu_rows(node, ticks, *, workers=2, hz=None):
+    rows = []
+    for slot in range(workers):
+        pid = 210 + slot
+        fields = ['S'] + ['0'] * 18 + [str(1700 + slot)]
+        fields[11:13] = [str(ticks), str(ticks * 2)]
+        stat = '%d (pg ) lms) %s' % (pid, ' '.join(fields))
+        rows.append((node, workers, hz or 100 * (node+1), pid,
+                     'lms worker' if slot else 'lms', 'start-%d' % slot, stat))
+    return rows
+
+
+class LmsCpu(unittest.TestCase):
+    @staticmethod
+    def sample(ticks, begin, end):
+        return [driver.cpu.parse_snapshot(n, cpu_rows(n, ticks), begin, end) for n in range(4)]
+
+    def segment(self, ticks, base):
+        return dict(lms_cpu_before=self.sample(ticks, base, base+SECOND),
+                    start_ns=base+SECOND, end_ns=base+3*SECOND,
+                    lms_cpu_after=self.sample(ticks+5, base+3*SECOND, base+4*SECOND))
+
+    def test_per_node_ticks_and_export_gaps(self):
+        # 90 ticks per worker accrue in an inter-segment gap and must be excluded.
+        summary = driver.cpu.summarize([self.segment(5, 0), self.segment(100, 50*SECOND)])
+        self.assertEqual([row['node'] for row in summary], list(range(4)))
+        for n, row in enumerate(summary):
+            self.assertEqual((row['workers'], row['user_ticks'], row['system_ticks']), (2, 20, 40))
+            self.assertAlmostEqual(row['cpu_seconds'], 60 / (100*(n+1)))
+            self.assertEqual((row['window_min_ns'], row['window_max_ns']), (4*SECOND, 8*SECOND))
+            self.assertAlmostEqual(row['cpu_pct_at_min_window'], 15 / (n+1))
+            self.assertAlmostEqual(row['cpu_pct_at_max_window'], 7.5 / (n+1))
+
+    def test_unavailable_cpu_sample_fails_and_releases_all_traces(self):
+        for fail_sample in (1, 2):
+            reads = [0]*4
+            released = []
+            calls = []
+
+            class Connection:
+                def __init__(self, n):
+                    self.node = n
+                    self.info = SimpleNamespace(backend_pid=20+n)
+
+                async def execute(self, sql, params=()):
+                    n = self.node
+                    if sql == driver.TAG_SQL:
+                        async def fetchone():
+                            return TAG[:3]
+                        return SimpleNamespace(fetchone=fetchone)
+                    if sql == driver.HEAP_SQL:
+                        calls.append(n)
+                        return
+                    if sql != driver.cpu.SAMPLE_SQL:
+                        raise AssertionError(sql)
+                    reads[n] += 1
+                    if n == 0 and reads[n] == fail_sample:
+                        raise RuntimeError('credential-like connection error')
+                    async def fetchall():
+                        await asyncio.sleep(0)
+                        return cpu_rows(n, 0)
+                    return SimpleNamespace(fetchall=fetchall)
+
+            async def accepted(*args):
+                return True
+
+            async def capture(conn, *args):
+                released.append(conn.node)
+                return dict(late_events=0, suppressed=0, overflow=0)
+
+            controls = [Connection(n) for n in range(4)]
+            workers = {(n, 0): conn for n, conn in enumerate(controls)}
+            with self.subTest(failed_sample=fail_sample), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(driver, 'one', accepted), patch.object(driver, 'capture', capture), \
+                    patch.object(driver, 'TURNS_PER_EXPORT', 4), patch.object(driver, 'score_segment'):
+                folder = Path(tmp)/'heap'
+                report = asyncio.run(driver.phase(driver.SCENARIOS[0], folder, controls, workers, [],
+                                     dict.fromkeys(workers, 0), 1, RuntimeError, lms_cpu=True))
+                log = json.loads((folder/'segment-0001'/'segment.json').read_text())
+                self.assertEqual(report['status'], 'FAIL')
+                self.assertEqual(report['evidence_error'], 'LMS CPU read failed on node 0 (RuntimeError)')
+                self.assertNotIn('lms_cpu_by_node', report)
+                self.assertNotIn('lms_cpu_after', log)
+                self.assertEqual(len(calls), 4 if fail_sample == 2 else 0)
+                self.assertEqual('lms_cpu_before' in log, fail_sample == 2)
+                self.assertEqual(sorted(released), list(range(4)))
+                self.assertEqual(reads, [fail_sample]*4)
+
+    def test_proc_row_and_complete_worker_pool_required(self):
+        parse = driver.cpu.parse_snapshot
+        primary, sibling = cpu_rows(0, 11)
+        self.assertEqual(parse(0, [sibling, primary], 1, 2)['workers'][0]['user_ticks'], 11)
+        bad_rows = [[], [primary], [primary, primary], [sibling, sibling],
+                    [primary, (*sibling[:4], 'lms', *sibling[5:])]]
+        for pos, value in [(0, 1), (1, 1), (2, 0), (2, 400), (3, 5), (4, 'client backend'),
+                           (5, None), (6, None), (6, '211 (lms) S 0'),
+                           (6, sibling[-1].replace('11 22', '-1 22'))]:
+            bad_rows.append([primary, (*sibling[:pos], value, *sibling[pos+1:])])
+        for rows in bad_rows:
+            with self.subTest(rows=rows), self.assertRaises(m.EvidenceError):
+                parse(0, rows, 1, 2)
+
+    def test_churn_counter_regression_and_window_mismatch(self):
+        for boundary in ['lms_cpu_before', 'lms_cpu_after']:
+            for field, bad in [('pid', 999), ('backend_start', 'new'),
+                               ('start_ticks', 999), ('user_ticks', 0), ('system_ticks', 0)]:
+                logs = [self.segment(10, 0), self.segment(80, 10*SECOND)]
+                logs[1][boundary][2]['workers'][0][field] = bad
+                with self.subTest(boundary=boundary, field=field), self.assertRaises(m.EvidenceError):
+                    driver.cpu.summarize(logs)
+        for field, value in [('clock_ticks_per_second', 33), ('read_begin_ns', SECOND)]:
+            log = self.segment(5, 0)
+            log['lms_cpu_after'][2][field] = value
+            with self.subTest(field=field), self.assertRaises(m.EvidenceError):
+                driver.cpu.summarize([log])
+        log = self.segment(5, 0)
+        log['lms_cpu_after'].pop()
+        with self.assertRaises(m.EvidenceError):
+            driver.cpu.summarize([log])
+
+
 class Driver(unittest.TestCase):
     def test_sql_failure_retains_prior_handoffs_and_unfinished_head(self):
         rows = episode()
@@ -214,6 +362,7 @@ class Driver(unittest.TestCase):
                  ._replace(node=1, requester=1, pid=44)]
         stats = account(rows, {(0,20,1):1}, dict.fromkeys(range(4), 155), failed_turn=failed)
         self.assertEqual(stats['handoffs_by_node'], [1,0,0,0])
+        self.assertEqual(stats['committed_turn_round_trip_bound_histogram'], {2: 1})
         self.assertEqual(stats['head_max_no_progress_us'], 54)
         self.assertFalse(stats['heads_within_budget'])
 
@@ -304,8 +453,13 @@ class Driver(unittest.TestCase):
                     self.node = node
                     self.info = SimpleNamespace(backend_pid=20+node)
 
-                async def execute(self, sql, params):
+                async def execute(self, sql, params=()):
                     n = self.node
+                    if sql == driver.cpu.SAMPLE_SQL:
+                        count = len(calls)
+                        async def fetchall():
+                            return cpu_rows(n, count)
+                        return SimpleNamespace(fetchall=fetchall)
                     if sql == driver.TAG_SQL:
                         async def fetchone():
                             return tag[:3]
@@ -346,17 +500,23 @@ class Driver(unittest.TestCase):
                      40*SECOND+1, 40*SECOND+2, 40*SECOND+3, 40*SECOND+4, 40*SECOND+5, 70*SECOND+1]
             with self.subTest(fork=name), tempfile.TemporaryDirectory() as tmp, \
                     patch.object(driver, 'one', one), patch.object(driver, 'TURNS_PER_EXPORT', 4), \
-                    patch.object(driver.time, 'monotonic_ns', side_effect=clock):
+                    patch.object(driver.time, 'monotonic_ns', side_effect=clock), \
+                    patch.object(driver.cpu, 'monotonic_ns', side_effect=(
+                        [0]*8 + [30*SECOND+2]*8 + [40*SECOND]*8 + [70*SECOND+2]*8)):
                 folder = Path(tmp)/name
                 result = asyncio.run(driver.phase(scenario, folder, controls, workers, owners,
-                                                  dict.fromkeys(workers,0),1,RuntimeError))
+                                                  dict.fromkeys(workers,0),1,RuntimeError, lms_cpu=True))
                 self.assertEqual(result['status'], 'FAIL')
                 self.assertEqual(result['active_ns'], 60*SECOND)
                 self.assertEqual(result['elapsed_ns'], 70*SECOND)
                 self.assertEqual(result['segments'], 2)
+                self.assertEqual([r['user_ticks'] for r in result['lms_cpu_by_node']], [16]*4)
+                first = json.loads((folder/'segment-0001'/'segment.json').read_text())
+                self.assertEqual(first['lms_cpu_after'][3]['workers'][1]['user_ticks'], 4)
                 self.assertAlmostEqual(result['handoffs_per_second'], 8/70)
                 self.assertEqual(result['handoffs_by_node'], [2]*4)
                 self.assertEqual(result['critical_messages_histogram'], {3:8})
+                self.assertEqual(result['committed_turn_round_trip_bound_histogram'], {2:8})
                 self.assertEqual(result['latency_us'], {'p50':22, 'p99':22})
                 self.assertEqual(result['wait_to_error'], 0)
                 transfers = [json.loads(line) for line in (folder/'handoffs.jsonl').read_text().splitlines()]

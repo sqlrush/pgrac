@@ -40,13 +40,13 @@ ordered four-node configuration hash. Raw setting values stay on the servers.
 ```sh
 python3 scripts/perf/run_single_block_pingpong.py \
   --service bench0 --service bench1 --service bench2 --service bench3 \
-  --clients-per-node 1 --build-manifest /bench/build.json --campaign /bench/campaign
+  --clients-per-node 1 --lms-cpu --build-manifest /bench/build.json --campaign /bench/campaign
 ```
 
 Use a single durable campaign directory for all candidates. A reservation is
 written before the first connection. Each attempt consumes one of three groups,
 including failures and interruptions. The directory lock serializes drivers.
-Client count, duration and configuration are frozen across the campaign. Each
+Client count, duration, CPU sampling mode and configuration are frozen across the campaign. Each
 group has a 600-second limit including capture and accounting.
 
 Each turn waits for autocommit completion before advancing to the next node.
@@ -86,11 +86,50 @@ A split grant includes the source proof and grant. With delegated image
 authority the image carries permission, and asynchronous notifications are
 outside the count. A local cache hit contributes zero handoffs.
 
+`serial_remote_hops` counts cross-node links on the longest required chain.
+After BLOCK, the payload and the proof followed by the grant can travel in
+parallel. For example, a split grant with distinct requester, master and
+source has seven critical messages and six serial hops. Its
+`round_trip_upper_bound` is three, computed by rounding half the serial hops
+up to the next integer. This measures the logical protocol depth. Elapsed
+acquisition latency and the number of actual deliveries are separate fields.
+
+`handoff_round_trip_bound_histogram` groups verified handoffs by this bound.
+`committed_turn_round_trip_bound_histogram` groups successful fixture
+transactions by the sum of their credited bounds. A cached-only turn enters
+the zero bucket, and a failed transaction is excluded from the denominator.
+`handoff_round_trip_bound_per_committed_turn` is the mean over those committed
+turns. Its scope is current-X acquisition on the selected block. Other
+transaction services and the client's SQL exchange are outside this measure.
+
 Each segment retains the successful client turns, native trace bytes, their
 SHA256 digests, and the owner, epoch, tag and loss counters for each export.
 Overflow, suppressed records, conflicting proofs or incomplete captures fail
 qualification. After an interruption, inspect the last durable ledger and the
 segment files for the extent of the capture.
+
+## Per-node LMS CPU
+
+Use `--lms-cpu` to capture all configured LMS workers on each server. If the
+fixture predates this option, install the rebuilt test module on all four
+servers and execute the `CREATE FUNCTION pingpong.clock_ticks()` statement
+from the fixture SQL once in the existing schema.
+
+After arming the four traces, the driver reads each node's `pg_stat_activity`
+and Linux `/proc/<pid>/stat` over its control session. It repeats the read
+after the last timed call and before sealing. Each segment records the cohort,
+backend and kernel start identities, raw user/system ticks, the server's clock
+tick rate and controller monotonic bounds for each read. A missing worker,
+identity change, counter regression or incomplete read fails a CPU-enabled run.
+
+`lms_cpu_by_node` sums user and system tick deltas across workers and timed
+segments, omitting the gaps between segment samples. It reports CPU seconds
+at the node's own tick rate. The start and end reads each take time, so
+`window_min_ns` and `window_max_ns` give the shortest and longest possible
+observation intervals, summed across segments. The two CPU percentages divide
+the measured CPU by those respective intervals, with 100% equal to one core.
+Values have kernel tick resolution and include background work by the same
+LMS workers. There is no CPU percentage cutoff.
 
 ## Host unit tests
 
