@@ -5,6 +5,8 @@ transport must run this file's stamp command in the guest journal's native
 clock namespace. HOST and BOOT come from the run inventory. Save both JSON
 responses. Feed one journalctl -o json entry on stdin to bound BEFORE AFTER.
 Disjoint bounds from the same collector boot can establish receipt order.
+Use stamp --linux-pressure to include raw guest scheduler and pressure readings
+inside the same interval. Save each sample on the collector as it arrives.
 """
 import argparse
 import json
@@ -79,10 +81,53 @@ def challenge(value):
     return value
 
 
-def stamp(nonce):
+def scheduler_rows(raw):
+    rows = {}
+    lines = raw.splitlines()
+    for key in ("cpu", "procs_running", "procs_blocked"):
+        matches = [line for line in lines if line.split(maxsplit=1)[:1] == [key]]
+        fields = matches[0].split()[1:] if len(matches) == 1 else []
+        # The eighth aggregate CPU counter is steal, measured in USER_HZ ticks.
+        count_ok = len(fields) >= 8 if key == "cpu" else len(fields) == 1
+        if count_ok and all(re.fullmatch(r"[0-9]+", field) for field in fields):
+            rows[key] = matches[0]
+        else:
+            rows[key] = {"status": "UNKNOWN", "reason": f"missing, ambiguous or invalid {key} row"}
+    return rows
+
+
+def read_linux_pressure(proc):
+    readings = {}
+    try:
+        ticks = os.sysconf("SC_CLK_TCK")
+        if ticks <= 0:
+            raise ValueError("unknown clock tick rate")
+        readings["clk_tck"] = ticks
+    except (OSError, ValueError) as exc:
+        readings["clk_tck"] = {"status": "UNKNOWN", "reason": str(exc)}
+    for source in ("stat", "pressure/cpu", "pressure/io"):
+        try:
+            raw = (proc / source).read_text(encoding="ascii")
+            if not raw.strip():
+                raise ValueError(f"empty /proc/{source}")
+            readings[source] = scheduler_rows(raw) if source == "stat" else raw
+        except (OSError, ValueError) as exc:
+            readings[source] = {"status": "UNKNOWN", "reason": str(exc)}
+    return readings
+
+
+def guest_pressure():
+    if sys.platform.startswith("linux"):
+        return read_linux_pressure(Path("/proc"))
+    return {"status": "UNKNOWN", "reason": "requires Linux procfs"}
+
+
+def stamp(nonce, linux_pressure=False):
     result = identity()
     lo = monotonic_ns()
     wall = time.time_ns()
+    if linux_pressure:
+        result["linux_pressure"] = guest_pressure()
     hi = monotonic_ns()
     result.update(challenge=challenge(nonce), lo_ns=lo, hi_ns=hi, wall_ns=wall)
     return result
@@ -176,7 +221,9 @@ def receipt_bounds(entry, before, after):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest="mode", required=True)
-    modes.add_parser("stamp")
+    guest = modes.add_parser("stamp")
+    guest.add_argument("--linux-pressure", action="store_true",
+                       help="also read /proc/stat and the CPU and I/O pressure files")
     capture = modes.add_parser("sample")
     capture.add_argument("--timeout", type=int, default=10, help="transport timeout in seconds")
     capture.add_argument("hostname")
@@ -187,7 +234,7 @@ def main():
     bound.add_argument("after", type=Path)
     args = parser.parse_args()
     if args.mode == "stamp":
-        return stamp(sys.stdin.read().strip())
+        return stamp(sys.stdin.read().strip(), args.linux_pressure)
     if args.mode == "sample":
         cmd = args.command[1:] if args.command[:1] == ["--"] else args.command
         return sample(vars(args), cmd, args.timeout)

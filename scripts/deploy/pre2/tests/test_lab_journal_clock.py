@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import capture_lab_journal_clock as clock
 
@@ -38,6 +39,65 @@ class JournalClock(unittest.TestCase):
         self.assertEqual(clock.receipt_bounds(ENTRY, self.first, self.last),
                          {"collector": self.first["collector"],
                           "lower_ns": 100, "upper_ns": 9000})
+
+    def test_pressure_is_opt_in_on_the_stamp_transport(self):
+        ident = clock.identity()
+        cmd = [sys.executable, "-B", str(TOOL), "stamp"]
+        self.assertNotIn("linux_pressure", clock.sample(ident, cmd, timeout=3)["stamp"])
+        row = clock.sample(ident, cmd + ["--linux-pressure"], timeout=3)
+        clock.check_anchor(row)
+        pressure = row["stamp"]["linux_pressure"]
+        if sys.platform.startswith("linux"):
+            self.assertIn("stat", pressure)
+        else:
+            self.assertEqual(pressure["status"], "UNKNOWN")
+
+    def test_collects_only_aggregate_cpu_runqueue_and_raw_pressure(self):
+        cpu = "cpu  100 0 10 200 3 2 4 7 0 0"
+        some = "some avg10=1.20 avg60=0.90 avg300=0.70 total=12345\n"
+        full = "full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp)
+            (proc / "pressure").mkdir()
+            (proc / "stat").write_text(cpu + "\ncpu0 0 0 0 0 0 0 0 0 0 0\n"
+                                       "intr 172 0 0 0\nprocs_running 3\nprocs_blocked 1\n")
+            (proc / "pressure/cpu").write_text(some)
+            (proc / "pressure/io").write_text(some + full)
+            boundaries = []
+
+            def observe():
+                boundaries.append(clock.monotonic_ns())
+                data = clock.read_linux_pressure(proc)
+                boundaries.append(clock.monotonic_ns())
+                return data
+
+            with patch.object(clock, "guest_pressure", side_effect=observe):
+                reply = clock.stamp("12" * 16, linux_pressure=True)
+            self.assertLessEqual(reply["lo_ns"], boundaries[0])
+            self.assertLessEqual(boundaries[1], reply["hi_ns"])
+            data = reply["linux_pressure"]
+            self.assertEqual(data["stat"], {"cpu": cpu, "procs_running": "procs_running 3",
+                                            "procs_blocked": "procs_blocked 1"})
+            self.assertGreater(data["clk_tck"], 0)
+            self.assertEqual(data["pressure/cpu"], some)
+            self.assertEqual(data["pressure/io"], some + full)
+
+    def test_missing_pressure_sources_do_not_discard_other_readings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp)
+            (proc / "pressure").mkdir()
+            (proc / "pressure/io").write_text("")
+            (proc / "stat").write_text("cpu  1 2 3\nprocs_running 2\nprocs_running 7\n")
+            data = clock.read_linux_pressure(proc)
+            for key in ("cpu", "procs_running", "procs_blocked"):
+                self.assertEqual(data["stat"][key]["status"], "UNKNOWN")
+            for key in ("pressure/cpu", "pressure/io"):
+                self.assertEqual(data[key]["status"], "UNKNOWN")
+            (proc / "pressure/cpu").write_text("some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n")
+            (proc / "stat").unlink()
+            data = clock.read_linux_pressure(proc)
+            self.assertEqual(data["stat"]["status"], "UNKNOWN")
+            self.assertIn("total=0", data["pressure/cpu"])
 
     def test_loss_identity_replay_or_overlap_cannot_bound(self):
         for field, value in (
