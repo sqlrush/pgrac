@@ -73,7 +73,7 @@ UT_DEFINE_GLOBALS();
 char *cluster_shared_data_dir = NULL;
 bool cluster_controlfile_shared_authority = false;
 bool cluster_shared_config = false;
-static bool runtime_guard_error_expected;
+static const char *expected_startup_fatal;
 static bool runtime_guard_message_matched;
 
 ClusterControlRootResult
@@ -113,7 +113,7 @@ bool
 errstart(int elevel, const char *domain pg_attribute_unused())
 {
 	if (elevel >= ERROR) {
-		if (runtime_guard_error_expected)
+		if (expected_startup_fatal != NULL && elevel == FATAL)
 			return true;
 		printf("# unexpected ereport(elevel=%d) -- aborting\n", elevel);
 		abort();
@@ -131,7 +131,7 @@ void
 errfinish(const char *filename pg_attribute_unused(), int lineno pg_attribute_unused(),
 		  const char *funcname pg_attribute_unused())
 {
-	if (runtime_guard_error_expected)
+	if (expected_startup_fatal != NULL)
 		_exit(runtime_guard_message_matched ? 90 : 91);
 }
 
@@ -148,9 +148,8 @@ errcode_for_file_access(void)
 int
 errmsg(const char *fmt, ...)
 {
-	if (runtime_guard_error_expected)
-		runtime_guard_message_matched
-			= strcmp(fmt, "catalog startup has no exact ROOT bootstrap preparation") == 0;
+	if (expected_startup_fatal != NULL)
+		runtime_guard_message_matched = strcmp(fmt, expected_startup_fatal) == 0;
 	return 0;
 }
 int
@@ -190,6 +189,8 @@ pg_fsync(int fd)
 {
 	struct stat st;
 
+	if (!enableFsync)
+		return 0;
 	if (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)
 		&& st.st_dev == local_global.st_dev && st.st_ino == local_global.st_ino) {
 		++local_syncs;
@@ -988,37 +989,107 @@ cluster_control_bootstrap_catalog_prepare(const char *pgdata)
 	ereport(FATAL, (errmsg("catalog startup has no exact ROOT bootstrap preparation")));
 }
 
+static void
+expect_startup_fatal(const char *pgdata, const char *message)
+{
+	int status = 0;
+	pid_t child;
+
+	fflush(NULL);
+	child = fork();
+	UT_ASSERT(child >= 0);
+	if (child == 0) {
+		expected_startup_fatal = message;
+		cluster_cf_startup_prepare(pgdata);
+		_exit(0);
+	}
+	if (child > 0) {
+		UT_ASSERT_EQ(waitpid(child, &status, 0), child);
+		UT_ASSERT(WIFEXITED(status));
+		UT_ASSERT_EQ(WEXITSTATUS(status), 90);
+	}
+}
+
+static const char *const migrate_fatal =
+	"could not migrate global/pg_control into the shared authority under \"%s\"";
+
+UT_TEST(test_first_attach_refuses_disabled_fsync)
+{
+	char pgdata[MAXPGPATH], local[MAXPGPATH], contract[MAXPGPATH];
+	struct stat before, after;
+
+	make_tempdir(shared_root, sizeof(shared_root), "first_shared");
+	make_tempdir(pgdata, sizeof(pgdata), "first_node");
+	cluster_shared_data_dir = shared_root;
+	cluster_controlfile_shared_authority = true;
+	snprintf(local, sizeof(local), "%s/global/pg_control", pgdata);
+	snprintf(contract, sizeof(contract), "%s/%s", pgdata, CLUSTER_CF_CONTRACT_REL_PATH);
+	write_local_cf(local, 101);
+	UT_ASSERT_EQ(lstat(local, &before), 0);
+
+	enableFsync = false;
+	expect_startup_fatal(pgdata, migrate_fatal);
+	UT_ASSERT_EQ(lstat(local, &after), 0);
+	UT_ASSERT(S_ISREG(after.st_mode) && before.st_ino == after.st_ino);
+	UT_ASSERT(lstat(cluster_cf_shared_path(), &after) < 0 && errno == ENOENT);
+	UT_ASSERT(lstat(contract, &after) < 0 && errno == ENOENT);
+
+	enableFsync = true;
+	cluster_cf_startup_prepare(pgdata);
+	UT_ASSERT_EQ(cluster_cf_symlink_status(local, cluster_cf_shared_path()), CLUSTER_CF_SYMLINK_OK);
+	cluster_controlfile_shared_authority = false;
+}
+
+UT_TEST(test_link_reentry_refuses_disabled_fsync)
+{
+	char pgdata[MAXPGPATH], local[MAXPGPATH], global[MAXPGPATH];
+	struct stat installed, retried;
+
+	make_tempdir(shared_root, sizeof(shared_root), "reentry_shared");
+	make_tempdir(pgdata, sizeof(pgdata), "reentry_node");
+	cluster_shared_data_dir = shared_root;
+	cluster_controlfile_shared_authority = true;
+	snprintf(local, sizeof(local), "%s/global/pg_control", pgdata);
+	snprintf(global, sizeof(global), "%s/global", pgdata);
+	write_local_cf(local, 101);
+	UT_ASSERT_EQ(stat(global, &local_global), 0);
+	/* Leave a visible link whose parent directory still needs a sync. */
+	refuse_local_sync = true;
+	UT_ASSERT(!cluster_cf_migrate_and_link(pgdata));
+	UT_ASSERT_EQ(cluster_cf_symlink_status(local, cluster_cf_shared_path()), CLUSTER_CF_SYMLINK_OK);
+	UT_ASSERT_EQ(lstat(local, &installed), 0);
+
+	refuse_local_sync = false;
+	enableFsync = false;
+	expect_startup_fatal(pgdata, migrate_fatal);
+	enableFsync = true;
+	local_syncs = 0;
+	cluster_cf_startup_prepare(pgdata);
+	UT_ASSERT_EQ(local_syncs, 1);
+	UT_ASSERT_EQ(lstat(local, &retried), 0);
+	UT_ASSERT(S_ISLNK(retried.st_mode) && retried.st_ino == installed.st_ino);
+	memset(&local_global, 0, sizeof(local_global));
+	cluster_controlfile_shared_authority = false;
+}
+
 UT_TEST(test_shared_config_startup_cannot_use_legacy_migration)
 {
 	/* The mode must reject even with old shared authority off, before any
 	 * migration, bootstrap authority creation or source file mutation.
 	 */
 	for (int enabled = 0; enabled < 2; ++enabled) {
-		pid_t child;
-		int status = 0;
-
-		fflush(NULL);
-		child = fork();
-		UT_ASSERT(child >= 0);
-		if (child == 0) {
-			cluster_shared_config = true;
-			cluster_controlfile_shared_authority = enabled != 0;
-			runtime_guard_error_expected = true;
-			cluster_cf_startup_prepare(NULL);
-			_exit(0);
-		}
-		if (child > 0) {
-			UT_ASSERT_EQ(waitpid(child, &status, 0), child);
-			UT_ASSERT(WIFEXITED(status));
-			UT_ASSERT_EQ(WEXITSTATUS(status), 90);
-		}
+		cluster_shared_config = true;
+		cluster_controlfile_shared_authority = enabled != 0;
+		expect_startup_fatal(NULL, "catalog startup has no exact ROOT bootstrap preparation");
 	}
+	cluster_shared_config = false;
+	cluster_controlfile_shared_authority = false;
 }
 
 int
 main(void)
 {
-	UT_PLAN(19);
+	UT_PLAN(21);
 	UT_RUN(test_write_allowed);
 	UT_RUN(test_symlink_status);
 	UT_RUN(test_probe_local);
@@ -1026,6 +1097,8 @@ main(void)
 	UT_RUN(test_pair_join_requires_existing_shared_control);
 	UT_RUN(test_first_control_migration_preserves_local_file_on_refusal);
 	UT_RUN(test_migration_requires_local_link_directory_sync);
+	UT_RUN(test_first_attach_refuses_disabled_fsync);
+	UT_RUN(test_link_reentry_refuses_disabled_fsync);
 	UT_RUN(test_startup_verdict);
 	UT_RUN(test_sole_liveness);
 	UT_RUN(test_bootstrap_gate);

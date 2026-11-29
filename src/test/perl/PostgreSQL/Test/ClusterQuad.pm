@@ -3364,6 +3364,7 @@ EOC
 		# Maintain seed metadata from the first checkpoint, while catalogs and
 		# user relations remain local until the existing post-backup migration.
 		$nodes[0]->append_conf('postgresql.conf', <<EOC);
+fsync = on
 cluster.shared_data_dir = '$shared_data_root'
 cluster.enabled = off
 cluster.lms_enabled = off

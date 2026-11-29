@@ -83,6 +83,7 @@ $node->append_conf(
 cluster.enabled = off
 cluster.lms_enabled = off
 cluster.shared_data_dir = '$shared'
+fsync = on
 cluster.controlfile_shared_authority = on
 });
 $node->start;
@@ -125,6 +126,7 @@ $bad->init;
 $bad->append_conf(
 	'postgresql.conf', qq{
 cluster.enabled = off
+fsync = on
 cluster.controlfile_shared_authority = on
 });
 my $ret = $bad->start(fail_ok => 1);
@@ -146,6 +148,7 @@ $foreign->append_conf(
 cluster.enabled = off
 cluster.lms_enabled = off
 cluster.shared_data_dir = '$shared'
+fsync = on
 cluster.controlfile_shared_authority = on
 });
 my $fret = $foreign->start(fail_ok => 1);
@@ -191,6 +194,7 @@ $n7->append_conf(
 cluster.enabled = off
 cluster.lms_enabled = off
 cluster.shared_data_dir = '$shared7'
+fsync = on
 cluster.controlfile_shared_authority = on
 });
 $n7->start;    # migrates: writes the anchor + replaces the local path with a symlink
@@ -224,6 +228,7 @@ cluster.lms_enabled = off
 cluster.shared_data_dir = '$shared8'
 cluster.shared_storage_backend = cluster_fs
 cluster.node_id = 0
+fsync = on
 cluster.controlfile_shared_authority = on
 });
 $n8->start;    # migrates, then binds the anchor to the storage uuid after attach
@@ -251,6 +256,7 @@ cluster.lms_enabled = off
 cluster.shared_data_dir = '$shared8b'
 cluster.shared_storage_backend = cluster_fs
 cluster.node_id = 0
+fsync = on
 cluster.controlfile_shared_authority = on
 });
 $n8b->start;

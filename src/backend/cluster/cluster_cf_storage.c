@@ -683,6 +683,11 @@ cluster_cf_migrate_and_link(const char *local_pgdata)
 	ControlFileData local_cf;
 	ControlFileData shared_cf;
 
+	/* pg_fsync() is a no-op when disabled. Even an existing link may
+	 * still need its directory synced after an interrupted migration. */
+	if (!enableFsync)
+		return false;
+
 	shared = cluster_cf_shared_path();
 	if (shared == NULL)
 		return false;
@@ -872,7 +877,8 @@ cluster_cf_startup_prepare(const char *pgdata)
 			FATAL,
 			(errcode(ERRCODE_CLUSTER_CONTROLFILE_AUTHORITY_UNAVAILABLE),
 			 errmsg("could not migrate global/pg_control into the shared authority under \"%s\"",
-					cluster_shared_data_dir)));
+					cluster_shared_data_dir),
+			 !enableFsync ? errhint("Enable fsync before attaching to the shared control file.") : 0));
 
 	/* Verify and fail-closed on any mismatch. */
 	shared = cluster_cf_shared_path();

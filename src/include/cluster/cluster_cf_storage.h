@@ -353,9 +353,9 @@ extern bool cluster_cf_storage_probe_local(void);
  * cluster_cf_migrate_and_link -- if the shared authority does not yet exist,
  * create it from this node's local pg_control; then replace the local
  * $PGDATA/global/pg_control with a symlink to the shared authority and
- * verify the post-link identity matches.  Idempotent: a node whose local
- * path is already the correct symlink is left untouched.  Returns true on
- * success, false on a mismatch the caller must fail-close on.
+ * sync the local global directory.  An already correct link is preserved
+ * and its directory synced again.  Requires fsync to be enabled on both
+ * paths; returns false if the attachment cannot be made durable.
  */
 extern bool cluster_cf_migrate_and_link(const char *local_pgdata);
 

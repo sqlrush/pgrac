@@ -98,6 +98,7 @@ shared_buffers = 16MB
 cluster.enabled = off
 cluster.lms_enabled = off
 cluster.shared_data_dir = '$shared_root'
+fsync = on
 cluster.controlfile_shared_authority = on
 cluster.node_id = 0
 EOC
@@ -115,6 +116,7 @@ cluster.voting_disks = '$disks_csv'
 cluster.grd_max_entries = 1024
 cluster.shared_storage_backend = cluster_fs
 cluster.shared_data_dir = '$shared_root'
+fsync = on
 cluster.controlfile_shared_authority = on
 cluster.cssd_heartbeat_interval_ms = 2000
 cluster.cssd_dead_deadband_factor = 10

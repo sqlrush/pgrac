@@ -113,6 +113,7 @@ $node->append_conf('postgresql.conf',
 	  . "cluster.lms_enabled = on\n"
 	  . "cluster.shared_storage_backend = cluster_fs\n"
 	  . "cluster.shared_data_dir = '$sroot'\n"
+	  . "fsync = on\n"
 	  . "cluster.controlfile_shared_authority = on\n"
 	  . "autovacuum = off\n");
 configure_single_quorum($node, 3);
