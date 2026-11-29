@@ -3938,8 +3938,8 @@ gcs_first_fill_enqueue(const GcsBlockRequestPayload *request, int master)
 
 		if (!cluster_semantic_survivor_reference_current(request->epoch))
 			return false;
-		result = cluster_lms_outbound_try_enqueue(worker,
-			PGRAC_IC_MSG_GCS_BLOCK_REQUEST, (uint32)master, request, sizeof(*request));
+		result = cluster_lms_outbound_try_enqueue_reference(worker, PGRAC_IC_MSG_GCS_BLOCK_REQUEST,
+			(uint32)master, request, sizeof(*request), &request->epoch);
 		if (result == CLUSTER_LMS_ENQUEUE_ADMITTED)
 			return true;
 		if (result != CLUSTER_LMS_ENQUEUE_FULL
@@ -5244,8 +5244,12 @@ gcs_block_stage_forward_wait_impl(int32 destination, const GcsBlockForwardPayloa
 			*retry_denied = true;
 			return false;
 		}
-		result = cluster_lms_outbound_try_enqueue(worker, PGRAC_IC_MSG_GCS_BLOCK_FORWARD,
-												  (uint32)destination, forward, sizeof(*forward));
+		result = cluster_lms_outbound_try_enqueue_reference(worker, PGRAC_IC_MSG_GCS_BLOCK_FORWARD,
+			(uint32)destination, forward, sizeof(*forward), expected != NULL ? &forward->epoch : NULL);
+		if (result == CLUSTER_LMS_ENQUEUE_REFERENCE_STALE) {
+			*retry_denied = true;
+			return false;
+		}
 		if (result == CLUSTER_LMS_ENQUEUE_ADMITTED)
 			return true;
 		if (result != CLUSTER_LMS_ENQUEUE_FULL || MyBackendType != B_BACKEND
@@ -6566,12 +6570,14 @@ gcs_block_r4_cr_fetch_and_wait_raw(BufferTag tag, SCN read_scn, int32 real_maste
 {
 	GcsR4CrWaitDiagnostic diagnostic = { 0 };
 	uint64 request_epoch = cluster_epoch_get_current();
+	int worker;
 
 	if (reason_out != NULL)
 		*reason_out = CLUSTER_CR_BUILD_PROTOCOL;
 	if (dst_page == NULL || reason_out == NULL || !SCN_VALID(read_scn) || real_master_node < 0
 		|| real_master_node >= RESOURCE_X_PROTOCOL_NODE_LIMIT)
 		return CLUSTER_CR_BUILD_FAIL_CLOSED;
+	worker = cluster_lms_shard_for_tag(&tag, cluster_lms_workers);
 	INSTR_TIME_SET_CURRENT(diagnostic.started);
 	diagnostic.next_age_ms = Max(cluster_gcs_reply_timeout_ms, 1);
 	cluster_gcs_block_dedup_register_backend_exit_hook();
@@ -6635,6 +6641,8 @@ gcs_block_r4_cr_fetch_and_wait_raw(BufferTag tag, SCN read_scn, int32 real_maste
 			/* A missing response does not close this physical request.  Redrive
 			 * its immutable identity rather than allocate parallel holder work. */
 			while (!invalidated && !got_reply) {
+				ClusterLmsEnqueueResult staged;
+
 				CHECK_FOR_INTERRUPTS();
 				if (cluster_epoch_get_current() != request_epoch
 					|| (admission != NULL && !cluster_semantic_activation_recheck(admission))) {
@@ -6654,8 +6662,15 @@ gcs_block_r4_cr_fetch_and_wait_raw(BufferTag tag, SCN read_scn, int32 real_maste
 				}
 				if (diagnostic.sends < UINT64_MAX)
 					diagnostic.sends++;
-				if (!cluster_grd_outbound_enqueue_backend_msg(PGRAC_IC_MSG_GCS_BLOCK_REQUEST,
-						(uint32)real_master_node, &request, sizeof(request))) {
+				staged = cluster_lms_outbound_try_enqueue_reference(worker, PGRAC_IC_MSG_GCS_BLOCK_REQUEST,
+					(uint32)real_master_node, &request, sizeof(request),
+					!ever_admitted && admission != NULL ? &admission->formation_epoch : NULL);
+				if (staged == CLUSTER_LMS_ENQUEUE_REFERENCE_STALE) {
+					invalidated = true;
+					*reason_out = CLUSTER_CR_BUILD_RF_DEFERRED;
+					break;
+				}
+				if (staged != CLUSTER_LMS_ENQUEUE_ADMITTED) {
 					gcs_block_r4_wait_note(&diagnostic, &tag, request_id, request_epoch,
 										   real_master_node, 2);
 					gcs_block_r4_retry_backoff();

@@ -40,8 +40,10 @@ request_deliver(uint8 status)
 }
 
 static ClusterLmsEnqueueResult
-request_enqueue(int worker, uint8 type, uint32 destination, const void *payload, uint16 len)
+request_enqueue(int worker, uint8 type, uint32 destination, const void *payload, uint16 len,
+				const uint64 *first_epoch)
 {
+	UT_ASSERT(first_epoch != NULL && *first_epoch == request_payload.epoch);
 	UT_ASSERT_EQ(worker, 0);
 	UT_ASSERT_EQ(type, PGRAC_IC_MSG_GCS_BLOCK_REQUEST);
 	UT_ASSERT_EQ(destination, 2);
@@ -110,7 +112,7 @@ request_sleep(void)
 #define ConditionVariablePrepareToSleep(cv) (++request_prepares)
 #define ConditionVariableCancelSleep() (++request_cancels)
 #define ConditionVariableTimedSleep(...) request_sleep()
-#define cluster_lms_outbound_try_enqueue request_enqueue
+#define cluster_lms_outbound_try_enqueue_reference request_enqueue
 #define cluster_lms_outbound_wait_capacity request_capacity
 #define cluster_semantic_survivor_reference_current(epoch) (!request_frozen && (epoch) == retire_epoch)
 #define cluster_shared_config true

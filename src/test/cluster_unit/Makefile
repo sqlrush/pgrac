@@ -17102,6 +17102,8 @@ test_cluster_content_trace: test_cluster_content_trace.c unit_test.h \
 test_cluster_survivor_reference.inc: $(top_srcdir)/src/backend/access/heap/pruneheap.c \
 		$(top_srcdir)/src/backend/cluster/cluster_gcs_block.c Makefile
 	awk '/^cluster_heap_prune_floor\(/ { print "static bool"; emit=1; floor_count++ } \
+	     /^gcs_block_stage_forward_wait_impl\(/ { print "static bool"; emit=1; forwards++ } \
+	     /^gcs_block_r4_send_done\(/ { print "static void"; emit=1; completions++ } \
 	     /^gcs_first_fill_enqueue\(/ { print "static bool"; emit=1; fills++ } \
 	     /^gcs_block_r4_cr_fetch_and_wait_raw\(/ { print "static ClusterCrBuildResult"; emit=1; raw_count++ } \
 	     /^cluster_gcs_block_cr_fetch_and_wait_trace_impl\(/ { signature=$$0; pending=1; next } \
@@ -17109,14 +17111,15 @@ test_cluster_survivor_reference.inc: $(top_srcdir)/src/backend/access/heap/prune
 	     pending && /^{/ { print "static ClusterCrBuildResult"; print signature; pending=0; emit=1; cr_count++ } \
 	     pending { signature=signature "\n" $$0; next } \
 	     emit { print } /^}/ { emit=0 } \
-	     END { if (floor_count != 1 || cr_count != 1 || raw_count != 1 || fills != 1 || emit || pending) exit 1 }' $(filter %.c,$^) > $@.tmp
+	     END { if (floor_count != 1 || cr_count != 1 || raw_count != 1 || fills != 1 || forwards != 1 || completions != 1 || emit || pending) exit 1 }' $(filter %.c,$^) > $@.tmp
 	mv $@.tmp $@
 
 test_cluster_survivor_reference: test_cluster_survivor_reference.c unit_test.h \
-		test_cluster_survivor_reference.inc $(top_srcdir)/src/backend/cluster/cluster_semantic_survivor_close.c
-	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
+		test_cluster_survivor_reference.inc $(top_srcdir)/src/backend/cluster/cluster_semantic_survivor_close.c \
+		$(top_srcdir)/src/backend/cluster/cluster_lms_outbound.c
+	$(CC) $(CFLAGS) $(PTHREAD_CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
 		$(top_srcdir)/src/backend/cluster/cluster_semantic_survivor_close.c \
-		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) -o $@
+		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(PTHREAD_LIBS) -o $@
 
 # Exercise the exact legacy read-image waiter and its module-local observer.
 # Optional observer bodies permit the same fixture to show the parent RED.

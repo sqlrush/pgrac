@@ -460,12 +460,18 @@ typedef enum ClusterLmsEnqueueResult {
 	CLUSTER_LMS_ENQUEUE_FULL,
 	CLUSTER_LMS_ENQUEUE_INVALID,
 	CLUSTER_LMS_ENQUEUE_UNAVAILABLE,
-	CLUSTER_LMS_ENQUEUE_NOT_DUE
+	CLUSTER_LMS_ENQUEUE_NOT_DUE,
+	CLUSTER_LMS_ENQUEUE_REFERENCE_STALE
 } ClusterLmsEnqueueResult;
 extern ClusterLmsEnqueueResult cluster_lms_outbound_try_enqueue(int worker_id, uint8 msg_type,
 																uint32 dest_node_id,
 																const void *payload,
 																uint16 payload_len);
+/* First use of a physical reference must still be open under its DATA ring
+ * lock. NULL preserves the original transport for already owned work. */
+extern ClusterLmsEnqueueResult cluster_lms_outbound_try_enqueue_reference(
+	int worker_id, uint8 msg_type, uint32 dest_node_id, const void *payload, uint16 payload_len,
+	const uint64 *first_reference_epoch);
 extern bool cluster_lms_outbound_enqueue(int worker_id, uint8 msg_type, uint32 dest_node_id,
 										 const void *payload, uint16 payload_len);
 extern bool cluster_lms_outbound_enqueue_cap_bound(int worker_id, uint8 msg_type,
