@@ -646,13 +646,45 @@ static bool exact_io(int fd, uint8 *bytes, Size n, bool writing)
 	}
 	return true;
 }
+typedef enum RegistryFileMode
+{
+	REGISTRY_FILE_READ,
+	REGISTRY_FILE_CREATE,
+	REGISTRY_FILE_STAGE_OPEN
+} RegistryFileMode;
+
+/* Existing general creators stay exclusive. Only an OPEN retry may sync an
+ * already complete, byte-identical object, through a read-only descriptor. */
+static bool
+registry_materialize_file(int global, int dir, const char *name, uint8 *bytes, Size length,
+						  uint8 *readback, RegistryFileMode mode, int *fd)
+{
+	int flags = O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | PG_BINARY;
+
+	*fd = openat(dir, name, O_RDWR | O_CREAT | O_EXCL | flags, 0600);
+	if (*fd >= 0) {
+		if (!current_file(dir, name, *fd, 0) || !exact_io(*fd, bytes, length, true))
+			return false;
+	} else {
+		if (mode != REGISTRY_FILE_STAGE_OPEN || errno != EEXIST)
+			return false;
+		*fd = openat(dir, name, O_RDONLY | flags);
+		if (*fd < 0 || !current_file(dir, name, *fd, length) ||
+			!exact_io(*fd, readback, length, false) || memcmp(readback, bytes, length) ||
+			!current_file(dir, name, *fd, length))
+			return false;
+	}
+	return registry_sync(*fd) == 0 && registry_sync(dir) == 0 && registry_sync(global) == 0;
+}
+
 static bool registry_io(int global, const ClusterRecoveryRegistryV2 *r, Size budget,
-						const uint8 *selected, uint8 *output, bool writing)
+						const uint8 *selected, uint8 *output, RegistryFileMode mode)
 {
 	int dir = -1, fd = -1;
 	Size n;
 	uint8 *bytes = NULL, *readback = NULL, ref[128];
 	char name[56];
+	bool writing = mode != REGISTRY_FILE_READ;
 	bool ok = false;
 	struct stat before, after;
 	if (!r || !cluster_recovery_registry_size_v2(r, budget, &n) || n > PG_INT64_MAX ||
@@ -663,22 +695,21 @@ static bool registry_io(int global, const ClusterRecoveryRegistryV2 *r, Size bud
 	readback = malloc(n);
 	if (!bytes || !readback || !build(r, bytes, n, ref, file_record_bytes(r)) || (!writing && memcmp(ref, selected, 128)))
 		goto done;
-	if (writing && mkdirat(global, "pgrac_recovery_registry", 0700) != 0 && errno != EEXIST)
+	if (mode == REGISTRY_FILE_CREATE && mkdirat(global, "pgrac_recovery_registry", 0700) != 0 && errno != EEXIST)
 		goto done;
 	dir =
 		openat(global, "pgrac_recovery_registry", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 	if (dir < 0 || !current_directory(global, dir))
 		goto done;
 	registry_name(ref, name);
-	fd = openat(dir, name,
-				(writing ? O_RDWR | O_CREAT | O_EXCL : O_RDONLY) | O_NOFOLLOW | O_NONBLOCK |
-					O_CLOEXEC | PG_BINARY,
-				0600);
-	if (fd < 0)
-		goto done;
-	if (writing && (!exact_io(fd, bytes, n, true) || registry_sync(fd) != 0 ||
-					registry_sync(dir) != 0 || registry_sync(global) != 0))
-		goto done;
+	if (writing) {
+		if (!registry_materialize_file(global, dir, name, bytes, n, readback, mode, &fd))
+			goto done;
+	} else {
+		fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | PG_BINARY);
+		if (fd < 0)
+			goto done;
+	}
 	if (!current_file(dir, name, fd, n) || fstat(fd, &before) != 0)
 		goto done;
 	/* Independent complete readback twice, retaining the same exact descriptor. */
@@ -711,12 +742,12 @@ done:
 bool cluster_recovery_registry_create_v2(int global, const ClusterRecoveryRegistryV2 *r,
 										 Size budget, uint8 ref[128])
 {
-	return registry_io(global, r, budget, NULL, ref, true);
+	return registry_io(global, r, budget, NULL, ref, REGISTRY_FILE_CREATE);
 }
 bool cluster_recovery_registry_read_v2(int global, const ClusterRecoveryRegistryV2 *r,
 									   const uint8 ref[128], Size budget)
 {
-	return registry_io(global, r, budget, ref, NULL, false);
+	return registry_io(global, r, budget, ref, NULL, REGISTRY_FILE_READ);
 }
 bool
 cluster_recovery_registry_load_selected_v2(int global, const uint8 ref[128], Size budget,
@@ -1046,8 +1077,9 @@ static void registry_name_v3(const uint8 ref[128], char name[56])
 	registry_name(ref, name);
 	name[strlen(name) - 1] = '3';
 }
-bool cluster_recovery_registry_create_v3(int global, const ClusterRecoveryRegistryV3 *r, Size budget,
-											uint8 output[128])
+static bool
+registry_write_v3(int global, const ClusterRecoveryRegistryV3 *r, Size budget,
+				  uint8 output[128], RegistryFileMode mode)
 {
 	int dir = -1, fd = -1;
 	Size n;
@@ -1059,14 +1091,12 @@ bool cluster_recovery_registry_create_v3(int global, const ClusterRecoveryRegist
 		aliases_v3(r, output, 128) || !directory_safe(global)) return false;
 	bytes = malloc(n); readback = malloc(n);
 	if (!bytes || !readback || !build_v3(r, bytes, n, ref)) goto done;
-	if (mkdirat(global, "pgrac_recovery_registry", 0700) != 0 && errno != EEXIST) goto done;
+	if (mode == REGISTRY_FILE_CREATE && mkdirat(global, "pgrac_recovery_registry", 0700) != 0 && errno != EEXIST) goto done;
 	dir = openat(global, "pgrac_recovery_registry", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 	if (dir < 0 || !current_directory(global, dir)) goto done;
 	registry_name_v3(ref, name);
-	fd = openat(dir, name, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | PG_BINARY, 0600);
-	if (fd < 0 || !exact_io(fd, bytes, n, true) || registry_sync(fd) ||
-		registry_sync(dir) || registry_sync(global) || !current_file(dir, name, fd, n) ||
-		fstat(fd, &before)) goto done;
+	if (!registry_materialize_file(global, dir, name, bytes, n, readback, mode, &fd) ||
+		!current_file(dir, name, fd, n) || fstat(fd, &before)) goto done;
 	for (int pass = 0; pass < 2; pass++)
 		if (!exact_io(fd, readback, n, false) || memcmp(bytes, readback, n) ||
 			!current_file(dir, name, fd, n) || fstat(fd, &after) || !same_stat(&before, &after)) goto done;
@@ -1079,6 +1109,11 @@ done:
 	if (ok) memcpy(output, ref, 128);
 	free(readback); free(bytes);
 	return ok;
+}
+bool cluster_recovery_registry_create_v3(int global, const ClusterRecoveryRegistryV3 *r, Size budget,
+										 uint8 output[128])
+{
+	return registry_write_v3(global, r, budget, output, REGISTRY_FILE_CREATE);
 }
 bool cluster_recovery_registry_load_selected_v3(int global, const uint8 ref[128], uint32 catalog,
 													  Size budget, ClusterRecoveryRegistryDecodedV3 **out)
@@ -1117,3 +1152,60 @@ done:
 	return ok;
 }
 #endif
+
+bool
+cluster_recovery_registry_stage_open_v4(int global, const uint8 selected[128], uint64 sequence,
+										uint32 catalog, Size budget, uint8 staged[128])
+{
+#ifdef WIN32
+	return false;
+#else
+	ClusterRecoveryRegistryDecodedV2 *ordinary = NULL;
+	ClusterRecoveryRegistryDecodedV3 *reserved = NULL;
+	ClusterRecoveryRegistryV3 next = {0};
+	ClusterRecoveryCheckpointCoverageV2 *coverage = &next.available.coverage;
+	uint8 before[128], after[128];
+	bool has_reservations;
+	bool ok = false;
+
+	if (catalog != CATALOG_VERSION_NO || !selected || !staged || overlap(selected, 128, staged, 128))
+		return false;
+	memcpy(before, selected, sizeof(before));
+	if (!counter(sequence) || get(before, 16, 8) != sequence ||
+		sequence >= UINT64_MAX - 1 || get(before, 40, 8) >= UINT64_MAX - 1)
+		return false;
+	has_reservations = cluster_recovery_registry_reference_valid_v3(before, catalog);
+	if (has_reservations) {
+		if (!cluster_recovery_registry_load_selected_v3(global, before, catalog, budget, &reserved))
+			goto done;
+		next = *cluster_recovery_registry_view_v3(reserved);
+	} else {
+		if (!cluster_recovery_registry_load_selected_v2(global, before, budget, &ordinary))
+			goto done;
+		next.available = *cluster_recovery_registry_view_v2(ordinary);
+	}
+	if (memcmp(before, selected, sizeof(before)))
+		goto done;
+	coverage->control_generation++;
+	coverage->commit_generation++;
+	ok = has_reservations
+		? registry_write_v3(global, &next, budget, after, REGISTRY_FILE_STAGE_OPEN)
+		: registry_io(global, &next.available, budget, NULL, after, REGISTRY_FILE_STAGE_OPEN);
+	/* A successor can outlive its failed publication. Its successful readback
+	 * is useful only while the independent original selection still exists. */
+	if (ok && has_reservations) {
+		cluster_recovery_registry_destroy_v3(&reserved);
+		ok = cluster_recovery_registry_load_selected_v3(global, before, catalog, budget, &reserved);
+	} else if (ok) {
+		ok = cluster_recovery_registry_read_v2(global, cluster_recovery_registry_view_v2(ordinary),
+											   before, budget);
+	}
+	ok = ok && memcmp(before, selected, sizeof(before)) == 0;
+	if (ok)
+		memcpy(staged, after, sizeof(after));
+done:
+	cluster_recovery_registry_destroy_v2(&ordinary);
+	cluster_recovery_registry_destroy_v3(&reserved);
+	return ok;
+#endif
+}

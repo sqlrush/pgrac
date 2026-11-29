@@ -288,6 +288,48 @@ serving_managed_fixture(ControlRootImage *root, bool opened)
 	}
 }
 
+UT_TEST(test_serving_staged_registry_leaves_recovering_root_selected)
+{
+	ControlRootImage root, observed;
+	ControlFileData common;
+	ClusterControlRootFileToken before, same, out;
+	ClusterRecoveryRegistryDecodedV2 *decoded = NULL;
+	uint8 staged[128];
+	char path[MAXPGPATH];
+	int dir;
+	int renames;
+
+	serving_managed_fixture(&root, false);
+	if (ut_current_failed)
+		return;
+	test_cf_mode = test_actual_cf = ExclusiveLock;
+	UT_ASSERT_EQ(cluster_control_root_read_wal_inputs_locked(v2_storage, TEST_SYSID, &observed,
+															&common, &before), 0);
+	UT_ASSERT_EQ(observed.header.v2.database_state, CLUSTER_CONTROL_ROOT_DATABASE_RECOVERING);
+	snprintf(path, sizeof(path), "%s/global", test_root);
+	dir = open(path, O_RDONLY | O_NOFOLLOW | O_DIRECTORY);
+	UT_ASSERT(dir >= 0);
+	renames = test_durable_rename_calls;
+	UT_ASSERT(cluster_recovery_registry_stage_open_v4(dir, serving_table_reference.registry_reference,
+													  before.file_txn_seq, common.catalog_version_no,
+													  65536, staged));
+	UT_ASSERT(cluster_recovery_registry_load_selected_v2(dir, staged, 65536, &decoded));
+	if (decoded)
+		UT_ASSERT_EQ(cluster_recovery_registry_view_v2(decoded)->coverage.control_generation,
+					 before.file_txn_seq + 1);
+	cluster_recovery_registry_destroy_v2(&decoded);
+	UT_ASSERT_EQ(close(dir), 0);
+	UT_ASSERT_EQ(cluster_control_root_read_wal_inputs_locked(v2_storage, TEST_SYSID, &observed,
+															&common, &same), 0);
+	UT_ASSERT(memcmp(&before, &same, sizeof(before)) == 0);
+	test_cf_mode = test_actual_cf = NoLock;
+	UT_ASSERT_EQ(cluster_control_root_v3_serving_poll(&serving_open, serving_descriptor, &out),
+				 CLUSTER_CONTROL_ROOT_RECONFIG_WAIT);
+	UT_ASSERT_EQ(out.file_txn_seq, 0);
+	UT_ASSERT_EQ(test_durable_rename_calls, renames);
+	UT_ASSERT_EQ(test_actual_cf, NoLock);
+}
+
 UT_TEST(test_serving_managed_open_returns_the_physical_token)
 {
 	ControlRootImage root;

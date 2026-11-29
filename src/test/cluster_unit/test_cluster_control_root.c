@@ -27340,8 +27340,9 @@ main(int argc, char **argv)
 		return ut_failed_count ? 1 : 0;
 	}
 	if (getenv("PGRAC_PRE2_TEST_SERVING") != NULL) {
-		UT_PLAN(21);
+		UT_PLAN(22);
 		UT_RUN(test_serving_managed_open_returns_the_physical_token);
+		UT_RUN(test_serving_staged_registry_leaves_recovering_root_selected);
 		UT_RUN(test_serving_managed_open_requires_both_roots_registry_peer_checkpoint_and_sync);
 		UT_RUN(test_serving_local_advanced_checkpoint_requires_original_recovered_owner);
 		UT_RUN(test_serving_advanced_checkpoint_cannot_borrow_missing_foreign_or_wrong_local_owner);
@@ -27566,7 +27567,7 @@ main(int argc, char **argv)
 		UT_DONE();
 		return ut_failed_count ? 1 : 0;
 	}
-	UT_PLAN(647);
+	UT_PLAN(648);
 	UT_RUN(test_bootstrap4_actual_files_and_complete_history);
 	UT_RUN(test_bootstrap4_composer_metadata_and_alias_preserve_full_identity);
 	UT_RUN(test_bootstrap4_selected_registry_is_mandatory_and_exact);
@@ -27736,6 +27737,7 @@ main(int argc, char **argv)
 	UT_RUN(test_clean_restart_without_provider_keeps_collective_exit_and_actual_install);
 	UT_RUN(test_clean_restart_without_provider_refuses_missing_exit_formation_and_fence);
 	UT_RUN(test_serving_managed_open_returns_the_physical_token);
+	UT_RUN(test_serving_staged_registry_leaves_recovering_root_selected);
 	UT_RUN(test_serving_managed_open_requires_both_roots_registry_peer_checkpoint_and_sync);
 	UT_RUN(test_serving_clean_restart_keeps_old_open_with_current_epoch);
 	UT_RUN(test_serving_current_epoch_is_required_before_any_publication);

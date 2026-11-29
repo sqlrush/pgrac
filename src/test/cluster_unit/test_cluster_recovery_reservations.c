@@ -341,9 +341,177 @@ UT_TEST(test_named_file_alias_and_permissions_refuse)
 	cleanup3(dir, path);
 }
 
+/* Use the independently selected old object, including its exact wire family.
+ * A failed control publication may leave only its immutable successor on disk. */
+static void
+open_registry_path(char *path, size_t length, const ClusterRecoveryRegistryV2 *r,
+				   bool reservations)
+{
+	const ClusterRecoveryCheckpointCoverageV2 *c = &r->coverage;
+
+	snprintf(path, length, "pgrac_recovery_registry/%016llx-%016llx-%016llx.v%d",
+			 (unsigned long long)c->registration_generation,
+			 (unsigned long long)c->checkpoint_generation,
+			 (unsigned long long)c->commit_generation, reservations ? 3 : 2);
+}
+
+static void
+open_registry_case(bool reservations, int sync_fault, bool collision)
+{
+	char path[] = "/tmp/pgrac-open-registry-XXXXXX", oldname[96], nextname[96];
+	uint8 before[128], after[128], expected[128], other[128], sentinel[128], wire[4096];
+	ClusterRecoveryRegistryV2 *r;
+	struct stat first, last;
+	Size n;
+	int dir;
+	bool ok;
+
+	fixture3();
+	r = &registry3.available;
+	memset(files[0].creation_batch_uuid, 0x65, 16);
+	memcpy(files[1].creation_batch_uuid, files[0].creation_batch_uuid, 16);
+	UT_ASSERT(mkdtemp(path) != NULL);
+	dir = open(path, O_RDONLY | O_DIRECTORY);
+	UT_ASSERT(dir >= 0);
+	open_registry_path(oldname, sizeof(oldname), r, reservations);
+	UT_ASSERT(reservations ? cluster_recovery_registry_create_v3(dir, &registry3, 4096, before)
+						   : cluster_recovery_registry_create_v2(dir, r, 4096, before));
+	memset(sentinel, 0xa5, sizeof(sentinel));
+	memcpy(after, sentinel, sizeof(after));
+	UT_ASSERT(!cluster_recovery_registry_stage_open_v4(dir, before, 42, CATALOG_VERSION_NO, 4096, after));
+	UT_ASSERT(!cluster_recovery_registry_stage_open_v4(dir, before, 14, CATALOG_VERSION_NO, 128, after));
+	UT_ASSERT(!cluster_recovery_registry_stage_open_v4(dir, before, 14, CATALOG_VERSION_NO - 1, 4096, after));
+	UT_ASSERT(!cluster_recovery_registry_stage_open_v4(dir, before, 14, CATALOG_VERSION_NO, 4096, before));
+	UT_ASSERT(memcmp(after, sentinel, sizeof(after)) == 0);
+	r->coverage.control_generation++;
+	r->coverage.commit_generation++;
+	open_registry_path(nextname, sizeof(nextname), r, reservations);
+	UT_ASSERT(fstatat(dir, nextname, &first, AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT);
+	if (reservations) {
+		UT_ASSERT(cluster_recovery_registry_size_v3(&registry3, sizeof(wire), &n));
+		UT_ASSERT(cluster_recovery_registry_encode_v3(&registry3, wire, n, expected));
+	} else {
+		UT_ASSERT(cluster_recovery_registry_size_v2(r, sizeof(wire), &n));
+		UT_ASSERT(cluster_recovery_registry_encode_v2(r, wire, n, expected));
+	}
+	if (collision) {
+		files[0].image_digest[0] ^= 1;
+		files[1].image_digest[0] ^= 1;
+		UT_ASSERT(reservations ? cluster_recovery_registry_create_v3(dir, &registry3, 4096, other)
+							   : cluster_recovery_registry_create_v2(dir, r, 4096, other));
+		UT_ASSERT(memcmp(expected, other, sizeof(other)) != 0);
+	}
+	test_registry_io_fault(sync_fault);
+	ok = cluster_recovery_registry_stage_open_v4(dir, before, 14, CATALOG_VERSION_NO, 4096, after);
+	UT_ASSERT_EQ(ok, !sync_fault && !collision);
+	UT_ASSERT(memcmp(after, ok ? expected : sentinel, sizeof(after)) == 0);
+	UT_ASSERT_EQ(fstatat(dir, nextname, &first, AT_SYMLINK_NOFOLLOW), 0);
+	if (collision) {
+		int fd = openat(dir, nextname, O_RDONLY);
+		uint8 existing[4096];
+		UT_ASSERT(fd >= 0 && pread(fd, existing, n, 0) == (ssize_t)n);
+		UT_ASSERT(reservations ? cluster_recovery_registry_matches_v3(existing, n, &registry3, other)
+							   : cluster_recovery_registry_matches_v2(existing, n, r, other));
+		UT_ASSERT_EQ(close(fd), 0);
+	} else {
+		int fd;
+
+		/* A pre-existing exact image still requires all three durability steps. */
+		test_registry_io_fault(3);
+		memcpy(after, sentinel, sizeof(after));
+		UT_ASSERT(!cluster_recovery_registry_stage_open_v4(dir, before, 14, CATALOG_VERSION_NO, 4096, after));
+		UT_ASSERT(memcmp(after, sentinel, sizeof(after)) == 0);
+		test_registry_io_fault(0);
+		UT_ASSERT(cluster_recovery_registry_stage_open_v4(dir, before, 14, CATALOG_VERSION_NO, 4096, after));
+		UT_ASSERT(memcmp(after, expected, sizeof(after)) == 0);
+		/* A partial orphan is kept for the owner, never filled in by retry. */
+		fd = openat(dir, nextname, O_WRONLY);
+		UT_ASSERT(fd >= 0);
+		UT_ASSERT_EQ(ftruncate(fd, n - 1), 0);
+		UT_ASSERT_EQ(close(fd), 0);
+		memcpy(after, sentinel, sizeof(after));
+		UT_ASSERT(!cluster_recovery_registry_stage_open_v4(dir, before, 14, CATALOG_VERSION_NO, 4096, after));
+		UT_ASSERT(memcmp(after, sentinel, sizeof(after)) == 0);
+		UT_ASSERT_EQ(fstatat(dir, nextname, &last, AT_SYMLINK_NOFOLLOW), 0);
+		UT_ASSERT_EQ(last.st_size, (off_t)n - 1);
+	}
+	UT_ASSERT_EQ(fstatat(dir, nextname, &last, AT_SYMLINK_NOFOLLOW), 0);
+	UT_ASSERT_EQ(first.st_ino, last.st_ino);
+	UT_ASSERT_EQ(unlinkat(dir, oldname, 0), 0);
+	UT_ASSERT_EQ(unlinkat(dir, nextname, 0), 0);
+	UT_ASSERT_EQ(unlinkat(dir, "pgrac_recovery_registry", AT_REMOVEDIR), 0);
+	UT_ASSERT_EQ(close(dir), 0);
+	UT_ASSERT_EQ(rmdir(path), 0);
+}
+
+/* Remove the selected basis while the successor is being read back. */
+static int open_basis_dir;
+static char open_basis_name[96];
+static unsigned open_basis_reads;
+
+static void
+remove_basis_during_successor_read(void)
+{
+	if (++open_basis_reads == 3) {
+		UT_ASSERT_EQ(unlinkat(open_basis_dir, open_basis_name, 0), 0);
+	} else {
+		test_registry_io_read_hook(remove_basis_during_successor_read);
+	}
+}
+
+UT_TEST(test_open_withholds_reference_when_selected_basis_disappears)
+{
+	for (int family = 0; family < 2; family++) {
+		char path[] = "/tmp/pgrac-open-basis-XXXXXX", nextname[96];
+		uint8 before[128], after[128], saved[128];
+		struct stat st;
+		fixture3();
+		UT_ASSERT(mkdtemp(path) != NULL);
+		open_basis_dir = open(path, O_RDONLY | O_DIRECTORY);
+		UT_ASSERT(open_basis_dir >= 0);
+		UT_ASSERT(family ? cluster_recovery_registry_create_v3(open_basis_dir, &registry3, 4096, before)
+						 : cluster_recovery_registry_create_v2(open_basis_dir, &reg, 4096, before));
+		open_registry_path(open_basis_name, sizeof(open_basis_name), &reg, family != 0);
+		reg.coverage.commit_generation++;
+		open_registry_path(nextname, sizeof(nextname), &reg, family != 0);
+		memset(after, 0xa5, sizeof(after));
+		memcpy(saved, after, sizeof(saved));
+		open_basis_reads = 0;
+		test_registry_io_read_hook(remove_basis_during_successor_read);
+		UT_ASSERT(!cluster_recovery_registry_stage_open_v4(open_basis_dir, before, 14,
+														 CATALOG_VERSION_NO, 4096, after));
+		UT_ASSERT_EQ(open_basis_reads, 3);
+		UT_ASSERT(memcmp(after, saved, sizeof(saved)) == 0);
+		UT_ASSERT_EQ(fstatat(open_basis_dir, nextname, &st, AT_SYMLINK_NOFOLLOW), 0);
+		UT_ASSERT(!cluster_recovery_registry_stage_open_v4(open_basis_dir, before, 14,
+														 CATALOG_VERSION_NO, 4096, after));
+		UT_ASSERT_EQ(unlinkat(open_basis_dir, nextname, 0), 0);
+		UT_ASSERT_EQ(unlinkat(open_basis_dir, "pgrac_recovery_registry", AT_REMOVEDIR), 0);
+		UT_ASSERT_EQ(close(open_basis_dir), 0);
+		UT_ASSERT_EQ(rmdir(path), 0);
+	}
+}
+
+UT_TEST(test_open_stages_exact_successor_and_reuses_only_identical_file)
+{
+	for (int family = 0; family < 2; family++)
+		open_registry_case(family != 0, 0, false);
+}
+UT_TEST(test_open_retries_after_each_sync_interruption)
+{
+	for (int family = 0; family < 2; family++)
+		for (int fault = 1; fault <= 3; fault++)
+			open_registry_case(family != 0, fault, false);
+}
+UT_TEST(test_open_refuses_valid_conflicting_immutable_successor)
+{
+	for (int family = 0; family < 2; family++)
+		open_registry_case(family != 0, 0, true);
+}
+
 int main(void)
 {
-	UT_PLAN(14);
+	UT_PLAN(18);
 	UT_RUN(test_complete_nested_coverage_and_identity_only_record);
 	UT_RUN(test_old_reader_and_catalog_remain_closed);
 	UT_RUN(test_incomplete_coverage_never_becomes_reservation);
@@ -358,6 +526,10 @@ int main(void)
 	UT_RUN(test_sync_and_late_owner_failure_preserve_reference_and_file);
 	UT_RUN(test_resealed_malformed_record_and_counts_still_refuse);
 	UT_RUN(test_named_file_alias_and_permissions_refuse);
+	UT_RUN(test_open_stages_exact_successor_and_reuses_only_identical_file);
+	UT_RUN(test_open_retries_after_each_sync_interruption);
+	UT_RUN(test_open_refuses_valid_conflicting_immutable_successor);
+	UT_RUN(test_open_withholds_reference_when_selected_basis_disappears);
 	UT_DONE();
 	return ut_failed_count != 0;
 }

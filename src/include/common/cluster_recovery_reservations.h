@@ -70,4 +70,13 @@ extern bool cluster_recovery_registry_create_v3(int global_directory,
 extern bool cluster_recovery_registry_load_selected_v3(int global_directory,
 													  const uint8 reference[128], uint32 actual_catalog_version,
 													  Size byte_budget, ClusterRecoveryRegistryDecodedV3 **fresh);
+/* Materialize the debt-free registration for the original control owner's OPEN
+ * commit. The owner holds CF-X, supplies the exact selected ROOT reference and
+ * sequence, and revalidates its joint cut before publishing either ROOT. Only
+ * control/commit generations advance. An orphan with the exact candidate bytes
+ * is resynced and read back. Refusal preserves both references and any files.
+ * This stages an immutable object only; it cannot publish OPEN or a table. */
+extern bool cluster_recovery_registry_stage_open_v4(int global_directory,
+	const uint8 selected[128], uint64 file_txn_seq, uint32 catalog_version,
+	Size byte_budget, uint8 staged[128]);
 #endif
