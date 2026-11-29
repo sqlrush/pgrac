@@ -1,5 +1,5 @@
 #!/usr/bin/perl
-# Run each native TAP program as a separate process against this build.
+# Run each TAP program as a separate process against this build.
 use strict;
 use warnings;
 use TAP::Parser;
@@ -9,7 +9,8 @@ my $failed = 0;
 my $total = 0;
 for my $program (@ARGV)
 {
-	my $tap = TAP::Parser->new({ exec => [$program] });
+	my @command = $program =~ /\.pl\z/ ? ($^X, $program) : ($program);
+	my $tap = TAP::Parser->new({ exec => \@command });
 	my $bailed_out = 0;
 	while (my $result = $tap->next)
 	{

@@ -6,6 +6,7 @@
 #include "postgres.h"
 #include "access/subtrans.h"
 #include "storage/proc.h"
+#include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
 
@@ -200,6 +201,9 @@ static bool canonical_file_io_error, canonical_materialize_failure;
 static int record_target_drift;
 static bool head_data_drift;
 static bool record_sync_failure;
+#ifdef TEST_CLUSTER_SIDE_SAVEPOINT_RESTART
+static bool stop_after_savepoint_mark_sync;
+#endif
 static int native_abort_sync_drift;
 static int ctrc_io_fault;
 static bool cold_mx_test, cold_mx_online, cold_mx_preflight_fail, cold_mx_throw;
@@ -603,6 +607,14 @@ cluster_undo_smgr_write_block(ClusterUndoPathIntent intent, uint32 segment, uint
 		pg_re_throw();
 	if (fsync(fileno(canonical_file)) != 0)
 		return false;
+#ifdef TEST_CLUSTER_SIDE_SAVEPOINT_RESTART
+	/* Exit at the actual MARK durability boundary, before the recovery owner
+	 * can read it back, return success, or advance the cursor. */
+	if (stop_after_savepoint_mark_sync && block == 9
+		&& ((const UndoBlockHeader *)data)->block_lsn == 400
+		&& canonical_writes == 1 && canonical_syncs == 1 && !ut_current_failed)
+		_exit(75);
+#endif
 	if (compound_io_drift != 0)
 		compound_change_file(compound_io_drift == 2);
 	return true;
@@ -10575,14 +10587,10 @@ cold_undo_block_record_plan(bool conflict, bool multi)
 }
 
 static void
-cold_undo_block_record_open(PGAlignedBlock *header, RfSideOnlineProductionOwnerV1 *owner,
-							ClusterThreadRecoveryAuthorityV1 *authority)
+cold_undo_block_record_init_file(PGAlignedBlock *header)
 {
 	UndoSegmentHeaderData *h = (UndoSegmentHeaderData *)header->data;
 
-	reset_prepare_apply();
-	canonical_file = tmpfile();
-	UT_ASSERT(canonical_file != NULL);
 	UT_ASSERT_EQ(ftruncate(fileno(canonical_file), UNDO_SEGMENT_SIZE_BYTES), 0);
 	cluster_undo_segment_make_header_bytes(513, 3, header->data);
 	h->tt_slots[4].xid = 802;
@@ -10591,12 +10599,29 @@ cold_undo_block_record_open(PGAlignedBlock *header, RfSideOnlineProductionOwnerV
 	h->tt_slots[4].first_undo_block = (UBA)InvalidUba_init;
 	UT_ASSERT(pwrite(fileno(canonical_file), header->data, BLCKSZ, 0) == BLCKSZ);
 	UT_ASSERT_EQ(fsync(fileno(canonical_file)), 0);
+}
+
+static void
+cold_undo_block_record_bind(RfSideOnlineProductionOwnerV1 *owner,
+							ClusterThreadRecoveryAuthorityV1 *authority)
+{
 	canonical_writes = canonical_syncs = cold_source_calls = 0;
 	cold_clog_applies = cold_clog_verifies = 0;
 	cold_clog_test = cold_source_barrier_test = true;
 	UT_ASSERT(rf_side_online_production_owner_init_v1(owner, authority, canonical_authority_fresh,
 													  19, true));
 	UT_ASSERT(rf_side_online_production_bind_undo_v1(owner, authority));
+}
+
+static void
+cold_undo_block_record_open(PGAlignedBlock *header, RfSideOnlineProductionOwnerV1 *owner,
+							ClusterThreadRecoveryAuthorityV1 *authority)
+{
+	reset_prepare_apply();
+	canonical_file = tmpfile();
+	UT_ASSERT(canonical_file != NULL);
+	cold_undo_block_record_init_file(header);
+	cold_undo_block_record_bind(owner, authority);
 }
 
 static void
@@ -14226,15 +14251,10 @@ savepoint_prefix_feed(RfSideOnlinePlanV1 *plan, XLogRecPtr begin,
 	savepoint_prefix_feed_at(plan, begin, page, fpi, row, row, 513, 9, 803, 802);
 }
 
-UT_TEST(test_cold_savepoint_replays_mark_before_cursor_on_shared_undo_page)
+static RfSideOnlinePlanV1 *
+savepoint_prefix_plan(PGAlignedBlock expected[3], bool include_mark)
 {
 	RfSideOnlinePlanV1 *plan = space_online_plan(500);
-	ClusterRecoverySerialGuard guard = { .mode = CLUSTER_RECOVERY_SERIAL_COLD_FORMED };
-	ClusterThreadRecoveryAuthorityV1 authority = { .duty = &canonical_duty, .serial_guard = &guard };
-	RfSideOnlineProductionOwnerV1 owner;
-	PGAlignedBlock header, expected[3], disk;
-	RfSideOnlineOperationV1 op[3];
-	ClusterRecoveryUndoRecord data, control;
 	FakeXactRecord fake;
 
 	undo_header_bind(&fake, 0);
@@ -14243,9 +14263,43 @@ UT_TEST(test_cold_savepoint_replays_mark_before_cursor_on_shared_undo_page)
 	savepoint_prefix_page(&expected[1], true, InvalidXLogRecPtr);
 	savepoint_prefix_page(&expected[2], true, 400);
 	savepoint_prefix_feed(plan, 200, &expected[0], true, 0);
-	savepoint_prefix_feed(plan, 300, &expected[1], false, 1);
+	if (include_mark)
+		savepoint_prefix_feed(plan, 300, &expected[1], false, 1);
 	savepoint_prefix_feed(plan, 400, &expected[2], false, 0);
 	UT_ASSERT_EQ(rf_side_online_plan_seal_v1(plan), RF_PAGE_PROOF_DETAIL_OK);
+	for (unsigned i = 0; i < 3; i++)
+		((UndoBlockHeader *)expected[i].data)->block_lsn = 300 + 100 * i;
+	return plan;
+}
+
+static void
+check_savepoint_prefix_records(const PGAlignedBlock *disk, bool marked, XLogRecPtr cursor_mark)
+{
+	ClusterRecoveryUndoRecord data, control;
+
+	UT_ASSERT_EQ(cluster_recovery_undo_record_read_typed(disk->data, BLCKSZ, 513, 9, 3,
+				 uba_encode(513, 9, 4, 1), &data), CLUSTER_RECOVERY_UNDO_ENTRY);
+	UT_ASSERT_EQ(cluster_recovery_undo_record_read_typed(disk->data, BLCKSZ, 513, 9, 3,
+				 uba_encode(513, 9, 4, 0), &control), CLUSTER_RECOVERY_UNDO_ENTRY);
+	if (ut_current_failed)
+		return;
+	UT_ASSERT_EQ(data.operation.effect_state,
+				 marked ? CLUSTER_SAVEPOINT_EFFECT_DISCARDED : CLUSTER_SAVEPOINT_EFFECT_LIVE);
+	UT_ASSERT_EQ(control.rollback.phase, cursor_mark == InvalidXLogRecPtr
+				 ? UNDO_SAVEPOINT_ROLLBACK_PENDING : UNDO_SAVEPOINT_ROLLBACK_MARKING);
+	UT_ASSERT_EQ(control.rollback.last_effect_wal_lsn, cursor_mark);
+	UT_ASSERT_EQ(control.rollback.visited_count, cursor_mark == InvalidXLogRecPtr ? 0 : 1);
+}
+
+UT_TEST(test_cold_savepoint_replays_mark_before_cursor_on_shared_undo_page)
+{
+	PGAlignedBlock header, expected[3], disk;
+	RfSideOnlinePlanV1 *plan = savepoint_prefix_plan(expected, true);
+	ClusterRecoverySerialGuard guard = { .mode = CLUSTER_RECOVERY_SERIAL_COLD_FORMED };
+	ClusterThreadRecoveryAuthorityV1 authority = { .duty = &canonical_duty, .serial_guard = &guard };
+	RfSideOnlineProductionOwnerV1 owner;
+	RfSideOnlineOperationV1 op[3];
+
 	for (unsigned i = 0; i < 3; i++)
 		UT_ASSERT(rf_side_online_plan_operation_v1(plan, i + 1, &op[i]));
 	cold_undo_block_record_open(&header, &owner, &authority);
@@ -14255,7 +14309,6 @@ UT_TEST(test_cold_savepoint_replays_mark_before_cursor_on_shared_undo_page)
 		UT_ASSERT_EQ(op[i].identity.record.end_rec_ptr, cut);
 		UT_ASSERT_EQ(op[i].source_xid, 803);
 		UT_ASSERT_EQ(op[i].source_top_xid, 802);
-		((UndoBlockHeader *)expected[i].data)->block_lsn = cut;
 		for (unsigned replay = 0; replay < 2; replay++) {
 			canonical_writes = canonical_syncs = cold_source_calls = 0;
 			UT_ASSERT_EQ(rf_side_online_production_apply_record_v1(plan, i + 1,
@@ -14265,17 +14318,8 @@ UT_TEST(test_cold_savepoint_replays_mark_before_cursor_on_shared_undo_page)
 			UT_ASSERT_EQ(pread(fileno(canonical_file), disk.data, BLCKSZ, 9 * BLCKSZ), BLCKSZ);
 			UT_ASSERT(memcmp(disk.data, expected[i].data, BLCKSZ) == 0);
 		}
-		UT_ASSERT_EQ(cluster_recovery_undo_record_read_typed(disk.data, BLCKSZ, 513, 9, 3,
-					 uba_encode(513, 9, 4, 1), &data), CLUSTER_RECOVERY_UNDO_ENTRY);
-		UT_ASSERT_EQ(cluster_recovery_undo_record_read_typed(disk.data, BLCKSZ, 513, 9, 3,
-					 uba_encode(513, 9, 4, 0), &control), CLUSTER_RECOVERY_UNDO_ENTRY);
-		UT_ASSERT_EQ(data.operation.effect_state,
-					 i == 0 ? CLUSTER_SAVEPOINT_EFFECT_LIVE : CLUSTER_SAVEPOINT_EFFECT_DISCARDED);
-		UT_ASSERT_EQ(control.rollback.phase,
-					 i == 2 ? UNDO_SAVEPOINT_ROLLBACK_MARKING : UNDO_SAVEPOINT_ROLLBACK_PENDING);
-		UT_ASSERT_EQ(control.rollback.last_effect_wal_lsn,
-					 i == 2 ? op[1].identity.record.end_rec_ptr : InvalidXLogRecPtr);
-		UT_ASSERT_EQ(control.rollback.visited_count, i == 2 ? 1 : 0);
+		check_savepoint_prefix_records(&disk, i != 0,
+									   i == 2 ? op[1].identity.record.end_rec_ptr : InvalidXLogRecPtr);
 		if (i == 1) {
 			/* The mark identity cannot dispatch the next record. */
 			canonical_writes = canonical_syncs = cold_source_calls = 0;
@@ -14297,6 +14341,93 @@ UT_TEST(test_cold_savepoint_replays_mark_before_cursor_on_shared_undo_page)
 	cold_undo_block_record_close(&owner);
 	rf_side_online_plan_destroy_v1(&plan);
 }
+
+/* Each mode is a fresh process. The test controller retains the segment;
+ * nothing from the previous owner's plan or readback is inherited. */
+#ifdef TEST_CLUSTER_SIDE_SAVEPOINT_RESTART
+static int
+savepoint_restart_step(const char *stage, const char *path)
+{
+	bool stop = strcmp(stage, "mark-stop") == 0;
+	bool missing = strcmp(stage, "missing-mark") == 0;
+	bool repeat = strcmp(stage, "repeat") == 0;
+	ClusterRecoverySerialGuard guard = { .mode = CLUSTER_RECOVERY_SERIAL_COLD_FORMED };
+	ClusterThreadRecoveryAuthorityV1 authority = { .duty = &canonical_duty, .serial_guard = &guard };
+	RfSideOnlineProductionOwnerV1 owner;
+	PGAlignedBlock header, expected[3], disk;
+	RfSideOnlinePlanV1 *plan;
+	RfSideOnlineOperationV1 op = { 0 };
+	uint32 cursor_index;
+	int fd;
+
+	if (!stop && !missing && !repeat && strcmp(stage, "resume") != 0)
+		return 1;
+	fd = open(path, stop ? O_RDWR | O_CREAT | O_EXCL : O_RDWR, 0600);
+	if (fd < 0) {
+		perror(path);
+		return 1;
+	}
+	canonical_file = fdopen(fd, "r+b");
+	if (canonical_file == NULL) {
+		int saved_errno = errno;
+
+		close(fd);
+		errno = saved_errno;
+		perror(path);
+		return 1;
+	}
+	reset_prepare_apply();
+	if (stop)
+		cold_undo_block_record_init_file(&header);
+	cold_undo_block_record_bind(&owner, &authority);
+	plan = savepoint_prefix_plan(expected, !missing);
+	if (ut_current_failed)
+		return 1;
+
+	if (stop) {
+		for (unsigned i = 1; i <= 2; i++) {
+			UT_ASSERT(rf_side_online_plan_operation_v1(plan, i, &op));
+			UT_ASSERT_EQ(op.identity.record.end_rec_ptr, 200 + 100 * i);
+			if (ut_current_failed)
+				return 1;
+			canonical_writes = canonical_syncs = cold_source_calls = 0;
+			stop_after_savepoint_mark_sync = i == 2;
+			UT_ASSERT_EQ(rf_side_online_production_apply_record_v1(plan, i,
+							 &op.identity, &owner), RF_PAGE_PROOF_DETAIL_OK);
+			UT_ASSERT_EQ(canonical_writes, 1);
+			UT_ASSERT_EQ(canonical_syncs, 1);
+		}
+		/* A returned MARK did not stop at fsync. */
+		return 1;
+	}
+
+	UT_ASSERT_EQ(pread(fd, disk.data, BLCKSZ, 9 * BLCKSZ), BLCKSZ);
+	if (ut_current_failed)
+		return 1;
+	UT_ASSERT_EQ(memcmp(disk.data, expected[repeat ? 2 : 1].data, BLCKSZ), 0);
+	check_savepoint_prefix_records(&disk, true, repeat ? 400 : InvalidXLogRecPtr);
+	cursor_index = rf_side_online_plan_operation_count_v1(plan) - 1;
+	UT_ASSERT(rf_side_online_plan_operation_v1(plan, cursor_index, &op));
+	UT_ASSERT_EQ(op.identity.record.end_rec_ptr, 500);
+	if (ut_current_failed)
+		return 1;
+	UT_ASSERT_EQ(rf_side_online_production_apply_record_v1(plan, cursor_index, &op.identity,
+				 &owner), missing ? RF_PAGE_PROOF_DETAIL_SIDE_INCOMPLETE : RF_PAGE_PROOF_DETAIL_OK);
+	UT_ASSERT_EQ(canonical_writes, missing || repeat ? 0 : 1);
+	UT_ASSERT_EQ(canonical_syncs, missing ? 0 : 1);
+	UT_ASSERT_EQ(pread(fd, disk.data, BLCKSZ, 9 * BLCKSZ), BLCKSZ);
+	if (ut_current_failed)
+		return 1;
+	UT_ASSERT_EQ(memcmp(disk.data, expected[missing ? 1 : 2].data, BLCKSZ), 0);
+	check_savepoint_prefix_records(&disk, true, missing ? InvalidXLogRecPtr : 400);
+	cold_undo_block_record_close(&owner);
+	rf_side_online_plan_destroy_v1(&plan);
+	if (ut_current_failed)
+		return 1;
+	printf("%s writes=%u syncs=%u\n", stage, canonical_writes, canonical_syncs);
+	return 0;
+}
+#endif
 
 /* A valid cursor body and an earlier numeric LSN alone cannot establish
  * that its marked predecessor exists in the original recovery interval. */
@@ -15091,8 +15222,18 @@ UT_TEST(test_tt40_selected_head_refuses_history_future_and_changed_identity)
 }
 
 int
+#ifndef TEST_CLUSTER_SIDE_SAVEPOINT_RESTART
 main(void)
 {
+#else
+main(int argc, char **argv)
+{
+	if (argc != 1) {
+		if (argc == 4 && strcmp(argv[1], "--m2-savepoint-restart") == 0)
+			return savepoint_restart_step(argv[2], argv[3]);
+		return 1;
+	}
+#endif
 #ifdef TEST_CLUSTER_COLD_RELMAP_SIDE
 	UT_PLAN(13);
 	UT_RUN(test_declared_relmap_capture_keeps_complete_side_bytes);
