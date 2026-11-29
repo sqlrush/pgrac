@@ -60,6 +60,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "utils/relmapper.h"
 #include "cluster/cluster_guc.h"
 #include "cluster/cluster_cold_recovery.h"
 #include "cluster/cluster_relmap_terminal_internal.h"
@@ -1161,10 +1162,21 @@ static bool clog_relmap_mutation_matches(int origin, uint64 generation);
 static bool
 clog_episode_permitted(int origin, const ClusterRelmapTerminalEpisodeV1 *episode)
 {
-	return episode == NULL ? clog_recovery_permitted(origin)
-		: (RecoveryInProgress() && MyBackendType == B_STARTUP && CritSectionCount == 0
-			&& clog_recovery_initialized(origin) && episode->serial != 0
-			&& episode->permitted != NULL && episode->permitted(episode->arg, origin));
+	if (episode == NULL)
+		return clog_recovery_permitted(origin);
+	if (!RecoveryInProgress() || MyBackendType != B_STARTUP || CritSectionCount != 0
+		|| !episode->serial || !episode->permitted)
+		return false;
+	if (origin == cluster_node_id) {
+		const ClusterColdRelmapInputV1 *update = episode->managed_update;
+		if (origin < 0 || origin >= CLOG_RECOVERY_ORIGINS || !InRecovery || !cluster_shared_config
+			|| !AmStartupProcess() || !XactCtl->shared || !ClogRelmapMutations || !update
+			|| update->frame.info != XLOG_RELMAP_UPDATE_V2 || update->participant != 0
+			|| update->source.claim.identity.origin_node_id != origin)
+			return false;
+	} else if (!clog_recovery_initialized(origin))
+		return false;
+	return episode->permitted(episode->arg, origin);
 }
 
 static bool
@@ -1173,6 +1185,32 @@ clog_episode_directory_ready(int origin, const ClusterRelmapTerminalEpisodeV1 *e
 	return episode == NULL ? clog_recovery_directory_ready(origin)
 		: (clog_episode_permitted(origin, episode) && clog_native_directory_ready(origin)
 			&& clog_episode_permitted(origin, episode));
+}
+
+/* The recovered byte must agree with any resident native transaction state.
+ * Inspect in place so unrelated dirty bits and group LSNs are preserved. */
+static bool
+clog_founder_cached_status_matches(TransactionId xid, XidStatus status)
+{
+	SlruShared shared = XactCtl->shared;
+	int page = TransactionIdToPage(xid);
+	bool found = false, matches = true;
+
+	LWLockAcquire(shared->ControlLock, LW_SHARED);
+	for (int slot = 0; slot < shared->num_slots; ++slot) {
+		uint8 byte;
+		if (shared->page_status[slot] == SLRU_PAGE_EMPTY || shared->page_number[slot] != page)
+			continue;
+		if (found || shared->page_status[slot] != SLRU_PAGE_VALID) {
+			matches = false;
+			break;
+		}
+		found = true;
+		byte = (uint8)shared->page_buffer[slot][TransactionIdToByte(xid)];
+		matches = ((byte >> (TransactionIdToBIndex(xid) * CLOG_BITS_PER_XACT)) & CLOG_XACT_BITMASK) == status;
+	}
+	LWLockRelease(shared->ControlLock);
+	return matches;
 }
 
 /* The raw and held variants share the original native lock/I/O checks. */
@@ -1185,8 +1223,9 @@ clog_recovery_base_read(int origin, TransactionId xid, ClusterClogNativeBaseV1 *
 	bool existing = held != NULL;
 	PGAlignedBlock readback;
 	SlruCtl ctl;
+	SlruCtlData disk;
 	LWLock *lock;
-	struct stat before, opened, after;
+	struct stat before, opened, after, routed;
 	char path[MAXPGPATH];
 	int page, length;
 	volatile int fd = -1;
@@ -1209,11 +1248,28 @@ clog_recovery_base_read(int origin, TransactionId xid, ClusterClogNativeBaseV1 *
 		|| LWLockHeldByMe(XidGenLock) || LWLockHeldByMe(XactTruncationLock)
 		|| LWLockHeldByMe(XactSLRULock) || !clog_episode_permitted(origin, episode))
 		return false;
-	ctl = &ClogRecoveryCtl[origin];
-	lock = &ClogRecoveryLocks[origin * 2 + 1].lock;
+	if (origin == cluster_node_id) {
+		/* Read the native routed file under its truncation lock; its pg_xact
+		 * symlink is independently checked by clog_native_directory_ready. */
+		ctl = XactCtl;
+		lock = XactTruncationLock;
+	} else {
+		ctl = &ClogRecoveryCtl[origin];
+		lock = &ClogRecoveryLocks[origin * 2 + 1].lock;
+	}
 	if (LWLockHeldByMe(lock) || LWLockHeldByMe(ctl->shared->ControlLock))
 		return false;
 	page = TransactionIdToPage(xid);
+	if (origin == cluster_node_id) {
+		if (!cluster_shared_data_dir)
+			return false;
+		disk = *XactCtl;
+		length = snprintf(disk.Dir, sizeof(disk.Dir), "%s/native_side/origin_%d/pg_xact",
+						  cluster_shared_data_dir, origin);
+		if (length < 0 || length >= sizeof(disk.Dir))
+			return false;
+		ctl = &disk; /* Only Dir is used by the physical identity and sync helpers. */
+	}
 	length = snprintf(path, sizeof(path), "%s/%04X", ctl->Dir, page / SLRU_PAGES_PER_SEGMENT);
 	if (length < 0 || length >= sizeof(path))
 		return false;
@@ -1266,6 +1322,10 @@ clog_recovery_base_read(int origin, TransactionId xid, ClusterClogNativeBaseV1 *
 				}
 			}
 		}
+		if (ok && origin == cluster_node_id)
+			ok = clog_recovery_page_identity(XactCtl, page, &routed)
+				&& clog_recovery_same_file(&opened, &routed)
+				&& clog_founder_cached_status_matches(xid, result.status);
 		if (ok && custody != NULL)
 			ok = clog_episode_directory_ready(origin, episode)
 				&& (!held->mutation_observed

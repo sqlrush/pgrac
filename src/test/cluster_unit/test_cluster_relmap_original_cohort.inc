@@ -30,6 +30,9 @@ cold_original_cohort_bind(RfSideOnlinePlanV1 *plan, const ClusterWalSourceRef *s
 		cold_cohort_bound[0] = cold_cohort_shape <= 2 ? other : history;
 		if (cold_cohort_shape == COLD_COHORT_FOUNDER_FOREIGN_EMPTY) {
 			cold_cohort_bound[0] = other;
+#ifdef TEST_TERMINAL_NAMESPACE_BATCH
+			if (mixed_terminal_wal) cold_cohort_bound[0] = mixed_foreign_source.source;
+#endif
 			cold_cohort_bound[2] = other;
 			cold_cohort_bound[2].claim.identity.origin_node_id = 2;
 			cold_cohort_bound[2].claim.identity.origin_thread_id = 3;

@@ -3574,22 +3574,36 @@ cold_terminal_record(XLogReaderState *reader, void *arg)
 	return true;
 }
 
-bool
-cluster_cold_typed_terminal_visit_v1(ClusterColdTypedV1 *typed,
-	ClusterRecoveryFencePlan *fence, uint32 participant,
+/* No own IR duty exists. The prior native restart claim must still identify
+ * the selected founder ROOT while the original serial set and WALR are held. */
+uint64
+cluster_cold_founder_terminal_current_v1(ClusterColdTypedV1 *typed, ClusterRecoveryFencePlan *fence)
+{
+	ClusterWalSourceRef restart;
+	if (!typed || MyBackendType != B_STARTUP || !RecoveryInProgress() || CritSectionCount
+		|| typed->own_participant != 0 || !typed->replay_count || typed->source_drained[0]
+		|| !cluster_cold_typed_effects_ready_v1(typed)
+		|| !cluster_cold_typed_sources_current_v1(typed, fence)
+		|| !cold_side_source_matches(typed, 0)
+		|| !cluster_wal_thread_restart_v2_ref(&restart)
+		|| restart.claim.identity.origin_node_id != cluster_node_id
+		|| restart.claim.identity.origin_thread_id != cluster_node_id + 1
+		|| !cold_source_ref_matches(&restart, &typed->sources[0]))
+		return 0;
+	return cluster_recovery_merge_founder_serial_v1(fence, restart.claim.identity.origin_thread_id);
+}
+
+static bool
+cold_terminal_visit_root(ClusterColdTypedV1 *typed, uint32 participant, uint64 id,
 	ClusterUndoRecoveryCheckpointVisitorV1 visitor, void *arg)
 {
-	ClusterThreadRecoveryAuthorityV1 before, after;
-	ClusterRecoverySerialGuard serial;
 	ColdTerminalVisit work = {0};
 	ClusterWalTailObservation observed = {0};
 	ClusterWalRecoveryCheckpointV1 checkpoint;
-	if (visitor == NULL || !cluster_cold_typed_terminal_authority_v1(typed, fence, participant, &before))
-		return false;
-	serial = *before.serial_guard;
+	if (visitor == NULL || id == 0) return false;
 	work.selected = &typed->replay_roots[participant];
 	work.visitor = visitor; work.arg = arg;
-	work.serial = serial.lock_request.request_id;
+	work.serial = id;
 	if (cluster_control_root_recovery_checkpoint_v1(&work.selected->root, &work.selected->token,
 		&work.checkpoint) != CLUSTER_CONTROL_ROOT_OK_PRIMARY
 		|| cluster_control_root_recovery_visit(&work.selected->root, &work.selected->token,
@@ -3601,12 +3615,32 @@ cluster_cold_typed_terminal_visit_v1(ClusterColdTypedV1 *typed,
 		|| observed.database_incarnation != work.checkpoint.source.claim.database_incarnation
 		|| cluster_control_root_recovery_checkpoint_v1(&work.selected->root, &work.selected->token,
 			&checkpoint) != CLUSTER_CONTROL_ROOT_OK_PRIMARY
-		|| memcmp(&checkpoint, &work.checkpoint, sizeof(checkpoint)) != 0
-		|| !cluster_cold_typed_terminal_authority_v1(typed, fence, participant, &after)
-		|| after.serial_guard != before.serial_guard
-		|| memcmp(after.serial_guard, &serial, sizeof(serial)) != 0)
+		|| memcmp(&checkpoint, &work.checkpoint, sizeof(checkpoint)) != 0)
 		return false;
 	return true;
+}
+
+bool
+cluster_cold_typed_terminal_visit_v1(ClusterColdTypedV1 *typed, ClusterRecoveryFencePlan *fence,
+	uint32 participant, ClusterUndoRecoveryCheckpointVisitorV1 visitor, void *arg)
+{
+	ClusterThreadRecoveryAuthorityV1 before, after;
+	ClusterRecoverySerialGuard serial;
+	if (!visitor || !cluster_cold_typed_terminal_authority_v1(typed, fence, participant, &before))
+		return false;
+	serial = *before.serial_guard;
+	return cold_terminal_visit_root(typed, participant, serial.lock_request.request_id, visitor, arg)
+		&& cluster_cold_typed_terminal_authority_v1(typed, fence, participant, &after)
+		&& after.serial_guard == before.serial_guard && !memcmp(after.serial_guard, &serial, sizeof(serial));
+}
+
+bool
+cluster_cold_founder_terminal_visit_v1(ClusterColdTypedV1 *typed, ClusterRecoveryFencePlan *fence,
+	ClusterUndoRecoveryCheckpointVisitorV1 visitor, void *arg)
+{
+	uint64 id = cluster_cold_founder_terminal_current_v1(typed, fence);
+	return id && cold_terminal_visit_root(typed, typed->own_participant, id, visitor, arg)
+		&& cluster_cold_founder_terminal_current_v1(typed, fence) == id;
 }
 
 static bool cold_replay_window = false;

@@ -18,7 +18,7 @@ typedef struct ClusterRelmapTerminalEpisodeV1 {
 	bool (*permitted)(void *, int);
 	bool (*visit)(void *, ClusterUndoRecoveryCheckpointVisitorV1, void *);
 	const struct RfSideOnlinePlanV1 *side;
-	uint64 serial; /* original IR request, not an expired per-record scope */
+	uint64 serial; /* request ID from the original grant set for this observation */
 	const struct ClusterColdRelmapInputV1 *managed_update; /* borrowed from the captured replay receipt */
 } ClusterRelmapTerminalEpisodeV1;
 struct ClusterColdTypedV1;
@@ -26,6 +26,12 @@ struct ClusterRecoveryFencePlan;
 struct ClusterThreadRecoveryAuthorityV1;
 extern bool cluster_cold_typed_terminal_authority_v1(struct ClusterColdTypedV1 *,
 	struct ClusterRecoveryFencePlan *, uint32, struct ClusterThreadRecoveryAuthorityV1 *);
+/* Local read-only evidence from the native restart stream. Its correlation
+ * value identifies the original serial grant set and conveys no foreign authority. */
+extern uint64 cluster_cold_founder_terminal_current_v1(struct ClusterColdTypedV1 *,
+	struct ClusterRecoveryFencePlan *);
+extern bool cluster_cold_founder_terminal_visit_v1(struct ClusterColdTypedV1 *,
+	struct ClusterRecoveryFencePlan *, ClusterUndoRecoveryCheckpointVisitorV1, void *);
 extern bool cluster_cold_typed_terminal_visit_v1(struct ClusterColdTypedV1 *,
 	struct ClusterRecoveryFencePlan *, uint32, ClusterUndoRecoveryCheckpointVisitorV1, void *);
 extern bool cluster_relmap_recovery_prepare_episode_v1(const ClusterRelmapV2Namespace *,

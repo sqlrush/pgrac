@@ -23754,6 +23754,25 @@ UT_TEST(test_wal_inputs_live_cut_uses_its_own_fixed_native_flush_job)
 	}
 }
 
+/* Use a native SIDE-supported second identity before creating its claim,
+ * anchor, and WAL. The general ROOT fixtures also exercise origin 127. */
+static void
+inputs_second_origin_one(ControlRootImage *root)
+{
+	root->records[1] = root->records[127];
+	root->records[1].identity.origin_node_id = 1;
+	root->records[1].identity.origin_thread_id = 2;
+	root->refs[1] = root->refs[127];
+	root->publisher_node[1] = 1;
+	root->publisher_incarnation[1] = root->publisher_incarnation[127];
+	root->present[1] = true;
+	memset(&root->records[127], 0, sizeof(root->records[127]));
+	memset(&root->refs[127], 0, sizeof(root->refs[127]));
+	root->publisher_node[127] = 0;
+	root->publisher_incarnation[127] = 0;
+	root->present[127] = false;
+}
+
 /* ROOT metadata tests deliberately use thread 128. PAGE's frozen origin
  * encoding supports 16 origins; use real claims/anchors/WAL for threads 1/2
  * when testing an accepted contribution graph, without relaxing that limit. */
@@ -23789,18 +23808,7 @@ inputs_contribution_fixture(int open_node)
 	read_all_or_abort(path, anchor_bytes, sizeof(anchor_bytes));
 	UT_ASSERT_EQ(
 		cluster_recovery_anchor_v2_decode(anchor_bytes, sizeof(anchor_bytes), &ref, &anchor), 0);
-	root.records[1] = root.records[127];
-	root.records[1].identity.origin_node_id = 1;
-	root.records[1].identity.origin_thread_id = 2;
-	root.refs[1] = root.refs[127];
-	root.publisher_node[1] = 1;
-	root.publisher_incarnation[1] = root.publisher_incarnation[127];
-	root.present[1] = true;
-	memset(&root.records[127], 0, sizeof(root.records[127]));
-	memset(&root.refs[127], 0, sizeof(root.refs[127]));
-	root.publisher_node[127] = 0;
-	root.publisher_incarnation[127] = 0;
-	root.present[127] = false;
+	inputs_second_origin_one(&root);
 	for (int i = 0; i < 2; i++)
 		root.records[i].lifecycle = i == open_node ? CLUSTER_CONTROL_ROOT_LIFECYCLE_OPEN
 												   : CLUSTER_CONTROL_ROOT_LIFECYCLE_CLOSED;

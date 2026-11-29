@@ -6929,6 +6929,7 @@ test_cluster_relmap_observation_namespace.o: $(top_srcdir)/src/backend/cluster/c
 	$(CC) $(CFLAGS) $(CPPFLAGS) -Dpread=test_relmap_observation_pread -c $< -o $@
 # The collector executes normally; inject only its ERROR boundary in this fixture.
 test_cluster_relmap_retained_census.o: $(top_srcdir)/src/backend/cluster/cluster_relmap_retention_census.c \
+		$(top_srcdir)/src/include/cluster/cluster_relmap_retention.h \
 		$(top_srcdir)/src/include/cluster/cluster_relmap_recovery.h \
 		$(top_srcdir)/src/include/cluster/cluster_undo_recovery.h \
 		$(top_srcdir)/src/include/cluster/cluster_relmap_retention_census.h \

@@ -553,6 +553,9 @@ extern bool cluster_recovery_merge_fence_plan_suspended_held_current_v1(
 	ClusterRecoveryFencePlan *plan, uint64 episode_id);
 extern bool cluster_recovery_merge_fence_plan_resume_serial_v1(
 	ClusterRecoveryFencePlan *plan, uint64 episode_id);
+/* Correlation stamp of the founder's original held pass-2 set. Zero after
+ * release, fresh after regrant. Confers no foreign recovery authority. */
+extern uint64 cluster_recovery_merge_founder_serial_v1(const ClusterRecoveryFencePlan *, uint16);
 extern uint16 cluster_recovery_merge_fence_plan_origin_count(const ClusterRecoveryFencePlan *plan);
 struct ClusterControlRootSnapshot;
 struct ClusterControlRootReadToken;

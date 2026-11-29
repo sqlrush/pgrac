@@ -25,6 +25,14 @@ RecoveryInProgress(void)
 	return InRecovery;
 }
 
+uint64
+cluster_recovery_merge_founder_serial_v1(const ClusterRecoveryFencePlan *fence, uint16 thread)
+{
+	return fence == (const ClusterRecoveryFencePlan *)&fixture_context && fence_current
+		&& thread == cluster_node_id + 1 && control_serial.held && !control_serial.release_uncertain
+		? 47 : 0;
+}
+
 static ClusterColdTypedV1 *
 terminal_original_episode_fixture(void)
 {
@@ -74,6 +82,17 @@ UT_TEST(test_terminal_original_episode_requires_full_replay_and_held_ir)
 		if (fault == 6) participant = typed->replay_count;
 		UT_ASSERT_EQ(cluster_cold_typed_terminal_authority_v1(typed, fence, participant, &authority), fault == 0);
 		if (fault == 0) {
+			int saved = cluster_node_id;
+			cluster_node_id = typed->sources[0].claim.identity.origin_node_id;
+			restart_ref = typed->sources[0];
+			UT_ASSERT_EQ(cluster_cold_founder_terminal_current_v1(typed, fence), 47);
+			restart_ref.claim.claim_sha256[0]++;
+			UT_ASSERT_EQ(cluster_cold_founder_terminal_current_v1(typed, fence), 0);
+			restart_ref = typed->sources[0];
+			typed->source_drained[0] = true;
+			UT_ASSERT_EQ(cluster_cold_founder_terminal_current_v1(typed, fence), 0);
+			typed->source_drained[0] = false;
+			cluster_node_id = saved;
 			UT_ASSERT(authority.serial_guard == &control_serial);
 			UT_ASSERT(!cluster_cold_typed_terminal_authority_v1(typed, fence, 0, &authority));
 		}

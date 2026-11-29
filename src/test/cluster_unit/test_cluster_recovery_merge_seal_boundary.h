@@ -1127,8 +1127,11 @@ cluster_recovery_serial_acquire_set(
 		set->count = count;
 		set->release_timeout_ms = requests[0].release_timeout_ms;
 		for (uint16 i = 0; i < count; i++) {
+			static uint64 next_grant;
+
 			UT_ASSERT_EQ(requests[i].acquire_timeout_ms, overall_acquire_timeout_ms);
 			set->guards[i].held = true;
+			set->guards[i].lock_request.request_id = ++next_grant;
 		}
 		*failed_index = CLUSTER_RECOVERY_SERIAL_SET_FAILED_NONE;
 		if (suspended_ir_grant_hook != NULL)

@@ -10,6 +10,8 @@ typedef struct TestRelmapNativeClogStats {
 	int open_fds, assertion_failed;
 } TestRelmapNativeClogStats;
 
+extern void test_relmap_native_clog_peer(bool create, int origin);
+void test_relmap_native_clog_founder(bool enter);
 extern void test_relmap_native_clog_setup(const char *root, int origin, TransactionId xid,
 										  XidStatus status, uint8 last_byte);
 extern bool test_relmap_native_clog_read(int origin, TransactionId xid,

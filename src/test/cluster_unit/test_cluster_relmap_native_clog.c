@@ -45,6 +45,16 @@ relmap_native_apply_fault(void)
 		UT_ASSERT_EQ(pwrite(fd, &byte, 1, BLCKSZ - 1), 1);
 		UT_ASSERT_EQ(close(fd), 0);
 	}
+	if (relmap_native_fault == 8) {
+		/* A resident dirty abort conflicts with the durable commit. */
+		SlruShared shared = XactCtl->shared;
+		int slot;
+		LWLockAcquire(shared->ControlLock, LW_EXCLUSIVE);
+		slot = SimpleLruZeroPage(XactCtl, 0);
+		shared->page_buffer[slot][TransactionIdToByte(99)] =
+			(char)(TRANSACTION_STATUS_ABORTED << (TransactionIdToBIndex(99) * CLOG_BITS_PER_XACT));
+		LWLockRelease(shared->ControlLock);
+	}
 	if (relmap_native_fault == 7) {
 		char replacement[MAXPGPATH];
 		PGAlignedBlock image;
@@ -70,6 +80,54 @@ relmap_native_apply_fault(void)
 		}
 		UT_ASSERT_EQ(close(fresh), 0);
 		UT_ASSERT_EQ(close(old), 0);
+	}
+}
+
+/* The second WAL stream aborts xid 99 in its own physical segment. */
+void
+test_relmap_native_clog_peer(bool create, int origin)
+{
+	char parent[MAXPGPATH], dir[MAXPGPATH], path[MAXPGPATH];
+	snprintf(parent, sizeof(parent), "%s/native_side/origin_%d", fixture_root, origin);
+	snprintf(dir, sizeof(dir), "%s/pg_xact", parent);
+	snprintf(path, sizeof(path), "%s/0000", dir);
+	if (create) {
+		PGAlignedBlock page = {0};
+		int fd;
+		page.data[TransactionIdToByte(99)] = (char)(TRANSACTION_STATUS_ABORTED << (TransactionIdToBIndex(99) * CLOG_BITS_PER_XACT));
+		UT_ASSERT_EQ(mkdir(parent, 0700), 0);
+		UT_ASSERT_EQ(mkdir(dir, 0700), 0);
+		fd = open(path, O_CREAT | O_WRONLY | O_EXCL, 0600);
+		UT_ASSERT(fd >= 0 && write(fd, page.data, BLCKSZ) == BLCKSZ);
+		UT_ASSERT_EQ(close(fd), 0);
+	} else {
+		UT_ASSERT_EQ(unlink(path), 0);
+		UT_ASSERT_EQ(rmdir(dir), 0);
+		UT_ASSERT_EQ(rmdir(parent), 0);
+	}
+}
+
+/* Use the initdb-shaped local route under this fixture's private directory. */
+void
+test_relmap_native_clog_founder(bool enter)
+{
+	static int cwd = -1;
+	char target[MAXPGPATH];
+	if (enter) {
+		cluster_node_id = fixture_origin;
+		XactCtl->PagePrecedes = CLOGPagePrecedes;
+		SimpleLruInit(XactCtl, "Xact", CLOGShmemBuffers(), CLOG_LSNS_PER_PAGE,
+			XactSLRULock, "pg_xact", LWTRANCHE_XACT_BUFFER, SYNC_HANDLER_CLOG);
+		snprintf(target, sizeof(target), "%s/native_side/origin_%d/pg_xact", fixture_root, fixture_origin);
+		cwd = open(".", O_RDONLY | O_DIRECTORY);
+		UT_ASSERT(cwd >= 0 && chdir(fixture_root) == 0);
+		UT_ASSERT_EQ(symlink(target, "pg_xact"), 0);
+	} else {
+		UT_ASSERT_EQ(unlink("pg_xact"), 0);
+		UT_ASSERT_EQ(fchdir(cwd), 0);
+		UT_ASSERT_EQ(close(cwd), 0);
+		XactCtl->shared = NULL;
+		cluster_node_id = 1;
 	}
 }
 

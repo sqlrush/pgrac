@@ -22,3 +22,6 @@
 
 #define cluster_cold_typed_terminal_authority_v1 terminal_episode_authority
 #define cluster_cold_typed_terminal_visit_v1 terminal_episode_visit
+#define cluster_recovery_merge_founder_serial_v1 terminal_founder_serial
+#define cluster_cold_founder_terminal_current_v1 terminal_founder_current
+#define cluster_cold_founder_terminal_visit_v1 terminal_founder_visit

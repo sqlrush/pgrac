@@ -18,6 +18,12 @@ static WalTestRecord *terminal_namespace_records;
 static uint32 managed_namespace_index;
 static uint64 managed_wal_birth;
 static bool managed_namespace_batch;
+static bool mixed_terminal_wal;
+static ClusterWalInputV1 mixed_foreign_source;
+static ClusterControlRootReadToken mixed_foreign_token;
+static ClusterRelmapV2Image mixed_foreign_image;
+static WalTestRecord mixed_foreign_record;
+static RfSideOnlinePlanV1 *mixed_foreign_side;
 
 static bool
 terminal_namespace_managed(uint32 index)

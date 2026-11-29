@@ -48,6 +48,13 @@ bool cluster_shared_config = true;
 int cluster_node_id = 0;
 char *cluster_shared_data_dir;
 bool InRecovery = true;
+#ifndef main /* Standalone fixture. Composed executables provide their own recovery role. */
+bool
+RecoveryInProgress(void)
+{
+	return InRecovery;
+}
+#endif
 bool IsUnderPostmaster;
 BackendType MyBackendType;
 AuxProcType MyAuxProcType = StartupProcess;

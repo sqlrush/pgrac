@@ -21,9 +21,11 @@
 #include "cluster/cluster_relmap_retention.h"
 #include "cluster/cluster_relmap_lock.h"
 #include "cluster/cluster_relmap_terminal_internal.h"
+#include "cluster/cluster_guc.h"
 #include "cluster/cluster_ir.h"
 #include "cluster/cluster_thread_recovery.h"
 #include "cluster/cluster_recovery_plan.h"
+#include "cluster/cluster_recovery_merge.h"
 #include "cluster/cluster_wal_writer.h"
 #include <unistd.h>
 #include "cluster/cluster_side_online_plan.h"
@@ -1175,13 +1177,55 @@ relmap_terminal_start(ColdRelmapTerminal *receipt,
 		&& memcmp(receipt->operation, operation, sizeof(operation)) == 0;
 }
 
-/* No owner is created here. Keep the exact original IR guard/request in
- * this call's stack until the native reader has moved its descriptor. */
+/* Keep the foreign guard snapshot or the founder's original grant stamp
+ * on the stack until the native reader has transferred its descriptor. */
+typedef struct RelmapTerminalWitness {
+	const ClusterRecoverySerialGuard *guard;
+	ClusterRecoverySerialGuard serial;
+	uint64 id;
+} RelmapTerminalWitness;
+
+static bool
+relmap_terminal_witness(ColdRelmapTerminal *receipt, struct ClusterRecoveryFencePlan *fence,
+	const ClusterColdRelmapInputV1 *input, RelmapTerminalWitness *out)
+{
+	ClusterThreadRecoveryAuthorityV1 authority;
+	if (input->source.claim.identity.origin_node_id == cluster_node_id) {
+		if (input->participant != receipt->typed->own_participant || input->frame.info != XLOG_RELMAP_UPDATE_V2)
+			return false;
+		out->id = cluster_cold_founder_terminal_current_v1(receipt->typed, fence);
+		out->guard = NULL;
+	} else {
+		if (!cluster_cold_typed_terminal_authority_v1(receipt->typed, fence, input->participant, &authority)
+			|| !authority.serial_guard)
+			return false;
+		out->guard = authority.serial_guard;
+		out->serial = *out->guard;
+		out->id = out->serial.lock_request.request_id;
+	}
+	return out->id != 0;
+}
+
+static bool
+relmap_witness_held(const RelmapTerminalWitness *w, const ColdRelmapTerminal *receipt,
+	const ClusterColdRelmapInputV1 *input)
+{
+	if (w->guard)
+		return input->source.claim.identity.origin_node_id != cluster_node_id
+			&& w->guard->held && !w->guard->release_uncertain
+			&& !memcmp(w->guard, &w->serial, sizeof(w->serial));
+	return w->id != 0 && relmap_input_bound(receipt->typed, input)
+		&& input->participant == receipt->typed->own_participant
+		&& !receipt->typed->source_drained[input->participant]
+		&& input->source.claim.identity.origin_node_id == cluster_node_id
+		&& input->source.claim.identity.origin_thread_id == cluster_node_id + 1
+		&& cluster_recovery_merge_founder_serial_v1(receipt->fence, input->cut.thread_id) == w->id;
+}
+
 typedef struct ColdRelmapTerminalEpisode {
 	ColdRelmapTerminal *receipt;
 	uint32 entry;
-	ClusterThreadRecoveryAuthorityV1 authority;
-	ClusterRecoverySerialGuard serial;
+	RelmapTerminalWitness witness;
 } ColdRelmapTerminalEpisode;
 
 static bool
@@ -1197,10 +1241,7 @@ relmap_episode_permitted(void *arg, int origin)
 		&& plan->relmap_terminal_attempted && episode->entry < receipt->count
 		&& plan->relmap_inputs == receipt->original && plan->relmap_count == receipt->count
 		&& receipt->entries[episode->entry].input.input.source.claim.identity.origin_node_id == origin
-		&& episode->authority.serial_guard != NULL
-		&& memcmp(episode->authority.serial_guard, &episode->serial, sizeof(episode->serial)) == 0
-		&& episode->serial.held && !episode->serial.release_uncertain
-		&& episode->serial.lock_request.request_id != 0;
+		&& relmap_witness_held(&episode->witness, receipt, &receipt->entries[episode->entry].input.input);
 }
 
 static bool
@@ -1209,14 +1250,13 @@ relmap_episode_current(void *arg, const ClusterWalInputV1 *selected)
 	ColdRelmapTerminalEpisode *episode = arg;
 	ColdRelmapTerminal *receipt = episode->receipt;
 	const ClusterColdRelmapInputV1 *input = &receipt->entries[episode->entry].input.input;
-	ClusterThreadRecoveryAuthorityV1 current;
+	RelmapTerminalWitness current = {0};
 	uint32 p = input->participant;
 	if (!relmap_episode_permitted(arg, input->source.claim.identity.origin_node_id)
 		|| !relmap_terminal_inputs(receipt) || !relmap_current(receipt->typed, (struct ClusterRecoveryFencePlan *)receipt->fence, input)
-		|| !cluster_cold_typed_terminal_authority_v1(receipt->typed,
-			(struct ClusterRecoveryFencePlan *)receipt->fence, p, &current)
-		|| current.serial_guard != episode->authority.serial_guard
-		|| memcmp(current.serial_guard, &episode->serial, sizeof(episode->serial)) != 0
+		|| !relmap_terminal_witness(receipt, (struct ClusterRecoveryFencePlan *)receipt->fence, input, &current)
+		|| current.guard != episode->witness.guard || current.id != episode->witness.id
+		|| !relmap_witness_held(&episode->witness, receipt, input)
 		|| !rf_side_online_plan_recovery_single_source_v1(receipt->sides[p], &input->source)
 		|| !rf_side_online_plan_replay_start_matches_v1(receipt->sides[p],
 			input->source.claim.identity.origin_thread_id, input->source.claim.identity.origin_owner_incarnation,
@@ -1237,18 +1277,19 @@ relmap_episode_visit(void *arg, ClusterUndoRecoveryCheckpointVisitorV1 visitor, 
 {
 	ColdRelmapTerminalEpisode *episode = arg;
 	ColdRelmapTerminal *receipt = episode->receipt;
+	struct ClusterRecoveryFencePlan *fence = (struct ClusterRecoveryFencePlan *)receipt->fence;
 	return relmap_episode_current(arg, NULL)
-		&& cluster_cold_typed_terminal_visit_v1(receipt->typed,
-			(struct ClusterRecoveryFencePlan *)receipt->fence,
-			receipt->entries[episode->entry].input.input.participant, visitor, visitor_arg)
+		&& (episode->witness.guard
+			? cluster_cold_typed_terminal_visit_v1(receipt->typed, fence,
+				receipt->entries[episode->entry].input.input.participant, visitor, visitor_arg)
+			: cluster_cold_founder_terminal_visit_v1(receipt->typed, fence, visitor, visitor_arg))
 		&& relmap_episode_current(arg, NULL);
 }
 
 typedef struct RelmapFinishProof {
-	const ColdRelmapTerminal *receipt;
+	ColdRelmapTerminal *receipt;
 	const ColdRelmapTerminalEntry *entry;
-	const ClusterRecoverySerialGuard *held_serial;
-	ClusterRecoverySerialGuard serial;
+	RelmapTerminalWitness witness;
 } RelmapFinishProof;
 
 /* Called between the physical installs. Only process-local originals and
@@ -1262,9 +1303,8 @@ relmap_finish_current(void *arg)
 	const ClusterColdRelmapInputV1 *input = &entry->input.input;
 	return receipt->pid == getpid() && receipt->typed->plan == receipt->plan
 		&& receipt->plan->relmap_terminal == receipt && receipt->failed && !receipt->sealed
-		&& proof->held_serial && proof->held_serial->held && !proof->held_serial->release_uncertain
-		&& !memcmp(proof->held_serial, &proof->serial, sizeof(proof->serial))
-		&& entry->native.scope_serial == proof->serial.lock_request.request_id
+		&& relmap_witness_held(&proof->witness, receipt, input)
+		&& entry->native.scope_serial == proof->witness.id
 		&& receipt->plan->relmap_disk_checked && receipt->plan->relmap_failed
 		&& receipt->typed->refusal == CLUSTER_COLD_OK && receipt->pins == receipt->plan->relmap_recovery
 		&& receipt->pins != NULL && relmap_entry_pin(receipt->plan, &entry->input, true)
@@ -1276,13 +1316,8 @@ relmap_finish_current(void *arg)
 static bool
 relmap_finish_proof(RelmapFinishProof *proof, struct ClusterRecoveryFencePlan *fence)
 {
-	ClusterThreadRecoveryAuthorityV1 current;
-	if (!cluster_cold_typed_terminal_authority_v1(proof->receipt->typed, fence,
-			proof->entry->input.input.participant, &current) || !current.serial_guard)
-		return false;
-	proof->held_serial = current.serial_guard;
-	proof->serial = *current.serial_guard;
-	return relmap_finish_current(proof);
+	return relmap_terminal_witness(proof->receipt, fence, &proof->entry->input.input, &proof->witness)
+		&& relmap_finish_current(proof);
 }
 
 static bool
@@ -1430,16 +1465,15 @@ relmap_terminal_capture(ClusterColdTypedV1 *typed,
 			ColdRelmapTerminalEpisode episode = {0};
 			ClusterRelmapTerminalEpisodeV1 adapter = {0};
 			episode.receipt = receipt; episode.entry = i;
-			if (!cluster_cold_typed_terminal_authority_v1(typed, fence, input->participant, &episode.authority)) {
+			if (!relmap_terminal_witness(receipt, fence, input, &episode.witness)) {
 				ok = false; break;
 			}
-			episode.serial = *episode.authority.serial_guard;
 			adapter.arg = &episode; adapter.current = relmap_episode_current;
 			adapter.permitted = relmap_episode_permitted; adapter.visit = relmap_episode_visit;
 			adapter.side = typed->side_plans[input->participant];
 			if (input->frame.info == XLOG_RELMAP_UPDATE_V2)
 				adapter.managed_update = input;
-			adapter.serial = episode.serial.lock_request.request_id;
+			adapter.serial = episode.witness.id;
 			view.committed = view.pending_committed = input->staged.committed;
 			view.committed_generation = view.pending_committed_generation = input->staged.committed_generation;
 			view.pending = input->staged.pending;

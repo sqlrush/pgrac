@@ -49,11 +49,12 @@ void terminal_lock_release(LWLock *lock)
 }
 
 static bool omit_managed_side_witness;
+static bool founder_wal;
 
 static uint32
 terminal_wal_participant(void)
 {
-	return cold_cohort_shape == COLD_COHORT_FOUNDER_FOREIGN_EMPTY ? 1 : 0;
+	return cold_cohort_shape == COLD_COHORT_FOUNDER_FOREIGN_EMPTY && !founder_wal ? 1 : 0;
 }
 
 /* The original ROOT reader supplies the witness while the SIDE plan is
@@ -67,11 +68,14 @@ terminal_managed_side_feed(XLogReaderState *reader, void *arg)
 	RfPageOnlineRecordIdentityV1 identity = {0};
 	RfDetachedRecordPlanV1 record = {0};
 
+	bool foreign = mixed_terminal_wal && stream->source.claim.identity.origin_node_id != 0;
+	XLogRecPtr redo = foreign ? mixed_foreign_source.native_redo : prefix_base_expected.native_redo;
+
 	if (XLogRecGetRmid(reader) != RM_RELMAP_ID)
 		return relmap_retained_side_feed(reader, arg);
-	if (reader->EndRecPtr <= prefix_base_expected.native_redo)
+	if (reader->EndRecPtr <= redo)
 		return true;
-	if (reader->ReadRecPtr < prefix_base_expected.native_redo
+	if (reader->ReadRecPtr < redo
 		|| XLogRecGetInfo(reader) != XLOG_RELMAP_UPDATE_V2)
 		return false;
 	if (omit_managed_side_witness)
@@ -80,11 +84,11 @@ terminal_managed_side_feed(XLogReaderState *reader, void *arg)
 											  &input.file_identity, &input.staged))
 		return false;
 	input.source = stream->source;
-	input.participant = terminal_wal_participant();
+	input.participant = foreign ? 1 : terminal_wal_participant();
 	input.cut = (ClusterColdParticipantV1){
 		.thread_id = stream->cut.failed_thread, .timeline = stream->cut.timeline_id,
 		.owner_incarnation = stream->cut.origin_owner_incarnation,
-		.physical_lower = stream->cut.scan_begin_inclusive, .native_redo = prefix_base_expected.native_redo,
+		.physical_lower = stream->cut.scan_begin_inclusive, .native_redo = redo,
 		.tail_end = stream->cut.scan_end_exclusive
 	};
 	input.frame = (ClusterColdRecordFrameV1){
@@ -108,7 +112,7 @@ terminal_managed_side_feed(XLogReaderState *reader, void *arg)
 	record.preflight_complete = true;
 	return rf_opcode_route_lookup_v1(input.frame.rmid, input.frame.info, false, true,
 									 &record.route) == RF_OPCODE_ROUTE_OK
-		&& rf_side_online_plan_feed_relmap_v1(cold_original_plan, &record, &identity, &input)
+		&& rf_side_online_plan_feed_relmap_v1(foreign ? mixed_foreign_side : cold_original_plan, &record, &identity, &input)
 			== RF_PAGE_PROOF_DETAIL_OK;
 }
 
@@ -117,16 +121,17 @@ bool terminal_checkpoint(const ClusterColdTypedV1 *typed, uint32 p,
 bool terminal_checkpoint(const ClusterColdTypedV1 *typed, uint32 p,
 	ClusterControlRootSnapshot *root, ClusterWalRecoveryCheckpointV1 *checkpoint)
 {
+	const ClusterWalInputV1 *original = mixed_terminal_wal && p == 1 ? &mixed_foreign_source : &prefix_base_expected;
 	if (p >= typed->participant_count) return false;
-	*root = prefix_base_expected.checkpoint;
+	*root = original->checkpoint;
 	memset(checkpoint, 0, sizeof(*checkpoint));
 	root->identity = typed->sources[p].claim.identity;
 	root->validated_tail_lsn_exclusive = typed->participants[p].tail_end;
 	checkpoint->source = typed->sources[p];
-	checkpoint->checkpoint_start = prefix_base_expected.checkpoint_start;
-	checkpoint->checkpoint = prefix_base_expected.native_checkpoint;
+	checkpoint->checkpoint_start = original->checkpoint_start;
+	checkpoint->checkpoint = original->native_checkpoint;
 	checkpoint->checkpoint.redo = typed->participants[p].native_redo;
-	memcpy(checkpoint->native_window, prefix_base_expected.native_window, sizeof(checkpoint->native_window));
+	memcpy(checkpoint->native_window, original->native_window, sizeof(checkpoint->native_window));
 	return true;
 }
 
@@ -296,33 +301,59 @@ bool terminal_episode_authority(ClusterColdTypedV1 *typed, struct ClusterRecover
 	if (terminal_episode_error) siglongjmp(*PG_exception_stack, 1);
 	if (terminal_episode_drift && test_relmap_native_clog_stats().calls != 0)
 		terminal_serial.lock_request.request_id++;
-	if (!terminal_episode_complete || participant != terminal_wal_participant() || !terminal_sources_current(typed, fence)
+	if (founder_wal && participant == typed->own_participant) return false;
+	if (!terminal_episode_complete || participant != (mixed_terminal_wal ? 1 : terminal_wal_participant()) || !terminal_sources_current(typed, fence)
 		|| !terminal_serial.held || terminal_serial.release_uncertain)
 		return false;
 	*out = cold_original_authority;
 	out->serial_guard = &terminal_serial;
 	return true;
 }
-typedef struct TerminalEpisodeVisit { ClusterUndoRecoveryCheckpointVisitorV1 visitor; void *arg; } TerminalEpisodeVisit;
+uint64 terminal_founder_serial(const struct ClusterRecoveryFencePlan *, uint16);
+uint64 terminal_founder_current(ClusterColdTypedV1 *, struct ClusterRecoveryFencePlan *);
+bool terminal_founder_visit(ClusterColdTypedV1 *, struct ClusterRecoveryFencePlan *, ClusterUndoRecoveryCheckpointVisitorV1, void *);
+
+uint64 terminal_founder_serial(const struct ClusterRecoveryFencePlan *fence, uint16 thread)
+{
+	return founder_wal && terminal_fence == fence && thread == cluster_node_id + 1
+		&& terminal_episode_complete && terminal_current ? 47 : 0;
+}
+uint64 terminal_founder_current(ClusterColdTypedV1 *typed, struct ClusterRecoveryFencePlan *fence)
+{
+	return terminal_sources_current(typed, fence) && !typed->source_drained[0]
+		? terminal_founder_serial(fence, typed->participants[0].thread_id) : 0;
+}
+typedef struct TerminalEpisodeVisit { uint32 participant; uint64 serial; ClusterUndoRecoveryCheckpointVisitorV1 visitor; void *arg; } TerminalEpisodeVisit;
 static bool terminal_episode_record(XLogReaderState *reader, void *arg)
 {
 	TerminalEpisodeVisit *work = arg;
 	ClusterWalRecoveryCheckpointV1 cp;
 	ClusterControlRootSnapshot root;
-	if (!terminal_checkpoint(&terminal_typed, terminal_wal_participant(), &root, &cp)) return false;
-	return work->visitor(&cp, &root, terminal_serial.lock_request.request_id, reader, work->arg);
+	if (!terminal_checkpoint(&terminal_typed, work->participant, &root, &cp)) return false;
+	return work->visitor(&cp, &root, work->serial, reader, work->arg);
 }
 bool terminal_episode_visit(ClusterColdTypedV1 *typed, struct ClusterRecoveryFencePlan *fence,
 	uint32 participant, ClusterUndoRecoveryCheckpointVisitorV1 visitor, void *arg)
 {
 	ClusterThreadRecoveryAuthorityV1 authority;
 	ClusterWalTailObservation observed = {0};
-	TerminalEpisodeVisit work = {visitor, arg};
+	TerminalEpisodeVisit work = {participant, terminal_serial.lock_request.request_id, visitor, arg};
+	const ClusterControlRootSnapshot *root = mixed_terminal_wal ? &mixed_foreign_source.checkpoint : &execution_root;
 	return terminal_episode_authority(typed, fence, participant, &authority)
-		&& cluster_control_root_recovery_visit(&execution_root, &execution_token,
+		&& cluster_control_root_recovery_visit(root, mixed_terminal_wal ? &mixed_foreign_token : &execution_token,
 			terminal_episode_record, &work, &observed) == CLUSTER_CONTROL_ROOT_OK_PRIMARY
-		&& observed.complete_end == execution_root.validated_tail_lsn_exclusive
+		&& observed.complete_end == root->validated_tail_lsn_exclusive
 		&& terminal_episode_authority(typed, fence, participant, &authority);
+}
+bool terminal_founder_visit(ClusterColdTypedV1 *typed, struct ClusterRecoveryFencePlan *fence,
+	ClusterUndoRecoveryCheckpointVisitorV1 visitor, void *arg)
+{
+	ClusterWalTailObservation observed = {0};
+	TerminalEpisodeVisit work = {0, terminal_founder_current(typed, fence), visitor, arg};
+	return work.serial && cluster_control_root_recovery_visit(&execution_root, &execution_token,
+		terminal_episode_record, &work, &observed) == CLUSTER_CONTROL_ROOT_OK_PRIMARY
+		&& observed.complete_end == execution_root.validated_tail_lsn_exclusive
+		&& terminal_founder_current(typed, fence) == work.serial;
 }
 bool cluster_clog_native_episode_read_v1(int origin, TransactionId xid, ClusterClogNativeBaseV1 *out,
 	ClusterClogNativeBaseHandleV1 **held, const ClusterRelmapTerminalEpisodeV1 *episode)
@@ -843,8 +874,16 @@ UT_TEST(test_terminal_episode_late_ir_or_error_keeps_debt)
 int main(int argc, char **argv)
 {
 	test_program_path = argv[0]; setup_fixture();
+	if (argc > 1 && strcmp(argv[1], "founder") == 0) {
+		UT_PLAN(2);
+		UT_RUN(test_mixed_origin_terminal_batch);
+		UT_RUN(test_founder_managed_terminal);
+		UT_DONE(); return ut_failed_count != 0;
+	}
 #ifdef TEST_TERMINAL_REAL_START
-	UT_PLAN(26);
+	UT_PLAN(28);
+	UT_RUN(test_mixed_origin_terminal_batch);
+	UT_RUN(test_founder_managed_terminal);
 	UT_RUN(test_start_debt_page_refuses_unclassified_pending);
 	UT_RUN(test_start_managed_debt_pages_bind_the_whole_batch);
 	UT_RUN(test_managed_terminal_requires_exact_sealed_side);
@@ -903,7 +942,9 @@ int main(int argc, char **argv)
 		UT_RUN(test_terminal_many_partial_capture_error_keeps_all_debt);
 		UT_DONE(); return ut_failed_count != 0;
 	}
-	UT_PLAN(37);
+	UT_PLAN(39);
+	UT_RUN(test_mixed_origin_terminal_batch);
+	UT_RUN(test_founder_managed_terminal);
 	UT_RUN(test_start_debt_page_refuses_unclassified_pending);
 	UT_RUN(test_start_managed_debt_pages_bind_the_whole_batch);
 	UT_RUN(test_managed_terminal_requires_exact_sealed_side);

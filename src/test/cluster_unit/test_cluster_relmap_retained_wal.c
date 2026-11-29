@@ -2209,18 +2209,15 @@ static bool (*custody_original_owner_capture)(const ClusterWalSourceRef *, Clust
 #ifdef TEST_TERMINAL_NAMESPACE_BATCH
 #include "test_cluster_relmap_terminal_batch_wal.inc"
 #endif
-static ClusterWalInputsV1 *
-terminal_prefix_fixture(bool aborting, unsigned fault)
+static bool
+terminal_prefix_stream(uint8 bytes[66048], ClusterRecoveryAnchorV2 *a, bool aborting, unsigned fault)
 {
-	uint8 bytes[66048];
-	ClusterRecoveryAnchorV2 anchors[2];
-	ClusterRecoveryAnchorV2 *a = &anchors[0];
+	int node = a->identity.origin_node_id;
 	ClusterRelmapCheckpointWindow window = { 0 };
 	ClusterWalSourceRef source = { 0 };
 	ControlRootImage root;
 	ClusterControlRootSnapshot *snapshot;
 	ControlFileData native = { 0 };
-	ClusterWalInputsV1 *inputs = NULL;
 	TimestampTz timestamp = 123;
 	uint8 native_terminal[sizeof(xl_xact_commit) + sizeof(xl_xact_xinfo)
 		+ sizeof(xl_xact_scn) + sizeof(xl_xact_tt_commit)];
@@ -2230,7 +2227,6 @@ terminal_prefix_fixture(bool aborting, unsigned fault)
 	WalTestRecord terminal, checkpoint, tail;
 	XLogRecPtr lower, at;
 	char path[MAXPGPATH];
-	inputs_closed_wal_fixture(bytes, anchors);
 	if (cold_native_real_scope) {
 		terminal_bytes = cold_original_terminal_payload(aborting, a->identity.origin_thread_id,
 			native_terminal);
@@ -2241,8 +2237,8 @@ terminal_prefix_fixture(bool aborting, unsigned fault)
 		? custody_next_override
 		: U64FromFullTransactionId(a->checkpoint_copy.nextXid) + custody_era_offset);
 	UT_ASSERT_EQ(
-		cluster_control_root_v3_decode(bytes, sizeof(bytes), v2_storage, TEST_SYSID, &root), 0);
-	snapshot = &root.records[0];
+		cluster_control_root_v3_decode(bytes, 66048, v2_storage, TEST_SYSID, &root), 0);
+	snapshot = &root.records[node];
 	lower = snapshot->checkpoint_lower_lsn;
 	at = lower + MAXALIGN(SizeOfXLogRecord + 2 + terminal_bytes);
 	if (fault >= 29 && fault <= 32)
@@ -2280,7 +2276,7 @@ terminal_prefix_fixture(bool aborting, unsigned fault)
 	source.claim.identity = snapshot->identity;
 	source.claim.database_incarnation = root.header.v2.database_incarnation;
 	source.claim.max_config_generation = root.header.v2.config_generation;
-	memcpy(source.claim.claim_sha256, root.refs[0].claim_sha256, 32);
+	memcpy(source.claim.claim_sha256, root.refs[node].claim_sha256, 32);
 	source.timeline = snapshot->tail_tli;
 	if (fault >= 29 && fault <= 32) {
 		uint8 payload[MinSizeOfRelmapUpdate + sizeof(RelMapFile)];
@@ -2288,9 +2284,14 @@ terminal_prefix_fixture(bool aborting, unsigned fault)
 		WalTestRecord pending;
 		custody_image_init(snapshot, root.header.v2.database_incarnation);
 		custody_image.pending_owner.top_full_xid += custody_era_offset;
+		custody_image.pending_owner.node = node;
+#ifdef TEST_TERMINAL_NAMESPACE_BATCH
+		if (mixed_terminal_wal && node != 0)
+			custody_image.identity.dbid = 43;
+#endif
 		if (custody_original_owner_capture != NULL
 			&& !custody_original_owner_capture(&source, &custody_image.pending_owner))
-			return NULL;
+			return false;
 		update.dbid = custody_image.identity.dbid;
 		update.tsid = custody_shared ? GLOBALTABLESPACE_OID : DEFAULTTABLESPACE_OID;
 		update.nbytes = sizeof(RelMapFile);
@@ -2407,7 +2408,7 @@ terminal_prefix_fixture(bool aborting, unsigned fault)
 								XLOG_NOOP, fault == 7 ? 99 : 0, "abc", 3);
 	window.system_identifier = TEST_SYSID;
 	window.database_incarnation = a->database_incarnation;
-	window.origin = 0;
+	window.origin = node;
 	window.admitted_incarnation = a->identity.origin_owner_incarnation;
 	window.boot_incarnation = 411;
 	window.epoch = 97;
@@ -2424,8 +2425,8 @@ terminal_prefix_fixture(bool aborting, unsigned fault)
 			custody_era_offset + 105, a->native_window));
 	v2_anchor_object(bytes, a, &a->identity, path);
 	UT_ASSERT_EQ(
-		cluster_control_root_v3_decode(bytes, sizeof(bytes), v2_storage, TEST_SYSID, &root), 0);
-	snapshot = &root.records[0];
+		cluster_control_root_v3_decode(bytes, 66048, v2_storage, TEST_SYSID, &root), 0);
+	snapshot = &root.records[node];
 	/* An online checkpoint is a recovery input, never a clean CLOSED vote. */
 	snapshot->lifecycle = CLUSTER_CONTROL_ROOT_LIFECYCLE_RECOVERY_REQUIRED;
 	snapshot->checkpoint_record_crc32c = checkpoint.record_crc;
@@ -2439,7 +2440,7 @@ terminal_prefix_fixture(bool aborting, unsigned fault)
 		snapshot->recovered_through_lsn_exclusive = snapshot->checkpoint_lower_lsn;
 	}
 	UT_ASSERT_EQ(cluster_control_root_v3_encode(&root), 0);
-	v2_write_roots(root.bytes);
+	memcpy(bytes, root.bytes, 66048);
 	if (fault == 9) {
 		int fd;
 		uint8 b;
@@ -2453,8 +2454,40 @@ terminal_prefix_fixture(bool aborting, unsigned fault)
 					 1);
 		UT_ASSERT_EQ(close(fd), 0);
 	}
+	return true;
+}
+
+static ClusterWalInputsV1 *
+terminal_prefix_fixture(bool aborting, unsigned fault)
+{
+	uint8 bytes[66048];
+	ClusterRecoveryAnchorV2 anchors[2];
+	ClusterWalInputsV1 *inputs = NULL;
+	inputs_closed_wal_fixture(bytes, anchors);
+#ifdef TEST_TERMINAL_NAMESPACE_BATCH
+	if (mixed_terminal_wal) {
+		ControlRootImage original;
+		UT_ASSERT_EQ(cluster_control_root_v3_decode(bytes, sizeof(bytes), v2_storage, TEST_SYSID, &original), 0);
+		inputs_second_origin_one(&original);
+		UT_ASSERT_EQ(cluster_control_root_v3_encode(&original), 0);
+		memcpy(bytes, original.bytes, sizeof(bytes));
+		v2_claim_object(bytes, 1, &original);
+		anchors[1].identity = original.records[1].identity;
+		memcpy(anchors[1].claim_sha256, original.refs[1].claim_sha256, 32);
+		UT_ASSERT(terminal_prefix_stream(bytes, &anchors[1], !aborting, fault));
+		mixed_foreign_image = terminal_namespace_images[1];
+		mixed_foreign_record = terminal_namespace_records[1];
+	}
+#endif
+	if (!terminal_prefix_stream(bytes, &anchors[0], aborting, fault))
+		return NULL;
+	v2_write_roots(bytes);
 	test_inputs_startup_cf = true;
 	UT_ASSERT_EQ(inputs_begin_for_role(true, &inputs), 0);
+#ifdef TEST_TERMINAL_NAMESPACE_BATCH
+	if (mixed_terminal_wal && inputs)
+		mixed_foreign_source = *cluster_wal_inputs_at_v1(inputs, 1);
+#endif
 	return inputs;
 }
 /* Native disk I/O and the cold owner are controlled leaf boundaries here.
