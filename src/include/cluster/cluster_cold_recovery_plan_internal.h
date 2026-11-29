@@ -114,6 +114,8 @@ typedef struct ColdInputFrameRef {
 
 typedef struct ColdRelmapInput {
 	ClusterColdRelmapInputV1 input;
+	ClusterRelmapDiskCut cut; /* frozen under serial IR; never inferred from status */
+	ClusterRelmapDiskCut settled; /* only after terminal sync and readback */
 	bool captured;
 	bool attempted;
 	bool applied;
@@ -311,8 +313,12 @@ struct ClusterColdPlanV1 {
 	uint32 relmap_input_capacity;
 	/* Borrow only during the ordinary ROOT scan. No reader or shared-table slot survives it. */
 	const ClusterColdTypedV1 *relmap_scan_owner;
+	bool relmap_disk_required;
+	bool relmap_disk_checked;
 };
 
+extern bool cold_relmap_disk_preflight(ClusterColdTypedV1 *, struct ClusterRecoveryFencePlan *);
+extern bool cold_relmap_registry_current(ClusterColdTypedV1 *, struct ClusterRecoveryFencePlan *);
 static inline ColdRelmapCreateInput *
 cold_relmap_create_at(const ClusterColdPlanV1 *plan, uint32 index)
 {

@@ -833,9 +833,32 @@ UT_TEST(original_start_refuses_if_selected_name_changes_during_readback)
 	files_end();
 }
 
+UT_TEST(original_startup_releases_only_its_own_namespace)
+{
+	BackendType saved = MyBackendType;
+	reset();
+	MyBackendType = B_STARTUP;
+	start_fixture_relmap_x = true;
+	UT_ASSERT(cluster_recovery_relmap_namespace_enter());
+	cluster_recovery_relmap_release(0, (Datum)0);
+	UT_ASSERT(start_fixture_relmap_x && !startup_owned_relmap_x);
+	start_fixture_relmap_x = false;
+	UT_ASSERT(cluster_recovery_relmap_namespace_enter());
+	UT_ASSERT(start_fixture_relmap_x && startup_owned_relmap_x);
+	UT_ASSERT(!cluster_recovery_relmap_namespace_enter());
+	UT_ASSERT(exit_callback == cluster_recovery_relmap_release);
+	if (exit_callback) exit_callback(1, (Datum)0);
+	UT_ASSERT(!start_fixture_relmap_x && !startup_owned_relmap_x);
+	cluster_recovery_relmap_release(0, (Datum)0);
+	exit_callback = NULL;
+	startup_relmap_exit_registered = false;
+	MyBackendType = saved;
+}
+
 int main(void)
 {
-	UT_PLAN(23);
+	UT_PLAN(24);
+	UT_RUN(original_startup_releases_only_its_own_namespace);
 	UT_RUN(prepare_holder_error_after_basis_closes_directory_and_preserves_debt);
 	UT_RUN(prepare_rechecks_original_holders_after_both_roots_and_last_basis_read);
 	UT_RUN(prepare_rechecks_original_holders_after_backup_before_primary);

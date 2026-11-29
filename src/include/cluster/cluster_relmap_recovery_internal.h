@@ -11,6 +11,7 @@
  */
 #ifndef CLUSTER_RELMAP_RECOVERY_INTERNAL_H
 #define CLUSTER_RELMAP_RECOVERY_INTERNAL_H
+#include "access/clog.h"
 #include "cluster/cluster_relmap_retention.h"
 #include "cluster/cluster_recovery_file_identity.h"
 
@@ -63,6 +64,25 @@ extern bool cluster_relmap_recovery_transfer(ClusterRelmapRecoveryPins *pins,
 	ClusterRelmapRetentionDirectory *const *targets, uint32 count);
 extern bool cluster_relmap_authority_v2_write_recovery_pending(
 	const ClusterRelmapV2Image *image, ClusterRelmapRecoveryPins *pins);
+
+/* Each value names two canonical, full-file encodings of the saved WAL image.
+ * Index zero is the primary. A cut never establishes transaction status. */
+typedef enum ClusterRelmapDiskCut {
+	RELMAP_CUT_INVALID, RELMAP_CUT_OLD_OLD, RELMAP_CUT_STAGE_OLD,
+	RELMAP_CUT_STAGE_STAGE, RELMAP_CUT_OLD_STAGE, RELMAP_CUT_NEW_STAGE,
+	RELMAP_CUT_NEW_NEW, RELMAP_CUT_NEW_OLD
+} ClusterRelmapDiskCut;
+
+extern ClusterRelmapDiskCut cluster_relmap_recovery_disk_cut(
+	const ClusterRecoveryFileIdentityV2 *, const ClusterRelmapV2Image *);
+extern bool cluster_relmap_recovery_cut_permits(ClusterRelmapDiskCut, XidStatus);
+/* Called under namespace X and MappingLock-X after the original terminal
+ * batch preflight. current() is the no-throw FD/mutation and debt check;
+ * it cannot take CF or MappingLock while the directory is open. */
+struct ClusterRelmapRecoveryTerminalV1;
+extern bool cluster_relmap_recovery_finish_cut(const ClusterRecoveryFileIdentityV2 *,
+	const ClusterRelmapV2Image *, ClusterRelmapDiskCut, const struct ClusterRelmapRecoveryTerminalV1 *,
+	bool (*current)(void *), void *arg);
 
 struct ClusterWalSourceRef;
 struct XLogReaderState;

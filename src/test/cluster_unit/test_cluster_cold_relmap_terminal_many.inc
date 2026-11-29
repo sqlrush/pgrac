@@ -346,3 +346,82 @@ UT_TEST(test_terminal_many_partial_capture_error_keeps_all_debt)
 	UT_ASSERT(!terminal_pins.transferred && terminal_pins.count == terminal_many_count);
 	terminal_many_done();
 }
+
+UT_TEST(test_deferred_cut_uses_original_terminal)
+{
+	for (unsigned scenario = 0; scenario < 4; ++scenario) {
+		bool aborted = scenario == 1 || scenario == 3;
+		ColdRelmapInput *entry;
+		ClusterColdNativeRegistryV2 registry = {0};
+		ClusterControlNativeInventoryV2 inventory = {0};
+		ClusterRelmapV2Image clean = {0};
+		unsigned char bytes[CLUSTER_RELMAP_FILE_SIZE_V2];
+		ClusterColdRelmapTerminalPageV2 *page = calloc(1, sizeof(*page));
+		char path[MAXPGPATH];
+		volatile bool captured = false, panicked = false;
+		managed_namespace_index = 1;
+		managed_wal_birth = 91;
+		terminal_many_setup(2, aborted);
+		entry = &terminal_many_inputs[1];
+		terminal_plan.relmap_inputs = entry;
+		terminal_plan.relmap_count = terminal_plan.relmap_input_capacity = 1;
+		terminal_pins.images[0] = entry->input.staged;
+		terminal_pins.count = terminal_pins.expected = 1;
+		terminal_pins.staged[0] = terminal_pins.attempted[0] = false;
+		terminal_plan.relmap_disk_checked = terminal_plan.relmap_disk_required = true;
+		entry->cut = scenario == 3 ? RELMAP_CUT_NEW_NEW : RELMAP_CUT_OLD_OLD;
+		inventory.info.count = inventory.info.capacity = 1;
+		inventory.info.mode = CLUSTER_NATIVE_FILES_MANAGED_V2;
+		inventory.files = &entry->input.file_identity;
+		registry.inventory = &inventory;
+		terminal_typed.native_registry = &registry;
+		terminal_typed.source_drained[0] = true;
+		clean.identity = entry->input.staged.identity;
+		clean.committed_generation = scenario == 3 ? entry->input.staged.pending_generation : entry->input.staged.committed_generation;
+		clean.committed = scenario == 3 ? entry->input.staged.pending : entry->input.staged.committed;
+		UT_ASSERT(cluster_relmap_file_encode_v2(&entry->input.file_identity, &clean, bytes, sizeof(bytes)));
+		for (int i = 0; i < 2; ++i) {
+			int fd;
+			snprintf(path, sizeof(path), "%s/base/%u/pgrac_relmap_authority%s",
+				test_root, clean.identity.dbid, i ? ".bak" : "");
+			fd = open(path, O_WRONLY | O_TRUNC);
+			UT_ASSERT(fd >= 0 && write(fd, bytes, sizeof(bytes)) == sizeof(bytes));
+			UT_ASSERT_EQ(close(fd), 0);
+		}
+		revoke_on_finish_grant = scenario == 2;
+		test_capture_error_level = true;
+		test_last_error_level = 0;
+		PG_TRY(); { captured = cluster_cold_relmap_pending_terminal_capture_v1(&terminal_typed, terminal_fence); }
+		PG_CATCH(); { panicked = true; }
+		PG_END_TRY();
+		test_capture_error_level = false;
+		revoke_on_finish_grant = false;
+		UT_ASSERT_EQ(captured, scenario < 2);
+		UT_ASSERT_EQ(panicked, scenario == 3);
+		if (panicked)
+			UT_ASSERT_EQ(test_last_error_level, PANIC);
+		if (scenario >= 2) {
+			unsigned char got[CLUSTER_RELMAP_FILE_SIZE_V2];
+			for (int i = 0; i < 2; ++i) {
+				int fd;
+				snprintf(path, sizeof(path), "%s/base/%u/pgrac_relmap_authority%s",
+						 test_root, clean.identity.dbid, i ? ".bak" : "");
+				fd = open(path, O_RDONLY);
+				UT_ASSERT(fd >= 0 && read(fd, got, sizeof(got)) == sizeof(got));
+				UT_ASSERT_EQ(close(fd), 0);
+				UT_ASSERT(memcmp(bytes, got, sizeof(bytes)) == 0);
+			}
+			UT_ASSERT(terminal_plan.relmap_failed && !terminal_pins.transferred);
+		}
+		if (captured) {
+			UT_ASSERT_EQ(entry->settled, aborted ? RELMAP_CUT_OLD_OLD : RELMAP_CUT_NEW_NEW);
+			UT_ASSERT(!terminal_pins.staged[0] && !terminal_pins.transferred);
+			UT_ASSERT(terminal_many_leave());
+			UT_ASSERT(cluster_cold_relmap_pending_terminal_recheck_segment_v2(terminal_start, 0, page));
+			UT_ASSERT_EQ(page->terminal.entries[0].status, aborted ? TRANSACTION_STATUS_ABORTED : TRANSACTION_STATUS_COMMITTED);
+		}
+		terminal_typed.native_registry = NULL;
+		free(page);
+		terminal_many_done();
+	}
+}

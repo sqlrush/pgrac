@@ -1653,6 +1653,29 @@ cold_registry_recheck(ClusterColdTypedV1 *typed, ClusterRecoveryFencePlan *fence
 	return matched && cold_sources_match(typed, fence, deadline);
 }
 
+/* Re-read the captured registry under a narrow CF interval, with the
+ * original replay fences on both sides. Never enter CF from MappingLock. */
+bool
+cold_relmap_registry_current(ClusterColdTypedV1 *typed, ClusterRecoveryFencePlan *fence)
+{
+	volatile bool ok = false;
+	if (!typed || !typed->native_registry || !typed->native_registry->inventory
+		|| LWLockHeldByMe(RelationMappingLock) || cluster_cf_held(ShareLock)
+		|| cluster_cf_held(ExclusiveLock) || !cluster_cold_typed_sources_current_v1(typed, fence))
+		return false;
+	PG_TRY();
+	{
+		ok = cluster_cf_lock(ExclusiveLock) && cluster_cold_typed_native_registry_current_locked_v2(typed);
+	}
+	PG_FINALLY();
+	{
+		if (cluster_cf_unlock_confirmed(ExclusiveLock) != CLUSTER_CF_RELEASE_CONFIRMED)
+			ok = false;
+	}
+	PG_END_TRY();
+	return ok && cluster_cold_typed_sources_current_v1(typed, fence);
+}
+
 /* New control providers may throw. The original episode becomes sticky
  * failed even when its caller catches ERROR, without cancelling publication. */
 static bool
@@ -3404,9 +3427,11 @@ cluster_cold_typed_drop_final_v1(ClusterColdTypedV1 *typed, ClusterRecoveryFence
 }
 
 static void
-cold_reason_append(char *reason, Size reason_size, const char *text)
+cold_ready_refuse(bool *ready, char *reason, Size reason_size, const char *text)
 {
 	Size used = strlen(reason);
+
+	*ready = false;
 
 	(void)snprintf(reason + used, reason_size - used, "%s%s", used > 0 ? "; " : "", text);
 }
@@ -3418,25 +3443,27 @@ cluster_cold_typed_ready_v1(const ClusterColdTypedV1 *typed,
 	uint32 steps;
 	uint32 applied = 0;
 	uint32 i;
+	bool ready = true;
 
 	if (reason == NULL || reason_size == 0)
 		return false;
 	reason[0] = '\0';
 	if (typed == NULL || handshake == NULL || typed->refusal != CLUSTER_COLD_OK
 		|| typed->plan == NULL) {
-		cold_reason_append(reason, reason_size, "no sealed typed cold plan");
+		cold_ready_refuse(&ready, reason, reason_size, "no sealed typed cold plan");
 		return false;
 	}
 	/* A captured WAL intent is still provisional until all registered files
 	 * have been checked together under the original serial set. */
-	if (typed->plan->relmap_recovery && !typed->plan->relmap_recovery->restored)
-		cold_reason_append(reason, reason_size, "managed relmap physical preflight is pending");
+	if (typed->plan->relmap_recovery && !typed->plan->relmap_recovery->restored
+		&& !typed->plan->relmap_disk_required)
+		cold_ready_refuse(&ready, reason, reason_size, "managed relmap physical preflight is pending");
 	if (!handshake->redo_block_hook)
-		cold_reason_append(reason, reason_size, "no typed redo-block consultation (R-A2)");
+		cold_ready_refuse(&ready, reason, reason_size, "no typed redo-block consultation (R-A2)");
 	if (!handshake->participant_census)
-		cold_reason_append(reason, reason_size, "no complete participant census (R-A4)");
+		cold_ready_refuse(&ready, reason, reason_size, "no complete participant census (R-A4)");
 	if (!handshake->side_owners)
-		cold_reason_append(reason, reason_size,
+		cold_ready_refuse(&ready, reason, reason_size,
 						   "no typed side owners or XID/OID/MX/SCN bound merge (R-A5)");
 	/* Required retained history must also have complete capture before replay. */
 	for (i = 0; i < typed->participant_count; i++) {
@@ -3447,27 +3474,27 @@ cluster_cold_typed_ready_v1(const ClusterColdTypedV1 *typed,
 						   (unsigned)typed->participants[i].thread_id,
 						   (unsigned)typed->side_capture_detail[i],
 						   LSN_FORMAT_ARGS(typed->side_capture_read_rec_ptr[i]));
-			cold_reason_append(reason, reason_size, text);
+			cold_ready_refuse(&ready, reason, reason_size, text);
 		}
 	}
 	if (!handshake->completion_publish)
-		cold_reason_append(reason, reason_size, "no recovery completion publication (R-A7)");
+		cold_ready_refuse(&ready, reason, reason_size, "no recovery completion publication (R-A7)");
 	if (!handshake->restartpoint_hold)
-		cold_reason_append(reason, reason_size,
+		cold_ready_refuse(&ready, reason, reason_size,
 						   "no restartpoint hold while the cold cut is replayed (R-A9)");
 	if (cluster_cold_plan_space_relation_count_v1(typed->plan) > 0 && !handshake->space_owner) {
 		char text[96];
 
 		(void)snprintf(text, sizeof(text), "%u SPACE relations need the cold SPACE owner (R-A11)",
 					   cluster_cold_plan_space_relation_count_v1(typed->plan));
-		cold_reason_append(reason, reason_size, text);
+		cold_ready_refuse(&ready, reason, reason_size, text);
 	}
 	steps = cluster_cold_plan_step_count_v1(typed->plan);
 	for (i = 0; i < steps; i++) {
 		ClusterColdStepV1 step;
 
 		if (!cluster_cold_plan_step_v1(typed->plan, i, &step)) {
-			cold_reason_append(reason, reason_size, "unusable plan step");
+			cold_ready_refuse(&ready, reason, reason_size, "unusable plan step");
 			return false;
 		}
 		if (!step.all_skip)
@@ -3478,9 +3505,9 @@ cluster_cold_typed_ready_v1(const ClusterColdTypedV1 *typed,
 
 		(void)snprintf(text, sizeof(text), "%u page records need the redo-block consultation",
 					   applied);
-		cold_reason_append(reason, reason_size, text);
+		cold_ready_refuse(&ready, reason, reason_size, text);
 	}
-	return reason[0] == '\0';
+	return ready;
 }
 
 /* Read the already completed original episode before publication. No new

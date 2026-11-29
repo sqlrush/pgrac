@@ -466,7 +466,8 @@ UT_TEST(managed_missing_copy_and_unstaged_publish_never_repair_or_advance)
 int
 main(void)
 {
-	UT_PLAN(24);
+	UT_PLAN(26);
+	UT_RUN(interrupted_forward_repair_reopens_at_exact_primary);
 	UT_RUN(original_path_reads_and_syncs_complete_registered_pair);
 	UT_RUN(checkpoint_late_lock_or_close_failure_keeps_output_private);
 	UT_RUN(old_format_and_wrong_registration_never_fall_back);
@@ -491,6 +492,7 @@ main(void)
 	UT_RUN(managed_replay_requires_original_serialization_and_sync);
 	UT_RUN(managed_replay_partial_failures_keep_debt_and_refuse_retry);
 	UT_RUN(managed_replay_rechecks_whole_original_input_before_each_install);
+	UT_RUN(terminal_repair_respects_primary_first_crash_cuts);
 	UT_DONE();
 	return ut_failed_count ? 1 : 0;
 }

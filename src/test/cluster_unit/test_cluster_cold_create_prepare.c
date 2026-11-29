@@ -363,8 +363,14 @@ UT_TEST(original_prepare_binds_managed_update_to_saved_birth_and_writer)
 		UT_ASSERT_EQ(entry->input.staged.pending_owner.node, 1);
 		UT_ASSERT_EQ(rf_side_online_plan_relmap_count_v1(typed->side_plans[1], &typed->sources[1]), 1);
 	}
-	UT_ASSERT(!cluster_cold_typed_ready_v1(typed, &wired, reason, sizeof(reason)));
-	UT_ASSERT(strstr(reason, "physical preflight") != NULL);
+	UT_ASSERT(cluster_cold_typed_ready_v1(typed, &wired, reason, sizeof(reason)));
+	{
+		ClusterColdHandshakeV1 incomplete = wired;
+		char tiny[1];
+		incomplete.side_owners = false;
+		UT_ASSERT(!cluster_cold_typed_ready_v1(typed, &incomplete, tiny, sizeof(tiny)));
+		UT_ASSERT_EQ(tiny[0], 0);
+	}
 	UT_ASSERT(cluster_cold_plan_relmap_recovery_held_v1(typed->plan));
 	if (typed->plan->relmap_recovery) {
 		ClusterRelmapRecoveryPins *pins = typed->plan->relmap_recovery;

@@ -41,6 +41,7 @@
 #include "cluster/cluster_relmap_lock.h"
 #include "cluster/cluster_relmap_retention.h"
 #include "cluster/cluster_relmap_recovery_internal.h"
+#include "cluster/cluster_relmap_recovery.h"
 #include "cluster/cluster_wal_source.h"
 #include "miscadmin.h"
 #include "replication/origin.h"
@@ -735,6 +736,8 @@ typedef struct RelmapManagedWriteGuard {
 	const ClusterRecoveryFileIdentityV2 *identity;
 	const unsigned char *bytes;
 	const RelmapManagedReplayGuard *replay;
+	bool (*terminal_current)(void *);
+	void *terminal_arg;
 } RelmapManagedWriteGuard;
 
 static bool
@@ -745,6 +748,8 @@ relmap_managed_write_current(const RelmapManagedWriteGuard *guard)
 		&& LWLockHeldByMe(RelationMappingLock)
 		&& cluster_relmap_file_decode_v2(guard->bytes, CLUSTER_RELMAP_FILE_SIZE_V2,
 			guard->identity, &checked)
+		&& (!guard->terminal_current || (LWLockHeldByMeInMode(RelationMappingLock, LW_EXCLUSIVE)
+			&& guard->terminal_current(guard->terminal_arg)))
 		&& (guard->replay == NULL
 			|| relmap_managed_replay_current(guard->replay, guard->identity, guard->bytes)));
 }
@@ -879,6 +884,114 @@ relmap_v2_store_pair(const RelmapV2Directory *dirs, const ClusterRelmapV2Namespa
 		   && relmap_v2_same_inode(&final[1].stat, &copies[1].stat)
 		   && memcmp(final[0].bytes, bytes, CLUSTER_RELMAP_V2_FILE_SIZE) == 0
 		   && memcmp(final[1].bytes, bytes, CLUSTER_RELMAP_V2_FILE_SIZE) == 0;
+}
+
+/* Compare both full envelopes, including the original file birth and each
+ * byte of both maps. This recovery-only reader also recognizes NEW/OLD, the
+ * cut after the primary rename in a direct OLD/OLD -> NEW/NEW repair. */
+typedef struct RelmapCutImages {
+	unsigned char old[CLUSTER_RELMAP_FILE_SIZE_V2];
+	unsigned char staged[CLUSTER_RELMAP_FILE_SIZE_V2];
+	unsigned char next[CLUSTER_RELMAP_FILE_SIZE_V2];
+} RelmapCutImages;
+
+static ClusterRelmapDiskCut
+relmap_cut_read(const RelmapV2Directory *dirs, const ClusterRecoveryFileIdentityV2 *id,
+	const ClusterRelmapV2Image *staged, RelmapV2Copy copies[2], RelmapCutImages *bytes)
+{
+	ClusterRelmapV2Image clean = {0};
+	const size_t len = sizeof(bytes->old);
+	const unsigned char *p = copies[0].bytes, *b = copies[1].bytes;
+	clean.identity = staged->identity;
+	clean.committed_generation = staged->committed_generation;
+	clean.committed = staged->committed;
+	if (!staged->pending_generation || !cluster_relmap_file_encode_v2(id, staged, bytes->staged, len)
+		|| !cluster_relmap_file_encode_v2(id, &clean, bytes->old, len))
+		return RELMAP_CUT_INVALID;
+	clean.committed_generation = staged->pending_generation;
+	clean.committed = staged->pending;
+	if (!cluster_relmap_file_encode_v2(id, &clean, bytes->next, len)
+		|| !relmap_v2_read_copy(dirs->map, 0, &copies[0])
+		|| !relmap_v2_read_copy(dirs->map, 1, &copies[1])
+		|| !relmap_v2_dirs_current(dirs) || !relmap_managed_copies_safe(dirs, copies))
+		return RELMAP_CUT_INVALID;
+	if (!memcmp(b, bytes->old, len)) {
+		if (!memcmp(p, bytes->old, len)) return RELMAP_CUT_OLD_OLD;
+		if (!memcmp(p, bytes->staged, len)) return RELMAP_CUT_STAGE_OLD;
+		if (!memcmp(p, bytes->next, len)) return RELMAP_CUT_NEW_OLD;
+	} else if (!memcmp(b, bytes->staged, len)) {
+		if (!memcmp(p, bytes->old, len)) return RELMAP_CUT_OLD_STAGE;
+		if (!memcmp(p, bytes->staged, len)) return RELMAP_CUT_STAGE_STAGE;
+		if (!memcmp(p, bytes->next, len)) return RELMAP_CUT_NEW_STAGE;
+	} else if (!memcmp(b, bytes->next, len) && !memcmp(p, bytes->next, len))
+		return RELMAP_CUT_NEW_NEW;
+	return RELMAP_CUT_INVALID;
+}
+
+ClusterRelmapDiskCut
+cluster_relmap_recovery_disk_cut(const ClusterRecoveryFileIdentityV2 *id, const ClusterRelmapV2Image *image)
+{
+	RelmapV2Directory dirs;
+	RelmapV2Copy copies[2];
+	RelmapCutImages bytes;
+	ClusterRelmapDiskCut cut = RELMAP_CUT_INVALID;
+	if (!id || !image || !enableFsync || !cluster_relmap_authority_x_held()
+		|| !LWLockHeldByMe(RelationMappingLock))
+		return cut;
+	if (relmap_v2_open_dirs(&image->identity, &dirs))
+		cut = relmap_cut_read(&dirs, id, image, copies, &bytes);
+	return relmap_v2_close_dirs(&dirs) && enableFsync && cluster_relmap_authority_x_held()
+		&& LWLockHeldByMe(RelationMappingLock) ? cut : RELMAP_CUT_INVALID;
+}
+
+bool
+cluster_relmap_recovery_cut_permits(ClusterRelmapDiskCut cut, XidStatus status)
+{
+	if (status != TRANSACTION_STATUS_COMMITTED && status != TRANSACTION_STATUS_ABORTED)
+		return false;
+	switch (cut) {
+		case RELMAP_CUT_OLD_OLD:
+		case RELMAP_CUT_STAGE_OLD: return true;
+		case RELMAP_CUT_OLD_STAGE: return status == TRANSACTION_STATUS_ABORTED;
+		case RELMAP_CUT_NEW_STAGE:
+		case RELMAP_CUT_NEW_OLD:
+		case RELMAP_CUT_NEW_NEW: return status == TRANSACTION_STATUS_COMMITTED;
+		default: return false;
+	}
+}
+
+bool
+cluster_relmap_recovery_finish_cut(const ClusterRecoveryFileIdentityV2 *id, const ClusterRelmapV2Image *image,
+	ClusterRelmapDiskCut expected, const ClusterRelmapRecoveryTerminalV1 *terminal,
+	bool (*current)(void *), void *arg)
+{
+	RelmapV2Directory dirs;
+	RelmapV2Copy copies[2];
+	RelmapCutImages bytes;
+	ClusterRelmapFilePairV2 final;
+	RelmapManagedWriteGuard guard = {id, NULL, NULL, current, arg};
+	const size_t len = sizeof(bytes.old);
+	bool ok = false;
+	if (!id || !image || !current || !terminal || terminal->top_full_xid != image->pending_owner.top_full_xid
+		|| terminal->terminal_start < image->pending_owner.wal_end
+		|| terminal->terminal_end <= terminal->terminal_start || terminal->terminal_end > terminal->source_cut
+		|| !cluster_relmap_recovery_cut_permits(expected, terminal->status)
+		|| !enableFsync || !cluster_relmap_authority_x_held() || !LWLockHeldByMeInMode(RelationMappingLock, LW_EXCLUSIVE)
+		|| !current(arg))
+		return false;
+	guard.bytes = terminal->status == TRANSACTION_STATUS_COMMITTED ? bytes.next : bytes.old;
+	if (relmap_v2_open_dirs(&image->identity, &dirs)
+		&& relmap_cut_read(&dirs, id, image, copies, &bytes) == expected) {
+		ok = true;
+		for (int i = 0; i < 2 && ok; ++i)
+			if (memcmp(copies[i].bytes, guard.bytes, len))
+				ok = relmap_v2_install(&dirs, i, guard.bytes, len, copies, &guard);
+		ok = ok && relmap_managed_write_current(&guard)
+			&& cluster_relmap_file_pair_checkpoint_v2(dirs.map, id, &final)
+			&& relmap_v2_dirs_current(&dirs) && !memcmp(final.bytes[0], guard.bytes, len)
+			&& !memcmp(final.bytes[1], guard.bytes, len);
+	}
+	return relmap_v2_close_dirs(&dirs) && ok && relmap_managed_write_current(&guard);
 }
 
 static bool

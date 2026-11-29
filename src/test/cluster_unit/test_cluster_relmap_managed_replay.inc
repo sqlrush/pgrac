@@ -253,3 +253,96 @@ UT_TEST(managed_replay_rechecks_whole_original_input_before_each_install)
 		cleanup();
 	}
 }
+
+#include "cluster/cluster_relmap_recovery.h"
+
+static ClusterRelmapRecoveryTerminalV1
+cut_terminal(XidStatus status)
+{
+	ClusterRelmapRecoveryTerminalV1 result = {0};
+	result.status = status;
+	result.top_full_xid = replay_image.pending_owner.top_full_xid;
+	result.terminal_start = replay_image.pending_owner.wal_end;
+	result.terminal_end = result.source_cut = result.terminal_start + 64;
+	return result;
+}
+
+static bool
+cut_custody_current(void *arg)
+{
+	return arg == &replay_pins && cluster_relmap_recovery_check(&replay_pins, &replay_image);
+}
+
+UT_TEST(terminal_repair_respects_primary_first_crash_cuts)
+{
+	/* 0 = original clean, 1 = staged, 2 = committed clean. */
+	const int writes_expected[3][3][2] = {
+		{{0,2}, {1,-1}, {-1,-1}},
+		{{1,2}, {-1,-1}, {-1,-1}},
+		{{-1,1}, {-1,1}, {-1,0}}
+	};
+	for (int primary = 0; primary < 3; ++primary)
+		for (int backup = 0; backup < 3; ++backup)
+			for (int commit = 0; commit <= 1; ++commit) {
+				ClusterRecoveryFileIdentityV2 id;
+				ClusterRelmapFilePairV2 result;
+				ClusterRelmapDiskCut cut;
+				ClusterRelmapRecoveryTerminalV1 terminal;
+				ClusterRelmapV2Image images[3];
+				unsigned char bytes[3][CLUSTER_RELMAP_FILE_SIZE_V2];
+				int replacements = writes_expected[primary][backup][commit];
+				managed_replay_setup(&id);
+				memset(images, 0, sizeof(images));
+				images[1] = replay_image;
+				images[0].identity = images[2].identity = replay_image.identity;
+				images[0].committed = replay_image.committed;
+				images[0].committed_generation = replay_image.committed_generation;
+				images[2].committed = replay_image.pending;
+				images[2].committed_generation = replay_image.pending_generation;
+				for (int i = 0; i < 3; ++i)
+					UT_ASSERT(cluster_relmap_file_encode_v2(&id, &images[i], bytes[i], sizeof(bytes[i])));
+				write_copy(0, bytes[primary], sizeof(bytes[0]));
+				write_copy(1, bytes[backup], sizeof(bytes[0]));
+				cut = cluster_relmap_recovery_disk_cut(&id, &replay_image);
+				terminal = cut_terminal(commit ? TRANSACTION_STATUS_COMMITTED : TRANSACTION_STATUS_ABORTED);
+				UT_ASSERT_EQ(cluster_relmap_recovery_finish_cut(&id, &replay_image, cut,
+					&terminal, cut_custody_current, &replay_pins), replacements >= 0);
+				UT_ASSERT_EQ(renames, Max(0, replacements));
+				if (replacements >= 0) {
+					UT_ASSERT(file_syncs >= 2 && dir_syncs >= 1);
+					UT_ASSERT(cluster_relmap_authority_managed_read_v2(&id, &result));
+					UT_ASSERT(memcmp(result.bytes[0], bytes[commit ? 2 : 0], sizeof(bytes[0])) == 0);
+					UT_ASSERT(memcmp(result.bytes[1], bytes[commit ? 2 : 0], sizeof(bytes[0])) == 0);
+				}
+				cleanup();
+			}
+}
+
+UT_TEST(interrupted_forward_repair_reopens_at_exact_primary)
+{
+	ClusterRecoveryFileIdentityV2 id;
+	ClusterRelmapDiskCut cut;
+	ClusterRelmapRecoveryTerminalV1 committed, aborted;
+	managed_replay_setup(&id);
+	committed = cut_terminal(TRANSACTION_STATUS_COMMITTED);
+	aborted = cut_terminal(TRANSACTION_STATUS_ABORTED);
+	cut = cluster_relmap_recovery_disk_cut(&id, &replay_image);
+	UT_ASSERT_EQ(cut, RELMAP_CUT_OLD_OLD);
+	fail_rename = 2;
+	UT_ASSERT(!cluster_relmap_recovery_finish_cut(&id, &replay_image, cut,
+		&committed, cut_custody_current, &replay_pins));
+	reset_io(); managed_locks();
+	cut = cluster_relmap_recovery_disk_cut(&id, &replay_image);
+	UT_ASSERT_EQ(cut, RELMAP_CUT_NEW_OLD);
+	UT_ASSERT(!cluster_relmap_recovery_finish_cut(&id, &replay_image, cut,
+		&aborted, cut_custody_current, &replay_pins));
+	UT_ASSERT(!cluster_relmap_recovery_finish_cut(&id, &replay_image, RELMAP_CUT_OLD_OLD,
+		&committed, cut_custody_current, &replay_pins));
+	UT_ASSERT_EQ(renames, 0);
+	UT_ASSERT(cluster_relmap_recovery_finish_cut(&id, &replay_image, cut,
+		&committed, cut_custody_current, &replay_pins));
+	UT_ASSERT_EQ(renames, 1);
+	UT_ASSERT_EQ(cluster_relmap_recovery_disk_cut(&id, &replay_image), RELMAP_CUT_NEW_NEW);
+	UT_ASSERT(!replay_pins.staged[0] && !replay_pins.transferred);
+	cleanup();
+}

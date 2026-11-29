@@ -142,7 +142,8 @@ static bool
 relmap_entry_pin(const ClusterColdPlanV1 *plan, const ColdRelmapInput *entry, bool staged)
 {
 	if (plan->relmap_recovery != NULL)
-		return staged ? cluster_relmap_recovery_check_staged(plan->relmap_recovery, &entry->input.staged)
+		return staged && (entry->cut == RELMAP_CUT_INVALID || entry->cut == RELMAP_CUT_STAGE_STAGE)
+			? cluster_relmap_recovery_check_staged(plan->relmap_recovery, &entry->input.staged)
 			: cluster_relmap_recovery_check(plan->relmap_recovery, &entry->input.staged);
 	/* Producer snapshots already armed the original pin before pass-1.
 	 * Legacy explicit declarations retain their original stage transition. */
@@ -183,8 +184,8 @@ relmap_mapping_enter(LWLockMode mode, bool allow_held, bool *acquired)
 }
 
 static bool
-relmap_managed_pair_read(const ClusterColdRelmapInputV1 *input,
-						 bool allow_held, ClusterRelmapFilePairV2 *pair)
+relmap_managed_pair_read(const ClusterRecoveryFileIdentityV2 *id,
+						 bool allow_held, bool sync, ClusterRelmapFilePairV2 *pair)
 {
 	bool acquired, ok;
 
@@ -193,7 +194,8 @@ relmap_managed_pair_read(const ClusterColdRelmapInputV1 *input,
 	PG_TRY();
 	{
 		ok = enableFsync && cluster_relmap_authority_x_held()
-			&& cluster_relmap_authority_managed_read_v2(&input->file_identity, pair)
+			&& (sync ? cluster_relmap_authority_managed_checkpoint_v2(id, pair)
+					 : cluster_relmap_authority_managed_read_v2(id, pair))
 			&& enableFsync && cluster_relmap_authority_x_held();
 	}
 	PG_CATCH();
@@ -210,6 +212,90 @@ relmap_managed_pair_read(const ClusterColdRelmapInputV1 *input,
 	return ok;
 }
 
+
+static ClusterRelmapDiskCut
+relmap_read_cut(const ClusterColdRelmapInputV1 *input, bool allow_held)
+{
+	bool acquired;
+	ClusterRelmapDiskCut cut = RELMAP_CUT_INVALID;
+	if (!relmap_mapping_enter(LW_SHARED, allow_held, &acquired))
+		return cut;
+	PG_TRY();
+	{
+		cut = cluster_relmap_recovery_disk_cut(&input->file_identity, &input->staged);
+	}
+	PG_CATCH();
+	{
+		if (acquired) { HOLD_INTERRUPTS(); LWLockRelease(RelationMappingLock); }
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	if (acquired) LWLockRelease(RelationMappingLock);
+	return cut;
+}
+
+static bool
+relmap_disk_inventory(ClusterColdTypedV1 *typed, struct ClusterRecoveryFencePlan *fence, bool bind)
+{
+	ClusterColdPlanV1 *plan = typed->plan;
+	const ClusterControlNativeInventoryV2 *inventory;
+	uint32 matched = 0;
+	if (!cold_relmap_inputs_bounded(plan) || !typed->native_registry || !typed->native_registry->inventory)
+		return false;
+	if (!cluster_relmap_authority_x_held() || !cold_relmap_registry_current(typed, fence))
+		return false;
+	inventory = typed->native_registry->inventory;
+	for (uint64 i = 0; i < inventory->info.count; ++i) {
+		const ClusterRecoveryFileIdentityV2 *id = &inventory->files[i];
+		ColdRelmapInput *entry = NULL;
+		uint8 birth[CLUSTER_RECOVERY_IDENTITY_REFERENCE_V2_BYTES];
+		if (id->kind != CLUSTER_RECOVERY_FILE_RELMAP_V2) continue;
+		if (!cluster_recovery_file_identity_encode_v2(id, birth, sizeof(birth))) return false;
+		for (uint32 j = 0; j < plan->relmap_count; ++j) {
+			ColdRelmapInput *candidate = &plan->relmap_inputs[j];
+			if (cluster_recovery_file_identity_matches_v2(birth, sizeof(birth), &candidate->input.file_identity)) {
+				if (entry) return false;
+				entry = candidate;
+			}
+		}
+		if (entry) {
+			ClusterRelmapDiskCut cut;
+			if ((bind && entry->cut != RELMAP_CUT_INVALID) || !entry->captured
+				|| !relmap_current(typed, fence, &entry->input)
+				|| !relmap_side_matches(typed, &entry->input, NULL))
+				return false;
+			cut = relmap_read_cut(&entry->input, false);
+			if (cut == RELMAP_CUT_INVALID || (!bind && cut != entry->cut)) return false;
+			if (bind) entry->cut = cut;
+			++matched;
+		} else {
+			ClusterRelmapFilePairV2 pair;
+			if (!relmap_managed_pair_read(id, false, false, &pair) || pair.view.has_pending
+				|| memcmp(pair.bytes[0], pair.bytes[1], sizeof(pair.bytes[0])))
+				return false;
+		}
+	}
+	return matched == plan->relmap_count && cold_relmap_registry_current(typed, fence);
+}
+
+bool
+cold_relmap_disk_preflight(ClusterColdTypedV1 *typed, struct ClusterRecoveryFencePlan *fence)
+{
+	ClusterColdPlanV1 *plan = typed->plan;
+	if (!plan->relmap_disk_required) return true;
+	if (plan->relmap_disk_checked || plan->relmap_failed) return false;
+	plan->relmap_failed = true;
+	if (!relmap_disk_inventory(typed, fence, true)) return false;
+	if (plan->relmap_count) {
+		if (!plan->relmap_recovery || plan->relmap_recovery->count != plan->relmap_count
+			|| plan->relmap_recovery->expected != plan->relmap_count || plan->relmap_recovery->restored)
+			return false;
+		plan->relmap_recovery->restored = true;
+	}
+	plan->relmap_disk_checked = true;
+	plan->relmap_failed = false;
+	return true;
+}
 
 ClusterColdDetailV1
 cluster_cold_plan_relmap_from_wal_v1(ClusterColdPlanV1 *plan,
@@ -354,6 +440,14 @@ cold_relmap_retain_scanned_batch(ClusterColdTypedV1 *typed)
 		|| plan->relmap_failed || plan->relmap_recovery || !cold_relmap_inputs_bounded(plan)
 		|| typed->replay_count > CLUSTER_COLD_MAX_PARTICIPANTS)
 		return CLUSTER_COLD_STATE;
+	if (!typed->native_registry || !typed->native_registry->inventory
+		|| (typed->native_registry->inventory->info.count && !typed->native_registry->inventory->files)
+		|| typed->native_registry->inventory->info.count > typed->native_registry->inventory->info.capacity)
+		return CLUSTER_COLD_SOURCE_GAP;
+	if (typed->native_registry->inventory->info.mode == CLUSTER_NATIVE_FILES_MANAGED_V2)
+		for (uint64 i = 0; i < typed->native_registry->inventory->info.count; ++i)
+			if (typed->native_registry->inventory->files[i].kind == CLUSTER_RECOVERY_FILE_RELMAP_V2)
+				plan->relmap_disk_required = true;
 	if (!plan->relmap_count)
 		return CLUSTER_COLD_OK;
 	/* Check each sealed source's complete witness set once. This cannot
@@ -436,7 +530,7 @@ cluster_cold_plan_relmap_from_recovery_wal_v1(ClusterColdPlanV1 *plan,
 			bool managed = inputs[i].frame.info == XLOG_RELMAP_UPDATE_V2;
 			if (managed) {
 				ClusterRelmapFilePairV2 pair;
-				ok = relmap_managed_pair_read(&inputs[i], true, &pair);
+				ok = relmap_managed_pair_read(&inputs[i].file_identity, true, false, &pair);
 				if (ok) base = pair.view;
 			} else
 				ok = cluster_relmap_authority_x_held()
@@ -516,13 +610,23 @@ relmap_staged_recheck(const ClusterColdRelmapInputV1 *input, bool allow_held_map
 	if (input->frame.info != XLOG_RELMAP_UPDATE_V2)
 		return cluster_relmap_authority_v2_check_staged(&input->staged);
 	return cluster_relmap_file_encode_v2(&input->file_identity, &input->staged, bytes, sizeof(bytes))
-		&& relmap_managed_pair_read(input, allow_held_mapping, &pair)
+		&& relmap_managed_pair_read(&input->file_identity, allow_held_mapping, false, &pair)
 		&& memcmp(pair.bytes[0], bytes, sizeof(bytes)) == 0
 		&& memcmp(pair.bytes[1], bytes, sizeof(bytes)) == 0;
 }
 
 static bool
-relmap_managed_stage(const ClusterColdRelmapInputV1 *input, XLogReaderState *reader,
+relmap_entry_recheck(const ColdRelmapInput *entry, bool allow_held)
+{
+	if (entry->cut == RELMAP_CUT_INVALID)
+		return relmap_staged_recheck(&entry->input, allow_held);
+	return relmap_read_cut(&entry->input, allow_held) ==
+		(entry->settled == RELMAP_CUT_INVALID ? entry->cut : entry->settled);
+}
+
+static bool
+relmap_managed_stage(ClusterColdTypedV1 *typed, struct ClusterRecoveryFencePlan *fence,
+					 const ClusterColdRelmapInputV1 *input, XLogReaderState *reader,
 					 ClusterRelmapRecoveryPins *pins)
 {
 	bool acquired, ok;
@@ -531,7 +635,9 @@ relmap_managed_stage(const ClusterColdRelmapInputV1 *input, XLogReaderState *rea
 		return false;
 	PG_TRY();
 	{
-		ok = cluster_relmap_authority_managed_replay_v2(&input->file_identity,
+		/* The original fence may have changed while MappingLock was queued. */
+		ok = relmap_current(typed, fence, input)
+			&& cluster_relmap_authority_managed_replay_v2(&input->file_identity,
 			&input->staged, &input->source, reader, pins)
 			&& relmap_staged_recheck(input, true);
 	}
@@ -588,10 +694,21 @@ cluster_cold_typed_relmap_record_v1(ClusterColdTypedV1 *typed,
 			&& cold_relmap_record_matches(input, reader)
 			&& cluster_relmap_v2_encode(&input->staged, encoded, sizeof(encoded)) == CLUSTER_RELMAP_V2_VALID
 			&& relmap_entry_pin(plan, entry, entry->applied)) {
-			if (entry->applied)
+			if (plan->relmap_disk_required) {
+				ok = plan->relmap_disk_checked && entry->cut != RELMAP_CUT_INVALID
+					&& relmap_entry_recheck(entry, true);
+				if (ok && !entry->applied && entry->cut == RELMAP_CUT_STAGE_STAGE) {
+					ClusterRelmapFilePairV2 synced;
+					/* Only synced, exact staged files may issue the original staged receipt. */
+					ok = cluster_relmap_recovery_stage_start(plan->relmap_recovery, &input->staged)
+						&& relmap_managed_pair_read(&input->file_identity, true, true, &synced)
+						&& relmap_entry_recheck(entry, true)
+						&& cluster_relmap_recovery_stage_finish(plan->relmap_recovery, &input->staged);
+				}
+			} else if (entry->applied)
 				ok = relmap_staged_recheck(input, true);
 			else if (input->frame.info == XLOG_RELMAP_UPDATE_V2)
-				ok = relmap_managed_stage(input, reader, plan->relmap_recovery);
+				ok = relmap_managed_stage(typed, fence, input, reader, plan->relmap_recovery);
 			else if (cluster_relmap_authority_v2_read(&input->staged.identity, &base)
 					== CLUSTER_RELMAP_V2_PAIR_VALID && !base.has_pending
 				&& base.committed_generation == input->staged.committed_generation
@@ -646,7 +763,7 @@ relmap_ready(ClusterColdTypedV1 *typed, struct ClusterRecoveryFencePlan *fence, 
 		const ClusterColdRelmapInputV1 *input = &entry->input;
 		ok = relmap_current(typed, fence, input) && relmap_side_matches(typed, input, NULL)
 			&& relmap_entry_pin(plan, entry, true)
-			&& relmap_staged_recheck(input, true)
+			&& relmap_entry_recheck(entry, true)
 			&& relmap_current(typed, fence, input) && relmap_entry_pin(plan, entry, true)
 			&& relmap_side_matches(typed, input, NULL);
 	}
@@ -828,14 +945,16 @@ relmap_replay_recheck(const struct ClusterRecoveryStartV1 *start, bool pending_o
 			/* Complete the original batch preflight before opening any file. */
 			for (uint32 i = 0; i < check.count && ok; ++i) {
 				const ColdRelmapInput *entry = &check.saved[i];
-				ok = cold_relmap_inputs_valid(check.plan, &entry->input, 1) == CLUSTER_COLD_OK
+				ok = (entry->cut == RELMAP_CUT_INVALID || entry->cut == RELMAP_CUT_STAGE_STAGE
+					|| entry->settled == RELMAP_CUT_NEW_NEW || entry->settled == RELMAP_CUT_OLD_OLD)
+					&& cold_relmap_inputs_valid(check.plan, &entry->input, 1) == CLUSTER_COLD_OK
 					&& relmap_side_matches(check.typed, &entry->input, NULL)
 					&& relmap_entry_pin(check.plan, entry, true);
 			}
 			for (uint32 i = 0; i < check.count && ok; ++i) {
 				const ColdRelmapInput *entry = &check.saved[i];
 				ok = relmap_recheck_current(&check) && relmap_entry_pin(check.plan, entry, true)
-					&& relmap_staged_recheck(&entry->input, false)
+					&& relmap_entry_recheck(entry, false)
 					&& relmap_recheck_current(&check) && relmap_entry_pin(check.plan, entry, true)
 					&& relmap_side_matches(check.typed, &entry->input, NULL);
 			}
@@ -946,6 +1065,9 @@ relmap_terminal_digest(ColdRelmapTerminal *receipt)
 			&& pg_cryptohash_update(ctx, (const uint8 *)&in->source, sizeof(in->source)) >= 0
 			&& pg_cryptohash_update(ctx, (const uint8 *)&in->frame, sizeof(in->frame)) >= 0
 			&& pg_cryptohash_update(ctx, encoded, len) >= 0
+			&& (entry->input.cut == RELMAP_CUT_INVALID
+				|| (pg_cryptohash_update(ctx, (const uint8 *)&entry->input.cut, sizeof(entry->input.cut)) >= 0
+					&& pg_cryptohash_update(ctx, (const uint8 *)&entry->input.settled, sizeof(entry->input.settled)) >= 0))
 			&& pg_cryptohash_update(ctx, (const uint8 *)&entry->native.terminal,
 				sizeof(entry->native.terminal)) >= 0;
 	}
@@ -1115,6 +1237,104 @@ relmap_episode_visit(void *arg, ClusterUndoRecoveryCheckpointVisitorV1 visitor, 
 		&& relmap_episode_current(arg, NULL);
 }
 
+typedef struct RelmapFinishProof {
+	const ColdRelmapTerminal *receipt;
+	const ColdRelmapTerminalEntry *entry;
+	const ClusterRecoverySerialGuard *held_serial;
+	ClusterRecoverySerialGuard serial;
+} RelmapFinishProof;
+
+/* Called between the physical installs. Only process-local originals and
+ * the retained CLOG descriptor/mutation generation may be checked here. */
+static bool
+relmap_finish_current(void *arg)
+{
+	const RelmapFinishProof *proof = arg;
+	const ColdRelmapTerminal *receipt = proof->receipt;
+	const ColdRelmapTerminalEntry *entry = proof->entry;
+	const ClusterColdRelmapInputV1 *input = &entry->input.input;
+	return receipt->pid == getpid() && receipt->typed->plan == receipt->plan
+		&& receipt->plan->relmap_terminal == receipt && receipt->failed && !receipt->sealed
+		&& proof->held_serial && proof->held_serial->held && !proof->held_serial->release_uncertain
+		&& !memcmp(proof->held_serial, &proof->serial, sizeof(proof->serial))
+		&& entry->native.scope_serial == proof->serial.lock_request.request_id
+		&& receipt->plan->relmap_disk_checked && receipt->plan->relmap_failed
+		&& receipt->typed->refusal == CLUSTER_COLD_OK && receipt->pins == receipt->plan->relmap_recovery
+		&& cluster_relmap_recovery_check(receipt->pins, &input->staged)
+		&& entry->native.terminal.top_full_xid == input->staged.pending_owner.top_full_xid
+		&& !memcmp(&entry->native.selected.source, &input->source, sizeof(input->source))
+		&& cluster_clog_native_terminal_current_v1(entry->native.held);
+}
+
+static bool
+relmap_finish_proof(RelmapFinishProof *proof, struct ClusterRecoveryFencePlan *fence)
+{
+	ClusterThreadRecoveryAuthorityV1 current;
+	if (!cluster_cold_typed_terminal_authority_v1(proof->receipt->typed, fence,
+			proof->entry->input.input.participant, &current) || !current.serial_guard)
+		return false;
+	proof->held_serial = current.serial_guard;
+	proof->serial = *current.serial_guard;
+	return relmap_finish_current(proof);
+}
+
+static bool
+relmap_settle_cuts(ColdRelmapTerminal *receipt, struct ClusterRecoveryFencePlan *fence)
+{
+	if (!receipt->plan->relmap_disk_required)
+		return true;
+	for (uint32 p = 0; p < receipt->replay_count; ++p)
+		if (!receipt->typed->source_drained[p]) return false;
+	if (!receipt->plan->relmap_disk_checked || !relmap_disk_inventory(receipt->typed, fence, false))
+		return false;
+	/* No overwrite until every held terminal, physical pair and source in
+	 * the batch has been checked. In particular a late polarity conflict
+	 * cannot leave a valid prefix installed. */
+	for (uint32 i = 0; i < receipt->count; ++i) {
+		ColdRelmapTerminalEntry *entry = &receipt->entries[i];
+		ClusterRelmapDiskCut cut = entry->input.cut;
+		RelmapFinishProof proof = {receipt, entry};
+		if (!relmap_finish_proof(&proof, fence))
+			return false;
+		if (cut != RELMAP_CUT_STAGE_STAGE && !cluster_relmap_recovery_cut_permits(cut, entry->native.terminal.status))
+			ereport(PANIC, (errmsg("recovered relation mapping files contradict the transaction outcome")));
+	}
+	for (uint32 i = 0; i < receipt->count; ++i) {
+		ColdRelmapTerminalEntry *entry = &receipt->entries[i];
+		const ClusterColdRelmapInputV1 *input = &entry->input.input;
+		XidStatus status = entry->native.terminal.status;
+		RelmapFinishProof proof = {receipt, entry};
+		bool acquired, ok;
+		if (entry->input.cut == RELMAP_CUT_STAGE_STAGE)
+			continue;
+		if (!relmap_finish_proof(&proof, fence) || !relmap_terminal_inputs(receipt)
+			|| !relmap_mapping_enter(LW_EXCLUSIVE, false, &acquired))
+			return false;
+		PG_TRY();
+		{
+			ok = relmap_current(receipt->typed, fence, input)
+				&& cluster_relmap_recovery_finish_cut(&input->file_identity, &input->staged,
+				entry->input.cut, &entry->native.terminal, relmap_finish_current, &proof);
+		}
+		PG_CATCH();
+		{
+			HOLD_INTERRUPTS();
+			LWLockRelease(RelationMappingLock);
+			PG_RE_THROW();
+		}
+		PG_END_TRY();
+		LWLockRelease(RelationMappingLock);
+		if (!ok || !relmap_current(receipt->typed, fence, input) || !relmap_finish_current(&proof))
+			return false;
+		entry->input.settled = status == TRANSACTION_STATUS_COMMITTED ? RELMAP_CUT_NEW_NEW : RELMAP_CUT_OLD_OLD;
+		receipt->plan->relmap_inputs[i].settled = entry->input.settled;
+	}
+	for (uint32 i = 0; i < receipt->count; ++i)
+		if (!relmap_entry_recheck(&receipt->entries[i].input, false))
+			return false;
+	return cold_relmap_registry_current(receipt->typed, fence);
+}
+
 static bool
 relmap_terminal_capture(ClusterColdTypedV1 *typed,
 	struct ClusterRecoveryFencePlan *fence, bool pending_only)
@@ -1228,7 +1448,7 @@ relmap_terminal_capture(ClusterColdTypedV1 *typed,
 				&& entry->native.selected.checkpoint.validated_tail_lsn_exclusive == input->cut.tail_end
 				&& relmap_current(typed, fence, input) && relmap_terminal_inputs(receipt);
 		}
-		ok = ok && relmap_terminal_digest(receipt);
+		ok = ok && relmap_settle_cuts(receipt, fence) && relmap_terminal_digest(receipt);
 		for (uint32 i = 0; i < count && ok; ++i)
 			ok = cluster_clog_native_terminal_current_v1(receipt->entries[i].native.held);
 		ok = ok && relmap_terminal_inputs(receipt);

@@ -44,6 +44,7 @@ int control_fixture_main(int argc, char **argv);
 
 /* Only the terminal fixture borrows MappingLock in shared mode. */
 static bool retained_mapping_shared;
+static LWLockMode retained_mapping_mode = LW_SHARED;
 bool LWLockHeldByMe(LWLock *lock);
 bool
 LWLockHeldByMe(LWLock *lock)
@@ -54,7 +55,7 @@ LWLockHeldByMe(LWLock *lock)
 bool
 LWLockHeldByMeInMode(LWLock *lock, LWLockMode mode)
 {
-	return lock == RelationMappingLock && mode == LW_SHARED && retained_mapping_shared;
+	return lock == RelationMappingLock && mode == retained_mapping_mode && retained_mapping_shared;
 }
 
 /* This retained-WAL fixture grants no physical execution census ownership. */
