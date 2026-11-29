@@ -151,6 +151,65 @@ relmap_entry_pin(const ClusterColdPlanV1 *plan, const ColdRelmapInput *entry, bo
 		entry->has_retention_snapshot ? &entry->retention_snapshot : NULL, NULL);
 }
 
+/* Borrow MappingLock from an existing serialized caller, or take it just
+ * for the pair operation under Startup's original namespace X. Never
+ * upgrade a shared lock or acquire a second LWLock. */
+static void
+relmap_recheck_held_lock(LWLock *lock, LWLockMode mode, void *arg)
+{
+	(void) lock;
+	(void) mode;
+	*(bool *) arg = true;
+}
+
+static bool
+relmap_mapping_enter(LWLockMode mode, bool allow_held, bool *acquired)
+{
+	bool held = false;
+
+	*acquired = false;
+	if (LWLockHeldByMe(RelationMappingLock))
+		return allow_held && (mode == LW_SHARED
+			|| LWLockHeldByMeInMode(RelationMappingLock, LW_EXCLUSIVE));
+	if (MyBackendType != B_STARTUP || CritSectionCount || !enableFsync
+		|| !cluster_relmap_authority_x_held())
+		return false;
+	ForEachLWLockHeldByMe(relmap_recheck_held_lock, &held);
+	if (held)
+		return false;
+	LWLockAcquire(RelationMappingLock, mode);
+	*acquired = true;
+	return true;
+}
+
+static bool
+relmap_managed_pair_read(const ClusterColdRelmapInputV1 *input,
+						 bool allow_held, ClusterRelmapFilePairV2 *pair)
+{
+	bool acquired, ok;
+
+	if (!relmap_mapping_enter(LW_SHARED, allow_held, &acquired))
+		return false;
+	PG_TRY();
+	{
+		ok = enableFsync && cluster_relmap_authority_x_held()
+			&& cluster_relmap_authority_managed_read_v2(&input->file_identity, pair)
+			&& enableFsync && cluster_relmap_authority_x_held();
+	}
+	PG_CATCH();
+	{
+		if (acquired) {
+			HOLD_INTERRUPTS();
+			LWLockRelease(RelationMappingLock);
+		}
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	if (acquired)
+		LWLockRelease(RelationMappingLock);
+	return ok;
+}
+
 static bool
 relmap_wal_input(const ClusterColdPlanV1 *plan, const ClusterWalSourceRef *sources,
 	uint32 replay_count, const ClusterColdRelmapWalV1 *wal, ClusterColdRelmapInputV1 *input)
@@ -385,8 +444,7 @@ cluster_cold_plan_relmap_from_recovery_wal_v1(ClusterColdPlanV1 *plan,
 			bool managed = inputs[i].frame.info == XLOG_RELMAP_UPDATE_V2;
 			if (managed) {
 				ClusterRelmapFilePairV2 pair;
-				ok = cluster_relmap_authority_x_held()
-					&& cluster_relmap_authority_managed_read_v2(&inputs[i].file_identity, &pair);
+				ok = relmap_managed_pair_read(&inputs[i], true, &pair);
 				if (ok) base = pair.view;
 			} else
 				ok = cluster_relmap_authority_x_held()
@@ -458,62 +516,44 @@ cluster_cold_typed_relmap_recovery_transfer_v1(ClusterColdTypedV1 *typed,
 }
 
 static bool
-relmap_staged_current(const ClusterColdRelmapInputV1 *input)
+relmap_staged_recheck(const ClusterColdRelmapInputV1 *input, bool allow_held_mapping)
 {
 	ClusterRelmapFilePairV2 pair;
 	unsigned char bytes[CLUSTER_RELMAP_FILE_SIZE_V2];
+
 	if (input->frame.info != XLOG_RELMAP_UPDATE_V2)
 		return cluster_relmap_authority_v2_check_staged(&input->staged);
-	return enableFsync && cluster_relmap_authority_x_held()
-		&& cluster_relmap_file_encode_v2(&input->file_identity, &input->staged, bytes, sizeof(bytes))
-		&& cluster_relmap_authority_managed_read_v2(&input->file_identity, &pair)
+	return cluster_relmap_file_encode_v2(&input->file_identity, &input->staged, bytes, sizeof(bytes))
+		&& relmap_managed_pair_read(input, allow_held_mapping, &pair)
 		&& memcmp(pair.bytes[0], bytes, sizeof(bytes)) == 0
-		&& memcmp(pair.bytes[1], bytes, sizeof(bytes)) == 0
-		&& enableFsync && cluster_relmap_authority_x_held();
+		&& memcmp(pair.bytes[1], bytes, sizeof(bytes)) == 0;
 }
 
-static void
-relmap_recheck_held_lock(LWLock *lock, LWLockMode mode, void *arg)
-{
-	(void)lock;
-	(void)mode;
-	*(bool *)arg = true;
-}
-
-/* Replay can already hold MappingLock. At an unlocked Startup cut, take it
- * only for the managed pair read, inside the original namespace X. Source,
- * SIDE and pin checks on either side of the read keep their own lock order. */
 static bool
-relmap_staged_recheck(const ClusterColdRelmapInputV1 *input, bool allow_held_mapping)
+relmap_managed_stage(const ClusterColdRelmapInputV1 *input, XLogReaderState *reader,
+					 ClusterRelmapRecoveryPins *pins)
 {
-	bool held = false;
-	bool ok;
+	bool acquired, ok;
 
-	if (input->frame.info != XLOG_RELMAP_UPDATE_V2)
-		return relmap_staged_current(input);
-	if (allow_held_mapping && LWLockHeldByMe(RelationMappingLock))
-		return relmap_staged_current(input);
-	if (MyBackendType != B_STARTUP || CritSectionCount != 0 || !enableFsync
-		|| !cluster_relmap_authority_x_held())
+	if (!pins || !relmap_mapping_enter(LW_EXCLUSIVE, true, &acquired))
 		return false;
-	ForEachLWLockHeldByMe(relmap_recheck_held_lock, &held);
-	if (held)
-		return false;
-
-	LWLockAcquire(RelationMappingLock, LW_SHARED);
 	PG_TRY();
 	{
-		ok = relmap_staged_current(input);
+		ok = cluster_relmap_authority_managed_replay_v2(&input->file_identity,
+			&input->staged, &input->source, reader, pins)
+			&& relmap_staged_recheck(input, true);
 	}
 	PG_CATCH();
 	{
-		/* ERROR cleared the holdoff consumed by LWLockRelease. */
-		HOLD_INTERRUPTS();
-		LWLockRelease(RelationMappingLock);
+		if (acquired) {
+			HOLD_INTERRUPTS();
+			LWLockRelease(RelationMappingLock);
+		}
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
-	LWLockRelease(RelationMappingLock);
+	if (acquired)
+		LWLockRelease(RelationMappingLock);
 	return ok;
 }
 
@@ -557,12 +597,9 @@ cluster_cold_typed_relmap_record_v1(ClusterColdTypedV1 *typed,
 			&& cluster_relmap_v2_encode(&input->staged, encoded, sizeof(encoded)) == CLUSTER_RELMAP_V2_VALID
 			&& relmap_entry_pin(plan, entry, entry->applied)) {
 			if (entry->applied)
-				ok = relmap_staged_current(input);
+				ok = relmap_staged_recheck(input, true);
 			else if (input->frame.info == XLOG_RELMAP_UPDATE_V2)
-				ok = plan->relmap_recovery != NULL
-					&& cluster_relmap_authority_managed_replay_v2(&input->file_identity,
-						&input->staged, &input->source, reader, plan->relmap_recovery)
-					&& relmap_staged_current(input);
+				ok = relmap_managed_stage(input, reader, plan->relmap_recovery);
 			else if (cluster_relmap_authority_v2_read(&input->staged.identity, &base)
 					== CLUSTER_RELMAP_V2_PAIR_VALID && !base.has_pending
 				&& base.committed_generation == input->staged.committed_generation

@@ -26,7 +26,11 @@ int storage_fixture_main(void);
 #undef main
 
 static bool shared_mapping;
+static unsigned exclusive_acquires, exclusive_releases;
+static bool acquired_exclusive;
 static unsigned shared_x_checks_to_error;
+static bool exclusive_x_read_error;
+static bool managed_stage_finished(void);
 static unsigned shared_acquires, shared_releases;
 bool LWLockAcquire(LWLock *lock, LWLockMode mode);
 void LWLockRelease(LWLock *lock);
@@ -35,8 +39,16 @@ bool LWLockHeldByMeInMode(LWLock *lock, LWLockMode mode);
 bool
 LWLockAcquire(LWLock *lock, LWLockMode mode)
 {
-	if (lock != RelationMappingLock || mode != LW_SHARED)
+	if (lock != RelationMappingLock)
 		return cold_storage_lock_acquire(lock, mode);
+	if (mode == LW_EXCLUSIVE) {
+		if (!relmap_x_held) abort();
+		cold_storage_lock_acquire(lock, mode);
+		HOLD_INTERRUPTS();
+		acquired_exclusive = true;
+		exclusive_acquires++;
+		return true;
+	}
 	if (mapping_held || retention_held || !relmap_x_held)
 		abort();
 	HOLD_INTERRUPTS();
@@ -49,6 +61,12 @@ void
 LWLockRelease(LWLock *lock)
 {
 	cold_storage_lock_release(lock);
+	if (lock == RelationMappingLock && acquired_exclusive) {
+		if (!InterruptHoldoffCount) abort();
+		acquired_exclusive = false;
+		exclusive_releases++;
+		RESUME_INTERRUPTS();
+	}
 	if (lock == RelationMappingLock && shared_mapping) {
 		if (!InterruptHoldoffCount)
 			abort();
@@ -73,7 +91,9 @@ bool cluster_relmap_authority_x_held(void);
 bool
 cluster_relmap_authority_x_held(void)
 {
-	if (shared_mapping && shared_x_checks_to_error && --shared_x_checks_to_error == 0) {
+	if ((shared_mapping && shared_x_checks_to_error && --shared_x_checks_to_error == 0)
+		|| (acquired_exclusive && exclusive_x_read_error && managed_stage_finished())) {
+		exclusive_x_read_error = false;
 		/* errfinish(ERROR) resets the LWLock interrupt holdoff before unwinding. */
 		InterruptHoldoffCount = 0;
 		siglongjmp(*PG_exception_stack, 1);
@@ -763,8 +783,8 @@ UT_TEST(test_relmap_large_batch_rejects_whole_tail_and_budget_before_copy)
 
 /* The original control selection is a controlled value here; every pair
  * write/read and both original planner passes execute their product bodies. */
-static ClusterColdDetailV1
-cold_managed_setup(unsigned fault)
+static void
+cold_managed_input(unsigned fault, ClusterColdRelmapWalV1 *out)
 {
 	ClusterColdRelmapWalV1 wal = {0};
 	ClusterRelmapV2Image clean, intent;
@@ -810,7 +830,157 @@ cold_managed_setup(unsigned fault)
 	if (fault == 1) ++wal.file_identity.creation_generation;
 	if (fault == 2) ++wal.owner.boot_incarnation;
 	if (fault == 3) map_payload[127] ^= 1;
+	*out = wal;
+}
+
+static ClusterColdDetailV1
+cold_managed_setup(unsigned fault)
+{
+	ClusterColdRelmapWalV1 wal;
+	cold_managed_input(fault, &wal);
 	return cluster_cold_plan_relmap_from_recovery_wal_v1(replay.plan, replay.sources, 2, 2, &wal, 1);
+}
+
+UT_TEST(test_startup_reads_clean_managed_baseline_under_a_short_shared_lock)
+{
+	ClusterColdRelmapWalV1 wal;
+	BackendType saved = MyBackendType;
+	ClusterColdDetailV1 detail;
+
+	cold_managed_input(0, &wal);
+	mapping_held = false;
+	shared_acquires = shared_releases = 0;
+	MyBackendType = B_STARTUP;
+	detail = cluster_cold_plan_relmap_from_recovery_wal_v1(replay.plan, replay.sources, 2, 2, &wal, 1);
+	MyBackendType = saved;
+	UT_ASSERT_EQ(detail, CLUSTER_COLD_OK);
+	UT_ASSERT_EQ(shared_acquires, 1);
+	UT_ASSERT_EQ(shared_releases, 1);
+	UT_ASSERT(!mapping_held && !InterruptHoldoffCount && !writes);
+	UT_ASSERT(replay.plan->relmap_recovery->restored);
+	cold_map_end();
+}
+
+UT_TEST(test_startup_locks_managed_replay_once_and_only_reads_the_duplicate)
+{
+	ClusterColdStepV1 step;
+	BackendType saved = MyBackendType;
+	bool applied, repeated;
+	unsigned after;
+
+	UT_ASSERT_EQ(cold_managed_setup(0), CLUSTER_COLD_OK);
+	UT_ASSERT_EQ(cold_map_seal(false, true), CLUSTER_COLD_OK);
+	UT_ASSERT(cluster_cold_plan_step_v1(replay.plan, 1, &step));
+	mapping_held = false;
+	exclusive_acquires = exclusive_releases = shared_acquires = shared_releases = 0;
+	MyBackendType = B_STARTUP;
+	applied = cluster_cold_typed_relmap_record_v1(&replay, (ClusterRecoveryFencePlan *)&replay, &step, &map_reader);
+	after = writes;
+	repeated = cluster_cold_typed_relmap_record_v1(&replay, (ClusterRecoveryFencePlan *)&replay, &step, &map_reader);
+	MyBackendType = saved;
+	UT_ASSERT(applied && repeated && after > 0);
+	UT_ASSERT_EQ(writes, after);
+	UT_ASSERT_EQ(exclusive_acquires, 1);
+	UT_ASSERT_EQ(exclusive_releases, 1);
+	UT_ASSERT_EQ(shared_acquires, 1);
+	UT_ASSERT_EQ(shared_releases, 1);
+	UT_ASSERT(!mapping_held && !InterruptHoldoffCount);
+	UT_ASSERT(replay.plan->relmap_recovery->staged[0]);
+	cold_map_end();
+}
+
+static bool
+managed_stage_finished(void)
+{
+	return replay.plan->relmap_recovery->staged[0];
+}
+
+UT_TEST(test_managed_baseline_and_stage_unlock_after_error_and_keep_recovery_pins)
+{
+	BackendType saved = MyBackendType;
+	for (unsigned stage = 0; stage <= 1; stage++) {
+		ClusterColdRelmapWalV1 wal;
+		ClusterColdStepV1 step;
+		volatile bool caught = false;
+		cold_managed_input(0, &wal);
+		if (stage) {
+			UT_ASSERT_EQ(cluster_cold_plan_relmap_from_recovery_wal_v1(
+				replay.plan, replay.sources, 2, 2, &wal, 1), CLUSTER_COLD_OK);
+			UT_ASSERT_EQ(cold_map_seal(false, true), CLUSTER_COLD_OK);
+			UT_ASSERT(cluster_cold_plan_step_v1(replay.plan, 1, &step));
+		}
+		mapping_held = false;
+		shared_x_checks_to_error = stage ? 0 : 1;
+		exclusive_x_read_error = stage != 0;
+		MyBackendType = B_STARTUP;
+		PG_TRY();
+		{
+			if (stage)
+				(void) cluster_cold_typed_relmap_record_v1(&replay,
+					(ClusterRecoveryFencePlan *)&replay, &step, &map_reader);
+			else
+				(void) cluster_cold_plan_relmap_from_recovery_wal_v1(
+					replay.plan, replay.sources, 2, 2, &wal, 1);
+		}
+		PG_CATCH(); { caught = true; }
+		PG_END_TRY();
+		MyBackendType = saved;
+		UT_ASSERT(caught && !mapping_held && !InterruptHoldoffCount && relmap_x_held);
+		UT_ASSERT(replay.plan->relmap_failed && replay.plan->relmap_recovery->count == 1);
+		UT_ASSERT(!replay.plan->relmap_recovery->transferred);
+		if (stage) {
+			UT_ASSERT(writes > 0 && replay.plan->relmap_recovery->staged[0]);
+			UT_ASSERT(!cluster_cold_typed_relmap_record_v1(&replay,
+				(ClusterRecoveryFencePlan *)&replay, &step, &map_reader));
+		} else
+			UT_ASSERT(!writes && !replay.plan->relmap_recovery->restored);
+		cold_map_end();
+	}
+}
+
+UT_TEST(test_managed_first_replay_refuses_lock_upgrade_and_missing_namespace_x)
+{
+	BackendType saved = MyBackendType;
+	for (unsigned fault = 0; fault < 3; fault++) {
+		ClusterColdStepV1 step;
+		bool ok;
+		UT_ASSERT_EQ(cold_managed_setup(0), CLUSTER_COLD_OK);
+		UT_ASSERT_EQ(cold_map_seal(false, true), CLUSTER_COLD_OK);
+		UT_ASSERT(cluster_cold_plan_step_v1(replay.plan, 1, &step));
+		mapping_held = false;
+		MyBackendType = B_STARTUP;
+		if (fault == 0) LWLockAcquire(RelationMappingLock, LW_SHARED);
+		if (fault == 1) LWLockAcquire(&retention_lock, LW_EXCLUSIVE);
+		if (fault == 2) relmap_x_held = false;
+		ok = cluster_cold_typed_relmap_record_v1(&replay,
+			(ClusterRecoveryFencePlan *)&replay, &step, &map_reader);
+		if (fault == 0) LWLockRelease(RelationMappingLock);
+		if (fault == 1) LWLockRelease(&retention_lock);
+		relmap_x_held = true;
+		MyBackendType = saved;
+		UT_ASSERT(!ok && !writes && replay.plan->relmap_failed);
+		UT_ASSERT(!replay.plan->relmap_recovery->attempted[0]
+			&& !replay.plan->relmap_recovery->transferred);
+		cold_map_end();
+	}
+}
+
+UT_TEST(test_startup_baseline_refuses_pending_copies_from_another_wal_end)
+{
+	ClusterColdRelmapWalV1 wal;
+	unsigned char bytes[CLUSTER_RELMAP_FILE_SIZE_V2];
+	ClusterColdDetailV1 detail;
+	cold_managed_input(0, &wal);
+	/* Same namespace, generation and writer, but from a different WAL record. */
+	declared.staged.pending_owner.wal_end += 8;
+	UT_ASSERT(cluster_relmap_file_encode_v2(&wal.file_identity, &declared.staged, bytes, sizeof(bytes)));
+	write_copy(0, bytes, sizeof(bytes));
+	write_copy(1, bytes, sizeof(bytes));
+	reset_io();
+	detail = cluster_cold_plan_relmap_from_recovery_wal_v1(replay.plan, replay.sources, 2, 2, &wal, 1);
+	UT_ASSERT(detail != CLUSTER_COLD_OK && !writes);
+	UT_ASSERT(replay.plan->relmap_failed && !replay.plan->relmap_recovery->restored);
+	cold_map_end();
 }
 
 UT_TEST(test_managed_original_merge_stages_between_pages_and_rechecks_duplicate)
@@ -1099,7 +1269,12 @@ UT_TEST(test_start_recheck_refuses_raw_substitution_for_managed_stage)
 int
 main(void)
 {
-	UT_PLAN(38);
+	UT_PLAN(43);
+	UT_RUN(test_managed_baseline_and_stage_unlock_after_error_and_keep_recovery_pins);
+	UT_RUN(test_managed_first_replay_refuses_lock_upgrade_and_missing_namespace_x);
+	UT_RUN(test_startup_reads_clean_managed_baseline_under_a_short_shared_lock);
+	UT_RUN(test_startup_locks_managed_replay_once_and_only_reads_the_duplicate);
+	UT_RUN(test_startup_baseline_refuses_pending_copies_from_another_wal_end);
 	UT_RUN(test_unlocked_managed_ready_requires_original_startup_read_context);
 	UT_RUN(test_managed_staged_pair_rechecked_from_unlocked_replay_and_start);
 	UT_RUN(test_managed_stage_read_error_unlocks_and_retains_original_debt);
