@@ -7319,6 +7319,7 @@ PGRAC_FENCED_PROVIDER_O = \
 	$(top_builddir)/src/bin/pgrac_fenced/pgrac_fenced_provider.o \
 	$(PGRAC_FENCED_IPMI_O) $(PGRAC_FENCED_JOURNAL_O)
 test_pgrac_fenced_provider: test_pgrac_fenced_provider.c unit_test.h \
+		$(top_srcdir)/src/bin/pgrac_fenced/pgrac_fenced_provider.h \
 		$(PGRAC_FENCED_PROVIDER_O)
 	$(CC) $(CFLAGS) $(CPPFLAGS) \
 		-I$(top_srcdir)/src/bin/pgrac_fenced $< \

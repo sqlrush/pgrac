@@ -296,6 +296,8 @@ UT_TEST(test_production_registry_honors_fexecve_gate)
 
 	UT_ASSERT_NULL(pgrac_fenced_provider_lookup(PGRAC_FENCED_PROVIDER_ID_UNAVAILABLE));
 	UT_ASSERT_NULL(pgrac_fenced_provider_lookup(PGRAC_FENCED_PROVIDER_ID_TEST_ONLY));
+	UT_ASSERT_EQ(PGRAC_FENCED_PROVIDER_ID_PACEMAKER_LIMA_V1, UINT16_C(0x0102));
+	UT_ASSERT_NULL(pgrac_fenced_provider_lookup(PGRAC_FENCED_PROVIDER_ID_PACEMAKER_LIMA_V1));
 	ops = pgrac_fenced_provider_lookup(UINT16_C(0x0100));
 #ifdef HAVE_FEXECVE
 	UT_ASSERT_NOT_NULL(ops);
