@@ -104,16 +104,21 @@ volatile uint32 InterruptHoldoffCount = 0;
 volatile uint32 CritSectionCount = 0;
 
 /* One backend runs every case and retains its original exit registration. */
-static pg_on_exit_callback process_exit_hook;
+static pg_on_exit_callback wait_cleanup;
+static Datum wait_cleanup_arg;
 static unsigned int exit_registrations;
+static struct StopPcmEntryLayout *exiting_wait;
+static sigjmp_buf exit_return;
+static unsigned int sleep_cancels;
 
 void
 before_shmem_exit(pg_on_exit_callback callback, Datum arg)
 {
-	UT_ASSERT(process_exit_hook == NULL);
+	UT_ASSERT(wait_cleanup == NULL);
 	UT_ASSERT(callback != NULL);
 	UT_ASSERT_EQ(arg, (Datum) 0);
-	process_exit_hook = callback;
+	wait_cleanup = callback;
+	wait_cleanup_arg = arg;
 	exit_registrations++;
 }
 
@@ -724,24 +729,46 @@ void
 ConditionVariablePrepareToSleep(ConditionVariable *cv pg_attribute_unused())
 {}
 
+static void
+exit_during_sleep(ConditionVariable *cv)
+{
+	unsigned int cancels_before = sleep_cancels;
+
+	UT_ASSERT(exiting_wait != NULL && cv == &exiting_wait->wait_cv);
+	if (exiting_wait == NULL || cv != &exiting_wait->wait_cv)
+		abort();
+	UT_ASSERT_EQ(pg_atomic_read_u32(&exiting_wait->pin_count), 2);
+	UT_ASSERT_EQ(pg_atomic_read_u32(&exiting_wait->wait_refcount), 1);
+	wait_cleanup(0, wait_cleanup_arg);
+	UT_ASSERT_EQ(pg_atomic_read_u32(&exiting_wait->pin_count), 1);
+	UT_ASSERT_EQ(pg_atomic_read_u32(&exiting_wait->wait_refcount), 0);
+	wait_cleanup(0, wait_cleanup_arg);
+	UT_ASSERT_EQ(sleep_cancels, cancels_before + 1);
+	/* A process exit bypasses the acquisition's PG_FINALLY. */
+	siglongjmp(exit_return, 1);
+}
+
 void
-ConditionVariableSleep(ConditionVariable *cv pg_attribute_unused(),
+ConditionVariableSleep(ConditionVariable *cv,
 					   uint32 wait_event_info pg_attribute_unused())
 {
-	/* never reached in these tests (single-threaded; no contention) */
+	exit_during_sleep(cv);
 }
 
 bool
-ConditionVariableTimedSleep(ConditionVariable *cv pg_attribute_unused(),
+ConditionVariableTimedSleep(ConditionVariable *cv,
 							long timeout pg_attribute_unused(),
 							uint32 wait_event_info pg_attribute_unused())
 {
+	if (exiting_wait != NULL)
+		exit_during_sleep(cv);
 	return true;
 }
 
 bool
 ConditionVariableCancelSleep(void)
 {
+	sleep_cancels++;
 	return false;
 }
 
@@ -975,6 +1002,7 @@ UT_TEST(test_L1_is_active_triple_gate_truth_table)
 UT_TEST(test_L2_pcm_acquired_before_lwlock)
 {
 	MockBufferDesc buf;
+	unsigned int cancels_after_return;
 
 	reset_fixture();
 	memset(&buf, 0, sizeof(buf));
@@ -982,7 +1010,12 @@ UT_TEST(test_L2_pcm_acquired_before_lwlock)
 
 	UT_ASSERT_EQ(fake_LockBuffer(&buf, BUFFER_LOCK_SHARE, false), 0);
 	UT_ASSERT_EQ(exit_registrations, 1);
-	UT_ASSERT(process_exit_hook != NULL);
+	UT_ASSERT(wait_cleanup != NULL);
+	cancels_after_return = sleep_cancels;
+	wait_cleanup(0, wait_cleanup_arg);
+	wait_cleanup(0, wait_cleanup_arg);
+	UT_ASSERT_EQ(sleep_cancels, cancels_after_return);
+	UT_ASSERT_EQ(cluster_pcm_lock_query(buf.tag), PCM_LOCK_MODE_S);
 	check_entry_refs(&buf.tag, 0);
 	UT_ASSERT(call_log_len >= 2);
 	UT_ASSERT(strcmp(call_log[0], "PCM-acquire") == 0);
@@ -1181,10 +1214,40 @@ UT_TEST(test_L10_read_image_is_neither_cached_cover_nor_write_authority)
 		CLUSTER_PCM_OWN_CORRUPT);
 }
 
+UT_TEST(test_exit_releases_only_the_pending_wait)
+{
+	BufferTag tag = make_tag(111);
+	PcmEntryAcquireResult result;
+	PcmEntryRef other_pin;
+	sigjmp_buf *saved_stack = PG_exception_stack;
+	bool saved_local_cache = cluster_gcs_block_local_cache;
+
+	reset_fixture();
+	/* With unlock-time release, the second node parks on the real entry CV. */
+	cluster_gcs_block_local_cache = false;
+	cluster_pcm_lock_acquire(tag, PCM_LOCK_MODE_X);
+	UT_ASSERT(pcm_entry_ref_acquire(&tag, false, &other_pin, &result));
+	exiting_wait = (void *) other_pin.entry;
+	cluster_node_id = 1;
+	if (sigsetjmp(exit_return, 0) == 0) {
+		cluster_pcm_lock_acquire(tag, PCM_LOCK_MODE_X);
+		UT_ASSERT(false);
+	}
+	PG_exception_stack = saved_stack;
+	cluster_gcs_block_local_cache = saved_local_cache;
+	exiting_wait = NULL;
+	UT_ASSERT_EQ(exit_registrations, 1);
+	check_entry_refs(&tag, 1);
+	cluster_node_id = 0;
+	UT_ASSERT_EQ(cluster_pcm_lock_query(tag), PCM_LOCK_MODE_X);
+	pcm_entry_ref_release(&other_pin);
+	check_entry_refs(&tag, 0);
+}
+
 int
 main(void)
 {
-	UT_PLAN(10);
+	UT_PLAN(11);
 	UT_RUN(test_L1_is_active_triple_gate_truth_table);
 	/* A local buffer must leave the backend's first hook slot unused. */
 	UT_RUN(test_L6_local_buffer_skips_hook_entirely);
@@ -1196,6 +1259,7 @@ main(void)
 	UT_RUN(test_L8_max_entries_zero_skips_hook);
 	UT_RUN(test_L9_unlock_without_prior_pcm_ownership_skips_release);
 	UT_RUN(test_L10_read_image_is_neither_cached_cover_nor_write_authority);
+	UT_RUN(test_exit_releases_only_the_pending_wait);
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;
 }
