@@ -16,6 +16,7 @@
 #-------------------------------------------------------------------------
 use strict;
 use warnings;
+use Errno qw(ENOENT);
 use FindBin;
 use lib "$FindBin::RealBin/../../perl";
 use IPC::Run qw(run);
@@ -52,8 +53,18 @@ sub local_file
 	my ($node, $session, $relation, $temp, $label) = @_;
 	my $path = $session->query_safe("SELECT pg_relation_filepath('$relation'::regclass)");
 	like($path, $temp ? qr{^base/\d+/t\d+_\d+$} : qr{^base/\d+/\d+$},
-		"$label has the expected local file identity");
-	ok(-f ($node->data_dir . "/$path"), "$label file exists under this node's PGDATA");
+		"$label has the expected local file identity") or die "unexpected relation path: $path";
+	my $file = $node->data_dir . "/$path";
+	ok(-f $file, "$label file exists under this node's PGDATA") or die "missing file: $file";
+	return $file;
+}
+
+sub file_removed
+{
+	my ($file, $label) = @_;
+	my @stat = lstat($file);
+	ok(!@stat && $! == ENOENT, $label)
+		or diag(@stat ? "$file still exists ($stat[7] bytes)" : "lstat($file): $!");
 }
 
 my ($configure, $error) = ('', '');
@@ -111,7 +122,7 @@ for my $profile (@profiles)
 	my $metadata = $s->query_safe(metadata_sql());
 	like($metadata, qr/^ATTR:3:tag:text:true$/m, "$profile really applied the top-level ALTER");
 	local_file($node, $s, 'p013_private_data', 0, "$profile permanent relation");
-	local_file($node, $s, 'pg_temp.p013_private_temp', 1, "$profile temporary relation");
+	my $temp_file = local_file($node, $s, 'pg_temp.p013_private_temp', 1, "$profile temporary relation");
 	$s->query_safe(q{
 		SAVEPOINT outer_point;
 		UPDATE p013_private_data SET v='child' WHERE id=1;
@@ -154,12 +165,16 @@ for my $profile (@profiles)
 		CREATE TABLE p013_private_aborted(v text);
 		INSERT INTO p013_private_aborted VALUES ('top-created');
 		SAVEPOINT merge_point;
+		INSERT INTO p013_private_aborted VALUES ('released-child');
 		UPDATE p013_private_data SET v='abort-child' WHERE id=1;
 		INSERT INTO p013_private_data(id,v) VALUES (8,'abort-child');
 		INSERT INTO p013_private_temp VALUES (8,'abort-child');
 		RELEASE merge_point;
-		ROLLBACK;
 	});
+	my $aborted_file = local_file($node, $s, 'p013_private_aborted', 0, "$profile top-created relation");
+	is($s->query_safe(q{SELECT string_agg(v, ',' ORDER BY v) FROM p013_private_aborted}),
+		'released-child,top-created', "$profile top-created heap contains the released child's row");
+	$s->query_safe('ROLLBACK');
 	is($s->query_safe(rows_sql('p013_private_data')), $kept, "$profile parent abort removes RELEASEd effects");
 	is($node->safe_psql('postgres', q{SELECT to_regclass('p013_private_aborted') IS NULL}, timeout => 30),
 		't', "$profile parent abort removes its own catalog creation");
@@ -185,10 +200,16 @@ for my $profile (@profiles)
 	is($s->query_safe(rows_sql('pg_temp.p013_private_temp')), "0:origin\n1:parent\n4:after\n5:five\n6:handler",
 		"$profile parent abort and exception do not leak local child rows");
 	is($s->query_safe(metadata_sql()), $metadata, "$profile handler leaves catalog metadata intact");
+	my $temp_owner = $s->query_safe('SELECT pg_backend_pid()');
 	$s->quit;
+	$node->poll_query_until('postgres',
+		"SELECT NOT EXISTS (SELECT FROM pg_stat_activity WHERE pid=$temp_owner)")
+		or die "temporary relation owner did not exit";
 	is($node->safe_psql('postgres', q{SELECT count(*) FROM pg_class WHERE relname='p013_private_temp'}, timeout => 30),
 		'0', "$profile quitting removes the temp catalog row");
+	file_removed($temp_file, "$profile backend exit removes the temporary heap file");
 	$node->safe_psql('postgres', 'CHECKPOINT', timeout => 30);
+	file_removed($aborted_file, "$profile checkpoint removes the aborted permanent heap file");
 	$node->restart;
 	is($node->safe_psql('postgres', rows_sql('p013_private_data'), timeout => 30), $kept, "$profile same-DATA restart retains exact rows");
 	is($node->safe_psql('postgres', metadata_sql(), timeout => 30), $metadata, "$profile same-DATA restart retains catalog identities");
