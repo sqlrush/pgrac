@@ -17919,6 +17919,7 @@ test_cluster_cold_startup_relmap_executor.o: $(top_srcdir)/src/backend/cluster/c
 		$(top_srcdir)/src/include/cluster/cluster_side_online_plan.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -DUSE_PGRAC_CLUSTER -DUSE_CLUSTER_UNIT \
 		-include $(srcdir)/test_cluster_cold_native_side_namespace.h \
+		-DMainLWLockArray=startup_relmap_storage_MainLWLockArray \
 		-DLWLockAcquire=test_cold_relmap_storage_acquire \
 		-DLWLockRelease=startup_relmap_storage_LWLockRelease \
 		-DLWLockHeldByMe=startup_relmap_storage_LWLockHeldByMe \
@@ -18121,6 +18122,7 @@ test_cluster_cold_ctrc_relmap_executor.o: $(top_srcdir)/src/backend/cluster/clus
 		$(top_srcdir)/src/include/cluster/cluster_side_online_plan.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -DUSE_PGRAC_CLUSTER -DUSE_CLUSTER_UNIT \
 		-include $(srcdir)/test_cluster_cold_native_side_namespace.h \
+		-DMainLWLockArray=startup_relmap_storage_MainLWLockArray \
 		-DLWLockAcquire=test_cold_relmap_storage_acquire \
 		-DLWLockRelease=startup_relmap_storage_LWLockRelease \
 		-DLWLockHeldByMe=startup_relmap_storage_LWLockHeldByMe \

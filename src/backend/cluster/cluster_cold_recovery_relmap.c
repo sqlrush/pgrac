@@ -501,6 +501,51 @@ relmap_staged_current(const ClusterColdRelmapInputV1 *input)
 		&& enableFsync && cluster_relmap_authority_x_held();
 }
 
+static void
+relmap_recheck_held_lock(LWLock *lock, LWLockMode mode, void *arg)
+{
+	(void)lock;
+	(void)mode;
+	*(bool *)arg = true;
+}
+
+/* Replay can already hold MappingLock. At an unlocked Startup cut, take it
+ * only for the managed pair read, inside the original namespace X. Source,
+ * SIDE and pin checks on either side of the read keep their own lock order. */
+static bool
+relmap_staged_recheck(const ClusterColdRelmapInputV1 *input, bool allow_held_mapping)
+{
+	bool held = false;
+	bool ok;
+
+	if (input->frame.info != XLOG_RELMAP_UPDATE_V2)
+		return relmap_staged_current(input);
+	if (allow_held_mapping && LWLockHeldByMe(RelationMappingLock))
+		return relmap_staged_current(input);
+	if (MyBackendType != B_STARTUP || CritSectionCount != 0 || !enableFsync
+		|| !cluster_relmap_authority_x_held())
+		return false;
+	ForEachLWLockHeldByMe(relmap_recheck_held_lock, &held);
+	if (held)
+		return false;
+
+	LWLockAcquire(RelationMappingLock, LW_SHARED);
+	PG_TRY();
+	{
+		ok = relmap_staged_current(input);
+	}
+	PG_CATCH();
+	{
+		/* ERROR cleared the holdoff consumed by LWLockRelease. */
+		HOLD_INTERRUPTS();
+		LWLockRelease(RelationMappingLock);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	LWLockRelease(RelationMappingLock);
+	return ok;
+}
+
 bool
 cluster_cold_typed_relmap_record_v1(ClusterColdTypedV1 *typed,
 	struct ClusterRecoveryFencePlan *fence, const ClusterColdStepV1 *step, XLogReaderState *reader)
@@ -601,7 +646,7 @@ relmap_ready(ClusterColdTypedV1 *typed, struct ClusterRecoveryFencePlan *fence, 
 		const ClusterColdRelmapInputV1 *input = &entry->input;
 		ok = relmap_current(typed, fence, input) && relmap_side_matches(typed, input, NULL)
 			&& relmap_entry_pin(plan, entry, true)
-			&& relmap_staged_current(input)
+			&& relmap_staged_recheck(input, true)
 			&& relmap_current(typed, fence, input) && relmap_entry_pin(plan, entry, true)
 			&& relmap_side_matches(typed, input, NULL);
 	}
@@ -708,14 +753,6 @@ typedef struct RelmapReplayCheck {
 	uint64 system_identifier;
 } RelmapReplayCheck;
 
-static void
-relmap_recheck_held_lock(LWLock *lock, LWLockMode mode, void *arg)
-{
-	(void)lock;
-	(void)mode;
-	*(bool *)arg = true;
-}
-
 static bool
 relmap_recheck_current(const RelmapReplayCheck *check)
 {
@@ -798,7 +835,7 @@ relmap_replay_recheck(const struct ClusterRecoveryStartV1 *start, bool pending_o
 			for (uint32 i = 0; i < check.count && ok; ++i) {
 				const ColdRelmapInput *entry = &check.saved[i];
 				ok = relmap_recheck_current(&check) && relmap_entry_pin(check.plan, entry, true)
-					&& relmap_staged_current(&entry->input)
+					&& relmap_staged_recheck(&entry->input, false)
 					&& relmap_recheck_current(&check) && relmap_entry_pin(check.plan, entry, true)
 					&& relmap_side_matches(check.typed, &entry->input, NULL);
 			}
