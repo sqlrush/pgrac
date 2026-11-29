@@ -939,6 +939,48 @@ cluster_recovery_transport_is_current(void)
 	return current;
 }
 
+static bool
+recovery_transport_components(const ClusterAuthorityBindingLocal *binding, bool check_quorum)
+{
+	if (binding->state == CLUSTER_AUTHORITY_RECOVERY_READY
+		|| binding->state == CLUSTER_AUTHORITY_STARTING) {
+		/*
+		 * The durable admission (self_join_admitted, set by the quorum-
+		 * majority COMMITTED marker + publish-proof) is the membership
+		 * proof for the transport:  the LMON self-state byte can
+		 * transiently read JOINING while the boot-decided latch is still
+		 * held, and dropping the barrier-building DONE ingress during
+		 * those windows re-closes the deadlock this predicate exists to
+		 * break.  The formation revalidation is deliberately NOT part of
+		 * this proof either:  the admission path invalidates the fence
+		 * cache on every real membership flip, so a revalidation would
+		 * fail exactly while the re-declare barrier is converging — the
+		 * very frames it must admit.  REDECLARE_DONE only mutates the
+		 * monotonic done arrays (and the authority-axis slots, which
+		 * additionally require an exact {epoch, dead-bitmap-hash} match
+		 * against the published request);  it has no serving-side effect,
+		 * so component currency (cssd/qvotec/quorum/incarnation/LMS
+		 * generation/admission) is the correct strength for its gate.
+		 */
+		bool boot_ok = binding->boot_incarnation != 0;
+		bool lmsgen_ok = binding->lms_generation != 0;
+		bool cssd_ok = cluster_cssd_get_status() == CLUSTER_CSSD_READY;
+		bool qvotec_ok = cluster_qvotec_get_status() == CLUSTER_QVOTEC_READY;
+		bool quorum_ok = !check_quorum || cluster_qvotec_in_quorum();
+		bool inc_ok = cluster_qvotec_get_self_incarnation() == binding->boot_incarnation;
+		bool admitted_ok = cluster_membership_get_last_admitted_incarnation(cluster_node_id)
+						   == binding->boot_incarnation;
+		bool lms_match_ok = cluster_lms_get_lms_restart_generation() == binding->lms_generation;
+		bool lms_rcv_ok = cluster_lms_is_recovery_ready();
+		bool member_ok = cluster_membership_is_member(cluster_node_id)
+						 || cluster_reconfig_self_join_admitted();
+
+		return boot_ok && lmsgen_ok && cssd_ok && qvotec_ok && quorum_ok && inc_ok && admitted_ok
+			   && lms_match_ok && lms_rcv_ok && member_ok;
+	}
+	return false;
+}
+
 /*
  * cluster_recovery_transport_components_current -- RF-ROOT P6 (crash-rejoin).
  *
@@ -967,45 +1009,54 @@ cluster_recovery_transport_components_current(void)
 {
 	ClusterAuthorityBindingLocal binding;
 
-	if (!cluster_authority_binding_copy(&binding))
-		return false;
-	if (binding.state == CLUSTER_AUTHORITY_RECOVERY_READY
-		|| binding.state == CLUSTER_AUTHORITY_STARTING) {
-		/*
-		 * The durable admission (self_join_admitted, set by the quorum-
-		 * majority COMMITTED marker + publish-proof) is the membership
-		 * proof for the transport:  the LMON self-state byte can
-		 * transiently read JOINING while the boot-decided latch is still
-		 * held, and dropping the barrier-building DONE ingress during
-		 * those windows re-closes the deadlock this predicate exists to
-		 * break.  The formation revalidation is deliberately NOT part of
-		 * this proof either:  the admission path invalidates the fence
-		 * cache on every real membership flip, so a revalidation would
-		 * fail exactly while the re-declare barrier is converging — the
-		 * very frames it must admit.  REDECLARE_DONE only mutates the
-		 * monotonic done arrays (and the authority-axis slots, which
-		 * additionally require an exact {epoch, dead-bitmap-hash} match
-		 * against the published request);  it has no serving-side effect,
-		 * so component currency (cssd/qvotec/quorum/incarnation/LMS
-		 * generation/admission) is the correct strength for its gate.
-		 */
-		bool boot_ok = binding.boot_incarnation != 0;
-		bool lmsgen_ok = binding.lms_generation != 0;
-		bool cssd_ok = cluster_cssd_get_status() == CLUSTER_CSSD_READY;
-		bool qvotec_ok = cluster_qvotec_get_status() == CLUSTER_QVOTEC_READY;
-		bool quorum_ok = cluster_qvotec_in_quorum();
-		bool inc_ok = cluster_qvotec_get_self_incarnation() == binding.boot_incarnation;
-		bool admitted_ok = cluster_membership_get_last_admitted_incarnation(cluster_node_id)
-						   == binding.boot_incarnation;
-		bool lms_match_ok = cluster_lms_get_lms_restart_generation() == binding.lms_generation;
-		bool lms_rcv_ok = cluster_lms_is_recovery_ready();
-		bool member_ok = cluster_membership_is_member(cluster_node_id)
-						 || cluster_reconfig_self_join_admitted();
+	return cluster_authority_binding_copy(&binding) && recovery_transport_components(&binding, true);
+}
 
-		return boot_ok && lmsgen_ok && cssd_ok && qvotec_ok && quorum_ok && inc_ok && admitted_ok
-			   && lms_match_ok && lms_rcv_ok && member_ok;
+/* A peer may finish an already admitted join while Startup waits on CF.
+ * A new incarnation, a departure or a fresh admission needs a new binding. */
+static bool
+startup_cf_members_current(const ClusterMembershipTable *bound, const ClusterMembershipTable *now)
+{
+	for (int node = 0; node < CLUSTER_MAX_NODES; ++node) {
+		if (bound->last_admitted_incarnation[node] != now->last_admitted_incarnation[node])
+			return false;
+		if (bound->membership_state[node] == now->membership_state[node])
+			continue;
+		if (bound->membership_state[node] != CLUSTER_MEMBER_JOINING
+			|| now->membership_state[node] != CLUSTER_MEMBER_MEMBER
+			|| bound->last_admitted_incarnation[node] == 0)
+			return false;
 	}
-	return false;
+	return true;
+}
+
+/* Only schedules the original Startup CF waiter. No holder identity or
+ * grant can be inferred from the membership or quorum observations. */
+bool
+cluster_startup_cf_wait_current(bool *pending)
+{
+	ClusterAuthorityBindingLocal binding;
+	ClusterFormationSnapshotV1 current;
+	ClusterAuthorityQuorumState quorum;
+
+	*pending = false;
+	if (!cluster_shared_config || MyBackendType != B_STARTUP || !AmStartupProcess()
+		|| cluster_current_phase() != CLUSTER_PHASE_3_RECOVERY
+		|| !cluster_authority_binding_copy(&binding) || binding.quorum_generation == 0
+		|| binding.storage_generation == 0 || !recovery_transport_components(&binding, false))
+		return false;
+	if (!cluster_reconfig_capture_formation_snapshot_v1(binding.origin_thread, &current)
+		|| current.local_epoch == 0 || current.local_epoch != binding.formation.local_epoch
+		|| current.prebump_sync_active || current.self_join_failed
+		|| memcmp(current.clean_departed_bitmap, binding.formation.clean_departed_bitmap,
+				  sizeof(current.clean_departed_bitmap)) != 0
+		|| memcmp(current.excluded_bitmap, binding.formation.excluded_bitmap,
+				  sizeof(current.excluded_bitmap)) != 0
+		|| !startup_cf_members_current(&binding.formation.membership, &current.membership))
+		return false;
+	quorum = cluster_authority_quorum_current(&binding);
+	*pending = quorum == CLUSTER_AUTHORITY_QUORUM_PENDING;
+	return quorum == CLUSTER_AUTHORITY_QUORUM_CURRENT;
 }
 
 bool

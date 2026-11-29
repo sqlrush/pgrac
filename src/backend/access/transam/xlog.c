@@ -6286,16 +6286,14 @@ ClusterStartupCfAwaitAttempt(const ClusterCfAttemptObservation *attempt, const c
 				 errdetail(
 					 "PGRAC_FAMILY=STARTUP_CONTROL consumer=%s operation=%s reason=UNSAFE_CF_WAIT",
 					 consumer, operation)));
-	if (attempt->owner_state_at_return == CLUSTER_LOCK_OWNER_EMPTY) {
-		if (!cluster_cf_held(attempt->mode))
-			return;
-	} else if (cluster_cf_retirement_snapshot(attempt->mode, NULL, &original)
-			   && original.cookie == attempt->control_owner_id
-			   && original.registry.message.key.holder.request_id == attempt->request_id
-			   && original.registry.message.key.holder.cluster_epoch == attempt->request_epoch) {
+	if (attempt->owner_state_at_return == CLUSTER_LOCK_OWNER_EMPTY
+		|| (cluster_cf_retirement_snapshot(attempt->mode, NULL, &original)
+			&& original.cookie == attempt->control_owner_id
+			&& original.registry.message.key.holder.request_id == attempt->request_id
+			&& original.registry.message.key.holder.cluster_epoch == attempt->request_epoch)) {
 		for (;;) {
 			ClusterCfRetirementSnapshot current;
-			bool held;
+			bool held, quorum_pending;
 
 			HandleStartupProcInterrupts();
 			CHECK_FOR_INTERRUPTS();
@@ -6310,7 +6308,7 @@ ClusterStartupCfAwaitAttempt(const ClusterCfAttemptObservation *attempt, const c
 				|| memcmp(&writer, &clusterStartupWriter, sizeof(writer)) != 0 || epoch == 0
 				|| cluster_epoch_get_current() != epoch
 				|| cluster_grd_redeclare_generation() != generation
-				|| !cluster_recovery_transport_components_current())
+				|| (!cluster_startup_cf_wait_current(&quorum_pending) && !quorum_pending))
 				ereport(FATAL,
 						(errcode(ERRCODE_CLUSTER_CONTROLFILE_AUTHORITY_UNAVAILABLE),
 						 errmsg("native startup context changed during control-file wait"),
@@ -6319,9 +6317,17 @@ ClusterStartupCfAwaitAttempt(const ClusterCfAttemptObservation *attempt, const c
 								   consumer, operation, epoch)));
 			ResetLatch(MyLatch);
 			held = cluster_cf_held(attempt->mode);
-			if (!held && cluster_cf_release_completed(attempt->mode, original.cookie))
-				return;
-			if (!held || cluster_cf_held(other)
+			if (!held && !cluster_cf_held(other)
+				&& (attempt->owner_state_at_return == CLUSTER_LOCK_OWNER_EMPTY
+					|| cluster_cf_release_completed(attempt->mode, original.cookie))) {
+				if (!quorum_pending)
+					return;
+				(void)WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 20,
+								WAIT_EVENT_CLUSTER_STARTUP_PHASE_3);
+				continue;
+			}
+			if (attempt->owner_state_at_return == CLUSTER_LOCK_OWNER_EMPTY || !held
+				|| cluster_cf_held(other)
 				|| !cluster_cf_retirement_snapshot(attempt->mode, NULL, &current)
 				|| current.cookie != original.cookie
 				|| current.registry.handle.slot != original.registry.handle.slot
@@ -6802,7 +6808,7 @@ ClusterStartupWriterAwaitCfRetirement(const EndOfWalRecoveryInfo *input)
 	epoch = cluster_epoch_get_current();
 	generation = cluster_grd_redeclare_generation();
 	for (;;) {
-		bool pending = false;
+		bool pending = false, quorum_pending;
 
 		HandleStartupProcInterrupts();
 		CHECK_FOR_INTERRUPTS();
@@ -6837,7 +6843,7 @@ ClusterStartupWriterAwaitCfRetirement(const EndOfWalRecoveryInfo *input)
 					|| timeline != selected.timeline))
 			|| epoch == 0 || cluster_epoch_get_current() != epoch
 			|| cluster_grd_redeclare_generation() != generation
-			|| !cluster_recovery_transport_components_current())
+			|| (!cluster_startup_cf_wait_current(&quorum_pending) && !quorum_pending))
 			ereport(FATAL,
 					(errcode(ERRCODE_CLUSTER_CONTROLFILE_AUTHORITY_UNAVAILABLE),
 					 errmsg("native startup context changed during control-file retirement"),
@@ -6872,13 +6878,14 @@ ClusterStartupWriterAwaitCfRetirement(const EndOfWalRecoveryInfo *input)
 								   (int)modes[i], before->cookie)));
 			pending = true;
 		}
-		if (!pending)
+		if (!pending && !quorum_pending)
 			return; /* Original Begin requalifies input and ROOT, granting no old authority. */
-		cluster_lock_owners_service_poll();
-		/* Owner service may consume the terminal handle. Finish its original
-		 * CF receipt before the next identity check or latch sleep. */
-		cluster_cf_retirement_poll();
-		if (cluster_cf_held(ShareLock) || cluster_cf_held(ExclusiveLock))
+		if (pending) {
+			cluster_lock_owners_service_poll();
+			/* Record the original CF receipt if owner service consumed its handle. */
+			cluster_cf_retirement_poll();
+		}
+		if (quorum_pending || cluster_cf_held(ShareLock) || cluster_cf_held(ExclusiveLock))
 			(void)WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 20,
 							WAIT_EVENT_CLUSTER_STARTUP_PHASE_3);
 	}

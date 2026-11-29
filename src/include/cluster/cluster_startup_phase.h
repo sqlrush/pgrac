@@ -327,6 +327,8 @@ extern void cluster_authority_readiness_clear(void);
  * failure-rebuild episode. Never use this predicate to admit acquisitions. */
 extern bool cluster_recovery_transport_is_current(void);
 extern bool cluster_recovery_transport_components_current(void); /* RF-ROOT P6 */
+/* False with pending set permits only another local CF retirement check. */
+extern bool cluster_startup_cf_wait_current(bool *pending);
 extern bool cluster_recovery_authority_is_current(void);
 /* Actual StartupProcess only, outside CF/critical sections. Re-read the same
  * bound control proof; never create a binding or publish ordinary service. */

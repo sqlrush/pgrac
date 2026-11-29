@@ -2404,9 +2404,10 @@ test_cluster_startup_cf_entry: test_cluster_startup_cf_entry.c test_cluster_cf_e
 # Actual merge caller, including original IR acquire-set rollback before CF wait.
 test_cluster_merge_ir_cf_types.inc: $(top_srcdir)/src/backend/cluster/cluster_recovery_merge.c Makefile
 	awk '/^#define CLUSTER_RECOVERY_FENCE_PLAN_MAGIC/ { print; magic++ } \
-	     /^typedef struct (ClusterRecoveryFenceOrigin|RecoveryFenceCfContext)/ || /^struct ClusterRecoveryFencePlan/ || /^typedef enum RecoveryFenceSealStep/ { emit=1; n++ } \
-	     emit { print } /^};/ || /^} (ClusterRecoveryFenceOrigin|RecoveryFenceCfContext|RecoveryFenceSealStep);/ { emit=0 } \
-	     END { if (magic != 1 || n != 4 || emit) exit 1 }' $< > $@.tmp
+	     /^static uint64 recovery_fence_episode_id;/ { print; episode++ } \
+	     /^typedef struct (ClusterRecoveryFenceOrigin|RecoveryFenceConfirmDelta|RecoveryFenceCfContext)/ || /^struct ClusterRecoveryFencePlan/ || /^typedef enum RecoveryFenceSealStep/ { emit=1; n++ } \
+	     emit { print } /^};/ || /^} (ClusterRecoveryFenceOrigin|RecoveryFenceConfirmDelta|RecoveryFenceCfContext|RecoveryFenceSealStep);/ { emit=0 } \
+	     END { if (magic != 1 || episode != 1 || n != 5 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
 test_cluster_merge_ir_cf.inc: $(top_srcdir)/src/backend/cluster/cluster_recovery_merge.c Makefile
