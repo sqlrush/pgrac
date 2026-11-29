@@ -61,6 +61,9 @@ extern void cluster_control_native_files_creation_shmem_init_v2(void);
 /* Unknown is refusal, never permission to select a legacy file. No CF, I/O,
  * allocation or family-lock acquisition on the following local read path. */
 extern ClusterControlNativeModeV2 cluster_control_native_files_mode_v2(void);
+/* Memory-only observation of the same published MANAGED selection. A real
+ * change advances table_generation under the bank lock, including debt adoption. */
+extern bool cluster_control_native_files_generation_current_v2(uint64 startup_generation, uint64 table_generation);
 extern bool cluster_control_native_files_info_v2(ClusterControlNativeTableInfoV2 *out);
 /* Complete local observation for the original checkpoint/file owner. Both
  * vectors are copied by value from one published MANAGED table; no 64-row

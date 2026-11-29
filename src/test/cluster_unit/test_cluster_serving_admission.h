@@ -436,7 +436,8 @@ test_startup_service_open(const char *phase)
 {
 	ClusterSemanticActivationRefusal refusal;
 	ClusterWalWriterToken writer;
-	bool expect_open = strcmp(phase, "released") == 0 || strcmp(phase, "released-tt") == 0;
+	bool expect_open = strcmp(phase, "released") == 0 || strcmp(phase, "released-tt") == 0
+		|| strcmp(phase, "managed-borrow") == 0;
 
 	test_serving_setup(false);
 	UT_ASSERT_EQ(fread(&test_recovered_checkpoint, sizeof(test_recovered_checkpoint), 1, stdin), 1);

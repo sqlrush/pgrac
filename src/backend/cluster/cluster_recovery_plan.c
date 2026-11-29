@@ -53,6 +53,7 @@
 #include "miscadmin.h"
 #include "cluster/cluster_control_root.h" /* RF-ROOT P7 G1b step 4: canonical verdict source */
 #include "cluster/cluster_cold_recovery.h"
+#include "cluster/cluster_control_native_files.h"
 #include "cluster/cluster_reconfig.h"
 #include "cluster/cluster_recovery_duty.h"
 #include "cluster/cluster_recovery_plan.h"
@@ -92,6 +93,7 @@ typedef struct ClusterRecoveryCheckpointSlotV1 {
 	ClusterRecoveryCtrcResultValueV1 ctrc_result;
 	uint64 ctrc_accepted_generation;
 	uint64 ctrc_service_generation;
+	uint64 service_table_generation; /* Original managed selection; zero for legacy. */
 	bool relmap_required;
 } ClusterRecoveryCheckpointSlotV1;
 
@@ -638,6 +640,7 @@ cluster_recovery_checkpoint_revoke_v1(const struct ClusterRecoveryStartV1 *start
 			memset(&slot->ctrc_result, 0, sizeof(slot->ctrc_result));
 			slot->ctrc_accepted_generation = 0;
 			slot->ctrc_service_generation = 0;
+			slot->service_table_generation = 0;
 			slot->relmap_required = false;
 		}
 		SpinLockRelease(&slot->lock);
@@ -667,6 +670,7 @@ cluster_recovery_checkpoint_register_v1(const struct ClusterRecoveryStartV1 *sta
 		memset(&slot->ctrc_result, 0, sizeof(slot->ctrc_result));
 		slot->ctrc_accepted_generation = 0;
 		slot->ctrc_service_generation = 0;
+		slot->service_table_generation = 0;
 		slot->relmap_required = false;
 		slot->valid = true;
 		published = true;
@@ -807,6 +811,7 @@ cluster_recovery_ctrc_result_collect_v1(const struct ClusterRecoveryStartV1 *sta
 		slot->ctrc_result = result;
 		slot->ctrc_accepted_generation = 0;
 		slot->ctrc_service_generation = 0;
+		slot->service_table_generation = 0;
 		ok = true;
 	}
 	SpinLockRelease(&slot->lock);
@@ -1085,6 +1090,7 @@ cluster_recovery_ctrc_result_observe_accepted_v1(ClusterRecoveryCtrcResultObserv
 {
 	ClusterRecoveryCtrcResultObservationV1 observed;
 	ClusterRecoveryCheckpointSlotV1 *slot;
+	uint64 table_generation;
 	bool same;
 
 	if (out != NULL)
@@ -1099,11 +1105,18 @@ cluster_recovery_ctrc_result_observe_accepted_v1(ClusterRecoveryCtrcResultObserv
 		&& memcmp(&slot->ctrc_result, &observed.result, sizeof(slot->ctrc_result)) == 0
 		&& slot->ctrc_accepted_generation == observed.result.result_generation;
 	same = same && !slot->relmap_required;
+	table_generation = slot->service_table_generation;
 	if (same)
 		observed.service_generation = slot->ctrc_service_generation;
 	SpinLockRelease(&slot->lock);
 	if (!same)
 		return false;
+	/* A native selection change after claim release retires the serving proof.
+	 * The accepted recovery component remains observable on its original cut. */
+	if (observed.service_generation && table_generation
+		&& !cluster_control_native_files_generation_current_v2(observed.checkpoint.owner.owner_boot,
+															 table_generation))
+		observed.service_generation = 0;
 	*out = observed;
 	return true;
 }
@@ -1576,14 +1589,16 @@ ClusterFinishColdRecoveryService(EndOfWalRecoveryInfo *info)
 	ClusterWalWriterToken writer;
 	uint8 operation_uuid[16];
 	uint64 install_generation;
-	uint64 generation;
+	uint64 generation, table_generation;
 	bool current;
 
 	if (info == NULL || (start = info->cluster_tx_start) == NULL
-		|| !ClusterColdRecoveryServiceInputsCurrent(info)
 		|| start != checkpoint_registered_start || cluster_recovery_plan_shmem == NULL
 		|| !ClusterColdRecoveryTxCheckpointOwnerV1(start, &owner)
 		|| memcmp(&owner, &checkpoint_registered_owner, sizeof(owner)) != 0)
+		return false;
+	table_generation = ClusterColdRecoveryServiceTableGeneration(info);
+	if (table_generation == UINT64_MAX)
 		return false;
 	slot = &cluster_recovery_plan_shmem->checkpoint_owner;
 	SpinLockAcquire(&slot->lock);
@@ -1604,7 +1619,7 @@ ClusterFinishColdRecoveryService(EndOfWalRecoveryInfo *info)
 		|| !cluster_recovery_merge_claim_is_held() || !ClusterColdRecoveryServiceInputsCurrent(info))
 		return false;
 	cluster_relmap_arbitrate_pendings();
-	if (!ClusterColdRecoveryServiceInputsCurrent(info))
+	if (ClusterColdRecoveryServiceTableGeneration(info) != table_generation)
 		return false;
 	SpinLockAcquire(&slot->lock);
 	current = recovery_service_slot_same(slot, generation, &owner, &tx, &ctrc);
@@ -1626,12 +1641,16 @@ ClusterFinishColdRecoveryService(EndOfWalRecoveryInfo *info)
 		|| install_generation != owner.install_generation
 		|| memcmp(operation_uuid, owner.operation_uuid, sizeof(operation_uuid)) != 0
 		|| writer.epoch != owner.writer.epoch || writer.startup_first_lsn != owner.writer.startup_first_lsn
-		|| !checkpoint_ref_same(&writer.ref, &owner.writer.ref))
+		|| !checkpoint_ref_same(&writer.ref, &owner.writer.ref)
+		|| (table_generation
+			&& !cluster_control_native_files_generation_current_v2(owner.owner_boot, table_generation)))
 		return false;
 	SpinLockAcquire(&slot->lock);
 	current = recovery_service_slot_same(slot, generation, &owner, &tx, &ctrc);
-	if (current)
+	if (current) {
+		slot->service_table_generation = table_generation;
 		slot->ctrc_service_generation = ctrc.result_generation;
+	}
 	SpinLockRelease(&slot->lock);
 	return current;
 }

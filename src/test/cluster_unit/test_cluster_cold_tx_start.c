@@ -453,6 +453,7 @@ static void test_fatal(void)
  * and retirement boundaries, controlled alongside the original writer leaves. */
 static bool claim_held, claim_read_ok, claim_arbitrate_error, claim_release_error;
 static uint64 claim_serial;
+static void (*claim_release_step)(void);
 static unsigned claim_arbitrations, claim_releases, claim_destroys_at_release;
 uint64 cluster_recovery_merge_claim_owner_v1(void);
 bool cluster_recovery_merge_claim_owner_current_nowait_v1(uint64 owner);
@@ -479,6 +480,7 @@ void cluster_recovery_merge_claim_release_if_held(void)
 	claim_destroys_at_release = input_destroys;
 	claim_releases++;
 	claim_held = false;
+	if (claim_release_step != NULL) claim_release_step();
 }
 static void actual_startup_eor_claim(EndOfWalRecoveryInfo *endOfRecoveryInfo)
 {
@@ -786,6 +788,7 @@ static void reset(void)
 	claim_held = claim_read_ok = true;
 	claim_serial = 19;
 	claim_arbitrate_error = claim_release_error = false;
+	claim_release_step = NULL;
 	claim_arbitrations = claim_releases = claim_destroys_at_release = 0;
 	found_window_region = false;
 	cluster_recovery_plan_shmem_init();
@@ -2612,12 +2615,26 @@ static void startup_local_empty_reset(void);
 #include "test_cluster_cold_start_native_table.inc"
 
 static int
-write_startup_service_observations(const char *phase)
+emit_startup_service_observations(const ClusterWalWriterToken *writer)
 {
+	ClusterRecoveryCheckpointObservationV1 checkpoint;
 	ClusterRecoveryTxResultObservationV1 tx;
 	ClusterRecoveryCtrcResultObservationV1 ctrc;
+
+	serving_actor();
+	if (ut_current_failed || !cluster_recovery_checkpoint_observe_v1(&checkpoint)
+		|| !cluster_recovery_tx_result_observe_accepted_v1(&tx)
+		|| !cluster_recovery_ctrc_result_observe_accepted_v1(&ctrc))
+		return 1;
+	return fwrite(&checkpoint, sizeof(checkpoint), 1, stdout) != 1
+		|| fwrite(writer, sizeof(*writer), 1, stdout) != 1
+		|| fwrite(&tx, sizeof(tx), 1, stdout) != 1 || fwrite(&ctrc, sizeof(ctrc), 1, stdout) != 1;
+}
+
+static int
+write_startup_service_observations(const char *phase)
+{
 	ClusterWalWriterToken writer;
-	ClusterRecoveryCheckpointObservationV1 checkpoint;
 	uint8 operation[16];
 
 	bool has_terminal = strcmp(phase, "released-tt") == 0 || strcmp(phase, "changed-tt") == 0;
@@ -2659,14 +2676,7 @@ write_startup_service_observations(const char *phase)
 		fatal_armed = false;
 	} else if (strcmp(phase, "accepted") != 0)
 		return 1;
-	serving_actor();
-	if (ut_current_failed || !cluster_recovery_checkpoint_observe_v1(&checkpoint)
-		|| !cluster_recovery_tx_result_observe_accepted_v1(&tx)
-		|| !cluster_recovery_ctrc_result_observe_accepted_v1(&ctrc))
-		return 1;
-	return fwrite(&checkpoint, sizeof(checkpoint), 1, stdout) != 1
-		|| fwrite(&writer, sizeof(writer), 1, stdout) != 1
-		|| fwrite(&tx, sizeof(tx), 1, stdout) != 1 || fwrite(&ctrc, sizeof(ctrc), 1, stdout) != 1;
+	return emit_startup_service_observations(&writer);
 }
 
 int main(void)

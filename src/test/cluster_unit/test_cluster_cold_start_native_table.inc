@@ -239,6 +239,13 @@ start_native_table_tests(void)
 /* The Start/census boundary is real. The separate census suite executes the
  * original table/Borrow/scanner; this leaf checks its fixed snapshot contract. */
 bool
+cluster_control_native_files_generation_current_v2(uint64 startup, uint64 generation)
+{
+	return start_table_installed && start_table_view.mode == CLUSTER_NATIVE_FILES_MANAGED_V2
+		&& start_table_view.startup_generation == startup && start_table_view.table_generation == generation;
+}
+
+bool
 cluster_control_native_files_info_v2(ClusterControlNativeTableInfoV2 *out)
 {
 	start_table_infos++;

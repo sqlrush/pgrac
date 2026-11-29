@@ -1006,28 +1006,37 @@ ClusterColdRecoveryTxCurrent(const struct ClusterRecoveryStartV1 *start)
 
 /* The ordinary service handoff applies to discharged work only. A PREPARED
  * debt retains protection even when this process has already adopted its ROOT. */
-bool
-ClusterColdRecoveryServiceInputsCurrent(const EndOfWalRecoveryInfo *info)
+uint64
+ClusterColdRecoveryServiceTableGeneration(const EndOfWalRecoveryInfo *info)
 {
 	const struct ClusterRecoveryStartV1 *start;
 	ClusterControlNativeTableInfoV2 table;
 	const uint8 *reference;
 
 	if (info == NULL || !ClusterColdRecoveryTxCurrent(info->cluster_tx_start))
-		return false;
+		return UINT64_MAX;
 	start = info->cluster_tx_start;
 	if (info->cluster_cold_inputs != start->inputs || !start->effects_fixed
 		|| !start->ctrc_observation_complete || start->relmap_declared || start->debt_start.entered)
-		return false;
+		return UINT64_MAX;
 	if (!start->managed_relmap_table)
-		return true;
+		return 0;
 	reference = start->relmap_table.control.registry_reference;
 	if ((!cluster_recovery_registry_reference_valid_v2(reference)
 		 && !cluster_recovery_registry_reference_valid_v3(reference, CATALOG_VERSION_NO))
 		|| !cluster_control_native_files_info_v2(&table))
-		return false;
+		return UINT64_MAX;
 	table.borrowed = start->relmap_table.borrowed;
-	return memcmp(&table, &start->relmap_table, sizeof(table)) == 0;
+	if (memcmp(&table, &start->relmap_table, sizeof(table)) != 0
+		|| !cluster_control_native_files_generation_current_v2(start->owner_boot, table.table_generation))
+		return UINT64_MAX;
+	return table.table_generation;
+}
+
+bool
+ClusterColdRecoveryServiceInputsCurrent(const EndOfWalRecoveryInfo *info)
+{
+	return ClusterColdRecoveryServiceTableGeneration(info) != UINT64_MAX;
 }
 
 bool

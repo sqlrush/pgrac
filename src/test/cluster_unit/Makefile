@@ -2188,7 +2188,6 @@ test_cluster_recovery_stop: test_cluster_recovery_stop.c unit_test.h \
         $(top_srcdir)/src/include/cluster/cluster_recovery_ctrc_record.h $(CLUSTER_UNIT_CRYPTOHASH_O) Makefile
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
 		$(top_srcdir)/src/backend/cluster/cluster_wal_claim.c \
-        $(top_srcdir)/src/backend/cluster/cluster_recovery_ctrc_record.c \
         $(CLUSTER_UNIT_CRYPTOHASH_O) $(top_builddir)/src/common/libpgcommon_srv.a \
 		$(CLUSTER_UNIT_PORT_LIBS) $(CLUSTER_UNDO_TEST_GC_SECTIONS) \
         $(filter-out -lpgcommon -lpgport,$(LIBS)) -o $@
@@ -17818,5 +17817,5 @@ clean-start-real-debt-readback:
 # Pass original accepted observations between the two native fixture binaries.
 .PHONY: check_recovered_start_open
 check: check_recovered_start_open
-check_recovered_start_open: test_cluster_cold_tx_start test_cluster_r4_activation_fsm
+check_recovered_start_open: test_cluster_cold_tx_start test_cluster_r4_activation_fsm test_cluster_start_real_debt_readback
 	python3 $(srcdir)/check_recovered_start_open.py

@@ -315,7 +315,8 @@ typedef struct ClusterRecoveryCtrcResultValueV1 {
 typedef struct ClusterRecoveryCtrcResultObservationV1 {
 	ClusterRecoveryCheckpointObservationV1 checkpoint;
 	ClusterRecoveryCtrcResultValueV1 result;
-	/* Zero until Startup finishes the physical handoff and releases its claim. */
+	/* Zero until Startup releases its claim. Withheld when the original
+	 * managed table publication is in flight or superseded at observation. */
 	uint64 service_generation;
 } ClusterRecoveryCtrcResultObservationV1;
 

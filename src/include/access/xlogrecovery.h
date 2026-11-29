@@ -147,6 +147,8 @@ extern EndOfWalRecoveryInfo *FinishWalRecovery(void);
 extern void ShutdownWalRecovery(void);
 #ifdef USE_PGRAC_CLUSTER
 extern void ClusterReleaseColdRecoveryInputs(EndOfWalRecoveryInfo *info);
+/* Original Start selection. Zero denotes verified legacy; UINT64_MAX is refusal. */
+extern uint64 ClusterColdRecoveryServiceTableGeneration(const EndOfWalRecoveryInfo *info);
 extern bool ClusterColdRecoveryServiceInputsCurrent(const EndOfWalRecoveryInfo *info);
 extern bool ClusterFinishColdRecoveryService(EndOfWalRecoveryInfo *info);
 extern bool ClusterBeginColdRecoveryTx(EndOfWalRecoveryInfo *info);

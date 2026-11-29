@@ -639,9 +639,81 @@ UT_TEST(service_handoff_distinguishes_basis_from_inherited_prepared)
 	}
 }
 
+static uint8 service_prepared_ref[128];
+
+static void
+service_replace_basis(void)
+{
+	memcpy(start_table_view.control.registry_reference, service_prepared_ref, sizeof(service_prepared_ref));
+	start_table_view.table_generation++;
+}
+
+static void
+service_other_borrow(void)
+{
+	start_table_view.borrowed++;
+}
+
+static int
+run_managed_service_handoff(unsigned fault, bool emit)
+{
+	ClusterControlDebtTransitionViewV2 view;
+	ClusterRecoveryCtrcResultObservationV1 receipt;
+	ClusterWalWriterToken writer;
+	uint8 operation[16], basis[128];
+
+	files_begin();
+	UT_ASSERT(cluster_control_root_debt_transition_get_v2(files_transition, &view));
+	memcpy(basis, view.basis_reference, sizeof(basis));
+	memcpy(service_prepared_ref, view.prepared_reference, sizeof(service_prepared_ref));
+	files_end();
+	serving_handoff_fixture = emit;
+	start_table_managed_fixture = true;
+	start_table_registry_fixture = basis;
+	ctrc_handoff_fixture(false, true);
+	start_table_registry_fixture = NULL;
+	start_table_managed_fixture = false;
+	UT_ASSERT(ClusterStartupInstalledWriterV1(&writer, operation));
+	claim_release_step = fault == 0 ? service_replace_basis : service_other_borrow;
+	fatal_armed = true;
+	if (setjmp(fatal_jump) == 0) {
+		actual_startup_finish_tx(&info);
+		UT_ASSERT(fault != 0);
+	} else
+		UT_ASSERT_EQ(fault, 0);
+	fatal_armed = false;
+	UT_ASSERT_EQ(claim_releases, 1);
+	UT_ASSERT(info.cluster_tx_start == NULL);
+	serving_actor();
+	UT_ASSERT(cluster_recovery_ctrc_result_observe_accepted_v1(&receipt));
+	UT_ASSERT_EQ(receipt.service_generation, fault == 0 ? 0 : receipt.result.result_generation);
+	if (fault == 1) {
+		service_replace_basis();
+		UT_ASSERT(cluster_recovery_ctrc_result_observe_accepted_v1(&receipt));
+		UT_ASSERT_EQ(receipt.service_generation, 0);
+	}
+	startup_actor();
+	return emit ? emit_startup_service_observations(&writer) : ut_current_failed != 0;
+}
+
+UT_TEST(service_receipt_requires_original_managed_table_through_release_and_observation)
+{
+	for (unsigned fault = 0; fault < 3; fault++)
+		UT_ASSERT_EQ(run_managed_service_handoff(fault, false), 0);
+}
+
 int main(void)
 {
-	UT_PLAN(17);
+	const char *phase = getenv("PGRAC_TEST_STARTUP_SERVICE");
+
+	if (phase != NULL) {
+		if (strcmp(phase, "managed-replaced-at-release") == 0) return run_managed_service_handoff(0, true);
+		if (strcmp(phase, "managed-replaced-before-observation") == 0) return run_managed_service_handoff(1, true);
+		if (strcmp(phase, "managed-borrow") == 0) return run_managed_service_handoff(2, true);
+		return 1;
+	}
+	UT_PLAN(18);
+	UT_RUN(service_receipt_requires_original_managed_table_through_release_and_observation);
 	UT_RUN(service_handoff_distinguishes_basis_from_inherited_prepared);
 	UT_RUN(original_start_reads_all_real_batches_without_mutation_or_token_changes);
 	UT_RUN(original_start_real_root_damage_revokes_without_repair_or_retry);

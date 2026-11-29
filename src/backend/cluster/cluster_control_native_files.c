@@ -324,6 +324,23 @@ cluster_control_native_files_mode_v2(void)
 	return mode;
 }
 bool
+cluster_control_native_files_generation_current_v2(uint64 startup_generation, uint64 table_generation)
+{
+	const ClusterControlNativeTableInfoV2 *info;
+	bool same;
+
+	if (native_files == NULL || startup_generation == 0 || startup_generation == UINT64_MAX
+		|| table_generation == 0 || table_generation == UINT64_MAX)
+		return false;
+	SpinLockAcquire(&native_files->lock);
+	info = &native_files->banks[native_files->active].info;
+	same = !native_files->publishing && info->mode == CLUSTER_NATIVE_FILES_MANAGED_V2
+		&& info->startup_generation == startup_generation && info->table_generation == table_generation;
+	SpinLockRelease(&native_files->lock);
+	return same;
+}
+
+bool
 cluster_control_native_files_info_v2(ClusterControlNativeTableInfoV2 *out)
 {
 	if (!native_files || !native_distinct(out, sizeof(*out)))
