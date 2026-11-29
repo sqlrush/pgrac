@@ -728,6 +728,19 @@ static int test_cf_lock_calls = 0;
 static int test_durable_rename_calls = 0;
 static bool test_fail_primary_rename = false;
 static bool test_fail_after_primary_rename = false;
+typedef enum CloseGrantCut {
+	CLOSE_NO_CUT,
+	CLOSE_BACKUP_RENAME,
+	CLOSE_BACKUP_SYNC,
+	CLOSE_PRIMARY_PRESYNC,
+	CLOSE_PRIMARY_RENAME,
+	CLOSE_PRIMARY_SYNC_ERROR,
+	CLOSE_RETRY_FILE_SYNC,
+	CLOSE_RETRY_DIR_SYNC
+} CloseGrantCut;
+static CloseGrantCut test_close_grant_cut;
+static bool test_track_close_rename;
+static bool test_close_primary_sync_error;
 static bool test_fail_global_sync = false;
 bool data_sync_retry;
 static unsigned test_global_syncs;
@@ -1010,21 +1023,70 @@ CloseTransientFile(int fd)
 	return close(fd);
 }
 
+/* Use the real namespace operation. For the close publisher the fault is
+ * on the subsequent fsync of the newly renamed primary. */
+int
+rename(const char *oldfile, const char *newfile)
+{
+	int result = renameat(AT_FDCWD, oldfile, AT_FDCWD, newfile);
+
+	if (result == 0 && test_track_close_rename
+		&& strstr(newfile, CLUSTER_CONTROL_ROOT_REL_PATH) != NULL) {
+		++test_durable_rename_calls;
+		if (strstr(newfile, CLUSTER_CONTROL_ROOT_BAK_REL_PATH) != NULL) {
+			if (test_close_grant_cut == CLOSE_BACKUP_RENAME)
+				test_cf_clusterwide = false;
+		} else {
+			if (test_close_grant_cut == CLOSE_PRIMARY_RENAME)
+				test_cf_clusterwide = false;
+			if (test_checkpoint_published_hook != NULL)
+				test_checkpoint_published_hook();
+			if (test_release_after_primary)
+				test_cf_release_confirmed = false;
+			test_close_primary_sync_error = test_fail_after_primary_rename;
+		}
+	}
+	return result;
+}
+
 int
 pg_fsync(int fd)
 {
 	struct stat st;
 	struct stat global_st;
 	char global_path[MAXPGPATH];
+
+	if (test_close_grant_cut == CLOSE_PRIMARY_PRESYNC && test_durable_rename_calls == 1) {
+		char primary[MAXPGPATH];
+		struct stat target;
+
+		snprintf(primary, sizeof(primary), "%s/%s", test_root, CLUSTER_CONTROL_ROOT_REL_PATH);
+		if (stat(primary, &target) == 0 && fstat(fd, &st) == 0
+			&& st.st_dev == target.st_dev && st.st_ino == target.st_ino)
+			test_cf_clusterwide = false;
+	}
+	if (test_close_primary_sync_error) {
+		test_close_primary_sync_error = false;
+		if (test_close_grant_cut == CLOSE_PRIMARY_SYNC_ERROR)
+			test_cf_clusterwide = false;
+		errno = EIO;
+		return -1;
+	}
 	snprintf(global_path, sizeof(global_path), "%s/global", test_root);
 	if (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode) && stat(global_path, &global_st) == 0
 		&& st.st_dev == global_st.st_dev && st.st_ino == global_st.st_ino) {
 		++test_global_syncs;
+		if ((test_close_grant_cut == CLOSE_BACKUP_SYNC && test_global_syncs == 1)
+			|| (test_close_grant_cut == CLOSE_RETRY_DIR_SYNC && test_global_syncs == 2))
+			test_cf_clusterwide = false;
 		if (test_fail_global_sync) {
 			errno = EIO;
 			return -1;
 		}
 	}
+	if (test_close_grant_cut == CLOSE_RETRY_FILE_SYNC && test_durable_rename_calls == 2
+		&& test_global_syncs == 1)
+		test_cf_clusterwide = false;
 	if (test_startup_sync_hook != NULL)
 		test_startup_sync_hook();
 	if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == CLUSTER_WAL_CLAIM_V2_BYTES)
@@ -1048,12 +1110,31 @@ pg_fsync(int fd)
 	return fsync(fd);
 }
 
+static bool
+sync_close_test_target(const char *path, bool missing_ok)
+{
+	int fd = open(path, O_RDWR);
+	bool synced;
+
+	if (fd < 0)
+		return missing_ok && errno == ENOENT;
+	synced = pg_fsync(fd) == 0;
+	return close(fd) == 0 && synced;
+}
+
 int
 durable_rename(const char *oldfile, const char *newfile, int elevel pg_attribute_unused())
 {
 	int result;
 	bool primary
 		= strstr(newfile, CLUSTER_CONTROL_ROOT_REL_PATH) != NULL && strstr(newfile, ".bak") == NULL;
+	/* Preserve fd.c's old-target sync and new-target sync for a publisher
+	 * using the generic durable_rename entry. Both routes then see the
+	 * same real rename and the same injected grant changes. */
+	if (test_track_close_rename)
+		return sync_close_test_target(newfile, true) && rename(oldfile, newfile) == 0
+					   && sync_close_test_target(newfile, false) ? 0 : -1;
+
 	test_durable_rename_calls++;
 	test_last_rename_order = ++test_order_seq;
 	if (test_fail_primary_rename && strstr(newfile, CLUSTER_CONTROL_ROOT_REL_PATH) != NULL
@@ -1067,7 +1148,7 @@ durable_rename(const char *oldfile, const char *newfile, int elevel pg_attribute
 		if (test_release_after_primary)
 			test_cf_release_confirmed = false;
 	}
-	result = rename(oldfile, newfile);
+	result = renameat(AT_FDCWD, oldfile, AT_FDCWD, newfile);
 	if (test_walr_recovered_strict && primary && result == 0) {
 		UT_ASSERT(test_walr_owner_active && test_walr_set_count == 2);
 		UT_ASSERT_EQ(test_actual_cf, ExclusiveLock);
@@ -2179,6 +2260,7 @@ static void
 wipe_root_files(void)
 {
 	char path[MAXPGPATH];
+	test_track_close_rename = test_close_primary_sync_error = false;
 	test_reserve_mode = false;
 	test_merge_claim_node = -1;
 	test_merge_claim_serial = 0;
@@ -4093,34 +4175,43 @@ refuse_close_directory_sync(void)
 	test_fail_global_sync = true;
 }
 
+static void
+prepare_node0_thread_close(ClusterControlRootSnapshot *before, ClusterControlRootReadToken *token,
+						   ClusterControlRootPatch *patch)
+{
+	ClusterControlRootMigrationImage image;
+	ClusterControlRootMigrationRoundV1 round;
+	ClusterControlRootFileToken file_token;
+
+	wipe_root_files();
+	build_migration(&image, &round);
+	image.records[0].lifecycle = CLUSTER_CONTROL_ROOT_LIFECYCLE_OPEN;
+	UT_ASSERT_EQ(cluster_control_root_create_prepared(&image, &round, &file_token),
+				 CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+	test_node_count = 2;
+	UT_ASSERT_EQ(
+		cluster_control_root_read_canonical(1, &image.records[0].identity,
+											CLUSTER_CONTROL_ROOT_READ_STRONG, before, token),
+		CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+	build_owner_rejoin_patch(before, 0, 0, patch);
+	patch->mask = UINT64_C(0x39);
+	patch->expected_lifecycle = CLUSTER_CONTROL_ROOT_LIFECYCLE_OPEN;
+	patch->desired.lifecycle = CLUSTER_CONTROL_ROOT_LIFECYCLE_CLOSED;
+	test_global_syncs = test_durable_rename_calls = 0;
+	test_track_close_rename = true;
+}
+
 UT_TEST(test_node0_close_finishes_visible_rename_under_cf)
 {
 	enum { DEFAULT_SYNC_ERROR, RETRY_SUCCEEDS, RETRY_SYNC_ERROR, RELEASE_UNCONFIRMED };
 	for (int fault = DEFAULT_SYNC_ERROR; fault <= RELEASE_UNCONFIRMED; fault++) {
-		ClusterControlRootMigrationImage image;
-		ClusterControlRootMigrationRoundV1 round;
-		ClusterControlRootFileToken file_token;
 		ClusterControlRootSnapshot before, after;
 		ClusterControlRootReadToken token, after_token;
 		ClusterControlRootPatch patch;
 		volatile bool caught = false;
 		volatile ClusterControlRootResult result = CLUSTER_CONTROL_ROOT_INVALID_ARGUMENT;
 
-		wipe_root_files();
-		build_migration(&image, &round);
-		image.records[0].lifecycle = CLUSTER_CONTROL_ROOT_LIFECYCLE_OPEN;
-		UT_ASSERT_EQ(cluster_control_root_create_prepared(&image, &round, &file_token),
-					 CLUSTER_CONTROL_ROOT_OK_PRIMARY);
-		test_node_count = 2;
-		UT_ASSERT_EQ(
-			cluster_control_root_read_canonical(1, &image.records[0].identity,
-												CLUSTER_CONTROL_ROOT_READ_STRONG, &before, &token),
-			CLUSTER_CONTROL_ROOT_OK_PRIMARY);
-		build_owner_rejoin_patch(&before, 0, 0, &patch);
-		patch.mask = UINT64_C(0x39);
-		patch.expected_lifecycle = CLUSTER_CONTROL_ROOT_LIFECYCLE_OPEN;
-		patch.desired.lifecycle = CLUSTER_CONTROL_ROOT_LIFECYCLE_CLOSED;
-		test_global_syncs = test_durable_rename_calls = 0;
+		prepare_node0_thread_close(&before, &token, &patch);
 		test_fail_after_primary_rename = true;
 		data_sync_retry = fault != DEFAULT_SYNC_ERROR;
 		if (fault == RETRY_SYNC_ERROR)
@@ -4154,6 +4245,84 @@ UT_TEST(test_node0_close_finishes_visible_rename_under_cf)
 		}
 	}
 	data_sync_retry = false;
+	wipe_root_files();
+}
+
+UT_TEST(test_node0_close_requires_current_cf_through_publication)
+{
+	for (CloseGrantCut cut = CLOSE_BACKUP_RENAME; cut <= CLOSE_RETRY_DIR_SYNC; cut++) {
+		ClusterControlRootSnapshot before;
+		ClusterControlRootReadToken token;
+		static ClusterControlRootSnapshot after;
+		static ClusterControlRootReadToken after_token;
+		ClusterControlRootPatch patch;
+		volatile bool caught = false;
+		volatile ClusterControlRootResult result = CLUSTER_CONTROL_ROOT_INVALID_ARGUMENT;
+
+		prepare_node0_thread_close(&before, &token, &patch);
+		memset(&after, 0xee, sizeof(after));
+		memset(&after_token, 0xee, sizeof(after_token));
+		data_sync_retry = true;
+		test_fail_after_primary_rename = cut >= CLOSE_PRIMARY_SYNC_ERROR;
+		test_close_grant_cut = cut;
+		test_capture_error_level = true;
+		test_last_error_level = 0;
+		PG_TRY();
+		{
+			result = cluster_control_root_compare_and_publish(
+				&token, &patch, CLUSTER_CONTROL_ROOT_PUBLISH_THREAD_CLEAN_CLOSE, &after,
+				&after_token);
+		}
+		PG_CATCH();
+		{
+			caught = true;
+		}
+		PG_END_TRY();
+		test_capture_error_level = false;
+		test_close_grant_cut = CLOSE_NO_CUT;
+		UT_ASSERT(!test_cf_clusterwide);
+		UT_ASSERT_EQ(after.lifecycle, 0);
+		UT_ASSERT_EQ(after_token.file_txn_seq, 0);
+		if (cut <= CLOSE_PRIMARY_PRESYNC) {
+			UT_ASSERT(!caught);
+			UT_ASSERT_EQ(result, CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE);
+			UT_ASSERT_EQ(test_durable_rename_calls, 1);
+			test_cf_clusterwide = true;
+			UT_ASSERT_EQ(cluster_control_root_read_canonical(1, &before.identity,
+							 CLUSTER_CONTROL_ROOT_READ_STRONG, &after, &after_token),
+						 CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+			UT_ASSERT_EQ(after.lifecycle, CLUSTER_CONTROL_ROOT_LIFECYCLE_OPEN);
+			UT_ASSERT(memcmp(&token, &after_token, sizeof(token)) == 0);
+		} else {
+			UT_ASSERT(caught);
+			UT_ASSERT_EQ(test_last_error_level, PANIC);
+			UT_ASSERT_EQ(test_durable_rename_calls, 2);
+			if (cut == CLOSE_PRIMARY_SYNC_ERROR || cut == CLOSE_RETRY_FILE_SYNC)
+				UT_ASSERT_EQ(test_global_syncs, 1);
+		}
+	}
+	data_sync_retry = false;
+	wipe_root_files();
+}
+
+UT_TEST(test_node0_close_requires_enabled_fsync)
+{
+	ClusterControlRootSnapshot before, after;
+	ClusterControlRootReadToken token, after_token;
+	ClusterControlRootPatch patch;
+
+	prepare_node0_thread_close(&before, &token, &patch);
+	enableFsync = false;
+	UT_ASSERT_EQ(cluster_control_root_compare_and_publish(
+					 &token, &patch, CLUSTER_CONTROL_ROOT_PUBLISH_THREAD_CLEAN_CLOSE, &after,
+					 &after_token), CLUSTER_CONTROL_ROOT_STORAGE_CONTRACT_UNVERIFIED);
+	UT_ASSERT_EQ(test_durable_rename_calls, 0);
+	UT_ASSERT_EQ(after_token.file_txn_seq, 0);
+	enableFsync = true;
+	UT_ASSERT_EQ(cluster_control_root_compare_and_publish(
+					 &token, &patch, CLUSTER_CONTROL_ROOT_PUBLISH_THREAD_CLEAN_CLOSE, &after,
+					 &after_token), CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+	UT_ASSERT_EQ(after.lifecycle, CLUSTER_CONTROL_ROOT_LIFECYCLE_CLOSED);
 	wipe_root_files();
 }
 
@@ -26861,7 +27030,9 @@ main(int argc, char **argv)
 		return fixture_root_main(argc, argv);
 	setup_fixture();
 	if (getenv("PGRAC_TEST_THREAD_CLEAN_CLOSE") != NULL) {
-		UT_PLAN(1);
+		UT_PLAN(3);
+		UT_RUN(test_node0_close_requires_current_cf_through_publication);
+		UT_RUN(test_node0_close_requires_enabled_fsync);
 		UT_RUN(test_node0_close_finishes_visible_rename_under_cf);
 		UT_DONE();
 		return ut_failed_count ? 1 : 0;
@@ -27528,7 +27699,7 @@ main(int argc, char **argv)
 		UT_DONE();
 		return ut_failed_count ? 1 : 0;
 	}
-	UT_PLAN(649);
+	UT_PLAN(651);
 	UT_RUN(test_bootstrap4_actual_files_and_complete_history);
 	UT_RUN(test_bootstrap4_composer_metadata_and_alias_preserve_full_identity);
 	UT_RUN(test_bootstrap4_selected_registry_is_mandatory_and_exact);
@@ -28004,6 +28175,8 @@ main(int argc, char **argv)
 	UT_RUN(test_lifecycle_frozen_shape_matrix);
 	UT_RUN(test_initial_migration_requires_lineage_one);
 	UT_RUN(test_unconfirmed_release_returns_no_authority);
+	UT_RUN(test_node0_close_requires_current_cf_through_publication);
+	UT_RUN(test_node0_close_requires_enabled_fsync);
 	UT_RUN(test_node0_close_finishes_visible_rename_under_cf);
 	UT_RUN(test_primary_rename_failure_is_not_success);
 	UT_RUN(test_reserved_bytes_and_symlink_fail_closed);

@@ -242,6 +242,7 @@ sub new_pair
 		# The later strict two-member start therefore grows one database instead
 		# of asking a cluster-disabled seed to publish cluster-era authority.
 		$node0->append_conf('postgresql.conf', <<EOC);
+	fsync = on
 	cluster.enabled = on
 	cluster.interconnect_tier = tier1
 	cluster.lms_enabled = on

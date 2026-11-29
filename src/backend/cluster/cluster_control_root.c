@@ -4511,14 +4511,14 @@ read_source_wal_state(const ClusterControlRootSnapshot *expected_records,
 }
 
 static bool
-sync_control_path(const char *path, int flags)
+sync_control_path(const char *path, int flags, bool missing_ok)
 {
 	int fd = OpenTransientFile(path, flags | PG_BINARY);
 	bool fsync_ok;
 	bool close_ok;
 
 	if (fd < 0)
-		return false;
+		return missing_ok && errno == ENOENT;
 	fsync_ok = pg_fsync(fd) == 0;
 	close_ok = CloseTransientFile(fd) == 0;
 	return fsync_ok && close_ok;
@@ -4531,12 +4531,41 @@ fsync_parent_global(void)
 
 	if (!build_control_path(path, sizeof(path), "global"))
 		return false;
-	return sync_control_path(path, O_RDONLY);
+	return sync_control_path(path, O_RDONLY, false);
+}
+
+/* The staging file has already been synced and closed. Sync the old
+ * target as in durable_rename(), but check the grant after that blocking
+ * sync and immediately before the namespace change. */
+typedef enum CloseRenameResult {
+	CLOSE_RENAME_IO_ERROR,
+	CLOSE_RENAME_OK,
+	CLOSE_RENAME_REFUSED,
+	CLOSE_RENAME_LOST
+} CloseRenameResult;
+
+static CloseRenameResult
+rename_thread_close_image(const char *staged, const char *target, bool *renamed)
+{
+	if (!cluster_cf_held_is_clusterwide(ExclusiveLock))
+		return CLOSE_RENAME_REFUSED;
+	if (!sync_control_path(target, O_RDWR | O_NOFOLLOW, true))
+		return CLOSE_RENAME_IO_ERROR;
+	if (!cluster_cf_held_is_clusterwide(ExclusiveLock))
+		return CLOSE_RENAME_REFUSED;
+	if (rename(staged, target) != 0)
+		return CLOSE_RENAME_IO_ERROR;
+	*renamed = true;
+	if (!cluster_cf_held_is_clusterwide(ExclusiveLock))
+		return CLOSE_RENAME_LOST;
+	if (!sync_control_path(target, O_RDWR | O_NOFOLLOW, false))
+		return CLOSE_RENAME_IO_ERROR;
+	return cluster_cf_held_is_clusterwide(ExclusiveLock) ? CLOSE_RENAME_OK : CLOSE_RENAME_LOST;
 }
 
 static bool
-write_durable_image_size_reserved(const char *final_path, const uint8 *bytes, Size length,
-	uint8 *readback)
+write_durable_image_checked(const char *final_path, const uint8 *bytes, Size length,
+							uint8 *readback, CloseRenameResult *close_rename)
 {
 	uint8 random_bytes[8];
 	char temp_path[MAXPGPATH];
@@ -4585,9 +4614,15 @@ write_durable_image_size_reserved(const char *final_path, const uint8 *bytes, Si
 		goto cleanup_closed;
 	}
 	fd = -1;
-	if (durable_rename(temp_path, final_path, LOG) != 0)
-		goto cleanup_closed;
-	renamed = true;
+	if (close_rename) {
+		*close_rename = rename_thread_close_image(temp_path, final_path, &renamed);
+		if (*close_rename != CLOSE_RENAME_OK)
+			goto cleanup_closed;
+	} else {
+		if (durable_rename(temp_path, final_path, LOG) != 0)
+			goto cleanup_closed;
+		renamed = true;
+	}
 	if (!fsync_parent_global())
 		goto cleanup_closed;
 	{
@@ -4622,6 +4657,12 @@ cleanup_closed:
 	if (created && !renamed)
 		(void)unlink(temp_path);
 	return false;
+}
+
+static bool
+write_durable_image_size_reserved(const char *path, const uint8 *bytes, Size length, uint8 *readback)
+{
+	return write_durable_image_checked(path, bytes, length, readback, NULL);
 }
 
 /* Existing callers keep their writer; protective publication reserves its
@@ -4692,16 +4733,53 @@ finish_visible_thread_close(const ControlRootImage *before, const ControlRootIma
 	 * succeed even after the kernel discarded dirty data. */
 	if (!data_sync_retry)
 		ereport(PANIC, (errmsg("could not durably publish the control root for thread close")));
-	if (!build_control_path(path, sizeof(path), CLUSTER_CONTROL_ROOT_REL_PATH)
-		|| read_exact_file(path, readback) != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+	if (!cluster_cf_held_is_clusterwide(ExclusiveLock)
+		|| !build_control_path(path, sizeof(path), CLUSTER_CONTROL_ROOT_REL_PATH)
+		|| read_exact_file(path, readback) != CLUSTER_CONTROL_ROOT_OK_PRIMARY
+		|| !cluster_cf_held_is_clusterwide(ExclusiveLock))
 		ereport(PANIC, (errmsg("could not read the control root after thread close failed")));
 	if (memcmp(readback, before->bytes, CLUSTER_CONTROL_ROOT_FILE_BYTES) == 0)
 		return false;
 	if (memcmp(readback, after->bytes, CLUSTER_CONTROL_ROOT_FILE_BYTES) != 0)
 		ereport(PANIC, (errmsg("control root changed unexpectedly during thread close")));
-	if (!sync_control_path(path, O_RDWR | O_NOFOLLOW) || !fsync_parent_global())
+	if (!sync_control_path(path, O_RDWR | O_NOFOLLOW, false)
+		|| !cluster_cf_held_is_clusterwide(ExclusiveLock) || !fsync_parent_global())
 		ereport(PANIC, (errmsg("could not finish syncing the control root for thread close")));
 	return true;
+}
+
+/* Preserve the old primary in the backup first. Until the primary rename
+ * is attempted, a lost grant leaves OPEN intact for the ordinary retry. */
+static ClusterControlRootResult
+publish_thread_close(const ControlRootImage *before, const ControlRootImage *after, uint8 *readback)
+{
+	char primary[MAXPGPATH];
+	char backup[MAXPGPATH];
+	CloseRenameResult rename_result = CLOSE_RENAME_IO_ERROR;
+
+	if (!build_control_path(primary, sizeof(primary), CLUSTER_CONTROL_ROOT_REL_PATH)
+		|| !build_control_path(backup, sizeof(backup), CLUSTER_CONTROL_ROOT_BAK_REL_PATH))
+		return CLUSTER_CONTROL_ROOT_IO_ERROR;
+
+	if (!write_durable_image_checked(backup, before->bytes, CLUSTER_CONTROL_ROOT_FILE_BYTES,
+									 readback, &rename_result)) {
+		if (rename_result == CLOSE_RENAME_REFUSED || rename_result == CLOSE_RENAME_LOST)
+			return CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE;
+		if (!data_sync_retry)
+			ereport(PANIC, (errmsg("could not durably preserve the control root before thread close")));
+		return CLUSTER_CONTROL_ROOT_IO_ERROR;
+	}
+	if (!cluster_cf_held_is_clusterwide(ExclusiveLock))
+		return CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE;
+	if (write_durable_image_checked(primary, after->bytes, CLUSTER_CONTROL_ROOT_FILE_BYTES,
+									readback, &rename_result))
+		return CLUSTER_CONTROL_ROOT_OK_PRIMARY;
+	if (rename_result == CLOSE_RENAME_REFUSED)
+		return CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE;
+	if (rename_result == CLOSE_RENAME_LOST)
+		ereport(PANIC, (errmsg("lost the control-file lock after thread close was published")));
+	return finish_visible_thread_close(before, after, readback)
+			   ? CLUSTER_CONTROL_ROOT_OK_PRIMARY : CLUSTER_CONTROL_ROOT_IO_ERROR;
 }
 
 static void
@@ -13013,6 +13091,8 @@ cluster_control_root_rejoin_compare_and_publish_checked(
 	 * publisher before CF acquisition or any file I/O. */
 	if (!cluster_control_root_publish_authority_current_v1(expected_token, patch, reason))
 		return CLUSTER_CONTROL_ROOT_INVALID_ARGUMENT;
+	if (reason == CLUSTER_CONTROL_ROOT_PUBLISH_THREAD_CLEAN_CLOSE && !enableFsync)
+		return CLUSTER_CONTROL_ROOT_STORAGE_CONTRACT_UNVERIFIED;
 	if (cluster_shared_config && reason == CLUSTER_CONTROL_ROOT_PUBLISH_RECOVERY_COMPLETE)
 		return recovery_complete_v3_publish(expected_token, patch, out_snapshot, out_token);
 	thread_id = expected_token->origin_thread_id;
@@ -13087,12 +13167,12 @@ cluster_control_root_rejoin_compare_and_publish_checked(
 			/* A CF wait and canonical read must not outlive the owning stage. */
 			if (revalidate != NULL && !revalidate(true))
 				result = CLUSTER_CONTROL_ROOT_STALE_TOKEN;
-			else if (!publish_updated_image(primary, updated)
-					 && (reason != CLUSTER_CONTROL_ROOT_PUBLISH_THREAD_CLEAN_CLOSE
-						 || !finish_visible_thread_close(primary, updated, bak->bytes)))
+			else if (reason == CLUSTER_CONTROL_ROOT_PUBLISH_THREAD_CLEAN_CLOSE)
+				result = publish_thread_close(primary, updated, bak->bytes);
+			else if (!publish_updated_image(primary, updated))
 				result = CLUSTER_CONTROL_ROOT_IO_ERROR;
-			else {
-				ControlRootImage *readback = palloc(sizeof(*readback));
+			if (result == CLUSTER_CONTROL_ROOT_OK_PRIMARY) {
+				ControlRootImage *readback = bak;
 				uint8 current_uuid[16];
 				char path[MAXPGPATH];
 
@@ -13110,10 +13190,14 @@ cluster_control_root_rejoin_compare_and_publish_checked(
 					snapshot = readback->records[thread_id - 1];
 					make_read_token(readback, thread_id, CONTROL_ROOT_SOURCE_PRIMARY, &token);
 				}
-				pfree(readback);
 			}
 		}
 	}
+	/* Confirm the original grant after the validated readback, while
+	 * the hold still belongs to this publisher. Release can retire a stale
+	 * request successfully and is not evidence that the readback was held. */
+	if (close_visible && !cluster_cf_held_is_clusterwide(ExclusiveLock))
+		result = CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE;
 	pfree(updated);
 	pfree(bak);
 	pfree(primary);
