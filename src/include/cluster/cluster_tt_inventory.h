@@ -1,0 +1,54 @@
+/* Local canonical TT image staging. This interface supplies positive candidates
+ * only. A miss, including a cold or dirty image, proves nothing about an xid.
+ */
+#ifndef CLUSTER_TT_INVENTORY_H
+#define CLUSTER_TT_INVENTORY_H
+
+#include "cluster/cluster_undo_smgr.h"
+#include "cluster/storage/cluster_undo_block0.h"
+
+typedef struct ClusterTTInventoryScope {
+	int64 startup_time;
+	uint64 cycle;
+	ClusterUndoBlock0ResolvedRoot root;
+	uint8 owner_instance;
+} ClusterTTInventoryScope;
+
+typedef struct ClusterTTInventoryImageKey {
+	ClusterTTInventoryScope scope;
+	uint32 segment_id;
+	ClusterUndoBlock0Generation generation;
+	ClusterUndoSmgrRecoveryFileV1 file;
+} ClusterTTInventoryImageKey;
+
+/* Zero-initialized, backend-local, noncopyable handle. Pair each successful begin with finish
+ * on all exits, passing NULL on failure. Neither call holds a lock over I/O.
+ * Begin under the original owner before the canonical change. Finish with
+ * the requalified identity and immutable full page after successful publication.
+ * An unqualified input for a local segment dirties the image but cannot install it.
+ */
+typedef struct ClusterTTInventoryWrite {
+	ClusterTTInventoryImageKey expected;
+	int64 startup_time;
+	uint64 cycle;
+	uint64 sequence;
+	struct ClusterTTInventoryWrite *owner;
+} ClusterTTInventoryWrite;
+
+/* The runtime owner resolves the root. Startup supplies the immutable cutoff. */
+extern bool cluster_tt_inventory_local_scope(const ClusterUndoBlock0ResolvedRoot *root,
+											 ClusterTTInventoryScope *scope);
+extern bool cluster_tt_inventory_begin(const ClusterTTInventoryImageKey *expected,
+									   ClusterTTInventoryWrite *write);
+extern bool cluster_tt_inventory_finish(ClusterTTInventoryWrite *write,
+										const ClusterTTInventoryImageKey *key,
+										const PGAlignedBlock *image);
+extern bool cluster_tt_inventory_candidate(const ClusterTTInventoryImageKey *key, uint16 offset,
+										   TransactionId xid, TTSlot *slot, uint64 *sequence);
+
+/* Positive multiplicity among staged images in this namespace. A single
+ * occurrence is not proof of uniqueness until the full census is qualified. */
+extern bool cluster_tt_inventory_count_staged(const ClusterTTInventoryScope *scope,
+											  TransactionId xid, uint16 *count, uint64 *sequence);
+
+#endif

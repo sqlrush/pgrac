@@ -69,6 +69,9 @@
 #include "cluster/cluster_scn.h"
 #include "cluster/cluster_terminal_ref_census.h"
 #include "cluster/cluster_tt_slot.h"
+#include "cluster/cluster_tt_inventory.h"
+#include "cluster/cluster_undo_segment_init.h"
+#include "utils/timestamp.h"
 #include "cluster/cluster_undo_capacity.h"
 #include "cluster/cluster_undo_cleaner.h" /* gc pass + stats (spec-3.13) */
 #include "storage/spin.h"				  /* slock_t (spec-3.15 map stub) */
@@ -1456,6 +1459,313 @@ ReadNextFullTransactionId(void)
 	return cycle_test_next_xid;
 }
 
+TimestampTz PgStartTime = 100;
+
+static ClusterTTInventoryImageKey
+inventory_key(uint32 segment, uint32 generation)
+{
+	ClusterTTInventoryImageKey key = {
+		.scope = { .startup_time = PgStartTime,
+				   .cycle = 500,
+				   .owner_instance = 1,
+				   .root = { CLUSTER_UNDO_PATH_RUNTIME_SHARED, 71, 82 } },
+		.segment_id = segment,
+		.generation = { true, generation },
+		.file
+		= { .device = 3, .inode = 99 + segment, .size = UNDO_SEGMENT_SIZE_BYTES, .exists = true }
+	};
+
+	return key;
+}
+
+static void
+inventory_start(void)
+{
+	reset_allocator();
+	cycle_test_next_xid = FullTransactionIdFromU64(500);
+	cluster_tt_slot_confirm_clean_start(false, 0);
+}
+
+static void
+inventory_page(PGAlignedBlock *page, const ClusterTTInventoryImageKey *key, TransactionId first)
+{
+	UndoSegmentHeaderData *header = (UndoSegmentHeaderData *)page->data;
+
+	cluster_undo_segment_make_header_bytes(key->segment_id, key->scope.owner_instance, page->data);
+	header->wrap_count = key->generation.value;
+	for (int i = 0; i < TT_SLOTS_PER_SEGMENT; i++) {
+		TTSlot *slot = &header->tt_slots[i];
+
+		slot->status = i % (TT_SLOT_RECYCLABLE + 1);
+		slot->xid = first + i;
+		slot->wrap = i + 1;
+		if (slot->status == TT_SLOT_ACTIVE)
+			slot->first_undo_block.raw[1] = 700 + i;
+		if (slot->status == TT_SLOT_COMMITTED)
+			slot->commit_scn = 600 + i;
+	}
+	UT_ASSERT(cluster_undo_segment_header_seal(page->data));
+}
+
+UT_TEST(test_inventory_old_image_survives_allocator_rollover)
+{
+	ClusterTTInventoryImageKey old = inventory_key(1, 0);
+	ClusterTTInventoryImageKey next = inventory_key(2, 4);
+	ClusterTTInventoryWrite write = { 0 };
+	PGAlignedBlock image;
+	PGAlignedBlock other;
+	TTSlot observed;
+	uint64 q;
+
+	inventory_start();
+	UT_ASSERT_EQ(cluster_tt_slot_alloc(1, 501), 0);
+	inventory_page(&image, &old, 501);
+	inventory_page(&other, &next, 701);
+	UT_ASSERT(cluster_tt_inventory_begin(&old, &write));
+	UT_ASSERT(cluster_tt_inventory_finish(&write, &old, &image));
+	cluster_tt_slot_rollover(0, 2, NULL);
+	UT_ASSERT_EQ(cluster_tt_slot_current_segment(0), 2);
+	UT_ASSERT(cluster_tt_inventory_begin(&next, &write));
+	UT_ASSERT(cluster_tt_inventory_finish(&write, &next, &other));
+	for (int i = 0; i < TT_SLOTS_PER_SEGMENT; i++) {
+		const TTSlot *original = &((UndoSegmentHeaderData *)image.data)->tt_slots[i];
+
+		UT_ASSERT(cluster_tt_inventory_candidate(&old, i, original->xid, &observed, &q));
+		UT_ASSERT_NE(q, 0);
+		UT_ASSERT_EQ(memcmp(original, &observed, sizeof(observed)), 0);
+		UT_ASSERT(cluster_tt_inventory_candidate(&next, i, 701 + i, &observed, &q));
+	}
+	UT_ASSERT(!cluster_tt_inventory_candidate(&old, 48, 501, &observed, &q));
+	UT_ASSERT(!cluster_tt_inventory_candidate(&old, 0, 701, &observed, &q));
+}
+
+UT_TEST(test_inventory_rebirth_replaces_only_a_qualified_image)
+{
+	ClusterTTInventoryImageKey old = inventory_key(1, 0);
+	ClusterTTInventoryImageKey reborn = inventory_key(1, 1);
+	ClusterTTInventoryWrite write = { 0 };
+	PGAlignedBlock image;
+	TTSlot observed;
+	uint64 q;
+
+	inventory_start();
+	inventory_page(&image, &old, 501);
+	UT_ASSERT(cluster_tt_inventory_begin(&old, &write));
+	UT_ASSERT(cluster_tt_inventory_finish(&write, &old, &image));
+	UT_ASSERT(cluster_tt_inventory_begin(&reborn, &write));
+	UT_ASSERT(!cluster_tt_inventory_candidate(&old, 0, 501, &observed, &q));
+	/* Valid seal, wrong physical generation. */
+	UT_ASSERT(!cluster_tt_inventory_finish(&write, &reborn, &image));
+	UT_ASSERT(!cluster_tt_inventory_candidate(&old, 0, 501, &observed, &q));
+	inventory_page(&image, &reborn, 901);
+	UT_ASSERT(cluster_tt_inventory_begin(&reborn, &write));
+	UT_ASSERT(cluster_tt_inventory_finish(&write, &reborn, &image));
+	UT_ASSERT(!cluster_tt_inventory_candidate(&old, 0, 501, &observed, &q));
+	UT_ASSERT(cluster_tt_inventory_candidate(&reborn, 0, 901, &observed, &q));
+	reborn.file.inode++;
+	UT_ASSERT(!cluster_tt_inventory_candidate(&reborn, 0, 901, &observed, &q));
+	reborn.file.inode--;
+	reborn.scope.root.root_generation++;
+	UT_ASSERT(!cluster_tt_inventory_candidate(&reborn, 0, 901, &observed, &q));
+}
+
+UT_TEST(test_inventory_overlap_error_and_unverified_bytes_stay_unknown)
+{
+	ClusterTTInventoryImageKey key = inventory_key(1, 0);
+	ClusterTTInventoryWrite a = { 0 }, b = { 0 };
+	PGAlignedBlock image;
+	TTSlot observed;
+	uint64 q;
+
+	inventory_start();
+	inventory_page(&image, &key, 501);
+	for (int order = 0; order < 2; order++) {
+		UT_ASSERT(cluster_tt_inventory_begin(&key, &a));
+		UT_ASSERT(cluster_tt_inventory_begin(&key, &b));
+		UT_ASSERT(!cluster_tt_inventory_finish(order ? &b : &a, &key, &image));
+		UT_ASSERT(!cluster_tt_inventory_candidate(&key, 0, 501, &observed, &q));
+		UT_ASSERT(!cluster_tt_inventory_finish(order ? &a : &b, &key, &image));
+		UT_ASSERT(!cluster_tt_inventory_candidate(&key, 0, 501, &observed, &q));
+	}
+	UT_ASSERT(cluster_tt_inventory_begin(&key, &a));
+	UT_ASSERT(!cluster_tt_inventory_finish(&a, NULL, NULL));
+	UT_ASSERT(cluster_tt_inventory_begin(&key, &a));
+	((PageHeader)image.data)->pd_checksum = 0;
+	UT_ASSERT(!cluster_tt_inventory_finish(&a, &key, &image));
+	UT_ASSERT(cluster_undo_segment_header_seal(image.data));
+	image.data[BLCKSZ - 1] ^= 1;
+	UT_ASSERT(cluster_tt_inventory_begin(&key, &a));
+	UT_ASSERT(!cluster_tt_inventory_finish(&a, &key, &image));
+	UT_ASSERT(!cluster_tt_inventory_candidate(&key, 0, 501, &observed, &q));
+	key.segment_id = 257;
+	UT_ASSERT(!cluster_tt_inventory_begin(&key, &a));
+}
+
+UT_TEST(test_inventory_xid_duplicates_survive_rollover_until_qualified_replacement)
+{
+	ClusterTTInventoryImageKey first = inventory_key(1, 0);
+	ClusterTTInventoryImageKey second = inventory_key(2, 0);
+	ClusterTTInventoryWrite write = { 0 };
+	PGAlignedBlock image;
+	UndoSegmentHeaderData *header = (UndoSegmentHeaderData *)image.data;
+	uint16 count = 0;
+	uint64 q = 0;
+
+	inventory_start();
+	inventory_page(&image, &first, 600);
+	header->tt_slots[47].xid = 600;
+	UT_ASSERT(cluster_undo_segment_header_seal(image.data));
+	UT_ASSERT(cluster_tt_inventory_begin(&first, &write));
+	UT_ASSERT(cluster_tt_inventory_finish(&write, &first, &image));
+	UT_ASSERT(cluster_tt_inventory_count_staged(&first.scope, 600, &count, &q));
+	UT_ASSERT_EQ(count, 2);
+	cluster_tt_slot_rollover(0, 2, NULL);
+	inventory_page(&image, &second, 600);
+	UT_ASSERT(cluster_tt_inventory_begin(&second, &write));
+	UT_ASSERT(cluster_tt_inventory_finish(&write, &second, &image));
+	UT_ASSERT(cluster_tt_inventory_count_staged(&second.scope, 600, &count, &q));
+	UT_ASSERT_EQ(count, 3);
+	/* Dirty bytes still occupy the index. They cannot supply a count. */
+	UT_ASSERT(cluster_tt_inventory_begin(&first, &write));
+	UT_ASSERT(!cluster_tt_inventory_count_staged(&second.scope, 600, &count, &q));
+	UT_ASSERT(!cluster_tt_inventory_finish(&write, NULL, NULL));
+	UT_ASSERT(!cluster_tt_inventory_count_staged(&second.scope, 600, &count, &q));
+	first.generation.value++;
+	inventory_page(&image, &first, 800);
+	UT_ASSERT(cluster_tt_inventory_begin(&first, &write));
+	UT_ASSERT(cluster_tt_inventory_finish(&write, &first, &image));
+	UT_ASSERT(cluster_tt_inventory_count_staged(&second.scope, 600, &count, &q));
+	UT_ASSERT_EQ(count, 1);
+	first.scope.root.root_id++;
+	UT_ASSERT(!cluster_tt_inventory_count_staged(&first.scope, 600, &count, &q));
+	UT_ASSERT_EQ(count, 0);
+	UT_ASSERT_EQ(q, 0);
+}
+
+UT_TEST(test_inventory_does_not_relabel_bytes_across_file_or_namespace_change)
+{
+	ClusterTTInventoryImageKey original = inventory_key(1, 0);
+	ClusterTTInventoryWrite write = { 0 };
+	PGAlignedBlock image;
+	uint16 count;
+	uint64 q;
+
+	inventory_start();
+	inventory_page(&image, &original, 600);
+	for (int drift = 0; drift < 4; drift++) {
+		ClusterTTInventoryImageKey observed = original;
+
+		UT_ASSERT(cluster_tt_inventory_begin(&original, &write));
+		switch (drift) {
+		case 0:
+			observed.file.device++;
+			break;
+		case 1:
+			observed.file.inode++;
+			break;
+		case 2:
+			observed.scope.root.root_id++;
+			break;
+		case 3:
+			observed.scope.root.root_generation++;
+			break;
+		}
+		UT_ASSERT(!cluster_tt_inventory_finish(&write, &observed, &image));
+		UT_ASSERT(!cluster_tt_inventory_count_staged(&observed.scope, 600, &count, &q));
+	}
+}
+
+UT_TEST(test_inventory_replaces_at_full_origin_occupancy_and_forgets_on_restart)
+{
+	ClusterTTInventoryImageKey key;
+	ClusterTTInventoryWrite write = { 0 };
+	PGAlignedBlock image;
+	uint16 count;
+	uint64 q;
+	uint64 prior_q;
+
+	inventory_start();
+	for (uint32 segment = 1; segment <= CLUSTER_UNDO_SEGS_PER_INSTANCE; segment++) {
+		key = inventory_key(segment, 0);
+		inventory_page(&image, &key, 1000 + (segment - 1) * TT_SLOTS_PER_SEGMENT);
+		UT_ASSERT(cluster_tt_inventory_begin(&key, &write));
+		UT_ASSERT(cluster_tt_inventory_finish(&write, &key, &image));
+	}
+	for (uint32 xid = 1000; xid < 1000 + CLUSTER_UNDO_SEGS_PER_INSTANCE * TT_SLOTS_PER_SEGMENT;
+		 xid++) {
+		UT_ASSERT(cluster_tt_inventory_count_staged(&key.scope, xid, &count, &q));
+		UT_ASSERT_EQ(count, 1);
+	}
+	prior_q = q;
+	key.generation.value++;
+	inventory_page(&image, &key, 20000);
+	UT_ASSERT(cluster_tt_inventory_begin(&key, &write));
+	UT_ASSERT(cluster_tt_inventory_finish(&write, &key, &image));
+	for (int i = 0; i < TT_SLOTS_PER_SEGMENT; i++) {
+		UT_ASSERT(!cluster_tt_inventory_count_staged(
+			&key.scope, 1000 + (key.segment_id - 1) * TT_SLOTS_PER_SEGMENT + i, &count, &q));
+		UT_ASSERT(cluster_tt_inventory_count_staged(&key.scope, 20000 + i, &count, &q));
+		UT_ASSERT_EQ(count, 1);
+		UT_ASSERT(q > prior_q);
+	}
+	inventory_start();
+	UT_ASSERT(!cluster_tt_inventory_count_staged(&key.scope, 20000, &count, &q));
+}
+
+UT_TEST(test_inventory_open_writer_and_old_cycle_cannot_supply_a_cut)
+{
+	ClusterTTInventoryImageKey first = inventory_key(1, 0);
+	ClusterTTInventoryImageKey second = inventory_key(2, 0);
+	ClusterTTInventoryWrite write = { 0 };
+	PGAlignedBlock image;
+	TTSlot observed;
+	uint16 count;
+	uint64 q;
+
+	inventory_start();
+	inventory_page(&image, &first, 501);
+	UT_ASSERT(cluster_tt_inventory_begin(&first, &write));
+	UT_ASSERT(cluster_tt_inventory_finish(&write, &first, &image));
+	UT_ASSERT(cluster_tt_inventory_begin(&second, &write));
+	UT_ASSERT(!cluster_tt_inventory_candidate(&first, 0, 501, &observed, &q));
+	UT_ASSERT(!cluster_tt_inventory_count_staged(&first.scope, 501, &count, &q));
+	UT_ASSERT(!cluster_tt_inventory_finish(&write, NULL, NULL));
+	UT_ASSERT(cluster_tt_inventory_count_staged(&first.scope, 501, &count, &q));
+	/* A relabelled origin cannot consume an old bank, even in the same root. */
+	cluster_node_id = 1;
+	first.scope.owner_instance = 2;
+	UT_ASSERT(!cluster_tt_inventory_count_staged(&first.scope, 501, &count, &q));
+	cluster_node_id = 0;
+	first.scope.owner_instance = 1;
+	/* The cutoff alone need not differ between two startups. */
+	UT_ASSERT(cluster_tt_inventory_begin(&second, &write));
+	PgStartTime++;
+	first.scope.startup_time = PgStartTime;
+	UT_ASSERT(!cluster_tt_inventory_count_staged(&first.scope, 501, &count, &q));
+	UT_ASSERT(!cluster_tt_inventory_finish(&write, NULL, NULL));
+	PgStartTime--;
+	UT_ASSERT(cluster_tt_inventory_count_staged(&second.scope, 501, &count, &q));
+}
+
+UT_TEST(test_inventory_scope_comes_from_recovery_end)
+{
+	ClusterUndoBlock0ResolvedRoot root = { CLUSTER_UNDO_PATH_RUNTIME_SHARED, 71, 82 };
+	ClusterTTInventoryScope scope;
+
+	reset_allocator();
+	UT_ASSERT(!cluster_tt_inventory_local_scope(&root, &scope));
+	cycle_test_next_xid = FullTransactionIdFromU64(985);
+	cluster_tt_slot_confirm_clean_start(false, 0);
+	UT_ASSERT(cluster_tt_inventory_local_scope(&root, &scope));
+	UT_ASSERT_EQ(scope.startup_time, PgStartTime);
+	UT_ASSERT_EQ(scope.cycle, 985);
+	UT_ASSERT_EQ(scope.owner_instance, 1);
+	UT_ASSERT_EQ(scope.root.root_generation, 82);
+	root.intent = CLUSTER_UNDO_PATH_MATERIALIZED_LOCAL;
+	UT_ASSERT(!cluster_tt_inventory_local_scope(&root, &scope));
+	UT_ASSERT_EQ(scope.cycle, 0);
+}
+
 UT_TEST(test_recycle_horizon_is_scoped_to_recovery_end_cycle)
 {
 	for (int mode = 0; mode < 3; mode++) {
@@ -1703,7 +2013,15 @@ UT_TEST(test_capacity_real_tt_producers_and_noop)
 int
 main(void)
 {
-	UT_PLAN(64);
+	UT_PLAN(72);
+	UT_RUN(test_inventory_does_not_relabel_bytes_across_file_or_namespace_change);
+	UT_RUN(test_inventory_replaces_at_full_origin_occupancy_and_forgets_on_restart);
+	UT_RUN(test_inventory_xid_duplicates_survive_rollover_until_qualified_replacement);
+	UT_RUN(test_inventory_scope_comes_from_recovery_end);
+	UT_RUN(test_inventory_open_writer_and_old_cycle_cannot_supply_a_cut);
+	UT_RUN(test_inventory_old_image_survives_allocator_rollover);
+	UT_RUN(test_inventory_rebirth_replaces_only_a_qualified_image);
+	UT_RUN(test_inventory_overlap_error_and_unverified_bytes_stay_unknown);
 	UT_RUN(test_recycle_horizon_is_scoped_to_recovery_end_cycle);
 	UT_RUN(test_capacity_real_tt_producers_and_noop);
 	cluster_tt_slot_shmem_init(); /* one-time init for tests that

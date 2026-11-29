@@ -53,6 +53,10 @@
 #include "cluster/cluster_shmem.h"				 /* ClusterShmemRegion */
 #include "cluster/cluster_terminal_ref_census.h" /* L11/L12 release sample */
 #include "cluster/cluster_tt_slot.h"
+#include "cluster/cluster_tt_inventory.h"
+#include "common/hashfn.h"
+#include "cluster/cluster_undo_segment_init.h"
+#include "utils/timestamp.h"
 #include "cluster/cluster_undo_retention.h"		/* horizon + recyclable predicate */
 #include "cluster/cluster_undo_cleaner.h"		/* spec-3.13 D2-A gc pass + stats */
 #include "storage/spin.h"						/* protected-slot map lock (spec-3.15 D6) */
@@ -115,6 +119,57 @@ typedef struct ClusterTTSlotAllocPerSegment {
 
 
 #define CLUSTER_TT_SLOT_MAX_NODES 128 /* matches SCN_MAX_VALID_NODE_ID + 1 */
+
+/* A rollover rebinds the allocator, not the physical segment. Keep one
+ * bank for this origin, addressed by logical segment, outside per_node. */
+typedef struct ClusterTTInventorySegment {
+	ClusterTTInventoryImageKey key;
+	uint64 last_begin;
+	uint32 writers;
+	bool overlapped;
+	bool indexed;
+	bool staged;
+} ClusterTTInventorySegment;
+
+#define TT_INVENTORY_BUCKETS 32768
+#define TT_INVENTORY_MAX_XIDS (CLUSTER_UNDO_SEGS_PER_INSTANCE * TT_SLOTS_PER_SEGMENT)
+
+/* Zero links terminate chains. A distinct xid in one root consumes at most
+ * one entry per physical slot, even if all 256 segments are populated. */
+typedef struct ClusterTTInventoryCount {
+	uint64 root_id;
+	uint64 root_generation;
+	TransactionId xid;
+	uint16 occurrences;
+	uint16 next;
+} ClusterTTInventoryCount;
+
+typedef struct ClusterTTInventoryIndex {
+	uint16 buckets[TT_INVENTORY_BUCKETS];
+	ClusterTTInventoryCount entries[TT_INVENTORY_MAX_XIDS];
+	uint16 free_head;
+	uint16 used;
+} ClusterTTInventoryIndex;
+
+StaticAssertDecl(TT_INVENTORY_MAX_XIDS < UINT16_MAX, "TT inventory ordinals must fit");
+StaticAssertDecl(sizeof(ClusterTTInventoryCount) <= 32, "TT inventory entry exceeds budget");
+StaticAssertDecl(sizeof(ClusterTTInventoryIndex) <= 1024 * 1024, "TT xid index exceeds one MiB");
+
+typedef struct ClusterTTInventoryBank {
+	LWLock lock;
+	uint64 sequence;
+	ClusterTTInventoryIndex index;
+	int64 startup_time;
+	uint64 cycle;
+	uint32 active_writers;
+	uint32 dirty_indexed;
+	uint8 owner_instance;
+	ClusterTTInventorySegment segments[CLUSTER_UNDO_SEGS_PER_INSTANCE];
+	PGAlignedBlock pages[CLUSTER_UNDO_SEGS_PER_INSTANCE];
+} ClusterTTInventoryBank;
+
+StaticAssertDecl(sizeof(((ClusterTTInventoryBank *)0)->pages) == 2 * 1024 * 1024,
+				 "local TT inventory mirrors must fit in two MiB");
 
 typedef struct ClusterTTSlotShmem {
 	/*
@@ -184,6 +239,8 @@ typedef struct ClusterTTSlotShmem {
 
 
 static ClusterTTSlotShmem *ClusterTTSlotShm = NULL;
+/* Same named shmem allocation, one local bank after the allocator. */
+static ClusterTTInventoryBank *TTInventory = NULL;
 
 /*
  * Map segment_id → owning node_id using the per-instance range encoding
@@ -1583,6 +1640,8 @@ cluster_tt_slot_rollover_capacity_body(int node_id, uint32 new_segment_id, bool 
 	seg->binding_generation++;
 	seg->segment_id = new_segment_id;
 	memset(seg->slots, 0, sizeof(seg->slots)); /* all CTS_FREE, wrap 0, commit_scn 0 */
+	/* The previous canonical header and its xid entries belong to the physical
+	 * segment. Rebinding this allocator does not change those bytes. */
 	memset(seg->origins, 0, sizeof(seg->origins));
 	LWLockRelease(&seg->lock);
 
@@ -1618,6 +1677,361 @@ cluster_tt_slot_get_wrap(uint32 segment_id, uint16 slot_offset)
 }
 
 
+/* The owner retains its canonical serialization and file qualification.
+ * Only the copy, its dirty state and sequence are protected by this lock.
+ * A missing image never authorizes a transaction outcome. */
+static int
+inventory_segment_index(uint32 segment_id)
+{
+	if (TTInventory == NULL || cluster_node_id < 0 || cluster_node_id >= CLUSTER_TT_SLOT_MAX_NODES
+		|| segment_id == 0 || cluster_tt_slot_segment_to_node(segment_id) != cluster_node_id)
+		return -1;
+	return (segment_id - 1) % CLUSTER_UNDO_SEGS_PER_INSTANCE;
+}
+
+static bool
+inventory_same_cycle(int64 startup_time, uint64 cycle)
+{
+	return startup_time > 0 && startup_time == PgStartTime && cycle <= UINT32_MAX
+		   && TransactionIdIsNormal((TransactionId)cycle)
+		   && cycle == pg_atomic_read_u64(&ClusterTTSlotShm->startup_cycle_next_xid);
+}
+
+static bool
+inventory_scope_valid(const ClusterTTInventoryScope *scope)
+{
+	return TTInventory != NULL && scope != NULL && cluster_node_id >= 0
+		   && cluster_node_id < CLUSTER_TT_SLOT_MAX_NODES
+		   && scope->owner_instance == cluster_node_id + 1
+		   && inventory_same_cycle(scope->startup_time, scope->cycle)
+		   && scope->root.intent == CLUSTER_UNDO_PATH_RUNTIME_SHARED && scope->root.root_id != 0
+		   && scope->root.root_generation != 0;
+}
+
+bool
+cluster_tt_inventory_local_scope(const ClusterUndoBlock0ResolvedRoot *root,
+								 ClusterTTInventoryScope *scope)
+{
+	ClusterTTInventoryScope observed = { 0 };
+
+	if (scope == NULL)
+		return false;
+	if (TTInventory != NULL && root != NULL) {
+		observed.root = *root;
+		observed.owner_instance = cluster_node_id + 1;
+		observed.startup_time = PgStartTime;
+		observed.cycle = pg_atomic_read_u64(&ClusterTTSlotShm->startup_cycle_next_xid);
+		if (inventory_scope_valid(&observed)) {
+			*scope = observed;
+			return true;
+		}
+	}
+	memset(scope, 0, sizeof(*scope));
+	return false;
+}
+
+static bool
+inventory_key_valid(const ClusterTTInventoryImageKey *key)
+{
+	return key != NULL && inventory_segment_index(key->segment_id) >= 0
+		   && inventory_scope_valid(&key->scope) && key->generation.known
+		   && key->generation.value != UINT32_MAX && key->file.exists
+		   && key->file.size == UNDO_SEGMENT_SIZE_BYTES;
+}
+
+/* Both keys passed inventory_key_valid; compare the remaining identity
+ * fields by value (the structs may have padding). */
+static bool
+inventory_same_key(const ClusterTTInventoryImageKey *a, const ClusterTTInventoryImageKey *b)
+{
+	return a->segment_id == b->segment_id && a->scope.startup_time == b->scope.startup_time
+		   && a->scope.cycle == b->scope.cycle && a->scope.owner_instance == b->scope.owner_instance
+		   && a->scope.root.root_id == b->scope.root.root_id
+		   && a->scope.root.root_generation == b->scope.root.root_generation
+		   && a->generation.value == b->generation.value && a->file.device == b->file.device
+		   && a->file.inode == b->file.inode;
+}
+
+static bool
+inventory_image_valid(const ClusterTTInventoryImageKey *key, const PGAlignedBlock *image)
+{
+#ifdef USE_PGRAC_CLUSTER
+	const UndoSegmentHeaderData *header;
+
+	if (!inventory_key_valid(key) || image == NULL
+		|| cluster_undo_segment_header_integrity(image->data) != CLUSTER_UNDO_HEADER_VALID
+		|| !UndoSegmentHeader_identity_matches(image->data, key->segment_id,
+											   key->scope.owner_instance))
+		return false;
+	header = (const UndoSegmentHeaderData *)image->data;
+	if (header->wrap_count != key->generation.value)
+		return false;
+	for (int i = 0; i < TT_SLOTS_PER_SEGMENT; i++) {
+		if (header->tt_slots[i].status > TT_SLOT_RECYCLABLE
+			|| (header->tt_slots[i].flags & ~TT_SLOT_FLAGS_KNOWN) != 0)
+			return false;
+	}
+	return true;
+#else
+	return false;
+#endif
+}
+
+static uint16 *
+inventory_xid_link(ClusterTTInventoryIndex *index, const ClusterUndoBlock0ResolvedRoot *root,
+				   TransactionId xid)
+{
+	uint16 *link = &index->buckets[hash_bytes_uint32(xid) % TT_INVENTORY_BUCKETS];
+
+	while (*link != 0) {
+		ClusterTTInventoryCount *entry = &index->entries[*link - 1];
+
+		if (entry->xid == xid && entry->root_id == root->root_id
+			&& entry->root_generation == root->root_generation)
+			break;
+		link = &entry->next;
+	}
+	return link;
+}
+
+static bool
+inventory_adjust_count(ClusterTTInventoryIndex *index, const ClusterUndoBlock0ResolvedRoot *root,
+					   TransactionId xid, bool adding)
+{
+	uint16 *link;
+	ClusterTTInventoryCount *entry;
+
+	if (!TransactionIdIsValid(xid))
+		return true;
+	link = inventory_xid_link(index, root, xid);
+	if (adding && *link == 0) {
+		uint16 ordinal = index->free_head;
+
+		if (ordinal != 0)
+			index->free_head = index->entries[ordinal - 1].next;
+		else if (index->used < TT_INVENTORY_MAX_XIDS)
+			ordinal = ++index->used;
+		else
+			return false;
+		entry = &index->entries[ordinal - 1];
+		*entry = (ClusterTTInventoryCount){ .root_id = root->root_id,
+											.root_generation = root->root_generation,
+											.xid = xid,
+											.occurrences = 1 };
+		*link = ordinal;
+		return true;
+	}
+	if (*link == 0)
+		return false;
+	entry = &index->entries[*link - 1];
+	if (adding) {
+		if (entry->occurrences >= TT_INVENTORY_MAX_XIDS)
+			return false;
+		entry->occurrences++;
+	} else if (--entry->occurrences == 0) {
+		uint16 ordinal = *link;
+
+		*link = entry->next;
+		entry->next = index->free_head;
+		index->free_head = ordinal;
+	}
+	return true;
+}
+
+static bool
+inventory_replace_index(ClusterTTInventoryBank *bank, int index,
+						const ClusterTTInventoryImageKey *key, const PGAlignedBlock *image)
+{
+	const ClusterTTInventorySegment *segment = &bank->segments[index];
+	const UndoSegmentHeaderData *old = (const UndoSegmentHeaderData *)bank->pages[index].data;
+	const UndoSegmentHeaderData *next = (const UndoSegmentHeaderData *)image->data;
+	bool same_root = segment->indexed && segment->key.scope.root.root_id == key->scope.root.root_id
+					 && segment->key.scope.root.root_generation == key->scope.root.root_generation;
+
+	/* Remove before adding: at maximum occupancy a full replacement must
+	 * never temporarily require a 12,289th distinct entry. */
+	if (segment->indexed) {
+		for (int i = 0; i < TT_SLOTS_PER_SEGMENT; i++) {
+			TransactionId xid = old->tt_slots[i].xid;
+
+			if ((!same_root || xid != next->tt_slots[i].xid)
+				&& !inventory_adjust_count(&bank->index, &segment->key.scope.root, xid, false))
+				return false;
+		}
+	}
+	for (int i = 0; i < TT_SLOTS_PER_SEGMENT; i++) {
+		TransactionId xid = next->tt_slots[i].xid;
+
+		if ((!same_root || xid != old->tt_slots[i].xid)
+			&& !inventory_adjust_count(&bank->index, &key->scope.root, xid, true))
+			return false;
+	}
+	return true;
+}
+
+bool
+cluster_tt_inventory_begin(const ClusterTTInventoryImageKey *expected,
+						   ClusterTTInventoryWrite *write)
+{
+	int index = expected != NULL ? inventory_segment_index(expected->segment_id) : -1;
+	ClusterTTInventoryBank *bank;
+	ClusterTTInventorySegment *segment;
+	uint64 cycle;
+
+	if (index < 0 || write == NULL || write->owner != NULL)
+		return false;
+	cycle = pg_atomic_read_u64(&ClusterTTSlotShm->startup_cycle_next_xid);
+	if (!inventory_same_cycle(PgStartTime, cycle))
+		return false;
+	bank = TTInventory;
+	segment = &bank->segments[index];
+	LWLockAcquire(&bank->lock, LW_EXCLUSIVE);
+	if (bank->sequence == 0) {
+		bank->startup_time = PgStartTime;
+		bank->cycle = cycle;
+		bank->owner_instance = cluster_node_id + 1;
+	}
+	if (bank->startup_time != PgStartTime || bank->cycle != cycle
+		|| bank->owner_instance != cluster_node_id + 1) {
+		LWLockRelease(&bank->lock);
+		return false;
+	}
+	if (segment->staged)
+		bank->dirty_indexed++;
+	segment->staged = false;
+	if (bank->sequence >= UINT64_MAX - 1 || bank->active_writers == UINT32_MAX) {
+		bank->sequence = UINT64_MAX;
+		LWLockRelease(&bank->lock);
+		return false;
+	}
+	segment->overlapped = segment->writers != 0;
+	bank->active_writers++;
+	segment->writers++;
+	segment->last_begin = ++bank->sequence;
+	write->sequence = segment->last_begin;
+	write->expected = *expected;
+	write->startup_time = PgStartTime;
+	write->cycle = cycle;
+	write->owner = write;
+	LWLockRelease(&bank->lock);
+	return true;
+}
+
+bool
+cluster_tt_inventory_finish(ClusterTTInventoryWrite *write, const ClusterTTInventoryImageKey *key,
+							const PGAlignedBlock *image)
+{
+	ClusterTTInventoryBank *bank;
+	ClusterTTInventorySegment *segment;
+	int index;
+	bool publish;
+
+	if (write == NULL || write->owner != write)
+		return false;
+	/* Retire against the bank that issued the handle even when the final
+	 * namespace or startup check denies publication. Never charge a new bank. */
+	if (TTInventory == NULL || write->expected.segment_id == 0) {
+		memset(write, 0, sizeof(*write));
+		return false;
+	}
+	index = (write->expected.segment_id - 1) % CLUSTER_UNDO_SEGS_PER_INSTANCE;
+	/* The complete sealed input is private and immutable. Validate it before
+	 * taking the inventory lock, including on a generation-zero segment. */
+	publish = inventory_key_valid(&write->expected) && inventory_image_valid(key, image)
+			  && inventory_same_key(&write->expected, key);
+	bank = TTInventory;
+	segment = &bank->segments[index];
+	LWLockAcquire(&bank->lock, LW_EXCLUSIVE);
+	if (bank->startup_time != write->startup_time || bank->cycle != write->cycle
+		|| segment->writers == 0 || write->sequence > segment->last_begin) {
+		LWLockRelease(&bank->lock);
+		memset(write, 0, sizeof(*write));
+		return false;
+	}
+	publish = publish && segment->writers == 1 && !segment->overlapped
+			  && write->sequence == segment->last_begin && bank->sequence < UINT64_MAX - 1;
+	if (publish && !inventory_replace_index(bank, index, key, image)) {
+		/* An inconsistent index cannot be used for the rest of this bank's life. */
+		bank->sequence = UINT64_MAX;
+		publish = false;
+	}
+	if (publish) {
+		if (segment->indexed)
+			bank->dirty_indexed--;
+		segment->indexed = true;
+		memcpy(bank->pages[index].data, image->data, BLCKSZ);
+		segment->key = *key;
+	}
+	segment->staged = publish;
+	segment->writers--;
+	bank->active_writers--;
+	if (bank->sequence != UINT64_MAX)
+		bank->sequence++;
+	LWLockRelease(&bank->lock);
+	memset(write, 0, sizeof(*write));
+	return publish;
+}
+
+bool
+cluster_tt_inventory_candidate(const ClusterTTInventoryImageKey *key, uint16 offset,
+							   TransactionId xid, TTSlot *slot, uint64 *sequence)
+{
+	ClusterTTInventoryBank *bank;
+	ClusterTTInventorySegment *segment;
+	const UndoSegmentHeaderData *header;
+	int index;
+	bool found = false;
+
+	if (slot != NULL)
+		memset(slot, 0, sizeof(*slot));
+	if (sequence != NULL)
+		*sequence = 0;
+	if (slot == NULL || sequence == NULL || !TransactionIdIsValid(xid)
+		|| offset >= TT_SLOTS_PER_SEGMENT || !inventory_key_valid(key))
+		return false;
+	index = inventory_segment_index(key->segment_id);
+	bank = TTInventory;
+	segment = &bank->segments[index];
+	LWLockAcquire(&bank->lock, LW_SHARED);
+	header = (const UndoSegmentHeaderData *)bank->pages[index].data;
+	if (segment->staged && bank->active_writers == 0 && bank->sequence != UINT64_MAX
+		&& inventory_same_key(&segment->key, key) && header->tt_slots[offset].xid == xid) {
+		*slot = header->tt_slots[offset];
+		*sequence = bank->sequence;
+		found = true;
+	}
+	LWLockRelease(&bank->lock);
+	return found;
+}
+
+bool
+cluster_tt_inventory_count_staged(const ClusterTTInventoryScope *scope, TransactionId xid,
+								  uint16 *count, uint64 *sequence)
+{
+	ClusterTTInventoryBank *bank;
+	uint16 ordinal = 0;
+
+	if (count != NULL)
+		*count = 0;
+	if (sequence != NULL)
+		*sequence = 0;
+	if (count == NULL || sequence == NULL || !TransactionIdIsValid(xid)
+		|| !inventory_scope_valid(scope))
+		return false;
+	bank = TTInventory;
+	LWLockAcquire(&bank->lock, LW_SHARED);
+	if (bank->sequence != UINT64_MAX && bank->active_writers == 0 && bank->dirty_indexed == 0
+		&& bank->startup_time == scope->startup_time && bank->cycle == scope->cycle
+		&& bank->owner_instance == scope->owner_instance)
+		ordinal = *inventory_xid_link(&bank->index, &scope->root, xid);
+	if (ordinal != 0) {
+		*count = bank->index.entries[ordinal - 1].occurrences;
+		*sequence = bank->sequence;
+	}
+	LWLockRelease(&bank->lock);
+	return ordinal != 0;
+}
+
 /* ===== shmem lifecycle ===== */
 
 /*
@@ -1633,7 +2047,7 @@ cluster_tt_slot_shmem_size(void)
 {
 	if (!cluster_enabled || cluster_node_id < 0)
 		return 0;
-	return MAXALIGN(sizeof(ClusterTTSlotShmem));
+	return MAXALIGN(sizeof(ClusterTTSlotShmem)) + MAXALIGN(sizeof(ClusterTTInventoryBank));
 }
 
 
@@ -1647,6 +2061,9 @@ cluster_tt_slot_shmem_init(void)
 
 	ClusterTTSlotShm = (ClusterTTSlotShmem *)ShmemInitStruct("ClusterTTSlotShmem",
 															 cluster_tt_slot_shmem_size(), &found);
+
+	TTInventory = (ClusterTTInventoryBank *)((char *)ClusterTTSlotShm
+											 + MAXALIGN(sizeof(ClusterTTSlotShmem)));
 
 	if (!found) {
 		int i;
@@ -1662,6 +2079,8 @@ cluster_tt_slot_shmem_init(void)
 		pg_atomic_init_u64(&ClusterTTSlotShm->startup_cycle_next_xid, 0);
 		pg_atomic_init_u32(&ClusterTTSlotShm->startup_checkpoint_state, 0);
 		pg_atomic_init_u64(&ClusterTTSlotShm->tt_slot_wrap_retired_count, 0);
+		memset(TTInventory, 0, sizeof(*TTInventory));
+		LWLockInitialize(&TTInventory->lock, LWTRANCHE_CLUSTER_TT_SLOT);
 		SpinLockInit(&ClusterTTSlotShm->protected_lock);
 		ClusterTTSlotShm->protected_count = 0;
 		for (i = 0; i < CLUSTER_TT_SLOT_MAX_NODES; i++)
