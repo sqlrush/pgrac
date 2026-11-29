@@ -6,7 +6,7 @@ The listener supplies protected, frozen configuration. Native handles must be
 opened by its factory *inside* the authenticated worker, never in the parent.
 """
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import ctypes
 import fcntl
 import os
@@ -22,6 +22,7 @@ from target_lima import observe_lima_state
 from target_mapping import KVM_DEPLOYMENT_PROFILE, PGRAC_LIMA_DEPLOYMENT_PROFILE_V1
 from target_native import _configfs_identity, lio_native_handles
 from target_journal import TargetJournal, TargetJournalError, _directory_fd, _uint
+import target_operation
 from target_registry import TargetRegistry
 from target_transport import _policy, serve_one
 
@@ -163,14 +164,19 @@ class TargetWorker:
                 return dispatch_target(request, self.registry, journal, root, connection,
                                        startup_config=self.startup_config,
                                        closed_reconcile=self.closed_reconcile)
-        if profile != PGRAC_LIMA_DEPLOYMENT_PROFILE_V1 or self.closed_reconcile:
+        if profile != PGRAC_LIMA_DEPLOYMENT_PROFILE_V1:
             raise TargetJournalError("TARGET_WORKER_PROFILE")
         with self._journal() as journal:
             document = _authenticated_command(request, self.registry, journal)
             if document["action"] == "identity":
-                # Normal identity only reports the boot and authenticated inventory.
-                return dispatch_target(request, self.registry, journal, None, None)
-            if document["action"] != "prepare_deny":
+                # Closed identity must pass the original whole-export census.
+                handles = (lio_native_handles(target_operation._kernel_boot_id())
+                           if self.closed_reconcile else nullcontext(None))
+                with handles as root:
+                    return dispatch_target(request, self.registry, journal, root, None,
+                                           startup_config=self.startup_config,
+                                           closed_reconcile=self.closed_reconcile)
+            if self.closed_reconcile or document["action"] != "prepare_deny":
                 raise TargetJournalError("TARGET_LIMA_ACTION_UNPROVEN")
             boot = document["target_boot_id"]
             _fresh(request.deadline_mono_ns, boot)
