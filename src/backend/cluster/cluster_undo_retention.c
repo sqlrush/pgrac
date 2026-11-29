@@ -62,8 +62,8 @@ cluster_undo_retention_sample_min(SCN sampled_clock, TransactionId xmin, SCN pub
 	/* The idle-report sentinel is neither a sampled clock nor a reader's
 	 * retained SCN.  A finite peer/reader cannot supply the missing clock,
 	 * and the clock cannot stand in for an explicitly unproven reader. */
-	if (!SCN_VALID(sampled_clock) || sampled_clock == (SCN) UINT64_MAX
-		|| published_read_scn == (SCN) UINT64_MAX)
+	if (!cluster_undo_retention_scn_is_finite(sampled_clock)
+		|| published_read_scn == (SCN)UINT64_MAX)
 		return InvalidScn;
 	if (SCN_VALID(published_read_scn))
 		return scn_time_cmp(published_read_scn, sampled_clock) < 0 ? published_read_scn
@@ -90,14 +90,14 @@ cluster_tt_slot_recyclable(uint8 cts_status, SCN commit_scn, SCN horizon)
 	 * An enabled sampler may be unproven during snapshot publication.
 	 * GUC-off permission is the allocator's separate explicit branch.
 	 */
-	if (!SCN_VALID(horizon))
+	if (!cluster_undo_retention_scn_is_finite(horizon))
 		return false;
 
 	/*
 	 * rule 8.A: a COMMITTED slot whose commit_scn is unresolved cannot be
 	 * shown to be below the horizon -> fail-closed (retain).
 	 */
-	if (!SCN_VALID(commit_scn))
+	if (!cluster_undo_retention_scn_is_finite(commit_scn))
 		return false;
 
 	/* Strict '<': commit_scn == horizon is still needed by the oldest reader. */
@@ -145,7 +145,7 @@ cluster_undo_segment_recyclable_for_mode(const struct UndoSegmentHeaderData *hdr
 		SCN seal = UndoSegmentHeader_record_seal_upper_scn(hdr);
 		SCN drain = UndoSegmentHeader_record_drain_upper_scn(hdr);
 
-		if (!SCN_VALID(seal) || !SCN_VALID(drain) || !SCN_VALID(horizon)
+		if (!SCN_VALID(seal) || !SCN_VALID(drain) || !cluster_undo_retention_scn_is_finite(horizon)
 			|| scn_time_cmp(drain, seal) < 0 || scn_time_cmp(drain, horizon) >= 0)
 			return false;
 	}
@@ -179,8 +179,10 @@ cluster_undo_segment_recyclable_for_mode(const struct UndoSegmentHeaderData *hdr
 			case TT_SLOT_COMMITTED:
 				if (!TransactionIdIsNormal(s->xid) || s->wrap == TT_WRAP_INVALID
 					|| s->flags != TT_SLOT_FLAG_CTRC_RELEASE_PROVEN
-					|| !UBA_is_invalid(s->first_undo_block) || !SCN_VALID(s->commit_scn)
-					|| !SCN_VALID(horizon) || scn_time_cmp(s->commit_scn, horizon) > 0)
+					|| !UBA_is_invalid(s->first_undo_block)
+					|| !cluster_undo_retention_scn_is_finite(s->commit_scn)
+					|| !cluster_undo_retention_scn_is_finite(horizon)
+					|| scn_time_cmp(s->commit_scn, horizon) > 0)
 					return false;
 				break;
 			case TT_SLOT_ABORTED:
@@ -207,7 +209,7 @@ cluster_undo_segment_recyclable_for_mode(const struct UndoSegmentHeaderData *hdr
 
 		if (s->status != TT_SLOT_COMMITTED)
 			continue;
-		if (!SCN_VALID(s->commit_scn)) {
+		if (!cluster_undo_retention_scn_is_finite(s->commit_scn)) {
 			/* rule 8.A: unresolved committed slot -> retain whole segment. */
 			saw_unresolved_committed = true;
 			continue;
@@ -222,7 +224,7 @@ cluster_undo_segment_recyclable_for_mode(const struct UndoSegmentHeaderData *hdr
 	/* SEGMENT_COMMITTED with no live committed slot -> nothing to retain. */
 	if (!SCN_VALID(watermark))
 		return true;
-	if (!SCN_VALID(horizon))
+	if (!cluster_undo_retention_scn_is_finite(horizon))
 		return false;
 
 	return scn_time_cmp(watermark, horizon) < 0;
@@ -240,7 +242,7 @@ undo_segment_record_retain_reasons(const UndoSegmentHeaderData *header, SCN hori
 		return 0;
 	if (!SCN_VALID(seal) || !SCN_VALID(drain) || scn_time_cmp(drain, seal) < 0)
 		reasons |= CLUSTER_UNDO_RETAIN_SEAL_OR_DRAIN;
-	if (!SCN_VALID(horizon))
+	if (!cluster_undo_retention_scn_is_finite(horizon))
 		reasons |= CLUSTER_UNDO_RETAIN_HORIZON_MISSING;
 	else if (reasons == 0 && scn_time_cmp(drain, horizon) >= 0)
 		reasons |= CLUSTER_UNDO_RETAIN_HISTORY_PIN;
@@ -270,11 +272,11 @@ undo_segment_slot_retain_reasons(const TTSlot *slot, SCN horizon, bool peer_mode
 	if (!identity)
 		reasons |= CLUSTER_UNDO_RETAIN_IDENTITY_OR_IO;
 	if (slot->status == TT_SLOT_COMMITTED) {
-		if (!SCN_VALID(slot->commit_scn))
+		if (!cluster_undo_retention_scn_is_finite(slot->commit_scn))
 			reasons |= CLUSTER_UNDO_RETAIN_IDENTITY_OR_IO;
-		if (!SCN_VALID(horizon))
+		if (!cluster_undo_retention_scn_is_finite(horizon))
 			reasons |= CLUSTER_UNDO_RETAIN_HORIZON_MISSING;
-		else if (identity && SCN_VALID(slot->commit_scn)
+		else if (identity && cluster_undo_retention_scn_is_finite(slot->commit_scn)
 				 && (peer_mode ? scn_time_cmp(slot->commit_scn, horizon) > 0
 							   : scn_time_cmp(slot->commit_scn, horizon) >= 0))
 			reasons |= CLUSTER_UNDO_RETAIN_HISTORY_PIN;

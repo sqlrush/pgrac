@@ -2549,7 +2549,7 @@ cluster_undo_block0_current_live_owner_recycle_exact(const ClusterUndoBlock0Logi
 	bool already_recyclable;
 	bool root_ok;
 
-	if (key == NULL || !SCN_VALID(horizon)
+	if (key == NULL || !cluster_undo_retention_scn_is_finite(horizon)
 		|| (expected_epoch == 0 && cluster_conf_node_count() != 4)
 		|| cluster_epoch_get_current() != expected_epoch || timeout_ms <= 0 || cluster_node_id < 0
 		|| key->owner_instance != (uint8)(cluster_node_id + 1))

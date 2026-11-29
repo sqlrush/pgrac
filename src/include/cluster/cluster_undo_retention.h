@@ -40,6 +40,13 @@
 #include "cluster/cluster_scn.h" /* SCN */
 #include "cluster/cluster_heap_horizon.h"
 
+/* An idle report has all bits set. Test the full word before comparing local time. */
+static inline bool
+cluster_undo_retention_scn_is_finite(SCN scn)
+{
+	return SCN_VALID(scn) && scn != UINT64_MAX;
+}
+
 /* One ProcArray cut, with the clock sampled before reading any PGPROC.
  * Contributor identity is diagnostic only, never a retention release proof.
  * A nonzero snapshot token is pgprocno + 1 and may be reused after exit. */

@@ -123,6 +123,34 @@ UT_TEST(test_u2_committed_above_horizon_retained)
 	UT_ASSERT_EQ((int)cluster_tt_slot_recyclable(CTS_COMMITTED, mk_scn(15), mk_scn(10)), 0);
 }
 
+UT_TEST(test_idle_report_is_not_a_retention_scn)
+{
+	UndoSegmentHeaderData hdr;
+	uint32 reasons;
+
+	init_header(&hdr, SEGMENT_COMMITTED);
+	set_committed_slot(&hdr, 47, mk_scn(5));
+	hdr.tt_slots[47].flags = TT_SLOT_FLAG_CTRC_RELEASE_PROVEN;
+	UT_ASSERT(!cluster_tt_slot_recyclable(CTS_COMMITTED, mk_scn(5), UINT64_MAX));
+	for (int peer = 0; peer <= 1; peer++) {
+		UT_ASSERT(!cluster_undo_segment_recyclable_for_mode_with_reasons(&hdr, UINT64_MAX,
+																		 peer != 0, &reasons));
+		UT_ASSERT_EQ(reasons, CLUSTER_UNDO_RETAIN_HORIZON_MISSING);
+		UT_ASSERT(cluster_undo_segment_recyclable_for_mode_with_reasons(&hdr, SCN_MAX_LOCAL,
+																		peer != 0, &reasons));
+		UT_ASSERT_EQ(reasons, 0);
+	}
+
+	/* Visibility compares local time, so the two encodings compare equal. */
+	hdr.tt_slots[47].commit_scn = UINT64_MAX;
+	UT_ASSERT(!cluster_undo_segment_recyclable_for_mode_with_reasons(&hdr, SCN_MAX_LOCAL, true,
+																	 &reasons));
+	UT_ASSERT_EQ(reasons, CLUSTER_UNDO_RETAIN_IDENTITY_OR_IO);
+	hdr.tt_slots[47].commit_scn = SCN_MAX_LOCAL;
+	UT_ASSERT(cluster_undo_segment_recyclable_for_mode(&hdr, SCN_MAX_LOCAL, true));
+	UT_ASSERT(!cluster_undo_segment_recyclable_for_mode(&hdr, SCN_MAX_LOCAL, false));
+}
+
 UT_TEST(test_u3_aborted_always_recyclable)
 {
 	/* C7: ABORTED is invisible to any read_scn; commit_scn ignored. */
@@ -425,6 +453,7 @@ UT_TEST(test_record_history_final_bound_must_precede_reader)
 {
 	UndoSegmentHeaderData hdr;
 	int peer;
+	uint32 reasons;
 
 	init_header(&hdr, SEGMENT_COMMITTED);
 	hdr.tail_block = 1;
@@ -434,6 +463,9 @@ UT_TEST(test_record_history_final_bound_must_precede_reader)
 		UT_ASSERT_EQ((int)cluster_undo_segment_recyclable_for_mode(&hdr, mk_scn(40), peer != 0), 0);
 		UT_ASSERT_EQ((int)cluster_undo_segment_recyclable_for_mode(&hdr, mk_scn(80), peer != 0), 0);
 		UT_ASSERT_EQ((int)cluster_undo_segment_recyclable_for_mode(&hdr, InvalidScn, peer != 0), 0);
+		UT_ASSERT(!cluster_undo_segment_recyclable_for_mode_with_reasons(&hdr, UINT64_MAX,
+																		 peer != 0, &reasons));
+		UT_ASSERT_EQ(reasons, CLUSTER_UNDO_RETAIN_HORIZON_MISSING);
 		UT_ASSERT_EQ((int)cluster_undo_segment_recyclable_for_mode(&hdr, mk_scn(81), peer != 0), 1);
 	}
 }
@@ -705,8 +737,10 @@ UT_TEST(test_d3_retain_during_recovery)
 int
 main(void)
 {
+	UT_PLAN(39);
 	UT_RUN(test_u1_committed_below_horizon_recyclable);
 	UT_RUN(test_u2_committed_above_horizon_retained);
+	UT_RUN(test_idle_report_is_not_a_retention_scn);
 	UT_RUN(test_u3_aborted_always_recyclable);
 	UT_RUN(test_u4_active_free_not_recyclable);
 	UT_RUN(test_u7_committed_equal_horizon_retained);
