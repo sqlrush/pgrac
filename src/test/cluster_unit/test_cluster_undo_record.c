@@ -117,6 +117,7 @@ typedef enum ClusterCtrcPreparePath {
 #define RESERVE_TEST_MAX 40
 static ClusterSavepointOperation reserve_test_operations[RESERVE_TEST_MAX];
 static bool reserve_test_scope_valid, reserve_test_mode;
+static SCN reserve_test_current_scn = 900;
 static int reserve_test_refs, reserve_test_pins, reserve_test_io;
 static PGAlignedBlock reserve_test_images[2];
 static int reserve_test_wal, reserve_test_installs;
@@ -726,7 +727,7 @@ cluster_scn_advance(void)
 SCN
 cluster_scn_current(void)
 {
-	return (SCN)900;
+	return reserve_test_current_scn;
 }
 
 XLogRecPtr
@@ -6147,7 +6148,7 @@ UT_TEST(test_exact_zero_abort_keeps_cleanup_after_native_scope_ends)
 int
 main(int argc, char **argv)
 {
-	UT_PLAN(257);
+	UT_PLAN(259);
 	UT_RUN(test_rollback_driver_publishes_marks_and_reads_complete);
 	UT_RUN(test_rollback_driver_empty_range_keeps_unused_reservation);
 	UT_RUN(test_rollback_driver_runs_every_physical_block);
@@ -6238,6 +6239,8 @@ main(int argc, char **argv)
 	UT_RUN(test_reserved_controls_batch_with_independent_refs);
 	UT_RUN(test_reserved_controls_refuse_existing_data_reservation);
 	UT_RUN(test_reserved_controls_refuse_unproved_scope_before_storage);
+	UT_RUN(test_reserved_control_requires_writer_boundary_before_storage);
+	UT_RUN(test_releasing_child_control_retains_first_writer_boundary);
 	UT_RUN(test_reserved_controls_fail_before_install_without_leaking_refs);
 	UT_RUN(test_reserved_controls_wal_error_preserves_original_cleanup);
 	UT_RUN(test_reserved_controls_cross_block_and_release_only_owned_refs);

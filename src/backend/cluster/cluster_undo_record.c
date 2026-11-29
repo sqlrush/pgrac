@@ -3086,9 +3086,9 @@ cluster_undo_record_prepare_trace_impl(uint8 record_type, uint16 payload_capacit
 			ensured_segment_id = resumed;
 	}
 
-	/* The registry is the existing retention guard.  Registration may precede
-	 * an ultimately canceled DML reservation; transaction cleanup removes it. */
-	cluster_undo_active_write_register(cluster_scn_current());
+	/* Control batches register once before flushing pending undo. */
+	if (controls == NULL)
+		cluster_undo_active_write_register(cluster_scn_current());
 	if (!cluster_undo_residual_validated_this_xact) {
 		if (ext->segment_id != CLUSTER_UNDO_EXTENT_NONE) {
 			bool reusable;
@@ -5627,12 +5627,19 @@ cluster_undo_record_reserve_savepoint_controls(const ClusterSavepointOperation *
 	if (out == NULL || count == 0 || count > MaxAllocSize / sizeof(*controls))
 		return false;
 	memset(out, 0, count * sizeof(*out));
-	if (CritSectionCount != 0 || TopTransactionContext == NULL
+	if (CritSectionCount != 0 || TopTransactionContext == NULL || UndoRecordShared == NULL
 		|| cluster_undo_record_reservation.active || cluster_undo_record_reservation.owns_ref
 		|| absolute_deadline_us == 0 || absolute_deadline_us <= (uint64)GetCurrentTimestamp()
 		|| !undo_savepoint_control_inputs_valid(operations, count)
 		|| !undo_savepoint_control_read_head(&operations[0], &stop))
 		return false;
+	/* A control's buffer ref can be released before top-xact end. Publish the
+	 * writer boundary used by the cleaner before reserving any control. */
+	if (!cluster_undo_write_registered) {
+		cluster_undo_active_write_register(cluster_scn_current());
+		if (!cluster_undo_write_registered)
+			return false;
+	}
 	controls = MemoryContextAllocZero(TopTransactionContext, count * sizeof(*controls));
 	for (uint32 i = 0; i < count; i++) {
 		controls[i].operation = operations[i];

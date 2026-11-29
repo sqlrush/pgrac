@@ -350,6 +350,67 @@ UT_TEST(test_reserved_controls_refuse_unproved_scope_before_storage)
 	reserve_test_done();
 }
 
+UT_TEST(test_reserved_control_requires_writer_boundary_before_storage)
+{
+	for (int fault = 0; fault < 3; fault++) {
+		ClusterUndoSavepointControl *control = (void *)1;
+		SCN *registry;
+		BackendId backend;
+		SCN scn = reserve_test_current_scn;
+
+		reserve_test_fixture();
+		registry = cluster_undo_write_registry;
+		backend = MyBackendId;
+		UT_ASSERT(cluster_undo_active_write_boundary().infinite);
+		if (fault == 0)
+			reserve_test_current_scn = InvalidScn;
+		else if (fault == 1)
+			MyBackendId = InvalidBackendId;
+		else
+			cluster_undo_write_registry = NULL;
+
+		UT_ASSERT(!cluster_undo_record_reserve_savepoint_controls(reserve_test_operations, 1,
+																  100, &control));
+		UT_ASSERT_NULL(control);
+		UT_ASSERT_EQ(reserve_test_io, 0);
+		UT_ASSERT_EQ(reserve_test_wal, 0);
+		UT_ASSERT_EQ(reserve_test_installs + reserve_test_refs + reserve_test_pins, 0);
+
+		cluster_undo_write_registry = registry;
+		MyBackendId = backend;
+		reserve_test_current_scn = scn;
+		UT_ASSERT(cluster_undo_active_write_boundary().infinite);
+		UT_ASSERT(cluster_undo_record_reserve_savepoint_controls(reserve_test_operations, 1,
+																 100, &control));
+		UT_ASSERT(cluster_undo_record_savepoint_control_owned(control));
+		UT_ASSERT_EQ(cluster_undo_active_write_boundary().scn, scn);
+		UT_ASSERT_EQ(reserve_test_wal, 1);
+		reserve_test_done();
+	}
+}
+
+UT_TEST(test_releasing_child_control_retains_first_writer_boundary)
+{
+	ClusterUndoSavepointControl *control = NULL;
+	SCN first = reserve_test_current_scn;
+
+	reserve_test_fixture();
+	UT_ASSERT(cluster_undo_record_reserve_savepoint_controls(reserve_test_operations, 1, 100,
+															 &control));
+	cluster_undo_record_release_savepoint_control(control);
+	UT_ASSERT_EQ(reserve_test_refs, 0);
+	UT_ASSERT_EQ(cluster_undo_active_write_boundary().scn, first);
+	reserve_test_current_scn = first + 1;
+	UT_ASSERT(cluster_undo_record_reserve_savepoint_controls(reserve_test_operations + 1, 1, 100,
+															 &control));
+	UT_ASSERT_EQ(cluster_undo_active_write_boundary().scn, first);
+	cluster_undo_record_release_savepoint_controls_at_xact_end();
+	cluster_undo_record_xact_commit_release();
+	UT_ASSERT(cluster_undo_active_write_boundary().infinite);
+	reserve_test_current_scn = first;
+	reserve_test_done();
+}
+
 UT_TEST(test_reserved_controls_fail_before_install_without_leaking_refs)
 {
 	ClusterUndoSavepointControl *out = NULL;
