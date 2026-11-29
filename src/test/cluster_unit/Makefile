@@ -9633,6 +9633,7 @@ test_cluster_grd_dsa: test_cluster_grd_dsa.c unit_test.h \
 HW_HANDOFF_OBJECTS = $(addprefix hw_handoff_,cluster_grd.o cluster_ges.o \
     cluster_ges_reply_wait.o cluster_lock_acquire.o cluster_lock_owner.o cluster_ges_mode.o cluster_lmd_wait_state.o \
     cluster_control_request.o cluster_control_retire.o)
+hw_handoff_cluster_ges.o: CPPFLAGS += -Dclock_gettime=hw_handoff_clock_gettime
 $(HW_HANDOFF_OBJECTS): hw_handoff_%.o: $(top_srcdir)/src/backend/cluster/%.c \
         $(top_srcdir)/src/include/cluster/cluster_content_trace.h \
         $(top_srcdir)/src/include/cluster/cluster_grd.h \
