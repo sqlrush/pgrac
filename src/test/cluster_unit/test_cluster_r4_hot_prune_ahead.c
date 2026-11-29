@@ -3,12 +3,9 @@
  * test_cluster_r4_hot_prune_ahead.c
  *	  R4 holder-built FULL images as consumed by the scratch HOT walker.
  *
- *	  The holder step of cluster_cr.c, the page primitives of bufpage.c and
- *	  the scratch walker of heapam.c are the real product functions.  Undo
- *	  record I/O and the per-tuple scratch visibility verdict are the only
- *	  controlled boundaries: records are served from a private table and a
- *	  transaction is visible exactly when its commit SCN is at or before the
- *	  read SCN.
+ *	  The holder, page primitives, HOT walker, ITL selection and FULL
+ *	  visibility evaluator are production code. Undo reads, transaction
+ *	  outcomes and backend snapshot scopes are controlled in this fixture.
  *
  *	  Page/record shapes are constructed by this fixture, not by the heap
  *	  writer or pruner.  In particular ut_prune bypasses the live retention
@@ -48,6 +45,8 @@
 #include "cluster/cluster_cr.h"
 #include "cluster/cluster_cr_server.h"
 #include "cluster/cluster_cr_coordinator_stat.h"
+#include "cluster/cluster_epoch.h"
+#include "cluster/cluster_itl.h"
 #include "cluster/cluster_itl_slot.h"
 #include "cluster/cluster_tx_resolve.h"
 #include "cluster/cluster_undo_format.h"
@@ -55,6 +54,7 @@
 #include "cluster/cluster_undo_record.h"
 #include "cluster/cluster_undo_record_api.h"
 #include "cluster/cluster_uba.h"
+#include "cluster/cluster_visibility_resolve.h"
 #include "../../backend/access/heap/heapam_r4_private.h"
 
 #undef printf
@@ -63,6 +63,7 @@
 #undef vsnprintf
 
 #include "unit_test.h"
+#include "cluster_snapshot_test_stubs.h"
 
 UT_DEFINE_GLOBALS();
 
@@ -82,6 +83,11 @@ MemoryContext TopMemoryContext = (MemoryContext) 0x1;
 static char ut_last_log[4096];
 static char ut_logs[65536];
 static unsigned ut_log_count;
+static int ut_sqlstate;
+static int ut_elevel;
+static sigjmp_buf ut_walker_exit;
+
+uint64 cluster_epoch_get_current(void) { return 19; }
 
 ClusterCrCoordOriginClass
 cluster_cr_coordinator_classify_origin(NodeId origin)
@@ -97,7 +103,13 @@ cluster_cr_coordinator_stat_bump(ClusterCrCoordCounter counter pg_attribute_unus
 }
 
 TimestampTz GetCurrentTimestamp(void) { return 12500; }
-void		pg_re_throw(void) { abort(); }
+void
+pg_re_throw(void)
+{
+	if (PG_exception_stack == NULL)
+		abort();
+	siglongjmp(*PG_exception_stack, 1);
+}
 void		pfree(void *pointer) { free(pointer); }
 
 void
@@ -129,25 +141,22 @@ MemoryContextAllocZero(MemoryContext context pg_attribute_unused(), Size size)
 	return pointer;
 }
 
-/* Only LOG is emitted by a well-formed build; anything stronger is a failure. */
+/* The FULL evaluator uses the normal ERROR/FINALLY path for missing proof. */
 bool
 errstart(int level, const char *domain pg_attribute_unused())
 {
-	UT_ASSERT(level <= LOG);
-	return level == LOG;
+	ut_elevel = level;
+	return level >= ERROR || level == LOG;
 }
 
 bool
-errstart_cold(int level, const char *domain pg_attribute_unused())
+errstart_cold(int level, const char *domain)
 {
-	UT_ASSERT(level < ERROR);
-	if (level >= ERROR)
-		abort();
-	return false;
+	return errstart(level, domain);
 }
 
 /* Message text other than the internal LOG line is not examined here. */
-int			errcode(int code pg_attribute_unused()) { return 0; }
+int			errcode(int code) { ut_sqlstate = code; return 0; }
 int			errmsg(const char *format pg_attribute_unused(),...) { return 0; }
 int			errdetail(const char *format pg_attribute_unused(),...) { return 0; }
 int			errhint(const char *format pg_attribute_unused(),...) { return 0; }
@@ -167,23 +176,14 @@ void
 errfinish(const char *file pg_attribute_unused(), int line pg_attribute_unused(),
 		  const char *func pg_attribute_unused())
 {
+	if (ut_elevel >= ERROR)
+		pg_re_throw();
 	ut_log_count++;
 	strncat(ut_logs, ut_last_log, sizeof(ut_logs) - strlen(ut_logs) - 2);
 	strncat(ut_logs, "\n", sizeof(ut_logs) - strlen(ut_logs) - 1);
 }
 
-int
-scn_time_cmp(SCN a, SCN b)
-{
-	uint64		la = scn_local(a);
-	uint64		lb = scn_local(b);
-
-	if (la < lb)
-		return -1;
-	if (la > lb)
-		return 1;
-	return 0;
-}
+#include "test_cluster_heap_small_scn.inc"
 
 /* ---------- private undo table: exact UBA lookup, nothing else ---------- */
 
@@ -223,7 +223,8 @@ cluster_undo_get_record(UBA uba, void *out_buffer, size_t buffer_size)
 typedef struct UtXact
 {
 	TransactionId xid;
-	SCN			commit_scn;		/* InvalidScn: never committed */
+	uint32		segment;
+	SCN			commit_scn;
 } UtXact;
 
 static UtXact ut_xacts[UT_XACTS];
@@ -231,59 +232,34 @@ static unsigned ut_xact_count;
 static unsigned ut_verdicts;
 
 static void
-ut_xact_set(TransactionId xid, SCN commit_scn)
+ut_xact_set(TransactionId xid, uint32 segment, SCN commit_scn)
 {
 	unsigned	i;
 
 	for (i = 0; i < ut_xact_count; i++)
 	{
-		if (ut_xacts[i].xid == xid)
+		if (ut_xacts[i].xid == xid && ut_xacts[i].segment == segment)
 		{
 			ut_xacts[i].commit_scn = commit_scn;
 			return;
 		}
 	}
 	UT_ASSERT(ut_xact_count < UT_XACTS);
+	if (ut_xact_count >= UT_XACTS)
+		return;
 	ut_xacts[ut_xact_count].xid = xid;
+	ut_xacts[ut_xact_count].segment = segment;
 	ut_xacts[ut_xact_count].commit_scn = commit_scn;
 	ut_xact_count++;
 }
 
-static bool
-ut_committed_at(TransactionId xid, SCN read_scn)
-{
-	unsigned	i;
-
-	for (i = 0; i < ut_xact_count; i++)
-	{
-		if (ut_xacts[i].xid == xid)
-			return SCN_VALID(ut_xacts[i].commit_scn)
-				&& scn_time_cmp(ut_xacts[i].commit_scn, read_scn) <= 0;
-	}
-	UT_ASSERT(false);			/* every tuple names a declared transaction */
-	return false;
-}
-
-bool
-HeapTupleSatisfiesMVCCScratch(HeapTuple htup, Snapshot snapshot,
-							  const ClusterR4HotScratchTestContext *context)
-{
-	HeapTupleHeader tuple = htup->t_data;
-
-	UT_ASSERT(context->already_full && !context->allow_hint && !context->allow_cleanout);
-	UT_ASSERT_EQ(context->read_scn, snapshot->read_scn);
-	ut_verdicts++;
-	if (!ut_committed_at(HeapTupleHeaderGetRawXmin(tuple), snapshot->read_scn))
-		return false;
-	if ((tuple->t_infomask & HEAP_XMAX_INVALID) != 0
-		|| HEAP_XMAX_IS_LOCKED_ONLY(tuple->t_infomask))
-		return true;
-	return !ut_committed_at(HeapTupleHeaderGetRawXmax(tuple), snapshot->read_scn);
-}
+/* No scenario is a write by the reader's own backend. */
+bool HeapTupleHeaderCommandIdIsAvailable(HeapTupleHeader tuple pg_attribute_unused()) { abort(); }
+CommandId HeapTupleHeaderGetCmin(HeapTupleHeader tuple pg_attribute_unused()) { abort(); }
+CommandId HeapTupleHeaderGetCmax(HeapTupleHeader tuple pg_attribute_unused()) { abort(); }
 
 /* ---------- the real scratch walker and its two refusal exits ---------- */
 
-static sigjmp_buf ut_walker_exit;
 static const char *ut_refusal;
 static bool ut_too_old;
 
@@ -330,6 +306,37 @@ static RelationData ut_relation;
 static SnapshotData ut_snapshot;
 static HeapHotSearchResult ut_result;
 static uint64 ut_generation = 9000;
+
+/* Supply origin outcomes only for the scratch page and key registered by
+ * the fixture. An unmatched origin must reach the evaluator as UNKNOWN. */
+void
+cluster_visibility_resolve_scratch_scn(Page page, uint8 index, TransactionId xid,
+									   SCN read_scn, ClusterVisResolve *out)
+{
+	ClusterUndoTTSlotRef ref;
+
+	UT_ASSERT(page == (Page) ut_result.scratch_page);
+	UT_ASSERT(ut_snapshot_scope != NULL && ut_snapshot_scope->snapshot == &ut_snapshot);
+	UT_ASSERT_EQ(read_scn, ut_snapshot.read_scn);
+	memset(out, 0, sizeof(*out));
+	out->evidence = CLUSTER_VIS_EVIDENCE_STALE_OR_AMBIGUOUS;
+	out->status = CLUSTER_TT_STATUS_UNKNOWN;
+	if (!cluster_itl_get_tt_ref(page, index, &ref) || ref.local_xid != xid ||
+		ref.tt_slot_id != UT_TT_OFFSET + 1 || ref.cluster_epoch != cluster_epoch_get_current())
+		return;
+	out->ref = ref;
+	for (unsigned i = 0; i < ut_xact_count; i++)
+	{
+		const UtXact *xact = &ut_xacts[i];
+
+		if (xact->segment != ref.undo_segment_id || xact->xid != xid)
+			continue;
+		out->evidence = CLUSTER_VIS_EVIDENCE_REMOTE;
+		out->status = CLUSTER_TT_STATUS_COMMITTED;
+		out->commit_scn = xact->commit_scn;
+		return;
+	}
+}
 
 static UBA
 ut_uba(unsigned record_index)
@@ -406,7 +413,7 @@ ut_put_version(OffsetNumber offset, TransactionId xmin, uint8 slot_index, bool h
 
 /* A root whose first versions were pruned earlier: redirect, then its target. */
 static void
-ut_start_redirected_chain(void)
+ut_start_redirected_chain(uint32 creator_segment)
 {
 	PageHeader	header = (PageHeader) ut_page.data;
 	ClusterItlSlotData *creator = ut_slot(1);
@@ -420,9 +427,9 @@ ut_start_redirected_chain(void)
 	creator->wrap = UT_WRAP;
 	creator->flags = ITL_FLAG_COMMITTED;
 	creator->write_scn = (SCN) 80;
-	creator->commit_scn = (SCN) 90;
-	creator->undo_segment_head = uba_encode(UT_SEGMENT, UT_UNDO_BLOCK, UT_TT_OFFSET, 100);
-	ut_xact_set(XID_FIRST, (SCN) 90);
+	creator->undo_segment_head = uba_encode(creator_segment, UT_UNDO_BLOCK, UT_TT_OFFSET, 100);
+	creator->commit_scn = scn_encode(uba_origin_node_id(creator->undo_segment_head), 90);
+	ut_xact_set(XID_FIRST, creator_segment, creator->commit_scn);
 }
 
 static UndoRecordHeader *
@@ -557,7 +564,7 @@ ut_commit(uint8 slot_index, TransactionId xid, SCN commit_scn)
 	UT_ASSERT_EQ(slot->xid, xid);
 	slot->flags = ITL_FLAG_COMMITTED;
 	slot->commit_scn = commit_scn;
-	ut_xact_set(xid, commit_scn);
+	ut_xact_set(xid, UT_SEGMENT, commit_scn);
 }
 
 /* What a HOT prune does to the line pointers; it writes no undo. */
@@ -597,18 +604,22 @@ ut_walk(OffsetNumber root_offset, SCN read_scn, bool scoped, OffsetNumber *found
 {
 	ItemPointerData root;
 	volatile UtWalk outcome = UT_WALK_REFUSED;
+	sigjmp_buf *previous = PG_exception_stack;
 
 	ItemPointerSet(&root, UT_BLOCK, root_offset);
 	memset(&ut_snapshot, 0, sizeof(ut_snapshot));
 	ut_snapshot.snapshot_type = SNAPSHOT_MVCC;
 	ut_snapshot.cluster_source = SNAPSHOT_SOURCE_CLUSTER;
 	ut_snapshot.read_scn = read_scn;
+	ut_snapshot.read_epoch = cluster_epoch_get_current();
 	memset(&ut_result, 0, sizeof(ut_result));
 	memcpy(ut_result.scratch_page, ut_page.data, BLCKSZ);
 	ut_refusal = NULL;
 	ut_too_old = false;
+	ut_sqlstate = 0;
 	*found_offset = InvalidOffsetNumber;
 
+	PG_exception_stack = &ut_walker_exit;
 	if (sigsetjmp(ut_walker_exit, 0) == 0)
 	{
 		if (heap_hot_r4_search_scratch(&ut_tag, &root, &ut_relation, &ut_snapshot, &ut_result,
@@ -622,6 +633,9 @@ ut_walk(OffsetNumber root_offset, SCN read_scn, bool scoped, OffsetNumber *found
 	}
 	else
 		outcome = ut_too_old ? UT_WALK_TOO_OLD : UT_WALK_REFUSED;
+	PG_exception_stack = previous;
+	UT_ASSERT(ut_snapshot_scope == NULL);
+	ut_verdicts += ut_result.visibility_trace.total;
 	return outcome;
 }
 
@@ -641,10 +655,10 @@ UT_TEST(test_unchanged_redirect_reaches_restored_target)
 	int			scoped;
 
 	ut_reset();
-	ut_start_redirected_chain();
+	ut_start_redirected_chain(UT_SEGMENT);
 	memcpy(before, ut_tuple(2), sizeof(before));
 	ut_hot_update(0, 0, XID_NEXT, (SCN) 200, 2, 3, (UBA) InvalidUba_init, 'b');
-	ut_xact_set(XID_NEXT, (SCN) 210);
+	ut_xact_set(XID_NEXT, UT_SEGMENT, (SCN) 210);
 
 	UT_ASSERT_EQ(ut_build((SCN) 100, &reason, &steps), CLUSTER_R4_CR_STEP_FULL);
 	UT_ASSERT_EQ(reason, CLUSTER_CR_BUILD_NONE);
@@ -684,12 +698,12 @@ UT_TEST(test_row_lock_before_hot_update_is_peeled_as_a_lock)
 		SCN			read_scn = between ? (SCN) 160 : (SCN) 100;
 
 		ut_reset();
-		ut_start_redirected_chain();
+		ut_start_redirected_chain(UT_SEGMENT);
 		memcpy(before_lock, ut_tuple(2), sizeof(before_lock));
 		ut_lock_row(0, 2, XID_NEXT, (SCN) 150, 2);
 		memcpy(locked, ut_tuple(2), sizeof(locked));
 		ut_hot_update(1, 0, XID_NEXT, (SCN) 200, 2, 3, ut_uba(0), 'b');
-		ut_xact_set(XID_NEXT, (SCN) 210);
+		ut_xact_set(XID_NEXT, UT_SEGMENT, (SCN) 210);
 
 		UT_ASSERT_EQ(ut_build(read_scn, &reason, &steps), CLUSTER_R4_CR_STEP_FULL);
 		UT_ASSERT_EQ(reason, CLUSTER_CR_BUILD_NONE);
@@ -722,7 +736,7 @@ UT_TEST(test_manually_advanced_redirect_is_refused)
 	int			scoped;
 
 	ut_reset();
-	ut_start_redirected_chain();
+	ut_start_redirected_chain(UT_SEGMENT);
 	memcpy(before, ut_tuple(2), sizeof(before));
 	ut_hot_update(0, 0, XID_NEXT, (SCN) 200, 2, 3, (UBA) InvalidUba_init, 'b');
 	ut_commit(0, XID_NEXT, (SCN) 210);
@@ -759,7 +773,7 @@ UT_TEST(test_manually_advanced_redirect_is_logged_when_tracing)
 	const char *observation;
 
 	ut_reset();
-	ut_start_redirected_chain();
+	ut_start_redirected_chain(UT_SEGMENT);
 	ut_hot_update(0, 0, XID_NEXT, (SCN) 200, 2, 3, (UBA) InvalidUba_init, 'b');
 	ut_commit(0, XID_NEXT, (SCN) 210);
 	ut_prune(1, 3, 2);
@@ -791,7 +805,7 @@ UT_TEST(test_only_heap_only_members_can_satisfy_a_traversed_edge)
 		OffsetNumber found;
 
 		ut_reset();
-		ut_start_redirected_chain();
+		ut_start_redirected_chain(UT_SEGMENT);
 		if (!redirect)
 		{
 			ItemIdSetUnused(PageGetItemId((Page) ut_page.data, 1));
@@ -842,7 +856,7 @@ UT_TEST(test_foreign_hot_undo_requires_the_requested_record)
 		char		old_version[UT_TUPLE_LENGTH];
 
 		ut_reset();
-		ut_start_redirected_chain();
+		ut_start_redirected_chain(UT_SEGMENT);
 		memcpy(old_version, ut_tuple(2), sizeof(old_version));
 		ut_hot_update(0, 0, XID_NEXT, (SCN) 200, 2, 3, (UBA) InvalidUba_init, 'b');
 		ut_commit(0, XID_NEXT, (SCN) 210);
@@ -898,10 +912,99 @@ UT_TEST(test_foreign_hot_undo_requires_the_requested_record)
 	}
 }
 
+/* The old version is foreign-created and the local updater commits at 210.
+ * Rebuild the same logical root on either side of commit with fresh input. */
+UT_TEST(test_full_hot_chain_at_remote_creator_and_local_update_boundary)
+{
+	const uint32 foreign_segment = CLUSTER_UNDO_SEGS_PER_INSTANCE + UT_SEGMENT;
+	const uint64 clocks[] = {100, 209, 210};
+
+	for (unsigned i = 0; i < lengthof(clocks); i++)
+	{
+		ClusterCrBuildReason reason;
+		uint32 steps;
+		SCN read_scn = scn_encode(2, clocks[i]);
+		OffsetNumber expected = clocks[i] == 210 ? 3 : 2;
+		PGAlignedBlock full;
+
+		ut_reset();
+		ut_start_redirected_chain(foreign_segment);
+		ut_hot_update(0, 0, XID_NEXT, (SCN) 200, 2, 3, (UBA) InvalidUba_init, 'b');
+		ut_commit(0, XID_NEXT, (SCN) 210);
+
+		UT_ASSERT_EQ(ut_build(read_scn, &reason, &steps), CLUSTER_R4_CR_STEP_FULL);
+		UT_ASSERT_EQ(reason, CLUSTER_CR_BUILD_NONE);
+		memcpy(full.data, ut_page.data, BLCKSZ);
+		for (int scoped = 0; scoped < 2; scoped++)
+		{
+			OffsetNumber found;
+
+			UT_ASSERT_EQ(ut_walk(1, read_scn, scoped, &found), UT_WALK_FOUND);
+			UT_ASSERT_EQ(found, expected);
+			UT_ASSERT(ut_result.visibility_trace.items[0].creator.sampled);
+			UT_ASSERT_EQ(ut_result.visibility_trace.items[0].creator.ref.origin_node_id, 1);
+			UT_ASSERT_EQ(ut_result.visibility_trace.items[0].creator.commit_scn, scn_encode(1, 90));
+			if (found != expected)
+				continue;
+			UT_ASSERT_EQ(((char *) ut_result.tuple.t_data)[UT_TUPLE_LENGTH - 1],
+						 expected == 2 ? 'a' : 'b');
+			UT_ASSERT_EQ(memcmp(full.data, ut_result.scratch_page, BLCKSZ), 0);
+		}
+	}
+}
+
+/* Keep the same raw xid and cached commit SCN, but point one DATA slot
+ * at an origin for which the fixture has no transaction outcome. */
+UT_TEST(test_unknown_creator_or_updater_on_full_never_delivers_a_hot_row)
+{
+	const uint32 foreign_segment = CLUSTER_UNDO_SEGS_PER_INSTANCE + UT_SEGMENT;
+
+	for (int slot_index = 0; slot_index < 2; slot_index++)
+	{
+		ClusterCrBuildReason reason;
+		uint32 steps, segment, block;
+		uint16 tt_offset, row_offset;
+		bool decoded;
+		PGAlignedBlock full;
+
+		ut_reset();
+		ut_start_redirected_chain(UT_SEGMENT);
+		ut_hot_update(0, 0, XID_NEXT, (SCN) 200, 2, 3, (UBA) InvalidUba_init, 'b');
+		ut_commit(0, XID_NEXT, (SCN) 210);
+		decoded = uba_decode(ut_slot(slot_index)->undo_segment_head, &segment, &block,
+							 &tt_offset, &row_offset);
+		UT_ASSERT(decoded);
+		if (!decoded)
+			return;
+		UT_ASSERT_EQ(segment, UT_SEGMENT);
+		ut_slot(slot_index)->undo_segment_head =
+			uba_encode(foreign_segment, block, tt_offset, row_offset);
+		UT_ASSERT_EQ(ut_build((SCN) 220, &reason, &steps), CLUSTER_R4_CR_STEP_FULL);
+		UT_ASSERT_EQ(reason, CLUSTER_CR_BUILD_NONE);
+		memcpy(full.data, ut_page.data, BLCKSZ);
+		for (int scoped = 0; scoped < 2; scoped++)
+		{
+			OffsetNumber found;
+			const ClusterR4ScratchObservation *first = &ut_result.visibility_trace.items[0];
+			const ClusterR4ScratchVerdict *missing = slot_index == 1 ? &first->creator : &first->deleter;
+
+			UT_ASSERT_EQ(ut_walk(1, (SCN) 220, scoped, &found), UT_WALK_REFUSED);
+			UT_ASSERT_EQ(ut_sqlstate, ERRCODE_CLUSTER_TT_STATUS_UNKNOWN);
+			UT_ASSERT_EQ(found, InvalidOffsetNumber);
+			UT_ASSERT_EQ(ut_result.visibility_trace.total, 1);
+			UT_ASSERT(!first->complete && missing->sampled);
+			UT_ASSERT_EQ(missing->evidence, CLUSTER_VIS_EVIDENCE_STALE_OR_AMBIGUOUS);
+			UT_ASSERT_EQ(missing->ref.origin_node_id, 1);
+			UT_ASSERT_EQ(missing->ref.local_xid, slot_index == 1 ? XID_FIRST : XID_NEXT);
+			UT_ASSERT_EQ(memcmp(full.data, ut_result.scratch_page, BLCKSZ), 0);
+		}
+	}
+}
+
 int
 main(int argc pg_attribute_unused(), char **argv pg_attribute_unused())
 {
-	UT_PLAN(6);
+	UT_PLAN(8);
 	UT_RUN(test_unchanged_redirect_reaches_restored_target);
 	UT_RUN(test_row_lock_before_hot_update_is_peeled_as_a_lock);
 	UT_RUN(test_manually_advanced_redirect_is_refused);
@@ -910,6 +1013,8 @@ main(int argc pg_attribute_unused(), char **argv pg_attribute_unused())
 	UT_RUN(test_only_heap_only_members_can_satisfy_a_traversed_edge);
 	UT_RUN(test_foreign_hot_undo_requires_the_requested_record);
 
+	UT_RUN(test_full_hot_chain_at_remote_creator_and_local_update_boundary);
+	UT_RUN(test_unknown_creator_or_updater_on_full_never_delivers_a_hot_row);
 	UT_DONE();
 	return ut_failed_count != 0 ? 1 : 0;
 }

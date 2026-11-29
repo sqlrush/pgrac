@@ -20968,20 +20968,22 @@ clean-native-creation-startup:
 		test_cluster_native_creation_check.inc test_cluster_native_creation_dispatch.inc \
 		test_cluster_native_creation_check.inc.tmp test_cluster_native_creation_dispatch.inc.tmp
 
-# Real R4 holder step and scratch HOT walker over fixture-built page/undo
-# shapes; pruning eligibility, record I/O and tuple visibility are controlled.
+# Real holder, HOT walker, ITL slot selection and FULL tuple visibility.
+# Page history, origin responses and snapshot scopes are fixture boundaries.
 TESTS += test_cluster_r4_hot_prune_ahead
 all: test_cluster_r4_hot_prune_ahead
 test_cluster_r4_hot_prune_ahead: test_cluster_r4_hot_prune_ahead.c unit_test.h \
-		test_cluster_heap_cr_reuse_scratch.inc \
+		test_cluster_heap_cr_reuse_scratch.inc test_cluster_heap_small_scn.inc cluster_snapshot_test_stubs.h \
 		$(top_srcdir)/src/backend/access/heap/heapam_r4_private.h \
 		$(CLUSTER_VERSION_O) $(CLUSTER_UBA_O) $(CLUSTER_CR_APPLY_O) \
-		$(CLUSTER_HOT_BUFPAGE_TEST_O) \
+		$(CLUSTER_HOT_BUFPAGE_TEST_O) $(CLUSTER_R4_HOT_VIS_TEST_O) \
+		test_cluster_ctrc_itl_roles_product.o \
 		$(CLUSTER_R4_CR_WALK_TEST_O) $(CLUSTER_R4_MULTI_RESOLVE_TEST_O) \
 		cluster_unit_port_stubs.o cluster_catalog_trace_test.o cluster_undo_capacity_unit.o
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< \
 		$(CLUSTER_VERSION_O) $(CLUSTER_UBA_O) $(CLUSTER_CR_APPLY_O) \
-		$(CLUSTER_HOT_BUFPAGE_TEST_O) \
+		$(CLUSTER_HOT_BUFPAGE_TEST_O) $(CLUSTER_R4_HOT_VIS_TEST_O) \
+		test_cluster_ctrc_itl_roles_product.o \
 		$(CLUSTER_R4_CR_WALK_TEST_O) $(CLUSTER_R4_MULTI_RESOLVE_TEST_O) \
 		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) \
 		$(top_builddir)/src/common/libpgcommon_srv.a \
