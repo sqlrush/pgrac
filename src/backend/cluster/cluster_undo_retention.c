@@ -111,11 +111,9 @@ cluster_tt_slot_recyclable(uint8 cts_status, SCN commit_scn, SCN horizon)
 static bool
 retention_tt_layout_valid(const UndoSegmentHeaderData *header, bool *is_v2)
 {
-	const uint8 legacy_reserved[7] = { 0 };
-
 	*is_v2 = false;
 	if ((uint8)((const char *)header)[57] == 0)
-		return memcmp(header->_pad_57, legacy_reserved, sizeof(legacy_reserved)) == 0;
+		return UndoSegmentHeader_has_legacy_slot_layout(header);
 #ifdef USE_PGRAC_CLUSTER
 	{
 		const UndoSegmentHeaderDataV2 *v2 = (const UndoSegmentHeaderDataV2 *)header;
@@ -182,18 +180,15 @@ cluster_undo_segment_recyclable_for_mode(const struct UndoSegmentHeaderData *hdr
 	bool is_v2;
 	int i;
 
-	if (!UndoSegmentHeader_undo_heads_empty(hdr))
-		return false;
-
 	/*
 	 * C5: only a SEGMENT_COMMITTED segment participates.  ALLOCATED / ACTIVE /
 	 * FULL-but-ACTIVE (fullness is a flag, state stays ACTIVE) / RECYCLABLE are
 	 * never selected here -- an "empty" ACTIVE segment is one being written,
 	 * not a recycle candidate.
 	 */
-	if (hdr->segment_state != SEGMENT_COMMITTED)
+	if (hdr == NULL || hdr->segment_state != SEGMENT_COMMITTED)
 		return false;
-	if (!retention_tt_layout_valid(hdr, &is_v2))
+	if (!retention_tt_layout_valid(hdr, &is_v2) || !UndoSegmentHeader_undo_heads_empty(hdr))
 		return false;
 
 	/* A record-only segment may have an empty or wholly ABORTED TT array.

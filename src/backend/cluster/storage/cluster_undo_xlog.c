@@ -921,6 +921,10 @@ cluster_undo_redo_segment_init(const ClusterUndoDecoded *decoded, const uint8 *p
 		!= CLUSTER_UNDO_HEADER_APPLY)
 		ereport(PANIC, (errcode(ERRCODE_DATA_CORRUPTED),
 						errmsg("invalid typed undo segment initialization image")));
+	if ((uint8)prepared.data[57] == CLUSTER_UNDO_TT_LAYOUT_V2
+		&& !cluster_undo_lifecycle_v2_checksum(prepared.data))
+		ereport(PANIC, (errcode(ERRCODE_DATA_CORRUPTED),
+						errmsg("invalid checksum in undo segment V2 initialization image")));
 	if (!cluster_undo_segment_header_seal(prepared.data))
 		ereport(PANIC, (errmsg("could not checksum undo segment initialization image")));
 	if (build_undo_segment_path(cluster_undo_recovery_intent_for_owner(decoded->instance),
@@ -1901,10 +1905,28 @@ cluster_undo_redo_segment_reuse(const ClusterUndoDecoded *decoded, const uint8 *
 		ereport(PANIC, (errmsg("could not lock undo segment header during redo")));
 	}
 	nread = pg_pread(fd, blockbuf.data, BLCKSZ, 0);
-	base = nread == BLCKSZ
-			   && cluster_undo_segment_header_integrity(blockbuf.data) != CLUSTER_UNDO_HEADER_CORRUPT
-			   ? blockbuf.data
-			   : NULL;
+	base = NULL;
+	if (nread == BLCKSZ) {
+		const UndoSegmentHeaderData *prior = (const UndoSegmentHeaderData *)blockbuf.data;
+		ClusterUndoHeaderIntegrity integrity = cluster_undo_segment_header_integrity(blockbuf.data);
+
+		/* An unreadable prior generation cannot authorize a TT40 replacement.
+		 * Preserve legacy torn-page recovery only for an unrecognized page or
+		 * a legacy segment with no retained head. */
+		if (((uint8)blockbuf.data[57] == CLUSTER_UNDO_TT_LAYOUT_V2
+			 && integrity != CLUSTER_UNDO_HEADER_VALID)
+			|| (integrity == CLUSTER_UNDO_HEADER_CORRUPT
+				&& ((uint8)prepared.data[57] == CLUSTER_UNDO_TT_LAYOUT_V2
+					|| ((prior->pd_flags & PD_UNDO_SEG_HEADER) != 0
+						&& !UndoSegmentHeader_undo_heads_empty(prior))))) {
+			cluster_undo_block0_header_write_unlock(acquired_slot);
+			close(fd);
+			ereport(PANIC, (errcode(ERRCODE_DATA_CORRUPTED),
+							errmsg("invalid undo segment reuse predecessor")));
+		}
+		if (integrity != CLUSTER_UNDO_HEADER_CORRUPT)
+			base = blockbuf.data;
+	}
 	decision = cluster_undo_prepare_header_v1(decoded, payload, decoded->payload_length, base,
 											  prepared.data);
 	if (decision == CLUSTER_UNDO_HEADER_BLOCKED) {

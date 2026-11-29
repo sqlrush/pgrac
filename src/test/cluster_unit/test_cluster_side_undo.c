@@ -2063,7 +2063,7 @@ UT_TEST(test_operation_head_descriptors_keep_top_child_and_explicit_version)
 int
 main(void)
 {
-	UT_PLAN(17);
+	UT_PLAN(45);
 	UT_RUN(test_operation_head_e1_candidate_keeps_active_identity);
 	UT_RUN(test_operation_head_side_apply_uses_exact_predecessor_and_post_read);
 	UT_RUN(test_operation_head_decodes_exact_80_bytes);
