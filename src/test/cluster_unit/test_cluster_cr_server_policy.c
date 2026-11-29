@@ -1073,6 +1073,43 @@ UT_TEST(test_freshref_pair_refuses_retained_owner_before_reading_clog)
 	UT_ASSERT_EQ(c0_native_lock_depth, 0);
 }
 
+UT_TEST(test_pair_requires_first_era_origin_and_readable_clog_window)
+{
+	const TransactionId xid = 4195136;
+	const TransactionId floors[] = { xid, xid, InvalidTransactionId, FrozenTransactionId,
+									xid + 1, xid + UINT32_C(0x80000010) };
+
+	for (int retained = 0; retained <= 1; retained++) {
+		for (int i = 0; i < lengthof(floors); i++) {
+			ClusterUndoVerdictResult result;
+			uint16 wrap = 33;
+
+			c0_reset();
+			c0_epoch0_origin_provable = i != 1;
+			c0_variable_cache.oldestClogXid = floors[i];
+			c0_retention_ok = true;
+			c0_raw_status = TRANSACTION_STATUS_COMMITTED;
+			if (retained) {
+				c0_resolve = CLUSTER_TT_DURABLE_RESOLVED_SCN;
+				c0_matched_segment = 7;
+				c0_resolved_scn = 90;
+			}
+			result = cluster_cr_server_test_own_xid_pair_verdict(xid, 7, 1, 90);
+			UT_ASSERT_EQ(result.kind, i == 0 ? CLUSTER_UNDO_VERDICT_COMMITTED_EXACT
+											 : CLUSTER_UNDO_VERDICT_UNKNOWN_FAIL_CLOSED);
+			UT_ASSERT_EQ(result.commit_scn, i == 0 ? 90 : InvalidScn);
+			UT_ASSERT_EQ(cluster_cr_server_local_freshref_c1b_pair_exact(
+							 xid, 7, 1, 90, retained, &wrap), i == 0);
+			UT_ASSERT_EQ(wrap, 0);
+			UT_ASSERT_EQ(c0_raw_clog_calls, i == 0 ? 2 : 0);
+			if (i == 1)
+				UT_ASSERT_EQ(c0_event_pos(C0_EV_SCAN), -1);
+			UT_ASSERT_EQ(c0_did_commit_calls + c0_did_abort_calls, 0);
+			UT_ASSERT_EQ(c0_native_lock_depth + c0_xact_lock_depth, 0);
+		}
+	}
+}
+
 UT_TEST(test_local_bound_recheck_requires_a_retained_matching_slot)
 {
 	uint16 wrap = 99;
@@ -2102,7 +2139,7 @@ UT_TEST(test_normal_ordinary_clog_error_releases_the_complete_lock_stack)
 int
 main(void)
 {
-	UT_PLAN(46);
+	UT_PLAN(47);
 	UT_RUN(test_zero_native_history_preserves_ordinary_committed_bound);
 	UT_RUN(test_normal_ordinary_remote_uses_the_same_terminal_proof);
 	UT_RUN(test_normal_ordinary_permission_does_not_widen_other_roles);
@@ -2128,6 +2165,7 @@ main(void)
 	UT_RUN(test_freshref_c1b_pair_exact_truth_table);
 	UT_RUN(test_freshref_c1b_pair_real_resolver_holds_no_reuse_through_c1b);
 	UT_RUN(test_freshref_pair_refuses_retained_owner_before_reading_clog);
+	UT_RUN(test_pair_requires_first_era_origin_and_readable_clog_window);
 	UT_RUN(test_local_bound_recheck_requires_a_retained_matching_slot);
 	UT_RUN(test_freshref_c1b_pair_request_canonical_decode);
 	UT_RUN(test_freshref_pair_diagnostic_preserves_exact_and_alias_refusal);

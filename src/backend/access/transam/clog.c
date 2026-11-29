@@ -1210,7 +1210,7 @@ ClusterClogProbeOwnResidentHeld(TransactionId xid, XidStatus *status)
 	if (!LWLockConditionalAcquire(XactTruncationLock, LW_SHARED))
 		return CLUSTER_CLOG_PROBE_BUSY;
 	floor = ShmemVariableCache->oldestClogXid;
-	if (TransactionIdIsNormal(floor) && xid >= floor && !NormalTransactionIdPrecedes(xid, floor))
+	if (ClusterClogEpochZeroFloorCovers(xid, floor))
 	{
 		if (!LWLockConditionalAcquire(XactSLRULock, LW_SHARED))
 			result = CLUSTER_CLOG_PROBE_BUSY;

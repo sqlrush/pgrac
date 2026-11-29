@@ -4702,7 +4702,7 @@ UT_TEST(test_pair_scan_keeps_real_absence_and_exact_identity)
 	UT_ASSERT_EQ(cluster_tt_slot_durable_resolve_pair_xid(100, &scn, &seg, &offset, &wrap),
 				 CLUSTER_TT_DURABLE_RECYCLED_ZERO_MATCH);
 	UT_ASSERT_EQ(scn, InvalidScn);
-	seed_scan_v2_slot(47, TT_SLOT_COMMITTED, 100, 7, 80);
+	seed_scan_v2_slot(47, TT_SLOT_COMMITTED, 100, 0, 80);
 	UT_ASSERT_EQ(cluster_tt_slot_durable_resolve_pair_xid(100, &scn, &seg, &offset, &wrap),
 				 CLUSTER_TT_DURABLE_RESOLVED_SCN);
 	UT_ASSERT_EQ(scn, 80);
@@ -4714,6 +4714,25 @@ UT_TEST(test_pair_scan_keeps_real_absence_and_exact_identity)
 	UT_ASSERT_EQ(cluster_tt_slot_durable_resolve_pair_xid(100, &scn, &seg, &offset, &wrap),
 				 CLUSTER_TT_DURABLE_SCAN_UNAVAILABLE);
 	UT_ASSERT_EQ(scn, InvalidScn);
+}
+
+UT_TEST(test_pair_scan_rejects_a_committed_raw_alias_from_another_epoch)
+{
+	const uint16 offsets[] = { 0, 47 };
+
+	for (int i = 0; i < lengthof(offsets); i++) {
+		SCN scn = 99;
+		uint16 seg = 23, slot = 24, wrap = 25;
+
+		scan_v2_reset();
+		seed_scan_v2_slot(offsets[i], TT_SLOT_COMMITTED, 100, 7, 80);
+		UT_ASSERT_EQ(cluster_tt_slot_durable_resolve_pair_xid(100, &scn, &seg, &slot, &wrap),
+					 CLUSTER_TT_DURABLE_SCAN_UNAVAILABLE);
+		UT_ASSERT_EQ(scn, InvalidScn);
+		UT_ASSERT_EQ(seg, 23);
+		UT_ASSERT_EQ(slot, 24);
+		UT_ASSERT_EQ(wrap, 25);
+	}
 }
 
 UT_TEST(test_scan_v2_locate_all_live_states_and_raw_ambiguity)
@@ -5197,7 +5216,7 @@ UT_TEST(test_scan_v2_dirty_unused_does_not_export_terminal_prefix)
 int
 main(int argc, char **argv)
 {
-	UT_PLAN(148);
+	UT_PLAN(149);
 
 	UT_RUN(test_layout_sizes);
 
@@ -5345,6 +5364,7 @@ main(int argc, char **argv)
 	UT_RUN(test_pair_scan_requires_absence_in_every_slot_state);
 	UT_RUN(test_pair_scan_mixed_state_duplicate_cannot_export_a_commit);
 	UT_RUN(test_pair_scan_keeps_real_absence_and_exact_identity);
+	UT_RUN(test_pair_scan_rejects_a_committed_raw_alias_from_another_epoch);
 	UT_RUN(test_scan_v2_locate_all_live_states_and_raw_ambiguity);
 	UT_RUN(test_scan_v2_inventory_is_complete_and_readonly);
 	UT_RUN(test_scan_rejects_bad_or_unknown_header_before_any_output);

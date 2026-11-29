@@ -1614,19 +1614,36 @@ native_origin_reader_held(TransactionId xid)
 		&& LWLockHeldByMeInMode(&CRShared->native_prehistory_lock, LW_SHARED);
 }
 
-static bool
-native_origin_before_epoch0_next(TransactionId xid, FullTransactionId next)
+static FullTransactionId
+native_origin_epoch0_xid(TransactionId xid, FullTransactionId next)
 {
-	return FullTransactionIdIsValid(next) && EpochFromFullTransactionId(next) == 0
-		&& (uint64) xid < U64FromFullTransactionId(next);
+	FullTransactionId full;
+
+	if (!FullTransactionIdIsValid(next) || EpochFromFullTransactionId(next) != 0
+		|| (uint64)xid >= U64FromFullTransactionId(next))
+		return InvalidFullTransactionId;
+	full = cluster_xid_widen(xid, next);
+	return U64FromFullTransactionId(full) == (uint64)xid ? full : InvalidFullTransactionId;
 }
 
 bool
 cluster_cr_native_origin_epoch0_provable(TransactionId xid)
 {
-	return native_origin_reader_held(xid)
-		&& native_origin_before_epoch0_next(xid, ReadNextFullTransactionId())
-		&& cluster_xid_is_mine(xid);
+	FullTransactionId full;
+	bool mine;
+
+	if (!native_origin_reader_held(xid))
+		return false;
+	full = native_origin_epoch0_xid(xid, ReadNextFullTransactionId());
+	if (!FullTransactionIdIsValid(full))
+		return false;
+	/* Use the same allocated FullXid for the stripe lookup. */
+	if (cluster_xid_stripe_latched_origin(full, &mine))
+		return mine;
+	if (!cluster_enabled || !cluster_xid_striping)
+		return false;
+	cluster_xid_stripe_lazy_latch();
+	return cluster_xid_stripe_latched_origin(full, &mine) && mine;
 }
 
 ClusterNativeOriginResult
@@ -1646,10 +1663,8 @@ cluster_cr_try_native_origin_epoch0(TransactionId xid)
 	next = ShmemVariableCache->nextXid;
 	LWLockRelease(XidGenLock);
 
-	if (!native_origin_before_epoch0_next(xid, next))
-		return CLUSTER_NATIVE_ORIGIN_UNPROVEN;
-	full = cluster_xid_widen(xid, next);
-	if (U64FromFullTransactionId(full) != (uint64) xid)
+	full = native_origin_epoch0_xid(xid, next);
+	if (!FullTransactionIdIsValid(full))
 		return CLUSTER_NATIVE_ORIGIN_UNPROVEN;
 	if (!cluster_xid_stripe_try_is_mine(full, &mine))
 		return CLUSTER_NATIVE_ORIGIN_BUSY;

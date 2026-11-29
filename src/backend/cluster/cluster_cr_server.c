@@ -2405,7 +2405,7 @@ lms_resolve_own_xid_freshref_c1b_pair(TransactionId xid, uint32 expected_segment
 		 * covered_hw is not an admission predicate.  The existing reader
 		 * fence plus its one-way disable is the exact no-raw-reuse window. */
 		no_raw_reuse_window = !cluster_cr_native_prehistory_disabled();
-		xid_is_mine = no_raw_reuse_window && cluster_xid_is_mine(xid);
+		xid_is_mine = no_raw_reuse_window && cluster_cr_native_origin_epoch0_provable(xid);
 		diagnostic->native_sampled = true;
 		diagnostic->no_raw_reuse = no_raw_reuse_window;
 		diagnostic->own_xid = xid_is_mine;
@@ -2428,7 +2428,7 @@ lms_resolve_own_xid_freshref_c1b_pair(TransactionId xid, uint32 expected_segment
 				LWLockAcquire(XactTruncationLock, LW_SHARED);
 				clog_floor = ShmemVariableCache->oldestClogXid;
 				diagnostic->clog_floor = clog_floor;
-				if (!TransactionIdPrecedes(xid, clog_floor)) {
+				if (ClusterClogEpochZeroFloorCovers(xid, clog_floor)) {
 					raw_clog_status = TransactionIdGetStatus(xid, &clog_lsn);
 					clog_sampled = true;
 					diagnostic->clog_sampled = true;

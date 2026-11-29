@@ -3058,7 +3058,7 @@ durable_resolve_by_xid(int origin_node, TransactionId xid, uint32 expected_wrap,
 	uint32 segment_id;
 	PGAlignedBlock blockbuf;
 	int xid_matches = 0;
-	bool retained_noncommit = false;
+	bool retained_conflict = false;
 	bool match_has_valid_scn = false;
 	bool scan_complete = true;
 	ClusterUndoSegmentScan scan;
@@ -3119,8 +3119,13 @@ durable_resolve_by_xid(int origin_node, TransactionId xid, uint32 expected_wrap,
 				continue;
 
 			xid_matches++;
-			if (s->status != TT_SLOT_COMMITTED) {
-				retained_noncommit = true;
+			/* C1b only serves the first epoch. A retained TT40 alias
+			 * prevents absence, but cannot certify this xid's commit. */
+			if (s->status != TT_SLOT_COMMITTED
+				|| (all_states && is_v2
+					&& ((const UndoSegmentHeaderDataV2 *)blockbuf.data)->tt_slots[i].original_full_xid
+						   != (uint64)xid)) {
+				retained_conflict = true;
 				continue;
 			}
 			if (SCN_VALID(s->commit_scn)) {
@@ -3136,7 +3141,7 @@ durable_resolve_by_xid(int origin_node, TransactionId xid, uint32 expected_wrap,
 	if (scan_complete)
 		scan_complete = cluster_undo_segment_scan_confirm_missing(&scan, owner);
 
-	if (xid_matches == 1 && retained_noncommit)
+	if (xid_matches == 1 && retained_conflict)
 		return CLUSTER_TT_DURABLE_SCAN_UNAVAILABLE;
 	result = cluster_tt_durable_classify(xid_matches, match_has_valid_scn, scan_complete);
 	if (result == CLUSTER_TT_DURABLE_RESOLVED_SCN) {

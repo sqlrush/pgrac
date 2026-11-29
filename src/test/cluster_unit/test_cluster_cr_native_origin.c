@@ -25,11 +25,13 @@ bool cluster_xid_striping = true;
 int cluster_node_id = 0;
 static ClusterCRShared native_shared;
 static FullTransactionId native_next;
+static unsigned native_next_reads;
 static int native_lock_depth;
 
 FullTransactionId
 ReadNextFullTransactionId(void)
 {
+	native_next_reads++;
 	return native_next;
 }
 
@@ -110,6 +112,7 @@ native_reset(void)
 	CRShared = &native_shared;
 	native_lock_depth = 0;
 	native_next = FullTransactionIdFromU64(4239264);
+	native_next_reads = 0;
 	cluster_xid_stripe_latch_runtime(true, 0, FullTransactionIdFromU64(4195104));
 }
 
@@ -174,6 +177,21 @@ UT_TEST(native_inactive_stripe_is_not_origin_authority)
 	cluster_cr_native_prehistory_reader_unlock();
 }
 
+UT_TEST(native_full_identity_uses_the_same_next_xid_for_the_stripe)
+{
+	const TransactionId xid = 4238864;
+
+	for (int later = 0; later < 2; later++) {
+		native_reset();
+		if (later)
+			native_next = FullTransactionIdFromU64((uint64)xid + UINT64_C(0x80000010));
+		cluster_cr_native_prehistory_reader_lock();
+		UT_ASSERT_EQ(cluster_cr_native_origin_epoch0_provable(xid), !later);
+		UT_ASSERT_EQ(native_next_reads, 1);
+		cluster_cr_native_prehistory_reader_unlock();
+	}
+}
+
 UT_TEST(r4_observation_layout_and_counter_bounds_are_exact)
 {
 	uint32 event;
@@ -198,13 +216,14 @@ UT_TEST(r4_observation_layout_and_counter_bounds_are_exact)
 int
 main(void)
 {
-	UT_PLAN(7);
+	UT_PLAN(8);
 	UT_RUN(native_unlocked_read_cannot_prove_origin);
 	UT_RUN(native_absent_shared_state_is_not_a_positive_proof);
 	UT_RUN(native_zero_prehistory_does_not_disable_own_epoch_zero_identity);
 	UT_RUN(native_disabled_or_later_epoch_has_no_alias_free_proof);
 	UT_RUN(native_wrong_origin_prehistory_and_unallocated_xids_refuse);
 	UT_RUN(native_inactive_stripe_is_not_origin_authority);
+	UT_RUN(native_full_identity_uses_the_same_next_xid_for_the_stripe);
 	UT_RUN(r4_observation_layout_and_counter_bounds_are_exact);
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;

@@ -364,8 +364,8 @@ cluster_tt_slot_durable_resolve_by_xid_origin(int origin_node, TransactionId xid
 											  uint32 expected_wrap, SCN *commit_scn,
 											  uint16 *out_seg, uint16 *out_slot, uint16 *out_wrap);
 
-/* Local origin C1b scan. Any retained slot with this xid prevents an absence
- * result. A single non-COMMITTED owner refuses, multiple owners are ambiguous. */
+/* Caller proves the local epoch-zero window. Any retained raw match prevents
+ * absence. A TT40 commit must also carry that epoch's original FullXid. */
 extern ClusterTTDurableResolve
 cluster_tt_slot_durable_resolve_pair_xid(TransactionId xid, SCN *commit_scn, uint16 *out_seg,
 										 uint16 *out_slot, uint16 *out_wrap);

@@ -49,6 +49,13 @@ typedef enum ClusterClogProbeResult
 	CLUSTER_CLOG_PROBE_HIT
 } ClusterClogProbeResult;
 
+/* For a proven epoch-zero xid while holding XactTruncationLock. */
+static inline bool
+ClusterClogEpochZeroFloorCovers(TransactionId xid, TransactionId floor)
+{
+	return TransactionIdIsNormal(floor) && xid >= floor && !NormalTransactionIdPrecedes(xid, floor);
+}
+
 /* Live origin only. The caller holds the native prehistory reader lock across
  * this observation and its final TT inventory check, without holding a TT or
  * SLRU lock. Only HIT fills the literal status. A cold page requires a fresh
