@@ -81,7 +81,9 @@ def build_run(root: Path, pieces: Dict[str, str], client: List[Dict[str, object]
         nodes=nodes, commits=sum(commits), elapsed_seconds=spec['seconds'] + 0.2,
         requested_seconds=spec['seconds'], clients_per_node=spec['clients_per_node'],
         rows=spec['rows'], hangs=[], stall=None,
-        crash=dict(at_elapsed_seconds=spec['seconds']) if spec['crash'] else None,
+        crash=(dict(signal='SIGKILL', postmasters=list(range(500, 504)),
+                    targets=[dict(node=n, pid=500+n, sent_ns=15) for n in range(4)])
+               if spec['crash'] else None),
         ran_requested_time=True)))
     for name in ('verify', 'reverify', 'reverify_again'):
         if name in planned_steps(spec):

@@ -19,6 +19,7 @@ from typing import Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 import p0_longrun_rules as rules
 from p0_longrun_cycle import OVERFLOW, planned_steps
+from p0_longrun_load import signalled_disconnect
 from p0_longrun_logs import read_events, signature
 
 NEVER_ALLOWED = ('PANIC', 'CRASH', 'ANOMALY')
@@ -207,6 +208,32 @@ def client_events(path: Path, expected: object,
         invalid('raw records %d disagree with producer total %r' % (records, expected))
 
 
+def crash_backend_signals(crash: object, members: int) -> Dict[Tuple[int, int], int]:
+    """Validate successful SIGKILL receipts, returning only backend candidates."""
+    if not isinstance(crash, dict) or crash.get('signal') != 'SIGKILL':
+        raise ValueError('missing SIGKILL report')
+    masters, targets = crash.get('postmasters'), crash.get('targets')
+    if (not isinstance(masters, list) or len(masters) != members
+            or not all(type(pid) is int and pid > 0 for pid in masters)
+            or len(set(masters)) != members or not isinstance(targets, list)):
+        raise ValueError('missing crash target identities')
+    signalled = {}
+    seen = set()
+    for target in targets:
+        if not isinstance(target, dict):
+            raise ValueError('invalid signal receipt')
+        node, pid, when = (target.get(k) for k in ('node', 'pid', 'sent_ns'))
+        if (any(type(v) is not int for v in (node, pid, when))
+                or not 0 <= node < members or pid <= 0 or when <= 0 or pid in seen):
+            raise ValueError('invalid or duplicate signal receipt')
+        seen.add(pid)
+        signalled[node, pid] = when
+    for node, pid in enumerate(masters):
+        if signalled.pop((node, pid), None) is None:
+            raise ValueError('postmaster lacks a matching signal receipt')
+    return signalled
+
+
 def judge_cycle(directory: Path, spec: Mapping[str, object], members: int,
                 tally: Tally) -> Dict[str, object]:
     cycle = int(spec['cycle'])
@@ -258,12 +285,33 @@ def judge_cycle(directory: Path, spec: Mapping[str, object], members: int,
     evidence = directory / 'evidence'
     if (evidence / OVERFLOW).exists():
         failures.append(dict(code=OVERFLOW))
+    load_path = directory / 'evidence' / 'load.json'
+    load = document(load_path, failures, ('nodes', 'commits', 'elapsed_seconds', 'hangs',
+                    'stall', 'crash', 'ran_requested_time', 'requested_seconds',
+                    'clients_per_node', 'rows')) \
+        if load_path.exists() or done.get('load', {}).get('status') == 'PASS' else None
+    if load is not None and not member_coverage(load['nodes'], 'node', members,
+                                               'load.json members', failures,
+                                               fields={'connections': int, 'commits': int,
+                                                       'anomalies': int, 'injected_disconnects': int}):
+        load = None
+    signals = {}
+    if load is not None and spec.get('crash'):
+        try:
+            signals = crash_backend_signals(load['crash'], members)
+        except ValueError as error:
+            failures.append(dict(code='EVIDENCE_INVALID', what='load.json crash', detail=str(error)))
+    injected = Counter()
     for event in client_events(evidence / 'client-errors.jsonl',
                                journal.get('client_errors_total'), failures):
         report['client_records'] += 1
         if event['phase'] in through_load:
             covered_client_records += 1
-        tally.add(event, cycle)
+        if signalled_disconnect(event, signals):
+            injected[event['node']] += 1
+        else:
+            tally.add(event, cycle)
+    report['injected_disconnects'] = sum(injected.values())
     load_step = done.get('load', {})
     if load_step.get('status') == 'PASS':
         detail = load_step.get('detail')
@@ -281,16 +329,6 @@ def judge_cycle(directory: Path, spec: Mapping[str, object], members: int,
         failures.append(dict(code='ERRORS_NOT_ALLOWED', count=report['failing_records']))
     if not (directory / 'evidence/progress.jsonl').is_file():
         failures.append(dict(code='EVIDENCE_MISSING', what='progress.jsonl'))
-    load_path = directory / 'evidence' / 'load.json'
-    load = document(load_path, failures, ('nodes', 'commits', 'elapsed_seconds', 'hangs',
-                    'stall', 'crash', 'ran_requested_time', 'requested_seconds',
-                    'clients_per_node', 'rows')) \
-        if load_path.exists() or done.get('load', {}).get('status') == 'PASS' else None
-    if load is not None and not member_coverage(load['nodes'], 'node', members,
-                                               'load.json members', failures,
-                                               fields={'connections': int, 'commits': int,
-                                                       'anomalies': int}):
-        load = None
     if load is not None:
         report.update(nodes=load['nodes'], commits=load['commits'],
                       elapsed_seconds=load['elapsed_seconds'], hangs=load['hangs'],
@@ -311,6 +349,9 @@ def judge_cycle(directory: Path, spec: Mapping[str, object], members: int,
             failures.append(dict(code='EVIDENCE_INVALID', what='load.json',
                                  detail='commit total disagrees with per-member counts'))
         for node in load['nodes']:
+            if node['injected_disconnects'] != injected[node['node']]:
+                failures.append(dict(code='EVIDENCE_INVALID', what='client-errors.jsonl',
+                                     detail='injected disconnect count disagrees for node %d' % node['node']))
             if node.get('connections') != spec['clients_per_node']:
                 failures.append(dict(code='EVIDENCE_INVALID', what='load.json',
                                      detail='member connection count disagrees with plan'))

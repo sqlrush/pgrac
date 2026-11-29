@@ -132,10 +132,10 @@ class ReconnectOwnership(unittest.TestCase):
                         # Model a native call that outlasts both bounded joins.
                         workers.append(self)
 
-                def crash():
+                def crash(_sent):
                     if crash_fails:
                         raise RuntimeError('failed crash request')
-                    return True
+                    return dict(signal='SIGKILL')
 
                 try:
                     with patch('p0_longrun_load.Worker', Stuck):

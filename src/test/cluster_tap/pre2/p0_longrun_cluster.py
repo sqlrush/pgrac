@@ -224,12 +224,13 @@ class CohortProvider:
         return dict(all_processes_exited=True, final_checkpoint=True,
                     closed_writers=len(receipt['writers']))
 
-    def crash(self) -> Dict[str, object]:
+    def crash(self, sent: Callable[[int, int, bool], None]) -> Dict[str, object]:
         """SIGKILL every process of every member at once (Linux /proc)."""
         if not Path('/proc/self/stat').exists():
             raise ProviderError('the crash step needs Linux /proc')
         from cohort_probe import process_tree
         victims: Dict[int, tuple] = {}
+        owners = {}
         postmasters = []
         for member in self.members:
             lines = (Path(str(member['data_dir'])) / 'postmaster.pid').read_text().splitlines()
@@ -241,7 +242,11 @@ class CohortProvider:
                     for i in range(len(argv) - 1))):
                 raise ProviderError('refusing to signal a process that is not this member')
             postmasters.append(pid)
-            victims.update(process_tree(pid))
+            children = process_tree(pid)
+            if owners.keys() & children.keys():
+                raise ProviderError('a crash target belongs to multiple members')
+            owners.update(dict.fromkeys(children, int(member['id'])))
+            victims.update(children)
         handles = {}
         try:
             for pid, identity in victims.items():
@@ -260,7 +265,8 @@ class CohortProvider:
                 try:
                     signal.pidfd_send_signal(handles[pid], signal.SIGKILL)
                 except (ProcessLookupError, KeyError):
-                    pass
+                    continue
+                sent(owners[pid], pid, pid in postmasters)
             deadline = time.monotonic() + 30
             while any(Path('/proc/%d' % pid).exists() for pid in handles):
                 if time.monotonic() >= deadline:

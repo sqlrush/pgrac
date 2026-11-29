@@ -10,6 +10,7 @@ from __future__ import annotations
 import ctypes
 from pathlib import Path
 import threading
+import time
 from typing import List, NamedTuple, Optional
 
 CONNECTION_OK = 0
@@ -31,6 +32,7 @@ class Result(NamedTuple):
     hint: Optional[str]
     location: Optional[str]
     connection_lost: bool
+    observed_ns: Optional[int] = None
 
 
 def find_library(install: Path) -> Path:
@@ -102,10 +104,11 @@ class Connection:
         if self.handle is None:
             return Result(False, '', [], None, None, 'not connected', None, None, None, True)
         result = self.lib.PQexec(self.handle, sql.encode())
+        observed_ns = time.monotonic_ns()
         lost = self.lib.PQstatus(self.handle) != CONNECTION_OK
         if not result:
             message = _text(self.lib.PQerrorMessage(self.handle)) or 'no result'
-            return Result(False, '', [], None, None, message, None, None, None, lost)
+            return Result(False, '', [], None, None, message, None, None, None, lost, observed_ns)
         try:
             status = self.lib.PQresultStatus(result)
             command = _text(self.lib.PQcmdStatus(result)) or ''
@@ -124,7 +127,7 @@ class Connection:
             message = field['message'] or _text(self.lib.PQerrorMessage(self.handle)) \
                 or 'statement failed without a message'
             return Result(False, command, [], field['severity'], field['sqlstate'], message,
-                          field['detail'], field['hint'], location, lost)
+                          field['detail'], field['hint'], location, lost, observed_ns)
         finally:
             self.lib.PQclear(result)
 

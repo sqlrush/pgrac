@@ -174,11 +174,19 @@ class Workload(unittest.TestCase):
         self.assertEqual({(e['node'], e['severity']) for e in events}, {(2, 'ANOMALY')})
         self.assertIn('ZeroDivisionError', events[0]['message'])
 
-    def test_requested_crash_is_not_counted_as_client_errors(self) -> None:
+    def test_requested_crash_keeps_the_original_disconnects_and_ledger(self) -> None:
         server = seeded()
-        result, events, _ = drive(server, crash=lambda: (server.down.set(), dict(killed=1))[1])
-        self.assertEqual(result.summary['crash'], dict(killed=1))
-        self.assertEqual(events, [])
+        def crash(sent):
+            for ep in ENDPOINTS:
+                sent(ep.node, 5000 + ep.node, True)
+                sent(ep.node, 4000 + ep.node, False)
+            server.down.set()
+            return dict(signal='SIGKILL', postmasters=list(range(5000, 5004)))
+
+        result, events, _ = drive(server, crash=crash)
+        self.assertEqual(len(result.summary['crash']['targets']), 8)
+        self.assertEqual(len(events), sum(n['injected_disconnects'] for n in result.summary['nodes']))
+        self.assertTrue(all(e['connection_lost'] for e in events))
         self.assertEqual(result.summary['hangs'], [])
         self.assertGreater(result.summary['commits'], 0)
         self.assertEqual(load.reconcile(64, result.acked, result.doubt, 64, {

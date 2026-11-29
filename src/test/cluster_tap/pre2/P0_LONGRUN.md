@@ -92,7 +92,15 @@ reconciliation matched, every normal stop produced the CLOSED observation
 without a forced cleanup, and there is **no** server `ERROR`/`FATAL`/`PANIC`,
 no abnormal process exit and no client error anywhere in the run. Errors that
 the driver's own crash step causes on the client connections are counted
-separately and are the only exception.
+separately and are the only exception. The client writes each original error
+as soon as it receives it, including an UPDATE failure before ROLLBACK starts.
+A cleanup error gets its own record. For a crash cycle, the judge matches a
+libpq transport EOF to a successful SIGKILL on the same member and backend PID.
+The connection must predate the signal and the error must follow it, using the
+driver's monotonic clock. The signal receipts are in `load.json`. A failed
+CONNECT has no established backend identity and is judged as an ordinary error,
+as are ambiguous diagnostics. All records count towards the sealed stream.
+The per-member injected counts must agree with the judge's matches.
 
 The retained files must support that verdict: a passed workload needs its
 load report and every member's ledger; requested reconciliations, client

@@ -30,25 +30,33 @@ class Transaction(NamedTuple):
     link_lost: bool
 
 
-def run_transaction(conn: object, row: int, note: Callable[[str], None]) -> Transaction:
+def run_transaction(conn: object, row: int, note: Callable[[str], None],
+                    on_failure: Optional[Callable[[str, object], None]] = None) -> Transaction:
     """One no-retry transaction. A COMMIT answered by an error is not a commit;
     a COMMIT whose answer never arrived is in doubt."""
     failures: List[Tuple[str, object]] = []
+
+    def failed(stage: str, result: object) -> None:
+        if on_failure is not None:
+            on_failure(stage, result)
+        failures.append((stage, result))
+
     note('BEGIN')
     result = conn.execute('BEGIN')
     if not result.ok:
-        return Transaction(ABORTED, 'BEGIN', (('BEGIN', result),), result.connection_lost)
+        failed('BEGIN', result)
+        return Transaction(ABORTED, 'BEGIN', tuple(failures), result.connection_lost)
     note('UPDATE')
     result = conn.execute('UPDATE %s SET v=v+1 WHERE id=%d' % (TABLE, row))
     outcome = None
     if not result.ok:
-        failures.append(('UPDATE', result))
+        failed('UPDATE', result)
         outcome = ABORTED
     elif result.command != 'UPDATE 1':
         # The row exists for every snapshot; any other count is a wrong answer.
-        failures.append(('UPDATE', result._replace(
+        failed('UPDATE', result._replace(
             ok=False, severity='ANOMALY',
-            message='UPDATE of one existing row reported "%s"' % result.command)))
+            message='UPDATE of one existing row reported "%s"' % result.command))
         outcome = ANOMALY
     if outcome is not None:
         if result.connection_lost:
@@ -56,7 +64,7 @@ def run_transaction(conn: object, row: int, note: Callable[[str], None]) -> Tran
         note('ROLLBACK')
         undo = conn.execute('ROLLBACK')
         if not undo.ok:
-            failures.append(('ROLLBACK', undo))
+            failed('ROLLBACK', undo)
         return Transaction(outcome, 'UPDATE', tuple(failures), undo.connection_lost)
     note('COMMIT')
     result = conn.execute('COMMIT')
@@ -65,9 +73,11 @@ def run_transaction(conn: object, row: int, note: Callable[[str], None]) -> Tran
     if result.ok:
         result = result._replace(ok=False, severity='ANOMALY',
                                  message='COMMIT reported "%s"' % result.command)
-        return Transaction(ANOMALY, 'COMMIT', (('COMMIT', result),), False)
+        failed('COMMIT', result)
+        return Transaction(ANOMALY, 'COMMIT', tuple(failures), False)
     outcome = IN_DOUBT if result.connection_lost else COMMIT_FAILED
-    return Transaction(outcome, 'COMMIT', (('COMMIT', result),), result.connection_lost)
+    failed('COMMIT', result)
+    return Transaction(outcome, 'COMMIT', tuple(failures), result.connection_lost)
 
 
 def client_event(node: int, connection: int, phase: str, stage: str, result: object,
@@ -79,18 +89,46 @@ def client_event(node: int, connection: int, phase: str, stage: str, result: obj
                 backend_pid=backend_pid, row=row, unix=time.time())
 
 
+# Anonymous libpq transport EOFs. A lost connection can also carry a server
+# error or a local libpq failure; those still need ordinary classification.
+EOF_MESSAGES = (
+    'server closed the connection unexpectedly',
+    'server closed the connection unexpectedly\n'
+    '\tThis probably means the server terminated abnormally\n'
+    '\tbefore or while processing the request.',
+    'SSL SYSCALL error: EOF detected',
+)
+
+
+def signalled_disconnect(event: Mapping[str, object],
+                         backend_signals: Mapping[Tuple[int, int], int]) -> bool:
+    """Only a transport loss on an existing session of the signalled backend qualifies."""
+    if (event.get('phase') != 'load' or event.get('stage') not in ('BEGIN', 'UPDATE', 'COMMIT', 'ROLLBACK')
+            or event.get('connection_lost') is not True or event.get('severity') != 'CONNECTION'
+            or event.get('message') not in EOF_MESSAGES
+            or any(event.get(k) is not None for k in ('sqlstate', 'detail', 'hint', 'location'))):
+        return False
+    node, pid = event.get('node'), event.get('backend_pid')
+    connected, observed = event.get('connected_ns'), event.get('observed_ns')
+    if any(type(v) is not int for v in (node, pid, connected, observed)):
+        return False
+    sent = backend_signals.get((node, pid))
+    return sent is not None and 0 < connected < sent < observed
+
+
 class Worker(threading.Thread):
     """One persistent client connection of one member."""
 
     def __init__(self, endpoint: Endpoint, index: int, rows: int, seed: int,
                  connect: Callable[[Endpoint], object], phase: str,
                  emit: Callable[[Dict[str, object]], None], stop: threading.Event,
-                 crash_pending: threading.Event) -> None:
+                 postmaster_signalled: threading.Event) -> None:
         super().__init__(daemon=True, name='load-n%d-c%d' % (endpoint.node, index))
         self.endpoint, self.index, self.rows, self.phase = endpoint, index, rows, phase
         self.random = random.Random(seed)
         self.connect_factory, self.emit = connect, emit
-        self.stop_requested, self.crash_pending = stop, crash_pending
+        self.stop_requested, self.postmaster_signalled = stop, postmaster_signalled
+        self.connected_ns = 0
         self.conn: Optional[object] = None
         self.acked: Counter = Counter()
         self.doubt: Counter = Counter()
@@ -111,15 +149,14 @@ class Worker(threading.Thread):
             # Keep the published object until its replacement is ready: the
             # controller may still cancel it, even after its handles are closed.
             self.conn.close()
-        while not self.stop_requested.is_set():
+        while not self.stop_requested.is_set() and not self.postmaster_signalled.is_set():
             self.note('CONNECT')
             conn = self.connect_factory(self.endpoint)
             error = conn.connect()
             if error is None:
+                self.connected_ns = time.monotonic_ns()
                 self.conn = conn
                 return True
-            if self.crash_pending.is_set():
-                return False
             self.counts['connect_failures'] += 1
             self.emit(dict(source='client', node=self.endpoint.node, connection=self.index,
                            phase=self.phase, stage='CONNECT', severity='CONNECTION',
@@ -129,6 +166,12 @@ class Worker(threading.Thread):
             self.stop_requested.wait(1.0)
         return False
 
+    def record_failure(self, stage: str, result: object) -> None:
+        observed = result.observed_ns or time.monotonic_ns()
+        event = client_event(self.endpoint.node, self.index, self.phase, stage, result,
+                             self.conn.backend_pid, self.activity[1])
+        self.emit(dict(event, observed_ns=observed, connected_ns=self.connected_ns))
+
     def run(self) -> None:
         try:
             if not self.open_connection():
@@ -136,22 +179,15 @@ class Worker(threading.Thread):
             while not self.stop_requested.is_set():
                 row = self.random.randint(1, self.rows)
                 self.note('BEGIN', row)
-                done = run_transaction(self.conn, row, self.note)
-                injected = done.link_lost and self.crash_pending.is_set()
+                done = run_transaction(self.conn, row, self.note, self.record_failure)
                 self.counts[done.outcome] += 1
                 self.ledger.append((time.time(), row, done.outcome))
                 if done.outcome == COMMITTED:
                     self.acked[row] += 1
                 elif done.outcome == IN_DOUBT:
                     self.doubt[row] += 1
-                for stage, result in done.failures:
-                    if injected and result.connection_lost:
-                        self.counts['injected_disconnects'] += 1
-                        continue
-                    self.emit(client_event(self.endpoint.node, self.index, self.phase,
-                                           stage, result, self.conn.backend_pid, row))
                 if done.link_lost:
-                    if injected:
+                    if self.postmaster_signalled.is_set():
                         return
                     self.counts['reconnects'] += 1
                     if not self.open_connection():
@@ -184,13 +220,28 @@ def run_load(endpoints: Sequence[Endpoint], clients_per_node: int, seconds: floa
              on_progress: Callable[[Dict[str, object]], None],
              grace_seconds: float = 60.0, stall_abort_seconds: float = 300.0,
              progress_seconds: float = 10.0, base_seed: int = 4180,
-             crash: Optional[Callable[[], object]] = None) -> LoadResult:
+             crash: Optional[Callable[[Callable[[int, int, bool], None]], dict]] = None) -> LoadResult:
     """Run the workload for the requested time. crash, when given, is called
     at the end of that time while every client is still running."""
-    stop, crash_pending = threading.Event(), threading.Event()
+    stop = threading.Event()
+    postmaster_signalled = {ep.node: threading.Event() for ep in endpoints}
+    targets = []
+    backend_signals = {}
+    injected = Counter()
+    signal_lock = threading.Lock()
     event_lock = threading.Lock()
     accepting_events = True
     evidence_error: Optional[Exception] = None
+
+    def sent(node: int, pid: int, postmaster: bool) -> None:
+        # Called only after the OS accepted SIGKILL for this exact process.
+        with signal_lock:
+            when = time.monotonic_ns()
+            targets.append(dict(node=node, pid=pid, sent_ns=when))
+            if postmaster:
+                postmaster_signalled[node].set()
+            else:
+                backend_signals[node, pid] = when
 
     def emit(event: Dict[str, object]) -> None:
         nonlocal evidence_error
@@ -201,13 +252,16 @@ def run_load(endpoints: Sequence[Endpoint], clients_per_node: int, seconds: floa
                 return
             try:
                 on_events([event])
+                with signal_lock:
+                    if signalled_disconnect(event, backend_signals):
+                        injected[event['node']] += 1
             except Exception as error:
                 if evidence_error is None:
                     evidence_error = error
                 stop.set()
 
     workers = [Worker(endpoint, index, rows, (base_seed + endpoint.node) * 1000 + index,
-                      connect, phase, emit, stop, crash_pending)
+                      connect, phase, emit, stop, postmaster_signalled[endpoint.node])
                for endpoint in endpoints for index in range(clients_per_node)]
 
     def sample(started: float) -> Dict[str, object]:
@@ -243,8 +297,7 @@ def run_load(endpoints: Sequence[Endpoint], clients_per_node: int, seconds: floa
                 on_progress(sample(started))
         crash_report = None
         if crash is not None and stall is None and not stop.is_set():
-            crash_pending.set()
-            crash_report = crash()
+            crash_report = dict(crash(sent), targets=targets)
     finally:
         stop.set()
         try:
@@ -291,7 +344,7 @@ def run_load(endpoints: Sequence[Endpoint], clients_per_node: int, seconds: floa
                           in_doubt=counts[IN_DOUBT], anomalies=counts[ANOMALY],
                           reconnects=counts['reconnects'],
                           connect_failures=counts['connect_failures'],
-                          injected_disconnects=counts['injected_disconnects']))
+                          injected_disconnects=injected[endpoint.node]))
     on_progress(sample(started))
     summary = dict(clients_per_node=clients_per_node, requested_seconds=seconds,
                    elapsed_seconds=round(elapsed, 3), rows=rows, base_seed=base_seed,

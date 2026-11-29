@@ -295,13 +295,13 @@ class ClientEvidenceCounts(unittest.TestCase):
                 path.write_text(json.dumps(saved))
                 self.assert_incomplete(run, allow)
 
-    def test_planned_crash_disconnects_do_not_invent_client_errors(self) -> None:
+    def test_reported_injected_disconnect_requires_a_raw_record(self) -> None:
         run, allow = self.scenario([], crash=True)
         path = run / 'cycle1/evidence/load.json'
         saved = json.loads(path.read_text())
         saved['nodes'][0]['injected_disconnects'] = 1
         path.write_text(json.dumps(saved))
-        self.assertEqual(judge(run, allow)['verdict'], 'PASS')
+        self.assert_incomplete(run, allow)
 
 
 if __name__ == '__main__':

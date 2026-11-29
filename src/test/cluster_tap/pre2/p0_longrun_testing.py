@@ -196,10 +196,14 @@ class FakeProvider:
     def stop(self) -> Dict[str, object]:
         return self.call('stop', False)
 
-    def crash(self) -> Dict[str, object]:
+    def crash(self, sent: Callable[[int, int, bool], None]) -> Dict[str, object]:
+        postmasters = [5000 + m['id'] for m in self.members]
+        for member, pid in zip(self.members, postmasters):
+            sent(member['id'], pid, True)
+            sent(member['id'], 4000 + member['id'], False)
         self.server.down.set()
         self.running = False
-        return dict(signal='SIGKILL', processes=1)
+        return dict(signal='SIGKILL', postmasters=postmasters, processes=2 * len(self.members))
 
 
 Connect = Callable[[Endpoint], FakeConnection]

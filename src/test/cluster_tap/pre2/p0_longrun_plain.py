@@ -94,7 +94,7 @@ class PlainProvider:
             raise ProviderError('postmaster.pid survived the normal stop')
         return dict(all_processes_exited=True, final_checkpoint=True, closed_writers=1)
 
-    def crash(self) -> Dict[str, object]:
+    def crash(self, sent: Callable[[int, int, bool], None]) -> Dict[str, object]:
         """SIGKILL the postmaster and all of its children."""
         postmaster = int((self.data / 'postmaster.pid').read_text().splitlines()[0])
         table = subprocess.run(['ps', '-axo', 'pid=,ppid='], text=True, capture_output=True,
@@ -107,7 +107,8 @@ class PlainProvider:
             try:
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
-                pass
+                continue
+            sent(0, pid, pid == postmaster)
         deadline = time.monotonic() + 30
         while True:
             alive = []
