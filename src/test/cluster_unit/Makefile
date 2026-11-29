@@ -6198,7 +6198,7 @@ test_cluster_side_xact_effects.inc: $(top_srcdir)/src/backend/cluster/cluster_si
 	     END { if (found < 2 || found > 3) exit 1; for (name in count) if (count[name] != 1) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
-test_cluster_pi_contribution: test_cluster_page_data_stable.o test_cluster_side_xact_effects.inc
+test_cluster_pi_contribution: test_cluster_page_data_stable.o test_cluster_side_xact_effects.inc cluster_unit_page_checksum.o
 test_cluster_recovery_c0_plan test_cluster_cold_tt_redo test_cluster_relmap_pending_side: $(top_builddir)/src/backend/cluster/cluster_wal_claim.o
 
 test_cluster_relmap_pending_side: test_cluster_relmap_pending_side_product.o \

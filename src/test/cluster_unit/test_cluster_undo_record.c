@@ -6686,7 +6686,7 @@ UT_TEST(test_exact_zero_abort_keeps_cleanup_after_native_scope_ends)
 int
 main(int argc, char **argv)
 {
-	UT_PLAN(258);
+	UT_PLAN(268);
 
 	UT_RUN(test_rollback_driver_publishes_marks_and_reads_complete);
 	UT_RUN(test_rollback_driver_empty_range_keeps_unused_reservation);
@@ -6958,6 +6958,7 @@ main(int argc, char **argv)
 	UT_RUN(test_tt40_complete_pool_observation_counts_mixed_layouts_across_gaps);
 	UT_RUN(test_tt40_restart_selects_unique_writable_active_with_original_gap_rule);
 	UT_RUN(test_tt40_restart_rejects_present_bad_header_after_an_earlier_candidate);
+	UT_RUN(test_public_segment_identity_accepts_explicit_complete_tt40_without_mutation);
 	UT_RUN(test_tt40_record_seal_uses_actual_generation_and_retains_every_full_slot);
 	UT_RUN(test_tt40_record_drain_keeps_original_gate_current_result_and_counters);
 	UT_RUN(test_tt40_record_refuses_bad_identity_actual_generation_or_nonactive_state);

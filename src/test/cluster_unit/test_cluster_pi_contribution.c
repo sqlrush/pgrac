@@ -1093,7 +1093,7 @@ UT_TEST(test_cold_effects_acceptance_does_not_qualify_strict_or_pi_execution)
 int
 main(void)
 {
-	UT_PLAN(21);
+	UT_PLAN(23);
 	UT_RUN(test_cold_effects_acceptance_does_not_qualify_strict_or_pi_execution);
 	UT_RUN(test_pi_relation_stats_keep_complete_payload_without_execution);
 	UT_RUN(test_pi_relation_stats_check_every_item_and_original_scope);
