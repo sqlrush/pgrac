@@ -54,6 +54,7 @@
 #include "cluster/cluster_control_root.h" /* RF-ROOT P7 G1b step 4: canonical verdict source */
 #include "cluster/cluster_cold_recovery.h"
 #include "cluster/cluster_control_native_files.h"
+#include "cluster/cluster_cf_enqueue.h"
 #include "cluster/cluster_reconfig.h"
 #include "cluster/cluster_recovery_duty.h"
 #include "cluster/cluster_recovery_plan.h"
@@ -1576,6 +1577,89 @@ recovery_service_slot_same(const ClusterRecoveryCheckpointSlotV1 *slot, uint64 g
 		&& memcmp(&slot->ctrc_result, ctrc, sizeof(*ctrc)) == 0;
 }
 
+static bool
+recovery_service_results_complete(const ClusterRecoveryTxResultValueV1 *tx,
+								  const ClusterRecoveryCtrcResultValueV1 *ctrc)
+{
+	return tx->state == CLUSTER_RECOVERY_TX_RESULT_COMPLETE && tx->result_generation != 0
+		&& ctrc->state == CLUSTER_RECOVERY_CTRC_RESULT_COMPLETE && ctrc->result_generation != 0
+		&& ctrc->released_count == ctrc->subject_count && ctrc->unresolved_count == 0
+		&& ctrc->unqualified_count == 0
+		&& memcmp(tx->input_root_sha256, ctrc->input_root_sha256, sizeof(tx->input_root_sha256)) == 0;
+}
+
+static void
+checkpoint_open_held_lock(LWLock *lock, LWLockMode mode, void *arg)
+{
+	*(bool *)arg = true;
+}
+
+static bool
+checkpoint_open_actor_current(const struct ClusterRecoveryCheckpointScopeV1 *scope, uint64 sequence)
+{
+	ClusterWalWriterToken writer;
+	bool held = false;
+
+	if (cluster_node_id != 0 || !sequence || sequence == UINT64_MAX
+		|| !cluster_cf_held_is_clusterwide(ExclusiveLock) || cluster_cf_attempt_sequence() != sequence)
+		return false;
+	ForEachLWLockHeldByMe(checkpoint_open_held_lock, &held);
+	return !held && cluster_recovery_checkpoint_current_v1(scope, &writer)
+		&& writer.ref.claim.identity.origin_node_id == 0
+		&& writer.ref.claim.identity.origin_thread_id == 1
+		&& writer.ref.claim.identity.origin_owner_incarnation == scope->owner.owner_boot
+		&& cluster_wal_thread_recovered_writer_matches(&writer.ref, writer.epoch);
+}
+
+uint64
+cluster_recovery_checkpoint_open_service_v4(const struct ClusterRecoveryCheckpointScopeV1 *scope,
+										   ClusterControlRelmapSelectionV2 *selection,
+										   uint64 cf_sequence, uint64 table_generation)
+{
+	ClusterRecoveryCheckpointSlotV1 *slot;
+	ClusterRecoveryTxResultValueV1 tx;
+	ClusterRecoveryCtrcResultValueV1 ctrc;
+	ClusterControlRelmapReferenceV2 reference;
+	ClusterRecoveryCheckpointOwnerV1 owner;
+	uint64 slot_generation;
+	bool same;
+
+	if (!selection || !table_generation || table_generation == UINT64_MAX
+		|| !checkpoint_open_actor_current(scope, cf_sequence))
+		return 0;
+
+	owner = scope->owner;
+	slot_generation = scope->slot_generation;
+	slot = &cluster_recovery_plan_shmem->checkpoint_owner;
+	SpinLockAcquire(&slot->lock);
+	tx = slot->tx_result;
+	ctrc = slot->ctrc_result;
+	same = recovery_service_results_complete(&tx, &ctrc)
+		&& recovery_service_slot_same(slot, slot_generation, &owner, &tx, &ctrc)
+		&& slot->ctrc_service_generation == ctrc.result_generation
+		&& slot->service_table_generation == table_generation;
+	SpinLockRelease(&slot->lock);
+	if (!same || !cluster_control_root_relmap_selection_reference_v4(selection, &reference)
+		|| cluster_control_native_files_serving_generation_v2(owner.owner_boot, &reference)
+		   != table_generation
+		|| cluster_control_root_relmap_selection_recheck_locked_v4(selection)
+		   != CLUSTER_CONTROL_ROOT_OK_PRIMARY
+		|| !checkpoint_open_actor_current(scope, cf_sequence)
+		|| cluster_control_native_files_serving_generation_v2(owner.owner_boot, &reference)
+		   != table_generation
+		|| !cluster_cf_held_is_clusterwide(ExclusiveLock) || cluster_cf_attempt_sequence() != cf_sequence)
+		return 0;
+
+	/* The control reader may block. Do not carry a slot lock across its I/O
+	 * or the native table lock; accept only the exact observations we began with. */
+	SpinLockAcquire(&slot->lock);
+	same = recovery_service_slot_same(slot, slot_generation, &owner, &tx, &ctrc)
+		&& slot->ctrc_service_generation == ctrc.result_generation
+		&& slot->service_table_generation == table_generation;
+	SpinLockRelease(&slot->lock);
+	return same ? ctrc.result_generation : 0;
+}
+
 /* Startup alone retires the private inputs and the original merge claim.
  * LMON may have accepted both component results while that work was live. */
 bool
@@ -1605,15 +1689,8 @@ ClusterFinishColdRecoveryService(EndOfWalRecoveryInfo *info)
 	tx = slot->tx_result;
 	ctrc = slot->ctrc_result;
 	generation = slot->generation;
-	current = slot->valid && generation != 0 && !slot->relmap_required
-		&& memcmp(&slot->owner, &owner, sizeof(owner)) == 0
-		&& tx.state == CLUSTER_RECOVERY_TX_RESULT_COMPLETE && tx.result_generation != 0
-		&& slot->tx_accepted_generation == tx.result_generation
-		&& ctrc.state == CLUSTER_RECOVERY_CTRC_RESULT_COMPLETE && ctrc.result_generation != 0
-		&& slot->ctrc_accepted_generation == ctrc.result_generation
-		&& ctrc.released_count == ctrc.subject_count && ctrc.unresolved_count == 0
-		&& ctrc.unqualified_count == 0
-		&& memcmp(tx.input_root_sha256, ctrc.input_root_sha256, sizeof(tx.input_root_sha256)) == 0;
+	current = generation != 0 && recovery_service_results_complete(&tx, &ctrc)
+		&& recovery_service_slot_same(slot, generation, &owner, &tx, &ctrc);
 	SpinLockRelease(&slot->lock);
 	if (!current || !ClusterColdRecoveryCtrcPageDrain(start, 0)
 		|| !cluster_recovery_merge_claim_is_held() || !ClusterColdRecoveryServiceInputsCurrent(info))

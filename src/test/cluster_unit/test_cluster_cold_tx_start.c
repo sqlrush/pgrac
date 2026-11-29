@@ -2614,6 +2614,26 @@ static void startup_local_empty_reset(void);
 
 #include "test_cluster_cold_start_native_table.inc"
 
+/* Local table and installed-writer leaves for the recovered checkpointer.
+ * The Start, claim release, accepted results and checkpoint scope are real. */
+uint64
+cluster_control_native_files_serving_generation_v2(uint64 boot, const ClusterControlRelmapReferenceV2 *reference)
+{
+	if (!start_table_installed || start_table_view.mode != CLUSTER_NATIVE_FILES_MANAGED_V2
+		|| start_table_view.startup_generation != boot || !reference
+		|| memcmp(reference, &start_table_view.control, sizeof(*reference)))
+		return UINT64_MAX;
+	return start_table_view.table_generation;
+}
+
+bool
+cluster_wal_thread_recovered_writer_matches(const ClusterWalSourceRef *ref, uint64 epoch)
+{
+	return writer_ok && epoch == observed_writer.epoch
+		&& memcmp(ref, &observed_writer.ref, sizeof(*ref)) == 0;
+}
+
+
 static int
 emit_startup_service_observations(const ClusterWalWriterToken *writer)
 {

@@ -654,13 +654,11 @@ service_other_borrow(void)
 	start_table_view.borrowed++;
 }
 
-static int
-run_managed_service_handoff(unsigned fault, bool emit)
+static void
+managed_service_fixture(bool emit)
 {
 	ClusterControlDebtTransitionViewV2 view;
-	ClusterRecoveryCtrcResultObservationV1 receipt;
-	ClusterWalWriterToken writer;
-	uint8 operation[16], basis[128];
+	uint8 basis[128];
 
 	files_begin();
 	UT_ASSERT(cluster_control_root_debt_transition_get_v2(files_transition, &view));
@@ -673,6 +671,17 @@ run_managed_service_handoff(unsigned fault, bool emit)
 	ctrc_handoff_fixture(false, true);
 	start_table_registry_fixture = NULL;
 	start_table_managed_fixture = false;
+}
+
+static int
+run_managed_service_handoff(unsigned fault, bool emit)
+{
+	ClusterRecoveryCtrcResultObservationV1 receipt;
+	ClusterWalWriterToken writer;
+	uint8 operation[16];
+
+	managed_service_fixture(emit);
+	if (ut_current_failed) return 1;
 	UT_ASSERT(ClusterStartupInstalledWriterV1(&writer, operation));
 	claim_release_step = fault == 0 ? service_replace_basis : service_other_borrow;
 	fatal_armed = true;
@@ -702,6 +711,180 @@ UT_TEST(service_receipt_requires_original_managed_table_through_release_and_obse
 		UT_ASSERT_EQ(run_managed_service_handoff(fault, false), 0);
 }
 
+static void
+open_owner_setup(struct ClusterRecoveryCheckpointScopeV1 **scope)
+{
+	UT_ASSERT_EQ(run_managed_service_handoff(2, false), 0);
+	checkpoint_actor();
+	UT_ASSERT(cluster_recovery_checkpoint_begin_v1(scope));
+	start_table_cf_held = true;
+	start_table_acquires++;
+	debt_selection_reference = start_table_view.control;
+	debt_selection_fault = 0;
+}
+
+static uint64
+read_open_service(struct ClusterRecoveryCheckpointScopeV1 *scope, uint64 sequence, uint64 generation)
+{
+	return cluster_recovery_checkpoint_open_service_v4(scope,
+			(ClusterControlRelmapSelectionV2 *)&debt_selection_object, sequence, generation);
+}
+
+UT_TEST(open_owner_reads_original_released_service_under_its_cf)
+{
+	struct ClusterRecoveryCheckpointScopeV1 *scope = NULL;
+	uint64 generation, sequence, service;
+
+	open_owner_setup(&scope);
+	if (ut_current_failed) return;
+	generation = start_table_view.table_generation;
+	sequence = cluster_cf_attempt_sequence();
+	service = window_region.checkpoint_owner.ctrc_result.result_generation;
+	UT_ASSERT_NE(service, 0);
+	UT_ASSERT_EQ(read_open_service(scope, sequence, generation), service);
+	UT_ASSERT_EQ(read_open_service(scope, sequence, generation), service);
+	UT_ASSERT_EQ(claim_releases, 1);
+	cluster_recovery_checkpoint_end_v1(&scope);
+	UT_ASSERT_EQ(read_open_service(scope, sequence, generation), 0);
+	start_table_cf_held = false;
+}
+
+UT_TEST(open_owner_rejects_wrong_actor_grant_table_or_incomplete_service)
+{
+	struct ClusterRecoveryCheckpointScopeV1 *scope = NULL;
+	ClusterRecoveryCheckpointSlotV1 *slot = &window_region.checkpoint_owner;
+	uint64 sequence, generation, accepted;
+	unsigned reads;
+
+	open_owner_setup(&scope);
+	if (ut_current_failed) return;
+	generation = start_table_view.table_generation;
+	sequence = cluster_cf_attempt_sequence();
+	reads = debt_selection_rechecks;
+	serving_actor();
+	UT_ASSERT_EQ(read_open_service(scope, sequence, generation), 0);
+	checkpoint_actor();
+	cluster_node_id = 1;
+	UT_ASSERT_EQ(read_open_service(scope, sequence, generation), 0);
+	cluster_node_id = 0;
+	start_table_cf_held = false;
+	start_table_cf_share = true;
+	UT_ASSERT_EQ(read_open_service(scope, sequence, generation), 0);
+	start_table_cf_share = false;
+	start_table_cf_held = true;
+	UT_ASSERT_EQ(read_open_service(scope, sequence - 1, generation), 0);
+	UT_ASSERT_EQ(debt_selection_rechecks, reads);
+	UT_ASSERT_EQ(read_open_service(scope, sequence, generation + 1), 0);
+	accepted = slot->tx_accepted_generation;
+	slot->tx_accepted_generation = 0;
+	UT_ASSERT_EQ(read_open_service(scope, sequence, generation), 0);
+	slot->tx_accepted_generation = accepted;
+	slot->ctrc_service_generation = 0;
+	UT_ASSERT_EQ(read_open_service(scope, sequence, generation), 0);
+	UT_ASSERT_EQ(slot->ctrc_service_generation, 0);
+	start_table_cf_held = false;
+	cluster_recovery_checkpoint_end_v1(&scope);
+}
+
+UT_TEST(open_owner_rejects_independent_root_or_table_drift_during_readback)
+{
+	struct ClusterRecoveryCheckpointScopeV1 *scope = NULL;
+	uint64 sequence, generation;
+
+	open_owner_setup(&scope);
+	if (ut_current_failed) return;
+	generation = start_table_view.table_generation;
+	sequence = cluster_cf_attempt_sequence();
+	debt_selection_reference.root_pair_sha256[31] ^= 1;
+	UT_ASSERT_EQ(read_open_service(scope, sequence, generation), 0);
+	debt_selection_reference = start_table_view.control;
+	debt_selection_fault = 1;
+	UT_ASSERT_EQ(read_open_service(scope, sequence, generation), 0);
+	debt_selection_fault = 4;
+	UT_ASSERT_EQ(read_open_service(scope, sequence, generation), 0);
+	UT_ASSERT_EQ(start_table_view.table_generation, generation + 1);
+	UT_ASSERT_EQ(window_region.checkpoint_owner.service_table_generation, generation);
+	UT_ASSERT_EQ(claim_releases, 1);
+	start_table_cf_held = false;
+	cluster_recovery_checkpoint_end_v1(&scope);
+}
+
+UT_TEST(open_owner_waits_for_startup_release_after_both_components_are_accepted)
+{
+	struct ClusterRecoveryCheckpointScopeV1 *scope = NULL;
+	uint64 sequence, generation;
+
+	managed_service_fixture(false);
+	if (ut_current_failed) return;
+	checkpoint_actor();
+	UT_ASSERT(cluster_recovery_checkpoint_begin_v1(&scope));
+	start_table_cf_held = true;
+	sequence = ++start_table_acquires;
+	generation = start_table_view.table_generation;
+	debt_selection_reference = start_table_view.control;
+	UT_ASSERT_NE(window_region.checkpoint_owner.tx_accepted_generation, 0);
+	UT_ASSERT_NE(window_region.checkpoint_owner.ctrc_accepted_generation, 0);
+	UT_ASSERT_EQ(read_open_service(scope, sequence, generation), 0);
+	UT_ASSERT_EQ(claim_releases, 0);
+	start_table_cf_held = false;
+	startup_actor();
+	actual_startup_finish_tx(&info);
+	checkpoint_actor();
+	start_table_cf_held = true;
+	sequence = ++start_table_acquires;
+	UT_ASSERT_NE(read_open_service(scope, sequence, generation), 0);
+	UT_ASSERT_EQ(claim_releases, 1);
+	start_table_cf_held = false;
+	cluster_recovery_checkpoint_end_v1(&scope);
+}
+
+static unsigned open_owner_reads_before;
+static void
+open_owner_change_grant_after_io(void)
+{
+	if (debt_selection_rechecks > open_owner_reads_before) {
+		relmap_owner_check_step = NULL;
+		start_table_acquires++;
+	}
+}
+
+UT_TEST(open_owner_preserves_receipt_on_control_error_or_late_grant_change)
+{
+	struct ClusterRecoveryCheckpointScopeV1 *scope = NULL;
+	uint64 sequence, generation, service;
+	volatile bool caught = false;
+
+	open_owner_setup(&scope);
+	if (ut_current_failed) return;
+	sequence = cluster_cf_attempt_sequence();
+	generation = start_table_view.table_generation;
+	service = window_region.checkpoint_owner.ctrc_service_generation;
+	ctrc_driver_lwlocks = 1;
+	UT_ASSERT_EQ(read_open_service(scope, sequence, generation), 0);
+	ctrc_driver_lwlocks = 0;
+	debt_selection_fault = 3;
+	PG_TRY();
+	{
+		(void)read_open_service(scope, sequence, generation);
+	}
+	PG_CATCH(); { caught = true; }
+	PG_END_TRY();
+	UT_ASSERT(caught);
+	UT_ASSERT(start_table_cf_held);
+	UT_ASSERT_EQ(window_region.checkpoint_owner.ctrc_service_generation, service);
+	debt_selection_fault = 0;
+	open_owner_reads_before = debt_selection_rechecks;
+	relmap_owner_check_step = open_owner_change_grant_after_io;
+	UT_ASSERT_EQ(read_open_service(scope, sequence, generation), 0);
+	UT_ASSERT_EQ(cluster_cf_attempt_sequence(), sequence + 1);
+	relmap_owner_check_step = NULL;
+	checkpoint_release_callback(RESOURCE_RELEASE_BEFORE_LOCKS, false, true, NULL);
+	UT_ASSERT_EQ(read_open_service(scope, sequence + 1, generation), 0);
+	UT_ASSERT_EQ(window_region.checkpoint_owner.service_table_generation, generation);
+	start_table_cf_held = false;
+	cluster_recovery_checkpoint_end_v1(&scope);
+}
+
 int main(void)
 {
 	const char *phase = getenv("PGRAC_TEST_STARTUP_SERVICE");
@@ -712,7 +895,12 @@ int main(void)
 		if (strcmp(phase, "managed-borrow") == 0) return run_managed_service_handoff(2, true);
 		return 1;
 	}
-	UT_PLAN(18);
+	UT_PLAN(23);
+	UT_RUN(open_owner_waits_for_startup_release_after_both_components_are_accepted);
+	UT_RUN(open_owner_preserves_receipt_on_control_error_or_late_grant_change);
+	UT_RUN(open_owner_reads_original_released_service_under_its_cf);
+	UT_RUN(open_owner_rejects_wrong_actor_grant_table_or_incomplete_service);
+	UT_RUN(open_owner_rejects_independent_root_or_table_drift_during_readback);
 	UT_RUN(service_receipt_requires_original_managed_table_through_release_and_observation);
 	UT_RUN(service_handoff_distinguishes_basis_from_inherited_prepared);
 	UT_RUN(original_start_reads_all_real_batches_without_mutation_or_token_changes);
