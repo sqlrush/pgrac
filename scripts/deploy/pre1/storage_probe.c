@@ -291,30 +291,31 @@ static void
 barrier(int new_version)
 {
 	char line[128];
-	char word[8];
-	char seen_token[64];
-	char seq[32];
-	char owner[16];
-	char extra;
-	int fields;
+	const char *whitespace = " \t\r\n\v\f";
+	char *fields[4];
+	char *cursor = NULL;
+	int expected = new_version ? 4 : 2;
+	int i;
 
 	event("barrier", 0, 0, 0, 0, "READY");
 	if (fgets(line, sizeof(line), stdin) == NULL || strchr(line, '\n') == NULL)
 		fail("barrier-eof", 0, 3);
-	if (new_version)
-		fields = sscanf(line, "%7s %63s %31s %15s %c", word, seen_token, seq, owner, &extra);
-	else
-		fields = sscanf(line, "%7s %63s %c", word, seen_token, &extra);
-	if (fields != (new_version ? 4 : 2) || strcmp(word, "GO") != 0
-		|| strcmp(seen_token, token) != 0)
+	for (i = 0; i < expected; i++) {
+		fields[i] = strtok_r(i == 0 ? line : NULL, whitespace, &cursor);
+		if (fields[i] == NULL)
+			fail("barrier-token", EINVAL, 3);
+	}
+	if (strtok_r(NULL, whitespace, &cursor) != NULL || strcmp(fields[0], "GO") != 0
+		|| strcmp(fields[1], token) != 0
+		|| (new_version && (strlen(fields[2]) > 31 || strlen(fields[3]) > 15)))
 		fail("barrier-token", EINVAL, 3);
 	if (new_version) {
-		unsigned int next_sequence = number(seq, 1000000000);
+		unsigned int next_sequence = number(fields[2], 1000000000);
 
 		if (next_sequence <= sequence)
 			fail("barrier-version-not-advanced", EINVAL, 3);
 		sequence = next_sequence;
-		writer = number(owner, 3);
+		writer = number(fields[3], 3);
 	}
 	event("barrier", 0, 0, 0, 0, "OK");
 }
