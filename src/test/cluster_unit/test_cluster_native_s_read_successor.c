@@ -104,19 +104,11 @@ ss_first_fill(const ClusterPcmResourceXBootstrapRound *old, uint8 mode, bool rel
 		UT_ASSERT(cluster_pcm_own_gen_bump_checked(1, &new_generation));
 		UT_ASSERT_EQ(new_generation, 1);
 	}
-	/* A new full-E X successor also needs a higher reservation token. */
-	if (old->request.target_mode == PCM_STATE_X) {
-		for (uint64 n = 0; n < old->delivery_target.reservation_token; n++) {
-			UT_ASSERT_EQ(cluster_pcm_own_reservation_begin_exact(1, new_generation,
-				PCM_OWN_FLAG_GRANT_PENDING, &token), CLUSTER_PCM_OWN_OK);
-			UT_ASSERT_EQ(cluster_pcm_own_reservation_abort_exact(1, new_generation, token,
-				PCM_OWN_FLAG_GRANT_PENDING), CLUSTER_PCM_OWN_OK);
-		}
-	}
 	cluster_pcm_own_snapshot_locked(incoming, &base);
 	UT_ASSERT_EQ(cluster_pcm_own_reservation_begin_exact(1, new_generation, PCM_OWN_FLAG_GRANT_PENDING,
 		&token), CLUSTER_PCM_OWN_OK);
 	UnlockBufHdr(incoming, header);
+	UT_ASSERT_EQ(token, recycled ? 2 : 1);
 	UT_ASSERT_EQ(cluster_bufmgr_pcm_own_acquire_intent_exact(incoming, &base, token,
 		RESOURCE_X_ACQUIRE_FIRST_FILL, &request_admission, NULL, &episode), CLUSTER_PCM_OWN_OK);
 	action = cluster_pcm_lock_resource_x_acquire_round_step_exact(&key.logical_assertion,

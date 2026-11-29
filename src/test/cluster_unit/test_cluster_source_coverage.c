@@ -27,8 +27,10 @@ ClusterPcmOwnResult cluster_bufmgr_pcm_own_snapshot_by_tag(const BufferTag *tag,
 	*id = 7; *out = coverage_fixture->prepared; out->flags = 0; return CLUSTER_PCM_OWN_OK;
 }
 ClusterPcmOwnResult cluster_bufmgr_pcm_own_prepare_x_source_image(BufferDesc *buf,
-	const ClusterPcmOwnSnapshot *current, ClusterPcmOwnSnapshot *out, char page[BLCKSZ], ClusterPageWalBindingV1 *wal)
+	const ClusterPcmOwnSnapshot *current, ClusterPcmOwnSnapshot *out, char page[BLCKSZ], ClusterPageWalBindingV1 *wal,
+	ClusterPcmOwnSourcePrepareRefusal *refusal, uint64 *write_generation)
 {
+	*refusal = CLUSTER_PCM_OWN_SOURCE_PREPARE_REFUSAL_NONE;
 	UT_ASSERT_EQ(fake_lwlock_depth, 0); UT_ASSERT(coverage_input_pinned);
 	if (coverage_capture_error) { coverage_capture_error = false; pg_re_throw(); }
 	*out = coverage_fixture->prepared; memcpy(page, coverage_fixture->page.data, BLCKSZ);
@@ -38,9 +40,9 @@ ClusterPcmOwnResult cluster_bufmgr_pcm_own_prepare_x_source_image(BufferDesc *bu
 ClusterPcmOwnResult cluster_bufmgr_pcm_own_prepare_s_source_image(BufferDesc *buf,
 	const ClusterPcmOwnSnapshot *current, SCN requested, ClusterPcmOwnSnapshot *out,
 	char page[BLCKSZ], XLogRecPtr *lsn, uint64 *scn, ClusterPcmOwnSourcePrepareRefusal *refusal,
-	ClusterPageWalBindingV1 *wal)
+	ClusterPageWalBindingV1 *wal, uint64 *write_generation)
 {
-	return cluster_bufmgr_pcm_own_prepare_x_source_image(buf, current, out, page, wal);
+	return cluster_bufmgr_pcm_own_prepare_x_source_image(buf, current, out, page, wal, refusal, write_generation);
 }
 ClusterPcmOwnResult cluster_bufmgr_pcm_own_abort_x_revoke(BufferDesc *buf, const ClusterPcmOwnSnapshot *exact)
 { coverage_aborts++; return CLUSTER_PCM_OWN_OK; }

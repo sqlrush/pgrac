@@ -521,7 +521,7 @@ UT_TEST(test_holder_S_missing_current_floor_cannot_refresh_from_newer_disk)
 	((PageHeader)disk_bytes.data)->pd_checksum = pg_checksum_page(disk_bytes.data, request_buf.tag.blockNum);
 	disk_store();
 	HOLDER_EQ(cluster_bufmgr_pcm_own_prepare_s_source_image(&request_buf, &request_base,
-		94, &prepared, output.data, &lsn, &scn, &refusal, &wal), CLUSTER_PCM_OWN_CORRUPT);
+		94, &prepared, output.data, &lsn, &scn, &refusal, &wal, NULL), CLUSTER_PCM_OWN_CORRUPT);
 	UT_ASSERT_EQ(disk_reads, 0); UT_ASSERT_EQ(disk_opens, 0);
 	UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0); UT_ASSERT_EQ(prepared.reservation_token, 0);
 	UT_ASSERT_EQ(lsn, InvalidXLogRecPtr); UT_ASSERT_EQ(scn, 0);
@@ -545,7 +545,7 @@ UT_TEST(test_holder_S_current_keeps_exact_identity_shape_and_IO_refusals)
 		if (cut == 3) pg_atomic_fetch_or_u32(&request_buf.state, BM_IO_ERROR);
 		if (cut == 4) pg_atomic_fetch_or_u32(&request_buf.state, BM_IO_IN_PROGRESS);
 		HOLDER_EQ(cluster_bufmgr_pcm_own_prepare_s_source_image(&request_buf, &expected,
-			0, &prepared, output.data, &lsn, &scn, &refusal, &wal),
+			0, &prepared, output.data, &lsn, &scn, &refusal, &wal, NULL),
 			cut < 2 ? CLUSTER_PCM_OWN_STALE : cut < 4 ? CLUSTER_PCM_OWN_CORRUPT : CLUSTER_PCM_OWN_BUSY);
 		UT_ASSERT_EQ(disk_reads, 0); UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0);
 		UT_ASSERT(memcmp(before.data, disk_shared.data, BLCKSZ) == 0);

@@ -10555,7 +10555,9 @@ test_cluster_native_acquire_intent: test_cluster_native_acquire_intent.c \
 		-DBUFMGR_SOURCE_PATH='"$(top_srcdir)/src/backend/storage/buffer/bufmgr.c"' \
 		$< $(CLUSTER_PCM_OWN_O) $(CLUSTER_UNIT_PORT_LIBS) -o $@
 test_cluster_native_acquire_intent.inc: $(top_srcdir)/src/backend/storage/buffer/bufmgr.c Makefile
-	awk '/^cluster_bufmgr_pcm_own_acquire_intent_exact\(/ { print "ClusterPcmOwnResult"; emit=1; found++ } \
+	awk '/^cluster_bufmgr_acquire_process_backend_id\(/ { print "static int32"; emit=1 } \
+	     /^cluster_bufmgr_acquire_process_matches\(/ { print "static bool"; emit=1 } \
+	     /^cluster_bufmgr_pcm_own_acquire_intent_exact\(/ { print "ClusterPcmOwnResult"; emit=1; found++ } \
 	     emit { print } /^}/ { emit=0 } \
 	     END { if (found != 1 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@

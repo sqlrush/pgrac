@@ -3070,6 +3070,30 @@ static void cluster_bufmgr_pcm_direct_init_snapshot_locked(BufferDesc *buf, uint
 
 static inline int32 GetPrivateRefCount(Buffer buffer);
 
+/* Zero identifies online maintenance with no BackendId; the PGPROC generation
+ * distinguishes auxiliary workers and their successive incarnations. */
+static int32
+cluster_bufmgr_acquire_process_backend_id(const PGPROC *proc)
+{
+	if (proc == NULL || proc->backendId != MyBackendId || proc->pgprocno < 0
+		|| AmStartupProcess() || MyBackendType == B_STARTUP || RecoveryInProgress())
+		return InvalidBackendId;
+	if (MyBackendId > 0 && MyBackendId <= MaxBackends && proc->pgprocno < MaxBackends)
+		return MyBackendId;
+	if (MyBackendId == InvalidBackendId && proc->pgprocno >= MaxBackends
+		&& proc->pgprocno - MaxBackends < NUM_AUXILIARY_PROCS
+		&& (MyBackendType == B_UNDO_CLEANER || MyBackendType == B_CHECKPOINTER
+			|| MyBackendType == B_BG_WRITER || MyBackendType == B_WAL_WRITER))
+		return 0;
+	return InvalidBackendId;
+}
+
+static bool
+cluster_bufmgr_acquire_process_matches(const PGPROC *proc, int32 backend_id)
+{
+	return backend_id >= 0 && cluster_bufmgr_acquire_process_backend_id(proc) == backend_id;
+}
+
 /* Identity capture for an already-owned ordinary reservation.  Admission
  * providers may take their own locks or ERROR, so neither provider sampling
  * nor private-pin lookup runs under BufHdr.  Two native samples bracket those
@@ -3111,9 +3135,10 @@ cluster_bufmgr_pcm_own_acquire_intent_exact(
 
 	proc = MyProc;
 	pid = MyProcPid;
+	memset(&candidate, 0, sizeof(candidate));
+	candidate.backend_id = cluster_bufmgr_acquire_process_backend_id(proc);
 	if (proc == NULL || pid <= 0 || proc->pid != pid || proc->pgprocno < 0
-		|| MyBackendId <= InvalidBackendId || MyBackendId > MaxBackends
-		|| proc->backendId != MyBackendId || proc->cluster_grd_generation == 0
+		|| candidate.backend_id < 0 || proc->cluster_grd_generation == 0
 		|| proc->cluster_grd_generation == UINT64_MAX)
 		return CLUSTER_PCM_OWN_STALE;
 	pgprocno = proc->pgprocno;
@@ -3123,8 +3148,6 @@ cluster_bufmgr_pcm_own_acquire_intent_exact(
 		|| entered.formation_epoch == 0 || entered.formation_epoch == UINT64_MAX
 		|| entered.record_generation == 0 || entered.record_generation == UINT64_MAX)
 		return CLUSTER_PCM_OWN_NOT_READY;
-	memset(&candidate, 0, sizeof(candidate));
-	candidate.backend_id = MyBackendId;
 	candidate.backend_generation = proc->cluster_grd_generation;
 	candidate.base_generation = base->generation;
 	candidate.reservation_token = reservation_token;
@@ -3153,9 +3176,9 @@ cluster_bufmgr_pcm_own_acquire_intent_exact(
 			|| cluster_epoch_get_current() != candidate.cluster_epoch
 			|| cluster_qvotec_get_self_incarnation() != candidate.requester_incarnation)
 			return CLUSTER_PCM_OWN_NOT_READY;
-		if (MyProc != proc || MyProcPid != pid || MyBackendId != candidate.backend_id
+		if (MyProc != proc || MyProcPid != pid
 			|| proc->pid != pid || proc->pgprocno != pgprocno
-			|| proc->backendId != candidate.backend_id
+			|| !cluster_bufmgr_acquire_process_matches(proc, candidate.backend_id)
 			|| proc->cluster_grd_generation != candidate.backend_generation
 			|| buf->buf_id != buffer_id
 			|| GetPrivateRefCount(BufferDescriptorGetBuffer(buf)) <= 0)
@@ -3556,7 +3579,7 @@ cluster_bufmgr_pcm_own_acquire_stage_release_exact(BufferDesc *buf,
 		|| claim->target.reservation_token != episode->reservation_token
 		|| claim->target.flags != PCM_OWN_FLAG_GRANT_PENDING
 		|| MyProc == NULL || MyProc->pid != MyProcPid || MyProcPid <= 0
-		|| MyBackendId != episode->backend_id || MyProc->backendId != episode->backend_id
+		|| !cluster_bufmgr_acquire_process_matches(MyProc, episode->backend_id)
 		|| MyProc->cluster_grd_generation != episode->backend_generation
 		|| cluster_qvotec_get_self_incarnation() != episode->requester_incarnation
 		|| GetPrivateRefCount(BufferDescriptorGetBuffer(buf)) <= 0)
@@ -3665,8 +3688,7 @@ cluster_bufmgr_acquire_execution_context_io(BufferDesc *buf,
 		|| cluster_qvotec_get_self_incarnation() != episode->requester_incarnation)
 		return false;
 	if (MyProc == NULL || MyProcPid <= 0 || MyProc->pid != MyProcPid
-		|| MyProc->pgprocno < 0 || MyBackendId != episode->backend_id
-		|| MyProc->backendId != episode->backend_id
+		|| MyProc->pgprocno < 0 || !cluster_bufmgr_acquire_process_matches(MyProc, episode->backend_id)
 		|| MyProc->cluster_grd_generation != episode->backend_generation
 		|| buf->buf_id != episode->buffer_id || buf->buf_id < 0 || buf->buf_id >= NBuffers
 		|| GetPrivateRefCount(BufferDescriptorGetBuffer(buf)) <= 0
@@ -3847,6 +3869,9 @@ cluster_bufmgr_acquire_disk_read_once(BufferDesc *buf,
 			SMgrRelation reln = smgropen(BufTagGetRelFileLocator(&base->tag), InvalidBackendId);
 			if (cluster_bufmgr_acquire_disk_owned(buf, base, episode, admission, execution,
 					io_owner, &observed) && observed == watermark) {
+				cluster_block_io_trace_acquire_source(&execution->observation.request, episode,
+					execution->observation.master_node, "DISK_BEGIN", CLUSTER_PCM_SOURCE_DISK_GRANT,
+					watermark, false);
 				smgrread(reln, BufTagGetForkNum(&base->tag), base->tag.blockNum, scratch->data);
 				read = true;
 			}
@@ -3977,8 +4002,7 @@ cluster_bufmgr_acquire_disk_stage_native(BufferDesc *buf,
 		|| ClusterPcmOwnArray == NULL || CurrentResourceOwner != io_owner
 		|| !ResourceOwnerHasBufferIO(io_owner, BufferDescriptorGetBuffer(buf))
 		|| MyProc == NULL || MyProcPid <= 0 || MyProc->pid != MyProcPid
-		|| MyProc->pgprocno < 0 || MyBackendId != episode->backend_id
-		|| MyProc->backendId != episode->backend_id
+		|| MyProc->pgprocno < 0 || !cluster_bufmgr_acquire_process_matches(MyProc, episode->backend_id)
 		|| MyProc->cluster_grd_generation != episode->backend_generation
 		|| (page != NULL && !LWLockHeldByMeInMode(BufferDescriptorGetContentLock(buf), LW_EXCLUSIVE)))
 		return false;
@@ -7324,6 +7348,12 @@ cluster_bufmgr_first_fill_begin(BufferDesc *buf, ClusterBufmgrFirstFill *read,
 		} else
 			result = cluster_bufmgr_pcm_own_acquire_fill_image_exact(buf, &read->base,
 				&read->request.episode, &read->request.admission, &read->claim);
+		if (result == RESOURCE_X_APPLY_APPLIED || result == RESOURCE_X_APPLY_DUPLICATE)
+			cluster_block_io_trace_acquire_source(&read->request.observation.request, &read->request.episode,
+				read->request.master_node, "DECISION",
+				grant.body.acquire_decision.source_kind == RESOURCE_X_ACQUIRE_SOURCE_DISK
+					? CLUSTER_PCM_SOURCE_DISK_GRANT : CLUSTER_PCM_SOURCE_IMAGE_INSTALLED,
+				grant.body.acquire_decision.disk_watermark_scn, true);
 	}
 	if (result == RESOURCE_X_APPLY_RECOVERY_BLOCKED && cluster_trace_tx_identity)
 		ereport(LOG,
@@ -18220,7 +18250,7 @@ cluster_bufmgr_acquire_read_native(BufferDesc *buf, const ClusterPcmOwnSnapshot 
 	if (!LWLockHeldByMeInMode(BufferDescriptorGetContentLock(buf), LW_EXCLUSIVE)
 		|| CurrentResourceOwner != owner || !ResourceOwnerHasBufferIO(owner, BufferDescriptorGetBuffer(buf))
 		|| MyProc == NULL || MyProcPid <= 0 || MyProc->pid != MyProcPid || MyProc->pgprocno < 0
-		|| MyBackendId != episode->backend_id || MyProc->backendId != episode->backend_id
+		|| !cluster_bufmgr_acquire_process_matches(MyProc, episode->backend_id)
 		|| MyProc->cluster_grd_generation != episode->backend_generation
 		|| cluster_gcs_block_compute_checksum(page) != receipt->page_crc32c
 		|| PageGetLSN(page) != receipt->page_lsn
@@ -18622,8 +18652,8 @@ cluster_bufmgr_acquire_read_cut(BufferDesc *buf, const ClusterPcmOwnSnapshot *ba
 	cluster_pcm_own_snapshot_locked(buf, &live);
 	input = owner != NULL && ResourceOwnerHasBufferIO(owner, BufferDescriptorGetBuffer(buf));
 	if (CurrentResourceOwner != owner || owner == NULL || MyProc == NULL || MyProcPid <= 0
-		|| MyProc->pid != MyProcPid || MyProc->pgprocno < 0 || MyBackendId != episode->backend_id
-		|| MyProc->backendId != episode->backend_id || MyProc->cluster_grd_generation != episode->backend_generation
+		|| MyProc->pid != MyProcPid || !cluster_bufmgr_acquire_process_matches(MyProc, episode->backend_id)
+		|| MyProc->cluster_grd_generation != episode->backend_generation
 		|| cluster_pcm_own_delivery_attempt_get(buf->buf_id) != execution->executor_sequence
 		|| pg_atomic_read_u64(&ClusterPcmOwnArray[buf->buf_id].write_io_generation) != receipt->write_io_generation)
 		goto done;
@@ -18953,7 +18983,7 @@ cluster_bufmgr_acquire_quiet_context(BufferDesc *buf, const ClusterPcmOwnSnapsho
 {
 	return owner != NULL && CurrentResourceOwner == owner && MyProc != NULL && MyProcPid > 0
 		&& MyProc->pid == MyProcPid && MyProc->pgprocno >= 0
-		&& MyBackendId == episode->backend_id && MyProc->backendId == episode->backend_id
+		&& cluster_bufmgr_acquire_process_matches(MyProc, episode->backend_id)
 		&& MyProc->cluster_grd_generation == episode->backend_generation
 		&& episode->buffer_id >= 0 && episode->buffer_id < NBuffers && buf->buf_id == episode->buffer_id
 		&& GetPrivateRefCount(BufferDescriptorGetBuffer(buf)) > 0
@@ -19009,7 +19039,7 @@ cluster_bufmgr_acquire_quiet_native(BufferDesc *buf, const ClusterPcmOwnSnapshot
 	hold = cluster_pcm_own_delivery_attempt_get(buf->buf_id);
 	input = ResourceOwnerHasBufferIO(owner, BufferDescriptorGetBuffer(buf));
 	if (MyProc == NULL || MyProcPid <= 0 || MyProc->pid != MyProcPid || MyProc->pgprocno < 0
-		|| MyBackendId != episode->backend_id || MyProc->backendId != episode->backend_id
+		|| !cluster_bufmgr_acquire_process_matches(MyProc, episode->backend_id)
 		|| MyProc->cluster_grd_generation != episode->backend_generation
 		|| live.writer_activation_token != 0 || live.resource_x_activation_generation != 0
 		|| pg_atomic_read_u64(&ClusterPcmOwnArray[buf->buf_id].write_io_generation) != receipt->write_io_generation)
@@ -19300,7 +19330,7 @@ cluster_bufmgr_acquire_resident_wait_context(BufferDesc *buf, const ClusterPcmOw
 {
 	return owner != NULL && CurrentResourceOwner == owner && MyProc != NULL && MyProcPid > 0
 		&& MyProc->pid == MyProcPid && MyProc->pgprocno >= 0
-		&& MyBackendId == episode->backend_id && MyProc->backendId == episode->backend_id
+		&& cluster_bufmgr_acquire_process_matches(MyProc, episode->backend_id)
 		&& MyProc->cluster_grd_generation == episode->backend_generation
 		&& episode->buffer_id >= 0 && episode->buffer_id < NBuffers && buf->buf_id == episode->buffer_id
 		&& GetPrivateRefCount(BufferDescriptorGetBuffer(buf)) > 0
@@ -24840,7 +24870,7 @@ cluster_bufmgr_pcm_own_prepare_s_source_image_internal(
 	BufferDesc *buf, const ClusterPcmOwnSnapshot *expected_s, SCN required_page_scn,
 	ClusterPcmOwnSnapshot *out_revoking, char block_data[BLCKSZ], XLogRecPtr *out_page_lsn,
 	uint64 *out_page_scn, ClusterPcmOwnSourcePrepareRefusal *out_refusal,
-	ClusterPageWalBindingV1 *out_wal)
+	ClusterPageWalBindingV1 *out_wal, uint64 *out_write_generation)
 {
 	ClusterPcmOwnResult abort_result;
 	ClusterPcmOwnResult result;
@@ -24908,6 +24938,8 @@ cluster_bufmgr_pcm_own_prepare_s_source_image_internal(
 		private_pinned = true;
 		if (!LWLockConditionalAcquire(content_lock, LW_SHARED)) {
 			*out_refusal = CLUSTER_PCM_OWN_SOURCE_PREPARE_REFUSAL_CONTENT_LOCK;
+			if (out_write_generation != NULL)
+				*out_write_generation = pg_atomic_read_u64(&ClusterPcmOwnArray[buf->buf_id].write_io_generation);
 			UnpinBuffer(buf);
 			return CLUSTER_PCM_OWN_BUSY;
 		}
@@ -24934,6 +24966,8 @@ cluster_bufmgr_pcm_own_prepare_s_source_image_internal(
 	}
 	else if ((buf_state & BM_IO_IN_PROGRESS) != 0) {
 		*out_refusal = CLUSTER_PCM_OWN_SOURCE_PREPARE_REFUSAL_IO_IN_PROGRESS;
+		if (out_write_generation != NULL)
+			*out_write_generation = pg_atomic_read_u64(&ClusterPcmOwnArray[buf->buf_id].write_io_generation);
 		result = CLUSTER_PCM_OWN_BUSY;
 	}
 	else
@@ -24987,6 +25021,8 @@ cluster_bufmgr_pcm_own_prepare_s_source_image_internal(
 			}
 			else if ((buf_state & BM_IO_IN_PROGRESS) != 0) {
 				*out_refusal = CLUSTER_PCM_OWN_SOURCE_PREPARE_REFUSAL_IO_IN_PROGRESS;
+				if (out_write_generation != NULL)
+					*out_write_generation = pg_atomic_read_u64(&ClusterPcmOwnArray[buf->buf_id].write_io_generation);
 				result = CLUSTER_PCM_OWN_BUSY;
 			}
 			else {
@@ -25014,6 +25050,8 @@ cluster_bufmgr_pcm_own_prepare_s_source_image_internal(
 			content_locked = false;
 		} else if (result == CLUSTER_PCM_OWN_OK) {
 			*out_refusal = CLUSTER_PCM_OWN_SOURCE_PREPARE_REFUSAL_CONTENT_LOCK;
+			if (out_write_generation != NULL)
+				*out_write_generation = pg_atomic_read_u64(&ClusterPcmOwnArray[buf->buf_id].write_io_generation);
 			result = CLUSTER_PCM_OWN_BUSY;
 		}
 		/* Keep potentially throwing WAL I/O inside this exact reservation
@@ -25084,7 +25122,7 @@ cluster_bufmgr_pcm_own_prepare_s_source_image(
 	BufferDesc *buf, const ClusterPcmOwnSnapshot *expected_s, SCN required_page_scn,
 	ClusterPcmOwnSnapshot *out_revoking, char block_data[BLCKSZ], XLogRecPtr *out_page_lsn,
 	uint64 *out_page_scn, ClusterPcmOwnSourcePrepareRefusal *out_refusal,
-	ClusterPageWalBindingV1 *out_wal)
+	ClusterPageWalBindingV1 *out_wal, uint64 *out_write_generation)
 {
 	ClusterKoDirectoryIoV3 io = {0};
 	ClusterPcmOwnResult result;
@@ -25096,7 +25134,7 @@ cluster_bufmgr_pcm_own_prepare_s_source_image(
 		|| ClusterPcmOwnArray == NULL)
 		return cluster_bufmgr_pcm_own_prepare_s_source_image_internal(
 			buf, expected_s, required_page_scn, out_revoking, block_data,
-			out_page_lsn, out_page_scn, out_refusal, out_wal);
+			out_page_lsn, out_page_scn, out_refusal, out_wal, out_write_generation);
 	if (!cluster_ko_directory_io_begin_v3(BufTagGetRelFileLocator(&expected_s->tag), &io)) {
 		memset(out_revoking, 0, sizeof(*out_revoking));
 		memset(block_data, 0, BLCKSZ);
@@ -25111,7 +25149,7 @@ cluster_bufmgr_pcm_own_prepare_s_source_image(
 	{
 		result = cluster_bufmgr_pcm_own_prepare_s_source_image_internal(
 			buf, expected_s, required_page_scn, out_revoking, block_data,
-			out_page_lsn, out_page_scn, out_refusal, out_wal);
+			out_page_lsn, out_page_scn, out_refusal, out_wal, out_write_generation);
 	}
 	PG_FINALLY();
 	{
@@ -25174,7 +25212,8 @@ cluster_bufmgr_pcm_own_capture_x_source_locked(BufferDesc *buf,
 static ClusterPcmOwnResult
 cluster_bufmgr_pcm_own_prepare_x_source_image_internal(BufferDesc *buf,
 	const ClusterPcmOwnSnapshot *expected_x, ClusterPcmOwnSnapshot *out_revoking,
-	char block_data[BLCKSZ], ClusterPageWalBindingV1 *out_wal)
+	char block_data[BLCKSZ], ClusterPageWalBindingV1 *out_wal,
+	ClusterPcmOwnSourcePrepareRefusal *out_refusal, uint64 *out_write_generation)
 {
 	ClusterPcmOwnSnapshot prepared = {0};
 	volatile ClusterPcmOwnSnapshot unwind_prepared;
@@ -25184,6 +25223,7 @@ cluster_bufmgr_pcm_own_prepare_x_source_image_internal(BufferDesc *buf,
 	BufferTag tag;
 	uint32 hash, state;
 
+	*out_refusal = CLUSTER_PCM_OWN_SOURCE_PREPARE_REFUSAL_NONE;
 	if (out_revoking != NULL) memset(out_revoking, 0, sizeof(*out_revoking));
 	if (out_wal != NULL) memset(out_wal, 0, sizeof(*out_wal));
 	if (buf == NULL || expected_x == NULL || out_revoking == NULL || block_data == NULL || out_wal == NULL
@@ -25202,6 +25242,11 @@ cluster_bufmgr_pcm_own_prepare_x_source_image_internal(BufferDesc *buf,
 		result = CLUSTER_PCM_OWN_CORRUPT;
 	else if ((state & BM_IO_IN_PROGRESS) == 0)
 		result = CLUSTER_PCM_OWN_OK;
+	else {
+		*out_refusal = CLUSTER_PCM_OWN_SOURCE_PREPARE_REFUSAL_IO_IN_PROGRESS;
+		if (out_write_generation != NULL)
+			*out_write_generation = pg_atomic_read_u64(&ClusterPcmOwnArray[buf->buf_id].write_io_generation);
+	}
 	if (result != CLUSTER_PCM_OWN_OK) {
 		UnlockBufHdr(buf, state); LWLockRelease(mapping_lock); return result;
 	}
@@ -25226,7 +25271,12 @@ cluster_bufmgr_pcm_own_prepare_x_source_image_internal(BufferDesc *buf,
 				LWLockReleaseWithoutSourceProgress(content_lock);
 				content_locked = false;
 			}
-		} else result = CLUSTER_PCM_OWN_BUSY;
+		} else {
+			*out_refusal = CLUSTER_PCM_OWN_SOURCE_PREPARE_REFUSAL_CONTENT_LOCK;
+			if (out_write_generation != NULL)
+				*out_write_generation = pg_atomic_read_u64(&ClusterPcmOwnArray[buf->buf_id].write_io_generation);
+			result = CLUSTER_PCM_OWN_BUSY;
+		}
 		if (content_locked) { LWLockRelease(content_lock); content_locked = false; }
 		if (result == CLUSTER_PCM_OWN_OK && out_wal->record_start != InvalidXLogRecPtr
 			&& !cluster_page_wal_flush_source_v1(out_wal, out_wal)) result = CLUSTER_PCM_OWN_STALE;
@@ -25262,21 +25312,25 @@ cluster_bufmgr_pcm_own_prepare_x_source_image_internal(BufferDesc *buf,
 ClusterPcmOwnResult
 cluster_bufmgr_pcm_own_prepare_x_source_image(BufferDesc *buf,
 	const ClusterPcmOwnSnapshot *expected_x, ClusterPcmOwnSnapshot *out_revoking,
-	char block_data[BLCKSZ], ClusterPageWalBindingV1 *out_wal)
+	char block_data[BLCKSZ], ClusterPageWalBindingV1 *out_wal,
+	ClusterPcmOwnSourcePrepareRefusal *out_refusal, uint64 *out_write_generation)
 {
 	ClusterKoDirectoryIoV3 io = {0};
 	ClusterPcmOwnResult result;
 
+	if (out_refusal == NULL)
+		return CLUSTER_PCM_OWN_INVALID;
+	*out_refusal = CLUSTER_PCM_OWN_SOURCE_PREPARE_REFUSAL_NONE;
 	if (buf == NULL || expected_x == NULL || out_revoking == NULL || block_data == NULL || out_wal == NULL
 		|| expected_x->pcm_state != PCM_STATE_X || expected_x->flags != 0 || ClusterPcmOwnArray == NULL)
-		return cluster_bufmgr_pcm_own_prepare_x_source_image_internal(buf, expected_x, out_revoking, block_data, out_wal);
+		return cluster_bufmgr_pcm_own_prepare_x_source_image_internal(buf, expected_x, out_revoking, block_data, out_wal, out_refusal, out_write_generation);
 	if (!cluster_ko_directory_io_begin_v3(BufTagGetRelFileLocator(&expected_x->tag), &io)) {
 		memset(out_revoking, 0, sizeof(*out_revoking)); memset(out_wal, 0, sizeof(*out_wal));
 		return CLUSTER_PCM_OWN_BUSY;
 	}
 	PG_TRY();
 	{
-		result = cluster_bufmgr_pcm_own_prepare_x_source_image_internal(buf, expected_x, out_revoking, block_data, out_wal);
+		result = cluster_bufmgr_pcm_own_prepare_x_source_image_internal(buf, expected_x, out_revoking, block_data, out_wal, out_refusal, out_write_generation);
 	}
 	PG_FINALLY();
 	{

@@ -17190,7 +17190,6 @@ pcm_resource_x_acquire_successor_locked(struct GrdEntry *entry,
 	if (episode->path == RESOURCE_X_ACQUIRE_FIRST_FILL) {
 		if (unmapped_buffer < 0 || unmapped_buffer != round->acquire_intent.buffer_id
 			|| (!old_x && !pcm_resource_x_settled_requester_releasable_locked(entry, state))
-			|| (old_x && episode->reservation_token <= round->delivery_target.reservation_token)
 			|| episode->buffer_id == unmapped_buffer
 			|| base->pcm_state != PCM_STATE_N || base->generation >= UINT64_MAX - 1
 			|| base->buffer_type != BUF_TYPE_CURRENT

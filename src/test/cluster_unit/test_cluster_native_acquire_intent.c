@@ -11,6 +11,9 @@ int native_acquire_legacy_main(void);
 #include "cluster/cluster_qvotec.h"
 
 PGPROC *MyProc;
+BackendType MyBackendType = B_BACKEND;
+AuxProcType MyAuxProcType = NotAnAuxProcess;
+static bool intent_recovery;
 BackendId MyBackendId;
 int MyProcPid;
 int MaxBackends = 8;
@@ -66,7 +69,9 @@ intent_private_pin(Buffer buffer)
 
 #define GetPrivateRefCount(buffer) intent_private_pin(buffer)
 #define LockBufHdr transition_lock_header
+#define RecoveryInProgress() intent_recovery
 #include "test_cluster_native_acquire_intent.inc"
+#undef RecoveryInProgress
 #undef LockBufHdr
 #undef GetPrivateRefCount
 
@@ -140,6 +145,35 @@ UT_TEST(test_native_intent_captures_existing_first_fill_and_resident_reservation
 		UT_ASSERT_EQ(out.path, profile ? RESOURCE_X_ACQUIRE_RESIDENT : RESOURCE_X_ACQUIRE_FIRST_FILL);
 		UT_ASSERT_EQ(intent_rechecks, 2);
 		UT_ASSERT(memcmp(&before, &f.own, sizeof(before)) == 0);
+	}
+}
+
+UT_TEST(test_online_maintenance_uses_its_auxiliary_generation)
+{
+	const BackendType roles[] = { B_UNDO_CLEANER, B_CHECKPOINTER, B_BG_WRITER, B_WAL_WRITER };
+	for (unsigned i = 0; i < lengthof(roles); i++) {
+		NativeIntentFixture f;
+		ResourceXDecodedAcquireIntent episode = {0};
+		intent_start(&f, 0);
+		MyBackendId = intent_proc.backendId = InvalidBackendId;
+		intent_proc.pgprocno = MaxBackends + 2;
+		MyBackendType = roles[i];
+		UT_ASSERT_EQ(intent_capture(&f, RESOURCE_X_ACQUIRE_FIRST_FILL, NULL, &episode),
+					 CLUSTER_PCM_OWN_OK);
+		UT_ASSERT_EQ(episode.backend_id, 0);
+		UT_ASSERT_EQ(episode.backend_generation, intent_proc.cluster_grd_generation);
+		intent_proc.cluster_grd_generation++;
+		UT_ASSERT_EQ(intent_capture(&f, RESOURCE_X_ACQUIRE_FIRST_FILL, &episode, &episode),
+					 CLUSTER_PCM_OWN_STALE);
+		intent_recovery = true;
+		intent_refused(&f, RESOURCE_X_ACQUIRE_FIRST_FILL, CLUSTER_PCM_OWN_STALE);
+		intent_recovery = false;
+		MyAuxProcType = StartupProcess;
+		intent_refused(&f, RESOURCE_X_ACQUIRE_FIRST_FILL, CLUSTER_PCM_OWN_STALE);
+		MyAuxProcType = NotAnAuxProcess;
+		MyBackendType = B_LMS;
+		intent_refused(&f, RESOURCE_X_ACQUIRE_FIRST_FILL, CLUSTER_PCM_OWN_STALE);
+		MyBackendType = B_BACKEND;
 	}
 }
 
@@ -383,7 +417,8 @@ UT_TEST(test_native_intent_observation_error_leaves_native_reservation_owned)
 int
 main(void)
 {
-	UT_PLAN(16);
+	UT_PLAN(17);
+	UT_RUN(test_online_maintenance_uses_its_auxiliary_generation);
 	UT_RUN(test_native_intent_captures_existing_first_fill_and_resident_reservations);
 	UT_RUN(test_native_intent_exact_recheck_is_idempotent_and_allows_alias);
 	UT_RUN(test_native_intent_recheck_compares_all_semantic_episode_fields);

@@ -10880,6 +10880,8 @@ cluster_gcs_block_acquire_begin(BufferDesc *buf, const ClusterPcmOwnSnapshot *ba
 		buf, base, token, path, target_mode, &fill->admission);
 	if (sent != CLUSTER_LMS_ENQUEUE_ADMITTED)
 		return RESOURCE_X_APPLY_RECOVERY_BLOCKED;
+	cluster_block_io_trace_acquire_source(&fill->prepared.common, &fill->episode, fill->master_node,
+		"REQUEST", CLUSTER_PCM_SOURCE_FAIL, 0, false);
 	return cluster_pcm_lock_resource_x_install_claim_join_observe_exact(&assertion,
 		fill->master_node, fill->gate.formation, fill->master_session,
 		fill->admission.record_generation, fill->requester_connection, fill->master_connection,
@@ -12387,7 +12389,7 @@ gcs_block_pcm_x_resource_x_source_block_to_n(const ResourceXDecodedFrame *block,
 		if (shared_s_source)
 			own_result = cluster_bufmgr_pcm_own_prepare_s_source_image(
 				buf, &current, (SCN)0, &revoking, aligned_page.data, &page_lsn, &page_scn,
-				&source_prepare_refusal, &page_wal);
+				&source_prepare_refusal, &page_wal, NULL);
 		else if (tagless_target_x) {
 			ResourceXApplyResult owner_result;
 
@@ -14951,6 +14953,8 @@ gcs_block_resource_x_acquire_s_source_capture_with_plan(const ResourceXSourceDra
 	ClusterPcmOwnSnapshot current, prepared;
 	volatile ClusterPcmOwnSnapshot owned_prepared;
 	ClusterPcmOwnSourcePrepareRefusal refusal;
+	uint64 write_generation = 0;
+	uint64 *trace_generation;
 	ClusterPcmOwnResult own;
 	volatile ResourceXApplyResult result = RESOURCE_X_APPLY_RECOVERY_BLOCKED;
 	volatile bool native_prepared = false, handed_off = false;
@@ -15010,12 +15014,16 @@ gcs_block_resource_x_acquire_s_source_capture_with_plan(const ResourceXSourceDra
 	if (current.pcm_state != block->body.acquire_decision.directory_mode || current.flags != 0)
 		return RESOURCE_X_APPLY_BAD_STATE;
 	buf = GetBufferDescriptor(buffer_id);
+	trace_generation = cluster_trace_block_io
+		&& block->body.acquire_decision.episode.path == RESOURCE_X_ACQUIRE_FIRST_FILL
+		? &write_generation : NULL;
 	PG_TRY();
 	{
 		own = current.pcm_state == PCM_STATE_X
-			? cluster_bufmgr_pcm_own_prepare_x_source_image(buf, &current, &prepared, page.data, &wal)
+			? cluster_bufmgr_pcm_own_prepare_x_source_image(buf, &current, &prepared, page.data,
+				&wal, &refusal, trace_generation)
 			: cluster_bufmgr_pcm_own_prepare_s_source_image(buf, &current, (SCN)0,
-				&prepared, page.data, &lsn, &scn, &refusal, &wal);
+				&prepared, page.data, &lsn, &scn, &refusal, &wal, trace_generation);
 		if (own == CLUSTER_PCM_OWN_OK) {
 			owned_prepared = prepared;
 			native_prepared = true;
@@ -15041,9 +15049,15 @@ gcs_block_resource_x_acquire_s_source_capture_with_plan(const ResourceXSourceDra
 				if (result == RESOURCE_X_APPLY_APPLIED || result == RESOURCE_X_APPLY_DUPLICATE)
 					handed_off = true;
 			}
-		} else
+		} else {
+			if (trace_generation != NULL && own == CLUSTER_PCM_OWN_BUSY
+				&& (refusal == CLUSTER_PCM_OWN_SOURCE_PREPARE_REFUSAL_CONTENT_LOCK
+					|| refusal == CLUSTER_PCM_OWN_SOURCE_PREPARE_REFUSAL_IO_IN_PROGRESS))
+				cluster_block_io_trace_acquire_park(block, write_generation,
+					refusal == CLUSTER_PCM_OWN_SOURCE_PREPARE_REFUSAL_CONTENT_LOCK);
 			result = own == CLUSTER_PCM_OWN_BUSY || own == CLUSTER_PCM_OWN_STALE
 				? RESOURCE_X_APPLY_BAD_STATE : RESOURCE_X_APPLY_RECOVERY_BLOCKED;
+		}
 	}
 	PG_FINALLY();
 	{
@@ -15897,6 +15911,8 @@ gcs_block_resource_x_acquire_ingress(const ClusterICEnvelope *env,
 		cluster_semantic_activation_leave(&admission);
 	}
 	PG_END_TRY();
+	if (result == RESOURCE_X_APPLY_APPLIED)
+		cluster_block_io_trace_acquire_ingress(frame);
 	gcs_block_resource_x_acquire_stale_finish(frame, result);
 	return result;
 }

@@ -256,6 +256,56 @@ rx_installed(int source, unsigned io_attempts)
 	UT_ASSERT_EQ(ordinary_sends, 1);
 }
 
+UT_TEST(test_cleaner_completes_and_settles_first_fill_resident_S_and_resident_X)
+{
+	for (unsigned path = 0; path < 3; path++) {
+		ClusterBufmgrFirstFill fill;
+		ClusterGcsFirstFill request;
+		ResourceXIntentSlot done;
+		int source = path == 2 ? 4 : 2;
+
+		if (path == 0)
+			ordinary_start(&fill, source);
+		else {
+			resident_start(&request, 2);
+			ordinary_profile = source;
+			rf_enlarge_error = false;
+		}
+		MyBackendType = B_UNDO_CLEANER;
+		MyBackendId = request_proc.backendId = InvalidBackendId;
+		request_proc.pgprocno = MaxBackends + 2;
+		if (path == 0) {
+			RX_REQUIRE(ordinary_run(&fill));
+		} else {
+			RESIDENT_REQUIRE_EQ(cluster_gcs_block_acquire_begin(&request_buf, &request_base,
+				request_token, RESOURCE_X_ACQUIRE_RESIDENT,
+				path == 1 ? PCM_STATE_S : PCM_STATE_X, &request), RESOURCE_X_APPLY_APPLIED);
+			RESIDENT_REQUIRE_EQ(cluster_gcs_block_first_fill_wait(&request), RESOURCE_X_APPLY_APPLIED);
+			RESIDENT_REQUIRE_EQ(claim_get(), RESOURCE_X_APPLY_APPLIED);
+			cluster_enabled = cluster_shared_config = true;
+			RESIDENT_REQUIRE_EQ(cluster_bufmgr_pcm_own_acquire_stage_begin_exact(&request_buf,
+				&request_base, request_token, RESOURCE_X_ACQUIRE_RESIDENT, &request_admission,
+				&acquire_claim, &prepared_claim), RESOURCE_X_APPLY_APPLIED);
+			RESIDENT_REQUIRE_EQ(rf_run(), RESOURCE_X_APPLY_APPLIED);
+			cluster_gcs_block_first_fill_end(&request);
+		}
+		UT_ASSERT_EQ(prepared_episode.backend_id, 0);
+		UT_ASSERT_EQ(prepared_episode.backend_generation, request_proc.cluster_grd_generation);
+		UT_ASSERT_EQ(request_buf.pcm_state, path == 2 ? PCM_STATE_X : PCM_STATE_S);
+		if (path == 2)
+			rx_installed(source, 1);
+		else
+			UT_ASSERT_EQ(complete_commits, 1);
+		cluster_lms_outbound_resource_x_send_complete(&ordinary_material.ticket, true);
+		done = qn_stage();
+		UT_ASSERT(cluster_pcm_lock_resource_x_outbound_transport_complete_exact(&done, true, ++fake_pcm_clock_us));
+		RESIDENT_REQUIRE_EQ(rf_ack(false), RESOURCE_X_APPLY_APPLIED);
+		UT_ASSERT_EQ(request_entry()->resource_x_bootstrap_round.delivery_executor_purpose,
+					 RESOURCE_X_DELIVERY_ACQUIRE_READ_SETTLED);
+		complete_idle();
+	}
+}
+
 UT_TEST(test_resident_X_disk_and_remote_S_X_complete_original_native_owners)
 {
 	for (unsigned native = 1; native <= 2; native++)
@@ -971,7 +1021,8 @@ UT_TEST(test_local_S_X_retains_exact_local_WAL_binding_and_independent_PI)
 int main(void)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
-	UT_PLAN(33);
+	UT_PLAN(34);
+	UT_RUN(test_cleaner_completes_and_settles_first_fill_resident_S_and_resident_X);
 	UT_RUN(test_resident_X_disk_and_remote_S_X_complete_original_native_owners);
 	UT_RUN(test_resident_X_completed_replay_never_copies_or_commits_twice);
 	UT_RUN(test_resident_X_ERROR_before_IO_preserves_old_PI_and_quiets_same_E);

@@ -14,6 +14,7 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "cluster/cluster_block_io_trace.h"
 
 #include "cluster/cluster_gcs_block.h"
 #include "cluster/cluster_lms.h"
@@ -5385,7 +5386,7 @@ UT_TEST(test_real_s_source_owns_wal_certification_cleanup)
 		{
 			result = cluster_bufmgr_pcm_own_prepare_s_source_image(
 				&buf, &before, 0, &revoking, output.data, &copied_lsn, &copied_token, &refusal,
-				&copied_wal);
+				&copied_wal, NULL);
 		}
 		PG_CATCH();
 		{
@@ -10067,7 +10068,7 @@ UT_TEST(test_queue_contract_exposes_opaque_retained_revoke_api)
 													uint64 *);
 	typedef ClusterPcmOwnResult (*PrepareSSourceFn)(
 		BufferDesc *, const ClusterPcmOwnSnapshot *, SCN, ClusterPcmOwnSnapshot *, char *,
-		XLogRecPtr *, uint64 *, ClusterPcmOwnSourcePrepareRefusal *, ClusterPageWalBindingV1 *);
+		XLogRecPtr *, uint64 *, ClusterPcmOwnSourcePrepareRefusal *, ClusterPageWalBindingV1 *, uint64 *);
 	typedef ClusterPcmOwnResult (*AbortRevokeFn)(BufferDesc *, const ClusterPcmOwnSnapshot *);
 	typedef ClusterPcmOwnResult (*FinishRetainFn)(
 		BufferDesc *, const ClusterPcmOwnSnapshot *, XLogRecPtr, ClusterPcmOwnSnapshot *,

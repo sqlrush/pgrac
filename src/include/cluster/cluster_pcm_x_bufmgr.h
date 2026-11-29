@@ -1041,11 +1041,12 @@ extern ClusterPcmOwnResult cluster_bufmgr_pcm_own_prepare_s_source_image(
 	BufferDesc *buf, const ClusterPcmOwnSnapshot *expected_s, SCN required_page_scn,
 	ClusterPcmOwnSnapshot *out_revoking, char block_data[BLCKSZ], XLogRecPtr *out_page_lsn,
 	uint64 *out_page_scn, ClusterPcmOwnSourcePrepareRefusal *out_refusal,
-	ClusterPageWalBindingV1 *out_wal);
+	ClusterPageWalBindingV1 *out_wal, uint64 *out_write_generation);
 /* Prepare X source WAL/PI responsibility before the retained full-A handoff. */
 extern ClusterPcmOwnResult cluster_bufmgr_pcm_own_prepare_x_source_image(
 	BufferDesc *buf, const ClusterPcmOwnSnapshot *expected_x, ClusterPcmOwnSnapshot *out_revoking,
-	char block_data[BLCKSZ], ClusterPageWalBindingV1 *out_wal);
+	char block_data[BLCKSZ], ClusterPageWalBindingV1 *out_wal, ClusterPcmOwnSourcePrepareRefusal *out_refusal,
+	uint64 *out_write_generation);
 extern ClusterPcmOwnResult cluster_bufmgr_pcm_own_finish_x_source(BufferDesc *buf,
 	const ClusterPcmOwnSnapshot *prepared, const char image[BLCKSZ], ClusterPcmOwnSnapshot *out_s);
 /* Complete only the temporary capture fence; retain current/S identity. */

@@ -50,7 +50,9 @@ request_header_lock(BufferDesc *buf)
 #include "test_cluster_pcm_snapshot_owner.inc"
 #define GetPrivateRefCount(buffer) request_private_pin(buffer)
 #define LockBufHdr request_header_lock
+#define RecoveryInProgress() false
 #include "test_cluster_native_acquire_intent.inc"
+#undef RecoveryInProgress
 #undef LockBufHdr
 #undef GetPrivateRefCount
 static void request_capacity_prepare(ConditionVariable *cv);

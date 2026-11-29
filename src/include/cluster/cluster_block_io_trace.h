@@ -2,6 +2,14 @@
 #ifndef CLUSTER_BLOCK_IO_TRACE_H
 #define CLUSTER_BLOCK_IO_TRACE_H
 #include "cluster/cluster_pcm_read_source.h"
+#include "cluster/cluster_resource_x_node_wire.h"
+extern void cluster_block_io_trace_acquire_source(const ResourceXDecodedCommon *request,
+	const ResourceXDecodedAcquireIntent *episode, int master, const char *phase,
+	ClusterPcmReadSourceKind kind, uint64 watermark, bool installed);
+extern void cluster_block_io_trace_acquire_ingress(const ResourceXDecodedFrame *frame);
+extern void cluster_block_io_trace_acquire_park(const ResourceXDecodedFrame *frame,
+	uint64 io_generation, bool content_busy);
+
 extern void cluster_block_io_trace_write(BufferDesc *buf, const char *bytes);
 extern void cluster_block_io_trace_source(const ClusterPcmReadSource *source, const char *phase);
 extern void cluster_block_io_trace_receipt(const ClusterPcmReadSource *source,

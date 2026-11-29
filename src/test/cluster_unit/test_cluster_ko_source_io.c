@@ -219,7 +219,7 @@ source_prepare(bool s, const ClusterPcmOwnSnapshot *before, ClusterPcmOwnSnapsho
 	ClusterPcmOwnSourcePrepareRefusal refusal;
 	ClusterPageWalBindingV1 wal;
 	return s ? cluster_bufmgr_pcm_own_prepare_s_source_image(
-				   &source_buf, before, 0, out, bytes, lsn, scn, &refusal, &wal)
+				   &source_buf, before, 0, out, bytes, lsn, scn, &refusal, &wal, NULL)
 			 : cluster_bufmgr_pcm_own_prepare_n_source_image(
 				   &source_buf, before, out, bytes, lsn, scn);
 }

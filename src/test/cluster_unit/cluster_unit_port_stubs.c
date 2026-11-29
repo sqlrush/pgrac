@@ -35,6 +35,27 @@ ExceptionalCondition(const char *condition pg_attribute_unused(),
  * Dedicated trace tests override these defaults with the real collector. */
 bool cluster_update_trace_enabled __attribute__((weak)) = false;
 bool cluster_trace_tx_identity __attribute__((weak)) = false;
+#include "cluster/cluster_block_io_trace.h"
+bool cluster_trace_block_io __attribute__((weak)) = false;
+void __attribute__((weak))
+cluster_block_io_trace_acquire_source(const ResourceXDecodedCommon *request,
+	const ResourceXDecodedAcquireIntent *episode, int master, const char *phase,
+	ClusterPcmReadSourceKind kind, uint64 watermark, bool installed)
+{
+	if (cluster_trace_block_io) abort();
+}
+void __attribute__((weak))
+cluster_block_io_trace_acquire_ingress(const ResourceXDecodedFrame *frame)
+{
+	if (cluster_trace_block_io) abort();
+}
+void __attribute__((weak))
+cluster_block_io_trace_acquire_park(const ResourceXDecodedFrame *frame,
+	uint64 io_generation, bool content_busy)
+{
+	if (cluster_trace_block_io) abort();
+}
+
 /* A policy-only fixture has no active GCS acquire observation. Dedicated
  * ingress fixtures provide the real process-local collector instead. */
 void __attribute__((weak))
