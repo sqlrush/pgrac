@@ -37,6 +37,7 @@ struct ClusterRecoveryDebtProjectionV2;
 extern bool start_debt_files_selected(const struct ClusterRecoveryDebtProjectionV2 *);
 extern void start_debt_files_read_step(void);
 extern void start_debt_files_root_step(void);
+extern void start_debt_files_last_owner_step(unsigned renames);
 extern bool start_debt_files_old_primary(void);
 extern bool start_debt_files_immutable_current(void);
 #endif

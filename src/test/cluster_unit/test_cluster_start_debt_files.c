@@ -74,6 +74,7 @@ start_debt_files_before(uint8 *pair, Size bytes, ClusterControlRootFileToken *pr
 	ControlRootImage *meta = malloc(sizeof(*meta));
 	pg_crc32c crc;
 	if (!meta || bytes != sizeof(restart_before)) abort();
+	publisher_renames = 0;
 	restart_distinct_bases = true;
 	restart_begin(130, 2);
 	if (snprintf(publisher_primary, sizeof(publisher_primary), "%s/pgrac_control_root", store_path) >= sizeof(publisher_primary)

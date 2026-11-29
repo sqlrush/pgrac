@@ -116,11 +116,6 @@ int cluster_node_id;
  * The publisher still traverses its own immutable rows and real ROOT files. */
 #include "cluster/cluster_relmap_terminal_internal.h"
 #include "cluster/cluster_relmap_retention_runtime.h"
-static const ClusterRecoveryCheckpointCoverageV2 *
-control_debt_selected_coverage_v2(const ClusterControlRelmapSelectionV2 *selection)
-{
-	return selection ? &debt_registry.available.coverage : NULL;
-}
 static uint64 owner_fault_generation;
 static bool terminal_drift;
 static int drift_after_rename = -1;
@@ -138,6 +133,10 @@ publisher_normal_owner(const ClusterRelmapRetentionKey *key, XLogRecPtr wal_end,
 		&& (drift_after_rename < 0 || publisher_renames >= (unsigned)drift_after_rename));
 	out->has_binding = e->pin.has_tt_binding;
 	out->binding = e->pin.binding;
+#ifdef CONTROL_DEBT_SHARED_ACTOR_TEST
+	if (key->generation == 229) /* last row of the linked 130-row fixture */
+		start_debt_files_last_owner_step(publisher_renames);
+#endif
 	return true;
 }
 static bool
@@ -246,6 +245,43 @@ publisher_test_current(const struct ClusterRecoveryStartV1 *start,
 	const ClusterControlDebtTransitionV2 *t, bool check_holders)
 {
 	return start == t->view.start && cf_held;
+}
+
+UT_TEST(publisher_checks_ranges_against_each_original_batch)
+{
+	ClusterControlDebtTransitionV2 *t;
+	ClusterControlDebtTransitionViewV2 view;
+	uint8 *pages;
+
+	restart_distinct_bases = true;
+	t = publisher_begin(130, 2);
+	UT_ASSERT(t != NULL);
+	if (t) {
+		view = t->view;
+		pages = malloc(view.page_bytes);
+		UT_ASSERT(pages != NULL);
+		if (pages) {
+			view.pages = pages;
+			memcpy(pages, t->view.pages, view.page_bytes);
+			UT_ASSERT(control_debt_relmap_rows_current(&view, true));
+			/* Swap only WAL or only page bounds at the last row of each
+			 * 65-entry batch. Keep the row CRC valid for every case. */
+			for (unsigned batch = 0; batch < 2; ++batch) {
+				Size offset = (2 * batch + 1) * 33024 + 256;
+				const uint8 *other = t->view.pages + (2 * (1 - batch) + 1) * 33024 + 256;
+				for (unsigned field = 296; field <= 312; field += 16) {
+					memcpy(pages + offset + field, other + field, 16);
+					debt_put(pages + offset, 508, debt_crc(pages + offset, 508), 4);
+					UT_ASSERT(!control_debt_relmap_rows_current(&view, true));
+					memcpy(pages + offset, t->view.pages + offset, 512);
+				}
+			}
+			free(pages);
+		}
+		t->publication_current = publisher_test_current;
+		UT_ASSERT(publisher_run(t) && publisher_pair_matches(restart_after));
+	}
+	publisher_end(&t);
 }
 
 UT_TEST(publisher_refuses_normal_owner_drift_at_each_durable_boundary)
@@ -512,7 +548,8 @@ UT_TEST(publisher_killed_after_primary_missing_material_has_no_backup_fallback)
 #endif
 int CONTROL_DEBT_PUBLISH_TEST_MAIN(void)
 {
-	UT_PLAN(13);
+	UT_PLAN(14);
+	UT_RUN(publisher_checks_ranges_against_each_original_batch);
 	UT_RUN(publisher_refuses_normal_owner_drift_at_each_durable_boundary);
 	UT_RUN(publisher_rechecks_last_relmap_owner_and_original_source);
 	UT_RUN(publisher_replaces_only_primary_and_reloads_every_batch_page);

@@ -140,7 +140,30 @@ restart_begin(uint64 count, unsigned nb)
 		/* The last batch keeps an older, separately stored original basis. */
 		ClusterRecoveryRegistryV3 older = debt_registry;
 		uint8		reference[128];
+		ClusterRecoveryCheckpointSourceV2 old_sources[lengthof(sources)];
+		ClusterRecoveryCheckpointFileV2 old_files[lengthof(files)];
+		ClusterRecoveryCheckpointFileSourceV2 old_intervals[lengthof(files)][lengthof(sources)];
 
+		memcpy(old_sources, sources, sizeof(old_sources));
+		memcpy(old_files, files, sizeof(old_files));
+		memcpy(old_intervals, intervals, sizeof(old_intervals));
+		old_sources[0].redo_start = 72;
+		old_sources[0].replay_end = 160;
+		for (unsigned copy = 0; copy < lengthof(old_files); ++copy) {
+			old_files[copy].first_page = 2;
+			old_files[copy].page_count = 3;
+			old_files[copy].sources = old_intervals[copy];
+			old_intervals[copy][0].redo_start = old_sources[0].redo_start;
+			old_intervals[copy][0].replay_end = old_sources[0].replay_end;
+		}
+		older.available.coverage.sources = old_sources;
+		older.available.coverage.files = old_files;
+		for (i = count - per; i < count; ++i) {
+			restart_entries[i].entry.retain_start = old_sources[0].redo_start;
+			restart_entries[i].entry.retain_end = old_sources[0].replay_end;
+			restart_entries[i].entry.first_page = old_files[0].first_page;
+			restart_entries[i].entry.page_count = old_files[0].page_count;
+		}
 		older.available.coverage.control_generation = 13;
 		/* Immutable basis names use registration/checkpoint/commit, not
 		 * control_generation. This older checkpoint needs its own name. */

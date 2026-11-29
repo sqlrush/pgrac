@@ -109,12 +109,19 @@ control_debt_relmap_row_current(const uint8 p[512], const ClusterColdRelmapDebtI
 	return !memcmp(v, encoded, 128);
 }
 
+typedef struct ControlDebtRelmapReplayV2 {
+	ClusterColdRelmapDebtPageV2 page;
+	ClusterRecoveryRegistryDecodedV3 *basis;
+} ControlDebtRelmapReplayV2;
+
 /* The immutable transition has already passed the complete basis and codec
  * validation. Wire pages restart at batch boundaries, Start pages do not. */
 static inline bool
 control_debt_relmap_rows_current(const ClusterControlDebtTransitionViewV2 *v, bool replay)
 {
-	const ClusterRecoveryCheckpointCoverageV2 *coverage = replay ? control_debt_selected_coverage_v2(v->selection) : NULL;
+	const ClusterRecoveryCheckpointCoverageV2 *coverage = NULL;
+	ControlDebtRelmapReplayV2 *work = NULL;
+	uint64 batch = 0;
 	uint64 count = debt_get(v->registry, 152, 8);
 	ClusterColdRelmapDebtPageV2 *page = NULL;
 	uint32 seen = 0;
@@ -122,8 +129,12 @@ control_debt_relmap_rows_current(const ClusterControlDebtTransitionViewV2 *v, bo
 
 	if (!count || count >= UINT32_MAX || !v->page_bytes || v->page_bytes % 33024)
 		return false;
-	if (replay && !(page = malloc(sizeof(*page))))
-		return false;
+	if (replay) {
+		work = calloc(1, sizeof(*work));
+		if (!work)
+			return false;
+		page = &work->page;
+	}
 	PG_TRY();
 	{
 		for (Size at = 0; at < v->page_bytes; at += 33024) {
@@ -131,6 +142,24 @@ control_debt_relmap_rows_current(const ClusterControlDebtTransitionViewV2 *v, bo
 			uint32 used = debt_get(wire, 72, 4);
 			if (!used || used > 64 || used > count - seen)
 				goto done;
+			/* Page zero starts a new immutable batch. Its original basis can
+			 * differ from the selected ROOT and from the preceding batch. */
+			if (replay && debt_get(wire, 40, 8) == 0) {
+				const ClusterControlDebtBasisViewV2 *original;
+
+				if (batch >= v->batch_count)
+					goto done;
+				original = &v->batches[batch++];
+				cluster_recovery_registry_destroy_v3(&work->basis);
+				/* The complete store validation reserves eight times the
+				 * largest original basis, in addition to its I/O scratch. */
+				if (original->basis_bytes > SIZE_MAX / 8
+					|| !debt_sha_matches(original->basis_reference, 128, wire + 128)
+					|| !debt_old_open(original->basis, original->basis_bytes,
+						original->basis_reference, original->basis_bytes * 8, &work->basis))
+					goto done;
+				coverage = &cluster_recovery_registry_view_v3(work->basis)->available.coverage;
+			}
 			for (uint32 i = 0; i < used; ++i, ++seen) {
 				const ClusterColdRelmapDebtInputV2 *r = NULL;
 				if (page) {
@@ -145,12 +174,15 @@ control_debt_relmap_rows_current(const ClusterControlDebtTransitionViewV2 *v, bo
 					goto done;
 			}
 		}
-		ok = seen == count;
+		ok = seen == count && (!replay || batch == v->batch_count);
 	done:;
 	}
 	PG_FINALLY();
 	{
-		free(page);
+		if (work) {
+			cluster_recovery_registry_destroy_v3(&work->basis);
+			free(work);
+		}
 	}
 	PG_END_TRY();
 	return ok;
@@ -196,15 +228,20 @@ control_debt_publish_current_v2(ClusterControlDebtTransitionV2 *t,
 {
 	ClusterControlDebtTransitionViewV2 view;
 	struct stat held, named;
-	return cluster_control_root_debt_transition_get_v2(t, &view)
-		&& (!t->publication_current || (t->publication_current(view.start, t, check_holders)
-			&& (!check_holders || (control_debt_relmap_rows_current(&view, true)
-				&& t->publication_current(view.start, t, false)))))
-		&& !fstat(global, &held) && !lstat(w->directory, &named)
+	if (!cluster_control_root_debt_transition_get_v2(t, &view))
+		return false;
+	if (check_holders && t->publication_current &&
+		(!t->publication_current(view.start, t, true) || !control_debt_relmap_rows_current(&view, true)))
+		return false;
+
+	/* A directory lookup can wait after we checked the sources. Recheck
+	 * every original holder last, at both pre-publication write boundaries. */
+	return !fstat(global, &held) && !lstat(w->directory, &named)
 		&& S_ISDIR(named.st_mode) && debt_store_directory_safe(global)
 		&& held.st_dev == w->original_directory.st_dev
 		&& held.st_ino == w->original_directory.st_ino
-		&& named.st_dev == held.st_dev && named.st_ino == held.st_ino;
+		&& named.st_dev == held.st_dev && named.st_ino == held.st_ino
+		&& (!t->publication_current || t->publication_current(view.start, t, check_holders));
 }
 
 static inline bool
@@ -244,7 +281,7 @@ control_debt_transition_publish_files_v2(ClusterControlDebtTransitionV2 *t,
 	t->publish_attempted = true;
 	if (v.batch_count > SIZE_MAX / sizeof(*w->basis)
 		|| !debt_add(&reserve, 1, sizeof(*w), budget)
-		|| (t->publication_current && !debt_add(&reserve, 1, sizeof(ClusterColdRelmapDebtPageV2), budget))
+		|| (t->publication_current && !debt_add(&reserve, 1, sizeof(ControlDebtRelmapReplayV2), budget))
 		|| !debt_add(&reserve, v.batch_count, sizeof(*w->basis), budget)
 		|| !debt_add(&reserve, 1, sizeof(*t), budget)
 		|| !debt_add(&reserve, v.batch_count, sizeof(*t->batches), budget)

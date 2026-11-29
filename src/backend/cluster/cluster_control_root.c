@@ -16141,13 +16141,6 @@ cluster_control_relmap_recovery_create_confirm_locked_v2(
 
 #include "cluster_control_debt_v2.inc"
 #include "cluster_control_debt_transition_v2.inc"
-static const ClusterRecoveryCheckpointCoverageV2 *
-control_debt_selected_coverage_v2(const ClusterControlRelmapSelectionV2 *s)
-{
-	const ClusterRecoveryRegistryV3 *basis = cluster_recovery_registry_view_v3(s->work.reservations);
-
-	return basis ? &basis->available.coverage : NULL;
-}
 #include "cluster_control_debt_publish_v2.inc"
 
 bool
