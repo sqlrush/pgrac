@@ -7015,7 +7015,8 @@ test_cluster_bufmgr_pcm_identity.inc: $(top_srcdir)/src/backend/cluster/cluster_
 	mv $@.tmp $@
 
 test_cluster_bufmgr_pcm_hook: test_cluster_bufmgr_pcm_hook.c unit_test.h \
-		test_cluster_bufmgr_pcm_identity.inc test_cluster_bufmgr_pcm_product.o \
+		test_cluster_bufmgr_pcm_identity.inc test_cluster_pcm_source_owner_layout.inc \
+		test_cluster_pcm_stop_fields.inc test_cluster_bufmgr_pcm_product.o \
 		$(CLUSTER_VERSION_O) $(CLUSTER_LMS_SHARD_O) $(CLUSTER_RESOURCE_X_IDENTITY_O) \
 		$(CLUSTER_RESOURCE_X_NODE_WIRE_O)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
