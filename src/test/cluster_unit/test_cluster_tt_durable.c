@@ -114,6 +114,7 @@ pfree(void *pointer)
 	free(pointer);
 }
 
+static uint64 g_cluster_epoch = 17;
 static void (*g_epoch_hook)(void) = NULL;
 static void (*g_modifier_recheck_hook)(void) = NULL;
 
@@ -128,7 +129,7 @@ cluster_epoch_get_current(void)
 {
 	if (g_epoch_hook != NULL)
 		g_epoch_hook();
-	return 17;
+	return g_cluster_epoch;
 }
 
 uint64
@@ -495,6 +496,14 @@ static XLogRecPtr g_write_requires_flush = InvalidXLogRecPtr;
 static bool g_write_before_flush = false;
 static PGPROC g_fake_proc;
 PGPROC *MyProc = &g_fake_proc;
+static FullTransactionId g_xact_top_full;
+
+FullTransactionId
+GetTopFullTransactionIdIfAny(void)
+{
+	return g_xact_top_full;
+}
+
 
 void
 cluster_undo_block0_pin_downgrade(ClusterUndoBlock0Pin *pin)
@@ -1025,6 +1034,7 @@ static int g_write_hdr_calls = 0;  /* spec-3.13 D2-B scan-only invariant probe *
 static TTSlot g_last_written_slot; /* spec-3.15: capture write payload */
 static bool g_write_hdr_ok = true;
 static int g_fsync_segment_calls = 0;
+static void (*g_after_header_write)(void) = NULL;
 
 bool
 cluster_undo_smgr_write_header_bytes(ClusterUndoPathIntent intent pg_attribute_unused(),
@@ -1045,6 +1055,8 @@ cluster_undo_smgr_write_header_bytes(ClusterUndoPathIntent intent pg_attribute_u
 		if (!g_write_hdr_ok || offset != 0 || (!g_current_active && g_writer_fd_open == 0))
 			return false;
 		memcpy(g_canned_block, buf, BLCKSZ);
+		if (g_after_header_write != NULL)
+			g_after_header_write();
 		return true;
 	}
 	return g_write_hdr_ok && buf != NULL && len == sizeof(TTSlot);
@@ -1191,6 +1203,8 @@ static void
 reset_current_write_mock(void)
 {
 	reset_header_read_mock();
+	g_cluster_epoch = 17;
+	g_xact_top_full = InvalidFullTransactionId;
 	g_epoch_hook = NULL;
 	g_modifier_recheck_hook = NULL;
 	g_before_current_acquire_hook = NULL;
@@ -1259,6 +1273,7 @@ reset_current_write_mock(void)
 	g_ctrc_cancel_pre_bind_calls = 0;
 	g_ctrc_block_post_bind_calls = 0;
 	g_bind_emit_error = false;
+	g_after_header_write = NULL;
 	g_bind_emit_lsn = (XLogRecPtr)0xabcdef;
 	g_current_root_ok = true;
 	g_current_root_drift = false;

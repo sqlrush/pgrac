@@ -152,6 +152,7 @@ typedef enum ClusterTTLocalTerminalState {
 
 typedef struct ClusterTTLocalBinding {
 	TransactionId top_xid; /* InvalidTransactionId == no binding */
+	FullTransactionId original_top; /* Valid for the PGPROC/TT40 producer. */
 	uint32 segment_id;
 	uint32 segment_generation;
 	uint16 slot_offset;
@@ -232,6 +233,15 @@ cluster_tt_local_append_binding(void)
 }
 
 
+static void
+tt_local_check_top(TransactionId xid, FullTransactionId original)
+{
+	if (FullTransactionIdIsValid(original)
+		&& !FullTransactionIdEquals(original, cluster_tt_current_top_full_xid(xid)))
+		ereport(ERROR, (errcode(ERRCODE_CLUSTER_RECONFIG_IN_PROGRESS),
+						errmsg("canonical TT40 top transaction identity changed")));
+}
+
 /*
  * cluster_tt_local_reserve_binding
  *
@@ -250,7 +260,8 @@ cluster_tt_local_append_binding(void)
  *	(which emits WAL on first segment creation).
  */
 static bool
-cluster_tt_local_reserve_binding(TransactionId top_xid, uint32 *out_segment_id,
+cluster_tt_local_reserve_binding(TransactionId top_xid, FullTransactionId original_top,
+								 uint32 *out_segment_id,
 								 uint16 *out_slot_offset, uint32 *out_tt_slot_id)
 {
 	if (!cluster_enabled || cluster_node_id < 0)
@@ -264,7 +275,8 @@ cluster_tt_local_reserve_binding(TransactionId top_xid, uint32 *out_segment_id,
 		if (idx >= 0) {
 			const ClusterTTLocalBinding *b = &cluster_tt_local_bindings[idx];
 
-			if (b->publish_state == CLUSTER_CANONICAL_TXN_FAILED)
+			if (!FullTransactionIdEquals(b->original_top, original_top)
+				|| b->publish_state == CLUSTER_CANONICAL_TXN_FAILED)
 				ereport(ERROR,
 						(errcode(ERRCODE_CLUSTER_RECONFIG_IN_PROGRESS),
 						 errmsg("canonical ACTIVE publication previously failed for transaction %u",
@@ -397,6 +409,7 @@ cluster_tt_local_reserve_binding(TransactionId top_xid, uint32 *out_segment_id,
 
 		b = cluster_tt_local_append_binding();
 		b->top_xid = top_xid;
+		b->original_top = original_top;
 		b->segment_id = seg;
 		b->slot_offset = off;
 		b->wrap = wrap;
@@ -431,6 +444,7 @@ cluster_tt_local_peek_binding(TransactionId top_xid, uint32 *out_segment_id,
 		return false;
 
 	b = &cluster_tt_local_bindings[idx];
+	tt_local_check_top(top_xid, b->original_top);
 	*out_segment_id = b->segment_id;
 	*out_slot_offset = b->slot_offset;
 	*out_tt_slot_id = cluster_tt_slot_offset_to_id(b->slot_offset);
@@ -715,6 +729,7 @@ cluster_tt_local_copy_published(const ClusterTTLocalBinding *binding,
 		|| binding->reserved8[1] != 0)
 		return false;
 
+	tt_local_check_top(binding->top_xid, binding->original_top);
 	memset(out, 0, sizeof(*out));
 	out->segment_id = binding->segment_id;
 	out->segment_generation = binding->segment_generation;
@@ -768,9 +783,36 @@ cluster_tt_local_forget_unpublished_reservation(TransactionId top_xid)
 	memset(&cluster_tt_local_bindings[cluster_tt_local_binding_count], 0, sizeof(*binding));
 }
 
+static bool tt_local_prepare_active(TransactionId top_xid, FullTransactionId original_top,
+									ClusterCanonicalTxnBinding *binding_out);
+
 bool
 cluster_tt_local_prepare_canonical_active(TransactionId top_xid,
 										  ClusterCanonicalTxnBinding *binding_out)
+{
+	return tt_local_prepare_active(top_xid, InvalidFullTransactionId, binding_out);
+}
+
+bool
+cluster_tt_local_prepare_top_active(TransactionId top_xid, ClusterCanonicalTxnBinding *binding_out)
+{
+	FullTransactionId original;
+
+	if (binding_out == NULL)
+		return false;
+	memset(binding_out, 0, sizeof(*binding_out));
+	if (!cluster_enabled || cluster_node_id < 0 || !TransactionIdIsNormal(top_xid))
+		return false;
+	original = cluster_tt_current_top_full_xid(top_xid);
+	if (!FullTransactionIdIsValid(original))
+		ereport(ERROR, (errcode(ERRCODE_CLUSTER_RECONFIG_IN_PROGRESS),
+						errmsg("canonical TT40 BIND requires the backend's assigned top transaction")));
+	return tt_local_prepare_active(top_xid, original, binding_out);
+}
+
+static bool
+tt_local_prepare_active(TransactionId top_xid, FullTransactionId original_top,
+						ClusterCanonicalTxnBinding *binding_out)
 {
 	uint64 retry_count = 0;
 
@@ -792,15 +834,23 @@ cluster_tt_local_prepare_canonical_active(TransactionId top_xid,
 		uint16 slot_offset;
 		TTSlot successor;
 		TTSlot zero_slot;
+		volatile ClusterTTTopBind top = {
+			.original = original_top,
+			.wal_generation = UINT32_MAX
+		};
 		volatile bool retry_unpublished = false;
 		volatile bool publication_started = false;
 		bool reserved = false;
 		int idx;
 
 		CHECK_FOR_INTERRUPTS();
+		tt_local_check_top(top_xid, original_top);
 		idx = cluster_tt_local_find_binding(top_xid);
 		if (idx >= 0) {
 			binding = &cluster_tt_local_bindings[idx];
+			if (!FullTransactionIdEquals(binding->original_top, original_top))
+				ereport(ERROR, (errcode(ERRCODE_CLUSTER_RECONFIG_IN_PROGRESS),
+								errmsg("canonical ACTIVE binding has a different top identity")));
 			if (cluster_tt_local_copy_published(binding, binding_out))
 				return true;
 			if (binding->publish_state != CLUSTER_CANONICAL_TXN_RESERVED)
@@ -822,8 +872,8 @@ cluster_tt_local_prepare_canonical_active(TransactionId top_xid,
 
 		PG_TRY();
 		{
-			reserved
-				= cluster_tt_local_reserve_binding(top_xid, &segment_id, &slot_offset, &tt_slot_id);
+			reserved = cluster_tt_local_reserve_binding(top_xid, original_top, &segment_id,
+													  &slot_offset, &tt_slot_id);
 			if (reserved) {
 				(void)tt_slot_id;
 				idx = cluster_tt_local_find_binding(top_xid);
@@ -850,9 +900,28 @@ cluster_tt_local_prepare_canonical_active(TransactionId top_xid,
 				publication_started = true;
 				binding->publish_state = CLUSTER_CANONICAL_TXN_PUBLISHING;
 				cluster_tt_local_modifier_recheck_or_error(&modifier_token);
-				active_lsn = cluster_tt_slot_durable_publish_active(
-					&expected_owner, &modifier_token, &segment_generation, &successor);
+				if (FullTransactionIdIsValid(original_top)) {
+					top.cluster_epoch = binding->cluster_epoch;
+					active_lsn = cluster_tt_slot_durable_publish_top_active(
+						&expected_owner, &modifier_token, &segment_generation, &successor, &top);
+				} else
+					active_lsn = cluster_tt_slot_durable_publish_active(
+						&expected_owner, &modifier_token, &segment_generation, &successor);
 				cluster_tt_local_modifier_recheck_or_error(&modifier_token);
+				if (FullTransactionIdIsValid(original_top)) {
+					tt_local_check_top(top_xid, original_top);
+					idx = cluster_tt_local_find_binding(top_xid);
+					if (idx < 0)
+						ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
+										errmsg("canonical TT40 binding disappeared during publication")));
+					binding = &cluster_tt_local_bindings[idx];
+					if (!FullTransactionIdEquals(binding->original_top, original_top)
+						|| binding->publish_state != CLUSTER_CANONICAL_TXN_PUBLISHING
+						|| binding->segment_id != segment_id || binding->slot_offset != slot_offset
+						|| binding->wrap != expected_owner.wrap)
+						ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
+										errmsg("canonical TT40 binding changed during publication")));
+				}
 				if (XLogRecPtrIsInvalid(active_lsn)) {
 					memset(&zero_slot, 0, sizeof(zero_slot));
 					if (segment_generation != UINT32_MAX
@@ -889,8 +958,18 @@ cluster_tt_local_prepare_canonical_active(TransactionId top_xid,
 			/* Do not retain a pointer across reserve/reallocation or longjmp.
 			 * An unstarted reservation has no canonical effects to prove. */
 			idx = cluster_tt_local_find_binding(top_xid);
-			if (publication_started && idx >= 0)
-				cluster_tt_local_bindings[idx].publish_state = CLUSTER_CANONICAL_TXN_FAILED;
+			if (publication_started && idx >= 0) {
+				binding = &cluster_tt_local_bindings[idx];
+				binding->publish_state = CLUSTER_CANONICAL_TXN_FAILED;
+				if (FullTransactionIdIsValid(original_top)) {
+					/* Once insertion starts, even ERROR without a returned LSN
+					 * cannot establish that there was no WAL. */
+					binding->segment_generation = top.wal_generation;
+					binding->active_lsn = top.bind_lsn;
+					if (top.wal_generation == UINT32_MAX)
+						binding->publish_state = CLUSTER_CANONICAL_TXN_RESERVED;
+				}
+			}
 			cluster_semantic_activation_leave(&modifier_token);
 			PG_RE_THROW();
 		}
@@ -965,8 +1044,13 @@ cluster_tt_local_precommit_durable_finish(TransactionId xid, SCN commit_scn,
 	 * The modifier admission stays held until then.  2PC keeps the standalone
 	 * 0x30 (cluster_tt_slot_durable_commit) -- not this path.
 	 */
-	if (!cluster_tt_local_get_published_binding(xid, &binding))
+	if (!cluster_tt_local_get_published_binding(xid, &binding)) {
+		idx = cluster_tt_local_find_binding(xid);
+		if (idx >= 0 && FullTransactionIdIsValid(cluster_tt_local_bindings[idx].original_top))
+			ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
+							errmsg("cannot commit an unproved canonical TT40 binding")));
 		return false;
+	}
 	idx = cluster_tt_local_find_binding(xid);
 	if (idx < 0)
 		ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
@@ -1046,6 +1130,7 @@ cluster_tt_local_preabort_durable_finish(TransactionId xid)
 						errmsg("canonical transaction publication is unproved during abort"),
 						errdetail("xid=%u publication=%u terminal=%u", xid, binding->publish_state,
 								  binding->terminal_state)));
+	tt_local_check_top(xid, binding->original_top);
 	if (binding->terminal_state == CLUSTER_TT_LOCAL_TERMINAL_COMMIT_STAGED
 		&& cluster_tt_slot_durable_commit_staged(binding->segment_id, binding->slot_offset,
 												 binding->top_xid, binding->wrap)) {
@@ -1297,6 +1382,12 @@ cluster_tt_local_get_or_create_binding(TransactionId top_xid, uint32 *out_segmen
 	(void)out_slot_offset;
 	(void)out_tt_slot_id;
 	return false;
+}
+
+bool
+cluster_tt_local_prepare_top_active(TransactionId top_xid, ClusterCanonicalTxnBinding *binding_out)
+{
+	return cluster_tt_local_prepare_canonical_active(top_xid, binding_out);
 }
 
 bool

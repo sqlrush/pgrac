@@ -74,6 +74,10 @@ StaticAssertDecl(sizeof(ClusterCanonicalTxnBinding) == 32,
 
 extern bool cluster_tt_local_prepare_canonical_active(TransactionId top_xid,
 													  ClusterCanonicalTxnBinding *binding_out);
+/* TT40-only producer for the future top-identity cutover. Ordinary heap
+ * callers continue to use prepare_canonical_active until that cutover. */
+extern bool cluster_tt_local_prepare_top_active(TransactionId top_xid,
+											   ClusterCanonicalTxnBinding *binding_out);
 extern bool cluster_tt_local_get_published_binding(TransactionId top_xid,
 												   ClusterCanonicalTxnBinding *binding_out);
 

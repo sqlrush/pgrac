@@ -663,7 +663,7 @@ _classify_owners(
 _classify_owners(
     "CTRC_ORIGIN_PROVENANCE",
     "src/backend/cluster/cluster_tt_durable.c",
-    ("cluster_tt_slot_durable_publish_active",),
+    ("tt_publish_active",),
     "REGISTERED_REFERENCE",
     "ALL_CTRC_REFERENCE_KINDS",
     "CANONICAL_TT_SLOT",
@@ -1783,7 +1783,7 @@ _classify_owners(
 _classify_owners(
     "TT_STATUS_WRITER",
     "src/backend/cluster/cluster_tt_durable.c",
-    ("cluster_tt_slot_durable_publish_active",),
+    ("tt_publish_active",),
     "REGISTERED_REFERENCE",
     "ALL_CTRC_REFERENCE_KINDS",
     "CANONICAL_TT_SLOT",

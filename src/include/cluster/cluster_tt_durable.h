@@ -102,6 +102,20 @@ cluster_tt_slot_durable_publish_active(const ClusterTTSlotCurrentOwner *expected
 									   const ClusterSemanticAdmissionToken *admission,
 									   uint32 *segment_generation_out, TTSlot *successor_out);
 
+/* Private live-owner progress across an ERROR. A known WAL generation marks
+ * the start of insertion; a valid LSN identifies the returned record. */
+typedef struct ClusterTTTopBind {
+	FullTransactionId original;
+	uint32 cluster_epoch; /* Captured with the allocator reservation. */
+	uint32 wal_generation;
+	XLogRecPtr bind_lsn;
+} ClusterTTTopBind;
+
+extern FullTransactionId cluster_tt_current_top_full_xid(TransactionId xid);
+extern XLogRecPtr cluster_tt_slot_durable_publish_top_active(
+	const ClusterTTSlotCurrentOwner *expected_owner, const ClusterSemanticAdmissionToken *admission,
+	uint32 *segment_generation_out, TTSlot *successor_out, volatile ClusterTTTopBind *top);
+
 /* Recovery/online-replay exact BIND predecessor classification and apply. */
 extern ClusterTTActiveTransitionDecision
 cluster_tt_durable_bind_preflight_exact(uint8 instance, uint32 segment_id,

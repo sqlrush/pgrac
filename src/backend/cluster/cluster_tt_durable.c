@@ -16,8 +16,8 @@
  *	  recovered by redo -- C10).
  *
  *	  Explicit TT40 ACTIVE publication uses the original block-zero current-X
- *	  owner and content pin. Its protected origin reservation supplies FullXid
- *	  to the V2 BIND and 40B slot; one sealed header image is written through
+ *	  owner and content pin. The top transaction or the origin reservation
+ *	  supplies FullXid to both V2 BIND and the 40B slot. One header is written through
  *	  the checkpoint-tracked header writer and mirrored into the resident page.
  *
  * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
@@ -334,15 +334,53 @@ tt_active_v2_transition(const TTSlotV2 *predecessor, uint32 disk_generation,
 											   xid, wrap, true);
 }
 
-XLogRecPtr
-cluster_tt_slot_durable_publish_active(const ClusterTTSlotCurrentOwner *expected_owner,
-									   const ClusterSemanticAdmissionToken *admission,
-									   uint32 *segment_generation_out, TTSlot *successor_out)
+/* Only this backend advances or clears its own top transaction. varsup
+ * publishes the full assignment before MyProc->xid. Neither read allocates
+ * an XID or takes ProcArrayLock beneath block-zero current. */
+FullTransactionId
+cluster_tt_current_top_full_xid(TransactionId xid)
+{
+	FullTransactionId full;
+
+	if (MyProc == NULL || !TransactionIdIsNormal(xid) || MyProc->xid != xid)
+		return InvalidFullTransactionId;
+	full = GetTopFullTransactionIdIfAny();
+	if (XidFromFullTransactionId(full) != xid || U64FromFullTransactionId(full) == UINT64_MAX
+		|| pg_atomic_read_u64(&MyProc->cluster_top_full_xid_atomic) != U64FromFullTransactionId(full))
+		return InvalidFullTransactionId;
+	return full;
+}
+
+static bool
+tt_active_authority_current(const ClusterTTSlotCurrentOwner *owner,
+							const ClusterSemanticAdmissionToken *admission,
+							const ClusterUndoBlock0ResolvedRoot *root,
+							ClusterUndoBlock0CurrentGuard *guard, uint64 epoch, uint64 boot)
+{
+	ClusterUndoBlock0ResolvedRoot fresh = {0};
+	uint8 instance = tt_owner_instance_for_segment(owner->segment_id);
+	bool resolved;
+
+	resolved = admission->side == CLUSTER_SEMANTIC_TARGET_SIDE
+		? cluster_semantic_activation_resolve_shared_undo_root(
+			  admission, CLUSTER_UNDO_PATH_RUNTIME_SHARED, instance, owner->segment_id, &fresh)
+		: cluster_semantic_activation_resolve_shared_undo_root_live_owner_source(
+			  admission, CLUSTER_UNDO_PATH_RUNTIME_SHARED, instance, owner->segment_id, &fresh);
+	return resolved && cluster_undo_block0_root_matches(root, &fresh)
+		&& cluster_semantic_activation_modifier_recheck(admission, true)
+		&& cluster_epoch_get_current() == epoch && cluster_qvotec_get_self_incarnation() == boot
+		&& cluster_undo_block0_current_recheck_exclusive(guard) == CLUSTER_UNDO_BLOCK0_OK;
+}
+
+static XLogRecPtr
+tt_publish_active(const ClusterTTSlotCurrentOwner *expected_owner,
+				  const ClusterSemanticAdmissionToken *admission,
+				  uint32 *segment_generation_out, TTSlot *successor_out,
+				  volatile ClusterTTTopBind *top)
 {
 	TTAllocatorOwnerObservation allocator_observation;
 	ClusterUndoBlock0LogicalKey key;
 	ClusterUndoBlock0ResolvedRoot root;
-	ClusterUndoBlock0ResolvedRoot final_root;
 	ClusterUndoBlock0Generation generation = { false, 0 };
 	ClusterUndoBlock0CurrentGuard guard = { 0 };
 	ClusterUndoBlock0Pin pin;
@@ -382,7 +420,6 @@ cluster_tt_slot_durable_publish_active(const ClusterTTSlotCurrentOwner *expected
 	volatile bool ctrc_post_bind_block_armed = false;
 
 	memset(&root, 0, sizeof(root));
-	memset(&final_root, 0, sizeof(final_root));
 	memset(&pin, 0, sizeof(pin));
 	pin.slot = -1;
 	memset(&ctrc_key, 0, sizeof(ctrc_key));
@@ -390,7 +427,8 @@ cluster_tt_slot_durable_publish_active(const ClusterTTSlotCurrentOwner *expected
 	memset(&successor, 0, sizeof(successor));
 
 	if (expected_owner == NULL || admission == NULL || segment_generation_out == NULL
-		|| successor_out == NULL || cluster_node_id < 0 || !admission->entered
+		|| successor_out == NULL || cluster_node_id < 0 || cluster_node_id >= UNDO_OWNER_INSTANCE_MAX
+		|| !admission->entered
 		|| (admission->side != CLUSTER_SEMANTIC_SOURCE_SIDE
 			&& admission->side != CLUSTER_SEMANTIC_TARGET_SIDE)
 		|| expected_owner->segment_id == 0 || expected_owner->segment_id > UINT16_MAX
@@ -428,7 +466,7 @@ cluster_tt_slot_durable_publish_active(const ClusterTTSlotCurrentOwner *expected
 	key.owner_instance = owner;
 	target_side = admission->side == CLUSTER_SEMANTIC_TARGET_SIDE;
 	ctrc_reserve_perpetual = cluster_ges_request_timeout_ms == -1;
-	if (!ctrc_reserve_perpetual)
+	if (top == NULL && !ctrc_reserve_perpetual)
 		ctrc_reserve_deadline
 			= TimestampTzPlusMilliseconds(GetCurrentTimestamp(), cluster_ges_request_timeout_ms);
 
@@ -611,78 +649,97 @@ cluster_tt_slot_durable_publish_active(const ClusterTTSlotCurrentOwner *expected
 									  (unsigned long long)root.root_id,
 									  (unsigned long long)root.root_generation,
 									  (unsigned long long)GetSystemIdentifier())));
-		MemSet(&ctrc_key, 0, sizeof(ctrc_key));
-		ctrc_key.format_version = CLUSTER_CTRC_FORMAT_VERSION;
-		ctrc_key.owner_instance = owner;
-		ctrc_key.origin_node_id = (uint16)cluster_node_id;
-		ctrc_key.segment_id = expected_owner->segment_id;
-		ctrc_key.segment_generation = generation.value;
-		ctrc_key.slot_offset = expected_owner->slot_offset;
-		ctrc_key.slot_wrap = expected_owner->wrap;
-		ctrc_key.xid = expected_owner->xid;
-		ctrc_key.cluster_epoch = (uint32)publication_epoch;
-		ctrc_key.system_identifier = GetSystemIdentifier();
-		ctrc_key.origin_boot_incarnation = publication_boot_incarnation;
-		ctrc_key.formation_epoch = admission->formation_epoch;
-		ctrc_key.admission_record_generation = admission->record_generation;
-		ctrc_key.root_descriptor_incarnation = root.root_generation;
-		ctrc_key.root_id = root.root_id;
-		ctrc_key.root_generation = root.root_generation;
-		ctrc_reserve_result = cluster_ctrc_origin_reserve_active(&ctrc_key, &ctrc_reservation);
-		if (ctrc_reserve_result == CLUSTER_CTRC_ORIGIN_RESERVE_RETRY_RELEASED) {
-			/* The old row needs cleaner progress before it can be reclaimed.
-			 * Never retain block-0 current or its content pin across that
-			 * asynchronous wait: the cleaner can require the same authority
-			 * before it reaches certificate notification.  The next attempt
-			 * reacquires and rebuilds the complete canonical snapshot. */
-			if (pin_held) {
-				cluster_undo_block0_unpin(&pin);
-				pin_held = false;
+		if (top != NULL) {
+			original_full_xid = top->original;
+			if (!tt_v2 || top->cluster_epoch != publication_epoch
+				|| !FullTransactionIdIsValid(original_full_xid)
+				|| !FullTransactionIdEquals(original_full_xid,
+										   cluster_tt_current_top_full_xid(expected_owner->xid))
+				|| !tt_active_authority_current(expected_owner, admission, &root, &guard,
+												publication_epoch, publication_boot_incarnation))
+				ereport(ERROR, (errcode(ERRCODE_CLUSTER_RECONFIG_IN_PROGRESS),
+								errmsg("canonical TT40 top transaction or authority changed before BIND")));
+			/* Until the reuse owner can attest a terminal predecessor, this
+			 * entry may install a fresh slot or recognize the exact ACTIVE. */
+			if (disk_v2->tt_slots[expected_owner->slot_offset].status != TT_SLOT_UNUSED
+				&& disk_v2->tt_slots[expected_owner->slot_offset].status != TT_SLOT_ACTIVE)
+				ereport(ERROR, (errcode(ERRCODE_CLUSTER_RECONFIG_IN_PROGRESS),
+								errmsg("canonical TT40 predecessor has no reuse proof")));
+		} else {
+			MemSet(&ctrc_key, 0, sizeof(ctrc_key));
+			ctrc_key.format_version = CLUSTER_CTRC_FORMAT_VERSION;
+			ctrc_key.owner_instance = owner;
+			ctrc_key.origin_node_id = (uint16)cluster_node_id;
+			ctrc_key.segment_id = expected_owner->segment_id;
+			ctrc_key.segment_generation = generation.value;
+			ctrc_key.slot_offset = expected_owner->slot_offset;
+			ctrc_key.slot_wrap = expected_owner->wrap;
+			ctrc_key.xid = expected_owner->xid;
+			ctrc_key.cluster_epoch = (uint32)publication_epoch;
+			ctrc_key.system_identifier = GetSystemIdentifier();
+			ctrc_key.origin_boot_incarnation = publication_boot_incarnation;
+			ctrc_key.formation_epoch = admission->formation_epoch;
+			ctrc_key.admission_record_generation = admission->record_generation;
+			ctrc_key.root_descriptor_incarnation = root.root_generation;
+			ctrc_key.root_id = root.root_id;
+			ctrc_key.root_generation = root.root_generation;
+			ctrc_reserve_result = cluster_ctrc_origin_reserve_active(&ctrc_key, &ctrc_reservation);
+			if (ctrc_reserve_result == CLUSTER_CTRC_ORIGIN_RESERVE_RETRY_RELEASED) {
+				/* The old row needs cleaner progress before it can be reclaimed.
+				 * Never retain block-0 current or its content pin across that
+				 * asynchronous wait: the cleaner can require the same authority
+				 * before it reaches certificate notification.  The next attempt
+				 * reacquires and rebuilds the complete canonical snapshot. */
+				if (pin_held) {
+					cluster_undo_block0_unpin(&pin);
+					pin_held = false;
+				}
+				if (current_active) {
+					cluster_undo_block0_current_cancel(&guard);
+					current_active = false;
+					MemSet(&guard, 0, sizeof(guard));
+				}
+				/* Terminal publication already woke the first cleaner pass.  Re-arm
+				 * explicitly for an overlap observed between passes, then poll only
+				 * the CTRC row.  Reacquiring block-0 XCUR while the released row is
+				 * unchanged creates no new evidence and can starve the cleaner/GES
+				 * path that must deliver the notification. */
+				cluster_undo_cleaner_wakeup();
+				while (cluster_ctrc_origin_release_overlap_pending(&ctrc_key)) {
+					if (!ctrc_reserve_perpetual && GetCurrentTimestamp() >= ctrc_reserve_deadline)
+						break;
+					CHECK_FOR_INTERRUPTS();
+					pg_usleep(1000L);
+				}
+				if (ctrc_reserve_perpetual || GetCurrentTimestamp() < ctrc_reserve_deadline) {
+					CHECK_FOR_INTERRUPTS();
+					goto retry_active_snapshot;
+				}
 			}
-			if (current_active) {
-				cluster_undo_block0_current_cancel(&guard);
-				current_active = false;
-				MemSet(&guard, 0, sizeof(guard));
-			}
-			/* Terminal publication already woke the first cleaner pass.  Re-arm
-			 * explicitly for an overlap observed between passes, then poll only
-			 * the CTRC row.  Reacquiring block-0 XCUR while the released row is
-			 * unchanged creates no new evidence and can starve the cleaner/GES
-			 * path that must deliver the notification. */
-			cluster_undo_cleaner_wakeup();
-			while (cluster_ctrc_origin_release_overlap_pending(&ctrc_key)) {
-				if (!ctrc_reserve_perpetual && GetCurrentTimestamp() >= ctrc_reserve_deadline)
-					break;
-				CHECK_FOR_INTERRUPTS();
-				pg_usleep(1000L);
-			}
-			if (ctrc_reserve_perpetual || GetCurrentTimestamp() < ctrc_reserve_deadline) {
-				CHECK_FOR_INTERRUPTS();
-				goto retry_active_snapshot;
-			}
+			if (ctrc_reserve_result == CLUSTER_CTRC_ORIGIN_RESERVE_REFUSED)
+				ereport(ERROR, (errcode(ERRCODE_CLUSTER_RECONFIG_IN_PROGRESS),
+								errmsg("canonical ACTIVE CTRC origin reservation is unavailable"),
+								errdetail("ready=%s owner=%u origin=%u segment=%u "
+										  "generation=%u slot=%u wrap=%u xid=%u",
+										  cluster_ctrc_shmem_ready() ? "true" : "false",
+										  ctrc_key.owner_instance, ctrc_key.origin_node_id,
+										  ctrc_key.segment_id, ctrc_key.segment_generation,
+										  ctrc_key.slot_offset, ctrc_key.slot_wrap, ctrc_key.xid)));
+			if (ctrc_reserve_result == CLUSTER_CTRC_ORIGIN_RESERVE_RETRY_RELEASED)
+				ereport(ERROR, (errcode(ERRCODE_CLUSTER_RECONFIG_IN_PROGRESS),
+								errmsg("canonical ACTIVE CTRC origin release notification timed out"),
+								errdetail("owner=%u origin=%u segment=%u generation=%u "
+										  "slot=%u wrap=%u xid=%u timeout_ms=%d",
+										  ctrc_key.owner_instance, ctrc_key.origin_node_id,
+										  ctrc_key.segment_id, ctrc_key.segment_generation,
+										  ctrc_key.slot_offset, ctrc_key.slot_wrap, ctrc_key.xid,
+										  cluster_ges_request_timeout_ms)));
+			ctrc_pre_bind_cancel_armed = ctrc_reserve_result == CLUSTER_CTRC_ORIGIN_RESERVED_PENDING;
 		}
-		if (ctrc_reserve_result == CLUSTER_CTRC_ORIGIN_RESERVE_REFUSED)
-			ereport(ERROR, (errcode(ERRCODE_CLUSTER_RECONFIG_IN_PROGRESS),
-							errmsg("canonical ACTIVE CTRC origin reservation is unavailable"),
-							errdetail("ready=%s owner=%u origin=%u segment=%u "
-									  "generation=%u slot=%u wrap=%u xid=%u",
-									  cluster_ctrc_shmem_ready() ? "true" : "false",
-									  ctrc_key.owner_instance, ctrc_key.origin_node_id,
-									  ctrc_key.segment_id, ctrc_key.segment_generation,
-									  ctrc_key.slot_offset, ctrc_key.slot_wrap, ctrc_key.xid)));
-		if (ctrc_reserve_result == CLUSTER_CTRC_ORIGIN_RESERVE_RETRY_RELEASED)
-			ereport(ERROR, (errcode(ERRCODE_CLUSTER_RECONFIG_IN_PROGRESS),
-							errmsg("canonical ACTIVE CTRC origin release notification timed out"),
-							errdetail("owner=%u origin=%u segment=%u generation=%u "
-									  "slot=%u wrap=%u xid=%u timeout_ms=%d",
-									  ctrc_key.owner_instance, ctrc_key.origin_node_id,
-									  ctrc_key.segment_id, ctrc_key.segment_generation,
-									  ctrc_key.slot_offset, ctrc_key.slot_wrap, ctrc_key.xid,
-									  cluster_ges_request_timeout_ms)));
-		ctrc_pre_bind_cancel_armed = ctrc_reserve_result == CLUSTER_CTRC_ORIGIN_RESERVED_PENDING;
 
 		if (tt_v2) {
-			if (!cluster_ctrc_origin_reserved_full_xid(&ctrc_reservation, &original_full_xid))
+			if (top == NULL
+				&& !cluster_ctrc_origin_reserved_full_xid(&ctrc_reservation, &original_full_xid))
 				ereport(ERROR, (errcode(ERRCODE_CLUSTER_RECONFIG_IN_PROGRESS),
 								errmsg("canonical ACTIVE V2 original reservation identity is unavailable")));
 			transition = tt_active_v2_transition(&disk_v2->tt_slots[expected_owner->slot_offset],
@@ -729,7 +786,11 @@ cluster_tt_slot_durable_publish_active(const ClusterTTSlotCurrentOwner *expected
 			bind_v2.instance = owner;
 			bind_v2.format_version = CLUSTER_UNDO_TT_IDENTITY_V2_VERSION;
 			bind_v2.original_full_xid = successor_v2.original_full_xid;
+			if (top != NULL)
+				top->wal_generation = generation.value;
 			bind_lsn = cluster_undo_emit_tt_slot_bind_v2(&bind_v2);
+			if (top != NULL)
+				top->bind_lsn = bind_lsn;
 		} else
 			bind_lsn = cluster_undo_emit_tt_slot_bind(owner, expected_owner->segment_id,
 				generation.value, expected_owner->slot_offset, expected_owner->wrap, expected_owner->xid);
@@ -746,6 +807,15 @@ cluster_tt_slot_durable_publish_active(const ClusterTTSlotCurrentOwner *expected
 		 * its replacement BIND is durable. An exact retry writes no bytes. */
 		if (transition == CLUSTER_TT_ACTIVE_APPLY) {
 			XLogFlush(bind_lsn);
+			if (top != NULL
+				&& (!FullTransactionIdEquals(original_full_xid,
+											 cluster_tt_current_top_full_xid(expected_owner->xid))
+					|| !tt_active_authority_current(expected_owner, admission, &root, &guard,
+													publication_epoch, publication_boot_incarnation)
+					|| !tt_allocator_corroborates_or_rolled_away(expected_owner)
+					|| memcmp(resident_header, disk_block.data, BLCKSZ) != 0))
+				ereport(ERROR, (errcode(ERRCODE_CLUSTER_RECONFIG_IN_PROGRESS),
+								errmsg("canonical TT40 predecessor or top authority changed before write")));
 			if (tt_v2) {
 				disk_v2->tt_slots[expected_owner->slot_offset] = successor_v2;
 				disk_v2->pd_checksum = pg_checksum_page(disk_block.data, 0);
@@ -774,36 +844,32 @@ cluster_tt_slot_durable_publish_active(const ClusterTTSlotCurrentOwner *expected
 			}
 		}
 
-		if (!(target_side ? cluster_semantic_activation_resolve_shared_undo_root(
-								admission, CLUSTER_UNDO_PATH_RUNTIME_SHARED, owner,
-								expected_owner->segment_id, &final_root)
-						  : cluster_semantic_activation_resolve_shared_undo_root_live_owner_source(
-								admission, CLUSTER_UNDO_PATH_RUNTIME_SHARED, owner,
-								expected_owner->segment_id, &final_root))
-			|| !cluster_undo_block0_root_matches(&root, &final_root)
-			|| !cluster_semantic_activation_modifier_recheck(admission, true)
-			|| cluster_epoch_get_current() != publication_epoch
-			|| cluster_qvotec_get_self_incarnation() != publication_boot_incarnation
-			|| cluster_undo_block0_current_recheck_exclusive(&guard) != CLUSTER_UNDO_BLOCK0_OK
+		if (!tt_active_authority_current(expected_owner, admission, &root, &guard,
+										 publication_epoch, publication_boot_incarnation)
 			|| (tt_v2
 				? (resident_v2->wrap_count != generation.value
 				   || memcmp(resident_header, disk_block.data, BLCKSZ) != 0
-				   || !cluster_ctrc_origin_reserved_full_xid(&ctrc_reservation, &final_full_xid)
-				   || !FullTransactionIdEquals(original_full_xid, final_full_xid))
+				   || (top != NULL
+					   ? !FullTransactionIdEquals(original_full_xid,
+												  cluster_tt_current_top_full_xid(expected_owner->xid))
+					   : (!cluster_ctrc_origin_reserved_full_xid(&ctrc_reservation, &final_full_xid)
+						  || !FullTransactionIdEquals(original_full_xid, final_full_xid))))
 				: (resident_header->wrap_count != generation.value
 				   || memcmp(&resident_header->tt_slots[expected_owner->slot_offset], &successor,
 							 sizeof(successor)) != 0))
 			|| !tt_allocator_corroborates_or_rolled_away(expected_owner))
 			ereport(ERROR, (errcode(ERRCODE_CLUSTER_RECONFIG_IN_PROGRESS),
 							errmsg("canonical ACTIVE authority drifted during publication")));
-		if (!cluster_ctrc_origin_open_reserved(&ctrc_reservation, &ctrc_grant_generation)
-			|| ctrc_grant_generation == 0)
-			ereport(ERROR, (errcode(ERRCODE_CLUSTER_RECONFIG_IN_PROGRESS),
-							errmsg("canonical ACTIVE CTRC origin grant is unavailable")));
-		/* Optional original identity follows the existing successful ACTIVE
-		 * owner; absence must not turn normal publication into a new gate. */
-		(void)cluster_tt_slot_origin_identity_retain(&ctrc_reservation);
-		ctrc_post_bind_block_armed = false;
+		if (top == NULL) {
+			if (!cluster_ctrc_origin_open_reserved(&ctrc_reservation, &ctrc_grant_generation)
+				|| ctrc_grant_generation == 0)
+				ereport(ERROR, (errcode(ERRCODE_CLUSTER_RECONFIG_IN_PROGRESS),
+								errmsg("canonical ACTIVE CTRC origin grant is unavailable")));
+			/* Optional original identity follows the existing successful ACTIVE
+			 * owner; absence must not turn normal publication into a new gate. */
+			(void)cluster_tt_slot_origin_identity_retain(&ctrc_reservation);
+			ctrc_post_bind_block_armed = false;
+		}
 
 		*segment_generation_out = generation.value;
 		*successor_out = successor;
@@ -830,6 +896,26 @@ cluster_tt_slot_durable_publish_active(const ClusterTTSlotCurrentOwner *expected
 	PG_END_TRY();
 
 	return (XLogRecPtr)bind_lsn;
+}
+
+XLogRecPtr
+cluster_tt_slot_durable_publish_active(const ClusterTTSlotCurrentOwner *expected_owner,
+									   const ClusterSemanticAdmissionToken *admission,
+									   uint32 *segment_generation_out, TTSlot *successor_out)
+{
+	return tt_publish_active(expected_owner, admission, segment_generation_out, successor_out, NULL);
+}
+
+XLogRecPtr
+cluster_tt_slot_durable_publish_top_active(const ClusterTTSlotCurrentOwner *expected_owner,
+										   const ClusterSemanticAdmissionToken *admission,
+										   uint32 *segment_generation_out, TTSlot *successor_out,
+										   volatile ClusterTTTopBind *top)
+{
+	if (top == NULL || top->wal_generation != UINT32_MAX || !XLogRecPtrIsInvalid(top->bind_lsn))
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						errmsg("invalid TT40 BIND attempt")));
+	return tt_publish_active(expected_owner, admission, segment_generation_out, successor_out, top);
 }
 
 ClusterTTActiveTransitionDecision

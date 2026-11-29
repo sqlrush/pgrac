@@ -393,7 +393,7 @@ UT_TEST(test_binding_growth_error_preserves_existing_reservations)
 		uint16 slot;
 		uint32 slot_id;
 
-		UT_ASSERT(cluster_tt_local_reserve_binding(101 + i, &segment, &slot, &slot_id));
+		UT_ASSERT(cluster_tt_local_reserve_binding(101 + i, InvalidFullTransactionId, &segment, &slot, &slot_id));
 	}
 	UT_ASSERT_EQ(cluster_tt_local_binding_count, 8);
 	UT_ASSERT_EQ(cluster_tt_local_binding_capacity, 8);
@@ -902,10 +902,267 @@ UT_TEST(test_original_local_v2_active_to_commit_or_abort_uses_persistent_fullxid
 	}
 }
 
+/* Drive the local owner with independent transaction-state and PGPROC values.
+ * The linked publisher still validates the real allocator and block-zero page. */
+static void
+set_backend_top(uint32 epoch, TransactionId xid)
+{
+	g_xact_top_full = FullTransactionIdFromEpochAndXid(epoch, xid);
+	MyProc->xid = xid;
+	pg_atomic_write_u64(&MyProc->cluster_top_full_xid_atomic,
+						U64FromFullTransactionId(g_xact_top_full));
+}
+
+static void
+setup_top_owner(void)
+{
+	reset_active_owner();
+	v2_fixture = true;
+	set_backend_top(9, 100);
+	g_ctrc_reserve_result = CLUSTER_CTRC_ORIGIN_RESERVE_REFUSED;
+	g_ctrc_original_available = false;
+}
+
+static bool
+try_top(TransactionId xid, ClusterCanonicalTxnBinding *out)
+{
+	volatile bool ok = false;
+	PG_TRY();
+	{
+		ok = cluster_tt_local_prepare_top_active(xid, out);
+	}
+	PG_CATCH();
+	{
+		ok = false;
+	}
+	PG_END_TRY();
+	return ok;
+}
+
+static void
+replace_top_epoch(void)
+{
+	set_backend_top(10, 100);
+}
+
+UT_TEST(test_top_bind_uses_original_pgproc_without_ctrc)
+{
+	ClusterCanonicalTxnBinding out, retry;
+	UndoSegmentHeaderDataV2 *page = (UndoSegmentHeaderDataV2 *)g_canned_block;
+
+	setup_top_owner();
+	UT_ASSERT(try_top(100, &out));
+	if (out.publish_state != CLUSTER_CANONICAL_TXN_PUBLISHED)
+		return;
+	UT_ASSERT_EQ(out.segment_generation, 4);
+	UT_ASSERT_EQ(g_bind_v2_emit_calls, 1);
+	UT_ASSERT_EQ(g_last_bind_v2.original_full_xid, UINT64_C(0x900000064));
+	UT_ASSERT_EQ(page->tt_slots[out.slot_offset].original_full_xid, g_last_bind_v2.original_full_xid);
+	UT_ASSERT_EQ(g_flushed_lsn_at_write, out.active_lsn);
+	UT_ASSERT_EQ(memcmp(page, g_current_resident, BLCKSZ), 0);
+	UT_ASSERT(try_top(100, &retry));
+	UT_ASSERT_EQ(memcmp(&out, &retry, sizeof(out)), 0);
+	replace_top_epoch();
+	UT_ASSERT(!try_top(100, &retry));
+	UT_ASSERT_EQ(g_ctrc_reserve_calls, 0);
+	UT_ASSERT_EQ(g_ctrc_open_calls, 0);
+	UT_ASSERT_EQ(g_reserved_identity_reads, 0);
+	UT_ASSERT_EQ(g_bind_v2_emit_calls, 1);
+	UT_ASSERT_EQ(modifier_enters, modifier_leaves);
+}
+
+UT_TEST(test_top_bind_requires_exact_live_top_before_allocation)
+{
+	ClusterCanonicalTxnBinding out;
+	for (int cut = 0; cut < 4; cut++) {
+		TransactionId requested = 100;
+
+		setup_top_owner();
+		if (cut == 0)
+			requested = 101; /* A child's raw XID cannot stand in for its top. */
+		else if (cut == 1)
+			pg_atomic_write_u64(&MyProc->cluster_top_full_xid_atomic, UINT64_C(0xa00000064));
+		else if (cut == 2)
+			g_xact_top_full = InvalidFullTransactionId;
+		else
+			MyProc->xid = InvalidTransactionId;
+		UT_ASSERT(!try_top(requested, &out));
+		UT_ASSERT_EQ(cluster_tt_local_binding_count, 0);
+		UT_ASSERT_EQ(modifier_enters, 0);
+		UT_ASSERT_EQ(g_ctrc_reserve_calls, 0);
+		UT_ASSERT_EQ(g_bind_emit_calls, 0);
+	}
+}
+
+static void
+install_prior_top(bool terminal)
+{
+	UndoSegmentHeaderDataV2 *page = (UndoSegmentHeaderDataV2 *) g_canned_block;
+	TTSlotV2 *slot = &page->tt_slots[0];
+
+	slot->xid = 100;
+	slot->original_full_xid = UINT64_C(0x800000064);
+	slot->status = terminal ? TT_SLOT_COMMITTED : TT_SLOT_ACTIVE;
+	slot->commit_scn = terminal ? 41 : InvalidScn;
+	page->pd_checksum = pg_checksum_page(g_canned_block, 0);
+	memcpy(g_current_resident, page, BLCKSZ);
+}
+
+static void
+install_prior_committed(void)
+{
+	install_prior_top(true);
+}
+
+static void
+install_same_raw_active(void)
+{
+	install_prior_top(false);
+}
+
+static void
+change_allocation_epoch(void)
+{
+	g_cluster_epoch++;
+}
+
+UT_TEST(test_top_bind_pre_wal_refusal_keeps_abortable_reservation)
+{
+	ClusterCanonicalTxnBinding out;
+	for (int cut = 0; cut < 6; cut++) {
+		setup_top_owner();
+		if (cut == 0)
+			v2_fixture = false;
+		else if (cut == 1)
+			g_current_generation.value++; /* Disk still has generation 4. */
+		else if (cut == 2)
+			g_before_current_acquire_hook = replace_top_epoch;
+		else if (cut == 3)
+			g_before_current_acquire_hook = install_prior_committed;
+		else if (cut == 4)
+			g_before_current_acquire_hook = install_same_raw_active;
+		else
+			g_before_current_acquire_hook = change_allocation_epoch;
+		UT_ASSERT(!try_top(100, &out));
+		UT_ASSERT_EQ(g_bind_emit_calls, 0);
+		UT_ASSERT_EQ(g_write_hdr_calls, 0);
+		UT_ASSERT_EQ(g_ctrc_reserve_calls, 0);
+		UT_ASSERT_EQ(cluster_tt_local_binding_count, 1);
+		UT_ASSERT_EQ(cluster_tt_local_bindings[0].publish_state, CLUSTER_CANONICAL_TXN_RESERVED);
+		UT_ASSERT_EQ(modifier_enters, modifier_leaves);
+		UT_ASSERT_EQ(g_current_pin_calls, g_current_unpin_calls);
+		if (cut == 3 || cut == 4) {
+			UndoSegmentHeaderDataV2 *page = (UndoSegmentHeaderDataV2 *)g_canned_block;
+
+			UT_ASSERT_EQ(page->tt_slots[0].original_full_xid, UINT64_C(0x800000064));
+			UT_ASSERT_EQ(page->tt_slots[0].status, cut == 3 ? TT_SLOT_COMMITTED : TT_SLOT_ACTIVE);
+			UT_ASSERT_EQ(memcmp(page, g_current_resident, BLCKSZ), 0);
+		}
+		UT_ASSERT(!cluster_tt_local_preabort_durable_finish(100));
+		cluster_tt_local_finish_bindings(false, InvalidScn);
+		UT_ASSERT_EQ(allocator_storage.per_node[0].slots[0].status, CTS_ABORTED);
+		UT_ASSERT_EQ(cluster_tt_local_binding_count, 0);
+	}
+}
+
+static void
+change_bound_root(void)
+{
+	g_current_root_drift = true;
+}
+
+UT_TEST(test_top_bind_post_wal_failure_retains_exact_recovery_identity)
+{
+	ClusterCanonicalTxnBinding out;
+	for (int cut = 0; cut < 6; cut++) {
+		xl_xact_tt_commit_v2 fold;
+		volatile bool commit_refused = false;
+
+		setup_top_owner();
+		if (cut == 0)
+			g_after_bind_emit_hook = replace_top_epoch;
+		else if (cut == 1)
+			g_fail_wal_flush = true;
+		else if (cut == 2)
+			g_after_bind_emit_hook = change_bound_root;
+		else if (cut == 3)
+			g_bind_emit_error = true;
+		else if (cut == 4)
+			g_after_header_write = replace_top_epoch;
+		else
+			g_after_bind_emit_hook = corrupt_same_current_owner;
+		UT_ASSERT(!try_top(100, &out));
+		UT_ASSERT_EQ(g_bind_v2_emit_calls, 1);
+		if (cut != 3)
+			UT_ASSERT_EQ(g_last_bind_v2.original_full_xid, UINT64_C(0x900000064));
+		UT_ASSERT_EQ(cluster_tt_local_binding_count, 1);
+		UT_ASSERT_EQ(cluster_tt_local_bindings[0].publish_state, CLUSTER_CANONICAL_TXN_FAILED);
+		UT_ASSERT_EQ(cluster_tt_local_bindings[0].segment_generation, 4);
+		UT_ASSERT_EQ(U64FromFullTransactionId(cluster_tt_local_bindings[0].original_top),
+					 UINT64_C(0x900000064));
+		UT_ASSERT_EQ(cluster_tt_local_bindings[0].active_lsn,
+					 cut == 3 ? InvalidXLogRecPtr : g_bind_emit_lsn);
+		UT_ASSERT_EQ(g_write_hdr_calls, cut == 4 ? 1 : 0);
+		if (cut == 4) {
+			const UndoSegmentHeaderDataV2 *page = (const UndoSegmentHeaderDataV2 *)g_canned_block;
+
+			UT_ASSERT_EQ(page->tt_slots[0].original_full_xid, g_last_bind_v2.original_full_xid);
+			UT_ASSERT_EQ(page->tt_slots[0].status, TT_SLOT_ACTIVE);
+			UT_ASSERT_EQ(memcmp(page, g_current_resident, BLCKSZ), 0);
+		}
+		PG_TRY();
+		{
+			(void)cluster_tt_local_precommit_durable_finish(100, 42, &fold);
+		}
+		PG_CATCH();
+		{
+			commit_refused = true;
+		}
+		PG_END_TRY();
+		UT_ASSERT(commit_refused);
+		UT_ASSERT(!try_top(100, &out));
+		UT_ASSERT_EQ(g_bind_v2_emit_calls, 1);
+		UT_ASSERT_EQ(g_ctrc_reserve_calls, 0);
+		UT_ASSERT_EQ(modifier_enters, modifier_leaves);
+		UT_ASSERT_EQ(g_current_pin_calls, g_current_unpin_calls);
+	}
+}
+
+UT_TEST(test_top_bind_uses_existing_terminal_writers)
+{
+	for (int commit = 0; commit < 2; commit++) {
+		ClusterCanonicalTxnBinding binding;
+		xl_xact_tt_commit_v2 fold;
+		UndoSegmentHeaderDataV2 *page = (UndoSegmentHeaderDataV2 *)g_canned_block;
+
+		setup_top_owner();
+		UT_ASSERT(try_top(100, &binding));
+		if (binding.publish_state != CLUSTER_CANONICAL_TXN_PUBLISHED)
+			return;
+		g_modifier_recheck_hook = NULL;
+		if (commit) {
+			UT_ASSERT(cluster_tt_local_precommit_durable_finish(100, 42, &fold));
+			UT_ASSERT_EQ(fold.original_full_xid, g_last_bind_v2.original_full_xid);
+			g_flush_ptr = 0x5000;
+			cluster_tt_local_commit_durable_apply(g_flush_ptr);
+		} else {
+			UT_ASSERT(cluster_tt_local_preabort_durable_finish(100));
+			UT_ASSERT_EQ(g_abort_v2_emit_calls, 1);
+		}
+		UT_ASSERT_EQ(page->tt_slots[binding.slot_offset].original_full_xid,
+					 g_last_bind_v2.original_full_xid);
+		UT_ASSERT_EQ(page->tt_slots[binding.slot_offset].status,
+					 commit ? TT_SLOT_COMMITTED : TT_SLOT_ABORTED);
+		UT_ASSERT_EQ(g_ctrc_reserve_calls, 0);
+		UT_ASSERT_EQ(g_reserved_identity_reads, 0);
+		UT_ASSERT_EQ(modifier_enters, modifier_leaves);
+	}
+}
+
 int
 main(void)
 {
-	UT_PLAN(24);
+	UT_PLAN(29);
 	UT_RUN(test_binding_memory_error_precedes_allocator_and_cold_selection);
 	UT_RUN(test_binding_growth_error_preserves_existing_reservations);
 	UT_RUN(test_modifier_refusal_precedes_allocation_and_leaves_abort_without_effects);
@@ -930,6 +1187,11 @@ main(void)
 	UT_RUN(test_original_identity_exact_key_and_slot_lifetime);
 	UT_RUN(test_missing_origin_identity_never_changes_active_success);
 	UT_RUN(test_original_local_v2_active_to_commit_or_abort_uses_persistent_fullxid);
+	UT_RUN(test_top_bind_uses_original_pgproc_without_ctrc);
+	UT_RUN(test_top_bind_requires_exact_live_top_before_allocation);
+	UT_RUN(test_top_bind_pre_wal_refusal_keeps_abortable_reservation);
+	UT_RUN(test_top_bind_post_wal_failure_retains_exact_recovery_identity);
+	UT_RUN(test_top_bind_uses_existing_terminal_writers);
 	UT_DONE();
 	return ut_failed_count != 0;
 }
