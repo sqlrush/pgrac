@@ -1904,28 +1904,51 @@ cluster_undo_redo_segment_reuse(const ClusterUndoDecoded *decoded, const uint8 *
 		close(fd);
 		ereport(PANIC, (errmsg("could not lock undo segment header during redo")));
 	}
+	/* Only a clean EOF from this same empty file permits a missing predecessor. */
+	errno = 0;
 	nread = pg_pread(fd, blockbuf.data, BLCKSZ, 0);
+	if (nread < 0) {
+		int save_errno = errno;
+
+		cluster_undo_block0_header_write_unlock(acquired_slot);
+		close(fd);
+		errno = save_errno;
+		ereport(PANIC, (errcode_for_file_access(),
+						errmsg("could not read undo segment \"%s\" for reuse redo: %m", path)));
+	}
+	if (nread != BLCKSZ) {
+		struct stat st;
+
+		if (nread != 0 || errno != 0 || fstat(fd, &st) != 0
+			|| !S_ISREG(st.st_mode) || st.st_size != 0) {
+			cluster_undo_block0_header_write_unlock(acquired_slot);
+			close(fd);
+			ereport(PANIC, (errcode(ERRCODE_DATA_CORRUPTED),
+							errmsg("incomplete undo segment \"%s\" reuse predecessor", path)));
+		}
+	}
 	base = NULL;
 	if (nread == BLCKSZ) {
 		const UndoSegmentHeaderData *prior = (const UndoSegmentHeaderData *)blockbuf.data;
 		ClusterUndoHeaderIntegrity integrity = cluster_undo_segment_header_integrity(blockbuf.data);
 
-		/* An unreadable prior generation cannot authorize a TT40 replacement.
-		 * Preserve legacy torn-page recovery only for an unrecognized page or
-		 * a legacy segment with no retained head. */
+		/* Only a recognizable, head-free legacy predecessor in the WAL
+		 * generation pair may be repaired from a torn page. */
 		if (((uint8)blockbuf.data[57] == CLUSTER_UNDO_TT_LAYOUT_V2
 			 && integrity != CLUSTER_UNDO_HEADER_VALID)
 			|| (integrity == CLUSTER_UNDO_HEADER_CORRUPT
 				&& ((uint8)prepared.data[57] == CLUSTER_UNDO_TT_LAYOUT_V2
-					|| ((prior->pd_flags & PD_UNDO_SEG_HEADER) != 0
-						&& !UndoSegmentHeader_undo_heads_empty(prior))))) {
+					|| !UndoSegmentHeader_identity_matches(blockbuf.data, decoded->segment_id,
+														  decoded->instance)
+					|| (prior->wrap_count != decoded->expected_generation
+						&& prior->wrap_count != decoded->new_generation)
+					|| !UndoSegmentHeader_undo_heads_empty(prior)))) {
 			cluster_undo_block0_header_write_unlock(acquired_slot);
 			close(fd);
 			ereport(PANIC, (errcode(ERRCODE_DATA_CORRUPTED),
 							errmsg("invalid undo segment reuse predecessor")));
 		}
-		if (integrity != CLUSTER_UNDO_HEADER_CORRUPT)
-			base = blockbuf.data;
+		base = blockbuf.data;
 	}
 	decision = cluster_undo_prepare_header_v1(decoded, payload, decoded->payload_length, base,
 											  prepared.data);

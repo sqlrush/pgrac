@@ -186,10 +186,19 @@ UT_TEST(test_segment_generation_order_precedes_retained_head_shape)
 	UT_ASSERT_EQ(cluster_undo_prepare_header_v1(&decoded, NULL, 0, disk.data, out.data),
 				 CLUSTER_UNDO_HEADER_SKIP_STALE);
 	UT_ASSERT_EQ(memcmp(out.data, before.data, BLCKSZ), 0);
-	/* Same-new-generation replay retains its original image replay semantics;
-	 * later WAL will restore later operations in that generation. */
+	/* Replaying the same generation may replace only an unanchored page. */
 	decoded = retained_segment_reuse_decoded(&image);
 	retained_segment_native_seed(9, SEGMENT_ACTIVE);
+	before = disk;
+	out = before;
+	UT_ASSERT_EQ(
+		cluster_undo_prepare_header_v1(&decoded, (uint8 *)image.data, BLCKSZ, disk.data, out.data),
+		CLUSTER_UNDO_HEADER_BLOCKED);
+	UT_ASSERT_EQ(memcmp(out.data, before.data, BLCKSZ), 0);
+	UT_ASSERT_EQ(memcmp(disk.data, before.data, BLCKSZ), 0);
+	((UndoSegmentHeaderData *)disk.data)->tt_slots[TT_SLOTS_PER_SEGMENT - 1].first_undo_block
+		= (UBA)InvalidUba_init;
+	UT_ASSERT(cluster_undo_segment_header_seal(disk.data));
 	UT_ASSERT_EQ(
 		cluster_undo_prepare_header_v1(&decoded, (uint8 *)image.data, BLCKSZ, disk.data, out.data),
 		CLUSTER_UNDO_HEADER_APPLY);

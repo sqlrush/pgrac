@@ -9,6 +9,7 @@
 #include "postgres.h"
 
 #include <setjmp.h>
+#include <sys/stat.h>
 
 #include "access/xact.h"
 #include "cluster/cluster_side_undo.h"
@@ -41,6 +42,10 @@ static uint32 header_locks, header_unlocks;
 static uint32 reads;
 static bool fail_open, fail_write, fail_close, corrupt_post_read;
 static uint32 short_read_number;
+static off_t file_size;
+static bool file_missing, fail_stat;
+static ssize_t first_read;
+static int first_read_errno;
 static jmp_buf panic_jump;
 static PGAlignedBlock operation_pages[8];
 static uint32 operation_header_reads, operation_data_reads;
@@ -95,7 +100,29 @@ fixture_open(const char *path, int flags)
 		errno = ENOENT;
 		return -1;
 	}
+	if (file_missing) {
+		if (!(flags & O_CREAT)) {
+			errno = ENOENT;
+			return -1;
+		}
+		file_missing = false;
+		file_size = 0;
+	}
 	return 42;
+}
+
+static int
+fixture_fstat(int fd, struct stat *st)
+{
+	UT_ASSERT_EQ(fd, 42);
+	if (fail_stat) {
+		errno = EIO;
+		return -1;
+	}
+	memset(st, 0, sizeof(*st));
+	st->st_mode = S_IFREG | 0600;
+	st->st_size = file_size;
+	return 0;
 }
 
 static int
@@ -103,6 +130,7 @@ fixture_extend(int fd, off_t size)
 {
 	UT_ASSERT_EQ(fd, 42);
 	UT_ASSERT_EQ(size, UNDO_SEGMENT_SIZE_BYTES);
+	file_size = size;
 	extends++;
 	return 0;
 }
@@ -114,6 +142,14 @@ fixture_read(int fd, void *buffer, size_t length, off_t offset)
 	UT_ASSERT_EQ(length, BLCKSZ);
 	UT_ASSERT_EQ(offset, 0);
 	reads++;
+	if (reads == 1 && first_read != BLCKSZ) {
+		errno = first_read_errno;
+		if (first_read > 0)
+			memcpy(buffer, disk.data, first_read);
+		return first_read;
+	}
+	if (offset >= file_size)
+		return 0;
 	if (reads == short_read_number)
 		return BLCKSZ - 1;
 	memcpy(buffer, disk.data, length);
@@ -213,6 +249,7 @@ fixture_dir_sync(const char *path, bool isdir)
 #define ensure_undo_instance_subdir(instance_) (mkdirs++)
 #define BasicOpenFile fixture_open
 #define ftruncate fixture_extend
+#define fstat(fd_, st_) fixture_fstat(fd_, st_)
 #undef pg_pread
 #undef pg_pwrite
 #define pg_pread fixture_read
@@ -307,6 +344,10 @@ reset_io(void)
 	reads = 0;
 	fail_open = fail_write = fail_close = corrupt_post_read = false;
 	short_read_number = 0;
+	file_size = UNDO_SEGMENT_SIZE_BYTES;
+	file_missing = fail_stat = false;
+	first_read = BLCKSZ;
+	first_read_errno = 0;
 	operation_header_reads = operation_data_reads = 0;
 	fail_operation_read = drift_operation_header = false;
 }
@@ -1116,7 +1157,7 @@ UT_TEST(test_native_torn_tt32_reuse_requires_empty_identifiable_slots)
 	((UndoSegmentHeaderData *)image.data)->wrap_count = 9;
 	UT_ASSERT(cluster_undo_segment_header_seal(image.data));
 	memcpy(wal.image, image.data, BLCKSZ);
-	for (int fault = 0; fault < 3; fault++) {
+	for (int fault = 0; fault < 6; fault++) {
 		UndoSegmentHeaderData *header = (UndoSegmentHeaderData *)disk.data;
 
 		cluster_undo_segment_make_header_bytes(513, 3, disk.data);
@@ -1125,6 +1166,12 @@ UT_TEST(test_native_torn_tt32_reuse_requires_empty_identifiable_slots)
 			header->tt_slots[47].first_undo_block = uba_encode(513, 1, 47, 0);
 		if (fault == 2)
 			header->tt_slots_count--;
+		if (fault == 3)
+			header->segment_id = 514;
+		if (fault == 4)
+			header->owner_instance = 2;
+		if (fault == 5)
+			header->wrap_count = 7;
 		UT_ASSERT(cluster_undo_segment_header_seal(disk.data));
 		disk.data[BLCKSZ - 1] ^= 1;
 		before = disk;
@@ -1584,6 +1631,167 @@ UT_TEST(test_native_v2_reuse_generation_and_format_are_exact)
 	}
 }
 
+typedef struct ReuseWalFixture {
+	xl_undo_segment_reuse header;
+	char image[BLCKSZ];
+} ReuseWalFixture;
+
+static void
+reuse_generation(PGAlignedBlock *page, bool v2, uint32 generation)
+{
+	if (v2)
+		((UndoSegmentHeaderDataV2 *)page->data)->wrap_count = generation;
+	else
+		((UndoSegmentHeaderData *)page->data)->wrap_count = generation;
+}
+
+static void
+make_reuse_pages(bool v2, ReuseWalFixture *wal)
+{
+	PGAlignedBlock page;
+
+	memset(wal, 0, sizeof(*wal));
+	wal->header.instance = 3;
+	wal->header.segment_id = 513;
+	wal->header.old_generation = 8;
+	wal->header.new_generation = 9;
+	if (v2)
+		UT_ASSERT(cluster_undo_segment_make_header_v2_bytes(513, 3, page.data));
+	else
+		cluster_undo_segment_make_header_bytes(513, 3, page.data);
+	reuse_generation(&page, v2, 9);
+	((PageHeader)page.data)->pd_checksum = pg_checksum_page(page.data, 0);
+	memcpy(wal->image, page.data, BLCKSZ);
+	disk = page;
+	reuse_generation(&disk, v2, 8);
+}
+
+/* Enter through the rmgr with a real WAL image and only the syscalls controlled. */
+static void
+check_reuse_rejected(ReuseWalFixture *wal)
+{
+	PGAlignedBlock before = disk;
+
+	durable = before;
+	UT_ASSERT(!replay_v2_record(XLOG_UNDO_SEGMENT_REUSE, wal, sizeof(*wal)));
+	UT_ASSERT_EQ(reads, 1);
+	UT_ASSERT_EQ(opens, 1);
+	UT_ASSERT_EQ(closes, 1);
+	UT_ASSERT_EQ(extends + writes + syncs + dirsyncs + applies + skips, 0);
+	UT_ASSERT_EQ(header_locks, 1);
+	UT_ASSERT_EQ(header_unlocks, 1);
+	UT_ASSERT(!header_locked);
+	UT_ASSERT(memcmp(disk.data, before.data, BLCKSZ) == 0);
+	UT_ASSERT(memcmp(durable.data, before.data, BLCKSZ) == 0);
+}
+
+UT_TEST(test_reuse_short_error_or_unproved_eof_preserves_retained_page)
+{
+	static const struct {
+		ssize_t nread;
+		int read_errno;
+		off_t size;
+		bool stat_error;
+	} cases[] = {
+		{8191, 0, BLCKSZ, false}, {1, 0, 1, false}, {-1, EIO, BLCKSZ, false},
+		{0, 0, BLCKSZ, false}, {0, EIO, 0, false}, {0, 0, 0, true}
+	};
+
+	for (int v2 = 0; v2 <= 1; v2++)
+		for (size_t i = 0; i < lengthof(cases); i++) {
+			ReuseWalFixture wal;
+			UBA retained = uba_encode(513, 1, 47, 64);
+
+			reset_io();
+			make_reuse_pages(v2, &wal);
+			if (v2)
+				((UndoSegmentHeaderDataV2 *)disk.data)->tt_slots[47].first_undo_block = retained;
+			else
+				((UndoSegmentHeaderData *)disk.data)->tt_slots[47].first_undo_block = retained;
+			((PageHeader)disk.data)->pd_checksum = pg_checksum_page(disk.data, 0);
+			first_read = cases[i].nread;
+			first_read_errno = cases[i].read_errno;
+			file_size = cases[i].size;
+			fail_stat = cases[i].stat_error;
+			check_reuse_rejected(&wal);
+		}
+}
+
+UT_TEST(test_reuse_complete_page_needs_exact_owner_segment_and_layout)
+{
+	for (int v2 = 0; v2 <= 1; v2++)
+		for (int fault = 0; fault < 4; fault++) {
+			ReuseWalFixture wal;
+			UndoSegmentHeaderData *header = (UndoSegmentHeaderData *)disk.data;
+			UBA retained = uba_encode(514, 1, 47, 64);
+
+			reset_io();
+			make_reuse_pages(v2, &wal);
+			if (v2)
+				((UndoSegmentHeaderDataV2 *)disk.data)->tt_slots[47].first_undo_block = retained;
+			else
+				header->tt_slots[47].first_undo_block = retained;
+			if (fault == 0)
+				header->segment_id = 514;
+			else if (fault == 1)
+				header->owner_instance = 2;
+			else if (fault == 2)
+				header->pd_flags = 0;
+			else
+				memset(disk.data, 0, BLCKSZ);
+			if (fault != 3)
+				header->pd_checksum = pg_checksum_page(disk.data, 0);
+			check_reuse_rejected(&wal);
+		}
+}
+
+UT_TEST(test_reuse_checks_every_head_before_overwriting_either_generation)
+{
+	for (int v2 = 0; v2 <= 1; v2++)
+		for (int generation = 8; generation <= 9; generation++)
+			for (int slot = 0; slot < TT_SLOTS_PER_SEGMENT; slot++) {
+				ReuseWalFixture wal;
+				UBA retained = uba_encode(513, 1, slot, 64);
+
+				reset_io();
+				make_reuse_pages(v2, &wal);
+				reuse_generation(&disk, v2, generation);
+				if (v2)
+					((UndoSegmentHeaderDataV2 *)disk.data)->tt_slots[slot].first_undo_block = retained;
+				else
+					((UndoSegmentHeaderData *)disk.data)->tt_slots[slot].first_undo_block = retained;
+				((PageHeader)disk.data)->pd_checksum = pg_checksum_page(disk.data, 0);
+				check_reuse_rejected(&wal);
+			}
+}
+
+UT_TEST(test_reuse_materializes_new_or_empty_file_and_exact_empty_heads)
+{
+	for (int v2 = 0; v2 <= 1; v2++)
+		for (int state = 0; state < 3; state++) {
+			ReuseWalFixture wal;
+
+			reset_io();
+			make_reuse_pages(v2, &wal);
+			((PageHeader)disk.data)->pd_checksum = pg_checksum_page(disk.data, 0);
+			if (state != 0) {
+				file_missing = state == 1;
+				file_size = 0;
+				memset(disk.data, 0, BLCKSZ);
+				errno = EIO; /* A prior syscall's errno is not a read error. */
+			}
+			UT_ASSERT(replay_v2_record(XLOG_UNDO_SEGMENT_REUSE, &wal, sizeof(wal)));
+			UT_ASSERT(!file_missing);
+			UT_ASSERT_EQ(extends, 1);
+			UT_ASSERT_EQ(writes, 1);
+			UT_ASSERT_EQ(syncs, 1);
+			UT_ASSERT_EQ(dirsyncs, 1);
+			UT_ASSERT_EQ(applies, 1);
+			UT_ASSERT(memcmp(disk.data, wal.image, BLCKSZ) == 0);
+			UT_ASSERT(memcmp(durable.data, wal.image, BLCKSZ) == 0);
+		}
+}
+
 UT_TEST(test_native_v2_recycle_keeps_all_full_xids_and_checks_readback)
 {
 	xl_undo_segment_recycle rec = { 0 };
@@ -1922,7 +2130,7 @@ UT_TEST(test_native_old_commit_refuses_new_and_unknown_slot_layout)
 int
 main(void)
 {
-	UT_PLAN(43);
+	UT_PLAN(47);
 	UT_RUN(test_private_recycle_retains_head_in_every_same_generation_state);
 	UT_RUN(test_private_reuse_retains_old_generation_undo_head);
 	UT_RUN(test_private_fresh_segment_image_cannot_publish_an_undo_head);
@@ -1958,6 +2166,10 @@ main(void)
 	UT_RUN(test_native_v2_lifecycle_init_validates_sealed_fresh_template);
 	UT_RUN(test_native_init_cannot_upgrade_or_downgrade_existing_layout);
 	UT_RUN(test_native_v2_reuse_generation_and_format_are_exact);
+	UT_RUN(test_reuse_short_error_or_unproved_eof_preserves_retained_page);
+	UT_RUN(test_reuse_complete_page_needs_exact_owner_segment_and_layout);
+	UT_RUN(test_reuse_checks_every_head_before_overwriting_either_generation);
+	UT_RUN(test_reuse_materializes_new_or_empty_file_and_exact_empty_heads);
 	UT_RUN(test_native_v2_recycle_keeps_all_full_xids_and_checks_readback);
 	UT_RUN(test_prepared_v2_abort_head_prefix_replay_preserves_original_head);
 	UT_RUN(test_operation_v2_native_control_and_exact_ancestry_keep_tt40_identity);

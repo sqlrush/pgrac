@@ -2978,6 +2978,8 @@ side_plan_prepare_header_v2(const RfSideOnlinePlanV1 *plan, uint8 instance,
 		if (op->kind == RF_SIDE_ONLINE_OPERATION_UNDO && op->undo.instance == instance
 			&& op->undo.segment_id == segment_id) {
 			found = true;
+			if (op->undo.kind == CLUSTER_UNDO_KIND_SEGMENT_REUSE && base != NULL && !base_valid)
+				return RF_PAGE_PROOF_DETAIL_SIDE_INCOMPLETE;
 			if (op->undo.kind == CLUSTER_UNDO_KIND_SEGMENT_INIT
 				|| op->undo.kind == CLUSTER_UNDO_KIND_SEGMENT_REUSE) {
 				const UndoSegmentHeaderDataV2 *image = (const UndoSegmentHeaderDataV2 *)seed.data;
@@ -3180,6 +3182,8 @@ side_plan_prepare_undo_header(const RfSideOnlinePlanV1 *plan, uint8 instance, ui
 		if (op->kind == RF_SIDE_ONLINE_OPERATION_UNDO && op->undo.instance == instance
 			&& op->undo.segment_id == segment_id) {
 			found = true;
+			if (op->undo.kind == CLUSTER_UNDO_KIND_SEGMENT_REUSE && base != NULL && !base_valid)
+				return RF_PAGE_PROOF_DETAIL_SIDE_INCOMPLETE;
 			if ((op->undo.kind == CLUSTER_UNDO_KIND_SEGMENT_INIT
 				 || op->undo.kind == CLUSTER_UNDO_KIND_SEGMENT_REUSE)
 				&& first_image == UINT32_MAX)

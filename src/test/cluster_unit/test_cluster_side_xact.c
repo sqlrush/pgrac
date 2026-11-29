@@ -6753,6 +6753,30 @@ UT_TEST(test_reuse_owner_covers_retired_commit_only_after_new_physical_and_tt)
 	UT_ASSERT(rf_side_online_production_owner_init_v1(&owner, &authority, canonical_authority_fresh,
 													  19, true));
 	UT_ASSERT(rf_side_online_production_bind_undo_v1(&owner, &authority));
+	/* A valid prefix in an 8191-byte file cannot stand in for the old block;
+	 * a complete page from the adjacent segment cannot seed the target. */
+	for (int fault = 0; fault < 2; fault++) {
+		PGAlignedBlock wrong = initial;
+		struct stat st;
+		off_t size = fault == 0 ? BLCKSZ - 1 : BLCKSZ;
+
+		if (fault == 1) {
+			UndoSegmentHeaderData *header = (UndoSegmentHeaderData *) wrong.data;
+			header->segment_id = 514;
+			header->tt_slots[47].first_undo_block = uba_encode(514, 1, 47, 64);
+		}
+		UT_ASSERT_EQ(ftruncate(fileno(canonical_file), size), 0);
+		UT_ASSERT_EQ(pwrite(fileno(canonical_file), wrong.data, size, 0), size);
+		UT_ASSERT(rf_side_online_production_apply_v1(plan, &owner) != RF_PAGE_PROOF_DETAIL_OK);
+		UT_ASSERT_EQ(fstat(fileno(canonical_file), &st), 0);
+		UT_ASSERT_EQ(st.st_size, size);
+		UT_ASSERT_EQ(pread(fileno(canonical_file), after.data, size, 0), size);
+		UT_ASSERT(memcmp(wrong.data, after.data, size) == 0);
+		UT_ASSERT_EQ(canonical_writes + canonical_syncs, 0);
+		UT_ASSERT_EQ(prepare_apply.terminal_projection_stores, 0);
+	}
+	UT_ASSERT_EQ(ftruncate(fileno(canonical_file), UNDO_SEGMENT_SIZE_BYTES), 0);
+	UT_ASSERT_EQ(pwrite(fileno(canonical_file), initial.data, BLCKSZ, 0), BLCKSZ);
 	UT_ASSERT_EQ(rf_side_online_production_apply_v1(plan, &owner), RF_PAGE_PROOF_DETAIL_OK);
 	UT_ASSERT_EQ(canonical_writes, 2);
 	UT_ASSERT_EQ(prepare_apply.terminal_projection_stores, 2);
@@ -10836,6 +10860,57 @@ cold_undo_header_record_plan(bool reuse, bool conflict)
 	undo_header_feed(plan, &fake, 500);
 	UT_ASSERT_EQ(rf_side_online_plan_seal_v1(plan), RF_PAGE_PROOF_DETAIL_OK);
 	return plan;
+}
+
+UT_TEST(test_cold_reuse_record_distinguishes_empty_and_short_predecessors)
+{
+	for (int short_page = 0; short_page <= 1; short_page++) {
+		RfSideOnlinePlanV1 *plan = space_online_plan(200);
+		ClusterRecoverySerialGuard guard = { .mode = CLUSTER_RECOVERY_SERIAL_COLD_FORMED };
+		ClusterThreadRecoveryAuthorityV1 authority
+			= { .duty = &canonical_duty, .serial_guard = &guard };
+		RfSideOnlineProductionOwnerV1 owner;
+		RfSideOnlineOperationV1 operation;
+		FakeXactRecord fake;
+		PGAlignedBlock before, after;
+		struct {
+			xl_undo_segment_reuse record;
+			uint8 page[BLCKSZ];
+		} reuse = { 0 };
+		struct stat st;
+		RfPageProofDetailV1 result;
+
+		reuse.record.instance = 3;
+		reuse.record.segment_id = 513;
+		reuse.record.new_generation = 1;
+		cluster_undo_segment_make_header_bytes(513, 3, (char *)reuse.page);
+		((UndoSegmentHeaderData *)reuse.page)->wrap_count = 1;
+		make_projection_record(&fake, RM_CLUSTER_UNDO_ID, XLOG_UNDO_SEGMENT_REUSE, &reuse,
+							   sizeof(reuse));
+		undo_header_feed(plan, &fake, 100);
+		UT_ASSERT_EQ(rf_side_online_plan_seal_v1(plan), RF_PAGE_PROOF_DETAIL_OK);
+		UT_ASSERT(rf_side_online_plan_operation_v1(plan, 0, &operation));
+		cold_undo_block_record_open(&before, &owner, &authority);
+		UT_ASSERT_EQ(ftruncate(fileno(canonical_file), short_page ? BLCKSZ - 1 : 0), 0);
+		result = rf_side_online_production_apply_record_v1(plan, 0, &operation.identity, &owner);
+		UT_ASSERT_EQ(fstat(fileno(canonical_file), &st), 0);
+		if (short_page) {
+			UT_ASSERT_NE(result, RF_PAGE_PROOF_DETAIL_OK);
+			UT_ASSERT_EQ(st.st_size, BLCKSZ - 1);
+			UT_ASSERT_EQ(canonical_writes + canonical_syncs, 0);
+			UT_ASSERT_EQ(pread(fileno(canonical_file), after.data, BLCKSZ, 0), BLCKSZ - 1);
+			UT_ASSERT(memcmp(after.data, before.data, BLCKSZ - 1) == 0);
+		} else {
+			UT_ASSERT_EQ(result, RF_PAGE_PROOF_DETAIL_OK);
+			UT_ASSERT_EQ(st.st_size, UNDO_SEGMENT_SIZE_BYTES);
+			UT_ASSERT_EQ(canonical_writes, 1);
+			UT_ASSERT_EQ(pread(fileno(canonical_file), after.data, BLCKSZ, 0), BLCKSZ);
+			UT_ASSERT(cluster_undo_segment_header_seal((char *)reuse.page));
+			UT_ASSERT(memcmp(after.data, reuse.page, BLCKSZ) == 0);
+		}
+		cold_undo_block_record_close(&owner);
+		rf_side_online_plan_destroy_v1(&plan);
+	}
 }
 
 UT_TEST(test_cold_header_record_keeps_prefix_and_does_not_install_future_data)
@@ -15085,7 +15160,7 @@ main(void)
 		return ut_failed_count != 0;
 	}
 #ifdef TEST_CLUSTER_SIDE_NATIVE_CLOG_OWNER
-	UT_PLAN(258);
+	UT_PLAN(259);
 #else
 	UT_PLAN(254);
 #endif
@@ -15145,6 +15220,7 @@ main(void)
 	UT_RUN(test_cold_head_record_io_and_postwrite_drift_never_complete);
 	UT_RUN(test_cold_header_full_image_materializes_only_its_prefix);
 	UT_RUN(test_cold_header_identical_record_sync_failure_is_not_success);
+	UT_RUN(test_cold_reuse_record_distinguishes_empty_and_short_predecessors);
 	UT_RUN(test_cold_header_record_keeps_prefix_and_does_not_install_future_data);
 	UT_RUN(test_cold_header_record_refuses_ahead_missing_base_and_full_source_conflict);
 	UT_RUN(test_cold_header_record_io_failure_keeps_source_incomplete);
