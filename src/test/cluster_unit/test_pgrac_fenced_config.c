@@ -530,13 +530,14 @@ append_signed_node(char *raw, size_t capacity, unsigned node, EVP_PKEY *key,
 }
 
 static void
-two_node_fixture(char *raw, size_t capacity, const char *second_profile)
+two_node_fixture(char *raw, size_t capacity, unsigned provider, const char *first_profile,
+				 unsigned second_node, const char *second_profile)
 {
 	const uint8 synthetic_seed[32] = { 0x7a };
 	EVP_PKEY *key = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, synthetic_seed, 32);
 	uint8 public_key[32];
 	size_t length = sizeof(public_key);
-	char public_hex[65], temporary[8192];
+	char public_hex[65], temporary[8192], provider_field[32];
 	PgracFencedConfigV1 source;
 	char *at;
 	if (!key || EVP_PKEY_get_raw_public_key(key, public_key, &length) != 1 || length != 32
@@ -554,9 +555,11 @@ two_node_fixture(char *raw, size_t capacity, const char *second_profile)
 	if (at == NULL || (size_t)(at - temporary) >= capacity)
 		abort();
 	*at = '\0';
-	strcpy(raw, temporary);
-	append_signed_node(raw, capacity, 2, key, &source.nodes[2], "pre2-kvm-gfs2-v1");
-	append_signed_node(raw, capacity, 3, key, &source.nodes[2], second_profile);
+	snprintf(provider_field, sizeof(provider_field), "provider_id=%u\n", provider);
+	if (!replace_config_field(temporary, "provider_id=257\n", provider_field, raw, capacity))
+		abort();
+	append_signed_node(raw, capacity, 2, key, &source.nodes[2], first_profile);
+	append_signed_node(raw, capacity, second_node, key, &source.nodes[2], second_profile);
 	EVP_PKEY_free(key);
 }
 #endif
@@ -568,7 +571,7 @@ UT_TEST(test_native_config_unique_names_across_valid_signed_nodes)
 	PgracFencedConfigV1 config;
 	PgracFencedCibPolicy policy, zero = { 0 };
 	PgracFencedCibNode nodes[2];
-	two_node_fixture(raw, sizeof(raw), "pre2-kvm-gfs2-v1");
+	two_node_fixture(raw, sizeof(raw), 257, "pre2-kvm-gfs2-v1", 3, "pre2-kvm-gfs2-v1");
 	UT_ASSERT_EQ(pgrac_fenced_config_parse((const uint8 *)raw, strlen(raw), &config),
 				 PGRAC_FENCED_CONFIG_OK);
 	UT_ASSERT(pgrac_fenced_config_cib_policy(&config, &policy, nodes, 2));
@@ -594,7 +597,7 @@ UT_TEST(test_libvirt_config_rejects_other_signed_profiles)
 	PgracFencedConfigV1 config;
 
 	for (size_t i = 0; i < lengthof(profiles); i++) {
-		two_node_fixture(raw, sizeof(raw), profiles[i]);
+		two_node_fixture(raw, sizeof(raw), 257, "pre2-kvm-gfs2-v1", 3, profiles[i]);
 		UT_ASSERT_EQ(pgrac_fenced_config_parse((const uint8 *)raw, strlen(raw), &config),
 					 PGRAC_FENCED_CONFIG_VALUE_INVALID);
 		UT_ASSERT_EQ(config.node_count, 0);
@@ -602,10 +605,107 @@ UT_TEST(test_libvirt_config_rejects_other_signed_profiles)
 #endif
 }
 
+UT_TEST(test_lima_id_is_v2_only)
+{
+	char raw[sizeof(valid_config) + 8];
+	PgracFencedConfigV1 config;
+	uint8 digest[32], zero[32] = { 0 };
+
+	UT_ASSERT(replace_config_field(valid_config, "provider_id=0", "provider_id=258", raw,
+								   sizeof(raw)));
+	UT_ASSERT_EQ(pgrac_fenced_config_parse((const uint8 *)raw, strlen(raw), &config),
+				 PGRAC_FENCED_CONFIG_VALUE_INVALID);
+	UT_ASSERT_EQ(config.node_count, 0);
+	UT_ASSERT_EQ(pgrac_fenced_config_parse_v1((const uint8 *)valid_config, strlen(valid_config),
+											  &config), PGRAC_FENCED_CONFIG_OK);
+	config.provider_id = 258;
+	UT_ASSERT(!pgrac_fenced_config_protected_set_digest(&config, 0, digest));
+	UT_ASSERT(memcmp(digest, zero, sizeof(zero)) == 0);
+}
+
+UT_TEST(test_lima_config_binds_signed_node_without_operational_authority)
+{
+#ifdef USE_OPENSSL
+	const char *lima = "pre2-lima-gfs2-v1";
+	char raw[16384];
+	PgracFencedConfigV1 config;
+	PgracFencedCibPolicy policy;
+	PgracFencedCibNode nodes[2];
+	uint8 digest[32];
+
+	two_node_fixture(raw, sizeof(raw), 258, lima, 3, lima);
+	UT_ASSERT_EQ(pgrac_fenced_config_parse((const uint8 *)raw, strlen(raw), &config),
+				 PGRAC_FENCED_CONFIG_OK);
+	UT_ASSERT_EQ(config.provider_id, 258);
+	UT_ASSERT_EQ(config.node_count, 2);
+	for (unsigned node = 2; node <= 3; node++) {
+		UT_ASSERT(config.nodes[node].present);
+		UT_ASSERT_EQ(config.nodes[node].target_uuid[0], node + 3);
+		UT_ASSERT_EQ(pgrac_fenced_config_libvirt_route_count(&config, node), 0);
+		UT_ASSERT(!pgrac_fenced_config_protected_set_digest(&config, node, digest));
+	}
+	UT_ASSERT(!pgrac_fenced_config_cib_policy(&config, &policy, nodes, lengthof(nodes)));
+	UT_ASSERT_EQ(policy.node_count, 0);
+#endif
+}
+
+UT_TEST(test_lima_config_rejects_mixed_profiles_and_rebound_nodes)
+{
+#ifdef USE_OPENSSL
+	const char *lima = "pre2-lima-gfs2-v1";
+	const char *const wrong_profiles[] = {
+		"pre2-kvm-gfs2-v1", "pacemaker-lima-v1", "pre2-lima-gfs2-v1-extra"
+	};
+	const char *const changes[][2] = {
+		{ "node.3.target_uuid=06", "node.3.target_uuid=07" },
+		{ "storage_uuid=02", "storage_uuid=03" },
+		{ "mapping_generation=7", "mapping_generation=8" },
+		{ "provider_id=258", "provider_id=257" }
+	};
+	char raw[16384], changed[16384];
+	PgracFencedConfigV1 config;
+	size_t last;
+
+	for (unsigned n = 0; n < lengthof(wrong_profiles); n++) {
+		two_node_fixture(raw, sizeof(raw), 258, lima, 3, wrong_profiles[n]);
+		UT_ASSERT_EQ(pgrac_fenced_config_parse((const uint8 *)raw, strlen(raw), &config),
+					 PGRAC_FENCED_CONFIG_VALUE_INVALID);
+		UT_ASSERT_EQ(config.node_count, 0);
+		UT_ASSERT(!config.nodes[2].present);
+	}
+	two_node_fixture(raw, sizeof(raw), 258, lima, 4, lima);
+	UT_ASSERT_EQ(pgrac_fenced_config_parse((const uint8 *)raw, strlen(raw), &config),
+				 PGRAC_FENCED_CONFIG_VALUE_INVALID);
+	two_node_fixture(raw, sizeof(raw), 257, "pre2-kvm-gfs2-v1", 4, "pre2-kvm-gfs2-v1");
+	UT_ASSERT_EQ(pgrac_fenced_config_parse((const uint8 *)raw, strlen(raw), &config),
+				 PGRAC_FENCED_CONFIG_OK);
+
+	two_node_fixture(raw, sizeof(raw), 258, lima, 3, lima);
+	for (unsigned n = 0; n < lengthof(changes); n++) {
+		UT_ASSERT(replace_config_field(raw, changes[n][0], changes[n][1], changed,
+									   sizeof(changed)));
+		UT_ASSERT_EQ(pgrac_fenced_config_parse((const uint8 *)changed, strlen(changed), &config),
+					 PGRAC_FENCED_CONFIG_VALUE_INVALID);
+		UT_ASSERT_EQ(config.node_count, 0);
+	}
+	/* Move the whole first stanza while preserving its signed packet and guest UUID. */
+	strcpy(changed, raw);
+	for (char *key = changed; (key = strstr(key, "node.2.")) != NULL; key += 7)
+		key[5] = '1';
+	UT_ASSERT_EQ(pgrac_fenced_config_parse((const uint8 *)changed, strlen(changed), &config),
+				 PGRAC_FENCED_CONFIG_VALUE_INVALID);
+	last = strlen(raw) - 2; /* last signature nibble before the newline */
+	raw[last] = raw[last] == '0' ? '1' : '0';
+	UT_ASSERT_EQ(pgrac_fenced_config_parse((const uint8 *)raw, strlen(raw), &config),
+				 PGRAC_FENCED_CONFIG_VALUE_INVALID);
+	UT_ASSERT_EQ(config.node_count, 0);
+#endif
+}
+
 int
 main(void)
 {
-	UT_PLAN(16);
+	UT_PLAN(19);
 	UT_RUN(test_config_accepts_exact_canonical_provider_zero);
 	UT_RUN(test_config_rejects_noncanonical_numeric_and_hex);
 	UT_RUN(test_config_rejects_reorder_unknown_blank_and_missing_lf);
@@ -622,6 +722,9 @@ main(void)
 	UT_RUN(test_native_policy_change_requires_config_generation);
 	UT_RUN(test_native_config_unique_names_across_valid_signed_nodes);
 	UT_RUN(test_libvirt_config_rejects_other_signed_profiles);
+	UT_RUN(test_lima_id_is_v2_only);
+	UT_RUN(test_lima_config_binds_signed_node_without_operational_authority);
+	UT_RUN(test_lima_config_rejects_mixed_profiles_and_rebound_nodes);
 	UT_DONE();
 
 	return ut_failed_count == 0 ? 0 : 1;
