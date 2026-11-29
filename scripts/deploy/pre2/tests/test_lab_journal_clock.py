@@ -1,0 +1,150 @@
+"""Exercise the journal clock observer without a VM or network transport."""
+import copy
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import capture_lab_journal_clock as clock
+
+
+TOOL = Path(clock.__file__)
+BOOT = "11" * 16
+HOST_BOOT = "22" * 16
+ENTRY = {"_HOSTNAME": "node2", "_BOOT_ID": BOOT, "__MONOTONIC_TIMESTAMP": "7"}
+
+
+def anchor(start, end, lo, hi, nonce):
+    return {
+        "collector": {"hostname": "mac", "boot": HOST_BOOT, "monotonic_offset_ns": 0},
+        "expected": {"hostname": "node2", "boot": BOOT},
+        "send_ns": start, "receive_ns": end, "wall_ns": 20000,
+        "challenge": nonce,
+        "stamp": {"hostname": "node2", "boot": BOOT, "challenge": nonce,
+                  "monotonic_offset_ns": 0,
+                  "lo_ns": lo, "hi_ns": hi, "wall_ns": 90000},
+    }
+
+
+class JournalClock(unittest.TestCase):
+    def setUp(self):
+        self.first = anchor(100, 1000, 4000, 4999, "33" * 16)
+        self.last = anchor(2000, 9000, 8000, 8999, "44" * 16)
+
+    def test_conservative_bounds_despite_wall_step(self):
+        self.last["wall_ns"] = self.last["stamp"]["wall_ns"] = 1
+        self.assertEqual(clock.receipt_bounds(ENTRY, self.first, self.last),
+                         {"collector": self.first["collector"],
+                          "lower_ns": 100, "upper_ns": 9000})
+
+    def test_loss_identity_replay_or_overlap_cannot_bound(self):
+        for field, value in (
+                (("collector", "boot"), "55" * 16),
+                (("collector", "hostname"), "other"),
+                (("stamp", "boot"), "55" * 16), (("stamp", "hostname"), "other"),
+                (("stamp", "challenge"), self.first["challenge"]),
+                (("stamp", "lo_ns"), 7999), (("stamp", "lo_ns"), 9000),
+                (("send_ns",), 999), (("receive_ns",), 1999),
+                (("stamp", "hi_ns"), True)):
+            last = copy.deepcopy(self.last)
+            target = last[field[0]] if len(field) == 2 else last
+            target[field[-1]] = value
+            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                clock.receipt_bounds(ENTRY, self.first, last)
+        for last in (None, {}, self.first):
+            with self.assertRaises(ValueError):
+                clock.receipt_bounds(ENTRY, self.first, last)
+        self.first["stamp"]["hi_ns"] = 7000
+        with self.assertRaises(ValueError):
+            clock.receipt_bounds(ENTRY, self.first, self.last)
+
+    def test_shifted_or_unknown_clock_domains(self):
+        for which in ("collector", "stamp"):
+            for offset in (None, 100000000, False):
+                last = copy.deepcopy(self.last)
+                last[which]["monotonic_offset_ns"] = offset
+                with self.subTest(which=which, offset=offset), self.assertRaises(ValueError):
+                    clock.receipt_bounds(ENTRY, self.first, last)
+
+    def test_linux_time_namespace_offset_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "ns").mkdir()
+            active = root / "ns/time"
+            children = root / "ns/time_for_children"
+            active.symlink_to("time:[1]")
+            children.symlink_to("time:[1]")
+            offsets = root / "timens_offsets"
+            offsets.write_text("monotonic    0     0\nboottime 7 0\n")
+            self.assertEqual(clock.linux_monotonic_offset(root), 0)
+            for body in ("", "monotonic 1 0", "monotonic 0 0\nmonotonic 0 0"):
+                offsets.write_text(body)
+                with self.assertRaises(ValueError):
+                    clock.linux_monotonic_offset(root)
+            offsets.write_text("monotonic 0 0")
+            children.unlink()
+            children.symlink_to("time:[2]")
+            with self.assertRaises(ValueError):
+                clock.linux_monotonic_offset(root)
+
+    def test_wall_only_malformed_or_other_journal_identity(self):
+        for entry in ({"wall_utc": "2026-10-10T08:06:26Z"},
+                      dict(ENTRY, _HOSTNAME="node3"), dict(ENTRY, _BOOT_ID="ab" * 16),
+                      dict(ENTRY, _BOOT_ID=[BOOT, BOOT]),
+                      dict(ENTRY, __MONOTONIC_TIMESTAMP=True),
+                      dict(ENTRY, __MONOTONIC_TIMESTAMP="-1")):
+            with self.subTest(entry=entry), self.assertRaises(ValueError):
+                clock.receipt_bounds(entry, self.first, self.last)
+        with self.assertRaises(ValueError):
+            clock.decode('{"_BOOT_ID":"old","_BOOT_ID":"new"}')
+
+    def test_real_local_process_roundtrip_and_cli(self):
+        ident = clock.identity()
+        command = [sys.executable, "-B", str(TOOL), "sample", ident["hostname"],
+                   ident["boot"], "--", sys.executable, "-B", str(TOOL), "stamp"]
+        with tempfile.TemporaryDirectory() as tmp:
+            before, after = [Path(tmp) / n for n in ("before.json", "after.json")]
+            before.write_bytes(subprocess.check_output(command))
+            event_ns = clock.monotonic_ns()
+            entry = {"_HOSTNAME": ident["hostname"], "_BOOT_ID": ident["boot"],
+                     "__MONOTONIC_TIMESTAMP": str(event_ns // 1000)}
+            after.write_bytes(subprocess.check_output(command))
+            result = subprocess.run([sys.executable, "-B", str(TOOL), "bound",
+                                     str(before), str(after)], input=json.dumps(entry),
+                                    text=True, capture_output=True, check=True)
+            bounds = json.loads(result.stdout)
+            self.assertLess(bounds["lower_ns"], event_ns)
+            self.assertGreater(bounds["upper_ns"], event_ns)
+
+    def test_failed_capture_keeps_timed_attempt_without_an_anchor(self):
+        ident = clock.identity()
+        cmd = [sys.executable, "-B", str(TOOL), "sample", ident["hostname"],
+               ident["boot"], "--", sys.executable, "-c", "raise SystemExit(9)"]
+        attempt = subprocess.run(cmd, capture_output=True, text=True)
+        self.assertEqual(attempt.returncode, 1)
+        row = json.loads(attempt.stdout)
+        self.assertEqual(row["status"], "UNKNOWN")
+        self.assertEqual(row["expected"], clock.node(ident))
+        self.assertEqual(row["collector"], ident)
+        self.assertLessEqual(row["send_ns"], row["receive_ns"])
+        self.assertNotIn("stamp", row)
+        self.assertNotIn("SystemExit", row["reason"])
+
+    def test_stale_child_reply_and_transport_failure(self):
+        ident = {"hostname": "node2", "boot": BOOT}
+        print_old = "import sys; sys.stdin.read(); print(" + repr(
+            json.dumps(self.first["stamp"])) + ")"
+        for args in ([sys.executable, "-c", print_old],
+                     [sys.executable, "-c", "raise SystemExit(1)"]):
+            with self.assertRaises((ValueError, subprocess.SubprocessError)):
+                clock.sample(ident, args, timeout=3)
+        actual = clock.identity()
+        with self.assertRaises(ValueError):
+            clock.sample(dict(actual, boot="55" * 16),
+                         [sys.executable, "-B", str(TOOL), "stamp"], timeout=3)
+
+
+if __name__ == "__main__":
+    unittest.main()
