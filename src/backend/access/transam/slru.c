@@ -1576,23 +1576,13 @@ SlruReadClogPage(SlruCtl ctl, int slotno, int pageno, int fd,
 	LWLockRelease(shared->ControlLock);
 	PG_TRY();
 	{
+		struct stat held;
+
 		pgstat_report_wait_start(WAIT_EVENT_SLRU_READ);
 		ok = cluster_clog_storage_read_page_v2(fd, &binding, pageno, &observed,
 												payload.data, BLCKSZ);
-		/* A valid frame can also come from a replaced segment. Check the
-		 * selected name while the native borrow and the slot I/O lock still
-		 * protect the read. Keep filesystem calls outside ControlLock. */
 		if (ok && borrow != NULL)
-		{
-			char		path[MAXPGPATH];
-			struct stat held;
-			struct stat named;
-
-			SlruFileName(ctl, path, binding.segment);
-			ok = fstat(fd, &held) == 0 && lstat(path, &named) == 0 &&
-				S_ISREG(named.st_mode) && held.st_dev == named.st_dev &&
-				held.st_ino == named.st_ino;
-		}
+			ok = fstat(fd, &held) == 0;
 		pgstat_report_wait_end();
 		LWLockAcquire(shared->ControlLock, LW_EXCLUSIVE);
 		control_reacquired = true;
@@ -1605,6 +1595,17 @@ SlruReadClogPage(SlruCtl ctl, int slotno, int pageno, int fd,
 		if (ok && borrow != NULL)
 			ok = ctl->clog_native_current(borrow);
 #endif
+		/* The name can be replaced while waiting for ControlLock even if the
+		 * borrow is still current. Check it against the open file at install. */
+		if (ok && borrow != NULL)
+		{
+			char		path[MAXPGPATH];
+			struct stat named;
+
+			SlruFileName(ctl, path, binding.segment);
+			ok = lstat(path, &named) == 0 && S_ISREG(named.st_mode) &&
+				held.st_dev == named.st_dev && held.st_ino == named.st_ino;
+		}
 	}
 	PG_CATCH();
 	{

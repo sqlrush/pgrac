@@ -211,7 +211,18 @@ UT_TEST(native_read_rechecks_original_borrow_before_install)
 	close(borrowed);
 }
 
-UT_TEST(native_read_rechecks_named_file_before_install)
+static void
+replace_file_on_control_reacquire(void)
+{
+	UT_ASSERT(!control_held && io_held && native_borrows == 1);
+	UT_ASSERT_EQ(states[0], SLRU_PAGE_READ_IN_PROGRESS);
+	UT_ASSERT_EQ(reads, 3);
+	fixture_control_reacquire = NULL;
+	UT_ASSERT_EQ(rename(replacement_path, filename), 0);
+}
+
+static void
+check_replaced_native_file(bool on_reacquire)
 {
 	uint8 header[CLUSTER_CLOG_FILE_HEADER_BYTES];
 	uint8 frame[CLUSTER_CLOG_FRAME_BYTES];
@@ -230,8 +241,12 @@ UT_TEST(native_read_rechecks_named_file_before_install)
 	UT_ASSERT_EQ(pwrite(fd, header, sizeof(header), 0), sizeof(header));
 	UT_ASSERT_EQ(pwrite(fd, frame, sizeof(frame), sizeof(header) + 3 * sizeof(frame)), sizeof(frame));
 	UT_ASSERT_EQ(close(fd), 0);
-	managed_read_hook = replace_file_at_last_read;
+	if (on_reacquire)
+		fixture_control_reacquire = replace_file_on_control_reacquire;
+	else
+		managed_read_hook = replace_file_at_last_read;
 	expect_refused_install();
+	UT_ASSERT(fixture_control_reacquire == NULL);
 	managed_read_hook = NULL;
 	UT_ASSERT(!native_status_raises(true));
 	UT_ASSERT_EQ(reads, 6);
@@ -239,7 +254,19 @@ UT_TEST(native_read_rechecks_named_file_before_install)
 	/* The second xid was IN_PROGRESS in the replaced file. */
 	UT_ASSERT_EQ(TransactionIdGetStatus(98305, &lsn), TRANSACTION_STATUS_COMMITTED);
 	UT_ASSERT_EQ(reads, 6);
+	UT_ASSERT_EQ(native_opens, 2);
+	UT_ASSERT_EQ(native_borrows, 0);
 	close(borrowed);
+}
+
+UT_TEST(native_read_rechecks_named_file_before_install)
+{
+	check_replaced_native_file(false);
+}
+
+UT_TEST(native_read_rejects_replacement_during_control_lock_wait)
+{
+	check_replaced_native_file(true);
 }
 
 UT_TEST(native_unknown_missing_and_stale_refuse_before_status_effects)
@@ -566,7 +593,7 @@ int NATIVE_CLOG_IO_MAIN(void)
 	strlcpy(directory, "/tmp/pgrac-clog-native-XXXXXX", sizeof(directory));
 	if (mkdtemp(directory) == NULL) abort();
 	snprintf(filename, sizeof(filename), "%s/0000", directory);
-	UT_PLAN(21);
+	UT_PLAN(22);
 	UT_RUN(native_status_reads_selected_managed_cache);
 	UT_RUN(native_status_update_keeps_managed_birth_and_wal_writer);
 	UT_RUN(native_status_miss_loads_complete_frame_not_file_header);
@@ -588,6 +615,7 @@ int NATIVE_CLOG_IO_MAIN(void)
 	UT_RUN(native_open_gap_waits_for_original_writer_success_or_failure);
 	UT_RUN(native_read_rechecks_original_borrow_before_install);
 	UT_RUN(native_read_rechecks_named_file_before_install);
+	UT_RUN(native_read_rejects_replacement_during_control_lock_wait);
 	unlink(filename); rmdir(directory);
 	UT_DONE(); return ut_failed_count != 0;
 }

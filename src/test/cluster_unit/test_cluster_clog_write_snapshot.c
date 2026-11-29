@@ -44,6 +44,7 @@ static LWLockMode probe_prehistory_mode;
 #endif
 static bool fixture_io_wait_mode;
 static void (*fixture_io_wait) (void);
+static void (*fixture_control_reacquire) (void);
 static bool queue_full;
 static unsigned writes, flushes, closes, syncs, queues, stats_writes;
 static FileTag queued_tag;
@@ -121,6 +122,8 @@ LWLockAcquire(LWLock *lock, LWLockMode mode)
 	UT_ASSERT(mode == LW_EXCLUSIVE || mode == LW_SHARED);
 	if (lock == &control) {
 		UT_ASSERT(!control_held);
+		if (io_held && fixture_control_reacquire != NULL)
+			fixture_control_reacquire();
 		control_held = true;
 	} else {
 		UT_ASSERT(lock == &locks[0].lock);
@@ -361,6 +364,7 @@ reset(SyncRequestHandler handler)
 	control_held = true;
 	io_held = inject_update = fail_write = short_write = fail_sync = queue_full = false;
 	fixture_io_wait_mode = false; fixture_io_wait = NULL;
+	fixture_control_reacquire = NULL;
 	writes = flushes = closes = syncs = queues = stats_writes = event_count = 0;
 	written_offset = -1;
 	written_length = 0;
