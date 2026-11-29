@@ -96,6 +96,11 @@ separately and are the only exception. The client writes each original error
 as soon as it receives it, including an UPDATE failure before ROLLBACK starts.
 A cleanup error gets its own record. For a crash cycle, the judge matches a
 libpq transport EOF to a successful SIGKILL on the same member and backend PID.
+Both ends must identify the same process generation. The client samples the
+local kernel start value at connect and confirms it with a subsequent successful
+command on that connection. The native signal receipt carries the start value
+checked against the pinned pidfd. A missing or different generation leaves the
+disconnect subject to ordinary error classification, including for old logs.
 The connection must predate the signal and the error must follow it, using the
 driver's monotonic clock. The signal receipts are in `load.json`. A failed
 CONNECT has no established backend identity and is judged as an ordinary error,

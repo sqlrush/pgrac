@@ -10,7 +10,7 @@ import re
 import threading
 from typing import Callable, Dict, List, Optional, Sequence, Set
 
-from p0_longrun_load import Endpoint
+from p0_longrun_load import Endpoint, SignalNotice
 from p0_longrun_pq import Result
 
 
@@ -47,6 +47,7 @@ class FakeServer:
 class FakeConnection:
     def __init__(self, server: FakeServer, endpoint: Endpoint) -> None:
         self.server, self.endpoint = server, endpoint
+        self.backend_start = 17
         self.backend_pid: Optional[int] = None
         self.pending: Optional[int] = None
         self.failed = False
@@ -196,11 +197,11 @@ class FakeProvider:
     def stop(self) -> Dict[str, object]:
         return self.call('stop', False)
 
-    def crash(self, sent: Callable[[int, int, bool], None]) -> Dict[str, object]:
+    def crash(self, sent: SignalNotice) -> Dict[str, object]:
         postmasters = [5000 + m['id'] for m in self.members]
         for member, pid in zip(self.members, postmasters):
-            sent(member['id'], pid, True)
-            sent(member['id'], 4000 + member['id'], False)
+            sent(member['id'], pid, True, 11)
+            sent(member['id'], 4000 + member['id'], False, 17)
         self.server.down.set()
         self.running = False
         return dict(signal='SIGKILL', postmasters=postmasters, processes=2 * len(self.members))

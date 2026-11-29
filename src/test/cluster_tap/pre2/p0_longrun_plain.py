@@ -16,7 +16,8 @@ import time
 from typing import Callable, Dict, List, Optional, Sequence
 
 from p0_longrun_cluster import ProviderError, query_one
-from p0_longrun_load import Endpoint
+from p0_longrun_load import Endpoint, SignalNotice
+from p0_longrun_process import process_start
 from p0_longrun_pq import quote_conninfo
 
 
@@ -94,7 +95,7 @@ class PlainProvider:
             raise ProviderError('postmaster.pid survived the normal stop')
         return dict(all_processes_exited=True, final_checkpoint=True, closed_writers=1)
 
-    def crash(self, sent: Callable[[int, int, bool], None]) -> Dict[str, object]:
+    def crash(self, sent: SignalNotice) -> Dict[str, object]:
         """SIGKILL the postmaster and all of its children."""
         postmaster = int((self.data / 'postmaster.pid').read_text().splitlines()[0])
         table = subprocess.run(['ps', '-axo', 'pid=,ppid='], text=True, capture_output=True,
@@ -104,11 +105,15 @@ class PlainProvider:
         victims = [postmaster] + [pid for pid, parent in parents.items() if parent == postmaster]
         started = time.time()
         for pid in victims:
+            birth = process_start(pid)
             try:
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
                 continue
-            sent(0, pid, pid == postmaster)
+            # kill(2) takes a PID rather than a pidfd. Credit only a generation
+            # observed on both sides of the successful system call.
+            confirmed = birth if birth is not None and process_start(pid) == birth else None
+            sent(0, pid, pid == postmaster, confirmed)
         deadline = time.monotonic() + 30
         while True:
             alive = []

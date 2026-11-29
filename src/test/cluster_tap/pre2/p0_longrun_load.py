@@ -14,6 +14,8 @@ import threading
 import time
 from typing import Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
+SignalNotice = Callable[[int, int, bool, Optional[int]], None]
+
 TABLE = 'lab.stop_load'
 COMMITTED, ABORTED, COMMIT_FAILED, IN_DOUBT, ANOMALY = 'C', 'E', 'F', 'U', 'Z'
 
@@ -101,7 +103,7 @@ EOF_MESSAGES = (
 
 
 def signalled_disconnect(event: Mapping[str, object],
-                         backend_signals: Mapping[Tuple[int, int], int]) -> bool:
+                         backend_signals: Mapping[Tuple[int, int], Mapping[str, object]]) -> bool:
     """Only a transport loss on an existing session of the signalled backend qualifies."""
     if (event.get('phase') != 'load' or event.get('stage') not in ('BEGIN', 'UPDATE', 'COMMIT', 'ROLLBACK')
             or event.get('connection_lost') is not True or event.get('severity') != 'CONNECTION'
@@ -112,8 +114,12 @@ def signalled_disconnect(event: Mapping[str, object],
     connected, observed = event.get('connected_ns'), event.get('observed_ns')
     if any(type(v) is not int for v in (node, pid, connected, observed)):
         return False
-    sent = backend_signals.get((node, pid))
-    return sent is not None and 0 < connected < sent < observed
+    receipt = backend_signals.get((node, pid))
+    birth = event.get('backend_start')
+    if (receipt is None or type(birth) is not int or birth <= 0
+            or type(receipt.get('backend_start')) is not int or receipt['backend_start'] != birth):
+        return False
+    return 0 < connected < receipt['sent_ns'] < observed
 
 
 class Worker(threading.Thread):
@@ -170,7 +176,8 @@ class Worker(threading.Thread):
         observed = result.observed_ns or time.monotonic_ns()
         event = client_event(self.endpoint.node, self.index, self.phase, stage, result,
                              self.conn.backend_pid, self.activity[1])
-        self.emit(dict(event, observed_ns=observed, connected_ns=self.connected_ns))
+        self.emit(dict(event, observed_ns=observed, connected_ns=self.connected_ns,
+                       backend_start=getattr(self.conn, 'backend_start', None)))
 
     def run(self) -> None:
         try:
@@ -220,7 +227,7 @@ def run_load(endpoints: Sequence[Endpoint], clients_per_node: int, seconds: floa
              on_progress: Callable[[Dict[str, object]], None],
              grace_seconds: float = 60.0, stall_abort_seconds: float = 300.0,
              progress_seconds: float = 10.0, base_seed: int = 4180,
-             crash: Optional[Callable[[Callable[[int, int, bool], None]], dict]] = None) -> LoadResult:
+             crash: Optional[Callable[[SignalNotice], dict]] = None) -> LoadResult:
     """Run the workload for the requested time. crash, when given, is called
     at the end of that time while every client is still running."""
     stop = threading.Event()
@@ -233,15 +240,15 @@ def run_load(endpoints: Sequence[Endpoint], clients_per_node: int, seconds: floa
     accepting_events = True
     evidence_error: Optional[Exception] = None
 
-    def sent(node: int, pid: int, postmaster: bool) -> None:
+    def sent(node: int, pid: int, postmaster: bool, backend_start: Optional[int]) -> None:
         # Called only after the OS accepted SIGKILL for this exact process.
         with signal_lock:
-            when = time.monotonic_ns()
-            targets.append(dict(node=node, pid=pid, sent_ns=when))
+            receipt = dict(node=node, pid=pid, sent_ns=time.monotonic_ns(), backend_start=backend_start)
+            targets.append(receipt)
             if postmaster:
                 postmaster_signalled[node].set()
             else:
-                backend_signals[node, pid] = when
+                backend_signals[node, pid] = receipt
 
     def emit(event: Dict[str, object]) -> None:
         nonlocal evidence_error

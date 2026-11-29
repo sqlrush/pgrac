@@ -101,16 +101,16 @@ def finish(run: Path, allow: Optional[Path]) -> int:
     return 0 if result['verdict'] in ('PASS', 'SELFTEST_OK') else 1
 
 
-def connector(install: Path):
+def connector(install: Path, track_generation: bool = False):
     library = pq.load(pq.find_library(install))
-    return lambda endpoint: pq.Connection(library, endpoint.conninfo)
+    return lambda endpoint: pq.Connection(library, endpoint.conninfo, track_generation)
 
 
 def command_cycle(args: argparse.Namespace) -> int:
     """One native cycle as the unprivileged database user (internal)."""
     spec = json.loads(Path(args.spec).read_text())
     root = Path(spec['cycle_root'])
-    connect = connector(Path(spec['install']))
+    connect = connector(Path(spec['install']), spec['crash'])
     provider = CohortProvider(spec['layout'], Path(spec['install']) / 'bin',
                               Path(spec['entry_file']), HERE, spec['user'], root, connect)
     run_cycle(spec, provider, connect, root)
@@ -320,7 +320,7 @@ def command_selftest(args: argparse.Namespace) -> int:
     write_json(output / 'identity.json', identity(install, None, args))
     write_json(output / 'plan.json', dict(mode=SELFTEST, members=1, cycles=[spec],
                                           conf=list(DEFAULT_CONF)))
-    connect = connector(install)
+    connect = connector(install, spec['crash'])
     provider = PlainProvider(root / 'cluster', install / 'bin', args.port, connect,
                              ('cluster.enabled = off', 'autovacuum = off',
                               'log_error_verbosity = verbose'))

@@ -178,8 +178,8 @@ class Workload(unittest.TestCase):
         server = seeded()
         def crash(sent):
             for ep in ENDPOINTS:
-                sent(ep.node, 5000 + ep.node, True)
-                sent(ep.node, 4000 + ep.node, False)
+                sent(ep.node, 5000 + ep.node, True, 11)
+                sent(ep.node, 4000 + ep.node, False, 17)
             server.down.set()
             return dict(signal='SIGKILL', postmasters=list(range(5000, 5004)))
 

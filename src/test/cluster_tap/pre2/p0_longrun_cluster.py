@@ -19,7 +19,7 @@ import time
 from typing import Callable, Dict, List, Optional, Sequence
 
 from first_chain import check_shutdown
-from p0_longrun_load import Endpoint
+from p0_longrun_load import Endpoint, SignalNotice
 from p0_longrun_pq import quote_conninfo
 
 REQUIRED_OPERATIONS = ('fresh_init', 'shared_start', 'shared_stop', 'root_observation',
@@ -224,7 +224,7 @@ class CohortProvider:
         return dict(all_processes_exited=True, final_checkpoint=True,
                     closed_writers=len(receipt['writers']))
 
-    def crash(self, sent: Callable[[int, int, bool], None]) -> Dict[str, object]:
+    def crash(self, sent: SignalNotice) -> Dict[str, object]:
         """SIGKILL every process of every member at once (Linux /proc)."""
         if not Path('/proc/self/stat').exists():
             raise ProviderError('the crash step needs Linux /proc')
@@ -266,7 +266,8 @@ class CohortProvider:
                     signal.pidfd_send_signal(handles[pid], signal.SIGKILL)
                 except (ProcessLookupError, KeyError):
                     continue
-                sent(owners[pid], pid, pid in postmasters)
+                # This is the generation verified above after opening this pidfd.
+                sent(owners[pid], pid, pid in postmasters, victims[pid][1])
             deadline = time.monotonic() + 30
             while any(Path('/proc/%d' % pid).exists() for pid in handles):
                 if time.monotonic() >= deadline:

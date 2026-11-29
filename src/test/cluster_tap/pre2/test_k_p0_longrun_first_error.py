@@ -16,6 +16,7 @@ from p0_longrun_cycle import Evidence
 from p0_longrun_judge import judge
 from p0_longrun_load import Endpoint, Worker, run_load, signalled_disconnect
 from p0_longrun_pq import Connection
+from p0_longrun_process import process_start
 from test_k_p0_longrun_reconnect import DisconnectingLibpq
 from p0_longrun_testing import FakeServer, error
 from test_p0_longrun_judge import SPEC, build_run, clean_pieces
@@ -110,18 +111,95 @@ class SignalEvidence(unittest.TestCase):
         class DelayedStatus(DisconnectingLibpq):
             def PQstatus(self, handle):
                 if handle in self.bad:
-                    signals[0, self.PQbackendPID(handle)] = time.monotonic_ns()
+                    signals[0, self.PQbackendPID(handle)] = dict(sent_ns=time.monotonic_ns(), backend_start=42)
                     stop.set()
                 return super().PQstatus(handle)
 
         lib = DelayedStatus(stop, 1)
-        worker = Worker(Endpoint(0, ''), 0, 1, 7, lambda ep: Connection(lib, ep.conninfo),
+        worker = Worker(Endpoint(0, ''), 0, 1, 7, lambda ep: Connection(lib, ep.conninfo, True),
                         'load', events.append, stop, threading.Event())
-        worker.run()
+        with patch('p0_longrun_pq.process_start', return_value=42):
+            worker.run()
+        self.assertEqual(events[0]['backend_start'], 42)
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0]['stage'], 'COMMIT')
-        self.assertLessEqual(events[0]['observed_ns'], signals[0, events[0]['backend_pid']])
+        self.assertLessEqual(events[0]['observed_ns'], signals[0, events[0]['backend_pid']]['sent_ns'])
         self.assertFalse(signalled_disconnect(events[0], signals))
+
+    def test_live_counter_matches_generation_when_eof_arrives_after_signal(self):
+        for victim, count in [(300, 1), (301, 0), (None, 0)]:
+            with self.subTest(victim=victim):
+                waiting, deliver = threading.Event(), threading.Event()
+                events = []
+                server = FakeServer()
+                server.table[1] = 0
+
+                def connect(endpoint):
+                    conn = server.connect(endpoint)
+                    conn.backend_start = 300
+                    execute = conn.execute
+
+                    def query(sql):
+                        if sql == 'COMMIT':
+                            waiting.set()
+                            if not deliver.wait(2):
+                                raise RuntimeError('missing fixture signal')
+                            return error(None, 'server closed the connection unexpectedly', lost=True)
+                        return execute(sql)
+
+                    conn.execute = query
+                    return conn
+
+                def crash(sent):
+                    try:
+                        self.assertTrue(waiting.wait(2))
+                        sent(0, 5000, True, 1)
+                        sent(0, 4000, False, victim)
+                    finally:
+                        deliver.set()
+                    return dict(signal='SIGKILL', postmasters=[5000])
+
+                result = run_load([Endpoint(0, '')], 1, 0, 1, connect, 'load', events.extend,
+                                  lambda sample: None, crash=crash)
+                self.assertEqual([(event['stage'], event['backend_pid'], event['backend_start'])
+                                  for event in events], [('COMMIT', 4000, 300)])
+                self.assertEqual(result.summary['nodes'][0]['injected_disconnects'], count)
+
+    def test_linux_birth_comes_from_proc_stat_field_22(self):
+        fields = [b'S', b'500'] + [b'0'] * 17 + [b'12345', b'6789']
+        stat = b'601 (post) gres) ' + b' '.join(fields)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'stat'
+            with patch('p0_longrun_process.sys.platform', 'linux'), \
+                    patch('p0_longrun_process.Path', return_value=path) as lookup:
+                self.assertIsNone(process_start(601))
+                path.write_bytes(stat)
+                self.assertEqual(process_start(601), 12345)
+                lookup.assert_called_with('/proc/601/stat')
+                path.write_bytes(stat.split(b'12345')[0])
+                self.assertIsNone(process_start(601))
+
+    def test_same_pid_reconnect_needs_a_fresh_reply_to_confirm_its_generation(self):
+        native = DisconnectingLibpq(threading.Event(), 0)
+        native.PQbackendPID = lambda handle: 601
+        conn = Connection(native, '', track_generation=True)
+        with patch('p0_longrun_pq.process_start', side_effect=[300, 301, 302, None]):
+            for expected in (300, 301):
+                self.assertIsNone(conn.connect())
+                self.assertIsNone(conn.backend_start)
+                self.assertTrue(conn.execute('BEGIN').ok)
+                self.assertEqual(conn.backend_start, expected)
+            # If PID 601 was replaced before the sample, the old socket can
+            # yield EOF but cannot answer a command sent after the sample.
+            self.assertIsNone(conn.connect())
+            with patch.object(native, 'PQexec', return_value=None):
+                self.assertFalse(conn.execute('BEGIN').ok)
+            self.assertIsNone(conn.backend_start)
+            self.assertIsNone(conn.connect())
+            self.assertTrue(conn.execute('BEGIN').ok)
+            self.assertIsNone(conn.backend_start)
+            conn.close()
+        self.assertEqual(native.connections, set())
 
     def test_native_provider_reports_only_successful_signals_on_their_member(self):
         # Isolate /proc and pidfd syscalls; the provider itself chooses and
@@ -143,7 +221,7 @@ class SignalEvidence(unittest.TestCase):
                 data.mkdir()
                 provider.members.append(dict(id=node, data_dir=str(data)))
                 (data / 'postmaster.pid').write_text(str(master))
-                trees[master] = {master: (1, master), child: (master, child)}
+                trees[master] = {master: (1, 9000 + master), child: (master, 9000 + child)}
                 for pid, (parent, birth) in trees[master].items():
                     entry = proc / str(pid)
                     entry.mkdir()
@@ -163,8 +241,8 @@ class SignalEvidence(unittest.TestCase):
                 if pid == 602:
                     raise ProcessLookupError()
 
-            def sent(node, pid, master):
-                actions.append(('receipt', pid, node, master))
+            def sent(node, pid, master, birth):
+                actions.append(('receipt', pid, node, master, birth))
 
             with patch('p0_longrun_cluster.Path', local_path), \
                     patch('cohort_probe.process_tree', trees.__getitem__), \
@@ -176,7 +254,7 @@ class SignalEvidence(unittest.TestCase):
             for pid in [500, 501, 502, 503, 600, 601, 602, 603]:
                 expected.append(('send', pid, signal.SIGKILL))
                 if pid != 602:
-                    expected.append(('receipt', pid, pid % 100, pid < 600))
+                    expected.append(('receipt', pid, pid % 100, pid < 600, 9000 + pid))
             self.assertEqual(actions, expected)
             self.assertEqual(report['postmasters'], [500, 501, 502, 503])
             self.assertEqual(len(closed), 8)
@@ -203,9 +281,35 @@ class SignalEvidence(unittest.TestCase):
                 self.assertEqual(verdict['verdict'], 'FAIL')
                 self.assertFalse(verdict['zero_errors'])
 
+    def test_offline_pid_reuse_and_missing_generation_count_as_ordinary_errors(self):
+        for connected, victim, expected in [(301, 301, 'PASS'), (300, 301, 'FAIL'),
+                                           (None, 301, 'FAIL'), (301, None, 'FAIL'),
+                                           (None, None, 'FAIL'), (True, 1, 'FAIL'),
+                                           (1, True, 'FAIL'), (0, 0, 'FAIL')]:
+            with self.subTest(connected=connected, victim=victim), tempfile.TemporaryDirectory() as tmp:
+                event = dict(source='client', phase='load', stage='COMMIT', node=1, connection=0,
+                             connection_lost=True, backend_pid=601, connected_ns=10, observed_ns=30,
+                             severity='CONNECTION', sqlstate=None, message='server closed the connection unexpectedly')
+                target = dict(node=1, pid=601, sent_ns=20)
+                if connected is not None:
+                    event['backend_start'] = connected
+                if victim is not None:
+                    target['backend_start'] = victim
+                run = build_run(Path(tmp), clean_pieces(), [event], spec=dict(SPEC, crash=True))
+                path = run / 'cycle1/evidence/load.json'
+                summary = json.loads(path.read_text())
+                summary['crash']['targets'].append(target)
+                summary['nodes'][1]['injected_disconnects'] = int(expected == 'PASS')
+                path.write_text(json.dumps(summary))
+                verdict = judge(run)
+                self.assertEqual(verdict['cycles'][0]['client_records'], 1)
+                self.assertEqual(verdict['totals']['failing_client_records'], int(expected == 'FAIL'))
+                self.assertEqual(verdict['verdict'], expected)
+                self.assertEqual(verdict['zero_errors'], expected == 'PASS')
+
     def test_offline_attribution_requires_exact_target_and_time(self):
         original = dict(source='client', phase='load', stage='COMMIT', node=1, connection=0,
-                        connection_lost=True, backend_pid=601, connected_ns=10, observed_ns=21,
+                        connection_lost=True, backend_pid=601, backend_start=301, connected_ns=10, observed_ns=21,
                         severity='CONNECTION', sqlstate=None, message='server closed the connection unexpectedly',
                         detail=None, hint=None, location=None)
         for change, expected in [({}, 'PASS'), ({'observed_ns': 19}, 'FAIL'),
@@ -222,7 +326,7 @@ class SignalEvidence(unittest.TestCase):
                 summary = json.loads(path.read_text())
                 summary['crash'] = dict(signal='SIGKILL', postmasters=list(range(500, 504)),
                     targets=[dict(node=n, pid=500+n, sent_ns=15) for n in range(4)]
-                    + [dict(node=1, pid=601, sent_ns=20)])
+                    + [dict(node=1, pid=601, backend_start=301, sent_ns=20)])
                 summary['nodes'][1]['injected_disconnects'] = int(expected == 'PASS')
                 path.write_text(json.dumps(summary))
                 verdict = judge(run)

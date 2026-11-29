@@ -208,7 +208,7 @@ def client_events(path: Path, expected: object,
         invalid('raw records %d disagree with producer total %r' % (records, expected))
 
 
-def crash_backend_signals(crash: object, members: int) -> Dict[Tuple[int, int], int]:
+def crash_backend_signals(crash: object, members: int) -> Dict[Tuple[int, int], dict]:
     """Validate successful SIGKILL receipts, returning only backend candidates."""
     if not isinstance(crash, dict) or crash.get('signal') != 'SIGKILL':
         raise ValueError('missing SIGKILL report')
@@ -227,7 +227,7 @@ def crash_backend_signals(crash: object, members: int) -> Dict[Tuple[int, int], 
                 or not 0 <= node < members or pid <= 0 or when <= 0 or pid in seen):
             raise ValueError('invalid or duplicate signal receipt')
         seen.add(pid)
-        signalled[node, pid] = when
+        signalled[node, pid] = target
     for node, pid in enumerate(masters):
         if signalled.pop((node, pid), None) is None:
             raise ValueError('postmaster lacks a matching signal receipt')
