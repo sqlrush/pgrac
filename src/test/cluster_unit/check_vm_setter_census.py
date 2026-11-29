@@ -101,7 +101,9 @@ def audit(sources):
                                     "cluster_space_relation_identity_current_v1", "vm_redo_page_valid",
                                     "cluster_space_buffer_version_component"],
         "visibilitymap_validate_visible_record": ["XLOG_HEAP2_VISIBLE", "SizeOfHeapVisible",
-                                                  "XLogRecGetRmid", "XLogRecBlockImageApply"],
+                                                  "XLogRecGetRmid", "XLogRecBlockImageApply",
+                                                  "vm_restore_result_image", "RestoreBlockImage",
+                                                  "PageIsAllVisible"],
         "visibilitymap_set_versioned_redo": ["visibilitymap_validate_visible_record", "vm_image_versioned_redo"],
         "visibilitymap_read_qualified_begin": ["PGRAC_VM_QUALIFIED_CATALOG_VERSION",
                                               "GetControlFileCatalogVersion", "visibilitymap_read_snapshot_begin"],
@@ -147,6 +149,8 @@ def run(root):
                       "unguarded setter: " + name in found, found))
     for owner, token in [("visibilitymap_set_empty", "ClusterBufferCaptureMutationContext"),
                          ("visibilitymap_validate_visible_record", "XLOG_HEAP2_VISIBLE"),
+                         ("visibilitymap_validate_visible_record", "vm_restore_result_image"),
+                         ("visibilitymap_validate_visible_record", "PageIsAllVisible"),
                          ("visibilitymap_read_qualified_begin", "GetControlFileCatalogVersion")]:
         changed = dict(source)
         found = bodies(source[VM]).get(owner)

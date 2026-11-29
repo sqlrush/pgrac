@@ -308,6 +308,83 @@ UT_TEST(test_refused_assembly_allows_reentry_without_another_publication)
 	UT_ASSERT_EQ(registered[1], 1);
 }
 
+/* Change the registered result, then use normal FPI assembly and decoding
+ * so the damaged publication is well framed and has a valid record CRC. */
+static void
+check_visible_image_refusal(bool heap_image, uint8 missing_bit)
+{
+	heap_replay_prepare(8, false, 0);
+	if (heap_image)
+		PageClearAllVisible(images[1].data);
+	else
+		PageGetContents(images[0].data)[0] &= ~missing_bit;
+	assembly_register_captured();
+	assembly_emit(true, 0);
+	UT_ASSERT(replay_read_raw(0));
+	UT_ASSERT(XLogRecBlockImageApply(replay_reader, 0));
+	UT_ASSERT(XLogRecBlockImageApply(replay_reader, 1));
+
+	for (unsigned cut = 0; cut < 4; cut++) {
+		PGAlignedBlock saved[2];
+		unsigned prior_dirty[2];
+		volatile bool caught = false;
+
+		heap_replay_restore_pages(cut);
+		memcpy(saved, pages, sizeof(saved));
+		prior_dirty[0] = dirty[0];
+		prior_dirty[1] = dirty[1];
+		standbyState = STANDBY_SNAPSHOT_READY;
+		expecting_error = true;
+		if (setjmp(error_jump) == 0)
+			heap_replay_apply();
+		else
+			caught = true;
+		expecting_error = false;
+		standbyState = STANDBY_DISABLED;
+		cluster_page_cold_redo_abort_v1();
+
+		UT_ASSERT(caught);
+		UT_ASSERT_EQ(assertion_failures, 0);
+		UT_ASSERT_EQ(heap_replay_failures, 0);
+		UT_ASSERT_EQ(standby_conflicts, 0);
+		UT_ASSERT_EQ(heap_replay_reads[0], 0);
+		UT_ASSERT_EQ(heap_replay_reads[1], 0);
+		UT_ASSERT_EQ(heap_replay_fsm, 0);
+		UT_ASSERT_EQ(dirty[0], prior_dirty[0]);
+		UT_ASSERT_EQ(dirty[1], prior_dirty[1]);
+		UT_ASSERT_EQ(memcmp(saved, pages, sizeof(saved)), 0);
+		UT_ASSERT(!pinned[0] && !pinned[1] && !held[0] && !held[1]);
+	}
+
+	/* Correct only the damaged bit and replay through the same entry. */
+	if (heap_image)
+		PageSetAllVisible(images[1].data);
+	else
+		PageGetContents(images[0].data)[0] |= missing_bit;
+	assembly_emit(true, 0);
+	UT_ASSERT(replay_read_raw(0));
+	heap_replay_restore_pages(0);
+	standbyState = STANDBY_SNAPSHOT_READY;
+	heap_replay_apply();
+	standbyState = STANDBY_DISABLED;
+	heap_replay_assert_result();
+	UT_ASSERT_EQ(standby_conflicts, 1);
+	UT_ASSERT_EQ(heap_replay_reads[0], 1);
+	UT_ASSERT_EQ(heap_replay_reads[1], 1);
+	UT_ASSERT_EQ(heap_replay_fsm, 1);
+}
+
+UT_TEST(test_applying_heap_image_requires_all_visible_before_side_effects)
+{
+	check_visible_image_refusal(true, 0);
+}
+
+UT_TEST(test_vm_image_requires_each_requested_bit_before_side_effects)
+{
+	check_visible_image_refusal(false, VISIBILITYMAP_ALL_VISIBLE);
+	check_visible_image_refusal(false, VISIBILITYMAP_ALL_FROZEN);
+}
+
 /* Exercise the locked WAL producer separately from nonempty VACUUM admission. */
 static void
 check_nonempty_av_only_wal_and_replay(bool catalog)
@@ -387,13 +464,15 @@ UT_TEST(test_nonempty_av_only_wal_and_replay)
 int
 main(void)
 {
-	UT_PLAN(6);
+	UT_PLAN(8);
 	UT_RUN(test_assembly_keeps_forced_vm_image_with_full_page_writes_off);
 	UT_RUN(test_assembly_binds_heap_image_with_full_page_writes_on);
 	UT_RUN(test_reassembly_rebinds_the_same_registration_image_choices);
 	UT_RUN(test_assembly_rejects_inconsistent_version_bindings_before_redo);
 	UT_RUN(test_refused_assembly_allows_reentry_without_another_publication);
 	UT_RUN(test_nonempty_av_only_wal_and_replay);
+	UT_RUN(test_applying_heap_image_requires_all_visible_before_side_effects);
+	UT_RUN(test_vm_image_requires_each_requested_bit_before_side_effects);
 	XLogReaderFree(replay_reader);
 	free(replay_raw);
 	UT_DONE();

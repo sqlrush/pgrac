@@ -268,6 +268,19 @@ vm_redo_page_valid(Page page)
 		header->pd_block_scn != 0;
 }
 
+/* Restore into private storage using the WAL decoder for compression and holes.
+ * Only the bits requested for this heap block participate in the comparison. */
+static bool
+vm_restore_result_image(XLogReaderState *record, uint8 block_id, BlockNumber heapBlk,
+						uint8 flags, bool setting, Page image)
+{
+	uint8		mask = flags << HEAPBLK_TO_OFFSET(heapBlk);
+
+	return RestoreBlockImage(record, block_id, image) && vm_redo_page_valid(image) &&
+		((PageHeader) image)->pd_block_scn == XLogRecGetPageVersionEdge(record)->result_token &&
+		(PageGetContents(image)[HEAPBLK_TO_MAPBYTE(heapBlk)] & mask) == (setting ? mask : 0);
+}
+
 /* PGRAC: apply the already-selected VM edge, not a runtime mutation. Global
  * recovery isolation/dependency selection remain the executor's obligation.
  * No numeric token/foreign LSN comparison, new identity, token, or WAL. */
@@ -286,7 +299,6 @@ vm_image_versioned_redo(XLogReaderState *record, RelFileLocator locator,
 	Page page;
 	int block_id = -1;
 	int i;
-	uint8 mask = flags << HEAPBLK_TO_OFFSET(heapBlk);
 
 	for (i = 0; i <= XLogRecMaxBlockId(record); i++)
 	{
@@ -348,10 +360,7 @@ vm_image_versioned_redo(XLogReaderState *record, RelFileLocator locator,
 		|| (cold && edge->result_token != decision.result.mutation_token)
 		|| !XLogRecHasBlockImage(record, block_id) || !XLogRecBlockImageApply(record, block_id)
 		|| (XLogRecGetBlock(record, block_id)->flags & BKPBLOCK_WILL_INIT) != 0
-		|| !RestoreBlockImage(record, block_id, image.data) || !vm_redo_page_valid(image.data)
-		|| ((PageHeader)image.data)->pd_block_scn != edge->result_token
-		|| (PageGetContents(image.data)[HEAPBLK_TO_MAPBYTE(heapBlk)] & mask)
-			   != (setting ? mask : 0))
+		|| !vm_restore_result_image(record, block_id, heapBlk, flags, setting, image.data))
 		elog(ERROR, "shared VM redo has no exact recorded result image");
 
 	if (cold) {
@@ -432,8 +441,20 @@ visibilitymap_validate_visible_record(XLogReaderState *record)
 		elog(ERROR, "VM visible redo has invalid flags or block references");
 	if (XLogRecHasPageVersionEdge(record))
 	{
-		if (!XLogRecHasBlockImage(record, 0) || !XLogRecBlockImageApply(record, 0))
-			elog(ERROR, "versioned VM visible redo requires an applying VM image");
+		PGAlignedBlock image;
+		uint64		token = XLogRecGetPageVersionEdge(record)->result_token;
+
+		if (!XLogRecHasBlockImage(record, 0) || !XLogRecBlockImageApply(record, 0) ||
+			!vm_restore_result_image(record, 0, heap->blkno, rec.flags & VISIBILITYMAP_VALID_BITS,
+									 true, image.data))
+			elog(ERROR, "versioned VISIBLE has an invalid VM result image");
+
+		/* BLK_RESTORED does not call PageSetAllVisible. Only images marked
+		 * for application supply the heap result, not consistency images. */
+		if (XLogRecBlockImageApply(record, 1) &&
+			(!RestoreBlockImage(record, 1, image.data) || PageIsNew(image.data) ||
+			 ((PageHeader) image.data)->pd_block_scn != token || !PageIsAllVisible(image.data)))
+			elog(ERROR, "versioned VISIBLE has an invalid heap result image");
 	}
 	else if (cluster_shared_config && cluster_smgr_which_for(heap->rlocator, InvalidBackendId) == 1)
 		elog(ERROR, "shared VM visible redo is missing its version edge");
