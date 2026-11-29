@@ -8963,6 +8963,17 @@ check_r11_source_removal_census:
 		--source-root "$(top_srcdir)" \
 		--manifest "$(top_srcdir)/src/test/cluster_unit/data/r11-source-removal-census-v1.json"
 
+# Run against one build's canonical resolver, ITL waiter and savepoint/replay
+# objects. Verify the TAP plans too: these C programs can return zero even
+# when fewer tests ran than their plan promised.
+M2_REGRESSION_TESTS = test_cluster_r4_tx_outcome test_cluster_r4_itl_capacity \
+	test_cluster_r4_tx_enqueue test_cluster_savepoint test_cluster_savepoint_reader \
+	test_cluster_storage_subtransaction test_cluster_relmap_subtransaction \
+	test_cluster_undo_record test_cluster_undo_buf test_cluster_side_xact
+
+.PHONY: check_m2_regression
+check_m2_regression: $(M2_REGRESSION_TESTS) check_r11_source_removal_census_unit check_r11_source_removal_census
+	$(PERL) $(srcdir)/run_m2_regression.pl $(addprefix ./,$(M2_REGRESSION_TESTS))
 
 # ----------
 # Standard PG targets
