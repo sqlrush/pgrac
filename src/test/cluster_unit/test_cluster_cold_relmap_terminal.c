@@ -23,6 +23,7 @@ bool cluster_clog_native_terminal_current_v1(ClusterClogNativeBaseHandleV1 *held
 { return test_relmap_native_clog_current(held); }
 
 static bool terminal_current, revoke_on_finish_grant;
+static ClusterRelmapRecoveryPins *attempt_on_finish_grant;
 int terminal_holdoff;
 bool terminal_lock_acquire(LWLock *lock, LWLockMode mode);
 void terminal_lock_release(LWLock *lock);
@@ -30,6 +31,9 @@ bool terminal_lock_acquire(LWLock *lock, LWLockMode mode)
 {
 	UT_ASSERT(managed_namespace_index && lock == RelationMappingLock && (mode == LW_SHARED || mode == LW_EXCLUSIVE) && !retained_mapping_shared);
 	if (mode == LW_EXCLUSIVE && revoke_on_finish_grant) terminal_current = false;
+	if (mode == LW_EXCLUSIVE && attempt_on_finish_grant)
+		UT_ASSERT(cluster_relmap_recovery_stage_start(attempt_on_finish_grant,
+			&attempt_on_finish_grant->images[0]));
 	retained_mapping_mode = mode;
 	retained_mapping_shared = true;
 	return true;

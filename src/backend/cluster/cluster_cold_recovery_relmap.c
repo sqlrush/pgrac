@@ -146,10 +146,12 @@ relmap_pin(const ClusterColdRelmapInputV1 *input, RelmapPinUse use,
 static bool
 relmap_entry_pin(const ClusterColdPlanV1 *plan, const ColdRelmapInput *entry, bool staged)
 {
-	if (plan->relmap_recovery != NULL)
-		return staged && (entry->cut == RELMAP_CUT_INVALID || entry->cut == RELMAP_CUT_STAGE_STAGE)
-			? cluster_relmap_recovery_check_staged(plan->relmap_recovery, &entry->input.staged)
+	if (plan->relmap_recovery != NULL) {
+		if (entry->cut != RELMAP_CUT_INVALID && entry->cut != RELMAP_CUT_STAGE_STAGE)
+			return cluster_relmap_recovery_check_unattempted(plan->relmap_recovery, &entry->input.staged);
+		return staged ? cluster_relmap_recovery_check_staged(plan->relmap_recovery, &entry->input.staged)
 			: cluster_relmap_recovery_check(plan->relmap_recovery, &entry->input.staged);
+	}
 	/* Producer snapshots already armed the original pin before pass-1.
 	 * Legacy explicit declarations retain their original stage transition. */
 	return relmap_pin(&entry->input, staged || entry->has_retention_snapshot
@@ -1265,7 +1267,7 @@ relmap_finish_current(void *arg)
 		&& entry->native.scope_serial == proof->serial.lock_request.request_id
 		&& receipt->plan->relmap_disk_checked && receipt->plan->relmap_failed
 		&& receipt->typed->refusal == CLUSTER_COLD_OK && receipt->pins == receipt->plan->relmap_recovery
-		&& cluster_relmap_recovery_check(receipt->pins, &input->staged)
+		&& receipt->pins != NULL && relmap_entry_pin(receipt->plan, &entry->input, true)
 		&& entry->native.terminal.top_full_xid == input->staged.pending_owner.top_full_xid
 		&& !memcmp(&entry->native.selected.source, &input->source, sizeof(input->source))
 		&& cluster_clog_native_terminal_current_v1(entry->native.held);

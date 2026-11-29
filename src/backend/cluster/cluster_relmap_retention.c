@@ -695,9 +695,11 @@ cluster_relmap_recovery_check(const ClusterRelmapRecoveryPins *pins,
 	return recovery_pin_index(pins, image) != UINT32_MAX;
 }
 
-bool
-cluster_relmap_recovery_check_staged(const ClusterRelmapRecoveryPins *pins,
-	const ClusterRelmapV2Image *image)
+/* A deferred physical cut must retain the original unattempted pin. A
+ * half-finished attempt satisfies neither the staged nor the deferred case. */
+static bool
+recovery_stage_matches(const ClusterRelmapRecoveryPins *pins,
+	const ClusterRelmapV2Image *image, bool staged)
 {
 	uint32 index = recovery_pin_index(pins, image);
 	const ClusterRelmapRecoverySegment *segment;
@@ -705,10 +707,24 @@ cluster_relmap_recovery_check_staged(const ClusterRelmapRecoveryPins *pins,
 	if (index == UINT32_MAX)
 		return false;
 	if (index < CLUSTER_RELMAP_RECOVERY_SEGMENT_ITEMS)
-		return pins->attempted[index] && pins->staged[index];
+		return pins->attempted[index] == staged && pins->staged[index] == staged;
 	segment = recovery_segment_at(pins, index);
 	index %= CLUSTER_RELMAP_RECOVERY_SEGMENT_ITEMS;
-	return segment->attempted[index] && segment->staged[index];
+	return segment->attempted[index] == staged && segment->staged[index] == staged;
+}
+
+bool
+cluster_relmap_recovery_check_unattempted(const ClusterRelmapRecoveryPins *pins,
+	const ClusterRelmapV2Image *image)
+{
+	return recovery_stage_matches(pins, image, false);
+}
+
+bool
+cluster_relmap_recovery_check_staged(const ClusterRelmapRecoveryPins *pins,
+	const ClusterRelmapV2Image *image)
+{
+	return recovery_stage_matches(pins, image, true);
 }
 
 bool

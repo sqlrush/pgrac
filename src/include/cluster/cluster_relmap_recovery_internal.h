@@ -46,6 +46,8 @@ extern bool cluster_relmap_recovery_output_distinct(const ClusterRelmapRecoveryP
 
 extern bool cluster_relmap_recovery_check(const ClusterRelmapRecoveryPins *pins,
 	const ClusterRelmapV2Image *image);
+extern bool cluster_relmap_recovery_check_unattempted(const ClusterRelmapRecoveryPins *pins,
+	const ClusterRelmapV2Image *image);
 /* For consumers of the finished pair, including the final pin transfer. */
 extern bool cluster_relmap_recovery_check_staged(const ClusterRelmapRecoveryPins *pins,
 	const ClusterRelmapV2Image *image);

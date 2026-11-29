@@ -349,7 +349,7 @@ UT_TEST(test_terminal_many_partial_capture_error_keeps_all_debt)
 
 UT_TEST(test_deferred_cut_uses_original_terminal)
 {
-	for (unsigned scenario = 0; scenario < 4; ++scenario) {
+	for (unsigned scenario = 0; scenario < 5; ++scenario) {
 		bool aborted = scenario == 1 || scenario == 3;
 		ColdRelmapInput *entry;
 		ClusterColdNativeRegistryV2 registry = {0};
@@ -390,6 +390,7 @@ UT_TEST(test_deferred_cut_uses_original_terminal)
 		}
 		physical_checks_under_x = 0;
 		revoke_on_finish_grant = scenario == 2;
+		attempt_on_finish_grant = scenario == 4 ? &terminal_pins : NULL;
 		test_capture_error_level = true;
 		test_last_error_level = 0;
 		PG_TRY(); { captured = cluster_cold_relmap_pending_terminal_capture_v1(&terminal_typed, terminal_fence); }
@@ -397,6 +398,7 @@ UT_TEST(test_deferred_cut_uses_original_terminal)
 		PG_END_TRY();
 		test_capture_error_level = false;
 		revoke_on_finish_grant = false;
+		attempt_on_finish_grant = NULL;
 		UT_ASSERT_EQ(captured, scenario < 2);
 		UT_ASSERT_EQ(physical_checks_under_x, 0);
 		UT_ASSERT_EQ(panicked, scenario == 3);
@@ -404,6 +406,8 @@ UT_TEST(test_deferred_cut_uses_original_terminal)
 			UT_ASSERT_EQ(test_last_error_level, PANIC);
 		if (scenario >= 2) {
 			unsigned char got[CLUSTER_RELMAP_FILE_SIZE_V2];
+			if (scenario == 4)
+				UT_ASSERT(terminal_pins.attempted[0] && !terminal_pins.staged[0]);
 			for (int i = 0; i < 2; ++i) {
 				int fd;
 				snprintf(path, sizeof(path), "%s/base/%u/pgrac_relmap_authority%s",
@@ -421,6 +425,16 @@ UT_TEST(test_deferred_cut_uses_original_terminal)
 			UT_ASSERT(terminal_many_leave());
 			UT_ASSERT(cluster_cold_relmap_pending_terminal_recheck_segment_v2(terminal_start, 0, page));
 			UT_ASSERT_EQ(page->terminal.entries[0].status, aborted ? TRANSACTION_STATUS_ABORTED : TRANSACTION_STATUS_COMMITTED);
+			/* A deferred cut never issued a stage receipt. A later attempt
+			 * on that same pin cannot qualify the original Start. */
+			UT_ASSERT(cluster_relmap_recovery_stage_start(&terminal_pins, &entry->input.staged));
+			if (aborted)
+				UT_ASSERT(cluster_relmap_recovery_stage_finish(&terminal_pins, &entry->input.staged));
+			memset(page, 0xa5, sizeof(*page));
+			UT_ASSERT(!cluster_cold_relmap_pending_terminal_recheck_segment_v2(terminal_start, 0, page));
+			UT_ASSERT(terminal_segment_empty(page, sizeof(*page)));
+			UT_ASSERT(terminal_plan.relmap_failed && !terminal_pins.transferred);
+			UT_ASSERT_EQ(test_relmap_native_clog_stats().open_fds, 1);
 		}
 		terminal_typed.native_registry = NULL;
 		free(page);
