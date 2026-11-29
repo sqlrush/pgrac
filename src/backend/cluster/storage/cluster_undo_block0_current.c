@@ -2466,6 +2466,13 @@ cluster_undo_block0_current_live_owner_reuse_exact(const ClusterUndoBlock0Logica
 			goto reuse_done;
 		}
 
+		/* The exclusive resident pin holds the exact, sealed predecessor above.
+		 * Re-read disk, then recheck the admission and original file after I/O. */
+		if (!cluster_undo_smgr_read_block(root.intent, key->segment_id, key->owner_instance, 0,
+										  disk_block.data)) {
+			result = CLUSTER_UNDO_BLOCK0_IO_ERROR;
+			goto reuse_done;
+		}
 		memset(&final_root, 0, sizeof(final_root));
 		root_ok = current_owner_root(&admission, key, &final_root);
 		if (!root_ok || !cluster_undo_block0_root_matches(&root, &final_root)
@@ -2479,6 +2486,10 @@ cluster_undo_block0_current_live_owner_reuse_exact(const ClusterUndoBlock0Logica
 		if (!cluster_undo_smgr_owner_header_file(final_root.intent, key->segment_id,
 												 key->owner_instance, &predecessor.file)) {
 			result = CLUSTER_UNDO_BLOCK0_IO_ERROR;
+			goto reuse_done;
+		}
+		if (memcmp(disk_block.data, resident_page, BLCKSZ) != 0) {
+			result = CLUSTER_UNDO_BLOCK0_IDENTITY_MISMATCH;
 			goto reuse_done;
 		}
 		predecessor.segment_id = key->segment_id;
@@ -2654,6 +2665,11 @@ cluster_undo_block0_current_live_owner_recycle_exact(const ClusterUndoBlock0Logi
 			}
 		}
 
+		/* A file can keep its inode and generation while its slots or record
+		 * metadata change. Keep the first full image through the final check. */
+		if (!cluster_undo_smgr_read_block(root.intent, key->segment_id, key->owner_instance, 0,
+										  successor_block.data))
+			goto recycle_done;
 		memset(&final_root, 0, sizeof(final_root));
 		root_ok = current_owner_root(&admission, key, &final_root);
 		if (!root_ok || !cluster_undo_block0_root_matches(&root, &final_root)
@@ -2671,6 +2687,10 @@ cluster_undo_block0_current_live_owner_recycle_exact(const ClusterUndoBlock0Logi
 		if (!cluster_undo_smgr_owner_header_file(final_root.intent, key->segment_id,
 												 key->owner_instance, &predecessor.file))
 			goto recycle_done;
+		if (memcmp(disk_block.data, successor_block.data, BLCKSZ) != 0) {
+			recycle_result = CLUSTER_UNDO_BLOCK0_RECYCLE_RETAINED;
+			goto recycle_done;
+		}
 		predecessor.segment_id = key->segment_id;
 		predecessor.generation = observed;
 		if (!cluster_tt_inventory_local_scope(&final_root, &predecessor.scope)) {
@@ -2697,7 +2717,6 @@ cluster_undo_block0_current_live_owner_recycle_exact(const ClusterUndoBlock0Logi
 			goto recycle_done;
 		}
 
-		memcpy(successor_block.data, disk_block.data, BLCKSZ);
 		successor->segment_state = SEGMENT_RECYCLABLE;
 		recycle_lsn = cluster_undo_emit_segment_recycle(key->owner_instance, key->segment_id,
 														observed.value, (uint8)SEGMENT_COMMITTED,
