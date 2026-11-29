@@ -13,7 +13,6 @@ import os
 from pathlib import Path
 import plistlib
 import re
-import shlex
 import stat
 import subprocess
 import sys
@@ -39,7 +38,7 @@ class ProcessIdentity:
     start_sec: int
     start_usec: int
     executable: str
-    command: str
+    argv: tuple
 
 
 @dataclass(frozen=True)
@@ -67,6 +66,44 @@ class _BsdInfo(ctypes.Structure):
         "nfiles", "pgid", "pjobc", "tdev", "tpgid")]
     _fields_ += [("nice", ctypes.c_int32), ("start_sec", ctypes.c_uint64),
                  ("start_usec", ctypes.c_uint64)]
+
+
+def _process_argv(pid):
+    # Darwin KERN_PROCARGS2 returns argc, the saved exec path, NUL padding,
+    # then the NUL-terminated arguments. Only decode the argc argument strings.
+    sysctl = ctypes.CDLL(None, use_errno=True).sysctl
+    sysctl.argtypes = (ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
+                       ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t)
+    sysctl.restype = ctypes.c_int
+    mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2
+    data = bytearray(os.sysconf("SC_ARG_MAX"))
+    size = ctypes.c_size_t(len(data))
+    buf = (ctypes.c_char * len(data)).from_buffer(data)
+    width = ctypes.sizeof(ctypes.c_int)
+    # A full reply can be a truncated stack tail with no saved path at its start.
+    if (sysctl(mib, len(mib), buf, ctypes.byref(size), None, 0) != 0
+            or not width < size.value < len(data)):
+        raise LimaPowerError("LIMA_PROCESS_UNPROVEN")
+    argc = ctypes.c_int.from_buffer(data).value
+    path_end = data.find(b"\0", width, size.value)
+    if path_end <= width or not 0 < argc <= 16384:
+        raise LimaPowerError("LIMA_PROCESS_UNPROVEN")
+    # XNU aligns the saved path (including its NUL) to the target pointer size.
+    # All supported Lima hosts are 64-bit. An empty argv[0] is not path padding.
+    path_bytes = path_end + 1 - width
+    start = path_end + 1 + (-path_bytes % 8)
+    if start >= size.value or any(data[path_end + 1:start]) or not data[start]:
+        raise LimaPowerError("LIMA_PROCESS_UNPROVEN")
+    # Preserve the previous command-size bound without counting the environment.
+    limit = min(size.value, start + 16384)
+    argv = []
+    for _ in range(argc):
+        end = data.find(b"\0", start, limit)
+        if end < 0:
+            raise LimaPowerError("LIMA_PROCESS_UNPROVEN")
+        argv.append(os.fsdecode(bytes(data[start:end])))
+        start = end + 1
+    return tuple(argv)
 
 
 def process_identity(pid):
@@ -99,16 +136,13 @@ def process_identity(pid):
             return info.uid, info.start_sec, info.start_usec, os.fsdecode(path.value)
 
         before = read()
-        result = subprocess.run(["/bin/ps", "-ww", "-p", str(pid), "-o", "command="],
-                                capture_output=True, text=True, check=False, timeout=2)
-        if result.returncode or not result.stdout.strip() or len(result.stdout) > 16384:
-            raise LimaPowerError("LIMA_PROCESS_UNPROVEN")
+        argv = _process_argv(pid)
         if before != read():
             raise LimaPowerError("LIMA_PROCESS_CHANGED")
-        return ProcessIdentity(pid, *before, result.stdout.strip())
+        return ProcessIdentity(pid, *before, argv)
     except LimaPowerError:
         raise
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except (OSError, ValueError):
         raise LimaPowerError("LIMA_PROCESS_UNPROVEN") from None
 
 
@@ -242,10 +276,10 @@ class LimaPower:
             if not 1 < pids[0] < 1 << 31 or pids[0] != pids[1]:
                 raise LimaPowerError("LIMA_PROCESS_UNPROVEN")
             host = process_identity(pids[0])
-            expected = ["hostagent", "--pidfile", str(self.home / name / "ha.pid"),
+            expected = ("hostagent", "--pidfile", str(self.home / name / "ha.pid"),
                         "--socket", str(self.home / name / "ha.sock"), "--guestagent",
-                        "/opt/homebrew/share/lima/lima-guestagent.Linux-aarch64.gz", name]
-            argv = shlex.split(host.command) if host else []
+                        "/opt/homebrew/share/lima/lima-guestagent.Linux-aarch64.gz", name)
+            argv = host.argv if host else ()
             if (host is None or host.pid != pids[0] or host.uid != os.getuid()
                     or host.executable != os.path.realpath(LIMACTL) or len(argv) != 9
                     or os.path.realpath(argv[0]) != os.path.realpath(LIMACTL)

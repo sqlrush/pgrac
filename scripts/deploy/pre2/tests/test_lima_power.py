@@ -3,6 +3,7 @@
 Author: SqlRush <sqlrush@gmail.com>
 """
 
+import ctypes
 from dataclasses import replace
 import importlib
 import json
@@ -71,11 +72,11 @@ class PowerTests(unittest.TestCase):
     def running(self):
         pid = 45678
         self.record.update(status="Running", hostAgentPID=pid, driverPID=pid)
-        cmd = (f"/opt/homebrew/bin/limactl hostagent --pidfile {self.vm}/ha.pid "
-               f"--socket {self.vm}/ha.sock --guestagent "
-               f"/opt/homebrew/share/lima/lima-guestagent.Linux-aarch64.gz {self.vm.name}")
+        argv = (power.LIMACTL, "hostagent", "--pidfile", str(self.vm / "ha.pid"),
+                "--socket", str(self.vm / "ha.sock"), "--guestagent",
+                "/opt/homebrew/share/lima/lima-guestagent.Linux-aarch64.gz", self.vm.name)
         self.processes[pid] = power.ProcessIdentity(pid, os.getuid(), 123, 456,
-                                                   os.path.realpath(power.LIMACTL), cmd)
+                                                   os.path.realpath(power.LIMACTL), argv)
         return self.processes[pid]
 
     def test_native_uuid_and_stopped_state_are_only_power_observations(self):
@@ -168,13 +169,23 @@ class PowerTests(unittest.TestCase):
     def test_wrong_process_owner_binary_or_exact_hostagent_target_refuses(self):
         original = self.running()
         for changes in (dict(uid=os.getuid() + 1), dict(executable="/bin/sh"),
-                        dict(command=original.command.replace(self.vm.name, "pgrac-lab4-storage")),
-                        dict(command=original.command.replace("--pidfile", "--other")),
-                        dict(command=original.command + " pgrac-lab4-node1")):
+                        dict(argv=(*original.argv[:-1], "pgrac-lab4-storage")),
+                        dict(argv=(*original.argv[:2], "--other", *original.argv[3:])),
+                        dict(argv=(*original.argv, "pgrac-lab4-node1"))):
             self.processes[original.pid] = replace(original, **changes)
             with self.subTest(changes=changes), self.assertRaises(power.LimaPowerError):
                 self.adapter.force_off(self.target, self.deadline())
         self.assertFalse(any(call[0][1] == "stop" for call in self.calls))
+
+    def test_running_observation_with_spaces_in_lima_home(self):
+        parent = self.home.parent / "lab with spaces"
+        parent.mkdir()
+        self.home = self.home.rename(parent / self.home.name)
+        self.vm = self.home / self.vm.name
+        self.adapter = power.LimaPower(self.home)
+        self.record["dir"] = str(self.vm)
+        host = self.running()
+        self.assertEqual(self.adapter.observe(self.target, self.deadline()).host_process, host)
 
     def test_process_birth_change_between_reads_refuses_before_stop(self):
         original = self.running()
@@ -295,6 +306,65 @@ class PowerTests(unittest.TestCase):
 
 
 class NativeProcessTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "darwin", "native Darwin process API")
+    def test_reads_exact_argument_boundaries_from_a_real_child(self):
+        program = "echo ready; read -r hold"
+        for args in (("a b", "c"), ("a", "b c"), ("", "q'uote", 'double"quote', "")):
+            cmd = ["/bin/sh", "-c", program, "child", *args]
+            with self.subTest(args=args), subprocess.Popen(
+                    cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+                try:
+                    self.assertEqual(child.stdout.readline(), b"ready\n")
+                    observation = power.process_identity(child.pid)
+                    self.assertEqual(observation.argv, tuple(cmd))
+                finally:
+                    child.communicate(timeout=5)
+
+    @unittest.skipUnless(sys.platform == "darwin", "native Darwin process API")
+    def test_empty_first_argument_is_not_replaced_by_the_next_string(self):
+        with subprocess.Popen(["", "-c", "echo ready; read -r hold", "child"], executable="/bin/sh",
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, env={}) as child:
+            try:
+                self.assertEqual(child.stdout.readline(), b"ready\n")
+                with self.assertRaises(power.LimaPowerError):
+                    power.process_identity(child.pid)
+            finally:
+                child.communicate(timeout=5)
+
+    @unittest.skipUnless(sys.platform == "darwin", "native Darwin process API")
+    def test_full_kernel_reply_has_no_proven_start(self):
+        with subprocess.Popen(["/bin/sh", "-c", "echo ready; read -r hold", "child"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, env={}) as child:
+            try:
+                self.assertEqual(child.stdout.readline(), b"ready\n")
+                mib = (ctypes.c_int * 3)(1, 49, child.pid)
+                # A size-only query may round up. Use the actual byte count.
+                buffer = ctypes.create_string_buffer(os.sysconf("SC_ARG_MAX"))
+                size = ctypes.c_size_t(len(buffer))
+                self.assertEqual(ctypes.CDLL(None).sysctl(mib, 3, buffer, ctypes.byref(size), None, 0), 0)
+                with patch.object(power.os, "sysconf", return_value=size.value):
+                    with self.assertRaises(power.LimaPowerError):
+                        power.process_identity(child.pid)
+            finally:
+                child.communicate(timeout=5)
+
+    @unittest.skipUnless(sys.platform == "darwin", "native Darwin process API")
+    def test_command_size_limit_counts_arguments_only(self):
+        for last, too_long in (("short", False), ("x" * 16384, True)):
+            cmd = ["/bin/sh", "-c", "echo ready; read -r hold", "child", last]
+            with self.subTest(too_long=too_long), subprocess.Popen(
+                    cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    env={"LAB_PADDING": "y" * 20000}) as child:
+                try:
+                    self.assertEqual(child.stdout.readline(), b"ready\n")
+                    if too_long:
+                        with self.assertRaises(power.LimaPowerError):
+                            power.process_identity(child.pid)
+                    else:
+                        self.assertEqual(power.process_identity(child.pid).argv, tuple(cmd))
+                finally:
+                    child.communicate(timeout=5)
+
     @unittest.skipUnless(sys.platform == "darwin", "native Darwin process API")
     def test_own_real_child_has_precise_birth_and_becomes_absent_after_wait(self):
         self.assertIsNotNone(power, "the Lima host power adapter is not implemented")
