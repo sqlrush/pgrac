@@ -71,6 +71,8 @@ struct RfSideOnlinePlanV1 {
 	XLogRecPtr *redo_starts;
 	XLogRecPtr *last_record_end;
 	bool *participant_seen;
+	/* Computed once from immutable replay WAL. A refusal is source-local. */
+	bool unproved_cursor[RF_PAGE_STABLE_MAX_PARTICIPANTS];
 	RfSideOnlineOperationV1 *operations;
 	uint32 operation_count;
 	uint32 operation_capacity;
@@ -2721,6 +2723,289 @@ rf_side_online_plan_page_lifecycle_v1(const RfSideOnlinePlanV1 *plan,
 	return true;
 }
 
+/* Native undo WAL carries a full page or two physical spans following the
+ * block prefix. Only records actually present in this frame can witness a
+ * savepoint mark. An inherited row outside a delta is not such a witness. */
+typedef struct SideUndoWalRows {
+	const uint8 *records;
+	const uint8 *directory;
+	uint32 records_begin, records_end, directory_begin, free_offset;
+	uint16 first, end, slot_count;
+	bool v1;
+} SideUndoWalRows;
+
+static bool
+side_undo_wal_rows(const RfSideOnlinePlanV1 *plan, const RfSideOnlineOperationV1 *op,
+				   SideUndoWalRows *rows)
+{
+	const ClusterUndoDecoded *d = &op->undo;
+	const uint8 *bytes = plan->owned_payload + op->owned_payload_offset;
+	UndoBlockHeader block;
+	uint32 dir_end;
+
+	memset(rows, 0, sizeof(*rows));
+	/* Framing and span lengths have passed the native WAL decoder. */
+	memcpy(&block, bytes, UNDO_BLOCK_HDR_PREFIX_LEN);
+	rows->v1 = block.magic == PGRAC_UNDO_BLOCK_MAGIC && block.block_version == UNDO_BLOCK_VERSION_1;
+	if (block.slot_count == 0)
+		return true;
+	if (!cluster_undo_record_slot_index_valid(block.slot_count, block.slot_count - 1)
+		|| block.free_offset < sizeof(UndoBlockHeader)
+		|| block.free_offset > BLCKSZ - block.slot_count * sizeof(UndoSlotDirEntry))
+		return !rows->v1; /* No addressable directory in an opaque legacy image. */
+	rows->slot_count = block.slot_count;
+	rows->free_offset = block.free_offset;
+	if (d->has_fpi) {
+		rows->records = bytes;
+		rows->records_end = BLCKSZ;
+		rows->directory_begin = BLCKSZ - block.slot_count * sizeof(UndoSlotDirEntry);
+		rows->directory = bytes + rows->directory_begin;
+		rows->end = block.slot_count;
+	} else {
+		rows->records = bytes + UNDO_BLOCK_HDR_PREFIX_LEN;
+		rows->records_begin = d->rec_off;
+		rows->records_end = (uint32)d->rec_off + d->rec_len;
+		rows->directory = rows->records + d->rec_len;
+		rows->directory_begin = d->slot_off;
+		dir_end = (uint32)d->slot_off + d->slot_len;
+		if ((BLCKSZ - d->slot_off) % sizeof(UndoSlotDirEntry) != 0
+			|| d->slot_off < BLCKSZ - block.slot_count * sizeof(UndoSlotDirEntry))
+			return false;
+		rows->first = (BLCKSZ - dir_end) / sizeof(UndoSlotDirEntry);
+		rows->end = (BLCKSZ - d->slot_off) / sizeof(UndoSlotDirEntry);
+	}
+	return true;
+}
+
+/* A mark may span intervening directory entries. An untouched record
+ * outside the record span is absent, even if its directory entry is carried. */
+static bool
+side_undo_wal_slot(const SideUndoWalRows *rows, uint16 row, UndoSlotDirEntry *slot)
+{
+	if (row < rows->first || row >= rows->end)
+		return false;
+	memcpy(slot, rows->directory + (UNDO_SLOT_DIR_OFFSET(row) - rows->directory_begin),
+		   sizeof(*slot));
+	return rows->records_begin == 0
+		   || (slot->record_offset < rows->records_end
+			   && (uint32)slot->record_offset + slot->record_length > rows->records_begin);
+}
+
+static const uint8 *
+side_undo_wal_row(const SideUndoWalRows *rows, uint16 row, const UndoSlotDirEntry *slot,
+				  UndoRecordHeader *header)
+{
+	const uint8 *record;
+
+	if (!rows->v1 || !cluster_undo_record_slot_range_valid(rows->slot_count, row,
+														   slot->record_offset, slot->record_length)
+		|| slot->record_length < sizeof(*header) || slot->record_offset < rows->records_begin
+		|| (uint32)slot->record_offset + slot->record_length > rows->records_end
+		|| (uint32)slot->record_offset + slot->record_length > rows->free_offset)
+		return NULL;
+	record = rows->records + (slot->record_offset - rows->records_begin);
+
+	memcpy(header, record, sizeof(*header));
+	if (slot->record_type != header->record_type || slot->flags != header->flags
+		|| header->payload_length != slot->record_length - sizeof(*header))
+		return NULL;
+	return record + sizeof(*header);
+}
+
+static bool
+side_undo_marked_member(const RfSideOnlineOperationV1 *mark, const SideUndoWalRows *rows,
+						UBA address, const UndoRecordHeader *control,
+						const UndoOperationTrailer *owner, UBA *next)
+{
+	UndoOperationTrailer operation;
+	UndoRecordHeader member;
+	UndoSlotDirEntry slot;
+	uint32 segment, block;
+	uint16 tt, row;
+	const uint8 *payload;
+
+	if (!uba_decode_record(address, &segment, &block, &tt, &row)
+		|| segment != mark->undo.segment_id || block != mark->undo.block_no
+		|| (uint32)tt + 1 != control->tt_slot_id
+		|| !side_undo_wal_slot(rows, row, &slot)
+		|| (payload = side_undo_wal_row(rows, row, &slot, &member)) == NULL
+		|| member.origin_node_id != control->origin_node_id
+		|| member.tt_slot_segment_id != control->tt_slot_segment_id
+		|| member.tt_slot_id != control->tt_slot_id || member.tt_wrap_plus1 != control->tt_wrap_plus1)
+		return false;
+	if (member.record_type == UNDO_RECORD_SAVEPOINT_ROLLBACK) {
+		UndoSavepointRollbackPayload nested;
+
+		if (!cluster_undo_record_decode_rollback_payload(&member, payload, member.payload_length,
+														 &nested, &operation)
+			|| nested.phase != UNDO_SAVEPOINT_ROLLBACK_COMPLETE
+			|| nested.rollback_sequence != operation.operation_sequence
+			|| cluster_undo_rollback_references_self(&nested, address))
+			return false;
+	} else {
+		UndoItlHistoryTrailer history;
+		uint16 body_length;
+
+		if (!cluster_undo_record_decode_operation_payload(&member, payload, member.payload_length,
+														  &body_length, &history, &operation)
+			|| operation.effect_state != CLUSTER_SAVEPOINT_EFFECT_DISCARDED)
+			return false;
+	}
+	if (operation.canonical_top_fxid != owner->canonical_top_fxid
+		|| operation.canonical_segment_generation != owner->canonical_segment_generation
+		|| operation.operation_sequence == owner->operation_sequence)
+		return false;
+	*next = member.prev_uba;
+	return true;
+}
+
+/* Read the same physical control before the mark. A later after-image
+ * cannot establish the predecessor, even if the current count looks right. */
+static bool
+side_undo_mark_predecessor(const RfSideOnlinePlanV1 *plan, uint32 mark_index,
+						   const RfSideOnlineOperationV1 *cursor, uint16 row,
+						   const UndoRecordHeader *control, const UndoOperationTrailer *owner,
+						   const UndoSavepointRollbackPayload *body, UBA *start, uint64 *visited)
+{
+	for (uint32 i = mark_index; i > 0; i--) {
+		const RfSideOnlineOperationV1 *op = &plan->operations[i - 1];
+		SideUndoWalRows rows;
+		UndoSlotDirEntry slot;
+		UndoRecordHeader header;
+		UndoSavepointRollbackPayload old;
+		UndoOperationTrailer operation;
+		const uint8 *payload;
+
+		if (op->identity.participant_index != cursor->identity.participant_index
+			|| op->kind != RF_SIDE_ONLINE_OPERATION_UNDO
+			|| op->undo.segment_id != cursor->undo.segment_id)
+			continue;
+		if (op->undo.kind == CLUSTER_UNDO_KIND_SEGMENT_INIT
+			|| op->undo.kind == CLUSTER_UNDO_KIND_SEGMENT_REUSE)
+			break;
+		if ((op->undo.kind != CLUSTER_UNDO_KIND_BLOCK_WRITE
+			 && op->undo.kind != CLUSTER_UNDO_KIND_BLOCK_WRITE_MULTI)
+			|| op->undo.block_no != cursor->undo.block_no)
+			continue;
+		if (!side_undo_wal_rows(plan, op, &rows))
+			return false;
+		if (!side_undo_wal_slot(&rows, row, &slot))
+			continue;
+		payload = side_undo_wal_row(&rows, row, &slot, &header);
+		if (payload == NULL
+			|| !cluster_undo_record_decode_rollback_payload(&header, payload, header.payload_length,
+														 &old, &operation)
+			|| memcmp(&header, control, sizeof(header)) != 0
+			|| memcmp(&operation, owner, sizeof(operation)) != 0
+			|| old.rollback_sequence != body->rollback_sequence
+			|| (old.phase != UNDO_SAVEPOINT_ROLLBACK_PENDING
+				&& old.phase != UNDO_SAVEPOINT_ROLLBACK_MARKING)
+			|| old.last_effect_wal_lsn >= body->last_effect_wal_lsn
+			|| !cluster_undo_record_uba_equal(old.start_uba, body->start_uba)
+			|| !cluster_undo_record_uba_equal(old.stop_uba, body->stop_uba))
+			return false;
+		*start = old.next_uba;
+		*visited = old.visited_count;
+		return true;
+	}
+	/* If the previous control is outside this source, accept only when
+	 * the mark itself covers every visit from the immutable start. */
+	*start = body->start_uba;
+	*visited = 0;
+	return true;
+}
+
+static bool
+side_undo_cursor_mark(const RfSideOnlinePlanV1 *plan, uint32 index, uint16 row,
+					  const UndoRecordHeader *control, const UndoOperationTrailer *owner,
+					  const UndoSavepointRollbackPayload *body)
+{
+	const RfSideOnlineOperationV1 *cursor = &plan->operations[index];
+	uint32 participant = cursor->identity.participant_index;
+	XLogRecPtr cut = body->last_effect_wal_lsn;
+
+	/* Pre-redo progress belongs to the original checkpoint/base owner.
+	 * This check discharges no checkpoint, retention or terminal obligation. */
+	if (cut <= plan->redo_starts[participant])
+		return true;
+	for (uint32 i = index; i > 0; i--) {
+		const RfSideOnlineOperationV1 *mark = &plan->operations[i - 1];
+		SideUndoWalRows rows;
+		uint32 segment, block;
+		uint16 tt, next_row;
+		UBA next;
+		uint64 visited;
+
+		if (mark->identity.participant_index != participant)
+			continue;
+		if (mark->identity.record.end_rec_ptr > cut) {
+			if (mark->kind == RF_SIDE_ONLINE_OPERATION_UNDO
+				&& mark->undo.segment_id == cursor->undo.segment_id
+				&& (mark->undo.kind == CLUSTER_UNDO_KIND_SEGMENT_INIT
+					|| mark->undo.kind == CLUSTER_UNDO_KIND_SEGMENT_REUSE))
+				return false;
+			continue;
+		}
+		if (mark->identity.record.end_rec_ptr != cut || mark->kind != RF_SIDE_ONLINE_OPERATION_UNDO
+			|| mark->undo.kind != CLUSTER_UNDO_KIND_BLOCK_WRITE_MULTI
+			|| mark->undo.instance != cursor->undo.instance
+			|| mark->source_xid != (TransactionId)owner->operation_fxid
+			|| (TransactionIdIsValid(mark->source_top_xid)
+				&& mark->source_top_xid != (TransactionId)owner->canonical_top_fxid)
+			|| !side_undo_wal_rows(plan, mark, &rows)
+			|| !side_undo_mark_predecessor(plan, i - 1, cursor, row, control, owner,
+										   body, &next, &visited)
+			|| visited >= body->visited_count
+			|| body->visited_count - visited > (uint64)(rows.end - rows.first))
+			return false;
+		for (; visited < body->visited_count; visited++) {
+			if (cluster_undo_record_uba_equal(next, body->stop_uba)
+				|| !side_undo_marked_member(mark, &rows, next, control, owner, &next))
+				return false;
+		}
+		/* The live writer exhausts this physical block unless it reaches
+		 * the exclusive stop. This also excludes cycles and short batches. */
+		return cluster_undo_record_uba_equal(next, body->next_uba)
+			   && (cluster_undo_record_uba_equal(next, body->stop_uba)
+				   || (uba_decode_record(next, &segment, &block, &tt, &next_row)
+					   && (segment != mark->undo.segment_id || block != mark->undo.block_no)));
+	}
+	return false;
+}
+
+static bool
+side_undo_cursor_dependencies(const RfSideOnlinePlanV1 *plan, uint32 index)
+{
+	const RfSideOnlineOperationV1 *op = &plan->operations[index];
+	SideUndoWalRows rows;
+
+	if (!side_undo_wal_rows(plan, op, &rows))
+		return false;
+	for (uint16 row = rows.first; row < rows.end; row++) {
+		UndoSlotDirEntry slot;
+		UndoRecordHeader header;
+		UndoSavepointRollbackPayload body;
+		UndoOperationTrailer owner;
+		const uint8 *payload;
+
+		if (!side_undo_wal_slot(&rows, row, &slot)
+			|| slot.record_type != UNDO_RECORD_SAVEPOINT_ROLLBACK)
+			continue;
+		payload = side_undo_wal_row(&rows, row, &slot, &header);
+
+		if (payload == NULL
+			|| !cluster_undo_record_decode_rollback_payload(&header, payload, header.payload_length,
+															&body, &owner)
+			|| body.rollback_sequence != owner.operation_sequence
+			|| header.origin_node_id + 1 != op->undo.instance
+			|| cluster_undo_rollback_references_self(&body, uba_encode(op->undo.segment_id,
+													 op->undo.block_no, header.tt_slot_id - 1, row))
+			|| !side_undo_cursor_mark(plan, index, row, &header, &owner, &body))
+			return false;
+	}
+	return true;
+}
+
 RfPageProofDetailV1
 rf_side_online_plan_seal_v1(RfSideOnlinePlanV1 *plan)
 {
@@ -2746,6 +3031,17 @@ rf_side_online_plan_seal_v1(RfSideOnlinePlanV1 *plan)
 	detail = side_space_sources_seal(plan);
 	if (detail != RF_PAGE_PROOF_DETAIL_OK)
 		return detail;
+	if (plan->purpose == RF_SIDE_PLAN_RECOVERY) {
+		for (i = 0; i < plan->operation_count; i++) {
+			const RfSideOnlineOperationV1 *op = &plan->operations[i];
+			uint32 p = op->identity.participant_index;
+
+			if (!op->history_only && op->kind == RF_SIDE_ONLINE_OPERATION_UNDO
+				&& op->undo.kind == CLUSTER_UNDO_KIND_BLOCK_WRITE_MULTI
+				&& !plan->unproved_cursor[p] && !side_undo_cursor_dependencies(plan, i))
+				plan->unproved_cursor[p] = true;
+		}
+	}
 	plan->sealed = true;
 	return RF_PAGE_PROOF_DETAIL_OK;
 }
@@ -3531,6 +3827,13 @@ static RfPageProofDetailV1
 side_plan_preflight_active(const RfSideOnlinePlanV1 *plan, const RfSideOnlineApplyOpsV1 *ops)
 {
 	uint32 i;
+
+	/* Structural readers may inspect a sealed source, but it cannot be
+	 * applied while an in-window cursor dependency is unproved. */
+	for (i = 0; i < plan->participant_count; i++)
+		if (plan->unproved_cursor[i]
+			&& (ops->source_thread == 0 || ops->source_thread == plan->physical_cuts[i].failed_thread))
+			return RF_PAGE_PROOF_DETAIL_SIDE_INCOMPLETE;
 
 	/*
 	 * STOP-06 section 9.2: classify every target before the first target
