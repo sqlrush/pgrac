@@ -228,6 +228,13 @@ extern void cluster_undo_segment_allocate(uint32 segment_id, uint8 owner_instanc
  */
 extern uint32 cluster_undo_active_segment_for_node_or_create(int node_id);
 
+/* Zero-initialize for each selection pass under the allocator cursor lock. */
+typedef struct ClusterUndoSegmentScan {
+	uint32 next_slot;
+	uint32 limit;
+	bool probe_failed; /* limit is the first inaccessible slot */
+} ClusterUndoSegmentScan;
+
 typedef struct ClusterUndoSegmentExtendPlan {
 	uint32 segment_id;
 	uint32 generation;
@@ -245,9 +252,11 @@ StaticAssertDecl(sizeof(ClusterUndoSegmentExtendPlan) == 16,
  * freeze an exact RECYCLABLE candidate. The selector never creates a file or
  * performs the generation-changing reuse transition. Callers retain cursor
  * ownership but release lifecycle_lock before first provision or reuse
- * through current authority, then revalidate the selected image.
+ * through current authority, then revalidate the selected image. Continue
+ * the same scan only after an exact reuse reports a retained predecessor.
  */
 extern bool cluster_undo_segment_extend_or_create(uint8 owner_instance,
+												  ClusterUndoSegmentScan *scan,
 												  ClusterUndoSegmentExtendPlan *plan);
 
 
@@ -313,7 +322,7 @@ extern ClusterUndoSegTryRecycle cluster_undo_segment_try_mark_recyclable(uint32 
 
 /* spec-3.13 D4: exact in-place rebirth; caller holds no lifecycle/content lock. */
 extern uint32 cluster_undo_segment_reuse_in_place(uint32 segment_id, uint8 owner_instance,
-												  uint32 old_generation);
+												  uint32 old_generation, bool *retained);
 
 /* spec-3.13 D4: durable segment generation (== header wrap_count; 0 = unknown). */
 extern uint32 cluster_undo_segment_generation(uint32 segment_id, uint8 owner_instance);

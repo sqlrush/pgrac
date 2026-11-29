@@ -2376,7 +2376,7 @@ ClusterUndoBlock0Result
 cluster_undo_block0_current_live_owner_reuse_exact(const ClusterUndoBlock0LogicalKey *key,
 												   const ClusterUndoBlock0Generation *expected,
 												   const char successor_page[BLCKSZ],
-												   int timeout_ms)
+												   int timeout_ms, bool *retained)
 {
 	ClusterSemanticAdmissionToken admission;
 	ClusterUndoBlock0CurrentGuard guard = { 0 };
@@ -2399,6 +2399,8 @@ cluster_undo_block0_current_live_owner_reuse_exact(const ClusterUndoBlock0Logica
 	XLogRecPtr reuse_lsn;
 	bool root_ok;
 
+	if (retained != NULL)
+		*retained = false;
 	if (key == NULL || expected == NULL || !expected->known || expected->value == UINT32_MAX
 		|| successor_page == NULL || timeout_ms <= 0 || cluster_node_id < 0
 		|| key->owner_instance != (uint8)(cluster_node_id + 1)
@@ -2518,10 +2520,16 @@ cluster_undo_block0_current_live_owner_reuse_exact(const ClusterUndoBlock0Logica
 		final_inventory_sequence
 			= cluster_tt_inventory_address_sequence(&predecessor.scope, key->segment_id);
 		if (final_inventory_sequence != inventory_sequence
-			|| !cluster_undo_retention_scn_is_finite(original)
 			|| !cluster_semantic_activation_modifier_recheck(&admission, true)
 			|| cluster_undo_block0_current_recheck_exclusive(&guard) != CLUSTER_UNDO_BLOCK0_OK
 			|| !cluster_undo_retention_horizon_enabled) {
+			result = CLUSTER_UNDO_BLOCK0_AUTHORITY_DENIED;
+			goto reuse_done;
+		}
+		/* Only a stable, otherwise authorized predecessor is skippable. */
+		if (!cluster_undo_retention_scn_is_finite(original)) {
+			if (retained != NULL)
+				*retained = true;
 			result = CLUSTER_UNDO_BLOCK0_AUTHORITY_DENIED;
 			goto reuse_done;
 		}

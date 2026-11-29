@@ -1563,6 +1563,7 @@ UT_TEST(test_undo_effective_cap_clamps_and_never_falls_below_current)
 UT_TEST(test_full_undo_pool_selects_exact_recyclable_supply_without_rewrite)
 {
 	ClusterUndoSegmentExtendPlan plan;
+	ClusterUndoSegmentScan scan = { 0 };
 	uint32 segment_id;
 
 	if (!undo_test_fixture_begin())
@@ -1570,19 +1571,25 @@ UT_TEST(test_full_undo_pool_selects_exact_recyclable_supply_without_rewrite)
 	/* Exercise the actual allocator against all 256 present slot files. */
 	for (segment_id = 1; segment_id <= CLUSTER_UNDO_SEGS_PER_INSTANCE; segment_id++)
 		UT_ASSERT(undo_test_write_header(segment_id, SEGMENT_ACTIVE));
-	UT_ASSERT(!cluster_undo_segment_extend_or_create(1, &plan));
+	UT_ASSERT(!cluster_undo_segment_extend_or_create(1, &(ClusterUndoSegmentScan){ 0 }, &plan));
 	UT_ASSERT(plan.at_hard_cap);
 	UT_ASSERT_EQ(plan.segment_id, 0);
 
-	/* The first/fixed and current slots remain live; only slot 10 is reusable. */
+	/* The first/fixed and current slots remain live; two separated recyclable slots precede the cap. */
 	UT_ASSERT(undo_test_write_header(10, SEGMENT_RECYCLABLE));
-	UT_ASSERT(cluster_undo_segment_extend_or_create(1, &plan));
+	UT_ASSERT(undo_test_write_header(255, SEGMENT_RECYCLABLE));
+	UT_ASSERT(cluster_undo_segment_extend_or_create(1, &scan, &plan));
 	UT_ASSERT(!plan.at_hard_cap);
 	UT_ASSERT(plan.needs_reuse);
 	UT_ASSERT_EQ(plan.segment_id, 10);
 	UT_ASSERT_EQ(plan.generation, 0);
 	/* A plan is not a rewrite or generation publication. */
 	UT_ASSERT_EQ(cluster_undo_segment_generation(10, 1), plan.generation);
+	UT_ASSERT(cluster_undo_segment_extend_or_create(1, &scan, &plan));
+	UT_ASSERT_EQ(plan.segment_id, 255);
+	UT_ASSERT(plan.needs_reuse);
+	UT_ASSERT(!cluster_undo_segment_extend_or_create(1, &scan, &plan));
+	UT_ASSERT(plan.at_hard_cap);
 	undo_test_fixture_end();
 }
 
@@ -1608,7 +1615,7 @@ UT_TEST(test_allocated_nonempty_tt_is_not_fresh_supply)
 		UT_ASSERT_EQ(
 			pwrite(fd, &old_slot, sizeof(old_slot), offsetof(UndoSegmentHeaderData, tt_slots)),
 			sizeof(old_slot));
-		UT_ASSERT(cluster_undo_segment_extend_or_create(1, &plan));
+		UT_ASSERT(cluster_undo_segment_extend_or_create(1, &(ClusterUndoSegmentScan){ 0 }, &plan));
 		UT_ASSERT_EQ(plan.segment_id, 2);
 		UT_ASSERT(!plan.needs_reuse);
 		UT_ASSERT_EQ(
@@ -1620,6 +1627,46 @@ UT_TEST(test_allocated_nonempty_tt_is_not_fresh_supply)
 	undo_test_fixture_end();
 }
 
+UT_TEST(test_pool_probe_failure_preserves_earlier_supply)
+{
+	ClusterUndoSegmentScan scan = { 0 };
+	ClusterUndoSegmentExtendPlan plan;
+
+	if (!undo_test_fixture_begin())
+		return;
+	UT_ASSERT(undo_test_write_header(1, SEGMENT_RECYCLABLE));
+	UT_ASSERT(undo_test_write_header(2, SEGMENT_ACTIVE));
+	undo_test_segment_path(2, undo_test_open_fail_path, sizeof(undo_test_open_fail_path));
+	UT_ASSERT(cluster_undo_segment_extend_or_create(1, &scan, &plan));
+	UT_ASSERT_EQ(plan.segment_id, 1);
+	UT_ASSERT(plan.needs_reuse);
+	UT_ASSERT(!cluster_undo_segment_extend_or_create(1, &scan, &plan));
+	UT_ASSERT(!plan.at_hard_cap);
+	UT_ASSERT_EQ(plan.segment_id, 0);
+	undo_test_fixture_end();
+}
+
+UT_TEST(test_segment_scan_read_error_precedes_later_supply)
+{
+	ClusterUndoSegmentScan scan = { 0 };
+	ClusterUndoSegmentExtendPlan plan;
+	char path[MAXPGPATH];
+
+	if (!undo_test_fixture_begin())
+		return;
+	UT_ASSERT(undo_test_write_header(1, SEGMENT_RECYCLABLE));
+	UT_ASSERT(undo_test_write_header(2, SEGMENT_RECYCLABLE));
+	UT_ASSERT(undo_test_write_header(3, SEGMENT_ALLOCATED));
+	UT_ASSERT(cluster_undo_segment_extend_or_create(1, &scan, &plan));
+	UT_ASSERT_EQ(plan.segment_id, 1);
+	undo_test_segment_path(2, path, sizeof(path));
+	UT_ASSERT_EQ(truncate(path, BLCKSZ - 1), 0);
+	UT_ASSERT(!cluster_undo_segment_extend_or_create(1, &scan, &plan));
+	UT_ASSERT(!plan.at_hard_cap);
+	UT_ASSERT_EQ(plan.segment_id, 0);
+	undo_test_fixture_end();
+}
+
 UT_TEST(test_absent_segment_selection_does_not_publish_a_file)
 {
 	ClusterUndoSegmentExtendPlan plan;
@@ -1627,7 +1674,7 @@ UT_TEST(test_absent_segment_selection_does_not_publish_a_file)
 	if (!undo_test_fixture_begin())
 		return;
 	UT_ASSERT(undo_test_write_header(1, SEGMENT_ACTIVE));
-	UT_ASSERT(cluster_undo_segment_extend_or_create(1, &plan));
+	UT_ASSERT(cluster_undo_segment_extend_or_create(1, &(ClusterUndoSegmentScan){ 0 }, &plan));
 	UT_ASSERT_EQ(plan.segment_id, 2);
 	UT_ASSERT_EQ(plan.generation, 0);
 	UT_ASSERT(plan.needs_provision);
@@ -4946,7 +4993,7 @@ UT_TEST(test_receipt_consumer_later_apply_error_cannot_reuse_earlier_result)
 int
 main(int argc, char **argv)
 {
-	UT_PLAN(115);
+	UT_PLAN(117);
 	UT_RUN(test_lifecycle_activation_refusal_reports_original_current_stage);
 	UT_RUN(test_receipt_lifecycle_reports_original_shared_path_without_replay);
 	UT_RUN(test_receipt_lifecycle_begin_unknown_and_cancel_do_not_borrow_shared_path);
@@ -4973,6 +5020,8 @@ main(int argc, char **argv)
 	UT_RUN(test_a148_undo_stop_all_slots_and_late_invalid_do_not_clear_debt);
 	UT_RUN(test_a148_undo_stop_does_not_confuse_extent_and_cursor_cache_with_writer);
 	UT_RUN(test_allocated_nonempty_tt_is_not_fresh_supply);
+	UT_RUN(test_pool_probe_failure_preserves_earlier_supply);
+	UT_RUN(test_segment_scan_read_error_precedes_later_supply);
 	UT_RUN(test_absent_segment_selection_does_not_publish_a_file);
 	UT_RUN(test_terminal_tt_only_sweep_preserves_actual_recycle_eligibility);
 	UT_RUN(test_record_seal_owner_ignores_every_nonactive_predecessor);

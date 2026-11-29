@@ -644,14 +644,17 @@ cluster_undo_segment_try_mark_recyclable(uint32 segment_id, uint8 owner_instance
  *	live reader can legally dereference into a recyclable segment, and
  *	block headers carry first_change_scn for generation telling).
  *	Caller holds no lifecycle/content lock.  Returns the
- *	segment_id, or 0 on I/O failure (caller falls back to fresh create).
+ *	segment_id on success. On failure only an exact predecessor lacking its
+ *	original horizon sets retained, allowing the caller to try the next slot.
  */
 static uint32 cluster_undo_segment_reuse_in_place_capacity_body(uint32 segment_id,
 																uint8 owner_instance,
-																uint32 old_generation);
+																uint32 old_generation,
+																bool *retained);
 
 uint32
-cluster_undo_segment_reuse_in_place(uint32 segment_id, uint8 owner_instance, uint32 old_generation)
+cluster_undo_segment_reuse_in_place(uint32 segment_id, uint8 owner_instance, uint32 old_generation,
+									bool *retained)
 {
 	bool entered = cluster_undo_capacity_write_scope_begin();
 	uint32 result;
@@ -659,7 +662,7 @@ cluster_undo_segment_reuse_in_place(uint32 segment_id, uint8 owner_instance, uin
 	PG_TRY();
 	{
 		result = cluster_undo_segment_reuse_in_place_capacity_body(segment_id, owner_instance,
-																   old_generation);
+																   old_generation, retained);
 	}
 	PG_FINALLY();
 	{
@@ -671,7 +674,7 @@ cluster_undo_segment_reuse_in_place(uint32 segment_id, uint8 owner_instance, uin
 
 static uint32
 cluster_undo_segment_reuse_in_place_capacity_body(uint32 segment_id, uint8 owner_instance,
-												  uint32 old_generation)
+												  uint32 old_generation, bool *retained)
 {
 	PGAlignedBlock page;
 	UndoSegmentHeaderData *hdr;
@@ -679,6 +682,8 @@ cluster_undo_segment_reuse_in_place_capacity_body(uint32 segment_id, uint8 owner
 	ClusterUndoBlock0Generation expected;
 	ClusterUndoBlock0Result result;
 
+	if (retained != NULL)
+		*retained = false;
 	if (segment_id == 0 || old_generation == UINT32_MAX || owner_instance < 1
 		|| owner_instance > UNDO_OWNER_INSTANCE_MAX)
 		return 0;
@@ -690,7 +695,8 @@ cluster_undo_segment_reuse_in_place_capacity_body(uint32 segment_id, uint8 owner
 	key.segment_id = segment_id;
 	expected.known = true;
 	expected.value = old_generation;
-	result = cluster_undo_block0_current_live_owner_reuse_exact(&key, &expected, page.data, 10000);
+	result = cluster_undo_block0_current_live_owner_reuse_exact(&key, &expected, page.data, 10000,
+																retained);
 	if (result != CLUSTER_UNDO_BLOCK0_OK)
 		return 0;
 
@@ -871,22 +877,22 @@ cluster_undo_segment_read_state(uint32 segment_id, uint8 owner_instance)
  *   (declared in cluster_guc.h, registered in Step 7).  Effective cap =
  *   min(GUC value, CLUSTER_UNDO_SEGS_PER_INSTANCE = 256 encoding limit).
  *
- *   Lock contract: caller holds lifecycle_lock (NOT cursor_lock).
+ *   Lock contract: caller owns cursor_lock and probes under lifecycle_lock.
  *   File I/O happens under lifecycle_lock per spec §3.2.
  * ============================================================ */
 
 bool
-cluster_undo_segment_extend_or_create(uint8 owner_instance, ClusterUndoSegmentExtendPlan *plan)
+cluster_undo_segment_extend_or_create(uint8 owner_instance, ClusterUndoSegmentScan *scan,
+									  ClusterUndoSegmentExtendPlan *plan)
 {
 	uint32 slot;
 	uint32 base_segment_id;
-	uint32 effective_cap;
 
 	if (plan == NULL)
 		return false;
 	memset(plan, 0, sizeof(*plan));
 
-	if (owner_instance < 1 || owner_instance > UNDO_OWNER_INSTANCE_MAX)
+	if (scan == NULL || owner_instance < 1 || owner_instance > UNDO_OWNER_INSTANCE_MAX)
 		return false;
 
 	/*
@@ -897,7 +903,7 @@ cluster_undo_segment_extend_or_create(uint8 owner_instance, ClusterUndoSegmentEx
 	 * Caller MUST hold lifecycle_lock per spec §3.2 — this probe happens
 	 * within that lock so current_pool_size is non-stale.
 	 */
-	{
+	if (scan->limit == 0 && !scan->probe_failed) {
 		/*
 		 * cluster_undo_segments_max_per_instance is declared in
 		 * cluster/cluster_guc.h (included above), so no local extern is
@@ -907,6 +913,7 @@ cluster_undo_segment_extend_or_create(uint8 owner_instance, ClusterUndoSegmentEx
 		 */
 		int guc_val = cluster_undo_segments_max_per_instance;
 		uint32 current_pool_size = 0;
+		uint32 effective_cap;
 		uint32 probe_slot;
 
 		if (guc_val <= 0 || guc_val > (int)CLUSTER_UNDO_SEGS_PER_INSTANCE)
@@ -925,12 +932,16 @@ cluster_undo_segment_extend_or_create(uint8 owner_instance, ClusterUndoSegmentEx
 			path_ret
 				= cluster_undo_path_resolve(cluster_undo_intent_for_owner(owner_instance),
 											owner_instance, probe_segment_id, path, sizeof(path));
-			if (path_ret != 0)
+			if (path_ret != 0) {
+				scan->probe_failed = true;
 				break;
+			}
 
 			probe_fd = BasicOpenFile(path, O_RDONLY | PG_BINARY);
-			if (probe_fd < 0)
+			if (probe_fd < 0) {
+				scan->probe_failed = (errno != ENOENT);
 				break;
+			}
 			close(probe_fd);
 			current_pool_size++;
 		}
@@ -945,6 +956,9 @@ cluster_undo_segment_extend_or_create(uint8 owner_instance, ClusterUndoSegmentEx
 					 errhint("Reload value will not retro-shrink existing pool.")));
 			effective_cap = current_pool_size;
 		}
+		/* A later probe error does not disqualify an earlier candidate.
+		 * Reaching that boundary reports the I/O failure, not a full pool. */
+		scan->limit = scan->probe_failed ? current_pool_size : effective_cap;
 	}
 
 	/* segment_id space for this owner_instance:
@@ -955,17 +969,18 @@ cluster_undo_segment_extend_or_create(uint8 owner_instance, ClusterUndoSegmentEx
 	 */
 	base_segment_id = (uint32)(owner_instance - 1) * CLUSTER_UNDO_SEGS_PER_INSTANCE + 1;
 
-	/* Iterate slots — find first one where the file doesn't yet exist. */
-	for (slot = 0; slot < effective_cap; slot++) {
+	/* A retained candidate consumes its slot in this pass. */
+	for (slot = scan->next_slot; slot < scan->limit; slot++) {
 		char path[MAXPGPATH];
 		int ret;
 		int fd;
 		uint32 new_segment_id = base_segment_id + slot;
 
+		scan->next_slot = slot + 1;
 		ret = cluster_undo_path_resolve(cluster_undo_intent_for_owner(owner_instance),
 										owner_instance, new_segment_id, path, sizeof(path));
 		if (ret != 0)
-			continue;
+			return false;
 
 		fd = BasicOpenFile(path, O_RDONLY | PG_BINARY);
 		if (fd >= 0) {
@@ -980,9 +995,10 @@ cluster_undo_segment_extend_or_create(uint8 owner_instance, ClusterUndoSegmentEx
 			ssize_t rb = pg_pread(fd, peek.data, BLCKSZ, 0);
 
 			close(fd);
-			if (rb == BLCKSZ
-				&& cluster_undo_segment_header_identity_ok(peek.data, new_segment_id,
-														   owner_instance)) {
+			if (rb != BLCKSZ)
+				return false;
+			if (cluster_undo_segment_header_identity_ok(peek.data, new_segment_id,
+														owner_instance)) {
 				UndoSegmentHeaderData *header = (UndoSegmentHeaderData *)peek.data;
 
 				if (header->segment_state == SEGMENT_RECYCLABLE) {
@@ -1023,8 +1039,7 @@ cluster_undo_segment_extend_or_create(uint8 owner_instance, ClusterUndoSegmentEx
 		return true;
 	}
 
-	/* All slots taken — hard cap reached. */
-	plan->at_hard_cap = true;
+	plan->at_hard_cap = !scan->probe_failed;
 	return false;
 }
 

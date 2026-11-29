@@ -35,6 +35,7 @@ static bool cursor_locked, lifecycle_locked;
 static bool capacity_track, capacity_throw_after_physical;
 static bool select_ok, mutation_ok, generation_mismatch;
 static bool drift_on_provision, drift_on_seal, drift_on_range;
+static bool first_retained, later_supply;
 static unsigned selections, provisions, reuses, seals, activations, tail_inits, ranges;
 static uint32 first_free, candidate_generation, range_segment, range_start, range_count;
 static uint8 candidate_state;
@@ -104,10 +105,23 @@ cluster_undo_segment_first_free_block(uint32 seg, uint8 owner)
 }
 
 bool
-cluster_undo_segment_extend_or_create(uint8 owner, ClusterUndoSegmentExtendPlan *out)
+cluster_undo_segment_extend_or_create(uint8 owner, ClusterUndoSegmentScan *scan,
+									  ClusterUndoSegmentExtendPlan *out)
 {
 	if (owner != 1 || !cursor_locked || !lifecycle_locked || ++selections > 4)
 		abort();
+	if (first_retained && selections == 2) {
+		UT_ASSERT_EQ(scan->next_slot, 2);
+		if (!later_supply) {
+			memset(out, 0, sizeof(*out));
+			out->at_hard_cap = true;
+			return false;
+		}
+		plan.segment_id = 3;
+		plan.needs_reuse = false;
+		plan.needs_provision = true;
+	}
+	scan->next_slot = plan.segment_id;
 	*out = plan;
 	return select_ok;
 }
@@ -116,7 +130,7 @@ void
 cluster_undo_segment_allocate(uint32 seg, uint8 owner)
 {
 	check_io(owner);
-	if (seg != 2)
+	if (seg != plan.segment_id)
 		abort();
 	provisions++;
 	candidate_state = SEGMENT_ALLOCATED;
@@ -127,13 +141,19 @@ cluster_undo_segment_allocate(uint32 seg, uint8 owner)
 }
 
 uint32
-cluster_undo_segment_reuse_in_place(uint32 seg, uint8 owner, uint32 generation)
+cluster_undo_segment_reuse_in_place(uint32 seg, uint8 owner, uint32 generation, bool *retained)
 {
 	check_io(owner);
-	if (seg != 2 || generation != plan.generation)
+	if (seg != plan.segment_id || generation != plan.generation)
 		abort();
 	reuses++;
-	candidate_state = SEGMENT_ALLOCATED;
+	*retained = first_retained && seg == 2;
+	if (*retained) {
+		candidate_state = SEGMENT_RECYCLABLE;
+		return 0;
+	}
+	/* A later state sample cannot turn a failed rebirth into a winner. */
+	candidate_state = mutation_ok ? SEGMENT_ALLOCATED : SEGMENT_ACTIVE;
 	plan.needs_reuse = false;
 	return mutation_ok ? seg : 0;
 }
@@ -143,13 +163,13 @@ cluster_undo_segment_read_state(uint32 seg, uint8 owner)
 {
 	if (owner != 1)
 		abort();
-	return seg == 2 ? candidate_state : SEGMENT_ACTIVE;
+	return seg == plan.segment_id ? candidate_state : SEGMENT_ACTIVE;
 }
 
 uint32
 cluster_undo_segment_generation(uint32 seg, uint8 owner)
 {
-	if (owner != 1 || seg != 2)
+	if (owner != 1 || seg != plan.segment_id)
 		abort();
 	return candidate_generation;
 }
@@ -192,7 +212,7 @@ cluster_undo_segment_mark_active(uint32 seg, uint8 owner)
 {
 	check_io(owner);
 	activations++;
-	if (seg == 2 && mutation_ok)
+	if (seg == plan.segment_id && mutation_ok)
 		candidate_state = SEGMENT_ACTIVE;
 	return mutation_ok;
 }
@@ -201,7 +221,7 @@ bool
 cluster_undo_segment_tail_block_init(uint32 seg, uint8 owner, uint32 block)
 {
 	check_io(owner);
-	if (seg != 2 || block != 1)
+	if (seg != plan.segment_id || block != 1)
 		abort();
 	tail_inits++;
 	return true;
@@ -236,6 +256,7 @@ reset_fixture(bool cold)
 	plan.generation = candidate_generation = 4;
 	candidate_state = SEGMENT_ALLOCATED;
 	select_ok = mutation_ok = true;
+	first_retained = later_supply = false;
 	generation_mismatch = drift_on_provision = drift_on_seal = drift_on_range = false;
 	cursor_locked = lifecycle_locked = false;
 	selections = provisions = reuses = seals = activations = tail_inits = ranges = 0;
@@ -289,6 +310,27 @@ UT_TEST(test_cold_full_segment_reuses_exact_candidate_once)
 	assert_claimed(&ext, 2, 1);
 	UT_ASSERT_EQ(selections, 1);
 	UT_ASSERT_EQ(reuses, 1);
+}
+
+UT_TEST(test_record_extent_continues_past_retained_segment)
+{
+	for (unsigned supply = 0; supply < 2; supply++) {
+		ClusterUndoExtent ext = { 0 };
+		reset_fixture(false);
+		first_retained = plan.needs_reuse = true;
+		later_supply = supply != 0;
+		UT_ASSERT_EQ(claim_undo_extent(&ext, 1, 1, 100), supply ? CLAIM_OK : CLAIM_HARD_CAP);
+		UT_ASSERT_EQ(selections, 2);
+		UT_ASSERT_EQ(reuses, 1);
+		UT_ASSERT_EQ(provisions, supply);
+		UT_ASSERT_EQ(seals, supply);
+		UT_ASSERT_EQ(pg_atomic_read_u64(&state.segment_hard_cap_fail_count), !supply);
+		if (supply)
+			assert_claimed(&ext, 3, 1);
+		else
+			UT_ASSERT_EQ(state.active_segment_id, 1);
+		UT_ASSERT(!cursor_locked && !lifecycle_locked);
+	}
 }
 
 UT_TEST(test_warm_full_segment_still_rolls)
@@ -347,6 +389,7 @@ UT_TEST(test_generation_or_io_failure_remains_closed)
 		drift_on_range = (fault == 3);
 		UT_ASSERT_EQ(claim_undo_extent(&ext, 1, 1, 100), fault < 2 ? CLAIM_FS_FAIL : CLAIM_IO_FAIL);
 		UT_ASSERT_EQ(state.active_segment_id, 0);
+		UT_ASSERT_EQ(selections, 1);
 		UT_ASSERT_EQ(pg_atomic_read_u64(&state.extent_claim_count), 0);
 		UT_ASSERT(!cursor_locked && !lifecycle_locked);
 	}
@@ -406,7 +449,8 @@ UT_TEST(test_capacity_actual_claim_publication_and_error_retirement)
 int
 main(void)
 {
-	UT_PLAN(10);
+	UT_PLAN(11);
+	UT_RUN(test_record_extent_continues_past_retained_segment);
 	UT_RUN(test_capacity_actual_claim_publication_and_error_retirement);
 	UT_RUN(test_cold_full_segment_claims_existing_successor);
 	UT_RUN(test_cold_full_segment_provisions_once);

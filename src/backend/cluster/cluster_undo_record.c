@@ -1487,6 +1487,7 @@ claim_retry_locked:
 
 	if (n == 0) {
 		/* Segment full / corrupt bitmap -> select fresh or exact reuse. */
+		ClusterUndoSegmentScan scan = { 0 };
 		ClusterUndoSegmentExtendPlan extend_plan;
 		uint32 old_seg = seg;
 		uint32 previous_active_segment = UndoRecordShared->active_segment_id;
@@ -1494,6 +1495,7 @@ claim_retry_locked:
 		uint32 reused = 0;
 		bool selected = false;
 
+	claim_next_segment_locked:
 		/*
 		 * Attribute the candidate's header probes to the extent claim. First
 		 * publication and reuse run separately after releasing lifecycle_lock;
@@ -1502,7 +1504,7 @@ claim_retry_locked:
 		pgstat_report_wait_start(WAIT_EVENT_CLUSTER_UNDO_EXTENT_CLAIM);
 		PG_TRY();
 		{
-			selected = cluster_undo_segment_extend_or_create(owner_instance, &extend_plan);
+			selected = cluster_undo_segment_extend_or_create(owner_instance, &scan, &extend_plan);
 		}
 		PG_CATCH();
 		{
@@ -1526,6 +1528,8 @@ claim_retry_locked:
 		}
 		new_seg = extend_plan.segment_id;
 		if (extend_plan.needs_reuse || extend_plan.needs_provision) {
+			bool retained = false;
+
 			/* 0xFB XCUR may wait or perform I/O.  Freeze the exact candidate
 			 * under lifecycle_lock, then release it before the transition. */
 			LWLockRelease(&UndoRecordShared->lifecycle_lock.lock);
@@ -1537,7 +1541,7 @@ claim_retry_locked:
 					reused = new_seg;
 				} else
 					reused = cluster_undo_segment_reuse_in_place(new_seg, owner_instance,
-																 extend_plan.generation);
+																 extend_plan.generation, &retained);
 			}
 			PG_CATCH();
 			{
@@ -1553,7 +1557,11 @@ claim_retry_locked:
 			 * cursor requires recomputing from the installed winner. */
 			if (UndoRecordShared->active_segment_id != previous_active_segment)
 				goto claim_retry_locked;
-			if (cluster_undo_segment_read_state(new_seg, owner_instance) == (uint8)SEGMENT_ACTIVE)
+			if (retained)
+				goto claim_next_segment_locked;
+			if (reused != 0
+				&& cluster_undo_segment_read_state(new_seg, owner_instance)
+					   == (uint8)SEGMENT_ACTIVE)
 				goto claim_retry_locked;
 			if (reused == 0
 				|| (extend_plan.needs_provision
@@ -4576,6 +4584,7 @@ cluster_undo_tt_rollover_locked_capacity_body(int node_id, uint32 old_segment_id
 	ClusterUndoBlock0LogicalKey logical;
 	ClusterUndoBlock0LiveOwnerPublication publication;
 	ClusterUndoBlock0Result current_result;
+	ClusterUndoSegmentScan scan;
 	ClusterUndoSegmentExtendPlan extend_plan;
 	uint32 cur;
 	uint32 new_segment_id;
@@ -4596,6 +4605,7 @@ cluster_undo_tt_rollover_locked_capacity_body(int node_id, uint32 old_segment_id
 	LWLockAcquire(&UndoRecordShared->lifecycle_lock.lock, LW_EXCLUSIVE);
 
 rollover_retry_locked:
+	scan = (ClusterUndoSegmentScan){ 0 };
 	/* Double-checked: a peer may already have rolled this node over. */
 	cur = cluster_tt_slot_current_segment(node_id);
 	if (cur != 0 && cur != old_segment_id) {
@@ -4608,9 +4618,10 @@ rollover_retry_locked:
 		return cur;
 	}
 
+rollover_next_segment_locked:
 	PG_TRY();
 	{
-		selected = cluster_undo_segment_extend_or_create(owner_instance, &extend_plan);
+		selected = cluster_undo_segment_extend_or_create(owner_instance, &scan, &extend_plan);
 	}
 	PG_CATCH();
 	{
@@ -4638,6 +4649,8 @@ rollover_retry_locked:
 	}
 	new_segment_id = extend_plan.segment_id;
 	if (extend_plan.needs_reuse || extend_plan.needs_provision) {
+		bool retained = false;
+
 		/* A later selection failure does not undo this producer attempt.
 		 * Preserve that fact across rollover_retry_locked. */
 		no_side_effects = false;
@@ -4649,7 +4662,7 @@ rollover_retry_locked:
 				reused = new_segment_id;
 			} else
 				reused = cluster_undo_segment_reuse_in_place(new_segment_id, owner_instance,
-															 extend_plan.generation);
+															 extend_plan.generation, &retained);
 		}
 		PG_CATCH();
 		{
@@ -4666,8 +4679,11 @@ rollover_retry_locked:
 			LWLockRelease(&UndoRecordShared->cursor_lock.lock);
 			return cur;
 		}
-		if (cluster_undo_segment_read_state(new_segment_id, owner_instance)
-			== (uint8)SEGMENT_ACTIVE)
+		if (retained)
+			goto rollover_next_segment_locked;
+		if (reused != 0
+			&& cluster_undo_segment_read_state(new_segment_id, owner_instance)
+				   == (uint8)SEGMENT_ACTIVE)
 			goto rollover_retry_locked;
 		if (reused == 0
 			|| (extend_plan.needs_provision
