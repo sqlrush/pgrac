@@ -157,6 +157,8 @@ def canonical_clock(obj):
 def check_anchor(row):
     if not isinstance(row, dict):
         raise ValueError("missing clock sample")
+    if row.get("status") == "UNKNOWN":
+        raise ValueError("clock sample is marked UNKNOWN")
     canonical_clock(row.get("collector"))
     reply = row.get("stamp")
     canonical_clock(reply)

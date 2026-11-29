@@ -40,6 +40,29 @@ class JournalClock(unittest.TestCase):
                          {"collector": self.first["collector"],
                           "lower_ns": 100, "upper_ns": 9000})
 
+    def test_bound_refuses_archived_unknown_on_either_side(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            before, after = (Path(tmp) / name for name in ("before.json", "after.json"))
+            python = [sys.executable, "-B"] + (["-O"] if sys.flags.optimize else [])
+            cmd = [*python, str(TOOL), "bound", str(before), str(after)]
+            for first_unknown, last_unknown in ((False, False), (True, False),
+                                                (False, True), (True, True)):
+                with self.subTest(first_unknown=first_unknown, last_unknown=last_unknown):
+                    for path, row, unknown in ((before, self.first, first_unknown),
+                                               (after, self.last, last_unknown)):
+                        path.write_text(json.dumps(dict(row, status="UNKNOWN") if unknown else row))
+                    result = subprocess.run(cmd, input=json.dumps(ENTRY), text=True, capture_output=True)
+                    output = json.loads(result.stdout)
+                    if first_unknown or last_unknown:
+                        self.assertEqual(result.returncode, 1, result.stdout)
+                        self.assertEqual(output["status"], "UNKNOWN")
+                        self.assertNotIn("lower_ns", output)
+                        self.assertNotIn("upper_ns", output)
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stdout)
+                        self.assertEqual(output, {"collector": self.first["collector"],
+                                                  "lower_ns": 100, "upper_ns": 9000})
+
     def test_pressure_is_opt_in_on_the_stamp_transport(self):
         ident = clock.identity()
         cmd = [sys.executable, "-B", str(TOOL), "stamp"]
