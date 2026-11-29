@@ -8574,10 +8574,22 @@ test_cluster_undo_native_tt_read: test_cluster_undo_native_tt_read.c \
 		test_cluster_undo_publication_alloc_product.o \
 		$(CLUSTER_UNDO_TEST_GC_SECTIONS) $(CLUSTER_UNIT_PORT_LIBS) -o $@
 
-TESTS += test_cluster_undo_native_tt_read
-all: test_cluster_undo_native_tt_read
+test_cluster_tt_scan_namespace: test_cluster_tt_scan_namespace.c test_cluster_undo_native_tt_read.c \
+		test_cluster_undo_smgr_publication.c unit_test.h \
+		$(top_srcdir)/src/backend/cluster/storage/cluster_undo_smgr.c \
+		$(top_srcdir)/src/common/cluster_clog_file.c \
+		$(top_srcdir)/src/common/cluster_recovery_file_identity.c \
+		test_cluster_undo_publication_alloc_product.o $(CLUSTER_TT_DURABLE_O)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
+		$(top_srcdir)/src/common/cluster_clog_file.c \
+		$(top_srcdir)/src/common/cluster_recovery_file_identity.c \
+		test_cluster_undo_publication_alloc_product.o $(CLUSTER_TT_DURABLE_O) \
+		$(CLUSTER_UNDO_TEST_GC_SECTIONS) $(CLUSTER_UNIT_PORT_LIBS) -o $@
+
+TESTS += test_cluster_undo_native_tt_read test_cluster_tt_scan_namespace
+all: test_cluster_undo_native_tt_read test_cluster_tt_scan_namespace
 clean-undo-native-tt-read:
-	rm -f test_cluster_undo_native_tt_read test_cluster_undo_native_tt_read.d
+	rm -f test_cluster_undo_native_tt_read test_cluster_undo_native_tt_read.d test_cluster_tt_scan_namespace test_cluster_tt_scan_namespace.d
 clean: clean-undo-native-tt-read
 .PHONY: clean-undo-native-tt-read
 

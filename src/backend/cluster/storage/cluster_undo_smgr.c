@@ -857,6 +857,25 @@ undo_native_tt_probe(ClusterUndoPathIntent intent, uint32 segment_id, uint8 owne
 	return result;
 }
 
+/* A registration can survive replacement of its named file. Compare the FD
+ * used by pread to the currently resolved, regular leaf. Drop a stale cached
+ * descriptor so a retry can open the selected file under a fresh borrow. */
+static bool
+undo_native_tt_fd_current(ClusterUndoPathIntent intent, uint32 segment_id, uint8 owner, int fd)
+{
+	char path[MAXPGPATH];
+	struct stat held, named;
+
+	if (cluster_undo_path_resolve(intent, owner, segment_id, path, sizeof(path)) == 0
+		&& fstat(fd, &held) == 0 && lstat(path, &named) == 0
+		&& S_ISREG(held.st_mode) && S_ISREG(named.st_mode)
+		&& held.st_dev == named.st_dev && held.st_ino == named.st_ino)
+		return true;
+	if (cached_fd == fd)
+		fd_cache_close();
+	return false;
+}
+
 /* This protects only this physical read/sync. The original caller still owns its
  * path/current/recovery authority and must bind any longer resident lifetime.
  * An idle cached FD has no table borrow: each operation reselects and checks
@@ -885,14 +904,16 @@ undo_native_tt_read(ClusterUndoPathIntent intent, uint32 segment_id, uint8 owner
 
 		if (cluster_control_native_file_current_v2(&borrow)
 			&& (fd = get_segment_fd(intent, segment_id, owner_instance)) >= 0
-			&& cluster_control_native_file_current_v2(&borrow)) {
+			&& cluster_control_native_file_current_v2(&borrow)
+			&& undo_native_tt_fd_current(intent, segment_id, owner_instance, fd)) {
 			ssize_t count = pg_pread(fd, page.data, BLCKSZ, 0);
 
 			cluster_undo_record_note_smgr_pread();
 			ok = count == BLCKSZ
 				 && cluster_tt_file_reference_matches_v2(page.data, BLCKSZ, &borrow.expected)
 				 && cluster_undo_segment_header_integrity(page.data) == CLUSTER_UNDO_HEADER_VALID
-				 && cluster_control_native_file_current_v2(&borrow);
+				 && cluster_control_native_file_current_v2(&borrow)
+				 && undo_native_tt_fd_current(intent, segment_id, owner_instance, fd);
 			/* Preserve the original checkpoint recorder or explicit same-FD
 			 * sync, with the identity still borrowed through completion. */
 			if (ok && sync_header) {

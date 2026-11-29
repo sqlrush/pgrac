@@ -1144,10 +1144,12 @@ cluster_undo_smgr_read_block(ClusterUndoPathIntent intent pg_attribute_unused(),
  */
 static uint32 g_unreadable_existing_segment = 0;
 
-bool
-cluster_undo_segment_file_exists(uint8 owner_instance pg_attribute_unused(), uint32 segment_id)
+ClusterUndoSegmentPresence
+cluster_undo_segment_file_presence(ClusterUndoPathIntent intent pg_attribute_unused(),
+								   uint8 owner_instance pg_attribute_unused(), uint32 segment_id)
 {
-	return segment_id == g_unreadable_existing_segment;
+	return segment_id == g_unreadable_existing_segment ? CLUSTER_UNDO_SEGMENT_PRESENT
+													   : CLUSTER_UNDO_SEGMENT_ABSENT;
 }
 
 

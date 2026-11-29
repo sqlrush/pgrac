@@ -1060,15 +1060,53 @@ cluster_undo_segment_scan_max_existing(uint8 owner_instance)
 }
 
 
-/*
- * cluster_undo_segment_file_exists -- spec-3.22 lock-free existence probe.
- *
- *	Resolves the segment path and checks access(F_OK).  Lock-free and side-effect
- *	free: existence is monotone (an allocated segment file is never deleted, only
- *	recycled in place), so the by-xid resolve can use this to distinguish an
- *	absent segment (sound scan skip) from an existing-but-unreadable one
- *	(incomplete scan -> SCAN_UNAVAILABLE).  Returns false on a bad path / range.
- */
+/* Only ENOENT for the leaf in a selected, still-named owner directory can
+ * account for a missing segment in a complete scan. In particular, ENOENT
+ * from the path selector or from opening the directory is not leaf evidence. */
+ClusterUndoSegmentPresence
+cluster_undo_segment_file_presence(ClusterUndoPathIntent intent, uint8 owner, uint32 segment_id)
+{
+	char path[MAXPGPATH];
+	char *leaf;
+	struct stat directory, named, entry;
+	ClusterUndoSegmentPresence result = CLUSTER_UNDO_SEGMENT_UNAVAILABLE;
+	int dirfd;
+
+	if (owner == 0 || owner > UNDO_OWNER_INSTANCE_MAX || segment_id == 0
+		|| (segment_id - 1) / CLUSTER_UNDO_SEGS_PER_INSTANCE + 1 != owner
+		|| cluster_undo_path_resolve(intent, owner, segment_id, path, sizeof(path)) != 0)
+		return result;
+	leaf = strrchr(path, '/');
+	if (leaf == NULL || leaf == path || leaf[1] == '\0')
+		return result;
+	*leaf++ = '\0';
+	dirfd = BasicOpenFile(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | PG_BINARY);
+	if (dirfd < 0)
+		return result;
+	if (fstatat(dirfd, leaf, &entry, AT_SYMLINK_NOFOLLOW) == 0) {
+		if (S_ISREG(entry.st_mode))
+			result = CLUSTER_UNDO_SEGMENT_PRESENT;
+	} else if (errno == ENOENT && fstat(dirfd, &directory) == 0
+			   && lstat(path, &named) == 0 && S_ISDIR(named.st_mode)
+			   && directory.st_dev == named.st_dev && directory.st_ino == named.st_ino)
+		result = CLUSTER_UNDO_SEGMENT_ABSENT;
+	if (close(dirfd) != 0)
+		return CLUSTER_UNDO_SEGMENT_UNAVAILABLE;
+	if (result == CLUSTER_UNDO_SEGMENT_ABSENT) {
+		char current[MAXPGPATH];
+
+		/* Recovery scope can expire during I/O. Recheck after closing the
+		 * FD so a path-provider error cannot strand a borrowed descriptor. */
+		leaf[-1] = '/';
+		if (intent != cluster_undo_recovery_intent_for_owner(owner)
+			|| cluster_undo_path_resolve(intent, owner, segment_id, current, sizeof(current)) != 0
+			|| strcmp(current, path) != 0)
+			return CLUSTER_UNDO_SEGMENT_UNAVAILABLE;
+	}
+	return result;
+}
+
+/* Compatibility predicate for callers that only need a positive observation. */
 bool
 cluster_undo_segment_file_exists(uint8 owner_instance, uint32 segment_id)
 {

@@ -2959,6 +2959,7 @@ cluster_tt_durable_read_cold_header(const ClusterControlNativeFileBorrowV2 *sele
 	bool is_v2;
 
 	if (selected == NULL || expected == NULL || out == NULL || !expected->known
+		|| expected->value == UINT32_MAX
 		|| !cluster_enabled || InRecovery || cluster_node_id < 0
 		|| cluster_node_id >= UNDO_OWNER_INSTANCE_MAX
 		|| cluster_control_native_files_mode_v2() != CLUSTER_NATIVE_FILES_MANAGED_V2
@@ -3013,12 +3014,15 @@ static bool
 durable_scan_read_header(uint8 owner, uint32 segment_id, char block[BLCKSZ], bool *scan_complete)
 {
 	ClusterUndoPathIntent intent = cluster_undo_recovery_intent_for_owner(owner);
+	ClusterUndoSegmentPresence presence;
 
 	if (cluster_undo_smgr_read_block(intent, segment_id, owner, 0, block))
 		return true;
-	if (!cluster_undo_segment_file_exists(owner, segment_id))
+	presence = cluster_undo_segment_file_presence(intent, owner, segment_id);
+	if (presence == CLUSTER_UNDO_SEGMENT_ABSENT)
 		return false;
-	if (cluster_undo_smgr_read_block(intent, segment_id, owner, 0, block))
+	if (presence == CLUSTER_UNDO_SEGMENT_PRESENT
+		&& cluster_undo_smgr_read_block(intent, segment_id, owner, 0, block))
 		return true;
 	*scan_complete = false;
 	return false;
@@ -3061,8 +3065,8 @@ cluster_tt_slot_durable_resolve_by_xid_origin(int origin_node, TransactionId xid
 	*commit_scn = InvalidScn;
 	if (!TransactionIdIsNormal(xid))
 		return CLUSTER_TT_DURABLE_SCAN_UNAVAILABLE;
-	if (origin_node < 0)
-		return CLUSTER_TT_DURABLE_SCAN_UNAVAILABLE; /* single-node degraded: no scan */
+	if (origin_node < 0 || origin_node >= UNDO_OWNER_INSTANCE_MAX)
+		return CLUSTER_TT_DURABLE_SCAN_UNAVAILABLE;
 
 	node = origin_node;
 	owner = (uint8)(node + 1);
@@ -3088,7 +3092,7 @@ cluster_tt_slot_durable_resolve_by_xid_origin(int origin_node, TransactionId xid
 	 *
 	 * Distinguishing "segment absent" (sound skip) from "existing but unreadable"
 	 * (incomplete scan): cluster_undo_smgr_read_block returns false for both, so
-	 * on a miss we probe cluster_undo_segment_file_exists().  Cost is O(local
+	 * on a miss we probe the leaf in the selected directory.  Cost is O(local
 	 * segments) as before; spec-3.13's xid index is the scan-cost optimization
 	 * (§6 R4), not a correctness change.
 	 */
@@ -3163,7 +3167,7 @@ cluster_tt_slot_durable_locate_any_by_xid_origin(int origin_node, TransactionId 
 	uint16 matched_wrap = 0;
 	uint8 matched_status = TT_SLOT_INVALID;
 
-	if (origin_node < 0 || !TransactionIdIsNormal(xid))
+	if (origin_node < 0 || origin_node >= UNDO_OWNER_INSTANCE_MAX || !TransactionIdIsNormal(xid))
 		return CLUSTER_TT_DURABLE_LOCATE_SCAN_UNAVAILABLE;
 	owner = (uint8)(origin_node + 1);
 	seg_lo = (uint32)origin_node * CLUSTER_UNDO_SEGS_PER_INSTANCE + 1;

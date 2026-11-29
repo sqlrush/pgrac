@@ -123,7 +123,7 @@ UT_TEST(exact_file_and_segment_generation_return_one_complete_image)
 
 UT_TEST(ineligible_requests_never_start_a_read)
 {
-	for (int cut = 0; cut < 14; cut++) {
+	for (int cut = 0; cut < 15; cut++) {
 		ClusterControlNativeFileBorrowV2 copy;
 		const ClusterControlNativeFileBorrowV2 *borrow = &selected;
 		reset_case();
@@ -143,6 +143,12 @@ UT_TEST(ineligible_requests_never_start_a_read)
 		case 11: borrow = NULL; break;
 		case 12: selected.expected.database_oid = 1; break;
 		case 13: selected.expected.tablespace_oid = 1; break;
+		case 14:
+			generation.value = UINT32_MAX;
+			((UndoSegmentHeaderDataV2 *)image.data)->wrap_count = generation.value;
+			UT_ASSERT(cluster_undo_segment_header_seal(image.data));
+			store_image(BLCKSZ);
+			break;
 		}
 		UT_ASSERT(!cluster_tt_durable_read_cold_header(borrow, &generation, &output));
 		UT_ASSERT_EQ(reads, 0);

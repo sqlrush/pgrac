@@ -57,10 +57,10 @@ bool cluster_control_native_file_acquire_v2(const ClusterControlFileKeyV2 *key,
 	ClusterControlNativeFileBorrowV2 *borrow)
 {
 	if (key->kind != CLUSTER_RECOVERY_FILE_UNDO_V2 || key->origin != 0 ||
-		key->database_oid != 0 || key->tablespace_oid != 0 || key->object_id != 1 ||
+		key->database_oid != 0 || key->tablespace_oid != 0 || key->object_id == 0 ||
 		borrow->private_self != 0) abort();
 	selected_acquires++;
-	if (selected_missing) return false;
+	if (selected_missing || key->object_id != selected.object_id) return false;
 	borrow->expected = selected;
 	borrow->table_generation = UNDO_NATIVE_TT_TABLE_GENERATION;
 	borrow->startup_generation = UNDO_NATIVE_TT_STARTUP_GENERATION;
