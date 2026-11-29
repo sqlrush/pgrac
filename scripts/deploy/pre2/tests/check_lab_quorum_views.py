@@ -6,10 +6,12 @@ N is the database node number. This offline check reports the observed node ID
 mapping. Live command success, collection provenance, and fencing are separate.
 For database-account IPC also capture db-quorumN.json on each guest using
 sudo -u pgrac python3 -I capture_lab_db_quorum.py and supply --db-ids UID GID.
+For the witness check, collect LC_ALL=C corosync-qnetd-tool -s and -l -v on
+the storage guest as qnetd-status.txt and qnetd-clients.txt and use --witness-tls.
 """
 
 import argparse
-from ipaddress import IPv4Address
+from ipaddress import IPv4Address, IPv6Address, ip_address
 import json
 from pathlib import Path
 import re
@@ -163,6 +165,56 @@ def check_db_read(report, uid, gid, members, local, cluster, ring):
         raise ValueError(f"database votequorum read mismatch for member {local}")
 
 
+def check_witness_tls(status, listing, witness, cluster, ring, members):
+    for label, expected in (("QNetd address", f"{witness}:5403"),
+                            ("TLS", "Required (client certificate required)"),
+                            ("Connected clients", "4"), ("Connected clusters", "1")):
+        if field(status, label) != expected:
+            raise ValueError(f"qnetd status mismatch for {label}")
+
+    # qnetd-tool -l -v prints a cluster header, then one indented block per client.
+    lines = iter(listing.splitlines())
+    if next(lines, None) != f'Cluster "{cluster}":':
+        raise ValueError("wrong or missing qnetd cluster")
+    options = {}
+    clients = {}
+    section = options
+    for line in lines:
+        if not line.strip():
+            continue
+        node = re.fullmatch(r"    Node ID ([0-9]+):", line)
+        if node:
+            member = node_id(node[1])
+            if member not in members or member in clients:
+                raise ValueError("unexpected or repeated qnetd client")
+            section = clients[member] = {}
+            continue
+        indent = "    " if section is options else "        "
+        # Only accept a field at the current native indentation level.
+        row = re.fullmatch(indent + r"([A-Za-z][A-Za-z -]*):[ \t]*(.+)", line)
+        if not row or row[1] in section:
+            raise ValueError("malformed or repeated qnetd listing field")
+        section[row[1]] = row[2].strip()
+    if options.get("Algorithm") != "LMS" or clients.keys() != members.keys():
+        raise ValueError("qnetd algorithm or client roster mismatch")
+
+    for member, data in clients.items():
+        if (data.get("TLS active") != "Yes (client certificate verified)" or
+                data.get("Ring ID") != ring):
+            raise ValueError(f"qnetd certificate or ring mismatch for member {member}")
+        for label in ("Configured node list", "Membership node list"):
+            ids = [node_id(x.strip()) for x in data.get(label, "").split(",")]
+            if sorted(ids) != sorted(members):
+                raise ValueError(f"qnetd {label} mismatch for member {member}")
+        host, _, port = data.get("Client address", "").rpartition(":")
+        address = ip_address(host)
+        if isinstance(address, IPv6Address):
+            address = address.ipv4_mapped
+        if (str(address) != members[member] or not re.fullmatch(r"[1-9][0-9]{0,4}", port)
+                or int(port) > 65535):
+            raise ValueError(f"qnetd client endpoint mismatch for member {member}")
+
+
 def unique_fields(pairs):
     fields = dict(pairs)
     if len(fields) != len(pairs):
@@ -178,13 +230,20 @@ def main():
     parser.add_argument("--qnetd", required=True, metavar="IP")
     parser.add_argument("--db-ids", nargs=2, type=int, metavar=("UID", "GID"),
                         help="also require four IPC captures from this database UID and primary GID")
+    parser.add_argument("--witness-tls", action="store_true",
+                        help="require qnetd to report a verified client certificate for each member")
     args = parser.parse_args()
     try:
         views = [tuple((args.directory / f"{name}{i}.txt").read_text(encoding="utf-8")
                        for name in ("quorum", "qdevice", "cmap")) for i in range(4)]
         ids = check_views(views, args.addresses, args.cluster, args.qnetd)
+        ring = field(views[0][0], "Ring ID")
+        if args.witness_tls:
+            status = (args.directory / "qnetd-status.txt").read_text(encoding="utf-8")
+            listing = (args.directory / "qnetd-clients.txt").read_text(encoding="utf-8")
+            check_witness_tls(status, listing, args.qnetd, args.cluster, ring,
+                              dict(zip(ids, args.addresses)))
         if args.db_ids:
-            ring = field(views[0][0], "Ring ID")
             for slot, member in enumerate(ids):
                 path = args.directory / f"db-quorum{slot}.json"
                 report = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
@@ -192,8 +251,9 @@ def main():
     except (OSError, ValueError) as error:
         parser.exit(1, f"quorum views refused: {error}\n")
     db = f" db_uid={args.db_ids[0]} db_gid={args.db_ids[1]}" if args.db_ids else ""
+    tls = " qnetd_cert=verified" if args.witness_tls else ""
     for i, (address, member) in enumerate(zip(args.addresses, ids)):
-        print(f"node{i} {address} corosync_id={member}{db}")
+        print(f"node{i} {address} corosync_id={member}{db}{tls}")
 
 
 if __name__ == "__main__":
