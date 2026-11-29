@@ -217,6 +217,90 @@ static bool lm_writer(int mode, bool read_first)
 	UT_ASSERT_EQ(ordinary_sends, 1);
 	complete_idle(); return !ut_current_failed;
 }
+/* Both directory and requester are the originals from lm_writer. */
+static void
+lm_x_directory_or_evict(unsigned probe)
+{
+	struct StopPcmEntryLayout *entry = request_entry();
+	ClusterPcmResourceXBootstrapRound *round = &entry->resource_x_bootstrap_round;
+	ClusterPcmResourceXBootstrapRound saved = *round;
+	volatile bool caught = false;
+
+	if (probe == 3) {
+		ResourceXDecodedFrame release;
+		ResourceXLocalOwnerHandle owner;
+		ResourceXMasterSnapshot snapshot;
+
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_target_evict_prepare_exact(&request_buf.tag,
+			round->current_master_node, round->resource_formation, round->master_session_incarnation,
+			round->r4_record_generation, round->cached_ownership_generation,
+			cluster_pcm_own_reservation_token_get(0), round->requester_sender_connection_generation,
+			MyProc->pgprocno, &release, &owner), RESOURCE_X_APPLY_APPLIED);
+		if (ut_current_failed) return;
+		lm_master.state->grant_intent.x_transition_generation++;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_release_x_exact(&release, cluster_node_id,
+			&snapshot), RESOURCE_X_APPLY_STALE);
+		lm_master.state->grant_intent.x_transition_generation--;
+		UT_ASSERT_EQ(pg_atomic_read_u32(&entry->master_state), PCM_STATE_X);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_release_x_exact(&release, cluster_node_id,
+			&snapshot), RESOURCE_X_APPLY_APPLIED);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_release_x_exact(&release, cluster_node_id,
+			&snapshot), RESOURCE_X_APPLY_DUPLICATE);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_target_evict_commit_exact(&release,
+			saved.current_master_node, saved.r4_record_generation, saved.cached_ownership_generation,
+			&owner), RESOURCE_X_APPLY_APPLIED);
+		return;
+	}
+	if (probe == 4) {
+		PcmRxStats before, after;
+		ResourceXIntentSlot slot;
+		ResourceXAcquisitionRef work;
+		uint8 payload[RESOURCE_X_ACQUIRE_IMAGE_V4_BYTES];
+		uint32 examined;
+		ResourceXIntentProbeResult result;
+		UT_ASSERT(cluster_pcm_rx_stats_snapshot(&before));
+		fake_pcm_clock_us += 1000000;
+		for (unsigned pass = 0; pass < 64; pass++) {
+			result = cluster_pcm_lock_resource_x_outbound_work_probe_exact(4, &slot,
+				payload, sizeof(payload), &examined, &work);
+			UT_ASSERT(result != RESOURCE_X_INTENT_PROBE_DELIVERY && result != RESOURCE_X_INTENT_PROBE_CORRUPT);
+			if (result == RESOURCE_X_INTENT_PROBE_IDLE) break;
+		}
+		UT_ASSERT_EQ(result, RESOURCE_X_INTENT_PROBE_IDLE);
+		UT_ASSERT(cluster_pcm_rx_stats_snapshot(&after));
+		UT_ASSERT_EQ(after.count[PCM_RX_DELIVERY_PENDING_MAX_US], before.count[PCM_RX_DELIVERY_PENDING_MAX_US]);
+		return;
+	}
+	LWLockAcquire(&entry->entry_lock.lock, LW_EXCLUSIVE);
+	if (probe == 2)
+		round->delivery_target.flags = PCM_OWN_FLAG_GRANT_PENDING;
+	fake_error_use_pg_exception_stack = true;
+	PG_TRY();
+	{
+		cluster_pcm_transition_apply((struct GrdEntry *)entry,
+			probe == 1 ? PCM_TRANS_X_TO_N_DOWNGRADE : PCM_TRANS_X_TO_S_DOWNGRADE, cluster_node_id);
+	}
+	PG_CATCH();
+	{
+		caught = true;
+	}
+	PG_END_TRY();
+	fake_error_use_pg_exception_stack = false;
+	LWLockRelease(&entry->entry_lock.lock);
+	UT_ASSERT_EQ(caught, probe == 2);
+	UT_ASSERT_EQ(pg_atomic_read_u32(&entry->master_state),
+		probe == 2 ? saved.request.target_mode : (probe == 1 ? PCM_STATE_N : PCM_STATE_S));
+	if (probe != 2)
+		UT_ASSERT(memcmp(round, &saved, sizeof(saved)) == 0);
+}
+
+UT_TEST(test_local_master_settled_X_directory_downgrades_and_clean_eviction)
+{
+	for (unsigned probe = 0; probe < 5; probe++) {
+		UT_ASSERT(lm_writer(0, false));
+		lm_x_directory_or_evict(probe);
+	}
+}
 #define LM_READ(name, mode) UT_TEST(name) { UT_ASSERT(lm_read(mode)); }
 #define LM_WRITE(name, mode, prior) UT_TEST(name) { UT_ASSERT(lm_writer(mode, prior)); }
 LM_READ(test_local_master_first_fill_disk, 0)
@@ -233,7 +317,8 @@ LM_WRITE(test_local_master_S_X_duplicate_frames, 2, true)
 LM_WRITE(test_local_master_S_X_failed_notice_send, 3, true)
 int main(void)
 {
-	UT_PLAN(12);
+	UT_PLAN(13);
+	UT_RUN(test_local_master_settled_X_directory_downgrades_and_clean_eviction);
 	UT_RUN(test_local_master_first_fill_disk);
 	UT_RUN(test_local_master_first_fill_late_grant_callback);
 	UT_RUN(test_local_master_first_fill_duplicate_frames);

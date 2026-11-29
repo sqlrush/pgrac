@@ -26,6 +26,7 @@ ss_discard_probe(void)
 	ClusterPcmResourceXBootstrapRound *round = &request_entry()->resource_x_bootstrap_round;
 	uint64 formation = round->resource_formation;
 	uint64 floor = round->highest_attempt_floor;
+	ClusterPcmResourceXBootstrapRound saved = *round;
 	uint32 cursor = 0;
 	PcmEntryRef pin;
 	PcmEntryAcquireResult result;
@@ -40,7 +41,7 @@ ss_discard_probe(void)
 		UT_ASSERT(pcm_entry_ref_acquire(&request_buf.tag, false, &pin, &result));
 		UT_ASSERT_EQ(cluster_pcm_lock_ko_local_relation_discard_v4(object_drop_locator,
 			formation, 128, &cursor), CLUSTER_PCM_PI_RELATION_PENDING);
-		UT_ASSERT_EQ(round->resident_s_authorized, 1);
+		UT_ASSERT(memcmp(round, &saved, sizeof(saved)) == 0);
 		pcm_entry_ref_release(&pin);
 		cursor = 0;
 		UT_ASSERT_EQ(cluster_pcm_lock_ko_local_relation_discard_v4(object_drop_locator,
@@ -56,7 +57,7 @@ ss_discard_probe(void)
 /* Run a clean input on a different physical slot, with the old reader's
  * actual master/session and the original request encoder and DATA ring. */
 static void
-ss_first_fill(const ClusterPcmResourceXBootstrapRound *old, uint8 mode, bool release, bool keep_mapping)
+ss_first_fill(const ClusterPcmResourceXBootstrapRound *old, uint8 mode, bool release, bool keep_mapping, bool recycled)
 {
 	BufferDescPadded slots[2] = {0};
 	ClusterPcmOwnEntry own[2] = {0};
@@ -70,6 +71,7 @@ ss_first_fill(const ClusterPcmResourceXBootstrapRound *old, uint8 mode, bool rel
 	uint64 generation = cluster_pcm_own_gen_get(0) + 1;
 	uint64 token = cluster_pcm_own_reservation_token_get(0);
 	uint8 old_mode = request_buf.pcm_state;
+	uint64 new_generation = 0;
 	uint32 header;
 	BufferDesc *incoming;
 
@@ -80,9 +82,9 @@ ss_first_fill(const ClusterPcmResourceXBootstrapRound *old, uint8 mode, bool rel
 		pg_atomic_write_u32(&GetBufferDescriptor(0)->state, 0);
 	if (release) {
 		cluster_pcm_lock_retire_evicted_s(&tag, 1, old_mode, generation, token);
-		UT_ASSERT_EQ(request_entry()->resource_x_bootstrap_round.resident_s_authorized, 1);
+		UT_ASSERT(memcmp(&request_entry()->resource_x_bootstrap_round, old, sizeof(*old)) == 0);
 		cluster_pcm_lock_retire_evicted_s(&tag, 0, old_mode, old->delivery_target.generation, token);
-		UT_ASSERT_EQ(request_entry()->resource_x_bootstrap_round.resident_s_authorized, 1);
+		UT_ASSERT(memcmp(&request_entry()->resource_x_bootstrap_round, old, sizeof(*old)) == 0);
 		cluster_pcm_lock_retire_evicted_s(&tag, 0, old_mode, generation, token);
 		UT_ASSERT(request_entry() == NULL);
 	}
@@ -94,8 +96,25 @@ ss_first_fill(const ClusterPcmResourceXBootstrapRound *old, uint8 mode, bool rel
 	pg_atomic_init_u32(&incoming->state, BM_TAG_VALID | BM_IO_IN_PROGRESS | BUF_REFCOUNT_ONE);
 	ClusterPcmOwnArray = own;
 	header = request_header_lock(incoming);
+	if (recycled) {
+		UT_ASSERT_EQ(cluster_pcm_own_reservation_begin_exact(1, 0,
+			PCM_OWN_FLAG_GRANT_PENDING, &token), CLUSTER_PCM_OWN_OK);
+		UT_ASSERT_EQ(cluster_pcm_own_reservation_abort_exact(1, 0, token,
+			PCM_OWN_FLAG_GRANT_PENDING), CLUSTER_PCM_OWN_OK);
+		UT_ASSERT(cluster_pcm_own_gen_bump_checked(1, &new_generation));
+		UT_ASSERT_EQ(new_generation, 1);
+	}
+	/* A new full-E X successor also needs a higher reservation token. */
+	if (old->request.target_mode == PCM_STATE_X) {
+		for (uint64 n = 0; n < old->delivery_target.reservation_token; n++) {
+			UT_ASSERT_EQ(cluster_pcm_own_reservation_begin_exact(1, new_generation,
+				PCM_OWN_FLAG_GRANT_PENDING, &token), CLUSTER_PCM_OWN_OK);
+			UT_ASSERT_EQ(cluster_pcm_own_reservation_abort_exact(1, new_generation, token,
+				PCM_OWN_FLAG_GRANT_PENDING), CLUSTER_PCM_OWN_OK);
+		}
+	}
 	cluster_pcm_own_snapshot_locked(incoming, &base);
-	UT_ASSERT_EQ(cluster_pcm_own_reservation_begin_exact(1, 0, PCM_OWN_FLAG_GRANT_PENDING,
+	UT_ASSERT_EQ(cluster_pcm_own_reservation_begin_exact(1, new_generation, PCM_OWN_FLAG_GRANT_PENDING,
 		&token), CLUSTER_PCM_OWN_OK);
 	UnlockBufHdr(incoming, header);
 	UT_ASSERT_EQ(cluster_bufmgr_pcm_own_acquire_intent_exact(incoming, &base, token,
@@ -107,7 +126,7 @@ ss_first_fill(const ClusterPcmResourceXBootstrapRound *old, uint8 mode, bool rel
 		10000, &base, &episode, &prepared, &terminal);
 	if (keep_mapping) {
 		UT_ASSERT_EQ(action, RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED);
-		UT_ASSERT_EQ(request_entry()->resource_x_bootstrap_round.resident_s_authorized, 1);
+		UT_ASSERT(memcmp(&request_entry()->resource_x_bootstrap_round, old, sizeof(*old)) == 0);
 		return;
 	}
 	UT_ASSERT_EQ(action, RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST);
@@ -127,13 +146,14 @@ ss_lifecycle_probes(void)
 		return;
 	ss_discard_probe();
 	old = request_entry()->resource_x_bootstrap_round;
-	for (unsigned i = 0; i < 5; i++) {
+	for (unsigned i = 0; i < 9; i++) {
 		pid_t child;
 		fflush(NULL);
 		child = fork();
 		UT_ASSERT(child >= 0);
 		if (child == 0) {
-			ss_first_fill(&old, i % 2 ? PCM_STATE_X : PCM_STATE_S, i < 2, i == 4);
+			ss_first_fill(&old, i % 2 ? PCM_STATE_X : PCM_STATE_S, i < 2,
+						  i == 4 || i >= 7, i >= 5);
 			fflush(NULL);
 			_exit(ut_current_failed ? 1 : 0);
 		}

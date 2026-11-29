@@ -175,6 +175,146 @@ static bool ns_reader(int master, int writer, int mode, int source, uint64 boot)
 	NM_REQUIRE(ns_settled_boundaries());
 	return true;
 }
+static void
+ns_x_resident_successor(uint8 mode)
+{
+	ClusterPcmResourceXBootstrapRound old = request_entry()->resource_x_bootstrap_round;
+	ClusterPcmOwnSnapshot base;
+	ResourceXDecodedAcquireIntent episode;
+	ResourceXDecodedFrame prepared;
+	ResourceXAcquisitionRef terminal;
+	uint64 token = 0;
+	uint32 header = request_header_lock(&request_buf);
+
+	cluster_pcm_own_snapshot_locked(&request_buf, &base);
+	UT_ASSERT_EQ(cluster_pcm_own_reservation_begin_exact(0, base.generation,
+		PCM_OWN_FLAG_GRANT_PENDING, &token), CLUSTER_PCM_OWN_OK);
+	UnlockBufHdr(&request_buf, header);
+	UT_ASSERT_EQ(cluster_bufmgr_pcm_own_acquire_intent_exact(&request_buf, &base, token,
+		RESOURCE_X_ACQUIRE_RESIDENT, &request_admission, NULL, &episode), CLUSTER_PCM_OWN_OK);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_round_step_exact(&old.request.logical_assertion,
+		old.current_master_node, old.resource_formation, old.master_session_incarnation,
+		old.r4_record_generation, old.requester_sender_connection_generation,
+		old.master_ingress_connection_generation, 9000000, 8900000, ++fake_pcm_clock_us,
+		10000, &base, &episode, &prepared, &terminal), RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST);
+	if (!ut_current_failed) {
+		UT_ASSERT_EQ(cluster_lms_outbound_enqueue_resource_x_acquire(old.current_master_node,
+			&prepared, &request_buf, &base, token, RESOURCE_X_ACQUIRE_RESIDENT, mode,
+			&request_admission), CLUSTER_LMS_ENQUEUE_ADMITTED);
+		UT_ASSERT_EQ(request_entry()->resource_x_bootstrap_round.request.target_mode, mode);
+		UT_ASSERT(request_entry()->resource_x_bootstrap_round.request.assertion_sequence
+			> old.request.assertion_sequence);
+	}
+}
+
+static void
+ns_x_successor_probes(void)
+{
+	unsigned count = request_buf.pcm_state == PCM_STATE_N ? 2 : 1;
+	for (unsigned i = 0; i < count; i++) {
+		fflush(NULL);
+		pid_t child = fork();
+		UT_ASSERT(child >= 0);
+		if (child == 0) {
+			ns_x_resident_successor(i == 0 ? PCM_STATE_X : PCM_STATE_S);
+			fflush(NULL);
+			_exit(ut_current_failed ? 1 : 0);
+		}
+		if (child > 0) nm_wait_child(child);
+	}
+	ss_check_lifecycle = true;
+	ss_lifecycle_probes();
+	ss_check_lifecycle = false;
+}
+
+/* Schedule the next master decision after the real remote reader has S.
+ * Its S->X needs this former X holder's invalidation witness. Transport the
+ * typed peer frames through the real codec and the original holder FSM. */
+static bool
+ns_x_s_n_stop(void)
+{
+	ClusterPcmResourceXMasterState *state = NULL;
+	ResourceXDecodedFrame release, grant = {0};
+	HolderFixture holder = {0};
+	ResourceXDecodedAcquireDecision *a;
+	ResourceXIntentSlot send;
+	ClusterICEnvelope env = {0};
+	ResourceXWireReject reject;
+	uint8 bytes[RESOURCE_X_SOURCE_COMPLETE_V11_BYTES];
+	uint16 len;
+	int reader;
+	uint32 header;
+
+	NM_REQUIRE(ns_settled_state(&state));
+	NM_REQUIRE(nc_decode(state->settlement_retry.payload, RESOURCE_X_MSG_BLOCK_TO_N,
+		sizeof(bytes), &release));
+	reader = release.common.logical_assertion.requester_node;
+	UT_ASSERT_EQ(request_buf.pcm_state, PCM_STATE_S);
+	grant.has_acquire_decision = true;
+	grant.kind = RESOURCE_X_WIRE_AUTHORITY_GRANT;
+	grant.common = release.common;
+	grant.common.action_node = reader;
+	grant.common.outcome = RESOURCE_X_OUTCOME_NONE;
+	grant.common.observed_mode = PCM_STATE_S;
+	grant.common.target_mode = PCM_STATE_X;
+	grant.common.assertion_sequence++;
+	grant.common.base_authority_generation = release.common.authority_generation;
+	grant.common.authority_generation++;
+	grant.body.acquire_decision = release.body.acquire_completion.decision;
+	a = &grant.body.acquire_decision;
+	a->episode.path = RESOURCE_X_ACQUIRE_RESIDENT;
+	a->episode.base_generation = release.body.acquire_completion.native_generation;
+	a->episode.reservation_token++;
+	a->directory_mode = PCM_STATE_S;
+	a->holders_bitmap |= UINT32_C(1) << reader;
+	a->holders[reader].grant_generation = release.common.authority_generation;
+	a->holders[reader].boot_incarnation = a->episode.requester_incarnation;
+	a->source_node = reader;
+	a->source_kind = RESOURCE_X_ACQUIRE_SOURCE_LOCAL_CURRENT;
+	a->source_service_generation = grant.common.authority_generation;
+	a->required_holders_bitmap = UINT32_C(1) << cluster_node_id;
+	a->enqueue_order++;
+	NM_REQUIRE(cluster_resource_x_wire_encode(RESOURCE_X_MSG_IMAGE_OR_GRANT, &grant,
+		bytes, sizeof(bytes), &len, &reject));
+	NM_REQUIRE(nc_decode(bytes, RESOURCE_X_MSG_IMAGE_OR_GRANT, len, &grant));
+	release.common = grant.common;
+	release.common.action_node = cluster_node_id;
+	release.common.outcome = RESOURCE_X_OUTCOME_OK;
+	release.body.acquire_completion.decision = grant.body.acquire_decision;
+	release.body.acquire_completion.decision_crc32c = grant.common.semantic_crc32c;
+	release.body.acquire_completion.native_generation = a->episode.base_generation + 1;
+	holder.block = grant;
+	holder.block.kind = RESOURCE_X_WIRE_BLOCK_TO_N;
+	holder.block.common.action_node = cluster_node_id;
+	NM_REQUIRE(cluster_resource_x_wire_encode(RESOURCE_X_MSG_BLOCK_TO_N, &holder.block,
+		bytes, sizeof(bytes), &len, &reject));
+	NM_REQUIRE(nc_decode(bytes, RESOURCE_X_MSG_BLOCK_TO_N, len, &holder.block));
+	NM_REQUIRE(cluster_pcm_lock_resource_x_gate_snapshot(&holder.gate));
+	NM_REQUIRE(cluster_pcm_lock_resource_x_acquire_s_source_forward_exact(&holder.block,
+		a->master_node, 77, 61) == RESOURCE_X_APPLY_APPLIED);
+	NM_REQUIRE(holder_probe(&holder.work));
+	header = request_header_lock(&request_buf);
+	cluster_pcm_own_snapshot_locked(&request_buf, &request_base);
+	UnlockBufHdr(&request_buf, header);
+	NM_REQUIRE(holder_capture(&holder) == RESOURCE_X_APPLY_APPLIED);
+	NM_REQUIRE(holder_finish(&holder) == RESOURCE_X_APPLY_APPLIED);
+	NM_REQUIRE(cluster_pcm_lock_resource_x_source_drain_complete_exact(&holder.work,
+		RESOURCE_X_APPLY_APPLIED) == RESOURCE_X_APPLY_APPLIED);
+	NM_REQUIRE(nc_stage(&state->holder_image_intent, &send)); NM_REQUIRE(nc_callback(&send));
+	NM_REQUIRE(nc_stage(&state->holder_status_intent.slot, &send)); NM_REQUIRE(nc_callback(&send));
+	NM_REQUIRE(cluster_resource_x_wire_encode(RESOURCE_X_MSG_BLOCK_TO_N, &release,
+		bytes, sizeof(bytes), &len, &reject));
+	NM_REQUIRE(nc_decode(bytes, RESOURCE_X_MSG_BLOCK_TO_N, len, &release));
+	env.msg_type = RESOURCE_X_MSG_BLOCK_TO_N;
+	env.source_node_id = a->master_node; env.dest_node_id = cluster_node_id;
+	env.epoch = 17; env.payload_length = len;
+	NM_REQUIRE(gcs_block_resource_x_source_settlement_ingress(&env, &release, 61) == RESOURCE_X_APPLY_APPLIED);
+	NM_REQUIRE(nc_stage(&state->holder_status_intent.slot, &send)); NM_REQUIRE(nc_callback(&send));
+	UT_ASSERT_EQ(request_buf.pcm_state, PCM_STATE_N);
+	UT_ASSERT_EQ(ns_pcm("X-S-N-after-source-ACK"), CLUSTER_NORMAL_STOP_READY);
+	return ns_settled_boundaries();
+}
+
 static bool ns_writer(int master, int reader, int mode)
 {
 	if (ns_successor_x) {
@@ -187,13 +327,17 @@ static bool ns_writer(int master, int reader, int mode)
 		local_pi_writer_ready = local_pi_covered = false;
 		BufferDescriptorGetContentLock(&request_buf)->tranche = LWTRANCHE_BUFFER_CONTENT;
 		ns_roles(true); NM_REQUIRE(nt_holder(master, reader, mode));
+		NM_REQUIRE(ns_settled_boundaries());
+		ns_x_successor_probes();
 		return true;
 	}
 	NM_REQUIRE(hc_writer(master, reader, mode));
 	UT_ASSERT_EQ(ns_seen[NS_PARK], 1); UT_ASSERT_EQ(ns_seen[NS_ACK], 1);
 	UT_ASSERT_EQ(ns_seen[NS_ACK_SENT], 1);
+	if (hc_order == 0 && !hc_inject_error) ns_x_successor_probes();
 	UT_ASSERT_EQ(ns_pcm("writer-settled"), CLUSTER_NORMAL_STOP_READY);
 	NM_REQUIRE(ns_settled_boundaries());
+	if (hc_order == 0 && !hc_inject_error) NM_REQUIRE(ns_x_s_n_stop());
 	return true;
 }
 static void ns_run(int order, bool error)
