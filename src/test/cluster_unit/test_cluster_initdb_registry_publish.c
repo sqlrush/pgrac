@@ -373,6 +373,24 @@ UT_TEST(backup_and_startup_changes_are_rechecked_before_primary)
 		cleanup();
 	}
 }
+UT_TEST(registry_changed_during_final_source_check_leaves_primary_absent)
+{
+	bool published, backup_present, primary_absent;
+
+	setup();
+	fault_at = 4; /* Final source scan, after the backup and registry readback. */
+	fault_kind = 4; /* Overwrite one byte in the existing registry. */
+	published = publish(true);
+	backup_present = faccessat(global_dir.fd, "pgrac_control_root.bak", F_OK, 0) == 0;
+	primary_absent = faccessat(global_dir.fd, "pgrac_control_root", F_OK, 0) == -1
+		&& errno == ENOENT;
+	cleanup();
+
+	UT_ASSERT_EQ(current_calls, fault_at);
+	UT_ASSERT(backup_present);
+	UT_ASSERT(primary_absent);
+	UT_ASSERT(!published);
+}
 UT_TEST(extra_registry_material_never_becomes_a_creator_derived_input)
 {
 	uint8 reference[128];
@@ -486,7 +504,7 @@ UT_TEST(managed_registry_matches_each_captured_image_and_preallocated_identity) 
 int
 main(void)
 {
-	UT_PLAN(15);
+	UT_PLAN(16);
 	UT_RUN(test_original_codec_v4_extent_and_exact_reference);
 	UT_RUN(test_v4_refuses_forged_reference_and_record);
 	UT_RUN(test_selected_root_registry_real_files_and_late_change);
@@ -498,6 +516,7 @@ main(void)
 	UT_RUN(registry_sync_failure_never_publishes_either_root);
 	UT_RUN(late_source_or_registry_changes_leave_primary_absent);
 	UT_RUN(backup_and_startup_changes_are_rechecked_before_primary);
+	UT_RUN(registry_changed_during_final_source_check_leaves_primary_absent);
 	UT_RUN(extra_registry_material_never_becomes_a_creator_derived_input);
 	UT_RUN(legacy_publisher_remains_legacy_and_managed_child_is_closed);
 	UT_RUN(managed_child_requires_its_complete_captured_relmap_inventory);

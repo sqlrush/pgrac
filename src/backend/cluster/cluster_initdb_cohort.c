@@ -1734,14 +1734,14 @@ creation_root_publish(const PgracInitdbCohortContext *request, const ClusterShar
 		/* Registry I/O cannot substitute for a final native-source check. */
 		creation_sources_current(request, config, roots, origins, data, undo, true, true);
 		creation_derived_current(global, startups, objects, root, inputs, NULL);
-		if (!creation_registry_valid(config, origins, root, registration, registry_budget)
-			|| !cluster_recovery_registry_matches_v2(registry_bytes, registry_length, registration,
-													 reference))
-			refuse("original creation input changed after registration readback");
 	}
 	if (!cluster_initdb_object_recheck(global->fd, "pgrac_control_root.bak", selected,
 									   selected_length, &backup))
 		refuse("original backup ROOT changed before primary publication");
+	/* Recheck the selected registry bytes after the final tree and backup checks. */
+	if (registration)
+		creation_registry_current(global, config, origins, root, registration, registry_budget,
+								  registry_bytes, registry_length, reference);
 	if (!cluster_initdb_object_write_new(global->fd, "pgrac_control_root", selected,
 										 selected_length))
 		refuse("cannot persist original primary ROOT");
