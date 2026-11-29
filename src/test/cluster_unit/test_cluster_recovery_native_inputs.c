@@ -22,6 +22,16 @@ int control_fixture_main(int argc, char **argv);
 #include "test_cluster_recovery_relmap_fixture.h"
 #include "test_cluster_recovery_prepare_fixture.h"
 
+/* Recovery has no local WAL insertion timeline or unpublished BOOT child. */
+bool IsPostmasterEnvironment;
+bool InRecovery; /* Native storage redo needs an explicit Startup caller. */
+ProcessingMode Mode = NormalProcessing;
+TimeLineID
+GetWALInsertionTimeLine(void)
+{
+	abort();
+}
+
 static unsigned inventory_census_calls;
 static void (*inventory_between_passes)(void);
 extern bool cluster_wal_inputs_relmap_clog_applied_v1(
@@ -84,7 +94,6 @@ static ClusterRecoveryNativeRecordObservationV1 census_native_test_record(
 #undef cluster_recovery_relmap_scan_diag
 #undef cluster_recovery_relmap_scan_destroy
 #undef cluster_control_native_files_shmem_register
-#undef cluster_control_native_files_mode_v2
 #undef cluster_control_native_files_info_v2
 #undef cluster_control_native_files_clog_range_v2
 #undef cluster_control_native_files_publish_locked_v2
@@ -1240,7 +1249,7 @@ main(int argc, char **argv)
 		UT_DONE(); return ut_failed_count != 0;
 	}
 	if (getenv("PGRAC_PRE2_TEST_MANAGED_CENSUS") != NULL) {
-		UT_PLAN(12);
+		UT_PLAN(13);
 		UT_RUN(test_managed_census_keeps_full_pair_before_original_final_manifest);
 		UT_RUN(test_managed_census_binding_is_once_before_any_scan);
 		UT_RUN(test_managed_census_never_falls_back_to_raw_or_partial_pairs);
@@ -1253,6 +1262,7 @@ main(int argc, char **argv)
 	UT_RUN(test_managed_census_two_namespaces_retire_each_original_borrow);
 	UT_RUN(test_managed_census_exported_scan_storage_cannot_be_output);
 	UT_RUN(test_managed_census_failed_release_keeps_original_borrow_without_retry);
+	UT_RUN(test_managed_census_legacy_clog_birth_refuses_before_storage);
 		UT_DONE(); return ut_failed_count != 0;
 	}
 	if (getenv("PGRAC_PRE2_TEST_PAGE_RAW") != NULL) {
@@ -1719,7 +1729,7 @@ main(int argc, char **argv)
 	UT_RUN(test_census_native_records_original_final_wal_rewrite_refuses_whole_view);
 		UT_DONE(); return ut_failed_count != 0;
 	}
-	UT_PLAN(331);
+	UT_PLAN(332);
 	UT_RUN(test_page_raw_keeps_full_original_file_bytes_after_both_passes);
 	UT_RUN(test_page_raw_borrowed_byte_change_revokes_whole_inventory_without_rebase);
 	UT_RUN(test_page_raw_complete_copy_is_charged_before_any_prefix_publication);
@@ -2055,6 +2065,7 @@ main(int argc, char **argv)
 	UT_RUN(test_managed_census_two_namespaces_retire_each_original_borrow);
 	UT_RUN(test_managed_census_exported_scan_storage_cannot_be_output);
 	UT_RUN(test_managed_census_failed_release_keeps_original_borrow_without_retry);
+	UT_RUN(test_managed_census_legacy_clog_birth_refuses_before_storage);
 	UT_DONE();
 	return ut_failed_count != 0;
 }

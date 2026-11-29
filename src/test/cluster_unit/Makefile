@@ -5436,6 +5436,9 @@ test_cluster_recovery_native_inputs test_cluster_recovery_scope_native_census: t
 test_cluster_recovery_native_inputs test_cluster_recovery_scope_native_census: test_cluster_recovery_episode_native_bounds.inc
 test_cluster_recovery_native_inputs test_cluster_recovery_scope_native_census: test_cluster_recovery_initialized_replay.inc
 
+RECOVERY_INPUTS_CLOG_OBJS = $(addprefix $(top_builddir)/src/backend/access/transam/,clog_storage.o clog_write.o clog_sync.o clog_replay.o)
+test_cluster_recovery_native_inputs test_cluster_recovery_scope_native_census: $(RECOVERY_INPUTS_CLOG_OBJS)
+
 # The original allocator and native CLOG producer lend only test observations.
 test_cluster_recovery_episode_allocator.o: test_cluster_recovery_episode_allocator.c \
         test_cluster_recovery_episode_allocator.h test_cluster_recovery_episode_allocator_namespace.h \
@@ -5790,7 +5793,7 @@ test_cluster_control_root test_cluster_recovery_native_inputs test_cluster_recov
 		$(top_builddir)/src/backend/cluster/cluster_recovery_native_scan.o \
 		$(top_builddir)/src/backend/cluster/cluster_recovery_multixact_join.o \
 		$(top_builddir)/src/backend/cluster/cluster_recovery_xact_join.o \
-		$(if $(filter test_cluster_recovery_native_inputs test_cluster_recovery_scope_native_census,$@),test_cluster_recovery_episode_clog.o test_cluster_recovery_episode_side_owner.o test_cluster_recovery_episode_allocator.o test_cluster_xid_native_clog.o $(CLUSTER_COLD_DECODE_O) test_cluster_cold_recovery_xid_core.o $(top_builddir)/src/backend/cluster/cluster_recovery_reference_graph.o $(top_builddir)/src/backend/cluster/cluster_recovery_undo_store.o $(top_builddir)/src/backend/cluster/cluster_recovery_undo_scan.o $(RECOVERY_CENSUS_TEST_OBJS)) \
+		$(if $(filter test_cluster_recovery_native_inputs test_cluster_recovery_scope_native_census,$@),test_cluster_recovery_episode_clog.o test_cluster_recovery_episode_side_owner.o test_cluster_recovery_episode_allocator.o test_cluster_xid_native_clog.o $(RECOVERY_INPUTS_CLOG_OBJS) $(CLUSTER_COLD_DECODE_O) test_cluster_cold_recovery_xid_core.o $(top_builddir)/src/backend/cluster/cluster_recovery_reference_graph.o $(top_builddir)/src/backend/cluster/cluster_recovery_undo_store.o $(top_builddir)/src/backend/cluster/cluster_recovery_undo_scan.o $(RECOVERY_CENSUS_TEST_OBJS)) \
 		$(top_builddir)/src/backend/cluster/cluster_thread_recovery_finalize.o \
 		$(WAL_INPUT_CONTRIBUTION_TEST_OBJS) \
 		test_cluster_page_stable_ctrc.o \
@@ -12991,14 +12994,14 @@ test_cluster_xid_allocation.inc: $(top_srcdir)/src/backend/access/transam/varsup
 		$(top_srcdir)/src/backend/storage/ipc/procarray.c Makefile
 	awk '/^typedef struct RelmapXidAllocationV2 / { emit=1; types++ } \
 	     /^(publish_new_transaction_id|relmap_xid_publication|relmap_xid_candidate_check)\(/ { print "static void"; emit=1; found++ } \
-	     /^get_new_transaction_id\(/ { print "static FullTransactionId"; emit=1; found++ } \
+	     /^(GetNewTransactionIdCandidate|get_new_transaction_id|get_new_transaction_id_prepared)\(/ { print "static FullTransactionId"; emit=1; found++ } \
 	     /^(GetNewTransactionId(FullCLOG)?|cluster_relmap_retention_allocate_xid_v2)\(/ { print "FullTransactionId"; emit=1; found++ } \
 	     /^TransactionId(Precedes|FollowsOrEquals)\(/ { print "bool"; emit=1; found++ } \
 	     /^ProcArrayGetActiveFullXidSample\(/ { print "bool"; emit=1; found++ } \
 	     /^MarkAsPreparingGuts\(/ { print "static void"; emit=1; found++ } \
 	     /^ProcArrayClearTransaction\(/ { print "void"; emit=1; found++ } \
 	     /^ProcArrayEndTransactionInternal\(/ { print "static void"; emit=1; found++ } \
-	     emit { print } /^}/ { emit=0 } END { if (types != 1 || found != 13) exit 1 }' $(filter %.c,$^) > $@.tmp
+	     emit { print } /^}/ { emit=0 } END { if (types != 1 || found != 15) exit 1 }' $(filter %.c,$^) > $@.tmp
 	mv $@.tmp $@
 
 test_cluster_xid_allocation_stripe.inc: $(top_srcdir)/src/backend/cluster/cluster_xid_stripe_boot.c Makefile

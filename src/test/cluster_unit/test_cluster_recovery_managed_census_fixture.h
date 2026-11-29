@@ -17,8 +17,6 @@
  *-------------------------------------------------------------------------
  */
 #define cluster_control_native_files_shmem_register managed_table_shmem_register
-#define cluster_control_native_files_mode_v2 managed_table_mode_v2
-#define cluster_control_native_files_info_v2 managed_table_info_v2
 #define cluster_control_native_files_clog_range_v2 managed_table_clog_range_v2
 #define cluster_control_native_files_publish_locked_v2 managed_table_publish_locked_v2
 #define cluster_control_native_files_preregister_locked_v2 managed_table_preregister_locked_v2
@@ -59,18 +57,16 @@ managed_table_shmem(const char *name, Size size, bool *found)
 	*found = false;
 	return calloc(1, size);
 }
-static const PgracInitdbRecoveryContext *
-managed_table_creation(void)
+const PgracInitdbRecoveryContext *
+cluster_wal_thread_initdb_recovery_context(void)
 {
 	return NULL;
 }
 #define cluster_shmem_register_region managed_table_register
 #define ShmemInitStruct managed_table_shmem
-#define cluster_wal_thread_initdb_recovery_context managed_table_creation
 #include "../../backend/cluster/cluster_control_native_files.c"
 #undef cluster_shmem_register_region
 #undef ShmemInitStruct
-#undef cluster_wal_thread_initdb_recovery_context
 static NativeFileShared managed_census_shared;
 static struct {
 	bool current, error;
@@ -88,9 +84,8 @@ managed_census_info(ClusterControlNativeTableInfoV2 *out)
 	managed_census_control.rechecks++;
 	if (managed_census_control.error)
 		pg_re_throw();
-	return managed_census_control.current && managed_table_info_v2(out);
+	return managed_census_control.current && cluster_control_native_files_info_v2(out);
 }
-#undef cluster_control_native_files_info_v2
 #define cluster_control_native_files_info_v2 managed_census_info
 #include "cluster/cluster_recovery_relmap_scan.h"
 #define cluster_recovery_relmap_scan_begin managed_census_raw_begin

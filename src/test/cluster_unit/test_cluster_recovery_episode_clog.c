@@ -378,7 +378,7 @@ test_episode_native_clog_replay_timeline(XLogReaderState *reader, TimeLineID tim
 	bool old_recovery = InRecovery, old_error = expect_error;
 	bool old_sync = fail_sync, old_dirsync = fail_dirsync;
 	bool old_truncate = fixture_native_truncate;
-	unsigned file_syncs = syncs, directory_syncs = dirsyncs;
+	unsigned file_syncs = syncs, directory_syncs = dirsyncs, file_writes = writes;
 
 	UT_ASSERT(sync_fault <= 2 && stats != NULL && episode_callback_stats == NULL);
 	memset(stats, 0, sizeof(*stats));
@@ -400,6 +400,7 @@ test_episode_native_clog_replay_timeline(XLogReaderState *reader, TimeLineID tim
 		expect_error = old_error;
 		fail_sync = old_sync; fail_dirsync = old_dirsync;
 		fixture_native_truncate = old_truncate;
+		stats->file_writes = writes - file_writes;
 		stats->file_syncs = syncs - file_syncs;
 		stats->directory_syncs = dirsyncs - directory_syncs;
 		episode_callback_stats = NULL;

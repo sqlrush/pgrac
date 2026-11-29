@@ -46,7 +46,7 @@ extern bool test_episode_native_clog_cold_full_apply(const ClusterWalSourceRef *
 /* Execute the complete original native callback. Faults occur only after
  * original redo, before its synchronous completion/readback. */
 typedef struct TestEpisodeClogReplayStats {
-	unsigned redos, touches, file_syncs, directory_syncs;
+	unsigned redos, touches, file_syncs, directory_syncs, file_writes;
 	bool returned;
 } TestEpisodeClogReplayStats;
 extern void test_episode_native_clog_replay_timeline(XLogReaderState *reader,

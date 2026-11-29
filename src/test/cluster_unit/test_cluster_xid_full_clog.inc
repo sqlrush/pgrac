@@ -40,9 +40,17 @@ static struct {
 void
 ExtendCLOGFull(FullTransactionId candidate)
 {
-	unsigned i = full_clog_fixture.count++;
+	unsigned i;
 
-	if (!full_clog_fixture.active || i >= lengthof(full_clog_fixture.full))
+	if (clog_full_calls++ == 0)
+		clog_full_first = U64FromFullTransactionId(candidate);
+	clog_full_last = U64FromFullTransactionId(candidate);
+	if (!full_clog_fixture.active) {
+		extended();
+		return;
+	}
+	i = full_clog_fixture.count++;
+	if (i >= lengthof(full_clog_fixture.full))
 		abort();
 	full_clog_fixture.full[i] = U64FromFullTransactionId(candidate);
 	if (proc.xid != 0 || visible_xids[0] != 0 || proc.subxidStatus.count != 0)

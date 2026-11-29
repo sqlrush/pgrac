@@ -47,18 +47,10 @@
 #include "unit_test.h"
 UT_DEFINE_GLOBALS();
 
-/* This allocator fixture never reads terminal CLOG or enters ERROR cleanup.
- * Keep such calls fatal; the integrated producer adds only native link leaves. */
+/* Terminal CLOG reads are outside this allocation fixture. */
 volatile uint32 InterruptHoldoffCount;
 sigjmp_buf *PG_exception_stack;
 ErrorContextCallback *error_context_stack;
-#ifndef CLUSTER_XID_RETENTION_TEST
-void
-pg_re_throw(void)
-{
-	abort();
-}
-#endif
 XidStatus
 TransactionIdGetStatus(TransactionId xid, XLogRecPtr *lsn)
 {
@@ -130,8 +122,6 @@ static FullTransactionId real_reserved_candidate;
 #ifndef XID_ALLOCATION_ALLOW_ERROR_WAIT
 #define XID_ALLOCATION_ALLOW_ERROR_WAIT false
 #endif
-sigjmp_buf *PG_exception_stack;
-ErrorContextCallback *error_context_stack;
 
 void *palloc0(Size bytes) { void *p = calloc(1, bytes); if (!p) abort(); return p; }
 void pfree(void *p) { free(p); }
@@ -433,13 +423,6 @@ ExtendCLOG(TransactionId xid)
 	extended();
 }
 void
-ExtendCLOGFull(FullTransactionId xid)
-{
-	if (clog_full_calls++ == 0) clog_full_first = U64FromFullTransactionId(xid);
-	clog_full_last = U64FromFullTransactionId(xid);
-	extended();
-}
-void
 ExtendCommitTs(TransactionId xid)
 {
 	extended();
@@ -641,6 +624,7 @@ reset_allocator(void)
 	cluster_enabled = cluster_shared_config = cluster_shared_catalog = cluster_xid_striping = true;
 	cluster_node_id = 4;
 	waits = extensions = early_extensions = lock_errors = 0;
+	full_clog_fixture.active = false;
 	clog_full_calls = 0;
 	clog_full_first = clog_full_last = 0;
 	floor_full = limit_full = 0;

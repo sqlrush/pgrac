@@ -36,6 +36,7 @@
 #include "cluster/cluster_xid_stripe_boot.h"
 #include "cluster/cluster_xid_stripe_xlog.h"
 #include "cluster/storage/cluster_undo_xlog.h"
+#include "storage/checksum.h"
 #include "storage/standbydefs.h"
 #include "storage/standby.h"
 #include "pgstat.h"
@@ -191,6 +192,7 @@ int cluster_node_id = 0;
 static TimestampTz canonical_projection_time;
 static uint16 canonical_projection_wrap;
 static TransactionId canonical_expected_xid = 818;
+static uint64 canonical_expected_full_xid;
 static uint16 canonical_expected_wrap = 8;
 static bool canonical_check_block, canonical_fail_data_write, canonical_corrupt_data_write;
 static bool canonical_file_io_error, canonical_materialize_failure;
@@ -970,7 +972,15 @@ cluster_remote_xact_store_terminal_v2(
 
 		UT_ASSERT(canonical_scope != NULL && canonical_syncs != 0);
 		UT_ASSERT(pread(fileno(canonical_file), disk.data, BLCKSZ, 0) == BLCKSZ);
-		slot = &((UndoSegmentHeaderData *)disk.data)->tt_slots[4];
+		if (canonical_expected_full_xid != 0) {
+			const TTSlotV2 *full_slot = &((UndoSegmentHeaderDataV2 *)disk.data)->tt_slots[4];
+
+			UT_ASSERT(UndoSegmentHeaderV2_identity_matches(disk.data, BLCKSZ, 513, 3));
+			UT_ASSERT_EQ(((PageHeader)disk.data)->pd_checksum, pg_checksum_page(disk.data, 0));
+			UT_ASSERT_EQ(full_slot->original_full_xid, canonical_expected_full_xid);
+			slot = (TTSlot *)full_slot;
+		} else
+			slot = &((UndoSegmentHeaderData *)disk.data)->tt_slots[4];
 		UT_ASSERT(slot->status == (cold_abort_test ? TT_SLOT_ABORTED : TT_SLOT_COMMITTED)
 				  && slot->xid == canonical_expected_xid && slot->wrap == canonical_expected_wrap);
 		canonical_projection_scn = commit_scn;

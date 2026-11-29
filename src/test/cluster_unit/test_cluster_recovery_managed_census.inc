@@ -528,3 +528,50 @@ UT_TEST(test_managed_census_failed_release_keeps_original_borrow_without_retry)
 	UT_ASSERT(managed_table_file_release_v2(&scan->managed->native));
 	managed_census_end(census, &inputs, fd, path);
 }
+
+UT_TEST(test_managed_census_legacy_clog_birth_refuses_before_storage)
+{
+	ClusterWalInputsV1 *inputs = NULL;
+	ClusterRecoveryCensus *census;
+	TestEpisodeClogReplayStats *stats = palloc0(sizeof(*stats));
+	xl_clog_zeropage_full birth = {128, 0, UINT64_C(0x300400000)};
+	DecodedXLogRecord record = {0};
+	XLogReaderState reader = {0};
+	char path[MAXPGPATH];
+	int fd;
+	volatile bool caught = false;
+
+	census = managed_census_fixture(&inputs, &fd, path);
+	UT_ASSERT(managed_census_bind(census));
+	UT_ASSERT_EQ(cluster_control_native_files_mode_v2(), CLUSTER_NATIVE_FILES_MANAGED_V2);
+	record.header.xl_rmid = RM_CLOG_ID;
+	record.header.xl_info = CLOG_ZEROPAGE_FULL;
+	record.header.xl_tot_len = SizeOfXLogRecord + SizeOfXLogRecordDataHeaderShort + sizeof(birth);
+	record.max_block_id = -1;
+	record.main_data = (char *)&birth;
+	record.main_data_len = sizeof(birth);
+	reader.record = &record;
+	reader.ReadRecPtr = 0x1000;
+	reader.EndRecPtr = reader.ReadRecPtr + MAXALIGN(record.header.xl_tot_len);
+
+	test_episode_native_clog_start(cluster_shared_data_dir);
+	PG_TRY();
+	{
+		test_episode_native_clog_replay_timeline(&reader, 1, 0, stats);
+	}
+	PG_CATCH();
+	{
+		caught = true;
+	}
+	PG_END_TRY();
+	UT_ASSERT(caught && !stats->returned);
+	UT_ASSERT_EQ(stats->touches, 1);
+	UT_ASSERT_EQ(stats->redos, 0);
+	UT_ASSERT_EQ(stats->file_writes, 0);
+	UT_ASSERT_EQ(stats->file_syncs, 0);
+	UT_ASSERT_EQ(stats->directory_syncs, 0);
+	UT_ASSERT(inputs_pin_held);
+	test_episode_native_clog_stop();
+	managed_census_end(census, &inputs, fd, path);
+	pfree(stats);
+}
