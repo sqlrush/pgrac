@@ -50,6 +50,8 @@
 
 #include "common/relmap.h"
 #include "common/cluster_relmap_create.h"
+#include "common/cluster_relmap_v2.h"
+#include "cluster/cluster_recovery_file_identity.h"
 
 #include "access/xlogrecord.h"
 #include "cluster/cluster_page_stable_base.h"
@@ -197,6 +199,9 @@ typedef struct ClusterColdRecordV1 {
 	/* Independent clean creation observation. Never a pending pin/image,
 	 * execution grant or substitute for original RESERVED/batch authority. */
 	const ClusterRelmapCreateWalV1 *relmap_create;
+	/* Managed values are saved observations, never control registration. */
+	const ClusterRecoveryFileIdentityV2 *relmap_file_identity;
+	const ClusterRelmapV2Image *relmap_staged;
 } ClusterColdRecordV1;
 
 /* Original record frame metadata, not an ownership or effects proof. */
@@ -679,6 +684,8 @@ typedef struct ClusterColdDecodedV1 {
 	uint32 space_capacity;
 	RelMapFile relmap_image;
 	ClusterRelmapCreateWalV1 relmap_create;
+	ClusterRecoveryFileIdentityV2 relmap_file_identity;
+	ClusterRelmapV2Image relmap_staged;
 } ClusterColdDecodedV1;
 
 /* Classify one decoded record of the exact source namespace. Reserved raw/top

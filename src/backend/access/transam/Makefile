@@ -57,3 +57,6 @@ clog.o subtrans.o multixact.o commit_ts.o: \
 	$(top_srcdir)/src/include/cluster/cluster_native_startup.h
 
 xlogrecovery.o: $(top_srcdir)/src/include/cluster/cluster_recovery_debt_internal.h
+
+# The original Startup replay allocates ClusterColdDecodedV1 by value.
+xlogrecovery.o: $(top_srcdir)/src/include/cluster/cluster_cold_recovery.h

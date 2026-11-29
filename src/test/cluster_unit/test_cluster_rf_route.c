@@ -84,14 +84,14 @@ find_manifest_route(uint8 rmid, uint8 normalized_info, RfOpcodeRouteV1 *route, b
 UT_TEST(test_route_abi_and_counts)
 {
 	UT_ASSERT_EQ(sizeof(RfOpcodeRouteV1), 8);
-	UT_ASSERT_EQ(rf_opcode_route_manifest_count_v1(), 144);
-	UT_ASSERT_EQ(rf_opcode_route_manifest_live_count_v1(), 144);
+	UT_ASSERT_EQ(rf_opcode_route_manifest_count_v1(), 145);
+	UT_ASSERT_EQ(rf_opcode_route_manifest_live_count_v1(), 145);
 }
 
 UT_TEST(test_route_canonical_key_stream)
 {
 	static const uint8 expected[PG_SHA256_DIGEST_LENGTH]
-		= { 0xc4, 0x2c, 0x0e, 0xb6, 0xb0, 0x6e, 0x19, 0x03, 0x9a, 0x82, 0xae, 0x43, 0x8b, 0xe8, 0x65, 0xe1, 0x83, 0x6c, 0xa8, 0xe0, 0x7a, 0x76, 0x6f, 0x29, 0x30, 0x7e, 0xfc, 0x78, 0x81, 0xab, 0xa9, 0x90 };
+		= { 0x26, 0xf2, 0xc6, 0xe1, 0xea, 0x58, 0xfe, 0xba, 0xed, 0x31, 0x4c, 0x7b, 0x6c, 0x7e, 0x0a, 0x02, 0x9f, 0xa3, 0x6e, 0xb9, 0x69, 0xe1, 0x9a, 0x3e, 0x5c, 0x60, 0xfd, 0xc0, 0xef, 0xad, 0x1c, 0xd3 };
 	char stream[1024];
 	uint8 digest[PG_SHA256_DIGEST_LENGTH];
 	RfOpcodeRouteV1 route;
@@ -113,7 +113,7 @@ UT_TEST(test_route_canonical_key_stream)
 		used += pg_snprintf(stream + used, sizeof(stream) - used, "%03u:%02X\n", route.rmid,
 							route.normalized_info);
 	}
-	UT_ASSERT_EQ(used, 1008);
+	UT_ASSERT_EQ(used, 1015);
 	sha256_bytes((const uint8 *)stream, used, digest);
 	if (memcmp(digest, expected, sizeof(expected)) != 0) {
 		size_t j;
@@ -247,7 +247,7 @@ UT_TEST(test_every_manifest_row_has_one_total_route)
 	}
 
 	UT_ASSERT_EQ(page_count, 77);
-	UT_ASSERT_EQ(side_count, 66);
+	UT_ASSERT_EQ(side_count, 67);
 	UT_ASSERT_EQ(logical_count, 1);
 }
 

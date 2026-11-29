@@ -932,6 +932,7 @@ test_cluster_cold_relmap: test_cluster_cold_relmap.c test_cluster_cold_relmap_pe
 		$(top_builddir)/src/backend/cluster/cluster_wal_claim.o \
 		$(CLUSTER_UNIT_CRYPTOHASH_O) $(CLUSTER_UNIT_PORT_LIBS) $(top_builddir)/src/common/libpgcommon_srv.a
 	$(CC) $(CFLAGS) $(CPPFLAGS) -DUSE_PGRAC_CLUSTER -ffunction-sections -fdata-sections $< \
+		$(top_srcdir)/src/common/cluster_relmap_file.c $(top_srcdir)/src/common/cluster_relmap_v2.c \
 		$(CLUSTER_COLD_PLAN_O) test_cluster_cold_recovery_replay_core.o \
 		test_cluster_cold_relmap_executor.o test_cluster_relmap_v2_storage_product.o \
 		test_cluster_relmap_pending_product.o test_cluster_side_online_plan.o \
@@ -7548,7 +7549,10 @@ test_cluster_xid_authority: test_cluster_xid_authority.c unit_test.h \
 # The write-path activation (relmapper
 # hook, publish-then-invalidate, crash arbitration) is exercised by TAP.
 CLUSTER_RELMAP_AUTHORITY_O = $(top_builddir)/src/backend/cluster/cluster_relmap_authority.o \
-	$(top_builddir)/src/backend/cluster/cluster_relmap_retention.o
+	$(top_builddir)/src/backend/cluster/cluster_relmap_retention.o \
+	test_cluster_relmap_pending_product.o \
+	$(top_builddir)/src/backend/cluster/cluster_wal_claim.o \
+	$(CLUSTER_UNIT_CRYPTOHASH_O)
 test_cluster_relmap_consumer.inc: $(top_srcdir)/src/backend/utils/cache/relmapper.c Makefile
 	awk '/^cluster_read_relmap_from_authority\(/ { print "static void"; emit=1; n++ } \
 	     emit { print } /^}/ { emit=0 } END { if (n != 1) exit 1 }' $< > $@.tmp
@@ -7559,7 +7563,7 @@ test_cluster_relmap_authority: test_cluster_relmap_authority.c unit_test.h \
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< \
 		$(CLUSTER_RELMAP_AUTHORITY_O) \
 		$(top_builddir)/src/common/libpgcommon_srv.a \
-		$(CLUSTER_UNIT_PORT_LIBS) -o $@
+		$(CLUSTER_UNIT_PORT_LIBS) $(filter -lcrypto,$(LIBS)) -o $@
 
 # spec-5.6 Da2: test_cluster_cf_storage links cluster_cf_storage.o (migration
 # + symlink + storage rename-contract) plus cluster_cf_authority.o (the
@@ -15389,7 +15393,7 @@ COLD_NATIVE_SIDE_OBJS = test_cluster_cold_native_side.o $(CLUSTER_SIDE_XACT_O) \
 	test_cluster_side_xact_undo_product.o $(CLUSTER_SIDE_ROUTE_O) \
 	$(CLUSTER_RF_ROUTE_O) $(CLUSTER_REMOTE_XACT_IDENTITY_O)
 
-COLD_STARTUP_RELMAP_OBJS = test_cluster_cold_startup_relmap_storage.o \
+COLD_STARTUP_RELMAP_OBJS = test_cluster_cold_startup_relmap_storage.o test_cluster_cold_startup_relmap_file_io.o \
 	test_cluster_cold_startup_relmap_authority.o test_cluster_cold_startup_relmap_executor.o \
 	test_cluster_relmap_pending_product.o \
 	$(top_builddir)/src/backend/cluster/cluster_relmap_retention_restore.o \
@@ -17887,6 +17891,11 @@ test_cluster_cold_startup_relmap_storage.o: test_cluster_cold_startup_relmap_sto
 		$(top_srcdir)/src/include/cluster/cluster_relmap_retention.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -DUSE_PGRAC_CLUSTER -ffunction-sections -fdata-sections -c $< -o $@
 
+test_cluster_cold_startup_relmap_file_io.o: $(top_srcdir)/src/common/cluster_relmap_file_io.c \
+		$(top_srcdir)/src/include/common/cluster_relmap_file.h
+	$(CC) $(CFLAGS) $(CPPFLAGS) -DUSE_PGRAC_CLUSTER -ffunction-sections -fdata-sections \
+		-DenableFsync=startup_relmap_storage_enableFsync -Dpg_fsync=startup_relmap_storage_pg_fsync -c $< -o $@
+
 test_cluster_cold_startup_relmap_authority.o: test_cluster_cold_startup_relmap_authority.c \
 		test_cluster_cold_startup_relmap_storage_namespace.h \
 		$(top_srcdir)/src/backend/cluster/cluster_relmap_authority.c \
@@ -17921,7 +17930,7 @@ test_cluster_cold_startup_relmap_executor.o: $(top_srcdir)/src/backend/cluster/c
 .PHONY: clean-startup-relmap-replay
 clean: clean-startup-relmap-replay
 clean-startup-relmap-replay:
-	rm -f test_cluster_cold_startup_relmap_storage.o test_cluster_cold_startup_relmap_authority.o \
+	rm -f test_cluster_cold_startup_relmap_file_io.o test_cluster_cold_startup_relmap_storage.o test_cluster_cold_startup_relmap_authority.o \
 		test_cluster_cold_startup_relmap_executor.o
 
 # Final observation uses the original root fixture and backend ERROR boundary.
@@ -18496,6 +18505,15 @@ test_cluster_initdb_relmap test_cluster_relmap_managed_storage test_cluster_relm
 		$(top_srcdir)/src/include/common/cluster_relmap_file.h \
 		$(top_srcdir)/src/include/cluster/cluster_recovery_file_identity.h \
 		$(top_srcdir)/src/include/cluster/cluster_recovery_format.h
+
+test_cluster_relmap_managed_storage: test_cluster_relmap_managed_replay.inc \
+		$(top_srcdir)/src/include/cluster/cluster_relmap_recovery_internal.h \
+		$(top_srcdir)/src/include/cluster/cluster_wal_source.h \
+		$(top_srcdir)/src/include/utils/relmapper.h
+test_cluster_relmap_v2_storage_product.o: \
+		$(top_srcdir)/src/include/cluster/cluster_relmap_recovery_internal.h \
+		$(top_srcdir)/src/include/cluster/cluster_wal_source.h \
+		$(top_srcdir)/src/include/utils/relmapper.h
 
 # Strict managed RELMAP diagnostics use the original backend/frontend descriptor.
 TESTS += test_cluster_relmap_desc
@@ -19891,3 +19909,15 @@ clean-start-real-debt-readback:
 		test_cluster_start_debt_files.o test_cluster_start_debt_files.d \
 		test_cluster_start_real_debt_main.o test_cluster_start_real_debt_main.d \
 		test_cluster_start_debt_root.o test_cluster_start_debt_root.d
+
+# Complete managed cold records share exact codec/header dependencies.
+$(CLUSTER_COLD_PLAN_O) $(CLUSTER_COLD_DECODE_O) test_cluster_cold_relmap_executor.o \
+		$(CLUSTER_SIDE_ONLINE_PLAN_TEST_O): \
+		$(top_srcdir)/src/include/cluster/cluster_cold_relmap_managed_internal.h \
+		$(top_srcdir)/src/include/cluster/cluster_cold_relmap.h \
+		$(top_srcdir)/src/include/common/cluster_relmap_file.h \
+		$(top_srcdir)/src/include/cluster/cluster_recovery_file_identity.h
+
+test_cluster_cold_relmap test_cluster_cold_recovery_decode: \
+		$(top_srcdir)/src/common/cluster_relmap_file.c \
+		$(top_srcdir)/src/common/cluster_relmap_v2.c
