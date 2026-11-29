@@ -88,6 +88,13 @@ extern void cluster_undo_smgr_finish_inventory_header(ClusterTTInventoryFlush *f
 													  const ClusterUndoBlock0Generation *generation,
 													  const PGAlignedBlock *resident);
 
+/* A zero-initialized owner holds the writer across the return to install
+ * the resident page. Finish with a NULL image on every exit: a competing
+ * publisher can own the final name. With NULL, storage retires the writer. */
+extern ClusterUndoSmgrPublishResult cluster_undo_smgr_provision_inventory_publish(
+	ClusterUndoPathIntent intent, uint32 segment_id, uint8 owner_instance, const char *temp_path,
+	const char block0[BLCKSZ], ClusterTTInventoryFlush *owner);
+
 /* Bracket the original managed cold-header read. The caller keeps its native
  * file borrow through publication. Recheck that borrow, root and generation
  * after reading. Pass its returned page on success and NULL on refusal.

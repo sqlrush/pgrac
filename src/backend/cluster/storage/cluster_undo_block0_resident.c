@@ -885,26 +885,32 @@ cluster_undo_block0_provision_begin(const ClusterUndoBlock0LogicalKey *logical,
 
 
 static void cluster_undo_block0_provision_publish_capacity_body(ClusterUndoBlock0Pin *pin,
-																XLogRecPtr init_lsn);
+																XLogRecPtr init_lsn,
+																ClusterTTInventoryFlush *writer);
 
 void
 cluster_undo_block0_provision_publish(ClusterUndoBlock0Pin *pin, XLogRecPtr init_lsn)
 {
+	volatile ClusterTTInventoryFlush writer = { 0 };
 	bool entered = cluster_undo_capacity_write_scope_begin();
 
 	PG_TRY();
 	{
-		cluster_undo_block0_provision_publish_capacity_body(pin, init_lsn);
+		cluster_undo_block0_provision_publish_capacity_body(pin, init_lsn,
+															(ClusterTTInventoryFlush *)&writer);
 	}
 	PG_FINALLY();
 	{
+		cluster_undo_smgr_finish_inventory_header((ClusterTTInventoryFlush *)&writer, NULL, NULL,
+												  NULL);
 		cluster_undo_capacity_write_scope_end(entered);
 	}
 	PG_END_TRY();
 }
 
 static void
-cluster_undo_block0_provision_publish_capacity_body(ClusterUndoBlock0Pin *pin, XLogRecPtr init_lsn)
+cluster_undo_block0_provision_publish_capacity_body(ClusterUndoBlock0Pin *pin, XLogRecPtr init_lsn,
+													ClusterTTInventoryFlush *writer)
 {
 	ClusterUndoBlock0OwnedResource *owned;
 	ClusterUndoBlock0SlotData *meta;
@@ -934,9 +940,9 @@ cluster_undo_block0_provision_publish_capacity_body(ClusterUndoBlock0Pin *pin, X
 
 	cluster_undo_capacity_write_mark();
 	XLogFlush(init_lsn);
-	publish_result = cluster_undo_smgr_provision_temp_publish(
+	publish_result = cluster_undo_smgr_provision_inventory_publish(
 		meta->resolved_root.intent, meta->logical.segment_id, meta->logical.owner_instance,
-		owned->temp_path, sealed.data);
+		owned->temp_path, sealed.data, writer);
 	if (publish_result == CLUSTER_UNDO_SMGR_PUBLISH_EXISTS) {
 		if (cluster_undo_smgr_probe_segment(meta->resolved_root.intent, meta->logical.segment_id,
 											meta->logical.owner_instance, frame)

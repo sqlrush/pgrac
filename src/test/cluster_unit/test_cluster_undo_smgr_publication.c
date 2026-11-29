@@ -133,6 +133,7 @@ check_staged_slot(bool expected)
 static char publication_dir[MAXPGPATH];
 static bool basic_open_forced_error = false;
 static int fsync_calls = 0;
+static bool observe_file_writer;
 static int fsync_fail_on_call = 0;
 static bool pwrite_forced_error = false;
 static bool pread_forced_error = false;
@@ -223,6 +224,8 @@ ExceptionalCondition(const char *conditionName, const char *fileName, int lineNu
 int
 BasicOpenFile(const char *fileName, int fileFlags)
 {
+	if (observe_file_writer && (fileFlags & O_CREAT))
+		UT_ASSERT_EQ(cluster_tt_inventory_cold_sequence(&observed_key), UINT64_MAX);
 	if (throw_on_open) {
 		check_staged_slot(false);
 		if (exit_on_open) {
@@ -268,12 +271,22 @@ FreeDir(DIR *dir)
 int
 pg_fsync(int fd)
 {
+	if (observe_file_writer)
+		UT_ASSERT_EQ(cluster_tt_inventory_cold_sequence(&observed_key), UINT64_MAX);
 	fsync_calls++;
 	if (fsync_fail_on_call > 0 && fsync_calls == fsync_fail_on_call) {
 		errno = EIO;
 		return -1;
 	}
 	return fsync(fd);
+}
+
+static int
+test_product_ftruncate(int fd, off_t length)
+{
+	if (observe_file_writer)
+		UT_ASSERT_EQ(cluster_tt_inventory_cold_sequence(&observed_key), UINT64_MAX);
+	return ftruncate(fd, length);
 }
 
 static ssize_t
@@ -375,12 +388,14 @@ test_lstat(const char *path, struct stat *st)
 	return rc;
 }
 
+#define ftruncate test_product_ftruncate
 #define lstat test_lstat
 #define pg_pwrite test_product_pwrite
 #undef pg_pread
 #define pg_pread test_product_pread
 #define close test_product_close
 #include "../../backend/cluster/storage/cluster_undo_smgr.c"
+#undef ftruncate
 #undef lstat
 #undef close
 #undef pg_pwrite
@@ -1466,6 +1481,153 @@ UT_TEST(test_cold_inventory_rechecks_the_read_sequence)
 }
 
 static void
+make_provision_image(uint32 segment, uint8 owner, PGAlignedBlock *page)
+{
+	cluster_undo_segment_make_header_bytes(segment, owner, page->data);
+	page->data[0] = (char)0xa5; /* Accepted by this fixture's header identity callback. */
+	UT_ASSERT(cluster_undo_segment_header_seal(page->data));
+}
+
+/* A file operation on segment 2 must invalidate an outstanding cold read on
+ * segment 1, even when both its descriptor and inode remain unchanged. */
+UT_TEST(test_segment_file_writers_invalidate_detached_reads)
+{
+	enum {
+		FIRST_LINK,
+		DIRECTORY_SYNC_FAILURE,
+		RECOVER_CREATE,
+		RECOVER_RESIZE,
+		RECOVER_SYNC_FAILURE,
+		PRIVATE_TEMP_ONLY,
+		INVALID_TEMP,
+		WRONG_RECOVERY_FILE,
+		FOREIGN_RECOVERY
+	};
+	for (int scenario = FIRST_LINK; scenario <= FOREIGN_RECOVERY; scenario++) {
+		ClusterTTInventoryColdRead read = { 0 };
+		ClusterUndoSmgrRecoveryFileV1 file;
+		PGAlignedBlock old_page, source, before;
+		char old_path[MAXPGPATH], path[MAXPGPATH], temp[MAXPGPATH];
+		uint8 owner = scenario == FOREIGN_RECOVERY ? 2 : 1;
+		uint32 segment = owner == 2 ? CLUSTER_UNDO_SEGS_PER_INSTANCE + 1 : 2;
+		bool local_change = scenario <= RECOVER_SYNC_FAILURE;
+
+		initialize_cold_inventory_file(old_path);
+		UT_ASSERT(cluster_undo_smgr_begin_cold_inventory(&observed_key.scope.root, 1,
+														 &observed_key.generation, &read));
+		UT_ASSERT(
+			cluster_undo_smgr_read_block(observed_key.scope.root.intent, 1, 1, 0, old_page.data));
+		UT_ASSERT_EQ(cluster_undo_path_resolve(observed_key.scope.root.intent, owner, segment, path,
+											   MAXPGPATH),
+					 0);
+		make_provision_image(segment, owner, &source);
+		if (scenario == FIRST_LINK || scenario == DIRECTORY_SYNC_FAILURE
+			|| scenario == PRIVATE_TEMP_ONLY || scenario == INVALID_TEMP) {
+			UT_ASSERT(cluster_undo_smgr_provision_temp_create(observed_key.scope.root.intent,
+															  segment, owner, temp));
+			if (scenario == INVALID_TEMP)
+				UT_ASSERT_EQ(cluster_undo_smgr_provision_temp_publish(
+								 observed_key.scope.root.intent, segment, owner, path, source.data),
+							 CLUSTER_UNDO_SMGR_PUBLISH_IO_ERROR);
+			if (scenario == PRIVATE_TEMP_ONLY || scenario == INVALID_TEMP) {
+				UT_ASSERT(cluster_undo_smgr_provision_temp_cleanup(observed_key.scope.root.intent,
+																   segment, owner, temp));
+			} else {
+				observe_file_writer = true;
+				fsync_fail_on_call = scenario == DIRECTORY_SYNC_FAILURE ? fsync_calls + 2 : 0;
+				UT_ASSERT_EQ(cluster_undo_smgr_provision_temp_publish(
+								 observed_key.scope.root.intent, segment, owner, temp, source.data),
+							 scenario == FIRST_LINK ? CLUSTER_UNDO_SMGR_PUBLISH_PUBLISHED
+													: CLUSTER_UNDO_SMGR_PUBLISH_IO_ERROR);
+				fsync_fail_on_call = 0;
+				UT_ASSERT_EQ(access(path, F_OK), 0);
+			}
+			UT_ASSERT(access(temp, F_OK) != 0 && errno == ENOENT);
+		} else {
+			if (scenario == RECOVER_RESIZE || scenario == WRONG_RECOVERY_FILE)
+				write_segment_file(path, source.data, BLCKSZ);
+			UT_ASSERT(cluster_undo_smgr_recovery_probe_v1(segment, owner, &file, before.data));
+			if (scenario == WRONG_RECOVERY_FILE)
+				file.inode++;
+			observe_file_writer = local_change;
+			fsync_fail_on_call = scenario == RECOVER_SYNC_FAILURE ? fsync_calls + 1 : 0;
+			UT_ASSERT_EQ(cluster_undo_smgr_recovery_materialize_v1(segment, owner, &file,
+																   before.data, source.data),
+						 scenario != RECOVER_SYNC_FAILURE && scenario != WRONG_RECOVERY_FILE);
+			fsync_fail_on_call = 0;
+			UT_ASSERT_EQ(access(path, F_OK), 0);
+		}
+		observe_file_writer = false;
+		UT_ASSERT(cluster_tt_inventory_cold_sequence(&observed_key) != UINT64_MAX);
+		/* Recovery closes the process-local fd cache. Inspect the bank sequence
+		 * itself so a descriptor refusal cannot mask a missing writer. */
+		UT_ASSERT_EQ(cluster_tt_inventory_cold_sequence(&observed_key) != read.sequence,
+					 local_change);
+		if (scenario == FIRST_LINK || scenario == DIRECTORY_SYNC_FAILURE
+			|| scenario == PRIVATE_TEMP_ONLY || scenario == INVALID_TEMP)
+			UT_ASSERT_EQ(cluster_undo_smgr_finish_cold_inventory(
+							 &read, &observed_key.scope.root, &observed_key.generation, &old_page),
+						 !local_change);
+		else
+			UT_ASSERT_EQ(cluster_tt_inventory_cold_publish(&read, &observed_key, &old_page),
+						 !local_change);
+		cluster_undo_smgr_fd_cache_reset();
+		remove_if_present(path);
+		remove_if_present(old_path);
+	}
+}
+
+UT_TEST(test_provision_owner_holds_inventory_until_resident_install)
+{
+	enum { NEW_FILE, EXISTING_WINNER, SYNC_FAILURE, OPEN_ERROR };
+	for (int scenario = NEW_FILE; scenario <= OPEN_ERROR; scenario++) {
+		volatile ClusterTTInventoryFlush owner = { 0 };
+		ClusterUndoBlock0ResolvedRoot root;
+		ClusterUndoSmgrPublishResult result;
+		volatile bool caught = false;
+		char path[MAXPGPATH], temp[MAXPGPATH];
+		PGAlignedBlock proposal;
+
+		initialize_inventory_file(&root, path);
+		stage_test_image(&original_header);
+		UT_ASSERT_EQ(unlink(path), 0);
+		make_provision_image(1, 1, &proposal);
+		if (scenario == EXISTING_WINNER)
+			write_segment_file(path, proposal.data, UNDO_SEGMENT_SIZE_BYTES);
+		UT_ASSERT(cluster_undo_smgr_provision_temp_create(root.intent, 1, 1, temp));
+		check_staged_slot(true);
+		fsync_fail_on_call = scenario == SYNC_FAILURE ? fsync_calls + 2 : 0;
+		throw_on_open = scenario == OPEN_ERROR;
+		PG_TRY();
+		{
+			result = cluster_undo_smgr_provision_inventory_publish(
+				root.intent, 1, 1, temp, proposal.data, (ClusterTTInventoryFlush *)&owner);
+			UT_ASSERT_EQ(result, scenario == NEW_FILE ? CLUSTER_UNDO_SMGR_PUBLISH_PUBLISHED
+								 : scenario == EXISTING_WINNER
+									 ? CLUSTER_UNDO_SMGR_PUBLISH_EXISTS
+									 : CLUSTER_UNDO_SMGR_PUBLISH_IO_ERROR);
+		}
+		PG_CATCH();
+		{
+			caught = true;
+		}
+		PG_END_TRY();
+		throw_on_open = false;
+		fsync_fail_on_call = 0;
+		UT_ASSERT_EQ(caught, scenario == OPEN_ERROR);
+		check_staged_slot(false);
+		UT_ASSERT_EQ(cluster_tt_inventory_cold_sequence(&observed_key), UINT64_MAX);
+		cluster_undo_smgr_finish_inventory_header((ClusterTTInventoryFlush *)&owner, NULL, NULL,
+												  NULL);
+		check_staged_slot(false);
+		UT_ASSERT(cluster_tt_inventory_cold_sequence(&observed_key) != UINT64_MAX);
+		UT_ASSERT_NULL(owner.write.owner);
+		remove_if_present(temp);
+		remove_if_present(path);
+	}
+}
+
+static void
 publish_next_cold_generation(void)
 {
 	ClusterTTInventoryFlush flush = { 0 };
@@ -2075,7 +2237,9 @@ main(void)
 
 	UT_ASSERT_NOT_NULL(mkdtemp(template));
 	strlcpy(publication_dir, template, sizeof(publication_dir));
-	UT_PLAN(44);
+	UT_PLAN(46);
+	UT_RUN(test_provision_owner_holds_inventory_until_resident_install);
+	UT_RUN(test_segment_file_writers_invalidate_detached_reads);
 	UT_RUN(test_cold_inventory_repairs_an_unverified_staged_file);
 	UT_RUN(test_cold_capture_during_file_check_preserves_new_publication);
 	UT_RUN(test_cold_inventory_rechecks_the_read_sequence);

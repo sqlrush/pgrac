@@ -119,6 +119,8 @@ header_inventory_end(ClusterTTInventoryFlush *writer)
 	header_inventory_retire(writer, NULL, NULL);
 }
 
+static void header_inventory_begin(ClusterUndoPathIntent intent, uint32 segment_id,
+								   uint8 owner_instance, ClusterTTInventoryFlush *writer);
 static bool provision_fsync_parent(const char *final_path);
 static bool header_write_recorded(int fd, ClusterUndoPathIntent intent, uint32 segment_id,
 								  uint8 owner_instance);
@@ -402,7 +404,7 @@ cluster_undo_smgr_recovery_read_block_v1(uint32 segment, uint8 instance, uint32 
 
 static bool cluster_undo_smgr_recovery_materialize_v1_capacity_body(
 	uint32 segment, uint8 instance, const ClusterUndoSmgrRecoveryFileV1 *expected,
-	const char block0[BLCKSZ], const char final_header[BLCKSZ]);
+	const char block0[BLCKSZ], const char final_header[BLCKSZ], ClusterTTInventoryFlush *writer);
 
 bool
 cluster_undo_smgr_recovery_materialize_v1(uint32 segment, uint8 instance,
@@ -410,16 +412,18 @@ cluster_undo_smgr_recovery_materialize_v1(uint32 segment, uint8 instance,
 										  const char block0[BLCKSZ],
 										  const char final_header[BLCKSZ])
 {
+	volatile ClusterTTInventoryFlush writer = { 0 };
 	bool entered = cluster_undo_capacity_write_scope_begin();
 	bool result;
 
 	PG_TRY();
 	{
 		result = cluster_undo_smgr_recovery_materialize_v1_capacity_body(
-			segment, instance, expected, block0, final_header);
+			segment, instance, expected, block0, final_header, (ClusterTTInventoryFlush *)&writer);
 	}
 	PG_FINALLY();
 	{
+		header_inventory_end((ClusterTTInventoryFlush *)&writer);
 		cluster_undo_capacity_write_scope_end(entered);
 	}
 	PG_END_TRY();
@@ -429,7 +433,7 @@ cluster_undo_smgr_recovery_materialize_v1(uint32 segment, uint8 instance,
 static bool
 cluster_undo_smgr_recovery_materialize_v1_capacity_body(
 	uint32 segment, uint8 instance, const ClusterUndoSmgrRecoveryFileV1 *expected,
-	const char block0[BLCKSZ], const char final_header[BLCKSZ])
+	const char block0[BLCKSZ], const char final_header[BLCKSZ], ClusterTTInventoryFlush *writer)
 {
 	ClusterUndoSmgrRecoveryFileV1 observed;
 	PGAlignedBlock page;
@@ -462,8 +466,12 @@ cluster_undo_smgr_recovery_materialize_v1_capacity_body(
 			!= 0
 		|| strcmp(path, checked) != 0)
 		return false;
-	if (!expected->exists)
+	/* Creation makes the name visible at open. An existing file is changed
+	 * only after its predecessor has matched below. */
+	if (!expected->exists) {
+		header_inventory_begin(CLUSTER_UNDO_PATH_RECOVERY_SHARED, segment, instance, writer);
 		cluster_undo_capacity_write_mark();
+	}
 	fd = BasicOpenFile(path, flags);
 	if (fd < 0)
 		return false;
@@ -478,6 +486,8 @@ cluster_undo_smgr_recovery_materialize_v1_capacity_body(
 				 == 0
 			 && strcmp(path, checked) == 0;
 	if (ok) {
+		if (expected->exists)
+			header_inventory_begin(CLUSTER_UNDO_PATH_RECOVERY_SHARED, segment, instance, writer);
 		cluster_undo_capacity_write_mark();
 		ok = ftruncate(fd, UNDO_SEGMENT_SIZE_BYTES) == 0 && pg_fsync(fd) == 0;
 	}
@@ -1995,23 +2005,40 @@ provision_fsync_parent(const char *final_path)
 
 static ClusterUndoSmgrPublishResult cluster_undo_smgr_provision_temp_publish_capacity_body(
 	ClusterUndoPathIntent intent, uint32 segment_id, uint8 owner_instance, const char *temp_path,
-	const char block0[BLCKSZ]);
+	const char block0[BLCKSZ], ClusterTTInventoryFlush *writer);
 
 ClusterUndoSmgrPublishResult
 cluster_undo_smgr_provision_temp_publish(ClusterUndoPathIntent intent, uint32 segment_id,
 										 uint8 owner_instance, const char *temp_path,
 										 const char block0[BLCKSZ])
 {
-	bool entered = cluster_undo_capacity_write_scope_begin();
+	return cluster_undo_smgr_provision_inventory_publish(intent, segment_id, owner_instance,
+														 temp_path, block0, NULL);
+}
+
+ClusterUndoSmgrPublishResult
+cluster_undo_smgr_provision_inventory_publish(ClusterUndoPathIntent intent, uint32 segment_id,
+											  uint8 owner_instance, const char *temp_path,
+											  const char block0[BLCKSZ],
+											  ClusterTTInventoryFlush *owner)
+{
+	volatile ClusterTTInventoryFlush local = { 0 };
+	bool entered;
 	ClusterUndoSmgrPublishResult result;
 
+	if (owner != NULL && owner->write.owner != NULL)
+		return CLUSTER_UNDO_SMGR_PUBLISH_IO_ERROR;
+	entered = cluster_undo_capacity_write_scope_begin();
 	PG_TRY();
 	{
 		result = cluster_undo_smgr_provision_temp_publish_capacity_body(
-			intent, segment_id, owner_instance, temp_path, block0);
+			intent, segment_id, owner_instance, temp_path, block0,
+			owner != NULL ? owner : (ClusterTTInventoryFlush *)&local);
 	}
 	PG_FINALLY();
 	{
+		if (owner == NULL)
+			header_inventory_end((ClusterTTInventoryFlush *)&local);
 		cluster_undo_capacity_write_scope_end(entered);
 	}
 	PG_END_TRY();
@@ -2022,7 +2049,8 @@ static ClusterUndoSmgrPublishResult
 cluster_undo_smgr_provision_temp_publish_capacity_body(ClusterUndoPathIntent intent,
 													   uint32 segment_id, uint8 owner_instance,
 													   const char *temp_path,
-													   const char block0[BLCKSZ])
+													   const char block0[BLCKSZ],
+													   ClusterTTInventoryFlush *writer)
 {
 	char final_path[MAXPGPATH];
 	PGAlignedBlock observed, sealed;
@@ -2039,6 +2067,8 @@ cluster_undo_smgr_provision_temp_publish_capacity_body(ClusterUndoPathIntent int
 	memcpy(sealed.data, block0, BLCKSZ);
 	if (!cluster_undo_segment_header_seal(sealed.data))
 		return CLUSTER_UNDO_SMGR_PUBLISH_IO_ERROR;
+	/* A previous link may have made this inode visible before temp cleanup. */
+	header_inventory_begin(intent, segment_id, owner_instance, writer);
 	fd = BasicOpenFile(temp_path, O_RDWR | PG_BINARY);
 	if (fd < 0)
 		return CLUSTER_UNDO_SMGR_PUBLISH_IO_ERROR;

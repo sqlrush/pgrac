@@ -339,13 +339,21 @@ cluster_undo_smgr_provision_temp_create(ClusterUndoPathIntent intent pg_attribut
 	return true;
 }
 
+static ClusterTTInventoryFlush *provision_writer;
+static ClusterUndoBlock0Pin *observed_provision_pin;
+static bool provision_finished;
+
 ClusterUndoSmgrPublishResult
-cluster_undo_smgr_provision_temp_publish(ClusterUndoPathIntent intent pg_attribute_unused(),
-										 uint32 segment_id pg_attribute_unused(),
-										 uint8 owner_instance pg_attribute_unused(),
-										 const char *temp_path pg_attribute_unused(),
-										 const char block0[BLCKSZ])
+cluster_undo_smgr_provision_inventory_publish(ClusterUndoPathIntent intent pg_attribute_unused(),
+											  uint32 segment_id pg_attribute_unused(),
+											  uint8 owner_instance pg_attribute_unused(),
+											  const char *temp_path pg_attribute_unused(),
+											  const char block0[BLCKSZ],
+											  ClusterTTInventoryFlush *owner)
 {
+	UT_ASSERT_NOT_NULL(owner);
+	UT_ASSERT_NULL(provision_writer);
+	provision_writer = owner;
 	smgr_temp_publish_calls++;
 	if (smgr_publish_result == CLUSTER_UNDO_SMGR_PUBLISH_PUBLISHED) {
 		memcpy(smgr_written_image, block0, BLCKSZ);
@@ -356,6 +364,23 @@ cluster_undo_smgr_provision_temp_publish(ClusterUndoPathIntent intent pg_attribu
 	if (smgr_publish_result == CLUSTER_UNDO_SMGR_PUBLISH_EXISTS)
 		smgr_probe_state = CLUSTER_UNDO_SMGR_FINAL_EXACT;
 	return smgr_publish_result;
+}
+
+void
+cluster_undo_smgr_finish_inventory_header(ClusterTTInventoryFlush *owner,
+										  const ClusterUndoBlock0ResolvedRoot *root,
+										  const ClusterUndoBlock0Generation *generation,
+										  const PGAlignedBlock *page)
+{
+	if (provision_writer == NULL)
+		return;
+	UT_ASSERT(provision_writer == owner);
+	UT_ASSERT(root == NULL && generation == NULL && page == NULL);
+	if (observed_provision_pin != NULL)
+		UT_ASSERT_EQ(observed_provision_pin->observed_generation.known,
+					 smgr_publish_result != CLUSTER_UNDO_SMGR_PUBLISH_IO_ERROR);
+	provision_writer = NULL;
+	provision_finished = true;
 }
 
 bool
@@ -407,6 +432,8 @@ void
 errfinish(const char *filename pg_attribute_unused(), int lineno pg_attribute_unused(),
 		  const char *funcname pg_attribute_unused())
 {
+	if (observed_provision_pin != NULL && PG_exception_stack != NULL)
+		siglongjmp(*PG_exception_stack, 1);
 	if (wal_error_armed)
 		siglongjmp(wal_error_jump, 1);
 	abort();
@@ -1288,7 +1315,11 @@ UT_TEST(test_block0_provision_absent_creator_publishes_after_wal_flush)
 	UT_ASSERT(smgr_temp_active);
 	UT_ASSERT_EQ(smgr_temp_create_calls, 1);
 	memcpy(page, smgr_image, BLCKSZ);
+	observed_provision_pin = &pin;
+	provision_finished = false;
 	cluster_undo_block0_provision_publish(&pin, (XLogRecPtr)UINT64CONST(0x120));
+	UT_ASSERT(provision_finished);
+	observed_provision_pin = NULL;
 	UT_ASSERT_EQ(xlog_flush_calls, 1);
 	UT_ASSERT_EQ(xlog_last_flush_lsn, (XLogRecPtr)UINT64CONST(0x120));
 	UT_ASSERT_EQ(smgr_temp_publish_calls, 1);
@@ -1342,7 +1373,11 @@ UT_TEST(test_block0_provision_eexist_loser_installs_exact_winner_image)
 	UT_ASSERT(creator);
 	memcpy(page, smgr_image, BLCKSZ);
 	page[BLCKSZ - 1] = (char)0xd7;
+	observed_provision_pin = &pin;
+	provision_finished = false;
 	cluster_undo_block0_provision_publish(&pin, (XLogRecPtr)UINT64CONST(0x130));
+	UT_ASSERT(provision_finished);
+	observed_provision_pin = NULL;
 	UT_ASSERT_EQ((unsigned char)page[BLCKSZ - 1], 0xc7);
 	UT_ASSERT_EQ(smgr_probe_calls, 2);
 	cluster_undo_block0_unpin(&pin);
@@ -1388,7 +1423,7 @@ UT_TEST(test_block0_provision_publish_error_resource_owner_cleans_exact_temp)
 	ClusterUndoBlock0Pin pin;
 	char *page = NULL;
 	bool creator = false;
-	bool caught = false;
+	volatile bool caught = false;
 
 	fresh_block0_region(1);
 	make_valid_block0(1, 1, 7, 0x78);
@@ -1403,12 +1438,19 @@ UT_TEST(test_block0_provision_publish_error_resource_owner_cleans_exact_temp)
 	UT_ASSERT(creator);
 	memcpy(page, smgr_image, BLCKSZ);
 
-	wal_error_armed = true;
-	if (sigsetjmp(wal_error_jump, 1) == 0)
+	observed_provision_pin = &pin;
+	provision_finished = false;
+	PG_TRY();
+	{
 		cluster_undo_block0_provision_publish(&pin, (XLogRecPtr)UINT64CONST(0x140));
-	else
+	}
+	PG_CATCH();
+	{
 		caught = true;
-	wal_error_armed = false;
+	}
+	PG_END_TRY();
+	UT_ASSERT(provision_finished);
+	observed_provision_pin = NULL;
 	UT_ASSERT(caught);
 	UT_ASSERT(smgr_temp_active);
 	UT_ASSERT_NOT_NULL(resource_release_callback);
