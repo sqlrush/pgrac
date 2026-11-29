@@ -17081,7 +17081,9 @@ test_cluster_gcs_read_image_trace.inc: $(top_srcdir)/src/backend/cluster/cluster
 	mv $@.tmp $@
 
 test_cluster_gcs_read_image_trace: test_cluster_gcs_read_image_trace.c unit_test.h \
-		test_cluster_gcs_read_image_trace.inc test_cluster_first_fill_retire_types.inc
+		test_cluster_gcs_read_image_trace.inc test_cluster_first_fill_retire_types.inc \
+		$(top_srcdir)/src/include/cluster/cluster_gcs_reqid.h \
+		$(top_srcdir)/src/include/cluster/cluster_gcs_block.h
 	$(CC) $(CFLAGS) $(PTHREAD_CFLAGS) $(CPPFLAGS) $< -o $@
 
 test_cluster_read_image_publish_owner.inc: $(top_srcdir)/src/backend/storage/buffer/bufmgr.c Makefile
@@ -17094,7 +17096,9 @@ test_cluster_gcs_read_image_rearm: test_cluster_gcs_read_image_rearm.c \
 		test_cluster_gcs_read_image_trace.c unit_test.h test_cluster_gcs_read_image_trace.inc \
 		test_cluster_first_fill_retire_types.inc \
 		test_cluster_pcm_snapshot_owner.inc test_cluster_gcs_read_rearm_owner.inc \
-		test_cluster_read_image_publish_owner.inc $(CLUSTER_PCM_OWN_O)
+		test_cluster_read_image_publish_owner.inc $(CLUSTER_PCM_OWN_O) \
+		$(top_srcdir)/src/include/cluster/cluster_gcs_reqid.h \
+		$(top_srcdir)/src/include/cluster/cluster_gcs_block.h
 	$(CC) $(CFLAGS) $(PTHREAD_CFLAGS) $(CPPFLAGS) $< $(CLUSTER_PCM_OWN_O) \
 		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) -o $@
 

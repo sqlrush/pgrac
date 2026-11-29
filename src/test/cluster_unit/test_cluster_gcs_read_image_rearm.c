@@ -392,6 +392,7 @@ UT_TEST(request_id_exhaustion_after_rearm_retires_only_the_pcm_reservation)
 	UT_ASSERT_EQ(releases, 1);
 	UT_ASSERT_EQ(installs, 0);
 	UT_ASSERT_EQ(fixture_backend.slots[0].request_id, 0);
+	UT_ASSERT(!fixture_backend.slots[0].in_use);
 	UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0);
 	UT_ASSERT_EQ(cluster_pcm_own_reservation_token_get(0), 9);
 	UT_ASSERT_EQ(pg_atomic_read_u64(&ownership.generation), base.generation);
