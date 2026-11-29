@@ -13229,6 +13229,7 @@ page_owner_primitive_unexpected_acquire(LWLock *lock, LWLockMode mode)
 #define BufTableHashCode page_owner_primitive_unexpected_hash
 #define ForEachLWLockHeldByMe page_owner_primitive_unexpected_lock_list
 #define LWLockAcquire page_owner_primitive_unexpected_acquire
+#define LWLockConditionalAcquire page_owner_primitive_unexpected_acquire
 /* This fixture supplies no failed-read mapping/freelist owner. Keep the
  * original last-pin checks, and reject any attempt to enter that owner. */
 static bool
@@ -13245,6 +13246,7 @@ InvalidateBufferCommitLocked(BufferDesc *buf, BufferTag *tag, uint32 hash,
 #include "test_cluster_heap_primitive_pin.inc"
 #undef cluster_page_wal_first_observe_locked_v1
 #undef BufTableLookup
+#undef LWLockConditionalAcquire
 #undef LWLockAcquire
 #undef ForEachLWLockHeldByMe
 #undef BufTableHashCode

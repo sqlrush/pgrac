@@ -422,6 +422,7 @@ static int read_reclaim_drift;
 static bool read_reclaim_error;
 static bool read_unpin_lock_error;
 static bool failed_read_lock_error, failed_read_expect_mapping;
+static bool failed_read_mapping_contended;
 static bool failed_read_abort_on_forget, failed_read_other_pin_deferred;
 static unsigned failed_read_lock_acquires;
 static int failed_read_lock_drift;
@@ -571,6 +572,14 @@ transition_lock_acquire(LWLock *lock, LWLockMode mode)
 		read_reclaim_drift = 0;
 	}
 	return true;
+}
+
+static bool
+transition_conditional_acquire(LWLock *lock, LWLockMode mode)
+{
+	if (lock == &transition_mapping_lock && failed_read_mapping_contended)
+		return false;
+	return transition_lock_acquire(lock, mode);
 }
 
 static void
@@ -725,7 +734,7 @@ transition_drop_tail(BufferDesc *buf, uint32 state)
 	(BufferTagsEqual((lookup_tag), &transition_buf->tag) ? transition_buf->buf_id : -1)
 #define GetBufferDescriptor(id) ((void)(id), transition_buf)
 #define LWLockAcquire transition_lock_acquire
-#define LWLockConditionalAcquire transition_lock_acquire
+#define LWLockConditionalAcquire transition_conditional_acquire
 #define LWLockRelease transition_lock_release
 #define LWLockHeldByMe(lock) ((void)(lock), transition_content_held)
 #define LWLockHeldByMeInMode(lock, mode)                                                           \

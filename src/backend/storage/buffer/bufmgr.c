@@ -9451,11 +9451,12 @@ cluster_bufmgr_failed_read_held_lock(LWLock *lock, LWLockMode mode, void *contex
  * Serialize final pin releases with the existing mapping lock: checking for
  * one shared pin before unpinning would let two final releasers both miss it.
  * Acquire before forgetting the pin so a lock-acquisition ERROR preserves
- * the original cleanup owner. No lock may be carried into this acquisition.
+ * the original cleanup owner. A GCS raw pin uses a conditional acquisition
+ * to keep the service from waiting. No LWLock may be carried into either.
  * Author: SqlRush <sqlrush@gmail.com>
  */
 static LWLock *
-cluster_bufmgr_failed_read_unpin_lock(BufferDesc *buf, BufferTag *tag, uint32 *hash)
+cluster_bufmgr_failed_read_unpin_lock(BufferDesc *buf, BufferTag *tag, uint32 *hash, bool nowait)
 {
 	LWLock *partition;
 	uint32 state;
@@ -9477,7 +9478,11 @@ cluster_bufmgr_failed_read_unpin_lock(BufferDesc *buf, BufferTag *tag, uint32 *h
 	UnlockBufHdr(buf, state);
 	*hash = BufTableHashCode(tag);
 	partition = BufMappingPartitionLock(*hash);
-	LWLockAcquire(partition, LW_EXCLUSIVE);
+	if (nowait) {
+		if (!LWLockConditionalAcquire(partition, LW_EXCLUSIVE))
+			return NULL;
+	} else
+		LWLockAcquire(partition, LW_EXCLUSIVE);
 	return partition;
 }
 
@@ -9589,7 +9594,7 @@ UnpinBuffer(BufferDesc *buf)
 	if (ref->refcount == 1) {
 		cluster_bufmgr_pcm_read_image_last_pin(buf);
 		failed_read_partition = cluster_bufmgr_failed_read_unpin_lock(
-			buf, &failed_read_tag, &failed_read_hash);
+			buf, &failed_read_tag, &failed_read_hash, false);
 	}
 #endif
 
@@ -17731,8 +17736,13 @@ cluster_bufmgr_pin_for_gcs_locked(BufferDesc *buf, uint32 buf_state)
 static void
 cluster_bufmgr_unpin_for_gcs(BufferDesc *buf)
 {
+	const uint32 last_read_mask = BM_TAG_VALID | BM_VALID | BM_IO_ERROR |
+		BM_IO_IN_PROGRESS | BUF_REFCOUNT_MASK;
 	uint32		buf_state;
 	uint32		old_buf_state;
+	BufferTag	failed_read_tag;
+	uint32		failed_read_hash = 0;
+	LWLock	   *failed_read_partition = NULL;
 
 	Assert(!LWLockHeldByMe(BufferDescriptorGetContentLock(buf)));
 
@@ -17743,6 +17753,18 @@ cluster_bufmgr_unpin_for_gcs(BufferDesc *buf)
 	{
 		if (old_buf_state & BM_LOCKED)
 			old_buf_state = WaitBufHdrUnlocked(buf);
+
+		/*
+		 * A concurrent reread may have consumed the PI and then aborted.
+		 * If its reader already unpinned, this raw pin owns the last
+		 * release. Try mapping-X while the pin still protects the tag.
+		 * The service must be able to release its pin even on contention.
+		 */
+		if (unlikely((old_buf_state & last_read_mask) ==
+					 (BM_TAG_VALID | BM_IO_ERROR | BUF_REFCOUNT_ONE)) &&
+			failed_read_partition == NULL)
+			failed_read_partition = cluster_bufmgr_failed_read_unpin_lock(
+				buf, &failed_read_tag, &failed_read_hash, true);
 
 		buf_state = old_buf_state;
 		buf_state -= BUF_REFCOUNT_ONE;
@@ -17768,6 +17790,9 @@ cluster_bufmgr_unpin_for_gcs(BufferDesc *buf)
 		else
 			UnlockBufHdr(buf, buf_state);
 	}
+	if (failed_read_partition != NULL)
+		cluster_bufmgr_retire_failed_read_locked(buf, &failed_read_tag, failed_read_hash,
+												failed_read_partition, NULL);
 }
 
 /* A failed reader can release all LWLocks without taking the normal
