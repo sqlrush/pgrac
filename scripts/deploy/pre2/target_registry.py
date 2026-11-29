@@ -170,6 +170,7 @@ def load_registry(path, deadline_mono_ns, *, owner_uid=0):
         verifier = VerifierPin(document["verifier"]["path"], document["verifier"]["sha256"], owner_uid)
         key = bytes.fromhex(document["map_public_key"])
         nodes, node_ids, guest_ids, shared = [], set(), set(), None
+        assigned_acls = set()
         for item in document["nodes"]:
             _keys(item, {"node_id", "protected_set_digest", "signed_map", "routes"})
             if (not _uint(item["node_id"], 127) or item["node_id"] in node_ids
@@ -191,6 +192,12 @@ def load_registry(path, deadline_mono_ns, *, owner_uid=0):
             native_keys = {(b.target, b.tpg, b.portal, b.port, b.initiator, b.mapped_lun) for b in bindings}
             if len(native_keys) != len(bindings):
                 raise TargetJournalError("TARGET_REGISTRY_ROUTE_COVERAGE")
+            if fence_profile == PGRAC_LIMA_FENCE_PROFILE_V1:
+                # LIO retires the whole ACL across its portals and mapped LUNs.
+                node_acls = {(b.target, b.tpg, b.initiator) for b in bindings}
+                if not assigned_acls.isdisjoint(node_acls):
+                    raise TargetJournalError("TARGET_REGISTRY_SHARED_ACL")
+                assigned_acls.update(node_acls)
             nodes.append(NodeRegistry(mapping, bindings))
             node_ids.add(mapping.node_id)
             guest_ids.add(mapping.guest_uuid)
