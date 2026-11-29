@@ -308,3 +308,99 @@ UT_TEST(test_ctrc_set_full_preflight_error_can_retire_original_scope)
 	UT_ASSERT_EQ(cluster_wal_inputs_ctrc_replays_release_v1(inputs), CLUSTER_CONTROL_ROOT_STALE_TOKEN);
 	inputs = NULL; ctrc_set_finish(&inputs);
 }
+
+/* Keep both real request values. Only the placement of their granted guards
+ * changes; each guard still revalidates against its own original request. */
+static ClusterRecoverySerialGuard *replay_grants[2];
+
+static ClusterRecoverySerialAcquireResult
+ctrc_set_capture_grant(const ClusterRecoverySerialRequest *request,
+	ClusterRecoverySerialGuard *guard)
+{
+	ClusterRecoverySerialAcquireResult result = ctrc_set_native_acquire(request, guard);
+
+	if (result == CLUSTER_RECOVERY_SERIAL_GRANTED)
+		replay_grants[request->duty.origin_thread_id == 1 ? 0 : 1] = guard;
+	return result;
+}
+
+static void
+ctrc_set_exchange_grants(void)
+{
+	ClusterRecoverySerialGuard first = *replay_grants[0];
+
+	*replay_grants[0] = *replay_grants[1];
+	*replay_grants[1] = first;
+}
+
+UT_TEST(test_ctrc_set_requires_each_guard_at_its_original_request)
+{
+	ClusterWalInputsV1 *inputs = NULL;
+	ClusterRecoveryCtrcReplaySetSourceV1 source;
+	unsigned cf;
+
+	ctrc_set_fixture(3, true, &inputs);
+	test_ctrc_set_acquire_hook = ctrc_set_capture_grant;
+	UT_ASSERT_EQ(cluster_wal_inputs_ctrc_replays_acquire_v1(inputs), 0);
+	cf = test_cf_lock_calls;
+	ctrc_set_exchange_grants();
+	for (unsigned i = 0; i < 2; i++)
+		UT_ASSERT_EQ(cluster_recovery_serial_tx_revalidate(replay_grants[i]),
+			CLUSTER_RECOVERY_SERIAL_CURRENT);
+	UT_ASSERT(!cluster_wal_inputs_ctrc_replays_authorized_v1(inputs));
+	source = cluster_wal_inputs_ctrc_replays_source_v1(inputs, 0);
+	UT_ASSERT(source.scope == NULL);
+	UT_ASSERT_EQ(test_cf_lock_calls, cf);
+	UT_ASSERT_EQ(ctrc_set_held, 2);
+	UT_ASSERT_EQ(ctrc_set_release_calls, 0);
+	UT_ASSERT(inputs_recovery_held);
+	ctrc_set_exchange_grants();
+	UT_ASSERT(!cluster_wal_inputs_ctrc_replays_authorized_v1(inputs));
+	ctrc_set_finish(&inputs);
+	UT_ASSERT_EQ(ctrc_set_release_threads[0], 128);
+	UT_ASSERT_EQ(ctrc_set_release_threads[1], 1);
+}
+
+static unsigned ctrc_set_grant_fault;
+
+static ClusterRecoverySerialAcquireResult
+ctrc_set_grant_mismatch(const ClusterRecoverySerialRequest *request,
+	ClusterRecoverySerialGuard *guard)
+{
+	ClusterRecoverySerialRequest other = *request;
+	ClusterRecoverySerialAcquireResult result;
+
+	/* The reversed fixture puts thread 128 first in the source vector.
+	 * Native acquire requests are issued in the opposite, sorted order. */
+	if (ctrc_set_grant_fault == 0 && request->duty.origin_thread_id == 1)
+		other.duty = tx_inputs_typed.sources[0].claim.identity;
+	result = ctrc_set_native_acquire(&other, guard);
+	if (result == CLUSTER_RECOVERY_SERIAL_GRANTED && request->duty.origin_thread_id == 1) {
+		if (ctrc_set_grant_fault == 1)
+			guard->root_read_token.record_crc32c++;
+		if (ctrc_set_grant_fault == 2)
+			guard->fence_need_set = NULL;
+	}
+	return result;
+}
+
+UT_TEST(test_ctrc_set_wrong_first_grant_stops_before_next_origin)
+{
+	for (ctrc_set_grant_fault = 0; ctrc_set_grant_fault < 3; ctrc_set_grant_fault++) {
+		ClusterWalInputsV1 *inputs = NULL;
+
+		ctrc_set_fixture(3, true, &inputs);
+		test_ctrc_set_acquire_hook = ctrc_set_grant_mismatch;
+		UT_ASSERT_EQ(cluster_wal_inputs_ctrc_replays_acquire_v1(inputs),
+			CLUSTER_CONTROL_ROOT_STALE_TOKEN);
+		UT_ASSERT_EQ(ctrc_set_calls, 1);
+		UT_ASSERT_EQ(ctrc_set_held, 1);
+		UT_ASSERT(!cluster_wal_inputs_ctrc_replays_authorized_v1(inputs));
+		UT_ASSERT_EQ(cluster_wal_inputs_ctrc_replays_acquire_v1(inputs),
+			CLUSTER_CONTROL_ROOT_STALE_TOKEN);
+		UT_ASSERT(inputs_recovery_held && ctrc_set_release_calls == 0);
+		ctrc_set_finish(&inputs);
+		UT_ASSERT_EQ(ctrc_set_release_calls, 1);
+		UT_ASSERT_EQ(ctrc_set_release_threads[0], ctrc_set_grant_fault == 0 ? 128 : 1);
+	}
+}

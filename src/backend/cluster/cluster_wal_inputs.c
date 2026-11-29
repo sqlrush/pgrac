@@ -2939,6 +2939,25 @@ inputs_ctrc_replays_requests_current(ClusterWalInputsV1 *inputs)
 	return inputs_current(inputs);
 }
 
+/* Native revalidation looks up a request by duty. The source vector also
+ * binds the guard at each index to the original request at that index. */
+static bool
+inputs_replay_guard_matches(const ClusterRecoveryCtrcReplayOwnerV1 *owner)
+{
+	const ClusterRecoverySerialGuard *guard = &owner->ir;
+	const ClusterRecoverySerialRequest *request = &owner->request;
+
+	return guard->held && !guard->release_uncertain && guard->lock_request.request_id != 0
+		&& guard->mode == request->mode && guard->tx_closure_scope == request->tx_closure_scope
+		&& guard->formation == request->formation && guard->fence_need_set == request->fence_need_set
+		&& guard->fence_admission_set == request->fence_admission_set
+		&& guard->release_timeout_ms == request->release_timeout_ms
+		&& cluster_control_root_identity_equal(&guard->duty, &request->duty)
+		&& memcmp(&guard->pending, &request->pending, sizeof(guard->pending)) == 0
+		&& memcmp(&guard->root_read_token, &request->expected_root_token,
+			sizeof(guard->root_read_token)) == 0;
+}
+
 /* All actual holders and original sources are required together. The native
  * IR callback above checks request inputs only, so this cannot recurse. */
 static bool
@@ -2953,7 +2972,13 @@ inputs_ctrc_replays_current(ClusterWalInputsV1 *inputs)
 				!= CLUSTER_RECOVERY_SERIAL_CURRENT)
 			return false;
 	}
-	return inputs_current(inputs);
+	if (!inputs_current(inputs))
+		return false;
+	for (uint32 i = 0; i < plan->replay_count; i++) {
+		if (!inputs_replay_guard_matches(&plan->replay[i]))
+			return false;
+	}
+	return true;
 }
 
 bool
@@ -2983,10 +3008,8 @@ inputs_ctrc_replays_grant(ClusterWalInputsV1 *inputs)
 	ClusterRecoveryCtrcSourcePlanV1 *plan = inputs->ctrc.source_plan;
 	ClusterControlRootResult result;
 
-	if (!inputs_ctrc_replays_requests_current(inputs)) {
-		plan->set_revoked = true;
-		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
-	}
+	if (!inputs_ctrc_replays_requests_current(inputs))
+		goto stale;
 	for (uint32 at = 0; at < plan->replay_count; at++) {
 		ClusterRecoveryCtrcReplayOwnerV1 *owner = &plan->replay[plan->order[at]];
 		ClusterRecoverySerialAcquireResult acquired;
@@ -2997,33 +3020,35 @@ inputs_ctrc_replays_grant(ClusterWalInputsV1 *inputs)
 		}
 		if (owner->ir.held) {
 			if (cluster_recovery_serial_tx_revalidate(&owner->ir)
-					!= CLUSTER_RECOVERY_SERIAL_CURRENT) {
-				plan->set_revoked = true;
-				return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
-			}
+					!= CLUSTER_RECOVERY_SERIAL_CURRENT || !inputs_replay_guard_matches(owner))
+				goto stale;
 			continue;
 		}
 		acquired = cluster_recovery_serial_acquire(&owner->request, &owner->ir);
-		if (acquired == CLUSTER_RECOVERY_SERIAL_GRANTED)
+		if (acquired == CLUSTER_RECOVERY_SERIAL_GRANTED) {
+			if (!inputs_replay_guard_matches(owner))
+				goto stale;
 			continue;
+		}
 		if (owner->ir.held || owner->ir.release_uncertain) {
 			plan->set_revoked = true;
 			return CLUSTER_CONTROL_ROOT_RELEASE_UNCERTAIN;
 		}
 		if (acquired == CLUSTER_RECOVERY_SERIAL_BUSY || acquired == CLUSTER_RECOVERY_SERIAL_RETRY)
 			return CLUSTER_CONTROL_ROOT_RECONFIG_WAIT;
-		plan->set_revoked = true;
-		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+		goto stale;
 	}
 	result = inputs_revalidate(inputs);
 	if (result == CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE)
 		return CLUSTER_CONTROL_ROOT_RECONFIG_WAIT;
-	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY || !inputs_ctrc_replays_current(inputs)) {
-		plan->set_revoked = true;
-		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
-	}
+	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY || !inputs_ctrc_replays_current(inputs))
+		goto stale;
 	plan->set_ready = true;
 	return CLUSTER_CONTROL_ROOT_OK_PRIMARY;
+
+stale:
+	plan->set_revoked = true;
+	return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
 }
 
 ClusterControlRootResult
