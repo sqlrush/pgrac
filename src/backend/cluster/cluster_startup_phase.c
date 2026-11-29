@@ -1030,6 +1030,25 @@ startup_cf_members_current(const ClusterMembershipTable *bound, const ClusterMem
 	return true;
 }
 
+/* A READY-to-READY membership change need not advance the storage loss
+ * generation. Stable evidence about the bound cold cohort remains usable
+ * even while the separate quorum publication or reconfig lock is busy. */
+static bool
+startup_cf_storage_excludes_cohort(const ClusterAuthorityBindingLocal *binding,
+								   const ClusterStorageQuorumCheck *storage)
+{
+	if (!storage->stable || storage->result != CLUSTER_STORAGE_CHECK_ALLOWED)
+		return false;
+	if (storage->view.loss_generation != binding->storage_generation)
+		return true;
+	for (int node = 0; node < CLUSTER_MAX_NODES; ++node) {
+		if (binding->formation.membership.membership_state[node] == CLUSTER_MEMBER_MEMBER
+			&& !(storage->view.members[node / 64] & (UINT64_C(1) << (node % 64))))
+			return true;
+	}
+	return false;
+}
+
 /* Only schedules the original Startup CF waiter. No holder identity or
  * grant can be inferred from the membership or quorum observations. */
 bool
@@ -1045,8 +1064,35 @@ cluster_startup_cf_wait_current(bool *pending)
 		|| !cluster_authority_binding_copy(&binding) || binding.quorum_generation == 0
 		|| binding.storage_generation == 0 || !recovery_transport_components(&binding, false))
 		return false;
-	if (!cluster_reconfig_capture_formation_snapshot_v1(binding.origin_thread, &current)
-		|| current.local_epoch == 0 || current.local_epoch != binding.formation.local_epoch
+	if (binding.formation.startup_formation_generation != 0) {
+		ClusterQvotecAdmissionCheck check;
+		ClusterServingFormationResult result;
+		const char *predicate;
+		bool snapshot_valid;
+		bool allowed = cluster_qvotec_check_admission(&check);
+
+		quorum = cluster_authority_quorum_from_sample(&binding, &check, allowed);
+		if (quorum == CLUSTER_AUTHORITY_QUORUM_LOST
+			|| startup_cf_storage_excludes_cohort(&binding, &check.storage))
+			return false;
+		result = cluster_reconfig_capture_startup_cf_formation_v1(
+			binding.origin_thread, &check, &current, &snapshot_valid, &predicate);
+		if (result == CLUSTER_SERVING_FORMATION_REFUSED)
+			return false;
+		if (!snapshot_valid) {
+			*pending = result == CLUSTER_SERVING_FORMATION_PENDING;
+			return false;
+		}
+		if (current.startup_formation_generation != binding.formation.startup_formation_generation)
+			return false;
+		if (result == CLUSTER_SERVING_FORMATION_PENDING)
+			quorum = CLUSTER_AUTHORITY_QUORUM_PENDING;
+	} else {
+		if (!cluster_reconfig_capture_formation_snapshot_v1(binding.origin_thread, &current))
+			return false;
+		quorum = cluster_authority_quorum_current(&binding);
+	}
+	if (current.local_epoch == 0 || current.local_epoch != binding.formation.local_epoch
 		|| current.prebump_sync_active || current.self_join_failed
 		|| memcmp(current.clean_departed_bitmap, binding.formation.clean_departed_bitmap,
 				  sizeof(current.clean_departed_bitmap)) != 0
@@ -1054,7 +1100,6 @@ cluster_startup_cf_wait_current(bool *pending)
 				  sizeof(current.excluded_bitmap)) != 0
 		|| !startup_cf_members_current(&binding.formation.membership, &current.membership))
 		return false;
-	quorum = cluster_authority_quorum_current(&binding);
 	*pending = quorum == CLUSTER_AUTHORITY_QUORUM_PENDING;
 	return quorum == CLUSTER_AUTHORITY_QUORUM_CURRENT;
 }

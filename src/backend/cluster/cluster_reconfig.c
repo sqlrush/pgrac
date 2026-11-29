@@ -6743,7 +6743,7 @@ cluster_reconfig_lmon_tick(void)
 				 && cluster_reconfig_publish_self_current_floor_locked(self_id,
 																	   self_floor_incarnation)) {
 			/* Exact helper retained MEMBER; ordinary writes remain closed. */
-		} else if ((ReconfigShmem->self_join_admitted && !ReconfigShmem->self_join_failed
+		} else if (((ReconfigShmem->self_join_admitted && !ReconfigShmem->self_join_failed
 						&& (cluster_online_join
 							/*
 					   * RF-ROOT P6 (crash-rejoin): a durably admitted
@@ -6761,7 +6761,7 @@ cluster_reconfig_lmon_tick(void)
 					   * would lift the latch is exactly what they gate.
 					   */
 							|| offpath_fast_rejoin_active_local
-							|| (self_floor_authority && cluster_grd_offpath_boot_decided()))
+							|| (self_floor_authority && cluster_grd_offpath_boot_decided())))
 					/*
 				  * RF-ROOT P9 verification / cold-formation cold-formation
 				  * ruling: after the quorum-majority COMMITTED formation
@@ -9242,11 +9242,11 @@ cluster_reconfig_serving_admission_result(const ClusterQvotecAdmissionCheck *adm
 	return CLUSTER_SERVING_FORMATION_CURRENT;
 }
 
-ClusterServingFormationResult
-cluster_reconfig_capture_serving_formation_v1(uint16 origin_thread,
-											  const ClusterQvotecAdmissionCheck *admission,
-											  ClusterFormationSnapshotV1 *out, bool *snapshot_valid,
-											  const char **predicate)
+static ClusterServingFormationResult
+cluster_reconfig_capture_committed_formation(uint16 origin_thread,
+											 const ClusterQvotecAdmissionCheck *admission,
+											 ClusterFormationSnapshotV1 *out, bool *snapshot_valid,
+											 const char **predicate, bool require_self_join)
 {
 	ClusterServingFormationResult result;
 	const ClusterFormationCommitMarker *marker;
@@ -9286,7 +9286,8 @@ cluster_reconfig_capture_serving_formation_v1(uint16 origin_thread,
 			|| marker->phase != CLUSTER_FORMATION_MARKER_PHASE_COMMITTED
 			|| marker->formation_generation == UINT64_MAX))
 		identity = "formation.marker_invalid";
-	if (identity == NULL && (!out->self_join_admitted || out->victim_incarnation == 0))
+	if (identity == NULL && ((require_self_join && !out->self_join_admitted)
+							 || out->victim_incarnation == 0))
 		identity = "formation.origin_not_admitted";
 	if (identity == NULL)
 		out->startup_formation_generation = marker->formation_generation;
@@ -9306,6 +9307,26 @@ cluster_reconfig_capture_serving_formation_v1(uint16 origin_thread,
 		return CLUSTER_SERVING_FORMATION_REFUSED;
 	}
 	return result;
+}
+
+ClusterServingFormationResult
+cluster_reconfig_capture_serving_formation_v1(uint16 origin_thread,
+											  const ClusterQvotecAdmissionCheck *admission,
+											  ClusterFormationSnapshotV1 *out, bool *snapshot_valid,
+											  const char **predicate)
+{
+	return cluster_reconfig_capture_committed_formation(origin_thread, admission, out,
+														snapshot_valid, predicate, true);
+}
+
+ClusterServingFormationResult
+cluster_reconfig_capture_startup_cf_formation_v1(uint16 origin_thread,
+											  const ClusterQvotecAdmissionCheck *admission,
+											  ClusterFormationSnapshotV1 *out, bool *snapshot_valid,
+											  const char **predicate)
+{
+	return cluster_reconfig_capture_committed_formation(origin_thread, admission, out,
+														snapshot_valid, predicate, false);
 }
 
 static bool
@@ -10689,6 +10710,15 @@ cluster_reconfig_capture_serving_formation_v1(
 	if (predicate != NULL)
 		*predicate = "formation.cluster_disabled";
 	return CLUSTER_SERVING_FORMATION_REFUSED;
+}
+
+ClusterServingFormationResult
+cluster_reconfig_capture_startup_cf_formation_v1(
+	uint16 origin_thread, const struct ClusterQvotecAdmissionCheck *admission,
+	ClusterFormationSnapshotV1 *out, bool *snapshot_valid, const char **predicate)
+{
+	return cluster_reconfig_capture_serving_formation_v1(origin_thread, admission, out,
+														 snapshot_valid, predicate);
 }
 
 /*

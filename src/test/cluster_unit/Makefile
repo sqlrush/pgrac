@@ -8757,9 +8757,9 @@ test_cluster_serving_sample.inc: $(top_srcdir)/src/backend/cluster/cluster_qvote
 	awk '/^cluster_reconfig_capture_formation_locked\(/ { print "static void"; emit=1; n++ } \
 	     /^cluster_reconfig_has_replacement_episode\(/ { print "static bool"; emit=1; n++ } \
 	     /^cluster_reconfig_startup_cohort_identity_at_epoch\(/ { print "static const char *"; emit=1; n++ } \
-	     /^cluster_reconfig_serving_admission_result\(/ { print "static ClusterServingFormationResult"; emit=1; n++ } \
-	     /^cluster_reconfig_capture_serving_formation_v1\(/ { n++; if (n > 5) exit 0; print "ClusterServingFormationResult"; emit=1 } \
-	     emit { print } /^}/ { emit=0 } END { if (n != 6) exit 1 }' \
+	     /^cluster_reconfig_serving_admission_result\(/ || /^cluster_reconfig_capture_committed_formation\(/ { print "static ClusterServingFormationResult"; emit=1; n++ } \
+	     /^cluster_reconfig_capture_(serving|startup_cf)_formation_v1\(/ { n++; if (n > 7) exit 0; print "ClusterServingFormationResult"; emit=1 } \
+	     emit { print } /^}/ { emit=0 } END { if (n != 8) exit 1 }' \
 	     $(top_srcdir)/src/backend/cluster/cluster_reconfig.c >> $@.tmp
 	awk '/^cluster_grd_authority_member\(/ || /^cluster_grd_authority_map_is_current\(/ || /^cluster_grd_recovery_authority_current_internal\(/ { print "static bool"; emit=1; n++ } \
 	     /^cluster_grd_recovery_authority_is_current\(/ || /^cluster_grd_recovery_authority_for_admission\(/ { print "bool"; emit=1; n++ } \

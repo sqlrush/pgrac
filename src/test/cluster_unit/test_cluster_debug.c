@@ -4174,6 +4174,16 @@ cluster_reconfig_capture_serving_formation_v1(
 	return CLUSTER_SERVING_FORMATION_REFUSED;
 }
 
+ClusterServingFormationResult
+cluster_reconfig_capture_startup_cf_formation_v1(uint16 origin_thread,
+												const ClusterQvotecAdmissionCheck *check,
+												ClusterFormationSnapshotV1 *out,
+												bool *snapshot_valid, const char **predicate)
+{
+	return cluster_reconfig_capture_serving_formation_v1(origin_thread, check, out,
+														snapshot_valid, predicate);
+}
+
 bool
 cluster_grd_serving_authority_rebind_lmon(
 	const ClusterFormationSnapshotV1 *formation pg_attribute_unused(),

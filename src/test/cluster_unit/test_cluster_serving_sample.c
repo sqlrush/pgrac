@@ -11,11 +11,13 @@
  * or GRD success stub supplies their result.
  *-------------------------------------------------------------------------
  */
+int startup_fixture_main(void);
 #define main startup_fixture_main
 #define ShmemInitStruct fixture_ShmemInitStruct
 #define pg_usleep fixture_pg_usleep
 #define cluster_qvotec_in_quorum fixture_in_quorum
 #define cluster_qvotec_check_admission fixture_check_admission
+#define cluster_reconfig_capture_startup_cf_formation_v1 fixture_capture_startup_cf
 #define cluster_reconfig_capture_serving_formation_v1 fixture_capture_serving
 #define cluster_grd_recovery_authority_for_admission fixture_grd_admission
 #define cluster_grd_recovery_authority_is_current fixture_grd_current
@@ -34,6 +36,7 @@
 #undef cluster_grd_recovery_authority_is_current
 #undef cluster_grd_recovery_authority_for_admission
 #undef cluster_reconfig_capture_serving_formation_v1
+#undef cluster_reconfig_capture_startup_cf_formation_v1
 #undef cluster_qvotec_check_admission
 #undef cluster_qvotec_in_quorum
 #undef pg_usleep
@@ -71,6 +74,9 @@ static unsigned sample_waits;
 static bool sample_oversleep;
 static unsigned sample_generation_reads;
 
+void ProcessInterrupts(void);
+void ResetLatch(Latch *latch);
+int WaitLatch(Latch *latch, int events, long timeout, uint32 event);
 void *ShmemInitStruct(const char *name, Size size, bool *found);
 void pg_usleep(long microsec);
 uint64 cluster_lms_get_lms_restart_generation(void);
@@ -81,6 +87,9 @@ bool cluster_grd_recovery_authority_for_admission(uint64 boot, uint64 generation
 												  const ClusterQvotecAdmissionCheck *check,
 												  bool *pending);
 ClusterServingFormationResult cluster_reconfig_capture_serving_formation_v1(
+	uint16 origin, const ClusterQvotecAdmissionCheck *check, ClusterFormationSnapshotV1 *out,
+	bool *valid, const char **predicate);
+ClusterServingFormationResult cluster_reconfig_capture_startup_cf_formation_v1(
 	uint16 origin, const ClusterQvotecAdmissionCheck *check, ClusterFormationSnapshotV1 *out,
 	bool *valid, const char **predicate);
 static int sample_clock_gettime(clockid_t clock, struct timespec *out);
@@ -349,6 +358,12 @@ cluster_cf_attempt_wait_slice(const ClusterCfAttemptObservation *observed)
 	UT_ASSERT(false);
 	return false;
 }
+static void
+ClusterStartupCfAwaitAttempt(const ClusterCfAttemptObservation *attempt, const char *consumer,
+							 const char *operation)
+{
+	UT_ASSERT(false); /* The checkpoint fixture always grants CF. */
+}
 void
 cluster_cf_retirement_poll(void)
 {
@@ -527,6 +542,76 @@ sample_setup(void)
 	sample_phase.authority_formation = formation;
 	UT_ASSERT(cluster_serving_ready_is_current());
 	UT_ASSERT_EQ(phase4_quorum_check_calls, 0);
+}
+
+UT_TEST(startup_cf_checks_committed_peers_before_local_join_finishes)
+{
+	ClusterQvotecAdmissionCheck check;
+	ClusterFormationSnapshotV1 formation;
+	const char *predicate;
+	bool valid;
+	uint64 storage_generation;
+
+	sample_setup();
+	sample_reconfig.self_join_admitted = false;
+	UT_ASSERT(cluster_qvotec_check_admission(&check));
+	storage_generation = check.continuity.storage_generation;
+	UT_ASSERT_EQ(cluster_reconfig_capture_serving_formation_v1(1, &check, &formation, &valid,
+															  &predicate),
+				 CLUSTER_SERVING_FORMATION_REFUSED);
+	UT_ASSERT(!valid);
+	UT_ASSERT_EQ(cluster_reconfig_capture_startup_cf_formation_v1(1, &check, &formation, &valid,
+																 &predicate),
+				 CLUSTER_SERVING_FORMATION_CURRENT);
+	UT_ASSERT(valid && formation.startup_formation_generation == 1 && !formation.self_join_admitted);
+
+	sample_reconfig.startup_formation_incarnations[2]++;
+	UT_ASSERT_EQ(cluster_reconfig_capture_startup_cf_formation_v1(1, &check, &formation, &valid,
+																 &predicate),
+				 CLUSTER_SERVING_FORMATION_REFUSED);
+	UT_ASSERT(!valid && strcmp(predicate, "formation.member_admission") == 0);
+	sample_reconfig.startup_formation_incarnations[2]--;
+
+	sample_provider.members[0] &= ~(UINT64_C(1) << 2);
+	cluster_storage_quorum_refresh(++sample_mono_us, UINT64_C(60000000));
+	UT_ASSERT(cluster_qvotec_check_admission(&check));
+	UT_ASSERT_EQ(check.continuity.storage_generation, storage_generation);
+	UT_ASSERT_EQ(cluster_reconfig_capture_startup_cf_formation_v1(1, &check, &formation, &valid,
+																 &predicate),
+				 CLUSTER_SERVING_FORMATION_REFUSED);
+	UT_ASSERT(valid && strcmp(predicate, "formation.storage_members") == 0);
+}
+
+UT_TEST(startup_cf_wait_observes_peer_removal_in_the_storage_ring)
+{
+	PGPROC proc = { 0 };
+	bool pending;
+
+	sample_setup();
+	phase_test_peers = sample_reconfig.membership;
+	pg_atomic_write_u32(&sample_phase.current_phase, CLUSTER_PHASE_3_RECOVERY);
+	pg_atomic_write_u32(&sample_phase.authority_readiness, CLUSTER_AUTHORITY_RECOVERY_READY);
+	MyProc = &proc;
+	IsUnderPostmaster = true;
+	MyBackendType = B_STARTUP;
+	MyAuxProcType = StartupProcess;
+	sample_reconfig.self_join_admitted = false;
+	UT_ASSERT(cluster_startup_cf_wait_current(&pending) && !pending);
+
+	pg_atomic_fetch_add_u32(&QvotecShmem->storage_quorum.sequence, 1);
+	sample_oversleep = true;
+	UT_ASSERT(!cluster_startup_cf_wait_current(&pending) && pending);
+	pg_atomic_fetch_add_u32(&QvotecShmem->storage_quorum.sequence, 1);
+
+	sample_provider.members[0] &= ~(UINT64_C(1) << 2);
+	cluster_storage_quorum_refresh(++sample_mono_us, UINT64_C(60000000));
+	UT_ASSERT(!cluster_startup_cf_wait_current(&pending) && !pending);
+	UT_ASSERT_EQ(sample_reconfig.membership.membership_state[2], CLUSTER_MEMBER_MEMBER);
+	UT_ASSERT_EQ(cluster_authority_readiness_get(), CLUSTER_AUTHORITY_RECOVERY_READY);
+	MyAuxProcType = NotAnAuxProcess;
+	MyBackendType = B_INVALID;
+	IsUnderPostmaster = false;
+	MyProc = NULL;
 }
 
 UT_TEST(deadline_projects_pending_through_real_formation_and_grd)
@@ -733,7 +818,9 @@ UT_TEST(checkpoint_prepare_waits_for_real_formation_lock_and_refuses_real_loss)
 int
 main(void)
 {
-	UT_PLAN(7);
+	UT_PLAN(9);
+	UT_RUN(startup_cf_wait_observes_peer_removal_in_the_storage_ring);
+	UT_RUN(startup_cf_checks_committed_peers_before_local_join_finishes);
 	UT_RUN(deadline_projects_pending_through_real_formation_and_grd);
 	UT_RUN(serving_deadline_preserves_binding_until_proven_loss_or_identity_drift);
 	UT_RUN(lock_entry_keeps_real_serving_deadline_pending);
