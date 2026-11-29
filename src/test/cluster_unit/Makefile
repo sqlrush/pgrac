@@ -8044,6 +8044,10 @@ test_cluster_stage5_5_cr_acceptance: test_cluster_stage5_5_cr_acceptance.c unit_
 # locally (single-threaded pool-logic test).
 CLUSTER_UNDO_BUF_O = $(top_builddir)/src/backend/cluster/storage/cluster_undo_buf.o
 test_cluster_undo_buf: test_cluster_undo_buf.c unit_test.h $(CLUSTER_UNDO_BUF_O) \
+		test_cluster_undo_savepoint_checkpoint.inc \
+		$(top_srcdir)/src/include/cluster/cluster_tt_startup.h \
+		$(top_srcdir)/src/include/cluster/cluster_undo_format.h \
+		$(top_srcdir)/src/include/cluster/cluster_undo_record.h \
 		$(CLUSTER_UNDO_ROOT_DESCRIPTOR_O) \
 		$(top_builddir)/src/backend/cluster/storage/cluster_undo_block0.o \
 		$(top_builddir)/src/backend/cluster/storage/cluster_undo_block0_resident.o

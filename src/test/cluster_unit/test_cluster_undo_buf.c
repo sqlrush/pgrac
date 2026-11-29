@@ -37,14 +37,19 @@
 
 #include "postgres.h"
 #include "miscadmin.h"
+#include "access/xlog.h"
+#include "catalog/pg_tablespace_d.h"
 
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "cluster/cluster_conf.h" /* ClusterConf type for the single-node latch stub */
 #include "cluster/cluster_reconfig.h"
 #include "cluster/cluster_shmem.h"
+#include "cluster/cluster_tt_startup.h"
 #include "cluster/cluster_undo_format.h"
+#include "cluster/cluster_undo_record.h"
 #include "cluster/cluster_undo_smgr.h"
 #include "cluster/storage/cluster_undo_block0.h"
 #include "cluster/storage/cluster_undo_buf.h"
@@ -113,6 +118,14 @@ cluster_reconfig_r4_publish_ready(
 	const ClusterR4PrerequisiteSnapshot *expected pg_attribute_unused())
 {
 	return false;
+}
+
+/* DATA pool operations must never request a startup-local TT capability. */
+bool
+cluster_tt_startup_local_context_valid(const ClusterTTStartupLocalContext *context pg_attribute_unused(),
+									  uint8 owner_instance pg_attribute_unused())
+{
+	abort();
 }
 
 bool
@@ -321,6 +334,7 @@ pg_re_throw(void)
 static bool undo_test_trap_error;
 static sigjmp_buf undo_test_error_jump;
 static int undo_test_error_level;
+static int undo_test_sqlstate;
 
 /* ----- elog/ereport stubs (only explicit invalid-publication cases raise) ----- */
 bool
@@ -345,8 +359,9 @@ errfinish(const char *filename pg_attribute_unused(), int lineno pg_attribute_un
 	abort(); /* no U1-U6 test reaches an error */
 }
 int
-errcode(int sqlerrcode pg_attribute_unused())
+errcode(int sqlerrcode)
 {
+	undo_test_sqlstate = sqlerrcode;
 	return 0;
 }
 int
@@ -385,6 +400,14 @@ static char smgr_last_write_image[BLCKSZ];
 static void (*resident_fill_probe)(uint32 segment, uint8 owner, uint32 block);
 static XLogRecPtr undo_test_flushed_lsn;
 
+/* When enabled, use a real temporary segment for the savepoint checkpoint. */
+static FILE *checkpoint_file;
+static XLogRecPtr checkpoint_redo, checkpoint_durable, checkpoint_flush_limit;
+static uint32 checkpoint_fail_sync_block;
+static unsigned checkpoint_syncs;
+static const PGAlignedBlock *checkpoint_concurrent_image;
+static void checkpoint_publish(uint32 block_no, const PGAlignedBlock *image);
+
 bool
 cluster_undo_smgr_read_block(ClusterUndoPathIntent intent pg_attribute_unused(), uint32 segment_id,
 							 uint8 owner_instance, uint32 block_no, char *buf)
@@ -396,6 +419,9 @@ cluster_undo_smgr_read_block(ClusterUndoPathIntent intent pg_attribute_unused(),
 		return false;
 	if (smgr_read_fault == 2)
 		pg_re_throw();
+	if (checkpoint_file != NULL)
+		return segment_id == 1 && owner_instance == 1
+			   && pread(fileno(checkpoint_file), buf, BLCKSZ, (off_t)block_no * BLCKSZ) == BLCKSZ;
 	memset(buf, 0, BLCKSZ);
 	buf[0] = (char)block_no; /* marker so we can tell which block was read */
 	return true;
@@ -403,8 +429,7 @@ cluster_undo_smgr_read_block(ClusterUndoPathIntent intent pg_attribute_unused(),
 
 bool
 cluster_undo_smgr_write_block(ClusterUndoPathIntent intent pg_attribute_unused(),
-							  uint32 segment_id pg_attribute_unused(),
-							  uint8 owner_instance pg_attribute_unused(), uint32 block_no,
+							  uint32 segment_id, uint8 owner_instance, uint32 block_no,
 							  const char *buf, bool do_fsync)
 {
 	smgr_write_calls++;
@@ -414,6 +439,19 @@ cluster_undo_smgr_write_block(ClusterUndoPathIntent intent pg_attribute_unused()
 	smgr_last_write_block = block_no;
 	smgr_last_write_byte0 = buf[0];
 	memcpy(smgr_last_write_image, buf, BLCKSZ);
+	if (checkpoint_file != NULL) {
+		if (checkpoint_concurrent_image != NULL) {
+			const PGAlignedBlock *newer = checkpoint_concurrent_image;
+
+			checkpoint_concurrent_image = NULL;
+			checkpoint_publish(block_no, newer);
+		}
+		if (segment_id != 1 || owner_instance != 1 || !do_fsync
+			|| pwrite(fileno(checkpoint_file), buf, BLCKSZ, (off_t)block_no * BLCKSZ) != BLCKSZ
+			|| block_no == checkpoint_fail_sync_block || fsync(fileno(checkpoint_file)) != 0)
+			return false;
+		checkpoint_syncs++;
+	}
 	return true;
 }
 
@@ -437,32 +475,31 @@ errcode_for_file_access(void)
 	return 0;
 }
 
-/* XLogFlush stub: the write-back flush path (flush_dirty_slot) references it,
- * but U1-U6 run with write-back gated off so it is never executed. */
+/* File-backed checkpoints advance simulated durable WAL only to the selected limit. */
 void
 XLogFlush(XLogRecPtr record)
 {
 	undo_test_flushed_lsn = record;
+	if (checkpoint_file != NULL)
+		checkpoint_durable = Max(checkpoint_durable, Min(record, checkpoint_flush_limit));
 }
 
-/* GetFlushRecPtr stub: flush_dirty_slot's WAL-before-data guard (spec-4.8ab D1)
- * compares the block's protecting LSN against this durable bound.  The D2
- * dirty-eviction test marks blocks with small LSNs, so return a high bound to
- * model "WAL already durable" -- the guard passes and the flush proceeds. */
+/* Other pool fixtures model WAL that is already durable. */
 XLogRecPtr
 GetFlushRecPtr(TimeLineID *insertTLI)
 {
 	if (insertTLI)
 		*insertTLI = 0;
+	if (checkpoint_file != NULL)
+		return checkpoint_durable;
 	return (XLogRecPtr)UINT64CONST(0x7FFFFFFFFFFFFFFF);
 }
 
-/* GetRedoRecPtr stub: spec-4.8ab D1 flush_all's checkpoint-coverage re-scan
- * reads it, but U1-U9 never call flush_all so the value is unused. */
+/* Supply the selected cut for the checkpoint coverage re-scan. */
 XLogRecPtr
 GetRedoRecPtr(void)
 {
-	return InvalidXLogRecPtr;
+	return checkpoint_file != NULL ? checkpoint_redo : InvalidXLogRecPtr;
 }
 
 /* Re-init the pool fresh for a test (forces a new malloc'd region). */
@@ -1224,10 +1261,12 @@ UT_TEST(test_observed_pool_failed_read_releases_reservation_before_error)
 	}
 }
 
+#include "test_cluster_undo_savepoint_checkpoint.inc"
+
 int
 main(void)
 {
-	UT_PLAN(22);
+	UT_PLAN(25);
 	UT_RUN(test_undo_buf_writeback_gated_off);
 	UT_RUN(test_undo_buf_writeback_gate_truth_table);
 	UT_RUN(test_undo_buf_invalidate_segment);
@@ -1252,6 +1291,7 @@ main(void)
 	UT_RUN(test_undo_buf_dirty_evict_flushes_before_reuse);
 	UT_RUN(test_observed_pool_reads_exclude_hits_and_unpoolable);
 	UT_RUN(test_observed_pool_failed_read_releases_reservation_before_error);
+	UT_RUN(test_savepoint_checkpoint_retries_and_restores_both_pages);
 	UT_DONE();
 	return ut_failed_count ? 1 : 0;
 }
