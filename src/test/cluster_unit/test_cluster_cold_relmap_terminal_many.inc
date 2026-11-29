@@ -255,6 +255,44 @@ UT_TEST(test_terminal_many_complete_pages_commit_abort)
 	}
 }
 
+UT_TEST(test_terminal_requires_each_recovery_pin_to_finish_staging)
+{
+	const uint32 tail = CLUSTER_RELMAP_RECOVERY_SEGMENT_ITEMS;
+	ClusterColdRelmapTerminalPageV2 *page = calloc(1, sizeof(*page));
+
+	for (unsigned fault = 0; fault < 3; ++fault) {
+		bool *flag;
+
+		managed_namespace_index = tail;
+		managed_wal_birth = 91;
+		terminal_many_setup(tail + 1, false);
+		flag = fault == 1 ? &terminal_many_overflow->attempted[0]
+			: &terminal_many_overflow->staged[0];
+		if (fault == 0) {
+			*flag = false;
+			UT_ASSERT(cluster_relmap_recovery_check(&terminal_pins, &terminal_many_inputs[tail].input.staged));
+			UT_ASSERT(!cluster_cold_relmap_pending_terminal_capture_v1(&terminal_typed, terminal_fence));
+			UT_ASSERT_EQ(test_relmap_native_clog_stats().open_fds, 0);
+		} else {
+			UT_ASSERT(cluster_cold_relmap_pending_terminal_capture_v1(&terminal_typed, terminal_fence));
+			if (!terminal_many_leave()) {
+				UT_ASSERT(false); terminal_many_done(); break;
+			}
+			*flag = false;
+			memset(page, 0xa5, sizeof(*page));
+			UT_ASSERT(!cluster_cold_relmap_pending_terminal_recheck_segment_v2(terminal_start, 0, page));
+			UT_ASSERT(terminal_segment_empty(page, sizeof(*page)));
+			*flag = true;
+			UT_ASSERT(!cluster_cold_relmap_pending_terminal_recheck_segment_v1(terminal_start, tail, &page->terminal));
+			UT_ASSERT_EQ(test_relmap_native_clog_stats().open_fds, tail + 1);
+		}
+		UT_ASSERT(terminal_plan.relmap_failed && terminal_plan.relmap_terminal_attempted);
+		UT_ASSERT(!terminal_pins.transferred && terminal_pins.count == tail + 1);
+		terminal_many_done();
+	}
+	free(page);
+}
+
 UT_TEST(test_terminal_many_tail_failure_revokes_prefix)
 {
 	ClusterColdRelmapTerminalCheckV1 *out = calloc(1, sizeof(*out));

@@ -553,6 +553,7 @@ UT_TEST(test_terminal_duplicate_and_partial_error_are_one_shot)
 	terminal_plan.relmap_inputs = batch; terminal_plan.relmap_count = terminal_plan.relmap_input_capacity = 2;
 	terminal_pins.count = terminal_pins.expected = 2;
 	terminal_pins.images[1] = batch[1].input.staged;
+	UT_ASSERT(cluster_relmap_recovery_stage_start(&terminal_pins, &batch[1].input.staged));
 	{
 		int fd = open(test_root, O_RDONLY | O_DIRECTORY);
 		UT_ASSERT(fd >= 0);
@@ -560,6 +561,7 @@ UT_TEST(test_terminal_duplicate_and_partial_error_are_one_shot)
 		relmap_census_file(fd, cold_native_paths[1], &batch[1].input.staged);
 		UT_ASSERT_EQ(close(fd), 0);
 	}
+	UT_ASSERT(cluster_relmap_recovery_stage_finish(&terminal_pins, &batch[1].input.staged));
 	terminal_capture_throw_after_detach = true;
 	PG_TRY(); {
 		UT_ASSERT(!cluster_cold_relmap_terminal_capture_v1(&terminal_typed, terminal_fence));
@@ -743,7 +745,7 @@ int main(int argc, char **argv)
 {
 	test_program_path = argv[0]; setup_fixture();
 #ifdef TEST_TERMINAL_REAL_START
-	UT_PLAN(21);
+	UT_PLAN(22);
 	UT_RUN(test_managed_terminal_uses_original_wal_and_file_birth);
 	UT_RUN(test_terminal_episode_after_scope_commit);
 	UT_RUN(test_terminal_episode_after_scope_abort);
@@ -762,6 +764,7 @@ int main(int argc, char **argv)
 	UT_RUN(test_start_terminal_refusal_does_not_borrow_valid_staging);
 	UT_RUN(test_start_staging_repeat_rereads_the_second_copy);
 	UT_RUN(test_terminal_many_complete_pages_commit_abort);
+	UT_RUN(test_terminal_requires_each_recovery_pin_to_finish_staging);
 	UT_RUN(test_terminal_many_tail_failure_revokes_prefix);
 	UT_RUN(test_terminal_many_prefix_failure_refuses_tail);
 	UT_RUN(test_terminal_many_partial_capture_error_keeps_all_debt);
@@ -789,14 +792,15 @@ int main(int argc, char **argv)
 		UT_DONE(); return ut_failed_count != 0;
 	}
 	if (argc > 1 && strcmp(argv[1], "many") == 0) {
-		UT_PLAN(4);
+		UT_PLAN(5);
 		UT_RUN(test_terminal_many_complete_pages_commit_abort);
+		UT_RUN(test_terminal_requires_each_recovery_pin_to_finish_staging);
 		UT_RUN(test_terminal_many_tail_failure_revokes_prefix);
 		UT_RUN(test_terminal_many_prefix_failure_refuses_tail);
 		UT_RUN(test_terminal_many_partial_capture_error_keeps_all_debt);
 		UT_DONE(); return ut_failed_count != 0;
 	}
-	UT_PLAN(32);
+	UT_PLAN(33);
 	UT_RUN(test_managed_terminal_page_guards_the_entire_output);
 	UT_RUN(test_managed_terminal_uses_original_wal_and_file_birth);
 	UT_RUN(test_terminal_episode_after_scope_commit);
@@ -826,6 +830,7 @@ int main(int argc, char **argv)
 	UT_RUN(test_pending_segment_alias_in_overflow_storage_precedes_providers);
 	UT_RUN(test_segment_old_gate_and_late_mutation_keep_creation_and_fd_debt);
 	UT_RUN(test_terminal_many_complete_pages_commit_abort);
+	UT_RUN(test_terminal_requires_each_recovery_pin_to_finish_staging);
 	UT_RUN(test_terminal_many_tail_failure_revokes_prefix);
 	UT_RUN(test_terminal_many_prefix_failure_refuses_tail);
 	UT_RUN(test_terminal_many_partial_capture_error_keeps_all_debt);

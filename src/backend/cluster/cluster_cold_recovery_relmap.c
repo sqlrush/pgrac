@@ -142,7 +142,8 @@ static bool
 relmap_entry_pin(const ClusterColdPlanV1 *plan, const ColdRelmapInput *entry, bool staged)
 {
 	if (plan->relmap_recovery != NULL)
-		return cluster_relmap_recovery_check(plan->relmap_recovery, &entry->input.staged);
+		return staged ? cluster_relmap_recovery_check_staged(plan->relmap_recovery, &entry->input.staged)
+			: cluster_relmap_recovery_check(plan->relmap_recovery, &entry->input.staged);
 	/* Producer snapshots already armed the original pin before pass-1.
 	 * Legacy explicit declarations retain their original stage transition. */
 	return relmap_pin(&entry->input, staged || entry->has_retention_snapshot

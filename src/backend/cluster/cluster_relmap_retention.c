@@ -669,47 +669,72 @@ recovery_flag_at(ClusterRelmapRecoveryPins *pins, uint32 index, bool staged)
 
 /* Recovery custody is deliberately independent of the ordinary directory FSM.
  * The original coordinator authenticates source/cut/full batch, not this core. */
+static uint32
+recovery_pin_index(const ClusterRelmapRecoveryPins *pins, const ClusterRelmapV2Image *image)
+{
+	uint32 match = UINT32_MAX;
+
+	if (pins == NULL || image == NULL || pins->state != CLUSTER_RELMAP_RETENTION_BUILDING
+		|| !pins->restored || pins->transferred || pins->count != pins->expected
+		|| !recovery_segments_valid(pins))
+		return UINT32_MAX;
+	for (uint32 i = 0; i < pins->count; ++i) {
+		if (memcmp(recovery_image_at(pins, i), image, sizeof(*image)) != 0)
+			continue;
+		if (match != UINT32_MAX)
+			return UINT32_MAX;
+		match = i;
+	}
+	return match;
+}
+
 bool
 cluster_relmap_recovery_check(const ClusterRelmapRecoveryPins *pins,
 	const ClusterRelmapV2Image *image)
 {
-	unsigned found = 0;
-	if (pins == NULL || image == NULL || pins->state != CLUSTER_RELMAP_RETENTION_BUILDING
-		|| !pins->restored || pins->transferred || pins->expected == 0
-		|| pins->count != pins->expected || !recovery_segments_valid(pins))
+	return recovery_pin_index(pins, image) != UINT32_MAX;
+}
+
+bool
+cluster_relmap_recovery_check_staged(const ClusterRelmapRecoveryPins *pins,
+	const ClusterRelmapV2Image *image)
+{
+	uint32 index = recovery_pin_index(pins, image);
+	const ClusterRelmapRecoverySegment *segment;
+
+	if (index == UINT32_MAX)
 		return false;
-	for (uint32 i = 0; i < pins->count; ++i)
-		if (memcmp(recovery_image_at(pins, i), image, sizeof(*image)) == 0)
-			++found;
-	return found == 1;
+	if (index < CLUSTER_RELMAP_RECOVERY_SEGMENT_ITEMS)
+		return pins->attempted[index] && pins->staged[index];
+	segment = recovery_segment_at(pins, index);
+	index %= CLUSTER_RELMAP_RECOVERY_SEGMENT_ITEMS;
+	return segment->attempted[index] && segment->staged[index];
 }
 
 bool
 cluster_relmap_recovery_stage_start(ClusterRelmapRecoveryPins *pins,
 	const ClusterRelmapV2Image *image)
 {
-	if (!cluster_relmap_recovery_check(pins, image)) return false;
-	for (uint32 i = 0; i < pins->count; ++i)
-		if (memcmp(recovery_image_at(pins, i), image, sizeof(*image)) == 0) {
-			if (*recovery_flag_at(pins, i, false)) return false;
-			*recovery_flag_at(pins, i, false) = true; /* Before the first fallible file call. */
-			return true;
-		}
-	return false;
+	uint32 index = recovery_pin_index(pins, image);
+
+	if (index == UINT32_MAX || *recovery_flag_at(pins, index, false)
+		|| *recovery_flag_at(pins, index, true))
+		return false;
+	*recovery_flag_at(pins, index, false) = true; /* Before the first fallible file call. */
+	return true;
 }
 
 bool
 cluster_relmap_recovery_stage_finish(ClusterRelmapRecoveryPins *pins,
 	const ClusterRelmapV2Image *image)
 {
-	if (!cluster_relmap_recovery_check(pins, image)) return false;
-	for (uint32 i = 0; i < pins->count; ++i)
-		if (memcmp(recovery_image_at(pins, i), image, sizeof(*image)) == 0) {
-			if (!*recovery_flag_at(pins, i, false) || *recovery_flag_at(pins, i, true)) return false;
-			*recovery_flag_at(pins, i, true) = true; /* Only after pair readback AND close. */
-			return true;
-		}
-	return false;
+	uint32 index = recovery_pin_index(pins, image);
+
+	if (index == UINT32_MAX || !*recovery_flag_at(pins, index, false)
+		|| *recovery_flag_at(pins, index, true))
+		return false;
+	*recovery_flag_at(pins, index, true) = true; /* Only after pair readback AND close. */
+	return true;
 }
 
 bool
@@ -731,7 +756,7 @@ cluster_relmap_recovery_transfer(ClusterRelmapRecoveryPins *pins,
 		keys[i] = (ClusterRelmapRetentionKey){image->identity, image->pending_generation,
 			owner->node, owner->top_full_xid, owner->membership_epoch,
 			owner->admitted_incarnation, owner->boot_incarnation};
-		if (!cluster_relmap_recovery_check(pins, image) || !*recovery_flag_at(pins, i, false) || !*recovery_flag_at(pins, i, true)
+		if (!cluster_relmap_recovery_check_staged(pins, image)
 			|| dir == NULL
 			|| snapshot_overlaps(pins, sizeof(*pins), dir, sizeof(*dir))
 			|| snapshot_overlaps(targets, (Size)count * sizeof(*targets), dir, sizeof(*dir))

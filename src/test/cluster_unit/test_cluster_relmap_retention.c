@@ -931,10 +931,18 @@ static void recovery_segment_case(uint32 count)
 	UT_ASSERT(cluster_relmap_recovery_check(pins, &wanted));
 #ifdef CLUSTER_RELMAP_RECOVERY_SEGMENT_ITEMS
 	wanted.identity.dbid += count - 1;
+	UT_ASSERT(!cluster_relmap_recovery_check_staged(pins, &wanted));
 	UT_ASSERT(cluster_relmap_recovery_stage_start(pins, &wanted));
+	UT_ASSERT(!cluster_relmap_recovery_check_staged(pins, &wanted));
 	UT_ASSERT(!cluster_relmap_recovery_stage_start(pins, &wanted));
 	UT_ASSERT(cluster_relmap_recovery_stage_finish(pins, &wanted));
 	UT_ASSERT(!cluster_relmap_recovery_stage_finish(pins, &wanted));
+	UT_ASSERT(cluster_relmap_recovery_check_staged(pins, &wanted));
+	UT_ASSERT(!cluster_relmap_recovery_check_staged(pins, &pins->images[0]));
+	/* A finished mark with no original attempt cannot authorize another write. */
+	pins->staged[0] = true;
+	UT_ASSERT(!cluster_relmap_recovery_stage_start(pins, &pins->images[0]));
+	UT_ASSERT(!pins->attempted[0] && pins->staged[0]);
 	if (segment != NULL) {
 		ClusterRelmapRetentionDirectory *targets[1] = {NULL};
 		ClusterRelmapV2Image saved = segment->images[0];
