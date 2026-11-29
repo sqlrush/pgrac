@@ -1097,8 +1097,7 @@ undo_prepare_lifecycle_header_v2(const ClusterUndoDecoded *decoded, const uint8 
 				return CLUSTER_UNDO_HEADER_SKIP_STALE;
 			if (decision != CLUSTER_SEGREUSE_REDO_APPLY)
 				return CLUSTER_UNDO_HEADER_BLOCKED;
-			if (base_valid && before->wrap_count == decoded->expected_generation
-				&& !UndoSegmentHeader_undo_heads_empty((const UndoSegmentHeaderData *)before))
+			if (base_valid && !UndoSegmentHeader_undo_heads_empty((const UndoSegmentHeaderData *)before))
 				return CLUSTER_UNDO_HEADER_BLOCKED;
 		}
 	} else
@@ -1159,10 +1158,7 @@ undo_prepare_legacy_header(const ClusterUndoDecoded *decoded, const uint8 *paylo
 			xl_undo_segment_reuse record = { 0 };
 			ClusterUndoSegReuseRedo decision;
 
-			/* The fresh/torn fallback cannot authorize reuse of a recognized
-			 * segment header with an indeterminate slot layout. */
-			if (base != NULL && (before->pd_flags & PD_UNDO_SEG_HEADER) != 0
-				&& !UndoSegmentHeader_has_legacy_slot_layout(before))
+			if (base != NULL && !base_valid)
 				return CLUSTER_UNDO_HEADER_BLOCKED;
 			record.old_generation = decoded->expected_generation;
 			record.new_generation = decoded->new_generation;
@@ -1172,8 +1168,7 @@ undo_prepare_legacy_header(const ClusterUndoDecoded *decoded, const uint8 *paylo
 				return CLUSTER_UNDO_HEADER_SKIP_STALE;
 			if (decision != CLUSTER_SEGREUSE_REDO_APPLY)
 				return CLUSTER_UNDO_HEADER_BLOCKED;
-			if (base_valid && before->wrap_count == decoded->expected_generation
-				&& !UndoSegmentHeader_undo_heads_empty(before))
+			if (base_valid && !UndoSegmentHeader_undo_heads_empty(before))
 				return CLUSTER_UNDO_HEADER_BLOCKED;
 		}
 	} else {

@@ -960,11 +960,11 @@ typedef enum ClusterUndoSegReuseRedo {
 } ClusterUndoSegReuseRedo;
 
 static inline ClusterUndoSegReuseRedo
-cluster_undo_segment_reuse_redo_decide(bool disk_header_valid, uint32 disk_generation,
+cluster_undo_segment_reuse_redo_decide(bool has_predecessor, uint32 disk_generation,
 									   const xl_undo_segment_reuse *rec)
 {
-	if (!disk_header_valid)
-		return CLUSTER_SEGREUSE_REDO_APPLY; /* fresh / torn block 0: image repairs */
+	if (!has_predecessor)
+		return CLUSTER_SEGREUSE_REDO_APPLY; /* caller established absence */
 	if (disk_generation > rec->new_generation)
 		return CLUSTER_SEGREUSE_REDO_SKIP_STALE;
 	if (disk_generation < rec->old_generation)

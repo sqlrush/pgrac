@@ -73,7 +73,8 @@ side_owner_undo_target(RfSideOnlineProductionOwnerV1 *owner, uint8 instance, uin
 	}
 	if ((block_no == 0
 			 ? rf_side_online_plan_prepare_undo_header_v1(
-				   owner->protected_plan, instance, segment_id, header->base.data, &header->final)
+				   owner->protected_plan, instance, segment_id,
+				   header->file.size == 0 ? NULL : header->base.data, &header->final)
 			 : rf_side_online_plan_prepare_undo_block_v1(owner->protected_plan, instance,
 														 segment_id, block_no, &header->final))
 		!= RF_PAGE_PROOF_DETAIL_OK)
@@ -259,8 +260,14 @@ side_owner_preflight_undo(void *arg, const RfSideOnlineOperationV1 *operation)
 				   && side_owner_undo_target(owner, undo->instance, undo->segment_id,
 											 undo->block_no)
 						  != NULL;
+		if (undo->kind == CLUSTER_UNDO_KIND_SEGMENT_REUSE) {
+			SideUndoHeader *header = side_owner_undo_target(owner, undo->instance,
+														   undo->segment_id, 0);
+
+			/* The recovery probe zero-extends a file shorter than block zero. */
+			return header != NULL && (header->file.size == 0 || header->file.size >= BLCKSZ);
+		}
 		if (undo->kind == CLUSTER_UNDO_KIND_SEGMENT_INIT
-			|| undo->kind == CLUSTER_UNDO_KIND_SEGMENT_REUSE
 			|| undo->kind == CLUSTER_UNDO_KIND_SEGMENT_RECYCLE)
 			return side_owner_undo_target(owner, undo->instance, undo->segment_id, 0) != NULL;
 		if (undo->kind != CLUSTER_UNDO_KIND_TT_BIND && undo->kind != CLUSTER_UNDO_KIND_TT_COMMIT

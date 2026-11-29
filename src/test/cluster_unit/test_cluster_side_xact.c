@@ -3985,6 +3985,30 @@ UT_TEST(test_reuse_owner_covers_retired_commit_only_after_new_physical_and_tt)
 	UT_ASSERT(rf_side_online_production_owner_init_v1(&owner, &authority, canonical_authority_fresh,
 													  19, true));
 	UT_ASSERT(rf_side_online_production_bind_undo_v1(&owner, &authority));
+	/* A valid prefix in an 8191-byte file cannot stand in for the old block;
+	 * a complete page from the adjacent segment cannot seed the target. */
+	for (int fault = 0; fault < 2; fault++) {
+		PGAlignedBlock wrong = initial;
+		struct stat st;
+		off_t size = fault == 0 ? BLCKSZ - 1 : BLCKSZ;
+
+		if (fault == 1) {
+			UndoSegmentHeaderData *header = (UndoSegmentHeaderData *) wrong.data;
+			header->segment_id = 514;
+			header->tt_slots[47].first_undo_block = uba_encode(514, 1, 47, 64);
+		}
+		UT_ASSERT_EQ(ftruncate(fileno(canonical_file), size), 0);
+		UT_ASSERT_EQ(pwrite(fileno(canonical_file), wrong.data, size, 0), size);
+		UT_ASSERT(rf_side_online_production_apply_v1(plan, &owner) != RF_PAGE_PROOF_DETAIL_OK);
+		UT_ASSERT_EQ(fstat(fileno(canonical_file), &st), 0);
+		UT_ASSERT_EQ(st.st_size, size);
+		UT_ASSERT_EQ(pread(fileno(canonical_file), after.data, size, 0), size);
+		UT_ASSERT(memcmp(wrong.data, after.data, size) == 0);
+		UT_ASSERT_EQ(canonical_writes + canonical_syncs, 0);
+		UT_ASSERT_EQ(prepare_apply.terminal_projection_stores, 0);
+	}
+	UT_ASSERT_EQ(ftruncate(fileno(canonical_file), UNDO_SEGMENT_SIZE_BYTES), 0);
+	UT_ASSERT_EQ(pwrite(fileno(canonical_file), initial.data, BLCKSZ, 0), BLCKSZ);
 	UT_ASSERT_EQ(rf_side_online_production_apply_v1(plan, &owner), RF_PAGE_PROOF_DETAIL_OK);
 	UT_ASSERT_EQ(canonical_writes, 2);
 	UT_ASSERT_EQ(prepare_apply.terminal_projection_stores, 2);

@@ -288,6 +288,11 @@ undo_recovery_read(int fd, uint64 size, uint32 block, char out[BLCKSZ])
 	Size length = size <= offset ? 0 : Min(size - offset, BLCKSZ);
 
 	memset(out, 0, BLCKSZ);
+	if (block == 0 && size == 0) {
+		/* Verify EOF on the same fd before treating block zero as absent. */
+		errno = 0;
+		return pg_pread(fd, out, BLCKSZ, 0) == 0 && errno == 0;
+	}
 	if (length == 0)
 		return true;
 	/* Known EOF is zero extension. An unexpected short/error read is not. */

@@ -2062,12 +2062,27 @@ undo_tt_reuse_file(const ClusterUndoDecoded *decoded, const uint8 *payload, Undo
 						errmsg("could not open undo segment \"%s\" for reuse redo: %m", path)));
 	undo_tt_birth_identity(file, NULL);
 
+	/* Only a clean EOF on this empty file authorizes a missing predecessor. */
+	errno = 0;
 	nread = pg_pread(fd, blockbuf.data, BLCKSZ, 0);
-#ifdef USE_PGRAC_CLUSTER
-	if (file->native && nread != 0 && nread != BLCKSZ)
-		ereport(PANIC, (errcode(ERRCODE_DATA_CORRUPTED),
-						errmsg("incomplete native TT40 reuse predecessor")));
-#endif
+	if (nread < 0) {
+		int save_errno = errno;
+
+		undo_tt_replay_close(file);
+		errno = save_errno;
+		ereport(PANIC, (errcode_for_file_access(),
+						errmsg("could not read undo segment \"%s\" for reuse redo: %m", path)));
+	}
+	if (nread != BLCKSZ) {
+		struct stat st;
+
+		if (nread != 0 || errno != 0 || fstat(fd, &st) != 0
+			|| !S_ISREG(st.st_mode) || st.st_size != 0) {
+			undo_tt_replay_close(file);
+			ereport(PANIC, (errcode(ERRCODE_DATA_CORRUPTED),
+							errmsg("incomplete undo segment \"%s\" reuse predecessor", path)));
+		}
+	}
 	undo_tt_birth_identity(file, nread == BLCKSZ ? blockbuf.data : NULL);
 	if (nread == BLCKSZ && (uint8)blockbuf.data[57] == CLUSTER_UNDO_TT_LAYOUT_V2
 		&& !cluster_undo_lifecycle_v2_checksum(blockbuf.data)) {

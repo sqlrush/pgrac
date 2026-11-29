@@ -102,6 +102,34 @@ UT_TEST(birth_nonempty_predecessor_must_match_independent_selection)
 	}
 }
 
+UT_TEST(reuse_eof_requires_the_empty_selected_file)
+{
+	for (int empty = 0; empty <= 1; empty++) {
+		PGAlignedBlock image, before;
+
+		birth_reset(true, &image);
+		if (empty) {
+			file_size = 0;
+			memset(disk.data, 0, BLCKSZ);
+		} else
+			native_v2_retain_last_head();
+		before = durable = disk;
+		first_read = 0;
+		UT_ASSERT_EQ(birth_call(true, &image), empty);
+		UT_ASSERT(io_protected && held == NULL);
+		UT_ASSERT_EQ(released, 1);
+		UT_ASSERT_EQ(closes, 1);
+		UT_ASSERT_EQ(extends, empty);
+		UT_ASSERT_EQ(writes, empty);
+		UT_ASSERT_EQ(syncs, empty);
+		UT_ASSERT_EQ(dirsyncs, empty);
+		UT_ASSERT_EQ(applies, empty);
+		UT_ASSERT_EQ(skips, 0);
+		UT_ASSERT(memcmp(disk.data, empty ? image.data : before.data, BLCKSZ) == 0);
+		UT_ASSERT(memcmp(durable.data, disk.data, BLCKSZ) == 0);
+	}
+}
+
 UT_TEST(birth_current_checks_cover_truncate_write_and_directory_sync)
 {
 	unsigned reuse, at;
@@ -190,10 +218,11 @@ UT_TEST(birth_failed_cleanup_retains_unreturned_duty)
 
 int main(void)
 {
-	UT_PLAN(9);
+	UT_PLAN(10);
 	UT_RUN(birth_retains_selected_identity_through_original_creation_io);
 	UT_RUN(birth_source_must_match_selection_before_any_file_effect);
 	UT_RUN(birth_nonempty_predecessor_must_match_independent_selection);
+	UT_RUN(reuse_eof_requires_the_empty_selected_file);
 	UT_RUN(birth_current_checks_cover_truncate_write_and_directory_sync);
 	UT_RUN(birth_error_returns_original_fd_and_borrow_once);
 	UT_RUN(birth_retains_original_equal_generation_and_stale_decisions);
