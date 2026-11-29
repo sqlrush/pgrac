@@ -586,8 +586,11 @@ cluster_control_root.o cluster_relmap_control.o cluster_side_online_plan.o: \
 	$(top_srcdir)/src/include/cluster/cluster_cold_recovery.h \
 	$(top_srcdir)/src/include/cluster/cluster_cold_relmap.h
 
-cluster_cold_recovery_plan.o cluster_cold_recovery_relmap.o cluster_side_online_plan.o: \
+cluster_cold_recovery_plan.o cluster_cold_recovery_relmap.o cluster_side_online_plan.o cluster_relmap_terminal_scan.o: \
 	$(top_srcdir)/src/include/cluster/cluster_cold_relmap_managed_internal.h \
 	$(top_srcdir)/src/include/common/cluster_relmap_file.h
+
+cluster_relmap_terminal_scan.o cluster_cold_recovery_relmap.o: \
+	$(top_srcdir)/src/include/cluster/cluster_relmap_terminal_internal.h
 
 cluster_relmap_authority.o: $(top_srcdir)/src/include/cluster/cluster_relmap_recovery_internal.h

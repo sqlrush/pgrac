@@ -17,6 +17,7 @@ typedef struct ClusterRelmapTerminalEpisodeV1 {
 	bool (*visit)(void *, ClusterUndoRecoveryCheckpointVisitorV1, void *);
 	const struct RfSideOnlinePlanV1 *side;
 	uint64 serial; /* original IR request, not an expired per-record scope */
+	const struct ClusterColdRelmapInputV1 *managed_update; /* borrowed from the captured replay receipt */
 } ClusterRelmapTerminalEpisodeV1;
 struct ClusterColdTypedV1;
 struct ClusterRecoveryFencePlan;

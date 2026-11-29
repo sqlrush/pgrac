@@ -14,7 +14,9 @@
 #include "cluster/cluster_relmap_lock.h"
 #include "cluster/cluster_relmap_recovery.h"
 #include "cluster/cluster_relmap_terminal_internal.h"
+#include "cluster/cluster_cold_relmap_managed_internal.h"
 #include "cluster/cluster_relmap_owner.h"
+#include "cluster/cluster_wal_claim.h"
 #include "cluster/cluster_relmap_retention.h"
 #include "cluster/cluster_side_xact.h"
 #include "cluster/cluster_side_online_plan.h"
@@ -173,6 +175,34 @@ terminal_scan_clog_retains_base(const ClusterRelmapTerminalScanV1 *scan, XLogRea
 }
 
 static bool
+terminal_pending_wal_matches(const ClusterRelmapTerminalScanV1 *scan, XLogReaderState *reader)
+{
+	const ClusterColdRelmapInputV1 *in = scan->episode ? scan->episode->managed_update : NULL;
+	const ClusterWalSourceRef *source = &scan->selected.source;
+
+	if (in == NULL)
+		return cluster_relmap_owner_wal_matches_v2(&scan->pending, source, reader);
+	/* The replay receipt supplies the expected file birth. The record at
+	 * this LSN must independently reproduce its complete installed image. */
+	return in->frame.rmid == RM_RELMAP_ID && in->frame.info == XLOG_RELMAP_UPDATE_V2
+		&& !in->frame.history && in->frame.participant == in->participant
+		&& memcmp(&in->source, source, sizeof(*source)) == 0
+		&& cluster_wal_claim_v2_ref_valid(&source->claim) && source->timeline != 0
+		&& scan->pending.pending_owner.admitted_incarnation == source->claim.identity.origin_owner_incarnation
+		&& memcmp(in->file_identity.storage_uuid, source->claim.identity.storage_uuid,
+			sizeof(in->file_identity.storage_uuid)) == 0
+		&& reader->seg.ws_tli == source->timeline
+		&& reader->system_identifier == source->claim.identity.system_identifier
+		&& reader->ReadRecPtr >= scan->selected.native_redo
+		&& XLogRecGetTotalLen(reader) >= SizeOfXLogRecord + CLUSTER_RELMAP_FILE_SIZE_V2
+		&& XLogRecGetTotalLen(reader) <= reader->EndRecPtr - reader->ReadRecPtr
+		&& XLogRecGetXid(reader) == (TransactionId)scan->pending.pending_owner.top_full_xid
+		&& (!TransactionIdIsValid(XLogRecGetTopXid(reader)) || XLogRecGetTopXid(reader) == XLogRecGetXid(reader))
+		&& cold_relmap_managed_image_matches(in, &in->file_identity, &scan->pending)
+		&& cold_relmap_record_matches(in, reader);
+}
+
+static bool
 terminal_scan_visit(XLogReaderState *reader, void *arg)
 {
 	ClusterRelmapTerminalScanV1 *scan = arg;
@@ -218,7 +248,7 @@ terminal_scan_visit(XLogReaderState *reader, void *arg)
 	}
 	if (scan->pending_required && reader->EndRecPtr == scan->pending.pending_owner.wal_end) {
 		if (scan->pending_seen || scan->terminal_seen
-			|| !cluster_relmap_owner_wal_matches_v2(&scan->pending, &input->source, reader))
+			|| !terminal_pending_wal_matches(scan, reader))
 			return false;
 		scan->pending_seen = true;
 	}
@@ -1304,6 +1334,8 @@ cluster_relmap_recovery_prepare_episode_v1(const ClusterRelmapV2Namespace *ident
 	ClusterRelmapRecoveryHandle **out)
 {
 	if (episode == NULL || recovery_overlap(out, sizeof(*out), episode, sizeof(*episode))
+		|| (episode->managed_update != NULL && recovery_overlap(out, sizeof(*out),
+				episode->managed_update, sizeof(*episode->managed_update)))
 		|| episode->serial == 0 || episode->side == NULL
 		|| episode->current == NULL || episode->permitted == NULL || episode->visit == NULL)
 		return false;

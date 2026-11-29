@@ -9,6 +9,8 @@
  *     Spec: 2026-11-01-pre2-e1-format-closure-v1.2-path-c.md
  *-------------------------------------------------------------------------
  */
+extern bool test_terminal_digest_binds_registration(const ClusterColdPlanV1 *, uint32 slot);
+
 static ColdRelmapInput *terminal_many_inputs;
 static ClusterRelmapRecoverySegment *terminal_many_overflow;
 static uint32 terminal_many_count, terminal_many_creation_count;
@@ -17,7 +19,7 @@ static void
 terminal_many_setup(uint32 count, bool aborted)
 {
 	int fd;
-	UT_ASSERT(count > 64 && count <= 129);
+	UT_ASSERT(count > 1 && count <= 129);
 	terminal_namespace_count = count;
 	terminal_namespace_images = calloc(count, sizeof(*terminal_namespace_images));
 	terminal_namespace_records = calloc(count, sizeof(*terminal_namespace_records));
@@ -41,13 +43,29 @@ terminal_many_setup(uint32 count, bool aborted)
 		terminal_many_inputs[i].input.staged = terminal_namespace_images[i];
 		terminal_many_inputs[i].input.frame.read_rec_ptr = terminal_namespace_records[i].record_start;
 		terminal_many_inputs[i].input.frame.end_rec_ptr = terminal_namespace_records[i].exclusive_end;
+		if (managed_namespace_index && i == managed_namespace_index) {
+			ClusterColdRelmapInputV1 *in = &terminal_many_inputs[i].input;
+			in->frame.info = XLOG_RELMAP_UPDATE_V2;
+			in->frame.source_xid = 99;
+			in->frame.record_crc = terminal_namespace_records[i].record_crc;
+			in->file_identity = terminal_file_identity(&in->source, in->staged.identity.dbid, 91);
+		}
 		if (i != 0) {
 			snprintf(path, sizeof(path), "base/%u", terminal_namespace_images[i].identity.dbid);
 			UT_ASSERT_EQ(mkdirat(fd, path, 0700), 0);
 			for (unsigned copy = 0; copy < 2; ++copy) {
 				snprintf(path, sizeof(path), "base/%u/pgrac_relmap_authority%s",
 					terminal_namespace_images[i].identity.dbid, copy == 0 ? "" : ".bak");
-				relmap_census_file(fd, path, &terminal_namespace_images[i]);
+				if (i == managed_namespace_index) {
+					uint8 bytes[CLUSTER_RELMAP_FILE_SIZE_V2];
+					const ClusterColdRelmapInputV1 *in = &terminal_many_inputs[i].input;
+					int file = openat(fd, path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+					UT_ASSERT(file >= 0);
+					UT_ASSERT(cluster_relmap_file_encode_v2(&in->file_identity, &in->staged, bytes, sizeof(bytes)));
+					UT_ASSERT_EQ(write(file, bytes, sizeof(bytes)), sizeof(bytes));
+					UT_ASSERT_EQ(close(file), 0);
+				} else
+					relmap_census_file(fd, path, &terminal_namespace_images[i]);
 			}
 		}
 		if (i < 64) {
@@ -106,6 +124,92 @@ terminal_many_done(void)
 	free(terminal_many_inputs); free(terminal_namespace_images); free(terminal_namespace_records);
 	terminal_many_inputs = NULL; terminal_namespace_images = NULL; terminal_namespace_records = NULL;
 	terminal_many_count = 0;
+	managed_namespace_index = 0;
+}
+
+UT_TEST(test_managed_terminal_uses_original_wal_and_file_birth)
+{
+	for (unsigned fault = 0; fault < 4; ++fault) {
+		ClusterColdRelmapTerminalPageV2 *page = calloc(1, sizeof(*page));
+		ClusterColdRelmapTerminalCheckV1 *v1 = calloc(1, sizeof(*v1));
+		bool captured;
+		uint32 slot = fault == 3 ? 64 : 1;
+
+		managed_namespace_index = slot;
+		managed_wal_birth = fault == 1 ? 90 : 91;
+		terminal_many_setup(slot + 1, fault == 3);
+		if (fault == 2) ++terminal_many_inputs[slot].input.frame.record_crc;
+		captured = cluster_cold_relmap_pending_terminal_capture_v1(&terminal_typed, terminal_fence);
+		UT_ASSERT_EQ(captured, fault == 0 || fault == 3);
+		if (captured) {
+			bool entered = terminal_many_leave();
+			UT_ASSERT(test_terminal_digest_binds_registration(&terminal_plan, slot));
+			UT_ASSERT(entered);
+			if (entered) {
+				UT_ASSERT(cluster_cold_relmap_pending_terminal_recheck_segment_v1(terminal_start, 0, v1));
+				memset(page, 0xa5, sizeof(*page));
+				UT_ASSERT(cluster_cold_relmap_pending_terminal_recheck_segment_v2(terminal_start, 0, page));
+				UT_ASSERT_EQ(memcmp(v1, &page->terminal, sizeof(*v1)), 0);
+				UT_ASSERT(terminal_segment_empty(&page->files[0], sizeof(page->files[0])));
+				UT_ASSERT(cluster_cold_relmap_pending_terminal_recheck_segment_v2(terminal_start, slot, page));
+				UT_ASSERT_EQ(page->terminal.offset, slot);
+				UT_ASSERT_EQ(page->terminal.total_count, slot + 1);
+				UT_ASSERT_EQ(page->terminal.count, 1);
+				UT_ASSERT_EQ(page->terminal.entries[0].status, fault == 3 ? TRANSACTION_STATUS_ABORTED : TRANSACTION_STATUS_COMMITTED);
+				UT_ASSERT_EQ(memcmp(page->terminal.digest, v1->digest, sizeof(v1->digest)), 0);
+				UT_ASSERT_EQ(memcmp(&page->files[0], &terminal_many_inputs[slot].input.file_identity, sizeof(page->files[0])), 0);
+				UT_ASSERT(terminal_segment_empty(page->files + 1, sizeof(page->files) - sizeof(page->files[0])));
+				++terminal_many_inputs[slot].input.file_identity.creation_generation;
+				UT_ASSERT(!cluster_cold_relmap_pending_terminal_recheck_segment_v2(terminal_start, 0, page));
+				UT_ASSERT(terminal_segment_empty(page, sizeof(*page)));
+				UT_ASSERT_EQ(test_relmap_native_clog_stats().open_fds, slot + 1);
+			}
+		} else if (fault == 1 || fault == 2) {
+			UT_ASSERT(terminal_plan.relmap_failed && terminal_plan.relmap_terminal_attempted);
+			UT_ASSERT_EQ(test_relmap_native_clog_stats().open_fds, 1);
+		}
+		UT_ASSERT(!retained_mapping_shared && !terminal_pins.transferred);
+		free(page);
+		free(v1);
+		terminal_many_done();
+	}
+}
+
+UT_TEST(test_managed_terminal_page_guards_the_entire_output)
+{
+	ClusterColdRelmapTerminalPageV2 *page = malloc(sizeof(*page));
+	ClusterColdRelmapTerminalPageV2 *before = malloc(sizeof(*before));
+	const struct ClusterRecoveryStartV1 *original_start;
+	volatile bool threw = false;
+	unsigned calls;
+
+	pending_terminal_setup(false);
+	UT_ASSERT(cluster_cold_relmap_pending_terminal_capture_v1(&terminal_typed, terminal_fence));
+	terminal_leave();
+	original_start = terminal_start;
+	calls = terminal_current_calls;
+	memset(page, 0xa5, sizeof(*page));
+	memcpy(before, page, sizeof(*page));
+	/* Only the V2 suffix overlaps Start. The V1 prefix alone is disjoint. */
+	terminal_start = (const struct ClusterRecoveryStartV1 *)&page->files[0];
+	UT_ASSERT(!cluster_cold_relmap_pending_terminal_recheck_segment_v2(terminal_start, 0, page));
+	UT_ASSERT_EQ(terminal_current_calls, calls);
+	UT_ASSERT(!terminal_revoked);
+	UT_ASSERT_EQ(memcmp(before, page, sizeof(*page)), 0);
+	free(before);
+	terminal_start = original_start;
+	terminal_throw = true;
+	PG_TRY(); {
+		(void)cluster_cold_relmap_pending_terminal_recheck_segment_v2(terminal_start, 0, page);
+	}
+	PG_CATCH(); { threw = true; }
+	PG_END_TRY();
+	terminal_throw = false;
+	UT_ASSERT(threw && terminal_revoked && terminal_segment_empty(page, sizeof(*page)));
+	UT_ASSERT(!terminal_pins.transferred && terminal_pins.count == 1);
+	UT_ASSERT_EQ(test_relmap_native_clog_stats().open_fds, 1);
+	free(page);
+	terminal_done();
 }
 
 UT_TEST(test_terminal_many_complete_pages_commit_abort)

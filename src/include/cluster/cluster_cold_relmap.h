@@ -60,6 +60,14 @@ extern bool cluster_cold_relmap_terminal_recheck_segment_v1(const struct Cluster
 	uint32 offset, ClusterColdRelmapTerminalCheckV1 *out);
 extern bool cluster_cold_relmap_pending_terminal_recheck_segment_v1(const struct ClusterRecoveryStartV1 *start,
 	uint32 offset, ClusterColdRelmapTerminalCheckV1 *out);
+/* The same nonempty pending batch and digest, with the original registration
+ * by value for each managed entry. Raw WAL and unused slots have zero identity. */
+typedef struct ClusterColdRelmapTerminalPageV2 {
+	ClusterColdRelmapTerminalCheckV1 terminal;
+	ClusterRecoveryFileIdentityV2 files[CLUSTER_COLD_RELMAP_MAX_INPUTS];
+} ClusterColdRelmapTerminalPageV2;
+extern bool cluster_cold_relmap_pending_terminal_recheck_segment_v2(const struct ClusterRecoveryStartV1 *start,
+	uint32 offset, ClusterColdRelmapTerminalPageV2 *out);
 /* Original Startup-only recovery path. No ordinary directory/lock may be
  * supplied. Full original source set must be passed, not a replay prefix.
  * A failed attempt retains its private carrier until joint transfer or exit. */

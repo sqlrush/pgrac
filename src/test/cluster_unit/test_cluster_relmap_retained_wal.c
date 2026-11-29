@@ -19,7 +19,9 @@
  */
 int control_fixture_main(int argc, char **argv);
 #define main control_fixture_main
+#define LWLockHeldByMe retained_root_lock_held
 #include "test_cluster_control_root.c"
+#undef LWLockHeldByMe
 #undef main
 #include "cluster/cluster_relmap_owner.h"
 #include "cluster/cluster_relmap_recovery.h"
@@ -39,6 +41,21 @@ int control_fixture_main(int argc, char **argv);
 #include "catalog/pg_tablespace_d.h"
 #include "catalog/storage_xlog.h"
 #include "utils/relmapper.h"
+
+/* Only the terminal fixture borrows MappingLock in shared mode. */
+static bool retained_mapping_shared;
+bool LWLockHeldByMe(LWLock *lock);
+bool
+LWLockHeldByMe(LWLock *lock)
+{
+	return lock == RelationMappingLock ? retained_mapping_shared : retained_root_lock_held(lock);
+}
+
+bool
+LWLockHeldByMeInMode(LWLock *lock, LWLockMode mode)
+{
+	return lock == RelationMappingLock && mode == LW_SHARED && retained_mapping_shared;
+}
 
 /* This retained-WAL fixture grants no physical execution census ownership. */
 bool cluster_shared_catalog;

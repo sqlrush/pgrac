@@ -19917,6 +19917,7 @@ clean-start-real-debt-readback:
 		test_cluster_start_debt_root.o test_cluster_start_debt_root.d
 
 # Complete managed cold records share exact codec/header dependencies.
+$(top_builddir)/src/backend/cluster/cluster_relmap_terminal_scan.o test_cluster_cold_relmap_terminal_product.o \
 $(CLUSTER_COLD_PLAN_O) $(CLUSTER_COLD_DECODE_O) test_cluster_cold_relmap_executor.o \
 		$(CLUSTER_SIDE_ONLINE_PLAN_TEST_O): \
 		$(top_srcdir)/src/include/cluster/cluster_cold_relmap_managed_internal.h \

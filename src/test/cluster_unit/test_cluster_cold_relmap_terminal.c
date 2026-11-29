@@ -26,9 +26,16 @@ int terminal_holdoff;
 bool terminal_lock_acquire(LWLock *lock, LWLockMode mode);
 void terminal_lock_release(LWLock *lock);
 bool terminal_lock_acquire(LWLock *lock, LWLockMode mode)
-{ (void)lock; (void)mode; UT_ASSERT(false); return false; }
+{
+	UT_ASSERT(managed_namespace_index && lock == RelationMappingLock && mode == LW_SHARED && !retained_mapping_shared);
+	retained_mapping_shared = true;
+	return true;
+}
 void terminal_lock_release(LWLock *lock)
-{ (void)lock; UT_ASSERT(false); }
+{
+	UT_ASSERT(lock == RelationMappingLock && retained_mapping_shared);
+	retained_mapping_shared = false;
+}
 
 bool terminal_checkpoint(const ClusterColdTypedV1 *typed, uint32 p,
 	ClusterControlRootSnapshot *root, ClusterWalRecoveryCheckpointV1 *checkpoint);
@@ -176,7 +183,7 @@ uint32 terminal_side_count(const RfSideOnlinePlanV1 *side, const ClusterWalSourc
 }
 void terminal_held_locks(void (*callback)(LWLock *, LWLockMode, void *), void *arg)
 {
-	(void)callback; (void)arg;
+	if (retained_mapping_shared) callback(RelationMappingLock, LW_SHARED, arg);
 }
 
 bool terminal_episode_authority(ClusterColdTypedV1 *, struct ClusterRecoveryFencePlan *, uint32, ClusterThreadRecoveryAuthorityV1 *);
@@ -736,7 +743,8 @@ int main(int argc, char **argv)
 {
 	test_program_path = argv[0]; setup_fixture();
 #ifdef TEST_TERMINAL_REAL_START
-	UT_PLAN(20);
+	UT_PLAN(21);
+	UT_RUN(test_managed_terminal_uses_original_wal_and_file_birth);
 	UT_RUN(test_terminal_episode_after_scope_commit);
 	UT_RUN(test_terminal_episode_after_scope_abort);
 	UT_RUN(test_terminal_episode_requires_completed_current_ir);
@@ -766,6 +774,12 @@ int main(int argc, char **argv)
 		UT_RUN(test_terminal_start_extent_alias_before_providers);
 		UT_DONE(); return ut_failed_count != 0;
 	}
+	if (argc > 1 && strcmp(argv[1], "managed") == 0) {
+		UT_PLAN(2);
+		UT_RUN(test_managed_terminal_uses_original_wal_and_file_birth);
+		UT_RUN(test_managed_terminal_page_guards_the_entire_output);
+		UT_DONE(); return ut_failed_count != 0;
+	}
 	if (argc > 1 && strcmp(argv[1], "segments") == 0) {
 		UT_PLAN(4);
 	UT_RUN(test_pending_segment_preserves_batch_and_terminal_polarity);
@@ -782,7 +796,9 @@ int main(int argc, char **argv)
 		UT_RUN(test_terminal_many_partial_capture_error_keeps_all_debt);
 		UT_DONE(); return ut_failed_count != 0;
 	}
-	UT_PLAN(30);
+	UT_PLAN(32);
+	UT_RUN(test_managed_terminal_page_guards_the_entire_output);
+	UT_RUN(test_managed_terminal_uses_original_wal_and_file_birth);
 	UT_RUN(test_terminal_episode_after_scope_commit);
 	UT_RUN(test_terminal_episode_after_scope_abort);
 	UT_RUN(test_terminal_episode_requires_completed_current_ir);

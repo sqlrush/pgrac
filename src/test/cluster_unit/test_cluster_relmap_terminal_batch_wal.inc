@@ -14,6 +14,26 @@
 static uint32 terminal_namespace_count;
 static ClusterRelmapV2Image *terminal_namespace_images;
 static WalTestRecord *terminal_namespace_records;
+/* Zero selects the original all-raw fixture. */
+static uint32 managed_namespace_index;
+static uint64 managed_wal_birth;
+
+static ClusterRecoveryFileIdentityV2
+terminal_file_identity(const ClusterWalSourceRef *source, Oid dbid, uint64 birth)
+{
+	ClusterRecoveryFileIdentityV2 id = {0};
+	id.kind = CLUSTER_RECOVERY_FILE_RELMAP_V2;
+	id.format_id = CLUSTER_RECOVERY_FORMAT_ID_V2;
+	id.format_version = CLUSTER_RECOVERY_FORMAT_VERSION_V2;
+	id.system_identifier = source->claim.identity.system_identifier;
+	id.database_incarnation = source->claim.database_incarnation;
+	memcpy(id.storage_uuid, source->claim.identity.storage_uuid, sizeof(id.storage_uuid));
+	id.redo_branch_uuid[0] = 7; id.redo_branch_generation = 3;
+	id.redo_timeline = source->timeline;
+	id.database_oid = dbid; id.tablespace_oid = DEFAULTTABLESPACE_OID;
+	id.origin = 1; id.creation_generation = birth; id.registration_generation = 19;
+	return id;
+}
 
 static XLogRecPtr
 terminal_namespace_start(XLogRecPtr at)
@@ -44,7 +64,7 @@ terminal_namespace_record(const ClusterWalSourceRef *source, XLogRecPtr at,
 	XLogRecPtr prev, RmgrId rmid, uint8 info, TransactionId xid,
 	const void *data, uint32 len)
 {
-	uint8 bytes[2048] = {0};
+	uint8 bytes[SizeOfXLogRecord + 5 + CLUSTER_RELMAP_FILE_SIZE_V2] = {0};
 	XLogRecord record = {0};
 	uint32 framing = len <= UINT8_MAX ? 2 : 5, used = 0;
 	XLogRecPtr start = terminal_namespace_start(at), position = start;
@@ -91,7 +111,9 @@ terminal_namespace_checkpoint(XLogRecPtr lower, uint32 terminal_bytes)
 {
 	XLogRecPtr at = lower;
 	for (uint32 i = 0; i < terminal_namespace_count; ++i)
-		at = terminal_namespace_end(at, SizeOfXLogRecord + 5 + MinSizeOfRelmapUpdate + sizeof(RelMapFile));
+		at = terminal_namespace_end(at, SizeOfXLogRecord + 5 +
+			(managed_namespace_index && i == managed_namespace_index
+			 ? CLUSTER_RELMAP_FILE_SIZE_V2 : MinSizeOfRelmapUpdate + sizeof(RelMapFile)));
 	at = terminal_namespace_end(at, SizeOfXLogRecord + 2 + terminal_bytes);
 	return terminal_namespace_start(at);
 }
@@ -110,6 +132,17 @@ terminal_namespace_pending(const ClusterWalSourceRef *source, WalTestRecord firs
 		image->identity.dbid += i;
 		image->pending.mappings[0].mapfilenumber += i;
 		relmap_test_crc(&image->pending);
+		if (i == managed_namespace_index) {
+			uint8 intent[CLUSTER_RELMAP_FILE_SIZE_V2];
+			ClusterRecoveryFileIdentityV2 id = terminal_file_identity(source, image->identity.dbid, managed_wal_birth);
+			image->pending_owner.wal_end = 0;
+			UT_ASSERT(cluster_relmap_wal_encode_intent_v2(&id, image, intent, sizeof(intent)));
+			previous = terminal_namespace_record(source, previous.exclusive_end, previous.record_start,
+				RM_RELMAP_ID, XLOG_RELMAP_UPDATE_V2, 99, intent, sizeof(intent));
+			image->pending_owner.wal_end = previous.exclusive_end;
+			terminal_namespace_records[i] = previous;
+			continue;
+		}
 		update.dbid = image->identity.dbid; update.tsid = DEFAULTTABLESPACE_OID;
 		update.nbytes = sizeof(RelMapFile);
 		memcpy(payload, &update, MinSizeOfRelmapUpdate);

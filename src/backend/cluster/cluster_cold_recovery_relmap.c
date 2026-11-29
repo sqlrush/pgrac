@@ -151,36 +151,6 @@ relmap_entry_pin(const ClusterColdPlanV1 *plan, const ColdRelmapInput *entry, bo
 }
 
 static bool
-relmap_record_matches(const ClusterColdRelmapInputV1 *input, XLogReaderState *reader)
-{
-	xl_relmap_update header;
-	const ClusterColdRecordFrameV1 *frame = &input->frame;
-	const DecodedXLogRecord *record;
-
-	if (reader == NULL || reader->record == NULL)
-		return false;
-	record = reader->record;
-	if (reader->ReadRecPtr != frame->read_rec_ptr || reader->EndRecPtr != frame->end_rec_ptr
-		|| record->header.xl_crc != frame->record_crc || record->header.xl_rmid != frame->rmid
-		|| record->header.xl_info != frame->info || record->header.xl_xid != frame->source_xid
-		|| record->toplevel_xid != frame->source_top_xid || XLogRecHasAnyBlockRefs(reader)
-		|| record->has_page_version_edge || XLogRecGetOrigin(reader) != InvalidRepOriginId
-		|| XLogRecGetData(reader) == NULL
-		|| (frame->info == XLOG_RELMAP_UPDATE_V2
-			? XLogRecGetDataLen(reader) != CLUSTER_RELMAP_FILE_SIZE_V2
-			: XLogRecGetDataLen(reader) != MinSizeOfRelmapUpdate + sizeof(RelMapFile)))
-		return false;
-	if (frame->info == XLOG_RELMAP_UPDATE_V2)
-		return cold_relmap_managed_wal_matches(input, reader);
-	memcpy(&header, XLogRecGetData(reader), MinSizeOfRelmapUpdate);
-	return header.dbid == input->staged.identity.dbid
-		&& header.tsid == (input->staged.identity.shared ? GLOBALTABLESPACE_OID : DEFAULTTABLESPACE_OID)
-		&& header.nbytes == sizeof(RelMapFile)
-		&& memcmp(XLogRecGetData(reader) + MinSizeOfRelmapUpdate, &input->staged.pending,
-			sizeof(RelMapFile)) == 0;
-}
-
-static bool
 relmap_wal_input(const ClusterColdPlanV1 *plan, const ClusterWalSourceRef *sources,
 	uint32 replay_count, const ClusterColdRelmapWalV1 *wal, ClusterColdRelmapInputV1 *input)
 {
@@ -224,7 +194,7 @@ relmap_wal_input(const ClusterColdPlanV1 *plan, const ClusterWalSourceRef *sourc
 		requested.pending_owner = wal->owner;
 		requested.pending_owner.wal_end = reader->EndRecPtr;
 		return cold_relmap_managed_image_matches(input, &input->file_identity, &requested)
-			&& relmap_record_matches(input, reader);
+			&& cold_relmap_record_matches(input, reader);
 	}
 	if (wal->file_identity.kind != CLUSTER_RECOVERY_FILE_UNKNOWN_V2)
 		return false;
@@ -240,7 +210,7 @@ relmap_wal_input(const ClusterColdPlanV1 *plan, const ClusterWalSourceRef *sourc
 	 * duplicate is only codec input; it never supplies the committed base. */
 	checked = input->staged;
 	checked.committed = checked.pending;
-	return relmap_record_matches(input, reader)
+	return cold_relmap_record_matches(input, reader)
 		&& cluster_relmap_v2_encode(&checked, encoded, sizeof(encoded)) == CLUSTER_RELMAP_V2_VALID;
 }
 
@@ -316,7 +286,7 @@ cluster_cold_plan_relmap_from_wal_v1(ClusterColdPlanV1 *plan,
 				&& wal[i].reader->system_identifier == inputs[i].staged.identity.system_identifier
 				&& wal[i].reader->cluster_expected_thread_id == inputs[i].cut.thread_id
 				&& wal[i].reader->seg.ws_tli == inputs[i].cut.timeline
-				&& relmap_record_matches(&inputs[i], wal[i].reader);
+				&& cold_relmap_record_matches(&inputs[i], wal[i].reader);
 		if (ok) {
 			plan->phase = COLD_PHASE_FEEDING;
 			detail = cluster_cold_plan_relmap_declare_v1(plan, inputs, count);
@@ -437,7 +407,7 @@ cluster_cold_plan_relmap_from_recovery_wal_v1(ClusterColdPlanV1 *plan,
 				&& wal[i].reader->system_identifier == inputs[i].staged.identity.system_identifier
 				&& wal[i].reader->cluster_expected_thread_id == inputs[i].cut.thread_id
 				&& wal[i].reader->seg.ws_tli == inputs[i].cut.timeline
-				&& relmap_record_matches(&inputs[i], wal[i].reader);
+				&& cold_relmap_record_matches(&inputs[i], wal[i].reader);
 		if (ok) {
 			plan->phase = COLD_PHASE_FEEDING;
 			detail = cluster_cold_plan_relmap_declare_v1(plan, inputs, count);
@@ -582,7 +552,7 @@ cluster_cold_typed_relmap_record_v1(ClusterColdTypedV1 *typed,
 	{
 		if (entry->captured && relmap_current(typed, fence, input)
 			&& relmap_side_matches(typed, input, reader)
-			&& relmap_record_matches(input, reader)
+			&& cold_relmap_record_matches(input, reader)
 			&& cluster_relmap_v2_encode(&input->staged, encoded, sizeof(encoded)) == CLUSTER_RELMAP_V2_VALID
 			&& relmap_entry_pin(plan, entry, entry->applied)) {
 			if (entry->applied)
@@ -936,13 +906,16 @@ relmap_terminal_digest(ColdRelmapTerminal *receipt)
 	for (uint32 i = 0; i < receipt->count && ok; ++i) {
 		const ColdRelmapTerminalEntry *entry = &receipt->entries[i];
 		const ClusterColdRelmapInputV1 *in = &entry->input.input;
-		unsigned char encoded[CLUSTER_RELMAP_V2_FILE_SIZE];
-		ok = cluster_relmap_v2_encode(&in->staged, encoded, sizeof(encoded)) == CLUSTER_RELMAP_V2_VALID
+		unsigned char encoded[CLUSTER_RELMAP_FILE_SIZE_V2];
+		bool managed = in->frame.info == XLOG_RELMAP_UPDATE_V2;
+		Size len = managed ? sizeof(encoded) : CLUSTER_RELMAP_V2_FILE_SIZE;
+		ok = (managed ? cluster_relmap_file_encode_v2(&in->file_identity, &in->staged, encoded, len)
+					  : cluster_relmap_v2_encode(&in->staged, encoded, len) == CLUSTER_RELMAP_V2_VALID)
 			&& pg_cryptohash_update(ctx, (const uint8 *)&in->participant, sizeof(in->participant)) >= 0
 			&& pg_cryptohash_update(ctx, (const uint8 *)&in->cut, sizeof(in->cut)) >= 0
 			&& pg_cryptohash_update(ctx, (const uint8 *)&in->source, sizeof(in->source)) >= 0
 			&& pg_cryptohash_update(ctx, (const uint8 *)&in->frame, sizeof(in->frame)) >= 0
-			&& pg_cryptohash_update(ctx, encoded, sizeof(encoded)) >= 0
+			&& pg_cryptohash_update(ctx, encoded, len) >= 0
 			&& pg_cryptohash_update(ctx, (const uint8 *)&entry->native.terminal,
 				sizeof(entry->native.terminal)) >= 0;
 	}
@@ -1195,6 +1168,8 @@ relmap_terminal_capture(ClusterColdTypedV1 *typed,
 			adapter.arg = &episode; adapter.current = relmap_episode_current;
 			adapter.permitted = relmap_episode_permitted; adapter.visit = relmap_episode_visit;
 			adapter.side = typed->side_plans[input->participant];
+			if (input->frame.info == XLOG_RELMAP_UPDATE_V2)
+				adapter.managed_update = input;
 			adapter.serial = episode.serial.lock_request.request_id;
 			view.committed = view.pending_committed = input->staged.committed;
 			view.committed_generation = view.pending_committed_generation = input->staged.committed_generation;
@@ -1242,10 +1217,19 @@ relmap_terminal_capture(ClusterColdTypedV1 *typed,
 	return ok;
 }
 
+typedef enum RelmapTerminalOutput {
+	RELMAP_TERMINAL_WHOLE,
+	RELMAP_TERMINAL_SEGMENT,
+	RELMAP_TERMINAL_SEGMENT_WITH_FILES
+} RelmapTerminalOutput;
+
 static bool
 relmap_terminal_recheck(const struct ClusterRecoveryStartV1 *start,
-	ClusterColdRelmapTerminalCheckV1 *out, bool pending_only, uint32 offset, bool legacy)
+	void *output, bool pending_only, uint32 offset, RelmapTerminalOutput mode)
 {
+	ClusterColdRelmapTerminalPageV2 *page = mode == RELMAP_TERMINAL_SEGMENT_WITH_FILES ? output : NULL;
+	ClusterColdRelmapTerminalCheckV1 *out = output; /* first member of a V2 page */
+	Size bytes = page ? sizeof(*page) : sizeof(*out);
 	const ClusterColdTypedV1 *typed;
 	ColdRelmapTerminal *volatile receipt = NULL;
 	ClusterRecoveryCheckpointOwnerV1 owner = {0};
@@ -1253,10 +1237,10 @@ relmap_terminal_recheck(const struct ClusterRecoveryStartV1 *start,
 	volatile bool ok = false;
 	bool held = false;
 
-	if (out == NULL || start == NULL
-		|| !cluster_recovery_plan_output_distinct_v1(start, out, sizeof(*out)))
+	if (output == NULL || start == NULL
+		|| !cluster_recovery_plan_output_distinct_v1(start, output, bytes))
 		return false;
-	memset(out, 0, sizeof(*out));
+	memset(output, 0, bytes);
 	/* Locate only borrowed identity before touching output. Both initial
 	 * providers are inside TRY: their ERROR still closes the original Start. */
 	PG_TRY();
@@ -1276,7 +1260,7 @@ relmap_terminal_recheck(const struct ClusterRecoveryStartV1 *start,
 			count = relmap_replay_count(typed, pending_only);
 			receipt->failed = true; typed->plan->relmap_failed = true;
 			if (count == UINT32_MAX || count != receipt->count || (pending_only && count == 0)
-				|| (legacy && count > CLUSTER_COLD_RELMAP_MAX_INPUTS)
+				|| (mode == RELMAP_TERMINAL_WHOLE && count > CLUSTER_COLD_RELMAP_MAX_INPUTS)
 				|| (count == 0 ? offset != 0 : offset >= count))
 				break;
 			ForEachLWLockHeldByMe(relmap_recheck_held_lock, &held);
@@ -1298,6 +1282,8 @@ relmap_terminal_recheck(const struct ClusterRecoveryStartV1 *start,
 				out->entries[i].top_full_xid = entry->native.terminal.top_full_xid;
 				out->entries[i].status = entry->native.terminal.status;
 				out->entries[i].staged = entry->input.input.staged;
+				if (page && entry->input.input.frame.info == XLOG_RELMAP_UPDATE_V2)
+					page->files[i] = entry->input.input.file_identity;
 			}
 			out->count = Min(receipt->count - offset, CLUSTER_COLD_RELMAP_MAX_INPUTS);
 			out->total_count = receipt->count;
@@ -1311,12 +1297,12 @@ relmap_terminal_recheck(const struct ClusterRecoveryStartV1 *start,
 		ClusterColdRecoveryRelmapFail(start);
 		/* No entered provider may leave a previous local result usable. */
 		if (receipt != NULL) { receipt->failed = true; receipt->plan->relmap_failed = true; }
-		memset(out, 0, sizeof(*out));
+		memset(output, 0, bytes);
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
 	if (!ok) {
-		memset(out, 0, sizeof(*out));
+		memset(output, 0, bytes);
 		ClusterColdRecoveryRelmapFail(start);
 	}
 	return ok;
@@ -1340,28 +1326,35 @@ bool
 cluster_cold_relmap_terminal_recheck_v1(const struct ClusterRecoveryStartV1 *start,
 	ClusterColdRelmapTerminalCheckV1 *out)
 {
-	return relmap_terminal_recheck(start, out, false, 0, true);
+	return relmap_terminal_recheck(start, out, false, 0, RELMAP_TERMINAL_WHOLE);
 }
 
 bool
 cluster_cold_relmap_pending_terminal_recheck_v1(const struct ClusterRecoveryStartV1 *start,
 	ClusterColdRelmapTerminalCheckV1 *out)
 {
-	return relmap_terminal_recheck(start, out, true, 0, true);
+	return relmap_terminal_recheck(start, out, true, 0, RELMAP_TERMINAL_WHOLE);
 }
 
 bool
 cluster_cold_relmap_terminal_recheck_segment_v1(const struct ClusterRecoveryStartV1 *start,
 	uint32 offset, ClusterColdRelmapTerminalCheckV1 *out)
 {
-	return relmap_terminal_recheck(start, out, false, offset, false);
+	return relmap_terminal_recheck(start, out, false, offset, RELMAP_TERMINAL_SEGMENT);
 }
 
 bool
 cluster_cold_relmap_pending_terminal_recheck_segment_v1(const struct ClusterRecoveryStartV1 *start,
 	uint32 offset, ClusterColdRelmapTerminalCheckV1 *out)
 {
-	return relmap_terminal_recheck(start, out, true, offset, false);
+	return relmap_terminal_recheck(start, out, true, offset, RELMAP_TERMINAL_SEGMENT);
+}
+
+bool
+cluster_cold_relmap_pending_terminal_recheck_segment_v2(const struct ClusterRecoveryStartV1 *start,
+	uint32 offset, ClusterColdRelmapTerminalPageV2 *out)
+{
+	return relmap_terminal_recheck(start, out, true, offset, RELMAP_TERMINAL_SEGMENT_WITH_FILES);
 }
 
 #endif
