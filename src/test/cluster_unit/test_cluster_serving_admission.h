@@ -147,6 +147,17 @@ UT_TEST(test_recovered_open_inputs_require_matched_durable_record_and_current_cu
 	test_serving_tick();
 	UT_ASSERT(cluster_semantic_recovery_open_input_v1(&input));
 	UT_ASSERT(!memcmp(&input, &saved, sizeof(input)));
+	test_serving_owner_wait = false;
+	test_serving_tick();
+	UT_ASSERT(!cluster_semantic_recovery_open_input_v1(&input));
+	UT_ASSERT(!memcmp(&input, &saved, sizeof(input)));
+	test_serving_tick();
+	UT_ASSERT(!cluster_semantic_recovery_open_input_v1(&input));
+	test_serving_owner_wait = true;
+	test_serving_tick();
+	UT_ASSERT(cluster_semantic_recovery_open_input_v1(&input));
+	UT_ASSERT(input.publication_seq > saved.publication_seq);
+	saved = input;
 	test_resource_x_gate_snapshot.freeze_generation++;
 	UT_ASSERT(!cluster_semantic_recovery_open_input_v1(&input));
 	UT_ASSERT(!memcmp(&input, &saved, sizeof(input)));

@@ -760,14 +760,18 @@ UT_TEST(peer_open_can_only_carry_its_own_completed_slot)
 	peer.owner = &obs;
 	peer.boot = obs.owner.owner_boot;
 	peer.table = start_table_view.table_generation;
+	UT_ASSERT(cluster_recovery_checkpoint_open_before_current_locked_v4(&obs, peer.table));
+	UT_ASSERT_EQ(slot->service_table_generation, peer.table);
 	lent_peer_service = &peer;
 	copy = peer;
 	UT_ASSERT(!cluster_recovery_checkpoint_accept_peer_open_locked_v4(&copy));
 	obs.slot_generation++;
+	UT_ASSERT(!cluster_recovery_checkpoint_open_before_current_locked_v4(&obs, peer.table));
 	UT_ASSERT(!cluster_recovery_checkpoint_accept_peer_open_locked_v4(&peer));
 	obs.slot_generation--;
 	service = slot->ctrc_service_generation;
 	slot->ctrc_service_generation = 0;
+	UT_ASSERT(!cluster_recovery_checkpoint_open_before_current_locked_v4(&obs, peer.table));
 	UT_ASSERT(!cluster_recovery_checkpoint_accept_peer_open_locked_v4(&peer));
 	UT_ASSERT_EQ(slot->service_table_generation, peer.table);
 	slot->ctrc_service_generation = service;
@@ -792,6 +796,17 @@ UT_TEST(open_carry_requires_original_slot_service_and_exact_lent_delta)
 	delta.slot = cluster_recovery_checkpoint_open_slot_v4(scope, sequence, delta.service, delta.table);
 	UT_ASSERT_NE(delta.slot, 0);
 	delta.boot = scope->owner.owner_boot;
+
+	/* A polling retry owns a new scope and CF grant. It still has to find
+	 * the original live slot and its service at the predecessor table. */
+	cluster_recovery_checkpoint_end_v1(&scope);
+	start_table_cf_held = false;
+	UT_ASSERT(cluster_recovery_checkpoint_begin_v1(&scope));
+	start_table_cf_held = true;
+	start_table_acquires++;
+	UT_ASSERT_EQ(cluster_recovery_checkpoint_open_slot_v4(scope, sequence, delta.service, delta.table), 0);
+	UT_ASSERT_EQ(cluster_recovery_checkpoint_open_slot_v4(scope, cluster_cf_attempt_sequence(),
+		delta.service, delta.table), delta.slot);
 	lent_service_delta = &delta;
 	copy = delta;
 	UT_ASSERT(!cluster_recovery_checkpoint_accept_open_locked_v4(scope, &copy));

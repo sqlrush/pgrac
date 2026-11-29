@@ -4,6 +4,7 @@
 #define cluster_recovery_checkpoint_accept_open_locked_v4 test_native_service_accept
 #define cluster_control_root_peer_open_lending_v4 test_native_peer_lending
 #define cluster_recovery_checkpoint_accept_peer_open_locked_v4 test_native_peer_slot
+#define cluster_recovery_checkpoint_open_before_current_locked_v4 test_native_before_slot
 #define TEST_CONTROL_RELMAP_CONSUMER 1
 #include "test_cluster_control_relmap_selection.c"
 #include "cluster/cluster_control_native_files.h"
@@ -145,11 +146,17 @@ test_native_service_accept(const struct ClusterRecoveryCheckpointScopeV1 *scope,
 
 static const ClusterPeerRecoveredOpenV4 *lent_peer;
 bool test_native_peer_lending(const ClusterPeerRecoveredOpenV4 *p) { return p && p == lent_peer; }
+bool test_native_before_slot(const ClusterRecoveryCheckpointObservationV1 *owner, uint64 table)
+{
+	return lent_peer && owner == lent_peer->owner && table == lent_peer->table && open_slot_accept;
+}
 bool test_native_peer_slot(const ClusterPeerRecoveredOpenV4 *p) { return open_slot_accept && p == lent_peer; }
 
 UT_TEST(independent_peer_bank_requires_original_primary_slot_and_drained_borrows)
 {
 	ClusterPeerRecoveredOpenV4 p = {0};
+	ClusterRecoveryCheckpointObservationV1 owner = {0};
+	BackendType original_actor = MyBackendType;
 	ClusterControlNativeTableInfoV2 info;
 	ClusterControlNativeFileBorrowV2 borrow = {0};
 	ClusterControlFileKeyV2 k = key(0);
@@ -171,15 +178,28 @@ UT_TEST(independent_peer_bank_requires_original_primary_slot_and_drained_borrows
 	memcpy(p.previous.primary_sha256, native_files->banks[native_files->active].primary_sha256, 32);
 	UT_ASSERT(memcmp(p.previous.primary_sha256, (uint8[32]){0}, 32));
 	lent_peer = &p;
+	p.owner = &owner;
+	owner.owner.owner_boot = p.boot;
+	MyBackendType = B_LMON;
+	UT_ASSERT_EQ(cluster_node_id, 0);
+	open_slot_accept = true;
+	UT_ASSERT(cluster_control_native_files_open_before_current_v4(&p.before, p.previous.primary_sha256, p.table, &owner));
+	owner.owner.owner_boot++;
+	UT_ASSERT(!cluster_control_native_files_open_before_current_v4(&p.before, p.previous.primary_sha256, p.table, &owner));
+	owner.owner.owner_boot--;
 	open_slot_accept = false;
+	UT_ASSERT(!cluster_control_native_files_open_before_current_v4(&p.before, p.previous.primary_sha256, p.table, &owner));
 	UT_ASSERT(!cluster_control_native_files_accept_peer_open_v4(&p));
 	open_slot_accept = true;
 	p.previous.primary_sha256[0] ^= 1;
+	UT_ASSERT(!cluster_control_native_files_open_before_current_v4(&p.before, p.previous.primary_sha256, p.table, &owner));
 	UT_ASSERT(!cluster_control_native_files_accept_peer_open_v4(&p));
 	p.previous.primary_sha256[0] ^= 1;
 	UT_ASSERT(cluster_control_native_file_acquire_v2(&k, &borrow));
 	UT_ASSERT(!cluster_control_native_files_accept_peer_open_v4(&p));
+	UT_ASSERT(!cluster_control_native_files_open_before_current_v4(&p.before, p.previous.primary_sha256, p.table, &owner));
 	UT_ASSERT(cluster_control_native_file_release_v2(&borrow));
+	MyBackendType = original_actor;
 	UT_ASSERT(cluster_control_native_files_accept_peer_open_v4(&p));
 	UT_ASSERT(!cluster_control_native_files_accept_peer_open_v4(&p));
 	UT_ASSERT(cluster_control_native_files_info_v2(&info));

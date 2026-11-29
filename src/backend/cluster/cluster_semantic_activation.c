@@ -15210,7 +15210,7 @@ semantic_serving_lmon_tick(void)
 	ClusterSemanticActivationReadCompletion completion;
 	ClusterControlRootFileToken token = { 0 };
 	ClusterControlRootResult result;
-	bool current;
+	bool current, owner_wait = false;
 
 	if (!IsUnderPostmaster || !AmLmonProcess() || !cluster_shared_config
 		|| SemanticServingReady == NULL || SemanticActivationUtilityMailbox == NULL)
@@ -15268,12 +15268,15 @@ semantic_serving_lmon_tick(void)
 		return false;
 	}
 	semantic_serving.polling = true;
-	result = cluster_control_root_v3_serving_poll(&semantic_serving.open, semantic_serving.root,
-												  &token);
-	if (result == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT && cluster_node_id == 0
-		&& !SemanticServingReady->pending_open.record_generation
-		&& semantic_serving_cut_read(&after) && !memcmp(&cut, &after, sizeof(cut)))
-		semantic_serving_publish(&cut, NULL);
+	result = cluster_control_root_serving_poll_owner_wait(&semantic_serving.open, semantic_serving.root,
+												  &token, &owner_wait);
+	if (result == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT && cluster_node_id == 0) {
+		if (owner_wait && semantic_serving_cut_read(&after) && !memcmp(&cut, &after, sizeof(cut))) {
+			if (!SemanticServingReady->pending_open.record_generation)
+				semantic_serving_publish(&cut, NULL);
+		} else if (SemanticServingReady->pending_open.record_generation)
+			semantic_serving_publish(NULL, NULL);
+	}
 	if (result == CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE
 		|| result == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT
 		|| result == CLUSTER_CONTROL_ROOT_STALE_TOKEN

@@ -5240,6 +5240,7 @@ typedef struct ServingCut {
 
 typedef struct ServingPublication {
 	bool pending;
+	bool owner_wait;
 	LOCKMODE mode;
 	uint64 cookie;
 	ServingCut cut;
@@ -5268,7 +5269,9 @@ serving_debt_observer_current(const ControlRootImage *root)
 	LOCKMODE mode = cluster_node_id == 0 ? ExclusiveLock : ShareLock;
 
 	return MyBackendType == B_LMON && !CritSectionCount
-		&& root->header.v2.database_state == CLUSTER_CONTROL_ROOT_DATABASE_OPEN
+		&& (root->header.v2.database_state == CLUSTER_CONTROL_ROOT_DATABASE_OPEN
+			|| (cluster_node_id == 0 && serving_publication.cut.recovery_owner_valid
+				&& root->header.v2.database_state == CLUSTER_CONTROL_ROOT_DATABASE_RECOVERING))
 		&& cluster_cf_held_by(mode, &serving_caller) && cluster_cf_held_is_clusterwide(mode);
 }
 
@@ -5483,7 +5486,7 @@ serving_root_read(ServingPublication *pending, const uint8 storage_uuid[16],
 			ClusterControlNativeTableInfoV2 local;
 			ClusterPeerRecoveredOpenV4 peer = {0};
 
-			if (!cluster_node_id || !pending->cut.recovery_owner_valid
+			if (!pending->cut.recovery_owner_valid
 				|| bytes_are_zero(previous.primary_sha256, sizeof(previous.primary_sha256))
 				|| !cluster_control_native_files_info_v2(&local)
 				|| local.mode != CLUSTER_NATIVE_FILES_MANAGED_V2 || local.borrowed
@@ -5505,7 +5508,9 @@ serving_root_read(ServingPublication *pending, const uint8 storage_uuid[16],
 			if (pending->peer.table && memcmp(&pending->peer, &peer, sizeof(peer)))
 				return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
 			pending->peer = peer;
-			generation = local.table_generation + 1;
+			generation = local.table_generation;
+			if (root->header.v2.database_state == CLUSTER_CONTROL_ROOT_DATABASE_OPEN)
+				generation++;
 		} else if (pending->peer.table)
 			return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
 		if (pending->table_generation
@@ -5539,6 +5544,16 @@ serving_root_read(ServingPublication *pending, const uint8 storage_uuid[16],
 	return CLUSTER_CONTROL_ROOT_OK_PRIMARY;
 }
 
+static bool
+serving_open_before_current(const ServingPublication *p)
+{
+	if (p->peer.table)
+		return cluster_control_native_files_open_before_current_v4(&p->peer.before,
+			p->peer.previous.primary_sha256, p->peer.table, &p->cut.recovery_owner);
+	return cluster_control_native_files_open_before_current_v4(&p->table_reference,
+		p->selected.image_sha256, p->table_generation, &p->cut.recovery_owner);
+}
+
 static ClusterControlRootResult
 serving_publish_locked(ServingPublication *pending)
 {
@@ -5565,7 +5580,8 @@ serving_publish_locked(ServingPublication *pending)
 		/* A managed OPEN needs a new immutable control registration. Wait
 		 * for its owner just as a peer waits for the legacy coordinator. */
 		if (cluster_node_id != 0
-			|| before.format_version == CLUSTER_RECOVERY_CONTROL_ROOT_HEADER_VERSION) {
+			|| (before.format_version == CLUSTER_RECOVERY_CONTROL_ROOT_HEADER_VERSION
+				&& !pending->cut.recovery_owner_valid)) {
 			result = CLUSTER_CONTROL_ROOT_RECONFIG_WAIT;
 			goto done;
 		}
@@ -5586,6 +5602,16 @@ serving_publish_locked(ServingPublication *pending)
 		goto done;
 	if (memcmp(&now, &pending->cut, sizeof(now)) != 0) {
 		result = CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+		goto done;
+	}
+	/* Both physical selections and member checkpoints match. A managed
+	 * coordinator with BEFORE still installed can now ask its checkpointer
+	 * to publish (or finish) OPEN. LMON never installs the bank here. */
+	if (cluster_node_id == 0 && before.format_version == CLUSTER_RECOVERY_CONTROL_ROOT_HEADER_VERSION
+		&& (base->header.v2.database_state != CLUSTER_CONTROL_ROOT_DATABASE_OPEN || pending->peer.table)) {
+		pending->selected = before;
+		pending->owner_wait = pending->cut.recovery_owner_valid && serving_open_before_current(pending);
+		result = CLUSTER_CONTROL_ROOT_RECONFIG_WAIT;
 		goto done;
 	}
 	*next = *base;
@@ -5648,7 +5674,7 @@ done:
 
 static ClusterControlRootResult
 serving_finish(const ClusterSemanticActivationRecord *open, const uint8 *descriptor,
-			   ClusterControlRootFileToken *out)
+			   ClusterControlRootFileToken *out, bool *owner_wait)
 {
 	ServingPublication *pending = &serving_publication;
 	ServingCut now;
@@ -5661,6 +5687,10 @@ serving_finish(const ClusterSemanticActivationRecord *open, const uint8 *descrip
 	} else if (memcmp(open, &pending->open, sizeof(*open)) == 0
 			   && memcmp(descriptor, pending->descriptor, sizeof(pending->descriptor)) == 0) {
 		result = pending->result;
+		if (owner_wait && pending->owner_wait && result == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT) {
+			*owner_wait = serving_cut_read(open, descriptor, &now) == CLUSTER_CONTROL_ROOT_OK_PRIMARY
+				&& !memcmp(&now, &pending->cut, sizeof(now)) && serving_open_before_current(pending);
+		}
 		if (result == CLUSTER_CONTROL_ROOT_OK_PRIMARY) {
 			result = serving_cut_read(open, descriptor, &now);
 			if (result == CLUSTER_CONTROL_ROOT_OK_PRIMARY) {
@@ -5681,8 +5711,8 @@ serving_finish(const ClusterSemanticActivationRecord *open, const uint8 *descrip
 }
 
 ClusterControlRootResult
-cluster_control_root_v3_serving_poll(const ClusterSemanticActivationRecord *open,
-									 const uint8 *root_descriptor, ClusterControlRootFileToken *out)
+cluster_control_root_serving_poll_owner_wait(const ClusterSemanticActivationRecord *open,
+	const uint8 *root_descriptor, ClusterControlRootFileToken *out, bool *owner_wait)
 {
 	ServingPublication *pending = &serving_publication;
 	ClusterControlRootResult result = CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE;
@@ -5690,6 +5720,12 @@ cluster_control_root_v3_serving_poll(const ClusterSemanticActivationRecord *open
 	MemoryContext context;
 	LOCKMODE mode = cluster_node_id == 0 ? ExclusiveLock : ShareLock;
 
+	if (owner_wait && (history_ranges_overlap(owner_wait, sizeof(*owner_wait), open, sizeof(*open))
+		|| history_ranges_overlap(owner_wait, sizeof(*owner_wait), root_descriptor, CLUSTER_UNDO_ROOT_DESCRIPTOR_BYTES)
+		|| history_ranges_overlap(owner_wait, sizeof(*owner_wait), out, sizeof(*out))))
+		return CLUSTER_CONTROL_ROOT_INVALID_ARGUMENT;
+	if (owner_wait)
+		*owner_wait = false;
 	if (history_ranges_overlap(open, sizeof(*open), out, sizeof(*out))
 		|| history_ranges_overlap(root_descriptor, CLUSTER_UNDO_ROOT_DESCRIPTOR_BYTES, out,
 								  sizeof(*out)))
@@ -5711,7 +5747,7 @@ cluster_control_root_v3_serving_poll(const ClusterSemanticActivationRecord *open
 	{
 		cluster_cf_retirement_poll();
 		if (pending->pending)
-			result = serving_finish(open, root_descriptor, out);
+			result = serving_finish(open, root_descriptor, out, owner_wait);
 		else if (!cluster_cf_held(mode == ExclusiveLock ? ShareLock : ExclusiveLock)
 				 && (!cluster_cf_held(mode)
 					 || cluster_cf_acquire_pending_owned(mode, &serving_caller))
@@ -5725,7 +5761,7 @@ cluster_control_root_v3_serving_poll(const ClusterSemanticActivationRecord *open
 								  : serving_publish_locked(pending);
 			pending->pending = true;
 			(void)cluster_cf_unlock_owned(mode, &serving_caller);
-			result = serving_finish(open, root_descriptor, out);
+			result = serving_finish(open, root_descriptor, out, owner_wait);
 		}
 	}
 	PG_CATCH();
@@ -5739,6 +5775,13 @@ cluster_control_root_v3_serving_poll(const ClusterSemanticActivationRecord *open
 	MemoryContextSwitchTo(caller);
 	MemoryContextDelete(context);
 	return result;
+}
+
+ClusterControlRootResult
+cluster_control_root_v3_serving_poll(const ClusterSemanticActivationRecord *open,
+									 const uint8 *root_descriptor, ClusterControlRootFileToken *out)
+{
+	return cluster_control_root_serving_poll_owner_wait(open, root_descriptor, out, NULL);
 }
 
 void
@@ -14973,12 +15016,25 @@ recovered_open_publish(const struct ClusterRecoveryCheckpointScopeV1 *scope, Clu
 		live = recovered_open_reread(s, w);
 	}
 	if (!live || !fsync_parent_global() || !serving_managed_open_pair_current(live)
-		|| !recovered_open_current(scope, live, &c->delta.after, &w->member, NULL))
+		|| !recovered_open_current(scope, live, &c->delta.after, &w->member,
+			landed && !c->complete ? &c->inputs.semantic.publication_seq : NULL))
 		return CLUSTER_CONTROL_ROOT_POSTREAD_FAILED;
 	if (!c->complete) {
-		open_lent = &c->delta;
-		c->complete = cluster_control_native_files_accept_open_v4(scope, open_lent);
-		open_lent = NULL;
+		/* Serialize the final memory handoff with withdrawal, just as for
+		 * the primary rename. All filesystem checks precede this lock. */
+		if (!cluster_semantic_recovery_open_lock_v1(&c->inputs.semantic))
+			return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+		PG_TRY();
+		{
+			open_lent = &c->delta;
+			c->complete = cluster_control_native_files_accept_open_v4(scope, open_lent);
+		}
+		PG_FINALLY();
+		{
+			open_lent = NULL;
+			cluster_semantic_recovery_open_unlock_v1();
+		}
+		PG_END_TRY();
 	}
 	return c->complete ? CLUSTER_CONTROL_ROOT_OK_PRIMARY : CLUSTER_CONTROL_ROOT_RECONFIG_WAIT;
 }
@@ -15112,12 +15168,18 @@ control_read_managed_root_locked(const uint8 uuid[16], uint64 system, Size budge
 				if (reference && (!serving_managed_open_pair_current(selection)
 					|| !cluster_control_root_relmap_selection_reference_v4(selection, &selected_reference)))
 					result = CLUSTER_CONTROL_ROOT_STALE_TOKEN;
-				else if (previous && w->root.header.v2.database_state == CLUSTER_CONTROL_ROOT_DATABASE_OPEN) {
+				else if (previous) {
 					const uint8 *backup = w->pair + CLUSTER_RECOVERY_CONTROL_ROOT_FILE_BYTES;
 					uint32 state = read_u32_le(backup + 196);
+					/* Between the two renames the backup is an exact copy
+					 * of the still-selected primary. Only the coordinator
+					 * may use that pair to renew its original owner wait. */
+					bool middle = cluster_node_id == 0 && serving_publication.cut.recovery_owner_valid
+						&& !memcmp(w->pair, backup, CLUSTER_RECOVERY_CONTROL_ROOT_FILE_BYTES);
 
-					if (state == CLUSTER_CONTROL_ROOT_DATABASE_RECOVERING ||
-						state == CLUSTER_CONTROL_ROOT_DATABASE_MOUNTED) {
+					if ((w->root.header.v2.database_state == CLUSTER_CONTROL_ROOT_DATABASE_OPEN || middle)
+						&& (state == CLUSTER_CONTROL_ROOT_DATABASE_RECOVERING ||
+							state == CLUSTER_CONTROL_ROOT_DATABASE_MOUNTED)) {
 						memcpy(predecessor.registry_reference, backup + CLUSTER_RECOVERY_CONTROL_ROOT_REGISTRY_OFFSET,
 							   sizeof(predecessor.registry_reference));
 						if (!control_root_sha256(backup, CLUSTER_RECOVERY_CONTROL_ROOT_FILE_BYTES,

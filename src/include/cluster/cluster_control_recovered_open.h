@@ -24,6 +24,11 @@ typedef struct ClusterPeerRecoveredOpenV4 {
 	uint64 boot, table;
 	const struct ClusterRecoveryCheckpointObservationV1 *owner;
 } ClusterPeerRecoveredOpenV4;
+extern bool cluster_control_native_files_open_before_current_v4(
+	const ClusterControlRelmapReferenceV2 *before, const uint8 primary_sha256[32], uint64 table,
+	const struct ClusterRecoveryCheckpointObservationV1 *owner);
+extern bool cluster_recovery_checkpoint_open_before_current_locked_v4(
+	const struct ClusterRecoveryCheckpointObservationV1 *owner, uint64 table);
 extern bool cluster_control_root_native_primary_v4(ClusterControlRelmapSelectionV2 *, uint8 sha[32]);
 extern bool cluster_control_root_peer_open_lending_v4(const ClusterPeerRecoveredOpenV4 *);
 extern bool cluster_control_native_files_accept_peer_open_v4(const ClusterPeerRecoveredOpenV4 *);

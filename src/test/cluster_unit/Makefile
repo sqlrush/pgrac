@@ -17825,3 +17825,12 @@ clean-start-real-debt-readback:
 check: check_recovered_start_open
 check_recovered_start_open: test_cluster_cold_tx_start test_cluster_r4_activation_fsm test_cluster_start_real_debt_readback
 	python3 $(srcdir)/check_recovered_start_open.py
+
+# Link the real LMON polling and publication decision to the physical ROOT fixture.
+test_cluster_control_root: test_control_serving_lmon_owner.inc test_control_serving_lifecycle.inc
+test_control_serving_lmon_owner.inc: $(CLUSTER_SEMANTIC_ACTIVATION_C) extract_control_serving_lmon.py extract_vacuum_mx_fixture.py
+	python3 -B $(srcdir)/extract_control_serving_lmon.py $< > $@.tmp && mv $@.tmp $@
+clean: clean-control-serving-lmon
+.PHONY: clean-control-serving-lmon
+clean-control-serving-lmon:
+	rm -f test_control_serving_lmon_owner.inc test_control_serving_lmon_owner.inc.tmp

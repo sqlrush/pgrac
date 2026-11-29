@@ -14,6 +14,7 @@
 #include "cluster/cluster_ic_envelope.h"
 #include "cluster/cluster_lmon.h"
 #include "cluster/cluster_recovery_plan.h"
+#include "cluster/cluster_control_root_prepared.h"
 #include "cluster/cluster_semantic_activation.h"
 #include "port/pg_crc32c.h"
 #include "storage/proc.h"
@@ -113,6 +114,23 @@ cluster_control_root_v3_serving_poll(
 	const ClusterSemanticActivationRecord *open pg_attribute_unused(),
 	const uint8 descriptor[CLUSTER_UNDO_ROOT_DESCRIPTOR_BYTES] pg_attribute_unused(),
 	ClusterControlRootFileToken *out pg_attribute_unused())
+{
+	abort();
+}
+ClusterControlRootResult
+cluster_control_root_serving_poll_owner_wait(const ClusterSemanticActivationRecord *open, const uint8 *root,
+											ClusterControlRootFileToken *out, bool *owner_wait)
+{
+	abort();
+}
+ClusterControlRootResult
+cluster_control_root_prepared_job_poll_v1(ClusterControlRootPreparedWorkV1 *work, ClusterControlRootFileToken *out)
+{
+	abort();
+}
+
+bool
+cluster_control_root_prepared_job_identity_current_v1(const ClusterControlRootPreparedWorkV1 *work)
 {
 	abort();
 }

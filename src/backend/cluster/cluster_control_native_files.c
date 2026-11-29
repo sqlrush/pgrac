@@ -5,6 +5,7 @@
 #include "storage/spin.h"
 #include "storage/lwlock.h"
 #include "cluster/cluster_control_recovered_open.h"
+#include "cluster/cluster_recovery_plan.h"
 #include "cluster/cluster_control_registry_batch.h"
 #include "cluster/cluster_cf_enqueue.h"
 #include "cluster/cluster_recovery_format.h"
@@ -825,6 +826,29 @@ cluster_control_native_files_accept_open_v4(const struct ClusterRecoveryCheckpoi
 	}
 	SpinLockRelease(&native_files->lock);
 	return accepted;
+}
+
+/* The coordinator LMON only observes the predecessor. The checkpointer
+ * remains responsible for installing the bank and advancing the slot. */
+bool
+cluster_control_native_files_open_before_current_v4(const ClusterControlRelmapReferenceV2 *before,
+	const uint8 primary_sha256[32], uint64 table, const ClusterRecoveryCheckpointObservationV1 *owner)
+{
+	NativeFileBank *bank;
+	bool current;
+
+	if (MyBackendType != B_LMON || cluster_node_id != 0 || !native_files || !before || !primary_sha256 || !owner)
+		return false;
+	SpinLockAcquire(&native_files->lock);
+	bank = &native_files->banks[native_files->active];
+	current = !native_files->publishing && !native_files->borrowed
+		&& bank->info.mode == CLUSTER_NATIVE_FILES_MANAGED_V2
+		&& bank->info.startup_generation == owner->owner.owner_boot && bank->info.table_generation == table
+		&& !memcmp(&bank->info.control, before, sizeof(*before))
+		&& !memcmp(bank->primary_sha256, primary_sha256, sizeof(bank->primary_sha256))
+		&& cluster_recovery_checkpoint_open_before_current_locked_v4(owner, table);
+	SpinLockRelease(&native_files->lock);
+	return current;
 }
 
 bool

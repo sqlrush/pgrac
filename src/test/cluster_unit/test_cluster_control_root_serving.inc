@@ -311,9 +311,21 @@ static unsigned recovered_stage_reads, recovered_stage_drift;
 static unsigned recovered_stage_service_reads, recovered_stage_service_drift;
 static ClusterSemanticRecoveryOpenV1 recovered_stage_semantic;
 
+#ifdef TEST_CONTROL_ROOT_SERVING_TABLE
+static bool serving_lmon_connected;
+static bool serving_lmon_locked;
+static bool serving_lmon_input(ClusterSemanticRecoveryOpenV1 *out);
+static bool serving_lmon_lock(const ClusterSemanticRecoveryOpenV1 *expected);
+static void serving_lmon_unlock(void);
+#endif
+
 bool
 cluster_semantic_recovery_open_input_v1(ClusterSemanticRecoveryOpenV1 *out)
 {
+#ifdef TEST_CONTROL_ROOT_SERVING_TABLE
+	if (serving_lmon_connected)
+		return serving_lmon_input(out);
+#endif
 	if (!recovered_stage_semantic.publication_seq)
 		return false;
 	*out = recovered_stage_semantic;
@@ -345,6 +357,16 @@ cluster_recovery_checkpoint_open_slot_v4(const struct ClusterRecoveryCheckpointS
 #ifdef TEST_CONTROL_ROOT_SERVING_TABLE
 static uint8 serving_peer_primary_sha256[32];
 bool
+cluster_control_native_files_open_before_current_v4(const ClusterControlRelmapReferenceV2 *before,
+	const uint8 primary_sha256[32], uint64 table, const ClusterRecoveryCheckpointObservationV1 *owner)
+{
+	return cluster_node_id == 0 && MyBackendType == B_LMON && recovered_stage_service
+		&& table == serving_table_generation && !memcmp(before, &serving_table_reference, sizeof(*before))
+		&& !memcmp(primary_sha256, serving_peer_primary_sha256, 32)
+		&& !memcmp(owner, &serving_recovery_owner, sizeof(*owner));
+}
+
+bool
 cluster_control_native_files_accept_peer_open_v4(const ClusterPeerRecoveredOpenV4 *peer)
 {
 	if (!cluster_control_root_peer_open_lending_v4(peer) || cluster_node_id != 3
@@ -362,6 +384,8 @@ bool
 cluster_control_native_files_accept_open_v4(const struct ClusterRecoveryCheckpointScopeV1 *scope,
 										  const ClusterRecoveredOpenDeltaV4 *d)
 {
+	if (serving_lmon_connected)
+		UT_ASSERT(serving_lmon_locked);
 	if (!cluster_control_root_open_lending_v4(d) || d->table != serving_table_generation
 		|| memcmp(&serving_table_reference, &d->before, sizeof(d->before)))
 		return false;
@@ -425,11 +449,21 @@ recovered_open_setup(const ControlRootImage *root, ClusterControlRelmapSelection
 bool
 cluster_semantic_recovery_open_lock_v1(const ClusterSemanticRecoveryOpenV1 *expected)
 {
+#ifdef TEST_CONTROL_ROOT_SERVING_TABLE
+	if (serving_lmon_connected)
+		return serving_lmon_lock(expected);
+#endif
 	return recovered_stage_semantic.publication_seq
 		&& !memcmp(expected, &recovered_stage_semantic, sizeof(*expected));
 }
 
-void cluster_semantic_recovery_open_unlock_v1(void) {}
+void cluster_semantic_recovery_open_unlock_v1(void)
+{
+#ifdef TEST_CONTROL_ROOT_SERVING_TABLE
+	if (serving_lmon_connected)
+		serving_lmon_unlock();
+#endif
+}
 
 static bool serving_withdrawn_at_sync;
 
@@ -537,19 +571,18 @@ UT_TEST(test_checkpointer_publishes_first_managed_open_and_resumes_exact_pair)
 			writes = test_durable_rename_calls;
 			if (fault == 5)
 				serving_table_reference.root_pair_sha256[0] ^= 1;
-			else
+			else {
 				recovered_stage_semantic.publication_seq += 2;
+				serving_registry_generation++;
+			}
 			UT_ASSERT_NE(cluster_control_root_publish_recovered_open_locked_v4(scope, s), 0);
 			UT_ASSERT_EQ(serving_table_generation, 1);
 			UT_ASSERT_EQ(test_durable_rename_calls, writes);
 			if (fault == 5)
 				serving_table_reference.root_pair_sha256[0] ^= 1;
-			else {
-				/* The primary is already OPEN. A later publication cannot adopt
-				 * its old service slot; preserve the landed files for recovery. */
-				cluster_control_root_relmap_selection_destroy_v4(&s);
-				continue;
-			}
+			else
+				/* Only the original slot can finish under the renewed cut. */
+				serving_registry_generation--;
 		}
 		UT_ASSERT_EQ(cluster_control_root_publish_recovered_open_locked_v4(scope, s), 0);
 		cluster_control_root_relmap_selection_destroy_v4(&s);

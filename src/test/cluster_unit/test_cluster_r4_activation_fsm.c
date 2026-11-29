@@ -141,6 +141,7 @@ static ClusterICControlIngress test_rebind_dispatch_ingress;
 static bool test_serving_formation_valid;
 static uint64 test_serving_formation;
 static ClusterControlRootResult test_serving_result;
+static bool test_serving_owner_wait;
 static ClusterControlRootFileToken test_serving_token;
 static unsigned test_serving_calls, test_serving_cancels;
 static ClusterSemanticActivationRecord test_serving_open;
@@ -1099,6 +1100,14 @@ cluster_control_root_v3_serving_poll(const ClusterSemanticActivationRecord *open
 		*out = test_serving_token;
 	return test_serving_result;
 }
+ClusterControlRootResult
+cluster_control_root_serving_poll_owner_wait(const ClusterSemanticActivationRecord *open, const uint8 *root,
+											ClusterControlRootFileToken *out, bool *owner_wait)
+{
+	ClusterControlRootResult result = cluster_control_root_v3_serving_poll(open, root, out);
+	*owner_wait = result == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT && test_serving_owner_wait;
+	return result;
+}
 void
 cluster_control_root_v3_serving_cancel(void)
 {
@@ -1533,6 +1542,7 @@ test_gate_reset(void)
 	test_serving_formation_valid = false;
 	test_serving_formation = 2;
 	test_serving_result = CLUSTER_CONTROL_ROOT_RECONFIG_WAIT;
+	test_serving_owner_wait = true;
 	test_serving_calls = test_serving_cancels = 0;
 	test_serving_hook = NULL;
 	memset(&test_serving_token, 0, sizeof(test_serving_token));

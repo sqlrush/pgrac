@@ -25469,7 +25469,8 @@ UT_TEST(test_wal_inputs_cold_selection_and_pin_lifetime_are_exact)
 #include "test_cluster_control_catalog.inc"
 #include "test_cluster_control_root_serving.inc"
 #ifdef TEST_CONTROL_ROOT_SERVING_TABLE
-#define CONTROL_OPEN_DUTY_TESTS 4
+#include "test_control_serving_lifecycle.inc"
+#define CONTROL_OPEN_DUTY_TESTS 6
 #else
 #define CONTROL_OPEN_DUTY_TESTS 0
 #endif
@@ -27381,6 +27382,8 @@ main(int argc, char **argv)
 		UT_RUN(test_open_same_slot_recovers_at_new_semantic_sequence_before_backup);
 		UT_RUN(test_checkpointer_publishes_first_managed_open_and_resumes_exact_pair);
 #ifdef TEST_CONTROL_ROOT_SERVING_TABLE
+		UT_RUN(test_lmon_first_debt_open_from_empty_pending);
+		UT_RUN(test_lmon_recovers_original_slot_after_landed_withdrawal);
 		UT_RUN(test_checkpointer_idle_duty_uses_ordinary_cf_and_releases_it_before_return);
 		UT_RUN(test_checkpointer_observes_only_terminal_debt_before_service);
 		UT_RUN(test_checkpointer_checks_committed_debt_member_anchors_before_open);
@@ -27791,6 +27794,8 @@ main(int argc, char **argv)
 	UT_RUN(test_open_same_slot_recovers_at_new_semantic_sequence_before_backup);
 	UT_RUN(test_checkpointer_publishes_first_managed_open_and_resumes_exact_pair);
 #ifdef TEST_CONTROL_ROOT_SERVING_TABLE
+	UT_RUN(test_lmon_first_debt_open_from_empty_pending);
+	UT_RUN(test_lmon_recovers_original_slot_after_landed_withdrawal);
 	UT_RUN(test_checkpointer_idle_duty_uses_ordinary_cf_and_releases_it_before_return);
 	UT_RUN(test_checkpointer_observes_only_terminal_debt_before_service);
 	UT_RUN(test_checkpointer_checks_committed_debt_member_anchors_before_open);

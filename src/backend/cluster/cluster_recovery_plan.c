@@ -1667,27 +1667,40 @@ cluster_recovery_checkpoint_accept_open_locked_v4(const struct ClusterRecoveryCh
 
 /* LMON carries only its local existing completed service. Hold the native
  * bank lock before the slot lock, exactly as on the publishing instance. */
-bool
-cluster_recovery_checkpoint_accept_peer_open_locked_v4(const ClusterPeerRecoveredOpenV4 *peer)
+static bool
+checkpoint_lmon_open_slot(const ClusterRecoveryCheckpointObservationV1 *obs, uint64 table,
+						  bool advance)
 {
 	ClusterRecoveryCheckpointSlotV1 *slot;
-	const ClusterRecoveryCheckpointObservationV1 *obs;
 	bool same;
 
-	if (!cluster_control_root_peer_open_lending_v4(peer) || !cluster_recovery_plan_shmem
-		|| !(obs = peer->owner) || obs->owner.owner_boot != peer->boot)
+	if (!cluster_recovery_plan_shmem || !obs || !table || table >= UINT64_MAX - 1)
 		return false;
 	slot = &cluster_recovery_plan_shmem->checkpoint_owner;
 	SpinLockAcquire(&slot->lock);
-	same = slot->service_table_generation == peer->table && slot->ctrc_service_generation
+	same = slot->service_table_generation == table && slot->ctrc_service_generation
 		&& slot->ctrc_service_generation == slot->ctrc_result.result_generation
 		&& recovery_service_results_complete(&slot->tx_result, &slot->ctrc_result)
 		&& recovery_service_slot_same(slot, obs->slot_generation, &obs->owner,
 									 &slot->tx_result, &slot->ctrc_result);
-	if (same)
-		slot->service_table_generation = peer->table + 1;
+	if (same && advance)
+		slot->service_table_generation = table + 1;
 	SpinLockRelease(&slot->lock);
 	return same;
+}
+
+bool
+cluster_recovery_checkpoint_open_before_current_locked_v4(const ClusterRecoveryCheckpointObservationV1 *owner,
+														 uint64 table)
+{
+	return MyBackendType == B_LMON && cluster_node_id == 0 && checkpoint_lmon_open_slot(owner, table, false);
+}
+
+bool
+cluster_recovery_checkpoint_accept_peer_open_locked_v4(const ClusterPeerRecoveredOpenV4 *peer)
+{
+	return cluster_control_root_peer_open_lending_v4(peer) && peer->owner
+		&& peer->owner->owner.owner_boot == peer->boot && checkpoint_lmon_open_slot(peer->owner, peer->table, true);
 }
 
 uint64
