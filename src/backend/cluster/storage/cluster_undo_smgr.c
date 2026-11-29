@@ -740,6 +740,70 @@ cluster_undo_smgr_owner_header_file(ClusterUndoPathIntent intent, uint32 segment
 	return reject_header_fd(fd);
 }
 
+/* Compare the held directory to the selected name on both sides of the
+ * leaf lookup. An absent ancestor or a dangling leaf symlink is not ENOENT
+ * for a missing segment in this directory. */
+static bool
+inventory_directory_matches(const char *path, const struct stat *held)
+{
+	struct stat named;
+
+	return lstat(path, &named) == 0 && S_ISDIR(named.st_mode) && named.st_nlink != 0
+		   && named.st_dev == held->st_dev && named.st_ino == held->st_ino;
+}
+
+static bool
+inventory_leaf_missing(const ClusterTTInventoryScope *scope, uint32 segment_id, int dirfd,
+					   ClusterTTInventoryDirectory *directory)
+{
+	char path[MAXPGPATH];
+	char selected[MAXPGPATH];
+	char *leaf;
+	struct stat held;
+	struct stat entry;
+
+	if (dirfd < 0
+		|| header_shared_path(scope->root.intent, segment_id, scope->owner_instance, path)
+			   != HEADER_FILE_MATCH)
+		return false;
+	leaf = strrchr(path, '/');
+	if (leaf == NULL || leaf == path || leaf[1] == '\0')
+		return false;
+	*leaf++ = '\0';
+	if (fstat(dirfd, &held) != 0 || !S_ISDIR(held.st_mode) || held.st_nlink == 0
+		|| !inventory_directory_matches(path, &held)
+		|| fstatat(dirfd, leaf, &entry, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT
+		|| !inventory_directory_matches(path, &held))
+		return false;
+	leaf[-1] = '/';
+	if (header_shared_path(scope->root.intent, segment_id, scope->owner_instance, selected)
+			!= HEADER_FILE_MATCH
+		|| strcmp(path, selected) != 0)
+		return false;
+	directory->device = held.st_dev;
+	directory->inode = held.st_ino;
+	return true;
+}
+
+bool
+cluster_undo_smgr_stage_missing_inventory(const ClusterUndoBlock0ResolvedRoot *root,
+										  uint32 segment_id, int instance_dirfd)
+{
+	ClusterTTInventoryScope scope;
+	ClusterTTInventoryDirectory directory;
+	uint64 sequence;
+	bool missing;
+
+	if (!cluster_tt_inventory_local_scope(root, &scope))
+		return false;
+	sequence = cluster_tt_inventory_address_sequence(&scope, segment_id);
+	if (sequence == UINT64_MAX)
+		return false;
+	missing = inventory_leaf_missing(&scope, segment_id, instance_dirfd, &directory);
+	return cluster_tt_inventory_finish_missing(&scope, segment_id, sequence,
+											   missing ? &directory : NULL);
+}
+
 bool
 cluster_undo_smgr_begin_cold_inventory(const ClusterUndoBlock0ResolvedRoot *root, uint32 segment_id,
 									   const ClusterUndoBlock0Generation *generation,

@@ -118,6 +118,24 @@ extern bool cluster_undo_smgr_finish_cold_inventory(ClusterTTInventoryColdRead *
 													const ClusterUndoBlock0Generation *generation,
 													const PGAlignedBlock *image);
 
+/* The caller retains its admitted root and authenticated instance directory
+ * through the probe. Only ENOENT for the exact leaf can stage a missing
+ * segment. This does not establish an xid result or complete the census. */
+extern bool cluster_undo_smgr_stage_missing_inventory(const ClusterUndoBlock0ResolvedRoot *root,
+													  uint32 segment_id, int instance_dirfd);
+
+typedef struct ClusterTTInventoryDirectory {
+	uint64 device;
+	uint64 inode;
+} ClusterTTInventoryDirectory;
+
+/* Sample the sequence before lookup; pass NULL if absence was not verified. */
+extern uint64 cluster_tt_inventory_address_sequence(const ClusterTTInventoryScope *scope,
+													uint32 segment_id);
+extern bool cluster_tt_inventory_finish_missing(const ClusterTTInventoryScope *scope,
+												uint32 segment_id, uint64 sequence,
+												const ClusterTTInventoryDirectory *directory);
+
 /* In-memory halves used by the storage owner with the original and freshly
  * requalified physical identities. */
 extern uint64 cluster_tt_inventory_cold_sequence(const ClusterTTInventoryImageKey *key);

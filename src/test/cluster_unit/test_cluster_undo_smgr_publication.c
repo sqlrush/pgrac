@@ -388,6 +388,20 @@ test_lstat(const char *path, struct stat *st)
 	return rc;
 }
 
+static int leaf_lookup_error;
+static unsigned leaf_lookups;
+static int
+test_fstatat(int fd, const char *name, struct stat *st, int flags)
+{
+	leaf_lookups++;
+	if (leaf_lookup_error != 0) {
+		errno = leaf_lookup_error;
+		return -1;
+	}
+	return fstatat(fd, name, st, flags);
+}
+
+#define fstatat test_fstatat
 #define ftruncate test_product_ftruncate
 #define lstat test_lstat
 #define pg_pwrite test_product_pwrite
@@ -436,6 +450,7 @@ static const UBA InvalidUbaVal = InvalidUba_init;
 #undef cluster_vis_bump_recovery_undo_redo_applies
 #undef cluster_vis_bump_recovery_undo_redo_skips
 #undef cluster_undo_recovery_intent_for_owner
+#undef fstatat
 #undef ftruncate
 #undef lstat
 #undef close
@@ -1445,6 +1460,160 @@ initialize_cold_inventory_file(char path[MAXPGPATH])
 	UT_ASSERT(fd >= 0);
 	UT_ASSERT_EQ(pwrite(fd, original_header.data, BLCKSZ, 0), BLCKSZ);
 	UT_ASSERT_EQ(close(fd), 0);
+}
+
+UT_TEST(test_inventory_absence_requires_a_missing_leaf_in_the_held_directory)
+{
+	ClusterUndoBlock0ResolvedRoot root;
+	char path[MAXPGPATH];
+	int dirfd;
+	uint64 sequence;
+	const int failures[] = { EACCES, EIO, ESTALE };
+
+	initialize_inventory_file(&root, path);
+	dirfd = open(publication_dir, O_RDONLY | O_DIRECTORY);
+	UT_ASSERT(dirfd >= 0);
+	UT_ASSERT(!cluster_undo_smgr_stage_missing_inventory(&root, 1, dirfd));
+	remove_if_present(path);
+	UT_ASSERT(!cluster_undo_smgr_stage_missing_inventory(&root, 2, dirfd));
+	UT_ASSERT(!cluster_undo_smgr_stage_missing_inventory(&root, 1, -1));
+	shared_route_available = false;
+	UT_ASSERT(!cluster_undo_smgr_stage_missing_inventory(&root, 1, dirfd));
+	shared_route_available = true;
+	UT_ASSERT(cluster_undo_smgr_stage_missing_inventory(&root, 1, dirfd));
+	sequence = cluster_tt_inventory_cold_sequence(&observed_key);
+	UT_ASSERT(sequence > 0 && sequence < UINT64_MAX);
+	UT_ASSERT(cluster_undo_smgr_stage_missing_inventory(&root, 1, dirfd));
+	UT_ASSERT_EQ(cluster_tt_inventory_cold_sequence(&observed_key), sequence);
+	for (unsigned int i = 0; i < lengthof(failures); i++) {
+		leaf_lookup_error = failures[i];
+		UT_ASSERT(!cluster_undo_smgr_stage_missing_inventory(&root, 1, dirfd));
+		leaf_lookup_error = 0;
+		UT_ASSERT(cluster_tt_inventory_cold_sequence(&observed_key) > sequence);
+		UT_ASSERT(cluster_undo_smgr_stage_missing_inventory(&root, 1, dirfd));
+		sequence = cluster_tt_inventory_cold_sequence(&observed_key);
+	}
+	UT_ASSERT_EQ(symlink("missing-target", path), 0);
+	UT_ASSERT(!cluster_undo_smgr_stage_missing_inventory(&root, 1, dirfd));
+	remove_if_present(path);
+	UT_ASSERT_EQ(close(dirfd), 0);
+}
+
+UT_TEST(test_local_writer_invalidates_the_missing_record_before_io)
+{
+	ClusterUndoBlock0ResolvedRoot root;
+	ClusterTTInventoryWrite writer = { 0 };
+	char path[MAXPGPATH];
+	int dirfd;
+	uint64 sequence;
+	uint16 count;
+	unsigned lookups;
+	unsigned reads;
+
+	initialize_inventory_file(&root, path);
+	remove_if_present(path);
+	dirfd = open(publication_dir, O_RDONLY | O_DIRECTORY);
+	UT_ASSERT(dirfd >= 0);
+	lookups = leaf_lookups;
+	reads = file_preads;
+	UT_ASSERT(cluster_undo_smgr_stage_missing_inventory(&root, 1, dirfd));
+	UT_ASSERT_EQ(leaf_lookups, lookups + 1);
+	UT_ASSERT(!cluster_tt_inventory_count_staged(&observed_key.scope, 701, &count, &sequence));
+	UT_ASSERT(cluster_tt_inventory_begin(&observed_key, &writer));
+	UT_ASSERT(!cluster_undo_smgr_stage_missing_inventory(&root, 1, dirfd));
+	UT_ASSERT_EQ(leaf_lookups, lookups + 1);
+	UT_ASSERT(!cluster_tt_inventory_finish(&writer, NULL, NULL));
+	sequence = cluster_tt_inventory_cold_sequence(&observed_key);
+	UT_ASSERT(cluster_undo_smgr_stage_missing_inventory(&root, 1, dirfd));
+	UT_ASSERT(cluster_tt_inventory_cold_sequence(&observed_key) > sequence);
+	UT_ASSERT_EQ(leaf_lookups, lookups + 2);
+	UT_ASSERT_EQ(file_preads, reads);
+	UT_ASSERT_EQ(close(dirfd), 0);
+}
+
+static void
+advance_inventory_writer(void)
+{
+	ClusterTTInventoryImageKey other = { .segment_id = 2 };
+	ClusterTTInventoryWrite writer = { 0 };
+
+	UT_ASSERT(cluster_tt_inventory_begin(&other, &writer));
+	UT_ASSERT(!cluster_tt_inventory_finish(&writer, NULL, NULL));
+}
+
+static void
+withdraw_shared_route(void)
+{
+	shared_route_available = false;
+}
+
+static void
+replace_inventory_directory(void)
+{
+	char old[MAXPGPATH];
+	UT_ASSERT(snprintf(old, sizeof(old), "%s.old", publication_dir) < MAXPGPATH);
+	UT_ASSERT_EQ(rename(publication_dir, old), 0);
+	UT_ASSERT_EQ(mkdir(publication_dir, 0700), 0);
+}
+
+UT_TEST(test_inventory_absence_rechecks_directory_and_writer_sequence)
+{
+	ClusterUndoBlock0ResolvedRoot root;
+	char path[MAXPGPATH], old[MAXPGPATH];
+	int dirfd;
+
+	initialize_inventory_file(&root, path);
+	remove_if_present(path);
+	dirfd = open(publication_dir, O_RDONLY | O_DIRECTORY);
+	UT_ASSERT(dirfd >= 0);
+	after_header_stat = advance_inventory_writer;
+	UT_ASSERT(!cluster_undo_smgr_stage_missing_inventory(&root, 1, dirfd));
+	UT_ASSERT(after_header_stat == NULL);
+	UT_ASSERT(cluster_undo_smgr_stage_missing_inventory(&root, 1, dirfd));
+	after_header_stat = withdraw_shared_route;
+	UT_ASSERT(!cluster_undo_smgr_stage_missing_inventory(&root, 1, dirfd));
+	UT_ASSERT(after_header_stat == NULL);
+	shared_route_available = true;
+	after_header_stat = replace_inventory_directory;
+	UT_ASSERT(!cluster_undo_smgr_stage_missing_inventory(&root, 1, dirfd));
+	UT_ASSERT(after_header_stat == NULL);
+	UT_ASSERT(!cluster_undo_smgr_stage_missing_inventory(&root, 1, dirfd));
+	UT_ASSERT_EQ(rmdir(publication_dir), 0);
+	UT_ASSERT(!cluster_undo_smgr_stage_missing_inventory(&root, 1, dirfd));
+	UT_ASSERT(snprintf(old, sizeof(old), "%s.old", publication_dir) < MAXPGPATH);
+	UT_ASSERT_EQ(rename(old, publication_dir), 0);
+	UT_ASSERT(cluster_undo_smgr_stage_missing_inventory(&root, 1, dirfd));
+	UT_ASSERT_EQ(close(dirfd), 0);
+}
+
+UT_TEST(test_inventory_absence_cannot_replace_an_indexed_segment)
+{
+	ClusterUndoBlock0ResolvedRoot root;
+	ClusterTTInventoryColdRead read = { 0 };
+	char path[MAXPGPATH];
+	int dirfd;
+	uint64 sequence;
+
+	initialize_inventory_file(&root, path);
+	dirfd = open(publication_dir, O_RDONLY | O_DIRECTORY);
+	UT_ASSERT(dirfd >= 0);
+	remove_if_present(path);
+	UT_ASSERT(cluster_undo_smgr_stage_missing_inventory(&root, 1, dirfd));
+	sequence = cluster_tt_inventory_cold_sequence(&observed_key);
+	write_segment_file(path, original_header.data, UNDO_SEGMENT_SIZE_BYTES);
+	UT_ASSERT(cluster_undo_smgr_begin_cold_inventory(&root, 1, &observed_key.generation, &read));
+	UT_ASSERT(read.sequence > sequence);
+	UT_ASSERT(
+		!cluster_undo_smgr_finish_cold_inventory(&read, &root, &observed_key.generation, NULL));
+	remove_if_present(path);
+	initialize_inventory_file(&root, path);
+	stage_test_image(&original_header);
+	check_staged_slot(true);
+	remove_if_present(path);
+	UT_ASSERT(!cluster_undo_smgr_stage_missing_inventory(&root, 1, dirfd));
+	check_staged_slot(false);
+	UT_ASSERT(!cluster_undo_smgr_stage_missing_inventory(&root, 1, dirfd));
+	UT_ASSERT_EQ(close(dirfd), 0);
 }
 
 /* The same global publication sequence brackets the detached read even if a
@@ -2618,7 +2787,11 @@ main(void)
 
 	UT_ASSERT_NOT_NULL(mkdtemp(template));
 	strlcpy(publication_dir, template, sizeof(publication_dir));
-	UT_PLAN(51);
+	UT_PLAN(55);
+	UT_RUN(test_local_writer_invalidates_the_missing_record_before_io);
+	UT_RUN(test_inventory_absence_requires_a_missing_leaf_in_the_held_directory);
+	UT_RUN(test_inventory_absence_rechecks_directory_and_writer_sequence);
+	UT_RUN(test_inventory_absence_cannot_replace_an_indexed_segment);
 	UT_RUN(test_transaction_slot_redo_invalidates_inventory_only_on_write);
 	UT_RUN(test_redo_segment_lifecycle_brackets_file_changes);
 	UT_RUN(test_redo_first_touch_rejects_path_change_and_retires_on_error);

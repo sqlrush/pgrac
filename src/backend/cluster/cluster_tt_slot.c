@@ -126,10 +126,12 @@ typedef struct ClusterTTInventorySegment {
 	ClusterTTInventoryImageKey key;
 	uint64 last_begin;
 	uint64 indexed_namespace; /* zero until the first qualified image */
+	ClusterTTInventoryDirectory directory; /* valid only while missing */
 	uint32 writers;
 	uint8 slot_bytes; /* layout of the indexed page, retained while dirty */
 	bool overlapped;
 	bool staged;
+	bool missing;
 } ClusterTTInventorySegment;
 
 #define TT_INVENTORY_BUCKETS 32768
@@ -1746,19 +1748,23 @@ cluster_tt_inventory_local_scope(const ClusterUndoBlock0ResolvedRoot *root,
 }
 
 static uint64
-inventory_key_address_namespace(const ClusterTTInventoryImageKey *key)
+inventory_address_namespace(const ClusterTTInventoryScope *scope, uint32 segment_id)
 {
-	uint64 namespace_id;
 	uint64 first;
-	int index;
+	uint64 namespace_id = inventory_scope_namespace(scope, &first);
+	int index = inventory_segment_index(segment_id);
 
-	if (key == NULL || !key->generation.known || key->generation.value == UINT32_MAX)
-		return 0;
-	namespace_id = inventory_scope_namespace(&key->scope, &first);
-	index = inventory_segment_index(key->segment_id);
-	if (namespace_id == 0 || index < 0 || key->scope.root.root_id - first != (uint32)index)
+	if (namespace_id == 0 || index < 0 || scope->root.root_id - first != (uint32)index)
 		return 0;
 	return namespace_id;
+}
+
+static uint64
+inventory_key_address_namespace(const ClusterTTInventoryImageKey *key)
+{
+	if (key == NULL || !key->generation.known || key->generation.value == UINT32_MAX)
+		return 0;
+	return inventory_address_namespace(&key->scope, key->segment_id);
 }
 
 static uint64
@@ -1966,6 +1972,7 @@ inventory_dirty_segment(ClusterTTInventoryBank *bank, ClusterTTInventorySegment 
 	if (segment->staged)
 		bank->dirty_indexed++;
 	segment->staged = false;
+	segment->missing = false;
 }
 
 /* Replace an unindexed or dirty page. Sequence advancement belongs to the
@@ -1988,6 +1995,7 @@ inventory_install_image(ClusterTTInventoryBank *bank, int index, uint64 namespac
 	segment->slot_bytes = stride;
 	memcpy(bank->pages[index].data, image->data, BLCKSZ);
 	segment->key = *key;
+	segment->missing = false;
 	segment->staged = true;
 	return true;
 }
@@ -2083,18 +2091,66 @@ cluster_tt_inventory_finish(ClusterTTInventoryWrite *write, const ClusterTTInven
 /* Take q before pathname lookup. The lookup can race a complete publication,
  * including the very successor that a stale file observation would dirty. */
 uint64
-cluster_tt_inventory_cold_sequence(const ClusterTTInventoryImageKey *key)
+cluster_tt_inventory_address_sequence(const ClusterTTInventoryScope *scope, uint32 segment_id)
 {
 	ClusterTTInventoryBank *bank = TTInventory;
 	uint64 sequence = UINT64_MAX;
 
-	if (inventory_key_address_namespace(key) == 0)
+	if (inventory_address_namespace(scope, segment_id) == 0)
 		return sequence;
 	LWLockAcquire(&bank->lock, LW_SHARED);
 	if (bank->active_writers == 0 && bank->sequence < UINT64_MAX - 1)
 		sequence = bank->sequence;
 	LWLockRelease(&bank->lock);
 	return sequence;
+}
+
+uint64
+cluster_tt_inventory_cold_sequence(const ClusterTTInventoryImageKey *key)
+{
+	if (key == NULL || !key->generation.known || key->generation.value == UINT32_MAX)
+		return UINT64_MAX;
+	return cluster_tt_inventory_address_sequence(&key->scope, key->segment_id);
+}
+
+bool
+cluster_tt_inventory_finish_missing(const ClusterTTInventoryScope *scope, uint32 segment_id,
+									uint64 sequence, const ClusterTTInventoryDirectory *directory)
+{
+	ClusterTTInventoryBank *bank = TTInventory;
+	uint64 namespace_id = inventory_address_namespace(scope, segment_id);
+	ClusterTTInventorySegment *segment;
+	bool published = false;
+
+	if (namespace_id == 0)
+		return false;
+	segment = &bank->segments[inventory_segment_index(segment_id)];
+	LWLockAcquire(&bank->lock, LW_EXCLUSIVE);
+	if (sequence == bank->sequence && sequence < UINT64_MAX - 1 && bank->active_writers == 0
+		&& inventory_bank_local_cycle(bank, scope->cycle)) {
+		if (directory == NULL) {
+			if (segment->missing && segment->key.scope.root.root_id == scope->root.root_id) {
+				segment->missing = false;
+				bank->sequence++;
+			}
+		} else if (segment->indexed_namespace == 0) {
+			if (!segment->missing || segment->key.scope.root.root_id != scope->root.root_id
+				|| segment->directory.device != directory->device
+				|| segment->directory.inode != directory->inode) {
+				segment->key.scope = *scope;
+				segment->directory = *directory;
+				segment->missing = true;
+				bank->sequence++;
+			}
+			published = true;
+		} else if (segment->staged && segment->indexed_namespace == namespace_id) {
+			/* A lost indexed file is a dirty image. Retain its xid entries. */
+			inventory_dirty_segment(bank, segment);
+			bank->sequence++;
+		}
+	}
+	LWLockRelease(&bank->lock);
+	return published;
 }
 
 bool
@@ -2115,6 +2171,10 @@ cluster_tt_inventory_cold_begin(const ClusterTTInventoryImageKey *key, uint64 be
 		&& bank->active_writers == 0 && bank->sequence < UINT64_MAX - 1) {
 		/* A queued request can outlive its generation. Only invalidate a
 		 * staged image when its own file has changed or cannot be verified. */
+		if (segment->missing && segment->key.scope.root.root_id == key->scope.root.root_id) {
+			segment->missing = false;
+			bank->sequence++;
+		}
 		if (segment->staged && inventory_same_generation(&segment->key, key)
 			&& (!file_known || segment->key.file.device != key->file.device
 				|| segment->key.file.inode != key->file.inode)) {
