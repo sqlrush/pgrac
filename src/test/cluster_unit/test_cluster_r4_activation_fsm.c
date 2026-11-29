@@ -12594,7 +12594,7 @@ main(void)
 		test_startup_service_open(service);
 		return ut_current_failed != 0;
 	}
-	UT_PLAN(438);
+	UT_PLAN(439);
 	UT_RUN(test_prepared_round_published_result_waits_for_original_release_without_replay);
 	UT_RUN(test_prepared_round_completed_result_survives_table_observation_gap);
 	UT_RUN(test_prepared_round_identity_loss_retires_original_debt_without_delivery);
@@ -12650,6 +12650,7 @@ main(void)
 	UT_RUN(test_first_open_requires_both_real_admission_gates);
 	UT_RUN(test_first_start_sql_waits_for_root_serving);
 	UT_RUN(test_clean_restart_sql_waits_for_root_serving);
+	UT_RUN(test_recovered_open_inputs_require_matched_durable_record_and_current_cut);
 	UT_RUN(test_serving_owner_waits_for_exact_root_release_and_frees_mailbox);
 	UT_RUN(test_serving_rejects_failed_or_empty_completion);
 	UT_RUN(test_serving_retries_transient_root_conflict_without_ready);

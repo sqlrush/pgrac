@@ -288,6 +288,115 @@ serving_managed_fixture(ControlRootImage *root, bool opened)
 	}
 }
 
+static uint64 recovered_stage_service;
+static unsigned recovered_stage_reads, recovered_stage_drift;
+static unsigned recovered_stage_service_reads, recovered_stage_service_drift;
+static ClusterSemanticRecoveryOpenV1 recovered_stage_semantic;
+
+bool
+cluster_semantic_recovery_open_input_v1(ClusterSemanticRecoveryOpenV1 *out)
+{
+	if (!recovered_stage_semantic.publication_seq)
+		return false;
+	*out = recovered_stage_semantic;
+	if (++recovered_stage_reads == recovered_stage_drift)
+		out->publication_seq += 2;
+	return true;
+}
+
+uint64
+cluster_recovery_checkpoint_open_service_v4(const struct ClusterRecoveryCheckpointScopeV1 *scope,
+	ClusterControlRelmapSelectionV2 *s, uint64 sequence, uint64 table_generation)
+{
+	if (++recovered_stage_service_reads == recovered_stage_service_drift)
+		return 0;
+	return scope == (const struct ClusterRecoveryCheckpointScopeV1 *)&test_recovery_checkpoint_scope_key
+		&& s && sequence == cluster_cf_attempt_sequence() && table_generation == serving_table_generation
+		? recovered_stage_service : 0;
+}
+
+UT_TEST(test_recovered_open_stage_requires_the_complete_before_cut)
+{
+	const struct ClusterRecoveryCheckpointScopeV1 *scope =
+		(const struct ClusterRecoveryCheckpointScopeV1 *)&test_recovery_checkpoint_scope_key;
+
+	for (unsigned fault = 0; fault < 11; fault++) {
+		ControlRootImage root;
+		ClusterControlRelmapSelectionV2 *s = NULL;
+		char path[MAXPGPATH], successor[MAXPGPATH];
+		struct stat first, repeated;
+		uint8 before[CLUSTER_RECOVERY_CONTROL_ROOT_FILE_BYTES], after[sizeof(before)];
+		int renames;
+
+		serving_managed_fixture(&root, false);
+		if (ut_current_failed)
+			return;
+		MyBackendType = B_CHECKPOINTER;
+		test_cf_mode = test_actual_cf = ExclusiveLock;
+		test_cf_observation.sequence++;
+		test_recovery_checkpoint_current = true;
+		test_recovery_checkpoint_writer = serving_recovery_owner.owner.writer;
+		test_recovery_checkpoint_reads = test_recovery_checkpoint_revoke_at = 0;
+		UT_ASSERT_EQ(cluster_control_root_relmap_selection_read_locked_v4(
+			&serving_table_reference.config, 65536, &s), 0);
+		memset(&recovered_stage_semantic, 0, sizeof(recovered_stage_semantic));
+		recovered_stage_semantic.publication_seq = 12;
+		recovered_stage_semantic.system_identifier = TEST_SYSID;
+		recovered_stage_semantic.epoch = test_epoch;
+		recovered_stage_semantic.formation = test_reserve_formation.startup_formation_generation;
+		recovered_stage_semantic.open = serving_open;
+		recovered_stage_semantic.members[0] = root.publisher_incarnation[0];
+		recovered_stage_semantic.members[3] = root.publisher_incarnation[3];
+		recovered_stage_service = 5;
+		recovered_stage_reads = recovered_stage_drift = 0;
+		recovered_stage_service_reads = recovered_stage_service_drift = 0;
+		snprintf(successor, sizeof(successor), "%s/global/pgrac_recovery_registry/"
+				 "%016llx-0000000000000010-0000000000000012.v2", test_root,
+				 (unsigned long long)serving_registry_generation);
+		UT_ASSERT(stat(successor, &first) < 0 && errno == ENOENT);
+		switch (fault) {
+			case 1: recovered_stage_service = 0; break;
+			case 2: recovered_stage_semantic.publication_seq = 0; break;
+			case 3: recovered_stage_semantic.members[3]++; break;
+			case 4: recovered_stage_drift = 2; break;
+			case 5: test_cf_mode = test_actual_cf = ShareLock; break;
+			case 6: test_cf_observation.sequence++; break;
+			case 8: recovered_stage_drift = 4; break;
+			case 9: recovered_stage_service_drift = 3; break;
+			case 10: test_recovery_checkpoint_writer.ref.claim.claim_sha256[0] ^= 1; break;
+			case 7: {
+				char hex[65];
+				bootstrap_hex(root.refs[3].anchor_sha256, hex);
+				snprintf(path, sizeof(path), "%s/global/anchor_images/thread_4/generation_"
+						 UINT64_FORMAT "/anchor_" UINT64_FORMAT "-%s.bin", test_root,
+						 root.records[3].identity.origin_owner_incarnation,
+						 root.refs[3].anchor_generation, hex);
+				UT_ASSERT_EQ(unlink(path), 0);
+				break;
+			}
+		}
+		path_for(path, sizeof(path), CLUSTER_CONTROL_ROOT_REL_PATH);
+		read_all_or_abort(path, before, sizeof(before));
+		renames = test_durable_rename_calls;
+		UT_ASSERT_EQ(cluster_control_root_stage_recovered_open_locked_v4(scope, s), fault == 0);
+		if (!fault || fault == 8 || fault == 9) {
+			UT_ASSERT_EQ(stat(successor, &first), 0);
+			UT_ASSERT(first.st_size > 0);
+		} else {
+			UT_ASSERT(stat(successor, &first) < 0 && errno == ENOENT);
+		}
+		if (!fault) {
+			UT_ASSERT(cluster_control_root_stage_recovered_open_locked_v4(scope, s));
+			UT_ASSERT_EQ(stat(successor, &repeated), 0);
+			UT_ASSERT_EQ(first.st_ino, repeated.st_ino);
+		}
+		read_all_or_abort(path, after, sizeof(after));
+		UT_ASSERT(!memcmp(before, after, sizeof(before)));
+		UT_ASSERT_EQ(renames, test_durable_rename_calls);
+		cluster_control_root_relmap_selection_destroy_v4(&s);
+	}
+}
+
 UT_TEST(test_serving_staged_registry_leaves_recovering_root_selected)
 {
 	ControlRootImage root, observed;

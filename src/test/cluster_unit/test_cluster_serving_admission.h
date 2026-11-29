@@ -100,6 +100,35 @@ test_serving_finish_root(void)
 	UT_ASSERT_EQ(semantic_serving.read_seq, 0);
 }
 
+UT_TEST(test_recovered_open_inputs_require_matched_durable_record_and_current_cut)
+{
+	ClusterSemanticRecoveryOpenV1 input, saved;
+	ClusterSemanticActivationRefusal refusal;
+
+	test_serving_setup(false);
+	memset(&input, 0xa5, sizeof(input));
+	saved = input;
+	UT_ASSERT(!cluster_semantic_recovery_open_input_v1(&input));
+	UT_ASSERT(!memcmp(&input, &saved, sizeof(input)));
+	test_serving_tick();
+	test_serving_complete_read();
+	test_serving_result = CLUSTER_CONTROL_ROOT_RECONFIG_WAIT;
+	test_serving_tick();
+	UT_ASSERT(cluster_semantic_recovery_open_input_v1(&input));
+	UT_ASSERT(!memcmp(&input.open, &test_serving_expected_open, sizeof(input.open)));
+	UT_ASSERT_EQ(input.system_identifier, test_system_identifier);
+	UT_ASSERT_EQ(input.members[0], test_qvotec_self_incarnation);
+	UT_ASSERT(!cluster_semantic_activation_startup_poll(&refusal));
+	saved = input;
+	test_serving_tick();
+	UT_ASSERT(cluster_semantic_recovery_open_input_v1(&input));
+	UT_ASSERT(!memcmp(&input, &saved, sizeof(input)));
+	test_resource_x_gate_snapshot.freeze_generation++;
+	UT_ASSERT(!cluster_semantic_recovery_open_input_v1(&input));
+	UT_ASSERT(!memcmp(&input, &saved, sizeof(input)));
+	test_first_open_finish();
+}
+
 UT_TEST(test_serving_owner_waits_for_exact_root_release_and_frees_mailbox)
 {
 	for (unsigned restart = 0; restart < 2; restart++) {

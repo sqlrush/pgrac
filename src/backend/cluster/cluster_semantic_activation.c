@@ -759,6 +759,7 @@ typedef struct SemanticServingCompletion {
 	pg_atomic_uint64 publication_seq;
 	SemanticServingCut cut;
 	ClusterControlRootFileToken token;
+	ClusterSemanticActivationRecord pending_open;
 } SemanticServingCompletion;
 
 static SemanticServingCompletion *SemanticServingReady;
@@ -15046,6 +15047,42 @@ semantic_serving_ready(const SemanticServingCut *cut)
 		   && semantic_serving_token_valid(&copy.token, cut->system_identifier);
 }
 
+/* Borrow the original LMON observation, including its actual durable record.
+ * A changed ACK, membership, PGRD or native gate invalidates it even before
+ * the next LMON tick. The final sequence check covers the live-cut read. */
+bool
+cluster_semantic_recovery_open_input_v1(ClusterSemanticRecoveryOpenV1 *out)
+{
+	SemanticServingCompletion copy;
+	SemanticServingCut live;
+	ClusterSemanticRecoveryOpenV1 input = {0};
+	uint64 seq;
+
+	if (!out || cluster_node_id != 0 || !SemanticServingReady)
+		return false;
+	seq = pg_atomic_read_u64(&SemanticServingReady->publication_seq);
+	if (!seq || (seq & 1))
+		return false;
+	pg_read_barrier();
+	memcpy(&copy, SemanticServingReady, sizeof(copy));
+	if (copy.token.file_txn_seq || copy.pending_open.phase != CLUSTER_SEMANTIC_PHASE_OPEN
+		|| !copy.pending_open.record_generation || !semantic_serving_cut_read(&live)
+		|| memcmp(&copy.cut, &live, sizeof(live)))
+		return false;
+	pg_read_barrier();
+	if (seq != pg_atomic_read_u64(&SemanticServingReady->publication_seq))
+		return false;
+	StaticAssertStmt(sizeof(input.members) == sizeof(live.members), "OPEN cohort mismatch");
+	input.publication_seq = seq;
+	input.system_identifier = live.system_identifier;
+	input.epoch = live.epoch;
+	input.formation = live.formation;
+	memcpy(input.members, live.members, sizeof(input.members));
+	input.open = copy.pending_open;
+	*out = input;
+	return true;
+}
+
 static void
 semantic_control_rebind_capture_baseline(const SemanticServingCut *cut)
 {
@@ -15109,9 +15146,13 @@ semantic_serving_publish(const SemanticServingCut *cut, const ClusterControlRoot
 	pg_write_barrier();
 	memset(&SemanticServingReady->cut, 0, sizeof(SemanticServingReady->cut));
 	memset(&SemanticServingReady->token, 0, sizeof(SemanticServingReady->token));
-	if (cut != NULL && token != NULL) {
+	memset(&SemanticServingReady->pending_open, 0, sizeof(SemanticServingReady->pending_open));
+	if (cut != NULL) {
 		SemanticServingReady->cut = *cut;
-		SemanticServingReady->token = *token;
+		if (token != NULL)
+			SemanticServingReady->token = *token;
+		else
+			SemanticServingReady->pending_open = semantic_serving.open;
 	}
 	pg_write_barrier();
 	pg_atomic_write_u64(&SemanticServingReady->publication_seq, seq + 2);
@@ -15179,11 +15220,18 @@ semantic_serving_lmon_tick(void)
 		return false;
 	}
 	if (semantic_serving_match(&semantic_serving.open, semantic_serving.root)
-		!= CLUSTER_NORMAL_STOP_READY)
+		!= CLUSTER_NORMAL_STOP_READY) {
+		if (SemanticServingReady->pending_open.record_generation)
+			semantic_serving_publish(NULL, NULL);
 		return false;
+	}
 	semantic_serving.polling = true;
 	result = cluster_control_root_v3_serving_poll(&semantic_serving.open, semantic_serving.root,
 												  &token);
+	if (result == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT && cluster_node_id == 0
+		&& !SemanticServingReady->pending_open.record_generation
+		&& semantic_serving_cut_read(&after) && !memcmp(&cut, &after, sizeof(cut)))
+		semantic_serving_publish(&cut, NULL);
 	if (result == CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE
 		|| result == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT
 		|| result == CLUSTER_CONTROL_ROOT_STALE_TOKEN
@@ -15199,6 +15247,8 @@ semantic_serving_lmon_tick(void)
 		semantic_serving_publish(&cut, &token);
 		return false;
 	}
+	if (SemanticServingReady->pending_open.record_generation)
+		semantic_serving_publish(NULL, NULL);
 	cluster_control_root_v3_serving_cancel();
 	semantic_serving.failed = true;
 	ereport(

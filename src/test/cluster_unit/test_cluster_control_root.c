@@ -27340,8 +27340,9 @@ main(int argc, char **argv)
 		return ut_failed_count ? 1 : 0;
 	}
 	if (getenv("PGRAC_PRE2_TEST_SERVING") != NULL) {
-		UT_PLAN(27);
+		UT_PLAN(28);
 		UT_RUN(test_serving_managed_open_returns_the_physical_token);
+		UT_RUN(test_recovered_open_stage_requires_the_complete_before_cut);
 		UT_RUN(test_serving_staged_registry_leaves_recovering_root_selected);
 		UT_RUN(test_serving_exact_first_managed_open);
 		UT_RUN(test_serving_first_open_rejects_unrelated_root_update);
@@ -27572,7 +27573,7 @@ main(int argc, char **argv)
 		UT_DONE();
 		return ut_failed_count ? 1 : 0;
 	}
-	UT_PLAN(653);
+	UT_PLAN(654);
 	UT_RUN(test_bootstrap4_actual_files_and_complete_history);
 	UT_RUN(test_bootstrap4_composer_metadata_and_alias_preserve_full_identity);
 	UT_RUN(test_bootstrap4_selected_registry_is_mandatory_and_exact);
@@ -27742,6 +27743,7 @@ main(int argc, char **argv)
 	UT_RUN(test_clean_restart_without_provider_keeps_collective_exit_and_actual_install);
 	UT_RUN(test_clean_restart_without_provider_refuses_missing_exit_formation_and_fence);
 	UT_RUN(test_serving_managed_open_returns_the_physical_token);
+	UT_RUN(test_recovered_open_stage_requires_the_complete_before_cut);
 	UT_RUN(test_serving_staged_registry_leaves_recovering_root_selected);
 	UT_RUN(test_serving_exact_first_managed_open);
 	UT_RUN(test_serving_first_open_rejects_unrelated_root_update);
