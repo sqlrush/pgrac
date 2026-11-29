@@ -943,7 +943,7 @@ inputs_root(ClusterWalInputsV1 *inputs, WalInputsWork *work, bool first)
 		&& (!inputs_cf_wait_current(&original, inputs)
 			|| !cluster_cf_held_is_clusterwide(ShareLock)))
 		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
-	result = cluster_control_root_v3_read_control_locked(
+	result = cluster_control_root_read_wal_inputs_locked(
 		inputs->storage_uuid, inputs->system_identifier, &work->root, &work->common, &token);
 	if (!inputs_prepare_current(inputs))
 		return CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE;

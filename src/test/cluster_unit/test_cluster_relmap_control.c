@@ -550,9 +550,113 @@ UT_TEST(actual_callers_refuse_before_cf_if_mapping_or_control_is_held)
 	UT_ASSERT(!CheckPointRelationMapControlV2(&r) && !cf_locks && !legacy_reads);
 	control_held = false; cf_held = true; consumer_end(1);
 }
+UT_TEST(wal_inputs_observe_complete_managed_root)
+{
+	ControlRootImage root;
+	ControlFileData common;
+	ClusterControlRootFileToken token, expected;
+	ClusterControlRootResult result;
+
+	consumer_begin(2);
+	UT_ASSERT(cluster_control_root_registry_file_token_v4(selection_bytes, sizeof(selection_bytes),
+		reg.storage_uuid, reg.system_identifier, &expected));
+	result = cluster_control_root_read_wal_inputs_locked(reg.storage_uuid, reg.system_identifier,
+		&root, &common, &token);
+	consumer_end(2);
+	UT_ASSERT(result == CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+	UT_ASSERT(root.header.format_version == 4 && common.system_identifier == actual_system);
+	UT_ASSERT(!memcmp(&token, &expected, sizeof(token)));
+	UT_ASSERT(root.header.header_crc32c == token.header_crc32c);
+}
+UT_TEST(wal_inputs_reject_incomplete_or_changed_managed_selection)
+{
+	ControlRootImage observed;
+	ControlFileData common;
+	ClusterControlRootFileToken token;
+	ClusterControlRootResult result;
+	uint8 wrong_storage[16];
+	int fd;
+
+	consumer_begin(2);
+	memcpy(wrong_storage, reg.storage_uuid, sizeof(wrong_storage));
+	wrong_storage[0] ^= 1;
+	UT_ASSERT(cluster_control_root_read_wal_inputs_locked(wrong_storage, actual_system,
+		&observed, &common, &token) != CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+	UT_ASSERT(cluster_control_root_read_wal_inputs_locked(reg.storage_uuid, actual_system + 1,
+		&observed, &common, &token) != CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+	fd = openat(selection_dir, "pgrac_control_root.bak", O_WRONLY);
+	UT_ASSERT(fd >= 0 && ftruncate(fd, 66048) == 0 && close(fd) == 0);
+	result = cluster_control_root_read_wal_inputs_locked(reg.storage_uuid, actual_system,
+		&observed, &common, &token);
+	UT_ASSERT(result != CLUSTER_CONTROL_ROOT_OK_PRIMARY && result != CLUSTER_CONTROL_ROOT_OK_PRIMARY_DEGRADED);
+	UT_ASSERT(!observed.header.format_version && !common.system_identifier && !token.file_txn_seq);
+	write_root(selection_dir, "pgrac_control_root.bak", selection_bytes);
+	UT_ASSERT(cluster_control_root_v3_encode(&root) == CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+	fd = openat(selection_dir, "pgrac_control_root", O_WRONLY | O_TRUNC);
+	UT_ASSERT(fd >= 0 && write(fd, root.bytes, sizeof(root.bytes)) == sizeof(root.bytes)
+			  && close(fd) == 0);
+	result = cluster_control_root_read_wal_inputs_locked(reg.storage_uuid, actual_system,
+		&observed, &common, &token);
+	UT_ASSERT(result != CLUSTER_CONTROL_ROOT_OK_PRIMARY && result != CLUSTER_CONTROL_ROOT_OK_PRIMARY_DEGRADED);
+	UT_ASSERT(!token.file_txn_seq && !observed.header.format_version);
+	write_root(selection_dir, "pgrac_control_root", selection_bytes);
+	config_hook = selection_change;
+	result = cluster_control_root_read_wal_inputs_locked(reg.storage_uuid, actual_system,
+		&observed, &common, &token);
+	UT_ASSERT(result != CLUSTER_CONTROL_ROOT_OK_PRIMARY && !token.file_txn_seq);
+	write_root(selection_dir, "pgrac_control_root", selection_bytes);
+	inventory[0].copy_count = 1;
+	reg.coverage.file_count = 1;
+	inventory_write();
+	UT_ASSERT(cluster_control_root_read_wal_inputs_locked(reg.storage_uuid, actual_system,
+		&observed, &common, &token) != CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+	UT_ASSERT(!observed.header.format_version && !common.system_identifier && !token.file_txn_seq);
+	consumer_end(2);
+}
+
+static unsigned directory_closes, reject_close_at;
+
+static int
+wal_inputs_directory_close(int result)
+{
+	directory_closes++;
+	if (directory_closes == reject_close_at) {
+		errno = EIO;
+		return -1;
+	}
+	if (!reject_close_at && directory_closes == 2)
+		cf_sequence++;
+	return result;
+}
+
+UT_TEST(wal_inputs_require_final_directory_close_under_original_cf)
+{
+	ControlRootImage observed;
+	ControlFileData common;
+	ClusterControlRootFileToken token;
+
+	consumer_begin(2);
+	for (reject_close_at = 0; reject_close_at <= 2; reject_close_at++) {
+		ClusterControlRootResult result;
+
+		directory_closes = 0;
+		after_directory_close = wal_inputs_directory_close;
+		result = cluster_control_root_read_wal_inputs_locked(
+			reg.storage_uuid, actual_system, &observed, &common, &token);
+		after_directory_close = NULL;
+		UT_ASSERT(directory_closes == 2 && cf_held);
+		UT_ASSERT(result == (reject_close_at ? CLUSTER_CONTROL_ROOT_IO_ERROR : CLUSTER_CONTROL_ROOT_STALE_TOKEN));
+		UT_ASSERT(!observed.header.format_version && !common.system_identifier && !token.file_txn_seq);
+	}
+	consumer_end(2);
+}
+
 int main(void)
 {
-	UT_PLAN(43);
+	UT_PLAN(46);
+	UT_RUN(wal_inputs_require_final_directory_close_under_original_cf);
+	UT_RUN(wal_inputs_reject_incomplete_or_changed_managed_selection);
+	UT_RUN(wal_inputs_observe_complete_managed_root);
 	UT_RUN(test_original_codec_v4_extent_and_exact_reference);
 	UT_RUN(test_v4_refuses_forged_reference_and_record);
 	UT_RUN(test_selected_root_registry_real_files_and_late_change);

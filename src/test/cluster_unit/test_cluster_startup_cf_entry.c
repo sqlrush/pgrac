@@ -2001,7 +2001,7 @@ cluster_wal_read_pin_owner_current_v1(const ClusterWalReadPinOwnerV1 *owner)
 		   && cluster_wal_read_pin_covers_v1(owner->pin, 1);
 }
 ClusterControlRootResult
-cluster_control_root_v3_read_control_locked(const uint8 uuid[16], uint64 system_id,
+cluster_control_root_read_wal_inputs_locked(const uint8 uuid[16], uint64 system_id,
 											ControlRootImage *root, ControlFileData *common,
 											ClusterControlRootFileToken *token)
 {

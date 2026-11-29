@@ -13,6 +13,12 @@
 #include "cluster_wal_cut_job_private.h"
 #include "test_cluster_wal_inputs_job_scope_types.inc"
 
+ClusterWalReadPinOwnerV1
+ClusterColdRecoveryTxInputOwnerV1(const struct ClusterRecoveryStartV1 *start)
+{
+	abort(); /* An online job has no cold Start to borrow. */
+}
+
 /* External enabled GUC input; it confers no ROOT/input proof. */
 bool cluster_enabled = true;
 

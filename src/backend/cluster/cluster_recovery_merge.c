@@ -2038,7 +2038,7 @@ recovery_merge_cold_inputs_observe(const ClusterWalSourceRef *restart,
 	ClusterControlRootResult result;
 
 	*pending = false;
-	result = cluster_control_root_v3_read_control_locked(restart->claim.identity.storage_uuid,
+	result = cluster_control_root_read_wal_inputs_locked(restart->claim.identity.storage_uuid,
 		restart->claim.identity.system_identifier, root, &common, &token);
 	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY
 		&& result != CLUSTER_CONTROL_ROOT_OK_PRIMARY_DEGRADED)
