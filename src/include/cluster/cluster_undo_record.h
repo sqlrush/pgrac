@@ -757,6 +757,16 @@ cluster_undo_rollback_address_valid(const UndoRecordHeader *record, UBA address,
 		   && (segment - 1) / CLUSTER_UNDO_SEGS_PER_INSTANCE == record->origin_node_id;
 }
 
+/* The control is reserved before its rollback range is known. Its links
+ * may point to later physical slots, but none can point back to itself. */
+static inline bool
+cluster_undo_rollback_references_self(const UndoSavepointRollbackPayload *body, UBA self)
+{
+	return cluster_undo_record_uba_equal(self, body->start_uba)
+		   || cluster_undo_record_uba_equal(self, body->stop_uba)
+		   || cluster_undo_record_uba_equal(self, body->next_uba);
+}
+
 static inline bool
 cluster_undo_rollback_body_valid(const UndoRecordHeader *record,
 								 const UndoSavepointRollbackPayload *body)

@@ -234,9 +234,12 @@ recovery_undo_record_read(const void *page, size_t length, uint32 expected_segme
 			|| (i == row && header.tt_slot_id != (uint32)tt_slot + 1))
 			return CLUSTER_RECOVERY_UNDO_IDENTITY;
 		if (typed && header.record_type == UNDO_RECORD_SAVEPOINT_ROLLBACK) {
+			UBA self = uba_encode(segment, blockno, header.tt_slot_id - 1, i);
+
 			if (!cluster_undo_record_decode_rollback_payload(&header,
 					bytes + slot.record_offset + sizeof(header), header.payload_length,
-					&rollback, &operation))
+					&rollback, &operation)
+				|| cluster_undo_rollback_references_self(&rollback, self))
 				return CLUSTER_RECOVERY_UNDO_CORRUPT;
 			body_length = sizeof(rollback);
 			memset(&history, 0, sizeof(history));

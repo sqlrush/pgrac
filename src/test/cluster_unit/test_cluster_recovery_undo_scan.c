@@ -812,6 +812,59 @@ UT_TEST(test_typed_control_contradictions_clear_every_output)
 	}
 }
 
+UT_TEST(test_typed_control_checks_links_against_its_own_directory_entry)
+{
+	const UBA self = uba_encode(258, 9, 7, 1);
+	const UBA later = uba_encode(258, 9, 7, 2);
+	const UBA addresses[] = { uba_encode(258, 9, 6, 0), self, later };
+	const UBA previous = uba_encode(257, 8, 7, 0);
+
+	for (unsigned fault = 0; fault < 4; fault++) {
+		char page[BLCKSZ], payload[UNDO_SAVEPOINT_ROLLBACK_PAYLOAD_LENGTH];
+		char child[256];
+		UndoRecordHeader header;
+		UndoSavepointRollbackPayload body;
+		UndoOperationTrailer operation;
+		uint16 length;
+
+		record_page(page);
+		typed_control(UNDO_SAVEPOINT_ROLLBACK_MARKING, &header, payload);
+		memcpy(&body, payload, sizeof(body));
+		memcpy(&operation, payload + sizeof(body), sizeof(operation));
+		/* Slot 0 belongs to a different TT slot. The control in slot 1
+		 * was reserved before the record that became its start in slot 2. */
+		header.tt_slot_id = 8;
+		header.prev_uba = body.start_uba = fault == 1 ? self : later;
+		body.stop_uba = fault == 2 ? self : (UBA)InvalidUba_init;
+		body.next_uba = fault == 3 ? self : previous;
+		body.visited_count = 1;
+		body.rollback_sequence = operation.operation_sequence = 8;
+		memcpy(payload, &body, sizeof(body));
+		memcpy(payload + sizeof(body), &operation, sizeof(operation));
+		record_append(page, header, payload, sizeof(payload));
+		length = typed_data(UNDO_RECORD_INSERT, CLUSTER_SAVEPOINT_EFFECT_DISCARDED, &header, child);
+		header.tt_slot_id = 8;
+		header.flags &= ~UNDO_REC_FLAG_FIRST_IN_TX;
+		header.prev_uba = previous;
+		record_append(page, header, child, length);
+
+		for (unsigned i = 0; i < lengthof(addresses); i++) {
+			ClusterRecoveryUndoRecord out;
+			ClusterRecoveryUndoResult result;
+
+			memset(&out, 0xa5, sizeof(out));
+			result = cluster_recovery_undo_record_read_typed(page, BLCKSZ, 258, 9, 2,
+															 addresses[i], &out);
+			if (fault == 0)
+				UT_ASSERT_EQ(result, CLUSTER_RECOVERY_UNDO_ENTRY);
+			else {
+				UT_ASSERT_EQ(result, CLUSTER_RECOVERY_UNDO_CORRUPT);
+				UT_ASSERT(record_zero(&out));
+			}
+		}
+	}
+}
+
 UT_TEST(test_typed_entry_retains_exact_read_key_and_argument_checks)
 {
 	char page[BLCKSZ], payload[256];
@@ -1037,7 +1090,7 @@ UT_TEST(test_tt40_unused_requires_every_byte_zero_before_export)
 int
 main(void)
 {
-	UT_PLAN(20);
+	UT_PLAN(27);
 	UT_RUN(test_protected_header_rejects_single_byte_damage_before_export);
 	UT_RUN(test_torn_header_is_not_a_stable_qualified_base);
 	UT_RUN(test_original_initializer_and_generation_zero);
@@ -1057,6 +1110,7 @@ main(void)
 	UT_RUN(test_original_entry_rejects_extensions_even_when_selecting_legacy);
 	UT_RUN(test_typed_corrupt_sibling_cannot_export_valid_selected_prefix);
 	UT_RUN(test_typed_control_contradictions_clear_every_output);
+	UT_RUN(test_typed_control_checks_links_against_its_own_directory_entry);
 	UT_RUN(test_typed_entry_retains_exact_read_key_and_argument_checks);
 	UT_RUN(test_tt40_complete_inventory_preserves_original_identity_and_generation);
 	UT_RUN(test_tt40_unaligned_same_raw_different_epoch_is_never_widened);

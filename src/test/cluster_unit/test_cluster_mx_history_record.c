@@ -175,7 +175,7 @@ UT_TEST(history_global_keeps_non_target_record)
 UT_TEST(history_physical_binding_and_slot_directory)
 {
 	HistoryFixture f;
-	for (int i = 0; i < 6; i++) {
+	for (int i = 0; i < 8; i++) {
 		history_init(&f);
 		if (i == 0)
 			f.reader.record.tt_slot_id++;
@@ -187,6 +187,10 @@ UT_TEST(history_physical_binding_and_slot_directory)
 			f.reader.record.tt_wrap_plus1++;
 		if (i == 4)
 			f.reader.record.prev_uba = f.reader.current;
+		if (i == 6)
+			f.reader.record.prev_uba = uba_encode(2, 7, 2, 1);
+		if (i == 7)
+			f.reader.record.prev_uba = uba_encode(2, 8, 2, 0);
 		history_pack(&f);
 		if (i == 5)
 			((UndoSlotDirEntry *)(f.data.data + BLCKSZ - sizeof(UndoSlotDirEntry)))
@@ -471,6 +475,33 @@ UT_TEST(history_valid_marking_progress_and_active_stays_active)
 	UT_ASSERT_EQ(f.fresh.effect, 0);
 }
 
+UT_TEST(history_control_rejects_each_self_link)
+{
+	for (int field = 0; field < 3; field++) {
+		HistoryFixture f;
+		UndoSavepointRollbackPayload control;
+
+		history_init(&f);
+		history_control(&f, UNDO_SAVEPOINT_ROLLBACK_MARKING);
+		memcpy(&control, f.reader.body, sizeof(control));
+		control.rollback_sequence = f.reader.operation.operation_sequence;
+		control.visited_count = 1;
+		control.last_effect_wal_lsn = 100;
+		control.next_uba = uba_encode(1, 5, 2, 0);
+		if (field == 0)
+			f.reader.record.prev_uba = control.start_uba = f.reader.current;
+		else if (field == 1)
+			control.stop_uba = f.reader.current;
+		else
+			control.next_uba = f.reader.current;
+		memcpy(f.reader.body, &control, sizeof(control));
+		history_pack(&f);
+		UT_ASSERT(!history_capture(&f));
+		UT_ASSERT(history_zero(&f.captured, sizeof(f.captured)));
+		UT_ASSERT(history_zero(f.bytes.data, BLCKSZ));
+	}
+}
+
 UT_TEST(history_control_count_needs_new_cursor_and_effect_wal)
 {
 	HistoryFixture f;
@@ -584,7 +615,7 @@ UT_TEST(creator_uses_original_decoder_and_exact_update_replacement)
 int
 main(int argc pg_attribute_unused(), char **argv pg_attribute_unused())
 {
-	UT_PLAN(19);
+	UT_PLAN(20);
 	printf("# history record view: %zu bytes\n", sizeof(ClusterMxHistoryRecord));
 	UT_RUN(history_root_operation_and_prior);
 	UT_RUN(history_global_keeps_non_target_record);
@@ -599,6 +630,7 @@ main(int argc pg_attribute_unused(), char **argv pg_attribute_unused())
 	UT_RUN(history_update_new_target_and_unrelated_global);
 	UT_RUN(history_fresh_relocated_slot_and_bounded_first_bytes);
 	UT_RUN(history_control_mutable_fields_and_terminal_freeze);
+	UT_RUN(history_control_rejects_each_self_link);
 	UT_RUN(history_valid_marking_progress_and_active_stays_active);
 	UT_RUN(history_control_count_needs_new_cursor_and_effect_wal);
 	UT_RUN(history_unknown_request_wrap_still_binds_exact_tt_echo);
