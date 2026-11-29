@@ -182,6 +182,22 @@ class Accounting(unittest.TestCase):
         stats = measure(rows + fallback)
         self.assertEqual(stats['critical_messages_histogram'], {5: 1})
 
+    def test_each_cost_gate_requires_evidence_for_every_handoff(self):
+        totals = m.Measurements()
+        totals.counts = [15000] * 4
+        self.assertTrue(all(m.gates(totals.counts, 60 * SECOND, 0, True, True).values()))
+        for messages, rounds, msg_ok, rt_ok in [
+                ({2: 59999, 3: 1}, {1: 59999, 2: 1}, True, True),
+                ({2: 59999, 5: 1}, {1: 59999, 2: 1}, False, True),
+                ({2: 59999, 3: 1}, {1: 59999, 3: 1}, True, False),
+                ({2: 59999, 7: 1}, {1: 59999, 3: 1}, False, False),
+                ({2: 59999}, {}, False, False)]:
+            with self.subTest(messages=messages, rounds=rounds):
+                totals.messages, totals.handoff_rounds = Counter(messages), Counter(rounds)
+                self.assertEqual(totals.cost_gates(),
+                                 dict(critical_messages_within_budget=msg_ok,
+                                      round_trips_within_budget=rt_ok))
+
     def test_nearest_rank_and_exact_rate_boundaries(self):
         self.assertEqual(m.percentiles(list(range(1, 101))), {'p50':50, 'p99':99})
         counts = [15000] * 4
@@ -438,74 +454,81 @@ class Driver(unittest.TestCase):
         original = [{'settings_sha256':str(n)*64} for n in range(4)]
         self.assertNotEqual(driver.settings_id(original), driver.settings_id(original[::-1]))
 
+    def capture_fixture(self, scenario, folder, path_for_turn, unit=SECOND):
+        # A scaled workload window keeps the CLI regression small.
+        _, _, fork, block = scenario
+        tag = (*TAG[:3], fork, block)
+        records = {n:bytearray() for n in range(4)}
+        calls = []
+        owners = [dict(pid=50+n) for n in range(4)]
+
+        class Conn:
+            def __init__(self, node):
+                self.node = node
+                self.info = SimpleNamespace(backend_pid=20+node)
+
+            async def execute(self, sql, params=()):
+                n = self.node
+                if sql == driver.cpu.SAMPLE_SQL:
+                    count = len(calls)
+                    async def fetchall():
+                        return cpu_rows(n, count)
+                    return SimpleNamespace(fetchall=fetchall)
+                if sql == driver.TAG_SQL:
+                    async def fetchone():
+                        return tag[:3]
+                    return SimpleNamespace(fetchone=fetchone)
+                seq = len(calls)//4 + 1
+                calls.append((n,sql,params))
+                for e in path_for_turn(len(calls)):
+                    pid = 20+n
+                    rotate = lambda v: (v+n)%4
+                    values = e.values
+                    if e.kind == m.BEGIN:
+                        values = (seq, params[0], 0, 0)
+                    if e.kind == m.DONE:
+                        values = (seq, 2 if fork else 1, 0, 0)
+                    records[rotate(e.node)].extend(m.RECORD.pack(
+                        *tag, n, e.time, e.formation, e.session, e.attempt+seq, e.base,
+                        e.final, *values, pid, rotate(e.node), rotate(e.peer),
+                        e.kind, e.detail, e.flags, 0))
+
+        async def one(conn, sql, params=()):
+            if 'trace_begin' in sql:
+                conn.epoch = params[-1]
+                records[conn.node].clear()
+            if 'trace_stats' in sql:
+                count = len(records[conn.node]) // 128
+                return json.dumps(dict(state=2, epoch=conn.epoch, tag=tag, count=count,
+                                       exported=count, capacity=1024, owner_pid=50+conn.node,
+                                       record_bytes=128, overflow=0, late_events=0,
+                                       suppressed=0, started_us=1, sealed_us=400000))
+            if 'trace_export' in sql:
+                return bytes(records[conn.node])
+            return True
+
+        controls = [Conn(n) for n in range(4)]
+        workers = {(n,0):Conn(n) for n in range(4)}
+        # Two 30-unit timed segments with a 10-unit export gap.
+        clock = [1, 2, 3, 4, 5, 30*unit+1,
+                 40*unit+1, 40*unit+2, 40*unit+3, 40*unit+4, 40*unit+5, 70*unit+1]
+        with patch.object(driver, 'MIN_SECONDS', 60*unit/SECOND), \
+                patch.object(m, 'MIN_SECONDS', 60*unit/SECOND), \
+                patch.object(driver, 'one', one), patch.object(driver, 'TURNS_PER_EXPORT', 4), \
+                patch.object(driver.time, 'monotonic_ns', side_effect=clock), \
+                patch.object(driver.cpu, 'monotonic_ns', side_effect=(
+                    [0]*8 + [30*unit+2]*8 + [40*unit]*8 + [70*unit+2]*8)):
+            result = asyncio.run(driver.phase(scenario, folder, controls, workers, owners,
+                                              dict.fromkeys(workers,0),1,RuntimeError, lms_cpu=True))
+        return result, calls
+
     def test_capture_driver_all_forks(self):
-        # Transport boundary only is replaced. Exercise scheduling, raw
-        # export, sealing, decoding, scoring and persisted JSON together.
         for scenario in driver.SCENARIOS:
-            name, rel, fork, block = scenario
+            name, _, fork, block = scenario
             tag = (*TAG[:3], fork, block)
-            records = {n:bytearray() for n in range(4)}
-            calls = []
-            owners = [dict(pid=50+n) for n in range(4)]
-
-            class Conn:
-                def __init__(self, node):
-                    self.node = node
-                    self.info = SimpleNamespace(backend_pid=20+node)
-
-                async def execute(self, sql, params=()):
-                    n = self.node
-                    if sql == driver.cpu.SAMPLE_SQL:
-                        count = len(calls)
-                        async def fetchall():
-                            return cpu_rows(n, count)
-                        return SimpleNamespace(fetchall=fetchall)
-                    if sql == driver.TAG_SQL:
-                        async def fetchone():
-                            return tag[:3]
-                        return SimpleNamespace(fetchone=fetchone)
-                    seq = len(calls)//4 + 1
-                    calls.append((n,sql,params))
-                    for e in episode():
-                        pid = 20+n
-                        rotate = lambda v: (v+n)%4
-                        values = e.values
-                        if e.kind == m.BEGIN:
-                            values = (seq, params[0], 0, 0)
-                        if e.kind == m.DONE:
-                            values = (seq, 2 if fork else 1, 0, 0)
-                        records[rotate(e.node)].extend(m.RECORD.pack(
-                            *tag, n, e.time, e.formation, e.session, e.attempt+seq, e.base,
-                            e.final, *values, pid, rotate(e.node), rotate(e.peer),
-                            e.kind, e.detail, e.flags, 0))
-
-            async def one(conn, sql, params=()):
-                if 'trace_begin' in sql:
-                    conn.epoch = params[-1]
-                    records[conn.node].clear()
-                if 'trace_stats' in sql:
-                    count = len(records[conn.node]) // 128
-                    return json.dumps(dict(state=2, epoch=conn.epoch, tag=tag, count=count,
-                                           exported=count, capacity=1024, owner_pid=50+conn.node,
-                                           record_bytes=128, overflow=0, late_events=0,
-                                           suppressed=0, started_us=1, sealed_us=400000))
-                if 'trace_export' in sql:
-                    return bytes(records[conn.node])
-                return True
-
-            controls = [Conn(n) for n in range(4)]
-            workers = {(n,0):Conn(n) for n in range(4)}
-            # 30s of actual calls, 10s capture pause, then 30s of actual calls.
-            clock = [1, 2, 3, 4, 5, 30*SECOND+1,
-                     40*SECOND+1, 40*SECOND+2, 40*SECOND+3, 40*SECOND+4, 40*SECOND+5, 70*SECOND+1]
-            with self.subTest(fork=name), tempfile.TemporaryDirectory() as tmp, \
-                    patch.object(driver, 'one', one), patch.object(driver, 'TURNS_PER_EXPORT', 4), \
-                    patch.object(driver.time, 'monotonic_ns', side_effect=clock), \
-                    patch.object(driver.cpu, 'monotonic_ns', side_effect=(
-                        [0]*8 + [30*SECOND+2]*8 + [40*SECOND]*8 + [70*SECOND+2]*8)):
+            with self.subTest(fork=name), tempfile.TemporaryDirectory() as tmp:
                 folder = Path(tmp)/name
-                result = asyncio.run(driver.phase(scenario, folder, controls, workers, owners,
-                                                  dict.fromkeys(workers,0),1,RuntimeError, lms_cpu=True))
+                result, calls = self.capture_fixture(scenario, folder, lambda turn: episode())
                 self.assertEqual(result['status'], 'FAIL')
                 self.assertEqual(result['active_ns'], 60*SECOND)
                 self.assertEqual(result['elapsed_ns'], 70*SECOND)
@@ -527,6 +550,50 @@ class Driver(unittest.TestCase):
                 self.assertEqual([c[0] for c in calls], list(range(4))*2)
                 self.assertEqual([c[2] for c in calls],
                                  [(n,fork) if fork else (n+1,) for n in range(4)]*2)
+
+    def test_group_rejects_a_status_without_cost_evidence(self):
+        scenarios = [dict(scenario=s[0], status='PASS',
+                          gates=dict(critical_messages_within_budget=True, round_trips_within_budget=True))
+                     for s in driver.SCENARIOS]
+        with tempfile.TemporaryDirectory() as tmp:
+            for gates in [{}, {'critical_messages_within_budget': True}, {'round_trips_within_budget': True}]:
+                with self.subTest(gates=gates):
+                    scenarios[2]['gates'] = gates
+                    self.assertEqual(driver.finish_group(Path(tmp), dict(scenarios=scenarios), SECOND), 1)
+
+    def test_single_over_budget_handoff_denies_group_and_keeps_diagnostics(self):
+        for split in (True, False):
+            with self.subTest(split=split), tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                scenarios = []
+                for scenario in driver.SCENARIOS:
+                    def path(turn):
+                        if scenario[0] == 'vm' and turn == 2:
+                            return episode(master=1, split=split)
+                        return episode(master=0)
+
+                    # Eight handoffs in seven simulated milliseconds clear the real rate gate.
+                    result, _ = self.capture_fixture(scenario, folder/scenario[0], path, unit=100_000)
+                    scenarios.append(json.loads((folder/scenario[0]/'result.json').read_text()))
+                    over = split and scenario[0] == 'vm'
+                    self.assertEqual(result['status'], 'FAIL' if over else 'PASS')
+                    self.assertEqual({k for k, v in result['gates'].items() if not v},
+                                     {'critical_messages_within_budget', 'round_trips_within_budget'}
+                                     if over else set())
+                vm = scenarios[1]
+                self.assertLess(vm['critical_messages_per_handoff'], 3)
+                self.assertLess(vm['handoff_round_trip_bound_per_committed_turn'], 2)
+                rows = [json.loads(line) for line in (folder/'vm'/'handoffs.jsonl').read_text().splitlines()]
+                self.assertEqual(len(rows), 8)
+                self.assertEqual([(r['critical_messages'], r['round_trip_upper_bound'])
+                                  for r in rows if r['requester'] == 1 and r['operation'] == 1],
+                                 [(7, 3) if split else (3, 2)])
+                self.assertTrue((folder/'vm'/'segment-0001'/'node-1.bin').stat().st_size)
+                ledger = dict(scenarios=scenarios)
+                self.assertEqual(driver.finish_group(folder, ledger, SECOND), 1 if split else 0)
+                self.assertEqual(json.loads((folder/'ledger.json').read_text())['status'],
+                                 'FAIL' if split else 'PASS')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -16,6 +16,8 @@ NODES = range(4)
 SECOND = 1_000_000_000
 MIN_SECONDS = 60
 MIN_RATE = 1000
+MAX_CRITICAL_MESSAGES = 3
+MAX_ROUND_TRIPS = 2
 
 
 class Event(NamedTuple):
@@ -185,6 +187,16 @@ class Measurements:
         self.latencies.append(latency)
         self.messages[critical.messages] += 1
         self.handoff_rounds[critical.round_trip_bound] += 1
+
+    def cost_gates(self):
+        handoffs = sum(self.counts)
+
+        def within_budget(histogram, limit):
+            return (handoffs > 0 and sum(histogram.values()) == handoffs
+                    and max(histogram, default=0) <= limit)
+
+        return dict(critical_messages_within_budget=within_budget(self.messages, MAX_CRITICAL_MESSAGES),
+                    round_trips_within_budget=within_budget(self.handoff_rounds, MAX_ROUND_TRIPS))
 
     def summary(self):
         n = len(self.latencies)

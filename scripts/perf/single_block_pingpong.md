@@ -63,12 +63,21 @@ heap, VM and FSM each qualify on the same binary. Each scenario requires
 
 - At least 1,000 verified remote current-X handoffs per elapsed second and a
   handoff on each of the four nodes.
+- Every verified handoff has at most three critical messages and a synchronous
+  round-trip upper bound of at most two. Either exceeded limit fails the
+  scenario and the group, even when both averages are within budget.
 - Zero wait-to-error conversions. The first failed call ends the workload and
   its SQLSTATE and server detail are retained. A typed expiry counts once.
   An error with unknown cause leaves the count null and fails qualification.
 - Every observed queue head within its own recorded no-progress budget and
   complete, isolated measurement evidence. A head still pending at seal is
   measured through that node's seal time and disqualifies the scenario.
+
+Use a version 2 ledger for workload admission. The group records the limits in
+`handoff_budget`. Each scenario must pass both `critical_messages_within_budget`
+and `round_trips_within_budget`. An over-budget handoff stays in
+`handoffs.jsonl`, and its raw trace remains available for diagnosis. Version 1
+PASS results predate these checks.
 
 The ledger reports counts by node, nearest-rank acquisition latency p50/p99 in
 microseconds, the distribution and mean of critical messages per handoff, and

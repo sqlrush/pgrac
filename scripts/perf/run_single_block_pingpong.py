@@ -14,8 +14,8 @@ import time
 from datetime import datetime, timezone
 
 import pingpong_lms_cpu as cpu
-from pingpong_metrics import (EvidenceError, MIN_RATE, MIN_SECONDS, Measurements, NODES, SECOND,
-                             account, decode, gates, wait_error)
+from pingpong_metrics import (EvidenceError, MAX_CRITICAL_MESSAGES, MAX_ROUND_TRIPS, MIN_RATE,
+                             MIN_SECONDS, Measurements, NODES, SECOND, account, decode, gates, wait_error)
 
 
 MAX_GROUPS = 3
@@ -280,6 +280,7 @@ async def phase(scenario, folder, controls, workers, nodes, sequences, clients_p
             report['lms_cpu_by_node'] = cpu.summarize([segment for _, segment in segments])
         checks = gates(totals.counts, elapsed, report['wait_to_error'], totals.head_ok,
                        'failed_turn' not in report)
+        checks.update(totals.cost_gates())
         checks.update(active_duration=active_ns >= MIN_SECONDS * SECOND,
                       isolated=totals.other_backend_installs == 0)
         report.update(gates=checks, status='PASS' if all(checks.values()) else 'FAIL')
@@ -344,7 +345,19 @@ async def run(args, folder, build, ledger):
         after = [await identify(c,n,build) for n,c in enumerate(controls)]
         if after != nodes:
             raise EvidenceError('server or effective configuration changed during measurement')
-    return len(ledger['scenarios']) == 3 and all(r['status'] == 'PASS' for r in ledger['scenarios'])
+
+
+def finish_group(folder, ledger, elapsed_ns):
+    scenarios = ledger['scenarios']
+    passed = ('error' not in ledger and elapsed_ns <= GROUP_SECONDS * SECOND
+              and [r['scenario'] for r in scenarios] == [s[0] for s in SCENARIOS]
+              and all(r['status'] == 'PASS'
+                      and r.get('gates', {}).get('critical_messages_within_budget') is True
+                      and r.get('gates', {}).get('round_trips_within_budget') is True
+                      for r in scenarios))
+    ledger.update(elapsed_ns=elapsed_ns, status='PASS' if passed else 'FAIL')
+    save_json(folder/'ledger.json', ledger)
+    return 0 if passed else 1
 
 
 def main():
@@ -371,21 +384,20 @@ def main():
     with reserve(args.campaign, shape, build) as folder:
         ledger = json.loads((folder/'ledger.json').read_text())
         group_start = time.monotonic_ns()
-        ledger.update(schema_version=1, scenarios=[], started_utc=datetime.now(timezone.utc).isoformat())
+        ledger.update(schema_version=2, scenarios=[], started_utc=datetime.now(timezone.utc).isoformat(),
+                      handoff_budget=dict(max_critical_messages=MAX_CRITICAL_MESSAGES,
+                                          max_round_trip_upper_bound=MAX_ROUND_TRIPS))
         save_json(folder/'ledger.json', ledger)
         async def bounded():
             async with asyncio.timeout(GROUP_SECONDS):
-                return await run(args, folder, build, ledger)
+                await run(args, folder, build, ledger)
         try:
-            passed = asyncio.run(bounded())
+            asyncio.run(bounded())
         except (Exception, KeyboardInterrupt) as exc:
-            passed = False
             ledger['error'] = error_text(exc)
-        ledger['elapsed_ns'] = time.monotonic_ns() - group_start
-        ledger['status'] = 'PASS' if passed and ledger['elapsed_ns'] <= GROUP_SECONDS * SECOND else 'FAIL'
-        save_json(folder/'ledger.json', ledger)
+        exit_code = finish_group(folder, ledger, time.monotonic_ns() - group_start)
         print(ledger['status'], folder/'ledger.json')
-        return 0 if ledger['status'] == 'PASS' else 1
+        return exit_code
 
 
 if __name__ == '__main__':
