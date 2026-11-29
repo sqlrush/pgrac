@@ -1869,16 +1869,19 @@ cluster_xid_stripe_join_gate(bool self_may_seed)
  * Lazy latch + published-state accessors.
  * ============================================================ */
 
-void
-cluster_xid_stripe_lazy_latch(void)
+static bool
+stripe_lazy_latch(bool wait)
 {
 	uint64 floor = 0;
 	bool published = false;
 
 	if (stripe_latch_done || StripeBootShmem == NULL)
-		return;
+		return true;
 
-	LWLockAcquire(&StripeBootShmem->lock, LW_SHARED);
+	if (wait)
+		LWLockAcquire(&StripeBootShmem->lock, LW_SHARED);
+	else if (!LWLockConditionalAcquire(&StripeBootShmem->lock, LW_SHARED))
+		return false;
 	if (StripeBootShmem->disk_state == CLUSTER_XID_STRIPE_DISK_PUBLISHED) {
 		published = true;
 		floor = StripeBootShmem->floor_full;
@@ -1886,11 +1889,35 @@ cluster_xid_stripe_lazy_latch(void)
 	LWLockRelease(&StripeBootShmem->lock);
 
 	if (!published)
-		return; /* stays unlatched; wrappers keep failing closed */
+		return true; /* stays unlatched; wrappers keep failing closed */
 
 	cluster_xid_stripe_latch_runtime(true, cluster_xid_allocation_slot(),
 									 FullTransactionIdFromU64(floor));
 	stripe_latch_done = true;
+	return true;
+}
+
+void
+cluster_xid_stripe_lazy_latch(void)
+{
+	(void) stripe_lazy_latch(true);
+}
+
+/* BUSY is distinct from an inactive or unpublished activation. */
+bool
+cluster_xid_stripe_try_is_mine(FullTransactionId xid, bool *mine)
+{
+	if (cluster_xid_stripe_latched_origin(xid, mine))
+		return true;
+
+	*mine = false;
+	if (cluster_enabled && cluster_xid_striping)
+	{
+		if (!stripe_lazy_latch(false))
+			return false;
+		(void) cluster_xid_stripe_latched_origin(xid, mine);
+	}
+	return true;
 }
 
 /*

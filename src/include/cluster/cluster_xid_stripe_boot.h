@@ -133,6 +133,8 @@ extern ClusterXidStripeJoinProgress cluster_xid_stripe_join_progress(bool self_m
  * then never again for the life of the process).
  */
 extern void cluster_xid_stripe_lazy_latch(void);
+/* False only on first-latch contention. Otherwise mine reports local ownership. */
+extern bool cluster_xid_stripe_try_is_mine(FullTransactionId xid, bool *mine);
 
 /*
  * Companion lazy latch for the mxid stripe face (spec-7.1 D3-a):

@@ -8622,7 +8622,14 @@ clean-clog-native-transam:
 clean: clean-clog-native-transam
 .PHONY: clean-clog-native-transam
 
+clog_probe_origin_sources = $(srcdir)/clog_probe_stripe_fixture.c \
+		$(top_srcdir)/src/backend/cluster/cluster_cr.c \
+		$(top_srcdir)/src/backend/cluster/cluster_xid_stripe.c \
+		$(top_srcdir)/src/backend/access/transam/varsup.c
+
 test_cluster_clog_native_status: test_cluster_clog_native_status.c \
+		$(clog_probe_origin_sources) \
+		$(top_srcdir)/src/backend/cluster/cluster_xid_stripe_boot.c \
 		test_cluster_clog_native_io.c test_cluster_slru_clog_managed_write.c \
 		test_cluster_clog_no_creation.h \
 		test_cluster_clog_write_snapshot.c unit_test.h \
@@ -8635,7 +8642,7 @@ test_cluster_clog_native_status: test_cluster_clog_native_status.c \
 		$(top_srcdir)/src/common/cluster_recovery_file_identity.c \
 		$(wildcard $(top_srcdir)/src/include/cluster/cluster_control_native_files.h) \
 		cluster_catalog_trace_test.o
-	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< $(clog_probe_origin_sources) \
 		$(top_srcdir)/src/common/cluster_clog_file.c \
 		$(top_srcdir)/src/common/cluster_clog_wal.c \
 		$(top_srcdir)/src/common/cluster_recovery_file_identity.c \

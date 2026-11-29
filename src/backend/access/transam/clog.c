@@ -1197,13 +1197,16 @@ ClusterClogProbeOwnResidentHeld(TransactionId xid, XidStatus *status)
 	ClusterClogProbeResult result = CLUSTER_CLOG_PROBE_UNAVAILABLE;
 	XidStatus observed = TRANSACTION_STATUS_IN_PROGRESS;
 	TransactionId floor;
+	ClusterNativeOriginResult origin;
 
 	if (status == NULL || !TransactionIdIsNormal(xid) || !cluster_enabled ||
-		cluster_node_id < 0 || InRecovery || ShmemVariableCache == NULL || XactCtl->shared == NULL ||
-		!cluster_cr_native_origin_epoch0_provable(xid))
+		cluster_node_id < 0 || InRecovery || ShmemVariableCache == NULL || XactCtl->shared == NULL)
 		return result;
-	/* The original epoch-zero/issuer check precedes the truncation lock.
-	 * From here on only try the two shared locks and inspect resident bytes. */
+	origin = cluster_cr_try_native_origin_epoch0(xid);
+	if (origin == CLUSTER_NATIVE_ORIGIN_BUSY)
+		return CLUSTER_CLOG_PROBE_BUSY;
+	if (origin != CLUSTER_NATIVE_ORIGIN_PROVEN)
+		return CLUSTER_CLOG_PROBE_UNAVAILABLE;
 	if (!LWLockConditionalAcquire(XactTruncationLock, LW_SHARED))
 		return CLUSTER_CLOG_PROBE_BUSY;
 	floor = ShmemVariableCache->oldestClogXid;

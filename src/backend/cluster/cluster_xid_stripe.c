@@ -226,6 +226,16 @@ cluster_xid_is_mine(TransactionId xid)
 	return slot >= 0 && slot == stripe_runtime.my_slot;
 }
 
+/* Inspect only the process-local activation. False means it is unlatched. */
+bool
+cluster_xid_stripe_latched_origin(FullTransactionId xid, bool *mine)
+{
+	if (!stripe_runtime.active)
+		return false;
+	*mine = cluster_xid_origin_slot_full(xid, stripe_runtime.floor_full) == stripe_runtime.my_slot;
+	return true;
+}
+
 /*
  * Runtime wrapper: does xid PROVABLY derive to another node's slot?
  * True only above the activation floor with the stripe runtime latched

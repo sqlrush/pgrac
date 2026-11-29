@@ -104,6 +104,8 @@ extern bool cluster_xid_lag_exceeds(FullTransactionId local_next, FullTransactio
  */
 extern int cluster_xid_origin_slot(TransactionId xid);
 extern bool cluster_xid_is_mine(TransactionId xid);
+/* False if unlatched. Otherwise sets mine using the cached floor and slot. */
+extern bool cluster_xid_stripe_latched_origin(FullTransactionId xid, bool *mine);
 extern bool cluster_xid_provably_foreign(TransactionId xid);
 extern bool cluster_xid_foreign_class_cheap(TransactionId xid);
 

@@ -74,6 +74,7 @@
 #include "cluster/cluster_undo_record_api.h"
 #include "cluster/cluster_xnode_profile.h" /* spec-5.59 D3: profiling probes */
 #include "cluster/cluster_xid_stripe.h"
+#include "cluster/cluster_xid_stripe_boot.h"
 
 
 /*
@@ -1605,18 +1606,54 @@ cluster_cr_native_prehistory_disabled(void)
 	return pg_atomic_read_u64(&CRShared->native_prehistory_disabled) != 0;
 }
 
+static bool
+native_origin_reader_held(TransactionId xid)
+{
+	return CRShared != NULL && TransactionIdIsNormal(xid)
+		&& pg_atomic_read_u64(&CRShared->native_prehistory_disabled) == 0
+		&& LWLockHeldByMeInMode(&CRShared->native_prehistory_lock, LW_SHARED);
+}
+
+static bool
+native_origin_before_epoch0_next(TransactionId xid, FullTransactionId next)
+{
+	return FullTransactionIdIsValid(next) && EpochFromFullTransactionId(next) == 0
+		&& (uint64) xid < U64FromFullTransactionId(next);
+}
+
 bool
 cluster_cr_native_origin_epoch0_provable(TransactionId xid)
 {
-	FullTransactionId next;
+	return native_origin_reader_held(xid)
+		&& native_origin_before_epoch0_next(xid, ReadNextFullTransactionId())
+		&& cluster_xid_is_mine(xid);
+}
 
-	if (CRShared == NULL || !TransactionIdIsNormal(xid)
-		|| pg_atomic_read_u64(&CRShared->native_prehistory_disabled) != 0
-		|| !LWLockHeldByMeInMode(&CRShared->native_prehistory_lock, LW_SHARED))
-		return false;
-	next = ReadNextFullTransactionId();
-	return FullTransactionIdIsValid(next) && EpochFromFullTransactionId(next) == 0
-		   && (uint64)xid < U64FromFullTransactionId(next) && cluster_xid_is_mine(xid);
+ClusterNativeOriginResult
+cluster_cr_try_native_origin_epoch0(TransactionId xid)
+{
+	FullTransactionId next;
+	FullTransactionId full;
+	bool mine;
+
+	if (!native_origin_reader_held(xid) || ShmemVariableCache == NULL)
+		return CLUSTER_NATIVE_ORIGIN_UNPROVEN;
+
+	/* The allocator can flush WAL under this lock. Use a single sample for
+	 * both the allocation bound and the stripe's signed-window widening. */
+	if (!LWLockConditionalAcquire(XidGenLock, LW_SHARED))
+		return CLUSTER_NATIVE_ORIGIN_BUSY;
+	next = ShmemVariableCache->nextXid;
+	LWLockRelease(XidGenLock);
+
+	if (!native_origin_before_epoch0_next(xid, next))
+		return CLUSTER_NATIVE_ORIGIN_UNPROVEN;
+	full = cluster_xid_widen(xid, next);
+	if (U64FromFullTransactionId(full) != (uint64) xid)
+		return CLUSTER_NATIVE_ORIGIN_UNPROVEN;
+	if (!cluster_xid_stripe_try_is_mine(full, &mine))
+		return CLUSTER_NATIVE_ORIGIN_BUSY;
+	return mine ? CLUSTER_NATIVE_ORIGIN_PROVEN : CLUSTER_NATIVE_ORIGIN_UNPROVEN;
 }
 
 void

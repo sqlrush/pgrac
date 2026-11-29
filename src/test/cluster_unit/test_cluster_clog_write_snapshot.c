@@ -37,7 +37,10 @@ static bool control_held, io_held, inject_update, fail_write, short_write, fail_
 #ifdef CLOG_FIXTURE_RESIDENT_PROBE
 static bool probe_trunc_held;
 static LWLock *probe_busy_lock;
-static unsigned probe_try_count;
+static unsigned probe_try_count, probe_blocking_calls, probe_xid_tries, probe_stripe_tries;
+static LWLock *probe_prehistory_lock, *probe_stripe_lock, *probe_origin_held;
+static bool probe_prehistory_held;
+static LWLockMode probe_prehistory_mode;
 #endif
 static bool fixture_io_wait_mode;
 static void (*fixture_io_wait) (void);
@@ -51,7 +54,13 @@ static size_t written_length;
 static int error_code;
 
 bool InRecovery;
-void LWLockInitialize(LWLock *lock pg_attribute_unused(), int id pg_attribute_unused()) {}
+void LWLockInitialize(LWLock *lock pg_attribute_unused(), int id pg_attribute_unused())
+{
+#ifdef CLOG_FIXTURE_RESIDENT_PROBE
+	if (id == LWTRANCHE_CLUSTER_NATIVE_PREHISTORY)
+		probe_prehistory_lock = lock;
+#endif
+}
 int pgstat_get_slru_index(const char *name pg_attribute_unused()) { return 0; }
 void *ShmemInitStruct(const char *name pg_attribute_unused(), Size size, bool *found)
 {
@@ -91,6 +100,21 @@ ExceptionalCondition(const char *condition, const char *file, int line)
 bool
 LWLockAcquire(LWLock *lock, LWLockMode mode)
 {
+#ifdef CLOG_FIXTURE_RESIDENT_PROBE
+	if (lock == XidGenLock || lock == probe_stripe_lock) {
+		/* Allow a blocking read to finish so the parent regression fails deterministically. */
+		UT_ASSERT(mode == LW_SHARED && probe_origin_held == NULL);
+		probe_origin_held = lock;
+		probe_blocking_calls++;
+		return true;
+	}
+	if (lock == probe_prehistory_lock) {
+		UT_ASSERT(!probe_prehistory_held);
+		probe_prehistory_mode = mode;
+		probe_prehistory_held = true;
+		return true;
+	}
+#endif
 #ifdef SLRU_FIXTURE_COUNT_HOLDOFF
 	if (SLRU_FIXTURE_COUNT_HOLDOFF()) HOLD_INTERRUPTS();
 #endif
@@ -115,6 +139,15 @@ void
 LWLockRelease(LWLock *lock)
 {
 #ifdef CLOG_FIXTURE_RESIDENT_PROBE
+	if (lock == probe_origin_held) {
+		probe_origin_held = NULL;
+		return;
+	}
+	if (lock == probe_prehistory_lock) {
+		UT_ASSERT(probe_prehistory_held && probe_origin_held == NULL);
+		probe_prehistory_held = false;
+		return;
+	}
 	if (lock == XactTruncationLock) {
 		UT_ASSERT(probe_trunc_held && !control_held && !io_held);
 		probe_trunc_held = false;
@@ -158,6 +191,19 @@ LWLockConditionalAcquire(LWLock *lock pg_attribute_unused(), LWLockMode mode pg_
 {
 #ifdef CLOG_FIXTURE_RESIDENT_PROBE
 	UT_ASSERT_EQ(mode, LW_SHARED);
+	if (lock == XidGenLock || lock == probe_stripe_lock) {
+		UT_ASSERT(probe_prehistory_held && !control_held && !io_held &&
+				  !probe_trunc_held && probe_origin_held == NULL);
+		if (lock == XidGenLock)
+			probe_xid_tries++;
+		else
+			probe_stripe_tries++;
+		if (lock == probe_busy_lock)
+			return false;
+		probe_origin_held = lock;
+		return true;
+	}
+	UT_ASSERT(probe_origin_held == NULL);
 	probe_try_count++;
 	if (lock == XactTruncationLock) {
 		UT_ASSERT(!control_held && !io_held && !probe_trunc_held);

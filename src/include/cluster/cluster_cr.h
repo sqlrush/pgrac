@@ -382,6 +382,16 @@ extern void cluster_cr_native_prehistory_reader_unlock(void);
  * This does not establish native-prehistory coverage or a transaction status. */
 extern bool cluster_cr_native_origin_epoch0_provable(TransactionId xid);
 
+/* Same prehistory reader lock. BUSY asks the resident probe to yield this turn. */
+typedef enum ClusterNativeOriginResult
+{
+	CLUSTER_NATIVE_ORIGIN_UNPROVEN,
+	CLUSTER_NATIVE_ORIGIN_BUSY,
+	CLUSTER_NATIVE_ORIGIN_PROVEN
+} ClusterNativeOriginResult;
+
+extern ClusterNativeOriginResult cluster_cr_try_native_origin_epoch0(TransactionId xid);
+
 /* spec-5.22f D6-3: fresh-remote-ITL-ref widening outcome counters. */
 extern uint64 cluster_vis_freshref_verdict_resolved_count(void);
 extern uint64 cluster_vis_freshref_verdict_failclosed_count(void);

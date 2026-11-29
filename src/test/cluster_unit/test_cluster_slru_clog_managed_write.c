@@ -58,6 +58,10 @@ uint64 GetSystemIdentifier(void) { return 123; }
 TimeLineID GetWALInsertionTimeLine(void) { return 1; }
 bool LWLockHeldByMeInMode(LWLock *lock, LWLockMode mode)
 {
+#ifdef CLOG_FIXTURE_RESIDENT_PROBE
+	if (lock == probe_prehistory_lock)
+		return probe_prehistory_held && mode == probe_prehistory_mode;
+#endif
 #ifdef SLRU_FIXTURE_ISSUER_HELD
 	if (lock == XidGenLock) return mode == LW_EXCLUSIVE && SLRU_FIXTURE_ISSUER_HELD();
 #endif

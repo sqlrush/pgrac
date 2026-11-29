@@ -9,6 +9,7 @@ int status_native_original_main(void);
 #include "test_cluster_clog_native_io.c"
 #endif
 #include <sys/wait.h>
+#include "cluster/cluster_xid_stripe.h"
 
 int
 errhint(const char *fmt, ...)
@@ -203,15 +204,8 @@ UT_TEST(legacy_legal_status_path_remains_unmanaged)
 static LWLockPadded probe_locks[NUM_INDIVIDUAL_LWLOCKS];
 LWLockPadded *MainLWLockArray = probe_locks;
 static VariableCacheData probe_variables;
-VariableCache ShmemVariableCache = &probe_variables;
-static bool probe_origin;
-
-bool
-cluster_cr_native_origin_epoch0_provable(TransactionId xid)
-{
-	UT_ASSERT(!control_held && !probe_trunc_held && !io_held);
-	return probe_origin && TransactionIdIsNormal(xid);
-}
+bool cluster_xid_striping;
+extern LWLock *clog_probe_reset_stripe(uint64 floor, bool published);
 
 static void
 probe_reset(void)
@@ -221,7 +215,14 @@ probe_reset(void)
 	probe_trunc_held = false;
 	probe_try_count = 0;
 	probe_busy_lock = NULL;
-	probe_origin = true;
+	probe_blocking_calls = probe_xid_tries = probe_stripe_tries = 0;
+	cluster_cr_shmem_init();
+	UT_ASSERT_NOT_NULL(probe_prehistory_lock);
+	probe_stripe_lock = clog_probe_reset_stripe(98304, true);
+	cluster_cr_native_prehistory_reader_lock();
+	cluster_xid_striping = true;
+	ShmemVariableCache = &probe_variables;
+	probe_variables.nextXid = FullTransactionIdFromU64(100000);
 	probe_variables.oldestClogXid = FirstNormalTransactionId;
 	identities[0].identity.birth_full_xid = FullTransactionIdFromU64(98304);
 }
@@ -229,12 +230,18 @@ probe_reset(void)
 static void
 probe_end(void)
 {
+	UT_ASSERT_NULL(probe_origin_held);
+	if (probe_prehistory_held)
+		cluster_cr_native_prehistory_reader_unlock();
 	UT_ASSERT(!control_held && !probe_trunc_held && !io_held);
 	UT_ASSERT_EQ(native_acquires, native_releases);
 	UT_ASSERT_EQ(native_borrows + native_opens + reads + closes + writes, 0);
 	UT_ASSERT_EQ(native_waits + flushes + syncs + queues + inserts, 0);
 	UT_ASSERT_EQ(close(borrowed), 0);
 	UT_ASSERT_EQ(unlink(filename), 0);
+	free(allocated_shared);
+	allocated_shared = NULL;
+	probe_prehistory_lock = NULL;
 }
 
 UT_TEST(cold_origin_probe_does_not_read_a_file)
@@ -251,20 +258,26 @@ UT_TEST(cold_origin_probe_does_not_read_a_file)
 
 UT_TEST(hot_origin_probe_reads_literal_bits_including_dirty_and_subcommitted)
 {
-	probe_reset();
-	for (int dirty_page = 0; dirty_page < 2; dirty_page++) {
-		dirty[0] = dirty_page;
-		for (int i = 0; i < 4; i++)
-			status_put(98308 + i, i);
-		for (int i = 0; i < 4; i++) {
+	for (unsigned i = 0; i < 4; i++) {
+		TransactionId xid = 98308 + i;
+
+		probe_reset();
+		/* Each position in this packed byte has a different issuer. */
+		cluster_node_id = xid % CLUSTER_XID_STRIDE;
+		binding.identity.origin = cached_bindings[0].identity.origin = cluster_node_id;
+		for (int j = 0; j < 4; j++)
+			status_put(98308 + j, j);
+		for (int dirty_page = 0; dirty_page < 2; dirty_page++) {
 			XidStatus status = -1;
-			UT_ASSERT_EQ(ClusterClogProbeOwnResidentHeld(98308 + i, &status), CLUSTER_CLOG_PROBE_HIT);
+
+			dirty[0] = dirty_page;
+			UT_ASSERT_EQ(ClusterClogProbeOwnResidentHeld(xid, &status), CLUSTER_CLOG_PROBE_HIT);
 			UT_ASSERT_EQ(status, i);
 			UT_ASSERT_EQ(dirty[0], dirty_page);
 		}
+		UT_ASSERT_EQ(native_acquires, 2);
+		probe_end();
 	}
-	UT_ASSERT_EQ(native_acquires, 8);
-	probe_end();
 }
 
 UT_TEST(busy_origin_probe_returns_without_waiting_or_exposing_bytes)
@@ -282,6 +295,45 @@ UT_TEST(busy_origin_probe_returns_without_waiting_or_exposing_bytes)
 		UT_ASSERT_EQ(native_acquires, cut < 2 ? 0 : 1);
 		probe_end();
 	}
+}
+
+static void
+probe_origin_contention(bool stripe_busy)
+{
+	XidStatus status = -1;
+
+	probe_reset();
+	probe_busy_lock = stripe_busy ? probe_stripe_lock : XidGenLock;
+	for (int i = 0; i < 4; i++)
+		status_put(98304 + i * CLUSTER_XID_STRIDE, i);
+	UT_ASSERT_EQ(ClusterClogProbeOwnResidentHeld(98304, &status), CLUSTER_CLOG_PROBE_BUSY);
+	UT_ASSERT_EQ(status, -1);
+	UT_ASSERT_EQ(probe_blocking_calls, 0);
+	UT_ASSERT_EQ(probe_xid_tries, 1);
+	UT_ASSERT_EQ(probe_stripe_tries, stripe_busy ? 1 : 0);
+	UT_ASSERT_EQ(probe_try_count + native_acquires + native_borrows + reads, 0);
+	UT_ASSERT_NULL(probe_origin_held);
+
+	probe_busy_lock = NULL;
+	for (int i = 0; i < 4; i++) {
+		UT_ASSERT_EQ(ClusterClogProbeOwnResidentHeld(98304 + i * CLUSTER_XID_STRIDE, &status),
+					 CLUSTER_CLOG_PROBE_HIT);
+		UT_ASSERT_EQ(status, i);
+	}
+	UT_ASSERT_EQ(probe_blocking_calls, 0);
+	UT_ASSERT_EQ(probe_xid_tries, 5);
+	UT_ASSERT_EQ(probe_stripe_tries, stripe_busy ? 2 : 1);
+	probe_end();
+}
+
+UT_TEST(origin_probe_yields_to_exclusive_allocator_before_file_borrow)
+{
+	probe_origin_contention(false);
+}
+
+UT_TEST(origin_probe_yields_to_first_stripe_latch_and_retries)
+{
+	probe_origin_contention(true);
 }
 
 UT_TEST(duplicate_resident_page_cannot_supply_status)
@@ -304,11 +356,11 @@ UT_TEST(duplicate_resident_page_cannot_supply_status)
 
 UT_TEST(origin_probe_refuses_an_unqualified_file_page_or_xid)
 {
-	for (int cut = 0; cut < 16; cut++) {
+	for (int cut = 0; cut < 24; cut++) {
 		XidStatus status = -1;
 		probe_reset();
 		switch (cut) {
-		case 0: probe_origin = false; break;
+		case 0: cluster_cr_native_prehistory_reader_unlock(); break;
 		case 1: probe_variables.oldestClogXid = 98305; break;
 		case 2: probe_variables.oldestClogXid = InvalidTransactionId; break;
 		case 3: probe_variables.oldestClogXid = 0x90000000; break;
@@ -324,10 +376,22 @@ UT_TEST(origin_probe_refuses_an_unqualified_file_page_or_xid)
 		case 13: native_current = false; break;
 		case 14: states[0] = SLRU_PAGE_EMPTY; native_current = false; break;
 		case 15: cached_bindings[0].segment++; break;
+		case 16: probe_variables.nextXid = FullTransactionIdFromEpochAndXid(1, 100000); break;
+		case 17: cluster_node_id = 1; break;
+		case 18: probe_variables.nextXid = FullTransactionIdFromU64(98304); break;
+		case 19: cluster_xid_striping = false; break;
+		case 20: probe_stripe_lock = clog_probe_reset_stripe(98320, true); break;
+		case 21: probe_stripe_lock = clog_probe_reset_stripe(98304, false); break;
+		case 22: probe_variables.nextXid = FullTransactionIdFromU64(0xffffffff); break;
+		case 23:
+			cluster_cr_native_prehistory_reader_unlock();
+			cluster_cr_native_prehistory_disable();
+			cluster_cr_native_prehistory_reader_lock();
+			break;
 		}
 		UT_ASSERT_EQ(ClusterClogProbeOwnResidentHeld(98304, &status), CLUSTER_CLOG_PROBE_UNAVAILABLE);
 		UT_ASSERT_EQ(status, -1);
-		if (cut <= 3)
+		if (cut <= 3 || cut >= 16)
 			UT_ASSERT_EQ(native_acquires, 0);
 		probe_end();
 	}
@@ -339,7 +403,7 @@ main(void)
 	strlcpy(directory, "/tmp/pgrac-clog-status-XXXXXX", sizeof(directory));
 	UT_ASSERT_NOT_NULL(mkdtemp(directory));
 	snprintf(filename, sizeof(filename), "%s/0000", directory);
-	UT_PLAN(12);
+	UT_PLAN(14);
 	UT_RUN(native_terminal_conflicts_refuse_before_any_page_change);
 	UT_RUN(native_late_child_conflicts_preserve_all_bytes_and_lsn);
 	UT_RUN(native_adopt_uses_the_same_terminal_transition_guard);
@@ -350,6 +414,8 @@ main(void)
 	UT_RUN(cold_origin_probe_does_not_read_a_file);
 	UT_RUN(hot_origin_probe_reads_literal_bits_including_dirty_and_subcommitted);
 	UT_RUN(busy_origin_probe_returns_without_waiting_or_exposing_bytes);
+	UT_RUN(origin_probe_yields_to_exclusive_allocator_before_file_borrow);
+	UT_RUN(origin_probe_yields_to_first_stripe_latch_and_retries);
 	UT_RUN(duplicate_resident_page_cannot_supply_status);
 	UT_RUN(origin_probe_refuses_an_unqualified_file_page_or_xid);
 	UT_ASSERT_EQ(rmdir(directory), 0);
