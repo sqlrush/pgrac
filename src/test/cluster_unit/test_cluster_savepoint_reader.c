@@ -569,6 +569,80 @@ UT_TEST(test_delete_current_child_raw_xmax_restored)
 	UT_ASSERT(memcmp(tuple_at(&f, 1), f.body + sizeof(UndoDeletePayload), TUPLE_BYTES) == 0);
 }
 
+/* An inner DELETE of the outer UPDATE's new tuple shares its top ITL.
+ * Rolling back the inner operation must leave the outer one undoable. */
+UT_TEST(test_nested_delete_then_update_restore_the_same_top_itl)
+{
+	ReaderFixture outer;
+	ReaderFixture inner;
+	ClusterItlSlotData outer_slot;
+	PGAlignedBlock before;
+	char outer_root[TUPLE_BYTES];
+	char outer_member[TUPLE_BYTES];
+	UndoDeletePayload deleted = { .full_tuple_length = TUPLE_BYTES,
+								  .full_tuple_offset = sizeof(deleted) };
+
+	init_fixture(&outer);
+	make_update(&outer, false);
+	ItemPointerSet(&tuple_at(&outer, 2)->t_ctid, outer.tag.blockNum, 2);
+	memcpy(outer_root, tuple_at(&outer, 1), sizeof(outer_root));
+	memcpy(outer_member, tuple_at(&outer, 2), sizeof(outer_member));
+	outer_slot = *ClusterPageGetItlSlots((Page)outer.page.data);
+
+	inner = outer;
+	inner.current = uba_encode(2, 8, 2, 0);
+	inner.locator.uba = inner.current;
+	inner.expected.operation_fxid = FullTransactionIdFromEpochAndXid(1, 102);
+	inner.expected.operation_sequence++;
+	inner.expected.command_id++;
+	inner.expected.subid++;
+	inner.operation.operation_fxid = U64FromFullTransactionId(inner.expected.operation_fxid);
+	inner.operation.operation_sequence = inner.expected.operation_sequence;
+	inner.operation.command_id = inner.expected.command_id;
+	inner.operation.subid = inner.expected.subid;
+	inner.record.record_type = UNDO_RECORD_DELETE;
+	inner.record.xid = XidFromFullTransactionId(inner.expected.operation_fxid);
+	inner.record.target_offset = 2;
+	inner.record.prev_uba = outer.current;
+	inner.record.write_scn = scn_encode(0, 1001);
+	inner.history.entries[0].after_write_scn = inner.record.write_scn;
+	inner.history.entries[0].prior = outer_slot;
+	memcpy(inner.body, &deleted, sizeof(deleted));
+	memcpy(inner.body + sizeof(deleted), outer_member, sizeof(outer_member));
+	inner.body_length = sizeof(deleted) + sizeof(outer_member);
+	seal_fixture(&inner);
+	HeapTupleHeaderSetXmax(tuple_at(&inner, 2), inner.record.xid);
+	tuple_at(&inner, 2)->t_infomask &= ~HEAP_XMAX_INVALID;
+	ClusterPageGetItlSlots((Page)inner.page.data)->undo_segment_head = inner.current;
+	ClusterPageGetItlSlots((Page)inner.page.data)->write_scn = inner.record.write_scn;
+
+	/* The outer undo cannot skip the inner operation, even under the same top. */
+	before = inner.page;
+	outer.page = inner.page;
+	UT_ASSERT(!inverse_fixture(&outer));
+	UT_ASSERT_EQ(memcmp(outer.page.data, before.data, BLCKSZ), 0);
+
+	/* Even at the correct head, a stale canonical sample is insufficient. */
+	inner.expected.top.segment_generation++;
+	UT_ASSERT(!inverse_fixture(&inner));
+	UT_ASSERT_EQ(memcmp(inner.page.data, before.data, BLCKSZ), 0);
+	inner.expected.top.segment_generation = outer.expected.top.segment_generation;
+
+	UT_ASSERT(inverse_fixture(&inner));
+	UT_ASSERT_EQ(memcmp(tuple_at(&inner, 1), outer_root, sizeof(outer_root)), 0);
+	UT_ASSERT_EQ(memcmp(tuple_at(&inner, 2), outer_member, sizeof(outer_member)), 0);
+	UT_ASSERT_EQ(memcmp(ClusterPageGetItlSlots((Page)inner.page.data), &outer_slot,
+						sizeof(outer_slot)), 0);
+
+	outer.page = inner.page;
+	UT_ASSERT(inverse_fixture(&outer));
+	UT_ASSERT_EQ(memcmp(tuple_at(&outer, 1), outer.body + sizeof(UndoUpdatePayload),
+						TUPLE_BYTES), 0);
+	UT_ASSERT(!ItemIdIsUsed(PageGetItemId((Page)outer.page.data, 2)));
+	UT_ASSERT_EQ(memcmp(ClusterPageGetItlSlots((Page)outer.page.data),
+						&outer.history.entries[0].prior, sizeof(outer_slot)), 0);
+}
+
 UT_TEST(test_delete_restores_missing_tuple_with_real_compaction)
 {
 	ReaderFixture f;
@@ -744,7 +818,7 @@ UT_TEST(test_first_operation_preserves_another_top_page_prior)
 int
 main(void)
 {
-	UT_PLAN(21);
+	UT_PLAN(22);
 	UT_RUN(test_exact_decode_and_unaligned_body);
 	UT_RUN(test_expected_identity_mismatch_clears_output);
 	UT_RUN(test_unknown_or_malformed_record_refused);
@@ -758,6 +832,7 @@ main(void)
 	UT_RUN(test_cross_page_update_restores_both_images);
 	UT_RUN(test_update_and_delete_raw_identity_required);
 	UT_RUN(test_delete_current_child_raw_xmax_restored);
+	UT_RUN(test_nested_delete_then_update_restore_the_same_top_itl);
 	UT_RUN(test_delete_restores_missing_tuple_with_real_compaction);
 	UT_RUN(test_lock_raw_child_and_role_wrap_restore);
 	UT_RUN(test_lock_canonical_top_cannot_replace_raw_xmax);
