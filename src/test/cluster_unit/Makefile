@@ -2065,8 +2065,10 @@ test_cluster_relation_wal_types.inc: $(top_srcdir)/src/backend/catalog/storage.c
 test_cluster_relation_wal_native.inc: $(top_srcdir)/src/backend/catalog/storage.c Makefile
 	awk '/^AddPendingSync\(/ { print "static void"; emit=1; found++ } \
 	     /^RelFileLocatorSkippingWAL\(/ { print "bool"; emit=1; found++ } \
-	     /^RestorePendingSyncs\(/ { print "void"; emit=1; found++ } \
-	     emit { print } /^}/ { emit=0 } END { if (found != 3) exit 1 }' $< > $@.tmp
+	     /^(RestorePendingSyncs|RelationPreTruncate|RelationCheckStorageTransaction|RelationCheckStorageDrain)\(/ \
+	         { print "void"; emit=1; found++ } \
+	     emit { print } emit && /^}/ { emit=0; done++ } \
+	     END { if (found != 6 || done != 6 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
 test_cluster_relation_wal_policy: test_cluster_relation_wal_policy.c unit_test.h \

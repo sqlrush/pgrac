@@ -12,13 +12,20 @@
  *
  * NOTES
  *    Uses the production RelationNeedsWAL macro and extracted storage owners.
- *    Only the hash storage and memory context are fixtures, not WAL policy.
+ *    Supplies hash storage, transaction inputs and the backend error boundary.
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
 
+#include <setjmp.h>
+
+#include "access/xact.h"
 #include "catalog/storage.h"
 #include "cluster/cluster_guc.h"
+#include "cluster/cluster_ic.h"
+#include "cluster/cluster_mode.h"
+#include "cluster/cluster_pcm_x_bufmgr.h"
+#include "cluster/storage/cluster_smgr.h"
 #include "utils/hsearch.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
@@ -26,6 +33,8 @@
 
 UT_DEFINE_GLOBALS();
 bool cluster_shared_config;
+bool cluster_enabled, cluster_shared_catalog;
+int cluster_node_id = 0, cluster_interconnect_tier = CLUSTER_IC_TIER_1;
 int wal_level;
 MemoryContext TopTransactionContext;
 
@@ -33,8 +42,82 @@ MemoryContext TopTransactionContext;
 #include "test_cluster_relation_wal_types.inc"
 static HTAB *pendingSyncHash;
 static PendingRelSync stored;
-static unsigned create_count, insert_count;
+static unsigned create_count, insert_count, find_count;
 static bool occupied;
+static bool child, expecting_error;
+static int sqlstate;
+static jmp_buf refusal;
+
+bool
+IsSubTransaction(void)
+{
+	return child;
+}
+
+bool
+errstart(int level, const char *domain)
+{
+	if (!expecting_error || level != ERROR)
+		abort();
+	return true;
+}
+
+bool
+errstart_cold(int level, const char *domain)
+{
+	return errstart(level, domain);
+}
+
+int
+errcode(int code)
+{
+	sqlstate = code;
+	return 0;
+}
+
+int
+errmsg(const char *fmt, ...)
+{
+	return 0;
+}
+
+int
+errdetail(const char *fmt, ...)
+{
+	return 0;
+}
+
+int
+errhint(const char *fmt, ...)
+{
+	return 0;
+}
+
+void
+errfinish(const char *file, int line, const char *function)
+{
+	UT_ASSERT(strcmp(function, "RelationCheckStorageTransaction") == 0);
+	longjmp(refusal, 1);
+}
+
+/* Tests use tier 1 and an already open relation handle. */
+int
+cluster_smgr_which_for(RelFileLocator locator, BackendId backend)
+{
+	abort();
+}
+
+SMgrRelation
+smgropen(RelFileLocator locator, BackendId backend)
+{
+	abort();
+}
+
+void
+smgrsetowner(SMgrRelation *owner, SMgrRelation reln)
+{
+	abort();
+}
 
 void
 ExceptionalCondition(const char *condition, const char *file, int line)
@@ -70,6 +153,7 @@ hash_search(HTAB *hash, const void *key, HASHACTION action, bool *found)
 		insert_count++;
 		return &stored;
 	}
+	find_count++;
 	return present ? &stored : NULL;
 }
 
@@ -79,8 +163,10 @@ static void
 reset(bool shared)
 {
 	cluster_shared_config = shared;
+	cluster_enabled = true;
+	cluster_shared_catalog = child = expecting_error = false;
 	pendingSyncHash = NULL;
-	create_count = insert_count = 0;
+	create_count = insert_count = find_count = 0;
 	occupied = false;
 	memset(&stored, 0, sizeof(stored));
 }
@@ -148,14 +234,89 @@ UT_TEST(test_nonshared_pending_sync_remains_native)
 	}
 }
 
+static void
+pretruncate(RelFileNumber number)
+{
+	SMgrRelationData smgr = {0};
+	FormData_pg_class form = {0};
+	RelationData rel = {0};
+
+	form.relpersistence = RELPERSISTENCE_PERMANENT;
+	rel.rd_locator = (RelFileLocator){1663, 5, number};
+	smgr.smgr_rlocator.locator = rel.rd_locator;
+	rel.rd_smgr = &smgr;
+	rel.rd_rel = &form;
+	RelationPreTruncate(&rel);
+}
+
+static void
+expect_child_refusal(RelFileNumber number)
+{
+	volatile bool caught = false;
+
+	child = expecting_error = true;
+	sqlstate = 0;
+	if (setjmp(refusal) == 0)
+		pretruncate(number);
+	else
+		caught = true;
+	expecting_error = false;
+	UT_ASSERT(caught);
+	UT_ASSERT_EQ(sqlstate, ERRCODE_FEATURE_NOT_SUPPORTED);
+	UT_ASSERT_EQ(find_count, 0);
+}
+
+UT_TEST(test_shared_child_pretruncate_refuses_even_without_pending_syncs)
+{
+	RelFileLocator locator = {1663, 5, FirstNormalObjectId};
+	reset(true);
+	AddPendingSync(&locator);
+	UT_ASSERT(pendingSyncHash == NULL);
+	expect_child_refusal(locator.relNumber);
+	UT_ASSERT_EQ(create_count + insert_count, 0);
+}
+
+UT_TEST(test_child_pretruncate_preserves_parent_sync_until_top_level)
+{
+	RelFileLocator locator = {1663, 5, FirstNormalObjectId};
+	reset(false);
+	AddPendingSync(&locator);
+	UT_ASSERT(occupied && !stored.is_truncated);
+	expect_child_refusal(locator.relNumber);
+	UT_ASSERT(!stored.is_truncated);
+	UT_ASSERT(RelFileLocatorSkippingWAL(locator));
+
+	child = false;
+	pretruncate(locator.relNumber);
+	UT_ASSERT(stored.is_truncated);
+	UT_ASSERT_EQ(create_count, 1);
+	UT_ASSERT_EQ(insert_count, 1);
+}
+
+UT_TEST(test_private_catalog_child_pretruncate_marks_only_matching_storage)
+{
+	RelFileLocator locator = {1663, 5, RelationRelationId};
+	reset(false);
+	AddPendingSync(&locator);
+	child = true;
+	pretruncate(AttributeRelationId);
+	UT_ASSERT(!stored.is_truncated);
+	pretruncate(locator.relNumber);
+	UT_ASSERT(stored.is_truncated);
+	UT_ASSERT_EQ(find_count, 2);
+}
+
 int
 main(void)
 {
-	UT_PLAN(4);
+	UT_PLAN(7);
 	UT_RUN(test_native_predicate_matrix);
 	UT_RUN(test_shared_storage_never_enrolls_pending_sync);
 	UT_RUN(test_shared_worker_restore_does_not_elide_wal);
 	UT_RUN(test_nonshared_pending_sync_remains_native);
+	UT_RUN(test_shared_child_pretruncate_refuses_even_without_pending_syncs);
+	UT_RUN(test_child_pretruncate_preserves_parent_sync_until_top_level);
+	UT_RUN(test_private_catalog_child_pretruncate_marks_only_matching_storage);
 	UT_DONE();
 	return ut_failed_count != 0;
 }
