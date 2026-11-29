@@ -6751,6 +6751,7 @@ test_cluster_relmap_retained_wal: test_cluster_relmap_native_owner.o \
 
 test_cluster_cold_relmap_terminal test_cluster_cold_relmap_terminal_start: test_cluster_relmap_retained_wal.c \
 		test_cluster_cold_relmap_terminal_product.o test_cluster_cold_recovery_plan_store_core.o \
+		test_cluster_cold_recovery_replay_core.o test_cluster_cold_recovery_plan_core.o \
 		test_cluster_cold_relmap_terminal_namespace.h \
 		$(top_srcdir)/src/include/cluster/cluster_cold_recovery_plan_internal.h \
 		$(top_srcdir)/src/include/cluster/cluster_relmap_terminal_internal.h
@@ -7012,8 +7013,8 @@ test_cluster_control_root test_cluster_recovery_native_inputs test_cluster_recov
 		$(if $(filter test_cluster_relmap_retained_wal test_cluster_cold_relmap_terminal test_cluster_cold_relmap_terminal_start,$@),test_cluster_relmap_retained_census.o test_cluster_relmap_pending_product.o test_cluster_relmap_pending_side_product.o $(top_builddir)/src/backend/cluster/cluster_relmap_retention.o) \
 		$(top_builddir)/src/backend/cluster/cluster_recovery_root_set.o \
 		$(if $(filter test_cluster_relmap_retained_wal test_cluster_cold_relmap_terminal test_cluster_cold_relmap_terminal_start,$@),test_cluster_relmap_observation_namespace.o,$(top_builddir)/src/backend/cluster/cluster_recovery_namespace.o) \
-		$(if $(filter test_cluster_cold_relmap_terminal test_cluster_cold_relmap_terminal_start,$@),test_cluster_cold_relmap_terminal_product.o test_cluster_cold_recovery_plan_store_core.o) \
-		$(if $(filter test_cluster_cold_relmap_terminal_start,$@),test_cluster_relmap_original_start.o test_cluster_relmap_start_ctrc_record.o test_cluster_cold_recovery_plan_core.o) \
+		$(if $(filter test_cluster_cold_relmap_terminal test_cluster_cold_relmap_terminal_start,$@),test_cluster_cold_relmap_terminal_product.o test_cluster_cold_recovery_plan_store_core.o test_cluster_cold_recovery_replay_core.o test_cluster_cold_recovery_plan_core.o) \
+		$(if $(filter test_cluster_cold_relmap_terminal_start,$@),test_cluster_relmap_original_start.o test_cluster_relmap_start_ctrc_record.o) \
 		$(top_builddir)/src/backend/cluster/cluster_recovery_wal_targets.o \
 		$(top_builddir)/src/backend/cluster/cluster_recovery_record_hash.o \
 		$(top_builddir)/src/backend/cluster/cluster_recovery_native_scan.o \

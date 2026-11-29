@@ -43,7 +43,7 @@ terminal_many_setup(uint32 count, bool aborted)
 		terminal_many_inputs[i].input.staged = terminal_namespace_images[i];
 		terminal_many_inputs[i].input.frame.read_rec_ptr = terminal_namespace_records[i].record_start;
 		terminal_many_inputs[i].input.frame.end_rec_ptr = terminal_namespace_records[i].exclusive_end;
-		if (managed_namespace_index && i == managed_namespace_index) {
+		if (terminal_namespace_managed(i)) {
 			ClusterColdRelmapInputV1 *in = &terminal_many_inputs[i].input;
 			in->frame.info = XLOG_RELMAP_UPDATE_V2;
 			in->frame.source_xid = 99;
@@ -56,7 +56,7 @@ terminal_many_setup(uint32 count, bool aborted)
 			for (unsigned copy = 0; copy < 2; ++copy) {
 				snprintf(path, sizeof(path), "base/%u/pgrac_relmap_authority%s",
 					terminal_namespace_images[i].identity.dbid, copy == 0 ? "" : ".bak");
-				if (i == managed_namespace_index) {
+				if (terminal_namespace_managed(i)) {
 					uint8 bytes[CLUSTER_RELMAP_FILE_SIZE_V2];
 					const ClusterColdRelmapInputV1 *in = &terminal_many_inputs[i].input;
 					int file = openat(fd, path, O_WRONLY | O_CREAT | O_EXCL, 0600);
@@ -125,6 +125,8 @@ terminal_many_done(void)
 	terminal_many_inputs = NULL; terminal_namespace_images = NULL; terminal_namespace_records = NULL;
 	terminal_many_count = 0;
 	managed_namespace_index = 0;
+	managed_namespace_batch = false;
+	cold_cohort_shape = 0;
 }
 
 UT_TEST(test_managed_terminal_uses_original_wal_and_file_birth)
@@ -347,9 +349,48 @@ UT_TEST(test_terminal_many_partial_capture_error_keeps_all_debt)
 	terminal_many_done();
 }
 
+/* Model the sequencer's already captured post-redo receipt. The product
+ * checks the immutable cuts and source claims in the original plan. */
+static void
+terminal_managed_cohort(void)
+{
+	static ColdParticipant selected[3];
+	static uint32 canonical[3] = {0, 1, 2};
+	ClusterColdXidReceiptV1 *receipt = &terminal_typed.xid_receipt;
+
+	UT_ASSERT_EQ(cold_cohort_bound_count, 3);
+	terminal_typed.participant_count = terminal_typed.replay_count = 3;
+	terminal_plan.participant_count = 3;
+	terminal_plan.participants = selected;
+	terminal_plan.canonical = canonical;
+	for (uint32 p = 0; p < 3; ++p) {
+		const ClusterWalSourceRef *source = &cold_cohort_bound[p];
+		ClusterColdParticipantV1 cut = terminal_input.input.cut;
+		cut.thread_id = source->claim.identity.origin_thread_id;
+		cut.owner_incarnation = source->claim.identity.origin_owner_incarnation;
+		if (p == 2)
+			cut.native_redo = cut.tail_end;
+		selected[p].cut = terminal_typed.participants[p] = cut;
+		receipt->sources[p] = terminal_typed.sources[p] = *source;
+		receipt->next_xid[p] = 100;
+	}
+	terminal_typed.side_plans[0] = NULL;
+	terminal_typed.side_plans[1] = cold_original_plan;
+	terminal_typed.source_drained[1] = true;
+	UT_ASSERT(!terminal_typed.source_drained[0] && !terminal_typed.source_drained[2]);
+	terminal_typed.xid_next_after_redo = 100;
+	receipt->system_identifier = terminal_typed.system_identifier;
+	receipt->replay_count = receipt->participant_count = 3;
+	receipt->plan = &terminal_plan;
+	for (uint32 i = 0; i < terminal_plan.relmap_count; ++i) {
+		ClusterColdRelmapInputV1 *in = &terminal_plan.relmap_inputs[i].input;
+		in->participant = in->frame.participant = 1;
+	}
+}
+
 UT_TEST(test_deferred_cut_uses_original_terminal)
 {
-	for (unsigned scenario = 0; scenario < 5; ++scenario) {
+	for (unsigned scenario = 0; scenario < 9; ++scenario) {
 		bool aborted = scenario == 1 || scenario == 3;
 		ColdRelmapInput *entry;
 		ClusterColdNativeRegistryV2 registry = {0};
@@ -361,6 +402,7 @@ UT_TEST(test_deferred_cut_uses_original_terminal)
 		volatile bool captured = false, panicked = false;
 		managed_namespace_index = 1;
 		managed_wal_birth = 91;
+		cold_cohort_shape = COLD_COHORT_FOUNDER_FOREIGN_EMPTY;
 		terminal_many_setup(2, aborted);
 		entry = &terminal_many_inputs[1];
 		terminal_plan.relmap_inputs = entry;
@@ -375,7 +417,11 @@ UT_TEST(test_deferred_cut_uses_original_terminal)
 		inventory.files = &entry->input.file_identity;
 		registry.inventory = &inventory;
 		terminal_typed.native_registry = &registry;
-		terminal_typed.source_drained[0] = true;
+		terminal_managed_cohort();
+		if (scenario == 5) terminal_typed.source_drained[1] = false;
+		if (scenario == 6) terminal_typed.xid_receipt.plan = NULL;
+		if (scenario == 7) terminal_typed.source_drained[2] = true;
+		if (scenario == 8) terminal_typed.xid_receipt.sources[0].timeline++;
 		clean.identity = entry->input.staged.identity;
 		clean.committed_generation = scenario == 3 ? entry->input.staged.pending_generation : entry->input.staged.committed_generation;
 		clean.committed = scenario == 3 ? entry->input.staged.pending : entry->input.staged.committed;
@@ -389,6 +435,7 @@ UT_TEST(test_deferred_cut_uses_original_terminal)
 			UT_ASSERT_EQ(close(fd), 0);
 		}
 		physical_checks_under_x = 0;
+		terminal_exclusive_grants = 0;
 		revoke_on_finish_grant = scenario == 2;
 		attempt_on_finish_grant = scenario == 4 ? &terminal_pins : NULL;
 		test_capture_error_level = true;
@@ -406,6 +453,13 @@ UT_TEST(test_deferred_cut_uses_original_terminal)
 			UT_ASSERT_EQ(test_last_error_level, PANIC);
 		if (scenario >= 2) {
 			unsigned char got[CLUSTER_RELMAP_FILE_SIZE_V2];
+			if (scenario >= 5) {
+				UT_ASSERT_EQ(terminal_exclusive_grants, 0);
+				UT_ASSERT(!terminal_pins.attempted[0]);
+				UT_ASSERT_EQ(entry->settled, RELMAP_CUT_INVALID);
+				UT_ASSERT_EQ(test_relmap_native_clog_stats().open_fds, 1);
+				UT_ASSERT(!cluster_cold_relmap_pending_terminal_capture_v1(&terminal_typed, terminal_fence));
+			}
 			if (scenario == 4)
 				UT_ASSERT(terminal_pins.attempted[0] && !terminal_pins.staged[0]);
 			for (int i = 0; i < 2; ++i) {
@@ -425,6 +479,16 @@ UT_TEST(test_deferred_cut_uses_original_terminal)
 			UT_ASSERT(terminal_many_leave());
 			UT_ASSERT(cluster_cold_relmap_pending_terminal_recheck_segment_v2(terminal_start, 0, page));
 			UT_ASSERT_EQ(page->terminal.entries[0].status, aborted ? TRANSACTION_STATUS_ABORTED : TRANSACTION_STATUS_COMMITTED);
+			{
+				ClusterColdRelmapDebtPageV2 *debt = calloc(1, sizeof(*debt));
+				UT_ASSERT(cluster_cold_relmap_pending_debt_page_v2(terminal_start, 0, debt));
+				UT_ASSERT_EQ(debt->total_count, 1);
+				UT_ASSERT_EQ(debt->entries[0].before, RELMAP_CUT_OLD_OLD);
+				UT_ASSERT_EQ(debt->entries[0].after, entry->settled);
+				UT_ASSERT_EQ(debt->entries[0].terminal.status, page->terminal.entries[0].status);
+				UT_ASSERT(memcmp(debt->digest, page->terminal.digest, sizeof(debt->digest)) == 0);
+				free(debt);
+			}
 			/* A deferred cut never issued a stage receipt. A later attempt
 			 * on that same pin cannot qualify the original Start. */
 			UT_ASSERT(cluster_relmap_recovery_stage_start(&terminal_pins, &entry->input.staged));
@@ -440,4 +504,100 @@ UT_TEST(test_deferred_cut_uses_original_terminal)
 		free(page);
 		terminal_many_done();
 	}
+}
+
+UT_TEST(test_start_managed_debt_pages_bind_the_whole_batch)
+{
+	const uint32 count = CLUSTER_COLD_RELMAP_MAX_INPUTS + 1;
+	ClusterColdRelmapDebtPageV2 *page = calloc(1, sizeof(*page));
+	ClusterColdNativeRegistryV2 registry = {0};
+	ClusterControlNativeInventoryV2 inventory = {0};
+	ClusterRecoveryFileIdentityV2 *files = calloc(count, sizeof(*files));
+	uint8 digest[32];
+
+	managed_namespace_batch = true;
+	managed_namespace_index = 1;
+	managed_wal_birth = 91;
+	/* The fixture's first legacy WAL record stays in the physical stream.
+	 * The independent managed inventory declares the following 65 entries. */
+	cold_cohort_shape = COLD_COHORT_FOUNDER_FOREIGN_EMPTY;
+	terminal_many_setup(count + 1, false);
+	terminal_plan.relmap_inputs = terminal_many_inputs + 1;
+	terminal_plan.relmap_count = terminal_plan.relmap_input_capacity = count;
+	terminal_pins.count = terminal_pins.expected = count;
+	for (uint32 i = 0; i < count; ++i) {
+		ColdRelmapInput *entry = &terminal_plan.relmap_inputs[i];
+		*cluster_relmap_recovery_image_at(&terminal_pins, i) = entry->input.staged;
+		files[i] = entry->input.file_identity;
+		entry->cut = RELMAP_CUT_STAGE_STAGE;
+	}
+	terminal_plan.relmap_disk_checked = terminal_plan.relmap_disk_required = true;
+	inventory.info.count = inventory.info.capacity = count;
+	inventory.info.mode = CLUSTER_NATIVE_FILES_MANAGED_V2;
+	inventory.files = files;
+	registry.inventory = &inventory;
+	terminal_typed.native_registry = &registry;
+	terminal_managed_cohort();
+	UT_ASSERT(cluster_cold_relmap_pending_terminal_capture_v1(&terminal_typed, terminal_fence));
+	UT_ASSERT(terminal_many_leave());
+	UT_ASSERT(!cluster_cold_relmap_pending_debt_page_v2(terminal_start, 0,
+		(ClusterColdRelmapDebtPageV2 *)&terminal_pins.segments->images[0]));
+	UT_ASSERT(!terminal_plan.relmap_failed && terminal_pins.segments->staged[0]);
+	for (uint32 off = 0; off < count; off += CLUSTER_COLD_RELMAP_MAX_INPUTS) {
+		memset(page, 0xa5, sizeof(*page));
+		UT_ASSERT(cluster_cold_relmap_pending_debt_page_v2(terminal_start, off, page));
+		UT_ASSERT_EQ(page->count, Min(count - off, CLUSTER_COLD_RELMAP_MAX_INPUTS));
+		UT_ASSERT_EQ(page->offset, off);
+		UT_ASSERT_EQ(page->total_count, count);
+		if (!off) memcpy(digest, page->digest, sizeof(digest));
+		else UT_ASSERT(memcmp(page->digest, digest, sizeof(digest)) == 0);
+		for (uint32 i = 0; i < Min(count - off, CLUSTER_COLD_RELMAP_MAX_INPUTS); ++i) {
+			const ClusterColdRelmapInputV1 *in = &terminal_plan.relmap_inputs[off + i].input;
+			const ClusterColdRelmapDebtInputV2 *row = &page->entries[i];
+			UT_ASSERT(memcmp(&row->file, &files[off + i], sizeof(row->file)) == 0);
+			UT_ASSERT(memcmp(&row->source, &in->source, sizeof(row->source)) == 0);
+			UT_ASSERT(memcmp(&row->cut, &in->cut, sizeof(row->cut)) == 0);
+			UT_ASSERT(memcmp(&row->frame, &in->frame, sizeof(row->frame)) == 0);
+			UT_ASSERT(memcmp(&row->identity, &in->staged.identity, sizeof(row->identity)) == 0);
+			UT_ASSERT_EQ(row->pending_generation, in->staged.pending_generation);
+			UT_ASSERT(memcmp(&row->pending_owner, &in->staged.pending_owner, sizeof(row->pending_owner)) == 0);
+			UT_ASSERT_EQ(row->before, RELMAP_CUT_STAGE_STAGE);
+			UT_ASSERT_EQ(row->after, RELMAP_CUT_STAGE_STAGE);
+			UT_ASSERT_EQ(row->terminal.top_full_xid, in->staged.pending_owner.top_full_xid);
+			UT_ASSERT_EQ(row->terminal.status, TRANSACTION_STATUS_COMMITTED);
+			UT_ASSERT(row->terminal.terminal_start >= row->pending_owner.wal_end);
+			UT_ASSERT(row->terminal.terminal_end > row->terminal.terminal_start);
+			UT_ASSERT_EQ(row->terminal.source_cut, in->cut.tail_end);
+		}
+	}
+	UT_ASSERT(terminal_segment_empty(page->entries + 1, sizeof(page->entries) - sizeof(page->entries[0])));
+	terminal_pins.segments->staged[0] = false;
+	UT_ASSERT(!cluster_cold_relmap_pending_debt_page_v2(terminal_start, 0, page));
+	UT_ASSERT(terminal_segment_empty(page, sizeof(*page)));
+	UT_ASSERT(terminal_plan.relmap_failed && !terminal_pins.transferred);
+	UT_ASSERT_EQ(test_relmap_native_clog_stats().open_fds, count);
+	terminal_typed.native_registry = NULL;
+	free(files);
+	free(page);
+	terminal_many_done();
+}
+
+UT_TEST(test_start_debt_page_refuses_unclassified_pending)
+{
+	ClusterColdRelmapDebtPageV2 *page = malloc(sizeof(*page));
+
+	managed_namespace_index = 1;
+	managed_wal_birth = 91;
+	terminal_many_setup(2, false);
+	UT_ASSERT(cluster_cold_relmap_pending_terminal_capture_v1(&terminal_typed, terminal_fence));
+	UT_ASSERT(terminal_many_leave());
+	memset(page, 0xa5, sizeof(*page));
+	/* Offset 1 names a managed WAL record. Its legacy neighbour and missing
+	 * physical classification preclude handing this batch to the debt owner. */
+	UT_ASSERT(!cluster_cold_relmap_pending_debt_page_v2(terminal_start, 1, page));
+	UT_ASSERT(terminal_segment_empty(page, sizeof(*page)));
+	UT_ASSERT(terminal_plan.relmap_failed && !terminal_pins.transferred);
+	UT_ASSERT_EQ(test_relmap_native_clog_stats().open_fds, 2);
+	free(page);
+	terminal_many_done();
 }

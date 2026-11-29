@@ -17,6 +17,14 @@ static WalTestRecord *terminal_namespace_records;
 /* Zero selects the original all-raw fixture. */
 static uint32 managed_namespace_index;
 static uint64 managed_wal_birth;
+static bool managed_namespace_batch;
+
+static bool
+terminal_namespace_managed(uint32 index)
+{
+	return index != 0 && (managed_namespace_batch || index == managed_namespace_index);
+}
+
 
 static ClusterRecoveryFileIdentityV2
 terminal_file_identity(const ClusterWalSourceRef *source, Oid dbid, uint64 birth)
@@ -112,7 +120,7 @@ terminal_namespace_checkpoint(XLogRecPtr lower, uint32 terminal_bytes)
 	XLogRecPtr at = lower;
 	for (uint32 i = 0; i < terminal_namespace_count; ++i)
 		at = terminal_namespace_end(at, SizeOfXLogRecord + 5 +
-			(managed_namespace_index && i == managed_namespace_index
+			(terminal_namespace_managed(i)
 			 ? CLUSTER_RELMAP_FILE_SIZE_V2 : MinSizeOfRelmapUpdate + sizeof(RelMapFile)));
 	at = terminal_namespace_end(at, SizeOfXLogRecord + 2 + terminal_bytes);
 	return terminal_namespace_start(at);
@@ -132,7 +140,7 @@ terminal_namespace_pending(const ClusterWalSourceRef *source, WalTestRecord firs
 		image->identity.dbid += i;
 		image->pending.mappings[0].mapfilenumber += i;
 		relmap_test_crc(&image->pending);
-		if (i == managed_namespace_index) {
+		if (terminal_namespace_managed(i)) {
 			uint8 intent[CLUSTER_RELMAP_FILE_SIZE_V2];
 			ClusterRecoveryFileIdentityV2 id = terminal_file_identity(source, image->identity.dbid, managed_wal_birth);
 			image->pending_owner.wal_end = 0;

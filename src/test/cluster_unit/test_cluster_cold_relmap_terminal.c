@@ -24,12 +24,14 @@ bool cluster_clog_native_terminal_current_v1(ClusterClogNativeBaseHandleV1 *held
 
 static bool terminal_current, revoke_on_finish_grant;
 static ClusterRelmapRecoveryPins *attempt_on_finish_grant;
+static unsigned terminal_exclusive_grants;
 int terminal_holdoff;
 bool terminal_lock_acquire(LWLock *lock, LWLockMode mode);
 void terminal_lock_release(LWLock *lock);
 bool terminal_lock_acquire(LWLock *lock, LWLockMode mode)
 {
 	UT_ASSERT(managed_namespace_index && lock == RelationMappingLock && (mode == LW_SHARED || mode == LW_EXCLUSIVE) && !retained_mapping_shared);
+	if (mode == LW_EXCLUSIVE) ++terminal_exclusive_grants;
 	if (mode == LW_EXCLUSIVE && revoke_on_finish_grant) terminal_current = false;
 	if (mode == LW_EXCLUSIVE && attempt_on_finish_grant)
 		UT_ASSERT(cluster_relmap_recovery_stage_start(attempt_on_finish_grant,
@@ -44,18 +46,26 @@ void terminal_lock_release(LWLock *lock)
 	retained_mapping_shared = false;
 }
 
+static uint32
+terminal_wal_participant(void)
+{
+	return cold_cohort_shape == COLD_COHORT_FOUNDER_FOREIGN_EMPTY ? 1 : 0;
+}
+
 bool terminal_checkpoint(const ClusterColdTypedV1 *typed, uint32 p,
 	ClusterControlRootSnapshot *root, ClusterWalRecoveryCheckpointV1 *checkpoint);
 bool terminal_checkpoint(const ClusterColdTypedV1 *typed, uint32 p,
 	ClusterControlRootSnapshot *root, ClusterWalRecoveryCheckpointV1 *checkpoint)
 {
-	(void)typed;
-	if (p != 0) return false;
+	if (p >= typed->participant_count) return false;
 	*root = prefix_base_expected.checkpoint;
 	memset(checkpoint, 0, sizeof(*checkpoint));
-	checkpoint->source = prefix_base_expected.source;
+	root->identity = typed->sources[p].claim.identity;
+	root->validated_tail_lsn_exclusive = typed->participants[p].tail_end;
+	checkpoint->source = typed->sources[p];
 	checkpoint->checkpoint_start = prefix_base_expected.checkpoint_start;
 	checkpoint->checkpoint = prefix_base_expected.native_checkpoint;
+	checkpoint->checkpoint.redo = typed->participants[p].native_redo;
 	memcpy(checkpoint->native_window, prefix_base_expected.native_window, sizeof(checkpoint->native_window));
 	return true;
 }
@@ -174,7 +184,7 @@ static bool terminal_source_binding(ClusterColdTypedV1 *typed, struct ClusterRec
 		&& test_terminal_saved_native(&terminal_plan))
 		siglongjmp(*PG_exception_stack, 1);
 	return typed == &terminal_typed && fence == terminal_fence && terminal_current
-		&& memcmp(&typed->sources[0], &prefix_base_expected.source, sizeof(ClusterWalSourceRef)) == 0;
+		&& memcmp(&typed->sources[terminal_wal_participant()], &prefix_base_expected.source, sizeof(ClusterWalSourceRef)) == 0;
 }
 bool terminal_sources_current(ClusterColdTypedV1 *typed, struct ClusterRecoveryFencePlan *fence)
 {
@@ -203,7 +213,7 @@ bool terminal_side_input(const RfSideOnlinePlanV1 *side, const ClusterColdRelmap
 }
 uint32 terminal_side_count(const RfSideOnlinePlanV1 *side, const ClusterWalSourceRef *source)
 {
-	return side == cold_original_plan && memcmp(source, &terminal_typed.sources[0], sizeof(*source)) == 0
+	return side == cold_original_plan && memcmp(source, &terminal_typed.sources[terminal_wal_participant()], sizeof(*source)) == 0
 		? terminal_plan.relmap_count : UINT32_MAX;
 }
 void terminal_held_locks(void (*callback)(LWLock *, LWLockMode, void *), void *arg)
@@ -222,7 +232,7 @@ bool terminal_episode_authority(ClusterColdTypedV1 *typed, struct ClusterRecover
 	if (terminal_episode_error) siglongjmp(*PG_exception_stack, 1);
 	if (terminal_episode_drift && test_relmap_native_clog_stats().calls != 0)
 		terminal_serial.lock_request.request_id++;
-	if (!terminal_episode_complete || participant != 0 || !terminal_sources_current(typed, fence)
+	if (!terminal_episode_complete || participant != terminal_wal_participant() || !terminal_sources_current(typed, fence)
 		|| !terminal_serial.held || terminal_serial.release_uncertain)
 		return false;
 	*out = cold_original_authority;
@@ -235,7 +245,7 @@ static bool terminal_episode_record(XLogReaderState *reader, void *arg)
 	TerminalEpisodeVisit *work = arg;
 	ClusterWalRecoveryCheckpointV1 cp;
 	ClusterControlRootSnapshot root;
-	if (!terminal_checkpoint(&terminal_typed, 0, &root, &cp)) return false;
+	if (!terminal_checkpoint(&terminal_typed, terminal_wal_participant(), &root, &cp)) return false;
 	return work->visitor(&cp, &root, terminal_serial.lock_request.request_id, reader, work->arg);
 }
 bool terminal_episode_visit(ClusterColdTypedV1 *typed, struct ClusterRecoveryFencePlan *fence,
@@ -770,7 +780,9 @@ int main(int argc, char **argv)
 {
 	test_program_path = argv[0]; setup_fixture();
 #ifdef TEST_TERMINAL_REAL_START
-	UT_PLAN(23);
+	UT_PLAN(25);
+	UT_RUN(test_start_debt_page_refuses_unclassified_pending);
+	UT_RUN(test_start_managed_debt_pages_bind_the_whole_batch);
 	UT_RUN(test_deferred_cut_uses_original_terminal);
 	UT_RUN(test_managed_terminal_uses_original_wal_and_file_birth);
 	UT_RUN(test_terminal_episode_after_scope_commit);
@@ -826,7 +838,9 @@ int main(int argc, char **argv)
 		UT_RUN(test_terminal_many_partial_capture_error_keeps_all_debt);
 		UT_DONE(); return ut_failed_count != 0;
 	}
-	UT_PLAN(34);
+	UT_PLAN(36);
+	UT_RUN(test_start_debt_page_refuses_unclassified_pending);
+	UT_RUN(test_start_managed_debt_pages_bind_the_whole_batch);
 	UT_RUN(test_deferred_cut_uses_original_terminal);
 	UT_RUN(test_managed_terminal_page_guards_the_entire_output);
 	UT_RUN(test_managed_terminal_uses_original_wal_and_file_birth);
