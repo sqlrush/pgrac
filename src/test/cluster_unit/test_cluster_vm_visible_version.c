@@ -998,6 +998,63 @@ UT_TEST(test_no_change_allocates_no_version)
 	UT_ASSERT_EQ(next_token, 100);
 	UT_ASSERT(memcmp(before, pages, sizeof(pages)) == 0);
 }
+static void
+add_visible_test_tuple(bool frozen)
+{
+	PGAlignedBlock storage = {0};
+	HeapTupleHeader tuple = (HeapTupleHeader)storage.data;
+	const Size len = MAXALIGN(SizeofHeapTupleHeader);
+
+	tuple->t_hoff = len;
+	tuple->t_infomask = HEAP_XMAX_INVALID;
+	HeapTupleHeaderSetXmin(tuple, 17);
+	if (frozen)
+		HeapTupleHeaderSetXminFrozen(tuple);
+	ItemPointerSet(&tuple->t_ctid, 0, FirstOffsetNumber);
+	UT_ASSERT_EQ(PageAddItem(pages[0].data, (Item)tuple, len,
+							 InvalidOffsetNumber, false, true), FirstOffsetNumber);
+}
+
+UT_TEST(test_shared_av_only_on_already_frozen_nonempty_page)
+{
+	const uint8 bits = VISIBILITYMAP_VALID_BITS | (VISIBILITYMAP_ALL_VISIBLE << 2);
+
+	for (int heap_visible = 0; heap_visible <= 1; heap_visible++) {
+		reset(true, heap_visible != 0, bits);
+		add_visible_test_tuple(true);
+		memcpy(before, pages, sizeof(pages));
+
+		run_set(&relation, 0, 1, InvalidXLogRecPtr, 2, expected_cutoff,
+				VISIBILITYMAP_ALL_VISIBLE, &identity);
+		UT_ASSERT_EQ((uint8)*PageGetContents(pages[1].data), bits);
+		if (heap_visible) {
+			UT_ASSERT_EQ(inserts + edge_count + dirty[0] + dirty[1], 0);
+			UT_ASSERT_EQ(next_token, 100);
+			UT_ASSERT_EQ(memcmp(before, pages, sizeof(pages)), 0);
+		} else {
+			UT_ASSERT(PageIsAllVisible(pages[0].data));
+			UT_ASSERT_EQ(inserts, 1);
+			UT_ASSERT_EQ(edge_count, 2);
+			UT_ASSERT_EQ(published_visible_payload.flags, VISIBILITYMAP_ALL_VISIBLE);
+		}
+	}
+}
+UT_TEST(test_shared_av_only_needs_heap_buffer_even_when_vm_bits_are_set)
+{
+	reset(true, true, VISIBILITYMAP_VALID_BITS);
+	expecting_error = true;
+	if (setjmp(error_jump) == 0) {
+		run_set(&relation, 0, InvalidBuffer, InvalidXLogRecPtr, 2, expected_cutoff,
+				VISIBILITYMAP_ALL_VISIBLE, &identity);
+		UT_ASSERT(false);
+	}
+	expecting_error = false;
+	UT_ASSERT_EQ(assertion_failures, 0);
+	UT_ASSERT_EQ(inserts + edge_count + dirty[0] + dirty[1], 0);
+	UT_ASSERT_EQ(next_token, 100);
+	UT_ASSERT_EQ(memcmp(before, pages, sizeof(pages)), 0);
+}
+
 UT_TEST(test_nonshared_preserves_native_hint_lsn_rules)
 {
 	for (int hints = 0; hints <= 1; hints++) {
@@ -2714,9 +2771,11 @@ UT_TEST(test_unused_nonshared_scan_keeps_original_native_path)
 int
 main(void)
 {
-	UT_PLAN(61);
+	UT_PLAN(63);
 	UT_RUN(test_visible_exact_two_page_batch);
 	UT_RUN(test_no_change_allocates_no_version);
+	UT_RUN(test_shared_av_only_on_already_frozen_nonempty_page);
+	UT_RUN(test_shared_av_only_needs_heap_buffer_even_when_vm_bits_are_set);
 	UT_RUN(test_nonshared_preserves_native_hint_lsn_rules);
 	UT_RUN(test_versioned_visible_keeps_heap_full_page_protection);
 	UT_RUN(test_shared_visible_refuses_before_locks_or_capture);

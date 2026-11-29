@@ -158,9 +158,8 @@ FreeFakeRelcacheEntry(Relation rel)
 #include "test_cluster_vm_visible_heap_redo.inc"
 
 static void
-heap_replay_prepare(OffsetNumber unused, bool share, unsigned persisted)
+heap_replay_restore_pages(unsigned persisted)
 {
-	replay_prepare(unused, share);
 	pages[0] = persisted & 2 ? replay_heap : before[0];
 	pages[1] = persisted & 1 ? replay_result : before[1];
 	heap_replay_skip = persisted;
@@ -168,6 +167,13 @@ heap_replay_prepare(OffsetNumber unused, bool share, unsigned persisted)
 	heap_replay_allowed = true;
 	heap_replay_error_at_fsm = false;
 	heap_replay_failures = 0;
+}
+
+static void
+heap_replay_prepare(OffsetNumber unused, bool share, unsigned persisted)
+{
+	replay_prepare(unused, share);
+	heap_replay_restore_pages(persisted);
 }
 
 static void

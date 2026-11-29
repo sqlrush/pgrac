@@ -799,6 +799,7 @@ visibilitymap_set_locked(Relation rel, BlockNumber heapBlk, Buffer heapBuf, XLog
 	BlockNumber mapBlock = HEAPBLK_TO_MAPBLOCK(heapBlk);
 	uint32		mapByte = HEAPBLK_TO_MAPBYTE(heapBlk);
 	uint8		mapOffset = HEAPBLK_TO_OFFSET(heapBlk);
+	uint8		compare_mask = VISIBILITYMAP_VALID_BITS;
 	Page		page;
 	uint8	   *map;
 #ifdef USE_PGRAC_CLUSTER
@@ -832,7 +833,17 @@ visibilitymap_set_locked(Relation rel, BlockNumber heapBlk, Buffer heapBuf, XLog
 	page = BufferGetPage(vmBuf);
 	map = (uint8 *)PageGetContents(page);
 
-	if (flags != (map[mapByte] >> mapOffset & VISIBILITYMAP_VALID_BITS)
+#ifdef USE_PGRAC_CLUSTER
+	if (versioned)
+	{
+		if (!BufferIsValid(heapBuf))
+			elog(ERROR, "shared VM publication requires a heap buffer");
+		/* Setting AV preserves an existing AF bit. Only requested bits and
+		 * the heap page flag determine whether this pair needs a WAL record. */
+		compare_mask = flags;
+	}
+#endif
+	if (flags != ((map[mapByte] >> mapOffset) & compare_mask)
 #ifdef USE_PGRAC_CLUSTER
 		|| (versioned && !PageIsAllVisible((Page) BufferGetPage(heapBuf)))
 #endif
