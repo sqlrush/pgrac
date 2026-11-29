@@ -737,6 +737,7 @@ typedef struct ClusterColdCtrcPageProgressV1 {
 /* Owned process-local protection credential. The original Start owns all
  * sources and replay inputs; this adds no purpose, scope or native holder. */
 typedef struct ClusterRecoveryDebtRecordRootsV2 {
+	uint64 ir_request_id;
 	ClusterControlRootReadToken request;
 	ClusterControlRootReadToken retained;
 } ClusterRecoveryDebtRecordRootsV2;
@@ -750,7 +751,7 @@ struct ClusterRecoveryDebtStartV2 {
 	ClusterWalInputsV1 *scope;
 	ClusterRecoveryDebtRecordRootsV2 *records;
 	uint64 cf_sequence;
-	uint32 input_count;
+	uint32 input_count, replay_count;
 	uint8 input_sha256[PG_SHA256_DIGEST_LENGTH];
 	bool entered, ready, failed, readback_active;
 };
@@ -1119,7 +1120,7 @@ ClusterColdRecoveryStartOutputDistinct(const struct ClusterRecoveryStartV1 *star
 	return start != NULL && start == cluster_recovery_cold_start && out != NULL && bytes != 0
 		&& !cold_relmap_storage_overlap(out, bytes, start, sizeof(*start))
 		&& !cold_relmap_storage_overlap(out, bytes, start->debt_start.records,
-			(Size)start->debt_start.input_count * sizeof(*start->debt_start.records))
+			(Size)start->debt_start.replay_count * sizeof(*start->debt_start.records))
 		&& cold_relmap_output_distinct(start->inputs, out, bytes);
 }
 
@@ -1677,6 +1678,7 @@ cluster_recovery_cold_debt_record_roots(const ClusterRecoveryCtrcReplaySetSource
 		return false;
 	/* The original input validation matched the merge request against the
 	 * held IR guard. Obtain the COMPLETE record from its separate WALR owner. */
+	roots->ir_request_id = source->ir_request_id;
 	roots->request = source->replay_token;
 	roots->retained = cluster_wal_retention_pin_root_read_v1(source->input_owner.recovery_pin, thread);
 	return roots->retained.origin_thread_id == thread && roots->retained.file_txn_seq != 0
@@ -1685,17 +1687,35 @@ cluster_recovery_cold_debt_record_roots(const ClusterRecoveryCtrcReplaySetSource
 			sizeof(roots->request.authority_uuid)) == 0;
 }
 
-/* Freeze the original input protections, not merely their current validity.
- * The existing by-value producer binds every selected generation to its
- * actual replay IR request and the continuous native WALR incarnation. No
- * ROOT access, protection acquisition or replacement happens in this walk. */
+/* Resolve an input to the original completed merge request for this origin.
+ * Older retained generations may have a different writer incarnation. The
+ * selected checkpoint, unlike those generations, belongs to the same duty. */
+static bool
+cluster_recovery_cold_debt_merge_request(const struct ClusterRecoveryStartV1 *start,
+	const ClusterRecoveryCtrcReplaySetSourceV1 *source)
+{
+	const ClusterWalSourceRef *origin = &start->inputs->sources[source->source_index];
+	ClusterRecoverySerialRequest request;
+
+	return cluster_recovery_merge_fence_plan_tx_request_v1(start->tx_fence, origin, &request)
+		&& request.mode == CLUSTER_RECOVERY_SERIAL_TX_CLOSURE
+		&& memcmp(&request.duty, &origin->claim.identity, sizeof(request.duty)) == 0
+		&& memcmp(&request.expected_root_token, &source->replay_token,
+			sizeof(request.expected_root_token)) == 0;
+}
+
+/* Hash every selected generation, but retain one pair of record tokens per
+ * replay origin. A history generation shares its origin's IR request and
+ * continuous WALR. All origins must be represented in the same walk. */
 static bool
 cluster_recovery_cold_debt_input_digest(const struct ClusterRecoveryStartV1 *start,
 	ClusterRecoveryDebtStartV2 *credential, bool capture, uint8 out_sha256[PG_SHA256_DIGEST_LENGTH])
 {
 	struct ClusterWalInputsV1 *scope;
 	pg_cryptohash_ctx *hash;
-	uint32 count;
+	ClusterWalReadPinOwnerV1 owner;
+	bool seen[CLUSTER_COLD_MAX_PARTICIPANTS] = {false};
+	uint32 count, replay_count, seen_count = 0;
 	uint8 digest[PG_SHA256_DIGEST_LENGTH];
 	volatile bool valid = false;
 
@@ -1707,15 +1727,23 @@ cluster_recovery_cold_debt_input_digest(const struct ClusterRecoveryStartV1 *sta
 		|| !cluster_wal_inputs_ctrc_replays_authorized_v1(scope))
 		return false;
 	count = cluster_wal_inputs_count_v1(scope);
-	if (count == 0 || count > CLUSTER_WAL_INPUTS_MAX)
+	replay_count = start->inputs->replay_count;
+	if (replay_count == 0 || replay_count > CLUSTER_COLD_MAX_PARTICIPANTS
+		|| replay_count > start->inputs->participant_count || replay_count > count
+		|| count > CLUSTER_WAL_INPUTS_MAX)
+		return false;
+	owner = ClusterColdRecoveryTxInputOwnerV1(start);
+	if (owner.recovery_pin == NULL || owner.recovery_generation == 0)
 		return false;
 	if (capture) {
 		credential->records = MemoryContextAllocExtended(TopMemoryContext,
-			(Size)count * sizeof(*credential->records), MCXT_ALLOC_NO_OOM | MCXT_ALLOC_ZERO);
+			(Size)replay_count * sizeof(*credential->records), MCXT_ALLOC_NO_OOM | MCXT_ALLOC_ZERO);
 		if (credential->records == NULL)
 			return false;
 		credential->input_count = count;
-	} else if (credential->records == NULL || credential->input_count != count)
+		credential->replay_count = replay_count;
+	} else if (credential->records == NULL || credential->input_count != count
+		|| credential->replay_count != replay_count)
 		return false;
 	hash = pg_cryptohash_create(PG_SHA256);
 	if (hash == NULL)
@@ -1730,19 +1758,33 @@ cluster_recovery_cold_debt_input_digest(const struct ClusterRecoveryStartV1 *sta
 				ClusterRecoveryDebtRecordRootsV2 roots;
 				ClusterRecoveryCtrcReplaySetSourceV1 source
 					= cluster_wal_inputs_ctrc_generation_v1(scope, i);
+				uint32 origin = source.source_index;
 
 				if (source.scope != scope || source.ir_request_id == 0
+					|| source.replay_count != replay_count || origin >= replay_count
+					|| memcmp(&source.input_owner, &owner, sizeof(owner)) != 0
+					|| source.selected.kind != CLUSTER_WAL_INPUT_CHECKPOINT
+					|| source.selected.checkpoint.lifecycle != CLUSTER_CONTROL_ROOT_LIFECYCLE_RECOVERY_COMPLETE
+					|| memcmp(&source.selected.checkpoint.identity,
+						&start->inputs->sources[origin].claim.identity,
+						sizeof(source.selected.checkpoint.identity)) != 0
 					|| source.generation_count != count || source.generation_index != i
 					|| !cluster_wal_inputs_ctrc_replays_source_current_v1(&source)
 					|| !cluster_recovery_cold_debt_record_roots(&source, &roots)
 					|| pg_cryptohash_update(hash, (const uint8 *)&source, sizeof(source)) < 0)
 					break;
-				if (capture) {
-					credential->records[i] = roots;
-					if (i == 0)
-						credential->selected_root = source.root;
-				} else if (memcmp(&credential->records[i], &roots, sizeof(roots)) != 0)
+				if (!seen[origin]) {
+					if (!cluster_recovery_cold_debt_merge_request(start, &source))
+						break;
+					if (capture)
+						credential->records[origin] = roots;
+					seen[origin] = true;
+					seen_count++;
+				}
+				if (memcmp(&credential->records[origin], &roots, sizeof(roots)) != 0)
 					break;
+				if (capture && i == 0)
+					credential->selected_root = source.root;
 				if (memcmp(&credential->selected_root, &source.root, sizeof(source.root)) != 0)
 					break;
 				if (i + 1 == count)
@@ -1750,12 +1792,14 @@ cluster_recovery_cold_debt_input_digest(const struct ClusterRecoveryStartV1 *sta
 			}
 			if (!valid)
 				break;
-			valid = ClusterColdRecoveryCtrcScope(start, start->ctrc_observation_work) == scope
+			valid = seen_count == replay_count
+				&& ClusterColdRecoveryCtrcScope(start, start->ctrc_observation_work) == scope
 				&& cluster_wal_inputs_ctrc_replays_authorized_v1(scope)
 				&& cluster_wal_inputs_count_v1(scope) == count
 				&& cluster_recovery_cold_ctrc_replays_actor()
 				&& pg_cryptohash_final(hash, digest, sizeof(digest)) == 0
-				&& cluster_recovery_cold_debt_roots_current(start, credential);
+				&& cluster_recovery_cold_debt_roots_current(start, credential)
+				&& start->inputs->replay_count == replay_count;
 		} while (0);
 	}
 	PG_FINALLY();
@@ -1890,7 +1934,7 @@ cluster_recovery_cold_debt_record_successor(const ClusterRecoveryDebtStartV2 *cr
 		|| before.file_txn_seq == UINT64_MAX || after.file_txn_seq != before.file_txn_seq + 1
 		|| memcmp(before.authority_uuid, after.authority_uuid, sizeof(before.authority_uuid)) != 0)
 		return false;
-	for (uint32 i = 0; i < credential->input_count; i++) {
+	for (uint32 i = 0; i < credential->replay_count; i++) {
 		const ClusterRecoveryDebtRecordRootsV2 *roots = &credential->records[i];
 
 		/* The input digest rechecks both complete snapshots, including equal

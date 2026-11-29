@@ -127,6 +127,9 @@ cluster_recovery_merge_fence_plan_tx_owner_v1(struct ClusterRecoveryFencePlan *p
 	return owner;
 }
 
+static ClusterControlRootReadToken page_request_root(uint16 thread);
+static uint32 merge_request_crc_delta;
+
 bool
 cluster_recovery_merge_fence_plan_tx_request_v1(struct ClusterRecoveryFencePlan *plan,
 	const ClusterWalSourceRef *source, ClusterRecoverySerialRequest *out)
@@ -141,6 +144,8 @@ cluster_recovery_merge_fence_plan_tx_request_v1(struct ClusterRecoveryFencePlan 
 	memset(out, 0, sizeof(*out));
 	out->mode = CLUSTER_RECOVERY_SERIAL_TX_CLOSURE;
 	out->duty = source->claim.identity;
+	out->expected_root_token = page_request_root(out->duty.origin_thread_id);
+	out->expected_root_token.record_crc32c += merge_request_crc_delta;
 	out->formation = (const ClusterFormationWitnessV1 *)&tx_fence_object;
 	out->fence_need_set = (const PgracExternalFenceNeedSetV1 *)&tx_fence_object;
 	out->fence_admission_set = (const PgracExternalFenceAdmissionSetV1 *)&tx_fence_object;
@@ -1199,6 +1204,8 @@ UT_TEST(test_effects_accessor_requires_complete_receipt_and_live_owner)
 
 /* Two complete endpoint inputs, with the history endpoint providing N.
  * The victim and installed writer deliberately have different identities. */
+static void (*configure_c0_sources)(void);
+
 static void c0_subject(void)
 {
 	ClusterColdTopTxCensusEntryV1 *entry;
@@ -1226,6 +1233,7 @@ static void c0_subject(void)
 	typed.xid_receipt.next_xid[0] = (UINT64_C(7) << 32) | 110;
 	typed.xid_receipt.next_xid[1] = (UINT64_C(8) << 32) | 150;
 	typed.xid_next_after_redo = typed.xid_receipt.next_xid[1];
+	if (configure_c0_sources != NULL) configure_c0_sources();
 	xid_ready = effects_ready = true;
 	retain();
 	UT_ASSERT(ClusterBeginColdRecoveryTx(&info));

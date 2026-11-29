@@ -55,6 +55,7 @@ start_debt_files_read_step(void)
 		start_table_view.table_generation++;
 		info.cluster_tx_start->relmap_table.table_generation++;
 	}
+	if (fault == 6) merge_request_crc_delta++;
 }
 
 static bool files_readback(void)
@@ -140,7 +141,8 @@ UT_TEST(original_start_reads_all_real_batches_without_mutation_or_token_changes)
 	UT_ASSERT(!files_credential->failed);
 	UT_ASSERT(files_credential->input_count == page_source_input_count);
 	UT_ASSERT(files_credential->selected_root.file_txn_seq == 14);
-	for (uint32 i = 0; i < files_credential->input_count; i++) {
+	UT_ASSERT_EQ(files_credential->replay_count, 1);
+	for (uint32 i = 0; i < files_credential->replay_count; i++) {
 		const ClusterRecoveryDebtRecordRootsV2 *roots = &files_credential->records[i];
 		UT_ASSERT(roots->request.file_txn_seq == 12 && roots->retained.file_txn_seq == 13);
 		UT_ASSERT(roots->request.record_crc32c == 97 && roots->retained.record_crc32c == 101);
@@ -320,9 +322,131 @@ UT_TEST(physical_root_token_refuses_wrong_identity_damage_and_overlapping_output
 	files_end();
 }
 
+UT_TEST(original_merge_change_during_physical_readback_preserves_prepared_files)
+{
+	ClusterRecoveryDebtRecordRootsV2 original;
+	uint8 before[32], after[32];
+	uint64 files;
+	unsigned reads, writes, syncs;
+
+	files_begin();
+	original = files_credential->records[0];
+	files = start_debt_files_digest(before);
+	start_debt_files_reset();
+	files_fault = 6;
+	UT_ASSERT(!files_readback() && files_fault == 0 && files_credential->failed);
+	UT_ASSERT(!files_readback());
+	start_debt_files_counts(&reads, &writes, &syncs);
+	UT_ASSERT(reads > 0 && writes == 0 && syncs == 0);
+	UT_ASSERT_EQ(start_debt_files_digest(after), files);
+	UT_ASSERT(!memcmp(before, after, sizeof(before)));
+	UT_ASSERT(!memcmp(&original, &files_credential->records[0], sizeof(original)));
+	files_end();
+}
+
+/* Both native lookups report the same value. Only the Start's original
+ * replay origins and recovery pin can distinguish these substitutions. */
+static unsigned holder_fault;
+
+static void
+change_debt_holder(ClusterRecoveryCtrcReplaySetSourceV1 *source)
+{
+	if (holder_fault < 6 && source->generation_index + 1 != source->generation_count)
+		return;
+	switch (holder_fault) {
+		case 0: source->ir_request_id++; break;
+		case 1: source->source_index = source->replay_count; break;
+		case 2: source->replay_count++; break;
+		case 3: source->selected.checkpoint.identity.origin_thread_id++; break;
+		case 4: source->input_owner.recovery_generation++; break;
+		case 5: case 6: source->replay_token.record_crc32c++; break;
+		case 7: source->input_owner.recovery_generation++; break;
+	}
+}
+
+UT_TEST(original_start_rejects_inconsistent_last_holder_before_freezing_the_batch)
+{
+	for (holder_fault = 0; holder_fault < 8; holder_fault++) {
+		ClusterRecoveryDebtStartV2 *credential = NULL;
+		ClusterControlRelmapSelectionV2 *selection =
+			(ClusterControlRelmapSelectionV2 *)&debt_selection_object;
+		start_debt_many_ready();
+		page_source_shape = change_debt_holder;
+		UT_ASSERT(!ClusterColdRecoveryDebtBeginV2(info.cluster_tx_start, selection, &credential));
+		UT_ASSERT(!credential && info.cluster_tx_start->debt_start.failed);
+		UT_ASSERT(!ClusterColdRecoveryDebtBeginV2(info.cluster_tx_start, selection, &credential));
+		UT_ASSERT(observation_scope_live && observation_cursor_live && start_table_cf_held);
+		UT_ASSERT_EQ(observation_scope_releases + observation_census_destroys, 0);
+		start_table_cf_held = false;
+		ClusterReleaseColdRecoveryInputs(&info);
+	}
+}
+
+static void
+two_debt_origins(void)
+{
+	configure_c0_sources = NULL;
+	typed.replay_count = 2;
+	typed.sources[0].timeline = typed.participants[0].timeline = 1;
+	typed.sources[1] = typed.sources[0];
+	typed.sources[1].claim.identity.origin_node_id = 2;
+	typed.sources[1].claim.identity.origin_thread_id = typed.participants[1].thread_id;
+	typed.sources[1].claim.identity.origin_owner_incarnation = typed.participants[1].owner_incarnation;
+	typed.participants[1].timeline = typed.sources[1].timeline;
+}
+
+static bool omit_second_origin;
+static void
+debt_origin_source(ClusterRecoveryCtrcReplaySetSourceV1 *source)
+{
+	uint32 origin = source->generation.source.claim.identity.origin_thread_id
+		== typed.sources[1].claim.identity.origin_thread_id;
+	if (omit_second_origin && origin) {
+		origin = 0;
+		source->generation.source = typed.sources[0];
+	}
+	source->replay_count = typed.replay_count;
+	source->source_index = origin;
+	source->selected.source = typed.sources[origin];
+	source->selected.checkpoint.identity = source->selected.source.claim.identity;
+	source->replay_token = page_request_root(source->selected.checkpoint.identity.origin_thread_id);
+	source->ir_request_id = 817 + origin;
+}
+
+UT_TEST(original_start_keeps_one_record_pair_per_origin_in_interleaved_history)
+{
+	for (unsigned missing = 0; missing < 2; missing++) {
+		ClusterRecoveryDebtStartV2 *credential = NULL;
+		ClusterControlRelmapSelectionV2 *selection =
+			(ClusterControlRelmapSelectionV2 *)&debt_selection_object;
+		configure_c0_sources = two_debt_origins;
+		start_debt_many_ready();
+		omit_second_origin = missing;
+		page_source_shape = debt_origin_source;
+		UT_ASSERT(ClusterColdRecoveryDebtBeginV2(info.cluster_tx_start, selection, &credential)
+			== !missing);
+		if (!missing && credential) {
+			UT_ASSERT_EQ(credential->input_count, 3);
+			UT_ASSERT_EQ(credential->replay_count, 2);
+			for (uint32 i = 0; i < credential->replay_count; i++) {
+				UT_ASSERT_EQ(credential->records[i].ir_request_id, 817 + i);
+				UT_ASSERT_EQ(credential->records[i].request.origin_thread_id, typed.participants[i].thread_id);
+				UT_ASSERT_EQ(credential->records[i].retained.origin_thread_id, typed.participants[i].thread_id);
+			}
+			UT_ASSERT(ClusterColdRecoveryDebtCurrentV2(info.cluster_tx_start, credential));
+		} else {
+			UT_ASSERT(credential == NULL && info.cluster_tx_start->debt_start.failed);
+		}
+		UT_ASSERT(observation_scope_live && observation_cursor_live && start_table_cf_held);
+		UT_ASSERT_EQ(observation_scope_releases + observation_census_destroys, 0);
+		start_table_cf_held = false;
+		ClusterReleaseColdRecoveryInputs(&info);
+	}
+}
+
 int main(void)
 {
-	UT_PLAN(9);
+	UT_PLAN(12);
 	UT_RUN(original_start_reads_all_real_batches_without_mutation_or_token_changes);
 	UT_RUN(original_start_real_root_damage_revokes_without_repair_or_retry);
 	UT_RUN(original_start_missing_final_page_registry_or_basis_keeps_all_protections);
@@ -332,5 +456,8 @@ int main(void)
 	UT_RUN(original_start_begin_failure_preserves_holders_and_refuses_retry);
 	UT_RUN(original_start_binds_primary_and_both_record_owners_before_readback);
 	UT_RUN(physical_root_token_refuses_wrong_identity_damage_and_overlapping_output);
+	UT_RUN(original_start_rejects_inconsistent_last_holder_before_freezing_the_batch);
+	UT_RUN(original_start_keeps_one_record_pair_per_origin_in_interleaved_history);
+	UT_RUN(original_merge_change_during_physical_readback_preserves_prepared_files);
 	UT_DONE(); return ut_failed_count != 0;
 }
