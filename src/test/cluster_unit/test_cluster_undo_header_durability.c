@@ -44,6 +44,7 @@
 #include "cluster/cluster_undo_segment.h"
 #include "cluster/cluster_undo_segment_init.h"
 #include "cluster/cluster_undo_smgr.h"
+#include "cluster/storage/cluster_undo_alloc.h"
 #include "cluster/storage/cluster_undo_block0.h"
 #include "cluster/storage/cluster_undo_buf.h"
 #include "common/file_perm.h"
@@ -334,6 +335,16 @@ cluster_undo_recovery_path_resolve_v1(uint8 owner pg_attribute_unused(), uint32 
  */
 static bool recovery_scope_active = false;
 static int recovery_resolve_calls = 0;
+
+/* This crash model has no admitted physical shared file for inventory. */
+int
+cluster_undo_runtime_shared_path_resolve(uint8 owner pg_attribute_unused(),
+										 uint32 segment pg_attribute_unused(),
+										 char *buf pg_attribute_unused(),
+										 size_t len pg_attribute_unused())
+{
+	abort();
+}
 
 int
 cluster_undo_path_resolve(ClusterUndoPathIntent intent, uint8 owner_instance pg_attribute_unused(),

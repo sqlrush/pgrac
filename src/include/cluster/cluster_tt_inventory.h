@@ -41,8 +41,30 @@ typedef struct ClusterTTInventoryWrite {
 typedef struct ClusterTTInventoryFlush {
 	ClusterTTInventoryWrite write;
 	struct ClusterTTInventoryFlush *previous;
+	const struct ClusterTTInventorySlotFlush *slot_patch;
 	bool written;
 } ClusterTTInventoryFlush;
+
+/* Zero-initialized and noncopyable. Keep the handle and selected fd alive
+ * until finish. Storage retains the exact sealed RMW image here. The original
+ * owner separately installs its resident image and rechecks its admission,
+ * root, pin and generation before calling finish; on ERROR pass NULL. */
+typedef struct ClusterTTInventorySlotFlush {
+	ClusterTTInventoryFlush flush;
+	const ClusterUndoBlock0Pin *pin;
+	int fd;
+	PGAlignedBlock image;
+} ClusterTTInventorySlotFlush;
+
+extern const PGAlignedBlock *
+cluster_undo_block0_inventory_pin_image(const ClusterUndoBlock0Pin *pin,
+										const ClusterTTInventoryImageKey *key);
+
+/* fd == -1 selects the ordinary cached descriptor. A NULL handle, or a
+ * range other than one complete TT slot, uses ordinary invalidation only. */
+extern bool cluster_undo_smgr_patch_header(int fd, ClusterUndoPathIntent intent, uint32 segment_id,
+										   uint8 owner_instance, uint32 offset, const char *buf,
+										   uint32 len, ClusterTTInventorySlotFlush *patch);
 
 extern void cluster_undo_block0_flush_sync_inventory(ClusterUndoBlock0Pin *pin,
 													 const char *successor_page,

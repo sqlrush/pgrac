@@ -1713,7 +1713,15 @@ UT_TEST(test_block0_flush_publishes_successor_generation)
 	header_caller_holds_lock = true;
 	header_caller_lock_mode = LW_EXCLUSIVE;
 	cluster_undo_block0_flush_sync_inventory(&pin, successor, InvalidXLogRecPtr, false, &flush);
+	{
+		ClusterUndoBlock0Pin copied_pin = pin;
+
+		UT_ASSERT(cluster_undo_block0_inventory_pin_image(&pin, &flush.write.expected)
+				  == (PGAlignedBlock *)page);
+		UT_ASSERT_NULL(cluster_undo_block0_inventory_pin_image(&copied_pin, &flush.write.expected));
+	}
 	header_caller_holds_lock = false;
+	UT_ASSERT_NULL(cluster_undo_block0_inventory_pin_image(&pin, &flush.write.expected));
 	UT_ASSERT(flush.written);
 	UT_ASSERT(pin.observed_generation.known);
 	UT_ASSERT_EQ(pin.observed_generation.value, 3);

@@ -1845,6 +1845,38 @@ cluster_undo_block0_mark_wal_dirty(ClusterUndoBlock0Pin *pin, XLogRecPtr wal_lsn
 }
 
 
+/* Return the frame only to the backend holding this exact live owner's X
+ * pin. The expected successor generation is checked by the writer; a whole
+ * segment reuse may legitimately advance it from the pin's predecessor. */
+const PGAlignedBlock *
+cluster_undo_block0_inventory_pin_image(const ClusterUndoBlock0Pin *pin,
+										const ClusterTTInventoryImageKey *key)
+{
+	ClusterUndoBlock0SlotData *meta;
+	ClusterUndoBlock0OwnedResource *resource;
+
+	if (Block0Ctl == NULL || pin == NULL || key == NULL || pin->slot < 0
+		|| pin->slot >= CLUSTER_UNDO_BLOCK0_SLOT_COUNT || pin->mode != CLUSTER_UNDO_BLOCK0_EXCLUSIVE
+		|| pin->proof.kind != CLUSTER_UNDO_BLOCK0_LIVE_OWNER || !pin->observed_generation.known)
+		return NULL;
+	resource = block0_resource_find(pin, CLUSTER_UNDO_BLOCK0_OWNED_LOCKED_PIN);
+	if (resource == NULL || resource->slot != pin->slot)
+		return NULL;
+	meta = &Block0Slots[pin->slot].data;
+	if (!LWLockHeldByMeInMode(&meta->content_lock, LW_EXCLUSIVE)
+		|| !block0_authority_proof_matches(&meta->proof, &pin->proof)
+		|| !cluster_undo_block0_generation_matches(&meta->generation, &pin->observed_generation)
+		|| meta->logical.segment_id != pin->logical.segment_id
+		|| meta->logical.segment_id != key->segment_id
+		|| meta->logical.owner_instance != pin->logical.owner_instance
+		|| meta->logical.owner_instance != key->scope.owner_instance
+		|| !cluster_undo_block0_root_matches(&pin->resolved_root, &meta->resolved_root)
+		|| !cluster_undo_block0_root_matches(&meta->resolved_root, &key->scope.root)
+		|| meta->frame_index >= Block0Ctl->frame_count)
+		return NULL;
+	return (const PGAlignedBlock *)BLOCK0_FRAME_DATA(meta->frame_index);
+}
+
 static void cluster_undo_block0_flush_sync_capacity_body(ClusterUndoBlock0Pin *pin,
 														 const char *successor_page,
 														 XLogRecPtr required_wal_lsn,
@@ -1915,22 +1947,10 @@ cluster_undo_block0_flush_sync_capacity_body(ClusterUndoBlock0Pin *pin, const ch
 		flush_lsn = meta->last_wal_lsn;
 	if (!XLogRecPtrIsInvalid(flush_lsn))
 		XLogFlush(flush_lsn);
-	if (inventory != NULL && pin->proof.kind == CLUSTER_UNDO_BLOCK0_LIVE_OWNER
-		&& pin->observed_generation.known
-		&& cluster_undo_block0_generation_matches(&meta->generation, &pin->observed_generation)
-		&& LWLockHeldByMeInMode(&meta->content_lock, LW_EXCLUSIVE)
-		&& block0_authority_proof_matches(&meta->proof, &pin->proof)
-		&& pin->logical.segment_id == meta->logical.segment_id
-		&& pin->logical.owner_instance == meta->logical.owner_instance
-		&& inventory->write.expected.segment_id == meta->logical.segment_id
-		&& inventory->write.expected.scope.owner_instance == meta->logical.owner_instance
-		&& cluster_undo_block0_root_matches(&pin->resolved_root, &meta->resolved_root)
-		&& cluster_undo_block0_root_matches(&meta->resolved_root,
-											&inventory->write.expected.scope.root)
-		&& inventory->write.expected.generation.known
+	if (inventory != NULL && inventory->write.expected.generation.known
 		&& cluster_undo_block0_generation_matches(&successor_generation,
 												  &inventory->write.expected.generation)
-		&& block0_resource_find(pin, CLUSTER_UNDO_BLOCK0_OWNED_LOCKED_PIN) != NULL) {
+		&& cluster_undo_block0_inventory_pin_image(pin, &inventory->write.expected) != NULL) {
 		if (!cluster_undo_smgr_write_inventory_header(inventory, &sealed))
 			ereport(ERROR, (errmsg("could not flush undo block zero")));
 	} else if (!cluster_undo_smgr_write_block(meta->resolved_root.intent, meta->logical.segment_id,

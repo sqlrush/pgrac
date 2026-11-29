@@ -161,11 +161,12 @@ cluster_undo_block0_header_write_unlock(uint32 acquired)
 	UT_ASSERT(header_locked);
 	header_locked = false;
 }
+static bool accept_checkpoint_debt;
 bool
 cluster_undo_block0_note_unsynced_header(uint32 segment pg_attribute_unused(),
 	uint8 owner pg_attribute_unused(), ClusterUndoPathIntent intent pg_attribute_unused())
 {
-	return false;
+	return accept_checkpoint_debt;
 }
 
 /* Backend path helpers are linked from libpgport_srv. An unexpected ERROR
@@ -1410,6 +1411,98 @@ UT_TEST(test_owner_flush_stages_only_the_durable_requalified_file)
 	remove_if_present(path);
 }
 
+static ClusterUndoBlock0Pin patch_owner;
+static const PGAlignedBlock *patch_frame;
+
+const PGAlignedBlock *
+cluster_undo_block0_inventory_pin_image(const ClusterUndoBlock0Pin *pin,
+										const ClusterTTInventoryImageKey *key)
+{
+	return pin == &patch_owner && key->segment_id == observed_key.segment_id ? patch_frame : NULL;
+}
+
+UT_TEST(test_slot_patch_publishes_only_the_exact_written_page)
+{
+	enum { CACHED, DEDICATED, CHECKPOINT, OTHER_SLOT, WRONG_FILE, FAILED_SYNC, LOST_PIN, NO_SEAL };
+	ClusterUndoBlock0ResolvedRoot root;
+	PGAlignedBlock before, resident, disk;
+	TTSlot next, found;
+	uint16 count;
+	uint64 sequence;
+	char path[MAXPGPATH], other_path[MAXPGPATH];
+
+	initialize_inventory_file(&root, path);
+	UT_ASSERT(snprintf(other_path, sizeof(other_path), "%s.other", path) < (int)sizeof(other_path));
+	next = ((UndoSegmentHeaderData *)original_header.data)->tt_slots[0];
+	next.xid = 702;
+	for (int scenario = CACHED; scenario <= NO_SEAL; scenario++) {
+		ClusterTTInventorySlotFlush patch = { 0 };
+		bool publish = scenario == CACHED || scenario == DEDICATED || scenario == CHECKPOINT;
+		int sync_before;
+		int fd;
+
+		before = original_header;
+		if (scenario == NO_SEAL)
+			((PageHeader)before.data)->pd_checksum = 0;
+		fd = cluster_undo_smgr_header_writer_open(root.intent, 1, 1);
+		UT_ASSERT(fd >= 0);
+		UT_ASSERT_EQ(pwrite(fd, before.data, BLCKSZ, 0), BLCKSZ);
+		if (scenario == WRONG_FILE) {
+			UT_ASSERT_EQ(close(fd), 0);
+			write_segment_file(other_path, before.data, UNDO_SEGMENT_SIZE_BYTES);
+			fd = open(other_path, O_RDWR);
+			UT_ASSERT(fd >= 0);
+		}
+		stage_test_image(&original_header);
+		UT_ASSERT(cluster_undo_smgr_read_block(root.intent, 1, 1, 0, disk.data));
+		if (scenario == DEDICATED)
+			cluster_undo_smgr_fd_cache_reset();
+		patch_owner.observed_generation = observed_key.generation;
+		patch.pin = &patch_owner;
+		patch_frame = &resident;
+		patch.flush.write.expected = observed_key;
+		accept_checkpoint_debt = scenario == CHECKPOINT;
+		sync_before = fsync_calls;
+		observe_header_io = true;
+		fsync_fail_on_call = scenario == FAILED_SYNC ? fsync_calls + 1 : 0;
+		UT_ASSERT_EQ(cluster_undo_smgr_patch_header(scenario == CACHED ? -1 : fd, root.intent, 1, 1,
+													offsetof(UndoSegmentHeaderData, tt_slots),
+													(const char *)&next, sizeof(next), &patch),
+					 scenario != FAILED_SYNC);
+		accept_checkpoint_debt = false;
+		UT_ASSERT_EQ(fsync_calls - sync_before, scenario == CHECKPOINT ? 0 : 1);
+		fsync_fail_on_call = 0;
+		observe_header_io = false;
+		check_staged_slot(false);
+		UT_ASSERT(!cluster_tt_inventory_candidate(&observed_key, 0, 702, &found, &sequence));
+		resident = before;
+		((UndoSegmentHeaderData *)resident.data)->tt_slots[0] = next;
+		UT_ASSERT(cluster_undo_segment_header_seal(resident.data));
+		UT_ASSERT_EQ(pread(fd, disk.data, BLCKSZ, 0), BLCKSZ);
+		UT_ASSERT_EQ(memcmp(disk.data, resident.data, BLCKSZ), 0);
+		if (scenario == OTHER_SLOT) {
+			((UndoSegmentHeaderData *)resident.data)->tt_slots[1].xid = 703;
+			UT_ASSERT(cluster_undo_segment_header_seal(resident.data));
+		}
+		if (scenario == LOST_PIN)
+			patch_frame = NULL;
+		cluster_undo_smgr_finish_inventory_header(&patch.flush, &root, &observed_key.generation,
+												  &resident);
+		UT_ASSERT_EQ(cluster_tt_inventory_candidate(&observed_key, 0, 702, &found, &sequence),
+					 publish);
+		UT_ASSERT_EQ(cluster_tt_inventory_count_staged(&observed_key.scope, 702, &count, &sequence),
+					 publish);
+		UT_ASSERT_EQ(count, publish ? 1 : 0);
+		UT_ASSERT(!cluster_tt_inventory_count_staged(&observed_key.scope, 703, &count, &sequence));
+		cluster_undo_smgr_finish_inventory_header(&patch.flush, NULL, NULL, NULL);
+		UT_ASSERT_EQ(close(fd), 0);
+	}
+	cluster_undo_smgr_fd_cache_reset();
+	patch_frame = NULL;
+	remove_if_present(other_path);
+	remove_if_present(path);
+}
+
 int
 main(void)
 {
@@ -1417,7 +1510,8 @@ main(void)
 
 	UT_ASSERT_NOT_NULL(mkdtemp(template));
 	strlcpy(publication_dir, template, sizeof(publication_dir));
-	UT_PLAN(34);
+	UT_PLAN(35);
+	UT_RUN(test_slot_patch_publishes_only_the_exact_written_page);
 	UT_RUN(test_owner_flush_stages_only_the_durable_requalified_file);
 	UT_RUN(test_shared_header_writers_invalidate_inventory_at_real_io);
 	UT_RUN(test_header_range_writer_preserves_other_slots_under_whole_page_lock);
