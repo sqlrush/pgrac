@@ -138,3 +138,18 @@ class QuorumViewTests(unittest.TestCase):
                     with self.subTest(slot=slot, key=key, value=altered), self.assertRaisesRegex(ValueError, key):
                         self.check()
             self.views[slot] = quorum, device, cmap
+
+    def test_running_vote_tracking_is_refused_even_after_a_config_reload(self):
+        for slot in range(4):
+            quorum, device, cmap = snapshot(slot)
+            for config in ("", "quorum.expected_votes_tracking (u8) = 0\n"):
+                base = cmap + config + "runtime.votequorum.ev_barrier (u32) = 7\n"
+                self.views[slot] = quorum, device, base
+                self.assertEqual(self.check(), IDS)
+                for limit in (0, 7):
+                    tracking = f"runtime.votequorum.ev_tracking_barrier (u32) = {limit}\n"
+                    self.views[slot] = quorum, device, base + tracking
+                    with self.subTest(slot=slot, config=config, limit=limit):
+                        with self.assertRaisesRegex(ValueError, r"runtime\.votequorum\.ev_tracking_barrier"):
+                            self.check()
+            self.views[slot] = snapshot(slot)

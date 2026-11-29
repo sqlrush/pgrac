@@ -34,6 +34,9 @@ def cmap_members(report, cluster, witness):
     values = {}
     for line in report.splitlines():
         key, _, rest = line.partition(" ")
+        # Tracking is chosen at startup. Its runtime key survives a configuration reload.
+        if key == "runtime.votequorum.ev_tracking_barrier":
+            raise ValueError(f"unexpected CMAP key {key}")
         if (key.startswith(("nodelist.node.", "quorum.")) or
                 key in ("totem.cluster_name", "runtime.votequorum.this_node_id",
                         "runtime.votequorum.two_node", "runtime.votequorum.qdevice_can_operate")):
