@@ -44,6 +44,7 @@
 
 #include "access/xlog.h"
 #include "access/xlogrecovery.h"
+#include "cluster/cluster_control_recovered_open.h"
 #include "cluster/cluster_epoch.h"
 #include "cluster/cluster_qvotec.h"
 #include "access/xact.h"
@@ -1609,6 +1610,59 @@ checkpoint_open_actor_current(const struct ClusterRecoveryCheckpointScopeV1 *sco
 		&& writer.ref.claim.identity.origin_thread_id == 1
 		&& writer.ref.claim.identity.origin_owner_incarnation == scope->owner.owner_boot
 		&& cluster_wal_thread_recovered_writer_matches(&writer.ref, writer.epoch);
+}
+
+/* A checked read of the original slot remains possible after backup changes
+ * the selected pair hash. The ROOT owner independently proves each physical
+ * phase against its frozen input. No live table or file is inferred here. */
+static bool
+checkpoint_open_slot_matches(const ClusterRecoveryCheckpointSlotV1 *slot,
+							 const struct ClusterRecoveryCheckpointScopeV1 *scope,
+							 uint64 service, uint64 table)
+{
+	return service && table && slot->service_table_generation == table
+		&& slot->ctrc_service_generation == service && slot->ctrc_result.result_generation == service
+		&& recovery_service_results_complete(&slot->tx_result, &slot->ctrc_result)
+		&& recovery_service_slot_same(slot, scope->slot_generation, &scope->owner,
+									 &slot->tx_result, &slot->ctrc_result);
+}
+
+uint64
+cluster_recovery_checkpoint_open_slot_v4(const struct ClusterRecoveryCheckpointScopeV1 *scope,
+										uint64 sequence, uint64 service, uint64 table)
+{
+	ClusterRecoveryCheckpointSlotV1 *slot;
+	uint64 generation = 0;
+
+	if (!checkpoint_open_actor_current(scope, sequence))
+		return 0;
+	slot = &cluster_recovery_plan_shmem->checkpoint_owner;
+	SpinLockAcquire(&slot->lock);
+	if (checkpoint_open_slot_matches(slot, scope, service, table))
+		generation = slot->generation;
+	SpinLockRelease(&slot->lock);
+	return generation;
+}
+
+/* Called under the native table lock. Slot readers release their slot lock
+ * before observing native files. Both updates are fixed-size, non-failing. */
+bool
+cluster_recovery_checkpoint_accept_open_locked_v4(const struct ClusterRecoveryCheckpointScopeV1 *scope,
+												  const ClusterRecoveredOpenDeltaV4 *delta)
+{
+	ClusterRecoveryCheckpointSlotV1 *slot;
+	bool same;
+
+	if (!cluster_control_root_open_lending_v4(delta) || scope != &checkpoint_scope || !scope->live
+		|| scope->slot_generation != delta->slot || scope->owner.owner_boot != delta->boot)
+		return false;
+	slot = &cluster_recovery_plan_shmem->checkpoint_owner;
+	SpinLockAcquire(&slot->lock);
+	same = checkpoint_open_slot_matches(slot, scope, delta->service, delta->table);
+	if (same)
+		slot->service_table_generation = delta->table + 1;
+	SpinLockRelease(&slot->lock);
+	return same;
 }
 
 uint64

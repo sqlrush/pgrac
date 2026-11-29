@@ -4,6 +4,7 @@
 #include "storage/shmem.h"
 #include "storage/spin.h"
 #include "storage/lwlock.h"
+#include "cluster/cluster_control_recovered_open.h"
 #include "cluster/cluster_control_registry_batch.h"
 #include "cluster/cluster_cf_enqueue.h"
 #include "cluster/cluster_recovery_format.h"
@@ -794,6 +795,33 @@ cluster_control_native_files_preregister_locked_v2(const ClusterSharedConfigRef 
 												   uint64 first, uint64 last)
 {
 	return native_publish(expected, budget, startup, true, origin, first, last);
+}
+
+/* The physical commit authenticates unchanged inventory and creation rows.
+ * Keep the bank and its vectors. Move only the reference and its generation
+ * while the original service slot and this bank still name the predecessor. */
+bool
+cluster_control_native_files_accept_open_v4(const struct ClusterRecoveryCheckpointScopeV1 *scope,
+										   const ClusterRecoveredOpenDeltaV4 *delta)
+{
+	ClusterControlNativeTableInfoV2 *info;
+	bool accepted = false;
+
+	if (!native_files || !cluster_control_root_open_lending_v4(delta))
+		return false;
+	SpinLockAcquire(&native_files->lock);
+	info = &native_files->banks[native_files->active].info;
+	if (!native_files->publishing && !native_files->borrowed
+		&& info->mode == CLUSTER_NATIVE_FILES_MANAGED_V2 && info->startup_generation == delta->boot
+		&& info->table_generation == delta->table && delta->table < UINT64_MAX - 1
+		&& !memcmp(&info->control, &delta->before, sizeof(info->control))
+		&& cluster_recovery_checkpoint_accept_open_locked_v4(scope, delta)) {
+		info->control = delta->after;
+		info->table_generation++;
+		accepted = true;
+	}
+	SpinLockRelease(&native_files->lock);
+	return accepted;
 }
 
 /* New control reference, same identities and no removal. Preserve the native

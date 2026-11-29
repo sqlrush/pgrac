@@ -237,6 +237,7 @@ static void test_recovered_checkpoint_owner_fixture(const ClusterWalSourceRef *r
 static void test_recovered_checkpoint_owner_system_identifier(uint64 system_identifier);
 static void test_recovered_checkpoint_owner_unpublish(void);
 static int test_recovery_checkpoint_scope_key;
+static bool test_recovered_open_duty;
 static bool test_recovery_checkpoint_current;
 static unsigned test_recovery_checkpoint_reads, test_recovery_checkpoint_revoke_at;
 static ClusterWalWriterToken test_recovery_checkpoint_writer;
@@ -674,7 +675,7 @@ bool
 cluster_cf_held(LOCKMODE mode)
 {
 	(void)mode;
-	if (MyBackendType == B_LMON || MyBackendType == B_LMS)
+	if (MyBackendType == B_LMON || MyBackendType == B_LMS || test_recovered_open_duty)
 		return test_actual_cf == mode;
 	if (MyBackendType == B_BG_WORKER || (MyBackendType == B_STARTUP && test_inputs_startup_cf))
 		return test_actual_cf == mode;
@@ -1304,6 +1305,8 @@ cluster_cf_lock_poll(LOCKMODE mode)
 bool
 cluster_cf_lock_poll_owned(LOCKMODE mode, const void *caller)
 {
+	if (test_recovered_open_duty && MyBackendType == B_CHECKPOINTER)
+		return false;
 	if (test_capture_cf_config) {
 		++test_cf_observation.sequence;
 		test_cf_observation.mode = mode;
@@ -25438,6 +25441,11 @@ UT_TEST(test_wal_inputs_cold_selection_and_pin_lifetime_are_exact)
 #include "test_cluster_control_cold_census.inc"
 #include "test_cluster_control_catalog.inc"
 #include "test_cluster_control_root_serving.inc"
+#ifdef TEST_CONTROL_ROOT_SERVING_TABLE
+#define CONTROL_OPEN_DUTY_TESTS 1
+#else
+#define CONTROL_OPEN_DUTY_TESTS 0
+#endif
 
 /* The live exit/formation boundaries are fixtures; all selected files,
  * checkpoints and ROOT publications below use the original owners.
@@ -27340,8 +27348,12 @@ main(int argc, char **argv)
 		return ut_failed_count ? 1 : 0;
 	}
 	if (getenv("PGRAC_PRE2_TEST_SERVING") != NULL) {
-		UT_PLAN(28);
+		UT_PLAN(29 + CONTROL_OPEN_DUTY_TESTS);
 		UT_RUN(test_serving_managed_open_returns_the_physical_token);
+		UT_RUN(test_checkpointer_publishes_first_managed_open_and_resumes_exact_pair);
+#ifdef TEST_CONTROL_ROOT_SERVING_TABLE
+	UT_RUN(test_checkpointer_idle_duty_uses_ordinary_cf_and_releases_it_before_return);
+#endif
 		UT_RUN(test_recovered_open_stage_requires_the_complete_before_cut);
 		UT_RUN(test_serving_staged_registry_leaves_recovering_root_selected);
 		UT_RUN(test_serving_exact_first_managed_open);
@@ -27573,7 +27585,7 @@ main(int argc, char **argv)
 		UT_DONE();
 		return ut_failed_count ? 1 : 0;
 	}
-	UT_PLAN(654);
+	UT_PLAN(655 + CONTROL_OPEN_DUTY_TESTS);
 	UT_RUN(test_bootstrap4_actual_files_and_complete_history);
 	UT_RUN(test_bootstrap4_composer_metadata_and_alias_preserve_full_identity);
 	UT_RUN(test_bootstrap4_selected_registry_is_mandatory_and_exact);
@@ -27743,6 +27755,10 @@ main(int argc, char **argv)
 	UT_RUN(test_clean_restart_without_provider_keeps_collective_exit_and_actual_install);
 	UT_RUN(test_clean_restart_without_provider_refuses_missing_exit_formation_and_fence);
 	UT_RUN(test_serving_managed_open_returns_the_physical_token);
+	UT_RUN(test_checkpointer_publishes_first_managed_open_and_resumes_exact_pair);
+#ifdef TEST_CONTROL_ROOT_SERVING_TABLE
+	UT_RUN(test_checkpointer_idle_duty_uses_ordinary_cf_and_releases_it_before_return);
+#endif
 	UT_RUN(test_recovered_open_stage_requires_the_complete_before_cut);
 	UT_RUN(test_serving_staged_registry_leaves_recovering_root_selected);
 	UT_RUN(test_serving_exact_first_managed_open);

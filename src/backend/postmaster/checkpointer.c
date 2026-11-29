@@ -48,6 +48,7 @@
 #include "access/xlog_internal.h"
 #include "access/xlogrecovery.h"
 #ifdef USE_PGRAC_CLUSTER
+#include "cluster/cluster_control_recovered_open.h"
 #include "cluster/cluster_cf_enqueue.h"
 #include "cluster/cluster_epoch.h"
 #include "postmaster/checkpointer.h"
@@ -577,6 +578,7 @@ CheckpointerMain(void)
 
 #ifdef USE_PGRAC_CLUSTER
 		CheckpointerStartupSyncPoll();
+		cluster_control_root_recovered_open_poll_v4();
 		pi_pending = cluster_ko_shared_native_poll_v2();
 		AbsorbSyncRequests();
 		pi_pending = cluster_pi_writeback_checkpointer_tick_v1() || pi_pending;

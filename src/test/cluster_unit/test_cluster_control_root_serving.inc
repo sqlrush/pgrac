@@ -10,6 +10,7 @@ static uint64 serving_current_epoch;
 static ClusterNormalStopPollResult serving_epoch_result;
 static void (*serving_match_hook)(void);
 static bool serving_recovery_observed;
+#include "cluster/cluster_control_recovered_open.h"
 #include "cluster/cluster_control_native_files.h"
 static ClusterControlNativeModeV2 serving_table_mode;
 static ClusterRecoveryCheckpointObservationV1 serving_recovery_owner;
@@ -241,10 +242,12 @@ cluster_control_native_files_serving_generation_v2(uint64 boot,
 
 /* Keep both installed generations and their real checkpoint/claim files. */
 static void
-serving_managed_fixture(ControlRootImage *root, bool opened)
+serving_managed_files_fixture(ControlRootImage *root, bool opened, bool older_backup)
 {
 	uint8 before[66048];
 	ClusterRecoveryAnchorV2 anchors[2] = {0};
+	uint8 predecessor[CLUSTER_RECOVERY_CONTROL_ROOT_FILE_BYTES];
+	char backup[MAXPGPATH];
 
 	serving_recovery_fixture(before, root, CLUSTER_CONTROL_ROOT_DATABASE_RECOVERING);
 	if (ut_current_failed)
@@ -272,7 +275,16 @@ serving_managed_fixture(ControlRootImage *root, bool opened)
 		root->header.v2.formation_seq = test_reserve_formation.startup_formation_generation;
 		root->header.v2.serving[0] = serving_open.admitted_members_lo;
 	}
+	if (older_backup) {
+		root->header.file_txn_seq--;
+		UT_ASSERT(inputs_write_managed_roots(root, anchors, ++serving_registry_generation));
+		path_for(backup, sizeof(backup), CLUSTER_CONTROL_ROOT_BAK_REL_PATH);
+		read_all_or_abort(backup, predecessor, sizeof(predecessor));
+		root->header.file_txn_seq++;
+	}
 	UT_ASSERT(inputs_write_managed_roots(root, anchors, ++serving_registry_generation));
+	if (older_backup)
+		write_all_or_abort(backup, predecessor, sizeof(predecessor));
 	if (!ut_current_failed) {
 		ClusterControlRelmapFormatV2 format = {0};
 		ClusterControlRelmapSelectionV2 *selection = NULL;
@@ -286,6 +298,12 @@ serving_managed_fixture(ControlRootImage *root, bool opened)
 		serving_table_generation = 1;
 		serving_table_boot = test_self_incarnation;
 	}
+}
+
+static void
+serving_managed_fixture(ControlRootImage *root, bool opened)
+{
+	serving_managed_files_fixture(root, opened, false);
 }
 
 static uint64 recovered_stage_service;
@@ -315,6 +333,178 @@ cluster_recovery_checkpoint_open_service_v4(const struct ClusterRecoveryCheckpoi
 		? recovered_stage_service : 0;
 }
 
+uint64
+cluster_recovery_checkpoint_open_slot_v4(const struct ClusterRecoveryCheckpointScopeV1 *scope,
+	uint64 sequence, uint64 service, uint64 table)
+{
+	return scope == (const struct ClusterRecoveryCheckpointScopeV1 *)&test_recovery_checkpoint_scope_key
+		&& sequence == cluster_cf_attempt_sequence() && recovered_stage_service && service == recovered_stage_service
+		&& table == serving_table_generation ? serving_registry_generation : 0;
+}
+
+#ifdef TEST_CONTROL_ROOT_SERVING_TABLE
+bool
+cluster_control_native_files_accept_open_v4(const struct ClusterRecoveryCheckpointScopeV1 *scope,
+										  const ClusterRecoveredOpenDeltaV4 *d)
+{
+	if (!cluster_control_root_open_lending_v4(d) || d->table != serving_table_generation
+		|| memcmp(&serving_table_reference, &d->before, sizeof(d->before)))
+		return false;
+	serving_table_reference = d->after;
+	serving_table_generation++;
+	return true;
+}
+#endif
+
+#ifdef TEST_CONTROL_ROOT_SERVING_TABLE
+bool
+cluster_control_native_files_info_v2(ClusterControlNativeTableInfoV2 *table)
+{
+	memset(table, 0, sizeof(*table));
+	table->mode = serving_table_mode;
+	table->startup_generation = serving_table_boot;
+	table->table_generation = serving_table_generation;
+	table->registry_byte_budget = 65536;
+	table->control = serving_table_reference;
+	return true;
+}
+bool
+cluster_recovery_checkpoint_begin_v1(struct ClusterRecoveryCheckpointScopeV1 **out)
+{
+	if (*out || !test_recovery_checkpoint_current)
+		return false;
+	*out = (struct ClusterRecoveryCheckpointScopeV1 *)&test_recovery_checkpoint_scope_key;
+	return true;
+}
+void
+cluster_recovery_checkpoint_end_v1(struct ClusterRecoveryCheckpointScopeV1 **scope)
+{
+	*scope = NULL;
+}
+#endif
+
+static void
+recovered_open_setup(const ControlRootImage *root, ClusterControlRelmapSelectionV2 **s)
+{
+	MyBackendType = B_CHECKPOINTER;
+	test_cf_mode = test_actual_cf = ExclusiveLock;
+	test_cf_observation.sequence++;
+	test_recovery_checkpoint_current = true;
+	test_recovery_checkpoint_writer = serving_recovery_owner.owner.writer;
+	test_recovery_checkpoint_reads = test_recovery_checkpoint_revoke_at = 0;
+	UT_ASSERT_EQ(cluster_control_root_relmap_selection_read_locked_v4(
+		&serving_table_reference.config, 65536, s), 0);
+	memset(&recovered_stage_semantic, 0, sizeof(recovered_stage_semantic));
+	recovered_stage_semantic.publication_seq = 12;
+	recovered_stage_semantic.system_identifier = TEST_SYSID;
+	recovered_stage_semantic.epoch = test_epoch;
+	recovered_stage_semantic.formation = test_reserve_formation.startup_formation_generation;
+	recovered_stage_semantic.open = serving_open;
+	recovered_stage_semantic.members[0] = root->publisher_incarnation[0];
+	recovered_stage_semantic.members[3] = root->publisher_incarnation[3];
+	recovered_stage_service = 5;
+	recovered_stage_reads = recovered_stage_drift = 0;
+	recovered_stage_service_reads = recovered_stage_service_drift = 0;
+}
+
+UT_TEST(test_checkpointer_publishes_first_managed_open_and_resumes_exact_pair)
+{
+	const struct ClusterRecoveryCheckpointScopeV1 *scope =
+		(const struct ClusterRecoveryCheckpointScopeV1 *)&test_recovery_checkpoint_scope_key;
+
+	for (unsigned fault = 0; fault < 7; fault++) {
+		ControlRootImage root, selected;
+		ClusterControlRelmapSelectionV2 *s = NULL;
+		ControlFileData common;
+		ClusterControlRootFileToken token;
+		char path[MAXPGPATH];
+		uint8 old[CLUSTER_RECOVERY_CONTROL_ROOT_FILE_BYTES], backup[sizeof(old)];
+		uint64 seq;
+		int writes;
+
+		serving_managed_files_fixture(&root, false, fault != 0);
+		recovered_open_setup(&root, &s);
+		if (ut_current_failed)
+			return;
+		seq = root.header.file_txn_seq;
+		path_for(path, sizeof(path), CLUSTER_CONTROL_ROOT_REL_PATH);
+		read_all_or_abort(path, old, sizeof(old));
+		test_fail_primary_rename = fault == 1;
+		test_fail_after_primary_rename = fault == 2 || fault >= 5;
+		test_fail_global_sync = fault == 3;
+		if (fault == 4)
+			recovered_stage_service = 0;
+		if (fault) {
+			UT_ASSERT_NE(cluster_control_root_publish_recovered_open_locked_v4(scope, s), 0);
+			UT_ASSERT_EQ(serving_table_generation, 1);
+			read_all_or_abort(path, backup, sizeof(backup));
+			UT_ASSERT_EQ(!memcmp(old, backup, sizeof(old)), fault != 2 && fault < 5);
+			test_fail_primary_rename = test_fail_after_primary_rename = test_fail_global_sync = false;
+			recovered_stage_service = 5;
+			cluster_control_root_relmap_selection_destroy_v4(&s);
+			++test_cf_observation.sequence;
+			UT_ASSERT_EQ(cluster_control_root_relmap_selection_read_locked_v4(
+				&serving_table_reference.config, 65536, &s), 0);
+		}
+		if (fault >= 5) {
+			writes = test_durable_rename_calls;
+			if (fault == 5)
+				serving_table_reference.root_pair_sha256[0] ^= 1;
+			else
+				recovered_stage_semantic.publication_seq += 2;
+			UT_ASSERT_NE(cluster_control_root_publish_recovered_open_locked_v4(scope, s), 0);
+			UT_ASSERT_EQ(serving_table_generation, 1);
+			UT_ASSERT_EQ(test_durable_rename_calls, writes);
+			if (fault == 5)
+				serving_table_reference.root_pair_sha256[0] ^= 1;
+			else
+				recovered_stage_semantic.publication_seq -= 2;
+		}
+		UT_ASSERT_EQ(cluster_control_root_publish_recovered_open_locked_v4(scope, s), 0);
+		cluster_control_root_relmap_selection_destroy_v4(&s);
+		path_for(path, sizeof(path), CLUSTER_CONTROL_ROOT_BAK_REL_PATH);
+		read_all_or_abort(path, backup, sizeof(backup));
+		UT_ASSERT(!memcmp(backup, old, sizeof(old)));
+		UT_ASSERT_EQ(cluster_control_root_read_wal_inputs_locked(v2_storage, TEST_SYSID, &selected,
+			&common, &token), 0);
+		UT_ASSERT_EQ(token.file_txn_seq, seq + 1);
+		UT_ASSERT_EQ(selected.header.v2.database_state, CLUSTER_CONTROL_ROOT_DATABASE_OPEN);
+		UT_ASSERT_EQ(selected.header.v2.serving[0], serving_open.admitted_members_lo);
+		UT_ASSERT_EQ(serving_table_generation, 2);
+		writes = test_durable_rename_calls;
+		UT_ASSERT_EQ(cluster_control_root_relmap_selection_read_locked_v4(
+			&serving_table_reference.config, 65536, &s), 0);
+		UT_ASSERT_EQ(cluster_control_root_publish_recovered_open_locked_v4(scope, s), 0);
+		UT_ASSERT_EQ(test_durable_rename_calls, writes);
+		UT_ASSERT_EQ(serving_table_generation, 2);
+		cluster_control_root_relmap_selection_destroy_v4(&s);
+	}
+}
+
+#ifdef TEST_CONTROL_ROOT_SERVING_TABLE
+UT_TEST(test_checkpointer_idle_duty_uses_ordinary_cf_and_releases_it_before_return)
+{
+	ControlRootImage root;
+	ClusterControlRelmapSelectionV2 *s = NULL;
+	ClusterControlRootFileToken token;
+
+	serving_managed_files_fixture(&root, false, true);
+	recovered_open_setup(&root, &s);
+	if (ut_current_failed)
+		return;
+	cluster_control_root_relmap_selection_destroy_v4(&s);
+	test_cf_mode = test_actual_cf = NoLock;
+	test_recovered_open_duty = true;
+	cluster_control_root_recovered_open_poll_v4();
+	test_recovered_open_duty = false;
+	UT_ASSERT_EQ(test_actual_cf, NoLock);
+	UT_ASSERT_EQ(serving_table_generation, 2);
+	MyBackendType = B_LMON;
+	UT_ASSERT_EQ(cluster_control_root_v3_serving_poll(&serving_open, serving_descriptor, &token), 0);
+	UT_ASSERT_EQ(token.file_txn_seq, root.header.file_txn_seq + 1);
+}
+#endif
+
 UT_TEST(test_recovered_open_stage_requires_the_complete_before_cut)
 {
 	const struct ClusterRecoveryCheckpointScopeV1 *scope =
@@ -331,25 +521,9 @@ UT_TEST(test_recovered_open_stage_requires_the_complete_before_cut)
 		serving_managed_fixture(&root, false);
 		if (ut_current_failed)
 			return;
-		MyBackendType = B_CHECKPOINTER;
-		test_cf_mode = test_actual_cf = ExclusiveLock;
-		test_cf_observation.sequence++;
-		test_recovery_checkpoint_current = true;
-		test_recovery_checkpoint_writer = serving_recovery_owner.owner.writer;
-		test_recovery_checkpoint_reads = test_recovery_checkpoint_revoke_at = 0;
-		UT_ASSERT_EQ(cluster_control_root_relmap_selection_read_locked_v4(
-			&serving_table_reference.config, 65536, &s), 0);
-		memset(&recovered_stage_semantic, 0, sizeof(recovered_stage_semantic));
-		recovered_stage_semantic.publication_seq = 12;
-		recovered_stage_semantic.system_identifier = TEST_SYSID;
-		recovered_stage_semantic.epoch = test_epoch;
-		recovered_stage_semantic.formation = test_reserve_formation.startup_formation_generation;
-		recovered_stage_semantic.open = serving_open;
-		recovered_stage_semantic.members[0] = root.publisher_incarnation[0];
-		recovered_stage_semantic.members[3] = root.publisher_incarnation[3];
-		recovered_stage_service = 5;
-		recovered_stage_reads = recovered_stage_drift = 0;
-		recovered_stage_service_reads = recovered_stage_service_drift = 0;
+		recovered_open_setup(&root, &s);
+		if (ut_current_failed)
+			return;
 		snprintf(successor, sizeof(successor), "%s/global/pgrac_recovery_registry/"
 				 "%016llx-0000000000000010-0000000000000012.v2", test_root,
 				 (unsigned long long)serving_registry_generation);

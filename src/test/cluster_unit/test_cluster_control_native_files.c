@@ -1,5 +1,7 @@
 /* Real ROOT/registry and production shared table. CF/storage/config are the
  * existing fixture leaves; no server/VM or file-lifetime qualification. */
+#define cluster_control_root_open_lending_v4 test_native_open_lending
+#define cluster_recovery_checkpoint_accept_open_locked_v4 test_native_service_accept
 #define TEST_CONTROL_RELMAP_CONSUMER 1
 #include "test_cluster_control_relmap_selection.c"
 #include "cluster/cluster_control_native_files.h"
@@ -122,6 +124,59 @@ ClusterColdRecoveryDebtFinishLockedV2(ClusterRecoveryDebtTransferV2 *work, Clust
 	UT_ASSERT(original_transfer == work && table == &native_files->banks[native_files->active].info);
 	debt_commits++;
 	return true;
+}
+
+static const ClusterRecoveredOpenDeltaV4 *lent_native_delta;
+static bool open_slot_accept;
+
+bool
+test_native_open_lending(const ClusterRecoveredOpenDeltaV4 *d)
+{
+	return d && d == lent_native_delta;
+}
+bool
+test_native_service_accept(const struct ClusterRecoveryCheckpointScopeV1 *scope,
+						   const ClusterRecoveredOpenDeltaV4 *d)
+{
+	return open_slot_accept && test_native_open_lending(d);
+}
+
+UT_TEST(managed_open_carries_only_idle_original_bank_and_confirmed_slot)
+{
+	ClusterRecoveredOpenDeltaV4 d = {0};
+	ClusterControlNativeTableInfoV2 before, after;
+	ClusterControlNativeFileBorrowV2 borrow = {0};
+	ClusterControlFileKeyV2 k = key(0);
+
+	table_reset();
+	native_inventory(1);
+	UT_ASSERT_EQ(cluster_control_native_files_publish_locked_v2(&expected_config, 65536, 9), 0);
+	UT_ASSERT(cluster_control_native_files_info_v2(&before));
+	d.boot = before.startup_generation;
+	d.table = before.table_generation;
+	d.before = d.after = before.control;
+	d.after.root_pair_sha256[0] ^= 1;
+	lent_native_delta = &d;
+	open_slot_accept = true;
+	UT_ASSERT(cluster_control_native_file_acquire_v2(&k, &borrow));
+	UT_ASSERT(!cluster_control_native_files_accept_open_v4(NULL, &d));
+	UT_ASSERT(cluster_control_native_file_release_v2(&borrow));
+	d.before.root_pair_sha256[0] ^= 1;
+	UT_ASSERT(!cluster_control_native_files_accept_open_v4(NULL, &d));
+	d.before = before.control;
+	open_slot_accept = false;
+	UT_ASSERT(!cluster_control_native_files_accept_open_v4(NULL, &d));
+	UT_ASSERT(cluster_control_native_files_info_v2(&after));
+	UT_ASSERT(!memcmp(&before, &after, sizeof(after)));
+	open_slot_accept = true;
+	UT_ASSERT(cluster_control_native_files_accept_open_v4(NULL, &d));
+	UT_ASSERT(!cluster_control_native_files_accept_open_v4(NULL, &d));
+	UT_ASSERT(cluster_control_native_files_info_v2(&after));
+	before.control = d.after;
+	before.table_generation++;
+	UT_ASSERT(!memcmp(&before, &after, sizeof(after)));
+	lent_native_delta = NULL;
+	selection_end();
 }
 
 UT_TEST(accept_prepared_requires_idle_original_shared_bank)
@@ -809,7 +864,8 @@ UT_TEST(inventory_snapshot_inflight_publication_and_forged_extent_refuse)
 int
 main(void)
 {
-	UT_PLAN(42);
+	UT_PLAN(43);
+	UT_RUN(managed_open_carries_only_idle_original_bank_and_confirmed_slot);
 	UT_RUN(accept_prepared_requires_idle_original_shared_bank);
 	UT_RUN(test_original_codec_v4_extent_and_exact_reference);
 	UT_RUN(test_v4_refuses_forged_reference_and_record);
