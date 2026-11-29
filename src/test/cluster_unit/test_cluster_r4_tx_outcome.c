@@ -231,6 +231,7 @@ static bool test_local_pair_requires_slot;
 static int test_local_freshref_pair_calls;
 static SCN test_local_origin_bound;
 static SCN test_local_origin_exact;
+static uint16 test_local_origin_wrap;
 static bool test_local_ordinary_abort;
 static bool test_local_last_ordinary_single;
 static int test_local_origin_calls;
@@ -337,7 +338,7 @@ cluster_lms_undo_verdict_fill_page(TransactionId xid, bool authoritative, bool o
 		page->xid_echo = xid;
 		page->verdict = CLUSTER_GCS_UNDO_VERDICT_COMMITTED_EXACT;
 		page->commit_scn = test_local_origin_exact;
-		page->wrap = TEST_ORIGIN_WRAP;
+		page->wrap = test_local_origin_wrap;
 		return true;
 	}
 	if (test_local_ordinary_abort) {
@@ -1631,6 +1632,7 @@ reset_exact_origin_fixture(void)
 	test_local_freshref_pair_calls = 0;
 	test_local_origin_bound = InvalidScn;
 	test_local_origin_exact = InvalidScn;
+	test_local_origin_wrap = TEST_ORIGIN_WRAP;
 	test_local_ordinary_abort = false;
 	test_local_last_ordinary_single = false;
 	test_local_origin_calls = 0;
@@ -6947,14 +6949,13 @@ UT_TEST(test_origin_export_copies_only_the_final_revalidated_resident_data_page)
 	}
 }
 
-/* Author: PGRAC. The real local consumer must not discard an already-proven
- * exact terminal merely because a later physical-alias pair would refuse. */
-UT_TEST(test_local_retained_read_preserves_same_stamp_origin_exact)
+UT_TEST(test_local_retained_read_requires_same_stamp_and_slot)
 {
 	ClusterUndoVerdictResult result;
 
 	reset_exact_origin_fixture();
 	test_local_origin_exact = test_commit_scn;
+	test_local_freshref_pair_exact = true;
 	result = cluster_runtime_visibility_test_local_retained_read(
 		TEST_ORIGIN_XID, TEST_RECORD_SEGMENT, TEST_TT_OFFSET + 1, test_commit_scn,
 		test_commit_scn + 1);
@@ -6962,7 +6963,8 @@ UT_TEST(test_local_retained_read_preserves_same_stamp_origin_exact)
 	UT_ASSERT_EQ(result.commit_scn, test_commit_scn);
 	UT_ASSERT_EQ(result.wrap, TEST_ORIGIN_WRAP);
 	UT_ASSERT_EQ(test_local_origin_calls, 1);
-	UT_ASSERT_EQ(test_local_freshref_pair_calls, 0);
+	UT_ASSERT_EQ(test_local_freshref_pair_calls, 1);
+	UT_ASSERT(test_local_pair_requires_slot);
 }
 
 UT_TEST(test_local_retained_exact_does_not_replace_the_snapshot_or_census_role)
@@ -6971,12 +6973,14 @@ UT_TEST(test_local_retained_exact_does_not_replace_the_snapshot_or_census_role)
 
 	reset_exact_origin_fixture();
 	test_local_origin_exact = test_commit_scn;
+	test_local_freshref_pair_exact = true;
 	result = cluster_runtime_visibility_test_local_retained_read(
 		TEST_ORIGIN_XID, TEST_RECORD_SEGMENT, TEST_TT_OFFSET + 1, test_commit_scn,
 		test_commit_scn - 1);
 	UT_ASSERT_EQ(result.kind, CLUSTER_UNDO_VERDICT_COMMITTED_EXACT);
 	UT_ASSERT_EQ(result.commit_scn, test_commit_scn);
-	UT_ASSERT_EQ(test_local_freshref_pair_calls, 0);
+	UT_ASSERT_EQ(test_local_freshref_pair_calls, 1);
+	UT_ASSERT(test_local_pair_requires_slot);
 
 	reset_exact_origin_fixture();
 	test_local_origin_exact = test_commit_scn;
@@ -6993,11 +6997,12 @@ UT_TEST(test_local_retained_exact_mismatch_and_epoch_drift_stay_unproven)
 
 	reset_exact_origin_fixture();
 	test_local_origin_exact = test_commit_scn + 1;
+	test_local_freshref_pair_exact = true;
 	result = cluster_runtime_visibility_test_local_retained_read(
 		TEST_ORIGIN_XID, TEST_RECORD_SEGMENT, TEST_TT_OFFSET + 1, test_commit_scn,
 		test_commit_scn + 2);
 	UT_ASSERT_EQ(result.kind, CLUSTER_UNDO_VERDICT_UNKNOWN_FAIL_CLOSED);
-	UT_ASSERT_EQ(test_local_freshref_pair_calls, 1);
+	UT_ASSERT_EQ(test_local_freshref_pair_calls, 0);
 
 	reset_exact_origin_fixture();
 	test_local_origin_exact = test_commit_scn;
@@ -7007,6 +7012,29 @@ UT_TEST(test_local_retained_exact_mismatch_and_epoch_drift_stay_unproven)
 		test_commit_scn + 1);
 	UT_ASSERT_EQ(result.kind, CLUSTER_UNDO_VERDICT_UNKNOWN_FAIL_CLOSED);
 	UT_ASSERT_EQ(test_local_freshref_pair_calls, 0);
+}
+
+UT_TEST(test_local_same_stamp_refuses_missing_proof_or_changed_identity)
+{
+	for (int i = 0; i < 3; i++) {
+		ClusterUndoVerdictResult result;
+
+		reset_exact_origin_fixture();
+		test_local_origin_exact = test_commit_scn;
+		test_local_freshref_pair_exact = i != 0;
+		if (i == 1)
+			test_local_origin_wrap++;
+		if (i == 2)
+			test_local_pair_epoch_drift = true;
+		result = cluster_runtime_visibility_test_local_retained_read(
+			TEST_ORIGIN_XID, TEST_RECORD_SEGMENT, TEST_TT_OFFSET + 1, test_commit_scn,
+			test_commit_scn + 1);
+		UT_ASSERT_EQ(result.kind, CLUSTER_UNDO_VERDICT_UNKNOWN_FAIL_CLOSED);
+		UT_ASSERT_EQ(result.commit_scn, InvalidScn);
+		UT_ASSERT_EQ(result.wrap, 0);
+		UT_ASSERT_EQ(test_local_freshref_pair_calls, 1);
+		UT_ASSERT(test_local_pair_requires_slot);
+	}
 }
 
 UT_TEST(test_local_retained_read_bound_needs_independent_exact_pair)
@@ -8529,7 +8557,7 @@ UT_TEST(test_tt40_physical_memo_cannot_hide_later_fullxid_conflict)
 int
 main(void)
 {
-	UT_PLAN(231);
+	UT_PLAN(232);
 	UT_RUN(test_original_full_xid_reaches_same_and_cross_segment_census_result);
 	UT_RUN(test_original_full_xid_missing_or_key_alias_keeps_verdict_without_identity);
 	UT_RUN(test_original_full_xid_not_queried_for_other_roles_or_abort);
@@ -8566,7 +8594,8 @@ main(void)
 	UT_RUN(test_local_retained_read_bound_needs_independent_exact_pair);
 	UT_RUN(test_local_pair_rejects_contradicted_stamp_on_both_sides_of_snapshot);
 	UT_RUN(test_local_pair_exports_only_reproved_stamp_in_same_epoch);
-	UT_RUN(test_local_retained_read_preserves_same_stamp_origin_exact);
+	UT_RUN(test_local_retained_read_requires_same_stamp_and_slot);
+	UT_RUN(test_local_same_stamp_refuses_missing_proof_or_changed_identity);
 	UT_RUN(test_local_retained_exact_does_not_replace_the_snapshot_or_census_role);
 	UT_RUN(test_local_retained_exact_mismatch_and_epoch_drift_stay_unproven);
 	RUN_PAIR_TEST(0);

@@ -4383,20 +4383,22 @@ rtvis_resolve_own_xid_freshref_c1b_pair(TransactionId raw_xid, uint32 undo_segme
 {
 	ClusterUndoVerdictResult result
 		= { .kind = CLUSTER_UNDO_VERDICT_UNKNOWN_FAIL_CLOSED, .commit_scn = InvalidScn, .wrap = 0 };
+	ClusterUndoVerdictResult ordinary = { .kind = CLUSTER_UNDO_VERDICT_UNKNOWN_FAIL_CLOSED };
 	uint16 wrap = 0;
 	bool require_retained_slot = false;
 
 	if (SCN_VALID(read_scn)) {
-		ClusterUndoVerdictResult ordinary = rtvis_sample_own_xid(raw_xid, false);
+		ordinary = rtvis_sample_own_xid(raw_xid, false);
 
 		if (cluster_epoch_get_current() != ref_epoch)
 			goto refused;
-		if (ordinary.kind == CLUSTER_UNDO_VERDICT_COMMITTED_EXACT && SCN_VALID(ordinary.commit_scn)
-			&& ordinary.commit_scn == retained_commit_scn) {
-			cluster_rtvis_resolve_note_committed();
-			return ordinary;
-		}
-		if (ordinary.kind == CLUSTER_UNDO_VERDICT_COMMITTED_BOUND) {
+		if (ordinary.kind == CLUSTER_UNDO_VERDICT_COMMITTED_EXACT) {
+			/* The ordinary scan counts committed slots only. Require the
+			 * retained slot and its generation in the all-state pair proof. */
+			if (!SCN_VALID(ordinary.commit_scn) || ordinary.commit_scn != retained_commit_scn)
+				goto refused;
+			require_retained_slot = true;
+		} else if (ordinary.kind == CLUSTER_UNDO_VERDICT_COMMITTED_BOUND) {
 			cluster_scn_observe(ordinary.commit_scn);
 			/* A bound can contradict the retained stamp even when the reader's
 			 * snapshot predates the bound. It cannot prove the stamp exact. */
@@ -4412,6 +4414,7 @@ rtvis_resolve_own_xid_freshref_c1b_pair(TransactionId raw_xid, uint32 undo_segme
 	if (!cluster_cr_server_local_freshref_c1b_pair_exact(raw_xid, undo_segment_id,
 														 expected_tt_slot_id, retained_commit_scn,
 														 require_retained_slot, &wrap)
+		|| (ordinary.kind == CLUSTER_UNDO_VERDICT_COMMITTED_EXACT && wrap != ordinary.wrap)
 		|| cluster_epoch_get_current() != ref_epoch)
 		goto refused;
 	result.kind = CLUSTER_UNDO_VERDICT_COMMITTED_EXACT;
