@@ -27388,7 +27388,8 @@ main(int argc, char **argv)
 		return ut_failed_count ? 1 : 0;
 	}
 	if (getenv("PGRAC_PRE2_TEST_FAILURE_INPUT") != NULL) {
-		UT_PLAN(11);
+		UT_PLAN(12);
+		UT_RUN(test_v2_failure_worker_without_fence_never_changes_root);
 		UT_RUN(test_v2_failure_open_invalidates_old_tail_and_keeps_other_threads);
 		UT_RUN(test_v2_failure_tail_publishes_real_input_not_terminal);
 		UT_RUN(test_v2_failure_input_preserves_fpw_was_off_history);
