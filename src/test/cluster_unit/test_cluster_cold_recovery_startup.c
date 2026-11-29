@@ -3617,6 +3617,54 @@ UT_TEST(test_c0_sources_current_uses_original_owner_without_refresh)
 	endpoint_destroy(&typed);
 }
 
+UT_TEST(test_relmap_grant_rechecks_original_sources_without_profile_reads)
+{
+	for (unsigned fault = 0; fault < 6; ++fault) {
+		ClusterColdTypedV1 *typed = endpoint_fixture(true);
+		ClusterRecoveryFencePlan *fence = (ClusterRecoveryFencePlan *)&fixture_context;
+		unsigned profile_reads[NROOTS];
+		volatile bool result = false, threw = false;
+
+		UT_ASSERT(endpoint_finish(typed));
+		UT_ASSERT(cluster_cold_typed_sources_current_v1(typed, fence));
+		memcpy(profile_reads, commit_ts_profile_calls, sizeof(profile_reads));
+		test_relmap_write_locked = fault != 1;
+		if (fault == 2)
+			fence_current = false;
+		if (fault == 3)
+			((uint8 *)&tokens[2])[0] ^= 1;
+		if (fault == 4)
+			typed->sources[typed->replay_count].claim.claim_sha256[31]++;
+		if (fault == 5)
+			create_record_fence_error_after = 2;
+		PG_TRY();
+		{
+			result = cold_relmap_write_sources_current(typed, fence);
+		}
+		PG_CATCH();
+		{
+			threw = true;
+		}
+		PG_END_TRY();
+		test_relmap_write_locked = false;
+		UT_ASSERT_EQ(threw, fault == 5);
+		UT_ASSERT_EQ(result, fault == 0);
+		UT_ASSERT(memcmp(profile_reads, commit_ts_profile_calls, sizeof(profile_reads)) == 0);
+		if (result) {
+			UT_ASSERT(cluster_cold_typed_sources_current_v1(typed, fence));
+			UT_ASSERT(commit_ts_profile_calls[0] > profile_reads[0]);
+			commit_ts_profile_result[0] = CLUSTER_CONTROL_ROOT_INVALID_ARGUMENT;
+			UT_ASSERT(!cluster_cold_typed_sources_current_v1(typed, fence));
+			UT_ASSERT_EQ(typed->refusal, CLUSTER_COLD_SOURCE_GAP);
+		} else {
+			UT_ASSERT_EQ(typed->refusal, CLUSTER_COLD_SOURCE_GAP);
+			UT_ASSERT_NULL(typed->xid_receipt.plan);
+			UT_ASSERT(!typed->census_root_captured);
+		}
+		endpoint_destroy(&typed);
+	}
+}
+
 UT_TEST(test_c0_sources_current_refuses_lost_original_inputs_stickily)
 {
 	for (int fault = 0; fault < 12; fault++) {
@@ -4327,7 +4375,7 @@ main(void)
 		UT_RUN(test_pending_staging_first_owner_and_native_errors_keep_debt);
 		UT_DONE(); return ut_failed_count != 0;
 	}
-	UT_PLAN(218);
+	UT_PLAN(219);
 	UT_RUN(test_terminal_original_episode_requires_full_replay_and_held_ir);
 	UT_RUN(test_terminal_original_episode_refuses_changed_whole_source_or_owner);
 	UT_RUN(test_pass2_source_drift_waits_for_post_ir_and_never_replays);
@@ -4400,6 +4448,7 @@ main(void)
 	UT_RUN(test_c0_isolation_uses_original_foreign_target_authority);
 	UT_RUN(test_c0_isolation_refuses_missing_or_stale_original_target_authority);
 	UT_RUN(test_c0_sources_current_uses_original_owner_without_refresh);
+	UT_RUN(test_relmap_grant_rechecks_original_sources_without_profile_reads);
 	UT_RUN(test_c0_sources_current_refuses_lost_original_inputs_stickily);
 	UT_RUN(test_c0_sources_current_error_clears_inputs_and_preserves_prior_refusal);
 	UT_RUN(test_checkpoint_inputs_survive_census_for_every_generation);

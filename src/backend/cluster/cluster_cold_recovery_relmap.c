@@ -36,8 +36,7 @@
 #include "common/sha2.h"
 
 static bool
-relmap_current(ClusterColdTypedV1 *typed, struct ClusterRecoveryFencePlan *fence,
-	const ClusterColdRelmapInputV1 *input)
+relmap_input_bound(const ClusterColdTypedV1 *typed, const ClusterColdRelmapInputV1 *input)
 {
 	const ClusterColdPlanV1 *plan = typed->plan;
 	uint32 p = input->participant;
@@ -46,8 +45,14 @@ relmap_current(ClusterColdTypedV1 *typed, struct ClusterRecoveryFencePlan *fence
 		&& typed->participant_count == plan->participant_count
 		&& typed->system_identifier == input->staged.identity.system_identifier
 		&& cold_relmap_cut_equal(&input->cut, &typed->participants[p])
-		&& memcmp(&input->source, &typed->sources[p], sizeof(input->source)) == 0
-		&& cluster_cold_typed_sources_current_v1(typed, fence);
+		&& memcmp(&input->source, &typed->sources[p], sizeof(input->source)) == 0;
+}
+
+static bool
+relmap_current(ClusterColdTypedV1 *typed, struct ClusterRecoveryFencePlan *fence,
+	const ClusterColdRelmapInputV1 *input)
+{
+	return relmap_input_bound(typed, input) && cluster_cold_typed_sources_current_v1(typed, fence);
 }
 
 static bool
@@ -636,7 +641,7 @@ relmap_managed_stage(ClusterColdTypedV1 *typed, struct ClusterRecoveryFencePlan 
 	PG_TRY();
 	{
 		/* The original fence may have changed while MappingLock was queued. */
-		ok = relmap_current(typed, fence, input)
+		ok = relmap_input_bound(typed, input) && cold_relmap_write_sources_current(typed, fence)
 			&& cluster_relmap_authority_managed_replay_v2(&input->file_identity,
 			&input->staged, &input->source, reader, pins)
 			&& relmap_staged_recheck(input, true);
@@ -1312,7 +1317,8 @@ relmap_settle_cuts(ColdRelmapTerminal *receipt, struct ClusterRecoveryFencePlan 
 			return false;
 		PG_TRY();
 		{
-			ok = relmap_current(receipt->typed, fence, input)
+			ok = relmap_input_bound(receipt->typed, input)
+				&& cold_relmap_write_sources_current(receipt->typed, fence)
 				&& cluster_relmap_recovery_finish_cut(&input->file_identity, &input->staged,
 				entry->input.cut, &entry->native.terminal, relmap_finish_current, &proof);
 		}

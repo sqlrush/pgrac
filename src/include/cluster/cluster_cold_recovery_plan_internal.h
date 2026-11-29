@@ -318,6 +318,7 @@ struct ClusterColdPlanV1 {
 };
 
 extern bool cold_relmap_disk_preflight(ClusterColdTypedV1 *, struct ClusterRecoveryFencePlan *);
+extern bool cold_relmap_write_sources_current(ClusterColdTypedV1 *, struct ClusterRecoveryFencePlan *);
 extern bool cold_relmap_registry_current(ClusterColdTypedV1 *, struct ClusterRecoveryFencePlan *);
 static inline ColdRelmapCreateInput *
 cold_relmap_create_at(const ClusterColdPlanV1 *plan, uint32 index)

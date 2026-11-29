@@ -2084,6 +2084,8 @@ cold_captured_sources_match(const ClusterColdTypedV1 *typed, ClusterRecoveryFenc
 			|| !cluster_control_root_identity_equal(&selected->source.claim.identity,
 													&selected->root.identity)
 			|| selected->source.timeline != selected->root.checkpoint_tli
+			|| selected->root.identity.origin_node_id >= CLUSTER_CONTROL_ROOT_RECORD_COUNT
+			|| participant->thread_id != selected->root.identity.origin_node_id + 1
 			|| participant->thread_id != selected->root.identity.origin_thread_id
 			|| participant->owner_incarnation != selected->root.identity.origin_owner_incarnation
 			|| participant->timeline != selected->root.checkpoint_tli
@@ -2128,14 +2130,16 @@ cold_execution_inputs_failed(ClusterColdTypedV1 *typed)
 /* Pass 1 has not acquired the serial set. Execution revalidation belongs
  * only to pass 2, around the same complete original-source comparison. */
 static bool
-cold_replay_sources_current(ClusterColdTypedV1 *typed, ClusterRecoveryFencePlan *fence)
+cold_replay_check_sources(ClusterColdTypedV1 *typed, ClusterRecoveryFencePlan *fence,
+						  bool read_native_profiles)
 {
 	bool matched = false;
 
 	PG_TRY();
 	{
 		matched = cluster_recovery_merge_fence_plan_revalidate_nowait(fence)
-				  && cold_captured_sources_match(typed, fence) && cold_native_profiles_match(typed)
+				  && cold_captured_sources_match(typed, fence)
+				  && (!read_native_profiles || cold_native_profiles_match(typed))
 				  && cluster_recovery_merge_fence_plan_revalidate_nowait(fence);
 	}
 	PG_CATCH();
@@ -2147,6 +2151,27 @@ cold_replay_sources_current(ClusterColdTypedV1 *typed, ClusterRecoveryFencePlan 
 	if (!matched)
 		cold_execution_inputs_failed(typed);
 	return matched;
+}
+
+static bool
+cold_replay_sources_current(ClusterColdTypedV1 *typed, ClusterRecoveryFencePlan *fence)
+{
+	return cold_replay_check_sources(typed, fence, true);
+}
+
+/* The caller checked physical profiles before requesting MappingLock. Under
+ * its write grant, revalidate the retained fence and captured source set. */
+bool
+cold_relmap_write_sources_current(ClusterColdTypedV1 *typed, ClusterRecoveryFencePlan *fence)
+{
+	if (!typed || typed->refusal != CLUSTER_COLD_OK)
+		return false;
+	if (!fence || !cluster_cold_replay_window_active_v1()
+		|| !LWLockHeldByMeInMode(RelationMappingLock, LW_EXCLUSIVE)) {
+		cold_execution_inputs_failed(typed);
+		return false;
+	}
+	return cold_replay_check_sources(typed, fence, false);
 }
 
 /* C0 input consumption must use the original execution owner, not a cached

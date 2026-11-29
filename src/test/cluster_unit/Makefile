@@ -17849,10 +17849,10 @@ test_cluster_typed_prepare_budget.inc: $(top_srcdir)/src/backend/cluster/cluster
 
 # Exact committed matcher: the same product bodies, no test retry policy.
 test_cluster_typed_pass2.inc: $(top_srcdir)/src/backend/cluster/cluster_cold_recovery_startup.c Makefile
-	awk '/^(cold_captured_sources_match|cold_replay_sources_current)\(/ { print "static bool"; emit=1; checks++ } \
+	awk '/^(cold_captured_sources_match|cold_replay_check_sources|cold_replay_sources_current)\(/ { print "static bool"; emit=1; checks++ } \
 	     /^cold_execution_inputs_failed\(/ { print "static void"; emit=1; cleanup++ } \
 	     emit { print } /^}/ { emit=0 } \
-	     END { if (checks != 2 || cleanup != 1 || emit) exit 1 }' $< > $@.tmp
+	     END { if (checks != 3 || cleanup != 1 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
 test_cluster_typed_pass2_select.inc: $(top_srcdir)/src/backend/cluster/cluster_wal_inputs.c Makefile

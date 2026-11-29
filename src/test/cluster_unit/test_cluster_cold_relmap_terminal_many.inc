@@ -388,6 +388,7 @@ UT_TEST(test_deferred_cut_uses_original_terminal)
 			UT_ASSERT(fd >= 0 && write(fd, bytes, sizeof(bytes)) == sizeof(bytes));
 			UT_ASSERT_EQ(close(fd), 0);
 		}
+		physical_checks_under_x = 0;
 		revoke_on_finish_grant = scenario == 2;
 		test_capture_error_level = true;
 		test_last_error_level = 0;
@@ -397,6 +398,7 @@ UT_TEST(test_deferred_cut_uses_original_terminal)
 		test_capture_error_level = false;
 		revoke_on_finish_grant = false;
 		UT_ASSERT_EQ(captured, scenario < 2);
+		UT_ASSERT_EQ(physical_checks_under_x, 0);
 		UT_ASSERT_EQ(panicked, scenario == 3);
 		if (panicked)
 			UT_ASSERT_EQ(test_last_error_level, PANIC);

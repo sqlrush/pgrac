@@ -28,6 +28,7 @@ int storage_fixture_main(void);
 static bool shared_mapping;
 static unsigned exclusive_acquires, exclusive_releases;
 static bool acquired_exclusive;
+static unsigned physical_checks_under_x;
 static bool original_source_current;
 static bool revoke_on_mapping_grant;
 static unsigned shared_x_checks_to_error;
@@ -127,14 +128,29 @@ static RfSideOnlinePlanV1 *detached_side;
 static unsigned late_side_fault;
 static unsigned side_source_limit;
 
-bool
-cluster_cold_typed_sources_current_v1(ClusterColdTypedV1 *typed,
+static bool
+cold_map_sources_match(ClusterColdTypedV1 *typed,
 	ClusterRecoveryFencePlan *fence)
 {
 	if (++source_checks == source_error_at)
 		siglongjmp(*PG_exception_stack, 1);
 	return !shared_mapping && typed == &replay && fence == (ClusterRecoveryFencePlan *)&replay
 		&& original_source_current && typed->refusal == CLUSTER_COLD_OK;
+}
+
+bool
+cluster_cold_typed_sources_current_v1(ClusterColdTypedV1 *typed, ClusterRecoveryFencePlan *fence)
+{
+	if (acquired_exclusive)
+		physical_checks_under_x++;
+	return cold_map_sources_match(typed, fence);
+}
+
+bool
+cold_relmap_write_sources_current(ClusterColdTypedV1 *typed, ClusterRecoveryFencePlan *fence)
+{
+	return LWLockHeldByMeInMode(RelationMappingLock, LW_EXCLUSIVE)
+		&& cold_map_sources_match(typed, fence);
 }
 
 static RfPageVersionV1
@@ -944,11 +960,13 @@ UT_TEST(test_startup_locks_managed_replay_once_and_only_reads_the_duplicate)
 	mapping_held = false;
 	exclusive_acquires = exclusive_releases = shared_acquires = shared_releases = 0;
 	MyBackendType = B_STARTUP;
+	physical_checks_under_x = 0;
 	applied = cluster_cold_typed_relmap_record_v1(&replay, (ClusterRecoveryFencePlan *)&replay, &step, &map_reader);
 	after = writes;
 	repeated = cluster_cold_typed_relmap_record_v1(&replay, (ClusterRecoveryFencePlan *)&replay, &step, &map_reader);
 	MyBackendType = saved;
 	UT_ASSERT(applied && repeated && after > 0);
+	UT_ASSERT_EQ(physical_checks_under_x, 0);
 	UT_ASSERT_EQ(writes, after);
 	UT_ASSERT_EQ(exclusive_acquires, 1);
 	UT_ASSERT_EQ(exclusive_releases, 1);

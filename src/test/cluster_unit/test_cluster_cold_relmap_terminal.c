@@ -113,6 +113,7 @@ void terminal_start_fail(const struct ClusterRecoveryStartV1 *start);
 const ClusterColdTypedV1 *terminal_start_inputs(const struct ClusterRecoveryStartV1 *start);
 bool terminal_start_owner(const struct ClusterRecoveryStartV1 *start, ClusterRecoveryCheckpointOwnerV1 *out);
 bool terminal_installed_writer(ClusterWalWriterToken *writer, uint8 operation[16], uint64 *generation);
+static unsigned physical_checks_under_x;
 bool terminal_sources_current(ClusterColdTypedV1 *typed, struct ClusterRecoveryFencePlan *fence);
 bool test_terminal_saved_native(const ClusterColdPlanV1 *plan);
 bool terminal_side_input(const RfSideOnlinePlanV1 *side, const ClusterColdRelmapInputV1 *input);
@@ -163,13 +164,25 @@ bool terminal_installed_writer(ClusterWalWriterToken *writer, uint8 operation[16
 	*generation = terminal_owner.install_generation;
 	return terminal_current;
 }
-bool terminal_sources_current(ClusterColdTypedV1 *typed, struct ClusterRecoveryFencePlan *fence)
+static bool terminal_source_binding(ClusterColdTypedV1 *typed, struct ClusterRecoveryFencePlan *fence)
 {
 	if (terminal_capture_throw_after_detach && terminal_last_native != NULL
 		&& test_terminal_saved_native(&terminal_plan))
 		siglongjmp(*PG_exception_stack, 1);
 	return typed == &terminal_typed && fence == terminal_fence && terminal_current
 		&& memcmp(&typed->sources[0], &prefix_base_expected.source, sizeof(ClusterWalSourceRef)) == 0;
+}
+bool terminal_sources_current(ClusterColdTypedV1 *typed, struct ClusterRecoveryFencePlan *fence)
+{
+	if (retained_mapping_shared && retained_mapping_mode == LW_EXCLUSIVE)
+		physical_checks_under_x++;
+	return terminal_source_binding(typed, fence);
+}
+bool terminal_write_sources_current(ClusterColdTypedV1 *typed, struct ClusterRecoveryFencePlan *fence);
+bool terminal_write_sources_current(ClusterColdTypedV1 *typed, struct ClusterRecoveryFencePlan *fence)
+{
+	return retained_mapping_shared && retained_mapping_mode == LW_EXCLUSIVE
+		&& terminal_source_binding(typed, fence);
 }
 bool terminal_registry_current(ClusterColdTypedV1 *typed, struct ClusterRecoveryFencePlan *fence);
 bool terminal_registry_current(ClusterColdTypedV1 *typed, struct ClusterRecoveryFencePlan *fence)
