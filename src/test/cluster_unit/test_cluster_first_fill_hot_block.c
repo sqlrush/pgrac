@@ -29,6 +29,8 @@ static int64 wall_step_us;
 static int resets;
 static int interrupts;
 static int closes;
+static bool page_accessed;
+static int held_page_samples;
 static int unlocked_samples;
 static int messages;
 static int test_pcm_read_source_hold_shared_ms;
@@ -87,6 +89,7 @@ fixture_page(Buffer buffer)
 {
 	UT_ASSERT_EQ(buffer, 1);
 	UT_ASSERT(pinned && shared);
+	page_accessed = true;
 	return page;
 }
 
@@ -149,6 +152,8 @@ fixture_release(Buffer buffer)
 static uint64
 fixture_clock(void)
 {
+	if (page_accessed && pinned && shared)
+		held_page_samples++;
 	if (pinned && !shared)
 		unlocked_samples++;
 	return (uint64) mono_us;
@@ -198,7 +203,8 @@ setup(void)
 	memset(page, 0x31, sizeof(page));
 	wall_us = 20000000;
 	mono_us = 1000000;
-	resets = interrupts = unlocked_samples = 0;
+	page_accessed = false;
+	resets = interrupts = held_page_samples = unlocked_samples = 0;
 	logged[0] = '\0';
 	pinned = shared = false;
 	flushes = sleeps = closes = messages = 0;
@@ -237,11 +243,12 @@ check_armed_hold(int64 step)
 	UT_ASSERT_EQ(resets, 2);
 	UT_ASSERT_EQ(interrupts, 3);
 	UT_ASSERT_EQ(messages, 2);
-	UT_ASSERT_EQ(unlocked_samples, 1);
+	UT_ASSERT_EQ(held_page_samples, 1);
+	UT_ASSERT_EQ(unlocked_samples, 0);
 	UT_ASSERT_EQ(flushes, 0);
 	UT_ASSERT_EQ(wall_us, 35032001 + step);
 	UT_ASSERT_STR_CONTAINS(logged, "phase=SHARED_HELD mono_us=1000000 node=2 pid=4321 tag=1663/5/16392/0/0 ");
-	UT_ASSERT_STR_CONTAINS(logged, "phase=SHARED_RELEASE mono_us=16032043 node=2 pid=4321 tag=1663/5/16392/0/0 ");
+	UT_ASSERT_STR_CONTAINS(logged, "phase=SHARED_RELEASE pre_unlock_mono_us=16032001 node=2 pid=4321 tag=1663/5/16392/0/0 ");
 	mono_us += 7;
 	UT_ASSERT_EQ(DatumGetInt64(test_pcm_read_source_monotonic_us(NULL)), 16032050);
 }

@@ -5484,11 +5484,16 @@ cluster_clean_leave_submit_marker(const ClusterLeaveIntentMarker *m)
 {
 	uint64 seq;
 	Latch *qlatch;
-	uint64 deadline_us;
-	int wait_ms;
+	uint64 started_us;
+	uint64 budget_us;
 
 	if (cl_state == NULL || m == NULL)
 		return CLUSTER_LEAVE_MARKER_SUBMIT_FAILED;
+
+	started_us = cluster_storage_quorum_now_us();
+	if (started_us == 0)
+		return CLUSTER_LEAVE_MARKER_SUBMIT_TIMEOUT;
+	budget_us = ((uint64) cluster_quorum_poll_interval_ms * 3 + 2000) * UINT64_C(1000);
 
 	/* Stage the marker, then publish the request (write barrier between so
 	 * qvotec never reads a half-written marker). */
@@ -5507,15 +5512,16 @@ cluster_clean_leave_submit_marker(const ClusterLeaveIntentMarker *m)
 	 * poll cycles is enough for qvotec to pick it up + write + fdatasync; on
 	 * timeout the driver fails closed (no false "durable").
 	 */
-	wait_ms = cluster_quorum_poll_interval_ms * 3 + 2000;
-	deadline_us = (uint64)GetCurrentTimestamp() + (uint64)wait_ms * 1000ULL;
 	for (;;) {
-		if (pg_atomic_read_u64(&cl_state->marker_completion_seq) == seq) {
+		uint64 completed = pg_atomic_read_u64(&cl_state->marker_completion_seq);
+		uint64 now_us = cluster_storage_quorum_now_us();
+
+		if (now_us < started_us || now_us - started_us >= budget_us)
+			return CLUSTER_LEAVE_MARKER_SUBMIT_TIMEOUT;
+		if (completed == seq) {
 			pg_read_barrier();
 			return (ClusterLeaveMarkerSubmitResult)pg_atomic_read_u32(&cl_state->marker_result);
 		}
-		if ((uint64)GetCurrentTimestamp() >= deadline_us)
-			return CLUSTER_LEAVE_MARKER_SUBMIT_TIMEOUT;
 		pg_usleep(2 * 1000); /* 2 ms */
 	}
 }
@@ -6266,6 +6272,8 @@ cluster_clean_leave_phase1_full_stop_prepare_exact(ClusterPhase1FullStopPlan *pl
 		if (cluster_clean_leave_phase1_full_stop_ack_complete(&plan, cluster_node_id, ack_bitmap,
 															  sizeof(ack_bitmap))) {
 			complete = cl_phase1_full_stop_identity_matches(&plan, CLUSTER_WAL_SLOT_STATE_ACTIVE);
+			now_us = cluster_storage_quorum_now_us();
+			complete = complete && now_us != 0 && now_us < plan.absolute_deadline_us;
 			break;
 		}
 		now_us = cluster_storage_quorum_now_us();
@@ -6353,6 +6361,8 @@ cl_phase1_full_stop_post_stopped_barrier(ClusterPhase1FullStopPlan *plan)
 			&& cluster_clean_leave_phase1_full_stop_ack_complete(plan, cluster_node_id, reply_sent,
 																 sizeof(reply_sent))) {
 			complete = cl_phase1_full_stop_identity_matches(plan, CLUSTER_WAL_SLOT_STATE_STOPPED);
+			now_us = cluster_storage_quorum_now_us();
+			complete = complete && now_us != 0 && now_us < plan->absolute_deadline_us;
 			break;
 		}
 		now_us = cluster_storage_quorum_now_us();
@@ -6473,6 +6483,8 @@ cl_phase1_full_stop_release_completion(ClusterPhase1FullStopPlan *plan)
 				plan, cluster_node_id, request_sent, request_seen, reply_sent, reply_seen,
 				receipt_sent, receipt_seen, sizeof(request_sent), transport_drained)) {
 			complete = cl_phase1_full_stop_identity_matches(plan, CLUSTER_WAL_SLOT_STATE_STOPPED);
+			now_us = cluster_storage_quorum_now_us();
+			complete = complete && now_us != 0 && now_us < plan->absolute_deadline_us;
 			break;
 		}
 		now_us = cluster_storage_quorum_now_us();
@@ -7697,7 +7709,11 @@ cl_phase1_full_stop_release_lmon_tick(void)
 			if (pg_atomic_read_u32(&cl_state->phase1_release_pending) != 0
 				&& pg_atomic_read_u64(&cl_state->leave_attempt_nonce) == local_nonce
 				&& cl_state->barrier_deadline_us == deadline_us) {
-				pg_atomic_write_u32(&cl_state->phase1_release_transport_drained, 1);
+				now_us = cluster_storage_quorum_now_us();
+				if (now_us != 0 && now_us < deadline_us)
+					pg_atomic_write_u32(&cl_state->phase1_release_transport_drained, 1);
+				else
+					pg_atomic_write_u32(&cl_state->nak_received, 1);
 				wake = true;
 			}
 			LWLockRelease(&cl_state->lock);

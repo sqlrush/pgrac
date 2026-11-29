@@ -341,7 +341,24 @@ UT_TEST(test_ordinary_N_PI_X_prepare_activate_and_release_uses_one_full_E)
 		for (int source = 1; source <= 5; source += source == 1 ? 3 : 1) {
 			ClusterPcmXWriterLedgerEntry *entry;
 			rx_writer_start(native, source);
+			trace_x_enabled = true;
+			trace_x_count = 0;
 			entry = rx_prepare(NULL);
+			trace_x_enabled = false;
+			RX_REQUIRE(trace_x_count == 2);
+			UT_ASSERT_NOT_NULL(strstr(trace_x_events[0], "event=X_REQUEST "));
+			UT_ASSERT_NOT_NULL(strstr(trace_x_events[1], "event=X_INSTALL "));
+			UT_ASSERT_NOT_NULL(strstr(trace_x_events[1], " x_grant_mono_us=7654321\n"));
+			{
+				char *requested = strstr(trace_x_events[0], " node=");
+				char *installed = strstr(trace_x_events[1], " node=");
+				char *request_time = strstr(trace_x_events[0], " x_grant_mono_us=");
+				char *install_time = strstr(trace_x_events[1], " x_grant_mono_us=");
+
+				RX_REQUIRE(requested && installed && request_time && install_time);
+				*request_time = *install_time = '\0';
+				UT_ASSERT_EQ(strcmp(requested, installed), 0);
+			}
 			RX_REQUIRE(entry != NULL);
 			UT_ASSERT_EQ(wc_legacy, 0); UT_ASSERT_EQ(wc_failures, 0);
 			UT_ASSERT_EQ(ordinary_sends, 1);

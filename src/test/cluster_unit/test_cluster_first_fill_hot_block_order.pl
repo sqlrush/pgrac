@@ -3,7 +3,7 @@
 use strict;
 use warnings;
 use FindBin;
-use Test::More tests => 7;
+use Test::More tests => 10;
 
 my $source = "$FindBin::RealBin/../cluster_tap/t/481_first_fill_hot_block_contention.pl";
 open(my $input, '<', $source) or die "open $source: $!";
@@ -26,17 +26,23 @@ eval $body;
 die "real predicate failed to compile: $@" if $@;
 
 my @releases = 200 .. 207;
-ok(!writer_follows_shared_releases("20|60|150\nHOT_WRITE_DONE_MONO_US:999\nWRITE_DONE", \@releases),
+ok(!writer_follows_shared_releases("20|60|150\nHOT_WRITE_DONE_MONO_US:999\nWRITE_DONE", \@releases, 208),
 	'a late post-commit sample cannot hide an early update');
-ok(writer_follows_shared_releases("20|60|208\nWRITE_DONE", \@releases),
+ok(writer_follows_shared_releases("20|60|208\nWRITE_DONE", \@releases, 208),
 	'the earliest updated row follows all eight releases');
-ok(!writer_follows_shared_releases("20|60\nHOT_WRITE_DONE_MONO_US:208", \@releases),
+ok(!writer_follows_shared_releases("20|60\nHOT_WRITE_DONE_MONO_US:208", \@releases, 208),
 	'a separate completion query cannot certify the update');
-ok(!writer_follows_shared_releases("20|60|208\n20|60|209", \@releases),
+ok(!writer_follows_shared_releases("20|60|208\n20|60|209", \@releases, 208),
 	'duplicate update results cannot replace the original');
-ok(!writer_follows_shared_releases("20|60|208", [200 .. 206]),
+ok(!writer_follows_shared_releases("20|60|208", [200 .. 206], 208),
 	'a missing reader release cannot be certified');
-ok(!writer_follows_shared_releases("20|60|208", [200 .. 206, 209]),
+ok(!writer_follows_shared_releases("20|60|208", [200 .. 206, 209], 208),
 	'one still-held reader rejects the update after seven releases');
-ok(!writer_follows_shared_releases("19|57|208", \@releases),
+ok(!writer_follows_shared_releases("19|57|208", \@releases, 208),
 	'an incomplete update cannot certify the target block');
+ok(!writer_follows_shared_releases("20|60|208", \@releases, 206),
+    'an early X installation is rejected even when RETURNING is delayed');
+ok(writer_follows_shared_releases("20|60|208", \@releases, 207),
+    'the writer may install X at the final held-SHARE sample on the same clock tick');
+ok(!writer_follows_shared_releases("20|60|208", \@releases, undef),
+    'RETURNING cannot substitute for a missing installation timestamp');

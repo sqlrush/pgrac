@@ -71,12 +71,13 @@ sub page_digest
 
 sub writer_follows_shared_releases
 {
-	my ($output, $release_times) = @_;
+	my ($output, $release_times, $grant) = @_;
 	my @first_update = ($output =~ /^20\|60\|([1-9][0-9]*)$/mg);
-	return 0 unless @first_update == 1 && @$release_times == 8;
+	return 0 unless @first_update == 1 && @$release_times == 8
+		&& defined($grant) && $grant =~ /\A[1-9][0-9]*\z/ && $grant <= $first_update[0];
 	for my $time (@$release_times)
 	{
-		return 0 unless $time =~ /^[1-9][0-9]*$/ && $first_update[0] >= $time;
+		return 0 unless $time =~ /^[1-9][0-9]*$/ && $grant >= $time;
 	}
 	return 1;
 }
@@ -235,15 +236,21 @@ for my $reader (@readers)
 {
 	my ($node, $pid) = @{$reader}{qw(node pid)};
 	my @times = ($logs[$node] =~
-		/TEST_PCM_READ_SOURCE phase=SHARED_RELEASE mono_us=(\d+) node=$node pid=$pid $target/g);
+		/TEST_PCM_READ_SOURCE phase=SHARED_RELEASE pre_unlock_mono_us=(\d+) node=$node pid=$pid $target/g);
 	require_true(@times == 1, "reader $pid must have one native target release record");
 	push @release_times, $times[0];
 }
 # All four instances run in this test's single VM and share its kernel clock.
-# RETURNING samples each row inside the UPDATE. Compare the earliest sample
-# with all eight unlocks, regardless of when psql output reaches the controller.
-ok(writer_follows_shared_releases($write_output, \@release_times),
-	'the earliest updated row follows all eight reader unlocks');
+# Bind the current installation to the request from this UPDATE, using the
+# statement's log offset and the same request, session and native reservation.
+my $write_log = log_since($a, $x_offset);
+my $identity = qr/request=[1-9][0-9]* epoch=[1-9][0-9]* session=[1-9][0-9]* backend_generation=[1-9][0-9]* generation=[0-9]+ token=[1-9][0-9]*/;
+my @request_keys = ($write_log =~ /BLOCK_IO event=X_REQUEST node=0 pid=$wpid ${target}($identity) x_grant_mono_us=0$/mg);
+my @installs = ($write_log =~ /BLOCK_IO event=X_INSTALL node=0 pid=$wpid ${target}($identity) x_grant_mono_us=([1-9][0-9]*)$/mg);
+require_true(@request_keys == 1 && @installs == 2 && $request_keys[0] eq $installs[0],
+	'the writer must install X for its original target request');
+ok(writer_follows_shared_releases($write_output, \@release_times, $installs[1]),
+	'the X installation follows all eight held-SHARE samples and precedes the first RETURNING sample');
 note($write_output);
 my $all_logs = join("\n", @logs);
 for my $node (1 .. 3)

@@ -89,6 +89,7 @@
 #include "cluster/cluster_xnode_profile.h"	/* spec-5.59 D3/D4 — read probe + relkind hint */
 #include "cluster/cluster_itl.h"	/* spec-6.12a — quiescent check for X->S downgrade */
 #include "cluster/cluster_block_io_trace.h"
+#include "cluster/cluster_storage_quorum.h"
 #include "storage/checksum.h"
 #include "storage/shmem.h"
 #include "cluster/cluster_inject.h" /* GCS-race round-4c P1 — yield-notify-drop point */
@@ -4477,6 +4478,9 @@ cluster_bufmgr_pcm_x_writer_object_sample(ClusterPcmXWriterLedgerEntry *entry)
 		(void)cluster_ko_peer_delivery_begin_v3(locator, &entry->object_revision);
 }
 
+static inline void cluster_bufmgr_trace_resident_x(const char *event,
+	const ResourceXDecodedAcquireIntent *episode, const ResourceXInstallClaimJoinObservation *join,
+	uint64 install_us);
 static ResourceXApplyResult cluster_bufmgr_pcm_acquire_resident_x(
 	BufferDesc *buf, const BufferTag *expected, uint64 r4, bool *barrier);
 
@@ -7408,8 +7412,11 @@ cluster_bufmgr_pcm_acquire_resident_x(BufferDesc *buf, const BufferTag *expected
 				RESOURCE_X_ACQUIRE_RESIDENT, PCM_STATE_X, &read->request);
 			if (result == RESOURCE_X_APPLY_APPLIED && read->request.admission.record_generation != r4)
 				result = RESOURCE_X_APPLY_STALE;
-			if (result == RESOURCE_X_APPLY_APPLIED)
+			if (result == RESOURCE_X_APPLY_APPLIED) {
+				cluster_bufmgr_trace_resident_x("X_REQUEST", &read->request.episode,
+											   &read->request.observation, 0);
 				result = cluster_gcs_block_first_fill_wait(&read->request);
+			}
 			if (result == RESOURCE_X_APPLY_APPLIED)
 				result = cluster_bufmgr_pcm_own_acquire_claim_exact(buf, &read->base, read->token,
 					RESOURCE_X_ACQUIRE_RESIDENT, &read->request.admission, &read->request.observation,
@@ -18529,6 +18536,36 @@ cluster_bufmgr_pcm_own_acquire_resume_disk_exact(BufferDesc *buf,
 
 /* Original armed disk continuation. No entry/provider call is permitted
  * under content/header; the original delivery fence covers all three cuts. */
+/* Take the native installation sample while BufHdr still protects publication.
+ * Formatting and I/O run after both the header and content locks are released. */
+static inline uint64
+cluster_bufmgr_x_install_clock(void)
+{
+	return cluster_trace_block_io ? cluster_storage_quorum_now_us() : 0;
+}
+
+static inline void
+cluster_bufmgr_trace_resident_x(const char *event, const ResourceXDecodedAcquireIntent *episode,
+							   const ResourceXInstallClaimJoinObservation *join, uint64 install_us)
+{
+	if (cluster_trace_block_io) {
+		const BufferTag *tag = &join->request.logical_assertion.resource;
+		int saved_errno = errno;
+
+		write_stderr("BLOCK_IO event=%s node=%d pid=%d tag=%u/%u/%u/%d/%u "
+					 "request=" UINT64_FORMAT " epoch=" UINT64_FORMAT
+					 " session=" UINT64_FORMAT " backend_generation=" UINT64_FORMAT
+					 " generation=" UINT64_FORMAT " token=" UINT64_FORMAT
+					 " x_grant_mono_us=" UINT64_FORMAT "\n",
+					 event, cluster_node_id, MyProcPid, tag->spcOid, tag->dbOid,
+					 tag->relNumber, tag->forkNum, tag->blockNum, join->request.assertion_sequence,
+					 episode->cluster_epoch, join->request.master_session_incarnation,
+					 episode->backend_generation, episode->base_generation,
+					 episode->reservation_token, install_us);
+		errno = saved_errno;
+	}
+}
+
 typedef enum ClusterAcquireReadCut {
 	CLUSTER_ACQUIRE_READ_CUT_INVALID = 0,
 	CLUSTER_ACQUIRE_READ_CUT_NATIVE,
@@ -18655,6 +18692,7 @@ cluster_bufmgr_acquire_x_disk_native_step(BufferDesc *buf, const ClusterPcmOwnSn
 	LWLock *content = BufferDescriptorGetContentLock(buf);
 	ClusterPcmOwnSnapshot expected = *base, live;
 	volatile bool applied = false;
+	volatile uint64 install_us = 0;
 	uint64 generation;
 	uint32 state;
 	ClusterAcquireReadCut cut;
@@ -18705,6 +18743,8 @@ cluster_bufmgr_acquire_x_disk_native_step(BufferDesc *buf, const ClusterPcmOwnSn
 				if (applied) {
 					buf->pcm_state = PCM_STATE_X;
 					buf->buffer_type = BUF_TYPE_XCUR;
+					if (episode->path == RESOURCE_X_ACQUIRE_RESIDENT)
+						install_us = cluster_bufmgr_x_install_clock();
 				}
 			}
 			UnlockBufHdr(buf, state);
@@ -18715,6 +18755,8 @@ cluster_bufmgr_acquire_x_disk_native_step(BufferDesc *buf, const ClusterPcmOwnSn
 		LWLockRelease(content);
 	}
 	PG_END_TRY();
+	if (install_us != 0)
+		cluster_bufmgr_trace_resident_x("X_INSTALL", episode, &execution->observation, install_us);
 	return applied;
 }
 

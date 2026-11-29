@@ -29,7 +29,30 @@
 #ifdef NATIVE_X_DISK_COMPOSITION
 #define LWLockRelease xd_content_release
 #endif
+/* The clock and log sink are the observation boundaries. The real native
+ * install, clock placement, request identity and log formatting run below. */
+static bool trace_x_enabled;
+static unsigned trace_x_count;
+static char trace_x_events[2][512];
+static void trace_x_stderr(const char *fmt, ...) pg_attribute_printf(1, 2);
+static void
+trace_x_stderr(const char *fmt, ...)
+{
+	va_list args;
+
+	if (trace_x_count >= lengthof(trace_x_events))
+		abort();
+	va_start(args, fmt);
+	vsnprintf(trace_x_events[trace_x_count++], sizeof(trace_x_events[0]), fmt, args);
+	va_end(args);
+}
+#define cluster_trace_block_io trace_x_enabled
+#define cluster_storage_quorum_now_us() UINT64_C(7654321)
+#define write_stderr trace_x_stderr
 #include "test_cluster_native_read_continue.inc"
+#undef write_stderr
+#undef cluster_storage_quorum_now_us
+#undef cluster_trace_block_io
 #ifdef NATIVE_X_DISK_COMPOSITION
 #undef LWLockRelease
 #endif
