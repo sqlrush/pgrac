@@ -172,6 +172,8 @@ struct PgracExternalFenceAdmissionSetV1 {
 	uint32 released;
 	uint32 count;
 	uint64 membership_cut;
+	uint64 formation_epoch;
+	uint64 event_seq;
 	PgracExternalFenceWriterSetDigest writer_set_digest;
 	const ClusterFormationWitnessV1 *formation;
 	PgracExternalFenceAdmissionV1 *admissions[CLUSTER_MAX_NODES];
@@ -777,18 +779,35 @@ external_fence_survivors_valid(const ClusterFormationSnapshotV1 *snapshot)
 		return false;
 	for (int n = 0; n < CLUSTER_MAX_NODES; n++) {
 		uint8 state = members->membership_state[n];
+		bool excluded = external_fence_bitmap_member(snapshot->excluded_bitmap, n);
+		bool departed = external_fence_bitmap_member(snapshot->clean_departed_bitmap, n);
+		uint64 admitted = members->last_admitted_incarnation[n];
 
 		if (state > CLUSTER_MEMBER_REMOVED || state == CLUSTER_MEMBER_JOINING
 			|| snapshot->pending_join_bitmap[n / 8] != 0)
 			return false;
-		if (state == CLUSTER_MEMBER_MEMBER
-			&& (members->last_admitted_incarnation[n] == 0
-				|| members->last_admitted_incarnation[n] == UINT64_MAX
-				|| external_fence_bitmap_member(snapshot->excluded_bitmap, n)
-				|| external_fence_bitmap_member(snapshot->clean_departed_bitmap, n)))
+		if (state == CLUSTER_MEMBER_MEMBER) {
+			if (admitted == 0 || admitted == UINT64_MAX || excluded || departed)
+				return false;
+		} else if ((excluded && departed) || (state == CLUSTER_MEMBER_REMOVED && !excluded)
+				   || (admitted != 0 && !excluded && !departed)) {
+			/* LMON may already have marked a writer DEAD while the last
+			 * published event and renewed disk marker still omit it. */
 			return false;
+		}
 	}
 	return true;
+}
+
+/* An epoch bump precedes event publication. The event publisher advances
+ * apply_counter before replacing last_applied. A disk scan advances neither. */
+static bool
+external_fence_online_cut_current(const ClusterFormationSnapshotV1 *snapshot, uint64 membership_cut)
+{
+	return snapshot->applied.event_seq != 0 && snapshot->applied.event_seq != UINT64_MAX
+		&& cluster_epoch_get_current() == snapshot->local_epoch
+		&& cluster_reconfig_get_apply_counter() == snapshot->applied.event_seq
+		&& cluster_membership_cut_generation_current(membership_cut);
 }
 
 static PgracExternalFenceNeedSetResult
@@ -878,7 +897,7 @@ external_fence_need_set_build(const ClusterRecoveryDutyKey *duty,
 	}
 	if (cluster_formation_classification_revalidate_nowait(
 			formation_origin_thread, &authority, &classification) != CLUSTER_FORMATION_WITNESS_READY
-		|| (!cold && !cluster_membership_cut_generation_current(membership_cut)))
+		|| (!cold && !external_fence_online_cut_current(&classification, membership_cut)))
 		return PGRAC_EXTERNAL_FENCE_NEED_SET_MEMBERSHIP_UNSTABLE;
 	memset(&protected_identity, 0, sizeof(protected_identity));
 	if (!cluster_shared_fs_get_protected_set_identity(&protected_identity)
@@ -963,7 +982,7 @@ external_fence_survivors_current(const PgracExternalFenceNeedSetV1 *needs,
 	if (cluster_node_id != needs->survivor_node
 		|| cluster_qvotec_get_self_incarnation()
 			!= needs->classification.membership.last_admitted_incarnation[needs->survivor_node]
-		|| !cluster_membership_cut_generation_current(needs->membership_cut)) {
+		|| !external_fence_online_cut_current(&needs->classification, needs->membership_cut)) {
 		*reason = PGRAC_EXTERNAL_FENCE_DENY_WRITER_SET_STALE;
 		return false;
 	}
@@ -1573,6 +1592,8 @@ cluster_external_fence_admit_set_wait(const PgracExternalFenceNeedSetV1 *needs,
 	set->magic = PGRAC_EXTERNAL_FENCE_ADMISSION_SET_MAGIC;
 	set->owner_pid = external_fence_owner_pid();
 	set->membership_cut = needs->membership_cut;
+	set->formation_epoch = needs->classification.local_epoch;
+	set->event_seq = needs->classification.applied.event_seq;
 	set->writer_set_digest = needs->writer_set_digest;
 	set->formation = formation;
 	for (i = 0; i < needs->count; i++) {
@@ -1635,6 +1656,9 @@ cluster_external_fence_revalidate_set_nowait(const PgracExternalFenceAdmissionSe
 	if (admissions->formation != formation || needs->formation != formation
 		|| admissions->count != needs->count
 		|| admissions->membership_cut != needs->membership_cut
+		|| (!needs->cold
+			&& (admissions->formation_epoch != needs->classification.local_epoch
+				|| admissions->event_seq != needs->classification.applied.event_seq))
 		|| memcmp(&admissions->writer_set_digest, &needs->writer_set_digest,
 				  sizeof(admissions->writer_set_digest))
 			   != 0) {

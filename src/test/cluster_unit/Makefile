@@ -1977,12 +1977,43 @@ test_cluster_same_host_provider_core.o: $(top_srcdir)/src/backend/cluster/cluste
 
 test_cluster_same_host_provider: test_cluster_same_host_provider.c test_cluster_external_fence.c \
 		$(top_srcdir)/src/include/cluster/cluster_same_host_fence.h \
-		unit_test.h test_cluster_external_fence_duty.inc test_cluster_external_fence_product.o \
+		unit_test.h test_cluster_external_fence_duty.inc test_cluster_external_fence_publication.inc test_cluster_external_fence_product.o \
 		test_cluster_same_host_provider_core.o $(PGRAC_EXTERNAL_FENCE_PROTOCOL_O)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< test_cluster_external_fence_product.o \
 		test_cluster_same_host_provider_core.o $(PGRAC_EXTERNAL_FENCE_PROTOCOL_O) \
 		$(top_builddir)/src/common/libpgcommon.a $(CLUSTER_UNIT_PORT_LIBS) \
 		$(LDFLAGS) -lssl -lcrypto -o $@
+# Exercise the same cache renewals, LMON publications and final online guard as production.
+test_cluster_external_fence_publication.inc: $(top_srcdir)/src/backend/cluster/cluster_write_fence.c \
+		$(top_srcdir)/src/backend/cluster/cluster_reconfig.c $(top_srcdir)/src/backend/cluster/cluster_membership.c \
+		$(top_srcdir)/src/backend/cluster/cluster_recovery_duty.c Makefile
+	$(AWK) '/^cluster_write_fence_cache_write_begin_if_unchanged\(/ { print "static bool"; emit=1 } \
+		emit && /^\/\*$$/ { exit } emit { print } \
+		/^cluster_write_fence_revalidate_cached_nowait\(/ { last=1 } \
+		END { if (!last) exit 1 }' $< > $@.tmp
+	$(AWK) '/^cluster_reconfig_publish_event\(|^cluster_reconfig_record_clean_departed\(/ { print "void"; emit=1; n++ } \
+		/^cluster_reconfig_capture_formation_locked\(/ { print "static void"; emit=1; n++ } \
+		/^cluster_reconfig_get_apply_counter\(/ { print "uint64"; emit=1; n++ } \
+		/^dead_bitmap_set_bit\(/ { print "static inline void"; emit=1; n++ } \
+		/^clean_departed_test_bit_locked\(/ { print "static inline bool"; emit=1; n++ } \
+		emit { print } /^}/ { emit=0; if (n == 6) exit } END { if (n != 6 || emit) exit 1 }' $(word 2,$^) >> $@.tmp
+	$(AWK) '/^membership_cut_write_begin\(/ { print "static uint64"; emit=1; n++ } \
+		/^membership_cut_write_end\(/ { print "static void"; emit=1; n++ } \
+		/^node_id_in_range\(/ { print "static inline bool"; emit=1; n++ } \
+		/^cluster_membership_set_state\(/ { print "void"; emit=1; n++ } \
+		emit { print } /^}/ { emit=0 } END { if (n != 4 || emit) exit 1 }' $(word 3,$^) >> $@.tmp
+	$(AWK) '/^formation_bitmap_has_node\(/ { print "static bool"; emit=1 } emit { print } \
+		/^cluster_formation_witness_decide_v1\(/ { last=1 } last && /^}/ { exit } \
+		END { if (!last) exit 1 }' $(word 4,$^) >> $@.tmp
+	mv $@.tmp $@
+
+test_cluster_external_fence_survivors.inc: $(top_srcdir)/src/backend/cluster/cluster_external_fence.c Makefile
+	$(AWK) '/^struct PgracExternalFenceNeedSetV1 \{/ { emit=1; n++ } \
+		/^external_fence_online_cut_current\(/ { print "static bool"; emit=1 } \
+		/^external_fence_survivors_current\(/ { print "static bool"; emit=1; n++ } \
+		emit { print } /^}/ { emit=0 } END { if (n != 2 || emit) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
 test_cluster_external_fence_duty.inc: $(top_srcdir)/src/backend/cluster/cluster_recovery_duty.c
 	$(AWK) '/^write_u16_le\(/ { print "static void"; emit=1 } \
 		emit { print } /^cluster_recovery_duty_key_compare_for_claim\(/ { last=1 } \
@@ -1990,7 +2021,7 @@ test_cluster_external_fence_duty.inc: $(top_srcdir)/src/backend/cluster/cluster_
 
 test_cluster_external_fence: test_cluster_external_fence.c unit_test.h \
 		$(top_srcdir)/src/include/cluster/cluster_external_fence.h \
-		test_cluster_external_fence_duty.inc \
+		test_cluster_external_fence_duty.inc test_cluster_external_fence_publication.inc \
 		$(CLUSTER_EXTERNAL_FENCE_O) $(PGRAC_EXTERNAL_FENCE_PROTOCOL_O)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(CLUSTER_EXTERNAL_FENCE_O) \
 		$(PGRAC_EXTERNAL_FENCE_PROTOCOL_O) \
@@ -6999,7 +7030,7 @@ test_cluster_control_root test_cluster_recovery_native_inputs test_cluster_recov
 		$(top_builddir)/src/backend/cluster/cluster_recovery_undo_store.o \
 		$(top_builddir)/src/backend/cluster/cluster_recovery_undo_scan.o \
 		test_cluster_control_online_census.inc test_cluster_control_cold_census.inc test_cluster_control_ctrc_inputs.inc test_cluster_control_ctrc_local_wal.inc test_cluster_recovery_native_transcript.inc test_cluster_recovery_wal_tt_roots.inc test_cluster_recovery_multixact_inputs.inc test_cluster_recovery_slru_inputs.inc test_cluster_recovery_xact_slru_inputs.inc test_cluster_recovery_multixact_join_inputs.inc test_cluster_recovery_census_inputs.inc test_cluster_heap_small_scn.inc \
-		test_cluster_control_root_initialized.inc test_cluster_control_root_first_start.inc test_cluster_control_catalog.inc \
+		test_cluster_control_root_initialized.inc test_cluster_control_root_first_start.inc test_cluster_control_catalog.inc test_cluster_external_fence_survivors.inc \
 		$(top_builddir)/src/backend/cluster/cluster_thread_recovery_finalize.o \
 		test_cluster_control_native_xid.inc \
 		$(WAL_INPUT_CONTRIBUTION_TEST_OBJS) \
@@ -8963,7 +8994,7 @@ clean distclean maintainer-clean:
 	rm -f test_cluster_cr_server_envelope.inc test_cluster_cr_server_envelope.inc.tmp
 	rm -f test_cluster_tx_exit_dispatch.inc test_cluster_tx_exit_dispatch.inc.tmp \
 		test_cluster_tx_exit_registration.inc test_cluster_tx_exit_registration.inc.tmp
-	rm -f test_cluster_external_fence_duty.inc
+	rm -f test_cluster_external_fence_duty.inc test_cluster_external_fence_publication.inc test_cluster_external_fence_survivors.inc
 	rm -f test_cluster_resolver_cache_caller.inc test_cluster_resolver_cache_caller.inc.tmp
 	rm -f test_cluster_relation_size.inc
 	rm -f test_cluster_first_fill_hot_block.inc test_cluster_first_fill_hot_block.inc.tmp

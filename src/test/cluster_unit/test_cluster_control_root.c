@@ -431,12 +431,35 @@ cluster_external_fence_need_set_revalidate_nowait(const PgracExternalFenceNeedSe
 				  == CLUSTER_FORMATION_WITNESS_READY;
 }
 
+/* Run the real final online predicate inside the real failure-open writer.
+ * The fixture controls the independent epoch, event and membership owners. */
+static uint64 test_failure_event_seq;
+static unsigned test_failure_cf_rechecks;
+static PgracExternalFenceNeedSetV1 *test_failure_online_cut;
+#define cluster_reconfig_get_apply_counter() test_failure_event_seq
+#define cluster_membership_cut_generation_current(cut) ((cut) == 12)
+#define cluster_external_fence_runtime_active() test_failure_admissions
+#include "test_cluster_external_fence_survivors.inc"
+#undef cluster_external_fence_runtime_active
+#undef cluster_membership_cut_generation_current
+#undef cluster_reconfig_get_apply_counter
+
 bool
 cluster_external_fence_revalidate_set_nowait(const PgracExternalFenceAdmissionSetV1 *admissions,
 											 const PgracExternalFenceNeedSetV1 *needs,
 											 const ClusterFormationWitnessV1 *formation,
 											 PgracExternalFenceDenyReason *reason)
 {
+	if (test_failure_online_cut != NULL) {
+		if (test_actual_cf == ExclusiveLock && ++test_failure_cf_rechecks == 2) {
+			/* Immediately before publish_updated_image. The fence witness
+			 * still sees the same freshly renewed on-disk marker. */
+			test_epoch++;
+			test_failure_event_seq++;
+		}
+		if (!external_fence_survivors_current(test_failure_online_cut, reason))
+			return false;
+	}
 	return test_failure_admissions
 		   && admissions == (const PgracExternalFenceAdmissionSetV1 *)(uintptr_t)3
 		   && cluster_external_fence_need_set_revalidate_nowait(needs, formation, reason);
@@ -14561,6 +14584,40 @@ UT_TEST(test_v2_failure_input_preserves_fpw_was_off_history)
 	cluster_shared_config = false;
 }
 
+UT_TEST(test_v2_failure_open_rejects_clean_leave_at_final_cf_check)
+{
+	uint8 before[66048], backup_before[66048], backup_after[66048];
+	char backup[MAXPGPATH];
+	ClusterRecoverySerialRequest request;
+	ClusterControlRootSnapshot out;
+	ClusterControlRootReadToken token;
+	PgracExternalFenceNeedSetV1 cut = {0};
+	unsigned renames;
+
+	v2_failure_fixture(before, &request, false);
+	path_for(backup, sizeof(backup), CLUSTER_CONTROL_ROOT_BAK_REL_PATH);
+	read_all_or_abort(backup, backup_before, sizeof(backup_before));
+	cut.survivor_node = cluster_node_id;
+	cut.membership_cut = 12;
+	cut.classification.membership.last_admitted_incarnation[cluster_node_id] = test_self_incarnation;
+	cut.classification.local_epoch = test_epoch;
+	cut.classification.applied.event_seq = test_failure_event_seq = 8;
+	test_failure_cf_rechecks = 0;
+	test_failure_online_cut = &cut;
+	renames = test_durable_rename_calls;
+	UT_ASSERT_EQ(cluster_control_root_v2_failure_open_publish(&request, &out, &token),
+				 CLUSTER_CONTROL_ROOT_STALE_TOKEN);
+	test_failure_online_cut = NULL;
+	UT_ASSERT_EQ(test_failure_cf_rechecks, 2);
+	UT_ASSERT_EQ(test_durable_rename_calls, renames);
+	UT_ASSERT(v2_zero(&out, sizeof(out)) && v2_zero(&token, sizeof(token)));
+	v2_assert_primary_unchanged(before);
+	read_all_or_abort(backup, backup_after, sizeof(backup_after));
+	UT_ASSERT_EQ(memcmp(backup_before, backup_after, sizeof(backup_after)), 0);
+	UT_ASSERT_EQ(test_actual_cf, NoLock);
+	cluster_shared_config = false;
+}
+
 UT_TEST(test_v2_failure_open_refuses_unproven_owners)
 {
 	for (int i = 0; i < 10; i++) {
@@ -27388,7 +27445,8 @@ main(int argc, char **argv)
 		return ut_failed_count ? 1 : 0;
 	}
 	if (getenv("PGRAC_PRE2_TEST_FAILURE_INPUT") != NULL) {
-		UT_PLAN(12);
+		UT_PLAN(13);
+		UT_RUN(test_v2_failure_open_rejects_clean_leave_at_final_cf_check);
 		UT_RUN(test_v2_failure_worker_without_fence_never_changes_root);
 		UT_RUN(test_v2_failure_open_invalidates_old_tail_and_keeps_other_threads);
 		UT_RUN(test_v2_failure_tail_publishes_real_input_not_terminal);
@@ -27452,7 +27510,7 @@ main(int argc, char **argv)
 		UT_DONE();
 		return ut_failed_count ? 1 : 0;
 	}
-	UT_PLAN(648);
+	UT_PLAN(649);
 	UT_RUN(test_bootstrap4_actual_files_and_complete_history);
 	UT_RUN(test_bootstrap4_composer_metadata_and_alias_preserve_full_identity);
 	UT_RUN(test_bootstrap4_selected_registry_is_mandatory_and_exact);
@@ -28066,6 +28124,7 @@ main(int argc, char **argv)
 	UT_RUN(test_runtime_v3_worker_window_consumes_its_sealed_authority_not_legacy_projection);
 	UT_RUN(test_runtime_v3_failure_worker_entry_establishes_resource_owner);
 	UT_RUN(test_v2_failure_input_preserves_fpw_was_off_history);
+	UT_RUN(test_v2_failure_open_rejects_clean_leave_at_final_cf_check);
 	UT_RUN(test_v2_failure_open_refuses_unproven_owners);
 	UT_RUN(test_v2_failure_tail_refuses_unproven_or_borrowed_owners);
 	UT_RUN(test_v2_failure_tail_rechecks_root_fence_serial_and_wal);
