@@ -99,6 +99,38 @@ class JournalClock(unittest.TestCase):
             self.assertEqual(data["stat"]["status"], "UNKNOWN")
             self.assertIn("total=0", data["pressure/cpu"])
 
+    def test_keeps_network_and_disk_counters_with_their_kernel_identifiers(self):
+        network = ("Inter-|   Receive                                                |  Transmit\n"
+                   " face |bytes packets errs drop fifo frame compressed multicast|bytes packets errs drop fifo colls carrier compressed\n"
+                   " eth0:  1024 5 0 2 0 0 0 1  256 2 1 0 0 0 0 0\n")
+        disks = ("   8  0 sda 12 0 48 10 9 0 36 8 1 18 21\n"
+                 "   8 16 sdb  2 0  8  2 0 0  0 0 0  2  2\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp)
+            (proc / "net").mkdir()
+            (proc / "self/ns").mkdir(parents=True)
+            (proc / "self/ns/net").symlink_to("net:[4026532200]")
+            (proc / "net/dev").write_text(network)
+            (proc / "diskstats").write_text(disks)
+            data = clock.read_linux_pressure(proc)
+            self.assertEqual(data["net/dev"], network)
+            self.assertEqual(data["self/ns/net"], "net:[4026532200]")
+            self.assertEqual(data["diskstats"], disks)
+
+            (proc / "net/dev").unlink()
+            (proc / "self/ns/net").unlink()
+            data = clock.read_linux_pressure(proc)
+            self.assertEqual(data["net/dev"]["status"], "UNKNOWN")
+            self.assertEqual(data["self/ns/net"]["status"], "UNKNOWN")
+            self.assertEqual(data["diskstats"], disks)
+
+            (proc / "net/dev").write_text(network)
+            (proc / "diskstats").write_text("")
+            data = clock.read_linux_pressure(proc)
+            self.assertEqual(data["net/dev"], network)
+            self.assertEqual(data["self/ns/net"]["status"], "UNKNOWN")
+            self.assertEqual(data["diskstats"]["status"], "UNKNOWN")
+
     def test_loss_identity_replay_or_overlap_cannot_bound(self):
         for field, value in (
                 (("collector", "boot"), "55" * 16),

@@ -5,8 +5,9 @@ transport must run this file's stamp command in the guest journal's native
 clock namespace. HOST and BOOT come from the run inventory. Save both JSON
 responses. Feed one journalctl -o json entry on stdin to bound BEFORE AFTER.
 Disjoint bounds from the same collector boot can establish receipt order.
-Use stamp --linux-pressure to include raw guest scheduler and pressure readings
-inside the same interval. Save each sample on the collector as it arrives.
+Use stamp --linux-pressure to include guest scheduler, pressure, network and
+disk counters inside the same interval. Interface and disk names are local to
+the guest. Save each sample on the collector as it arrives.
 """
 import argparse
 import json
@@ -105,7 +106,7 @@ def read_linux_pressure(proc):
         readings["clk_tck"] = ticks
     except (OSError, ValueError) as exc:
         readings["clk_tck"] = {"status": "UNKNOWN", "reason": str(exc)}
-    for source in ("stat", "pressure/cpu", "pressure/io"):
+    for source in ("stat", "pressure/cpu", "pressure/io", "net/dev", "diskstats"):
         try:
             raw = (proc / source).read_text(encoding="ascii")
             if not raw.strip():
@@ -113,6 +114,11 @@ def read_linux_pressure(proc):
             readings[source] = scheduler_rows(raw) if source == "stat" else raw
         except (OSError, ValueError) as exc:
             readings[source] = {"status": "UNKNOWN", "reason": str(exc)}
+    # /proc/net/dev describes the sampler's network namespace.
+    try:
+        readings["self/ns/net"] = os.readlink(proc / "self/ns/net")
+    except OSError as exc:
+        readings["self/ns/net"] = {"status": "UNKNOWN", "reason": str(exc)}
     return readings
 
 
@@ -223,7 +229,7 @@ def main():
     modes = parser.add_subparsers(dest="mode", required=True)
     guest = modes.add_parser("stamp")
     guest.add_argument("--linux-pressure", action="store_true",
-                       help="also read /proc/stat and the CPU and I/O pressure files")
+                       help="also read guest scheduler, pressure, interface and disk counters")
     capture = modes.add_parser("sample")
     capture.add_argument("--timeout", type=int, default=10, help="transport timeout in seconds")
     capture.add_argument("hostname")
