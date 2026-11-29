@@ -34,6 +34,11 @@ bool IsUnderPostmaster;
 static void *allocated_shared;
 static Size allocated_size;
 static bool control_held, io_held, inject_update, fail_write, short_write, fail_sync;
+#ifdef CLOG_FIXTURE_RESIDENT_PROBE
+static bool probe_trunc_held;
+static LWLock *probe_busy_lock;
+static unsigned probe_try_count;
+#endif
 static bool fixture_io_wait_mode;
 static void (*fixture_io_wait) (void);
 static bool queue_full;
@@ -109,6 +114,13 @@ LWLockAcquire(LWLock *lock, LWLockMode mode)
 void
 LWLockRelease(LWLock *lock)
 {
+#ifdef CLOG_FIXTURE_RESIDENT_PROBE
+	if (lock == XactTruncationLock) {
+		UT_ASSERT(probe_trunc_held && !control_held && !io_held);
+		probe_trunc_held = false;
+		return;
+	}
+#endif
 	if (lock == &control) {
 		UT_ASSERT(control_held);
 		control_held = false;
@@ -144,6 +156,24 @@ LWLockHeldByMe(LWLock *lock)
 bool
 LWLockConditionalAcquire(LWLock *lock pg_attribute_unused(), LWLockMode mode pg_attribute_unused())
 {
+#ifdef CLOG_FIXTURE_RESIDENT_PROBE
+	UT_ASSERT_EQ(mode, LW_SHARED);
+	probe_try_count++;
+	if (lock == XactTruncationLock) {
+		UT_ASSERT(!control_held && !io_held && !probe_trunc_held);
+		if (lock == probe_busy_lock)
+			return false;
+		probe_trunc_held = true;
+		return true;
+	}
+	if (lock == &control) {
+		UT_ASSERT(probe_trunc_held && !control_held && !io_held);
+		if (lock == probe_busy_lock)
+			return false;
+		control_held = true;
+		return true;
+	}
+#endif
 	/* No competing I/O owner is scheduled by these cases. */
 	abort();
 }

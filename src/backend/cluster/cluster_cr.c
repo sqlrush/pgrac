@@ -1611,9 +1611,9 @@ cluster_cr_native_origin_epoch0_provable(TransactionId xid)
 	FullTransactionId next;
 
 	if (CRShared == NULL || !TransactionIdIsNormal(xid)
-		|| pg_atomic_read_u64(&CRShared->native_prehistory_disabled) != 0)
+		|| pg_atomic_read_u64(&CRShared->native_prehistory_disabled) != 0
+		|| !LWLockHeldByMeInMode(&CRShared->native_prehistory_lock, LW_SHARED))
 		return false;
-	Assert(LWLockHeldByMeInMode(&CRShared->native_prehistory_lock, LW_SHARED));
 	next = ReadNextFullTransactionId();
 	return FullTransactionIdIsValid(next) && EpochFromFullTransactionId(next) == 0
 		   && (uint64)xid < U64FromFullTransactionId(next) && cluster_xid_is_mine(xid);

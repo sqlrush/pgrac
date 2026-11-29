@@ -40,6 +40,22 @@ typedef struct xl_clog_truncate
 extern void TransactionIdSetTreeStatus(TransactionId xid, int nsubxids,
 									   TransactionId *subxids, XidStatus status, XLogRecPtr lsn);
 extern XidStatus TransactionIdGetStatus(TransactionId xid, XLogRecPtr *lsn);
+#ifdef USE_PGRAC_CLUSTER
+typedef enum ClusterClogProbeResult
+{
+	CLUSTER_CLOG_PROBE_UNAVAILABLE = 0,
+	CLUSTER_CLOG_PROBE_COLD,
+	CLUSTER_CLOG_PROBE_BUSY,
+	CLUSTER_CLOG_PROBE_HIT
+} ClusterClogProbeResult;
+
+/* Live origin only. The caller holds the native prehistory reader lock across
+ * this observation and its final TT inventory check, without holding a TT or
+ * SLRU lock. Only HIT fills the literal status. A cold page requires a fresh
+ * observation after prefetch. No result supplies a commit SCN or LSN. */
+extern ClusterClogProbeResult ClusterClogProbeOwnResidentHeld(TransactionId xid,
+															 XidStatus *status);
+#endif
 /* PGRAC: startup-only native-prehistory repair write (GCS-race round-2 RC-E) */
 extern void ClusterClogAdoptNativeStatus(TransactionId xid, XidStatus status);
 

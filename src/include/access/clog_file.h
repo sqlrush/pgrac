@@ -30,6 +30,9 @@ typedef struct ClusterClogPageIdentityV2
 	XLogRecPtr image_lsn;
 } ClusterClogPageIdentityV2;
 
+extern bool cluster_clog_page_identity_valid_v2(const ClusterClogFileBindingV2 *binding,
+												const ClusterClogPageIdentityV2 *page);
+
 /* All lengths are exact; failure leaves every output byte unchanged.
  * Identity fields are supplied by the original control/file owner, never
  * reconstructed from a raw xid, current epoch, or the file being read. */

@@ -113,6 +113,12 @@ native_reset(void)
 	cluster_xid_stripe_latch_runtime(true, 0, FullTransactionIdFromU64(4195104));
 }
 
+UT_TEST(native_unlocked_read_cannot_prove_origin)
+{
+	native_reset();
+	UT_ASSERT(!cluster_cr_native_origin_epoch0_provable(4238864));
+}
+
 UT_TEST(native_absent_shared_state_is_not_a_positive_proof)
 {
 	native_reset();
@@ -192,7 +198,8 @@ UT_TEST(r4_observation_layout_and_counter_bounds_are_exact)
 int
 main(void)
 {
-	UT_PLAN(6);
+	UT_PLAN(7);
+	UT_RUN(native_unlocked_read_cannot_prove_origin);
 	UT_RUN(native_absent_shared_state_is_not_a_positive_proof);
 	UT_RUN(native_zero_prehistory_does_not_disable_own_epoch_zero_identity);
 	UT_RUN(native_disabled_or_later_epoch_has_no_alias_free_proof);

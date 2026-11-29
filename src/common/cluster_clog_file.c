@@ -96,8 +96,9 @@ binding_valid(const ClusterClogFileBindingV2 *binding)
 		file_reference(&binding->identity, reference);
 }
 
-static bool
-page_valid(const ClusterClogFileBindingV2 *binding, const ClusterClogPageIdentityV2 *page)
+bool
+cluster_clog_page_identity_valid_v2(const ClusterClogFileBindingV2 *binding,
+									const ClusterClogPageIdentityV2 *page)
 {
 	return binding_valid(binding) && page != NULL &&
 		page->identity.logical_page < 131072 && page->identity.logical_page / 32 == binding->segment &&
@@ -204,7 +205,7 @@ cluster_clog_file_page_encode_v2(const ClusterClogFileBindingV2 *binding,
 								const void *payload, Size payload_length, void *out, Size length)
 {
 	uint8 bytes[CLUSTER_CLOG_FRAME_BYTES] = {0};
-	if (!page_valid(binding, page) || payload == NULL || out == NULL ||
+	if (!cluster_clog_page_identity_valid_v2(binding, page) || payload == NULL || out == NULL ||
 		payload_length != CLUSTER_CLOG_PAGE_BYTES || length != sizeof(bytes))
 		return false;
 	memcpy(bytes, page_magic, sizeof(page_magic));
@@ -250,7 +251,7 @@ cluster_clog_file_page_decode_v2(const ClusterClogFileBindingV2 *binding,
 	page.identity.metadata_crc = get32(p + 48);
 	page.identity.payload_crc = get32(p + 52);
 	page.image_lsn = get64(p + 40);
-	if (page.identity.logical_page != expected_page || !page_valid(binding, &page))
+	if (page.identity.logical_page != expected_page || !cluster_clog_page_identity_valid_v2(binding, &page))
 		return false;
 	memmove(payload_out, p + CLUSTER_CLOG_PAGE_HEADER_BYTES, payload_length);
 	*page_out = page;

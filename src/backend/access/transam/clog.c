@@ -51,6 +51,7 @@
 #include "storage/sync.h"
 
 #ifdef USE_PGRAC_CLUSTER
+#include "cluster/cluster_cr.h"
 #include "cluster/cluster_guc.h"
 #include "cluster/cluster_native_startup.h"
 #include "cluster/cluster_control_native_files.h"
@@ -1131,6 +1132,108 @@ TransactionIdSetStatusBit(TransactionId xid, XidStatus status, XLogRecPtr lsn, i
 	}
 }
 
+/* Caller holds the SLRU control lock, so this slot still names the page. */
+static inline XidStatus
+CLOGStatusInSlot(int slotno, TransactionId xid)
+{
+	const uint8 *bytes = (const uint8 *) XactCtl->shared->page_buffer[slotno];
+	int shift = TransactionIdToBIndex(xid) * CLOG_BITS_PER_XACT;
+
+	return (bytes[TransactionIdToByte(xid)] >> shift) & CLOG_XACT_BITMASK;
+}
+
+#ifdef USE_PGRAC_CLUSTER
+/* The selected file borrow and SLRU control lock cover this copy. Never
+ * select an LRU victim, wait for I/O, or accept a stale file at the same
+ * page number. A second slot for this page makes the association ambiguous. */
+static ClusterClogProbeResult
+CLOGProbeSelectedSlot(TransactionId xid, const ClusterControlNativeFileBorrowV2 *borrow,
+					  XidStatus *status)
+{
+	SlruShared shared = XactCtl->shared;
+	int pageno = TransactionIdToPage(xid);
+	uint32 segment = pageno / SLRU_PAGES_PER_SEGMENT;
+	uint8 reference[CLUSTER_CLOG_FILE_REFERENCE_BYTES];
+	const ClusterClogPageIdentityV2 *page;
+	int found = -1;
+
+	if (borrow->expected.kind != CLUSTER_RECOVERY_FILE_CLOG_V2 ||
+		borrow->expected.origin != cluster_node_id || borrow->expected.object_id != segment ||
+		borrow->expected.database_oid != 0 || borrow->expected.tablespace_oid != 0 ||
+		!cluster_recovery_file_identity_encode_v2(&borrow->expected, reference, sizeof(reference)) ||
+		shared->clog_file_binding == NULL || shared->clog_page_identity == NULL)
+		return CLUSTER_CLOG_PROBE_UNAVAILABLE;
+
+	for (int i = 0; i < shared->num_slots; i++)
+	{
+		if (shared->page_status[i] == SLRU_PAGE_EMPTY || shared->page_number[i] != pageno)
+			continue;
+		if (found >= 0)
+			return CLUSTER_CLOG_PROBE_UNAVAILABLE;
+		found = i;
+	}
+	if (found < 0)
+		return CLUSTER_CLOG_PROBE_COLD;
+	if (shared->page_status[found] == SLRU_PAGE_READ_IN_PROGRESS ||
+		shared->page_status[found] == SLRU_PAGE_WRITE_IN_PROGRESS)
+		return CLUSTER_CLOG_PROBE_BUSY;
+	page = &shared->clog_page_identity[found];
+	if (shared->page_status[found] != SLRU_PAGE_VALID ||
+		shared->clog_file_binding[found].segment != segment ||
+		!cluster_recovery_file_identity_matches_v2(reference, sizeof(reference),
+												  &shared->clog_file_binding[found].identity) ||
+		!cluster_clog_page_identity_valid_v2(&shared->clog_file_binding[found], page) ||
+		page->identity.logical_page != (uint64) pageno ||
+		U64FromFullTransactionId(page->identity.birth_full_xid) > (uint64) xid)
+		return CLUSTER_CLOG_PROBE_UNAVAILABLE;
+	*status = CLOGStatusInSlot(found, xid);
+	return CLUSTER_CLOG_PROBE_HIT;
+}
+
+ClusterClogProbeResult
+ClusterClogProbeOwnResidentHeld(TransactionId xid, XidStatus *status)
+{
+	ClusterControlNativeFileBorrowV2 borrow = {0};
+	ClusterClogProbeResult result = CLUSTER_CLOG_PROBE_UNAVAILABLE;
+	XidStatus observed = TRANSACTION_STATUS_IN_PROGRESS;
+	TransactionId floor;
+
+	if (status == NULL || !TransactionIdIsNormal(xid) || !cluster_enabled ||
+		cluster_node_id < 0 || InRecovery || ShmemVariableCache == NULL || XactCtl->shared == NULL ||
+		!cluster_cr_native_origin_epoch0_provable(xid))
+		return result;
+	/* The original epoch-zero/issuer check precedes the truncation lock.
+	 * From here on only try the two shared locks and inspect resident bytes. */
+	if (!LWLockConditionalAcquire(XactTruncationLock, LW_SHARED))
+		return CLUSTER_CLOG_PROBE_BUSY;
+	floor = ShmemVariableCache->oldestClogXid;
+	if (TransactionIdIsNormal(floor) && xid >= floor && !NormalTransactionIdPrecedes(xid, floor))
+	{
+		if (!LWLockConditionalAcquire(XactSLRULock, LW_SHARED))
+			result = CLUSTER_CLOG_PROBE_BUSY;
+		else
+		{
+			if (cluster_control_native_files_mode_v2() == CLUSTER_NATIVE_FILES_MANAGED_V2 &&
+				CLOGNativeFileAcquire(TransactionIdToPage(xid), &borrow))
+			{
+				result = CLOGProbeSelectedSlot(xid, &borrow, &observed);
+				if (cluster_control_native_files_mode_v2() != CLUSTER_NATIVE_FILES_MANAGED_V2 ||
+					!cluster_control_native_file_current_v2(&borrow))
+					result = CLUSTER_CLOG_PROBE_UNAVAILABLE;
+				if (!cluster_control_native_file_release_v2(&borrow))
+					ereport(PANIC, (errcode(ERRCODE_INTERNAL_ERROR),
+									errmsg("could not return resident CLOG probe file identity")));
+			}
+			LWLockRelease(XactSLRULock);
+		}
+	}
+	LWLockRelease(XactTruncationLock);
+	if (result == CLUSTER_CLOG_PROBE_HIT)
+		*status = observed;
+	return result;
+}
+#endif
+
 /*
  * Interrogate the state of a transaction in the commit log.
  *
@@ -1150,19 +1253,14 @@ XidStatus
 TransactionIdGetStatus(TransactionId xid, XLogRecPtr *lsn)
 {
 	int			pageno = TransactionIdToPage(xid);
-	int			byteno = TransactionIdToByte(xid);
-	int			bshift = TransactionIdToBIndex(xid) * CLOG_BITS_PER_XACT;
 	int			slotno;
 	int			lsnindex;
-	char	   *byteptr;
 	XidStatus	status;
 
 	/* lock is acquired by SimpleLruReadPage_ReadOnly */
 
 	slotno = SimpleLruReadPage_ReadOnly(XactCtl, pageno, xid);
-	byteptr = XactCtl->shared->page_buffer[slotno] + byteno;
-
-	status = (*byteptr >> bshift) & CLOG_XACT_BITMASK;
+	status = CLOGStatusInSlot(slotno, xid);
 
 	lsnindex = GetLSNIndex(slotno, xid);
 	*lsn = XactCtl->shared->group_lsn[lsnindex];
