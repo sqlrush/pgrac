@@ -14435,6 +14435,109 @@ UT_TEST(test_savepoint_mark_proves_every_member_of_one_block)
 	}
 }
 
+static void
+ordinary_savepoint_fpi_feed(RfSideOnlinePlanV1 *plan, XLogRecPtr begin,
+						   const PGAlignedBlock *page, TransactionId actor, TransactionId top)
+{
+	struct {
+		xl_undo_block_write wal;
+		char image[BLCKSZ];
+	} fpi = { .wal = { .instance = 3, .segment_id = 513, .block_no = 9, .has_fpi = 1 } };
+	FakeXactRecord fake;
+
+	memcpy(fpi.image, page->data, BLCKSZ);
+	make_projection_record(&fake, RM_CLUSTER_UNDO_ID, XLOG_UNDO_BLOCK_WRITE, &fpi, sizeof(fpi));
+	fake.u.decoded.header.xl_xid = actor;
+	fake.u.decoded.toplevel_xid = top;
+	undo_header_feed(plan, &fake, begin);
+}
+
+typedef enum SavepointMarkSource {
+	MISSING_MARK,
+	ORDINARY_IMAGE_AT_MARK,
+	ORIGINAL_MULTI_MARK
+} SavepointMarkSource;
+
+static void
+check_ordinary_savepoint_fpi(uint8 phase, SavepointMarkSource source)
+{
+	RfSideOnlinePlanV1 *plan = space_online_plan(600);
+	ClusterRecoverySerialGuard guard = { .mode = CLUSTER_RECOVERY_SERIAL_COLD_FORMED };
+	ClusterThreadRecoveryAuthorityV1 authority = { .duty = &canonical_duty, .serial_guard = &guard };
+	RfSideOnlineProductionOwnerV1 owner;
+	RfSideOnlineOperationV1 op;
+	PGAlignedBlock page, insert, header, before, after;
+	FakeXactRecord fake;
+	uint32 index;
+	bool valid = phase == 0 || source == ORIGINAL_MULTI_MARK;
+
+	undo_header_bind(&fake, 0);
+	undo_header_feed(plan, &fake, 100);
+	head_record_image(&insert, 0);
+	if (phase == 0)
+		page = insert;
+	else {
+		UndoBlockHeader *block = (UndoBlockHeader *)page.data;
+		UndoSlotDirEntry slot = *UNDO_SLOT_DIR_PTR(insert.data, 0);
+
+		savepoint_prefix_page(&page, false, InvalidXLogRecPtr);
+		savepoint_prefix_feed(plan, 200, &page, true, 0);
+		savepoint_prefix_page(&page, true, InvalidXLogRecPtr);
+		if (source == ORIGINAL_MULTI_MARK)
+			savepoint_prefix_feed(plan, 300, &page, false, 1);
+		else if (source == ORDINARY_IMAGE_AT_MARK)
+			ordinary_savepoint_fpi_feed(plan, 300, &page, 803, 802);
+		savepoint_prefix_page(&page, true, 400);
+		memcpy(page.data + sizeof(*block) + sizeof(UndoRecordHeader)
+			   + offsetof(UndoSavepointRollbackPayload, phase), &phase, sizeof(phase));
+		if (source == ORIGINAL_MULTI_MARK)
+			savepoint_prefix_feed(plan, 400, &page, false, 0);
+
+		/* An ordinary append by the parent carries its child's existing cursor. */
+		memcpy(page.data + block->free_offset, insert.data + slot.record_offset, slot.record_length);
+		slot.record_offset = block->free_offset;
+		memcpy(page.data + UNDO_SLOT_DIR_OFFSET(block->slot_count), &slot, sizeof(slot));
+		block->free_offset += slot.record_length;
+		block->slot_count++;
+	}
+	ordinary_savepoint_fpi_feed(plan, 500, &page, 802, InvalidTransactionId);
+	UT_ASSERT_EQ(rf_side_online_plan_seal_v1(plan), RF_PAGE_PROOF_DETAIL_OK);
+	index = rf_side_online_plan_operation_count_v1(plan) - 1;
+	UT_ASSERT(rf_side_online_plan_operation_v1(plan, index, &op));
+	UT_ASSERT_EQ(op.undo.kind, CLUSTER_UNDO_KIND_BLOCK_WRITE);
+	UT_ASSERT(op.undo.has_fpi);
+	cold_undo_block_record_open(&header, &owner, &authority);
+	UT_ASSERT_EQ(pread(fileno(canonical_file), before.data, BLCKSZ, 9 * BLCKSZ), BLCKSZ);
+	UT_ASSERT_EQ(rf_side_online_production_apply_record_v1(plan, index, &op.identity, &owner),
+				 valid ? RF_PAGE_PROOF_DETAIL_OK : RF_PAGE_PROOF_DETAIL_SIDE_INCOMPLETE);
+	UT_ASSERT_EQ(canonical_writes, valid ? 1 : 0);
+	UT_ASSERT_EQ(canonical_syncs, valid ? 1 : 0);
+	UT_ASSERT_EQ(pread(fileno(canonical_file), after.data, BLCKSZ, 9 * BLCKSZ), BLCKSZ);
+	((UndoBlockHeader *)page.data)->block_lsn = 600;
+	UT_ASSERT(memcmp(after.data, valid ? page.data : before.data, BLCKSZ) == 0);
+	cold_undo_block_record_close(&owner);
+	rf_side_online_plan_destroy_v1(&plan);
+}
+
+UT_TEST(test_cold_ordinary_undo_fpi_without_cursor)
+{
+	check_ordinary_savepoint_fpi(0, MISSING_MARK);
+}
+
+UT_TEST(test_cold_ordinary_undo_fpi_requires_mark_for_inherited_cursor)
+{
+	check_ordinary_savepoint_fpi(UNDO_SAVEPOINT_ROLLBACK_MARKING, MISSING_MARK);
+	check_ordinary_savepoint_fpi(UNDO_SAVEPOINT_ROLLBACK_COMPLETE, MISSING_MARK);
+	check_ordinary_savepoint_fpi(UNDO_SAVEPOINT_ROLLBACK_MARKING, ORDINARY_IMAGE_AT_MARK);
+	check_ordinary_savepoint_fpi(UNDO_SAVEPOINT_ROLLBACK_COMPLETE, ORDINARY_IMAGE_AT_MARK);
+}
+
+UT_TEST(test_cold_ordinary_undo_fpi_with_original_marks)
+{
+	check_ordinary_savepoint_fpi(UNDO_SAVEPOINT_ROLLBACK_MARKING, ORIGINAL_MULTI_MARK);
+	check_ordinary_savepoint_fpi(UNDO_SAVEPOINT_ROLLBACK_COMPLETE, ORIGINAL_MULTI_MARK);
+}
+
 /* TT40 native identity and immutable causal input use the original plan. */
 static XLogReaderState *
 tt40_side_native_abort(FakeXactRecord *fake, TransactionId xid)
@@ -14844,9 +14947,9 @@ main(void)
 		return ut_failed_count != 0;
 	}
 #ifdef TEST_CLUSTER_SIDE_NATIVE_CLOG_OWNER
-	UT_PLAN(251);
+	UT_PLAN(254);
 #else
-	UT_PLAN(247);
+	UT_PLAN(250);
 #endif
 	UT_RUN(test_clog_witness_keeps_complete_native_bytes_after_reader_reuse);
 	UT_RUN(test_clog_witness_refuses_changed_full_header_payload_and_source);
@@ -15103,6 +15206,9 @@ main(void)
 	UT_RUN(test_tt40_selected_record_keeps_causal_header_and_history_boundary);
 	UT_RUN(test_tt40_selected_head_reads_only_preceding_exact_data);
 	UT_RUN(test_tt40_selected_head_refuses_history_future_and_changed_identity);
+	UT_RUN(test_cold_ordinary_undo_fpi_without_cursor);
+	UT_RUN(test_cold_ordinary_undo_fpi_requires_mark_for_inherited_cursor);
+	UT_RUN(test_cold_ordinary_undo_fpi_with_original_marks);
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;
 }

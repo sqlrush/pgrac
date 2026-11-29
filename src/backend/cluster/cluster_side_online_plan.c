@@ -4094,8 +4094,10 @@ rf_side_online_plan_seal_v1(RfSideOnlinePlanV1 *plan)
 			const RfSideOnlineOperationV1 *op = &plan->operations[i];
 			uint32 p = op->identity.participant_index;
 
+			/* An ordinary append's full image also restores existing cursors on the page. */
 			if (!op->history_only && op->kind == RF_SIDE_ONLINE_OPERATION_UNDO
-				&& op->undo.kind == CLUSTER_UNDO_KIND_BLOCK_WRITE_MULTI
+				&& (op->undo.kind == CLUSTER_UNDO_KIND_BLOCK_WRITE_MULTI
+					|| (op->undo.kind == CLUSTER_UNDO_KIND_BLOCK_WRITE && op->undo.has_fpi))
 				&& !plan->unproved_cursor[p] && !side_undo_cursor_dependencies(plan, i))
 				plan->unproved_cursor[p] = true;
 		}
