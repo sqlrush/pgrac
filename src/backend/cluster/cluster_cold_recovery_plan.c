@@ -49,9 +49,9 @@
 #include "cluster/cluster_cold_relmap_managed_internal.h"
 #include "catalog/pg_tablespace_d.h"
 
-ClusterColdDetailV1
-cold_relmap_inputs_valid(const ClusterColdPlanV1 *plan,
-	const ClusterColdRelmapInputV1 *inputs, uint32 count)
+static ClusterColdDetailV1
+relmap_inputs_valid(const ClusterColdPlanV1 *plan,
+	const ClusterColdRelmapInputV1 *inputs, uint32 count, bool recovery)
 {
 	for (uint32 i = 0; i < count; ++i) {
 		const ClusterColdRelmapInputV1 *in = &inputs[i];
@@ -60,7 +60,7 @@ cold_relmap_inputs_valid(const ClusterColdPlanV1 *plan,
 		const ClusterWalSourceRef *source = &in->source;
 
 		if (in->participant >= plan->participant_count
-			|| (plan->relmap_recovery == NULL
+			|| (!recovery
 				? in->retention == NULL || in->retention_lock == NULL
 				: in->retention != NULL || in->retention_lock != NULL)
 			|| !cold_relmap_cut_equal(&in->cut,
@@ -104,7 +104,7 @@ cold_relmap_inputs_valid(const ClusterColdPlanV1 *plan,
 				return CLUSTER_COLD_STRUCTURAL_UNSUPPORTED;
 		}
 		if (in->frame.info == XLOG_RELMAP_UPDATE_V2
-			&& (plan->relmap_recovery == NULL || in->retention != NULL || in->retention_lock != NULL
+			&& (!recovery || in->retention != NULL || in->retention_lock != NULL
 				|| in->file_identity.tablespace_oid != (image->identity.shared
 					? GLOBALTABLESPACE_OID : DEFAULTTABLESPACE_OID)
 				|| memcmp(in->file_identity.storage_uuid, source->claim.identity.storage_uuid, 16) != 0
@@ -119,6 +119,141 @@ cold_relmap_inputs_valid(const ClusterColdPlanV1 *plan,
 				&& inputs[k].staged.identity.shared == image->identity.shared)
 				return CLUSTER_COLD_STRUCTURAL_UNSUPPORTED;
 	}
+	return CLUSTER_COLD_OK;
+}
+
+ClusterColdDetailV1
+cold_relmap_inputs_valid(const ClusterColdPlanV1 *plan, const ClusterColdRelmapInputV1 *inputs,
+	uint32 count)
+{
+	return relmap_inputs_valid(plan, inputs, count, plan->relmap_recovery != NULL);
+}
+
+bool
+cold_relmap_wal_input(const ClusterColdPlanV1 *plan, const ClusterWalSourceRef *sources,
+	uint32 replay_count, const ClusterColdRelmapWalV1 *wal, ClusterColdRelmapInputV1 *input)
+{
+	XLogReaderState *reader = wal->reader;
+	const DecodedXLogRecord *record;
+	ClusterRelmapV2Image checked;
+	unsigned char encoded[CLUSTER_RELMAP_V2_FILE_SIZE];
+
+	if (wal->participant >= replay_count || wal->generation < 2
+		|| wal->owner.wal_end != 0 || reader == NULL || reader->record == NULL)
+		return false;
+	record = reader->record;
+	if (record->header.xl_rmid != RM_RELMAP_ID
+		|| (record->header.xl_info != XLOG_RELMAP_UPDATE && record->header.xl_info != XLOG_RELMAP_UPDATE_V2)
+		|| record->main_data == NULL
+		|| (record->header.xl_info == XLOG_RELMAP_UPDATE_V2
+			? record->main_data_len != CLUSTER_RELMAP_FILE_SIZE_V2
+			: record->main_data_len != MinSizeOfRelmapUpdate + sizeof(RelMapFile))
+		|| reader->system_identifier != wal->identity.system_identifier
+		|| reader->cluster_expected_thread_id != sources[wal->participant].claim.identity.origin_thread_id
+		|| reader->seg.ws_tli != sources[wal->participant].timeline)
+		return false;
+	input->participant = wal->participant;
+	input->cut = plan->participants[plan->canonical[wal->participant]].cut;
+	input->source = sources[wal->participant];
+	input->frame = (ClusterColdRecordFrameV1){reader->ReadRecPtr, reader->EndRecPtr,
+		record->header.xl_crc, wal->participant, record->header.xl_xid,
+		record->toplevel_xid, 0, 0, record->header.xl_rmid, record->header.xl_info, false};
+	if (record->header.xl_info == XLOG_RELMAP_UPDATE_V2) {
+		unsigned char bytes[CLUSTER_RELMAP_FILE_SIZE_V2];
+		ClusterRelmapV2Image requested;
+		input->file_identity = wal->file_identity;
+		if (wal->retention != NULL || wal->retention_lock != NULL
+			|| !cluster_relmap_wal_rebuild_pending_v2(record->main_data, record->main_data_len,
+				&input->file_identity, reader->EndRecPtr, bytes, sizeof(bytes))
+			|| !cluster_relmap_file_decode_v2(bytes, sizeof(bytes), &input->file_identity, &input->staged))
+			return false;
+		requested = input->staged;
+		requested.identity = wal->identity;
+		requested.pending_generation = wal->generation;
+		requested.pending_owner = wal->owner;
+		requested.pending_owner.wal_end = reader->EndRecPtr;
+		return cold_relmap_managed_image_matches(input, &input->file_identity, &requested)
+			&& cold_relmap_record_matches(input, reader);
+	}
+	if (wal->file_identity.kind != CLUSTER_RECOVERY_FILE_UNKNOWN_V2)
+		return false;
+	input->staged.identity = wal->identity;
+	input->staged.committed_generation = wal->generation - 1;
+	input->staged.pending_generation = wal->generation;
+	input->staged.pending_owner = wal->owner;
+	input->staged.pending_owner.wal_end = reader->EndRecPtr;
+	memcpy(&input->staged.pending, record->main_data + MinSizeOfRelmapUpdate, sizeof(RelMapFile));
+	input->retention = wal->retention;
+	input->retention_lock = wal->retention_lock;
+	/* Validate the WAL image before any physical baseline read. This local
+	 * duplicate is only codec input; it never supplies the committed base. */
+	checked = input->staged;
+	checked.committed = checked.pending;
+	return cold_relmap_record_matches(input, reader)
+		&& cluster_relmap_v2_encode(&checked, encoded, sizeof(encoded)) == CLUSTER_RELMAP_V2_VALID;
+}
+
+/* Unlike the explicit whole-batch API, this visitor only knows intents as
+ * their original frames arrive. The sealed plan owns every value. It still
+ * needs a whole-batch physical preflight under the original serial authority. */
+ClusterColdDetailV1
+cold_relmap_bind_scanned_update(ClusterColdPlanV1 *plan, uint32 participant,
+	const ClusterWalSourceRef *source, XLogReaderState *reader, const ClusterColdRecordV1 *record)
+{
+	const ClusterColdTypedV1 *typed = plan->relmap_scan_owner;
+	const ClusterControlNativeInventoryV2 *inventory = typed->native_registry->inventory;
+	const ClusterRecoveryFileIdentityV2 *observed = record->relmap_file_identity;
+	const ClusterRecoveryFileIdentityV2 *registered = NULL;
+	ClusterColdRelmapWalV1 wal = {0};
+	ClusterColdRelmapInputV1 input = {0};
+	ColdRelmapInput *grown;
+	uint8 birth[CLUSTER_RECOVERY_IDENTITY_REFERENCE_V2_BYTES];
+
+	if (typed->plan != plan || plan->phase != COLD_PHASE_FEEDING || plan->relmap_failed
+		|| participant >= typed->replay_count || !observed || !record->relmap_staged
+		|| memcmp(source, &typed->sources[participant], sizeof(*source)) != 0
+		|| !inventory || inventory->info.mode != CLUSTER_NATIVE_FILES_MANAGED_V2
+		|| !inventory->files || inventory->info.count > inventory->info.capacity
+		|| !cluster_recovery_file_identity_encode_v2(observed, birth, sizeof(birth)))
+		return CLUSTER_COLD_SOURCE_GAP;
+	for (uint64 i = 0; i < inventory->info.count; ++i) {
+		const ClusterRecoveryFileIdentityV2 *file = &inventory->files[i];
+		if (file->kind != observed->kind || file->database_oid != observed->database_oid
+			|| file->tablespace_oid != observed->tablespace_oid || file->object_id != observed->object_id)
+			continue;
+		if (registered || !cluster_recovery_file_identity_matches_v2(birth, sizeof(birth), file))
+			return CLUSTER_COLD_SOURCE_GAP;
+		registered = file;
+	}
+	if (!registered)
+		return CLUSTER_COLD_SOURCE_GAP;
+	wal.participant = participant;
+	wal.file_identity = *registered;
+	wal.identity = record->relmap_staged->identity;
+	wal.generation = record->relmap_staged->pending_generation;
+	wal.owner = record->relmap_staged->pending_owner;
+	wal.owner.wal_end = 0; /* The original WAL_INTENT has no installed end. */
+	wal.reader = reader;
+	if (!cold_relmap_wal_input(plan, typed->sources, typed->replay_count, &wal, &input)
+		|| relmap_inputs_valid(plan, &input, 1, true) != CLUSTER_COLD_OK)
+		return CLUSTER_COLD_STRUCTURAL_UNSUPPORTED;
+	for (uint32 i = 0; i < plan->relmap_count; ++i) {
+		const ClusterRelmapV2Namespace *ns = &plan->relmap_inputs[i].input.staged.identity;
+		if (ns->dbid == input.staged.identity.dbid && ns->shared == input.staged.identity.shared)
+			return CLUSTER_COLD_STRUCTURAL_UNSUPPORTED;
+	}
+	if (plan->relmap_count >= UINT32_MAX - 1 || !cold_plan_reserve(plan, sizeof(*grown)))
+		return CLUSTER_COLD_CAPACITY;
+	grown = cold_realloc(plan->relmap_inputs, ((Size)plan->relmap_count + 1) * sizeof(*grown));
+	if (!grown) {
+		cold_plan_release(plan, sizeof(*grown));
+		return CLUSTER_COLD_OOM;
+	}
+	plan->relmap_inputs = grown;
+	memset(&grown[plan->relmap_count], 0, sizeof(*grown));
+	grown[plan->relmap_count].input = input;
+	++plan->relmap_count;
+	plan->relmap_input_capacity = plan->relmap_count;
 	return CLUSTER_COLD_OK;
 }
 

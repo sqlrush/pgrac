@@ -1310,7 +1310,8 @@ cold_side_create(ClusterColdTypedV1 *typed)
 		/* Declared relmap feed retains the complete native carrier. Its
 		 * database identity must be fixed before the first record, not only
 		 * when the optional ordinary SIDE plan is sealed after scanning. */
-		if (cluster_cold_plan_relmap_required_v1(typed->plan, i)) {
+		if (cluster_cold_plan_relmap_required_v1(typed->plan, i)
+			|| (typed->plan->relmap_scan_owner && i < typed->replay_count)) {
 			if (detail == RF_PAGE_PROOF_DETAIL_OK
 				&& !rf_side_online_plan_bind_database_v1(typed->side_plans[i],
 					typed->observer.database_incarnation))
@@ -1785,10 +1786,39 @@ cold_typed_prepare(ClusterRecoveryFencePlan *fence, uint16 own_thread,
 		cold_refuse(typed, CLUSTER_COLD_SOURCE_GAP, "control selection changed before scan");
 		goto done;
 	}
-	if (cold_scan_and_seal(typed, roots, fence, deadline)) {
-		if (cold_registry_checked(typed, fence, deadline, 0, false)) typed->refusal = CLUSTER_COLD_OK;
-		else cold_refuse(typed, CLUSTER_COLD_SOURCE_GAP, "control selection changed after scan");
+	/* The original control snapshot outlives these visitors. Always disarm
+	 * the scan binding, including when a ROOT/SIDE provider throws. */
+	if (MyBackendType == B_STARTUP && AmStartupProcess()
+		&& wal_count == 0 && relmap_count == 0 && typed->native_registry
+		&& typed->native_registry->inventory != NULL)
+		typed->plan->relmap_scan_owner = typed;
+	PG_TRY();
+	{
+		if (cold_scan_and_seal(typed, roots, fence, deadline)) {
+			if (!cold_registry_checked(typed, fence, deadline, 0, false))
+				cold_refuse(typed, CLUSTER_COLD_SOURCE_GAP, "control selection changed after scan");
+			else if (typed->plan->relmap_scan_owner &&
+				(detail = cold_relmap_retain_scanned_batch(typed)) != CLUSTER_COLD_OK)
+				cold_refuse(typed, detail, "managed relmap batch custody refused");
+			else
+				typed->refusal = CLUSTER_COLD_OK;
+		}
 	}
+	PG_CATCH();
+	{
+		if (typed->plan->relmap_scan_owner) {
+			typed->plan->relmap_failed = true;
+			typed->plan->phase = COLD_PHASE_FAILED;
+			cold_refuse(typed, CLUSTER_COLD_SOURCE_GAP, "managed registry scan failed");
+		}
+		typed->plan->relmap_scan_owner = NULL;
+		MemoryContextSwitchTo(old_context);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	if (typed->plan->relmap_scan_owner && typed->refusal != CLUSTER_COLD_OK)
+		cluster_cold_plan_relmap_invalidate_v1(typed->plan);
+	typed->plan->relmap_scan_owner = NULL;
 
 done:
 	if (typed->refusal != CLUSTER_COLD_OK) {
@@ -3397,6 +3427,10 @@ cluster_cold_typed_ready_v1(const ClusterColdTypedV1 *typed,
 		cold_reason_append(reason, reason_size, "no sealed typed cold plan");
 		return false;
 	}
+	/* A captured WAL intent is still provisional until all registered files
+	 * have been checked together under the original serial set. */
+	if (typed->plan->relmap_recovery && !typed->plan->relmap_recovery->restored)
+		cold_reason_append(reason, reason_size, "managed relmap physical preflight is pending");
 	if (!handshake->redo_block_hook)
 		cold_reason_append(reason, reason_size, "no typed redo-block consultation (R-A2)");
 	if (!handshake->participant_census)

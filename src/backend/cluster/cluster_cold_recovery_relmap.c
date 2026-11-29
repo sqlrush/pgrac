@@ -92,7 +92,7 @@ relmap_pin(const ClusterColdRelmapInputV1 *input, RelmapPinUse use,
 	volatile bool ok = false;
 	bool staged = use == RELMAP_PIN_STAGED;
 
-	if (LWLockHeldByMe(input->retention_lock))
+	if (input->retention == NULL || input->retention_lock == NULL || LWLockHeldByMe(input->retention_lock))
 		return false;
 	key.identity = image->identity;
 	key.generation = image->pending_generation;
@@ -210,69 +210,6 @@ relmap_managed_pair_read(const ClusterColdRelmapInputV1 *input,
 	return ok;
 }
 
-static bool
-relmap_wal_input(const ClusterColdPlanV1 *plan, const ClusterWalSourceRef *sources,
-	uint32 replay_count, const ClusterColdRelmapWalV1 *wal, ClusterColdRelmapInputV1 *input)
-{
-	XLogReaderState *reader = wal->reader;
-	const DecodedXLogRecord *record;
-	ClusterRelmapV2Image checked;
-	unsigned char encoded[CLUSTER_RELMAP_V2_FILE_SIZE];
-
-	if (wal->participant >= replay_count || wal->generation < 2
-		|| wal->owner.wal_end != 0 || reader == NULL || reader->record == NULL)
-		return false;
-	record = reader->record;
-	if (record->header.xl_rmid != RM_RELMAP_ID
-		|| (record->header.xl_info != XLOG_RELMAP_UPDATE && record->header.xl_info != XLOG_RELMAP_UPDATE_V2)
-		|| record->main_data == NULL
-		|| (record->header.xl_info == XLOG_RELMAP_UPDATE_V2
-			? record->main_data_len != CLUSTER_RELMAP_FILE_SIZE_V2
-			: record->main_data_len != MinSizeOfRelmapUpdate + sizeof(RelMapFile))
-		|| reader->system_identifier != wal->identity.system_identifier
-		|| reader->cluster_expected_thread_id != sources[wal->participant].claim.identity.origin_thread_id
-		|| reader->seg.ws_tli != sources[wal->participant].timeline)
-		return false;
-	input->participant = wal->participant;
-	input->cut = plan->participants[plan->canonical[wal->participant]].cut;
-	input->source = sources[wal->participant];
-	input->frame = (ClusterColdRecordFrameV1){reader->ReadRecPtr, reader->EndRecPtr,
-		record->header.xl_crc, wal->participant, record->header.xl_xid,
-		record->toplevel_xid, 0, 0, record->header.xl_rmid, record->header.xl_info, false};
-	if (record->header.xl_info == XLOG_RELMAP_UPDATE_V2) {
-		unsigned char bytes[CLUSTER_RELMAP_FILE_SIZE_V2];
-		ClusterRelmapV2Image requested;
-		input->file_identity = wal->file_identity;
-		if (wal->retention != NULL || wal->retention_lock != NULL
-			|| !cluster_relmap_wal_rebuild_pending_v2(record->main_data, record->main_data_len,
-				&input->file_identity, reader->EndRecPtr, bytes, sizeof(bytes))
-			|| !cluster_relmap_file_decode_v2(bytes, sizeof(bytes), &input->file_identity, &input->staged))
-			return false;
-		requested = input->staged;
-		requested.identity = wal->identity;
-		requested.pending_generation = wal->generation;
-		requested.pending_owner = wal->owner;
-		requested.pending_owner.wal_end = reader->EndRecPtr;
-		return cold_relmap_managed_image_matches(input, &input->file_identity, &requested)
-			&& cold_relmap_record_matches(input, reader);
-	}
-	if (wal->file_identity.kind != CLUSTER_RECOVERY_FILE_UNKNOWN_V2)
-		return false;
-	input->staged.identity = wal->identity;
-	input->staged.committed_generation = wal->generation - 1;
-	input->staged.pending_generation = wal->generation;
-	input->staged.pending_owner = wal->owner;
-	input->staged.pending_owner.wal_end = reader->EndRecPtr;
-	memcpy(&input->staged.pending, record->main_data + MinSizeOfRelmapUpdate, sizeof(RelMapFile));
-	input->retention = wal->retention;
-	input->retention_lock = wal->retention_lock;
-	/* Validate the WAL image before any physical baseline read. This local
-	 * duplicate is only codec input; it never supplies the committed base. */
-	checked = input->staged;
-	checked.committed = checked.pending;
-	return cold_relmap_record_matches(input, reader)
-		&& cluster_relmap_v2_encode(&checked, encoded, sizeof(encoded)) == CLUSTER_RELMAP_V2_VALID;
-}
 
 ClusterColdDetailV1
 cluster_cold_plan_relmap_from_wal_v1(ClusterColdPlanV1 *plan,
@@ -311,7 +248,7 @@ cluster_cold_plan_relmap_from_wal_v1(ClusterColdPlanV1 *plan,
 	{
 		bool ok = enableFsync && cluster_relmap_authority_x_held();
 		for (uint32 i = 0; i < count && ok; ++i)
-			ok = relmap_wal_input(plan, sources, replay_count, &wal[i], &inputs[i]);
+			ok = cold_relmap_wal_input(plan, sources, replay_count, &wal[i], &inputs[i]);
 		if (ok)
 			ok = cold_relmap_inputs_valid(plan, inputs, count) == CLUSTER_COLD_OK;
 		/* Complete shape/source/namespace and all original pins first. */
@@ -374,6 +311,77 @@ cluster_cold_plan_relmap_from_wal_v1(ClusterColdPlanV1 *plan,
 	return detail;
 }
 
+/* Reserve the original carrier and its full segment chain before filling
+ * any entry. Explicit pre-feed declarations also need temporary input space. */
+static ClusterColdDetailV1
+relmap_recovery_allocate(ClusterColdPlanV1 *plan, uint32 count, Size extra_per_input)
+{
+	ClusterRelmapRecoveryPins *pins;
+	ClusterRelmapRecoverySegment **link;
+	Size permanent, remaining;
+	uint32 segments;
+
+	remaining = plan->memory_budget - Min(plan->memory_used, plan->memory_budget);
+	segments = (count - 1) / CLUSTER_RELMAP_RECOVERY_SEGMENT_ITEMS;
+	if (remaining < sizeof(*pins)
+		|| segments > (remaining - sizeof(*pins)) / sizeof(ClusterRelmapRecoverySegment))
+		return CLUSTER_COLD_CAPACITY;
+	permanent = sizeof(*pins) + (Size)segments * sizeof(ClusterRelmapRecoverySegment);
+	if (extra_per_input && count > (remaining - permanent) / extra_per_input)
+		return CLUSTER_COLD_CAPACITY;
+	pins = cold_plan_scratch(plan, sizeof(*pins), NULL);
+	if (pins == NULL) return CLUSTER_COLD_CAPACITY;
+	plan->relmap_recovery = pins;
+	pins->state = CLUSTER_RELMAP_RETENTION_BUILDING;
+	pins->expected = count;
+	link = &pins->segments;
+	for (uint32 i = 0; i < segments; ++i) {
+		*link = cold_plan_scratch(plan, sizeof(**link), NULL);
+		if (*link == NULL) return CLUSTER_COLD_CAPACITY;
+		link = &(*link)->next;
+	}
+	return CLUSTER_COLD_OK;
+}
+
+ClusterColdDetailV1
+cold_relmap_retain_scanned_batch(ClusterColdTypedV1 *typed)
+{
+	ClusterColdPlanV1 *plan = typed->plan;
+	ClusterColdDetailV1 detail;
+	bool checked[CLUSTER_COLD_MAX_PARTICIPANTS] = {false};
+
+	if (plan->relmap_scan_owner != typed || plan->phase != COLD_PHASE_SEALED
+		|| plan->relmap_failed || plan->relmap_recovery || !cold_relmap_inputs_bounded(plan)
+		|| typed->replay_count > CLUSTER_COLD_MAX_PARTICIPANTS)
+		return CLUSTER_COLD_STATE;
+	if (!plan->relmap_count)
+		return CLUSTER_COLD_OK;
+	/* Check each sealed source's complete witness set once. This cannot
+	 * consult a later scan or grant a file write. */
+	for (uint32 i = 0; i < plan->relmap_count; ++i) {
+		const ClusterColdRelmapInputV1 *input = &plan->relmap_inputs[i].input;
+		uint32 p = input->participant;
+		if (p >= typed->replay_count || !plan->relmap_inputs[i].captured
+			|| !cold_relmap_cut_equal(&input->cut, &typed->participants[p])
+			|| memcmp(&input->source, &typed->sources[p], sizeof(input->source)) != 0
+			|| (!checked[p] && !relmap_side_matches(typed, input, NULL)))
+			return CLUSTER_COLD_SOURCE_GAP;
+		checked[p] = true;
+	}
+	detail = relmap_recovery_allocate(plan, plan->relmap_count, 0);
+	if (detail != CLUSTER_COLD_OK)
+		return detail;
+	for (uint32 i = 0; i < plan->relmap_count; ++i) {
+		ClusterRelmapV2Image *saved = cluster_relmap_recovery_image_at(plan->relmap_recovery, i);
+		if (!saved)
+			return CLUSTER_COLD_SOURCE_GAP;
+		*saved = plan->relmap_inputs[i].input.staged;
+		++plan->relmap_recovery->count;
+	}
+	/* restored stays false until the physical batch is checked under IR. */
+	return CLUSTER_COLD_OK;
+}
+
 ClusterColdDetailV1
 cluster_cold_plan_relmap_from_recovery_wal_v1(ClusterColdPlanV1 *plan,
 	const ClusterWalSourceRef *sources, uint32 source_count, uint32 replay_count,
@@ -381,9 +389,7 @@ cluster_cold_plan_relmap_from_recovery_wal_v1(ClusterColdPlanV1 *plan,
 {
 	ClusterColdRelmapInputV1 *inputs;
 	ClusterRelmapRecoveryPins *pins;
-	Size bytes, permanent, remaining;
-	uint32 segments;
-	ClusterRelmapRecoverySegment **link;
+	Size bytes;
 	volatile ClusterColdDetailV1 detail = CLUSTER_COLD_STRUCTURAL_UNSUPPORTED;
 	if (!plan_valid(plan) || sources == NULL || wal == NULL || count == 0
 		|| count == UINT32_MAX || source_count != plan->participant_count
@@ -396,26 +402,12 @@ cluster_cold_plan_relmap_from_recovery_wal_v1(ClusterColdPlanV1 *plan,
 	plan->phase = COLD_PHASE_FAILED;
 	/* All permanent custody, scratch and copied declarations must fit before
 	 * any pin or file operation. The carrier stays attached on every failure. */
-	remaining = plan->memory_budget - Min(plan->memory_used, plan->memory_budget);
-	segments = (count - 1) / CLUSTER_RELMAP_RECOVERY_SEGMENT_ITEMS;
-	if (remaining < sizeof(*pins)
-		|| segments > (remaining - sizeof(*pins)) / sizeof(ClusterRelmapRecoverySegment))
-		return CLUSTER_COLD_CAPACITY;
-	permanent = sizeof(*pins) + (Size)segments * sizeof(ClusterRelmapRecoverySegment);
-	if (count > (remaining - permanent) / (sizeof(*inputs) + sizeof(ColdRelmapInput)))
-		return CLUSTER_COLD_CAPACITY;
+	detail = relmap_recovery_allocate(plan, count, sizeof(*inputs) + sizeof(ColdRelmapInput));
+	if (detail != CLUSTER_COLD_OK)
+		return detail;
+	detail = CLUSTER_COLD_STRUCTURAL_UNSUPPORTED;
+	pins = plan->relmap_recovery;
 	bytes = (Size)count * sizeof(*inputs);
-	pins = cold_plan_scratch(plan, sizeof(*pins), NULL);
-	if (pins == NULL) return CLUSTER_COLD_CAPACITY;
-	plan->relmap_recovery = pins;
-	pins->state = CLUSTER_RELMAP_RETENTION_BUILDING;
-	pins->expected = count;
-	link = &pins->segments;
-	for (uint32 i = 0; i < segments; ++i) {
-		*link = cold_plan_scratch(plan, sizeof(**link), NULL);
-		if (*link == NULL) return CLUSTER_COLD_CAPACITY;
-		link = &(*link)->next;
-	}
 	inputs = cold_plan_scratch(plan, bytes, NULL);
 	if (inputs == NULL) return CLUSTER_COLD_CAPACITY;
 	PG_TRY();
@@ -429,7 +421,7 @@ cluster_cold_plan_relmap_from_recovery_wal_v1(ClusterColdPlanV1 *plan,
 		}
 		for (uint32 i = 0; i < count && ok; ++i)
 			ok = wal[i].retention == NULL && wal[i].retention_lock == NULL
-				&& relmap_wal_input(plan, sources, replay_count, &wal[i], &inputs[i]);
+				&& cold_relmap_wal_input(plan, sources, replay_count, &wal[i], &inputs[i]);
 		if (ok) ok = cold_relmap_inputs_valid(plan, inputs, count) == CLUSTER_COLD_OK;
 		/* Restore the ENTIRE original batch before the first baseline I/O.
 		 * Partial or poisoned declarations never become staging authority. */

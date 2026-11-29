@@ -142,6 +142,12 @@ typedef struct ColdRelmapCreateChunk {
 	ColdRelmapCreateInput entries[COLD_RELMAP_CREATE_SEGMENT];
 } ColdRelmapCreateChunk;
 
+extern ClusterColdDetailV1 cold_relmap_retain_scanned_batch(ClusterColdTypedV1 *);
+extern bool cold_relmap_wal_input(const ClusterColdPlanV1 *, const ClusterWalSourceRef *,
+	uint32 replay_count, const ClusterColdRelmapWalV1 *, ClusterColdRelmapInputV1 *);
+extern ClusterColdDetailV1 cold_relmap_bind_scanned_update(ClusterColdPlanV1 *, uint32 participant,
+	const ClusterWalSourceRef *, XLogReaderState *, const ClusterColdRecordV1 *);
+
 /* Shared shape validation; caller has validated plan/count/storage. */
 extern ClusterColdDetailV1 cold_relmap_inputs_valid(const ClusterColdPlanV1 *plan,
 	const ClusterColdRelmapInputV1 *inputs, uint32 count);
@@ -303,6 +309,8 @@ struct ClusterColdPlanV1 {
 	bool relmap_failed;
 	/* Original allocation extent; checked before pending input traversal. */
 	uint32 relmap_input_capacity;
+	/* Borrow only during the ordinary ROOT scan. No reader or shared-table slot survives it. */
+	const ClusterColdTypedV1 *relmap_scan_owner;
 };
 
 static inline ColdRelmapCreateInput *

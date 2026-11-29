@@ -7,6 +7,8 @@ static unsigned registry_publishes, registry_locks, registry_releases, registry_
 static uint64 registry_count;
 static ClusterColdRelmapCreateExpectedV1 registry_entries[2];
 static ClusterControlRelmapReferenceV2 registry_reference;
+static uint32 registry_file_count;
+static ClusterRecoveryFileIdentityV2 registry_files[CLUSTER_RELMAP_RECOVERY_SEGMENT_ITEMS + 1];
 static unsigned registry_selection;
 bool cluster_cf_lock(LOCKMODE mode)
 {
@@ -98,12 +100,19 @@ ClusterControlNativeResultV2 cluster_control_native_files_publish_locked_v2(
 ClusterControlNativeResultV2 cluster_control_native_files_inventory_v2(Size budget,
 	ClusterControlNativeInventoryV2 **out)
 {
-	UT_ASSERT(registry_cf_held && *out == NULL && budget > sizeof(**out));
+	Size bytes = sizeof(**out) + registry_file_count * sizeof(registry_files[0]);
+
+	UT_ASSERT(registry_cf_held && *out == NULL && budget >= bytes);
 	/* Same explicit maximum as the real native inventory consumer. */
 	if (budget > CLUSTER_NATIVE_FILES_REGISTRY_BUDGET_V2)
 		return CLUSTER_NATIVE_FILES_CAPACITY_EXCEEDED_V2;
-	*out = palloc0(sizeof(**out));
-	(*out)->private_bytes = sizeof(**out);
+	*out = palloc0(bytes);
+	(*out)->private_bytes = bytes;
+	if (registry_file_count) {
+		memcpy(*out + 1, registry_files, bytes - sizeof(**out));
+		(*out)->files = (const ClusterRecoveryFileIdentityV2 *)(*out + 1);
+		(*out)->info.count = (*out)->info.capacity = registry_file_count;
+	}
 	(*out)->info.mode = CLUSTER_NATIVE_FILES_MANAGED_V2;
 	(*out)->info.table_generation = 17;
 	(*out)->info.startup_generation = 1;
