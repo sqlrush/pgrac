@@ -183,19 +183,9 @@ cluster_undo_redo_open_segment(uint8 instance, uint32 segment_id, const char *pa
 	if (fd >= 0 || errno != ENOENT || !create_if_missing)
 		return fd;
 
-	(void)segment_id; /* path already encodes it; arg kept for symmetry */
 	ensure_undo_instance_subdir(instance);
-	fd = BasicOpenFile(path, O_CREAT | O_RDWR | PG_BINARY);
-	if (fd < 0)
-		return fd;
-	if (ftruncate(fd, (off_t)UNDO_SEGMENT_SIZE_BYTES) != 0) {
-		int save = errno;
-
-		close(fd);
-		errno = save;
-		return -1;
-	}
-	return fd;
+	return cluster_undo_smgr_redo_create_segment(cluster_undo_recovery_intent_for_owner(instance),
+												 segment_id, instance, path);
 }
 
 

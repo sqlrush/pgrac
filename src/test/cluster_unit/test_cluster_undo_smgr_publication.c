@@ -134,6 +134,11 @@ static char publication_dir[MAXPGPATH];
 static bool basic_open_forced_error = false;
 static int fsync_calls = 0;
 static bool observe_file_writer;
+static bool redo_race_create;
+static int redo_failed_fd = -1;
+static bool redo_extend_error;
+static bool redo_throw_on_extend;
+static unsigned redo_extend_calls;
 static int fsync_fail_on_call = 0;
 static bool pwrite_forced_error = false;
 static bool pread_forced_error = false;
@@ -224,6 +229,15 @@ ExceptionalCondition(const char *conditionName, const char *fileName, int lineNu
 int
 BasicOpenFile(const char *fileName, int fileFlags)
 {
+	if (redo_race_create && (fileFlags & O_CREAT)) {
+		int winner;
+
+		redo_race_create = false;
+		winner = open(fileName, O_RDWR | O_CREAT | O_EXCL, 0600);
+		UT_ASSERT(winner >= 0);
+		UT_ASSERT_EQ(pwrite(winner, "winner", 6, 0), 6);
+		UT_ASSERT_EQ(close(winner), 0);
+	}
 	if (observe_file_writer && (fileFlags & O_CREAT))
 		UT_ASSERT_EQ(cluster_tt_inventory_cold_sequence(&observed_key), UINT64_MAX);
 	if (throw_on_open) {
@@ -286,6 +300,14 @@ test_product_ftruncate(int fd, off_t length)
 {
 	if (observe_file_writer)
 		UT_ASSERT_EQ(cluster_tt_inventory_cold_sequence(&observed_key), UINT64_MAX);
+	redo_extend_calls++;
+	if (redo_extend_error || redo_throw_on_extend) {
+		redo_failed_fd = fd;
+		if (redo_throw_on_extend)
+			siglongjmp(*PG_exception_stack, 1);
+		errno = EIO;
+		return -1;
+	}
 	return ftruncate(fd, length);
 }
 
@@ -395,6 +417,16 @@ test_lstat(const char *path, struct stat *st)
 #define pg_pread test_product_pread
 #define close test_product_close
 #include "../../backend/cluster/storage/cluster_undo_smgr.c"
+/* Exercise the actual redo opener with the existing directory prepared. */
+static ClusterUndoPathIntent redo_open_intent;
+static void
+ensure_undo_instance_subdir(uint8 owner)
+{
+	UT_ASSERT(owner >= 1);
+}
+#define cluster_undo_recovery_intent_for_owner(owner) redo_open_intent
+#include "test_cluster_undo_redo_open_native.inc"
+#undef cluster_undo_recovery_intent_for_owner
 #undef ftruncate
 #undef lstat
 #undef close
@@ -1488,6 +1520,140 @@ make_provision_image(uint32 segment, uint8 owner, PGAlignedBlock *page)
 	UT_ASSERT(cluster_undo_segment_header_seal(page->data));
 }
 
+UT_TEST(test_redo_first_touch_invalidates_detached_reads_before_creation)
+{
+	enum {
+		CREATE,
+		RECOVERY_CREATE,
+		EXTEND_ERROR,
+		EXISTING,
+		DELTA_MISSING,
+		OPEN_DENIED,
+		FOREIGN_COPY
+	};
+	for (int scenario = CREATE; scenario <= FOREIGN_COPY; scenario++) {
+		ClusterTTInventoryColdRead read = { 0 };
+		PGAlignedBlock copy;
+		char old_path[MAXPGPATH], target[MAXPGPATH];
+		bool mutates_local
+			= scenario == CREATE || scenario == RECOVERY_CREATE || scenario == EXTEND_ERROR;
+		uint8 owner = scenario == FOREIGN_COPY ? 2 : 1;
+		uint32 segment = owner == 2 ? CLUSTER_UNDO_SEGS_PER_INSTANCE + 1 : 2;
+		struct stat st;
+		int fd;
+		int saved_errno;
+
+		initialize_cold_inventory_file(old_path);
+		UT_ASSERT(cluster_undo_smgr_begin_cold_inventory(&observed_key.scope.root, 1,
+														 &observed_key.generation, &read));
+		UT_ASSERT(cluster_undo_smgr_read_block(observed_key.scope.root.intent, 1, 1, 0, copy.data));
+		redo_open_intent = owner == 2					 ? CLUSTER_UNDO_PATH_MATERIALIZED_LOCAL
+						   : scenario == RECOVERY_CREATE ? CLUSTER_UNDO_PATH_RECOVERY_SHARED
+														 : CLUSTER_UNDO_PATH_RUNTIME_SHARED;
+		UT_ASSERT_EQ(
+			cluster_undo_path_resolve(redo_open_intent, owner, segment, target, sizeof(target)), 0);
+		if (scenario == EXISTING)
+			write_segment_file(target, copy.data, UNDO_SEGMENT_SIZE_BYTES);
+		observe_file_writer = mutates_local;
+		redo_extend_error = scenario == EXTEND_ERROR;
+		basic_open_forced_error = scenario == OPEN_DENIED;
+		redo_extend_calls = 0;
+		fd = cluster_undo_redo_open_segment(owner, segment, target, scenario != DELTA_MISSING);
+		saved_errno = errno;
+		basic_open_forced_error = redo_extend_error = observe_file_writer = false;
+		if (scenario == EXTEND_ERROR) {
+			UT_ASSERT(redo_failed_fd >= 0);
+			UT_ASSERT_EQ(fcntl(redo_failed_fd, F_GETFD), -1);
+			UT_ASSERT_EQ(errno, EBADF);
+		}
+		if (scenario == EXTEND_ERROR || scenario == DELTA_MISSING || scenario == OPEN_DENIED) {
+			UT_ASSERT_EQ(fd, -1);
+			UT_ASSERT_EQ(saved_errno, scenario == EXTEND_ERROR	  ? EIO
+									  : scenario == DELTA_MISSING ? ENOENT
+																  : EACCES);
+		} else {
+			UT_ASSERT(fd >= 0);
+			UT_ASSERT_EQ(fstat(fd, &st), 0);
+			UT_ASSERT_EQ(st.st_size, UNDO_SEGMENT_SIZE_BYTES);
+			UT_ASSERT_EQ(close(fd), 0);
+		}
+		UT_ASSERT_EQ(redo_extend_calls, mutates_local || scenario == FOREIGN_COPY ? 1 : 0);
+		UT_ASSERT_EQ(cluster_undo_smgr_finish_cold_inventory(&read, &observed_key.scope.root,
+															 &observed_key.generation, &copy),
+					 !mutates_local);
+		UT_ASSERT(cluster_tt_inventory_cold_sequence(&observed_key) != UINT64_MAX);
+		cluster_undo_smgr_fd_cache_reset();
+		remove_if_present(target);
+		remove_if_present(old_path);
+	}
+}
+
+UT_TEST(test_redo_first_touch_rejects_path_change_and_retires_on_error)
+{
+	char old_path[MAXPGPATH], target[MAXPGPATH], changed[MAXPGPATH];
+	volatile bool caught = false;
+	uint64 sequence;
+	int fd;
+
+	initialize_cold_inventory_file(old_path);
+	sequence = cluster_tt_inventory_cold_sequence(&observed_key);
+	redo_open_intent = CLUSTER_UNDO_PATH_RUNTIME_SHARED;
+	UT_ASSERT_EQ(cluster_undo_path_resolve(redo_open_intent, 1, 2, target, sizeof(target)), 0);
+	snprintf(changed, sizeof(changed), "%s/changed.dat", publication_dir);
+	fd = cluster_undo_redo_open_segment(1, 2, changed, true);
+	UT_ASSERT_EQ(fd, -1);
+	if (fd >= 0)
+		close(fd);
+	UT_ASSERT_EQ(access(changed, F_OK), -1);
+	UT_ASSERT_EQ(access(target, F_OK), -1);
+	UT_ASSERT_EQ(cluster_tt_inventory_cold_sequence(&observed_key), sequence);
+
+	redo_failed_fd = -1;
+	redo_throw_on_extend = observe_file_writer = true;
+	PG_TRY();
+	{
+		(void)cluster_undo_redo_open_segment(1, 2, target, true);
+	}
+	PG_CATCH();
+	{
+		caught = true;
+	}
+	PG_END_TRY();
+	observe_file_writer = redo_throw_on_extend = false;
+	UT_ASSERT(caught);
+	UT_ASSERT(redo_failed_fd >= 0);
+	UT_ASSERT_EQ(fcntl(redo_failed_fd, F_GETFD), -1);
+	UT_ASSERT_EQ(errno, EBADF);
+	UT_ASSERT(cluster_tt_inventory_cold_sequence(&observed_key) != UINT64_MAX);
+	UT_ASSERT(cluster_tt_inventory_cold_sequence(&observed_key) != sequence);
+	cluster_undo_smgr_fd_cache_reset();
+	remove_if_present(changed);
+	remove_if_present(target);
+	remove_if_present(old_path);
+}
+
+UT_TEST(test_redo_first_touch_leaves_concurrent_creator_file_intact)
+{
+	char path[MAXPGPATH], bytes[6];
+	struct stat st;
+	int fd;
+
+	redo_open_intent = CLUSTER_UNDO_PATH_RECOVERY_SHARED;
+	UT_ASSERT_EQ(cluster_undo_path_resolve(redo_open_intent, 1, 2, path, sizeof(path)), 0);
+	redo_race_create = true;
+	redo_extend_calls = 0;
+	fd = cluster_undo_redo_open_segment(1, 2, path, true);
+	UT_ASSERT(!redo_race_create);
+	UT_ASSERT(fd >= 0);
+	UT_ASSERT_EQ(fstat(fd, &st), 0);
+	UT_ASSERT_EQ(st.st_size, sizeof(bytes));
+	UT_ASSERT_EQ(pread(fd, bytes, sizeof(bytes), 0), sizeof(bytes));
+	UT_ASSERT_EQ(memcmp(bytes, "winner", sizeof(bytes)), 0);
+	UT_ASSERT_EQ(redo_extend_calls, 0);
+	UT_ASSERT_EQ(close(fd), 0);
+	remove_if_present(path);
+}
+
 /* A file operation on segment 2 must invalidate an outstanding cold read on
  * segment 1, even when both its descriptor and inode remain unchanged. */
 UT_TEST(test_segment_file_writers_invalidate_detached_reads)
@@ -2237,7 +2403,10 @@ main(void)
 
 	UT_ASSERT_NOT_NULL(mkdtemp(template));
 	strlcpy(publication_dir, template, sizeof(publication_dir));
-	UT_PLAN(46);
+	UT_PLAN(49);
+	UT_RUN(test_redo_first_touch_rejects_path_change_and_retires_on_error);
+	UT_RUN(test_redo_first_touch_invalidates_detached_reads_before_creation);
+	UT_RUN(test_redo_first_touch_leaves_concurrent_creator_file_intact);
 	UT_RUN(test_provision_owner_holds_inventory_until_resident_install);
 	UT_RUN(test_segment_file_writers_invalidate_detached_reads);
 	UT_RUN(test_cold_inventory_repairs_an_unverified_staged_file);

@@ -546,6 +546,57 @@ header_inventory_begin(ClusterUndoPathIntent intent, uint32 segment_id, uint8 ow
 	header_inventory_register(&key, writer);
 }
 
+int
+cluster_undo_smgr_redo_create_segment(ClusterUndoPathIntent intent, uint32 segment_id,
+									  uint8 owner_instance, const char *expected_path)
+{
+	ClusterTTInventoryFlush writer = { 0 };
+	char path[MAXPGPATH];
+	volatile int fd = -1;
+	volatile bool ready = false;
+
+	if (expected_path == NULL || owner_instance == 0 || owner_instance > UNDO_OWNER_INSTANCE_MAX
+		|| segment_id == 0
+		|| (segment_id - 1) / CLUSTER_UNDO_SEGS_PER_INSTANCE + 1 != owner_instance
+		|| (intent != CLUSTER_UNDO_PATH_RECOVERY_SHARED
+			&& intent != cluster_undo_intent_for_owner(owner_instance))) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (cluster_undo_path_resolve(intent, owner_instance, segment_id, path, sizeof(path)) != 0
+		|| strcmp(path, expected_path) != 0) {
+		errno = ESTALE;
+		return -1;
+	}
+
+	/* Creating the directory entry changes the inventory before the resize. */
+	header_inventory_begin(intent, segment_id, owner_instance, &writer);
+	PG_TRY();
+	{
+		fd = BasicOpenFile(path, O_CREAT | O_EXCL | O_RDWR | PG_BINARY);
+		if (fd >= 0)
+			ready = ftruncate(fd, (off_t)UNDO_SEGMENT_SIZE_BYTES) == 0;
+		else if (errno == EEXIST) {
+			/* Another creator won after redo's first open. Use its file as-is. */
+			fd = BasicOpenFile(path, O_RDWR | PG_BINARY);
+			ready = fd >= 0;
+		}
+	}
+	PG_FINALLY();
+	{
+		int saved_errno = errno;
+
+		if (fd >= 0 && !ready) {
+			(void)close(fd);
+			fd = -1;
+		}
+		header_inventory_end(&writer);
+		errno = saved_errno;
+	}
+	PG_END_TRY();
+	return fd;
+}
+
 /* The shared file must be identifiable and full-sized before block-zero I/O
  * can change it. Other physical routes retain their own checks. */
 typedef enum HeaderFileStatus {

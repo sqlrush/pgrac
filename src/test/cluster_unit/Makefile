@@ -6977,6 +6977,7 @@ clean distclean maintainer-clean:
 	rm -f test_cluster_ko_raw_io.inc test_cluster_ko_raw_consumers.inc
 	rm -f test_cluster_space_extend.inc test_cluster_space_extend_finish.inc test_cluster_space_extend_resize.inc test_cluster_space_extend_zero.inc test_cluster_space_extend_handoff.inc
 	rm -f test_cluster_undo_producer_owner.inc test_cluster_undo_block_native.inc
+	rm -f test_cluster_undo_redo_open_native.inc test_cluster_undo_redo_open_native.inc.tmp
 	rm -f test_cluster_undo_lifecycle_native.inc test_cluster_undo_header_identity.inc
 	rm -f test_cluster_undo_bind_native.inc test_cluster_undo_tt_transition.inc
 	rm -f test_cluster_undo_path_native.inc test_cluster_undo_fd_native.inc test_cluster_undo_dir_native.inc
@@ -10373,9 +10374,14 @@ test_cluster_smgr_inventory_slot.o: $(top_srcdir)/src/backend/cluster/cluster_tt
 		$(top_srcdir)/src/include/cluster/cluster_undo_segment.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
 
+test_cluster_undo_redo_open_native.inc: $(top_srcdir)/src/backend/cluster/storage/cluster_undo_xlog.c Makefile
+	awk '/^cluster_undo_redo_open_segment\(/ { print "static int"; emit=1; found++ } \
+	     emit { print } /^}/ { emit=0 } END { if (found != 1 || emit) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
 # Spec 8.4A P3 first publication: the fixture includes the real smgr source
 # and runs typed final-path/no-replace behavior against a private temp dir.
-test_cluster_undo_smgr_publication: test_cluster_undo_smgr_publication.c unit_test.h \
+test_cluster_undo_smgr_publication: test_cluster_undo_smgr_publication.c unit_test.h test_cluster_undo_redo_open_native.inc \
 		$(top_srcdir)/src/backend/cluster/storage/cluster_undo_smgr.c \
 		$(top_srcdir)/src/include/cluster/cluster_undo_smgr.h test_cluster_smgr_inventory_slot.o \
 		$(CLUSTER_UNDO_ROOT_DESCRIPTOR_O) cluster_unit_page_checksum.o
