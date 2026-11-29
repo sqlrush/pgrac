@@ -88,6 +88,16 @@ extern void cluster_undo_smgr_finish_inventory_header(ClusterTTInventoryFlush *f
 													  const ClusterUndoBlock0Generation *generation,
 													  const PGAlignedBlock *resident);
 
+/* Keep one zero-initialized handle through redo file changes and directory
+ * sync. Existing files acquire a writer only at an admitted mutation. Finish
+ * with cluster_undo_smgr_finish_inventory_header and no resident image. */
+extern int cluster_undo_smgr_redo_open_lifecycle(ClusterUndoPathIntent intent, uint32 segment_id,
+												 uint8 owner_instance, const char *path,
+												 ClusterTTInventoryFlush *writer);
+extern void cluster_undo_smgr_begin_redo_header(ClusterUndoPathIntent intent, uint32 segment_id,
+												uint8 owner_instance,
+												ClusterTTInventoryFlush *writer);
+
 /* A zero-initialized owner holds the writer across the return to install
  * the resident page. Finish with a NULL image on every exit: a competing
  * publisher can own the final name. With NULL, storage retires the writer. */

@@ -12,6 +12,7 @@
 
 #include "cluster/cluster_side_undo.h"
 #include "cluster/cluster_tt_durable.h"
+#include "cluster/cluster_tt_inventory.h"
 #include "cluster/cluster_uba.h"
 #include "cluster/cluster_undo_segment.h"
 #include "cluster/cluster_undo_segment_init.h"
@@ -37,6 +38,18 @@ static size_t last_write_length;
 static bool header_locked;
 static uint32 header_locks, header_unlocks;
 static jmp_buf panic_jump;
+
+sigjmp_buf *PG_exception_stack;
+ErrorContextCallback *error_context_stack;
+void
+pg_re_throw(void)
+{
+	if (PG_exception_stack != NULL)
+		siglongjmp(*PG_exception_stack, 1);
+	if (expect_panic)
+		longjmp(panic_jump, 1);
+	abort();
+}
 
 bool
 cluster_undo_block0_header_write_lock(uint32 segment, uint8 owner, uint32 *acquired)
@@ -182,12 +195,13 @@ fixture_dir_sync(const char *path, bool isdir)
 }
 
 #undef ereport
-#define ereport(level_, rest_)                                                                     \
-	do {                                                                                           \
-		if (expect_panic)                                                                          \
-			longjmp(panic_jump, 1);                                                                \
-		abort();                                                                                   \
-	} while (0)
+#define ereport(level_, rest_) pg_re_throw()
+/* This byte-level fixture supplies the existing FD. The storage publication
+ * fixture runs the same lifecycle entry against real files and the inventory. */
+#define cluster_undo_smgr_redo_open_lifecycle(intent_, seg_, owner_, path_, writer_)               \
+	fixture_open(path_, O_RDWR)
+#define cluster_undo_smgr_begin_redo_header(intent_, seg_, owner_, writer_) ((void)(writer_))
+#define cluster_undo_smgr_finish_inventory_header(writer_, root_, gen_, page_) ((void)(writer_))
 #define build_undo_segment_path fixture_path
 #define cluster_undo_recovery_intent_for_owner(instance_) CLUSTER_UNDO_PATH_RECOVERY_SHARED
 #define ensure_undo_instance_subdir(instance_) (mkdirs++)
@@ -237,19 +251,8 @@ apply_record(uint8 opcode, void *data, uint32 length)
 			longjmp(panic_jump, 1);
 		abort();
 	}
-	switch (opcode) {
-	case XLOG_UNDO_SEGMENT_INIT:
-		cluster_undo_redo_segment_init(&decoded, (const uint8 *)data + decoded.payload_offset);
-		break;
-	case XLOG_UNDO_SEGMENT_REUSE:
-		cluster_undo_redo_segment_reuse(&decoded, (const uint8 *)data + decoded.payload_offset);
-		break;
-	case XLOG_UNDO_SEGMENT_RECYCLE:
-		cluster_undo_redo_segment_recycle(&decoded);
-		break;
-	default:
-		abort();
-	}
+	cluster_undo_redo_segment_lifecycle(
+		&decoded, decoded.has_payload ? (const uint8 *)data + decoded.payload_offset : NULL);
 }
 
 UT_TEST(test_private_tt_header_sequence_and_unrelated_bytes)

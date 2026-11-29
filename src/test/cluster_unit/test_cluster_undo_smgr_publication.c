@@ -15,6 +15,8 @@
 #include <unistd.h>
 
 #include "cluster/cluster_undo_smgr.h"
+#include "cluster/cluster_side_undo.h"
+#include "cluster/storage/cluster_undo_xlog.h"
 #include "cluster/storage/cluster_undo_alloc.h"
 #include "cluster/cluster_undo_capacity.h"
 #include "cluster/cluster_tt_inventory.h"
@@ -314,6 +316,8 @@ test_product_ftruncate(int fd, off_t length)
 static ssize_t
 test_product_pwrite(int fd, const void *buf, size_t nbytes, off_t offset)
 {
+	if (observe_file_writer)
+		UT_ASSERT_EQ(cluster_tt_inventory_cold_sequence(&observed_key), UINT64_MAX);
 	if (observe_header_io)
 		check_staged_slot(false);
 	if (capacity_test_attached) {
@@ -426,6 +430,33 @@ ensure_undo_instance_subdir(uint8 owner)
 }
 #define cluster_undo_recovery_intent_for_owner(owner) redo_open_intent
 #include "test_cluster_undo_redo_open_native.inc"
+static unsigned lifecycle_applies, lifecycle_skips;
+static void
+test_redo_sync_directory(const char *path, bool is_dir)
+{
+	int fd = open(path, O_RDONLY);
+	UT_ASSERT(is_dir);
+	UT_ASSERT_EQ(strcmp(path, publication_dir), 0);
+	UT_ASSERT(fd >= 0);
+	if (pg_fsync(fd) != 0) {
+		(void)close(fd);
+		pg_re_throw();
+	}
+	UT_ASSERT_EQ(close(fd), 0);
+}
+#define build_undo_segment_path cluster_undo_path_resolve
+#define fsync_fname test_redo_sync_directory
+#define cluster_vis_bump_recovery_undo_redo_applies() (lifecycle_applies++)
+#define cluster_vis_bump_recovery_undo_redo_skips() (lifecycle_skips++)
+#pragma push_macro("ereport")
+#undef ereport
+#define ereport(level, rest) siglongjmp(*PG_exception_stack, 1)
+#include "test_cluster_undo_lifecycle_native.inc"
+#pragma pop_macro("ereport")
+#undef fsync_fname
+#undef build_undo_segment_path
+#undef cluster_vis_bump_recovery_undo_redo_applies
+#undef cluster_vis_bump_recovery_undo_redo_skips
 #undef cluster_undo_recovery_intent_for_owner
 #undef ftruncate
 #undef lstat
@@ -1520,6 +1551,115 @@ make_provision_image(uint32 segment, uint8 owner, PGAlignedBlock *page)
 	UT_ASSERT(cluster_undo_segment_header_seal(page->data));
 }
 
+/* Use the same held segment-1 read across mutations on segment 2. Also
+ * stage slot 0 of an existing target to distinguish global invalidation
+ * from actually removing the target's stale candidate. */
+UT_TEST(test_redo_segment_lifecycle_brackets_file_changes)
+{
+	enum { NEW_FILE, EXISTING, STALE, BAD_SOURCE, FILE_SYNC_ERROR, DIR_SYNC_ERROR };
+	static const struct {
+		uint8 opcode;
+		int condition;
+	} cases[] = { { XLOG_UNDO_SEGMENT_INIT, NEW_FILE },
+				  { XLOG_UNDO_SEGMENT_INIT, EXISTING },
+				  { XLOG_UNDO_SEGMENT_REUSE, NEW_FILE },
+				  { XLOG_UNDO_SEGMENT_REUSE, EXISTING },
+				  { XLOG_UNDO_SEGMENT_RECYCLE, EXISTING },
+				  { XLOG_UNDO_SEGMENT_RECYCLE, STALE },
+				  { XLOG_UNDO_SEGMENT_REUSE, STALE },
+				  { XLOG_UNDO_SEGMENT_INIT, BAD_SOURCE },
+				  { XLOG_UNDO_SEGMENT_RECYCLE, FILE_SYNC_ERROR },
+				  { XLOG_UNDO_SEGMENT_REUSE, DIR_SYNC_ERROR } };
+
+	for (size_t i = 0; i < lengthof(cases); i++) {
+		int condition = cases[i].condition;
+		bool present = condition != NEW_FILE && condition != BAD_SOURCE;
+		bool skip = condition == STALE;
+		bool mutate = !skip && condition != BAD_SOURCE;
+		bool refused = condition == BAD_SOURCE || condition == FILE_SYNC_ERROR
+					   || condition == DIR_SYNC_ERROR;
+		ClusterUndoDecoded op = { .instance = 1, .segment_id = 2, .opcode = cases[i].opcode };
+		ClusterTTInventoryColdRead read = { 0 };
+		ClusterTTInventoryImageKey target_key = { 0 };
+		PGAlignedBlock copy, source, prior;
+		char old_path[MAXPGPATH], target[MAXPGPATH];
+		volatile bool caught = false;
+
+		if (op.opcode == XLOG_UNDO_SEGMENT_RECYCLE) {
+			op.kind = CLUSTER_UNDO_KIND_SEGMENT_RECYCLE;
+			op.old_state = SEGMENT_COMMITTED;
+			op.new_state = SEGMENT_RECYCLABLE;
+		} else {
+			op.kind = op.opcode == XLOG_UNDO_SEGMENT_REUSE ? CLUSTER_UNDO_KIND_SEGMENT_REUSE
+														   : CLUSTER_UNDO_KIND_SEGMENT_INIT;
+			op.new_generation = op.opcode == XLOG_UNDO_SEGMENT_REUSE ? 1 : 0;
+			op.has_payload = op.has_fpi = true;
+			op.payload_length = BLCKSZ;
+		}
+		initialize_cold_inventory_file(old_path);
+		redo_open_intent = CLUSTER_UNDO_PATH_RUNTIME_SHARED;
+		UT_ASSERT_EQ(cluster_undo_path_resolve(redo_open_intent, 1, 2, target, sizeof(target)), 0);
+		cluster_undo_segment_make_header_bytes(2, 1, source.data);
+		((UndoSegmentHeaderData *)source.data)->wrap_count
+			= condition == BAD_SOURCE ? 9 : op.new_generation;
+		if (present) {
+			ClusterTTInventoryWrite writer = { 0 };
+			int fd;
+
+			initialize_inventory_segment(2, &target_key, &prior, target);
+			((UndoSegmentHeaderData *)prior.data)->segment_state = SEGMENT_COMMITTED;
+			target_key.generation.value = ((UndoSegmentHeaderData *)prior.data)->wrap_count
+				= skip ? 2 : 0;
+			UT_ASSERT(cluster_undo_segment_header_seal(prior.data));
+			fd = open(target, O_RDWR);
+			UT_ASSERT(fd >= 0);
+			UT_ASSERT_EQ(pwrite(fd, prior.data, BLCKSZ, 0), BLCKSZ);
+			UT_ASSERT_EQ(close(fd), 0);
+			UT_ASSERT(cluster_tt_inventory_begin(&target_key, &writer));
+			UT_ASSERT(cluster_tt_inventory_finish(&writer, &target_key, &prior));
+		}
+		UT_ASSERT(cluster_undo_smgr_begin_cold_inventory(&observed_key.scope.root, 1,
+														 &observed_key.generation, &read));
+		UT_ASSERT(cluster_undo_smgr_read_block(observed_key.scope.root.intent, 1, 1, 0, copy.data));
+		lifecycle_applies = lifecycle_skips = 0;
+		observe_file_writer = mutate;
+		if (condition == FILE_SYNC_ERROR)
+			fsync_fail_on_call = fsync_calls + 1;
+		if (condition == DIR_SYNC_ERROR)
+			fsync_fail_on_call = fsync_calls + 2;
+		PG_TRY();
+		{
+			cluster_undo_redo_segment_lifecycle(&op,
+												op.has_payload ? (const uint8 *)source.data : NULL);
+		}
+		PG_CATCH();
+		{
+			caught = true;
+		}
+		PG_END_TRY();
+		observe_file_writer = false;
+		fsync_fail_on_call = 0;
+		UT_ASSERT_EQ(caught, refused);
+		UT_ASSERT_EQ(lifecycle_applies, !refused && !skip);
+		UT_ASSERT_EQ(lifecycle_skips, skip);
+		UT_ASSERT_EQ(cluster_undo_smgr_finish_cold_inventory(&read, &observed_key.scope.root,
+															 &observed_key.generation, &copy),
+					 !mutate);
+		UT_ASSERT(cluster_tt_inventory_cold_sequence(&observed_key) != UINT64_MAX);
+		if (present) {
+			TTSlot slot;
+			uint64 sequence;
+			UT_ASSERT_EQ(cluster_tt_inventory_candidate(&target_key, 0, 701, &slot, &sequence),
+						 skip);
+		}
+		if (condition == BAD_SOURCE)
+			UT_ASSERT_EQ(access(target, F_OK), -1);
+		cluster_undo_smgr_fd_cache_reset();
+		remove_if_present(target);
+		remove_if_present(old_path);
+	}
+}
+
 UT_TEST(test_redo_first_touch_invalidates_detached_reads_before_creation)
 {
 	enum {
@@ -2403,7 +2543,8 @@ main(void)
 
 	UT_ASSERT_NOT_NULL(mkdtemp(template));
 	strlcpy(publication_dir, template, sizeof(publication_dir));
-	UT_PLAN(49);
+	UT_PLAN(50);
+	UT_RUN(test_redo_segment_lifecycle_brackets_file_changes);
 	UT_RUN(test_redo_first_touch_rejects_path_change_and_retires_on_error);
 	UT_RUN(test_redo_first_touch_invalidates_detached_reads_before_creation);
 	UT_RUN(test_redo_first_touch_leaves_concurrent_creator_file_intact);

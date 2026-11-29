@@ -4604,8 +4604,8 @@ test_cluster_undo_block_native.inc: $(top_srcdir)/src/backend/cluster/storage/cl
 	mv $@.tmp $@
 
 test_cluster_undo_lifecycle_native.inc: $(top_srcdir)/src/backend/cluster/storage/cluster_undo_xlog.c Makefile
-	awk '/^cluster_undo_redo_segment_(init|recycle|reuse)\(/ { print "static void"; emit=1; found++ } \
-	     emit { print } /^}/ { emit=0 } END { if (found != 3) exit 1 }' $< > $@.tmp
+	awk '/^cluster_undo_redo_segment_(init|recycle|reuse|lifecycle)\(/ { print "static void"; emit=1; found++ } \
+	     emit { print } /^}/ { emit=0 } END { if (found != 4) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
 test_cluster_undo_bind_native.inc: $(top_srcdir)/src/backend/cluster/storage/cluster_undo_xlog.c Makefile
@@ -10381,12 +10381,15 @@ test_cluster_undo_redo_open_native.inc: $(top_srcdir)/src/backend/cluster/storag
 
 # Spec 8.4A P3 first publication: the fixture includes the real smgr source
 # and runs typed final-path/no-replace behavior against a private temp dir.
-test_cluster_undo_smgr_publication: test_cluster_undo_smgr_publication.c unit_test.h test_cluster_undo_redo_open_native.inc \
+test_cluster_undo_smgr_publication: test_cluster_undo_smgr_publication.c unit_test.h \
+		test_cluster_undo_redo_open_native.inc test_cluster_undo_lifecycle_native.inc \
 		$(top_srcdir)/src/backend/cluster/storage/cluster_undo_smgr.c \
 		$(top_srcdir)/src/include/cluster/cluster_undo_smgr.h test_cluster_smgr_inventory_slot.o \
-		$(CLUSTER_UNDO_ROOT_DESCRIPTOR_O) cluster_unit_page_checksum.o
+		$(CLUSTER_UNDO_ROOT_DESCRIPTOR_O) cluster_unit_page_checksum.o \
+		test_cluster_side_xact_undo_product.o $(CLUSTER_SIDE_ROUTE_O) $(CLUSTER_RF_ROUTE_O)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
 		test_cluster_smgr_inventory_slot.o $(CLUSTER_UNDO_ROOT_DESCRIPTOR_O) cluster_unit_page_checksum.o \
+		test_cluster_side_xact_undo_product.o $(CLUSTER_SIDE_ROUTE_O) $(CLUSTER_RF_ROUTE_O) \
 		$(CLUSTER_UNDO_TEST_GC_SECTIONS) \
 		$(top_builddir)/src/common/libpgcommon_srv.a \
 		$(CLUSTER_UNIT_PORT_LIBS) -o $@

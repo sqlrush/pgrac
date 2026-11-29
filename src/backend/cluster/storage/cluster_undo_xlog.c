@@ -35,6 +35,7 @@
  */
 #include "postgres.h"
 #include "cluster/cluster_undo_recovery.h"
+#include "cluster/cluster_tt_inventory.h"
 #include "cluster/cluster_undo_segment_init.h"
 #include "cluster/storage/cluster_undo_block0.h"
 
@@ -738,8 +739,10 @@ cluster_undo_emit_block_write_multi(uint8 instance, uint32 segment_id, uint32 bl
  *   Errors promote to PANIC per the standard recovery contract.
  */
 static void
-cluster_undo_redo_segment_init(const ClusterUndoDecoded *decoded, const uint8 *payload)
+cluster_undo_redo_segment_init(const ClusterUndoDecoded *decoded, const uint8 *payload,
+							   ClusterTTInventoryFlush *writer)
 {
+	ClusterUndoPathIntent intent = cluster_undo_recovery_intent_for_owner(decoded->instance);
 	PGAlignedBlock prepared;
 	char path[MAXPGPATH];
 	int fd;
@@ -753,8 +756,7 @@ cluster_undo_redo_segment_init(const ClusterUndoDecoded *decoded, const uint8 *p
 						errmsg("invalid typed undo segment initialization image")));
 	if (!cluster_undo_segment_header_seal(prepared.data))
 		ereport(PANIC, (errmsg("could not checksum undo segment initialization image")));
-	if (build_undo_segment_path(cluster_undo_recovery_intent_for_owner(decoded->instance),
-								decoded->instance, decoded->segment_id, path, sizeof(path))
+	if (build_undo_segment_path(intent, decoded->instance, decoded->segment_id, path, sizeof(path))
 		!= 0)
 		ereport(PANIC, (errmsg("undo segment path too long: instance=%u seg=%u", decoded->instance,
 							   decoded->segment_id)));
@@ -763,7 +765,8 @@ cluster_undo_redo_segment_init(const ClusterUndoDecoded *decoded, const uint8 *p
 	ensure_undo_instance_subdir(decoded->instance);
 
 	/* Step 2: open the segment file, creating if missing. */
-	fd = BasicOpenFile(path, O_CREAT | O_RDWR | PG_BINARY);
+	fd = cluster_undo_smgr_redo_open_lifecycle(intent, decoded->segment_id, decoded->instance, path,
+											   writer);
 	/* The standalone native-header fixture supplies a fixed valid fd. */
 	// cppcheck-suppress knownConditionTrueFalse
 	if (fd < 0)
@@ -784,6 +787,7 @@ cluster_undo_redo_segment_init(const ClusterUndoDecoded *decoded, const uint8 *p
 	 * bytes are sparse zeros until the allocator path writes real undo
 	 * records (deferred to feature-117).
 	 */
+	cluster_undo_smgr_begin_redo_header(intent, decoded->segment_id, decoded->instance, writer);
 	if (ftruncate(fd, (off_t)UNDO_SEGMENT_SIZE_BYTES) != 0) {
 		int save_errno = errno;
 
@@ -1390,8 +1394,10 @@ cluster_undo_redo_tt_ctrc_release(const ClusterUndoDecoded *decoded)
  *     same gen, illegal state -> PANIC.
  */
 static void
-cluster_undo_redo_segment_recycle(const ClusterUndoDecoded *decoded)
+cluster_undo_redo_segment_recycle(const ClusterUndoDecoded *decoded,
+								  ClusterTTInventoryFlush *writer)
 {
+	ClusterUndoPathIntent intent = cluster_undo_recovery_intent_for_owner(decoded->instance);
 	char path[MAXPGPATH];
 	int fd;
 	uint32 acquired_slot = UINT32_MAX;
@@ -1399,8 +1405,7 @@ cluster_undo_redo_segment_recycle(const ClusterUndoDecoded *decoded)
 	ClusterUndoHeaderPrepareResultV1 decision;
 	ssize_t nread;
 
-	if (build_undo_segment_path(cluster_undo_recovery_intent_for_owner(decoded->instance),
-								decoded->instance, decoded->segment_id, path, sizeof(path))
+	if (build_undo_segment_path(intent, decoded->instance, decoded->segment_id, path, sizeof(path))
 		!= 0)
 		ereport(PANIC, (errmsg("undo segment path too long: instance=%u seg=%u", decoded->instance,
 							   decoded->segment_id)));
@@ -1449,6 +1454,7 @@ cluster_undo_redo_segment_recycle(const ClusterUndoDecoded *decoded)
 			close(fd);
 			ereport(PANIC, (errmsg("could not checksum recycle redo header")));
 		}
+		cluster_undo_smgr_begin_redo_header(intent, decoded->segment_id, decoded->instance, writer);
 		written = pg_pwrite(fd, blockbuf.data, BLCKSZ, 0);
 
 		if (written != BLCKSZ || pg_fsync(fd) != 0) {
@@ -1482,8 +1488,10 @@ cluster_undo_redo_segment_recycle(const ClusterUndoDecoded *decoded)
  *   vanished.  Generation decision via the header-inline pure table.
  */
 static void
-cluster_undo_redo_segment_reuse(const ClusterUndoDecoded *decoded, const uint8 *payload)
+cluster_undo_redo_segment_reuse(const ClusterUndoDecoded *decoded, const uint8 *payload,
+								ClusterTTInventoryFlush *writer)
 {
+	ClusterUndoPathIntent intent = cluster_undo_recovery_intent_for_owner(decoded->instance);
 	char path[MAXPGPATH];
 	int fd;
 	uint32 acquired_slot = UINT32_MAX;
@@ -1498,13 +1506,13 @@ cluster_undo_redo_segment_reuse(const ClusterUndoDecoded *decoded, const uint8 *
 		!= CLUSTER_UNDO_HEADER_APPLY)
 		ereport(PANIC, (errcode(ERRCODE_DATA_CORRUPTED),
 						errmsg("invalid typed undo segment reuse image")));
-	if (build_undo_segment_path(cluster_undo_recovery_intent_for_owner(decoded->instance),
-								decoded->instance, decoded->segment_id, path, sizeof(path))
+	if (build_undo_segment_path(intent, decoded->instance, decoded->segment_id, path, sizeof(path))
 		!= 0)
 		ereport(PANIC, (errmsg("undo segment path too long: instance=%u seg=%u", decoded->instance,
 							   decoded->segment_id)));
 	ensure_undo_instance_subdir(decoded->instance);
-	fd = BasicOpenFile(path, O_RDWR | O_CREAT | PG_BINARY);
+	fd = cluster_undo_smgr_redo_open_lifecycle(intent, decoded->segment_id, decoded->instance, path,
+											   writer);
 	/* The standalone native-header fixture supplies a fixed valid fd. */
 	// cppcheck-suppress knownConditionTrueFalse
 	if (fd < 0)
@@ -1533,6 +1541,7 @@ cluster_undo_redo_segment_reuse(const ClusterUndoDecoded *decoded, const uint8 *
 	if (decision == CLUSTER_UNDO_HEADER_APPLY) {
 		ssize_t written;
 
+		cluster_undo_smgr_begin_redo_header(intent, decoded->segment_id, decoded->instance, writer);
 		if (ftruncate(fd, (off_t)UNDO_SEGMENT_SIZE_BYTES) != 0) {
 			int save_errno = errno;
 
@@ -1575,6 +1584,37 @@ cluster_undo_redo_segment_reuse(const ClusterUndoDecoded *decoded, const uint8 *
 		cluster_vis_bump_recovery_undo_redo_skips();
 }
 
+
+/* One inventory registration spans creation, block zero, and the original
+ * durability checks. A stale record for a file found on first open does not register. */
+static void
+cluster_undo_redo_segment_lifecycle(const ClusterUndoDecoded *decoded, const uint8 *payload)
+{
+	volatile ClusterTTInventoryFlush writer = { 0 };
+	ClusterTTInventoryFlush *handle = (ClusterTTInventoryFlush *)&writer;
+
+	PG_TRY();
+	{
+		switch (decoded->kind) {
+		case CLUSTER_UNDO_KIND_SEGMENT_INIT:
+			cluster_undo_redo_segment_init(decoded, payload, handle);
+			break;
+		case CLUSTER_UNDO_KIND_SEGMENT_REUSE:
+			cluster_undo_redo_segment_reuse(decoded, payload, handle);
+			break;
+		case CLUSTER_UNDO_KIND_SEGMENT_RECYCLE:
+			cluster_undo_redo_segment_recycle(decoded, handle);
+			break;
+		default:
+			elog(PANIC, "unexpected undo lifecycle record kind %d", (int)decoded->kind);
+		}
+	}
+	PG_FINALLY();
+	{
+		cluster_undo_smgr_finish_inventory_header(handle, NULL, NULL, NULL);
+	}
+	PG_END_TRY();
+}
 
 /*
  * Native physical I/O consumes the same decoded block operation used by typed
@@ -1702,8 +1742,12 @@ cluster_undo_redo(XLogReaderState *record)
 
 	switch (info) {
 	case XLOG_UNDO_SEGMENT_INIT:
-		cluster_undo_redo_segment_init(&decoded, (const uint8 *)XLogRecGetData(record)
-													 + decoded.payload_offset);
+	case XLOG_UNDO_SEGMENT_REUSE:
+	case XLOG_UNDO_SEGMENT_RECYCLE:
+		cluster_undo_redo_segment_lifecycle(&decoded, decoded.has_payload
+														  ? (const uint8 *)XLogRecGetData(record)
+																+ decoded.payload_offset
+														  : NULL);
 		break;
 	case XLOG_UNDO_TT_SLOT_BIND:
 		cluster_tt_durable_redo_bind_slot(decoded.instance, decoded.segment_id,
@@ -1715,13 +1759,6 @@ cluster_undo_redo(XLogReaderState *record)
 		break;
 	case XLOG_UNDO_TT_SLOT_ABORT:
 		cluster_undo_redo_tt_slot_abort(&decoded);
-		break;
-	case XLOG_UNDO_SEGMENT_RECYCLE:
-		cluster_undo_redo_segment_recycle(&decoded);
-		break;
-	case XLOG_UNDO_SEGMENT_REUSE:
-		cluster_undo_redo_segment_reuse(&decoded, (const uint8 *)XLogRecGetData(record)
-													  + decoded.payload_offset);
 		break;
 	case XLOG_UNDO_BLOCK_WRITE:
 	case XLOG_UNDO_BLOCK_WRITE_MULTI:

@@ -546,15 +546,16 @@ header_inventory_begin(ClusterUndoPathIntent intent, uint32 segment_id, uint8 ow
 	header_inventory_register(&key, writer);
 }
 
-int
-cluster_undo_smgr_redo_create_segment(ClusterUndoPathIntent intent, uint32 segment_id,
-									  uint8 owner_instance, const char *expected_path)
+/* Validate the original WAL-selected name before creating an empty file.
+ * A competing creator retains its file and its original length. */
+static int
+redo_create_file(ClusterUndoPathIntent intent, uint32 segment_id, uint8 owner_instance,
+				 const char *expected_path, ClusterTTInventoryFlush *writer, bool *created)
 {
-	ClusterTTInventoryFlush writer = { 0 };
 	char path[MAXPGPATH];
-	volatile int fd = -1;
-	volatile bool ready = false;
+	int fd;
 
+	*created = false;
 	if (expected_path == NULL || owner_instance == 0 || owner_instance > UNDO_OWNER_INSTANCE_MAX
 		|| segment_id == 0
 		|| (segment_id - 1) / CLUSTER_UNDO_SEGS_PER_INSTANCE + 1 != owner_instance
@@ -569,18 +570,55 @@ cluster_undo_smgr_redo_create_segment(ClusterUndoPathIntent intent, uint32 segme
 		return -1;
 	}
 
-	/* Creating the directory entry changes the inventory before the resize. */
-	header_inventory_begin(intent, segment_id, owner_instance, &writer);
+	header_inventory_begin(intent, segment_id, owner_instance, writer);
+	fd = BasicOpenFile(path, O_CREAT | O_EXCL | O_RDWR | PG_BINARY);
+	if (fd >= 0)
+		*created = true;
+	else if (errno == EEXIST)
+		fd = BasicOpenFile(path, O_RDWR | PG_BINARY);
+	return fd;
+}
+
+/* INIT/REUSE decide whether to resize after checking the predecessor. */
+int
+cluster_undo_smgr_redo_open_lifecycle(ClusterUndoPathIntent intent, uint32 segment_id,
+									  uint8 owner_instance, const char *path,
+									  ClusterTTInventoryFlush *writer)
+{
+	bool created;
+	int fd;
+
+	Assert(writer != NULL);
+	fd = BasicOpenFile(path, O_RDWR | PG_BINARY);
+	if (fd >= 0 || errno != ENOENT)
+		return fd;
+	return redo_create_file(intent, segment_id, owner_instance, path, writer, &created);
+}
+
+void
+cluster_undo_smgr_begin_redo_header(ClusterUndoPathIntent intent, uint32 segment_id,
+									uint8 owner_instance, ClusterTTInventoryFlush *writer)
+{
+	/* Creation may already have registered this operation. */
+	if (!header_inventory_registered(writer))
+		header_inventory_begin(intent, segment_id, owner_instance, writer);
+}
+
+int
+cluster_undo_smgr_redo_create_segment(ClusterUndoPathIntent intent, uint32 segment_id,
+									  uint8 owner_instance, const char *expected_path)
+{
+	volatile ClusterTTInventoryFlush writer = { 0 };
+	volatile int fd = -1;
+	volatile bool ready = false;
+
 	PG_TRY();
 	{
-		fd = BasicOpenFile(path, O_CREAT | O_EXCL | O_RDWR | PG_BINARY);
-		if (fd >= 0)
-			ready = ftruncate(fd, (off_t)UNDO_SEGMENT_SIZE_BYTES) == 0;
-		else if (errno == EEXIST) {
-			/* Another creator won after redo's first open. Use its file as-is. */
-			fd = BasicOpenFile(path, O_RDWR | PG_BINARY);
-			ready = fd >= 0;
-		}
+		bool created;
+
+		fd = redo_create_file(intent, segment_id, owner_instance, expected_path,
+							  (ClusterTTInventoryFlush *)&writer, &created);
+		ready = fd >= 0 && (!created || ftruncate(fd, (off_t)UNDO_SEGMENT_SIZE_BYTES) == 0);
 	}
 	PG_FINALLY();
 	{
@@ -590,7 +628,7 @@ cluster_undo_smgr_redo_create_segment(ClusterUndoPathIntent intent, uint32 segme
 			(void)close(fd);
 			fd = -1;
 		}
-		header_inventory_end(&writer);
+		header_inventory_end((ClusterTTInventoryFlush *)&writer);
 		errno = saved_errno;
 	}
 	PG_END_TRY();
