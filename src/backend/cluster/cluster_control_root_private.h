@@ -530,6 +530,16 @@ cluster_control_root_v2_read_thread_locked(const ClusterControlRootIdentity *sel
 
 /* Explicit startup-capable readers. Preserve pending references; a current
  * thread projection is not a complete recovery/retention input census. */
+struct ClusterRecoveryDebtProjectionV2;
+/* Private scratch for the already selected directory. The caller publishes
+ * outputs only after dependency, directory and CF revalidation. */
+extern bool cluster_control_debt_read_selected_v2(const struct ClusterRecoveryDebtProjectionV2 *,
+	int directory, const uint8 storage_uuid[16], uint64 system_identifier,
+	uint8 pair[133120], ControlRootImage *image, ClusterControlRootFileToken *token);
+extern ClusterControlRootResult
+cluster_control_debt_read_inputs_locked_v2(const struct ClusterRecoveryDebtProjectionV2 *accepted,
+	const uint8 storage_uuid[16], uint64 system_identifier, ControlRootImage *root,
+	ControlFileData *common, ClusterControlRootFileToken *token);
 extern ClusterControlRootResult
 cluster_control_root_read_wal_inputs_locked(const uint8 storage_uuid[16], uint64 system_identifier,
 										   ControlRootImage *root, ControlFileData *common,

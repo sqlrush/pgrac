@@ -126,3 +126,17 @@ start_debt_files_end(ClusterControlDebtTransitionV2 **t)
 	control_debt_transition_destroy_v2(t);
 	restart_end();
 }
+
+/* Exercise the same post-Accept directory reader as the retained WAL scope. */
+bool
+start_debt_files_selected(const struct ClusterRecoveryDebtProjectionV2 *accepted)
+{
+	ControlRootImage *meta = malloc(sizeof(*meta));
+	uint8 *pair = malloc(sizeof(restart_before));
+	ClusterControlRootFileToken token;
+	bool ok = meta && pair && cluster_control_debt_read_selected_v2(accepted, store_global,
+		restart_storage, restart_system, pair, meta, &token);
+	free(pair);
+	free(meta);
+	return ok;
+}

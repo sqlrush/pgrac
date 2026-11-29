@@ -13,6 +13,7 @@
 #include "postgres.h"
 
 #ifdef USE_PGRAC_CLUSTER
+#include "cluster/cluster_recovery_debt_internal.h"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -14255,6 +14256,36 @@ cluster_control_root_relmap_selection_reference_v4(ClusterControlRelmapSelection
 	return true;
 }
 
+/* PREPARED still contains the original inventory as an immutable basis.
+ * Check that basis and its named directory under the original selection.
+ * The transition owner independently reads the outer registry and ROOT pair. */
+static bool
+control_debt_directory_matches_v2(const char *original_path, int original_fd, int directory)
+{
+	struct stat used, held, named;
+	char path[MAXPGPATH];
+	int n = snprintf(path, sizeof(path), "%s/global", cluster_shared_data_dir);
+
+	return n > 0 && n < sizeof(path) && strcmp(path, original_path) == 0
+		&& fstat(directory, &used) == 0 && fstat(original_fd, &held) == 0
+		&& lstat(path, &named) == 0 && S_ISDIR(named.st_mode)
+		&& used.st_dev == held.st_dev && used.st_ino == held.st_ino
+		&& named.st_dev == held.st_dev && named.st_ino == held.st_ino;
+}
+
+bool
+cluster_control_debt_basis_current_v2(ClusterControlRelmapSelectionV2 *s, int directory)
+{
+	return control_relmap_live_v4(s) && cluster_cf_held_is_clusterwide(ExclusiveLock)
+		&& control_debt_directory_matches_v2(s->path, s->work.directory, directory)
+		&& storage_contract_check(s->work.expected.identity.storage_uuid, false) == CLUSTER_CONTROL_ROOT_OK_PRIMARY
+		&& cluster_cf_contract_load(DataDir) == CLUSTER_CF_CONTRACT_CROSSNODE_VERIFIED
+		&& control_file_dependencies_v4(&s->work.expected, &s->work) == CLUSTER_CONTROL_ROOT_OK_PRIMARY
+		&& control_file_registry_read_v4(&s->work, s->budget)
+		&& control_debt_directory_matches_v2(s->path, s->work.directory, directory)
+		&& control_relmap_live_v4(s) && cluster_cf_held_is_clusterwide(ExclusiveLock);
+}
+
 /* Both native format dispatch and WAL input observation select the original
  * registry under CF. Publish outputs only after both captures match and the
  * directory descriptors close under the same grant. */
@@ -16038,5 +16069,93 @@ cluster_control_relmap_recovery_create_confirm_locked_v2(
 #include "cluster_control_debt_v2.inc"
 #include "cluster_control_debt_transition_v2.inc"
 #include "cluster_control_debt_publish_v2.inc"
+
+bool
+cluster_control_debt_read_selected_v2(const ClusterRecoveryDebtProjectionV2 *accepted,
+	int directory, const uint8 uuid[16], uint64 system, uint8 pair[133120],
+	ControlRootImage *image, ClusterControlRootFileToken *token)
+{
+#ifndef WIN32
+	ControlDebtWireImageV1 *debt = NULL;
+	const ClusterControlRelmapReferenceV2 *ref = &accepted->table_after.control;
+	bool valid = cluster_control_root_registry_capture_v4(directory, uuid, system, pair, image)
+		&& debt_sha_matches(pair, 133120, ref->root_pair_sha256)
+		&& !memcmp(pair + 512, ref->registry_reference, sizeof(ref->registry_reference))
+		&& cluster_control_root_registry_file_token_v4(pair, CLUSTER_RECOVERY_CONTROL_ROOT_FILE_BYTES,
+			uuid, system, token)
+		&& !memcmp(token, &accepted->after, sizeof(*token))
+		&& control_debt_store_load_selected_v4(directory, pair, 133120, uuid, system,
+			accepted->read_budget, &debt);
+	control_debt_wire_destroy_v1(&debt);
+	return valid;
+#else
+	return false;
+#endif
+}
+
+/* Revalidate the already accepted scope against the complete protective
+ * registry. Cold/online startup selection and its admission rules stay with
+ * their original reader. A second physical cut can never be substituted. */
+ClusterControlRootResult
+cluster_control_debt_read_inputs_locked_v2(const ClusterRecoveryDebtProjectionV2 *accepted,
+	const uint8 uuid[16], uint64 system, ControlRootImage *root, ControlFileData *common,
+	ClusterControlRootFileToken *token)
+{
+#ifndef WIN32
+	ControlFileSelectionWorkV4 *w;
+	ClusterControlRootFileToken actual;
+	const ClusterControlRelmapReferenceV2 *ref;
+	uint64 sequence = cluster_cf_attempt_sequence();
+	char path[MAXPGPATH];
+	volatile bool valid = false;
+	int n;
+
+	if (!accepted || !root || !common || !token || !uuid || !system || !sequence
+		|| CritSectionCount || LWLockHeldByMe(ControlFileLock) || LWLockHeldByMe(RelationMappingLock)
+		|| (!cluster_cf_held_is_clusterwide(ShareLock) && !cluster_cf_held_is_clusterwide(ExclusiveLock)))
+		return CLUSTER_CONTROL_ROOT_INVALID_ARGUMENT;
+	ref = &accepted->table_after.control;
+	n = snprintf(path, sizeof(path), "%s/global", cluster_shared_data_dir);
+	if (n <= 0 || n >= sizeof(path) || system != ref->config.identity.system_identifier
+		|| memcmp(uuid, ref->config.identity.storage_uuid, 16)
+		|| storage_contract_check(uuid, false) != CLUSTER_CONTROL_ROOT_OK_PRIMARY
+		|| cluster_cf_contract_load(DataDir) != CLUSTER_CF_CONTRACT_CROSSNODE_VERIFIED)
+		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+	w = palloc0(sizeof(*w));
+	w->directory = -1;
+	PG_TRY();
+	{
+		w->directory = OpenTransientFile(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+		valid = w->directory >= 0
+			&& cluster_control_debt_read_selected_v2(accepted, w->directory, uuid, system,
+				w->pair, &w->root, &actual)
+			&& control_file_dependencies_v4(&ref->config, w) == CLUSTER_CONTROL_ROOT_OK_PRIMARY
+			&& cluster_control_root_registry_capture_v4(w->directory, uuid, system, w->recheck, &w->root)
+			&& !memcmp(w->recheck, w->pair, sizeof(w->pair))
+			&& control_debt_directory_matches_v2(path, w->directory, w->directory);
+	}
+	PG_CATCH();
+	{
+		if (w->directory >= 0) CloseTransientFile(w->directory);
+		pfree(w);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	if (w->directory >= 0 && CloseTransientFile(w->directory)) valid = false;
+	valid = valid && cluster_cf_attempt_sequence() == sequence
+		&& (cluster_cf_held_is_clusterwide(ShareLock) || cluster_cf_held_is_clusterwide(ExclusiveLock));
+	if (valid) {
+		w->root.header.header_crc32c = actual.header_crc32c;
+		*root = w->root;
+		*common = w->common;
+		*token = actual;
+	}
+	pfree(w);
+	return valid ? CLUSTER_CONTROL_ROOT_OK_PRIMARY : CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+#else
+	return CLUSTER_CONTROL_ROOT_INVALID_ARGUMENT;
+#endif
+}
+
 
 #endif /* USE_PGRAC_CLUSTER */

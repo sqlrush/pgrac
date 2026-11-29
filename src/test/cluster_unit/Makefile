@@ -17766,15 +17766,22 @@ all: test_cluster_start_real_debt_readback
 test_cluster_start_debt_files.o: test_cluster_start_debt_files.c \
 		test_cluster_start_debt_files.h test_cluster_control_debt_readback
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
+# The Start owner, native collectors and their source-inclusion fixtures use
+# this process-local layout. Rebuild them together when it changes.
+$(CLUSTER_WAL_RETENTION_O) test_cluster_cold_tx_start test_cluster_start_real_debt_main.o test_cluster_start_debt_root.o \
+test_cluster_wal_inputs_product.o test_cluster_control_native_files test_cluster_control_relmap_selection \
+test_cluster_control_root test_cluster_wal_retention test_cluster_recovery_merge_complete: \
+	$(top_srcdir)/src/include/cluster/cluster_recovery_debt_internal.h
 test_cluster_start_real_debt_main.o: test_cluster_start_real_debt_readback.c \
 		test_cluster_start_debt_files.h test_cluster_cold_tx_start
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(STARTUP_NATIVE_CTRC_TEST_CPPFLAGS) \
 		-Drf_page_stable_base_proof_destroy_v1=start_prefix_proof_destroy_v1 \
 		-ffunction-sections -fdata-sections -c $< -o $@
 # Keep unused ROOT owner exports distinct from the original Start providers.
-# The bridge uses this object's original v3 codecs, not its selection owner.
+# The bridge uses the original codecs and post-adoption disk reader.
 test_cluster_start_debt_root.o: $(top_srcdir)/src/backend/cluster/cluster_control_root.c cluster_control_registry_original.o
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections \
+		-Dcluster_control_debt_basis_current_v2=start_debt_root_basis_current_v2 \
 		-Dcluster_control_root_identity_equal=start_debt_root_identity_equal \
 		-Dcluster_control_root_debt_transition_get_v2=start_debt_root_transition_get_v2 \
 		-Dcluster_control_root_debt_transition_readback_v2=start_debt_root_transition_readback_v2 \

@@ -27152,7 +27152,7 @@ main(int argc, char **argv)
 		UT_DONE(); return ut_failed_count != 0;
 	}
 	if (getenv("PGRAC_PRE2_TEST_CTRC_REPLAY_SET") != NULL) {
-		UT_PLAN(12);
+		UT_PLAN(13);
 		UT_RUN(test_ctrc_set_holds_unordered_original_origins_without_tt_subjects);
 		UT_RUN(test_ctrc_set_partial_native_wait_withholds_every_source_view);
 		UT_RUN(test_ctrc_set_postgrant_cf_wait_keeps_all_original_holders);
@@ -27164,6 +27164,7 @@ main(int argc, char **argv)
 		UT_RUN(test_ctrc_set_full_preflight_refusal_can_retire_original_scope);
 		UT_RUN(test_ctrc_set_full_preflight_error_can_retire_original_scope);
 		UT_RUN(test_ctrc_set_requires_each_guard_at_its_original_request);
+		UT_RUN(test_debt_adoption_keeps_sealed_sources_current_only_with_exact_native_guards);
 		UT_RUN(test_ctrc_set_wrong_first_grant_stops_before_next_origin);
 		UT_DONE();
 		return ut_failed_count ? 1 : 0;
@@ -27562,7 +27563,7 @@ main(int argc, char **argv)
 		UT_DONE();
 		return ut_failed_count ? 1 : 0;
 	}
-	UT_PLAN(644);
+	UT_PLAN(645);
 	UT_RUN(test_bootstrap4_actual_files_and_complete_history);
 	UT_RUN(test_bootstrap4_composer_metadata_and_alias_preserve_full_identity);
 	UT_RUN(test_bootstrap4_selected_registry_is_mandatory_and_exact);
@@ -27639,6 +27640,7 @@ main(int argc, char **argv)
 	UT_RUN(test_ctrc_set_full_preflight_refusal_can_retire_original_scope);
 	UT_RUN(test_ctrc_set_full_preflight_error_can_retire_original_scope);
 	UT_RUN(test_ctrc_set_requires_each_guard_at_its_original_request);
+	UT_RUN(test_debt_adoption_keeps_sealed_sources_current_only_with_exact_native_guards);
 	UT_RUN(test_ctrc_set_wrong_first_grant_stops_before_next_origin);
 
 	UT_RUN(test_ctrc_source_plan_preserves_unchanged_local_scope);

@@ -566,3 +566,7 @@ cluster_control_root.o: $(srcdir)/cluster_control_debt_v2.inc \
 	$(srcdir)/cluster_control_debt_transition_v2.inc \
 	$(srcdir)/cluster_control_debt_publish_v2.inc \
 	$(top_srcdir)/src/include/cluster/cluster_control_debt_transition.h
+
+cluster_control_root.o cluster_control_native_files.o cluster_recovery_census.o \
+cluster_recovery_merge.o cluster_wal_inputs.o cluster_wal_retention.o: \
+	$(top_srcdir)/src/include/cluster/cluster_recovery_debt_internal.h

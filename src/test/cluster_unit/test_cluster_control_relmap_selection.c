@@ -89,6 +89,24 @@ static bool identity_same(const ClusterRecoveryFileIdentityV2 *a,
 	return cluster_recovery_file_identity_encode_v2(a, bytes, sizeof(bytes)) &&
 		   cluster_recovery_file_identity_matches_v2(bytes, sizeof(bytes), b);
 }
+#include "cluster/cluster_recovery_debt_internal.h"
+
+UT_TEST(debt_basis_current_requires_original_registry_and_named_directory)
+{
+	ClusterControlRelmapSelectionV2 *selection = NULL;
+	int other;
+
+	inventory_begin(2);
+	UT_ASSERT(inventory_read(&selection));
+	other = open(".", O_RDONLY | O_DIRECTORY);
+	UT_ASSERT(other >= 0 && !cluster_control_debt_basis_current_v2(selection, other));
+	if (other >= 0) close(other);
+	UT_ASSERT(cluster_control_debt_basis_current_v2(selection, selection_dir));
+	UT_ASSERT(unlinkat(selection_dir, registry_name, 0) == 0);
+	UT_ASSERT(!cluster_control_debt_basis_current_v2(selection, selection_dir));
+	cluster_control_root_relmap_selection_destroy_v4(&selection);
+	selection_end();
+}
 UT_TEST(test_complete_inventory_origin_lookup_and_sources)
 {
 	ClusterControlRelmapSelectionV2 *s = NULL;
@@ -324,7 +342,8 @@ UT_TEST(test_copied_checkpoint_reference_does_not_revive_cf_authority)
 #ifndef TEST_CONTROL_RELMAP_CONSUMER
 int main(void)
 {
-	UT_PLAN(19);
+	UT_PLAN(20);
+	UT_RUN(debt_basis_current_requires_original_registry_and_named_directory);
 	UT_RUN(test_original_codec_v4_extent_and_exact_reference);
 	UT_RUN(test_v4_refuses_forged_reference_and_record);
 	UT_RUN(test_selected_root_registry_real_files_and_late_change);

@@ -31,5 +31,7 @@ extern void start_debt_files_reset(void);
 extern void start_debt_files_counts(unsigned *read_count, unsigned *write_count, unsigned *sync_count);
 extern uint64 start_debt_files_digest(uint8 digest[32]);
 extern void start_debt_files_end(ClusterControlDebtTransitionV2 **);
+struct ClusterRecoveryDebtProjectionV2;
+extern bool start_debt_files_selected(const struct ClusterRecoveryDebtProjectionV2 *);
 extern void start_debt_files_read_step(void);
 #endif

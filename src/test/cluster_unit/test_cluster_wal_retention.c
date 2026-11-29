@@ -2490,6 +2490,41 @@ UT_TEST(test_sealed_pin_adopts_same_immutable_root_readback)
 /* Actual pin/readback/publisher path; only native grants and ROOT I/O are
  * controlled. Later origin publication may advance the whole file header,
  * but cannot replace a byte of this origin's completed record. */
+#ifndef main /* Standalone retention fixture owns its Start provider. */
+#include "cluster/cluster_recovery_debt_internal.h"
+static const ClusterRecoveryDebtTransferV2 *collecting_transfer;
+bool
+ClusterColdRecoveryDebtCollectingV2(const ClusterRecoveryDebtTransferV2 *w)
+{
+	return w && w == collecting_transfer;
+}
+
+static void
+check_debt_pin_current(ClusterWalReadPinOwnerV1 owner, ClusterControlRootReadToken *refreshed)
+{
+	ClusterRecoveryDebtTransferV2 work = {0};
+	ClusterRecoveryDebtLocationsV2 location = {0};
+	ClusterRecoveryDebtRecordRootsV2 record = {0};
+	ClusterControlRootReadToken actual;
+
+	work.pin = owner;
+	work.locations = &location;
+	work.projection.records = &record;
+	work.projection.count = 1;
+	record.retained = *refreshed;
+	UT_ASSERT(!cluster_wal_retention_debt_targets_v2(&work));
+	collecting_transfer = &work;
+	UT_ASSERT(cluster_wal_retention_debt_targets_v2(&work));
+	if (location.retained) {
+		location.retained->file_txn_seq++;
+		refreshed->file_txn_seq++;
+		actual = cluster_wal_retention_pin_root_read_v1(owner.recovery_pin, refreshed->origin_thread_id);
+		UT_ASSERT(!memcmp(&actual, refreshed, sizeof(actual)));
+	}
+	collecting_transfer = NULL;
+}
+#endif
+
 UT_TEST(test_completed_pin_keeps_exact_published_record_at_new_file_version)
 {
 	ClusterWalRetentionInterval interval = { .thread_id = 1, .tli = 1,
@@ -2543,6 +2578,9 @@ UT_TEST(test_completed_pin_keeps_exact_published_record_at_new_file_version)
 	UT_ASSERT(owner.recovery_pin == pin);
 	UT_ASSERT(cluster_wal_read_pin_owner_current_v1(&owner));
 	UT_ASSERT_EQ(fake_acquire_call_count, 1); /* No replacement read pin. */
+#ifndef main
+	check_debt_pin_current(owner, &refreshed);
+#endif
 	UT_ASSERT_EQ(cluster_wal_retention_root_publish_begin_exact(&published, true, &publisher),
 		CLUSTER_WAL_PIN_STALE);
 	UT_ASSERT_NULL(publisher);

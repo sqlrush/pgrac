@@ -13,8 +13,8 @@
  *
  * NOTES
  *    Original Start and control implementations share one actor and CF leaf.
- *    Source/selection services remain controlled. No AcceptPrepared or live
- *    producer is installed; a readback does not complete or retire recovery.
+ *    Source and native-holder leaves are controlled. The original Start
+ *    accepts the transition only after the original publisher readback.
  *
  *-------------------------------------------------------------------------
  */
@@ -56,6 +56,9 @@ start_debt_files_read_step(void)
 		info.cluster_tx_start->relmap_table.table_generation++;
 	}
 	if (fault == 6) merge_request_crc_delta++;
+	if (fault == 7)
+		UT_ASSERT(!ClusterColdRecoveryDebtAcceptPreparedV2(info.cluster_tx_start, files_credential,
+			files_transition, files_directory, START_DEBT_FILES_BUDGET));
 }
 
 static bool files_readback(void)
@@ -64,17 +67,39 @@ static bool files_readback(void)
 		files_transition, files_directory, START_DEBT_FILES_BUDGET);
 }
 
+static void two_debt_origins(void);
+static void debt_origin_source(ClusterRecoveryCtrcReplaySetSourceV1 *);
+static bool omit_second_origin;
+
 static void files_begin_with_fault(unsigned binding_fault)
 {
 	pg_cryptohash_ctx *hash;
 	uint8 digest[32];
 	ClusterSharedConfigIdentity *identity;
 
+	ClusterControlRootFileToken selected, history;
+	uint8 storage[16];
+
 	files_fault = 0;
+	files_directory = start_debt_files_before(files_before, sizeof(files_before), &selected, storage);
+	history = selected;
+	history.file_txn_seq -= 3;
+	history.image_sha256[0] ^= 1;
+	/* Supply the original cut before the Start creates any sealed receipt. */
+	if (binding_fault == 7) history.authority_uuid[15] ^= 1;
+	if (binding_fault == 8) history.file_txn_seq = selected.file_txn_seq + 1;
+	if (binding_fault == 9) history.file_txn_seq = selected.file_txn_seq;
+	fixture_census_root = &history;
+	if (binding_fault == 10) configure_c0_sources = two_debt_origins;
 	start_debt_many_ready();
+	if (binding_fault == 10) {
+		omit_second_origin = false;
+		page_source_shape = debt_origin_source;
+	}
+	fixture_census_root = NULL;
+	page_selected_file = selected;
 	identity = &info.cluster_tx_start->relmap_table.control.config.identity;
-	files_directory = start_debt_files_before(files_before, sizeof(files_before),
-		&page_selected_file, identity->storage_uuid);
+	memcpy(identity->storage_uuid, storage, sizeof(storage));
 	identity->system_identifier = page_selected_file.system_identifier;
 	memcpy(identity->authority_uuid, page_selected_file.authority_uuid, 16);
 	memcpy(page_record_authority, page_selected_file.authority_uuid, 16);
@@ -88,12 +113,15 @@ static void files_begin_with_fault(unsigned binding_fault)
 		case 5: page_request_sequence = page_selected_file.file_txn_seq + 1; break;
 		case 6: page_pin_sequence = page_selected_file.file_txn_seq + 1; break;
 	}
+	debt_test_scope = debt_test_census = NULL;
+	debt_target_fault = 0;
 	hash = pg_cryptohash_create(PG_SHA256);
 	UT_ASSERT(hash && pg_cryptohash_init(hash) == 0
 		&& pg_cryptohash_update(hash, files_before, sizeof(files_before)) == 0
 		&& pg_cryptohash_final(hash, digest, sizeof(digest)) == 0);
 	pg_cryptohash_free(hash);
 	memcpy(info.cluster_tx_start->relmap_table.control.root_pair_sha256, digest, sizeof(digest));
+	memcpy(info.cluster_tx_start->relmap_table.control.registry_reference, files_before + 512, 128);
 	start_table_view.control = info.cluster_tx_start->relmap_table.control;
 	debt_selection_reference = start_table_view.control;
 	files_credential = NULL;
@@ -395,7 +423,6 @@ two_debt_origins(void)
 	typed.participants[1].timeline = typed.sources[1].timeline;
 }
 
-static bool omit_second_origin;
 static void
 debt_origin_source(ClusterRecoveryCtrcReplaySetSourceV1 *source)
 {
@@ -444,9 +471,141 @@ UT_TEST(original_start_keeps_one_record_pair_per_origin_in_interleaved_history)
 	}
 }
 
+static void prepare_test_slots(void)
+{
+	for (uint32 i = 0; i < files_credential->replay_count; i++) {
+		for (uint32 k = 0; k < 3; k++) debt_test_targets[i][k] = files_credential->records[i].request;
+		debt_test_targets[i][3] = files_credential->records[i].retained;
+	}
+}
+
+static bool files_accept(void)
+{
+	return ClusterColdRecoveryDebtAcceptPreparedV2(info.cluster_tx_start, files_credential,
+		files_transition, files_directory, START_DEBT_FILES_BUDGET);
+}
+
+UT_TEST(accept_prepared_advances_current_owners_and_preserves_historical_census)
+{
+	ClusterControlRootFileToken history;
+	ClusterControlNativeTableInfoV2 table;
+	ClusterRecoveryDebtRecordRootsV2 records[2];
+	ClusterControlDebtTransitionViewV2 prepared;
+	unsigned reads, writes, syncs;
+
+	files_begin_with_fault(10);
+	UT_ASSERT_EQ(files_credential->replay_count, 2);
+	UT_ASSERT(cluster_control_root_debt_transition_get_v2(files_transition, &prepared));
+	history = typed.census_root;
+	table = start_table_view;
+	memcpy(records, files_credential->records, sizeof(records));
+	prepare_test_slots();
+	UT_ASSERT(files_accept());
+	UT_ASSERT_EQ(page_selected_file.file_txn_seq, 15);
+	for (uint32 i = 0; i < 2; i++) {
+		for (uint32 k = 0; k < 4; k++) {
+			ClusterControlRootReadToken expected = k == 3 ? records[i].retained : records[i].request;
+			expected.file_txn_seq = 15;
+			UT_ASSERT(!memcmp(&expected, &debt_test_targets[i][k], sizeof(expected)));
+		}
+	}
+	UT_ASSERT_EQ(start_table_view.table_generation, table.table_generation + 1);
+	UT_ASSERT(!memcmp(table.control.registry_reference, prepared.basis_reference, 128));
+	UT_ASSERT(!memcmp(start_table_view.control.registry_reference, prepared.prepared_reference, 128));
+	UT_ASSERT(memcmp(prepared.basis_reference, prepared.prepared_reference, 128));
+	UT_ASSERT(debt_test_census == debt_test_scope && debt_test_scope == &files_credential->adopted);
+	UT_ASSERT(!files_accept() && !files_credential->failed);
+	UT_ASSERT(memcmp(&history, &typed.census_root, sizeof(history)) == 0);
+	UT_ASSERT(memcmp(&history, &info.cluster_tx_start->ctrc_observation_root, sizeof(history)) == 0);
+	UT_ASSERT(memcmp(table.control.root_pair_sha256, start_table_view.control.root_pair_sha256, 32) != 0);
+	UT_ASSERT(memcmp(&start_table_view.control, &info.cluster_tx_start->relmap_table.control,
+		sizeof(start_table_view.control)) == 0);
+	UT_ASSERT_EQ(records[0].request.lifecycle, CLUSTER_CONTROL_ROOT_LIFECYCLE_RECOVERY_REQUIRED);
+	UT_ASSERT_EQ(records[0].retained.lifecycle, CLUSTER_CONTROL_ROOT_LIFECYCLE_RECOVERY_COMPLETE);
+	start_debt_files_counts(&reads, &writes, &syncs);
+	UT_ASSERT(reads > 0 && writes == 0 && syncs == 0);
+	files_end();
+}
+
+UT_TEST(accept_failure_keeps_all_current_owners_and_persisted_prepared)
+{
+	for (unsigned fault = 0; fault < 15; fault++) {
+		ClusterControlRootReadToken slots[2][4];
+		ClusterControlRootFileToken file, history;
+		ClusterControlNativeTableInfoV2 table, start_table;
+		uint8 before[32], after[32];
+		uint64 count;
+		unsigned reads, writes, syncs;
+		volatile bool accepted = false, threw = false;
+
+		files_begin_with_fault(10);
+		prepare_test_slots();
+		if (fault < 6) debt_target_fault = fault + 1;
+		else if (fault < 10) debt_test_targets[1][fault - 6].record_crc32c++;
+		else if (fault == 10) start_table_view.borrowed++;
+		else if (fault == 11) files_fault = 2;  /* real readback ERROR */
+		else if (fault == 12) files_fault = 7;  /* same-attempt reentry */
+		else if (fault == 13) debt_target_fault = 7; /* last collector ERROR */
+		else files_fault = 6;                   /* original merge request drift */
+		memcpy(slots, debt_test_targets, sizeof(slots));
+		file = page_selected_file;
+		history = typed.census_root;
+		table = start_table_view;
+		start_table = info.cluster_tx_start->relmap_table;
+		count = start_debt_files_digest(before);
+		start_debt_files_reset();
+		PG_TRY();
+		{
+			accepted = files_accept();
+		}
+		PG_CATCH();
+		{
+			threw = true;
+		}
+		PG_END_TRY();
+		UT_ASSERT(!accepted && threw == (fault == 11 || fault == 13));
+		UT_ASSERT(files_credential->failed && !files_credential->adopted.count && !files_accept());
+		UT_ASSERT(!debt_test_scope && !debt_test_census);
+		UT_ASSERT(!memcmp(slots, debt_test_targets, sizeof(slots)));
+		UT_ASSERT(!memcmp(&file, &page_selected_file, sizeof(file)));
+		UT_ASSERT(!memcmp(&history, &typed.census_root, sizeof(history)));
+		UT_ASSERT(!memcmp(&table, &start_table_view, sizeof(table)));
+		UT_ASSERT(!memcmp(&start_table, &info.cluster_tx_start->relmap_table, sizeof(start_table)));
+		start_debt_files_counts(&reads, &writes, &syncs);
+		UT_ASSERT(writes == 0 && syncs == 0);
+		UT_ASSERT_EQ(start_debt_files_digest(after), count);
+		UT_ASSERT(!memcmp(before, after, sizeof(before)));
+		files_end();
+	}
+}
+
+UT_TEST(accept_rejects_incompatible_original_census_and_selected_primary)
+{
+	for (unsigned fault = 7; fault <= 9; fault++) {
+		files_begin_with_fault(fault);
+		prepare_test_slots();
+		UT_ASSERT(!files_accept() && files_credential->failed);
+		UT_ASSERT(!debt_test_scope && !debt_test_census && page_selected_file.file_txn_seq == 14);
+		files_end();
+	}
+}
+
+UT_TEST(accepted_directory_current_requires_both_roots_and_every_immutable_dependency)
+{
+	for (unsigned damage = 0; damage <= 4; damage++) {
+		files_begin();
+		prepare_test_slots();
+		UT_ASSERT(files_accept());
+		UT_ASSERT(start_debt_files_selected(debt_test_scope));
+		start_debt_files_damage(damage);
+		UT_ASSERT(!start_debt_files_selected(debt_test_scope));
+		files_end();
+	}
+}
+
 int main(void)
 {
-	UT_PLAN(12);
+	UT_PLAN(16);
 	UT_RUN(original_start_reads_all_real_batches_without_mutation_or_token_changes);
 	UT_RUN(original_start_real_root_damage_revokes_without_repair_or_retry);
 	UT_RUN(original_start_missing_final_page_registry_or_basis_keeps_all_protections);
@@ -459,5 +618,9 @@ int main(void)
 	UT_RUN(original_start_rejects_inconsistent_last_holder_before_freezing_the_batch);
 	UT_RUN(original_start_keeps_one_record_pair_per_origin_in_interleaved_history);
 	UT_RUN(original_merge_change_during_physical_readback_preserves_prepared_files);
+	UT_RUN(accept_prepared_advances_current_owners_and_preserves_historical_census);
+	UT_RUN(accept_failure_keeps_all_current_owners_and_persisted_prepared);
+	UT_RUN(accepted_directory_current_requires_both_roots_and_every_immutable_dependency);
+	UT_RUN(accept_rejects_incompatible_original_census_and_selected_primary);
 	UT_DONE(); return ut_failed_count != 0;
 }

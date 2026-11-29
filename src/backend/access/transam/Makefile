@@ -59,3 +59,5 @@ xlog.o xlogrecovery.o: $(top_srcdir)/src/include/cluster/cluster_recovery_stamp.
 # Author: SqlRush <sqlrush@gmail.com>
 clog.o subtrans.o multixact.o commit_ts.o: \
 	$(top_srcdir)/src/include/cluster/cluster_native_startup.h
+
+xlogrecovery.o: $(top_srcdir)/src/include/cluster/cluster_recovery_debt_internal.h

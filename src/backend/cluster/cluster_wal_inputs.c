@@ -67,6 +67,8 @@ typedef struct ClusterRecoveryTxIoScopeV1 {
 	bool ir_revoked;
 } ClusterRecoveryTxIoScopeV1;
 
+#include "cluster/cluster_recovery_debt_internal.h"
+
 typedef struct ClusterRecoveryCtrcReplayOwnerV1 {
 	ClusterRecoverySerialRequest request;
 	ClusterRecoverySerialGuard ir;
@@ -77,6 +79,7 @@ typedef struct ClusterRecoveryCtrcReplayOwnerV1 {
  * Mutable scan progress and TX results keep their original separate owners.
  * The bounded native replay owners share its lifetime, not its identity. */
 typedef struct ClusterRecoveryCtrcSourcePlanV1 {
+	const ClusterRecoveryDebtProjectionV2 *debt_projection;
 	uint32 participant_count, replay_count;
 	ClusterColdParticipantV1 participants[CLUSTER_COLD_MAX_PARTICIPANTS];
 	ClusterWalSourceRef sources[CLUSTER_COLD_MAX_PARTICIPANTS];
@@ -943,8 +946,13 @@ inputs_root(ClusterWalInputsV1 *inputs, WalInputsWork *work, bool first)
 		&& (!inputs_cf_wait_current(&original, inputs)
 			|| !cluster_cf_held_is_clusterwide(ShareLock)))
 		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
-	result = cluster_control_root_read_wal_inputs_locked(
-		inputs->storage_uuid, inputs->system_identifier, &work->root, &work->common, &token);
+	if (!first && inputs->purpose == WAL_INPUTS_CTRC_CENSUS && inputs->ctrc.source_plan
+		&& inputs->ctrc.source_plan->debt_projection)
+		result = cluster_control_debt_read_inputs_locked_v2(inputs->ctrc.source_plan->debt_projection,
+			inputs->storage_uuid, inputs->system_identifier, &work->root, &work->common, &token);
+	else
+		result = cluster_control_root_read_wal_inputs_locked(inputs->storage_uuid,
+			inputs->system_identifier, &work->root, &work->common, &token);
 	if (!inputs_prepare_current(inputs))
 		return CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE;
 	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
@@ -3449,6 +3457,29 @@ inputs_ctrc_replays_locator_current(const ClusterRecoveryCtrcReplaySetSourceV1 *
 		&& cluster_wal_read_pin_owner_current_v1(&source->input_owner);
 }
 
+/* Issue sealed source observations in their original coordinate system.
+ * First authenticate both effective tokens in full. An unrelated later
+ * change can never be hidden by the historical projection. */
+static bool
+inputs_debt_observation(ClusterWalInputsV1 *inputs, uint32 origin,
+	ClusterControlRootFileToken *file, ClusterControlRootReadToken *record)
+{
+	const ClusterRecoveryDebtProjectionV2 *p = inputs->ctrc.source_plan->debt_projection;
+	ClusterControlRootReadToken expected;
+
+	if (p == NULL)
+		return true;
+	if (origin >= p->count || memcmp(file, &p->after, sizeof(*file)) != 0)
+		return false;
+	expected = p->records[origin].request;
+	expected.file_txn_seq = p->after.file_txn_seq;
+	if (memcmp(record, &expected, sizeof(expected)) != 0)
+		return false;
+	*file = p->before;
+	*record = p->records[origin].request;
+	return true;
+}
+
 static bool
 inputs_ctrc_replays_source(ClusterWalInputsV1 *inputs, uint32 index,
 	ClusterRecoveryCtrcReplaySetSourceV1 *out)
@@ -3475,7 +3506,8 @@ inputs_ctrc_replays_source(ClusterWalInputsV1 *inputs, uint32 index,
 	memcpy(&source.root, &inputs->token, sizeof(source.root));
 	memcpy(&source.selected, selected, sizeof(source.selected));
 	memcpy(&source.replay_token, &request.expected_root_token, sizeof(source.replay_token));
-	if (!inputs_ctrc_replays_locator_current(&source)
+	if (!inputs_debt_observation(inputs, index, &source.root, &source.replay_token)
+		|| !inputs_ctrc_replays_locator_current(&source)
 		|| !cluster_wal_inputs_ctrc_replays_authorized_v1(inputs)
 		|| source.ir_request_id != inputs->ctrc.source_plan->replay[index].ir.lock_request.request_id
 		|| source.work_generation != inputs->ctrc.work_generation)
@@ -3719,7 +3751,8 @@ inputs_relmap_source(ClusterWalInputsV1 *inputs, uint32 index,
 	memcpy(&source.selected, &inputs->items[index], sizeof(source.selected));
 	memcpy(&source.replay, replay, sizeof(source.replay));
 	memcpy(&source.replay_token, &request.expected_root_token, sizeof(source.replay_token));
-	if (!inputs_relmap_locator_current(&source)
+	if (!inputs_debt_observation(inputs, replay_index, &source.root, &source.replay_token)
+		|| !inputs_relmap_locator_current(&source)
 		|| cluster_wal_inputs_relmap_count_v1(inputs) != source.input_count
 		|| inputs->ctrc.work_generation != source.work_generation
 		|| plan->replay[replay_index].ir.lock_request.request_id != source.ir_request_id)
@@ -4655,6 +4688,35 @@ const ClusterWalInputV1 *
 cluster_wal_inputs_at_v1(ClusterWalInputsV1 *inputs, uint32 index)
 {
 	return inputs_current(inputs) && index < inputs->count ? &inputs->items[index] : NULL;
+}
+
+bool
+cluster_wal_inputs_debt_targets_v2(ClusterWalInputsV1 *inputs, ClusterRecoveryDebtTransferV2 *w)
+{
+	ClusterRecoveryCtrcSourcePlanV1 *plan;
+
+	if (!ClusterColdRecoveryDebtCollectingV2(w) || inputs != active_ctrc_retention.scope
+		|| !inputs || inputs->ctrc.start != w->start || inputs->ctrc.inputs != w->typed
+		|| !inputs->ctrc.source_plan || inputs->ctrc.source_plan->debt_projection
+		|| inputs->ctrc.serial_prepared || inputs->tx.ir.held
+		|| inputs->tx.ir.release_uncertain || !cluster_wal_inputs_ctrc_replays_authorized_v1(inputs)
+		|| inputs_tx_reselect_original(inputs, w->typed) != CLUSTER_CONTROL_ROOT_OK_PRIMARY
+		|| memcmp(&inputs->borrowed_owner, &w->pin, sizeof(w->pin)) != 0
+		|| memcmp(&inputs->ctrc.root, &w->typed->census_root, sizeof(inputs->ctrc.root)) != 0)
+		return false;
+	plan = inputs->ctrc.source_plan;
+	if (plan->replay_count != w->projection.count)
+		return false;
+	for (uint32 i = 0; i < plan->replay_count; i++) {
+		ClusterRecoveryCtrcReplayOwnerV1 *r = &plan->replay[i];
+		if (!inputs_replay_guard_matches(r) || r->ir.lock_request.request_id != w->projection.records[i].ir_request_id)
+			return false;
+		w->locations[i].request = &r->request.expected_root_token;
+		w->locations[i].guard = &r->ir.root_read_token;
+	}
+	w->file = &inputs->token;
+	w->scope_projection = &inputs->ctrc.source_plan->debt_projection;
+	return true;
 }
 
 #endif

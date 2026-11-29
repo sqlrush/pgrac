@@ -268,6 +268,13 @@ extern bool ClusterColdRecoveryDebtReadbackV2(const struct ClusterRecoveryStartV
 	const ClusterRecoveryDebtStartV2 *, const struct ClusterControlDebtTransitionV2 *,
 	int global_directory, Size byte_budget);
 
+/* Once under the original CF-X and with the same live control receipt and
+ * directory. Independent readback precedes all-holder, no-fail adoption.
+ * Failure retains the original protections and any persisted PREPARED debt. */
+extern bool ClusterColdRecoveryDebtAcceptPreparedV2(const struct ClusterRecoveryStartV1 *,
+	const ClusterRecoveryDebtStartV2 *, const struct ClusterControlDebtTransitionV2 *,
+	int global_directory, Size byte_budget);
+
 /* Prepare once after original all-replay IR acquisition, outside native
  * recovery/critical sections and with zero caller LWLocks. Keep the complete
  * all-generation graph on the same Start; callbacks revalidate original full

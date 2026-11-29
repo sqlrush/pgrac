@@ -17,6 +17,17 @@
  *
  *-------------------------------------------------------------------------
  */
+#include "cluster/cluster_recovery_debt_internal.h"
+
+static const ClusterRecoveryDebtTransferV2 *collecting_debt;
+static uint64 adopted_request_sequence;
+
+bool
+ClusterColdRecoveryDebtCollectingV2(const ClusterRecoveryDebtTransferV2 *work)
+{
+	return work && work == collecting_debt;
+}
+
 static unsigned ctrc_set_held, ctrc_set_calls, ctrc_set_release_calls;
 static uint16 ctrc_set_call_threads[512], ctrc_set_release_threads[512];
 static uint16 ctrc_set_block_thread, ctrc_set_fail_release;
@@ -40,6 +51,7 @@ ClusterColdRecoveryCtrcReplayRequest(const struct ClusterRecoveryStartV1 *start,
 		|| index >= tx_inputs_typed.replay_count || index >= CLUSTER_COLD_MAX_PARTICIPANTS)
 		return request;
 	request = ctrc_ir_provisional(); request.duty = tx_inputs_typed.sources[index].claim.identity;
+	if (adopted_request_sequence) request.expected_root_token.file_txn_seq = adopted_request_sequence;
 	return request;
 }
 
@@ -403,4 +415,55 @@ UT_TEST(test_ctrc_set_wrong_first_grant_stops_before_next_origin)
 		UT_ASSERT_EQ(ctrc_set_release_calls, 1);
 		UT_ASSERT_EQ(ctrc_set_release_threads[0], ctrc_set_grant_fault == 0 ? 128 : 1);
 	}
+}
+
+UT_TEST(test_debt_adoption_keeps_sealed_sources_current_only_with_exact_native_guards)
+{
+	ClusterWalInputsV1 *inputs = NULL;
+	ClusterRecoveryCtrcReplaySetSourceV1 sources[2];
+	ClusterRecoveryDebtRecordRootsV2 records[2] = {0};
+	ClusterRecoveryDebtLocationsV2 locations[2] = {0};
+	ClusterRecoveryDebtTransferV2 transfer = {0};
+	ClusterControlRootFileToken current;
+
+	ctrc_set_fixture(3, true, &inputs);
+	UT_ASSERT_EQ(cluster_wal_inputs_ctrc_replays_acquire_v1(inputs), 0);
+	for (unsigned i = 0; i < 2; i++) {
+		sources[i] = cluster_wal_inputs_ctrc_replays_source_v1(inputs, i);
+		UT_ASSERT(sources[i].scope == inputs);
+		records[i].request = sources[i].replay_token;
+		records[i].ir_request_id = sources[i].ir_request_id;
+	}
+	transfer.start = tx_inputs_start;
+	transfer.typed = &tx_inputs_typed;
+	transfer.pin = sources[0].input_owner;
+	transfer.projection.records = records;
+	transfer.projection.count = 2;
+	transfer.projection.before = transfer.projection.after = sources[0].root;
+	transfer.projection.after.file_txn_seq++;
+	transfer.projection.after.image_sha256[31] ^= 1;
+	transfer.locations = locations;
+	UT_ASSERT(!cluster_wal_inputs_debt_targets_v2(inputs, &transfer));
+	collecting_debt = &transfer;
+	UT_ASSERT(cluster_wal_inputs_debt_targets_v2(inputs, &transfer));
+	collecting_debt = NULL;
+	if (transfer.scope_projection) {
+		adopted_request_sequence = transfer.projection.after.file_txn_seq;
+		for (unsigned i = 0; i < 2; i++) {
+			UT_ASSERT(locations[i].request != locations[i].guard);
+			locations[i].request->file_txn_seq = adopted_request_sequence;
+			locations[i].guard->file_txn_seq = adopted_request_sequence;
+		}
+		*transfer.file = transfer.projection.after;
+		*transfer.scope_projection = &transfer.projection;
+		UT_ASSERT_EQ(cluster_wal_inputs_root_token_v1(inputs, &current), CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+		UT_ASSERT(!memcmp(&current, &transfer.projection.after, sizeof(current)));
+		for (unsigned i = 0; i < 2; i++)
+			UT_ASSERT(cluster_wal_inputs_ctrc_replays_source_current_v1(&sources[i]));
+		locations[1].guard->record_crc32c++;
+		UT_ASSERT(!cluster_wal_inputs_ctrc_replays_source_current_v1(&sources[0]));
+		UT_ASSERT_EQ(ctrc_set_held, 2);
+	}
+	ctrc_set_finish(&inputs);
+	adopted_request_sequence = 0;
 }

@@ -63,6 +63,7 @@ cluster_control_root_debt_transition_readback_v2(const ClusterControlDebtTransit
 	UT_ASSERT_EQ(budget, 16 * 1024 * 1024);
 	UT_ASSERT(fcntl(fd, F_GETFD) >= 0 && start_table_cf_held);
 	readback_reads++;
+	if (readback_fault == 13) after_pair[sizeof(after_pair) - 1] ^= 1;
 	if (readback_fault == 1) return false;
 	if (readback_fault == 2) pg_re_throw();
 	if (readback_fault == 3) page_source_request_delta[0]++;
@@ -239,9 +240,12 @@ UT_TEST(original_start_rejects_foreign_or_skipped_successor_before_io)
 
 UT_TEST(original_start_rechecks_the_same_prepared_file_after_io)
 {
-	readback_setup(); readback_fault = 12;
-	UT_ASSERT(!readback_run() && readback_credential->failed && readback_reads == 1);
-	readback_finish();
+	for (unsigned fault = 12; fault <= 13; fault++) {
+		readback_setup(); readback_fault = fault;
+		UT_ASSERT(!readback_run() && readback_credential->failed && readback_reads == 1);
+		if (fault == 13) after_pair[sizeof(after_pair) - 1] ^= 1;
+		readback_finish();
+	}
 }
 
 int main(void)

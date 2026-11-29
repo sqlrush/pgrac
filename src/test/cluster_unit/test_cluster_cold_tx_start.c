@@ -15,6 +15,7 @@
 #include "cluster/cluster_cold_relmap.h"
 #include "cluster/cluster_control_native_files.h"
 #include "cluster/cluster_control_debt_transition.h"
+#include "cluster/cluster_recovery_debt_internal.h"
 #include "common/cryptohash.h"
 #include "common/sha2.h"
 #include "cluster/cluster_cf_enqueue.h"
@@ -743,6 +744,8 @@ bool cluster_undo_smgr_recovery_abort_write_v1(ClusterUndoSmgrRecoveryStampV1 st
 	return stamp_write_ok;
 }
 
+static const ClusterControlRootFileToken *fixture_census_root;
+
 static void reset(void)
 {
 	start_native_table_reset();
@@ -840,6 +843,10 @@ static void reset(void)
 	typed.census_root_captured = true;
 	typed.census_root.system_identifier = 91;
 	memset(typed.census_root.image_sha256, 0x3c, sizeof(typed.census_root.image_sha256));
+	if (fixture_census_root) {
+		typed.census_root = *fixture_census_root;
+		clusterStartupWriter.claim.identity.system_identifier = typed.census_root.system_identifier;
+	}
 	memset(clusterStartupWriter.claim.identity.storage_uuid, 1, 16);
 	memset(clusterStartupWriter.claim.identity.authority_uuid, 2, 16);
 	clusterStartupWriter.claim.identity.thread_claim_created_at = 100;
