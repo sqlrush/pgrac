@@ -10275,11 +10275,11 @@ test_cluster_undo_block0_current: test_cluster_undo_block0_current.c unit_test.h
 # unmodified.
 test_cluster_undo_header_durability: test_cluster_undo_header_durability.c unit_test.h \
 		$(top_srcdir)/src/backend/cluster/storage/cluster_undo_smgr.c \
-		$(CLUSTER_UNDO_BUF_O) $(CLUSTER_UNDO_ROOT_DESCRIPTOR_O) \
+		$(CLUSTER_UNDO_BUF_O) $(CLUSTER_UNDO_ROOT_DESCRIPTOR_O) test_cluster_smgr_inventory_slot.o \
 		$(top_builddir)/src/backend/cluster/storage/cluster_undo_block0.o \
 		$(top_builddir)/src/backend/cluster/storage/cluster_undo_block0_resident.o
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
-		$(CLUSTER_UNDO_BUF_O) $(CLUSTER_UNDO_ROOT_DESCRIPTOR_O) \
+		$(CLUSTER_UNDO_BUF_O) $(CLUSTER_UNDO_ROOT_DESCRIPTOR_O) test_cluster_smgr_inventory_slot.o \
 		$(top_builddir)/src/backend/cluster/storage/cluster_undo_block0.o \
 		$(top_builddir)/src/backend/cluster/storage/cluster_undo_block0_resident.o \
 		$(CLUSTER_UNDO_TEST_GC_SECTIONS) \
@@ -10358,21 +10358,29 @@ test_cluster_tt_checkpoint_cuts test_cluster_tt_checkpoint_native test_cluster_t
 		test_cluster_tt_checkpoint_redo.inc $(CLUSTER_SIDE_UNDO_O) \
 		test_cluster_undo_segment_init.o cluster_unit_page_checksum.o \
 		$(top_srcdir)/src/backend/cluster/storage/cluster_undo_smgr.c \
-		$(CLUSTER_TT_DURABLE_O) $(CLUSTER_UNDO_BUF_O) $(CLUSTER_UNDO_ROOT_DESCRIPTOR_O) \
+		$(CLUSTER_TT_DURABLE_O) $(CLUSTER_UNDO_BUF_O) $(CLUSTER_UNDO_ROOT_DESCRIPTOR_O) test_cluster_smgr_inventory_slot.o \
 		$(CLUSTER_UNDO_BLOCK0_O) $(CLUSTER_UNDO_BLOCK0_RESIDENT_O)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -pthread -ffunction-sections -fdata-sections $< \
 		$(filter test_cluster_side_xact_xactdesc.o test_cluster_undo_segment_init.o cluster_unit_page_checksum.o,$^) \
-		$(CLUSTER_SIDE_UNDO_O) $(CLUSTER_UNDO_BUF_O) $(CLUSTER_UNDO_ROOT_DESCRIPTOR_O) \
+		$(CLUSTER_SIDE_UNDO_O) $(CLUSTER_UNDO_BUF_O) $(CLUSTER_UNDO_ROOT_DESCRIPTOR_O) test_cluster_smgr_inventory_slot.o \
 		$(CLUSTER_UNDO_BLOCK0_O) $(CLUSTER_UNDO_BLOCK0_RESIDENT_O) \
 		$(CLUSTER_UNDO_TEST_GC_SECTIONS) \
 		$(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PORT_LIBS) -o $@
+
+# Link the real inventory while discarding unused allocator functions.
+test_cluster_smgr_inventory_slot.o: $(top_srcdir)/src/backend/cluster/cluster_tt_slot.c \
+		$(top_srcdir)/src/include/cluster/cluster_tt_inventory.h \
+		$(top_srcdir)/src/include/cluster/cluster_undo_segment.h
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
 
 # Spec 8.4A P3 first publication: the fixture includes the real smgr source
 # and runs typed final-path/no-replace behavior against a private temp dir.
 test_cluster_undo_smgr_publication: test_cluster_undo_smgr_publication.c unit_test.h \
 		$(top_srcdir)/src/backend/cluster/storage/cluster_undo_smgr.c \
-		$(top_srcdir)/src/include/cluster/cluster_undo_smgr.h cluster_unit_page_checksum.o
-	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< cluster_unit_page_checksum.o \
+		$(top_srcdir)/src/include/cluster/cluster_undo_smgr.h test_cluster_smgr_inventory_slot.o \
+		$(CLUSTER_UNDO_ROOT_DESCRIPTOR_O) cluster_unit_page_checksum.o
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
+		test_cluster_smgr_inventory_slot.o $(CLUSTER_UNDO_ROOT_DESCRIPTOR_O) cluster_unit_page_checksum.o \
 		$(CLUSTER_UNDO_TEST_GC_SECTIONS) \
 		$(top_builddir)/src/common/libpgcommon_srv.a \
 		$(CLUSTER_UNIT_PORT_LIBS) -o $@

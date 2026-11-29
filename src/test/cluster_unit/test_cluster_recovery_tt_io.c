@@ -39,6 +39,17 @@ static int owner_storage[2];
 ResourceOwner CurrentResourceOwner;
 static ResourceReleaseCallback release_callback;
 static void *release_arg;
+sigjmp_buf *PG_exception_stack;
+ErrorContextCallback *error_context_stack;
+
+void
+pg_re_throw(void)
+{
+	if (PG_exception_stack == NULL)
+		abort();
+	siglongjmp(*PG_exception_stack, 1);
+}
+
 static pg_on_exit_callback exit_callback;
 static Datum exit_arg;
 static int external_fds, opens, resolves, reads, writes, syncs, closes;

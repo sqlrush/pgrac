@@ -16,6 +16,11 @@
 
 #include "cluster/cluster_undo_smgr.h"
 #include "cluster/cluster_undo_capacity.h"
+#include "cluster/cluster_tt_inventory.h"
+#include "access/transam.h"
+#include "storage/ipc.h"
+#include "storage/lwlock.h"
+#include "storage/shmem.h"
 #include "cluster/cluster_undo_segment.h"
 #include "cluster/cluster_undo_record_api.h"
 #include "common/file_perm.h"
@@ -51,6 +56,78 @@ TimestampTz MyStartTimestamp = INT64CONST(0x102030405060);
 int cluster_node_id = 0;
 int pg_file_create_mode = 0600;
 int pg_dir_create_mode = 0700;
+
+/* The file seam runs the production inventory in single-process shared memory. */
+bool cluster_enabled = true;
+TimestampTz PgStartTime = 100;
+static void *inventory_memory;
+static ClusterTTInventoryImageKey observed_key;
+static bool observe_header_io;
+static bool throw_on_open;
+static bool exit_on_open;
+static PGAlignedBlock original_header;
+static pg_on_exit_callback fd_exit_callback;
+static Datum fd_exit_arg;
+
+void *
+ShmemInitStruct(const char *name, Size size, bool *found)
+{
+	UT_ASSERT_EQ(strcmp(name, "ClusterTTSlotShmem"), 0);
+	*found = inventory_memory != NULL;
+	if (!*found)
+		inventory_memory = calloc(1, size);
+	return inventory_memory;
+}
+
+void
+LWLockInitialize(LWLock *lock pg_attribute_unused(), int tranche pg_attribute_unused())
+{}
+
+bool
+LWLockAcquire(LWLock *lock pg_attribute_unused(), LWLockMode mode pg_attribute_unused())
+{
+	return true;
+}
+
+void
+LWLockRelease(LWLock *lock pg_attribute_unused())
+{}
+
+FullTransactionId
+ReadNextFullTransactionId(void)
+{
+	return FullTransactionIdFromU64(500);
+}
+
+void
+before_shmem_exit(pg_on_exit_callback function, Datum arg)
+{
+	fd_exit_callback = function;
+	fd_exit_arg = arg;
+}
+
+static void
+stage_test_image(const PGAlignedBlock *image)
+{
+	ClusterTTInventoryWrite write = { 0 };
+
+	UT_ASSERT(cluster_tt_inventory_begin(&observed_key, &write));
+	UT_ASSERT(cluster_tt_inventory_finish(&write, &observed_key, image));
+}
+
+static void
+check_staged_slot(bool expected)
+{
+	TTSlot slot;
+	uint16 count;
+	uint64 sequence;
+	bool candidate = cluster_tt_inventory_candidate(&observed_key, 0, 701, &slot, &sequence);
+	bool counted = cluster_tt_inventory_count_staged(&observed_key.scope, 701, &count, &sequence);
+
+	UT_ASSERT_EQ(candidate, expected);
+	UT_ASSERT_EQ(counted, expected);
+	UT_ASSERT_EQ(count, expected ? 1 : 0);
+}
 
 static char publication_dir[MAXPGPATH];
 static bool basic_open_forced_error = false;
@@ -141,6 +218,18 @@ ExceptionalCondition(const char *conditionName, const char *fileName, int lineNu
 int
 BasicOpenFile(const char *fileName, int fileFlags)
 {
+	if (throw_on_open) {
+		check_staged_slot(false);
+		if (exit_on_open) {
+			UT_ASSERT_NOT_NULL(fd_exit_callback);
+			if (fd_exit_callback != NULL)
+				fd_exit_callback(1, fd_exit_arg);
+			/* Exit callbacks run before shmem detaches. The original
+			 * writer must already be retired when they return. */
+			stage_test_image(&original_header);
+		}
+		siglongjmp(*PG_exception_stack, 1);
+	}
 	if (basic_open_forced_error) {
 		errno = EACCES;
 		return -1;
@@ -185,6 +274,8 @@ pg_fsync(int fd)
 static ssize_t
 test_product_pwrite(int fd, const void *buf, size_t nbytes, off_t offset)
 {
+	if (observe_header_io)
+		check_staged_slot(false);
 	if (capacity_test_attached) {
 		uint64 sequence;
 		UT_ASSERT(!cluster_undo_capacity_change_sample(&sequence));
@@ -1112,6 +1203,108 @@ UT_TEST(test_torn_header_range_write_remains_corrupt_and_blocks_next_patch)
 	remove_if_present(path);
 }
 
+UT_TEST(test_shared_header_writers_invalidate_inventory_at_real_io)
+{
+	ClusterUndoRootDescriptorV1 descriptor = { .descriptor_incarnation = 1,
+											   .root_kind = CLUSTER_UNDO_ROOT_KIND_SHARED,
+											   .owner_node = -1,
+											   .root_uuid = { 1 },
+											   .system_identifier = 1 };
+	ClusterUndoBlock0ResolvedRoot root;
+	enum { WHOLE, RANGE, SHORT_WRITE, SYNC_ERROR, OPEN_ERROR, BACKEND_EXIT, DIRECT_FD };
+	PGAlignedBlock successor;
+	TTSlot *slot = &((UndoSegmentHeaderData *)original_header.data)->tt_slots[0];
+	const TTSlot *next_slot = &((UndoSegmentHeaderData *)successor.data)->tt_slots[0];
+	char path[MAXPGPATH];
+	struct stat file;
+	volatile bool caught = false;
+	int fd;
+
+	cluster_tt_slot_shmem_init();
+	cluster_tt_slot_confirm_clean_start(false, 0);
+	UT_ASSERT(cluster_undo_root_namespace_id(1, 0, &descriptor.namespace_id));
+	UT_ASSERT(cluster_undo_root_descriptor_resolve(&descriptor, CLUSTER_UNDO_PATH_RUNTIME_SHARED, 1,
+												   1, &root));
+	UT_ASSERT(cluster_tt_inventory_local_scope(&root, &observed_key.scope));
+	observed_key.segment_id = 1;
+	observed_key.generation = (ClusterUndoBlock0Generation){ true, 0 };
+	cluster_undo_segment_make_header_bytes(1, 1, original_header.data);
+	slot->xid = 701;
+	slot->status = TT_SLOT_ACTIVE;
+	UT_ASSERT(cluster_undo_segment_header_seal(original_header.data));
+	resolve_final(path);
+	write_segment_file(path, original_header.data, UNDO_SEGMENT_SIZE_BYTES);
+	UT_ASSERT_EQ(stat(path, &file), 0);
+	observed_key.file = (ClusterUndoSmgrRecoveryFileV1){ .exists = true,
+														 .device = file.st_dev,
+														 .inode = file.st_ino,
+														 .size = file.st_size };
+
+	fd = open(path, O_RDWR);
+	UT_ASSERT(fd >= 0);
+	successor = original_header;
+	((UndoSegmentHeaderData *)successor.data)->tt_slots[0].xid = 702;
+	for (int scenario = WHOLE; scenario <= DIRECT_FD; scenario++) {
+		/* Restore the exact on-disk predecessor before qualifying each case. */
+		UT_ASSERT_EQ(pwrite(fd, original_header.data, BLCKSZ, 0), BLCKSZ);
+		stage_test_image(&original_header);
+		check_staged_slot(true);
+		UT_ASSERT(cluster_undo_smgr_write_block(root.intent, 1, 1, 1, original_header.data, false));
+		check_staged_slot(true); /* A data block does not change the TT. */
+
+		observe_header_io = true;
+		if (scenario == WHOLE || scenario == SHORT_WRITE) {
+			pwrite_half = scenario == SHORT_WRITE;
+			UT_ASSERT_EQ(cluster_undo_smgr_write_block(root.intent, 1, 1, 0, successor.data, true),
+						 !pwrite_half);
+			pwrite_half = false;
+		} else if (scenario == OPEN_ERROR || scenario == BACKEND_EXIT) {
+			caught = false;
+			exit_on_open = scenario == BACKEND_EXIT;
+			cluster_undo_smgr_fd_cache_reset();
+			throw_on_open = true;
+			PG_TRY();
+			{
+				(void)cluster_undo_smgr_write_header_bytes(
+					root.intent, 1, 1, offsetof(UndoSegmentHeaderData, tt_slots),
+					(const char *)next_slot, sizeof(*next_slot));
+			}
+			PG_CATCH();
+			{
+				caught = true;
+			}
+			PG_END_TRY();
+			throw_on_open = false;
+			UT_ASSERT(caught);
+		} else if (scenario == DIRECT_FD) {
+			UT_ASSERT(cluster_undo_smgr_header_writer_write(
+				fd, root.intent, 1, 1, offsetof(UndoSegmentHeaderData, tt_slots),
+				(const char *)next_slot, sizeof(*next_slot)));
+		} else {
+			fsync_fail_on_call = scenario == SYNC_ERROR ? fsync_calls + 1 : 0;
+			UT_ASSERT_EQ(cluster_undo_smgr_write_header_bytes(
+							 root.intent, 1, 1, offsetof(UndoSegmentHeaderData, tt_slots),
+							 (const char *)next_slot, sizeof(*next_slot)),
+						 scenario == RANGE);
+			fsync_fail_on_call = 0;
+		}
+		observe_header_io = false;
+		check_staged_slot(exit_on_open);
+		exit_on_open = false;
+		if (scenario == WHOLE || scenario == RANGE || scenario == DIRECT_FD) {
+			TTSlot persisted;
+
+			UT_ASSERT_EQ(
+				pread(fd, &persisted, sizeof(persisted), offsetof(UndoSegmentHeaderData, tt_slots)),
+				sizeof(persisted));
+			UT_ASSERT_EQ(persisted.xid, 702);
+		}
+	}
+	UT_ASSERT_EQ(close(fd), 0);
+	cluster_undo_smgr_fd_cache_reset();
+	remove_if_present(path);
+}
+
 int
 main(void)
 {
@@ -1119,7 +1312,8 @@ main(void)
 
 	UT_ASSERT_NOT_NULL(mkdtemp(template));
 	strlcpy(publication_dir, template, sizeof(publication_dir));
-	UT_PLAN(32);
+	UT_PLAN(33);
+	UT_RUN(test_shared_header_writers_invalidate_inventory_at_real_io);
 	UT_RUN(test_header_range_writer_preserves_other_slots_under_whole_page_lock);
 	UT_RUN(test_torn_header_range_write_remains_corrupt_and_blocks_next_patch);
 	UT_RUN(test_published_header_has_whole_page_checksum);

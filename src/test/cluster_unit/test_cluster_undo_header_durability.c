@@ -77,6 +77,7 @@ BackendType MyBackendType = B_INVALID;
 AuxProcType MyAuxProcType = NotAnAuxProcess;
 int MyProcPid = 4321;
 pg_time_t MyStartTime = 0;
+TimestampTz PgStartTime = 100;
 TimestampTz MyStartTimestamp = INT64CONST(0x102030405060);
 int pg_file_create_mode = 0600;
 int pg_dir_create_mode = 0700;
