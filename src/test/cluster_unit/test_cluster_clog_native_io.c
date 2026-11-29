@@ -166,6 +166,82 @@ UT_TEST(native_status_miss_loads_complete_frame_not_file_header)
 	close(borrowed);
 }
 
+static char replacement_path[MAXPGPATH];
+
+static void
+replace_file_at_last_read(void)
+{
+	if (reads == 3)
+		UT_ASSERT_EQ(rename(replacement_path, filename), 0);
+}
+
+static void
+expire_borrow_at_last_read(void)
+{
+	if (reads == 3)
+		native_current = false;
+}
+
+static void
+expect_refused_install(void)
+{
+	UT_ASSERT(native_status_raises(true));
+	UT_ASSERT_EQ(reads, 3);
+	UT_ASSERT_EQ(states[0], SLRU_PAGE_EMPTY);
+	UT_ASSERT_EQ(cached_bindings[0].identity.format_id, 0);
+	UT_ASSERT(!identities[0].identity.birth_observed);
+	UT_ASSERT_EQ((uint8) page.data[0], 0x41);
+	UT_ASSERT(!io_held && !dirty[0]);
+	UT_ASSERT_EQ(native_acquires, native_releases);
+	UT_ASSERT_EQ(native_borrows, 0);
+	UT_ASSERT_EQ(closes, 1);
+	UT_ASSERT_EQ(inserts + writes + queues, 0);
+}
+
+UT_TEST(native_read_rechecks_original_borrow_before_install)
+{
+	native_reset(); dirty[0] = false; states[0] = SLRU_PAGE_EMPTY;
+	managed_read_hook = expire_borrow_at_last_read;
+	expect_refused_install();
+	managed_read_hook = NULL;
+	native_current = true;
+	UT_ASSERT(!native_status_raises(true));
+	UT_ASSERT_EQ(reads, 6);
+	UT_ASSERT_EQ((uint8) page.data[0], 0x31);
+	close(borrowed);
+}
+
+UT_TEST(native_read_rechecks_named_file_before_install)
+{
+	uint8 header[CLUSTER_CLOG_FILE_HEADER_BYTES];
+	uint8 frame[CLUSTER_CLOG_FRAME_BYTES];
+	uint8 payload[BLCKSZ];
+	XLogRecPtr lsn;
+	int fd;
+
+	native_reset(); dirty[0] = false; states[0] = SLRU_PAGE_EMPTY;
+	snprintf(replacement_path, sizeof(replacement_path), "%s/next", directory);
+	fd = open(replacement_path, O_CREAT | O_EXCL | O_RDWR, 0600);
+	UT_ASSERT(fd >= 0);
+	memset(payload, 0x35, sizeof(payload));
+	UT_ASSERT(cluster_clog_file_header_encode_v2(&binding, header, sizeof(header)));
+	UT_ASSERT(cluster_clog_file_page_encode_v2(&binding, identities, payload,
+											  sizeof(payload), frame, sizeof(frame)));
+	UT_ASSERT_EQ(pwrite(fd, header, sizeof(header), 0), sizeof(header));
+	UT_ASSERT_EQ(pwrite(fd, frame, sizeof(frame), sizeof(header) + 3 * sizeof(frame)), sizeof(frame));
+	UT_ASSERT_EQ(close(fd), 0);
+	managed_read_hook = replace_file_at_last_read;
+	expect_refused_install();
+	managed_read_hook = NULL;
+	UT_ASSERT(!native_status_raises(true));
+	UT_ASSERT_EQ(reads, 6);
+	UT_ASSERT_EQ((uint8) page.data[0], 0x35);
+	/* The second xid was IN_PROGRESS in the replaced file. */
+	UT_ASSERT_EQ(TransactionIdGetStatus(98305, &lsn), TRANSACTION_STATUS_COMMITTED);
+	UT_ASSERT_EQ(reads, 6);
+	close(borrowed);
+}
+
 UT_TEST(native_unknown_missing_and_stale_refuse_before_status_effects)
 {
 	for (unsigned fault = 0; fault < 4; fault++) {
@@ -490,7 +566,7 @@ int NATIVE_CLOG_IO_MAIN(void)
 	strlcpy(directory, "/tmp/pgrac-clog-native-XXXXXX", sizeof(directory));
 	if (mkdtemp(directory) == NULL) abort();
 	snprintf(filename, sizeof(filename), "%s/0000", directory);
-	UT_PLAN(19);
+	UT_PLAN(21);
 	UT_RUN(native_status_reads_selected_managed_cache);
 	UT_RUN(native_status_update_keeps_managed_birth_and_wal_writer);
 	UT_RUN(native_status_miss_loads_complete_frame_not_file_header);
@@ -510,6 +586,8 @@ int NATIVE_CLOG_IO_MAIN(void)
 	UT_RUN(native_dirty_victim_writes_selected_frame_before_reuse);
 	UT_RUN(native_segno_only_sync_refuses_without_opening_a_file);
 	UT_RUN(native_open_gap_waits_for_original_writer_success_or_failure);
+	UT_RUN(native_read_rechecks_original_borrow_before_install);
+	UT_RUN(native_read_rechecks_named_file_before_install);
 	unlink(filename); rmdir(directory);
 	UT_DONE(); return ut_failed_count != 0;
 }

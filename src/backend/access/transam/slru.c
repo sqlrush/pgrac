@@ -157,6 +157,10 @@ static SlruErrorCause slru_errcause;
 static int	slru_errno;
 
 
+struct ClusterControlNativeFileBorrowV2;
+static bool SlruReadClogPage(SlruCtl ctl, int slotno, int pageno, int fd,
+							 const ClusterClogFileBindingV2 *expected,
+							 const struct ClusterControlNativeFileBorrowV2 *borrow);
 static void SimpleLruZeroLSNs(SlruCtl ctl, int slotno);
 static void SimpleLruWaitIO(SlruCtl ctl, int slotno);
 static void SlruInternalWritePage(SlruCtl ctl, int slotno, SlruWriteAll fdata);
@@ -991,6 +995,8 @@ SimpleLruNativeClogReadV2(SlruCtl ctl, int pageno, bool write_ok)
 					XidFromFullTransactionId(page->identity.birth_full_xid) / 32768 != pageno ||
 					page->identity.page_lsn == PG_UINT64_MAX || page->image_lsn == PG_UINT64_MAX)
 					SlruNativeClogRefuse();
+				if (!ctl->clog_native_current(&borrow))
+					SlruNativeClogRefuse();
 				SlruRecentlyUsed(shared, slotno);
 				pgstat_count_slru_page_hit(shared->slru_stats_idx);
 				break;
@@ -1003,12 +1009,10 @@ SimpleLruNativeClogReadV2(SlruCtl ctl, int pageno, bool write_ok)
 				/* Opening dropped ControlLock: reselect, including victim write. */
 				continue;
 			}
-			if (!SimpleLruReadClogPageV2(ctl, slotno, pageno, fd, &binding))
+			if (!SlruReadClogPage(ctl, slotno, pageno, fd, &binding, &borrow))
 				SlruNativeClogRefuse();
 			break;
 		}
-		if (!ctl->clog_native_current(&borrow))
-			SlruNativeClogRefuse();
 	}
 	PG_FINALLY();
 	{
@@ -1524,9 +1528,10 @@ SimpleLruWritePage(SlruCtl ctl, int slotno)
 	SlruInternalWritePage(ctl, slotno, NULL);
 }
 
-bool
-SimpleLruReadClogPageV2(SlruCtl ctl, int slotno, int pageno, int fd,
-						 const ClusterClogFileBindingV2 *expected)
+static bool
+SlruReadClogPage(SlruCtl ctl, int slotno, int pageno, int fd,
+				 const ClusterClogFileBindingV2 *expected,
+				 const struct ClusterControlNativeFileBorrowV2 *borrow)
 {
 	SlruShared shared;
 	ClusterClogFileBindingV2 binding;
@@ -1573,6 +1578,20 @@ SimpleLruReadClogPageV2(SlruCtl ctl, int slotno, int pageno, int fd,
 		pgstat_report_wait_start(WAIT_EVENT_SLRU_READ);
 		ok = cluster_clog_storage_read_page_v2(fd, &binding, pageno, &observed,
 												payload.data, BLCKSZ);
+		/* A valid frame can also come from a replaced segment. Check the
+		 * selected name while the native borrow and the slot I/O lock still
+		 * protect the read. Keep filesystem calls outside ControlLock. */
+		if (ok && borrow != NULL)
+		{
+			char		path[MAXPGPATH];
+			struct stat held;
+			struct stat named;
+
+			SlruFileName(ctl, path, binding.segment);
+			ok = fstat(fd, &held) == 0 && lstat(path, &named) == 0 &&
+				S_ISREG(named.st_mode) && held.st_dev == named.st_dev &&
+				held.st_ino == named.st_ino;
+		}
 		pgstat_report_wait_end();
 	}
 	PG_CATCH();
@@ -1589,6 +1608,12 @@ SimpleLruReadClogPageV2(SlruCtl ctl, int slotno, int pageno, int fd,
 	if (shared->page_status[slotno] != SLRU_PAGE_READ_IN_PROGRESS ||
 		shared->page_number[slotno] != pageno || shared->page_dirty[slotno])
 		ok = false;
+#ifdef USE_PGRAC_CLUSTER
+	/* Reacquiring ControlLock can wait. Validate the original table borrow
+	 * at installation, while the payload is still private. */
+	if (ok && borrow != NULL)
+		ok = ctl->clog_native_current(borrow);
+#endif
 	if (ok)
 	{
 		memcpy(shared->page_buffer[slotno], payload.data, BLCKSZ);
@@ -1603,6 +1628,13 @@ SimpleLruReadClogPageV2(SlruCtl ctl, int slotno, int pageno, int fd,
 	if (ok)
 		pgstat_count_slru_page_read(shared->slru_stats_idx);
 	return ok;
+}
+
+bool
+SimpleLruReadClogPageV2(SlruCtl ctl, int slotno, int pageno, int fd,
+						const ClusterClogFileBindingV2 *expected)
+{
+	return SlruReadClogPage(ctl, slotno, pageno, fd, expected, NULL);
 }
 
 /* A managed write uses the same slot/ControlLock/per-buffer I/O protocol, but

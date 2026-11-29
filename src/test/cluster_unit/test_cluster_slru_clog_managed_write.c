@@ -47,6 +47,7 @@ static const char *registered;
 static unsigned inserts, wal_throw;
 static bool change_birth, change_image, advance_source;
 static bool change_binding, read_throw;
+static void (*managed_read_hook)(void);
 static unsigned reads;
 static bool read_gap_zero, read_gap_caught;
 static XLogRecPtr actual_end;
@@ -114,6 +115,7 @@ managed_fixture_pread(int fd, void *bytes, size_t length, off_t offset)
 {
 	UT_ASSERT(!control_held && io_held);
 	reads++;
+	if (managed_read_hook) managed_read_hook();
 	if (read_gap_zero) {
 		/* One raw backend enters under the original ControlLock while this
 		 * managed reader still owns the per-buffer I/O lock. */
@@ -177,6 +179,7 @@ managed_reset(void)
 #endif
 	inserts = wal_throw = 0; actual_end = 1000;
 	change_birth = change_image = advance_source = false;
+	managed_read_hook = NULL;
 	change_binding = read_throw = read_gap_zero = read_gap_caught = false; reads = 0;
 }
 static XLogRecPtr
