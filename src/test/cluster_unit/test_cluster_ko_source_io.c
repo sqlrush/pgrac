@@ -154,6 +154,7 @@ cluster_page_wal_flush_source_v1(const ClusterPageWalBindingV1 *in,
 #define BufferDescriptorGetContentLock(buf) (&source_lock)
 #define LWLockConditionalAcquire source_acquire
 #define LWLockRelease source_release
+#define LWLockReleaseWithoutSourceProgress source_release
 #define LWLockHeldByMe(lock) source_locked
 #define LWLockHeldByMeInMode(lock, mode) source_locked
 #undef BufHdrGetBlock

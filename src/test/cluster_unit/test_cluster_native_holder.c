@@ -37,6 +37,9 @@ rf_page_online_plan_holder_image_covers_v1(const RfPageOnlinePlanV1 *plan,
 }
 static LWLock holder_mapping_lock;
 static bool holder_content_busy;
+#ifdef NATIVE_HOLDER_WRITEBACK
+static bool (*holder_competing_content)(LWLockMode mode);
+#endif
 static unsigned holder_pins, holder_fuses;
 static unsigned holder_interrupt_repairs, holder_interrupt_releases;
 static bool holder_peer_current = true;
@@ -64,6 +67,9 @@ static bool holder_conditional(LWLock *lock, LWLockMode mode)
 {
 	UT_ASSERT(lock == BufferDescriptorGetContentLock(&request_buf));
 	if (holder_content_busy) return false;
+#ifdef NATIVE_HOLDER_WRITEBACK
+	if (holder_competing_content != NULL && holder_competing_content(mode)) return false;
+#endif
 	LWLockAcquire(lock, mode); return true;
 }
 /* The PCM fixture's OS lock leaf has no interrupt hold. Preserve the real

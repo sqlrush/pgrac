@@ -952,7 +952,7 @@ UT_TEST(test_real_fpi_delta_image_covers_original_pi_range)
 /* Restore a hole-bearing FPI and two subsequent records with the real codecs.
  * For raw formats deliberately leave live payload between the header bounds. */
 typedef enum HolderPageKind {
-	HOLDER_HEAP, HOLDER_PLAIN_HEAP, HOLDER_BTREE, HOLDER_BTREE_META, HOLDER_UNKNOWN_OPAQUE,
+	HOLDER_HEAP, HOLDER_PLAIN_HEAP, HOLDER_BTREE, HOLDER_BTREE_META, HOLDER_UNKNOWN_OPAQUE, HOLDER_UNKNOWN_FLAGS,
 	HOLDER_RAW, HOLDER_VM, HOLDER_FSM
 } HolderPageKind;
 
@@ -965,6 +965,7 @@ check_holder_image(HolderPageKind kind, uint8 fpi_op)
 	RfPageOnlinePlanV1 *plan = NULL;
 	RfPageOnlineTargetViewV1 target;
 	ClusterPageWalBindingV1 bindings[3] = {{0}};
+	const bool btree_leaf = kind == HOLDER_BTREE || kind == HOLDER_UNKNOWN_FLAGS;
 	const bool slots = kind == HOLDER_HEAP || kind == HOLDER_PLAIN_HEAP || kind == HOLDER_BTREE;
 	const unsigned count = slots && fpi_op == 0 ? 3 : 1;
 	ForkNumber forknum = kind == HOLDER_VM ? VISIBILITYMAP_FORKNUM :
@@ -1008,7 +1009,7 @@ check_holder_image(HolderPageKind kind, uint8 fpi_op)
 		record->lsn = fixture.reader.ReadRecPtr = (i + 1) * 0x100;
 		record->next_lsn = fixture.reader.EndRecPtr = (i + 2) * 0x100;
 		tuple.t_info = sizeof(tuple);
-		if (kind == HOLDER_BTREE || kind == HOLDER_BTREE_META) {
+		if (btree_leaf || kind == HOLDER_BTREE_META) {
 			record->header.xl_rmid = RM_BTREE_ID;
 			record->header.xl_info = XLOG_BTREE_INSERT_LEAF;
 			record->main_data = (char *)&insert;
@@ -1028,16 +1029,18 @@ check_holder_image(HolderPageKind kind, uint8 fpi_op)
 			PageHeader base = (PageHeader)fixture.image.data;
 			if (kind == HOLDER_HEAP)
 				PageInitHeapPage(fixture.image.data, BLCKSZ, 0);
-			else if (kind == HOLDER_BTREE || kind == HOLDER_BTREE_META ||
+			else if (btree_leaf || kind == HOLDER_BTREE_META ||
 					 kind == HOLDER_UNKNOWN_OPAQUE) {
 				PageInit(fixture.image.data, BLCKSZ, sizeof(BTPageOpaqueData));
 				BTPageGetOpaque(fixture.image.data)->btpo_flags =
-					kind == HOLDER_BTREE ? BTP_LEAF :
+					btree_leaf ? BTP_LEAF :
 					kind == HOLDER_BTREE_META ? BTP_META : 0x8000;
 			} else
 				PageInit(fixture.image.data, BLCKSZ, 0);
 			base->pd_block_scn = 11;
-			if (slots || kind == HOLDER_UNKNOWN_OPAQUE) {
+			if (kind == HOLDER_UNKNOWN_FLAGS)
+				base->pd_flags |= 0x1000;
+			if (slots || kind == HOLDER_UNKNOWN_OPAQUE || kind == HOLDER_UNKNOWN_FLAGS) {
 				union {
 					HeapTupleHeaderData header;
 					char bytes[MinHeapTupleSize];
@@ -1092,8 +1095,20 @@ check_holder_image(HolderPageKind kind, uint8 fpi_op)
 		UT_ASSERT(!HOLDER_COVERS(false));
 		h->pd_checksum = ((const PageHeaderData *)target.canonical_page)->pd_checksum;
 	}
+	if (kind == HOLDER_UNKNOWN_FLAGS) {
+		UT_ASSERT((h->pd_flags & ~PD_VALID_FLAG_BITS) != 0);
+		UT_ASSERT(rf_page_online_plan_image_covers_v1(plan, &bindings[count - 1],
+			holder.data, bindings, &bindings[count - 1]));
+	}
 	holder.data[h->pd_lower + 3] ^= 0x39;
 	UT_ASSERT(HOLDER_COVERS(false) == slots);
+	if (kind == HOLDER_BTREE && fpi_op != 0) {
+		/* A reserved bit on the holder alone also precludes normalization. */
+		h->pd_flags ^= 0x1000;
+		UT_ASSERT(!HOLDER_COVERS(false));
+		UT_ASSERT(reason && strcmp(reason, "page_header") == 0);
+		h->pd_flags ^= 0x1000;
+	}
 	if (!slots) {
 		/* Recomputed checksums never conceal changed VM or raw MAIN payload. */
 		h->pd_checksum = pg_checksum_page(holder.data, bindings[0].identity.blockno);
@@ -1158,10 +1173,16 @@ UT_TEST(test_holder_hint_fpi_keeps_unknown_and_vm_payload)
 	check_holder_image(HOLDER_VM, XLOG_FPI_FOR_HINT);
 }
 
+UT_TEST(test_holder_fpi_unknown_header_flags_keep_exact_payload)
+{
+	check_holder_image(HOLDER_UNKNOWN_FLAGS, XLOG_FPI);
+	check_holder_image(HOLDER_UNKNOWN_FLAGS, XLOG_FPI_FOR_HINT);
+}
+
 int
 main(void)
 {
-	UT_PLAN(22);
+	UT_PLAN(23);
 	UT_RUN(test_same_thread_generations_keep_separate_prefixes_and_full_claims);
 	UT_RUN(test_reverse_real_fpi_delta_chain_owns_reader_bytes);
 	UT_RUN(test_cycle_and_branch_do_not_expose_canonical_pages);
@@ -1184,6 +1205,7 @@ main(void)
 	UT_RUN(test_holder_xlog_fpi_binds_btree_slots);
 	UT_RUN(test_holder_hint_fpi_binds_btree_slots);
 	UT_RUN(test_holder_hint_fpi_keeps_unknown_and_vm_payload);
+	UT_RUN(test_holder_fpi_unknown_header_flags_keep_exact_payload);
 	UT_DONE();
 	return ut_failed_count != 0;
 }

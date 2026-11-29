@@ -212,6 +212,77 @@ UT_TEST(shared_source_post_lock_io_precedes_raced_dirty)
 	writeback_idle();
 }
 
+/* Checkpoint wins after PinBuffer_Locked released the header. The other
+ * actor's content SHARE conflicts only with an EXCLUSIVE request. */
+static bool checkpoint_wins_before_s_source_flush(LWLockMode mode)
+{
+	LWLock *lock = BufferDescriptorGetContentLock(&request_buf);
+
+	holder_competing_content = NULL;
+	UT_ASSERT_EQ(holder_pins, 1);
+	UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0);
+	LWLockAcquire(lock, LW_SHARED);
+	UT_ASSERT(holder_output_start(&request_buf, false));
+	/* Restore the holder actor's lock stack. The checkpoint retains SHARE
+	 * until writeback_existing_output_end completes the real output. */
+	LWLockRelease(lock);
+	return mode == LW_EXCLUSIVE;
+}
+
+UT_TEST(shared_source_hint_flush_yields_to_racing_checkpoint)
+{
+	HolderFixture f;
+	volatile bool caught = false;
+	volatile ResourceXApplyResult result = RESOURCE_X_APPLY_BAD_STATE;
+	bool started = holder_start_mode(&f, PCM_STATE_S);
+
+	UT_ASSERT(started);
+	if (!started) return;
+	writeback_dirty();
+	holder_writes = park_count = 0;
+	park_frame = NULL;
+	park_write_generation = 0;
+	holder_competing_content = checkpoint_wins_before_s_source_flush;
+	cluster_trace_block_io = true;
+	PG_TRY(); { result = holder_capture(&f); }
+	PG_CATCH(); { caught = true; }
+	PG_END_TRY();
+	cluster_trace_block_io = false;
+	UT_ASSERT(!caught);
+	UT_ASSERT(holder_competing_content == NULL);
+	holder_competing_content = NULL;
+	UT_ASSERT_EQ(result, RESOURCE_X_APPLY_BAD_STATE);
+	UT_ASSERT_EQ(park_count, 1);
+	UT_ASSERT(park_frame == &f.block);
+	UT_ASSERT_EQ(park_write_generation, 1);
+	UT_ASSERT(!park_content_busy);
+	UT_ASSERT_EQ(holder_writes, 0);
+	UT_ASSERT_EQ(holder_pins, 0);
+	UT_ASSERT(ResourceOwnerHasBufferIO(CurrentResourceOwner, 1));
+	writeback_existing_output_end(false);
+	UT_ASSERT_EQ(holder_writes, 1);
+	writeback_idle();
+}
+
+UT_TEST(shared_source_hint_flush_writes_when_uncontended)
+{
+	HolderFixture f;
+	bool started = holder_start_mode(&f, PCM_STATE_S);
+
+	UT_ASSERT(started);
+	if (!started) return;
+	writeback_dirty();
+	holder_writes = park_count = 0;
+	cluster_trace_block_io = true;
+	UT_ASSERT_EQ(holder_capture(&f), RESOURCE_X_APPLY_BAD_STATE);
+	cluster_trace_block_io = false;
+	UT_ASSERT_EQ(park_count, 0);
+	UT_ASSERT_EQ(holder_writes, 1);
+	UT_ASSERT((pg_atomic_read_u32(&request_buf.state) & BM_DIRTY) == 0);
+	writeback_file_matches();
+	writeback_idle();
+}
+
 UT_TEST(existing_output_event_releases_same_parked_service_without_new_request)
 {
 	for (int target = PCM_STATE_S; target <= PCM_STATE_X; target++) {
@@ -428,11 +499,13 @@ UT_TEST(dirty_activation_fence_refuses_before_output_IO_or_file_write)
 
 int main(void)
 {
-	UT_PLAN(14);
+	UT_PLAN(16);
 	UT_RUN(dirty_current_write_completes_before_original_holder_publication);
 	UT_RUN(permanent_current_flushes_WAL_before_DATA_without_changing_shared_checksum);
 	UT_RUN(shared_source_parks_only_while_original_output_is_active);
 	UT_RUN(shared_source_post_lock_io_precedes_raced_dirty);
+	UT_RUN(shared_source_hint_flush_yields_to_racing_checkpoint);
+	UT_RUN(shared_source_hint_flush_writes_when_uncontended);
 	UT_RUN(existing_output_event_releases_same_parked_service_without_new_request);
 	UT_RUN(output_release_before_BUSY_return_is_not_lost);
 	UT_RUN(redirty_during_write_retains_same_source_and_requires_its_next_write);

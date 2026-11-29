@@ -66,6 +66,16 @@ de_handoff(const ResourceXDeliveryClaim *execution, const ResourceXDecodedAcquir
 	de_event(4);
 	return result;
 }
+/* Expose only the content-lock request in the real post-install handoff. */
+static void (*de_handoff_lock_probe)(LWLock *, LWLockMode);
+static bool
+de_handoff_content_acquire(LWLock *lock, LWLockMode mode)
+{
+	if (de_handoff_lock_probe != NULL)
+		de_handoff_lock_probe(lock, mode);
+	return LWLockAcquire(lock, mode);
+}
+#define LWLockAcquire de_handoff_content_acquire
 #define LockBufHdr stage_header_lock
 #define GetPrivateRefCount(buffer) request_private_pin(buffer)
 #define cluster_bufmgr_pcm_own_acquire_prepare_disk_exact de_prepare
@@ -73,6 +83,7 @@ de_handoff(const ResourceXDeliveryClaim *execution, const ResourceXDecodedAcquir
 #define cluster_pcm_lock_resource_x_requester_acquire_read_handoff_exact de_handoff
 #define ereport(level, rest) dg_native_report(level)
 #include "test_cluster_native_disk_episode.inc"
+#undef LWLockAcquire
 #undef ereport
 #undef cluster_pcm_lock_resource_x_requester_acquire_read_handoff_exact
 #undef cluster_bufmgr_pcm_own_acquire_continue_disk_exact

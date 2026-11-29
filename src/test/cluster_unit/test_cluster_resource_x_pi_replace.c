@@ -247,7 +247,8 @@ replace_dependency_plan(ReplaceFixture *f, bool first_covered, const ClusterPage
 	RfPageOnlineTargetViewV1 target = {0};
 	unsigned count = 0, participants = foreign && foreign_covered ? 2 : 1;
 	if (first_covered) bindings[count++] = &f->old.first;
-	bindings[count++] = &f->old.last;
+	if (!cluster_page_wal_same_mutation_v1(&f->old.last, &f->last))
+		bindings[count++] = &f->old.last;
 	if (participants == 2) bindings[count++] = foreign;
 	bindings[count++] = &f->last;
 	sources[0] = f->old.last.source;
@@ -719,7 +720,8 @@ UT_TEST(test_covered_foreign_dependency_keeps_both_scopes_until_DATA)
 	UT_ASSERT(!pi_retire(&f.old, false)); UT_ASSERT_EQ(replace_references, refs - 4);
 	replace_end(&f);
 }
-UT_TEST(test_non_source_revoke_keeps_covered_foreign_local_PI)
+static void
+replace_non_source_foreign_pi(bool same_resident)
 {
 	ReplaceFixture f;
 	ClusterPageWalBindingV1 foreign;
@@ -737,6 +739,8 @@ UT_TEST(test_non_source_revoke_keeps_covered_foreign_local_PI)
 	state = f.old.source.m.state;
 	old = state->pi_carrier;
 	foreign = replace_dependency(&f);
+	if (same_resident)
+		f.last = f.old.last;
 	f.block.common.target_mode = PCM_STATE_X;
 	f.block.body.acquire_decision.source_node = 2;
 	f.block.body.acquire_decision.required_holders_bitmap =
@@ -748,6 +752,9 @@ UT_TEST(test_non_source_revoke_keeps_covered_foreign_local_PI)
 	UT_ASSERT_EQ(replace_prepare(&f), RESOURCE_X_APPLY_LOCAL_WAIT);
 	UT_ASSERT_EQ(replace_references, refs);
 	if (!replace_dependency_plan(&f, true, &foreign, true)) { UT_ASSERT(false); goto done; }
+	/* This resident page is the actual capture input, including its unused bytes. */
+	if (same_resident)
+		f.page = f.old.source.page;
 	result = replace_prepare(&f);
 	UT_ASSERT_EQ(result, RESOURCE_X_APPLY_APPLIED);
 	if (result != RESOURCE_X_APPLY_APPLIED) goto done;
@@ -778,18 +785,44 @@ UT_TEST(test_non_source_revoke_keeps_covered_foreign_local_PI)
 	UT_ASSERT(cluster_pcm_local_pi_snapshot_v1(f.old.local.resource, &local));
 	UT_ASSERT(cluster_page_wal_same_mutation_v1(&local.last, &foreign));
 	clean_send(&state->holder_status_intent.slot);
+	if (same_resident) {
+		UT_ASSERT(memcmp(body.page, f.page.data, BLCKSZ) == 0);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&quiet, f.page.data),
+			RESOURCE_X_APPLY_APPLIED);
+		f.page.data[BLCKSZ - 1] ^= 1;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&quiet, f.page.data),
+			RESOURCE_X_APPLY_LOCAL_WAIT);
+		f.page.data[BLCKSZ - 1] ^= 1;
+	}
 	local_pi_covered = true;
 	local_pi_coverage_filter = replace_without_foreign_DATA;
 	UT_ASSERT(!pi_retire(&f.old, false));
 	local_pi_coverage_filter = replace_without_carrier_DATA;
 	UT_ASSERT(!pi_retire(&f.old, false));
 	UT_ASSERT_EQ(replace_references, refs);
+	if (same_resident) {
+		/* A later local PI is independently recorded and was absent from the sealed plan. */
+		foreign.record_start = foreign.record_end;
+		foreign.record_end++;
+		foreign.version.mutation_token++;
+		UT_ASSERT(cluster_pcm_local_pi_record_v1(f.old.local.resource, &foreign));
+		UT_ASSERT(cluster_pcm_local_pi_snapshot_v1(f.old.local.resource, &f.old.local));
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&quiet, f.page.data),
+			RESOURCE_X_APPLY_LOCAL_WAIT);
+		UT_ASSERT_EQ(replace_references, refs);
+	}
 	local_pi_coverage_filter = NULL;
 	UT_ASSERT(pi_retire(&f.old, false));
 	UT_ASSERT_EQ(replace_references, refs - 4);
 done:
 	replace_end(&f);
 }
+
+UT_TEST(test_non_source_revoke_keeps_covered_foreign_local_PI)
+{ replace_non_source_foreign_pi(false); }
+
+UT_TEST(test_resident_current_accepts_only_the_proven_dual_scope_LOCAL_PI)
+{ replace_non_source_foreign_pi(true); }
 
 UT_TEST(test_uncovered_foreign_record_or_first_keeps_original_body)
 {
@@ -929,7 +962,7 @@ UT_TEST(test_parked_forward_coverage_consumes_the_original_claim)
 int
 main(void)
 {
-	UT_PLAN(26);
+	UT_PLAN(27);
 	UT_RUN(test_covered_successor_keeps_earliest_ref_and_original_lms_work);
 	UT_RUN(test_covered_pending_publication_keeps_transport_and_pi_separate);
 	UT_RUN(test_covered_replacement_waits_for_original_ack_callback);
@@ -949,6 +982,7 @@ main(void)
 	UT_RUN(test_covered_writer_target_requires_its_own_native_quiet_receipt);
 	UT_RUN(test_covered_foreign_dependency_keeps_both_scopes_until_DATA);
 	UT_RUN(test_non_source_revoke_keeps_covered_foreign_local_PI);
+	UT_RUN(test_resident_current_accepts_only_the_proven_dual_scope_LOCAL_PI);
 	UT_RUN(test_uncovered_foreign_record_or_first_keeps_original_body);
 	UT_RUN(test_foreign_dependency_waits_for_real_old_ACK_completion);
 	UT_RUN(test_foreign_dependency_cancel_releases_only_temporary_reference);

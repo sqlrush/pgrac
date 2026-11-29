@@ -1097,7 +1097,7 @@ holder_has_slot_hole(const ClusterPageWalBindingV1 *image, const char *canonical
 	bool has_tuple = false;
 	OffsetNumber slots;
 
-	if (image->identity.forknum != MAIN_FORKNUM ||
+	if (image->identity.forknum != MAIN_FORKNUM || (h->pd_flags & ~PD_VALID_FLAG_BITS) != 0 ||
 		(h->pd_flags & (PD_UNDO_SEG_HEADER | PD_SPACE_METADATA)) != 0 ||
 		(h->pd_lower - SizeOfPageHeaderData) % sizeof(ItemIdData) != 0 ||
 		h->pd_upper != MAXALIGN(h->pd_upper) || h->pd_upper == h->pd_lower)

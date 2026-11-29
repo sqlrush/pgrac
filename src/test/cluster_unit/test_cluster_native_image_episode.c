@@ -14,6 +14,8 @@
  *    this does not qualify master source settlement or a native cluster.
  *-------------------------------------------------------------------------
  */
+#include <pthread.h>
+
 #include "test_cluster_native_disk_episode_fixture.inc"
 #include "cluster/cluster_space_reservation.h"
 
@@ -251,6 +253,54 @@ UT_TEST(test_image_episode_S_and_X_sources_copy_commit_and_handoff_once)
 		UT_ASSERT_EQ(im_run(), RESOURCE_X_APPLY_APPLIED); im_installed(1);
 	}
 }
+/* The local BufferIO follower can hold content SHARE as soon as the
+ * installer releases its content lock. Its hold spans the LMS handoff. */
+static pthread_rwlock_t im_reader_lock = PTHREAD_RWLOCK_INITIALIZER;
+static unsigned im_woken_readers, im_shared_handoffs;
+static void
+im_wake_local_reader(void)
+{
+	UT_ASSERT_EQ(pthread_rwlock_rdlock(&im_reader_lock), 0);
+	im_woken_readers++;
+}
+
+static void
+im_probe_handoff_with_reader(LWLock *lock, LWLockMode mode)
+{
+	int rc;
+
+	UT_ASSERT_EQ(im_woken_readers, 1);
+	UT_ASSERT(lock == BufferDescriptorGetContentLock(&request_buf));
+	UT_ASSERT_EQ(request_entry()->resource_x_bootstrap_round.delivery_executor_purpose,
+				 RESOURCE_X_DELIVERY_ACQUIRE_READ_COMPLETE);
+	UT_ASSERT_EQ(cluster_pcm_own_delivery_attempt_get(0), 0);
+	rc = mode == LW_SHARED ? pthread_rwlock_tryrdlock(&im_reader_lock)
+		: pthread_rwlock_trywrlock(&im_reader_lock);
+	UT_ASSERT_EQ(rc, 0);
+	if (rc == 0) {
+		im_shared_handoffs++;
+		UT_ASSERT_EQ(pthread_rwlock_unlock(&im_reader_lock), 0);
+	}
+}
+
+UT_TEST(test_image_episode_installed_S_hands_off_while_local_reader_holds_SHARE)
+{
+	EvidenceFixture f;
+	ResourceXApplyResult result;
+
+	UT_ASSERT(im_start(&f, 2, 0));
+	im_woken_readers = im_shared_handoffs = 0;
+	complete_on_broadcast = im_wake_local_reader;
+	de_handoff_lock_probe = im_probe_handoff_with_reader;
+	result = im_run();
+	de_handoff_lock_probe = NULL;
+	complete_on_broadcast = NULL;
+	UT_ASSERT_EQ(pthread_rwlock_unlock(&im_reader_lock), 0);
+	UT_ASSERT_EQ(result, RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(im_shared_handoffs, 1);
+	im_installed(1);
+}
+
 UT_TEST(test_image_episode_memory_checksum_is_not_a_disk_checksum)
 {
 	EvidenceFixture f; UT_ASSERT(im_start(&f, 3, false));
@@ -538,7 +588,8 @@ UT_TEST(test_image_episode_FATAL_after_WAL_preparation_releases_inner_scope_firs
 int
 main(void)
 {
-	UT_PLAN(23);
+	UT_PLAN(24);
+	UT_RUN(test_image_episode_installed_S_hands_off_while_local_reader_holds_SHARE);
 	UT_RUN(test_image_episode_S_and_X_sources_copy_commit_and_handoff_once);
 	UT_RUN(test_image_episode_memory_checksum_is_not_a_disk_checksum);
 	UT_RUN(test_image_episode_ACK_and_real_callback_end_only_original_notice);

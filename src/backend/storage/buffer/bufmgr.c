@@ -19626,7 +19626,12 @@ cluster_bufmgr_acquire_disk_installed_handoff(const ClusterAcquireDiskGuard *gua
 		physical = cluster_bufmgr_acquire_read_terminal(guard->buf, &guard->base,
 			&guard->episode, &execution, &receipt, CLUSTER_ACQUIRE_READ_HELD, &terminal);
 	} else {
-		LWLockAcquire(content, LW_EXCLUSIVE);
+		/* Local readers may already hold SHARE after input IO completes.
+		 * Only an unfinished install or an X episode needs exclusive access. */
+		LWLockAcquire(content,
+					  current.purpose == RESOURCE_X_DELIVERY_ACQUIRE_READ_ARMED ||
+					  execution.observation.request.target_mode != PCM_STATE_S
+					  ? LW_EXCLUSIVE : LW_SHARED);
 		PG_TRY();
 		{
 			if (current.purpose == RESOURCE_X_DELIVERY_ACQUIRE_READ_ARMED) {
@@ -24942,14 +24947,23 @@ cluster_bufmgr_pcm_own_prepare_s_source_image_internal(
 		content_lock = BufferDescriptorGetContentLock(buf);
 		PinBuffer_Locked(buf); /* consumes the buffer header lock */
 		private_pinned = true;
-		if (!LWLockConditionalAcquire(content_lock, LW_SHARED)) {
-			*out_refusal = CLUSTER_PCM_OWN_SOURCE_PREPARE_REFUSAL_CONTENT_LOCK;
+		/* A checkpoint also holds content SHARE until its output finishes.
+		 * Serialize the flush with that writer, without waiting for it. */
+		content_locked = LWLockConditionalAcquire(content_lock, LW_EXCLUSIVE);
+		buf_state = LockBufHdr(buf);
+		if (!content_locked || (buf_state & BM_IO_IN_PROGRESS) != 0) {
+			*out_refusal = (buf_state & BM_IO_IN_PROGRESS) != 0
+				? CLUSTER_PCM_OWN_SOURCE_PREPARE_REFUSAL_IO_IN_PROGRESS
+				: CLUSTER_PCM_OWN_SOURCE_PREPARE_REFUSAL_CONTENT_LOCK;
 			if (out_write_generation != NULL)
 				*out_write_generation = pg_atomic_read_u64(&ClusterPcmOwnArray[buf->buf_id].write_io_generation);
+			UnlockBufHdr(buf, buf_state);
+			if (content_locked)
+				LWLockReleaseWithoutSourceProgress(content_lock);
 			UnpinBuffer(buf);
 			return CLUSTER_PCM_OWN_BUSY;
 		}
-		content_locked = true;
+		UnlockBufHdr(buf, buf_state);
 		PG_TRY();
 		{
 			FlushBuffer(buf, NULL, IOOBJECT_RELATION, IOCONTEXT_NORMAL);
