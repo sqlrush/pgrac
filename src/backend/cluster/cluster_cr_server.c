@@ -2364,8 +2364,8 @@ lms_freshref_pair_refusal_predicate(const volatile LmsFreshrefPairDiagnostic *d,
 static LmsOwnXidReason
 lms_resolve_own_xid_freshref_c1b_pair(TransactionId xid, uint32 expected_segment_id,
 									  uint32 expected_tt_slot_id, SCN proposed_scn,
-									  uint8 *out_verdict, SCN *out_commit_scn, SCN *out_horizon_scn,
-									  uint16 *out_wrap,
+									  bool require_retained_slot, uint8 *out_verdict,
+									  SCN *out_commit_scn, SCN *out_horizon_scn, uint16 *out_wrap,
 									  volatile LmsFreshrefPairDiagnostic *diagnostic)
 {
 	volatile LmsFreshrefPairDiagnostic ignored;
@@ -2420,7 +2420,7 @@ lms_resolve_own_xid_freshref_c1b_pair(TransactionId xid, uint32 expected_segment
 			diagnostic->matched_wrap = matched_wrap;
 			diagnostic->resolved_scn = resolved_scn;
 			if (resolve == CLUSTER_TT_DURABLE_RESOLVED_SCN
-				|| resolve == CLUSTER_TT_DURABLE_RECYCLED_ZERO_MATCH) {
+				|| (!require_retained_slot && resolve == CLUSTER_TT_DURABLE_RECYCLED_ZERO_MATCH)) {
 				XLogRecPtr clog_lsn = InvalidXLogRecPtr;
 				TransactionId clog_floor;
 				bool clog_sampled = false;
@@ -2479,8 +2479,11 @@ lms_resolve_own_xid_freshref_c1b_pair(TransactionId xid, uint32 expected_segment
 	PG_END_TRY(freshref_pair);
 
 	if (pair_verdict != CLUSTER_UNDO_VERDICT_COMMITTED_EXACT) {
-		diagnostic->predicate = lms_freshref_pair_refusal_predicate(
-			diagnostic, expected_segment_id, expected_tt_slot_id, proposed_scn);
+		diagnostic->predicate
+			= (require_retained_slot && resolve == CLUSTER_TT_DURABLE_RECYCLED_ZERO_MATCH)
+				  ? "TT_RETAINED_SLOT_MISSING"
+				  : lms_freshref_pair_refusal_predicate(diagnostic, expected_segment_id,
+														expected_tt_slot_id, proposed_scn);
 		return LMS_OWN_XID_REFUSE_OTHER;
 	}
 	diagnostic->predicate = "PROVEN";
@@ -2498,7 +2501,7 @@ lms_resolve_own_xid_freshref_c1b_pair(TransactionId xid, uint32 expected_segment
 bool
 cluster_cr_server_local_freshref_c1b_pair_exact(TransactionId xid, uint32 expected_segment_id,
 												uint32 expected_tt_slot_id, SCN proposed_scn,
-												uint16 *out_wrap)
+												bool require_retained_slot, uint16 *out_wrap)
 {
 	uint8 verdict = 0;
 	SCN commit_scn = InvalidScn;
@@ -2511,8 +2514,8 @@ cluster_cr_server_local_freshref_c1b_pair_exact(TransactionId xid, uint32 expect
 	if (out_wrap != NULL)
 		*out_wrap = 0;
 	reason = lms_resolve_own_xid_freshref_c1b_pair(xid, expected_segment_id, expected_tt_slot_id,
-												   proposed_scn, &verdict, &commit_scn,
-												   &horizon_scn, &wrap, &diagnostic);
+												   proposed_scn, require_retained_slot, &verdict,
+												   &commit_scn, &horizon_scn, &wrap, &diagnostic);
 	if (reason != LMS_OWN_XID_PROVEN || verdict != (uint8)CLUSTER_GCS_UNDO_VERDICT_COMMITTED_EXACT
 		|| commit_scn != proposed_scn || SCN_VALID(horizon_scn)) {
 		/* Report only the sample already made by this proof attempt. The
@@ -3079,8 +3082,8 @@ cluster_cr_server_test_own_xid_pair_verdict(TransactionId xid, uint32 expected_s
 	uint16 wrap = 0;
 
 	if (lms_resolve_own_xid_freshref_c1b_pair(xid, expected_segment_id, expected_tt_slot_id,
-											  proposed_scn, &verdict, &commit_scn, &horizon_scn,
-											  &wrap, NULL)
+											  proposed_scn, false, &verdict, &commit_scn,
+											  &horizon_scn, &wrap, NULL)
 			== LMS_OWN_XID_PROVEN
 		&& verdict == (uint8)CLUSTER_GCS_UNDO_VERDICT_COMMITTED_EXACT) {
 		result.kind = (uint8)CLUSTER_UNDO_VERDICT_COMMITTED_EXACT;
@@ -3103,8 +3106,8 @@ cluster_cr_server_test_own_xid_pair_reason(TransactionId xid, uint32 expected_se
 
 	memset(out, 0, sizeof(*out));
 	(void)lms_resolve_own_xid_freshref_c1b_pair(xid, expected_segment_id, expected_tt_slot_id,
-												proposed_scn, &verdict, &commit_scn, &horizon_scn,
-												&wrap, &diagnostic);
+												proposed_scn, false, &verdict, &commit_scn,
+												&horizon_scn, &wrap, &diagnostic);
 	if (verdict == (uint8)CLUSTER_GCS_UNDO_VERDICT_COMMITTED_EXACT) {
 		out->kind = CLUSTER_UNDO_VERDICT_COMMITTED_EXACT;
 		out->commit_scn = commit_scn;
@@ -3302,7 +3305,7 @@ lms_undo_verdict_serve(ClusterLmsCrSlot *slot)
 			slot->undo_auth.tt_generation = cluster_undo_tt_retention_rollover_count();
 			slot->undo_auth.authority_scn = cluster_scn_current();
 			reason = lms_resolve_own_xid_freshref_c1b_pair(
-				xid, slot->undo_segment_id, slot->undo_block_no, slot->read_scn, &verdict,
+				xid, slot->undo_segment_id, slot->undo_block_no, slot->read_scn, false, &verdict,
 				&commit_scn, &horizon_scn, &wrap, &pair_diagnostic);
 			zero_epoch_current = cluster_semantic_activation_recheck(&zero_epoch_admission);
 		}
@@ -3330,7 +3333,7 @@ lms_undo_verdict_serve(ClusterLmsCrSlot *slot)
 		 * census leg. */
 		if (freshref_pair)
 			reason = lms_resolve_own_xid_freshref_c1b_pair(
-				xid, slot->undo_segment_id, slot->undo_block_no, slot->read_scn, &verdict,
+				xid, slot->undo_segment_id, slot->undo_block_no, slot->read_scn, false, &verdict,
 				&commit_scn, &horizon_scn, &wrap, &pair_diagnostic);
 		else
 			reason = lms_resolve_own_xid_verdict_observed(

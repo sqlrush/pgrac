@@ -4309,6 +4309,17 @@ cluster_runtime_visibility_try_resolve_remote(int origin_node, uint32 undo_segme
 	return true;
 }
 
+static ClusterUndoVerdictResult
+rtvis_sample_own_xid(TransactionId raw_xid, bool ordinary_single)
+{
+	ClusterGcsUndoVerdictPage v = { 0 };
+	ClusterUndoVerdictResult unknown = { .kind = CLUSTER_UNDO_VERDICT_UNKNOWN_FAIL_CLOSED };
+
+	if (!cluster_lms_undo_verdict_fill_page(raw_xid, false, ordinary_single, &v))
+		return unknown;
+	return cluster_undo_verdict_from_wire_page(&v, raw_xid);
+}
+
 /*
  * rtvis_resolve_own_xid — D3-4 master==self local verdict resolve (Q5).
  *
@@ -4326,21 +4337,8 @@ cluster_runtime_visibility_try_resolve_remote(int origin_node, uint32 undo_segme
 static ClusterUndoVerdictResult
 rtvis_resolve_own_xid(TransactionId raw_xid, SCN read_scn, bool ordinary_single)
 {
-	ClusterGcsUndoVerdictPage v;
-	ClusterUndoVerdictResult r;
-	ClusterUndoVerdictResult unknown
-		= { .kind = CLUSTER_UNDO_VERDICT_UNKNOWN_FAIL_CLOSED, .commit_scn = InvalidScn, .wrap = 0 };
-
-	memset(&v, 0, sizeof(v));
-	/* master==self keeps the stripe self-check (authoritative=false): D6-7's
-	 * physical-binding relaxation is for the FOREIGN fresh-ref serve only.
-	 * That stripe check is separate from the ordinary/fresh consumer role. */
-	if (!cluster_lms_undo_verdict_fill_page(raw_xid, false, ordinary_single, &v)) {
-		cluster_rtvis_resolve_note_failclosed(); /* D3-6: self-path observability */
-		return unknown;							 /* in-doubt / ambiguous / not-own -> fail-closed */
-	}
-
-	r = cluster_undo_verdict_from_wire_page(&v, raw_xid);
+	ClusterUndoVerdictResult r = rtvis_sample_own_xid(raw_xid, ordinary_single);
+	ClusterUndoVerdictResult unknown = { .kind = CLUSTER_UNDO_VERDICT_UNKNOWN_FAIL_CLOSED };
 
 	if (r.kind == CLUSTER_UNDO_VERDICT_COMMITTED_BOUND) {
 		cluster_scn_observe(r.commit_scn);
@@ -4381,48 +4379,60 @@ rtvis_local_freshref_c1b_pair_eligible(int origin_node, uint32 undo_segment_id,
 static ClusterUndoVerdictResult
 rtvis_resolve_own_xid_freshref_c1b_pair(TransactionId raw_xid, uint32 undo_segment_id,
 										uint32 expected_tt_slot_id, SCN retained_commit_scn,
-										SCN read_scn)
+										SCN read_scn, uint64 ref_epoch)
 {
 	ClusterUndoVerdictResult result
 		= { .kind = CLUSTER_UNDO_VERDICT_UNKNOWN_FAIL_CLOSED, .commit_scn = InvalidScn, .wrap = 0 };
 	uint16 wrap = 0;
+	bool require_retained_slot = false;
 
-	/* A local immutable read can consume an already-proved origin terminal.
-	 * Preserve a same-stamp exact result before a later alias/slot lookup can
-	 * lose it; keep snapshot-relative bounds marked as bounds. The terminal
-	 * census caller passes no read SCN and retains its exact-pair-only path. */
 	if (SCN_VALID(read_scn)) {
-		uint64 epoch = cluster_epoch_get_current();
-		ClusterUndoVerdictResult ordinary = rtvis_resolve_own_xid(raw_xid, read_scn, false);
+		ClusterUndoVerdictResult ordinary = rtvis_sample_own_xid(raw_xid, false);
 
-		if (cluster_epoch_get_current() != epoch)
-			return result;
-		if (ordinary.kind == CLUSTER_UNDO_VERDICT_COMMITTED_BOUND
-			|| (ordinary.kind == CLUSTER_UNDO_VERDICT_COMMITTED_EXACT
-				&& SCN_VALID(ordinary.commit_scn) && ordinary.commit_scn == retained_commit_scn))
+		if (cluster_epoch_get_current() != ref_epoch)
+			goto refused;
+		if (ordinary.kind == CLUSTER_UNDO_VERDICT_COMMITTED_EXACT && SCN_VALID(ordinary.commit_scn)
+			&& ordinary.commit_scn == retained_commit_scn) {
+			cluster_rtvis_resolve_note_committed();
 			return ordinary;
+		}
+		if (ordinary.kind == CLUSTER_UNDO_VERDICT_COMMITTED_BOUND) {
+			cluster_scn_observe(ordinary.commit_scn);
+			/* A bound can contradict the retained stamp even when the reader's
+			 * snapshot predates the bound. It cannot prove the stamp exact. */
+			if (!SCN_VALID(retained_commit_scn) || !SCN_VALID(ordinary.commit_scn)
+				|| scn_time_cmp(retained_commit_scn, ordinary.commit_scn) > 0)
+				goto refused;
+			/* The synchronous scan has no inventory publication sequence
+			 * spanning CLOG. Its zero match cannot upgrade this bound. */
+			require_retained_slot = true;
+		}
 	}
 
-	if (!cluster_cr_server_local_freshref_c1b_pair_exact(
-			raw_xid, undo_segment_id, expected_tt_slot_id, retained_commit_scn, &wrap)) {
-		cluster_rtvis_resolve_note_failclosed();
-		return result;
-	}
+	if (!cluster_cr_server_local_freshref_c1b_pair_exact(raw_xid, undo_segment_id,
+														 expected_tt_slot_id, retained_commit_scn,
+														 require_retained_slot, &wrap)
+		|| cluster_epoch_get_current() != ref_epoch)
+		goto refused;
 	result.kind = CLUSTER_UNDO_VERDICT_COMMITTED_EXACT;
 	result.commit_scn = retained_commit_scn;
 	result.wrap = wrap;
 	cluster_rtvis_resolve_note_committed();
+	return result;
+
+refused:
+	cluster_rtvis_resolve_note_failclosed();
 	return result;
 }
 /* The self arm keeps the request role even though it needs no wire exchange. */
 static ClusterUndoVerdictResult
 rtvis_resolve_self_verdict(TransactionId raw_xid, uint32 undo_segment_id,
 						   uint32 expected_tt_slot_id, SCN read_scn, bool authoritative,
-						   SCN freshref_pair_scn)
+						   SCN freshref_pair_scn, uint64 ref_epoch)
 {
 	if (SCN_VALID(freshref_pair_scn))
 		return rtvis_resolve_own_xid_freshref_c1b_pair(
-			raw_xid, undo_segment_id, expected_tt_slot_id, freshref_pair_scn, read_scn);
+			raw_xid, undo_segment_id, expected_tt_slot_id, freshref_pair_scn, read_scn, ref_epoch);
 	return rtvis_resolve_own_xid(raw_xid, read_scn, !authoritative);
 }
 
@@ -4434,18 +4444,20 @@ ClusterUndoVerdictResult
 cluster_runtime_visibility_test_local_retained_read(TransactionId xid, uint32 segment, uint32 slot,
 													SCN retained_scn, SCN read_scn)
 {
-	return rtvis_resolve_own_xid_freshref_c1b_pair(xid, segment, slot, retained_scn, read_scn);
+	return rtvis_resolve_own_xid_freshref_c1b_pair(xid, segment, slot, retained_scn, read_scn,
+												   cluster_epoch_get_current());
 }
 ClusterUndoVerdictResult
 cluster_runtime_visibility_test_self_verdict_role(TransactionId xid, uint32 segment, uint32 slot,
 												  SCN read_scn, bool authoritative,
-												  SCN retained_scn);
+												  SCN retained_scn, uint64 ref_epoch);
 ClusterUndoVerdictResult
 cluster_runtime_visibility_test_self_verdict_role(TransactionId xid, uint32 segment, uint32 slot,
 												  SCN read_scn, bool authoritative,
-												  SCN retained_scn)
+												  SCN retained_scn, uint64 ref_epoch)
 {
-	return rtvis_resolve_self_verdict(xid, segment, slot, read_scn, authoritative, retained_scn);
+	return rtvis_resolve_self_verdict(xid, segment, slot, read_scn, authoritative, retained_scn,
+									  ref_epoch);
 }
 #endif
 
@@ -4500,7 +4512,8 @@ cluster_runtime_visibility_resolve_terminal_census_retained_local_exact(
 	}
 
 	verdict = rtvis_resolve_own_xid_freshref_c1b_pair(
-		locator->xid, segment_id, (uint32)tt_slot_offset + 1, retained_commit_scn, InvalidScn);
+		locator->xid, segment_id, (uint32)tt_slot_offset + 1, retained_commit_scn, InvalidScn,
+		admission->formation_epoch);
 	if (verdict.kind != CLUSTER_UNDO_VERDICT_COMMITTED_EXACT
 		|| verdict.commit_scn != retained_commit_scn)
 		goto failed;
@@ -4652,7 +4665,7 @@ cluster_undo_verdict_resolve_internal(int origin_node, uint32 undo_segment_id,
 	/* master==self: own CLOG + own durable TT authority (Q5/D3-4). */
 	if (origin_node == cluster_node_id) {
 		return rtvis_resolve_self_verdict(raw_xid, undo_segment_id, expected_tt_slot_id, read_scn,
-										  authoritative, freshref_pair_scn);
+										  authoritative, freshref_pair_scn, ref_epoch);
 	}
 
 	/*

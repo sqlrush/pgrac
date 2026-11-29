@@ -443,6 +443,12 @@ errmsg_internal(const char *fmt pg_attribute_unused(), ...)
 	return 0;
 }
 
+int
+errdetail(const char *fmt pg_attribute_unused(), ...)
+{
+	abort(); /* LOG is disabled by this fixture's errstart. */
+}
+
 void
 errfinish(const char *file pg_attribute_unused(), int line pg_attribute_unused(),
 		  const char *func pg_attribute_unused())
@@ -1064,6 +1070,35 @@ UT_TEST(test_freshref_pair_refuses_retained_owner_before_reading_clog)
 	UT_ASSERT_EQ(result.commit_scn, InvalidScn);
 	UT_ASSERT_EQ(c0_raw_clog_calls, 0);
 	UT_ASSERT_EQ(c0_bound_calls, 0);
+	UT_ASSERT_EQ(c0_native_lock_depth, 0);
+}
+
+UT_TEST(test_local_bound_recheck_requires_a_retained_matching_slot)
+{
+	uint16 wrap = 99;
+
+	c0_reset();
+	c0_raw_status = TRANSACTION_STATUS_COMMITTED;
+	c0_retention_ok = true;
+	c0_horizon_scn = 100;
+	UT_ASSERT(!cluster_cr_server_local_freshref_c1b_pair_exact(4195136, 7, 1, 90, true, &wrap));
+	UT_ASSERT_EQ(wrap, 0);
+	UT_ASSERT_EQ(c0_raw_clog_calls, 0);
+	UT_ASSERT_EQ(c0_bound_calls, 0);
+	UT_ASSERT_EQ(c0_native_lock_depth, 0);
+
+	/* A retained matching commit with wrap zero is still an actual slot. */
+	c0_resolve = CLUSTER_TT_DURABLE_RESOLVED_SCN;
+	c0_matched_segment = 7;
+	c0_matched_slot = 0;
+	c0_resolved_scn = 90;
+	UT_ASSERT(cluster_cr_server_local_freshref_c1b_pair_exact(4195136, 7, 1, 90, true, &wrap));
+	UT_ASSERT_EQ(wrap, 0);
+	UT_ASSERT_EQ(c0_raw_clog_calls, 1);
+	UT_ASSERT_EQ(c0_bound_calls, 0);
+	c0_raw_status = TRANSACTION_STATUS_IN_PROGRESS;
+	UT_ASSERT(!cluster_cr_server_local_freshref_c1b_pair_exact(4195136, 7, 1, 90, true, &wrap));
+	UT_ASSERT_EQ(wrap, 0);
 	UT_ASSERT_EQ(c0_native_lock_depth, 0);
 }
 
@@ -2067,7 +2102,7 @@ UT_TEST(test_normal_ordinary_clog_error_releases_the_complete_lock_stack)
 int
 main(void)
 {
-	UT_PLAN(45);
+	UT_PLAN(46);
 	UT_RUN(test_zero_native_history_preserves_ordinary_committed_bound);
 	UT_RUN(test_normal_ordinary_remote_uses_the_same_terminal_proof);
 	UT_RUN(test_normal_ordinary_permission_does_not_widen_other_roles);
@@ -2093,6 +2128,7 @@ main(void)
 	UT_RUN(test_freshref_c1b_pair_exact_truth_table);
 	UT_RUN(test_freshref_c1b_pair_real_resolver_holds_no_reuse_through_c1b);
 	UT_RUN(test_freshref_pair_refuses_retained_owner_before_reading_clog);
+	UT_RUN(test_local_bound_recheck_requires_a_retained_matching_slot);
 	UT_RUN(test_freshref_c1b_pair_request_canonical_decode);
 	UT_RUN(test_freshref_pair_diagnostic_preserves_exact_and_alias_refusal);
 	UT_RUN(test_freshref_pair_diagnostic_negative_matrix);
