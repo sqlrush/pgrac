@@ -17784,7 +17784,8 @@ test_cluster_start_debt_root.o: $(top_srcdir)/src/backend/cluster/cluster_contro
 		-Dcluster_control_root_relmap_selection_reference_v4=start_debt_root_selection_reference_v4 \
 		-c $< -o $@
 test_cluster_start_real_debt_readback: test_cluster_start_real_debt_main.o \
-		test_cluster_start_debt_files.o test_cluster_start_debt_root.o
+		test_cluster_start_debt_files.o test_cluster_start_debt_root.o \
+	$(top_srcdir)/src/backend/cluster/cluster_control_root_registry.c
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< test_cluster_start_debt_files.o \
 		$(top_srcdir)/src/backend/cluster/cluster_control_root_registry.c \
 		cluster_registry_common_test.o test_cluster_start_debt_root.o \

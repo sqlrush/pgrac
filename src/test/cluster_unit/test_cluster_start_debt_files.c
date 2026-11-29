@@ -47,13 +47,33 @@ cluster_control_root_debt_transition_get_v2(const ClusterControlDebtTransitionV2
 }
 
 int
-start_debt_files_before(uint8 *pair, Size bytes)
+start_debt_files_before(uint8 *pair, Size bytes, ClusterControlRootFileToken *primary,
+	uint8 storage[16])
 {
-	if (bytes != sizeof(restart_before)) abort();
+	ControlRootImage *meta = malloc(sizeof(*meta));
+	pg_crc32c crc;
+	if (!meta || bytes != sizeof(restart_before)) abort();
 	restart_distinct_bases = true;
 	restart_begin(130, 2);
 	if (snprintf(publisher_primary, sizeof(publisher_primary), "%s/pgrac_control_root", store_path) >= sizeof(publisher_primary)
 		|| snprintf(publisher_backup, sizeof(publisher_backup), "%s/pgrac_control_root.bak", store_path) >= sizeof(publisher_backup)) abort();
+	if (!cluster_control_root_registry_decode_v4(restart_before, bytes / 2,
+		restart_storage, restart_system, meta)) abort();
+	memset(primary, 0, sizeof(*primary));
+	memcpy(storage, restart_storage, 16);
+	memcpy(primary->authority_uuid, meta->header.authority_uuid, 16);
+	primary->format_version = 4;
+	primary->record_count = CLUSTER_CONTROL_ROOT_RECORD_COUNT;
+	primary->file_txn_seq = meta->header.file_txn_seq;
+	primary->system_identifier = restart_system;
+	primary->activation_state = meta->header.activation_state;
+	primary->body_crc32c = meta->header.body_crc32c;
+	INIT_CRC32C(crc);
+	COMP_CRC32C(crc, restart_before, CLUSTER_RECOVERY_CONTROL_ROOT_HEADER_BYTES - 4);
+	FIN_CRC32C(crc);
+	primary->header_crc32c = crc;
+	debt_sha(restart_before, bytes / 2, primary->image_sha256);
+	free(meta);
 	memcpy(pair, restart_before, bytes);
 	return store_global;
 }

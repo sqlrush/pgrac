@@ -1869,6 +1869,42 @@ ClusterColdRecoveryDebtCurrentV2(const struct ClusterRecoveryStartV1 *start,
 	return current;
 }
 
+/* Bind the selected live file and both independently held record proofs to
+ * the original control owner's protective transition. REQUIRED and COMPLETE
+ * can predate its primary and each other. Neither is a replacement for the
+ * other, or for the sealed census cut. This preflight changes no holder. */
+static bool
+cluster_recovery_cold_debt_record_successor(const ClusterRecoveryDebtStartV2 *credential,
+	const ClusterControlDebtTransitionViewV2 *view, ClusterControlRootFileToken *prepared)
+{
+	const ClusterSharedConfigIdentity *identity = &credential->original_table.control.config.identity;
+	const Size length = CLUSTER_RECOVERY_CONTROL_ROOT_FILE_BYTES;
+	ClusterControlRootFileToken before, after;
+
+	if (!cluster_control_root_registry_file_token_v4(view->before_root, length,
+			identity->storage_uuid, identity->system_identifier, &before)
+		|| memcmp(&before, &credential->selected_root, sizeof(before)) != 0
+		|| memcmp(before.authority_uuid, identity->authority_uuid, sizeof(before.authority_uuid)) != 0
+		|| !cluster_control_root_registry_file_token_v4(view->after_root, length,
+			identity->storage_uuid, identity->system_identifier, &after)
+		|| before.file_txn_seq == UINT64_MAX || after.file_txn_seq != before.file_txn_seq + 1
+		|| memcmp(before.authority_uuid, after.authority_uuid, sizeof(before.authority_uuid)) != 0)
+		return false;
+	for (uint32 i = 0; i < credential->input_count; i++) {
+		const ClusterRecoveryDebtRecordRootsV2 *roots = &credential->records[i];
+
+		/* The input digest rechecks both complete snapshots, including equal
+		 * authorities. Never advance a record from beyond the actual before. */
+		if (roots->request.file_txn_seq > before.file_txn_seq
+			|| roots->retained.file_txn_seq > before.file_txn_seq
+			|| memcmp(roots->request.authority_uuid, before.authority_uuid,
+				sizeof(before.authority_uuid)) != 0)
+			return false;
+	}
+	*prepared = after;
+	return true;
+}
+
 /* The physical ROOT is already after at this point. Do not call the old
  * before-selection recheck, which correctly rejects it. Instead bind the whole
  * immutable before-pair to the original Start reference, and leave actual
@@ -1876,7 +1912,7 @@ ClusterColdRecoveryDebtCurrentV2(const struct ClusterRecoveryStartV1 *start,
 static bool
 cluster_recovery_cold_debt_readback_binding(const struct ClusterRecoveryStartV1 *start,
 	const ClusterRecoveryDebtStartV2 *credential, const ClusterControlDebtTransitionV2 *transition,
-	ClusterControlDebtTransitionViewV2 *view)
+	ClusterControlDebtTransitionViewV2 *view, ClusterControlRootFileToken *prepared)
 {
 	ClusterControlRelmapReferenceV2 selected;
 	ClusterControlNativeTableInfoV2 table, original = start->relmap_table;
@@ -1900,7 +1936,8 @@ cluster_recovery_cold_debt_readback_binding(const struct ClusterRecoveryStartV1 
 		|| view->start != start || view->selection != credential->selection
 		|| view->cf_sequence != credential->cf_sequence
 		|| view->root_pair_bytes != 2 * (Size)CLUSTER_RECOVERY_CONTROL_ROOT_FILE_BYTES
-		|| view->before_root == NULL || view->after_root == NULL)
+		|| view->before_root == NULL || view->after_root == NULL
+		|| !cluster_recovery_cold_debt_record_successor(credential, view, prepared))
 		return false;
 	hash = pg_cryptohash_create(PG_SHA256);
 	if (hash == NULL)
@@ -1927,6 +1964,7 @@ ClusterColdRecoveryDebtReadbackV2(const struct ClusterRecoveryStartV1 *start,
 {
 	ClusterRecoveryDebtStartV2 *state;
 	ClusterControlDebtTransitionViewV2 view, confirmed;
+	ClusterControlRootFileToken prepared, readback;
 	uint8 digest[PG_SHA256_DIGEST_LENGTH];
 	volatile bool current = false;
 
@@ -1951,9 +1989,10 @@ ClusterColdRecoveryDebtReadbackV2(const struct ClusterRecoveryStartV1 *start,
 		current = transition != NULL && global_directory >= 0 && byte_budget != 0
 			&& cluster_recovery_cold_debt_input_digest(start, state, false, digest)
 			&& memcmp(digest, credential->input_sha256, sizeof(digest)) == 0
-			&& cluster_recovery_cold_debt_readback_binding(start, credential, transition, &view)
+			&& cluster_recovery_cold_debt_readback_binding(start, credential, transition, &view, &prepared)
 			&& cluster_control_root_debt_transition_readback_v2(transition, global_directory, byte_budget)
-			&& cluster_recovery_cold_debt_readback_binding(start, credential, transition, &confirmed)
+			&& cluster_recovery_cold_debt_readback_binding(start, credential, transition, &confirmed, &readback)
+			&& memcmp(&prepared, &readback, sizeof(prepared)) == 0
 			&& memcmp(&view, &confirmed, sizeof(view)) == 0
 			&& cluster_recovery_cold_debt_input_digest(start, state, false, digest)
 			&& memcmp(digest, credential->input_sha256, sizeof(digest)) == 0

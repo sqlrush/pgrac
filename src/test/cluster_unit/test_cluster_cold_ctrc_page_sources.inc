@@ -23,6 +23,9 @@ static uint64 page_source_scope_delta, page_source_retention_delta;
 static uint32 page_pin_crc_delta;
 static uint64 page_pin_sequence_delta;
 static uint64 page_selected_sequence_delta;
+static ClusterControlRootFileToken page_selected_file;
+static uint8 page_record_authority[16] = {7};
+static uint64 page_request_sequence = 20, page_pin_sequence = 21;
 
 ClusterControlRootReadToken
 cluster_wal_retention_pin_root_read_v1(ClusterWalRetentionPin *pin, uint16 thread)
@@ -30,11 +33,11 @@ cluster_wal_retention_pin_root_read_v1(ClusterWalRetentionPin *pin, uint16 threa
 	ClusterControlRootReadToken token = {0};
 
 	UT_ASSERT(pin == (ClusterWalRetentionPin *)&tx_fence_object);
-	token.authority_uuid[0] = 7;
+	memcpy(token.authority_uuid, page_record_authority, sizeof(token.authority_uuid));
 	token.origin_thread_id = thread;
 	token.lifecycle = CLUSTER_CONTROL_ROOT_LIFECYCLE_RECOVERY_COMPLETE;
 	token.root_publish_seq = 11;
-	token.file_txn_seq = 21 + page_pin_sequence_delta;
+	token.file_txn_seq = page_pin_sequence + page_pin_sequence_delta;
 	token.record_crc32c = 101 + page_pin_crc_delta;
 	return token;
 }
@@ -47,6 +50,11 @@ page_source_fixture_reset(void)
 	page_pin_crc_delta = 0;
 	page_pin_sequence_delta = 0;
 	page_selected_sequence_delta = 0;
+	memset(&page_selected_file, 0, sizeof(page_selected_file));
+	memset(page_record_authority, 0, sizeof(page_record_authority));
+	page_record_authority[0] = 7;
+	page_request_sequence = 20;
+	page_pin_sequence = 21;
 	page_source_error = page_source_current_error = false; page_source_native_current = true;
 	page_source_current_step = NULL;
 	page_source_step = NULL;
@@ -75,13 +83,16 @@ page_source_value(ClusterWalInputsV1 *scope, uint32 index)
 	value.ir_request_id += page_source_request_delta[index];
 	value.scope_generation = 19 + page_source_scope_delta;
 	value.root.authority_uuid[0] = 7;
-	value.root.file_txn_seq = 24 + page_selected_sequence_delta;
+	value.root.file_txn_seq = 24;
 	value.root.image_sha256[0] = 37;
+	if (page_selected_file.file_txn_seq)
+		value.root = page_selected_file;
+	value.root.file_txn_seq += page_selected_sequence_delta;
 	value.input_owner.recovery_pin = (ClusterWalRetentionPin *)&tx_fence_object;
-	value.replay_token.authority_uuid[0] = 7;
+	memcpy(value.replay_token.authority_uuid, page_record_authority, sizeof(page_record_authority));
 	value.replay_token.origin_thread_id = observed->source.claim.identity.origin_thread_id;
 	value.replay_token.lifecycle = CLUSTER_CONTROL_ROOT_LIFECYCLE_RECOVERY_REQUIRED;
-	value.replay_token.file_txn_seq = 20;
+	value.replay_token.file_txn_seq = page_request_sequence;
 	value.replay_token.root_publish_seq = 10;
 	value.replay_token.record_crc32c = 97;
 	value.input_owner.recovery_generation = 23 + page_source_retention_delta;

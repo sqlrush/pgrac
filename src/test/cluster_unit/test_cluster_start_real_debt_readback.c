@@ -63,13 +63,30 @@ static bool files_readback(void)
 		files_transition, files_directory, START_DEBT_FILES_BUDGET);
 }
 
-static void files_begin(void)
+static void files_begin_with_fault(unsigned binding_fault)
 {
 	pg_cryptohash_ctx *hash;
 	uint8 digest[32];
+	ClusterSharedConfigIdentity *identity;
+
 	files_fault = 0;
 	start_debt_many_ready();
-	files_directory = start_debt_files_before(files_before, sizeof(files_before));
+	identity = &info.cluster_tx_start->relmap_table.control.config.identity;
+	files_directory = start_debt_files_before(files_before, sizeof(files_before),
+		&page_selected_file, identity->storage_uuid);
+	identity->system_identifier = page_selected_file.system_identifier;
+	memcpy(identity->authority_uuid, page_selected_file.authority_uuid, 16);
+	memcpy(page_record_authority, page_selected_file.authority_uuid, 16);
+	page_request_sequence = page_selected_file.file_txn_seq - 2;
+	page_pin_sequence = page_selected_file.file_txn_seq - 1;
+	switch (binding_fault) {
+		case 1: page_selected_file.header_crc32c++; break;
+		case 2: page_selected_file.image_sha256[31]++; break;
+		case 3: page_selected_file.file_txn_seq++; break;
+		case 4: page_record_authority[15]++; break;
+		case 5: page_request_sequence = page_selected_file.file_txn_seq + 1; break;
+		case 6: page_pin_sequence = page_selected_file.file_txn_seq + 1; break;
+	}
 	hash = pg_cryptohash_create(PG_SHA256);
 	UT_ASSERT(hash && pg_cryptohash_init(hash) == 0
 		&& pg_cryptohash_update(hash, files_before, sizeof(files_before)) == 0
@@ -86,6 +103,8 @@ static void files_begin(void)
 	UT_ASSERT(files_transition && start_debt_files_publish(files_transition));
 	start_debt_files_reset();
 }
+
+static void files_begin(void) { files_begin_with_fault(0); }
 
 static void files_end(void)
 {
@@ -120,10 +139,10 @@ UT_TEST(original_start_reads_all_real_batches_without_mutation_or_token_changes)
 	UT_ASSERT(!memcmp(&token, &typed.census_root, sizeof(token)));
 	UT_ASSERT(!files_credential->failed);
 	UT_ASSERT(files_credential->input_count == page_source_input_count);
-	UT_ASSERT(files_credential->selected_root.file_txn_seq == 24);
+	UT_ASSERT(files_credential->selected_root.file_txn_seq == 14);
 	for (uint32 i = 0; i < files_credential->input_count; i++) {
 		const ClusterRecoveryDebtRecordRootsV2 *roots = &files_credential->records[i];
-		UT_ASSERT(roots->request.file_txn_seq == 20 && roots->retained.file_txn_seq == 21);
+		UT_ASSERT(roots->request.file_txn_seq == 12 && roots->retained.file_txn_seq == 13);
 		UT_ASSERT(roots->request.record_crc32c == 97 && roots->retained.record_crc32c == 101);
 		UT_ASSERT(!ClusterColdRecoveryStartOutputDistinct(info.cluster_tx_start,
 			&roots->retained.record_crc32c, sizeof(roots->retained.record_crc32c)));
@@ -256,9 +275,54 @@ UT_TEST(original_start_begin_failure_preserves_holders_and_refuses_retry)
 	}
 }
 
+UT_TEST(original_start_binds_primary_and_both_record_owners_before_readback)
+{
+	for (unsigned fault = 1; fault <= 6; fault++) {
+		unsigned reads, writes, syncs;
+
+		files_begin_with_fault(fault);
+		UT_ASSERT(!files_readback() && files_credential->failed);
+		UT_ASSERT(!files_readback());
+		start_debt_files_counts(&reads, &writes, &syncs);
+		UT_ASSERT(reads == 0 && writes == 0 && syncs == 0);
+		files_end();
+	}
+}
+
+UT_TEST(physical_root_token_refuses_wrong_identity_damage_and_overlapping_output)
+{
+	const Size length = CLUSTER_RECOVERY_CONTROL_ROOT_FILE_BYTES;
+	ClusterControlRootFileToken token, saved;
+	ClusterSharedConfigIdentity identity;
+
+	files_begin();
+	identity = files_credential->original_table.control.config.identity;
+	UT_ASSERT(cluster_control_root_registry_file_token_v4(files_before, length,
+		identity.storage_uuid, identity.system_identifier, &token));
+	UT_ASSERT(memcmp(&token, &page_selected_file, sizeof(token)) == 0);
+	saved = token;
+	identity.storage_uuid[15] ^= 1;
+	UT_ASSERT(!cluster_control_root_registry_file_token_v4(files_before, length,
+		identity.storage_uuid, identity.system_identifier, &token));
+	identity.storage_uuid[15] ^= 1;
+	UT_ASSERT(!cluster_control_root_registry_file_token_v4(files_before, length,
+		identity.storage_uuid, identity.system_identifier + 1, &token));
+	UT_ASSERT(!cluster_control_root_registry_file_token_v4(files_before, length - 1,
+		identity.storage_uuid, identity.system_identifier, &token));
+	files_before[length - 1] ^= 1;
+	UT_ASSERT(!cluster_control_root_registry_file_token_v4(files_before, length,
+		identity.storage_uuid, identity.system_identifier, &token));
+	files_before[length - 1] ^= 1;
+	UT_ASSERT(!cluster_control_root_registry_file_token_v4(files_before, length,
+		identity.storage_uuid, identity.system_identifier, (ClusterControlRootFileToken *)files_before));
+	UT_ASSERT(!memcmp(&saved, &token, sizeof(token)));
+	UT_ASSERT(files_readback());
+	files_end();
+}
+
 int main(void)
 {
-	UT_PLAN(7);
+	UT_PLAN(9);
 	UT_RUN(original_start_reads_all_real_batches_without_mutation_or_token_changes);
 	UT_RUN(original_start_real_root_damage_revokes_without_repair_or_retry);
 	UT_RUN(original_start_missing_final_page_registry_or_basis_keeps_all_protections);
@@ -266,5 +330,7 @@ int main(void)
 	UT_RUN(original_debt_current_rejects_matching_holder_drift_since_begin);
 	UT_RUN(original_start_after_readback_rechecks_original_file_table_and_pin);
 	UT_RUN(original_start_begin_failure_preserves_holders_and_refuses_retry);
+	UT_RUN(original_start_binds_primary_and_both_record_owners_before_readback);
+	UT_RUN(physical_root_token_refuses_wrong_identity_damage_and_overlapping_output);
 	UT_DONE(); return ut_failed_count != 0;
 }

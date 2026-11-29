@@ -20,7 +20,8 @@
 #define TEST_CLUSTER_START_DEBT_FILES_H
 #include "cluster/cluster_control_debt_transition.h"
 #define START_DEBT_FILES_BUDGET ((Size) 24 * 1024 * 1024)
-extern int start_debt_files_before(uint8 *pair, Size bytes);
+extern int start_debt_files_before(uint8 *pair, Size bytes,
+	ClusterControlRootFileToken *primary, uint8 storage[16]);
 extern ClusterControlDebtTransitionV2 *start_debt_files_build(
 	const struct ClusterRecoveryStartV1 *, const ClusterControlRelmapSelectionV2 *);
 extern bool start_debt_files_publish(ClusterControlDebtTransitionV2 *);

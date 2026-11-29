@@ -16,7 +16,7 @@
   "current_product_snapshot": {
     "algorithm": "sha256-canonical-path-blob-v1",
     "path_count": 2495,
-    "sha256": "d5670cd763cb51f429d956c8d15bf45115b84fcfd393851b6005bee644df30e9"
+    "sha256": "51d81b72718b9a329d30bf123085cd80b6d88105a85103e01079f42b3285672a"
   },
   "gates": {
     "L1": {
