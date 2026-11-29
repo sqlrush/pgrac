@@ -36,6 +36,13 @@ close_nonzero(const void *data, Size size)
 }
 
 static bool
+close_idle(const ClusterSurvivorCloseRecord *r, uint64 seq)
+{
+	return seq == 0 && !close_nonzero((const uint8 *)r + sizeof(r->seq),
+									  sizeof(*r) - sizeof(r->seq));
+}
+
+static bool
 close_owner(const ClusterSurvivorCloseRecord *r)
 {
  PGPROC *p;
@@ -69,8 +76,7 @@ cluster_semantic_survivor_close_observe(ClusterSurvivorCloseSnapshot *out)
   return CLOSE_STALE;
  }
  pg_atomic_init_u64(&out->record.seq, seq);
- if (seq == 0 && !close_nonzero((uint8 *)&out->record + sizeof(r->seq),
-							 sizeof(*r) - sizeof(r->seq))) {
+ if (close_idle(&out->record, seq)) {
   out->blocked = false;
   return CLOSE_PENDING;
  }
@@ -88,6 +94,30 @@ cluster_semantic_survivor_close_observe(ClusterSurvivorCloseSnapshot *out)
   || gate.record_generation != out->record.record_generation)
   return CLOSE_STALE;
  return CLOSE_PENDING;
+}
+
+bool
+cluster_semantic_survivor_reference_current(uint64 expected_epoch)
+{
+	ClusterSurvivorCloseRecord *r;
+	uint64 seq;
+
+	if (!cluster_shared_config)
+		return true;
+	r = close_record();
+	/* Zero is the native formation epoch immediately after postmaster startup. */
+	if (r == NULL || expected_epoch == UINT64_MAX ||
+		expected_epoch != cluster_epoch_get_current())
+		return false;
+
+	/* A reference only needs the stable initial record. Once LMON has
+	 * started a close, even losing the publisher cannot make it open. */
+	seq = pg_atomic_read_u64(&r->seq);
+	pg_read_barrier();
+	if (!close_idle(r, seq))
+		return false;
+	pg_read_barrier();
+	return cluster_epoch_get_current() == expected_epoch && pg_atomic_read_u64(&r->seq) == seq;
 }
 
 void

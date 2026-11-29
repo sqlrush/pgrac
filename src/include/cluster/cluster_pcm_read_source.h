@@ -11,7 +11,8 @@
 typedef enum ClusterPcmReadSourceKind {
 	CLUSTER_PCM_SOURCE_FAIL = 0,
 	CLUSTER_PCM_SOURCE_DISK_GRANT,
-	CLUSTER_PCM_SOURCE_IMAGE_INSTALLED
+	CLUSTER_PCM_SOURCE_IMAGE_INSTALLED,
+	CLUSTER_PCM_SOURCE_RECONFIGURED
 } ClusterPcmReadSourceKind;
 
 /* Stack receipt for an existing GRANT_PENDING reservation, not new shared

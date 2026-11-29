@@ -7,11 +7,14 @@
 #include <unistd.h>
 
 #include "cluster/cluster_conf.h"
+#include "cluster/cluster_block_io_trace.h"
 #include "cluster/cluster_epoch.h"
 #include "cluster/cluster_gcs_block.h"
 #include "cluster/cluster_gcs_block_dedup.h"
 #include "cluster/cluster_guc.h"
 #include "cluster/cluster_pcm_lock.h"
+#include "cluster/cluster_pcm_x_bufmgr.h"
+#include "cluster/cluster_semantic_survivor_close.h"
 #include "cluster/cluster_sf_dep.h"
 #include "cluster/cluster_xnode_lever.h"
 #include "storage/backendid.h"
@@ -34,7 +37,7 @@ UT_DEFINE_GLOBALS();
 /* Only the private fields touched by the extracted waiter are needed here.
  * Wire headers, authority snapshots and BufferDesc use production types. */
 typedef struct ClusterGcsBlockOutstandingSlot {
-	bool in_use, reply_received, reply_sf_dep_valid, stale;
+	bool in_use, reply_received, reply_sf_dep_valid, stale, first_fill_revoked;
 	uint8 reply_sf_flags;
 	uint64 request_id, request_epoch;
 	int32 expected_master_node;
@@ -59,6 +62,11 @@ int cluster_node_id = 0;
 int cluster_gcs_reply_timeout_ms = 3;
 int cluster_gcs_block_retransmit_max_retries = 0;
 bool cluster_read_scache = false;
+bool cluster_shared_config = true;
+static PGAlignedBlock image;
+char *BufferBlocks = image.data;
+Block *LocalBufferBlockPointers;
+int NBuffers = 1, NLocBuffer;
 bool cluster_trace_normal_stop = false;
 volatile uint32 CritSectionCount = 0;
 BackendId MyBackendId = 3;
@@ -71,6 +79,8 @@ static ClusterGcsBlockBackendBlock fixture_backend;
 static BufferDesc fixture_buffer;
 static PcmAuthoritySnapshot fixture_authority;
 static TimestampTz fixture_now;
+static uint64 live_epoch;
+static bool survivor_closed;
 static int scenario, sends, releases, installs, cv_waits, lock_depth;
 static int log_level, error_code, injected_log_failures;
 static bool caught_error, result, retry_denied;
@@ -157,7 +167,7 @@ void ExceptionalCondition(const char *condition pg_attribute_unused(),
 
 TimestampTz GetCurrentTimestamp(void) { return fixture_now; }
 static uint64 gcs_block_pcm_x_monotonic_us(void) { return (uint64)fixture_now; }
-uint64 cluster_epoch_get_current(void) { return 71; }
+uint64 cluster_epoch_get_current(void) { return live_epoch; }
 bool cluster_pcm_lock_authority_matches(BufferTag tag pg_attribute_unused(),
 										const PcmAuthoritySnapshot *a pg_attribute_unused())
 { return scenario != 7; }
@@ -167,7 +177,8 @@ void cluster_gcs_block_dedup_register_backend_exit_hook(void) {}
 static ClusterGcsBlockBackendBlock *gcs_block_my_block(void) { return &fixture_backend; }
 static ClusterGcsBlockOutstandingSlot *
 gcs_block_reserve_slot(BufferTag tag pg_attribute_unused(), uint8 transition pg_attribute_unused(),
-					   int32 master pg_attribute_unused(), uint64 *request_id)
+					   int32 master pg_attribute_unused(), uint64 *request_id,
+					   bool first_fill pg_attribute_unused())
 {
 	fixture_backend.slot.in_use = true;
 	fixture_backend.slot.request_id = *request_id = 51;
@@ -179,15 +190,23 @@ static long gcs_block_backoff_ms_for_retry(int attempt pg_attribute_unused()) { 
 static bool gcs_block_pcm_x_next_request_id(uint64 *id) { ++*id; return true; }
 SCN cluster_pcm_lock_pi_watermark_scn_query(BufferTag tag pg_attribute_unused()) { return 99; }
 static uint32 gcs_block_compute_checksum(const char *data pg_attribute_unused()) { return 123; }
-static void
-gcs_block_install_reply_block(BufferDesc *buf pg_attribute_unused(),
-							  const char *data pg_attribute_unused(),
-							  XLogRecPtr lsn pg_attribute_unused(),
-							  ClusterGcsBlockOutstandingSlot *slot pg_attribute_unused())
+/* The close reader has its own real shared-memory fixture. Here the event
+ * can land at the transport boundary or while acquiring the content lock. */
+bool cluster_semantic_survivor_reference_current(uint64 epoch)
+{ return !survivor_closed && epoch == live_epoch; }
+static void gcs_block_note_install_copy(void) { installs++; }
+bool cluster_bufmgr_pcm_x_content_write_permitted(BufferDesc *buf)
+{ UT_ASSERT(buf == &fixture_buffer && lock_depth == 1); return scenario != 6; }
+void cluster_bufmgr_pcm_own_republish_grant_pending_image(BufferDesc *buf)
+{ UT_ASSERT(buf == &fixture_buffer && lock_depth == 1); }
+void cluster_sf_dep_install_vec(BufferTag tag, const ClusterSfDepVec *vec)
+{ (void)tag; (void)vec; abort(); }
+void cluster_sf_note_dep_touched(Buffer buffer) { (void)buffer; abort(); }
+void
+cluster_block_io_trace_failed(BufferTag tag pg_attribute_unused(), const char *data pg_attribute_unused(),
+							  const char *source pg_attribute_unused(), uint32 expected, uint32 got)
 {
-	if (scenario == 6)
-		ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("controlled install refusal")));
-	installs++;
+	UT_ASSERT(expected != got);
 }
 static void gcs_block_stamp_touched(int32 a pg_attribute_unused(), int32 b pg_attribute_unused()) {}
 bool cluster_pcm_lock_apply_gcs_transition(BufferTag tag pg_attribute_unused(),
@@ -196,7 +215,12 @@ bool cluster_pcm_lock_apply_gcs_transition(BufferTag tag pg_attribute_unused(),
 void cluster_lever_a_note_remote_ack_degraded(void) {}
 
 bool LWLockAcquire(LWLock *lock pg_attribute_unused(), LWLockMode mode pg_attribute_unused())
-{ lock_depth++; return true; }
+{
+	lock_depth++;
+	if (lock == BufferDescriptorGetContentLock(&fixture_buffer) && scenario == 15)
+		survivor_closed = true;
+	return true;
+}
 void LWLockRelease(LWLock *lock pg_attribute_unused()) { lock_depth--; }
 int WaitLatch(Latch *latch pg_attribute_unused(), int events pg_attribute_unused(),
 			  long timeout, uint32 event pg_attribute_unused())
@@ -223,7 +247,9 @@ gcs_block_stage_forward_wait(ClusterGcsBlockOutstandingSlot *slot, int32 holder 
 	if (scenario != 0) {
 		slot->reply_received = true;
 		slot->reply_header.request_id = fwd->request_id;
-		slot->reply_header.epoch = 71;
+		slot->reply_header.epoch = fwd->epoch + (scenario == 14);
+		if (scenario == 12) survivor_closed = true;
+		if (scenario == 13) live_epoch++;
 		slot->reply_header.sender_node = 1;
 		slot->reply_header.status = scenario == 3 ? GCS_BLOCK_REPLY_DENIED_PENDING_X
 			: scenario == 8 ? GCS_BLOCK_REPLY_S_GRANTED_XHOLDER_DOWNGRADE
@@ -243,8 +269,11 @@ run_scenario(int selected, bool trace)
 {
 	sigjmp_buf outer;
 	scenario = selected;
+	live_epoch = 71;
+	survivor_closed = selected == 11;
 	memset(&fixture_backend, 0, sizeof(fixture_backend));
 	memset(&fixture_buffer, 0, sizeof(fixture_buffer));
+	memset(image.data, 0xa7, BLCKSZ);
 	memset(&fixture_authority, 0, sizeof(fixture_authority));
 	fixture_buffer.tag.spcOid = 1663;
 	fixture_buffer.tag.dbOid = 5;
@@ -394,10 +423,42 @@ UT_TEST(log_error_after_reservation_keeps_original_slot_cleanup)
 	UT_ASSERT(!fixture_backend.slot.in_use);
 }
 
+UT_TEST(frozen_current_does_not_send_or_install)
+{
+	run_scenario(11, false);
+	UT_ASSERT(!caught_error && retry_denied && sends == 0 && installs == 0);
+}
+UT_TEST(close_after_send_preserves_buffer_and_releases_original_slot)
+{
+	run_scenario(12, false);
+	UT_ASSERT(!caught_error && retry_denied && sends == 1 && releases == 1 && installs == 0);
+}
+UT_TEST(current_reply_cannot_cross_request_epoch)
+{
+	for (int which = 13; which <= 14; which++) {
+		run_scenario(which, false);
+		UT_ASSERT(!caught_error && retry_denied && sends == 1 && releases == 1 && installs == 0);
+	}
+}
+
+UT_TEST(close_while_waiting_for_content_lock_prevents_first_byte)
+{
+	PGAlignedBlock original;
+	memset(original.data, 0xa7, BLCKSZ);
+	run_scenario(15, false);
+	UT_ASSERT(!caught_error && retry_denied && sends == 1 && releases == 1 && installs == 0);
+	UT_ASSERT_EQ(memcmp(image.data, original.data, BLCKSZ), 0);
+	UT_ASSERT_EQ(lock_depth, 0);
+}
+
 int
 main(void)
 {
-	UT_PLAN(12);
+	UT_PLAN(16);
+	UT_RUN(close_while_waiting_for_content_lock_prevents_first_byte);
+	UT_RUN(frozen_current_does_not_send_or_install);
+	UT_RUN(close_after_send_preserves_buffer_and_releases_original_slot);
+	UT_RUN(current_reply_cannot_cross_request_epoch);
 	UT_RUN(default_off_retains_timeout_and_silence);
 	UT_RUN(timeout_is_observer_absence_not_server_verdict);
 	UT_RUN(success_preserves_one_shot_and_exact_identity);

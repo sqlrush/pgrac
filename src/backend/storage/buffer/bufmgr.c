@@ -81,6 +81,7 @@
 #include "cluster/cluster_hw_lease.h"	/* spec-6.12d — per-node HW space leases */
 #include "cluster/cluster_extend_gate.h" /* spec-5.7 §3.1d — liveness engage gate */
 #include "cluster/cluster_epoch.h"
+#include "cluster/cluster_semantic_survivor_close.h"
 #include "cluster/cluster_ic.h"
 #include "cluster/cluster_ko.h"
 #include "cluster/cluster_sf_dep.h"		/* spec-6.2 Smart Fusion DBWR brake */
@@ -5889,6 +5890,7 @@ cluster_bufmgr_pcm_read_source_begin(BufferDesc *buf, ClusterBufmgrReadSource *r
 	ClusterPcmOwnResult result;
 	bool covered = false;
 	bool retry = false;
+	uint64 epoch = cluster_epoch_get_current();
 
 	result = cluster_bufmgr_pcm_begin_grant_reservation_wait(buf, PCM_LOCK_MODE_S,
 		&read->base, &read->token, &covered, NULL);
@@ -5898,12 +5900,20 @@ cluster_bufmgr_pcm_read_source_begin(BufferDesc *buf, ClusterBufmgrReadSource *r
 	read->pending = true;
 	memset(&read->source, 0, sizeof(read->source));
 	read->source.tag = read->base.tag;
+	read->source.request_epoch = epoch;
 	read->source.base_generation = read->base.generation;
 	read->source.reservation_token = read->token;
+	if (!cluster_semantic_survivor_reference_current(epoch))
+		ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+			errmsg("first buffer fill is frozen by cluster reconfiguration")));
 	cluster_block_io_trace_source(&read->source, "REQUEST");
 	(void)cluster_bufmgr_pcm_acquire_shared_owned(buf, &read->base, read->token,
 		&retry, &read->source);
 	cluster_block_io_trace_source(&read->source, "DECISION");
+	if (read->source.kind == CLUSTER_PCM_SOURCE_RECONFIGURED
+		|| !cluster_semantic_survivor_reference_current(epoch))
+		ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+			errmsg("first buffer fill lost its cluster generation")));
 	if (retry)
 		ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
 			errmsg("first buffer fill returned a legacy retry result")));
@@ -5936,6 +5946,9 @@ cluster_bufmgr_pcm_read_source_owned(BufferDesc *buf, ClusterBufmgrReadSource *r
 static bool
 cluster_bufmgr_pcm_read_source_disk_allowed(BufferDesc *buf, ClusterBufmgrReadSource *read)
 {
+	if (!cluster_semantic_survivor_reference_current(read->source.request_epoch))
+		ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+			errmsg("first buffer fill disk grant lost its cluster generation")));
 	return read->source.kind == CLUSTER_PCM_SOURCE_DISK_GRANT && read->source.durable
 		&& cluster_bufmgr_pcm_read_source_owned(buf, read);
 }
@@ -5964,6 +5977,12 @@ cluster_bufmgr_pcm_read_source_finish(BufferDesc *buf, ClusterBufmgrReadSource *
 		UnlockBufHdr(buf, state);
 		ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
 			errmsg("first buffer fill lost its original descriptor reservation")));
+	}
+	if (!cluster_semantic_survivor_reference_current(read->source.request_epoch))
+	{
+		UnlockBufHdr(buf, state);
+		ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+			errmsg("first buffer fill cannot publish across cluster reconfiguration")));
 	}
 	/* IO still withholds visibility. A proven source has replaced the old
 	 * invalid bytes, so a prior PI may become CURRENT, never before proof. */
@@ -17729,6 +17748,7 @@ cluster_bufmgr_pcm_own_reclaim_read_image_for_delivery_exact(int expected_buffer
 	ClusterPcmOwnSnapshot live;
 	ClusterPcmOwnResult result = CLUSTER_PCM_OWN_BUSY;
 	BufferDesc *buf;
+	BufferTag lookup_tag;
 	LWLock *partition_lock;
 	LWLock *content_lock;
 	uint32 hashcode, buf_state;
@@ -17761,10 +17781,11 @@ cluster_bufmgr_pcm_own_reclaim_read_image_for_delivery_exact(int expected_buffer
 	if (LWLockHeldByMe(content_lock))
 		return CLUSTER_PCM_OWN_BUSY;
 
-	hashcode = BufTableHashCode(&published->tag);
+	lookup_tag = published->tag;
+	hashcode = BufTableHashCode(&lookup_tag);
 	partition_lock = BufMappingPartitionLock(hashcode);
 	LWLockAcquire(partition_lock, LW_SHARED);
-	buffer_id = BufTableLookup(&published->tag, hashcode);
+	buffer_id = BufTableLookup(&lookup_tag, hashcode);
 	if (buffer_id != expected_buffer_id) {
 		LWLockRelease(partition_lock);
 		return CLUSTER_PCM_OWN_STALE;
@@ -22201,9 +22222,8 @@ cluster_bufmgr_pcm_own_begin_x_revoke_held_by_tag(
 	else {
 		cluster_bufmgr_pin_for_gcs_locked(buf, buf_state);
 		caller_pinned = true;
-		buf_state = 0;
 	}
-	if (buf_state != 0)
+	if (!caller_pinned)
 		UnlockBufHdr(buf, buf_state);
 	LWLockRelease(partition_lock);
 	if (result != CLUSTER_PCM_OWN_OK)

@@ -170,6 +170,10 @@ fixture_source_complete(BufferDesc *buf, ClusterPcmReadSource *source, bool inst
 		source->pending_s = false;
 	}
 }
+static uint64 fixture_formation = 1;
+static bool fixture_frozen;
+#define cluster_epoch_get_current() fixture_formation
+#define cluster_semantic_survivor_reference_current(epoch) (!fixture_frozen && (epoch) == fixture_formation)
 #define cluster_gcs_block_read_source_complete fixture_source_complete
 #define cluster_bufmgr_trace_cleanup(buf, phase, token) ((void)0)
 #define cluster_block_io_trace_source(source, phase) ((void)0)
@@ -191,10 +195,12 @@ fixture_source_complete(BufferDesc *buf, ClusterPcmReadSource *source, bool inst
 #define elog(level, ...) ((void)0)
 #define LockBufHdr transition_lock_header
 #define BufTableHashCode(tag) 0
-#define BufMappingPartitionLock(hash) (&transition_mapping_lock)
+#define BufMappingPartitionLock(hash) ((void)(hash), &transition_mapping_lock)
 #define BufTableLookup(tag, hash) 0
 #define GetBufferDescriptor(id) transition_buf
 #include "test_cluster_pcm_read_source_owner.inc"
+#undef cluster_epoch_get_current
+#undef cluster_semantic_survivor_reference_current
 #undef GetBufferDescriptor
 #undef BufTableLookup
 #undef BufMappingPartitionLock
@@ -639,6 +645,55 @@ UT_TEST(test_first_fill_error_owner_orders_rollback_retirement_and_io_abort)
 	ClusterPcmOwnArray = saved;
 }
 
+UT_TEST(test_frozen_disk_grant_cannot_publish_or_release_another_reservation)
+{
+	ClusterPcmOwnEntry *saved = ClusterPcmOwnArray;
+	for (int phase = 0; phase < 3; phase++) {
+		BufferDesc buf;
+		ClusterPcmOwnEntry entry;
+		ClusterBufmgrReadSource read = { 0 };
+		volatile bool caught = false;
+
+		n_predecessor_fixture(&buf, &entry, BUF_TYPE_PI);
+		transition_buf = &buf;
+		transition_content_held = false;
+		pg_atomic_write_u32(&buf.state, BM_TAG_VALID | BM_IO_IN_PROGRESS | BUF_REFCOUNT_ONE);
+		fixture_kind = CLUSTER_PCM_SOURCE_DISK_GRANT;
+		fixture_cancel = fixture_release_error = false;
+		fixture_quiet = true;
+		fixture_io_aborts = fixture_releases = 0;
+		read.buf = &buf;
+		cluster_bufmgr_pcm_read_source_begin(&buf, &read);
+		fixture_frozen = phase != 2;
+		if (phase == 2)
+			fixture_formation++;
+		PG_TRY();
+		{
+			if (phase == 0)
+				(void)cluster_bufmgr_pcm_read_source_disk_allowed(&buf, &read);
+			else
+				cluster_bufmgr_pcm_read_source_finish(&buf, &read);
+		}
+		PG_CATCH();
+		{
+			caught = true;
+		}
+		PG_END_TRY();
+		UT_ASSERT(caught);
+		UT_ASSERT_EQ(buf.buffer_type, BUF_TYPE_PI);
+		UT_ASSERT_EQ(buf.pcm_state, PCM_STATE_N);
+		UT_ASSERT_EQ(cluster_pcm_own_reservation_token_get(0), read.token);
+		cluster_bufmgr_pcm_read_source_cleanup(&buf, &read);
+		UT_ASSERT(!read.pending && !read.content_locked);
+		UT_ASSERT_EQ(fixture_releases, 1);
+		UT_ASSERT_EQ(fixture_io_aborts, 1);
+		UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0);
+		fixture_frozen = false;
+	}
+	fixture_cancel = true;
+	ClusterPcmOwnArray = saved;
+}
+
 UT_TEST(test_invalidate_sees_entire_first_fill_until_native_io_publication)
 {
 	BufferDesc buf;
@@ -993,7 +1048,8 @@ UT_TEST(test_quiet_receipt_count_trace_is_default_off_and_reports_consumption_dr
 int
 main(void)
 {
-	UT_PLAN(20);
+	UT_PLAN(21);
+	UT_RUN(test_frozen_disk_grant_cannot_publish_or_release_another_reservation);
 	UT_RUN(test_cancelled_first_fill_last_pin_closes_strict_stop);
 	UT_RUN(test_failed_read_last_pin_preserves_unretired_frames);
 	UT_RUN(test_failed_read_multiple_pins_retire_only_on_final_release);

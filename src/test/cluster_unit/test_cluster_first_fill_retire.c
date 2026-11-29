@@ -84,7 +84,7 @@ cluster_content_trace_gcs_scan(int worker, int workers, uint64 begin, uint64 end
 #define cluster_sf_peer_supports_gcs_done(node) true
 #define cluster_injection_should_skip(name) false
 #define GetCurrentTimestamp() retire_now
-#define LWLockAcquire(lock, mode) (++retire_lock_depth)
+#define LWLockAcquire(lock, mode) ((void)(lock), ++retire_lock_depth)
 #define LWLockRelease(lock) (--retire_lock_depth)
 #define LockBufHdr transition_lock_header
 #define ConditionVariablePrepareToSleep(cv) ((void)0)
@@ -96,13 +96,13 @@ cluster_content_trace_gcs_scan(int worker, int workers, uint64 begin, uint64 end
 #define cluster_block_io_trace_source(source, phase) ((void)0)
 #define cluster_pcm_note_invalidate_parked_grant_pending() ((void)0)
 #define cluster_sf_peer_supports_gcs_inval_busy(master) true
-#define gcs_block_observe_grant_pending_invalidate(inv, woke) ((void)0)
+#define gcs_block_observe_grant_pending_invalidate(inv, woke) ((void)(woke))
 #define gcs_block_wake_local_pending_s_request(inv) false
 #define cluster_bufmgr_pending_s_aborted(tag) false
 #define cluster_bufmgr_block_is_pi(tag) false
-#define cluster_pcm_lock_apply_gcs_transition(tag, trans, node) false
-#define cluster_bufmgr_invalidate_block_for_gcs(tag, mode, lsn, scn) CLUSTER_BUFMGR_GCS_DROP_PINNED
-#define elog(...) ((void)0)
+#define cluster_pcm_lock_apply_gcs_transition(tag, trans, node) ((void)(trans), false)
+#define cluster_bufmgr_invalidate_block_for_gcs(tag, mode, lsn, scn) ((void)(lsn), CLUSTER_BUFMGR_GCS_DROP_PINNED)
+#define elog(level, ...) ((void)sizeof(printf(__VA_ARGS__)))
 #define ereport(...) pg_re_throw()
 static void
 retire_check(void)

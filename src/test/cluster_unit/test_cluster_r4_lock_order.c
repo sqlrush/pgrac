@@ -33,6 +33,7 @@
 #include "cluster/cluster_mxid_stripe.h"
 #include "cluster/cluster_pcm_x_bufmgr.h"
 #include "cluster/cluster_semantic_activation.h"
+#include "cluster/cluster_semantic_survivor_close.h"
 #include "cluster/cluster_space_storage.h"
 #include "cluster/cluster_wal_thread.h"
 #include "cluster/cluster_wal_writer.h"
@@ -2297,6 +2298,7 @@ static SCN ut_prune_peer_floor;
 static SCN ut_prune_local_floor;
 static bool ut_prune_peer_valid;
 static bool ut_prune_epoch_drift;
+static bool ut_prune_close_at_relock;
 static bool ut_prune_pin_conflict;
 static bool ut_prune_page_drift;
 static bool ut_prune_recycled;
@@ -2433,6 +2435,13 @@ cluster_undo_horizon_required_members(uint8 *required, uint64 *epoch)
 	required[0] = ((1 << ut_cluster_conf.node_count) - 1) & ~1;
 	*epoch = cluster_r4_activation_test_current_epoch;
 	return true;
+}
+
+bool
+cluster_semantic_survivor_reference_current(uint64 epoch)
+{
+	return !cluster_shared_config || (epoch == cluster_r4_activation_test_current_epoch
+		&& !(ut_prune_close_at_relock && ut_prune_cleanup_calls == 2));
 }
 
 bool
@@ -7200,6 +7209,7 @@ ut_prune_begin(UtR4HotProductFixture *fixture, HeapHotSearchResult *hot, Relatio
 	ut_prune_peer_valid = true;
 	ut_prune_pin_conflict = false;
 	ut_prune_epoch_drift = false;
+	ut_prune_close_at_relock = false;
 	ut_prune_page_drift = false;
 	ut_prune_recycled = false;
 	ut_prune_verdict_kind = CLUSTER_UNDO_VERDICT_COMMITTED_EXACT;
@@ -7443,7 +7453,7 @@ UT_TEST(test_prune_trace_critical_and_caller_lock_gaps_are_reported_later)
 
 UT_TEST(test_shared_hot_prune_captures_identity_before_cleanup)
 {
-	for (int ready = 0; ready <= 1; ready++) {
+	for (int scenario = 0; scenario < 3; scenario++) {
 		UtR4HotProductFixture fixture;
 		HeapHotSearchResult hot;
 		RelationData relation;
@@ -7453,7 +7463,8 @@ UT_TEST(test_shared_hot_prune_captures_identity_before_cleanup)
 
 		ut_prune_begin(&fixture, &hot, &relation, &form);
 		cluster_shared_config = true;
-		ut_prune_identity_ready = ready;
+		ut_prune_identity_ready = scenario != 0;
+		ut_prune_close_at_relock = scenario == 2;
 		ut_prune_identity_reads = ut_prune_version_edges = 0;
 		ut_prune_version_token = 0;
 		relation.rd_locator
@@ -7464,16 +7475,17 @@ UT_TEST(test_shared_hot_prune_captures_identity_before_cleanup)
 		memcpy(before.data, page, BLCKSZ);
 		heap_page_prune_opt(&relation, UT_HOT_BUFFER);
 		UT_ASSERT_EQ(ut_prune_identity_reads, 1);
-		UT_ASSERT_EQ(ut_prune_version_edges, ready);
-		UT_ASSERT_EQ(ut_prune_wal_records, ready);
-		if (ready) {
+		UT_ASSERT_EQ(ut_prune_version_edges, scenario == 1);
+		UT_ASSERT_EQ(ut_prune_wal_records, scenario == 1);
+		if (scenario == 1) {
 			UT_ASSERT_EQ(ut_prune_reclaimed, 2);
 			UT_ASSERT_EQ(ut_prune_version_token, 101);
 			UT_ASSERT_EQ(ut_prune_version_edge.before.mutation_token, 20);
 			UT_ASSERT_EQ(((PageHeader)page)->pd_block_scn, 101);
 			UT_ASSERT_EQ(ItemIdGetRedirect(PageGetItemId(page, 1)), 3);
 		} else {
-			UT_ASSERT_EQ(ut_prune_cleanup_calls, 0);
+			UT_ASSERT_EQ(ut_prune_cleanup_calls, scenario == 2 ? 2 : 0);
+			UT_ASSERT_EQ(ut_prune_reclaimed, 0);
 			UT_ASSERT(memcmp(before.data, page, BLCKSZ) == 0);
 		}
 		ut_prune_end();

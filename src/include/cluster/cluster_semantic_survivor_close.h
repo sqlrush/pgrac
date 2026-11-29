@@ -41,6 +41,9 @@ extern ClusterSemanticAdmissionObservationResult cluster_semantic_survivor_close
 extern ClusterSemanticAdmissionObservationResult cluster_semantic_survivor_close_observe(
  ClusterSurvivorCloseSnapshot *out);
 extern void cluster_semantic_survivor_close_invalidate(void);
+/* Negative gate for use of an ordinary physical reference at its original
+ * owner. Does not retire the reference, authorize a writer or reopen service. */
+extern bool cluster_semantic_survivor_reference_current(uint64 expected_epoch);
 /* Original StartTransaction, before resources; cleanup and old gates unchanged. */
 extern void cluster_semantic_survivor_ordinary_wait(void);
 #endif

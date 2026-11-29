@@ -924,6 +924,7 @@ abort_read_image_forget_pin(Buffer buffer)
 #define ForgetPrivateRefCountEntry(ref) ((void)(ref), abort_read_image_freed++)
 #define WaitBufHdrUnlocked(buf) (pg_atomic_read_u32(&(buf)->state) & ~BM_LOCKED)
 #define ProcSendSignal(procno) ((void)(procno), abort_read_image_signals++)
+#undef VALGRIND_MAKE_MEM_NOACCESS
 #define VALGRIND_MAKE_MEM_NOACCESS(address, bytes) ((void)0)
 #define UnpinBuffer abort_read_image_unpin
 #define InvalidateBufferCommitLocked failed_read_native_commit
@@ -1007,9 +1008,12 @@ downgrade_master_notify(BufferTag tag, PcmLockTransition trans, int node, bool r
 #define PinBuffer_Locked(buf) abort()
 #define UnpinBuffer(buf) abort()
 #define smgropen(locator, backend) (&transition_smgr)
-#define smgrread(rel, fork, block, dst) memcpy(dst, transition_page.data, BLCKSZ)
+#define smgrread(rel, fork, block, dst) ((void)(rel), memcpy(dst, transition_page.data, BLCKSZ))
 #define PageIsVerifiedForFork(page, fork, block, flags) true
-#define cluster_bufmgr_pcm_own_observe_s_source_hard_failure(...) ((void)0)
+static void
+ignore_source_observation(int reason pg_attribute_unused(), ...)
+{}
+#define cluster_bufmgr_pcm_own_observe_s_source_hard_failure ignore_source_observation
 #include "test_cluster_pcm_s_prepare.inc"
 #undef cluster_ko_directory_io_begin_v3
 #undef cluster_ko_directory_io_end_v3
@@ -1190,7 +1194,7 @@ retained_drain_release(ResourceXLocalOwnerHandle *owner pg_attribute_unused())
 }
 
 #undef ereport
-#define ereport(...) ((void)0)
+#define ereport(level, detail) ((void)sizeof(detail))
 #define CurrentMemoryContext ((MemoryContext)0)
 #define MemoryContextSwitchTo(context) ((void)(context))
 #define CopyErrorData() (&source_finish_error)
@@ -1206,6 +1210,8 @@ retained_drain_release(ResourceXLocalOwnerHandle *owner pg_attribute_unused())
 #define gcs_block_resource_x_fail_closed_current() (source_finish_fuses++)
 #define gcs_block_resource_x_terminal_owner_release source_finish_release
 #include "test_cluster_pcm_source_finish_consumer.inc"
+#undef ereport
+#define ereport(...) ((void)0)
 
 /* Execute the production drain and common cleanup blocks with real bufmgr
  * pin/abort owners. Only the entry-local yield/release effects are fixtures. */
@@ -3723,13 +3729,14 @@ eviction_legacy_release(BufferTag tag, PcmLockMode mode)
 		pg_re_throw();
 }
 static void
-eviction_legacy_tail(BufferDesc *buf, BufferTag *tag, uint32 state, PcmLockMode mode)
+eviction_legacy_tail(BufferDesc *buf, BufferTag *tag, uint32 state, PcmLockMode mode, bool release)
 {
 	ClearBufferTag(&buf->tag);
 	UnlockBufHdr(buf, state & ~(BUF_FLAG_MASK | BUF_USAGECOUNT_MASK));
 	eviction_mapping_deleted = true;
 	transition_lock_release(&transition_mapping_lock);
-	eviction_legacy_release(*tag, mode);
+	if (release)
+		eviction_legacy_release(*tag, mode);
 }
 #define BufTableHashCode(tag) 0U
 #define BufMappingPartitionLock(hash) ((void)(hash), &transition_mapping_lock)
@@ -3740,7 +3747,7 @@ eviction_legacy_tail(BufferDesc *buf, BufferTag *tag, uint32 state, PcmLockMode 
 #define cluster_pcm_x_buffer_tag_tracked(tag, catalog) true
 #define cluster_pcm_lock_release_saved_tag_for_eviction eviction_legacy_release
 #define InvalidateBufferCommitTailLocked(buf, tag, hash, lock, state, mode, release)               \
-	eviction_legacy_tail(buf, tag, state, mode)
+	eviction_legacy_tail(buf, tag, state, mode, release)
 /* This fixture owns current/PI only. Native CR chains use the real mapping
  * and invalidation bodies in test_cluster_buffer_cr; crossing here is a bug. */
 #define cluster_bufmgr_cr_invalidate_locked(buf, hash, state) (abort(), CLUSTER_PCM_OWN_INVALID)
