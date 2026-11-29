@@ -740,6 +740,7 @@ typedef enum CloseGrantCut {
 } CloseGrantCut;
 static CloseGrantCut test_close_grant_cut;
 static bool test_track_close_rename;
+static bool test_fail_backup_create;
 static bool test_close_primary_sync_error;
 static bool test_fail_global_sync = false;
 bool data_sync_retry;
@@ -1014,6 +1015,12 @@ errfinish(const char *filename pg_attribute_unused(), int lineno pg_attribute_un
 int
 BasicOpenFilePerm(const char *fileName, int fileFlags, mode_t fileMode)
 {
+	if (test_fail_backup_create && (fileFlags & O_EXCL)
+		&& strstr(fileName, CLUSTER_CONTROL_ROOT_BAK_REL_PATH ".tmp.") != NULL) {
+		test_fail_backup_create = false;
+		errno = ENOSPC;
+		return -1;
+	}
 	return open(fileName, fileFlags, fileMode);
 }
 
@@ -4323,6 +4330,71 @@ UT_TEST(test_node0_close_requires_enabled_fsync)
 					 &token, &patch, CLUSTER_CONTROL_ROOT_PUBLISH_THREAD_CLEAN_CLOSE, &after,
 					 &after_token), CLUSTER_CONTROL_ROOT_OK_PRIMARY);
 	UT_ASSERT_EQ(after.lifecycle, CLUSTER_CONTROL_ROOT_LIFECYCLE_CLOSED);
+	wipe_root_files();
+}
+
+UT_TEST(test_node0_close_backup_create_and_sync_failures)
+{
+	enum { BACKUP_CREATE, BACKUP_FSYNC };
+	char backup[MAXPGPATH];
+	uint8 old_backup[CLUSTER_CONTROL_ROOT_FILE_BYTES], readback[sizeof(old_backup)];
+
+	data_sync_retry = false;
+	for (int fault = BACKUP_CREATE; fault <= BACKUP_FSYNC; fault++) {
+		ClusterControlRootSnapshot before, after;
+		ClusterControlRootReadToken token, after_token;
+		ClusterControlRootPatch patch;
+		volatile ClusterControlRootResult result = CLUSTER_CONTROL_ROOT_INVALID_ARGUMENT;
+
+		prepare_node0_thread_close(&before, &token, &patch);
+		path_for(backup, sizeof(backup), CLUSTER_CONTROL_ROOT_BAK_REL_PATH);
+		read_all_or_abort(backup, old_backup, sizeof(old_backup));
+		test_fail_backup_create = fault == BACKUP_CREATE;
+		/* The first fsync after preparation is on the written backup temp file. */
+		test_history_sync_count = 0;
+		test_history_fail_sync = fault == BACKUP_FSYNC ? 1 : 0;
+		test_last_error_level = 0;
+		test_capture_error_level = true;
+		memset(&after_token, 0xee, sizeof(after_token));
+		PG_TRY();
+		{
+			result = cluster_control_root_compare_and_publish(
+				&token, &patch, CLUSTER_CONTROL_ROOT_PUBLISH_THREAD_CLEAN_CLOSE,
+				&after, &after_token);
+		}
+		PG_CATCH();
+		{
+			/* The error stub records the severity before throwing. */
+		}
+		PG_END_TRY();
+		test_capture_error_level = false;
+		test_history_fail_sync = 0;
+		UT_ASSERT(!test_fail_backup_create);
+		UT_ASSERT_EQ(test_durable_rename_calls, 0);
+		UT_ASSERT_EQ(test_global_syncs, 0);
+		read_all_or_abort(backup, readback, sizeof(readback));
+		UT_ASSERT(memcmp(old_backup, readback, sizeof(readback)) == 0);
+		if (fault == BACKUP_FSYNC) {
+			UT_ASSERT_EQ(test_history_sync_count, 1);
+			UT_ASSERT_EQ(test_last_error_level, PANIC);
+			continue;
+		}
+		UT_ASSERT_EQ(test_last_error_level, 0);
+		UT_ASSERT_EQ(result, CLUSTER_CONTROL_ROOT_IO_ERROR);
+		if (test_last_error_level != 0)
+			continue;
+		UT_ASSERT_EQ(after_token.file_txn_seq, 0);
+		UT_ASSERT_EQ(test_actual_cf, NoLock);
+		UT_ASSERT_EQ(cluster_control_root_read_canonical(
+						 1, &before.identity, CLUSTER_CONTROL_ROOT_READ_STRONG, &after, &after_token),
+					 CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+		UT_ASSERT_EQ(after.lifecycle, CLUSTER_CONTROL_ROOT_LIFECYCLE_OPEN);
+		UT_ASSERT(memcmp(&token, &after_token, sizeof(token)) == 0);
+		UT_ASSERT_EQ(cluster_control_root_compare_and_publish(
+						 &token, &patch, CLUSTER_CONTROL_ROOT_PUBLISH_THREAD_CLEAN_CLOSE, &after,
+						 &after_token), CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+		UT_ASSERT_EQ(after.lifecycle, CLUSTER_CONTROL_ROOT_LIFECYCLE_CLOSED);
+	}
 	wipe_root_files();
 }
 
@@ -27030,7 +27102,8 @@ main(int argc, char **argv)
 		return fixture_root_main(argc, argv);
 	setup_fixture();
 	if (getenv("PGRAC_TEST_THREAD_CLEAN_CLOSE") != NULL) {
-		UT_PLAN(3);
+		UT_PLAN(4);
+		UT_RUN(test_node0_close_backup_create_and_sync_failures);
 		UT_RUN(test_node0_close_requires_current_cf_through_publication);
 		UT_RUN(test_node0_close_requires_enabled_fsync);
 		UT_RUN(test_node0_close_finishes_visible_rename_under_cf);
@@ -27699,7 +27772,7 @@ main(int argc, char **argv)
 		UT_DONE();
 		return ut_failed_count ? 1 : 0;
 	}
-	UT_PLAN(651);
+	UT_PLAN(652);
 	UT_RUN(test_bootstrap4_actual_files_and_complete_history);
 	UT_RUN(test_bootstrap4_composer_metadata_and_alias_preserve_full_identity);
 	UT_RUN(test_bootstrap4_selected_registry_is_mandatory_and_exact);
@@ -28175,6 +28248,7 @@ main(int argc, char **argv)
 	UT_RUN(test_lifecycle_frozen_shape_matrix);
 	UT_RUN(test_initial_migration_requires_lineage_one);
 	UT_RUN(test_unconfirmed_release_returns_no_authority);
+	UT_RUN(test_node0_close_backup_create_and_sync_failures);
 	UT_RUN(test_node0_close_requires_current_cf_through_publication);
 	UT_RUN(test_node0_close_requires_enabled_fsync);
 	UT_RUN(test_node0_close_finishes_visible_rename_under_cf);

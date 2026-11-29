@@ -4538,6 +4538,7 @@ fsync_parent_global(void)
  * target as in durable_rename(), but check the grant after that blocking
  * sync and immediately before the namespace change. */
 typedef enum CloseRenameResult {
+	CLOSE_STAGE_NOT_CREATED,
 	CLOSE_RENAME_IO_ERROR,
 	CLOSE_RENAME_OK,
 	CLOSE_RENAME_REFUSED,
@@ -4578,6 +4579,8 @@ write_durable_image_checked(const char *final_path, const uint8 *bytes, Size len
 	bool renamed = false;
 	bool ok = false;
 
+	if (close_rename)
+		*close_rename = CLOSE_STAGE_NOT_CREATED;
 	if (!readback || !bytes || !final_path
 		|| history_ranges_overlap(bytes, length, readback, length)
 		|| (length != CLUSTER_CONTROL_ROOT_FILE_BYTES && length != 66560)
@@ -4597,6 +4600,8 @@ write_durable_image_checked(const char *final_path, const uint8 *bytes, Size len
 	if (fd < 0)
 		return false;
 	created = true;
+	if (close_rename)
+		*close_rename = CLOSE_RENAME_IO_ERROR;
 	while (done < length) {
 		ssize_t n = write(fd, bytes + done, length - done);
 
@@ -4755,7 +4760,7 @@ publish_thread_close(const ControlRootImage *before, const ControlRootImage *aft
 {
 	char primary[MAXPGPATH];
 	char backup[MAXPGPATH];
-	CloseRenameResult rename_result = CLOSE_RENAME_IO_ERROR;
+	CloseRenameResult rename_result;
 
 	if (!build_control_path(primary, sizeof(primary), CLUSTER_CONTROL_ROOT_REL_PATH)
 		|| !build_control_path(backup, sizeof(backup), CLUSTER_CONTROL_ROOT_BAK_REL_PATH))
@@ -4763,6 +4768,9 @@ publish_thread_close(const ControlRootImage *before, const ControlRootImage *aft
 
 	if (!write_durable_image_checked(backup, before->bytes, CLUSTER_CONTROL_ROOT_FILE_BYTES,
 									 readback, &rename_result)) {
+		/* No backup write was issued and the OPEN primary is still current. */
+		if (rename_result == CLOSE_STAGE_NOT_CREATED)
+			return CLUSTER_CONTROL_ROOT_IO_ERROR;
 		if (rename_result == CLOSE_RENAME_REFUSED || rename_result == CLOSE_RENAME_LOST)
 			return CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE;
 		if (!data_sync_retry)
