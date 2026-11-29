@@ -24569,6 +24569,9 @@ heap_xlog_visible(XLogReaderState *record)
 	BlockNumber blkno;
 	XLogRedoAction action;
 
+#ifdef USE_PGRAC_CLUSTER
+	visibilitymap_validate_visible_record(record);
+#endif
 	Assert((xlrec->flags & VISIBILITYMAP_XLOG_VALID_BITS) == xlrec->flags);
 
 	XLogRecGetBlockTag(record, 1, &rlocator, NULL, &blkno);

@@ -404,32 +404,56 @@ vm_image_versioned_redo(XLogReaderState *record, RelFileLocator locator,
 	UnlockReleaseBuffer(buffer);
 }
 
-bool
-visibilitymap_set_versioned_redo(XLogReaderState *record, RelFileLocator locator,
-								 BlockNumber heapBlk, uint8 flags)
+/* Validate the immutable record before standby conflict or either page update.
+ * An unversioned local publication need not carry a VM full-page image. */
+void
+visibilitymap_validate_visible_record(XLogReaderState *record)
 {
 	const DecodedBkpBlock *heap;
 	const DecodedBkpBlock *vm;
 	xl_heap_visible rec;
 
-	if (!cluster_shared_config || cluster_smgr_which_for(locator, InvalidBackendId) != 1)
-		return false;
 	if (XLogRecGetRmid(record) != RM_HEAP2_ID ||
 		(XLogRecGetInfo(record) & ~XLR_INFO_MASK) != XLOG_HEAP2_VISIBLE ||
+		XLogRecMaxBlockId(record) != 1 ||
 		!XLogRecHasBlockRef(record, 0) || !XLogRecHasBlockRef(record, 1) ||
 		XLogRecGetData(record) == NULL || XLogRecGetDataLen(record) != SizeOfHeapVisible)
-		elog(ERROR, "shared VM visible redo has invalid record shape");
+		elog(ERROR, "VM visible redo has invalid record shape");
 	heap = XLogRecGetBlock(record, 1);
 	vm = XLogRecGetBlock(record, 0);
 	memcpy(&rec, XLogRecGetData(record), SizeOfHeapVisible);
-	if ((flags != VISIBILITYMAP_ALL_VISIBLE && flags != VISIBILITYMAP_VALID_BITS) ||
-		(rec.flags & ~VISIBILITYMAP_XLOG_VALID_BITS) != 0 ||
-		(rec.flags & VISIBILITYMAP_VALID_BITS) != flags ||
-		heap->forknum != MAIN_FORKNUM || heap->blkno != heapBlk ||
-		!RelFileLocatorEquals(heap->rlocator, locator) ||
-		vm->forknum != VISIBILITYMAP_FORKNUM || vm->blkno != HEAPBLK_TO_MAPBLOCK(heapBlk) ||
-		!RelFileLocatorEquals(vm->rlocator, locator))
-		elog(ERROR, "shared VM visible redo has invalid set flags");
+	if ((rec.flags & ~VISIBILITYMAP_XLOG_VALID_BITS) != 0 ||
+		(rec.flags & VISIBILITYMAP_ALL_VISIBLE) == 0 ||
+		heap->forknum != MAIN_FORKNUM || heap->blkno == InvalidBlockNumber ||
+		vm->forknum != VISIBILITYMAP_FORKNUM || vm->blkno != HEAPBLK_TO_MAPBLOCK(heap->blkno) ||
+		!RelFileLocatorEquals(vm->rlocator, heap->rlocator) ||
+		((heap->flags | vm->flags) & BKPBLOCK_WILL_INIT) != 0 ||
+		heap->has_data || vm->has_data)
+		elog(ERROR, "VM visible redo has invalid flags or block references");
+	if (XLogRecHasPageVersionEdge(record))
+	{
+		if (!XLogRecHasBlockImage(record, 0) || !XLogRecBlockImageApply(record, 0))
+			elog(ERROR, "versioned VM visible redo requires an applying VM image");
+	}
+	else if (cluster_shared_config && cluster_smgr_which_for(heap->rlocator, InvalidBackendId) == 1)
+		elog(ERROR, "shared VM visible redo is missing its version edge");
+}
+
+bool
+visibilitymap_set_versioned_redo(XLogReaderState *record, RelFileLocator locator,
+								 BlockNumber heapBlk, uint8 flags)
+{
+	const DecodedBkpBlock *heap;
+	xl_heap_visible rec;
+
+	if (!cluster_shared_config || cluster_smgr_which_for(locator, InvalidBackendId) != 1)
+		return false;
+	visibilitymap_validate_visible_record(record);
+	heap = XLogRecGetBlock(record, 1);
+	memcpy(&rec, XLogRecGetData(record), SizeOfHeapVisible);
+	if (!RelFileLocatorEquals(heap->rlocator, locator) || heap->blkno != heapBlk ||
+		(rec.flags & VISIBILITYMAP_VALID_BITS) != flags)
+		elog(ERROR, "shared VM visible redo target does not match the record");
 	vm_image_versioned_redo(record, locator, heapBlk, flags, true);
 	return true;
 }

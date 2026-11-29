@@ -26,6 +26,9 @@ void heap_replay_publisher_dirty(Buffer buffer);
 
 static unsigned heap_replay_reads[2], heap_replay_fsm;
 static unsigned heap_replay_skip;
+static unsigned standby_conflicts;
+static TransactionId standby_horizon;
+static bool standby_catalog;
 static bool heap_replay_allowed = true, heap_replay_error_at_fsm;
 static unsigned heap_replay_failures;
 HotStandbyState standbyState = STANDBY_DISABLED;
@@ -127,10 +130,11 @@ XLogRecordPageWithFreeSpace(RelFileLocator locator, BlockNumber heap_block, Size
 void
 ResolveRecoveryConflictWithSnapshot(TransactionId horizon, bool catalog, RelFileLocator locator)
 {
-	(void)horizon;
-	(void)catalog;
-	(void)locator;
-	abort(); /* This driver has no standby reader. */
+	UT_ASSERT(InHotStandby && RelFileLocatorEquals(locator, relation.rd_locator));
+	UT_ASSERT_EQ(heap_replay_reads[0] + heap_replay_reads[1] + heap_replay_fsm, 0);
+	standby_conflicts++;
+	standby_horizon = horizon;
+	standby_catalog = catalog;
 }
 
 void
@@ -163,6 +167,7 @@ heap_replay_restore_pages(unsigned persisted)
 	pages[0] = persisted & 2 ? replay_heap : before[0];
 	pages[1] = persisted & 1 ? replay_result : before[1];
 	heap_replay_skip = persisted;
+	standby_conflicts = 0;
 	heap_replay_reads[0] = heap_replay_reads[1] = heap_replay_fsm = 0;
 	heap_replay_allowed = true;
 	heap_replay_error_at_fsm = false;
@@ -272,6 +277,57 @@ UT_TEST(test_cold_begin_refuses_unavailable_write_or_identity_before_pages)
 	}
 }
 
+UT_TEST(test_visible_record_shape_precedes_conflict_and_heap_redo)
+{
+	for (unsigned variant = 0; variant < 11; variant++) {
+		volatile bool caught = false;
+		xl_heap_visible *visible;
+
+		heap_replay_prepare(8, false, 0);
+		visible = (xl_heap_visible *)XLogRecGetData(replay_reader);
+		switch (variant) {
+		case 0: replay_decoded->main_data_len--; break;
+		case 1: visible->flags = VISIBILITYMAP_ALL_FROZEN; break;
+		case 2: visible->flags = VISIBILITYMAP_XLOG_CATALOG_REL; break;
+		case 3: replay_decoded->blocks[0].blkno++; break;
+		case 4: replay_decoded->blocks[0].in_use = false; break;
+		case 5: replay_decoded->blocks[0].apply_image = false; break;
+		case 6: replay_decoded->blocks[1].flags |= BKPBLOCK_WILL_INIT; break;
+		case 7: replay_decoded->has_page_version_edge = false; break;
+		case 8: replay_decoded->blocks[0].has_data = true; break;
+		case 9: replay_decoded->blocks[1].has_data = true; break;
+		case 10: visible->flags |= 0x80; break;
+		}
+		standbyState = STANDBY_SNAPSHOT_READY;
+		expecting_error = true;
+		if (setjmp(error_jump) == 0)
+			heap_replay_apply();
+		else
+			caught = true;
+		expecting_error = false;
+		standbyState = STANDBY_DISABLED;
+		cluster_page_cold_redo_abort_v1();
+		UT_ASSERT(caught);
+		UT_ASSERT_EQ(assertion_failures, 0);
+		UT_ASSERT_EQ(standby_conflicts, 0);
+		UT_ASSERT_EQ(heap_replay_reads[0] + heap_replay_reads[1] + heap_replay_fsm, 0);
+		UT_ASSERT_EQ(memcmp(before, pages, sizeof(pages)), 0);
+		UT_ASSERT(!pinned[0] && !pinned[1] && !held[0] && !held[1]);
+	}
+}
+
+UT_TEST(test_unversioned_local_visible_record_can_omit_the_vm_image)
+{
+	heap_replay_prepare(8, false, 0);
+	cluster_shared_config = false;
+	replay_decoded->has_page_version_edge = false;
+	replay_decoded->blocks[0].has_image = false;
+	replay_decoded->blocks[0].apply_image = false;
+	visibilitymap_validate_visible_record(replay_reader);
+	UT_ASSERT_EQ(memcmp(before, pages, sizeof(pages)), 0);
+	cluster_shared_config = true;
+}
+
 UT_TEST(test_heap_result_survives_error_before_vm_and_finishes_on_reselection)
 {
 	volatile bool caught = false;
@@ -307,8 +363,10 @@ UT_TEST(test_heap_result_survives_error_before_vm_and_finishes_on_reselection)
 int
 VM_HEAP_REPLAY_MAIN(void)
 {
-	UT_PLAN(5);
+	UT_PLAN(7);
 	UT_RUN(test_native_visible_redo_restores_heap_and_vm);
+	UT_RUN(test_visible_record_shape_precedes_conflict_and_heap_redo);
+	UT_RUN(test_unversioned_local_visible_record_can_omit_the_vm_image);
 	UT_RUN(test_native_visible_redo_completes_each_two_page_persistence_cut);
 	UT_RUN(test_native_visible_redo_repeated_selection_skips_both_results);
 	UT_RUN(test_cold_begin_refuses_unavailable_write_or_identity_before_pages);

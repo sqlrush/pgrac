@@ -2632,11 +2632,12 @@ test_cluster_vm_repair_lpdead.inc: $(top_srcdir)/src/backend/access/heap/vacuuml
 	     END { if (found != 1 || done != 1 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
-# Preserve both complete native redo functions, without rewriting their bodies.
+# Compile the original VISIBLE validator and both native redo functions.
 test_cluster_vm_visible_replay.inc: $(top_srcdir)/src/backend/access/heap/visibilitymap.c Makefile
 	awk '/^vm_image_versioned_redo\(/ { print "static void"; emit=1; found++ } \
+	     /^visibilitymap_validate_visible_record\(/ { print "void"; emit=1; found++ } \
 	     /^visibilitymap_set_versioned_redo\(/ { print "bool"; emit=1; found++ } \
-	     emit { print } /^}/ { emit=0 } END { if (found != 2 || emit) exit 1 }' $< > $@.tmp
+	     emit { print } /^}/ { emit=0 } END { if (found != 3 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
 test_cluster_vm_visible_replay: test_cluster_vm_visible_replay.c test_cluster_vm_redo_reader.o \

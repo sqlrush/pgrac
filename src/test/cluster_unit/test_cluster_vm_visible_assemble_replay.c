@@ -309,8 +309,11 @@ UT_TEST(test_refused_assembly_allows_reentry_without_another_publication)
 }
 
 /* Exercise the locked WAL producer separately from nonempty VACUUM admission. */
-UT_TEST(test_nonempty_av_only_wal_and_replay)
+static void
+check_nonempty_av_only_wal_and_replay(bool catalog)
 {
+	StdRdOptions options = {0};
+	int saved_wal_level = wal_level;
 	const uint8 neighbor = VISIBILITYMAP_VALID_BITS << 2;
 	LVRelState state;
 	ClusterSpaceIdentityObservationV1 observed;
@@ -328,12 +331,19 @@ UT_TEST(test_nonempty_av_only_wal_and_replay)
 	UT_ASSERT_EQ(memcmp(before, pages, sizeof(pages)), 0);
 	UT_ASSERT_EQ(inserts + edge_count, 0);
 
+	relform.relkind = RELKIND_RELATION;
+	options.user_catalog_table = catalog;
+	relation.rd_options = (bytea *)&options;
+	wal_level = WAL_LEVEL_LOGICAL;
 	expected_cutoff = 17;
 	run_set(&relation, 0, 1, InvalidXLogRecPtr, 2, expected_cutoff,
 			VISIBILITYMAP_ALL_VISIBLE, &identity);
 	UT_ASSERT_EQ(inserts, 1);
 	UT_ASSERT_EQ(edge_count, 2);
-	UT_ASSERT_EQ(published_visible_payload.flags, VISIBILITYMAP_ALL_VISIBLE);
+	wal_level = saved_wal_level;
+	relation.rd_options = NULL;
+	UT_ASSERT_EQ(published_visible_payload.flags, VISIBILITYMAP_ALL_VISIBLE |
+				 (catalog ? VISIBILITYMAP_XLOG_CATALOG_REL : 0));
 	replay_heap = pages[0];
 	replay_result = pages[1];
 	UnlockReleaseBuffer(1);
@@ -349,7 +359,12 @@ UT_TEST(test_nonempty_av_only_wal_and_replay)
 			ItemId item;
 
 			heap_replay_restore_pages(cut);
+			standbyState = STANDBY_SNAPSHOT_READY;
 			heap_replay_apply();
+			standbyState = STANDBY_DISABLED;
+			UT_ASSERT_EQ(standby_conflicts, 1);
+			UT_ASSERT_EQ(standby_horizon, expected_cutoff);
+			UT_ASSERT_EQ(standby_catalog, catalog);
 			heap_replay_assert_result();
 			UT_ASSERT_EQ(heap_replay_reads[0], (cut & 2) ? 0 : 1);
 			UT_ASSERT_EQ(heap_replay_reads[1], (cut & 1) ? 0 : 1);
@@ -361,6 +376,12 @@ UT_TEST(test_nonempty_av_only_wal_and_replay)
 			UT_ASSERT_EQ((uint8)*PageGetContents(pages[1].data), neighbor | VISIBILITYMAP_ALL_VISIBLE);
 		}
 	}
+}
+
+UT_TEST(test_nonempty_av_only_wal_and_replay)
+{
+	check_nonempty_av_only_wal_and_replay(false);
+	check_nonempty_av_only_wal_and_replay(true);
 }
 
 int
