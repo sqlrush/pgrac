@@ -374,6 +374,45 @@ UT_TEST(test_ordinary_N_PI_X_prepare_activate_and_release_uses_one_full_E)
 			complete_idle();
 		}
 }
+UT_TEST(test_first_resident_X_on_clean_zero_generation_page)
+{
+	static const PGIOAlignedBlock zero_page;
+	ClusterPcmXWriterLedgerEntry *entry;
+	LWLock *content;
+
+	rx_writer_start(1, 1); /* Pinned N/CURRENT, master grants disk. */
+	pg_atomic_write_u64(&request_own.generation, 0);
+	pg_atomic_write_u64(&request_own.reservation_token, 0);
+	memset(disk_shared.data, 0, BLCKSZ);
+	memset(disk_bytes.data, 0, BLCKSZ);
+	disk_store();
+	ordinary_disk_watermark = 0;
+	trace_x_count = 0;
+	trace_x_enabled = true;
+	entry = rx_prepare(NULL);
+	trace_x_enabled = false;
+	UT_ASSERT_EQ(ordinary_sends, 1);
+	RX_REQUIRE(trace_x_count >= 1);
+	UT_ASSERT_NOT_NULL(strstr(trace_x_events[0], " generation=0 token=1 "));
+	RX_REQUIRE(entry != NULL);
+	UT_ASSERT_EQ(trace_x_count, 2);
+	UT_ASSERT_EQ(disk_reads, 1);
+	UT_ASSERT_EQ(complete_io_calls, 1);
+	UT_ASSERT_EQ(complete_broadcasts, 1);
+	UT_ASSERT_EQ(cluster_pcm_own_gen_get(0), 1);
+	UT_ASSERT_EQ(request_buf.pcm_state, PCM_STATE_X);
+	UT_ASSERT_EQ(request_buf.buffer_type, BUF_TYPE_XCUR);
+	UT_ASSERT(memcmp(disk_shared.data, zero_page.data, BLCKSZ) == 0);
+	content = BufferDescriptorGetContentLock(&request_buf);
+	LWLockAcquire(content, LW_EXCLUSIVE);
+	UT_ASSERT(cluster_bufmgr_pcm_x_writer_activate(entry, true));
+	cluster_bufmgr_pcm_x_writer_mark_releasing(entry);
+	LWLockRelease(content);
+	cluster_bufmgr_pcm_x_writer_release(entry);
+	UT_ASSERT(cluster_bufmgr_pcm_x_writer_find(&request_buf) == NULL);
+	complete_idle();
+}
+
 UT_TEST(test_ordinary_N_PI_X_cancel_before_decision_quiets_same_request)
 {
 	rx_writer_start(2, 4); ordinary_cancel_at = 1;
@@ -932,7 +971,7 @@ UT_TEST(test_local_S_X_retains_exact_local_WAL_binding_and_independent_PI)
 int main(void)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
-	UT_PLAN(32);
+	UT_PLAN(33);
 	UT_RUN(test_resident_X_disk_and_remote_S_X_complete_original_native_owners);
 	UT_RUN(test_resident_X_completed_replay_never_copies_or_commits_twice);
 	UT_RUN(test_resident_X_ERROR_before_IO_preserves_old_PI_and_quiets_same_E);
@@ -940,6 +979,7 @@ int main(void)
 	UT_RUN(test_resident_X_ERROR_after_native_commit_finishes_same_C);
 	UT_RUN(test_resident_X_identity_refusal_keeps_old_bytes_and_no_C);
 	UT_RUN(test_ordinary_N_PI_X_prepare_activate_and_release_uses_one_full_E);
+	UT_RUN(test_first_resident_X_on_clean_zero_generation_page);
 	UT_RUN(test_ordinary_N_PI_X_cancel_before_decision_quiets_same_request);
 	UT_RUN(test_X_remote_first_fill_uses_same_image_and_native_X_continuation);
 	UT_RUN(test_ordinary_X_ERROR_after_copy_or_IO_keeps_exact_terminal_responsibility);

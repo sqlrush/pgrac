@@ -249,6 +249,7 @@ ordinary_episode_input(ResourceXDecodedFrame *request, ResourceXDecodedFrame *le
 #undef episode_begin
 
 static EvidenceFixture ordinary_material;
+static uint64 ordinary_disk_watermark;
 /* Optional transport boundary for the independent master composition. */
 static void (*ordinary_delivery_transport)(void);
 static void
@@ -260,7 +261,7 @@ ordinary_deliver(void)
 	UT_ASSERT_EQ(fake_lwlock_depth, 0);
 	if (ordinary_cancel_at == 1) pg_re_throw();
 	if (ordinary_delivery_transport != NULL) { ordinary_delivery_transport(); return; }
-	evidence_disk_watermark_scn = 90;
+	evidence_disk_watermark_scn = ordinary_disk_watermark;
 	UT_ASSERT(ordinary_evidence_begin(&ordinary_material, ordinary_profile));
 	evidence_disk_watermark_scn = 0;
 	prepared_episode = ordinary_material.request.body.acquire_intent;
@@ -311,6 +312,7 @@ ordinary_start(ClusterBufmgrFirstFill *read, int profile)
 	ordinary_master_session = 31; ordinary_connection = 61;
 	ordinary_peer_samples = ordinary_current_calls = 0;
 	ordinary_unavailable = ordinary_unavailable_after_send = 0;
+	ordinary_disk_watermark = 90;
 	ordinary_pause_limit = 8; ordinary_cancel_at = 0; ordinary_send_error = false;
 	ordinary_on_pause = NULL;
 	MyBackendType = B_BACKEND;

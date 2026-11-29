@@ -26730,6 +26730,17 @@ pcm_resource_x_resident_preserved_locked(struct GrdEntry *entry,
 	if (state == NULL || !pcm_local_pi_snapshot_locked(entry, &local)
 		|| !pcm_resource_x_pi_carrier_decode_locked(entry, state, &covered))
 		result = RESOURCE_X_APPLY_RECOVERY_BLOCKED;
+	else if (base->generation == 0) {
+		/* The first reservation on a clean resident N/CURRENT starts
+		 * before any native grant. Only the original owners can clear
+		 * outstanding PI or transport references on this resource. */
+		if (base->buffer_type != BUF_TYPE_CURRENT
+			|| base->semantic_buf_state != (BM_TAG_VALID | BM_VALID))
+			result = RESOURCE_X_APPLY_INVALID;
+		else if (local.first.record_start == 0 && !state->pi_carrier.pi_refs
+				 && !state->pi_carrier.transport_refs)
+			result = RESOURCE_X_APPLY_APPLIED;
+	}
 	else if (local.first.record_start == 0 && !state->pi_carrier.pi_refs)
 		result = RESOURCE_X_APPLY_APPLIED;
 	else if (state->holder_image.valid == RESOURCE_X_HOLDER_LOCAL_PI) {
@@ -26819,8 +26830,9 @@ cluster_pcm_lock_resource_x_resident_image_preserved_exact(
 	PcmEntryAcquireResult acquired;
 	ResourceXApplyResult result;
 
-	if (base == NULL || page == NULL || base->generation == 0 || base->generation >= UINT64_MAX-1
-		|| base->reservation_token == 0 || base->reservation_token >= UINT64_MAX-1
+	if (base == NULL || page == NULL || base->generation >= UINT64_MAX-1
+		|| (base->generation != 0 && base->reservation_token == 0)
+		|| base->reservation_token >= UINT64_MAX-1
 		|| base->pcm_state != PCM_STATE_N
 		|| (base->buffer_type != BUF_TYPE_CURRENT && base->buffer_type != BUF_TYPE_PI)
 		|| base->flags != 0 || base->writer_activation_token != 0
@@ -26830,7 +26842,7 @@ cluster_pcm_lock_resource_x_resident_image_preserved_exact(
 		return RESOURCE_X_APPLY_NOT_FOUND;
 	LWLockAcquire(&ref.entry->entry_lock.lock, LW_EXCLUSIVE);
 	result = pcm_resource_x_resident_preserved_locked(ref.entry, base, page);
-	if (result == RESOURCE_X_APPLY_LOCAL_WAIT)
+	if (result == RESOURCE_X_APPLY_LOCAL_WAIT && base->generation != 0)
 		result = pcm_resource_x_local_pi_seal_locked(ref.entry, base, page);
 	LWLockRelease(&ref.entry->entry_lock.lock);
 	pcm_entry_ref_release(&ref);

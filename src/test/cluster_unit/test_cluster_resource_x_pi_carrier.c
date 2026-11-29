@@ -538,7 +538,7 @@ UT_TEST(test_resident_PI_rejects_uncovered_bytes_identity_and_malformed_carrier)
 
 UT_TEST(test_resident_PI_DATA_retirement_keeps_original_transport_and_allows_refill)
 {
-	PiFixture f; ClusterPcmOwnSnapshot base; ClusterPcmResourceXMasterState before;
+	PiFixture f; ClusterPcmOwnSnapshot base, initial; ClusterPcmResourceXMasterState before;
 	UT_ASSERT(pi_resident_start(&f, PCM_STATE_X, &base));
 	local_pi_covered = true; UT_ASSERT(pi_retire(&f, false));
 	before = *f.source.m.state;
@@ -547,6 +547,13 @@ UT_TEST(test_resident_PI_DATA_retirement_keeps_original_transport_and_allows_ref
 	UT_ASSERT(memcmp(&before, f.source.m.state, sizeof(before)) == 0);
 	UT_ASSERT_EQ(before.pi_carrier.transport_refs, 1);
 	UT_ASSERT_EQ(before.pi_carrier.pi_refs, 0);
+	initial = (ClusterPcmOwnSnapshot) {
+		.tag = base.tag, .pcm_state = PCM_STATE_N, .buffer_type = BUF_TYPE_CURRENT,
+		.semantic_buf_state = BM_TAG_VALID | BM_VALID
+	};
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(
+		&initial, f.source.page.data), RESOURCE_X_APPLY_LOCAL_WAIT);
+	UT_ASSERT(memcmp(&before, f.source.m.state, sizeof(before)) == 0);
 	pi_end();
 }
 
@@ -952,6 +959,26 @@ pi_bodyless_start(PiFixture *f, ClusterPcmOwnSnapshot *base)
 	((PageHeader)f->source.page.data)->pd_block_scn = f->last.version.mutation_token;
 	return true;
 }
+UT_TEST(test_initial_residency_cannot_discharge_existing_local_PI)
+{
+	PiFixture f;
+	ClusterPcmOwnSnapshot base, initial;
+	ClusterPcmLocalPiSnapshotV1 after;
+
+	UT_ASSERT(pi_bodyless_start(&f, &base));
+	initial = base;
+	initial.generation = 0;
+	initial.reservation_token = 0;
+	initial.buffer_type = BUF_TYPE_CURRENT;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(
+		&initial, f.source.page.data), RESOURCE_X_APPLY_LOCAL_WAIT);
+	UT_ASSERT(cluster_pcm_local_pi_snapshot_v1(base.tag, &after));
+	UT_ASSERT(memcmp(&f.local, &after, sizeof(after)) == 0);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(
+		&base, f.source.page.data), RESOURCE_X_APPLY_APPLIED);
+	pi_end();
+}
+
 UT_TEST(test_local_PI_without_A_seals_before_resident_overwrite)
 {
 	PiFixture f; ClusterPcmOwnSnapshot base; ClusterPcmLocalPiSnapshotV1 after;
@@ -1216,7 +1243,7 @@ UT_TEST(test_master_head_waits_for_live_claim_and_original_settlement_ACK)
 int
 main(void)
 {
-	UT_PLAN(35);
+	UT_PLAN(36);
 	UT_RUN(test_pi_master_arms_settlement_without_retiring_pi);
 	UT_RUN(test_pi_transport_settlement_keeps_original_body_and_wal_scope);
 	UT_RUN(test_pi_retirement_after_transport_releases_body_with_ack_still_owned);
@@ -1241,6 +1268,7 @@ main(void)
 	UT_RUN(test_resident_PI_pre_request_scope_native_and_receipt_guards);
 	UT_RUN(test_resident_PI_ACK_wait_keeps_exact_master_session);
 	UT_RUN(test_resident_PI_local_master_uses_retired_full_receipt_after_DONE);
+	UT_RUN(test_initial_residency_cannot_discharge_existing_local_PI);
 	UT_RUN(test_local_PI_without_A_seals_before_resident_overwrite);
 	UT_RUN(test_local_PI_cannot_be_sent_as_an_authorized_holder_image);
 	UT_RUN(test_local_PI_late_native_or_bytes_cannot_replace_original_body);
