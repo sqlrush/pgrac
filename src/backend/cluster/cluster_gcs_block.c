@@ -5955,6 +5955,22 @@ gcs_local_master_read_image_and_wait(BufferDesc *buf, const PcmAuthoritySnapshot
 	PG_END_TRY();
 
 	gcs_block_release_slot(slot);
+	/* An unanswered request or a temporary refusal from the sampled X
+	 * holder has supplied no image. Let bufmgr retire this reservation,
+	 * wait locally and recheck authority under a fresh request identity. */
+	if (source == NULL && !shared_source && !*out_retry_denied
+		&& (last_status == -1 || last_status == GCS_BLOCK_REPLY_DENIED_MASTER_NOT_HOLDER)
+		&& cluster_cssd_get_peer_state(holder_node) != CLUSTER_CSSD_PEER_DEAD) {
+		*out_retry_denied = true;
+		if (last_status == -1 && CritSectionCount == 0)
+			ereport(LOG,
+					(errmsg_internal("cluster_gcs_block: read image from X holder %d not "
+									 "obtained yet; request re-armed", holder_node),
+					 errdetail("attempts=%d last_status=%d tag spc=%u db=%u relNumber=%u "
+							   "fork=%d block=%u", attempts, last_status, tag.spcOid,
+							   tag.dbOid, (unsigned int)BufTagGetRelNumber(&tag),
+							   (int)tag.forkNum, (unsigned int)tag.blockNum)));
+	}
 	if (trace_enabled) {
 		trace.retry_denied = *out_retry_denied;
 		trace.installed = installed;

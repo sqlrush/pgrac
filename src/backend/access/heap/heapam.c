@@ -5292,6 +5292,10 @@ heap_hot_r4_search_scratch(const BufferTag *tag,
 
 		if (at_chain_start && HeapTupleIsHeapOnly(&result->tuple))
 			heap_hot_r4_unknown("logical HOT root is heap-only");
+		/* A redirect or an update link may only lead to a heap-only tuple.
+		 * Even an exact updater xmin can also belong to another index root. */
+		if (!at_chain_start && !HeapTupleIsHeapOnly(&result->tuple))
+			heap_hot_r4_unknown("HOT member is not heap-only");
 		if (TransactionIdIsValid(prev_xmax)
 			&& !TransactionIdEquals(
 				prev_xmax, HeapTupleHeaderGetXmin(result->tuple.t_data)))

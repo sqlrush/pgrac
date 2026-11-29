@@ -6,7 +6,9 @@
 #include <setjmp.h>
 #include <unistd.h>
 
+#include "cluster/cluster_block_io_trace.h"
 #include "cluster/cluster_conf.h"
+#include "cluster/cluster_cssd.h"
 #include "cluster/cluster_epoch.h"
 #include "cluster/cluster_gcs_block.h"
 #include "cluster/cluster_gcs_block_dedup.h"
@@ -34,7 +36,7 @@ UT_DEFINE_GLOBALS();
 /* Only the private fields touched by the extracted waiter are needed here.
  * Wire headers, authority snapshots and BufferDesc use production types. */
 typedef struct ClusterGcsBlockOutstandingSlot {
-	bool in_use, reply_received, reply_sf_dep_valid, stale;
+	bool in_use, reply_received, reply_sf_dep_valid, stale, first_fill_revoked;
 	uint8 reply_sf_flags;
 	uint64 request_id, request_epoch;
 	int32 expected_master_node;
@@ -72,10 +74,15 @@ static BufferDesc fixture_buffer;
 static PcmAuthoritySnapshot fixture_authority;
 static TimestampTz fixture_now;
 static int scenario, sends, releases, installs, cv_waits, lock_depth;
-static int log_level, error_code, injected_log_failures;
+static int log_level, error_code, injected_log_failures, peer_state_queries;
+/* The heartbeat verdict the next scenario observes for the X holder (node 1). */
+static ClusterCssdPeerState next_holder_state = CLUSTER_CSSD_PEER_ALIVE;
+static ClusterCssdPeerState fixture_holder_state = CLUSTER_CSSD_PEER_ALIVE;
 static bool caught_error, result, retry_denied;
 static char log_line[4096], logs[65536], error_detail[1024];
 static GcsBlockForwardPayload last_forward;
+static uint64 fixture_next_request_id;
+static void (*fixture_wait_hook)(long timeout, uint32 event);
 
 bool
 errstart(int elevel, const char *domain pg_attribute_unused())
@@ -158,6 +165,12 @@ void ExceptionalCondition(const char *condition pg_attribute_unused(),
 TimestampTz GetCurrentTimestamp(void) { return fixture_now; }
 static uint64 gcs_block_pcm_x_monotonic_us(void) { return (uint64)fixture_now; }
 uint64 cluster_epoch_get_current(void) { return 71; }
+ClusterCssdPeerState
+cluster_cssd_get_peer_state(int32 peer_id)
+{
+	peer_state_queries++;
+	return peer_id == 1 ? fixture_holder_state : CLUSTER_CSSD_PEER_ALIVE;
+}
 bool cluster_pcm_lock_authority_matches(BufferTag tag pg_attribute_unused(),
 										const PcmAuthoritySnapshot *a pg_attribute_unused())
 { return scenario != 7; }
@@ -167,16 +180,18 @@ void cluster_gcs_block_dedup_register_backend_exit_hook(void) {}
 static ClusterGcsBlockBackendBlock *gcs_block_my_block(void) { return &fixture_backend; }
 static ClusterGcsBlockOutstandingSlot *
 gcs_block_reserve_slot(BufferTag tag pg_attribute_unused(), uint8 transition pg_attribute_unused(),
-					   int32 master pg_attribute_unused(), uint64 *request_id)
+					   int32 master pg_attribute_unused(), uint64 *request_id,
+					   bool local_wait pg_attribute_unused())
 {
 	fixture_backend.slot.in_use = true;
-	fixture_backend.slot.request_id = *request_id = 51;
+	fixture_backend.slot.request_id = *request_id = ++fixture_next_request_id;
 	return &fixture_backend.slot;
 }
 static void gcs_block_release_slot(ClusterGcsBlockOutstandingSlot *slot)
 { releases++; slot->in_use = false; }
 static long gcs_block_backoff_ms_for_retry(int attempt pg_attribute_unused()) { return 1; }
-static bool gcs_block_pcm_x_next_request_id(uint64 *id) { ++*id; return true; }
+static bool gcs_block_pcm_x_next_request_id(uint64 *id)
+{ *id = ++fixture_next_request_id; return true; }
 SCN cluster_pcm_lock_pi_watermark_scn_query(BufferTag tag pg_attribute_unused()) { return 99; }
 static uint32 gcs_block_compute_checksum(const char *data pg_attribute_unused()) { return 123; }
 static void
@@ -190,6 +205,13 @@ gcs_block_install_reply_block(BufferDesc *buf pg_attribute_unused(),
 	installs++;
 }
 static void gcs_block_stamp_touched(int32 a pg_attribute_unused(), int32 b pg_attribute_unused()) {}
+void
+cluster_block_io_trace_failed(BufferTag tag pg_attribute_unused(),
+							  const char *bytes pg_attribute_unused(),
+							  const char *source pg_attribute_unused(),
+							  uint32 expected pg_attribute_unused(), uint32 actual pg_attribute_unused())
+{
+}
 bool cluster_pcm_lock_apply_gcs_transition(BufferTag tag pg_attribute_unused(),
 										 PcmLockTransition transition pg_attribute_unused(),
 										 int32 node pg_attribute_unused()) { return true; }
@@ -200,7 +222,12 @@ bool LWLockAcquire(LWLock *lock pg_attribute_unused(), LWLockMode mode pg_attrib
 void LWLockRelease(LWLock *lock pg_attribute_unused()) { lock_depth--; }
 int WaitLatch(Latch *latch pg_attribute_unused(), int events pg_attribute_unused(),
 			  long timeout, uint32 event pg_attribute_unused())
-{ fixture_now += timeout * 1000; return WL_TIMEOUT; }
+{
+	if (fixture_wait_hook != NULL)
+		fixture_wait_hook(timeout, event);
+	fixture_now += timeout * 1000;
+	return WL_TIMEOUT;
+}
 void ResetLatch(Latch *latch pg_attribute_unused()) {}
 void ConditionVariablePrepareToSleep(ConditionVariable *cv pg_attribute_unused()) {}
 bool ConditionVariableCancelSleep(void) { return true; }
@@ -228,6 +255,9 @@ gcs_block_stage_forward_wait(ClusterGcsBlockOutstandingSlot *slot, int32 holder 
 		slot->reply_header.status = scenario == 3 ? GCS_BLOCK_REPLY_DENIED_PENDING_X
 			: scenario == 8 ? GCS_BLOCK_REPLY_S_GRANTED_XHOLDER_DOWNGRADE
 			: scenario == 9 && sends == 1 ? GCS_BLOCK_REPLY_DENIED_MASTER_NOT_HOLDER
+			: scenario == 11 ? GCS_BLOCK_REPLY_DENIED_MASTER_NOT_HOLDER
+			: scenario == 12 ? GCS_BLOCK_REPLY_DENIED_LOST_WRITE
+			: scenario == 13 ? GCS_BLOCK_REPLY_GRANTED_FROM_HOLDER
 			: GCS_BLOCK_REPLY_READ_IMAGE_FROM_XHOLDER;
 		slot->reply_header.checksum = scenario == 2 ? 124 : 123;
 		slot->reply_header.page_lsn = 3456;
@@ -239,9 +269,8 @@ gcs_block_stage_forward_wait(ClusterGcsBlockOutstandingSlot *slot, int32 holder 
 #include "test_cluster_gcs_read_image_trace.inc"
 
 static void
-run_scenario(int selected, bool trace)
+reset_scenario(int selected, bool trace)
 {
-	sigjmp_buf outer;
 	scenario = selected;
 	memset(&fixture_backend, 0, sizeof(fixture_backend));
 	memset(&fixture_buffer, 0, sizeof(fixture_buffer));
@@ -261,12 +290,24 @@ run_scenario(int selected, bool trace)
 	fixture_authority.pending_x_since_lsn = 19;
 	fixture_now = 10000;
 	sends = releases = installs = cv_waits = lock_depth = 0;
-	error_code = injected_log_failures = 0;
+	error_code = injected_log_failures = peer_state_queries = 0;
+	fixture_holder_state = next_holder_state;
+	next_holder_state = CLUSTER_CSSD_PEER_ALIVE;
 	logs[0] = error_detail[0] = '\0';
 	caught_error = result = retry_denied = false;
 	cluster_trace_normal_stop = trace;
 	cluster_read_scache = selected == 8;
-	cluster_gcs_block_retransmit_max_retries = selected == 9 ? 1 : 0;
+	cluster_gcs_block_retransmit_max_retries = selected == 9 || selected == 11 ? 1 : 0;
+	fixture_next_request_id = 50;
+	fixture_wait_hook = NULL;
+}
+
+static void
+run_scenario(int selected, bool trace)
+{
+	sigjmp_buf outer;
+
+	reset_scenario(selected, trace);
 	PG_exception_stack = &outer;
 	if (sigsetjmp(outer, 0) == 0)
 		result = cluster_gcs_local_master_read_image_and_wait(
@@ -276,8 +317,17 @@ run_scenario(int selected, bool trace)
 	PG_exception_stack = NULL;
 }
 
+UT_TEST(shared_holder_grant_cannot_satisfy_a_remote_x_read_image)
+{
+	run_scenario(13, false);
+	UT_ASSERT(caught_error && !retry_denied && installs == 0 && releases == 1);
+	UT_ASSERT_EQ(error_code, ERRCODE_FEATURE_NOT_SUPPORTED);
+	UT_ASSERT_EQ(peer_state_queries, 0);
+}
+
 UT_TEST(default_off_retains_timeout_and_silence)
 {
+	next_holder_state = CLUSTER_CSSD_PEER_DEAD;
 	run_scenario(0, false);
 	UT_ASSERT(caught_error && !retry_denied);
 	UT_ASSERT_EQ(error_code, ERRCODE_FEATURE_NOT_SUPPORTED);
@@ -288,6 +338,7 @@ UT_TEST(default_off_retains_timeout_and_silence)
 
 UT_TEST(timeout_is_observer_absence_not_server_verdict)
 {
+	next_holder_state = CLUSTER_CSSD_PEER_DEAD;
 	run_scenario(0, true);
 	UT_ASSERT(caught_error && !retry_denied && releases == 1 && installs == 0);
 	UT_ASSERT(strstr(logs, "event=wait.timeout") != NULL);
@@ -314,8 +365,10 @@ UT_TEST(success_preserves_one_shot_and_exact_identity)
 
 UT_TEST(checksum_failure_preserves_refusal_and_values)
 {
+	/* Bytes that fail verification are never a wait, live holder or not. */
 	run_scenario(2, true);
-	UT_ASSERT(caught_error && installs == 0 && releases == 1);
+	UT_ASSERT(caught_error && !retry_denied && installs == 0 && releases == 1);
+	UT_ASSERT_EQ(error_code, ERRCODE_FEATURE_NOT_SUPPORTED);
 	UT_ASSERT(strstr(logs, "event=checksum.reject") != NULL);
 	UT_ASSERT(strstr(logs, "checksum_expected=124 checksum_actual=123") != NULL);
 }
@@ -394,10 +447,99 @@ UT_TEST(log_error_after_reservation_keeps_original_slot_cleanup)
 	UT_ASSERT(!fixture_backend.slot.in_use);
 }
 
+/* A reply that never arrives is not a verdict.  While the heartbeat layer
+ * still counts the holder as a peer, the reader hands its exact reservation
+ * back to the caller's retry boundary instead of failing the transaction. */
+UT_TEST(lost_reply_from_live_holder_rearms_without_error)
+{
+	run_scenario(0, false);
+	UT_ASSERT(!caught_error);
+	UT_ASSERT(!result && retry_denied);
+	UT_ASSERT_EQ(sends, 1); UT_ASSERT_EQ(releases, 1); UT_ASSERT_EQ(installs, 0);
+	UT_ASSERT_EQ(cv_waits, 1);
+	UT_ASSERT(!fixture_backend.slot.in_use);
+
+	next_holder_state = CLUSTER_CSSD_PEER_SUSPECTED;
+	run_scenario(0, false);
+	UT_ASSERT(!caught_error && !result && retry_denied && releases == 1 && installs == 0);
+}
+
+UT_TEST(lost_reply_rearm_is_visible_in_the_trace)
+{
+	run_scenario(0, true);
+	UT_ASSERT(!caught_error && retry_denied && releases == 1);
+	UT_ASSERT(strstr(logs, "event=wait.timeout") != NULL);
+	UT_ASSERT(strstr(logs, "reply_known=0 status=-1") != NULL);
+	UT_ASSERT(strstr(logs, "event=request.finish") != NULL);
+	UT_ASSERT(strstr(logs, "retry_denied=1") != NULL);
+}
+
+/* A holder that keeps answering "cannot ship right now" past the bounded
+ * in-place budget is still alive and still the exact authority: wait. */
+UT_TEST(exhausted_holder_refusal_from_live_holder_rearms_without_error)
+{
+	run_scenario(11, false);
+	UT_ASSERT(!caught_error);
+	UT_ASSERT(!result && retry_denied);
+	UT_ASSERT_EQ(sends, 2); UT_ASSERT_EQ(releases, 1); UT_ASSERT_EQ(installs, 0);
+	/* The holder logs its own refusals; the requester adds no line per round. */
+	UT_ASSERT_EQ(strlen(logs), 0);
+}
+
+/* Membership change ends the wait: a DEAD holder cannot answer, so the
+ * original fail-closed terminal stays for both miss shapes. */
+UT_TEST(dead_holder_keeps_the_fail_closed_terminal)
+{
+	next_holder_state = CLUSTER_CSSD_PEER_DEAD;
+	run_scenario(0, false);
+	UT_ASSERT(caught_error && !retry_denied && releases == 1 && installs == 0);
+	UT_ASSERT_EQ(error_code, ERRCODE_FEATURE_NOT_SUPPORTED);
+	UT_ASSERT(strstr(error_detail, "attempts=1 last_status=-1") != NULL);
+
+	next_holder_state = CLUSTER_CSSD_PEER_DEAD;
+	run_scenario(11, false);
+	UT_ASSERT(caught_error && !retry_denied && releases == 1 && installs == 0);
+	UT_ASSERT_EQ(error_code, ERRCODE_FEATURE_NOT_SUPPORTED);
+	UT_ASSERT(strstr(error_detail, "attempts=2 last_status=6") != NULL);
+}
+
+/* An authoritative refusal is never converted into a wait. */
+UT_TEST(lost_write_denial_stays_terminal_for_a_live_holder)
+{
+	run_scenario(12, false);
+	UT_ASSERT(caught_error && !retry_denied && releases == 1 && installs == 0);
+	UT_ASSERT_EQ(error_code, ERRCODE_FEATURE_NOT_SUPPORTED);
+	UT_ASSERT(strstr(error_detail, "last_status=12") != NULL);
+}
+
+/* The wait is observable without the diagnostic trace: exactly one line per
+ * re-armed request, none on the fail-closed terminal or on success. */
+UT_TEST(rearm_logs_one_line_without_the_trace)
+{
+	static const char line[] = "not obtained yet; request re-armed";
+	const char *first;
+
+	run_scenario(0, false);
+	first = strstr(logs, line);
+	UT_ASSERT(!caught_error && retry_denied);
+	UT_ASSERT(first != NULL);
+	if (first != NULL)
+		UT_ASSERT(strstr(first + strlen(line), line) == NULL);
+	UT_ASSERT(strstr(error_detail, "attempts=1 last_status=-1") != NULL);
+	UT_ASSERT(strstr(error_detail, "relNumber=16388 fork=0 block=137") != NULL);
+
+	run_scenario(1, false);
+	UT_ASSERT(!caught_error && installs == 1 && strlen(logs) == 0);
+
+	/* The holder verdict is consulted only for a miss, never on the hot path. */
+	UT_ASSERT_EQ(peer_state_queries, 0);
+}
+
 int
 main(void)
 {
-	UT_PLAN(12);
+	UT_PLAN(19);
+	UT_RUN(shared_holder_grant_cannot_satisfy_a_remote_x_read_image);
 	UT_RUN(default_off_retains_timeout_and_silence);
 	UT_RUN(timeout_is_observer_absence_not_server_verdict);
 	UT_RUN(success_preserves_one_shot_and_exact_identity);
@@ -410,6 +552,12 @@ main(void)
 	UT_RUN(retry_uses_new_request_and_same_operation_parent);
 	UT_RUN(critical_trace_gap_is_disclosed_after_safe_reentry);
 	UT_RUN(log_error_after_reservation_keeps_original_slot_cleanup);
+	UT_RUN(lost_reply_from_live_holder_rearms_without_error);
+	UT_RUN(lost_reply_rearm_is_visible_in_the_trace);
+	UT_RUN(exhausted_holder_refusal_from_live_holder_rearms_without_error);
+	UT_RUN(dead_holder_keeps_the_fail_closed_terminal);
+	UT_RUN(lost_write_denial_stays_terminal_for_a_live_holder);
+	UT_RUN(rearm_logs_one_line_without_the_trace);
 	UT_DONE();
 	return ut_failed_count > 0 ? 1 : 0;
 }

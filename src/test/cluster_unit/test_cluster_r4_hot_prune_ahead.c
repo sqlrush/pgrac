@@ -50,6 +50,8 @@
 #include "cluster/cluster_cr_coordinator_stat.h"
 #include "cluster/cluster_itl_slot.h"
 #include "cluster/cluster_tx_resolve.h"
+#include "cluster/cluster_undo_format.h"
+#include "cluster/storage/cluster_undo_alloc.h"
 #include "cluster/cluster_undo_record.h"
 #include "cluster/cluster_undo_record_api.h"
 #include "cluster/cluster_uba.h"
@@ -774,14 +776,139 @@ UT_TEST(test_manually_advanced_redirect_is_logged_when_tracing)
 	UT_ASSERT(strstr(ut_logs, " record_write_scn=201 ") != NULL);
 }
 
+/* An indexable tuple can share the expected xmin with a HOT child (one
+ * transaction can write many rows). Neither that xid nor a redirect makes
+ * another index root part of the requested row. */
+UT_TEST(test_only_heap_only_members_can_satisfy_a_traversed_edge)
+{
+	int			redirect;
+	int			scoped;
+
+	for (redirect = 0; redirect < 2; redirect++)
+	{
+		OffsetNumber target = redirect ? 2 : 3;
+		OffsetNumber root = redirect ? 1 : 2;
+		OffsetNumber found;
+
+		ut_reset();
+		ut_start_redirected_chain();
+		if (!redirect)
+		{
+			ItemIdSetUnused(PageGetItemId((Page) ut_page.data, 1));
+			HeapTupleHeaderClearHeapOnly(ut_tuple(root));
+			ut_hot_update(0, 0, XID_NEXT, (SCN) 200, root, target,
+						  (UBA) InvalidUba_init, 'b');
+			ut_commit(0, XID_NEXT, (SCN) 210);
+		}
+		for (scoped = 0; scoped < 2; scoped++)
+		{
+			unsigned	before;
+
+			HeapTupleHeaderSetHeapOnly(ut_tuple(target));
+			UT_ASSERT_EQ(ut_walk(root, (SCN) 220, scoped, &found), UT_WALK_FOUND);
+			UT_ASSERT_EQ(found, target);
+
+			HeapTupleHeaderClearHeapOnly(ut_tuple(target));
+			before = ut_verdicts;
+			UT_ASSERT_EQ(ut_walk(root, (SCN) 220, scoped, &found), UT_WALK_REFUSED);
+			UT_ASSERT_EQ(found, InvalidOffsetNumber);
+			UT_ASSERT_EQ(ut_verdicts - before, redirect ? 0 : 1);
+			/* It is still a valid row when requested as its own root. */
+			UT_ASSERT_EQ(ut_walk(target, (SCN) 220, scoped, &found), UT_WALK_FOUND);
+			UT_ASSERT_EQ(found, target);
+		}
+	}
+}
+
+/* The pending foreign dependency cannot return a row. Only the matching
+ * origin record can reconstruct the predecessor for the statement SCN. */
+UT_TEST(test_foreign_hot_undo_requires_the_requested_record)
+{
+	const uint32 segment = CLUSTER_UNDO_SEGS_PER_INSTANCE + UT_SEGMENT;
+	int			wrong_origin;
+
+	for (wrong_origin = 0; wrong_origin < 2; wrong_origin++)
+	{
+		ClusterR4CrSlotExtension extension = {0};
+		ClusterCrBuildReason reason;
+		PGAlignedBlock live, foreign = {0};
+		UndoBlockHeader *header = (UndoBlockHeader *) foreign.data;
+		UndoSlotDirEntry *entry = UNDO_SLOT_DIR_PTR(foreign.data, 0);
+		UndoRecordHeader *record = (UndoRecordHeader *) ut_records[0].data;
+		OffsetNumber found;
+		UBA			uba = uba_encode(segment, UT_UNDO_BLOCK, UT_TT_OFFSET, 0);
+		uint64		generation = ++ut_generation;
+		Size		length;
+		char		old_version[UT_TUPLE_LENGTH];
+
+		ut_reset();
+		ut_start_redirected_chain();
+		memcpy(old_version, ut_tuple(2), sizeof(old_version));
+		ut_hot_update(0, 0, XID_NEXT, (SCN) 200, 2, 3, (UBA) InvalidUba_init, 'b');
+		ut_commit(0, XID_NEXT, (SCN) 210);
+		ut_slot(0)->undo_segment_head = uba;
+		memcpy(live.data, ut_page.data, BLCKSZ);
+		extension.slot_generation = generation;
+		extension.owner.builder_incarnation = generation + 1;
+		extension.route_proof.read_scn = 100;
+		extension.route_proof.formation_epoch = 19;
+		extension.route_proof.tag = ut_tag;
+
+		UT_ASSERT_EQ(cluster_cr_build_on_holder_step(0, generation, false, &extension,
+					 ut_page.data, foreign.data, &reason), CLUSTER_R4_CR_STEP_NEED_UNDO);
+		UT_ASSERT_EQ(extension.foreign_origin_node, 1);
+		UT_ASSERT(cluster_undo_record_uba_equal(extension.foreign_uba, uba));
+		UT_ASSERT_EQ(memcmp(live.data, ut_page.data, BLCKSZ), 0);
+		UT_ASSERT_EQ(ut_verdicts, 0);
+
+		record->origin_node_id = wrong_origin ? 0 : 1;
+		record->tt_slot_segment_id = segment;
+		length = sizeof(*record) + record->payload_length;
+		header->magic = PGRAC_UNDO_BLOCK_MAGIC;
+		header->block_version = UNDO_BLOCK_VERSION_1;
+		header->slot_count = 1;
+		header->free_offset = sizeof(*header) + length;
+		header->first_change_scn = record->write_scn;
+		memcpy(foreign.data + sizeof(*header), record, length);
+		entry->record_offset = sizeof(*header);
+		entry->record_length = length;
+		entry->record_type = record->record_type;
+		entry->flags = record->flags;
+
+		if (wrong_origin)
+		{
+			UT_ASSERT_EQ(cluster_cr_build_on_holder_step(0, generation, true, &extension,
+						 ut_page.data, foreign.data, &reason), CLUSTER_R4_CR_STEP_FAIL);
+			UT_ASSERT_EQ(reason, CLUSTER_CR_BUILD_BAD_UNDO);
+			UT_ASSERT_EQ(memcmp(live.data, ut_page.data, BLCKSZ), 0);
+			UT_ASSERT_EQ(ut_verdicts, 0);
+		}
+		else
+		{
+			UT_ASSERT_EQ(cluster_cr_build_on_holder_step(0, generation, true, &extension,
+						 ut_page.data, foreign.data, &reason), CLUSTER_R4_CR_STEP_FULL);
+			UT_ASSERT_EQ(reason, CLUSTER_CR_BUILD_NONE);
+			UT_ASSERT_EQ(memcmp(ut_tuple(2), old_version, sizeof(old_version)), 0);
+			UT_ASSERT(!ItemIdIsUsed(PageGetItemId((Page) ut_page.data, 3)));
+			UT_ASSERT_EQ(ut_walk(1, (SCN) 100, false, &found), UT_WALK_FOUND);
+			UT_ASSERT_EQ(found, 2);
+		}
+		UT_ASSERT_EQ(ut_record_reads, 0);
+		cluster_cr_build_on_holder_forget(0, generation);
+	}
+}
+
 int
 main(int argc pg_attribute_unused(), char **argv pg_attribute_unused())
 {
-	UT_PLAN(4);
+	UT_PLAN(6);
 	UT_RUN(test_unchanged_redirect_reaches_restored_target);
 	UT_RUN(test_row_lock_before_hot_update_is_peeled_as_a_lock);
 	UT_RUN(test_manually_advanced_redirect_is_refused);
 	UT_RUN(test_manually_advanced_redirect_is_logged_when_tracing);
+
+	UT_RUN(test_only_heap_only_members_can_satisfy_a_traversed_edge);
+	UT_RUN(test_foreign_hot_undo_requires_the_requested_record);
 
 	UT_DONE();
 	return ut_failed_count != 0 ? 1 : 0;
