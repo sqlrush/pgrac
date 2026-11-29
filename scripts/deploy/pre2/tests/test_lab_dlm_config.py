@@ -25,12 +25,13 @@ RESOURCES = """<resources>
 
 
 class DlmConfigTests(unittest.TestCase):
-    def check(self, xml):
+    def check(self, xml, *args):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp, "resources.xml")
             path.write_text(xml)
-            return subprocess.run([sys.executable, "-B", str(Path(__file__).with_name(
-                "check_lab_dlm_config.py")), str(path)], capture_output=True, text=True)
+            python = [sys.executable, "-B"] + (["-O"] if sys.flags.optimize else [])
+            return subprocess.run([*python, str(Path(__file__).with_name(
+                "check_lab_dlm_config.py")), str(path), *args], capture_output=True, text=True)
 
     def refuses(self, xml):
         result = self.check(xml)
@@ -107,3 +108,99 @@ class DlmConfigTests(unittest.TestCase):
         self.refuses(ET.tostring(resources, encoding="unicode"))
         self.refuses("<resources/>")
         self.refuses("<resources")
+
+    DATA_WWN = "0x60014051111111111111111111111111"
+
+    def filesystem_config(self):
+        resources = ET.fromstring(RESOURCES)
+        clone = ET.SubElement(resources, "clone", id="pre2-data-fs-clone")
+        fs = ET.SubElement(clone, "primitive", id="pre2-data-fs",
+                           **{"class": "ocf", "provider": "heartbeat", "type": "Filesystem"})
+        params = ET.SubElement(fs, "instance_attributes", id="fs-params")
+        for name, value in {"device": "/dev/disk/by-id/wwn-" + self.DATA_WWN,
+                            "directory": "/srv/pgrac-shared", "fstype": "gfs2",
+                            "options": "noatime,rgrplvb"}.items():
+            ET.SubElement(params, "nvpair", id="fs-" + name, name=name, value=value)
+        ops = ET.SubElement(fs, "operations")
+        ET.SubElement(ops, "op", id="fs-monitor", name="monitor", interval="10s",
+                      **{"on-fail": "fence"})
+        meta = ET.SubElement(clone, "meta_attributes", id="fs-meta")
+        ET.SubElement(meta, "nvpair", id="fs-interleave", name="interleave", value="true")
+        return ET.tostring(resources, encoding="unicode")
+
+    def test_filesystem_uses_both_native_links_for_the_expected_data_wwn(self):
+        xml = self.filesystem_config()
+        for link in ("wwn-" + self.DATA_WWN, "scsi-3" + self.DATA_WWN[2:]):
+            with self.subTest(link=link):
+                result = self.check(xml.replace("wwn-" + self.DATA_WWN, link)
+                                    .replace("noatime,rgrplvb", "rgrplvb,noatime"),
+                                    "--data-wwn", self.DATA_WWN)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(self.DATA_WWN, result.stdout)
+                self.assertIn("pre2-data-fs", result.stdout)
+
+    def test_filesystem_refuses_wrong_target_route_or_mount_recipe(self):
+        xml = self.filesystem_config()
+        for old, new in (
+            (self.DATA_WWN, "0x60014052222222222222222222222222"),
+            ("/dev/disk/by-id/wwn-" + self.DATA_WWN, "/dev/sda"),
+            (self.DATA_WWN, self.DATA_WWN + "-part1"),
+            ("pre2-data-fs-clone", "other"), ('provider="heartbeat"', 'provider="pacemaker"'),
+            ('type="Filesystem"', 'type="Dummy"'), ('fstype" value="gfs2"', 'fstype" value="xfs"'),
+            ("/srv/pgrac-shared", "/"), ("noatime,rgrplvb", "noatime,rgrplvb,lockproto=lock_nolock"),
+            ("noatime,rgrplvb", "noatime,localflocks"), ('interval="10s"', 'interval="30s"'),
+            ('interval="10s" on-fail="fence"', 'interval="10s" on-fail="restart"'),
+            ('id="fs-interleave" name="interleave" value="true"',
+             'id="fs-interleave" name="interleave" value="false"'),
+            ('<instance_attributes id="fs-params">', '<instance_attributes id="fs-params"><rule/>'),
+            ('id="fs-device" name="device"', 'id="fs-device" id-ref="other" name="device"'),
+            ('<nvpair id="fs-device"', '<nvpair id="extra" name="device" value="/dev/sda"/><nvpair id="fs-device"'),
+        ):
+            with self.subTest(change=new):
+                self.assertIn(old, xml)
+                result = self.check(xml.replace(old, new), "--data-wwn", self.DATA_WWN)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_filesystem_requires_independent_wwn_and_keeps_dlm_gate(self):
+        xml = self.filesystem_config()
+        for source, wwn in ((xml, ""), (xml, "../sda"), (RESOURCES, self.DATA_WWN),
+                            (xml.replace('interval="30s"', 'interval="0s"'), self.DATA_WWN)):
+            with self.subTest(wwn=wwn):
+                result = self.check(source, "--data-wwn", wwn)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_action_parameters_cannot_redirect_the_filesystem(self):
+        for key, value, accepted in (
+            ("device", "/dev/sda", False), ("directory", "/different", False),
+            ("options", "noatime,localflocks", False), ("fstype", "ext4", False),
+            ("device", "/dev/disk/by-id/scsi-3" + self.DATA_WWN[2:], True),
+            ("OCF_CHECK_LEVEL", "10", True),
+        ):
+            with self.subTest(key=key, value=value):
+                root = ET.fromstring(self.filesystem_config())
+                ops = root.find("clone[@id='pre2-data-fs-clone']/primitive/operations")
+                start = ET.SubElement(ops, "op", id="fs-start", name="start", interval="0s")
+                group = ET.SubElement(start, "instance_attributes", id="fs-start-params")
+                ET.SubElement(group, "nvpair", id="override", name=key, value=value)
+                result = self.check(ET.tostring(root, encoding="unicode"), "--data-wwn", self.DATA_WWN)
+                self.assertEqual(result.returncode, 0 if accepted else 1, result.stderr)
+                if not accepted:
+                    self.assertEqual(result.stdout, "")
+
+    def test_clone_reset_and_case_colliding_monitor_cannot_supply_the_recipe(self):
+        for change in ("reset", "monitor", "fallback"):
+            with self.subTest(change=change):
+                root = ET.fromstring(self.filesystem_config())
+                clone = root.find("clone[@id='pre2-data-fs-clone']")
+                if change == "monitor":
+                    ops = clone.find("primitive/operations")
+                    ops.insert(0, ET.Element("op", id="other-monitor", name="Monitor",
+                                             interval="10000ms", **{"on-fail": "ignore"}))
+                else:
+                    group = ET.SubElement(clone, "instance_attributes", id="clone-defaults")
+                    value = "#DEFAULT" if change == "reset" else "/dev/sda"
+                    ET.SubElement(group, "nvpair", id="parent-device", name="device", value=value)
+                result = self.check(ET.tostring(root, encoding="unicode"), "--data-wwn", self.DATA_WWN)
+                self.assertEqual(result.returncode, 0 if change == "fallback" else 1, result.stderr)
