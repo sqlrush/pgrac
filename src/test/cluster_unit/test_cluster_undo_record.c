@@ -6147,7 +6147,7 @@ UT_TEST(test_exact_zero_abort_keeps_cleanup_after_native_scope_ends)
 int
 main(int argc, char **argv)
 {
-	UT_PLAN(256);
+	UT_PLAN(257);
 	UT_RUN(test_rollback_driver_publishes_marks_and_reads_complete);
 	UT_RUN(test_rollback_driver_empty_range_keeps_unused_reservation);
 	UT_RUN(test_rollback_driver_runs_every_physical_block);
@@ -6184,6 +6184,7 @@ main(int argc, char **argv)
 	UT_RUN(test_cursor_cross_block_cycle_cannot_reset_at_batch_boundary);
 	UT_RUN(test_cursor_marks_one_block_before_progress_and_flush);
 	UT_RUN(test_cursor_already_discarded_data_is_idempotent);
+	UT_RUN(test_cursor_wal_ranges_restore_marks_and_progress_across_page_cuts);
 	UT_RUN(test_cursor_exact_stop_repeat_is_not_complete);
 	UT_RUN(test_cursor_traverses_old_complete_control_without_effect);
 	UT_RUN(test_cursor_rejects_legacy_data_without_scope_proof);

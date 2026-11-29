@@ -154,6 +154,17 @@ cursor_test_after_pin(ClusterUndoBufPin *pin)
 	}
 }
 
+/* Keep only the three ranges supplied to the multi-delta emitter. The
+ * resident after-image stays independent as the expected replay result. */
+typedef struct CursorTestDelta
+{
+	xl_undo_block_write_multi record;
+	XLogRecPtr lsn;
+	char body[BLCKSZ];
+} CursorTestDelta;
+
+static CursorTestDelta *cursor_test_deltas;
+
 static XLogRecPtr
 cursor_test_emit(uint8 instance, uint32 segment, uint32 block, const char *image,
 				 XLogRecPtr old_lsn, uint16 rec_off, uint16 rec_len, uint16 slot_off,
@@ -172,9 +183,26 @@ cursor_test_emit(uint8 instance, uint32 segment, uint32 block, const char *image
 	UT_ASSERT(CritSectionCount > 0 && (MyProc->delayChkptFlags & DELAY_CHKPT_START) != 0);
 	UT_ASSERT_EQ(slot_len % 8, 0);
 	UT_ASSERT(rec_len > 0 && slot_len > 0);
+	if (rec_off < sizeof(UndoBlockHeader) || rec_off + rec_len > slot_off
+		|| slot_off + slot_len > BLCKSZ)
+		return InvalidXLogRecPtr;
 	UT_ASSERT_EQ(memcmp(image + slot_off, reserve_test_images[block - 1].data + slot_off, slot_len),
 				 0);
 	cursor_test_wal_calls++;
+	if (cursor_test_deltas != NULL) {
+		CursorTestDelta *delta;
+
+		if (cursor_test_wal_calls > 2)
+			return InvalidXLogRecPtr;
+		delta = &cursor_test_deltas[cursor_test_wal_calls - 1];
+		delta->record = (xl_undo_block_write_multi){ .instance = instance,
+			.segment_id = segment, .block_no = block, .rec_off = rec_off,
+			.rec_len = rec_len, .slot_off = slot_off, .slot_len = slot_len };
+		delta->lsn = lsn;
+		memcpy(delta->body, image, UNDO_BLOCK_HDR_PREFIX_LEN);
+		memcpy(delta->body + UNDO_BLOCK_HDR_PREFIX_LEN, image + rec_off, rec_len);
+		memcpy(delta->body + UNDO_BLOCK_HDR_PREFIX_LEN + rec_len, image + slot_off, slot_len);
+	}
 	if (complete_test_mode)
 		complete_test_emit(image, block, rec_off, rec_len, slot_off, slot_len);
 	else if (cursor_test_wal_calls % 2 == 1) {
@@ -280,6 +308,46 @@ UT_TEST(test_cursor_already_discarded_data_is_idempotent)
 	UT_ASSERT_EQ(*cursor_test_effect(1), 2);
 	UT_ASSERT_EQ(*cursor_test_effect(3), 2);
 	UT_ASSERT_EQ(cursor_test_wal_calls, 2);
+	cursor_test_end();
+}
+
+UT_TEST(test_cursor_wal_ranges_restore_marks_and_progress_across_page_cuts)
+{
+	ClusterUndoSavepointControl *control;
+	ClusterUndoSavepointBounds bounds;
+	CursorTestDelta wal[2] = { 0 };
+	PGAlignedBlock base[2], disk[2];
+	XLogRecPtr cut = InvalidXLogRecPtr;
+	bool advanced, at_stop = false;
+
+	cursor_test_begin(&control, &bounds);
+	memcpy(base, reserve_test_images, sizeof(base));
+	cursor_test_deltas = wal;
+	advanced = cursor_test_step(control, &cut, &at_stop);
+	cursor_test_deltas = NULL;
+	UT_ASSERT(advanced && at_stop);
+	UT_ASSERT_EQ(cursor_test_wal_calls, 2);
+	if (!advanced || !at_stop || cursor_test_wal_calls != 2) {
+		cursor_test_end();
+		return;
+	}
+	UT_ASSERT_EQ(wal[0].record.block_no, 2);
+	UT_ASSERT_EQ(wal[1].record.block_no, 1);
+	UT_ASSERT_EQ(wal[0].lsn, cursor_test_body()->last_effect_wal_lsn);
+	UT_ASSERT_EQ(wal[1].lsn, cut);
+
+	/* Either dirty page may reach disk first. Reapply the mark before the
+	 * cursor on every combination, including when both already survived. */
+	for (unsigned persisted = 0; persisted < 4; persisted++) {
+		for (unsigned page = 0; page < 2; page++)
+			disk[page] = (persisted & (1U << page)) ? reserve_test_images[page] : base[page];
+		cluster_undo_apply_block_write_multi_delta(disk[1].data, &wal[0].record,
+												   wal[0].body, wal[0].lsn);
+		UT_ASSERT_EQ(memcmp(&disk[1], &reserve_test_images[1], BLCKSZ), 0);
+		cluster_undo_apply_block_write_multi_delta(disk[0].data, &wal[1].record,
+												   wal[1].body, wal[1].lsn);
+		UT_ASSERT_EQ(memcmp(&disk[0], &reserve_test_images[0], BLCKSZ), 0);
+	}
 	cursor_test_end();
 }
 
