@@ -34,8 +34,9 @@ def cmap_members(report, cluster, witness):
     values = {}
     for line in report.splitlines():
         key, _, rest = line.partition(" ")
-        if key.startswith(("nodelist.node.", "quorum.", "totem.cluster_name",
-                           "runtime.votequorum.this_node_id")):
+        if (key.startswith(("nodelist.node.", "quorum.")) or
+                key in ("totem.cluster_name", "runtime.votequorum.this_node_id",
+                        "runtime.votequorum.two_node", "runtime.votequorum.qdevice_can_operate")):
             if key in values:
                 raise ValueError(f"repeated CMAP key {key}")
             values[key] = rest
@@ -49,6 +50,12 @@ def cmap_members(report, cluster, witness):
     for key in ("quorum.two_node", "quorum.auto_tie_breaker", "quorum.last_man_standing"):
         if key in values and values[key] not in ("(u8) = 0", "(u32) = 0"):
             raise ValueError(f"unexpected CMAP setting for {key}")
+    for key in ("quorum.allow_downscale", "quorum.expected_votes_tracking"):
+        if key in values and values[key] != "(u8) = 0":
+            raise ValueError(f"unexpected CMAP setting for {key}")
+    for key, bit in (("runtime.votequorum.two_node", 0), ("runtime.votequorum.qdevice_can_operate", 1)):
+        if values.get(key) != f"(u8) = {bit}":
+            raise ValueError(f"CMAP mismatch for {key}")
 
     def value(key, kind):
         prefix = f"({kind}) = "

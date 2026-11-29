@@ -25,6 +25,8 @@ def snapshot(index):
               "    2 Node ID = 21\n    3 Node ID = 5\n"
               "Membership node list: 2, 5, 9, 21\n")
     cmap = (f"runtime.votequorum.this_node_id (u32) = {local}\n"
+            "runtime.votequorum.two_node (u8) = 0\n"
+            "runtime.votequorum.qdevice_can_operate (u8) = 1\n"
             f"totem.cluster_name (str) = {CLUSTER}\nquorum.provider (str) = corosync_votequorum\n"
             f"quorum.device.net.host (str) = {WITNESS}\nquorum.device.net.tls (str) = required\n"
             "quorum.device.model (str) = net\nquorum.device.net.algorithm (str) = lms\n")
@@ -113,3 +115,26 @@ class QuorumViewTests(unittest.TestCase):
             self.views[1] = quorum, device, cmap + setting + "\n"
             with self.subTest(setting=setting), self.assertRaises(ValueError):
                 self.check()
+
+    def test_vote_tracking_and_downscale_may_only_be_disabled(self):
+        quorum, device, cmap = self.views[3]
+        for key in ("quorum.allow_downscale", "quorum.expected_votes_tracking"):
+            self.views[3] = quorum, device, cmap + f"{key} (u8) = 0\n"
+            self.assertEqual(self.check(), IDS)
+            for value in ("(u8) = 1", "(str) = 0", "(u32) = 0"):
+                self.views[3] = quorum, device, cmap + f"{key} {value}\n"
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
+                    self.check()
+
+    def test_every_member_requires_four_node_mode_and_an_operable_qdevice(self):
+        for slot in range(4):
+            quorum, device, cmap = self.views[slot]
+            for key, bit in (("runtime.votequorum.two_node", 0),
+                             ("runtime.votequorum.qdevice_can_operate", 1)):
+                line = f"{key} (u8) = {bit}\n"
+                for altered in ("", line + line, f"{key} (u8) = {1 - bit}\n",
+                                f"{key} (u32) = {bit}\n"):
+                    self.views[slot] = quorum, device, cmap.replace(line, altered)
+                    with self.subTest(slot=slot, key=key, value=altered), self.assertRaisesRegex(ValueError, key):
+                        self.check()
+            self.views[slot] = quorum, device, cmap
