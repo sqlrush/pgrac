@@ -934,11 +934,170 @@ UT_TEST(test_resident_PI_local_master_uses_retired_full_receipt_after_DONE)
 	pi_end();
 }
 
+/* Same-version capture must never open a PAGE plan in this fixture. */
+void *palloc(Size size) { void *p = malloc(size); if (!p) abort(); return p; }
+void pfree(void *p) { free(p); }
+bool DataChecksumsEnabled(void) { return false; }
+bool
+rf_page_online_plan_holder_image_covers_v1(const RfPageOnlinePlanV1 *plan,
+	const ClusterPageWalBindingV1 *wal, const char page[BLCKSZ],
+	const ClusterPageWalBindingV1 *first, const ClusterPageWalBindingV1 *last,
+	bool checksums, const char **reason)
+{
+	UT_ASSERT(false);
+	return false;
+}
+
+static bool
+pi_next_request(PiFixture *f, int node, PcmState target, uint64 generation, uint64 token)
+{
+	PublishFixture *m = &f->source.m;
+	ResourceXWireReject reject;
+	uint8 bytes[RESOURCE_X_ACQUIRE_V3_BYTES];
+	uint16 length;
+	m->request = acquire_frame(node, RESOURCE_X_ACQUIRE_RESIDENT, PCM_STATE_N, target);
+	m->request.common.assertion_sequence = f->source.block.common.assertion_sequence + 1;
+	m->request.body.acquire_intent.base_generation = generation;
+	m->request.body.acquire_intent.reservation_token = token;
+	if (!cluster_resource_x_wire_encode(RESOURCE_X_MSG_ASSERT_X, &m->request,
+		bytes, sizeof(bytes), &length, &reject)
+		|| !cluster_resource_x_wire_decode(RESOURCE_X_MSG_ASSERT_X, bytes, length, &m->request, &reject)
+		|| !acquire_canonical_start(&m->request, &m->work)) return false;
+	m->plan = decision_plan_read(&m->work);
+	publish_apply(m);
+	return true;
+}
+
+static ResourceXDecodedFrame
+pi_installed(const CleanFixture *s)
+{
+	ResourceXDecodedFrame grant = publish_decode(s->m.state->grant_intent.payload, false);
+	ResourceXDecodedFrame done = {0};
+	ResourceXDecodedAcquireCompletion *c = &done.body.acquire_completion;
+	done.kind = RESOURCE_X_WIRE_INSTALL_SETTLEMENT;
+	done.has_acquire_decision = true;
+	done.payload_bytes = RESOURCE_X_SOURCE_COMPLETE_V11_BYTES;
+	done.common = grant.common;
+	done.common.outcome = RESOURCE_X_OUTCOME_OK;
+	done.common.sender_connection_generation = 71;
+	c->decision = grant.body.acquire_decision;
+	c->native_generation = c->decision.episode.base_generation + 1;
+	c->decision_crc32c = grant.common.semantic_crc32c;
+	c->page_lsn = 144;
+	c->page_scn = s->ack.body.acquire_witness.original_proof.page_scn_lsn;
+	c->page_crc32c = s->ack.body.acquire_witness.original_proof.page_checksum;
+	UT_ASSERT(source_done_encode(&done));
+	return done;
+}
+
+static void
+pi_reacquired_source(PiFixture *f, const ClusterPcmOwnSnapshot *quiet)
+{
+	CleanFixture *s = &f->source;
+	ClusterPcmOwnSnapshot prepared, finished;
+	ClusterPcmResourceXPiCarrier prior = s->m.state->pi_carrier;
+	ResourceXDecodedFrame ack, request, done, image;
+	ResourceXSourceDrainWork work;
+	ResourceXApplyResult result;
+	ResourceXMasterSnapshot out;
+	bool needs_plan;
+	PGAlignedBlock wrong = s->page;
+
+	/* The master grants node 0 current again; node 1 supplies the peer proof. */
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(quiet, s->page.data),
+		RESOURCE_X_APPLY_APPLIED);
+	if (!pi_next_request(f, 0, PCM_STATE_X, quiet->generation, quiet->reservation_token + 1)) {
+		UT_ASSERT(false); return;
+	}
+	s->block = publish_decode(s->m.state->block_intents[1].payload, true);
+	UT_ASSERT_EQ(s->block.body.acquire_decision.source_node, 1);
+	s->ack = source_ack(&s->m, 1);
+	s->ack.body.acquire_witness.original_proof.page_scn_lsn = ((PageHeader)s->page.data)->pd_block_scn;
+	s->ack.body.acquire_witness.original_proof.page_checksum = cluster_gcs_block_compute_checksum(s->page.data);
+	UT_ASSERT(source_round_trip(&s->ack));
+	UT_ASSERT_EQ(source_apply(&s->ack, 1), RESOURCE_X_APPLY_APPLIED);
+	clean_send(&s->m.state->block_intents[1].slot);
+	done = pi_installed(s);
+	UT_ASSERT_EQ(source_done_receive(&done), RESOURCE_X_APPLY_APPLIED);
+	if (!clean_arm(s, &request)) return;
+	clean_send(&s->m.state->source_settlement.intent.slot);
+	ack = request; ack.kind = RESOURCE_X_WIRE_SOURCE_SETTLEMENT_ACK_V2;
+	UT_ASSERT(clean_encode(&ack));
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_settlement_ack_exact(&ack, 1, &out), RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_done_resume_exact(&s->m.work), RESOURCE_X_APPLY_APPLIED);
+	clean_send(&s->m.state->grant_intent.slot);
+	UT_ASSERT_EQ(((struct StopPcmEntryLayout *)fake_pcm_entries.data[0])->x_holder_node, 0);
+	UT_ASSERT_EQ(s->m.state->holder_image.valid, RESOURCE_X_HOLDER_LOCAL_PI);
+	UT_ASSERT(memcmp(&prior, &s->m.state->pi_carrier, sizeof(prior)) == 0);
+
+	if (!pi_next_request(f, 1, PCM_STATE_S, 904, 81)) { UT_ASSERT(false); return; }
+	s->block = publish_decode(s->m.state->block_intents[0].payload, true);
+	UT_ASSERT_EQ(s->block.body.acquire_decision.source_node, 0);
+	/* A different retired receipt cannot lend authority to this body. */
+	s->m.state->settlement_retry.generation++;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_forward_exact(&s->block, 0,
+		s->m.work.r4_record_generation, 61), RESOURCE_X_APPLY_LOCAL_WAIT);
+	UT_ASSERT_EQ(s->m.state->holder_coverage_forward.valid, 0);
+	UT_ASSERT(memcmp(&prior, &s->m.state->pi_carrier, sizeof(prior)) == 0);
+	s->m.state->settlement_retry.generation--;
+	result = cluster_pcm_lock_resource_x_acquire_s_source_forward_exact(&s->block, 0,
+		s->m.work.r4_record_generation, 61);
+	UT_ASSERT_EQ(result, RESOURCE_X_APPLY_APPLIED);
+	if (result != RESOURCE_X_APPLY_APPLIED) return;
+	clean_send(&s->m.state->block_intents[0].slot);
+	if (!pi_capacity_claim(&work) && !pi_capacity_claim(&work)) { UT_ASSERT(false); return; }
+	prepared = *quiet; prepared.flags = PCM_OWN_FLAG_REVOKING;
+	prepared.reservation_token += 2; prepared.generation++;
+	prepared.pcm_state = PCM_STATE_X; prepared.buffer_type = BUF_TYPE_XCUR;
+	wrong.data[BLCKSZ - 1] ^= 1;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_covered_capture_exact(&work, 7, &prepared,
+		wrong.data, &f->last, 83, 61, NULL, &needs_plan, NULL), RESOURCE_X_APPLY_LOCAL_WAIT);
+	UT_ASSERT_EQ(s->m.state->holder_image.valid, RESOURCE_X_HOLDER_LOCAL_PI);
+	UT_ASSERT(memcmp(&prior, &s->m.state->pi_carrier, sizeof(prior)) == 0);
+	result = cluster_pcm_lock_resource_x_acquire_s_source_covered_capture_exact(&work, 7, &prepared,
+		s->page.data, &f->last, 83, 61, NULL, &needs_plan, NULL);
+	UT_ASSERT_EQ(result, RESOURCE_X_APPLY_APPLIED);
+	if (result != RESOURCE_X_APPLY_APPLIED) return;
+	UT_ASSERT(!needs_plan);
+	UT_ASSERT_EQ(s->m.state->pi_carrier.transport_refs, 1);
+	UT_ASSERT_EQ(s->m.state->pi_carrier.pi_refs, 1);
+	finished = prepared; finished.generation++; finished.pcm_state = PCM_STATE_S;
+	finished.buffer_type = BUF_TYPE_SCUR; finished.flags = 0;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_publish_exact(&s->block,
+		0, 7, &prepared, &finished), RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_drain_complete_exact(&work,
+		RESOURCE_X_APPLY_APPLIED), RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_holder_image_exact(&s->block.common.logical_assertion,
+		&image), RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT(memcmp(image.body.acquire_image.original_image.page_bytes, s->page.data, BLCKSZ) == 0);
+	UT_ASSERT_EQ(image.common.authority_generation, s->block.common.authority_generation);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_holder_status_exact(&s->block.common.logical_assertion,
+		&s->ack), RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(source_apply(&s->ack, 0), RESOURCE_X_APPLY_APPLIED);
+	clean_send(&s->m.state->holder_status_intent.slot);
+	clean_send(&s->m.state->holder_image_intent);
+	done = pi_installed(s);
+	UT_ASSERT_EQ(source_done_receive(&done), RESOURCE_X_APPLY_APPLIED);
+	if (!clean_arm(s, &request)) return;
+	clean_send(&s->m.state->source_settlement.intent.slot);
+	UT_ASSERT_EQ(clean_receive(&request), RESOURCE_X_APPLY_APPLIED);
+	ack = clean_decode(s->m.state->holder_status_intent.payload, RESOURCE_X_WIRE_SOURCE_SETTLEMENT_ACK_V2);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_settlement_ack_exact(&ack, 0, &out), RESOURCE_X_APPLY_APPLIED);
+	clean_send(&s->m.state->holder_status_intent.slot);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_done_resume_exact(&s->m.work), RESOURCE_X_APPLY_APPLIED);
+	clean_send(&s->m.state->grant_intent.slot);
+	UT_ASSERT_EQ(s->m.state->pi_carrier.transport_refs, 0);
+	UT_ASSERT_EQ(s->m.state->pi_carrier.pi_refs, 1);
+	UT_ASSERT(memcmp(&s->m.state->pi_carrier.first, &prior.first, sizeof(prior.first)) == 0);
+	UT_ASSERT(memcmp(&s->m.state->pi_carrier.last, &prior.last, sizeof(prior.last)) == 0);
+}
+
 /* One real master decides both requests. The old writer first serves the
  * new reader, then that same reader requests X from its resident S. */
-UT_TEST(test_non_source_revocation_preserves_prior_PI_through_local_master_settlement)
+static void
+pi_non_source_revocation(bool serve_again)
 {
-	for (int data_first = 0; data_first < 2; data_first++) {
+	for (int data_first = 0; data_first < (serve_again ? 1 : 2); data_first++) {
 		PiFixture f;
 		CleanFixture *s = &f.source;
 		ResourceXDecodedFrame request, ack, done;
@@ -1045,6 +1204,7 @@ UT_TEST(test_non_source_revocation_preserves_prior_PI_through_local_master_settl
 		clean_send(&s->m.state->holder_status_intent.slot);
 		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_done_resume_exact(&s->m.work), RESOURCE_X_APPLY_APPLIED);
 		clean_send(&s->m.state->grant_intent.slot);
+		if (serve_again) pi_reacquired_source(&f, &quiet);
 		if (!data_first) {
 			UT_ASSERT(!pi_retire(&f, false));
 			local_pi_covered = true;
@@ -1054,6 +1214,111 @@ UT_TEST(test_non_source_revocation_preserves_prior_PI_through_local_master_settl
 		UT_ASSERT_EQ(s->m.state->pi_carrier.pi_refs, 0);
 		pi_end();
 	}
+}
+
+/* The master is the old dirty X holder, then the requester of a local
+ * upgrade. Its old settlement cannot acknowledge the other reader's S->N. */
+UT_TEST(test_master_upgrades_its_own_shared_copy_before_old_PI_DATA)
+{
+	PiFixture f;
+	CleanFixture *s = &f.source;
+	ClusterPcmResourceXPiCarrier old;
+	ClusterPcmLocalPiSnapshotV1 local;
+	ResourceXDecodedFrame request, ack, done, grant;
+	ResourceXMasterSnapshot out;
+	ResourceXIntentSlot staged;
+	ResourceXWireReject reject;
+	struct StopPcmEntryLayout *entry;
+	uint8 bytes[RESOURCE_X_ACQUIRE_V3_BYTES];
+	uint16 len;
+
+	if (!pi_start_mode(&f, true, 0, PCM_STATE_X) || !clean_arm(s, &request)) return;
+	clean_send(&s->m.state->source_settlement.intent.slot);
+	UT_ASSERT_EQ(clean_receive(&request), RESOURCE_X_APPLY_APPLIED);
+	ack = clean_decode(s->m.state->holder_status_intent.payload, RESOURCE_X_WIRE_SOURCE_SETTLEMENT_ACK_V2);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_settlement_ack_exact(&ack, 0, &out), RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_done_resume_exact(&s->m.work), RESOURCE_X_APPLY_APPLIED);
+	clean_send(&s->m.state->holder_status_intent.slot);
+	clean_send(&s->m.state->grant_intent.slot);
+	old = s->m.state->pi_carrier;
+	UT_ASSERT_EQ(old.pi_refs, 1);
+	UT_ASSERT_EQ(old.transport_refs, 0);
+
+	s->m.request = acquire_frame(0, RESOURCE_X_ACQUIRE_RESIDENT, PCM_STATE_S, PCM_STATE_X);
+	s->m.request.common.assertion_sequence = s->block.common.assertion_sequence + 1;
+	s->m.request.body.acquire_intent.base_generation = s->finished.generation;
+	s->m.request.body.acquire_intent.reservation_token = s->finished.reservation_token + 1;
+	UT_ASSERT(cluster_resource_x_wire_encode(RESOURCE_X_MSG_ASSERT_X, &s->m.request,
+		bytes, sizeof(bytes), &len, &reject));
+	UT_ASSERT(cluster_resource_x_wire_decode(RESOURCE_X_MSG_ASSERT_X, bytes, len, &s->m.request, &reject));
+	if (!acquire_canonical_start(&s->m.request, &s->m.work)) return;
+	s->m.plan = decision_plan_read(&s->m.work);
+	publish_apply(&s->m);
+	s->block = publish_decode(s->m.state->block_intents[1].payload, true);
+	UT_ASSERT_EQ(s->block.body.acquire_decision.source_kind, RESOURCE_X_ACQUIRE_SOURCE_LOCAL_CURRENT);
+	UT_ASSERT_EQ(s->block.body.acquire_decision.source_node, 0);
+	UT_ASSERT_EQ(s->block.body.acquire_decision.required_holders_bitmap, 2);
+	grant = publish_decode(s->m.state->grant_intent.payload, false);
+	ack = source_ack(&s->m, 1);
+	clean_send(&s->m.state->grant_intent.slot);
+	clean_send(&s->m.state->block_intents[1].slot);
+	done = s->done;
+	done.common = grant.common;
+	done.common.outcome = RESOURCE_X_OUTCOME_OK;
+	done.common.sender_connection_generation = 71;
+	done.body.acquire_completion.decision = grant.body.acquire_decision;
+	done.body.acquire_completion.native_generation = s->finished.generation + 1;
+	done.body.acquire_completion.decision_crc32c = grant.common.semantic_crc32c;
+	UT_ASSERT(source_done_encode(&done));
+	UT_ASSERT_EQ(source_done_receive(&done), RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(s->m.state->source_settlement.intent.slot.state, RESOURCE_X_INTENT_SLOT_EMPTY);
+	UT_ASSERT_EQ(source_apply(&ack, 1), RESOURCE_X_APPLY_APPLIED);
+
+	/* Neither a corrupted retained page nor an outstanding old transport
+	 * reference is a settled carrier. Neither may arm the new request. */
+	s->m.state->holder_image.payload[s->m.state->holder_image.payload_bytes - 1] ^= 1;
+	UT_ASSERT(cluster_pcm_lock_resource_x_acquire_done_resume_exact(&s->m.work) != RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(s->m.state->source_settlement.intent.slot.state, RESOURCE_X_INTENT_SLOT_EMPTY);
+	s->m.state->holder_image.payload[s->m.state->holder_image.payload_bytes - 1] ^= 1;
+	s->m.state->pi_carrier.transport_refs = 1;
+	UT_ASSERT(cluster_pcm_lock_resource_x_acquire_done_resume_exact(&s->m.work) != RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(s->m.state->source_settlement.intent.slot.state, RESOURCE_X_INTENT_SLOT_EMPTY);
+	s->m.state->pi_carrier.transport_refs = 0;
+
+	if (!clean_arm(s, &request)) { pi_end(); return; }
+	UT_ASSERT_EQ(request.common.action_node, 1);
+	staged = clean_stage(&s->m.state->source_settlement.intent.slot);
+	ack = request;
+	ack.kind = RESOURCE_X_WIRE_SOURCE_SETTLEMENT_ACK_V2;
+	UT_ASSERT(clean_encode(&ack));
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_settlement_ack_exact(&ack, 1, &out), RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_done_resume_exact(&s->m.work), RESOURCE_X_APPLY_LOCAL_WAIT);
+	UT_ASSERT(cluster_pcm_lock_resource_x_outbound_transport_complete_exact(&staged, true, ++fake_pcm_clock_us));
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_done_resume_exact(&s->m.work), RESOURCE_X_APPLY_APPLIED);
+	clean_send(&s->m.state->grant_intent.slot);
+	entry = (struct StopPcmEntryLayout *)fake_pcm_entries.data[0];
+	UT_ASSERT_EQ(entry->x_holder_node, 0);
+	UT_ASSERT_EQ(pg_atomic_read_u32(&entry->s_holders_bitmap), 0);
+	UT_ASSERT_EQ(s->m.state->holder_image.valid, RESOURCE_X_HOLDER_PAIR_PUBLISHED);
+	UT_ASSERT(memcmp(&old, &s->m.state->pi_carrier, sizeof(old)) == 0);
+	UT_ASSERT(cluster_pcm_local_pi_snapshot_v1(s->finished.tag, &local));
+	UT_ASSERT(memcmp(&local, &f.local, sizeof(local)) == 0);
+	UT_ASSERT(!pi_retire(&f, false));
+	local_pi_covered = true;
+	UT_ASSERT(pi_retire(&f, false));
+	UT_ASSERT_EQ(s->m.state->pi_carrier.pi_refs, 0);
+	UT_ASSERT_EQ(s->m.state->holder_image.valid, 0);
+	UT_ASSERT_EQ(entry->x_holder_node, 0);
+	pi_end();
+}
+
+UT_TEST(test_non_source_revocation_preserves_prior_PI_through_local_master_settlement)
+{
+	pi_non_source_revocation(false);
+}
+UT_TEST(test_reacquired_current_serves_new_reader_with_prior_non_source_PI)
+{
+	pi_non_source_revocation(true);
 }
 
 /* No source pair or A exists for this original local PI. Native bytes and
@@ -1373,7 +1638,7 @@ UT_TEST(test_master_head_waits_for_live_claim_and_original_settlement_ACK)
 int
 main(void)
 {
-	UT_PLAN(37);
+	UT_PLAN(39);
 	UT_RUN(test_pi_master_arms_settlement_without_retiring_pi);
 	UT_RUN(test_pi_transport_settlement_keeps_original_body_and_wal_scope);
 	UT_RUN(test_pi_retirement_after_transport_releases_body_with_ack_still_owned);
@@ -1400,6 +1665,8 @@ main(void)
 	UT_RUN(test_resident_PI_local_master_uses_retired_full_receipt_after_DONE);
 	UT_RUN(test_initial_residency_cannot_discharge_existing_local_PI);
 	UT_RUN(test_non_source_revocation_preserves_prior_PI_through_local_master_settlement);
+	UT_RUN(test_master_upgrades_its_own_shared_copy_before_old_PI_DATA);
+	UT_RUN(test_reacquired_current_serves_new_reader_with_prior_non_source_PI);
 	UT_RUN(test_local_PI_without_A_seals_before_resident_overwrite);
 	UT_RUN(test_local_PI_cannot_be_sent_as_an_authorized_holder_image);
 	UT_RUN(test_local_PI_late_native_or_bytes_cannot_replace_original_body);

@@ -8,6 +8,7 @@
  */
 #include "postgres.h"
 #include "access/xloginsert.h"
+#include "access/htup_details.h"
 #include "access/nbtree.h"
 #include "access/nbtxlog.h"
 #include "storage/checksum.h"
@@ -951,11 +952,12 @@ UT_TEST(test_real_fpi_delta_image_covers_original_pi_range)
 /* Restore a hole-bearing FPI and two subsequent records with the real codecs.
  * For raw formats deliberately leave live payload between the header bounds. */
 typedef enum HolderPageKind {
-	HOLDER_HEAP, HOLDER_BTREE, HOLDER_BTREE_META, HOLDER_RAW, HOLDER_VM, HOLDER_FSM
+	HOLDER_HEAP, HOLDER_PLAIN_HEAP, HOLDER_BTREE, HOLDER_BTREE_META, HOLDER_UNKNOWN_OPAQUE,
+	HOLDER_RAW, HOLDER_VM, HOLDER_FSM
 } HolderPageKind;
 
 static void
-check_holder_image(HolderPageKind kind)
+check_holder_image(HolderPageKind kind, uint8 fpi_op)
 {
 	ClusterWalSourceRef source = {0};
 	RfContributorStreamCutV1 cut = {0};
@@ -963,8 +965,8 @@ check_holder_image(HolderPageKind kind)
 	RfPageOnlinePlanV1 *plan = NULL;
 	RfPageOnlineTargetViewV1 target;
 	ClusterPageWalBindingV1 bindings[3] = {{0}};
-	const bool slots = kind == HOLDER_HEAP || kind == HOLDER_BTREE;
-	const unsigned count = slots ? 3 : 1;
+	const bool slots = kind == HOLDER_HEAP || kind == HOLDER_PLAIN_HEAP || kind == HOLDER_BTREE;
+	const unsigned count = slots && fpi_op == 0 ? 3 : 1;
 	ForkNumber forknum = kind == HOLDER_VM ? VISIBILITYMAP_FORKNUM :
 		kind == HOLDER_FSM ? FSM_FORKNUM : MAIN_FORKNUM;
 	PGAlignedBlock holder;
@@ -1016,20 +1018,37 @@ check_holder_image(HolderPageKind kind)
 				block->data_len = sizeof(tuple);
 			}
 		}
+		if (fpi_op != 0) {
+			record->header.xl_rmid = RM_XLOG_ID;
+			record->header.xl_info = fpi_op;
+			record->main_data = NULL;
+			record->main_data_len = 0;
+		}
 		if (i == 0) {
 			PageHeader base = (PageHeader)fixture.image.data;
 			if (kind == HOLDER_HEAP)
 				PageInitHeapPage(fixture.image.data, BLCKSZ, 0);
-			else if (kind == HOLDER_BTREE || kind == HOLDER_BTREE_META) {
+			else if (kind == HOLDER_BTREE || kind == HOLDER_BTREE_META ||
+					 kind == HOLDER_UNKNOWN_OPAQUE) {
 				PageInit(fixture.image.data, BLCKSZ, sizeof(BTPageOpaqueData));
 				BTPageGetOpaque(fixture.image.data)->btpo_flags =
-					kind == HOLDER_BTREE ? BTP_LEAF : BTP_META;
+					kind == HOLDER_BTREE ? BTP_LEAF :
+					kind == HOLDER_BTREE_META ? BTP_META : 0x8000;
 			} else
 				PageInit(fixture.image.data, BLCKSZ, 0);
 			base->pd_block_scn = 11;
-			if (slots) {
-				UT_ASSERT_EQ(PageAddItem(fixture.image.data, (Item)&tuple, sizeof(tuple),
-					FirstOffsetNumber, false, false), FirstOffsetNumber);
+			if (slots || kind == HOLDER_UNKNOWN_OPAQUE) {
+				union {
+					HeapTupleHeaderData header;
+					char bytes[MinHeapTupleSize];
+				} heap_tuple = {0};
+				bool plain_heap = kind == HOLDER_PLAIN_HEAP;
+
+				heap_tuple.header.t_hoff = MinHeapTupleSize;
+				UT_ASSERT_EQ(PageAddItem(fixture.image.data,
+					plain_heap ? (Item)&heap_tuple : (Item)&tuple,
+					plain_heap ? sizeof(heap_tuple) : sizeof(tuple),
+					FirstOffsetNumber, false, plain_heap), FirstOffsetNumber);
 				block->hole_offset = base->pd_lower;
 				block->hole_length = base->pd_upper - base->pd_lower;
 				block->bimg_info |= BKPIMAGE_HAS_HOLE;
@@ -1096,6 +1115,7 @@ check_holder_image(HolderPageKind kind)
 		Size positions[] = {offsetof(PageHeaderData, pd_prune_xid), SizeOfPageHeaderData,
 			h->pd_lower - 1, h->pd_upper, h->pd_special, BLCKSZ - 1};
 		for (unsigned i = 0; i < lengthof(positions); i++) {
+			if (positions[i] == BLCKSZ) continue; /* no special area on a plain heap */
 			holder.data[positions[i]] ^= 1;
 			UT_ASSERT(!HOLDER_COVERS(true));
 			if (i == 0) UT_ASSERT(reason && strcmp(reason, "page_header") == 0);
@@ -1109,20 +1129,39 @@ done:
 	rf_page_online_plan_destroy_v1(&plan);
 }
 
-UT_TEST(test_holder_heap_hole_after_real_fpi_and_deltas) { check_holder_image(HOLDER_HEAP); }
-UT_TEST(test_holder_btree_hole_after_real_fpi_and_inserts) { check_holder_image(HOLDER_BTREE); }
+UT_TEST(test_holder_heap_hole_after_real_fpi_and_deltas) { check_holder_image(HOLDER_HEAP, 0); }
+UT_TEST(test_holder_btree_hole_after_real_fpi_and_inserts) { check_holder_image(HOLDER_BTREE, 0); }
 UT_TEST(test_holder_raw_layout_and_bitmap_payload_are_bound)
 {
-	check_holder_image(HOLDER_BTREE_META);
-	check_holder_image(HOLDER_RAW);
-	check_holder_image(HOLDER_VM);
-	check_holder_image(HOLDER_FSM);
+	check_holder_image(HOLDER_BTREE_META, 0);
+	check_holder_image(HOLDER_RAW, 0);
+	check_holder_image(HOLDER_VM, 0);
+	check_holder_image(HOLDER_FSM, 0);
+}
+
+UT_TEST(test_holder_xlog_fpi_binds_btree_slots)
+{
+	check_holder_image(HOLDER_BTREE, XLOG_FPI);
+	check_holder_image(HOLDER_PLAIN_HEAP, XLOG_FPI);
+}
+
+UT_TEST(test_holder_hint_fpi_binds_btree_slots)
+{
+	check_holder_image(HOLDER_BTREE, XLOG_FPI_FOR_HINT);
+}
+
+UT_TEST(test_holder_hint_fpi_keeps_unknown_and_vm_payload)
+{
+	check_holder_image(HOLDER_UNKNOWN_OPAQUE, XLOG_FPI_FOR_HINT);
+	check_holder_image(HOLDER_BTREE_META, XLOG_FPI_FOR_HINT);
+	check_holder_image(HOLDER_RAW, XLOG_FPI_FOR_HINT);
+	check_holder_image(HOLDER_VM, XLOG_FPI_FOR_HINT);
 }
 
 int
 main(void)
 {
-	UT_PLAN(19);
+	UT_PLAN(22);
 	UT_RUN(test_same_thread_generations_keep_separate_prefixes_and_full_claims);
 	UT_RUN(test_reverse_real_fpi_delta_chain_owns_reader_bytes);
 	UT_RUN(test_cycle_and_branch_do_not_expose_canonical_pages);
@@ -1142,6 +1181,9 @@ main(void)
 	UT_RUN(test_holder_heap_hole_after_real_fpi_and_deltas);
 	UT_RUN(test_holder_btree_hole_after_real_fpi_and_inserts);
 	UT_RUN(test_holder_raw_layout_and_bitmap_payload_are_bound);
+	UT_RUN(test_holder_xlog_fpi_binds_btree_slots);
+	UT_RUN(test_holder_hint_fpi_binds_btree_slots);
+	UT_RUN(test_holder_hint_fpi_keeps_unknown_and_vm_payload);
 	UT_DONE();
 	return ut_failed_count != 0;
 }

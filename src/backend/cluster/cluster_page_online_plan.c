@@ -7,7 +7,9 @@
  */
 #include "postgres.h"
 
+#include "access/htup_details.h"
 #include "access/nbtree.h"
+#include "catalog/pg_control.h"
 #include "common/cryptohash.h"
 #include "cluster/cluster_page_online_plan.h"
 #include "cluster/cluster_page_wal.h"
@@ -36,6 +38,7 @@ typedef struct RfPageOnlineTargetV1 {
 	RfPageStableEdgeInputV1 *edges;
 	uint32 edge_count;
 	uint32 edge_capacity;
+	bool xlog_fpi_omitted_hole;
 	PGAlignedBlock canonical;
 } RfPageOnlineTargetV1;
 
@@ -102,6 +105,20 @@ page_layout_valid(const char page[BLCKSZ])
 		   && PageGetPageLayoutVersion((Page)page) == PG_PAGE_LAYOUT_VERSION
 		   && header->pd_lower >= SizeOfPageHeaderData && header->pd_lower <= header->pd_upper
 		   && header->pd_upper <= header->pd_special && header->pd_special <= BLCKSZ;
+}
+
+/* The XLOG rmgr carries several physical formats. Keep the WAL writer's
+ * exact omitted interval on this terminal image, never across a later edge. */
+static bool
+xlog_fpi_omitted_hole(const RfPageReplayRecordIdentityV1 *record, const DecodedBkpBlock *block,
+					  const PageHeaderData *h)
+{
+	uint8 op = record->info & ~XLR_INFO_MASK;
+
+	return record->rmid == RM_XLOG_ID && (op == XLOG_FPI || op == XLOG_FPI_FOR_HINT) &&
+		block->forknum == MAIN_FORKNUM && block->has_image && block->apply_image &&
+		(block->bimg_info & BKPIMAGE_HAS_HOLE) != 0 && block->hole_length > 0 &&
+		block->hole_offset == h->pd_lower && block->hole_length == h->pd_upper - h->pd_lower;
 }
 
 static int
@@ -638,6 +655,9 @@ apply_ordered_record(RfPageOnlinePlanV1 *plan, const RfDetachedRecordPlanV1 *rec
 			item->new_target = false;
 		}
 		target->edges[target->edge_count++] = item->edge;
+		target->xlog_fpi_omitted_hole = xlog_fpi_omitted_hole(&identity->record,
+			&record_plan->source_record->record->blocks[item->edge.edge.block_id],
+			(const PageHeaderData *)item->canonical.data);
 		if (identity->record.end_rec_ptr > plan->redo_starts[identity->participant_index])
 			target->view.history_only = false;
 		target->view.expected_result.segment_incarnation[0] = 0;
@@ -1069,10 +1089,12 @@ image_edge_matches(const RfPageOnlinePlanV1 *plan, const RfPageStableEdgeInputV1
  * Inspect the sealed bytes, never layout hints supplied by the candidate.
  */
 static bool
-holder_has_slot_hole(const ClusterPageWalBindingV1 *image, const char *canonical)
+holder_has_slot_hole(const ClusterPageWalBindingV1 *image, const char *canonical, bool fpi_hole)
 {
 	const PageHeaderData *h = (const PageHeaderData *)canonical;
 	bool heap;
+	bool plain_heap_fpi = false;
+	bool has_tuple = false;
 	OffsetNumber slots;
 
 	if (image->identity.forknum != MAIN_FORKNUM ||
@@ -1084,15 +1106,24 @@ holder_has_slot_hole(const ClusterPageWalBindingV1 *image, const char *canonical
 	if (heap) {
 		if (h->pd_special != BLCKSZ - MAXALIGN(CLUSTER_ITL_SPECIAL_SIZE))
 			return false;
-	} else if (image->rmid == RM_HEAP_ID || image->rmid == RM_HEAP2_ID) {
+	} else if (image->rmid == RM_HEAP_ID || image->rmid == RM_HEAP2_ID ||
+			   (fpi_hole && h->pd_special == BLCKSZ)) {
 		if (h->pd_special != BLCKSZ)
 			return false;
 		heap = true;
-	} else if (image->rmid == RM_BTREE_ID && image->identity.blockno != BTREE_METAPAGE &&
+		plain_heap_fpi = fpi_hole;
+	} else if ((image->rmid == RM_BTREE_ID || fpi_hole) && image->identity.blockno != BTREE_METAPAGE &&
 			   h->pd_special == BLCKSZ - MAXALIGN(sizeof(BTPageOpaqueData))) {
 		const BTPageOpaqueData *opaque = (const BTPageOpaqueData *)(canonical + h->pd_special);
 
+		const uint16 data_flags = BTP_LEAF | BTP_ROOT | BTP_SPLIT_END |
+			BTP_HAS_GARBAGE | BTP_INCOMPLETE_SPLIT;
+
 		if (P_ISMETA(opaque) || P_IGNORE(opaque) || P_HAS_FULLXID(opaque))
+			return false;
+		if (fpi_hole && ((opaque->btpo_flags & ~data_flags) != 0 ||
+						 P_ISLEAF(opaque) != (opaque->btpo_level == 0) ||
+						 opaque->btpo_cycleid > MAX_BT_CYCLE_ID))
 			return false;
 	} else
 		return false;
@@ -1103,23 +1134,41 @@ holder_has_slot_hole(const ClusterPageWalBindingV1 *image, const char *canonical
 
 		if (ItemIdHasStorage(item)) {
 			Size start = ItemIdGetOffset(item);
+			Size len = ItemIdGetLength(item);
 
 			if ((!ItemIdIsNormal(item) && !ItemIdIsDead(item)) || start != MAXALIGN(start) ||
-				start < h->pd_upper || start + MAXALIGN(ItemIdGetLength(item)) > h->pd_special)
+				start < h->pd_upper || start + MAXALIGN(len) > h->pd_special)
 				return false;
+			if (plain_heap_fpi) {
+				const HeapTupleHeaderData *tuple = (const HeapTupleHeaderData *)(canonical + start);
+
+				if (len < MinHeapTupleSize || tuple->t_hoff < MinHeapTupleSize ||
+					tuple->t_hoff > len || tuple->t_hoff != MAXALIGN(tuple->t_hoff))
+					return false;
+			} else if (fpi_hole && !heap) {
+				const IndexTupleData *tuple = (const IndexTupleData *)(canonical + start);
+
+				if (len < sizeof(*tuple) || IndexTupleSize(tuple) < sizeof(*tuple) ||
+					IndexTupleSize(tuple) > len || MAXALIGN(IndexTupleSize(tuple)) != MAXALIGN(len))
+					return false;
+			}
+			has_tuple = true;
 		} else if (!heap || ItemIdIsNormal(item) ||
 				   (ItemIdIsRedirected(item) ?
 					(ItemIdGetRedirect(item) == 0 || ItemIdGetRedirect(item) > slots) :
 					ItemIdGetOffset(item) != 0))
 			return false;
 	}
-	return true;
+	/* With neither a heap rmgr nor the ITL marker, an empty flat page has
+	 * no type witness to distinguish a plain heap from a raw page body. */
+	return !plain_heap_fpi || has_tuple;
 }
 
 static const char *
 holder_image_difference(const ClusterPageWalBindingV1 *image, const char *page,
-						const char *canonical, bool checksums_enabled)
+						const RfPageOnlineTargetV1 *target, bool checksums_enabled)
 {
+	const char *canonical = target->canonical.data;
 	const PageHeaderData *h = (const PageHeaderData *)canonical;
 	const PageHeaderData *held = (const PageHeaderData *)page;
 	const Size checksum_start = offsetof(PageHeaderData, pd_checksum);
@@ -1145,7 +1194,7 @@ holder_image_difference(const ClusterPageWalBindingV1 *image, const char *page,
 	if (memcmp(page + h->pd_upper, canonical + h->pd_upper, BLCKSZ - h->pd_upper) != 0)
 		return "tuple_or_special";
 	if (memcmp(page + h->pd_lower, canonical + h->pd_lower, h->pd_upper - h->pd_lower) != 0 &&
-		!holder_has_slot_hole(image, canonical))
+		!holder_has_slot_hole(image, canonical, target->xlog_fpi_omitted_hole))
 		return "page_payload";
 	return NULL;
 }
@@ -1184,7 +1233,7 @@ image_coverage_failure(const RfPageOnlinePlanV1 *plan,
 			|| !image_edge_matches(plan, &target->edges[target->edge_count - 1], image))
 			return "terminal_record";
 		if (holder) {
-			const char *difference = holder_image_difference(image, page, target->canonical.data,
+			const char *difference = holder_image_difference(image, page, target,
 															 checksums_enabled);
 
 			if (difference != NULL)

@@ -14999,12 +14999,11 @@ gcs_block_resource_x_acquire_s_source_capture_with_plan(const ResourceXSourceDra
 		block->common.logical_assertion.requester_node, requester_connection);
 	if (result != RESOURCE_X_APPLY_APPLIED) return result;
 	if (coverage == NULL) {
-		ResourceXDecodedFrame retained;
-		result = cluster_pcm_lock_resource_x_source_coverage_snapshot_exact(work, &retained);
-		if (result == RESOURCE_X_APPLY_APPLIED) {
-			if (memcmp(block, &retained, sizeof(retained)) != 0) return RESOURCE_X_APPLY_STALE;
+		result = cluster_pcm_lock_resource_x_source_capture_probe_exact(work, block);
+		if (result == RESOURCE_X_APPLY_APPLIED)
 			retained_forward = true;
-		} else if (result != RESOURCE_X_APPLY_NOT_FOUND) return result;
+		else if (result != RESOURCE_X_APPLY_NOT_FOUND)
+			return result;
 	}
 	own = cluster_bufmgr_pcm_own_snapshot_by_tag(&work->request.logical_assertion.resource, &buffer_id, &current);
 	if (own == CLUSTER_PCM_OWN_BUSY) return RESOURCE_X_APPLY_BAD_STATE;

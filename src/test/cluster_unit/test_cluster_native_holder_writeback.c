@@ -169,6 +169,49 @@ UT_TEST(shared_source_parks_only_while_original_output_is_active)
 	writeback_idle();
 }
 
+/* Exercise the post-lock classification with both header bits present.
+ * SyncOneBuffer holds SHARE through output, so this state injection tests
+ * the defensive recheck, independently of checkpoint lock scheduling. */
+static void shared_source_dirty_io_at_post_lock(void)
+{
+	if (cluster_pcm_own_flags_get(0) != PCM_OWN_FLAG_REVOKING ||
+		!LWLockHeldByMe(BufferDescriptorGetContentLock(&request_buf))) {
+		stage_header_hook = shared_source_dirty_io_at_post_lock;
+		return;
+	}
+	UT_ASSERT_EQ(fake_lwlock_mode, LW_EXCLUSIVE);
+	writeback_dirty();
+	UT_ASSERT(holder_output_start(&request_buf, false));
+}
+
+UT_TEST(shared_source_post_lock_io_precedes_raced_dirty)
+{
+	HolderFixture f;
+	ResourceXApplyResult result;
+	bool started = holder_start_mode(&f, PCM_STATE_S);
+
+	UT_ASSERT(started);
+	if (!started) return;
+	park_count = 0;
+	park_frame = NULL;
+	park_write_generation = 0;
+	stage_header_hook = shared_source_dirty_io_at_post_lock;
+	cluster_trace_block_io = true;
+	result = holder_capture(&f);
+	cluster_trace_block_io = false;
+	UT_ASSERT(stage_header_hook == NULL);
+	stage_header_hook = NULL;
+	UT_ASSERT_EQ(result, RESOURCE_X_APPLY_BAD_STATE);
+	UT_ASSERT_EQ(park_count, 1);
+	UT_ASSERT(park_frame == &f.block);
+	UT_ASSERT_EQ(park_write_generation, pg_atomic_read_u64(&request_own.write_io_generation));
+	UT_ASSERT((park_write_generation & 1) != 0 && !park_content_busy);
+	UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0);
+	UT_ASSERT(ResourceOwnerHasBufferIO(CurrentResourceOwner, 1));
+	writeback_existing_output_end(false);
+	writeback_idle();
+}
+
 UT_TEST(existing_output_event_releases_same_parked_service_without_new_request)
 {
 	for (int target = PCM_STATE_S; target <= PCM_STATE_X; target++) {
@@ -385,10 +428,11 @@ UT_TEST(dirty_activation_fence_refuses_before_output_IO_or_file_write)
 
 int main(void)
 {
-	UT_PLAN(13);
+	UT_PLAN(14);
 	UT_RUN(dirty_current_write_completes_before_original_holder_publication);
 	UT_RUN(permanent_current_flushes_WAL_before_DATA_without_changing_shared_checksum);
 	UT_RUN(shared_source_parks_only_while_original_output_is_active);
+	UT_RUN(shared_source_post_lock_io_precedes_raced_dirty);
 	UT_RUN(existing_output_event_releases_same_parked_service_without_new_request);
 	UT_RUN(output_release_before_BUSY_return_is_not_lost);
 	UT_RUN(redirty_during_write_retains_same_source_and_requires_its_next_write);

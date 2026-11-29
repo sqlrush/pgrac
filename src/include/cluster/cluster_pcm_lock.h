@@ -2120,6 +2120,10 @@ extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_s_source_forward
  * pair. APPLIED/DUPLICATE transfers native completion: never abort after it. */
 extern ResourceXApplyResult cluster_pcm_lock_resource_x_source_coverage_snapshot_exact(
 	const ResourceXSourceDrainWork *work, ResourceXDecodedFrame *block);
+/* LMS pre-capture: APPLIED identifies an exact retained FORWARD; NOT_FOUND
+ * admits an ordinary capture. A busy original ACK yields LOCAL_WAIT. */
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_source_capture_probe_exact(
+	const ResourceXSourceDrainWork *work, const ResourceXDecodedFrame *expected);
 extern ResourceXApplyResult cluster_pcm_lock_resource_x_source_coverage_claim_exact(
 	const ResourceXSourceDrainWork *work, const ResourceXDecodedFrame *block, bool claimed, bool cancel);
 #define CLUSTER_PCM_SOURCE_COVERAGE_JOB_V1 1

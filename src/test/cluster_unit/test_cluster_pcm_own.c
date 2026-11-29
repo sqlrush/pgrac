@@ -1593,12 +1593,12 @@ capture_master_sample(uint32 *connection)
 /* These original native-capture cases have no retained coverage job. The
  * separate source-coverage composition exercises its real entry and job. */
 static ResourceXApplyResult
-capture_coverage_absent(const ResourceXSourceDrainWork *work, ResourceXDecodedFrame *frame)
+capture_coverage_absent(const ResourceXSourceDrainWork *work, const ResourceXDecodedFrame *frame)
 { return RESOURCE_X_APPLY_NOT_FOUND; }
 static ResourceXApplyResult
 capture_coverage_unexpected(void)
 { UT_ASSERT(false); return RESOURCE_X_APPLY_INVALID; }
-#define cluster_pcm_lock_resource_x_source_coverage_snapshot_exact capture_coverage_absent
+#define cluster_pcm_lock_resource_x_source_capture_probe_exact capture_coverage_absent
 #define cluster_pcm_lock_resource_x_acquire_s_source_covered_capture_exact(...) capture_coverage_unexpected()
 #define cluster_pi_writeback_source_begin_v1(...) (capture_coverage_unexpected(), CLUSTER_CONTROL_ROOT_INVALID_ARGUMENT)
 #define cluster_semantic_activation_recheck(token) ((token)->entered)
@@ -1609,7 +1609,7 @@ capture_coverage_unexpected(void)
 #define gcs_block_resource_x_fail_closed_current() (source_finish_fuses++)
 #define GetBufferDescriptor(id) ((void)(id), transition_buf)
 #include "test_cluster_pcm_s_capture_consumer.inc"
-#undef cluster_pcm_lock_resource_x_source_coverage_snapshot_exact
+#undef cluster_pcm_lock_resource_x_source_capture_probe_exact
 #undef cluster_pcm_lock_resource_x_acquire_s_source_covered_capture_exact
 #undef cluster_pi_writeback_source_begin_v1
 #undef GetBufferDescriptor

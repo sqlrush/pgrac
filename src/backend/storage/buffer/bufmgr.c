@@ -25015,14 +25015,14 @@ cluster_bufmgr_pcm_own_prepare_s_source_image_internal(
 				hard_failure_reason = CLUSTER_PCM_S_SOURCE_HARD_POST_LOCK_IO_ERROR;
 				result = CLUSTER_PCM_OWN_CORRUPT;
 			}
-			else if ((buf_state & (BM_DIRTY | BM_JUST_DIRTIED | BM_CHECKPOINT_NEEDED)) != 0) {
-				*out_refusal = CLUSTER_PCM_OWN_SOURCE_PREPARE_REFUSAL_DIRTY_RACED;
-				result = CLUSTER_PCM_OWN_BUSY;
-			}
 			else if ((buf_state & BM_IO_IN_PROGRESS) != 0) {
 				*out_refusal = CLUSTER_PCM_OWN_SOURCE_PREPARE_REFUSAL_IO_IN_PROGRESS;
 				if (out_write_generation != NULL)
 					*out_write_generation = pg_atomic_read_u64(&ClusterPcmOwnArray[buf->buf_id].write_io_generation);
+				result = CLUSTER_PCM_OWN_BUSY;
+			}
+			else if ((buf_state & (BM_DIRTY | BM_JUST_DIRTIED | BM_CHECKPOINT_NEEDED)) != 0) {
+				*out_refusal = CLUSTER_PCM_OWN_SOURCE_PREPARE_REFUSAL_DIRTY_RACED;
 				result = CLUSTER_PCM_OWN_BUSY;
 			}
 			else {

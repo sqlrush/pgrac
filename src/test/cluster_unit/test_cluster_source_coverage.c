@@ -14,7 +14,7 @@ static ReplaceFixture *coverage_fixture;
 static BufferDesc coverage_buffer;
 bool cluster_normal_stop_continuation_allowed(void) { return true; }
 static bool coverage_input_wait, coverage_input_current = true, coverage_input_pinned;
-static unsigned coverage_plans, coverage_releases, coverage_aborts;
+static unsigned coverage_plans, coverage_releases, coverage_aborts, coverage_buffer_lookups;
 static bool coverage_capture_error, coverage_corrupt_page;
 static ClusterControlRootResult coverage_begin_result = CLUSTER_CONTROL_ROOT_OK_PRIMARY;
 void cluster_lmon_wakeup(void) { }
@@ -24,6 +24,7 @@ static void *coverage_zero(Size n) { void *p = palloc(n); memset(p, 0, n); retur
 ClusterPcmOwnResult cluster_bufmgr_pcm_own_snapshot_by_tag(const BufferTag *tag, int *id, ClusterPcmOwnSnapshot *out)
 {
 	UT_ASSERT_EQ(fake_lwlock_depth, 0); UT_ASSERT(BufferTagsEqual(tag, &coverage_fixture->prepared.tag));
+	coverage_buffer_lookups++;
 	*id = 7; *out = coverage_fixture->prepared; out->flags = 0; return CLUSTER_PCM_OWN_OK;
 }
 ClusterPcmOwnResult cluster_bufmgr_pcm_own_prepare_x_source_image(BufferDesc *buf,
@@ -37,7 +38,10 @@ ClusterPcmOwnResult cluster_bufmgr_pcm_own_prepare_x_source_image(BufferDesc *bu
 	if (coverage_capture_error) { coverage_capture_error = false; pg_re_throw(); }
 	*out = coverage_fixture->prepared; memcpy(page, coverage_fixture->page.data, BLCKSZ);
 	if (coverage_corrupt_page) ((PageHeader)page)->pd_prune_xid ^= 1;
-	*wal = coverage_fixture->last; return CLUSTER_PCM_OWN_OK;
+	*wal = coverage_fixture->last;
+	/* The native content unlock wakes the real source-drain generation. */
+	cluster_pcm_lock_resource_x_source_drain_content_released();
+	return CLUSTER_PCM_OWN_OK;
 }
 ClusterPcmOwnResult cluster_bufmgr_pcm_own_prepare_s_source_image(BufferDesc *buf,
 	const ClusterPcmOwnSnapshot *current, SCN requested, ClusterPcmOwnSnapshot *out,
@@ -149,6 +153,7 @@ static bool coverage_start_phase(ReplaceFixture *f, ResourceXSourceDrainWork *wo
 	rf_page_online_plan_destroy_v1(&f->plan);
 	coverage_fixture = f; coverage_input_wait = false; coverage_input_current = true;
 	coverage_input_pinned = false; coverage_plans = coverage_releases = coverage_aborts = 0;
+	coverage_buffer_lookups = 0;
 	coverage_capture_error = coverage_corrupt_page = false; coverage_begin_result = CLUSTER_CONTROL_ROOT_OK_PRIMARY;
 	NBuffers = 8;
 	wb_shared = calloc(1, sizeof(*wb_shared)); SpinLockInit(&wb_shared->lock);
@@ -407,12 +412,17 @@ static bool capacity_start(ReplaceFixture *f, ResourceXSourceDrainWork *work)
 { return coverage_start_phase(f, work, false, false); }
 static void capacity_wait(ReplaceFixture *f, const ResourceXSourceDrainWork *work)
 {
+	ResourceXApplyResult result = coverage_lms_capture(f, work);
+
+	UT_ASSERT_EQ(result, RESOURCE_X_APPLY_LOCAL_WAIT);
+	UT_ASSERT_EQ(coverage_buffer_lookups, 0);
+	UT_ASSERT_EQ(coverage_aborts, 0);
 	UT_ASSERT_EQ(cluster_pi_writeback_source_begin_v1(work, &f->block), CLUSTER_CONTROL_ROOT_RECONFIG_WAIT);
 	UT_ASSERT_EQ(wb_shared->inbound_state, WB_EMPTY);
 	UT_ASSERT_EQ(f->old.source.m.state->holder_coverage_claimed, 0);
 	UT_ASSERT_EQ(coverage_plans, 0);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_drain_complete_exact(work,
-		RESOURCE_X_APPLY_BAD_STATE), RESOURCE_X_APPLY_APPLIED);
+		result), RESOURCE_X_APPLY_APPLIED);
 }
 static void capacity_finish(ReplaceFixture *f, bool wal_proof_needed)
 {
@@ -442,6 +452,7 @@ UT_TEST(test_remote_successor_waits_for_original_ACK_callback)
 	for (int staged = 0; staged < 2; staged++) {
 		ReplaceFixture f; ResourceXSourceDrainWork work, next; ResourceXIntentSlot ack;
 		ClusterPcmResourceXPiCarrier carrier; int refs;
+		bool self_reclaimed;
 		if (!capacity_start(&f, &work)) { coverage_end(&f); return; }
 		if (staged) ack = clean_stage(&f.old.source.m.state->holder_status_intent.slot);
 		else ack = f.old.source.m.state->holder_status_intent.slot;
@@ -449,7 +460,12 @@ UT_TEST(test_remote_successor_waits_for_original_ACK_callback)
 		capacity_wait(&f, &work);
 		UT_ASSERT(memcmp(&ack, &f.old.source.m.state->holder_status_intent.slot, sizeof(ack)) == 0);
 		UT_ASSERT(memcmp(&carrier, &f.old.source.m.state->pi_carrier, sizeof(carrier)) == 0);
-		UT_ASSERT_EQ(replace_references, refs); UT_ASSERT(!replace_claim(&next));
+		UT_ASSERT_EQ(replace_references, refs);
+		/* A probe can finish its prior pass before seeing a new release. */
+		self_reclaimed = replace_claim(&next) || replace_claim(&next);
+		UT_ASSERT(!self_reclaimed);
+		if (self_reclaimed)
+			(void)cluster_pcm_lock_resource_x_source_drain_complete_exact(&next, RESOURCE_X_APPLY_LOCAL_WAIT);
 		if (!staged) ack = clean_stage(&f.old.source.m.state->holder_status_intent.slot);
 		UT_ASSERT(cluster_pcm_lock_resource_x_outbound_transport_complete_exact(&ack, true, ++fake_pcm_clock_us));
 		capacity_finish(&f, true); UT_ASSERT_EQ(replace_references, refs); coverage_end(&f);
