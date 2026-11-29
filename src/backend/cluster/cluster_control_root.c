@@ -13732,6 +13732,7 @@ cluster_control_root_discard_inactive(const ClusterControlRootFileToken *expecte
  * the consumer's I/O; this API neither admits a writer nor publishes a ROOT. */
 typedef struct ControlFileSelectionWorkV4 {
 	int directory;
+	bool committed_debt;
 	ControlRootImage root;
 	ControlFileData common;
 	ClusterRecoveryRegistryDecodedV2 *decoded;
@@ -13741,6 +13742,11 @@ typedef struct ControlFileSelectionWorkV4 {
 	ClusterSharedConfigRef expected;
 	ClusterControlFileKeyV2 key;
 } ControlFileSelectionWorkV4;
+/* Implemented beside the private debt codec. Only the recovery checkpointer
+ * selects this projection; ordinary AVAILABLE reads never traverse DRF1. */
+static bool control_recovered_committed_inventory_v4(const ControlFileSelectionWorkV4 *w,
+	Size budget, ClusterRecoveryRegistryDecodedV3 **inventory);
+
 static const ClusterRecoveryRegistryV2 *
 control_file_registry_v4(const ControlFileSelectionWorkV4 *w)
 {
@@ -13756,6 +13762,8 @@ control_file_registry_destroy_v4(ControlFileSelectionWorkV4 *w)
 static bool
 control_file_registry_load_v4(ControlFileSelectionWorkV4 *w, Size budget)
 {
+	if (w->committed_debt)
+		return control_recovered_committed_inventory_v4(w, budget, &w->reservations);
 	if (cluster_recovery_registry_reference_valid_v2(w->pair + 512))
 		return cluster_recovery_registry_load_selected_v2(w->directory, w->pair + 512, budget,
 														  &w->decoded);
@@ -13767,6 +13775,11 @@ control_file_registry_read_v4(ControlFileSelectionWorkV4 *w, Size budget)
 {
 	ClusterRecoveryRegistryDecodedV3 *fresh = NULL;
 	bool ok;
+	if (w->committed_debt) {
+		ok = control_recovered_committed_inventory_v4(w, budget, &fresh);
+		cluster_recovery_registry_destroy_v3(&fresh);
+		return ok;
+	}
 	if (!w->reservations)
 		return cluster_recovery_registry_read_v2(w->directory, control_file_registry_v4(w),
 												 w->pair + 512, budget);
@@ -13992,7 +14005,7 @@ static bool control_relmap_first_v4(const ClusterRecoveryCheckpointCoverageV2 *c
 }
 
 static bool
-control_relmap_inventory_contents_v4(const ClusterRecoveryRegistryV2 *r, ControlRootImage *root,
+control_relmap_inventory_records_v4(const ClusterRecoveryRegistryV2 *r, ControlRootImage *root,
 									 const ClusterSharedConfigRef *expected, uint64 *count)
 {
 	const ClusterRecoveryCheckpointCoverageV2 *c = &r->coverage;
@@ -14000,8 +14013,7 @@ control_relmap_inventory_contents_v4(const ClusterRecoveryRegistryV2 *r, Control
 	bool shared = false;
 	if (r->system_identifier != expected->identity.system_identifier
 		|| r->database_incarnation != expected->identity.database_incarnation
-		|| memcmp(r->storage_uuid, expected->identity.storage_uuid, 16)
-		|| c->control_generation != root->header.file_txn_seq)
+		|| memcmp(r->storage_uuid, expected->identity.storage_uuid, 16))
 		return false;
 	for (uint64 i = 0; i < c->source_count; i++) {
 		const ClusterWalSourceRef *source = &c->sources[i].source;
@@ -14046,8 +14058,21 @@ control_relmap_inventory_contents_v4(const ClusterRecoveryRegistryV2 *r, Control
 }
 
 static bool
+control_relmap_inventory_contents_v4(const ClusterRecoveryRegistryV2 *r, ControlRootImage *root,
+									 const ClusterSharedConfigRef *expected, uint64 *count)
+{
+	return r->coverage.control_generation == root->header.file_txn_seq
+		&& control_relmap_inventory_records_v4(r, root, expected, count);
+}
+
+static bool
 control_relmap_inventory_v4(ClusterControlRelmapSelectionV2 *s)
 {
+	/* The selected debt container already matched the exact ROOT sequence.
+	 * Its embedded coverage keeps its historical control generation. */
+	if (s->work.committed_debt)
+		return control_relmap_inventory_records_v4(control_file_registry_v4(&s->work), &s->work.root,
+			&s->work.expected, &s->count);
 	return control_relmap_inventory_contents_v4(control_file_registry_v4(&s->work), &s->work.root,
 												&s->work.expected, &s->count);
 }
@@ -14159,9 +14184,9 @@ cluster_control_root_relmap_selection_recheck_locked_v4(ClusterControlRelmapSele
 	return result;
 }
 
-ClusterControlRootResult
-cluster_control_root_relmap_selection_read_locked_v4(
-	const ClusterSharedConfigRef *expected, Size budget, ClusterControlRelmapSelectionV2 **out)
+static ClusterControlRootResult
+control_relmap_selection_read_locked_v4(
+	const ClusterSharedConfigRef *expected, Size budget, bool recovered_open, ClusterControlRelmapSelectionV2 **out)
 {
 	ClusterControlRelmapSelectionV2 *s;
 	volatile ClusterControlRootResult result = CLUSTER_CONTROL_ROOT_IO_ERROR;
@@ -14206,6 +14231,10 @@ cluster_control_root_relmap_selection_read_locked_v4(
 				 r->header.v2.database_state == CLUSTER_CONTROL_ROOT_DATABASE_RECOVERING)) {
 				result = control_file_dependencies_v4(&captured, &s->work);
 				if (result == CLUSTER_CONTROL_ROOT_OK_PRIMARY) {
+					s->work.committed_debt = recovered_open
+						&& cluster_recovery_registry_debt_reference_valid_v1(
+							s->work.pair + CLUSTER_RECOVERY_CONTROL_ROOT_REGISTRY_OFFSET,
+							s->work.common.catalog_version_no);
 					if (!control_file_registry_load_v4(&s->work, budget))
 						result = CLUSTER_CONTROL_ROOT_IO_ERROR;
 					else if (!control_relmap_inventory_v4(s))
@@ -14236,6 +14265,13 @@ cluster_control_root_relmap_selection_read_locked_v4(
 		pfree(s);
 	}
 	return result;
+}
+
+ClusterControlRootResult
+cluster_control_root_relmap_selection_read_locked_v4(
+	const ClusterSharedConfigRef *expected, Size budget, ClusterControlRelmapSelectionV2 **out)
+{
+	return control_relmap_selection_read_locked_v4(expected, budget, false, out);
 }
 
 uint64
@@ -14686,8 +14722,8 @@ static ClusterControlRelmapSelectionV2 *
 recovered_open_reread(ClusterControlRelmapSelectionV2 *original, RecoveredOpenWork *w)
 {
 	cluster_control_root_relmap_selection_destroy_v4(&w->fresh);
-	if (!control_relmap_live_v4(original) || cluster_control_root_relmap_selection_read_locked_v4(
-			&original->work.expected, original->budget, &w->fresh) != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+	if (!control_relmap_live_v4(original) || control_relmap_selection_read_locked_v4(
+			&original->work.expected, original->budget, true, &w->fresh) != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 		return NULL;
 	return w->fresh;
 }
@@ -14802,8 +14838,8 @@ cluster_control_root_recovered_open_poll_v4(void)
 		if (cluster_recovery_checkpoint_begin_v1(&work->scope)) {
 			requested = true;
 			if (cluster_cf_lock(ExclusiveLock) && cluster_cf_held_is_clusterwide(ExclusiveLock)
-				&& cluster_control_root_relmap_selection_read_locked_v4(&table.control.config,
-					table.registry_byte_budget, &work->selection) == CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+				&& control_relmap_selection_read_locked_v4(&table.control.config,
+					table.registry_byte_budget, true, &work->selection) == CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 				(void)cluster_control_root_publish_recovered_open_locked_v4(work->scope, work->selection);
 		}
 	}
@@ -16615,6 +16651,21 @@ cluster_control_relmap_recovery_create_confirm_locked_v2(
 }
 
 #include "cluster_control_debt_v2.inc"
+
+static bool
+control_recovered_committed_inventory_v4(const ControlFileSelectionWorkV4 *w,
+	Size budget, ClusterRecoveryRegistryDecodedV3 **inventory)
+{
+#ifndef WIN32
+	if (MyBackendType == B_CHECKPOINTER && cluster_node_id == 0 && !CritSectionCount
+		&& cluster_cf_held_is_clusterwide(ExclusiveLock))
+		return control_debt_store_read_selected_v4(w->directory, w->pair, sizeof(w->pair),
+			w->expected.identity.storage_uuid, w->expected.identity.system_identifier,
+			budget, NULL, inventory);
+#endif
+	return false;
+}
+
 #include "cluster_control_debt_transition_v2.inc"
 #include "cluster_control_debt_publish_v2.inc"
 

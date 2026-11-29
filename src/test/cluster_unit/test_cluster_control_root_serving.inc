@@ -364,7 +364,7 @@ cluster_control_native_files_info_v2(ClusterControlNativeTableInfoV2 *table)
 	table->mode = serving_table_mode;
 	table->startup_generation = serving_table_boot;
 	table->table_generation = serving_table_generation;
-	table->registry_byte_budget = 65536;
+	table->registry_byte_budget = CLUSTER_NATIVE_FILES_REGISTRY_BUDGET_V2;
 	table->control = serving_table_reference;
 	return true;
 }
@@ -482,6 +482,135 @@ UT_TEST(test_checkpointer_publishes_first_managed_open_and_resumes_exact_pair)
 }
 
 #ifdef TEST_CONTROL_ROOT_SERVING_TABLE
+/* Build the original two-member inventory and retained pages, then install
+ * a previously committed observation as test input. The caller still has to
+ * supply the real service cut before the checkpointer may publish OPEN. */
+#include "../../backend/cluster/cluster_control_debt_v2.inc"
+static void
+serving_install_observed_debt(bool committed)
+{
+	const Size budget = CLUSTER_NATIVE_FILES_REGISTRY_BUDGET_V2;
+	const Size n = CLUSTER_RECOVERY_CONTROL_ROOT_FILE_BYTES;
+	uint8 pair[2 * CLUSTER_RECOVERY_CONTROL_ROOT_FILE_BYTES], basis_ref[128];
+	ControlDebtWireImageV1 *wire = NULL;
+	ClusterRecoveryRegistryDecodedV2 *available = NULL;
+	ClusterRecoveryRegistryV3 basis = {0};
+	ClusterRecoveryFileReservationV1 reservation = {0};
+	ControlDebtWireEntryV1 entry = {0};
+	ControlDebtWireBatchV1 batch = {0};
+	ControlDebtStoreAttemptV1 attempt = {0};
+	const ClusterRecoveryCheckpointSourceV2 *source;
+	Size width;
+	uint8 *bytes, *b;
+	char path[MAXPGPATH], name[96];
+	int global, dir, fd;
+
+	path_for(path, sizeof(path), CLUSTER_CONTROL_ROOT_REL_PATH);
+	read_all_or_abort(path, pair + n, n);
+	memcpy(pair, pair + n, n);
+	path_for(path, sizeof(path), "global");
+	global = open(path, O_RDONLY | O_DIRECTORY);
+	UT_ASSERT(global >= 0 && cluster_recovery_registry_load_selected_v2(global, pair + 512, budget, &available));
+	basis.available = *cluster_recovery_registry_view_v2(available);
+	basis.catalog_version = CATALOG_VERSION_NO;
+	/* V3 contains an actual reservation in addition to the registered copies. */
+	reservation.expected = basis.available.coverage.files[0].identity;
+	reservation.expected.kind = CLUSTER_RECOVERY_FILE_CLOG_V2;
+	reservation.expected.tablespace_oid = InvalidOid;
+	reservation.expected.object_id = 7;
+	memset(reservation.batch_uuid, 0x71, sizeof(reservation.batch_uuid));
+	reservation.creation_owner = basis.available.coverage.sources[0].source.claim.identity;
+	reservation.owner_generation = 1;
+	reservation.state = CLUSTER_RECOVERY_FILE_RESERVED_V1;
+	basis.reservations = &reservation;
+	basis.reservation_count = 1;
+	UT_ASSERT(cluster_recovery_registry_size_v3(&basis, budget, &width));
+	bytes = malloc(width);
+	UT_ASSERT(bytes && cluster_recovery_registry_encode_v3(&basis, bytes, width, batch.basis_ref));
+	UT_ASSERT(cluster_recovery_registry_create_v3(global, &basis, budget, basis_ref));
+	UT_ASSERT(!memcmp(basis_ref, batch.basis_ref, 128));
+	source = &basis.available.coverage.sources[0];
+	entry.entry.file = basis.available.coverage.files[0].identity;
+	entry.entry.source = source->source;
+	entry.entry.top_full_xid = FullTransactionIdFromU64(100);
+	entry.entry.object_generation = 2;
+	entry.entry.page_count = 1;
+	entry.entry.retain_start = source->redo_start;
+	entry.entry.retain_end = source->replay_end;
+	entry.entry.owner = CLUSTER_RECOVERY_DEBT_OWNER_RELMAP_V2;
+	entry.entry.owner_generation = 1;
+	entry.pin.occupied = true;
+	entry.pin.may_be_staged = true;
+	entry.pin.key.identity.system_identifier = basis.available.system_identifier;
+	entry.pin.key.identity.database_incarnation = basis.available.database_incarnation;
+	entry.pin.key.identity.shared = true;
+	entry.pin.key.generation = entry.entry.object_generation;
+	entry.pin.key.top_full_xid = U64FromFullTransactionId(entry.entry.top_full_xid);
+	entry.pin.key.admitted_incarnation = source->source.claim.identity.origin_owner_incarnation;
+	entry.pin.key.boot_incarnation = entry.pin.key.admitted_incarnation;
+	entry.pin.wal_end = source->replay_end;
+	batch.episode = 1;
+	batch.prepare = basis.available.coverage.control_generation + 1;
+	batch.entry_count = 1; batch.entries = &entry;
+	batch.basis = bytes; batch.basis_bytes = width;
+	UT_ASSERT(control_debt_wire_encode_v1(bytes, width, basis_ref, batch.prepare,
+		basis.available.coverage.registration_generation, &batch, 1, budget, &wire));
+	UT_ASSERT(control_debt_store_create_v1(global, wire, &batch, 1, budget, &attempt, pair + 512));
+	if (committed) {
+		b = wire->registry + debt_get(wire->registry, 112, 8);
+		debt_put(wire->registry, 72, batch.prepare + 1, 8);
+		debt_put(b, 12, CLUSTER_RECOVERY_DEBT_COMMITTED_WIRE_V1, 4);
+		debt_put(b, 40, batch.prepare + 1, 8);
+		debt_put(b, 380, debt_crc(b, 380), 4);
+		debt_sha(b, wire->registry_bytes - (b - wire->registry), wire->registry + 200);
+		debt_put(wire->registry, 232, debt_crc(wire->registry + 256, wire->registry_bytes - 256), 4);
+		debt_put(wire->registry, 236, debt_header_crc(wire->registry, 256, 236), 4);
+		debt_root_reference(wire->registry, wire->registry_bytes, pair + 512);
+		debt_store_name(pair + 512 + 64, true, name);
+		dir = openat(global, "pgrac_recovery_registry", O_RDONLY | O_DIRECTORY);
+		fd = openat(dir, name, O_WRONLY | O_CREAT | O_EXCL, 0600);
+		UT_ASSERT(fd >= 0 && debt_store_io(fd, wire->registry, wire->registry_bytes, true));
+		UT_ASSERT(!fsync(fd) && !close(fd) && !fsync(dir) && !close(dir));
+	}
+	put_u64_le(pair + 16, batch.prepare + (committed ? 1 : 0));
+	put_u32_le(pair + 1020, debt_crc(pair, 1020));
+	path_for(path, sizeof(path), CLUSTER_CONTROL_ROOT_REL_PATH);
+	write_all_or_abort(path, pair, n);
+	path_for(path, sizeof(path), CLUSTER_CONTROL_ROOT_BAK_REL_PATH);
+	write_all_or_abort(path, pair + n, n);
+	memcpy(serving_table_reference.registry_reference, pair + 512, 128);
+	debt_sha(pair, 2 * n, serving_table_reference.root_pair_sha256);
+	free(bytes);
+	cluster_recovery_registry_destroy_v2(&available);
+	control_debt_wire_destroy_v1(&wire);
+	UT_ASSERT(close(global) == 0);
+}
+
+UT_TEST(test_checkpointer_observes_only_terminal_debt_before_service)
+{
+	for (unsigned committed = 0; committed <= 1; ++committed) {
+		ControlRootImage root;
+		ClusterControlRelmapSelectionV2 *s = NULL;
+		serving_managed_files_fixture(&root, false, false);
+		recovered_open_setup(&root, &s);
+		cluster_control_root_relmap_selection_destroy_v4(&s);
+		serving_install_observed_debt(committed);
+		if (ut_current_failed)
+			return;
+		UT_ASSERT_NE(cluster_control_root_relmap_selection_read_locked_v4(
+			&serving_table_reference.config, CLUSTER_NATIVE_FILES_REGISTRY_BUDGET_V2, &s), 0);
+		UT_ASSERT(!s);
+		recovered_stage_service = 0;
+		test_cf_mode = test_actual_cf = NoLock;
+		test_recovered_open_duty = true;
+		cluster_control_root_recovered_open_poll_v4();
+		test_recovered_open_duty = false;
+		UT_ASSERT_EQ(recovered_stage_service_reads != 0, committed != 0);
+		UT_ASSERT_EQ(serving_table_generation, 1);
+		UT_ASSERT_EQ(test_actual_cf, NoLock);
+	}
+}
+
 UT_TEST(test_checkpointer_idle_duty_uses_ordinary_cf_and_releases_it_before_return)
 {
 	ControlRootImage root;

@@ -17692,7 +17692,8 @@ test_cluster_control_debt_restart: $(top_srcdir)/src/include/cluster/cluster_tt_
 
 # These file fixtures link the frontend archive as well as native owners.
 # A catalog change must not retain either old compiled catalog validators.
-test_cluster_control_root: $(top_builddir)/src/common/libpgcommon.a
+test_cluster_control_root: $(top_builddir)/src/common/libpgcommon.a \
+	$(top_srcdir)/src/backend/cluster/cluster_control_debt_v2.inc
 test_cluster_control_root test_cluster_control_native_files test_cluster_start_real_debt_main.o: \
 	$(top_srcdir)/src/include/cluster/cluster_control_recovered_open.h
 $(CLUSTER_CONTROL_ROOT_O) $(CLUSTER_CF_AUTHORITY_O) \

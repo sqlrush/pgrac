@@ -25442,7 +25442,7 @@ UT_TEST(test_wal_inputs_cold_selection_and_pin_lifetime_are_exact)
 #include "test_cluster_control_catalog.inc"
 #include "test_cluster_control_root_serving.inc"
 #ifdef TEST_CONTROL_ROOT_SERVING_TABLE
-#define CONTROL_OPEN_DUTY_TESTS 1
+#define CONTROL_OPEN_DUTY_TESTS 2
 #else
 #define CONTROL_OPEN_DUTY_TESTS 0
 #endif
@@ -27352,7 +27352,8 @@ main(int argc, char **argv)
 		UT_RUN(test_serving_managed_open_returns_the_physical_token);
 		UT_RUN(test_checkpointer_publishes_first_managed_open_and_resumes_exact_pair);
 #ifdef TEST_CONTROL_ROOT_SERVING_TABLE
-	UT_RUN(test_checkpointer_idle_duty_uses_ordinary_cf_and_releases_it_before_return);
+		UT_RUN(test_checkpointer_idle_duty_uses_ordinary_cf_and_releases_it_before_return);
+		UT_RUN(test_checkpointer_observes_only_terminal_debt_before_service);
 #endif
 		UT_RUN(test_recovered_open_stage_requires_the_complete_before_cut);
 		UT_RUN(test_serving_staged_registry_leaves_recovering_root_selected);
@@ -27758,6 +27759,7 @@ main(int argc, char **argv)
 	UT_RUN(test_checkpointer_publishes_first_managed_open_and_resumes_exact_pair);
 #ifdef TEST_CONTROL_ROOT_SERVING_TABLE
 	UT_RUN(test_checkpointer_idle_duty_uses_ordinary_cf_and_releases_it_before_return);
+	UT_RUN(test_checkpointer_observes_only_terminal_debt_before_service);
 #endif
 	UT_RUN(test_recovered_open_stage_requires_the_complete_before_cut);
 	UT_RUN(test_serving_staged_registry_leaves_recovering_root_selected);
