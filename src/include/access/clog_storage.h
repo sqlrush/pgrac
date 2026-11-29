@@ -19,6 +19,42 @@ extern bool cluster_clog_storage_read_page_v2(int fd,
 									 ClusterClogPageIdentityV2 *page_out,
 									 void *payload_out, Size payload_length);
 
+/* Process-private continuation for one already selected file and page.
+ * The original owner's FD, file lifetime and target-page I/O serialization
+ * must span begin, all steps and publication. Before publication the owner
+ * rechecks the registered path against the FD and rechecks its source. Loss
+ * of custody discards the continuation. Other pages may extend normally.
+ * Begin takes a metadata snapshot. Each step issues at most one pread within
+ * one aligned 8192-byte file block. Only READY publishes the decoded frame.
+ * Discard to cancel; all FD/lock cleanup stays with the original owner.
+ */
+typedef enum ClusterClogColdResultV2
+{
+	CLUSTER_CLOG_COLD_FAILED,
+	CLUSTER_CLOG_COLD_MORE,
+	CLUSTER_CLOG_COLD_READY
+} ClusterClogColdResultV2;
+
+typedef struct ClusterClogColdReadV2
+{
+	ClusterClogFileBindingV2 binding;
+	uint64		logical_page;
+	uint64		offset;
+	dev_t		device;
+	ino_t		inode;
+	int			fd;
+	unsigned	phase;
+	Size		frame_read;
+	uint8		frame[CLUSTER_CLOG_FRAME_BYTES];
+} ClusterClogColdReadV2;
+
+extern bool cluster_clog_storage_cold_begin_v2(ClusterClogColdReadV2 *read, int fd,
+											  const ClusterClogFileBindingV2 *expected,
+											  uint64 logical_page);
+extern ClusterClogColdResultV2 cluster_clog_storage_cold_step_v2(ClusterClogColdReadV2 *read,
+											  ClusterClogPageIdentityV2 *page_out,
+											  void *payload_out, Size payload_length);
+
 /* Readonly whole-header/FD/target-slot probe for an existing selected segment.
  * Partial or nonzero targets refuse. Success supplies neither page birth nor
  * authority; the original owner must exclude concurrent target I/O. */

@@ -23,6 +23,8 @@ static uint8 image[272384], payload[8192], output[8192], saved_output[8192];
 static ClusterClogFileBindingV2 binding;
 static ClusterClogPageIdentityV2 page, observed, saved_observed;
 static unsigned reads, fault_call;
+static off_t last_offset;
+static Size last_length;
 static bool short_read, failed_read, change_header, extend_tail;
 static int file;
 
@@ -38,6 +40,8 @@ fixture_pread(int fd, void *bytes, size_t length, off_t offset)
 {
 	ssize_t result;
 	reads++;
+	last_offset = offset;
+	last_length = length;
 	if (reads == fault_call && failed_read) {
 		errno = EIO;
 		return -1;
@@ -252,10 +256,137 @@ UT_TEST(unrelated_extension_keeps_complete_target_readable)
 	}
 }
 
+/* The CLOG file header and the final partial frame block count separately. */
+UT_TEST(cold_steps_cover_the_exact_frame_one_file_block_at_a_time)
+{
+	for (unsigned i = 0; i < CLUSTER_CLOG_PAGES_PER_FILE; i++) {
+		ClusterClogColdReadV2 job;
+		uint64 offset;
+		off_t offsets[4] = {0};
+		Size lengths[4] = {8192, 0, 0, 8192};
+
+		reset(32);
+		UT_ASSERT(cluster_clog_file_offset_v2(i, &offset));
+		lengths[1] = 8192 - offset % 8192;
+		lengths[2] = 8256 - lengths[1];
+		offsets[1] = offset;
+		offsets[2] = offset + lengths[1];
+		UT_ASSERT(cluster_clog_storage_cold_begin_v2(&job, file, &binding, 64 + i));
+		UT_ASSERT_EQ(reads, 0);
+		for (unsigned turn = 0; turn < 4; turn++) {
+			ClusterClogColdResultV2 result = cluster_clog_storage_cold_step_v2(&job, &observed,
+														  output, sizeof(output));
+
+			UT_ASSERT_EQ(reads, turn + 1);
+			UT_ASSERT_EQ(last_offset, offsets[turn]);
+			UT_ASSERT_EQ(last_length, lengths[turn]);
+			UT_ASSERT_EQ(last_offset / 8192, (last_offset + last_length - 1) / 8192);
+			UT_ASSERT_EQ(result, turn == 3 ? CLUSTER_CLOG_COLD_READY : CLUSTER_CLOG_COLD_MORE);
+			if (turn < 3)
+				refused_outputs();
+		}
+		UT_ASSERT_EQ(observed.identity.logical_page, 64 + i);
+		UT_ASSERT_EQ(observed.identity.page_generation, 9 + i);
+		UT_ASSERT_EQ(U64FromFullTransactionId(observed.identity.birth_full_xid),
+					 (UINT64CONST(7) << 32) + (64 + i) * UINT64CONST(32768));
+		UT_ASSERT(memcmp(output, image + offset + 64, sizeof(output)) == 0);
+		UT_ASSERT_EQ(cluster_clog_storage_cold_step_v2(&job, &observed, output,
+													   sizeof(output)), CLUSTER_CLOG_COLD_FAILED);
+		UT_ASSERT_EQ(reads, 4);
+		UT_ASSERT_EQ(lseek(file, 0, SEEK_CUR), 0);
+		close(file);
+	}
+}
+
+UT_TEST(cold_io_failure_at_each_turn_publishes_nothing)
+{
+	for (unsigned turn = 1; turn <= 4; turn++) {
+		for (unsigned fault = 0; fault < 2; fault++) {
+			ClusterClogColdReadV2 job;
+
+			reset(2);
+			UT_ASSERT(cluster_clog_storage_cold_begin_v2(&job, file, &binding, 65));
+			fault_call = turn;
+			short_read = fault == 0;
+			failed_read = fault == 1;
+			for (unsigned i = 1; i <= turn; i++) {
+				UT_ASSERT_EQ(cluster_clog_storage_cold_step_v2(&job, &observed, output,
+									sizeof(output)),
+							 i < turn ? CLUSTER_CLOG_COLD_MORE : CLUSTER_CLOG_COLD_FAILED);
+				refused_outputs();
+			}
+			UT_ASSERT_EQ(cluster_clog_storage_cold_step_v2(&job, &observed, output,
+											sizeof(output)), CLUSTER_CLOG_COLD_FAILED);
+			UT_ASSERT_EQ(reads, turn);
+			close(file);
+		}
+	}
+}
+
+UT_TEST(cold_read_rechecks_binding_extent_frame_and_borrowed_inode)
+{
+	for (unsigned fault = 0; fault < 5; fault++) {
+		ClusterClogColdReadV2 job;
+		ClusterClogColdResultV2 result;
+
+		reset(2);
+		if (fault == 0)
+			binding.identity.creation_generation++;
+		UT_ASSERT(cluster_clog_storage_cold_begin_v2(&job, file, &binding, 65));
+		if (fault == 1)
+			change_header = true;
+		if (fault == 2) {
+			uint8 byte = 0xff;
+			UT_ASSERT_EQ(pwrite(file, &byte, 1, 8192 + 2 * 8256 - 1), 1);
+		}
+		result = cluster_clog_storage_cold_step_v2(&job, &observed, output, sizeof(output));
+		if (fault == 3)
+			UT_ASSERT_EQ(ftruncate(file, 8192 + 2 * 8256 - 1), 0);
+		if (fault == 4) {
+			int original_fd = file;
+
+			reset(2); /* Same complete bytes and registration, different inode. */
+			UT_ASSERT_EQ(dup2(file, original_fd), original_fd);
+			close(file);
+			file = original_fd;
+		}
+		for (unsigned i = 1; i < 4 && result == CLUSTER_CLOG_COLD_MORE; i++)
+			result = cluster_clog_storage_cold_step_v2(&job, &observed, output, sizeof(output));
+		UT_ASSERT_EQ(result, CLUSTER_CLOG_COLD_FAILED);
+		refused_outputs();
+		close(file);
+	}
+}
+
+UT_TEST(cold_job_is_private_and_can_be_discarded_without_touching_the_fd)
+{
+	ClusterClogColdReadV2 job = {0};
+
+	reset(1);
+	UT_ASSERT(!cluster_clog_storage_cold_begin_v2(&job, file, &binding, 96));
+	UT_ASSERT_EQ(cluster_clog_storage_cold_step_v2(&job, &observed, output, sizeof(output)),
+				 CLUSTER_CLOG_COLD_FAILED);
+	UT_ASSERT(cluster_clog_storage_cold_begin_v2(&job, file, &binding, 64));
+	UT_ASSERT_EQ(cluster_clog_storage_cold_step_v2(&job, &observed, job.frame, sizeof(output)),
+				 CLUSTER_CLOG_COLD_FAILED);
+	UT_ASSERT_EQ(reads, 0);
+	UT_ASSERT(cluster_clog_storage_cold_begin_v2(&job, file, &binding, 64));
+	UT_ASSERT_EQ(cluster_clog_storage_cold_step_v2(&job, &observed, output, sizeof(output)),
+				 CLUSTER_CLOG_COLD_MORE);
+	memset(&job, 0, sizeof(job));
+	UT_ASSERT_EQ(cluster_clog_storage_cold_step_v2(&job, &observed, output, sizeof(output)),
+				 CLUSTER_CLOG_COLD_FAILED);
+	UT_ASSERT_EQ(reads, 1);
+	refused_outputs();
+	UT_ASSERT(read_page(64));
+	UT_ASSERT_EQ(reads, 4); /* The synchronous owner still uses three preads. */
+	close(file);
+}
+
 int
 main(void)
 {
-	UT_PLAN(9);
+	UT_PLAN(13);
 	UT_RUN(first_and_last_frame_use_framed_offsets);
 	UT_RUN(partly_extended_segment_keeps_existing_complete_pages);
 	UT_RUN(expected_identity_is_not_supplied_by_disk);
@@ -265,6 +396,10 @@ main(void)
 	UT_RUN(late_header_change_does_not_publish_early_payload);
 	UT_RUN(bad_arguments_and_aliases_refuse_before_io);
 	UT_RUN(unrelated_extension_keeps_complete_target_readable);
+	UT_RUN(cold_steps_cover_the_exact_frame_one_file_block_at_a_time);
+	UT_RUN(cold_io_failure_at_each_turn_publishes_nothing);
+	UT_RUN(cold_read_rechecks_binding_extent_frame_and_borrowed_inode);
+	UT_RUN(cold_job_is_private_and_can_be_discarded_without_touching_the_fd);
 	UT_DONE();
 	return ut_failed_count != 0;
 }
