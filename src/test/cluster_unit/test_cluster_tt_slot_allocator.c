@@ -1552,6 +1552,77 @@ inventory_page(PGAlignedBlock *page, const ClusterTTInventoryImageKey *key, Tran
 	UT_ASSERT(cluster_undo_segment_header_seal(page->data));
 }
 
+UT_TEST(test_inventory_original_recycle_horizon)
+{
+	ClusterTTInventoryImageKey key = inventory_key(1, 0);
+	ClusterTTInventoryImageKey other;
+	ClusterTTInventoryWrite write = { 0 };
+	PGAlignedBlock image;
+
+	inventory_start();
+	cluster_undo_segment_make_header_bytes(1, 1, image.data);
+	((UndoSegmentHeaderData *)image.data)->segment_state = SEGMENT_RECYCLABLE;
+	UT_ASSERT(cluster_undo_segment_header_seal(image.data));
+	cluster_tt_slot_note_gated_recycle_horizon(400);
+	UT_ASSERT(cluster_tt_inventory_begin(&key, &write));
+	UT_ASSERT(cluster_tt_inventory_finish(&write, &key, &image));
+	UT_ASSERT_EQ(cluster_tt_inventory_recycle_horizon(&key, 8, image.data), InvalidScn);
+
+	UT_ASSERT(cluster_tt_inventory_begin(&key, &write));
+	write.recycle_horizon = 100;
+	write.recycle_epoch = 8;
+	UT_ASSERT(cluster_tt_inventory_finish(&write, &key, &image));
+	UT_ASSERT_EQ(cluster_tt_inventory_recycle_horizon(&key, 8, image.data), 100);
+	UT_ASSERT_EQ(cluster_tt_inventory_recycle_horizon(&key, 9, image.data), InvalidScn);
+	for (int mismatch = 0; mismatch < 6; mismatch++) {
+		other = key;
+		switch (mismatch) {
+		case 0:
+			other.generation.value++;
+			break;
+		case 1:
+			other.file.inode++;
+			break;
+		case 2:
+			other.scope.startup_time++;
+			break;
+		case 3:
+			other.scope.cycle++;
+			break;
+		case 4:
+			other.scope.root = inventory_file_root(83, 1, 1);
+			break;
+		case 5:
+			other = inventory_key(2, 0);
+			break;
+		}
+		UT_ASSERT_EQ(cluster_tt_inventory_recycle_horizon(&other, 8, image.data), InvalidScn);
+	}
+	image.data[BLCKSZ - 1] ^= 1;
+	UT_ASSERT_EQ(cluster_tt_inventory_recycle_horizon(&key, 8, image.data), InvalidScn);
+	image.data[BLCKSZ - 1] ^= 1;
+	UT_ASSERT(cluster_tt_inventory_begin(&key, &write));
+	UT_ASSERT_EQ(cluster_tt_inventory_recycle_horizon(&key, 8, image.data), InvalidScn);
+	UT_ASSERT(!cluster_tt_inventory_finish(&write, NULL, NULL));
+	UT_ASSERT_EQ(cluster_tt_inventory_recycle_horizon(&key, 8, image.data), InvalidScn);
+	UT_ASSERT(cluster_tt_inventory_begin(&key, &write));
+	UT_ASSERT(cluster_tt_inventory_finish(&write, &key, &image));
+	UT_ASSERT_EQ(cluster_tt_inventory_recycle_horizon(&key, 8, image.data), InvalidScn);
+
+	/* Reattach the very same file in fresh shared memory. A later cycle
+	 * bound and an ordinary restaging cannot recreate the original note. */
+	UT_ASSERT(cluster_tt_inventory_begin(&key, &write));
+	write.recycle_horizon = 100;
+	write.recycle_epoch = 8;
+	UT_ASSERT(cluster_tt_inventory_finish(&write, &key, &image));
+	UT_ASSERT_EQ(cluster_tt_inventory_recycle_horizon(&key, 8, image.data), 100);
+	inventory_start();
+	cluster_tt_slot_note_gated_recycle_horizon(600);
+	UT_ASSERT(cluster_tt_inventory_begin(&key, &write));
+	UT_ASSERT(cluster_tt_inventory_finish(&write, &key, &image));
+	UT_ASSERT_EQ(cluster_tt_inventory_recycle_horizon(&key, 8, image.data), InvalidScn);
+}
+
 UT_TEST(test_inventory_old_image_survives_allocator_rollover)
 {
 	ClusterTTInventoryImageKey old = inventory_key(1, 0);
@@ -2298,7 +2369,7 @@ UT_TEST(test_capacity_real_tt_producers_and_noop)
 int
 main(void)
 {
-	UT_PLAN(78);
+	UT_PLAN(79);
 	UT_RUN(test_inventory_indexes_and_replaces_each_slot_layout);
 	UT_RUN(test_inventory_rejects_unqualified_slot_layouts);
 	UT_RUN(test_inventory_counts_within_descriptor_and_verifies_exact_file_slot);
@@ -2308,6 +2379,7 @@ main(void)
 	UT_RUN(test_inventory_xid_duplicates_survive_rollover_until_qualified_replacement);
 	UT_RUN(test_inventory_scope_comes_from_recovery_end);
 	UT_RUN(test_inventory_open_writer_and_old_cycle_cannot_supply_a_cut);
+	UT_RUN(test_inventory_original_recycle_horizon);
 	UT_RUN(test_inventory_old_image_survives_allocator_rollover);
 	UT_RUN(test_inventory_rebirth_replaces_only_a_qualified_image);
 	UT_RUN(test_inventory_overlap_error_and_unverified_bytes_stay_unknown);

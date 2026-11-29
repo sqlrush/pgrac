@@ -43,6 +43,9 @@ typedef struct ClusterTTInventoryWrite {
 	uint64 cycle;
 	uint64 sequence;
 	struct ClusterTTInventoryWrite *owner;
+	/* Set by the exclusive recycle owner at final publication only. */
+	SCN recycle_horizon;
+	uint64 recycle_epoch;
 } ClusterTTInventoryWrite;
 
 /* A live CURRENT owner carries the physical writer through its resident
@@ -83,7 +86,8 @@ extern void cluster_undo_block0_flush_sync_inventory(ClusterUndoBlock0Pin *pin,
 													 ClusterTTInventoryFlush *flush);
 extern bool cluster_undo_smgr_write_inventory_header(ClusterTTInventoryFlush *flush,
 													 const PGAlignedBlock *image);
-extern void cluster_undo_smgr_finish_inventory_header(ClusterTTInventoryFlush *flush,
+/* True only when the requalified full image was installed in the bank. */
+extern bool cluster_undo_smgr_finish_inventory_header(ClusterTTInventoryFlush *flush,
 													  const ClusterUndoBlock0ResolvedRoot *root,
 													  const ClusterUndoBlock0Generation *generation,
 													  const PGAlignedBlock *resident);
@@ -133,6 +137,11 @@ typedef struct ClusterTTInventoryDirectory {
 	uint64 device;
 	uint64 inode;
 } ClusterTTInventoryDirectory;
+
+/* Under the original CURRENT owner, match its fully validated disk predecessor
+ * to the exact image published with a note in this startup and member epoch. */
+extern SCN cluster_tt_inventory_recycle_horizon(const ClusterTTInventoryImageKey *key, uint64 epoch,
+												const char image[BLCKSZ]);
 
 /* Sample the sequence before lookup; pass NULL if absence was not verified. */
 extern uint64 cluster_tt_inventory_address_sequence(const ClusterTTInventoryScope *scope,

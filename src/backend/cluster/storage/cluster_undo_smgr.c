@@ -98,19 +98,22 @@ header_inventory_registered(const ClusterTTInventoryFlush *writer)
 		   && !dlist_node_is_detached(&writer->registration);
 }
 
-static void
+static bool
 header_inventory_retire(ClusterTTInventoryFlush *writer, const ClusterTTInventoryImageKey *key,
 						const PGAlignedBlock *image)
 {
+	bool published = false;
+
 	if (header_inventory_registered(writer)) {
 		int saved_errno = errno;
 
-		cluster_tt_inventory_finish(&writer->write, key, image);
+		published = cluster_tt_inventory_finish(&writer->write, key, image);
 		dlist_delete_thoroughly(&writer->registration);
 		writer->slot_patch = NULL;
 		writer->written = false;
 		errno = saved_errno;
 	}
+	return published;
 }
 
 static void
@@ -1023,7 +1026,7 @@ header_inventory_recheck_file(const ClusterTTInventoryFlush *flush, ClusterTTInv
 		   == HEADER_FILE_MATCH;
 }
 
-void
+bool
 cluster_undo_smgr_finish_inventory_header(ClusterTTInventoryFlush *flush,
 										  const ClusterUndoBlock0ResolvedRoot *root,
 										  const ClusterUndoBlock0Generation *generation,
@@ -1031,18 +1034,20 @@ cluster_undo_smgr_finish_inventory_header(ClusterTTInventoryFlush *flush,
 {
 	ClusterTTInventoryImageKey final;
 	int saved_errno = errno;
+	bool published = false;
 
 	if (!header_inventory_registered(flush))
-		return;
+		return false;
 	final = flush->write.expected;
 	if (flush->written && root != NULL && generation != NULL && resident != NULL
 		&& cluster_tt_inventory_local_scope(root, &final.scope)
 		&& header_inventory_recheck_file(flush, &final, resident)) {
 		final.generation = *generation;
-		header_inventory_retire(flush, &final, resident);
+		published = header_inventory_retire(flush, &final, resident);
 	} else
 		header_inventory_end(flush);
 	errno = saved_errno;
+	return published;
 }
 
 /*

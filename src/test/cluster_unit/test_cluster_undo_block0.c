@@ -366,14 +366,14 @@ cluster_undo_smgr_provision_inventory_publish(ClusterUndoPathIntent intent pg_at
 	return smgr_publish_result;
 }
 
-void
+bool
 cluster_undo_smgr_finish_inventory_header(ClusterTTInventoryFlush *owner,
 										  const ClusterUndoBlock0ResolvedRoot *root,
 										  const ClusterUndoBlock0Generation *generation,
 										  const PGAlignedBlock *page)
 {
 	if (provision_writer == NULL)
-		return;
+		return false;
 	UT_ASSERT(provision_writer == owner);
 	UT_ASSERT(root == NULL && generation == NULL && page == NULL);
 	if (observed_provision_pin != NULL)
@@ -381,6 +381,7 @@ cluster_undo_smgr_finish_inventory_header(ClusterTTInventoryFlush *owner,
 					 smgr_publish_result != CLUSTER_UNDO_SMGR_PUBLISH_IO_ERROR);
 	provision_writer = NULL;
 	provision_finished = true;
+	return false;
 }
 
 bool

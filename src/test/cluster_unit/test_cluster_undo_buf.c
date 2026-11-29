@@ -151,13 +151,14 @@ cluster_undo_smgr_provision_inventory_publish(ClusterUndoPathIntent intent pg_at
 	return CLUSTER_UNDO_SMGR_PUBLISH_IO_ERROR;
 }
 
-void
+bool
 cluster_undo_smgr_finish_inventory_header(
 	ClusterTTInventoryFlush *owner, const ClusterUndoBlock0ResolvedRoot *root pg_attribute_unused(),
 	const ClusterUndoBlock0Generation *generation pg_attribute_unused(),
 	const PGAlignedBlock *page pg_attribute_unused())
 {
 	UT_ASSERT_NULL(owner->write.owner);
+	return false;
 }
 
 bool
@@ -1054,6 +1055,7 @@ UT_TEST(test_undo_buf_remote_evidence_hold_under_peers)
 int
 main(void)
 {
+	UT_PLAN(18);
 	UT_RUN(test_undo_buf_writeback_gated_off);
 	UT_RUN(test_undo_buf_writeback_gate_truth_table);
 	UT_RUN(test_undo_buf_invalidate_segment);
@@ -1073,4 +1075,5 @@ main(void)
 	UT_RUN(test_undo_buf_remote_evidence_hold_under_peers);
 	UT_RUN(test_undo_buf_dirty_evict_flushes_before_reuse);
 	UT_DONE();
+	return ut_failed_count == 0 ? 0 : 1;
 }

@@ -125,6 +125,8 @@ typedef struct ClusterTTSlotAllocPerSegment {
 typedef struct ClusterTTInventorySegment {
 	ClusterTTInventoryImageKey key;
 	uint64 last_begin;
+	SCN recycle_horizon; /* belongs only to this staged image */
+	uint64 recycle_epoch;
 	uint64 indexed_namespace; /* zero until the first qualified image */
 	uint32 writers;
 	uint8 slot_bytes; /* layout of the indexed page, retained while dirty */
@@ -2006,6 +2008,7 @@ inventory_dirty_segment(ClusterTTInventoryBank *bank, int index)
 	if (segment->staged)
 		bank->dirty_indexed++;
 	segment->staged = false;
+	segment->recycle_horizon = InvalidScn;
 	inventory_set_covered(bank, index, false);
 }
 
@@ -2077,6 +2080,8 @@ cluster_tt_inventory_begin(const ClusterTTInventoryImageKey *expected,
 	write->expected = *expected;
 	write->startup_time = PgStartTime;
 	write->cycle = cycle;
+	write->recycle_horizon = InvalidScn;
+	write->recycle_epoch = 0;
 	write->owner = write;
 	LWLockRelease(&bank->lock);
 	return true;
@@ -2125,6 +2130,13 @@ cluster_tt_inventory_finish(ClusterTTInventoryWrite *write, const ClusterTTInven
 					  && inventory_same_key(&segment->key, key);
 	if (publish)
 		publish = inventory_install_image(bank, index, namespace_id, key, image, stride);
+	if (publish && cluster_undo_retention_scn_is_finite(write->recycle_horizon)
+		&& ((const UndoSegmentHeaderData *)image->data)->segment_state == SEGMENT_RECYCLABLE) {
+		/* Only the marking owner, or a repair carrying its original note,
+		 * supplies this value. An ordinary writer and a cold read supply none. */
+		segment->recycle_horizon = write->recycle_horizon;
+		segment->recycle_epoch = write->recycle_epoch;
+	}
 	if (publish && retain_coverage)
 		inventory_set_covered(bank, index, true);
 	segment->writers--;
@@ -2134,6 +2146,29 @@ cluster_tt_inventory_finish(ClusterTTInventoryWrite *write, const ClusterTTInven
 	LWLockRelease(&bank->lock);
 	memset(write, 0, sizeof(*write));
 	return publish;
+}
+
+SCN
+cluster_tt_inventory_recycle_horizon(const ClusterTTInventoryImageKey *key, uint64 epoch,
+									 const char image[BLCKSZ])
+{
+	ClusterTTInventoryBank *bank = TTInventory;
+	const ClusterTTInventorySegment *segment;
+	SCN horizon = InvalidScn;
+	int index;
+
+	if (image == NULL || inventory_key_namespace(key) == 0)
+		return InvalidScn;
+	index = inventory_segment_index(key->segment_id);
+	segment = &bank->segments[index];
+	LWLockAcquire(&bank->lock, LW_SHARED);
+	if (segment->staged && segment->writers == 0 && bank->sequence < UINT64_MAX - 1
+		&& cluster_undo_retention_scn_is_finite(segment->recycle_horizon)
+		&& segment->recycle_epoch == epoch && inventory_same_key(&segment->key, key)
+		&& memcmp(bank->pages[index].data, image, BLCKSZ) == 0)
+		horizon = segment->recycle_horizon;
+	LWLockRelease(&bank->lock);
+	return horizon;
 }
 
 /* Take q before pathname lookup. The lookup can race a complete publication,

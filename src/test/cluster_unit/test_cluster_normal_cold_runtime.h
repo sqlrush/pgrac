@@ -217,7 +217,7 @@ cluster_undo_smgr_provision_inventory_publish(ClusterUndoPathIntent intent pg_at
 	abort();
 }
 
-void
+bool
 cluster_undo_smgr_finish_inventory_header(
 	ClusterTTInventoryFlush *owner, const ClusterUndoBlock0ResolvedRoot *root pg_attribute_unused(),
 	const ClusterUndoBlock0Generation *generation pg_attribute_unused(),
@@ -225,6 +225,7 @@ cluster_undo_smgr_finish_inventory_header(
 {
 	if (owner->write.owner != NULL)
 		abort();
+	return false;
 }
 
 bool

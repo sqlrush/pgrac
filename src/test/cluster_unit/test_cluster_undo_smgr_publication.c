@@ -2536,7 +2536,13 @@ UT_TEST(test_owner_flush_stages_only_the_durable_requalified_file)
 	fd = open(path, O_RDWR);
 	UT_ASSERT(fd >= 0);
 	successor = original_header;
-	((UndoSegmentHeaderData *)successor.data)->tt_slots[0].xid = 702;
+	((UndoSegmentHeaderData *)successor.data)->segment_state = SEGMENT_RECYCLABLE;
+	((UndoSegmentHeaderData *)successor.data)->tt_slots[0]
+		= (TTSlot){ .xid = 702,
+					.status = TT_SLOT_COMMITTED,
+					.wrap = 1,
+					.commit_scn = 10,
+					.flags = TT_SLOT_FLAG_CTRC_RELEASE_PROVEN };
 	UT_ASSERT(cluster_undo_segment_header_seal(successor.data));
 	replacement = original_header;
 	((UndoSegmentHeaderData *)replacement.data)->tt_slots[1].xid = 704;
@@ -2586,9 +2592,15 @@ UT_TEST(test_owner_flush_stages_only_the_durable_requalified_file)
 			fd_exit_callback(1, fd_exit_arg);
 			UT_ASSERT_NULL(flush.write.owner);
 		}
+		/* The owner supplies its original note only at the final publication. */
+		flush.write.recycle_horizon = 100;
+		flush.write.recycle_epoch = 8;
 		shared_route_available = scenario != ROUTE_WITHDRAWN;
-		cluster_undo_smgr_finish_inventory_header(&flush, &root, &final, &successor);
+		UT_ASSERT_EQ(cluster_undo_smgr_finish_inventory_header(&flush, &root, &final, &successor),
+					 scenario == MATCH);
 		shared_route_available = true;
+		UT_ASSERT_EQ(cluster_tt_inventory_recycle_horizon(&observed_key, 8, disk.data),
+					 scenario == MATCH ? 100 : InvalidScn);
 		cluster_undo_smgr_finish_inventory_header(&flush, NULL, NULL, NULL);
 		UT_ASSERT_EQ(cluster_tt_inventory_candidate(&observed_key, 0, 702, &slot, &sequence),
 					 scenario == MATCH);
