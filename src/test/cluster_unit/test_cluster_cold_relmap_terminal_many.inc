@@ -568,9 +568,15 @@ terminal_mixed_foreign_side(void)
 	UT_ASSERT_EQ(rf_side_online_plan_seal_v1(mixed_foreign_side), RF_PAGE_PROOF_DETAIL_OK);
 }
 
-UT_TEST(test_mixed_origin_terminal_batch)
+static void
+terminal_mixed_batch(bool foreign_commits)
 {
+	const unsigned own_index = foreign_commits ? 0 : 1;
+	const XidStatus foreign_status = foreign_commits ? TRANSACTION_STATUS_COMMITTED : TRANSACTION_STATUS_ABORTED;
+
 	for (unsigned missing = 0; missing < 2; ++missing) {
+		bool short_at_capture = missing && !foreign_commits;
+		bool short_at_grant = missing && foreign_commits;
 		ColdRelmapInput *foreign, *own;
 		ClusterColdRelmapDebtPageV2 *page = calloc(1, sizeof(*page));
 		ClusterColdNativeRegistryV2 registry = {0};
@@ -578,18 +584,20 @@ UT_TEST(test_mixed_origin_terminal_batch)
 		ClusterRecoveryFileIdentityV2 files[2];
 		char dir[MAXPGPATH], path[MAXPGPATH];
 		uint8 bytes[2][CLUSTER_RELMAP_FILE_SIZE_V2];
+		struct stat before[2][2];
 		int fd;
 		bool captured;
 		founder_wal = mixed_terminal_wal = true;
 		managed_namespace_index = 1;
 		managed_wal_birth = 91;
 		cold_cohort_shape = COLD_COHORT_FOUNDER_FOREIGN_EMPTY;
-		terminal_many_setup(2, false);
+		terminal_many_setup(2, foreign_commits);
 		terminal_managed_cohort();
 		terminal_mixed_foreign_side();
 		terminal_typed.side_plans[1] = mixed_foreign_side;
-		foreign = &terminal_many_inputs[0];
-		own = &terminal_many_inputs[1];
+		foreign = &terminal_many_inputs[1 - own_index];
+		own = &terminal_many_inputs[own_index];
+		*own = terminal_many_inputs[1];
 		*foreign = *own;
 		foreign->input.participant = foreign->input.frame.participant = 1;
 		foreign->input.staged = mixed_foreign_image;
@@ -627,20 +635,33 @@ UT_TEST(test_mixed_origin_terminal_batch)
 					test_root, clean.identity.dbid, copy ? ".bak" : "");
 				fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
 				UT_ASSERT(fd >= 0 && write(fd, bytes[i], sizeof(bytes[i])) == sizeof(bytes[i]));
+				UT_ASSERT_EQ(fstat(fd, &before[i][copy]), 0);
 				UT_ASSERT_EQ(close(fd), 0);
 			}
 		}
 		cluster_node_id = 0;
 		test_relmap_native_clog_founder(true);
-		test_relmap_native_clog_peer(true, mixed_foreign_image.pending_owner.node);
-		if (missing) test_relmap_native_clog_fault(2, 0);
-		terminal_exclusive_grants = 0;
+		test_relmap_native_clog_peer(true, mixed_foreign_image.pending_owner.node, foreign_status);
+		if (short_at_capture)
+			test_relmap_native_clog_fault(2, 0);
+		/* In this order the founder abort already matches both files.
+		 * The second grant is for the first row that must physically write. */
+		truncate_founder_at_grant = short_at_grant ? 2 : 0;
+		physical_checks_under_x = 0;
+		terminal_exclusive_grants = syncs_at_second_grant = 0;
 		captured = cluster_cold_relmap_pending_terminal_capture_v1(&terminal_typed, terminal_fence);
 		UT_ASSERT_EQ(captured, !missing);
+		if (foreign_commits)
+			UT_ASSERT_EQ(cold_native_syncs > syncs_at_second_grant, !missing);
+		UT_ASSERT_EQ(physical_checks_under_x, 0);
+		UT_ASSERT(!retained_mapping_shared);
+		UT_ASSERT_EQ(truncate_founder_at_grant, 0);
 		if (captured) {
 			UT_ASSERT(terminal_many_leave());
 			UT_ASSERT(cluster_cold_relmap_pending_debt_page_v2(terminal_start, 0, page));
 			UT_ASSERT_EQ(page->count, 2);
+			UT_ASSERT_EQ(page->entries[own_index].frame.participant, 0);
+			UT_ASSERT_EQ(page->entries[1 - own_index].frame.participant, 1);
 			UT_ASSERT_EQ(page->entries[0].terminal.status, TRANSACTION_STATUS_ABORTED);
 			UT_ASSERT_EQ(page->entries[1].terminal.status, TRANSACTION_STATUS_COMMITTED);
 			UT_ASSERT_EQ(page->entries[0].after, RELMAP_CUT_OLD_OLD);
@@ -649,22 +670,27 @@ UT_TEST(test_mixed_origin_terminal_batch)
 		} else if (missing) {
 			UT_ASSERT(terminal_plan.relmap_failed && !terminal_pins.transferred);
 			UT_ASSERT(!terminal_pins.attempted[0] && !terminal_pins.attempted[1]);
-			UT_ASSERT_EQ(terminal_exclusive_grants, 0);
-			UT_ASSERT_EQ(test_relmap_native_clog_stats().open_fds, 1);
+			UT_ASSERT_EQ(terminal_exclusive_grants, short_at_capture ? 0 : 2);
+			UT_ASSERT_EQ(test_relmap_native_clog_stats().open_fds, short_at_capture ? 1 : 2);
+			UT_ASSERT(terminal_plan.relmap_terminal_attempted && terminal_plan.relmap_recovery == &terminal_pins);
+			UT_ASSERT_EQ(terminal_pins.count, 2);
 			UT_ASSERT(!cluster_cold_relmap_pending_terminal_capture_v1(&terminal_typed, terminal_fence));
 			for (unsigned i = 0; i < 2; ++i) for (unsigned copy = 0; copy < 2; ++copy) {
 				uint8 disk[CLUSTER_RELMAP_FILE_SIZE_V2];
+				struct stat after;
 				snprintf(path, sizeof(path), "%s/base/%u/pgrac_relmap_authority%s",
 					test_root, files[i].database_oid, copy ? ".bak" : "");
 				fd = open(path, O_RDONLY);
 				UT_ASSERT(fd >= 0 && read(fd, disk, sizeof(disk)) == sizeof(disk));
+				UT_ASSERT_EQ(fstat(fd, &after), 0);
+				UT_ASSERT(before[i][copy].st_dev == after.st_dev && before[i][copy].st_ino == after.st_ino);
 				UT_ASSERT_EQ(close(fd), 0);
 				UT_ASSERT(memcmp(bytes[i], disk, sizeof(disk)) == 0);
 			}
 		}
 		UT_ASSERT(!terminal_typed.source_drained[0]);
 		cold_relmap_terminal_cleanup(&terminal_plan);
-		test_relmap_native_clog_peer(false, mixed_foreign_image.pending_owner.node);
+		test_relmap_native_clog_peer(false, mixed_foreign_image.pending_owner.node, foreign_status);
 		test_relmap_native_clog_founder(false);
 		cluster_node_id = 1;
 		for (unsigned copy = 0; copy < 2; ++copy) {
@@ -678,6 +704,16 @@ UT_TEST(test_mixed_origin_terminal_batch)
 		free(page);
 		mixed_terminal_wal = founder_wal = false;
 	}
+}
+
+UT_TEST(test_mixed_origin_terminal_batch)
+{
+	terminal_mixed_batch(false);
+}
+
+UT_TEST(test_mixed_terminal_founder_lost_at_foreign_write)
+{
+	terminal_mixed_batch(true);
 }
 
 UT_TEST(test_start_managed_debt_pages_bind_the_whole_batch)

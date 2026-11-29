@@ -1292,12 +1292,22 @@ typedef struct RelmapFinishProof {
 	RelmapTerminalWitness witness;
 } RelmapFinishProof;
 
-/* Called between the physical installs. Only process-local originals and
- * the retained CLOG descriptor/mutation generation may be checked here. */
+/* Each row owns its original descriptor. This check uses fstat and the
+ * existing mutation observation only, including under RelationMappingLock. */
 static bool
-relmap_finish_current(void *arg)
+relmap_terminal_fds_current(const ColdRelmapTerminal *receipt)
 {
-	const RelmapFinishProof *proof = arg;
+	for (uint32 i = 0; i < receipt->count; ++i)
+		if (!cluster_clog_native_terminal_current_v1(receipt->entries[i].native.held))
+			return false;
+	return true;
+}
+
+/* Under the mapping lock use only the original in-process witnesses and
+ * held descriptors. Physical source selection belongs before the grant. */
+static bool
+relmap_finish_bound(const RelmapFinishProof *proof)
+{
 	const ColdRelmapTerminal *receipt = proof->receipt;
 	const ColdRelmapTerminalEntry *entry = proof->entry;
 	const ClusterColdRelmapInputV1 *input = &entry->input.input;
@@ -1309,8 +1319,26 @@ relmap_finish_current(void *arg)
 		&& receipt->typed->refusal == CLUSTER_COLD_OK && receipt->pins == receipt->plan->relmap_recovery
 		&& receipt->pins != NULL && relmap_entry_pin(receipt->plan, &entry->input, true)
 		&& entry->native.terminal.top_full_xid == input->staged.pending_owner.top_full_xid
-		&& !memcmp(&entry->native.selected.source, &input->source, sizeof(input->source))
-		&& cluster_clog_native_terminal_current_v1(entry->native.held);
+		&& !memcmp(&entry->native.selected.source, &input->source, sizeof(input->source));
+}
+
+static bool
+relmap_finish_current(void *arg)
+{
+	const RelmapFinishProof *proof = arg;
+
+	return relmap_finish_bound(proof) && cluster_clog_native_terminal_current_v1(proof->entry->native.held);
+}
+
+/* A modifying row may have waited for MappingLock after the whole-batch
+ * preflight. Use the same held set at the installer's mutation boundaries,
+ * even for rows whose pair was already settled. */
+static bool
+relmap_finish_write_current(void *arg)
+{
+	const RelmapFinishProof *proof = arg;
+
+	return relmap_finish_bound(proof) && relmap_terminal_fds_current(proof->receipt);
 }
 
 static bool
@@ -1355,7 +1383,8 @@ relmap_settle_cuts(ColdRelmapTerminal *receipt, struct ClusterRecoveryFencePlan 
 	for (uint32 i = 0; i < receipt->count; ++i) {
 		ColdRelmapTerminalEntry *entry = &receipt->entries[i];
 		const ClusterColdRelmapInputV1 *input = &entry->input.input;
-		XidStatus status = entry->native.terminal.status;
+		ClusterRelmapDiskCut target = entry->native.terminal.status == TRANSACTION_STATUS_COMMITTED
+			? RELMAP_CUT_NEW_NEW : RELMAP_CUT_OLD_OLD;
 		RelmapFinishProof proof = {receipt, entry};
 		bool acquired, ok;
 		if (entry->input.cut == RELMAP_CUT_STAGE_STAGE)
@@ -1368,7 +1397,8 @@ relmap_settle_cuts(ColdRelmapTerminal *receipt, struct ClusterRecoveryFencePlan 
 			ok = relmap_input_bound(receipt->typed, input)
 				&& cold_relmap_write_sources_current(receipt->typed, fence)
 				&& cluster_relmap_recovery_finish_cut(&input->file_identity, &input->staged,
-				entry->input.cut, &entry->native.terminal, relmap_finish_current, &proof);
+					entry->input.cut, &entry->native.terminal,
+					entry->input.cut == target ? relmap_finish_current : relmap_finish_write_current, &proof);
 		}
 		PG_CATCH();
 		{
@@ -1380,7 +1410,7 @@ relmap_settle_cuts(ColdRelmapTerminal *receipt, struct ClusterRecoveryFencePlan 
 		LWLockRelease(RelationMappingLock);
 		if (!ok || !relmap_current(receipt->typed, fence, input) || !relmap_finish_current(&proof))
 			return false;
-		entry->input.settled = status == TRANSACTION_STATUS_COMMITTED ? RELMAP_CUT_NEW_NEW : RELMAP_CUT_OLD_OLD;
+		entry->input.settled = target;
 		receipt->plan->relmap_inputs[i].settled = entry->input.settled;
 	}
 	for (uint32 i = 0; i < receipt->count; ++i)
@@ -1502,9 +1532,7 @@ relmap_terminal_capture(ClusterColdTypedV1 *typed,
 				&& relmap_current(typed, fence, input) && relmap_terminal_inputs(receipt);
 		}
 		ok = ok && relmap_settle_cuts(receipt, fence) && relmap_terminal_digest(receipt);
-		for (uint32 i = 0; i < count && ok; ++i)
-			ok = cluster_clog_native_terminal_current_v1(receipt->entries[i].native.held);
-		ok = ok && relmap_terminal_inputs(receipt);
+		ok = ok && relmap_terminal_fds_current(receipt) && relmap_terminal_inputs(receipt);
 		if (ok) {
 			receipt->sealed = true; receipt->failed = false;
 			plan->relmap_failed = false;
@@ -1619,12 +1647,8 @@ relmap_terminal_recheck(const struct ClusterRecoveryStartV1 *start,
 			ForEachLWLockHeldByMe(relmap_recheck_held_lock, &held);
 			if (held || MyBackendType != B_STARTUP || RecoveryInProgress() || CritSectionCount != 0)
 				break;
-			ok = relmap_terminal_start(receipt, start, &owner);
-			for (uint32 i = 0; i < receipt->count && ok; ++i)
-				ok = cluster_clog_native_terminal_current_v1(receipt->entries[i].native.held);
-			ok = ok && relmap_terminal_start(receipt, start, &owner);
-			for (uint32 i = 0; i < receipt->count && ok; ++i)
-				ok = cluster_clog_native_terminal_current_v1(receipt->entries[i].native.held);
+			ok = relmap_terminal_start(receipt, start, &owner) && relmap_terminal_fds_current(receipt)
+				&& relmap_terminal_start(receipt, start, &owner) && relmap_terminal_fds_current(receipt);
 			if (!ok) break;
 			if (mode == RELMAP_TERMINAL_DEBT_PAGE) {
 				ok = relmap_terminal_debt_page(receipt, offset, output);

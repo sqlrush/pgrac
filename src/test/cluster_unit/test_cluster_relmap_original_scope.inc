@@ -19,7 +19,7 @@ cold_original_terminal_payload(bool aborted, uint16 thread, uint8 *out)
 	TimestampTz timestamp = 123;
 	xl_xact_xinfo info = { .xinfo = XACT_XINFO_HAS_SCN };
 	xl_xact_scn scn = { .scn = 12345 };
-	xl_xact_tt_commit tt = { .segment_id = 1,
+	xl_xact_tt_commit tt = { .segment_id = (thread - 1) * CLUSTER_UNDO_SEGS_PER_INSTANCE + 1,
 							 .segment_generation = 11,
 							 .xid = 99,
 							 .slot_offset = 4,

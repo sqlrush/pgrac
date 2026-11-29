@@ -26,14 +26,20 @@ bool cluster_clog_native_terminal_current_v1(ClusterClogNativeBaseHandleV1 *held
 
 static bool terminal_current, revoke_on_finish_grant;
 static ClusterRelmapRecoveryPins *attempt_on_finish_grant;
-static unsigned terminal_exclusive_grants;
+static unsigned terminal_exclusive_grants, truncate_founder_at_grant, syncs_at_second_grant;
 int terminal_holdoff;
 bool terminal_lock_acquire(LWLock *lock, LWLockMode mode);
 void terminal_lock_release(LWLock *lock);
 bool terminal_lock_acquire(LWLock *lock, LWLockMode mode)
 {
 	UT_ASSERT(managed_namespace_index && lock == RelationMappingLock && (mode == LW_SHARED || mode == LW_EXCLUSIVE) && !retained_mapping_shared);
-	if (mode == LW_EXCLUSIVE) ++terminal_exclusive_grants;
+	if (mode == LW_EXCLUSIVE && ++terminal_exclusive_grants == 2)
+		syncs_at_second_grant = cold_native_syncs;
+	if (mode == LW_EXCLUSIVE && terminal_exclusive_grants == truncate_founder_at_grant) {
+		UT_ASSERT_EQ(test_relmap_native_clog_stats().open_fds, 2);
+		test_relmap_native_clog_fault(2, 0);
+		truncate_founder_at_grant = 0;
+	}
 	if (mode == LW_EXCLUSIVE && revoke_on_finish_grant) terminal_current = false;
 	if (mode == LW_EXCLUSIVE && attempt_on_finish_grant)
 		UT_ASSERT(cluster_relmap_recovery_stage_start(attempt_on_finish_grant,
@@ -875,13 +881,15 @@ int main(int argc, char **argv)
 {
 	test_program_path = argv[0]; setup_fixture();
 	if (argc > 1 && strcmp(argv[1], "founder") == 0) {
-		UT_PLAN(2);
+		UT_PLAN(3);
+		UT_RUN(test_mixed_terminal_founder_lost_at_foreign_write);
 		UT_RUN(test_mixed_origin_terminal_batch);
 		UT_RUN(test_founder_managed_terminal);
 		UT_DONE(); return ut_failed_count != 0;
 	}
 #ifdef TEST_TERMINAL_REAL_START
-	UT_PLAN(28);
+	UT_PLAN(29);
+	UT_RUN(test_mixed_terminal_founder_lost_at_foreign_write);
 	UT_RUN(test_mixed_origin_terminal_batch);
 	UT_RUN(test_founder_managed_terminal);
 	UT_RUN(test_start_debt_page_refuses_unclassified_pending);
@@ -942,7 +950,8 @@ int main(int argc, char **argv)
 		UT_RUN(test_terminal_many_partial_capture_error_keeps_all_debt);
 		UT_DONE(); return ut_failed_count != 0;
 	}
-	UT_PLAN(39);
+	UT_PLAN(40);
+	UT_RUN(test_mixed_terminal_founder_lost_at_foreign_write);
 	UT_RUN(test_mixed_origin_terminal_batch);
 	UT_RUN(test_founder_managed_terminal);
 	UT_RUN(test_start_debt_page_refuses_unclassified_pending);

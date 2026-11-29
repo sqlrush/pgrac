@@ -83,9 +83,9 @@ relmap_native_apply_fault(void)
 	}
 }
 
-/* The second WAL stream aborts xid 99 in its own physical segment. */
+/* The second WAL stream has its own physical CLOG for xid 99. */
 void
-test_relmap_native_clog_peer(bool create, int origin)
+test_relmap_native_clog_peer(bool create, int origin, XidStatus status)
 {
 	char parent[MAXPGPATH], dir[MAXPGPATH], path[MAXPGPATH];
 	snprintf(parent, sizeof(parent), "%s/native_side/origin_%d", fixture_root, origin);
@@ -94,7 +94,7 @@ test_relmap_native_clog_peer(bool create, int origin)
 	if (create) {
 		PGAlignedBlock page = {0};
 		int fd;
-		page.data[TransactionIdToByte(99)] = (char)(TRANSACTION_STATUS_ABORTED << (TransactionIdToBIndex(99) * CLOG_BITS_PER_XACT));
+		page.data[TransactionIdToByte(99)] = (char)(status << (TransactionIdToBIndex(99) * CLOG_BITS_PER_XACT));
 		UT_ASSERT_EQ(mkdir(parent, 0700), 0);
 		UT_ASSERT_EQ(mkdir(dir, 0700), 0);
 		fd = open(path, O_CREAT | O_WRONLY | O_EXCL, 0600);
