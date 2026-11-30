@@ -553,8 +553,9 @@ cluster_undo_segment_recycle_redo_decide(uint32 disk_generation, uint8 disk_stat
  *     disk gen >  new_generation -> stale skip (later reuse durable);
  *     disk gen <  old_generation -> PANIC (earlier REUSE replays must
  *                                   have aligned; lost-write corruption);
- *     otherwise (== old / == new / unreadable-fresh) -> APPLY image
- *     (idempotent; also repairs torn block-0 writes).
+ *     old generation or confirmed empty file -> validate and apply image;
+ *     new generation -> preserve verified page progress, or repair an
+ *                       identifiable torn fresh header from the WAL image.
  */
 typedef struct xl_undo_segment_reuse {
 	uint32 segment_id;
@@ -573,6 +574,8 @@ typedef enum ClusterUndoSegReuseRedo {
 	CLUSTER_SEGREUSE_REDO_BAD_GENERATION = 2
 } ClusterUndoSegReuseRedo;
 
+/* Generation ordering only. APPLY still requires validating the physical
+ * predecessor, including whether the new generation is already present. */
 static inline ClusterUndoSegReuseRedo
 cluster_undo_segment_reuse_redo_decide(bool has_predecessor, uint32 disk_generation,
 									   const xl_undo_segment_reuse *rec)

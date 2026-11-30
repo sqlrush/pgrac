@@ -273,13 +273,15 @@ apply_record(uint8 opcode, void *data, uint32 length)
 	record.main_data = data;
 	record.main_data_len = length;
 	reader.record = &record;
+	reader.EndRecPtr = UINT64_C(0x2000);
 	if (!cluster_undo_decode(&reader, &decoded) || !cluster_undo_preflight(&decoded)) {
 		if (expect_panic)
 			longjmp(panic_jump, 1);
 		abort();
 	}
 	cluster_undo_redo_segment_lifecycle(
-		&decoded, decoded.has_payload ? (const uint8 *)data + decoded.payload_offset : NULL);
+		&decoded, decoded.has_payload ? (const uint8 *)data + decoded.payload_offset : NULL,
+		reader.EndRecPtr);
 }
 
 UT_TEST(test_private_tt_header_sequence_and_unrelated_bytes)
@@ -762,6 +764,205 @@ try_replay_record(uint8 opcode, void *payload, uint32 length)
 	return accepted;
 }
 
+typedef struct ReuseWalFixture {
+	xl_undo_segment_reuse record;
+	char image[BLCKSZ];
+} ReuseWalFixture;
+
+static void
+init_reuse_fixture(ReuseWalFixture *wal)
+{
+	PGAlignedBlock image;
+
+	wal->record = (xl_undo_segment_reuse){ .segment_id = 513, .instance = 3,
+										.old_generation = 8, .new_generation = 9 };
+	cluster_undo_segment_make_header_bytes(513, 3, image.data);
+	((UndoSegmentHeaderData *)image.data)->wrap_count = 9;
+	memcpy(wal->image, image.data, BLCKSZ);
+	cluster_undo_segment_make_header_bytes(513, 3, disk.data);
+	((UndoSegmentHeaderData *)disk.data)->wrap_count = 8;
+	UT_ASSERT(cluster_undo_segment_header_seal(disk.data));
+	reset_io();
+}
+
+/* Run both real TT transitions and model a completed block-zero write. */
+static void
+replay_abort_and_head(XLogRecPtr persisted_lsn)
+{
+	ClusterUndoDecoded op = { .kind = CLUSTER_UNDO_KIND_TT_ABORT, .opcode = XLOG_UNDO_TT_SLOT_ABORT,
+							  .instance = 3, .segment_id = 513, .slot_offset = 4, .wrap = 2, .xid = 701 };
+
+	UT_ASSERT_EQ(cluster_undo_prepare_header_v1(&op, NULL, 0, disk.data, disk.data),
+				 CLUSTER_UNDO_HEADER_APPLY);
+	op.kind = CLUSTER_UNDO_KIND_TT_SET_HEAD;
+	op.opcode = XLOG_UNDO_TT_SLOT_SET_HEAD;
+	op.first_undo_block = uba_encode(513, 2, 4, 48);
+	UT_ASSERT_EQ(cluster_undo_prepare_header_v1(&op, NULL, 0, disk.data, disk.data),
+				 CLUSTER_UNDO_HEADER_APPLY);
+	PageSetLSNPreserveOrigin(disk.data, persisted_lsn);
+	if (!XLogRecPtrIsInvalid(persisted_lsn))
+		UT_ASSERT(PageSetLSNOrigin(disk.data, 2));
+	UT_ASSERT(cluster_undo_segment_header_seal(disk.data));
+	durable = disk;
+}
+
+UT_TEST(test_repeat_reuse_preserves_new_generation_after_abort_and_set_head)
+{
+	const XLogRecPtr lsns[] = { 0x2200, 0x2000, InvalidXLogRecPtr };
+	ReuseWalFixture wal;
+
+	for (unsigned i = 0; i < lengthof(lsns); i++) {
+		PGAlignedBlock saved;
+
+		init_reuse_fixture(&wal);
+		apply_record(XLOG_UNDO_SEGMENT_REUSE, &wal, sizeof(wal));
+		UT_ASSERT_EQ(applies, 1);
+		replay_abort_and_head(lsns[i]);
+		saved = durable;
+		fixture_power_loss();
+		reset_io();
+		UT_ASSERT(try_replay_record(XLOG_UNDO_SEGMENT_REUSE, &wal, sizeof(wal)));
+		UT_ASSERT_EQ(writes + extends + applies, 0);
+		UT_ASSERT_EQ(skips, 1);
+		UT_ASSERT_EQ(memcmp(disk.data, saved.data, BLCKSZ), 0);
+		UT_ASSERT_EQ(header_unlocks, 1);
+		UT_ASSERT_EQ(closes, 1);
+		replay_abort_and_head(lsns[i]);
+		UT_ASSERT_EQ(memcmp(durable.data, saved.data, BLCKSZ), 0);
+	}
+}
+
+UT_TEST(test_repeat_reuse_preserves_progress_without_an_undo_head)
+{
+	ReuseWalFixture wal;
+	PGAlignedBlock saved;
+
+	init_reuse_fixture(&wal);
+	apply_record(XLOG_UNDO_SEGMENT_REUSE, &wal, sizeof(wal));
+	reset_io();
+	cluster_tt_durable_redo_bind_slot(3, 513, 9, 4, 2, 701);
+	UT_ASSERT_EQ(((UndoSegmentHeaderData *)disk.data)->tt_slots[4].status, TT_SLOT_ACTIVE);
+	saved = disk;
+	reset_io();
+	UT_ASSERT(try_replay_record(XLOG_UNDO_SEGMENT_REUSE, &wal, sizeof(wal)));
+	UT_ASSERT_EQ(writes + extends, 0);
+	UT_ASSERT_EQ(memcmp(disk.data, saved.data, BLCKSZ), 0);
+}
+
+UT_TEST(test_repeat_reuse_preserves_retired_slot_without_an_owner)
+{
+	ReuseWalFixture wal;
+	PGAlignedBlock saved;
+	UndoSegmentHeaderData *header = (UndoSegmentHeaderData *)disk.data;
+
+	init_reuse_fixture(&wal);
+	apply_record(XLOG_UNDO_SEGMENT_REUSE, &wal, sizeof(wal));
+	header->tt_slots[47].status = TT_SLOT_RECYCLABLE;
+	UT_ASSERT(cluster_undo_segment_header_seal(disk.data));
+	saved = disk;
+	reset_io();
+	UT_ASSERT(try_replay_record(XLOG_UNDO_SEGMENT_REUSE, &wal, sizeof(wal)));
+	UT_ASSERT_EQ(writes + extends, 0);
+	UT_ASSERT_EQ(memcmp(disk.data, saved.data, BLCKSZ), 0);
+}
+
+UT_TEST(test_repeat_reuse_rejects_unproven_progress)
+{
+	enum { EARLY_LSN, OLD_GENERATION, WRONG_SEGMENT, TORN_HEAD, UNSEALED_HEAD, WRONG_SLOT, FOREIGN_LSN, UNUSED_HEAD };
+	ReuseWalFixture wal;
+
+	for (int fault = EARLY_LSN; fault <= UNUSED_HEAD; fault++) {
+		UndoSegmentHeaderData *header = (UndoSegmentHeaderData *)disk.data;
+		PGAlignedBlock saved;
+
+		init_reuse_fixture(&wal);
+		apply_record(XLOG_UNDO_SEGMENT_REUSE, &wal, sizeof(wal));
+		replay_abort_and_head(fault == EARLY_LSN ? 0x1fff : 0x2200);
+		if (fault == OLD_GENERATION)
+			header->wrap_count = 8;
+		if (fault == WRONG_SEGMENT)
+			header->segment_id++;
+		if (fault == WRONG_SLOT)
+			header->tt_slots[4].first_undo_block = uba_encode(513, 2, 5, 48);
+		if (fault == FOREIGN_LSN)
+			UT_ASSERT(PageSetLSNOrigin(disk.data, 1));
+		if (fault == UNUSED_HEAD)
+			header->tt_slots[4].status = TT_SLOT_UNUSED;
+		UT_ASSERT(cluster_undo_segment_header_seal(disk.data));
+		if (fault == TORN_HEAD)
+			disk.data[BLCKSZ - 1] ^= 1;
+		if (fault == UNSEALED_HEAD)
+			header->pd_checksum = 0;
+		saved = disk;
+		reset_io();
+		UT_ASSERT(!try_replay_record(XLOG_UNDO_SEGMENT_REUSE, &wal, sizeof(wal)));
+		UT_ASSERT_EQ(memcmp(disk.data, saved.data, BLCKSZ), 0);
+		UT_ASSERT_EQ(writes + extends + syncs + applies + skips, 0);
+	}
+}
+
+UT_TEST(test_unverified_new_generation_cannot_overwrite_record_allocation)
+{
+	ReuseWalFixture wal;
+	PGAlignedBlock saved;
+	UndoSegmentHeaderData *header = (UndoSegmentHeaderData *)disk.data;
+
+	init_reuse_fixture(&wal);
+	apply_record(XLOG_UNDO_SEGMENT_REUSE, &wal, sizeof(wal));
+	header->tail_block = 1;
+	header->pd_checksum = 0;
+	saved = disk;
+	reset_io();
+	UT_ASSERT(!try_replay_record(XLOG_UNDO_SEGMENT_REUSE, &wal, sizeof(wal)));
+	UT_ASSERT_EQ(writes + extends + syncs, 0);
+	UT_ASSERT_EQ(memcmp(disk.data, saved.data, BLCKSZ), 0);
+}
+
+UT_TEST(test_repeat_reuse_requires_complete_durable_file)
+{
+	ReuseWalFixture wal;
+	PGAlignedBlock saved;
+
+	for (int sync_failure = 0; sync_failure <= 1; sync_failure++) {
+		init_reuse_fixture(&wal);
+		apply_record(XLOG_UNDO_SEGMENT_REUSE, &wal, sizeof(wal));
+		replay_abort_and_head(0x2200);
+		saved = disk;
+		reset_io();
+		if (sync_failure)
+			fail_sync = true;
+		else
+			predecessor_stat.st_size--;
+		UT_ASSERT(!try_replay_record(XLOG_UNDO_SEGMENT_REUSE, &wal, sizeof(wal)));
+		UT_ASSERT_EQ(writes + extends + skips + applies, 0);
+		UT_ASSERT_EQ(header_unlocks, 1);
+		UT_ASSERT_EQ(closes, 1);
+		UT_ASSERT_EQ(memcmp(disk.data, saved.data, BLCKSZ), 0);
+	}
+}
+
+UT_TEST(test_reuse_wal_image_requires_all_unused_slots_and_zero_active_count)
+{
+	ReuseWalFixture wal;
+
+	for (int fault = 0; fault < 3; fault++) {
+		PGAlignedBlock image, before;
+		UndoSegmentHeaderData *header = (UndoSegmentHeaderData *)image.data;
+
+		init_reuse_fixture(&wal);
+		before = disk;
+		memcpy(image.data, wal.image, BLCKSZ);
+		header->tt_active_count = fault == 1 ? 0 : 1;
+		if (fault != 0)
+			header->tt_slots[47].status = fault == 1 ? TT_SLOT_ABORTED : TT_SLOT_ACTIVE;
+		UT_ASSERT(cluster_undo_segment_header_seal(image.data));
+		memcpy(wal.image, image.data, BLCKSZ);
+		UT_ASSERT(!try_replay_record(XLOG_UNDO_SEGMENT_REUSE, &wal, sizeof(wal)));
+		UT_ASSERT_EQ(opens + header_locks + writes + extends + applies, 0);
+		UT_ASSERT_EQ(memcmp(disk.data, before.data, BLCKSZ), 0);
+	}
+}
+
 UT_TEST(test_native_torn_tt32_reuse_requires_empty_identifiable_slots)
 {
 	struct {
@@ -1113,7 +1314,14 @@ UT_TEST(test_native_delta_rejects_corrupt_header_before_identity)
 int
 main(void)
 {
-	UT_PLAN(16);
+	UT_PLAN(23);
+	UT_RUN(test_repeat_reuse_preserves_new_generation_after_abort_and_set_head);
+	UT_RUN(test_repeat_reuse_preserves_progress_without_an_undo_head);
+	UT_RUN(test_repeat_reuse_preserves_retired_slot_without_an_owner);
+	UT_RUN(test_repeat_reuse_rejects_unproven_progress);
+	UT_RUN(test_unverified_new_generation_cannot_overwrite_record_allocation);
+	UT_RUN(test_repeat_reuse_requires_complete_durable_file);
+	UT_RUN(test_reuse_wal_image_requires_all_unused_slots_and_zero_active_count);
 	UT_RUN(test_native_torn_tt32_reuse_requires_empty_identifiable_slots);
 	UT_RUN(test_native_reuse_requires_a_complete_predecessor_or_verified_eof);
 	UT_RUN(test_native_header_writers_seal_full_pages);

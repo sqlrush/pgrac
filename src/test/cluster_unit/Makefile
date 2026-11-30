@@ -4693,9 +4693,9 @@ test_cluster_undo_producer: test_cluster_undo_producer.c unit_test.h \
 
 test_cluster_side_undo: test_cluster_side_undo.c unit_test.h \
 		$(top_srcdir)/src/include/cluster/cluster_recovery_tt_record.h \
-		$(CLUSTER_SIDE_UNDO_O) $(CLUSTER_SIDE_ROUTE_O) $(CLUSTER_RF_ROUTE_O)
+		$(CLUSTER_SIDE_UNDO_O) $(CLUSTER_SIDE_ROUTE_O) $(CLUSTER_RF_ROUTE_O) $(top_builddir)/src/common/libpgcommon_srv.a
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(CLUSTER_SIDE_UNDO_O) $(CLUSTER_SIDE_ROUTE_O) \
-		$(CLUSTER_RF_ROUTE_O) \
+		$(CLUSTER_RF_ROUTE_O) $(top_builddir)/src/common/libpgcommon_srv.a \
 		$(CLUSTER_UNIT_PORT_LIBS) -o $@
 
 CLUSTER_SIDE_XACT_O = test_cluster_side_xact_product.o
@@ -4731,6 +4731,7 @@ $(SIDE_XACT_XACTDESC_O): $(top_srcdir)/src/backend/access/rmgrdesc/xactdesc.c
 SIDE_XACT_TT_2PC_RECORD_O = $(top_builddir)/src/backend/cluster/cluster_tt_2pc_record.o
 test_cluster_side_xact_undo_product.o: $(top_srcdir)/src/backend/cluster/cluster_side_undo.c \
 		test_cluster_undo_tt_transition.inc \
+		$(top_srcdir)/src/include/cluster/cluster_undo_segment_init.h \
 		$(top_srcdir)/src/include/cluster/cluster_side_undo.h \
 		$(top_srcdir)/src/include/cluster/cluster_undo_segment.h \
 		$(top_srcdir)/src/include/cluster/storage/cluster_undo_xlog.h

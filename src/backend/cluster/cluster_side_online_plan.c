@@ -2173,9 +2173,9 @@ side_plan_prepare_undo_header(const RfSideOnlinePlanV1 *plan, uint8 instance, ui
 			&& ((UndoSegmentHeaderData *)prepared.page.data)->wrap_count
 				   != op->undo.expected_generation)
 			return RF_PAGE_PROOF_DETAIL_SIDE_INCOMPLETE;
-		if (cluster_undo_prepare_header_v1(
+		if (cluster_undo_prepare_header_at_lsn_v1(
 				&op->undo, plan->owned_payload + op->owned_payload_offset, op->owned_payload_length,
-				prepared.page.data, prepared.page.data)
+				op->identity.record.end_rec_ptr, prepared.page.data, prepared.page.data)
 			!= CLUSTER_UNDO_HEADER_APPLY)
 			return RF_PAGE_PROOF_DETAIL_SIDE_INCOMPLETE;
 		seed = prepared.page;

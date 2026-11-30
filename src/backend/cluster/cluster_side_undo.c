@@ -32,6 +32,7 @@
 #include "cluster/cluster_tt_slot.h" /* TT_SLOTS_PER_SEGMENT */
 #include "cluster/cluster_uba.h"
 #include "cluster/cluster_undo_segment.h"
+#include "cluster/cluster_undo_segment_init.h"
 #include "cluster/cluster_side_undo.h"
 #include "cluster/storage/cluster_undo_alloc.h"
 #include "cluster/storage/cluster_undo_xlog.h"
@@ -615,9 +616,63 @@ undo_prepare_tt_slot(const ClusterUndoDecoded *decoded, UndoSegmentHeaderData *h
 													  : CLUSTER_UNDO_HEADER_APPLY;
 }
 
+/* The REUSE payload comes from the fresh segment constructor. In particular,
+ * counting zero ACTIVE slots alone would admit a terminal slot from an old page. */
+static bool
+undo_reuse_slots_fresh(const UndoSegmentHeaderData *header)
+{
+	static const TTSlot unused[TT_SLOTS_PER_SEGMENT] = { 0 };
+
+	return header->tt_active_count == 0
+		   && memcmp(header->tt_slots, unused, sizeof(unused)) == 0;
+}
+
+/* A sealed matching incarnation can contain later writes, including on
+ * older installations where block zero carries no page LSN. Validate its
+ * slot state before treating that generation as proof of an applied REUSE. */
+static bool
+undo_reuse_progress_valid(const UndoSegmentHeaderData *header, XLogRecPtr replay_end)
+{
+	const XLogRecPtr lsn = PageGetLSN((Page)header);
+	int origin;
+
+	if (!XLogRecPtrIsInvalid(lsn)
+		&& (XLogRecPtrIsInvalid(replay_end) || lsn < replay_end
+			|| (PageGetLSNOrigin((Page)header, &origin) && origin != header->owner_instance - 1)))
+		return false;
+
+	for (unsigned i = 0; i < TT_SLOTS_PER_SEGMENT; i++) {
+		const TTSlot *slot = &header->tt_slots[i];
+
+		if (slot->status == TT_SLOT_UNUSED) {
+			static const TTSlot unused = { 0 };
+
+			if (memcmp(slot, &unused, sizeof(unused)) != 0)
+				return false;
+			continue;
+		}
+		if (slot->status > TT_SLOT_RECYCLABLE
+			|| (slot->status != TT_SLOT_RECYCLABLE && !TransactionIdIsNormal(slot->xid))
+			|| (slot->status == TT_SLOT_ACTIVE && slot->flags != TT_FLAGS_RESERVED)
+			|| slot->wrap == TT_WRAP_INVALID || (slot->flags & ~TT_SLOT_FLAGS_KNOWN) != 0
+			|| (slot->status == TT_SLOT_COMMITTED) != SCN_VALID(slot->commit_scn))
+			return false;
+		if (!UBA_is_invalid(slot->first_undo_block)) {
+			uint32 segment, block;
+			uint16 offset, row;
+
+			if (slot->status != TT_SLOT_ABORTED || slot->flags != TT_FLAGS_RESERVED
+				|| !uba_decode_record(slot->first_undo_block, &segment, &block, &offset, &row)
+				|| segment != header->segment_id || offset != i)
+				return false;
+		}
+	}
+	return true;
+}
+
 ClusterUndoHeaderPrepareResultV1
-cluster_undo_prepare_header_v1(const ClusterUndoDecoded *decoded, const uint8 *payload,
-							   Size payload_length, const char *base, char *out)
+cluster_undo_prepare_header_at_lsn_v1(const ClusterUndoDecoded *decoded, const uint8 *payload,
+								  Size payload_length, XLogRecPtr replay_end, const char *base, char *out)
 {
 	PGAlignedBlock prepared, prior;
 	UndoSegmentHeaderData *header = (UndoSegmentHeaderData *)prepared.data;
@@ -665,8 +720,7 @@ cluster_undo_prepare_header_v1(const ClusterUndoDecoded *decoded, const uint8 *p
 			xl_undo_segment_reuse record = { 0 };
 			ClusterUndoSegReuseRedo decision;
 
-			if (!UndoSegmentHeader_legacy_undo_heads_empty(header)
-				|| header->tt_active_count > TT_SLOTS_PER_SEGMENT
+			if (!undo_reuse_slots_fresh(header)
 				|| header->tt_next_free_slot >= TT_SLOTS_PER_SEGMENT)
 				return CLUSTER_UNDO_HEADER_BLOCKED;
 			if (base != NULL
@@ -678,9 +732,21 @@ cluster_undo_prepare_header_v1(const ClusterUndoDecoded *decoded, const uint8 *p
 			decision = cluster_undo_segment_reuse_redo_decide(
 				base_valid, base_valid ? before->wrap_count : 0, &record);
 			if (decision == CLUSTER_SEGREUSE_REDO_SKIP_STALE)
-				return CLUSTER_UNDO_HEADER_SKIP_STALE;
-			if (decision != CLUSTER_SEGREUSE_REDO_APPLY
-				|| (base_valid && !UndoSegmentHeader_legacy_undo_heads_empty(before)))
+				return cluster_undo_segment_header_integrity(prior.data) == CLUSTER_UNDO_HEADER_CORRUPT
+						   ? CLUSTER_UNDO_HEADER_BLOCKED : CLUSTER_UNDO_HEADER_SKIP_STALE;
+			if (decision != CLUSTER_SEGREUSE_REDO_APPLY)
+				return CLUSTER_UNDO_HEADER_BLOCKED;
+			if (base_valid && before->wrap_count == decoded->new_generation) {
+				if (cluster_undo_segment_header_integrity(prior.data) == CLUSTER_UNDO_HEADER_VALID)
+					return undo_reuse_progress_valid(before, replay_end)
+							   ? CLUSTER_UNDO_HEADER_ALREADY : CLUSTER_UNDO_HEADER_BLOCKED;
+				/* Repair only a recognizable fresh target. An unverified later
+				 * slot or lifecycle transition must not be erased by this image. */
+				((PageHeader)prior.data)->pd_checksum = header->pd_checksum;
+				if (memcmp(prior.data, prepared.data, offsetof(UndoSegmentHeaderData, _reserved)) != 0)
+					return CLUSTER_UNDO_HEADER_BLOCKED;
+			}
+			if (base_valid && !UndoSegmentHeader_legacy_undo_heads_empty(before))
 				return CLUSTER_UNDO_HEADER_BLOCKED;
 		}
 	} else {
@@ -696,6 +762,14 @@ cluster_undo_prepare_header_v1(const ClusterUndoDecoded *decoded, const uint8 *p
 	}
 	memcpy(out, prepared.data, BLCKSZ);
 	return CLUSTER_UNDO_HEADER_APPLY;
+}
+
+ClusterUndoHeaderPrepareResultV1
+cluster_undo_prepare_header_v1(const ClusterUndoDecoded *decoded, const uint8 *payload,
+							   Size payload_length, const char *base, char *out)
+{
+	return cluster_undo_prepare_header_at_lsn_v1(decoded, payload, payload_length,
+												 InvalidXLogRecPtr, base, out);
 }
 
 ClusterUndoHeaderPrepareResultV1

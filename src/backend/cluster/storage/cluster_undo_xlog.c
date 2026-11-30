@@ -1474,7 +1474,7 @@ cluster_undo_redo_segment_recycle(const ClusterUndoDecoded *decoded,
  */
 static void
 cluster_undo_redo_segment_reuse(const ClusterUndoDecoded *decoded, const uint8 *payload,
-								ClusterTTInventoryFlush *writer)
+								XLogRecPtr replay_end, ClusterTTInventoryFlush *writer)
 {
 	ClusterUndoPathIntent intent = cluster_undo_recovery_intent_for_owner(decoded->instance);
 	char path[MAXPGPATH];
@@ -1516,17 +1516,8 @@ cluster_undo_redo_segment_reuse(const ClusterUndoDecoded *decoded, const uint8 *
 	errno = 0;
 	nread = pg_pread(fd, blockbuf.data, BLCKSZ, 0);
 	if (nread == BLCKSZ) {
-		const UndoSegmentHeaderData *prior = (const UndoSegmentHeaderData *)blockbuf.data;
-
-		/* Only a recognizable legacy image in this generation pair can
-		 * be repaired from torn bytes. Preparation still checks all heads. */
-		if (cluster_undo_segment_header_integrity(blockbuf.data) != CLUSTER_UNDO_HEADER_CORRUPT
-			|| (UndoSegmentHeader_identity_matches(blockbuf.data, decoded->segment_id,
-												   decoded->instance)
-				&& (prior->wrap_count == decoded->expected_generation
-					|| prior->wrap_count == decoded->new_generation)))
-			decision = cluster_undo_prepare_header_v1(decoded, payload, decoded->payload_length,
-													  blockbuf.data, prepared.data);
+		decision = cluster_undo_prepare_header_at_lsn_v1(
+			decoded, payload, decoded->payload_length, replay_end, blockbuf.data, prepared.data);
 	} else if (nread == 0 && errno == 0) {
 		struct stat st;
 
@@ -1536,6 +1527,21 @@ cluster_undo_redo_segment_reuse(const ClusterUndoDecoded *decoded, const uint8 *
 			decision = CLUSTER_UNDO_HEADER_APPLY;
 	} else if (nread <= 0)
 		read_error = errno;
+	if (decision == CLUSTER_UNDO_HEADER_ALREADY) {
+		struct stat st;
+
+		/* A previous startup may have reached pwrite but not fsync. Confirm
+		 * the same open file is complete before relying on its existing page. */
+		if (fstat(fd, &st) != 0) {
+			read_error = errno;
+			decision = CLUSTER_UNDO_HEADER_BLOCKED;
+		} else if (!S_ISREG(st.st_mode) || st.st_size != UNDO_SEGMENT_SIZE_BYTES)
+			decision = CLUSTER_UNDO_HEADER_BLOCKED;
+		else if (pg_fsync(fd) != 0) {
+			read_error = errno;
+			decision = CLUSTER_UNDO_HEADER_BLOCKED;
+		}
+	}
 	if (decision == CLUSTER_UNDO_HEADER_BLOCKED) {
 		cluster_undo_block0_header_write_unlock(acquired_slot);
 		close(fd);
@@ -1545,7 +1551,7 @@ cluster_undo_redo_segment_reuse(const ClusterUndoDecoded *decoded, const uint8 *
 		if (read_error != 0) {
 			errno = read_error;
 			ereport(PANIC, (errcode_for_file_access(),
-							errmsg("could not read undo segment \"%s\" for reuse redo: %m", path)));
+							errmsg("could not verify undo segment \"%s\" for reuse redo: %m", path)));
 		}
 		ereport(PANIC, (errcode(ERRCODE_DATA_CORRUPTED),
 						errmsg("undo segment \"%s\" has an invalid reuse predecessor", path),
@@ -1585,15 +1591,17 @@ cluster_undo_redo_segment_reuse(const ClusterUndoDecoded *decoded, const uint8 *
 	if (close(fd) != 0)
 		ereport(PANIC, (errcode_for_file_access(),
 						errmsg("could not close undo segment file \"%s\": %m", path)));
-	if (decision == CLUSTER_UNDO_HEADER_APPLY) {
+	if (decision == CLUSTER_UNDO_HEADER_APPLY || decision == CLUSTER_UNDO_HEADER_ALREADY) {
 		char dir[MAXPGPATH];
 
 		/* REUSE, like INIT, can create the file after a crash. */
 		strlcpy(dir, path, sizeof(dir));
 		get_parent_directory(dir);
 		fsync_fname(dir, true);
+	}
+	if (decision == CLUSTER_UNDO_HEADER_APPLY)
 		cluster_vis_bump_recovery_undo_redo_applies();
-	} else
+	else
 		cluster_vis_bump_recovery_undo_redo_skips();
 }
 
@@ -1601,7 +1609,8 @@ cluster_undo_redo_segment_reuse(const ClusterUndoDecoded *decoded, const uint8 *
 /* One inventory registration spans creation, block zero, and the original
  * durability checks. A stale record for a file found on first open does not register. */
 static void
-cluster_undo_redo_segment_lifecycle(const ClusterUndoDecoded *decoded, const uint8 *payload)
+cluster_undo_redo_segment_lifecycle(const ClusterUndoDecoded *decoded, const uint8 *payload,
+									XLogRecPtr replay_end)
 {
 	volatile ClusterTTInventoryFlush writer = { 0 };
 	ClusterTTInventoryFlush *handle = (ClusterTTInventoryFlush *)&writer;
@@ -1613,7 +1622,7 @@ cluster_undo_redo_segment_lifecycle(const ClusterUndoDecoded *decoded, const uin
 			cluster_undo_redo_segment_init(decoded, payload, handle);
 			break;
 		case CLUSTER_UNDO_KIND_SEGMENT_REUSE:
-			cluster_undo_redo_segment_reuse(decoded, payload, handle);
+			cluster_undo_redo_segment_reuse(decoded, payload, replay_end, handle);
 			break;
 		case CLUSTER_UNDO_KIND_SEGMENT_RECYCLE:
 			cluster_undo_redo_segment_recycle(decoded, handle);
@@ -1757,10 +1766,10 @@ cluster_undo_redo(XLogReaderState *record)
 	case XLOG_UNDO_SEGMENT_INIT:
 	case XLOG_UNDO_SEGMENT_REUSE:
 	case XLOG_UNDO_SEGMENT_RECYCLE:
-		cluster_undo_redo_segment_lifecycle(&decoded, decoded.has_payload
-														  ? (const uint8 *)XLogRecGetData(record)
-																+ decoded.payload_offset
-														  : NULL);
+		cluster_undo_redo_segment_lifecycle(
+			&decoded, decoded.has_payload ? (const uint8 *)XLogRecGetData(record) + decoded.payload_offset
+										  : NULL,
+			record->EndRecPtr);
 		break;
 	case XLOG_UNDO_TT_SLOT_BIND:
 		cluster_tt_durable_redo_bind_slot(decoded.instance, decoded.segment_id,

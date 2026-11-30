@@ -2099,7 +2099,7 @@ UT_TEST(test_redo_segment_lifecycle_brackets_file_changes)
 		PG_TRY();
 		{
 			cluster_undo_redo_segment_lifecycle(&op,
-												op.has_payload ? (const uint8 *)source.data : NULL);
+												op.has_payload ? (const uint8 *)source.data : NULL, 0x2000);
 		}
 		PG_CATCH();
 		{
@@ -2188,7 +2188,7 @@ UT_TEST(test_reuse_rejection_preserves_file_and_retires_its_writer)
 		pread_forced_error = fault == EXISTING_EIO || fault == CREATED_EIO;
 		PG_TRY();
 		{
-			cluster_undo_redo_segment_lifecycle(&op, (const uint8 *)source.data);
+			cluster_undo_redo_segment_lifecycle(&op, (const uint8 *)source.data, 0x2000);
 		}
 		PG_CATCH();
 		{
