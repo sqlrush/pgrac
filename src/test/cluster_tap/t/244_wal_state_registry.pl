@@ -102,6 +102,7 @@ $node->append_conf('postgresql.conf',
 	  . "cluster.shared_storage_backend = cluster_fs\n"
 	  . "cluster.shared_data_dir = '$shared_root'\n"
 	  . "cluster.smgr_user_relations = on\n"
+	  . "fsync = on\n"
 	  . "cluster.controlfile_shared_authority = on\n"
 	  . "cluster.cluster_stats_main_loop_interval = '500ms'\n"
 	  . "autovacuum = off\n");
@@ -161,6 +162,7 @@ isnt($lsn1, $lsn0, 'L2 registry_highest_lsn advances with WAL volume');
 		  . "cluster.shared_storage_backend = cluster_fs\n"
 		  . "cluster.shared_data_dir = '$w5shared'\n"
 		  . "cluster.smgr_user_relations = on\n"
+		  . "fsync = on\n"
 		  . "cluster.controlfile_shared_authority = on\n"
 		  . "cluster.cluster_stats_main_loop_interval = '500ms'\n"
 		  . "autovacuum = off\n");

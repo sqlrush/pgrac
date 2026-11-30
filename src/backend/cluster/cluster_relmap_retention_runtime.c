@@ -21,7 +21,7 @@
 
 #define RELMAP_RETENTION_RUNTIME_NAME "pgrac relmap retention"
 #define RELMAP_RETENTION_RUNTIME_MAGIC 0x52525432U
-#define RELMAP_RETENTION_RUNTIME_VERSION 2
+#define RELMAP_RETENTION_RUNTIME_VERSION 3
 
 typedef struct RelmapRetentionRuntimeShmem {
 	uint32 magic;
@@ -45,6 +45,7 @@ static struct {
 	uint64 top_full_xid;
 	int origin;
 	int pid;
+	uint64 system, database, epoch, admitted, boot;
 } relmap_runtime_active_owner;
 
 static Size
@@ -134,8 +135,77 @@ cluster_relmap_retention_runtime_begin_v2(const ClusterRelmapOwnerSampleV2 *samp
 		relmap_runtime_active_owner.top_full_xid = sample->owner.top_full_xid;
 		relmap_runtime_active_owner.origin = sample->owner.node;
 		relmap_runtime_active_owner.pid = sample->producer_pid;
+		relmap_runtime_active_owner.system = identity->system_identifier;
+		relmap_runtime_active_owner.database = identity->database_incarnation;
+		relmap_runtime_active_owner.epoch = sample->owner.membership_epoch;
+		relmap_runtime_active_owner.admitted = sample->owner.admitted_incarnation;
+		relmap_runtime_active_owner.boot = sample->owner.boot_incarnation;
 	}
 	return result;
+}
+
+/* At this call site CLOG is terminal and the original backend still owns
+ * the complete TT vector. RESERVED and failed publishers are not absence. */
+void
+cluster_relmap_retention_runtime_terminal_tt_probe_v2(TransactionId xid)
+{
+	ClusterRelmapRetentionDirectory *directory;
+	uint64 full = relmap_runtime_active_owner.top_full_xid;
+
+	if (!full || !relmap_runtime_shmem || !cluster_enabled || !cluster_shared_config
+		|| MyBackendType != B_BACKEND || IsTransactionState() || CritSectionCount
+		|| ShutdownRequestPending || MyProcPid != relmap_runtime_active_owner.pid
+		|| cluster_node_id != relmap_runtime_active_owner.origin
+		|| !TransactionIdIsNormal(xid) || (TransactionId)full != xid
+		|| U64FromFullTransactionId(GetTopFullTransactionIdIfAny()) != full
+		|| LWLockHeldByMe(RelationMappingLock) || LWLockHeldByMe(XidGenLock)
+		|| LWLockHeldByMe(&relmap_runtime_shmem->lock) || cluster_tt_local_has_binding(xid))
+		return;
+	directory = &relmap_runtime_shmem->directories[cluster_node_id];
+	LWLockAcquire(&relmap_runtime_shmem->lock, LW_EXCLUSIVE);
+	if (directory->state == CLUSTER_RELMAP_RETENTION_COMPLETE
+		&& directory->origin == cluster_node_id
+		&& directory->system_identifier == relmap_runtime_active_owner.system
+		&& directory->database_incarnation == relmap_runtime_active_owner.database) {
+		/* One canonical binding covers all namespaces of the FullXid. A
+		 * positive sibling contradicts an empty backend vector. */
+		for (int i = 0; i < CLUSTER_RELMAP_RETENTION_CAPACITY; ++i) {
+			const ClusterRelmapRetentionPin *pin = &directory->pins[i];
+			if (pin->occupied && pin->key.top_full_xid == full && pin->has_tt_binding)
+				goto done;
+		}
+		for (int i = 0; i < CLUSTER_RELMAP_RETENTION_CAPACITY; ++i) {
+			ClusterRelmapRetentionPin *pin = &directory->pins[i];
+			if (pin->occupied && !pin->has_tt_binding && pin->key.top_full_xid == full
+				&& pin->key.origin == cluster_node_id
+				&& pin->key.membership_epoch == relmap_runtime_active_owner.epoch
+				&& pin->key.admitted_incarnation == relmap_runtime_active_owner.admitted
+				&& pin->key.boot_incarnation == relmap_runtime_active_owner.boot)
+				pin->terminal_no_tt = true;
+		}
+	}
+done:
+	LWLockRelease(&relmap_runtime_shmem->lock);
+}
+
+bool
+cluster_relmap_retention_runtime_debt_owner_v2(const ClusterRelmapRetentionKey *key,
+	XLogRecPtr wal_end, ClusterRelmapDebtOwnerV2 *out)
+{
+	bool ok;
+
+	if (MyBackendType != B_STARTUP || !AmStartupProcess() || !relmap_runtime_shmem
+		|| !key || key->origin >= CLUSTER_MAX_NODES
+		|| CritSectionCount || ShutdownRequestPending || LWLockHeldByMe(RelationMappingLock)
+		|| LWLockHeldByMe(XidGenLock) || LWLockHeldByMe(&relmap_runtime_shmem->lock)
+		|| !out || ((uintptr_t)out <= (uintptr_t)relmap_runtime_shmem
+			? (uintptr_t)relmap_runtime_shmem - (uintptr_t)out < sizeof(*out)
+			: (uintptr_t)out - (uintptr_t)relmap_runtime_shmem < sizeof(*relmap_runtime_shmem)))
+		return false;
+	LWLockAcquire(&relmap_runtime_shmem->lock, LW_EXCLUSIVE);
+	ok = cluster_relmap_retention_debt_owner_v2(&relmap_runtime_shmem->directories[key->origin], key, wal_end, out);
+	LWLockRelease(&relmap_runtime_shmem->lock);
+	return ok;
 }
 
 static ClusterRelmapRetentionResult

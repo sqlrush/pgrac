@@ -6,6 +6,7 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "cluster/cluster_semantic_survivor_close.h"
 #include "cluster/cluster_content_trace.h"
 #include "cluster/cluster_block_io_trace.h"
 
@@ -1935,6 +1936,15 @@ cluster_lms_outbound_try_enqueue(int worker_id, uint8 msg_type, uint32 destinati
 	return cluster_grd_outbound_enqueue_backend_msg(msg_type, destination, payload, length)
 			   ? CLUSTER_LMS_ENQUEUE_ADMITTED
 			   : CLUSTER_LMS_ENQUEUE_FULL;
+}
+
+ClusterLmsEnqueueResult
+cluster_lms_outbound_try_enqueue_reference(int worker_id, uint8 msg_type, uint32 destination,
+										   const void *payload, uint16 length, const uint64 *first_epoch)
+{
+	if (first_epoch != NULL && !cluster_semantic_survivor_reference_current(*first_epoch))
+		return CLUSTER_LMS_ENQUEUE_REFERENCE_STALE;
+	return cluster_lms_outbound_try_enqueue(worker_id, msg_type, destination, payload, length);
 }
 
 bool

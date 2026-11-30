@@ -921,8 +921,8 @@ cluster_control_root_thread_clean_close_publish_retry(void)
 	}
 	if (!closed_ok)
 		ereport(LOG, (errmsg("cluster control root: THREAD_CLEAN_CLOSE could not be published "
-							 "within the bounded shutdown window; the root stays OPEN and the "
-							 "restart takes the ordinary crash-rejoin chain (fail-closed)")));
+							 "within the bounded shutdown window; clean shutdown of this "
+							 "thread is unconfirmed")));
 	return closed_ok;
 }
 

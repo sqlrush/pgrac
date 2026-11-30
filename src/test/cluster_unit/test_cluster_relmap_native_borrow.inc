@@ -58,6 +58,18 @@ cluster_control_root_relmap_selection_reference_v4(ClusterControlRelmapSelection
 	}
 	return true;
 }
+/* The controlled selection has one fixed PRIMARY, independent of its table. */
+bool
+cluster_control_root_native_primary_v4(ClusterControlRelmapSelectionV2 *s, uint8 sha[32])
+{
+	static const uint8 selected_primary_sha[32] = {0xb3, 0xc7, 0x48, 0x01};
+
+	if (s != (ClusterControlRelmapSelectionV2 *) managed_files || !borrow_publishing ||
+		!managed_cf || local_held || !sha)
+		return false;
+	memcpy(sha, selected_primary_sha, sizeof(selected_primary_sha));
+	return true;
+}
 bool
 cluster_control_root_native_files_copy_v4(ClusterControlRelmapSelectionV2 *s,
 										  ClusterRecoveryFileIdentityV2 *out, uint64 capacity,

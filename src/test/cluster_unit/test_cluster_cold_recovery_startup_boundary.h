@@ -87,6 +87,12 @@ ProcessInterrupts(void)
 }
 static bool create_barrier_probe_active;
 static LWLock *create_barrier_probe_lock;
+static bool test_relmap_write_locked;
+bool
+LWLockHeldByMeInMode(LWLock *lock, LWLockMode mode)
+{
+	return test_relmap_write_locked && lock == RelationMappingLock && mode == LW_EXCLUSIVE;
+}
 bool
 LWLockHeldByMe(LWLock *lock pg_attribute_unused())
 {

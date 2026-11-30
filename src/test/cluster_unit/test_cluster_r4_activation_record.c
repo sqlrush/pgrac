@@ -15,6 +15,7 @@
 #include "cluster/cluster_control_root_prepared.h"
 #include "cluster/cluster_lmon.h"
 #include "cluster/cluster_recovery_plan.h"
+#include "cluster/cluster_control_root_prepared.h"
 #include "cluster/cluster_semantic_activation.h"
 #include "port/pg_crc32c.h"
 #include "storage/proc.h"
@@ -117,6 +118,13 @@ cluster_control_root_v3_serving_poll(
 {
 	abort();
 }
+ClusterControlRootResult
+cluster_control_root_serving_poll_owner_wait(const ClusterSemanticActivationRecord *open, const uint8 *root,
+											ClusterControlRootFileToken *out, bool *owner_wait)
+{
+	abort();
+}
+
 void
 cluster_control_root_v3_serving_cancel(void)
 {

@@ -308,6 +308,10 @@ extern ClusterControlRootResult
 cluster_control_root_v3_serving_poll(const struct ClusterSemanticActivationRecord *open,
 									 const uint8 *root_descriptor,
 									 ClusterControlRootFileToken *out);
+/* Only a verified coordinator wait can issue the recovery owner's pending credential. */
+extern ClusterControlRootResult cluster_control_root_serving_poll_owner_wait(
+	const struct ClusterSemanticActivationRecord *open, const uint8 *root_descriptor,
+	ClusterControlRootFileToken *out, bool *owner_wait);
 extern void cluster_control_root_v3_serving_cancel(void);
 
 /* PGRAC: checkpoint-less initialization is a separate recovery subject, not

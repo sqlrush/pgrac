@@ -54,6 +54,7 @@
 #include "catalog/storage_xlog.h"
 #include "cluster/cluster_cold_recovery.h"
 #include "cluster/cluster_cold_relmap.h"
+#include "cluster/cluster_cold_recovery_plan_internal.h"
 #include "cluster/cluster_cold_recovery_census.h"
 #include "cluster/cluster_control_root.h"
 #include "cluster/cluster_guc.h"
@@ -455,6 +456,19 @@ cold_scan_visit(XLogReaderState *reader, void *arg)
 		&& work->decoded.record.end_rec_ptr > work->checkpoint.checkpoint.redo)
 		work->detail = cluster_cold_plan_relmap_create_bind_v1(work->plan,
 			work->participant, &work->checkpoint.source, &work->decoded.record);
+	if (work->detail == CLUSTER_COLD_OK && work->plan->relmap_scan_owner
+		&& work->participant < work->plan->relmap_scan_owner->replay_count
+		&& work->decoded.record.rmid == RM_RELMAP_ID && work->decoded.record.info == XLOG_RELMAP_UPDATE_V2
+		&& reader->EndRecPtr > work->checkpoint.checkpoint.redo) {
+		work->relmap_required = true;
+		work->detail = work->side_plan == NULL ? CLUSTER_COLD_SIDE_OWNER_MISSING
+			: cold_relmap_bind_scanned_update(work->plan, work->participant,
+				&work->checkpoint.source, reader, &work->decoded.record);
+		if (work->detail != CLUSTER_COLD_OK) {
+			work->plan->relmap_failed = true;
+			work->plan->phase = COLD_PHASE_FAILED;
+		}
+	}
 	if (work->detail == CLUSTER_COLD_OK)
 		work->detail
 			= cluster_cold_plan_feed_v1(work->plan, work->participant, &work->decoded.record);

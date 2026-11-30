@@ -33,6 +33,7 @@
 #include "cluster/cluster_mxid_stripe.h"
 #include "cluster/cluster_pcm_x_bufmgr.h"
 #include "cluster/cluster_semantic_activation.h"
+#include "cluster/cluster_semantic_survivor_close.h"
 #include "cluster/cluster_space_storage.h"
 #include "cluster/cluster_wal_thread.h"
 #include "cluster/cluster_wal_writer.h"
@@ -61,10 +62,13 @@
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
 
+int ut_activation_errcode(int sqlerrcode);
 #define errstart ut_activation_errstart
 #define errstart_cold ut_activation_errstart_cold
 #define errfinish ut_activation_errfinish
+#define errcode ut_activation_errcode
 #include "cluster_r4_activation_test_stubs.h"
+#undef errcode
 #undef errstart
 #undef errstart_cold
 #undef errfinish
@@ -146,6 +150,7 @@ cluster_wal_thread_recovered_writer_matches(const ClusterWalSourceRef *ref pg_at
 UT_DEFINE_GLOBALS();
 
 static bool ut_capture_error;
+static int ut_captured_sqlstate;
 bool cluster_shared_config;
 bool cluster_trace_normal_stop = false;
 static bool ut_capture_miss_log;
@@ -166,6 +171,14 @@ static bool ut_writer_xid_collision;
 static bool ut_lock_selector_fixture;
 static bool ut_successor_proof_fixture;
 static int ut_successor_proof_fault;
+
+int
+errcode(int sqlerrcode)
+{
+	if (ut_capture_error)
+		ut_captured_sqlstate = sqlerrcode;
+	return 0;
+}
 
 bool
 errstart(int elevel, const char *domain)
@@ -528,6 +541,7 @@ static int ut_itl_wait_calls;
 static ClusterTxLocator ut_itl_wait_locator;
 static int ut_itl_wait_budget_ms;
 static bool ut_writer_perpetual_wait_expected;
+static bool ut_writer_recheck_past_budget;
 static uint64 ut_evidence_metrics[CLUSTER_VIS_METRIC_COUNT];
 
 void
@@ -1372,6 +1386,8 @@ cluster_tx_resolve_exact(const ClusterTxLocator *locator, ClusterTxResolveMode m
 			ut_scratch_expected_ref.cluster_epoch++;
 	}
 	if (ut_successor_proof_fixture) {
+		if (ut_writer_recheck_past_budget && ut_writer_target_resolve_calls == 2)
+			pg_usleep((long)(cluster_ges_request_timeout_ms + 20) * 1000L);
 		if (ut_successor_proof_fault == 1)
 			out->locator_echo.xid++;
 		if (ut_successor_proof_fault == 2)
@@ -2297,6 +2313,7 @@ static SCN ut_prune_peer_floor;
 static SCN ut_prune_local_floor;
 static bool ut_prune_peer_valid;
 static bool ut_prune_epoch_drift;
+static bool ut_prune_close_at_relock;
 static bool ut_prune_pin_conflict;
 static bool ut_prune_page_drift;
 static bool ut_prune_recycled;
@@ -2433,6 +2450,13 @@ cluster_undo_horizon_required_members(uint8 *required, uint64 *epoch)
 	required[0] = ((1 << ut_cluster_conf.node_count) - 1) & ~1;
 	*epoch = cluster_r4_activation_test_current_epoch;
 	return true;
+}
+
+bool
+cluster_semantic_survivor_reference_current(uint64 epoch)
+{
+	return !cluster_shared_config || (epoch == cluster_r4_activation_test_current_epoch
+		&& !(ut_prune_close_at_relock && ut_prune_cleanup_calls == 2));
 }
 
 bool
@@ -6798,6 +6822,71 @@ UT_TEST(test_successor_perpetual_wait_reaches_exact_target_and_preserves_mode)
 	}
 }
 
+UT_TEST(test_successor_preserves_exact_wait_error_at_deadline)
+{
+	static const struct {
+		ClusterTxwResult result;
+		bool expire_during_recheck;
+		int recheck_fault;
+		int sqlstate;
+	} cases[] = {
+		{ CLUSTER_TXW_DEADLOCK, false, 0, ERRCODE_T_R_DEADLOCK_DETECTED },
+		{ CLUSTER_TXW_UNPROVABLE, false, 0, ERRCODE_CLUSTER_TT_STATUS_UNKNOWN },
+		{ CLUSTER_TXW_TIMEOUT, false, 0, ERRCODE_CLUSTER_GES_TIMEOUT },
+		{ CLUSTER_TXW_RESOLVED, false, 0, ERRCODE_CLUSTER_GES_TIMEOUT },
+		{ CLUSTER_TXW_RESOLVED, true, 4, ERRCODE_CLUSTER_TT_STATUS_UNKNOWN },
+		{ CLUSTER_TXW_RESOLVED, true, 0, ERRCODE_CLUSTER_GES_TIMEOUT }
+	};
+	int saved_timeout = cluster_ges_request_timeout_ms;
+
+	for (volatile unsigned i = 0; i < lengthof(cases); i++) {
+		UtR4HotProductFixture fixture;
+		HeapHotSearchResult hot;
+		ClusterTxLocator locator = { 0 };
+		uint64 deadline = 0;
+		volatile bool caught = false;
+
+		ut_itl_census_begin(&fixture, &hot, false);
+		locator.xid = 1200;
+		locator.itl_slot_index = 2;
+		locator.itl_kind = ITL_FLAG_ACTIVE;
+		locator.uba = uba_encode(CLUSTER_UNDO_SEGS_PER_INSTANCE + 1, 3, 2, 0);
+		ut_successor_proof_fixture = ut_writer_target_fixture = true;
+		ut_writer_target_resolve_calls = 0;
+		ut_writer_target_already_terminal = false;
+		ut_writer_target_outcome = CLUSTER_TX_COMMITTED;
+		ut_itl_wait_result = cases[i].result;
+		ut_writer_recheck_past_budget = cases[i].expire_during_recheck;
+		ut_itl_wait_past_budget = !cases[i].expire_during_recheck;
+		ut_successor_proof_fault = cases[i].recheck_fault;
+		cluster_ges_request_timeout_ms = 100;
+		LockBuffer(UT_HOT_BUFFER, BUFFER_LOCK_UNLOCK);
+		ut_capture_error = true;
+		ut_captured_sqlstate = 0;
+		PG_TRY();
+		{
+			(void)cluster_heap_wait_successor(&locator, LockWaitBlock, &deadline);
+		}
+		PG_CATCH();
+		{
+			caught = true;
+		}
+		PG_END_TRY();
+		ut_capture_error = false;
+		UT_ASSERT(caught);
+		UT_ASSERT_EQ(ut_itl_wait_calls, 1);
+		UT_ASSERT_EQ(ut_writer_target_resolve_calls, cases[i].expire_during_recheck ? 2 : 1);
+		UT_ASSERT_EQ(ut_captured_sqlstate, cases[i].sqlstate);
+		UT_ASSERT(!ut_hot_content_lock_held);
+		ut_successor_proof_fixture = ut_writer_target_fixture = false;
+		ut_writer_recheck_past_budget = false;
+		ut_successor_proof_fault = 0;
+		LockBuffer(UT_HOT_BUFFER, BUFFER_LOCK_EXCLUSIVE);
+		ut_itl_census_end();
+	}
+	cluster_ges_request_timeout_ms = saved_timeout;
+}
+
 UT_TEST(test_update_terminal_proof_normalizes_plain_xmax_before_native_consumers)
 {
 	int leg;
@@ -7200,6 +7289,7 @@ ut_prune_begin(UtR4HotProductFixture *fixture, HeapHotSearchResult *hot, Relatio
 	ut_prune_peer_valid = true;
 	ut_prune_pin_conflict = false;
 	ut_prune_epoch_drift = false;
+	ut_prune_close_at_relock = false;
 	ut_prune_page_drift = false;
 	ut_prune_recycled = false;
 	ut_prune_verdict_kind = CLUSTER_UNDO_VERDICT_COMMITTED_EXACT;
@@ -7443,7 +7533,7 @@ UT_TEST(test_prune_trace_critical_and_caller_lock_gaps_are_reported_later)
 
 UT_TEST(test_shared_hot_prune_captures_identity_before_cleanup)
 {
-	for (int ready = 0; ready <= 1; ready++) {
+	for (int scenario = 0; scenario < 3; scenario++) {
 		UtR4HotProductFixture fixture;
 		HeapHotSearchResult hot;
 		RelationData relation;
@@ -7453,7 +7543,8 @@ UT_TEST(test_shared_hot_prune_captures_identity_before_cleanup)
 
 		ut_prune_begin(&fixture, &hot, &relation, &form);
 		cluster_shared_config = true;
-		ut_prune_identity_ready = ready;
+		ut_prune_identity_ready = scenario != 0;
+		ut_prune_close_at_relock = scenario == 2;
 		ut_prune_identity_reads = ut_prune_version_edges = 0;
 		ut_prune_version_token = 0;
 		relation.rd_locator
@@ -7464,16 +7555,17 @@ UT_TEST(test_shared_hot_prune_captures_identity_before_cleanup)
 		memcpy(before.data, page, BLCKSZ);
 		heap_page_prune_opt(&relation, UT_HOT_BUFFER);
 		UT_ASSERT_EQ(ut_prune_identity_reads, 1);
-		UT_ASSERT_EQ(ut_prune_version_edges, ready);
-		UT_ASSERT_EQ(ut_prune_wal_records, ready);
-		if (ready) {
+		UT_ASSERT_EQ(ut_prune_version_edges, scenario == 1);
+		UT_ASSERT_EQ(ut_prune_wal_records, scenario == 1);
+		if (scenario == 1) {
 			UT_ASSERT_EQ(ut_prune_reclaimed, 2);
 			UT_ASSERT_EQ(ut_prune_version_token, 101);
 			UT_ASSERT_EQ(ut_prune_version_edge.before.mutation_token, 20);
 			UT_ASSERT_EQ(((PageHeader)page)->pd_block_scn, 101);
 			UT_ASSERT_EQ(ItemIdGetRedirect(PageGetItemId(page, 1)), 3);
 		} else {
-			UT_ASSERT_EQ(ut_prune_cleanup_calls, 0);
+			UT_ASSERT_EQ(ut_prune_cleanup_calls, scenario == 2 ? 2 : 0);
+			UT_ASSERT_EQ(ut_prune_reclaimed, 0);
 			UT_ASSERT(memcmp(before.data, page, BLCKSZ) == 0);
 		}
 		ut_prune_end();
@@ -8744,7 +8836,7 @@ UT_TEST(test_current_mx_remote_single_hands_off_vm_before_materialization)
 int
 main(void)
 {
-	UT_PLAN(170);
+	UT_PLAN(171);
 	UT_RUN(test_hot_prune_rejects_overlapping_storage_before_origin_resolution);
 	UT_RUN(test_hot_prune_preserves_adjacent_unaligned_tuple_lengths);
 	UT_RUN(test_current_mx_proof_drops_vm_pin_and_restarts_after_full_repin);
@@ -8915,6 +9007,7 @@ main(void)
 	UT_RUN(test_lock_only_writer_routes_to_unlocked_exact_owner);
 	UT_RUN(test_successor_wait_canonicalizes_and_rejects_unproved_wakes);
 	UT_RUN(test_successor_perpetual_wait_reaches_exact_target_and_preserves_mode);
+	UT_RUN(test_successor_preserves_exact_wait_error_at_deadline);
 	UT_ASSERT(ut_snapshot_scope == NULL);
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;

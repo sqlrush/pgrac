@@ -22,7 +22,6 @@
 
 static LWLockPadded local_locks[256];
 LWLockPadded *MainLWLockArray = local_locks;
-bool enableFsync = true;
 volatile uint32 InterruptHoldoffCount;
 volatile uint32 CritSectionCount;
 /* Assertions remain fatal in this standalone fixture. */

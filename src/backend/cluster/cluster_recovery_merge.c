@@ -3649,6 +3649,29 @@ recovery_fence_episode_actor_current(const ClusterRecoveryFencePlan *plan, uint6
 		&& cluster_recovery_transport_components_current();
 }
 
+/* Only inspect this process's original pass-2 holders under native locks.
+ * Full fence/WALR and source revalidation surrounds the observation. */
+uint64
+cluster_recovery_merge_founder_serial_v1(const ClusterRecoveryFencePlan *plan, uint16 thread)
+{
+	if (!recovery_fence_plan_valid(plan) || !plan->sealed || !plan->committed
+		|| !plan->serial_held || plan->serial_suspended || plan->episode_revoked
+		|| !plan->episode_id || plan->completed || plan->tx_stale || plan->own_thread != thread
+		|| plan->retention_pin == NULL || plan->origin_count == 0
+		|| plan->serial_guards.count != plan->origin_count
+		|| !plan->owner || plan->owner != CurrentResourceOwner
+		|| !MyProc || plan->episode_proc != MyProc || !MyLatch || plan->episode_latch != MyLatch)
+		return 0;
+	for (uint16 i = 0; i < plan->serial_guards.count; ++i) {
+		const ClusterRecoverySerialGuard *guard = &plan->serial_guards.guards[i];
+		if (!guard->held || guard->release_uncertain || !guard->lock_request.request_id)
+			return 0;
+	}
+	/* A suspend/resume keeps the episode id but reacquires the entire IR
+	 * set. Bind observations to this grant; no foreign authority is lent. */
+	return plan->serial_guards.guards[0].lock_request.request_id;
+}
+
 static bool
 recovery_fence_suspended_guards_current(ClusterRecoveryFencePlan *plan, uint64 episode_id)
 {

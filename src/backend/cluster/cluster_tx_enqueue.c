@@ -419,7 +419,7 @@ cluster_tx_enqueue_wait_internal(const ClusterTTStatusKey *holder_key, int effec
 								 bool current_mx_wait, uint64 current_mx_deadline_mono_us)
 {
 	int procno;
-	TimestampTz source_deadline = 0;
+	uint64 source_deadline_us = 0;
 	ClusterTxwResult result = CLUSTER_TXW_TIMEOUT;
 	ClusterLmdVertex tx_wfg_waiter;
 	bool tx_wfg_registered = false;
@@ -449,7 +449,8 @@ cluster_tx_enqueue_wait_internal(const ClusterTTStatusKey *holder_key, int effec
 		if (current_mx_deadline_mono_us == 0)
 			return CLUSTER_TXW_UNPROVABLE;
 	} else
-		source_deadline = GetCurrentTimestamp() + (TimestampTz)effective_timeout_ms * 1000;
+		source_deadline_us = txw_saturating_add_us(txw_monotonic_us(),
+												   (uint64)effective_timeout_ms * 1000);
 
 	if (!txw_slot_set(procno, holder_key, current_mx_wait))
 		return CLUSTER_TXW_UNPROVABLE;
@@ -557,7 +558,9 @@ cluster_tx_enqueue_wait_internal(const ClusterTTStatusKey *holder_key, int effec
 				(void)WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, wait_ms,
 								WAIT_EVENT_GES_TX_ENQUEUE_WAIT);
 				CHECK_FOR_INTERRUPTS();
-				result = CLUSTER_TXW_RETRY;
+				/* A victim signal can wake this slice. Consume it while this
+				 * wait_seq is still published for exact token matching. */
+				result = cluster_cancel_token_consume() ? CLUSTER_TXW_DEADLOCK : CLUSTER_TXW_RETRY;
 				break;
 			}
 
@@ -568,7 +571,7 @@ cluster_tx_enqueue_wait_internal(const ClusterTTStatusKey *holder_key, int effec
 				ClusterTTStatusSourceRequest source_request;
 				ClusterTTStatusSourceResult source_result;
 				bool found;
-				TimestampTz now;
+				uint64 now_us;
 
 				memset(&source_request, 0, sizeof(source_request));
 				source_request.key = holder_key;
@@ -577,19 +580,25 @@ cluster_tx_enqueue_wait_internal(const ClusterTTStatusKey *holder_key, int effec
 							== CLUSTER_SEMANTIC_ADMISSION_OK
 						&& source_result.bool_value;
 				cres = source_result.lookup;
+				/* The edge and this lookup must describe the same formation. */
+				if (cluster_epoch_get_current() != tx_wfg_waiter.cluster_epoch) {
+					result = CLUSTER_TXW_UNPROVABLE;
+					break;
+				}
 				if (found && cres.authoritative && txw_status_is_terminal(cres.status)) {
 					result = CLUSTER_TXW_RESOLVED;
 					break;
 				}
 
-				now = GetCurrentTimestamp();
-				if (now >= source_deadline) {
+				/* Wall-clock corrections must not spend or renew the wait budget. */
+				now_us = txw_monotonic_us();
+				if (now_us >= source_deadline_us) {
 					result = CLUSTER_TXW_TIMEOUT;
 					pg_atomic_fetch_add_u64(&ClusterTxw->timeout_count, 1);
 					break;
 				}
 
-				wait_ms = (long)((source_deadline - now) / 1000);
+				wait_ms = (long)((source_deadline_us - now_us) / 1000);
 			}
 			if (wait_ms <= 0)
 				wait_ms = 1;

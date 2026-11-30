@@ -39,7 +39,7 @@ use Test::More;
 		my $data = $self->data_dir;
 		File::Path::make_path("$data/global", "$data/pg_wal");
 		PostgreSQL::Test::Utils::append_to_file("$data/global/pg_control", "12345\n");
-		PostgreSQL::Test::Utils::append_to_file("$data/postgresql.conf", "# initdb\n");
+		PostgreSQL::Test::Utils::append_to_file("$data/postgresql.conf", "fsync = off\n");
 	}
 
 	sub setting
@@ -61,6 +61,7 @@ use Test::More;
 		my $root = $self->setting('cluster.shared_data_dir');
 		my $local = $self->data_dir . '/global/pg_control';
 		$self->{seed_root} = $root;
+		$self->{seed_fsync} = $self->setting('fsync');
 		File::Copy::copy($local, "$root/global/pg_control") or die "copy seed: $!";
 		unlink($local) or die "unlink seed: $!";
 		symlink("$root/global/pg_control", $local) or die "symlink seed: $!";
@@ -105,6 +106,8 @@ use Test::More;
 			wal_threads_root => 1, quorum_voting_disks => 1,
 			true_shared_sysid_cf => 1, shared_data => $with_data);
 		my $root = $pair->{shared_control_root};
+		is($pair->node0->{seed_fsync}, 'on', 'seed enables fsync before its first start');
+		is($pair->node1->setting('fsync'), 'on', 'backup peer inherits durable writes');
 		is_deeply([grep { /^--pgrac-hw-snapshot-/ } @{$pair->node0->{init_extra}}],
 			["--pgrac-hw-snapshot-root=$root", '--pgrac-hw-snapshot-owner=0'],
 			'seed delegates its initial HW metadata to the original initdb owner');
@@ -133,6 +136,7 @@ use Test::More;
 	{
 		is($node->setting('cluster.shared_data_dir'), $data_pair->shared_data_root,
 			'data-only configuration keeps the requested data root');
+		is($node->setting('fsync'), 'off', 'data-only pair retains the TAP fsync setting');
 		ok(!defined($node->setting('cluster.controlfile_shared_authority')),
 			'data-only pair does not enable shared control implicitly');
 		ok(!-l($node->data_dir . '/global/pg_control'),

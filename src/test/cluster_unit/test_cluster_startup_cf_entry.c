@@ -11,6 +11,7 @@
 #include "cluster/cluster_wal_writer.h"
 #include "cluster/cluster_config_members.h"
 #include "cluster/cluster_recovery_merge.h"
+#include "cluster/cluster_recovery_debt_internal.h"
 #include "cluster/cluster_reconfig.h"
 #include "cluster/cluster_recovery_duty.h"
 #include "cluster/cluster_wal_inputs.h"
@@ -94,7 +95,7 @@ static ControlFileData control;
 static ControlFileData *ControlFile = &control;
 static LWLockPadded entry_locks[NUM_INDIVIDUAL_LWLOCKS];
 LWLockPadded *MainLWLockArray = entry_locks;
-static bool entry_native_lock, entry_authority;
+static bool entry_native_lock, entry_authority, entry_quorum_pending;
 static ClusterWalStartupImage clusterStartupWriter, entry_selected;
 static bool clusterStartupWriterSelected, clusterStartupWriterBound, clusterStartupWriterInstalled;
 static EndOfWalRecoveryInfo input;
@@ -256,8 +257,16 @@ WaitLatch(Latch *latch, int events, long timeout, uint32 event)
 bool
 cluster_recovery_transport_components_current(void)
 {
-	return entry_authority;
+	return entry_authority && !entry_quorum_pending;
 }
+
+bool
+cluster_startup_cf_wait_current(bool *pending)
+{
+	*pending = entry_authority && entry_quorum_pending;
+	return entry_authority && !entry_quorum_pending;
+}
+
 static uint64
 cluster_checkpoint_wait_budget_remaining_us(uint64 started pg_attribute_unused())
 {
@@ -379,6 +388,7 @@ entry_fixture(bool recovery)
 	entry_output = InvalidXLogRecPtr;
 	entry_native_lock = false;
 	entry_authority = true;
+	entry_quorum_pending = false;
 	entry_ack_at = 3;
 	entry_on_wait = NULL;
 	entry_on_release_wait = NULL;
@@ -949,6 +959,105 @@ entry_clean_call(ClusterWalStartupCleanInputV1 *out, ClusterControlRootResult *r
 	}
 	PG_END_TRY();
 	return completed;
+}
+
+/* The original retirement ACK arrives while the quorum publisher is busy.
+ * No new ROOT access until the unchanged formation has a current sample. */
+static void
+entry_publish_quorum_during_retirement(void)
+{
+	entry_quorum_pending = entry_waits < 4;
+}
+
+UT_TEST(startup_cf_retirement_resamples_quorum_before_resuming_root)
+{
+	for (unsigned clean = 0; clean < 2; ++clean) {
+		ClusterWalStartupCleanInputV1 observed = { 0 };
+		ClusterControlRootResult result = CLUSTER_CONTROL_ROOT_ABSENT;
+		uint64 cookie;
+		bool completed;
+
+		entry_fixture(false);
+		entry_on_wait = entry_publish_quorum_during_retirement;
+		entry_ack_at = 2;
+		if (clean) {
+			clusterStartupWriter.phase = entry_selected.phase = CLUSTER_WAL_STARTUP_INITIALIZING;
+			entry_clean_consumer = true;
+			entry_read_timeouts = 1;
+			completed = entry_clean_call(&observed, &result);
+			cookie = entry_read_cookie;
+		} else {
+			cookie = entry_timeout(ShareLock);
+			completed = entry_call();
+		}
+		entry_cleanup(clean ? ExclusiveLock : ShareLock, cookie);
+		UT_ASSERT(completed);
+		UT_ASSERT_EQ(entry_waits, 4);
+		UT_ASSERT_EQ(entry_root_calls, clean ? 2 : 3);
+		if (clean)
+			UT_ASSERT_EQ(result, CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+		else
+			UT_ASSERT(clusterStartupWriterBound);
+	}
+}
+
+static void
+entry_stop_after_retirement(void)
+{
+	entry_quorum_pending = true;
+	if (entry_waits != 3)
+		return;
+	/* The second wake acknowledged this exact request. */
+	UT_ASSERT(cluster_control_request_empty());
+	UT_ASSERT(!cluster_cf_held(ShareLock) && !cluster_cf_held(ExclusiveLock));
+	if (startup_fixture_armed)
+		entry_shutdown();
+	else
+		entry_authority = false;
+}
+
+UT_TEST(startup_cf_pending_quorum_honors_shutdown_and_authority_loss_after_ack)
+{
+	for (unsigned clean = 0; clean < 2; ++clean)
+		for (unsigned shutdown = 0; shutdown < 2; ++shutdown) {
+			ClusterWalStartupCleanInputV1 observed = { 0 };
+			ClusterControlRootResult result = CLUSTER_CONTROL_ROOT_ABSENT;
+			uint64 writer_cookie = 0;
+			volatile bool exited = false;
+
+			entry_fixture(false);
+			entry_on_wait = entry_stop_after_retirement;
+			entry_ack_at = 2;
+			if (clean) {
+				clusterStartupWriter.phase = entry_selected.phase
+					= CLUSTER_WAL_STARTUP_INITIALIZING;
+				entry_clean_consumer = true;
+				entry_read_timeouts = 1;
+			} else
+				writer_cookie = entry_timeout(ShareLock);
+			startup_fixture_armed = shutdown;
+			if (sigsetjmp(startup_fixture_exit, 1) == 0) {
+				if (clean)
+					UT_ASSERT(!entry_clean_call(&observed, &result));
+				else
+					UT_ASSERT(!entry_call());
+			} else
+				exited = true;
+			UT_ASSERT_EQ(exited, shutdown);
+			if (exited) {
+				UT_ASSERT_EQ(startup_fixture_exit_code, 1);
+				PG_exception_stack = NULL;
+				error_context_stack = NULL;
+				proc_exit_inprogress = shutdown_requested = false;
+			} else
+				UT_ASSERT_EQ(entry_code, ERRCODE_CLUSTER_CONTROLFILE_AUTHORITY_UNAVAILABLE);
+			startup_fixture_armed = false;
+			UT_ASSERT_EQ(entry_waits, 3);
+			UT_ASSERT_EQ(entry_root_calls, clean ? 1 : 0);
+			UT_ASSERT(!clusterStartupWriterBound && !clusterStartupWriterInstalled);
+			entry_cleanup(clean ? ExclusiveLock : ShareLock,
+						  clean ? entry_read_cookie : writer_cookie);
+		}
 }
 
 UT_TEST(startup_cf_clean_wait_rejects_changed_owner_or_retirement_identity)
@@ -6909,7 +7018,9 @@ main(void)
 		UT_DONE();
 		return ut_failed_count != 0;
 	}
-	UT_PLAN(263);
+	UT_PLAN(265);
+	UT_RUN(startup_cf_retirement_resamples_quorum_before_resuming_root);
+	UT_RUN(startup_cf_pending_quorum_honors_shutdown_and_authority_loss_after_ack);
 	UT_RUN(startup_cf_timeout_waits_for_exact_completion_before_begin);
 	UT_RUN(startup_cf_completion_does_not_preserve_changed_native_input);
 	UT_RUN(startup_cf_unsafe_native_context_never_takes_a_registry_lock);

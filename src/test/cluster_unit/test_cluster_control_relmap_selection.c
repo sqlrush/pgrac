@@ -33,6 +33,11 @@ void cluster_cold_typed_relmap_create_failed_v2(ClusterColdTypedV1 *t)
 }
 #endif
 
+/* These selection fixtures do not own the LMON serving grant. */
+volatile uint32 CritSectionCount;
+int cluster_node_id;
+bool cluster_cf_held_by(LOCKMODE mode, const void *caller) { return false; }
+
 static uint64 cf_sequence = 1;
 uint64 cluster_cf_attempt_sequence(void);
 uint64 cluster_cf_attempt_sequence(void)

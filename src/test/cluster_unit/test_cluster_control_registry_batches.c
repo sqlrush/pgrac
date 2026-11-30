@@ -267,11 +267,6 @@ BasicOpenFilePerm(const char *p, int flags, mode_t mode)
 	return open(p, flags, mode);
 }
 int
-pg_fsync(int fd)
-{
-	return fsync(fd);
-}
-int
 durable_rename(const char *old, const char *new, int elevel)
 {
 	root_renames++;

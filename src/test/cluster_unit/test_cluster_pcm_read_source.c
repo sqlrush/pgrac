@@ -170,6 +170,10 @@ fixture_source_complete(BufferDesc *buf, ClusterPcmReadSource *source, bool inst
 		source->pending_s = false;
 	}
 }
+static uint64 fixture_formation = 1;
+static bool fixture_frozen;
+#define cluster_epoch_get_current() fixture_formation
+#define cluster_semantic_survivor_reference_current(epoch) (!fixture_frozen && (epoch) == fixture_formation)
 #define cluster_gcs_block_read_source_complete fixture_source_complete
 #define cluster_bufmgr_trace_cleanup(buf, phase, token) ((void)0)
 #define cluster_block_io_trace_source(source, phase) ((void)0)
@@ -191,10 +195,12 @@ fixture_source_complete(BufferDesc *buf, ClusterPcmReadSource *source, bool inst
 #define elog(level, ...) ((void)0)
 #define LockBufHdr transition_lock_header
 #define BufTableHashCode(tag) 0
-#define BufMappingPartitionLock(hash) (&transition_mapping_lock)
+#define BufMappingPartitionLock(hash) ((void)(hash), &transition_mapping_lock)
 #define BufTableLookup(tag, hash) 0
 #define GetBufferDescriptor(id) transition_buf
 #include "test_cluster_pcm_read_source_owner.inc"
+#undef cluster_epoch_get_current
+#undef cluster_semantic_survivor_reference_current
 #undef GetBufferDescriptor
 #undef BufTableLookup
 #undef BufMappingPartitionLock
@@ -216,12 +222,89 @@ fixture_source_complete(BufferDesc *buf, ClusterPcmReadSource *source, bool inst
 #undef cluster_block_io_trace_source
 #undef cluster_bufmgr_trace_cleanup
 
+static bool release_reread_pin_at_cas;
+
+/* At the off-header GRD census, a second backend already owns a native
+ * pin. Its original PI reread starts, aborts and drops its private pin. */
+static int
+abort_pi_reread_at_census(BufferTag tag, uint64 epoch, uint64 *hash)
+{
+	UT_ASSERT(BufferTagsEqual(&tag, &transition_buf->tag));
+	UT_ASSERT_EQ(epoch, 9);
+	UT_ASSERT_EQ(BUF_STATE_GET_REFCOUNT(pg_atomic_read_u32(&transition_buf->state)), 2);
+	UT_ASSERT(StartBufferIO(transition_buf, true));
+	UT_ASSERT_EQ(transition_buf->buffer_type, BUF_TYPE_CURRENT);
+	transition_production_abort(BufferDescriptorGetBuffer(transition_buf));
+	if (!release_reread_pin_at_cas) {
+		abort_read_image_unpin(transition_buf);
+		UT_ASSERT_EQ(BUF_STATE_GET_REFCOUNT(pg_atomic_read_u32(&transition_buf->state)), 1);
+	}
+	*hash = 1;
+	return 1;
+}
+
+/* Release the reader after the raw releaser sampled two pins. Its first CAS
+ * must lose, so the retry becomes responsible for the actual last pin. */
+static bool
+raw_unpin_compare_exchange(pg_atomic_uint32 *ptr, uint32 *expected, uint32 desired)
+{
+	bool release_reader = release_reread_pin_at_cas;
+	bool exchanged;
+
+	if (release_reader) {
+		release_reread_pin_at_cas = false;
+		UT_ASSERT_EQ(BUF_STATE_GET_REFCOUNT(*expected), 2);
+		abort_read_image_unpin(transition_buf);
+	}
+	exchanged = pg_atomic_compare_exchange_u32(ptr, expected, desired);
+	if (release_reader)
+		UT_ASSERT(!exchanged);
+	return exchanged;
+}
+
+static bool
+unexpected_pi_declaration(BufferTag tag, uint8 mode, XLogRecPtr lsn, SCN scn, void *arg)
+{
+	(void)tag; (void)mode; (void)lsn; (void)scn; (void)arg;
+	UT_ASSERT(false);
+	return false;
+}
+
 /* The stop census and all state predicates are the production bodies. Only
  * the descriptor inventory is reduced to the single first-fill fixture. */
 #define NBuffers 1
 #define GetBufferDescriptor(id) ((void)(id), transition_buf)
 #define LockBufHdr transition_lock_header
+#define BufTableHashCode(tag) ((void)(tag), 0U)
+#define BufMappingPartitionLock(hash) ((void)(hash), &transition_mapping_lock)
+#define LWLockAcquire transition_lock_acquire
+#define LWLockHeldByMe(lock) ((void)(lock), transition_content_held)
+#define LWLockConditionalAcquire transition_conditional_acquire
+#define LWLockRelease transition_lock_release
+#define WaitBufHdrUnlocked(buf) (pg_atomic_read_u32(&(buf)->state) & ~BM_LOCKED)
+#define ProcSendSignal(procno) ((void)(procno), abort_read_image_signals++)
+#define VALGRIND_MAKE_MEM_NOACCESS(addr, bytes) ((void)0)
+#define BufHdrGetBlock(buf) ((void)(buf), (Block)transition_page.data)
+#define pg_atomic_compare_exchange_u32 raw_unpin_compare_exchange
 #include "test_cluster_pcm_read_source_stop.inc"
+#undef pg_atomic_compare_exchange_u32
+#define cluster_epoch_get_current() UINT64_C(9)
+#define cluster_grd_block_redeclare_state_v1 abort_pi_reread_at_census
+#define cluster_bufmgr_should_pcm_track(buf) ((void)(buf), true)
+#include "test_cluster_block_redeclare_scan.inc"
+#undef cluster_bufmgr_should_pcm_track
+#undef cluster_grd_block_redeclare_state_v1
+#undef cluster_epoch_get_current
+#undef BufHdrGetBlock
+#undef VALGRIND_MAKE_MEM_NOACCESS
+#undef ProcSendSignal
+#undef WaitBufHdrUnlocked
+#undef LWLockRelease
+#undef LWLockConditionalAcquire
+#undef LWLockHeldByMe
+#undef LWLockAcquire
+#undef BufMappingPartitionLock
+#undef BufTableHashCode
 #undef LockBufHdr
 #undef GetBufferDescriptor
 #undef NBuffers
@@ -285,7 +368,7 @@ UT_TEST(test_cancelled_first_fill_last_pin_closes_strict_stop)
 	state = pg_atomic_read_u32(&buf.state);
 	UT_ASSERT((state & (BM_TAG_VALID | BM_IO_ERROR)) == (BM_TAG_VALID | BM_IO_ERROR));
 	UT_ASSERT((state & (BM_VALID | BM_IO_IN_PROGRESS)) == 0);
-	UT_ASSERT_EQ(cluster_bufmgr_stop_poll(false, false, NULL, NULL, &reason, NULL),
+	UT_ASSERT_EQ(cluster_bufmgr_normal_stop_observed(false, false, NULL, NULL, &reason, NULL),
 				 CLUSTER_NORMAL_STOP_INVALID);
 	UT_ASSERT(strcmp(reason, "BUFMGR_SHAPE_INVALID") == 0);
 	abort_read_image_pin.refcount = 1;
@@ -295,7 +378,7 @@ UT_TEST(test_cancelled_first_fill_last_pin_closes_strict_stop)
 	UT_ASSERT_EQ(abort_read_image_forgets, 1);
 	UT_ASSERT_EQ(abort_read_image_freed, 1);
 	UT_ASSERT_EQ(BUF_STATE_GET_REFCOUNT(pg_atomic_read_u32(&buf.state)), 0);
-	UT_ASSERT_EQ(cluster_bufmgr_stop_poll(false, false, NULL, NULL, &reason, NULL),
+	UT_ASSERT_EQ(cluster_bufmgr_normal_stop_observed(false, false, NULL, NULL, &reason, NULL),
 				 CLUSTER_NORMAL_STOP_READY);
 	UT_ASSERT_EQ(failed_read_deletes, 1);
 	UT_ASSERT_EQ(failed_read_frees, 1);
@@ -361,6 +444,281 @@ UT_TEST(test_failed_read_last_pin_preserves_unretired_frames)
 	ClusterPcmOwnArray = saved;
 }
 
+static ClusterNormalStopState stop_control;
+static ClusterNormalStopState *cl_normal_stop = &stop_control;
+AuxProcType MyAuxProcType = CheckpointerProcess;
+static bool release_raw_pin_before_census;
+
+/* Run the coordinator's real BUFMGR arm. The other inventory owners and
+ * the distributed barrier are outside this one-descriptor fixture. */
+static ClusterNormalStopPollResult
+fixture_buffer_census(bool normal_stop, bool post_checkpoint, bool require_pi_retired,
+					  ClusterNormalStopModuleObservation *observation)
+{
+	ClusterNormalStopModuleObservation current = {0};
+	ClusterNormalStopPollResult result = CLUSTER_NORMAL_STOP_INVALID;
+	BufferTag tag = {0};
+	int backend = -1;
+
+	switch (9) {
+#include "test_cluster_pcm_read_source_census.inc"
+	}
+	*observation = current;
+	return result;
+}
+
+static bool
+cl_normal_stop_checkpoint_run(ClusterPhase1FullStopPlan *plan,
+							  ClusterNormalStopModuleObservation *observation,
+							  bool after_checkpoint)
+{
+	UT_ASSERT(!after_checkpoint && plan != NULL);
+	if (release_raw_pin_before_census) {
+		uint32 state = pg_atomic_read_u32(&transition_buf->state);
+
+		UT_ASSERT_EQ(BUF_STATE_GET_REFCOUNT(state), 1);
+		UT_ASSERT_EQ(failed_read_frees, 0);
+		failed_read_mapping_contended = true;
+		cluster_bufmgr_unpin_for_gcs(transition_buf);
+		failed_read_mapping_contended = false;
+		UT_ASSERT_EQ(pg_atomic_read_u32(&transition_buf->state), state - BUF_REFCOUNT_ONE);
+		UT_ASSERT(state & BM_IO_ERROR);
+		UT_ASSERT_EQ(fixture_buffer_census(false, false, false, observation),
+					 CLUSTER_NORMAL_STOP_INVALID);
+		UT_ASSERT_EQ(fixture_buffer_census(true, true, true, observation),
+					 CLUSTER_NORMAL_STOP_INVALID);
+		UT_ASSERT_EQ(failed_read_frees, 0);
+		release_raw_pin_before_census = false;
+	}
+	return fixture_buffer_census(true, false, true, observation) == CLUSTER_NORMAL_STOP_READY;
+}
+
+#include "test_cluster_pcm_failed_read_prepare.inc"
+
+UT_TEST(test_formal_stop_handles_contended_last_unpin_after_prepare)
+{
+	enum { CLEAN_INPUT, ACTIVE_WRITE, DELIVERY, DIRTY_OUTPUT };
+	ClusterPcmOwnEntry *saved = ClusterPcmOwnArray;
+	bool saved_shared = cluster_shared_config;
+	ClusterPhase1FullStopPlan plan = {0};
+	ClusterNormalStopModuleObservation observation = {0};
+
+	pg_atomic_write_u32(&stop_control.frontends_gone, 1);
+	for (int scenario = CLEAN_INPUT; scenario <= DIRTY_OUTPUT; scenario++) {
+		BufferDesc buf;
+		ClusterPcmOwnEntry entry, before;
+		BufferTag tag;
+		uint32 state = BM_TAG_VALID | BUF_REFCOUNT_ONE;
+		bool clean = scenario == CLEAN_INPUT;
+
+		failed_read_fixture(&buf, &entry);
+		if (scenario == DIRTY_OUTPUT)
+			state |= BM_VALID | BM_DIRTY;
+		pg_atomic_write_u32(&buf.state, state);
+		cluster_bufmgr_pin_for_gcs_locked(&buf, transition_lock_header(&buf));
+		transition_owned_io = transition_io_wakes = 0;
+		UT_ASSERT(StartBufferIO(&buf, scenario != DIRTY_OUTPUT));
+		transition_production_abort(BufferDescriptorGetBuffer(&buf));
+		abort_read_image_unpin(&buf);
+		if (scenario == ACTIVE_WRITE)
+			UT_ASSERT_EQ(cluster_pcm_own_write_io_begin(0), CLUSTER_PCM_OWN_OK);
+		if (scenario == DELIVERY)
+			pg_atomic_write_u64(&entry.delivery_attempt, 49);
+		tag = buf.tag;
+		memcpy(&before, &entry, sizeof(before));
+		release_raw_pin_before_census = true;
+		UT_ASSERT_EQ(cluster_normal_stop_checkpoint_prepare(&plan, &observation), clean);
+		UT_ASSERT(!release_raw_pin_before_census);
+		UT_ASSERT_EQ(failed_read_deletes, clean);
+		UT_ASSERT_EQ(failed_read_frees, clean);
+		UT_ASSERT(strcmp(observation.reason, clean ? "BUFMGR_READY" : "BUFMGR_SHAPE_INVALID") == 0);
+		UT_ASSERT_EQ(pg_atomic_read_u32(&buf.state), clean ? 0 : (state - BUF_REFCOUNT_ONE) | BM_IO_ERROR);
+		if (!clean) {
+			UT_ASSERT(BufferTagsEqual(&tag, &buf.tag));
+			UT_ASSERT_EQ(memcmp(&before, &entry, sizeof(before)), 0);
+		}
+	}
+	ClusterPcmOwnArray = saved;
+	cluster_shared_config = saved_shared;
+}
+
+UT_TEST(test_prepare_retires_aborted_input_after_locked_final_unpin)
+{
+	ClusterPcmOwnEntry *saved = ClusterPcmOwnArray;
+	bool saved_shared = cluster_shared_config;
+	BufferDesc buf;
+	ClusterPcmOwnEntry entry;
+	ClusterPhase1FullStopPlan plan = {0};
+	ClusterNormalStopModuleObservation observation = {0};
+
+	pg_atomic_init_u32(&stop_control.frontends_gone, 0);
+	for (int output = 0; output < 2; output++) {
+		uint32 state;
+
+		failed_read_fixture(&buf, &entry);
+		state = BM_TAG_VALID | BUF_REFCOUNT_ONE;
+		if (output)
+			state |= BM_VALID | BM_DIRTY;
+		pg_atomic_write_u32(&buf.state, state);
+		transition_owned_io = transition_io_wakes = 0;
+		UT_ASSERT(StartBufferIO(&buf, !output));
+		transition_production_abort(BufferDescriptorGetBuffer(&buf));
+		transition_mapping_held = true;
+		abort_read_image_unpin(&buf);
+		UT_ASSERT(transition_mapping_held);
+		transition_mapping_held = false;
+		state = pg_atomic_read_u32(&buf.state);
+		UT_ASSERT(state & BM_IO_ERROR);
+		UT_ASSERT_EQ(BUF_STATE_GET_REFCOUNT(state), 0);
+		UT_ASSERT_EQ(cluster_bufmgr_normal_stop_observed(false, false, NULL, NULL, NULL, NULL),
+					 CLUSTER_NORMAL_STOP_INVALID);
+		pg_atomic_write_u32(&stop_control.frontends_gone, 0);
+		UT_ASSERT(!cluster_normal_stop_checkpoint_prepare(&plan, &observation));
+		UT_ASSERT_EQ(failed_read_deletes + failed_read_frees, 0);
+		pg_atomic_write_u32(&stop_control.frontends_gone, 1);
+		UT_ASSERT_EQ(cluster_normal_stop_checkpoint_prepare(&plan, &observation), !output);
+		UT_ASSERT_EQ(cluster_normal_stop_checkpoint_prepare(&plan, &observation), !output);
+		UT_ASSERT_EQ(failed_read_deletes, !output);
+		UT_ASSERT_EQ(failed_read_frees, !output);
+		UT_ASSERT_EQ(pg_atomic_read_u32(&buf.state), output ? state : 0);
+		UT_ASSERT(strcmp(observation.reason, output ? "BUFMGR_SHAPE_INVALID" : "BUFMGR_READY") == 0);
+	}
+	ClusterPcmOwnArray = saved;
+	cluster_shared_config = saved_shared;
+}
+
+UT_TEST(test_redeclare_last_raw_pin_retires_only_an_aborted_clean_reread)
+{
+	enum { CLEAN, MAPPING_BUSY, WAL_PRESENT, CAS_RETRY };
+	ClusterPcmOwnEntry *saved = ClusterPcmOwnArray;
+	bool saved_shared = cluster_shared_config;
+
+	for (int scenario = CLEAN; scenario <= CAS_RETRY; scenario++) {
+		ClusterPcmOwnEntry entry;
+		BufferDesc buf;
+		uint32 state;
+		bool retired = scenario == CLEAN || scenario == CAS_RETRY;
+
+		failed_read_fixture(&buf, &entry);
+		buf.buffer_type = BUF_TYPE_PI;
+		pg_atomic_write_u32(&buf.state, BM_TAG_VALID | BM_PERMANENT | BUF_REFCOUNT_ONE);
+		transition_owned_io = transition_io_wakes = 0;
+		release_reread_pin_at_cas = scenario == CAS_RETRY;
+		failed_read_mapping_contended = scenario == MAPPING_BUSY;
+		if (scenario == WAL_PRESENT)
+			transition_first_state = CLUSTER_PAGE_WAL_FIRST_PRESENT;
+
+		/* The scan's content-lock recheck uses the shared-reader fixture. */
+		transition_copy_active = true;
+		UT_ASSERT_EQ(cluster_bufmgr_redeclare_scan_chunk(0, 1, unexpected_pi_declaration, NULL), -1);
+		transition_copy_active = false;
+		state = pg_atomic_read_u32(&buf.state);
+		UT_ASSERT(!release_reread_pin_at_cas);
+		UT_ASSERT_EQ(BUF_STATE_GET_REFCOUNT(state), 0);
+		UT_ASSERT_EQ(transition_owned_io, 0);
+		UT_ASSERT_EQ(transition_io_wakes, 1);
+		UT_ASSERT_EQ(abort_read_image_forgets, 1);
+		UT_ASSERT(!transition_mapping_held && !transition_content_held);
+		UT_ASSERT_EQ(failed_read_deletes, retired);
+		UT_ASSERT_EQ(failed_read_frees, retired);
+		UT_ASSERT_EQ(state, retired ? 0 : BM_TAG_VALID | BM_PERMANENT | BM_IO_ERROR);
+		UT_ASSERT_EQ(cluster_bufmgr_normal_stop_observed(false, false, NULL, NULL, NULL, NULL),
+					 retired ? CLUSTER_NORMAL_STOP_READY : CLUSTER_NORMAL_STOP_INVALID);
+
+		failed_read_mapping_contended = false;
+		UT_ASSERT_EQ(cluster_bufmgr_normal_stop_drain(NULL, NULL, NULL, NULL),
+					 scenario == WAL_PRESENT ? CLUSTER_NORMAL_STOP_INVALID : CLUSTER_NORMAL_STOP_READY);
+		UT_ASSERT_EQ(failed_read_frees, scenario != WAL_PRESENT);
+		if (scenario == WAL_PRESENT)
+			UT_ASSERT(pg_atomic_read_u32(&buf.state) & BM_IO_ERROR);
+		transition_first_state = CLUSTER_PAGE_WAL_FIRST_ABSENT;
+	}
+	ClusterPcmOwnArray = saved;
+	cluster_shared_config = saved_shared;
+}
+
+UT_TEST(test_raw_last_pin_keeps_failed_dirty_output)
+{
+	ClusterPcmOwnEntry *saved = ClusterPcmOwnArray;
+	bool saved_shared = cluster_shared_config;
+	ClusterPcmOwnEntry entry;
+	BufferDesc buf;
+	uint32 state = BM_VALID | BM_DIRTY | BM_TAG_VALID;
+
+	failed_read_fixture(&buf, &entry);
+	pg_atomic_write_u32(&buf.state, state | BUF_REFCOUNT_ONE);
+	cluster_bufmgr_pin_for_gcs_locked(&buf, transition_lock_header(&buf));
+	transition_owned_io = transition_io_wakes = 0;
+	UT_ASSERT(StartBufferIO(&buf, false));
+	transition_production_abort(BufferDescriptorGetBuffer(&buf));
+	abort_read_image_unpin(&buf);
+	cluster_bufmgr_unpin_for_gcs(&buf);
+	UT_ASSERT_EQ(pg_atomic_read_u32(&buf.state), state | BM_IO_ERROR);
+	UT_ASSERT_EQ(failed_read_lock_acquires, 0);
+	UT_ASSERT_EQ(failed_read_deletes + failed_read_frees, 0);
+	UT_ASSERT_EQ(cluster_bufmgr_normal_stop_observed(false, false, NULL, NULL, NULL, NULL),
+				 CLUSTER_NORMAL_STOP_INVALID);
+	ClusterPcmOwnArray = saved;
+	cluster_shared_config = saved_shared;
+}
+
+UT_TEST(test_stop_preserves_a_successor_or_unretired_responsibility)
+{
+	ClusterPcmOwnEntry *saved = ClusterPcmOwnArray;
+	bool saved_shared = cluster_shared_config;
+	ClusterPhase1FullStopPlan plan = {0};
+	ClusterNormalStopModuleObservation observation = {0};
+
+	pg_atomic_write_u32(&stop_control.frontends_gone, 1);
+	for (int scenario = 0; scenario < 8; scenario++) {
+		BufferDesc buf;
+		ClusterPcmOwnEntry entry;
+		BufferTag tag;
+
+		failed_read_fixture(&buf, &entry);
+		transition_mapping_held = true;
+		abort_read_image_unpin(&buf);
+		transition_mapping_held = false;
+		tag = buf.tag;
+		switch (scenario) {
+			case 0: failed_read_lock_drift = 5; break; /* same tag, next generation */
+			case 1: entry.service_waiters = 1; break;
+			case 2: transition_first_state = CLUSTER_PAGE_WAL_FIRST_PRESENT; break;
+			case 3: pg_atomic_write_u32(&entry.flags, PCM_OWN_FLAG_GRANT_PENDING); break;
+			case 4: pg_atomic_write_u64(&entry.delivery_attempt, 19); break;
+			case 5: buf.pi_buf_id = 1; break;
+			case 6: buf.cr_chain_head = 1; break;
+			case 7: buf.cf_request_count = 1; break;
+		}
+		UT_ASSERT(!cluster_normal_stop_checkpoint_prepare(&plan, &observation));
+		UT_ASSERT_EQ(failed_read_deletes + failed_read_frees, 0);
+		UT_ASSERT_EQ(pg_atomic_read_u32(&buf.state), BM_IO_ERROR | BM_TAG_VALID);
+		UT_ASSERT(BufferTagsEqual(&tag, &buf.tag));
+		UT_ASSERT(strcmp(observation.reason, "BUFMGR_SHAPE_INVALID") == 0);
+		transition_first_state = CLUSTER_PAGE_WAL_FIRST_ABSENT;
+	}
+	ClusterPcmOwnArray = saved;
+	cluster_shared_config = saved_shared;
+}
+
+UT_TEST(test_failed_input_cannot_retire_an_output_episode)
+{
+	ClusterPcmOwnEntry *saved = ClusterPcmOwnArray;
+	bool saved_shared = cluster_shared_config;
+	ClusterPcmOwnEntry entry;
+	BufferDesc buf;
+
+	failed_read_fixture(&buf, &entry);
+	UT_ASSERT_EQ(cluster_pcm_own_write_io_begin(0), CLUSTER_PCM_OWN_OK);
+	abort_read_image_unpin(&buf);
+	UT_ASSERT_EQ(failed_read_deletes + failed_read_frees, 0);
+	UT_ASSERT(pg_atomic_read_u32(&buf.state) & BM_IO_ERROR);
+	UT_ASSERT_EQ(cluster_bufmgr_normal_stop_observed(false, false, NULL, NULL, NULL, NULL),
+				 CLUSTER_NORMAL_STOP_INVALID);
+	ClusterPcmOwnArray = saved;
+	cluster_shared_config = saved_shared;
+}
+
 UT_TEST(test_failed_read_multiple_pins_retire_only_on_final_release)
 {
 	ClusterPcmOwnEntry *saved = ClusterPcmOwnArray;
@@ -388,7 +746,7 @@ UT_TEST(test_failed_read_multiple_pins_retire_only_on_final_release)
 		UT_ASSERT_EQ(failed_read_deletes, 1);
 		UT_ASSERT_EQ(failed_read_frees, 1);
 		UT_ASSERT_EQ(pg_atomic_read_u32(&buf.state) & (BUF_FLAG_MASK | BUF_REFCOUNT_MASK), 0);
-		UT_ASSERT_EQ(cluster_bufmgr_stop_poll(false, false, NULL, NULL, NULL, NULL),
+		UT_ASSERT_EQ(cluster_bufmgr_normal_stop_observed(false, false, NULL, NULL, NULL, NULL),
 					 CLUSTER_NORMAL_STOP_READY);
 		UT_ASSERT(!transition_mapping_held);
 	}
@@ -443,7 +801,7 @@ UT_TEST(test_failed_read_revalidates_under_mapping_lock)
 		UT_ASSERT_EQ(failed_read_deletes + failed_read_frees, 0);
 		UT_ASSERT(pg_atomic_read_u32(&buf.state) & BM_IO_ERROR);
 		UT_ASSERT(!transition_mapping_held);
-		UT_ASSERT_EQ(cluster_bufmgr_stop_poll(false, false, NULL, NULL, NULL, NULL),
+		UT_ASSERT_EQ(cluster_bufmgr_normal_stop_observed(false, false, NULL, NULL, NULL, NULL),
 					 CLUSTER_NORMAL_STOP_INVALID);
 	}
 	cluster_shared_config = saved_shared;
@@ -474,7 +832,7 @@ UT_TEST(test_io_abort_crossing_last_pin_probe_still_retires_frame)
 	UT_ASSERT_EQ(failed_read_deletes, 1);
 	UT_ASSERT_EQ(failed_read_frees, 1);
 	UT_ASSERT_EQ(failed_read_lock_acquires, 2);
-	UT_ASSERT_EQ(cluster_bufmgr_stop_poll(false, false, NULL, NULL, NULL, NULL),
+	UT_ASSERT_EQ(cluster_bufmgr_normal_stop_observed(false, false, NULL, NULL, NULL, NULL),
 				 CLUSTER_NORMAL_STOP_READY);
 	failed_read_other_pin_deferred = false;
 	cluster_shared_config = saved_shared;
@@ -636,6 +994,55 @@ UT_TEST(test_first_fill_error_owner_orders_rollback_retirement_and_io_abort)
 	fixture_cancel = true;
 	fixture_quiet = true;
 	fixture_release_error = false;
+	ClusterPcmOwnArray = saved;
+}
+
+UT_TEST(test_frozen_disk_grant_cannot_publish_or_release_another_reservation)
+{
+	ClusterPcmOwnEntry *saved = ClusterPcmOwnArray;
+	for (int phase = 0; phase < 3; phase++) {
+		BufferDesc buf;
+		ClusterPcmOwnEntry entry;
+		ClusterBufmgrReadSource read = { 0 };
+		volatile bool caught = false;
+
+		n_predecessor_fixture(&buf, &entry, BUF_TYPE_PI);
+		transition_buf = &buf;
+		transition_content_held = false;
+		pg_atomic_write_u32(&buf.state, BM_TAG_VALID | BM_IO_IN_PROGRESS | BUF_REFCOUNT_ONE);
+		fixture_kind = CLUSTER_PCM_SOURCE_DISK_GRANT;
+		fixture_cancel = fixture_release_error = false;
+		fixture_quiet = true;
+		fixture_io_aborts = fixture_releases = 0;
+		read.buf = &buf;
+		cluster_bufmgr_pcm_read_source_begin(&buf, &read);
+		fixture_frozen = phase != 2;
+		if (phase == 2)
+			fixture_formation++;
+		PG_TRY();
+		{
+			if (phase == 0)
+				(void)cluster_bufmgr_pcm_read_source_disk_allowed(&buf, &read);
+			else
+				cluster_bufmgr_pcm_read_source_finish(&buf, &read);
+		}
+		PG_CATCH();
+		{
+			caught = true;
+		}
+		PG_END_TRY();
+		UT_ASSERT(caught);
+		UT_ASSERT_EQ(buf.buffer_type, BUF_TYPE_PI);
+		UT_ASSERT_EQ(buf.pcm_state, PCM_STATE_N);
+		UT_ASSERT_EQ(cluster_pcm_own_reservation_token_get(0), read.token);
+		cluster_bufmgr_pcm_read_source_cleanup(&buf, &read);
+		UT_ASSERT(!read.pending && !read.content_locked);
+		UT_ASSERT_EQ(fixture_releases, 1);
+		UT_ASSERT_EQ(fixture_io_aborts, 1);
+		UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0);
+		fixture_frozen = false;
+	}
+	fixture_cancel = true;
 	ClusterPcmOwnArray = saved;
 }
 
@@ -993,7 +1400,14 @@ UT_TEST(test_quiet_receipt_count_trace_is_default_off_and_reports_consumption_dr
 int
 main(void)
 {
-	UT_PLAN(20);
+	UT_PLAN(27);
+	UT_RUN(test_formal_stop_handles_contended_last_unpin_after_prepare);
+	UT_RUN(test_raw_last_pin_keeps_failed_dirty_output);
+	UT_RUN(test_redeclare_last_raw_pin_retires_only_an_aborted_clean_reread);
+	UT_RUN(test_stop_preserves_a_successor_or_unretired_responsibility);
+	UT_RUN(test_prepare_retires_aborted_input_after_locked_final_unpin);
+	UT_RUN(test_failed_input_cannot_retire_an_output_episode);
+	UT_RUN(test_frozen_disk_grant_cannot_publish_or_release_another_reservation);
 	UT_RUN(test_cancelled_first_fill_last_pin_closes_strict_stop);
 	UT_RUN(test_failed_read_last_pin_preserves_unretired_frames);
 	UT_RUN(test_failed_read_multiple_pins_retire_only_on_final_release);

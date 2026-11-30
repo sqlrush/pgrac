@@ -518,6 +518,14 @@ ForEachLWLockHeldByMe(void (*callback)(LWLock *, LWLockMode, void *), void *cont
 {
 	if (lock_depth != 0) callback(BufferDescriptorGetContentLock(GetBufferDescriptor(0)), LW_EXCLUSIVE, context);
 }
+/* No first-WAL binding table is attached in the CR cache fixture. */
+ClusterPageWalFirstResultV1
+cluster_page_wal_first_observe_locked_v1(BufferDesc *buf, ClusterPageWalRefV1 *out)
+{
+	memset(out, 0, sizeof(*out));
+	return CLUSTER_PAGE_WAL_FIRST_INVALID;
+}
+
 static void
 failed_read_snapshot(BufferDesc *buf, uint32 state, ClusterPcmOwnSnapshot *out)
 {

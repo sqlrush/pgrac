@@ -34,6 +34,13 @@ typedef struct ClusterColdCtrcPageProgressV1 ClusterColdCtrcPageProgressV1;
 
 static void cluster_recovery_cold_observation_close(struct ClusterRecoveryStartV1 *start);
 
+/* This isolated phase has never acquired the recovery namespace lock. */
+static void
+cluster_recovery_relmap_release(int code, Datum arg)
+{
+	UT_ASSERT(code == 0 && arg == (Datum)0);
+}
+
 #include "test_cluster_cold_eor_inputs.inc"
 
 static struct ClusterRecoveryStartV1 original_start;

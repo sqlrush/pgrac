@@ -54,7 +54,16 @@ static Oid relmap_pending_tablespace;
 #pragma push_macro("cluster_relmap_recovery_native_terminal_sync")
 #undef cluster_relmap_recovery_native_terminal_sync
 #define cluster_relmap_recovery_native_terminal_sync test_relmap_native_commit_sync
+static bool relmap_unpublished_binding;
+static bool relmap_test_has_binding(TransactionId xid)
+{
+	return relmap_have_binding || relmap_unpublished_binding;
+}
+#pragma push_macro("cluster_tt_local_has_binding")
+#undef cluster_tt_local_has_binding
+#define cluster_tt_local_has_binding relmap_test_has_binding
 #include "../../backend/cluster/cluster_relmap_retention_runtime.c"
+#pragma pop_macro("cluster_tt_local_has_binding")
 #pragma pop_macro("cluster_relmap_recovery_native_terminal_sync")
 #pragma pop_macro("MyDatabaseTableSpace")
 #pragma pop_macro("GetCurrentFullTransactionIdIfAny")
@@ -210,6 +219,63 @@ relmap_runtime_prepare_stage(ClusterRelmapOwnerSampleV2 *sample,
 	identity->dbid = shared ? InvalidOid : MyDatabaseId;
 	UT_ASSERT_EQ(cluster_relmap_retention_runtime_begin_v2(sample, identity, 8),
 		CLUSTER_RELMAP_RETENTION_OK);
+}
+
+/* The backend's terminal TT probe and the Startup borrow are independent. */
+UT_TEST(test_debt_borrows_original_generation_and_terminal_tt_observation)
+{
+	ClusterRelmapOwnerSampleV2 sample;
+	ClusterRelmapV2Namespace identity;
+	ClusterRelmapRetentionDirectory *dir;
+	ClusterRelmapRetentionKey key;
+	ClusterRelmapDebtOwnerV2 owner, unchanged;
+	relmap_runtime_prepare_stage(&sample, &identity, 0, true);
+	dir = &relmap_runtime_shmem->directories[0];
+	key = dir->pins[0].key;
+	memset(&owner, 0x5a, sizeof(owner));
+	unchanged = owner;
+	MyBackendType = B_STARTUP; MyAuxProcType = StartupProcess;
+	UT_ASSERT(!cluster_relmap_retention_runtime_debt_owner_v2(&key, 456, &owner));
+	UT_ASSERT(!memcmp(&unchanged, &owner, sizeof(owner)));
+	MyBackendType = B_BACKEND; MyAuxProcType = NotAnAuxProcess;
+	cluster_relmap_retention_runtime_terminal_tt_probe_v2((TransactionId)key.top_full_xid);
+	UT_ASSERT(!dir->pins[0].terminal_no_tt);
+	relmap_in_transaction = false;
+	relmap_unpublished_binding = true;
+	cluster_relmap_retention_runtime_terminal_tt_probe_v2((TransactionId)key.top_full_xid);
+	MyBackendType = B_STARTUP; MyAuxProcType = StartupProcess;
+	UT_ASSERT(!cluster_relmap_retention_runtime_debt_owner_v2(&key, 456, &owner));
+	MyBackendType = B_BACKEND; MyAuxProcType = NotAnAuxProcess;
+	relmap_unpublished_binding = false;
+	dir->pins[1] = dir->pins[0];
+	dir->pins[1].key.identity.dbid = 77;
+	dir->pins[1].key.identity.shared = false;
+	dir->pins[1].has_tt_binding = true;
+	dir->pins[1].binding = relmap_binding;
+	cluster_relmap_retention_runtime_terminal_tt_probe_v2((TransactionId)key.top_full_xid);
+	UT_ASSERT(!dir->pins[0].terminal_no_tt);
+	memset(&dir->pins[1], 0, sizeof(dir->pins[1]));
+	cluster_relmap_retention_runtime_terminal_tt_probe_v2((TransactionId)key.top_full_xid);
+	MyBackendType = B_STARTUP; MyAuxProcType = StartupProcess;
+	UT_ASSERT(cluster_relmap_retention_runtime_debt_owner_v2(&key, 456, &owner));
+	UT_ASSERT_EQ(owner.generation, 7);
+	UT_ASSERT(!owner.has_binding);
+	++key.boot_incarnation;
+	UT_ASSERT(!cluster_relmap_retention_runtime_debt_owner_v2(&key, 456, &owner));
+	--key.boot_incarnation;
+	UT_ASSERT_EQ(cluster_relmap_retention_bind(dir, key.top_full_xid, &relmap_binding),
+		CLUSTER_RELMAP_RETENTION_OK);
+	UT_ASSERT(cluster_relmap_retention_runtime_debt_owner_v2(&key, 456, &owner));
+	UT_ASSERT(owner.has_binding && owner.binding.active_lsn == relmap_binding.active_lsn);
+	UT_ASSERT_EQ(cluster_relmap_retention_stage_start(dir, &key, 456), CLUSTER_RELMAP_RETENTION_OK);
+	UT_ASSERT(!cluster_relmap_retention_runtime_debt_owner_v2(&key, 457, &owner));
+	UT_ASSERT(cluster_relmap_retention_runtime_debt_owner_v2(&key, 456, &owner));
+	dir->generation = 0;
+	UT_ASSERT(!cluster_relmap_retention_runtime_debt_owner_v2(&key, 456, &owner));
+	dir->generation = 7;
+	dir->state = CLUSTER_RELMAP_RETENTION_BUILDING;
+	UT_ASSERT(!cluster_relmap_retention_runtime_debt_owner_v2(&key, 456, &owner));
+	MyBackendType = B_BACKEND; MyAuxProcType = NotAnAuxProcess;
 }
 
 UT_TEST(test_relmap_runtime_stage_routes_original_owner_namespace_and_lock)

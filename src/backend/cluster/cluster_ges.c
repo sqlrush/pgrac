@@ -80,6 +80,7 @@
 #include "miscadmin.h"
 #include "pgstat.h"
 #include "port/atomics.h"
+#include "portability/instr_time.h"
 #include "storage/shmem.h"
 #include "utils/elog.h"
 #include "utils/timeout.h"
@@ -2754,6 +2755,18 @@ ges_timed_sleep(ConditionVariable *cv, long timeout_ms, uint32 wait_event,
 	return timed_out;
 }
 
+/* The retained native grant is promotable only on its original formation,
+ * master and requester-side routing generation (ges_request_grant_is_current). */
+static bool
+ges_remote_tx_route_changed(const ClusterGesHwGrant *grant, const ClusterResId *resid)
+{
+	uint64 generation;
+
+	return cluster_epoch_get_current() != grant->key.cluster_epoch
+		   || cluster_grd_lookup_master_gen(resid, &generation) != grant->master
+		   || generation != grant->master_generation;
+}
+
 static uint32
 ges_send_request_opcode_and_wait(const struct ClusterResId *resid, uint32 lockmode,
 								 uint32 current_mode, const struct ClusterGrdHolderId *holder,
@@ -2773,6 +2786,11 @@ ges_send_request_opcode_and_wait(const struct ClusterResId *resid, uint32 lockmo
 	int backoff_ms;
 	int max_attempts;
 	bool perpetual;
+	bool retained_tx = hw_grant != NULL && resid != NULL && send_opcode == GES_REQ_OPCODE_REQUEST
+					   && resid->type == LOCKTAG_TRANSACTION && current_mode == NoLock
+					   && (lockmode == ShareLock || lockmode == ExclusiveLock);
+	instr_time tx_start;
+	bool tx_retry_refused = false;
 	bool warned_starvation;
 	bool debug1_starvation_fired;
 	bool retained_local_grant
@@ -2787,6 +2805,10 @@ ges_send_request_opcode_and_wait(const struct ClusterResId *resid, uint32 lockmo
 	ClusterXpScope xp_wait;	   /* PGRAC: spec-5.59 D2 profiling */
 	/* S3 forensics step 1a — wall-clock base for the timeout-source detail. */
 	TimestampTz forens_start = GetCurrentTimestamp();
+
+	/* Include admission and the first enqueue in the original TX budget. */
+	if (retained_tx)
+		INSTR_TIME_SET_CURRENT(tx_start);
 
 	/* PGRAC: spec-5.59 D2 profiling — whole-body REQUEST send -> grant/reject */
 	cluster_xp_begin(&xp_enqueue, CLXP_W_GES_ENQUEUE);
@@ -3158,6 +3180,7 @@ ges_send_request_opcode_and_wait(const struct ClusterResId *resid, uint32 lockmo
 		deadline = 0;
 	} else {
 		effective_timeout_ms = timeout_ms > 0 ? timeout_ms : cluster_ges_request_timeout_ms;
+		/* The shared reply entry records a wall-clock timestamp. */
 		deadline = TimestampTzPlusMilliseconds(forens_start, effective_timeout_ms);
 	}
 
@@ -3239,7 +3262,6 @@ ges_send_request_opcode_and_wait(const struct ClusterResId *resid, uint32 lockmo
 	ConditionVariablePrepareToSleep(&entry->cv);
 	while (!entry->ready) {
 		int sleep_ms;
-		long remaining_ms;
 		bool sleep_timed_out;
 
 		/*
@@ -3302,11 +3324,32 @@ ges_send_request_opcode_and_wait(const struct ClusterResId *resid, uint32 lockmo
 			return GES_REJECT_REASON_DEADLOCK_VICTIM;
 		}
 
+		if (tx_retry_refused && ges_remote_tx_route_changed(hw_grant, resid)) {
+			cluster_ges_hw_grant_abandon(hw_grant);
+			ConditionVariableCancelSleep();
+			cluster_xp_end(&xp_wait);
+			cluster_xp_end(&xp_enqueue);
+			return GES_REJECT_REASON_EPOCH_MISMATCH;
+		}
+
 		if (perpetual) {
 			sleep_ms = backoff_ms;
 		} else {
-			TimestampTz now = GetCurrentTimestamp();
-			if (now >= deadline) {
+			int64 budget_us = (int64)effective_timeout_ms * 1000;
+			int64 elapsed_us;
+
+			if (retained_tx) {
+				instr_time elapsed;
+
+				INSTR_TIME_SET_CURRENT(elapsed);
+				INSTR_TIME_SUBTRACT(elapsed, tx_start);
+				elapsed_us = INSTR_TIME_GET_MICROSEC(elapsed);
+			} else
+				elapsed_us = GetCurrentTimestamp() - forens_start;
+
+			if (elapsed_us >= budget_us) {
+				long elapsed_ms;
+
 				if (hw_grant != NULL)
 					cluster_ges_hw_grant_abandon(hw_grant);
 				else
@@ -3314,29 +3357,27 @@ ges_send_request_opcode_and_wait(const struct ClusterResId *resid, uint32 lockmo
 				ConditionVariableCancelSleep();
 				cluster_xp_end(&xp_wait);	 /* PGRAC: spec-5.59 D2 profiling */
 				cluster_xp_end(&xp_enqueue); /* PGRAC: spec-5.59 D2 profiling */
-				cluster_ges_timeout_detail_set(CLUSTER_GES_TSRC_CV_WAIT_TIMEOUT, master,
-											   ges_forens_elapsed_ms(forens_start), attempt, -1,
-											   effective_timeout_ms);
+				elapsed_ms = retained_tx ? (long)Min(elapsed_us / 1000, (int64)LONG_MAX)
+										 : ges_forens_elapsed_ms(forens_start);
+				cluster_ges_timeout_detail_set(CLUSTER_GES_TSRC_CV_WAIT_TIMEOUT, master, elapsed_ms,
+											   attempt, -1, effective_timeout_ms);
 				return GES_REJECT_REASON_TIMEOUT;
 			}
-			remaining_ms = (long)((deadline - now) / 1000);
-			if (remaining_ms <= 0)
-				remaining_ms = 1;
-			sleep_ms = backoff_ms;
-			if ((long)sleep_ms > remaining_ms)
-				sleep_ms = (int)remaining_ms;
+			sleep_ms = (int)Min((int64)backoff_ms, Max((budget_us - elapsed_us) / 1000, 1));
 		}
 
 		ges_hw_wait_check_interrupts(resid);
 		sleep_timed_out = ges_timed_sleep(&entry->cv, sleep_ms, wait_ev, resid, request_id);
 		ges_hw_wait_check_interrupts(resid);
-		if (!sleep_timed_out) {
-			/* CV signaled — re-check loop predicate. */
+		if (!sleep_timed_out || (tx_retry_refused && ges_remote_tx_route_changed(hw_grant, resid))) {
+			/* Recheck a signaled waiter or a route changed during sleep before
+			 * resending, retaining the dead-master native exit's precedence. */
 			continue;
 		}
 
 		/* Sleep timed out without wake — check budget then retransmit. */
-		attempt++;
+		if (!retained_tx)
+			attempt++;
 
 		if (max_attempts <= 0) {
 			/* Retransmit disabled: keep waiting until the normal deadline. */
@@ -3344,12 +3385,25 @@ ges_send_request_opcode_and_wait(const struct ClusterResId *resid, uint32 lockmo
 			continue;
 		}
 
-		if (!perpetual && max_attempts > 0 && attempt > max_attempts) {
+		if (!perpetual && (retained_tx ? attempt >= max_attempts : attempt > max_attempts)) {
 			/* Retransmission exhaustion is not a terminal lock verdict. The
 			 * original waiter still owns this request; only its existing deadline
 			 * or another explicit terminal condition can abandon it. */
 			backoff_ms = 1600;
 			continue;
+		}
+
+		/* Back off even when the local outbound queue refuses a copy. The
+		 * receiver deduplicates accepted retransmits of this exact request. */
+		backoff_ms = backoff_ms < 1600 ? backoff_ms * 2 : 1600;
+		if (retained_tx) {
+			if (!cluster_grd_outbound_enqueue_backend_request((uint32)master, &req, sizeof(req))) {
+				/* The original transaction request still owns its waiter and
+				 * deadline. No wire retry or starvation budget was consumed. */
+				tx_retry_refused = true;
+				continue;
+			}
+			attempt++;
 		}
 
 		/* HC54 priority starvation observability — two one-shot events per
@@ -3379,8 +3433,8 @@ ges_send_request_opcode_and_wait(const struct ClusterResId *resid, uint32 lockmo
 			warned_starvation = true;
 		}
 
-		/* Re-enqueue request — receiver dedup HTAB suppresses double-grant. */
-		if (!cluster_grd_outbound_enqueue_backend_request((uint32)master, &req, sizeof(req))) {
+		if (!retained_tx
+			&& !cluster_grd_outbound_enqueue_backend_request((uint32)master, &req, sizeof(req))) {
 			if (hw_grant != NULL)
 				cluster_ges_hw_grant_abandon(hw_grant);
 			else
@@ -3395,10 +3449,6 @@ ges_send_request_opcode_and_wait(const struct ClusterResId *resid, uint32 lockmo
 		}
 		if (cluster_ges_state != NULL)
 			pg_atomic_fetch_add_u64(&cluster_ges_state->request_defer_count, 1);
-
-		/* Exponential backoff capped at 1600ms (also matches caller wait
-		 * tick used by perpetual mode). */
-		backoff_ms = backoff_ms < 1600 ? backoff_ms * 2 : 1600;
 	}
 	ConditionVariableCancelSleep();
 	cluster_xp_end(&xp_wait); /* PGRAC: spec-5.59 D2 profiling */

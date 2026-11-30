@@ -1303,7 +1303,8 @@ UT_TEST(test_local_master_read_image_stops_retrying_displaced_holder_exactly)
 	expected_arg = strstr(read_image, "const PcmAuthoritySnapshot *expected");
 	retry_arg = expected_arg != NULL ? strstr(expected_arg, "bool *out_retry_denied") : NULL;
 	precheck = retry_arg != NULL
-				   ? strstr(retry_arg, "if (!cluster_pcm_lock_authority_matches(tag, expected))")
+				   ? strstr(retry_arg, "if (!cluster_pcm_lock_authority_matches(tag, expected)\n"
+							 "\t\t|| !cluster_semantic_survivor_reference_current(acquisition_epoch))")
 				   : NULL;
 	reserve = precheck != NULL ? strstr(precheck, "gcs_block_reserve_slot(") : NULL;
 	backoff

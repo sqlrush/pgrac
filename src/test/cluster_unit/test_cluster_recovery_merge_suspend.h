@@ -32,10 +32,14 @@ UT_TEST(test_suspend_keeps_original_pin_and_proofs_until_resume)
 	ClusterRecoveryFenceOrigin origins[NODES - 1];
 	uint64 episode = 0, deadline = plan->merge_deadline_ns;
 	unsigned built = formations_built;
+	uint64 founder = cluster_recovery_merge_founder_serial_v1(plan, plan->own_thread);
+	UT_ASSERT_NE(founder, 0);
+	UT_ASSERT_EQ(cluster_recovery_merge_founder_serial_v1(plan, plan->own_thread + 1), 0);
 
 	memcpy(origins, plan->origins, sizeof(origins));
 	UT_ASSERT(cluster_recovery_merge_fence_plan_suspend_serial_v1(plan, &episode));
 	UT_ASSERT(episode != 0);
+	UT_ASSERT_EQ(cluster_recovery_merge_founder_serial_v1(plan, plan->own_thread), 0);
 	UT_ASSERT(plan->retention_pin == pin);
 	UT_ASSERT(!plan->serial_held && plan->serial_guards.count == 0 && plan->committed);
 	UT_ASSERT_EQ(memcmp(origins, plan->origins, sizeof(origins)), 0);
@@ -45,6 +49,8 @@ UT_TEST(test_suspend_keeps_original_pin_and_proofs_until_resume)
 	cluster_recovery_merge_wait_timeout = 600000;
 	UT_ASSERT(cluster_recovery_merge_fence_plan_resume_serial_v1(plan, episode));
 	UT_ASSERT(plan->serial_held && plan->retention_pin == pin && plan->committed);
+	UT_ASSERT_NE(cluster_recovery_merge_founder_serial_v1(plan, plan->own_thread), 0);
+	UT_ASSERT_NE(cluster_recovery_merge_founder_serial_v1(plan, plan->own_thread), founder);
 	UT_ASSERT_EQ(plan->merge_deadline_ns, deadline);
 	UT_ASSERT_EQ(deadline_ir_budget, 18);
 	UT_ASSERT_EQ(deadline_ir_release_budget, cluster_external_fence_acquire_timeout_ms);

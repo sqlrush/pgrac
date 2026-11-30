@@ -526,7 +526,23 @@ bool test_start_unused_pending_relmap_recheck(const struct ClusterRecoveryStartV
 #undef cluster_cold_relmap_replay_recheck_v1
 #undef cluster_cold_relmap_pending_replay_recheck_v1
 #endif
+/* The isolated original Start fixture has no independently acquired
+ * namespace X. A release by this foreign owner is a test failure. */
+static bool start_fixture_relmap_x;
+static bool start_fixture_take_x(void)
+{
+	UT_ASSERT(!start_fixture_relmap_x);
+	start_fixture_relmap_x = true;
+	return true;
+}
+static void start_fixture_drop_x(void) { UT_ASSERT(start_fixture_relmap_x); start_fixture_relmap_x = false; }
+#define cluster_relmap_authority_x_lock start_fixture_take_x
+#define cluster_relmap_authority_x_unlock start_fixture_drop_x
+#define cluster_relmap_authority_x_held() start_fixture_relmap_x
 #include "test_cluster_cold_tx_owner.inc"
+#undef cluster_relmap_authority_x_lock
+#undef cluster_relmap_authority_x_unlock
+#undef cluster_relmap_authority_x_held
 #include "test_cluster_cold_tx_xid_maximum.inc"
 #include "test_cluster_cold_tx_consumer.inc"
 
@@ -2623,6 +2639,7 @@ static void startup_local_empty_reset(void);
 
 #include "test_cluster_cold_tx_relmap_handoff.inc"
 #include "test_cluster_cold_ctrc_relmap_gate.inc"
+static int debt_selection_object;
 #include "test_cluster_cold_start_native_table.inc"
 #ifdef TEST_CLUSTER_STARTUP_RELMAP_FILES
 #include "test_cluster_cold_ctrc_relmap_files.inc"

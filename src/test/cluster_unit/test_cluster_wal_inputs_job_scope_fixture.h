@@ -14,6 +14,7 @@
 #include "cluster/cluster_recovery_debt_internal.h"
 #include "test_cluster_wal_inputs_job_scope_types.inc"
 
+
 /* External enabled GUC input; it confers no ROOT/input proof. */
 bool cluster_enabled = true;
 

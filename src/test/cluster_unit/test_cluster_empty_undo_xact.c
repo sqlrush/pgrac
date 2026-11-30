@@ -4,6 +4,10 @@
 #define EMPTY_UNDO_PREFLIGHT_FIXTURE_MAIN empty_xact_preflight_fixture_main
 #include "test_cluster_empty_undo_preflight.c"
 
+#include "cluster/cluster_relmap_retention_runtime.h"
+/* These native transaction fixtures have no live relmap retention owner. */
+void cluster_relmap_retention_runtime_terminal_tt_probe_v2(TransactionId xid) { (void)xid; }
+
 #include "cluster/cluster_space_storage.h"
 #include "cluster/cluster_xnode_profile.h"
 #include "replication/origin.h"

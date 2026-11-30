@@ -35,6 +35,7 @@
 #include "cluster/cluster_mxid_stripe.h"
 #include "cluster/cluster_pcm_x_bufmgr.h"
 #include "cluster/cluster_semantic_activation.h"
+#include "cluster/cluster_semantic_survivor_close.h"
 #include "cluster/cluster_space_storage.h"
 #include "cluster/cluster_terminal_ref_census.h"
 #include "cluster/cluster_uba.h"
@@ -172,7 +173,8 @@ cluster_heap_prune_floor(uint64 epoch, ClusterUndoHorizonFloor *floor)
 			local_floor, views, nviews, required, cluster_node_id, sampled_epoch,
 			(uint64) GetCurrentTimestamp(), (uint32) cluster_lmon_main_loop_interval,
 			floor, &reason, &blame) == CLUSTER_UNDO_HORIZON_FOLD_OK
-		&& !cluster_undo_horizon_epoch_fence_tripped(epoch);
+		&& !cluster_undo_horizon_epoch_fence_tripped(epoch)
+		&& cluster_semantic_survivor_reference_current(epoch);
 }
 
 /* Validate every item the native chain walker may inspect, before resolving
@@ -703,7 +705,8 @@ cluster_heap_page_prune_opt(Relation relation, Buffer buffer)
 				|| !cluster_pcm_own_snapshot_equal_exact(&captured_pcm, &live_pcm)
 				|| memcmp(image.data, live, BLCKSZ) != 0
 				|| cluster_recmerge_window_active
-				|| cluster_undo_horizon_epoch_fence_tripped(epoch))
+				|| cluster_undo_horizon_epoch_fence_tripped(epoch)
+				|| !cluster_semantic_survivor_reference_current(epoch))
 				break;
 			ndeleted = heap_page_prune_internal(relation, buffer, InvalidTransactionId,
 				NULL, InvalidTransactionId, 0, &nnewlpdead, NULL, proved_dead,

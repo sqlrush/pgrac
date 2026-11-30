@@ -24,7 +24,6 @@ extern bool cluster_relmap_control_copy_create_v2(ClusterControlNativeRelmapCrea
 static bool copy_x = true;
 bool cluster_relmap_authority_x_held(void);
 bool cluster_relmap_authority_x_held(void) { return copy_x; }
-bool enableFsync = true;
 volatile uint32 InterruptHoldoffCount;
 static unsigned copy_syncs, fail_sync, drift_sync, copy_closes, fail_close;
 static bool read_error, release_error, release_error_after;

@@ -28,10 +28,16 @@ extern bool start_debt_files_publish(ClusterControlDebtTransitionV2 *);
 extern bool start_debt_files_readback_v2(const ClusterControlDebtTransitionV2 *, int, Size);
 extern void start_debt_files_damage(unsigned kind);
 extern void start_debt_files_reset(void);
+void start_debt_files_move_directory(void);
+void start_debt_files_restore_directory(void);
 extern void start_debt_files_counts(unsigned *read_count, unsigned *write_count, unsigned *sync_count);
 extern uint64 start_debt_files_digest(uint8 digest[32]);
 extern void start_debt_files_end(ClusterControlDebtTransitionV2 **);
 struct ClusterRecoveryDebtProjectionV2;
 extern bool start_debt_files_selected(const struct ClusterRecoveryDebtProjectionV2 *);
 extern void start_debt_files_read_step(void);
+extern void start_debt_files_root_step(void);
+extern void start_debt_files_last_owner_step(unsigned renames);
+extern bool start_debt_files_old_primary(void);
+extern bool start_debt_files_immutable_current(void);
 #endif

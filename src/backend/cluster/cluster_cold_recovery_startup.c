@@ -1310,7 +1310,8 @@ cold_side_create(ClusterColdTypedV1 *typed)
 		/* Declared relmap feed retains the complete native carrier. Its
 		 * database identity must be fixed before the first record, not only
 		 * when the optional ordinary SIDE plan is sealed after scanning. */
-		if (cluster_cold_plan_relmap_required_v1(typed->plan, i)) {
+		if (cluster_cold_plan_relmap_required_v1(typed->plan, i)
+			|| (typed->plan->relmap_scan_owner && i < typed->replay_count)) {
 			if (detail == RF_PAGE_PROOF_DETAIL_OK
 				&& !rf_side_online_plan_bind_database_v1(typed->side_plans[i],
 					typed->observer.database_incarnation))
@@ -1715,6 +1716,29 @@ cold_registry_recheck(ClusterColdTypedV1 *typed, ClusterRecoveryFencePlan *fence
 	return matched && cold_sources_match(typed, fence, deadline);
 }
 
+/* Re-read the captured registry under a narrow CF interval, with the
+ * original replay fences on both sides. Never enter CF from MappingLock. */
+bool
+cold_relmap_registry_current(ClusterColdTypedV1 *typed, ClusterRecoveryFencePlan *fence)
+{
+	volatile bool ok = false;
+	if (!typed || !typed->native_registry || !typed->native_registry->inventory
+		|| LWLockHeldByMe(RelationMappingLock) || cluster_cf_held(ShareLock)
+		|| cluster_cf_held(ExclusiveLock) || !cluster_cold_typed_sources_current_v1(typed, fence))
+		return false;
+	PG_TRY();
+	{
+		ok = cluster_cf_lock(ExclusiveLock) && cluster_cold_typed_native_registry_current_locked_v2(typed);
+	}
+	PG_FINALLY();
+	{
+		if (cluster_cf_unlock_confirmed(ExclusiveLock) != CLUSTER_CF_RELEASE_CONFIRMED)
+			ok = false;
+	}
+	PG_END_TRY();
+	return ok && cluster_cold_typed_sources_current_v1(typed, fence);
+}
+
 /* New control providers may throw. The original episode becomes sticky
  * failed even when its caller catches ERROR, without cancelling publication. */
 static bool
@@ -1848,10 +1872,39 @@ cold_typed_prepare(ClusterRecoveryFencePlan *fence, uint16 own_thread,
 		cold_refuse(typed, CLUSTER_COLD_SOURCE_GAP, "control selection changed before scan");
 		goto done;
 	}
-	if (cold_scan_and_seal(typed, roots, fence, deadline)) {
-		if (cold_registry_checked(typed, fence, deadline, 0, false)) typed->refusal = CLUSTER_COLD_OK;
-		else cold_refuse(typed, CLUSTER_COLD_SOURCE_GAP, "control selection changed after scan");
+	/* The original control snapshot outlives these visitors. Always disarm
+	 * the scan binding, including when a ROOT/SIDE provider throws. */
+	if (MyBackendType == B_STARTUP && AmStartupProcess()
+		&& wal_count == 0 && relmap_count == 0 && typed->native_registry
+		&& typed->native_registry->inventory != NULL)
+		typed->plan->relmap_scan_owner = typed;
+	PG_TRY();
+	{
+		if (cold_scan_and_seal(typed, roots, fence, deadline)) {
+			if (!cold_registry_checked(typed, fence, deadline, 0, false))
+				cold_refuse(typed, CLUSTER_COLD_SOURCE_GAP, "control selection changed after scan");
+			else if (typed->plan->relmap_scan_owner &&
+				(detail = cold_relmap_retain_scanned_batch(typed)) != CLUSTER_COLD_OK)
+				cold_refuse(typed, detail, "managed relmap batch custody refused");
+			else
+				typed->refusal = CLUSTER_COLD_OK;
+		}
 	}
+	PG_CATCH();
+	{
+		if (typed->plan->relmap_scan_owner) {
+			typed->plan->relmap_failed = true;
+			typed->plan->phase = COLD_PHASE_FAILED;
+			cold_refuse(typed, CLUSTER_COLD_SOURCE_GAP, "managed registry scan failed");
+		}
+		typed->plan->relmap_scan_owner = NULL;
+		MemoryContextSwitchTo(old_context);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	if (typed->plan->relmap_scan_owner && typed->refusal != CLUSTER_COLD_OK)
+		cluster_cold_plan_relmap_invalidate_v1(typed->plan);
+	typed->plan->relmap_scan_owner = NULL;
 
 done:
 	if (typed->refusal != CLUSTER_COLD_OK) {
@@ -2105,6 +2158,8 @@ cold_captured_sources_match(const ClusterColdTypedV1 *typed, ClusterRecoveryFenc
 			|| !cluster_control_root_identity_equal(&selected->source.claim.identity,
 													&selected->root.identity)
 			|| selected->source.timeline != selected->root.checkpoint_tli
+			|| selected->root.identity.origin_node_id >= CLUSTER_CONTROL_ROOT_RECORD_COUNT
+			|| participant->thread_id != selected->root.identity.origin_node_id + 1
 			|| participant->thread_id != selected->root.identity.origin_thread_id
 			|| participant->owner_incarnation != selected->root.identity.origin_owner_incarnation
 			|| participant->timeline != selected->root.checkpoint_tli
@@ -2149,14 +2204,16 @@ cold_execution_inputs_failed(ClusterColdTypedV1 *typed)
 /* Pass 1 has not acquired the serial set. Execution revalidation belongs
  * only to pass 2, around the same complete original-source comparison. */
 static bool
-cold_replay_sources_current(ClusterColdTypedV1 *typed, ClusterRecoveryFencePlan *fence)
+cold_replay_check_sources(ClusterColdTypedV1 *typed, ClusterRecoveryFencePlan *fence,
+						  bool read_native_profiles)
 {
 	bool matched = false;
 
 	PG_TRY();
 	{
 		matched = cluster_recovery_merge_fence_plan_revalidate_nowait(fence)
-				  && cold_captured_sources_match(typed, fence) && cold_native_profiles_match(typed)
+				  && cold_captured_sources_match(typed, fence)
+				  && (!read_native_profiles || cold_native_profiles_match(typed))
 				  && cluster_recovery_merge_fence_plan_revalidate_nowait(fence);
 	}
 	PG_CATCH();
@@ -2168,6 +2225,27 @@ cold_replay_sources_current(ClusterColdTypedV1 *typed, ClusterRecoveryFencePlan 
 	if (!matched)
 		cold_execution_inputs_failed(typed);
 	return matched;
+}
+
+static bool
+cold_replay_sources_current(ClusterColdTypedV1 *typed, ClusterRecoveryFencePlan *fence)
+{
+	return cold_replay_check_sources(typed, fence, true);
+}
+
+/* The caller checked physical profiles before requesting MappingLock. Under
+ * its write grant, revalidate the retained fence and captured source set. */
+bool
+cold_relmap_write_sources_current(ClusterColdTypedV1 *typed, ClusterRecoveryFencePlan *fence)
+{
+	if (!typed || typed->refusal != CLUSTER_COLD_OK)
+		return false;
+	if (!fence || !cluster_cold_replay_window_active_v1()
+		|| !LWLockHeldByMeInMode(RelationMappingLock, LW_EXCLUSIVE)) {
+		cold_execution_inputs_failed(typed);
+		return false;
+	}
+	return cold_replay_check_sources(typed, fence, false);
 }
 
 /* C0 input consumption must use the original execution owner, not a cached
@@ -3696,9 +3774,11 @@ cluster_cold_typed_drop_final_v1(ClusterColdTypedV1 *typed, ClusterRecoveryFence
 }
 
 static void
-cold_reason_append(char *reason, Size reason_size, const char *text)
+cold_ready_refuse(bool *ready, char *reason, Size reason_size, const char *text)
 {
 	Size used = strlen(reason);
+
+	*ready = false;
 
 	(void)snprintf(reason + used, reason_size - used, "%s%s", used > 0 ? "; " : "", text);
 }
@@ -3710,21 +3790,27 @@ cluster_cold_typed_ready_v1(const ClusterColdTypedV1 *typed,
 	uint32 steps;
 	uint32 applied = 0;
 	uint32 i;
+	bool ready = true;
 
 	if (reason == NULL || reason_size == 0)
 		return false;
 	reason[0] = '\0';
 	if (typed == NULL || handshake == NULL || typed->refusal != CLUSTER_COLD_OK
 		|| typed->plan == NULL) {
-		cold_reason_append(reason, reason_size, "no sealed typed cold plan");
+		cold_ready_refuse(&ready, reason, reason_size, "no sealed typed cold plan");
 		return false;
 	}
+	/* A captured WAL intent is still provisional until all registered files
+	 * have been checked together under the original serial set. */
+	if (typed->plan->relmap_recovery && !typed->plan->relmap_recovery->restored
+		&& !typed->plan->relmap_disk_required)
+		cold_ready_refuse(&ready, reason, reason_size, "managed relmap physical preflight is pending");
 	if (!handshake->redo_block_hook)
-		cold_reason_append(reason, reason_size, "no typed redo-block consultation (R-A2)");
+		cold_ready_refuse(&ready, reason, reason_size, "no typed redo-block consultation (R-A2)");
 	if (!handshake->participant_census)
-		cold_reason_append(reason, reason_size, "no complete participant census (R-A4)");
+		cold_ready_refuse(&ready, reason, reason_size, "no complete participant census (R-A4)");
 	if (!handshake->side_owners)
-		cold_reason_append(reason, reason_size,
+		cold_ready_refuse(&ready, reason, reason_size,
 						   "no typed side owners or XID/OID/MX/SCN bound merge (R-A5)");
 	/* Required retained history must also have complete capture before replay. */
 	for (i = 0; i < typed->participant_count; i++) {
@@ -3735,27 +3821,27 @@ cluster_cold_typed_ready_v1(const ClusterColdTypedV1 *typed,
 						   (unsigned)typed->participants[i].thread_id,
 						   (unsigned)typed->side_capture_detail[i],
 						   LSN_FORMAT_ARGS(typed->side_capture_read_rec_ptr[i]));
-			cold_reason_append(reason, reason_size, text);
+			cold_ready_refuse(&ready, reason, reason_size, text);
 		}
 	}
 	if (!handshake->completion_publish)
-		cold_reason_append(reason, reason_size, "no recovery completion publication (R-A7)");
+		cold_ready_refuse(&ready, reason, reason_size, "no recovery completion publication (R-A7)");
 	if (!handshake->restartpoint_hold)
-		cold_reason_append(reason, reason_size,
+		cold_ready_refuse(&ready, reason, reason_size,
 						   "no restartpoint hold while the cold cut is replayed (R-A9)");
 	if (cluster_cold_plan_space_relation_count_v1(typed->plan) > 0 && !handshake->space_owner) {
 		char text[96];
 
 		(void)snprintf(text, sizeof(text), "%u SPACE relations need the cold SPACE owner (R-A11)",
 					   cluster_cold_plan_space_relation_count_v1(typed->plan));
-		cold_reason_append(reason, reason_size, text);
+		cold_ready_refuse(&ready, reason, reason_size, text);
 	}
 	steps = cluster_cold_plan_step_count_v1(typed->plan);
 	for (i = 0; i < steps; i++) {
 		ClusterColdStepV1 step;
 
 		if (!cluster_cold_plan_step_v1(typed->plan, i, &step)) {
-			cold_reason_append(reason, reason_size, "unusable plan step");
+			cold_ready_refuse(&ready, reason, reason_size, "unusable plan step");
 			return false;
 		}
 		if (!step.all_skip)
@@ -3766,9 +3852,9 @@ cluster_cold_typed_ready_v1(const ClusterColdTypedV1 *typed,
 
 		(void)snprintf(text, sizeof(text), "%u page records need the redo-block consultation",
 					   applied);
-		cold_reason_append(reason, reason_size, text);
+		cold_ready_refuse(&ready, reason, reason_size, text);
 	}
-	return reason[0] == '\0';
+	return ready;
 }
 
 /* Read the already completed original episode before publication. No new
@@ -3810,22 +3896,36 @@ cold_terminal_record(XLogReaderState *reader, void *arg)
 	return true;
 }
 
-bool
-cluster_cold_typed_terminal_visit_v1(ClusterColdTypedV1 *typed,
-	ClusterRecoveryFencePlan *fence, uint32 participant,
+/* No own IR duty exists. The prior native restart claim must still identify
+ * the selected founder ROOT while the original serial set and WALR are held. */
+uint64
+cluster_cold_founder_terminal_current_v1(ClusterColdTypedV1 *typed, ClusterRecoveryFencePlan *fence)
+{
+	ClusterWalSourceRef restart;
+	if (!typed || MyBackendType != B_STARTUP || !RecoveryInProgress() || CritSectionCount
+		|| typed->own_participant != 0 || !typed->replay_count || typed->source_drained[0]
+		|| !cluster_cold_typed_effects_ready_v1(typed)
+		|| !cluster_cold_typed_sources_current_v1(typed, fence)
+		|| !cold_side_source_matches(typed, 0)
+		|| !cluster_wal_thread_restart_v2_ref(&restart)
+		|| restart.claim.identity.origin_node_id != cluster_node_id
+		|| restart.claim.identity.origin_thread_id != cluster_node_id + 1
+		|| !cold_source_ref_matches(&restart, &typed->sources[0]))
+		return 0;
+	return cluster_recovery_merge_founder_serial_v1(fence, restart.claim.identity.origin_thread_id);
+}
+
+static bool
+cold_terminal_visit_root(ClusterColdTypedV1 *typed, uint32 participant, uint64 id,
 	ClusterUndoRecoveryCheckpointVisitorV1 visitor, void *arg)
 {
-	ClusterThreadRecoveryAuthorityV1 before, after;
-	ClusterRecoverySerialGuard serial;
 	ColdTerminalVisit work = {0};
 	ClusterWalTailObservation observed = {0};
 	ClusterWalRecoveryCheckpointV1 checkpoint;
-	if (visitor == NULL || !cluster_cold_typed_terminal_authority_v1(typed, fence, participant, &before))
-		return false;
-	serial = *before.serial_guard;
+	if (visitor == NULL || id == 0) return false;
 	work.selected = &typed->replay_roots[participant];
 	work.visitor = visitor; work.arg = arg;
-	work.serial = serial.lock_request.request_id;
+	work.serial = id;
 	if (cluster_control_root_recovery_checkpoint_v1(&work.selected->root, &work.selected->token,
 		&work.checkpoint) != CLUSTER_CONTROL_ROOT_OK_PRIMARY
 		|| cluster_control_root_recovery_visit(&work.selected->root, &work.selected->token,
@@ -3837,12 +3937,32 @@ cluster_cold_typed_terminal_visit_v1(ClusterColdTypedV1 *typed,
 		|| observed.database_incarnation != work.checkpoint.source.claim.database_incarnation
 		|| cluster_control_root_recovery_checkpoint_v1(&work.selected->root, &work.selected->token,
 			&checkpoint) != CLUSTER_CONTROL_ROOT_OK_PRIMARY
-		|| memcmp(&checkpoint, &work.checkpoint, sizeof(checkpoint)) != 0
-		|| !cluster_cold_typed_terminal_authority_v1(typed, fence, participant, &after)
-		|| after.serial_guard != before.serial_guard
-		|| memcmp(after.serial_guard, &serial, sizeof(serial)) != 0)
+		|| memcmp(&checkpoint, &work.checkpoint, sizeof(checkpoint)) != 0)
 		return false;
 	return true;
+}
+
+bool
+cluster_cold_typed_terminal_visit_v1(ClusterColdTypedV1 *typed, ClusterRecoveryFencePlan *fence,
+	uint32 participant, ClusterUndoRecoveryCheckpointVisitorV1 visitor, void *arg)
+{
+	ClusterThreadRecoveryAuthorityV1 before, after;
+	ClusterRecoverySerialGuard serial;
+	if (!visitor || !cluster_cold_typed_terminal_authority_v1(typed, fence, participant, &before))
+		return false;
+	serial = *before.serial_guard;
+	return cold_terminal_visit_root(typed, participant, serial.lock_request.request_id, visitor, arg)
+		&& cluster_cold_typed_terminal_authority_v1(typed, fence, participant, &after)
+		&& after.serial_guard == before.serial_guard && !memcmp(after.serial_guard, &serial, sizeof(serial));
+}
+
+bool
+cluster_cold_founder_terminal_visit_v1(ClusterColdTypedV1 *typed, ClusterRecoveryFencePlan *fence,
+	ClusterUndoRecoveryCheckpointVisitorV1 visitor, void *arg)
+{
+	uint64 id = cluster_cold_founder_terminal_current_v1(typed, fence);
+	return id && cold_terminal_visit_root(typed, typed->own_participant, id, visitor, arg)
+		&& cluster_cold_founder_terminal_current_v1(typed, fence) == id;
 }
 
 static bool cold_replay_window = false;

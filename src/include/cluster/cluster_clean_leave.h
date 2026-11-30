@@ -856,6 +856,10 @@ extern ClusterNormalStopPollResult cluster_undo_block0_normal_stop_poll(
 	bool post_checkpoint, const uint8 root_descriptor[CLUSTER_UNDO_ROOT_DESCRIPTOR_BYTES],
 	uint64 expected_epoch, uint32 *segment_out, int *tt_slot_out, const char **reason_out);
 struct ClusterBufferStopObservation;
+/* Checkpointer only, during shared pre-checkpoint drain after frontend exit. */
+extern ClusterNormalStopPollResult cluster_bufmgr_normal_stop_drain(
+	struct buftag *tag_out, int *buffer_id_out, const char **reason_out,
+	struct ClusterBufferStopObservation *observation);
 extern ClusterNormalStopPollResult cluster_bufmgr_normal_stop_observed(
 	bool post_checkpoint, bool require_pi_retired, struct buftag *tag_out,
 	int *buffer_id_out, const char **reason_out,

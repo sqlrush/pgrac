@@ -2,6 +2,8 @@
  * Only the selected physical origin's original scope executes. Additional
  * complete claim tuples are fixture data, never native authorization.
  * Author: SqlRush <sqlrush@gmail.com> */
+/* Three distinct replay origins, with the selected foreign WAL at index 1. */
+#define COLD_COHORT_FOUNDER_FOREIGN_EMPTY 5
 static unsigned cold_cohort_shape;
 static ClusterWalSourceRef cold_cohort_bound[3];
 static uint32 cold_cohort_bound_count;
@@ -26,7 +28,18 @@ cold_original_cohort_bind(RfSideOnlinePlanV1 *plan, const ClusterWalSourceRef *s
 		cold_cohort_bound[1] = *selected;
 		cold_cohort_bound_count = 2;
 		cold_cohort_bound[0] = cold_cohort_shape <= 2 ? other : history;
-		if (cold_cohort_shape == 2) {
+		if (cold_cohort_shape == COLD_COHORT_FOUNDER_FOREIGN_EMPTY) {
+			cold_cohort_bound[0] = other;
+#ifdef TEST_TERMINAL_NAMESPACE_BATCH
+			if (mixed_terminal_wal) cold_cohort_bound[0] = mixed_foreign_source.source;
+#endif
+			cold_cohort_bound[2] = other;
+			cold_cohort_bound[2].claim.identity.origin_node_id = 2;
+			cold_cohort_bound[2].claim.identity.origin_thread_id = 3;
+			cold_cohort_bound[2].claim.identity.root_lineage_seq++;
+			cold_cohort_bound[2].claim.claim_sha256[0] ^= 0x44;
+			cold_cohort_bound_count = 3;
+		} else if (cold_cohort_shape == 2) {
 			cold_cohort_bound[2] = other;
 			cold_cohort_bound[2].claim.identity.origin_owner_incarnation++;
 			cold_cohort_bound[2].claim.identity.root_lineage_seq++;

@@ -1,6 +1,6 @@
 /* Real retained WAL/terminal/CLOG through the cross-stage participant.
- * Start, declared relmap SIDE witnesses and installed-writer leaves remain
- * controlled. Author: SqlRush <sqlrush@gmail.com> */
+ * The managed cohort captures SIDE from WAL. Other fixtures may isolate
+ * the declared SIDE, Start and installed-writer leaves. Author: SqlRush <sqlrush@gmail.com> */
 int terminal_retained_fixture_main(int argc, char **argv);
 #define TEST_TERMINAL_NAMESPACE_BATCH
 #define TEST_RELMAP_RETAINED_MAIN terminal_retained_fixture_main
@@ -8,6 +8,8 @@ int terminal_retained_fixture_main(int argc, char **argv);
 #include "cluster/cluster_cold_recovery_plan_internal.h"
 #include "cluster/cluster_recovery_plan.h"
 #include "test_cluster_cold_relmap_terminal_namespace.h"
+#undef rf_side_online_plan_relmap_input_matches_v1
+#undef rf_side_online_plan_relmap_count_v1
 #include "cluster/cluster_relmap_terminal_internal.h"
 #include "cluster/cluster_thread_recovery.h"
 #include "cluster/cluster_ir.h"
@@ -22,27 +24,120 @@ bool cluster_clog_native_terminal_seal_v1(ClusterClogNativeBaseHandleV1 *held)
 bool cluster_clog_native_terminal_current_v1(ClusterClogNativeBaseHandleV1 *held)
 { return test_relmap_native_clog_current(held); }
 
+static bool terminal_current, revoke_on_finish_grant;
+static ClusterRelmapRecoveryPins *attempt_on_finish_grant;
+static unsigned terminal_exclusive_grants, truncate_founder_at_grant, syncs_at_second_grant;
 int terminal_holdoff;
 bool terminal_lock_acquire(LWLock *lock, LWLockMode mode);
 void terminal_lock_release(LWLock *lock);
 bool terminal_lock_acquire(LWLock *lock, LWLockMode mode)
-{ (void)lock; (void)mode; UT_ASSERT(false); return false; }
+{
+	UT_ASSERT(managed_namespace_index && lock == RelationMappingLock && (mode == LW_SHARED || mode == LW_EXCLUSIVE) && !retained_mapping_shared);
+	if (mode == LW_EXCLUSIVE && ++terminal_exclusive_grants == 2)
+		syncs_at_second_grant = cold_native_syncs;
+	if (mode == LW_EXCLUSIVE && terminal_exclusive_grants == truncate_founder_at_grant) {
+		UT_ASSERT_EQ(test_relmap_native_clog_stats().open_fds, 2);
+		test_relmap_native_clog_fault(2, 0);
+		truncate_founder_at_grant = 0;
+	}
+	if (mode == LW_EXCLUSIVE && revoke_on_finish_grant) terminal_current = false;
+	if (mode == LW_EXCLUSIVE && attempt_on_finish_grant)
+		UT_ASSERT(cluster_relmap_recovery_stage_start(attempt_on_finish_grant,
+			&attempt_on_finish_grant->images[0]));
+	retained_mapping_mode = mode;
+	retained_mapping_shared = true;
+	return true;
+}
 void terminal_lock_release(LWLock *lock)
-{ (void)lock; UT_ASSERT(false); }
+{
+	UT_ASSERT(lock == RelationMappingLock && retained_mapping_shared);
+	retained_mapping_shared = false;
+}
+
+static bool omit_managed_side_witness;
+static bool founder_wal;
+
+static uint32
+terminal_wal_participant(void)
+{
+	return cold_cohort_shape == COLD_COHORT_FOUNDER_FOREIGN_EMPTY && !founder_wal ? 1 : 0;
+}
+
+/* The original ROOT reader supplies the witness while the SIDE plan is
+ * open, before terminal_setup creates the separate replay declaration. */
+static bool
+terminal_managed_side_feed(XLogReaderState *reader, void *arg)
+{
+	const RelmapRetainedSideFeed *feed = arg;
+	const ClusterRelmapPendingSideSource *stream = feed->input;
+	ClusterColdRelmapInputV1 input = {0};
+	RfPageOnlineRecordIdentityV1 identity = {0};
+	RfDetachedRecordPlanV1 record = {0};
+
+	bool foreign = mixed_terminal_wal && stream->source.claim.identity.origin_node_id != 0;
+	XLogRecPtr redo = foreign ? mixed_foreign_source.native_redo : prefix_base_expected.native_redo;
+
+	if (XLogRecGetRmid(reader) != RM_RELMAP_ID)
+		return relmap_retained_side_feed(reader, arg);
+	if (reader->EndRecPtr <= redo)
+		return true;
+	if (reader->ReadRecPtr < redo
+		|| XLogRecGetInfo(reader) != XLOG_RELMAP_UPDATE_V2)
+		return false;
+	if (omit_managed_side_witness)
+		return true;
+	if (!cluster_relmap_wal_observe_intent_v2(XLogRecGetData(reader), XLogRecGetDataLen(reader),
+											  &input.file_identity, &input.staged))
+		return false;
+	input.source = stream->source;
+	input.participant = foreign ? 1 : terminal_wal_participant();
+	input.cut = (ClusterColdParticipantV1){
+		.thread_id = stream->cut.failed_thread, .timeline = stream->cut.timeline_id,
+		.owner_incarnation = stream->cut.origin_owner_incarnation,
+		.physical_lower = stream->cut.scan_begin_inclusive, .native_redo = redo,
+		.tail_end = stream->cut.scan_end_exclusive
+	};
+	input.frame = (ClusterColdRecordFrameV1){
+		.read_rec_ptr = reader->ReadRecPtr, .end_rec_ptr = reader->EndRecPtr,
+		.record_crc = reader->record->header.xl_crc, .participant = input.participant,
+		.source_xid = XLogRecGetXid(reader), .source_top_xid = reader->record->toplevel_xid,
+		.rmid = XLogRecGetRmid(reader), .info = XLogRecGetInfo(reader)
+	};
+	input.staged.pending_owner.wal_end = reader->EndRecPtr;
+	identity.participant_index = feed->participant;
+	identity.record.system_identifier = reader->system_identifier;
+	memcpy(identity.record.storage_uuid, stream->source.claim.identity.storage_uuid, 16);
+	identity.record.origin_thread = reader->cluster_expected_thread_id;
+	identity.record.timeline_id = reader->seg.ws_tli;
+	identity.record.read_rec_ptr = input.frame.read_rec_ptr;
+	identity.record.end_rec_ptr = input.frame.end_rec_ptr;
+	identity.record.record_crc = input.frame.record_crc;
+	identity.record.rmid = input.frame.rmid;
+	identity.record.info = input.frame.info;
+	record.source_record = reader;
+	record.preflight_complete = true;
+	return rf_opcode_route_lookup_v1(input.frame.rmid, input.frame.info, false, true,
+									 &record.route) == RF_OPCODE_ROUTE_OK
+		&& rf_side_online_plan_feed_relmap_v1(foreign ? mixed_foreign_side : cold_original_plan, &record, &identity, &input)
+			== RF_PAGE_PROOF_DETAIL_OK;
+}
 
 bool terminal_checkpoint(const ClusterColdTypedV1 *typed, uint32 p,
 	ClusterControlRootSnapshot *root, ClusterWalRecoveryCheckpointV1 *checkpoint);
 bool terminal_checkpoint(const ClusterColdTypedV1 *typed, uint32 p,
 	ClusterControlRootSnapshot *root, ClusterWalRecoveryCheckpointV1 *checkpoint)
 {
-	(void)typed;
-	if (p != 0) return false;
-	*root = prefix_base_expected.checkpoint;
+	const ClusterWalInputV1 *original = mixed_terminal_wal && p == 1 ? &mixed_foreign_source : &prefix_base_expected;
+	if (p >= typed->participant_count) return false;
+	*root = original->checkpoint;
 	memset(checkpoint, 0, sizeof(*checkpoint));
-	checkpoint->source = prefix_base_expected.source;
-	checkpoint->checkpoint_start = prefix_base_expected.checkpoint_start;
-	checkpoint->checkpoint = prefix_base_expected.native_checkpoint;
-	memcpy(checkpoint->native_window, prefix_base_expected.native_window, sizeof(checkpoint->native_window));
+	root->identity = typed->sources[p].claim.identity;
+	root->validated_tail_lsn_exclusive = typed->participants[p].tail_end;
+	checkpoint->source = typed->sources[p];
+	checkpoint->checkpoint_start = original->checkpoint_start;
+	checkpoint->checkpoint = original->native_checkpoint;
+	checkpoint->checkpoint.redo = typed->participants[p].native_redo;
+	memcpy(checkpoint->native_window, original->native_window, sizeof(checkpoint->native_window));
 	return true;
 }
 
@@ -53,7 +148,7 @@ static ClusterRelmapRecoveryPins terminal_pins;
 static ClusterRecoveryCheckpointOwnerV1 terminal_owner;
 static ClusterRecoverySerialGuard terminal_serial;
 static bool terminal_episode_complete, terminal_episode_drift, terminal_episode_error;
-static bool terminal_current, terminal_revoked, terminal_throw;
+static bool terminal_revoked, terminal_throw;
 static bool terminal_capture_throw_after_detach;
 static unsigned terminal_writer_calls, terminal_current_calls;
 static const struct ClusterRecoveryStartV1 *terminal_start;
@@ -103,6 +198,7 @@ void terminal_start_fail(const struct ClusterRecoveryStartV1 *start);
 const ClusterColdTypedV1 *terminal_start_inputs(const struct ClusterRecoveryStartV1 *start);
 bool terminal_start_owner(const struct ClusterRecoveryStartV1 *start, ClusterRecoveryCheckpointOwnerV1 *out);
 bool terminal_installed_writer(ClusterWalWriterToken *writer, uint8 operation[16], uint64 *generation);
+static unsigned physical_checks_under_x;
 bool terminal_sources_current(ClusterColdTypedV1 *typed, struct ClusterRecoveryFencePlan *fence);
 bool test_terminal_saved_native(const ClusterColdPlanV1 *plan);
 bool terminal_side_input(const RfSideOnlinePlanV1 *side, const ClusterColdRelmapInputV1 *input);
@@ -153,16 +249,35 @@ bool terminal_installed_writer(ClusterWalWriterToken *writer, uint8 operation[16
 	*generation = terminal_owner.install_generation;
 	return terminal_current;
 }
-bool terminal_sources_current(ClusterColdTypedV1 *typed, struct ClusterRecoveryFencePlan *fence)
+static bool terminal_source_binding(ClusterColdTypedV1 *typed, struct ClusterRecoveryFencePlan *fence)
 {
 	if (terminal_capture_throw_after_detach && terminal_last_native != NULL
 		&& test_terminal_saved_native(&terminal_plan))
 		siglongjmp(*PG_exception_stack, 1);
 	return typed == &terminal_typed && fence == terminal_fence && terminal_current
-		&& memcmp(&typed->sources[0], &prefix_base_expected.source, sizeof(ClusterWalSourceRef)) == 0;
+		&& memcmp(&typed->sources[terminal_wal_participant()], &prefix_base_expected.source, sizeof(ClusterWalSourceRef)) == 0;
+}
+bool terminal_sources_current(ClusterColdTypedV1 *typed, struct ClusterRecoveryFencePlan *fence)
+{
+	if (retained_mapping_shared && retained_mapping_mode == LW_EXCLUSIVE)
+		physical_checks_under_x++;
+	return terminal_source_binding(typed, fence);
+}
+bool terminal_write_sources_current(ClusterColdTypedV1 *typed, struct ClusterRecoveryFencePlan *fence);
+bool terminal_write_sources_current(ClusterColdTypedV1 *typed, struct ClusterRecoveryFencePlan *fence)
+{
+	return retained_mapping_shared && retained_mapping_mode == LW_EXCLUSIVE
+		&& terminal_source_binding(typed, fence);
+}
+bool terminal_registry_current(ClusterColdTypedV1 *typed, struct ClusterRecoveryFencePlan *fence);
+bool terminal_registry_current(ClusterColdTypedV1 *typed, struct ClusterRecoveryFencePlan *fence)
+{
+	return !retained_mapping_shared && terminal_sources_current(typed, fence);
 }
 bool terminal_side_input(const RfSideOnlinePlanV1 *side, const ClusterColdRelmapInputV1 *input)
 {
+	if (cold_cohort_shape == COLD_COHORT_FOUNDER_FOREIGN_EMPTY)
+		return rf_side_online_plan_relmap_input_matches_v1(side, input);
 	if (side != cold_original_plan) return false;
 	for (uint32 i = 0; i < terminal_plan.relmap_count; ++i)
 		if (memcmp(input, &terminal_plan.relmap_inputs[i].input, sizeof(*input)) == 0)
@@ -171,12 +286,14 @@ bool terminal_side_input(const RfSideOnlinePlanV1 *side, const ClusterColdRelmap
 }
 uint32 terminal_side_count(const RfSideOnlinePlanV1 *side, const ClusterWalSourceRef *source)
 {
-	return side == cold_original_plan && memcmp(source, &terminal_typed.sources[0], sizeof(*source)) == 0
+	if (cold_cohort_shape == COLD_COHORT_FOUNDER_FOREIGN_EMPTY)
+		return rf_side_online_plan_relmap_count_v1(side, source);
+	return side == cold_original_plan && memcmp(source, &terminal_typed.sources[terminal_wal_participant()], sizeof(*source)) == 0
 		? terminal_plan.relmap_count : UINT32_MAX;
 }
 void terminal_held_locks(void (*callback)(LWLock *, LWLockMode, void *), void *arg)
 {
-	(void)callback; (void)arg;
+	if (retained_mapping_shared) callback(RelationMappingLock, retained_mapping_mode, arg);
 }
 
 bool terminal_episode_authority(ClusterColdTypedV1 *, struct ClusterRecoveryFencePlan *, uint32, ClusterThreadRecoveryAuthorityV1 *);
@@ -190,33 +307,59 @@ bool terminal_episode_authority(ClusterColdTypedV1 *typed, struct ClusterRecover
 	if (terminal_episode_error) siglongjmp(*PG_exception_stack, 1);
 	if (terminal_episode_drift && test_relmap_native_clog_stats().calls != 0)
 		terminal_serial.lock_request.request_id++;
-	if (!terminal_episode_complete || participant != 0 || !terminal_sources_current(typed, fence)
+	if (founder_wal && participant == typed->own_participant) return false;
+	if (!terminal_episode_complete || participant != (mixed_terminal_wal ? 1 : terminal_wal_participant()) || !terminal_sources_current(typed, fence)
 		|| !terminal_serial.held || terminal_serial.release_uncertain)
 		return false;
 	*out = cold_original_authority;
 	out->serial_guard = &terminal_serial;
 	return true;
 }
-typedef struct TerminalEpisodeVisit { ClusterUndoRecoveryCheckpointVisitorV1 visitor; void *arg; } TerminalEpisodeVisit;
+uint64 terminal_founder_serial(const struct ClusterRecoveryFencePlan *, uint16);
+uint64 terminal_founder_current(ClusterColdTypedV1 *, struct ClusterRecoveryFencePlan *);
+bool terminal_founder_visit(ClusterColdTypedV1 *, struct ClusterRecoveryFencePlan *, ClusterUndoRecoveryCheckpointVisitorV1, void *);
+
+uint64 terminal_founder_serial(const struct ClusterRecoveryFencePlan *fence, uint16 thread)
+{
+	return founder_wal && terminal_fence == fence && thread == cluster_node_id + 1
+		&& terminal_episode_complete && terminal_current ? 47 : 0;
+}
+uint64 terminal_founder_current(ClusterColdTypedV1 *typed, struct ClusterRecoveryFencePlan *fence)
+{
+	return terminal_sources_current(typed, fence) && !typed->source_drained[0]
+		? terminal_founder_serial(fence, typed->participants[0].thread_id) : 0;
+}
+typedef struct TerminalEpisodeVisit { uint32 participant; uint64 serial; ClusterUndoRecoveryCheckpointVisitorV1 visitor; void *arg; } TerminalEpisodeVisit;
 static bool terminal_episode_record(XLogReaderState *reader, void *arg)
 {
 	TerminalEpisodeVisit *work = arg;
 	ClusterWalRecoveryCheckpointV1 cp;
 	ClusterControlRootSnapshot root;
-	if (!terminal_checkpoint(&terminal_typed, 0, &root, &cp)) return false;
-	return work->visitor(&cp, &root, terminal_serial.lock_request.request_id, reader, work->arg);
+	if (!terminal_checkpoint(&terminal_typed, work->participant, &root, &cp)) return false;
+	return work->visitor(&cp, &root, work->serial, reader, work->arg);
 }
 bool terminal_episode_visit(ClusterColdTypedV1 *typed, struct ClusterRecoveryFencePlan *fence,
 	uint32 participant, ClusterUndoRecoveryCheckpointVisitorV1 visitor, void *arg)
 {
 	ClusterThreadRecoveryAuthorityV1 authority;
 	ClusterWalTailObservation observed = {0};
-	TerminalEpisodeVisit work = {visitor, arg};
+	TerminalEpisodeVisit work = {participant, terminal_serial.lock_request.request_id, visitor, arg};
+	const ClusterControlRootSnapshot *root = mixed_terminal_wal ? &mixed_foreign_source.checkpoint : &execution_root;
 	return terminal_episode_authority(typed, fence, participant, &authority)
-		&& cluster_control_root_recovery_visit(&execution_root, &execution_token,
+		&& cluster_control_root_recovery_visit(root, mixed_terminal_wal ? &mixed_foreign_token : &execution_token,
 			terminal_episode_record, &work, &observed) == CLUSTER_CONTROL_ROOT_OK_PRIMARY
-		&& observed.complete_end == execution_root.validated_tail_lsn_exclusive
+		&& observed.complete_end == root->validated_tail_lsn_exclusive
 		&& terminal_episode_authority(typed, fence, participant, &authority);
+}
+bool terminal_founder_visit(ClusterColdTypedV1 *typed, struct ClusterRecoveryFencePlan *fence,
+	ClusterUndoRecoveryCheckpointVisitorV1 visitor, void *arg)
+{
+	ClusterWalTailObservation observed = {0};
+	TerminalEpisodeVisit work = {0, terminal_founder_current(typed, fence), visitor, arg};
+	return work.serial && cluster_control_root_recovery_visit(&execution_root, &execution_token,
+		terminal_episode_record, &work, &observed) == CLUSTER_CONTROL_ROOT_OK_PRIMARY
+		&& observed.complete_end == execution_root.validated_tail_lsn_exclusive
+		&& terminal_founder_current(typed, fence) == work.serial;
 }
 bool cluster_clog_native_episode_read_v1(int origin, TransactionId xid, ClusterClogNativeBaseV1 *out,
 	ClusterClogNativeBaseHandleV1 **held, const ClusterRelmapTerminalEpisodeV1 *episode)
@@ -546,6 +689,7 @@ UT_TEST(test_terminal_duplicate_and_partial_error_are_one_shot)
 	terminal_plan.relmap_inputs = batch; terminal_plan.relmap_count = terminal_plan.relmap_input_capacity = 2;
 	terminal_pins.count = terminal_pins.expected = 2;
 	terminal_pins.images[1] = batch[1].input.staged;
+	UT_ASSERT(cluster_relmap_recovery_stage_start(&terminal_pins, &batch[1].input.staged));
 	{
 		int fd = open(test_root, O_RDONLY | O_DIRECTORY);
 		UT_ASSERT(fd >= 0);
@@ -553,6 +697,7 @@ UT_TEST(test_terminal_duplicate_and_partial_error_are_one_shot)
 		relmap_census_file(fd, cold_native_paths[1], &batch[1].input.staged);
 		UT_ASSERT_EQ(close(fd), 0);
 	}
+	UT_ASSERT(cluster_relmap_recovery_stage_finish(&terminal_pins, &batch[1].input.staged));
 	terminal_capture_throw_after_detach = true;
 	PG_TRY(); {
 		UT_ASSERT(!cluster_cold_relmap_terminal_capture_v1(&terminal_typed, terminal_fence));
@@ -735,8 +880,23 @@ UT_TEST(test_terminal_episode_late_ir_or_error_keeps_debt)
 int main(int argc, char **argv)
 {
 	test_program_path = argv[0]; setup_fixture();
+	if (argc > 1 && strcmp(argv[1], "founder") == 0) {
+		UT_PLAN(3);
+		UT_RUN(test_mixed_terminal_founder_lost_at_foreign_write);
+		UT_RUN(test_mixed_origin_terminal_batch);
+		UT_RUN(test_founder_managed_terminal);
+		UT_DONE(); return ut_failed_count != 0;
+	}
 #ifdef TEST_TERMINAL_REAL_START
-	UT_PLAN(20);
+	UT_PLAN(29);
+	UT_RUN(test_mixed_terminal_founder_lost_at_foreign_write);
+	UT_RUN(test_mixed_origin_terminal_batch);
+	UT_RUN(test_founder_managed_terminal);
+	UT_RUN(test_start_debt_page_refuses_unclassified_pending);
+	UT_RUN(test_start_managed_debt_pages_bind_the_whole_batch);
+	UT_RUN(test_managed_terminal_requires_exact_sealed_side);
+	UT_RUN(test_deferred_cut_uses_original_terminal);
+	UT_RUN(test_managed_terminal_uses_original_wal_and_file_birth);
 	UT_RUN(test_terminal_episode_after_scope_commit);
 	UT_RUN(test_terminal_episode_after_scope_abort);
 	UT_RUN(test_terminal_episode_requires_completed_current_ir);
@@ -754,6 +914,7 @@ int main(int argc, char **argv)
 	UT_RUN(test_start_terminal_refusal_does_not_borrow_valid_staging);
 	UT_RUN(test_start_staging_repeat_rereads_the_second_copy);
 	UT_RUN(test_terminal_many_complete_pages_commit_abort);
+	UT_RUN(test_terminal_requires_each_recovery_pin_to_finish_staging);
 	UT_RUN(test_terminal_many_tail_failure_revokes_prefix);
 	UT_RUN(test_terminal_many_prefix_failure_refuses_tail);
 	UT_RUN(test_terminal_many_partial_capture_error_keeps_all_debt);
@@ -766,6 +927,12 @@ int main(int argc, char **argv)
 		UT_RUN(test_terminal_start_extent_alias_before_providers);
 		UT_DONE(); return ut_failed_count != 0;
 	}
+	if (argc > 1 && strcmp(argv[1], "managed") == 0) {
+		UT_PLAN(2);
+		UT_RUN(test_managed_terminal_uses_original_wal_and_file_birth);
+		UT_RUN(test_managed_terminal_page_guards_the_entire_output);
+		UT_DONE(); return ut_failed_count != 0;
+	}
 	if (argc > 1 && strcmp(argv[1], "segments") == 0) {
 		UT_PLAN(4);
 	UT_RUN(test_pending_segment_preserves_batch_and_terminal_polarity);
@@ -775,14 +942,24 @@ int main(int argc, char **argv)
 		UT_DONE(); return ut_failed_count != 0;
 	}
 	if (argc > 1 && strcmp(argv[1], "many") == 0) {
-		UT_PLAN(4);
+		UT_PLAN(5);
 		UT_RUN(test_terminal_many_complete_pages_commit_abort);
+		UT_RUN(test_terminal_requires_each_recovery_pin_to_finish_staging);
 		UT_RUN(test_terminal_many_tail_failure_revokes_prefix);
 		UT_RUN(test_terminal_many_prefix_failure_refuses_tail);
 		UT_RUN(test_terminal_many_partial_capture_error_keeps_all_debt);
 		UT_DONE(); return ut_failed_count != 0;
 	}
-	UT_PLAN(30);
+	UT_PLAN(40);
+	UT_RUN(test_mixed_terminal_founder_lost_at_foreign_write);
+	UT_RUN(test_mixed_origin_terminal_batch);
+	UT_RUN(test_founder_managed_terminal);
+	UT_RUN(test_start_debt_page_refuses_unclassified_pending);
+	UT_RUN(test_start_managed_debt_pages_bind_the_whole_batch);
+	UT_RUN(test_managed_terminal_requires_exact_sealed_side);
+	UT_RUN(test_deferred_cut_uses_original_terminal);
+	UT_RUN(test_managed_terminal_page_guards_the_entire_output);
+	UT_RUN(test_managed_terminal_uses_original_wal_and_file_birth);
 	UT_RUN(test_terminal_episode_after_scope_commit);
 	UT_RUN(test_terminal_episode_after_scope_abort);
 	UT_RUN(test_terminal_episode_requires_completed_current_ir);
@@ -810,6 +987,7 @@ int main(int argc, char **argv)
 	UT_RUN(test_pending_segment_alias_in_overflow_storage_precedes_providers);
 	UT_RUN(test_segment_old_gate_and_late_mutation_keep_creation_and_fd_debt);
 	UT_RUN(test_terminal_many_complete_pages_commit_abort);
+	UT_RUN(test_terminal_requires_each_recovery_pin_to_finish_staging);
 	UT_RUN(test_terminal_many_tail_failure_revokes_prefix);
 	UT_RUN(test_terminal_many_prefix_failure_refuses_tail);
 	UT_RUN(test_terminal_many_partial_capture_error_keeps_all_debt);

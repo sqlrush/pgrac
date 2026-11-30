@@ -17,7 +17,11 @@ test_relmap_start_begin(ClusterColdTypedV1 *input, int pid)
 {
 	ClusterColdTypedV1 *borrowed = input;
 
+	ut_current_failed = 0;
 	reset();
+	start_table_expected_input = input;
+	if (input->native_registry != NULL)
+		start_table_version = 4;
 	terminal_staging_active = false;
 	MyProcPid = pid;
 	/* Original reset installs a distinct, fully identified successor. Old
@@ -26,7 +30,7 @@ test_relmap_start_begin(ClusterColdTypedV1 *input, int pid)
 	census.plan = input->plan;
 	cluster_recovery_cold_inputs_retain(&borrowed);
 	cluster_recovery_cold_inputs_handoff(&info);
-	if (!ClusterBeginColdRecoveryTx(&info) || ut_failed_count != 0)
+	if (!ClusterBeginColdRecoveryTx(&info) || ut_current_failed || ut_failed_count != 0)
 		return NULL;
 	return info.cluster_tx_start;
 }
@@ -49,7 +53,7 @@ bool test_relmap_start_pending(void)
 	return window_region.checkpoint_owner.relmap_required
 		&& window_region.checkpoint_owner.tx_accepted_generation == 0
 		&& window_region.checkpoint_owner.ctrc_accepted_generation == 0
-		&& ut_failed_count == 0;
+		&& !ut_current_failed && ut_failed_count == 0;
 }
 void test_relmap_start_fault(unsigned fault)
 {
@@ -68,7 +72,7 @@ bool test_relmap_start_done(void)
 	ClusterColdRecoveryRelmapFail(info.cluster_tx_start);
 	ClusterReleaseColdRecoveryInputs(&info);
 	return cluster_recovery_cold_start == NULL && cluster_recovery_cold_inputs == NULL
-		&& ut_failed_count == 0;
+		&& !ut_current_failed && ut_failed_count == 0;
 }
 
 bool

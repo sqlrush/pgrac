@@ -33,6 +33,7 @@
 #include "cluster/cluster_same_host_fence.h"
 #include "cluster/cluster_epoch.h"
 #include "cluster/cluster_guc.h"
+#include "cluster/cluster_qvotec.h"
 #include "cluster/storage/cluster_shared_fs.h"
 #include "cluster/cluster_write_fence.h"
 #include "common/cryptohash.h"
@@ -154,6 +155,8 @@ struct PgracExternalFenceNeedSetV1 {
 	uint32 released;
 	uint32 count;
 	bool cold;
+	int32 survivor_node;
+	uint64 membership_cut;
 	ClusterRecoveryDutyKey duty;
 	ClusterRecoveryDutyDigest duty_digest;
 	PgracExternalFenceWriterSetDigest writer_set_digest;
@@ -168,6 +171,9 @@ struct PgracExternalFenceAdmissionSetV1 {
 	int32 owner_pid;
 	uint32 released;
 	uint32 count;
+	uint64 membership_cut;
+	uint64 formation_epoch;
+	uint64 event_seq;
 	PgracExternalFenceWriterSetDigest writer_set_digest;
 	const ClusterFormationWitnessV1 *formation;
 	PgracExternalFenceAdmissionV1 *admissions[CLUSTER_MAX_NODES];
@@ -759,6 +765,51 @@ external_fence_cold_writers(const ClusterRecoveryDutyKey *duty,
 	return PGRAC_EXTERNAL_FENCE_NEED_SET_OK;
 }
 
+static bool
+external_fence_survivors_valid(const ClusterFormationSnapshotV1 *snapshot)
+{
+	const ClusterMembershipTable *members = &snapshot->membership;
+
+	if (cluster_node_id < 0 || cluster_node_id >= CLUSTER_MAX_NODES
+		|| !snapshot->self_join_admitted || snapshot->self_join_failed
+		|| snapshot->reserved[0] != 0 || snapshot->reserved[1] != 0
+		|| members->membership_state[cluster_node_id] != CLUSTER_MEMBER_MEMBER
+		|| members->last_admitted_incarnation[cluster_node_id]
+			   != cluster_qvotec_get_self_incarnation())
+		return false;
+	for (int n = 0; n < CLUSTER_MAX_NODES; n++) {
+		uint8 state = members->membership_state[n];
+		bool excluded = external_fence_bitmap_member(snapshot->excluded_bitmap, n);
+		bool departed = external_fence_bitmap_member(snapshot->clean_departed_bitmap, n);
+		uint64 admitted = members->last_admitted_incarnation[n];
+
+		if (state > CLUSTER_MEMBER_REMOVED || state == CLUSTER_MEMBER_JOINING
+			|| snapshot->pending_join_bitmap[n / 8] != 0)
+			return false;
+		if (state == CLUSTER_MEMBER_MEMBER) {
+			if (admitted == 0 || admitted == UINT64_MAX || excluded || departed)
+				return false;
+		} else if ((excluded && departed) || (state == CLUSTER_MEMBER_REMOVED && !excluded)
+				   || (admitted != 0 && !excluded && !departed)) {
+			/* LMON may already have marked a writer DEAD while the last
+			 * published event and renewed disk marker still omit it. */
+			return false;
+		}
+	}
+	return true;
+}
+
+/* An epoch bump precedes event publication. The event publisher advances
+ * apply_counter before replacing last_applied. A disk scan advances neither. */
+static bool
+external_fence_online_cut_current(const ClusterFormationSnapshotV1 *snapshot, uint64 membership_cut)
+{
+	return snapshot->applied.event_seq != 0 && snapshot->applied.event_seq != UINT64_MAX
+		&& cluster_epoch_get_current() == snapshot->local_epoch
+		&& cluster_reconfig_get_apply_counter() == snapshot->applied.event_seq
+		&& cluster_membership_cut_generation_current(membership_cut);
+}
+
 static PgracExternalFenceNeedSetResult
 external_fence_need_set_build(const ClusterRecoveryDutyKey *duty,
 							  const ClusterFormationWitnessV1 *formation, bool cold,
@@ -773,6 +824,7 @@ external_fence_need_set_build(const ClusterRecoveryDutyKey *duty,
 	uint8 protected_set_digest[PGRAC_EXTERNAL_FENCE_DIGEST_BYTES];
 	uint16 formation_origin_thread;
 	uint32 count = 0;
+	uint64 membership_cut = 0;
 	uint64 writer_incarnations[CLUSTER_MAX_NODES] = { 0 };
 	int32 node_id;
 
@@ -835,10 +887,17 @@ external_fence_need_set_build(const ClusterRecoveryDutyKey *duty,
 		return PGRAC_EXTERNAL_FENCE_NEED_SET_ORIGINAL_OWNER_MISSING;
 	if (writer_incarnations[duty->origin_node_id] != duty->origin_owner_incarnation)
 		return PGRAC_EXTERNAL_FENCE_NEED_SET_WRITER_INCAR_UNPROVEN;
-	/* Root reads must not carry a changed cohort into the provider request. */
-	if (cold && cluster_formation_classification_revalidate_nowait(
-					formation_origin_thread, &authority, &classification)
-					!= CLUSTER_FORMATION_WITNESS_READY)
+	/* Bind the full classification under the reconfig lock. For online
+	 * takeover, bracket that read with the membership owner's generation
+	 * so later checks under recovery locks do not have to take it again. */
+	if (!cold) {
+		membership_cut = cluster_membership_cut_generation();
+		if (membership_cut == 0 || !external_fence_survivors_valid(&classification))
+			return PGRAC_EXTERNAL_FENCE_NEED_SET_MEMBERSHIP_UNSTABLE;
+	}
+	if (cluster_formation_classification_revalidate_nowait(
+			formation_origin_thread, &authority, &classification) != CLUSTER_FORMATION_WITNESS_READY
+		|| (!cold && !external_fence_online_cut_current(&classification, membership_cut)))
 		return PGRAC_EXTERNAL_FENCE_NEED_SET_MEMBERSHIP_UNSTABLE;
 	memset(&protected_identity, 0, sizeof(protected_identity));
 	if (!cluster_shared_fs_get_protected_set_identity(&protected_identity)
@@ -858,6 +917,8 @@ external_fence_need_set_build(const ClusterRecoveryDutyKey *duty,
 	set->owner_pid = external_fence_owner_pid();
 	set->count = count;
 	set->cold = cold;
+	set->survivor_node = cluster_node_id;
+	set->membership_cut = membership_cut;
 	set->duty = *duty;
 	set->duty_digest = duty_digest;
 	set->authority = authority;
@@ -906,6 +967,28 @@ cluster_external_fence_need_set_build_cold(const ClusterRecoveryDutyKey *duty,
 	return external_fence_need_set_build(duty, formation, true, out);
 }
 
+static bool
+external_fence_survivors_current(const PgracExternalFenceNeedSetV1 *needs,
+								 PgracExternalFenceDenyReason *reason)
+{
+	if (needs->cold)
+		return true;
+	if (!cluster_external_fence_runtime_active()) {
+		*reason = PGRAC_EXTERNAL_FENCE_DENY_DAEMON_UNAVAILABLE;
+		return false;
+	}
+	/* survivor_node was range checked at capture and belongs to this
+	 * process-local set. The cut covers every survivor's admitted boot. */
+	if (cluster_node_id != needs->survivor_node
+		|| cluster_qvotec_get_self_incarnation()
+			!= needs->classification.membership.last_admitted_incarnation[needs->survivor_node]
+		|| !external_fence_online_cut_current(&needs->classification, needs->membership_cut)) {
+		*reason = PGRAC_EXTERNAL_FENCE_DENY_WRITER_SET_STALE;
+		return false;
+	}
+	return true;
+}
+
 bool
 cluster_external_fence_need_set_revalidate_nowait(const PgracExternalFenceNeedSetV1 *needs,
 												  const ClusterFormationWitnessV1 *formation,
@@ -934,6 +1017,8 @@ cluster_external_fence_need_set_revalidate_nowait(const PgracExternalFenceNeedSe
 			return false;
 		}
 	}
+	if (!external_fence_survivors_current(needs, reason))
+		return false;
 	*reason = PGRAC_EXTERNAL_FENCE_DENY_NONE;
 	return true;
 }
@@ -1506,6 +1591,9 @@ cluster_external_fence_admit_set_wait(const PgracExternalFenceNeedSetV1 *needs,
 	set = palloc0(sizeof(*set));
 	set->magic = PGRAC_EXTERNAL_FENCE_ADMISSION_SET_MAGIC;
 	set->owner_pid = external_fence_owner_pid();
+	set->membership_cut = needs->membership_cut;
+	set->formation_epoch = needs->classification.local_epoch;
+	set->event_seq = needs->classification.applied.event_seq;
 	set->writer_set_digest = needs->writer_set_digest;
 	set->formation = formation;
 	for (i = 0; i < needs->count; i++) {
@@ -1567,6 +1655,10 @@ cluster_external_fence_revalidate_set_nowait(const PgracExternalFenceAdmissionSe
 	}
 	if (admissions->formation != formation || needs->formation != formation
 		|| admissions->count != needs->count
+		|| admissions->membership_cut != needs->membership_cut
+		|| (!needs->cold
+			&& (admissions->formation_epoch != needs->classification.local_epoch
+				|| admissions->event_seq != needs->classification.applied.event_seq))
 		|| memcmp(&admissions->writer_set_digest, &needs->writer_set_digest,
 				  sizeof(admissions->writer_set_digest))
 			   != 0) {
@@ -1580,6 +1672,8 @@ cluster_external_fence_revalidate_set_nowait(const PgracExternalFenceAdmissionSe
 													  reason))
 			return false;
 	}
+	if (!external_fence_survivors_current(needs, reason))
+		return false;
 	*reason = PGRAC_EXTERNAL_FENCE_DENY_NONE;
 	return true;
 }

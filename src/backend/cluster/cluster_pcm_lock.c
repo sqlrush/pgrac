@@ -66,6 +66,7 @@
 #include "cluster/cluster_space_reservation.h"
 #include "miscadmin.h"
 #include "port/atomics.h" /* PGRAC: spec-2.30 D1 — pg_atomic_uint32/64 */
+#include "port/pg_bitutils.h"
 #include "portability/instr_time.h"
 #include "storage/backendid.h" /* PGRAC: spec-6.14 D9 amend — no-backend-identity guard */
 #include "storage/buf_internals.h"
@@ -610,6 +611,11 @@ typedef struct ClusterPcmResourceXControlIntent {
 	uint8 payload[RESOURCE_X_PROOF_V1_BYTES];
 } ClusterPcmResourceXControlIntent;
 
+typedef struct ClusterPcmResourceXRequesterSettlementIntent {
+	ResourceXIntentSlot slot;
+	uint8 payload[RESOURCE_X_SHORT_V1_BYTES];
+} ClusterPcmResourceXRequesterSettlementIntent;
+
 typedef struct ClusterPcmResourceXSourceSettlement {
 	ClusterPcmResourceXControlIntent intent;
 	uint64 last_loss_send_us;
@@ -621,10 +627,16 @@ typedef struct ClusterPcmResourceXSourceSettlement {
 	uint8 reserved[1];
 } ClusterPcmResourceXSourceSettlement;
 
+/* The two retained incoming settlements have a fixed outcome for their kind,
+ * zero flags and zero reserved bytes. Keep the original full-frame CRC. */
+#define PCM_SETTLEMENT_OUTCOME_OFFSET offsetof(ResourceXWireCommonV1, outcome)
+#define PCM_SETTLEMENT_AUTHORITY_OFFSET offsetof(ResourceXWireCommonV1, authority_generation)
+#define PCM_SETTLEMENT_FIXED_BYTES (PCM_SETTLEMENT_AUTHORITY_OFFSET - PCM_SETTLEMENT_OUTCOME_OFFSET)
+
 /* A validated incoming request remains owned while BufferDesc is BUSY.
  * Canonical bytes retain no pointer or fresh grant. The pair remains authority. */
 typedef struct ClusterPcmResourceXSettlementRetry {
-	uint8 payload[RESOURCE_X_PROOF_V1_BYTES];
+	uint8 payload[RESOURCE_X_PROOF_V1_BYTES - PCM_SETTLEMENT_FIXED_BYTES];
 	uint64 generation;
 	int32 master;
 	uint32 peer_generation;
@@ -693,7 +705,7 @@ typedef struct ClusterPcmResourceXRequesterJoin {
 
 /* Unverified requester bookkeeping, never a grant or reusable authority. */
 typedef struct ClusterPcmResourceXDeferredSettlement {
-	uint8 payload[RESOURCE_X_SHORT_V1_BYTES];
+	uint8 payload[RESOURCE_X_SHORT_V1_BYTES - PCM_SETTLEMENT_FIXED_BYTES];
 	int32 authenticated_sender;
 	uint32 present;
 } ClusterPcmResourceXDeferredSettlement;
@@ -736,7 +748,7 @@ typedef struct ClusterPcmResourceXMasterState {
 	ClusterPcmResourceXControlIntent grant_intent;
 	ClusterPcmResourceXRequesterJoin requester_join;
 	ClusterPcmResourceXDeferredSettlement deferred_settlement;
-	ClusterPcmResourceXControlIntent requester_settlement_intent;
+	ClusterPcmResourceXRequesterSettlementIntent requester_settlement_intent;
 	ClusterPcmResourceXSourceSettlement source_settlement;
 	ClusterPcmResourceXSettlementRetry settlement_retry;
 	ClusterPcmResourceXHolderImage holder_image;
@@ -783,9 +795,11 @@ StaticAssertDecl(sizeof(ClusterPcmResourceXHolderImage) == 8824,
 				 "Resource-X holder image layout must remain 8824 bytes");
 StaticAssertDecl(sizeof(ClusterPcmResourceXRequesterJoin) == 9120,
 				 "Resource-X requester join layout must remain 9120 bytes");
-StaticAssertDecl(sizeof(ClusterPcmResourceXDeferredSettlement) == 160,
+StaticAssertDecl(sizeof(ClusterPcmResourceXDeferredSettlement) == 152,
 				 "Resource-X deferred settlement must remain bounded");
-StaticAssertDecl(sizeof(ClusterPcmResourceXMasterState) == 51504,
+StaticAssertDecl(sizeof(ClusterPcmResourceXSettlementRetry) == 328,
+				 "Resource-X settlement retry must remain bounded");
+StaticAssertDecl(sizeof(ClusterPcmResourceXMasterState) == 51328,
 				 "D4 Resource-X master state must bind object generation");
 
 typedef struct ClusterPcmShared {
@@ -957,6 +971,14 @@ static HTAB *cluster_pcm_htab = NULL;
 static ClusterPcmResourceXSlot *cluster_pcm_resource_x_slots = NULL;
 static ClusterPcmResourceXMasterState *cluster_pcm_resource_x_master_states = NULL;
 static ResourceXTraceEvent *pcm_rx_trace_events = NULL;
+/* One advisory bit per registry slot, grouped into 64-slot shards. */
+static pg_atomic_uint64 *pcm_released_slots = NULL;
+
+static inline uint32
+pcm_released_shards(uint32 capacity)
+{
+	return (capacity - 1) / 64 + 1;
+}
 /*
  * Resolved (post-HC62) entry count used by HTAB cap + accessor + errmsg.
  *	Set in cluster_pcm_grd_init from pcm_grd_effective_entries(true) ;
@@ -1816,6 +1838,25 @@ pcm_atomic_max_u64(pg_atomic_uint64 *value, uint64 candidate)
 		;
 }
 
+/* The entry lock serializes updates for one binding. Its bit survives
+ * transient pins and PI debt, and is cleared before the slot can be reused. */
+static void
+pcm_released_slot_hint(struct GrdEntry *entry, bool released)
+{
+	uint32 slot = entry->registry_slot;
+	uint64 bit = UINT64_C(1) << (slot % 64);
+	pg_atomic_uint64 *word;
+
+	if (slot >= (uint32)pcm_grd_effective || pcm_released_slots == NULL)
+		return;
+	word = &pcm_released_slots[slot / 64];
+	if (released) {
+		if (!(pg_atomic_read_u64(word) & bit))
+			pg_atomic_fetch_or_u64(word, bit);
+	} else if (pg_atomic_read_u64(word) & bit)
+		pg_atomic_fetch_and_u64(word, ~bit);
+}
+
 static bool
 pcm_entry_mark_quiescing_locked(struct GrdEntry *entry)
 {
@@ -1833,6 +1874,7 @@ pcm_entry_mark_quiescing_locked(struct GrdEntry *entry)
 		pcm_resource_x_reconfig_block();
 		return false;
 	}
+	pcm_released_slot_hint(entry, true);
 	pg_atomic_write_u32(&entry->lifecycle, PCM_ENTRY_QUIESCING);
 	return true;
 }
@@ -1909,6 +1951,31 @@ static bool
 pcm_resource_x_source_settlement_ack_matches_retained(const ResourceXDecodedFrame *ack,
 													  const ResourceXDecodedFrame *retained);
 
+/* Compact only the local encoder's output. Check the omitted bytes before
+ * retaining it so a future header change cannot silently lose information. */
+static bool
+pcm_resource_x_compact_settlement(uint8 *wire, Size wire_bytes, uint8 outcome)
+{
+	const uint8 fixed[PCM_SETTLEMENT_FIXED_BYTES] = {outcome};
+
+	if (memcmp(wire + PCM_SETTLEMENT_OUTCOME_OFFSET, fixed, sizeof(fixed)) != 0)
+		return false;
+	memmove(wire + PCM_SETTLEMENT_OUTCOME_OFFSET, wire + PCM_SETTLEMENT_AUTHORITY_OFFSET,
+			wire_bytes - PCM_SETTLEMENT_AUTHORITY_OFFSET);
+	return true;
+}
+
+static void
+pcm_resource_x_expand_settlement(uint8 *wire, Size wire_bytes, const uint8 *retained, uint8 outcome)
+{
+	const uint8 fixed[PCM_SETTLEMENT_FIXED_BYTES] = {outcome};
+
+	memcpy(wire, retained, PCM_SETTLEMENT_OUTCOME_OFFSET);
+	memcpy(wire + PCM_SETTLEMENT_OUTCOME_OFFSET, fixed, sizeof(fixed));
+	memcpy(wire + PCM_SETTLEMENT_AUTHORITY_OFFSET, retained + PCM_SETTLEMENT_OUTCOME_OFFSET,
+		   wire_bytes - PCM_SETTLEMENT_AUTHORITY_OFFSET);
+}
+
 static bool
 pcm_resource_x_settlement_retry_decode_locked(struct GrdEntry *entry,
 											  const ClusterPcmResourceXMasterState *state,
@@ -1918,6 +1985,7 @@ pcm_resource_x_settlement_retry_decode_locked(struct GrdEntry *entry,
 	ClusterPcmResourceXSettlementRetry empty = { 0 };
 	ResourceXWireReject reject;
 	ResourceXDecodedFrame decoded;
+	uint8 wire[RESOURCE_X_PROOF_V1_BYTES];
 
 	if (retry->generation == UINT64_MAX || retry->pending > 1 || retry->running > 1
 		|| memcmp(retry->reserved, empty.reserved, sizeof(retry->reserved)) != 0)
@@ -1925,10 +1993,11 @@ pcm_resource_x_settlement_retry_decode_locked(struct GrdEntry *entry,
 	if (retry->generation == 0) {
 		return memcmp(retry, &empty, sizeof(empty)) == 0;
 	}
+	pcm_resource_x_expand_settlement(wire, sizeof(wire), retry->payload, RESOURCE_X_OUTCOME_NONE);
 	if ((!retry->pending && retry->running) || retry->master < 0
 		|| retry->master >= RESOURCE_X_PROTOCOL_NODE_LIMIT || retry->peer_generation == 0
-		|| !cluster_resource_x_wire_decode(RESOURCE_X_MSG_BLOCK_TO_N, retry->payload,
-										   sizeof(retry->payload), &decoded, &reject)
+		|| !cluster_resource_x_wire_decode(RESOURCE_X_MSG_BLOCK_TO_N, wire,
+										   sizeof(wire), &decoded, &reject)
 		|| decoded.kind != RESOURCE_X_WIRE_SOURCE_SETTLEMENT_V2
 		|| !BufferTagsEqual(&decoded.common.logical_assertion.resource, &entry->tag))
 		return false;
@@ -2417,6 +2486,7 @@ pcm_entry_try_retire_exact(const BufferTag *tag, uint64 binding_generation, PcmR
 	}
 	memset(state, 0, sizeof(*state));
 	pcm_resource_x_assert_zero_body(state);
+	pcm_released_slot_hint(entry, false);
 	registry_slot->retired_authority_generation = authority_generation;
 	pg_write_barrier();
 	registry_slot->state = PCM_REGISTRY_TOMBSTONE;
@@ -7569,6 +7639,7 @@ pcm_transition_apply_internal(struct GrdEntry *entry, PcmLockTransition trans, i
 		ConditionVariableBroadcast(&entry->wait_cv);
 	}
 
+	pcm_released_slot_hint(entry, pg_atomic_read_u32(&entry->master_state) == PCM_STATE_N);
 	entry->last_transition_at = GetCurrentTimestamp();
 	pg_atomic_fetch_add_u64(&entry->transition_count_local, 1);
 }
@@ -10081,6 +10152,7 @@ cluster_pcm_grd_shmem_size(void)
 	sz = MAXALIGN(sizeof(ClusterPcmShared));
 	sz = add_size(sz, mul_size((Size)eff, sizeof(ClusterPcmResourceXSlot)));
 	sz = add_size(sz, mul_size((Size)eff, sizeof(ClusterPcmResourceXMasterState)));
+	sz = add_size(sz, mul_size(pcm_released_shards(eff), sizeof(pg_atomic_uint64)));
 	sz = add_size(sz, mul_size(pcm_rx_trace_capacity(eff), sizeof(ResourceXTraceEvent)));
 	sz = add_size(sz, hash_estimate_size((Size)eff, sizeof(struct GrdEntry)));
 	return sz;
@@ -10109,6 +10181,8 @@ cluster_pcm_grd_init(void)
 						   mul_size((Size)pcm_grd_effective, sizeof(ClusterPcmResourceXSlot)));
 	header_size = add_size(
 		header_size, mul_size((Size)pcm_grd_effective, sizeof(ClusterPcmResourceXMasterState)));
+	header_size = add_size(header_size, mul_size(pcm_released_shards(pcm_grd_effective),
+												 sizeof(pg_atomic_uint64)));
 	header_size = add_size(header_size, mul_size(pcm_rx_trace_capacity(pcm_grd_effective),
 												 sizeof(ResourceXTraceEvent)));
 
@@ -10123,6 +10197,8 @@ cluster_pcm_grd_init(void)
 														sizeof(ClusterPcmResourceXSlot)));
 	pcm_rx_trace_events
 		= (ResourceXTraceEvent *)(cluster_pcm_resource_x_master_states + pcm_grd_effective);
+	pcm_released_slots = (pg_atomic_uint64 *)(pcm_rx_trace_events
+											  + pcm_rx_trace_capacity(pcm_grd_effective));
 
 	if (!found) {
 		/*
@@ -10131,6 +10207,8 @@ cluster_pcm_grd_init(void)
 		 * by HC60 apply-fail-closed.
 		 */
 		memset(ClusterPcm, 0, header_size);
+		for (uint32 shard = 0; shard < pcm_released_shards(pcm_grd_effective); shard++)
+			pg_atomic_init_u64(&pcm_released_slots[shard], 0);
 #ifdef USE_ASSERT_CHECKING
 		/* Establish EMPTY once; do not revalidate whole bodies in scans. */
 		for (int slot = 0; slot < pcm_grd_effective; slot++)
@@ -10580,11 +10658,56 @@ pcm_get_or_create_entry_under_htab_lock(BufferTag tag, PcmEntryAcquireResult *re
 	return entry;
 }
 
+/* The caller has dropped the directory lock after a full allocation probe.
+ * Prefer released bindings across shards, then spend the remaining budget
+ * on the ordinary scan. Only the exact retire owner can free a slot. */
+static void
+pcm_reclaim_for_allocation(void)
+{
+	static uint32 next_shard;
+	uint32 shards = pcm_released_shards(pcm_grd_effective);
+	uint32 first = next_shard % shards;
+	uint32 budget = PCM_GRD_SYNC_RECLAIM_BUDGET;
+	PcmReclaimBatch batch;
+
+	/* Each shard eventually goes first, even when earlier shards contain
+	 * enough pinned or indebted bindings to exhaust this call's budget. */
+	next_shard = first + 1;
+	for (uint32 i = 0; i < shards && budget > 0; i++) {
+		uint32 shard = (first + i) % shards;
+		uint64 bits = pg_atomic_read_u64(&pcm_released_slots[shard]);
+
+		while (bits != 0 && budget > 0) {
+			int offset = pg_rightmost_one_pos64(bits);
+			uint64 bit = UINT64_C(1) << offset;
+			uint32 slot = shard * 64 + offset;
+			BufferTag tag;
+			uint64 generation = 0;
+
+			bits &= ~bit;
+			budget--;
+			if (slot >= (uint32)pcm_grd_effective)
+				continue;
+			LWLockAcquire(&ClusterPcm->htab_lock.lock, LW_SHARED);
+			if ((pg_atomic_read_u64(&pcm_released_slots[shard]) & bit)
+				&& cluster_pcm_resource_x_slots[slot].state == PCM_REGISTRY_LIVE) {
+				tag = cluster_pcm_resource_x_slots[slot].tag;
+				generation = cluster_pcm_resource_x_slots[slot].binding_generation;
+			}
+			LWLockRelease(&ClusterPcm->htab_lock.lock);
+			if (generation != 0
+				&& pcm_entry_try_retire_exact(&tag, generation, PCM_RETIRE_REASON_BOUNDED_RECLAIM))
+				return;
+		}
+	}
+	if (budget > 0)
+		(void)cluster_pcm_lock_reclaim_bounded(budget, &batch);
+}
+
 bool
 pcm_entry_ref_acquire(const BufferTag *tag, bool create, PcmEntryRef *out,
 					  PcmEntryAcquireResult *result)
 {
-	PcmReclaimBatch reclaim_batch;
 	struct GrdEntry *entry;
 	bool found;
 	bool capacity_retried = false;
@@ -10630,7 +10753,7 @@ retry_create:
 		if (*result == PCM_ENTRY_ACQUIRE_NO_CAPACITY && !capacity_retried) {
 			capacity_retried = true;
 			pg_atomic_fetch_add_u64(&ClusterPcm->reclaim_capacity_retry_count, 1);
-			(void)cluster_pcm_lock_reclaim_bounded(PCM_GRD_SYNC_RECLAIM_BUDGET, &reclaim_batch);
+			pcm_reclaim_for_allocation();
 			goto retry_create;
 		}
 		if (*result == PCM_ENTRY_ACQUIRE_NO_CAPACITY && capacity_retried)
@@ -12756,8 +12879,9 @@ pcm_resource_x_role_pending_locked(struct GrdEntry *entry,
 		if (state->requester_settlement_intent.slot.state != RESOURCE_X_INTENT_SLOT_EMPTY)
 			local = true;
 		if (!pcm_resource_x_requester_join_empty_locked(&state->requester_join)) {
-			PCM_PENDING_NOTE(CLUSTER_PCM_PI_PENDING_REQUESTER_JOIN);
 			ResourceXDecodedFrame grant, image;
+
+			PCM_PENDING_NOTE(CLUSTER_PCM_PI_PENDING_REQUESTER_JOIN);
 			if (!pcm_resource_x_requester_join_decode_locked(&state->requester_join, &grant,
 															 &image))
 				local = directory = true;
@@ -24408,16 +24532,17 @@ source_prepare_done:
 			|| !pcm_resource_x_settlement_retry_decode_locked(entry, state, NULL)
 			|| !cluster_resource_x_wire_encode(RESOURCE_X_MSG_BLOCK_TO_N, &canonical, payload,
 											   sizeof(payload), &length, &reject)
-			|| length != sizeof(payload))
+			|| length != sizeof(payload)
+			|| !pcm_resource_x_compact_settlement(payload, sizeof(payload), RESOURCE_X_OUTCOME_NONE))
 			result = RESOURCE_X_APPLY_STALE;
 		else if (result == RESOURCE_X_APPLY_DUPLICATE && retry->generation != 0
 				 && (retry->master != authenticated_master_node
-					 || memcmp(retry->payload, payload, sizeof(payload)) != 0))
+					 || memcmp(retry->payload, payload, sizeof(retry->payload)) != 0))
 			result = RESOURCE_X_APPLY_STALE;
 		else if (retry->running
 				 || (retry->pending
 					 && (retry->master != authenticated_master_node
-						 || memcmp(retry->payload, payload, sizeof(payload)) != 0)))
+						 || memcmp(retry->payload, payload, sizeof(retry->payload)) != 0)))
 			result = RESOURCE_X_APPLY_BAD_STATE;
 		else if (result == RESOURCE_X_APPLY_DUPLICATE
 				 && state->holder_status_intent.slot.state != RESOURCE_X_INTENT_SLOT_EMPTY) {
@@ -24445,7 +24570,7 @@ source_prepare_done:
 			retry->master = authenticated_master_node;
 			retry->peer_generation = peer_generation;
 			retry->pending = retry->running = 1;
-			memcpy(retry->payload, payload, sizeof(payload));
+			memcpy(retry->payload, payload, sizeof(retry->payload));
 			*claim_out = retry->generation;
 		}
 	}
@@ -25117,7 +25242,7 @@ pcm_resource_x_requester_retirement_prepare_locked(struct GrdEntry *entry,
 }
 
 static void
-pcm_resource_x_requester_settlement_clear(ClusterPcmResourceXControlIntent *intent)
+pcm_resource_x_requester_settlement_clear(ClusterPcmResourceXRequesterSettlementIntent *intent)
 {
 	Assert(intent != NULL);
 	memset(intent, 0, sizeof(*intent));
@@ -25130,7 +25255,7 @@ pcm_resource_x_requester_settlement_arm_locked(struct GrdEntry *entry,
 {
 	ClusterPcmResourceXMasterState *state;
 	ClusterPcmResourceXRequesterJoin *join;
-	ClusterPcmResourceXControlIntent *intent;
+	ClusterPcmResourceXRequesterSettlementIntent *intent;
 	ResourceXDecodedFrame grant;
 	ResourceXDecodedFrame image;
 	ResourceXDecodedFrame settlement;
@@ -28339,10 +28464,13 @@ pcm_resource_x_deferred_settlement_decode_locked(const ClusterPcmResourceXMaster
 {
 	const ClusterPcmResourceXDeferredSettlement *pending = &state->deferred_settlement;
 	ResourceXWireReject reject = RESOURCE_X_WIRE_REJECT_NONE;
+	uint8 wire[RESOURCE_X_SHORT_V1_BYTES];
 
-	return pending->present == 1
-		   && cluster_resource_x_wire_decode(RESOURCE_X_MSG_SETTLEMENT_OR_RELEASE, pending->payload,
-											 sizeof(pending->payload), out, &reject)
+	if (pending->present != 1)
+		return false;
+	pcm_resource_x_expand_settlement(wire, sizeof(wire), pending->payload, RESOURCE_X_OUTCOME_OK);
+	return cluster_resource_x_wire_decode(RESOURCE_X_MSG_SETTLEMENT_OR_RELEASE, wire,
+										  sizeof(wire), out, &reject)
 		   && pcm_resource_x_install_settlement_valid(out, pending->authenticated_sender);
 }
 
@@ -28440,6 +28568,7 @@ pcm_resource_x_deferred_settlement_keep_locked(ClusterPcmResourceXMasterState *s
 	ClusterPcmResourceXDeferredSettlement candidate = { 0 };
 	ResourceXDecodedFrame normalized = *settlement;
 	ResourceXWireReject reject = RESOURCE_X_WIRE_REJECT_NONE;
+	uint8 wire[RESOURCE_X_SHORT_V1_BYTES];
 	int32 head_node = -1;
 	uint16 bytes = 0;
 
@@ -28458,10 +28587,11 @@ pcm_resource_x_deferred_settlement_keep_locked(ClusterPcmResourceXMasterState *s
 		return RESOURCE_X_APPLY_STALE;
 	normalized.common.sender_connection_generation = PGRAC_RESOURCE_X_RETAINED_SENDER_GENERATION;
 	if (!cluster_resource_x_wire_encode(RESOURCE_X_MSG_SETTLEMENT_OR_RELEASE, &normalized,
-										candidate.payload, sizeof(candidate.payload), &bytes,
-										&reject)
-		|| bytes != sizeof(candidate.payload))
+										wire, sizeof(wire), &bytes, &reject)
+		|| bytes != sizeof(wire)
+		|| !pcm_resource_x_compact_settlement(wire, sizeof(wire), RESOURCE_X_OUTCOME_OK))
 		return RESOURCE_X_APPLY_INVALID;
+	memcpy(candidate.payload, wire, sizeof(candidate.payload));
 	candidate.authenticated_sender = requester_node;
 	candidate.present = 1;
 	if (state->deferred_settlement.present != 0)

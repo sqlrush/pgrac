@@ -119,10 +119,45 @@ UT_TEST(test_recovered_open_inputs_require_matched_durable_record_and_current_cu
 	UT_ASSERT_EQ(input.system_identifier, test_system_identifier);
 	UT_ASSERT_EQ(input.members[0], test_qvotec_self_incarnation);
 	UT_ASSERT(!cluster_semantic_activation_startup_poll(&refusal));
+	{
+		BackendType previous = MyBackendType;
+		AuxProcType previous_aux = MyAuxProcType;
+		bool under_postmaster = IsUnderPostmaster;
+		ClusterSemanticRecoveryOpenV1 other = input;
+		uint32 holds = InterruptHoldoffCount;
+
+		MyBackendType = B_CHECKPOINTER;
+		MyAuxProcType = CheckpointerProcess;
+		IsUnderPostmaster = true;
+		UT_ASSERT(!cluster_semantic_recovery_open_lock_v1(&input));
+		test_open_publication_cf = true;
+		other.publication_seq += 2;
+		UT_ASSERT(!cluster_semantic_recovery_open_lock_v1(&other));
+		UT_ASSERT_EQ(InterruptHoldoffCount, holds);
+		UT_ASSERT(cluster_semantic_recovery_open_lock_v1(&input));
+		UT_ASSERT_EQ(InterruptHoldoffCount, holds + 1);
+		cluster_semantic_recovery_open_unlock_v1();
+		UT_ASSERT_EQ(InterruptHoldoffCount, holds);
+		test_open_publication_cf = false;
+		IsUnderPostmaster = under_postmaster;
+		MyAuxProcType = previous_aux;
+		MyBackendType = previous;
+	}
 	saved = input;
 	test_serving_tick();
 	UT_ASSERT(cluster_semantic_recovery_open_input_v1(&input));
 	UT_ASSERT(!memcmp(&input, &saved, sizeof(input)));
+	test_serving_owner_wait = false;
+	test_serving_tick();
+	UT_ASSERT(!cluster_semantic_recovery_open_input_v1(&input));
+	UT_ASSERT(!memcmp(&input, &saved, sizeof(input)));
+	test_serving_tick();
+	UT_ASSERT(!cluster_semantic_recovery_open_input_v1(&input));
+	test_serving_owner_wait = true;
+	test_serving_tick();
+	UT_ASSERT(cluster_semantic_recovery_open_input_v1(&input));
+	UT_ASSERT(input.publication_seq > saved.publication_seq);
+	saved = input;
 	test_resource_x_gate_snapshot.freeze_generation++;
 	UT_ASSERT(!cluster_semantic_recovery_open_input_v1(&input));
 	UT_ASSERT(!memcmp(&input, &saved, sizeof(input)));

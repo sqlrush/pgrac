@@ -18,6 +18,8 @@
  *
  *-------------------------------------------------------------------------
  */
+#define cluster_control_root_open_lending_v4 test_service_open_lending
+#define cluster_control_root_peer_open_lending_v4 test_service_peer_open_lending
 #define main start_real_debt_original_main
 int start_real_debt_original_main(void);
 #include "test_cluster_cold_tx_start.c"
@@ -28,7 +30,38 @@ int start_real_debt_original_main(void);
 static ClusterRecoveryDebtStartV2 *files_credential;
 static ClusterControlDebtTransitionV2 *files_transition;
 static int files_directory;
-static unsigned files_fault;
+static unsigned files_fault, after_publication_fault;
+static unsigned invalidate_after_root, invalidate_after_basis;
+static bool holder_invalidated, second_ir_lost, change_merge_request, holder_check_error;
+
+static int lose_holder_at_rename = -1;
+static bool lose_walr, second_walr_lost;
+
+void
+start_debt_files_last_owner_step(unsigned renames)
+{
+	if (lose_holder_at_rename < 0 || renames != (unsigned)lose_holder_at_rename)
+		return;
+	lose_holder_at_rename = -1;
+	holder_invalidated = true;
+	if (lose_walr)
+		second_walr_lost = true;
+	else
+		second_ir_lost = true;
+}
+
+void
+start_debt_files_root_step(void)
+{
+	if (invalidate_after_root && --invalidate_after_root == 0) {
+		if (change_merge_request)
+			++merge_request_crc_delta;
+		else
+			second_ir_lost = true;
+		holder_invalidated = true;
+	}
+}
+
 static uint8 files_before[2 * CLUSTER_RECOVERY_CONTROL_ROOT_FILE_BYTES];
 
 /* Only forward: the original control implementation owns the entire read. */
@@ -36,6 +69,10 @@ bool
 cluster_control_root_debt_transition_readback_v2(const ClusterControlDebtTransitionV2 *t,
 	int fd, Size budget)
 {
+	if (after_publication_fault) {
+		files_fault = after_publication_fault;
+		after_publication_fault = 0;
+	}
 	return start_debt_files_readback_v2(t, fd, budget);
 }
 
@@ -43,7 +80,15 @@ void
 start_debt_files_read_step(void)
 {
 	unsigned fault = files_fault;
+	if (invalidate_after_basis && --invalidate_after_basis == 0) {
+		if (holder_check_error)
+			page_source_current_error = true;
+		else
+			++page_pin_crc_delta;
+		holder_invalidated = true;
+	}
 	files_fault = 0;
+	if (fault == 8) start_debt_files_move_directory();
 	if (fault == 1) page_source_request_delta[2]++;
 	if (fault == 2) pg_re_throw();
 	if (fault == 3) page_pin_crc_delta++;
@@ -71,7 +116,7 @@ static void two_debt_origins(void);
 static void debt_origin_source(ClusterRecoveryCtrcReplaySetSourceV1 *);
 static bool omit_second_origin;
 
-static void files_begin_with_fault(unsigned binding_fault)
+static void files_setup(unsigned binding_fault, bool publish)
 {
 	pg_cryptohash_ctx *hash;
 	uint8 digest[32];
@@ -81,6 +126,7 @@ static void files_begin_with_fault(unsigned binding_fault)
 	uint8 storage[16];
 
 	files_fault = 0;
+	second_walr_lost = second_ir_lost = change_merge_request = false;
 	files_directory = start_debt_files_before(files_before, sizeof(files_before), &selected, storage);
 	history = selected;
 	history.file_txn_seq -= 3;
@@ -129,9 +175,13 @@ static void files_begin_with_fault(unsigned binding_fault)
 		(ClusterControlRelmapSelectionV2 *)&debt_selection_object, &files_credential));
 	files_transition = start_debt_files_build(info.cluster_tx_start,
 		(ClusterControlRelmapSelectionV2 *)&debt_selection_object);
-	UT_ASSERT(files_transition && start_debt_files_publish(files_transition));
+	UT_ASSERT(files_transition != NULL);
+	if (publish)
+		UT_ASSERT(start_debt_files_publish(files_transition));
 	start_debt_files_reset();
 }
+
+static void files_begin_with_fault(unsigned fault) { files_setup(fault, true); }
 
 static void files_begin(void) { files_begin_with_fault(0); }
 
@@ -154,10 +204,14 @@ UT_TEST(original_start_reads_all_real_batches_without_mutation_or_token_changes)
 {
 	uint8 before[32], after[32];
 	unsigned r, w, s;
+	ClusterControlNativeTableInfoV2 table;
+	ClusterControlRootFileToken token;
+	uint64 count;
+
 	files_begin();
-	ClusterControlNativeTableInfoV2 table = start_table_view;
-	ClusterControlRootFileToken token = typed.census_root;
-	uint64 count = start_debt_files_digest(before);
+	table = start_table_view;
+	token = typed.census_root;
+	count = start_debt_files_digest(before);
 	start_debt_files_reset();
 	UT_ASSERT(files_readback() && files_readback());
 	start_debt_files_counts(&r, &w, &s);
@@ -183,9 +237,13 @@ UT_TEST(original_start_reads_all_real_batches_without_mutation_or_token_changes)
 UT_TEST(original_start_real_root_damage_revokes_without_repair_or_retry)
 {
 	for (unsigned fault = 0; fault < 2; fault++) {
-		uint8 before[32], after[32]; unsigned r, w, s;
-		files_begin(); start_debt_files_damage(fault);
-		uint64 count = start_debt_files_digest(before);
+		uint8 before[32], after[32];
+		unsigned r, w, s;
+		uint64 count;
+
+		files_begin();
+		start_debt_files_damage(fault);
+		count = start_debt_files_digest(before);
 		start_debt_files_reset();
 		UT_ASSERT(!files_readback() && files_credential->failed);
 		UT_ASSERT(!files_readback());
@@ -200,9 +258,13 @@ UT_TEST(original_start_real_root_damage_revokes_without_repair_or_retry)
 UT_TEST(original_start_missing_final_page_registry_or_basis_keeps_all_protections)
 {
 	for (unsigned fault = 2; fault <= 4; fault++) {
-		uint8 before[32], after[32]; unsigned r, w, s;
-		files_begin(); start_debt_files_damage(fault);
-		uint64 count = start_debt_files_digest(before);
+		uint8 before[32], after[32];
+		unsigned r, w, s;
+		uint64 count;
+
+		files_begin();
+		start_debt_files_damage(fault);
+		count = start_debt_files_digest(before);
 		start_debt_files_reset();
 		UT_ASSERT(!files_readback() && files_credential->failed);
 		start_debt_files_counts(&r, &w, &s);
@@ -437,7 +499,9 @@ debt_origin_source(ClusterRecoveryCtrcReplaySetSourceV1 *source)
 	source->selected.source = typed.sources[origin];
 	source->selected.checkpoint.identity = source->selected.source.claim.identity;
 	source->replay_token = page_request_root(source->selected.checkpoint.identity.origin_thread_id);
-	source->ir_request_id = 817 + origin;
+	source->ir_request_id = origin && second_ir_lost ? 0 : 817 + origin;
+	if (origin && second_walr_lost)
+		++source->input_owner.recovery_generation;
 }
 
 UT_TEST(original_start_keeps_one_record_pair_per_origin_in_interleaved_history)
@@ -730,6 +794,100 @@ read_open_service(struct ClusterRecoveryCheckpointScopeV1 *scope, uint64 sequenc
 			(ClusterControlRelmapSelectionV2 *)&debt_selection_object, sequence, generation);
 }
 
+static const ClusterRecoveredOpenDeltaV4 *lent_service_delta;
+
+bool
+test_service_open_lending(const ClusterRecoveredOpenDeltaV4 *delta)
+{
+	return delta && delta == lent_service_delta;
+}
+
+static const ClusterPeerRecoveredOpenV4 *lent_peer_service;
+bool
+test_service_peer_open_lending(const ClusterPeerRecoveredOpenV4 *peer)
+{
+	return peer && peer == lent_peer_service;
+}
+
+UT_TEST(peer_open_can_only_carry_its_own_completed_slot)
+{
+	ClusterRecoveryCheckpointObservationV1 obs;
+	ClusterPeerRecoveredOpenV4 peer = {0}, copy;
+	ClusterRecoveryCheckpointSlotV1 *slot = &window_region.checkpoint_owner;
+	uint64 service;
+
+	UT_ASSERT_EQ(run_managed_service_handoff(2, false), 0);
+	serving_actor();
+	UT_ASSERT(cluster_recovery_checkpoint_observe_v1(&obs));
+	peer.owner = &obs;
+	peer.boot = obs.owner.owner_boot;
+	peer.table = start_table_view.table_generation;
+	UT_ASSERT(cluster_recovery_checkpoint_open_before_current_locked_v4(&obs, peer.table));
+	UT_ASSERT_EQ(slot->service_table_generation, peer.table);
+	lent_peer_service = &peer;
+	copy = peer;
+	UT_ASSERT(!cluster_recovery_checkpoint_accept_peer_open_locked_v4(&copy));
+	obs.slot_generation++;
+	UT_ASSERT(!cluster_recovery_checkpoint_open_before_current_locked_v4(&obs, peer.table));
+	UT_ASSERT(!cluster_recovery_checkpoint_accept_peer_open_locked_v4(&peer));
+	obs.slot_generation--;
+	service = slot->ctrc_service_generation;
+	slot->ctrc_service_generation = 0;
+	UT_ASSERT(!cluster_recovery_checkpoint_open_before_current_locked_v4(&obs, peer.table));
+	UT_ASSERT(!cluster_recovery_checkpoint_accept_peer_open_locked_v4(&peer));
+	UT_ASSERT_EQ(slot->service_table_generation, peer.table);
+	slot->ctrc_service_generation = service;
+	UT_ASSERT(cluster_recovery_checkpoint_accept_peer_open_locked_v4(&peer));
+	UT_ASSERT(!cluster_recovery_checkpoint_accept_peer_open_locked_v4(&peer));
+	UT_ASSERT_EQ(slot->service_table_generation, peer.table + 1);
+	lent_peer_service = NULL;
+	startup_actor();
+}
+
+UT_TEST(open_carry_requires_original_slot_service_and_exact_lent_delta)
+{
+	struct ClusterRecoveryCheckpointScopeV1 *scope = NULL;
+	ClusterRecoveredOpenDeltaV4 delta = {0}, copy;
+	uint64 sequence;
+
+	open_owner_setup(&scope);
+	if (ut_current_failed) return;
+	sequence = cluster_cf_attempt_sequence();
+	delta.service = window_region.checkpoint_owner.ctrc_result.result_generation;
+	delta.table = start_table_view.table_generation;
+	delta.slot = cluster_recovery_checkpoint_open_slot_v4(scope, sequence, delta.service, delta.table);
+	UT_ASSERT_NE(delta.slot, 0);
+	delta.boot = scope->owner.owner_boot;
+
+	/* A polling retry owns a new scope and CF grant. It still has to find
+	 * the original live slot and its service at the predecessor table. */
+	cluster_recovery_checkpoint_end_v1(&scope);
+	start_table_cf_held = false;
+	UT_ASSERT(cluster_recovery_checkpoint_begin_v1(&scope));
+	start_table_cf_held = true;
+	start_table_acquires++;
+	UT_ASSERT_EQ(cluster_recovery_checkpoint_open_slot_v4(scope, sequence, delta.service, delta.table), 0);
+	UT_ASSERT_EQ(cluster_recovery_checkpoint_open_slot_v4(scope, cluster_cf_attempt_sequence(),
+		delta.service, delta.table), delta.slot);
+	lent_service_delta = &delta;
+	copy = delta;
+	UT_ASSERT(!cluster_recovery_checkpoint_accept_open_locked_v4(scope, &copy));
+	++delta.service;
+	UT_ASSERT(!cluster_recovery_checkpoint_accept_open_locked_v4(scope, &delta));
+	--delta.service;
+	++delta.slot;
+	UT_ASSERT(!cluster_recovery_checkpoint_accept_open_locked_v4(scope, &delta));
+	--delta.slot;
+	UT_ASSERT_EQ(window_region.checkpoint_owner.service_table_generation, delta.table);
+	UT_ASSERT(cluster_recovery_checkpoint_accept_open_locked_v4(scope, &delta));
+	UT_ASSERT(!cluster_recovery_checkpoint_accept_open_locked_v4(scope, &delta));
+	UT_ASSERT_EQ(window_region.checkpoint_owner.service_table_generation, delta.table + 1);
+	UT_ASSERT_EQ(window_region.checkpoint_owner.ctrc_service_generation, delta.service);
+	lent_service_delta = NULL;
+	cluster_recovery_checkpoint_end_v1(&scope);
+	start_table_cf_held = false;
+}
+
 UT_TEST(open_owner_reads_original_released_service_under_its_cf)
 {
 	struct ClusterRecoveryCheckpointScopeV1 *scope = NULL;
@@ -885,6 +1043,252 @@ UT_TEST(open_owner_preserves_receipt_on_control_error_or_late_grant_change)
 	cluster_recovery_checkpoint_end_v1(&scope);
 }
 
+
+UT_TEST(prepare_publishes_then_adopts_under_the_original_grant)
+{
+	unsigned reads, writes, syncs;
+
+	files_setup(10, false);
+	prepare_test_slots();
+	UT_ASSERT(ClusterColdRecoveryDebtPrepareV2(info.cluster_tx_start, files_credential,
+		files_transition, files_directory, START_DEBT_FILES_BUDGET));
+	start_debt_files_counts(&reads, &writes, &syncs);
+	UT_ASSERT(reads > 0 && writes > 0 && syncs > 0);
+	UT_ASSERT_EQ(page_selected_file.file_txn_seq, 15);
+	UT_ASSERT(debt_test_scope && start_debt_files_selected(debt_test_scope));
+	start_debt_files_reset();
+	UT_ASSERT(!ClusterColdRecoveryDebtPrepareV2(info.cluster_tx_start, files_credential,
+		files_transition, files_directory, START_DEBT_FILES_BUDGET));
+	start_debt_files_counts(&reads, &writes, &syncs);
+	UT_ASSERT_EQ(writes + syncs, 0);
+	files_end();
+}
+
+UT_TEST(prepare_refuses_stale_holder_before_writing_and_late_drift_keeps_debt)
+{
+	for (unsigned late = 0; late < 2; late++) {
+		unsigned reads, writes, syncs;
+
+		files_setup(10, false);
+		prepare_test_slots();
+		if (late)
+			after_publication_fault = 6;
+		else
+			merge_request_crc_delta++;
+		UT_ASSERT(!ClusterColdRecoveryDebtPrepareV2(info.cluster_tx_start, files_credential,
+			files_transition, files_directory, START_DEBT_FILES_BUDGET));
+		start_debt_files_counts(&reads, &writes, &syncs);
+		UT_ASSERT(late ? writes > 0 && syncs > 0 && files_fault == 0 && after_publication_fault == 0 : writes + syncs == 0);
+		UT_ASSERT(files_credential->failed && !debt_test_scope && !debt_test_census);
+		UT_ASSERT_EQ(page_selected_file.file_txn_seq, 14);
+		UT_ASSERT(observation_scope_live && observation_cursor_live);
+		files_end();
+	}
+}
+
+UT_TEST(prepare_rechecks_original_holders_after_both_roots_and_last_basis_read)
+{
+	for (unsigned basis = 0; basis < 2; ++basis) {
+		uint8 before[32], after[32];
+		unsigned reads, writes, syncs;
+		uint64 count;
+
+		files_setup(10, false);
+		prepare_test_slots();
+		count = start_debt_files_digest(before);
+		start_debt_files_reset();
+		holder_invalidated = false;
+		if (basis)
+			invalidate_after_basis = 4; /* two original bases, each read twice */
+		else
+			invalidate_after_root = 1;
+		UT_ASSERT(!ClusterColdRecoveryDebtPrepareV2(info.cluster_tx_start,
+			files_credential, files_transition, files_directory, START_DEBT_FILES_BUDGET));
+		start_debt_files_counts(&reads, &writes, &syncs);
+		UT_ASSERT(holder_invalidated && files_credential->failed && info.cluster_tx_start->revoked);
+		UT_ASSERT(writes == 0 && syncs == 0);
+		UT_ASSERT_EQ(start_debt_files_digest(after), count);
+		UT_ASSERT(!memcmp(before, after, sizeof(before)));
+		UT_ASSERT(!ClusterColdRecoveryDebtPrepareV2(info.cluster_tx_start,
+			files_credential, files_transition, files_directory, START_DEBT_FILES_BUDGET));
+		files_end();
+	}
+}
+
+UT_TEST(prepare_holder_error_after_basis_closes_directory_and_preserves_debt)
+{
+	volatile bool caught = false;
+	unsigned reads, writes, syncs;
+	int before, after;
+
+	files_setup(10, false);
+	prepare_test_slots();
+	before = dup(files_directory);
+	UT_ASSERT(before >= 0 && close(before) == 0);
+	holder_invalidated = false;
+	holder_check_error = true;
+	invalidate_after_basis = 4;
+	PG_TRY();
+	{
+		(void) ClusterColdRecoveryDebtPrepareV2(info.cluster_tx_start,
+			files_credential, files_transition, files_directory, START_DEBT_FILES_BUDGET);
+	}
+	PG_CATCH(); { caught = true; }
+	PG_END_TRY();
+	holder_check_error = page_source_current_error = false;
+	after = dup(files_directory);
+	UT_ASSERT(after == before && after >= 0);
+	if (after >= 0) close(after);
+	start_debt_files_counts(&reads, &writes, &syncs);
+	UT_ASSERT(caught && holder_invalidated && writes == 0 && syncs == 0);
+	UT_ASSERT(files_credential->failed && !files_credential->publishing && info.cluster_tx_start->revoked);
+	UT_ASSERT(!ClusterColdRecoveryDebtPrepareV2(info.cluster_tx_start,
+		files_credential, files_transition, files_directory, START_DEBT_FILES_BUDGET));
+	files_end();
+}
+
+UT_TEST(prepare_rechecks_other_origin_after_last_owner_lookup)
+{
+	for (int cut = 0; cut <= 1; ++cut) {
+		for (int walr = 0; walr <= 1; ++walr) {
+			uint8 before[32], after[32];
+			unsigned reads, writes, syncs;
+			uint64 count;
+
+			files_setup(10, false);
+			prepare_test_slots();
+			count = start_debt_files_digest(before);
+			start_debt_files_reset();
+			holder_invalidated = false;
+			lose_holder_at_rename = cut;
+			lose_walr = walr;
+			UT_ASSERT(!ClusterColdRecoveryDebtPrepareV2(info.cluster_tx_start,
+				files_credential, files_transition, files_directory, START_DEBT_FILES_BUDGET));
+			start_debt_files_counts(&reads, &writes, &syncs);
+			UT_ASSERT(holder_invalidated && files_credential->failed && info.cluster_tx_start->revoked);
+			if (cut == 0) {
+				UT_ASSERT(writes == 0 && syncs == 0);
+				UT_ASSERT_EQ(start_debt_files_digest(after), count);
+				UT_ASSERT(memcmp(before, after, sizeof(before)) == 0);
+			} else {
+				UT_ASSERT(writes > 0 && syncs > 0 && start_debt_files_immutable_current());
+			}
+			UT_ASSERT(start_debt_files_old_primary() && !debt_test_scope && !debt_test_census);
+			start_debt_files_reset();
+			UT_ASSERT(!ClusterColdRecoveryDebtPrepareV2(info.cluster_tx_start,
+				files_credential, files_transition, files_directory, START_DEBT_FILES_BUDGET));
+			start_debt_files_counts(&reads, &writes, &syncs);
+			UT_ASSERT(writes == 0 && syncs == 0);
+			files_end();
+		}
+	}
+}
+
+UT_TEST(prepare_rechecks_original_holders_after_backup_before_primary)
+{
+	for (unsigned fault = 0; fault < 2; ++fault) {
+		unsigned reads, writes, syncs;
+
+		files_setup(10, false);
+		prepare_test_slots();
+		holder_invalidated = false;
+		change_merge_request = fault != 0;
+		/* Old pair, old pair after immutable sync, then normalized backup. */
+		invalidate_after_root = 3;
+		UT_ASSERT(!ClusterColdRecoveryDebtPrepareV2(info.cluster_tx_start,
+			files_credential, files_transition, files_directory, START_DEBT_FILES_BUDGET));
+		start_debt_files_counts(&reads, &writes, &syncs);
+		UT_ASSERT(holder_invalidated && files_credential->failed && info.cluster_tx_start->revoked);
+		UT_ASSERT(writes > 0 && syncs > 0 && start_debt_files_immutable_current());
+		UT_ASSERT(start_debt_files_old_primary());
+		UT_ASSERT(!debt_test_scope && !debt_test_census);
+		start_debt_files_reset();
+		UT_ASSERT(!ClusterColdRecoveryDebtPrepareV2(info.cluster_tx_start,
+			files_credential, files_transition, files_directory, START_DEBT_FILES_BUDGET));
+		start_debt_files_counts(&reads, &writes, &syncs);
+		UT_ASSERT(writes == 0 && syncs == 0 && start_debt_files_old_primary());
+		files_end();
+	}
+}
+
+UT_TEST(prepare_rejects_reacquired_cf_and_propagates_after_read_error)
+{
+	for (unsigned error = 0; error <= 1; error++) {
+		unsigned reads, writes, syncs;
+		volatile bool caught = false;
+		volatile bool accepted = false;
+
+		files_setup(10, false);
+		prepare_test_slots();
+		if (error)
+			after_publication_fault = 2;
+		else
+			++start_table_acquires;
+		PG_TRY();
+		{
+			accepted = ClusterColdRecoveryDebtPrepareV2(info.cluster_tx_start,
+				files_credential, files_transition, files_directory, START_DEBT_FILES_BUDGET);
+		}
+		PG_CATCH();
+		{
+			caught = true;
+		}
+		PG_END_TRY();
+		start_debt_files_counts(&reads, &writes, &syncs);
+		UT_ASSERT(!accepted && caught == (error != 0) && files_credential->failed);
+		UT_ASSERT(error ? writes > 0 && syncs > 0 : writes + syncs == 0);
+		UT_ASSERT(!files_credential->publishing && !files_credential->readback_active);
+		UT_ASSERT(!debt_test_scope && observation_scope_live && observation_cursor_live);
+		UT_ASSERT(!ClusterColdRecoveryDebtPrepareV2(info.cluster_tx_start,
+			files_credential, files_transition, files_directory, START_DEBT_FILES_BUDGET));
+		files_end();
+	}
+}
+
+UT_TEST(original_start_refuses_if_selected_name_changes_during_readback)
+{
+	uint8 before[32], after[32];
+	unsigned reads, writes, syncs;
+	uint64 count;
+
+	files_begin();
+	count = start_debt_files_digest(before);
+	start_debt_files_reset();
+	files_fault = 8;
+	UT_ASSERT(!files_readback());
+	UT_ASSERT_EQ(files_fault, 0);
+	start_debt_files_restore_directory();
+	start_debt_files_counts(&reads, &writes, &syncs);
+	UT_ASSERT(reads > 0 && writes == 0 && syncs == 0);
+	UT_ASSERT_EQ(count, start_debt_files_digest(after));
+	UT_ASSERT(!memcmp(before, after, sizeof(before)));
+	UT_ASSERT(files_credential->failed && info.cluster_tx_start->revoked);
+	UT_ASSERT(!files_readback());
+	files_end();
+}
+
+UT_TEST(original_startup_releases_only_its_own_namespace)
+{
+	BackendType saved = MyBackendType;
+	reset();
+	MyBackendType = B_STARTUP;
+	start_fixture_relmap_x = true;
+	UT_ASSERT(cluster_recovery_relmap_namespace_enter());
+	cluster_recovery_relmap_release(0, (Datum)0);
+	UT_ASSERT(start_fixture_relmap_x && !startup_owned_relmap_x);
+	start_fixture_relmap_x = false;
+	UT_ASSERT(cluster_recovery_relmap_namespace_enter());
+	UT_ASSERT(start_fixture_relmap_x && startup_owned_relmap_x);
+	UT_ASSERT(!cluster_recovery_relmap_namespace_enter());
+	UT_ASSERT(exit_callback == cluster_recovery_relmap_release);
+	if (exit_callback) exit_callback(1, (Datum)0);
+	UT_ASSERT(!start_fixture_relmap_x && !startup_owned_relmap_x);
+	cluster_recovery_relmap_release(0, (Datum)0);
+	exit_callback = NULL;
+	startup_relmap_exit_registered = false;
+	MyBackendType = saved;
+}
+
 int main(void)
 {
 	const char *phase = getenv("PGRAC_TEST_STARTUP_SERVICE");
@@ -895,7 +1299,9 @@ int main(void)
 		if (strcmp(phase, "managed-borrow") == 0) return run_managed_service_handoff(2, true);
 		return 1;
 	}
-	UT_PLAN(23);
+	UT_PLAN(34);
+	UT_RUN(open_carry_requires_original_slot_service_and_exact_lent_delta);
+	UT_RUN(peer_open_can_only_carry_its_own_completed_slot);
 	UT_RUN(open_owner_waits_for_startup_release_after_both_components_are_accepted);
 	UT_RUN(open_owner_preserves_receipt_on_control_error_or_late_grant_change);
 	UT_RUN(open_owner_reads_original_released_service_under_its_cf);
@@ -903,6 +1309,15 @@ int main(void)
 	UT_RUN(open_owner_rejects_independent_root_or_table_drift_during_readback);
 	UT_RUN(service_receipt_requires_original_managed_table_through_release_and_observation);
 	UT_RUN(service_handoff_distinguishes_basis_from_inherited_prepared);
+	UT_RUN(prepare_rechecks_other_origin_after_last_owner_lookup);
+	UT_RUN(original_startup_releases_only_its_own_namespace);
+	UT_RUN(prepare_holder_error_after_basis_closes_directory_and_preserves_debt);
+	UT_RUN(prepare_rechecks_original_holders_after_both_roots_and_last_basis_read);
+	UT_RUN(prepare_rechecks_original_holders_after_backup_before_primary);
+	UT_RUN(original_start_refuses_if_selected_name_changes_during_readback);
+	UT_RUN(prepare_rejects_reacquired_cf_and_propagates_after_read_error);
+	UT_RUN(prepare_publishes_then_adopts_under_the_original_grant);
+	UT_RUN(prepare_refuses_stale_holder_before_writing_and_late_drift_keeps_debt);
 	UT_RUN(original_start_reads_all_real_batches_without_mutation_or_token_changes);
 	UT_RUN(original_start_real_root_damage_revokes_without_repair_or_retry);
 	UT_RUN(original_start_missing_final_page_registry_or_basis_keeps_all_protections);

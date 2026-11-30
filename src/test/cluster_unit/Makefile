@@ -59,7 +59,7 @@ CLUSTER_UNIT_CRYPTOHASH_O = $(top_builddir)/src/common/cryptohash.o \
 endif
 
 # Test source files (each becomes a standalone executable)
-TESTS = test_cluster_shared_fs_page test_cluster_relmap_lock test_cluster_vm_read_visibility test_cluster_heap_maintenance test_cluster_vacuum_shared_mx test_cluster_heap_cr_reuse test_cluster_buffer_cr test_cluster_buffer_mapping test_cluster_pi_contribution_stream test_cluster_drop_work test_cluster_smgr_drop test_cluster_shared_fs_drop test_cluster_shared_fs_cold_drop test_cluster_formation_restart test_cluster_basic test_cluster_version test_cluster_backend_types test_cluster_port_runtime test_cluster_relation_size test_cluster_vacuum_proof_cleanup test_cluster_heap_hot_full_trace test_cluster_gcs_read_image_hops test_cluster_r4_tx_rpc_slots test_cluster_ordinary_tt_diagnostic test_cluster_gcs_read_image_trace \
+TESTS = test_cluster_shared_fs_page test_cluster_relmap_lock test_cluster_vm_read_visibility test_cluster_heap_maintenance test_cluster_vacuum_shared_mx test_cluster_heap_cr_reuse test_cluster_buffer_cr test_cluster_buffer_mapping test_cluster_pi_contribution_stream test_cluster_drop_work test_cluster_smgr_drop test_cluster_shared_fs_drop test_cluster_shared_fs_cold_drop test_cluster_formation_restart test_cluster_basic test_cluster_version test_cluster_backend_types test_cluster_port_runtime test_cluster_relation_size test_cluster_vacuum_proof_cleanup test_cluster_heap_hot_full_trace test_cluster_gcs_read_image_hops test_cluster_r4_tx_rpc_slots test_cluster_ordinary_tt_diagnostic test_cluster_gcs_read_image_trace test_cluster_gcs_read_image_rearm \
         test_cluster_initdb_wal test_cluster_initdb_base test_cluster_initdb_side test_cluster_initdb_relmap test_cluster_initdb_config test_cluster_initdb_origin test_cluster_initdb_common test_cluster_catalog_manifest test_cluster_catalog_init test_cluster_catalog_startup test_cluster_initdb_tree test_cluster_initdb_cohort \
         test_pgrac_control_binding test_pgrac_protected_set test_pgrac_fenced_drain test_pgrac_fenced_pacemaker test_pgrac_fenced_cib \
         test_pgrac_fenced_map_filter test_pgrac_fenced_drain_sign_filter \
@@ -245,6 +245,7 @@ TESTS += test_cluster_resident_record_batch test_cluster_freeze_writer_context
 # Keep registration before all expands its prerequisite list.
 TESTS += test_cluster_pcm_aux_consumer test_cluster_pcm_aux_reobserve test_cluster_resource_x_terminal_ingress
 TESTS += test_cluster_pcm_aux_mutation test_cluster_heap_extend_current test_cluster_heap_pair_scope
+TESTS += test_cluster_survivor_reference
 TESTS += test_cluster_cr_inline_stop
 TESTS += test_cluster_cr_refusal
 TESTS += test_cluster_cr_image_srf
@@ -441,7 +442,7 @@ TESTS += test_cluster_tt_locator_family
 TESTS += test_cluster_startup_create_barrier
 
 SIMPLE_TESTS = $(filter-out test_cluster_startup_create_barrier test_cluster_shared_fs_page test_cluster_ctrc_native_fpi test_cluster_ctrc_page_cache test_cluster_merge_claim test_cluster_native_itl_trace test_cluster_shared_fs_recovery_root test_cluster_d0_native_reader test_cluster_tt_checkpoint_native test_cluster_cold_tt_redo test_cluster_cold_tt_base test_cluster_tt_checkpoint_cuts test_cluster_recovery_c0_plan test_cluster_checkpoint_stamp test_cluster_recovery_stamp test_cluster_recovery_tt_record test_cluster_recovery_ctrc_record test_cluster_recovery_tt_io test_cluster_grd_capacity test_cluster_grd_dsa test_cluster_cr_shared_route test_cluster_tt_rollback_entry test_cluster_drop_work test_cluster_smgr_drop test_cluster_shared_fs_drop test_cluster_shared_fs_cold_drop test_cluster_formation_restart test_cluster_cold_recovery_validate test_cluster_cold_recovery_io test_cluster_cold_recovery_complete test_cluster_recovery_merge_seal test_cluster_recovery_merge_complete test_cluster_typed_redo test_cluster_cold_recovery_space test_cluster_cold_recovery_space_refail test_cluster_cold_recovery_refail test_cluster_cold_recovery_replay test_cluster_cold_recovery_plan test_cluster_cold_recovery_decode test_cluster_cold_recovery_effects test_cluster_cold_recovery_startup test_cluster_update_trace test_cluster_ic_tier1_partial test_cluster_lms_outbound test_cluster_guc test_cluster_shmem test_cluster_signal test_cluster_views test_cluster_gviews test_cluster_ic test_cluster_conf test_cluster_ic_mock test_cluster_inject test_cluster_pgstat test_cluster_debug test_cluster_shared_fs test_cluster_shared_fs_sharedfs test_cluster_shared_fs_block_device test_cluster_smgr test_cluster_startup_phase test_cluster_authority_storage test_cluster_serving_sample test_cluster_lmon test_cluster_lck test_cluster_diag test_cluster_stats test_cluster_cssd test_cluster_qvotec test_cluster_voting_disk_io test_cluster_quorum_decision test_cluster_scn test_cluster_scn_frontier test_cluster_adg test_cluster_epoch test_cluster_epoch_ballot_codec test_cluster_fence test_cluster_reconfig test_cluster_ges test_cluster_grd_outbound test_cluster_grd test_cluster_grd_starvation test_cluster_lmd test_cluster_lmd_graph test_cluster_lmd_groups test_cluster_lmd_wait_state test_cluster_cancel_token test_cluster_lmd_probe_collector test_cluster_lock_acquire test_cluster_advisory test_cluster_terminal_authority test_cluster_retention test_cluster_visibility_variants test_cluster_writer_chain test_cluster_tt_2pc test_cluster_stage3_acceptance test_cluster_undo_buf test_cluster_block_apply test_cluster_thread_apply test_cluster_thread_replay test_cluster_thread_driver test_cluster_thread_orchestrator test_cluster_write_fence test_cluster_write_fence_durable test_cluster_write_fence_cache test_cluster_stage4_acceptance test_cluster_stage5_integrated_acceptance test_cluster_stage5_beta_acceptance test_cluster_ges_mode test_cluster_sequence test_cluster_shared_catalog test_cluster_hw test_cluster_dl test_cluster_extend_gate test_cluster_recovery_serial test_cluster_ts test_cluster_ko test_cluster_hw_snapshot test_cluster_cf_authority test_cluster_control_root test_cluster_recovery_duty test_cluster_formation_witness test_cluster_cf_storage test_cluster_cf_enqueue test_cluster_cf_phase2 test_cluster_cf_stats test_cluster_hang test_cluster_hang_resolve test_cluster_cr_server_policy test_cluster_touched_peers test_cluster_clean_leave test_cluster_membership test_cluster_node_remove test_cluster_resolver_cache test_cluster_backup test_cluster_hang_acceptance test_cluster_gcs_reqid test_cluster_runtime_visibility test_cluster_xid_stripe test_cluster_mxid_stripe test_cluster_share_barrier test_cluster_heap_barrier test_cluster_bufmgr_pcm_hook test_cluster_cr test_cluster_cr_admit test_cluster_cr_admit_stat test_cluster_cr_cache test_cluster_cr_coordinator test_cluster_cr_key test_cluster_cr_lifecycle test_cluster_cr_pool test_cluster_cr_tuple test_cluster_cr_tuple_stat test_cluster_gcs_block test_cluster_gcs_block_2way test_cluster_gcs_block_3way test_cluster_gcs_block_lost_write test_cluster_gcs_block_retransmit test_cluster_gcs_block_dedup_reclaim test_cluster_gcs_block_dedup_htab test_cluster_gcs_dispatch test_cluster_ges_handoff test_cluster_heap_lock_tuple test_cluster_hw_lease test_cluster_ic_envelope test_cluster_ic_router test_cluster_itl_cleanout test_cluster_itl_cleanout_perf test_cluster_itl_reader_real_triple test_cluster_itl_touch test_cluster_active_itl_transfer test_cluster_itl_wal test_cluster_multixact test_cluster_multixact_current test_cluster_multixact_served test_cluster_pcm_lock test_cluster_pcm_own test_cluster_pcm_direct_init test_cluster_perf_gates test_cluster_recovery_merge test_cluster_recovery_plan test_cluster_recovery_worker test_cluster_reverse_key test_cluster_sinval test_cluster_sinval_ack test_cluster_snapshot_source test_cluster_stage2_acceptance test_cluster_stage5_5_cr_acceptance test_cluster_subtrans test_cluster_tt_durable test_cluster_tt_slot_allocator test_cluster_tt_status test_cluster_tt_status_hint test_cluster_uba test_cluster_undo_format test_cluster_undo_lifecycle test_cluster_undo_record test_cluster_undo_block0 test_cluster_undo_smgr_publication test_cluster_visibility_decide_scn test_cluster_visibility_fork test_cluster_visibility_inject test_cluster_wal_state test_cluster_wal_thread test_cluster_xnode_lever test_cluster_xnode_profile test_cluster_pi_shadow test_cluster_oid_lease test_cluster_xid_authority test_cluster_recovery_anchor test_cluster_relmap_authority test_cluster_lms_shard test_cluster_gcs_block_dedup test_cluster_gcs_block_shard test_cluster_undo_resid test_cluster_undo_authority test_cluster_undo_gcs test_cluster_undo_verdict test_cluster_vis_undo_verdict_map test_cluster_undo_horizon test_cluster_r4_static_model test_cluster_r4_tx_locator test_cluster_r4_tx_outcome test_cluster_r4_cr_walk test_cluster_r4_activation_record test_cluster_r4_activation_fsm test_cluster_r4_lock_order test_cluster_relation_size test_cluster_catalog_trace test_cluster_wait_resources test_cluster_content_trace test_cluster_content_trace_exec test_cluster_pcm_service_trace test_cluster_tx_identity_trace test_cluster_pcm_wait_exit,$(TESTS))
-SIMPLE_TESTS := $(filter-out test_cluster_startup_relcache_owner,$(SIMPLE_TESTS))
+SIMPLE_TESTS := $(filter-out test_cluster_startup_relcache_owner test_cluster_survivor_reference,$(SIMPLE_TESTS))
 SIMPLE_TESTS := $(filter-out test_cluster_tx_publication_pause test_cluster_tt_terminal_trace,$(SIMPLE_TESTS))
 SIMPLE_TESTS := $(filter-out test_cluster_startup_cf_entry,$(SIMPLE_TESTS))
 SIMPLE_TESTS := $(filter-out test_cluster_heap_itl_retry,$(SIMPLE_TESTS))
@@ -934,6 +935,7 @@ test_cluster_cold_relmap: test_cluster_cold_relmap.c test_cluster_cold_relmap_pe
 		$(top_builddir)/src/backend/cluster/cluster_wal_claim.o \
 		$(CLUSTER_UNIT_CRYPTOHASH_O) $(CLUSTER_UNIT_PORT_LIBS) $(top_builddir)/src/common/libpgcommon_srv.a
 	$(CC) $(CFLAGS) $(CPPFLAGS) -DUSE_PGRAC_CLUSTER -ffunction-sections -fdata-sections $< \
+		$(top_srcdir)/src/common/cluster_relmap_file.c $(top_srcdir)/src/common/cluster_relmap_v2.c \
 		$(CLUSTER_COLD_PLAN_O) test_cluster_cold_recovery_replay_core.o \
 		test_cluster_cold_relmap_executor.o test_cluster_relmap_v2_storage_product.o \
 		test_cluster_relmap_pending_product.o test_cluster_side_online_plan.o \
@@ -1976,12 +1978,43 @@ test_cluster_same_host_provider_core.o: $(top_srcdir)/src/backend/cluster/cluste
 
 test_cluster_same_host_provider: test_cluster_same_host_provider.c test_cluster_external_fence.c \
 		$(top_srcdir)/src/include/cluster/cluster_same_host_fence.h \
-		unit_test.h test_cluster_external_fence_duty.inc test_cluster_external_fence_product.o \
+		unit_test.h test_cluster_external_fence_duty.inc test_cluster_external_fence_publication.inc test_cluster_external_fence_product.o \
 		test_cluster_same_host_provider_core.o $(PGRAC_EXTERNAL_FENCE_PROTOCOL_O)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< test_cluster_external_fence_product.o \
 		test_cluster_same_host_provider_core.o $(PGRAC_EXTERNAL_FENCE_PROTOCOL_O) \
 		$(top_builddir)/src/common/libpgcommon.a $(CLUSTER_UNIT_PORT_LIBS) \
 		$(LDFLAGS) -lssl -lcrypto -o $@
+# Exercise the same cache renewals, LMON publications and final online guard as production.
+test_cluster_external_fence_publication.inc: $(top_srcdir)/src/backend/cluster/cluster_write_fence.c \
+		$(top_srcdir)/src/backend/cluster/cluster_reconfig.c $(top_srcdir)/src/backend/cluster/cluster_membership.c \
+		$(top_srcdir)/src/backend/cluster/cluster_recovery_duty.c Makefile
+	$(AWK) '/^cluster_write_fence_cache_write_begin_if_unchanged\(/ { print "static bool"; emit=1 } \
+		emit && /^\/\*$$/ { exit } emit { print } \
+		/^cluster_write_fence_revalidate_cached_nowait\(/ { last=1 } \
+		END { if (!last) exit 1 }' $< > $@.tmp
+	$(AWK) '/^cluster_reconfig_publish_event\(|^cluster_reconfig_record_clean_departed\(/ { print "void"; emit=1; n++ } \
+		/^cluster_reconfig_capture_formation_locked\(/ { print "static void"; emit=1; n++ } \
+		/^cluster_reconfig_get_apply_counter\(/ { print "uint64"; emit=1; n++ } \
+		/^dead_bitmap_set_bit\(/ { print "static inline void"; emit=1; n++ } \
+		/^clean_departed_test_bit_locked\(/ { print "static inline bool"; emit=1; n++ } \
+		emit { print } /^}/ { emit=0; if (n == 6) exit } END { if (n != 6 || emit) exit 1 }' $(word 2,$^) >> $@.tmp
+	$(AWK) '/^membership_cut_write_begin\(/ { print "static uint64"; emit=1; n++ } \
+		/^membership_cut_write_end\(/ { print "static void"; emit=1; n++ } \
+		/^node_id_in_range\(/ { print "static inline bool"; emit=1; n++ } \
+		/^cluster_membership_set_state\(/ { print "void"; emit=1; n++ } \
+		emit { print } /^}/ { emit=0 } END { if (n != 4 || emit) exit 1 }' $(word 3,$^) >> $@.tmp
+	$(AWK) '/^formation_bitmap_has_node\(/ { print "static bool"; emit=1 } emit { print } \
+		/^cluster_formation_witness_decide_v1\(/ { last=1 } last && /^}/ { exit } \
+		END { if (!last) exit 1 }' $(word 4,$^) >> $@.tmp
+	mv $@.tmp $@
+
+test_cluster_external_fence_survivors.inc: $(top_srcdir)/src/backend/cluster/cluster_external_fence.c Makefile
+	$(AWK) '/^struct PgracExternalFenceNeedSetV1 \{/ { emit=1; n++ } \
+		/^external_fence_online_cut_current\(/ { print "static bool"; emit=1 } \
+		/^external_fence_survivors_current\(/ { print "static bool"; emit=1; n++ } \
+		emit { print } /^}/ { emit=0 } END { if (n != 2 || emit) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
 test_cluster_external_fence_duty.inc: $(top_srcdir)/src/backend/cluster/cluster_recovery_duty.c
 	$(AWK) '/^write_u16_le\(/ { print "static void"; emit=1 } \
 		emit { print } /^cluster_recovery_duty_key_compare_for_claim\(/ { last=1 } \
@@ -1989,7 +2022,7 @@ test_cluster_external_fence_duty.inc: $(top_srcdir)/src/backend/cluster/cluster_
 
 test_cluster_external_fence: test_cluster_external_fence.c unit_test.h \
 		$(top_srcdir)/src/include/cluster/cluster_external_fence.h \
-		test_cluster_external_fence_duty.inc \
+		test_cluster_external_fence_duty.inc test_cluster_external_fence_publication.inc \
 		$(CLUSTER_EXTERNAL_FENCE_O) $(PGRAC_EXTERNAL_FENCE_PROTOCOL_O)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(CLUSTER_EXTERNAL_FENCE_O) \
 		$(PGRAC_EXTERNAL_FENCE_PROTOCOL_O) \
@@ -2405,9 +2438,10 @@ test_cluster_startup_cf_entry: test_cluster_startup_cf_entry.c test_cluster_cf_e
 # Actual merge caller, including original IR acquire-set rollback before CF wait.
 test_cluster_merge_ir_cf_types.inc: $(top_srcdir)/src/backend/cluster/cluster_recovery_merge.c Makefile
 	awk '/^#define CLUSTER_RECOVERY_FENCE_PLAN_MAGIC/ { print; magic++ } \
+	     /^static uint64 recovery_fence_episode_id;/ { print; episode++ } \
 	     /^typedef struct (ClusterRecoveryFenceOrigin|RecoveryFenceConfirmDelta|RecoveryFenceCfContext)/ || /^struct ClusterRecoveryFencePlan/ || /^typedef enum RecoveryFenceSealStep/ { emit=1; n++ } \
 	     emit { print } /^};/ || /^} (ClusterRecoveryFenceOrigin|RecoveryFenceConfirmDelta|RecoveryFenceCfContext|RecoveryFenceSealStep);/ { emit=0 } \
-	     END { if (magic != 1 || n != 5 || emit) exit 1 }' $< > $@.tmp
+	     END { if (magic != 1 || episode != 1 || n != 5 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
 test_cluster_merge_ir_cf.inc: $(top_srcdir)/src/backend/cluster/cluster_recovery_merge.c Makefile
@@ -4363,7 +4397,7 @@ test_cluster_heap_private_ref.inc: $(top_srcdir)/src/backend/storage/buffer/bufm
 test_cluster_heap_primitive_pin.inc: $(top_srcdir)/src/backend/storage/buffer/bufmgr.c Makefile
 	@awk '/^cluster_pcm_own_snapshot_post_state_locked\(/ { print "static inline void"; emit=1; found++ } \
 	     /^PinBuffer\(/ { print "static bool"; emit=1; found++ } \
-	     /^(UnpinBuffer|cluster_bufmgr_failed_read_held_lock|cluster_bufmgr_failed_read_unpin_finish)\(/ { print "static void"; emit=1; found++ } \
+	     /^(UnpinBuffer|cluster_bufmgr_failed_read_held_lock|cluster_bufmgr_retire_failed_read_locked)\(/ { print "static void"; emit=1; found++ } \
 	     /^cluster_bufmgr_failed_read_unpin_lock\(/ { print "static LWLock *"; emit=1; found++ } \
 	     emit { print } emit && /^}/ { emit=0; done++ } \
 	     END { if (found != 6 || done != 6 || emit) exit 1 }' $< > $@.tmp
@@ -6776,6 +6810,7 @@ test_cluster_relmap_retained_wal: test_cluster_relmap_native_owner.o \
 
 test_cluster_cold_relmap_terminal test_cluster_cold_relmap_terminal_start: test_cluster_relmap_retained_wal.c \
 		test_cluster_cold_relmap_terminal_product.o test_cluster_cold_recovery_plan_store_core.o \
+		test_cluster_cold_recovery_replay_core.o test_cluster_cold_recovery_plan_core.o \
 		test_cluster_cold_relmap_terminal_namespace.h \
 		$(top_srcdir)/src/include/cluster/cluster_cold_recovery_plan_internal.h \
 		$(top_srcdir)/src/include/cluster/cluster_relmap_terminal_internal.h
@@ -6953,6 +6988,7 @@ test_cluster_relmap_observation_namespace.o: $(top_srcdir)/src/backend/cluster/c
 	$(CC) $(CFLAGS) $(CPPFLAGS) -Dpread=test_relmap_observation_pread -c $< -o $@
 # The collector executes normally; inject only its ERROR boundary in this fixture.
 test_cluster_relmap_retained_census.o: $(top_srcdir)/src/backend/cluster/cluster_relmap_retention_census.c \
+		$(top_srcdir)/src/include/cluster/cluster_relmap_retention.h \
 		$(top_srcdir)/src/include/cluster/cluster_relmap_recovery.h \
 		$(top_srcdir)/src/include/cluster/cluster_undo_recovery.h \
 		$(top_srcdir)/src/include/cluster/cluster_relmap_retention_census.h \
@@ -7004,7 +7040,7 @@ test_cluster_control_root test_cluster_recovery_native_inputs test_cluster_recov
 		$(top_builddir)/src/backend/cluster/cluster_recovery_undo_store.o \
 		$(top_builddir)/src/backend/cluster/cluster_recovery_undo_scan.o \
 		test_cluster_control_online_census.inc test_cluster_control_cold_census.inc test_cluster_control_ctrc_inputs.inc test_cluster_control_ctrc_local_wal.inc test_cluster_recovery_native_transcript.inc test_cluster_recovery_wal_tt_roots.inc test_cluster_recovery_multixact_inputs.inc test_cluster_recovery_slru_inputs.inc test_cluster_recovery_xact_slru_inputs.inc test_cluster_recovery_multixact_join_inputs.inc test_cluster_recovery_census_inputs.inc test_cluster_heap_small_scn.inc \
-		test_cluster_control_root_initialized.inc test_cluster_control_root_first_start.inc test_cluster_control_catalog.inc \
+		test_cluster_control_root_initialized.inc test_cluster_control_root_first_start.inc test_cluster_control_catalog.inc test_cluster_external_fence_survivors.inc \
 		$(top_builddir)/src/backend/cluster/cluster_thread_recovery_finalize.o \
 		test_cluster_control_native_xid.inc \
 		$(WAL_INPUT_CONTRIBUTION_TEST_OBJS) \
@@ -7037,8 +7073,8 @@ test_cluster_control_root test_cluster_recovery_native_inputs test_cluster_recov
 		$(if $(filter test_cluster_relmap_retained_wal test_cluster_cold_relmap_terminal test_cluster_cold_relmap_terminal_start,$@),test_cluster_relmap_retained_census.o test_cluster_relmap_pending_product.o test_cluster_relmap_pending_side_product.o $(top_builddir)/src/backend/cluster/cluster_relmap_retention.o) \
 		$(top_builddir)/src/backend/cluster/cluster_recovery_root_set.o \
 		$(if $(filter test_cluster_relmap_retained_wal test_cluster_cold_relmap_terminal test_cluster_cold_relmap_terminal_start,$@),test_cluster_relmap_observation_namespace.o,$(top_builddir)/src/backend/cluster/cluster_recovery_namespace.o) \
-		$(if $(filter test_cluster_cold_relmap_terminal test_cluster_cold_relmap_terminal_start,$@),test_cluster_cold_relmap_terminal_product.o test_cluster_cold_recovery_plan_store_core.o) \
-		$(if $(filter test_cluster_cold_relmap_terminal_start,$@),test_cluster_relmap_original_start.o test_cluster_relmap_start_ctrc_record.o test_cluster_cold_recovery_plan_core.o) \
+		$(if $(filter test_cluster_cold_relmap_terminal test_cluster_cold_relmap_terminal_start,$@),test_cluster_cold_relmap_terminal_product.o test_cluster_cold_recovery_plan_store_core.o test_cluster_cold_recovery_replay_core.o test_cluster_cold_recovery_plan_core.o) \
+		$(if $(filter test_cluster_cold_relmap_terminal_start,$@),test_cluster_relmap_original_start.o test_cluster_relmap_start_ctrc_record.o) \
 		$(top_builddir)/src/backend/cluster/cluster_recovery_wal_targets.o \
 		$(top_builddir)/src/backend/cluster/cluster_recovery_record_hash.o \
 		$(top_builddir)/src/backend/cluster/cluster_recovery_native_scan.o \
@@ -7575,18 +7611,21 @@ test_cluster_xid_authority: test_cluster_xid_authority.c unit_test.h \
 # The write-path activation (relmapper
 # hook, publish-then-invalidate, crash arbitration) is exercised by TAP.
 CLUSTER_RELMAP_AUTHORITY_O = $(top_builddir)/src/backend/cluster/cluster_relmap_authority.o \
-	$(top_builddir)/src/backend/cluster/cluster_relmap_retention.o
+	$(top_builddir)/src/backend/cluster/cluster_relmap_retention.o \
+	test_cluster_relmap_pending_product.o \
+	$(top_builddir)/src/backend/cluster/cluster_wal_claim.o \
+	$(CLUSTER_UNIT_CRYPTOHASH_O)
 test_cluster_relmap_consumer.inc: $(top_srcdir)/src/backend/utils/cache/relmapper.c Makefile
 	awk '/^cluster_read_relmap_from_authority\(/ { print "static void"; emit=1; n++ } \
 	     emit { print } /^}/ { emit=0 } END { if (n != 1) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 test_cluster_relmap_authority: test_cluster_relmap_authority.c unit_test.h \
-		test_cluster_relmap_consumer.inc $(CLUSTER_RELMAP_AUTHORITY_O) test_cluster_relmap_pending_product.o \
+		test_cluster_relmap_consumer.inc $(CLUSTER_RELMAP_AUTHORITY_O) \
 		$(top_srcdir)/src/include/common/relmap.h $(top_builddir)/src/common/libpgcommon_srv.a
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< \
-		$(CLUSTER_RELMAP_AUTHORITY_O) test_cluster_relmap_pending_product.o \
+		$(CLUSTER_RELMAP_AUTHORITY_O) \
 		$(top_builddir)/src/common/libpgcommon_srv.a \
-		$(CLUSTER_UNIT_PORT_LIBS) -o $@
+		$(CLUSTER_UNIT_PORT_LIBS) $(filter -lcrypto,$(LIBS)) -o $@
 
 # spec-5.6 Da2: test_cluster_cf_storage links cluster_cf_storage.o (migration
 # + symlink + storage rename-contract) plus cluster_cf_authority.o (the
@@ -8144,7 +8183,7 @@ test_cluster_write_fence: test_cluster_write_fence.c unit_test.h
 		$(top_builddir)/src/common/libpgcommon_srv.a \
 		$(CLUSTER_UNIT_PORT_LIBS) -o $@
 
-$(filter-out test_cluster_m2_pause_state test_cluster_m2_sample_diagnostic test_cluster_cold_tx_start test_cluster_postmaster_lwlock test_cluster_phase_publication test_cluster_checkpoint_cleanup test_cluster_checkpoint_wait_budget test_cluster_checkpoint_error test_cluster_sync_error test_cluster_initdb_wal test_cluster_initdb_base test_cluster_initdb_side test_cluster_initdb_relmap test_cluster_initdb_config test_cluster_initdb_origin test_cluster_initdb_common test_cluster_initdb_tree test_cluster_initdb_cohort test_cluster_cr_dependency test_cluster_lms_native_probe test_cluster_bufmgr_stop test_cluster_r4_itl_capacity test_cluster_ctrc_itl_reuse test_cluster_abort_writer test_cluster_storage_abort_writeback test_cluster_heap_hot_full_trace test_cluster_gcs_read_image_hops test_cluster_gcs_read_image_trace test_cluster_ctrc_local_empty,$(SIMPLE_TESTS)): %: %.c unit_test.h $(CLUSTER_VERSION_O)
+$(filter-out test_cluster_m2_pause_state test_cluster_m2_sample_diagnostic test_cluster_cold_tx_start test_cluster_postmaster_lwlock test_cluster_phase_publication test_cluster_checkpoint_cleanup test_cluster_checkpoint_wait_budget test_cluster_checkpoint_error test_cluster_sync_error test_cluster_initdb_wal test_cluster_initdb_base test_cluster_initdb_side test_cluster_initdb_relmap test_cluster_initdb_config test_cluster_initdb_origin test_cluster_initdb_common test_cluster_initdb_tree test_cluster_initdb_cohort test_cluster_cr_dependency test_cluster_lms_native_probe test_cluster_bufmgr_stop test_cluster_r4_itl_capacity test_cluster_ctrc_itl_reuse test_cluster_abort_writer test_cluster_storage_abort_writeback test_cluster_heap_hot_full_trace test_cluster_gcs_read_image_hops test_cluster_gcs_read_image_trace test_cluster_gcs_read_image_rearm test_cluster_ctrc_local_empty,$(SIMPLE_TESTS)): %: %.c unit_test.h $(CLUSTER_VERSION_O)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(CLUSTER_VERSION_O) -o $@
 
 # Native CR metadata checks are inline in the shared descriptor definition.
@@ -8764,9 +8803,9 @@ test_cluster_serving_sample.inc: $(top_srcdir)/src/backend/cluster/cluster_qvote
 	awk '/^cluster_reconfig_capture_formation_locked\(/ { print "static void"; emit=1; n++ } \
 	     /^cluster_reconfig_has_replacement_episode\(/ { print "static bool"; emit=1; n++ } \
 	     /^cluster_reconfig_startup_cohort_identity_at_epoch\(/ { print "static const char *"; emit=1; n++ } \
-	     /^cluster_reconfig_serving_admission_result\(/ { print "static ClusterServingFormationResult"; emit=1; n++ } \
-	     /^cluster_reconfig_capture_serving_formation_v1\(/ { n++; if (n > 5) exit 0; print "ClusterServingFormationResult"; emit=1 } \
-	     emit { print } /^}/ { emit=0 } END { if (n != 6) exit 1 }' \
+	     /^cluster_reconfig_serving_admission_result\(/ || /^cluster_reconfig_capture_committed_formation\(/ { print "static ClusterServingFormationResult"; emit=1; n++ } \
+	     /^cluster_reconfig_capture_(serving|startup_cf)_formation_v1\(/ { n++; if (n > 7) exit 0; print "ClusterServingFormationResult"; emit=1 } \
+	     emit { print } /^}/ { emit=0 } END { if (n != 8) exit 1 }' \
 	     $(top_srcdir)/src/backend/cluster/cluster_reconfig.c >> $@.tmp
 	awk '/^cluster_grd_authority_member\(/ || /^cluster_grd_authority_map_is_current\(/ || /^cluster_grd_recovery_authority_current_internal\(/ { print "static bool"; emit=1; n++ } \
 	     /^cluster_grd_recovery_authority_is_current\(/ || /^cluster_grd_recovery_authority_for_admission\(/ { print "bool"; emit=1; n++ } \
@@ -8971,7 +9010,7 @@ clean distclean maintainer-clean:
 	rm -f test_cluster_cr_server_envelope.inc test_cluster_cr_server_envelope.inc.tmp
 	rm -f test_cluster_tx_exit_dispatch.inc test_cluster_tx_exit_dispatch.inc.tmp \
 		test_cluster_tx_exit_registration.inc test_cluster_tx_exit_registration.inc.tmp
-	rm -f test_cluster_external_fence_duty.inc
+	rm -f test_cluster_external_fence_duty.inc test_cluster_external_fence_publication.inc test_cluster_external_fence_survivors.inc
 	rm -f test_cluster_resolver_cache_caller.inc test_cluster_resolver_cache_caller.inc.tmp
 	rm -f test_cluster_relation_size.inc
 	rm -f test_cluster_first_fill_hot_block.inc test_cluster_first_fill_hot_block.inc.tmp
@@ -8984,6 +9023,7 @@ clean distclean maintainer-clean:
 		test_cluster_first_fill_holder.inc test_cluster_first_fill_holder.inc.tmp \
 		test_cluster_pcm_first_fill_master.inc test_cluster_pcm_first_fill_master.inc.tmp
 	rm -f test_cluster_pcm_read_source_owner.inc test_cluster_pcm_read_source_owner.inc.tmp
+	rm -f test_cluster_pcm_failed_read_prepare.inc test_cluster_pcm_failed_read_prepare.inc.tmp
 	rm -f test_cluster_pcm_read_source_stop.inc test_cluster_pcm_read_source_stop.inc.tmp \
 		test_cluster_pcm_failed_read_eviction.inc test_cluster_pcm_failed_read_eviction.inc.tmp
 	rm -f test_cluster_ko_writeback_io.inc test_cluster_ko_writeback_io.inc.tmp \
@@ -9091,6 +9131,7 @@ clean distclean maintainer-clean:
 	rm -f test_cluster_btree_leaf_helpers.inc test_cluster_btree_leaf_dedup_helpers.inc
 	rm -f test_cluster_btree_build_identity.inc
 	rm -f test_cluster_heap_maintenance_identity.inc
+	rm -f test_cluster_survivor_reference.inc
 	rm -f test_cluster_heap_prune_version.inc test_cluster_heap_prune_helpers.inc \
 		test_cluster_heap_freeze_body.inc test_cluster_heap_freeze_helpers.inc \
 		test_cluster_heap_freeze_apply.inc test_cluster_heap_freeze_redo.inc test_cluster_heap_vacuum_version.inc \
@@ -9157,7 +9198,7 @@ clean distclean maintainer-clean:
 		test_cluster_fresh_opclass.inc test_cluster_fresh_aggregate.inc test_cluster_fresh_tsearch.inc \
 		test_cluster_fresh_publication.inc test_cluster_fresh_publication_owner.inc test_cluster_fresh_foreign_owner.inc test_cluster_fresh_subscription_owner.inc test_cluster_fresh_rule_rename.inc test_cluster_fresh_trigger_rename.inc test_cluster_fresh_tablespace_options.inc test_cluster_fresh_column_rename.inc test_cluster_fresh_relation_rename.inc test_cluster_fresh_constraint_rename.inc test_cluster_fresh_table_namespace.inc test_cluster_fresh_vacuum_scope.inc test_cluster_fresh_tablespace_move_scope.inc test_cluster_fresh_tablespace_rename.inc test_cluster_fresh_tablespace_create_scope.inc test_cluster_fresh_tablespace_drop_scope.inc test_cluster_fresh_cluster_scope.inc test_cluster_fresh_matview_scope.inc test_cluster_fresh_domain_constraint_entry.inc test_cluster_fresh_domain_constraint_rebuild.inc test_cluster_fresh_domain_alter_scope.inc test_cluster_fresh_type_factory_scope.inc test_cluster_fresh_type_creation_scope.inc test_cluster_fresh_enum_scope.inc test_cluster_fresh_type_mutation_scope.inc test_cluster_fresh_type_scope.inc test_cluster_fresh_database_settings.inc test_cluster_fresh_database_identity.inc test_cluster_fresh_database_options.inc \
 		test_cluster_fresh_view.inc test_cluster_fresh_rule.inc test_cluster_fresh_relation_create.inc test_cluster_fresh_truncate.inc test_cluster_fresh_trigger_create.inc test_cluster_fresh_ctas_create.inc test_cluster_fresh_sequence_create.inc test_cluster_fresh_sequence_alter.inc test_cluster_fresh_role_alter.inc test_cluster_fresh_role_settings.inc test_cluster_fresh_role_drop.inc test_cluster_fresh_role_grant.inc test_cluster_fresh_role_create.inc test_cluster_fresh_reassign_owned.inc test_cluster_fresh_role_rename.inc
-	rm -f $(TESTS) pgrac_fenced_live_rejoin_client probe_pgrac_fenced_cib \
+	rm -f $(TESTS) test_cluster_pingpong_trace_fixture pgrac_fenced_live_rejoin_client probe_pgrac_fenced_cib \
 		test_cluster_tt_locator_stats.inc \
 		test_cluster_heap_inplace_version.inc test_cluster_heap_inplace_legacy_version.inc \
 		test_cluster_heap_confirm_version.inc test_cluster_heap_spec_abort_version.inc \
@@ -9642,6 +9683,7 @@ test_cluster_grd_dsa: test_cluster_grd_dsa.c unit_test.h \
 HW_HANDOFF_OBJECTS = $(addprefix hw_handoff_,cluster_grd.o cluster_ges.o \
     cluster_ges_reply_wait.o cluster_lock_acquire.o cluster_lock_owner.o cluster_ges_mode.o cluster_lmd_wait_state.o \
     cluster_control_request.o cluster_control_retire.o)
+hw_handoff_cluster_ges.o: CPPFLAGS += -Dclock_gettime=hw_handoff_clock_gettime
 $(HW_HANDOFF_OBJECTS): hw_handoff_%.o: $(top_srcdir)/src/backend/cluster/%.c \
         $(top_srcdir)/src/include/cluster/cluster_content_trace.h \
         $(top_srcdir)/src/include/cluster/cluster_grd.h \
@@ -9856,8 +9898,14 @@ test_cluster_pcm_capacity_consumer.inc: $(top_srcdir)/src/backend/cluster/cluste
 	     END { if (begin != 1 || end != 1 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
+test_cluster_pcm_capacity_reporter.inc: $(top_srcdir)/src/backend/storage/buffer/bufmgr.c Makefile
+	awk '/^cluster_bufmgr_resource_x_writer_report_failure\(/ { print "static void"; emit=1; count++ } \
+	     emit { print } /^}/ { emit=0 } END { if (count != 1 || emit) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
 test_cluster_pcm_grd_capacity: test_cluster_pcm_grd_capacity.c test_cluster_pcm_lock.c \
 		test_cluster_pcm_lock test_cluster_pcm_capacity_helpers.inc test_cluster_pcm_capacity_consumer.inc \
+		test_cluster_pcm_capacity_reporter.inc \
 		$(top_srcdir)/src/include/cluster/cluster_pcm_lock.h $(top_srcdir)/src/include/utils/wait_event.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) \
 		-DGCS_BLOCK_SOURCE_PATH='"$(top_srcdir)/src/backend/cluster/cluster_gcs_block.c"' \
@@ -9871,7 +9919,7 @@ test_cluster_pcm_grd_capacity: test_cluster_pcm_grd_capacity.c test_cluster_pcm_
 clean distclean maintainer-clean: clean-pcm-grd-capacity
 .PHONY: clean-pcm-grd-capacity
 clean-pcm-grd-capacity:
-	rm -f test_cluster_pcm_capacity_helpers.inc test_cluster_pcm_capacity_consumer.inc
+	rm -f test_cluster_pcm_capacity_helpers.inc test_cluster_pcm_capacity_consumer.inc test_cluster_pcm_capacity_reporter.inc
 
 # spec-2.36a C1/D5a: the real cluster_pcm_own object is linked against a
 # fake shmem region.  The test also reads the production bufmgr source through
@@ -9947,7 +9995,7 @@ test_cluster_pcm_abort_read_image.inc: $(top_srcdir)/src/backend/storage/buffer/
 	awk '/^cluster_bufmgr_pcm_read_image_last_pin\(/ { print "static void"; emit=1; retire++ } \
 	     /^cluster_bufmgr_failed_read_held_lock\(/ { print "static void"; emit=1; held++ } \
 	     /^cluster_bufmgr_failed_read_unpin_lock\(/ { print "static LWLock *"; emit=1; lock++ } \
-	     /^cluster_bufmgr_failed_read_unpin_finish\(/ { print "static void"; emit=1; finish++ } \
+	     /^cluster_bufmgr_retire_failed_read_locked\(/ { print "static void"; emit=1; finish++ } \
 	     /^UnpinBuffer\(/ { print "static void"; emit=1; unpin++ } \
 	     emit { print } /^}/ { emit=0 } \
 	     END { if (unpin != 1 || retire != 1 || held != 1 || lock != 1 || finish != 1 || emit) exit 1 }' $< > $@.tmp
@@ -14382,7 +14430,7 @@ test_cluster_buffer_cr_owner.inc: $(top_srcdir)/src/backend/storage/buffer/bufmg
 test_cluster_buffer_cr_pins.inc: $(top_srcdir)/src/backend/storage/buffer/bufmgr.c Makefile
 	awk '/^cluster_bufmgr_failed_read_held_lock\(/ { print "static void"; emit=1; held++ } \
 	     /^cluster_bufmgr_failed_read_unpin_lock\(/ { print "static LWLock *"; emit=1; failed_lock++ } \
-	     /^cluster_bufmgr_failed_read_unpin_finish\(/ { print "static void"; emit=1; failed_finish++ } \
+	     /^cluster_bufmgr_retire_failed_read_locked\(/ { print "static void"; emit=1; failed_finish++ } \
 	     /^typedef struct PrivateRefCountEntry/ { emit=1; type++ } \
 	     /^typedef enum PinBufferLookupResult/ { emit=1; lookup_type++ } \
 	     /^PinBufferForLookup\(/ { print "static PinBufferLookupResult"; emit=1; lookup_pin++ } \
@@ -14783,11 +14831,11 @@ test_cluster_xid_retention_native_clog_main.o: $(XID_RETENTION_TEST_INPUTS) test
 
 test_cluster_xid_retention_native_clog: test_cluster_xid_retention_native_clog_main.o \
 		test_cluster_xid_native_clog.o $(CLUSTER_XID_STRIPE_O) \
-		test_cluster_relmap_physical_pair.o \
+		test_cluster_relmap_physical_pair.o $(top_builddir)/src/backend/cluster/cluster_wal_claim.o \
 		test_cluster_relmap_v2_codec_product.o $(top_builddir)/src/common/libpgcommon_srv.a
 	$(CC) $(CFLAGS) $(CPPFLAGS) test_cluster_xid_retention_native_clog_main.o \
 		test_cluster_xid_native_clog.o $(CLUSTER_XID_STRIPE_O) \
-		test_cluster_relmap_physical_pair.o \
+		test_cluster_relmap_physical_pair.o $(top_builddir)/src/backend/cluster/cluster_wal_claim.o \
 		test_cluster_relmap_v2_codec_product.o $(top_builddir)/src/common/libpgcommon_srv.a \
 		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(CLUSTER_UNIT_PORT_LIBS) $(LDFLAGS) -o $@
 
@@ -15515,7 +15563,7 @@ COLD_NATIVE_SIDE_OBJS = test_cluster_cold_native_side.o $(CLUSTER_SIDE_XACT_O) \
 	test_cluster_side_xact_undo_product.o $(CLUSTER_SIDE_ROUTE_O) \
 	$(CLUSTER_RF_ROUTE_O) $(CLUSTER_REMOTE_XACT_IDENTITY_O)
 
-COLD_STARTUP_RELMAP_OBJS = test_cluster_cold_startup_relmap_storage.o \
+COLD_STARTUP_RELMAP_OBJS = test_cluster_cold_startup_relmap_storage.o test_cluster_cold_startup_relmap_file_io.o \
 	test_cluster_cold_startup_relmap_authority.o test_cluster_cold_startup_relmap_executor.o \
 	test_cluster_relmap_pending_product.o \
 	$(top_builddir)/src/backend/cluster/cluster_relmap_retention_restore.o \
@@ -16963,11 +17011,29 @@ test_cluster_pcm_read_source_owner.inc: $(top_srcdir)/src/backend/storage/buffer
 test_cluster_pcm_read_source_stop.inc: $(top_srcdir)/src/backend/storage/buffer/bufmgr.c Makefile
 	awk '/^cluster_bufmgr_stop_held_lock\(/ { print "static void"; emit=1; held++ } \
 	     /^cluster_bufmgr_stop_poll\(/ { print "static ClusterNormalStopPollResult"; emit=1; scan++ } \
+	     /^cluster_bufmgr_normal_stop_observed\(/ { print "ClusterNormalStopPollResult"; emit=1; observed++ } \
+	     /^cluster_bufmgr_drain_failed_read\(/ { print "static uint32"; emit=1; retire++ } \
+	     /^cluster_bufmgr_normal_stop_drain\(/ { print "ClusterNormalStopPollResult"; emit=1; drain++ } \
+	     /^cluster_bufmgr_(pin_for_gcs_locked|unpin_for_gcs)\(/ { print "static void"; emit=1; raw++ } \
 	     emit { print } /^}/ { emit=0 } \
-	     END { if (held != 1 || scan != 1 || emit) exit 1 }' $< > $@.tmp
+	     END { if (held != 1 || scan != 1 || observed != 1 || retire != 1 || drain != 1 || raw != 2 || emit) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
+test_cluster_pcm_read_source_census.inc: $(top_srcdir)/src/backend/cluster/cluster_clean_leave.c Makefile
+	awk '/^cl_shared_native_observe\(/ { owner=1 } \
+	     owner && /^[ \t]*case 9: \{/ { emit=1; found++ } \
+	     emit && /^[ \t]*case 10:/ { emit=0; owner=0 } \
+	     emit { print } END { if (found != 1 || emit) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
+test_cluster_pcm_failed_read_prepare.inc: $(top_srcdir)/src/backend/cluster/cluster_clean_leave.c Makefile
+	awk '/^cluster_normal_stop_checkpoint_prepare\(/ { print "bool"; emit=1; found++ } \
+	     emit { print } /^}/ { emit=0 } END { if (found != 1 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
 test_cluster_pcm_read_source: test_cluster_pcm_read_source.c test_cluster_pcm_own \
+		test_cluster_block_redeclare_scan.inc test_cluster_pcm_read_source_census.inc \
+		test_cluster_pcm_failed_read_prepare.inc \
 		test_cluster_pcm_read_source_stop.inc \
 		test_cluster_pcm_read_source_owner.inc \
 		$(top_srcdir)/src/backend/cluster/cluster_block_io_trace.c \
@@ -17113,20 +17179,67 @@ test_cluster_content_trace: test_cluster_content_trace.c unit_test.h \
         $(top_srcdir)/src/include/cluster/cluster_wait_trace.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< -o $@
 
+# Exercise the original HOT retention fold and the TARGET scratch publication boundary.
+test_cluster_survivor_reference.inc: $(top_srcdir)/src/backend/access/heap/pruneheap.c \
+		$(top_srcdir)/src/backend/cluster/cluster_gcs_block.c Makefile
+	awk '/^cluster_heap_prune_floor\(/ { print "static bool"; emit=1; floor_count++ } \
+	     /^gcs_block_stage_forward_wait_impl\(/ { print "static bool"; emit=1; forwards++ } \
+	     /^gcs_block_r4_send_done\(/ { print "static void"; emit=1; completions++ } \
+	     /^gcs_first_fill_enqueue\(/ { print "static bool"; emit=1; fills++ } \
+	     /^gcs_block_r4_cr_fetch_and_wait_raw\(/ { print "static ClusterCrBuildResult"; emit=1; raw_count++ } \
+	     /^cluster_gcs_block_cr_fetch_and_wait_trace_impl\(/ { signature=$$0; pending=1; next } \
+	     pending && /;$$/ { pending=0; next } \
+	     pending && /^{/ { print "static ClusterCrBuildResult"; print signature; pending=0; emit=1; cr_count++ } \
+	     pending { signature=signature "\n" $$0; next } \
+	     emit { print } /^}/ { emit=0 } \
+	     END { if (floor_count != 1 || cr_count != 1 || raw_count != 1 || fills != 1 || forwards != 1 || completions != 1 || emit || pending) exit 1 }' $(filter %.c,$^) > $@.tmp
+	mv $@.tmp $@
+
+test_cluster_survivor_reference: test_cluster_survivor_reference.c unit_test.h \
+		test_cluster_survivor_reference.inc $(top_srcdir)/src/backend/cluster/cluster_semantic_survivor_close.c \
+		$(top_srcdir)/src/backend/cluster/cluster_lms_outbound.c
+	$(CC) $(CFLAGS) $(PTHREAD_CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
+		$(top_srcdir)/src/backend/cluster/cluster_semantic_survivor_close.c \
+		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(PTHREAD_LIBS) -o $@
+
 # Exercise the exact legacy read-image waiter and its module-local observer.
 # Optional observer bodies permit the same fixture to show the parent RED.
 test_cluster_gcs_read_image_trace.inc: $(top_srcdir)/src/backend/cluster/cluster_gcs_block.c Makefile
-	awk '/^typedef struct GcsReadImageTrace/ { emit=1; types++ } \
+	awk '/^PGRAC_PCM_X_FENCE_DOMINATED\(cluster_bufmgr_pcm_x_content_write_permitted\)/ { print "static bool"; emit=1; copies++ } \
+	     /^gcs_block_install_reply_block_at_epoch\(/ { print "static bool"; emit=1; installs++ } \
+	     /^typedef struct GcsReadImageTrace/ { emit=1; types++ } \
+	     /^gcs_block_pcm_x_next_request_id\(/ { print "static bool"; emit=1; ids++ } \
+	     /^gcs_block_reserve_slot\(/ { print "static ClusterGcsBlockOutstandingSlot *"; emit=1; reserves++ } \
+	     /^gcs_block_(slot_clear_current_mx_expectation|clear_slot_locked|release_slot)\(/ { print "static void"; emit=1; clears++ } \
 	     /^gcs_block_read_image_trace\(/ { print "static void"; emit=1; loggers++ } \
 	     /^gcs_local_master_read_image_and_wait\(/ { print "static bool"; emit=1; bodies++ } \
 	     /^cluster_gcs_local_master_read_image_and_wait\(/ { print "bool"; emit=1; waiters++ } \
 	     emit { print } \
 	     emit && (/^}$$/ || /^} GcsReadImageTrace;$$/) { emit=0 } \
-	     END { if (waiters != 1 || bodies != 1 || types > 1 || loggers > 1) exit 1 }' $< > $@.tmp
+	     END { if (waiters != 1 || bodies != 1 || ids != 1 || reserves != 1 || clears != 3 || types != 1 || loggers != 1 || copies != 1 || installs != 1 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
-test_cluster_gcs_read_image_trace: test_cluster_gcs_read_image_trace.c unit_test.h test_cluster_gcs_read_image_trace.inc
+test_cluster_gcs_read_image_trace: test_cluster_gcs_read_image_trace.c unit_test.h \
+		test_cluster_gcs_read_image_trace.inc test_cluster_first_fill_retire_types.inc \
+		$(top_srcdir)/src/include/cluster/cluster_gcs_reqid.h \
+		$(top_srcdir)/src/include/cluster/cluster_gcs_block.h
 	$(CC) $(CFLAGS) $(PTHREAD_CFLAGS) $(CPPFLAGS) $< -o $@
+
+test_cluster_read_image_publish_owner.inc: $(top_srcdir)/src/backend/storage/buffer/bufmgr.c Makefile
+	awk '/^cluster_pcm_own_publish_read_image_exact\(/ { print "ClusterPcmOwnResult"; emit=1; found++ } \
+	     emit { print } /^}/ { emit=0 } \
+	     END { if (found != 1 || emit) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
+test_cluster_gcs_read_image_rearm: test_cluster_gcs_read_image_rearm.c \
+		test_cluster_gcs_read_image_trace.c unit_test.h test_cluster_gcs_read_image_trace.inc \
+		test_cluster_first_fill_retire_types.inc \
+		test_cluster_pcm_snapshot_owner.inc test_cluster_gcs_read_rearm_owner.inc \
+		test_cluster_read_image_publish_owner.inc $(CLUSTER_PCM_OWN_O) \
+		$(top_srcdir)/src/include/cluster/cluster_gcs_reqid.h \
+		$(top_srcdir)/src/include/cluster/cluster_gcs_block.h
+	$(CC) $(CFLAGS) $(PTHREAD_CFLAGS) $(CPPFLAGS) $< $(CLUSTER_PCM_OWN_O) \
+		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) -o $@
 
 # Exact R4 requester lifecycle/reply landing plus optional read-image hop observer.
 test_cluster_gcs_read_image_hops.inc: $(top_srcdir)/src/backend/cluster/cluster_gcs_block.c Makefile
@@ -17550,7 +17663,7 @@ all: test_cluster_first_fill_request
 test_cluster_first_fill_request.inc: $(top_srcdir)/src/backend/cluster/cluster_gcs_block.c Makefile
 	awk '/^gcs_first_fill_nonterminal_reply\(/ { print "static bool"; emit=1; n++ } \
 	     /^gcs_first_fill_enqueue\(/ { print "static bool"; emit=1; n++ } \
-	     /^gcs_first_fill_send_wait\(/ { print "static void"; emit=1; n++ } \
+	     /^gcs_first_fill_send_wait\(/ { print "static bool"; emit=1; n++ } \
 	     emit { print } emit && /^}/ { emit=0 } END { if (n != 3 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
@@ -17993,10 +18106,10 @@ test_cluster_typed_prepare_budget.inc: $(top_srcdir)/src/backend/cluster/cluster
 
 # Exact committed matcher: the same product bodies, no test retry policy.
 test_cluster_typed_pass2.inc: $(top_srcdir)/src/backend/cluster/cluster_cold_recovery_startup.c Makefile
-	awk '/^(cold_captured_sources_match|cold_replay_sources_current)\(/ { print "static bool"; emit=1; checks++ } \
+	awk '/^(cold_captured_sources_match|cold_replay_check_sources|cold_replay_sources_current)\(/ { print "static bool"; emit=1; checks++ } \
 	     /^cold_execution_inputs_failed\(/ { print "static void"; emit=1; cleanup++ } \
 	     emit { print } /^}/ { emit=0 } \
-	     END { if (checks != 2 || cleanup != 1 || emit) exit 1 }' $< > $@.tmp
+	     END { if (checks != 3 || cleanup != 1 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
 test_cluster_typed_pass2_select.inc: $(top_srcdir)/src/backend/cluster/cluster_wal_inputs.c Makefile
@@ -18039,6 +18152,11 @@ test_cluster_cold_startup_relmap_storage.o: test_cluster_cold_startup_relmap_sto
 		$(top_srcdir)/src/include/cluster/cluster_relmap_retention.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -DUSE_PGRAC_CLUSTER -ffunction-sections -fdata-sections -c $< -o $@
 
+test_cluster_cold_startup_relmap_file_io.o: $(top_srcdir)/src/common/cluster_relmap_file_io.c \
+		$(top_srcdir)/src/include/common/cluster_relmap_file.h
+	$(CC) $(CFLAGS) $(CPPFLAGS) -DUSE_PGRAC_CLUSTER -ffunction-sections -fdata-sections \
+		-DenableFsync=startup_relmap_storage_enableFsync -Dpg_fsync=startup_relmap_storage_pg_fsync -c $< -o $@
+
 test_cluster_cold_startup_relmap_authority.o: test_cluster_cold_startup_relmap_authority.c \
 		test_cluster_cold_startup_relmap_storage_namespace.h \
 		$(top_srcdir)/src/backend/cluster/cluster_relmap_authority.c \
@@ -18058,6 +18176,7 @@ test_cluster_cold_startup_relmap_executor.o: $(top_srcdir)/src/backend/cluster/c
 		$(top_srcdir)/src/include/cluster/cluster_side_online_plan.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -DUSE_PGRAC_CLUSTER -DUSE_CLUSTER_UNIT \
 		-include $(srcdir)/test_cluster_cold_native_side_namespace.h \
+		-DMainLWLockArray=startup_relmap_storage_MainLWLockArray \
 		-DLWLockAcquire=test_cold_relmap_storage_acquire \
 		-DLWLockRelease=startup_relmap_storage_LWLockRelease \
 		-DLWLockHeldByMe=startup_relmap_storage_LWLockHeldByMe \
@@ -18073,7 +18192,7 @@ test_cluster_cold_startup_relmap_executor.o: $(top_srcdir)/src/backend/cluster/c
 .PHONY: clean-startup-relmap-replay
 clean: clean-startup-relmap-replay
 clean-startup-relmap-replay:
-	rm -f test_cluster_cold_startup_relmap_storage.o test_cluster_cold_startup_relmap_authority.o \
+	rm -f test_cluster_cold_startup_relmap_file_io.o test_cluster_cold_startup_relmap_storage.o test_cluster_cold_startup_relmap_authority.o \
 		test_cluster_cold_startup_relmap_executor.o
 
 # Final observation uses the original root fixture and backend ERROR boundary.
@@ -18260,6 +18379,7 @@ test_cluster_cold_ctrc_relmap_executor.o: $(top_srcdir)/src/backend/cluster/clus
 		$(top_srcdir)/src/include/cluster/cluster_side_online_plan.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -DUSE_PGRAC_CLUSTER -DUSE_CLUSTER_UNIT \
 		-include $(srcdir)/test_cluster_cold_native_side_namespace.h \
+		-DMainLWLockArray=startup_relmap_storage_MainLWLockArray \
 		-DLWLockAcquire=test_cold_relmap_storage_acquire \
 		-DLWLockRelease=startup_relmap_storage_LWLockRelease \
 		-DLWLockHeldByMe=startup_relmap_storage_LWLockHeldByMe \
@@ -18649,6 +18769,15 @@ test_cluster_initdb_relmap test_cluster_relmap_managed_storage test_cluster_relm
 		$(top_srcdir)/src/include/cluster/cluster_recovery_file_identity.h \
 		$(top_srcdir)/src/include/cluster/cluster_recovery_format.h
 
+test_cluster_relmap_managed_storage: test_cluster_relmap_managed_replay.inc \
+		$(top_srcdir)/src/include/cluster/cluster_relmap_recovery_internal.h \
+		$(top_srcdir)/src/include/cluster/cluster_wal_source.h \
+		$(top_srcdir)/src/include/utils/relmapper.h
+test_cluster_relmap_v2_storage_product.o: \
+		$(top_srcdir)/src/include/cluster/cluster_relmap_recovery_internal.h \
+		$(top_srcdir)/src/include/cluster/cluster_wal_source.h \
+		$(top_srcdir)/src/include/utils/relmapper.h
+
 # Strict managed RELMAP diagnostics use the original backend/frontend descriptor.
 TESTS += test_cluster_relmap_desc
 all: test_cluster_relmap_desc
@@ -18985,7 +19114,7 @@ test_cluster_survivor_buffer_native.inc: $(top_srcdir)/src/backend/storage/buffe
 	     /^(ReservePrivateRefCountEntry|ForgetPrivateRefCountEntry)\(/ { print "static void"; emit=1; refs++ } \
 	     /^(NewPrivateRefCountEntry|GetPrivateRefCountEntry)\(/ { print "static PrivateRefCountEntry *"; emit=1; lookup++ } \
 	     /^PinBuffer\(/ { print "static bool"; emit=1; pin++ } \
-	     /^(UnpinBuffer|cluster_bufmgr_pcm_read_image_last_pin|cluster_bufmgr_failed_read_held_lock|cluster_bufmgr_failed_read_unpin_finish)\(/ { print "static void"; emit=1; unpin++ } \
+	     /^(UnpinBuffer|cluster_bufmgr_pcm_read_image_last_pin|cluster_bufmgr_failed_read_held_lock|cluster_bufmgr_retire_failed_read_locked)\(/ { print "static void"; emit=1; unpin++ } \
 	     /^cluster_bufmgr_failed_read_unpin_lock\(/ { print "static LWLock *"; emit=1; release++ } \
 	     emit { print } /^}/ { emit=0 } \
 	     END { if (snap != 2 || observe != 1 || refs != 2 || lookup != 2 || pin != 1 || unpin != 4 || release != 1 || emit) exit 1 }' $< > $@.tmp
@@ -20246,7 +20375,10 @@ cluster_control_registry_original.o test_cluster_control_debt_selected: \
 
 # Protective ROOT publication component and exact original writer extraction.
 test_cluster_control_debt_writer.inc: $(top_srcdir)/src/backend/cluster/cluster_control_root.c Makefile
-	awk '/^write_durable_image_size_reserved\(/ { print "static bool"; emit=1; entries++ } emit { print } emit && /^}/ { emit=0 } END { if (entries != 1 || emit) exit 1 }' $< > $@.tmp
+	awk '/^typedef enum CloseRenameResult/ { emit=1; types++ } \
+	     /^rename_thread_close_image\(/ { print "static CloseRenameResult"; emit=1; renames++ } \
+	     /^(sync_control_path|write_durable_image_(guarded|checked|size_reserved))\(/ { print "static bool"; emit=1; entries++ } \
+	     emit { print } emit && /^}/ { emit=0 } END { if (types != 1 || renames != 1 || entries != 4 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 TESTS += test_cluster_control_debt_publish
 all: test_cluster_control_debt_publish
@@ -20502,6 +20634,17 @@ test_cluster_subtrans_durability test_cluster_subtrans_order: \
 	$(top_srcdir)/src/include/cluster/cluster_recovery_file_identity.h \
 	$(top_srcdir)/src/include/cluster/cluster_recovery_format.h
 
+# These file fixtures link the frontend archive as well as native owners.
+# A catalog change must not retain either old compiled catalog validators.
+test_cluster_control_root: $(top_builddir)/src/common/libpgcommon.a \
+	$(top_srcdir)/src/backend/cluster/cluster_control_debt_v2.inc
+test_cluster_control_root test_cluster_control_native_files test_cluster_start_real_debt_main.o: \
+	$(top_srcdir)/src/include/cluster/cluster_control_recovered_open.h
+$(CLUSTER_CONTROL_ROOT_O) $(CLUSTER_CF_AUTHORITY_O) \
+	$(top_builddir)/src/backend/cluster/cluster_control_root_registry.o \
+	$(top_builddir)/src/backend/cluster/cluster_recovery_anchor.o: \
+	$(top_srcdir)/src/include/catalog/catversion.h
+
 # Independent whole transition readback; no live preparation consumer.
 TESTS += test_cluster_control_debt_readback
 all: test_cluster_control_debt_readback
@@ -20622,6 +20765,7 @@ test_cluster_start_real_debt_main.o: test_cluster_start_real_debt_readback.c \
 # The bridge uses the original codecs and post-adoption disk reader.
 test_cluster_start_debt_root.o: $(top_srcdir)/src/backend/cluster/cluster_control_root.c cluster_control_registry_original.o
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections \
+		-Dcluster_control_debt_publish_selected_v2=start_debt_root_publish_selected_v2 \
 		-Dcluster_control_debt_basis_current_v2=start_debt_root_basis_current_v2 \
 		-Dcluster_control_root_identity_equal=start_debt_root_identity_equal \
 		-Dcluster_control_root_debt_transition_get_v2=start_debt_root_transition_get_v2 \
@@ -21015,20 +21159,22 @@ clean-native-creation-startup:
 		test_cluster_native_creation_check.inc test_cluster_native_creation_dispatch.inc \
 		test_cluster_native_creation_check.inc.tmp test_cluster_native_creation_dispatch.inc.tmp
 
-# Real R4 holder step and scratch HOT walker over fixture-built page/undo
-# shapes; pruning eligibility, record I/O and tuple visibility are controlled.
+# Real holder, HOT walker, ITL slot selection and FULL tuple visibility.
+# Page history, origin responses and snapshot scopes are fixture boundaries.
 TESTS += test_cluster_r4_hot_prune_ahead
 all: test_cluster_r4_hot_prune_ahead
 test_cluster_r4_hot_prune_ahead: test_cluster_r4_hot_prune_ahead.c unit_test.h \
-		test_cluster_heap_cr_reuse_scratch.inc \
+		test_cluster_heap_cr_reuse_scratch.inc test_cluster_heap_small_scn.inc cluster_snapshot_test_stubs.h \
 		$(top_srcdir)/src/backend/access/heap/heapam_r4_private.h \
 		$(CLUSTER_VERSION_O) $(CLUSTER_UBA_O) $(CLUSTER_CR_APPLY_O) \
-		$(CLUSTER_HOT_BUFPAGE_TEST_O) \
+		$(CLUSTER_HOT_BUFPAGE_TEST_O) $(CLUSTER_R4_HOT_VIS_TEST_O) \
+		test_cluster_ctrc_itl_roles_product.o \
 		$(CLUSTER_R4_CR_WALK_TEST_O) $(CLUSTER_R4_MULTI_RESOLVE_TEST_O) \
 		cluster_unit_port_stubs.o cluster_catalog_trace_test.o cluster_undo_capacity_unit.o
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< \
 		$(CLUSTER_VERSION_O) $(CLUSTER_UBA_O) $(CLUSTER_CR_APPLY_O) \
-		$(CLUSTER_HOT_BUFPAGE_TEST_O) \
+		$(CLUSTER_HOT_BUFPAGE_TEST_O) $(CLUSTER_R4_HOT_VIS_TEST_O) \
+		test_cluster_ctrc_itl_roles_product.o \
 		$(CLUSTER_R4_CR_WALK_TEST_O) $(CLUSTER_R4_MULTI_RESOLVE_TEST_O) \
 		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) \
 		$(top_builddir)/src/common/libpgcommon_srv.a \
@@ -21063,3 +21209,36 @@ clean-clog-checkpoint-boundary:
 check: check_recovered_start_open
 check_recovered_start_open: test_cluster_cold_tx_start test_cluster_r4_activation_fsm test_cluster_start_real_debt_readback
 	python3 $(srcdir)/check_recovered_start_open.py
+
+
+# Complete managed cold records share exact codec/header dependencies.
+$(top_builddir)/src/backend/cluster/cluster_relmap_terminal_scan.o test_cluster_cold_relmap_terminal_product.o \
+$(CLUSTER_COLD_PLAN_O) $(CLUSTER_COLD_DECODE_O) test_cluster_cold_relmap_executor.o \
+		$(CLUSTER_SIDE_ONLINE_PLAN_TEST_O): \
+		$(top_srcdir)/src/include/cluster/cluster_cold_relmap_managed_internal.h \
+		$(top_srcdir)/src/include/cluster/cluster_cold_relmap.h \
+		$(top_srcdir)/src/include/common/cluster_relmap_file.h \
+		$(top_srcdir)/src/include/cluster/cluster_recovery_file_identity.h
+
+test_cluster_cold_relmap test_cluster_cold_recovery_decode: \
+		$(top_srcdir)/src/common/cluster_relmap_file.c \
+		$(top_srcdir)/src/common/cluster_relmap_v2.c
+
+
+# Link the real LMON polling and publication decision to the physical ROOT fixture.
+test_cluster_control_root: test_control_serving_lmon_owner.inc test_control_serving_lifecycle.inc
+test_control_serving_lmon_owner.inc: $(CLUSTER_SEMANTIC_ACTIVATION_C) extract_control_serving_lmon.py extract_vacuum_mx_fixture.py
+	python3 -B $(srcdir)/extract_control_serving_lmon.py $< > $@.tmp && mv $@.tmp $@
+clean: clean-control-serving-lmon
+.PHONY: clean-control-serving-lmon
+clean-control-serving-lmon:
+	rm -f test_control_serving_lmon_owner.inc test_control_serving_lmon_owner.inc.tmp
+
+
+.PHONY: check-single-block-pingpong
+check: check-single-block-pingpong
+check-single-block-pingpong: test_cluster_pingpong_trace_fixture
+	PINGPONG_ABI_FIXTURE=./test_cluster_pingpong_trace_fixture python3 -B $(srcdir)/test_single_block_pingpong.py
+
+test_cluster_pingpong_trace_fixture: $(srcdir)/test_cluster_pingpong_trace_fixture.c $(top_srcdir)/src/include/cluster/cluster_pcm_lock.h | submake-generated-headers
+	$(CC) $(CPPFLAGS) $(CFLAGS) $< -o $@

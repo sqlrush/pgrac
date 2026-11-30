@@ -11,6 +11,21 @@
 #include "miscadmin.h"
 #include "utils/elog.h"
 #include "../../common/sha2_int.h"
+bool enableFsync = true;
+int
+pg_fsync(int fd)
+{
+	return fsync(fd);
+}
+
+#ifndef TEST_CONTROL_RELMAP_SELECTION
+/* This selector has no recovered checkpointer or private CF owner. */
+BackendType MyBackendType = B_INVALID;
+volatile uint32 CritSectionCount;
+int cluster_node_id;
+bool cluster_cf_held_by(LOCKMODE mode, const void *caller) { return false; }
+uint64 cluster_cf_attempt_sequence(void) { return 0; }
+#endif
 char *cluster_shared_data_dir;
 char *DataDir = "/original-local-data";
 sigjmp_buf *PG_exception_stack;

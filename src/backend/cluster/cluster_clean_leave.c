@@ -2107,10 +2107,10 @@ cl_normal_stop_fronts_lmon_tick(void)
 	cl_stop_ack_trace_emit();
 }
 
-/* Point observations only. The caller separately establishes its original
- * identity, producer/actor cut and final revalidation. No stop state changes. */
+/* The formal pre-checkpoint drain may retire abandoned local inputs. Every
+ * owner still supplies its own observation before the caller seals the cut. */
 static ClusterNormalStopPollResult
-cl_shared_native_observe(bool post_checkpoint, bool require_pi_retired,
+cl_shared_native_observe(bool normal_stop, bool post_checkpoint, bool require_pi_retired,
 	const uint8 root[CLUSTER_UNDO_ROOT_DESCRIPTOR_BYTES], uint64 epoch,
 	ClusterNormalStopModuleObservation *observation)
 {
@@ -2188,8 +2188,12 @@ cl_shared_native_observe(bool post_checkpoint, bool require_pi_retired,
 		case 9: {
 			ClusterBufferStopObservation observed;
 
-			result = cluster_bufmgr_normal_stop_observed(post_checkpoint,
-				post_checkpoint && require_pi_retired, &tag, &backend, &current.reason, &observed);
+			if (normal_stop && !post_checkpoint && cluster_shared_config && AmCheckpointerProcess()
+				&& pg_atomic_read_u32(&cl_normal_stop->frontends_gone) == 1)
+				result = cluster_bufmgr_normal_stop_drain(&tag, &backend, &current.reason, &observed);
+			else
+				result = cluster_bufmgr_normal_stop_observed(post_checkpoint,
+					post_checkpoint && require_pi_retired, &tag, &backend, &current.reason, &observed);
 			snprintf(current.object, sizeof(current.object),
 				"tag=%u/%u/%u/%u/%u buffer=%d state=%08x refs=%u waitproc=%d "
 				"pcm=%u type=%u gen=" UINT64_FORMAT " flags=%x token=" UINT64_FORMAT
@@ -2303,7 +2307,7 @@ cluster_native_producers_observe(
 	if (cluster_epoch_get_current() != expected_epoch)
 		return CLUSTER_NORMAL_STOP_PENDING;
 	memcpy(root, root_descriptor, sizeof(root));
-	result = cl_shared_native_observe(false, false, root, expected_epoch, observation);
+	result = cl_shared_native_observe(false, false, false, root, expected_epoch, observation);
 	/* Keep a real module contradiction even if the surrounding view changed.
 		* This closes the local observation interval, never the producer cut. */
 	if (result == CLUSTER_NORMAL_STOP_INVALID)
@@ -2365,7 +2369,7 @@ cl_normal_stop_modules_poll(bool post_checkpoint, bool require_pi_retired,
 	epoch = cl_normal_stop->epoch;
 	LWLockRelease(&cl_state->lock);
 
-	aggregate = cl_shared_native_observe(post_checkpoint, require_pi_retired, root, epoch,
+	aggregate = cl_shared_native_observe(true, post_checkpoint, require_pi_retired, root, epoch,
 		observation);
 	if (aggregate == CLUSTER_NORMAL_STOP_INVALID) {
 		cluster_normal_stop_fail(CLUSTER_NORMAL_STOP_FAILURE_MODULE);

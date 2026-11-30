@@ -27,6 +27,7 @@
 #undef fprintf
 #undef snprintf
 #undef vsnprintf
+#include "cluster/cluster_control_recovered_open.h"
 #include "unit_test.h"
 
 UT_DEFINE_GLOBALS();

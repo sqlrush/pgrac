@@ -22,10 +22,29 @@
 #include "postgres.h"
 #include "miscadmin.h"
 #include <unistd.h>
+#include "storage/fd.h"
 #include "unit_test.h"
 #include "test_cluster_start_debt_files.h"
+#include "cluster/cluster_recovery_debt_internal.h"
 #undef UT_DEFINE_GLOBALS
-#define UT_DEFINE_GLOBALS() /* The original Start fixture owns TAP bookkeeping. */
+#define UT_DEFINE_GLOBALS() /* The ROOT object also links its native durable-file path. */
+bool enableFsync = true;
+int pg_fsync(int fd) { return fsync(fd); }
+
+/* The original Start fixture owns TAP bookkeeping. */
+
+#include "../../backend/cluster/cluster_control_root_registry_private.h"
+
+/* Deliver the fault only after the real reader reread and closed both ROOTs. */
+static bool
+start_debt_files_capture_pair(int dir, const uint8 storage[16], uint64 sys,
+	uint8 pair[133120], ControlRootImage *metadata, ControlRootCaptureWorkV4 *work)
+{
+	if (!cluster_control_root_registry_capture_reserved_v4(dir, storage, sys, pair, metadata, work))
+		return false;
+	start_debt_files_root_step();
+	return true;
+}
 
 /* The original Start fixture uses PID 81 throughout its complete inputs. */
 static pid_t start_debt_files_process(void) { return 81; }
@@ -35,7 +54,9 @@ static pid_t start_debt_files_process(void) { return 81; }
 #define CONTROL_DEBT_PUBLISH_TEST_MAIN start_debt_files_old_main
 int start_debt_files_old_main(void);
 #define cluster_control_root_debt_transition_readback_v2 start_debt_files_readback_v2
+#define cluster_control_root_registry_capture_reserved_v4 start_debt_files_capture_pair
 #include "test_cluster_control_debt_publish.c"
+#undef cluster_control_root_registry_capture_reserved_v4
 #undef cluster_control_root_debt_transition_readback_v2
 #undef getpid
 
@@ -53,6 +74,7 @@ start_debt_files_before(uint8 *pair, Size bytes, ClusterControlRootFileToken *pr
 	ControlRootImage *meta = malloc(sizeof(*meta));
 	pg_crc32c crc;
 	if (!meta || bytes != sizeof(restart_before)) abort();
+	publisher_renames = 0;
 	restart_distinct_bases = true;
 	restart_begin(130, 2);
 	if (snprintf(publisher_primary, sizeof(publisher_primary), "%s/pgrac_control_root", store_path) >= sizeof(publisher_primary)
@@ -87,6 +109,53 @@ start_debt_files_build(const struct ClusterRecoveryStartV1 *start,
 }
 
 bool start_debt_files_publish(ClusterControlDebtTransitionV2 *t) { return publisher_run(t); }
+bool
+cluster_control_debt_publish_selected_v2(ClusterControlDebtTransitionV2 *t, int directory, Size budget)
+{
+	return directory == store_global && control_debt_publish_bound_v2(t, directory, store_path, budget);
+}
+
+static char moved_directory[MAXPGPATH];
+
+void
+start_debt_files_move_directory(void)
+{
+	strlcpy(moved_directory, "/tmp/pgrac-debt-moved-XXXXXX", sizeof(moved_directory));
+	if (!mkdtemp(moved_directory) || rename(store_path, moved_directory) || mkdir(store_path, 0700))
+		abort();
+}
+
+void
+start_debt_files_restore_directory(void)
+{
+	if (rename(moved_directory, store_path)) abort();
+}
+
+bool
+start_debt_files_old_primary(void)
+{
+	uint8 *pair = malloc(sizeof(restart_before));
+	ControlRootImage *metadata = malloc(sizeof(*metadata));
+	bool ok = pair && metadata && cluster_control_root_registry_capture_v4(store_global,
+		restart_storage, restart_system, pair, metadata) && !memcmp(pair, restart_before, 66560);
+
+	free(metadata);
+	free(pair);
+	return ok;
+}
+
+bool
+start_debt_files_immutable_current(void)
+{
+	ControlDebtWireImageV1 *loaded = NULL;
+	bool ok = control_debt_store_load_v1(store_global, image->reference, START_DEBT_FILES_BUDGET, &loaded)
+		&& loaded->page_bytes == image->page_bytes && !memcmp(loaded->pages, image->pages, image->page_bytes)
+		&& loaded->registry_bytes == image->registry_bytes && !memcmp(loaded->registry, image->registry, image->registry_bytes);
+
+	control_debt_wire_destroy_v1(&loaded);
+	return ok;
+}
+
 void start_debt_files_reset(void) { reset_faults(); }
 void
 start_debt_files_counts(unsigned *r, unsigned *w, unsigned *s)

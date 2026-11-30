@@ -5,6 +5,7 @@
  */
 #include "postgres.h"
 #include "cluster/cluster_lms.h"
+#include "cluster/cluster_semantic_survivor_close.h"
 int first_fill_request_retire_fixture_main(void);
 #define FIRST_FILL_RETIRE_MAIN first_fill_request_retire_fixture_main
 #include "test_cluster_first_fill_retire.c"
@@ -15,6 +16,7 @@ static GcsBlockRequestPayload request_payload;
 static unsigned request_tries, request_admitted, request_full, request_capacity_waits;
 static unsigned request_prepares, request_cancels, request_sleeps, request_finish_at;
 static int request_event;
+static bool request_frozen;
 static uint8 request_final;
 static bool request_early, request_unavailable, request_cancel_capacity;
 
@@ -32,13 +34,16 @@ request_exact_native(void)
 static void
 request_deliver(uint8 status)
 {
+	request_slot->reply_header.epoch = request_source.request_epoch;
 	request_slot->reply_header.status = status;
 	request_slot->reply_received = true;
 }
 
 static ClusterLmsEnqueueResult
-request_enqueue(int worker, uint8 type, uint32 destination, const void *payload, uint16 len)
+request_enqueue(int worker, uint8 type, uint32 destination, const void *payload, uint16 len,
+				const uint64 *first_epoch)
 {
+	UT_ASSERT(first_epoch != NULL && *first_epoch == request_payload.epoch);
 	UT_ASSERT_EQ(worker, 0);
 	UT_ASSERT_EQ(type, PGRAC_IC_MSG_GCS_BLOCK_REQUEST);
 	UT_ASSERT_EQ(destination, 2);
@@ -86,6 +91,8 @@ request_sleep(void)
 		case 6: retire_peer_session++; break;
 		case 7: request_slot->stale = true; break;
 		case 8: request_slot->first_fill_revoked = true; break;
+		case 10: request_frozen = true; break;
+		case 11: request_deliver(request_final); request_slot->reply_header.epoch++; break;
 		default:
 			retire_session = true;
 			request_deliver(request_final);
@@ -105,9 +112,13 @@ request_sleep(void)
 #define ConditionVariablePrepareToSleep(cv) (++request_prepares)
 #define ConditionVariableCancelSleep() (++request_cancels)
 #define ConditionVariableTimedSleep(...) request_sleep()
-#define cluster_lms_outbound_try_enqueue request_enqueue
+#define cluster_lms_outbound_try_enqueue_reference request_enqueue
 #define cluster_lms_outbound_wait_capacity request_capacity
+#define cluster_semantic_survivor_reference_current(epoch) (!request_frozen && (epoch) == retire_epoch)
+#define cluster_shared_config true
 #include "test_cluster_first_fill_request.inc"
+#undef cluster_shared_config
+#undef cluster_semantic_survivor_reference_current
 
 /* The codec is a controlled boundary; the whole real receive handler still
  * decides domain, authenticated sender chain, identity and publication order. */
@@ -138,6 +149,7 @@ gcs_block_try_land_full_mx_reply(const ClusterICEnvelope *env, const void *paylo
 }
 
 #define gcs_block_try_land_current_mx_reply(env, payload) false
+#define gcs_block_try_land_full_mx_reply(env, payload) false
 #define gcs_block_try_land_r4_terminal_reply(env, payload) false
 #define gcs_block_decode_reply_payload request_decode
 #define cluster_shared_config false
@@ -192,6 +204,7 @@ request_reset(BufferDesc *buf, ClusterPcmOwnEntry *entry)
 	request_prepares = request_cancels = request_sleeps = 0;
 	request_finish_at = 1;
 	request_event = 0;
+	request_frozen = false;
 	request_final = GCS_BLOCK_REPLY_GRANTED;
 	request_early = request_unavailable = request_cancel_capacity = false;
 	request_decode_valid = true;
@@ -200,17 +213,17 @@ request_reset(BufferDesc *buf, ClusterPcmOwnEntry *entry)
 static bool
 request_run(void)
 {
-	volatile bool caught = false;
+	volatile bool completed = false;
 	PG_TRY();
 	{
-		gcs_first_fill_send_wait(request_slot, &request_payload, &request_source);
+		completed = gcs_first_fill_send_wait(request_slot, &request_payload, &request_source);
 	}
 	PG_CATCH();
 	{
-		caught = true;
+		completed = false;
 	}
 	PG_END_TRY();
-	return !caught;
+	return completed;
 }
 
 static void
@@ -314,6 +327,23 @@ UT_TEST(test_cancel_after_admission_keeps_exact_quiet_ack_responsibility)
 	UT_ASSERT(pg_atomic_read_u32(&buf.state) & BM_IO_IN_PROGRESS);
 }
 
+UT_TEST(test_freeze_and_wrong_epoch_retire_only_the_admitted_request)
+{
+	for (int event = 10; event <= 11; event++) {
+		BufferDesc buf;
+		ClusterPcmOwnEntry entry;
+
+		request_reset(&buf, &entry);
+		request_event = event;
+		UT_ASSERT(!request_run());
+		UT_ASSERT_EQ(request_admitted, 1);
+		UT_ASSERT_EQ(request_tries, 1);
+		UT_ASSERT_EQ(request_cancels, 1);
+		request_exact_native();
+		request_retire_consumed(&buf);
+	}
+}
+
 UT_TEST(test_proved_authority_changes_end_original_wait_without_resend)
 {
 	for (int event = 2; event <= 8; event++) {
@@ -386,7 +416,8 @@ UT_TEST(test_actual_receiver_keeps_final_completion_behind_busy_before_waiter_ru
 int
 main(void)
 {
-	UT_PLAN(11);
+	UT_PLAN(12);
+	UT_RUN(test_freeze_and_wrong_epoch_retire_only_the_admitted_request);
 	UT_RUN(test_final_outcomes_use_one_original_admission);
 	UT_RUN(test_busy_replies_wait_on_original_episode_without_rearm);
 	UT_RUN(test_timer_and_spurious_wakes_cannot_expire_service);

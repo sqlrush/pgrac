@@ -237,6 +237,7 @@ static void test_recovered_checkpoint_owner_fixture(const ClusterWalSourceRef *r
 static void test_recovered_checkpoint_owner_system_identifier(uint64 system_identifier);
 static void test_recovered_checkpoint_owner_unpublish(void);
 static int test_recovery_checkpoint_scope_key;
+static bool test_recovered_open_duty;
 static bool test_recovery_checkpoint_current;
 static unsigned test_recovery_checkpoint_reads, test_recovery_checkpoint_revoke_at;
 static ClusterWalWriterToken test_recovery_checkpoint_writer;
@@ -433,12 +434,35 @@ cluster_external_fence_need_set_revalidate_nowait(const PgracExternalFenceNeedSe
 				  == CLUSTER_FORMATION_WITNESS_READY;
 }
 
+/* Run the real final online predicate inside the real failure-open writer.
+ * The fixture controls the independent epoch, event and membership owners. */
+static uint64 test_failure_event_seq;
+static unsigned test_failure_cf_rechecks;
+static PgracExternalFenceNeedSetV1 *test_failure_online_cut;
+#define cluster_reconfig_get_apply_counter() test_failure_event_seq
+#define cluster_membership_cut_generation_current(cut) ((cut) == 12)
+#define cluster_external_fence_runtime_active() test_failure_admissions
+#include "test_cluster_external_fence_survivors.inc"
+#undef cluster_external_fence_runtime_active
+#undef cluster_membership_cut_generation_current
+#undef cluster_reconfig_get_apply_counter
+
 bool
 cluster_external_fence_revalidate_set_nowait(const PgracExternalFenceAdmissionSetV1 *admissions,
 											 const PgracExternalFenceNeedSetV1 *needs,
 											 const ClusterFormationWitnessV1 *formation,
 											 PgracExternalFenceDenyReason *reason)
 {
+	if (test_failure_online_cut != NULL) {
+		if (test_actual_cf == ExclusiveLock && ++test_failure_cf_rechecks == 2) {
+			/* Immediately before publish_updated_image. The fence witness
+			 * still sees the same freshly renewed on-disk marker. */
+			test_epoch++;
+			test_failure_event_seq++;
+		}
+		if (!external_fence_survivors_current(test_failure_online_cut, reason))
+			return false;
+	}
 	return test_failure_admissions
 		   && admissions == (const PgracExternalFenceAdmissionSetV1 *)(uintptr_t)3
 		   && cluster_external_fence_need_set_revalidate_nowait(needs, formation, reason);
@@ -674,7 +698,7 @@ bool
 cluster_cf_held(LOCKMODE mode)
 {
 	(void)mode;
-	if (MyBackendType == B_LMON || MyBackendType == B_LMS)
+	if (MyBackendType == B_LMON || MyBackendType == B_LMS || test_recovered_open_duty)
 		return test_actual_cf == mode;
 	if (MyBackendType == B_BG_WORKER || (MyBackendType == B_STARTUP && test_inputs_startup_cf))
 		return test_actual_cf == mode;
@@ -730,7 +754,22 @@ static int test_cf_lock_calls = 0;
 static int test_durable_rename_calls = 0;
 static bool test_fail_primary_rename = false;
 static bool test_fail_after_primary_rename = false;
+typedef enum CloseGrantCut {
+	CLOSE_NO_CUT,
+	CLOSE_BACKUP_RENAME,
+	CLOSE_BACKUP_SYNC,
+	CLOSE_PRIMARY_PRESYNC,
+	CLOSE_PRIMARY_RENAME,
+	CLOSE_PRIMARY_SYNC_ERROR,
+	CLOSE_RETRY_FILE_SYNC,
+	CLOSE_RETRY_DIR_SYNC
+} CloseGrantCut;
+static CloseGrantCut test_close_grant_cut;
+static bool test_track_close_rename;
+static bool test_fail_backup_create;
+static bool test_close_primary_sync_error;
 static bool test_fail_global_sync = false;
+bool data_sync_retry;
 static unsigned test_global_syncs;
 static bool test_create_authorized = true;
 static uint16 test_own_thread = 1;
@@ -1002,6 +1041,12 @@ errfinish(const char *filename pg_attribute_unused(), int lineno pg_attribute_un
 int
 BasicOpenFilePerm(const char *fileName, int fileFlags, mode_t fileMode)
 {
+	if (test_fail_backup_create && (fileFlags & O_EXCL)
+		&& strstr(fileName, CLUSTER_CONTROL_ROOT_BAK_REL_PATH ".tmp.") != NULL) {
+		test_fail_backup_create = false;
+		errno = ENOSPC;
+		return -1;
+	}
 	return open(fileName, fileFlags, fileMode);
 }
 
@@ -1011,21 +1056,81 @@ CloseTransientFile(int fd)
 	return close(fd);
 }
 
+static void (*test_old_primary_sync_hook)(void);
+static bool test_fail_before_backup_rename;
+
+/* Use the real namespace operation. For the close publisher the fault is
+ * on the subsequent fsync of the newly renamed primary. */
+int
+rename(const char *oldfile, const char *newfile)
+{
+	int result = renameat(AT_FDCWD, oldfile, AT_FDCWD, newfile);
+
+	if (result == 0 && test_track_close_rename
+		&& strstr(newfile, CLUSTER_CONTROL_ROOT_REL_PATH) != NULL) {
+		++test_durable_rename_calls;
+		if (strstr(newfile, CLUSTER_CONTROL_ROOT_BAK_REL_PATH) != NULL) {
+			if (test_close_grant_cut == CLOSE_BACKUP_RENAME)
+				test_cf_clusterwide = false;
+		} else {
+			if (test_close_grant_cut == CLOSE_PRIMARY_RENAME)
+				test_cf_clusterwide = false;
+			if (test_checkpoint_published_hook != NULL)
+				test_checkpoint_published_hook();
+			if (test_release_after_primary)
+				test_cf_release_confirmed = false;
+			test_close_primary_sync_error = test_fail_after_primary_rename;
+		}
+	}
+	return result;
+}
+
 int
 pg_fsync(int fd)
 {
 	struct stat st;
 	struct stat global_st;
 	char global_path[MAXPGPATH];
+
+	if (test_close_grant_cut == CLOSE_PRIMARY_PRESYNC && test_durable_rename_calls == 1) {
+		char primary[MAXPGPATH];
+		struct stat target;
+
+		snprintf(primary, sizeof(primary), "%s/%s", test_root, CLUSTER_CONTROL_ROOT_REL_PATH);
+		if (stat(primary, &target) == 0 && fstat(fd, &st) == 0
+			&& st.st_dev == target.st_dev && st.st_ino == target.st_ino)
+			test_cf_clusterwide = false;
+	}
+	if (test_close_primary_sync_error) {
+		test_close_primary_sync_error = false;
+		if (test_close_grant_cut == CLOSE_PRIMARY_SYNC_ERROR)
+			test_cf_clusterwide = false;
+		errno = EIO;
+		return -1;
+	}
 	snprintf(global_path, sizeof(global_path), "%s/global", test_root);
 	if (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode) && stat(global_path, &global_st) == 0
 		&& st.st_dev == global_st.st_dev && st.st_ino == global_st.st_ino) {
 		++test_global_syncs;
+		if ((test_close_grant_cut == CLOSE_BACKUP_SYNC && test_global_syncs == 1)
+			|| (test_close_grant_cut == CLOSE_RETRY_DIR_SYNC && test_global_syncs == 2))
+			test_cf_clusterwide = false;
 		if (test_fail_global_sync) {
 			errno = EIO;
 			return -1;
 		}
 	}
+	if (test_old_primary_sync_hook && fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+		struct stat primary;
+		char path[MAXPGPATH];
+
+		snprintf(path, sizeof(path), "%s/%s", test_root, CLUSTER_CONTROL_ROOT_REL_PATH);
+		if (!stat(path, &primary) && st.st_dev == primary.st_dev && st.st_ino == primary.st_ino)
+			test_old_primary_sync_hook();
+	}
+	if (test_close_grant_cut == CLOSE_RETRY_FILE_SYNC && test_durable_rename_calls == 2
+		&& test_global_syncs == 1)
+		test_cf_clusterwide = false;
 	if (test_startup_sync_hook != NULL)
 		test_startup_sync_hook();
 	if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == CLUSTER_WAL_CLAIM_V2_BYTES)
@@ -1049,12 +1154,47 @@ pg_fsync(int fd)
 	return fsync(fd);
 }
 
+static bool
+sync_close_test_target(const char *path, bool missing_ok)
+{
+	int fd = open(path, O_RDWR);
+	bool synced;
+
+	if (fd < 0)
+		return missing_ok && errno == ENOENT;
+	synced = pg_fsync(fd) == 0;
+	return close(fd) == 0 && synced;
+}
+
 int
 durable_rename(const char *oldfile, const char *newfile, int elevel pg_attribute_unused())
+{
+	return durable_rename_guarded(oldfile, newfile, elevel, NULL, NULL);
+}
+
+int
+durable_rename_guarded(const char *oldfile, const char *newfile, int elevel pg_attribute_unused(),
+					  DurableRenameOperation operation, void *context)
 {
 	int result;
 	bool primary
 		= strstr(newfile, CLUSTER_CONTROL_ROOT_REL_PATH) != NULL && strstr(newfile, ".bak") == NULL;
+	if (primary && test_old_primary_sync_hook) {
+		int target = open(newfile, O_RDWR | O_NOFOLLOW);
+		int synced = target < 0 ? -1 : pg_fsync(target);
+
+		if (target < 0 || close(target) != 0 || synced != 0)
+			return -1;
+	}
+	if (!primary && test_fail_before_backup_rename && strstr(newfile, CLUSTER_CONTROL_ROOT_BAK_REL_PATH))
+		return -1;
+	/* Preserve fd.c's old-target sync and new-target sync for a publisher
+	 * using the generic durable_rename entry. Both routes then see the
+	 * same real rename and the same injected grant changes. */
+	if (test_track_close_rename)
+		return sync_close_test_target(newfile, true) && rename(oldfile, newfile) == 0
+					   && sync_close_test_target(newfile, false) ? 0 : -1;
+
 	test_durable_rename_calls++;
 	test_last_rename_order = ++test_order_seq;
 	if (test_fail_primary_rename && strstr(newfile, CLUSTER_CONTROL_ROOT_REL_PATH) != NULL
@@ -1068,7 +1208,7 @@ durable_rename(const char *oldfile, const char *newfile, int elevel pg_attribute
 		if (test_release_after_primary)
 			test_cf_release_confirmed = false;
 	}
-	result = rename(oldfile, newfile);
+	result = operation ? operation(oldfile, newfile, context) : renameat(AT_FDCWD, oldfile, AT_FDCWD, newfile);
 	if (test_walr_recovered_strict && primary && result == 0) {
 		UT_ASSERT(test_walr_owner_active && test_walr_set_count == 2);
 		UT_ASSERT_EQ(test_actual_cf, ExclusiveLock);
@@ -1304,6 +1444,8 @@ cluster_cf_lock_poll(LOCKMODE mode)
 bool
 cluster_cf_lock_poll_owned(LOCKMODE mode, const void *caller)
 {
+	if (test_recovered_open_duty && MyBackendType == B_CHECKPOINTER)
+		return false;
 	if (test_capture_cf_config) {
 		++test_cf_observation.sequence;
 		test_cf_observation.mode = mode;
@@ -2180,6 +2322,7 @@ static void
 wipe_root_files(void)
 {
 	char path[MAXPGPATH];
+	test_track_close_rename = test_close_primary_sync_error = false;
 	test_reserve_mode = false;
 	test_merge_claim_node = -1;
 	test_merge_claim_serial = 0;
@@ -4086,6 +4229,228 @@ UT_TEST(test_unconfirmed_release_returns_no_authority)
 				 CLUSTER_CONTROL_ROOT_RELEASE_UNCERTAIN);
 	UT_ASSERT_EQ(snapshot.identity.system_identifier, 0);
 	UT_ASSERT_EQ(token.file_txn_seq, 0);
+}
+
+static void
+refuse_close_directory_sync(void)
+{
+	test_fail_global_sync = true;
+}
+
+static void
+prepare_node0_thread_close(ClusterControlRootSnapshot *before, ClusterControlRootReadToken *token,
+						   ClusterControlRootPatch *patch)
+{
+	ClusterControlRootMigrationImage image;
+	ClusterControlRootMigrationRoundV1 round;
+	ClusterControlRootFileToken file_token;
+
+	wipe_root_files();
+	build_migration(&image, &round);
+	image.records[0].lifecycle = CLUSTER_CONTROL_ROOT_LIFECYCLE_OPEN;
+	UT_ASSERT_EQ(cluster_control_root_create_prepared(&image, &round, &file_token),
+				 CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+	test_node_count = 2;
+	UT_ASSERT_EQ(
+		cluster_control_root_read_canonical(1, &image.records[0].identity,
+											CLUSTER_CONTROL_ROOT_READ_STRONG, before, token),
+		CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+	build_owner_rejoin_patch(before, 0, 0, patch);
+	patch->mask = UINT64_C(0x39);
+	patch->expected_lifecycle = CLUSTER_CONTROL_ROOT_LIFECYCLE_OPEN;
+	patch->desired.lifecycle = CLUSTER_CONTROL_ROOT_LIFECYCLE_CLOSED;
+	test_global_syncs = test_durable_rename_calls = 0;
+	test_track_close_rename = true;
+}
+
+UT_TEST(test_node0_close_finishes_visible_rename_under_cf)
+{
+	enum { DEFAULT_SYNC_ERROR, RETRY_SUCCEEDS, RETRY_SYNC_ERROR, RELEASE_UNCONFIRMED };
+	for (int fault = DEFAULT_SYNC_ERROR; fault <= RELEASE_UNCONFIRMED; fault++) {
+		ClusterControlRootSnapshot before, after;
+		ClusterControlRootReadToken token, after_token;
+		ClusterControlRootPatch patch;
+		volatile bool caught = false;
+		volatile ClusterControlRootResult result = CLUSTER_CONTROL_ROOT_INVALID_ARGUMENT;
+
+		prepare_node0_thread_close(&before, &token, &patch);
+		test_fail_after_primary_rename = true;
+		data_sync_retry = fault != DEFAULT_SYNC_ERROR;
+		if (fault == RETRY_SYNC_ERROR)
+			test_checkpoint_published_hook = refuse_close_directory_sync;
+		test_release_after_primary = fault == RELEASE_UNCONFIRMED;
+		test_capture_error_level = true;
+		test_last_error_level = 0;
+		PG_TRY();
+		{
+			result = cluster_control_root_compare_and_publish(
+				&token, &patch, CLUSTER_CONTROL_ROOT_PUBLISH_THREAD_CLEAN_CLOSE,
+				&after, &after_token);
+		}
+		PG_CATCH();
+		{
+			caught = true;
+		}
+		PG_END_TRY();
+		test_capture_error_level = false;
+		UT_ASSERT_EQ(test_global_syncs, data_sync_retry ? 2 : 1);
+		UT_ASSERT_EQ(test_durable_rename_calls, 2);
+		if (fault != RETRY_SUCCEEDS) {
+			UT_ASSERT(caught);
+			UT_ASSERT_EQ(test_last_error_level, PANIC);
+		} else {
+			UT_ASSERT(!caught);
+			UT_ASSERT_EQ(result, CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+			UT_ASSERT_EQ(after.lifecycle, CLUSTER_CONTROL_ROOT_LIFECYCLE_CLOSED);
+			UT_ASSERT_EQ(after.identity.root_lineage_seq, before.identity.root_lineage_seq);
+			UT_ASSERT_EQ(after_token.root_publish_seq, token.root_publish_seq + 1);
+		}
+	}
+	data_sync_retry = false;
+	wipe_root_files();
+}
+
+UT_TEST(test_node0_close_requires_current_cf_through_publication)
+{
+	for (CloseGrantCut cut = CLOSE_BACKUP_RENAME; cut <= CLOSE_RETRY_DIR_SYNC; cut++) {
+		ClusterControlRootSnapshot before;
+		ClusterControlRootReadToken token;
+		static ClusterControlRootSnapshot after;
+		static ClusterControlRootReadToken after_token;
+		ClusterControlRootPatch patch;
+		volatile bool caught = false;
+		volatile ClusterControlRootResult result = CLUSTER_CONTROL_ROOT_INVALID_ARGUMENT;
+
+		prepare_node0_thread_close(&before, &token, &patch);
+		memset(&after, 0xee, sizeof(after));
+		memset(&after_token, 0xee, sizeof(after_token));
+		data_sync_retry = true;
+		test_fail_after_primary_rename = cut >= CLOSE_PRIMARY_SYNC_ERROR;
+		test_close_grant_cut = cut;
+		test_capture_error_level = true;
+		test_last_error_level = 0;
+		PG_TRY();
+		{
+			result = cluster_control_root_compare_and_publish(
+				&token, &patch, CLUSTER_CONTROL_ROOT_PUBLISH_THREAD_CLEAN_CLOSE, &after,
+				&after_token);
+		}
+		PG_CATCH();
+		{
+			caught = true;
+		}
+		PG_END_TRY();
+		test_capture_error_level = false;
+		test_close_grant_cut = CLOSE_NO_CUT;
+		UT_ASSERT(!test_cf_clusterwide);
+		UT_ASSERT_EQ(after.lifecycle, 0);
+		UT_ASSERT_EQ(after_token.file_txn_seq, 0);
+		if (cut <= CLOSE_PRIMARY_PRESYNC) {
+			UT_ASSERT(!caught);
+			UT_ASSERT_EQ(result, CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE);
+			UT_ASSERT_EQ(test_durable_rename_calls, 1);
+			test_cf_clusterwide = true;
+			UT_ASSERT_EQ(cluster_control_root_read_canonical(1, &before.identity,
+							 CLUSTER_CONTROL_ROOT_READ_STRONG, &after, &after_token),
+						 CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+			UT_ASSERT_EQ(after.lifecycle, CLUSTER_CONTROL_ROOT_LIFECYCLE_OPEN);
+			UT_ASSERT(memcmp(&token, &after_token, sizeof(token)) == 0);
+		} else {
+			UT_ASSERT(caught);
+			UT_ASSERT_EQ(test_last_error_level, PANIC);
+			UT_ASSERT_EQ(test_durable_rename_calls, 2);
+			if (cut == CLOSE_PRIMARY_SYNC_ERROR || cut == CLOSE_RETRY_FILE_SYNC)
+				UT_ASSERT_EQ(test_global_syncs, 1);
+		}
+	}
+	data_sync_retry = false;
+	wipe_root_files();
+}
+
+UT_TEST(test_node0_close_requires_enabled_fsync)
+{
+	ClusterControlRootSnapshot before, after;
+	ClusterControlRootReadToken token, after_token;
+	ClusterControlRootPatch patch;
+
+	prepare_node0_thread_close(&before, &token, &patch);
+	enableFsync = false;
+	UT_ASSERT_EQ(cluster_control_root_compare_and_publish(
+					 &token, &patch, CLUSTER_CONTROL_ROOT_PUBLISH_THREAD_CLEAN_CLOSE, &after,
+					 &after_token), CLUSTER_CONTROL_ROOT_STORAGE_CONTRACT_UNVERIFIED);
+	UT_ASSERT_EQ(test_durable_rename_calls, 0);
+	UT_ASSERT_EQ(after_token.file_txn_seq, 0);
+	enableFsync = true;
+	UT_ASSERT_EQ(cluster_control_root_compare_and_publish(
+					 &token, &patch, CLUSTER_CONTROL_ROOT_PUBLISH_THREAD_CLEAN_CLOSE, &after,
+					 &after_token), CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+	UT_ASSERT_EQ(after.lifecycle, CLUSTER_CONTROL_ROOT_LIFECYCLE_CLOSED);
+	wipe_root_files();
+}
+
+UT_TEST(test_node0_close_backup_create_and_sync_failures)
+{
+	enum { BACKUP_CREATE, BACKUP_FSYNC };
+	char backup[MAXPGPATH];
+	uint8 old_backup[CLUSTER_CONTROL_ROOT_FILE_BYTES], readback[sizeof(old_backup)];
+
+	data_sync_retry = false;
+	for (int fault = BACKUP_CREATE; fault <= BACKUP_FSYNC; fault++) {
+		ClusterControlRootSnapshot before, after;
+		ClusterControlRootReadToken token, after_token;
+		ClusterControlRootPatch patch;
+		volatile ClusterControlRootResult result = CLUSTER_CONTROL_ROOT_INVALID_ARGUMENT;
+
+		prepare_node0_thread_close(&before, &token, &patch);
+		path_for(backup, sizeof(backup), CLUSTER_CONTROL_ROOT_BAK_REL_PATH);
+		read_all_or_abort(backup, old_backup, sizeof(old_backup));
+		test_fail_backup_create = fault == BACKUP_CREATE;
+		/* The first fsync after preparation is on the written backup temp file. */
+		test_history_sync_count = 0;
+		test_history_fail_sync = fault == BACKUP_FSYNC ? 1 : 0;
+		test_last_error_level = 0;
+		test_capture_error_level = true;
+		memset(&after_token, 0xee, sizeof(after_token));
+		PG_TRY();
+		{
+			result = cluster_control_root_compare_and_publish(
+				&token, &patch, CLUSTER_CONTROL_ROOT_PUBLISH_THREAD_CLEAN_CLOSE,
+				&after, &after_token);
+		}
+		PG_CATCH();
+		{
+			/* The error stub records the severity before throwing. */
+		}
+		PG_END_TRY();
+		test_capture_error_level = false;
+		test_history_fail_sync = 0;
+		UT_ASSERT(!test_fail_backup_create);
+		UT_ASSERT_EQ(test_durable_rename_calls, 0);
+		UT_ASSERT_EQ(test_global_syncs, 0);
+		read_all_or_abort(backup, readback, sizeof(readback));
+		UT_ASSERT(memcmp(old_backup, readback, sizeof(readback)) == 0);
+		if (fault == BACKUP_FSYNC) {
+			UT_ASSERT_EQ(test_history_sync_count, 1);
+			UT_ASSERT_EQ(test_last_error_level, PANIC);
+			continue;
+		}
+		UT_ASSERT_EQ(test_last_error_level, 0);
+		UT_ASSERT_EQ(result, CLUSTER_CONTROL_ROOT_IO_ERROR);
+		if (test_last_error_level != 0)
+			continue;
+		UT_ASSERT_EQ(after_token.file_txn_seq, 0);
+		UT_ASSERT_EQ(test_actual_cf, NoLock);
+		UT_ASSERT_EQ(cluster_control_root_read_canonical(
+						 1, &before.identity, CLUSTER_CONTROL_ROOT_READ_STRONG, &after, &after_token),
+					 CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+		UT_ASSERT_EQ(after.lifecycle, CLUSTER_CONTROL_ROOT_LIFECYCLE_OPEN);
+		UT_ASSERT(memcmp(&token, &after_token, sizeof(token)) == 0);
+		UT_ASSERT_EQ(cluster_control_root_compare_and_publish(
+						 &token, &patch, CLUSTER_CONTROL_ROOT_PUBLISH_THREAD_CLEAN_CLOSE, &after,
+						 &after_token), CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+		UT_ASSERT_EQ(after.lifecycle, CLUSTER_CONTROL_ROOT_LIFECYCLE_CLOSED);
+	}
+	wipe_root_files();
 }
 
 UT_TEST(test_primary_rename_failure_is_not_success)
@@ -14577,6 +14942,40 @@ UT_TEST(test_v2_failure_input_preserves_fpw_was_off_history)
 	cluster_shared_config = false;
 }
 
+UT_TEST(test_v2_failure_open_rejects_clean_leave_at_final_cf_check)
+{
+	uint8 before[66048], backup_before[66048], backup_after[66048];
+	char backup[MAXPGPATH];
+	ClusterRecoverySerialRequest request;
+	ClusterControlRootSnapshot out;
+	ClusterControlRootReadToken token;
+	PgracExternalFenceNeedSetV1 cut = {0};
+	unsigned renames;
+
+	v2_failure_fixture(before, &request, false);
+	path_for(backup, sizeof(backup), CLUSTER_CONTROL_ROOT_BAK_REL_PATH);
+	read_all_or_abort(backup, backup_before, sizeof(backup_before));
+	cut.survivor_node = cluster_node_id;
+	cut.membership_cut = 12;
+	cut.classification.membership.last_admitted_incarnation[cluster_node_id] = test_self_incarnation;
+	cut.classification.local_epoch = test_epoch;
+	cut.classification.applied.event_seq = test_failure_event_seq = 8;
+	test_failure_cf_rechecks = 0;
+	test_failure_online_cut = &cut;
+	renames = test_durable_rename_calls;
+	UT_ASSERT_EQ(cluster_control_root_v2_failure_open_publish(&request, &out, &token),
+				 CLUSTER_CONTROL_ROOT_STALE_TOKEN);
+	test_failure_online_cut = NULL;
+	UT_ASSERT_EQ(test_failure_cf_rechecks, 2);
+	UT_ASSERT_EQ(test_durable_rename_calls, renames);
+	UT_ASSERT(v2_zero(&out, sizeof(out)) && v2_zero(&token, sizeof(token)));
+	v2_assert_primary_unchanged(before);
+	read_all_or_abort(backup, backup_after, sizeof(backup_after));
+	UT_ASSERT_EQ(memcmp(backup_before, backup_after, sizeof(backup_after)), 0);
+	UT_ASSERT_EQ(test_actual_cf, NoLock);
+	cluster_shared_config = false;
+}
+
 UT_TEST(test_v2_failure_open_refuses_unproven_owners)
 {
 	for (int i = 0; i < 10; i++) {
@@ -23754,6 +24153,25 @@ UT_TEST(test_wal_inputs_live_cut_uses_its_own_fixed_native_flush_job)
 	}
 }
 
+/* Use a native SIDE-supported second identity before creating its claim,
+ * anchor, and WAL. The general ROOT fixtures also exercise origin 127. */
+static void
+inputs_second_origin_one(ControlRootImage *root)
+{
+	root->records[1] = root->records[127];
+	root->records[1].identity.origin_node_id = 1;
+	root->records[1].identity.origin_thread_id = 2;
+	root->refs[1] = root->refs[127];
+	root->publisher_node[1] = 1;
+	root->publisher_incarnation[1] = root->publisher_incarnation[127];
+	root->present[1] = true;
+	memset(&root->records[127], 0, sizeof(root->records[127]));
+	memset(&root->refs[127], 0, sizeof(root->refs[127]));
+	root->publisher_node[127] = 0;
+	root->publisher_incarnation[127] = 0;
+	root->present[127] = false;
+}
+
 /* ROOT metadata tests deliberately use thread 128. PAGE's frozen origin
  * encoding supports 16 origins; use real claims/anchors/WAL for threads 1/2
  * when testing an accepted contribution graph, without relaxing that limit. */
@@ -23789,18 +24207,7 @@ inputs_contribution_fixture(int open_node)
 	read_all_or_abort(path, anchor_bytes, sizeof(anchor_bytes));
 	UT_ASSERT_EQ(
 		cluster_recovery_anchor_v2_decode(anchor_bytes, sizeof(anchor_bytes), &ref, &anchor), 0);
-	root.records[1] = root.records[127];
-	root.records[1].identity.origin_node_id = 1;
-	root.records[1].identity.origin_thread_id = 2;
-	root.refs[1] = root.refs[127];
-	root.publisher_node[1] = 1;
-	root.publisher_incarnation[1] = root.publisher_incarnation[127];
-	root.present[1] = true;
-	memset(&root.records[127], 0, sizeof(root.records[127]));
-	memset(&root.refs[127], 0, sizeof(root.refs[127]));
-	root.publisher_node[127] = 0;
-	root.publisher_incarnation[127] = 0;
-	root.present[127] = false;
+	inputs_second_origin_one(&root);
 	for (int i = 0; i < 2; i++)
 		root.records[i].lifecycle = i == open_node ? CLUSTER_CONTROL_ROOT_LIFECYCLE_OPEN
 												   : CLUSTER_CONTROL_ROOT_LIFECYCLE_CLOSED;
@@ -25439,6 +25846,12 @@ UT_TEST(test_wal_inputs_cold_selection_and_pin_lifetime_are_exact)
 #include "test_cluster_control_online_census.inc"
 #include "test_cluster_control_catalog.inc"
 #include "test_cluster_control_root_serving.inc"
+#ifdef TEST_CONTROL_ROOT_SERVING_TABLE
+#include "test_control_serving_lifecycle.inc"
+#define CONTROL_OPEN_DUTY_TESTS 6
+#else
+#define CONTROL_OPEN_DUTY_TESTS 0
+#endif
 
 /* The live exit/formation boundaries are fixtures; all selected files,
  * checkpoints and ROOT publications below use the original owners.
@@ -26907,6 +27320,15 @@ main(int argc, char **argv)
 	if (argc > 1)
 		return fixture_root_main(argc, argv);
 	setup_fixture();
+	if (getenv("PGRAC_TEST_THREAD_CLEAN_CLOSE") != NULL) {
+		UT_PLAN(4);
+		UT_RUN(test_node0_close_backup_create_and_sync_failures);
+		UT_RUN(test_node0_close_requires_current_cf_through_publication);
+		UT_RUN(test_node0_close_requires_enabled_fsync);
+		UT_RUN(test_node0_close_finishes_visible_rename_under_cf);
+		UT_DONE();
+		return ut_failed_count ? 1 : 0;
+	}
 	if (getenv("PGRAC_PRE2_TEST_BOOTSTRAP_V4") != NULL)
 		return bootstrap_v4_tests();
 	if (getenv("PGRAC_PRE2_TEST_CONFIG_OBSERVATION") != NULL) {
@@ -27341,8 +27763,19 @@ main(int argc, char **argv)
 		return ut_failed_count ? 1 : 0;
 	}
 	if (getenv("PGRAC_PRE2_TEST_SERVING") != NULL) {
-		UT_PLAN(28);
+		UT_PLAN(31 + CONTROL_OPEN_DUTY_TESTS);
 		UT_RUN(test_serving_managed_open_returns_the_physical_token);
+		UT_RUN(test_open_withdrawn_at_old_primary_sync_keeps_recovering);
+		UT_RUN(test_open_same_slot_recovers_at_new_semantic_sequence_before_backup);
+		UT_RUN(test_checkpointer_publishes_first_managed_open_and_resumes_exact_pair);
+#ifdef TEST_CONTROL_ROOT_SERVING_TABLE
+		UT_RUN(test_lmon_first_debt_open_from_empty_pending);
+		UT_RUN(test_lmon_recovers_original_slot_after_landed_withdrawal);
+		UT_RUN(test_checkpointer_idle_duty_uses_ordinary_cf_and_releases_it_before_return);
+		UT_RUN(test_checkpointer_observes_only_terminal_debt_before_service);
+		UT_RUN(test_checkpointer_checks_committed_debt_member_anchors_before_open);
+		UT_RUN(test_checkpointer_opens_committed_debt_with_exact_registry_successor);
+#endif
 		UT_RUN(test_recovered_open_stage_requires_the_complete_before_cut);
 		UT_RUN(test_serving_staged_registry_leaves_recovering_root_selected);
 		UT_RUN(test_serving_exact_first_managed_open);
@@ -27518,7 +27951,9 @@ main(int argc, char **argv)
 		return ut_failed_count ? 1 : 0;
 	}
 	if (getenv("PGRAC_PRE2_TEST_FAILURE_INPUT") != NULL) {
-		UT_PLAN(11);
+		UT_PLAN(13);
+		UT_RUN(test_v2_failure_open_rejects_clean_leave_at_final_cf_check);
+		UT_RUN(test_v2_failure_worker_without_fence_never_changes_root);
 		UT_RUN(test_v2_failure_open_invalidates_old_tail_and_keeps_other_threads);
 		UT_RUN(test_v2_failure_tail_publishes_real_input_not_terminal);
 		UT_RUN(test_v2_failure_input_preserves_fpw_was_off_history);
@@ -27581,7 +28016,7 @@ main(int argc, char **argv)
 		UT_DONE();
 		return ut_failed_count ? 1 : 0;
 	}
-	UT_PLAN(660);
+	UT_PLAN(668 + CONTROL_OPEN_DUTY_TESTS);
 	UT_RUN(test_bootstrap4_actual_files_and_complete_history);
 	UT_RUN(test_bootstrap4_composer_metadata_and_alias_preserve_full_identity);
 	UT_RUN(test_bootstrap4_selected_registry_is_mandatory_and_exact);
@@ -27758,6 +28193,17 @@ main(int argc, char **argv)
 	UT_RUN(test_clean_restart_without_provider_keeps_collective_exit_and_actual_install);
 	UT_RUN(test_clean_restart_without_provider_refuses_missing_exit_formation_and_fence);
 	UT_RUN(test_serving_managed_open_returns_the_physical_token);
+	UT_RUN(test_open_withdrawn_at_old_primary_sync_keeps_recovering);
+	UT_RUN(test_open_same_slot_recovers_at_new_semantic_sequence_before_backup);
+	UT_RUN(test_checkpointer_publishes_first_managed_open_and_resumes_exact_pair);
+#ifdef TEST_CONTROL_ROOT_SERVING_TABLE
+	UT_RUN(test_lmon_first_debt_open_from_empty_pending);
+	UT_RUN(test_lmon_recovers_original_slot_after_landed_withdrawal);
+	UT_RUN(test_checkpointer_idle_duty_uses_ordinary_cf_and_releases_it_before_return);
+	UT_RUN(test_checkpointer_observes_only_terminal_debt_before_service);
+	UT_RUN(test_checkpointer_checks_committed_debt_member_anchors_before_open);
+	UT_RUN(test_checkpointer_opens_committed_debt_with_exact_registry_successor);
+#endif
 	UT_RUN(test_recovered_open_stage_requires_the_complete_before_cut);
 	UT_RUN(test_serving_staged_registry_leaves_recovering_root_selected);
 	UT_RUN(test_serving_exact_first_managed_open);
@@ -28069,6 +28515,10 @@ main(int argc, char **argv)
 	UT_RUN(test_lifecycle_frozen_shape_matrix);
 	UT_RUN(test_initial_migration_requires_lineage_one);
 	UT_RUN(test_unconfirmed_release_returns_no_authority);
+	UT_RUN(test_node0_close_backup_create_and_sync_failures);
+	UT_RUN(test_node0_close_requires_current_cf_through_publication);
+	UT_RUN(test_node0_close_requires_enabled_fsync);
+	UT_RUN(test_node0_close_finishes_visible_rename_under_cf);
 	UT_RUN(test_primary_rename_failure_is_not_success);
 	UT_RUN(test_reserved_bytes_and_symlink_fail_closed);
 	UT_RUN(test_history_exact_empty_and_full_set_preserves_inputs);
@@ -28207,6 +28657,7 @@ main(int argc, char **argv)
 	UT_RUN(test_runtime_v3_worker_window_consumes_its_sealed_authority_not_legacy_projection);
 	UT_RUN(test_runtime_v3_failure_worker_entry_establishes_resource_owner);
 	UT_RUN(test_v2_failure_input_preserves_fpw_was_off_history);
+	UT_RUN(test_v2_failure_open_rejects_clean_leave_at_final_cf_check);
 	UT_RUN(test_v2_failure_open_refuses_unproven_owners);
 	UT_RUN(test_v2_failure_tail_refuses_unproven_or_borrowed_owners);
 	UT_RUN(test_v2_failure_tail_rechecks_root_fence_serial_and_wal);

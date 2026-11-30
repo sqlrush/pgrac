@@ -194,6 +194,44 @@ UT_TEST(debt_wire_refuses_incomplete_basis_duplicate_key_and_unknown_tt)
 	UT_ASSERT(w == NULL);
 	debt_fixture_end();
 }
+/* Each relmap copy must be registered for this source and its entire cut.
+ * A reservation alone identifies a birth but does not register any pages. */
+UT_TEST(debt_prepare_requires_original_full_wal_and_registered_copy_ranges)
+{
+	for (unsigned fault = 0; fault <= 6; ++fault) {
+		ControlDebtWireImageV1 *w = NULL;
+		debt_fixture(1);
+		files[0].first_page = files[1].first_page = 17;
+		files[0].page_count = files[1].page_count = 3;
+		debt_entries[0].entry.first_page = 17;
+		debt_entries[0].entry.page_count = 3;
+		if (fault == 1) ++debt_entries[0].entry.retain_start;
+		if (fault == 2) --debt_entries[0].entry.retain_end;
+		if (fault == 3) --debt_entries[0].entry.page_count;
+		if (fault == 4) ++files[1].first_page;
+		if (fault == 5) ++intervals[1][0].redo_start;
+		if (fault == 6) {
+			debt_reserved[0].expected = files[0].identity;
+			debt_reserved[0].expected.database_oid = 77;
+			debt_reserved[0].expected.tablespace_oid = 1663;
+			debt_entries[0].entry.namespace_id = 77;
+			debt_entries[0].pin.key.identity.shared = false;
+			debt_entries[0].pin.key.identity.dbid = 77;
+			debt_entries[0].entry.file = debt_reserved[0].expected;
+		}
+		free(debt_original);
+		UT_ASSERT(cluster_recovery_registry_size_v3(&debt_registry, DEBT_TEST_BUDGET, &debt_original_bytes));
+		debt_original = malloc(debt_original_bytes);
+		UT_ASSERT(debt_original && cluster_recovery_registry_encode_v3(&debt_registry,
+			debt_original, debt_original_bytes, debt_original_ref));
+		debt_batches[0].basis = debt_original;
+		debt_batches[0].basis_bytes = debt_original_bytes;
+		memcpy(debt_batches[0].basis_ref, debt_original_ref, 128);
+		UT_ASSERT_EQ(debt_encode(&w, 1), fault == 0);
+		control_debt_wire_destroy_v1(&w);
+		debt_fixture_end();
+	}
+}
 UT_TEST(debt_wire_damage_prefix_and_source_drift_refuse_whole_batch)
 {
 	ControlDebtWireImageV1 *w = NULL;
@@ -353,11 +391,12 @@ UT_TEST(debt_wire_preserves_original_zero_membership_epoch)
 #endif
 int DEBT_WIRE_TEST_MAIN(void)
 {
-	UT_PLAN(10);
+	UT_PLAN(11);
 	UT_RUN(debt_wire_pages_are_not_a_batch_cap);
 	UT_RUN(debt_wire_complete_multiple_batches_and_full_tt);
 	UT_RUN(debt_wire_whole_budget_overflow_and_aliases);
 	UT_RUN(debt_wire_refuses_incomplete_basis_duplicate_key_and_unknown_tt);
+	UT_RUN(debt_prepare_requires_original_full_wal_and_registered_copy_ranges);
 	UT_RUN(debt_wire_damage_prefix_and_source_drift_refuse_whole_batch);
 	UT_RUN(debt_wire_resigned_semantic_damage_still_refuses);
 	UT_RUN(debt_wire_resealed_state_zero_padding_and_partition_refuse);

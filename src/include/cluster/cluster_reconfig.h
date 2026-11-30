@@ -588,6 +588,11 @@ typedef enum ClusterServingFormationResult {
 extern ClusterServingFormationResult cluster_reconfig_capture_serving_formation_v1(
 	uint16 origin_thread, const struct ClusterQvotecAdmissionCheck *admission,
 	struct ClusterFormationSnapshotV1 *out, bool *snapshot_valid, const char **predicate);
+/* Check the same committed cohort for a cold Startup CF wait. The startup
+ * writer can still be waiting for its local join to finish. */
+extern ClusterServingFormationResult cluster_reconfig_capture_startup_cf_formation_v1(
+	uint16 origin_thread, const struct ClusterQvotecAdmissionCheck *admission,
+	struct ClusterFormationSnapshotV1 *out, bool *snapshot_valid, const char **predicate);
 
 
 /* ============================================================
@@ -603,6 +608,9 @@ extern ClusterServingFormationResult cluster_reconfig_capture_serving_formation_
  * can be wired in Step 2 D3 without dangling symbol).
  */
 extern void cluster_reconfig_lmon_tick(void);
+#ifdef USE_PGRAC_CLUSTER
+extern void cluster_reconfig_offpath_rejoin_tick(void);
+#endif
 
 /*
  * Step 2 P1.3 (a): every in_quorum survivor (NOT just coordinator)

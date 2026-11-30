@@ -5,7 +5,6 @@
 #undef main
 #include "storage/fd.h"
 
-bool enableFsync = true;
 static unsigned pair_syncs, pair_fail_sync, pair_closes, pair_fail_close;
 
 static int

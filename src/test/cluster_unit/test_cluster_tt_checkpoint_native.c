@@ -17,6 +17,10 @@ int checkpoint_cuts_fixture_main(void);
 #include "catalog/pg_tablespace_d.h"
 #include "cluster/cluster_space_storage.h"
 #include "cluster/cluster_xnode_profile.h"
+#include "cluster/cluster_relmap_retention_runtime.h"
+/* These native transaction fixtures have no live relmap retention owner. */
+void cluster_relmap_retention_runtime_terminal_tt_probe_v2(TransactionId xid) { (void)xid; }
+
 #include "replication/origin.h"
 #include "utils/inval.h"
 

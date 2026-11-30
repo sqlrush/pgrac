@@ -51,9 +51,17 @@ typedef struct ClusterRelmapRetentionPin {
 	ClusterCanonicalTxnBinding binding;
 	bool occupied;
 	bool has_tt_binding;
+	/* Volatile evidence from the original top-level terminal TT probe only. */
+	bool terminal_no_tt;
 	/* Set BEFORE a pending file write can start; ERROR cannot cancel it. */
 	bool may_be_staged;
 } ClusterRelmapRetentionPin;
+
+typedef struct ClusterRelmapDebtOwnerV2 {
+	uint64 generation;
+	bool has_binding;
+	ClusterCanonicalTxnBinding binding;
+} ClusterRelmapDebtOwnerV2;
 
 typedef struct ClusterRelmapRetentionTruncate {
 	uint64 generation;
@@ -153,6 +161,8 @@ extern ClusterRelmapRetentionResult cluster_relmap_retention_prepare_capture(
 extern ClusterRelmapRetentionResult cluster_relmap_retention_prepare_matches(
 	const ClusterRelmapRetentionDirectory *directory, const ClusterRelmapRetentionKey *key,
 	const ClusterRelmapRetentionSnapshot *snapshot, bool staged, uint64 wal_end);
+extern bool cluster_relmap_retention_debt_owner_v2(
+	const ClusterRelmapRetentionDirectory *, const ClusterRelmapRetentionKey *, XLogRecPtr wal_end, ClusterRelmapDebtOwnerV2 *);
 extern ClusterRelmapRetentionResult cluster_relmap_retention_stage_start(
 	ClusterRelmapRetentionDirectory *directory, const ClusterRelmapRetentionKey *key,
 	uint64 wal_end);

@@ -62,6 +62,9 @@ UT_DEFINE_GLOBALS();
 
 char *cluster_shared_data_dir = NULL;
 bool enableFsync = true;
+/* Dormant managed paths must link, but this legacy fixture never enters them. */
+static LWLockPadded authority_native_locks[NUM_INDIVIDUAL_LWLOCKS];
+LWLockPadded *MainLWLockArray = authority_native_locks;
 
 /* ---- Assert + ereport machinery ---- */
 void
@@ -140,6 +143,7 @@ LWLockHeldByMeInMode(LWLock *lock pg_attribute_unused(), LWLockMode mode pg_attr
 {
 	abort();
 }
+
 
 bool
 cluster_relmap_authority_x_held(void)

@@ -47,6 +47,7 @@
 #include "cluster/cluster_buffer_desc.h" /* PcmState (1.6) */
 #include "cluster/cluster_clean_leave.h"
 #include "cluster/cluster_content_trace.h"
+#include "cluster/cluster_epoch.h"
 #include "cluster/cluster_cssd.h" /* spec-4.7a D4 — ClusterCssdPeerState for stub */
 #include "cluster/cluster_inject.h"
 #include "cluster/cluster_ic_tier1.h"
@@ -524,6 +525,7 @@ cluster_lms_wakeup(int worker_id)
 #define FAKE_PCM_HEADER_BYTES 2097152
 #endif
 #define FAKE_PCM_ENTRY_BYTES 1456
+#define FAKE_PCM_MASTER_STATE_BYTES 51328
 StaticAssertDecl(sizeof(struct StopPcmEntryLayout) == FAKE_PCM_ENTRY_BYTES,
 				 "negative fixture field offsets must match the generated original entry");
 
@@ -553,9 +555,10 @@ cluster_test_pcm_memcmp(const void *left, const void *right, size_t bytes)
 {
 	if (fake_pcm_count_comparisons) {
 		fake_pcm_max_compare_bytes = Max(fake_pcm_max_compare_bytes, bytes);
-		if (bytes == 51504)
+		if (bytes == FAKE_PCM_MASTER_STATE_BYTES)
 			fake_pcm_full_state_compares++;
-		if ((bytes == 304 || bytes == 51504) && fake_pcm_first_master_compare == NULL)
+		if ((bytes == 304 || bytes == FAKE_PCM_MASTER_STATE_BYTES)
+			&& fake_pcm_first_master_compare == NULL)
 			fake_pcm_first_master_compare = left;
 	}
 	return memcmp(left, right, bytes);
@@ -10315,12 +10318,12 @@ UT_TEST(test_resource_x_adapter_head_rebinds_only_before_assert)
 }
 
 static void
-setup_pi_write_master_with_holders(BufferTag tag, uint32 holders)
+setup_pi_write_master_in_pool(BufferTag tag, uint32 holders, int capacity)
 {
 	ResourceXDecodedFrame assertion, settlement;
 	ResourceXDurableProof durable = { 0 };
 	ResourceXMasterSnapshot snapshot;
-	reset_fake_pcm_runtime(4);
+	reset_fake_pcm_runtime(capacity);
 	cluster_node_id = 0;
 	cluster_shared_config = true;
 	pi_receipt_valid = false;
@@ -10379,10 +10382,16 @@ setup_pi_write_master_with_holders(BufferTag tag, uint32 holders)
 	pi_ack_cut = pi_receipt_cut;
 }
 
+static void
+setup_pi_write_master_with_holders(BufferTag tag, uint32 holders)
+{
+	setup_pi_write_master_in_pool(tag, holders, 4);
+}
+
 /* Build a valid local SETTLED directory record, then release its physical
  * N/X state.  The relation-role fixture uses this to prove that terminal
  * history remains directory debt without reopening local work. */
-static void
+static void pg_attribute_unused()
 setup_local_settled_terminal_without_physical(BufferTag tag)
 {
 	ResourceXDecodedFrame assertion, settlement;
@@ -12057,6 +12066,14 @@ UT_TEST(test_resource_x_early_install_notice_is_bookkeeping_until_source_proof)
 		notice.body.install_settlement.terminal_state = RESOURCE_X_SETTLEMENT_TERMINAL_INSTALLED;
 		if (mismatch)
 			notice.body.install_settlement.source_proof_crc32c++;
+		wrong = notice;
+		wrong.common.outcome = RESOURCE_X_OUTCOME_DUPLICATE;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_install_settlement_exact(&wrong, 2, &snapshot),
+					 RESOURCE_X_APPLY_INVALID);
+		wrong = notice;
+		wrong.common.flags = RESOURCE_X_COMMON_FLAG_REMOTE_ADMISSION;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_install_settlement_exact(&wrong, 2, &snapshot),
+					 RESOURCE_X_APPLY_INVALID);
 		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_install_settlement_exact(&notice, 2, &snapshot),
 					 RESOURCE_X_APPLY_APPLIED);
 		UT_ASSERT_EQ(snapshot.phase, RESOURCE_X_MASTER_WAIT_BLOCKERS);
@@ -16528,11 +16545,13 @@ UT_TEST(test_resource_x_remote_terminal_settles_o1_once_and_keeps_first_times)
 	ResourceXAcquisitionRef ref;
 	ResourceXBufferActivationProof activation;
 	ResourceXIntentSlot settlement_intent;
+	ResourceXIntentSlot snapshot_intent;
 	ResourceXO1Stats stats;
 	ResourceXO1Stats duplicate_stats;
 	ResourceXTraceEvent trace_rows[8];
 	ResourceXWireReject reject = RESOURCE_X_WIRE_REJECT_NONE;
 	uint8 settlement_payload[RESOURCE_X_PROOF_V1_BYTES];
+	uint8 snapshot_payload[RESOURCE_X_SHORT_V1_BYTES];
 	uint32 examined = 0;
 
 	reset_fake_pcm_runtime(8);
@@ -16573,6 +16592,13 @@ UT_TEST(test_resource_x_remote_terminal_settles_o1_once_and_keeps_first_times)
 	UT_ASSERT_EQ(settlement_intent.destination_node, (uint32)ready_join.grant_source_node);
 	UT_ASSERT_EQ(settlement_intent.kind, RESOURCE_X_WIRE_INSTALL_SETTLEMENT);
 	UT_ASSERT_EQ(settlement_intent.payload_bytes, RESOURCE_X_SHORT_V1_BYTES);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_outbound_intent_snapshot_exact(
+					 &settlement_intent, &snapshot_intent, snapshot_payload, sizeof(snapshot_payload) - 1),
+				 RESOURCE_X_APPLY_STALE);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_outbound_intent_snapshot_exact(
+					 &settlement_intent, &snapshot_intent, snapshot_payload, sizeof(snapshot_payload)),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(memcmp(snapshot_payload, settlement_payload, sizeof(snapshot_payload)), 0);
 	UT_ASSERT(cluster_resource_x_wire_decode(RESOURCE_X_MSG_SETTLEMENT_OR_RELEASE,
 											 settlement_payload, settlement_intent.payload_bytes,
 											 &settlement, &reject));
@@ -17452,6 +17478,46 @@ check_resource_x_source_settlement_drains_only_the_exact_retained_pair(bool dele
 			UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_settlement_receive_snapshot_exact(
 							 &retry_ref, &received, &peer, &peer_generation),
 						 RESOURCE_X_APPLY_APPLIED);
+		}
+		{
+			uint8 expected[RESOURCE_X_PROOF_V1_BYTES], replay[RESOURCE_X_PROOF_V1_BYTES];
+			uint16 expected_bytes, replay_bytes;
+			const Size prefix = offsetof(ResourceXWireCommonV1, outcome);
+			char *stored_crc = NULL;
+			unsigned matches = 0;
+
+			/* The retained sender is normalized before computing the original CRC. */
+			stale = settlement;
+			stale.common.sender_connection_generation = 1;
+			UT_ASSERT(cluster_resource_x_wire_encode(RESOURCE_X_MSG_BLOCK_TO_N, &stale, expected,
+													 sizeof(expected), &expected_bytes, &reject));
+			UT_ASSERT(cluster_resource_x_wire_decode(RESOURCE_X_MSG_BLOCK_TO_N, expected,
+													 expected_bytes, &stale, &reject));
+			UT_ASSERT_EQ(received.common.semantic_crc32c, stale.common.semantic_crc32c);
+			UT_ASSERT(cluster_resource_x_wire_encode(RESOURCE_X_MSG_BLOCK_TO_N, &received, replay,
+													 sizeof(replay), &replay_bytes, &reject));
+			UT_ASSERT_EQ(expected_bytes, sizeof(expected));
+			UT_ASSERT_EQ(replay_bytes, sizeof(replay));
+			UT_ASSERT_EQ(memcmp(expected, replay, sizeof(expected)), 0);
+			UT_ASSERT_EQ(peer, 0);
+			UT_ASSERT_EQ(peer_generation, 61);
+
+			/* A damaged retained CRC must survive expansion and fail decoding. */
+			for (Size off = 0; off + prefix <= fake_pcm_header_requested_size; off++) {
+				if (memcmp(fake_pcm_header.data + off, expected, prefix) == 0) {
+					stored_crc = fake_pcm_header.data + off
+								 + offsetof(ResourceXWireCommonV1, semantic_crc32c);
+					matches++;
+				}
+			}
+			UT_ASSERT_EQ(matches, 1);
+			if (matches == 1) {
+				*stored_crc ^= 1;
+				UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_settlement_receive_snapshot_exact(
+								 &retry_ref, &received, &peer, &peer_generation),
+							 RESOURCE_X_APPLY_STALE);
+				*stored_crc ^= 1;
+			}
 		}
 		UT_ASSERT_EQ(gcs_block_resource_x_source_settlement_ingress(&env, &settlement, 61),
 					 RESOURCE_X_APPLY_BAD_STATE);
@@ -21889,7 +21955,7 @@ UT_TEST(test_inactive_master_body_is_outside_scan_integrity_proof)
 			pcm_scan_retire_fixture(tag);
 		/* Deliberately damage only fixture-owned inactive storage. These
 		 * scans prove registry lifecycle, not inactive-body integrity. */
-		memset(state, 0xa5, 51504);
+		memset(state, 0xa5, FAKE_PCM_MASTER_STATE_BYTES);
 		pcm_comparison_count_begin();
 		UT_ASSERT_EQ(cluster_pcm_lock_ko_relation_scan_v3(locator, 17, 4, &cursor),
 					 CLUSTER_PCM_PI_RELATION_EMPTY);
@@ -21898,7 +21964,7 @@ UT_TEST(test_inactive_master_body_is_outside_scan_integrity_proof)
 		UT_ASSERT_EQ(cursor, 4);
 		UT_ASSERT(fake_pcm_max_compare_bytes <= 48);
 		UT_ASSERT(fake_pcm_first_master_compare == NULL);
-		memset(state, 0, 51504);
+		memset(state, 0, FAKE_PCM_MASTER_STATE_BYTES);
 	}
 	cluster_shared_config = false;
 #endif
@@ -21907,7 +21973,7 @@ UT_TEST(test_inactive_master_body_is_outside_scan_integrity_proof)
 UT_TEST(test_retirement_establishes_and_checks_zero_inactive_body)
 {
 #ifdef USE_ASSERT_CHECKING
-	static const unsigned char zero[51504];
+	static const unsigned char zero[FAKE_PCM_MASTER_STATE_BYTES];
 #endif
 	pi_relation_scan_setup();
 	pcm_comparison_count_begin();

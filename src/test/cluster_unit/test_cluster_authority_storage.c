@@ -640,11 +640,18 @@ UT_TEST(resource_x_cssd_busy_yields_before_admission_and_never_hides_loss)
 /* Only the surrounding request is a fixture: reaching true represents the
  * first slot/send action. A pending observation must return to the existing
  * exact reservation abort/rearm owner before either action is possible. */
+bool
+cluster_semantic_survivor_reference_current(uint64 epoch)
+{
+	abort(); /* This caller never borrows a first-fill source. */
+}
+
 static bool
 authority_requester_gate(bool *out_retry_denied)
 {
 	/* This admission fixture covers the original non-first-fill caller. */
-	const ClusterPcmReadSource *source = NULL;
+	ClusterPcmReadSource *source = NULL;
+	uint64 source_epoch = 0;
 
 	*out_retry_denied = false;
 #include "test_cluster_gcs_serving_gate.inc"

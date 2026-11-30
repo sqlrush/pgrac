@@ -2092,8 +2092,13 @@ RecordTransactionCommit(
 	 * and is exercised by D10 L2 TAP via the self_consumer_hit counter.
 	 */
 #ifdef USE_PGRAC_CLUSTER
-	if (markXidCommitted && cluster_storage_mode_enabled() && cluster_tt_local_has_binding(xid))
-		cluster_tt_local_record_commit(xid, tt_commit_scn);
+	if (markXidCommitted && cluster_storage_mode_enabled())
+	{
+		if (cluster_tt_local_has_binding(xid))
+			cluster_tt_local_record_commit(xid, tt_commit_scn);
+		else
+			cluster_relmap_retention_runtime_terminal_tt_probe_v2(xid);
+	}
 #endif
 
 	/*
@@ -2487,11 +2492,16 @@ RecordTransactionAbort(bool isSubXact)
 	 * spec-3.1 (§1.3 #10 SUBTRANS cross-node sync defer to later spec).
 	 */
 #ifdef USE_PGRAC_CLUSTER
-	if (!isSubXact && cluster_storage_mode_enabled() && cluster_tt_local_has_binding(xid))
+	if (!isSubXact && cluster_storage_mode_enabled())
 	{
-		cluster_xact_trace_cleanup("tt_local_abort_enter");
-		cluster_tt_local_record_abort(xid);
-		cluster_xact_trace_cleanup("tt_local_abort_done");
+		if (cluster_tt_local_has_binding(xid))
+		{
+			cluster_xact_trace_cleanup("tt_local_abort_enter");
+			cluster_tt_local_record_abort(xid);
+			cluster_xact_trace_cleanup("tt_local_abort_done");
+		}
+		else
+			cluster_relmap_retention_runtime_terminal_tt_probe_v2(xid);
 	}
 #endif
 

@@ -10,6 +10,10 @@
 #include "test_cluster_pi_empty_batch_fixture.h"
 #include "storage/spin.h"
 
+#include "cluster/cluster_control_recovered_open.h"
+/* These ordinary job loops have no recovered OPEN duty. */
+void cluster_control_root_recovered_open_poll_v4(void) {}
+
 static unsigned loop_interrupts, loop_resets;
 static void (*ack_during_reset)(void);
 

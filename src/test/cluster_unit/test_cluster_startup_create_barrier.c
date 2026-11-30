@@ -143,6 +143,13 @@ int errdetail(const char *format, ...) { (void)format; return 0; }
 int errdetail_log(const char *format, ...) { (void)format; return 0; }
 int errhint(const char *format, ...) { (void)format; return 0; }
 #define pstrdup strdup
+/* This isolated phase has never acquired the recovery namespace lock. */
+static void
+cluster_recovery_relmap_release(int code, Datum arg)
+{
+	UT_ASSERT(code == 0 && arg == (Datum)0);
+}
+
 #include "test_cluster_startup_create_fail_body.inc"
 #undef pstrdup
 

@@ -19,7 +19,7 @@ cold_original_terminal_payload(bool aborted, uint16 thread, uint8 *out)
 	TimestampTz timestamp = 123;
 	xl_xact_xinfo info = { .xinfo = XACT_XINFO_HAS_SCN };
 	xl_xact_scn scn = { .scn = 12345 };
-	xl_xact_tt_commit tt = { .segment_id = 1,
+	xl_xact_tt_commit tt = { .segment_id = (thread - 1) * CLUSTER_UNDO_SEGS_PER_INSTANCE + 1,
 							 .segment_generation = 11,
 							 .xid = 99,
 							 .slot_offset = 4,
@@ -94,9 +94,15 @@ cold_original_scope_setup(void)
 		return;
 	input.plan = cold_original_plan;
 	UT_ASSERT(cold_original_cohort_bind(cold_original_plan, &input.source));
+	/* Declared updates need the database bound during feed. The second bind
+	 * below still checks the completed set of captured operations. */
+	if (cold_original_feed != NULL)
+		UT_ASSERT(rf_side_online_plan_bind_database_v1(cold_original_plan,
+													  input.source.claim.database_incarnation));
 	/* Use the held execution ROOT reader; pass-1 pins may not be reacquired. */
 	UT_ASSERT_EQ(cluster_control_root_recovery_visit(&execution_root, &execution_token,
-													 relmap_retained_side_feed, &feed, &observed),
+													 cold_original_feed ? cold_original_feed : relmap_retained_side_feed,
+												 &feed, &observed),
 				 CLUSTER_CONTROL_ROOT_OK_PRIMARY);
 	UT_ASSERT_EQ(observed.complete_end, input.cut.scan_end_exclusive);
 	UT_ASSERT(rf_side_online_plan_bind_database_v1(cold_original_plan,

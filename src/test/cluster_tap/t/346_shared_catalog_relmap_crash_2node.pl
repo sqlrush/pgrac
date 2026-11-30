@@ -124,6 +124,7 @@ autovacuum = off
 cluster.shared_storage_backend = cluster_fs
 cluster.shared_data_dir = '$shared_root'
 cluster.smgr_user_relations = on
+fsync = on
 cluster.controlfile_shared_authority = on
 cluster.shared_catalog = on
 cluster.merged_recovery = on

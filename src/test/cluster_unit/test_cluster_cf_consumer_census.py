@@ -18,6 +18,14 @@ API = r"cluster_cf_lock(?:_poll(?:_owned)?)?"
 # Public source identities for existing caller boundaries, independent of lines.
 EXPECTED_CALLS = [
     (
+        'src/backend/cluster/cluster_control_root.c',
+        'cluster_control_root_recovered_open_poll_v4', 'cluster_cf_lock',
+    ),
+    (
+        'src/backend/cluster/cluster_cold_recovery_startup.c',
+        'cold_relmap_registry_current', 'cluster_cf_lock',
+    ),
+    (
         'src/backend/access/transam/xlog.c',
         'ClusterCheckpointV3Prepare', 'cluster_cf_lock',
     ),
@@ -39,7 +47,7 @@ EXPECTED_CALLS = [
     ),
     (
         'src/backend/cluster/cluster_control_root.c',
-        'cluster_control_root_v3_serving_poll', 'cluster_cf_lock_poll_owned',
+        'cluster_control_root_serving_poll_owner_wait', 'cluster_cf_lock_poll_owned',
     ),
     (
         'src/backend/cluster/cluster_control_root.c',
@@ -124,6 +132,18 @@ EXPECTED_CALLS = [
 ]
 UNCHANGED_CALLERS = {
     (
+        'src/backend/cluster/cluster_control_root.c',
+        'cluster_control_root_serving_poll_owner_wait',
+    ): '32b4e345269730fb6c561099acc7c3f9543a488db8ed52ef4f6b2cb9e2a34e66',
+    (
+        'src/backend/cluster/cluster_control_root.c',
+        'cluster_control_root_recovered_open_poll_v4',
+    ): 'c015db4a4674e5089b598e24466b22cd8b19de6d9158fb1ab94245d4c0844e57',
+    (
+        'src/backend/cluster/cluster_cold_recovery_startup.c',
+        'cold_relmap_registry_current',
+    ): '1b9c2228161b57ead1a4d9af3cac4ae996704542207ac5d98710895a9d63fd3d',
+    (
         'src/backend/access/transam/xlog.c',
         'CreateCheckPoint',
     ): '0ffde1dcc0237593eee5b3924df7703c2dbd4e3fca355fb9096375aec312dffb',
@@ -138,7 +158,7 @@ UNCHANGED_CALLERS = {
     (
         'src/backend/cluster/cluster_control_root.c',
         'cluster_control_root_v3_serving_poll',
-    ): 'f2dd936c1cf0331b2dedd18b73f06df10c83ffbd5384078fbad7280e2591b55b',
+    ): 'bc886355b77966859319688b28cf5653124c8066536b8bb47ceca6254b16b6fc',
     (
         'src/backend/cluster/cluster_control_root.c',
         'cluster_control_root_v3_terminal_history_blocked',

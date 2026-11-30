@@ -103,6 +103,7 @@ enroll_binding(ClusterRelmapRetentionDirectory *directory, uint64 full,
 		if (pin->occupied && pin->key.top_full_xid == full) {
 			pin->binding = *binding;
 			pin->has_tt_binding = true;
+			pin->terminal_no_tt = false;
 		}
 	}
 }
@@ -190,6 +191,7 @@ add_pin(ClusterRelmapRetentionDirectory *directory, const ClusterRelmapRetention
 	free_pin->wal_end = wal_end;
 	memset(&free_pin->binding, 0, sizeof(free_pin->binding));
 	free_pin->has_tt_binding = false;
+	free_pin->terminal_no_tt = false;
 	free_pin->may_be_staged = restoring;
 	free_pin->occupied = true;
 	return CLUSTER_RELMAP_RETENTION_OK;
@@ -390,6 +392,32 @@ snapshot_overlaps(const void *a, Size a_size, const void *b, Size b_size)
 	if (a == NULL || b == NULL)
 		return false;
 	return x <= y ? y - x < a_size : x - y < b_size;
+}
+
+/* Called with the normal directory lock. A restored or never-probed pin is
+ * unresolved even when its binding bytes happen to be zero. */
+bool
+cluster_relmap_retention_debt_owner_v2(const ClusterRelmapRetentionDirectory *directory,
+	const ClusterRelmapRetentionKey *key, XLogRecPtr wal_end, ClusterRelmapDebtOwnerV2 *out)
+{
+	const ClusterRelmapRetentionPin *pin;
+	ClusterRelmapDebtOwnerV2 owner = {0};
+
+	if (!directory || !out || !directory->generation || directory->generation == UINT64_MAX
+		|| directory->state != CLUSTER_RELMAP_RETENTION_COMPLETE
+		|| snapshot_overlaps(out, sizeof(*out), directory, sizeof(*directory))
+		|| snapshot_overlaps(out, sizeof(*out), key, sizeof(*key))
+		|| prepare_pin(directory, key, &pin) != CLUSTER_RELMAP_RETENTION_OK
+		|| !wal_end || (pin->may_be_staged ? pin->wal_end != wal_end : pin->wal_end != 0)
+		|| pin->has_tt_binding == pin->terminal_no_tt
+		|| (pin->terminal_no_tt && !same_binding(&pin->binding, &owner.binding)))
+		return false;
+	owner.generation = directory->generation;
+	owner.has_binding = pin->has_tt_binding;
+	if (owner.has_binding)
+		owner.binding = pin->binding;
+	*out = owner;
+	return true;
 }
 
 ClusterRelmapRetentionResult
@@ -669,47 +697,88 @@ recovery_flag_at(ClusterRelmapRecoveryPins *pins, uint32 index, bool staged)
 
 /* Recovery custody is deliberately independent of the ordinary directory FSM.
  * The original coordinator authenticates source/cut/full batch, not this core. */
+static uint32
+recovery_pin_index(const ClusterRelmapRecoveryPins *pins, const ClusterRelmapV2Image *image)
+{
+	uint32 match = UINT32_MAX;
+
+	if (pins == NULL || image == NULL || pins->state != CLUSTER_RELMAP_RETENTION_BUILDING
+		|| !pins->restored || pins->transferred || pins->count != pins->expected
+		|| !recovery_segments_valid(pins))
+		return UINT32_MAX;
+	for (uint32 i = 0; i < pins->count; ++i) {
+		if (memcmp(recovery_image_at(pins, i), image, sizeof(*image)) != 0)
+			continue;
+		if (match != UINT32_MAX)
+			return UINT32_MAX;
+		match = i;
+	}
+	return match;
+}
+
 bool
 cluster_relmap_recovery_check(const ClusterRelmapRecoveryPins *pins,
 	const ClusterRelmapV2Image *image)
 {
-	unsigned found = 0;
-	if (pins == NULL || image == NULL || pins->state != CLUSTER_RELMAP_RETENTION_BUILDING
-		|| !pins->restored || pins->transferred || pins->expected == 0
-		|| pins->count != pins->expected || !recovery_segments_valid(pins))
+	return recovery_pin_index(pins, image) != UINT32_MAX;
+}
+
+/* A deferred physical cut must retain the original unattempted pin. A
+ * half-finished attempt satisfies neither the staged nor the deferred case. */
+static bool
+recovery_stage_matches(const ClusterRelmapRecoveryPins *pins,
+	const ClusterRelmapV2Image *image, bool staged)
+{
+	uint32 index = recovery_pin_index(pins, image);
+	const ClusterRelmapRecoverySegment *segment;
+
+	if (index == UINT32_MAX)
 		return false;
-	for (uint32 i = 0; i < pins->count; ++i)
-		if (memcmp(recovery_image_at(pins, i), image, sizeof(*image)) == 0)
-			++found;
-	return found == 1;
+	if (index < CLUSTER_RELMAP_RECOVERY_SEGMENT_ITEMS)
+		return pins->attempted[index] == staged && pins->staged[index] == staged;
+	segment = recovery_segment_at(pins, index);
+	index %= CLUSTER_RELMAP_RECOVERY_SEGMENT_ITEMS;
+	return segment->attempted[index] == staged && segment->staged[index] == staged;
+}
+
+bool
+cluster_relmap_recovery_check_unattempted(const ClusterRelmapRecoveryPins *pins,
+	const ClusterRelmapV2Image *image)
+{
+	return recovery_stage_matches(pins, image, false);
+}
+
+bool
+cluster_relmap_recovery_check_staged(const ClusterRelmapRecoveryPins *pins,
+	const ClusterRelmapV2Image *image)
+{
+	return recovery_stage_matches(pins, image, true);
 }
 
 bool
 cluster_relmap_recovery_stage_start(ClusterRelmapRecoveryPins *pins,
 	const ClusterRelmapV2Image *image)
 {
-	if (!cluster_relmap_recovery_check(pins, image)) return false;
-	for (uint32 i = 0; i < pins->count; ++i)
-		if (memcmp(recovery_image_at(pins, i), image, sizeof(*image)) == 0) {
-			if (*recovery_flag_at(pins, i, false)) return false;
-			*recovery_flag_at(pins, i, false) = true; /* Before the first fallible file call. */
-			return true;
-		}
-	return false;
+	uint32 index = recovery_pin_index(pins, image);
+
+	if (index == UINT32_MAX || *recovery_flag_at(pins, index, false)
+		|| *recovery_flag_at(pins, index, true))
+		return false;
+	*recovery_flag_at(pins, index, false) = true; /* Before the first fallible file call. */
+	return true;
 }
 
 bool
 cluster_relmap_recovery_stage_finish(ClusterRelmapRecoveryPins *pins,
 	const ClusterRelmapV2Image *image)
 {
-	if (!cluster_relmap_recovery_check(pins, image)) return false;
-	for (uint32 i = 0; i < pins->count; ++i)
-		if (memcmp(recovery_image_at(pins, i), image, sizeof(*image)) == 0) {
-			if (!*recovery_flag_at(pins, i, false) || *recovery_flag_at(pins, i, true)) return false;
-			*recovery_flag_at(pins, i, true) = true; /* Only after pair readback AND close. */
-			return true;
-		}
-	return false;
+	uint32 index = recovery_pin_index(pins, image);
+
+	if (index == UINT32_MAX || !*recovery_flag_at(pins, index, false)
+		|| *recovery_flag_at(pins, index, true))
+		return false;
+	*recovery_flag_at(pins, index, true) = true; /* Only after pair readback AND close. */
+	return true;
 }
 
 bool
@@ -731,7 +800,7 @@ cluster_relmap_recovery_transfer(ClusterRelmapRecoveryPins *pins,
 		keys[i] = (ClusterRelmapRetentionKey){image->identity, image->pending_generation,
 			owner->node, owner->top_full_xid, owner->membership_epoch,
 			owner->admitted_incarnation, owner->boot_incarnation};
-		if (!cluster_relmap_recovery_check(pins, image) || !*recovery_flag_at(pins, i, false) || !*recovery_flag_at(pins, i, true)
+		if (!cluster_relmap_recovery_check_staged(pins, image)
 			|| dir == NULL
 			|| snapshot_overlaps(pins, sizeof(*pins), dir, sizeof(*dir))
 			|| snapshot_overlaps(targets, (Size)count * sizeof(*targets), dir, sizeof(*dir))

@@ -22,6 +22,9 @@
 #define ShmemInitStruct retained_grd_shmem
 #define ShmemInitHash retained_grd_hash
 #define hash_get_num_entries retained_grd_hash_count
+#define hash_seq_init retained_grd_seq_init
+#define hash_seq_search retained_grd_seq_search
+#define errstart retained_grd_errstart
 #define cluster_grd_outbound_enqueue_backend_request retained_grd_enqueue
 #define cluster_grd_outbound_enqueue_cleanup_release retained_grd_cleanup_enqueue
 #define cluster_grd_redeclare_all_registered retained_grd_redeclare
@@ -36,6 +39,9 @@
 #undef ShmemInitStruct
 #undef ShmemInitHash
 #undef hash_get_num_entries
+#undef hash_seq_init
+#undef hash_seq_search
+#undef errstart
 #undef cluster_grd_outbound_enqueue_backend_request
 #undef cluster_grd_outbound_enqueue_cleanup_release
 #undef cluster_grd_redeclare_all_registered
@@ -68,6 +74,7 @@
 #include "cluster/cluster_wal_retention.h"
 #include "cluster/cluster_advisory.h"
 #include "cluster/cluster_xnode_profile.h"
+#include "portability/instr_time.h"
 #include "storage/proc.h"
 #include "storage/ipc.h"
 #include "storage/latch.h"
@@ -170,7 +177,14 @@ typedef enum HandoffFault {
 	HW_DEADLOCK_PENDING,
 	HW_RETRANSMIT_REFUSED,
 	HW_FIRST_ENQUEUE_REFUSED,
-	HW_IDENTITY_MISMATCH
+	HW_IDENTITY_MISMATCH,
+	TX_DELAYED_GRANT_AFTER_REFUSAL,
+	TX_RETRANSMIT_RING_RECOVERS,
+	TX_DEADLOCK_AFTER_REFUSAL,
+	TX_EPOCH_AFTER_REFUSAL,
+	TX_ROUTE_AFTER_REFUSAL,
+	TX_WALL_FORWARD,
+	TX_WALL_BACKWARD
 } HandoffFault;
 
 static HandoffFault fault;
@@ -291,6 +305,28 @@ static bool hw_error_after_wait_release;
 static bool hw_local_case;
 static GesReplyPayload actual_reply;
 static ClusterICEnvelope actual_envelope;
+static int starvation_observations;
+static int warning_count;
+static int64 hw_monotonic_ms = 1000;
+
+int hw_handoff_clock_gettime(clockid_t id, struct timespec *tp);
+int
+hw_handoff_clock_gettime(clockid_t id, struct timespec *tp)
+{
+	HW_CHECK(id == PG_INSTR_CLOCK || id == CLOCK_MONOTONIC);
+	tp->tv_sec = hw_monotonic_ms / 1000;
+	tp->tv_nsec = (hw_monotonic_ms % 1000) * 1000000;
+	return 0;
+}
+
+bool errstart(int elevel, const char *domain);
+bool
+errstart(int elevel, const char *domain)
+{
+	if (elevel == WARNING)
+		warning_count++;
+	return retained_grd_errstart(elevel, domain);
+}
 
 int
 errcode(int code)
@@ -435,6 +471,29 @@ hash_get_num_entries(HTAB *hash)
 	return n;
 }
 
+void
+hash_seq_init(HASH_SEQ_STATUS *scan, HTAB *hash)
+{
+	scan->hashp = hash;
+	scan->curBucket = 0;
+	if (hash != (HTAB *)&reply_hash_token)
+		retained_grd_seq_init(scan, hash);
+}
+
+void *
+hash_seq_search(HASH_SEQ_STATUS *scan)
+{
+	if (scan->hashp != (HTAB *)&reply_hash_token)
+		return retained_grd_seq_search(scan);
+	while (scan->curBucket < lengthof(reply_slots)) {
+		unsigned i = scan->curBucket++;
+
+		if (reply_used[i])
+			return &reply_slots[i];
+	}
+	return NULL;
+}
+
 void *
 hash_search(HTAB *hash, const void *key, HASHACTION action, bool *found)
 {
@@ -496,6 +555,17 @@ ConditionVariableTimedSleep(ConditionVariable *cv, long ms, uint32 event)
 	hw_wait_cv = cv;
 	(void)event;
 	cooperative_sleeps++;
+	if (fault == TX_ROUTE_AFTER_REFUSAL && request_sent == 2
+		&& mock_lms_shard_master_generation == 9) {
+		mock_lms_shard_master_generation++;
+		/* No CV signal: the sender must revalidate before the next retry. */
+	}
+	if ((fault == TX_DELAYED_GRANT_AFTER_REFUSAL && request_sent >= 2)
+		|| (fault == TX_WALL_FORWARD && cooperative_sleeps == 2)) {
+		HW_CHECK(cancel_sent == 0 && cleanup_sent == 0);
+		cluster_ges_reply_handler(&actual_envelope, &actual_reply);
+		return false;
+	}
 	if (hw_signal_on_wait != 0 && cooperative_sleeps == 1) {
 		ProcDiePending = hw_signal_on_wait == 1;
 		QueryCancelPending = hw_signal_on_wait >= 2;
@@ -515,7 +585,16 @@ ConditionVariableTimedSleep(ConditionVariable *cv, long ms, uint32 event)
 			ereport(ERROR, (errmsg("injected cancellation after local HW grant")));
 		return false;
 	}
-	ut_mock_now += ms * 1000;
+	hw_monotonic_ms += ms;
+	if (fault == TX_WALL_BACKWARD) {
+		/* Step the wall clock back on the first tick, then leave it frozen. */
+		if (cooperative_sleeps == 1)
+			ut_mock_now -= 60000000;
+	} else {
+		ut_mock_now += ms * 1000;
+		if (fault == TX_WALL_FORWARD && cooperative_sleeps == 1)
+			ut_mock_now += 60000000;
+	}
 	return true;
 }
 
@@ -536,7 +615,12 @@ cluster_lmd_cancel_wait_edge(void)
 bool
 cluster_cancel_token_consume(void)
 {
-	return fault == HW_DEADLOCK_PENDING;
+	return fault == HW_DEADLOCK_PENDING
+		   || (fault == TX_DEADLOCK_AFTER_REFUSAL && request_sent >= 2)
+		   /* Bound broken waits with a distinguishable verdict. */
+		   || (fault == TX_WALL_BACKWARD && cooperative_sleeps > 12)
+		   || ((fault == TX_EPOCH_AFTER_REFUSAL || fault == TX_ROUTE_AFTER_REFUSAL)
+			   && request_sent >= 3);
 }
 bool
 cluster_extend_liveness_is_sole_native(void)
@@ -545,7 +629,9 @@ cluster_extend_liveness_is_sole_native(void)
 }
 void
 cluster_lms_inc_priority_starvation_observed(void)
-{}
+{
+	starvation_observations++;
+}
 
 /* Formation is an explicit fixture precondition, not tested by this probe.
  * Recovery, native-probe, convert, cancellation, and cache-eviction paths
@@ -740,8 +826,11 @@ cluster_lms_native_probe_wait_clear(const ClusterResId *r, LOCKMODE mode,
 bool
 cluster_touched_peers_stamp(int32 node, ClusterTouchKind kind)
 {
-	(void)node;
-	(void)kind;
+	if (fault == TX_WALL_BACKWARD && node == 3 && kind == CLUSTER_TOUCH_GES_LOCK) {
+		/* Real elapsed work in S4, before registering or sending the request. */
+		hw_monotonic_ms += 1250;
+		ut_mock_now += 1250000;
+	}
 	return true;
 }
 volatile sig_atomic_t InterruptPending = false;
@@ -1032,7 +1121,18 @@ cluster_grd_outbound_enqueue_backend_request(uint32 destination, const void *pay
 	if (request_sent > 0) {
 		HW_CHECK(memcmp(&master_request, payload, length) == 0);
 		request_sent++;
-		return fault != HW_RETRANSMIT_REFUSED;
+		if (fault == TX_EPOCH_AFTER_REFUSAL && request_sent == 2)
+			ut_mock_epoch++;
+		if (fault == TX_RETRANSMIT_RING_RECOVERS && request_sent == 3) {
+			HW_CHECK(cancel_sent == 0 && cleanup_sent == 0);
+			UT_ASSERT_EQ(starvation_observations, 0);
+			UT_ASSERT_EQ(warning_count, 0);
+			cluster_ges_reply_handler(&actual_envelope, &actual_reply);
+			return true;
+		}
+		return fault != HW_RETRANSMIT_REFUSED && fault != TX_RETRANSMIT_RING_RECOVERS
+			   && fault != TX_DELAYED_GRANT_AFTER_REFUSAL && fault != TX_DEADLOCK_AFTER_REFUSAL
+			   && fault != TX_EPOCH_AFTER_REFUSAL && fault != TX_ROUTE_AFTER_REFUSAL;
 	}
 	memcpy(&master_request, payload, length);
 	HW_CHECK(master_request.opcode
@@ -1105,7 +1205,10 @@ cluster_grd_outbound_enqueue_backend_request(uint32 destination, const void *pay
 	if (fault == HW_S4_ERROR_PENDING)
 		ereport(ERROR, (errmsg("injected enqueue failure after accepted REQUEST")));
 	if (fault == HW_TIMEOUT_PENDING || fault == HW_DEADLOCK_PENDING
-		|| fault == HW_RETRANSMIT_REFUSED)
+		|| fault == HW_RETRANSMIT_REFUSED || fault == TX_DELAYED_GRANT_AFTER_REFUSAL
+		|| fault == TX_RETRANSMIT_RING_RECOVERS || fault == TX_DEADLOCK_AFTER_REFUSAL
+		|| fault == TX_EPOCH_AFTER_REFUSAL || fault == TX_ROUTE_AFTER_REFUSAL
+		|| fault == TX_WALL_FORWARD || fault == TX_WALL_BACKWARD)
 		return true;
 	if (fault == HW_NON_GRANT_NONE)
 		packet.reply.reject_reason = GES_REJECT_REASON_NONE;
@@ -1196,6 +1299,7 @@ setup_case(ClusterLockAcquireRequest *req, bool sibling)
 			cluster_grd_try_reserve(&req->resid, &other, req->lockmode, 1, NULL, &generation),
 			CLUSTER_GRD_ENTRY_OK);
 	cleanup_sent = request_sent = invalid_replies_rejected = cancel_sent = 0;
+	starvation_observations = warning_count = 0;
 	ko_sample_calls = ko_accept_calls = 0;
 	local_native_probes = 0;
 	memset(&local_cleanup_release, 0, sizeof(local_cleanup_release));
@@ -1215,16 +1319,27 @@ run_case(bool sibling, HandoffFault selected)
 	volatile ClusterLockAcquireResult s5 = CLUSTER_LOCK_ACQUIRE_FAIL_INTERNAL;
 	volatile bool caught = false;
 	LOCKMODE mode = NoLock;
+	int64 started_ms = hw_monotonic_ms;
 	sigjmp_buf *saved_exception_stack = PG_exception_stack;
 	bool s4_error = selected == HW_S4_ERROR_READY || selected == HW_S4_ERROR_PENDING;
 	bool s5_error = selected == HW_S5_ERROR_PRE || selected == HW_S5_ERROR_POST;
+	bool stale_tx = selected == TX_EPOCH_AFTER_REFUSAL || selected == TX_ROUTE_AFTER_REFUSAL;
 	bool pending = selected == HW_S4_ERROR_PENDING || selected == HW_TIMEOUT_PENDING
-				   || selected == HW_DEADLOCK_PENDING || selected == HW_RETRANSMIT_REFUSED;
+				   || selected == HW_DEADLOCK_PENDING || selected == HW_RETRANSMIT_REFUSED
+				   || selected == TX_DEADLOCK_AFTER_REFUSAL || stale_tx
+				   || selected == TX_WALL_BACKWARD;
+	bool granted = selected == HW_NORMAL || selected == TX_DELAYED_GRANT_AFTER_REFUSAL
+				   || selected == TX_RETRANSMIT_RING_RECOVERS || selected == TX_WALL_FORWARD;
 	bool no_master_grant = selected == HW_REJECT || selected == HW_NON_GRANT_NONE
 						   || selected == HW_FIRST_ENQUEUE_REFUSED;
 
 	fault = selected;
 	setup_case(&req, sibling);
+	cluster_ges_timeout_detail_reset();
+	if (selected == TX_DELAYED_GRANT_AFTER_REFUSAL || stale_tx)
+		req.timeout_ms = -1;
+	if (selected == TX_WALL_FORWARD || selected == TX_WALL_BACKWARD)
+		cooperative_sleeps = 0;
 	if (relation_case && relation_type == LOCKTAG_RELATION) {
 		UT_ASSERT_EQ(cluster_grd_cancel_reservation_by_id(&req.resid, &req.holder),
 			CLUSTER_GRD_ENTRY_OK);
@@ -1266,7 +1381,53 @@ run_case(bool sibling, HandoffFault selected)
 		UT_ASSERT_EQ(ko_accept_calls, selected == HW_NORMAL ? 1 : 0);
 	UT_ASSERT_EQ(caught, s4_error || s5_error);
 	UT_ASSERT_EQ(MyProc->cluster_lmd_wait.active, 0);
-	if (selected == HW_NORMAL) {
+	if (selected == TX_WALL_FORWARD) {
+		UT_ASSERT_EQ(hw_monotonic_ms - started_ms, 100);
+		UT_ASSERT_EQ(cancel_sent, 0);
+		UT_ASSERT_EQ(cluster_ges_timeout_detail_get()->source, CLUSTER_GES_TSRC_NONE);
+	} else if (selected == TX_WALL_BACKWARD) {
+		const ClusterGesTimeoutDetail *detail = cluster_ges_timeout_detail_get();
+
+		UT_ASSERT_EQ(s4, CLUSTER_LOCK_ACQUIRE_FAIL_TIMEOUT);
+		UT_ASSERT_EQ(hw_monotonic_ms - started_ms, 5000);
+		UT_ASSERT_EQ(detail->source, CLUSTER_GES_TSRC_CV_WAIT_TIMEOUT);
+		UT_ASSERT_EQ(detail->elapsed_ms, 5000);
+		UT_ASSERT_EQ(detail->timeout_ms, 5000);
+	} else if (selected == TX_DELAYED_GRANT_AFTER_REFUSAL
+			   || selected == TX_RETRANSMIT_RING_RECOVERS) {
+		UT_ASSERT_EQ(request_sent, selected == TX_RETRANSMIT_RING_RECOVERS ? 3 : 2);
+		UT_ASSERT_EQ(cluster_ges_request_defer_count(),
+					 selected == TX_RETRANSMIT_RING_RECOVERS ? 2 : 1);
+		UT_ASSERT_EQ(cluster_ges_timeout_detail_get()->source, CLUSTER_GES_TSRC_NONE);
+		UT_ASSERT_EQ(cancel_sent, 0);
+		UT_ASSERT_EQ(starvation_observations, selected == TX_RETRANSMIT_RING_RECOVERS);
+		UT_ASSERT_EQ(warning_count, selected == TX_RETRANSMIT_RING_RECOVERS);
+	} else if (stale_tx) {
+		UT_ASSERT_EQ(s4, CLUSTER_LOCK_ACQUIRE_FAIL_STALE_GENERATION);
+		UT_ASSERT_EQ(request_sent, 2);
+		UT_ASSERT_EQ(cluster_ges_timeout_detail_get()->source, CLUSTER_GES_TSRC_NONE);
+	} else if (selected == TX_DEADLOCK_AFTER_REFUSAL) {
+		UT_ASSERT_EQ(s4, CLUSTER_LOCK_ACQUIRE_FAIL_DEADLOCK);
+		UT_ASSERT_EQ(request_sent, 2);
+		UT_ASSERT_EQ(cluster_ges_timeout_detail_get()->source, CLUSTER_GES_TSRC_NONE);
+	} else if (selected == HW_RETRANSMIT_REFUSED || selected == HW_FIRST_ENQUEUE_REFUSED) {
+		const ClusterGesTimeoutDetail *detail = cluster_ges_timeout_detail_get();
+
+		UT_ASSERT_EQ(s4, CLUSTER_LOCK_ACQUIRE_FAIL_TIMEOUT);
+		if (selected == HW_RETRANSMIT_REFUSED && relation_case
+			&& relation_type == LOCKTAG_TRANSACTION && !req.dontwait) {
+			UT_ASSERT_EQ(detail->source, CLUSTER_GES_TSRC_CV_WAIT_TIMEOUT);
+			UT_ASSERT_EQ(detail->elapsed_ms, req.timeout_ms);
+			UT_ASSERT(request_sent > 2 && request_sent < 12);
+			UT_ASSERT_EQ(cluster_ges_request_defer_count(), 1);
+			UT_ASSERT_EQ(starvation_observations, 0);
+			UT_ASSERT_EQ(warning_count, 0);
+		} else {
+			UT_ASSERT_EQ(detail->source, CLUSTER_GES_TSRC_OUTBOUND_RING_FULL);
+			UT_ASSERT_EQ(detail->attempts, selected == HW_FIRST_ENQUEUE_REFUSED ? 0 : 1);
+		}
+	}
+	if (granted) {
 		UT_ASSERT_EQ(s4, CLUSTER_LOCK_ACQUIRE_NEED_PG_NATIVE_LOCK);
 		UT_ASSERT_EQ(s5, CLUSTER_LOCK_ACQUIRE_OK_GRANTED);
 		UT_ASSERT_EQ(cluster_lock_acquire_s5_promote(&req), CLUSTER_LOCK_ACQUIRE_FAIL_INTERNAL);
@@ -1277,19 +1438,26 @@ run_case(bool sibling, HandoffFault selected)
 	if (pending) {
 		GesReplyWaitEntry *entry = cluster_ges_reply_wait_lookup(&req.hw_grant.key);
 		UT_ASSERT(entry != NULL && entry->abandoned);
-		UT_ASSERT_EQ(cancel_sent, 1);
+		UT_ASSERT_EQ(cancel_sent, req.dontwait ? 0 : 1);
 		UT_ASSERT_EQ(cleanup_sent, 0);
-		/* The delayed actual GRANT must trigger the existing orphan release. */
+		/* Same-epoch orphan grants trigger an exact release. After a formation
+		 * change, the old reply fails ingress and the bounded tombstone expires. */
 		cluster_ges_reply_handler(&actual_envelope, &actual_reply);
+		if (selected == TX_EPOCH_AFTER_REFUSAL) {
+			UT_ASSERT_EQ(ut_mock_epoch, 2);
+			UT_ASSERT_EQ(actual_envelope.epoch, 1);
+			HW_CHECK(entry && entry->abandoned && !entry->ready);
+			HW_CHECK(entry->deadline > GetCurrentTimestamp());
+			UT_ASSERT_EQ(cluster_ges_reply_wait_sweep_timeout(entry->deadline), 1);
+		}
 	}
 	/* Duplicate GRANT cannot resurrect a departed caller or revoke success. */
 	if (!no_master_grant)
 		cluster_ges_reply_handler(&actual_envelope, &actual_reply);
 	UT_ASSERT_EQ(cluster_ges_reply_wait_table_active_count(), 0);
 	mode = NoLock;
-	UT_ASSERT_EQ(cluster_grd_holder_mode_by_id(&original_resid, &original, &mode),
-				 selected == HW_NORMAL);
-	if (selected == HW_NORMAL)
+	UT_ASSERT_EQ(cluster_grd_holder_mode_by_id(&original_resid, &original, &mode), granted);
+	if (granted)
 		UT_ASSERT_EQ(mode, cf_case ? cf_mode : (relation_case ? relation_mode : ExclusiveLock));
 	if (sibling)
 		UT_ASSERT_EQ(cluster_grd_cancel_reservation_by_id(&original_resid, &other),
@@ -1297,6 +1465,10 @@ run_case(bool sibling, HandoffFault selected)
 	if (master_child > 0) {
 		int status;
 		char command = 'Q';
+		/* The child still owns the original formation. An epoch-2 requester
+		 * must not manufacture authority to release its epoch-1 holder. */
+		bool old_master_holds = granted || selected == TX_EPOCH_AFTER_REFUSAL;
+
 		transfer_exact(requester_to_master[1], &command, 1, true);
 		transfer_exact(master_to_requester[0], &post, sizeof(post), false);
 		close(requester_to_master[1]);
@@ -1305,15 +1477,12 @@ run_case(bool sibling, HandoffFault selected)
 				 && WEXITSTATUS(status) == 0);
 		master_child = -1;
 		UT_ASSERT_EQ(invalid_replies_rejected, 5);
-		UT_ASSERT_EQ(post.held_mode,
-					 selected == HW_NORMAL
-						 ? (cf_case ? cf_mode : (relation_case ? relation_mode : ExclusiveLock))
-						 : NoLock);
+		UT_ASSERT_EQ(post.held_mode, old_master_holds ? req.lockmode : NoLock);
 		UT_ASSERT_EQ(post.successor_mode,
-					 !no_master_grant && selected != HW_NORMAL ? ExclusiveLock : NoLock);
+					 !no_master_grant && !old_master_holds ? ExclusiveLock : NoLock);
 	}
-	UT_ASSERT_EQ(cleanup_sent, !no_master_grant && selected != HW_NORMAL ? 1 : 0);
-	if (selected == HW_NORMAL) {
+	UT_ASSERT_EQ(cleanup_sent, !no_master_grant && !granted && selected != TX_EPOCH_AFTER_REFUSAL);
+	if (granted) {
 		/* By-value transfer preserves normal-release ownership. */
 		ClusterLockAcquireRequest copied = req;
 		UT_ASSERT(copied.hw_grant.consumed && !copied.hw_grant.cleanup_pending);
@@ -1924,6 +2093,42 @@ UT_TEST(deadlock_then_late_grant)
 UT_TEST(retransmit_refused_then_late_grant)
 {
 	run_case(true, HW_RETRANSMIT_REFUSED);
+}
+UT_TEST(transaction_retransmit_refusal_keeps_admitted_wait)
+{
+	int saved_max_attempts = cluster_ges_retransmit_max_attempts;
+
+	cluster_ges_retransmit_max_attempts = 1;
+	relation_case = true;
+	relation_type = LOCKTAG_TRANSACTION;
+	run_case(true, TX_DELAYED_GRANT_AFTER_REFUSAL);
+	run_case(true, TX_RETRANSMIT_RING_RECOVERS);
+	run_case(true, TX_DEADLOCK_AFTER_REFUSAL);
+	run_case(true, TX_EPOCH_AFTER_REFUSAL);
+	run_case(true, TX_ROUTE_AFTER_REFUSAL);
+	relation_nowait_case = true;
+	run_case(true, HW_RETRANSMIT_REFUSED);
+	relation_nowait_case = false;
+	relation_mode = ExclusiveLock;
+	run_case(true, HW_RETRANSMIT_REFUSED);
+	relation_mode = ShareLock;
+	relation_type = LOCKTAG_RELATION;
+	relation_case = false;
+	cluster_ges_retransmit_max_attempts = saved_max_attempts;
+}
+UT_TEST(transaction_finite_wait_survives_wall_clock_steps)
+{
+	TimestampTz wall_start = GetCurrentTimestamp();
+
+	relation_case = true;
+	relation_type = LOCKTAG_TRANSACTION;
+	run_case(true, TX_WALL_FORWARD);
+	UT_ASSERT(GetCurrentTimestamp() - wall_start > 5000000);
+	wall_start = GetCurrentTimestamp();
+	run_case(true, TX_WALL_BACKWARD);
+	UT_ASSERT(GetCurrentTimestamp() < wall_start);
+	relation_type = LOCKTAG_RELATION;
+	relation_case = false;
 }
 UT_TEST(first_enqueue_refused)
 {
@@ -2760,7 +2965,7 @@ main(void)
 	MyBackendType = B_BACKEND; /* Definition belongs to the embedded GRD fixture. */
 	setvbuf(stdout, NULL, _IONBF, 0);
 	alarm(30); /* Standalone fixture owner, not a database deadline. */
-	UT_PLAN(56);
+	UT_PLAN(58);
 	UT_RUN(no_sibling_control);
 	UT_RUN(real_grant_sibling_promotes);
 	UT_RUN(relation_share_grant_survives_compatible_sibling);
@@ -2794,6 +2999,8 @@ main(void)
 	UT_RUN(timeout_then_late_grant);
 	UT_RUN(deadlock_then_late_grant);
 	UT_RUN(retransmit_refused_then_late_grant);
+	UT_RUN(transaction_retransmit_refusal_keeps_admitted_wait);
+	UT_RUN(transaction_finite_wait_survives_wall_clock_steps);
 	UT_RUN(first_enqueue_refused);
 	UT_RUN(identity_mismatch_does_not_release_sibling);
 	UT_RUN(local_optimistic_generation_fence);

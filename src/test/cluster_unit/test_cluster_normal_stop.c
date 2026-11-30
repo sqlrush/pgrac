@@ -37,6 +37,7 @@
 #include "storage/buf_internals.h"
 #include "utils/memutils.h"
 #include "utils/resowner.h"
+#include "cluster/cluster_semantic_survivor_local.h"
 #include "../../backend/cluster/cluster_clean_leave.c"
 #include "test_cluster_pi_empty_batch_fixture.h"
 #include "../../backend/cluster/cluster_service_observe.c"
@@ -86,6 +87,7 @@ static unsigned module_post_calls;
 static uint64 native_observe_fixture_epoch = 9, native_observe_epoch_after_poll;
 static bool module_pi_pending;
 static unsigned module_pi_retire_calls;
+static unsigned module_bufmgr_drain_calls;
 static void (*pi_cut_race_after_shared_unlock)(void);
 static LWLockMode last_leave_lock_mode;
 static bool module_change_root;
@@ -449,6 +451,14 @@ cluster_bufmgr_normal_stop_local_checkpoint_poll(BufferTag *tag, int *buffer, co
 }
 
 ClusterNormalStopPollResult
+cluster_bufmgr_normal_stop_drain(BufferTag *tag, int *buffer, const char **reason,
+	ClusterBufferStopObservation *observation)
+{
+	module_bufmgr_drain_calls++;
+	return cluster_bufmgr_normal_stop_observed(false, false, tag, buffer, reason, observation);
+}
+
+ClusterNormalStopPollResult
 cluster_bufmgr_normal_stop_observed(bool post, bool require_pi_retired, BufferTag *tag,
 	int *buffer, const char **reason, ClusterBufferStopObservation *observation)
 {
@@ -576,6 +586,7 @@ reset_region(void)
 	module_post_calls = 0;
 	module_pi_pending = false;
 	module_pi_retire_calls = 0;
+	module_bufmgr_drain_calls = 0;
 	pi_cut_race_after_shared_unlock = NULL;
 	module_change_root = false;
 	module_late_active = 0;
@@ -5116,6 +5127,7 @@ UT_TEST(test_actual_census_observes_native_owner_despite_idle_actor_image)
 	idle_original_actors();
 	checkpoint_native_remaining = 1;
 	UT_ASSERT_EQ(cluster_normal_stop_modules_poll(false, &observed), CLUSTER_NORMAL_STOP_PENDING);
+	UT_ASSERT_EQ(module_bufmgr_drain_calls, 1);
 	UT_ASSERT(strcmp(observed.module, "KO") == 0);
 	UT_ASSERT(strcmp(observed.reason, "KO_SHARED_COMMITTED_OWNED") == 0);
 	UT_ASSERT_EQ(pg_atomic_read_u32(&cl_normal_stop->service_seal), 0);

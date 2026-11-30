@@ -22,6 +22,7 @@
 #include "cluster/cluster_wait_trace.h"
 #include "cluster/cluster_xnode_profile.h"
 #include "cluster/cluster_storage_quorum.h"
+#include "cluster/cluster_semantic_survivor_close.h"
 
 void __attribute__((weak))
 ExceptionalCondition(const char *condition pg_attribute_unused(),
@@ -114,6 +115,11 @@ ClusterXnodeProfileShared *ClusterXnodeProfileCtl __attribute__((weak)) = NULL;
 /* PageSetLSN reads the static shared-storage profile. Legacy standalone
  * fixtures default to off; shared-profile tests supply their own value. */
 bool cluster_shared_config __attribute__((weak)) = false;
+bool __attribute__((weak))
+cluster_semantic_survivor_reference_current(uint64 epoch pg_attribute_unused())
+{
+	return !cluster_shared_config;
+}
 int cluster_node_id __attribute__((weak)) = -1;
 
 /* Legacy fixtures run the native profile. A shared voting-I/O fixture must

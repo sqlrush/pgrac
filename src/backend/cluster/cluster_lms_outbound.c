@@ -50,6 +50,7 @@
 #include "cluster/cluster_pcm_lock.h"
 #include "cluster/cluster_pcm_x_bufmgr.h"
 #include "cluster/cluster_shmem.h"
+#include "cluster/cluster_semantic_survivor_close.h"
 #include "cluster/cluster_sf_dep.h"
 #include "miscadmin.h"
 #include "portability/instr_time.h"
@@ -225,7 +226,7 @@ cluster_lms_outbound_request_lwlocks(void)
 static ClusterLmsEnqueueResult
 lms_outbound_enqueue_internal(int worker_id, uint8 msg_type, uint32 dest_node_id,
 							  const void *payload, uint16 payload_len, uint32 required_capability,
-							  uint32 connection_generation)
+							  uint32 connection_generation, const uint64 *first_reference_epoch)
 {
 	ClusterLmsOutboundState *ring;
 	LWLock *lock;
@@ -290,6 +291,13 @@ lms_outbound_enqueue_internal(int worker_id, uint8 msg_type, uint32 dest_node_id
 	lock = OB_LOCK(worker_id);
 
 	LWLockAcquire(lock, LW_EXCLUSIVE);
+	/* Linearize a new physical request after the last lock wait. From here
+	 * to publication the ring stays exclusive; refusal owns no frame. */
+	if (first_reference_epoch != NULL &&
+		!cluster_semantic_survivor_reference_current(*first_reference_epoch)) {
+		LWLockRelease(lock);
+		return CLUSTER_LMS_ENQUEUE_REFERENCE_STALE;
+	}
 	if (ring->count + ring->draining >= PGRAC_LMS_OUTBOUND_CAPACITY) {
 		LWLockRelease(lock);
 		return CLUSTER_LMS_ENQUEUE_FULL;
@@ -316,11 +324,20 @@ lms_outbound_enqueue_internal(int worker_id, uint8 msg_type, uint32 dest_node_id
 }
 
 ClusterLmsEnqueueResult
+cluster_lms_outbound_try_enqueue_reference(int worker_id, uint8 msg_type, uint32 dest_node_id,
+										   const void *payload, uint16 payload_len,
+										   const uint64 *first_reference_epoch)
+{
+	return lms_outbound_enqueue_internal(worker_id, msg_type, dest_node_id, payload, payload_len,
+										 0, 0, first_reference_epoch);
+}
+
+ClusterLmsEnqueueResult
 cluster_lms_outbound_try_enqueue(int worker_id, uint8 msg_type, uint32 dest_node_id,
 								 const void *payload, uint16 payload_len)
 {
-	return lms_outbound_enqueue_internal(worker_id, msg_type, dest_node_id, payload, payload_len, 0,
-										 0);
+	return cluster_lms_outbound_try_enqueue_reference(worker_id, msg_type, dest_node_id, payload,
+													  payload_len, NULL);
 }
 
 bool
@@ -505,7 +522,7 @@ cluster_lms_outbound_enqueue_cap_bound(int worker_id, uint8 msg_type, uint32 des
 	if (required_capability == 0 || dest_node_id >= CLUSTER_MAX_NODES)
 		return false;
 	return lms_outbound_enqueue_internal(worker_id, msg_type, dest_node_id, payload, payload_len,
-										 required_capability, connection_generation)
+										 required_capability, connection_generation, NULL)
 		   == CLUSTER_LMS_ENQUEUE_ADMITTED;
 }
 

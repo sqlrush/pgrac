@@ -118,6 +118,9 @@ static bool test_wait_latch_sleeps;
 static bool test_wait_latch_delivers_cancel;
 static bool test_scripted_clock;
 static uint64 test_clock_ms;
+static bool test_advance_by_wait_slice;
+static TimestampTz test_wall_clock_adjustment;
+static int test_source_commit_after_sleeps;
 static TransactionId test_local_xid;
 static bool test_legacy_tt_found;
 static ClusterTTStatus test_legacy_tt_status;
@@ -215,6 +218,10 @@ cluster_cancel_token_consume(void)
 {
 	bool consumed = test_cancel_token_pending;
 
+	if (consumed && test_wait_latch_delivers_cancel) {
+		UT_ASSERT(test_wait_snapshot.active && test_wfg_live);
+		UT_ASSERT_EQ(test_wait_snapshot.wait_seq, test_wfg_waiter.wait_seq);
+	}
 	test_cancel_token_pending = false;
 	return consumed;
 }
@@ -348,6 +355,9 @@ cluster_tt_status_source_dispatch(ClusterTTStatusSourceOp op,
 	result->bool_value = true;
 	result->lookup.authoritative = true;
 	result->lookup.status = test_legacy_tt_status;
+	if (test_source_commit_after_sleeps > 0
+		&& test_wait_latch_calls >= test_source_commit_after_sleeps)
+		result->lookup.status = CLUSTER_TT_STATUS_COMMITTED;
 	return CLUSTER_SEMANTIC_ADMISSION_OK;
 }
 
@@ -474,7 +484,7 @@ WaitLatch(Latch *latch pg_attribute_unused(), int wakeEvents pg_attribute_unused
 	test_wait_latch_calls++;
 	if (test_scripted_clock) {
 		UT_ASSERT(timeout > 0 && timeout <= CLUSTER_TXW_TICK_MS);
-		test_clock_ms += UINT64_C(75000);
+		test_clock_ms += test_advance_by_wait_slice ? (uint64)timeout : UINT64_C(75000);
 	}
 	if (test_wait_latch_throws)
 		siglongjmp(*PG_exception_stack, 1);
@@ -488,7 +498,7 @@ WaitLatch(Latch *latch pg_attribute_unused(), int wakeEvents pg_attribute_unused
 TimestampTz
 GetCurrentTimestamp(void)
 {
-	return 0;
+	return test_wait_latch_calls > 0 ? test_wall_clock_adjustment : 0;
 }
 
 void
@@ -657,6 +667,9 @@ reset_fixture(void)
 	test_wait_latch_delivers_cancel = false;
 	test_scripted_clock = false;
 	test_clock_ms = 0;
+	test_advance_by_wait_slice = false;
+	test_wall_clock_adjustment = 0;
+	test_source_commit_after_sleeps = 0;
 	test_local_xid = (TransactionId)700;
 	test_legacy_tt_found = false;
 	test_legacy_tt_status = CLUSTER_TT_STATUS_IN_PROGRESS;
@@ -1386,6 +1399,27 @@ UT_TEST(test_current_mx_source_wait_consumes_deadlock_token_after_cleanup)
 	assert_slot_clean();
 }
 
+UT_TEST(test_current_mx_consumes_victim_token_delivered_during_last_wait_slice)
+{
+	ClusterTTStatusKey source = test_source_key();
+	uint64 deadline_mono_us = 0;
+
+	reset_fixture();
+	test_scripted_clock = true;
+	test_advance_by_wait_slice = true;
+	test_wait_latch_delivers_cancel = true;
+	UT_ASSERT_EQ(cluster_tx_enqueue_wait_current_mx(&source, 1000, &deadline_mono_us),
+				 CLUSTER_TXW_DEADLOCK);
+	UT_ASSERT_EQ(test_wait_latch_calls, 1);
+	UT_ASSERT_EQ(test_clock_ms * 1000, deadline_mono_us);
+	UT_ASSERT(!test_cancel_token_pending);
+	UT_ASSERT_EQ(pg_atomic_read_u64(&ClusterTxw->timeout_count), 0);
+	UT_ASSERT_EQ(test_wait_clear_calls, 1);
+	UT_ASSERT_EQ(test_wfg_exact_cancel_calls, 1);
+	UT_ASSERT(!test_wfg_live);
+	assert_slot_clean();
+}
+
 UT_TEST(test_current_mx_active_poll_retries_without_dormant_source)
 {
 	ClusterTTStatusKey source = test_source_key();
@@ -1528,6 +1562,59 @@ UT_TEST(test_source_normal_cleanup_cancels_wfg_before_state_and_slot)
 	UT_ASSERT_EQ(test_wfg_cancel_calls, 0);
 	UT_ASSERT_EQ(test_wfg_exact_cancel_calls, 1);
 	assert_slot_clean();
+}
+
+UT_TEST(test_source_tx_wait_uses_elapsed_time_across_wall_clock_steps)
+{
+	ClusterTTStatusKey source = test_source_key();
+
+	source.cluster_epoch = TEST_EPOCH;
+	for (int leg = 0; leg < 2; leg++) {
+		bool forward = leg == 0;
+		ClusterTxwResult result;
+
+		reset_fixture();
+		test_legacy_tt_found = true;
+		test_scripted_clock = true;
+		test_advance_by_wait_slice = true;
+		test_wall_clock_adjustment = forward ? INT64CONST(120000000) : -INT64CONST(120000000);
+		/* With a backwards step a late commit also bounds a broken waiter. */
+		test_source_commit_after_sleeps = forward ? 2 : 61;
+		result = cluster_tx_enqueue_wait(&source, 60000);
+
+		UT_ASSERT_EQ(result, forward ? CLUSTER_TXW_RESOLVED : CLUSTER_TXW_TIMEOUT);
+		UT_ASSERT_EQ(test_clock_ms, forward ? 2000 : 60000);
+		UT_ASSERT_EQ(test_legacy_tt_dispatch_calls, test_wait_latch_calls + 1);
+		UT_ASSERT_EQ(pg_atomic_read_u64(&ClusterTxw->timeout_count), forward ? 0 : 1);
+		UT_ASSERT_EQ(test_wfg_exact_cancel_calls, 1);
+		UT_ASSERT_EQ(test_wait_clear_calls, 1);
+		assert_slot_clean();
+	}
+}
+
+UT_TEST(test_source_tx_wait_rechecks_formation_and_deadlock_after_sleep)
+{
+	ClusterTTStatusKey source = test_source_key();
+
+	source.cluster_epoch = TEST_EPOCH;
+	for (int leg = 0; leg < 2; leg++) {
+		ClusterTxwResult result;
+
+		reset_fixture();
+		test_legacy_tt_found = true;
+		test_source_commit_after_sleeps = 1;
+		test_wait_latch_delivers_cancel = leg == 0;
+		test_epoch_count = 3;
+		test_epochs[1] = TEST_EPOCH;
+		test_epochs[2] = TEST_EPOCH + 1;
+		result = cluster_tx_enqueue_wait(&source, 60000);
+
+		UT_ASSERT_EQ(result, leg == 0 ? CLUSTER_TXW_DEADLOCK : CLUSTER_TXW_UNPROVABLE);
+		UT_ASSERT_EQ(test_wait_latch_calls, 1);
+		UT_ASSERT_EQ(pg_atomic_read_u64(&ClusterTxw->timeout_count), 0);
+		UT_ASSERT_EQ(test_wfg_exact_cancel_calls, 1);
+		assert_slot_clean();
+	}
 }
 
 UT_TEST(test_source_error_cleanup_cancels_wfg_before_state_and_slot)
@@ -1944,7 +2031,7 @@ UT_TEST(test_wait_snapshot_unavailable_and_invalid_are_not_empty)
 int
 main(void)
 {
-	UT_PLAN(50);
+	UT_PLAN(53);
 	UT_RUN(test_wait_snapshot_copies_real_source_and_target_without_mutation);
 	UT_RUN(test_wait_snapshot_truncation_is_not_empty);
 	UT_RUN(test_wait_snapshot_unavailable_and_invalid_are_not_empty);
@@ -1973,11 +2060,14 @@ main(void)
 	UT_RUN(test_hint_waker_matches_source_discriminant_only);
 	UT_RUN(test_current_mx_waker_counts_only_current_source);
 	UT_RUN(test_current_mx_source_wait_consumes_deadlock_token_after_cleanup);
+	UT_RUN(test_current_mx_consumes_victim_token_delivered_during_last_wait_slice);
 	UT_RUN(test_current_mx_active_poll_retries_without_dormant_source);
 	UT_RUN(test_backend_exit_cleans_exact_target_and_allows_procno_reuse);
 	UT_RUN(test_backend_exit_cleans_exact_source_and_allows_procno_reuse);
 	UT_RUN(test_backend_exit_inactive_state_cleans_owned_slot_without_wfg_cancel);
 	UT_RUN(test_source_normal_cleanup_cancels_wfg_before_state_and_slot);
+	UT_RUN(test_source_tx_wait_uses_elapsed_time_across_wall_clock_steps);
+	UT_RUN(test_source_tx_wait_rechecks_formation_and_deadlock_after_sleep);
 	UT_RUN(test_source_error_cleanup_cancels_wfg_before_state_and_slot);
 	UT_RUN(test_backend_exit_free_before_slot_is_noop_without_panic);
 	UT_RUN(test_backend_exit_source_slot_before_publish_cleans_slot_only);

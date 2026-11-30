@@ -47,19 +47,27 @@
 #include <unistd.h>
 
 #include "cluster/cluster_cf_enqueue.h"
+#include "cluster/cluster_cf_phase2.h"
 #include "cluster/cluster_cssd.h"
+#include "cluster/cluster_diag.h"
+#include "cluster/cluster_epoch.h"
 #include "cluster/cluster_guc.h"
 #include "cluster/cluster_grd.h"
+#include "cluster/cluster_hw_remaster.h"
+#include "cluster/cluster_lck.h"
+#include "cluster/cluster_lmon.h"
 #include "cluster/cluster_lms.h"
 #include "cluster/cluster_qvotec.h"
 #include "cluster/cluster_recovery_duty.h"
 #include "cluster/cluster_reconfig.h"
 #include "cluster/cluster_startup_phase.h"
 #include "cluster/cluster_semantic_activation.h"
+#include "cluster/cluster_stats.h"
 #include "cluster/cluster_config_members.h"
 #include "cluster/cluster_lock_acquire.h"
 #include "cluster/cluster_ges.h"
 #include "cluster/cluster_wal_retention.h"
+#include "storage/ipc.h"
 #include "storage/proc.h"
 #include "storage/pmsignal.h"
 #include <sys/wait.h>
@@ -245,13 +253,6 @@ errhint(const char *f pg_attribute_unused(), ...)
 {
 	return 0;
 }
-void
-elog_start(const char *f pg_attribute_unused(), int l pg_attribute_unused(),
-		   const char *fn pg_attribute_unused())
-{}
-void
-elog_finish(int e pg_attribute_unused(), const char *f pg_attribute_unused(), ...)
-{}
 void
 pre_format_elog_string(int n pg_attribute_unused(), const char *d pg_attribute_unused())
 {}
@@ -726,12 +727,29 @@ cluster_qvotec_in_quorum(void)
 	return phase4_test_in_quorum;
 }
 
+static bool phase_test_quorum_publishing;
+static uint64 phase_test_formation_generation;
+static const ClusterQvotecAdmissionCheck *phase_test_cf_admission;
+static const ClusterQvotecAdmissionCheck *phase_test_cf_sample;
+static ClusterMembershipTable phase_test_peers;
+
 bool
 cluster_qvotec_check_admission(ClusterQvotecAdmissionCheck *out)
 {
 	bool allowed = cluster_qvotec_in_quorum();
 
+	if (phase_test_cf_admission != NULL) {
+		*out = *phase_test_cf_admission;
+		phase_test_cf_sample = out;
+		return out->result == CLUSTER_QVOTEC_ADMISSION_ALLOWED;
+	}
 	memset(out, 0, sizeof(*out));
+	if (allowed && phase_test_quorum_publishing) {
+		out->result = CLUSTER_QVOTEC_ADMISSION_STORAGE;
+		out->storage.result = CLUSTER_STORAGE_CHECK_UNSTABLE;
+		out->storage.snapshot_stop = CLUSTER_STORAGE_SNAPSHOT_READ_LIMIT;
+		return false;
+	}
 	out->result = allowed ? CLUSTER_QVOTEC_ADMISSION_ALLOWED : CLUSTER_QVOTEC_ADMISSION_DB_STATE;
 	if (allowed) {
 		out->continuity.quorum_generation = 1;
@@ -825,6 +843,8 @@ cluster_formation_witness_copy_classification_v1(
 	if (phase_test_fresh_marker_changed)
 		authority->marker.fence_epoch++;
 	*origin_thread = 1;
+	snapshot->startup_formation_generation = phase_test_formation_generation;
+	snapshot->membership = phase_test_peers;
 	snapshot->membership.membership_state[0] = CLUSTER_MEMBER_MEMBER;
 	snapshot->membership.last_admitted_incarnation[0] = phase_test_last_admitted_incarnation;
 	snapshot->local_epoch = phase_test_formation_epoch;
@@ -864,6 +884,8 @@ cluster_reconfig_capture_formation_snapshot_v1(uint16 origin_thread,
 	if (origin_thread != 1 || snapshot == NULL)
 		return false;
 	memset(snapshot, 0, sizeof(*snapshot));
+	snapshot->startup_formation_generation = phase_test_formation_generation;
+	snapshot->membership = phase_test_peers;
 	snapshot->membership.membership_state[0] = CLUSTER_MEMBER_MEMBER;
 	snapshot->membership.last_admitted_incarnation[0] = phase_test_last_admitted_incarnation;
 	snapshot->local_epoch = phase_test_formation_epoch;
@@ -896,6 +918,17 @@ cluster_reconfig_capture_serving_formation_v1(uint16 origin_thread,
 	if (!*snapshot_valid)
 		return CLUSTER_SERVING_FORMATION_REFUSED;
 	return pending ? CLUSTER_SERVING_FORMATION_PENDING : CLUSTER_SERVING_FORMATION_CURRENT;
+}
+
+ClusterServingFormationResult
+cluster_reconfig_capture_startup_cf_formation_v1(uint16 origin_thread,
+												const ClusterQvotecAdmissionCheck *check,
+												ClusterFormationSnapshotV1 *snapshot,
+												bool *snapshot_valid, const char **predicate)
+{
+	UT_ASSERT(check == phase_test_cf_sample);
+	return cluster_reconfig_capture_serving_formation_v1(origin_thread, check, snapshot,
+														 snapshot_valid, predicate);
 }
 
 uint64
@@ -1097,7 +1130,6 @@ void
 cluster_cf_phase2_verify_or_fail(const char *datadir pg_attribute_unused())
 {}
 
-bool cluster_cf_phase2_verify_pending(const char *datadir, TimestampTz deadline);
 bool
 cluster_cf_phase2_verify_pending(const char *datadir pg_attribute_unused(), TimestampTz deadline)
 {
@@ -1210,6 +1242,12 @@ reset_phase_service_fixture(bool formed_registry)
 	phase_test_qvotec_spawn_ok = true;
 	phase_test_qvotec_ready_ok = true;
 	phase_test_formation_result = CLUSTER_FORMATION_WITNESS_READY;
+	phase_test_quorum_publishing = false;
+	phase_test_formation_generation = 0;
+	phase_test_cf_admission = NULL;
+	phase_test_cf_sample = NULL;
+	phase_test_serving_formation_busy = false;
+	memset(&phase_test_peers, 0, sizeof(phase_test_peers));
 	phase_test_formation_unavailable_attempts = 0;
 	phase_test_formation_unavailable_advance_us = 0;
 	phase_test_classification_current = true;
@@ -2778,6 +2816,143 @@ UT_TEST(test_config_read_crosses_real_s1_and_ges_admission_before_serving)
 	reset_phase_service_fixture(true);
 }
 
+UT_TEST(startup_cf_wait_resamples_the_original_four_members)
+{
+	bool pending;
+	PGPROC proc = { 0 };
+
+	reset_phase_service_fixture(true);
+	cluster_shared_config = true;
+	for (unsigned i = 1; i < 4; ++i) {
+		phase_test_peers.membership_state[i] = CLUSTER_MEMBER_MEMBER;
+		phase_test_peers.last_admitted_incarnation[i] = 11 + i;
+	}
+	phase_test_peers.membership_state[1] = CLUSTER_MEMBER_JOINING;
+	cluster_run_startup_sequence();
+	IsUnderPostmaster = true;
+	MyProc = &proc;
+	MyBackendType = B_STARTUP;
+	MyAuxProcType = StartupProcess;
+	phase_test_quorum_publishing = true;
+	UT_ASSERT(!cluster_startup_cf_wait_current(&pending) && pending);
+	phase_test_peers.membership_state[1] = CLUSTER_MEMBER_MEMBER;
+	UT_ASSERT(!cluster_startup_cf_wait_current(&pending) && pending);
+	phase_test_quorum_publishing = false;
+	UT_ASSERT(cluster_startup_cf_wait_current(&pending) && !pending);
+	phase_test_quorum_publishing = true;
+	phase_test_peers.membership_state[2] = CLUSTER_MEMBER_JOINING;
+	UT_ASSERT(!cluster_startup_cf_wait_current(&pending) && !pending);
+	phase_test_peers.membership_state[2] = CLUSTER_MEMBER_MEMBER;
+	UT_ASSERT(!cluster_startup_cf_wait_current(&pending) && pending);
+	phase_test_peers.membership_state[2] = CLUSTER_MEMBER_DEAD;
+	UT_ASSERT(!cluster_startup_cf_wait_current(&pending) && !pending);
+	phase_test_peers.membership_state[2] = CLUSTER_MEMBER_MEMBER;
+	phase_test_peers.last_admitted_incarnation[2]++;
+	UT_ASSERT(!cluster_startup_cf_wait_current(&pending) && !pending);
+	phase_test_peers.last_admitted_incarnation[2]--;
+	phase_test_quorum_publishing = false;
+	UT_ASSERT(cluster_startup_cf_wait_current(&pending) && !pending);
+	phase4_test_in_quorum = false;
+	UT_ASSERT(!cluster_startup_cf_wait_current(&pending) && !pending);
+	MyProc = NULL;
+	IsUnderPostmaster = false;
+	MyBackendType = B_INVALID;
+	MyAuxProcType = NotAnAuxProcess;
+	reset_phase_service_fixture(true);
+}
+
+static bool
+cold_cf_wait_current(bool *pending)
+{
+	int reads = phase4_quorum_check_calls;
+	bool current = cluster_startup_cf_wait_current(pending);
+
+	UT_ASSERT_EQ(phase4_quorum_check_calls - reads, 1);
+	return current;
+}
+
+UT_TEST(startup_cf_wait_checks_cold_cohort_in_the_original_storage_sample)
+{
+	ClusterQvotecAdmissionCheck check = { 0 };
+	PGPROC proc = { 0 };
+	bool pending;
+
+	reset_phase_service_fixture(true);
+	cluster_shared_config = true;
+	phase_test_formation_epoch = 3;
+	phase_test_formation_generation = 7;
+	phase_test_witness_control = true;
+	phase_test_self_join_admitted = false;
+	for (int node = 1; node < 4; ++node) {
+		phase_test_peers.membership_state[node] = CLUSTER_MEMBER_MEMBER;
+		phase_test_peers.last_admitted_incarnation[node] = 11 + node;
+	}
+	cluster_run_startup_sequence();
+	IsUnderPostmaster = true;
+	MyProc = &proc;
+	MyBackendType = B_STARTUP;
+	MyAuxProcType = StartupProcess;
+
+	check.result = CLUSTER_QVOTEC_ADMISSION_ALLOWED;
+	check.quorum_state = CLUSTER_QVOTEC_QUORUM_OK;
+	check.continuity_valid = true;
+	check.continuity.quorum_generation = 1;
+	check.continuity.storage_generation = 1;
+	check.storage.result = CLUSTER_STORAGE_CHECK_ALLOWED;
+	check.storage.stable = true;
+	check.storage.self_node = check.storage.target_node = cluster_node_id;
+	check.storage.view.reason = CLUSTER_STORAGE_QUORUM_READY;
+	check.storage.view.loss_generation = 1;
+	check.storage.view.members[0] = 15;
+	phase_test_cf_admission = &check;
+
+	UT_ASSERT(cold_cf_wait_current(&pending) && !pending);
+	/* A READY-to-READY membership change keeps the local loss generation. */
+	check.storage.view.members[0] &= ~UINT64_C(8);
+	UT_ASSERT(!cold_cf_wait_current(&pending) && !pending);
+	check.continuity_valid = false;
+	check.continuity_pending = true;
+	UT_ASSERT(!cold_cf_wait_current(&pending) && !pending);
+	phase_test_serving_formation_busy = true;
+	UT_ASSERT(!cold_cf_wait_current(&pending) && !pending);
+
+	check.storage.view.members[0] = 15;
+	phase_test_serving_formation_busy = false;
+	UT_ASSERT(!cold_cf_wait_current(&pending) && pending);
+	check.result = CLUSTER_QVOTEC_ADMISSION_STORAGE;
+	check.storage.result = CLUSTER_STORAGE_CHECK_UNSTABLE;
+	check.storage.stable = false;
+	check.storage.snapshot_stop = CLUSTER_STORAGE_SNAPSHOT_READ_LIMIT;
+	check.storage.view.members[0] = 0;
+	check.continuity_pending = false;
+	UT_ASSERT(!cold_cf_wait_current(&pending) && pending);
+
+	check.result = CLUSTER_QVOTEC_ADMISSION_ALLOWED;
+	check.storage.result = CLUSTER_STORAGE_CHECK_ALLOWED;
+	check.storage.stable = true;
+	check.storage.view.members[0] = 15;
+	check.continuity_valid = true;
+	phase_test_formation_generation++;
+	UT_ASSERT(!cold_cf_wait_current(&pending) && !pending);
+	phase_test_formation_generation--;
+	phase_test_serving_formation_busy = true;
+	UT_ASSERT(!cold_cf_wait_current(&pending) && pending);
+	check.continuity.quorum_generation++;
+	UT_ASSERT(!cold_cf_wait_current(&pending) && !pending);
+	check.continuity.quorum_generation--;
+	check.continuity.storage_generation++;
+	check.storage.view.loss_generation++;
+	UT_ASSERT(!cold_cf_wait_current(&pending) && !pending);
+	check.continuity_valid = false;
+	check.continuity_pending = true;
+	check.continuity.quorum_generation = check.continuity.storage_generation = 0;
+	UT_ASSERT(!cold_cf_wait_current(&pending) && !pending);
+
+	MyProc = NULL;
+	IsUnderPostmaster = false;
+	reset_phase_service_fixture(true);
+}
+
 UT_TEST(test_pre2_startup_cf_x_cannot_use_components_only)
 {
 	ClusterResId cf = { 0 };
@@ -3221,7 +3396,7 @@ UT_TEST(test_nonshared_phase4_keeps_original_activation_entry)
 int
 main(void)
 {
-	UT_PLAN(67);
+	UT_PLAN(69);
 	UT_RUN(test_join_readonly_wait_does_not_publish_or_repeat_startup);
 	UT_RUN(test_phase_callbacks_and_public_terminal_entries_publish_once);
 	UT_RUN(test_phase_exit_error_does_not_leave_partial_publication);
@@ -3276,6 +3451,8 @@ main(void)
 	UT_RUN(test_pre2_startup_cf_x_needs_sealed_owner);
 	UT_RUN(test_config_lmon_can_read_before_startup_and_cannot_write);
 	UT_RUN(test_config_read_crosses_real_s1_and_ges_admission_before_serving);
+	UT_RUN(startup_cf_wait_resamples_the_original_four_members);
+	UT_RUN(startup_cf_wait_checks_cold_cohort_in_the_original_storage_sample);
 	UT_RUN(test_pre2_startup_cf_x_cannot_use_components_only);
 	UT_RUN(test_rf_a1_transport_stale_clear_skips_mid_bind_gen_zero);
 	UT_RUN(test_rf_a1_missing_authoritative_grd_stops_before_recovery);

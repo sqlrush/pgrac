@@ -86,6 +86,7 @@ cluster.node_id = 0
 cluster.wal_threads_dir = '$wal'
 cluster.shared_storage_backend = cluster_fs
 cluster.shared_data_dir = '$shared'
+fsync = on
 cluster.controlfile_shared_authority = on
 EOC
 	PostgreSQL::Test::Utils::append_to_file($node0->data_dir . '/pgrac.conf',

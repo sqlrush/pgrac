@@ -96,6 +96,15 @@ UT_TEST(committed_ir_source_check_never_enters_cf)
 	UT_ASSERT_EQ(
 		probe_ir_waits | entry_waits | recovery_attempts | recovery_reads | recovery_wal_reads, 0);
 	UT_ASSERT_EQ(ir_cf_held_count(), 2);
+	/* Matching saved copies cannot authorize a different node for this thread. */
+	pass2_roots[0].source.claim.identity.origin_node_id++;
+	pass2_roots[0].root.identity = pass2_roots[0].source.claim.identity;
+	own_typed.sources[0] = pass2_roots[0].source;
+	UT_ASSERT(!cold_captured_sources_match(&own_typed, &cold_deadline_plan));
+	pass2_roots[0].source.claim.identity.origin_node_id--;
+	pass2_roots[0].root.identity = pass2_roots[0].source.claim.identity;
+	own_typed.sources[0] = pass2_roots[0].source;
+	UT_ASSERT(cold_replay_check_sources(&own_typed, &cold_deadline_plan, false));
 	own_typed.sources[2].claim.claim_sha256[31]++;
 	UT_ASSERT(!cold_replay_sources_current(&own_typed, &cold_deadline_plan));
 	UT_ASSERT_EQ(own_typed.refusal, CLUSTER_COLD_SOURCE_GAP);

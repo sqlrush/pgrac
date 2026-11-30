@@ -93,6 +93,13 @@ generic_read_pair(ControlRootImage *primary, ControlRootImage *bak)
 	return result;
 }
 
+static ClusterControlRootResult
+generic_thread_close(const ControlRootImage *old, const ControlRootImage *next, uint8 *readback)
+{
+	return generic_updated(old, next) ? CLUSTER_CONTROL_ROOT_OK_PRIMARY : CLUSTER_CONTROL_ROOT_IO_ERROR;
+}
+
+#define publish_thread_close generic_thread_close
 #define patch_shape_valid generic_shape
 #define reason_mask generic_reason_mask
 #define snapshot_reserved_zero generic_reserved
@@ -109,6 +116,7 @@ generic_read_pair(ControlRootImage *primary, ControlRootImage *bak)
 #define cluster_wal_retention_root_publish_begin_exact generic_pin_begin
 #define cluster_wal_retention_root_publish_end generic_pin_end
 #include "test_cluster_generic_cf.inc"
+#undef publish_thread_close
 #undef cluster_wal_retention_root_publish_end
 #undef cluster_wal_retention_root_publish_begin_exact
 #undef snapshot_validate

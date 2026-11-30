@@ -51,6 +51,7 @@ $node->append_conf('postgresql.conf', qq{
 cluster.enabled = off
 cluster.lms_enabled = off
 cluster.shared_data_dir = '$shared'
+fsync = on
 cluster.controlfile_shared_authority = on
 });
 $node->start;

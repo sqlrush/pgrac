@@ -199,6 +199,14 @@ cluster_recovery_transport_components_current(void)
 }
 
 bool
+cluster_startup_cf_wait_current(bool *pending)
+{
+	*pending = false;
+	return provider_ok;
+}
+
+
+bool
 cluster_normal_stop_requested(void)
 {
 	return normal_stop_requested;

@@ -754,6 +754,7 @@ struct ClusterRecoveryDebtStartV2 {
 	ClusterRecoveryDebtProjectionV2 adopted;
 	ClusterRecoveryDebtTransferV2 *collecting;
 	bool commit_armed;
+	const ClusterControlDebtTransitionV2 *publishing;
 	bool entered, ready, failed, readback_active;
 };
 
@@ -885,6 +886,42 @@ cluster_recovery_cold_resource_release(ResourceReleasePhase phase, bool isCommit
 	}
 }
 
+/* The registered exit hook covers errors between pass 2 and Start. Only
+ * release a namespace lock acquired by this Startup for this episode. */
+static bool startup_owned_relmap_x;
+static bool startup_relmap_exit_registered;
+static void
+cluster_recovery_relmap_release(int code, Datum arg)
+{
+	if (!startup_owned_relmap_x)
+		return;
+	if (cluster_cf_held(ShareLock) || cluster_cf_held(ExclusiveLock)
+		|| LWLockHeldByMe(RelationMappingLock))
+		ereport(PANIC, (errmsg("cold relation map cleanup still holds an inner lock")));
+	startup_owned_relmap_x = false;
+	if (cluster_relmap_authority_x_held())
+		cluster_relmap_authority_x_unlock();
+}
+
+static bool
+cluster_recovery_relmap_namespace_enter(void)
+{
+	if (MyBackendType != B_STARTUP
+		|| cluster_cf_held(ShareLock) || cluster_cf_held(ExclusiveLock)
+		|| LWLockHeldByMe(RelationMappingLock) || startup_owned_relmap_x)
+		return false;
+	if (!cluster_relmap_authority_x_held()) {
+		if (!startup_relmap_exit_registered) {
+			before_shmem_exit(cluster_recovery_relmap_release, (Datum)0);
+			startup_relmap_exit_registered = true;
+		}
+		if (!cluster_relmap_authority_x_lock())
+			return false;
+		startup_owned_relmap_x = true;
+	}
+	return true;
+}
+
 static void
 cluster_recovery_cold_inputs_cleanup(int code, Datum arg)
 {
@@ -899,6 +936,7 @@ cluster_recovery_cold_inputs_cleanup(int code, Datum arg)
 		pfree(cluster_recovery_cold_start);
 		cluster_recovery_cold_start = NULL;
 	}
+	cluster_recovery_relmap_release(0, (Datum)0);
 	cluster_cold_typed_destroy_v1(&cluster_recovery_cold_inputs);
 }
 
@@ -2188,7 +2226,7 @@ cluster_recovery_cold_debt_readback(const struct ClusterRecoveryStartV1 *start,
 		|| credential->cf_sequence != cluster_cf_attempt_sequence())
 		return false;
 	state = &cluster_recovery_cold_start->debt_start;
-	if (state->readback_active) {
+	if (state->readback_active || state->publishing) {
 		state->failed = true;
 		cluster_recovery_cold_start->revoked = true;
 		cluster_recovery_checkpoint_revoke_v1(start);
@@ -2231,6 +2269,90 @@ cluster_recovery_cold_debt_readback(const struct ClusterRecoveryStartV1 *start,
 		cluster_recovery_checkpoint_revoke_v1(start);
 	}
 	return current;
+}
+
+/* A publication borrows the Start and the current exclusive CF grant. Only
+ * this stack frame can authorize the control owner's first durable write. */
+static bool
+cluster_recovery_debt_publication_bound(const struct ClusterRecoveryStartV1 *start,
+	const ClusterControlDebtTransitionV2 *transition)
+{
+	return transition && start && start == cluster_recovery_cold_start
+		&& start->debt_start.publishing == transition && !start->debt_start.failed
+		&& !start->revoked && cluster_cf_held_is_clusterwide(ExclusiveLock)
+		&& start->debt_start.cf_sequence == cluster_cf_attempt_sequence();
+}
+
+/* Before a durable mutation the old selection still owns every origin.
+ * After primary publication only the bound Start/CF and successor readback
+ * apply: revalidating the predecessor ROOT there would reject the change. */
+bool
+ClusterColdRecoveryDebtPublishingV2(const struct ClusterRecoveryStartV1 *start,
+	const ClusterControlDebtTransitionV2 *transition, bool check_holders)
+{
+	uint8 digest[PG_SHA256_DIGEST_LENGTH];
+	ClusterRecoveryDebtStartV2 *state;
+
+	if (!cluster_recovery_debt_publication_bound(start, transition))
+		return false;
+	if (!check_holders)
+		return true;
+	state = &cluster_recovery_cold_start->debt_start;
+	return cluster_recovery_cold_debt_input_digest(start, state, false, digest)
+		&& memcmp(digest, state->input_sha256, sizeof(digest)) == 0
+		&& cluster_recovery_debt_publication_bound(start, transition);
+}
+
+bool
+ClusterColdRecoveryDebtPrepareV2(const struct ClusterRecoveryStartV1 *start,
+	const ClusterRecoveryDebtStartV2 *credential, ClusterControlDebtTransitionV2 *transition,
+	int directory, Size budget)
+{
+	ClusterRecoveryDebtStartV2 *state;
+	ClusterControlDebtTransitionViewV2 view;
+	ClusterControlRootFileToken successor;
+	uint8 digest[PG_SHA256_DIGEST_LENGTH];
+	volatile bool accepted = false;
+
+	if (!start || start != cluster_recovery_cold_start || credential != &start->debt_start
+		|| !credential->ready || credential->failed || credential->adopted.count)
+		return false;
+	state = &cluster_recovery_cold_start->debt_start;
+	if (state->readback_active || state->publishing || !transition)
+	{
+		state->failed = true;
+		cluster_recovery_cold_start->revoked = true;
+		cluster_recovery_checkpoint_revoke_v1(start);
+		return false;
+	}
+	state->publishing = transition;
+	PG_TRY();
+	{
+		if (directory >= 0 && budget && ClusterColdRecoveryDebtCurrentV2(start, state)
+			&& cluster_recovery_cold_debt_readback_binding(start, state, transition,
+				&view, &successor, digest)
+			&& cluster_control_debt_basis_current_v2(state->selection, directory)
+			&& cluster_recovery_debt_publication_bound(start, transition)
+			&& cluster_control_debt_publish_selected_v2(transition, directory, budget)
+			&& cluster_recovery_debt_publication_bound(start, transition))
+		{
+			state->publishing = NULL;
+			accepted = ClusterColdRecoveryDebtAcceptPreparedV2(start, state, transition,
+				directory, budget);
+		}
+	}
+	PG_FINALLY();
+	{
+		state->publishing = NULL;
+		if (!accepted)
+		{
+			state->failed = true;
+			cluster_recovery_cold_start->revoked = true;
+			cluster_recovery_checkpoint_revoke_v1(start);
+		}
+	}
+	PG_END_TRY();
+	return accepted;
 }
 
 bool
@@ -6624,8 +6746,8 @@ cluster_recovery_cold_native_files_publish(struct ClusterRecoveryStartV1 *start)
 	return true;
 }
 
-bool
-ClusterBeginColdRecoveryTx(EndOfWalRecoveryInfo *info)
+static bool
+cluster_begin_cold_recovery_tx(EndOfWalRecoveryInfo *info)
 {
 	struct ClusterRecoveryStartV1 *start;
 	ClusterWalWriterToken writer;
@@ -6745,6 +6867,23 @@ ClusterBeginColdRecoveryTx(EndOfWalRecoveryInfo *info)
 	}
 	info->cluster_tx_start = start;
 	return true;
+}
+
+bool
+ClusterBeginColdRecoveryTx(EndOfWalRecoveryInfo *info)
+{
+	bool begun;
+	PG_TRY();
+	{
+		begun = cluster_begin_cold_recovery_tx(info);
+	}
+	PG_CATCH();
+	{
+		cluster_recovery_relmap_release(0, (Datum)0);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	return begun;
 }
 
 void
@@ -8940,8 +9079,17 @@ PerformWalRecovery(void)
 		{
 			XLogRecPtr	merged_end;
 
-			merged_end = cluster_recovery_typed_replay(&cluster_typed, &replayTLI,
+			PG_TRY();
+			{
+				merged_end = cluster_recovery_typed_replay(&cluster_typed, &replayTLI,
 													   &cluster_fence_plan);
+			}
+			PG_CATCH();
+			{
+				cluster_recovery_relmap_release(0, (Datum)0);
+				PG_RE_THROW();
+			}
+			PG_END_TRY();
 			RmgrCleanup();
 			ereport(LOG, (errmsg("redo done (merged) at %X/%X system usage: %s",
 								 LSN_FORMAT_ARGS(merged_end), pg_rusage_show(&ru0))));
@@ -9340,6 +9488,7 @@ cluster_recovery_typed_fail(ClusterRecoveryFencePlan **fence_plan, ClusterColdTy
 													: CLUSTER_COLD_OK);
 	bool		released = true;
 
+	cluster_recovery_relmap_release(0, (Datum)0);
 	if (fence_plan != NULL && *fence_plan != NULL)
 	{
 		released = cluster_recovery_merge_fence_plan_release_serial(*fence_plan);
@@ -10233,6 +10382,11 @@ cluster_recovery_typed_replay(ClusterColdTypedV1 **typed_address, TimeLineID *re
 										  "the selected source cannot be opened");
 	}
 	cluster_cold_replay_window_enter_v1();
+	if (typed->plan->relmap_disk_required
+		&& (!cluster_cold_typed_sources_current_v1(typed, *fence_plan)
+			|| !cluster_recovery_relmap_namespace_enter() || !cold_relmap_disk_preflight(typed, *fence_plan)))
+		cluster_recovery_typed_fail(fence_plan, typed_address, "cold relation map disk preflight failed",
+			"Registered files do not match the original serial recovery inputs.");
 	if (!cluster_cold_typed_sync_sources_v1(typed, *fence_plan))
 		cluster_recovery_typed_fail(fence_plan, typed_address,
 									"typed cold recovery source durability refused",

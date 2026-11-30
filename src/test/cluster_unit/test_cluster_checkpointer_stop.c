@@ -38,7 +38,7 @@ static bool pi_scope_retained;
 static unsigned pi_scope_releases;
 static bool retry_apply, retry_applied, shared_config_saw_retry;
 static bool requested, prepare_ok, stopped_ok, complete_ok, fail_checkpoint, fail_at_finish;
-static bool native_mode, native_stopped_ok;
+static bool native_mode, native_stopped_ok, thread_dir_configured;
 static unsigned native_stopped_calls;
 bool cluster_shared_config;
 static bool v2_ref_ok, v2_observe_ok;
@@ -270,6 +270,12 @@ ShutdownXLOG(int code, Datum arg)
 	}
 }
 bool
+cluster_wal_thread_dir_configured(void)
+{
+	return thread_dir_configured;
+}
+
+bool
 cluster_wal_state_publish_stopped(void)
 {
 	stopped_calls++;
@@ -444,6 +450,7 @@ reset_fixture(void)
 	tail_ok = true;
 	retiring_mode = NoLock;
 	memset(&cf_attempt, 0, sizeof(cf_attempt));
+	thread_dir_configured = true;
 	native_mode = false;
 	native_stopped_ok = true;
 	native_stopped_calls = 0;
@@ -521,6 +528,27 @@ UT_TEST(original_noncurrent_path_is_unchanged)
 	UT_ASSERT_EQ(exit_code, 0);
 	UT_ASSERT(strcmp(trace, "RpWScE") == 0);
 }
+UT_TEST(ordinary_stop_without_stopped_cannot_publish_a_clean_leave)
+{
+	reset_fixture();
+	requested = false;
+	stopped_ok = false;
+	run_handler();
+	UT_ASSERT_EQ(checkpoint_calls, 1);
+	UT_ASSERT_EQ(stopped_calls, 1);
+	UT_ASSERT_EQ(old_drain_calls, 0);
+	UT_ASSERT_EQ(thread_close_calls, 0);
+	UT_ASSERT_EQ(exit_code, 0);
+
+	/* A cluster without a WAL registry can still hand off its ordinary locks. */
+	reset_fixture();
+	requested = stopped_ok = thread_dir_configured = false;
+	run_handler();
+	UT_ASSERT_EQ(old_drain_calls, 1);
+	UT_ASSERT_EQ(thread_close_calls, 0);
+	UT_ASSERT_EQ(exit_code, 0);
+}
+
 UT_TEST(current_calls_real_shutdown_between_two_current_barriers)
 {
 	reset_fixture();
@@ -762,7 +790,7 @@ main(void)
 		UT_DONE();
 		return ut_failed_count != 0;
 	}
-	UT_PLAN(20);
+	UT_PLAN(21);
 	UT_RUN(stopped_rejects_usable_hold_without_spending_tail);
 	UT_RUN(stopped_wait_retires_exact_owner_before_reobserving);
 	UT_RUN(failed_checkpoint_never_arms_the_tail);
@@ -770,6 +798,7 @@ main(void)
 	UT_RUN(no_shutdown_is_not_a_stop_request);
 	UT_RUN(idle_retry_updates_native_shared_configuration);
 	UT_RUN(original_noncurrent_path_is_unchanged);
+	UT_RUN(ordinary_stop_without_stopped_cannot_publish_a_clean_leave);
 	UT_RUN(current_calls_real_shutdown_between_two_current_barriers);
 	UT_RUN(current_prepare_failure_never_checkpoints_or_falls_back);
 	UT_RUN(checkpoint_error_cannot_publish_stopped);

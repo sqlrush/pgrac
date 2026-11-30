@@ -10,6 +10,7 @@
 #include "cluster/cluster_epoch.h"
 #include "cluster/cluster_external_fence.h"
 #include "cluster/cluster_guc.h"
+#include "cluster/cluster_qvotec.h"
 #include "cluster/storage/cluster_shared_fs.h"
 #include "common/pgrac_external_fence_protocol.h"
 
@@ -48,6 +49,9 @@ static ClusterFormationWitnessResult stub_formation_result;
 static uint16 stub_formation_origin_thread;
 static ClusterFenceAuthorityProof stub_formation_authority;
 static ClusterFormationSnapshotV1 stub_formation_snapshot;
+static uint64 stub_membership_cut;
+static uint64 stub_self_boot;
+static bool change_cut_during_capture;
 static uint64 stub_external_admit_requested;
 static uint64 stub_external_write_excluded;
 static uint64 stub_external_unavailable;
@@ -77,6 +81,71 @@ static ClusterControlRootResult stub_cold_root_result;
 static unsigned stub_cold_root_reads;
 static ClusterFormationWitnessResult stub_cold_classification_result;
 
+/* Drive LMON and the QVOTEC cache against independent memory: a new
+ * majority scan can legitimately renew the same on-disk marker. */
+static ClusterReconfigState live_reconfig;
+#define live_membership live_reconfig.membership
+static ClusterWriteFenceShmem live_fence;
+static ClusterWriteFenceShmem *cluster_write_fence_shmem = &live_fence;
+static ClusterReconfigState *ReconfigShmem = &live_reconfig;
+static ClusterMembershipTable *MembershipTable = &live_membership;
+static pg_atomic_uint64 cut_atomic;
+static pg_atomic_uint64 *MembershipCutGeneration = &cut_atomic;
+static bool use_live_cache, leave_on_connect;
+static unsigned classification_captures;
+#ifdef USE_ASSERT_CHECKING
+void (*cluster_write_fence_cache_test_after_publish_acquire_hook)(void);
+void (*cluster_write_fence_cache_test_before_invalidate_acquire_hook)(void);
+#endif
+#define cluster_sinval_reset_all_on_reconfig() ((void)0)
+#define cluster_epoch_observe_remote(epoch) (abort(), false)
+#define cluster_undo_horizon_note_self_member() abort()
+#define LWLockAcquire(lock, mode) ((void)0)
+#define LWLockRelease(lock) ((void)0)
+#undef elog
+#define elog(...) ((void)0)
+#include "test_cluster_external_fence_publication.inc"
+#undef LWLockRelease
+#undef LWLockAcquire
+#undef cluster_undo_horizon_note_self_member
+#undef cluster_epoch_observe_remote
+#undef cluster_sinval_reset_all_on_reconfig
+
+static void
+renew_disk_marker(void)
+{
+	ClusterFenceMarker disks[3] = {stub_formation_authority.marker, stub_formation_authority.marker};
+	ClusterFenceDiskVoteState votes[3] = {CLUSTER_FENCE_DISK_VOTE_VALID,
+		CLUSTER_FENCE_DISK_VOTE_VALID, CLUSTER_FENCE_DISK_VOTE_EMPTY};
+	ClusterFenceAuthorityProof proof;
+	uint64 scan = cluster_write_fence_authority_cache_sequence();
+
+	UT_ASSERT_EQ(cluster_fence_authority_prove_v1(disks, votes, 3, &proof),
+				 CLUSTER_FENCE_AUTHORITY_OK);
+	UT_ASSERT_EQ(proof.agree_disk_count, 2);
+	UT_ASSERT_EQ(proof.total_disk_count, 3);
+	UT_ASSERT(cluster_write_fence_authority_cache_publish_if_unchanged(&proof.marker, 100, scan));
+	UT_ASSERT_EQ(cluster_write_fence_revalidate_cached_nowait(&stub_formation_authority.marker, 100),
+				 CLUSTER_FENCE_CACHE_MATCH);
+}
+
+static void
+publish_clean_leave(void)
+{
+	ReconfigEvent leave = live_reconfig.last_applied;
+	int departing = CLUSTER_MAX_NODES - 1;
+
+	leave.reconfig_kind = RECONFIG_KIND_CLEAN_LEAVE;
+	leave.old_epoch = stub_cluster_epoch;
+	leave.new_epoch = ++stub_cluster_epoch;
+	leave.event_id++;
+	dead_bitmap_set_bit(leave.dead_bitmap, departing);
+	cluster_reconfig_publish_event(&leave);
+	cluster_reconfig_record_clean_departed(departing, leave.new_epoch, false);
+	UT_ASSERT_EQ(cluster_write_fence_revalidate_cached_nowait(&stub_formation_authority.marker, 100),
+				 CLUSTER_FENCE_CACHE_INVALID);
+	renew_disk_marker();
+}
 
 extern bool cluster_external_fence_runtime_active(void);
 extern bool
@@ -106,6 +175,8 @@ cluster_external_fence_test_connect_root_daemon(int timeout_ms)
 
 	(void)timeout_ms;
 	if (stub_root_transport_index < stub_root_transport_count) {
+		if (leave_on_connect && stub_root_transport_index == 1)
+			publish_clean_leave();
 		fd = stub_root_transport_fds[stub_root_transport_index];
 		stub_root_transport_fds[stub_root_transport_index] = -1;
 		stub_root_transport_index++;
@@ -207,16 +278,49 @@ ClusterFormationWitnessResult
 cluster_formation_witness_revalidate_nowait(const ClusterFormationWitnessV1 *witness)
 {
 	(void)witness;
+	if (use_live_cache && cluster_write_fence_revalidate_cached_nowait(
+			&stub_formation_authority.marker, 100) != CLUSTER_FENCE_CACHE_MATCH)
+		return CLUSTER_FORMATION_WITNESS_UNSTABLE;
 	return stub_formation_result;
+}
+
+uint64
+cluster_membership_cut_generation(void)
+{
+	return use_live_cache ? pg_atomic_read_u64(&cut_atomic) : stub_membership_cut;
+}
+
+bool
+cluster_membership_cut_generation_current(uint64 expected)
+{
+	return expected != 0 && expected == cluster_membership_cut_generation();
+}
+
+uint64
+cluster_qvotec_get_self_incarnation(void)
+{
+	return stub_self_boot;
 }
 
 ClusterFormationWitnessResult
 cluster_formation_classification_revalidate_nowait(
-	uint16 origin_thread pg_attribute_unused(),
-	const ClusterFenceAuthorityProof *authority pg_attribute_unused(),
-	const ClusterFormationSnapshotV1 *snapshot pg_attribute_unused())
+	uint16 origin_thread,
+	const ClusterFenceAuthorityProof *authority,
+	const ClusterFormationSnapshotV1 *snapshot)
 {
-	return stub_cold_classification_result;
+	classification_captures++;
+	if (use_live_cache) {
+		ClusterFormationSnapshotV1 observed = {0};
+
+		cluster_reconfig_capture_formation_locked(origin_thread - 1, &observed);
+		return cluster_formation_witness_decide_v1(snapshot, authority, &observed, origin_thread, true);
+	}
+	if (change_cut_during_capture)
+		stub_membership_cut += 2;
+	if (snapshot->reserved[0] == CLUSTER_FORMATION_SNAPSHOT_RECOVERY_CONTROL)
+		return stub_cold_classification_result;
+	return memcmp(&snapshot->membership, &live_membership, sizeof(live_membership)) == 0
+		? CLUSTER_FORMATION_WITNESS_READY : CLUSTER_FORMATION_WITNESS_UNSTABLE;
 }
 
 ClusterControlRootResult
@@ -448,6 +552,41 @@ prepare_two_writer_formation(const ClusterRecoveryDutyKey *duty)
 		= duty->origin_owner_incarnation;
 	stub_formation_snapshot.membership.last_admitted_incarnation[2] = UINT64_C(0x300000003);
 	stub_formation_snapshot.local_epoch = UINT64_C(4);
+	cluster_node_id = 3;
+	stub_self_boot = 73;
+	stub_formation_snapshot.self_join_admitted = true;
+	stub_formation_snapshot.membership.membership_state[3] = CLUSTER_MEMBER_MEMBER;
+	stub_formation_snapshot.membership.last_admitted_incarnation[3] = stub_self_boot;
+	stub_formation_snapshot.membership.membership_state[CLUSTER_MAX_NODES - 1] = CLUSTER_MEMBER_MEMBER;
+	stub_formation_snapshot.membership.last_admitted_incarnation[CLUSTER_MAX_NODES - 1] = 81;
+	stub_membership_cut = 12;
+	pg_atomic_init_u64(&cut_atomic, stub_membership_cut);
+	stub_cluster_epoch = stub_formation_snapshot.local_epoch;
+	stub_formation_snapshot.victim_incarnation = duty->origin_owner_incarnation;
+	stub_formation_snapshot.applied.event_id = stub_formation_authority.marker.fence_event_id;
+	stub_formation_snapshot.applied.coordinator_node_id = cluster_node_id;
+	stub_formation_snapshot.applied.cssd_dead_generation = stub_formation_authority.marker.fence_generation;
+	stub_formation_snapshot.applied.observer_role = CLUSTER_RECONFIG_OBSERVER_COORDINATOR;
+	stub_formation_snapshot.applied.new_epoch = stub_cluster_epoch;
+	stub_formation_snapshot.applied.old_epoch = stub_cluster_epoch - 1;
+	stub_formation_snapshot.applied.event_seq = 8;
+	stub_formation_snapshot.applied.reconfig_kind = RECONFIG_KIND_FAIL_STOP;
+	stub_formation_snapshot.applied.dead_bitmap[0] = 1;
+	stub_formation_snapshot.removed_bitmap[0] = 4;
+	memset(&live_reconfig, 0, sizeof(live_reconfig));
+	live_reconfig.self_join_admitted = true;
+	memcpy(live_reconfig.removed_bitmap, stub_formation_snapshot.removed_bitmap,
+		   sizeof(live_reconfig.removed_bitmap));
+	pg_atomic_init_u32(&live_reconfig.prebump_sync_active, 0);
+	live_reconfig.last_applied = stub_formation_snapshot.applied;
+	pg_atomic_init_u64(&live_reconfig.apply_counter, live_reconfig.last_applied.event_seq);
+	pg_atomic_init_u64(&live_reconfig.clean_departed_count, 0);
+	pg_atomic_init_u64(&live_fence.authority_cache_seq, 0);
+	pg_atomic_init_u32(&live_fence.authority_cache_valid, 0);
+	use_live_cache = leave_on_connect = false;
+	classification_captures = 0;
+	change_cut_during_capture = false;
+	live_membership = stub_formation_snapshot.membership;
 	stub_local_capabilities = PGRAC_IC_HELLO_CAP_CONTROL_ROOT_V1;
 	stub_runtime_active = true;
 	stub_protected_set_identity_available = true;
@@ -709,32 +848,7 @@ UT_TEST(test_external_fence_need_set_builds_complete_sorted_writers)
 	const PgracExternalFenceNeedV1 *second;
 
 	fill_valid_duty(&duty);
-	memset(&stub_formation_authority, 0, sizeof(stub_formation_authority));
-	memset(&stub_formation_snapshot, 0, sizeof(stub_formation_snapshot));
-	stub_formation_result = CLUSTER_FORMATION_WITNESS_READY;
-	stub_formation_origin_thread = duty.origin_thread_id;
-	stub_formation_authority.total_disk_count = 3;
-	stub_formation_authority.agree_disk_count = 2;
-	stub_formation_authority.marker.magic = CLUSTER_FENCE_MARKER_MAGIC;
-	stub_formation_authority.marker.version = CLUSTER_FENCE_MARKER_VERSION;
-	stub_formation_authority.marker.fence_epoch = UINT64_C(4);
-	stub_formation_authority.marker.fence_event_id = UINT64_C(99);
-	stub_formation_authority.marker.fence_generation = UINT64_C(7);
-	stub_formation_authority.marker.issuer_node_id = 3;
-	stub_formation_authority.marker.fenced_dead_bitmap[0] = UINT8_C(0x05);
-	stub_formation_authority.marker.marker_kind = CLUSTER_FENCE_MARKER_KIND_FENCE;
-	stub_formation_snapshot.excluded_bitmap[0] = UINT8_C(0x05);
-	stub_formation_snapshot.membership.membership_state[0] = CLUSTER_MEMBER_DEAD;
-	stub_formation_snapshot.membership.membership_state[2] = CLUSTER_MEMBER_REMOVED;
-	stub_formation_snapshot.membership.last_admitted_incarnation[0] = duty.origin_owner_incarnation;
-	stub_formation_snapshot.membership.last_admitted_incarnation[2] = UINT64_C(0x300000003);
-	stub_formation_snapshot.local_epoch = UINT64_C(4);
-	stub_local_capabilities = PGRAC_IC_HELLO_CAP_CONTROL_ROOT_V1;
-	stub_runtime_active = true;
-	stub_protected_set_identity_available = true;
-	stub_protected_set_identity.backend_id = CLUSTER_SHARED_FS_BACKEND_BLOCK_DEVICE;
-	memcpy(stub_protected_set_identity.storage_uuid, duty.storage_uuid,
-		   sizeof(stub_protected_set_identity.storage_uuid));
+	prepare_two_writer_formation(&duty);
 
 	UT_ASSERT_EQ(cluster_external_fence_need_set_build(&duty, formation, &needs),
 				 PGRAC_EXTERNAL_FENCE_NEED_SET_OK);
@@ -809,6 +923,181 @@ UT_TEST(test_external_fence_need_set_rejects_incomplete_authority)
 	UT_ASSERT(needs == NULL);
 	stub_runtime_active = false;
 	stub_protected_set_identity_available = false;
+}
+
+UT_TEST(test_online_takeover_requires_terminal_isolation)
+{
+	ClusterRecoveryDutyKey duty;
+	const ClusterFormationWitnessV1 *formation = (const ClusterFormationWitnessV1 *)(uintptr_t)1;
+	PgracExternalFenceNeedSetV1 *needs = NULL;
+	PgracExternalFenceDenyReason reason;
+
+	fill_valid_duty(&duty);
+	prepare_two_writer_formation(&duty);
+	stub_same_host_available = true;
+	stub_runtime_active = false;
+	UT_ASSERT_EQ(cluster_external_fence_need_set_build(&duty, formation, &needs),
+				 PGRAC_EXTERNAL_FENCE_NEED_SET_CAPABILITY_UNAVAILABLE);
+	UT_ASSERT(needs == NULL);
+	stub_runtime_active = true;
+	UT_ASSERT_EQ(cluster_external_fence_need_set_build(&duty, formation, &needs),
+				 PGRAC_EXTERNAL_FENCE_NEED_SET_OK);
+	UT_ASSERT(!cluster_external_fence_revalidate_set_nowait(NULL, needs, formation, &reason));
+	cluster_external_fence_need_set_release(&needs);
+	stub_same_host_available = false;
+}
+
+UT_TEST(test_online_takeover_requires_current_survivor_identities)
+{
+	ClusterRecoveryDutyKey duty;
+	const ClusterFormationWitnessV1 *formation = (const ClusterFormationWitnessV1 *)(uintptr_t)1;
+	const int peer = CLUSTER_MAX_NODES - 1;
+	PgracExternalFenceNeedSetV1 *needs = NULL;
+
+	fill_valid_duty(&duty);
+	for (int i = 0; i < 8; i++) {
+		prepare_two_writer_formation(&duty);
+		switch (i) {
+		case 0: stub_formation_snapshot.membership.last_admitted_incarnation[peer] = 0; break;
+		case 1: stub_self_boot++; break;
+		case 2: cluster_node_id = duty.origin_node_id; break;
+		case 3: stub_membership_cut = 0; break;
+		case 4: change_cut_during_capture = true; break;
+		case 5: live_membership.last_admitted_incarnation[peer]++; break;
+		case 6: stub_formation_snapshot.membership.membership_state[peer] = CLUSTER_MEMBER_JOINING; break;
+		case 7: stub_formation_snapshot.clean_departed_bitmap[peer / 8] |= 1u << (peer % 8); break;
+		}
+		if (i != 5)
+			live_membership = stub_formation_snapshot.membership;
+		UT_ASSERT_EQ(cluster_external_fence_need_set_build(&duty, formation, &needs),
+					 PGRAC_EXTERNAL_FENCE_NEED_SET_MEMBERSHIP_UNSTABLE);
+		UT_ASSERT(needs == NULL);
+		cluster_external_fence_need_set_release(&needs);
+	}
+}
+
+static void
+start_two_providers(pid_t children[2])
+{
+	int sockets[2][2];
+	int i;
+
+	stub_root_transport_count = 2;
+	stub_root_transport_index = 0;
+	stub_external_admit_requested = stub_external_write_excluded = 0;
+	for (i = 0; i < 2; i++) {
+		UT_ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets[i]), 0);
+		children[i] = fork();
+		UT_ASSERT(children[i] >= 0);
+		if (children[i] == 0) {
+			int child_rc;
+			int prior;
+
+			for (prior = 0; prior < i; prior++)
+				(void)close(sockets[prior][0]);
+			(void)close(sockets[i][0]);
+			child_rc = test_only_affirmative_provider_child(sockets[i][1]);
+			(void)close(sockets[i][1]);
+			_exit(child_rc);
+		}
+		(void)close(sockets[i][1]);
+		stub_root_transport_fds[i] = sockets[i][0];
+	}
+}
+
+static void
+finish_two_providers(const pid_t children[2])
+{
+	int status;
+	int i;
+
+	for (i = 0; i < 2; i++) {
+		if (stub_root_transport_fds[i] >= 0) {
+			(void)close(stub_root_transport_fds[i]);
+			stub_root_transport_fds[i] = -1;
+		}
+		UT_ASSERT_EQ(waitpid(children[i], &status, 0), children[i]);
+		UT_ASSERT(WIFEXITED(status));
+		UT_ASSERT_EQ(WEXITSTATUS(status), 0);
+	}
+	stub_root_transport_count = stub_root_transport_index = 0;
+}
+
+UT_TEST(test_second_dead_writer_precedes_new_event_and_disk_marker)
+{
+	ClusterRecoveryDutyKey duty;
+	const ClusterFormationWitnessV1 *formation = (const ClusterFormationWitnessV1 *)(uintptr_t)1;
+	PgracExternalFenceNeedSetV1 *needs = NULL;
+	PgracExternalFenceAdmissionSetV1 *issued = NULL;
+	pid_t children[2];
+	int second = 2;
+
+	fill_valid_duty(&duty);
+	prepare_two_writer_formation(&duty);
+	use_live_cache = true;
+	stub_external_admit_requested = 0;
+	stub_formation_authority.marker.fenced_dead_bitmap[0] = 1;
+	stub_formation_snapshot.excluded_bitmap[0] = 1;
+	stub_formation_snapshot.removed_bitmap[0] = live_reconfig.removed_bitmap[0] = 0;
+	live_membership.membership_state[second] = CLUSTER_MEMBER_MEMBER;
+	renew_disk_marker();
+	cluster_membership_set_state(second, CLUSTER_MEMBER_DEAD);
+	renew_disk_marker();
+	stub_formation_snapshot.membership = live_membership;
+	UT_ASSERT_EQ(cluster_formation_classification_revalidate_nowait(duty.origin_thread_id,
+		&stub_formation_authority, &stub_formation_snapshot), CLUSTER_FORMATION_WITNESS_READY);
+	UT_ASSERT_EQ(cluster_external_fence_need_set_build(&duty, formation, &needs),
+				 PGRAC_EXTERNAL_FENCE_NEED_SET_MEMBERSHIP_UNSTABLE);
+	if (needs != NULL) {
+		(void)cluster_external_fence_admit_set_wait(needs, formation, 1000, &issued);
+		cluster_external_fence_admission_set_release(&issued);
+	}
+	UT_ASSERT_EQ(stub_external_admit_requested, 0);
+	UT_ASSERT(needs == NULL);
+	cluster_external_fence_need_set_release(&needs);
+
+	/* A persisted clean departure and a never-admitted CSSD-DEAD slot
+	 * contribute no old writer; both stay present in the classification. */
+	cluster_reconfig_record_clean_departed(4, 3, false);
+	memcpy(stub_formation_snapshot.clean_departed_bitmap, live_reconfig.clean_departed_bitmap,
+		   sizeof(stub_formation_snapshot.clean_departed_bitmap));
+	live_membership.membership_state[4] = live_membership.membership_state[5] = CLUSTER_MEMBER_DEAD;
+	live_membership.last_admitted_incarnation[4] = 52;
+	stub_formation_snapshot.membership = live_membership;
+	stub_formation_snapshot.applied.old_epoch = stub_cluster_epoch;
+	stub_formation_snapshot.applied.new_epoch = ++stub_cluster_epoch;
+	stub_formation_snapshot.applied.event_id++;
+	dead_bitmap_set_bit(stub_formation_snapshot.applied.dead_bitmap, second);
+	cluster_reconfig_publish_event(&stub_formation_snapshot.applied);
+	stub_formation_snapshot.applied = live_reconfig.last_applied;
+	stub_formation_snapshot.local_epoch = stub_cluster_epoch;
+	stub_formation_snapshot.excluded_bitmap[0] = 5;
+	renew_disk_marker();
+	UT_ASSERT_EQ(cluster_external_fence_need_set_build(&duty, formation, &needs),
+				 PGRAC_EXTERNAL_FENCE_NEED_SET_MEMBERSHIP_UNSTABLE);
+	cluster_external_fence_need_set_release(&needs);
+	stub_formation_authority.marker.fence_epoch = stub_cluster_epoch;
+	stub_formation_authority.marker.fence_event_id = live_reconfig.last_applied.event_id;
+	stub_formation_authority.marker.fenced_dead_bitmap[0] = 5;
+	renew_disk_marker();
+	UT_ASSERT_EQ(cluster_external_fence_need_set_build(&duty, formation, &needs),
+				 PGRAC_EXTERNAL_FENCE_NEED_SET_OK);
+	UT_ASSERT_EQ(cluster_external_fence_need_set_count(needs), 2);
+	start_two_providers(children);
+	UT_ASSERT_EQ(cluster_external_fence_admit_set_wait(needs, formation, 5000, &issued),
+				 PGRAC_EXTERNAL_FENCE_WRITE_EXCLUDED);
+	UT_ASSERT_EQ(stub_external_admit_requested, 2);
+	if (issued != NULL) {
+		const PgracExternalFenceBindingV1 *a = cluster_external_fence_admission_set_binding_at(issued, 0);
+		const PgracExternalFenceBindingV1 *b = cluster_external_fence_admission_set_binding_at(issued, 1);
+		UT_ASSERT(a && a->victim_node_id == 0 && a->victim_incarnation == duty.origin_owner_incarnation);
+		UT_ASSERT(b && b->victim_node_id == second
+				  && b->victim_incarnation == live_membership.last_admitted_incarnation[second]);
+	}
+	cluster_external_fence_admission_set_release(&issued);
+	finish_two_providers(children);
+	cluster_external_fence_need_set_release(&needs);
+	use_live_cache = false;
 }
 
 /* PGRAC: claim-profile syntax never substitutes for the formation writer
@@ -1350,74 +1639,45 @@ UT_TEST(test_external_fence_mapping_reload_closes_old_and_fresh_admits)
 	stub_runtime_active = false;
 }
 
-UT_TEST(test_external_fence_admit_set_ands_all_sorted_writers)
+typedef enum ProviderEvent {
+	PROVIDER_STABLE,
+	LEAVE_DURING_WAIT,
+	LEAVE_AFTER_GRANT,
+	REPUBLISH_SAME_EPOCH
+} ProviderEvent;
+
+static void
+check_sorted_provider_admissions(ProviderEvent event)
 {
 	ClusterRecoveryDutyKey duty;
 	const ClusterFormationWitnessV1 *formation = (const ClusterFormationWitnessV1 *)(uintptr_t)1;
 	const ClusterFormationWitnessV1 *replacement = (const ClusterFormationWitnessV1 *)(uintptr_t)2;
 	PgracExternalFenceNeedSetV1 *needs = NULL;
 	PgracExternalFenceAdmissionSetV1 *admissions = NULL;
+	PgracExternalFenceNeedSetV1 *new_needs = NULL;
 	PgracExternalFenceDenyReason reason = PGRAC_EXTERNAL_FENCE_DENY_NONE;
 	const PgracExternalFenceBindingV1 *binding;
-	int sockets[2][2];
 	pid_t children[2];
-	int status;
-	int i;
 
 	fill_valid_duty(&duty);
-	memset(&stub_formation_authority, 0, sizeof(stub_formation_authority));
-	memset(&stub_formation_snapshot, 0, sizeof(stub_formation_snapshot));
-	stub_formation_result = CLUSTER_FORMATION_WITNESS_READY;
-	stub_formation_origin_thread = duty.origin_thread_id;
-	stub_formation_authority.total_disk_count = 3;
-	stub_formation_authority.agree_disk_count = 2;
-	stub_formation_authority.marker.magic = CLUSTER_FENCE_MARKER_MAGIC;
-	stub_formation_authority.marker.version = CLUSTER_FENCE_MARKER_VERSION;
-	stub_formation_authority.marker.fence_epoch = UINT64_C(4);
-	stub_formation_authority.marker.fence_event_id = UINT64_C(99);
-	stub_formation_authority.marker.fence_generation = UINT64_C(7);
-	stub_formation_authority.marker.issuer_node_id = 3;
-	stub_formation_authority.marker.fenced_dead_bitmap[0] = UINT8_C(0x05);
-	stub_formation_authority.marker.marker_kind = CLUSTER_FENCE_MARKER_KIND_FENCE;
-	stub_formation_snapshot.excluded_bitmap[0] = UINT8_C(0x05);
-	stub_formation_snapshot.membership.membership_state[0] = CLUSTER_MEMBER_DEAD;
-	stub_formation_snapshot.membership.membership_state[2] = CLUSTER_MEMBER_REMOVED;
-	stub_formation_snapshot.membership.last_admitted_incarnation[0] = duty.origin_owner_incarnation;
-	stub_formation_snapshot.membership.last_admitted_incarnation[2] = UINT64_C(0x300000003);
-	stub_formation_snapshot.local_epoch = UINT64_C(4);
-	stub_local_capabilities = PGRAC_IC_HELLO_CAP_CONTROL_ROOT_V1;
-	stub_runtime_active = true;
-	stub_protected_set_identity_available = true;
-	stub_protected_set_identity.backend_id = CLUSTER_SHARED_FS_BACKEND_BLOCK_DEVICE;
-	memcpy(stub_protected_set_identity.storage_uuid, duty.storage_uuid,
-		   sizeof(stub_protected_set_identity.storage_uuid));
+	prepare_two_writer_formation(&duty);
+	use_live_cache = true;
+	leave_on_connect = event == LEAVE_DURING_WAIT;
+	renew_disk_marker();
 	UT_ASSERT_EQ(cluster_external_fence_need_set_build(&duty, formation, &needs),
 				 PGRAC_EXTERNAL_FENCE_NEED_SET_OK);
 	UT_ASSERT(needs != NULL);
 
-	stub_root_transport_count = 2;
-	stub_root_transport_index = 0;
-	stub_external_admit_requested = 0;
-	for (i = 0; i < 2; i++) {
-		UT_ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets[i]), 0);
-		children[i] = fork();
-		UT_ASSERT(children[i] >= 0);
-		if (children[i] == 0) {
-			int child_rc;
-			int prior;
-
-			for (prior = 0; prior < i; prior++)
-				(void)close(sockets[prior][0]);
-			(void)close(sockets[i][0]);
-			child_rc = test_only_affirmative_provider_child(sockets[i][1]);
-			(void)close(sockets[i][1]);
-			_exit(child_rc);
-		}
-		(void)close(sockets[i][1]);
-		stub_root_transport_fds[i] = sockets[i][0];
-	}
+	start_two_providers(children);
 	UT_ASSERT_EQ(cluster_external_fence_admit_set_wait(needs, formation, 5000, &admissions),
-				 PGRAC_EXTERNAL_FENCE_WRITE_EXCLUDED);
+				 event == LEAVE_DURING_WAIT ? PGRAC_EXTERNAL_FENCE_UNAVAILABLE : PGRAC_EXTERNAL_FENCE_WRITE_EXCLUDED);
+	UT_ASSERT_EQ(stub_external_write_excluded, 2);
+	if (event == LEAVE_DURING_WAIT) {
+		UT_ASSERT(admissions == NULL);
+		UT_ASSERT_EQ(cluster_external_fence_last_deny_reason(), PGRAC_EXTERNAL_FENCE_DENY_WRITER_SET_STALE);
+		UT_ASSERT_EQ(stub_external_admit_requested, 2);
+		goto cleanup;
+	}
 	UT_ASSERT(admissions != NULL);
 	UT_ASSERT_EQ(cluster_external_fence_admission_set_count(admissions), 2);
 	binding = cluster_external_fence_admission_set_binding_at(admissions, 0);
@@ -1434,22 +1694,114 @@ UT_TEST(test_external_fence_admit_set_ands_all_sorted_writers)
 		!cluster_external_fence_revalidate_set_nowait(admissions, needs, replacement, &reason));
 	UT_ASSERT_EQ(reason, PGRAC_EXTERNAL_FENCE_DENY_WRITER_SET_STALE);
 	UT_ASSERT_EQ(stub_external_admit_requested, 2);
+	if (event == LEAVE_AFTER_GRANT) {
+		unsigned captures = classification_captures;
+		uint64 cut = cluster_membership_cut_generation();
+		/* A routine renewal of the same marker preserves a live grant. */
+		renew_disk_marker();
+		UT_ASSERT(cluster_external_fence_revalidate_set_nowait(admissions, needs, formation, &reason));
+		publish_clean_leave();
+		UT_ASSERT_EQ(cluster_membership_cut_generation(), cut);
+		UT_ASSERT_EQ(stub_cluster_epoch, stub_formation_snapshot.local_epoch + 1);
+		UT_ASSERT_EQ(cluster_reconfig_get_apply_counter(), stub_formation_snapshot.applied.event_seq + 1);
+		UT_ASSERT(!cluster_external_fence_revalidate_set_nowait(admissions, needs, formation, &reason));
+		UT_ASSERT_EQ(reason, PGRAC_EXTERNAL_FENCE_DENY_WRITER_SET_STALE);
+		UT_ASSERT_EQ(captures, classification_captures);
+		goto cleanup;
+	}
+	if (event == REPUBLISH_SAME_EPOCH) {
+		ReconfigEvent replay = live_reconfig.last_applied;
+		uint64 epoch = stub_cluster_epoch;
+
+		cluster_reconfig_publish_event(&replay);
+		renew_disk_marker();
+		UT_ASSERT_EQ(stub_cluster_epoch, epoch);
+		UT_ASSERT_EQ(cluster_membership_cut_generation(), 12);
+		UT_ASSERT(!cluster_external_fence_revalidate_set_nowait(admissions, needs, formation, &reason));
+		UT_ASSERT_EQ(reason, PGRAC_EXTERNAL_FENCE_DENY_WRITER_SET_STALE);
+		/* Same witness address and writer identities, new event publication. */
+		stub_formation_snapshot.applied = live_reconfig.last_applied;
+		UT_ASSERT_EQ(cluster_external_fence_need_set_build(&duty, formation, &new_needs),
+					 PGRAC_EXTERNAL_FENCE_NEED_SET_OK);
+		UT_ASSERT(!cluster_external_fence_revalidate_set_nowait(admissions, new_needs, formation, &reason));
+		cluster_external_fence_need_set_release(&new_needs);
+		goto cleanup;
+	}
+	/* The same victim proofs cannot authorize a different local boot or
+	 * a later membership cut, even with the same marker and headcount. */
+	stub_runtime_active = false;
+	UT_ASSERT(!cluster_external_fence_revalidate_set_nowait(admissions, needs, formation, &reason));
+	stub_runtime_active = true;
+	stub_self_boot++;
+	UT_ASSERT(!cluster_external_fence_revalidate_set_nowait(admissions, needs, formation, &reason));
+	stub_self_boot--;
+	live_membership.last_admitted_incarnation[CLUSTER_MAX_NODES - 1]++;
+	(void)pg_atomic_fetch_add_u64(&cut_atomic, 2);
+	UT_ASSERT(!cluster_external_fence_revalidate_set_nowait(admissions, needs, formation, &reason));
+	UT_ASSERT_EQ(reason, PGRAC_EXTERNAL_FENCE_DENY_WRITER_SET_STALE);
+	/* Even identical membership bytes after an intervening cut require
+	 * new provider admissions. Keep the original formation pointer. */
+	live_membership.last_admitted_incarnation[CLUSTER_MAX_NODES - 1]--;
+	(void)pg_atomic_fetch_add_u64(&cut_atomic, 2);
+	UT_ASSERT_EQ(cluster_external_fence_need_set_build(&duty, formation, &new_needs),
+				 PGRAC_EXTERNAL_FENCE_NEED_SET_OK);
+	UT_ASSERT(!cluster_external_fence_revalidate_set_nowait(admissions, new_needs, formation, &reason));
+	UT_ASSERT_EQ(reason, PGRAC_EXTERNAL_FENCE_DENY_WRITER_SET_STALE);
+	cluster_external_fence_need_set_release(&new_needs);
+cleanup:
 	cluster_external_fence_admission_set_release(&admissions);
 	UT_ASSERT(admissions == NULL);
-	for (i = 0; i < 2; i++) {
-		if (stub_root_transport_fds[i] >= 0) {
-			(void)close(stub_root_transport_fds[i]);
-			stub_root_transport_fds[i] = -1;
-		}
-		UT_ASSERT_EQ(waitpid(children[i], &status, 0), children[i]);
-		UT_ASSERT(WIFEXITED(status));
-		UT_ASSERT_EQ(WEXITSTATUS(status), 0);
-	}
+	finish_two_providers(children);
 	cluster_external_fence_need_set_release(&needs);
 	stub_root_transport_count = 0;
 	stub_root_transport_index = 0;
 	stub_runtime_active = false;
 	stub_protected_set_identity_available = false;
+	use_live_cache = leave_on_connect = false;
+}
+
+UT_TEST(test_external_fence_admit_set_ands_all_sorted_writers)
+{
+	check_sorted_provider_admissions(PROVIDER_STABLE);
+}
+
+UT_TEST(test_renewed_old_marker_cannot_restore_online_admission)
+{
+	check_sorted_provider_admissions(LEAVE_AFTER_GRANT);
+}
+
+UT_TEST(test_clean_leave_during_provider_wait_rejects_both_live_responses)
+{
+	check_sorted_provider_admissions(LEAVE_DURING_WAIT);
+}
+
+UT_TEST(test_same_epoch_event_publication_cannot_rebind_old_provider_set)
+{
+	check_sorted_provider_admissions(REPUBLISH_SAME_EPOCH);
+}
+
+UT_TEST(test_epoch_advance_before_event_publication_revokes_online_need)
+{
+	ClusterRecoveryDutyKey duty;
+	const ClusterFormationWitnessV1 *formation = (const ClusterFormationWitnessV1 *)(uintptr_t)1;
+	PgracExternalFenceNeedSetV1 *needs = NULL;
+	PgracExternalFenceDenyReason reason;
+	unsigned captures;
+
+	fill_valid_duty(&duty);
+	prepare_two_writer_formation(&duty);
+	use_live_cache = true;
+	renew_disk_marker();
+	UT_ASSERT_EQ(cluster_external_fence_need_set_build(&duty, formation, &needs),
+				 PGRAC_EXTERNAL_FENCE_NEED_SET_OK);
+	captures = classification_captures;
+	stub_cluster_epoch++;
+	UT_ASSERT_EQ(cluster_reconfig_get_apply_counter(), stub_formation_snapshot.applied.event_seq);
+	UT_ASSERT(!cluster_external_fence_need_set_revalidate_nowait(needs, formation, &reason));
+	UT_ASSERT_EQ(reason, PGRAC_EXTERNAL_FENCE_DENY_WRITER_SET_STALE);
+	UT_ASSERT_EQ(captures, classification_captures);
+	cluster_external_fence_need_set_release(&needs);
+	use_live_cache = false;
 }
 
 UT_TEST(test_external_fence_admit_set_reverses_partial_success)
@@ -2156,7 +2508,12 @@ cleanup:
 int
 main(void)
 {
-	UT_PLAN(29);
+	UT_PLAN(36);
+	UT_RUN(test_same_epoch_event_publication_cannot_rebind_old_provider_set);
+	UT_RUN(test_epoch_advance_before_event_publication_revokes_online_need);
+	UT_RUN(test_renewed_old_marker_cannot_restore_online_admission);
+	UT_RUN(test_clean_leave_during_provider_wait_rejects_both_live_responses);
+	UT_RUN(test_second_dead_writer_precedes_new_event_and_disk_marker);
 	UT_RUN(test_external_fence_literals);
 	UT_RUN(test_external_fence_enum_ordinals);
 	UT_RUN(test_external_fence_recovery_layouts);
@@ -2166,6 +2523,8 @@ main(void)
 	UT_RUN(test_external_fence_inactive_capability_builds_no_need_set);
 	UT_RUN(test_external_fence_need_set_builds_complete_sorted_writers);
 	UT_RUN(test_external_fence_need_set_rejects_incomplete_authority);
+	UT_RUN(test_online_takeover_requires_terminal_isolation);
+	UT_RUN(test_online_takeover_requires_current_survivor_identities);
 	UT_RUN(test_external_fence_v2_claim_still_requires_exact_writer);
 	UT_RUN(test_external_fence_cold_need_set_keeps_old_writers_and_live_cohort_separate);
 	UT_RUN(test_external_fence_need_set_reports_capability_refusal_without_stale_predicate);

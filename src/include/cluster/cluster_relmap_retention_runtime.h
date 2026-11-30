@@ -22,6 +22,12 @@ extern void cluster_relmap_retention_runtime_shmem_register(void);
  * live v2 and destructive-consumer activation remain separate gates. */
 extern bool cluster_relmap_retention_runtime_recovery_invalidate_v2(void);
 
+/* Post-CLOG top-level backend hook, before canonical binding teardown. */
+extern void cluster_relmap_retention_runtime_terminal_tt_probe_v2(TransactionId xid);
+/* Original Startup borrows values under the existing normal retention lock. */
+extern bool cluster_relmap_retention_runtime_debt_owner_v2(
+	const ClusterRelmapRetentionKey *, XLogRecPtr wal_end, ClusterRelmapDebtOwnerV2 *);
+
 /* Dormant original-backend preparation, with the same lock/context contract
  * as owner_retention_begin_v2. Supplies the one real runtime retention lock
  * and the original sample's origin directory; callers cannot substitute an

@@ -4,6 +4,8 @@
 #include "storage/shmem.h"
 #include "storage/spin.h"
 #include "storage/lwlock.h"
+#include "cluster/cluster_control_recovered_open.h"
+#include "cluster/cluster_recovery_plan.h"
 #include "cluster/cluster_control_registry_batch.h"
 #include "cluster/cluster_cf_enqueue.h"
 #include "cluster/cluster_recovery_format.h"
@@ -16,6 +18,7 @@
 
 typedef struct NativeFileBank {
 	ClusterControlNativeTableInfoV2 info;
+	uint8 primary_sha256[32];
 	ClusterRecoveryFileIdentityV2 files[CLUSTER_NATIVE_FILES_CAPACITY_V2];
 	ClusterRecoveryFileReservationV1 reservations[CLUSTER_NATIVE_RESERVATIONS_CAPACITY_V2];
 } NativeFileBank;
@@ -743,6 +746,7 @@ native_publish(const ClusterSharedConfigRef *expected, Size budget, uint64 start
 				== 0
 			&& cluster_control_root_relmap_selection_reference_v4(work->selection,
 																  &next->info.control)
+			&& cluster_control_root_native_primary_v4(work->selection, next->primary_sha256)
 			&& cluster_control_root_native_files_copy_v4(
 				work->selection, next->files, CLUSTER_NATIVE_FILES_CAPACITY_V2, &next->info.count)
 			&& native_canonical(next)) {
@@ -796,6 +800,83 @@ cluster_control_native_files_preregister_locked_v2(const ClusterSharedConfigRef 
 	return native_publish(expected, budget, startup, true, origin, first, last);
 }
 
+/* The physical commit authenticates unchanged inventory and creation rows.
+ * Keep the bank and its vectors. Move only the reference and its generation
+ * while the original service slot and this bank still name the predecessor. */
+bool
+cluster_control_native_files_accept_open_v4(const struct ClusterRecoveryCheckpointScopeV1 *scope,
+										   const ClusterRecoveredOpenDeltaV4 *delta)
+{
+	ClusterControlNativeTableInfoV2 *info;
+	bool accepted = false;
+
+	if (!native_files || !cluster_control_root_open_lending_v4(delta))
+		return false;
+	SpinLockAcquire(&native_files->lock);
+	info = &native_files->banks[native_files->active].info;
+	if (!native_files->publishing && !native_files->borrowed
+		&& info->mode == CLUSTER_NATIVE_FILES_MANAGED_V2 && info->startup_generation == delta->boot
+		&& info->table_generation == delta->table && delta->table < UINT64_MAX - 1
+		&& !memcmp(&info->control, &delta->before, sizeof(info->control))
+		&& cluster_recovery_checkpoint_accept_open_locked_v4(scope, delta)) {
+		info->control = delta->after;
+		memcpy(native_files->banks[native_files->active].primary_sha256, delta->primary_sha256, 32);
+		info->table_generation++;
+		accepted = true;
+	}
+	SpinLockRelease(&native_files->lock);
+	return accepted;
+}
+
+/* The coordinator LMON only observes the predecessor. The checkpointer
+ * remains responsible for installing the bank and advancing the slot. */
+bool
+cluster_control_native_files_open_before_current_v4(const ClusterControlRelmapReferenceV2 *before,
+	const uint8 primary_sha256[32], uint64 table, const ClusterRecoveryCheckpointObservationV1 *owner)
+{
+	NativeFileBank *bank;
+	bool current;
+
+	if (MyBackendType != B_LMON || cluster_node_id != 0 || !native_files || !before || !primary_sha256 || !owner)
+		return false;
+	SpinLockAcquire(&native_files->lock);
+	bank = &native_files->banks[native_files->active];
+	current = !native_files->publishing && !native_files->borrowed
+		&& bank->info.mode == CLUSTER_NATIVE_FILES_MANAGED_V2
+		&& bank->info.startup_generation == owner->owner.owner_boot && bank->info.table_generation == table
+		&& !memcmp(&bank->info.control, before, sizeof(*before))
+		&& !memcmp(bank->primary_sha256, primary_sha256, sizeof(bank->primary_sha256))
+		&& cluster_recovery_checkpoint_open_before_current_locked_v4(owner, table);
+	SpinLockRelease(&native_files->lock);
+	return current;
+}
+
+bool
+cluster_control_native_files_accept_peer_open_v4(const ClusterPeerRecoveredOpenV4 *peer)
+{
+	NativeFileBank *bank;
+	bool accepted = false;
+
+	if (!native_files || !cluster_control_root_peer_open_lending_v4(peer))
+		return false;
+	SpinLockAcquire(&native_files->lock);
+	bank = &native_files->banks[native_files->active];
+	if (!native_files->publishing && !native_files->borrowed
+		&& bank->info.mode == CLUSTER_NATIVE_FILES_MANAGED_V2
+		&& bank->info.startup_generation == peer->boot && bank->info.table_generation == peer->table
+		&& peer->table < UINT64_MAX - 1
+		&& !memcmp(&bank->info.control, &peer->before, sizeof(peer->before))
+		&& !memcmp(bank->primary_sha256, peer->previous.primary_sha256, sizeof(bank->primary_sha256))
+		&& cluster_recovery_checkpoint_accept_peer_open_locked_v4(peer)) {
+		bank->info.control = peer->after;
+		bank->info.table_generation++;
+		memcpy(bank->primary_sha256, peer->primary_sha256, sizeof(bank->primary_sha256));
+		accepted = true;
+	}
+	SpinLockRelease(&native_files->lock);
+	return accepted;
+}
+
 /* New control reference, same identities and no removal. Preserve the native
  * table's existing rule that a changed generation cannot strand borrowers. */
 bool
@@ -808,6 +889,8 @@ cluster_control_native_files_accept_debt_v2(ClusterRecoveryDebtTransferV2 *w)
 	SpinLockAcquire(&native_files->lock);
 	ok = !native_files->publishing && native_files->borrowed == 0
 		&& ClusterColdRecoveryDebtFinishLockedV2(w, &native_files->banks[native_files->active].info);
+	if (ok)
+		memcpy(native_files->banks[native_files->active].primary_sha256, w->projection.after.image_sha256, 32);
 	SpinLockRelease(&native_files->lock);
 	return ok;
 }

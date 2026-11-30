@@ -51,6 +51,9 @@ extern bool cluster_wal_inputs_debt_targets_v2(struct ClusterWalInputsV1 *,
 	ClusterRecoveryDebtTransferV2 *);
 extern bool cluster_recovery_census_debt_target_v2(struct ClusterRecoveryCensus *,
 	struct ClusterWalInputsV1 *, ClusterRecoveryDebtTransferV2 *);
+extern bool ClusterColdRecoveryDebtPublishingV2(const struct ClusterRecoveryStartV1 *,
+	const ClusterControlDebtTransitionV2 *, bool check_holders);
+extern bool cluster_control_debt_publish_selected_v2(ClusterControlDebtTransitionV2 *, int, Size);
 extern bool cluster_control_debt_basis_current_v2(ClusterControlRelmapSelectionV2 *, int);
 extern bool cluster_control_native_files_accept_debt_v2(ClusterRecoveryDebtTransferV2 *);
 extern bool ClusterColdRecoveryDebtFinishLockedV2(ClusterRecoveryDebtTransferV2 *,

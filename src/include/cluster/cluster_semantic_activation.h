@@ -355,6 +355,9 @@ typedef struct ClusterSemanticRecoveryOpenV1 {
 	uint64 members[4];
 	ClusterSemanticActivationRecord open;
 } ClusterSemanticRecoveryOpenV1;
+/* A successful checkpointer borrow spans only rename(2); release immediately. */
+extern bool cluster_semantic_recovery_open_lock_v1(const ClusterSemanticRecoveryOpenV1 *expected);
+extern void cluster_semantic_recovery_open_unlock_v1(void);
 extern bool cluster_semantic_recovery_open_input_v1(ClusterSemanticRecoveryOpenV1 *out);
 
 typedef struct ClusterSemanticActivationCasRequest {

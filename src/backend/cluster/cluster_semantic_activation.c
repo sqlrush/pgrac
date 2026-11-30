@@ -18,6 +18,7 @@
 #include "cluster/cluster_semantic_survivor_local.h"
 #include "cluster/cluster_semantic_survivor_close.h"
 #include "cluster/cluster_clean_leave.h"
+#include "cluster/cluster_cf_enqueue.h"
 #include "cluster_wal_inputs_job_private.h"
 
 #include "access/xlog.h"
@@ -777,6 +778,8 @@ typedef struct SemanticServingCompletion {
 	SemanticServingCut cut;
 	ClusterControlRootFileToken token;
 	ClusterSemanticActivationRecord pending_open;
+	/* LMON replacement/withdrawal and the checkpointer's final rename. */
+	LWLock open_publication_lock;
 } SemanticServingCompletion;
 
 static SemanticServingCompletion *SemanticServingReady;
@@ -11089,6 +11092,7 @@ cluster_semantic_activation_shmem_init(void)
 	if (!serving_found) {
 		memset(SemanticServingReady, 0, sizeof(*SemanticServingReady));
 		pg_atomic_init_u64(&SemanticServingReady->publication_seq, 0);
+		LWLockInitialize(&SemanticServingReady->open_publication_lock, LWTRANCHE_CLUSTER_RECONFIG);
 		memset(&semantic_serving, 0, sizeof(semantic_serving));
 	}
 	if (!normal_start_found) {
@@ -15192,7 +15196,7 @@ semantic_serving_ready(const SemanticServingCut *cut)
 	if (seq == 0 || (seq & 1) != 0)
 		return false;
 	pg_read_barrier();
-	memcpy(&copy, SemanticServingReady, sizeof(copy));
+	memcpy(&copy, SemanticServingReady, offsetof(SemanticServingCompletion, open_publication_lock));
 	pg_read_barrier();
 	return pg_atomic_read_u64(&SemanticServingReady->publication_seq) == seq
 		   && memcmp(&copy.cut, cut, sizeof(*cut)) == 0
@@ -15216,7 +15220,7 @@ cluster_semantic_recovery_open_input_v1(ClusterSemanticRecoveryOpenV1 *out)
 	if (!seq || (seq & 1))
 		return false;
 	pg_read_barrier();
-	memcpy(&copy, SemanticServingReady, sizeof(copy));
+	memcpy(&copy, SemanticServingReady, offsetof(SemanticServingCompletion, open_publication_lock));
 	if (copy.token.file_txn_seq || copy.pending_open.phase != CLUSTER_SEMANTIC_PHASE_OPEN
 		|| !copy.pending_open.record_generation || !semantic_serving_cut_read(&live)
 		|| memcmp(&copy.cut, &live, sizeof(live)))
@@ -15288,10 +15292,47 @@ semantic_control_rebind_capture_baseline(const SemanticServingCut *cut)
 	pg_atomic_write_u64(&SemanticControlRebindState->baseline_seq, 2);
 }
 
+/* Called with CF-X after the file pre-syncs and the full recovery-owner
+ * recheck. Serialize just the last live semantic sample and namespace change
+ * with LMON's publication; no durability waits run under this lock. */
+bool
+cluster_semantic_recovery_open_lock_v1(const ClusterSemanticRecoveryOpenV1 *expected)
+{
+	ClusterSemanticRecoveryOpenV1 live;
+	volatile bool same = false;
+
+	if (!expected || MyBackendType != B_CHECKPOINTER || cluster_node_id != 0 || !SemanticServingReady
+		|| !cluster_cf_held_is_clusterwide(ExclusiveLock))
+		return false;
+	LWLockAcquire(&SemanticServingReady->open_publication_lock, LW_EXCLUSIVE);
+	PG_TRY();
+	{
+		same = cluster_semantic_recovery_open_input_v1(&live)
+			&& !memcmp(expected, &live, sizeof(live))
+			&& cluster_cf_held_is_clusterwide(ExclusiveLock);
+	}
+	PG_FINALLY();
+	{
+		if (!same)
+			LWLockRelease(&SemanticServingReady->open_publication_lock);
+	}
+	PG_END_TRY();
+	return same;
+}
+
+void
+cluster_semantic_recovery_open_unlock_v1(void)
+{
+	LWLockRelease(&SemanticServingReady->open_publication_lock);
+}
+
 static void
 semantic_serving_publish(const SemanticServingCut *cut, const ClusterControlRootFileToken *token)
 {
-	uint64 seq = pg_atomic_read_u64(&SemanticServingReady->publication_seq);
+	uint64 seq;
+
+	LWLockAcquire(&SemanticServingReady->open_publication_lock, LW_EXCLUSIVE);
+	seq = pg_atomic_read_u64(&SemanticServingReady->publication_seq);
 	if ((seq & 1) != 0 || seq > UINT64_MAX - 2)
 		elog(PANIC, "semantic ROOT serving publication sequence invalid");
 	pg_atomic_write_u64(&SemanticServingReady->publication_seq, seq + 1);
@@ -15308,6 +15349,7 @@ semantic_serving_publish(const SemanticServingCut *cut, const ClusterControlRoot
 	}
 	pg_write_barrier();
 	pg_atomic_write_u64(&SemanticServingReady->publication_seq, seq + 2);
+	LWLockRelease(&SemanticServingReady->open_publication_lock);
 }
 
 /* True only while this duty owns the original authority read. After copying
@@ -15320,7 +15362,7 @@ semantic_serving_lmon_tick(void)
 	ClusterSemanticActivationReadCompletion completion;
 	ClusterControlRootFileToken token = { 0 };
 	ClusterControlRootResult result;
-	bool current;
+	bool current, owner_wait = false;
 
 	if (!IsUnderPostmaster || !AmLmonProcess() || !cluster_shared_config
 		|| SemanticServingReady == NULL || SemanticActivationUtilityMailbox == NULL)
@@ -15378,12 +15420,15 @@ semantic_serving_lmon_tick(void)
 		return false;
 	}
 	semantic_serving.polling = true;
-	result = cluster_control_root_v3_serving_poll(&semantic_serving.open, semantic_serving.root,
-												  &token);
-	if (result == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT && cluster_node_id == 0
-		&& !SemanticServingReady->pending_open.record_generation
-		&& semantic_serving_cut_read(&after) && !memcmp(&cut, &after, sizeof(cut)))
-		semantic_serving_publish(&cut, NULL);
+	result = cluster_control_root_serving_poll_owner_wait(&semantic_serving.open, semantic_serving.root,
+												  &token, &owner_wait);
+	if (result == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT && cluster_node_id == 0) {
+		if (owner_wait && semantic_serving_cut_read(&after) && !memcmp(&cut, &after, sizeof(cut))) {
+			if (!SemanticServingReady->pending_open.record_generation)
+				semantic_serving_publish(&cut, NULL);
+		} else if (SemanticServingReady->pending_open.record_generation)
+			semantic_serving_publish(NULL, NULL);
+	}
 	if (result == CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE
 		|| result == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT
 		|| result == CLUSTER_CONTROL_ROOT_STALE_TOKEN

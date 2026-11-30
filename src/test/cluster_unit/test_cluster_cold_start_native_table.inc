@@ -6,6 +6,7 @@ static unsigned start_table_publishes, start_table_version, start_table_fault;
 static uint64 start_table_boot;
 static bool start_table_managed_fixture;
 static const uint8 *start_table_registry_fixture;
+static const ClusterColdTypedV1 *start_table_expected_input;
 static unsigned start_table_info_fault, start_table_binds, start_table_bind_fault;
 static unsigned start_table_infos;
 static ClusterControlNativeTableInfoV2 start_table_view, start_table_bound;
@@ -13,6 +14,7 @@ static ClusterControlNativeTableInfoV2 start_table_view, start_table_bound;
 static void
 start_native_table_reset(void)
 {
+	start_table_expected_input = &typed;
 	start_table_cf_held = start_table_cf_share = start_table_installed = false;
 	start_table_acquires = start_table_releases = start_table_formats = 0;
 	start_table_publishes = start_table_fault = 0;
@@ -398,15 +400,24 @@ start_managed_census_tests(void)
 
 /* New prepare selection is tested through the real prepare/scan target.
  * These Start-only leaves test that publication consumes rather than replaces it. */
+static bool
+start_table_prepared_input_current(const ClusterColdTypedV1 *inputs)
+{
+	bool current = inputs != NULL && inputs == start_table_expected_input && start_table_cf_held;
+
+	UT_ASSERT(current);
+	return current;
+}
+
 bool cluster_cold_typed_native_registry_current_locked_v2(const ClusterColdTypedV1 *inputs)
 {
-	UT_ASSERT(inputs == &typed && start_table_cf_held);
-	return start_table_fault != 14;
+	return start_table_prepared_input_current(inputs) && start_table_fault != 14;
 }
 bool cluster_cold_typed_native_table_v2(const ClusterColdTypedV1 *inputs,
 	ClusterControlNativeTableInfoV2 *out)
 {
-	UT_ASSERT(inputs == &typed && start_table_cf_held);
+	if (!start_table_prepared_input_current(inputs))
+		return false;
 	*out = start_table_view;
 	out->borrowed = 0;
 	if (start_table_fault == 15) out->table_generation++;
