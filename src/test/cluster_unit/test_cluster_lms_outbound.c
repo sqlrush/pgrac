@@ -161,6 +161,7 @@ extern ClusterLmsEnqueueResult
 cluster_lms_outbound_enqueue_resource_x_intent(int worker_id, const ResourceXIntentSlot *intent,
 											   uint32 connection_generation, uint64 deadline_us);
 extern int cluster_lms_outbound_resource_x_intent_pump(void);
+extern int cluster_lms_outbound_resource_x_hot_pump(void);
 extern ClusterPcmOwnResult cluster_lms_outbound_stage_resource_x_remote_s_status_exact(
 	int worker_id, uint32 dest_node_id, const void *payload, uint16 payload_len,
 	const ClusterPcmOwnSnapshot *expected_revoking, ClusterLmsRemoteSStatusHandle *handle_out);
@@ -277,6 +278,7 @@ static int ut_resource_x_probe_more_prefix = 0;
 static int ut_resource_x_delivery_tick_count = 0;
 static int ut_resource_x_source_finish_tick_count = 0;
 static int ut_resource_x_source_drain_tick_count = 0;
+static int ut_hot_probes, ut_hot_bootstraps;
 static uint32 ut_resource_x_probe_max_budget = 0;
 static int ut_resource_x_rebind_count = 0;
 static uint32 ut_resource_x_rebind_generation = 0;
@@ -514,11 +516,31 @@ cluster_gcs_block_resource_x_delivery_tick(const ResourceXAcquisitionRef *ref)
 	return RESOURCE_X_APPLY_BAD_STATE; /* BUSY does not self-wake or fake send. */
 }
 
+ResourceXIntentProbeResult
+cluster_pcm_lock_resource_x_hot_work_probe_exact(ResourceXBootstrapWork *bootstrap,
+												 ResourceXSourceDrainWork *drain)
+{
+	ut_hot_probes++;
+	if (ut_hot_probes == 1) {
+		bootstrap->enqueue_order = 67;
+		return RESOURCE_X_INTENT_PROBE_BOOTSTRAP;
+	}
+	if (ut_hot_probes == 2) {
+		drain->request.resource_formation = 17;
+		drain->request.assertion_sequence = 41;
+		drain->r4_record_generation = 77;
+		drain->authenticated_connection_generation = 51;
+		drain->master_node = 0;
+		return RESOURCE_X_INTENT_PROBE_SOURCE_DRAIN;
+	}
+	return RESOURCE_X_INTENT_PROBE_MORE;
+}
+
 ResourceXApplyResult
 cluster_gcs_block_resource_x_bootstrap_tick(const ResourceXBootstrapWork *work)
 {
-	(void)work;
-	UT_ASSERT(false); /* Bootstrap is outside this delivery-only fixture. */
+	UT_ASSERT_EQ(work->enqueue_order, 67);
+	ut_hot_bootstraps++;
 	return RESOURCE_X_APPLY_BAD_STATE;
 }
 
@@ -1977,6 +1999,18 @@ UT_TEST(test_resource_x_intent_physical_deadline_rearms_before_send)
 	UT_ASSERT_EQ(ut_resource_x_owner_slot.state, RESOURCE_X_INTENT_SLOT_ARMED);
 }
 
+UT_TEST(test_resource_x_hot_pump_bounds_hints_without_spending_global_scan_budget)
+{
+	MyBackendType = B_LMS;
+	ut_hot_probes = ut_hot_bootstraps = ut_resource_x_source_drain_tick_count = 0;
+	ut_resource_x_probe_call_count = 0;
+	(void)cluster_lms_outbound_resource_x_hot_pump();
+	UT_ASSERT_EQ(ut_hot_probes, 16);
+	UT_ASSERT_EQ(ut_hot_bootstraps, 1);
+	UT_ASSERT_EQ(ut_resource_x_source_drain_tick_count, 1);
+	UT_ASSERT_EQ(ut_resource_x_probe_call_count, 0);
+}
+
 UT_TEST(test_resource_x_intent_pump_stages_found_owner_on_tag_shard)
 {
 	ResourceXIntentSlot intent;
@@ -2885,7 +2919,7 @@ UT_TEST(test_ordinary_request_leaves_completion_capacity_and_real_drain_wakes)
 int
 main(void)
 {
-	UT_PLAN(62);
+	UT_PLAN(63);
 
 	UT_RUN(test_normal_stop_missing_outbound_is_not_empty);
 	UT_RUN(test_ring_shmem_init);
@@ -2917,6 +2951,7 @@ main(void)
 	UT_RUN(test_resource_x_intent_transport_refusal_rearms_without_ring_copy);
 	UT_RUN(test_resource_x_intent_capability_drift_rearms_before_send);
 	UT_RUN(test_resource_x_intent_physical_deadline_rearms_before_send);
+	UT_RUN(test_resource_x_hot_pump_bounds_hints_without_spending_global_scan_budget);
 	UT_RUN(test_resource_x_intent_pump_stages_found_owner_on_tag_shard);
 	UT_RUN(test_resource_x_intent_pump_not_admitted_preserves_owner);
 	UT_RUN(test_resource_x_intent_pump_not_due_does_not_renew_attempt);

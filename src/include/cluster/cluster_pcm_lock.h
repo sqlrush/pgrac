@@ -2501,6 +2501,8 @@ extern ResourceXIntentProbeResult cluster_pcm_lock_resource_x_outbound_intent_pr
 	uint32 probe_budget, ResourceXIntentSlot *slot_out, void *payload_out, uint16 payload_capacity,
 	uint32 *examined_out);
 extern long cluster_pcm_lock_resource_x_outbound_wait_timeout(long idle_timeout_ms);
+extern ResourceXIntentProbeResult cluster_pcm_lock_resource_x_hot_work_probe_exact(
+	ResourceXBootstrapWork *bootstrap, ResourceXSourceDrainWork *drain);
 extern ResourceXIntentProbeResult cluster_pcm_lock_resource_x_outbound_work_probe_exact(
 	uint32 probe_budget, ResourceXIntentSlot *slot_out, void *payload_out, uint16 payload_capacity,
 	uint32 *examined_out, ResourceXAcquisitionRef *delivery_out);

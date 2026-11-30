@@ -987,6 +987,33 @@ cluster_lms_outbound_resource_x_send_complete(const ResourceXIntentSlot *intent,
 			intent, sent, lms_outbound_monotonic_us());
 }
 
+/* Serve newly eligible local work before scanning the rest of the directory.
+ * Each tick consumes one hint even if its slot has already been reused. */
+int
+cluster_lms_outbound_resource_x_hot_pump(void)
+{
+	int handled = 0;
+
+	Assert(MyBackendType == B_LMS);
+	for (int i = 0; i < PGRAC_LMS_RESOURCE_X_CALLS_PER_TICK; i++) {
+		ResourceXBootstrapWork bootstrap;
+		ResourceXSourceDrainWork drain;
+		ResourceXIntentProbeResult result;
+
+		result = cluster_pcm_lock_resource_x_hot_work_probe_exact(&bootstrap, &drain);
+		if (result == RESOURCE_X_INTENT_PROBE_BOOTSTRAP)
+			(void)cluster_gcs_block_resource_x_bootstrap_tick(&bootstrap);
+		else if (result == RESOURCE_X_INTENT_PROBE_SOURCE_DRAIN)
+			(void)cluster_gcs_block_resource_x_source_drain_tick(&drain);
+		else if (result == RESOURCE_X_INTENT_PROBE_MORE)
+			continue;
+		else
+			break;
+		handled++;
+	}
+	return handled;
+}
+
 int
 cluster_lms_outbound_resource_x_intent_pump(void)
 {

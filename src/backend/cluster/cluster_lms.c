@@ -1232,9 +1232,11 @@ LmsMain(void)
 				/* R10 C-intent: worker 0 performs the sole bounded semantic
 			 * scan and stages each found owner handle onto its tag shard's
 			 * DATA ring before the normal per-worker drain consumes it. */
+				(void)cluster_lms_outbound_resource_x_hot_pump();
 				(void)cluster_lms_outbound_resource_x_intent_pump();
 				if (cluster_lms_outbound_drain_send(0) > 0) {
 					/* Self-dispatch may have armed a reply on this same ring. */
+					(void)cluster_lms_outbound_resource_x_hot_pump();
 					(void)cluster_lms_outbound_resource_x_intent_pump();
 					(void)cluster_lms_outbound_drain_send(0);
 				}
@@ -1258,11 +1260,10 @@ LmsMain(void)
 			ereport(FATAL, (errmsg_internal("LMS failed normal-stop responsibility check")));
 		/* DATA tick owns separate management/dispatch brackets. Neither
 		 * its WaitEventSetWait nor this fallback may retain our active bit. */
-		lms_wait_timeout_ms
-			= cluster_pcm_lock_resource_x_outbound_wait_timeout(lms_wait_timeout_ms);
-		if (cluster_lms_data_plane_enabled())
+		if (cluster_lms_data_plane_enabled()) {
+			lms_wait_timeout_ms = cluster_pcm_lock_resource_x_outbound_wait_timeout(lms_wait_timeout_ms);
 			cluster_lms_data_plane_tick(lms_wait_timeout_ms);
-		else {
+		} else {
 			(void)WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
 							lms_wait_timeout_ms, WAIT_EVENT_PG_SLEEP);
 			ResetLatch(MyLatch);
@@ -1418,7 +1419,8 @@ LmsWorkerMain(int worker_id)
 			 * the mesh.  REPLY / INVALIDATE-ACK for blocks we received are
 			 * sent directly from the dispatch handler in THIS process, so
 			 * they already ride this worker's channel. */
-				(void)cluster_lms_outbound_drain_send(worker_id);
+				if (cluster_lms_outbound_drain_send(worker_id) > 0)
+					(void)cluster_lms_outbound_drain_send(worker_id);
 				/* GCS serve-stall round-5 A2 — retry PINNED invalidate
 			 * directives parked by this worker's dispatch handler. */
 				cluster_gcs_block_invalidate_park_tick();

@@ -5706,10 +5706,11 @@ test_cluster_pcm_bootstrap_tick.inc: $(top_srcdir)/src/backend/cluster/cluster_g
 
 # Exercise the actual final LMS0 wait adjustment with the real PCM fixture.
 test_cluster_pcm_lms_intent_wait.inc: $(top_srcdir)/src/backend/cluster/cluster_lms.c Makefile
-	awk '/DATA tick owns separate management\/dispatch brackets/ { emit=1; begin++ } \
-	     emit && /if \(cluster_lms_data_plane_enabled\(\)\)/ { emit=0; end++ } \
-	     emit { print } \
-	     END { if (begin != 1 || end != 1 || emit) exit 1 }' $< > $@.tmp
+	awk '/DATA tick owns separate management\/dispatch brackets/ { wait_section=1; begin++ } \
+	     wait_section && /if \(cluster_lms_data_plane_enabled\(\)\)/ { data=1 } \
+	     data && /lms_wait_timeout_ms = cluster_pcm_lock_resource_x_outbound_wait_timeout\(/ { print; adjusted++ } \
+	     data && /cluster_lms_data_plane_tick\(lms_wait_timeout_ms\)/ { data=0; wait_section=0; end++ } \
+	     END { if (begin != 1 || adjusted != 1 || end != 1 || data || wait_section) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
 test_cluster_pcm_settlement_ingress.inc: $(top_srcdir)/src/backend/cluster/cluster_gcs_block.c Makefile

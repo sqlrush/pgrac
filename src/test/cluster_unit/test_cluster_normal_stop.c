@@ -1125,7 +1125,8 @@ static long main_observed_timeout;
 static bool sinval_main_test;
 static bool lms_main_test;
 static bool fixture_latch_set;
-static unsigned lms_pumps;
+static unsigned lms_pumps, lms_hot_pumps;
+static long lms_last_wait;
 static int test_lms_wait(void);
 static int sinval_scenario;
 static unsigned sinval_stage, sinval_passes, sinval_polls, ko_polls;
@@ -1299,8 +1300,10 @@ WaitLatch(Latch *latch pg_attribute_unused(), int events, long timeout pg_attrib
 	if ((events & WL_LATCH_SET) == 0 || modifier_held || lock_holds != 0 || main_waits >= 3)
 		abort();
 	main_waits++;
-	if (lms_main_test)
+	if (lms_main_test) {
+		lms_last_wait = timeout;
 		return test_lms_wait();
+	}
 	if (sinval_main_test) {
 		UT_ASSERT_EQ(cl_normal_stop_service_depth, 0);
 		UT_ASSERT_EQ(pg_atomic_read_u32(&test_region.normal_stop.service_active_mask), 0);
@@ -1895,7 +1898,16 @@ cluster_gcs_block_r4_tx_resolve_wait_timeout(long idle)
 long
 cluster_pcm_lock_resource_x_outbound_wait_timeout(long idle_timeout_ms)
 {
-	return idle_timeout_ms; /* This fixture has no retained PCM send owner. */
+	return lms_scenario == 8 ? 0 : idle_timeout_ms;
+}
+
+int
+cluster_lms_outbound_resource_x_hot_pump(void)
+{
+	UT_ASSERT_EQ(lms_hot_pumps, lms_drains);
+	lms_hot_pumps++;
+	test_lms_work();
+	return 0;
 }
 
 int
@@ -2034,7 +2046,8 @@ run_actual_lms_main(unsigned worker, int scenario)
 	lms_worker = worker;
 	lms_scenario = scenario;
 	lms_drains = lms_ticks = lms_closes = lms_polls = lms_pumps = 0;
-	lms_pending_s_ticks = lms_first_fill_ticks = 0;
+	lms_pending_s_ticks = lms_first_fill_ticks = lms_hot_pumps = 0;
+	lms_last_wait = -1;
 	lms_data_enabled = scenario != 8;
 	lms_ic_observation
 		= scenario == 1 ? CLUSTER_NORMAL_STOP_PENDING
@@ -2082,6 +2095,7 @@ UT_TEST(test_lms_actual_both_mains_work_sleep_and_ordinary_runtime)
 		UT_ASSERT_EQ(lms_pending_s_ticks, 0);
 		UT_ASSERT_EQ(lms_first_fill_ticks, 0);
 		UT_ASSERT_EQ(main_waits, 2);
+		UT_ASSERT(lms_last_wait > 0);
 	}
 }
 UT_TEST(test_lms0_successful_drain_runs_one_bounded_followup_per_tick)
@@ -2091,6 +2105,10 @@ UT_TEST(test_lms0_successful_drain_runs_one_bounded_followup_per_tick)
 	UT_ASSERT_EQ(lms_ticks, 2);
 	UT_ASSERT_EQ(lms_drains, 2 * lms_ticks);
 	UT_ASSERT_EQ(lms_pumps, 2 * lms_ticks);
+	UT_ASSERT_EQ(lms_hot_pumps, 2 * lms_ticks);
+	run_actual_lms_main(7, 9);
+	UT_ASSERT_EQ(lms_drains, 2 * lms_ticks);
+	UT_ASSERT_EQ(lms_hot_pumps, 0);
 }
 
 UT_TEST(test_lms_actual_midpass_request_and_owned_pending)
