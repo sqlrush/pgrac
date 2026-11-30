@@ -5,6 +5,12 @@
 #include "test_cluster_wal_inputs_job_pin.c"
 #include "test_cluster_wal_inputs_job_begin_fixture.h"
 #include "cluster/cluster_pi_writeback.h"
+#include "cluster/cluster_pcm_lock.h"
+void
+cluster_pcm_lock_resource_x_source_drain_content_released(void)
+{
+	/* This checkpoint fixture owns no blocked X-drain waiter. */
+}
 #include "cluster/cluster_pi_rebuild.h"
 #include "cluster_wal_inputs_job_payload_private.h"
 #include "storage/spin.h"
@@ -255,6 +261,8 @@ UT_TEST(pi_owner_exit_still_rejects_changed_process_generation)
 #include "access/xlog.h"
 #include "utils/wait_event.h"
 bool cluster_normal_stop_requested(void) { return false; }
+#include "postmaster/bgwriter.h"
+#include "postmaster/checkpointer.h"
 void AbsorbSyncRequests(void) {}
 uint64 cluster_checkpoint_wait_budget_now(void) { abort(); }
 long cluster_checkpoint_wait_budget_charge(bool wait,uint64 now,const ClusterWalSourceRef *ref,uint64 epoch)

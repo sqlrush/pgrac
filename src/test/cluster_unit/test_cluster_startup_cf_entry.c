@@ -474,6 +474,8 @@ UT_TEST(startup_cf_timeout_waits_for_exact_completion_before_begin)
 			uint64 cookie;
 
 			entry_fixture(recovery);
+			if (!recovery && x)
+				entry_selected.input_kind = clusterStartupWriter.input_kind = CLUSTER_WAL_STARTUP_INITIALIZED;
 			cookie = entry_timeout(mode);
 			UT_ASSERT(entry_call());
 			UT_ASSERT_EQ(entry_waits, 3);
@@ -507,7 +509,7 @@ UT_TEST(startup_cf_completion_does_not_preserve_changed_native_input)
 
 UT_TEST(startup_cf_unsafe_native_context_never_takes_a_registry_lock)
 {
-	for (unsigned fault = 0; fault < 11; fault++) {
+	for (unsigned fault = 0; fault < 12; fault++) {
 		uint64 cookie;
 
 		entry_fixture(false);
@@ -545,6 +547,9 @@ UT_TEST(startup_cf_unsafe_native_context_never_takes_a_registry_lock)
 			break;
 		case 10:
 			ShutdownRequestPending = true;
+			break;
+		case 11:
+			clusterStartupWriterSelected = false;
 			break;
 		}
 		entry_registry_reads = 0;
@@ -604,6 +609,43 @@ UT_TEST(startup_cf_crash_selection_remains_after_exact_retirement)
 	UT_ASSERT_EQ(entry_select_calls, 1);
 	UT_ASSERT_EQ(entry_root_calls, 3);
 	UT_ASSERT(InRecovery && control.state == DB_IN_CRASH_RECOVERY);
+	entry_cleanup(ShareLock, cookie);
+}
+
+UT_TEST(startup_cf_crash_recovery_never_adopts_clean_writer_retirement)
+{
+	uint64 cookie;
+
+	for (int selected = 0; selected < 2; selected++) {
+		entry_fixture(true);
+		entry_selected.input_kind = clusterStartupWriter.input_kind = CLUSTER_WAL_STARTUP_CLEAN;
+		clusterStartupWriterSelected = selected;
+		cookie = entry_timeout(ShareLock);
+		entry_registry_reads = 0;
+		UT_ASSERT(!entry_call());
+		UT_ASSERT_EQ(entry_code, ERRCODE_CLUSTER_CONTROLFILE_AUTHORITY_UNAVAILABLE);
+		UT_ASSERT_EQ(entry_registry_reads | entry_waits | entry_root_calls, 0);
+		UT_ASSERT(!clusterStartupWriterBound);
+		UT_ASSERT(cluster_cf_held(ShareLock));
+		entry_cleanup(ShareLock, cookie);
+	}
+}
+
+UT_TEST(startup_cf_snapshot_requires_the_original_registry_slot)
+{
+	ClusterCfRetirementSnapshot observed;
+	ClusterControlRequestHandle handle;
+	uint64 cookie;
+
+	entry_fixture(false);
+	cookie = entry_timeout(ShareLock);
+	handle = cf_hold_s.owner.attempt;
+	UT_ASSERT(cluster_cf_retirement_snapshot(ShareLock, NULL, &observed));
+	control_requests->records[handle.slot].handle.slot++;
+	UT_ASSERT(!cluster_cf_retirement_snapshot(ShareLock, NULL, &observed));
+	UT_ASSERT(cluster_cf_held(ShareLock));
+	UT_ASSERT(!cluster_cf_release_completed(ShareLock, cookie));
+	control_requests->records[handle.slot].handle = handle;
 	entry_cleanup(ShareLock, cookie);
 }
 
@@ -4195,13 +4237,12 @@ cluster_qvotec_in_quorum(void)
 	return self_quorum;
 }
 bool
-cluster_qvotec_prior_death_observe(uint32 node, uint64 prior, uint64 observing, uint64 now,
+cluster_qvotec_prior_death_observe(uint32 node, uint64 prior, uint64 observing,
 								   uint64 min_dead, ClusterQvotecPriorExitObservation *out)
 {
 	UT_ASSERT_EQ(node, 0);
 	UT_ASSERT_EQ(prior, self_request.duty.origin_owner_incarnation);
 	UT_ASSERT_EQ(observing, control_creator.incarnation);
-	UT_ASSERT(now != 0);
 	UT_ASSERT(min_dead != 0 && out != NULL);
 	memset(out, 0, sizeof(*out));
 	++self_death_calls;
@@ -7018,7 +7059,7 @@ main(void)
 		UT_DONE();
 		return ut_failed_count != 0;
 	}
-	UT_PLAN(265);
+	UT_PLAN(267);
 	UT_RUN(startup_cf_retirement_resamples_quorum_before_resuming_root);
 	UT_RUN(startup_cf_pending_quorum_honors_shutdown_and_authority_loss_after_ack);
 	UT_RUN(startup_cf_timeout_waits_for_exact_completion_before_begin);
@@ -7027,6 +7068,8 @@ main(void)
 	UT_RUN(startup_cf_exact_ack_survives_reset_race_or_lost_latch);
 	UT_RUN(startup_cf_both_original_modes_retire_before_any_root_operation);
 	UT_RUN(startup_cf_crash_selection_remains_after_exact_retirement);
+	UT_RUN(startup_cf_crash_recovery_never_adopts_clean_writer_retirement);
+	UT_RUN(startup_cf_snapshot_requires_the_original_registry_slot);
 	UT_RUN(startup_cf_rejects_foreign_or_unproven_cleanup_without_polling);
 	UT_RUN(startup_cf_wait_rechecks_native_owner_and_exact_cleanup_identity);
 	UT_RUN(startup_cf_slot_disappearance_without_exact_receipt_is_not_completion);

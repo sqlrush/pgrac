@@ -522,6 +522,12 @@ assert_no_drop_io(void)
 	UT_ASSERT(storage.contexts[work_slot].structure_drop_pending);
 }
 
+/* Embedded owners schedule a subset of these cases. */
+#ifdef DROP_WORK_NO_MAIN
+#pragma push_macro("UT_TEST")
+#undef UT_TEST
+#define UT_TEST(name) static void pg_attribute_unused() name(void)
+#endif
 UT_TEST(test_v3_origin_local_pending_invalid_or_partial_never_opens_files)
 {
 	const ClusterPcmPiRelationScanV2 results[] = {
@@ -1561,6 +1567,10 @@ UT_TEST(test_v3_native_failed_io_keeps_original_recovery_obligation)
 		UT_ASSERT(storage.contexts[work_slot].used);
 	}
 }
+
+#ifdef DROP_WORK_NO_MAIN
+#pragma pop_macro("UT_TEST")
+#endif
 
 #ifndef DROP_WORK_NO_MAIN
 int

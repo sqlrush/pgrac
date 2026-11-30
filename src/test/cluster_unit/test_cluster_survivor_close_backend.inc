@@ -8,6 +8,7 @@
 ProcessingMode Mode = NormalProcessing;
 static ClusterReconfigState close_backend_reconfig;
 static ClusterReconfigState *ReconfigShmem = &close_backend_reconfig;
+#include "cluster/cluster_sinval.h"
 void cluster_sinval_reset_all_on_reconfig(void) {}
 void cluster_write_fence_authority_cache_invalidate(void) {}
 /* Preserve the older XID/retention lock host unchanged. This event's
@@ -56,6 +57,7 @@ static bool close_backend_delivery_unreached(void) { abort(); }
 static ResourceOwner close_backend_saved_owner;
 static void close_backend_prepare(void)
 {
+ ReconfigEvent event;
  CurrentResourceOwner=backend_resource_one;
  backend_return_begin();snapshot_return_epoch=8;xact_return_reset();
  XactTopFullTransactionId=InvalidFullTransactionId;
@@ -77,7 +79,7 @@ static void close_backend_prepare(void)
  pg_atomic_init_u64(&census_grd.next_generation,32);
  close_backend_cleanup=close_backend_waits=close_backend_resets=0;
  route_lmon();
- ReconfigEvent event={0};event.event_id=19;event.old_epoch=7;event.new_epoch=8;
+ event = (ReconfigEvent){0};event.event_id=19;event.old_epoch=7;event.new_epoch=8;
  event.reconfig_kind=RECONFIG_KIND_FAIL_STOP;event.observer_role=CLUSTER_RECONFIG_OBSERVER_SURVIVOR;
  event.dead_bitmap[0]=2;cluster_reconfig_publish_event(&event);
  UT_ASSERT_EQ(cluster_semantic_survivor_close_begin(),CLOSE_PENDING);
@@ -143,13 +145,14 @@ UT_TEST(close_query_exec_copy_and_pre_start_gap_cannot_claim_return)
 }
 UT_TEST(close_query_retains_actual_transaction_subtransaction_and_cleanup_phases)
 {
+ TransactionStateData child;
  const TransState phases[]={TRANS_START,TRANS_INPROGRESS,TRANS_COMMIT,TRANS_ABORT,TRANS_PREPARE};
  close_backend_prepare();close_backend_begin();
  for(unsigned i=0;i<lengthof(phases);i++) {
   TopTransactionStateData.state=phases[i];close_backend_deliver();close_backend_pending();
   UT_ASSERT_EQ(TopTransactionStateData.state,phases[i]);
  }
- xact_return_reset();TransactionStateData child={0};child.parent=&TopTransactionStateData;
+ xact_return_reset();child = (TransactionStateData){0};child.parent=&TopTransactionStateData;
  CurrentTransactionState=&child;close_backend_deliver();close_backend_pending();
  UT_ASSERT_EQ(CurrentTransactionState,&child);
  xact_return_reset();close_backend_deliver();close_backend_fact(1);close_backend_clear();
@@ -189,6 +192,7 @@ UT_TEST(close_query_original_start_wait_covers_chain_and_next_transaction)
 }
 UT_TEST(close_query_cancel_exit_holdoff_and_lock_keep_original_priority)
 {
+ volatile bool caught;
  close_backend_prepare();close_backend_begin();route_backend();DoingCommandRead=true;
  for(unsigned i=0;i<4;i++) {
   QueryCancelPending=i==0;ProcDiePending=i==1;InterruptHoldoffCount=i==2;QueryCancelHoldoffCount=i==3;
@@ -197,14 +201,15 @@ UT_TEST(close_query_cancel_exit_holdoff_and_lock_keep_original_priority)
  QueryCancelPending=ProcDiePending=false;InterruptHoldoffCount=QueryCancelHoldoffCount=0;
  backend_return_lock_held=true;cluster_semantic_survivor_backend_command_return();close_backend_pending();
  backend_return_lock_held=false;QueryCancelPending=true;DoingCommandRead=false;InterruptPending=true;
- volatile bool caught=false;PG_TRY();{ProcessInterrupts();}PG_CATCH();{caught=true;}PG_END_TRY();
+ caught = false;PG_TRY();{ProcessInterrupts();}PG_CATCH();{caught=true;}PG_END_TRY();
  UT_ASSERT(caught);UT_ASSERT_EQ(error_code,ERRCODE_QUERY_CANCELED);close_backend_pending();
  close_backend_deliver();close_backend_fact(1);UT_ASSERT_EQ(local_notifies,1);close_backend_clear();
 }
 static void close_backend_drift(unsigned kind)
 {
+ ClusterSurvivorCloseRecord *c;
  ClusterSurvivorLocalReply r,zero={0};close_backend_prepare();close_backend_begin();close_backend_deliver();
- route_lmon();ClusterSurvivorCloseRecord *c=close_record();
+ route_lmon();c = close_record();
  if(kind==0)pg_atomic_write_u64(&c->seq,pg_atomic_read_u64(&c->seq)+2);
  if(kind==1)pg_atomic_write_u64(&backend_return_gate.record_generation,20);
  if(kind==2)snapshot_procs[1].cluster_grd_generation++;
@@ -222,8 +227,9 @@ UT_TEST(close_query_withdraws_close_gate_owner_target_and_epoch_drift)
 UT_TEST(close_query_rejects_malformed_binding_and_fact_without_receipt)
 {
  for(unsigned i=0;i<8;i++) {
+  ClusterSurvivorLocalMailbox *m;
   ClusterSurvivorLocalReply r,zero={0};close_backend_prepare();close_backend_begin();close_backend_deliver();
-  ClusterSurvivorLocalMailbox *m=route_mailbox();
+  m = route_mailbox();
   if(i==0)m->reply.body[1128]++;
   if(i==1)m->reply.body[1136]=2;
   if(i==2)m->reply.body[1208]=3;
@@ -239,13 +245,15 @@ UT_TEST(close_query_rejects_malformed_binding_and_fact_without_receipt)
 }
 UT_TEST(close_query_purpose_cannot_cross_consume_callback)
 {
+ Snapshot held;
+ uint64 word;
  ClusterSurvivorLocalReply r;close_backend_prepare();close_backend_begin();route_lmon();
- uint64 word=pg_atomic_read_u64(&route_mailbox()->word);
+ word = pg_atomic_read_u64(&route_mailbox()->word);
  UT_ASSERT_EQ(cluster_semantic_survivor_local_poll(&r),LOCAL_REFUSED);
  UT_ASSERT_EQ(pg_atomic_read_u64(&route_mailbox()->word),word);
  cluster_semantic_survivor_targets_tick();UT_ASSERT_EQ(pg_atomic_read_u64(&route_mailbox()->word),word);
  close_backend_deliver();close_backend_fact(1);close_backend_clear();
- Snapshot held=route_prepare();route_begin();route_lmon();word=pg_atomic_read_u64(&route_mailbox()->word);
+ held=route_prepare();route_begin();route_lmon();word=pg_atomic_read_u64(&route_mailbox()->word);
  UT_ASSERT_EQ(cluster_semantic_survivor_local_close_poll(&r),LOCAL_REFUSED);
  UT_ASSERT_EQ(pg_atomic_read_u64(&route_mailbox()->word),word);route_clear(held);
 }
@@ -263,8 +271,9 @@ UT_TEST(close_census_uses_actual_close_and_never_grants_qualification)
 }
 UT_TEST(close_census_new_birth_withdraws_reading_without_reusing_callback)
 {
+ uint64 word;
  close_backend_prepare();route_lmon();cluster_semantic_survivor_targets_close_tick();
- uint64 word=pg_atomic_read_u64(&route_mailbox()->word);
+ word = pg_atomic_read_u64(&route_mailbox()->word);
  /* Host-controlled callback claim, with no fabricated sample. */
  pg_atomic_write_u64(&route_mailbox()->word,(word&~UINT64_C(3))|CLUSTER_SURVIVOR_LOCAL_READING);
  proc.cluster_grd_generation=33;pg_atomic_write_u64(&census_grd.next_generation,34);
@@ -280,13 +289,18 @@ UT_TEST(close_census_new_birth_withdraws_reading_without_reusing_callback)
 
 UT_TEST(close_query_reading_needs_actual_reap_and_preserves_original_snapshot)
 {
- close_backend_prepare();CurrentResourceOwner=backend_resource_one;Snapshot held=registered(88);
- CurrentResourceOwner=NULL;fflush(NULL);pid_t child=fork();int status;
+ int status;
+ uint64 word;
+ ClusterSurvivorLocalReply r;
+ pid_t child;
+ Snapshot held;
+ close_backend_prepare();CurrentResourceOwner=backend_resource_one;held = registered(88);
+ CurrentResourceOwner=NULL;fflush(NULL);child = fork();
  UT_ASSERT(child>=0);if(child==0)_exit(7);
  proc.pid=child;route_status[0].st_procpid=child;ProcSignal->psh_slot[0].pss_pid=child;
- close_backend_begin();uint64 word=pg_atomic_read_u64(&route_mailbox()->word);
+ close_backend_begin();word=pg_atomic_read_u64(&route_mailbox()->word);
  pg_atomic_write_u64(&route_mailbox()->word,(word&~UINT64_C(3))|CLUSTER_SURVIVOR_LOCAL_READING);
- ClusterSurvivorLocalReply r;route_lmon();cluster_semantic_survivor_local_invalidate();
+ route_lmon();cluster_semantic_survivor_local_invalidate();
  proc.pid=0;UT_ASSERT_EQ(cluster_semantic_survivor_local_close_poll(&r),LOCAL_STALE);
  UT_ASSERT_EQ(pg_atomic_read_u64(&route_mailbox()->word)&3,CLUSTER_SURVIVOR_LOCAL_READING);
  proc.pid=child;UT_ASSERT_EQ(waitpid(child,&status,0),child);UT_ASSERT(WIFEXITED(status));
@@ -305,14 +319,16 @@ UT_TEST(close_query_reading_needs_actual_reap_and_preserves_original_snapshot)
 static void close_backend_raise_error(void) { survivor_poll_barrier_hook=NULL; ereport(ERROR,(errmsg("host producer error"))); }
 UT_TEST(close_query_original_return_error_publishes_refusal_and_rethrows)
 {
+ ClusterSurvivorLocalReply r;
+ volatile bool caught;
  close_backend_prepare();close_backend_begin();route_backend();DoingCommandRead=true;
  /* Original source producer barrier schedules the existing host ERROR,
   * never a successful producer sample or retirement. */
  survivor_poll_barrier_hook=close_backend_raise_error;
- volatile bool caught=false;PG_TRY();{cluster_semantic_survivor_backend_command_return();}
+ caught = false;PG_TRY();{cluster_semantic_survivor_backend_command_return();}
  PG_CATCH();{caught=true;}PG_END_TRY();survivor_poll_barrier_hook=NULL;
  UT_ASSERT(caught);UT_ASSERT_EQ(pg_atomic_read_u64(&route_mailbox()->word)&3,CLUSTER_SURVIVOR_LOCAL_REPLIED);
- route_lmon();ClusterSurvivorLocalReply r;
+ route_lmon();
  UT_ASSERT_EQ(cluster_semantic_survivor_local_close_poll(&r),LOCAL_REFUSED);UT_ASSERT_EQ(r.payload_bytes,0);
  close_backend_clear();
 }
@@ -332,10 +348,14 @@ UT_TEST(close_census_first_birth_after_unknown_cut_reasks_original_process_table
 }
 UT_TEST(close_census_switch_retires_original_candidate_callback_before_rebinding)
 {
- Snapshot held=census_prepare();census_begin();uint64 word=pg_atomic_read_u64(&route_mailbox()->word);
+ ReconfigEvent e={0};
+ ClusterSurvivorLocalQuery q;
+ uint64 word;
+ Snapshot held;
+ held = census_prepare();census_begin();word = pg_atomic_read_u64(&route_mailbox()->word);
  pg_atomic_write_u64(&route_mailbox()->word,(word&~UINT64_C(3))|CLUSTER_SURVIVOR_LOCAL_READING);
  memset(&close_backend_reconfig,0,sizeof(close_backend_reconfig));
- ReconfigEvent e={0};e.event_id=19;e.old_epoch=7;e.new_epoch=8;e.reconfig_kind=RECONFIG_KIND_FAIL_STOP;
+ e.event_id=19;e.old_epoch=7;e.new_epoch=8;e.reconfig_kind=RECONFIG_KIND_FAIL_STOP;
  e.observer_role=CLUSTER_RECONFIG_OBSERVER_SURVIVOR;e.dead_bitmap[0]=2;
  cluster_reconfig_publish_event(&e);UT_ASSERT_EQ(cluster_semantic_survivor_close_begin(),CLOSE_PENDING);
  cluster_semantic_survivor_targets_close_tick();
@@ -344,7 +364,7 @@ UT_TEST(close_census_switch_retires_original_candidate_callback_before_rebinding
  UT_ASSERT_EQ(local_notifies,1);
  /* Schedule the original claimed callback's refusing publication; no
   * resource observation or successful retirement is supplied by the host. */
- ClusterSurvivorLocalQuery q=route_mailbox()->query;route_backend();
+ q=route_mailbox()->query;route_backend();
  local_publish(route_mailbox(),word>>2,&q,LOCAL_REFUSED,NULL,0);
  route_lmon();cluster_semantic_survivor_targets_close_tick();
  UT_ASSERT_EQ(census_cursor()->purpose,1);UT_ASSERT_EQ(route_mailbox()->local_abi,2);

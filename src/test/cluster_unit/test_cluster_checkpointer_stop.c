@@ -46,7 +46,8 @@ static unsigned v2_observe_calls;
 static unsigned v2_cas_left, v2_waits;
 static bool cancel_on_wait;
 static bool stopped_pending_forever;
-static uint64 fixture_now;
+static uint64 fixture_now, fixture_deadline;
+static int64 fixture_wall_offset, wall_step_on_wait;
 static unsigned budget_begins, budget_ends, tail_begins, retirement_polls;
 static unsigned stop_wait_slices, retire_remaining;
 static bool bad_retirement_ack, tail_ok;
@@ -58,7 +59,13 @@ static ClusterCfAttemptObservation cf_attempt;
 TimestampTz
 GetCurrentTimestamp(void)
 {
-	return (TimestampTz)fixture_now;
+	return (TimestampTz)fixture_now + fixture_wall_offset;
+}
+
+uint64
+cluster_storage_quorum_now_us(void)
+{
+	return fixture_now;
 }
 uint64
 cluster_epoch_get_current(void)
@@ -87,7 +94,7 @@ cluster_normal_stop_checkpoint_tail_begin(ClusterPhase1FullStopPlan *plan,
 {
 	UT_ASSERT_EQ(checkpoint_calls, 1);
 	UT_ASSERT_EQ(plan->attempt_nonce, 101);
-	UT_ASSERT_EQ(plan->absolute_deadline_us, 5000000);
+	UT_ASSERT_EQ(plan->absolute_deadline_us, fixture_deadline);
 	++tail_begins;
 	memset(out, 0, sizeof(*out));
 	out->module = "COORDINATOR";
@@ -205,7 +212,7 @@ cluster_normal_stop_checkpoint_prepare(ClusterPhase1FullStopPlan *p,
 	p->valid = prepare_ok;
 	p->epoch = 9;
 	p->attempt_nonce = 101;
-	p->absolute_deadline_us = 5000000;
+	p->absolute_deadline_us = fixture_deadline;
 	o->module = "FIXTURE_OWNER";
 	o->reason = "FIXTURE_PENDING_OR_FAILURE";
 	return prepare_ok;
@@ -219,7 +226,7 @@ cluster_normal_stop_checkpoint_complete(ClusterPhase1FullStopPlan *p,
 	record('C');
 	UT_ASSERT_EQ(p->epoch, 9);
 	UT_ASSERT_EQ(p->attempt_nonce, 101);
-	UT_ASSERT_EQ(p->absolute_deadline_us, 5000000);
+	UT_ASSERT_EQ(p->absolute_deadline_us, fixture_deadline);
 	if (fail_at_finish)
 		failure = CLUSTER_NORMAL_STOP_FAILURE_SERVICE;
 	return complete_ok;
@@ -335,6 +342,8 @@ WaitLatch(Latch *latch, int events, long timeout, uint32 wait_event)
 	UT_ASSERT_EQ(timeout, 20);
 	UT_ASSERT_EQ(wait_event, WAIT_EVENT_CHECKPOINTER_MAIN);
 	v2_waits++;
+	if (v2_waits == 1)
+		fixture_wall_offset += wall_step_on_wait;
 	if (stopped_pending_forever) {
 		fixture_now += UINT64_C(2000000);
 		if (v2_waits > 5) {
@@ -443,6 +452,8 @@ reset_fixture(void)
 	v2_cas_left = v2_waits = 0;
 	cancel_on_wait = stopped_pending_forever = false;
 	fixture_now = UINT64_C(1000000);
+	fixture_deadline = UINT64_C(5000000);
+	fixture_wall_offset = wall_step_on_wait = 0;
 	budget_begins = budget_ends = tail_begins = retirement_polls = 0;
 	stop_wait_slices = retire_remaining = 0;
 	bad_retirement_ack = false;
@@ -710,6 +721,35 @@ UT_TEST(v2_peer_root_publication_reobserves_without_fake_failure)
 		assert_no_fallback();
 	}
 }
+UT_TEST(stopped_observation_uses_monotonic_tail_across_wall_steps)
+{
+	for (int sign = -1; sign <= 1; sign += 2) {
+		for (int pending = 0; pending <= 1; pending++) {
+			reset_fixture();
+			cluster_shared_config = true;
+			fixture_now = UINT64_C(100000000);
+			fixture_deadline = fixture_now + UINT64_C(4000000);
+			wall_step_on_wait = sign * INT64CONST(30000000);
+			v2_cas_left = 1;
+			stopped_pending_forever = pending;
+			run_handler();
+			UT_ASSERT_EQ(exit_code, pending);
+			UT_ASSERT_EQ(complete_calls, pending ? 0 : 1);
+			UT_ASSERT_EQ(v2_waits, pending ? 2 : 1);
+			UT_ASSERT_EQ(failure, pending ? CLUSTER_NORMAL_STOP_FAILURE_DEADLINE
+										 : CLUSTER_NORMAL_STOP_FAILURE_NONE);
+		}
+	}
+	reset_fixture();
+	cluster_shared_config = true;
+	fixture_now = 0;
+	fixture_wall_offset = INT64CONST(2000000);
+	run_handler();
+	UT_ASSERT_EQ(exit_code, 1);
+	UT_ASSERT_EQ(failure, CLUSTER_NORMAL_STOP_FAILURE_DEADLINE);
+	UT_ASSERT_EQ(v2_observe_calls, 0);
+}
+
 UT_TEST(stopped_pending_is_bounded_by_the_original_tail)
 {
 	reset_fixture();
@@ -790,7 +830,8 @@ main(void)
 		UT_DONE();
 		return ut_failed_count != 0;
 	}
-	UT_PLAN(21);
+	UT_PLAN(22);
+	UT_RUN(stopped_observation_uses_monotonic_tail_across_wall_steps);
 	UT_RUN(stopped_rejects_usable_hold_without_spending_tail);
 	UT_RUN(stopped_wait_retires_exact_owner_before_reobserving);
 	UT_RUN(failed_checkpoint_never_arms_the_tail);

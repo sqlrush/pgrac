@@ -455,6 +455,7 @@ LockBuffer(Buffer buffer, int mode)
 	}
 	UT_ASSERT_EQ(buffer, 2);
 	UT_ASSERT(mode == BUFFER_LOCK_EXCLUSIVE || mode == BUFFER_LOCK_UNLOCK);
+	repair_locked = mode == BUFFER_LOCK_EXCLUSIVE;
 	if (cluster_shared_config)
 		UT_ASSERT_EQ(CritSectionCount, 0);
 	lock_calls++;
@@ -876,7 +877,34 @@ visibilitymap_pin(Relation rel, BlockNumber block, Buffer *buffer)
 
 #include "test_cluster_vm_buffer_matches.inc"
 static bool vm_redo_page_valid(Page page);
+/* Private VM page in this fixture. The borrowed content lock preserves
+ * both the caller's pin and any lock the caller already owns. */
+static LWLock vm_probe_fixture_lock;
+static LWLock *
+vm_unheld_content_lock(Buffer buffer)
+{
+	UT_ASSERT(BufferIsValid(buffer));
+	return repair_locked ? NULL : &vm_probe_fixture_lock;
+}
+static pg_attribute_unused() bool
+vm_probe_fixture_acquire(LWLock *lock, LWLockMode mode)
+{
+	UT_ASSERT(lock == &vm_probe_fixture_lock && mode == LW_SHARED);
+	UT_ASSERT(!repair_locked);
+	repair_locked = true;
+	return true;
+}
+static pg_attribute_unused() void
+vm_probe_fixture_release(LWLock *lock)
+{
+	UT_ASSERT(lock == &vm_probe_fixture_lock && repair_locked);
+	repair_locked = false;
+}
+#define LWLockAcquire vm_probe_fixture_acquire
+#define LWLockRelease vm_probe_fixture_release
 #include "test_cluster_vm_repair_clear.inc"
+#undef LWLockAcquire
+#undef LWLockRelease
 #include "test_cluster_vm_visible_log.inc"
 static void
 run_set(Relation rel, BlockNumber heapBlk, Buffer heapBuf, XLogRecPtr recptr, Buffer vmBuf,
@@ -939,7 +967,7 @@ fixture_set_empty_identity(Relation rel, BlockNumber heapblk, Buffer heapbuf, Bu
 	expected_cutoff = 70;
 	nonpermanent_buffer = 0;
 	begun = expecting_error = InRecovery = wal_log_hints = checksums = repairing = false;
-	repairing_vm_only = false;
+	repairing_vm_only = repair_locked = false;
 	next_token = 100;
 	edge_token = 0;
 	relation.rd_rel = &relform;

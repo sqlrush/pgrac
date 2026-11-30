@@ -48,7 +48,6 @@ EXPECTED = collections.Counter({
     ('src/backend/access/heap/heapam.c', 'heap_multi_insert', 'PageIsAllVisible'): 3,
     ('src/backend/access/heap/heapam.c', 'cluster_current_mx_relock_with_vm', 'PageIsAllVisible'): 1,
     ('src/backend/access/heap/heapam.c', 'cluster_heap_lock_with_vm_repin', 'PageIsAllVisible'): 2,
-    ('src/backend/access/heap/heapam.c', 'cluster_heap_lock_vm_needs_clear', 'visibilitymap_get_status'): 1,
     ('src/backend/access/heap/heapam.c', 'cluster_heap_lock_vm_needs_clear', 'visibilitymap_get_status_pinned'): 1,
     ('src/backend/access/heap/heapam.c', 'heap_delete', 'PageIsAllVisible'): 7,
     ('src/backend/access/heap/heapam.c', 'heap_update', 'PageIsAllVisible'): 10,

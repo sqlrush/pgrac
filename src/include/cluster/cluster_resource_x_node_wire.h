@@ -19,6 +19,40 @@
 
 #define RESOURCE_X_WIRE_VERSION 1
 
+/* Complete ordinary acquisition intent, on the existing REQUEST/ASSERT pair.
+ * This is a request identity, never a master grant or native completion. */
+#define RESOURCE_X_ACQUIRE_WIRE_VERSION 3
+#define RESOURCE_X_DECISION_WIRE_VERSION 4
+#define RESOURCE_X_COMPLETION_WIRE_VERSION 5
+/* Same DONE family and complete E/A/I, reverse master-consumed direction. */
+#define RESOURCE_X_CONSUMED_WIRE_VERSION 6
+#define RESOURCE_X_QUIET_WIRE_VERSION 7
+#define RESOURCE_X_QUIET_RETIRED_WIRE_VERSION 8
+#define RESOURCE_X_QUIET_NO_IMAGE_WIRE_VERSION 9
+#define RESOURCE_X_QUIET_NO_IMAGE_RETIRED_WIRE_VERSION 10
+#define RESOURCE_X_COMPLETE_V5_BYTES 264
+#define RESOURCE_X_ACQUIRE_V3_BYTES 160
+#define RESOURCE_X_DECISION_V4_BYTES 736
+/* Read-source receipts keep the entire master-selected holder set. */
+#define RESOURCE_X_SOURCE_COMPLETION_WIRE_VERSION 11
+#define RESOURCE_X_SOURCE_CONSUMED_WIRE_VERSION 12
+#define RESOURCE_X_SOURCE_QUIET_WIRE_VERSION 13
+#define RESOURCE_X_SOURCE_QUIET_RETIRED_WIRE_VERSION 14
+#define RESOURCE_X_SOURCE_QUIET_NO_IMAGE_WIRE_VERSION 15
+#define RESOURCE_X_SOURCE_QUIET_NO_IMAGE_RETIRED_WIRE_VERSION 16
+#define RESOURCE_X_SOURCE_COMPLETE_V11_BYTES (RESOURCE_X_DECISION_V4_BYTES + 40)
+
+typedef enum ResourceXAcquirePath {
+	RESOURCE_X_ACQUIRE_FIRST_FILL = 1,
+	RESOURCE_X_ACQUIRE_RESIDENT = 2
+} ResourceXAcquirePath;
+
+typedef enum ResourceXAcquireSource {
+	RESOURCE_X_ACQUIRE_SOURCE_DISK = 1,
+	RESOURCE_X_ACQUIRE_SOURCE_REMOTE_CURRENT = 2,
+	RESOURCE_X_ACQUIRE_SOURCE_LOCAL_CURRENT = 3
+} ResourceXAcquireSource;
+
 #define RESOURCE_X_CONTROL_V1_BYTES 96
 #define RESOURCE_X_SHORT_V1_BYTES 152
 #define RESOURCE_X_PROOF_V1_BYTES 312
@@ -30,6 +64,11 @@
 #define RESOURCE_X_DEPENDENCY_VECTOR_BYTES 128
 #define RESOURCE_X_SOURCE_FENCE_BYTES 34
 #define RESOURCE_X_REQUEST_TAIL_BYTES 20
+
+/* One ACK-family frame retains A and the original holder completion. */
+#define RESOURCE_X_WITNESS_V4_BYTES (RESOURCE_X_DECISION_V4_BYTES + RESOURCE_X_CONTROL_V1_BYTES)
+#define RESOURCE_X_SOURCE_WITNESS_V4_BYTES (RESOURCE_X_DECISION_V4_BYTES + RESOURCE_X_PROOF_V1_BYTES)
+#define RESOURCE_X_ACQUIRE_IMAGE_V4_BYTES (RESOURCE_X_SOURCE_WITNESS_V4_BYTES + RESOURCE_X_IMAGE_V2_BYTES)
 
 #define RESOURCE_X_MSG_ASSERT_X PGRAC_IC_MSG_GCS_BLOCK_REQUEST
 #define RESOURCE_X_MSG_IMAGE_OR_GRANT PGRAC_IC_MSG_GCS_BLOCK_REPLY
@@ -83,7 +122,11 @@ typedef enum ResourceXWireOutcome {
 	RESOURCE_X_OUTCOME_REPLAY_REQUIRED = 8,
 	RESOURCE_X_OUTCOME_RECOVERY_BLOCKED = 9,
 	RESOURCE_X_OUTCOME_GENERATION_EXHAUSTED = 10,
-	RESOURCE_X_OUTCOME_CORRUPT = 11
+	RESOURCE_X_OUTCOME_CORRUPT = 11,
+	RESOURCE_X_OUTCOME_QUIET = 12,
+	RESOURCE_X_OUTCOME_QUIET_RETIRED = 13,
+	RESOURCE_X_OUTCOME_QUIET_NO_IMAGE = 14,
+	RESOURCE_X_OUTCOME_QUIET_NO_IMAGE_RETIRED = 15
 } ResourceXWireOutcome;
 
 typedef enum ResourceXSourceDisposition {
@@ -143,6 +186,69 @@ typedef struct ResourceXWireCommonV1 {
 
 typedef ResourceXWireCommonV1 ResourceXControlV1;
 
+typedef struct ResourceXAcquireRequestV3 {
+	ResourceXWireCommonV1 common;
+	uint8 requester_incarnation[8];
+	uint8 backend_generation[8];
+	uint8 base_generation[8];
+	uint8 reservation_token[8];
+	uint8 cluster_epoch[8];
+	uint8 r4_generation[8];
+	uint8 backend_id[4];
+	uint8 buffer_id[4];
+	uint8 path;
+	uint8 zero_reserved[7];
+} ResourceXAcquireRequestV3;
+
+typedef struct ResourceXAcquireHolderV3 {
+	uint8 boot_incarnation[8];
+	uint8 grant_generation[8];
+} ResourceXAcquireHolderV3;
+
+/* Conditional master decision, not a completed native grant. */
+typedef struct ResourceXAcquireDecisionV4 {
+	ResourceXAcquireRequestV3 episode;
+	uint8 resource_binding[8];
+	uint8 enqueue_order[8];
+	uint8 source_service_generation[8];
+	uint8 master_node[4];
+	uint8 source_node[4];
+	uint8 holders_bitmap[4];
+	uint8 required_holders_bitmap[4];
+	uint8 pi_holders_bitmap[4];
+	uint8 requester_ingress_generation[4];
+	uint8 master_ingress_generation[4];
+	uint8 directory_mode;
+	uint8 source_kind;
+	uint8 zero_reserved[2];
+	uint8 disk_watermark_scn[8];
+	ResourceXAcquireHolderV3 holders[RESOURCE_X_PROTOCOL_NODE_LIMIT];
+} ResourceXAcquireDecisionV4;
+
+/* DISK/S only: complete A prefix followed by local completion evidence.
+ * All omitted holder records are proved zero by both codec directions. */
+typedef struct ResourceXAcquireCompletionV5 {
+	uint8 decision_prefix[224];
+	uint8 native_generation[8];
+	uint8 write_io_generation[8];
+	uint8 page_lsn[8];
+	uint8 page_scn[8];
+	uint8 page_crc32c[4];
+	uint8 decision_crc32c[4];
+} ResourceXAcquireCompletionV5;
+
+/* Current-source read completion retains all holder identities from A.
+ * This envelope alone proves neither native installation nor source/WAL. */
+typedef struct ResourceXAcquireSourceCompletionV11 {
+	ResourceXAcquireDecisionV4 decision;
+	uint8 native_generation[8];
+	uint8 write_io_generation[8];
+	uint8 page_lsn[8];
+	uint8 page_scn[8];
+	uint8 page_crc32c[4];
+	uint8 decision_crc32c[4];
+} ResourceXAcquireSourceCompletionV11;
+
 typedef struct ResourceXLocalProofDeclarationV1 {
 	ResourceXWireCommonV1 common;
 	uint8 local_holder_authority_generation[8];
@@ -173,6 +279,16 @@ typedef struct ResourceXBlockedToNProofV1 {
 	uint8 holder_connection_generation[8];
 	uint8 acting_formation[8];
 } ResourceXBlockedToNProofV1;
+
+typedef struct ResourceXAcquireWitnessV4 {
+	ResourceXAcquireDecisionV4 decision;
+	ResourceXControlV1 original_ack;
+} ResourceXAcquireWitnessV4;
+
+typedef struct ResourceXAcquireSourceWitnessV4 {
+	ResourceXAcquireDecisionV4 decision;
+	ResourceXBlockedToNProofV1 original_ack;
+} ResourceXAcquireSourceWitnessV4;
 
 typedef struct ResourceXAuthorityGrantV1 {
 	ResourceXWireCommonV1 common;
@@ -210,6 +326,11 @@ typedef struct ResourceXImageEnvelopeV2 {
 	uint8 page_bytes[RESOURCE_X_PAGE_BYTES];
 	uint8 page_wal[232];
 } ResourceXImageEnvelopeV2;
+
+typedef struct ResourceXAcquireImageV4 {
+	ResourceXAcquireSourceWitnessV4 source;
+	ResourceXImageEnvelopeV2 original_image;
+} ResourceXAcquireImageV4;
 
 typedef struct ResourceXInstallSettlementV1 {
 	ResourceXWireCommonV1 common;
@@ -327,10 +448,73 @@ typedef struct ResourceXDecodedInstallSettlement {
 	uint32 settlement_flags;
 } ResourceXDecodedInstallSettlement;
 
+typedef struct ResourceXDecodedAcquireIntent {
+	uint64 requester_incarnation;
+	uint64 backend_generation;
+	uint64 base_generation;
+	uint64 reservation_token;
+	uint64 cluster_epoch;
+	uint64 r4_generation;
+	int32 backend_id;
+	int32 buffer_id;
+	uint8 path;
+} ResourceXDecodedAcquireIntent;
+
+typedef struct ResourceXDecodedAcquireHolder {
+	uint64 boot_incarnation;
+	uint64 grant_generation;
+} ResourceXDecodedAcquireHolder;
+
+typedef struct ResourceXDecodedAcquireDecision {
+	ResourceXDecodedAcquireIntent episode;
+	uint64 resource_binding;
+	uint64 enqueue_order;
+	uint64 source_service_generation;
+	uint64 disk_watermark_scn;
+	int32 master_node;
+	int32 source_node;
+	uint32 holders_bitmap;
+	uint32 required_holders_bitmap;
+	uint32 pi_holders_bitmap;
+	uint32 requester_ingress_generation;
+	uint32 master_ingress_generation;
+	uint8 directory_mode;
+	uint8 source_kind;
+	ResourceXDecodedAcquireHolder holders[RESOURCE_X_PROTOCOL_NODE_LIMIT];
+} ResourceXDecodedAcquireDecision;
+
+/* DISK/S omits only provably zero holders; current-source S receipts carry
+ * the entire A. Neither form substitutes for original native/source proof. */
+typedef struct ResourceXDecodedAcquireCompletion {
+	ResourceXDecodedAcquireDecision decision;
+	uint64 native_generation;
+	uint64 write_io_generation;
+	XLogRecPtr page_lsn;
+	uint64 page_scn;
+	uint32 page_crc32c;
+	uint32 decision_crc32c;
+} ResourceXDecodedAcquireCompletion;
+
+/* Original ACK sender identity belongs to the retained receipt. Only the
+ * enclosing common header is rebound for this physical delivery/session. */
+typedef struct ResourceXDecodedAcquireWitness {
+	ResourceXDecodedAcquireDecision decision;
+	ResourceXDecodedCommon original_ack;
+	ResourceXDecodedBlockedToN original_proof;
+	bool has_source_proof;
+} ResourceXDecodedAcquireWitness;
+
+typedef struct ResourceXDecodedAcquireImage {
+	ResourceXDecodedAcquireWitness source;
+	ResourceXDecodedCommon original_common;
+	ResourceXDecodedImageEnvelope original_image;
+} ResourceXDecodedAcquireImage;
+
 typedef struct ResourceXDecodedFrame {
 	ResourceXWireKind kind;
 	uint16 payload_bytes;
 	bool blocked_has_remote_proof;
+	bool has_acquire_intent; /* Only exact V3 REQUEST/ASSERT, not legacy ASSERT. */
 	ResourceXDecodedCommon common;
 	union {
 		ResourceXDecodedLocalProof local_proof;
@@ -338,13 +522,57 @@ typedef struct ResourceXDecodedFrame {
 		ResourceXDecodedAuthorityGrant authority_grant;
 		ResourceXDecodedImageEnvelope image_envelope;
 		ResourceXDecodedInstallSettlement install_settlement;
+		ResourceXDecodedAcquireIntent acquire_intent;
+		ResourceXDecodedAcquireDecision acquire_decision;
+		ResourceXDecodedAcquireCompletion acquire_completion;
+		ResourceXDecodedAcquireWitness acquire_witness;
+		ResourceXDecodedAcquireImage acquire_image;
 	} body;
+	bool has_acquire_decision; /* Conditional A, witness, image or typed completion. */
 } ResourceXDecodedFrame;
+
+StaticAssertDecl(sizeof(ResourceXAcquireImageV4) == RESOURCE_X_ACQUIRE_IMAGE_V4_BYTES
+				 && offsetof(ResourceXAcquireImageV4, original_image) == RESOURCE_X_SOURCE_WITNESS_V4_BYTES,
+				 "combined acquisition image retains its complete source witness and image");
+
+StaticAssertDecl(sizeof(ResourceXAcquireWitnessV4) == RESOURCE_X_WITNESS_V4_BYTES
+				 && sizeof(ResourceXAcquireSourceWitnessV4) == RESOURCE_X_SOURCE_WITNESS_V4_BYTES,
+				 "complete acquisition witnesses must retain the original ACK bytes");
+StaticAssertDecl(offsetof(ResourceXAcquireWitnessV4, original_ack) == RESOURCE_X_DECISION_V4_BYTES
+				 && offsetof(ResourceXAcquireSourceWitnessV4, original_ack) == RESOURCE_X_DECISION_V4_BYTES,
+				 "acquisition witnesses must preserve the complete A prefix");
 
 StaticAssertDecl(BLCKSZ == RESOURCE_X_PAGE_BYTES,
 				 "Resource-X V1 requires the current 8192-byte page ABI");
+StaticAssertDecl(sizeof(ResourceXAcquireSourceCompletionV11) == RESOURCE_X_SOURCE_COMPLETE_V11_BYTES
+				 && offsetof(ResourceXAcquireSourceCompletionV11, native_generation) == 736
+				 && offsetof(ResourceXAcquireSourceCompletionV11, decision_crc32c) == 772,
+				 "source read completion retains the complete master decision");
+StaticAssertDecl(sizeof(ResourceXAcquireCompletionV5) == RESOURCE_X_COMPLETE_V5_BYTES
+				 && offsetof(ResourceXAcquireCompletionV5, native_generation) == 224
+				 && offsetof(ResourceXAcquireCompletionV5, decision_crc32c) == 260,
+				 "conditional DISK/S completion has one exact wire layout");
 StaticAssertDecl(sizeof(ResourceXWireCommonV1) == RESOURCE_X_CONTROL_V1_BYTES,
 				 "Resource-X common V1 wire size changed");
+StaticAssertDecl(sizeof(ResourceXAcquireRequestV3) == RESOURCE_X_ACQUIRE_V3_BYTES,
+				 "Resource-X acquisition V3 wire size changed");
+StaticAssertDecl(offsetof(ResourceXAcquireRequestV3, requester_incarnation) == 96
+					 && offsetof(ResourceXAcquireRequestV3, reservation_token) == 120
+					 && offsetof(ResourceXAcquireRequestV3, r4_generation) == 136
+					 && offsetof(ResourceXAcquireRequestV3, path) == 152
+					 && offsetof(ResourceXAcquireRequestV3, zero_reserved) == 153,
+				 "Resource-X acquisition V3 offsets changed");
+StaticAssertDecl(sizeof(ResourceXAcquireHolderV3) == 16
+					 && sizeof(ResourceXAcquireDecisionV4) == RESOURCE_X_DECISION_V4_BYTES,
+				 "Resource-X decision V4 wire size changed");
+StaticAssertDecl(offsetof(ResourceXAcquireDecisionV4, resource_binding) == 160
+					 && offsetof(ResourceXAcquireDecisionV4, master_node) == 184
+					 && offsetof(ResourceXAcquireDecisionV4, holders_bitmap) == 192
+					 && offsetof(ResourceXAcquireDecisionV4, directory_mode) == 212
+					 && offsetof(ResourceXAcquireDecisionV4, zero_reserved) == 214
+					 && offsetof(ResourceXAcquireDecisionV4, disk_watermark_scn) == 216
+					 && offsetof(ResourceXAcquireDecisionV4, holders) == 224,
+				 "Resource-X decision V4 offsets changed");
 StaticAssertDecl(offsetof(ResourceXWireCommonV1, logical_assertion) == 8
 					 && offsetof(ResourceXWireCommonV1, authority_generation) == 88,
 				 "Resource-X common V1 offsets changed");
@@ -374,6 +602,10 @@ StaticAssertDecl(offsetof(ResourceXInstallSettlementV1, conversion_base_generati
 					 && offsetof(ResourceXInstallSettlementV1, settlement_flags) == 148,
 				 "Resource-X install-settlement V1 offsets changed");
 
+/* CRC of the original image component embedded in a complete acquisition.
+ * This is not standalone image admission or complete-A/native authority. */
+extern bool cluster_resource_x_wire_acquire_image_crc(const ResourceXDecodedAcquireImage *body,
+	uint32 *crc_out, ResourceXWireReject *reject);
 extern bool cluster_resource_x_wire_encode(uint8 msg_type, const ResourceXDecodedFrame *frame,
 										   void *payload, uint16 payload_capacity,
 										   uint16 *payload_len_out, ResourceXWireReject *reject);

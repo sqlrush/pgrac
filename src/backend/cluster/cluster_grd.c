@@ -9429,6 +9429,10 @@ cluster_grd_lmon_tick_dead_sweep(void)
 	 * SUSPECTED is hysteresis-mid, not a sweep trigger. */
 	for (peer_id = 0; peer_id < CLUSTER_MAX_NODES && peer_id < 64; peer_id++) {
 		ClusterCssdPeerState s = cluster_cssd_get_peer_state(peer_id);
+
+		if (s == CLUSTER_CSSD_PEER_UNKNOWN && peer_id != cluster_node_id
+			&& cluster_conf_lookup_node(peer_id) != NULL)
+			return; /* Preserve the last complete sweep until evidence is available. */
 		if (s == CLUSTER_CSSD_PEER_DEAD)
 			current_dead_bitmap |= ((uint64)1 << peer_id);
 	}

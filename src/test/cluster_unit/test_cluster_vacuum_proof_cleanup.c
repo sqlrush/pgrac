@@ -388,6 +388,10 @@ fixture_admission_register_exit(pg_on_exit_callback callback, Datum arg)
 #define cluster_semantic_activation_enter_r4_terminal_census fixture_actual_census_enter
 #define cluster_semantic_activation_leave fixture_actual_census_leave
 #include "test_cluster_vacuum_admission_snapshot.inc"
+static bool
+semantic_activation_lmon_publish_gate(const SemanticActivationAdmissionSnapshot *snapshot,
+	uint64 active_bits, uint64 record_generation,
+	uint64 formation_epoch, bool transition_closed) pg_attribute_unused();
 #include "test_cluster_heap_freeze_admission_current.inc"
 #include "test_cluster_heap_freeze_admission_lifecycle.inc"
 #undef cluster_semantic_activation_leave
@@ -808,7 +812,7 @@ LockBuffer(Buffer buffer, int mode)
 		abort();
 	generic_unlocks++;
 	LWLockRelease(BufferDescriptorGetContentLock(GetBufferDescriptor(0)));
-	fixture_lockbuffer_unlock_tail(GetBufferDescriptor(0), mode, false);
+	fixture_lockbuffer_unlock_tail(GetBufferDescriptor(0), mode, false, false);
 }
 
 /* The paired release body is real; its backend-local ledger is a leaf here

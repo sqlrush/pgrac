@@ -15,6 +15,7 @@
 
 #define CLUSTER_SIDE_ONLINE_PLAN_INTERFACE_V1 1
 #define RF_SIDE_ONLINE_PLAN_MAX_BYTES (4 * 1024 * 1024)
+#define RF_SIDE_PI_CONTRIBUTIONS_MAX_BYTES ((Size)256 * 1024 * 1024)
 
 typedef struct RfSideOnlinePlanV1 RfSideOnlinePlanV1;
 

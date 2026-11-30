@@ -14,7 +14,19 @@
 #include "unit_test.h"
 #include "test_cluster_startup_first_wal.h"
 
+#include "cluster/cluster_conf.h"
+#include "cluster/cluster_pcm_lock.h"
 UT_DEFINE_GLOBALS();
+ClusterConf *ClusterConfShmem;
+int cluster_pcm_grd_max_entries;
+bool cluster_recmerge_window_active, cluster_shared_catalog;
+void
+cluster_pcm_lock_retire_evicted_s(const BufferTag *tag pg_attribute_unused(),
+	int32 id pg_attribute_unused(), PcmLockMode mode pg_attribute_unused(),
+	uint64 generation pg_attribute_unused(), uint64 token pg_attribute_unused())
+{
+	abort(); /* No native S grant exists in this cache fixture. */
+}
 bool cluster_enabled = true, cluster_shared_config = true, IsUnderPostmaster = true;
 int MyProcPid = 111, NBuffers = 2;
 BackendType MyBackendType = B_STARTUP;

@@ -532,6 +532,7 @@ errfinish(const char *file, int line, const char *func)
 }
 
 #include "test_cluster_vm_buffer_matches.inc"
+#define vm_page_is_new(buffer) PageIsNew(BufferGetPage(buffer))
 #include "test_cluster_vm_version.inc"
 
 static void

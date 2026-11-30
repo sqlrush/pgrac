@@ -1147,13 +1147,13 @@ static FullTransactionId source_exit_member_census_minimum;
 static unsigned source_exit_locks, source_exit_unlocks;
 static XidCacheStatus source_exit_subxids[3];
 static uint8 source_exit_status[3];
-static ProcessingMode source_exit_mode = NormalProcessing;
+static ProcessingMode source_exit_mode pg_attribute_unused() = NormalProcessing;
 static void source_exit_internal(PGPROC *, TransactionId);
 static void source_exit_maintain_latest(TransactionId);
 static FullTransactionId source_exit_relative(FullTransactionId, TransactionId);
 static bool source_exit_precedes(TransactionId, TransactionId);
-static bool source_exit_precedes_or_equals(TransactionId, TransactionId);
-static bool source_exit_follows_or_equals(TransactionId, TransactionId);
+static bool source_exit_precedes_or_equals(TransactionId, TransactionId) pg_attribute_unused();
+static bool source_exit_follows_or_equals(TransactionId, TransactionId) pg_attribute_unused();
 static void source_exit_assert_xid_range(TransactionId);
 static void source_exit_group(PGPROC *, TransactionId);
 static void source_exit_member_wakeup(PGSemaphore);
@@ -1175,7 +1175,7 @@ source_exit_owned(LWLock *lock)
 	return source_exit_lock_held && lock == sampler_proc_lock;
 }
 
-static bool
+static pg_attribute_unused() bool
 source_exit_owned_mode(LWLock *lock, LWLockMode mode)
 {
 	return source_exit_owned(lock) && mode == LW_EXCLUSIVE;
@@ -1244,7 +1244,16 @@ static void source_exit_unexpected_wait_end(void)
 #define ProcArrayEndTransactionInternal source_exit_internal
 #define ProcArrayEndTransaction source_exit_end_transaction
 #define ProcArrayGroupClearXid source_exit_group
+/* The extracted range assertion is also built in the release fixture. */
+#ifndef USE_ASSERT_CHECKING
+#pragma push_macro("Assert")
+#undef Assert
+#define Assert(condition) ((void) sizeof(condition))
+#endif
 #include "test_cluster_heap_freeze_pgproc_exit.inc"
+#ifndef USE_ASSERT_CHECKING
+#pragma pop_macro("Assert")
+#endif
 #define allProcs (sampler_procs.allProcs)
 #define MyProc (&sampler_slots[0])
 #define PGSemaphoreLock source_exit_unexpected_semaphore
@@ -10337,6 +10346,10 @@ static bool bounds_original_census_current(const ClusterSemanticAdmissionToken *
 #define cluster_epoch_get_current bounds_admission_epoch
 #define cluster_semantic_activation_recheck bounds_original_target_current
 #define cluster_semantic_activation_recheck_r4_terminal_census bounds_original_census_current
+static bool
+semantic_activation_lmon_publish_gate(const SemanticActivationAdmissionSnapshot *snapshot,
+	uint64 active_bits, uint64 record_generation,
+	uint64 formation_epoch, bool transition_closed) pg_attribute_unused();
 #include "test_cluster_heap_freeze_admission_current.inc"
 #undef cluster_semantic_activation_recheck_r4_terminal_census
 #undef cluster_semantic_activation_recheck
@@ -13179,7 +13192,7 @@ page_owner_primitive_last_pin(BufferDesc *buf)
 	UT_ASSERT_EQ(pg_atomic_read_u32(&buf->state), BM_VALID | BUF_REFCOUNT_ONE | BUF_USAGECOUNT_ONE);
 	page_owner_primitive_last_pin_reads++;
 }
-static bool
+static pg_attribute_unused() bool
 page_owner_primitive_content_held(LWLock *lock)
 {
 	UT_ASSERT(lock == BufferDescriptorGetContentLock(GetBufferDescriptor(0)));

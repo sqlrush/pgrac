@@ -40,6 +40,9 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "cluster/cluster_qvotec.h"
+#include "cluster/cluster_gcs.h"
+#include "cluster/cluster_cssd.h"
 #include "miscadmin.h"
 
 #include "cluster/cluster_clean_leave.h"
@@ -58,6 +61,7 @@
 #include "cluster/cluster_pi_write.h"
 #include "cluster/cluster_shmem.h"
 #include "cluster/cluster_sf_dep.h"
+#include "cluster/cluster_wait_graph.h"
 #include "cluster/cluster_wal_thread.h"
 #include "storage/backendid.h" /* spec-6.14 D9 amend — MyBackendId stub */
 #include "storage/buf_internals.h"
@@ -79,6 +83,8 @@
 UT_DEFINE_GLOBALS();
 
 #include "test_cluster_bufmgr_pcm_identity.inc"
+#include "test_cluster_pcm_source_owner_layout.inc"
+#include "test_cluster_pcm_stop_fields.inc"
 
 
 /* ============================================================
@@ -100,27 +106,31 @@ volatile sig_atomic_t ProcDiePending = false;
 volatile uint32 InterruptHoldoffCount = 0;
 volatile uint32 CritSectionCount = 0;
 
-/* The tag-only acquire in this fixture has one active PCM wait context. */
+/* One backend runs every case and retains its original exit registration. */
 static pg_on_exit_callback wait_cleanup;
 static Datum wait_cleanup_arg;
-static unsigned int wait_registrations;
+static unsigned int exit_registrations;
+static struct StopPcmEntryLayout *exiting_wait;
+static sigjmp_buf exit_return;
+static unsigned int sleep_cancels;
 
 void
 before_shmem_exit(pg_on_exit_callback callback, Datum arg)
 {
 	UT_ASSERT(wait_cleanup == NULL);
-	UT_ASSERT(callback != NULL && DatumGetPointer(arg) != NULL);
+	UT_ASSERT(callback != NULL);
+	UT_ASSERT_EQ(arg, (Datum) 0);
 	wait_cleanup = callback;
 	wait_cleanup_arg = arg;
-	wait_registrations++;
+	exit_registrations++;
 }
 
 void
-cancel_before_shmem_exit(pg_on_exit_callback callback, Datum arg)
+cancel_before_shmem_exit(pg_on_exit_callback callback pg_attribute_unused(),
+						 Datum arg pg_attribute_unused())
 {
-	UT_ASSERT(wait_cleanup != NULL && callback == wait_cleanup && arg == wait_cleanup_arg);
-	wait_cleanup = NULL;
-	wait_cleanup_arg = (Datum) 0;
+	/* No per-acquisition exit slot exists in this fixture. */
+	abort();
 }
 
 /* Observation is OFF; no content-owner registry is supplied by this fixture. */
@@ -363,7 +373,7 @@ cluster_gcs_block_local_x_upgrade(BufferTag tag pg_attribute_unused())
  * (the other-live-holder gate).  This test links cluster_pcm_lock.o, so it
  * must provide the symbol; return ALIVE (this test does not exercise the D4
  * gate, only the bufmgr PCM hook).  Mirrors test_cluster_grd.c's stub. */
-int /* ClusterCssdPeerState */
+ClusterCssdPeerState
 cluster_cssd_get_peer_state(int32 peer_id pg_attribute_unused())
 {
 	return 0; /* CLUSTER_CSSD_PEER_ALIVE */
@@ -722,24 +732,46 @@ void
 ConditionVariablePrepareToSleep(ConditionVariable *cv pg_attribute_unused())
 {}
 
+static void
+exit_during_sleep(ConditionVariable *cv)
+{
+	unsigned int cancels_before = sleep_cancels;
+
+	UT_ASSERT(exiting_wait != NULL && cv == &exiting_wait->wait_cv);
+	if (exiting_wait == NULL || cv != &exiting_wait->wait_cv)
+		abort();
+	UT_ASSERT_EQ(pg_atomic_read_u32(&exiting_wait->pin_count), 2);
+	UT_ASSERT_EQ(pg_atomic_read_u32(&exiting_wait->wait_refcount), 1);
+	wait_cleanup(0, wait_cleanup_arg);
+	UT_ASSERT_EQ(pg_atomic_read_u32(&exiting_wait->pin_count), 1);
+	UT_ASSERT_EQ(pg_atomic_read_u32(&exiting_wait->wait_refcount), 0);
+	wait_cleanup(0, wait_cleanup_arg);
+	UT_ASSERT_EQ(sleep_cancels, cancels_before + 1);
+	/* A process exit bypasses the acquisition's PG_FINALLY. */
+	siglongjmp(exit_return, 1);
+}
+
 void
-ConditionVariableSleep(ConditionVariable *cv pg_attribute_unused(),
+ConditionVariableSleep(ConditionVariable *cv,
 					   uint32 wait_event_info pg_attribute_unused())
 {
-	/* never reached in these tests (single-threaded; no contention) */
+	exit_during_sleep(cv);
 }
 
 bool
-ConditionVariableTimedSleep(ConditionVariable *cv pg_attribute_unused(),
+ConditionVariableTimedSleep(ConditionVariable *cv,
 							long timeout pg_attribute_unused(),
 							uint32 wait_event_info pg_attribute_unused())
 {
+	if (exiting_wait != NULL)
+		exit_during_sleep(cv);
 	return true;
 }
 
 bool
 ConditionVariableCancelSleep(void)
 {
+	sleep_cancels++;
 	return false;
 }
 
@@ -900,10 +932,21 @@ fake_LockBuffer(MockBufferDesc *buf, int mode, bool is_local)
 }
 
 static void
+check_entry_refs(const BufferTag *tag, uint32 expected_pins)
+{
+	struct StopPcmEntryLayout *entry;
+
+	entry = hash_search((HTAB *) &fake_pcm_htab_token, tag, HASH_FIND, NULL);
+	UT_ASSERT(entry != NULL);
+	if (entry != NULL) {
+		UT_ASSERT_EQ(pg_atomic_read_u32(&entry->pin_count), expected_pins);
+		UT_ASSERT_EQ(pg_atomic_read_u32(&entry->wait_refcount), 0);
+	}
+}
+
+static void
 reset_fixture(void)
 {
-	UT_ASSERT(wait_cleanup == NULL);
-	wait_registrations = 0;
 	memset(&fake_pcm_header, 0, sizeof(fake_pcm_header));
 	fake_pcm_header_found = false;
 	fake_pcm_entry_count = 0;
@@ -962,14 +1005,21 @@ UT_TEST(test_L1_is_active_triple_gate_truth_table)
 UT_TEST(test_L2_pcm_acquired_before_lwlock)
 {
 	MockBufferDesc buf;
+	unsigned int cancels_after_return;
 
 	reset_fixture();
 	memset(&buf, 0, sizeof(buf));
 	buf.tag = make_tag(101);
 
 	UT_ASSERT_EQ(fake_LockBuffer(&buf, BUFFER_LOCK_SHARE, false), 0);
-	UT_ASSERT_EQ(wait_registrations, 1);
-	UT_ASSERT(wait_cleanup == NULL);
+	UT_ASSERT_EQ(exit_registrations, 1);
+	UT_ASSERT(wait_cleanup != NULL);
+	cancels_after_return = sleep_cancels;
+	wait_cleanup(0, wait_cleanup_arg);
+	wait_cleanup(0, wait_cleanup_arg);
+	UT_ASSERT_EQ(sleep_cancels, cancels_after_return);
+	UT_ASSERT_EQ(cluster_pcm_lock_query(buf.tag), PCM_LOCK_MODE_S);
+	check_entry_refs(&buf.tag, 0);
 	UT_ASSERT(call_log_len >= 2);
 	UT_ASSERT(strcmp(call_log[0], "PCM-acquire") == 0);
 	UT_ASSERT(strcmp(call_log[1], "LWLock-acquire") == 0);
@@ -1012,14 +1062,17 @@ UT_TEST(test_L4_success_path_sets_buffer_type_and_pcm_state)
 	fake_LockBuffer(&buf_x, BUFFER_LOCK_EXCLUSIVE, false);
 	UT_ASSERT_EQ((int)buf_x.buffer_type, (int)BUF_TYPE_XCUR);
 	UT_ASSERT_EQ((int)buf_x.pcm_state, (int)PCM_STATE_X);
-	UT_ASSERT_EQ(wait_registrations, 2);
-	UT_ASSERT(wait_cleanup == NULL);
+	UT_ASSERT_EQ(exit_registrations, 1);
+	check_entry_refs(&buf_s.tag, 0);
+	check_entry_refs(&buf_x.tag, 0);
 }
 
 
 UT_TEST(test_L5_ereport_at_lwlock_releases_pcm_and_keeps_buffer_type)
 {
 	MockBufferDesc buf;
+	PcmEntryRef other_pin = {0};
+	PcmEntryAcquireResult result;
 
 	reset_fixture();
 	memset(&buf, 0, sizeof(buf));
@@ -1027,6 +1080,9 @@ UT_TEST(test_L5_ereport_at_lwlock_releases_pcm_and_keeps_buffer_type)
 	buf.buffer_type = (uint8)BUF_TYPE_CURRENT;
 	buf.pcm_state = (uint8)PCM_STATE_N;
 
+	/* The error path must leave another owner's exact pin intact. */
+	UT_ASSERT(pcm_entry_ref_acquire(&buf.tag, true, &other_pin, &result));
+	check_entry_refs(&buf.tag, 1);
 	fake_ereport_at_lwlock = true;
 	UT_ASSERT_EQ(fake_LockBuffer(&buf, BUFFER_LOCK_SHARE, false), 1);
 
@@ -1039,6 +1095,9 @@ UT_TEST(test_L5_ereport_at_lwlock_releases_pcm_and_keeps_buffer_type)
 	UT_ASSERT(strcmp(call_log[0], "PCM-acquire") == 0);
 	UT_ASSERT(strcmp(call_log[1], "PCM-release-on-ereport") == 0);
 
+	check_entry_refs(&buf.tag, 1);
+	pcm_entry_ref_release(&other_pin);
+	check_entry_refs(&buf.tag, 0);
 	/* Verify PCM state actually rolled back to N (entry not held by node). */
 	UT_ASSERT_EQ((int)cluster_pcm_lock_query(buf.tag), (int)PCM_LOCK_MODE_N);
 }
@@ -1056,7 +1115,7 @@ UT_TEST(test_L6_local_buffer_skips_hook_entirely)
 
 	/* HC68: no PCM call, no LWLock call (PG-native early return). */
 	UT_ASSERT_EQ(call_log_len, 0);
-	UT_ASSERT_EQ(wait_registrations, 0);
+	UT_ASSERT_EQ(exit_registrations, 0);
 	UT_ASSERT_EQ((int)buf.buffer_type, (int)BUF_TYPE_CURRENT);
 }
 
@@ -1158,20 +1217,52 @@ UT_TEST(test_L10_read_image_is_neither_cached_cover_nor_write_authority)
 		CLUSTER_PCM_OWN_CORRUPT);
 }
 
+UT_TEST(test_exit_releases_only_the_pending_wait)
+{
+	BufferTag tag = make_tag(111);
+	PcmEntryAcquireResult result;
+	PcmEntryRef other_pin;
+	sigjmp_buf *saved_stack = PG_exception_stack;
+	bool saved_local_cache = cluster_gcs_block_local_cache;
+
+	reset_fixture();
+	/* With unlock-time release, the second node parks on the real entry CV. */
+	cluster_gcs_block_local_cache = false;
+	cluster_pcm_lock_acquire(tag, PCM_LOCK_MODE_X);
+	UT_ASSERT(pcm_entry_ref_acquire(&tag, false, &other_pin, &result));
+	exiting_wait = (void *) other_pin.entry;
+	cluster_node_id = 1;
+	if (sigsetjmp(exit_return, 0) == 0) {
+		cluster_pcm_lock_acquire(tag, PCM_LOCK_MODE_X);
+		UT_ASSERT(false);
+	}
+	PG_exception_stack = saved_stack;
+	cluster_gcs_block_local_cache = saved_local_cache;
+	exiting_wait = NULL;
+	UT_ASSERT_EQ(exit_registrations, 1);
+	check_entry_refs(&tag, 1);
+	cluster_node_id = 0;
+	UT_ASSERT_EQ(cluster_pcm_lock_query(tag), PCM_LOCK_MODE_X);
+	pcm_entry_ref_release(&other_pin);
+	check_entry_refs(&tag, 0);
+}
+
 int
 main(void)
 {
-	UT_PLAN(10);
+	UT_PLAN(11);
 	UT_RUN(test_L1_is_active_triple_gate_truth_table);
+	/* A local buffer must leave the backend's first hook slot unused. */
+	UT_RUN(test_L6_local_buffer_skips_hook_entirely);
 	UT_RUN(test_L2_pcm_acquired_before_lwlock);
 	UT_RUN(test_L3_lwlock_released_before_pcm);
 	UT_RUN(test_L4_success_path_sets_buffer_type_and_pcm_state);
 	UT_RUN(test_L5_ereport_at_lwlock_releases_pcm_and_keeps_buffer_type);
-	UT_RUN(test_L6_local_buffer_skips_hook_entirely);
 	UT_RUN(test_L7_cluster_enabled_false_skips_hook);
 	UT_RUN(test_L8_max_entries_zero_skips_hook);
 	UT_RUN(test_L9_unlock_without_prior_pcm_ownership_skips_release);
 	UT_RUN(test_L10_read_image_is_neither_cached_cover_nor_write_authority);
+	UT_RUN(test_exit_releases_only_the_pending_wait);
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;
 }

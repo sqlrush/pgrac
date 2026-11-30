@@ -227,9 +227,27 @@ ResourceXApplyResult
 cluster_gcs_resource_x_target_acquire_until_exact(BufferDesc *buf, const BufferTag *tag,
 	uint64 r4_generation, uint64 *deadline, ResourceXAcquisitionRef *out)
 {
-	(void)buf; (void)tag; (void)r4_generation; (void)deadline; (void)out;
-	abort(); /* This input domain always uses the auxiliary owner. */
+	UT_ASSERT(buf == &descriptor && BufferTagsEqual(tag, &descriptor.tag));
+	UT_ASSERT(!held && !heap_held && pinned);
+	UT_ASSERT_EQ(r4_generation, path_generation);
+	UT_ASSERT(*deadline == 0 || *deadline == 4242);
+	*deadline = 4242;
+	*out = terminal.ref;
+	acquisitions++;
+	return acquire_result;
 }
+/* This fixture already owns resident X. The retained route next projects
+ * its cached cover through the target adapter. */
+static ResourceXApplyResult
+cluster_bufmgr_pcm_acquire_resident_x(BufferDesc *buf, const BufferTag *tag,
+									  uint64 r4, bool *barrier)
+{
+	UT_ASSERT(buf == &descriptor && BufferTagsEqual(tag, &own.tag));
+	UT_ASSERT_EQ(own.pcm_state, PCM_STATE_X);
+	UT_ASSERT_EQ(r4, path_generation);
+	return RESOURCE_X_APPLY_NOT_FOUND;
+}
+
 static void
 cluster_bufmgr_resource_x_writer_report_failure(ResourceXApplyResult result,
 	BufferDesc *buf, const char *operation)

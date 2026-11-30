@@ -49,6 +49,8 @@
 #include "portability/instr_time.h"
 #include "utils/wait_event.h"
 
+#include "cluster/cluster_storage_quorum.h"
+#include <sys/time.h>
 
 #undef printf
 #undef fprintf
@@ -77,6 +79,7 @@
 #include "fmgr.h"
 #include "funcapi.h"
 #include "cluster/cluster_terminal_ref_census.h"
+#include "utils/builtins.h"
 #include "utils/elog.h"
 #include "utils/memutils.h"
 
@@ -105,6 +108,11 @@ pg_re_throw(void)
 {
 	siglongjmp(*PG_exception_stack, 1);
 }
+static uint64 elapsed_us;
+static int64 wall_step_us;
+static bool cancel_on_wake;
+static bool clock_lost_on_wake;
+static sigjmp_buf sleep_exit;
 
 void
 ExceptionalCondition(const char *conditionName pg_attribute_unused(),
@@ -114,12 +122,37 @@ ExceptionalCondition(const char *conditionName pg_attribute_unused(),
 	abort();
 }
 
+
+
+/* Both clocks advance together until pg_usleep first returns early. */
+int
+inject_test_gettimeofday(struct timeval *now, void *zone pg_attribute_unused())
+{
+	int64 wall = INT64CONST(60000000) + (int64)elapsed_us;
+
+	if (sleep_calls > 0)
+		wall += wall_step_us;
+	now->tv_sec = wall / 1000000;
+	now->tv_usec = wall % 1000000;
+	return 0;
+}
+
+uint64
+cluster_storage_quorum_now_us(void)
+{
+	return clock_lost_on_wake && sleep_calls > 0 ? 0 : UINT64CONST(1000000) + elapsed_us;
+}
+
 void
 pg_usleep(long microsec)
 {
 	last_sleep_us = (int)microsec;
 	sleep_calls++;
-	UT_ASSERT_EQ(wait_event_storage, WAIT_EVENT_PG_SLEEP);
+	if (wait_event_storage != 0)
+		UT_ASSERT_EQ(wait_event_storage, WAIT_EVENT_PG_SLEEP);
+	elapsed_us += sleep_calls == 1 ? Min(microsec, 2000000L) : microsec;
+	if (cancel_on_wake)
+		InterruptPending = true;
 	/* Simulate signals interrupting the sleep; the real clock must still
 	 * reach the requested duration before the pause finishes. */
 }
@@ -135,23 +168,21 @@ ProcessInterrupts(void)
 	InterruptPending = false;
 	if (cancel_pause)
 		siglongjmp(*PG_exception_stack, 1);
+	if (cancel_on_wake)
+		siglongjmp(sleep_exit, 1);
 }
 
 bool
 errstart(int elevel, const char *domain pg_attribute_unused())
 {
 	last_elevel = elevel;
-	/* Return false so the ereport macro skips errfinish and does not
-	 * longjmp out of the test.  This is the standard "stub for unit
-	 * test" idiom used elsewhere in cluster_unit. */
-	return false;
+	return clock_lost_on_wake && elevel >= ERROR;
 }
 
 bool
-errstart_cold(int elevel, const char *domain pg_attribute_unused())
+errstart_cold(int elevel, const char *domain)
 {
-	last_elevel = elevel;
-	return false;
+	return errstart(elevel, domain);
 }
 
 int
@@ -175,7 +206,10 @@ errhint(const char *fmt pg_attribute_unused(), ...)
 void
 errfinish(const char *filename pg_attribute_unused(), int lineno pg_attribute_unused(),
 		  const char *funcname pg_attribute_unused())
-{}
+{
+	if (clock_lost_on_wake && last_elevel >= ERROR)
+		siglongjmp(sleep_exit, 1);
+}
 
 void
 InitMaterializedSRF(FunctionCallInfo fcinfo pg_attribute_unused(),
@@ -571,10 +605,87 @@ UT_TEST(test_publication_pause_cancel_restores_event_and_consumes_arm)
 	cluster_injection_assign_hook("", NULL);
 }
 
+static void
+run_writer_delay(int64 adjustment)
+{
+	elapsed_us = 0;
+	sleep_calls = 0;
+	wall_step_us = adjustment;
+	cluster_injection_assign_hook("cluster-pcm-write-before-data:sleep:8000000", NULL);
+	cluster_injection_run("cluster-pcm-write-before-data");
+}
+
+UT_TEST(test_writer_sleep_survives_forward_clock_step)
+{
+	run_writer_delay(INT64CONST(30000000));
+	cluster_injection_assign_hook("", NULL);
+	UT_ASSERT_EQ(elapsed_us, 8000000);
+	UT_ASSERT_EQ(sleep_calls, 2);
+	UT_ASSERT_EQ(last_sleep_us, 6000000);
+}
+
+UT_TEST(test_writer_sleep_survives_backward_clock_step)
+{
+	run_writer_delay(-INT64CONST(30000000));
+	cluster_injection_assign_hook("", NULL);
+	UT_ASSERT_EQ(elapsed_us, 8000000);
+	UT_ASSERT_EQ(sleep_calls, 2);
+	UT_ASSERT_EQ(last_sleep_us, 6000000);
+}
+
+UT_TEST(test_cancel_interrupts_writer_sleep)
+{
+	volatile bool cancelled = false;
+
+	cancel_on_wake = true;
+	if (sigsetjmp(sleep_exit, 1) == 0)
+		run_writer_delay(0);
+	else
+		cancelled = true;
+	cancel_on_wake = false;
+	InterruptPending = false;
+	cluster_injection_assign_hook("", NULL);
+	UT_ASSERT(cancelled);
+	UT_ASSERT_EQ(sleep_calls, 1);
+	UT_ASSERT_EQ(elapsed_us, 2000000);
+}
+
+UT_TEST(test_writer_sleep_refuses_unavailable_clock)
+{
+	volatile bool refused = false;
+
+	clock_lost_on_wake = true;
+	last_elevel = -1;
+	if (sigsetjmp(sleep_exit, 1) == 0)
+		run_writer_delay(0);
+	else
+		refused = true;
+	clock_lost_on_wake = false;
+	cluster_injection_assign_hook("", NULL);
+	UT_ASSERT(refused);
+	UT_ASSERT_EQ(last_elevel, ERROR);
+	UT_ASSERT_EQ(sleep_calls, 1);
+	UT_ASSERT_EQ(elapsed_us, 2000000);
+}
+
+UT_TEST(test_writer_sleep_zero_and_one_hour)
+{
+	elapsed_us = 0;
+	sleep_calls = 0;
+	wall_step_us = 0;
+	cluster_injection_assign_hook("cluster-pcm-write-before-data:sleep:0", NULL);
+	cluster_injection_run("cluster-pcm-write-before-data");
+	UT_ASSERT_EQ(sleep_calls, 0);
+	cluster_injection_assign_hook("cluster-pcm-write-before-data:sleep:3600000000", NULL);
+	cluster_injection_run("cluster-pcm-write-before-data");
+	cluster_injection_assign_hook("", NULL);
+	UT_ASSERT_EQ(elapsed_us, UINT64CONST(3600000000));
+}
+
 int
 main(void)
 {
-	UT_PLAN(18);
+	UT_PLAN(23);
 	UT_RUN(test_inject_count_compile_constant);
 	UT_RUN(test_inject_arm_unknown_is_safe);
 	UT_RUN(test_inject_initial_disarmed);
@@ -593,6 +704,11 @@ main(void)
 	UT_RUN(test_publication_pause_never_dispatches_other_faults);
 	UT_RUN(test_publication_pause_defers_critical_section_interrupts);
 	UT_RUN(test_publication_pause_cancel_restores_event_and_consumes_arm);
+	UT_RUN(test_writer_sleep_survives_forward_clock_step);
+	UT_RUN(test_writer_sleep_survives_backward_clock_step);
+	UT_RUN(test_cancel_interrupts_writer_sleep);
+	UT_RUN(test_writer_sleep_refuses_unavailable_clock);
+	UT_RUN(test_writer_sleep_zero_and_one_hour);
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;
 }

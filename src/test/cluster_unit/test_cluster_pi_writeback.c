@@ -3,6 +3,7 @@
  * PAGE ancestry and file DATA write/fsync/read are the real implementations.
  * Author: SqlRush <sqlrush@gmail.com> */
 #include "postgres.h"
+#include "postmaster/bgwriter.h"
 #include "cluster/cluster_inject.h"
 #ifdef ENABLE_INJECTION
 #undef CLUSTER_INJECTION_POINT /* page fixture supplies its original injection boundary */
@@ -1042,6 +1043,22 @@ static bool wb_offer_complete_for_transport(uint32 slot, uint64 serial,
 #define cluster_pcm_lock_pi_structural_complete_v2 wb_structure_complete_for_schedule
 #define cluster_page_structural_receipt_free_v2 wb_structure_receipt_free_for_schedule
 #define cluster_page_structural_pi_ack_free_v2 wb_structure_ack_free_for_schedule
+/* Ordinary source jobs execute with actual PCM/PAGE owners in the separate
+ * source_coverage composition. These endpoint cases may not enter them. */
+ResourceXApplyResult cluster_pcm_lock_resource_x_source_coverage_snapshot_exact(
+	const ResourceXSourceDrainWork *work, ResourceXDecodedFrame *block)
+{ (void)work; (void)block; UT_ASSERT(false); return RESOURCE_X_APPLY_INVALID; }
+ResourceXApplyResult cluster_pcm_lock_resource_x_source_coverage_claim_exact(
+	const ResourceXSourceDrainWork *work, const ResourceXDecodedFrame *block, bool claimed, bool cancel)
+{ (void)work; (void)block; (void)claimed; (void)cancel; UT_ASSERT(false); return RESOURCE_X_APPLY_INVALID; }
+ResourceXApplyResult cluster_pcm_lock_resource_x_source_drain_complete_exact(
+	const ResourceXSourceDrainWork *work, ResourceXApplyResult result)
+{ (void)work; (void)result; UT_ASSERT(false); return RESOURCE_X_APPLY_INVALID; }
+ResourceXApplyResult cluster_gcs_block_resource_x_source_coverage_capture(
+	const ResourceXSourceDrainWork *work, const ResourceXDecodedFrame *block, const RfPageOnlinePlanV1 *page,
+	const char **coverage_failure)
+{ (void)work; (void)block; (void)page; (void)coverage_failure; UT_ASSERT(false); return RESOURCE_X_APPLY_INVALID; }
+void cluster_pcm_lock_resource_x_source_drain_content_released(void) { }
 
 ClusterNormalStartState
 cluster_semantic_normal_start_state(void)
@@ -1265,6 +1282,52 @@ UT_TEST(remote_physical_ack_runs_actual_ancestry_and_disposal)
 	clean();
 }
 
+UT_TEST(first_fill_slots_allow_both_original_writer_ACKs_to_retire_PI)
+{
+	ClusterPageDataReceiptV1 *data = wb_setup();
+	ClusterPiWritebackJobV1 *job;
+	ClusterPiPhysicalAckV1 *acks[2] = {0};
+	uint32 retired = 0;
+
+	cluster_page_data_receipt_free_v1(&data);
+	wb_storage_cut.pi_holders_bitmap = 3;
+	UT_ASSERT(cluster_bufmgr_observe_pi_storage_v1(&target, &wb_storage_cut, wb_page_plan,
+												   wb_sources, 3, &data));
+	first_fill_destination(&target.identity, true);
+	UT_ASSERT(cluster_bufmgr_ack_pi_at_data_v1(data, wb_page_plan, wb_sources, 3, NULL, &acks[0]));
+	UT_ASSERT_EQ(wb_storage_cut.pi_holders_bitmap, 3);
+	job = wb_start(data);
+	wb_deliver(0, 1, wb_wire, wb_length);
+	wb_select(1, B_BG_WRITER);
+	first_fill_destination(&target.identity, true);
+	UT_ASSERT(cluster_pi_writeback_bgwriter_tick_v1());
+	wb_select(1, B_LMON);
+	cluster_pi_writeback_lmon_tick_v1();
+	UT_ASSERT_EQ(wb_destination, 0);
+	if (wb_destination == 0)
+		wb_deliver(1, 0, wb_wire, wb_length);
+	wb_select(0, B_CHECKPOINTER);
+	UT_ASSERT_EQ(cluster_pi_writeback_poll_v1(job), CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+	UT_ASSERT(cluster_page_data_pi_ack_import_v1(job, 0, data, &acks[1]));
+	UT_ASSERT(cluster_pcm_lock_pi_storage_complete_v1(data, wb_page_plan, wb_sources, 3,
+		(const ClusterPiPhysicalAckV1 *const *)acks, 2, &retired));
+	UT_ASSERT_EQ(retired, 3);
+	UT_ASSERT_EQ(wb_storage_cut.pi_holders_bitmap, 0);
+	UT_ASSERT_EQ(pi_discards, 0);
+	UT_ASSERT(resident[1]);
+	UT_ASSERT_EQ(pg_atomic_read_u32(&descriptors[1].bufferdesc.state),
+				 BM_TAG_VALID | BM_PERMANENT | BM_IO_IN_PROGRESS | 1);
+	UT_ASSERT_EQ(cluster_pcm_own_flags_get(1), PCM_OWN_FLAG_GRANT_PENDING);
+	UT_ASSERT_EQ(cluster_pcm_own_reservation_token_get(1), 11);
+	pg_atomic_fetch_and_u32(&descriptors[1].bufferdesc.state, ~BM_IO_IN_PROGRESS);
+	cluster_page_data_pi_ack_free_v1(&acks[0]);
+	cluster_page_data_pi_ack_free_v1(&acks[1]);
+	cluster_pi_writeback_release_v1(&job);
+	cluster_page_data_receipt_free_v1(&data);
+	rf_page_online_plan_destroy_v1(&wb_page_plan);
+	clean();
+}
+
 UT_TEST(writeback_codec_has_exact_bounded_authenticated_facts)
 {
 	ClusterPageDataReceiptV1 *data = wb_setup();
@@ -1303,6 +1366,46 @@ UT_TEST(writeback_codec_has_exact_bounded_authenticated_facts)
 	bad = m;
 	bad.peer.claim.identity.origin_owner_incarnation = 0;
 	UT_ASSERT(!cluster_pi_writeback_encode_v1(&bad, wb_wire, sizeof(wb_wire), &length));
+	cluster_page_data_receipt_free_v1(&data);
+	rf_page_online_plan_destroy_v1(&wb_page_plan);
+	clean();
+}
+
+UT_TEST(writeback_queued_storage_cut_roundtrips_the_full_head_identity)
+{
+	ClusterPageDataReceiptV1 *data = wb_setup();
+	ClusterPiWritebackMessageV1 m = { 0 }, decoded;
+	ClusterPcmPiStorageCutV1 *cut = &m.facts[0].storage_cut;
+	ResourceXMasterSnapshot *head = &cut->waiting;
+	Size length;
+
+	m.verb = CLUSTER_PI_WRITEBACK_NOTIFY;
+	m.count = 1;
+	m.nonce = m.epoch = 1;
+	m.peer = wb_sources[1];
+	UT_ASSERT(cluster_page_data_pi_fact_v1(data, &m.facts[0]));
+	head->assertion.resource = cut->resource;
+	head->assertion.requester_node = 2;
+	head->resource_formation = cut->resource_formation;
+	head->master_session_incarnation = cut->master_session_incarnation;
+	head->base_authority_generation = cut->authority_generation;
+	head->assertion_sequence = UINT64_C(0x100000021);
+	head->source_node = -1;
+	head->phase = RESOURCE_X_MASTER_QUEUED;
+	head->is_head = 1;
+	UT_ASSERT(cluster_pi_writeback_encode_v1(&m, wb_wire, sizeof(wb_wire), &length));
+	if (length != 0) {
+		UT_ASSERT(cluster_pi_writeback_decode_v1(wb_wire, length, &decoded));
+		UT_ASSERT(memcmp(cut, &decoded.facts[0].storage_cut, sizeof(*cut)) == 0);
+	}
+	head->source_node = 1;
+	UT_ASSERT(!cluster_pi_writeback_encode_v1(&m, wb_wire, sizeof(wb_wire), &length));
+	head->source_node = -1;
+	head->is_head = 0;
+	UT_ASSERT(!cluster_pi_writeback_encode_v1(&m, wb_wire, sizeof(wb_wire), &length));
+	head->is_head = 1;
+	head->final_authority_generation = 2;
+	UT_ASSERT(!cluster_pi_writeback_encode_v1(&m, wb_wire, sizeof(wb_wire), &length));
 	cluster_page_data_receipt_free_v1(&data);
 	rf_page_online_plan_destroy_v1(&wb_page_plan);
 	clean();
@@ -2977,7 +3080,7 @@ int
 main(void)
 {
 	printf("# sizeof_WritebackShared=%zu\n", sizeof(WritebackShared));
-	UT_PLAN(95);
+	UT_PLAN(97);
 	UT_RUN(writeback_jobs_require_recovered_semantic_open);
 	UT_RUN(pi_rebuild_requires_recovered_semantic_open);
 	UT_RUN(retained_bgwriter_stops_ordinary_snapshot_wal_before_service_seal);
@@ -3041,6 +3144,8 @@ main(void)
 	UT_RUN(writeback_v2_refusals_preserve_outputs_and_reject_old_wire);
 	UT_RUN(writeback_v2_ack_is_only_an_exact_ordered_subset);
 	UT_RUN(remote_physical_ack_runs_actual_ancestry_and_disposal);
+	UT_RUN(writeback_queued_storage_cut_roundtrips_the_full_head_identity);
+	UT_RUN(first_fill_slots_allow_both_original_writer_ACKs_to_retire_PI);
 	UT_RUN(writeback_codec_has_exact_bounded_authenticated_facts);
 	UT_RUN(writeback_rejects_foreign_sender_boot_and_changed_master_cut);
 	UT_RUN(writeback_wait_keeps_one_scope_and_stop_cancels_actual_owner);

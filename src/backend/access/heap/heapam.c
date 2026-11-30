@@ -11790,13 +11790,11 @@ cluster_heap_lock_vm_needs_clear(Relation relation, BlockNumber heap_block, Buff
 
 	/* The raw reader may repin/read on a mismatch. Never let it perform that
 	 * work below the caller's heap content lock, or inspect another map. */
-	if (relation == NULL || heap_block == InvalidBlockNumber || !BufferIsValid(vmbuffer)
-		|| !visibilitymap_pin_ok(heap_block, vmbuffer))
+	if (relation == NULL || heap_block == InvalidBlockNumber || !BufferIsValid(vmbuffer))
 		return true;
 	BufferGetTag(vmbuffer, &locator, &forknum, &block);
-	if (!RelFileLocatorEquals(locator, relation->rd_locator) || forknum != VISIBILITYMAP_FORKNUM)
-		return true;
-	if (visibilitymap_get_status(relation, heap_block, &vmbuffer) & VISIBILITYMAP_ALL_FROZEN)
+	if (!RelFileLocatorEquals(locator, relation->rd_locator) || forknum != VISIBILITYMAP_FORKNUM
+		|| block != VISIBILITYMAP_BLOCK_FOR_HEAP(heap_block))
 		return true;
 	if (!ClusterConditionalLockBufferShare(vmbuffer))
 		return true;
@@ -11804,7 +11802,8 @@ cluster_heap_lock_vm_needs_clear(Relation relation, BlockNumber heap_block, Buff
 	 * proved zero. The decoder cannot acquire or replace the borrowed pin. */
 	PG_TRY();
 	{
-		needed = !visibilitymap_get_status_pinned(relation, heap_block, vmbuffer, &status)
+		needed = !visibilitymap_pin_ok(heap_block, vmbuffer)
+				 || !visibilitymap_get_status_pinned(relation, heap_block, vmbuffer, &status)
 				 || (status & VISIBILITYMAP_ALL_FROZEN) != 0;
 	}
 	PG_FINALLY();
@@ -15201,7 +15200,7 @@ l_pgrac_reacquire:
 	 * share one VM buffer: lock it ONCE (a second acquire of the
 	 * non-reentrant content lock self-deadlocks — caught live by PG219
 	 * hanging at test 110).  When the two VM buffers differ, lock in
-	 * ascending buffer-id order so reverse-direction concurrent updates
+	 * ascending VM block order so reverse-direction concurrent updates
 	 * cannot ABBA.
 	 */
 	vm_locked = false;
@@ -15219,6 +15218,7 @@ l_pgrac_reacquire:
 		RelFileLocator refused_rlocator = {0};
 		ForkNumber refused_forknum = InvalidForkNumber;
 		BlockNumber refused_blocknum = InvalidBlockNumber;
+#endif
 		RelFileLocator old_vm_rlocator = {0};
 		ForkNumber old_vm_forknum = InvalidForkNumber;
 		BlockNumber old_vm_blocknum = InvalidBlockNumber;
@@ -15232,16 +15232,20 @@ l_pgrac_reacquire:
 		if (need_new)
 			BufferGetTag(vmbuffer_new, &new_vm_rlocator, &new_vm_forknum,
 						 &new_vm_blocknum);
-#endif
 
-		if (need_old && need_new && vmbuffer_new == vmbuffer)
-			need_new = false;	/* same map page: one lock covers both */
+		if (need_old && need_new)
+		{
+			Assert(RelFileLocatorEquals(old_vm_rlocator, new_vm_rlocator));
+			Assert(old_vm_forknum == VISIBILITYMAP_FORKNUM && new_vm_forknum == VISIBILITYMAP_FORKNUM);
+			if (vmbuffer_new == vmbuffer)
+				need_new = false;	/* same map page: one lock covers both */
+		}
 
 		/* One adapter owns all declared aliases. Every failed acquisition
 		 * reaches the original caller-owned unwind, including after repeated
 		 * contention; a retry count is not an authority contradiction. */
 		for (int vm_leg = 0; vm_leg < 2; vm_leg++) {
-			bool new_first = need_old && need_new && vmbuffer_new < vmbuffer;
+			bool new_first = need_old && need_new && new_vm_blocknum < old_vm_blocknum;
 			bool is_new = new_first ? vm_leg == 0 : vm_leg == 1;
 			Buffer *target = is_new ? &vmbuffer_new : &vmbuffer;
 #ifdef USE_PGRAC_CLUSTER

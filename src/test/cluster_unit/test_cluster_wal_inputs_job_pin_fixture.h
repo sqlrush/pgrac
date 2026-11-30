@@ -76,5 +76,8 @@ cluster_lock_acquire_s7_cleanup(const ClusterLockAcquireRequest *request)
 
 /* Counts registration calls only; this leaf cannot confirm any cleanup. */
 static void walr_resource_ensure_callback(void) { ++pin_registrations; }
+static ClusterLockAcquireResult walr_request_convert_actual(ClusterLockAcquireRequest *request,
+	uint64 preserve_request_id, bool *out_cleanup_required) pg_attribute_unused();
+static bool read_pin_job_owner_cleanup(ClusterWalReadPinV1 *pin, bool isCommit) pg_attribute_unused();
 #include "test_cluster_control_walr.inc"
 #include "test_cluster_wal_inputs_job_pin_bodies.inc"

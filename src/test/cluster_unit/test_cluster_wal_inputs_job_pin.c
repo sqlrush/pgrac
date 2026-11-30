@@ -42,6 +42,12 @@ pin_cleanup(ClusterWalInputsJobV1 **job, ClusterWalReadPinV1 **pin)
 	foundation_end();
 }
 
+/* Embedded owners schedule a subset of these cases. */
+#ifdef PGRAC_WAL_INPUTS_JOB_PIN_EMBEDDED
+#pragma push_macro("UT_TEST")
+#undef UT_TEST
+#define UT_TEST(name) static void pg_attribute_unused() name(void)
+#endif
 UT_TEST(pin_binding_precedes_first_grant_in_original_job_context)
 {
 	uint16 threads[] = { 1 };
@@ -428,6 +434,10 @@ UT_TEST(pin_interrupt_during_first_confirmation_retains_original_custody)
 	UT_ASSERT_EQ(owner_wait_calls, waits);
 	pin_cleanup(&job, &pin);
 }
+
+#ifdef PGRAC_WAL_INPUTS_JOB_PIN_EMBEDDED
+#pragma pop_macro("UT_TEST")
+#endif
 
 #ifndef PGRAC_WAL_INPUTS_JOB_PIN_EMBEDDED
 int

@@ -127,6 +127,39 @@ typedef struct ClusterGcsUndoVerdictPathCounters {
 extern void cluster_gcs_block_undo_verdict_counters_reset(void);
 extern void
 cluster_gcs_block_undo_verdict_counters_snapshot(ClusterGcsUndoVerdictPathCounters *out);
+/* Stack-only observations; authority stays in the original PCM round. */
+typedef struct ClusterGcsFirstFill {
+	ClusterSemanticAdmissionToken admission;
+	ResourceXGateSnapshot gate;
+	ResourceXDecodedFrame prepared;
+	ResourceXDecodedAcquireIntent episode;
+	ResourceXInstallClaimJoinObservation observation;
+	uint64 master_session;
+	int32 master_node;
+	uint32 requester_connection;
+	uint32 master_connection;
+	bool preparing;
+	bool round_prepared;
+} ClusterGcsFirstFill;
+
+/* One S/X request on the original owned reservation. Joining evidence does
+ * not install bytes, commit native ownership or activate an X writer. */
+extern ResourceXApplyResult cluster_gcs_block_acquire_begin(
+	BufferDesc *buf, const ClusterPcmOwnSnapshot *base, uint64 token,
+	uint8 path, uint8 target_mode, ClusterGcsFirstFill *fill);
+extern ResourceXApplyResult cluster_gcs_block_first_fill_begin(
+	BufferDesc *buf, const ClusterPcmOwnSnapshot *base, uint64 token, ClusterGcsFirstFill *fill);
+/* Shares the stack request/wait context; native resident installation is
+ * separate from joining a master decision. Only N/CURRENT or N/PI -> S. */
+extern ResourceXApplyResult cluster_gcs_block_resident_read_begin(
+	BufferDesc *buf, const ClusterPcmOwnSnapshot *base, uint64 token, ClusterGcsFirstFill *fill);
+extern ResourceXApplyResult cluster_gcs_block_first_fill_wait(ClusterGcsFirstFill *fill);
+extern void cluster_gcs_block_first_fill_end(ClusterGcsFirstFill *fill);
+/* Same episode's physical owner, outside content/header/entry locks.
+ * Unavailable authentication observations wait locally; no new REQUEST. */
+extern ResourceXApplyResult cluster_gcs_block_acquire_domain_recheck_exact(
+	const ResourceXInstallClaimJoinObservation *observation,
+	const ClusterSemanticAdmissionToken *admission);
 
 /* One bounded, local requester-delivery callback on the existing LMS loop.
  * No wire ownership or foreground success is implied by this result. */
@@ -140,6 +173,10 @@ cluster_gcs_block_resource_x_bootstrap_tick(const ResourceXBootstrapWork *work);
 /* One bounded source-side callback; claims the existing continuous pin. */
 extern ResourceXApplyResult
 cluster_gcs_block_resource_x_source_finish_tick(const ResourceXAcquisitionRef *ref);
+struct RfPageOnlinePlanV1;
+extern ResourceXApplyResult cluster_gcs_block_resource_x_source_coverage_capture(
+	const ResourceXSourceDrainWork *work, const ResourceXDecodedFrame *expected,
+	const struct RfPageOnlinePlanV1 *coverage, const char **coverage_failure);
 extern ResourceXApplyResult
 cluster_gcs_block_resource_x_source_drain_tick(const ResourceXSourceDrainWork *work);
 
@@ -608,6 +645,10 @@ cluster_gcs_resource_x_remote_s_failure_decide(ResourceXRemoteSStage stage,
  * half-old identity.  Zero is a valid value for INITIAL epoch and for the
  * registered RDMA connection generation; the explicit *_valid bits carry
  * presence. */
+/* Bounded, process-local observation; never changes an acquisition result. */
+extern void cluster_gcs_block_acquire_stale_observe(const char *name, uint64 left,
+	uint64 right, bool failed);
+
 typedef struct ClusterGcsPcmXAuthSample {
 	uint64 session_before;
 	uint64 session_after;

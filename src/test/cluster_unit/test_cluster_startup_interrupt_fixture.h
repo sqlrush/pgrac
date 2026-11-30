@@ -25,6 +25,7 @@ PostmasterIsAlive(void)
 {
 	return true;
 }
+#define ProcessProcSignalBarrier startup_fixture_signal_barrier
 static void
 ProcessProcSignalBarrier(void)
 {}
@@ -58,3 +59,4 @@ startup_fixture_stderr(const char *fmt pg_attribute_unused(), ...)
 #undef _exit
 #undef exit
 #undef proc_exit
+#undef ProcessProcSignalBarrier

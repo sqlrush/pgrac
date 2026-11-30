@@ -185,6 +185,12 @@ UT_TEST(test_content_release_notifies_only_after_native_unlock)
 
 	UT_ASSERT_EQ(trace_lock_changes, changes_before + 2);
 	UT_ASSERT_EQ(trace_lock_invalidations, invalidations_before + 1);
+	/* A read-only source probe still releases and traces the native lock. */
+	UT_ASSERT(LWLockAcquire(&lock, LW_SHARED));
+	LWLockReleaseWithoutSourceProgress(&lock);
+	UT_ASSERT_EQ(source_progress_calls, progress_before + 1);
+	UT_ASSERT_EQ(trace_lock_changes, changes_before + 4);
+	UT_ASSERT_EQ(trace_lock_invalidations, invalidations_before + 2);
 	UT_ASSERT_EQ(num_held_lwlocks, 0);
 	UT_ASSERT_EQ(InterruptHoldoffCount, 0);
 	releasing_content_lock = NULL;

@@ -533,13 +533,18 @@ cluster_lms_data_plane_tick(long timeout_ms)
 	work_completed = false;
 	PG_TRY();
 	{
+		/* A socket handler can set the latch again in this dispatch batch. */
+		for (i = 0; i < n_events; i++) {
+			if (ev[i].events & WL_LATCH_SET) {
+				ResetLatch(MyLatch);
+				break;
+			}
+		}
 		for (i = 0; i < n_events; i++) {
 			intptr_t tag = (intptr_t)ev[i].user_data;
 
-			if (ev[i].events & WL_LATCH_SET) {
-				ResetLatch(MyLatch);
+			if (ev[i].events & WL_LATCH_SET)
 				continue;
-			}
 
 			if (tag == -1) {
 				/* Listener: drain all pending accepts into anon slots. */

@@ -187,9 +187,8 @@ rejoin_publish(void)
 }
 
 static bool
-rejoin_fence(TimestampTz now)
+rejoin_fence(void)
 {
-	(void)now;
 	++rejoin_fences;
 	return true; /* Final membership/fence service is not exercised. */
 }
@@ -235,7 +234,9 @@ rejoin_external_release(int32 node)
 #define cluster_reconfig_poll_join_fence_stage rejoin_fence
 #define cluster_reconfig_set_prebump_sync_active rejoin_prebump
 #define cluster_reconfig_external_rejoin_release_slot rejoin_external_release
+#define cluster_storage_quorum_now_us() ((uint64)owner_clock)
 #include "test_cluster_rejoin_cf.inc"
+#undef cluster_storage_quorum_now_us
 #undef cluster_reconfig_external_rejoin_release_slot
 #undef cluster_reconfig_set_prebump_sync_active
 #undef cluster_reconfig_poll_join_fence_stage

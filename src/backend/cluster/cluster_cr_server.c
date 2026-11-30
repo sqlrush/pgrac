@@ -657,6 +657,30 @@ cluster_lms_cr_submit(const GcsBlockForwardPayload *fwd)
 	return false; /* all slots busy — fail closed, requester retries/refuses */
 }
 
+/* Keep one bounded log series per copy predicate, independently of the
+ * coarser reply status shared by several holder refusals. */
+static void
+cr_server_trace_r4_copy_refusal(const ClusterR4CrForwardPayload *forward,
+	SCN expected_page_scn, ClusterBufmgrGcsCopyRefusal refusal)
+{
+	static uint64 seen[CLUSTER_BUFMGR_GCS_COPY_REFUSAL_WAL_RECHECK_CHANGED + 2];
+	const BufferTag *tag = &forward->base.tag;
+	unsigned index = Min((unsigned) refusal, lengthof(seen) - 1);
+	uint64 count;
+
+	if (!cluster_trace_block_io || seen[index] == UINT64_MAX)
+		return;
+	count = ++seen[index];
+	if ((count & (count - 1)) == 0)
+		ereport(LOG, (errmsg_internal("R4 CR holder copy refusal: copy_refusal=%d "
+			"copy_reason=%s node=%d requester=%d master=%d tag=%u/%u/%u/%u/%u "
+			"request=" UINT64_FORMAT " epoch=" UINT64_FORMAT " expected_page_scn=" UINT64_FORMAT,
+			(int) refusal, cluster_bufmgr_gcs_copy_refusal_name(refusal), cluster_node_id,
+			forward->base.original_requester_node, forward->base.master_node, tag->spcOid,
+			tag->dbOid, tag->relNumber, (unsigned) tag->forkNum, tag->blockNum,
+			forward->base.request_id, forward->base.epoch, (uint64) expected_page_scn)));
+}
+
 /*
  * cluster_lms_cr_submit_r4 — typed R4 FORWARD96 holder-submit boundary.
  *
@@ -818,6 +842,7 @@ cluster_lms_cr_submit_r4(const ClusterR4CrForwardPayload *forward,
 			forward->base.tag, route_proof.expected_page_scn, &copied_page_lsn, &copied_page_scn,
 			slot->result_page, &copy_refusal);
 		if (!copy_ok) {
+			cr_server_trace_r4_copy_refusal(forward, route_proof.expected_page_scn, copy_refusal);
 			switch (copy_refusal) {
 			case CLUSTER_BUFMGR_GCS_COPY_REFUSAL_NOT_RESIDENT:
 			case CLUSTER_BUFMGR_GCS_COPY_REFUSAL_CURRENT_INVALID:

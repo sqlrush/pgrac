@@ -4008,8 +4008,7 @@ rtvis_try_origin_verdict(int origin_node, uint32 undo_segment_id, TransactionId 
 	 * verdict path is unchanged (回归安全).
 	 */
 	if (cluster_undo_gcs_coherence && cluster_peer_mode_enabled()
-		&& !cluster_undo_serve_allowed(cluster_cssd_get_peer_state((int32)origin_node)
-										   != CLUSTER_CSSD_PEER_DEAD,
+		&& !cluster_undo_serve_allowed(cluster_cssd_peer_may_serve(cluster_cssd_get_peer_state(origin_node)),
 									   cluster_grd_recovery_in_progress())) {
 		cluster_rtvis_verdict_note_failclosed();
 		return false;

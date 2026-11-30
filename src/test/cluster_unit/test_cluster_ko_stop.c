@@ -1128,7 +1128,7 @@ pg_mbcliplen(const char *message, int len, int limit)
 	}
 	return bytes;
 }
-static void
+static pg_attribute_unused() void
 native_fixture_error(void)
 {
 	memset(reported_message, 'x', sizeof(reported_message) - 1);
@@ -1850,6 +1850,7 @@ reset_test(void)
 		leases.slots[i].fork = -1;
 }
 
+static void test_admission_wait_uses_event_wake_with_bounded_fallback(void) pg_attribute_unused();
 UT_TEST(test_admission_wait_uses_event_wake_with_bounded_fallback)
 {
 	unsigned cleared = ko_trace_clears;

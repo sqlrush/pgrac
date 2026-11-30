@@ -251,7 +251,7 @@ UT_TEST(test_page_graph_budget_refuses_without_exporting_a_prefix)
 		UT_ASSERT(built.plan == NULL); UT_ASSERT(built.detail != RF_PAGE_PROOF_DETAIL_OK);
 		UT_ASSERT(inventory->complete); UT_ASSERT_EQ(inventory_census_calls, 2);
 	}
-	built = cluster_recovery_native_inventory_page_plan_v1(inputs, inventory, 20000);
+	built = cluster_recovery_native_inventory_page_plan_v1(inputs, inventory, BLCKSZ);
 	UT_ASSERT(built.plan == NULL); UT_ASSERT_EQ(built.detail, RF_PAGE_PROOF_DETAIL_CAPACITY);
 	UT_ASSERT(!inventory->complete);
 	cluster_recovery_native_inventory_destroy(inventory); cold_census_done(&inputs);

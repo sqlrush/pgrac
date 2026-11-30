@@ -19,6 +19,7 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "storage/lwlock.h"
 
 #include "access/genam.h"
 #include "access/heapam.h"
@@ -27,6 +28,7 @@
 #include "cluster/cluster_space_storage.h"
 #include "executor/executor.h"
 #include "miscadmin.h"
+#include "port/pg_bitutils.h"
 #include "storage/bufmgr.h"
 #include "storage/smgr.h"
 #include "utils/rel.h"
@@ -60,17 +62,21 @@ visibilitymap_read_qualified_begin(Relation rel, BlockNumber block,
 }
 
 static PGAlignedBlock disk_vm, current_vm, reader_vm;
+/* Reporting fixtures use one published image; IOS can inject a stale disk image. */
+static bool fixture_has_remote_image;
 static SMgrRelationData fixture_smgr;
-static bool fixture_shared, fixture_visible;
+static bool fixture_shared, fixture_visible, fixture_locked;
 static unsigned fixture_reads, fixture_grants, fixture_fetches, fixture_index_calls;
 static unsigned fixture_unlocks, fixture_releases;
-static bool fixture_pcm = true, fixture_grant_allowed = true, fixture_locked;
+static bool fixture_pcm = true, fixture_grant_allowed = true;
 static RelFileLocator fixture_locator;
 static ForkNumber fixture_fork = VISIBILITYMAP_FORKNUM;
 static BlockNumber fixture_block;
 static ItemPointerData fixture_tid;
 
 #define MAPSIZE (BLCKSZ - MAXALIGN(SizeOfPageHeaderData))
+#define VISIBLE_MASK64 UINT64CONST(0x5555555555555555)
+#define FROZEN_MASK64 UINT64CONST(0xaaaaaaaaaaaaaaaa)
 #define HEAPBLOCKS_PER_PAGE (MAPSIZE * 4)
 #define HEAPBLK_TO_MAPBLOCK(x) ((x) / HEAPBLOCKS_PER_PAGE)
 #define HEAPBLK_TO_MAPBYTE(x) (((x) % HEAPBLOCKS_PER_PAGE) / 4)
@@ -152,7 +158,7 @@ LockBuffer(Buffer buffer, int mode)
 		UT_ASSERT(!fixture_locked);
 		fixture_grants++;
 		fixture_locked = true;
-		reader_vm = current_vm;
+		reader_vm = fixture_has_remote_image ? current_vm : disk_vm;
 	}
 }
 
@@ -194,6 +200,16 @@ index_fetch_heap(IndexScanDesc scan, TupleTableSlot *slot)
 /* The legacy fixture also has no owned maintenance snapshot. */
 #define ActiveSnapshotSet() false
 #define GetActiveSnapshot() NULL
+void
+UnlockReleaseBuffer(Buffer buffer)
+{
+	LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
+	ReleaseBuffer(buffer);
+}
+
+static LWLock fixture_content_lock;
+#define vm_unheld_content_lock(buffer) ((fixture_shared && fixture_pcm && !fixture_locked) ? &fixture_content_lock : NULL)
+#define vm_page_is_new(buffer) PageIsNew(BufferGetPage(buffer))
 #include "test_cluster_vm_read_visibility.inc"
 
 static void
@@ -210,6 +226,7 @@ check_read(bool shared, bool visible)
 	IndexTupleData tuple = {0};
 	Buffer observer = InvalidBuffer;
 
+	fixture_has_remote_image = true;
 	fixture_shared = shared;
 	fixture_visible = visible;
 	fixture_reads = fixture_grants = fixture_fetches = fixture_index_calls = 0;
@@ -238,15 +255,17 @@ check_read(bool shared, bool visible)
 	scan.xs_itup = &tuple;
 	slot.tts_flags = TTS_FLAG_EMPTY;
 
-	/* Raw diagnostic stays truthful even after semantic consumers distrust it. */
-	UT_ASSERT_EQ(visibilitymap_get_status(&relation, 0, &observer), VISIBILITYMAP_ALL_VISIBLE);
+	/* The shared read sees the owner's clear bit before returning. */
+	UT_ASSERT_EQ(visibilitymap_get_status(&relation, 0, &observer), shared ? 0 : VISIBILITYMAP_ALL_VISIBLE);
 	UT_ASSERT_EQ(fixture_reads, 1);
-	UT_ASSERT_EQ(fixture_grants, 0);
+	UT_ASSERT_EQ(fixture_grants, shared ? 1 : 0);
+	UT_ASSERT(!fixture_locked);
 	UT_ASSERT_EQ(PageGetContents(current_vm.data)[0], 0);
 	ReleaseBuffer(observer);
 	UT_ASSERT(IndexOnlyNext(&node) == &slot);
 	UT_ASSERT_EQ(PageGetContents(disk_vm.data)[0], VISIBILITYMAP_ALL_VISIBLE);
-	UT_ASSERT_EQ(fixture_grants, 0);
+	UT_ASSERT_EQ(fixture_grants, shared ? 1 : 0);
+	UT_ASSERT(!fixture_locked);
 	if (shared)
 	{
 		UT_ASSERT_EQ(fixture_fetches, 1);
@@ -298,6 +317,7 @@ UT_TEST(all_other_consumers_ignore_shared_positive_bits)
 	{
 		bool restricted = mode == 1;
 		fixture_shared = mode != 0;
+		current_vm = reader_vm;
 		form.relpersistence = mode == 2 ? RELPERSISTENCE_TEMP : RELPERSISTENCE_PERMANENT;
 		UT_ASSERT_EQ(fixture_pagemode(&heap, page.data, &snap), !restricted);
 		UT_ASSERT_EQ(fixture_sample(&heap.rs_base, page.data), !restricted);
@@ -349,7 +369,7 @@ setup_coherent_vm(RelationData *relation, FormData_pg_class *form)
 	((PageHeader)current_vm.data)->pd_special = BLCKSZ;
 	((PageHeader)current_vm.data)->pd_pagesize_version = BLCKSZ | PG_PAGE_LAYOUT_VERSION;
 	((PageHeader)current_vm.data)->pd_block_scn = 17;
-	disk_vm = reader_vm = current_vm;
+	disk_vm = reader_vm = fixture_has_remote_image ? current_vm : disk_vm;
 	PageGetContents(disk_vm.data)[0] = VISIBILITYMAP_ALL_VISIBLE;
 }
 
@@ -689,11 +709,41 @@ UT_TEST(vm_read_scope_preserves_native_and_local_raw_behavior)
 	}
 }
 
+UT_TEST(shared_status_reuses_held_lock_and_count_reads_current_map)
+{
+	RelationData rel = {0};
+	FormData_pg_class form = {0};
+	BlockNumber visible, frozen;
+	Buffer pin = 1;
+
+	fixture_shared = true;
+	fixture_locked = true;
+	fixture_grants = fixture_reads = 0;
+	rel.rd_rel = &form;
+	form.relpersistence = RELPERSISTENCE_PERMANENT;
+	fixture_smgr.smgr_cached_nblocks[VISIBILITYMAP_FORKNUM] = 1;
+	memset(&disk_vm, 0, sizeof(disk_vm));
+	memset(&current_vm, 0, sizeof(current_vm));
+	PageGetContents(current_vm.data)[0] = VISIBILITYMAP_VALID_BITS;
+	reader_vm = fixture_has_remote_image ? current_vm : disk_vm;
+	UT_ASSERT_EQ(visibilitymap_get_status(&rel, 0, &pin), VISIBILITYMAP_VALID_BITS);
+	UT_ASSERT(fixture_locked);
+	UT_ASSERT_EQ(fixture_grants, 0);
+	fixture_locked = false;
+	visibilitymap_count(&rel, &visible, &frozen);
+	UT_ASSERT_EQ(visible, 1);
+	UT_ASSERT_EQ(frozen, 1);
+	UT_ASSERT_EQ(fixture_grants, 1);
+	UT_ASSERT_EQ(fixture_reads, 1);
+	UT_ASSERT(!fixture_locked);
+}
+
 int
 main(void)
 {
-	UT_PLAN(16);
+	UT_PLAN(17);
 	UT_RUN(shared_stale_vm_does_not_expose_uncommitted_tid);
+	UT_RUN(shared_status_reuses_held_lock_and_count_reads_current_map);
 	UT_RUN(shared_stale_vm_keeps_precisely_visible_tuple);
 	UT_RUN(native_vm_shortcut_is_unchanged);
 	UT_RUN(all_other_consumers_ignore_shared_positive_bits);

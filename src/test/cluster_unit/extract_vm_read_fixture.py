@@ -26,6 +26,7 @@ if "\nvisibilitymap_get_status_coherent(" in vm:
     print(function(vm, "visibilitymap_read_begin", "bool"))
     print(function(vm, "visibilitymap_read_end", "void"))
     print(function(vm, "visibilitymap_get_status_coherent", "bool"))
+print(function(vm, "visibilitymap_count", "void"))
 print(function((root / "executor/nodeIndexonlyscan.c").read_text(),
                "IndexOnlyNext", "static TupleTableSlot *"))
 

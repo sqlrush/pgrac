@@ -5,6 +5,12 @@
 #define Z_DROP_NO_MAIN 1
 #include "test_cluster_drop_z.c"
 
+/* Embedded owners schedule a subset of these cases. */
+#ifdef Z_WB_NO_MAIN
+#pragma push_macro("UT_TEST")
+#undef UT_TEST
+#define UT_TEST(name) static void pg_attribute_unused() name(void)
+#endif
 UT_TEST(test_stop_two_objects_use_production_wb_empty_proof)
 {
  const char *reason;
@@ -49,6 +55,10 @@ UT_TEST(test_stop_rejects_new_native_reservation_without_losing_old_work)
  for(unsigned i=0;i<16;i++) UT_ASSERT(cluster_ko_shared_native_poll_v2());
  UT_ASSERT_EQ(main_syncs,1);
 }
+
+#ifdef Z_WB_NO_MAIN
+#pragma pop_macro("UT_TEST")
+#endif
 
 #ifndef Z_WB_NO_MAIN
 int main(void)

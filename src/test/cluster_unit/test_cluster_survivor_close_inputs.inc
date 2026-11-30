@@ -5,6 +5,7 @@
 #include "cluster/cluster_semantic_survivor_close.h"
 static ClusterReconfigState input_close_reconfig;
 static ClusterReconfigState *ReconfigShmem=&input_close_reconfig;
+#include "cluster/cluster_sinval.h"
 void cluster_sinval_reset_all_on_reconfig(void) {}
 void cluster_write_fence_authority_cache_invalidate(void) {}
 static bool input_close_event_locked;
@@ -27,6 +28,7 @@ static void input_close_release(LWLock *l)
 UT_TEST(close_query_auxiliary_keeps_cf_ack_progress_and_zero_ordinary_coverage)
 {
  for(unsigned role=0;role<2;role++) {
+  ClusterWalInputsJobV1 *job;
   ClusterSurvivorLocalReply r;ClusterSurvivorLocalTarget target;ReconfigEvent e={0};
   void (*tick)(void)=role?bgwriter_tick:checkpointer_tick;
   input_route_bgwriter=role!=0;input_route_aux();input_observation_begin(role!=0);
@@ -49,7 +51,7 @@ UT_TEST(close_query_auxiliary_keeps_cf_ack_progress_and_zero_ordinary_coverage)
   e.reconfig_kind=RECONFIG_KIND_FAIL_STOP;e.observer_role=CLUSTER_RECONFIG_OBSERVER_SURVIVOR;
   e.dead_bitmap[0]=2;cluster_reconfig_publish_event(&e);
   UT_ASSERT_EQ(cluster_semantic_survivor_close_begin(),CLOSE_PENDING);
-  input_route_aux();ClusterWalInputsJobV1 *job=foundation_open(role?WAL_INPUT_JOB_PI_REBUILD:WAL_INPUT_JOB_RETAINED_CUT);
+  input_route_aux();job = foundation_open(role?WAL_INPUT_JOB_PI_REBUILD:WAL_INPUT_JOB_RETAINED_CUT);
   g_seven_result=CLUSTER_LOCK_ACQUIRE_OK_GRANTED;UT_ASSERT(cluster_cf_lock(ShareLock));
   UT_ASSERT_EQ(cluster_cf_unlock_job_v1(ShareLock,NULL,&job->cf),CF_JOB_PENDING);
   job_resource_callback(RESOURCE_RELEASE_BEFORE_LOCKS,false,true,job_resource_argument);

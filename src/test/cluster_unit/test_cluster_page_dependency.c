@@ -8,10 +8,15 @@
  */
 #include "postgres.h"
 #include "access/xloginsert.h"
+#include "access/htup_details.h"
+#include "access/nbtree.h"
+#include "access/nbtxlog.h"
+#include "storage/checksum.h"
 #include "catalog/pg_control.h"
 #include "cluster/cluster_block_apply.h"
 #include "cluster/cluster_guc.h"
 #include "cluster/cluster_page_online_plan.h"
+#include "cluster/cluster_page_wal.h"
 #include "cluster/cluster_thread_recovery.h"
 #include "cluster/cluster_thread_recovery_authority.h"
 #include "cluster/cluster_thread_recovery_fabric.h"
@@ -905,10 +910,292 @@ UT_TEST(test_actual_fabric_refuses_routed_components_without_side_consumer)
 	source_failure = 0;
 }
 
+UT_TEST(test_real_fpi_delta_image_covers_original_pi_range)
+{
+	ClusterThreadRecoveryFabricPlanV1 *fabric = NULL;
+	const RfPageOnlinePlanV1 *plan;
+	ClusterPageWalBindingV1 bindings[3] = {{0}};
+	RecordFixture record;
+	PGAlignedBlock expected;
+	uint64 records;
+	static const uint16 participants[3] = {2, 1, 0};
+	static const uint64 before[3] = {10, 900, 60};
+	static const uint64 result[3] = {900, 60, 7};
+
+	source_completed = 0;
+	UT_ASSERT_EQ(scan_three_roots(&fabric, &records), RF_PAGE_PROOF_DETAIL_OK);
+	if (fabric == NULL) return;
+	plan = cluster_thread_recovery_fabric_page_plan_v1(fabric);
+	for (unsigned i = 0; i < 3; i++) {
+		ClusterPageWalBindingV1 *binding = &bindings[i];
+		record_init(&record, before[i], result[i], i == 0, BLCKSZ - 3 + i,
+			0xa1 + i * 0x11);
+		if (i == 0) expected = record.image;
+		UT_ASSERT(rf_page_online_plan_source_v1(plan, participants[i], &binding->source));
+		binding->identity.system_identifier = 99;
+		memset(binding->identity.storage_uuid, 3, 16);
+		binding->identity.locator = (RelFileLocator){1, 2, 10};
+		binding->identity.forknum = MAIN_FORKNUM;
+		binding->identity.blockno = 4;
+		memset(binding->version.segment_incarnation, 7, 16);
+		binding->version.mutation_token = result[i];
+		binding->record_start = record.reader.ReadRecPtr;
+		binding->record_end = record.reader.EndRecPtr;
+		binding->record_crc = record.decoded.record.header.xl_crc;
+		binding->rmid = record.decoded.record.header.xl_rmid;
+		binding->info = record.decoded.record.header.xl_info;
+	}
+	/* Independent expected bytes: the real FPI, then both decoded generic
+	 * deltas. This also proves the query is not a fake-codec-only consumer. */
+	expected.data[BLCKSZ - 2] = (char)0xb2;
+	expected.data[BLCKSZ - 1] = (char)0xc3;
+	PageSetLSNPreserveOrigin(expected.data, 0x200);
+	UT_ASSERT(PageSetLSNOrigin(expected.data, 0));
+	((PageHeader)expected.data)->pd_block_scn = 7;
+	UT_ASSERT(rf_page_online_plan_image_covers_v1(plan, &bindings[2], expected.data,
+		&bindings[0], &bindings[1]));
+	UT_ASSERT(!rf_page_online_plan_image_covers_v1(plan, &bindings[2], expected.data,
+		&bindings[1], &bindings[0]));
+	expected.data[BLCKSZ - 2] ^= 1;
+	UT_ASSERT(!rf_page_online_plan_image_covers_v1(plan, &bindings[2], expected.data,
+		&bindings[0], &bindings[1]));
+	cluster_thread_recovery_fabric_plan_destroy_v1(&fabric);
+}
+
+/* Restore a hole-bearing FPI and two subsequent records with the real codecs.
+ * For raw formats deliberately leave live payload between the header bounds. */
+typedef enum HolderPageKind {
+	HOLDER_HEAP, HOLDER_PLAIN_HEAP, HOLDER_BTREE, HOLDER_BTREE_META, HOLDER_UNKNOWN_OPAQUE, HOLDER_UNKNOWN_FLAGS,
+	HOLDER_RAW, HOLDER_VM, HOLDER_FSM
+} HolderPageKind;
+
+static void
+check_holder_image(HolderPageKind kind, uint8 fpi_op)
+{
+	ClusterWalSourceRef source = {0};
+	RfContributorStreamCutV1 cut = {0};
+	RfPageOnlinePlanRequestV1 request = {0};
+	RfPageOnlinePlanV1 *plan = NULL;
+	RfPageOnlineTargetViewV1 target;
+	ClusterPageWalBindingV1 bindings[3] = {{0}};
+	const bool btree_leaf = kind == HOLDER_BTREE || kind == HOLDER_UNKNOWN_FLAGS;
+	const bool slots = kind == HOLDER_HEAP || kind == HOLDER_PLAIN_HEAP || kind == HOLDER_BTREE;
+	const unsigned count = slots && fpi_op == 0 ? 3 : 1;
+	ForkNumber forknum = kind == HOLDER_VM ? VISIBILITYMAP_FORKNUM :
+		kind == HOLDER_FSM ? FSM_FORKNUM : MAIN_FORKNUM;
+	PGAlignedBlock holder;
+	PageHeader h = (PageHeader)holder.data;
+	const char *reason = NULL;
+
+	source.claim.identity.system_identifier = request.system_identifier = 99;
+	memset(source.claim.identity.storage_uuid, 3, 16);
+	memcpy(request.storage_uuid, source.claim.identity.storage_uuid, 16);
+	source.claim.identity.authority_uuid[0] = 1;
+	source.claim.identity.origin_thread_id = cut.failed_thread = 1;
+	source.claim.identity.origin_owner_incarnation = cut.origin_owner_incarnation = 41;
+	source.claim.identity.thread_claim_created_at = 20;
+	source.claim.identity.root_lineage_seq = 10;
+	source.claim.database_incarnation = source.claim.max_config_generation = 1;
+	source.claim.claim_sha256[0] = 1;
+	source.timeline = cut.timeline_id = 1;
+	cut.flags = RF_CONTRIBUTOR_CUT_COMPLETE;
+	cut.scan_begin_inclusive = 0x100;
+	cut.scan_end_exclusive = 0x100 * (count + 1);
+	request.physical_cuts = &cut;
+	request.participant_count = 1;
+	request.retention_binding_cookie = 41;
+	UT_ASSERT_EQ(rf_page_online_plan_create_v1(&request, &plan), RF_PAGE_PROOF_DETAIL_OK);
+	if (plan == NULL) return;
+	UT_ASSERT(rf_page_online_plan_bind_sources_v1(plan, &source, 1));
+	for (unsigned i = 0; i < count; i++) {
+		RecordFixture fixture;
+		DecodedXLogRecord *record;
+		DecodedBkpBlock *block;
+		IndexTupleData tuple = {0};
+		xl_btree_insert insert = {i + 1};
+		ClusterPageWalBindingV1 *b = &bindings[i];
+
+		record_init(&fixture, 10 + i, 11 + i, i == 0, BLCKSZ - 3 + i, 0x71 + i);
+		record = &fixture.decoded.record;
+		block = &record->blocks[0];
+		block->forknum = forknum;
+		record->lsn = fixture.reader.ReadRecPtr = (i + 1) * 0x100;
+		record->next_lsn = fixture.reader.EndRecPtr = (i + 2) * 0x100;
+		tuple.t_info = sizeof(tuple);
+		if (btree_leaf || kind == HOLDER_BTREE_META) {
+			record->header.xl_rmid = RM_BTREE_ID;
+			record->header.xl_info = XLOG_BTREE_INSERT_LEAF;
+			record->main_data = (char *)&insert;
+			record->main_data_len = SizeOfBtreeInsert;
+			if (i > 0) {
+				block->data = (char *)&tuple;
+				block->data_len = sizeof(tuple);
+			}
+		}
+		if (fpi_op != 0) {
+			record->header.xl_rmid = RM_XLOG_ID;
+			record->header.xl_info = fpi_op;
+			record->main_data = NULL;
+			record->main_data_len = 0;
+		}
+		if (i == 0) {
+			PageHeader base = (PageHeader)fixture.image.data;
+			if (kind == HOLDER_HEAP)
+				PageInitHeapPage(fixture.image.data, BLCKSZ, 0);
+			else if (btree_leaf || kind == HOLDER_BTREE_META ||
+					 kind == HOLDER_UNKNOWN_OPAQUE) {
+				PageInit(fixture.image.data, BLCKSZ, sizeof(BTPageOpaqueData));
+				BTPageGetOpaque(fixture.image.data)->btpo_flags =
+					btree_leaf ? BTP_LEAF :
+					kind == HOLDER_BTREE_META ? BTP_META : 0x8000;
+			} else
+				PageInit(fixture.image.data, BLCKSZ, 0);
+			base->pd_block_scn = 11;
+			if (kind == HOLDER_UNKNOWN_FLAGS)
+				base->pd_flags |= 0x1000;
+			if (slots || kind == HOLDER_UNKNOWN_OPAQUE || kind == HOLDER_UNKNOWN_FLAGS) {
+				union {
+					HeapTupleHeaderData header;
+					char bytes[MinHeapTupleSize];
+				} heap_tuple = {0};
+				bool plain_heap = kind == HOLDER_PLAIN_HEAP;
+
+				heap_tuple.header.t_hoff = MinHeapTupleSize;
+				UT_ASSERT_EQ(PageAddItem(fixture.image.data,
+					plain_heap ? (Item)&heap_tuple : (Item)&tuple,
+					plain_heap ? sizeof(heap_tuple) : sizeof(tuple),
+					FirstOffsetNumber, false, plain_heap), FirstOffsetNumber);
+				block->hole_offset = base->pd_lower;
+				block->hole_length = base->pd_upper - base->pd_lower;
+				block->bimg_info |= BKPIMAGE_HAS_HOLE;
+				block->bimg_len = BLCKSZ - block->hole_length;
+				memmove(fixture.image.data + base->pd_lower, fixture.image.data + base->pd_upper,
+					BLCKSZ - base->pd_upper);
+			} else
+				fixture.image.data[SizeOfPageHeaderData + 3] = 0x56;
+		}
+		b->source = source;
+		b->identity.system_identifier = 99;
+		memcpy(b->identity.storage_uuid, request.storage_uuid, 16);
+		b->identity.locator = block->rlocator;
+		b->identity.forknum = forknum;
+		b->identity.blockno = block->blkno;
+		memset(b->version.segment_incarnation, 7, 16);
+		b->version.mutation_token = 11 + i;
+		b->record_start = record->lsn;
+		b->record_end = record->next_lsn;
+		b->record_crc = record->header.xl_crc;
+		b->rmid = record->header.xl_rmid;
+		b->info = record->header.xl_info;
+		if (kind == HOLDER_FSM) {
+			UT_ASSERT_EQ(enqueue(plan, &fixture, 0), RF_PAGE_PROOF_DETAIL_CLASS_UNKNOWN);
+			goto done;
+		}
+		UT_ASSERT_EQ(enqueue(plan, &fixture, 0), RF_PAGE_PROOF_DETAIL_OK);
+	}
+	UT_ASSERT_EQ(rf_page_online_plan_seal_v1(plan), RF_PAGE_PROOF_DETAIL_OK);
+	if (!rf_page_online_plan_target_v1(plan, 0, &target)) {
+		UT_ASSERT(false);
+		goto done;
+	}
+#define HOLDER_COVERS(checksums_) rf_page_online_plan_holder_image_covers_v1(plan, \
+	&bindings[count - 1], holder.data, bindings, &bindings[count - 1], checksums_, &reason)
+	memcpy(holder.data, target.canonical_page, BLCKSZ);
+	UT_ASSERT(HOLDER_COVERS(false));
+	if (kind == HOLDER_VM) {
+		h->pd_checksum = pg_checksum_page(holder.data, bindings[0].identity.blockno);
+		UT_ASSERT(HOLDER_COVERS(true));
+		UT_ASSERT(!HOLDER_COVERS(false));
+		h->pd_checksum = ((const PageHeaderData *)target.canonical_page)->pd_checksum;
+	}
+	if (kind == HOLDER_UNKNOWN_FLAGS) {
+		UT_ASSERT((h->pd_flags & ~PD_VALID_FLAG_BITS) != 0);
+		UT_ASSERT(rf_page_online_plan_image_covers_v1(plan, &bindings[count - 1],
+			holder.data, bindings, &bindings[count - 1]));
+	}
+	holder.data[h->pd_lower + 3] ^= 0x39;
+	UT_ASSERT(HOLDER_COVERS(false) == slots);
+	if (kind == HOLDER_BTREE && fpi_op != 0) {
+		/* A reserved bit on the holder alone also precludes normalization. */
+		h->pd_flags ^= 0x1000;
+		UT_ASSERT(!HOLDER_COVERS(false));
+		UT_ASSERT(reason && strcmp(reason, "page_header") == 0);
+		h->pd_flags ^= 0x1000;
+	}
+	if (!slots) {
+		/* Recomputed checksums never conceal changed VM or raw MAIN payload. */
+		h->pd_checksum = pg_checksum_page(holder.data, bindings[0].identity.blockno);
+		UT_ASSERT(!HOLDER_COVERS(true));
+		goto done;
+	}
+	UT_ASSERT(!rf_page_online_plan_image_covers_v1(plan, &bindings[count - 1],
+		holder.data, bindings, &bindings[count - 1]));
+	h->pd_checksum = pg_checksum_page(holder.data, bindings[0].identity.blockno);
+	UT_ASSERT(HOLDER_COVERS(true));
+	UT_ASSERT(reason == NULL);
+	UT_ASSERT(!HOLDER_COVERS(false));
+	h->pd_checksum = pg_checksum_page(holder.data, bindings[0].identity.blockno + 1);
+	UT_ASSERT(!HOLDER_COVERS(true));
+	UT_ASSERT(reason && strcmp(reason, "checksum") == 0);
+	h->pd_checksum = ((const PageHeaderData *)target.canonical_page)->pd_checksum;
+	/* Hit both ends of every protected range while the hole is still different. */
+	{
+		Size positions[] = {offsetof(PageHeaderData, pd_prune_xid), SizeOfPageHeaderData,
+			h->pd_lower - 1, h->pd_upper, h->pd_special, BLCKSZ - 1};
+		for (unsigned i = 0; i < lengthof(positions); i++) {
+			if (positions[i] == BLCKSZ) continue; /* no special area on a plain heap */
+			holder.data[positions[i]] ^= 1;
+			UT_ASSERT(!HOLDER_COVERS(true));
+			if (i == 0) UT_ASSERT(reason && strcmp(reason, "page_header") == 0);
+			holder.data[positions[i]] ^= 1;
+		}
+	}
+	bindings[0].record_crc ^= 1;
+	UT_ASSERT(!HOLDER_COVERS(true));
+#undef HOLDER_COVERS
+done:
+	rf_page_online_plan_destroy_v1(&plan);
+}
+
+UT_TEST(test_holder_heap_hole_after_real_fpi_and_deltas) { check_holder_image(HOLDER_HEAP, 0); }
+UT_TEST(test_holder_btree_hole_after_real_fpi_and_inserts) { check_holder_image(HOLDER_BTREE, 0); }
+UT_TEST(test_holder_raw_layout_and_bitmap_payload_are_bound)
+{
+	check_holder_image(HOLDER_BTREE_META, 0);
+	check_holder_image(HOLDER_RAW, 0);
+	check_holder_image(HOLDER_VM, 0);
+	check_holder_image(HOLDER_FSM, 0);
+}
+
+UT_TEST(test_holder_xlog_fpi_binds_btree_slots)
+{
+	check_holder_image(HOLDER_BTREE, XLOG_FPI);
+	check_holder_image(HOLDER_PLAIN_HEAP, XLOG_FPI);
+}
+
+UT_TEST(test_holder_hint_fpi_binds_btree_slots)
+{
+	check_holder_image(HOLDER_BTREE, XLOG_FPI_FOR_HINT);
+}
+
+UT_TEST(test_holder_hint_fpi_keeps_unknown_and_vm_payload)
+{
+	check_holder_image(HOLDER_UNKNOWN_OPAQUE, XLOG_FPI_FOR_HINT);
+	check_holder_image(HOLDER_BTREE_META, XLOG_FPI_FOR_HINT);
+	check_holder_image(HOLDER_RAW, XLOG_FPI_FOR_HINT);
+	check_holder_image(HOLDER_VM, XLOG_FPI_FOR_HINT);
+}
+
+UT_TEST(test_holder_fpi_unknown_header_flags_keep_exact_payload)
+{
+	check_holder_image(HOLDER_UNKNOWN_FLAGS, XLOG_FPI);
+	check_holder_image(HOLDER_UNKNOWN_FLAGS, XLOG_FPI_FOR_HINT);
+}
+
 int
 main(void)
 {
-	UT_PLAN(15);
+	UT_PLAN(23);
 	UT_RUN(test_same_thread_generations_keep_separate_prefixes_and_full_claims);
 	UT_RUN(test_reverse_real_fpi_delta_chain_owns_reader_bytes);
 	UT_RUN(test_cycle_and_branch_do_not_expose_canonical_pages);
@@ -924,6 +1211,14 @@ main(void)
 	UT_RUN(test_native_checkpoint_cannot_split_a_retained_record);
 	UT_RUN(test_unneeded_history_delta_does_not_require_a_new_data_base);
 	UT_RUN(test_actual_root_scan_binds_native_redo_to_complete_ancestry_input);
+	UT_RUN(test_real_fpi_delta_image_covers_original_pi_range);
+	UT_RUN(test_holder_heap_hole_after_real_fpi_and_deltas);
+	UT_RUN(test_holder_btree_hole_after_real_fpi_and_inserts);
+	UT_RUN(test_holder_raw_layout_and_bitmap_payload_are_bound);
+	UT_RUN(test_holder_xlog_fpi_binds_btree_slots);
+	UT_RUN(test_holder_hint_fpi_binds_btree_slots);
+	UT_RUN(test_holder_hint_fpi_keeps_unknown_and_vm_payload);
+	UT_RUN(test_holder_fpi_unknown_header_flags_keep_exact_payload);
 	UT_DONE();
 	return ut_failed_count != 0;
 }

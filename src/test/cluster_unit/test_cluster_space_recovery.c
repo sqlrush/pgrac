@@ -18,6 +18,8 @@
 #include "cluster/cluster_inject.h"
 #include "cluster/storage/cluster_shared_fs.h"
 #include "cluster/cluster_page_wal.h"
+#include "cluster/cluster_block_io_trace.h"
+#include "cluster/cluster_inject.h"
 #include <unistd.h>
 
 #include "access/xlog.h"
@@ -828,6 +830,7 @@ cluster_gcs_block_pi_write_note(BufferTag tag, uint64 scn)
 {
 	abort();
 }
+
 /* The original SPACE flush runs with pause injection and diagnostics off. */
 bool
 cluster_injection_is_armed(const char *name)

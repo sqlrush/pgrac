@@ -76,7 +76,9 @@ capacity_session_sample(const BufferTag *tag, ResourceXGateSnapshot *gate,
 }
 
 #define gcs_block_resource_x_gate_session_snapshot_result capacity_session_sample
+#define gcs_block_resource_x_gate_session_recheck_result capacity_session_recheck
 #include "test_cluster_pcm_capacity_helpers.inc"
+#undef gcs_block_resource_x_gate_session_recheck_result
 #undef gcs_block_resource_x_gate_session_snapshot_result
 
 static void
@@ -172,7 +174,9 @@ capacity_consume(ResourceXBootstrapRoundAction action, ResourceXCallerWitness *c
 	UT_ASSERT(cluster_pcm_lock_resource_x_gate_snapshot(&gate));
 	admission.entered = true;
 	for (unsigned pass = 0; pass < 1; pass++) {
+#define gcs_block_resource_x_gate_session_recheck_result capacity_session_recheck
 #include "test_cluster_pcm_capacity_consumer.inc"
+#undef gcs_block_resource_x_gate_session_recheck_result
 	}
 	(void)diagnostic_stage;
 	(void)wait_diagnostic;

@@ -109,6 +109,70 @@ cluster_block_io_trace_source(const ClusterPcmReadSource *source, const char *ph
 }
 
 void
+cluster_block_io_trace_acquire_source(const ResourceXDecodedCommon *request,
+	const ResourceXDecodedAcquireIntent *episode, int master, const char *phase,
+	ClusterPcmReadSourceKind kind, uint64 watermark, bool installed)
+{
+	ClusterPcmReadSource source = {0};
+
+	if (!cluster_trace_block_io || episode->path != RESOURCE_X_ACQUIRE_FIRST_FILL)
+		return;
+	source.tag = request->logical_assertion.resource;
+	source.kind = kind;
+	source.master_node = master;
+	source.base_generation = episode->base_generation;
+	source.reservation_token = episode->reservation_token;
+	source.request_id = request->assertion_sequence;
+	source.request_epoch = episode->cluster_epoch;
+	source.watermark = watermark;
+	source.durable = installed;
+	cluster_block_io_trace_source(&source, phase);
+}
+
+void
+cluster_block_io_trace_acquire_ingress(const ResourceXDecodedFrame *frame)
+{
+	const BufferTag *tag = &frame->common.logical_assertion.resource;
+	const ResourceXDecodedAcquireIntent *episode = &frame->body.acquire_intent;
+	int saved_errno = errno;
+
+	if (!cluster_trace_block_io || episode->path != RESOURCE_X_ACQUIRE_FIRST_FILL)
+		return;
+	write_stderr("BLOCK_IO event=FIRST_FILL_MASTER action=INGRESS time=" INT64_FORMAT
+		" node=%d pid=%d tag=%u/%u/%u/%d/%u request=" UINT64_FORMAT
+		" epoch=" UINT64_FORMAT " requester=%d master=%d generation=" UINT64_FORMAT
+		" token=" UINT64_FORMAT "\n", GetCurrentTimestamp(), cluster_node_id, MyProcPid,
+		tag->spcOid, tag->dbOid, tag->relNumber, tag->forkNum, tag->blockNum,
+		frame->common.assertion_sequence, episode->cluster_epoch,
+		frame->common.logical_assertion.requester_node, cluster_node_id,
+		episode->base_generation, episode->reservation_token);
+	errno = saved_errno;
+}
+
+void
+cluster_block_io_trace_acquire_park(const ResourceXDecodedFrame *frame,
+	uint64 io_generation, bool content_busy)
+{
+	const BufferTag *tag = &frame->common.logical_assertion.resource;
+	const ResourceXDecodedAcquireIntent *episode = &frame->body.acquire_decision.episode;
+	int saved_errno = errno;
+
+	if (!cluster_trace_block_io || episode->path != RESOURCE_X_ACQUIRE_FIRST_FILL)
+		return;
+	if (content_busy || (io_generation & 1))
+		write_stderr("BLOCK_IO event=FIRST_FILL_HOLDER_PARK time=" INT64_FORMAT
+			" node=%d pid=%d tag=%u/%u/%u/%d/%u request=" UINT64_FORMAT
+			" epoch=" UINT64_FORMAT " requester=%d master=%d generation=" UINT64_FORMAT
+			" token=" UINT64_FORMAT " write_io_generation=" UINT64_FORMAT " content_busy=%d\n",
+			GetCurrentTimestamp(), cluster_node_id, MyProcPid, tag->spcOid, tag->dbOid,
+			tag->relNumber, tag->forkNum, tag->blockNum, frame->common.assertion_sequence,
+			episode->cluster_epoch, frame->common.logical_assertion.requester_node,
+			frame->body.acquire_decision.master_node, episode->base_generation,
+			episode->reservation_token, io_generation, content_busy);
+	errno = saved_errno;
+}
+
+void
 cluster_block_io_trace_write(BufferDesc *buf, const char *bytes)
 {
 	BufferTag tag;

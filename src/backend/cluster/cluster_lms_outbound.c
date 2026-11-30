@@ -62,6 +62,10 @@
 
 #define PGRAC_LMS_OUTBOUND_CAPACITY 256
 #define PGRAC_LMS_OUTBOUND_PAYLOAD_MAX RESOURCE_X_PROOF_V1_BYTES
+/* Ordinary full-E requests may not consume the last original single-frame
+ * completion position. ACK/DONE/SEAL and retained intents keep full intake;
+ * their exact owners retain responsibility if even that position is busy. */
+#define PGRAC_LMS_OUTBOUND_COMPLETION_RESERVE 1
 #define PGRAC_LMS_RESOURCE_X_PROBE_BUDGET 4
 #define PGRAC_LMS_RESOURCE_X_CALLS_PER_TICK 16
 
@@ -548,38 +552,55 @@ lms_outbound_resource_x_intent_valid(const ResourceXIntentSlot *intent)
 		return false;
 	switch ((ResourceXIntentOwnerKind)intent->body.owner_kind) {
 	case RESOURCE_X_INTENT_OWNER_MASTER_BLOCK:
-		return intent->payload_bytes == RESOURCE_X_CONTROL_V1_BYTES
+		return (intent->payload_bytes == RESOURCE_X_CONTROL_V1_BYTES
+				|| intent->payload_bytes == RESOURCE_X_DECISION_V4_BYTES)
 			   && intent->kind == RESOURCE_X_WIRE_BLOCK_TO_N
 			   && intent->body.owner_generation == intent->logical_generation
 			   && intent->body.owner_index == intent->destination_node
-			   && intent->body.assertion.requester_node != (int32)intent->destination_node;
+			   && (intent->payload_bytes == RESOURCE_X_DECISION_V4_BYTES
+				   || intent->body.assertion.requester_node != (int32)intent->destination_node);
 	case RESOURCE_X_INTENT_OWNER_HOLDER_STATUS:
-		return (intent->payload_bytes == RESOURCE_X_CONTROL_V1_BYTES
-				|| intent->payload_bytes == RESOURCE_X_PROOF_V1_BYTES)
-			   && (intent->kind == RESOURCE_X_WIRE_BLOCKED_TO_N
-				   || intent->kind == RESOURCE_X_WIRE_SOURCE_SETTLEMENT_ACK_V2)
+		return (((intent->payload_bytes == RESOURCE_X_CONTROL_V1_BYTES
+				 || intent->payload_bytes == RESOURCE_X_PROOF_V1_BYTES)
+				&& (intent->kind == RESOURCE_X_WIRE_BLOCKED_TO_N
+					|| intent->kind == RESOURCE_X_WIRE_SOURCE_SETTLEMENT_ACK_V2))
+				|| ((intent->payload_bytes == RESOURCE_X_WITNESS_V4_BYTES
+					 || intent->payload_bytes == RESOURCE_X_SOURCE_WITNESS_V4_BYTES)
+					&& intent->kind == RESOURCE_X_WIRE_BLOCKED_TO_N)
+				|| (intent->payload_bytes == RESOURCE_X_SOURCE_COMPLETE_V11_BYTES
+					&& intent->kind == RESOURCE_X_WIRE_SOURCE_SETTLEMENT_ACK_V2))
 			   && intent->body.owner_generation == intent->logical_generation
 			   && intent->body.owner_index == 0;
 	case RESOURCE_X_INTENT_OWNER_HOLDER_IMAGE:
-		return intent->payload_bytes == RESOURCE_X_IMAGE_V2_BYTES
-			   && intent->kind == RESOURCE_X_WIRE_IMAGE_ENVELOPE
+		return (((intent->payload_bytes == RESOURCE_X_IMAGE_V2_BYTES
+				  || intent->payload_bytes == RESOURCE_X_ACQUIRE_IMAGE_V4_BYTES)
+				 && intent->kind == RESOURCE_X_WIRE_IMAGE_ENVELOPE)
+				|| (intent->payload_bytes == RESOURCE_X_WITNESS_V4_BYTES
+					&& intent->kind == RESOURCE_X_WIRE_BLOCKED_TO_N))
 			   && intent->body.assertion.requester_node == (int32)intent->destination_node
 			   && intent->body.owner_generation == intent->logical_generation
 			   && intent->body.owner_index == 0;
 	case RESOURCE_X_INTENT_OWNER_MASTER_GRANT:
-		return intent->payload_bytes == RESOURCE_X_PROOF_V1_BYTES
-			   && intent->kind == RESOURCE_X_WIRE_AUTHORITY_GRANT
+		return ((intent->kind == RESOURCE_X_WIRE_AUTHORITY_GRANT
+				&& (intent->payload_bytes == RESOURCE_X_PROOF_V1_BYTES
+					|| intent->payload_bytes == RESOURCE_X_DECISION_V4_BYTES))
+			   || (intent->kind == RESOURCE_X_WIRE_INSTALL_SETTLEMENT
+				&& (intent->payload_bytes == RESOURCE_X_COMPLETE_V5_BYTES
+					|| intent->payload_bytes == RESOURCE_X_SOURCE_COMPLETE_V11_BYTES)))
 			   && intent->body.assertion.requester_node == (int32)intent->destination_node
 			   && intent->body.owner_generation == intent->authority_generation
 			   && intent->body.owner_index == 0;
 	case RESOURCE_X_INTENT_OWNER_REQUESTER_SETTLEMENT:
-		return intent->payload_bytes == RESOURCE_X_SHORT_V1_BYTES
+		return (intent->payload_bytes == RESOURCE_X_SHORT_V1_BYTES
+				|| intent->payload_bytes == RESOURCE_X_COMPLETE_V5_BYTES
+				|| intent->payload_bytes == RESOURCE_X_SOURCE_COMPLETE_V11_BYTES)
 			   && intent->kind == RESOURCE_X_WIRE_INSTALL_SETTLEMENT
 			   && intent->body.assertion.requester_node == (int32)intent->body.owner_node
 			   && intent->body.owner_generation == intent->logical_generation
 			   && intent->body.owner_index == 0;
 	case RESOURCE_X_INTENT_OWNER_HOLDER_RELEASE:
-		return intent->payload_bytes == RESOURCE_X_PROOF_V1_BYTES
+		return (intent->payload_bytes == RESOURCE_X_PROOF_V1_BYTES
+				|| intent->payload_bytes == RESOURCE_X_SOURCE_COMPLETE_V11_BYTES)
 			   && intent->kind == RESOURCE_X_WIRE_SOURCE_SETTLEMENT_V2
 			   && intent->body.assertion.requester_node != (int32)intent->destination_node
 			   && intent->body.owner_generation == intent->logical_generation
@@ -609,6 +630,80 @@ lms_outbound_resource_x_intent_msg_type(const ResourceXIntentSlot *intent)
 	default:
 		return 0;
 	}
+}
+
+/* The semantic owner still supplies the immutable body and native proof.
+ * Match its complete conditional frame to this physical claim before the
+ * only mutable field (the enclosing DATA sender) is rebound. A valid codec
+ * frame alone cannot redirect a different original owner or destination. */
+static bool
+lms_outbound_resource_x_intent_payload_valid(const ResourceXIntentSlot *intent,
+											   const uint8 *payload)
+{
+	ResourceXDecodedFrame frame;
+	ResourceXWireReject reject;
+	const ResourceXDecodedAcquireDecision *decision;
+	const ResourceXDecodedCommon *common;
+
+	if (intent->payload_bytes != RESOURCE_X_DECISION_V4_BYTES
+		&& intent->payload_bytes != RESOURCE_X_WITNESS_V4_BYTES
+		&& intent->payload_bytes != RESOURCE_X_SOURCE_WITNESS_V4_BYTES
+		&& intent->payload_bytes != RESOURCE_X_ACQUIRE_IMAGE_V4_BYTES
+		&& intent->payload_bytes != RESOURCE_X_COMPLETE_V5_BYTES
+		&& intent->payload_bytes != RESOURCE_X_SOURCE_COMPLETE_V11_BYTES)
+		return true; /* Original non-conditional producers keep their gates. */
+	if (intent->body.owner_node != (uint32)cluster_node_id
+		|| !cluster_resource_x_wire_decode(lms_outbound_resource_x_intent_msg_type(intent),
+			payload, intent->payload_bytes, &frame, &reject)
+		|| !frame.has_acquire_decision || frame.kind != intent->kind)
+		return false;
+	common = &frame.common;
+	if (!BufferTagsEqual(&common->logical_assertion.resource, &intent->body.assertion.resource)
+		|| common->logical_assertion.requester_node != intent->body.assertion.requester_node
+		|| common->assertion_sequence != intent->logical_generation
+		|| common->authority_generation != intent->authority_generation)
+		return false;
+	if (intent->payload_bytes == RESOURCE_X_COMPLETE_V5_BYTES
+		|| intent->payload_bytes == RESOURCE_X_SOURCE_COMPLETE_V11_BYTES) {
+		decision = &frame.body.acquire_completion.decision;
+		if (frame.kind == RESOURCE_X_WIRE_SOURCE_SETTLEMENT_V2)
+			return intent->payload_bytes == RESOURCE_X_SOURCE_COMPLETE_V11_BYTES
+				&& intent->body.owner_kind == RESOURCE_X_INTENT_OWNER_HOLDER_RELEASE
+				&& decision->master_node == (int32)intent->body.owner_node
+				&& common->action_node == (int32)intent->destination_node;
+		if (frame.kind == RESOURCE_X_WIRE_SOURCE_SETTLEMENT_ACK_V2)
+			return intent->payload_bytes == RESOURCE_X_SOURCE_COMPLETE_V11_BYTES
+				&& intent->body.owner_kind == RESOURCE_X_INTENT_OWNER_HOLDER_STATUS
+				&& common->action_node == (int32)intent->body.owner_node
+				&& decision->master_node == (int32)intent->destination_node;
+		if (intent->body.owner_kind == RESOURCE_X_INTENT_OWNER_MASTER_GRANT)
+			return (common->outcome == RESOURCE_X_OUTCOME_DUPLICATE
+					|| common->outcome == RESOURCE_X_OUTCOME_QUIET_RETIRED
+					|| common->outcome == RESOURCE_X_OUTCOME_QUIET_NO_IMAGE_RETIRED)
+				&& common->action_node == (int32)intent->body.owner_node
+				&& decision->master_node == (int32)intent->body.owner_node
+				&& common->logical_assertion.requester_node == (int32)intent->destination_node;
+		return intent->body.owner_kind == RESOURCE_X_INTENT_OWNER_REQUESTER_SETTLEMENT
+			&& (common->outcome == RESOURCE_X_OUTCOME_OK
+				|| common->outcome == RESOURCE_X_OUTCOME_QUIET
+				|| common->outcome == RESOURCE_X_OUTCOME_QUIET_NO_IMAGE)
+			&& common->action_node == (int32)intent->body.owner_node
+			&& decision->master_node == (int32)intent->destination_node;
+	}
+	if (intent->body.owner_kind == RESOURCE_X_INTENT_OWNER_MASTER_BLOCK
+		|| intent->body.owner_kind == RESOURCE_X_INTENT_OWNER_MASTER_GRANT) {
+		decision = &frame.body.acquire_decision;
+		return decision->master_node == (int32)intent->body.owner_node
+			&& common->action_node == (int32)intent->destination_node;
+	}
+	decision = frame.kind == RESOURCE_X_WIRE_IMAGE_ENVELOPE
+		? &frame.body.acquire_image.source.decision : &frame.body.acquire_witness.decision;
+	if (common->action_node != (int32)intent->body.owner_node)
+		return false;
+	if (intent->body.owner_kind == RESOURCE_X_INTENT_OWNER_HOLDER_STATUS)
+		return decision->master_node == (int32)intent->destination_node;
+	return intent->body.owner_kind == RESOURCE_X_INTENT_OWNER_HOLDER_IMAGE
+		&& common->logical_assertion.requester_node == (int32)intent->destination_node;
 }
 
 static bool
@@ -687,6 +782,45 @@ cluster_lms_outbound_enqueue_resource_x_intent(int worker_id, const ResourceXInt
 	return CLUSTER_LMS_ENQUEUE_ADMITTED;
 }
 
+/* Only a foreground producer may sleep: DATA workers release this original
+ * capacity and broadcast space_cv after their retained frames are requeued.
+ * Enroll before checking; response periods only check shutdown/membership. */
+static bool
+lms_outbound_wait_capacity(int worker, uint64 epoch, uint32 headroom)
+{
+	ClusterLmsOutboundState *ring;
+	volatile bool ready = false;
+	uint32 limit;
+	if (worker < 0 || worker >= CLUSTER_LMS_MAX_WORKERS || OB_LOCK(worker) == NULL
+		|| cluster_lms_outbound_rings == NULL || MyBackendType != B_BACKEND
+		|| headroom >= PGRAC_LMS_OUTBOUND_CAPACITY)
+		return false;
+	limit = PGRAC_LMS_OUTBOUND_CAPACITY - headroom;
+	ring = OB_RING(worker);
+	ConditionVariablePrepareToSleep(&ring->space_cv);
+	PG_TRY();
+	{
+		for (;;) {
+			cluster_pcm_lock_check_shutdown_wait();
+			if (cluster_epoch_get_current() != epoch)
+				break;
+			LWLockAcquire(OB_LOCK(worker), LW_SHARED);
+			ready = ring->count < limit && ring->draining < limit - ring->count;
+			LWLockRelease(OB_LOCK(worker));
+			if (ready)
+				break;
+			(void)ConditionVariableTimedSleep(&ring->space_cv, 1000,
+				WAIT_EVENT_GCS_BLOCK_SHIP_WAIT);
+		}
+	}
+	PG_FINALLY();
+	{
+		ConditionVariableCancelSleep();
+	}
+	PG_END_TRY();
+	return ready;
+}
+
 /* Reserve both ASSERT and optional LOCAL_PROOF before publishing either.
  * The descriptor shares SD-90's exact tail/FIFO callbacks but is not a
  * retained authority intent. The semantic round owns reconstruction. */
@@ -695,7 +829,7 @@ cluster_lms_outbound_enqueue_resource_x_requester(int32 master,
 												  const ResourceXDecodedFrame *control,
 												  const ResourceXDecodedFrame *proof)
 {
-	uint8 payload[2][RESOURCE_X_SHORT_V1_BYTES];
+	uint8 payload[2][RESOURCE_X_ACQUIRE_V3_BYTES];
 	uint16 length[2] = { 0, 0 };
 	ResourceXWireReject reject;
 	ResourceXIntentSlot ticket;
@@ -703,17 +837,19 @@ cluster_lms_outbound_enqueue_resource_x_requester(int32 master,
 	ClusterLmsOutboundState *ring;
 	LWLock *lock;
 	uint32 count = proof == NULL ? 1 : 2;
+	uint32 limit;
 	uint64 now_us = lms_outbound_monotonic_us();
 	int worker;
 	if (master < 0 || master >= RESOURCE_X_PROTOCOL_NODE_LIMIT || control == NULL
 		|| (control->kind != RESOURCE_X_WIRE_PREASSERT_BOOTSTRAP
 			&& control->kind != RESOURCE_X_WIRE_ASSERT_X)
 		|| (proof != NULL
-			&& (control->kind != RESOURCE_X_WIRE_ASSERT_X
+			&& (control->has_acquire_intent || control->kind != RESOURCE_X_WIRE_ASSERT_X
 				|| proof->kind != RESOURCE_X_WIRE_LOCAL_PROOF_DECLARATION))
 		|| !cluster_resource_x_wire_encode(RESOURCE_X_MSG_ASSERT_X, control, payload[0],
 										   sizeof(payload[0]), &length[0], &reject)
-		|| length[0] != RESOURCE_X_CONTROL_V1_BYTES
+		|| length[0] != (control->has_acquire_intent
+			? RESOURCE_X_ACQUIRE_V3_BYTES : RESOURCE_X_CONTROL_V1_BYTES)
 		|| (proof != NULL
 			&& (!cluster_resource_x_wire_encode(RESOURCE_X_MSG_ASSERT_X, proof, payload[1],
 												sizeof(payload[1]), &length[1], &reject)
@@ -734,8 +870,10 @@ cluster_lms_outbound_enqueue_resource_x_requester(int32 master,
 		return CLUSTER_LMS_ENQUEUE_INVALID;
 	lock = OB_LOCK(worker);
 	ring = OB_RING(worker);
+	limit = PGRAC_LMS_OUTBOUND_CAPACITY
+		- (control->has_acquire_intent ? PGRAC_LMS_OUTBOUND_COMPLETION_RESERVE : 0);
 	LWLockAcquire(lock, LW_EXCLUSIVE);
-	if (ring->count + ring->draining > PGRAC_LMS_OUTBOUND_CAPACITY - count) {
+	if (ring->count > limit - count || ring->draining > limit - count - ring->count) {
 		LWLockRelease(lock);
 		return CLUSTER_LMS_ENQUEUE_FULL;
 	}
@@ -771,6 +909,87 @@ cluster_lms_outbound_enqueue_resource_x_requester(int32 master,
 	return CLUSTER_LMS_ENQUEUE_ADMITTED;
 }
 
+/* The caller retains its original round and pinned native reservation.
+ * Capture precedes the original ring/entry handoff; admission there owns the
+ * one physical request, not a grant, image installation or local completion. */
+ClusterLmsEnqueueResult
+cluster_lms_outbound_enqueue_resource_x_acquire(
+	int32 master, const ResourceXDecodedFrame *prepared, BufferDesc *buf,
+	const ClusterPcmOwnSnapshot *base, uint64 reservation_token, uint8 path,
+	uint8 requested_mode, const ClusterSemanticAdmissionToken *admission)
+{
+	ResourceXDecodedFrame frame;
+	ClusterPcmOwnResult result;
+	ClusterLmsEnqueueResult enqueued;
+	ResourceXDecodedAcquireIntent checked;
+	int worker;
+
+	if (prepared == NULL || buf == NULL || base == NULL || admission == NULL
+		|| master < 0 || master >= RESOURCE_X_PROTOCOL_NODE_LIMIT
+		|| (requested_mode != PCM_STATE_S && requested_mode != PCM_STATE_X)
+		|| (path != RESOURCE_X_ACQUIRE_FIRST_FILL && path != RESOURCE_X_ACQUIRE_RESIDENT)
+		|| prepared->kind != RESOURCE_X_WIRE_PREASSERT_BOOTSTRAP
+		|| prepared->payload_bytes != RESOURCE_X_CONTROL_V1_BYTES
+		|| prepared->has_acquire_intent || prepared->has_acquire_decision
+		|| prepared->blocked_has_remote_proof
+		|| (prepared->common.flags != 0
+			&& prepared->common.flags != RESOURCE_X_COMMON_FLAG_REMOTE_ADMISSION)
+		|| prepared->common.base_authority_generation != 0
+		|| prepared->common.authority_generation != 0
+		|| prepared->common.outcome != RESOURCE_X_OUTCOME_NONE
+		|| prepared->common.observed_mode != PCM_STATE_N
+		|| prepared->common.target_mode != PCM_STATE_X
+		|| prepared->common.action_node != cluster_node_id
+		|| prepared->common.logical_assertion.requester_node != cluster_node_id
+		|| !BufferTagsEqual(&prepared->common.logical_assertion.resource, &base->tag))
+		return CLUSTER_LMS_ENQUEUE_INVALID;
+	/* No provider, raw entry reference or ring wait crosses a content lock.
+	 * The caller keeps its original pin/GP; this function never retires it. */
+	if (LWLockHeldByMe(BufferDescriptorGetContentLock(buf)))
+		return CLUSTER_LMS_ENQUEUE_UNAVAILABLE;
+
+	memset(&frame, 0, sizeof(frame));
+	frame.kind = RESOURCE_X_WIRE_ASSERT_X;
+	frame.payload_bytes = RESOURCE_X_ACQUIRE_V3_BYTES;
+	frame.has_acquire_intent = true;
+	frame.common = prepared->common;
+	frame.common.observed_mode = base->pcm_state;
+	frame.common.target_mode = requested_mode;
+	frame.common.flags = 0;
+	frame.common.semantic_crc32c = 0;
+	result = cluster_bufmgr_pcm_own_acquire_intent_exact(buf, base, reservation_token,
+		path, admission, NULL, &frame.body.acquire_intent);
+	if (result != CLUSTER_PCM_OWN_OK)
+		return result == CLUSTER_PCM_OWN_BUSY || result == CLUSTER_PCM_OWN_NOT_READY
+			? CLUSTER_LMS_ENQUEUE_UNAVAILABLE : CLUSTER_LMS_ENQUEUE_INVALID;
+	worker = cluster_lms_shard_for_tag(&frame.common.logical_assertion.resource, cluster_lms_workers);
+	for (;;) {
+		ResourceXIntentResult observed;
+
+		enqueued = cluster_lms_outbound_enqueue_resource_x_requester(master, &frame, NULL);
+		if (enqueued != CLUSTER_LMS_ENQUEUE_FULL || MyBackendType != B_BACKEND)
+			return enqueued;
+		/* A consumed capacity credit cannot make an already-handed-off E
+		 * wait for another send. Observation changes no original round byte. */
+		observed = cluster_pcm_lock_resource_x_requester_acquire_send_observe_exact(
+			&frame, master, lms_outbound_monotonic_us());
+		if (observed == RESOURCE_X_INTENT_NOT_DUE)
+			return CLUSTER_LMS_ENQUEUE_NOT_DUE;
+		if (observed != RESOURCE_X_INTENT_STAGED)
+			return CLUSTER_LMS_ENQUEUE_INVALID;
+		if (!lms_outbound_wait_capacity(worker, frame.body.acquire_intent.cluster_epoch,
+			PGRAC_LMS_OUTBOUND_COMPLETION_RESERVE))
+			return CLUSTER_LMS_ENQUEUE_UNAVAILABLE;
+		/* Keep the immutable E across all wakes. Never resample a successor
+		 * token/backend/domain into this caller's prepared round. */
+		result = cluster_bufmgr_pcm_own_acquire_intent_exact(buf, base, reservation_token,
+			path, admission, &frame.body.acquire_intent, &checked);
+		if (result != CLUSTER_PCM_OWN_OK)
+			return result == CLUSTER_PCM_OWN_BUSY || result == CLUSTER_PCM_OWN_NOT_READY
+				? CLUSTER_LMS_ENQUEUE_UNAVAILABLE : CLUSTER_LMS_ENQUEUE_INVALID;
+	}
+}
+
 void
 cluster_lms_outbound_resource_x_send_complete(const ResourceXIntentSlot *intent, bool sent)
 {
@@ -785,11 +1004,38 @@ cluster_lms_outbound_resource_x_send_complete(const ResourceXIntentSlot *intent,
 			intent, sent, lms_outbound_monotonic_us());
 }
 
+/* Serve newly eligible local work before scanning the rest of the directory.
+ * Each tick consumes one hint even if its slot has already been reused. */
+int
+cluster_lms_outbound_resource_x_hot_pump(void)
+{
+	int handled = 0;
+
+	Assert(MyBackendType == B_LMS);
+	for (int i = 0; i < PGRAC_LMS_RESOURCE_X_CALLS_PER_TICK; i++) {
+		ResourceXBootstrapWork bootstrap;
+		ResourceXSourceDrainWork drain;
+		ResourceXIntentProbeResult result;
+
+		result = cluster_pcm_lock_resource_x_hot_work_probe_exact(&bootstrap, &drain);
+		if (result == RESOURCE_X_INTENT_PROBE_BOOTSTRAP)
+			(void)cluster_gcs_block_resource_x_bootstrap_tick(&bootstrap);
+		else if (result == RESOURCE_X_INTENT_PROBE_SOURCE_DRAIN)
+			(void)cluster_gcs_block_resource_x_source_drain_tick(&drain);
+		else if (result == RESOURCE_X_INTENT_PROBE_MORE)
+			continue;
+		else
+			break;
+		handled++;
+	}
+	return handled;
+}
+
 int
 cluster_lms_outbound_resource_x_intent_pump(void)
 {
 	ResourceXIntentSlot intent;
-	uint8 payload[RESOURCE_X_IMAGE_V2_BYTES];
+	uint8 payload[RESOURCE_X_ACQUIRE_IMAGE_V4_BYTES];
 	int staged = 0;
 	int call;
 
@@ -1172,13 +1418,14 @@ cluster_lms_outbound_drain_send(int worker_id)
 		ResourceXIntentSlot resource_x_intent;
 		ResourceXIntentSlot resource_x_current;
 		ResourceXWireReject resource_x_reject = RESOURCE_X_WIRE_REJECT_NONE;
-		uint8 resource_x_payload[RESOURCE_X_IMAGE_V2_BYTES];
+		uint8 resource_x_payload[RESOURCE_X_ACQUIRE_IMAGE_V4_BYTES];
 		const void *send_payload;
 		uint32 send_payload_len;
 		ClusterICSendResult rc;
 		uint64 now_us;
 		bool resource_x_slot = false;
 		bool requester_slot = false;
+		bool complete_requester_slot = false;
 		bool remote_s_pending_slot = false;
 		bool remote_s_status_slot = false;
 		bool remote_s_cancelled_slot = false;
@@ -1243,6 +1490,8 @@ cluster_lms_outbound_drain_send(int worker_id)
 				cluster_lms_outbound_resource_x_send_complete(&resource_x_intent, false);
 				continue;
 			}
+			complete_requester_slot = resource_x_intent.kind == RESOURCE_X_WIRE_ASSERT_X
+				&& resource_x_intent.payload_bytes == RESOURCE_X_ACQUIRE_V3_BYTES;
 		}
 		/* Wire-version-sensitive slots are valid only for the exact
 		 * connection generation whose HELLO advertised the required bit.
@@ -1290,7 +1539,8 @@ cluster_lms_outbound_drain_send(int worker_id)
 			 * Rebind only this staged physical copy to the current DATA session;
 			 * requester ingress restores the canonical generation before it
 			 * compares a proof-bound image CRC. */
-			if (!cluster_resource_x_wire_rebind_sender_generation(
+			if (!lms_outbound_resource_x_intent_payload_valid(&resource_x_current, resource_x_payload)
+				|| !cluster_resource_x_wire_rebind_sender_generation(
 					slot.msg_type, resource_x_payload, (uint16)send_payload_len,
 					slot.connection_generation, &resource_x_reject)) {
 				(void)cluster_pcm_lock_resource_x_outbound_intent_hard_rearm_exact(
@@ -1377,7 +1627,7 @@ cluster_lms_outbound_drain_send(int worker_id)
 		if (slot.dest_node_id < CLUSTER_MAX_NODES && peer_blocked[slot.dest_node_id]) {
 			if (remote_s_status_slot)
 				break;
-			if (requester_slot) {
+			if (requester_slot && !complete_requester_slot) {
 				cluster_lms_outbound_resource_x_send_complete(&resource_x_intent, false);
 				continue;
 			}
@@ -1471,7 +1721,7 @@ cluster_lms_outbound_drain_send(int worker_id)
 			}
 			if (slot.dest_node_id < CLUSTER_MAX_NODES)
 				peer_blocked[slot.dest_node_id] = true;
-			if (requester_slot)
+			if (requester_slot && !complete_requester_slot)
 				cluster_lms_outbound_resource_x_send_complete(&resource_x_intent, false);
 			else if (resource_x_slot)
 				(void)cluster_pcm_lock_resource_x_outbound_intent_hard_rearm_exact(
@@ -1539,34 +1789,7 @@ finish_batch:
 bool
 cluster_lms_outbound_wait_capacity(int worker, uint64 epoch)
 {
-	ClusterLmsOutboundState *ring;
-	volatile bool ready = false;
-	if (worker < 0 || worker >= CLUSTER_LMS_MAX_WORKERS || OB_LOCK(worker) == NULL
-		|| cluster_lms_outbound_rings == NULL || MyBackendType != B_BACKEND)
-		return false;
-	ring = OB_RING(worker);
-	ConditionVariablePrepareToSleep(&ring->space_cv);
-	PG_TRY();
-	{
-		for (;;) {
-			cluster_pcm_lock_check_shutdown_wait();
-			if (cluster_epoch_get_current() != epoch)
-				break;
-			LWLockAcquire(OB_LOCK(worker), LW_SHARED);
-			ready = ring->count + ring->draining < PGRAC_LMS_OUTBOUND_CAPACITY;
-			LWLockRelease(OB_LOCK(worker));
-			if (ready)
-				break;
-			(void)ConditionVariableTimedSleep(&ring->space_cv, 1000,
-				WAIT_EVENT_GCS_BLOCK_SHIP_WAIT);
-		}
-	}
-	PG_FINALLY();
-	{
-		ConditionVariableCancelSleep();
-	}
-	PG_END_TRY();
-	return ready;
+	return lms_outbound_wait_capacity(worker, epoch, 0);
 }
 
 uint32

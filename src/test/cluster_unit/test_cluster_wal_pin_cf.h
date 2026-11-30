@@ -135,7 +135,7 @@ walr_request_has_native_lock(const ClusterLockAcquireRequest *request)
 	(void)request;
 	abort();
 }
-static ClusterLockAcquireResult
+static pg_attribute_unused() ClusterLockAcquireResult
 walr_request_convert_actual(ClusterLockAcquireRequest *request, uint64 preserve, bool *cleanup)
 {
 	(void)request;

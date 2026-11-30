@@ -35,6 +35,16 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "utils/ps_status.h"
+#include "utils/guc.h"
+#include "storage/procsignal.h"
+#include "postmaster/interrupt.h"
+#include "cluster/cluster_sinval.h"
+#include "cluster/cluster_native_lock_probe.h"
+#include "cluster/cluster_lmon.h"
+#include "cluster/cluster_ic_chunk.h"
+#include "cluster/cluster_gcs.h"
+#include "cluster/cluster_cr_server.h"
 
 #include <setjmp.h>
 #include <signal.h>
@@ -42,7 +52,7 @@
 
 #include "cluster/cluster_ic_rdma.h"
 #include "cluster/cluster_clean_leave.h"
-#include "cluster/cluster_lmon.h"
+#include "cluster/cluster_content_trace.h"
 #include "cluster/cluster_epoch.h"
 #include "cluster/cluster_qvotec.h"
 #include "cluster/cluster_storage_quorum.h"
@@ -112,6 +122,17 @@ static int test_pcm_reclaim_ticks = 0;
 static ClusterCleanLeaveSharedState test_stop_region;
 static ClusterLeaveState *cl_state = &test_stop_region.leave;
 static ClusterNormalStopState *cl_normal_stop;
+static unsigned test_deadline_calls;
+static uint32 test_deadline_reason;
+
+/* Record the real failure hook; graph export has separate collector tests. */
+void
+cluster_content_trace_deadline_dump(uint32 reason)
+{
+	test_deadline_reason = reason;
+	test_deadline_calls++;
+}
+
 static uint32 cl_normal_stop_service_depth, cl_normal_stop_service_bit;
 AuxProcType MyAuxProcType = LmonProcess;
 sigjmp_buf *PG_exception_stack;
@@ -363,10 +384,12 @@ errhint(const char *f pg_attribute_unused(), ...)
 {
 	return 0;
 }
+void elog_start(const char *f, int l, const char *fn);
 void
 elog_start(const char *f pg_attribute_unused(), int l pg_attribute_unused(),
 		   const char *fn pg_attribute_unused())
 {}
+void elog_finish(int e, const char *f, ...);
 void
 elog_finish(int e pg_attribute_unused(), const char *f pg_attribute_unused(), ...)
 {}
@@ -545,6 +568,7 @@ clock_gettime(clockid_t clock_id pg_attribute_unused(), struct timespec *tp)
 /* postmaster-owned wrapper: LMON main never invokes the runtime path
  * here, but cluster_lmon_start() is a thin proxy that forwards to it,
  * so the symbol must resolve at link time. */
+pid_t cluster_postmaster_start_lmon(void);
 pid_t
 cluster_postmaster_start_lmon(void)
 {
@@ -1121,7 +1145,7 @@ procsignal_sigusr1_handler(int sig pg_attribute_unused())
 {}
 sigset_t UnBlockSig;
 void
-ProcessConfigFile(int context pg_attribute_unused())
+ProcessConfigFile(GucContext context pg_attribute_unused())
 {}
 
 void
@@ -1267,6 +1291,7 @@ void
 cluster_grd_recovery_lmon_tick(void)
 {}
 
+void cluster_gcs_block_pcm_x_formation_tick(void);
 void
 cluster_gcs_block_pcm_x_formation_tick(void)
 {}
@@ -2581,22 +2606,29 @@ UT_TEST(test_postmaster_ready_busy_and_suppression_are_nonblocking)
 	cluster_lmon_shmem_init();
 }
 
-/* Read-only deadline diagnostics have no authority or completion result. */
-static unsigned test_deadline_dumps;
-void
-cluster_content_trace_deadline_dump(uint32 reason)
-{
- UT_ASSERT_EQ(reason, CLUSTER_NORMAL_STOP_FAILURE_DEADLINE);
- test_deadline_dumps++;
-}
-
 #include "test_cluster_lmon_producer_pause.inc"
 #include "test_cluster_lmon_admission_pause.inc"
+
+UT_TEST(test_stop_deadline_preserves_failure_and_exports_reason)
+{
+	memset(&test_stop_region, 0, sizeof(test_stop_region));
+	cl_normal_stop = &test_stop_region.normal_stop;
+	pg_atomic_init_u32(&cl_normal_stop->failure_reason, CLUSTER_NORMAL_STOP_FAILURE_NONE);
+	test_deadline_calls = test_deadline_reason = 0;
+	cluster_normal_stop_fail(CLUSTER_NORMAL_STOP_FAILURE_DEADLINE);
+	UT_ASSERT_EQ(cluster_normal_stop_failure(), CLUSTER_NORMAL_STOP_FAILURE_DEADLINE);
+	UT_ASSERT_EQ(test_deadline_calls, 1);
+	UT_ASSERT_EQ(test_deadline_reason, CLUSTER_NORMAL_STOP_FAILURE_DEADLINE);
+	cluster_normal_stop_fail(CLUSTER_NORMAL_STOP_FAILURE_MODULE);
+	UT_ASSERT_EQ(cluster_normal_stop_failure(), CLUSTER_NORMAL_STOP_FAILURE_DEADLINE);
+	UT_ASSERT_EQ(test_deadline_calls, 1);
+	cl_normal_stop = NULL;
+}
 
 int
 main(void)
 {
-	UT_PLAN(53);
+	UT_PLAN(54);
 	UT_RUN(test_lmon_status_enum_values_frozen);
 	UT_RUN(test_lmon_shared_state_size_under_4kb);
 	UT_RUN(test_lmon_status_to_string_lookup);
@@ -2650,6 +2682,7 @@ main(void)
 	UT_RUN(test_lmon_collects_dispatch_created_shared_debt_before_next_duty);
 	UT_RUN(test_lmon_collection_preserves_original_invalid_over_unknown_shared_scope);
 	UT_RUN(test_lmon_collection_detects_shared_scan_generation_and_late_actor_work);
+	UT_RUN(test_stop_deadline_preserves_failure_and_exports_reason);
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;
 }

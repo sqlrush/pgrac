@@ -23,6 +23,7 @@
 #include "cluster/cluster_xnode_profile.h"
 #include "cluster/cluster_storage_quorum.h"
 #include "cluster/cluster_semantic_survivor_close.h"
+#include "cluster/cluster_gcs_block.h"
 
 void __attribute__((weak))
 ExceptionalCondition(const char *condition pg_attribute_unused(),
@@ -35,6 +36,37 @@ ExceptionalCondition(const char *condition pg_attribute_unused(),
  * Dedicated trace tests override these defaults with the real collector. */
 bool cluster_update_trace_enabled __attribute__((weak)) = false;
 bool cluster_trace_tx_identity __attribute__((weak)) = false;
+#include "cluster/cluster_block_io_trace.h"
+bool cluster_trace_block_io __attribute__((weak)) = false;
+void __attribute__((weak))
+cluster_block_io_trace_acquire_source(const ResourceXDecodedCommon *request,
+	const ResourceXDecodedAcquireIntent *episode, int master, const char *phase,
+	ClusterPcmReadSourceKind kind, uint64 watermark, bool installed)
+{
+	if (cluster_trace_block_io) abort();
+}
+void __attribute__((weak))
+cluster_block_io_trace_acquire_ingress(const ResourceXDecodedFrame *frame)
+{
+	if (cluster_trace_block_io) abort();
+}
+void __attribute__((weak))
+cluster_block_io_trace_acquire_park(const ResourceXDecodedFrame *frame,
+	uint64 io_generation, bool content_busy)
+{
+	if (cluster_trace_block_io) abort();
+}
+
+/* A policy-only fixture has no active GCS acquire observation. Dedicated
+ * ingress fixtures provide the real process-local collector instead. */
+void __attribute__((weak))
+cluster_gcs_block_acquire_stale_observe(const char *name pg_attribute_unused(),
+	uint64 left pg_attribute_unused(), uint64 right pg_attribute_unused(), bool failed pg_attribute_unused())
+{
+	if (cluster_trace_tx_identity)
+		abort();
+}
+
 void __attribute__((weak))
 cluster_native_itl_trace_tt(ClusterNativeItlTraceKind kind pg_attribute_unused(),
 						  const ClusterCtrcTxnKeyV1 *key pg_attribute_unused(),
@@ -221,4 +253,13 @@ __attribute__((weak)) bool
 HeapTupleHeaderCommandIdIsAvailable(HeapTupleHeader tuple)
 {
 	abort();
+}
+
+#include "cluster/cluster_pcm_x_bufmgr.h"
+
+/* Fixtures without a buffer pool cannot prove an old mapping absent. */
+__attribute__((weak)) bool
+cluster_bufmgr_pcm_resident_mapping_absent(int32 buffer_id, const BufferTag *tag)
+{
+	return false;
 }

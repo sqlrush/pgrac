@@ -121,7 +121,7 @@ static bool deleting, updating, temp_locking, tuple_locking, chain_locking;
 static bool confirming, spec_aborting;
 static bool multi_inserting;
 static unsigned vm_locks;
-static unsigned vm_shares;
+static unsigned vm_shares, vm_status_reads;
 static bool vm_share_refused, vm_refresh_frozen, vm_exact_target;
 static unsigned vm_raw_reads;
 static int vm_refresh_invalid;
@@ -576,7 +576,17 @@ visibilitymap_get_status(Relation rel, BlockNumber heapblock, Buffer *buffer)
 #define HEAPBLK_TO_MAPBLOCK(x) ((x) / HEAPBLOCKS_PER_PAGE)
 #define HEAPBLK_TO_MAPBYTE(x) (((x) % HEAPBLOCKS_PER_PAGE) / 4)
 #define HEAPBLK_TO_OFFSET(x) (((x) % 4) * 2)
+#define visibilitymap_get_status_pinned fixture_vm_decode_pinned
+static bool visibilitymap_get_status_pinned(Relation rel, BlockNumber block, Buffer buffer, uint8 *status);
 #include "test_cluster_vm_pinned_status.inc"
+#undef visibilitymap_get_status_pinned
+
+bool
+visibilitymap_get_status_pinned(Relation rel, BlockNumber heap, Buffer buffer, uint8 *status)
+{
+	vm_status_reads++;
+	return fixture_vm_decode_pinned(rel, heap, buffer, status);
+}
 #define visibilitymap_clear_locked multi_actual_vm_clear
 #include "test_cluster_heap_multi_clear.inc"
 #undef visibilitymap_clear_locked
@@ -1565,11 +1575,12 @@ UT_TEST(test_vm_clear_skip_requires_qualified_current_observation)
 		vm_exact_target = true;
 		pages[1].data[SizeOfPageHeaderData]
 			= mode == 0 ? VISIBILITYMAP_VALID_BITS : VISIBILITYMAP_ALL_VISIBLE;
-		vm_locks = vm_shares = 0;
+		vm_locks = vm_shares = vm_status_reads = 0;
 		vm_share_refused = mode == 2;
 		vm_refresh_frozen = mode == 3;
 		UT_ASSERT_EQ(cluster_heap_lock_vm_needs_clear(&relation_data, blocks[0], 2), mode != 1);
-		UT_ASSERT_EQ(vm_shares, mode == 0 ? 0 : 1);
+		UT_ASSERT_EQ(vm_shares, 1);
+		UT_ASSERT_EQ(vm_status_reads, vm_share_refused ? 0 : 1);
 		UT_ASSERT_EQ(vm_locks, 0);
 		UT_ASSERT(!dirty[1]);
 	}
@@ -1612,6 +1623,8 @@ UT_TEST(test_actual_lock_capture_is_read_only_and_no_itl_locks_vm)
 			PGAlignedBlock before[4];
 
 			prepare_update(true, false, vm ? 1 : 0, true);
+			/* This fixture seeds the first VM byte's low pair. */
+			blocks[0] = 0;
 			if (vm == 2)
 				pages[1].data[SizeOfPageHeaderData] = VISIBILITYMAP_ALL_VISIBLE;
 			cluster_page_identity = identity;

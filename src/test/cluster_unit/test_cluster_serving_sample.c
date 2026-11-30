@@ -615,6 +615,19 @@ UT_TEST(startup_cf_wait_observes_peer_removal_in_the_storage_ring)
 	MyProc = NULL;
 }
 
+UT_TEST(serving_follows_monotonic_lease_across_wall_steps)
+{
+	sample_setup();
+	phase4_test_now += 90000000;
+	sample_mono_us++;
+	UT_ASSERT(cluster_serving_ready_is_current());
+	phase4_test_now -= 30000000;
+	sample_mono_us = 60999999;
+	UT_ASSERT(cluster_serving_ready_is_current());
+	sample_mono_us++;
+	UT_ASSERT(!cluster_serving_ready_is_current());
+}
+
 UT_TEST(deadline_projects_pending_through_real_formation_and_grd)
 {
 	ClusterQvotecAdmissionCheck check;
@@ -819,9 +832,10 @@ UT_TEST(checkpoint_prepare_waits_for_real_formation_lock_and_refuses_real_loss)
 int
 main(void)
 {
-	UT_PLAN(9);
+	UT_PLAN(10);
 	UT_RUN(startup_cf_wait_observes_peer_removal_in_the_storage_ring);
 	UT_RUN(startup_cf_checks_committed_peers_before_local_join_finishes);
+	UT_RUN(serving_follows_monotonic_lease_across_wall_steps);
 	UT_RUN(deadline_projects_pending_through_real_formation_and_grd);
 	UT_RUN(serving_deadline_preserves_binding_until_proven_loss_or_identity_drift);
 	UT_RUN(lock_entry_keeps_real_serving_deadline_pending);

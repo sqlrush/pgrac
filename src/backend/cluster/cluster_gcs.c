@@ -336,11 +336,18 @@ cluster_gcs_lookup_master(BufferTag tag)
 		int live[CLUSTER_MAX_NODES];
 		int live_count = 0;
 
-		for (i = 0; i < declared_count; i++)
-			if ((!cluster_shared_config || cluster_membership_is_member(declared[i]))
-				&& (declared[i] == cluster_node_id
-					|| cluster_cssd_get_peer_state(declared[i]) != CLUSTER_CSSD_PEER_DEAD))
+		for (i = 0; i < declared_count; i++) {
+			ClusterCssdPeerState state;
+
+			if (cluster_shared_config && !cluster_membership_is_member(declared[i]))
+				continue;
+			state = declared[i] == cluster_node_id ? CLUSTER_CSSD_PEER_ALIVE
+												  : cluster_cssd_get_peer_state(declared[i]);
+			if (state == CLUSTER_CSSD_PEER_UNKNOWN)
+				return -1; /* Cannot rehash over an incomplete survivor set. */
+			if (state != CLUSTER_CSSD_PEER_DEAD)
 				live[live_count++] = declared[i];
+		}
 		if (live_count >= 1)
 			master_node = live[h % (uint32)live_count];
 		else if (cluster_shared_config)

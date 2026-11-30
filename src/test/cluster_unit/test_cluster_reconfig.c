@@ -38,6 +38,14 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "utils/builtins.h"
+#include "storage/sinvaladt.h"
+#include "cluster/cluster_tt_status.h"
+#include "cluster/cluster_sinval.h"
+#include "cluster/cluster_lmon.h"
+#include "cluster/cluster_gcs_block.h"
+#include "cluster/cluster_epoch.h"
+#include "access/xlog.h"
 #include "cluster/cluster_wal_thread.h"
 
 
@@ -52,7 +60,6 @@
 #include "cluster/cluster_external_fence.h"
 #include "cluster/cluster_recovery_duty.h"
 #include "cluster/cluster_thread_recovery.h"
-#include "cluster/cluster_epoch.h"
 #include "cluster/cluster_qvotec.h"
 #include "cluster/cluster_ic.h"
 #include "cluster/cluster_ic_router.h"
@@ -933,10 +940,19 @@ cluster_injection_should_skip(const char *name pg_attribute_unused())
 
 /* GetCurrentTimestamp + GetXLogInsertRecPtr stubs. */
 #include "datatype/timestamp.h"
+static TimestampTz formation_wall_us = INT64_C(1700000000000000);
+static uint64 formation_mono_us = UINT64_C(70000000);
+
+uint64
+cluster_storage_quorum_now_us(void)
+{
+	return formation_mono_us;
+}
+
 TimestampTz
 GetCurrentTimestamp(void)
 {
-	return 1700000000000000LL;
+	return formation_wall_us;
 }
 #include "access/xlogdefs.h"
 XLogRecPtr
@@ -1080,8 +1096,7 @@ static ClusterFenceMarker ut_fence_async_marker;
 
 bool
 cluster_write_fence_submit_marker_async(ClusterMarkerAsync *a, const ClusterFenceMarker *m,
-										ClusterMarkerAsyncKind kind, int32 target_node,
-										TimestampTz now pg_attribute_unused())
+										ClusterMarkerAsyncKind kind, int32 target_node)
 {
 	ut_fence_async_submit_calls++;
 	if (m != NULL) {
@@ -1097,7 +1112,7 @@ cluster_write_fence_submit_marker_async(ClusterMarkerAsync *a, const ClusterFenc
 	return true;
 }
 ClusterMarkerPollResult
-cluster_write_fence_poll_marker_async(ClusterMarkerAsync *a, TimestampTz now pg_attribute_unused(),
+cluster_write_fence_poll_marker_async(ClusterMarkerAsync *a,
 									  uint32 *out_result, uint64 *out_elapsed_us)
 {
 	ut_fence_async_poll_calls++;
@@ -1991,6 +2006,14 @@ UT_TEST(test_reconfig_lmon_tick_dedups_same_event_id)
 	ut_declared_set[1] = true;
 	ut_peer_state[1] = CLUSTER_CSSD_PEER_DEAD;
 	ut_dead_generation = 1;
+
+	/* A third member with unavailable CSSD evidence prevents this
+	 * otherwise qualifying death from driving a partial survivor set. */
+	ut_declared_set[2] = true;
+	ut_peer_state[2] = CLUSTER_CSSD_PEER_UNKNOWN;
+	cluster_reconfig_lmon_tick();
+	UT_ASSERT_EQ(cluster_reconfig_get_apply_counter(), 0);
+	ut_peer_state[2] = CLUSTER_CSSD_PEER_ALIVE;
 
 	/* First tick: should fire (apply_counter 0 → 1). */
 	cluster_reconfig_lmon_tick();
@@ -4069,6 +4092,13 @@ UT_TEST(test_clean_leave_suppresses_late_joiner_classification_and_progress)
 		UT_ASSERT_EQ(ut_xid_stripe_join_progress_calls, 1);
 		UT_ASSERT(state->self_join_deadline_us != 0);
 		first_deadline = state->self_join_deadline_us;
+		UT_ASSERT_EQ(first_deadline, formation_mono_us
+					 + (uint64)cluster_join_convergence_timeout_ms * 1000);
+		formation_wall_us += INT64_C(86400000000);
+		cluster_reconfig_lmon_tick();
+		UT_ASSERT_EQ(state->self_join_failed, 0);
+		formation_wall_us -= INT64_C(172800000000);
+		cluster_reconfig_lmon_tick();
 		UT_ASSERT_EQ(state->self_join_failed, 0);
 
 		/* An already-classified joiner still must not drive a second
@@ -4076,7 +4106,7 @@ UT_TEST(test_clean_leave_suppresses_late_joiner_classification_and_progress)
 		 * absolute deadline remains armed and is never refreshed. */
 		ut_clean_leave_in_progress = true;
 		cluster_reconfig_lmon_tick();
-		UT_ASSERT_EQ(ut_xid_stripe_join_progress_calls, 1);
+		UT_ASSERT_EQ(ut_xid_stripe_join_progress_calls, 3);
 		UT_ASSERT_EQ(state->self_join_deadline_us, first_deadline);
 		UT_ASSERT_EQ(state->self_join_failed, 0);
 		fflush(stdout);
@@ -7093,7 +7123,7 @@ pre2_publish_disk_snapshot(void)
 {
 	ClusterReconfigState *state = (ClusterReconfigState *)reconfig_shmem_storage;
 	ClusterFormationDiskSnapshot snapshot = { 0 };
-	snapshot.sampled_at_us = (uint64)GetCurrentTimestamp();
+	snapshot.sampled_at_us = cluster_storage_quorum_now_us();
 	snapshot.self_incarnation = cluster_qvotec_get_self_incarnation();
 	snapshot.fence = ut_formation_authority;
 	snapshot.max_epoch = Max(snapshot.fence.marker.fence_epoch,
@@ -7233,6 +7263,29 @@ pre2_initial_restore(void)
 	ut_recovery_in_progress = false;
 	ut_authority_managed = false;
 	cluster_reconfig_test_reset_cold_formation();
+}
+
+UT_TEST(test_formation_snapshot_uses_observer_monotonic_time)
+{
+	ClusterFenceAuthorityProof proof;
+	uint64 start = formation_mono_us;
+	uint64 lease = (uint64)cluster_quorum_poll_interval_ms * 30000;
+	TimestampTz wall = formation_wall_us;
+
+	pre2_initial_fixture();
+	pre2_publish_disk_snapshot();
+	formation_wall_us += 30000000;
+	UT_ASSERT(cluster_reconfig_read_formation_fence_snapshot(&proof));
+	formation_wall_us -= 60000000;
+	formation_mono_us = start + lease - 1;
+	UT_ASSERT(cluster_reconfig_read_formation_fence_snapshot(&proof));
+	formation_mono_us++;
+	UT_ASSERT(!cluster_reconfig_read_formation_fence_snapshot(&proof));
+	formation_mono_us = 0;
+	UT_ASSERT(!cluster_reconfig_read_formation_fence_snapshot(&proof));
+	formation_mono_us = start;
+	formation_wall_us = wall;
+	pre2_initial_restore();
 }
 
 UT_TEST(test_pre2_published_fence_snapshot_is_readonly_and_bound_to_owner)
@@ -7399,8 +7452,9 @@ UT_TEST(test_pre2_restart_advances_past_persistent_fence)
 
 UT_TEST(test_pre2_unadmitted_lmon_never_reads_voting_disks)
 {
+	unsigned before;
 	(void)pre2_initial_fixture();
-	unsigned before = ut_formation_authority_reads;
+	before = ut_formation_authority_reads;
 	for (int i = 0; i < 6; ++i)
 		pre2_lmon_tick();
 	UT_ASSERT_EQ(ut_formation_authority_reads, before);
@@ -7885,6 +7939,7 @@ UT_TEST(test_pre2_cold_control_rejects_wrong_cohort)
 
 UT_TEST(test_pre2_cold_control_sparse_and_torn_observation)
 {
+	uint64 seq;
 	ClusterReconfigState *state = pre2_cold_fixture(0);
 	ClusterFormationCommitMarker marker = { 0 };
 	uint64 incs[CLUSTER_MAX_NODES] = { 0 };
@@ -7908,7 +7963,7 @@ UT_TEST(test_pre2_cold_control_sparse_and_torn_observation)
 	incs[5] = 77;
 	cluster_formation_marker_compute_crc(&marker);
 	cluster_reconfig_formation_qvotec_publish_observed(&marker, incs);
-	uint64 seq = pg_atomic_read_u64(&state->observed_formation_marker_seq);
+	seq = pg_atomic_read_u64(&state->observed_formation_marker_seq);
 	pg_atomic_write_u64(&state->observed_formation_marker_seq, seq + 1);
 	for (int i = 0; i < 3; ++i)
 		pre2_cold_tick();
@@ -8670,7 +8725,7 @@ UT_TEST(test_membership_cut_generation_uses_original_shmem_owner)
 int
 main(void)
 {
-	UT_PLAN(163);
+	UT_PLAN(164);
 	UT_RUN(test_stop_membership_terminal_peer_is_not_online_admission);
 	UT_RUN(test_stop_membership_preserves_all_nonliveness_requirements);
 	UT_RUN(test_stop_reconfig_shared_owners);
@@ -8857,6 +8912,7 @@ main(void)
 	UT_RUN(test_pre2_restart_window_reopen_keeps_one_generation_and_slow_peers);
 	UT_RUN(test_pre2_reboot_uses_new_incarnations_and_next_durable_generation);
 	UT_RUN(test_pre2_restart_snapshot_expiry_owner_drift_and_unknown_io_stay_closed);
+	UT_RUN(test_formation_snapshot_uses_observer_monotonic_time);
 	UT_RUN(test_pre2_published_fence_snapshot_is_readonly_and_bound_to_owner);
 	UT_RUN(test_pre2_control_keeps_disk_proof_refresh_until_startup_finishes);
 	UT_RUN(test_serving_formation_keeps_identity_when_storage_observation_moves);

@@ -247,6 +247,47 @@ UT_TEST(test_record_failure_is_atomic_and_retryable)
 	rf_page_online_plan_destroy_v1(&plan);
 }
 
+UT_TEST(test_large_relation_targets_keep_original_page_order)
+{
+	const uint32 blocks = 1024;
+	RfPageOnlinePlanV1 *plan = create_plan(1, 2 * blocks + 1);
+	FakeRecord record;
+	RfPageProofDetailV1 detail = RF_PAGE_PROOF_DETAIL_OK;
+	RfPageOnlineTargetViewV1 view;
+
+	for (uint32 i = 0; i < 2 * blocks && detail == RF_PAGE_PROOF_DETAIL_OK; i++) {
+		uint32 block = blocks - 1 - i % blocks;
+		bool anchor = i < blocks;
+		RfPageOnlineRecordIdentityV1 id;
+
+		init_record(&record, i + 1, i + 2, 1);
+		set_component(&record, 0, 10, block, anchor ? 1 : 2, anchor ? 2 : 3, anchor);
+		id = record_identity(&record);
+		detail = rf_page_online_plan_feed_record_v1(plan, &record.plan, &id);
+	}
+	UT_ASSERT_EQ(detail, RF_PAGE_PROOF_DETAIL_OK);
+	if (detail == RF_PAGE_PROOF_DETAIL_OK) {
+		UT_ASSERT_EQ(rf_page_online_plan_seal_v1(plan), RF_PAGE_PROOF_DETAIL_OK);
+		UT_ASSERT_EQ(rf_page_online_plan_target_count_v1(plan), blocks);
+		for (uint32 i = 0; i < blocks; i++) {
+			RfPageOnlineTargetViewV1 found;
+			RfPageIdentityV1 absent;
+
+			if (!rf_page_online_plan_target_v1(plan, i, &view)
+				|| view.page_identity.blockno != i || view.expected_result.mutation_token != 3
+				|| !rf_page_online_plan_find_target_v1(plan, &view.page_identity, &found)
+				|| found.canonical_page != view.canonical_page) {
+				UT_ASSERT(false);
+				break;
+			}
+			absent = view.page_identity;
+			absent.storage_uuid[1]++;
+			UT_ASSERT(!rf_page_online_plan_find_target_v1(plan, &absent, &found));
+		}
+	}
+	rf_page_online_plan_destroy_v1(&plan);
+}
+
 UT_TEST(test_first_delta_requires_full_anchor)
 {
 	RfPageOnlinePlanV1 *plan = create_plan(0x100, 0x200);
@@ -709,7 +750,8 @@ UT_TEST(test_full_source_binding_requires_exact_nonzero_writer_incarnation)
 int
 main(void)
 {
-	UT_PLAN(16);
+	UT_PLAN(17);
+	UT_RUN(test_large_relation_targets_keep_original_page_order);
 	UT_RUN(test_full_source_binding_requires_exact_nonzero_writer_incarnation);
 	UT_RUN(test_two_record_chain_builds_canonical_target);
 	UT_RUN(test_record_failure_is_atomic_and_retryable);

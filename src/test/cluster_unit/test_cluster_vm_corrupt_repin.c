@@ -109,6 +109,11 @@ corrupt_recent(RelFileLocator locator, ForkNumber fork, BlockNumber block, Buffe
 static void
 corrupt_lock(Buffer buffer, int mode)
 {
+	if (buffer == 1) {
+		UT_ASSERT_EQ(mode, BUFFER_LOCK_UNLOCK);
+		LockBuffer(buffer, mode);
+		return;
+	}
 	corrupt_no_vm_pin();
 	UT_ASSERT(buffer == 2 && mode == BUFFER_LOCK_SHARE && !corrupt_locked);
 	corrupt_locked = true;

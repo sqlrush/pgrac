@@ -1079,7 +1079,7 @@ lmd_is_deadlock_coordinator(void)
 		if (i == self)
 			continue;
 		st = cluster_cssd_get_peer_state(i);
-		if (st == CLUSTER_CSSD_PEER_SUSPECTED)
+		if (st == CLUSTER_CSSD_PEER_SUSPECTED || st == CLUSTER_CSSD_PEER_UNKNOWN)
 			return false; /* membership in flux — fail-closed, skip this tick */
 		if (st == CLUSTER_CSSD_PEER_ALIVE && i < lowest_alive)
 			lowest_alive = i;

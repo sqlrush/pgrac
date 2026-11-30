@@ -16,6 +16,9 @@
 #include "access/xloginsert.h"
 #include "catalog/pg_type.h"
 #include "catalog/storage_xlog.h"
+#ifdef USE_PGRAC_CLUSTER
+#include "cluster/cluster_pcm_lock.h"
+#endif
 #include "funcapi.h"
 #include "miscadmin.h"
 #include "storage/bufmgr.h"
@@ -623,6 +626,9 @@ collect_corrupt_items(Oid relid, bool all_visible, bool all_frozen)
 		bool		check_visible;
 		Buffer		recent_vm = InvalidBuffer;
 		BlockNumber vmblock = InvalidBlockNumber;
+#ifdef USE_PGRAC_CLUSTER
+		bool		lock_vm;
+#endif
 		Buffer		buffer;
 		Page		page;
 		OffsetNumber offnum,
@@ -676,10 +682,25 @@ retry_visibility:
 		 * The visibility map bits might have changed while we were acquiring
 		 * the page lock.  Recheck to avoid returning spurious results.
 		 */
+#ifdef USE_PGRAC_CLUSTER
+		/* On a closed barrier, drop the heap lock before requalifying the VM. */
+		lock_vm = !BufferIsLocal(vmbuffer) && cluster_pcm_is_active();
+		if (lock_vm && !ClusterLockBufferShareBarrierAware(vmbuffer))
+		{
+			UnlockReleaseBuffer(buffer);
+			ReleaseBuffer(vmbuffer);
+			vmbuffer = InvalidBuffer;
+			goto retry_visibility;
+		}
+#endif
 		if (check_frozen && !VM_ALL_FROZEN(rel, blkno, &vmbuffer))
 			check_frozen = false;
 		if (check_visible && !VM_ALL_VISIBLE(rel, blkno, &vmbuffer))
 			check_visible = false;
+#ifdef USE_PGRAC_CLUSTER
+		if (lock_vm)
+			LockBuffer(vmbuffer, BUFFER_LOCK_UNLOCK);
+#endif
 
 		/* The copied raw bits suffice for the remaining diagnostic checks. */
 		if (shared_vm && BufferIsValid(vmbuffer))

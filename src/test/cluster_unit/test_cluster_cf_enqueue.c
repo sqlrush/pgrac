@@ -767,6 +767,12 @@ GetCurrentTimestamp(void)
 /* ======================================================================
  * U1 -- CF resid encoding
  * ====================================================================== */
+/* Embedded owners schedule a subset of these cases. */
+#ifdef PGRAC_CONTROL_CF_EMBEDDED
+#pragma push_macro("UT_TEST")
+#undef UT_TEST
+#define UT_TEST(name) static void pg_attribute_unused() name(void)
+#endif
 UT_TEST(test_cf_resid_encode)
 {
 	ClusterResId r;
@@ -1714,6 +1720,10 @@ UT_TEST(auxiliary_poll_retires_without_sleeping_or_dropping_live_cf)
 	MyBackendType = saved_type;
 	cluster_shared_config = false;
 }
+
+#ifdef PGRAC_CONTROL_CF_EMBEDDED
+#pragma pop_macro("UT_TEST")
+#endif
 
 #ifndef PGRAC_CONTROL_CF_EMBEDDED
 UT_TEST(shared_cf_service_acquisition_keeps_one_identity_across_ticks)

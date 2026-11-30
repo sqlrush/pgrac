@@ -40,6 +40,17 @@ int NBuffers = 1, NLocBuffer, wal_level = WAL_LEVEL_REPLICA;
 char *BufferBlocks;
 Block *LocalBufferBlockPointers;
 
+/* This layout-only harness has no shared-cache instance. */
+#include "cluster/cluster_conf.h"
+#include "storage/buf_internals.h"
+ClusterConf *ClusterConfShmem;
+int cluster_pcm_grd_max_entries;
+bool cluster_recmerge_window_active, cluster_shared_catalog;
+BufferDescPadded *BufferDescriptors;
+bool LWLockAcquire(LWLock *lock pg_attribute_unused(), LWLockMode mode pg_attribute_unused()) { abort(); }
+bool LWLockHeldByMe(LWLock *lock pg_attribute_unused()) { abort(); }
+void LWLockRelease(LWLock *lock pg_attribute_unused()) { abort(); }
+
 static PGAlignedBlock image, before;
 static RelationData relation;
 static FormData_pg_class relform;

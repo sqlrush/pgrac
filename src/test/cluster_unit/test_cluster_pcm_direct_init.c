@@ -185,6 +185,63 @@ expect_valid_round_trip(ClusterPcmDirectInitKind kind)
 				 CLUSTER_PCM_OWN_OK);
 }
 
+UT_TEST(test_resident_vm_init_requires_pin_and_coherent_prior_image)
+{
+	ClusterPcmDirectInitSnapshot s = make_snapshot(CLUSTER_PCM_DIRECT_INIT_VM);
+
+	s.pcm_state = PCM_STATE_S;
+	s.buffer_type = BUF_TYPE_SCUR;
+	UT_ASSERT(cluster_pcm_direct_init_resident_vm(CLUSTER_PCM_DIRECT_INIT_VM, &s));
+	s.buffer_type = BUF_TYPE_XCUR;
+	UT_ASSERT(!cluster_pcm_direct_init_resident_vm(CLUSTER_PCM_DIRECT_INIT_VM, &s));
+	s.pcm_state = PCM_STATE_N;
+	UT_ASSERT(!cluster_pcm_direct_init_resident_vm(CLUSTER_PCM_DIRECT_INIT_VM, &s));
+	s.buffer_type = BUF_TYPE_PI;
+	UT_ASSERT(cluster_pcm_direct_init_resident_vm(CLUSTER_PCM_DIRECT_INIT_VM, &s));
+	s.flags = PCM_OWN_FLAG_REVOKING | PCM_OWN_FLAG_GRANT_PENDING;
+	UT_ASSERT(!cluster_pcm_direct_init_resident_vm(CLUSTER_PCM_DIRECT_INIT_VM, &s));
+	s.flags = 0;
+	s.private_refcount = 0;
+	UT_ASSERT(!cluster_pcm_direct_init_resident_vm(CLUSTER_PCM_DIRECT_INIT_VM, &s));
+	s.private_refcount = 1;
+	UT_ASSERT(!cluster_pcm_direct_init_resident_vm(CLUSTER_PCM_DIRECT_INIT_FSM, &s));
+	s.tag.forkNum = MAIN_FORKNUM;
+	UT_ASSERT(!cluster_pcm_direct_init_resident_vm(CLUSTER_PCM_DIRECT_INIT_VM, &s));
+}
+
+static void
+check_reserved_resident_vm(uint32 flag)
+{
+	ClusterPcmDirectInitSnapshot s = make_snapshot(CLUSTER_PCM_DIRECT_INIT_VM);
+	const struct { uint8 state; uint8 type; } resident[] = {
+		{PCM_STATE_S, BUF_TYPE_SCUR},
+		{PCM_STATE_X, BUF_TYPE_XCUR}, {PCM_STATE_N, BUF_TYPE_PI}
+	};
+
+	for (size_t i = 0; i < lengthof(resident); i++) {
+		s.pcm_state = resident[i].state;
+		s.buffer_type = resident[i].type;
+		s.flags = flag;
+		s.reservation_token = 4;
+		s.page_is_new = true;
+		UT_ASSERT(cluster_pcm_direct_init_resident_vm(CLUSTER_PCM_DIRECT_INIT_VM, &s));
+		s.page_is_new = false;
+		UT_ASSERT(cluster_pcm_direct_init_resident_vm(CLUSTER_PCM_DIRECT_INIT_VM, &s));
+		s.reservation_token = 0;
+		UT_ASSERT(!cluster_pcm_direct_init_resident_vm(CLUSTER_PCM_DIRECT_INIT_VM, &s));
+	}
+}
+
+UT_TEST(test_resident_vm_init_joins_pending_grant)
+{
+	check_reserved_resident_vm(PCM_OWN_FLAG_GRANT_PENDING);
+}
+
+UT_TEST(test_resident_vm_init_waits_for_revoke)
+{
+	check_reserved_resident_vm(PCM_OWN_FLAG_REVOKING);
+}
+
 UT_TEST(test_valid_read_miss_proof)
 {
 	expect_valid_round_trip(CLUSTER_PCM_DIRECT_INIT_READ_MISS);
@@ -603,7 +660,7 @@ UT_TEST(test_aux_pending_direct_init_joins_exact_round_without_second_proof)
 	const char *aux_end;
 	static const char *const aux_order[] = { "LockBufferForAuxiliaryPageInit(",
 											 "cluster_bufmgr_pcm_arm_direct_init(",
-											 "CLUSTER_BUFMGR_PCM_DIRECT_INIT_CACHED_X",
+											 "CLUSTER_BUFMGR_PCM_DIRECT_INIT_ORDINARY_X",
 											 "cluster_bufmgr_pcm_join_aux_direct_init_exact(",
 											 "continue;",
 											 "cluster_bufmgr_pcm_gate_direct_init(" };
@@ -651,29 +708,84 @@ UT_TEST(test_aux_pending_direct_init_joins_exact_round_without_second_proof)
 UT_TEST(test_valid_n_s_x_without_proof_uses_target_or_s_reservation)
 {
 	char *source = read_source(BUFMGR_SOURCE_PATH);
-	static const char *const order[] = { "if (pcm_mode == PCM_LOCK_MODE_X)",
-										 "cluster_bufmgr_pcm_x_writer_prepare_target(",
-										 "else",
-										 "cluster_bufmgr_pcm_begin_grant_reservation_wait(",
-										 "cluster_bufmgr_pcm_acquire_shared_owned(",
-										 "buf, &pcm_pending_base, pcm_pending_token" };
-	static const char *const owner[]
-		= { "cluster_bufmgr_pcm_acquire_shared_owned(",
-			"PG_TRY();",
+	char *caller;
+	char *shared;
+	char *error;
+	char *owner;
+	char *abort_owner;
+	static const char *const order[]
+		= { "if (pcm_mode == PCM_LOCK_MODE_X)",
+			"cluster_bufmgr_pcm_x_writer_prepare_target(",
+			"LWLockAcquire(",
+			"BufferDescriptorGetContentLock(buf), LW_EXCLUSIVE)",
+			"cluster_bufmgr_pcm_x_writer_activate(",
+			"else if (!cluster_bufmgr_pcm_lock_shared(buf, pcm_barrier_refused))" };
+	static const char *const resident[]
+		= { "read->owner = CurrentResourceOwner",
+			"cluster_bufmgr_first_fill_local_owner(read)",
+			"PG_ENSURE_ERROR_CLEANUP(cluster_bufmgr_first_fill_error, PointerGetDatum(read))",
+			"cluster_bufmgr_pcm_begin_grant_reservation_wait(buf, PCM_LOCK_MODE_S,",
+			"&read->base, &read->token, &covered, barrier_refused)",
+			"read->pending = !covered",
+			"if (!covered)",
+			"cluster_gcs_block_resident_read_begin(buf, &read->base, read->token, &read->request)",
+			"cluster_gcs_block_first_fill_wait(&read->request)",
+			"cluster_bufmgr_pcm_own_acquire_claim_exact(",
+			"cluster_bufmgr_pcm_own_acquire_stage_begin_exact(",
+			"read->delegated = true",
+			"cluster_bufmgr_pcm_own_acquire_fill_resident_exact(",
+			"cluster_bufmgr_first_fill_cleanup(buf, read)",
+			"read->pending = false",
+			"cluster_gcs_block_first_fill_end(&read->request)",
+			"LWLockAcquire(BufferDescriptorGetContentLock(buf), LW_SHARED)",
+			"cluster_bufmgr_pcm_own_snapshot(buf, &live)",
+			"BM_IO_ERROR",
+			"cluster_pcm_x_cached_cover_reverify_accepts(PCM_STATE_S,",
+			"locked = true",
+			"PG_END_ENSURE_ERROR_CLEANUP(cluster_bufmgr_first_fill_error, PointerGetDatum(read))" };
+	static const char *const legacy_owner[]
+		= { "PG_TRY();",
 			"cluster_pcm_lock_acquire_buffer(buf, PCM_LOCK_MODE_S, retry_denied)",
 			"PG_CATCH();",
-			"LockBufHdr(buf)",
-			"BM_IO_IN_PROGRESS",
-			"cluster_pcm_own_reservation_abort_exact(",
-			"UnlockBufHdr(buf, state)",
+			"cluster_bufmgr_pcm_abort_shared_owned(buf, base, reservation_token, source)",
 			"PG_RE_THROW();" };
+	static const char *const exact_abort[]
+		= { "LockBufHdr(buf)",
+			"BM_IO_IN_PROGRESS",
+			"BufferTagsEqual(&buf->tag, &base->tag)",
+			"cluster_pcm_own_gen_get(buf->buf_id) == base->generation",
+			"cluster_pcm_own_reservation_token_get(buf->buf_id) == token",
+			"cluster_pcm_own_writer_activation_token_get(buf->buf_id) == 0",
+			"cluster_pcm_own_delivery_attempt_get(buf->buf_id) == 0",
+			"cluster_pcm_own_reservation_abort_exact(",
+			"UnlockBufHdr(buf, state)" };
 
-	UT_ASSERT(source != NULL);
-	if (source != NULL) {
-		assert_ordered(source, order, lengthof(order));
-		assert_ordered(source, owner, lengthof(owner));
-		free(source);
+	if (source == NULL)
+		return;
+	caller = source_function(source, "\nLockBufferInternal_trace_impl(");
+	shared = source_function(source, "\ncluster_bufmgr_pcm_lock_shared(");
+	error = source_function(source, "\ncluster_bufmgr_first_fill_error(");
+	owner = source_function(source, "\ncluster_bufmgr_pcm_acquire_shared_owned(");
+	abort_owner = source_function(source, "\ncluster_bufmgr_pcm_abort_shared_owned(");
+	if (caller != NULL)
+		assert_ordered(caller, order, lengthof(order));
+	if (shared != NULL) {
+		assert_ordered(shared, resident, lengthof(resident));
+		UT_ASSERT_EQ(count_occurrences(shared, "cluster_gcs_block_resident_read_begin("), 1);
+		UT_ASSERT_EQ(count_occurrences(shared, "cluster_gcs_block_first_fill_wait("), 1);
 	}
+	if (error != NULL)
+		UT_ASSERT(strstr(error, "cluster_bufmgr_first_fill_cleanup(read->buf, read)") != NULL);
+	if (owner != NULL)
+		assert_ordered(owner, legacy_owner, lengthof(legacy_owner));
+	if (abort_owner != NULL)
+		assert_ordered(abort_owner, exact_abort, lengthof(exact_abort));
+	free(abort_owner);
+	free(owner);
+	free(error);
+	free(shared);
+	free(caller);
+	free(source);
 }
 
 UT_TEST(test_direct_init_one_shot_image_cannot_return_without_x)
@@ -897,7 +1009,7 @@ UT_TEST(test_vm_fsm_resource_x_wait_releases_and_exactly_repins)
 			"cluster_bufmgr_pcm_x_writer_prepare_target(",
 			"cluster_bufmgr_pcm_aux_pin_handoff_finish_exact(", "LWLockAcquire(" };
 	static const char *const direct_order[]
-		= { "aux_pin_required = kind == CLUSTER_PCM_DIRECT_INIT_VM",
+		= { "aux_pin_required = cluster_pcm_x_revoke_finish_mode(&buf->tag, 0) == CLUSTER_PCM_X_REVOKE_FINISH_DROP",
 			"cluster_pcm_own_reservation_begin_exact(",
 			"if (aux_pin_required\n\t\t&& !cluster_bufmgr_pcm_aux_pin_handoff_begin(",
 			"cluster_gcs_resource_x_target_direct_init_acquire_exact(",
@@ -1276,12 +1388,7 @@ UT_TEST(test_aux_repin_replacement_restarts_from_fresh_relation_ref)
 	}
 }
 
-/* Ordinary VM writers use the same deliberate pinless Resource-X interval as
- * direct-init.  A descriptor replacement is therefore a caller-owned retry,
- * not a cluster-wide gate failure and not a client ERROR.  The barrier-aware
- * wrapper must expose replacement separately, and heapam must invalidate the
- * stale numeric Buffer before returning to its existing relation-level repin
- * and requalification paths. */
+/* Preserve the wrapper's replacement channel for DROP callers. */
 UT_TEST(test_ordinary_aux_repin_replacement_reaches_heap_retry)
 {
 	char *bufmgr = read_source(BUFMGR_SOURCE_PATH);
@@ -1417,7 +1524,10 @@ UT_TEST(test_temp_lock_releases_vm_before_nested_work_and_requalifies)
 int
 main(void)
 {
-	UT_PLAN(33);
+	UT_PLAN(36);
+	UT_RUN(test_resident_vm_init_joins_pending_grant);
+	UT_RUN(test_resident_vm_init_waits_for_revoke);
+	UT_RUN(test_resident_vm_init_requires_pin_and_coherent_prior_image);
 	UT_RUN(test_valid_read_miss_proof);
 	UT_RUN(test_valid_extend_proof);
 	UT_RUN(test_valid_vm_and_fsm_proofs);

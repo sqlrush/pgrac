@@ -86,6 +86,7 @@ inputs_stop_module(ClusterNormalStopModuleObservation *out)
 
 /* Whole production shared type and quiescence function, not a fake flag. */
 static struct WritebackShared *wb_shared;
+#include "cluster/cluster_pcm_lock.h"
 #include "test_cluster_wal_inputs_job_quiesce.inc"
 static WritebackShared service_writeback;
 

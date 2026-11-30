@@ -45,18 +45,25 @@ class LocalQuorum:
         self.tag = 'bq' + hashlib.sha256(str(self.root).encode()).hexdigest()[:8]
         self.name = 'p3b_' + self.tag
         self.nodes, self.processes, self.loops = [], [], []
+        self.host_links = []
         self.bridge_created = False
         self.owned_root = False
         self.lock = None
         self.env = dict(os.environ, LD_LIBRARY_PATH=str(native_library_dir(self.vendor)),
                         PATH=f'{self.vendor}/usr/sbin:{self.vendor}/usr/bin:' + os.environ['PATH'])
 
-    def run(self, argv, check=True, **kwargs):
+    def run(self, argv, check=True, *, on_success=None, best_effort_log=False, **kwargs):
         result = subprocess.run([str(a) for a in argv], text=True, capture_output=True,
                                 timeout=kwargs.pop('timeout', 30), env=self.env, **kwargs)
-        with (self.root/'commands.jsonl').open('a') as log:
-            log.write(json.dumps(dict(argv=[str(a) for a in argv], rc=result.returncode,
-                                      stdout=result.stdout, stderr=result.stderr)) + '\n')
+        if result.returncode == 0 and on_success is not None:
+            on_success(result)
+        try:
+            with (self.root/'commands.jsonl').open('a') as log:
+                log.write(json.dumps(dict(argv=[str(a) for a in argv], rc=result.returncode,
+                                          stdout=result.stdout, stderr=result.stderr)) + '\n')
+        except OSError:
+            if not best_effort_log:
+                raise
         if check and result.returncode:
             raise RuntimeError(f'{argv[0]} rc={result.returncode}: {result.stderr or result.stdout}')
         return result
@@ -84,8 +91,8 @@ class LocalQuorum:
         os.chown(self.root, self.uid, self.gid)
         self.lock = open('/run/lock/pgrac-local-quorum.lock', 'a')
         fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        self.run(['ip', 'link', 'add', self.tag, 'type', 'bridge'])
-        self.bridge_created = True
+        self.run(['ip', 'link', 'add', self.tag, 'type', 'bridge'],
+                 on_success=lambda _: setattr(self, 'bridge_created', True))
         self.run(['ip', 'addr', 'add', '10.231.109.254/24', 'dev', self.tag])
         self.run(['ip', 'link', 'set', self.tag, 'up'])
         # Empty mount points in this development VM, never system configuration.
@@ -109,7 +116,8 @@ class LocalQuorum:
                          address=f'10.231.109.{index+1}', root=str(node))
             self.nodes.append(entry)
             link, peer = f'{self.tag}{index}', f'{self.tag}p{index}'
-            self.run(['ip', 'link', 'add', link, 'type', 'veth', 'peer', 'name', peer])
+            self.run(['ip', 'link', 'add', link, 'type', 'veth', 'peer', 'name', peer],
+                     on_success=lambda _: self.host_links.append(link))
             self.run(['ip', 'link', 'set', peer, 'netns', str(pid)])
             self.run(['ip', 'link', 'set', link, 'master', self.tag])
             self.run(['ip', 'link', 'set', link, 'up'])
@@ -186,8 +194,14 @@ class LocalQuorum:
     def attach_vote(self, image):
         # Caller just created and verified the image using the native formatter.
         # losetup selects an unused handle; never operate on a supplied old device.
-        loop = self.run(['losetup', '--find', '--show', '--direct-io=on', str(image)]).stdout.strip()
-        self.loops.append(loop)
+        def remember_loop(result):
+            device = result.stdout.strip()
+            if not device:
+                raise RuntimeError('losetup returned no device')
+            self.loops.append(device)
+
+        loop = self.run(['losetup', '--find', '--show', '--direct-io=on', str(image)],
+                        on_success=remember_loop).stdout.strip()
         os.chown(loop, self.uid, self.gid)
         os.chmod(loop, 0o600)
         self.save()
@@ -195,13 +209,21 @@ class LocalQuorum:
 
     def save(self):
         (self.root/'handles.json').write_text(json.dumps(dict(
-            bridge=self.tag, name=self.name, nodes=self.nodes, loops=self.loops,
+            bridge=self.tag, pending_host_links=self.host_links, name=self.name, nodes=self.nodes, loops=self.loops,
             vendor=str(self.vendor), count=self.count, uid=self.uid, gid=self.gid,
             processes=[p.pid for p in self.processes]), indent=2)+'\n')
 
     def stop(self):
         if not self.owned_root:
             return
+        try:
+            self._stop_owned()
+        finally:
+            if self.lock:
+                self.lock.close()
+                self.lock = None
+
+    def _stop_owned(self):
         # Databases must have been stopped by the caller before these services.
         errors = []
         for process in reversed(self.processes):
@@ -217,19 +239,33 @@ class LocalQuorum:
                 process.wait(timeout=5)
             except Exception as error:
                 errors.append(f'process {process.pid}: {error}')
-        for loop in reversed(self.loops):
+        for loop in reversed(self.loops.copy()):
             try:
-                self.run(['losetup', '-d', loop])
+                self.run(['losetup', '-d', loop], best_effort_log=True)
+                self.loops.remove(loop)
             except Exception as error:
                 errors.append(f'{loop}: {error}')
+        # A failed namespace move leaves both ends on the host, unattached to
+        # the bridge. Deleting the recorded host end also removes its peer.
+        for link in reversed(self.host_links.copy()):
+            try:
+                result = self.run(['ip', '-j', 'link', 'show', 'type', 'veth'], best_effort_log=True)
+                current = json.loads(result.stdout)
+                if any(item['ifname'] == link for item in current):
+                    self.run(['ip', 'link', 'del', link], best_effort_log=True)
+                self.host_links.remove(link)
+            except Exception as error:
+                errors.append(f'{link}: {error}')
         if self.bridge_created:
             try:
-                self.run(['ip', 'link', 'del', self.tag])
+                self.run(['ip', 'link', 'del', self.tag], best_effort_log=True)
+                self.bridge_created = False
             except Exception as error:
                 errors.append(f'{self.tag}: {error}')
-        self.save()
-        if self.lock:
-            self.lock.close()
+        try:
+            self.save()
+        except Exception as error:
+            errors.append(f'handles.json: {error}')
         if errors:
             raise RuntimeError('; '.join(errors))
 

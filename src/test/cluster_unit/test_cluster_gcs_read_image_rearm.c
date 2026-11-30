@@ -103,6 +103,16 @@ void cluster_shmem_register_region(const ClusterShmemRegion *region pg_attribute
 void perform_spin_delay(SpinDelayStatus *status pg_attribute_unused()) { abort(); }
 void finish_spin_delay(SpinDelayStatus *status pg_attribute_unused()) {}
 
+#include "utils/resowner_private.h"
+
+/* The retry fixture has a completed read image and owns no input I/O. */
+ResourceOwner CurrentResourceOwner;
+bool
+ResourceOwnerHasBufferIO(ResourceOwner owner pg_attribute_unused(), Buffer buffer pg_attribute_unused())
+{
+	return false;
+}
+
 #include "test_cluster_pcm_snapshot_owner.inc"
 #define GetBufferDescriptor(id) ((void)(id), &fixture_buffer)
 #include "test_cluster_gcs_read_rearm_owner.inc"

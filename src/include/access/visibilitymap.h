@@ -29,6 +29,10 @@
 /* PGRAC: policy only; raw VM bits retain their original diagnostic meaning. */
 extern bool cluster_heap_maintenance_restricted(Relation rel);
 
+/* Map a heap block to its VM block without looking at page bytes. */
+#define VISIBILITYMAP_BLOCK_FOR_HEAP(block) \
+	((block) / ((BLCKSZ - MAXALIGN(SizeOfPageHeaderData)) * (BITS_PER_BYTE / BITS_PER_HEAPBLOCK)))
+
 /* Macros for visibilitymap test */
 #define VM_ALL_VISIBLE(r, b, v) \
 	((visibilitymap_get_status((r), (b), (v)) & VISIBILITYMAP_ALL_VISIBLE) != 0)

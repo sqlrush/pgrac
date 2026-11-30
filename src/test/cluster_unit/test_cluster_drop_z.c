@@ -142,6 +142,12 @@ z_release_ax(void)
 		shared_send_tick();
 }
 
+/* Embedded owners schedule a subset of these cases. */
+#ifdef Z_DROP_NO_MAIN
+#pragma push_macro("UT_TEST")
+#undef UT_TEST
+#define UT_TEST(name) static void pg_attribute_unused() name(void)
+#endif
 UT_TEST(test_z_partial_local_progress_is_visible_without_provider_effects)
 {
 	if (!z_setup(false)) return;
@@ -277,6 +283,10 @@ UT_TEST(test_z_pending_observation_binds_original_context_and_local_prefix)
 	UT_ASSERT(!trace.io_attempted);
 	UT_ASSERT_EQ(trace.io_error, 0);
 }
+
+#ifdef Z_DROP_NO_MAIN
+#pragma pop_macro("UT_TEST")
+#endif
 
 #ifndef Z_DROP_NO_MAIN
 int

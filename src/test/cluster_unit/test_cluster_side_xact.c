@@ -5433,9 +5433,7 @@ UT_TEST(test_cold_stats_rejects_unknown_kinds_and_malformed_complete_batch)
 	}
 }
 
-/* Compare recovery and inspection storage for identical records. Inspection
- * never allocates a native replay copy; recovery must reserve the maximum
- * simultaneous copy in addition to the same owned records and page scratch. */
+/* Exercise cache replay with a complete retained WAL prefix. */
 static RfSideOnlinePlanV1 *
 cold_cache_budget_plan(Size budget, bool inspect, uint32 commits, RfPageProofDetailV1 *last_feed)
 {
@@ -5487,6 +5485,25 @@ cold_cache_budget_plan(Size budget, bool inspect, uint32 commits, RfPageProofDet
 	return plan;
 }
 
+/* Measure the recovery layout with its first operation and no replay copy.
+ * Small payloads share one page of storage; PI uses its own indexed layout. */
+static Size
+cold_cache_recovery_storage(void)
+{
+	RfPageProofDetailV1 detail;
+	RfSideOnlinePlanV1 *plan = cold_cache_budget_plan(0, false, 0, &detail);
+	RfSideOnlineOperationV1 header = {0};
+	Size used;
+
+	UT_ASSERT_EQ(rf_side_online_plan_seal_v1(plan), RF_PAGE_PROOF_DETAIL_OK);
+	UT_ASSERT(rf_side_online_plan_operation_v1(plan, 0, &header));
+	used = RF_SIDE_ONLINE_PLAN_MAX_BYTES - rf_side_online_plan_scratch_available_v1(plan);
+	if (header.owned_payload_length == 0)
+		used += BLCKSZ;
+	rf_side_online_plan_destroy_v1(&plan);
+	return used;
+}
+
 UT_TEST(test_cold_cache_payload_copy_is_reserved_once_at_maximum)
 {
 	for (uint32 count = 1; count <= 3; count++) {
@@ -5506,7 +5523,7 @@ UT_TEST(test_cold_cache_payload_copy_is_reserved_once_at_maximum)
 			UT_ASSERT(rf_side_online_plan_operation_v1(replay, i, &op));
 			maximum = Max(maximum, op.owned_payload_length);
 		}
-		UT_ASSERT_EQ(rf_side_online_plan_scratch_available_v1(inspect)
+		UT_ASSERT_EQ(RF_SIDE_ONLINE_PLAN_MAX_BYTES - cold_cache_recovery_storage()
 						 - rf_side_online_plan_scratch_available_v1(replay),
 					 maximum);
 		rf_side_online_plan_destroy_v1(&replay);
@@ -5526,7 +5543,7 @@ UT_TEST(test_cold_cache_budget_refuses_before_header_preparation)
 	UT_ASSERT_EQ(detail, RF_PAGE_PROOF_DETAIL_OK);
 	UT_ASSERT_EQ(rf_side_online_plan_seal_v1(inspect), RF_PAGE_PROOF_DETAIL_OK);
 	UT_ASSERT(rf_side_online_plan_operation_v1(inspect, 1, &op));
-	stored = RF_SIDE_ONLINE_PLAN_MAX_BYTES - rf_side_online_plan_scratch_available_v1(inspect);
+	stored = cold_cache_recovery_storage();
 	copy = op.owned_payload_length;
 	rf_side_online_plan_destroy_v1(&inspect);
 	cluster_undo_segment_make_header_bytes(513, 3, base.data);
@@ -7335,7 +7352,7 @@ UT_TEST(test_cold_assignment_shape_wrap_alignment_and_budget)
 	UT_ASSERT_EQ(detail, RF_PAGE_PROOF_DETAIL_OK);
 	UT_ASSERT(rf_side_online_plan_operation_v1(inspect, 0, &op));
 	copy = op.owned_payload_length;
-	stored = RF_SIDE_ONLINE_PLAN_MAX_BYTES - rf_side_online_plan_scratch_available_v1(inspect);
+	stored = cold_cache_recovery_storage();
 	UT_ASSERT(
 		rf_side_online_production_owner_init_v1(&owner, &owner, control_authority_fresh, 19, true));
 	UT_ASSERT_EQ(rf_side_online_production_apply_v1(inspect, &owner),
@@ -7521,14 +7538,14 @@ UT_TEST(test_cold_standalone_cache_reserves_one_copy_and_keeps_pi_nonexecuting)
 	UT_ASSERT_EQ(detail, RF_PAGE_PROOF_DETAIL_OK);
 	UT_ASSERT(rf_side_online_plan_operation_v1(inspect, 0, &op));
 	copy = op.owned_payload_length;
-	stored = RF_SIDE_ONLINE_PLAN_MAX_BYTES - rf_side_online_plan_scratch_available_v1(inspect);
+	stored = cold_cache_recovery_storage();
 	UT_ASSERT(
 		rf_side_online_production_owner_init_v1(&owner, &owner, control_authority_fresh, 19, true));
 	UT_ASSERT_EQ(rf_side_online_production_apply_v1(inspect, &owner),
 				 RF_PAGE_PROOF_DETAIL_INVALID_ARGUMENT);
 	replay = cold_standalone_cache_budget_plan(0, false, 0, &detail);
 	UT_ASSERT_EQ(detail, RF_PAGE_PROOF_DETAIL_OK);
-	UT_ASSERT_EQ(rf_side_online_plan_scratch_available_v1(inspect)
+	UT_ASSERT_EQ(RF_SIDE_ONLINE_PLAN_MAX_BYTES - cold_cache_recovery_storage()
 					 - rf_side_online_plan_scratch_available_v1(replay),
 				 copy);
 	rf_side_online_plan_destroy_v1(&replay);

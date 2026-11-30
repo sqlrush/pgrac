@@ -210,6 +210,12 @@ foundation_finish(ClusterWalInputsJobV1 **job)
 	UT_ASSERT(*job == NULL);
 }
 
+/* Embedded owners schedule a subset of these cases. */
+#ifdef PGRAC_WAL_INPUTS_JOB_EMBEDDED
+#pragma push_macro("UT_TEST")
+#undef UT_TEST
+#define UT_TEST(name) static void pg_attribute_unused() name(void)
+#endif
 UT_TEST(job_layout_and_original_context_are_bounded)
 {
 	ClusterWalInputsJobV1 *job;
@@ -625,6 +631,10 @@ UT_TEST(job_exit_callback_preserves_exact_identity_and_pending_debt)
 	}
 	foundation_end();
 }
+
+#ifdef PGRAC_WAL_INPUTS_JOB_EMBEDDED
+#pragma pop_macro("UT_TEST")
+#endif
 
 #ifndef PGRAC_WAL_INPUTS_JOB_EMBEDDED
 int

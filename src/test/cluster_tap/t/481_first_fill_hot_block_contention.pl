@@ -15,9 +15,11 @@ END
 {
 	if (defined($cluster) && !$stop_attempted)
 	{
+		my $status = $?;
 		$stop_attempted = 1;
-		eval { $cluster->stop_cluster; 1 }
-		  or diag("original failure-path normal stop failed: $@");
+		my $stopped = eval { $cluster->stop_cluster; 1 };
+		diag("original failure-path normal stop failed: $@") unless $stopped;
+		$? = $status || ($stopped ? 0 : 1);
 	}
 }
 
@@ -69,12 +71,13 @@ sub page_digest
 
 sub writer_follows_shared_releases
 {
-	my ($output, $release_times) = @_;
-	my @done = ($output =~ /^HOT_WRITE_DONE:([1-9][0-9]*)$/mg);
-	return 0 unless $output =~ /^20\|60$/m && @done == 1 && @$release_times == 8;
+	my ($output, $release_times, $grant) = @_;
+	my @first_update = ($output =~ /^20\|60\|([1-9][0-9]*)$/mg);
+	return 0 unless @first_update == 1 && @$release_times == 8
+		&& defined($grant) && $grant =~ /\A[1-9][0-9]*\z/ && $grant <= $first_update[0];
 	for my $time (@$release_times)
 	{
-		return 0 unless $time =~ /^[1-9][0-9]*$/ && $done[0] >= $time;
+		return 0 unless $time =~ /^[1-9][0-9]*$/ && $grant >= $time;
 	}
 	return 1;
 }
@@ -94,6 +97,9 @@ for my $name (qw(cached page flush))
 	 AS '\$libdir/test_pcm_read_source', 'test_pcm_read_source_$name'
 	 LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE});
 }
+$a->safe_psql('postgres', q{CREATE FUNCTION hot_source_monotonic_us() RETURNS bigint
+	AS '$libdir/test_pcm_read_source', 'test_pcm_read_source_monotonic_us'
+	LANGUAGE C VOLATILE PARALLEL UNSAFE});
 $a->safe_psql('postgres', q{CREATE TABLE first_fill_hot_data(id int, v int, pad text);
 	INSERT INTO first_fill_hot_data SELECT i,1,repeat(md5(i::text),2)
 	FROM generate_series(1,20)i});
@@ -124,10 +130,8 @@ $writer->query_safe(q{PREPARE hot_flush AS WITH image AS MATERIALIZED
 	(SELECT hot_source_flush('first_fill_hot_data') AS p)
 	SELECT octet_length(p)::text || ':' || md5(p) FROM image});
 $writer->query_safe(q{PREPARE hot_write AS WITH changed AS
-	(UPDATE first_fill_hot_data SET v=3 RETURNING v) SELECT count(*),sum(v) FROM changed});
-$writer->query_safe(q{PREPARE hot_write_done AS SELECT 'HOT_WRITE_DONE:' ||
-	(extract(epoch FROM (clock_timestamp() - TIMESTAMPTZ '2000-01-01 00:00:00+00'))
-	* 1000000)::bigint});
+	(UPDATE first_fill_hot_data SET v=3 RETURNING v, hot_source_monotonic_us() AS written_us)
+	SELECT count(*),sum(v),min(written_us) FROM changed});
 my @readers;
 my @by_node = ([], [], [], []);
 for my $ordinal (0 .. 7)
@@ -204,7 +208,7 @@ for my $reader (@readers)
 }
 my $x_offset = -s $a->logfile;
 $writer->query_until(qr/^WRITE_SENT$/m,
-	"\\echo WRITE_SENT\nEXECUTE hot_write;\nEXECUTE hot_write_done;\n");
+	"\\echo WRITE_SENT\nEXECUTE hot_write;\n");
 # SQL activity is only a live-wait observation. The native PCM row separately
 # binds that wait to the exact block and X mode; it is not an inferred edge.
 wait_sql($observers[0], 'EXECUTE hot_writer_wait', '1', 'the writer is actively waiting');
@@ -224,7 +228,7 @@ for my $reader (@readers)
 	is($hash, $writer_hash, "reader $reader->{pid} sees the complete original current image");
 }
 my $write_output = $writer->query_safe("SELECT 'WRITE_DONE'");
-like($write_output, qr/^20\|60$/m, 'writer completes the original native UPDATE');
+like($write_output, qr/^20\|60\|[1-9][0-9]*$/m, 'writer completes the original native UPDATE');
 
 my @logs = map { log_since($nodes[$_], $offsets[$_]) } 0 .. 3;
 my @release_times;
@@ -232,15 +236,21 @@ for my $reader (@readers)
 {
 	my ($node, $pid) = @{$reader}{qw(node pid)};
 	my @times = ($logs[$node] =~
-		/TEST_PCM_READ_SOURCE phase=SHARED_RELEASE time=(\d+) node=$node pid=$pid $target/g);
+		/TEST_PCM_READ_SOURCE phase=SHARED_RELEASE pre_unlock_mono_us=(\d+) node=$node pid=$pid $target/g);
 	require_true(@times == 1, "reader $pid must have one native target release record");
 	push @release_times, $times[0];
 }
 # All four instances run in this test's single VM and share its kernel clock.
-# This backend clock is sampled after hot_write commits, independently of when
-# the controller happens to consume psql's buffered output.
-ok(writer_follows_shared_releases($write_output, \@release_times),
-	'backend completion follows all eight held-reader release records');
+# Bind the current installation to the request from this UPDATE, using the
+# statement's log offset and the same request, session and native reservation.
+my $write_log = log_since($a, $x_offset);
+my $identity = qr/request=[1-9][0-9]* epoch=[1-9][0-9]* session=[1-9][0-9]* backend_generation=[1-9][0-9]* generation=[0-9]+ token=[1-9][0-9]*/;
+my @request_keys = ($write_log =~ /BLOCK_IO event=X_REQUEST node=0 pid=$wpid ${target}($identity) x_grant_mono_us=0$/mg);
+my @installs = ($write_log =~ /BLOCK_IO event=X_INSTALL node=0 pid=$wpid ${target}($identity) x_grant_mono_us=([1-9][0-9]*)$/mg);
+require_true(@request_keys == 1 && @installs == 2 && $request_keys[0] eq $installs[0],
+	'the writer must install X for its original target request');
+ok(writer_follows_shared_releases($write_output, \@release_times, $installs[1]),
+	'the X installation follows all eight held-SHARE samples and precedes the first RETURNING sample');
 note($write_output);
 my $all_logs = join("\n", @logs);
 for my $node (1 .. 3)

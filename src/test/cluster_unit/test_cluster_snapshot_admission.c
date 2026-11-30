@@ -1735,7 +1735,35 @@ vm_chain_unlock(Buffer buffer, int mode)
 #define visibilitymap_get_status_pinned vm_chain_pinned_status
 
 static Buffer vm_readbuf(Relation rel, BlockNumber block, bool extend);
+/* Private VM page in this fixture. The borrowed content lock preserves
+ * both the caller's pin and any lock the caller already owns. */
+static LWLock vm_probe_fixture_lock;
+static LWLock *
+vm_unheld_content_lock(Buffer buffer)
+{
+	UT_ASSERT(BufferIsValid(buffer));
+	return vm_locked ? NULL : &vm_probe_fixture_lock;
+}
+static pg_attribute_unused() bool
+vm_probe_fixture_acquire(LWLock *lock, LWLockMode mode)
+{
+	UT_ASSERT(lock == &vm_probe_fixture_lock && mode == LW_SHARED);
+	UT_ASSERT(!vm_locked);
+	vm_locked = true;
+	return true;
+}
+static pg_attribute_unused() void
+vm_probe_fixture_release(LWLock *lock)
+{
+	UT_ASSERT(lock == &vm_probe_fixture_lock && vm_locked);
+	vm_locked = false;
+}
+#define LWLockAcquire vm_probe_fixture_acquire
+#define LWLockRelease vm_probe_fixture_release
+#include "test_cluster_vm_page_is_new.inc"
 #include "test_cluster_vm_native_chain.inc"
+#undef LWLockAcquire
+#undef LWLockRelease
 #pragma pop_macro("visibilitymap_get_status_pinned")
 #pragma pop_macro("visibilitymap_get_status")
 #pragma pop_macro("visibilitymap_read_end")

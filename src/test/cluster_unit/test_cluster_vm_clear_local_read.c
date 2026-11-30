@@ -209,6 +209,20 @@ vm_readbuf(Relation rel, BlockNumber block, bool extend)
 	abort(); /* Exact borrowed pins must never be refreshed beneath heap X. */
 }
 
+static LWLock *
+vm_unheld_content_lock(Buffer buffer)
+{
+	UT_ASSERT(buffer == 1 && pinned);
+	return active && tracked && !held ? &content_lock : NULL;
+}
+bool
+LWLockAcquire(LWLock *lock, LWLockMode mode)
+{
+	UT_ASSERT(lock == &content_lock && mode == LW_SHARED && !held);
+	held = true;
+	return true;
+}
+#include "test_cluster_vm_page_is_new.inc"
 #include "test_cluster_vm_clear_local_read.inc"
 
 static PrivateRefCountEntry pin_ref;
@@ -301,7 +315,7 @@ UT_TEST(raw_af_one_only_requests_the_original_clear)
 	memcpy(before.data, image.data, BLCKSZ);
 	UT_ASSERT(cluster_heap_lock_vm_needs_clear(&relation, 0, 1));
 	check_borrowed_pin();
-	UT_ASSERT_EQ(conditional_calls, 0);
+	UT_ASSERT_EQ(conditional_calls, 1);
 }
 
 UT_TEST(transitions_and_missing_activation_never_prove_af_zero)

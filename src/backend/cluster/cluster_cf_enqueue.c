@@ -574,6 +574,7 @@ cluster_cf_retirement_snapshot(LOCKMODE mode, const void *caller, ClusterCfRetir
 		|| request->holder.cluster_epoch != epoch || request->lockmode != mode
 		|| memcmp(&request->resid, &resid, sizeof(resid)) != 0
 		|| !cluster_control_request_snapshot(&owner->attempt, &view)
+		|| view.handle.slot != owner->attempt.slot
 		|| (view.state != CLUSTER_CONTROL_REQUEST_ABANDONED
 			&& view.state != CLUSTER_CONTROL_REQUEST_TERMINAL)
 		|| view.owner_exited || view.owner.incarnation == 0 || view.owner.pid != MyProcPid

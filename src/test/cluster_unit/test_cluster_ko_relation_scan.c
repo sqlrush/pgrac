@@ -167,7 +167,7 @@ UT_TEST(object_roles_remote_head_does_not_reopen_local_physical_work)
 	object_admission_revision++;
 	request = make_resource_x_bootstrap_request(tag, 1);
 	UT_ASSERT_EQ(
-		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 1, 61, 77, 31, 71, &ack),
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 1, 61, 77, 31, 71, 31, &ack),
 		RESOURCE_X_APPLY_APPLIED);
 	/* The bootstrap receipt is a directory head, not a local physical task. */
 	expect_roles(tag, CLUSTER_PCM_PI_RELATION_EMPTY, CLUSTER_PCM_PI_RELATION_PENDING);
@@ -207,7 +207,7 @@ UT_TEST(object_roles_local_master_request_is_not_remote_directory_only)
 	cluster_node_id = 0;
 	request = make_resource_x_bootstrap_request(tag, 0);
 	UT_ASSERT_EQ(
-		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 0, 61, 77, 31, 71, &ack),
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 0, 61, 77, 31, 71, 31, &ack),
 		RESOURCE_X_APPLY_APPLIED);
 	expect_roles(tag, CLUSTER_PCM_PI_RELATION_EMPTY, CLUSTER_PCM_PI_RELATION_PENDING);
 	cluster_shared_config = false;

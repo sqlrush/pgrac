@@ -7953,7 +7953,7 @@ UT_TEST(test_142_cutover_begin_stages_seam_and_publishes_prepared)
 	 * (expected gen 0 -> desired gen 1), so the round runs at
 	 * prepare_generation = 1 (the R4 chain then commits gen 2 and opens
 	 * gen 3). */
-	ClusterControlRootMigrationImage image;
+	ClusterControlRootMigrationImage image = {0};
 	ClusterControlRootMigrationRoundV1 round = ut_cutover_round();
 	ClusterSemanticActivationAckTableV1 *table = SemanticActivationAckTable;
 	uint64 cas_seq;
@@ -8015,7 +8015,7 @@ UT_TEST(test_142_cutover_begin_stages_seam_and_publishes_prepared)
 
 UT_TEST(test_143_cutover_begin_rejects_non_coordinator)
 {
-	ClusterControlRootMigrationImage image;
+	ClusterControlRootMigrationImage image = {0};
 	ClusterControlRootMigrationRoundV1 round = ut_cutover_round();
 
 	ut_open_applied_env_setup_coordinator();
@@ -8035,7 +8035,7 @@ UT_TEST(test_144_cutover_begin_fail_closed_on_create_failure)
 	 * record (majority legacy-zero -> gen 1) — the round runs at
 	 * prepare_generation = 1 and the create failure is only reached after
 	 * the PREPARE CAS is durable. */
-	ClusterControlRootMigrationImage image;
+	ClusterControlRootMigrationImage image = {0};
 	ClusterControlRootMigrationRoundV1 round = ut_cutover_round();
 	ClusterSemanticActivationAckTableV1 *table = SemanticActivationAckTable;
 	uint64 cas_seq;
@@ -8477,6 +8477,32 @@ UT_TEST(test_145i_resource_x_open_carrier_invalidates_formation_drift)
 	UT_ASSERT_EQ(table->observed_members_lo, UINT64_C(0));
 	UT_ASSERT_EQ(table->observed_members_hi, UINT64_C(0));
 	UT_ASSERT(!cluster_semantic_activation_resource_x_peer_open_matches(&token, 2, 19));
+	test_gate_reset();
+}
+
+UT_TEST(test_resource_x_capture_returns_only_the_current_open_peer_boot)
+{
+	ClusterSemanticActivationAckTableV1 *table = SemanticActivationAckTable;
+	ClusterSemanticAdmissionToken token;
+	uint64 boot;
+
+	ut_resource_x_open_carrier_setup(&token);
+	UT_ASSERT_EQ(cluster_semantic_activation_resource_x_peer_open_capture(&token, 2, 19, &boot),
+				 CLUSTER_SEMANTIC_RESOURCE_X_PEER_OPEN_MATCH);
+	UT_ASSERT_EQ(boot, test_remote_admitted_incarnations[2]);
+	UT_ASSERT_NE(boot, table->observed[2].control_connection_generation);
+
+	table->observed[2].boot_id++;
+	UT_ASSERT_EQ(cluster_semantic_activation_resource_x_peer_open_capture(&token, 2, 19, &boot),
+				 CLUSTER_SEMANTIC_RESOURCE_X_PEER_OPEN_PEER_ROW_MISMATCH);
+	UT_ASSERT_EQ(boot, 0);
+	table->observed[2] = table->expected[2];
+
+	token.record_generation++;
+	boot = 9;
+	UT_ASSERT_EQ(cluster_semantic_activation_resource_x_peer_open_capture(&token, 2, 19, &boot),
+				 CLUSTER_SEMANTIC_RESOURCE_X_PEER_OPEN_ADMISSION_DRIFT);
+	UT_ASSERT_EQ(boot, 0);
 	test_gate_reset();
 }
 
@@ -13095,7 +13121,7 @@ main(void)
 		test_startup_service_open(service);
 		return ut_current_failed != 0;
 	}
-	UT_PLAN(455);
+	UT_PLAN(456);
 	UT_RUN(test_prepared_round_published_result_waits_for_original_release_without_replay);
 	UT_RUN(test_prepared_round_completed_result_survives_table_observation_gap);
 	UT_RUN(test_prepared_round_identity_loss_retires_original_debt_without_delivery);
@@ -13410,6 +13436,7 @@ main(void)
 	UT_RUN(test_r4_peer_ordinary_open_rechecks_every_member_and_feature);
 	UT_RUN(test_145h_resource_x_open_carrier_survives_unavailable_snapshot);
 	UT_RUN(test_145i_resource_x_open_carrier_invalidates_formation_drift);
+	UT_RUN(test_resource_x_capture_returns_only_the_current_open_peer_boot);
 	UT_RUN(test_145j_resource_x_peer_match_reports_first_failed_predicate);
 	UT_RUN(test_a89_peer_open_missing_and_torn_observations_are_not_identity_drift);
 	UT_RUN(test_a89_peer_open_full_image_pending_and_independent_contradiction);

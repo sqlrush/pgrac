@@ -401,10 +401,30 @@ UT_TEST(test_caught_error_allows_next_request_in_same_process)
 	}
 }
 
+UT_TEST(test_terminal_locator_error_retires_the_original_admission)
+{
+	volatile bool caught = false;
+	reset_fixture();
+	fault = AT_LOCATOR;
+	PG_TRY();
+	{
+		(void)invoke(1);
+	}
+	PG_CATCH();
+	{
+		caught = true;
+	}
+	PG_END_TRY();
+	UT_ASSERT(caught);
+	assert_debt(0);
+	UT_ASSERT_EQ(leaves, 1);
+	UT_ASSERT_EQ(cancels, 0);
+}
+
 int
 main(void)
 {
-	UT_PLAN(8);
+	UT_PLAN(9);
 	UT_RUN(test_owner_errors_retire_owned_admission);
 	UT_RUN(test_terminal_errors_retire_owned_admission);
 	UT_RUN(test_mx_errors_retire_owned_admission);
@@ -413,6 +433,7 @@ main(void)
 	UT_RUN(test_error_preserves_outer_admission);
 	UT_RUN(test_borrowed_guard_cleanup_preserves_caller_token);
 	UT_RUN(test_caught_error_allows_next_request_in_same_process);
+	UT_RUN(test_terminal_locator_error_retires_the_original_admission);
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;
 }

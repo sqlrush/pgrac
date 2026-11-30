@@ -60,6 +60,7 @@
 #include "cluster/cluster_clean_leave.h" /* shutdown handoff drain (RF-ROOT P6) */
 #include "cluster/cluster_guc.h"
 #include "cluster/cluster_recovery_duty.h" /* thread clean-close publish (RF-ROOT P6) */
+#include "cluster/cluster_storage_quorum.h"
 #include "cluster/cluster_wal_state.h"
 #include "cluster/cluster_wal_thread.h"
 #include "cluster/cluster_wal_cut.h"
@@ -973,7 +974,7 @@ HandleCheckpointerInterrupts(void)
 						normal_stop_observation.reason = "NORMAL_STOP_CURRENT_WAL_REF_CHANGED";
 						break;
 					}
-					now = (uint64)GetCurrentTimestamp();
+					now = cluster_storage_quorum_now_us();
 					if (phase1_full_stop_plan.absolute_deadline_us == 0 || now == 0
 						|| phase1_full_stop_plan.absolute_deadline_us == UINT64_MAX
 						|| now >= phase1_full_stop_plan.absolute_deadline_us) {

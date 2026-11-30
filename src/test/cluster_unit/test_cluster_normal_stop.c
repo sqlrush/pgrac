@@ -78,7 +78,8 @@ static bool local_idle;
 static ClusterNormalStopPollResult ctrc_observation;
 static int identity_lock_countdown;
 static uint8 identity_root[CLUSTER_UNDO_ROOT_DESCRIPTOR_BYTES];
-static TimestampTz fixture_now = 1000000;
+static uint64 fixture_now = 1000000; /* local monotonic microseconds */
+static int64 fixture_wall_offset;
 /* Module result/lock boundaries are fixtures here; each underlying original
  * table observer has its own real-C producer/retirement tests. */
 static ClusterNormalStopPollResult module_results[14];
@@ -575,6 +576,7 @@ reset_region(void)
 	ctrc_observation = CLUSTER_NORMAL_STOP_READY;
 	identity_lock_countdown = 0;
 	fixture_now = 1000000;
+	fixture_wall_offset = 0;
 	memset(cl_normal_stop_front_inbox, 0, sizeof(cl_normal_stop_front_inbox));
 	cl_normal_stop_front_read_pending = false;
 	cl_normal_stop_post_read_pending = false;
@@ -1146,6 +1148,9 @@ static bool main_census_maintenance_due[2];
 static long main_census_timeouts[2];
 static bool sinval_main_test;
 static bool lms_main_test;
+static bool fixture_latch_set;
+static unsigned lms_pumps, lms_hot_pumps;
+static long lms_last_wait;
 static int test_lms_wait(void);
 static int sinval_scenario;
 static unsigned sinval_stage, sinval_passes, sinval_polls, ko_polls;
@@ -1342,8 +1347,10 @@ WaitLatch(Latch *latch pg_attribute_unused(), int events, long timeout pg_attrib
 	if ((events & WL_LATCH_SET) == 0 || modifier_held || lock_holds != 0 || main_waits >= 3)
 		abort();
 	main_waits++;
-	if (lms_main_test)
+	if (lms_main_test) {
+		lms_last_wait = timeout;
 		return test_lms_wait();
+	}
 	if (sinval_main_test) {
 		UT_ASSERT_EQ(cl_normal_stop_service_depth, 0);
 		UT_ASSERT_EQ(pg_atomic_read_u32(&test_region.normal_stop.service_active_mask), 0);
@@ -1376,6 +1383,7 @@ WaitLatch(Latch *latch pg_attribute_unused(), int events, long timeout pg_attrib
 void
 ResetLatch(Latch *latch pg_attribute_unused())
 {
+	fixture_latch_set = false;
 	if (checkpoint_wait_action != NULL)
 		checkpoint_resets++;
 }
@@ -1384,6 +1392,7 @@ SetLatch(Latch *latch pg_attribute_unused())
 {
 	if (lock_holds != 0 || modifier_held)
 		abort();
+	fixture_latch_set = true;
 	checkpoint_wakes++;
 }
 
@@ -1808,6 +1817,7 @@ static ClusterLmsSharedState lms_fixture;
 static ClusterLmsSharedState *cluster_lms_state = &lms_fixture;
 static unsigned lms_worker, lms_drains, lms_ticks, lms_closes, lms_polls;
 static void (*producer_observe_during_poll)(void);
+static unsigned lms_pending_s_ticks, lms_first_fill_ticks;
 static int lms_scenario;
 static bool lms_data_enabled;
 static ClusterNormalStopPollResult lms_ic_observation, lms_cr_observation;
@@ -1815,6 +1825,12 @@ int cluster_lms_workers = 8;
 int MyProcPid = 2345;
 TimestampTz
 GetCurrentTimestamp(void)
+{
+	return (TimestampTz)fixture_now + fixture_wall_offset;
+}
+
+uint64
+cluster_storage_quorum_now_us(void)
 {
 	return fixture_now;
 }
@@ -1909,6 +1925,7 @@ cluster_write_fence_allowed(void)
 static void
 test_lms_work(void)
 {
+	UT_ASSERT_EQ(lock_holds, 0);
 	UT_ASSERT_EQ(cl_normal_stop_service_depth, 1);
 	if (cluster_normal_stop_requested())
 		UT_ASSERT_EQ(pg_atomic_read_u32(&test_region.normal_stop.service_active_mask),
@@ -1944,15 +1961,19 @@ cluster_gcs_block_invalidate_park_tick(void)
 {
 	test_lms_work();
 }
+/* Keep the complete LMS loops and their work brackets real. Protocol state
+ * belongs to the GCS fixtures; these leaves observe only the service calls. */
 void
 cluster_gcs_block_pending_s_tick(void)
 {
 	test_lms_work();
+	lms_pending_s_ticks++;
 }
 void
 cluster_gcs_block_first_fill_tick(void)
 {
 	test_lms_work();
+	lms_first_fill_ticks++;
 }
 long
 cluster_gcs_block_r4_tx_resolve_wait_timeout(long idle)
@@ -1962,12 +1983,22 @@ cluster_gcs_block_r4_tx_resolve_wait_timeout(long idle)
 long
 cluster_pcm_lock_resource_x_outbound_wait_timeout(long idle_timeout_ms)
 {
-	return idle_timeout_ms; /* This fixture has no retained PCM send owner. */
+	return lms_scenario == 8 ? 0 : idle_timeout_ms;
+}
+
+int
+cluster_lms_outbound_resource_x_hot_pump(void)
+{
+	UT_ASSERT_EQ(lms_hot_pumps, lms_drains);
+	lms_hot_pumps++;
+	test_lms_work();
+	return 0;
 }
 
 int
 cluster_lms_outbound_resource_x_intent_pump(void)
 {
+	lms_pumps++;
 	test_lms_work();
 	return 0;
 }
@@ -1986,7 +2017,7 @@ cluster_lms_outbound_drain_send(int worker)
 		lock_holds = 1; /* original module ERROR with a held native lock */
 		siglongjmp(*PG_exception_stack, 1);
 	}
-	return 0;
+	return lms_scenario == 9 ? 1 : 0;
 }
 static void
 test_lms_poll(void)
@@ -2101,7 +2132,9 @@ run_actual_lms_main(unsigned worker, int scenario)
 	lms_main_test = true;
 	lms_worker = worker;
 	lms_scenario = scenario;
-	lms_drains = lms_ticks = lms_closes = lms_polls = 0;
+	lms_drains = lms_ticks = lms_closes = lms_polls = lms_pumps = 0;
+	lms_pending_s_ticks = lms_first_fill_ticks = lms_hot_pumps = 0;
+	lms_last_wait = -1;
 	lms_data_enabled = scenario != 8;
 	lms_ic_observation
 		= scenario == 1 ? CLUSTER_NORMAL_STOP_PENDING
@@ -2113,7 +2146,7 @@ run_actual_lms_main(unsigned worker, int scenario)
 	main_exit_code = -1;
 	main_early_shutdown = false;
 	lms_normal_stop_exit_verified = false;
-	if (scenario == 0 || scenario == 5)
+	if (scenario == 0 || scenario == 5 || scenario == 9)
 		pg_atomic_write_u32(&test_region.normal_stop.requested, 0);
 	ShutdownRequestPending = scenario == 2;
 	ConfigReloadPending = InterruptPending = false;
@@ -2139,14 +2172,32 @@ UT_TEST(test_lms_actual_both_mains_work_sleep_and_ordinary_runtime)
 		UT_ASSERT_EQ(main_exit_code, 0);
 		UT_ASSERT_EQ(lms_drains, 2);
 		UT_ASSERT_EQ(lms_ticks, 2);
+		UT_ASSERT_EQ(lms_pending_s_ticks, 2);
+		UT_ASSERT_EQ(lms_first_fill_ticks, 2);
 		UT_ASSERT_EQ(lms_closes, 1);
 		UT_ASSERT_EQ(lms_polls, 0);
 		run_actual_lms_main(worker, 8);
 		UT_ASSERT_EQ(main_exit_code, 0);
 		UT_ASSERT_EQ(lms_ticks, 0);
+		UT_ASSERT_EQ(lms_pending_s_ticks, 0);
+		UT_ASSERT_EQ(lms_first_fill_ticks, 0);
 		UT_ASSERT_EQ(main_waits, 2);
+		UT_ASSERT(lms_last_wait > 0);
 	}
 }
+UT_TEST(test_lms0_successful_drain_runs_one_bounded_followup_per_tick)
+{
+	run_actual_lms_main(0, 9);
+	UT_ASSERT_EQ(main_exit_code, 0);
+	UT_ASSERT_EQ(lms_ticks, 2);
+	UT_ASSERT_EQ(lms_drains, 2 * lms_ticks);
+	UT_ASSERT_EQ(lms_pumps, 2 * lms_ticks);
+	UT_ASSERT_EQ(lms_hot_pumps, 2 * lms_ticks);
+	run_actual_lms_main(7, 9);
+	UT_ASSERT_EQ(lms_drains, 2 * lms_ticks);
+	UT_ASSERT_EQ(lms_hot_pumps, 0);
+}
+
 UT_TEST(test_lms_actual_midpass_request_and_owned_pending)
 {
 	for (unsigned worker = 0; worker <= 7; worker += 7) {
@@ -2322,6 +2373,8 @@ cluster_ic_tier1_recv_heartbeat_drain(int32 peer, int fd)
 	UT_ASSERT_EQ(cl_normal_stop_service_depth, 1);
 	UT_ASSERT_EQ(peer, 1);
 	data_dispatches++;
+	if (data_scenario == 8)
+		SetLatch(MyLatch);
 	if (data_scenario == 2) {
 		lock_holds = 1;
 		siglongjmp(*PG_exception_stack, 1);
@@ -2380,6 +2433,12 @@ WaitEventSetWait(WaitEventSet *set, long timeout, WaitEvent *events, int cap, ui
 	events[0].user_data = NULL;
 	events[1].events = WL_SOCKET_READABLE | WL_SOCKET_WRITEABLE;
 	events[1].user_data = (void *)(intptr_t)1;
+	if (data_scenario == 8) {
+		WaitEvent socket_event = events[1];
+
+		events[1] = events[0];
+		events[0] = socket_event;
+	}
 	return 2;
 }
 static void
@@ -2451,6 +2510,15 @@ UT_TEST(test_data_actual_tick_timeout_and_ordinary_do_not_create_debt)
 	UT_ASSERT_EQ(main_exit_code, 0);
 	UT_ASSERT_EQ(lms_polls, 10);
 }
+UT_TEST(test_data_socket_dispatch_wake_survives_returned_latch_event)
+{
+	fixture_latch_set = false;
+	run_actual_data_tick(8);
+	UT_ASSERT_EQ(main_exit_code, 0);
+	UT_ASSERT_EQ(data_dispatches, 1);
+	UT_ASSERT(fixture_latch_set);
+}
+
 UT_TEST(test_data_actual_tick_seal_during_wait_precedes_dispatch)
 {
 	run_actual_data_tick(3);
@@ -4209,6 +4277,87 @@ UT_TEST(test_tail_timer_never_consumes_stopped_or_early_peer_acks)
 	fixture_now = deadline;
 	UT_ASSERT(!cluster_normal_stop_checkpoint_tail_begin(&plan, NULL));
 	UT_ASSERT_EQ(cluster_normal_stop_failure(), CLUSTER_NORMAL_STOP_FAILURE_DEADLINE);
+}
+
+UT_TEST(test_wall_steps_do_not_move_front_cut)
+{
+	for (int sign = -1; sign <= 1; sign += 2) {
+		ClusterPhase1FullStopPlan plan;
+		uint64 deadline, nonce;
+
+		reset_identity();
+		front_local_postmaster_cut(true);
+		fixture_now = UINT64_C(100000000);
+		fixture_wall_offset = INT64CONST(5000000);
+		pg_atomic_write_u64(&cl_state->leave_attempt_nonce, fixture_now);
+		UT_ASSERT_EQ(cluster_normal_stop_fronts_poll(&plan, NULL), CLUSTER_NORMAL_STOP_PENDING);
+		deadline = cl_state->barrier_deadline_us;
+		nonce = pg_atomic_read_u64(&cl_state->leave_attempt_nonce);
+		UT_ASSERT(nonce != 0 && nonce != UINT64_MAX && nonce != fixture_now);
+		UT_ASSERT_EQ(deadline, fixture_now + (uint64)cluster_clean_leave_drain_timeout_ms * 1000);
+
+		fixture_wall_offset += sign * INT64CONST(30000000);
+		fixture_now++;
+		UT_ASSERT_EQ(cluster_normal_stop_fronts_poll(&plan, NULL), CLUSTER_NORMAL_STOP_PENDING);
+		UT_ASSERT_EQ(cl_state->barrier_deadline_us, deadline);
+		UT_ASSERT_EQ(pg_atomic_read_u64(&cl_state->leave_attempt_nonce), nonce);
+		fixture_now = deadline;
+		UT_ASSERT_EQ(cluster_normal_stop_fronts_poll(&plan, NULL), CLUSTER_NORMAL_STOP_INVALID);
+		UT_ASSERT_EQ(cluster_normal_stop_failure(), CLUSTER_NORMAL_STOP_FAILURE_DEADLINE);
+	}
+}
+
+UT_TEST(test_wall_steps_do_not_move_checkpoint_tail)
+{
+	for (int sign = -1; sign <= 1; sign += 2) {
+		ClusterPhase1FullStopPlan plan;
+		uint64 deadline, nonce;
+
+		seed_at_checkpoint(&plan);
+		fixture_now = UINT64_C(100000000);
+		fixture_wall_offset = INT64CONST(5000000);
+		nonce = plan.attempt_nonce;
+		UT_ASSERT(cluster_normal_stop_checkpoint_tail_begin(&plan, NULL));
+		deadline = plan.absolute_deadline_us;
+		UT_ASSERT_EQ(deadline, fixture_now + (uint64)cluster_clean_leave_drain_timeout_ms * 1000);
+		fixture_wall_offset += sign * INT64CONST(30000000);
+		fixture_now++;
+		UT_ASSERT(cluster_normal_stop_checkpoint_tail_begin(&plan, NULL));
+		UT_ASSERT_EQ(cl_normal_stop->post_checkpoint_deadline_us, deadline);
+		UT_ASSERT_EQ(plan.absolute_deadline_us, deadline);
+		UT_ASSERT_EQ(plan.attempt_nonce, nonce);
+		fixture_now = deadline;
+		UT_ASSERT(!cluster_normal_stop_checkpoint_tail_begin(&plan, NULL));
+		UT_ASSERT_EQ(cluster_normal_stop_failure(), CLUSTER_NORMAL_STOP_FAILURE_DEADLINE);
+	}
+}
+
+UT_TEST(test_unavailable_clock_cannot_start_or_extend_stop)
+{
+	for (int armed = 0; armed <= 1; armed++) {
+		ClusterPhase1FullStopPlan plan;
+
+		reset_identity();
+		front_local_postmaster_cut(true);
+		if (armed)
+			UT_ASSERT_EQ(cluster_normal_stop_fronts_poll(&plan, NULL), CLUSTER_NORMAL_STOP_PENDING);
+		fixture_now = 0;
+		fixture_wall_offset = INT64CONST(2000000);
+		UT_ASSERT_EQ(cluster_normal_stop_fronts_poll(&plan, NULL), CLUSTER_NORMAL_STOP_INVALID);
+		UT_ASSERT(cluster_normal_stop_failure() != CLUSTER_NORMAL_STOP_FAILURE_NONE);
+		if (!armed)
+			UT_ASSERT_EQ(cl_state->barrier_deadline_us, 0);
+
+		seed_at_checkpoint(&plan);
+		if (armed)
+			UT_ASSERT(cluster_normal_stop_checkpoint_tail_begin(&plan, NULL));
+		fixture_now = 0;
+		fixture_wall_offset = INT64CONST(2000000);
+		UT_ASSERT(!cluster_normal_stop_checkpoint_tail_begin(&plan, NULL));
+		UT_ASSERT(cluster_normal_stop_failure() != CLUSTER_NORMAL_STOP_FAILURE_NONE);
+		if (!armed)
+			UT_ASSERT_EQ(cl_normal_stop->post_checkpoint_deadline_us, 0);
+	}
 }
 
 UT_TEST(test_post_arm_cannot_start_or_reset_the_checkpoint_tail)
@@ -6953,7 +7102,10 @@ main(void)
 		UT_DONE();
 		return ut_failed_count != 0;
 	}
-	UT_PLAN(194);
+	UT_PLAN(199);
+	UT_RUN(test_wall_steps_do_not_move_front_cut);
+	UT_RUN(test_wall_steps_do_not_move_checkpoint_tail);
+	UT_RUN(test_unavailable_clock_cannot_start_or_extend_stop);
 	UT_RUN(test_normal_stop_peer_trace_is_default_off_and_observes_exact_bits);
 	UT_RUN(test_pre_front_buffer_observation_never_advances_cut);
 	UT_RUN(test_original_continuation_gate_ends_at_seal_or_original_deadline);
@@ -7005,12 +7157,14 @@ main(void)
 	UT_RUN(test_sinval_actual_main_error_and_invalid_do_not_recover_to_clean);
 	UT_RUN(test_sinval_actual_main_rechecks_before_exit);
 	UT_RUN(test_lms_actual_both_mains_work_sleep_and_ordinary_runtime);
+	UT_RUN(test_lms0_successful_drain_runs_one_bounded_followup_per_tick);
 	UT_RUN(test_lms_actual_midpass_request_and_owned_pending);
 	UT_RUN(test_lms_actual_premature_exit_never_closes_transport);
 	UT_RUN(test_lms_actual_error_and_invalid_cannot_sign_idle);
 	UT_RUN(test_lms_actual_last_cut_and_after_close_failure);
 	UT_RUN(test_data_actual_tick_two_segments_and_pending_transfer);
 	UT_RUN(test_data_actual_tick_timeout_and_ordinary_do_not_create_debt);
+	UT_RUN(test_data_socket_dispatch_wake_survives_returned_latch_event);
 	UT_RUN(test_data_actual_tick_seal_during_wait_precedes_dispatch);
 	UT_RUN(test_data_actual_tick_both_errors_clear_active_without_idle);
 	UT_RUN(test_identity_lmon_binds_once_without_request_or_ack);

@@ -41,6 +41,8 @@
  */
 #include "postgres.h"
 
+#include "cluster/cluster_storage_quorum.h"
+
 #include "port/pg_bitutils.h" /* pg_number_of_ones (cold-formation bitmap) */
 #include "portability/instr_time.h"
 
@@ -649,7 +651,7 @@ static bool cluster_reconfig_terminal_closed_matches_episode(
 	const ClusterEpochAuthorityValue *head, const ClusterEpochBallotId *ballot,
 	const ClusterReplacementCommitMarkerV3 *marker, const ClusterReplacementEpisode *episode);
 static void cluster_reconfig_release_ready_stage(void);
-static bool cluster_reconfig_lmon_submit_ready_observer_pair(TimestampTz now);
+static bool cluster_reconfig_lmon_submit_ready_observer_pair(uint64 now);
 
 static bool cluster_reconfig_lmon_ready_cache_current(int32 *coordinator_node_id);
 
@@ -3183,12 +3185,11 @@ cluster_reconfig_has_pending_prebump_stage(void)
 
 static bool
 cluster_reconfig_submit_fence_stage(ClusterReconfigFenceStage *stage, ClusterMarkerAsyncKind kind,
-									int32 target_node, TimestampTz now)
+									int32 target_node)
 {
 	if (stage->submitted)
 		return true;
-	if (!cluster_write_fence_submit_marker_async(&stage->async, &stage->marker, kind, target_node,
-												 now))
+	if (!cluster_write_fence_submit_marker_async(&stage->async, &stage->marker, kind, target_node))
 		return false;
 	stage->submitted = true;
 	return true;
@@ -3197,7 +3198,6 @@ cluster_reconfig_submit_fence_stage(ClusterReconfigFenceStage *stage, ClusterMar
 static bool
 cluster_reconfig_poll_failstop_fence_stage(void)
 {
-	TimestampTz now;
 	uint32 result = CLUSTER_FENCE_MARKER_SUBMIT_FAILED;
 	uint64 elapsed_us = 0;
 	ClusterMarkerPollResult pr;
@@ -3205,13 +3205,12 @@ cluster_reconfig_poll_failstop_fence_stage(void)
 	if (!failstop_fence_stage.async.has_staged_event)
 		return false;
 
-	now = GetCurrentTimestamp();
 	if (!cluster_reconfig_submit_fence_stage(&failstop_fence_stage,
 											 CLUSTER_MARKER_KIND_FENCE_FAILSTOP,
-											 failstop_fence_stage.event.coordinator_node_id, now))
+											 failstop_fence_stage.event.coordinator_node_id))
 		return true;
 
-	pr = cluster_write_fence_poll_marker_async(&failstop_fence_stage.async, now, &result,
+	pr = cluster_write_fence_poll_marker_async(&failstop_fence_stage.async, &result,
 											   &elapsed_us);
 	if (pr == CLUSTER_MARKER_POLL_PENDING || pr == CLUSTER_MARKER_POLL_IDLE)
 		return true;
@@ -3245,7 +3244,6 @@ static uint64
 cluster_reconfig_poll_node_removed_fence_stage(int32 removed_node_id, uint64 removal_event_id,
 											   uint64 last_incarnation)
 {
-	TimestampTz now;
 	uint32 result = CLUSTER_FENCE_MARKER_SUBMIT_FAILED;
 	uint64 elapsed_us = 0;
 	ClusterMarkerPollResult pr;
@@ -3256,13 +3254,12 @@ cluster_reconfig_poll_node_removed_fence_stage(int32 removed_node_id, uint64 rem
 		|| node_removed_fence_stage.removal_event_id != removal_event_id)
 		return 0;
 
-	now = GetCurrentTimestamp();
 	if (!cluster_reconfig_submit_fence_stage(&node_removed_fence_stage,
 											 CLUSTER_MARKER_KIND_FENCE_NODE_REMOVED,
-											 removed_node_id, now))
+											 removed_node_id))
 		return 0;
 
-	pr = cluster_write_fence_poll_marker_async(&node_removed_fence_stage.async, now, &result,
+	pr = cluster_write_fence_poll_marker_async(&node_removed_fence_stage.async, &result,
 											   &elapsed_us);
 	if (pr == CLUSTER_MARKER_POLL_PENDING || pr == CLUSTER_MARKER_POLL_IDLE)
 		return 0;
@@ -3321,7 +3318,7 @@ cluster_reconfig_release_join_prepare_stage(void)
  * every deadline period — the P1-1 bump storm.) */
 
 static bool
-cluster_reconfig_submit_join_prepare_current(TimestampTz now)
+cluster_reconfig_submit_join_prepare_current(uint64 now)
 {
 	ClusterJoinCommitMarker m;
 	int i;
@@ -3378,7 +3375,7 @@ cluster_reconfig_node_removed_fence_stage_pending(void)
 static bool
 cluster_reconfig_poll_join_prepare_stage(void)
 {
-	TimestampTz now;
+	uint64 now;
 	uint32 result = CLUSTER_JOIN_MARKER_SUBMIT_FAILED;
 	uint64 elapsed_us = 0;
 	ClusterMarkerPollResult pr;
@@ -3387,7 +3384,7 @@ cluster_reconfig_poll_join_prepare_stage(void)
 	if (!join_prepare_stage.async.has_staged_event)
 		return false;
 
-	now = GetCurrentTimestamp();
+	now = cluster_storage_quorum_now_us();
 	if (!join_prepare_stage.submitted) {
 		(void)cluster_reconfig_submit_join_prepare_current(now);
 		return true;
@@ -3622,7 +3619,7 @@ cluster_reconfig_publish_prepared_join_commit(void)
 }
 
 static bool
-cluster_reconfig_poll_join_fence_stage(TimestampTz now)
+cluster_reconfig_poll_join_fence_stage(void)
 {
 	uint32 result = CLUSTER_FENCE_MARKER_SUBMIT_FAILED;
 	uint64 elapsed_us = 0;
@@ -3633,13 +3630,13 @@ cluster_reconfig_poll_join_fence_stage(TimestampTz now)
 
 		fence_submit_ok = cluster_write_fence_submit_marker_async(
 			&join_commit_stage.fence_async, &join_commit_stage.fence_marker,
-			CLUSTER_MARKER_KIND_JOIN_COMMITTED, join_commit_stage.node_id, now);
+			CLUSTER_MARKER_KIND_JOIN_COMMITTED, join_commit_stage.node_id);
 		if (!fence_submit_ok)
 			return true;
 		return true;
 	}
 
-	pr = cluster_write_fence_poll_marker_async(&join_commit_stage.fence_async, now, &result,
+	pr = cluster_write_fence_poll_marker_async(&join_commit_stage.fence_async, &result,
 											   &elapsed_us);
 	if (pr == CLUSTER_MARKER_POLL_PENDING || pr == CLUSTER_MARKER_POLL_IDLE)
 		return true;
@@ -3751,7 +3748,7 @@ cluster_reconfig_join_bind_current(bool publishing)
 static bool
 cluster_reconfig_poll_join_commit_stage(void)
 {
-	TimestampTz now;
+	uint64 now;
 	uint32 result = CLUSTER_JOIN_MARKER_SUBMIT_FAILED;
 	uint64 elapsed_us = 0;
 	uint64 admitted_incarnation = 0;
@@ -3763,9 +3760,9 @@ cluster_reconfig_poll_join_commit_stage(void)
 	if (!join_commit_stage.async.has_staged_event)
 		return false;
 
-	now = GetCurrentTimestamp();
+	now = cluster_storage_quorum_now_us();
 	if (join_commit_stage.fence_ready)
-		return cluster_reconfig_poll_join_fence_stage(now);
+		return cluster_reconfig_poll_join_fence_stage();
 	if (retained_ack) {
 		int pending = cluster_reconfig_join_bind_cf_poll(now);
 
@@ -3890,7 +3887,7 @@ cluster_reconfig_poll_join_commit_stage(void)
 		goto reject_bind;
 
 	if (cluster_write_fence_enforcement == CLUSTER_WRITE_FENCE_ENFORCE_ON)
-		return cluster_reconfig_poll_join_fence_stage(now);
+		return cluster_reconfig_poll_join_fence_stage();
 	if (!cluster_reconfig_publish_prepared_join_commit())
 		pg_atomic_fetch_add_u64(&ReconfigShmem->join_reject_count, 1);
 	cluster_reconfig_release_join_commit_stage();
@@ -4545,7 +4542,7 @@ cluster_reconfig_lmon_replacement_ready_tick(void)
 		return;
 	if (replacement_ready_stage.phase == CLUSTER_REPLACEMENT_READY_STAGE_IDLE) {
 		cluster_marker_async_init(&replacement_ready_stage.marker_async);
-		(void)cluster_reconfig_lmon_submit_ready_observer_pair(GetCurrentTimestamp());
+		(void)cluster_reconfig_lmon_submit_ready_observer_pair(cluster_storage_quorum_now_us());
 		return;
 	}
 	if (replacement_ready_stage.phase == CLUSTER_REPLACEMENT_READY_STAGE_DRAIN_AUTHORITY) {
@@ -4560,7 +4557,7 @@ cluster_reconfig_lmon_replacement_ready_tick(void)
 	if (replacement_ready_stage.phase == CLUSTER_REPLACEMENT_READY_STAGE_WAIT_PAIR) {
 		if (!replacement_ready_stage.marker_completed) {
 			marker_poll = cluster_reconfig_poll_join_marker_async(
-				&replacement_ready_stage.marker_async, GetCurrentTimestamp(), &marker_result,
+				&replacement_ready_stage.marker_async, cluster_storage_quorum_now_us(), &marker_result,
 				&elapsed_us);
 			if (marker_poll == CLUSTER_MARKER_POLL_PENDING
 				|| marker_poll == CLUSTER_MARKER_POLL_IDLE)
@@ -4884,7 +4881,7 @@ cluster_reconfig_lmon_replacement_admit_tick(void)
 	ClusterMarkerPollResult marker_poll;
 	uint32 marker_result = CLUSTER_JOIN_MARKER_SUBMIT_FAILED;
 	uint64 elapsed_us = 0;
-	TimestampTz now;
+	uint64 now;
 
 	switch (replacement_admit_stage.phase) {
 	case CLUSTER_REPLACEMENT_ADMIT_IDLE:
@@ -4939,7 +4936,7 @@ cluster_reconfig_lmon_replacement_admit_tick(void)
 			return;
 		}
 	}
-		now = GetCurrentTimestamp();
+		now = cluster_storage_quorum_now_us();
 		if (cluster_reconfig_submit_replacement_marker_v3_async(
 				&replacement_admit_stage.marker_async,
 				replacement_admit_stage.admitted_marker.target_node_id,
@@ -4948,7 +4945,7 @@ cluster_reconfig_lmon_replacement_admit_tick(void)
 		return;
 
 	case CLUSTER_REPLACEMENT_ADMIT_MARKER_WAIT:
-		now = GetCurrentTimestamp();
+		now = cluster_storage_quorum_now_us();
 		marker_poll = cluster_reconfig_poll_join_marker_async(&replacement_admit_stage.marker_async,
 															  now, &marker_result, &elapsed_us);
 		if (marker_poll == CLUSTER_MARKER_POLL_PENDING || marker_poll == CLUSTER_MARKER_POLL_IDLE)
@@ -5870,7 +5867,9 @@ cluster_reconfig_joiner_self_tick(void)
 	if (replacement_admitted)
 		return;
 
-	now_us = (uint64)GetCurrentTimestamp();
+	now_us = cluster_storage_quorum_now_us();
+	if (now_us == 0)
+		return;
 	in_quorum = cluster_qvotec_in_quorum();
 	clean_leave_active = cluster_clean_leave_in_progress();
 	/* The managed bridge is not inferred from OFF+JOINING.  It is the exact
@@ -6602,12 +6601,17 @@ cluster_reconfig_lmon_tick(void)
 	}
 
 	for (i = 0; i < CLUSTER_MAX_NODES; i++) {
+		ClusterCssdPeerState peer_state;
+
 		if (i == self_id)
 			continue;
 		if (cluster_conf_lookup_node(i) == NULL)
 			continue; /* F11: skip un-declared peer */
 
-		if (cluster_cssd_get_peer_state(i) == CLUSTER_CSSD_PEER_DEAD) {
+		peer_state = cluster_cssd_get_peer_state(i);
+		if (peer_state == CLUSTER_CSSD_PEER_UNKNOWN)
+			return; /* An incomplete survivor set cannot drive membership. */
+		if (peer_state == CLUSTER_CSSD_PEER_DEAD) {
 			dead_bitmap_set_bit(dead_bitmap, i);
 		}
 	}
@@ -7458,7 +7462,7 @@ cluster_reconfig_apply_epoch_bump_as_coordinator(
 		failstop_fence_stage.async.has_staged_event = true;
 		(void)cluster_reconfig_submit_fence_stage(&failstop_fence_stage,
 												  CLUSTER_MARKER_KIND_FENCE_FAILSTOP,
-												  coordinator_node_id, GetCurrentTimestamp());
+												  coordinator_node_id);
 		/* LMON path: the local staged flag now covers the pending window. */
 		cluster_reconfig_set_prebump_sync_active(0);
 		return; /* fail-closed until the staged marker is majority-durable */
@@ -7877,7 +7881,7 @@ cluster_reconfig_release_ready_stage(void)
 }
 
 static bool
-cluster_reconfig_lmon_submit_ready_observer_pair(TimestampTz now)
+cluster_reconfig_lmon_submit_ready_observer_pair(uint64 now)
 {
 	static const uint8 zero_value[CLUSTER_QVOTEC_AUTHORITY_VALUE_BYTES] = { 0 };
 	ClusterReplacementEpisode capability_episode;
@@ -8245,7 +8249,7 @@ cluster_reconfig_release_closed_stage(void)
 }
 
 static bool
-cluster_reconfig_lmon_submit_closed_observer_pair(TimestampTz now)
+cluster_reconfig_lmon_submit_closed_observer_pair(uint64 now)
 {
 	static const uint8 zero_value[CLUSTER_QVOTEC_AUTHORITY_VALUE_BYTES] = { 0 };
 	ClusterReplacementEpisode capability_episode;
@@ -8528,14 +8532,14 @@ cluster_reconfig_lmon_replacement_closed_tick(void)
 	ClusterMarkerPollResult marker_poll;
 	uint32 marker_result = CLUSTER_JOIN_MARKER_SUBMIT_FAILED;
 	uint64 elapsed_us = 0;
-	TimestampTz now;
+	uint64 now;
 
 	if (!cluster_enabled || MyBackendType != B_LMON || !cluster_qvotec_in_quorum()
 		|| cluster_node_id < 0 || cluster_node_id >= CLUSTER_MAX_NODES)
 		return;
 	if (replacement_closed_stage.phase == CLUSTER_REPLACEMENT_CLOSED_STAGE_IDLE) {
 		cluster_marker_async_init(&replacement_closed_stage.marker_async);
-		(void)cluster_reconfig_lmon_submit_closed_observer_pair(GetCurrentTimestamp());
+		(void)cluster_reconfig_lmon_submit_closed_observer_pair(cluster_storage_quorum_now_us());
 		return;
 	}
 	if (replacement_closed_stage.phase == CLUSTER_REPLACEMENT_CLOSED_STAGE_DRAIN_AUTHORITY) {
@@ -8545,7 +8549,7 @@ cluster_reconfig_lmon_replacement_closed_tick(void)
 		return;
 	}
 
-	now = GetCurrentTimestamp();
+	now = cluster_storage_quorum_now_us();
 	if (!replacement_closed_stage.marker_completed) {
 		marker_poll = cluster_reconfig_poll_join_marker_async(
 			&replacement_closed_stage.marker_async, now, &marker_result, &elapsed_us);
@@ -8619,7 +8623,7 @@ cluster_reconfig_submit_join_marker(int32 target_node, const ClusterJoinCommitMa
 bool
 cluster_reconfig_submit_join_marker_async(ClusterMarkerAsync *a, int32 target_node,
 										  const ClusterJoinCommitMarker *m,
-										  ClusterMarkerAsyncKind kind, TimestampTz now)
+										  ClusterMarkerAsyncKind kind, uint64 now)
 {
 	int wait_ms;
 	struct Latch *qlatch;
@@ -8655,7 +8659,7 @@ cluster_reconfig_submit_join_marker_async(ClusterMarkerAsync *a, int32 target_no
 bool
 cluster_reconfig_submit_replacement_marker_v3_async(ClusterMarkerAsync *a, int32 target_node,
 													const ClusterReplacementCommitMarkerV3 *marker,
-													ClusterMarkerAsyncKind kind, TimestampTz now)
+													ClusterMarkerAsyncKind kind, uint64 now)
 {
 	uint8 image[CLUSTER_JCMK_REPLACEMENT_BYTES];
 	int wait_ms;
@@ -8694,7 +8698,7 @@ cluster_reconfig_submit_replacement_marker_v3_async(ClusterMarkerAsync *a, int32
 
 bool
 cluster_reconfig_verify_replacement_committed_closed_async(ClusterMarkerAsync *a, int32 target_node,
-														   TimestampTz now)
+														   uint64 now)
 {
 	int wait_ms;
 	struct Latch *qlatch;
@@ -8726,7 +8730,7 @@ cluster_reconfig_verify_replacement_committed_closed_async(ClusterMarkerAsync *a
 }
 
 ClusterMarkerPollResult
-cluster_reconfig_poll_join_marker_async(ClusterMarkerAsync *a, TimestampTz now, uint32 *out_result,
+cluster_reconfig_poll_join_marker_async(ClusterMarkerAsync *a, uint64 now, uint32 *out_result,
 										uint64 *out_elapsed_us)
 {
 	if (ReconfigShmem == NULL || a == NULL)
@@ -9069,7 +9073,7 @@ static bool
 cluster_reconfig_formation_disk_snapshot_current(void)
 {
 	const ClusterFormationDiskSnapshot *s = &ReconfigShmem->formation_disk_snapshot;
-	uint64 now = (uint64)GetCurrentTimestamp();
+	uint64 now = cluster_storage_quorum_now_us();
 	uint64 lease = (uint64)cluster_quorum_poll_interval_ms * 30 * 1000;
 
 	return cluster_write_fence_enforcement == CLUSTER_WRITE_FENCE_ENFORCE_ON && s->complete
@@ -9781,11 +9785,10 @@ cluster_reconfig_shared_cold_formation_tick_locked(void)
 		if (!cluster_marker_async_is_submitted(&cold_formation_state.initial_fence)) {
 			(void)cluster_write_fence_submit_marker_async(
 				&cold_formation_state.initial_fence, &baseline,
-				CLUSTER_MARKER_KIND_FORMATION_BASELINE, cluster_node_id, GetCurrentTimestamp());
+				CLUSTER_MARKER_KIND_FORMATION_BASELINE, cluster_node_id);
 			return;
 		}
-		if (cluster_write_fence_poll_marker_async(&cold_formation_state.initial_fence,
-												  GetCurrentTimestamp(), &result, NULL)
+		if (cluster_write_fence_poll_marker_async(&cold_formation_state.initial_fence, &result, NULL)
 				!= CLUSTER_MARKER_POLL_ACKED
 			|| result != CLUSTER_FENCE_MARKER_SUBMIT_ACK)
 			return;
@@ -10051,7 +10054,7 @@ cluster_reconfig_cold_formation_tick(void)
 		ereport(
 			LOG,
 			(errmsg_internal("cluster INITIAL formation consumer diagnostic"),
-			 errdetail("node=%d now_pg_us=%llu snapshot_complete=%u sampled_pg_us=%llu "
+			 errdetail("node=%d now_pg_us=%llu snapshot_complete=%u sampled_mono_us=%llu "
 					   "snapshot_boot=%llu self_boot=%llu max_epoch=%llu max_generation=%llu "
 					   "bootstrap_seq=%llu/%llu known=%016llx/%016llx fresh=%016llx/%016llx "
 					   "observe_ticks=%llu staged=%u fence_acked=%u marker_seq=%llu/%llu "
@@ -10875,7 +10878,7 @@ bool
 cluster_reconfig_submit_replacement_marker_v3_async(
 	ClusterMarkerAsync *a pg_attribute_unused(), int32 target_node pg_attribute_unused(),
 	const ClusterReplacementCommitMarkerV3 *marker pg_attribute_unused(),
-	ClusterMarkerAsyncKind kind pg_attribute_unused(), TimestampTz now pg_attribute_unused())
+	ClusterMarkerAsyncKind kind pg_attribute_unused(), uint64 now pg_attribute_unused())
 {
 	return false;
 }
@@ -10883,7 +10886,7 @@ cluster_reconfig_submit_replacement_marker_v3_async(
 bool
 cluster_reconfig_verify_replacement_committed_closed_async(
 	ClusterMarkerAsync *a pg_attribute_unused(), int32 target_node pg_attribute_unused(),
-	TimestampTz now pg_attribute_unused())
+	uint64 now pg_attribute_unused())
 {
 	return false;
 }
