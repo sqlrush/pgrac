@@ -30,6 +30,8 @@ static unsigned held_count, selections, provisions, reuses, activations, publica
 static bool select_candidate, select_hard_cap, needs_provision, needs_reuse;
 static bool candidate_taken, activation_ready, publication_ready, publication_current;
 static bool throw_provision;
+static bool first_retained, later_supply, reuse_failed;
+static uint32 candidate_segment;
 static unsigned adopt_at_boundary;
 static uint8 segment_state;
 static const ClusterUndoBlock0LiveOwnerPublication *last_publication;
@@ -68,17 +70,23 @@ LWLockHeldByMeInMode(LWLock *lock, LWLockMode mode pg_attribute_unused())
 }
 
 bool
-cluster_undo_segment_extend_or_create(uint8 owner, ClusterUndoSegmentExtendPlan *plan)
+cluster_undo_segment_extend_or_create(uint8 owner, ClusterUndoSegmentScan *scan,
+									  ClusterUndoSegmentExtendPlan *plan)
 {
 	UT_ASSERT_EQ(owner, 1);
 	UT_ASSERT(LWLockHeldByMeInMode(&record_storage.lifecycle_lock.lock, LW_EXCLUSIVE));
 	memset(plan, 0, sizeof(*plan));
 	selections++;
-	if (!select_candidate || selections > 1) {
+	if (first_retained && selections == 2)
+		UT_ASSERT_EQ(scan->next_slot, 2);
+	if (first_retained && later_supply && selections == 2)
+		candidate_segment = 3;
+	else if (!select_candidate || selections > 1) {
 		plan->at_hard_cap = select_hard_cap;
 		return false;
 	}
-	plan->segment_id = 2;
+	scan->next_slot = candidate_segment;
+	plan->segment_id = candidate_segment;
 	plan->generation = 1;
 	plan->needs_provision = needs_provision;
 	plan->needs_reuse = needs_reuse;
@@ -88,7 +96,7 @@ cluster_undo_segment_extend_or_create(uint8 owner, ClusterUndoSegmentExtendPlan 
 static void
 require_physical_boundary(uint32 segment, uint8 owner)
 {
-	UT_ASSERT_EQ(segment, 2);
+	UT_ASSERT_EQ(segment, candidate_segment);
 	UT_ASSERT_EQ(owner, 1);
 	UT_ASSERT(LWLockHeldByMeInMode(&record_storage.cursor_lock.lock, LW_EXCLUSIVE));
 	UT_ASSERT(!LWLockHeldByMeInMode(&record_storage.lifecycle_lock.lock, LW_EXCLUSIVE));
@@ -109,11 +117,16 @@ cluster_undo_segment_allocate(uint32 segment, uint8 owner)
 }
 
 uint32
-cluster_undo_segment_reuse_in_place(uint32 segment, uint8 owner, uint32 generation)
+cluster_undo_segment_reuse_in_place(uint32 segment, uint8 owner, uint32 generation, bool *retained)
 {
 	require_physical_boundary(segment, owner);
 	UT_ASSERT_EQ(generation, 1);
 	reuses++;
+	*retained = first_retained && segment == 2;
+	if (*retained || reuse_failed) {
+		segment_state = reuse_failed ? SEGMENT_ACTIVE : SEGMENT_RECYCLABLE;
+		return 0;
+	}
 	segment_state = candidate_taken ? SEGMENT_ACTIVE : SEGMENT_ALLOCATED;
 	if (adopt_at_boundary == 1)
 		cluster_tt_slot_rollover(0, 3, NULL);
@@ -123,7 +136,7 @@ cluster_undo_segment_reuse_in_place(uint32 segment, uint8 owner, uint32 generati
 uint8
 cluster_undo_segment_read_state(uint32 segment, uint8 owner)
 {
-	UT_ASSERT_EQ(segment, 2);
+	UT_ASSERT_EQ(segment, candidate_segment);
 	UT_ASSERT_EQ(owner, 1);
 	return segment_state;
 }
@@ -131,7 +144,7 @@ cluster_undo_segment_read_state(uint32 segment, uint8 owner)
 uint32
 cluster_undo_segment_generation(uint32 segment, uint8 owner)
 {
-	UT_ASSERT_EQ(segment, 2);
+	UT_ASSERT_EQ(segment, candidate_segment);
 	UT_ASSERT_EQ(owner, 1);
 	return 1;
 }
@@ -215,6 +228,8 @@ reset_rollover(void)
 	select_candidate = needs_provision = needs_reuse = candidate_taken = throw_provision = false;
 	select_hard_cap = activation_ready = publication_ready = publication_current = true;
 	segment_state = SEGMENT_ALLOCATED;
+	candidate_segment = 2;
+	first_retained = later_supply = reuse_failed = false;
 	last_publication = NULL;
 	adopt_at_boundary = 0;
 	cluster_tt_slot_rollover(0, 1, NULL);
@@ -234,6 +249,30 @@ assert_rollover_counts(uint64 generation, uint64 winner, uint64 lost_race)
 	if (available) {
 		UT_ASSERT_EQ(observed_winner, winner);
 		UT_ASSERT_EQ(observed_lost_race, lost_race);
+	}
+}
+
+UT_TEST(test_tt_rollover_continues_only_past_retained_segment)
+{
+	for (unsigned fault = 0; fault < 3; fault++) {
+		bool hard_cap = false;
+		bool no_effects = false;
+
+		reset_rollover();
+		select_candidate = needs_reuse = true;
+		first_retained = fault != 2;
+		reuse_failed = fault == 2;
+		later_supply = fault == 0;
+		UT_ASSERT_EQ(cluster_undo_tt_rollover_locked(0, 1, &hard_cap, &no_effects),
+					 later_supply ? 3 : 0);
+		UT_ASSERT_EQ(hard_cap, fault == 1);
+		/* Even a retained attempt may have published the resident image. */
+		UT_ASSERT(!no_effects);
+		UT_ASSERT_EQ(selections, first_retained ? 2 : 1);
+		UT_ASSERT_EQ(reuses, later_supply ? 2 : 1);
+		UT_ASSERT_EQ(publications, later_supply);
+		UT_ASSERT_EQ(cluster_tt_slot_current_segment(0), later_supply ? 3 : 1);
+		UT_ASSERT_EQ(held_count, 0);
 	}
 }
 
@@ -547,7 +586,8 @@ UT_TEST(test_actual_rollover_retires_old_volatile_origin_provenance)
 int
 main(void)
 {
-	UT_PLAN(14);
+	UT_PLAN(15);
+	UT_RUN(test_tt_rollover_continues_only_past_retained_segment);
 	UT_RUN(test_actual_rollover_retires_old_volatile_origin_provenance);
 	UT_RUN(test_pure_selection_failure_proves_no_effects);
 	UT_RUN(test_passive_winner_adoption_has_no_local_effects);

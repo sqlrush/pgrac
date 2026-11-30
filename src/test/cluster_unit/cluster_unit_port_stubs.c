@@ -24,10 +24,19 @@
 #include "cluster/cluster_storage_quorum.h"
 #include "cluster/cluster_semantic_survivor_close.h"
 #include "cluster/cluster_gcs_block.h"
+#include "cluster/cluster_tt_inventory.h"
 
 void __attribute__((weak))
 ExceptionalCondition(const char *condition pg_attribute_unused(),
 					 const char *file pg_attribute_unused(), int line pg_attribute_unused())
+{
+	abort();
+}
+
+/* A fixture using a live CURRENT flush must supply its storage boundary. */
+bool __attribute__((weak))
+cluster_undo_smgr_write_inventory_header(ClusterTTInventoryFlush *flush pg_attribute_unused(),
+										 const PGAlignedBlock *image pg_attribute_unused())
 {
 	abort();
 }

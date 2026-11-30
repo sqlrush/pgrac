@@ -33,6 +33,7 @@
  */
 #include "postgres.h"
 #include "cluster/cluster_undo_capacity.h"
+#include "cluster/cluster_tt_inventory.h"
 #include "cluster/cluster_undo_recovery.h"
 
 #include <dirent.h>
@@ -91,9 +92,48 @@ static uint8 cached_fd_owner = 0;
  */
 static ClusterUndoPathIntent cached_fd_intent = CLUSTER_UNDO_PATH_RUNTIME_SHARED;
 static int cached_fd = -1;
+/* A reopened file may reuse both the descriptor number and the same inode. */
+static uint64 cached_fd_generation;
 static bool cached_fd_exit_registered = false;
 static uint64 provision_temp_counter = 0;
 
+/* Backend-local, stack-owned registrations. A FATAL takes the shmem exit
+ * path without unwinding PG_FINALLY. Retire these before the bank detaches. */
+static dlist_head active_header_writers = DLIST_STATIC_INIT(active_header_writers);
+
+static bool
+header_inventory_registered(const ClusterTTInventoryFlush *writer)
+{
+	return writer != NULL && writer->write.owner == &writer->write
+		   && !dlist_node_is_detached(&writer->registration);
+}
+
+static bool
+header_inventory_retire(ClusterTTInventoryFlush *writer, const ClusterTTInventoryImageKey *key,
+						const PGAlignedBlock *image)
+{
+	bool published = false;
+
+	if (header_inventory_registered(writer)) {
+		int saved_errno = errno;
+
+		published = cluster_tt_inventory_finish(&writer->write, key, image);
+		dlist_delete_thoroughly(&writer->registration);
+		writer->slot_patch = NULL;
+		writer->written = false;
+		errno = saved_errno;
+	}
+	return published;
+}
+
+static void
+header_inventory_end(ClusterTTInventoryFlush *writer)
+{
+	header_inventory_retire(writer, NULL, NULL);
+}
+
+static void header_inventory_begin(ClusterUndoPathIntent intent, uint32 segment_id,
+								   uint8 owner_instance, ClusterTTInventoryFlush *writer);
 static bool provision_fsync_parent(const char *final_path);
 static bool header_write_recorded(int fd, ClusterUndoPathIntent intent, uint32 segment_id,
 								  uint8 owner_instance);
@@ -196,6 +236,9 @@ fd_cache_on_exit(int code, Datum arg)
 {
 	(void)code;
 	(void)arg;
+	while (!dlist_is_empty(&active_header_writers))
+		header_inventory_end(
+			dlist_head_element(ClusterTTInventoryFlush, registration, &active_header_writers));
 	fd_cache_close();
 }
 
@@ -245,6 +288,8 @@ get_segment_fd(ClusterUndoPathIntent intent, uint32 segment_id, uint8 owner_inst
 	cluster_undo_record_note_smgr_open();
 
 	cached_fd = fd;
+	if (cached_fd_generation != UINT64_MAX)
+		cached_fd_generation++;
 	cached_fd_segment = segment_id;
 	cached_fd_owner = owner_instance;
 	cached_fd_intent = intent;
@@ -476,7 +521,7 @@ cluster_undo_smgr_recovery_read_block_v1(uint32 segment, uint8 instance, uint32 
 
 static bool cluster_undo_smgr_recovery_materialize_v1_capacity_body(
 	uint32 segment, uint8 instance, const ClusterUndoSmgrRecoveryFileV1 *expected,
-	const char block0[BLCKSZ], const char final_header[BLCKSZ]);
+	const char block0[BLCKSZ], const char final_header[BLCKSZ], ClusterTTInventoryFlush *writer);
 
 bool
 cluster_undo_smgr_recovery_materialize_v1(uint32 segment, uint8 instance,
@@ -484,16 +529,18 @@ cluster_undo_smgr_recovery_materialize_v1(uint32 segment, uint8 instance,
 										  const char block0[BLCKSZ],
 										  const char final_header[BLCKSZ])
 {
+	volatile ClusterTTInventoryFlush writer = { 0 };
 	bool entered = cluster_undo_capacity_write_scope_begin();
 	bool result;
 
 	PG_TRY();
 	{
 		result = cluster_undo_smgr_recovery_materialize_v1_capacity_body(
-			segment, instance, expected, block0, final_header);
+			segment, instance, expected, block0, final_header, (ClusterTTInventoryFlush *)&writer);
 	}
 	PG_FINALLY();
 	{
+		header_inventory_end((ClusterTTInventoryFlush *)&writer);
 		cluster_undo_capacity_write_scope_end(entered);
 	}
 	PG_END_TRY();
@@ -503,7 +550,7 @@ cluster_undo_smgr_recovery_materialize_v1(uint32 segment, uint8 instance,
 static bool
 cluster_undo_smgr_recovery_materialize_v1_capacity_body(
 	uint32 segment, uint8 instance, const ClusterUndoSmgrRecoveryFileV1 *expected,
-	const char block0[BLCKSZ], const char final_header[BLCKSZ])
+	const char block0[BLCKSZ], const char final_header[BLCKSZ], ClusterTTInventoryFlush *writer)
 {
 	ClusterUndoSmgrRecoveryFileV1 observed;
 	PGAlignedBlock page;
@@ -536,8 +583,12 @@ cluster_undo_smgr_recovery_materialize_v1_capacity_body(
 			!= 0
 		|| strcmp(path, checked) != 0)
 		return false;
-	if (!expected->exists)
+	/* Creation makes the name visible at open. An existing file is changed
+	 * only after its predecessor has matched below. */
+	if (!expected->exists) {
+		header_inventory_begin(CLUSTER_UNDO_PATH_RECOVERY_SHARED, segment, instance, writer);
 		cluster_undo_capacity_write_mark();
+	}
 	fd = BasicOpenFile(path, flags);
 	if (fd < 0)
 		return false;
@@ -552,6 +603,8 @@ cluster_undo_smgr_recovery_materialize_v1_capacity_body(
 				 == 0
 			 && strcmp(path, checked) == 0;
 	if (ok) {
+		if (expected->exists)
+			header_inventory_begin(CLUSTER_UNDO_PATH_RECOVERY_SHARED, segment, instance, writer);
 		cluster_undo_capacity_write_mark();
 		ok = ftruncate(fd, UNDO_SEGMENT_SIZE_BYTES) == 0 && pg_fsync(fd) == 0;
 	}
@@ -587,25 +640,401 @@ cluster_undo_smgr_read_block(ClusterUndoPathIntent intent, uint32 segment_id, ui
 }
 
 
+/* These generic writers serialize I/O but do not carry the admitted root and
+ * generation. Invalidate even on ERROR; only the original owner may restage
+ * a qualified image after its entire canonical update has completed. */
+static void
+header_inventory_register(const ClusterTTInventoryImageKey *key, ClusterTTInventoryFlush *writer)
+{
+	cluster_undo_smgr_ensure_exit_hook();
+	if (cluster_tt_inventory_begin(key, &writer->write))
+		dlist_push_head(&active_header_writers, &writer->registration);
+}
+
+static void
+header_inventory_begin(ClusterUndoPathIntent intent, uint32 segment_id, uint8 owner_instance,
+					   ClusterTTInventoryFlush *writer)
+{
+	ClusterTTInventoryImageKey key = { .segment_id = segment_id };
+
+	if ((intent != CLUSTER_UNDO_PATH_RUNTIME_SHARED && intent != CLUSTER_UNDO_PATH_RECOVERY_SHARED)
+		|| cluster_node_id < 0 || owner_instance != cluster_node_id + 1)
+		return;
+	header_inventory_register(&key, writer);
+}
+
+/* Validate the original WAL-selected name before creating an empty file.
+ * A competing creator retains its file and its original length. */
+static int
+redo_create_file(ClusterUndoPathIntent intent, uint32 segment_id, uint8 owner_instance,
+				 const char *expected_path, ClusterTTInventoryFlush *writer, bool *created)
+{
+	char path[MAXPGPATH];
+	int fd;
+
+	*created = false;
+	if (expected_path == NULL || owner_instance == 0 || owner_instance > UNDO_OWNER_INSTANCE_MAX
+		|| segment_id == 0
+		|| (segment_id - 1) / CLUSTER_UNDO_SEGS_PER_INSTANCE + 1 != owner_instance
+		|| (intent != CLUSTER_UNDO_PATH_RECOVERY_SHARED
+			&& intent != cluster_undo_intent_for_owner(owner_instance))) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (cluster_undo_path_resolve(intent, owner_instance, segment_id, path, sizeof(path)) != 0
+		|| strcmp(path, expected_path) != 0) {
+		errno = ESTALE;
+		return -1;
+	}
+
+	header_inventory_begin(intent, segment_id, owner_instance, writer);
+	fd = BasicOpenFile(path, O_CREAT | O_EXCL | O_RDWR | PG_BINARY);
+	if (fd >= 0)
+		*created = true;
+	else if (errno == EEXIST)
+		fd = BasicOpenFile(path, O_RDWR | PG_BINARY);
+	return fd;
+}
+
+/* INIT/REUSE decide whether to resize after checking the predecessor. */
+int
+cluster_undo_smgr_redo_open_lifecycle(ClusterUndoPathIntent intent, uint32 segment_id,
+									  uint8 owner_instance, const char *path,
+									  ClusterTTInventoryFlush *writer)
+{
+	bool created;
+	int fd;
+
+	Assert(writer != NULL);
+	fd = BasicOpenFile(path, O_RDWR | PG_BINARY);
+	if (fd >= 0 || errno != ENOENT)
+		return fd;
+	return redo_create_file(intent, segment_id, owner_instance, path, writer, &created);
+}
+
+void
+cluster_undo_smgr_begin_redo_header(ClusterUndoPathIntent intent, uint32 segment_id,
+									uint8 owner_instance, ClusterTTInventoryFlush *writer)
+{
+	/* Creation may already have registered this operation. */
+	if (!header_inventory_registered(writer))
+		header_inventory_begin(intent, segment_id, owner_instance, writer);
+}
+
+int
+cluster_undo_smgr_redo_create_segment(ClusterUndoPathIntent intent, uint32 segment_id,
+									  uint8 owner_instance, const char *expected_path)
+{
+	volatile ClusterTTInventoryFlush writer = { 0 };
+	volatile int fd = -1;
+	volatile bool ready = false;
+
+	PG_TRY();
+	{
+		bool created;
+
+		fd = redo_create_file(intent, segment_id, owner_instance, expected_path,
+							  (ClusterTTInventoryFlush *)&writer, &created);
+		ready = fd >= 0 && (!created || ftruncate(fd, (off_t)UNDO_SEGMENT_SIZE_BYTES) == 0);
+	}
+	PG_FINALLY();
+	{
+		int saved_errno = errno;
+
+		if (fd >= 0 && !ready) {
+			(void)close(fd);
+			fd = -1;
+		}
+		header_inventory_end((ClusterTTInventoryFlush *)&writer);
+		errno = saved_errno;
+	}
+	PG_END_TRY();
+	return fd;
+}
+
+/* The shared file must be identifiable and full-sized before block-zero I/O
+ * can change it. Other physical routes retain their own checks. */
+typedef enum HeaderFileStatus {
+	HEADER_FILE_UNVERIFIED,
+	HEADER_FILE_MATCH,
+	HEADER_FILE_INVALID
+} HeaderFileStatus;
+
+static int
+header_cached_fd(ClusterUndoPathIntent intent, uint32 segment_id, uint8 owner_instance)
+{
+	return cached_fd_intent == intent && cached_fd_segment == segment_id
+				   && cached_fd_owner == owner_instance
+			   ? cached_fd
+			   : -1;
+}
+
+static HeaderFileStatus
+header_shared_path(ClusterUndoPathIntent intent, uint32 segment_id, uint8 owner_instance,
+				   char path[MAXPGPATH])
+{
+	bool selected;
+
+	if (intent != CLUSTER_UNDO_PATH_RUNTIME_SHARED || cluster_node_id < 0
+		|| owner_instance != cluster_node_id + 1)
+		return HEADER_FILE_UNVERIFIED;
+	if (cluster_undo_runtime_shared_path_resolve(owner_instance, segment_id, path, MAXPGPATH,
+												 &selected)
+		!= 0)
+		return selected ? HEADER_FILE_INVALID : HEADER_FILE_UNVERIFIED;
+	return HEADER_FILE_MATCH;
+}
+
+static bool
+header_named_file(const char *path, ClusterUndoSmgrRecoveryFileV1 *file)
+{
+	struct stat named;
+
+	if (lstat(path, &named) != 0)
+		return false;
+	if (!S_ISREG(named.st_mode) || named.st_size != UNDO_SEGMENT_SIZE_BYTES) {
+		errno = ESTALE;
+		return false;
+	}
+	*file = (ClusterUndoSmgrRecoveryFileV1){ .exists = true,
+											 .device = named.st_dev,
+											 .inode = named.st_ino,
+											 .size = named.st_size };
+	return true;
+}
+
+static HeaderFileStatus
+header_file_status(int fd, ClusterUndoPathIntent intent, uint32 segment_id, uint8 owner_instance,
+				   const ClusterUndoSmgrRecoveryFileV1 *expected,
+				   ClusterUndoSmgrRecoveryFileV1 *file)
+{
+	char path[MAXPGPATH];
+	ClusterUndoSmgrRecoveryFileV1 named;
+	HeaderFileStatus status;
+
+	if (fd < 0)
+		return HEADER_FILE_UNVERIFIED;
+	status = header_shared_path(intent, segment_id, owner_instance, path);
+	if (status != HEADER_FILE_MATCH)
+		return status;
+	if (!undo_recovery_file_stat(fd, file) || !header_named_file(path, &named))
+		return HEADER_FILE_INVALID;
+	if (!undo_recovery_file_same(&named, file)
+		|| (expected != NULL && expected->exists && !undo_recovery_file_same(expected, file))) {
+		errno = ESTALE;
+		return HEADER_FILE_INVALID;
+	}
+	return HEADER_FILE_MATCH;
+}
+
+static bool
+reject_header_fd(int fd)
+{
+	int saved_errno = errno;
+
+	if (fd >= 0 && fd == cached_fd)
+		fd_cache_close();
+	errno = saved_errno;
+	return false;
+}
+
+bool
+cluster_undo_smgr_owner_header_file(ClusterUndoPathIntent intent, uint32 segment, uint8 owner,
+									ClusterUndoSmgrRecoveryFileV1 *file)
+{
+	ClusterTTInventoryFlush dirty = { 0 };
+	ClusterUndoSmgrRecoveryFileV1 observed;
+	int fd = header_cached_fd(intent, segment, owner);
+	HeaderFileStatus status = header_file_status(fd, intent, segment, owner, file, &observed);
+
+	if (status == HEADER_FILE_MATCH) {
+		*file = observed;
+		return true;
+	}
+	/* A cached inventory entry for the old file is no longer usable. */
+	header_inventory_begin(intent, segment, owner, &dirty);
+	header_inventory_end(&dirty);
+	return reject_header_fd(fd);
+}
+
+/* Compare the held directory to the selected name on both sides of the
+ * leaf lookup. An absent ancestor or a dangling leaf symlink is not ENOENT
+ * for a missing segment in this directory. */
+static bool
+inventory_directory_matches(const char *path, const struct stat *held)
+{
+	struct stat named;
+
+	return lstat(path, &named) == 0 && S_ISDIR(named.st_mode) && named.st_nlink != 0
+		   && named.st_dev == held->st_dev && named.st_ino == held->st_ino;
+}
+
+static bool
+inventory_lookup_leaf(const ClusterTTInventoryScope *scope, uint32 segment_id, int dirfd,
+					  ClusterTTInventoryDirectory *directory, ClusterUndoSmgrRecoveryFileV1 *file)
+{
+	char path[MAXPGPATH];
+	char selected[MAXPGPATH];
+	char *leaf;
+	struct stat held;
+	struct stat entry;
+
+	if (dirfd < 0
+		|| header_shared_path(scope->root.intent, segment_id, scope->owner_instance, path)
+			   != HEADER_FILE_MATCH)
+		return false;
+	leaf = strrchr(path, '/');
+	if (leaf == NULL || leaf == path || leaf[1] == '\0')
+		return false;
+	*leaf++ = '\0';
+	if (fstat(dirfd, &held) != 0 || !S_ISDIR(held.st_mode) || held.st_nlink == 0
+		|| !inventory_directory_matches(path, &held))
+		return false;
+	if (fstatat(dirfd, leaf, &entry, AT_SYMLINK_NOFOLLOW) == 0) {
+		if (!S_ISREG(entry.st_mode) || entry.st_size != UNDO_SEGMENT_SIZE_BYTES)
+			return false;
+		*file = (ClusterUndoSmgrRecoveryFileV1){ .exists = true,
+												 .device = entry.st_dev,
+												 .inode = entry.st_ino,
+												 .size = entry.st_size };
+	} else if (errno != ENOENT)
+		return false;
+	if (!inventory_directory_matches(path, &held))
+		return false;
+	leaf[-1] = '/';
+	if (header_shared_path(scope->root.intent, segment_id, scope->owner_instance, selected)
+			!= HEADER_FILE_MATCH
+		|| strcmp(path, selected) != 0)
+		return false;
+	directory->device = held.st_dev;
+	directory->inode = held.st_ino;
+	return true;
+}
+
+static bool
+stage_inventory_entry(const ClusterUndoBlock0ResolvedRoot *root, uint32 segment_id,
+					  int instance_dirfd, bool missing_only)
+{
+	ClusterTTInventoryScope scope;
+	ClusterTTInventoryDirectory directory;
+	uint64 sequence;
+	ClusterUndoSmgrRecoveryFileV1 file = { 0 };
+	bool verified;
+
+	if (!cluster_tt_inventory_local_scope(root, &scope))
+		return false;
+	sequence = cluster_tt_inventory_address_sequence(&scope, segment_id);
+	if (sequence == UINT64_MAX)
+		return false;
+	verified = inventory_lookup_leaf(&scope, segment_id, instance_dirfd, &directory, &file);
+	return cluster_tt_inventory_finish_entry(&scope, segment_id, sequence,
+											 verified ? &directory : NULL, &file)
+		   && (!missing_only || !file.exists);
+}
+
+bool
+cluster_undo_smgr_stage_inventory_entry(const ClusterUndoBlock0ResolvedRoot *root,
+										uint32 segment_id, int instance_dirfd)
+{
+	return stage_inventory_entry(root, segment_id, instance_dirfd, false);
+}
+
+bool
+cluster_undo_smgr_stage_missing_inventory(const ClusterUndoBlock0ResolvedRoot *root,
+										  uint32 segment_id, int instance_dirfd)
+{
+	return stage_inventory_entry(root, segment_id, instance_dirfd, true);
+}
+
+bool
+cluster_undo_smgr_begin_cold_inventory(const ClusterUndoBlock0ResolvedRoot *root, uint32 segment_id,
+									   const ClusterUndoBlock0Generation *generation,
+									   ClusterTTInventoryColdRead *read)
+{
+	ClusterTTInventoryImageKey key = { .segment_id = segment_id };
+	char path[MAXPGPATH];
+	uint64 sequence;
+	uint64 fd_generation;
+
+	if (read == NULL || read->sequence != 0 || generation == NULL
+		|| !cluster_tt_inventory_local_scope(root, &key.scope))
+		return false;
+	key.generation = *generation;
+	sequence = cluster_tt_inventory_cold_sequence(&key);
+	if (sequence == UINT64_MAX)
+		return false;
+	if (header_shared_path(root->intent, segment_id, key.scope.owner_instance, path)
+		== HEADER_FILE_MATCH)
+		(void)header_named_file(path, &key.file);
+	/* The ordinary reader reuses this descriptor or installs exactly one
+	 * on a miss. A later eviction cannot vouch for the returned bytes. */
+	fd_generation = cached_fd_generation;
+	if (fd_generation >= UINT64_MAX - 1)
+		return false;
+	if (header_cached_fd(root->intent, segment_id, key.scope.owner_instance) < 0)
+		fd_generation++;
+	if (!cluster_tt_inventory_cold_begin(&key, sequence, read))
+		return false;
+	read->fd_generation = fd_generation;
+	return true;
+}
+
+bool
+cluster_undo_smgr_finish_cold_inventory(ClusterTTInventoryColdRead *read,
+										const ClusterUndoBlock0ResolvedRoot *root,
+										const ClusterUndoBlock0Generation *generation,
+										const PGAlignedBlock *image)
+{
+	ClusterTTInventoryImageKey final;
+	int fd;
+
+	if (read == NULL || read->sequence == 0)
+		return false;
+	/* The managed reader used the cached descriptor. Verify it against the
+	 * still-selected name before taking the inventory lock. A late failure
+	 * only discards this read; a concurrent writer keeps its own publication. */
+	final = read->expected;
+	if (image != NULL && generation != NULL && cached_fd_generation == read->fd_generation
+		&& cluster_tt_inventory_local_scope(root, &final.scope)) {
+		final.generation = *generation;
+		fd = header_cached_fd(root->intent, final.segment_id, final.scope.owner_instance);
+		if (header_file_status(fd, root->intent, final.segment_id, final.scope.owner_instance,
+							   &read->expected.file, &final.file)
+			== HEADER_FILE_MATCH)
+			return cluster_tt_inventory_cold_publish(read, &final, image);
+	}
+	read->sequence = 0;
+	return false;
+}
+
 static bool cluster_undo_smgr_write_block_capacity_body(ClusterUndoPathIntent intent,
 														uint32 segment_id, uint8 owner_instance,
 														uint32 block_no, const char *buf,
-														bool do_fsync);
+														bool do_fsync, int fd);
 
 bool
 cluster_undo_smgr_write_block(ClusterUndoPathIntent intent, uint32 segment_id, uint8 owner_instance,
 							  uint32 block_no, const char *buf, bool do_fsync)
 {
-	bool entered = cluster_undo_capacity_write_scope_begin();
+	ClusterTTInventoryFlush writer;
+	bool header = buf != NULL && block_no == 0;
+	volatile bool entered = false;
 	bool result;
 
+	if (header) {
+		memset(&writer, 0, sizeof(writer));
+		header_inventory_begin(intent, segment_id, owner_instance, &writer);
+	}
 	PG_TRY();
 	{
+		entered = cluster_undo_capacity_write_scope_begin();
 		result = cluster_undo_smgr_write_block_capacity_body(intent, segment_id, owner_instance,
-															 block_no, buf, do_fsync);
+															 block_no, buf, do_fsync, -1);
 	}
 	PG_FINALLY();
 	{
+		if (header)
+			header_inventory_end(&writer);
 		cluster_undo_capacity_write_scope_end(entered);
 	}
 	PG_END_TRY();
@@ -615,25 +1044,34 @@ cluster_undo_smgr_write_block(ClusterUndoPathIntent intent, uint32 segment_id, u
 static bool
 cluster_undo_smgr_write_block_capacity_body(ClusterUndoPathIntent intent, uint32 segment_id,
 											uint8 owner_instance, uint32 block_no, const char *buf,
-											bool do_fsync)
+											bool do_fsync, int fd)
 {
-	int fd;
 	off_t offset;
 	ssize_t nwritten;
 	bool ok = true;
 	uint32 acquired = UINT32_MAX;
 	PGAlignedBlock header;
+	bool verified_fd = fd >= 0;
 
 	if (buf == NULL || block_no >= UNDO_BLOCKS_PER_SEGMENT)
 		return false;
-	fd = get_segment_fd(intent, segment_id, owner_instance);
+	if (fd < 0)
+		fd = get_segment_fd(intent, segment_id, owner_instance);
 	if (fd < 0)
 		return false;
 	if (block_no == 0) {
+		ClusterUndoSmgrRecoveryFileV1 file;
+
 		memcpy(header.data, buf, BLCKSZ);
 		if (!cluster_undo_segment_header_seal(header.data)
 			|| !cluster_undo_block0_header_write_lock(segment_id, owner_instance, &acquired))
 			return false;
+		if (!verified_fd
+			&& header_file_status(fd, intent, segment_id, owner_instance, NULL, &file)
+				   == HEADER_FILE_INVALID) {
+			cluster_undo_block0_header_write_unlock(acquired);
+			return reject_header_fd(fd);
+		}
 		buf = header.data;
 	}
 	offset = (off_t)block_no * BLCKSZ;
@@ -652,6 +1090,79 @@ cluster_undo_smgr_write_block_capacity_body(ClusterUndoPathIntent intent, uint32
 	return ok;
 }
 
+bool
+cluster_undo_smgr_write_inventory_header(ClusterTTInventoryFlush *flush,
+										 const PGAlignedBlock *image)
+{
+	ClusterTTInventoryImageKey key = flush->write.expected;
+	int fd = header_cached_fd(key.scope.root.intent, key.segment_id, key.scope.owner_instance);
+	HeaderFileStatus status
+		= header_file_status(fd, key.scope.root.intent, key.segment_id, key.scope.owner_instance,
+							 &flush->write.expected.file, &key.file);
+
+	if (status == HEADER_FILE_INVALID
+		|| (flush->write.expected.file.exists && status != HEADER_FILE_MATCH)) {
+		header_inventory_register(&key, flush);
+		header_inventory_end(flush);
+		return reject_header_fd(fd);
+	}
+	if (status != HEADER_FILE_MATCH)
+		return cluster_undo_smgr_write_block(key.scope.root.intent, key.segment_id,
+											 key.scope.owner_instance, 0, image->data, true);
+	header_inventory_register(&key, flush);
+	/* The resident flush owns the capacity scope, fsync, and eventual install. */
+	flush->written = cluster_undo_smgr_write_block_capacity_body(
+		key.scope.root.intent, key.segment_id, key.scope.owner_instance, 0, image->data, true, fd);
+	return flush->written;
+}
+
+/* A partial writer can legitimately have updated a different full predecessor
+ * than the resident installer. The changed slot or either checksum in isolation
+ * cannot vouch for the other 47 slots. */
+static bool
+header_inventory_recheck_file(const ClusterTTInventoryFlush *flush, ClusterTTInventoryImageKey *key,
+							  const PGAlignedBlock *resident)
+{
+	const ClusterTTInventorySlotFlush *patch = flush->slot_patch;
+	int fd;
+
+	if (patch == NULL)
+		fd = header_cached_fd(key->scope.root.intent, key->segment_id, key->scope.owner_instance);
+	else {
+		if (cluster_undo_block0_inventory_pin_image(patch->pin, key) != resident
+			|| patch->pin->observed_generation.value != key->generation.value
+			|| resident == &patch->image || memcmp(resident->data, patch->image.data, BLCKSZ) != 0)
+			return false;
+		fd = patch->fd;
+	}
+	return header_file_status(fd, key->scope.root.intent, key->segment_id,
+							  key->scope.owner_instance, &flush->write.expected.file, &key->file)
+		   == HEADER_FILE_MATCH;
+}
+
+bool
+cluster_undo_smgr_finish_inventory_header(ClusterTTInventoryFlush *flush,
+										  const ClusterUndoBlock0ResolvedRoot *root,
+										  const ClusterUndoBlock0Generation *generation,
+										  const PGAlignedBlock *resident)
+{
+	ClusterTTInventoryImageKey final;
+	int saved_errno = errno;
+	bool published = false;
+
+	if (!header_inventory_registered(flush))
+		return false;
+	final = flush->write.expected;
+	if (flush->written && root != NULL && generation != NULL && resident != NULL
+		&& cluster_tt_inventory_local_scope(root, &final.scope)
+		&& header_inventory_recheck_file(flush, &final, resident)) {
+		final.generation = *generation;
+		published = header_inventory_retire(flush, &final, resident);
+	} else
+		header_inventory_end(flush);
+	errno = saved_errno;
+	return published;
+}
 
 /*
  * cluster_undo_smgr_read_header_bytes / _write_header_bytes (spec-3.11 D2)
@@ -683,18 +1194,14 @@ cluster_undo_smgr_read_header_bytes(ClusterUndoPathIntent intent, uint32 segment
 	return (nread == (ssize_t)len);
 }
 
+
 bool
 cluster_undo_smgr_write_header_bytes(ClusterUndoPathIntent intent, uint32 segment_id,
 									 uint8 owner_instance, uint32 offset, const char *buf,
 									 uint32 len)
 {
-	int fd;
-
-	if (buf == NULL || len == 0 || (uint64)offset + len > BLCKSZ)
-		return false;
-	fd = get_segment_fd(intent, segment_id, owner_instance);
-	return fd >= 0 && cluster_undo_smgr_header_writer_write(fd, intent, segment_id,
-		owner_instance, offset, buf, len);
+	return cluster_undo_smgr_patch_header(-1, intent, segment_id, owner_instance, offset, buf, len,
+										  NULL);
 }
 
 /* Leave a written header range to the checkpoint's fsync, or fsync it now
@@ -717,64 +1224,155 @@ cluster_undo_smgr_header_writer_open(ClusterUndoPathIntent intent, uint32 segmen
 	return fd < 0 ? -1 : dup(fd);
 }
 
-static bool cluster_undo_smgr_header_writer_write_capacity_body(int fd,
-																ClusterUndoPathIntent intent,
-																uint32 segment_id,
-																uint8 owner_instance, uint32 offset,
-																const char *buf, uint32 len);
+static bool
+cluster_undo_smgr_header_writer_write_capacity_body(int fd, ClusterUndoPathIntent intent,
+													uint32 segment_id, uint8 owner_instance,
+													uint32 offset, const char *buf, uint32 len,
+													const ClusterTTInventoryImageKey *owner_key,
+													ClusterTTInventorySlotFlush *patch)
+{
+	PGAlignedBlock scratch;
+	PGAlignedBlock *page = patch ? &patch->image : &scratch;
+	ClusterUndoHeaderIntegrity integrity;
+	ClusterUndoSmgrRecoveryFileV1 file;
+	uint32 acquired;
+	bool ok = false;
+
+	if (!cluster_undo_block0_header_write_lock(segment_id, owner_instance, &acquired))
+		return false;
+	if (patch == NULL) {
+		HeaderFileStatus status = header_file_status(fd, intent, segment_id, owner_instance,
+													 owner_key ? &owner_key->file : NULL, &file);
+		if (status == HEADER_FILE_INVALID || (owner_key != NULL && status != HEADER_FILE_MATCH)) {
+			cluster_undo_block0_header_write_unlock(acquired);
+			return reject_header_fd(fd);
+		}
+	}
+	if (pg_pread(fd, page->data, BLCKSZ, 0) != BLCKSZ) {
+		cluster_undo_record_note_smgr_pread();
+		goto done;
+	}
+	cluster_undo_record_note_smgr_pread();
+	integrity = cluster_undo_segment_header_integrity(page->data);
+	if (integrity == CLUSTER_UNDO_HEADER_CORRUPT
+		|| !UndoSegmentHeader_identity_matches(page->data, segment_id, owner_instance)
+		|| (owner_key != NULL
+			&& ((const UndoSegmentHeaderData *)page->data)->wrap_count
+				   != owner_key->generation.value))
+		goto done;
+	memcpy(page->data + offset, buf, len);
+	if (!cluster_undo_segment_header_seal(page->data))
+		goto done;
+	cluster_undo_capacity_write_mark();
+	ok = pg_pwrite(fd, page->data, BLCKSZ, 0) == BLCKSZ;
+	cluster_undo_record_note_smgr_pwrite();
+	if (ok)
+		ok = header_write_recorded(fd, intent, segment_id, owner_instance);
+	if (ok && patch != NULL && integrity == CLUSTER_UNDO_HEADER_VALID)
+		patch->flush.written = true;
+done:
+	cluster_undo_block0_header_write_unlock(acquired);
+	return ok;
+}
 
 bool
 cluster_undo_smgr_header_writer_write(int fd, ClusterUndoPathIntent intent, uint32 segment_id,
 									  uint8 owner_instance, uint32 offset, const char *buf,
 									  uint32 len)
 {
-	bool entered = cluster_undo_capacity_write_scope_begin();
+	return fd >= 0
+		   && cluster_undo_smgr_patch_header(fd, intent, segment_id, owner_instance, offset, buf,
+											 len, NULL);
+}
+
+static bool
+header_full_slot(uint32 offset, uint32 len)
+{
+	const size_t start = offsetof(UndoSegmentHeaderData, tt_slots);
+
+	return len == sizeof(TTSlot) && offset >= start
+		   && offset < start + TT_SLOTS_PER_SEGMENT * sizeof(TTSlot)
+		   && (offset - start) % sizeof(TTSlot) == 0;
+}
+
+static bool
+header_slot_owner_matches(const ClusterTTInventorySlotFlush *patch,
+						  const ClusterTTInventoryImageKey *key, uint32 segment_id,
+						  uint8 owner_instance)
+{
+	return patch->flush.write.owner == NULL
+		   && key->scope.root.intent == CLUSTER_UNDO_PATH_RUNTIME_SHARED
+		   && key->segment_id == segment_id && key->scope.owner_instance == owner_instance
+		   && key->generation.known && key->generation.value != UINT32_MAX
+		   && cluster_undo_block0_inventory_pin_image(patch->pin, key) != NULL
+		   && patch->pin->observed_generation.value == key->generation.value;
+}
+
+bool
+cluster_undo_smgr_patch_header(int fd, ClusterUndoPathIntent intent, uint32 segment_id,
+							   uint8 owner_instance, uint32 offset, const char *buf, uint32 len,
+							   ClusterTTInventorySlotFlush *patch)
+{
+	ClusterTTInventoryFlush generic = { 0 };
+	ClusterTTInventorySlotFlush *qualified = NULL;
+	const ClusterTTInventoryImageKey *owner_key = NULL;
+	volatile bool entered = false;
 	bool result;
 
+	if (fd < -1 || buf == NULL || len == 0 || (uint64)offset + len > BLCKSZ)
+		return false;
+	if (patch != NULL && intent == CLUSTER_UNDO_PATH_RUNTIME_SHARED
+		&& header_full_slot(offset, len)) {
+		ClusterTTInventoryImageKey key = patch->flush.write.expected;
+		int target = fd >= 0 ? fd : header_cached_fd(intent, segment_id, owner_instance);
+		HeaderFileStatus status = header_file_status(target, intent, segment_id, owner_instance,
+													 &patch->flush.write.expected.file, &key.file);
+
+		if (status == HEADER_FILE_INVALID
+			|| !header_slot_owner_matches(patch, &key, segment_id, owner_instance)) {
+			header_inventory_begin(intent, segment_id, owner_instance, &generic);
+			header_inventory_end(&generic);
+			return status == HEADER_FILE_INVALID ? reject_header_fd(target) : false;
+		}
+		/* The pin constrains the physical write even on a cold fd cache or
+		 * without a bank registration. Compare against the locked disk read. */
+		owner_key = &patch->flush.write.expected;
+		if (status == HEADER_FILE_MATCH) {
+			header_inventory_register(&key, &patch->flush);
+			if (header_inventory_registered(&patch->flush)) {
+				patch->fd = target;
+				patch->flush.slot_patch = patch;
+				patch->flush.written = false;
+				qualified = patch;
+			}
+		}
+	}
+	if (qualified == NULL)
+		header_inventory_begin(intent, segment_id, owner_instance, &generic);
 	PG_TRY();
 	{
-		result = cluster_undo_smgr_header_writer_write_capacity_body(
-			fd, intent, segment_id, owner_instance, offset, buf, len);
+		int target = fd;
+
+		entered = cluster_undo_capacity_write_scope_begin();
+		if (qualified != NULL)
+			target = qualified->fd;
+		else if (target < 0)
+			target = get_segment_fd(intent, segment_id, owner_instance);
+		result = target >= 0
+				 && cluster_undo_smgr_header_writer_write_capacity_body(target, intent, segment_id,
+																		owner_instance, offset, buf,
+																		len, owner_key, qualified);
 	}
 	PG_FINALLY();
 	{
+		if (qualified == NULL)
+			header_inventory_end(&generic);
+		else if (!qualified->flush.written)
+			header_inventory_end(&qualified->flush);
 		cluster_undo_capacity_write_scope_end(entered);
 	}
 	PG_END_TRY();
 	return result;
-}
-
-static bool
-cluster_undo_smgr_header_writer_write_capacity_body(int fd, ClusterUndoPathIntent intent,
-													uint32 segment_id, uint8 owner_instance,
-													uint32 offset, const char *buf, uint32 len)
-{
-	PGAlignedBlock page;
-	uint32 acquired;
-	bool ok = false;
-
-	if (fd < 0 || buf == NULL || len == 0 || (uint64)offset + len > BLCKSZ
-		|| !cluster_undo_block0_header_write_lock(segment_id, owner_instance, &acquired))
-		return false;
-	if (pg_pread(fd, page.data, BLCKSZ, 0) != BLCKSZ) {
-		cluster_undo_record_note_smgr_pread();
-		goto done;
-	}
-	cluster_undo_record_note_smgr_pread();
-	if (cluster_undo_segment_header_integrity(page.data) == CLUSTER_UNDO_HEADER_CORRUPT
-		|| !UndoSegmentHeader_identity_matches(page.data, segment_id, owner_instance))
-		goto done;
-	memcpy(page.data + offset, buf, len);
-	if (!cluster_undo_segment_header_seal(page.data))
-		goto done;
-	cluster_undo_capacity_write_mark();
-	ok = pg_pwrite(fd, page.data, BLCKSZ, 0) == BLCKSZ;
-	cluster_undo_record_note_smgr_pwrite();
-	if (ok)
-		ok = header_write_recorded(fd, intent, segment_id, owner_instance);
- done:
-	cluster_undo_block0_header_write_unlock(acquired);
-	return ok;
 }
 
 void
@@ -795,6 +1393,7 @@ typedef struct RecoveryHeaderStamp {
 	ResourceOwner owner;
 	uint64 token;
 	RecoveryHeaderStampKind kind;
+	ClusterTTInventoryWrite inventory; /* retired before the original held FD is released */
 	bool failed;
 	bool durable;
 	ClusterRecoveryTTAbortV1 record;
@@ -822,6 +1421,8 @@ recovery_header_stamp_release(void)
 
 	if (fd < 0)
 		return false;
+	/* The ResourceOwner and shmem-exit callbacks also cover an interrupted write. */
+	cluster_tt_inventory_finish(&recovery_header_stamp.inventory, NULL, NULL);
 	memset(&recovery_header_stamp, 0, sizeof(recovery_header_stamp));
 	recovery_header_stamp.fd = -1;
 	ok = close(fd) == 0;
@@ -984,21 +1585,28 @@ cluster_undo_smgr_recovery_abort_prepare_tx_v1(ClusterWalInputsV1 *inputs,
 }
 
 static bool recovery_header_stamp_write_capacity_body(ClusterUndoSmgrRecoveryStampV1 stamp,
-													  RecoveryHeaderStampKind kind);
+													  RecoveryHeaderStampKind kind,
+													  volatile bool *registered);
 
 static bool
 recovery_header_stamp_write(ClusterUndoSmgrRecoveryStampV1 stamp, RecoveryHeaderStampKind kind)
 {
 	bool entered = cluster_undo_capacity_write_scope_begin();
+	volatile bool registered = false;
 	bool result;
 
 	PG_TRY();
 	{
-		result = recovery_header_stamp_write_capacity_body(stamp, kind);
+		result = recovery_header_stamp_write_capacity_body(stamp, kind, &registered);
 	}
 	PG_FINALLY();
 	{
+		int saved_errno = errno;
+
+		if (registered && recovery_header_stamp.token == stamp.token)
+			cluster_tt_inventory_finish(&recovery_header_stamp.inventory, NULL, NULL);
 		cluster_undo_capacity_write_scope_end(entered);
+		errno = saved_errno;
 	}
 	PG_END_TRY();
 	return result;
@@ -1006,7 +1614,7 @@ recovery_header_stamp_write(ClusterUndoSmgrRecoveryStampV1 stamp, RecoveryHeader
 
 static bool
 recovery_header_stamp_write_capacity_body(ClusterUndoSmgrRecoveryStampV1 stamp,
-										  RecoveryHeaderStampKind kind)
+										  RecoveryHeaderStampKind kind, volatile bool *registered)
 {
 	RecoveryHeaderStamp *stage = &recovery_header_stamp;
 	PGAlignedBlock observed;
@@ -1038,6 +1646,19 @@ recovery_header_stamp_write_capacity_body(ClusterUndoSmgrRecoveryStampV1 stamp,
 		&& !cluster_wal_inputs_tx_abort_authorized_v1(stage->tx_inputs, &stage->record))
 		goto refused;
 	if (memcmp(stage->before.data, stage->after.data, BLCKSZ) != 0) {
+		/* The validated header names the actual target, which may be
+		 * foreign. Only a segment in this bank can acquire a writer.
+		 * Keep it dirty through sync and the original final readback. */
+		ClusterTTInventoryImageKey key = { .segment_id = header->segment_id };
+
+		if (header->owner_instance == cluster_node_id + 1) {
+			*registered = cluster_tt_inventory_begin(&key, &stage->inventory);
+			/* Registration can wait for a publisher. Recheck the original
+			 * post-EOR guard before using the held descriptor. */
+			if (stage->tx_inputs != NULL
+				&& !cluster_wal_inputs_tx_abort_authorized_v1(stage->tx_inputs, &stage->record))
+				goto refused;
+		}
 		cluster_undo_capacity_write_mark();
 		size = pg_pwrite(stage->fd, stage->after.data, BLCKSZ, 0);
 		cluster_undo_record_note_smgr_pwrite();
@@ -1778,23 +2399,40 @@ provision_fsync_parent(const char *final_path)
 
 static ClusterUndoSmgrPublishResult cluster_undo_smgr_provision_temp_publish_capacity_body(
 	ClusterUndoPathIntent intent, uint32 segment_id, uint8 owner_instance, const char *temp_path,
-	const char block0[BLCKSZ]);
+	const char block0[BLCKSZ], ClusterTTInventoryFlush *writer);
 
 ClusterUndoSmgrPublishResult
 cluster_undo_smgr_provision_temp_publish(ClusterUndoPathIntent intent, uint32 segment_id,
 										 uint8 owner_instance, const char *temp_path,
 										 const char block0[BLCKSZ])
 {
-	bool entered = cluster_undo_capacity_write_scope_begin();
+	return cluster_undo_smgr_provision_inventory_publish(intent, segment_id, owner_instance,
+														 temp_path, block0, NULL);
+}
+
+ClusterUndoSmgrPublishResult
+cluster_undo_smgr_provision_inventory_publish(ClusterUndoPathIntent intent, uint32 segment_id,
+											  uint8 owner_instance, const char *temp_path,
+											  const char block0[BLCKSZ],
+											  ClusterTTInventoryFlush *owner)
+{
+	volatile ClusterTTInventoryFlush local = { 0 };
+	bool entered;
 	ClusterUndoSmgrPublishResult result;
 
+	if (owner != NULL && owner->write.owner != NULL)
+		return CLUSTER_UNDO_SMGR_PUBLISH_IO_ERROR;
+	entered = cluster_undo_capacity_write_scope_begin();
 	PG_TRY();
 	{
 		result = cluster_undo_smgr_provision_temp_publish_capacity_body(
-			intent, segment_id, owner_instance, temp_path, block0);
+			intent, segment_id, owner_instance, temp_path, block0,
+			owner != NULL ? owner : (ClusterTTInventoryFlush *)&local);
 	}
 	PG_FINALLY();
 	{
+		if (owner == NULL)
+			header_inventory_end((ClusterTTInventoryFlush *)&local);
 		cluster_undo_capacity_write_scope_end(entered);
 	}
 	PG_END_TRY();
@@ -1805,7 +2443,8 @@ static ClusterUndoSmgrPublishResult
 cluster_undo_smgr_provision_temp_publish_capacity_body(ClusterUndoPathIntent intent,
 													   uint32 segment_id, uint8 owner_instance,
 													   const char *temp_path,
-													   const char block0[BLCKSZ])
+													   const char block0[BLCKSZ],
+													   ClusterTTInventoryFlush *writer)
 {
 	char final_path[MAXPGPATH];
 	PGAlignedBlock observed, sealed;
@@ -1822,6 +2461,8 @@ cluster_undo_smgr_provision_temp_publish_capacity_body(ClusterUndoPathIntent int
 	memcpy(sealed.data, block0, BLCKSZ);
 	if (!cluster_undo_segment_header_seal(sealed.data))
 		return CLUSTER_UNDO_SMGR_PUBLISH_IO_ERROR;
+	/* A previous link may have made this inode visible before temp cleanup. */
+	header_inventory_begin(intent, segment_id, owner_instance, writer);
 	fd = BasicOpenFile(temp_path, O_RDWR | PG_BINARY);
 	if (fd < 0)
 		return CLUSTER_UNDO_SMGR_PUBLISH_IO_ERROR;

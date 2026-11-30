@@ -18,6 +18,7 @@
  */
 #include "postgres.h"
 #include "cluster/cluster_undo_capacity.h"
+#include "cluster/cluster_tt_inventory.h"
 
 #include "access/xlog.h"
 #include "miscadmin.h"
@@ -884,26 +885,32 @@ cluster_undo_block0_provision_begin(const ClusterUndoBlock0LogicalKey *logical,
 
 
 static void cluster_undo_block0_provision_publish_capacity_body(ClusterUndoBlock0Pin *pin,
-																XLogRecPtr init_lsn);
+																XLogRecPtr init_lsn,
+																ClusterTTInventoryFlush *writer);
 
 void
 cluster_undo_block0_provision_publish(ClusterUndoBlock0Pin *pin, XLogRecPtr init_lsn)
 {
+	volatile ClusterTTInventoryFlush writer = { 0 };
 	bool entered = cluster_undo_capacity_write_scope_begin();
 
 	PG_TRY();
 	{
-		cluster_undo_block0_provision_publish_capacity_body(pin, init_lsn);
+		cluster_undo_block0_provision_publish_capacity_body(pin, init_lsn,
+															(ClusterTTInventoryFlush *)&writer);
 	}
 	PG_FINALLY();
 	{
+		cluster_undo_smgr_finish_inventory_header((ClusterTTInventoryFlush *)&writer, NULL, NULL,
+												  NULL);
 		cluster_undo_capacity_write_scope_end(entered);
 	}
 	PG_END_TRY();
 }
 
 static void
-cluster_undo_block0_provision_publish_capacity_body(ClusterUndoBlock0Pin *pin, XLogRecPtr init_lsn)
+cluster_undo_block0_provision_publish_capacity_body(ClusterUndoBlock0Pin *pin, XLogRecPtr init_lsn,
+													ClusterTTInventoryFlush *writer)
 {
 	ClusterUndoBlock0OwnedResource *owned;
 	ClusterUndoBlock0SlotData *meta;
@@ -933,9 +940,9 @@ cluster_undo_block0_provision_publish_capacity_body(ClusterUndoBlock0Pin *pin, X
 
 	cluster_undo_capacity_write_mark();
 	XLogFlush(init_lsn);
-	publish_result = cluster_undo_smgr_provision_temp_publish(
+	publish_result = cluster_undo_smgr_provision_inventory_publish(
 		meta->resolved_root.intent, meta->logical.segment_id, meta->logical.owner_instance,
-		owned->temp_path, sealed.data);
+		owned->temp_path, sealed.data, writer);
 	if (publish_result == CLUSTER_UNDO_SMGR_PUBLISH_EXISTS) {
 		if (cluster_undo_smgr_probe_segment(meta->resolved_root.intent, meta->logical.segment_id,
 											meta->logical.owner_instance, frame)
@@ -1844,21 +1851,63 @@ cluster_undo_block0_mark_wal_dirty(ClusterUndoBlock0Pin *pin, XLogRecPtr wal_lsn
 }
 
 
+/* Return the frame only to the backend holding this exact live owner's X
+ * pin. The expected successor generation is checked by the writer; a whole
+ * segment reuse may legitimately advance it from the pin's predecessor. */
+const PGAlignedBlock *
+cluster_undo_block0_inventory_pin_image(const ClusterUndoBlock0Pin *pin,
+										const ClusterTTInventoryImageKey *key)
+{
+	ClusterUndoBlock0SlotData *meta;
+	ClusterUndoBlock0OwnedResource *resource;
+
+	if (Block0Ctl == NULL || pin == NULL || key == NULL || pin->slot < 0
+		|| pin->slot >= CLUSTER_UNDO_BLOCK0_SLOT_COUNT || pin->mode != CLUSTER_UNDO_BLOCK0_EXCLUSIVE
+		|| pin->proof.kind != CLUSTER_UNDO_BLOCK0_LIVE_OWNER || !pin->observed_generation.known)
+		return NULL;
+	resource = block0_resource_find(pin, CLUSTER_UNDO_BLOCK0_OWNED_LOCKED_PIN);
+	if (resource == NULL || resource->slot != pin->slot)
+		return NULL;
+	meta = &Block0Slots[pin->slot].data;
+	if (!LWLockHeldByMeInMode(&meta->content_lock, LW_EXCLUSIVE)
+		|| !block0_authority_proof_matches(&meta->proof, &pin->proof)
+		|| !cluster_undo_block0_generation_matches(&meta->generation, &pin->observed_generation)
+		|| meta->logical.segment_id != pin->logical.segment_id
+		|| meta->logical.segment_id != key->segment_id
+		|| meta->logical.owner_instance != pin->logical.owner_instance
+		|| meta->logical.owner_instance != key->scope.owner_instance
+		|| !cluster_undo_block0_root_matches(&pin->resolved_root, &meta->resolved_root)
+		|| !cluster_undo_block0_root_matches(&meta->resolved_root, &key->scope.root)
+		|| meta->frame_index >= Block0Ctl->frame_count)
+		return NULL;
+	return (const PGAlignedBlock *)BLOCK0_FRAME_DATA(meta->frame_index);
+}
+
 static void cluster_undo_block0_flush_sync_capacity_body(ClusterUndoBlock0Pin *pin,
 														 const char *successor_page,
 														 XLogRecPtr required_wal_lsn,
-														 bool fsync_parent);
+														 bool fsync_parent,
+														 ClusterTTInventoryFlush *inventory);
 
 void
 cluster_undo_block0_flush_sync(ClusterUndoBlock0Pin *pin, const char *successor_page,
 							   XLogRecPtr required_wal_lsn, bool fsync_parent)
+{
+	cluster_undo_block0_flush_sync_inventory(pin, successor_page, required_wal_lsn, fsync_parent,
+											 NULL);
+}
+
+void
+cluster_undo_block0_flush_sync_inventory(ClusterUndoBlock0Pin *pin, const char *successor_page,
+										 XLogRecPtr required_wal_lsn, bool fsync_parent,
+										 ClusterTTInventoryFlush *inventory)
 {
 	bool entered = cluster_undo_capacity_write_scope_begin();
 
 	PG_TRY();
 	{
 		cluster_undo_block0_flush_sync_capacity_body(pin, successor_page, required_wal_lsn,
-													 fsync_parent);
+													 fsync_parent, inventory);
 	}
 	PG_FINALLY();
 	{
@@ -1869,7 +1918,8 @@ cluster_undo_block0_flush_sync(ClusterUndoBlock0Pin *pin, const char *successor_
 
 static void
 cluster_undo_block0_flush_sync_capacity_body(ClusterUndoBlock0Pin *pin, const char *successor_page,
-											 XLogRecPtr required_wal_lsn, bool fsync_parent)
+											 XLogRecPtr required_wal_lsn, bool fsync_parent,
+											 ClusterTTInventoryFlush *inventory)
 {
 	ClusterUndoBlock0SlotData *meta;
 	ClusterUndoBlock0Generation successor_generation;
@@ -1903,8 +1953,16 @@ cluster_undo_block0_flush_sync_capacity_body(ClusterUndoBlock0Pin *pin, const ch
 		flush_lsn = meta->last_wal_lsn;
 	if (!XLogRecPtrIsInvalid(flush_lsn))
 		XLogFlush(flush_lsn);
-	if (!cluster_undo_smgr_write_block(meta->resolved_root.intent, meta->logical.segment_id,
-									   meta->logical.owner_instance, 0, sealed.data, true))
+	if (inventory != NULL && inventory->write.expected.generation.known
+		&& cluster_undo_block0_generation_matches(&successor_generation,
+												  &inventory->write.expected.generation)
+		&& cluster_undo_block0_inventory_pin_image(pin, &inventory->write.expected) != NULL) {
+		if (!cluster_undo_smgr_write_inventory_header(inventory, &sealed))
+			ereport(ERROR, (errmsg("could not flush undo block zero")));
+	} else if ((inventory != NULL && inventory->write.expected.file.exists)
+			   || !cluster_undo_smgr_write_block(
+				   meta->resolved_root.intent, meta->logical.segment_id,
+				   meta->logical.owner_instance, 0, sealed.data, true))
 		ereport(ERROR, (errmsg("could not flush undo block zero")));
 
 	cluster_undo_capacity_write_mark();

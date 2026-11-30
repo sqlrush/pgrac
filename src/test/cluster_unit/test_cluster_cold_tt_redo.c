@@ -3507,7 +3507,7 @@ UT_TEST(tt_top_tx_c0_producer_derives_base_from_native_reuse)
 UT_TEST(tt_top_tx_c0_rebuilds_damaged_base_only_from_sealed_full_lifecycle)
 {
 	for (int image = 0; image < 3; image++) {
-		for (int fault = 0; fault < 3; fault++) {
+		for (int fault = 0; fault < (image == 2 ? 4 : 3); fault++) {
 			TtRedoFixture f;
 			FakeXactRecord fake;
 			PGAlignedBlock newer;
@@ -3518,6 +3518,11 @@ UT_TEST(tt_top_tx_c0_rebuilds_damaged_base_only_from_sealed_full_lifecycle)
 			ClusterColdTopTxC0ProducerResultV1 out;
 
 			tt_redo_fixture(&f, image == 0 ? 200 : 300, RF_SIDE_PLAN_RECOVERY);
+			/* Compare the same zero-checksum REUSE predecessor with and
+			 * without the retained slot 47 head. */
+			if (fault == 3)
+				((UndoSegmentHeaderData *)f.base.data)->tt_slots[47].first_undo_block
+					= (UBA)InvalidUba_init;
 			UT_ASSERT(cluster_undo_segment_header_seal(f.base.data));
 			if (fault == 0)
 				((UndoSegmentHeaderData *)f.base.data)->segment_id ^= 1;
@@ -3561,10 +3566,10 @@ UT_TEST(tt_top_tx_c0_rebuilds_damaged_base_only_from_sealed_full_lifecycle)
 				tt_redo_destroy(&f);
 				continue;
 			}
-			if (image == 1 && fault == 2) {
-				/* Legacy zero is unverified, not corrupt. INIT must not erase
-				 * slot 47, whose earlier BIND is absent from this retained cut. */
-				UT_ASSERT(!cluster_cold_typed_tt_redo_header_v1(&f.typed, 0, 0, &folded));
+			if (fault == 2) {
+				/* Legacy zero is unverified. Neither INIT nor REUSE may erase
+				 * the retained slot 47 head missing from this cut. */
+				tt_redo_refuses(&f, 0, 0);
 				UT_ASSERT(!cluster_cold_typed_tt_redo_inventory_v1(&f.typed));
 				tt_redo_destroy(&f);
 				continue;
@@ -3887,6 +3892,8 @@ UT_TEST(tt_top_tx_c0_producer_refuses_exact_historical_terminal)
 {
 	for (int carrier = 0; carrier < 2; carrier++) {
 		for (int field = 0; field < 6; field++) {
+			bool physical;
+			bool effective;
 			TtRedoFixture f;
 			FakeXactRecord fake;
 			RfSideOnlineOperationV1 terminal;
@@ -3941,8 +3948,8 @@ UT_TEST(tt_top_tx_c0_producer_refuses_exact_historical_terminal)
 			tt_top_tx_c0_inputs(&f, &input, &proof, &shape);
 			tt_top_tx_effects_complete(&f);
 			tt_top_tx_endpoints_complete(&f);
-			bool physical = cluster_cold_typed_effects_nonempty_v1(&f.typed);
-			bool effective = (field != 0) && physical;
+			physical = cluster_cold_typed_effects_nonempty_v1(&f.typed);
+			effective = (field != 0) && physical;
 
 			memset(&out, 0xa9, sizeof(out));
 			UT_ASSERT_EQ(cluster_cold_typed_top_tx_c0_producer_v1(
@@ -3959,6 +3966,7 @@ UT_TEST(tt_top_tx_c0_producer_refuses_exact_historical_terminal)
 UT_TEST(tt_top_tx_c0_producer_requires_original_checkpoint)
 {
 	for (int fault = 0; fault < 18; fault++) {
+		bool effective;
 		TtRedoFixture f;
 		TtCheckpointOwnerFixtureV1 *owner;
 		ClusterColdTtSlotInputV1 input;
@@ -3975,7 +3983,7 @@ UT_TEST(tt_top_tx_c0_producer_requires_original_checkpoint)
 		tt_top_tx_effects_complete(&f);
 		tt_top_tx_endpoints_complete(&f);
 		/* This fixture exercises the separate valid native-empty lifecycle. */
-		bool effective = (fault == 0);
+		effective = (fault == 0);
 		owner = &f.checkpoints[0];
 		switch (fault) {
 		case 0:
@@ -4046,6 +4054,8 @@ UT_TEST(tt_top_tx_c0_producer_requires_original_checkpoint)
 UT_TEST(tt_top_tx_c0_producer_derives_top_from_native_bind)
 {
 	for (int mode = 0; mode < 5; mode++) {
+		bool effective;
+		bool actual;
 		TtRedoFixture f;
 		ClusterColdTtSlotInputV1 input;
 		ClusterColdTopTxProofV1 proof;
@@ -4098,10 +4108,10 @@ UT_TEST(tt_top_tx_c0_producer_derives_top_from_native_bind)
 		tt_top_tx_endpoints_complete(&f);
 		/* Only the unique replay BIND with an exact UNUSED predecessor qualifies.
 		 * A retained pre-cut BIND or duplicate publication remains rejected. */
-		bool effective = (mode == 2);
+		effective = (mode == 2);
 
 		memset(&out, 0xa9, sizeof(out));
-		bool actual = cluster_cold_typed_top_tx_c0_producer_v1(&f.typed, TT_C0_FENCE, 0, &proof,
+		actual = cluster_cold_typed_top_tx_c0_producer_v1(&f.typed, TT_C0_FENCE, 0, &proof,
 															  &shape, false, InvalidTransactionId,
 																		  UINT64_C(0x12345678), &out);
 		UT_ASSERT_EQ(actual, effective);
@@ -4886,6 +4896,8 @@ UT_TEST(tt_top_tx_c0_producer_requires_each_replay_page_actor)
 static void
 tt_top_tx_frame_expect(TtRedoFixture *f, bool accepted, bool allow_empty_native)
 {
+	bool physical;
+	bool effective;
 	ClusterColdTtSlotInputV1 input;
 	ClusterColdTopTxProofV1 proof;
 	ClusterRecoveryTTAbortV1 shape;
@@ -4902,8 +4914,8 @@ tt_top_tx_frame_expect(TtRedoFixture *f, bool accepted, bool allow_empty_native)
 	tt_top_tx_endpoints_complete(f);
 	/* Caller acceptance still needs routed physical evidence unless this fixture
 	 * explicitly exercises the restricted native empty lifecycle path. */
-	bool physical = cluster_cold_typed_effects_nonempty_v1(&f->typed);
-	bool effective = accepted && (allow_empty_native || physical);
+	physical = cluster_cold_typed_effects_nonempty_v1(&f->typed);
+	effective = accepted && (allow_empty_native || physical);
 
 	memset(&out, 0xa9, sizeof(out));
 	UT_ASSERT_EQ(cluster_cold_typed_top_tx_c0_producer_v1(&f->typed, TT_C0_FENCE, 0, &proof, &shape,
@@ -4958,6 +4970,8 @@ tt_top_tx_cursor_record(TtRedoFixture *f, uint32 participant, TransactionId xid,
 static void
 tt_top_tx_cursor_expect(bool history, TransactionId xid, TransactionId top, bool accepted)
 {
+	bool physical;
+	bool effective;
 	TtRedoFixture f;
 	ClusterColdDecodedV1 cursor;
 	ClusterColdTtSlotInputV1 input;
@@ -4996,8 +5010,8 @@ tt_top_tx_cursor_expect(bool history, TransactionId xid, TransactionId top, bool
 	f.typed.xid_next_after_redo = UINT64_C(0x700400200);
 	tt_top_tx_endpoints_complete(&f);
 	tt_top_tx_c0_inputs(&f, &input, &proof, &shape);
-	bool physical = cluster_cold_typed_effects_nonempty_v1(&f.typed);
-	bool effective = accepted && physical;
+	physical = cluster_cold_typed_effects_nonempty_v1(&f.typed);
+	effective = accepted && physical;
 
 	memset(&out, 0xa9, sizeof(out));
 	UT_ASSERT_EQ(cluster_cold_typed_top_tx_c0_producer_v1(&f.typed, TT_C0_FENCE, 0, &proof, &shape,
@@ -5204,6 +5218,8 @@ tt_top_tx_frame_space_check(void *arg, const RelFileLocator *locator,
 static void
 tt_top_tx_page_space_frame_expect(bool space, bool history, int mode)
 {
+	bool physical;
+	bool effective;
 	TtRedoFixture f;
 	FakeXactRecord fake;
 	RfDetachedRecordPlanV1 detached;
@@ -5375,8 +5391,8 @@ tt_top_tx_page_space_frame_expect(bool space, bool history, int mode)
 	f.typed.xid_next_after_redo = UINT64_C(0x700400200);
 	tt_top_tx_endpoints_complete(&f);
 	tt_top_tx_c0_inputs(&f, &input, &proof, &shape);
-	bool physical = cluster_cold_typed_effects_nonempty_v1(&f.typed);
-	bool effective = accepted && physical;
+	physical = cluster_cold_typed_effects_nonempty_v1(&f.typed);
+	effective = accepted && physical;
 
 	UT_ASSERT(proof.ordinary_effects);
 	memset(&out, 0xa9, sizeof(out));
@@ -5704,6 +5720,8 @@ UT_TEST(tt_top_tx_c0_producer_derives_terminal_from_complete_native_lifecycle)
 UT_TEST(tt_top_tx_c0_producer_requires_original_native_abort_pairing)
 {
 	for (int mode = 0; mode < 3; mode++) {
+		bool physical;
+		bool effective;
 		TtRedoFixture f;
 		FakeXactRecord fake;
 		ClusterColdTtSlotInputV1 input;
@@ -5751,8 +5769,8 @@ UT_TEST(tt_top_tx_c0_producer_requires_original_native_abort_pairing)
 		tt_top_tx_c0_inputs(&f, &input, &proof, &shape);
 		tt_top_tx_effects_complete(&f);
 		tt_top_tx_endpoints_complete(&f);
-		bool physical = cluster_cold_typed_effects_nonempty_v1(&f.typed);
-		bool effective = paired && physical;
+		physical = cluster_cold_typed_effects_nonempty_v1(&f.typed);
+		effective = paired && physical;
 		memset(&out, 0xa9, sizeof(out));
 		UT_ASSERT_EQ(cluster_cold_typed_top_tx_c0_producer_v1(&f.typed, TT_C0_FENCE, 0, &proof,
 															  &shape, false, InvalidTransactionId,
@@ -5768,6 +5786,8 @@ static void
 tt_top_tx_history_abort_identity(bool completion)
 {
 	for (int mode = 0; mode < 12; mode++) {
+		bool physical;
+		bool effective;
 		TtRedoFixture f;
 		FakeXactRecord fake;
 		xl_undo_tt_slot_bind bind = { 0 };
@@ -5864,8 +5884,8 @@ tt_top_tx_history_abort_identity(bool completion)
 		tt_top_tx_c0_inputs(&f, &input, &proof, &shape);
 		tt_top_tx_effects_complete(&f);
 		tt_top_tx_endpoints_complete(&f);
-		bool physical = cluster_cold_typed_effects_nonempty_v1(&f.typed);
-		bool effective = compatible && physical;
+		physical = cluster_cold_typed_effects_nonempty_v1(&f.typed);
+		effective = compatible && physical;
 		memset(&out, 0xa9, sizeof(out));
 		UT_ASSERT_EQ(cluster_cold_typed_top_tx_c0_producer_v1(&f.typed, TT_C0_FENCE, 0, &proof,
 															  &shape, false, InvalidTransactionId,
@@ -7056,6 +7076,8 @@ static void
 tt_top_tx_undo_fpi_records(bool history, bool multi)
 {
 	for (int fault = 0; fault < 15; fault++) {
+		bool physical;
+		bool effective;
 		TtRedoFixture f;
 		FakeXactRecord fake;
 		PGAlignedBlock page, expected;
@@ -7165,8 +7187,8 @@ tt_top_tx_undo_fpi_records(bool history, bool multi)
 		tt_top_tx_c0_inputs(&f, &input, &proof, &shape);
 		tt_top_tx_effects_complete(&f);
 		tt_top_tx_endpoints_complete(&f);
-		bool physical = cluster_cold_typed_effects_nonempty_v1(&f.typed);
-		bool effective = (fault == 0) && physical;
+		physical = cluster_cold_typed_effects_nonempty_v1(&f.typed);
+		effective = (fault == 0) && physical;
 		memset(&out, 0xa9, sizeof(out));
 		UT_ASSERT_EQ(cluster_cold_typed_top_tx_c0_producer_v1(&f.typed, TT_C0_FENCE, 0, &proof,
 															  &shape, false, InvalidTransactionId,
@@ -7309,6 +7331,8 @@ tt_top_tx_undo_fold_records(bool original_base, bool multi, int input_case)
 					  : actor_cases ? (multi ? 6 : 5) : canonical_cases ? 17 : 11;
 
 	for (int fault = 0; fault < fault_count; fault++) {
+		bool physical;
+		bool effective;
 		TtRedoFixture f;
 		FakeXactRecord fake;
 		PGAlignedBlock base, page, expected;
@@ -7670,8 +7694,8 @@ tt_top_tx_undo_fold_records(bool original_base, bool multi, int input_case)
 		} else
 			tt_top_tx_effects_complete(&f);
 		tt_top_tx_endpoints_complete(&f);
-		bool physical = cluster_cold_typed_effects_nonempty_v1(&f.typed);
-		bool effective = accepted && physical;
+		physical = cluster_cold_typed_effects_nonempty_v1(&f.typed);
+		effective = accepted && physical;
 		memset(&out, 0xa9, sizeof(out));
 		UT_ASSERT_EQ(cluster_cold_typed_top_tx_c0_producer_v1(&f.typed, TT_C0_FENCE, 0, &proof,
 															  &shape, false, InvalidTransactionId,
@@ -7845,6 +7869,8 @@ tt_top_tx_undo_tuple_inputs(bool inherited)
 	for (uint8 type = UNDO_RECORD_UPDATE; type <= UNDO_RECORD_DELETE; type++) {
 		for (uint16 row = 0; row < 2; row++) {
 			for (int fault = 0; fault < 7; fault++) {
+				bool physical;
+				bool effective;
 				TtRedoFixture f;
 				PGAlignedBlock page, replay, expected, history;
 				ClusterRecoveryUndoRecord raw;
@@ -7884,8 +7910,8 @@ tt_top_tx_undo_tuple_inputs(bool inherited)
 				tt_top_tx_effects_complete(&f);
 				tt_top_tx_endpoints_complete(&f);
 				UT_ASSERT_EQ(cluster_cold_typed_tt_redo_inventory_v1(&f.typed), valid);
-				bool physical = cluster_cold_typed_effects_nonempty_v1(&f.typed);
-				bool effective = valid && physical;
+				physical = cluster_cold_typed_effects_nonempty_v1(&f.typed);
+				effective = valid && physical;
 				memset(&out, 0xa9, sizeof(out));
 				UT_ASSERT_EQ(cluster_cold_typed_top_tx_c0_producer_v1(
 								 &f.typed, TT_C0_FENCE, 0, &proof, &shape, false,
@@ -8170,6 +8196,8 @@ UT_TEST(tt_after_redo_checks_spill_active_undo_chain_input)
 UT_TEST(tt_top_tx_c0_producer_checks_unselected_undo_effects)
 {
 	for (int fault = 0; fault < 5; fault++) {
+		bool physical;
+		bool effective;
 		TtRedoFixture f;
 		PGAlignedBlock page, expected;
 		ClusterColdTtSlotInputV1 input;
@@ -8203,8 +8231,8 @@ UT_TEST(tt_top_tx_c0_producer_checks_unselected_undo_effects)
 		tt_top_tx_c0_inputs(&f, &input, &proof, &shape);
 		tt_top_tx_effects_complete(&f);
 		tt_top_tx_endpoints_complete(&f);
-		bool physical = cluster_cold_typed_effects_nonempty_v1(&f.typed);
-		bool effective = (fault == 0 || fault == 3) && physical;
+		physical = cluster_cold_typed_effects_nonempty_v1(&f.typed);
+		effective = (fault == 0 || fault == 3) && physical;
 		memset(&out, 0xa9, sizeof(out));
 		UT_ASSERT_EQ(cluster_cold_typed_top_tx_c0_producer_v1(&f.typed, TT_C0_FENCE, 0, &proof,
 															  &shape, false, InvalidTransactionId,
@@ -8284,6 +8312,7 @@ UT_TEST(tt_top_tx_c0_producer_rechecks_physical_header_inventory)
 
 UT_TEST(tt_top_tx_c0_producer_rechecks_cached_undo_bytes)
 {
+	bool physical;
 	TtRedoFixture f;
 	PGAlignedBlock base, page, expected, header;
 	ClusterColdTtSlotInputV1 input;
@@ -8315,7 +8344,7 @@ UT_TEST(tt_top_tx_c0_producer_rechecks_cached_undo_bytes)
 	tt_top_tx_c0_inputs(&f, &input, &proof, &shape);
 	tt_top_tx_effects_complete(&f);
 	tt_top_tx_endpoints_complete(&f);
-	bool physical = cluster_cold_typed_effects_nonempty_v1(&f.typed);
+	physical = cluster_cold_typed_effects_nonempty_v1(&f.typed);
 	UT_ASSERT_EQ(cluster_cold_typed_top_tx_c0_producer_v1(&f.typed, TT_C0_FENCE, 0, &proof, &shape,
 																	 false, InvalidTransactionId,
 																	 UINT64_C(0x12345678), &out),

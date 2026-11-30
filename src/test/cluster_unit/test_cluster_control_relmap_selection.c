@@ -4,6 +4,7 @@
 #include "catalog/pg_tablespace_d.h"
 #include "common/cluster_relmap_file.h"
 #include "test_cluster_control_file_selection.c"
+#include "cluster/cluster_cf_enqueue.h"
 #ifndef TEST_CONTROL_RECOVERY_CREATE
 #include "access/xlog.h"
 #include "cluster/cluster_control_relmap_recovery.h"
@@ -96,6 +97,7 @@ static bool identity_same(const ClusterRecoveryFileIdentityV2 *a,
 }
 #include "cluster/cluster_recovery_debt_internal.h"
 
+#ifndef TEST_CONTROL_RELMAP_CONSUMER
 UT_TEST(debt_basis_current_requires_original_registry_and_named_directory)
 {
 	ClusterControlRelmapSelectionV2 *selection = NULL;
@@ -112,6 +114,8 @@ UT_TEST(debt_basis_current_requires_original_registry_and_named_directory)
 	cluster_control_root_relmap_selection_destroy_v4(&selection);
 	selection_end();
 }
+#endif
+
 UT_TEST(test_complete_inventory_origin_lookup_and_sources)
 {
 	ClusterControlRelmapSelectionV2 *s = NULL;

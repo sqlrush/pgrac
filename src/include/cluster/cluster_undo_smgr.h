@@ -103,6 +103,11 @@ extern bool cluster_undo_smgr_write_block(ClusterUndoPathIntent intent, uint32 s
 /* Register the per-backend fd-cache cleanup before temporary exit hooks. */
 extern void cluster_undo_smgr_ensure_exit_hook(void);
 
+/* First redo access after ENOENT. Return an open descriptor to the caller.
+ * Only the creator sets the segment length. */
+extern int cluster_undo_smgr_redo_create_segment(ClusterUndoPathIntent intent, uint32 segment_id,
+												 uint8 owner_instance, const char *expected_path);
+
 /* Private recovery observation, not persisted authority. All entries require
  * the active qualified RECOVERY_SHARED scope. Short files are distinct from
  * I/O errors; the full-image caller may restore size before publishing block0. */
@@ -112,6 +117,11 @@ typedef struct ClusterUndoSmgrRecoveryFileV1 {
 	uint64 size;
 	bool exists;
 } ClusterUndoSmgrRecoveryFileV1;
+
+/* Start with a zeroed file. Bind the owner read to its already-open shared
+ * file on the first call; recheck that same identity on subsequent calls. */
+extern bool cluster_undo_smgr_owner_header_file(ClusterUndoPathIntent intent, uint32 segment,
+												uint8 owner, ClusterUndoSmgrRecoveryFileV1 *file);
 
 extern bool cluster_undo_smgr_recovery_probe_v1(uint32 segment, uint8 instance,
 												ClusterUndoSmgrRecoveryFileV1 *file,

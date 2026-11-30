@@ -170,7 +170,7 @@ extern ClusterUndoBlock0Result cluster_undo_block0_current_live_owner_ensure_res
 	ClusterUndoBlock0LiveOwnerPublication *publication);
 extern ClusterUndoBlock0Result cluster_undo_block0_current_live_owner_reuse_exact(
 	const ClusterUndoBlock0LogicalKey *key, const ClusterUndoBlock0Generation *expected,
-	const char successor_page[BLCKSZ], int timeout_ms);
+	const char successor_page[BLCKSZ], int timeout_ms, bool *retained);
 extern ClusterUndoBlock0Result cluster_undo_block0_current_live_owner_mutate_exact(
 	const ClusterUndoBlock0LogicalKey *key, const ClusterUndoBlock0Generation *expected,
 	const char predecessor_page[BLCKSZ], const char successor_page[BLCKSZ], int timeout_ms);

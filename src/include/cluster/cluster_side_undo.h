@@ -142,7 +142,11 @@ typedef enum ClusterUndoHeaderPrepareResultV1 {
  * Native generation decisions are preserved, including REUSE's torn-header
  * repair. TT records use the existing exact generation/slot transition tables
  * and preserve all unrelated header bytes. Only APPLY changes out; base and
- * out may alias. ALREADY is a byte-identical TT result, not a stale generation. */
+ * out may alias. ALREADY preserves an applied TT transition or a sealed REUSE successor. */
+extern ClusterUndoHeaderPrepareResultV1
+cluster_undo_prepare_header_at_lsn_v1(const ClusterUndoDecoded *decoded, const uint8 *payload,
+									  Size payload_length, XLogRecPtr replay_end, const char *base,
+									  char *out);
 extern ClusterUndoHeaderPrepareResultV1
 cluster_undo_prepare_header_v1(const ClusterUndoDecoded *decoded, const uint8 *payload,
 							   Size payload_length, const char *base, char *out);

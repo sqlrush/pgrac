@@ -6104,13 +6104,14 @@ test_cluster_undo_block_native.inc: $(top_srcdir)/src/backend/cluster/storage/cl
 	mv $@.tmp $@
 
 test_cluster_undo_lifecycle_native.inc: $(top_srcdir)/src/backend/cluster/storage/cluster_undo_xlog.c Makefile
-	awk '/^cluster_undo_redo_segment_(init|recycle|reuse)\(/ { print "static void"; emit=1; found++ } \
-	     emit { print } /^}/ { emit=0 } END { if (found != 3) exit 1 }' $< > $@.tmp
+	awk '/^cluster_undo_redo_segment_(init|recycle|reuse|lifecycle)\(/ { print "static void"; emit=1; found++ } \
+	     emit { print } /^}/ { emit=0 } END { if (found != 4) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
 test_cluster_undo_bind_native.inc: $(top_srcdir)/src/backend/cluster/storage/cluster_undo_xlog.c Makefile
-	awk '/^cluster_tt_durable_redo_(bind_slot|stamp_slot|stamp_slot_exact)\(/ { print "void"; emit=1; found++ } \
-	     emit { print } /^}/ { emit=0 } END { if (found != 3) exit 1 }' $< > $@.tmp
+	awk '/^redo_write_tt_header\(/ { print "static void"; emit=1; helpers++ } \
+	     /^cluster_tt_durable_redo_(bind_slot|stamp_slot|stamp_slot_exact)\(/ { print "void"; emit=1; found++ } \
+	     emit { print } /^}/ { emit=0 } END { if (found != 3 || helpers != 1) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
 test_cluster_undo_header_identity.inc: $(top_srcdir)/src/backend/cluster/storage/cluster_undo_alloc.c Makefile
@@ -6119,15 +6120,17 @@ test_cluster_undo_header_identity.inc: $(top_srcdir)/src/backend/cluster/storage
 	mv $@.tmp $@
 
 test_cluster_undo_path_native.inc: $(top_srcdir)/src/backend/cluster/storage/cluster_undo_alloc.c Makefile
-	awk '/^cluster_undo_path_resolve\(/ { print "int"; emit=1; found++ } \
-	     emit { print } /^}/ { emit=0 } END { if (found != 1) exit 1 }' $< > $@.tmp
+	awk '/^undo_path_uses_shared_root\(/ { print "static bool"; emit=1; found++ } \
+	     /^cluster_undo_path_resolve\(/ { print "int"; emit=1; found++ } \
+	     emit { print } /^}/ { emit=0 } END { if (found != 2) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
 test_cluster_undo_fd_native.inc: $(top_srcdir)/src/backend/cluster/storage/cluster_undo_smgr.c Makefile
-	awk '/^(fd_cache_close|cluster_undo_smgr_fd_cache_reset)\(/ { print "void"; emit=1; found++ } \
+	awk '/^static uint64 cached_fd_generation;/ { print; found++ } \
+	     /^(fd_cache_close|cluster_undo_smgr_fd_cache_reset)\(/ { print "void"; emit=1; found++ } \
 	     /^get_segment_fd\(/ { print "static int"; emit=1; found++ } \
 	     /^cluster_undo_smgr_fsync_segment_file\(/ { print "bool"; emit=1; found++ } \
-	     emit { print } /^}/ { emit=0 } END { if (found != 4) exit 1 }' $< > $@.tmp
+	     emit { print } /^}/ { emit=0 } END { if (found != 5) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
 test_cluster_undo_dir_native.inc: $(top_srcdir)/src/backend/cluster/storage/cluster_undo_xlog.c Makefile
@@ -6192,9 +6195,9 @@ test_cluster_undo_producer: test_cluster_undo_producer.c unit_test.h \
 
 test_cluster_side_undo: test_cluster_side_undo.c unit_test.h \
 		$(top_srcdir)/src/include/cluster/cluster_recovery_tt_record.h \
-		$(CLUSTER_SIDE_UNDO_O) $(CLUSTER_SIDE_ROUTE_O) $(CLUSTER_RF_ROUTE_O)
+		$(CLUSTER_SIDE_UNDO_O) $(CLUSTER_SIDE_ROUTE_O) $(CLUSTER_RF_ROUTE_O) $(top_builddir)/src/common/libpgcommon_srv.a
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(CLUSTER_SIDE_UNDO_O) $(CLUSTER_SIDE_ROUTE_O) \
-		$(CLUSTER_RF_ROUTE_O) \
+		$(CLUSTER_RF_ROUTE_O) $(top_builddir)/src/common/libpgcommon_srv.a \
 		$(CLUSTER_UNIT_PORT_LIBS) -o $@
 
 CLUSTER_SIDE_XACT_O = test_cluster_side_xact_product.o
@@ -6257,6 +6260,7 @@ $(SIDE_XACT_XACTDESC_O): $(top_srcdir)/src/backend/access/rmgrdesc/xactdesc.c
 SIDE_XACT_TT_2PC_RECORD_O = $(top_builddir)/src/backend/cluster/cluster_tt_2pc_record.o
 test_cluster_side_xact_undo_product.o: $(top_srcdir)/src/backend/cluster/cluster_side_undo.c \
 		test_cluster_undo_tt_transition.inc \
+		$(top_srcdir)/src/include/cluster/cluster_undo_segment_init.h \
 		$(top_srcdir)/src/include/cluster/cluster_side_undo.h \
 		$(top_srcdir)/src/include/cluster/cluster_undo_segment.h \
 		$(top_srcdir)/src/include/cluster/storage/cluster_undo_xlog.h
@@ -9197,6 +9201,7 @@ clean distclean maintainer-clean:
 	rm -f test_cluster_ko_raw_io.inc test_cluster_ko_raw_consumers.inc
 	rm -f test_cluster_space_extend.inc test_cluster_space_extend_finish.inc test_cluster_space_extend_resize.inc test_cluster_space_extend_zero.inc test_cluster_space_extend_handoff.inc
 	rm -f test_cluster_undo_producer_owner.inc test_cluster_undo_block_native.inc
+	rm -f test_cluster_undo_redo_open_native.inc test_cluster_undo_redo_open_native.inc.tmp
 	rm -f test_cluster_undo_lifecycle_native.inc test_cluster_undo_header_identity.inc
 	rm -f test_cluster_undo_bind_native.inc test_cluster_undo_tt_transition.inc
 	rm -f test_cluster_undo_path_native.inc test_cluster_undo_fd_native.inc test_cluster_undo_dir_native.inc
@@ -12332,9 +12337,11 @@ test_cluster_tt_rollover_preflight: test_cluster_tt_rollover_preflight.c unit_te
 		$(CLUSTER_UNIT_PORT_LIBS) -o $@
 
 test_cluster_tt_slot_allocator: test_cluster_tt_slot_allocator.c unit_test.h \
-		$(CLUSTER_VERSION_O) $(CLUSTER_TT_SLOT_O) $(CLUSTER_UNDO_RETENTION_O)
+		$(CLUSTER_VERSION_O) $(CLUSTER_TT_SLOT_O) $(CLUSTER_UNDO_RETENTION_O) \
+		$(CLUSTER_UNDO_ROOT_DESCRIPTOR_O)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< \
 		$(CLUSTER_VERSION_O) $(CLUSTER_TT_SLOT_O) $(CLUSTER_UNDO_RETENTION_O) \
+		$(CLUSTER_UNDO_ROOT_DESCRIPTOR_O) \
 		$(top_builddir)/src/common/libpgcommon_srv.a \
 		$(CLUSTER_UNIT_PORT_LIBS) -o $@
 
@@ -12716,8 +12723,9 @@ test_cluster_undo_block0: test_cluster_undo_block0.c unit_test.h \
 test_cluster_undo_block0_current: test_cluster_undo_block0_current.c unit_test.h \
 		$(top_srcdir)/src/include/cluster/cluster_tt_slot.h \
 		$(CLUSTER_UNDO_BLOCK0_CURRENT_O) $(CLUSTER_UNDO_BLOCK0_O) \
-		$(CLUSTER_UNDO_BLOCK0_RESIDENT_O) $(CLUSTER_GES_REPLY_WAIT_O) $(CLUSTER_GES_O)
-	$(CC) $(CFLAGS) $(CPPFLAGS) $< \
+		$(CLUSTER_UNDO_BLOCK0_RESIDENT_O) $(CLUSTER_GES_REPLY_WAIT_O) $(CLUSTER_GES_O) \
+		$(CLUSTER_UNDO_RETENTION_O)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(CLUSTER_UNDO_RETENTION_O) \
 		$(top_builddir)/src/common/libpgcommon_srv.a \
 		$(CLUSTER_UNIT_PORT_LIBS) -o $@
 
@@ -12727,11 +12735,11 @@ test_cluster_undo_block0_current: test_cluster_undo_block0_current.c unit_test.h
 # unmodified.
 test_cluster_undo_header_durability: test_cluster_undo_header_durability.c unit_test.h \
 		$(top_srcdir)/src/backend/cluster/storage/cluster_undo_smgr.c \
-		$(CLUSTER_UNDO_BUF_O) $(CLUSTER_UNDO_ROOT_DESCRIPTOR_O) \
+		$(CLUSTER_UNDO_BUF_O) $(CLUSTER_UNDO_ROOT_DESCRIPTOR_O) test_cluster_smgr_inventory_slot.o \
 		$(top_builddir)/src/backend/cluster/storage/cluster_undo_block0.o \
 		$(top_builddir)/src/backend/cluster/storage/cluster_undo_block0_resident.o
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
-		$(CLUSTER_UNDO_BUF_O) $(CLUSTER_UNDO_ROOT_DESCRIPTOR_O) \
+		$(CLUSTER_UNDO_BUF_O) $(CLUSTER_UNDO_ROOT_DESCRIPTOR_O) test_cluster_smgr_inventory_slot.o \
 		$(top_builddir)/src/backend/cluster/storage/cluster_undo_block0.o \
 		$(top_builddir)/src/backend/cluster/storage/cluster_undo_block0_resident.o \
 		$(CLUSTER_UNDO_TEST_GC_SECTIONS) \
@@ -12769,9 +12777,10 @@ test_cluster_tt_checkpoint_wait.inc: $(top_srcdir)/src/backend/access/transam/xl
 
 test_cluster_tt_checkpoint_redo.inc: $(top_srcdir)/src/backend/cluster/storage/cluster_undo_xlog.c Makefile
 	awk '/^build_undo_segment_path\(/ { print "static int"; emit=1; paths++ } \
+	     /^redo_write_tt_header\(/ { print "static void"; emit=1; helpers++ } \
 	     /^cluster_tt_durable_redo_stamp_slot_exact\(/ { print "void"; emit=1; stamps++ } \
 	     emit { print } emit && /^}/ { emit=0 } \
-	     END { if (paths != 1 || stamps != 1 || emit) exit 1 }' $< > $@.tmp
+	     END { if (paths != 1 || stamps != 1 || helpers != 1 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
 test_cluster_tt_checkpoint_native: test_cluster_tt_checkpoint_native.inc test_cluster_space_commit_emit.inc test_cluster_side_xact_xactdesc.o
@@ -12823,21 +12832,37 @@ test_cluster_tt_checkpoint_cuts test_cluster_tt_checkpoint_native test_cluster_t
 		test_cluster_tt_checkpoint_redo.inc $(CLUSTER_SIDE_UNDO_O) \
 		test_cluster_undo_segment_init.o cluster_unit_page_checksum.o \
 		$(top_srcdir)/src/backend/cluster/storage/cluster_undo_smgr.c \
-		$(CLUSTER_TT_DURABLE_O) $(CLUSTER_UNDO_BUF_O) $(CLUSTER_UNDO_ROOT_DESCRIPTOR_O) \
+		$(CLUSTER_TT_DURABLE_O) $(CLUSTER_UNDO_BUF_O) $(CLUSTER_UNDO_ROOT_DESCRIPTOR_O) test_cluster_smgr_inventory_slot.o \
 		$(CLUSTER_UNDO_BLOCK0_O) $(CLUSTER_UNDO_BLOCK0_RESIDENT_O)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -pthread -ffunction-sections -fdata-sections $< \
 		$(filter test_cluster_side_xact_xactdesc.o test_cluster_undo_segment_init.o cluster_unit_page_checksum.o,$^) \
-		$(CLUSTER_SIDE_UNDO_O) $(CLUSTER_UNDO_BUF_O) $(CLUSTER_UNDO_ROOT_DESCRIPTOR_O) \
+		$(CLUSTER_SIDE_UNDO_O) $(CLUSTER_UNDO_BUF_O) $(CLUSTER_UNDO_ROOT_DESCRIPTOR_O) test_cluster_smgr_inventory_slot.o \
 		$(CLUSTER_UNDO_BLOCK0_O) $(CLUSTER_UNDO_BLOCK0_RESIDENT_O) \
 		$(CLUSTER_UNDO_TEST_GC_SECTIONS) \
 		$(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PORT_LIBS) -o $@
 
+# Link the real inventory while discarding unused allocator functions.
+test_cluster_smgr_inventory_slot.o: $(top_srcdir)/src/backend/cluster/cluster_tt_slot.c \
+		$(top_srcdir)/src/include/cluster/cluster_tt_inventory.h \
+		$(top_srcdir)/src/include/cluster/cluster_undo_segment.h
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
+
+test_cluster_undo_redo_open_native.inc: $(top_srcdir)/src/backend/cluster/storage/cluster_undo_xlog.c Makefile
+	awk '/^cluster_undo_redo_open_segment\(/ { print "static int"; emit=1; found++ } \
+	     emit { print } /^}/ { emit=0 } END { if (found != 1 || emit) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
 # Spec 8.4A P3 first publication: the fixture includes the real smgr source
 # and runs typed final-path/no-replace behavior against a private temp dir.
-test_cluster_undo_smgr_publication: test_cluster_undo_smgr_publication.c unit_test.h \
+test_cluster_undo_smgr_publication: test_cluster_undo_smgr_publication.c unit_test.h cluster_unit_tt_inventory_shmem.h \
+		test_cluster_undo_redo_open_native.inc test_cluster_undo_lifecycle_native.inc test_cluster_undo_bind_native.inc \
 		$(top_srcdir)/src/backend/cluster/storage/cluster_undo_smgr.c \
-		$(top_srcdir)/src/include/cluster/cluster_undo_smgr.h cluster_unit_page_checksum.o
-	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< cluster_unit_page_checksum.o \
+		$(top_srcdir)/src/include/cluster/cluster_undo_smgr.h test_cluster_smgr_inventory_slot.o \
+		$(CLUSTER_UNDO_ROOT_DESCRIPTOR_O) cluster_unit_page_checksum.o \
+		test_cluster_side_xact_undo_product.o $(CLUSTER_SIDE_ROUTE_O) $(CLUSTER_RF_ROUTE_O)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
+		test_cluster_smgr_inventory_slot.o $(CLUSTER_UNDO_ROOT_DESCRIPTOR_O) cluster_unit_page_checksum.o \
+		test_cluster_side_xact_undo_product.o $(CLUSTER_SIDE_ROUTE_O) $(CLUSTER_RF_ROUTE_O) \
 		$(CLUSTER_UNDO_TEST_GC_SECTIONS) \
 		$(top_builddir)/src/common/libpgcommon_srv.a \
 		$(CLUSTER_UNIT_PORT_LIBS) -o $@
@@ -16649,8 +16674,8 @@ test_cluster_ko_space.inc: $(top_srcdir)/src/backend/cluster/cluster_space_stora
 
 # Exact held-FD storage seam; recovery authority/path and ResourceOwner
 # callbacks are fixtures, while the file and smgr operations are real.
-test_cluster_recovery_tt_io: test_cluster_recovery_tt_io.c unit_test.h \
-		test_cluster_undo_segment_init.o test_cluster_d0_native_reader_fixture.h xlogreader_fs.o \
+test_cluster_recovery_tt_io: test_cluster_recovery_tt_io.c unit_test.h cluster_unit_tt_inventory_shmem.h \
+		$(CLUSTER_UNDO_ROOT_DESCRIPTOR_O) test_cluster_smgr_inventory_slot.o test_cluster_undo_segment_init.o test_cluster_d0_native_reader_fixture.h xlogreader_fs.o \
 		$(top_srcdir)/src/backend/cluster/storage/cluster_undo_smgr.c \
 		$(top_srcdir)/src/include/cluster/cluster_undo_smgr.h \
 		$(top_srcdir)/src/include/cluster/cluster_wal_inputs.h \
@@ -16658,7 +16683,7 @@ test_cluster_recovery_tt_io: test_cluster_recovery_tt_io.c unit_test.h \
 		$(top_srcdir)/src/include/cluster/cluster_recovery_ctrc_record.h \
 		test_cluster_recovery_ctrc_record_product.o $(CLUSTER_UNIT_CRYPTOHASH_O) Makefile
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
-		test_cluster_undo_segment_init.o xlogreader_fs.o test_cluster_recovery_ctrc_record_product.o \
+		$(CLUSTER_UNDO_ROOT_DESCRIPTOR_O) test_cluster_smgr_inventory_slot.o test_cluster_undo_segment_init.o xlogreader_fs.o test_cluster_recovery_ctrc_record_product.o \
 		$(CLUSTER_UNDO_TEST_GC_SECTIONS) $(top_builddir)/src/common/libpgcommon_srv.a \
 		$(top_builddir)/src/common/libpgcommon.a $(CLUSTER_UNIT_CRYPTOHASH_O) \
 		$(CLUSTER_UNIT_PORT_LIBS) $(filter-out -lpgcommon -lpgport,$(LIBS)) -o $@

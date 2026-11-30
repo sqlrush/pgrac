@@ -166,7 +166,7 @@ make_reuse(uint32 old_gen)
 	return rec;
 }
 
-UT_TEST(test_r6_reuse_fresh_or_torn_header_applies)
+UT_TEST(test_r6_reuse_absent_header_applies)
 {
 	xl_undo_segment_reuse rec = make_reuse(4);
 
@@ -262,7 +262,7 @@ main(void)
 	UT_RUN(test_r5b_same_gen_illegal_state_is_corruption);
 	UT_RUN(test_d3_record_segment_drain_recycle_redo_coverage); /* spec-4.12a D3 */
 	UT_RUN(test_d4_scan_cursor_roundrobin);						/* spec-4.12a D4 */
-	UT_RUN(test_r6_reuse_fresh_or_torn_header_applies);
+	UT_RUN(test_r6_reuse_absent_header_applies);
 	UT_RUN(test_r7_reuse_old_or_new_generation_applies_idempotent);
 	UT_RUN(test_r8_reuse_disk_newer_skips_stale);
 	UT_RUN(test_r9_reuse_disk_older_than_old_gen_is_corruption);

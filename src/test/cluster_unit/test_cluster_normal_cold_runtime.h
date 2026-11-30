@@ -4,6 +4,7 @@
  * smgr probe's typed result is a fixture boundary; its own file validation has
  * separate production-smgr tests. No resident/admission/cleanup decision is
  * reimplemented here. Included before the production activation source. */
+#include "cluster/cluster_tt_inventory.h"
 #include "storage/fd.h"
 #include "storage/lwlock.h"
 #include "utils/memutils.h"
@@ -206,14 +207,27 @@ cluster_undo_smgr_provision_temp_create(ClusterUndoPathIntent intent pg_attribut
 	abort();
 }
 ClusterUndoSmgrPublishResult
-cluster_undo_smgr_provision_temp_publish(ClusterUndoPathIntent intent pg_attribute_unused(),
-										 uint32 segment pg_attribute_unused(),
-										 uint8 owner pg_attribute_unused(),
-										 const char *temp pg_attribute_unused(),
-										 const char block0[BLCKSZ] pg_attribute_unused())
+cluster_undo_smgr_provision_inventory_publish(ClusterUndoPathIntent intent pg_attribute_unused(),
+											  uint32 segment pg_attribute_unused(),
+											  uint8 owner pg_attribute_unused(),
+											  const char *temp pg_attribute_unused(),
+											  const char block0[BLCKSZ] pg_attribute_unused(),
+											  ClusterTTInventoryFlush *writer pg_attribute_unused())
 {
 	abort();
 }
+
+bool
+cluster_undo_smgr_finish_inventory_header(
+	ClusterTTInventoryFlush *owner, const ClusterUndoBlock0ResolvedRoot *root pg_attribute_unused(),
+	const ClusterUndoBlock0Generation *generation pg_attribute_unused(),
+	const PGAlignedBlock *page pg_attribute_unused())
+{
+	if (owner->write.owner != NULL)
+		abort();
+	return false;
+}
+
 bool
 cluster_undo_smgr_provision_temp_cleanup(ClusterUndoPathIntent intent pg_attribute_unused(),
 										 uint32 segment pg_attribute_unused(),

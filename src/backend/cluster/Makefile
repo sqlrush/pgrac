@@ -516,6 +516,10 @@ cluster_semantic_activation.o cluster_recovery_merge.o cluster_control_root.o: \
 	$(top_srcdir)/src/include/cluster/cluster_recovery_stamp.h
 cluster_recovery_plan.o: $(top_srcdir)/src/include/cluster/cluster_recovery_ctrc_record.h
 
+storage/cluster_undo_smgr.o storage/cluster_undo_block0_resident.o storage/cluster_undo_block0_current.o \
+storage/cluster_undo_xlog.o cluster_tt_slot.o: \
+	$(top_srcdir)/src/include/cluster/cluster_tt_inventory.h
+
 storage/cluster_undo_smgr.o: $(top_srcdir)/src/include/cluster/cluster_undo_smgr.h \
 	$(top_srcdir)/src/include/cluster/cluster_recovery_tt_record.h \
 	$(top_srcdir)/src/include/cluster/cluster_recovery_ctrc_record.h

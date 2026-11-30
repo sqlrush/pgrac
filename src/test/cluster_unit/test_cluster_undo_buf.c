@@ -37,6 +37,9 @@
 
 #include "postgres.h"
 #include "miscadmin.h"
+#include "access/xlog.h"
+#include "cluster/cluster_inject.h"
+#include "cluster/storage/cluster_undo_block0_current.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -48,6 +51,7 @@
 #include "cluster/cluster_undo_smgr.h"
 #include "cluster/storage/cluster_undo_block0.h"
 #include "cluster/storage/cluster_undo_buf.h"
+#include "cluster/cluster_tt_inventory.h"
 #include "storage/fd.h"
 #include "storage/lwlock.h"
 #include "storage/shmem.h"
@@ -140,13 +144,24 @@ cluster_undo_smgr_provision_temp_create(ClusterUndoPathIntent intent pg_attribut
 }
 
 ClusterUndoSmgrPublishResult
-cluster_undo_smgr_provision_temp_publish(ClusterUndoPathIntent intent pg_attribute_unused(),
-										 uint32 segment_id pg_attribute_unused(),
-										 uint8 owner_instance pg_attribute_unused(),
-										 const char *temp_path pg_attribute_unused(),
-										 const char block0[BLCKSZ] pg_attribute_unused())
+cluster_undo_smgr_provision_inventory_publish(ClusterUndoPathIntent intent pg_attribute_unused(),
+											  uint32 segment_id pg_attribute_unused(),
+											  uint8 owner_instance pg_attribute_unused(),
+											  const char *temp_path pg_attribute_unused(),
+											  const char block0[BLCKSZ] pg_attribute_unused(),
+											  ClusterTTInventoryFlush *owner pg_attribute_unused())
 {
 	return CLUSTER_UNDO_SMGR_PUBLISH_IO_ERROR;
+}
+
+bool
+cluster_undo_smgr_finish_inventory_header(
+	ClusterTTInventoryFlush *owner, const ClusterUndoBlock0ResolvedRoot *root pg_attribute_unused(),
+	const ClusterUndoBlock0Generation *generation pg_attribute_unused(),
+	const PGAlignedBlock *page pg_attribute_unused())
+{
+	UT_ASSERT_NULL(owner->write.owner);
+	return false;
 }
 
 bool
@@ -1185,4 +1200,5 @@ main(void)
 	UT_RUN(test_undo_buf_remote_evidence_hold_under_peers);
 	UT_RUN(test_undo_buf_dirty_evict_flushes_before_reuse);
 	UT_DONE();
+	return ut_failed_count == 0 ? 0 : 1;
 }

@@ -1320,7 +1320,7 @@ _classify_owners(
     "src/backend/cluster/storage/cluster_undo_xlog.c",
     (
         "cluster_undo_emit_segment_recycle",
-        "cluster_undo_redo",
+        "cluster_undo_redo_segment_lifecycle",
         "cluster_undo_redo_segment_recycle",
         "cluster_undo_redo_segment_reuse",
     ),
@@ -1355,6 +1355,18 @@ _classify_owners(
     "READ_ONLY_CAPACITY_OBSERVATION",
     "NO_RELEASE_MUTATION",
     "MXA-T30-capacity-native-bracket",
+)
+# Replay validates the retained slot flag before it skips an applied REUSE.
+_classify_owners(
+    "TT_RELEASE_FLAG_WRITER",
+    "src/backend/cluster/cluster_side_undo.c",
+    ("undo_reuse_progress_valid",),
+    "TERMINAL_PROJECTION_DISCHARGE",
+    "ALL_CTRC_REFERENCE_KINDS",
+    "ROLLED_CANONICAL_TT_SLOT",
+    "READ_ONLY_REUSE_PREDECESSOR",
+    "NO_RELEASE_MUTATION",
+    "MXA-T33-test_repeat_reuse_preserves_released_aborted_slot_with_head",
 )
 _classify_owners(
     "TT_RELEASE_FLAG_WRITER",

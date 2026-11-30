@@ -126,7 +126,7 @@ cluster_undo_segment_recyclable_for_mode(const struct UndoSegmentHeaderData *hdr
 	bool saw_unresolved_committed = false;
 	int i;
 
-	if (hdr == NULL)
+	if (!UndoSegmentHeader_has_legacy_slot_layout(hdr))
 		return false;
 
 	/*
@@ -156,6 +156,8 @@ cluster_undo_segment_recyclable_for_mode(const struct UndoSegmentHeaderData *hdr
 	for (i = 0; i < TT_SLOTS_PER_SEGMENT; i++) {
 		const TTSlot *s = &hdr->tt_slots[i];
 
+		if (!UBA_is_invalid(s->first_undo_block))
+			return false;
 		switch (s->status) {
 		case TT_SLOT_COMMITTED:
 		case TT_SLOT_ABORTED:
@@ -179,7 +181,6 @@ cluster_undo_segment_recyclable_for_mode(const struct UndoSegmentHeaderData *hdr
 			case TT_SLOT_COMMITTED:
 				if (!TransactionIdIsNormal(s->xid) || s->wrap == TT_WRAP_INVALID
 					|| s->flags != TT_SLOT_FLAG_CTRC_RELEASE_PROVEN
-					|| !UBA_is_invalid(s->first_undo_block)
 					|| !cluster_undo_retention_scn_is_finite(s->commit_scn)
 					|| !cluster_undo_retention_scn_is_finite(horizon)
 					|| scn_time_cmp(s->commit_scn, horizon) > 0)
@@ -187,8 +188,7 @@ cluster_undo_segment_recyclable_for_mode(const struct UndoSegmentHeaderData *hdr
 				break;
 			case TT_SLOT_ABORTED:
 				if (!TransactionIdIsNormal(s->xid) || s->wrap == TT_WRAP_INVALID
-					|| s->flags != TT_SLOT_FLAG_CTRC_RELEASE_PROVEN
-					|| !UBA_is_invalid(s->first_undo_block) || s->commit_scn != InvalidScn)
+					|| s->flags != TT_SLOT_FLAG_CTRC_RELEASE_PROVEN || s->commit_scn != InvalidScn)
 					return false;
 				break;
 			case TT_SLOT_UNUSED:
@@ -252,21 +252,23 @@ undo_segment_record_retain_reasons(const UndoSegmentHeaderData *header, SCN hori
 static uint32
 undo_segment_slot_retain_reasons(const TTSlot *slot, SCN horizon, bool peer_mode)
 {
-	uint32 reasons = 0;
+	uint32 reasons = UBA_is_invalid(slot->first_undo_block)
+						 ? 0 : CLUSTER_UNDO_RETAIN_REFERENCE_PENDING;
 	bool identity;
 
 	switch (slot->status) {
 	case TT_SLOT_ACTIVE:
-		return CLUSTER_UNDO_RETAIN_ACTIVE_OR_PREPARED;
+		return reasons | CLUSTER_UNDO_RETAIN_ACTIVE_OR_PREPARED;
 	case TT_SLOT_UNUSED:
 	case TT_SLOT_RECYCLABLE:
-		return peer_mode && slot->flags != TT_FLAGS_RESERVED ? CLUSTER_UNDO_RETAIN_IDENTITY_OR_IO
-															 : 0;
+		if (peer_mode && slot->flags != TT_FLAGS_RESERVED)
+			reasons |= CLUSTER_UNDO_RETAIN_IDENTITY_OR_IO;
+		return reasons;
 	case TT_SLOT_COMMITTED:
 	case TT_SLOT_ABORTED:
 		break;
 	default:
-		return CLUSTER_UNDO_RETAIN_IDENTITY_OR_IO;
+		return reasons | CLUSTER_UNDO_RETAIN_IDENTITY_OR_IO;
 	}
 	identity = TransactionIdIsNormal(slot->xid) && slot->wrap != TT_WRAP_INVALID;
 	if (!identity)
@@ -283,8 +285,6 @@ undo_segment_slot_retain_reasons(const TTSlot *slot, SCN horizon, bool peer_mode
 	} else if (peer_mode && slot->commit_scn != InvalidScn)
 		reasons |= CLUSTER_UNDO_RETAIN_IDENTITY_OR_IO;
 	if (peer_mode) {
-		if (!UBA_is_invalid(slot->first_undo_block))
-			reasons |= CLUSTER_UNDO_RETAIN_REFERENCE_PENDING;
 		if (slot->flags == TT_FLAGS_RESERVED)
 			reasons |= CLUSTER_UNDO_RETAIN_RELEASE_NOT_DURABLE;
 		else if (slot->flags != TT_SLOT_FLAG_CTRC_RELEASE_PROVEN)
@@ -307,7 +307,8 @@ cluster_undo_segment_recyclable_for_mode_with_reasons(const UndoSegmentHeaderDat
 	*reasons = 0;
 	if (recyclable)
 		return true;
-	if (header == NULL || header->segment_state != SEGMENT_COMMITTED) {
+	if (!UndoSegmentHeader_has_legacy_slot_layout(header)
+		|| header->segment_state != SEGMENT_COMMITTED) {
 		*reasons = CLUSTER_UNDO_RETAIN_IDENTITY_OR_IO;
 		return false;
 	}
