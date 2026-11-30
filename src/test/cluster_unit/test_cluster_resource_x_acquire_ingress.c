@@ -640,7 +640,7 @@ UT_TEST(test_acquire_canonical_legacy_replay_cannot_start_x_service)
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_exact(&legacy, 1, &snapshot),
 		RESOURCE_X_APPLY_BAD_STATE);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_bootstrapped_exact(
-		&legacy, 1, 61, 77, 31, 61, &snapshot), RESOURCE_X_APPLY_BAD_STATE);
+		&legacy, 1, 61, 77, 31, 61, 101, &snapshot), RESOURCE_X_APPLY_BAD_STATE);
 	acquire_canonical_check(&frame);
 	after = bootstrap_next_work();
 	UT_ASSERT(memcmp(&work, &after, sizeof(work)) == 0);
@@ -809,10 +809,10 @@ UT_TEST(test_acquire_canonical_reconfiguration_retires_pair_and_retains_floor)
 	next.body.acquire_intent.cluster_epoch = 18;
 	next.body.acquire_intent.r4_generation = 78;
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(
-		&next, 1, 61, 78, 32, 61, &out), RESOURCE_X_APPLY_STALE);
+		&next, 1, 61, 78, 32, 61, 101, &out), RESOURCE_X_APPLY_STALE);
 	next.common.assertion_sequence++;
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(
-		&next, 1, 61, 78, 32, 61, &out), RESOURCE_X_APPLY_APPLIED);
+		&next, 1, 61, 78, 32, 61, 101, &out), RESOURCE_X_APPLY_APPLIED);
 	cluster_pcm_lock_resource_x_bootstrap_forget_exact(&work);
 	UT_ASSERT_EQ(bootstrap_next_work().request.resource_formation, 18);
 }
@@ -1419,11 +1419,10 @@ UT_TEST(test_service_snapshot_unsealed_proof_is_required_for_entire_canonical)
 	}
 }
 
-/* Actual master grant, transport completion and settlement owners. The old
- * wire lacks a remote requester boot; only a colocated original session can
- * produce known provenance before the complete conditional producer exists. */
+/* Exercise the original grant through either the authenticated bootstrap
+ * ingress or the legacy PCM entry that has no peer identity. */
 static void
-provenance_grant_for(int32 node, BufferTag tag)
+provenance_grant_fixture(int32 node, BufferTag tag, bool bootstrapped)
 {
 	ResourceXDecodedFrame assertion, settlement;
 	ResourceXDurableProof durable = {0};
@@ -1433,9 +1432,27 @@ provenance_grant_for(int32 node, BufferTag tag)
 
 	acquire_reset();
 	cluster_shared_config = true;
-	assertion = make_resource_x_master_frame(RESOURCE_X_WIRE_ASSERT_X, tag, node, node);
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_exact(&assertion, node, &snapshot),
-		RESOURCE_X_APPLY_APPLIED);
+	if (bootstrapped) {
+		ResourceXDecodedFrame request = make_resource_x_bootstrap_request(tag, node);
+		ClusterICEnvelope env = acquire_envelope(node);
+
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, node,
+			61, 77, 31, 61, 101, &assertion), RESOURCE_X_APPLY_APPLIED);
+		assertion.kind = RESOURCE_X_WIRE_ASSERT_X;
+		assertion.common.sender_connection_generation = request.common.sender_connection_generation;
+		assertion.common.authority_generation = assertion.common.base_authority_generation;
+		assertion.common.outcome = RESOURCE_X_OUTCOME_NONE;
+		auth_peer_boot++;
+		UT_ASSERT_EQ(gcs_block_resource_x_bootstrapped_assert_ingress(&env, &assertion,
+			61, &snapshot), RESOURCE_X_APPLY_STALE);
+		auth_peer_boot--;
+		UT_ASSERT_EQ(gcs_block_resource_x_bootstrapped_assert_ingress(&env, &assertion,
+			61, &snapshot), RESOURCE_X_APPLY_APPLIED);
+	} else {
+		assertion = make_resource_x_master_frame(RESOURCE_X_WIRE_ASSERT_X, tag, node, node);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_exact(&assertion, node, &snapshot),
+			RESOURCE_X_APPLY_APPLIED);
+	}
 	durable.assertion = assertion.common.logical_assertion;
 	durable.base_authority_generation = 1;
 	durable.resource_formation = 17;
@@ -1453,6 +1470,7 @@ provenance_grant_for(int32 node, BufferTag tag)
 		intent.first_armed_us + 1), RESOURCE_X_INTENT_STAGED);
 	UT_ASSERT(cluster_pcm_lock_resource_x_grant_intent_complete_exact(&intent));
 	settlement = make_resource_x_master_frame(RESOURCE_X_WIRE_INSTALL_SETTLEMENT, tag, node, node);
+	settlement.common.ordered_lane = assertion.common.ordered_lane;
 	settlement.common.outcome = RESOURCE_X_OUTCOME_OK;
 	settlement.common.authority_generation = 2;
 	settlement.body.install_settlement.conversion_base_generation = 1;
@@ -1471,6 +1489,12 @@ provenance_grant_for(int32 node, BufferTag tag)
 	UT_ASSERT_EQ(snapshot.phase, RESOURCE_X_MASTER_SETTLED);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_settled_retire_exact(
 		&assertion.common.logical_assertion, 41, &snapshot), RESOURCE_X_APPLY_APPLIED);
+}
+
+static void
+provenance_grant_for(int32 node, BufferTag tag)
+{
+	provenance_grant_fixture(node, tag, false);
 }
 
 static void
@@ -1533,6 +1557,29 @@ UT_TEST(test_provenance_original_local_grant_is_known)
 		UT_ASSERT_EQ(out.holders[node].grant_generation, 0);
 	}
 	UT_ASSERT_EQ(out.reserved, 0);
+}
+
+UT_TEST(test_bootstrapped_remote_x_preserves_authenticated_boot_for_first_fill)
+{
+	ResourceXDecodedFrame frame;
+	ResourceXBootstrapWork work;
+	ResourceXAcquireServiceSnapshot out;
+	ResourceXAcquireDecisionPlan plan;
+
+	provenance_grant_fixture(2, make_tag(850), true);
+	frame = acquire_frame(1, RESOURCE_X_ACQUIRE_FIRST_FILL, PCM_STATE_N, PCM_STATE_S);
+	if (!acquire_canonical_start(&frame, &work))
+		return;
+	out = provenance_snapshot(&work);
+	UT_ASSERT_EQ(out.current_holders_bitmap, 4);
+	UT_ASSERT_EQ(out.known_holders_bitmap, 4);
+	UT_ASSERT_EQ(out.holders[2].boot_incarnation, 101);
+	UT_ASSERT_EQ(out.holders[2].grant_generation, 2);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_decision_plan_exact(&work, &out, &plan),
+		RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(plan.decision.source_kind, RESOURCE_X_ACQUIRE_SOURCE_REMOTE_CURRENT);
+	UT_ASSERT_EQ(plan.decision.source_node, 2);
+	UT_ASSERT_EQ(plan.decision.holders[2].boot_incarnation, 101);
 }
 
 UT_TEST(test_provenance_old_remote_grant_never_uses_fresh_peer_boot)
@@ -2344,7 +2391,7 @@ UT_TEST(test_decision_plan_binds_each_direction_of_the_original_connection)
 	acquire_reset();
 	frame = acquire_frame(1, RESOURCE_X_ACQUIRE_FIRST_FILL, PCM_STATE_N, PCM_STATE_S);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(&frame, 1, 61, 77,
-		31, 71, &ack), RESOURCE_X_APPLY_APPLIED);
+		31, 71, 101, &ack), RESOURCE_X_APPLY_APPLIED);
 	work = bootstrap_next_work();
 	/* Direct original owner after the independent caller admission contract;
 	 * direction values differ so swapped endpoint meanings cannot pass. */
@@ -2380,7 +2427,7 @@ UT_TEST(test_decision_plan_all32_bits_and_original_master_source_are_preserved)
 int
 main(void)
 {
-	UT_PLAN(92);
+	UT_PLAN(93);
 	UT_RUN(test_acquire_payload_selects_only_exact_request_length);
 	UT_RUN(test_acquire_all_ordinary_intents_queue_without_authority_or_ack);
 	UT_RUN(test_acquire_distinct_resource_formation_admits_all_native_intents);
@@ -2433,6 +2480,7 @@ main(void)
 	UT_RUN(test_service_snapshot_existing_stop_seal_does_not_create_or_strand_owner);
 	UT_RUN(test_service_snapshot_unsealed_proof_is_required_for_entire_canonical);
 	UT_RUN(test_provenance_original_local_grant_is_known);
+	UT_RUN(test_bootstrapped_remote_x_preserves_authenticated_boot_for_first_fill);
 	UT_RUN(test_provenance_old_remote_grant_never_uses_fresh_peer_boot);
 	UT_RUN(test_provenance_tag_only_local_grant_is_unknown);
 	UT_RUN(test_provenance_exact_x_to_s_preserves_original_grant);

@@ -1196,6 +1196,52 @@ UT_TEST(remote_physical_ack_runs_actual_ancestry_and_disposal)
 	clean();
 }
 
+UT_TEST(first_fill_slots_allow_both_original_writer_ACKs_to_retire_PI)
+{
+	ClusterPageDataReceiptV1 *data = wb_setup();
+	ClusterPiWritebackJobV1 *job;
+	ClusterPiPhysicalAckV1 *acks[2] = {0};
+	uint32 retired = 0;
+
+	cluster_page_data_receipt_free_v1(&data);
+	wb_storage_cut.pi_holders_bitmap = 3;
+	UT_ASSERT(cluster_bufmgr_observe_pi_storage_v1(&target, &wb_storage_cut, wb_page_plan,
+												   wb_sources, 3, &data));
+	first_fill_destination(&target.identity, true);
+	UT_ASSERT(cluster_bufmgr_ack_pi_at_data_v1(data, wb_page_plan, wb_sources, 3, NULL, &acks[0]));
+	UT_ASSERT_EQ(wb_storage_cut.pi_holders_bitmap, 3);
+	job = wb_start(data);
+	wb_deliver(0, 1, wb_wire, wb_length);
+	wb_select(1, B_BG_WRITER);
+	first_fill_destination(&target.identity, true);
+	UT_ASSERT(cluster_pi_writeback_bgwriter_tick_v1());
+	wb_select(1, B_LMON);
+	cluster_pi_writeback_lmon_tick_v1();
+	UT_ASSERT_EQ(wb_destination, 0);
+	if (wb_destination == 0)
+		wb_deliver(1, 0, wb_wire, wb_length);
+	wb_select(0, B_CHECKPOINTER);
+	UT_ASSERT_EQ(cluster_pi_writeback_poll_v1(job), CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+	UT_ASSERT(cluster_page_data_pi_ack_import_v1(job, 0, data, &acks[1]));
+	UT_ASSERT(cluster_pcm_lock_pi_storage_complete_v1(data, wb_page_plan, wb_sources, 3,
+		(const ClusterPiPhysicalAckV1 *const *)acks, 2, &retired));
+	UT_ASSERT_EQ(retired, 3);
+	UT_ASSERT_EQ(wb_storage_cut.pi_holders_bitmap, 0);
+	UT_ASSERT_EQ(pi_discards, 0);
+	UT_ASSERT(resident[1]);
+	UT_ASSERT_EQ(pg_atomic_read_u32(&descriptors[1].bufferdesc.state),
+				 BM_TAG_VALID | BM_PERMANENT | BM_IO_IN_PROGRESS | 1);
+	UT_ASSERT_EQ(cluster_pcm_own_flags_get(1), PCM_OWN_FLAG_GRANT_PENDING);
+	UT_ASSERT_EQ(cluster_pcm_own_reservation_token_get(1), 11);
+	pg_atomic_fetch_and_u32(&descriptors[1].bufferdesc.state, ~BM_IO_IN_PROGRESS);
+	cluster_page_data_pi_ack_free_v1(&acks[0]);
+	cluster_page_data_pi_ack_free_v1(&acks[1]);
+	cluster_pi_writeback_release_v1(&job);
+	cluster_page_data_receipt_free_v1(&data);
+	rf_page_online_plan_destroy_v1(&wb_page_plan);
+	clean();
+}
+
 UT_TEST(writeback_codec_has_exact_bounded_authenticated_facts)
 {
 	ClusterPageDataReceiptV1 *data = wb_setup();
@@ -2920,7 +2966,7 @@ int
 main(void)
 {
 	printf("# sizeof_WritebackShared=%zu\n", sizeof(WritebackShared));
-	UT_PLAN(94);
+	UT_PLAN(95);
 	UT_RUN(retained_bgwriter_stops_ordinary_snapshot_wal_before_service_seal);
 	UT_RUN(retained_bgwriter_cancels_only_original_rebuild_input_scope_on_stop);
 	UT_RUN(writeback_original_bg_flush_stops_before_quiescence_is_reported);
@@ -2983,6 +3029,7 @@ main(void)
 	UT_RUN(writeback_v2_ack_is_only_an_exact_ordered_subset);
 	UT_RUN(remote_physical_ack_runs_actual_ancestry_and_disposal);
 	UT_RUN(writeback_queued_storage_cut_roundtrips_the_full_head_identity);
+	UT_RUN(first_fill_slots_allow_both_original_writer_ACKs_to_retire_PI);
 	UT_RUN(writeback_codec_has_exact_bounded_authenticated_facts);
 	UT_RUN(writeback_rejects_foreign_sender_boot_and_changed_master_cut);
 	UT_RUN(writeback_wait_keeps_one_scope_and_stop_cancels_actual_owner);

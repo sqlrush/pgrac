@@ -582,6 +582,7 @@ typedef struct ClusterPcmResourceXMasterRequest {
 	uint8 proof_kind;
 	uint8 source_disposition;
 	uint8 reserved;
+	uint64 requester_boot_incarnation;
 } ClusterPcmResourceXMasterRequest;
 
 #define RESOURCE_X_SOURCE_SETTLEMENT_NONE UINT8_C(0)
@@ -617,6 +618,7 @@ typedef struct ClusterPcmResourceXBootstrapPriority {
 	uint8 state;
 	bool has_acquire_intent;
 	uint8 reserved[6];
+	uint64 authenticated_requester_boot;
 } ClusterPcmResourceXBootstrapPriority;
 
 /* PGRAC adaptation: fixed, non-authority master receipt for one requester.
@@ -631,6 +633,7 @@ typedef struct ClusterPcmResourceXBootstrapReceipt {
 	uint32 authenticated_ingress_connection_generation;
 	uint8 state;
 	uint8 reserved[3];
+	uint64 authenticated_requester_boot;
 } ClusterPcmResourceXBootstrapReceipt;
 
 typedef struct ClusterPcmResourceXControlIntent {
@@ -878,14 +881,14 @@ typedef struct ClusterPcmResourceXMasterState {
 	uint64 holder_coverage_claimed;
 } ClusterPcmResourceXMasterState;
 
-StaticAssertDecl(sizeof(ClusterPcmResourceXMasterRequest) == 352,
+StaticAssertDecl(sizeof(ClusterPcmResourceXMasterRequest) == 360,
 				 "Resource-X master request must retain exact grant physical lineage");
-StaticAssertDecl(sizeof(ClusterPcmResourceXTerminalTombstone) == 360,
+StaticAssertDecl(sizeof(ClusterPcmResourceXTerminalTombstone) == 368,
 				 "Resource-X terminal tombstone must retain the complete grant");
-StaticAssertDecl(sizeof(ClusterPcmResourceXBootstrapPriority) == 192,
+StaticAssertDecl(sizeof(ClusterPcmResourceXBootstrapPriority) == 200,
 				 "Resource-X bootstrap queue item must remain bounded");
-StaticAssertDecl(sizeof(ClusterPcmResourceXBootstrapReceipt) == 224,
-				 "Resource-X bootstrap receipt layout must remain 224 bytes");
+StaticAssertDecl(sizeof(ClusterPcmResourceXBootstrapReceipt) == 232,
+				 "Resource-X bootstrap receipt must retain its authenticated requester");
 StaticAssertDecl(sizeof(ClusterPcmResourceXControlIntent) == 408,
 				 "Resource-X control intent layout must remain 408 bytes");
 StaticAssertDecl(sizeof(ClusterPcmResourceXReadIntent) == 872,
@@ -906,7 +909,7 @@ StaticAssertDecl(sizeof(ClusterPcmResourceXRequesterJoin) == 13680,
 				 "Resource-X requester join must bound A, image and original ACKs");
 StaticAssertDecl(sizeof(ClusterPcmResourceXDeferredSettlement) == 784,
 				 "Resource-X deferred settlement must remain bounded");
-StaticAssertDecl(sizeof(ClusterPcmResourceXMasterState) == 86440,
+StaticAssertDecl(sizeof(ClusterPcmResourceXMasterState) == 87216,
 				 "D4 Resource-X master state must bind object generation");
 
 #define PCM_RESOURCE_X_HOT_SLOTS 128
@@ -2089,11 +2092,10 @@ pcm_resource_x_holder_grant_forget_locked(struct GrdEntry *entry, int32 node)
 		memset(&state->holder_grants[node], 0, sizeof(state->holder_grants[node]));
 }
 
-/* The legacy remote request does not carry requester boot. Only the actual
- * colocated grant's original master session proves that identity. Future
- * conditional producers must instead bind their authenticated complete E. */
+/* A remote legacy frame carries no boot identity. Only its original
+ * authenticated admission may supply the holder's incarnation. */
 static void
-pcm_resource_x_holder_grant_note_local_locked(struct GrdEntry *entry,
+pcm_resource_x_holder_grant_note_locked(struct GrdEntry *entry,
 	ClusterPcmResourceXMasterState *state, const ClusterPcmResourceXMasterRequest *request,
 	int32 requester, uint64 authority)
 {
@@ -2103,14 +2105,19 @@ pcm_resource_x_holder_grant_note_local_locked(struct GrdEntry *entry,
 		return;
 	grant = &state->holder_grants[requester];
 	memset(grant, 0, sizeof(*grant));
-	if (requester != cluster_node_id || cluster_gcs_lookup_master(entry->tag) != cluster_node_id
+	if ((requester != cluster_node_id && (request->requester_boot_incarnation == 0
+			|| request->requester_boot_incarnation == UINT64_MAX))
+		|| (requester == cluster_node_id && request->requester_boot_incarnation != 0
+			&& request->requester_boot_incarnation != request->master_session_incarnation)
+		|| cluster_gcs_lookup_master(entry->tag) != cluster_node_id
 		|| request->master_session_incarnation == 0
 		|| request->master_session_incarnation == UINT64_MAX
 		|| request->master_session_incarnation != cluster_qvotec_get_self_incarnation()
 		|| request->resource_formation == 0 || request->resource_formation == UINT64_MAX
 		|| authority == 0 || authority == UINT64_MAX)
 		return;
-	grant->boot_incarnation = request->master_session_incarnation;
+	grant->boot_incarnation = requester == cluster_node_id ? request->master_session_incarnation
+		: request->requester_boot_incarnation;
 	grant->grant_generation = authority;
 	grant->resource_formation = request->resource_formation;
 	grant->master_session_incarnation = request->master_session_incarnation;
@@ -3004,6 +3011,7 @@ pcm_resource_x_reconfig_proof_slot_locked(struct GrdEntry *entry,
 				return false;
 			if (priority->request.resource_formation == token->old_formation)
 				*old_residual_out = true;
+			digest = pcm_resource_x_proof_digest_u64(digest, priority->authenticated_requester_boot);
 			digest = pcm_resource_x_proof_digest_u64(digest, priority->request.resource_formation);
 			digest = pcm_resource_x_proof_digest_u64(digest, priority->request.assertion_sequence);
 			digest = pcm_resource_x_proof_digest_u64(
@@ -3046,6 +3054,7 @@ pcm_resource_x_reconfig_proof_slot_locked(struct GrdEntry *entry,
 				return false;
 			if (receipt->request.resource_formation == token->old_formation)
 				*old_residual_out = true;
+			digest = pcm_resource_x_proof_digest_u64(digest, receipt->authenticated_requester_boot);
 			digest = pcm_resource_x_proof_digest_u64(digest, receipt->request.resource_formation);
 			digest = pcm_resource_x_proof_digest_u64(digest, receipt->request.assertion_sequence);
 			digest = pcm_resource_x_proof_digest_u64(digest, (uint64)receipt->state);
@@ -3068,6 +3077,7 @@ pcm_resource_x_reconfig_proof_slot_locked(struct GrdEntry *entry,
 				(*terminal_count_io)++;
 		} else
 			(*successor_count_io)++;
+		digest = pcm_resource_x_proof_digest_u64(digest, request->requester_boot_incarnation);
 		digest = pcm_resource_x_proof_digest_u64(digest, request->resource_formation);
 		digest = pcm_resource_x_proof_digest_u64(digest, request->assertion_sequence);
 		digest = pcm_resource_x_proof_digest_u64(digest, (uint64)request->phase);
@@ -8101,6 +8111,40 @@ cluster_pcm_lock_pi_discard_collect(BufferTag tag, SCN written_scn, uint32 *hold
 }
 
 
+/* A terminal known-new X request is replay history. A later transition
+ * retires only the record for the very grant it supersedes. */
+static void
+pcm_resource_x_retire_settled_request(ClusterPcmResourceXMasterRequest *request,
+	const ResourceXHolderGrantProvenance *grant, int32 node)
+{
+	if (request->phase == RESOURCE_X_MASTER_SETTLED
+		&& pcm_resource_x_terminal_request_identity_valid(request, true)
+		&& request->resource_formation == grant->resource_formation
+		&& request->master_session_incarnation == grant->master_session_incarnation
+		&& request->final_authority_generation == grant->grant_generation
+		&& (request->requester_boot_incarnation != 0
+			? request->requester_boot_incarnation == grant->boot_incarnation
+			: node == cluster_node_id && grant->boot_incarnation == grant->master_session_incarnation))
+		request->phase = RESOURCE_X_MASTER_RELEASED;
+}
+
+static void
+pcm_resource_x_retire_holder_terminal_locked(ClusterPcmResourceXMasterState *state, int32 node)
+{
+	const ResourceXHolderGrantProvenance *grant;
+
+	if (state == NULL || node < 0 || node >= RESOURCE_X_PROTOCOL_NODE_LIMIT)
+		return;
+	grant = &state->holder_grants[node];
+	if (grant->boot_incarnation == 0 || grant->boot_incarnation == UINT64_MAX
+		|| grant->reserved != 0 || grant->master_node != cluster_node_id
+		|| grant->grant_generation > state->authority_generation)
+		return;
+	pcm_resource_x_retire_settled_request(&state->requests[node], grant, node);
+	if (state->terminal_tombstone.valid == 1 && state->terminal_tombstone.requester_node == node)
+		pcm_resource_x_retire_settled_request(&state->terminal_tombstone.request, grant, node);
+}
+
 static void
 pcm_transition_apply_internal(struct GrdEntry *entry, PcmLockTransition trans, int holder_node_id,
 							  bool preserve_resource_x_terminal_cover)
@@ -8254,6 +8298,9 @@ pcm_transition_apply_internal(struct GrdEntry *entry, PcmLockTransition trans, i
 		break;
 	case PCM_TRANS_S_TO_N_INVALIDATE:
 	case PCM_TRANS_S_TO_N_RELEASE:
+		if (previous_state == PCM_STATE_S && (previous_s_holders & holder_bit) != 0)
+			pcm_resource_x_retire_holder_terminal_locked(pcm_resource_x_master_state_for_entry(entry),
+				holder_node_id);
 		pcm_resource_x_holder_grant_forget_locked(entry, holder_node_id);
 		break;
 	case PCM_TRANS_N_TO_S:
@@ -21549,14 +21596,16 @@ pcm_resource_x_bootstrap_priority_valid(const ClusterPcmResourceXBootstrapPriori
 		return false;
 	request = &priority->request;
 	if (priority->has_acquire_intent)
-		return pcm_resource_x_acquire_identity_valid(request, &priority->acquire_intent,
+		return priority->authenticated_requester_boot == 0
+			&& pcm_resource_x_acquire_identity_valid(request, &priority->acquire_intent,
 				priority->r4_record_generation)
 			&& priority->enqueue_order != 0 && priority->enqueue_order != UINT64_MAX
 			&& priority->authenticated_ingress_connection_generation != 0
 			&& priority->authenticated_ingress_connection_generation != UINT32_MAX
 			&& priority->master_sender_connection_generation != 0
 			&& priority->master_sender_connection_generation != UINT32_MAX;
-	if (memcmp(&priority->acquire_intent, &empty_intent, sizeof(empty_intent)) != 0)
+	if (priority->authenticated_requester_boot == 0 || priority->authenticated_requester_boot == UINT64_MAX
+		|| memcmp(&priority->acquire_intent, &empty_intent, sizeof(empty_intent)) != 0)
 		return false;
 	return resource_x_assertion_valid(&request->logical_assertion)
 		   && request->base_authority_generation == 0 && request->authority_generation == 0
@@ -21931,6 +21980,7 @@ pcm_resource_x_bootstrap_work_matches(const ClusterPcmResourceXMasterState *stat
 	return pcm_resource_x_bootstrap_priority_valid(priority)
 		   && memcmp(work->reserved, empty_reserved, sizeof(empty_reserved)) == 0
 		   && priority->has_acquire_intent == work->has_acquire_intent
+		   && priority->authenticated_requester_boot == work->authenticated_requester_boot
 		   && (work->has_acquire_intent
 			   ? pcm_resource_x_acquire_identity_equal(&priority->acquire_intent,
 					&work->acquire_intent)
@@ -21971,10 +22021,12 @@ pcm_resource_x_bootstrap_receipt_valid(const ClusterPcmResourceXBootstrapReceipt
 		return memcmp(&receipt->request, &empty_common, sizeof(empty_common)) == 0
 			   && memcmp(&receipt->ack, &empty_common, sizeof(empty_common)) == 0
 			   && receipt->sampled_base == 0 && receipt->r4_record_generation == 0
+			   && receipt->authenticated_requester_boot == 0
 			   && receipt->authenticated_ingress_connection_generation == 0
 			   && receipt->highest_attempt_floor != UINT64_MAX;
-	if (receipt->state != RESOURCE_X_BOOTSTRAP_RECEIPT_RECEIVED
-		&& receipt->state != RESOURCE_X_BOOTSTRAP_RECEIPT_CONSUMED_BY_ASSERT)
+	if (receipt->authenticated_requester_boot == 0 || receipt->authenticated_requester_boot == UINT64_MAX
+		|| (receipt->state != RESOURCE_X_BOOTSTRAP_RECEIPT_RECEIVED
+			&& receipt->state != RESOURCE_X_BOOTSTRAP_RECEIPT_CONSUMED_BY_ASSERT))
 		return false;
 	request = &receipt->request;
 	ack = &receipt->ack;
@@ -22482,7 +22534,7 @@ static ResourceXApplyResult pcm_resource_x_assert_locked(
 	struct GrdEntry *entry, const ResourceXDecodedFrame *assertion, bool require_bootstrap,
 	uint32 authenticated_ingress_connection_generation, uint64 r4_record_generation,
 	uint64 current_master_session_incarnation, uint32 current_master_sender_connection_generation,
-	ResourceXMasterSnapshot *out);
+	uint64 authenticated_requester_boot, ResourceXMasterSnapshot *out);
 
 /* Stack-only canonical assertion, never a requester wire transmission. */
 static void
@@ -22623,9 +22675,9 @@ pcm_resource_x_acquire_enqueue_locked(struct GrdEntry *entry,
 	if (memcmp(canonical, &empty_request, sizeof(empty_request)) != 0)
 		return RESOURCE_X_APPLY_BAD_STATE;
 	if (receipt->state != RESOURCE_X_BOOTSTRAP_RECEIPT_EMPTY
-		&& !pcm_resource_x_bootstrap_receipt_supersedable(receipt, canonical, &request->common,
-														  state->authority_generation, r4, ingress,
-														  master_sender))
+		&& (receipt->authenticated_requester_boot != request->body.acquire_intent.requester_incarnation
+			|| !pcm_resource_x_bootstrap_receipt_supersedable(receipt, canonical, &request->common,
+				state->authority_generation, r4, ingress, master_sender)))
 		return RESOURCE_X_APPLY_BAD_STATE;
 	if (state->next_enqueue_order == UINT64_MAX || !cluster_normal_stop_service_new_work(true))
 		return RESOURCE_X_APPLY_BAD_STATE;
@@ -22650,7 +22702,8 @@ pcm_resource_x_bootstrap_request(
 	const ResourceXDecodedFrame *request, int32 authenticated_source_node,
 	uint32 authenticated_ingress_connection_generation, uint64 r4_record_generation,
 	uint64 current_master_session_incarnation, uint32 master_sender_connection_generation,
-	const ResourceXBootstrapWork *queued_work, ResourceXDecodedFrame *ack_out)
+	uint64 authenticated_requester_boot, const ResourceXBootstrapWork *queued_work,
+	ResourceXDecodedFrame *ack_out)
 {
 	ClusterPcmResourceXBootstrapPriority *priority;
 	const ClusterPcmResourceXBootstrapPriority *head;
@@ -22677,7 +22730,9 @@ pcm_resource_x_bootstrap_request(
 
 	if (ack_out != NULL)
 		memset(ack_out, 0, sizeof(*ack_out));
-	if (ack_out == NULL
+	if (ack_out == NULL || request == NULL
+		|| (!request->has_acquire_intent
+			&& (authenticated_requester_boot == 0 || authenticated_requester_boot == UINT64_MAX))
 		|| !pcm_resource_x_bootstrap_request_valid(
 			request, authenticated_source_node, authenticated_ingress_connection_generation,
 			r4_record_generation, current_master_session_incarnation,
@@ -22753,6 +22808,11 @@ pcm_resource_x_bootstrap_request(
 		  && priority->request.assertion_sequence == request->common.assertion_sequence;
 	priority_exact_wire = priority_same_attempt
 						  && pcm_resource_x_common_equal(&priority->request, &request->common);
+	if (priority_same_attempt && priority->authenticated_requester_boot != authenticated_requester_boot) {
+		LWLockRelease(&entry->entry_lock.lock);
+		pcm_entry_ref_release(&entry_ref);
+		return RESOURCE_X_APPLY_STALE;
+	}
 	if (priority_same_attempt
 		&& (!priority_exact_wire
 			|| priority->authenticated_ingress_connection_generation
@@ -22783,6 +22843,13 @@ pcm_resource_x_bootstrap_request(
 			|| receipt->ack.sender_connection_generation != master_sender_connection_generation))
 		pcm_resource_x_bootstrap_receipt_invalidate(receipt);
 
+	if (receipt->state != RESOURCE_X_BOOTSTRAP_RECEIPT_EMPTY
+		&& receipt->authenticated_requester_boot != authenticated_requester_boot) {
+		LWLockRelease(&entry->entry_lock.lock);
+		pcm_entry_ref_release(&entry_ref);
+		return RESOURCE_X_APPLY_STALE;
+	}
+
 	attempt_floor = receipt->highest_attempt_floor;
 	if (pcm_resource_x_terminal_tombstone_valid(&state->terminal_tombstone)
 		&& state->terminal_tombstone.requester_node == requester_node
@@ -22809,7 +22876,7 @@ pcm_resource_x_bootstrap_request(
 			result = pcm_resource_x_assert_locked(
 				entry, ack_out, true, authenticated_ingress_connection_generation,
 				r4_record_generation, current_master_session_incarnation,
-				master_sender_connection_generation, &admitted_snapshot);
+				master_sender_connection_generation, authenticated_requester_boot, &admitted_snapshot);
 		}
 	} else if (receipt->state == RESOURCE_X_BOOTSTRAP_RECEIPT_RECEIVED
 			   && pcm_resource_x_common_equal(&request->common, &receipt->request)) {
@@ -22870,6 +22937,7 @@ pcm_resource_x_bootstrap_request(
 				priority->authenticated_ingress_connection_generation
 					= authenticated_ingress_connection_generation;
 				priority->master_sender_connection_generation = master_sender_connection_generation;
+				priority->authenticated_requester_boot = authenticated_requester_boot;
 				priority->state = RESOURCE_X_BOOTSTRAP_PRIORITY_NEXT_ADMISSION;
 				pcm_resource_x_hot_hint(entry->registry_slot);
 				pcm_resource_x_intent_mark_dirty();
@@ -22889,6 +22957,7 @@ pcm_resource_x_bootstrap_request(
 			receipt->ack.outcome = RESOURCE_X_OUTCOME_OK;
 			receipt->ack.flags = 0;
 			receipt->ack.semantic_crc32c = 0;
+			receipt->authenticated_requester_boot = authenticated_requester_boot;
 			receipt->highest_attempt_floor = request->common.assertion_sequence;
 			receipt->sampled_base = state->authority_generation;
 			receipt->r4_record_generation = r4_record_generation;
@@ -22913,7 +22982,7 @@ pcm_resource_x_bootstrap_request(
 				result = pcm_resource_x_assert_locked(
 					entry, ack_out, true, authenticated_ingress_connection_generation,
 					r4_record_generation, current_master_session_incarnation,
-					master_sender_connection_generation, &admitted_snapshot);
+					master_sender_connection_generation, authenticated_requester_boot, &admitted_snapshot);
 			}
 		}
 	}
@@ -22995,12 +23064,12 @@ cluster_pcm_lock_resource_x_bootstrap_request_exact(
 	const ResourceXDecodedFrame *request, int32 authenticated_source_node,
 	uint32 authenticated_ingress_connection_generation, uint64 r4_record_generation,
 	uint64 current_master_session_incarnation, uint32 master_sender_connection_generation,
-	ResourceXDecodedFrame *ack_out)
+	uint64 authenticated_requester_boot, ResourceXDecodedFrame *ack_out)
 {
 	return pcm_resource_x_bootstrap_request(
 		request, authenticated_source_node, authenticated_ingress_connection_generation,
 		r4_record_generation, current_master_session_incarnation,
-		master_sender_connection_generation, NULL, ack_out);
+		master_sender_connection_generation, authenticated_requester_boot, NULL, ack_out);
 }
 
 ResourceXApplyResult
@@ -23022,8 +23091,8 @@ cluster_pcm_lock_resource_x_bootstrap_resume_exact(const ResourceXBootstrapWork 
 	return pcm_resource_x_bootstrap_request(
 		&request, request.common.logical_assertion.requester_node,
 		work->authenticated_ingress_connection_generation, work->r4_record_generation,
-		request.common.master_session_incarnation, work->master_sender_connection_generation, work,
-		ack_out);
+		request.common.master_session_incarnation, work->master_sender_connection_generation,
+		work->authenticated_requester_boot, work, ack_out);
 }
 
 /* Build service input while the original canonical owner is locked. This
@@ -23099,6 +23168,7 @@ pcm_resource_x_acquire_service_snapshot_locked(struct GrdEntry *entry,
 	snapshot->work.authenticated_ingress_connection_generation
 		= priority->authenticated_ingress_connection_generation;
 	snapshot->work.master_sender_connection_generation = priority->master_sender_connection_generation;
+	snapshot->work.authenticated_requester_boot = priority->authenticated_requester_boot;
 	pcm_resource_x_acquire_identity_copy(&snapshot->work.acquire_intent, &priority->acquire_intent);
 	snapshot->work.has_acquire_intent = true;
 	snapshot->directory = directory;
@@ -23615,7 +23685,7 @@ pcm_resource_x_assert_exact_internal(const ResourceXDecodedFrame *assertion,
 									 uint64 r4_record_generation,
 									 uint64 current_master_session_incarnation,
 									 uint32 current_master_sender_connection_generation,
-									 ResourceXMasterSnapshot *out)
+									 uint64 authenticated_requester_boot, ResourceXMasterSnapshot *out)
 {
 	PcmEntryRef entry_ref;
 	PcmEntryAcquireResult acquire_result;
@@ -23630,7 +23700,8 @@ pcm_resource_x_assert_exact_internal(const ResourceXDecodedFrame *assertion,
 	}
 	if (out == NULL || !pcm_resource_x_assert_frame_valid(assertion, authenticated_source_node)
 		|| (require_bootstrap
-			&& (assertion->payload_bytes != RESOURCE_X_CONTROL_V1_BYTES
+			&& (authenticated_requester_boot == 0 || authenticated_requester_boot == UINT64_MAX
+				|| assertion->payload_bytes != RESOURCE_X_CONTROL_V1_BYTES
 				|| assertion->blocked_has_remote_proof
 				|| assertion->common.base_authority_generation == UINT64_MAX
 				|| assertion->common.resource_formation == UINT64_MAX
@@ -23665,7 +23736,7 @@ pcm_resource_x_assert_exact_internal(const ResourceXDecodedFrame *assertion,
 	result = pcm_resource_x_assert_locked(entry, assertion, require_bootstrap,
 										  authenticated_ingress_connection_generation,
 										  r4_record_generation, current_master_session_incarnation,
-										  current_master_sender_connection_generation, out);
+										  current_master_sender_connection_generation, authenticated_requester_boot, out);
 	LWLockRelease(&entry->entry_lock.lock);
 	pcm_entry_ref_release(&entry_ref);
 	return result;
@@ -23677,7 +23748,7 @@ pcm_resource_x_assert_locked(struct GrdEntry *entry, const ResourceXDecodedFrame
 							 uint32 authenticated_ingress_connection_generation,
 							 uint64 r4_record_generation, uint64 current_master_session_incarnation,
 							 uint32 current_master_sender_connection_generation,
-							 ResourceXMasterSnapshot *out)
+							 uint64 authenticated_requester_boot, ResourceXMasterSnapshot *out)
 {
 	ClusterPcmResourceXBootstrapReceipt *receipt = NULL;
 	ClusterPcmResourceXMasterState *state;
@@ -23706,6 +23777,8 @@ pcm_resource_x_assert_locked(struct GrdEntry *entry, const ResourceXDecodedFrame
 		ClusterPcmResourceXMasterRequest *terminal = &state->terminal_tombstone.request;
 
 		if (pcm_resource_x_assert_common_matches_request(&assertion->common, terminal)) {
+			if (require_bootstrap && terminal->requester_boot_incarnation != authenticated_requester_boot)
+				return RESOURCE_X_APPLY_STALE;
 			pcm_resource_x_terminal_tombstone_snapshot(&entry->tag, state,
 													   &state->terminal_tombstone, out);
 			result = RESOURCE_X_APPLY_DUPLICATE;
@@ -23722,6 +23795,8 @@ pcm_resource_x_assert_locked(struct GrdEntry *entry, const ResourceXDecodedFrame
 		bool same_attempt
 			= pcm_resource_x_assert_common_matches_request(&assertion->common, request);
 
+		if (same_attempt && require_bootstrap && request->requester_boot_incarnation != authenticated_requester_boot)
+			return RESOURCE_X_APPLY_STALE;
 		if (same_attempt || request->phase != RESOURCE_X_MASTER_RELEASED) {
 			/* A control settlement can leave the FIFO head queued while the
 			 * retained-PI gate is closed. Its original ASSERT resumes it. */
@@ -23751,7 +23826,8 @@ pcm_resource_x_assert_locked(struct GrdEntry *entry, const ResourceXDecodedFrame
 			result = RESOURCE_X_APPLY_RECOVERY_BLOCKED;
 			goto unlock;
 		}
-		if (!pcm_resource_x_bootstrapped_assert_matches_receipt(
+		if (receipt->authenticated_requester_boot != authenticated_requester_boot
+			|| !pcm_resource_x_bootstrapped_assert_matches_receipt(
 				assertion, receipt, authenticated_ingress_connection_generation,
 				r4_record_generation, current_master_session_incarnation,
 				current_master_sender_connection_generation)
@@ -23795,6 +23871,7 @@ pcm_resource_x_assert_locked(struct GrdEntry *entry, const ResourceXDecodedFrame
 	request->master_session_incarnation = assertion->common.master_session_incarnation;
 	request->assertion_sequence = assertion->common.assertion_sequence;
 	request->enqueue_order = state->next_enqueue_order++;
+	request->requester_boot_incarnation = authenticated_requester_boot;
 	request->ordered_lane = assertion->common.ordered_lane;
 	request->sender_connection_generation = assertion->common.sender_connection_generation;
 	request->source_node = -1;
@@ -23849,7 +23926,7 @@ cluster_pcm_lock_resource_x_assert_exact(const ResourceXDecodedFrame *assertion,
 										 ResourceXMasterSnapshot *out)
 {
 	return pcm_resource_x_assert_exact_internal(assertion, authenticated_source_node, false, 0, 0,
-												0, 0, out);
+												0, 0, 0, out);
 }
 
 ResourceXApplyResult
@@ -23857,12 +23934,12 @@ cluster_pcm_lock_resource_x_assert_bootstrapped_exact(
 	const ResourceXDecodedFrame *assertion, int32 authenticated_source_node,
 	uint32 authenticated_ingress_connection_generation, uint64 r4_record_generation,
 	uint64 current_master_session_incarnation, uint32 current_master_sender_connection_generation,
-	ResourceXMasterSnapshot *out)
+	uint64 authenticated_requester_boot, ResourceXMasterSnapshot *out)
 {
 	return pcm_resource_x_assert_exact_internal(
 		assertion, authenticated_source_node, true, authenticated_ingress_connection_generation,
 		r4_record_generation, current_master_session_incarnation,
-		current_master_sender_connection_generation, out);
+		current_master_sender_connection_generation, authenticated_requester_boot, out);
 }
 
 static bool
@@ -28639,6 +28716,8 @@ cluster_pcm_lock_resource_x_acquire_read_source_settlement_exact(
 	PcmEntryRef ref;
 	PcmEntryAcquireResult acquired;
 	ResourceXApplyResult result;
+	ClusterPcmResourceXBootstrapRound *round;
+	bool close_cover;
 	bool same;
 	bool source;
 
@@ -28725,6 +28804,32 @@ cluster_pcm_lock_resource_x_acquire_read_source_settlement_exact(
 			result = RESOURCE_X_APPLY_LOCAL_WAIT; goto done;
 		}
 	}
+	round = &ref.entry->resource_x_bootstrap_round;
+	/* Full-E keeps its own installed receipt and native successor proof.
+	 * A known-new X instead has a standalone terminal cover, which this
+	 * exact source settlement consumes together with the native handoff. */
+	close_cover = round->phase == RESOURCE_X_BOOTSTRAP_ROUND_TERMINAL_X_CACHED
+		&& !pcm_resource_x_acquire_retained(round);
+	if (close_cover) {
+		const ResourceXDecodedAcquireDecision *decision = &request.body.acquire_completion.decision;
+		const ClusterPcmResourceXLocalOwner *owner = &ref.entry->resource_x_local_owner;
+
+		if (!pcm_resource_x_local_owner_valid_locked(owner)) {
+			result = RESOURCE_X_APPLY_RECOVERY_BLOCKED; goto done;
+		}
+		if (!source || decision->directory_mode != PCM_STATE_X
+			|| state->holder_acquire_s_native.pcm_state != PCM_STATE_X
+			|| !BufferTagsEqual(&round->terminal_ref.assertion.resource, &ref.tag)
+			|| round->terminal_ref.assertion.requester_node != cluster_node_id
+			|| round->current_master_node != master
+			|| round->resource_formation != request.common.resource_formation
+			|| round->terminal_authority_generation != decision->holders[cluster_node_id].grant_generation
+			|| !pcm_resource_x_bootstrap_round_terminal_cover_exact_locked(ref.entry, round,
+				&round->terminal_ref, request.common.master_session_incarnation,
+				decision->episode.r4_generation, state->holder_acquire_s_native.generation)) {
+			result = RESOURCE_X_APPLY_STALE; goto done;
+		}
+	}
 	if (!same) {
 		if (retry->generation >= UINT64_MAX - 1 || !pcm_resource_x_intent_mark_pending(false)) {
 			result = RESOURCE_X_APPLY_RECOVERY_BLOCKED; goto done;
@@ -28735,7 +28840,9 @@ cluster_pcm_lock_resource_x_acquire_read_source_settlement_exact(
 		retry->peer_generation = peer_generation;
 		retry->pending = 1;
 	}
-	if (state->holder_status.valid != RESOURCE_X_HOLDER_PAIR_PUBLISHED
+	if ((close_cover && (ref.entry->resource_x_local_owner.state != RESOURCE_X_LOCAL_OWNER_EMPTY
+			|| round->send.pending || round->delivery_target.buffer_id_plus_one != 0))
+		|| state->holder_status.valid != RESOURCE_X_HOLDER_PAIR_PUBLISHED
 		|| ref.entry->resource_x_source_drain.r4_record_generation != 0
 		|| state->holder_status_intent.slot.state != RESOURCE_X_INTENT_SLOT_EMPTY
 		|| state->holder_image_intent.state != RESOURCE_X_INTENT_SLOT_EMPTY) {
@@ -28745,6 +28852,8 @@ cluster_pcm_lock_resource_x_acquire_read_source_settlement_exact(
 		|| !pcm_resource_x_intent_mark_dirty()) {
 		result = RESOURCE_X_APPLY_RECOVERY_BLOCKED; goto done;
 	}
+	if (close_cover)
+		pcm_resource_x_bootstrap_round_clear_binding_locked(round);
 	state->pi_carrier.transport_refs = 0;
 	if (!state->pi_carrier.pi_refs)
 		pcm_resource_x_read_source_pair_clear(state);
@@ -34403,7 +34512,7 @@ commit_directory:
 	request->final_authority_generation = final_authority_generation;
 	request->grant_transition_generation = pg_atomic_read_u64(&entry->transition_count_local);
 	request->phase = RESOURCE_X_MASTER_GRANT_COMMITTED;
-	pcm_resource_x_holder_grant_note_local_locked(entry, state, request, requester_node,
+	pcm_resource_x_holder_grant_note_locked(entry, state, request, requester_node,
 		final_authority_generation);
 	return RESOURCE_X_APPLY_APPLIED;
 }
@@ -36638,6 +36747,7 @@ pcm_resource_x_probe_bootstrap_locked(struct GrdEntry *entry, ClusterPcmResource
 	work.r4_record_generation = head->r4_record_generation;
 	work.authenticated_ingress_connection_generation = head->authenticated_ingress_connection_generation;
 	work.master_sender_connection_generation = head->master_sender_connection_generation;
+	work.authenticated_requester_boot = head->authenticated_requester_boot;
 	memcpy(out, &work, sizeof(work));
 	return RESOURCE_X_INTENT_PROBE_BOOTSTRAP;
 }
@@ -37750,6 +37860,10 @@ pcm_resource_x_acquire_done_apply_locked(struct GrdEntry *entry,
 	/* All original native revocations and the source's quiet handoff are
 	 * independently acknowledged, even if R cancelled. Record each once;
 	 * quiet outcomes never install a new requester grant. PI is retained. */
+	if (source && a->directory_mode == PCM_STATE_X)
+		pcm_resource_x_retire_holder_terminal_locked(state, a->source_node);
+	if (local && notice.common.outcome == RESOURCE_X_OUTCOME_OK)
+		pcm_resource_x_retire_holder_terminal_locked(state, node);
 	if (local) {
 		for (int old = 0; old < RESOURCE_X_PROTOCOL_NODE_LIMIT; old++)
 			if ((a->required_holders_bitmap & (UINT32_C(1) << old)) != 0)

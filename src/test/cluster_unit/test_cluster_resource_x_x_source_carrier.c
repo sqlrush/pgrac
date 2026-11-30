@@ -272,10 +272,303 @@ UT_TEST(test_clean_x_source_keeps_native_transport_receipt_without_wal_debt)
 	UT_ASSERT_EQ(f.m.state->holder_status_intent.slot.kind, RESOURCE_X_WIRE_SOURCE_SETTLEMENT_ACK_V2);
 }
 
+/* The remote master decision and native source snapshot are fixture inputs.
+ * Before accepting the forward, install the old holder via its own
+ * direct-init request, authenticated bootstrap ACK and durable grant. */
+static void
+xs_install_known_new(const ResourceXDecodedFrame *forward)
+{
+	BufferTag tag = forward->common.logical_assertion.resource;
+	const ResourceXDecodedAcquireDecision *a = &forward->body.acquire_decision;
+	ResourceXAssertion assertion;
+	ResourceXAcquisitionRef terminal, ref;
+	ResourceXDecodedFrame request, ack, dispatch, grant, image;
+	ResourceXRequesterJoinSnapshot join;
+	ResourceXBufferInstallProof installed = {0};
+	ResourceXBufferActivationProof activated = {0};
+	uint64 authority = a->holders[cluster_node_id].grant_generation;
+
+	UT_ASSERT(resource_x_assertion_init(&tag, cluster_node_id, &assertion));
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_step_direct_init_exact(
+		&assertion, a->master_node, 17, forward->common.master_session_incarnation,
+		77, 51, 61, 9000000, 8900000, 100, 50, 900, 76, false, 0, &request, &terminal),
+		RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST);
+	ack = make_resource_x_bootstrap_ack_values(&request, authority - 1, 71);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_accept_ack_exact(&ack,
+		a->master_node, 61, 77, 110, &dispatch), RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_ASSERT);
+	ref = make_resource_x_acquisition_ref(tag, cluster_node_id, 17, dispatch.common.assertion_sequence);
+	make_resource_x_remote_join_pair(tag, cluster_node_id, &grant, &image);
+	grant.common.base_authority_generation = authority - 1;
+	grant.common.authority_generation = authority;
+	grant.common.master_session_incarnation = forward->common.master_session_incarnation;
+	grant.common.assertion_sequence = ref.acquisition_generation;
+	grant.common.ordered_lane = dispatch.common.ordered_lane;
+	grant.common.flags = 0;
+	grant.body.authority_grant.final_authority_generation = authority;
+	grant.body.authority_grant.requester_target_generation = ref.acquisition_generation;
+	grant.body.authority_grant.source_carrier_generation = 0;
+	grant.body.authority_grant.proof_kind = RESOURCE_X_PROOF_DURABLE_STORAGE;
+	grant.body.authority_grant.source_disposition = RESOURCE_X_DISPOSITION_DURABLE_STORAGE;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_requester_join_exact(&grant, a->master_node, &join),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_t1_grant_exact(&ref), RESOURCE_X_APPLY_APPLIED);
+	installed.ownership_generation = 901;
+	installed.writer_activation_token = 12;
+	installed.resource_x_activation_generation = ref.acquisition_generation;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_requester_apply_exact(&ref, &installed), RESOURCE_X_APPLY_APPLIED);
+	activated.ownership_generation = 901;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_requester_activate_exact(&ref, &activated), RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT(cluster_pcm_lock_resource_x_bootstrap_round_cover_matches_exact(&ref,
+		forward->common.master_session_incarnation, 77, 901));
+}
+
+static bool
+xs_known_new_start(PiFixture *f, ResourceXDecodedFrame *settlement)
+{
+	bool started;
+
+	pi_before_remote_forward = xs_install_known_new;
+	started = pi_start_mode(f, true, 2, PCM_STATE_X);
+	pi_before_remote_forward = NULL;
+	if (!started) return false;
+	*settlement = pi_request(f);
+	/* Finish the independent physical notification of the original X. */
+	if (f->source.m.state->requester_settlement_intent.slot.state == RESOURCE_X_INTENT_SLOT_ARMED)
+		clean_send(&f->source.m.state->requester_settlement_intent.slot);
+	return f->source.m.state != NULL;
+}
+
+UT_TEST(test_known_new_holder_full_forward_downgrade_retires_only_old_cover)
+{
+	for (unsigned fault = 0; fault < 7; fault++) {
+		PiFixture f;
+		ResourceXDecodedFrame settlement;
+		struct StopPcmEntryLayout *entry;
+		ClusterPcmResourceXBootstrapRound saved;
+		ResourceXApplyResult result;
+
+		if (!xs_known_new_start(&f, &settlement)) { pi_end(); return; }
+		entry = (void *)fake_pcm_entries.data[0];
+		saved = entry->resource_x_bootstrap_round;
+		UT_ASSERT_EQ(saved.cached_ownership_generation, f.source.prepared.generation);
+		UT_ASSERT_EQ(saved.terminal_authority_generation, settlement.body.acquire_completion.decision.holders[0].grant_generation);
+		switch (fault) {
+			case 1: entry->resource_x_bootstrap_round.cached_ownership_generation++; break;
+			case 2: entry->resource_x_bootstrap_round.terminal_authority_generation++; break;
+			case 3: entry->resource_x_bootstrap_round.master_session_incarnation++; break;
+			case 4: entry->resource_x_bootstrap_round.r4_record_generation++; break;
+			case 5: entry->resource_x_bootstrap_round.send.pending = 1; break;
+			case 6:
+				entry->resource_x_bootstrap_round.request.logical_assertion.resource.blockNum++;
+				entry->resource_x_bootstrap_round.terminal_ref.assertion.resource.blockNum++;
+				break;
+		}
+		result = cluster_pcm_lock_resource_x_acquire_read_source_settlement_exact(&settlement, 2, 61);
+		if (fault) {
+			UT_ASSERT_EQ(result, fault == 5 ? RESOURCE_X_APPLY_LOCAL_WAIT : RESOURCE_X_APPLY_STALE);
+			UT_ASSERT_EQ(f.source.m.state->settlement_retry.pending, fault == 5);
+			UT_ASSERT_EQ(f.source.m.state->pi_carrier.transport_refs, 1);
+			UT_ASSERT_EQ(f.source.m.state->holder_status_intent.slot.state, RESOURCE_X_INTENT_SLOT_EMPTY);
+			entry->resource_x_bootstrap_round = saved;
+			result = cluster_pcm_lock_resource_x_acquire_read_source_settlement_exact(&settlement, 2, 61);
+		}
+		UT_ASSERT_EQ(result, RESOURCE_X_APPLY_APPLIED);
+		UT_ASSERT_EQ(entry->resource_x_bootstrap_round.phase, 0);
+		UT_ASSERT_EQ(entry->resource_x_bootstrap_round.highest_attempt_floor, saved.highest_attempt_floor);
+		UT_ASSERT_EQ(f.source.m.state->pi_carrier.pi_refs, 1);
+		if (f.source.m.state->holder_status_intent.slot.state == RESOURCE_X_INTENT_SLOT_ARMED)
+			clean_send(&f.source.m.state->holder_status_intent.slot);
+		local_pi_covered = true;
+		UT_ASSERT(pi_retire(&f, false));
+		if (fault == 0) {
+			UT_ASSERT_EQ(stop_pcm_poll(false, NULL, NULL, NULL), CLUSTER_NORMAL_STOP_READY);
+			UT_ASSERT_EQ(stop_pcm_poll(true, NULL, NULL, NULL), CLUSTER_NORMAL_STOP_READY);
+		}
+		pi_end();
+	}
+}
+
+static bool
+xs_complete_invalidation(PiFixture *f, const ResourceXDecodedFrame *forward,
+	const ClusterPcmOwnSnapshot *blocked)
+{
+	ResourceXDecodedFrame block = *forward, grant, settlement = {0}, proof;
+	ResourceXDecodedAcquireCompletion *c = &settlement.body.acquire_completion;
+	ClusterPcmOwnSnapshot quiet;
+	uint8 bytes[RESOURCE_X_DECISION_V4_BYTES];
+	uint16 length;
+	ResourceXWireReject reject;
+
+	quiet = *blocked;
+	quiet.flags = 0;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_handoff_exact(&block, 2, 7,
+		blocked, &quiet), RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_holder_status_exact(&block.common.logical_assertion,
+		&proof), RESOURCE_X_APPLY_APPLIED);
+	clean_send(&f->source.m.state->holder_status_intent.slot);
+	clean_send(&f->source.m.state->holder_image_intent);
+	grant = block;
+	grant.kind = RESOURCE_X_WIRE_AUTHORITY_GRANT;
+	grant.common.action_node = block.common.logical_assertion.requester_node;
+	grant.common.sender_connection_generation = PGRAC_RESOURCE_X_RETAINED_SENDER_GENERATION;
+	if (!cluster_resource_x_wire_encode(RESOURCE_X_MSG_IMAGE_OR_GRANT, &grant, bytes, sizeof(bytes), &length, &reject)
+		|| !cluster_resource_x_wire_decode(RESOURCE_X_MSG_IMAGE_OR_GRANT, bytes, length, &grant, &reject))
+		return false;
+	settlement.kind = RESOURCE_X_WIRE_SOURCE_SETTLEMENT_V2;
+	settlement.has_acquire_decision = true;
+	settlement.payload_bytes = RESOURCE_X_SOURCE_COMPLETE_V11_BYTES;
+	settlement.common = grant.common;
+	settlement.common.action_node = 0;
+	settlement.common.outcome = RESOURCE_X_OUTCOME_OK;
+	c->decision = grant.body.acquire_decision;
+	c->decision_crc32c = grant.common.semantic_crc32c;
+	c->native_generation = c->decision.episode.base_generation + 1;
+	c->page_lsn = 144;
+	c->page_scn = proof.body.acquire_witness.original_proof.page_scn_lsn;
+	c->page_crc32c = proof.body.acquire_witness.original_proof.page_checksum;
+	if (!clean_encode(&settlement))
+		return false;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_read_source_settlement_exact(&settlement, 2, 61),
+		RESOURCE_X_APPLY_APPLIED);
+	clean_send(&f->source.m.state->holder_status_intent.slot);
+	return true;
+}
+
+static bool
+xs_invalidate_downgraded_s(PiFixture *f)
+{
+	ResourceXDecodedFrame block = f->source.block;
+	ResourceXDecodedAcquireDecision *a = &block.body.acquire_decision;
+	ClusterPcmOwnSnapshot revoking = f->source.finished, blocked;
+	uint8 bytes[RESOURCE_X_DECISION_V4_BYTES];
+	uint16 length;
+	ResourceXWireReject reject;
+
+	/* The old holder and its reader now both have S. Node 3 requests X
+	 * and this same node supplies the page and its invalidation witness. */
+	block.common.logical_assertion.requester_node = 3;
+	block.common.assertion_sequence++;
+	block.common.base_authority_generation = block.common.authority_generation++;
+	block.common.target_mode = PCM_STATE_X;
+	a->episode.requester_incarnation = 103;
+	a->enqueue_order++;
+	a->source_service_generation++;
+	a->directory_mode = PCM_STATE_S;
+	a->holders_bitmap = a->required_holders_bitmap = 3;
+	a->holders[1].boot_incarnation = f->source.block.body.acquire_decision.episode.requester_incarnation;
+	a->holders[1].grant_generation = block.common.base_authority_generation;
+	if (!cluster_resource_x_wire_encode(RESOURCE_X_MSG_BLOCK_TO_N, &block, bytes, sizeof(bytes), &length, &reject)
+		|| !cluster_resource_x_wire_decode(RESOURCE_X_MSG_BLOCK_TO_N, bytes, length, &block, &reject))
+		return false;
+	revoking.flags = PCM_OWN_FLAG_REVOKING;
+	revoking.reservation_token++;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_prepare_exact(&block, 2, 7,
+		&revoking, f->source.page.data, NULL, 83, 61), RESOURCE_X_APPLY_APPLIED);
+	blocked = revoking;
+	blocked.generation++;
+	blocked.buffer_type = BUF_TYPE_PI;
+	blocked.pcm_state = PCM_STATE_N;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_publish_exact(&block, 2, 7,
+		&revoking, &blocked), RESOURCE_X_APPLY_APPLIED);
+	return xs_complete_invalidation(f, &block, &blocked);
+}
+
+UT_TEST(test_known_new_downgraded_holder_accepts_resident_upgrade)
+{
+	PiFixture f;
+	ResourceXDecodedFrame settlement, dispatch;
+	ClusterPcmOwnSnapshot base;
+	ResourceXDecodedAcquireIntent episode = {0};
+	ResourceXAssertion assertion;
+	ResourceXAcquisitionRef terminal;
+	ResourceXBootstrapRoundAction action;
+
+	if (!xs_known_new_start(&f, &settlement)) { pi_end(); return; }
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_read_source_settlement_exact(&settlement, 2, 61),
+		RESOURCE_X_APPLY_APPLIED);
+	clean_send(&f.source.m.state->holder_status_intent.slot);
+	base = f.source.finished;
+	base.semantic_buf_state |= BM_TAG_VALID;
+	episode.requester_incarnation = cluster_qvotec_get_self_incarnation();
+	episode.backend_generation = 44;
+	episode.backend_id = 1;
+	episode.buffer_id = 7;
+	episode.base_generation = base.generation;
+	episode.reservation_token = base.reservation_token + 1;
+	episode.cluster_epoch = 17;
+	episode.r4_generation = 77;
+	episode.path = RESOURCE_X_ACQUIRE_RESIDENT;
+	UT_ASSERT(resource_x_assertion_init(&base.tag, 0, &assertion));
+	action = cluster_pcm_lock_resource_x_acquire_round_step_exact(&assertion, 2, 17, 777, 77,
+		51, 61, 9000000, 8900000, ++fake_pcm_clock_us, 50, &base, &episode, &dispatch, &terminal);
+	UT_ASSERT_EQ(action, RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST);
+	UT_ASSERT(dispatch.common.assertion_sequence > 1);
+	pi_end();
+}
+
+UT_TEST(test_known_new_downgraded_holder_invalidates_or_evicts_before_stop)
+{
+	for (int evict = 0; evict < 2; evict++) {
+		PiFixture f;
+		ResourceXDecodedFrame settlement;
+		struct StopPcmEntryLayout *entry;
+		BackendId backend = MyBackendId;
+
+		if (!xs_known_new_start(&f, &settlement)) { pi_end(); return; }
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_read_source_settlement_exact(&settlement, 2, 61),
+			RESOURCE_X_APPLY_APPLIED);
+		clean_send(&f.source.m.state->holder_status_intent.slot);
+		local_pi_covered = true;
+		UT_ASSERT(pi_retire(&f, false));
+		if (evict) {
+			/* Mapping removal and the remote master's RELEASE_S precede
+			 * this holder-side eviction callback. */
+			MyBackendId = 1;
+			cluster_pcm_lock_retire_evicted_s(&f.source.finished.tag, 7, PCM_STATE_S,
+				f.source.finished.generation + 1, f.source.finished.reservation_token + 1);
+			MyBackendId = backend;
+		} else {
+			UT_ASSERT(xs_invalidate_downgraded_s(&f));
+		}
+		entry = (void *)fake_pcm_entries.data[0];
+		UT_ASSERT_EQ(entry->resource_x_bootstrap_round.phase, 0);
+		UT_ASSERT_EQ(stop_pcm_poll(false, NULL, NULL, NULL), CLUSTER_NORMAL_STOP_READY);
+		UT_ASSERT_EQ(stop_pcm_poll(true, NULL, NULL, NULL), CLUSTER_NORMAL_STOP_READY);
+		pi_end();
+	}
+}
+
+
+UT_TEST(test_known_new_remote_writer_retires_exact_X_to_N_cover)
+{
+	PiFixture f;
+	struct StopPcmEntryLayout *entry;
+	bool started;
+
+	pi_before_remote_forward = xs_install_known_new;
+	started = pi_start_target(&f, true, 2, PCM_STATE_X, PCM_STATE_X);
+	pi_before_remote_forward = NULL;
+	if (!started) { pi_end(); return; }
+	if (f.source.m.state->requester_settlement_intent.slot.state == RESOURCE_X_INTENT_SLOT_ARMED)
+		clean_send(&f.source.m.state->requester_settlement_intent.slot);
+	UT_ASSERT(xs_complete_invalidation(&f, &f.source.block, &f.source.finished));
+	entry = (void *)fake_pcm_entries.data[0];
+	UT_ASSERT_EQ(entry->resource_x_bootstrap_round.phase, 0);
+	UT_ASSERT_EQ(entry->resource_x_bootstrap_round.highest_attempt_floor, 1);
+	UT_ASSERT_EQ(f.source.m.state->pi_carrier.pi_refs, 1);
+	local_pi_covered = true;
+	UT_ASSERT(pi_retire(&f, false));
+	UT_ASSERT_EQ(stop_pcm_poll(true, NULL, NULL, NULL), CLUSTER_NORMAL_STOP_READY);
+	pi_end();
+}
 int
 main(void)
 {
-	UT_PLAN(10);
+	UT_PLAN(14);
+	UT_RUN(test_known_new_holder_full_forward_downgrade_retires_only_old_cover);
+	UT_RUN(test_known_new_downgraded_holder_accepts_resident_upgrade);
+	UT_RUN(test_known_new_downgraded_holder_invalidates_or_evicts_before_stop);
+	UT_RUN(test_known_new_remote_writer_retires_exact_X_to_N_cover);
 	UT_RUN(test_x_source_publishes_the_original_native_handoff_and_wal_lower);
 	UT_RUN(test_x_source_only_exact_x_to_s_can_publish);
 	UT_RUN(test_x_source_pi_and_transport_retire_in_both_orders);

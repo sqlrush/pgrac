@@ -12,6 +12,8 @@
 #include "cluster/cluster_page_wal.h"
 #include "cluster/cluster_semantic_activation.h"
 #include "cluster/cluster_content_trace.h"
+#include "cluster/cluster_block_io_trace.h"
+#include "cluster/cluster_qvotec.h"
 #include "miscadmin.h"
 #include "storage/proc.h"
 #include "unit_test.h"
@@ -33,6 +35,9 @@ static int leaves;
 int cluster_node_id;
 bool cluster_shared_config;
 static int kind9_requests;
+static uint64 open_row_boot = UINT64_C(0x1000000a3);
+static uint64 pcm_received_boot;
+static bool drift_after_open;
 static int ack_sends;
 static int assert_sends;
 static int joins;
@@ -207,7 +212,7 @@ cluster_pcm_lock_resource_x_requester_join_current_exact(const ResourceXDecodedF
 ResourceXApplyResult
 cluster_pcm_lock_resource_x_bootstrap_request_exact(const ResourceXDecodedFrame *request,
 													int32 source, uint32 ingress, uint64 r4,
-													uint64 session, uint32 outbound,
+													uint64 session, uint32 outbound, uint64 requester_boot,
 													ResourceXDecodedFrame *reply)
 {
 	UT_ASSERT_EQ(source, 1);
@@ -215,6 +220,7 @@ cluster_pcm_lock_resource_x_bootstrap_request_exact(const ResourceXDecodedFrame 
 	UT_ASSERT_EQ(r4, 77);
 	UT_ASSERT_EQ(session, 31);
 	UT_ASSERT_EQ(outbound, 61);
+	pcm_received_boot = requester_boot;
 	kind9_requests++;
 	*reply = *request;
 	reply->kind = fused_reply ? RESOURCE_X_WIRE_ASSERT_X : RESOURCE_X_WIRE_PREASSERT_BOOTSTRAP;
@@ -306,7 +312,7 @@ bool
 cluster_semantic_activation_recheck(const ClusterSemanticAdmissionToken *token)
 {
 	rechecks++;
-	return token->entered && scenario != 10 && !(scenario == 11 && installs > 0);
+	return token->entered && !(drift_after_open && peer_checks > 0) && scenario != 10 && !(scenario == 11 && installs > 0);
 }
 
 void
@@ -320,6 +326,12 @@ uint64
 cluster_epoch_get_current(void)
 {
 	return service_real_formation ? 17 : 0;
+}
+
+uint64
+cluster_qvotec_get_self_incarnation(void)
+{
+	return 31;
 }
 
 uint32
@@ -340,6 +352,18 @@ cluster_semantic_activation_resource_x_peer_open_check(const ClusterSemanticAdmi
 		&& (!peer_gap_during_claim || delivery_active) && (!peer_gap_after_install || installs > 0))
 		return peer_observation_gap;
 	return CLUSTER_SEMANTIC_RESOURCE_X_PEER_OPEN_MATCH;
+}
+
+ClusterSemanticResourceXPeerOpenResult
+cluster_semantic_activation_resource_x_peer_open_capture(const ClusterSemanticAdmissionToken *token,
+														 int32 node, uint32 generation, uint64 *boot)
+{
+	ClusterSemanticResourceXPeerOpenResult result =
+		cluster_semantic_activation_resource_x_peer_open_check(token, node, generation);
+
+	if (boot != NULL)
+		*boot = result == CLUSTER_SEMANTIC_RESOURCE_X_PEER_OPEN_MATCH ? open_row_boot : 0;
+	return result;
 }
 
 bool
@@ -833,9 +857,10 @@ cluster_pcm_lock_resource_x_block_to_n_exact(const ResourceXDecodedFrame *frame,
 ResourceXApplyResult
 cluster_pcm_lock_resource_x_assert_bootstrapped_exact(
 	const ResourceXDecodedFrame *frame, int32 node, uint32 ingress pg_attribute_unused(), uint64 r4,
-	uint64 session pg_attribute_unused(), uint32 outbound pg_attribute_unused(),
+	uint64 session pg_attribute_unused(), uint32 outbound pg_attribute_unused(), uint64 requester_boot,
 	ResourceXMasterSnapshot *out pg_attribute_unused())
 {
+	pcm_received_boot = requester_boot;
 	return gcs_block_pcm_x_resource_x_source_block_to_n(frame, node, r4);
 }
 
@@ -1194,6 +1219,65 @@ UT_TEST(test_actual_kind9_ingress_does_not_send_ack_for_fused_admission)
 		UT_ASSERT_EQ(assert_sends, 0);
 		UT_ASSERT_EQ(leaves, 1);
 	}
+}
+
+UT_TEST(test_known_new_provenance_at_both_ingress_boundaries)
+{
+	for (int kind9 = 0; kind9 <= 1; kind9++) {
+		for (int cut = 0; cut < 4; cut++) {
+			ClusterICEnvelope env = {0};
+			ResourceXDecodedFrame frame = {0};
+			ResourceXMasterSnapshot snapshot;
+			ResourceXApplyResult result = RESOURCE_X_APPLY_APPLIED;
+
+			master = cluster_node_id = scenario = 0;
+			peer_checks = rechecks = leaves = kind9_requests = authority_mutations = 0;
+			fused_reply = true;
+			pcm_received_boot = 0;
+			open_row_boot = cut == 1 ? 0 : cut == 2 ? UINT64_MAX : UINT64_C(0x1000000a3);
+			drift_after_open = cut == 3;
+			env.source_node_id = 1;
+			env.msg_type = RESOURCE_X_MSG_ASSERT_X;
+			frame.kind = kind9 ? RESOURCE_X_WIRE_PREASSERT_BOOTSTRAP : RESOURCE_X_WIRE_ASSERT_X;
+			frame.common.logical_assertion.requester_node = 1;
+			frame.common.master_session_incarnation = 31;
+			frame.common.resource_formation = 17;
+			if (kind9) {
+				frame.common.flags = RESOURCE_X_COMMON_FLAG_REMOTE_ADMISSION;
+				gcs_block_resource_x_kind9_ingress(&env, &frame, 61);
+			} else {
+				result = gcs_block_resource_x_bootstrapped_assert_ingress(&env, &frame, 61, &snapshot);
+				UT_ASSERT_EQ(result == RESOURCE_X_APPLY_APPLIED, cut == 0);
+			}
+			UT_ASSERT_EQ(leaves, 1);
+			UT_ASSERT_EQ(kind9_requests + authority_mutations, cut == 0 ? 1 : 0);
+			UT_ASSERT_EQ(pcm_received_boot, cut == 0 ? UINT64_C(0x1000000a3) : 0);
+		}
+	}
+	open_row_boot = UINT64_C(0x1000000a3);
+	drift_after_open = false;
+}
+
+UT_TEST(test_queued_known_new_requires_original_open_boot)
+{
+	ClusterSemanticAdmissionToken admission = {0};
+	ResourceXBootstrapWork work = {0};
+
+	master = cluster_node_id = scenario = 0;
+	work.request.logical_assertion.requester_node = 1;
+	work.request.master_session_incarnation = 31;
+	work.request.resource_formation = 17;
+	work.r4_record_generation = 77;
+	work.authenticated_ingress_connection_generation = 61;
+	work.master_sender_connection_generation = 61;
+	work.authenticated_requester_boot = open_row_boot;
+	UT_ASSERT_EQ(cluster_semantic_activation_enter(CLUSTER_SEMANTIC_FEATURE_R11_RESOURCE_X_D5_CUTOVER_V1,
+			CLUSTER_SEMANTIC_TARGET_SIDE, &admission), CLUSTER_SEMANTIC_ADMISSION_OK);
+	UT_ASSERT_EQ(gcs_block_resource_x_bootstrap_admitted(&work, &admission), RESOURCE_X_APPLY_APPLIED);
+	open_row_boot++;
+	UT_ASSERT_EQ(gcs_block_resource_x_bootstrap_admitted(&work, &admission), RESOURCE_X_APPLY_STALE);
+	open_row_boot--;
+	cluster_semantic_activation_leave(&admission);
 }
 
 UT_TEST(test_actual_fused_admission_notifies_ready_resource_without_registry_tick)
@@ -2999,9 +3083,11 @@ UT_TEST(test_actual_x_current_lms_preserves_same_claim_through_capture_and_finis
 int
 main(void)
 {
-	UT_PLAN(49);
+	UT_PLAN(51);
 	UT_RUN(test_actual_terminal_ingress_keeps_master_and_physical_source_distinct);
 	UT_RUN(test_actual_kind9_ingress_does_not_send_ack_for_fused_admission);
+	UT_RUN(test_known_new_provenance_at_both_ingress_boundaries);
+	UT_RUN(test_queued_known_new_requires_original_open_boot);
 	UT_RUN(test_actual_fused_admission_notifies_ready_resource_without_registry_tick);
 	UT_RUN(test_actual_join_ingress_carries_current_authority_coordinates);
 	UT_RUN(test_actual_quiet_tick_installs_or_redrives_without_foreground);

@@ -15807,6 +15807,25 @@ cluster_page_data_covers_pi(const ClusterPageDataReceiptV1 *receipt, const RfPag
 	return false;
 }
 
+/* A pinned FIRST_FILL input owns the destination slot after the old image
+ * has been evicted. Observe it under the mapping lock and buffer header. */
+static bool
+cluster_pi_first_fill_destination_locked(BufferDesc *buf, uint32 state, const BufferTag *tag)
+{
+	const uint32 required = BM_TAG_VALID | BM_PERMANENT | BM_IO_IN_PROGRESS;
+	const uint32 forbidden = BM_VALID | BM_DIRTY | BM_JUST_DIRTIED | BM_CHECKPOINT_NEEDED | BM_IO_ERROR;
+	ClusterPageWalRefV1 first;
+	ClusterPageWalBindingV1 pi;
+
+	return (state & (required | forbidden)) == required && BUF_STATE_GET_REFCOUNT(state) > 0
+		&& BufferTagsEqual(&buf->tag, tag) && buf->buffer_type == BUF_TYPE_CURRENT
+		&& buf->pcm_state == PCM_STATE_N
+		&& cluster_pcm_own_flags_get(buf->buf_id) == PCM_OWN_FLAG_GRANT_PENDING
+		&& cluster_pcm_own_reservation_token_get(buf->buf_id) != 0
+		&& cluster_page_wal_first_observe_locked_v1(buf, &first) == CLUSTER_PAGE_WAL_FIRST_ABSENT
+		&& !cluster_page_wal_pi_snapshot_locked_v1(buf, &pi);
+}
+
 static bool
 cluster_pi_physical_unfenced_locked(BufferDesc *buf, uint32 state)
 {
@@ -15847,12 +15866,14 @@ cluster_bufmgr_discard_pi_at_structure_v2(const ClusterPageStructuralReceiptV2 *
 	partition = BufMappingPartitionLock(hash);
 	LWLockAcquire(partition, LW_SHARED);
 	id = BufTableLookup(&tag, hash);
-	if (id < 0) {
-		LWLockRelease(partition);
-		return CLUSTER_PI_PHYSICAL_ABSENT;
-	}
+	if (id < 0)
+		goto absent;
 	buf = GetBufferDescriptor(id);
 	state = LockBufHdr(buf);
+	if (cluster_pi_first_fill_destination_locked(buf, state, &tag)) {
+		UnlockBufHdr(buf, state);
+		goto absent;
+	}
 	generation = cluster_pcm_own_gen_get(id);
 	valid = BufferTagsEqual(&buf->tag, &tag) && cluster_pi_physical_unfenced_locked(buf, state);
 	if (valid && cluster_bufmgr_pcm_current_image_locked(buf, state)) {
@@ -15882,6 +15903,10 @@ cluster_bufmgr_discard_pi_at_structure_v2(const ClusterPageStructuralReceiptV2 *
 	if (InvalidateBufferCommitLocked(buf, &tag, hash, partition, state))
 		result = CLUSTER_PI_PHYSICAL_DISCARDED;
 	return result;
+
+absent:
+	LWLockRelease(partition);
+	return CLUSTER_PI_PHYSICAL_ABSENT;
 }
 
 bool
@@ -15998,14 +16023,14 @@ cluster_bufmgr_discard_pi_at_data_v1(const ClusterPageDataReceiptV1 *receipt,
 	partition = BufMappingPartitionLock(hash);
 	LWLockAcquire(partition, LW_SHARED);
 	id = BufTableLookup(&tag, hash);
-	if (id < 0) {
-		LWLockRelease(partition);
-		return cluster_page_data_covers_missing_pi(receipt, plan, sources, source_count)
-				   ? CLUSTER_PI_PHYSICAL_ABSENT
-				   : result;
-	}
+	if (id < 0)
+		goto absent;
 	buf = GetBufferDescriptor(id);
 	state = LockBufHdr(buf);
+	if (cluster_pi_first_fill_destination_locked(buf, state, &tag)) {
+		UnlockBufHdr(buf, state);
+		goto absent;
+	}
 	generation = cluster_pcm_own_gen_get(id);
 	valid = BufferTagsEqual(&buf->tag, &tag) && cluster_pi_physical_unfenced_locked(buf, state);
 	if (valid && cluster_bufmgr_pcm_current_image_locked(buf, state)) {
@@ -16048,6 +16073,12 @@ cluster_bufmgr_discard_pi_at_data_v1(const ClusterPageDataReceiptV1 *receipt,
 	if (InvalidateBufferCommitLocked(buf, &tag, hash, partition, state))
 		result = CLUSTER_PI_PHYSICAL_DISCARDED;
 	return result;
+
+absent:
+	LWLockRelease(partition);
+	return cluster_page_data_covers_missing_pi(receipt, plan, sources, source_count)
+			   ? CLUSTER_PI_PHYSICAL_ABSENT
+			   : result;
 }
 
 static bool

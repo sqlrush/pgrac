@@ -5692,7 +5692,7 @@ test_cluster_pcm_master_durable.inc: $(top_srcdir)/src/backend/cluster/cluster_g
 test_cluster_pcm_bootstrap_tick.inc: $(top_srcdir)/src/backend/cluster/cluster_gcs_block.c Makefile
 	awk '/^\/\* Begin ordinary acquire STALE observation/ { observation=1 } \
 	     observation { print } /^\/\* End ordinary acquire STALE observation/ { observation=0 } \
-	     /^gcs_block_resource_x_target_peer_result_exact\(/ { print "static ResourceXApplyResult"; emit=1; count++ } \
+	     /^gcs_block_resource_x_target_peer_(capture|result)_exact\(/ { print "static ResourceXApplyResult"; emit=1; count++ } \
 	     /^gcs_block_resource_x_bootstrap_ack_stage_exact\(/ { print "static bool"; emit=1; count++ } \
 	     /^gcs_block_resource_x_bootstrap_admitted\(/ { print "static ResourceXApplyResult"; emit=1; count++ } \
 	     /^cluster_gcs_block_resource_x_bootstrap_tick\(/ { print "ResourceXApplyResult"; emit=1; count++ } \
@@ -5701,7 +5701,7 @@ test_cluster_pcm_bootstrap_tick.inc: $(top_srcdir)/src/backend/cluster/cluster_g
 	     /^\/\* Resolve the boot session used by the PCM-X frontier/ { auth_section=1 } \
 	     auth_section && /^gcs_block_pcm_x_authenticated_session_result\(/ { print "static PcmXSessionAuthResult"; emit=1; count++ } \
 	     emit { print } /^}/ { emit=0 } \
-	     END { if (count != 7 || emit) exit 1 }' $< > $@.tmp
+	     END { if (count != 8 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
 # Exercise the actual final LMS0 wait adjustment with the real PCM fixture.
@@ -7070,7 +7070,7 @@ test_cluster_resource_x_terminal_owner.inc: $(top_srcdir)/src/backend/cluster/cl
 	     observation { print } /^\/\* End ordinary acquire STALE observation/ { observation=0 } \
 	     /^gcs_block_pcm_service_admission\(/ { print "static void"; emit=1; service_admission++ } \
 	     /^gcs_block_resource_x_requester_terminal_try\(/ { print "static ResourceXApplyResult"; emit=1; owner++ } \
-	     /^gcs_block_resource_x_target_peer_result_exact\(/ { print "static ResourceXApplyResult"; emit=1 } \
+	     /^gcs_block_resource_x_target_peer_(capture|result)_exact\(/ { print "static ResourceXApplyResult"; emit=1 } \
 	     /^gcs_block_resource_x_target_peer_matches_exact\(/ { print "static bool"; emit=1; peer++ } \
 	     /^gcs_block_resource_x_delivery_finish_exact\(/ { print "static ResourceXApplyResult"; emit=1; finish++ } \
 	     /^gcs_block_resource_x_delivery_run_exact\(/ { print "static ResourceXApplyResult"; emit=1; run++ } \
@@ -7079,6 +7079,7 @@ test_cluster_resource_x_terminal_owner.inc: $(top_srcdir)/src/backend/cluster/cl
 	     /^gcs_block_resource_x_kind9_ingress\(/ { print "static void"; emit=1; admission++ } \
 	     /^gcs_block_resource_x_type17_ingress\(/ { print "static ResourceXApplyResult"; emit=1; type17++ } \
 	     /^cluster_gcs_block_resource_x_source_(drain|finish)_tick\(/ { print "ResourceXApplyResult"; emit=1; service_tick++ } \
+	     /^gcs_block_resource_x_bootstrap_admitted\(/ { print "static ResourceXApplyResult"; emit=1; resume++ } \
 	     /^gcs_block_resource_x_bootstrapped_assert_ingress\(/ { print "static ResourceXApplyResult"; emit=1; assertion++ } \
 	     /^gcs_block_resource_x_acquire_(context_result|ingress)\(/ { print "static ResourceXApplyResult"; emit=1; acquisition++ } \
 	     /^gcs_block_resource_x_requester_join_ingress\(/ { print "static ResourceXApplyResult"; emit=1; join++ } \
@@ -7088,7 +7089,7 @@ test_cluster_resource_x_terminal_owner.inc: $(top_srcdir)/src/backend/cluster/cl
 	     /^gcs_block_resource_x_target_recycle_inputs_result_exact\(/ { print "static ResourceXApplyResult"; emit=1; recycle_input++ } \
 	     /^cluster_gcs_resource_x_target_itl_recycle_(begin|finish)_exact\(/ { print "ResourceXApplyResult"; emit=1; recycle++ } \
 	     emit { print } /^}/ { emit=0 } \
-	     END { if (service_admission != 1 || service_tick != 2 || owner != 1 || admission != 1 || join != 1 || finish != 1 || run != 1 || tick != 1 || cleanup != 1 || context != 1 || context_bool != 1 || peer != 1 || type17 != 1 || assertion != 1 || acquisition != 2 || recycle_input != 1 || recycle != 2) exit 1 }' $< > $@.tmp
+	     END { if (service_admission != 1 || service_tick != 2 || owner != 1 || admission != 1 || join != 1 || finish != 1 || run != 1 || tick != 1 || cleanup != 1 || context != 1 || context_bool != 1 || peer != 1 || type17 != 1 || assertion != 1 || resume != 1 || acquisition != 2 || recycle_input != 1 || recycle != 2) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
 test_cluster_resource_x_terminal_gate_consumer.inc: $(top_srcdir)/src/backend/cluster/cluster_gcs_block.c Makefile
@@ -10288,7 +10289,7 @@ test_cluster_resource_x_decision_publish: test_cluster_resource_x_acquire_ingres
 test_cluster_resource_x_acquire_fixture.inc: test_cluster_resource_x_acquire_ingress.c Makefile
 	awk '/^int$$/ { end++; exit } /^UT_TEST\(/ { skip=1; tests++; next } \
 	     skip && /^}/ { skip=0; next } !skip { print } \
-	     END { if (end != 1 || tests != 92 || skip) exit 1 }' $< > $@.tmp
+	     END { if (end != 1 || tests != 93 || skip) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 clean distclean maintainer-clean: clean-decision-publish
 .PHONY: clean-decision-publish

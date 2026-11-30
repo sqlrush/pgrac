@@ -19,6 +19,8 @@ typedef struct PiFixture {
 	ClusterPcmLocalPiSnapshotV1 local;
 } PiFixture;
 
+static void (*pi_before_remote_forward)(const ResourceXDecodedFrame *forward);
+
 static bool
 pi_start_target_service_connection(PiFixture *f, bool publish, int32 master, PcmState mode, PcmState target,
 	uint64 service_r4, uint32 forward_connection)
@@ -47,6 +49,8 @@ pi_start_target_service_connection(PiFixture *f, bool publish, int32 master, Pcm
 		UT_ASSERT(cluster_resource_x_wire_encode(RESOURCE_X_MSG_IMAGE_OR_GRANT, &grant, bytes, sizeof(bytes), &length, &reject));
 		UT_ASSERT(cluster_resource_x_wire_decode(RESOURCE_X_MSG_IMAGE_OR_GRANT, bytes, length, &grant, &reject));
 		acquire_reset(); fake_gcs_master_node = master;
+		if (pi_before_remote_forward != NULL)
+			pi_before_remote_forward(&s->block);
 	}
 	f->last = seed;
 	f->last.source.claim.identity.origin_owner_incarnation = cluster_qvotec_get_self_incarnation();

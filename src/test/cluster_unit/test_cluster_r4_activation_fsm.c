@@ -8192,6 +8192,32 @@ UT_TEST(test_145i_resource_x_open_carrier_invalidates_formation_drift)
 	test_gate_reset();
 }
 
+UT_TEST(test_resource_x_capture_returns_only_the_current_open_peer_boot)
+{
+	ClusterSemanticActivationAckTableV1 *table = SemanticActivationAckTable;
+	ClusterSemanticAdmissionToken token;
+	uint64 boot;
+
+	ut_resource_x_open_carrier_setup(&token);
+	UT_ASSERT_EQ(cluster_semantic_activation_resource_x_peer_open_capture(&token, 2, 19, &boot),
+				 CLUSTER_SEMANTIC_RESOURCE_X_PEER_OPEN_MATCH);
+	UT_ASSERT_EQ(boot, test_remote_admitted_incarnations[2]);
+	UT_ASSERT_NE(boot, table->observed[2].control_connection_generation);
+
+	table->observed[2].boot_id++;
+	UT_ASSERT_EQ(cluster_semantic_activation_resource_x_peer_open_capture(&token, 2, 19, &boot),
+				 CLUSTER_SEMANTIC_RESOURCE_X_PEER_OPEN_PEER_ROW_MISMATCH);
+	UT_ASSERT_EQ(boot, 0);
+	table->observed[2] = table->expected[2];
+
+	token.record_generation++;
+	boot = 9;
+	UT_ASSERT_EQ(cluster_semantic_activation_resource_x_peer_open_capture(&token, 2, 19, &boot),
+				 CLUSTER_SEMANTIC_RESOURCE_X_PEER_OPEN_ADMISSION_DRIFT);
+	UT_ASSERT_EQ(boot, 0);
+	test_gate_reset();
+}
+
 UT_TEST(test_145j_resource_x_peer_match_reports_first_failed_predicate)
 {
 	ClusterSemanticActivationAckTableV1 *table = SemanticActivationAckTable;
@@ -11428,7 +11454,7 @@ static void test_serving_finish_root(void);
 int
 main(void)
 {
-	UT_PLAN(386);
+	UT_PLAN(387);
 	UT_RUN(test_member_commit_gap_before_all_peer_receipts);
 	UT_RUN(test_member_commit_request_waits_for_real_predecessor_receipts);
 	UT_RUN(test_member_commit_request_rejects_old_or_changed_identity);
@@ -11718,6 +11744,7 @@ main(void)
 	UT_RUN(test_r4_peer_ordinary_open_rechecks_every_member_and_feature);
 	UT_RUN(test_145h_resource_x_open_carrier_survives_unavailable_snapshot);
 	UT_RUN(test_145i_resource_x_open_carrier_invalidates_formation_drift);
+	UT_RUN(test_resource_x_capture_returns_only_the_current_open_peer_boot);
 	UT_RUN(test_145j_resource_x_peer_match_reports_first_failed_predicate);
 	UT_RUN(test_a89_peer_open_missing_and_torn_observations_are_not_identity_drift);
 	UT_RUN(test_a89_peer_open_full_image_pending_and_independent_contradiction);

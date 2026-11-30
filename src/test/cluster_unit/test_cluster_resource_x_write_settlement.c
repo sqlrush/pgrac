@@ -339,6 +339,90 @@ UT_TEST(test_remote_reader_upgrades_while_master_retains_only_old_PI)
 	pi_end();
 }
 
+UT_TEST(test_DONE_retires_exact_prior_X_request_and_preserves_S_until_release)
+{
+	static const ResourceXHolderGrantProvenance empty_grant;
+	for (int direct = 0; direct < 2; direct++) {
+		for (int read = 0; read < 2; read++) {
+			PiFixture f;
+			CleanFixture *s = &f.source;
+			ResourceXDecodedFrame request, ack;
+			ResourceXMasterSnapshot out;
+			ClusterPcmResourceXMasterRequest *prior, released;
+			ResourceXHolderGrantProvenance grant;
+			bool started;
+
+			started = read ? pi_start_mode(&f, true, 0, PCM_STATE_X)
+				: write_start(&f, PCM_STATE_X, true);
+			if (!started) { UT_ASSERT(false); return; }
+			prior = &s->m.state->terminal_tombstone.request;
+			UT_ASSERT_EQ(prior->phase, RESOURCE_X_MASTER_SETTLED);
+			grant = s->m.state->holder_grants[0];
+			UT_ASSERT_EQ(prior->final_authority_generation, grant.grant_generation);
+			released = *prior;
+			released.phase = RESOURCE_X_MASTER_RELEASED;
+			if (read) {
+				if (!clean_arm(s, &request)) return;
+				clean_send(&s->m.state->source_settlement.intent.slot);
+				UT_ASSERT_EQ(clean_receive(&request), RESOURCE_X_APPLY_APPLIED);
+				ack = clean_decode(s->m.state->holder_status_intent.payload, RESOURCE_X_WIRE_SOURCE_SETTLEMENT_ACK_V2);
+				UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_settlement_ack_exact(&ack, 0, &out), RESOURCE_X_APPLY_APPLIED);
+				clean_send(&s->m.state->holder_status_intent.slot);
+			} else if (!write_arm(&f, RESOURCE_X_OUTCOME_OK, &request) || !write_settle(&f, &request))
+				return;
+			/* Present the original settled grant in each of its two legal
+			 * storage locations at the exact master transition boundary. */
+			if (direct) {
+				s->m.state->requests[0] = *prior;
+				memset(&s->m.state->terminal_tombstone, 0, sizeof(s->m.state->terminal_tombstone));
+				prior = &s->m.state->requests[0];
+			}
+			UT_ASSERT_EQ(prior->phase, RESOURCE_X_MASTER_SETTLED);
+			UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_done_resume_exact(&s->m.work), RESOURCE_X_APPLY_APPLIED);
+			clean_send(&s->m.state->grant_intent.slot);
+			UT_ASSERT(memcmp(prior, &released, sizeof(released)) == 0);
+			UT_ASSERT(memcmp(&s->m.state->holder_grants[0], read ? &grant : &empty_grant, sizeof(grant)) == 0);
+			UT_ASSERT_EQ(stop_pcm_poll(false, NULL, NULL, NULL), CLUSTER_NORMAL_STOP_READY);
+			if (read) {
+				ResourceXHolderGrantProvenance other = s->m.state->holder_grants[1];
+				UT_ASSERT_EQ(cluster_pcm_lock_apply_gcs_transition_result(s->finished.tag,
+					direct ? PCM_TRANS_S_TO_N_INVALIDATE : PCM_TRANS_S_TO_N_RELEASE, 0), PCM_GCS_TRANSITION_APPLIED);
+				UT_ASSERT(memcmp(&s->m.state->holder_grants[0], &empty_grant, sizeof(grant)) == 0);
+				UT_ASSERT(memcmp(&s->m.state->holder_grants[1], &other, sizeof(other)) == 0);
+				UT_ASSERT(memcmp(prior, &released, sizeof(released)) == 0);
+				UT_ASSERT_EQ(stop_pcm_poll(false, NULL, NULL, NULL), CLUSTER_NORMAL_STOP_READY);
+			}
+			pi_end();
+		}
+	}
+}
+
+/* A prior legacy downgrade can still have a SETTLED replay record on S.
+ * Its final physical release/invalidation must use the original grant. */
+UT_TEST(test_final_S_transition_retires_only_exact_incumbent_X_history)
+{
+	for (int invalidate = 0; invalidate < 2; invalidate++)
+		for (int mismatch = 0; mismatch < 2; mismatch++) {
+			ResourceXHolderGrantProvenance *grant;
+			ClusterPcmResourceXMasterState *state;
+			ClusterPcmResourceXMasterRequest expected;
+			provenance_grant(0);
+			grant = provenance_original_record();
+			if (grant == NULL) return;
+			state = (void *)((char *)grant - offsetof(ClusterPcmResourceXMasterState, holder_grants[0]));
+			service_directory_transition(PCM_TRANS_X_TO_S_DOWNGRADE, 0);
+			if (mismatch) state->terminal_tombstone.request.master_session_incarnation++;
+			expected = state->terminal_tombstone.request;
+			UT_ASSERT_EQ(expected.phase, RESOURCE_X_MASTER_SETTLED);
+			if (!mismatch) expected.phase = RESOURCE_X_MASTER_RELEASED;
+			UT_ASSERT_EQ(cluster_pcm_lock_apply_gcs_transition_result(make_tag(850),
+				invalidate ? PCM_TRANS_S_TO_N_INVALIDATE : PCM_TRANS_S_TO_N_RELEASE, 0),
+				PCM_GCS_TRANSITION_APPLIED);
+			UT_ASSERT_EQ(grant->grant_generation, 0);
+			UT_ASSERT(memcmp(&expected, &state->terminal_tombstone.request, sizeof(expected)) == 0);
+		}
+}
+
 UT_TEST(test_write_master_checks_whole_transition_budget_before_any_revocation)
 {
 	PiFixture f; ResourceXDecodedFrame request; struct StopPcmEntryLayout *entry;
@@ -538,13 +622,15 @@ UT_TEST(test_write_holder_settlement_codec_rejects_nonholder_and_wrong_mode)
 int
 main(void)
 {
-	UT_PLAN(15);
+	UT_PLAN(17);
 	UT_RUN(test_write_source_all_six_complete_receipts_retain_full_authority);
 	UT_RUN(test_write_source_settlement_waits_exact_native_quiet_receipt);
 	UT_RUN(test_write_source_settlement_keeps_pi_and_independent_quiet_receipt);
 	UT_RUN(test_write_master_requires_every_holder_receipt_and_callback);
 	UT_RUN(test_write_master_completion_records_all_revocations_and_only_successful_x);
 	UT_RUN(test_remote_reader_upgrades_while_master_retains_only_old_PI);
+	UT_RUN(test_DONE_retires_exact_prior_X_request_and_preserves_S_until_release);
+	UT_RUN(test_final_S_transition_retires_only_exact_incumbent_X_history);
 	UT_RUN(test_write_master_checks_whole_transition_budget_before_any_revocation);
 	UT_RUN(test_write_source_inflight_and_failed_callbacks_keep_original_carrier);
 	UT_RUN(test_write_source_data_retirement_is_independent_in_both_orders);

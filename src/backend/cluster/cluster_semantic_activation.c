@@ -9979,9 +9979,10 @@ cluster_semantic_activation_terminal_peer_current(
  * accepting the authenticated peer generation so a partial or cross-round
  * ACK table never authorizes kind-9 traffic. */
 ClusterSemanticResourceXPeerOpenResult
-cluster_semantic_activation_resource_x_peer_open_check(const ClusterSemanticAdmissionToken *token,
+cluster_semantic_activation_resource_x_peer_open_capture(const ClusterSemanticAdmissionToken *token,
 													   int32 authenticated_peer_node_id,
-													   uint32 sampled_capability_generation)
+													   uint32 sampled_capability_generation,
+														 uint64 *authenticated_boot)
 {
 	const uint64 source_bits = CLUSTER_SEMANTIC_FEATURE_R4_SYNC_CR_V1;
 	const uint64 target_bits = CLUSTER_SEMANTIC_FEATURE_R4_SYNC_CR_V1
@@ -9996,6 +9997,8 @@ cluster_semantic_activation_resource_x_peer_open_check(const ClusterSemanticAdmi
 	ClusterSemanticResourceXPeerOpenResult image_result;
 	bool capability_pending;
 
+	if (authenticated_boot != NULL)
+		*authenticated_boot = 0;
 	if (token == NULL || !token->entered
 		|| token->feature_bit != CLUSTER_SEMANTIC_FEATURE_R11_RESOURCE_X_D5_CUTOVER_V1
 		|| token->side != CLUSTER_SEMANTIC_TARGET_SIDE || authenticated_peer_node_id < 0
@@ -10057,8 +10060,28 @@ cluster_semantic_activation_resource_x_peer_open_check(const ClusterSemanticAdmi
 	if (image_result != CLUSTER_SEMANTIC_RESOURCE_X_PEER_OPEN_MATCH
 		&& image_result != CLUSTER_SEMANTIC_RESOURCE_X_PEER_OPEN_IMAGE_OBSERVATION_PENDING)
 		return image_result;
+	if (authenticated_boot != NULL && image_result == CLUSTER_SEMANTIC_RESOURCE_X_PEER_OPEN_MATCH
+		&& !capability_pending) {
+		const SemanticActivationAckTuple *row = &table.observed[authenticated_peer_node_id];
+
+		if (row->boot_id == 0 || row->boot_id == UINT64_MAX ||
+			row->boot_id != row->admitted_incarnation)
+			return CLUSTER_SEMANTIC_RESOURCE_X_PEER_OPEN_PEER_ROW_MISMATCH;
+		if (!cluster_semantic_activation_recheck(token))
+			return CLUSTER_SEMANTIC_RESOURCE_X_PEER_OPEN_ADMISSION_DRIFT;
+		*authenticated_boot = row->boot_id;
+	}
 	return capability_pending ? CLUSTER_SEMANTIC_RESOURCE_X_PEER_OPEN_CAPABILITY_NOT_READY
 							  : image_result;
+}
+
+ClusterSemanticResourceXPeerOpenResult
+cluster_semantic_activation_resource_x_peer_open_check(const ClusterSemanticAdmissionToken *token,
+													   int32 authenticated_peer_node_id,
+													   uint32 sampled_capability_generation)
+{
+	return cluster_semantic_activation_resource_x_peer_open_capture(token, authenticated_peer_node_id,
+																	sampled_capability_generation, NULL);
 }
 
 bool

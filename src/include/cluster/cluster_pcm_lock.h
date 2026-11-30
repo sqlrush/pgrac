@@ -946,6 +946,7 @@ typedef struct ResourceXBootstrapWork {
 	ResourceXDecodedAcquireIntent acquire_intent;
 	bool has_acquire_intent;
 	uint8 reserved[7];
+	uint64 authenticated_requester_boot;
 } ResourceXBootstrapWork;
 
 StaticAssertDecl(sizeof(ResourceXBootstrapWork) <= RESOURCE_X_PROOF_V1_BYTES,
@@ -1287,7 +1288,7 @@ typedef struct ResourceXAcquireServiceSnapshot {
 	uint32 reserved;
 } ResourceXAcquireServiceSnapshot;
 
-StaticAssertDecl(sizeof(ResourceXAcquireServiceSnapshot) == 832,
+StaticAssertDecl(sizeof(ResourceXAcquireServiceSnapshot) == 840,
 				 "acquisition service input must remain bounded and process-local");
 
 /* Unpublished master plan, never a wire grant or authority reservation.
@@ -1302,7 +1303,7 @@ typedef struct ResourceXAcquireDecisionPlan {
 	uint32 reserved;
 } ResourceXAcquireDecisionPlan;
 
-StaticAssertDecl(sizeof(ResourceXAcquireDecisionPlan) == 1488,
+StaticAssertDecl(sizeof(ResourceXAcquireDecisionPlan) == 1496,
 				 "unpublished acquisition plan must remain bounded and local");
 
 typedef enum PcmXTransferCommitResult {
@@ -1634,7 +1635,7 @@ extern ResourceXApplyResult cluster_pcm_lock_resource_x_bootstrap_request_exact(
 	const ResourceXDecodedFrame *request, int32 authenticated_source_node,
 	uint32 authenticated_ingress_connection_generation, uint64 r4_record_generation,
 	uint64 current_master_session_incarnation, uint32 master_sender_connection_generation,
-	ResourceXDecodedFrame *ack_out);
+	uint64 authenticated_requester_boot, ResourceXDecodedFrame *ack_out);
 /* LMS must revalidate current semantic, peer and session admission first.
  * V3 hands the same FIFO head to the original unsealed canonical queue;
  * its full identity remains retained and ack_out stays empty. Forget may
@@ -1673,7 +1674,7 @@ extern ResourceXApplyResult cluster_pcm_lock_resource_x_assert_bootstrapped_exac
 	const ResourceXDecodedFrame *assertion, int32 authenticated_source_node,
 	uint32 authenticated_ingress_connection_generation, uint64 r4_record_generation,
 	uint64 current_master_session_incarnation, uint32 current_master_sender_connection_generation,
-	ResourceXMasterSnapshot *out);
+	uint64 authenticated_requester_boot, ResourceXMasterSnapshot *out);
 /* Process-local membership in one node head.  This is not authority and is
  * never copied to another caller.  A failed witness cannot be reset by a
  * background installation, shared binding clear, or a later caller's head. */

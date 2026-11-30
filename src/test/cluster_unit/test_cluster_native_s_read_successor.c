@@ -289,6 +289,49 @@ static bool ss_reader_role(int master, int writer, int mode, int source, uint64 
 	ss_roles(true); NM_REQUIRE(ss_reader(master, writer, mode));
 	(void)source; (void)boot; return true;
 }
+/* After both real transfers the previous X requester has its completed
+ * full-E receipt and now owns a native S. Exercise each successor on its
+ * own copy of that state, after the source settlement ACK completed. */
+static void
+ss_old_writer_after_downgrade(void)
+{
+	ClusterPcmResourceXBootstrapRound old = request_entry()->resource_x_bootstrap_round;
+	ClusterPcmOwnSnapshot base;
+	ResourceXDecodedAcquireIntent episode = old.acquire_intent;
+	ResourceXDecodedFrame request;
+	ResourceXAcquisitionRef terminal;
+	ResourceXBootstrapRoundAction action;
+	pid_t child;
+
+	UT_ASSERT_EQ(old.has_acquire_intent, 1);
+	UT_ASSERT_EQ(old.request.target_mode, PCM_STATE_X);
+	UT_ASSERT_EQ(cluster_bufmgr_pcm_own_snapshot(&request_buf, &base), CLUSTER_PCM_OWN_OK);
+	UT_ASSERT_EQ(base.pcm_state, PCM_STATE_S);
+	UT_ASSERT(base.generation > old.cached_ownership_generation);
+	fflush(NULL);
+	child = fork();
+	UT_ASSERT(child >= 0);
+	if (child == 0) {
+		cluster_pcm_lock_retire_evicted_s(&base.tag, request_buf.buf_id, PCM_STATE_S,
+			base.generation + 1, base.reservation_token + 1);
+		UT_ASSERT(request_entry() == NULL || request_entry()->resource_x_bootstrap_round.phase == 0);
+		fflush(NULL);
+		_exit(ut_current_failed ? 1 : 0);
+	}
+	if (child > 0)
+		nm_wait_child(child);
+	episode.path = RESOURCE_X_ACQUIRE_RESIDENT;
+	episode.base_generation = base.generation;
+	episode.reservation_token = base.reservation_token + 1;
+	action = cluster_pcm_lock_resource_x_acquire_round_step_exact(&old.terminal_ref.assertion,
+		old.current_master_node, old.resource_formation, old.master_session_incarnation,
+		old.r4_record_generation, old.requester_sender_connection_generation,
+		old.master_ingress_connection_generation, 900000000, 890000000, ++fake_pcm_clock_us, 10000,
+		&base, &episode, &request, &terminal);
+	UT_ASSERT_EQ(action, RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST);
+	UT_ASSERT(request.common.assertion_sequence > old.highest_attempt_floor);
+}
+
 static bool ss_writer_role(int master, int reader, int mode)
 {
 	ClusterPcmXWriterLedgerEntry *entry;
@@ -302,6 +345,8 @@ static bool ss_writer_role(int master, int reader, int mode)
 	local_pi_writer_ready = local_pi_covered = false;
 	BufferDescriptorGetContentLock(&request_buf)->tranche = LWTRANCHE_BUFFER_CONTENT;
 	ss_roles(true); NM_REQUIRE(nt_holder(master, reader, mode));
+	if (ss_check_lifecycle)
+		ss_old_writer_after_downgrade();
 	return true;
 }
 static void ss_run(int mode)

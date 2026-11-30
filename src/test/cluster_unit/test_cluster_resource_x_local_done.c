@@ -202,6 +202,7 @@ UT_TEST(test_local_done_success_updates_only_the_original_requester)
 			local_grant_sent(&f); local_acks(&f, true);
 			if (!local_consumed(&f, &done)) return;
 			local_directory(&f, &done, 2);
+			UT_ASSERT_EQ(f.state->terminal_tombstone.request.phase, RESOURCE_X_MASTER_RELEASED);
 			if (mode == PCM_STATE_S && target == PCM_STATE_S) {
 				UT_ASSERT_EQ(f.state->holder_grants[2].grant_generation, f.plan.decision.holders[2].grant_generation);
 				UT_ASSERT_EQ(f.state->holder_grants[3].grant_generation, f.plan.decision.holders[3].grant_generation);
@@ -219,6 +220,7 @@ UT_TEST(test_local_done_quiet_preserves_old_grant_and_records_actual_revocations
 				local_grant_sent(&f); local_acks(&f, true);
 				if (!local_consumed(&f, &done)) return;
 				local_directory(&f, &done, 2);
+				UT_ASSERT_EQ(f.state->terminal_tombstone.request.phase, RESOURCE_X_MASTER_SETTLED);
 			}
 }
 UT_TEST(test_local_done_waits_for_every_independent_holder_ACK)

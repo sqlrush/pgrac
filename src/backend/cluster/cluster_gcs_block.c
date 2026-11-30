@@ -14774,14 +14774,17 @@ gcs_block_pcm_x_resource_x_remote_s_holder_block_to_n(
 }
 
 static ResourceXApplyResult
-gcs_block_resource_x_target_peer_result_exact(const ClusterSemanticAdmissionToken *admission,
-											  int32 peer_node,
-											  uint32 authenticated_connection_generation)
+gcs_block_resource_x_target_peer_capture_exact(const ClusterSemanticAdmissionToken *admission,
+											   int32 peer_node, uint32 authenticated_connection_generation,
+											   uint64 *authenticated_boot)
 {
 	ClusterSemanticResourceXPeerOpenResult peer_result;
 	uint64 epoch;
+	uint64 boot = 0;
 	uint32 capability;
 
+	if (authenticated_boot != NULL)
+		*authenticated_boot = 0;
 	if (admission == NULL || !admission->entered
 		|| admission->feature_bit != CLUSTER_SEMANTIC_FEATURE_R11_RESOURCE_X_D5_CUTOVER_V1
 		|| admission->side != CLUSTER_SEMANTIC_TARGET_SIDE || admission->record_generation == 0
@@ -14800,10 +14803,17 @@ gcs_block_resource_x_target_peer_result_exact(const ClusterSemanticAdmissionToke
 		capability = cluster_ic_local_capability_word() & PGRAC_IC_HELLO_CAP_GCS_RESOURCE_X_CONVERT_V1;
 		cluster_gcs_block_acquire_stale_observe("peer.local_capability", capability,
 			PGRAC_IC_HELLO_CAP_GCS_RESOURCE_X_CONVERT_V1, capability == 0);
+		if (authenticated_boot != NULL && capability != 0) {
+			boot = cluster_qvotec_get_self_incarnation();
+			if (boot == 0 || boot == UINT64_MAX
+				|| !cluster_semantic_activation_recheck(admission))
+				return RESOURCE_X_APPLY_STALE;
+			*authenticated_boot = boot;
+		}
 		return capability != 0 ? RESOURCE_X_APPLY_APPLIED : RESOURCE_X_APPLY_STALE;
 	}
-	peer_result = cluster_semantic_activation_resource_x_peer_open_check(
-		admission, peer_node, authenticated_connection_generation);
+	peer_result = cluster_semantic_activation_resource_x_peer_open_capture(
+		admission, peer_node, authenticated_connection_generation, authenticated_boot != NULL ? &boot : NULL);
 	cluster_gcs_block_acquire_stale_observe("peer.open_result", peer_result, CLUSTER_SEMANTIC_RESOURCE_X_PEER_OPEN_MATCH, false);
 	if (!cluster_semantic_activation_recheck(admission)) {
 		cluster_gcs_block_acquire_stale_observe("peer.admission_recheck", 0, 1, true);
@@ -14811,6 +14821,11 @@ gcs_block_resource_x_target_peer_result_exact(const ClusterSemanticAdmissionToke
 	}
 	switch (peer_result) {
 	case CLUSTER_SEMANTIC_RESOURCE_X_PEER_OPEN_MATCH:
+		if (authenticated_boot != NULL) {
+			if (boot == 0 || boot == UINT64_MAX)
+				return RESOURCE_X_APPLY_STALE;
+			*authenticated_boot = boot;
+		}
 		return RESOURCE_X_APPLY_APPLIED;
 	case CLUSTER_SEMANTIC_RESOURCE_X_PEER_OPEN_AUTHORITY_UNAVAILABLE:
 	case CLUSTER_SEMANTIC_RESOURCE_X_PEER_OPEN_CAPABILITY_NOT_READY:
@@ -14832,6 +14847,15 @@ gcs_block_resource_x_target_peer_result_exact(const ClusterSemanticAdmissionToke
 	default:
 		return RESOURCE_X_APPLY_INVALID;
 	}
+}
+
+static ResourceXApplyResult
+gcs_block_resource_x_target_peer_result_exact(const ClusterSemanticAdmissionToken *admission,
+											  int32 peer_node,
+											  uint32 authenticated_connection_generation)
+{
+	return gcs_block_resource_x_target_peer_capture_exact(admission, peer_node,
+														 authenticated_connection_generation, NULL);
 }
 
 static bool
@@ -15644,6 +15668,7 @@ gcs_block_resource_x_kind9_ingress(const ClusterICEnvelope *env, const ResourceX
 	uint32 outbound_connection_generation = 0;
 	uint32 rechecked_connection_generation = 0;
 	uint64 master_session = 0;
+	uint64 requester_boot = 0;
 	int32 source_node;
 	int32 master_node;
 	bool ready = false;
@@ -15658,8 +15683,10 @@ gcs_block_resource_x_kind9_ingress(const ClusterICEnvelope *env, const ResourceX
 											CLUSTER_SEMANTIC_TARGET_SIDE, &admission);
 	if (admission_result != CLUSTER_SEMANTIC_ADMISSION_OK)
 		return;
-	if (!gcs_block_resource_x_target_peer_matches_exact(&admission, source_node,
-														authenticated_connection_generation))
+	if (gcs_block_resource_x_target_peer_capture_exact(
+			&admission, source_node, authenticated_connection_generation,
+			env->msg_type == RESOURCE_X_MSG_ASSERT_X ? &requester_boot : NULL)
+		!= RESOURCE_X_APPLY_APPLIED)
 		goto done;
 	if (!gcs_block_resource_x_gate_session_snapshot(&frame->common.logical_assertion.resource,
 													&gate, &master_node, &master_session)
@@ -15671,11 +15698,12 @@ gcs_block_resource_x_kind9_ingress(const ClusterICEnvelope *env, const ResourceX
 	if (env->msg_type == RESOURCE_X_MSG_ASSERT_X) {
 		if (master_node != cluster_node_id
 			|| !gcs_block_pcm_x_resource_x_peer_ready_exact(source_node,
-															&outbound_connection_generation))
+															&outbound_connection_generation)
+			|| !cluster_semantic_activation_recheck(&admission))
 			goto done;
 		apply_result = cluster_pcm_lock_resource_x_bootstrap_request_exact(
 			frame, source_node, authenticated_connection_generation, admission.record_generation,
-			master_session, outbound_connection_generation, &outbound);
+			master_session, outbound_connection_generation, requester_boot, &outbound);
 		if ((apply_result != RESOURCE_X_APPLY_APPLIED && apply_result != RESOURCE_X_APPLY_DUPLICATE)
 			|| gcs_block_resource_x_diagnostic_should_log(
 				GCS_BLOCK_RESOURCE_X_DIAGNOSTIC_KIND9_REQUEST, (int)apply_result))
@@ -15908,7 +15936,8 @@ gcs_block_resource_x_acquire_ingress(const ClusterICEnvelope *env,
 		if (result == RESOURCE_X_APPLY_APPLIED)
 			result = cluster_pcm_lock_resource_x_bootstrap_request_exact(
 				frame, requester, authenticated_ingress, admission.record_generation,
-				frame->common.master_session_incarnation, outbound, &unused_outbound);
+				frame->common.master_session_incarnation, outbound,
+				frame->body.acquire_intent.requester_incarnation, &unused_outbound);
 	}
 	PG_FINALLY();
 	{
@@ -15976,6 +16005,7 @@ gcs_block_resource_x_bootstrap_admitted(const ResourceXBootstrapWork *work,
 	uint64 session;
 	uint32 outbound_connection;
 	int32 master;
+	uint64 requester_boot = 0;
 	int32 requester = work->request.logical_assertion.requester_node;
 
 	if (work->has_acquire_intent) {
@@ -15989,10 +16019,12 @@ gcs_block_resource_x_bootstrap_admitted(const ResourceXBootstrapWork *work,
 	}
 	if (admission->record_generation != work->r4_record_generation)
 		return RESOURCE_X_APPLY_STALE;
-	result = gcs_block_resource_x_target_peer_result_exact(
-		admission, requester, work->authenticated_ingress_connection_generation);
+	result = gcs_block_resource_x_target_peer_capture_exact(
+		admission, requester, work->authenticated_ingress_connection_generation, &requester_boot);
 	if (result != RESOURCE_X_APPLY_APPLIED)
 		return result;
+	if (requester_boot != work->authenticated_requester_boot)
+		return RESOURCE_X_APPLY_STALE;
 	if (gcs_block_resource_x_gate_session_snapshot_result(&work->request.logical_assertion.resource,
 														  &gate, &master, &session)
 		!= PCM_X_SESSION_AUTH_OK)
@@ -16078,6 +16110,7 @@ gcs_block_resource_x_bootstrapped_assert_ingress(const ClusterICEnvelope *env,
 	ResourceXApplyResult result = RESOURCE_X_APPLY_STALE;
 	PcmXSessionAuthResult session_check;
 	uint64 master_session = 0;
+	uint64 requester_boot = 0;
 	uint32 master_sender_connection_generation = 0;
 	int32 master_node = -1;
 	int32 source_node;
@@ -16095,8 +16128,8 @@ gcs_block_resource_x_bootstrapped_assert_ingress(const ClusterICEnvelope *env,
 											CLUSTER_SEMANTIC_TARGET_SIDE, &admission);
 	if (admission_result != CLUSTER_SEMANTIC_ADMISSION_OK)
 		return RESOURCE_X_APPLY_STALE;
-	result = gcs_block_resource_x_target_peer_result_exact(&admission, source_node,
-														   authenticated_connection_generation);
+	result = gcs_block_resource_x_target_peer_capture_exact(&admission, source_node,
+														   authenticated_connection_generation, &requester_boot);
 	if (result != RESOURCE_X_APPLY_APPLIED)
 		goto done;
 	session_check = gcs_block_resource_x_gate_session_snapshot_result(
@@ -16120,9 +16153,13 @@ gcs_block_resource_x_bootstrapped_assert_ingress(const ClusterICEnvelope *env,
 		result = RESOURCE_X_APPLY_BAD_STATE;
 		goto done;
 	}
+	if (!cluster_semantic_activation_recheck(&admission)) {
+		result = RESOURCE_X_APPLY_STALE;
+		goto done;
+	}
 	result = cluster_pcm_lock_resource_x_assert_bootstrapped_exact(
 		assertion, source_node, authenticated_connection_generation, admission.record_generation,
-		master_session, master_sender_connection_generation, snapshot);
+		master_session, master_sender_connection_generation, requester_boot, snapshot);
 done:
 	cluster_semantic_activation_leave(&admission);
 	return result;
