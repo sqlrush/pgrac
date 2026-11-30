@@ -432,6 +432,13 @@ cluster_control_root_v3_read_recovery_checkpoint_locked(
 	UT_ASSERT(false);
 	return CLUSTER_CONTROL_ROOT_LIFECYCLE_INVALID;
 }
+/* The sampler always grants its CF attempt. */
+static void
+ClusterStartupCfAwaitAttempt(const ClusterCfAttemptObservation *attempt, const char *consumer,
+							 const char *operation)
+{
+	abort();
+}
 #include "test_cluster_serving_root.inc"
 
 static void

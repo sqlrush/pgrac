@@ -177,6 +177,17 @@ cluster_control_root_read_canonical(uint16 origin_thread_id pg_attribute_unused(
 }
 
 ClusterControlRootResult
+cluster_control_root_v3_read_canonical_deadline_v1(uint16 thread,
+	const ClusterControlRootIdentity *expected, ClusterControlRootSnapshot *snapshot,
+	ClusterControlRootReadToken *token, uint64 deadline_ns)
+{
+	UT_ASSERT(deadline_ns != 0);
+	return cluster_control_root_read_canonical(thread, expected, CLUSTER_CONTROL_ROOT_READ_STRONG,
+											  snapshot, token);
+}
+
+
+ClusterControlRootResult
 cluster_control_root_read_recovery_subject(uint16 thread,
 										   const ClusterControlRootIdentity *expected,
 										   ClusterControlRecoverySubject *out)

@@ -1703,6 +1703,7 @@ cluster_ko_drain_inbound_and_apply(void)
 
 #define pqsignal test_signal
 #define sigprocmask test_sigmask
+#include "cluster/cluster_semantic_survivor_local.h"
 #include "test_cluster_normal_stop_sinval.inc"
 #undef pqsignal
 #undef sigprocmask

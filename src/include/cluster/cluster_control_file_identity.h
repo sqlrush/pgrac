@@ -81,6 +81,12 @@ extern bool cluster_control_root_relmap_selection_output_distinct_v4(
  * local decoded storage and its own directory FD, before original owner exit.
  * Loss/reacquisition of CF invalidates the selection; it cannot be revived. */
 extern void cluster_control_root_relmap_selection_destroy_v4(ClusterControlRelmapSelectionV2 **);
+struct ClusterRecoveryCheckpointScopeV1;
+/* Node zero's recovered checkpointer under its original CF-X. Stage the exact
+ * debt-free immutable successor and retain its verified inputs in the selection.
+ * ROOT, native table and Startup service publication remain the caller's duty. */
+extern bool cluster_control_root_stage_recovered_open_locked_v4(
+	const struct ClusterRecoveryCheckpointScopeV1 *, ClusterControlRelmapSelectionV2 *);
 /* Complete control-owned format observation, not a mode flag or admission.
  * Borrow existing CF-S/X. Native storage/system identity is independent of the
  * target. Unknown/corrupt/incomplete ROOT refuses, never legacy fallback. */

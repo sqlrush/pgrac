@@ -47,6 +47,8 @@
 #include "access/xlogutils.h"
 #include "cluster/cluster_control_root.h"
 #include "cluster/cluster_control_relmap_delta.h"
+#include "cluster/cluster_cold_recovery.h"
+#include "cluster/cluster_recovery_debt_internal.h"
 #include "cluster/cluster_cf_enqueue.h"
 #include "cluster/cluster_epoch.h"
 #include "cluster/cluster_external_fence.h"
@@ -2066,7 +2068,7 @@ recovery_merge_cold_inputs_observe(const ClusterWalSourceRef *restart,
 	ClusterControlRootResult result;
 
 	*pending = false;
-	result = cluster_control_root_v3_read_control_locked(restart->claim.identity.storage_uuid,
+	result = cluster_control_root_read_wal_inputs_locked(restart->claim.identity.storage_uuid,
 		restart->claim.identity.system_identifier, root, &common, &token);
 	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY
 		&& result != CLUSTER_CONTROL_ROOT_OK_PRIMARY_DEGRADED)
@@ -4257,6 +4259,24 @@ cluster_recovery_merge_fence_plan_tx_owner_v1(ClusterRecoveryFencePlan *plan)
 	if (!cluster_recovery_merge_fence_plan_tx_current_v1(plan, NULL))
 		return empty;
 	return plan->tx_owner;
+}
+
+bool
+cluster_recovery_merge_debt_targets_v2(ClusterRecoveryFencePlan *plan, ClusterRecoveryDebtTransferV2 *w)
+{
+	if (!ClusterColdRecoveryDebtCollectingV2(w)
+		|| !cluster_recovery_merge_fence_plan_tx_current_v1(plan, NULL)
+		|| w->projection.count != plan->origin_count
+		|| memcmp(&w->pin, &plan->tx_owner, sizeof(w->pin)) != 0)
+		return false;
+	for (uint32 i = 0; i < w->projection.count; i++) {
+		const ClusterWalSourceRef *source = &w->typed->sources[i];
+		int j = recovery_fence_plan_find_origin(plan, source->claim.identity.origin_thread_id);
+		if (j < 0 || memcmp(&plan->origins[j].tx_source, source, sizeof(*source)) != 0)
+			return false;
+		w->locations[i].merge = &plan->origins[j].root_token;
+	}
+	return true;
 }
 
 bool

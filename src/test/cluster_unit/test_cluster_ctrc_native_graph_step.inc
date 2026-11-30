@@ -36,7 +36,7 @@ UT_TEST(test_native_graph_step_accepts_only_storage_checksum_normalization)
   result = native_graph_step(&f, &canonical);
   UT_ASSERT_EQ(result.phase, RF_PAGE_CTRC_STEP_TARGET_SYNCED);
   UT_ASSERT_EQ(native_insert_records, 1); UT_ASSERT_EQ(native_install_writes, 1); UT_ASSERT_EQ(native_install_syncs, 1);
-  UT_ASSERT(inputs_pin_held && ctrc_set_held == 2); native_step_finish(&f);
+  UT_ASSERT(native_fpi_recovery_pins_held()); native_step_finish(&f);
  }
 }
 
@@ -54,7 +54,7 @@ UT_TEST(test_native_graph_step_refuses_terminal_bytes_lsn_and_origin_mismatch)
   UT_ASSERT_EQ(result.phase, RF_PAGE_CTRC_STEP_REFUSED);
   UT_ASSERT_EQ(native_fpi_tokens, 0); UT_ASSERT_EQ(native_insert_records, 0);
   UT_ASSERT_EQ(native_install_writes + native_install_syncs, 0);
-  UT_ASSERT(inputs_pin_held && ctrc_set_held == 2); native_step_finish(&f);
+  UT_ASSERT(native_fpi_recovery_pins_held()); native_step_finish(&f);
  }
 }
 
@@ -67,7 +67,7 @@ UT_TEST(test_native_graph_step_fixed_input_cannot_change_during_wal_preparation)
  result = native_graph_step(&f, &canonical);
  UT_ASSERT_EQ(result.phase, RF_PAGE_CTRC_STEP_REFUSED);
  UT_ASSERT_EQ(native_insert_records, 0); UT_ASSERT_EQ(native_install_writes, 0);
- UT_ASSERT(inputs_pin_held && ctrc_set_held == 2);
+ UT_ASSERT(native_fpi_recovery_pins_held());
  native_graph_changed_input = NULL; native_step_finish(&f);
 }
 
@@ -81,6 +81,6 @@ UT_TEST(test_native_graph_step_error_keeps_original_inserted_debt)
  PG_CATCH(); { caught = true; } PG_END_TRY();
  UT_ASSERT(caught); UT_ASSERT_EQ(native_insert_records, 1);
  UT_ASSERT(native_fpi_region.thread_replay[128].stamp.failed);
- UT_ASSERT(inputs_pin_held && ctrc_set_held == 2);
+ UT_ASSERT(native_fpi_recovery_pins_held());
  UT_ASSERT_EQ(native_step_allocation_depth, 0); native_step_finish(&f);
 }

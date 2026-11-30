@@ -2755,7 +2755,7 @@ cluster_normal_stop_failure(void)
 	return CLUSTER_NORMAL_STOP_FAILURE_NONE;
 }
 void
-cluster_normal_stop_fail(ClusterNormalStopFailure failure pg_attribute_unused())
+cluster_normal_stop_fail_at(ClusterNormalStopFailure failure, const char *caller, int line)
 {
 	abort();
 }

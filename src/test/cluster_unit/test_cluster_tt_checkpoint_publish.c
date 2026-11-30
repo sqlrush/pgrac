@@ -12,11 +12,14 @@ int checkpoint_native_fixture_main(int argc, char **argv);
 #define CheckPointGuts coverage_prior_guts
 #include "test_cluster_tt_checkpoint_native.c"
 #include "cluster/cluster_relmap_checkpoint.h"
+#include "cluster/cluster_relmap_control.h"
+#include "utils/relmapper.h"
 #undef CheckPointGuts
 
 #include <time.h>
 #include "access/xlog_internal.h"
 #include "access/xloginsert.h"
+#include "postmaster/interrupt.h"
 #include "catalog/pg_control.h"
 #include "cluster/cluster_recovery_plan.h"
 #include "port/pg_crc32c.h"
@@ -90,6 +93,20 @@ publish_fail(void)
 }
 
 /* The remaining checkpoint participants are explicit fixture boundaries. */
+/* The fixture's v3 checkpoint has no managed relmap pair. Returning a
+ * receipt here would require the separate complete family publisher. */
+bool
+CheckPointRelationMapControlV2(ClusterRelmapCheckpointReceiptV2 **fresh)
+{
+	return fresh != NULL && *fresh == NULL;
+}
+
+void
+cluster_relmap_checkpoint_destroy_v2(ClusterRelmapCheckpointReceiptV2 **receipt)
+{
+	abort();
+}
+
 #define CheckPointRelationMap() ((void)0)
 #define CheckPointReplicationSlots() ((void)0)
 #define CheckPointSnapBuild() ((void)0)
@@ -106,7 +123,48 @@ publish_fail(void)
 #define CheckPointMultiXact() ((void)0)
 #define CheckPointPredicate() ((void)0)
 #define CheckPointBuffers(flags) ((void)(flags))
-#define cluster_pi_writeback_checkpointer_release_v1() (++publish_pi_releases)
+/* No pending CF or PI cleanup in this TT model. The real checkpoint helper
+ * must still call its PI participant before sync. Any wait is unexpected. */
+volatile sig_atomic_t InterruptPending;
+void
+ProcessInterrupts(void)
+{
+	abort();
+}
+
+static bool
+publish_pi_release(void)
+{
+	UT_ASSERT(MyBackendType == B_CHECKPOINTER);
+	publish_pi_releases++;
+	return true;
+}
+
+#define cluster_pi_writeback_checkpointer_release_v1() publish_pi_release()
+#define cluster_normal_stop_requested() false
+#define cluster_cf_held_is_usable(mode) false
+#define cluster_epoch_get_current() UINT64CONST(0)
+#define cluster_wal_thread_current_v2_ref(ref) false
+#define cluster_checkpoint_wait_budget_now() (abort(), UINT64CONST(0))
+#define cluster_checkpoint_wait_budget_charge(wait, started, ref, epoch) (abort(), 0L)
+#define ResetLatch(latch) ((void)0)
+#define cluster_cf_retirement_poll() ((void)0)
+#define cluster_lock_owners_service_poll() ((void)0)
+#define cluster_wal_inputs_jobs_service_poll_v1() ((void)0)
+#define WaitLatch(latch, events, delay, event) (abort(), 0)
+#include "test_cluster_pi_checkpoint_wait.inc"
+#undef WaitLatch
+#undef cluster_wal_inputs_jobs_service_poll_v1
+#undef cluster_lock_owners_service_poll
+#undef cluster_cf_retirement_poll
+#undef ResetLatch
+#undef cluster_checkpoint_wait_budget_charge
+#undef cluster_checkpoint_wait_budget_now
+#undef cluster_wal_thread_current_v2_ref
+#undef cluster_epoch_get_current
+#undef cluster_cf_held_is_usable
+#undef cluster_normal_stop_requested
+#undef cluster_pi_writeback_checkpointer_release_v1
 #define cluster_gcs_block_pi_note_presync_snapshot() UINT64CONST(1)
 #define cluster_gcs_block_pi_note_confirm(seq) ((void)(seq))
 #define ClusterStartupFileSync() false
@@ -218,6 +276,7 @@ publish_checkpoint(XLogRecPtr insert, bool shutdown)
 	XLogRecPtr recptr;
 	ControlFileData *checkpoint_control = ControlFile, v3_checkpoint = { 0 };
 	struct ClusterRecoveryCheckpointScopeV1 *recovery_checkpoint_scope = NULL;
+	ClusterRelmapCheckpointReceiptV2 *relmap_receipt = NULL;
 	ClusterRelmapCheckpointSampleV1 native_window = { 0 };
 	uint8 native_window_bytes[160] = { 0 };
 	CheckPoint checkPoint = { 0 };

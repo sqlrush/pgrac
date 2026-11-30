@@ -57,7 +57,7 @@ native_unchanged_custody_finish(CtrcReadNativeFixture *f, RfPageCtrcHeldTargetV1
 {
 	UT_ASSERT_EQ(native_insert_records + native_insert_flushes + native_install_writes + native_fpi_tokens, 0);
 	UT_ASSERT_EQ(native_install_syncs, 1); UT_ASSERT_EQ(ctrc_page_fd_opens, 1);
-	UT_ASSERT_EQ(ctrc_page_fd_closes, 0); UT_ASSERT(inputs_pin_held && ctrc_set_held == 2);
+	UT_ASSERT_EQ(ctrc_page_fd_closes, 0); UT_ASSERT(native_fpi_recovery_pins_held());
 	UT_ASSERT_EQ(native_fpi_region.thread_replay[128].stamp.phase, CLUSTER_RECOVERY_STAMP_EMPTY);
 	UT_ASSERT(cluster_shared_fs_page_close_v1(held->step.storage));
 	native_unchanged_original = NULL; native_unchanged_storage = NULL; native_unchanged_drop_at = 0;

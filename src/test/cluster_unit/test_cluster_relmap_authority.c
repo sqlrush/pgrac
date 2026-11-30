@@ -134,6 +134,13 @@ LWLockHeldByMe(LWLock *lock pg_attribute_unused())
 	abort();
 }
 
+LWLockPadded *MainLWLockArray;
+bool
+LWLockHeldByMeInMode(LWLock *lock pg_attribute_unused(), LWLockMode mode pg_attribute_unused())
+{
+	abort();
+}
+
 bool
 cluster_relmap_authority_x_held(void)
 {

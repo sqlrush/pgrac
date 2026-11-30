@@ -286,12 +286,20 @@ typedef struct ClusterControlRootFileToken {
 	uint8 image_sha256[32];
 } ClusterControlRootFileToken;
 
+/* Observe one complete ROOTv4 image against independently supplied storage
+ * identity. The token covers the physical image including its registry
+ * reference. It does not establish selection, durability or ownership. */
+extern bool cluster_control_root_registry_file_token_v4(const uint8 *bytes, Size length,
+	const uint8 storage_uuid[16], uint64 system_identifier, ClusterControlRootFileToken *out);
+
 /* PGRAC: original LMON consumes the durable PGSA OPEN and its exact PGRD
  * (CLUSTER_UNDO_ROOT_DESCRIPTOR_BYTES bytes). The live OPEN_APPLIED/formation
  * owners are rechecked here; caller bytes alone never authorize publication.
- * Coordinator publishes installed fixed-cohort writers MOUNTED -> OPEN;
- * members only observe that publication. Only OK_PRIMARY returns a token,
- * after durable readback and confirmed release of this duty's CF owner.
+ * For v3 the coordinator publishes installed fixed-cohort writers MOUNTED
+ * -> OPEN. For managed ROOT, all members verify an already OPEN physical
+ * pair against the published native table and its selected registry.
+ * Only OK_PRIMARY returns a token, after durable readback and confirmed
+ * release of this duty's CF owner.
  * LOCK_UNAVAILABLE/RECONFIG_WAIT require a later tick, not a blocking wait.
  * Cancel retires only this duty; neither call grants SQL admission by itself.
  * Author: SqlRush <sqlrush@gmail.com> */

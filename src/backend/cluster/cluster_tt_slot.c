@@ -421,7 +421,7 @@ tt_slot_note_gated_recycle_horizon(SCN horizon)
 {
 	uint64 old;
 
-	if (ClusterTTSlotShm == NULL || !SCN_VALID(horizon))
+	if (ClusterTTSlotShm == NULL || !cluster_undo_retention_scn_is_finite(horizon))
 		return;
 	old = pg_atomic_read_u64(&ClusterTTSlotShm->retention_max_recycle_horizon);
 	while (!SCN_VALID((SCN)old) || scn_time_cmp(horizon, (SCN)old) > 0) {
@@ -608,7 +608,7 @@ cluster_tt_slot_alloc_locked(ClusterTTSlotAllocPerSegment *seg, uint32 segment_i
 
 		if (was_committed && ClusterTTSlotShm != NULL) {
 			pg_atomic_fetch_add_u64(&ClusterTTSlotShm->retention_recycle_count, 1);
-			if (!gate_enabled || !SCN_VALID(horizon))
+			if (!gate_enabled || !cluster_undo_retention_scn_is_finite(horizon))
 				pg_atomic_fetch_add_u64(&ClusterTTSlotShm->retention_off_recycle_count, 1);
 			else
 				tt_slot_note_gated_recycle_horizon(horizon);
@@ -905,7 +905,8 @@ cluster_tt_slot_gc_current_pass_capacity_body(SCN horizon, uint64 expected_epoch
 		if (peer_mode) {
 			recyclable = candidate.status == CTS_ABORTED
 							 ? candidate.commit_scn == InvalidScn
-							 : SCN_VALID(candidate.commit_scn) && SCN_VALID(horizon)
+							 : cluster_undo_retention_scn_is_finite(candidate.commit_scn)
+								   && cluster_undo_retention_scn_is_finite(horizon)
 								   && scn_time_cmp(candidate.commit_scn, horizon) <= 0;
 			terminal_status = candidate.status == CTS_COMMITTED ? (uint8)TT_SLOT_COMMITTED
 																: (uint8)TT_SLOT_ABORTED;
@@ -946,11 +947,9 @@ cluster_tt_slot_gc_current_pass_capacity_body(SCN horizon, uint64 expected_epoch
 
 		if (candidate.status == CTS_COMMITTED && ClusterTTSlotShm != NULL) {
 			pg_atomic_fetch_add_u64(&ClusterTTSlotShm->retention_recycle_count, 1);
-			/* spec-3.22: defense in depth -- this pass is meant to run only with a
-			 * valid horizon (caller gate enabled), but an InvalidScn horizon would
-			 * make recyclable() pass a COMMITTED slot ungated; record it so the
-			 * xmax 0-match shortcut fails closed (cluster_cr_retention_proof_valid). */
-			if (!SCN_VALID(horizon))
+			/* Only a finite gated recycle can contribute to the current cycle's
+			 * bound. Account for an ungated removal separately. */
+			if (!cluster_undo_retention_scn_is_finite(horizon))
 				pg_atomic_fetch_add_u64(&ClusterTTSlotShm->retention_off_recycle_count, 1);
 			else
 				tt_slot_note_gated_recycle_horizon(horizon); /* spec-6.12i CP5 */

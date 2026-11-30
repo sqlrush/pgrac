@@ -3920,7 +3920,9 @@ TruncateCLOGInternal(TransactionId oldestXact, Oid oldestxid_datoid, uint64 full
 	int			cutoffPage;
 
 #ifdef USE_PGRAC_CLUSTER
-	CLOGRequireLegacyLifecycle();
+	if (full_cutoff == 0 ||
+		cluster_control_native_files_mode_v2() != CLUSTER_NATIVE_FILES_UNKNOWN_V2)
+		CLOGRequireLegacyLifecycle();
 #endif
 	/*
 	 * The cutoff point is the start of the segment containing oldestXact. We

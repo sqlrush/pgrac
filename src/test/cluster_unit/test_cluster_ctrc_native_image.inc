@@ -85,7 +85,7 @@ UT_TEST(test_native_image_late_binding_or_disk_drift_publishes_no_prefix)
   copied = rf_page_recovery_ctrc_replays_completed_image_v1(tx_inputs_start, &ctrc_inputs_work,
    &native_stamp_source, f.page.page.authority, &held.result.inserted, held.storage, 2, 1024 * 1024);
   UT_ASSERT(copied.detail != RF_PAGE_PROOF_DETAIL_OK && native_image_zero(&copied.image));
-  UT_ASSERT(ctrc_page_fd_live && inputs_pin_held && ctrc_set_held == 2);
+  UT_ASSERT(ctrc_page_fd_live && native_fpi_recovery_pins_held());
   native_completed_finish(&f, &held);
  }
 }
@@ -112,7 +112,7 @@ UT_TEST(test_native_image_capacity_wait_and_error_keep_original_fd_and_debt)
  PG_TRY(); { (void)rf_page_recovery_ctrc_replays_completed_image_v1(tx_inputs_start, &ctrc_inputs_work,
   &native_stamp_source, f.page.page.authority, &held.result.inserted, held.storage, 2, 1024 * 1024); }
  PG_CATCH(); { caught = true; } PG_END_TRY();
- UT_ASSERT(caught && ctrc_page_fd_live && inputs_pin_held && ctrc_set_held == 2);
+ UT_ASSERT(caught && ctrc_page_fd_live && native_fpi_recovery_pins_held());
  UT_ASSERT_EQ(native_fpi_region.thread_replay[128].stamp.phase, CLUSTER_RECOVERY_STAMP_EMPTY);
  native_completed_finish(&f, &held);
 }

@@ -136,9 +136,18 @@ cluster_wal_retained_cut_before_sync_v1(XLogRecPtr redo)
 	retained++;
 	UT_ASSERT_EQ(guts, 0);
 }
+#include "cluster/cluster_relmap_control.h"
+
 static void
-CheckPointGuts(XLogRecPtr redo, int flags)
+CheckPointGuts(XLogRecPtr redo, int flags
+#ifdef USE_PGRAC_CLUSTER
+			   , ClusterRelmapCheckpointReceiptV2 **receipt
+#endif
+			   )
 {
+#ifdef USE_PGRAC_CLUSTER
+	UT_ASSERT(receipt != NULL && *receipt == NULL);
+#endif
 	guts++;
 }
 #include "test_cluster_checkpoint_stamp.inc"
@@ -146,6 +155,9 @@ static void
 boundary(int flags)
 {
 	bool shutdown = (flags & (CHECKPOINT_IS_SHUTDOWN | CHECKPOINT_END_OF_RECOVERY)) != 0;
+#ifdef USE_PGRAC_CLUSTER
+	ClusterRelmapCheckpointReceiptV2 *relmap_receipt = NULL;
+#endif
 	CheckPoint checkPoint = { .redo = 0x2000100 };
 #include "test_cluster_checkpoint_stamp_boundary.inc"
 }

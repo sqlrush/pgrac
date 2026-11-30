@@ -122,6 +122,7 @@ record_init(RecordFixture *fixture, uint64 before, uint64 result, bool image, Of
  * queue and native image/delta codecs execute together. */
 static char empty_side_plan, source_pin;
 static unsigned source_visits;
+static ClusterWalSourceRef root_sources[3];
 static int source_failure;
 /* Independent original checkpoints; no cross-thread LSN ordering. */
 static unsigned source_completed;
@@ -166,6 +167,9 @@ cluster_control_root_recovery_source_v1(const ClusterControlRootSnapshot *root,
 	out->claim.max_config_generation = 5;
 	out->claim.claim_sha256[0] = root->identity.origin_thread_id;
 	out->timeline = root->checkpoint_tli;
+	if (root->identity.origin_thread_id < 1 || root->identity.origin_thread_id > lengthof(root_sources))
+		abort();
+	root_sources[root->identity.origin_thread_id - 1] = *out;
 	*native_redo = source_completed & (1U << (root->identity.origin_thread_id - 1)) ? 0x200 : 0x100;
 	return CLUSTER_CONTROL_ROOT_OK_PRIMARY;
 }
@@ -234,6 +238,15 @@ rf_side_online_plan_feed_record_v1(RfSideOnlinePlanV1 *plan, const RfDetachedRec
 	UT_ASSERT_EQ(record->route.record_owner, RF_ROUTE_OWNER_PAGE_CODEC);
 	UT_ASSERT_EQ(identity->record.origin_thread, source_visits);
 	return RF_PAGE_PROOF_DETAIL_OK;
+}
+
+bool
+rf_side_online_plan_bind_sources_v1(RfSideOnlinePlanV1 *plan, const ClusterWalSourceRef *sources,
+									uint32 count)
+{
+	return plan == (RfSideOnlinePlanV1 *)&empty_side_plan && sources != NULL
+		&& count == lengthof(root_sources)
+		&& memcmp(sources, root_sources, sizeof(root_sources)) == 0;
 }
 
 bool

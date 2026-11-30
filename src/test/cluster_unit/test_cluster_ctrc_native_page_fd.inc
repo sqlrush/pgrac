@@ -58,7 +58,7 @@ UT_TEST(test_native_step_fixed_fd_error_always_closes_private_storage)
 		PG_TRY(); { (void)native_step(&f, 2, 1024 * 1024); }
 		PG_CATCH(); { caught = true; } PG_END_TRY();
 		UT_ASSERT(caught); UT_ASSERT(!ctrc_page_fd_live); UT_ASSERT_EQ(ctrc_page_fd_closes, 1);
-		UT_ASSERT(inputs_pin_held && ctrc_set_held == 2);
+		UT_ASSERT(native_fpi_recovery_pins_held());
 		native_step_finish(&f);
 	}
 }

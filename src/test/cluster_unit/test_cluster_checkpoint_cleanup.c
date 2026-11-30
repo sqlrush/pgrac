@@ -16,6 +16,7 @@
 #include "cluster/cluster_cf_enqueue.h"
 #include "cluster/cluster_wal_retention.h"
 #include "cluster/cluster_wal_tail.h"
+#include "cluster/cluster_wal_writer.h"
 #include "cluster/cluster_reconfig.h"
 #include "../../backend/cluster/cluster_control_root_private.h"
 #include "../../backend/cluster/cluster_recovery_anchor_private.h"

@@ -5,6 +5,7 @@ static unsigned start_table_acquires, start_table_releases, start_table_formats;
 static unsigned start_table_publishes, start_table_version, start_table_fault;
 static uint64 start_table_boot;
 static bool start_table_managed_fixture;
+static const uint8 *start_table_registry_fixture;
 static unsigned start_table_info_fault, start_table_binds, start_table_bind_fault;
 static unsigned start_table_infos;
 static ClusterControlNativeTableInfoV2 start_table_view, start_table_bound;
@@ -109,6 +110,9 @@ cluster_control_native_files_publish_locked_v2(const ClusterSharedConfigRef *con
 	start_table_view.control.logical_count = 1;
 	start_table_view.control.source_count = 1;
 	start_table_view.control.root_pair_sha256[0] = 41;
+	if (start_table_registry_fixture)
+		memcpy(start_table_view.control.registry_reference, start_table_registry_fixture,
+			   sizeof(start_table_view.control.registry_reference));
 	if (start_table_fault == 6) observed_writer.epoch++;
 	return CLUSTER_NATIVE_FILES_OK_V2;
 }
@@ -234,6 +238,13 @@ start_native_table_tests(void)
 
 /* The Start/census boundary is real. The separate census suite executes the
  * original table/Borrow/scanner; this leaf checks its fixed snapshot contract. */
+bool
+cluster_control_native_files_generation_current_v2(uint64 startup, uint64 generation)
+{
+	return start_table_installed && start_table_view.mode == CLUSTER_NATIVE_FILES_MANAGED_V2
+		&& start_table_view.startup_generation == startup && start_table_view.table_generation == generation;
+}
+
 bool
 cluster_control_native_files_info_v2(ClusterControlNativeTableInfoV2 *out)
 {
@@ -795,4 +806,66 @@ start_debt_control_tests(void)
 	UT_RUN(test_start_debt_rechecks_input_holders_after_physical_control_validation);
 	UT_RUN(test_start_debt_current_preconditions_do_not_touch_input_holders);
 	UT_RUN(test_start_debt_captures_input_holders_before_first_control_read);
+}
+
+/* The file-composition target uses real D bytes. Native ownership leaves
+ * below expose distinct live slots, as the real participant modules do. */
+static ClusterControlRootReadToken debt_test_targets[CLUSTER_COLD_MAX_PARTICIPANTS][4];
+static const ClusterRecoveryDebtProjectionV2 *debt_test_scope, *debt_test_census;
+static unsigned debt_target_fault;
+
+bool
+cluster_control_debt_basis_current_v2(ClusterControlRelmapSelectionV2 *s, int directory)
+{
+	return directory >= 0 && s == (ClusterControlRelmapSelectionV2 *)&debt_selection_object
+		&& debt_target_fault != 1;
+}
+
+bool
+cluster_wal_inputs_debt_targets_v2(ClusterWalInputsV1 *scope, ClusterRecoveryDebtTransferV2 *w)
+{
+	if (!ClusterColdRecoveryDebtCollectingV2(w) || scope != info.cluster_tx_start->ctrc_observation_inputs)
+		return false;
+	w->scope_projection = &debt_test_scope;
+	w->file = &page_selected_file;
+	for (uint32 i = 0; i < w->projection.count; i++) {
+		w->locations[i].request = &debt_test_targets[i][1];
+		w->locations[i].guard = &debt_test_targets[i][2];
+	}
+	return debt_target_fault != 2;
+}
+
+bool
+cluster_recovery_merge_debt_targets_v2(ClusterRecoveryFencePlan *plan, ClusterRecoveryDebtTransferV2 *w)
+{
+	if (!ClusterColdRecoveryDebtCollectingV2(w) || plan != info.cluster_tx_start->tx_fence) return false;
+	for (uint32 i = 0; i < w->projection.count; i++)
+		w->locations[i].merge = &debt_test_targets[i][0];
+	return debt_target_fault != 3;
+}
+
+bool
+cluster_wal_retention_debt_targets_v2(ClusterRecoveryDebtTransferV2 *w)
+{
+	if (!ClusterColdRecoveryDebtCollectingV2(w)) return false;
+	for (uint32 i = 0; i < w->projection.count; i++)
+		w->locations[i].retained = &debt_test_targets[i][3];
+	return debt_target_fault != 4;
+}
+
+bool
+cluster_recovery_census_debt_target_v2(ClusterRecoveryCensus *cursor, ClusterWalInputsV1 *scope,
+	ClusterRecoveryDebtTransferV2 *w)
+{
+	if (!ClusterColdRecoveryDebtCollectingV2(w) || cursor != info.cluster_tx_start->ctrc_observation_census
+		|| scope != info.cluster_tx_start->ctrc_observation_inputs) return false;
+	if (debt_target_fault == 7) pg_re_throw();
+	w->census_projection = &debt_test_census;
+	return debt_target_fault != 5;
+}
+
+bool
+cluster_control_native_files_accept_debt_v2(ClusterRecoveryDebtTransferV2 *w)
+{
+	return debt_target_fault != 6 && !start_table_view.borrowed && ClusterColdRecoveryDebtFinishLockedV2(w, &start_table_view);
 }

@@ -210,7 +210,8 @@ cluster_vis_evidence_note(ClusterVisEvidenceMetric metric)
 static ClusterTxwResult
 cluster_heap_itl_wait_capacity_after_census(Buffer old_buffer, Buffer new_buffer,
 											Buffer full_buffer, TransactionId xid, bool lock_only,
-											uint64 *deadline, const char **reason)
+											uint64 *deadline, const char **reason,
+											Relation relation, Buffer *old_vm, Buffer *new_vm)
 {
 	Page page = BufferGetPage(old_buffer);
 	ItemId item = PageGetItemId(page, FirstOffsetNumber);
@@ -223,6 +224,8 @@ cluster_heap_itl_wait_capacity_after_census(Buffer old_buffer, Buffer new_buffer
 	UT_ASSERT_EQ(xid, 700);
 	UT_ASSERT(!lock_only);
 	UT_ASSERT_EQ(*deadline, expected_capacity_deadline);
+	UT_ASSERT(relation != NULL && old_vm != NULL && new_vm != NULL);
+	UT_ASSERT(!BufferIsValid(*old_vm) && !BufferIsValid(*new_vm));
 	vm_pins_during_wait = pins[3] + pins[4];
 	if (new_buffer != old_buffer) {
 		LockBuffer(new_buffer, BUFFER_LOCK_UNLOCK);

@@ -29,6 +29,7 @@
 #include "catalog/catalog.h"
 #include "catalog/pg_class.h"
 #include "cluster/cluster_dl.h"
+#include "cluster/cluster_gcs_block.h"
 #include "cluster/cluster_guc.h"
 #include "cluster/cluster_itl_slot.h"
 #include "cluster/cluster_mode.h"

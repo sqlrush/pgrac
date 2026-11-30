@@ -74,7 +74,7 @@ native_unchanged_no_wal(const RfPageCtrcStepResultV1 *result, unsigned releases)
 	UT_ASSERT_EQ(native_fpi_tokens + native_insert_records + native_insert_flushes, 0);
 	UT_ASSERT_EQ(native_install_writes + native_durable_calls, 0);
 	UT_ASSERT_EQ(test_tx_ir_releases, releases);
-	UT_ASSERT(inputs_pin_held && ctrc_set_held == 2);
+	UT_ASSERT(native_fpi_recovery_pins_held());
 }
 
 UT_TEST(test_native_unchanged_syncs_same_fd_and_full_image_without_wal)

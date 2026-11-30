@@ -17,6 +17,7 @@
 #include "cluster/cluster_relmap_retention_census.h"
 #include "cluster/cluster_cold_recovery.h"
 #include "cluster/cluster_recovery_plan.h"
+#include "cluster/cluster_recovery_debt_internal.h"
 #include "cluster/cluster_wal_cut.h"
 #include "cluster/cluster_wal_tail.h"
 #include "cluster/cluster_qvotec.h"
@@ -2000,8 +2001,17 @@ cluster_wal_read_pin_owner_current_v1(const ClusterWalReadPinOwnerV1 *owner)
 	return owner->generation == input_pin_generation
 		   && cluster_wal_read_pin_covers_v1(owner->pin, 1);
 }
+/* These wait/retirement cases own no accepted recoverable-debt projection. */
 ClusterControlRootResult
-cluster_control_root_v3_read_control_locked(const uint8 uuid[16], uint64 system_id,
+cluster_control_debt_read_inputs_locked_v2(const ClusterRecoveryDebtProjectionV2 *accepted,
+	const uint8 uuid[16], uint64 system_id, ControlRootImage *root, ControlFileData *common,
+	ClusterControlRootFileToken *token)
+{
+	abort();
+}
+
+ClusterControlRootResult
+cluster_control_root_read_wal_inputs_locked(const uint8 uuid[16], uint64 system_id,
 											ControlRootImage *root, ControlFileData *common,
 											ClusterControlRootFileToken *token)
 {

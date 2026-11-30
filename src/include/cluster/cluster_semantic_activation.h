@@ -345,6 +345,18 @@ typedef struct ClusterSemanticActivationRecord {
 	ClusterSemanticActivationPhase phase;
 } ClusterSemanticActivationRecord;
 
+/* Volatile input for the first recovered controlfile OPEN. LMON observed the
+ * original durable PGSA on this OPEN_APPLIED cut. No ROOT is published yet. */
+typedef struct ClusterSemanticRecoveryOpenV1 {
+	uint64 publication_seq;
+	uint64 system_identifier;
+	uint64 epoch;
+	uint64 formation;
+	uint64 members[4];
+	ClusterSemanticActivationRecord open;
+} ClusterSemanticRecoveryOpenV1;
+extern bool cluster_semantic_recovery_open_input_v1(ClusterSemanticRecoveryOpenV1 *out);
+
 typedef struct ClusterSemanticActivationCasRequest {
 	uint64 request_seq;
 	uint64 expected_generation;

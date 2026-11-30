@@ -45,6 +45,7 @@
 #include "cluster/cluster_write_fence.h"
 #include "cluster/cluster_terminal_ref_census.h"
 #include "cluster/cluster_control_root.h" /* bit22 feature bit (contract OPEN_APPLIED) */
+#include "cluster/cluster_recovery_format.h"
 #include "cluster/cluster_control_root_prepared.h"
 #include "cluster/cluster_undo_smgr.h"
 #include "cluster/cluster_uba.h"
@@ -775,6 +776,7 @@ typedef struct SemanticServingCompletion {
 	pg_atomic_uint64 publication_seq;
 	SemanticServingCut cut;
 	ClusterControlRootFileToken token;
+	ClusterSemanticActivationRecord pending_open;
 } SemanticServingCompletion;
 
 static SemanticServingCompletion *SemanticServingReady;
@@ -4664,7 +4666,7 @@ semantic_activation_set_refusal(ClusterSemanticActivationRefusal *refusal,
 static ClusterSemanticActivationResult
 r4_pre_prepare_readiness(uint64 expected_generation, ClusterSemanticActivationRefusal *refusal);
 
-static ClusterSemanticActivationResult
+static pg_attribute_unused() ClusterSemanticActivationResult
 semantic_activation_select_majority(const ClusterSemanticRecordSample *samples, uint32 n_samples,
 									uint8 selected[CLUSTER_SEMANTIC_ACTIVATION_RECORD_BYTES],
 									bool *implicit_open)
@@ -4747,7 +4749,7 @@ semantic_activation_select_majority(const ClusterSemanticRecordSample *samples, 
 	return CLUSTER_SEMANTIC_ACTIVATION_QUORUM_HOLD;
 }
 
-static bool
+static pg_attribute_unused() bool
 semantic_activation_fsm_next(SemanticActivationState current, bool reverse,
 							 SemanticActivationState *next)
 {
@@ -4760,7 +4762,7 @@ semantic_activation_fsm_next(SemanticActivationState current, bool reverse,
 	return true;
 }
 
-static SemanticActivationCallbackKind
+static pg_attribute_unused() SemanticActivationCallbackKind
 semantic_activation_callback_for_state(SemanticActivationState state)
 {
 	switch (state) {
@@ -4785,13 +4787,13 @@ semantic_activation_callback_for_state(SemanticActivationState state)
 	}
 }
 
-static bool
+static pg_attribute_unused() bool
 semantic_activation_source_target_exclusive(bool source_open, bool target_open)
 {
 	return !(source_open && target_open);
 }
 
-static bool
+static pg_attribute_unused() bool
 semantic_activation_failure_policy(SemanticActivationState state,
 								   SemanticActivationFailurePolicy *policy)
 {
@@ -5916,7 +5918,6 @@ semantic_activation_ack_lmon_bit22_commit_applied_begin(
 	SemanticActivationAckTuple self;
 	ClusterSemanticActivationAckWireV1 request;
 	ClusterControlRootResult act_result;
-	uint64 self_bit;
 	int node;
 
 	if (before == NULL || before->stage != CLUSTER_SEMANTIC_ACTIVATION_ACK_STAGE_PREPARED
@@ -5958,7 +5959,6 @@ semantic_activation_ack_lmon_bit22_commit_applied_begin(
 		|| !semantic_activation_ack_matches(&after.expected[cluster_node_id], &self))
 		return true;
 
-	self_bit = UINT64_C(1) << cluster_node_id;
 	next = after;
 	next.stage = CLUSTER_SEMANTIC_ACTIVATION_ACK_STAGE_COMMIT_APPLIED;
 	next.flags = CLUSTER_SEMANTIC_ACTIVATION_ACK_FLAG_EXPECTED_VALID;
@@ -7140,7 +7140,7 @@ semantic_activation_preopen_pgrd_setup_allowed(ClusterSemanticActivationAction a
 			   || preflight_result == CLUSTER_SEMANTIC_ACTIVATION_RF_DEFERRED);
 }
 
-static bool
+static pg_attribute_unused() bool
 semantic_activation_control_wait_allowed(SemanticActivationWaitEdge edge, uint32 held_locks)
 {
 	return edge >= SEMANTIC_ACTIVATION_WAIT_UTILITY_TO_LMON
@@ -7148,7 +7148,7 @@ semantic_activation_control_wait_allowed(SemanticActivationWaitEdge edge, uint32
 		   && held_locks == SEMANTIC_ACTIVATION_HELD_NONE;
 }
 
-static bool
+static pg_attribute_unused() bool
 semantic_activation_actor_edge_allowed(SemanticActivationActor from, SemanticActivationActor to)
 {
 	return (from == SEMANTIC_ACTIVATION_ACTOR_PROCESS_UTILITY
@@ -8193,7 +8193,6 @@ semantic_activation_ack_lmon_progress_member_commit_applied_bit22(
 	SemanticActivationAckPendingSend pending;
 	SemanticActivationAckTuple self;
 	ClusterSemanticActivationAckWireV1 request;
-	ClusterControlRootFileToken token;
 	ClusterControlRootResult root_result;
 	uint64 self_bit;
 	bool all_observed;
@@ -12711,7 +12710,7 @@ semantic_activation_lmon_submit_pgrd_candidate(
 	return true;
 }
 
-static bool
+static pg_attribute_unused() bool
 semantic_activation_lmon_submit_pgrd_exact_retry(const char *root_directory,
 												 const ClusterSemanticFormationBinding *formation,
 												 uint64 system_identifier, uint64 *out_request_seq)
@@ -15172,7 +15171,9 @@ static bool
 semantic_serving_token_valid(const ClusterControlRootFileToken *token, uint64 system_identifier)
 {
 	return token->file_txn_seq != 0 && token->file_txn_seq != UINT64_MAX
-		   && token->format_version == 3
+		   && (token->format_version == 3
+			   || (token->format_version == CLUSTER_RECOVERY_CONTROL_ROOT_HEADER_VERSION
+				   && token->record_count == CLUSTER_CONTROL_ROOT_RECORD_COUNT))
 		   && token->activation_state == CLUSTER_CONTROL_ROOT_ACTIVATION_ACTIVE
 		   && token->record_count != 0 && token->system_identifier == system_identifier
 		   && !semantic_activation_bytes_are_zero(token->authority_uuid,
@@ -15196,6 +15197,42 @@ semantic_serving_ready(const SemanticServingCut *cut)
 	return pg_atomic_read_u64(&SemanticServingReady->publication_seq) == seq
 		   && memcmp(&copy.cut, cut, sizeof(*cut)) == 0
 		   && semantic_serving_token_valid(&copy.token, cut->system_identifier);
+}
+
+/* Borrow the original LMON observation, including its actual durable record.
+ * A changed ACK, membership, PGRD or native gate invalidates it even before
+ * the next LMON tick. The final sequence check covers the live-cut read. */
+bool
+cluster_semantic_recovery_open_input_v1(ClusterSemanticRecoveryOpenV1 *out)
+{
+	SemanticServingCompletion copy;
+	SemanticServingCut live;
+	ClusterSemanticRecoveryOpenV1 input = {0};
+	uint64 seq;
+
+	if (!out || cluster_node_id != 0 || !SemanticServingReady)
+		return false;
+	seq = pg_atomic_read_u64(&SemanticServingReady->publication_seq);
+	if (!seq || (seq & 1))
+		return false;
+	pg_read_barrier();
+	memcpy(&copy, SemanticServingReady, sizeof(copy));
+	if (copy.token.file_txn_seq || copy.pending_open.phase != CLUSTER_SEMANTIC_PHASE_OPEN
+		|| !copy.pending_open.record_generation || !semantic_serving_cut_read(&live)
+		|| memcmp(&copy.cut, &live, sizeof(live)))
+		return false;
+	pg_read_barrier();
+	if (seq != pg_atomic_read_u64(&SemanticServingReady->publication_seq))
+		return false;
+	StaticAssertStmt(sizeof(input.members) == sizeof(live.members), "OPEN cohort mismatch");
+	input.publication_seq = seq;
+	input.system_identifier = live.system_identifier;
+	input.epoch = live.epoch;
+	input.formation = live.formation;
+	memcpy(input.members, live.members, sizeof(input.members));
+	input.open = copy.pending_open;
+	*out = input;
+	return true;
 }
 
 static void
@@ -15261,9 +15298,13 @@ semantic_serving_publish(const SemanticServingCut *cut, const ClusterControlRoot
 	pg_write_barrier();
 	memset(&SemanticServingReady->cut, 0, sizeof(SemanticServingReady->cut));
 	memset(&SemanticServingReady->token, 0, sizeof(SemanticServingReady->token));
-	if (cut != NULL && token != NULL) {
+	memset(&SemanticServingReady->pending_open, 0, sizeof(SemanticServingReady->pending_open));
+	if (cut != NULL) {
 		SemanticServingReady->cut = *cut;
-		SemanticServingReady->token = *token;
+		if (token != NULL)
+			SemanticServingReady->token = *token;
+		else
+			SemanticServingReady->pending_open = semantic_serving.open;
 	}
 	pg_write_barrier();
 	pg_atomic_write_u64(&SemanticServingReady->publication_seq, seq + 2);
@@ -15331,11 +15372,18 @@ semantic_serving_lmon_tick(void)
 		return false;
 	}
 	if (semantic_serving_match(&semantic_serving.open, semantic_serving.root)
-		!= CLUSTER_NORMAL_STOP_READY)
+		!= CLUSTER_NORMAL_STOP_READY) {
+		if (SemanticServingReady->pending_open.record_generation)
+			semantic_serving_publish(NULL, NULL);
 		return false;
+	}
 	semantic_serving.polling = true;
 	result = cluster_control_root_v3_serving_poll(&semantic_serving.open, semantic_serving.root,
 												  &token);
+	if (result == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT && cluster_node_id == 0
+		&& !SemanticServingReady->pending_open.record_generation
+		&& semantic_serving_cut_read(&after) && !memcmp(&cut, &after, sizeof(cut)))
+		semantic_serving_publish(&cut, NULL);
 	if (result == CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE
 		|| result == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT
 		|| result == CLUSTER_CONTROL_ROOT_STALE_TOKEN
@@ -15351,6 +15399,8 @@ semantic_serving_lmon_tick(void)
 		semantic_serving_publish(&cut, &token);
 		return false;
 	}
+	if (SemanticServingReady->pending_open.record_generation)
+		semantic_serving_publish(NULL, NULL);
 	cluster_control_root_v3_serving_cancel();
 	semantic_serving.failed = true;
 	ereport(
@@ -15732,6 +15782,7 @@ normal_start_recovered_service_binding_current(const ClusterSemanticActivationRe
 		|| memcmp(&tx.checkpoint, &observed, sizeof(observed)) != 0
 		|| !cluster_recovery_ctrc_result_observe_accepted_v1(&ctrc)
 		|| ctrc.result.state != CLUSTER_RECOVERY_CTRC_RESULT_COMPLETE
+		|| ctrc.service_generation == 0 || ctrc.service_generation != ctrc.result.result_generation
 		|| memcmp(&ctrc.checkpoint, &observed, sizeof(observed)) != 0
 		|| memcmp(ctrc.result.input_root_sha256, tx.result.input_root_sha256, 32) != 0
 		|| observed.slot_generation == 0 || observed.slot_generation == UINT64_MAX

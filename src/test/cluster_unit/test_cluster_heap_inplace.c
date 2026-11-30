@@ -361,8 +361,9 @@ cluster_current_mx_authorize(Relation relation, Buffer buffer, HeapTuple tuple, 
 							 ClusterCurrentTupleAction action, LockTupleMode mode, bool update,
 							 LockWaitPolicy policy, bool wait, bool follow,
 							 ClusterCurrentMxHeapResult *result,
-							 ClusterCurrentMxOperationState *operation)
+							 ClusterCurrentMxOperationState *operation, Buffer *vmbuffer)
 {
+	UT_ASSERT(vmbuffer == NULL);
 	UT_ASSERT(content_locked);
 	return CCMH_NOT_APPLICABLE;
 }

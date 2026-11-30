@@ -38,6 +38,9 @@
 #endif
 
 UT_DEFINE_GLOBALS();
+volatile uint32 CritSectionCount;
+bool cluster_trace_normal_stop;
+
 
 int cluster_gcs_reply_timeout_ms = 3000;
 static TimestampTz ut_now = INT64CONST(1000000);

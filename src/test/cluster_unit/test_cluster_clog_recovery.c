@@ -44,6 +44,77 @@ static VariableCacheData fixture_variable_cache;
 VariableCache ShmemVariableCache = &fixture_variable_cache;
 #endif
 
+#ifdef TEST_CLUSTER_CLOG_RECOVERY_STANDALONE
+/* The original FULL suite uses raw pages and a cluster-independent CLOG
+ * namespace, as in test_cluster_xid_native_clog.c. The managed-mode
+ * refusal below exercises the same original rmgr entry with that mode on. */
+bool cluster_enabled;
+bool IsPostmasterEnvironment;
+PGPROC *MyProc;
+ProcessingMode Mode = NormalProcessing;
+
+bool
+RecoveryInProgress(void)
+{
+	return InRecovery;
+}
+
+const PgracInitdbRecoveryContext *
+cluster_wal_thread_initdb_recovery_context(void)
+{
+	return NULL;
+}
+
+ClusterControlNativeModeV2
+cluster_control_native_files_mode_v2(void)
+{
+	return CLUSTER_NATIVE_FILES_UNKNOWN_V2;
+}
+
+bool
+cluster_control_native_files_info_v2(ClusterControlNativeTableInfoV2 *out)
+{
+	return false;
+}
+
+#include "test_cluster_native_files_unavailable.h"
+
+bool
+cluster_control_native_file_acquire_v2(const ClusterControlFileKeyV2 *key,
+									  ClusterControlNativeFileBorrowV2 *borrow)
+{
+	return false;
+}
+
+uint64
+GetSystemIdentifier(void)
+{
+	abort();
+}
+
+TimeLineID
+GetWALInsertionTimeLine(void)
+{
+	abort();
+}
+
+void *
+palloc0(Size size)
+{
+	void *memory = calloc(1, size);
+
+	if (memory == NULL)
+		abort();
+	return memory;
+}
+
+void
+pfree(void *memory)
+{
+	free(memory);
+}
+#endif
+
 bool cluster_shared_config = true;
 int cluster_node_id = 0;
 char *cluster_shared_data_dir;
@@ -1840,6 +1911,45 @@ native_held_base_constructor_error_and_later_refusals_keep_custody_sticky(void)
 #include "test_cluster_clog_native_full_truncate_sync.inc"
 #include "test_cluster_clog_native_record_owner.inc"
 
+#ifdef TEST_CLUSTER_CLOG_RECOVERY_STANDALONE
+UT_TEST(managed_mode_rejects_raw_full_birth_before_writing)
+{
+	XLogReaderState reader = {0};
+	DecodedXLogRecord decoded = {0};
+	xl_clog_zeropage_full image = {1, 0, (UINT64_C(7) << 32) | CLOG_XACTS_PER_PAGE};
+	volatile bool caught = false;
+	unsigned before;
+
+	birth_reset();
+	reader.record = &decoded;
+	reader.ReadRecPtr = 64;
+	reader.EndRecPtr = 128;
+	decoded.header.xl_rmid = RM_CLOG_ID;
+	decoded.header.xl_info = CLOG_ZEROPAGE_FULL;
+	decoded.max_block_id = -1;
+	decoded.main_data = (char *)&image;
+	decoded.main_data_len = sizeof(image);
+	before = writes;
+	cluster_enabled = true;
+	expect_error = true;
+	PG_TRY();
+	{
+		clog_redo(&reader);
+	}
+	PG_CATCH();
+	{
+		caught = true;
+	}
+	PG_END_TRY();
+	expect_error = false;
+	cluster_enabled = false;
+	UT_ASSERT(caught);
+	UT_ASSERT_EQ(writes, before);
+	UT_ASSERT_EQ(birth_wal.begins | birth_wal.inserts, 0);
+	fixture_idle();
+}
+#endif
+
 int
 main(void)
 {
@@ -2019,7 +2129,12 @@ main(void)
 		UT_RUN(terminal_residency_preconditions_and_entered_failures_keep_polarity);
 		goto mutation_done;
 	}
+#ifdef TEST_CLUSTER_CLOG_RECOVERY_STANDALONE
+	UT_PLAN(135);
+	UT_RUN(managed_mode_rejects_raw_full_birth_before_writing);
+#else
 	UT_PLAN(134);
+#endif
 	UT_RUN(terminal_residency_keeps_only_untouched_native_full_input);
 	UT_RUN(terminal_residency_never_hides_changed_physical_terminal_bits);
 	UT_RUN(terminal_residency_complete_tree_does_not_restore_target_birth);

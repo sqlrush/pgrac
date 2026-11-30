@@ -150,6 +150,14 @@ ConditionalLockBufferForCleanup(Buffer buf)
 	return fixture_cleanup;
 }
 
+bool
+IsBufferCleanupOK(Buffer buf)
+{
+	UT_ASSERT_EQ(fixture_locks, 1);
+	UT_ASSERT_EQ(fixture_pins, 1);
+	return fixture_cleanup;
+}
+
 void
 LockBuffer(Buffer buf, int mode)
 {
@@ -254,21 +262,31 @@ lazy_vacuum(LVRelState *vacrel)
 	vacrel->dead_items->num_items = 0;
 }
 
-static void
-lazy_vacuum_heap_page(LVRelState *vacrel, BlockNumber block, Buffer buf, int offset, Buffer vm)
+static int
+lazy_vacuum_heap_page(LVRelState *vacrel, BlockNumber block, Buffer buf, int offset, Buffer *vm,
+					  bool cleanup_lock)
 {
 	(void)block;
 	(void)buf;
-	(void)offset;
-	(void)vm;
+	UT_ASSERT(cleanup_lock);
+	UT_ASSERT_NOT_NULL(vm);
 	fixture_consumed_dead += vacrel->dead_items->num_items;
 	if (fixture_vacuum_change)
 		ItemIdSetUnused(PageGetItemId(BufferGetPage(buf), 3));
+	return offset + vacrel->dead_items->num_items;
+}
+
+/* These shared-MX scenarios contain no qualified empty-page publisher. */
+static void
+lazy_publish_shared_empty(LVRelState *vacrel, Buffer buf, BlockNumber block,
+						  Buffer *vm, bool cleanup_lock)
+{
+	abort();
 }
 
 static void
 lazy_clear_visibility_versioned(Relation rel, const ClusterSpaceIdentity *identity, Buffer buf,
-								BlockNumber block, Buffer vm)
+								BlockNumber block, Buffer *vm)
 {
 	(void)rel;
 	(void)identity;

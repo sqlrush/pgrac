@@ -40,6 +40,9 @@ ClusterGrdEntryResult cluster_grd_promote_remote_grant_mode_exact(
 	const ClusterResId *resid, const ClusterGrdHolderId *holder, LOCKMODE mode);
 void cluster_ges_hw_grant_abandon(ClusterGesHwGrant *grant);
 
+volatile uint32 CritSectionCount;
+bool cluster_trace_control_config;
+
 static bool serving_allowed = true;
 static LOCALLOCK native_lock;
 static PGPROC native_proc;

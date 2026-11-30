@@ -37,6 +37,7 @@
 #include "storage/proc.h"
 #include "utils/rel.h"
 #include "unit_test.h"
+#include "test_cluster_target_ready_fixture.h"
 
 UT_DEFINE_GLOBALS();
 bool cluster_enabled = true, cluster_shared_config = true;

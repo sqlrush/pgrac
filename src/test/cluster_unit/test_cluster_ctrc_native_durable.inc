@@ -29,7 +29,7 @@ cluster_recovery_stamp_durable_v1(const ClusterRecoveryStampHandleV1 *handle)
 	UT_ASSERT(ctrc_page_fd_live && !ctrc_page_fd_invalid && native_insert_page_held());
 	UT_ASSERT_EQ(ctrc_page_fd_closes, 0); UT_ASSERT_EQ(CritSectionCount, 0);
 	UT_ASSERT_EQ(native_install_syncs, 1); UT_ASSERT_EQ(ctrc_read_native_reads, 20);
-	UT_ASSERT(inputs_pin_held && ctrc_set_held == 2);
+	UT_ASSERT(native_fpi_recovery_pins_held());
 	UT_ASSERT_EQ(native_fpi_region.thread_replay[handle->key.target_thread].stamp.phase,
 		CLUSTER_RECOVERY_STAMP_INSERTED);
 	if (native_durable_fault == 100) return false;
@@ -79,7 +79,7 @@ native_durable_retained(void)
 	ClusterRecoveryStampCaptureV1 capture;
 	uint16 thread = native_stamp_source.selected.source.claim.identity.origin_thread_id;
 
-	UT_ASSERT(inputs_pin_held && ctrc_set_held == 2 && native_insert_page_held());
+	UT_ASSERT(native_fpi_recovery_pins_held() && native_insert_page_held());
 	UT_ASSERT(native_fpi_region.thread_replay[thread].stamp.phase == CLUSTER_RECOVERY_STAMP_INSERTED
 		|| native_fpi_region.thread_replay[thread].stamp.phase == CLUSTER_RECOVERY_STAMP_DURABLE);
 	UT_ASSERT(native_fpi_allocation == NULL);

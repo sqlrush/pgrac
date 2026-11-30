@@ -3216,6 +3216,12 @@ UT_TEST(test_ctrc_release_overlap_progress_is_event_driven_without_xcur_churn)
  * caller-owned pin and semantic admission is then released explicitly. */
 UT_TEST(test_ctrc_cleaner_resource_x_not_ready_is_a_clean_retry)
 {
+	/* The two ITL current checks record their result before the same cleanup. */
+	static const char *const observed_refusals[] = {
+		"if (!ctrc_cleaner_observation_guard(ClusterLockBufferExclusiveRetryAware(buffer), \"itl.first_current\")) {\n",
+		"if (!ctrc_cleaner_observation_guard(ClusterLockBufferExclusiveRetryAware(buffer), \"itl.second_current\")) {\n"
+	};
+
 	UT_ASSERT(
 		source_file_contains("src/include/storage/bufmgr.h",
 							 "extern bool ClusterLockBufferExclusiveRetryAware(Buffer buffer);"));
@@ -3239,7 +3245,7 @@ UT_TEST(test_ctrc_cleaner_resource_x_not_ready_is_a_clean_retry)
 										 "\t\tcluster_semantic_activation_leave(&admission);\n"
 										 "\t\treturn false;\n"
 										 "\t}"),
-				 4);
+				 2);
 	UT_ASSERT_EQ(source_file_occurrences("src/backend/cluster/cluster_terminal_ref_census.c",
 										 "if (!ClusterLockBufferExclusiveRetryAware(buffer)) {\n"
 										 "\t\t\tReleaseBuffer(buffer);\n"
@@ -3247,6 +3253,13 @@ UT_TEST(test_ctrc_cleaner_resource_x_not_ready_is_a_clean_retry)
 										 "\t\t\treturn false;\n"
 										 "\t\t}"),
 				 1);
+	for (unsigned i = 0; i < lengthof(observed_refusals); i++) {
+		char refusal[256];
+
+		snprintf(refusal, sizeof(refusal), "%s\t\tReleaseBuffer(buffer);\n"
+				 "\t\tcluster_semantic_activation_leave(&admission);\n\t\treturn false;\n\t}", observed_refusals[i]);
+		UT_ASSERT_EQ(source_file_occurrences("src/backend/cluster/cluster_terminal_ref_census.c", refusal), 1);
+	}
 }
 
 /* MXA-T29: inter-key global gaps do not affect the exact local 1..N range;

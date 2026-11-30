@@ -42,6 +42,7 @@
 #include "utils/rel.h"
 #include "utils/syscache.h"
 #include "unit_test.h"
+#include "test_cluster_target_ready_fixture.h"
 #include "../../backend/cluster/cluster_sequence_shmem.c"
 
 UT_DEFINE_GLOBALS();
@@ -54,7 +55,7 @@ bool cluster_recmerge_window_active, cluster_recmerge_apply_foreign;
 uint64 cluster_recmerge_window_scn, cluster_recmerge_window_own_lsn;
 bool IsUnderPostmaster;
 Oid MyDatabaseId = 5;
-BackendType MyBackendType;
+BackendType MyBackendType = B_BACKEND;
 int cluster_sequence_refill_timeout_ms = 1000;
 sigjmp_buf *PG_exception_stack;
 ErrorContextCallback *error_context_stack;

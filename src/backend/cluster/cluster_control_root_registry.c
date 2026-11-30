@@ -3,6 +3,7 @@
 #include "cluster_control_root_registry_private.h"
 #include "cluster/cluster_cf_enqueue.h"
 #include "port/pg_crc32c.h"
+#include "../../common/sha2_int.h"
 #include "common/cluster_recovery_reservations.h"
 #include "catalog/catversion.h"
 
@@ -127,6 +128,44 @@ cluster_control_root_registry_decode_v4(const uint8 *bytes, Size length,
 	free(scratch);
 	return ok;
 }
+bool
+cluster_control_root_registry_file_token_v4(const uint8 *bytes, Size length,
+	const uint8 storage[16], uint64 system, ClusterControlRootFileToken *out)
+{
+	ClusterControlRootFileToken token = {0};
+	ControlRootImage *scratch;
+	pg_sha256_ctx hash;
+	bool valid;
+
+	if (!bytes || length != CLUSTER_RECOVERY_CONTROL_ROOT_FILE_BYTES || !storage || !system
+		|| !out || overlaps(bytes, length, out, sizeof(*out))
+		|| overlaps(storage, 16, out, sizeof(*out)))
+		return false;
+	scratch = malloc(sizeof(*scratch));
+	if (!scratch)
+		return false;
+	valid = decode(bytes, length, system, storage, scratch);
+	if (valid) {
+		memcpy(token.authority_uuid, scratch->header.authority_uuid, sizeof(token.authority_uuid));
+		token.file_txn_seq = scratch->header.file_txn_seq;
+		token.body_crc32c = scratch->header.body_crc32c;
+		/* decode validates the physical header before using normalized scratch. */
+		token.header_crc32c = get_le(bytes, CLUSTER_RECOVERY_CONTROL_ROOT_HEADER_BYTES - 4, 4);
+		token.activation_state = scratch->header.activation_state;
+		token.format_version = CLUSTER_RECOVERY_CONTROL_ROOT_HEADER_VERSION;
+		token.record_count = CLUSTER_CONTROL_ROOT_RECORD_COUNT;
+		token.system_identifier = system;
+	}
+	free(scratch);
+	if (!valid)
+		return false;
+	pg_sha256_init(&hash);
+	pg_sha256_update(&hash, bytes, length);
+	pg_sha256_final(&hash, token.image_sha256);
+	*out = token;
+	return true;
+}
+
 static bool reference_matches(const ClusterRecoveryRegistryV2 *r, const uint8 ref[128])
 {
 	uint8 *bytes, expected[128];

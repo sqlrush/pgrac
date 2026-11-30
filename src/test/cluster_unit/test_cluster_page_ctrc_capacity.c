@@ -152,6 +152,16 @@ uint64 cluster_grd_redeclare_generation(void) { return 11; }
 #include "../../backend/cluster/cluster_control_request.c"
 #include "../../backend/cluster/cluster_lock_owner.c"
 #include "../../backend/cluster/cluster_wal_retention.c"
+/* This fixture holds an independent read pin with no input job. */
+bool
+cluster_wal_inputs_job_pin_matches_v1(ClusterWalInputsJobV1 *job pg_attribute_unused(),
+									  ClusterWalReadPinV1 *pin pg_attribute_unused(),
+									  uint64 generation pg_attribute_unused(),
+									  bool owner_cleanup pg_attribute_unused())
+{
+	abort();
+}
+
 static ControlRequestShared native_requests;
 static ClusterLockOwner native_owner;
 static PGAlignedBlock native_pin_storage;

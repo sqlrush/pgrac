@@ -157,6 +157,20 @@ gcs_block_resource_x_stage_ready_tag(const BufferTag *tag)
 	UT_ASSERT(leaves > 0);
 }
 
+/* These routing cases deliver image/grant frames, not a consumed notice.
+ * Actual notice consumption runs in the native read-settlement fixtures. */
+ResourceXApplyResult
+cluster_pcm_lock_resource_x_requester_acquire_read_consumed_exact(
+	const ResourceXDecodedFrame *notice pg_attribute_unused(),
+	int32 authenticated_master pg_attribute_unused(),
+	uint32 authenticated_ingress pg_attribute_unused(),
+	int32 current_master pg_attribute_unused(), uint32 master_ingress pg_attribute_unused(),
+	uint64 r4_generation pg_attribute_unused())
+{
+	UT_ASSERT(false); /* Never turn an unexpected completion into a grant. */
+	return RESOURCE_X_APPLY_INVALID;
+}
+
 ResourceXApplyResult
 cluster_pcm_lock_resource_x_requester_join_current_exact(const ResourceXDecodedFrame *frame,
 														 int32 source, uint32 source_ingress,
@@ -2095,6 +2109,13 @@ UT_TEST(test_actual_dispatch_reobserves_request_assert_and_follower)
 	scenario = 0;
 }
 
+/* This peer preflight samples the local cut before the capacity check. */
+static uint64
+fixture_membership_cut_generation(void)
+{
+	return 84;
+}
+
 static ResourceXApplyResult
 run_actual_preflight_peer(unsigned *waits)
 {
@@ -2108,16 +2129,20 @@ run_actual_preflight_peer(unsigned *waits)
 	int32 master_node = master;
 	uint32 master_ingress_connection_generation = 61;
 	bool requester_ready = true, master_ready = true, preflight_current = false;
+	uint64 capacity_membership_generation = 0;
 	ClusterSemanticResourceXPeerOpenResult peer_open_result;
 	ResourceXApplyResult result = RESOURCE_X_APPLY_BAD_STATE;
 
 	*waits = 0;
 	for (unsigned sample = 0; sample < 2; sample++) {
+#define cluster_membership_cut_generation fixture_membership_cut_generation
 #include "test_cluster_resource_x_preflight_peer.inc"
+#undef cluster_membership_cut_generation
 		(*waits)++;
 		/* Supply the next independent peer sample, never a grant. */
 		peer_observation_gap = CLUSTER_SEMANTIC_RESOURCE_X_PEER_OPEN_NOT_CHECKED;
 	}
+	UT_ASSERT_EQ(capacity_membership_generation, preflight_current ? 84 : 0);
 	return preflight_current ? RESOURCE_X_APPLY_APPLIED : result;
 }
 

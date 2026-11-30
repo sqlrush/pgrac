@@ -394,6 +394,14 @@ XLogFlush(XLogRecPtr lsn pg_attribute_unused())
 	wal_flushes++;
 }
 void
+XLogEnsureRecordSpace(int max_block_id, int ndatas)
+{
+	UT_ASSERT_EQ(CritSectionCount, 0);
+	UT_ASSERT_EQ(max_block_id, 0);
+	UT_ASSERT_EQ(ndatas, 2);
+}
+
+void
 XLogBeginInsert(void)
 {
 	insert_length = 0;

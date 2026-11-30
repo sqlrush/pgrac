@@ -27,8 +27,11 @@
 #undef printf
 
 #include "unit_test.h"
+#include "test_cluster_target_ready_fixture.h"
 
 UT_DEFINE_GLOBALS();
+BackendType MyBackendType = B_BACKEND;
+bool cluster_shared_config = true;
 
 #define TEST_NATIVE_READ_MAX 4
 #define TEST_NATIVE_MEMBER_MAX 257

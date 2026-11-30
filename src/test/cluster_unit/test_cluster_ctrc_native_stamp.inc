@@ -172,7 +172,7 @@ UT_TEST(test_native_stamp_admits_each_original_source_without_rr)
 		UT_ASSERT_EQ(cluster_recovery_stamp_poll_v1(&capture), CLUSTER_RECOVERY_STAMP_PENDING);
 		UT_ASSERT(cluster_recovery_stamp_cancel_v1(&handle));
 		UT_ASSERT_EQ(test_tx_ir_grants, grants); UT_ASSERT_EQ(test_tx_ir_releases, releases);
-		UT_ASSERT(inputs_pin_held && ctrc_set_held == 2); native_fpi_finish(&f);
+		UT_ASSERT(native_fpi_recovery_pins_held()); native_fpi_finish(&f);
 	}
 }
 
@@ -206,7 +206,7 @@ UT_TEST(test_native_stamp_refuses_unaccepted_or_wrong_original_owner)
 		native_stamp_empty(&f);
 		ShutdownRequestPending = false; CritSectionCount = 0; MyBackendType = B_STARTUP;
 		IsUnderPostmaster = true; inputs_native_recovery = false;
-		UT_ASSERT(inputs_pin_held && ctrc_set_held == 2); native_fpi_finish(&f);
+		UT_ASSERT(native_fpi_recovery_pins_held()); native_fpi_finish(&f);
 	}
 }
 
@@ -242,7 +242,7 @@ UT_TEST(test_native_stamp_rechecks_inputs_after_installed_writer_callback)
 		PG_CATCH(); { caught = true; } PG_END_TRY();
 		if (!prior_failed && ut_current_failed) printf("# installed-writer drift fault=%u\n", fault);
 		UT_ASSERT_EQ(caught, fault >= 11);
-		if (fault != 10) UT_ASSERT(inputs_pin_held && ctrc_set_held == 2);
+		if (fault != 10) UT_ASSERT(native_fpi_recovery_pins_held());
 		native_fpi_finish(&f);
 	}
 }
@@ -260,7 +260,7 @@ UT_TEST(test_native_stamp_failed_window_keeps_original_debt_and_owners)
 	UT_ASSERT(native_fpi_region.thread_replay[handle.key.target_thread].stamp.failed);
 	UT_ASSERT(cluster_recovery_stamp_capture_v1(&capture));
 	UT_ASSERT(cluster_recovery_stamp_poll_v1(&capture) != CLUSTER_RECOVERY_STAMP_COMPLETE);
-	UT_ASSERT(inputs_pin_held && ctrc_set_held == 2); native_fpi_finish(&f);
+	UT_ASSERT(native_fpi_recovery_pins_held()); native_fpi_finish(&f);
 }
 
 UT_TEST(test_native_stamp_uses_unchanged_critical_insertion_transitions)
@@ -279,5 +279,5 @@ UT_TEST(test_native_stamp_uses_unchanged_critical_insertion_transitions)
 	UT_ASSERT(cluster_recovery_stamp_fpi_inserted_current_v1(&handle, start, end));
 	UT_ASSERT(!cluster_recovery_stamp_cancel_v1(&handle));
 	UT_ASSERT_EQ(native_fpi_region.thread_replay[handle.key.target_thread].stamp.phase, CLUSTER_RECOVERY_STAMP_INSERTED);
-	UT_ASSERT(inputs_pin_held && ctrc_set_held == 2); native_fpi_finish(&f);
+	UT_ASSERT(native_fpi_recovery_pins_held()); native_fpi_finish(&f);
 }

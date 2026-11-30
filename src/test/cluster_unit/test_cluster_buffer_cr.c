@@ -68,6 +68,9 @@ ClusterConf *ClusterConfShmem;
 static ClusterConf pcm_conf;
 sigjmp_buf *PG_exception_stack;
 ErrorContextCallback *error_context_stack;
+volatile uint32 CritSectionCount;
+static ClusterPcmOwnEntry failed_read_owners[64];
+ClusterPcmOwnEntry *ClusterPcmOwnArray = failed_read_owners;
 
 static BufferDescPadded descriptors[64];
 static LWLockPadded mapping_locks[BUFFER_MAPPING_LWLOCK_OFFSET + NUM_BUFFER_PARTITIONS];
@@ -168,9 +171,12 @@ extern ClusterBufferDrainResult cluster_bufmgr_discard_relation_v4(RelFileLocato
 /* Waiting is an explicit fixture boundary. The real caller must arrive
  * here with neither a target reference nor any buffer/mapping lock retained. */
 static void
-cluster_bufmgr_ko_read_wait(void)
+cluster_bufmgr_ko_read_wait(RelFileLocator locator, ForkNumber fork, BlockNumber block, uint64 revision)
 {
 	int id = BufTableLookup(&waiting_tag, BufTableHashCode(&waiting_tag));
+	UT_ASSERT(RelFileLocatorEquals(locator, BufTagGetRelFileLocator(&waiting_tag)));
+	UT_ASSERT_EQ(fork, waiting_tag.forkNum); UT_ASSERT_EQ(block, waiting_tag.blockNum);
+	UT_ASSERT(revision == 0 || revision < ko_revision); /* Absent or now-stale original sample. */
 	UT_ASSERT_EQ(lock_depth, 0);
 	UT_ASSERT_EQ(remembered_pins, 0);
 	UT_ASSERT_EQ(read_io_calls, 0);
@@ -273,6 +279,7 @@ static Buffer GetVictimBuffer(BufferAccessStrategy strategy, IOContext io_contex
 #define BUF_WRITTEN 0x01
 #define BUF_REUSABLE 0x02
 
+static bool InvalidateBufferCommitLocked(BufferDesc *, BufferTag *, uint32, LWLock *, uint32);
 static void InvalidateBufferCommitTailLocked(BufferDesc *, BufferTag *, uint32, LWLock *, uint32,
 											 uint8, bool);
 static void InvalidateBuffer(BufferDesc *buf);
@@ -506,7 +513,20 @@ cluster_bufmgr_pcm_read_image_last_pin(BufferDesc *buf)
 	UT_ASSERT(buf->pcm_state != (uint8) PCM_STATE_READ_IMAGE);
 }
 
+void
+ForEachLWLockHeldByMe(void (*callback)(LWLock *, LWLockMode, void *), void *context)
+{
+	if (lock_depth != 0) callback(BufferDescriptorGetContentLock(GetBufferDescriptor(0)), LW_EXCLUSIVE, context);
+}
+static void
+failed_read_snapshot(BufferDesc *buf, uint32 state, ClusterPcmOwnSnapshot *out)
+{
+	cluster_pcm_own_eviction_capture_locked(buf, out);
+	out->semantic_buf_state = state & CLUSTER_PCM_OWN_SEMANTIC_BUF_STATE_MASK;
+}
+#define cluster_pcm_own_snapshot_post_state_locked failed_read_snapshot
 #include "test_cluster_buffer_cr_pins.inc"
+#undef cluster_pcm_own_snapshot_post_state_locked
 
 #define REFCOUNT_ARRAY_ENTRIES 8
 static PrivateRefCountEntry PrivateRefCountArray[REFCOUNT_ARRAY_ENTRIES];

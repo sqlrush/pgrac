@@ -2327,7 +2327,7 @@ cluster_undo_block0_current_live_owner_reuse_exact(const ClusterUndoBlock0Logica
 		|| !cluster_undo_block0_generation_advance(expected, &successor_generation)
 		|| !current_reuse_successor_exact(successor_page, key, successor_generation.value))
 		return CLUSTER_UNDO_BLOCK0_IDENTITY_MISMATCH;
-	if (!current_live_owner_recovered_open_admitted())
+	if (!cluster_undo_retention_horizon_enabled || !current_live_owner_recovered_open_admitted())
 		return CLUSTER_UNDO_BLOCK0_AUTHORITY_DENIED;
 
 	memset(&admission, 0, sizeof(admission));
@@ -2425,7 +2425,8 @@ cluster_undo_block0_current_live_owner_reuse_exact(const ClusterUndoBlock0Logica
 					  : false;
 		if (!root_ok || !cluster_undo_block0_root_matches(&root, &final_root)
 			|| !cluster_semantic_activation_modifier_recheck(&admission, true)
-			|| cluster_undo_block0_current_recheck_exclusive(&guard) != CLUSTER_UNDO_BLOCK0_OK) {
+			|| cluster_undo_block0_current_recheck_exclusive(&guard) != CLUSTER_UNDO_BLOCK0_OK
+			|| !cluster_undo_retention_horizon_enabled) {
 			result = CLUSTER_UNDO_BLOCK0_AUTHORITY_DENIED;
 			goto reuse_done;
 		}
@@ -2492,13 +2493,16 @@ cluster_undo_block0_current_live_owner_recycle_exact(const ClusterUndoBlock0Logi
 	ClusterSemanticAdmissionResult admission_result;
 	ClusterUndoBlock0RecycleResult recycle_result = CLUSTER_UNDO_BLOCK0_RECYCLE_FAILED;
 	XLogRecPtr recycle_lsn;
+	bool already_recyclable;
 	bool root_ok;
 
-	if (key == NULL || !SCN_VALID(horizon)
+	if (key == NULL || !cluster_undo_retention_scn_is_finite(horizon)
 		|| (expected_epoch == 0 && cluster_conf_node_count() != 4)
 		|| cluster_epoch_get_current() != expected_epoch || timeout_ms <= 0 || cluster_node_id < 0
 		|| key->owner_instance != (uint8)(cluster_node_id + 1))
 		return CLUSTER_UNDO_BLOCK0_RECYCLE_FAILED;
+	if (!cluster_undo_retention_horizon_enabled)
+		return CLUSTER_UNDO_BLOCK0_RECYCLE_RETAINED;
 	if (!current_live_owner_recovered_open_admitted())
 		return CLUSTER_UNDO_BLOCK0_RECYCLE_FAILED;
 
@@ -2580,23 +2584,21 @@ cluster_undo_block0_current_live_owner_recycle_exact(const ClusterUndoBlock0Logi
 			recycle_result = CLUSTER_UNDO_BLOCK0_RECYCLE_RETAINED;
 			goto recycle_done;
 		}
-		if (current_reuse_page_identity(disk_block.data, key, observed.value, SEGMENT_RECYCLABLE)) {
-			if (memcmp(disk_block.data, resident_page, BLCKSZ) != 0)
-				cluster_undo_block0_flush_sync(&pin, disk_block.data, InvalidXLogRecPtr, false);
-			recycle_result = CLUSTER_UNDO_BLOCK0_RECYCLE_ALREADY;
-			goto recycle_done;
-		}
-		if (!current_reuse_page_identity(disk_block.data, key, observed.value, SEGMENT_COMMITTED)) {
-			recycle_result = CLUSTER_UNDO_BLOCK0_RECYCLE_NOT_COMMITTED;
-			goto recycle_done;
-		}
-		if (!cluster_undo_segment_recyclable_for_mode(disk, horizon, cluster_peer_mode_enabled())) {
-			recycle_result = CLUSTER_UNDO_BLOCK0_RECYCLE_RETAINED;
-			goto recycle_done;
+		already_recyclable =
+			current_reuse_page_identity(disk_block.data, key, observed.value, SEGMENT_RECYCLABLE);
+		if (!already_recyclable) {
+			if (!current_reuse_page_identity(disk_block.data, key, observed.value,
+											 SEGMENT_COMMITTED)) {
+				recycle_result = CLUSTER_UNDO_BLOCK0_RECYCLE_NOT_COMMITTED;
+				goto recycle_done;
+			}
+			if (!cluster_undo_segment_recyclable_for_mode(disk, horizon,
+														  cluster_peer_mode_enabled())) {
+				recycle_result = CLUSTER_UNDO_BLOCK0_RECYCLE_RETAINED;
+				goto recycle_done;
+			}
 		}
 
-		memcpy(successor_block.data, disk_block.data, BLCKSZ);
-		successor->segment_state = SEGMENT_RECYCLABLE;
 		memset(&final_root, 0, sizeof(final_root));
 		root_ok = admission.side == CLUSTER_SEMANTIC_SOURCE_SIDE
 					  ? cluster_semantic_activation_resolve_shared_undo_root_live_owner_source(
@@ -2613,6 +2615,21 @@ cluster_undo_block0_current_live_owner_recycle_exact(const ClusterUndoBlock0Logi
 			|| cluster_undo_block0_current_recheck_exclusive(&guard) != CLUSTER_UNDO_BLOCK0_OK)
 			goto recycle_done;
 
+		/* A resident repair publishes a recyclable image too. Apply the same
+		 * final authority and retention checks before either publication. */
+		if (!cluster_undo_retention_horizon_enabled) {
+			recycle_result = CLUSTER_UNDO_BLOCK0_RECYCLE_RETAINED;
+			goto recycle_done;
+		}
+		if (already_recyclable) {
+			if (memcmp(disk_block.data, resident_page, BLCKSZ) != 0)
+				cluster_undo_block0_flush_sync(&pin, disk_block.data, InvalidXLogRecPtr, false);
+			recycle_result = CLUSTER_UNDO_BLOCK0_RECYCLE_ALREADY;
+			goto recycle_done;
+		}
+
+		memcpy(successor_block.data, disk_block.data, BLCKSZ);
+		successor->segment_state = SEGMENT_RECYCLABLE;
 		recycle_lsn = cluster_undo_emit_segment_recycle(key->owner_instance, key->segment_id,
 														observed.value, (uint8)SEGMENT_COMMITTED,
 														(uint8)SEGMENT_RECYCLABLE);

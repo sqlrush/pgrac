@@ -89,6 +89,15 @@ ExceptionalCondition(const char *condition_name, const char *file_name, int line
 
 #include "test_cluster_recovery_merge_seal_boundary.h"
 
+#ifndef TEST_CLUSTER_CONFIRM_OWNER_BRIDGE
+/* This isolated merge plan never initiates a Startup debt transfer. */
+bool
+ClusterColdRecoveryDebtCollectingV2(const ClusterRecoveryDebtTransferV2 *transfer)
+{
+	abort();
+}
+#endif
+
 #include "test_cluster_recovery_merge_cold_fixture.h"
 
 /* A refusal leaves no plan.  The preflight's own refusals release every

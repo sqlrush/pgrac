@@ -1,11 +1,25 @@
 /* A released/replaced recovery claim cannot serialize the remaining service.
  * Exercise the original EOR/finish boundaries and original accepted results. */
+/* Sample the same two generations consumed by recovered OPEN. */
+static void
+claim_service_check_generation(bool finished)
+{
+	ClusterRecoveryCtrcResultObservationV1 observed;
+
+	serving_actor();
+	UT_ASSERT(cluster_recovery_ctrc_result_observe_accepted_v1(&observed));
+	UT_ASSERT(observed.result.result_generation != 0);
+	UT_ASSERT_EQ(observed.service_generation, finished ? observed.result.result_generation : 0);
+	startup_actor();
+}
+
 static void claim_service_accept_on_third_poll(void)
 {
 	UT_ASSERT(claim_held);
 	UT_ASSERT_EQ(claim_arbitrations, 0);
 	UT_ASSERT_EQ(claim_releases, 0);
 	ctrc_handoff_accept_on_third_poll();
+	if (tx_waits == 3) claim_service_check_generation(false);
 }
 
 UT_TEST(test_original_recovered_claim_spans_eor_pending_service_and_handoff)
@@ -25,6 +39,7 @@ UT_TEST(test_original_recovered_claim_spans_eor_pending_service_and_handoff)
 	ctrc_wait_step = claim_service_accept_on_third_poll;
 	actual_startup_finish_tx(&info);
 	UT_ASSERT_EQ(tx_waits, 3);
+	claim_service_check_generation(true);
 	UT_ASSERT(!claim_held);
 	UT_ASSERT_EQ(claim_arbitrations, 1);
 	UT_ASSERT_EQ(claim_releases, 1);
@@ -111,6 +126,7 @@ UT_TEST(test_claim_release_failure_never_returns_startup_success)
 	UT_ASSERT(claim_held);
 	UT_ASSERT_EQ(claim_releases, 0);
 	UT_ASSERT_EQ(claim_arbitrations, 1);
+	claim_service_check_generation(false);
 	UT_ASSERT_EQ(input_destroys, tx_wait_destroy_base + 1);
 	UT_ASSERT(info.cluster_tx_start == NULL && info.cluster_cold_inputs == NULL);
 }

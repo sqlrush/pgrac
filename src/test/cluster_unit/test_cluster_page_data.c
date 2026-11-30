@@ -12,8 +12,10 @@
 #include "catalog/pg_control.h"
 #include "catalog/pg_tablespace_d.h"
 #include "cluster/cluster_block_apply.h"
+#include "cluster/cluster_block_io_trace.h"
 #include "cluster/cluster_epoch.h"
 #include "cluster/cluster_guc.h"
+#include "cluster/cluster_inject.h"
 #include "cluster/cluster_mode.h"
 #include "cluster/cluster_page_data.h"
 #include "cluster/cluster_pi_write.h"
@@ -53,6 +55,30 @@ volatile uint32 CritSectionCount, InterruptHoldoffCount;
 int cluster_node_id = 0, NBuffers = 2, NLocBuffer;
 bool cluster_enabled = true, cluster_shared_config = true, cluster_shared_catalog = true;
 bool cluster_smart_fusion, cluster_past_image;
+bool cluster_trace_block_io;
+/* This physical-write fixture has no armed diagnostic/injection owner.
+ * Preserve the complete write body and its call sites; these explicit OFF
+ * leaves do not qualify trace-ON capture or injection scheduling. */
+bool
+cluster_injection_is_armed(const char *name)
+{
+	UT_ASSERT(name != NULL);
+	return false;
+}
+
+void
+cluster_block_io_trace_note(BufferTag tag, const char *event, uint64 version,
+	uint64 sequence, uint32 holders)
+{
+	UT_ASSERT(!cluster_trace_block_io);
+}
+
+void
+cluster_block_io_trace_write(BufferDesc *buf, const char *bytes)
+{
+	UT_ASSERT(!cluster_trace_block_io);
+}
+
 #ifndef PGRAC_TEST_REAL_PI_WRITEBACK
 uint32
 cluster_ic_local_capability_word(void)
@@ -491,6 +517,7 @@ static bool cluster_pcm_x_finish_retain_flush_error_context_pushed;
 static ErrorContextCallback *cluster_pcm_x_finish_retain_flush_error_context_previous;
 #ifdef ENABLE_INJECTION
 static bool cluster_pcm_x_finish_retain_flush_fault_active;
+#undef CLUSTER_INJECTION_POINT
 #define CLUSTER_INJECTION_POINT(name) ((void)0)
 #define cluster_injection_should_skip(name) false
 #endif
@@ -550,6 +577,25 @@ RecoveryInProgress(void)
 {
 	return false;
 }
+#ifndef PGRAC_TEST_REAL_PI_WRITEBACK
+/* Normal-start classification is an explicit input of these DATA fixtures.
+ * They run on the ordinary target OPEN path unless a case closes the gate;
+ * the writeback fixture supplies its own controllable classification. */
+static ClusterNormalStartState page_data_start_state = CLUSTER_NORMAL_START_TARGET_READY;
+static bool page_data_recovered_open = true;
+
+ClusterNormalStartState
+cluster_semantic_normal_start_state(void)
+{
+	return page_data_start_state;
+}
+
+bool
+cluster_semantic_activation_recovered_open_current(void)
+{
+	return page_data_recovered_open;
+}
+#endif
 bool cluster_recmerge_window_active;
 bool cluster_recmerge_apply_foreign;
 uint64 cluster_recmerge_window_scn, cluster_recmerge_window_own_lsn;
@@ -1562,6 +1608,37 @@ ordinary_flush_attempt_tracks_actual_data_submission(void)
 	FlushBufferWithAttempt(buf, &relation, IOOBJECT_RELATION, IOCONTEXT_NORMAL, &attempted);
 	UT_ASSERT(!attempted); /* An already clean page contributes no new write. */
 	UT_ASSERT_EQ(writes, 1);
+	locks[0] = locks[1] = false;
+	pins[1] = 0;
+	clean();
+}
+
+/* An existing-other start keeps the ordinary flush closed until its recovered
+ * OPEN cut is current.  A closed gate starts no I/O and leaves the page dirty. */
+static void
+ordinary_flush_stays_closed_until_recovered_open(void)
+{
+	BufferDesc *buf;
+	volatile bool attempted = false;
+
+	reset();
+	buf = &descriptors[1].bufferdesc;
+	pins[1] = 1;
+	locks[0] = locks[1] = true;
+	page_data_start_state = CLUSTER_NORMAL_START_EXISTING_OTHER;
+	page_data_recovered_open = false;
+	FlushBufferWithAttempt(buf, &relation, IOOBJECT_RELATION, IOCONTEXT_NORMAL, &attempted);
+	UT_ASSERT(!attempted);
+	UT_ASSERT(pg_atomic_read_u32(&buf->state) & BM_DIRTY);
+	UT_ASSERT_EQ(pg_atomic_read_u32(&buf->state) & BM_IO_IN_PROGRESS, 0);
+	UT_ASSERT_EQ(writes + wal_flushes + syncs, 0);
+	page_data_recovered_open = true;
+	FlushBufferWithAttempt(buf, &relation, IOOBJECT_RELATION, IOCONTEXT_NORMAL, &attempted);
+	UT_ASSERT(attempted);
+	UT_ASSERT_EQ(writes, 1);
+	UT_ASSERT_EQ(wal_flushes, 1);
+	UT_ASSERT_EQ(pg_atomic_read_u32(&buf->state) & (BM_DIRTY | BM_IO_IN_PROGRESS), 0);
+	page_data_start_state = CLUSTER_NORMAL_START_TARGET_READY;
 	locks[0] = locks[1] = false;
 	pins[1] = 0;
 	clean();
@@ -5734,7 +5811,7 @@ int
 main(void)
 {
 #ifndef PGRAC_TEST_REAL_PI_WRITEBACK
-	UT_PLAN(88);
+	UT_PLAN(89);
 	UT_RUN(receipt_rebuild_closed_identity_refuses_before_observation);
 	UT_RUN(receipt_rebuild_owns_allocation_and_publication);
 	UT_RUN(receipt_rebuild_allocation_error_releases_only_its_call);
@@ -5744,6 +5821,7 @@ main(void)
 	UT_RUN(receipt_allocation_error_ends_call_without_output);
 	UT_RUN(receipt_cleanup_error_keeps_unknown_call_owned);
 	UT_RUN(ordinary_flush_attempt_tracks_actual_data_submission);
+	UT_RUN(ordinary_flush_stays_closed_until_recovered_open);
 	UT_RUN(structural_remote_ack_import_binds_original_inputs_and_cut);
 	UT_RUN(structural_remote_ack_refuses_transport_input_and_collector_drift);
 	UT_RUN(structural_remote_notice_uses_actual_plan_and_peer_physical_owner);

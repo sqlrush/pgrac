@@ -18,6 +18,30 @@ static uint8 before_pair[2 * CLUSTER_RECOVERY_CONTROL_ROOT_FILE_BYTES];
 static uint8 after_pair[sizeof(before_pair)];
 static ClusterRecoveryDebtStartV2 *readback_credential;
 
+/* This fixture controls the two complete transition images. The real-publisher
+ * target links the production decoder and hashes the actual physical bytes. */
+bool
+cluster_control_root_registry_file_token_v4(const uint8 *bytes, Size length,
+	const uint8 storage[16], uint64 system, ClusterControlRootFileToken *out)
+{
+	ClusterControlRootFileToken value = {0};
+
+	if ((bytes != before_pair && bytes != after_pair)
+		|| length != CLUSTER_RECOVERY_CONTROL_ROOT_FILE_BYTES || !system || !storage || !out)
+		return false;
+	value.authority_uuid[0] = 7;
+	value.file_txn_seq = bytes == before_pair ? 24 : 25;
+	value.image_sha256[0] = bytes == before_pair ? 37 : 38;
+	if (bytes == after_pair && readback_fault == 10)
+		value.file_txn_seq++;
+	if (bytes == after_pair && readback_fault == 11)
+		value.authority_uuid[0]++;
+	if (bytes == after_pair && readback_fault == 12 && readback_reads)
+		value.image_sha256[31]++;
+	*out = value;
+	return true;
+}
+
 bool
 cluster_control_root_debt_transition_get_v2(const ClusterControlDebtTransitionV2 *t,
 	ClusterControlDebtTransitionViewV2 *out)
@@ -39,6 +63,7 @@ cluster_control_root_debt_transition_readback_v2(const ClusterControlDebtTransit
 	UT_ASSERT_EQ(budget, 16 * 1024 * 1024);
 	UT_ASSERT(fcntl(fd, F_GETFD) >= 0 && start_table_cf_held);
 	readback_reads++;
+	if (readback_fault == 13) after_pair[sizeof(after_pair) - 1] ^= 1;
 	if (readback_fault == 1) return false;
 	if (readback_fault == 2) pg_re_throw();
 	if (readback_fault == 3) page_source_request_delta[0]++;
@@ -78,6 +103,8 @@ readback_setup(void)
 	UT_ASSERT(pg_cryptohash_final(hash, digest, sizeof(digest)) == 0);
 	pg_cryptohash_free(hash);
 	memcpy(info.cluster_tx_start->relmap_table.control.root_pair_sha256, digest, sizeof(digest));
+	memcpy(info.cluster_tx_start->relmap_table.control.config.identity.authority_uuid,
+		page_record_authority, sizeof(page_record_authority));
 	start_table_view.control = info.cluster_tx_start->relmap_table.control;
 	debt_selection_reference = start_table_view.control;
 	readback_credential = NULL;
@@ -202,9 +229,28 @@ UT_TEST(original_start_rechecks_transition_identity_after_physical_observation)
 	readback_finish();
 }
 
+UT_TEST(original_start_rejects_foreign_or_skipped_successor_before_io)
+{
+	for (unsigned fault = 10; fault <= 11; fault++) {
+		readback_setup(); readback_fault = fault;
+		UT_ASSERT(!readback_run() && readback_credential->failed && readback_reads == 0);
+		readback_finish();
+	}
+}
+
+UT_TEST(original_start_rechecks_the_same_prepared_file_after_io)
+{
+	for (unsigned fault = 12; fault <= 13; fault++) {
+		readback_setup(); readback_fault = fault;
+		UT_ASSERT(!readback_run() && readback_credential->failed && readback_reads == 1);
+		if (fault == 13) after_pair[sizeof(after_pair) - 1] ^= 1;
+		readback_finish();
+	}
+}
+
 int main(void)
 {
-	UT_PLAN(8);
+	UT_PLAN(10);
 	UT_RUN(original_start_reads_after_pair_without_reselecting_before_or_changing_tokens);
 	UT_RUN(original_start_refuses_foreign_transition_and_every_before_pair_byte);
 	UT_RUN(original_start_checks_all_original_holders_before_transition_io);
@@ -213,5 +259,7 @@ int main(void)
 	UT_RUN(original_start_copied_handle_and_locked_actor_do_not_enter_readback);
 	UT_RUN(original_start_recursive_readback_revokes_outer_attempt_without_releasing);
 	UT_RUN(original_start_rechecks_transition_identity_after_physical_observation);
+	UT_RUN(original_start_rejects_foreign_or_skipped_successor_before_io);
+	UT_RUN(original_start_rechecks_the_same_prepared_file_after_io);
 	UT_DONE(); return ut_failed_count != 0;
 }

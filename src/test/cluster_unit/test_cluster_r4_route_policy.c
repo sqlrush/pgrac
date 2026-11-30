@@ -400,6 +400,14 @@ cluster_multixact_current_member_proof_bind_ctrc(ClusterCurrentMemberProof *proo
 	return true;
 }
 
+/* The standalone touch always refuses; it cannot produce a publishable grant. */
+bool
+cluster_multixact_current_member_proof_bind_origin_v2(ClusterCurrentMemberProof *proof,
+	const ClusterCtrcTxnKeyV1 *key, const ClusterCtrcParticipantIdentity *receiver)
+{
+	abort();
+}
+
 static bool mx_origin_sample_enabled;
 static ClusterTTStatus mx_origin_sample_status;
 static bool mx_origin_physical_active;

@@ -79,3 +79,4 @@ clog_replay.o clog_storage.o clog_write.o: \
 	$(top_srcdir)/src/include/access/clog_file.h \
 	$(top_srcdir)/src/include/cluster/cluster_recovery_file_identity.h \
 	$(top_srcdir)/src/include/cluster/cluster_recovery_format.h
+xlogrecovery.o: $(top_srcdir)/src/include/cluster/cluster_recovery_debt_internal.h

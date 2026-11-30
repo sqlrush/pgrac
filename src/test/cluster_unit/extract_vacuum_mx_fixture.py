@@ -20,7 +20,7 @@ def function(source, name, return_type):
     return return_type + "\n" + source[match.start():match.start() + end.end()] + "\n"
 
 
-def extract(source):
+def extract(source, visibility_map):
     start = source.index("typedef enum\n{")
     end = source.index("} LVPagePruneState;", start) + len("} LVPagePruneState;")
     state = source[start:end]
@@ -38,6 +38,8 @@ def extract(source):
         print(function(source, "lazy_validate_shared_freeze", "static void"))
     if re.search(r"^lazy_prepare_shared_freeze\(", source, re.M):
         print(function(source, "lazy_prepare_shared_freeze", "static void"))
+    print(function(visibility_map, "visibilitymap_heap_page_is_empty", "bool"))
+    print(function(source, "lazy_lock_buffer_for_cleanup", "static bool"))
     if re.search(r"^lazy_read_shared_heap\(", source, re.M):
         print(function(source, "lazy_read_shared_heap", "static Buffer"))
     print(function(source, "lazy_scan_heap", "static void"))
@@ -60,4 +62,4 @@ def extract(source):
 
 
 if __name__ == "__main__":
-    extract(pathlib.Path(sys.argv[1]).read_text())
+    extract(pathlib.Path(sys.argv[1]).read_text(), pathlib.Path(sys.argv[2]).read_text())

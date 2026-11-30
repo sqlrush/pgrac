@@ -195,7 +195,7 @@ native_install_expected(const RfPageCtrcFpiInsertV1 *inserted, PGAlignedBlock *e
 static void
 native_install_retained(void)
 {
-	UT_ASSERT(inputs_pin_held && ctrc_set_held == 2 && native_insert_page_held());
+	UT_ASSERT(native_fpi_recovery_pins_held() && native_insert_page_held());
 	UT_ASSERT_EQ(native_fpi_region.thread_replay[native_stamp_source.selected.source.claim.identity.origin_thread_id].stamp.phase,
 		CLUSTER_RECOVERY_STAMP_INSERTED);
 	UT_ASSERT(native_fpi_allocation == NULL);
@@ -372,7 +372,7 @@ UT_TEST(test_native_install_requires_current_original_inserted_window)
 		UT_ASSERT(!native_install(&f, 2, 1024 * 1024));
 		UT_ASSERT_EQ(native_install_writes, 0); UT_ASSERT_EQ(native_install_syncs, 0);
 		UT_ASSERT(native_insert_page_held());
-		if (fault != 4) UT_ASSERT(inputs_pin_held && ctrc_set_held == 2);
+		if (fault != 4) UT_ASSERT(native_fpi_recovery_pins_held());
 		native_install_finish(&f);
 	}
 }

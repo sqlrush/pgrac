@@ -29,6 +29,13 @@ ExceptionalCondition(const char *condition, const char *file, int line)
 
 #define TEST_RECOVERY_PLAN_PUBLISHED 1
 #include "test_cluster_recovery_merge_seal_boundary.h"
+
+/* Cold preflight exercises the merge plan before Startup can transfer debt. */
+bool
+ClusterColdRecoveryDebtCollectingV2(const ClusterRecoveryDebtTransferV2 *transfer)
+{
+	abort();
+}
 #include "test_cluster_recovery_merge_cold_fixture.h"
 #include "test_cluster_recovery_plan_shmem.inc"
 

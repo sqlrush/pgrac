@@ -19,7 +19,7 @@ cluster_bufmgr_ctrc_page_cache_v1(const struct ClusterRecoveryStartV1 *start,
 	UT_ASSERT(memcmp(space, &native_insert_live->space, sizeof(*space)) == 0);
 	UT_ASSERT(blockno == 7 && ctrc_page_fd_live);
 	UT_ASSERT(memcmp(before, &native_insert_live->page.target.expected_result, sizeof(*before)) == 0);
-	UT_ASSERT(CritSectionCount == 0 && inputs_pin_held && ctrc_set_held == 2);
+	UT_ASSERT(CritSectionCount == 0 && native_fpi_recovery_pins_held());
 	if (before_image != NULL) {
 		UT_ASSERT(native_insert_page_held());
 		native_cache_retire_calls++;
@@ -77,7 +77,7 @@ UT_TEST(test_native_cache_busy_waits_without_wal_or_duty_retirement)
 	UT_ASSERT_EQ(native_cache_retire_calls, 1); UT_ASSERT(native_cache_present);
 	UT_ASSERT_EQ(native_insert_records + native_install_writes + native_install_syncs, 0);
 	UT_ASSERT_EQ(result.inserted.window.key.window_seq, 0);
-	UT_ASSERT_EQ(test_tx_ir_releases, releases); UT_ASSERT(inputs_pin_held && ctrc_set_held == 2);
+	UT_ASSERT_EQ(test_tx_ir_releases, releases); UT_ASSERT(native_fpi_recovery_pins_held());
 	UT_ASSERT_EQ(ctrc_page_fd_closes, 1); native_cache_finish(&f);
 }
 
@@ -91,7 +91,7 @@ UT_TEST(test_native_cache_refusal_and_error_keep_original_owners)
 		UT_ASSERT_EQ(caught, mode == 4);
 		if (!caught) UT_ASSERT_EQ(result.phase, RF_PAGE_CTRC_STEP_REFUSED);
 		UT_ASSERT(native_cache_present); UT_ASSERT_EQ(native_insert_records + native_install_writes, 0);
-		UT_ASSERT_EQ(ctrc_page_fd_closes, 1); UT_ASSERT(inputs_pin_held && ctrc_set_held == 2);
+		UT_ASSERT_EQ(ctrc_page_fd_closes, 1); UT_ASSERT(native_fpi_recovery_pins_held());
 		native_cache_finish(&f);
 	}
 }

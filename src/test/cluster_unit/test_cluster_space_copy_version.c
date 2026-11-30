@@ -36,8 +36,10 @@
 #include "storage/shmem.h"
 #include "utils/rel.h"
 #include "unit_test.h"
+#include "test_cluster_target_ready_fixture.h"
 
 UT_DEFINE_GLOBALS();
+BackendType MyBackendType = B_BACKEND;
 
 bool cluster_enabled = true, cluster_shared_config = true, cluster_shared_catalog;
 int cluster_node_id = 0, wal_level = WAL_LEVEL_REPLICA;

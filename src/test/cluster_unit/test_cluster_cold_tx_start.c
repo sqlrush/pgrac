@@ -2,6 +2,7 @@
  * binding/fence, WAL, storage and ResourceOwner services remain fixture leaves. */
 #define USE_PGRAC_CLUSTER 1
 #include "postgres.h"
+#include "catalog/catversion.h"
 #include "cluster/cluster_terminal_ref_census.h"
 #include "cluster/cluster_page_wal.h"
 #include "cluster/storage/cluster_shared_fs_page.h"
@@ -15,6 +16,7 @@
 #include "cluster/cluster_cold_relmap.h"
 #include "cluster/cluster_control_native_files.h"
 #include "cluster/cluster_control_debt_transition.h"
+#include "cluster/cluster_recovery_debt_internal.h"
 #include "common/cryptohash.h"
 #include "common/sha2.h"
 #include "cluster/cluster_cf_enqueue.h"
@@ -127,6 +129,9 @@ cluster_recovery_merge_fence_plan_tx_owner_v1(struct ClusterRecoveryFencePlan *p
 	return owner;
 }
 
+static ClusterControlRootReadToken page_request_root(uint16 thread);
+static uint32 merge_request_crc_delta;
+
 bool
 cluster_recovery_merge_fence_plan_tx_request_v1(struct ClusterRecoveryFencePlan *plan,
 	const ClusterWalSourceRef *source, ClusterRecoverySerialRequest *out)
@@ -141,6 +146,8 @@ cluster_recovery_merge_fence_plan_tx_request_v1(struct ClusterRecoveryFencePlan 
 	memset(out, 0, sizeof(*out));
 	out->mode = CLUSTER_RECOVERY_SERIAL_TX_CLOSURE;
 	out->duty = source->claim.identity;
+	out->expected_root_token = page_request_root(out->duty.origin_thread_id);
+	out->expected_root_token.record_crc32c += merge_request_crc_delta;
 	out->formation = (const ClusterFormationWitnessV1 *)&tx_fence_object;
 	out->fence_need_set = (const PgracExternalFenceNeedSetV1 *)&tx_fence_object;
 	out->fence_admission_set = (const PgracExternalFenceAdmissionSetV1 *)&tx_fence_object;
@@ -446,6 +453,7 @@ static void test_fatal(void)
  * and retirement boundaries, controlled alongside the original writer leaves. */
 static bool claim_held, claim_read_ok, claim_arbitrate_error, claim_release_error;
 static uint64 claim_serial;
+static void (*claim_release_step)(void);
 static unsigned claim_arbitrations, claim_releases, claim_destroys_at_release;
 uint64 cluster_recovery_merge_claim_owner_v1(void);
 bool cluster_recovery_merge_claim_owner_current_nowait_v1(uint64 owner);
@@ -472,6 +480,7 @@ void cluster_recovery_merge_claim_release_if_held(void)
 	claim_destroys_at_release = input_destroys;
 	claim_releases++;
 	claim_held = false;
+	if (claim_release_step != NULL) claim_release_step();
 }
 static void actual_startup_eor_claim(EndOfWalRecoveryInfo *endOfRecoveryInfo)
 {
@@ -545,6 +554,7 @@ volatile uint32 InterruptHoldoffCount;
 #endif
 static bool ctrc_census_ok, ctrc_census_drift;
 static unsigned ctrc_census_calls;
+static ClusterColdTtSlotInputV1 service_released_slot;
 static ClusterColdCtrcReleaseCensusV1 ctrc_census;
 static bool ctrc_before_c0;
 static union {
@@ -567,6 +577,10 @@ cluster_cold_typed_ctrc_work_prepare_v1(ClusterColdTypedV1 *input)
 		native_ctrc_work.plan = input->plan;
 		native_ctrc_work.top_tx_census = input->top_tx_census;
 		native_ctrc_work.counts = ctrc_census;
+		if (service_released_slot.slot.flags & TT_SLOT_FLAG_CTRC_RELEASE_PROVEN) {
+			native_ctrc_work.entries[0] = service_released_slot;
+			native_ctrc_work.counts.subject_count = native_ctrc_work.counts.released_count = 1;
+		}
 		native_ctrc_work.generation = ++input->ctrc_work_generation;
 		input->ctrc_work = &native_ctrc_work;
 	}
@@ -747,6 +761,10 @@ bool cluster_undo_smgr_recovery_abort_write_v1(ClusterUndoSmgrRecoveryStampV1 st
 	return stamp_write_ok;
 }
 
+static const ClusterControlRootFileToken *fixture_census_root;
+/* Both binaries use the serving fixture's original node 0 incarnation. */
+static bool serving_handoff_fixture;
+
 static void reset(void)
 {
 	start_native_table_reset();
@@ -782,6 +800,7 @@ static void reset(void)
 	claim_held = claim_read_ok = true;
 	claim_serial = 19;
 	claim_arbitrate_error = claim_release_error = false;
+	claim_release_step = NULL;
 	claim_arbitrations = claim_releases = claim_destroys_at_release = 0;
 	found_window_region = false;
 	cluster_recovery_plan_shmem_init();
@@ -839,14 +858,19 @@ static void reset(void)
 	memset(&target_proof, 0, sizeof(target_proof));
 	clusterStartupWriterSelected = clusterStartupWriterBound = true;
 	clusterStartupWriterInstalled = binding_ok = writer_ok = allocation_ok = true;
-	owner_boot = 17;
-	checkpoint_epoch = 4;
+	owner_boot = serving_handoff_fixture ? UINT64_C(0x445566778899aabb) : 17;
+	checkpoint_epoch = serving_handoff_fixture ? 7 : 4;
 	clusterStartupWriter.input_kind = CLUSTER_WAL_STARTUP_RECOVERED;
 	clusterStartupWriter.generation = 7;
-	clusterStartupWriter.claim.identity.system_identifier = 91;
+	clusterStartupWriter.claim.identity.system_identifier =
+		serving_handoff_fixture ? UINT64_C(0x8070605040302010) : 91;
 	typed.census_root_captured = true;
-	typed.census_root.system_identifier = 91;
+	typed.census_root.system_identifier = clusterStartupWriter.claim.identity.system_identifier;
 	memset(typed.census_root.image_sha256, 0x3c, sizeof(typed.census_root.image_sha256));
+	if (fixture_census_root) {
+		typed.census_root = *fixture_census_root;
+		clusterStartupWriter.claim.identity.system_identifier = typed.census_root.system_identifier;
+	}
 	memset(clusterStartupWriter.claim.identity.storage_uuid, 1, 16);
 	memset(clusterStartupWriter.claim.identity.authority_uuid, 2, 16);
 	clusterStartupWriter.claim.identity.thread_claim_created_at = 100;
@@ -856,7 +880,7 @@ static void reset(void)
 	clusterStartupWriter.claim.identity.origin_owner_incarnation = owner_boot;
 	clusterStartupWriter.database_incarnation = 2;
 	clusterStartupWriter.config_generation = 3;
-	clusterStartupWriter.formation_epoch = 4;
+	clusterStartupWriter.formation_epoch = checkpoint_epoch;
 	clusterStartupWriter.first_segment_lsn = 0x1000000;
 	clusterStartupWriter.timeline = 1;
 	clusterStartupWriter.operation_uuid[0] = 19;
@@ -1211,6 +1235,8 @@ UT_TEST(test_effects_accessor_requires_complete_receipt_and_live_owner)
 
 /* Two complete endpoint inputs, with the history endpoint providing N.
  * The victim and installed writer deliberately have different identities. */
+static void (*configure_c0_sources)(void);
+
 static void c0_subject(void)
 {
 	ClusterColdTopTxCensusEntryV1 *entry;
@@ -1238,6 +1264,7 @@ static void c0_subject(void)
 	typed.xid_receipt.next_xid[0] = (UINT64_C(7) << 32) | 110;
 	typed.xid_receipt.next_xid[1] = (UINT64_C(8) << 32) | 150;
 	typed.xid_next_after_redo = typed.xid_receipt.next_xid[1];
+	if (configure_c0_sources != NULL) configure_c0_sources();
 	xid_ready = effects_ready = true;
 	retain();
 	UT_ASSERT(ClusterBeginColdRecoveryTx(&info));
@@ -2601,11 +2628,99 @@ static void startup_local_empty_reset(void);
 #include "test_cluster_cold_ctrc_relmap_files.inc"
 #endif
 
+/* Local table and installed-writer leaves for the recovered checkpointer.
+ * The Start, claim release, accepted results and checkpoint scope are real. */
+uint64
+cluster_control_native_files_serving_generation_v2(uint64 boot, const ClusterControlRelmapReferenceV2 *reference)
+{
+	if (!start_table_installed || start_table_view.mode != CLUSTER_NATIVE_FILES_MANAGED_V2
+		|| start_table_view.startup_generation != boot || !reference
+		|| memcmp(reference, &start_table_view.control, sizeof(*reference)))
+		return UINT64_MAX;
+	return start_table_view.table_generation;
+}
+
+bool
+cluster_wal_thread_recovered_writer_matches(const ClusterWalSourceRef *ref, uint64 epoch)
+{
+	return writer_ok && epoch == observed_writer.epoch
+		&& memcmp(ref, &observed_writer.ref, sizeof(*ref)) == 0;
+}
+
+
+static int
+emit_startup_service_observations(const ClusterWalWriterToken *writer)
+{
+	ClusterRecoveryCheckpointObservationV1 checkpoint;
+	ClusterRecoveryTxResultObservationV1 tx;
+	ClusterRecoveryCtrcResultObservationV1 ctrc;
+
+	serving_actor();
+	if (ut_current_failed || !cluster_recovery_checkpoint_observe_v1(&checkpoint)
+		|| !cluster_recovery_tx_result_observe_accepted_v1(&tx)
+		|| !cluster_recovery_ctrc_result_observe_accepted_v1(&ctrc))
+		return 1;
+	return fwrite(&checkpoint, sizeof(checkpoint), 1, stdout) != 1
+		|| fwrite(writer, sizeof(*writer), 1, stdout) != 1
+		|| fwrite(&tx, sizeof(tx), 1, stdout) != 1 || fwrite(&ctrc, sizeof(ctrc), 1, stdout) != 1;
+}
+
+static int
+write_startup_service_observations(const char *phase)
+{
+	ClusterWalWriterToken writer;
+	uint8 operation[16];
+
+	bool has_terminal = strcmp(phase, "released-tt") == 0 || strcmp(phase, "changed-tt") == 0;
+
+	serving_handoff_fixture = true;
+	if (has_terminal) {
+		service_released_slot.key.owner_instance = 2;
+		service_released_slot.key.segment_id = 257;
+		service_released_slot.key.slot_offset = 1;
+		service_released_slot.key.xid = service_released_slot.slot.xid = 110;
+		service_released_slot.key.slot_wrap = service_released_slot.slot.wrap = 4;
+		service_released_slot.slot.status = TT_SLOT_COMMITTED;
+		service_released_slot.slot.commit_scn = 61;
+		service_released_slot.slot.flags = TT_SLOT_FLAG_CTRC_RELEASE_PROVEN;
+		service_released_slot.slot.first_undo_block = uba_encode(257, 3, 2, 16);
+	}
+	ctrc_handoff_fixture(false, true);
+	if (has_terminal) {
+		observation_physical_count = 1;
+		observation_physical[0].owner_instance = 2;
+		observation_physical[0].segment_id = 257;
+		observation_physical[0].slot_offset = 1;
+		observation_physical[0].slot = service_released_slot.slot;
+		if (strcmp(phase, "changed-tt") == 0)
+			observation_physical[0].slot.xid++;
+	}
+	if (!ClusterStartupInstalledWriterV1(&writer, operation))
+		return 1;
+	if (strcmp(phase, "released") == 0 || strcmp(phase, "released-tt") == 0 || strcmp(phase, "writer-drift") == 0)
+		actual_startup_finish_tx(&info);
+	else if (strcmp(phase, "release-error") == 0 || strcmp(phase, "debt-started") == 0 || has_terminal) {
+		claim_release_error = strcmp(phase, "release-error") == 0;
+		info.cluster_tx_start->debt_start.entered = strcmp(phase, "debt-started") == 0;
+		fatal_armed = true;
+		if (setjmp(fatal_jump) == 0) {
+			actual_startup_finish_tx(&info);
+			return 1;
+		}
+		fatal_armed = false;
+	} else if (strcmp(phase, "accepted") != 0)
+		return 1;
+	return emit_startup_service_observations(&writer);
+}
+
 int main(void)
 {
 #ifdef TEST_CLUSTER_STARTUP_RELMAP_FILES
 	return test_ctrc_relmap_files_main();
 #endif
+	const char *service = getenv("PGRAC_TEST_STARTUP_SERVICE");
+	if (service != NULL)
+		return write_startup_service_observations(service);
 	if (getenv("PGRAC_PRE2_TEST_START_MANAGED_CENSUS") != NULL) {
 		UT_PLAN(6); start_managed_census_tests();
 	UT_RUN(test_start_cannot_rebase_prepared_registry_or_table);

@@ -24,7 +24,9 @@ static int published_count;
 volatile uint32 CritSectionCount;
 
 int GetCurrentTransactionNestLevel(void) { return 1; }
+#ifdef USE_ASSERT_CHECKING
 void AssertCouldGetRelation(void) { }
+#endif
 void *MemoryContextAlloc(MemoryContext context, Size size) { return malloc(size); }
 void *MemoryContextAllocZero(MemoryContext context, Size size) { return calloc(1, size); }
 void *repalloc(void *pointer, Size size) { return realloc(pointer, size); }

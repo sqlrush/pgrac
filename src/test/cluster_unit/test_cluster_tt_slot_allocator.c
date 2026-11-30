@@ -1266,6 +1266,37 @@ UT_TEST(test_t49_peer_mode_aborted_retains_canonical_slot)
 	UT_ASSERT_EQ((int)cluster_tt_slot_get_wrap(NODE0_SEG, off), 1);
 }
 
+UT_TEST(test_peer_gc_requires_finite_commit_and_floor)
+{
+	ClusterUndoCleanerPassStats stats = { 0 };
+	uint16 slot;
+
+	reset_allocator();
+	mock_cluster_conf.node_count = 2;
+	mock_ctrc_release_proven = true;
+	slot = cluster_tt_slot_alloc(NODE0_SEG, 100);
+	cluster_tt_slot_mark_committed(NODE0_SEG, slot, 100, cluster_tt_slot_get_wrap(NODE0_SEG, slot),
+								   (SCN)10);
+	cluster_tt_slot_gc_current_pass(UINT64_MAX, 7, &stats);
+	UT_ASSERT_EQ(stats.shmem_tt_slots_gcd, 0);
+	UT_ASSERT_EQ(mock_ctrc_sample_calls, 0);
+	UT_ASSERT_EQ(cluster_tt_slot_get_wrap(NODE0_SEG, slot), 0);
+	UT_ASSERT_EQ(cluster_tt_slot_max_recycle_horizon(), InvalidScn);
+
+	cluster_tt_slot_gc_current_pass((SCN)10, 7, &stats);
+	UT_ASSERT_EQ(stats.shmem_tt_slots_gcd, 1);
+	UT_ASSERT_EQ(mock_ctrc_sample_calls, 1);
+	UT_ASSERT_EQ(cluster_tt_slot_max_recycle_horizon(), (SCN)10);
+
+	slot = cluster_tt_slot_alloc(NODE0_SEG, 101);
+	cluster_tt_slot_mark_committed(NODE0_SEG, slot, 101, cluster_tt_slot_get_wrap(NODE0_SEG, slot),
+								   UINT64_MAX);
+	cluster_tt_slot_gc_current_pass(SCN_MAX_LOCAL, 7, &stats);
+	UT_ASSERT_EQ(stats.shmem_tt_slots_gcd, 1);
+	UT_ASSERT_EQ(mock_ctrc_sample_calls, 1);
+	UT_ASSERT_EQ(cluster_tt_slot_max_recycle_horizon(), (SCN)10);
+}
+
 UT_TEST(test_t54_peer_gc_rejects_exact_candidate_aba_after_release_sample)
 {
 	ClusterUndoCleanerPassStats stats = { 0 };
@@ -1487,6 +1518,20 @@ UT_TEST(test_recycle_horizon_is_scoped_to_recovery_end_cycle)
 	UT_ASSERT_EQ(cluster_tt_slot_recycle_bound_for_xid(FrozenTransactionId), InvalidScn);
 }
 
+UT_TEST(test_idle_report_cannot_raise_recycle_bound)
+{
+	reset_allocator();
+	cycle_test_next_xid = FullTransactionIdFromU64(500);
+	cluster_tt_slot_confirm_clean_start(false, 0);
+	cluster_tt_slot_note_gated_recycle_horizon(UINT64_MAX);
+	UT_ASSERT_EQ(cluster_tt_slot_max_recycle_horizon(), InvalidScn);
+	cluster_tt_slot_note_gated_recycle_horizon((SCN)20);
+	cluster_tt_slot_note_gated_recycle_horizon(UINT64_MAX);
+	UT_ASSERT_EQ(cluster_tt_slot_recycle_bound_for_xid(600), (SCN)20);
+	cluster_tt_slot_note_gated_recycle_horizon(SCN_MAX_LOCAL);
+	UT_ASSERT_EQ(cluster_tt_slot_recycle_bound_for_xid(600), SCN_MAX_LOCAL);
+}
+
 UT_TEST(test_clean_checkpoint_bound_is_separate_immutable_and_pre_start_only)
 {
 	int fault;
@@ -1703,7 +1748,7 @@ UT_TEST(test_capacity_real_tt_producers_and_noop)
 int
 main(void)
 {
-	UT_PLAN(64);
+	UT_PLAN(66);
 	UT_RUN(test_recycle_horizon_is_scoped_to_recovery_end_cycle);
 	UT_RUN(test_capacity_real_tt_producers_and_noop);
 	cluster_tt_slot_shmem_init(); /* one-time init for tests that
@@ -1764,6 +1809,8 @@ main(void)
 	UT_RUN(test_t52_current_exact_alloc_reports_rollover_drift_without_mutation);
 	UT_RUN(test_unbound_current_exact_cannot_invent_free_slots);
 	UT_RUN(test_t53_current_exact_alloc_captures_recycle_wrap_atomically);
+	UT_RUN(test_peer_gc_requires_finite_commit_and_floor);
+	UT_RUN(test_idle_report_cannot_raise_recycle_bound);
 	UT_RUN(test_t54_peer_gc_rejects_exact_candidate_aba_after_release_sample);
 	UT_RUN(test_t55_unproven_horizon_retains_until_finite_sample);
 	UT_RUN(test_clean_checkpoint_bound_is_separate_immutable_and_pre_start_only);

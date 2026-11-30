@@ -111,6 +111,47 @@ native_inventory(unsigned n)
 	reg.coverage.file_count = n + 2;
 	inventory_write();
 }
+static ClusterRecoveryDebtTransferV2 *original_transfer;
+static unsigned debt_commits;
+
+bool
+ClusterColdRecoveryDebtCollectingV2(const ClusterRecoveryDebtTransferV2 *work)
+{
+	return original_transfer && work == original_transfer;
+}
+
+bool
+ClusterColdRecoveryDebtFinishLockedV2(ClusterRecoveryDebtTransferV2 *work, ClusterControlNativeTableInfoV2 *table)
+{
+	UT_ASSERT(original_transfer == work && table == &native_files->banks[native_files->active].info);
+	debt_commits++;
+	return true;
+}
+
+UT_TEST(accept_prepared_requires_idle_original_shared_bank)
+{
+	ClusterControlNativeFileBorrowV2 borrow = {0};
+	ClusterControlFileKeyV2 k = key(0);
+	ClusterRecoveryDebtTransferV2 work = {0};
+
+	table_reset();
+	native_inventory(1);
+	UT_ASSERT_EQ(cluster_control_native_files_publish_locked_v2(&expected_config, 65536, 9), 0);
+	UT_ASSERT(!cluster_control_native_files_accept_debt_v2(&work));
+	original_transfer = &work;
+	UT_ASSERT(cluster_control_native_file_acquire_v2(&k, &borrow));
+	UT_ASSERT(!cluster_control_native_files_accept_debt_v2(&work));
+	UT_ASSERT(cluster_control_native_file_current_v2(&borrow));
+	UT_ASSERT(cluster_control_native_file_release_v2(&borrow));
+	native_files->publishing = true;
+	UT_ASSERT(!cluster_control_native_files_accept_debt_v2(&work));
+	native_files->publishing = false;
+	UT_ASSERT_EQ(debt_commits, 0);
+	UT_ASSERT(cluster_control_native_files_accept_debt_v2(&work));
+	UT_ASSERT_EQ(debt_commits, 1);
+	original_transfer = NULL;
+	selection_end();
+}
 UT_TEST(unknown_refuses_unchanged_outputs)
 {
 	ClusterControlNativeFileBorrowV2 b = { 0 }, before;
@@ -179,9 +220,22 @@ UT_TEST(addition_waits_for_borrow_and_reidentity_always_refuses)
 	ClusterControlNativeTableInfoV2 info;
 	ClusterControlFileKeyV2 k = key(0);
 	table_reset();
+	UT_ASSERT_EQ(cluster_control_native_files_serving_generation_v2(9, NULL), 0);
 	native_inventory(2);
 	UT_ASSERT_EQ(cluster_control_native_files_publish_locked_v2(&expected_config, 65536, 9), 0);
+	UT_ASSERT_EQ(cluster_control_native_files_serving_generation_v2(9, NULL), UINT64_MAX);
 	UT_ASSERT(cluster_control_native_file_acquire_v2(&k, &b));
+	UT_ASSERT(cluster_control_native_files_generation_current_v2(9, 1));
+	UT_ASSERT(!cluster_control_native_files_generation_current_v2(10, 1));
+	UT_ASSERT(cluster_control_native_files_info_v2(&info));
+	UT_ASSERT_EQ(cluster_control_native_files_serving_generation_v2(9, &info.control), 1);
+	UT_ASSERT_EQ(cluster_control_native_files_serving_generation_v2(10, &info.control), UINT64_MAX);
+	native_files->publishing = true;
+	UT_ASSERT_EQ(cluster_control_native_files_serving_generation_v2(9, &info.control), UINT64_MAX);
+	native_files->publishing = false;
+	info.control.registry_reference[0] ^= 1;
+	UT_ASSERT_EQ(cluster_control_native_files_serving_generation_v2(9, &info.control), UINT64_MAX);
+	info.control.registry_reference[0] ^= 1;
 	inventory[4] = inventory[3];
 	inventory[4].identity.object_id = 2;
 	reg.coverage.file_count = 5;
@@ -192,12 +246,17 @@ UT_TEST(addition_waits_for_borrow_and_reidentity_always_refuses)
 	UT_ASSERT(cluster_control_native_file_release_v2(&b));
 	UT_ASSERT_EQ(
 		cluster_control_native_files_preregister_locked_v2(&expected_config, 65536, 9, 0, 0, 2), 0);
+	UT_ASSERT_EQ(cluster_control_native_files_serving_generation_v2(9, &info.control), UINT64_MAX);
 	UT_ASSERT(cluster_control_native_files_info_v2(&info));
+	UT_ASSERT_EQ(cluster_control_native_files_serving_generation_v2(9, &info.control), 2);
 	UT_ASSERT_EQ(info.table_generation, 2);
+	UT_ASSERT(!cluster_control_native_files_generation_current_v2(9, 1));
+	UT_ASSERT(cluster_control_native_files_generation_current_v2(9, 2));
 	inventory[2].identity.creation_generation++;
 	inventory_write();
 	UT_ASSERT(cluster_control_native_files_publish_locked_v2(&expected_config, 65536, 9) != 0);
 	UT_ASSERT(cluster_control_native_file_acquire_v2(&k, &b));
+	UT_ASSERT(cluster_control_native_files_generation_current_v2(9, 2));
 	UT_ASSERT_EQ(b.expected.creation_generation + 1, inventory[2].identity.creation_generation);
 	UT_ASSERT(cluster_control_native_file_release_v2(&b));
 	selection_end();
@@ -715,6 +774,7 @@ UT_TEST(inventory_snapshot_publication_revokes_current_but_destroy_keeps_borrow)
 	UT_ASSERT_EQ(cluster_control_native_files_publish_locked_v2(&expected_config, 65536, 9), 0);
 	UT_ASSERT_EQ(cluster_control_native_files_inventory_v2(65536, &v), 0);
 	native_files->publishing = true;
+	UT_ASSERT(!cluster_control_native_files_generation_current_v2(9, 1));
 	UT_ASSERT(!cluster_control_native_files_inventory_current_v2(v));
 	native_files->publishing = false;
 	native_inventory(3);
@@ -871,7 +931,8 @@ UT_TEST(creation_shmem_rejects_online_or_changed_original_child_context)
 int
 main(void)
 {
-	UT_PLAN(44);
+	UT_PLAN(45);
+	UT_RUN(accept_prepared_requires_idle_original_shared_bank);
 	UT_RUN(test_original_codec_v4_extent_and_exact_reference);
 	UT_RUN(test_v4_refuses_forged_reference_and_record);
 	UT_RUN(test_selected_root_registry_real_files_and_late_change);

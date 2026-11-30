@@ -588,3 +588,6 @@ cluster_control_root.o: $(srcdir)/cluster_control_debt_v2.inc \
 # Keep the PCM snapshot producer and stack consumers on one native layout.
 # Author: SqlRush <sqlrush@gmail.com>
 cluster_pcm_lock.o cluster_gcs_block.o cluster_debug.o: $(top_srcdir)/src/include/cluster/cluster_pcm_lock.h
+cluster_control_root.o cluster_control_native_files.o cluster_recovery_census.o \
+cluster_recovery_merge.o cluster_wal_inputs.o cluster_wal_retention.o: \
+	$(top_srcdir)/src/include/cluster/cluster_recovery_debt_internal.h

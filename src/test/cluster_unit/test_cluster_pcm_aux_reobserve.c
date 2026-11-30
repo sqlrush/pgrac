@@ -9,6 +9,8 @@
  */
 #include "postgres.h"
 
+#include "cluster/cluster_content_trace.h"
+
 #include "cluster/cluster_gcs_block.h"
 #include "cluster/cluster_ic.h"
 #include "cluster/cluster_pcm_x_bufmgr.h"
@@ -17,6 +19,14 @@
 #include "unit_test.h"
 
 UT_DEFINE_GLOBALS();
+
+/* These isolated consumers have no active content-trace pair. */
+void
+cluster_content_trace_pair_event(Buffer target pg_attribute_unused(),
+								 ClusterContentTracePairEvent event, int32 result pg_attribute_unused())
+{
+	UT_ASSERT(event >= 0 && event < CLPAIR_NEVENTS);
+}
 int NBuffers = 2;
 int NLocBuffer = 0;
 bool cluster_shared_catalog = false;
@@ -189,6 +199,8 @@ fixture_open_gate(ResourceXGateSnapshot *gate)
 
 /* The acquired-authority branches are not part of this fixture: reaching
  * them after NOT_FOUND must fail, never manufacture a grant for the test. */
+#define cluster_bufmgr_pcm_acquire_resident_x(...)                                                 \
+	(fixture_failure(), RESOURCE_X_APPLY_INVALID)
 #define cluster_gcs_resource_x_target_acquire_until_exact(...)                                     \
 	(fixture_failure(), RESOURCE_X_APPLY_INVALID)
 #define cluster_pcm_lock_resource_x_gate_snapshot fixture_open_gate

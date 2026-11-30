@@ -125,6 +125,18 @@ request_decode(const ClusterICEnvelope *env pg_attribute_unused(), const void *p
 }
 #define gcs_block_try_resource_x_frame(env, payload) false
 #define gcs_block_try_land_ctrc_reply(env, payload) false
+#include "cluster/cluster_multixact_range.h"
+#include "test_cluster_first_fill_range_candidate.inc"
+
+/* The reply under test is a first-fill frame, never a FULL-MX reply. */
+static bool
+gcs_block_try_land_full_mx_reply(const ClusterICEnvelope *env, const void *payload)
+{
+	if (cluster_mx_range_transport_candidate(payload, env->payload_length, env->msg_type))
+		abort();
+	return false;
+}
+
 #define gcs_block_try_land_current_mx_reply(env, payload) false
 #define gcs_block_try_land_r4_terminal_reply(env, payload) false
 #define gcs_block_decode_reply_payload request_decode

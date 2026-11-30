@@ -8,6 +8,7 @@
 #include "cluster/cluster_cf_enqueue.h"
 #include "cluster/cluster_recovery_format.h"
 #include "cluster/cluster_control_native_files.h"
+#include "cluster/cluster_recovery_debt_internal.h"
 #include "cluster/cluster_shmem.h"
 #include "cluster/cluster_guc.h"
 #include "cluster/cluster_wal_thread.h"
@@ -322,6 +323,49 @@ cluster_control_native_files_mode_v2(void)
 	SpinLockRelease(&native_files->lock);
 	return mode;
 }
+bool
+cluster_control_native_files_generation_current_v2(uint64 startup_generation, uint64 table_generation)
+{
+	const ClusterControlNativeTableInfoV2 *info;
+	bool same;
+
+	if (native_files == NULL || startup_generation == 0 || startup_generation == UINT64_MAX
+		|| table_generation == 0 || table_generation == UINT64_MAX)
+		return false;
+	SpinLockAcquire(&native_files->lock);
+	info = &native_files->banks[native_files->active].info;
+	same = !native_files->publishing && info->mode == CLUSTER_NATIVE_FILES_MANAGED_V2
+		&& info->startup_generation == startup_generation && info->table_generation == table_generation;
+	SpinLockRelease(&native_files->lock);
+	return same;
+}
+
+uint64
+cluster_control_native_files_serving_generation_v2(uint64 startup_generation,
+												  const ClusterControlRelmapReferenceV2 *reference)
+{
+	const ClusterControlNativeTableInfoV2 *info;
+	uint64 generation = UINT64_MAX;
+
+	if (!startup_generation || startup_generation == UINT64_MAX
+		|| (reference && !native_distinct(reference, sizeof(*reference))))
+		return UINT64_MAX;
+	if (!native_files)
+		return reference ? UINT64_MAX : 0;
+	SpinLockAcquire(&native_files->lock);
+	info = &native_files->banks[native_files->active].info;
+	if (!native_files->publishing) {
+		if (!reference && info->mode == CLUSTER_NATIVE_FILES_UNKNOWN_V2 && !info->table_generation)
+			generation = 0;
+		else if (reference && info->mode == CLUSTER_NATIVE_FILES_MANAGED_V2
+				 && info->startup_generation == startup_generation && info->table_generation
+				 && !memcmp(&info->control, reference, sizeof(*reference)))
+			generation = info->table_generation;
+	}
+	SpinLockRelease(&native_files->lock);
+	return generation;
+}
+
 bool
 cluster_control_native_files_info_v2(ClusterControlNativeTableInfoV2 *out)
 {
@@ -750,6 +794,22 @@ cluster_control_native_files_preregister_locked_v2(const ClusterSharedConfigRef 
 												   uint64 first, uint64 last)
 {
 	return native_publish(expected, budget, startup, true, origin, first, last);
+}
+
+/* New control reference, same identities and no removal. Preserve the native
+ * table's existing rule that a changed generation cannot strand borrowers. */
+bool
+cluster_control_native_files_accept_debt_v2(ClusterRecoveryDebtTransferV2 *w)
+{
+	bool ok;
+
+	if (!native_files || !ClusterColdRecoveryDebtCollectingV2(w))
+		return false;
+	SpinLockAcquire(&native_files->lock);
+	ok = !native_files->publishing && native_files->borrowed == 0
+		&& ClusterColdRecoveryDebtFinishLockedV2(w, &native_files->banks[native_files->active].info);
+	SpinLockRelease(&native_files->lock);
+	return ok;
 }
 
 /* Control producer alias check; no table state or authority is observed. */

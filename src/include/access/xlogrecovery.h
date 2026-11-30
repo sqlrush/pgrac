@@ -147,6 +147,10 @@ extern EndOfWalRecoveryInfo *FinishWalRecovery(void);
 extern void ShutdownWalRecovery(void);
 #ifdef USE_PGRAC_CLUSTER
 extern void ClusterReleaseColdRecoveryInputs(EndOfWalRecoveryInfo *info);
+/* Original Start selection. Zero denotes verified legacy; UINT64_MAX is refusal. */
+extern uint64 ClusterColdRecoveryServiceTableGeneration(const EndOfWalRecoveryInfo *info);
+extern bool ClusterColdRecoveryServiceInputsCurrent(const EndOfWalRecoveryInfo *info);
+extern bool ClusterFinishColdRecoveryService(EndOfWalRecoveryInfo *info);
 extern bool ClusterBeginColdRecoveryTx(EndOfWalRecoveryInfo *info);
 extern bool ClusterColdRecoveryTxCurrent(const struct ClusterRecoveryStartV1 *start);
 /* Fixed obligation in the original episode; no relmap success certificate.
@@ -265,6 +269,13 @@ extern bool ClusterColdRecoveryDebtCurrentV2(const struct ClusterRecoveryStartV1
  * releasing its protections. No caller LWLock/critical section. */
 struct ClusterControlDebtTransitionV2;
 extern bool ClusterColdRecoveryDebtReadbackV2(const struct ClusterRecoveryStartV1 *,
+	const ClusterRecoveryDebtStartV2 *, const struct ClusterControlDebtTransitionV2 *,
+	int global_directory, Size byte_budget);
+
+/* Once under the original CF-X and with the same live control receipt and
+ * directory. Independent readback precedes all-holder, no-fail adoption.
+ * Failure retains the original protections and any persisted PREPARED debt. */
+extern bool ClusterColdRecoveryDebtAcceptPreparedV2(const struct ClusterRecoveryStartV1 *,
 	const ClusterRecoveryDebtStartV2 *, const struct ClusterControlDebtTransitionV2 *,
 	int global_directory, Size byte_budget);
 

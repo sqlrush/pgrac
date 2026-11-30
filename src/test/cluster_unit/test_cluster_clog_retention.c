@@ -14,6 +14,13 @@ int clog_recovery_original_main(void);
 
 bool cluster_enabled = true;
 ProcessingMode Mode = NormalProcessing;
+/* This truncation fixture has no published native-file table. */
+ClusterControlNativeModeV2
+cluster_control_native_files_mode_v2(void)
+{
+	return CLUSTER_NATIVE_FILES_UNKNOWN_V2;
+}
+
 static VariableCacheData truncate_variables;
 VariableCache ShmemVariableCache = &truncate_variables;
 static xl_clog_truncate truncate_wal;

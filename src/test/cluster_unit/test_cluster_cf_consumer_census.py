@@ -85,12 +85,48 @@ EXPECTED_CALLS = [
         'src/backend/cluster/cluster_wal_state.c',
         'cluster_wal_state_update_own', 'cluster_cf_lock',
     ),
+    (
+        'src/backend/access/transam/clog.c',
+        'CLOGPrepareForAllocation', 'cluster_cf_lock',
+    ),
+    (
+        'src/backend/access/transam/xlogrecovery.c',
+        'cluster_recovery_cold_native_files_publish', 'cluster_cf_lock',
+    ),
+    (
+        'src/backend/cluster/cluster_cold_recovery_startup.c',
+        'cold_registry_capture', 'cluster_cf_lock',
+    ),
+    (
+        'src/backend/cluster/cluster_cold_recovery_startup.c',
+        'cold_registry_recheck', 'cluster_cf_lock',
+    ),
+    (
+        'src/backend/cluster/cluster_recovery_merge.c',
+        'merge_claim_cf_enter', 'cluster_cf_lock',
+    ),
+    (
+        'src/backend/utils/cache/relmapper.c',
+        'CheckPointRelationMapControlV2', 'cluster_cf_lock',
+    ),
+    (
+        'src/backend/utils/cache/relmapper.c',
+        'cluster_read_relmap_from_control', 'cluster_cf_lock',
+    ),
+    (
+        'src/backend/utils/cache/relmapper.c',
+        'cluster_redo_relmap_from_control', 'cluster_cf_lock',
+    ),
+    (
+        'src/backend/utils/cache/relmapper.c',
+        'relmap_writer_cf_enter_v2', 'cluster_cf_lock',
+    ),
 ]
 UNCHANGED_CALLERS = {
     (
         'src/backend/access/transam/xlog.c',
         'CreateCheckPoint',
-    ): '7ae23b2d177a85b7a27e1339546f301f65a0f55ff22bcf766906098f76908721',
+    ): '0ffde1dcc0237593eee5b3924df7703c2dbd4e3fca355fb9096375aec312dffb',
     (
         'src/backend/cluster/cluster_control_root.c',
         'acquire_clusterwide_cf',
@@ -98,7 +134,7 @@ UNCHANGED_CALLERS = {
     (
         'src/backend/cluster/cluster_control_root.c',
         'cluster_control_root_config_poll',
-    ): '085e898c2dbe37bf7d8792294e019a00b7cf2d347a2aa6267b0f1bec1b03602b',
+    ): '5ac586765e700c9f2bfe34183e9a3017c567b6a3b66e133667038fe8cbcb0f2b',
     (
         'src/backend/cluster/cluster_control_root.c',
         'cluster_control_root_v3_serving_poll',
@@ -106,7 +142,7 @@ UNCHANGED_CALLERS = {
     (
         'src/backend/cluster/cluster_control_root.c',
         'cluster_control_root_v3_terminal_history_blocked',
-    ): 'a0f7c2a25cfd2f39ba7326627fc8107c3b0a12073447ba392eeb3902e3cb287d',
+    ): '673b91537ea61b04e40177f746a953ad8a5e164ccf91ae077251b6f960b39853',
     (
         'src/backend/cluster/cluster_control_root.c',
         'cluster_control_root_v3_validate_rejoin_terminal',
@@ -114,15 +150,15 @@ UNCHANGED_CALLERS = {
     (
         'src/backend/cluster/cluster_control_root.c',
         'failure_v2_open_work',
-    ): 'd62131c1d92e5dbda40adb0cf3fc2cea9b4fab106a0f9407bea605c69bdfe3fb',
+    ): '25e38b89068ce6422c55facab4d7f61595e614b67d7ccb1b7606a840102a0afe',
     (
         'src/backend/cluster/cluster_control_root.c',
         'failure_v2_self_open_read',
-    ): 'dbd6ec87f0ed181508b56eacc79f31da4b45fb6256bcfe4659de74365fae31b9',
+    ): 'c951e6750e004d431d71b19696a3aac527879b306a02a894f28e6e2fe8e3d944',
     (
         'src/backend/cluster/cluster_control_root.c',
         'failure_v2_tail_read',
-    ): 'dd4ba15492093f7c2ae93e3147485ea2f38ddf70bd8fcd5a81875ea52bafeaf2',
+    ): '6542033f4eccbffb44e608734875f7f74eb6ab419037d527ef611d93ba11b2ff',
     (
         'src/backend/cluster/cluster_control_root.c',
         'initializer_observe_locked',
@@ -130,15 +166,15 @@ UNCHANGED_CALLERS = {
     (
         'src/backend/cluster/cluster_control_root.c',
         'read_canonical_version',
-    ): 'eec782d1e45d168ca10ad354672071beb58b2e318ec5f9e1e4a7bd8ddbcce027',
+    ): '622aec4b47e29d8ca90bb6b371ebeb907d44a3ae4c04938ee056878c3a6f5f71',
     (
         'src/backend/cluster/cluster_control_root.c',
         'read_retention_version',
-    ): 'd5f8f7bf8eb2fa7a980f17634ac4fff527ad12ecbab372046c73e013cb9131e7',
+    ): '7f41d7b70d642154ebdd8f984f00c6ecb9258da9d8e1c9fad858660df49739f3',
     (
         'src/backend/cluster/cluster_wal_inputs.c',
         'inputs_root',
-    ): '1a652ae3e4410ead99172ba0802668068cd60800ca93d8dd82f7156edd143b95',
+    ): '56f431a87982ec0e39a6e19bcdec61e49de0e416a6056986bca0164a8aafa36e',
     (
         'src/backend/cluster/cluster_wal_state.c',
         'cluster_wal_state_update_own',
@@ -213,7 +249,8 @@ def main():
     result = inspect(args.source_root)
     if args.report:
         args.report.write_text(json.dumps(result, indent=2) + "\n")
-    print("CF census PASS: 17 direct calls, 3 API definitions, "
+    print(f"CF census PASS: {len(result['direct_calls'])} direct calls, "
+          f"{len(result['definitions'])} API definitions, "
           + str(result["unchanged_caller_bodies"]) + " unchanged caller bodies")
 
 

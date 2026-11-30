@@ -65,8 +65,17 @@ GetSystemIdentifier(void)
 	return 1234;
 }
 
+/* The ONLINE fixture cannot borrow a cold recovery debt projection. */
 ClusterControlRootResult
-cluster_control_root_v3_read_control_locked(const uint8 uuid[16], uint64 system_identifier,
+cluster_control_debt_read_inputs_locked_v2(const struct ClusterRecoveryDebtProjectionV2 *accepted,
+	const uint8 uuid[16], uint64 system_identifier, ControlRootImage *root,
+	ControlFileData *common, ClusterControlRootFileToken *token)
+{
+	abort();
+}
+
+ClusterControlRootResult
+cluster_control_root_read_wal_inputs_locked(const uint8 uuid[16], uint64 system_identifier,
 	ControlRootImage *root, ControlFileData *common, ClusterControlRootFileToken *token)
 {
 	UT_ASSERT(cluster_cf_held_is_clusterwide(ShareLock));

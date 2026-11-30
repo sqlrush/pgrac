@@ -559,6 +559,49 @@ UT_TEST(native_creation_input_rejects_wrong_envelope_and_output_alias)
 	copy_end(&c);
 }
 
+/* The entry exercised here takes no suspended merge episode. Reaching a
+ * Startup episode callback would mean we crossed the fixture's boundary. */
+bool
+cluster_cold_typed_relmap_create_barrier_current_v2(ClusterColdTypedV1 *typed,
+	struct ClusterRecoveryFencePlan *fence, uint64 episode_id)
+{
+	abort();
+}
+
+bool
+cluster_cold_typed_relmap_create_barrier_record_current_v2(ClusterColdTypedV1 *typed,
+	struct ClusterRecoveryFencePlan *fence, uint64 episode_id, uint32 participant,
+	const ClusterWalSourceRef *source, XLogRecPtr read_ptr, XLogRecPtr end_ptr)
+{
+	abort();
+}
+
+bool
+cluster_cold_typed_relmap_create_barrier_record_held_v2(ClusterColdTypedV1 *typed,
+	struct ClusterRecoveryFencePlan *fence, uint64 episode_id, uint32 participant,
+	const ClusterWalSourceRef *source, XLogRecPtr read_ptr, XLogRecPtr end_ptr)
+{
+	abort();
+}
+
+bool
+cluster_cold_typed_relmap_create_barrier_confirmation_current_v2(ClusterColdTypedV1 *typed,
+	struct ClusterRecoveryFencePlan *fence, uint64 episode_id,
+	const ClusterControlRelmapRecoveryCreateV2 *authorization, uint32 participant,
+	const ClusterWalSourceRef *source, XLogRecPtr read_ptr, XLogRecPtr end_ptr)
+{
+	abort();
+}
+
+bool
+cluster_cold_typed_relmap_create_accept_confirmation_v2(ClusterColdTypedV1 *typed,
+	struct ClusterRecoveryFencePlan *fence, uint64 episode_id,
+	const ClusterRecoveryFileIdentityV2 *identity, const uint8 batch_uuid[16],
+	const ClusterControlRelmapRecoveryCreateV2 *authorization)
+{
+	abort();
+}
+
 #include "test_cluster_relmap_create_replay.inc"
 #include "test_cluster_relmap_recovery_create.inc"
 #include "test_cluster_relmap_create_receipt.inc"

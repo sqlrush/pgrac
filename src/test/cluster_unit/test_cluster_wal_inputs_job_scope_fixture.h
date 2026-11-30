@@ -11,6 +11,7 @@
 #include "cluster/cluster_wal_writer.h"
 #include "cluster_control_root_private.h"
 #include "cluster_wal_cut_job_private.h"
+#include "cluster/cluster_recovery_debt_internal.h"
 #include "test_cluster_wal_inputs_job_scope_types.inc"
 
 /* External enabled GUC input; it confers no ROOT/input proof. */

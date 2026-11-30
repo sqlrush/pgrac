@@ -27,7 +27,7 @@
  *	        progress / 53R61 join-rejected-stale / 53R62 clean-leave-in-progress
  *	        / 53R64 node-removed-fenced / 53R70 ges-timeout / 55R01
  *	        pcm-state-invalid.
- *	    L5  CLUSTER_WAIT_EVENTS_COUNT current snapshot = 121 (update-required
+ *	    L5  CLUSTER_WAIT_EVENTS_COUNT current snapshot = 127 (update-required
  *	        contract) — a future spec adding cluster wait events MUST bump this
  *	        snapshot and the dump/test baselines that count them.
  *	    L6  7 RAC core presence (roadmap: only all seven make it "RAC core"):
@@ -191,8 +191,8 @@ UT_TEST(test_beta_wait_events_count)
 	/* Current Stage 5 beta surface value.  update-required contract: a future
 	 * spec adding cluster wait events MUST bump this snapshot (and the dump/test
 	 * baselines that count them). */
-	/* PGRAC: includes the local startup phase publication wait. */
-	UT_ASSERT_EQ((int)CLUSTER_WAIT_EVENTS_COUNT, 124);
+	/* The startup publication, undo capacity, undo TX slot, and PCM GRD capacity waits are registered. */
+	UT_ASSERT_EQ((int)CLUSTER_WAIT_EVENTS_COUNT, 127);
 }
 
 

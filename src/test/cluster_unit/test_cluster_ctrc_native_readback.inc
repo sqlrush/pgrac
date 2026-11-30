@@ -32,7 +32,7 @@ native_readback_finish(CtrcReadNativeFixture *f, RfPageCtrcHeldStepV1 *held)
 {
 	UT_ASSERT_EQ(native_insert_records, 1); UT_ASSERT_EQ(native_install_writes, 1);
 	UT_ASSERT_EQ(native_install_syncs, 1); UT_ASSERT_EQ(ctrc_page_fd_opens, 1);
-	UT_ASSERT_EQ(ctrc_page_fd_closes, 0); UT_ASSERT(inputs_pin_held && ctrc_set_held == 2);
+	UT_ASSERT_EQ(ctrc_page_fd_closes, 0); UT_ASSERT(native_fpi_recovery_pins_held());
 	UT_ASSERT(cluster_shared_fs_page_close_v1(held->storage)); native_durable_finish(f);
 }
 

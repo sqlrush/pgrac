@@ -315,6 +315,9 @@ typedef struct ClusterRecoveryCtrcResultValueV1 {
 typedef struct ClusterRecoveryCtrcResultObservationV1 {
 	ClusterRecoveryCheckpointObservationV1 checkpoint;
 	ClusterRecoveryCtrcResultValueV1 result;
+	/* Zero until Startup releases its claim. Withheld when the original
+	 * managed table publication is in flight or superseded at observation. */
+	uint64 service_generation;
 } ClusterRecoveryCtrcResultObservationV1;
 
 /* LMON-only read of the original recovered INSTALL/native-DONE input.
@@ -333,8 +336,8 @@ extern bool cluster_recovery_ctrc_require_relmap_v1(const struct ClusterRecovery
 extern bool cluster_recovery_ctrc_result_observe_v1(ClusterRecoveryCtrcResultObservationV1 *out);
 /* Original LMON registers the complete independent component in that same
  * owner slot. A new collection/revocation invalidates its receipt. Neither
- * registration nor this accepted snapshot creates a release or service proof.
- * The snapshot is zero on refusal and carries the exact owner/result values. */
+ * registration nor observation retires protection. service_generation is set
+ * only by the completed Startup handoff. Refusal clears the entire snapshot. */
 extern bool cluster_recovery_ctrc_result_accept_v1(void);
 extern bool cluster_recovery_ctrc_result_observe_accepted_v1(ClusterRecoveryCtrcResultObservationV1 *out);
 extern bool cluster_recovery_checkpoint_register_v1(const struct ClusterRecoveryStartV1 *start);
@@ -393,6 +396,13 @@ extern bool cluster_recovery_tx_result_wait_v1(const struct ClusterRecoveryStart
  * Drift refuses, interrupts propagate, and no result or duty is retired here.
  * This is lifetime handoff only, not a service producer or completion proof. */
 extern bool cluster_recovery_ctrc_result_wait_v1(const struct ClusterRecoveryStartV1 *start);
+struct ClusterControlRelmapSelectionV2;
+/* Node zero's recovered checkpointer, with the original CF-X and a managed
+ * selection. Returns the Startup service generation after rereading that
+ * selection, or zero. The caller keeps its scope, selection and grant. */
+extern uint64 cluster_recovery_checkpoint_open_service_v4(
+	const struct ClusterRecoveryCheckpointScopeV1 *scope,
+	struct ClusterControlRelmapSelectionV2 *selection, uint64 cf_sequence, uint64 table_generation);
 /* Checkpointer-only, process-local opaque stable read; no I/O or write grant.
  * The original publisher must still prove ROOT/common/service and all normal
  * writer, membership, fence, durability and release conditions. */

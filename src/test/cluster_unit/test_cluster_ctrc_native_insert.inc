@@ -251,7 +251,7 @@ UT_TEST(test_native_insert_registers_exact_image_edge_and_original_window)
 		UT_ASSERT_EQ(native_insert_hashes, 1); UT_ASSERT_EQ(native_insert_capacity, 1);
 		UT_ASSERT_EQ(native_insert_records, 1); UT_ASSERT_EQ(native_insert_flushes, 1);
 		UT_ASSERT_EQ(test_tx_ir_releases, releases); UT_ASSERT_EQ(test_tx_ir_grants, grants);
-		UT_ASSERT(inputs_pin_held && ctrc_set_held == 2 && native_insert_page_held());
+		UT_ASSERT(native_fpi_recovery_pins_held() && native_insert_page_held());
 		UT_ASSERT_EQ(pread(f.main_fd, after.data, BLCKSZ, 7 * BLCKSZ), BLCKSZ);
 		UT_ASSERT(memcmp(before.data, after.data, BLCKSZ) == 0); native_insert_finish(&f);
 	}
@@ -269,7 +269,7 @@ UT_TEST(test_native_insert_refuses_held_lwlocks_before_hash_or_capacity)
 		UT_ASSERT(!caught);
 		UT_ASSERT(!result.wal_flushed); UT_ASSERT_EQ(result.window.key.window_seq, 0);
 		UT_ASSERT_EQ(native_insert_hashes, 0); UT_ASSERT_EQ(native_insert_capacity, 0);
-		UT_ASSERT(inputs_pin_held && ctrc_set_held == 2); native_insert_finish(&f);
+		UT_ASSERT(native_fpi_recovery_pins_held()); native_insert_finish(&f);
 	}
 }
 
@@ -280,7 +280,7 @@ UT_TEST(test_native_insert_page_collision_keeps_all_original_owners)
 	result = native_insert(&f, 2, 1024 * 1024);
 	UT_ASSERT(!result.wal_flushed); UT_ASSERT_EQ(result.window.key.window_seq, 0);
 	UT_ASSERT_EQ(native_insert_hashes, 1); UT_ASSERT_EQ(native_insert_capacity, 1);
-	UT_ASSERT_EQ(native_insert_begins, 0); UT_ASSERT(inputs_pin_held && ctrc_set_held == 2);
+	UT_ASSERT_EQ(native_insert_begins, 0); UT_ASSERT(native_fpi_recovery_pins_held());
 	native_insert_finish(&f);
 }
 
@@ -304,7 +304,7 @@ UT_TEST(test_native_insert_rejects_bad_actor_count_budget_and_frame)
 		}
 		result = native_insert(&f, count, budget);
 		UT_ASSERT(!result.wal_flushed); UT_ASSERT_EQ(result.window.key.window_seq, 0);
-		UT_ASSERT_EQ(native_insert_records, 0); UT_ASSERT(inputs_pin_held && ctrc_set_held == 2);
+		UT_ASSERT_EQ(native_insert_records, 0); UT_ASSERT(native_fpi_recovery_pins_held());
 		MyBackendType = B_STARTUP; ShutdownRequestPending = false; inputs_native_recovery = false;
 		native_insert_finish(&f);
 	}
@@ -317,7 +317,7 @@ UT_TEST(test_native_insert_rechecks_original_bytes_across_preparation)
 		CtrcReadNativeFixture f; RfPageCtrcFpiInsertV1 result;
 		native_insert_fixture(&f, 0); native_insert_fault = faults[i]; result = native_insert(&f, 2, 1024 * 1024);
 		UT_ASSERT(!result.wal_flushed); UT_ASSERT_EQ(result.window.key.window_seq, 0);
-		UT_ASSERT_EQ(native_insert_records, 0); UT_ASSERT(inputs_pin_held && ctrc_set_held == 2);
+		UT_ASSERT_EQ(native_insert_records, 0); UT_ASSERT(native_fpi_recovery_pins_held());
 		native_insert_finish(&f);
 	}
 }
@@ -330,7 +330,7 @@ UT_TEST(test_native_insert_preinsert_refusal_cancels_only_its_window)
 		UT_ASSERT(!result.wal_flushed); UT_ASSERT_EQ(result.window.key.window_seq, 0);
 		UT_ASSERT_EQ(native_insert_records, 0);
 		UT_ASSERT_EQ(native_fpi_region.thread_replay[128].stamp.phase, CLUSTER_RECOVERY_STAMP_EMPTY);
-		if (fault != 11) UT_ASSERT(inputs_pin_held && ctrc_set_held == 2);
+		if (fault != 11) UT_ASSERT(native_fpi_recovery_pins_held());
 		UT_ASSERT(native_insert_page_held()); native_insert_finish(&f);
 	}
 }
@@ -347,7 +347,7 @@ UT_TEST(test_native_insert_errors_free_private_memory_and_keep_debt)
 		PG_TRY(); { (void)native_insert(&f, 2, 1024 * 1024); }
 		PG_CATCH(); { caught = true; } PG_END_TRY();
 		UT_ASSERT(caught); UT_ASSERT_EQ(native_insert_records, 0);
-		UT_ASSERT(inputs_pin_held && ctrc_set_held == 2);
+		UT_ASSERT(native_fpi_recovery_pins_held());
 		if (fault == 3) {
 			UT_ASSERT(native_fpi_region.thread_replay[128].stamp.failed);
 			UT_ASSERT_EQ(native_fpi_region.thread_replay[128].stamp.phase, CLUSTER_RECOVERY_STAMP_PRE_INSERT);
@@ -366,7 +366,7 @@ UT_TEST(test_native_insert_registration_and_insert_failure_keep_failed_window)
 		PG_CATCH(); { caught = true; } PG_END_TRY();
 		UT_ASSERT(caught); UT_ASSERT(native_fpi_region.thread_replay[128].stamp.failed);
 		UT_ASSERT_EQ(native_fpi_region.thread_replay[128].stamp.phase, CLUSTER_RECOVERY_STAMP_INSERTING);
-		UT_ASSERT_EQ(native_insert_flushes, 0); UT_ASSERT(inputs_pin_held && ctrc_set_held == 2);
+		UT_ASSERT_EQ(native_insert_flushes, 0); UT_ASSERT(native_fpi_recovery_pins_held());
 		if (fault == 21) UT_ASSERT_EQ(test_last_error_level, PANIC);
 		test_capture_error_level = false;
 		CritSectionCount = 0; native_insert_finish(&f);
@@ -387,7 +387,7 @@ UT_TEST(test_native_insert_flush_failure_and_drift_keep_inserted_debt)
 		UT_ASSERT_EQ(native_fpi_region.thread_replay[1].stamp.phase, CLUSTER_RECOVERY_STAMP_INSERTED);
 		UT_ASSERT_EQ(native_fpi_region.thread_replay[1].stamp.record_start, 0x2000040);
 		UT_ASSERT_EQ(native_fpi_region.thread_replay[1].stamp.record_end, 0x2000240);
-		if (fault != 17) UT_ASSERT(inputs_pin_held && ctrc_set_held == 2);
+		if (fault != 17) UT_ASSERT(native_fpi_recovery_pins_held());
 		UT_ASSERT(native_insert_page_held()); native_insert_finish(&f);
 	}
 }
@@ -402,5 +402,5 @@ UT_TEST(test_native_insert_pending_window_cannot_start_another_record)
 	UT_ASSERT(!second.wal_flushed); UT_ASSERT_EQ(second.window.key.window_seq, 0);
 	UT_ASSERT_EQ(native_insert_records, 1);
 	UT_ASSERT(cluster_recovery_stamp_fpi_inserted_current_v1(&first.window, first.record_start, first.record_end));
-	UT_ASSERT(inputs_pin_held && ctrc_set_held == 2); native_insert_finish(&f);
+	UT_ASSERT(native_fpi_recovery_pins_held()); native_insert_finish(&f);
 }

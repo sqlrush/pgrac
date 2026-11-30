@@ -30,6 +30,7 @@ bool ctrc_native_fpi_original_c0(const struct ClusterRecoveryStartV1 *start,
 #define ClusterColdRecoveryTxC0Candidate ctrc_native_fpi_original_c0
 #define cluster_thread_recovery_pin_projection ctrc_native_fpi_fixture_cluster_thread_recovery_pin_projection
 #define cluster_thread_recovery_projection_current ctrc_native_fpi_fixture_cluster_thread_recovery_projection_current
+#define cluster_recovery_checkpoint_open_service_v4 ctrc_native_fpi_fixture_checkpoint_open_service_v4
 #define cluster_recovery_checkpoint_current_v1 ctrc_native_fpi_fixture_cluster_recovery_checkpoint_current_v1
 #define cluster_recovery_checkpoint_observe_v1 ctrc_native_fpi_fixture_cluster_recovery_checkpoint_observe_v1
 #define cluster_recovery_stamp_worker_begin_v1 ctrc_native_fpi_fixture_cluster_recovery_stamp_worker_begin_v1
@@ -46,6 +47,7 @@ bool ctrc_native_fpi_original_c0(const struct ClusterRecoveryStartV1 *start,
 #undef cluster_wal_writer_check
 #undef cluster_thread_recovery_pin_projection
 #undef cluster_thread_recovery_projection_current
+#undef cluster_recovery_checkpoint_open_service_v4
 #undef cluster_recovery_checkpoint_current_v1
 #undef cluster_recovery_checkpoint_observe_v1
 #undef cluster_recovery_stamp_worker_begin_v1
@@ -213,6 +215,13 @@ native_fpi_rebind(CtrcReadNativeFixture *f)
 	UT_ASSERT_EQ(rf_page_authority_ctrc_replays_promote_nowait_v1(f->page.page.authority), 0);
 }
 
+/* Startup borrows the original recovery pin; this path owns no foreground read pin. */
+static bool
+native_fpi_recovery_pins_held(void)
+{
+	return inputs_recovery_held && !inputs_pin_held && ctrc_set_held == 2;
+}
+
 static void
 native_fpi_fixture(CtrcReadNativeFixture *f, unsigned itls, bool checksums)
 {
@@ -342,7 +351,7 @@ UT_TEST(test_native_fpi_projects_entire_page_from_original_c0_and_commit)
 			}
 			UT_ASSERT_EQ(((PageHeader)disk.data)->pd_block_scn, f.page.target.expected_result.mutation_token);
 			UT_ASSERT_EQ(test_tx_ir_releases, releases); UT_ASSERT_EQ(test_tx_ir_grants, grants);
-			UT_ASSERT_EQ(test_cf_lock_calls, cf); UT_ASSERT(inputs_pin_held && ctrc_set_held == 2);
+			UT_ASSERT_EQ(test_cf_lock_calls, cf); UT_ASSERT(native_fpi_recovery_pins_held());
 			UT_ASSERT_EQ(pread(f.main_fd, after.data, BLCKSZ, 7 * BLCKSZ), BLCKSZ);
 			UT_ASSERT(memcmp(disk.data, after.data, BLCKSZ) == 0); native_fpi_finish(&f);
 		}
@@ -398,7 +407,7 @@ UT_TEST(test_native_fpi_input_drift_at_each_read_never_publishes)
 			native_fpi_fixture(&f, 8, true);
 			ctrc_read_native_drift_at = read; ctrc_read_native_drift_kind = kind == 0 ? 0 : kind == 1 ? 4 : 19;
 			native_fpi_refused(&f); UT_ASSERT_EQ(ctrc_read_native_reads, read);
-			UT_ASSERT_EQ(native_fpi_tokens, 0); UT_ASSERT(inputs_pin_held && ctrc_set_held == 2);
+			UT_ASSERT_EQ(native_fpi_tokens, 0); UT_ASSERT(native_fpi_recovery_pins_held());
 			native_fpi_finish(&f);
 		}
 }
@@ -409,7 +418,7 @@ UT_TEST(test_native_fpi_rechecks_all_original_inputs_after_token_producer)
 		CtrcReadNativeFixture f;
 		native_fpi_fixture(&f, 8, false); native_fpi_token_fault = fault;
 		native_fpi_refused(&f); UT_ASSERT_EQ(native_fpi_tokens, 1);
-		UT_ASSERT_EQ(ctrc_read_native_reads, 5); UT_ASSERT(inputs_pin_held && ctrc_set_held == 2);
+		UT_ASSERT_EQ(ctrc_read_native_reads, 5); UT_ASSERT(native_fpi_recovery_pins_held());
 		native_fpi_finish(&f);
 	}
 }
@@ -426,7 +435,7 @@ UT_TEST(test_native_fpi_error_frees_only_private_snapshot)
 		PG_CATCH(); { caught = true; } PG_END_TRY();
 		UT_ASSERT(caught); UT_ASSERT(native_fpi_allocation == NULL);
 		UT_ASSERT_EQ(native_fpi_allocs, native_fpi_frees); UT_ASSERT_EQ(test_tx_ir_releases, releases);
-		UT_ASSERT(inputs_pin_held && ctrc_set_held == 2); native_fpi_finish(&f);
+		UT_ASSERT(native_fpi_recovery_pins_held()); native_fpi_finish(&f);
 	}
 }
 

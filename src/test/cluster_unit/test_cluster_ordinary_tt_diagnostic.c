@@ -4,6 +4,7 @@
 
 #include "miscadmin.h"
 #include "cluster/cluster_epoch.h"
+#include "cluster/cluster_content_trace.h"
 #include "cluster/cluster_gcs_block.h"
 #include "cluster/cluster_gcs_block_dedup.h"
 #include "cluster/cluster_gcs_reqid.h"
@@ -252,6 +253,13 @@ gcs_block_stage_forward_wait(ClusterGcsBlockOutstandingSlot *slot, int32 dest,
 	return true;
 }
 
+/* This fixture exercises the ordinary TT diagnostic with capacity tracing disabled. */
+bool cluster_trace_gcs_capacity;
+void
+cluster_content_trace_gcs_capacity(const ClusterContentTraceGcsCapacity *cut)
+{
+	abort();
+}
 #include "test_cluster_ordinary_tt_diagnostic.inc"
 
 static BufferTag

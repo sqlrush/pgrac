@@ -14,6 +14,8 @@
 #include "utils/relmapper.h"
 #include "catalog/pg_tablespace_d.h"
 #include "catalog/storage.h"
+#include "test_cluster_native_files_unavailable.h"
+#include "cluster/cluster_relmap_control.h"
 #include "cluster/cluster_relmap_recovery.h"
 #include "test_cluster_relmap_physical_pair.h"
 
@@ -139,6 +141,22 @@ cluster_relmap_authority_v2_write_pending(const ClusterRelmapV2Namespace *identi
 	if (stage_fault == 3)
 		ereport(ERROR, (errcode(ERRCODE_DISK_FULL), errmsg("controlled pending pair error")));
 	return true;
+}
+
+/* The raw producer tests never open a managed selection. */
+static bool
+relmap_writer_finish_managed_v2(bool is_commit)
+{
+	abort();
+}
+
+static ClusterRelmapV2ClearResult
+relmap_runtime_finish_managed_pair(const ClusterRelmapOwnerSampleV2 *sample,
+	const ClusterRecoveryFileIdentityV2 *identity, const ClusterRelmapV2Image *staged,
+	ClusterRelmapRetentionDirectory *directory, const ClusterRelmapRetentionKey *key,
+	bool publish)
+{
+	abort();
 }
 
 #include "test_cluster_xid_retention_stage_product.inc"

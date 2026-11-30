@@ -2,6 +2,8 @@
  * Native mutation/authority providers remain the existing SIDE fixture.
  * Author: SqlRush <sqlrush@gmail.com>
  * Spec: 2026-10-14-pre2-m5-e1-format-closure-v1.md */
+#include "postgres.h"
+#include "cluster/cluster_wal_inputs.h"
 #define RELMAP_CENSUS_FIXTURE_ONLY
 #include "test_cluster_relmap_retention_census.c"
 
@@ -16,6 +18,47 @@ int side_xact_fixture_main(void);
 #include "test_cluster_side_xact.c"
 #undef main
 #undef ExceptionalCondition
+
+/* The seven cases rebuild from a borrowed pair and sealed SIDE only.
+ * No native execution batch, merge claim, or WAL-input scope is supplied. */
+bool cluster_shared_catalog = false;
+
+bool
+cluster_recovery_merge_claim_is_held(void)
+{
+	return false;
+}
+
+bool
+cluster_relmap_authority_x_held(void)
+{
+	return false;
+}
+
+uint32
+cluster_wal_inputs_relmap_count_v1(ClusterWalInputsV1 *inputs)
+{
+	abort();
+}
+
+bool
+cluster_wal_inputs_relmap_source_current_v1(const ClusterRecoveryRelmapSourceV1 *source)
+{
+	abort();
+}
+
+void
+cluster_wal_inputs_relmap_source_fail_v1(const ClusterRecoveryRelmapSourceV1 *source)
+{
+	abort();
+}
+
+bool
+cluster_undo_recovery_cold_single_source_v1(const ClusterWalSourceRef *source,
+	const ClusterControlRootSnapshot *checkpoint, XLogRecPtr redo, uint64 scope_serial)
+{
+	abort();
+}
 
 typedef struct CensusSideFixture {
 	ClusterRelmapPendingSideSource source;

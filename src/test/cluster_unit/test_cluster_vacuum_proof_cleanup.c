@@ -1051,11 +1051,77 @@ cluster_heap_freeze_cohort_current(const ClusterHeapFreezeCohortObservation *exp
 
 #include "test_cluster_vacuum_observed_bounds.inc"
 
+static LVRelState admitted_vacrel;
+static bool admitted_captured;
+
+static ClusterHeapFreezeProofStatusV1
+observe_admitted(LVRelState *state, Buffer buffer, const PcmAuthoritySnapshot *authority,
+				 uint64 master, const ClusterSemanticAdmissionToken *token, bool *rows_current);
+
+/* The extraction contains both definitions, admitted phase first. Restore the
+ * observer name at the outer definition so only its call is intercepted. */
+#define lazy_collect_shared_freeze_proofs_admitted observe_admitted
+#pragma push_macro("lazy_collect_shared_freeze_proofs_admitted")
+#undef lazy_collect_shared_freeze_proofs_admitted
+#define lazy_collect_shared_freeze_proofs(...) \
+	_Pragma("pop_macro(\"lazy_collect_shared_freeze_proofs_admitted\")") \
+	collect_with_original_owner(__VA_ARGS__)
 #include "test_cluster_vacuum_proof_cleanup.inc"
+#undef lazy_collect_shared_freeze_proofs
+#undef lazy_collect_shared_freeze_proofs_admitted
+
+static ClusterHeapFreezeProofStatusV1
+observe_admitted(LVRelState *state, Buffer buffer, const PcmAuthoritySnapshot *authority,
+				 uint64 master, const ClusterSemanticAdmissionToken *token, bool *rows_current)
+{
+	ClusterHeapFreezeProofStatusV1 status = lazy_collect_shared_freeze_proofs_admitted(
+		state, buffer, authority, master, token, rows_current);
+
+	UT_ASSERT(token->entered && debt == 1);
+	if (state->shared_freeze_cohort_observed) {
+		UT_ASSERT(state->shared_freeze_input.freeze_policy == &state->cutoffs.SharedFreezePolicySample);
+		UT_ASSERT(state->shared_freeze_input.freeze_cohort == &state->shared_freeze_cohort);
+	}
+	admitted_vacrel = *state;
+	admitted_captured = true;
+	return status;
+}
+
+static void
+check_retired_sources(const LVRelState *state)
+{
+	UT_ASSERT(state->shared_freeze_input.freeze_policy == NULL);
+	UT_ASSERT(state->shared_freeze_input.freeze_cohort == NULL);
+	UT_ASSERT_EQ(state->shared_freeze_xmin_candidates.target_count, 0);
+	UT_ASSERT_EQ(state->shared_freeze_aborted_xmax_candidates.target_count, 0);
+	UT_ASSERT(!state->shared_freeze_cohort_observed);
+	UT_ASSERT(!state->shared_freeze_fence_valid);
+}
+
+static ClusterHeapFreezeProofStatusV1
+lazy_collect_shared_freeze_proofs(LVRelState *state, Buffer buffer)
+{
+	unsigned previous_leaves = leaves;
+	ClusterHeapFreezeProofStatusV1 status;
+
+	admitted_captured = false;
+	status = collect_with_original_owner(state, buffer);
+	UT_ASSERT(admitted_captured == (leaves != previous_leaves));
+	check_retired_sources(state);
+	return status;
+}
+
+/* Early refusal and ERROR have no returned admitted result. */
+static const LVRelState *
+phase_observation(void)
+{
+	return admitted_captured ? &admitted_vacrel : &vacrel;
+}
 
 static void
 reset_fixture(void)
 {
+	admitted_captured = false;
 	fixture_original_admission_enabled = false;
 	writer_resumes = writer_releases = 0;
 	writer_scope_active = false;
@@ -1202,6 +1268,7 @@ collect_catches_error(void)
 		caught = true;
 	}
 	PG_END_TRY();
+	check_retired_sources(&vacrel);
 	return caught;
 }
 
@@ -1220,7 +1287,7 @@ check_error_cleanup(const char *order)
 	UT_ASSERT(error_context_stack == NULL);
 	UT_ASSERT(exit_callback == NULL);
 	UT_ASSERT_EQ(vacrel.shared_freeze_proofs.proof_count, 0);
-	UT_ASSERT(!vacrel.shared_freeze_fence_valid);
+	UT_ASSERT(!phase_observation()->shared_freeze_fence_valid);
 }
 
 UT_TEST(invalid_input_does_not_leave)
@@ -1250,7 +1317,7 @@ UT_TEST(normal_success_leaves_once)
 	UT_ASSERT_EQ(leaves, 1);
 	UT_ASSERT_EQ(debt, 0);
 	UT_ASSERT_EQ(vacrel.shared_freeze_proofs.proof_count, 1);
-	UT_ASSERT(vacrel.shared_freeze_fence_valid);
+	UT_ASSERT(phase_observation()->shared_freeze_fence_valid);
 	UT_ASSERT(PG_exception_stack == NULL);
 }
 
@@ -1355,7 +1422,7 @@ UT_TEST(evicted_page_requests_retry_without_fetch)
 	UT_ASSERT_EQ(repins, 1);
 	UT_ASSERT_EQ(lock_attempts, 0);
 	UT_ASSERT_EQ(validations, 0);
-	UT_ASSERT(!vacrel.shared_freeze_fence_valid);
+	UT_ASSERT(!phase_observation()->shared_freeze_fence_valid);
 	UT_ASSERT_STR_EQ(cleanup_order, "A");
 }
 
@@ -1378,7 +1445,7 @@ UT_TEST(changed_page_bytes_requests_retry)
 	UT_ASSERT_EQ(lazy_collect_shared_freeze_proofs(&vacrel, 1), CLUSTER_HEAP_FREEZE_PROOF_RETRY_CHANGED);
 	UT_ASSERT_EQ(page_checks, 1);
 	UT_ASSERT_EQ(validations, 0);
-	UT_ASSERT(!vacrel.shared_freeze_fence_valid);
+	UT_ASSERT(!phase_observation()->shared_freeze_fence_valid);
 	UT_ASSERT_STR_EQ(cleanup_order, "LPA");
 }
 
@@ -1420,7 +1487,7 @@ UT_TEST(changed_pcm_authority_and_admission_request_retry)
 	UT_ASSERT_EQ(vacrel.shared_freeze_fence.holder_sequence, 8);
 	UT_ASSERT_EQ(vacrel.shared_freeze_fence.master_sequence, 12);
 	UT_ASSERT(validation_under_lock);
-	UT_ASSERT(!vacrel.shared_freeze_fence_valid);
+	UT_ASSERT(!phase_observation()->shared_freeze_fence_valid);
 	UT_ASSERT_STR_EQ(cleanup_order, "LPA");
 }
 
@@ -1526,7 +1593,7 @@ UT_TEST(cache_off_success_uses_only_local_cleanup)
 	UT_ASSERT(!collect_catches_error());
 	UT_ASSERT_EQ(collected_status, CLUSTER_HEAP_FREEZE_PROOF_PROVEN);
 	UT_ASSERT_EQ(leaves, 1);
-	UT_ASSERT(vacrel.shared_freeze_fence_valid);
+	UT_ASSERT(phase_observation()->shared_freeze_fence_valid);
 	check_local_cleanup_without_pcm_release("LPA");
 }
 
@@ -1539,7 +1606,7 @@ UT_TEST(cache_off_changed_page_uses_only_local_cleanup)
 	UT_ASSERT(!collect_catches_error());
 	UT_ASSERT_EQ(collected_status, CLUSTER_HEAP_FREEZE_PROOF_RETRY_CHANGED);
 	UT_ASSERT_EQ(leaves, 1);
-	UT_ASSERT(!vacrel.shared_freeze_fence_valid);
+	UT_ASSERT(!phase_observation()->shared_freeze_fence_valid);
 	check_local_cleanup_without_pcm_release("LPA");
 }
 
@@ -1664,7 +1731,7 @@ UT_TEST(needs_cleanout_uses_captured_scn_under_original_admission)
 	UT_ASSERT_EQ(hint_begins, 1);
 	UT_ASSERT_EQ(hint_finishes, 1);
 	UT_ASSERT_EQ(memcmp(resident_page.data, expected.data, BLCKSZ), 0);
-	UT_ASSERT(!vacrel.shared_freeze_fence_valid);
+	UT_ASSERT(!phase_observation()->shared_freeze_fence_valid);
 	check_local_cleanup_without_pcm_release("LPA");
 }
 
@@ -1745,7 +1812,7 @@ UT_TEST(refused_retained_pair_keeps_other_exact_carrier_without_retrying)
 	UT_ASSERT_EQ(resolves, 2);
 	UT_ASSERT_EQ(hint_finishes, 1);
 	UT_ASSERT_EQ(memcmp(resident_page.data, expected.data, BLCKSZ), 0);
-	UT_ASSERT(!vacrel.shared_freeze_fence_valid);
+	UT_ASSERT(!phase_observation()->shared_freeze_fence_valid);
 	check_local_cleanup_without_pcm_release("LPA");
 }
 
@@ -1808,9 +1875,9 @@ UT_TEST(canonical_and_retained_evidence_share_only_one_hint_write)
 	UT_ASSERT_EQ(retained_resolves, 2);
 	UT_ASSERT_EQ(hint_finishes, 1);
 	UT_ASSERT_EQ(memcmp(resident_page.data, expected.data, BLCKSZ), 0);
-	UT_ASSERT(!vacrel.shared_freeze_fence_valid);
-	UT_ASSERT(!vacrel.shared_freeze_cohort_observed);
-	UT_ASSERT_EQ(vacrel.shared_freeze_xmin_candidates.target_count, 0);
+	UT_ASSERT(!phase_observation()->shared_freeze_fence_valid);
+	UT_ASSERT(!phase_observation()->shared_freeze_cohort_observed);
+	UT_ASSERT_EQ(phase_observation()->shared_freeze_xmin_candidates.target_count, 0);
 	check_local_cleanup_without_pcm_release("LPA");
 }
 
@@ -1879,7 +1946,7 @@ UT_TEST(committed_carriers_use_one_versioned_hint_and_invalidate_saved_fence)
 	UT_ASSERT_EQ(CritSectionCount, 0);
 	UT_ASSERT_EQ(memcmp(resident_page.data, expected.data, BLCKSZ), 0);
 	UT_ASSERT_EQ(vacrel.shared_freeze_proofs.proof_count, 2);
-	UT_ASSERT(!vacrel.shared_freeze_fence_valid);
+	UT_ASSERT(!phase_observation()->shared_freeze_fence_valid);
 	check_local_cleanup_without_pcm_release("LPA");
 }
 
@@ -2062,7 +2129,7 @@ check_mixed_cleanout(const PGAlignedBlock *expected)
 	UT_ASSERT_EQ(CritSectionCount, 0);
 	UT_ASSERT_EQ(memcmp(resident_page.data, expected->data, BLCKSZ), 0);
 	UT_ASSERT_EQ(vacrel.shared_freeze_proofs.proof_count, 0);
-	UT_ASSERT(!vacrel.shared_freeze_fence_valid);
+	UT_ASSERT(!phase_observation()->shared_freeze_fence_valid);
 	UT_ASSERT_EQ(enters, 1);
 	UT_ASSERT_EQ(leaves, 1);
 	UT_ASSERT_EQ(debt, 0);
@@ -2191,7 +2258,7 @@ UT_TEST(partial_cleanout_cancel_preserves_error_and_backend_reuse)
 	UT_ASSERT_EQ(leaves, 2);
 	UT_ASSERT_EQ(debt, 0);
 	UT_ASSERT_EQ(memcmp(resident_page.data, expected.data, BLCKSZ), 0);
-	UT_ASSERT(!vacrel.shared_freeze_fence_valid);
+	UT_ASSERT(!phase_observation()->shared_freeze_fence_valid);
 	check_local_cleanup_without_pcm_release("LPALPA");
 }
 
@@ -2251,7 +2318,7 @@ UT_TEST(aborted_modifier_binding_runs_after_local_release_under_original_admissi
 	UT_ASSERT_EQ(lazy_collect_shared_freeze_proofs(&vacrel, 1), CLUSTER_HEAP_FREEZE_PROOF_PROVEN);
 	UT_ASSERT_EQ(aborted_target_bindings, 1);
 	UT_ASSERT_EQ(aborted_candidate_selections, 1);
-	UT_ASSERT_EQ(vacrel.shared_freeze_aborted_xmax_candidates.target_count, 1);
+	UT_ASSERT_EQ(phase_observation()->shared_freeze_aborted_xmax_candidates.target_count, 1);
 	UT_ASSERT_EQ(vacrel.shared_freeze_batch.tuples[0].aborted_xmax_target_proof_index, 0);
 	UT_ASSERT_EQ(debt, 0);
 	UT_ASSERT_STR_EQ(cleanup_order, "LPA");
@@ -2271,7 +2338,7 @@ UT_TEST(rejected_or_cleaned_collection_retires_aborted_modifier_association)
 		}
 		vacrel.shared_freeze_aborted_xmax_candidates.target_count = 7;
 		(void)lazy_collect_shared_freeze_proofs(&vacrel, 1);
-		UT_ASSERT_EQ(vacrel.shared_freeze_aborted_xmax_candidates.target_count, 0);
+		UT_ASSERT_EQ(phase_observation()->shared_freeze_aborted_xmax_candidates.target_count, 0);
 		UT_ASSERT_EQ(aborted_candidate_selections, 0);
 		UT_ASSERT_EQ(aborted_target_bindings, 0);
 		UT_ASSERT_EQ(vacrel.shared_freeze_batch.tuples[0].aborted_xmax_target_proof_index,
@@ -2287,8 +2354,8 @@ UT_TEST(aborted_candidate_refusal_keeps_original_canonical_proof)
 	vacrel.shared_freeze_aborted_xmax_candidates.target_count = 7;
 	UT_ASSERT_EQ(lazy_collect_shared_freeze_proofs(&vacrel, 1), CLUSTER_HEAP_FREEZE_PROOF_PROVEN);
 	UT_ASSERT_EQ(aborted_candidate_selections, 1);
-	UT_ASSERT_EQ(vacrel.shared_freeze_aborted_xmax_candidates.target_count, 0);
-	UT_ASSERT(vacrel.shared_freeze_fence_valid);
+	UT_ASSERT_EQ(phase_observation()->shared_freeze_aborted_xmax_candidates.target_count, 0);
+	UT_ASSERT(phase_observation()->shared_freeze_fence_valid);
 	UT_ASSERT_EQ(vacrel.shared_freeze_proofs.proof_count, 1);
 	UT_ASSERT_EQ(debt, 0);
 }
@@ -2297,10 +2364,10 @@ UT_TEST(aborted_candidates_next_collection_cannot_reuse_preceding_rows)
 {
 	reset_fixture();
 	UT_ASSERT_EQ(lazy_collect_shared_freeze_proofs(&vacrel, 1), CLUSTER_HEAP_FREEZE_PROOF_PROVEN);
-	UT_ASSERT_EQ(vacrel.shared_freeze_aborted_xmax_candidates.target_count, 1);
+	UT_ASSERT_EQ(phase_observation()->shared_freeze_aborted_xmax_candidates.target_count, 1);
 	unknown_outcome = true;
 	UT_ASSERT_EQ(lazy_collect_shared_freeze_proofs(&vacrel, 1), CLUSTER_HEAP_FREEZE_PROOF_KEEP_UNPROVEN);
-	UT_ASSERT_EQ(vacrel.shared_freeze_aborted_xmax_candidates.target_count, 0);
+	UT_ASSERT_EQ(phase_observation()->shared_freeze_aborted_xmax_candidates.target_count, 0);
 	UT_ASSERT_EQ(aborted_candidate_selections, 1);
 	UT_ASSERT_EQ(debt, 0);
 }
@@ -2328,9 +2395,9 @@ check_no_cohort(void)
 {
 	ClusterHeapFreezeCohortObservation empty = {0};
 
-	UT_ASSERT(!vacrel.shared_freeze_cohort_observed);
-	UT_ASSERT(!FullTransactionIdIsValid(vacrel.shared_freeze_candidate_limit_full));
-	UT_ASSERT_EQ(memcmp(&vacrel.shared_freeze_cohort, &empty, sizeof(empty)), 0);
+	UT_ASSERT(!phase_observation()->shared_freeze_cohort_observed);
+	UT_ASSERT(!FullTransactionIdIsValid(phase_observation()->shared_freeze_candidate_limit_full));
+	UT_ASSERT_EQ(memcmp(&phase_observation()->shared_freeze_cohort, &empty, sizeof(empty)), 0);
 }
 
 UT_TEST(cohort_observation_uses_original_admission_after_local_release)
@@ -2341,11 +2408,11 @@ UT_TEST(cohort_observation_uses_original_admission_after_local_release)
 	UT_ASSERT_EQ(cohort_calls, 1);
 	UT_ASSERT_EQ(bindings_at_cohort, 0);
 	UT_ASSERT_EQ(target_bindings, 1);
-	UT_ASSERT(vacrel.shared_freeze_cohort_observed);
-	UT_ASSERT_EQ(memcmp(&vacrel.shared_freeze_cohort, &cohort_value, sizeof(cohort_value)), 0);
-	UT_ASSERT_EQ(U64FromFullTransactionId(vacrel.shared_freeze_candidate_limit_full),
+	UT_ASSERT(phase_observation()->shared_freeze_cohort_observed);
+	UT_ASSERT_EQ(memcmp(&phase_observation()->shared_freeze_cohort, &cohort_value, sizeof(cohort_value)), 0);
+	UT_ASSERT_EQ(U64FromFullTransactionId(phase_observation()->shared_freeze_candidate_limit_full),
 		cohort_value.active_full_xid_min);
-	UT_ASSERT(vacrel.shared_freeze_fence_valid);
+	UT_ASSERT(phase_observation()->shared_freeze_fence_valid);
 	UT_ASSERT_EQ(enters, 1);
 	UT_ASSERT_EQ(leaves, 1);
 	UT_ASSERT_EQ(debt, 0);
@@ -2358,7 +2425,7 @@ UT_TEST(saved_cohort_receipt_checked_before_creation_binding)
 	set_shared_policy(80);
 	UT_ASSERT_EQ(lazy_collect_shared_freeze_proofs(&vacrel, 1), CLUSTER_HEAP_FREEZE_PROOF_PROVEN);
 	UT_ASSERT_EQ(cohort_receipt_checks, 1);
-	UT_ASSERT(vacrel.shared_freeze_cohort_observed);
+	UT_ASSERT(phase_observation()->shared_freeze_cohort_observed);
 	UT_ASSERT_EQ(target_bindings, 1);
 	UT_ASSERT_EQ(debt, 0);
 }
@@ -2375,7 +2442,7 @@ UT_TEST(saved_cohort_receipt_refusals_keep_independent_proof_only)
 		UT_ASSERT_EQ(cohort_receipt_checks, 1);
 		check_no_cohort();
 		UT_ASSERT_EQ(target_bindings, 1);
-		UT_ASSERT(vacrel.shared_freeze_fence_valid);
+		UT_ASSERT(phase_observation()->shared_freeze_fence_valid);
 		UT_ASSERT_EQ(debt, 0);
 		UT_ASSERT_EQ(leaves, 1);
 	}
@@ -2402,8 +2469,8 @@ UT_TEST(cohort_source_fence_is_rechecked_after_policy_before_binding)
 	set_shared_policy(80);
 	UT_ASSERT_EQ(lazy_collect_shared_freeze_proofs(&vacrel, 1), CLUSTER_HEAP_FREEZE_PROOF_PROVEN);
 	UT_ASSERT_EQ(cohort_fence_checks, 1);
-	UT_ASSERT(vacrel.shared_freeze_cohort_observed);
-	UT_ASSERT_EQ(memcmp(&vacrel.shared_freeze_cohort.admission_fence,
+	UT_ASSERT(phase_observation()->shared_freeze_cohort_observed);
+	UT_ASSERT_EQ(memcmp(&phase_observation()->shared_freeze_cohort.admission_fence,
 		&cohort_value.admission_fence, sizeof(cohort_value.admission_fence)), 0);
 	UT_ASSERT_EQ(target_bindings, 1);
 	UT_ASSERT_EQ(debt, 0);
@@ -2419,7 +2486,7 @@ UT_TEST(stale_cohort_source_fence_keeps_proof_without_saving_candidate)
 	UT_ASSERT_EQ(cohort_fence_checks, 1);
 	check_no_cohort();
 	UT_ASSERT_EQ(target_bindings, 1);
-	UT_ASSERT(vacrel.shared_freeze_fence_valid);
+	UT_ASSERT(phase_observation()->shared_freeze_fence_valid);
 	UT_ASSERT_EQ(debt, 0);
 	UT_ASSERT_EQ(leaves, 1);
 	UT_ASSERT_STR_EQ(cleanup_order, "LPA");
@@ -2467,8 +2534,8 @@ UT_TEST(cohort_candidate_cannot_raise_original_full_policy_bound)
 	set_shared_policy(40);
 	UT_ASSERT_EQ(lazy_collect_shared_freeze_proofs(&vacrel, 1), CLUSTER_HEAP_FREEZE_PROOF_PROVEN);
 	UT_ASSERT_EQ(cohort_calls, 1);
-	UT_ASSERT(vacrel.shared_freeze_cohort_observed);
-	UT_ASSERT(FullTransactionIdEquals(vacrel.shared_freeze_candidate_limit_full,
+	UT_ASSERT(phase_observation()->shared_freeze_cohort_observed);
+	UT_ASSERT(FullTransactionIdEquals(phase_observation()->shared_freeze_candidate_limit_full,
 		vacrel.cutoffs.SharedFreezeLimitFull));
 }
 
@@ -2484,7 +2551,7 @@ UT_TEST(cohort_refusals_clear_observation_without_rejecting_original_proof)
 		UT_ASSERT_EQ(lazy_collect_shared_freeze_proofs(&vacrel, 1), CLUSTER_HEAP_FREEZE_PROOF_PROVEN);
 		UT_ASSERT_EQ(cohort_calls, 1);
 		check_no_cohort();
-		UT_ASSERT(vacrel.shared_freeze_fence_valid);
+		UT_ASSERT(phase_observation()->shared_freeze_fence_valid);
 		UT_ASSERT_EQ(target_bindings, 1);
 		UT_ASSERT_EQ(leaves, 1);
 	}
@@ -2516,7 +2583,7 @@ UT_TEST(mismatched_or_malformed_cohort_never_publishes_candidate)
 		UT_ASSERT_EQ(lazy_collect_shared_freeze_proofs(&vacrel, 1), CLUSTER_HEAP_FREEZE_PROOF_PROVEN);
 		UT_ASSERT_EQ(cohort_calls, 1);
 		check_no_cohort();
-		UT_ASSERT(vacrel.shared_freeze_fence_valid);
+		UT_ASSERT(phase_observation()->shared_freeze_fence_valid);
 		UT_ASSERT_EQ(debt, 0);
 	}
 }
@@ -2538,7 +2605,7 @@ UT_TEST(revoked_or_mismatched_original_policy_cannot_publish_cohort)
 		UT_ASSERT_EQ(cohort_calls, variant == 0 ? 1 : 0);
 		UT_ASSERT_EQ(policy_checks, variant == 0 ? 1 : 0);
 		UT_ASSERT_EQ(target_bindings, 1);
-		UT_ASSERT(vacrel.shared_freeze_fence_valid);
+		UT_ASSERT(phase_observation()->shared_freeze_fence_valid);
 		UT_ASSERT_EQ(debt, 0);
 		UT_ASSERT_EQ(leaves, 1);
 	}
@@ -2609,7 +2676,7 @@ UT_TEST(admission_change_during_cohort_sample_requests_retry_before_binding)
 	UT_ASSERT_EQ(lazy_collect_shared_freeze_proofs(&vacrel, 1), CLUSTER_HEAP_FREEZE_PROOF_RETRY_CHANGED);
 	UT_ASSERT_EQ(cohort_calls, 1);
 	check_no_cohort();
-	UT_ASSERT(!vacrel.shared_freeze_fence_valid);
+	UT_ASSERT(!phase_observation()->shared_freeze_fence_valid);
 	UT_ASSERT_EQ(target_bindings, 0);
 	UT_ASSERT_EQ(vacrel.shared_freeze_batch.tuples[0].creation_target_proof_index,
 		CLUSTER_HEAP_FREEZE_NO_CREATION_TARGET);
@@ -2628,7 +2695,7 @@ UT_TEST(refused_cohort_still_rechecks_original_admission)
 	UT_ASSERT_EQ(cohort_calls, 1);
 	check_no_cohort();
 	UT_ASSERT_EQ(target_bindings, 0);
-	UT_ASSERT(!vacrel.shared_freeze_fence_valid);
+	UT_ASSERT(!phase_observation()->shared_freeze_fence_valid);
 	UT_ASSERT_EQ(debt, 0);
 }
 
@@ -2659,7 +2726,7 @@ UT_TEST(cohort_cancel_preserves_error_and_allows_same_backend_reuse)
 	UT_ASSERT_EQ(enters, 2);
 	UT_ASSERT_EQ(leaves, 2);
 	UT_ASSERT_EQ(debt, 0);
-	UT_ASSERT(vacrel.shared_freeze_cohort_observed);
+	UT_ASSERT(phase_observation()->shared_freeze_cohort_observed);
 }
 
 UT_TEST(next_collection_cannot_reuse_previous_cohort_on_sample_refusal)
@@ -2667,7 +2734,7 @@ UT_TEST(next_collection_cannot_reuse_previous_cohort_on_sample_refusal)
 	reset_fixture();
 	set_shared_policy(80);
 	UT_ASSERT_EQ(lazy_collect_shared_freeze_proofs(&vacrel, 1), CLUSTER_HEAP_FREEZE_PROOF_PROVEN);
-	UT_ASSERT(vacrel.shared_freeze_cohort_observed);
+	UT_ASSERT(phase_observation()->shared_freeze_cohort_observed);
 	cohort_status = CLUSTER_HEAP_FREEZE_COHORT_BUSY_PUBLISH;
 	UT_ASSERT_EQ(lazy_collect_shared_freeze_proofs(&vacrel, 1), CLUSTER_HEAP_FREEZE_PROOF_PROVEN);
 	UT_ASSERT_EQ(cohort_calls, 2);
@@ -2693,10 +2760,10 @@ UT_TEST(partial_xmin_candidate_keeps_page_unproven_after_original_release)
 	UT_ASSERT_EQ(lazy_collect_shared_freeze_proofs(&vacrel, 1), CLUSTER_HEAP_FREEZE_PROOF_KEEP_UNPROVEN);
 	UT_ASSERT_EQ(target_bindings, 1); UT_ASSERT_EQ(candidate_selections, 1);
 	UT_ASSERT_EQ(aborted_target_bindings + aborted_candidate_selections, 0);
-	UT_ASSERT_EQ(vacrel.shared_freeze_xmin_candidates.target_count, 1);
+	UT_ASSERT_EQ(phase_observation()->shared_freeze_xmin_candidates.target_count, 1);
 	UT_ASSERT_EQ(vacrel.shared_freeze_proofs.proof_count, 1);
-	UT_ASSERT(vacrel.shared_freeze_cohort_observed);
-	UT_ASSERT(!vacrel.shared_freeze_fence_valid);
+	UT_ASSERT(phase_observation()->shared_freeze_cohort_observed);
+	UT_ASSERT(!phase_observation()->shared_freeze_fence_valid);
 	UT_ASSERT_EQ(hint_finishes, 0);
 	UT_ASSERT_EQ(memcmp(&before, &resident_page, sizeof(before)), 0);
 	UT_ASSERT_EQ(leaves, 1); UT_ASSERT_EQ(debt, 0);
@@ -2713,8 +2780,8 @@ UT_TEST(partial_xmin_candidates_require_successful_resident_and_pcm_recheck)
 		if (variant == 3) changed_admission = true;
 		UT_ASSERT(!collect_catches_error());
 		UT_ASSERT_EQ(candidate_selections + target_bindings, 0);
-		UT_ASSERT_EQ(vacrel.shared_freeze_xmin_candidates.target_count, 0);
-		UT_ASSERT(!vacrel.shared_freeze_cohort_observed || !vacrel.shared_freeze_fence_valid);
+		UT_ASSERT_EQ(phase_observation()->shared_freeze_xmin_candidates.target_count, 0);
+		UT_ASSERT(!phase_observation()->shared_freeze_cohort_observed || !phase_observation()->shared_freeze_fence_valid);
 		UT_ASSERT_EQ(leaves, 1); UT_ASSERT_EQ(debt, 0);
 		UT_ASSERT_STR_EQ(cleanup_order, "LPA");
 	}
@@ -2731,9 +2798,9 @@ UT_TEST(partial_xmin_candidates_keep_original_target_and_source_revocation)
 		UT_ASSERT(!collect_catches_error());
 		UT_ASSERT_EQ(target_admission_checks, 1);
 		UT_ASSERT_EQ(candidate_selections, 0);
-		UT_ASSERT_EQ(vacrel.shared_freeze_xmin_candidates.target_count, 0);
-		UT_ASSERT(!vacrel.shared_freeze_cohort_observed);
-		UT_ASSERT(!vacrel.shared_freeze_fence_valid);
+		UT_ASSERT_EQ(phase_observation()->shared_freeze_xmin_candidates.target_count, 0);
+		UT_ASSERT(!phase_observation()->shared_freeze_cohort_observed);
+		UT_ASSERT(!phase_observation()->shared_freeze_fence_valid);
 		UT_ASSERT_EQ(leaves, 1); UT_ASSERT_EQ(debt, 0);
 	}
 }
@@ -2755,12 +2822,12 @@ UT_TEST(partial_xmin_next_unknown_attempt_retires_previous_subset)
 {
 	setup_partial_xmin_candidates();
 	UT_ASSERT_EQ(lazy_collect_shared_freeze_proofs(&vacrel, 1), CLUSTER_HEAP_FREEZE_PROOF_KEEP_UNPROVEN);
-	UT_ASSERT_EQ(vacrel.shared_freeze_xmin_candidates.target_count, 1);
+	UT_ASSERT_EQ(phase_observation()->shared_freeze_xmin_candidates.target_count, 1);
 	slot_outcomes[0] = CLUSTER_TX_UNKNOWN;
 	UT_ASSERT_EQ(lazy_collect_shared_freeze_proofs(&vacrel, 1), CLUSTER_HEAP_FREEZE_PROOF_KEEP_UNPROVEN);
-	UT_ASSERT_EQ(vacrel.shared_freeze_xmin_candidates.target_count, 0);
+	UT_ASSERT_EQ(phase_observation()->shared_freeze_xmin_candidates.target_count, 0);
 	UT_ASSERT_EQ(vacrel.shared_freeze_proofs.proof_count, 0);
-	UT_ASSERT(!vacrel.shared_freeze_cohort_observed && !vacrel.shared_freeze_fence_valid);
+	UT_ASSERT(!phase_observation()->shared_freeze_cohort_observed && !phase_observation()->shared_freeze_fence_valid);
 	UT_ASSERT_EQ(candidate_selections, 1);
 	UT_ASSERT_EQ(debt, 0); UT_ASSERT_EQ(leaves, 2);
 }
@@ -2774,8 +2841,8 @@ UT_TEST(partial_xmin_successful_hint_retires_proofs_and_candidates)
 	UT_ASSERT_EQ(hint_finishes, 1);
 	UT_ASSERT_EQ(vacrel.shared_freeze_proofs.proof_count, 0);
 	UT_ASSERT_EQ(candidate_selections + target_bindings, 0);
-	UT_ASSERT_EQ(vacrel.shared_freeze_xmin_candidates.target_count, 0);
-	UT_ASSERT(!vacrel.shared_freeze_cohort_observed && !vacrel.shared_freeze_fence_valid);
+	UT_ASSERT_EQ(phase_observation()->shared_freeze_xmin_candidates.target_count, 0);
+	UT_ASSERT(!phase_observation()->shared_freeze_cohort_observed && !phase_observation()->shared_freeze_fence_valid);
 	UT_ASSERT_EQ(debt, 0); UT_ASSERT_EQ(leaves, 1);
 }
 
@@ -2785,9 +2852,9 @@ UT_TEST(xmin_candidate_batch_uses_same_bound_proof_and_cohort_after_release)
 	set_shared_policy(80);
 	UT_ASSERT_EQ(lazy_collect_shared_freeze_proofs(&vacrel, 1), CLUSTER_HEAP_FREEZE_PROOF_PROVEN);
 	UT_ASSERT_EQ(candidate_selections, 1);
-	UT_ASSERT_EQ(vacrel.shared_freeze_xmin_candidates.target_count, 1);
-	UT_ASSERT(FullTransactionIdEquals(candidate_limit_seen, vacrel.shared_freeze_candidate_limit_full));
-	UT_ASSERT_EQ(candidate_horizon_seen, vacrel.shared_freeze_cohort.horizon_scn);
+	UT_ASSERT_EQ(phase_observation()->shared_freeze_xmin_candidates.target_count, 1);
+	UT_ASSERT(FullTransactionIdEquals(candidate_limit_seen, phase_observation()->shared_freeze_candidate_limit_full));
+	UT_ASSERT_EQ(candidate_horizon_seen, phase_observation()->shared_freeze_cohort.horizon_scn);
 	UT_ASSERT_EQ(leaves, 1);
 	UT_ASSERT_EQ(debt, 0);
 	UT_ASSERT_STR_EQ(cleanup_order, "LPA");
@@ -2806,7 +2873,7 @@ UT_TEST(xmin_candidate_selection_requires_current_cohort_and_policy)
 		UT_ASSERT_EQ(target_bindings, 1);
 		UT_ASSERT_EQ(candidate_selections, 0);
 		UT_ASSERT_EQ(clock_reads + clock_observations, 0);
-		UT_ASSERT_EQ(vacrel.shared_freeze_xmin_candidates.target_count, 0);
+		UT_ASSERT_EQ(phase_observation()->shared_freeze_xmin_candidates.target_count, 0);
 		UT_ASSERT_EQ(debt, 0);
 	}
 }
@@ -2819,9 +2886,9 @@ UT_TEST(xmin_candidate_refusal_preserves_proof_without_stale_selection)
 	select_candidates = false;
 	UT_ASSERT_EQ(lazy_collect_shared_freeze_proofs(&vacrel, 1), CLUSTER_HEAP_FREEZE_PROOF_PROVEN);
 	UT_ASSERT_EQ(candidate_selections, 1);
-	UT_ASSERT_EQ(vacrel.shared_freeze_xmin_candidates.target_count, 0);
+	UT_ASSERT_EQ(phase_observation()->shared_freeze_xmin_candidates.target_count, 0);
 	UT_ASSERT_EQ(vacrel.shared_freeze_proofs.proof_count, 1);
-	UT_ASSERT(vacrel.shared_freeze_fence_valid);
+	UT_ASSERT(phase_observation()->shared_freeze_fence_valid);
 	UT_ASSERT_EQ(debt, 0);
 }
 
@@ -2831,14 +2898,14 @@ UT_TEST(xmin_candidate_next_attempt_cannot_reuse_previous_targets)
 		reset_fixture();
 		set_shared_policy(80);
 		UT_ASSERT_EQ(lazy_collect_shared_freeze_proofs(&vacrel, 1), CLUSTER_HEAP_FREEZE_PROOF_PROVEN);
-		UT_ASSERT_EQ(vacrel.shared_freeze_xmin_candidates.target_count, 1);
+		UT_ASSERT_EQ(phase_observation()->shared_freeze_xmin_candidates.target_count, 1);
 		if (variant == 0) reject_route_after = true;
 		else changed_admission = true;
 		UT_ASSERT_EQ(lazy_collect_shared_freeze_proofs(&vacrel, 1),
 			variant == 0 ? CLUSTER_HEAP_FREEZE_PROOF_KEEP_UNPROVEN
 			: CLUSTER_HEAP_FREEZE_PROOF_RETRY_CHANGED);
 		UT_ASSERT_EQ(candidate_selections, 1);
-		UT_ASSERT_EQ(vacrel.shared_freeze_xmin_candidates.target_count, 0);
+		UT_ASSERT_EQ(phase_observation()->shared_freeze_xmin_candidates.target_count, 0);
 		UT_ASSERT_EQ(debt, 0);
 	}
 }
@@ -2849,7 +2916,7 @@ UT_TEST(xmin_candidate_collection_without_full_policy_clears_old_targets)
 	vacrel.shared_freeze_xmin_candidates.target_count = 7;
 	UT_ASSERT_EQ(lazy_collect_shared_freeze_proofs(&vacrel, 1), CLUSTER_HEAP_FREEZE_PROOF_PROVEN);
 	UT_ASSERT_EQ(candidate_selections, 0);
-	UT_ASSERT_EQ(vacrel.shared_freeze_xmin_candidates.target_count, 0);
+	UT_ASSERT_EQ(phase_observation()->shared_freeze_xmin_candidates.target_count, 0);
 	UT_ASSERT_EQ(target_bindings, 1);
 	UT_ASSERT_EQ(debt, 0);
 }
@@ -2867,7 +2934,7 @@ UT_TEST(clock_observation_uses_same_h_after_local_cleanup)
 		UT_ASSERT(scn_time_cmp(fixture_clock, cohort_value.horizon_scn) >= 0);
 		UT_ASSERT_EQ(policy_checks, 2);
 		UT_ASSERT_EQ(cohort_receipt_checks, 2);
-		UT_ASSERT(vacrel.shared_freeze_cohort_observed);
+		UT_ASSERT(phase_observation()->shared_freeze_cohort_observed);
 		UT_ASSERT_EQ(candidate_selections, 1);
 		UT_ASSERT_EQ(debt, 0);
 		UT_ASSERT_STR_EQ(cleanup_order, "LPA");
@@ -2885,7 +2952,7 @@ UT_TEST(ready_clock_skips_observe_and_preserves_current_checks)
 		UT_ASSERT_EQ(clock_observations, 0);
 		UT_ASSERT_EQ(policy_checks, 1);
 		UT_ASSERT_EQ(cohort_receipt_checks, 1);
-		UT_ASSERT(vacrel.shared_freeze_cohort_observed);
+		UT_ASSERT(phase_observation()->shared_freeze_cohort_observed);
 		UT_ASSERT_EQ(candidate_selections, 1);
 		UT_ASSERT_EQ(debt, 0);
 	}
@@ -2903,9 +2970,9 @@ UT_TEST(clock_refusal_keeps_independent_proof_without_candidates)
 	UT_ASSERT_EQ(clock_observations, 1);
 	check_no_cohort();
 	UT_ASSERT_EQ(candidate_selections, 0);
-	UT_ASSERT_EQ(vacrel.shared_freeze_xmin_candidates.target_count, 0);
+	UT_ASSERT_EQ(phase_observation()->shared_freeze_xmin_candidates.target_count, 0);
 	UT_ASSERT_EQ(vacrel.shared_freeze_proofs.proof_count, 1);
-	UT_ASSERT(vacrel.shared_freeze_fence_valid);
+	UT_ASSERT(phase_observation()->shared_freeze_fence_valid);
 	UT_ASSERT_EQ(debt, 0);
 	UT_ASSERT_STR_EQ(cleanup_order, "LPA");
 }
@@ -2951,7 +3018,7 @@ UT_TEST(clock_observe_revocation_rechecks_same_protection_before_binding)
 		UT_ASSERT_EQ(cohort_receipt_checks, variant == 0 ? 1 : 2);
 		UT_ASSERT_EQ(target_bindings, variant == 2 ? 0 : 1);
 		UT_ASSERT_EQ(candidate_selections, 0);
-		UT_ASSERT_EQ(vacrel.shared_freeze_xmin_candidates.target_count, 0);
+		UT_ASSERT_EQ(phase_observation()->shared_freeze_xmin_candidates.target_count, 0);
 		check_no_cohort();
 		UT_ASSERT_EQ(debt, 0);
 		UT_ASSERT_STR_EQ(cleanup_order, "LPA");
@@ -3096,8 +3163,8 @@ UT_TEST(target_callback_stale_sources_cannot_retain_freeze_candidate)
 		UT_ASSERT_EQ(target_admission_checks, 1); UT_ASSERT_EQ(final_policy_checks, 1);
 		UT_ASSERT_EQ(final_cohort_checks, change == 1 ? 0 : 1);
 		check_no_cohort(); UT_ASSERT_EQ(candidate_selections, 0);
-		UT_ASSERT_EQ(vacrel.shared_freeze_xmin_candidates.target_count, 0);
-		UT_ASSERT(vacrel.shared_freeze_fence_valid); UT_ASSERT_EQ(target_bindings, 1);
+		UT_ASSERT_EQ(phase_observation()->shared_freeze_xmin_candidates.target_count, 0);
+		UT_ASSERT(phase_observation()->shared_freeze_fence_valid); UT_ASSERT_EQ(target_bindings, 1);
 		UT_ASSERT_EQ(leaves, 1); UT_ASSERT_EQ(debt, 0);
 		UT_ASSERT_STR_EQ(cleanup_order, "LPA");
 	}
@@ -3111,7 +3178,7 @@ UT_TEST(final_source_checks_recheck_original_census_last)
 		UT_ASSERT_EQ(lazy_collect_shared_freeze_proofs(&vacrel, 1), CLUSTER_HEAP_FREEZE_PROOF_RETRY_CHANGED);
 		UT_ASSERT_EQ(final_policy_checks, 1); UT_ASSERT_EQ(final_cohort_checks, 1);
 		check_no_cohort(); UT_ASSERT_EQ(candidate_selections + target_bindings, 0);
-		UT_ASSERT(!vacrel.shared_freeze_fence_valid);
+		UT_ASSERT(!phase_observation()->shared_freeze_fence_valid);
 		UT_ASSERT_EQ(enters, 1); UT_ASSERT_EQ(leaves, 1); UT_ASSERT_EQ(debt, 0);
 		UT_ASSERT(!guard_held && !pin_held && !content_locked);
 		UT_ASSERT_STR_EQ(cleanup_order, "LPA");
@@ -3142,9 +3209,9 @@ UT_TEST(target_success_rechecks_same_sources_before_candidate_retention)
 	UT_ASSERT_EQ(lazy_collect_shared_freeze_proofs(&vacrel, 1), CLUSTER_HEAP_FREEZE_PROOF_PROVEN);
 	UT_ASSERT_EQ(final_policy_checks, 1); UT_ASSERT_EQ(final_cohort_checks, 1);
 	UT_ASSERT_EQ(final_cohort_fence_checks, 1);
-	UT_ASSERT(vacrel.shared_freeze_cohort_observed && vacrel.shared_freeze_fence_valid);
+	UT_ASSERT(phase_observation()->shared_freeze_cohort_observed && phase_observation()->shared_freeze_fence_valid);
 	UT_ASSERT_EQ(candidate_selections, 1);
-	UT_ASSERT_EQ(vacrel.shared_freeze_xmin_candidates.target_count, 1);
+	UT_ASSERT_EQ(phase_observation()->shared_freeze_xmin_candidates.target_count, 1);
 	UT_ASSERT_EQ(enters, 1); UT_ASSERT_EQ(leaves, 1); UT_ASSERT_EQ(debt, 0);
 	UT_ASSERT_STR_EQ(cleanup_order, "LPA");
 	reset_fixture(); set_shared_policy(80); target_admission_current = false;
@@ -3164,7 +3231,7 @@ UT_TEST(positive_candidate_requires_full_target_admission)
 	check_no_cohort();
 	UT_ASSERT_EQ(candidate_selections, 0);
 	UT_ASSERT_EQ(target_bindings, 1);
-	UT_ASSERT(vacrel.shared_freeze_fence_valid);
+	UT_ASSERT(phase_observation()->shared_freeze_fence_valid);
 	UT_ASSERT_EQ(leaves, 1);
 	UT_ASSERT_EQ(debt, 0);
 	UT_ASSERT_STR_EQ(cleanup_order, "LPA");
@@ -3176,9 +3243,9 @@ UT_TEST(positive_candidate_full_target_recheck_uses_original_token_after_clock)
 	set_shared_policy(80);
 	UT_ASSERT_EQ(lazy_collect_shared_freeze_proofs(&vacrel, 1), CLUSTER_HEAP_FREEZE_PROOF_PROVEN);
 	UT_ASSERT_EQ(target_admission_checks, 1);
-	UT_ASSERT(vacrel.shared_freeze_cohort_observed);
+	UT_ASSERT(phase_observation()->shared_freeze_cohort_observed);
 	UT_ASSERT_EQ(candidate_selections, 1);
-	UT_ASSERT_EQ(vacrel.shared_freeze_xmin_candidates.target_count, 1);
+	UT_ASSERT_EQ(phase_observation()->shared_freeze_xmin_candidates.target_count, 1);
 	UT_ASSERT_EQ(enters, 1);
 	UT_ASSERT_EQ(leaves, 1);
 	UT_ASSERT_EQ(debt, 0);
@@ -3213,7 +3280,7 @@ UT_TEST(positive_target_recheck_generation_change_is_retry)
 	UT_ASSERT_EQ(target_admission_checks, 1);
 	check_no_cohort();
 	UT_ASSERT_EQ(target_bindings, 0);
-	UT_ASSERT(!vacrel.shared_freeze_fence_valid);
+	UT_ASSERT(!phase_observation()->shared_freeze_fence_valid);
 	UT_ASSERT_EQ(leaves, 1);
 	UT_ASSERT_EQ(debt, 0);
 }
@@ -3243,8 +3310,8 @@ UT_TEST(positive_target_readiness_change_allows_same_backend_next_attempt)
 	target_admission_current = true;
 	UT_ASSERT_EQ(lazy_collect_shared_freeze_proofs(&vacrel, 1), CLUSTER_HEAP_FREEZE_PROOF_PROVEN);
 	UT_ASSERT_EQ(target_admission_checks, 2);
-	UT_ASSERT(vacrel.shared_freeze_cohort_observed);
-	UT_ASSERT_EQ(vacrel.shared_freeze_xmin_candidates.target_count, 1);
+	UT_ASSERT(phase_observation()->shared_freeze_cohort_observed);
+	UT_ASSERT_EQ(phase_observation()->shared_freeze_xmin_candidates.target_count, 1);
 	UT_ASSERT_EQ(enters, 2);
 	UT_ASSERT_EQ(leaves, 2);
 	UT_ASSERT_EQ(debt, 0);
@@ -3310,17 +3377,17 @@ UT_TEST(bound_sources_borrow_original_owned_policy_and_cohort)
 {
 	reset_fixture(); set_shared_policy(80);
 	UT_ASSERT_EQ(lazy_collect_shared_freeze_proofs(&vacrel, 1), CLUSTER_HEAP_FREEZE_PROOF_PROVEN);
-	UT_ASSERT(vacrel.shared_freeze_cohort_observed);
-	UT_ASSERT(vacrel.shared_freeze_input.freeze_policy == &vacrel.cutoffs.SharedFreezePolicySample);
-	UT_ASSERT(vacrel.shared_freeze_input.freeze_cohort == &vacrel.shared_freeze_cohort);
-	UT_ASSERT_EQ(vacrel.shared_freeze_input.freeze_cohort->source_local_history.sample_clock_scn, 700);
-	UT_ASSERT_EQ(vacrel.shared_freeze_input.freeze_cohort->source_local_history.contributor_kind,
+	UT_ASSERT(phase_observation()->shared_freeze_cohort_observed);
+	UT_ASSERT(phase_observation()->shared_freeze_input.freeze_policy == &vacrel.cutoffs.SharedFreezePolicySample);
+	UT_ASSERT(phase_observation()->shared_freeze_input.freeze_cohort == &vacrel.shared_freeze_cohort);
+	UT_ASSERT_EQ(phase_observation()->shared_freeze_cohort.source_local_history.sample_clock_scn, 700);
+	UT_ASSERT_EQ(phase_observation()->shared_freeze_cohort.source_local_history.contributor_kind,
 		CLUSTER_HEAP_FREEZE_REPORT_V2_CONTRIBUTOR_SNAPSHOT);
-	UT_ASSERT_EQ(vacrel.shared_freeze_input.freeze_cohort->source_local_history.contributor_token, 11);
-	UT_ASSERT_EQ(vacrel.shared_freeze_input.freeze_cohort->source_peer_history[1].sample_clock_scn, 800);
-	UT_ASSERT_EQ(vacrel.shared_freeze_input.freeze_cohort->source_peer_history[1].contributor_kind,
+	UT_ASSERT_EQ(phase_observation()->shared_freeze_cohort.source_local_history.contributor_token, 11);
+	UT_ASSERT_EQ(phase_observation()->shared_freeze_cohort.source_peer_history[1].sample_clock_scn, 800);
+	UT_ASSERT_EQ(phase_observation()->shared_freeze_cohort.source_peer_history[1].contributor_kind,
 		CLUSTER_HEAP_FREEZE_REPORT_V2_CONTRIBUTOR_PREPARED);
-	UT_ASSERT_EQ(vacrel.shared_freeze_input.freeze_cohort->source_peer_history[1].contributor_token, 17);
+	UT_ASSERT_EQ(phase_observation()->shared_freeze_cohort.source_peer_history[1].contributor_token, 17);
 	UT_ASSERT_EQ(cohort_calls, 1);
 	UT_ASSERT_EQ(debt, 0); UT_ASSERT_STR_EQ(cleanup_order, "LPA");
 }
@@ -3334,8 +3401,8 @@ UT_TEST(refused_collection_retires_previous_bound_source_borrows)
 		if (early) vacrel.shared_freeze_batch.carrier_request_count = 0;
 		else target_admission_current = false;
 		(void)lazy_collect_shared_freeze_proofs(&vacrel, 1);
-		UT_ASSERT(vacrel.shared_freeze_input.freeze_policy == NULL);
-		UT_ASSERT(vacrel.shared_freeze_input.freeze_cohort == NULL);
+		UT_ASSERT(phase_observation()->shared_freeze_input.freeze_policy == NULL);
+		UT_ASSERT(phase_observation()->shared_freeze_input.freeze_cohort == NULL);
 		UT_ASSERT_EQ(debt, 0);
 	}
 }
@@ -3357,15 +3424,15 @@ UT_TEST(native_window_candidate_subset_keeps_physical_order)
 			FullTransactionIdFromU64(next - distances[i]);
 	}
 	UT_ASSERT_EQ(lazy_collect_shared_freeze_proofs(&vacrel, 1), CLUSTER_HEAP_FREEZE_PROOF_PROVEN);
-	UT_ASSERT_EQ(vacrel.shared_freeze_xmin_candidates.target_count, 2);
-	UT_ASSERT_EQ(vacrel.shared_freeze_xmin_candidates.targets[0].tuple_index, 1);
-	UT_ASSERT_EQ(vacrel.shared_freeze_xmin_candidates.targets[1].tuple_index, 3);
-	UT_ASSERT(FullTransactionIdEquals(vacrel.shared_freeze_xmin_candidates.targets[0].original_creator_full_xid,
+	UT_ASSERT_EQ(phase_observation()->shared_freeze_xmin_candidates.target_count, 2);
+	UT_ASSERT_EQ(phase_observation()->shared_freeze_xmin_candidates.targets[0].tuple_index, 1);
+	UT_ASSERT_EQ(phase_observation()->shared_freeze_xmin_candidates.targets[1].tuple_index, 3);
+	UT_ASSERT(FullTransactionIdEquals(phase_observation()->shared_freeze_xmin_candidates.targets[0].original_creator_full_xid,
 		candidate_value.targets[1].original_creator_full_xid));
-	UT_ASSERT(FullTransactionIdEquals(vacrel.shared_freeze_xmin_candidates.targets[1].original_creator_full_xid,
+	UT_ASSERT(FullTransactionIdEquals(phase_observation()->shared_freeze_xmin_candidates.targets[1].original_creator_full_xid,
 		candidate_value.targets[3].original_creator_full_xid));
 	UT_ASSERT_EQ(candidate_selections, 1);
-	UT_ASSERT(vacrel.shared_freeze_cohort_observed && vacrel.shared_freeze_fence_valid);
+	UT_ASSERT(phase_observation()->shared_freeze_cohort_observed && phase_observation()->shared_freeze_fence_valid);
 	UT_ASSERT_EQ(debt, 0); UT_ASSERT_STR_EQ(cleanup_order, "LPA");
 }
 
@@ -3379,10 +3446,10 @@ UT_TEST(native_window_empty_subset_keeps_other_proof_observations)
 		U64FromFullTransactionId(vacrel.cutoffs.SharedFreezePolicySample.legal_next)
 		- UINT64CONST(0x80000000));
 	UT_ASSERT_EQ(lazy_collect_shared_freeze_proofs(&vacrel, 1), CLUSTER_HEAP_FREEZE_PROOF_PROVEN);
-	UT_ASSERT_EQ(vacrel.shared_freeze_xmin_candidates.target_count, 0);
+	UT_ASSERT_EQ(phase_observation()->shared_freeze_xmin_candidates.target_count, 0);
 	UT_ASSERT_EQ(vacrel.shared_freeze_proofs.proof_count, 1);
-	UT_ASSERT_EQ(vacrel.shared_freeze_aborted_xmax_candidates.target_count, 1);
-	UT_ASSERT(vacrel.shared_freeze_cohort_observed && vacrel.shared_freeze_fence_valid);
+	UT_ASSERT_EQ(phase_observation()->shared_freeze_aborted_xmax_candidates.target_count, 1);
+	UT_ASSERT(phase_observation()->shared_freeze_cohort_observed && phase_observation()->shared_freeze_fence_valid);
 	UT_ASSERT_EQ(debt, 0); UT_ASSERT_STR_EQ(cleanup_order, "LPA");
 }
 
@@ -3394,13 +3461,13 @@ UT_TEST(observed_cutoff_outside_native_window_keeps_proofs_without_candidates)
 		legal = U64FromFullTransactionId(vacrel.cutoffs.SharedFreezePolicySample.legal_next);
 		cohort_value.active_full_xid_min = legal - UINT64CONST(0x80000000) - variant;
 		UT_ASSERT_EQ(lazy_collect_shared_freeze_proofs(&vacrel, 1), CLUSTER_HEAP_FREEZE_PROOF_PROVEN);
-		UT_ASSERT(!vacrel.shared_freeze_cohort_observed);
-		UT_ASSERT(!FullTransactionIdIsValid(vacrel.shared_freeze_candidate_limit_full));
-		UT_ASSERT(vacrel.shared_freeze_input.freeze_policy == NULL);
-		UT_ASSERT(vacrel.shared_freeze_input.freeze_cohort == NULL);
-		UT_ASSERT_EQ(vacrel.shared_freeze_xmin_candidates.target_count, 0);
+		UT_ASSERT(!phase_observation()->shared_freeze_cohort_observed);
+		UT_ASSERT(!FullTransactionIdIsValid(phase_observation()->shared_freeze_candidate_limit_full));
+		UT_ASSERT(phase_observation()->shared_freeze_input.freeze_policy == NULL);
+		UT_ASSERT(phase_observation()->shared_freeze_input.freeze_cohort == NULL);
+		UT_ASSERT_EQ(phase_observation()->shared_freeze_xmin_candidates.target_count, 0);
 		UT_ASSERT_EQ(vacrel.shared_freeze_proofs.proof_count, 1);
-		UT_ASSERT(vacrel.shared_freeze_fence_valid);
+		UT_ASSERT(phase_observation()->shared_freeze_fence_valid);
 		UT_ASSERT_EQ(debt, 0); UT_ASSERT_STR_EQ(cleanup_order, "LPA");
 	}
 }
@@ -3425,9 +3492,9 @@ UT_TEST(native_window_subset_uses_original_legal_next_not_freeze_limit)
 		candidate_value.targets[i].original_creator_full_xid = FullTransactionIdFromEpochAndXid(1, 77 - i);
 	}
 	UT_ASSERT_EQ(lazy_collect_shared_freeze_proofs(&vacrel, 1), CLUSTER_HEAP_FREEZE_PROOF_PROVEN);
-	UT_ASSERT_EQ(vacrel.shared_freeze_xmin_candidates.target_count, 1);
-	UT_ASSERT_EQ(vacrel.shared_freeze_xmin_candidates.targets[0].tuple_index, 0);
-	UT_ASSERT(FullTransactionIdEquals(vacrel.shared_freeze_xmin_candidates.targets[0].original_creator_full_xid,
+	UT_ASSERT_EQ(phase_observation()->shared_freeze_xmin_candidates.target_count, 1);
+	UT_ASSERT_EQ(phase_observation()->shared_freeze_xmin_candidates.targets[0].tuple_index, 0);
+	UT_ASSERT(FullTransactionIdEquals(phase_observation()->shared_freeze_xmin_candidates.targets[0].original_creator_full_xid,
 		candidate_value.targets[0].original_creator_full_xid));
 	UT_ASSERT_EQ(debt, 0); UT_ASSERT_STR_EQ(cleanup_order, "LPA");
 }

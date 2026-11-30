@@ -211,6 +211,9 @@ ExceptionalCondition(const char *conditionName pg_attribute_unused(),
  *	cluster_lms_enabled GUC — caller-side gate走 cluster_lms_enabled
  *	first, then cluster_lms_is_ready() second (HC1 fail-closed)。
  */
+volatile uint32 CritSectionCount;
+bool cluster_trace_control_config;
+
 bool cluster_lms_enabled = true;
 bool cluster_lmd_enabled = true;
 static bool stub_lms_ready_for_test = true;
@@ -2183,6 +2186,9 @@ UT_TEST(test_blocking_wait_trace_retires_on_original_error_exit)
 }
 
 UT_DEFINE_GLOBALS();
+volatile uint32 CritSectionCount;
+bool cluster_trace_control_config;
+
 
 
 int

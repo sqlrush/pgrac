@@ -9,7 +9,12 @@
  */
 #define PGRAC_CONTROL_CF_EMBEDDED
 #include "test_cluster_cf_enqueue.c"
+#include "access/xlogutils.h"
+#include "postmaster/interrupt.h"
+#include "cluster/cluster_grd.h"
 #include "cluster/cluster_ir.h"
+#include "cluster/cluster_qvotec.h"
+#include "portability/instr_time.h"
 #include "cluster/cluster_wal_inputs.h"
 #include "cluster/cluster_external_fence.h"
 #include "cluster/cluster_recovery_duty.h"
@@ -147,7 +152,64 @@ cluster_formation_witness_destroy(ClusterFormationWitnessV1 **witness)
 	*witness = NULL;
 }
 
+static LWLockPadded ir_lwlocks[NUM_INDIVIDUAL_LWLOCKS];
+LWLockPadded *MainLWLockArray = ir_lwlocks;
+ResourceOwner CurrentResourceOwner;
+bool cluster_enabled = true;
+bool InRecovery;
+
+bool
+LWLockHeldByMe(LWLock *lock)
+{
+	return control_locked == lock;
+}
+
+uint64
+cluster_qvotec_get_self_incarnation(void)
+{
+	/* This standalone LMON has no authenticated Startup boot identity. */
+	return 0;
+}
+
+ClusterControlRootResult
+cluster_control_root_v3_read_canonical_deadline_v1(uint16 thread,
+	const ClusterControlRootIdentity *expected, ClusterControlRootSnapshot *snapshot,
+	ClusterControlRootReadToken *token, uint64 deadline_ns)
+{
+	/* This suite uses a zero merge deadline. */
+	abort();
+}
+
+ClusterWalPinResult
+cluster_wal_retention_pin_acquire_deadline_v1(const ClusterWalRetentionPinThreadRequest *requests,
+	uint16 count, const uint16 *threads, uint16 nthreads, ClusterWalRetentionPin **pin,
+	uint64 deadline_ns)
+{
+	if (deadline_ns != 0)
+		abort();
+	if (threads == NULL)
+		return cluster_wal_retention_pin_acquire(requests, count, pin);
+	return cluster_wal_retention_pin_acquire_inputs_v1(requests, count, threads, nthreads, pin);
+}
+
+ClusterWalPinResult
+cluster_wal_retention_pin_preflight_deadline_v1(ClusterWalRetentionPin *pin, uint64 deadline_ns)
+{
+	/* Only a suspended Startup wait can require this pre-bind recheck. */
+	abort();
+}
+
+volatile sig_atomic_t ShutdownRequestPending;
+
+bool
+cluster_recovery_transport_components_current(void)
+{
+	/* This control/IR fixture has no Startup transport binding. */
+	return false;
+}
+
 /* Actual cold-set producer and destructor, not a reconstruction in the test. */
+#include "test_cluster_merge_ir_cf_types.inc"
 #include "test_cluster_control_ir_plan.inc"
 
 ClusterControlRootResult

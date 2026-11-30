@@ -48,6 +48,7 @@
 
 #include "cluster/cluster_reconfig.h"
 #include "cluster/cluster_clean_leave.h"
+#include "cluster/cluster_cf_enqueue.h"
 #include "cluster/cluster_external_fence.h"
 #include "cluster/cluster_recovery_duty.h"
 #include "cluster/cluster_thread_recovery.h"
@@ -685,6 +686,83 @@ errcode(int s pg_attribute_unused())
 #include "cluster/cluster_qvotec.h"
 #include "cluster/cluster_signal.h"
 
+/* The join tests run the serving-phase owner. A cold join continuation
+ * needs a real CF request and recovery owner, neither supplied here. */
+uint64
+cluster_cf_attempt_sequence(void)
+{
+	return 0;
+}
+
+bool
+cluster_cf_last_attempt_since(uint64 before, ClusterCfAttemptObservation *out)
+{
+	return false;
+}
+
+bool
+cluster_cf_attempt_wait_slice(const ClusterCfAttemptObservation *observation)
+{
+	abort();
+}
+
+bool
+cluster_cf_held(LOCKMODE mode)
+{
+	return false;
+}
+
+bool
+cluster_cf_held_is_clusterwide(LOCKMODE mode)
+{
+	return false;
+}
+
+bool
+cluster_cf_release_completed(LOCKMODE mode, uint64 cookie)
+{
+	abort();
+}
+
+void
+cluster_cf_retirement_poll(void)
+{
+	abort();
+}
+
+bool
+cluster_cf_retirement_snapshot(LOCKMODE mode, const void *caller,
+							   ClusterCfRetirementSnapshot *out)
+{
+	abort();
+}
+
+uint64
+cluster_grd_redeclare_generation(void)
+{
+	abort();
+}
+
+bool
+cluster_recovery_transport_components_current(void)
+{
+	abort();
+}
+
+bool
+cluster_recovery_owner_rejoin_checked_v1(int32 node_id, uint64 incarnation,
+										const ClusterJoinCommitMarker *marker,
+										const ClusterRecoveryDutyKey *key,
+										ClusterRecoveryDutyKey *observed,
+										bool (*revalidate)(bool),
+										ClusterControlRootResult *result)
+{
+	abort();
+}
+
+volatile uint32 CritSectionCount;
+struct Latch *MyLatch;
+bool cluster_trace_control_config = false;
 bool cluster_enabled = false;
 bool cluster_shared_config = false;
 int cluster_node_id = 0;

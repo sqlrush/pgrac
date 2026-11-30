@@ -35,7 +35,7 @@ UT_TEST(test_native_fpi_refuses_writer_outside_original_retention)
 		UT_ASSERT_EQ(native_durable_calls, 0);
 		UT_ASSERT_EQ(pread(f.main_fd, disk.data, BLCKSZ, 7 * BLCKSZ), BLCKSZ);
 		UT_ASSERT(memcmp(canonical.data, disk.data, BLCKSZ) == 0);
-		UT_ASSERT(inputs_pin_held && ctrc_set_held == 2);
+		UT_ASSERT(native_fpi_recovery_pins_held());
 		UT_ASSERT_EQ(test_tx_ir_grants, grants); UT_ASSERT_EQ(test_tx_ir_releases, releases);
 		UT_ASSERT_EQ(ctrc_page_fd_opens, 1); UT_ASSERT_EQ(ctrc_page_fd_closes, 1);
 		native_durable_finish(&f);

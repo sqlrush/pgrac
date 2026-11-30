@@ -218,6 +218,15 @@ visibilitymap_get_status(Relation rel, BlockNumber block, Buffer *buf)
 	return VISIBILITYMAP_ALL_VISIBLE | VISIBILITYMAP_ALL_FROZEN;
 }
 
+static int fixture_vm_releases;
+
+void
+ReleaseBuffer(Buffer buffer)
+{
+	UT_ASSERT_EQ(buffer, 1);
+	fixture_vm_releases++;
+}
+
 void
 vacuum_delay_point(void)
 {
@@ -437,12 +446,14 @@ UT_TEST(native_prune_and_s_only_scan_keep_freeze_planning)
 
 UT_TEST(shared_vacuum_does_not_read_raw_vm_to_skip)
 {
-	Buffer vm = InvalidBuffer;
+	Buffer vm = 1;
 	bool allvis, skipping;
 
 	setup(true, false);
 	UT_ASSERT_EQ(lazy_scan_skip(&fixture_state, &vm, 0, &allvis, &skipping), 0);
 	UT_ASSERT_EQ(fixture_vm_reads, 0);
+	UT_ASSERT_EQ(fixture_vm_releases, 1);
+	UT_ASSERT_EQ(vm, InvalidBuffer);
 	UT_ASSERT(!allvis && !skipping);
 	setup(false, false);
 	UT_ASSERT_EQ(lazy_scan_skip(&fixture_state, &vm, 0, &allvis, &skipping), 63);

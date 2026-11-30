@@ -5,6 +5,30 @@
 #define Z_WB_NO_MAIN 1
 #include "test_cluster_drop_z_wb.c"
 #include "cluster/cluster_service_observe.h"
+#include "cluster/cluster_wal_inputs.h"
+#include "cluster/cluster_content_trace.h"
+
+void
+cluster_content_trace_deadline_dump(uint32 reason pg_attribute_unused())
+{
+	abort();
+}
+
+/* This DROP fixture has no input jobs. Only the original bgwriter asks. */
+ClusterWalInputsJobResultV1
+cluster_wal_inputs_jobs_stop_census_v1(void)
+{
+	if (MyBackendType != B_BG_WRITER)
+		abort();
+	return WAL_INPUT_JOB_DONE;
+}
+
+/* The separate normal-stop diagnostic fixtures own lock enumeration. */
+void
+ForEachLWLockHeldByMe(void (*callback)(LWLock *, LWLockMode, void *), void *context)
+{
+	abort();
+}
 void z_pcm_bridge_setup(RelFileLocator,RelFileLocator,uint64);
 bool z_pcm_bridge_ok(void);
 ClusterPcmPiRelationScanV2 z_pcm_bridge_scan(RelFileLocator,uint64,uint32,uint32 *);

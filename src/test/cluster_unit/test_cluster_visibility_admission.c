@@ -216,7 +216,7 @@ fixture_freeze(void)
 #define cluster_runtime_visibility_current_owner_from_local_binding(...) false
 #define cluster_runtime_visibility_locate_scope_capture(xid,admission,scope) ((void)(scope), true)
 #define cluster_runtime_visibility_locate_scope_current(...) fixture_recheck()
-#define cluster_tt_slot_durable_locate_any_by_xid_origin(node,xid,segment,slot,wrap,generation) fixture_locator(segment,slot,wrap)
+#define cluster_tt_slot_durable_locate_any_by_xid_origin_profiled(family,node,xid,segment,slot,wrap,status) fixture_locator(segment,slot,wrap)
 #define cluster_runtime_visibility_physical_locator_shape_valid(...) true
 #define cluster_runtime_visibility_resolve_root_admitted(...) fixture_root()
 #define cluster_runtime_visibility_admission_current(...) true

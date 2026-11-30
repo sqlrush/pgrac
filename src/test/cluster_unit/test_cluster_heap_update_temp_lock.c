@@ -29,7 +29,9 @@
 
 #undef printf
 #include "unit_test.h"
+#include "test_cluster_target_ready_fixture.h"
 UT_DEFINE_GLOBALS();
+BackendType MyBackendType = B_BACKEND;
 
 sigjmp_buf *PG_exception_stack;
 ErrorContextCallback *error_context_stack;

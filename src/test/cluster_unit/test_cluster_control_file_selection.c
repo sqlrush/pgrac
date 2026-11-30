@@ -18,6 +18,7 @@ ErrorContextCallback *error_context_stack;
 static bool storage_ok = true, common_ok = true, config_ok = true, config_error;
 static unsigned dependencies;
 static void (*config_hook)(void);
+static int (*after_directory_close)(int);
 static ClusterSharedConfigRef expected_config;
 void
 pg_re_throw(void)
@@ -34,7 +35,8 @@ OpenTransientFile(const char *p, int flags)
 int
 CloseTransientFile(int fd)
 {
-	return close(fd);
+	int result = close(fd);
+	return after_directory_close ? after_directory_close(result) : result;
 }
 int
 cluster_conf_node_count(void)

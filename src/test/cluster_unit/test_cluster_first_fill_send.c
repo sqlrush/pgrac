@@ -312,6 +312,15 @@ send_trace_disabled(void)
 #define gcs_block_read_image_hop_trace(...) send_trace_disabled()
 #undef ereport
 #define ereport(level, rest) do { if ((level) >= ERROR) pg_re_throw(); } while (0)
+#include "cluster/cluster_multixact_range.h"
+#include "test_cluster_first_fill_range_candidate.inc"
+
+/* This fixture only sends ordinary first-fill frames. */
+void
+cluster_gcs_current_mx_range_serve_inline(const ClusterICEnvelope *env, const void *payload)
+{
+	abort();
+}
 #include "test_cluster_first_fill_send.inc"
 
 static GcsBlockFirstFillForwardPayload
