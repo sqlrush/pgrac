@@ -23768,6 +23768,10 @@ heap_xlog_update(XLogReaderState *record, bool hot_update)
 			PageClearAllVisible(page);
 
 #ifdef USE_PGRAC_CLUSTER
+		/* heap_update marks the old page full when the tuple moves off-page. */
+		if (oldblk != newblk)
+			PageSetFull(page);
+
 		/*
 		 * PGRAC (spec-3.4a D9): replay block 1 (old page) ITL delta if
 		 * present.  Main data layout when XLH_UPDATE_ITL_DELTA set:

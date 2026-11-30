@@ -195,6 +195,7 @@ static uint8 wb_wire[CLUSTER_PI_WRITEBACK_MAX_BYTES_V2];
 static uint32 wb_length;
 static int32 wb_destination;
 static TimestampTz wb_now = 1000000;
+uint64 cluster_storage_quorum_now_us(void) { return wb_now; }
 static ResourceReleaseCallback wb_release_callback;
 static ClusterICSendResult wb_send_result = CLUSTER_IC_SEND_DONE;
 static void (*wb_send_boundary)(void);
@@ -1009,7 +1010,7 @@ ResourceXApplyResult cluster_pcm_lock_resource_x_source_drain_complete_exact(
 	const ResourceXSourceDrainWork *work, ResourceXApplyResult result)
 { (void)work; (void)result; UT_ASSERT(false); return RESOURCE_X_APPLY_INVALID; }
 ResourceXApplyResult cluster_gcs_block_resource_x_source_coverage_capture(
-	const ResourceXSourceDrainWork *work, const ResourceXDecodedFrame *block, const RfPageOnlinePlanV1 *page,
+	const ResourceXSourceDrainWork *work, const ResourceXDecodedFrame *block, const ClusterPcmSourceCoverage *page,
 	const char **coverage_failure)
 { (void)work; (void)block; (void)page; (void)coverage_failure; UT_ASSERT(false); return RESOURCE_X_APPLY_INVALID; }
 void cluster_pcm_lock_resource_x_source_drain_content_released(void) { }
@@ -1165,6 +1166,9 @@ UT_TEST(remote_physical_ack_runs_actual_ancestry_and_disposal)
 	request_length = wb_length;
 	memcpy(request, wb_wire, wb_length);
 	physical_pi_from_source(&wb_sources[1], 19);
+	/* A WAL-blocked source left this slot for the pending physical NOTIFY. */
+	wb_select(1, B_LMON);
+	wb_shared->source_yielded_us = wb_now;
 	wb_deliver(0, 1, request, request_length);
 	UT_ASSERT_EQ(pi_discards, 0);
 	wb_select(1, B_BG_WRITER);

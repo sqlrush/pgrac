@@ -149,7 +149,11 @@ replace_start_phase(ReplaceFixture *f, unsigned phase)
 {
 	uint8 bytes[RESOURCE_X_DECISION_V4_BYTES]; uint16 length; ResourceXWireReject reject;
 	memset(f, 0, sizeof(*f));
-	if (!pi_start_target_service_connection(&f->old, true, 2, PCM_STATE_S, PCM_STATE_S, 0, 2)) return false;
+	PcmState mode = PCM_STATE_S;
+#ifdef PGRAC_TEST_REAL_SOURCE_COVERAGE
+	if (coverage_space) mode = PCM_STATE_X;
+#endif
+	if (!pi_start_target_service_connection(&f->old, true, 2, mode, PCM_STATE_S, 0, 2)) return false;
 	f->request = pi_request(&f->old);
 	if (phase > 0) UT_ASSERT_EQ(clean_receive(&f->request), RESOURCE_X_APPLY_APPLIED);
 	if (phase > 1) clean_send(&f->old.source.m.state->holder_status_intent.slot);
@@ -160,11 +164,29 @@ replace_start_phase(ReplaceFixture *f, unsigned phase)
 	f->block.body.acquire_decision.enqueue_order++;
 	f->block.body.acquire_decision.source_service_generation++;
 	f->block.body.acquire_decision.episode.requester_incarnation = f->block.body.acquire_decision.holders[3].boot_incarnation;
+#ifdef PGRAC_TEST_REAL_SOURCE_COVERAGE
+	if (coverage_space) f->block.body.acquire_decision.episode.requester_incarnation = 103;
+#endif
 	UT_ASSERT(cluster_resource_x_wire_encode(RESOURCE_X_MSG_BLOCK_TO_N, &f->block, bytes, sizeof(bytes), &length, &reject));
 	UT_ASSERT(cluster_resource_x_wire_decode(RESOURCE_X_MSG_BLOCK_TO_N, bytes, length, &f->block, &reject));
 	f->prepared = f->old.source.prepared; f->finished = f->old.source.finished;
 	f->last = f->old.last; f->last.record_start = 160; f->last.record_end = 200;
 	f->last.version.mutation_token = 90;
+	#ifdef PGRAC_TEST_REAL_SOURCE_COVERAGE
+	if (coverage_space) {
+		f->block.common.target_mode = PCM_STATE_X;
+		f->block.body.acquire_decision.required_holders_bitmap =
+			f->block.body.acquire_decision.holders_bitmap & ~(UINT32_C(1) << 3);
+		if (!cluster_resource_x_wire_encode(RESOURCE_X_MSG_BLOCK_TO_N, &f->block,
+			bytes, sizeof(bytes), &length, &reject) || !cluster_resource_x_wire_decode(
+			RESOURCE_X_MSG_BLOCK_TO_N, bytes, length, &f->block, &reject)) return false;
+		f->prepared.generation = f->old.source.finished.generation + 1;
+		f->finished = f->prepared; f->finished.generation++;
+		f->finished.pcm_state = PCM_STATE_N; f->finished.buffer_type = BUF_TYPE_PI;
+		coverage_space_page(&f->last, 27, f->page.data);
+		return true;
+	}
+#endif
 	return replace_plan(f);
 }
 
@@ -945,7 +967,7 @@ UT_TEST(test_parked_forward_coverage_consumes_the_original_claim)
 #ifdef CLUSTER_PCM_SOURCE_COVERAGE_JOB_V1
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_coverage_claim_exact(&work, &f.block, true, false), RESOURCE_X_APPLY_APPLIED);
 	result = cluster_pcm_lock_resource_x_acquire_s_source_covered_capture_exact(&work,
-		7, &f.prepared, f.page.data, &f.last, 83, 61, f.plan, NULL, NULL);
+		7, &f.prepared, f.page.data, &f.last, 83, 61, &(ClusterPcmSourceCoverage){.page = f.plan}, NULL, NULL);
 #else
 	result = cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(&work,
 		7, &f.prepared, f.page.data, &f.last, 83, 61);

@@ -1419,6 +1419,29 @@ UT_TEST(test_service_snapshot_unsealed_proof_is_required_for_entire_canonical)
 	}
 }
 
+static ResourceXDecodedFrame
+provenance_settlement(BufferTag tag, int32 node, uint32 lane)
+{
+	ResourceXDecodedFrame settlement;
+
+	settlement = make_resource_x_master_frame(RESOURCE_X_WIRE_INSTALL_SETTLEMENT, tag, node, node);
+	settlement.common.ordered_lane = lane;
+	settlement.common.outcome = RESOURCE_X_OUTCOME_OK;
+	settlement.common.authority_generation = 2;
+	settlement.body.install_settlement.conversion_base_generation = 1;
+	settlement.body.install_settlement.final_authority_generation = 2;
+	settlement.body.install_settlement.requester_connection_generation = 91;
+	settlement.body.install_settlement.requester_target_generation = 41;
+	settlement.body.install_settlement.page_scn_lsn = 82;
+	settlement.body.install_settlement.page_checksum = UINT32_C(0x12345678);
+	settlement.body.install_settlement.source_proof_crc32c = UINT32_C(0x87654321);
+	settlement.body.install_settlement.installed_mode = PCM_STATE_X;
+	settlement.body.install_settlement.requester_role = RESOURCE_X_REQUESTER_ROLE_ACQUIRER;
+	settlement.body.install_settlement.terminal_outcome = RESOURCE_X_OUTCOME_OK;
+	settlement.body.install_settlement.terminal_state = RESOURCE_X_SETTLEMENT_TERMINAL_INSTALLED;
+	return settlement;
+}
+
 /* Exercise the original grant through either the authenticated bootstrap
  * ingress or the legacy PCM entry that has no peer identity. */
 static void
@@ -1469,21 +1492,7 @@ provenance_grant_fixture(int32 node, BufferTag tag, bool bootstrapped)
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_grant_intent_stage_exact(&intent,
 		intent.first_armed_us + 1), RESOURCE_X_INTENT_STAGED);
 	UT_ASSERT(cluster_pcm_lock_resource_x_grant_intent_complete_exact(&intent));
-	settlement = make_resource_x_master_frame(RESOURCE_X_WIRE_INSTALL_SETTLEMENT, tag, node, node);
-	settlement.common.ordered_lane = assertion.common.ordered_lane;
-	settlement.common.outcome = RESOURCE_X_OUTCOME_OK;
-	settlement.common.authority_generation = 2;
-	settlement.body.install_settlement.conversion_base_generation = 1;
-	settlement.body.install_settlement.final_authority_generation = 2;
-	settlement.body.install_settlement.requester_connection_generation = 91;
-	settlement.body.install_settlement.requester_target_generation = 41;
-	settlement.body.install_settlement.page_scn_lsn = 82;
-	settlement.body.install_settlement.page_checksum = UINT32_C(0x12345678);
-	settlement.body.install_settlement.source_proof_crc32c = UINT32_C(0x87654321);
-	settlement.body.install_settlement.installed_mode = PCM_STATE_X;
-	settlement.body.install_settlement.requester_role = RESOURCE_X_REQUESTER_ROLE_ACQUIRER;
-	settlement.body.install_settlement.terminal_outcome = RESOURCE_X_OUTCOME_OK;
-	settlement.body.install_settlement.terminal_state = RESOURCE_X_SETTLEMENT_TERMINAL_INSTALLED;
+	settlement = provenance_settlement(tag, node, assertion.common.ordered_lane);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_install_settlement_exact(&settlement, node, &snapshot),
 		RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT_EQ(snapshot.phase, RESOURCE_X_MASTER_SETTLED);

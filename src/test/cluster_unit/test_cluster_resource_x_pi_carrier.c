@@ -58,6 +58,13 @@ pi_start_target_service_connection(PiFixture *f, bool publish, int32 master, Pcm
 	f->first = f->last;
 	f->first.record_start = 80; f->first.record_end = 90;
 	f->first.version.mutation_token = 70;
+	#ifdef PGRAC_TEST_REAL_SOURCE_COVERAGE
+	if (coverage_space) {
+		f->first.rmid = f->last.rmid = RM_SMGR_ID;
+		f->first.info = XLOG_SMGR_SPACE_IDENTITY | XLR_SPECIAL_REL_UPDATE;
+		f->last.info = XLOG_SMGR_SPACE_RESERVATION | XLR_SPECIAL_REL_UPDATE;
+	}
+#endif
 	cluster_enabled = cluster_shared_config = true;
 	cluster_page_wal_shmem_init();
 	local_pi_writer = f->last.source; local_pi_writer_ready = true;
@@ -87,6 +94,10 @@ pi_start_target_service_connection(PiFixture *f, bool publish, int32 master, Pcm
 	PageXLogRecPtrSet(((PageHeader)s->page.data)->pd_lsn, UINT64_C(144));
 	UT_ASSERT(PageSetLSNOrigin(s->page.data, 0));
 	((PageHeader)s->page.data)->pd_block_scn = 80;
+	#ifdef PGRAC_TEST_REAL_SOURCE_COVERAGE
+	if (coverage_space)
+		coverage_space_page(&f->last, 17, s->page.data);
+#endif
 	/* A nonzero service identity uses the real original LMS work producer;
 	 * native publication and later settlement remain the same fixture. */
 	if (service_r4 != 0)

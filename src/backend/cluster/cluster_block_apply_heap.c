@@ -760,6 +760,8 @@ apply_heap_update(XLogReaderState *record, uint8 block_id, char *page, bool hot_
 		HeapTupleHeaderSetCmax(old_tuple, FirstCommandId, false);
 		old_tuple->t_ctid = newtid;
 		PageSetPrunable(scratch.data, XLogRecGetXid(record));
+		if (cross)
+			PageSetFull(scratch.data);
 		if (rec.flags & XLH_UPDATE_OLD_ALL_VISIBLE_CLEARED)
 			PageClearAllVisible(scratch.data);
 		if (cross && old_delta != NULL)

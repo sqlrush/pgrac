@@ -2128,10 +2128,20 @@ extern ResourceXApplyResult cluster_pcm_lock_resource_x_source_capture_probe_exa
 extern ResourceXApplyResult cluster_pcm_lock_resource_x_source_coverage_claim_exact(
 	const ResourceXSourceDrainWork *work, const ResourceXDecodedFrame *block, bool claimed, bool cancel);
 #define CLUSTER_PCM_SOURCE_COVERAGE_JOB_V1 1
+struct ClusterThreadRecoveryFabricPlanV1;
+/* Borrowed for this synchronous capture only. The original input owner
+ * supplies the typed verifier together with its pinned fabric. */
+typedef struct ClusterPcmSourceCoverage {
+	const struct RfPageOnlinePlanV1 *page;
+	const struct ClusterThreadRecoveryFabricPlanV1 *fabric;
+	const char *(*space_failure)(const struct ClusterThreadRecoveryFabricPlanV1 *,
+		const ClusterPageWalBindingV1 *, const char *, const ClusterPageWalBindingV1 *,
+		const ClusterPageWalBindingV1 *, bool);
+} ClusterPcmSourceCoverage;
 extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_s_source_covered_capture_exact(
 	const ResourceXSourceDrainWork *work, int32 buffer_id, const struct ClusterPcmOwnSnapshot *prepared,
 	const char page[BLCKSZ], const struct ClusterPageWalBindingV1 *wal,
-	uint32 requester_connection, uint32 master_connection, const struct RfPageOnlinePlanV1 *coverage,
+	uint32 requester_connection, uint32 master_connection, const ClusterPcmSourceCoverage *coverage,
 	bool *needs_plan, const char **coverage_failure);
 extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(
 	const ResourceXSourceDrainWork *work, int32 buffer_id,

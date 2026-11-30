@@ -14972,7 +14972,7 @@ cluster_gcs_block_resource_x_source_finish_tick(const ResourceXAcquisitionRef *r
 static ResourceXApplyResult
 gcs_block_resource_x_acquire_s_source_capture_with_plan(const ResourceXSourceDrainWork *work,
 	const ResourceXDecodedFrame *block, const ClusterSemanticAdmissionToken *admission,
-	const ResourceXGateSnapshot *gate, const RfPageOnlinePlanV1 *coverage, const char **coverage_failure)
+	const ResourceXGateSnapshot *gate, const ClusterPcmSourceCoverage *coverage, const char **coverage_failure)
 {
 	ClusterPcmOwnSnapshot current, prepared;
 	volatile ClusterPcmOwnSnapshot owned_prepared;
@@ -15118,7 +15118,7 @@ gcs_block_resource_x_acquire_s_source_capture_owned(const ResourceXSourceDrainWo
 
 ResourceXApplyResult
 cluster_gcs_block_resource_x_source_coverage_capture(const ResourceXSourceDrainWork *work,
-	const ResourceXDecodedFrame *expected, const RfPageOnlinePlanV1 *coverage, const char **coverage_failure)
+	const ResourceXDecodedFrame *expected, const ClusterPcmSourceCoverage *coverage, const char **coverage_failure)
 {
 	ClusterSemanticAdmissionToken admission = {0};
 	ResourceXGateSnapshot gate = {0};

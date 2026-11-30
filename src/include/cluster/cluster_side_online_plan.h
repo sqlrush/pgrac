@@ -192,6 +192,7 @@ typedef struct RfSideSpaceContributionV1 {
 	ClusterSpaceIdentity result;
 	uint64 result_token[2];
 	uint8 page_mask;
+	BlockNumber next_block; /* Exact reservation result on SPACE1. */
 } RfSideSpaceContributionV1;
 
 typedef enum RfSideContributionOwnerV1 {

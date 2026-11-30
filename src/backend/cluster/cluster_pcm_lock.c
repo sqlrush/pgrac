@@ -28206,11 +28206,27 @@ cluster_pcm_lock_resource_x_acquire_s_source_service_prepare_exact(const Resourc
 		page_bytes, page_wal, requester_connection, master_connection, r4_generation, authenticated_connection, NULL, NULL);
 }
 
+static bool
+pcm_resource_x_holder_image_covers(const ClusterPcmSourceCoverage *coverage,
+	const ClusterPageWalBindingV1 *wal, const char page[BLCKSZ],
+	const ClusterPageWalBindingV1 *first, const ClusterPageWalBindingV1 *last,
+	bool checksums, const char **failure)
+{
+	if (wal->identity.forknum == SPACE_FORKNUM) {
+		const char *reason = coverage->space_failure == NULL ? "space_plan" :
+			coverage->space_failure(coverage->fabric, wal, page, first, last, checksums);
+		if (failure != NULL) *failure = reason;
+		return reason == NULL;
+	}
+	return rf_page_online_plan_holder_image_covers_v1(coverage->page, wal, page, first, last,
+		checksums, failure);
+}
+
 static ResourceXApplyResult
 pcm_resource_x_acquire_s_source_covered_prepare(const ResourceXDecodedFrame *block,
 	int32 master, int32 buffer_id, const ClusterPcmOwnSnapshot *prepared, const char page_bytes[BLCKSZ],
 	const ClusterPageWalBindingV1 *page_wal, uint32 requester_connection, uint32 master_connection,
-	uint64 r4_generation, uint32 authenticated_connection, const RfPageOnlinePlanV1 *coverage,
+	uint64 r4_generation, uint32 authenticated_connection, const ClusterPcmSourceCoverage *coverage,
 	const ResourceXSourceDrainWork *claim, bool *needs_plan, const char **coverage_failure)
 {
 	ClusterPcmPiReplacement *replacement;
@@ -28254,9 +28270,9 @@ pcm_resource_x_acquire_s_source_covered_prepare(const ResourceXDecodedFrame *blo
 				if (coverage != NULL) {
 					bool checksums = DataChecksumsEnabled();
 
-					proven = rf_page_online_plan_holder_image_covers_v1(coverage, &wal, page.data,
+					proven = pcm_resource_x_holder_image_covers(coverage, &wal, page.data,
 						&scope.first, &scope.last, checksums, coverage_failure)
-						&& (!local->first.record_start || rf_page_online_plan_holder_image_covers_v1(
+						&& (!local->first.record_start || pcm_resource_x_holder_image_covers(
 							coverage, &wal, page.data, &local->first, &local->last, checksums, coverage_failure));
 				} else {
 					/* The original immutable refs already cover this exact version. */
@@ -28289,15 +28305,17 @@ cluster_pcm_lock_resource_x_acquire_s_source_covered_prepare_exact(const Resourc
 	const ClusterPageWalBindingV1 *wal, uint32 requester_connection, uint32 master_connection,
 	uint64 r4, uint32 authenticated_connection, const RfPageOnlinePlanV1 *coverage)
 {
+	const ClusterPcmSourceCoverage proof = {.page = coverage};
 	return pcm_resource_x_acquire_s_source_covered_prepare(block, master, buffer_id, prepared,
-		page, wal, requester_connection, master_connection, r4, authenticated_connection, coverage, NULL, NULL, NULL);
+		page, wal, requester_connection, master_connection, r4, authenticated_connection,
+		coverage ? &proof : NULL, NULL, NULL, NULL);
 }
 
 ResourceXApplyResult
 cluster_pcm_lock_resource_x_acquire_s_source_covered_capture_exact(const ResourceXSourceDrainWork *work,
 	int32 buffer_id, const ClusterPcmOwnSnapshot *prepared, const char page[BLCKSZ],
 	const ClusterPageWalBindingV1 *wal, uint32 requester_connection, uint32 master_connection,
-	const RfPageOnlinePlanV1 *coverage, bool *needs_plan, const char **coverage_failure)
+	const ClusterPcmSourceCoverage *coverage, bool *needs_plan, const char **coverage_failure)
 {
 	ResourceXDecodedFrame block;
 	ResourceXApplyResult result = cluster_pcm_lock_resource_x_acquire_s_source_drain_snapshot_exact(work, &block);
@@ -35355,7 +35373,8 @@ pcm_resource_x_settled_snapshot_matches_request(const ResourceXAssertion *assert
 		   && settled->blocked_holders_bitmap == request->blocked_holders_bitmap
 		   && settled->source_node == request->source_node
 		   && settled->phase == RESOURCE_X_MASTER_SETTLED
-		   && request->phase == RESOURCE_X_MASTER_SETTLED
+		   && (request->phase == RESOURCE_X_MASTER_SETTLED
+			   || request->phase == RESOURCE_X_MASTER_RELEASED)
 		   && settled->proof_kind == request->proof_kind
 		   && settled->source_disposition == request->source_disposition;
 }
@@ -35391,24 +35410,23 @@ cluster_pcm_lock_resource_x_settled_retire_exact(const ResourceXAssertion *asser
 	tombstone = &state->terminal_tombstone;
 	receipt = &state->bootstrap_receipts[requester_node];
 	request = &state->requests[requester_node];
-	if (request->phase == RESOURCE_X_MASTER_NONE) {
-		ResourceXApplyResult result = pcm_resource_x_terminal_tombstone_valid(tombstone)
-											  && tombstone->requester_node == requester_node
-											  && pcm_resource_x_settled_snapshot_matches_request(
-												  assertion, assertion_sequence, settled,
-												  &tombstone->request, requester_node)
-										  ? RESOURCE_X_APPLY_DUPLICATE
-										  : RESOURCE_X_APPLY_STALE;
+	/* DONE may have retired this grant between ingress and this lock. The
+	 * old tombstone can also coexist with a new request in the same slot. */
+	if (!pcm_resource_x_settled_snapshot_matches_request(assertion, assertion_sequence, settled,
+														 request, requester_node)) {
+		bool duplicate = pcm_resource_x_terminal_tombstone_valid(tombstone)
+			&& tombstone->requester_node == requester_node
+			&& pcm_resource_x_settled_snapshot_matches_request(assertion, assertion_sequence,
+															   settled, &tombstone->request, requester_node);
 
 		LWLockRelease(&entry->entry_lock.lock);
 		pcm_entry_ref_release(&entry_ref);
-		return result;
+		return duplicate ? RESOURCE_X_APPLY_DUPLICATE : RESOURCE_X_APPLY_STALE;
 	}
-	if (!pcm_resource_x_settled_snapshot_matches_request(assertion, assertion_sequence, settled,
-														 request, requester_node)) {
+	if (request->phase == RESOURCE_X_MASTER_RELEASED) {
 		LWLockRelease(&entry->entry_lock.lock);
 		pcm_entry_ref_release(&entry_ref);
-		return RESOURCE_X_APPLY_STALE;
+		return RESOURCE_X_APPLY_DUPLICATE;
 	}
 	if (!pcm_resource_x_bootstrap_receipt_valid(receipt)) {
 		LWLockRelease(&entry->entry_lock.lock);
@@ -37422,7 +37440,7 @@ pcm_resource_x_install_settlement_apply_locked(struct GrdEntry *entry,
 		|| body->page_checksum != request->page_checksum
 		|| body->source_proof_crc32c != request->source_proof_crc32c)
 		return RESOURCE_X_APPLY_STALE;
-	if (request->phase == RESOURCE_X_MASTER_SETTLED)
+	if (request->phase == RESOURCE_X_MASTER_SETTLED || request->phase == RESOURCE_X_MASTER_RELEASED)
 		return request->settlement_requester_connection_generation
 					   == body->requester_connection_generation
 				   ? RESOURCE_X_APPLY_DUPLICATE

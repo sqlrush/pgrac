@@ -1116,6 +1116,9 @@ UT_TEST(writeback_v2_ingress_reaches_real_data_disposal_and_exact_reply)
 	uint8 bytes[CLUSTER_PI_WRITEBACK_MAX_BYTES_V2];
 	Size length = wb_v2_request(receipt, &m, bytes, false);
 	physical_pi_from_source(&wb_sources[1], 19);
+	/* The same local-source backoff permits a V2 physical notification. */
+	wb_select(1, B_LMON);
+	wb_shared->source_yielded_us = wb_now;
 	wb_deliver(0, 1, bytes, length);
 	UT_ASSERT_EQ(wb_shared->inbound_state, WB_QUEUED);
 	wb_select(1, B_BG_WRITER);

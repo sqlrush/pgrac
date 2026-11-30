@@ -18,6 +18,7 @@
 #include "cluster/cluster_reconfig.h"
 #include "cluster/cluster_sf_dep.h"
 #include "cluster/cluster_shmem.h"
+#include "cluster/cluster_storage_quorum.h"
 #include "cluster/cluster_wal_inputs.h"
 #include "cluster/cluster_wal_thread.h"
 #include "miscadmin.h"
@@ -85,6 +86,10 @@ typedef struct WritebackShared {
 	/* Throttle waits across notice release/reacquisition for this exact slot revision. */
 	uint64 source_deferred_revision;
 	uint64 source_failure_revision;
+	/* A stalled source gives the existing V1/V2 sender a turn in this slot. */
+	uint64 source_yielded_us;
+	uint64 source_wait_started_us;
+	uint64 source_wait_sample_us;
 	TimestampTz source_started;
 	int32 bgwriter_procno;
 	int32 bgwriter_pid;
@@ -1322,9 +1327,12 @@ cluster_pi_writeback_source_begin_v1(const ResourceXSourceDrainWork *work,
 		accepted = true;
 	else if ((wb_shared->inbound_state == WB_EMPTY
 		|| (wb_shared->inbound_state == WB_REPLIED && !wb_shared->reply_pending))
+		&& wb_shared->source_yielded_us == 0
 		&& wb_shared->inbound_revision != UINT64_MAX && wb_local_advance_locked()) {
 		wb_shared->source_request = request;
 		wb_shared->source_started = started;
+		wb_shared->source_wait_started_us = 0;
+		wb_shared->source_wait_sample_us = 0;
 		wb_shared->inbound_version = WB_LOCAL_SOURCE;
 		wb_shared->inbound_revision++;
 		wb_shared->inbound_state = WB_QUEUED;
@@ -1979,6 +1987,9 @@ wb_source_tick(void)
 	TimestampTz started, now;
 	bool restart = false;
 	bool queued, claimed = false;
+	bool resume_source = false;
+	uint64 wait_started, last_sample;
+	uint64 tick_us = cluster_storage_quorum_now_us();
 	bool trace_defer, trace_coverage;
 	const char *branch, *coverage_failure = NULL;
 	int result;
@@ -1986,20 +1997,32 @@ wb_source_tick(void)
 	ResourceXDecodedFrame current, forward;
 	ResourceXWireReject reject;
 	RfPageProofDetailV1 detail = RF_PAGE_PROOF_DETAIL_OK;
-	const RfPageOnlinePlanV1 *page;
+	ClusterPcmSourceCoverage coverage = {0};
 
 	SpinLockAcquire(&wb_shared->lock);
+	if (wb_shared->source_yielded_us != 0 && tick_us >= wb_shared->source_yielded_us
+		&& tick_us - wb_shared->source_yielded_us >= 2 * WB_RETRY_US) {
+		wb_shared->source_yielded_us = 0;
+		resume_source = true;
+	}
 	if (wb_shared->inbound_version != WB_LOCAL_SOURCE
 		|| (wb_shared->inbound_state != WB_QUEUED && wb_shared->inbound_state != WB_RUNNING)) {
-		SpinLockRelease(&wb_shared->lock); return false;
+		SpinLockRelease(&wb_shared->lock);
+		if (resume_source)
+			cluster_pcm_lock_resource_x_source_drain_content_released();
+		return false;
 	}
 	request = wb_shared->source_request;
 	started = wb_shared->source_started;
 	revision = wb_shared->inbound_revision;
+	wait_started = wb_shared->source_wait_started_us;
+	last_sample = wb_shared->source_wait_sample_us;
 	trace_defer = cluster_trace_tx_identity && wb_shared->source_deferred_revision != revision;
 	trace_coverage = cluster_trace_tx_identity && wb_shared->source_failure_revision != revision;
 	queued = wb_shared->inbound_state == WB_QUEUED && wb_shared->inbound_pid == 0;
 	SpinLockRelease(&wb_shared->lock);
+	if (resume_source)
+		cluster_pcm_lock_resource_x_source_drain_content_released();
 	if (queued && wb_notice == NULL) {
 		ClusterPiWritebackNoticeV1 *notice = palloc0(sizeof(*notice));
 		notice->owner = CurrentResourceOwner; notice->pid = getpid();
@@ -2031,6 +2054,29 @@ wb_source_tick(void)
 	applied = cluster_pcm_lock_resource_x_source_coverage_snapshot_exact(&request.work, &current);
 	if (applied != RESOURCE_X_APPLY_APPLIED || memcmp(&forward, &current, sizeof(current)) != 0)
 		goto cancel;
+	if (last_sample != 0 && tick_us >= last_sample && tick_us - last_sample < WB_RETRY_US)
+		return true;
+	if (wait_started != 0 && tick_us >= wait_started && tick_us - wait_started >= WB_OFFER_QUANTUM_US) {
+		/* WAL may still be flushing while peer V1/V2 physical notifications
+		 * compete for this singleton. Return only the local service attempt;
+		 * PCM retains its FORWARD and PI. The bgwriter wakes LMS again after
+		 * two ordinary retransmission intervals, even if no peer arrives. */
+		branch = "source_yield";
+		applied = cluster_pcm_lock_resource_x_source_coverage_claim_exact(
+			&request.work, &forward, false, false);
+		if (applied == RESOURCE_X_APPLY_APPLIED)
+			applied = cluster_pcm_lock_resource_x_source_drain_complete_exact(
+				&request.work, RESOURCE_X_APPLY_LOCAL_WAIT);
+		if (applied != RESOURCE_X_APPLY_APPLIED) {
+			result = (int)applied;
+			goto deferred;
+		}
+		SpinLockAcquire(&wb_shared->lock);
+		wb_shared->source_yielded_us = tick_us;
+		SpinLockRelease(&wb_shared->lock);
+		wb_server_finish(NULL);
+		return true;
+	}
 	if (wb_notice->inputs == NULL) {
 		branch = "inputs_begin";
 		result = cluster_wal_inputs_begin_v1(request.source.claim.identity.storage_uuid,
@@ -2056,13 +2102,15 @@ wb_source_tick(void)
 	result = cluster_wal_inputs_revalidate_v1(wb_notice->inputs);
 	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 		goto retry;
-	page = cluster_thread_recovery_fabric_page_plan_v1(wb_notice->plan);
-	if (page == NULL) {
+	coverage.fabric = wb_notice->plan;
+	coverage.page = cluster_thread_recovery_fabric_page_plan_v1(wb_notice->plan);
+	coverage.space_failure = cluster_page_space_holder_failure_v1;
+	if (coverage.page == NULL) {
 		branch = "page_plan";
 		goto retry;
 	}
 	branch = "source_capture";
-	applied = cluster_gcs_block_resource_x_source_coverage_capture(&request.work, &forward, page,
+	applied = cluster_gcs_block_resource_x_source_coverage_capture(&request.work, &forward, &coverage,
 		trace_coverage ? &coverage_failure : NULL);
 	result = (int)applied;
 	if (applied == RESOURCE_X_APPLY_BAD_STATE || applied == RESOURCE_X_APPLY_LOCAL_WAIT) goto retry;
@@ -2114,6 +2162,17 @@ done:
 	return true;
 
 deferred:
+	/* Keep the pacing across fresh input scopes and image-proof retries.
+	 * A foreign or changed notice never sets the next service time. */
+	SpinLockAcquire(&wb_shared->lock);
+	if (wb_shared->inbound_version == WB_LOCAL_SOURCE && wb_shared->inbound_revision == revision
+		&& ((wb_shared->inbound_state == WB_RUNNING && wb_shared->inbound_pid == MyProcPid)
+			|| (restart && wb_shared->inbound_state == WB_QUEUED))) {
+		if (wb_shared->source_wait_started_us == 0)
+			wb_shared->source_wait_started_us = tick_us;
+		wb_shared->source_wait_sample_us = tick_us;
+	}
+	SpinLockRelease(&wb_shared->lock);
 	/* A transient first wait must not mask a later image comparison failure.
 	 * These marks survive a requeue or bgwriter replacement, without changing
 	 * the parked request, local_revision or its RUNNING/QUEUED state. */
