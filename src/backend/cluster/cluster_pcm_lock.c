@@ -988,6 +988,9 @@ typedef struct ClusterPcmShared {
 	pg_atomic_uint64 resource_x_reconfig_reclaim_orphan_count;
 	pg_atomic_uint64 resource_x_reconfig_slot_count;
 	pg_atomic_uint64 resource_x_intent_arm_generation;
+	pg_atomic_uint64 resource_x_intent_wake_generation;
+	pg_atomic_uint64 resource_x_intent_scan_wake_generation;
+	pg_atomic_uint64 resource_x_intent_completed_wake_generation;
 	pg_atomic_uint64 resource_x_source_drain_release_generation;
 	pg_atomic_uint64 resource_x_source_drain_scan_generation;
 	pg_atomic_uint64 resource_x_source_drain_completed_generation;
@@ -5370,25 +5373,32 @@ pcm_resource_x_intent_body_valid(const ResourceXIntentBodyHandle *body)
 }
 
 static bool
-pcm_resource_x_intent_mark_pending(bool wake)
+pcm_resource_x_intent_advance_generation(pg_atomic_uint64 *counter)
 {
-	uint64 generation;
+	uint64 generation = pg_atomic_read_u64(counter);
 
-	if (ClusterPcm == NULL)
-		return false;
-	generation = pg_atomic_read_u64(&ClusterPcm->resource_x_intent_arm_generation);
 	for (;;) {
 		if (generation == UINT64_MAX) {
 			pg_atomic_write_u32(&ClusterPcm->resource_x_intent_generation_exhausted, 1);
 			return false;
 		}
-		if (pg_atomic_compare_exchange_u64(&ClusterPcm->resource_x_intent_arm_generation,
-										   &generation, generation + 1)) {
-			if (wake)
-				cluster_lms_wakeup(0);
+		if (pg_atomic_compare_exchange_u64(counter, &generation, generation + 1))
 			return true;
-		}
 	}
+}
+
+static bool
+pcm_resource_x_intent_mark_pending(bool wake)
+{
+	if (ClusterPcm == NULL ||
+		!pcm_resource_x_intent_advance_generation(&ClusterPcm->resource_x_intent_arm_generation))
+		return false;
+	if (wake) {
+		if (!pcm_resource_x_intent_advance_generation(&ClusterPcm->resource_x_intent_wake_generation))
+			return false;
+		cluster_lms_wakeup(0);
+	}
+	return true;
 }
 
 static bool
@@ -5502,10 +5512,13 @@ cluster_pcm_lock_resource_x_outbound_wait_timeout(long idle_timeout_ms)
 		&& pg_atomic_read_u64(&ClusterPcm->resource_x_source_drain_release_generation)
 			   != pg_atomic_read_u64(&ClusterPcm->resource_x_source_drain_completed_generation))
 		return 0;
-	if (pg_atomic_read_u64(&ClusterPcm->resource_x_intent_arm_generation)
-			!= pg_atomic_read_u64(&ClusterPcm->resource_x_intent_completed_generation)
+	if (pg_atomic_read_u64(&ClusterPcm->resource_x_intent_wake_generation)
+			!= pg_atomic_read_u64(&ClusterPcm->resource_x_intent_completed_wake_generation)
 		|| pg_atomic_read_u64(&ClusterPcm->resource_x_intent_next_state_index) != 0
 		|| pg_atomic_read_u32(&ClusterPcm->resource_x_intent_next_owner_index) != 0)
+		return 0;
+	if (pg_atomic_read_u64(&ClusterPcm->resource_x_intent_arm_generation)
+		!= pg_atomic_read_u64(&ClusterPcm->resource_x_intent_completed_generation))
 		return Min(idle_timeout_ms, 500L);
 	return idle_timeout_ms;
 }
@@ -10892,6 +10905,9 @@ cluster_pcm_grd_init(void)
 		pg_atomic_init_u64(&ClusterPcm->resource_x_reconfig_reclaim_orphan_count, 0);
 		pg_atomic_init_u64(&ClusterPcm->resource_x_reconfig_slot_count, 0);
 		pg_atomic_init_u64(&ClusterPcm->resource_x_intent_arm_generation, 0);
+		pg_atomic_init_u64(&ClusterPcm->resource_x_intent_wake_generation, 0);
+		pg_atomic_init_u64(&ClusterPcm->resource_x_intent_scan_wake_generation, 0);
+		pg_atomic_init_u64(&ClusterPcm->resource_x_intent_completed_wake_generation, 0);
 		pg_atomic_init_u64(&ClusterPcm->resource_x_source_drain_release_generation, 0);
 		pg_atomic_init_u64(&ClusterPcm->resource_x_source_drain_scan_generation, 0);
 		pg_atomic_init_u64(&ClusterPcm->resource_x_source_drain_completed_generation, 0);
@@ -26258,6 +26274,7 @@ cluster_pcm_lock_resource_x_acquire_s_source_forward_exact(const ResourceXDecode
 	PcmEntryRef ref;
 	PcmEntryAcquireResult acquired;
 	ResourceXApplyResult result, capacity;
+	bool wake = false;
 
 	if (r4 == 0 || r4 == UINT64_MAX || authenticated_connection == 0
 		|| authenticated_connection == UINT32_MAX
@@ -26317,6 +26334,7 @@ cluster_pcm_lock_resource_x_acquire_s_source_forward_exact(const ResourceXDecode
 		ref.entry->resource_x_source_drain = work;
 		ref.entry->resource_x_source_drain_release_generation = UINT64_MAX;
 		pg_atomic_fetch_add_u32(&ClusterPcm->resource_x_source_drain_count, 1);
+		wake = true;
 		result = RESOURCE_X_APPLY_APPLIED; goto done;
 	}
 	if (state->holder_status.valid == RESOURCE_X_HOLDER_SOURCE_FORWARD) {
@@ -26355,10 +26373,16 @@ cluster_pcm_lock_resource_x_acquire_s_source_forward_exact(const ResourceXDecode
 	ref.entry->resource_x_source_drain = work;
 	ref.entry->resource_x_source_drain_release_generation = UINT64_MAX;
 	pg_atomic_fetch_add_u32(&ClusterPcm->resource_x_source_drain_count, 1);
+	wake = true;
 	result = RESOURCE_X_APPLY_APPLIED;
 done:
 	LWLockRelease(&ref.entry->entry_lock.lock);
 	pcm_entry_ref_release(&ref);
+	if (wake) {
+		pcm_resource_x_source_drain_wakeup();
+		if (pg_atomic_read_u32(&ClusterPcm->resource_x_source_drain_lms_procno_plus_one) == 0)
+			cluster_lms_wakeup(0);
+	}
 	return result;
 }
 
@@ -36427,9 +36451,13 @@ cluster_pcm_lock_resource_x_outbound_work_probe_exact(uint32 probe_budget,
 	if (cursor > capacity || owner_cursor >= PGRAC_RESOURCE_X_WORK_OWNER_SLOTS)
 		return RESOURCE_X_INTENT_PROBE_CORRUPT;
 	if (cursor == 0 && owner_cursor == 0) {
+		uint64 wake_generation = pg_atomic_read_u64(&ClusterPcm->resource_x_intent_wake_generation);
+
+		pg_atomic_write_u64(&ClusterPcm->resource_x_intent_scan_wake_generation, wake_generation);
 		pg_atomic_write_u64(&ClusterPcm->resource_x_source_drain_scan_generation,
 			pg_atomic_read_u64(&ClusterPcm->resource_x_source_drain_release_generation));
 		if (completed_generation == arm_generation
+			&& pg_atomic_read_u64(&ClusterPcm->resource_x_intent_completed_wake_generation) == wake_generation
 			&& (pg_atomic_read_u32(&ClusterPcm->resource_x_source_drain_count) == 0
 				|| pg_atomic_read_u64(&ClusterPcm->resource_x_source_drain_release_generation)
 					   == pg_atomic_read_u64(&ClusterPcm->resource_x_source_drain_completed_generation)))
@@ -36786,6 +36814,9 @@ cluster_pcm_lock_resource_x_outbound_work_probe_exact(uint32 probe_budget,
 	pg_atomic_write_u64(&ClusterPcm->resource_x_intent_next_state_index, 0);
 	pg_atomic_write_u32(&ClusterPcm->resource_x_intent_next_owner_index, 0);
 	pg_atomic_write_u64(&ClusterPcm->resource_x_intent_completed_generation, scan_generation);
+	/* A wake received behind the cursor belongs to the next scan. */
+	pg_atomic_write_u64(&ClusterPcm->resource_x_intent_completed_wake_generation,
+		pg_atomic_read_u64(&ClusterPcm->resource_x_intent_scan_wake_generation));
 	pg_atomic_write_u64(&ClusterPcm->resource_x_source_drain_completed_generation,
 		pg_atomic_read_u64(&ClusterPcm->resource_x_source_drain_scan_generation));
 	return RESOURCE_X_INTENT_PROBE_COMPLETE;

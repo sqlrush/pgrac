@@ -20566,7 +20566,10 @@ UT_TEST(test_resource_x_intent_retains_logical_owner_across_physical_scarcity)
 
 UT_TEST(test_resource_x_intent_sparse_probe_rediscovers_exact_rearm)
 {
-	BufferTag tag = make_tag(154);
+	BufferTag tag;
+	PcmEntryRef ref;
+	PcmEntryAcquireResult acquired;
+	uint32 slot_index = UINT32_MAX;
 	ResourceXDecodedFrame assertion;
 	ResourceXDecodedFrame decoded;
 	ResourceXDurableProof durable;
@@ -20579,7 +20582,16 @@ UT_TEST(test_resource_x_intent_sparse_probe_rediscovers_exact_rearm)
 	uint32 examined = 0;
 	int calls;
 
-	reset_fake_pcm_runtime(4);
+	/* Select the actual first registry slot, so the rearm lands behind the cursor. */
+	for (int choice = 0; choice < 32 && slot_index != 0; choice++) {
+		reset_fake_pcm_runtime(4);
+		tag = make_tag(154 + choice);
+		UT_ASSERT(pcm_entry_ref_acquire(&tag, true, &ref, &acquired));
+		slot_index = ref.registry_slot;
+		pcm_entry_ref_release(&ref);
+	}
+	UT_ASSERT_EQ(slot_index, 0);
+	fake_pcm_clock_us = 200;
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
 				 RESOURCE_X_APPLY_APPLIED);
 	assertion = make_resource_x_master_frame(RESOURCE_X_WIRE_ASSERT_X, tag, 2, 2);
@@ -20617,6 +20629,10 @@ UT_TEST(test_resource_x_intent_sparse_probe_rediscovers_exact_rearm)
 	staged_intent = intent;
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_grant_intent_stage_exact(&staged_intent, 201),
 				 RESOURCE_X_INTENT_STAGED);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_outbound_intent_probe_exact(
+					 1, &intent, payload, sizeof(payload), &examined), RESOURCE_X_INTENT_PROBE_MORE);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_grant_intent_hard_rearm_exact(&staged_intent, 202),
+				 RESOURCE_X_INTENT_HARD_REARMED);
 	for (calls = 0; calls < 8; calls++) {
 		probe_result = cluster_pcm_lock_resource_x_outbound_intent_probe_exact(
 			1, &intent, payload, sizeof(payload), &examined);
@@ -20627,8 +20643,22 @@ UT_TEST(test_resource_x_intent_sparse_probe_rediscovers_exact_rearm)
 	}
 	UT_ASSERT_EQ(probe_result, RESOURCE_X_INTENT_PROBE_COMPLETE);
 
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_grant_intent_hard_rearm_exact(&staged_intent, 202),
-				 RESOURCE_X_INTENT_HARD_REARMED);
+	/* The scan that just completed started before the new wake. */
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_outbound_wait_timeout(100L), 0);
+	/* At age 1 us the same real owner is retained quietly for a later retry. */
+	fake_pcm_clock_us = 203;
+	for (calls = 0; calls < 8; calls++) {
+		probe_result = cluster_pcm_lock_resource_x_outbound_intent_probe_exact(
+			1, &intent, payload, sizeof(payload), &examined);
+		if (probe_result == RESOURCE_X_INTENT_PROBE_COMPLETE)
+			break;
+		UT_ASSERT_EQ(probe_result, RESOURCE_X_INTENT_PROBE_MORE);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_outbound_wait_timeout(100L), 0);
+	}
+	UT_ASSERT_EQ(probe_result, RESOURCE_X_INTENT_PROBE_COMPLETE);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_outbound_wait_timeout(100L), 100L);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_outbound_wait_timeout(1000L), 500L);
+	fake_pcm_clock_us = 500202;
 	for (calls = 0; calls < 8; calls++) {
 		probe_result = cluster_pcm_lock_resource_x_outbound_intent_probe_exact(
 			1, &intent, payload, sizeof(payload), &examined);
@@ -25245,6 +25275,12 @@ UT_TEST(test_real_lms_wait_retains_quiet_retry_deadline)
 				 RESOURCE_X_INTENT_STAGED);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_outbound_intent_hard_rearm_exact(&intent, 100001),
 				 RESOURCE_X_INTENT_HARD_REARMED);
+	/* Hard rearm wakes LMS. Only after it observes the not-yet-due slot
+	 * and completes that scan is the remaining debt a quiet retry. */
+	UT_ASSERT_EQ(actual_lms_intent_wait(1000), 0);
+	fake_pcm_clock_us = 100002;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_outbound_intent_probe_exact(
+					 4, &selected, payload, sizeof(payload), &examined), RESOURCE_X_INTENT_PROBE_COMPLETE);
 	UT_ASSERT_EQ(actual_lms_intent_wait(1000), 500);
 	UT_ASSERT_EQ(actual_lms_intent_wait(3), 3);
 	UT_ASSERT_EQ(actual_lms_intent_wait(0), 0);

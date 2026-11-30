@@ -786,13 +786,18 @@ UT_TEST(test_s_source_forward_reserves_full_a_before_any_native_tuple)
 UT_TEST(test_s_source_forward_duplicate_and_changed_domain_cannot_replace_it)
 {
 	SSourceFixture f; ClusterPcmResourceXMasterState before;
-	if (!ss_start(&f)) return; UT_ASSERT_EQ(ss_forward(&f), RESOURCE_X_APPLY_APPLIED);
+	int wakes;
+	if (!ss_start(&f)) return;
+	wakes = fake_lms0_wakeup_count;
+	UT_ASSERT_EQ(ss_forward(&f), RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(fake_lms0_wakeup_count, wakes + 1);
 	before = *f.master.state; UT_ASSERT_EQ(ss_forward(&f), RESOURCE_X_APPLY_DUPLICATE);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_forward_exact(&f.block, 0, 78, 61), RESOURCE_X_APPLY_STALE);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_forward_exact(&f.block, 0, 77, 62), RESOURCE_X_APPLY_STALE);
 	f.block.body.acquire_decision.episode.reservation_token++;
 	f.block = ss_forward_reencode(f.block);
 	UT_ASSERT_EQ(ss_forward(&f), RESOURCE_X_APPLY_STALE);
+	UT_ASSERT_EQ(fake_lms0_wakeup_count, wakes + 1);
 	UT_ASSERT(memcmp(&before, f.master.state, sizeof(before)) == 0);
 }
 

@@ -1233,7 +1233,11 @@ LmsMain(void)
 			 * scan and stages each found owner handle onto its tag shard's
 			 * DATA ring before the normal per-worker drain consumes it. */
 				(void)cluster_lms_outbound_resource_x_intent_pump();
-				(void)cluster_lms_outbound_drain_send(0); /* spec-7.3 D4: worker 0's ring */
+				if (cluster_lms_outbound_drain_send(0) > 0) {
+					/* Self-dispatch may have armed a reply on this same ring. */
+					(void)cluster_lms_outbound_resource_x_intent_pump();
+					(void)cluster_lms_outbound_drain_send(0);
+				}
 				/* GCS serve-stall round-5 A2 — retry PINNED invalidate
 			 * directives parked by the dispatch handler (bounded, one
 			 * attempt each;  never waits on a pin). */
