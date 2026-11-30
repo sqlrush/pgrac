@@ -906,6 +906,7 @@ typedef struct ResourceXMasterSnapshot {
 	uint64 resource_formation;
 	uint64 master_session_incarnation;
 	uint64 assertion_sequence;
+	uint64 requester_boot_incarnation;
 	uint64 final_authority_generation;
 	uint64 source_carrier_generation;
 	uint64 requester_target_generation;
@@ -918,8 +919,8 @@ typedef struct ResourceXMasterSnapshot {
 	uint8 is_head;
 } ResourceXMasterSnapshot;
 
-StaticAssertDecl(sizeof(ResourceXMasterSnapshot) == 96,
-				 "ResourceXMasterSnapshot layout must remain 96 bytes");
+StaticAssertDecl(sizeof(ResourceXMasterSnapshot) == 104,
+				 "ResourceXMasterSnapshot layout must remain 104 bytes");
 
 /* Local LMS work reference, never a wire frame or a durable proof. */
 typedef struct ResourceXMasterDurableWork {

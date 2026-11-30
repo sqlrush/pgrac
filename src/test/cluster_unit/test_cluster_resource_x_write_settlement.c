@@ -429,6 +429,7 @@ static PiFixture *settlement_successor;
 static ResourceXApplyResult settlement_retire_result, settlement_apply_result;
 static ResourceXMasterSnapshot settlement_ingress_snapshot;
 static unsigned settlement_retire_calls;
+static ClusterPcmResourceXMasterRequest *settlement_change_boot;
 
 static ResourceXApplyResult
 interleave_settlement_retire(const ResourceXAssertion *assertion, uint64 sequence,
@@ -441,6 +442,8 @@ interleave_settlement_retire(const ResourceXAssertion *assertion, uint64 sequenc
 	UT_ASSERT_EQ(settled->phase, RESOURCE_X_MASTER_SETTLED);
 	UT_ASSERT_EQ(fake_lwlock_depth, 0);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_done_resume_exact(&s->m.work), RESOURCE_X_APPLY_APPLIED);
+	if (settlement_change_boot != NULL)
+		settlement_change_boot->requester_boot_incarnation++;
 	before = *s->m.state;
 	settlement_retire_result = cluster_pcm_lock_resource_x_settled_retire_exact(assertion, sequence, settled);
 	UT_ASSERT(memcmp(s->m.state, &before, sizeof(before)) == 0);
@@ -567,6 +570,39 @@ UT_TEST(test_duplicate_install_ingress_during_successor_DONE_preserves_OPEN)
 		pi_end();
 	}
 }
+
+/* Change only the second lock's requester incarnation after successor DONE. */
+static void
+check_install_retired_boot(bool direct)
+{
+	PiFixture f;
+	ResourceXDecodedFrame request, replay;
+	ClusterPcmResourceXMasterState *state;
+	ResourceXGateSnapshot gate;
+
+	if (!write_start(&f, PCM_STATE_X, true) || !write_arm(&f, RESOURCE_X_OUTCOME_OK, &request)
+		|| !write_settle(&f, &request)) return;
+	state = f.source.m.state;
+	settlement_change_boot = &state->terminal_tombstone.request;
+	replay = provenance_settlement(f.source.finished.tag, 0, settlement_change_boot->ordered_lane);
+	if (direct) {
+		state->requests[0] = *settlement_change_boot;
+		memset(&state->terminal_tombstone, 0, sizeof(state->terminal_tombstone));
+		settlement_change_boot = &state->requests[0];
+	}
+	settlement_successor = &f;
+	settlement_retire_calls = 0;
+	deliver_prior_settlement(&replay);
+	settlement_change_boot = NULL;
+	UT_ASSERT_EQ(settlement_retire_calls, 1);
+	UT_ASSERT_EQ(settlement_retire_result, RESOURCE_X_APPLY_STALE);
+	UT_ASSERT(cluster_pcm_lock_resource_x_gate_snapshot(&gate));
+	UT_ASSERT(gate.phase != RESOURCE_X_GATE_OPEN);
+	UT_ASSERT_EQ(state->holder_grants[1].grant_generation, request.common.authority_generation);
+	pi_end();
+}
+UT_TEST(test_install_retired_direct_changed_boot_fences) { check_install_retired_boot(true); }
+UT_TEST(test_install_retired_tombstone_changed_boot_fences) { check_install_retired_boot(false); }
 
 UT_TEST(test_write_master_checks_whole_transition_budget_before_any_revocation)
 {
@@ -767,7 +803,7 @@ UT_TEST(test_write_holder_settlement_codec_rejects_nonholder_and_wrong_mode)
 int
 main(void)
 {
-	UT_PLAN(18);
+	UT_PLAN(20);
 	UT_RUN(test_write_source_all_six_complete_receipts_retain_full_authority);
 	UT_RUN(test_write_source_settlement_waits_exact_native_quiet_receipt);
 	UT_RUN(test_write_source_settlement_keeps_pi_and_independent_quiet_receipt);
@@ -777,6 +813,8 @@ main(void)
 	UT_RUN(test_DONE_retires_exact_prior_X_request_and_preserves_S_until_release);
 	UT_RUN(test_final_S_transition_retires_only_exact_incumbent_X_history);
 	UT_RUN(test_duplicate_install_ingress_during_successor_DONE_preserves_OPEN);
+	UT_RUN(test_install_retired_direct_changed_boot_fences);
+	UT_RUN(test_install_retired_tombstone_changed_boot_fences);
 	UT_RUN(test_write_master_checks_whole_transition_budget_before_any_revocation);
 	UT_RUN(test_write_source_inflight_and_failed_callbacks_keep_original_carrier);
 	UT_RUN(test_write_source_data_retirement_is_independent_in_both_orders);

@@ -293,7 +293,7 @@ static bool ss_reader_role(int master, int writer, int mode, int source, uint64 
  * full-E receipt and now owns a native S. Exercise each successor on its
  * own copy of that state, after the source settlement ACK completed. */
 static void
-ss_old_writer_after_downgrade(void)
+ss_old_writer_after_downgrade(bool ack_staged)
 {
 	ClusterPcmResourceXBootstrapRound old = request_entry()->resource_x_bootstrap_round;
 	ClusterPcmOwnSnapshot base;
@@ -308,18 +308,20 @@ ss_old_writer_after_downgrade(void)
 	UT_ASSERT_EQ(cluster_bufmgr_pcm_own_snapshot(&request_buf, &base), CLUSTER_PCM_OWN_OK);
 	UT_ASSERT_EQ(base.pcm_state, PCM_STATE_S);
 	UT_ASSERT(base.generation > old.cached_ownership_generation);
-	fflush(NULL);
-	child = fork();
-	UT_ASSERT(child >= 0);
-	if (child == 0) {
-		cluster_pcm_lock_retire_evicted_s(&base.tag, request_buf.buf_id, PCM_STATE_S,
-			base.generation + 1, base.reservation_token + 1);
-		UT_ASSERT(request_entry() == NULL || request_entry()->resource_x_bootstrap_round.phase == 0);
+	if (!ack_staged) {
 		fflush(NULL);
-		_exit(ut_current_failed ? 1 : 0);
+		child = fork();
+		UT_ASSERT(child >= 0);
+		if (child == 0) {
+			cluster_pcm_lock_retire_evicted_s(&base.tag, request_buf.buf_id, PCM_STATE_S,
+				base.generation + 1, base.reservation_token + 1);
+			UT_ASSERT(request_entry() == NULL || request_entry()->resource_x_bootstrap_round.phase == 0);
+			fflush(NULL);
+			_exit(ut_current_failed ? 1 : 0);
+		}
+		if (child > 0)
+			nm_wait_child(child);
 	}
-	if (child > 0)
-		nm_wait_child(child);
 	episode.path = RESOURCE_X_ACQUIRE_RESIDENT;
 	episode.base_generation = base.generation;
 	episode.reservation_token = base.reservation_token + 1;
@@ -328,8 +330,22 @@ ss_old_writer_after_downgrade(void)
 		old.r4_record_generation, old.requester_sender_connection_generation,
 		old.master_ingress_connection_generation, 900000000, 890000000, ++fake_pcm_clock_us, 10000,
 		&base, &episode, &request, &terminal);
+	if (ack_staged) {
+		UT_ASSERT_EQ(action, RESOURCE_X_BOOTSTRAP_ROUND_WAIT);
+		UT_ASSERT_EQ(request_entry()->resource_x_bootstrap_round.highest_attempt_floor, old.highest_attempt_floor);
+		return;
+	}
 	UT_ASSERT_EQ(action, RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST);
 	UT_ASSERT(request.common.assertion_sequence > old.highest_attempt_floor);
+}
+
+static void
+ss_old_writer_ack_staged(const ClusterPcmResourceXMasterState *state)
+{
+	UT_ASSERT_EQ(state->holder_status_intent.slot.state, RESOURCE_X_INTENT_SLOT_STAGED);
+	UT_ASSERT_EQ(state->settlement_retry.pending, 0);
+	UT_ASSERT_EQ(state->pi_carrier.transport_refs, 0);
+	ss_old_writer_after_downgrade(true);
 }
 
 static bool ss_writer_role(int master, int reader, int mode)
@@ -344,9 +360,13 @@ static bool ss_writer_role(int master, int reader, int mode)
 	holder_written_wal_flushes = 0; holder_redirty = false;
 	local_pi_writer_ready = local_pi_covered = false;
 	BufferDescriptorGetContentLock(&request_buf)->tranche = LWTRANCHE_BUFFER_CONTENT;
-	ss_roles(true); NM_REQUIRE(nt_holder(master, reader, mode));
 	if (ss_check_lifecycle)
-		ss_old_writer_after_downgrade();
+		nt_source_ack_staged = ss_old_writer_ack_staged;
+	ss_roles(true); NM_REQUIRE(nt_holder(master, reader, mode));
+	if (ss_check_lifecycle) {
+		nt_source_ack_staged = NULL;
+		ss_old_writer_after_downgrade(false);
+	}
 	return true;
 }
 static void ss_run(int mode)

@@ -26,7 +26,7 @@ typedef struct ClusterPcmPiWriteCutV1 {
 	uint32 pi_holders_bitmap;
 } ClusterPcmPiWriteCutV1;
 
-StaticAssertDecl(sizeof(ClusterPcmPiWriteCutV1) == 128,
+StaticAssertDecl(sizeof(ClusterPcmPiWriteCutV1) == 136,
 				 "PI write cut must remain a bounded value projection");
 
 /* No current X exists. Capture residency and any not-yet-granted storage
@@ -45,7 +45,7 @@ typedef struct ClusterPcmPiStorageCutV1 {
 	uint32 reserved;
 } ClusterPcmPiStorageCutV1;
 
-StaticAssertDecl(sizeof(ClusterPcmPiStorageCutV1) == 232,
+StaticAssertDecl(sizeof(ClusterPcmPiStorageCutV1) == 240,
 				 "PI storage cut must remain a bounded transient projection");
 
 static inline bool
@@ -56,7 +56,7 @@ cluster_pcm_pi_storage_cut_valid_v1(const ClusterPcmPiStorageCutV1 *cut)
 	if (cut == NULL)
 		return false;
 	a = &cut->authority;
-	return cut->reserved == 0 && cut->binding_generation != 0
+	return cut->waiting.requester_boot_incarnation == 0 && cut->reserved == 0 && cut->binding_generation != 0
 		   && cut->binding_generation != UINT64_MAX && cut->resource_formation != 0
 		   && cut->resource_formation != UINT64_MAX && cut->authority_generation != 0
 		   && cut->authority_generation != UINT64_MAX && cut->master_generation != 0
@@ -294,7 +294,7 @@ cluster_pcm_pi_write_cut_valid_v1(const ClusterPcmPiWriteCutV1 *cut)
 		   && cut->transition_count != 0 && cut->transition_count != UINT64_MAX
 		   && cut->master_generation != 0 && cut->master_generation != UINT64_MAX
 		   && cut->master_node >= 0 && cut->master_node < RESOURCE_X_PROTOCOL_NODE_LIMIT
-		   && h->assertion.requester_node >= 0
+		   && h->requester_boot_incarnation == 0 && h->assertion.requester_node >= 0
 		   && h->assertion.requester_node < RESOURCE_X_PROTOCOL_NODE_LIMIT
 		   && (h->assertion.resource.forkNum == MAIN_FORKNUM
 			   || h->assertion.resource.forkNum == VISIBILITYMAP_FORKNUM
