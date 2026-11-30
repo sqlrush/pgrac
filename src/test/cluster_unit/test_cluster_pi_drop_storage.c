@@ -6,6 +6,7 @@ int pi_storage_fixture_main(void);
 #define main pi_storage_fixture_main
 #include "test_cluster_page_data.c"
 #undef main
+#include "portability/instr_time.h"
 
 /* 0 LIVE, 1 DROP, 2 TRUNCATE, 3 wrong marker, 4 absent marker,
  * 5 duplicate marker, 6 reservation gap, 7 wrong CREATE transaction,
@@ -504,10 +505,204 @@ original_resident_path_and_missing_plan_remain_separate(void)
 	cluster_thread_recovery_fabric_plan_destroy_v1(&plan); clean();
 }
 
+/* Feed decoded physical WAL through the same immutable fabric used by PI
+ * writeback. Every page has an FPI anchor and an ordered chain of deltas. */
+static RfPageProofDetailV1
+pi_scale_feed_page(ClusterThreadRecoveryFabricPlanV1 *plan, uint32 n, uint32 blocks,
+				   XLogRecPtr begin)
+{
+	union {
+		DecodedXLogRecord record;
+		char bytes[sizeof(DecodedXLogRecord) + sizeof(DecodedBkpBlock)];
+	} data = {0};
+	DecodedXLogRecord *r = &data.record;
+	DecodedBkpBlock *block = &r->blocks[0];
+	RfPageVersionEdgeEntryV1 *edge = &r->page_version_edge.entries[0];
+	XLogReaderState reader = {0};
+	PGAlignedBlock image;
+	char delta[2 * sizeof(OffsetNumber) + 1], error[1024];
+	OffsetNumber offset = BLCKSZ - 1, length = 1;
+	bool anchor = n < blocks;
+
+	reader.record = r;
+	reader.errormsg_buf = error;
+	reader.system_identifier = 99;
+	reader.ReadRecPtr = r->lsn = begin;
+	reader.EndRecPtr = r->next_lsn = begin + 0x100;
+	r->header.xl_rmid = anchor ? RM_XLOG_ID : RM_GENERIC_ID;
+	r->header.xl_info = anchor ? XLOG_FPI : 0;
+	r->header.xl_crc = n + 1;
+	r->has_page_version_edge = true;
+	r->page_version_edge.entry_count = 1;
+	r->page_version_edge.result_token = n + 2;
+	block->in_use = true;
+	block->rlocator = (RelFileLocator){DEFAULTTABLESPACE_OID, 5, 16384};
+	block->blkno = n % blocks;
+	block->forknum = MAIN_FORKNUM;
+	edge->page_class = RF_PAGE_CLASS_ORDINARY;
+	edge->before_kind = edge->result_kind = RF_PAGE_STATE_PRESENT;
+	edge->before.mutation_token = anchor ? 1 : n + 2 - blocks;
+	memset(edge->before.segment_incarnation, 7, 16);
+	memset(edge->result_incarnation, 7, 16);
+	if (anchor) {
+		PageInit(image.data, BLCKSZ, 8);
+		((PageHeader)image.data)->pd_block_scn = n + 2;
+		image.data[offset] = (char)n;
+		block->has_image = block->apply_image = true;
+		block->bkp_image = image.data;
+		block->bimg_len = BLCKSZ;
+		block->bimg_info = BKPIMAGE_APPLY;
+		edge->edge_flags = RF_PAGE_EDGE_FULL_IMAGE_APPLY | RF_PAGE_EDGE_FULL_COVERAGE;
+	} else {
+		memcpy(delta, &offset, sizeof(offset));
+		memcpy(delta + sizeof(offset), &length, sizeof(length));
+		delta[sizeof(offset) + sizeof(length)] = (char)n;
+		block->has_data = true;
+		block->data = delta;
+		block->data_len = sizeof(delta);
+	}
+	return cluster_thread_recovery_fabric_plan_feed_record_v1(plan, &reader, 0);
+}
+
+static RfPageProofDetailV1
+pi_scale_feed_commit(ClusterThreadRecoveryFabricPlanV1 *plan, uint32 n, XLogRecPtr begin)
+{
+	xl_xact_commit commit = {.xact_time = 123456 + n};
+	xl_xact_xinfo xinfo = {.xinfo = XACT_XINFO_HAS_SCN | XACT_XINFO_HAS_TT_COMMIT};
+	xl_xact_scn scn = {.scn = n + 2};
+	xl_xact_tt_commit tt = {.instance = 1, .segment_id = 1, .segment_generation = 11,
+		.slot_offset = n % TT_SLOTS_PER_SEGMENT, .wrap = 1 + n / TT_SLOTS_PER_SEGMENT,
+		.xid = 1024 + 16 * n, .format_version = CLUSTER_XACT_TT_COMMIT_VERSION,
+		.commit_scn = n + 2};
+	char wal[sizeof(commit) + sizeof(xinfo) + sizeof(scn) + sizeof(tt)];
+	DecodedXLogRecord r = {0};
+	XLogReaderState reader = {0};
+	char error[1024];
+
+	memcpy(wal, &commit, sizeof(commit));
+	memcpy(wal + sizeof(commit), &xinfo, sizeof(xinfo));
+	memcpy(wal + sizeof(commit) + sizeof(xinfo), &scn, sizeof(scn));
+	memcpy(wal + sizeof(commit) + sizeof(xinfo) + sizeof(scn), &tt, sizeof(tt));
+	reader.record = &r;
+	reader.errormsg_buf = error;
+	reader.system_identifier = 99;
+	reader.ReadRecPtr = r.lsn = begin;
+	reader.EndRecPtr = r.next_lsn = begin + 0x100;
+	r.max_block_id = -1;
+	r.header.xl_rmid = RM_XACT_ID;
+	r.header.xl_info = XLOG_XACT_COMMIT | XLOG_XACT_HAS_INFO;
+	r.header.xl_xid = tt.xid;
+	r.header.xl_crc = n + 1;
+	r.main_data = wal;
+	r.main_data_len = sizeof(wal);
+	return cluster_thread_recovery_fabric_plan_feed_record_v1(plan, &reader, 0);
+}
+
+static void
+pi_scale_plan(uint32 pairs, uint32 blocks, Size page_budget, Size side_budget)
+{
+	RfContributorStreamCutV1 cut = {.failed_thread = 1, .timeline_id = 1,
+		.origin_owner_incarnation = 9, .flags = RF_CONTRIBUTOR_CUT_COMPLETE,
+		.scan_begin_inclusive = 0x100, .scan_end_exclusive = 0x100 + 2 * pairs * 0x100};
+	ClusterThreadRecoveryFabricPlanRequestV1 request = {.system_identifier = 99,
+		.storage_uuid = {1}, .physical_cuts = &cut, .participant_count = 1,
+		.retention_binding_cookie = 41, .purpose = RF_SIDE_PLAN_PI_CONTRIBUTIONS,
+		.page_memory_budget = page_budget, .side_memory_budget = side_budget};
+	ClusterThreadRecoveryFabricPlanV1 *plan = NULL;
+	const RfPageOnlinePlanV1 *pages_plan;
+	const RfSideOnlinePlanV1 *side;
+	RfContributorStreamCutV1 sealed_cut = {0};
+	RfPageProofDetailV1 detail;
+	uint32 fed = 0;
+	instr_time begin, elapsed;
+
+	detail = cluster_thread_recovery_fabric_plan_create_v1(&request, &plan);
+	UT_ASSERT_EQ(detail, RF_PAGE_PROOF_DETAIL_OK);
+	if (detail != RF_PAGE_PROOF_DETAIL_OK) return;
+	for (uint32 n = 0; n < pairs; n++) {
+		XLogRecPtr start = cut.scan_begin_inclusive + 2 * n * 0x100;
+		detail = pi_scale_feed_page(plan, n, blocks, start);
+		if (detail != RF_PAGE_PROOF_DETAIL_OK) break;
+		fed++;
+		detail = pi_scale_feed_commit(plan, n, start + 0x100);
+		if (detail != RF_PAGE_PROOF_DETAIL_OK) break;
+		fed++;
+	}
+	if (page_budget != 0 || side_budget != 0) {
+		UT_ASSERT_EQ(detail, RF_PAGE_PROOF_DETAIL_CAPACITY);
+		UT_ASSERT(fed > 0 && fed < 2 * pairs);
+		UT_ASSERT_NE(cluster_thread_recovery_fabric_plan_seal_v1(plan), RF_PAGE_PROOF_DETAIL_OK);
+		UT_ASSERT(cluster_thread_recovery_fabric_page_plan_v1(plan) == NULL);
+		UT_ASSERT(cluster_thread_recovery_fabric_side_plan_v1(plan) == NULL);
+		goto done;
+	}
+	printf("# PI fabric fed %u/%u records (detail %d)\n", fed, 2 * pairs, (int)detail);
+	UT_ASSERT_EQ(detail, RF_PAGE_PROOF_DETAIL_OK);
+	UT_ASSERT_EQ(fed, 2 * pairs);
+	if (detail != RF_PAGE_PROOF_DETAIL_OK) goto done;
+
+	INSTR_TIME_SET_CURRENT(begin);
+	detail = cluster_thread_recovery_fabric_plan_seal_v1(plan);
+	INSTR_TIME_SET_CURRENT(elapsed);
+	INSTR_TIME_SUBTRACT(elapsed, begin);
+	printf("# PI fabric sealed %u records in %.3f ms (detail %d)\n",
+		   fed, INSTR_TIME_GET_MILLISEC(elapsed), (int)detail);
+	UT_ASSERT_EQ(detail, RF_PAGE_PROOF_DETAIL_OK);
+	UT_ASSERT(INSTR_TIME_GET_MILLISEC(elapsed) < 2000.0);
+	if (detail != RF_PAGE_PROOF_DETAIL_OK) goto done;
+	UT_ASSERT(cluster_thread_recovery_fabric_pi_contributions_v1(plan));
+	UT_ASSERT(!cluster_thread_recovery_fabric_replay_allowed_v1(plan));
+	UT_ASSERT(cluster_thread_recovery_fabric_cut_v1(plan, 0, &sealed_cut));
+	UT_ASSERT_EQ(sealed_cut.scan_begin_inclusive, cut.scan_begin_inclusive);
+	UT_ASSERT_EQ(sealed_cut.scan_end_exclusive, cut.scan_end_exclusive);
+	pages_plan = cluster_thread_recovery_fabric_page_plan_v1(plan);
+	side = cluster_thread_recovery_fabric_side_plan_v1(plan);
+	UT_ASSERT_EQ(rf_page_online_plan_target_count_v1(pages_plan), blocks);
+	UT_ASSERT_EQ(rf_side_online_plan_operation_count_v1(side), pairs);
+	for (uint32 i = 0; i < blocks; i++) {
+		RfPageOnlineTargetViewV1 view;
+		uint32 last = i + ((pairs - 1 - i) / blocks) * blocks;
+		bool found = rf_page_online_plan_target_v1(pages_plan, i, &view);
+		UT_ASSERT(found);
+		if (!found) break;
+		UT_ASSERT_EQ(view.page_identity.blockno, i);
+		UT_ASSERT_EQ(view.contributors->edge_count, 1 + (last - i) / blocks);
+		UT_ASSERT_EQ(view.expected_result.mutation_token, last + 2);
+		UT_ASSERT_EQ((uint8)view.canonical_page[BLCKSZ - 1], (uint8)last);
+	}
+	for (uint32 i = 0; i < pairs; i++) {
+		RfSideOnlineOperationV1 op;
+		bool found = rf_side_online_plan_operation_v1(side, i, &op);
+		UT_ASSERT(found);
+		if (!found) break;
+		UT_ASSERT_EQ(op.kind, RF_SIDE_ONLINE_OPERATION_XACT);
+		UT_ASSERT_EQ(op.xact.xid, 1024 + 16 * i);
+		UT_ASSERT_EQ(op.xact.terminal_scn, i + 2);
+		UT_ASSERT_EQ(op.identity.record.end_rec_ptr, cut.scan_begin_inclusive + (2 * i + 2) * 0x100);
+	}
+done:
+	cluster_thread_recovery_fabric_plan_destroy_v1(&plan);
+}
+
+UT_TEST(pi_fabric_seals_140000_records_ending_on_commit)
+{
+	pi_scale_plan(12, 4, 0, 0);
+	pi_scale_plan(70000, 1024, 0, 0);
+}
+
+UT_TEST(pi_fabric_small_explicit_budgets_refuse)
+{
+	pi_scale_plan(256, 4, 64 * 1024, 0);
+	pi_scale_plan(256, 4, 0, 64 * 1024);
+}
+
+
 int
 main(void)
 {
-	UT_PLAN(11);
+	UT_PLAN(13);
+	UT_RUN(pi_fabric_seals_140000_records_ending_on_commit);
+	UT_RUN(pi_fabric_small_explicit_budgets_refuse);
 	UT_RUN(complete_drop_identity_without_current_and_notice_without_second_io);
 	UT_RUN(unqualified_capture_and_lifecycle_refuse_before_data_io);
 	UT_RUN(unsupported_or_incomplete_typed_lifecycle_cannot_replace_resident_identity);

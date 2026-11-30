@@ -5393,18 +5393,16 @@ pcm_resource_x_intent_mark_pending(bool wake)
 	if (ClusterPcm == NULL ||
 		!pcm_resource_x_intent_advance_generation(&ClusterPcm->resource_x_intent_arm_generation))
 		return false;
-	if (wake) {
-		if (!pcm_resource_x_intent_advance_generation(&ClusterPcm->resource_x_intent_wake_generation))
-			return false;
-		cluster_lms_wakeup(0);
-	}
-	return true;
+	return !wake || pcm_resource_x_intent_advance_generation(&ClusterPcm->resource_x_intent_wake_generation);
 }
 
 static bool
 pcm_resource_x_intent_mark_dirty(void)
 {
-	return pcm_resource_x_intent_mark_pending(true);
+	if (!pcm_resource_x_intent_mark_pending(true))
+		return false;
+	cluster_lms_wakeup(0);
+	return true;
 }
 
 /* DATA and CONTROL have independent reconnect lifetimes. Both must still
@@ -13210,11 +13208,14 @@ pcm_pi_storage_snapshot_locked(struct GrdEntry *entry, ClusterPcmPiStorageCutV1 
 	cut.master_generation = cluster_lms_get_shard_master_generation();
 	cut.master_session_incarnation = cluster_qvotec_get_self_incarnation();
 	cut.master_node = cluster_node_id;
-	/* A storage-X waiter cannot acquire X while unpaid PI remains. Allow
-	 * its exact pre-grant state so PI retirement can unblock that proof. */
+	/* N with unpaid PI cannot grant a disk source. Capture the exact
+	 * unsealed acquire head, or the original pre-grant storage waiter. */
 	head = pcm_resource_x_master_head(state, &head_node);
 	if (head != NULL) {
-		if (head->phase != RESOURCE_X_MASTER_WAIT_PROOF || cut.authority.state != PCM_STATE_N)
+		if (cut.authority.state != PCM_STATE_N
+			|| (head->phase != RESOURCE_X_MASTER_WAIT_PROOF
+				&& !(head->phase == RESOURCE_X_MASTER_QUEUED
+					 && pcm_resource_x_acquire_canonical_unsealed(entry, state, head_node))))
 			return false;
 		pcm_resource_x_master_snapshot(&entry->tag, head_node, state, head, &cut.waiting);
 	}
@@ -14045,6 +14046,20 @@ cluster_pcm_lock_pi_write_complete_v1(const ClusterPageDataReceiptV1 *receipt,
 	return complete;
 }
 
+/* Record scanner work while the queue and PI retirement share the entry
+ * lock. The caller signals LMS0 after releasing both directory locks. */
+static bool
+pcm_pi_retirement_wake_pending_locked(struct GrdEntry *entry)
+{
+	ClusterPcmResourceXMasterState *state = pcm_resource_x_master_state_for_entry(entry);
+
+	if (state == NULL || (pcm_resource_x_master_head(state, NULL) == NULL
+						  && pcm_resource_x_bootstrap_queue_empty(state)))
+		return false;
+	(void)pcm_resource_x_intent_mark_pending(true);
+	return true;
+}
+
 bool
 cluster_pcm_lock_pi_storage_complete_v1(const ClusterPageDataReceiptV1 *receipt,
 										const RfPageOnlinePlanV1 *plan,
@@ -14054,7 +14069,7 @@ cluster_pcm_lock_pi_storage_complete_v1(const ClusterPageDataReceiptV1 *receipt,
 {
 	ClusterPcmPiStorageCutV1 cut, current;
 	struct GrdEntry *entry;
-	bool found, complete = false;
+	bool found, complete = false, wake_lms = false;
 	if (holders_out != NULL)
 		*holders_out = 0;
 	if (holders_out == NULL || !cluster_shared_config || ClusterPcm == NULL
@@ -14078,16 +14093,15 @@ cluster_pcm_lock_pi_storage_complete_v1(const ClusterPageDataReceiptV1 *receipt,
 				pg_atomic_write_u32(&entry->pi_holders_bitmap, 0);
 				entry->pi_watermark_lsn = InvalidXLogRecPtr;
 				entry->pi_watermark_scn = InvalidScn;
+				wake_lms = pcm_pi_retirement_wake_pending_locked(entry);
 				complete = true;
 			}
 		}
 		LWLockRelease(&entry->entry_lock.lock);
 	}
 	LWLockRelease(&ClusterPcm->htab_lock.lock);
-	/* Wake the original LMS only after the exact complete cut was consumed.
-	 * A request admitted after this point arms the same bounded scanner. */
-	if (complete && cut.waiting.is_head)
-		(void)pcm_resource_x_intent_mark_dirty();
+	if (wake_lms)
+		cluster_lms_wakeup(0);
 	return complete;
 }
 
@@ -14105,7 +14119,7 @@ cluster_pcm_lock_pi_structural_complete_v2(const ClusterPageStructuralReceiptV2 
 	uint32 expected, confirmed = 0;
 	uint64 master_boot;
 	int32 master;
-	bool write_cut, found, complete = false;
+	bool write_cut, found, complete = false, wake_lms = false;
 
 	if (holders_out != NULL)
 		*holders_out = 0;
@@ -14164,11 +14178,14 @@ cluster_pcm_lock_pi_structural_complete_v2(const ClusterPageStructuralReceiptV2 
 			entry->pi_watermark_lsn = InvalidXLogRecPtr;
 			entry->pi_watermark_scn = InvalidScn;
 			*holders_out = expected;
+			wake_lms = pcm_pi_retirement_wake_pending_locked(entry);
 			complete = true;
 		}
 		LWLockRelease(&entry->entry_lock.lock);
 	}
 	LWLockRelease(&ClusterPcm->htab_lock.lock);
+	if (wake_lms)
+		cluster_lms_wakeup(0);
 	return complete;
 }
 
@@ -27044,7 +27061,7 @@ pcm_resource_x_resident_preserved_locked(struct GrdEntry *entry,
 	if (state == NULL || !pcm_local_pi_snapshot_locked(entry, &local)
 		|| !pcm_resource_x_pi_carrier_decode_locked(entry, state, &covered))
 		result = RESOURCE_X_APPLY_RECOVERY_BLOCKED;
-	else if (base->generation == 0) {
+	else if (base->reservation_token == 0) {
 		/* The first reservation on a clean resident N/CURRENT starts
 		 * before any native grant. Only the original owners can clear
 		 * outstanding PI or transport references on this resource. */
@@ -27147,7 +27164,8 @@ cluster_pcm_lock_resource_x_resident_image_preserved_exact(
 	ResourceXApplyResult result;
 
 	if (base == NULL || page == NULL || base->generation >= UINT64_MAX-1
-		|| (base->generation != 0 && base->reservation_token == 0)
+		|| (base->generation == 0 && base->reservation_token != 0)
+		|| (base->reservation_token == 0 && base->buffer_type != BUF_TYPE_CURRENT)
 		|| base->reservation_token >= UINT64_MAX-1
 		|| base->pcm_state != PCM_STATE_N
 		|| (base->buffer_type != BUF_TYPE_CURRENT && base->buffer_type != BUF_TYPE_PI)
@@ -27158,7 +27176,8 @@ cluster_pcm_lock_resource_x_resident_image_preserved_exact(
 		return RESOURCE_X_APPLY_NOT_FOUND;
 	LWLockAcquire(&ref.entry->entry_lock.lock, LW_EXCLUSIVE);
 	result = pcm_resource_x_resident_preserved_locked(ref.entry, base, page);
-	if (result == RESOURCE_X_APPLY_LOCAL_WAIT && base->generation != 0)
+	if (result == RESOURCE_X_APPLY_LOCAL_WAIT && base->generation != 0
+		&& base->reservation_token != 0)
 		result = pcm_resource_x_local_pi_seal_locked(ref.entry, base, page);
 	LWLockRelease(&ref.entry->entry_lock.lock);
 	pcm_entry_ref_release(&ref);

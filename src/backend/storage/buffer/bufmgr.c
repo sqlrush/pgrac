@@ -15347,45 +15347,39 @@ cluster_page_data_terminal_binding(const ClusterPageDataTargetV1 *target,
 								   ClusterPageWalBindingV1 *out)
 {
 	RfPageContributionPrefixV1 prefixes[RF_PAGE_STABLE_MAX_PARTICIPANTS];
-	uint32 count = rf_page_online_plan_target_count_v1(plan);
+	RfPageOnlineTargetViewV1 view;
+	const RfPageStableEdgeInputV1 *edge;
+	ClusterPageWalBindingV1 binding = { 0 };
 
 	if (target == NULL || !rf_page_identity_valid_v1(&target->identity)
 		|| !rf_page_version_present_v1(&target->version)
 		|| !cluster_page_data_prefix_v1(plan, sources, source_count, NULL, 0, prefixes)
 		|| target->database_incarnation != sources[0].claim.database_incarnation)
 		return false;
-	for (uint32 i = 0; i < count; i++) {
-		RfPageOnlineTargetViewV1 view;
-		const RfPageStableEdgeInputV1 *edge;
-		ClusterPageWalBindingV1 binding = { 0 };
-		if (!rf_page_online_plan_target_v1(plan, i, &view))
-			return false;
-		if (!rf_page_identity_equal_v1(&view.page_identity, &target->identity))
-			continue;
-		if (!rf_page_version_equal_v1(&view.expected_result, &target->version)
-			|| view.contributors == NULL || view.contributors->edge_count == 0)
-			return false;
-		edge = &view.contributors->edges[view.contributors->edge_count - 1];
-		if (edge->participant_index >= source_count
-			|| edge->edge.page_class != RF_PAGE_CLASS_ORDINARY
-			|| edge->edge.result_kind != RF_PAGE_STATE_PRESENT
-			|| edge->result_token != target->version.mutation_token
-			|| memcmp(edge->edge.result_incarnation, target->version.segment_incarnation, 16) != 0)
-			return false;
-		binding.source = sources[edge->participant_index];
-		binding.identity = target->identity;
-		binding.version = target->version;
-		binding.record_start = edge->record_identity.read_rec_ptr;
-		binding.record_end = edge->record_identity.end_rec_ptr;
-		binding.record_crc = edge->record_identity.record_crc;
-		binding.rmid = edge->record_identity.rmid;
-		binding.info = edge->record_identity.info;
-		if (!cluster_page_wal_binding_shape_v1(&binding))
-			return false;
-		*out = binding;
-		return true;
-	}
-	return false;
+	if (!rf_page_online_plan_find_target_v1(plan, &target->identity, &view))
+		return false;
+	if (!rf_page_version_equal_v1(&view.expected_result, &target->version)
+		|| view.contributors == NULL || view.contributors->edge_count == 0)
+		return false;
+	edge = &view.contributors->edges[view.contributors->edge_count - 1];
+	if (edge->participant_index >= source_count
+		|| edge->edge.page_class != RF_PAGE_CLASS_ORDINARY
+		|| edge->edge.result_kind != RF_PAGE_STATE_PRESENT
+		|| edge->result_token != target->version.mutation_token
+		|| memcmp(edge->edge.result_incarnation, target->version.segment_incarnation, 16) != 0)
+		return false;
+	binding.source = sources[edge->participant_index];
+	binding.identity = target->identity;
+	binding.version = target->version;
+	binding.record_start = edge->record_identity.read_rec_ptr;
+	binding.record_end = edge->record_identity.end_rec_ptr;
+	binding.record_crc = edge->record_identity.record_crc;
+	binding.rmid = edge->record_identity.rmid;
+	binding.info = edge->record_identity.info;
+	if (!cluster_page_wal_binding_shape_v1(&binding))
+		return false;
+	*out = binding;
+	return true;
 }
 
 static bool
@@ -15395,22 +15389,17 @@ cluster_page_data_storage_lifecycle(const ClusterPageDataTargetV1 *target,
 	uint32 source_count, const RfSidePiStorageCaptureV1 *capture)
 {
 	const RfPageOnlinePlanV1 *page = cluster_thread_recovery_fabric_page_plan_v1(fabric);
+	RfPageOnlineTargetViewV1 view;
 	ClusterPageWalBindingV1 terminal;
 
 	if (!cluster_thread_recovery_fabric_pi_contributions_v1(fabric)
 		|| !cluster_page_data_terminal_binding(target, page, sources, source_count, &terminal)
 		|| !cluster_page_wal_same_mutation_v1(binding, &terminal))
 		return false;
-	for (uint32 i = 0; i < rf_page_online_plan_target_count_v1(page); i++) {
-		RfPageOnlineTargetViewV1 view;
-		if (!rf_page_online_plan_target_v1(page, i, &view))
-			return false;
-		if (rf_page_identity_equal_v1(&view.page_identity, &target->identity))
-			return rf_side_online_plan_pi_storage_lifecycle_v1(
-				cluster_thread_recovery_fabric_side_plan_v1(fabric), &view, sources,
-				source_count, capture);
-	}
-	return false;
+	return rf_page_online_plan_find_target_v1(page, &target->identity, &view)
+		&& rf_side_online_plan_pi_storage_lifecycle_v1(
+			cluster_thread_recovery_fabric_side_plan_v1(fabric), &view, sources,
+			source_count, capture);
 }
 
 static bool

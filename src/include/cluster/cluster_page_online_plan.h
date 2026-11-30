@@ -14,7 +14,9 @@
 #define CLUSTER_PAGE_ONLINE_PLAN_INTERFACE_V1 1
 #define CLUSTER_PAGE_DEPENDENCY_QUEUE_V1 1
 #define CLUSTER_PAGE_IMAGE_COVERAGE_V1 1
-#define RF_PAGE_ONLINE_PLAN_MAX_BYTES (8 * 1024 * 1024)
+#define RF_PAGE_ONLINE_PLAN_MAX_BYTES ((Size)512 * 1024 * 1024)
+#define RF_PAGE_ONLINE_MAX_QUEUED_RECORDS UINT32_C(4194304)
+#define RF_PAGE_ONLINE_MAX_TARGETS UINT32_C(262144)
 
 typedef struct RfPageOnlinePlanV1 RfPageOnlinePlanV1;
 
@@ -91,6 +93,9 @@ extern RfPageProofDetailV1 rf_page_online_plan_seal_v1(RfPageOnlinePlanV1 *plan)
 extern uint32 rf_page_online_plan_target_count_v1(const RfPageOnlinePlanV1 *plan);
 extern bool rf_page_online_plan_target_v1(const RfPageOnlinePlanV1 *plan, uint32 index,
 										  RfPageOnlineTargetViewV1 *out_target);
+extern bool rf_page_online_plan_find_target_v1(const RfPageOnlinePlanV1 *plan,
+											   const RfPageIdentityV1 *identity,
+											   RfPageOnlineTargetViewV1 *out_target);
 struct ClusterPageWalBindingV1;
 /* Pure MAIN/VM in-memory coverage, not a flush/DATA/PI-retirement proof.
  * The aligned full image must equal a non-history-only sealed target's

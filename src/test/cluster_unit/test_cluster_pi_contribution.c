@@ -90,6 +90,84 @@ pi_identity(FakeXactRecord *fake)
 	return make_identity(fake, uuid);
 }
 
+/* The independent recovery representation supplies every original source
+ * field and inactive typed field. The PI decoder supplies the PREPARE view,
+ * including a nonzero UBA at the far end of the optional decoded arrays. */
+UT_TEST(test_pi_decoded_operation_round_trip)
+{
+	for (int variant = 0; variant < 4; variant++) {
+		FakeXactRecord fake;
+		RfSideOnlineOperationV1 expected, actual;
+		RfPageOnlineRecordIdentityV1 identity;
+		RfDetachedRecordPlanV1 record;
+		RfSideOnlinePlanV1 *recovery, *pi;
+		UBA head = InvalidUba_init;
+		Oid oid = 26000;
+		int page = 913;
+
+		if (variant == 0) {
+			head.raw[0] = UINT64_C(513) | (UINT64_C(9) << 32);
+			head.raw[1] = UINT64_C(4);
+			make_prepare_with_head(&fake, 802, true, false, &head);
+			record = make_record_plan(&fake);
+		} else if (variant == 1) {
+			make_undo_delta(&fake);
+			record = make_undo_record_plan(&fake);
+		} else {
+			if (variant == 2)
+				make_projection_record(&fake, RM_CLOG_ID, CLOG_ZEROPAGE, &page, sizeof(page));
+			else
+				make_projection_record(&fake, RM_XLOG_ID, XLOG_NEXTOID, &oid, sizeof(oid));
+			record = make_projection_record_plan(&fake);
+		}
+		fake.u.decoded.header.xl_scn = 2431;
+		fake.u.decoded.header.xl_xid = 802;
+		identity = pi_identity(&fake);
+		recovery = pi_side_plan(&identity, false);
+		pi = pi_side_plan(&identity, true);
+		UT_ASSERT_EQ(rf_side_online_plan_feed_record_v1(recovery, &record, &identity),
+					 RF_PAGE_PROOF_DETAIL_OK);
+		UT_ASSERT_EQ(rf_side_online_plan_feed_record_v1(pi, &record, &identity),
+					 RF_PAGE_PROOF_DETAIL_OK);
+		UT_ASSERT_EQ(rf_side_online_plan_seal_v1(recovery), RF_PAGE_PROOF_DETAIL_OK);
+		UT_ASSERT_EQ(rf_side_online_plan_seal_v1(pi), RF_PAGE_PROOF_DETAIL_OK);
+		UT_ASSERT(rf_side_online_plan_operation_v1(recovery, 0, &expected));
+		UT_ASSERT(rf_side_online_plan_operation_v1(pi, 0, &actual));
+		expected.purpose = RF_SIDE_PLAN_PI_CONTRIBUTIONS;
+		if (variant == 0) {
+			UT_ASSERT(rf_side_xact_inspect_pi_v1(&fake.reader, identity.record.system_identifier,
+												 identity.record.origin_thread, &expected.xact));
+			UT_ASSERT_EQ(expected.xact.prepared_binding_count, 1);
+			UT_ASSERT(memcmp(&expected.xact.prepared_heads[0], &head, sizeof(head)) == 0);
+		}
+		UT_ASSERT_EQ(actual.owned_payload_length, expected.owned_payload_length);
+		if (expected.owned_payload_length != 0
+			&& actual.owned_payload_length == expected.owned_payload_length)
+			UT_ASSERT(
+				memcmp(actual.owned_payload, expected.owned_payload, actual.owned_payload_length)
+				== 0);
+		UT_ASSERT(memcmp(&actual.identity.record, &expected.identity.record,
+						 sizeof(actual.identity.record))
+				  == 0);
+		UT_ASSERT_EQ(actual.identity.participant_index, expected.identity.participant_index);
+		UT_ASSERT_EQ(actual.identity.reserved_zero, expected.identity.reserved_zero);
+		UT_ASSERT(memcmp(&actual.route, &expected.route, sizeof(actual.route)) == 0);
+		UT_ASSERT_EQ(actual.kind, expected.kind);
+		UT_ASSERT_EQ(actual.owned_payload_offset, expected.owned_payload_offset);
+		UT_ASSERT_EQ(actual.owned_payload == NULL, expected.owned_payload == NULL);
+		UT_ASSERT_EQ(actual.history_only, expected.history_only);
+		UT_ASSERT_EQ(actual.control_scn, expected.control_scn);
+		UT_ASSERT_EQ(actual.source_xid, expected.source_xid);
+		UT_ASSERT_EQ(actual.purpose, expected.purpose);
+		UT_ASSERT(memcmp(&actual.xact, &expected.xact, sizeof(actual.xact)) == 0);
+		UT_ASSERT(memcmp(&actual.undo, &expected.undo, sizeof(actual.undo)) == 0);
+		UT_ASSERT(memcmp(&actual.projection, &expected.projection, sizeof(actual.projection)) == 0);
+		UT_ASSERT(memcmp(&actual.space_key, &expected.space_key, sizeof(actual.space_key)) == 0);
+		rf_side_online_plan_destroy_v1(&pi);
+		rf_side_online_plan_destroy_v1(&recovery);
+	}
+}
+
 UT_TEST(test_pi_commit_keeps_complete_flags_and_invalidation_payload)
 {
 	SharedInvalidationMessage messages[4] = { 0 };
@@ -218,7 +296,7 @@ UT_TEST(test_pi_commit_unknown_or_damaged_effects_still_refuse)
 
 UT_TEST(test_pi_native_create_requires_the_typed_identity_contribution)
 {
-	for (int missing = 0; missing < 2; missing++) {
+	for (int variant = 0; variant < 3; variant++) {
 		FakeXactRecord fake;
 		xl_smgr_create native = { { DEFAULTTABLESPACE_OID, 5, 16384 }, MAIN_FORKNUM };
 		ClusterSpaceReservationChange advance = space_advance_fixture();
@@ -231,7 +309,7 @@ UT_TEST(test_pi_native_create_requires_the_typed_identity_contribution)
 		make_projection_record(&fake, RM_SMGR_ID, XLOG_SMGR_CREATE | XLR_SPECIAL_REL_UPDATE,
 							   &native, sizeof(native));
 		identity = pi_identity(&fake);
-		identity.record.end_rec_ptr = missing ? 200 : 300;
+		identity.record.end_rec_ptr = variant == 1 ? 200 : variant == 2 ? 400 : 300;
 		plan = pi_side_plan(&identity, true);
 		UT_ASSERT_EQ(space_online_feed(plan, XLOG_SMGR_CREATE, &native, sizeof(native), 100, false),
 					 RF_PAGE_PROOF_DETAIL_OK);
@@ -242,17 +320,34 @@ UT_TEST(test_pi_native_create_requires_the_typed_identity_contribution)
 		create.reservation.action = CLUSTER_SPACE_RESERVATION_INIT;
 		create.reservation.result.identity = create.identity.result;
 		create.reservation.result_token = 50;
-		if (!missing) {
+		if (variant == 2)
+			UT_ASSERT_EQ(
+				space_online_feed(plan, XLOG_SMGR_CREATE, &native, sizeof(native), 200, false),
+				RF_PAGE_PROOF_DETAIL_OK);
+		if (variant != 1) {
 			UT_ASSERT(cluster_space_structure_wal_encode(&create, wal, sizeof(wal)));
-			UT_ASSERT_EQ(space_online_feed(plan, XLOG_SMGR_SPACE_IDENTITY, wal, sizeof(wal), 200, false),
+			UT_ASSERT_EQ(space_online_feed(plan, XLOG_SMGR_SPACE_IDENTITY, wal, sizeof(wal),
+										   variant == 2 ? 300 : 200, false),
 						 RF_PAGE_PROOF_DETAIL_OK);
 		}
 		UT_ASSERT(rf_side_online_plan_bind_database_v1(plan, 42));
-		if (missing)
+		if (variant != 0)
 			UT_ASSERT_NE(rf_side_online_plan_seal_v1(plan), RF_PAGE_PROOF_DETAIL_OK);
 		else {
+			RfSideOnlineOperationV1 op;
+
 			UT_ASSERT_EQ(rf_side_online_plan_seal_v1(plan), RF_PAGE_PROOF_DETAIL_OK);
 			UT_ASSERT_EQ(rf_side_online_plan_operation_count_v1(plan), 2);
+			UT_ASSERT(rf_side_online_plan_operation_v1(plan, 0, &op));
+			UT_ASSERT_EQ(op.kind, RF_SIDE_ONLINE_OPERATION_NATIVE_STRUCTURE);
+			UT_ASSERT_EQ(op.owned_payload_length, sizeof(native));
+			UT_ASSERT(memcmp(op.owned_payload, &native, sizeof(native)) == 0);
+			UT_ASSERT(rf_side_online_plan_operation_v1(plan, 1, &op));
+			UT_ASSERT_EQ(op.kind, RF_SIDE_ONLINE_OPERATION_SPACE);
+			UT_ASSERT_EQ(op.owned_payload_length, sizeof(wal));
+			UT_ASSERT(memcmp(op.owned_payload, wal, sizeof(wal)) == 0);
+			UT_ASSERT(memcmp(&op.space_key, &create.identity.result.key, sizeof(op.space_key))
+					  == 0);
 			UT_ASSERT(rf_side_online_plan_space_terminal_v1(plan, &create.identity.result.key, 0, &terminal));
 			UT_ASSERT_EQ(terminal.operation, 1);
 			UT_ASSERT_EQ(terminal.contribution.result_token[0], 50);
@@ -659,7 +754,8 @@ UT_TEST(test_pi_relation_stats_preserves_other_commit_effect_checks)
 int
 main(void)
 {
-	UT_PLAN(13);
+	UT_PLAN(14);
+	UT_RUN(test_pi_decoded_operation_round_trip);
 	UT_RUN(test_pi_commit_keeps_complete_flags_and_invalidation_payload);
 	UT_RUN(test_pi_side_plan_rejects_execution_before_callbacks);
 	UT_RUN(test_pi_commit_unknown_or_damaged_effects_still_refuse);

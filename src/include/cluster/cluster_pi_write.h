@@ -76,14 +76,25 @@ cluster_pcm_pi_storage_cut_valid_v1(const ClusterPcmPiStorageCutV1 *cut)
 			   || (a->pending_x_requester_node >= 0 && a->pending_x_requester_node < 32
 				   && a->pending_x_since_lsn != 0))
 		   && (memcmp(&cut->waiting, &no_waiter, sizeof(no_waiter)) == 0
-			   || (a->state == PCM_STATE_N && cut->waiting.phase == RESOURCE_X_MASTER_WAIT_PROOF
+			   || (a->state == PCM_STATE_N
+				   && (cut->waiting.phase == RESOURCE_X_MASTER_WAIT_PROOF
+					   || (cut->waiting.phase == RESOURCE_X_MASTER_QUEUED && cut->waiting.is_head == 1
+						   && cut->waiting.assertion.requester_node >= 0
+						   && cut->waiting.assertion.requester_node < RESOURCE_X_PROTOCOL_NODE_LIMIT
+						   && cut->waiting.base_authority_generation != 0
+						   && cut->waiting.base_authority_generation != UINT64_MAX
+						   && cut->waiting.assertion_sequence != 0 && cut->waiting.assertion_sequence != UINT64_MAX
+						   && cut->waiting.final_authority_generation == 0 && cut->waiting.source_node == -1
+						   && cut->waiting.source_carrier_generation == 0 && cut->waiting.requester_target_generation == 0
+						   && cut->waiting.incompatible_holders_bitmap == 0 && cut->waiting.blocked_holders_bitmap == 0
+						   && cut->waiting.proof_kind == 0 && cut->waiting.source_disposition == 0))
 				   && cut->waiting.resource_formation == cut->resource_formation
 				   && cut->waiting.master_session_incarnation == cut->master_session_incarnation
 				   && BufferTagsEqual(&cut->waiting.assertion.resource, &cut->resource)));
 }
 
 /* Master-local, read-only. An X grant or any exact cut change invalidates
- * the observation. A WAIT_PROOF head may coexist with N + unpaid PI. */
+ * the observation. An unsealed acquire or WAIT_PROOF head may wait on N + PI. */
 extern bool cluster_pcm_lock_pi_storage_snapshot_v1(BufferTag tag, ClusterPcmPiStorageCutV1 *out);
 extern bool cluster_pcm_lock_pi_storage_matches_v1(const ClusterPcmPiStorageCutV1 *cut);
 

@@ -1239,6 +1239,46 @@ UT_TEST(writeback_codec_has_exact_bounded_authenticated_facts)
 	clean();
 }
 
+UT_TEST(writeback_queued_storage_cut_roundtrips_the_full_head_identity)
+{
+	ClusterPageDataReceiptV1 *data = wb_setup();
+	ClusterPiWritebackMessageV1 m = { 0 }, decoded;
+	ClusterPcmPiStorageCutV1 *cut = &m.facts[0].storage_cut;
+	ResourceXMasterSnapshot *head = &cut->waiting;
+	Size length;
+
+	m.verb = CLUSTER_PI_WRITEBACK_NOTIFY;
+	m.count = 1;
+	m.nonce = m.epoch = 1;
+	m.peer = wb_sources[1];
+	UT_ASSERT(cluster_page_data_pi_fact_v1(data, &m.facts[0]));
+	head->assertion.resource = cut->resource;
+	head->assertion.requester_node = 2;
+	head->resource_formation = cut->resource_formation;
+	head->master_session_incarnation = cut->master_session_incarnation;
+	head->base_authority_generation = cut->authority_generation;
+	head->assertion_sequence = UINT64_C(0x100000021);
+	head->source_node = -1;
+	head->phase = RESOURCE_X_MASTER_QUEUED;
+	head->is_head = 1;
+	UT_ASSERT(cluster_pi_writeback_encode_v1(&m, wb_wire, sizeof(wb_wire), &length));
+	if (length != 0) {
+		UT_ASSERT(cluster_pi_writeback_decode_v1(wb_wire, length, &decoded));
+		UT_ASSERT(memcmp(cut, &decoded.facts[0].storage_cut, sizeof(*cut)) == 0);
+	}
+	head->source_node = 1;
+	UT_ASSERT(!cluster_pi_writeback_encode_v1(&m, wb_wire, sizeof(wb_wire), &length));
+	head->source_node = -1;
+	head->is_head = 0;
+	UT_ASSERT(!cluster_pi_writeback_encode_v1(&m, wb_wire, sizeof(wb_wire), &length));
+	head->is_head = 1;
+	head->final_authority_generation = 2;
+	UT_ASSERT(!cluster_pi_writeback_encode_v1(&m, wb_wire, sizeof(wb_wire), &length));
+	cluster_page_data_receipt_free_v1(&data);
+	rf_page_online_plan_destroy_v1(&wb_page_plan);
+	clean();
+}
+
 UT_TEST(writeback_rejects_foreign_sender_boot_and_changed_master_cut)
 {
 	ClusterPageDataReceiptV1 *data = wb_setup();
@@ -2880,7 +2920,7 @@ int
 main(void)
 {
 	printf("# sizeof_WritebackShared=%zu\n", sizeof(WritebackShared));
-	UT_PLAN(93);
+	UT_PLAN(94);
 	UT_RUN(retained_bgwriter_stops_ordinary_snapshot_wal_before_service_seal);
 	UT_RUN(retained_bgwriter_cancels_only_original_rebuild_input_scope_on_stop);
 	UT_RUN(writeback_original_bg_flush_stops_before_quiescence_is_reported);
@@ -2942,6 +2982,7 @@ main(void)
 	UT_RUN(writeback_v2_refusals_preserve_outputs_and_reject_old_wire);
 	UT_RUN(writeback_v2_ack_is_only_an_exact_ordered_subset);
 	UT_RUN(remote_physical_ack_runs_actual_ancestry_and_disposal);
+	UT_RUN(writeback_queued_storage_cut_roundtrips_the_full_head_identity);
 	UT_RUN(writeback_codec_has_exact_bounded_authenticated_facts);
 	UT_RUN(writeback_rejects_foreign_sender_boot_and_changed_master_cut);
 	UT_RUN(writeback_wait_keeps_one_scope_and_stop_cancels_actual_owner);

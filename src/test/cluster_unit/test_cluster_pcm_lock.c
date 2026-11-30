@@ -505,12 +505,15 @@ cluster_lms_get_shard_master_generation(void)
 }
 
 static int fake_lms0_wakeup_count;
+static int fake_lms0_wakeup_lock_depth;
 
 void
 cluster_lms_wakeup(int worker_id)
 {
-	if (worker_id == 0)
+	if (worker_id == 0) {
 		fake_lms0_wakeup_count++;
+		fake_lms0_wakeup_lock_depth = fake_lwlock_depth;
+	}
 }
 
 #define FAKE_PCM_MAX_ENTRIES 24
@@ -11545,6 +11548,79 @@ UT_TEST(test_pi_storage_cut_tracks_n_s_and_rejects_changed_authority)
 		UT_ASSERT(cluster_pcm_lock_pi_storage_matches_v1(&cut));
 	}
 	cluster_shared_config = false;
+}
+
+static void
+assert_queued_acquire_after_pi_retirement(bool resident, bool structural)
+{
+	const ClusterPiStructuralAckV2 *acks[] = { (void *)&structural_master_ack_fixture };
+	BufferTag tag = make_tag(6516);
+	ResourceXDecodedFrame request, outbound;
+	ResourceXBootstrapWork work;
+	ResourceXAcquireDecisionPlan plan;
+	ClusterPcmPiStorageCutV1 cut;
+	ResourceXMasterSnapshot head;
+	uint32 holders = 0;
+	int wakes;
+
+	reset_fake_pcm_runtime(4);
+	cluster_shared_config = true;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17), RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT(cluster_gcs_block_master_rebuild_from_redeclare(tag, PCM_STATE_N, 80, 90, 0, 7));
+	request = make_resource_x_acquire_request(tag, 2,
+		resident ? RESOURCE_X_ACQUIRE_RESIDENT : RESOURCE_X_ACQUIRE_FIRST_FILL,
+		PCM_STATE_N, resident ? PCM_STATE_X : PCM_STATE_S);
+	if (!admit_resource_x_acquire(&request))
+		return;
+	work = bootstrap_next_work();
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_resume_exact(&work, &outbound), RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_decision_plan_exact(&work, NULL, &plan),
+				 RESOURCE_X_APPLY_BAD_STATE);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_master_snapshot_exact(&request.common.logical_assertion, &head),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(head.phase, RESOURCE_X_MASTER_QUEUED);
+	UT_ASSERT_EQ(head.is_head, 1);
+	if (!cluster_pcm_lock_pi_storage_snapshot_v1(tag, &cut)) {
+		UT_ASSERT(false);
+		return;
+	}
+	UT_ASSERT_EQ(cut.authority.state, PCM_STATE_N);
+	UT_ASSERT_EQ(cut.pi_holders_bitmap, 1);
+	UT_ASSERT(memcmp(&cut.waiting, &head, sizeof(head)) == 0);
+	wakes = fake_lms0_wakeup_count;
+	if (structural) {
+		memset(&structural_master_write_cut, 0, sizeof(structural_master_write_cut));
+		structural_master_storage_cut = cut;
+		structural_master_receipt_valid = structural_master_ack_valid = true;
+		UT_ASSERT(cluster_pcm_lock_pi_structural_complete_v2((void *)&structural_master_receipt_fixture,
+			acks, 1, &holders));
+		structural_master_receipt_valid = structural_master_ack_valid = false;
+	} else {
+		pi_storage_receipt_cut = pi_storage_ack_cut = cut;
+		pi_storage_receipt_valid = true;
+		pi_ack_available = 1;
+		UT_ASSERT(cluster_pcm_lock_pi_storage_complete_v1((void *)&pi_receipt_fixture, NULL, NULL, 0,
+			pi_acks, 1, &holders));
+		pi_storage_receipt_valid = false;
+	}
+	UT_ASSERT_EQ(holders, 1);
+	UT_ASSERT_EQ(fake_lms0_wakeup_count, wakes + 1);
+	UT_ASSERT_EQ(fake_lms0_wakeup_lock_depth, 0);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_decision_plan_exact(&work, NULL, &plan),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(plan.decision.pi_holders_bitmap, 0);
+	UT_ASSERT_EQ(plan.decision.source_kind, RESOURCE_X_ACQUIRE_SOURCE_DISK);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_decision_publish_exact(&work, &plan.input),
+				 RESOURCE_X_APPLY_APPLIED);
+	cluster_shared_config = false;
+}
+
+UT_TEST(test_queued_acquire_publishes_disk_after_storage_or_structural_PI_retirement)
+{
+	assert_queued_acquire_after_pi_retirement(false, false);
+	assert_queued_acquire_after_pi_retirement(true, false);
+	assert_queued_acquire_after_pi_retirement(false, true);
+	assert_queued_acquire_after_pi_retirement(true, true);
 }
 
 UT_TEST(test_pi_storage_cut_allows_waiting_storage_x_without_grant)
@@ -23331,6 +23407,40 @@ local_pi_setup(BufferTag tag)
 	return b;
 }
 
+UT_TEST(test_resident_first_grant_uses_reservation_token_after_slot_reuse)
+{
+	ClusterPcmOwnSnapshot base = {0};
+	PcmEntryRef entry_ref;
+	PcmEntryAcquireResult acquired;
+	PGAlignedBlock page = {0};
+
+	reset_fake_pcm_runtime(4);
+	base.tag = make_tag(752);
+	base.pcm_state = PCM_STATE_N;
+	base.buffer_type = BUF_TYPE_CURRENT;
+	base.semantic_buf_state = BM_TAG_VALID | BM_VALID;
+	UT_ASSERT(pcm_entry_ref_acquire(&base.tag, true, &entry_ref, &acquired));
+
+	/* Reusing the descriptor advances its generation before its first grant. */
+	base.generation = 1;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&base, page.data),
+				 RESOURCE_X_APPLY_APPLIED);
+	base.generation = 7;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&base, page.data),
+				 RESOURCE_X_APPLY_APPLIED);
+
+	base.generation = 0;
+	base.reservation_token = 1;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&base, page.data),
+				 RESOURCE_X_APPLY_INVALID);
+	base.generation = 1;
+	base.reservation_token = 0;
+	base.buffer_type = BUF_TYPE_PI;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&base, page.data),
+				 RESOURCE_X_APPLY_INVALID);
+	pcm_entry_ref_release(&entry_ref);
+}
+
 UT_TEST(test_local_pi_keeps_first_and_latest_across_master_changes)
 {
 	BufferTag tag = make_tag(912);
@@ -26017,7 +26127,7 @@ int
 main(void)
 {
 	setvbuf(stdout, NULL, _IOLBF, 0);
-	UT_PLAN(401);
+	UT_PLAN(403);
 	/* Observe the actual startup state before any runtime fixture overrides
 	 * the postmaster GUC or initializes shared PCM state and counters. */
 	UT_RUN(test_pcm_grd_max_entries_default_is_minus_one);
@@ -26201,6 +26311,7 @@ main(void)
 	UT_RUN(test_shared_remote_holder_downgrade_registers_cached_reader);
 	UT_RUN(test_nonshared_legacy_grant_keeps_original_behavior);
 	UT_RUN(test_pi_storage_cut_tracks_n_s_and_rejects_changed_authority);
+	UT_RUN(test_queued_acquire_publishes_disk_after_storage_or_structural_PI_retirement);
 	UT_RUN(test_pi_storage_cut_allows_waiting_storage_x_without_grant);
 	UT_RUN(test_pi_write_master_refuses_later_handoff_and_pending);
 	UT_RUN(test_structural_master_completion_retires_only_the_exact_local_set);
@@ -26364,6 +26475,7 @@ main(void)
 	UT_RUN(test_stop_seal_unreceipted_assert_is_new_but_replay_is_not);
 	UT_RUN(test_stop_seal_keeps_original_identity_validation_first);
 	UT_RUN(test_stop_seal_service_new_round_but_not_existing_round_or_backend);
+	UT_RUN(test_resident_first_grant_uses_reservation_token_after_slot_reuse);
 	UT_RUN(test_local_pi_keeps_first_and_latest_across_master_changes);
 	UT_RUN(test_output_retry_pi_absence_is_read_only_and_nonblocking);
 	UT_RUN(test_local_pi_rejects_unqualified_replacement_without_losing_anchors);

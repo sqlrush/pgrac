@@ -2624,7 +2624,10 @@ wb_batch_data(void)
 static bool
 wb_batch_storage(uint32 index, const RfPageOnlinePlanV1 *page)
 {
-	uint32 count = rf_page_online_plan_target_count_v1(page);
+	RfPageOnlineTargetViewV1 view;
+	ClusterPageDataTargetV1 target = { 0 };
+	const BufferTag *tag = &wb_batch->tags[index];
+
 	if (wb_batch->tags[index].forkNum == SPACE_FORKNUM) {
 		ClusterSpaceIdentityKey key = { 0 };
 		key.system_identifier = wb_batch->local.claim.identity.system_identifier;
@@ -2635,24 +2638,18 @@ wb_batch_storage(uint32 index, const RfPageOnlinePlanV1 *page)
 			&key, &wb_batch->storage_cuts[index], wb_batch->plan, wb_batch->sources,
 			wb_batch->source_count, &wb_batch->receipts[index]);
 	}
-	for (uint32 i = 0; i < count; i++) {
-		RfPageOnlineTargetViewV1 view;
-		BufferTag tag;
-		ClusterPageDataTargetV1 target = { 0 };
-		if (!rf_page_online_plan_target_v1(page, i, &view))
-			return false;
-		InitBufferTag(&tag, &view.page_identity.locator, view.page_identity.forknum,
-					  view.page_identity.blockno);
-		if (!BufferTagsEqual(&tag, &wb_batch->tags[index]))
-			continue;
-		target.database_incarnation = wb_batch->local.claim.database_incarnation;
-		target.identity = view.page_identity;
-		target.version = view.expected_result;
-		return cluster_bufmgr_observe_pi_storage_plan_v1(&target, &wb_batch->storage_cuts[index], wb_batch->plan,
-													wb_batch->sources, wb_batch->source_count,
-													&wb_batch->receipts[index]);
-	}
-	return false;
+	target.database_incarnation = wb_batch->local.claim.database_incarnation;
+	target.identity.system_identifier = wb_batch->local.claim.identity.system_identifier;
+	memcpy(target.identity.storage_uuid, wb_batch->local.claim.identity.storage_uuid, 16);
+	target.identity.locator = BufTagGetRelFileLocator(tag);
+	target.identity.forknum = tag->forkNum;
+	target.identity.blockno = tag->blockNum;
+	if (!rf_page_online_plan_find_target_v1(page, &target.identity, &view))
+		return false;
+	target.version = view.expected_result;
+	return cluster_bufmgr_observe_pi_storage_plan_v1(&target, &wb_batch->storage_cuts[index],
+							wb_batch->plan, wb_batch->sources, wb_batch->source_count,
+							&wb_batch->receipts[index]);
 }
 
 static bool
