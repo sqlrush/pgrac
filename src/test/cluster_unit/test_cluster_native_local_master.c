@@ -7,7 +7,6 @@
 
 static PublishFixture lm_master;
 static int lm_mode;
-static void lm_probe_callback_wait(void);
 static ResourceXIntentSlot lm_notice_slot, lm_grant_slot;
 static bool lm_admit(const ResourceXDecodedFrame *request)
 {
@@ -96,6 +95,39 @@ static void lm_deliver(void)
 {
 	if (!lm_deliver_actual()) pg_re_throw();
 }
+static ResourceXBootstrapRoundAction
+lm_successor_step(const ClusterPcmResourceXBootstrapRound *old,
+	const ClusterPcmOwnSnapshot *base, const ResourceXDecodedAcquireIntent *episode)
+{
+	ResourceXDecodedFrame request;
+	ResourceXAcquisitionRef terminal;
+	return cluster_pcm_lock_resource_x_acquire_round_step_exact(&old->request.logical_assertion,
+		old->current_master_node, old->resource_formation, old->master_session_incarnation,
+		old->r4_record_generation, old->requester_sender_connection_generation,
+		old->master_ingress_connection_generation, 900000000, 890000000, ++fake_pcm_clock_us,
+		10000, base, episode, &request, &terminal);
+}
+
+static void
+lm_probe_callback_wait(void)
+{
+	const ClusterPcmResourceXBootstrapRound *old = &request_entry()->resource_x_bootstrap_round;
+	ResourceXDecodedAcquireIntent episode = old->acquire_intent;
+	ClusterPcmOwnSnapshot base;
+
+	UT_ASSERT_EQ(cluster_bufmgr_pcm_own_snapshot(&request_buf, &base), CLUSTER_PCM_OWN_OK);
+	if (base.pcm_state == PCM_STATE_X) {
+		base.pcm_state = PCM_STATE_N;
+		base.buffer_type = BUF_TYPE_PI;
+		base.generation++;
+	}
+	episode.path = RESOURCE_X_ACQUIRE_RESIDENT;
+	episode.base_generation = base.generation;
+	episode.reservation_token = base.reservation_token + 1;
+	UT_ASSERT_EQ(lm_master.state->requester_settlement_intent.slot.state, RESOURCE_X_INTENT_SLOT_STAGED);
+	UT_ASSERT_EQ(lm_successor_step(old, &base, &episode), RESOURCE_X_BOOTSTRAP_ROUND_WAIT);
+}
+
 static bool lm_settle(void)
 {
 	ClusterPcmResourceXMasterState *state = NULL;
@@ -315,39 +347,6 @@ UT_TEST(test_local_master_settled_X_directory_downgrades_and_clean_eviction)
 		lm_x_directory_or_evict(probe);
 	}
 }
-static ResourceXBootstrapRoundAction
-lm_successor_step(const ClusterPcmResourceXBootstrapRound *old,
-	const ClusterPcmOwnSnapshot *base, const ResourceXDecodedAcquireIntent *episode)
-{
-	ResourceXDecodedFrame request;
-	ResourceXAcquisitionRef terminal;
-	return cluster_pcm_lock_resource_x_acquire_round_step_exact(&old->request.logical_assertion,
-		old->current_master_node, old->resource_formation, old->master_session_incarnation,
-		old->r4_record_generation, old->requester_sender_connection_generation,
-		old->master_ingress_connection_generation, 900000000, 890000000, ++fake_pcm_clock_us,
-		10000, base, episode, &request, &terminal);
-}
-
-static void
-lm_probe_callback_wait(void)
-{
-	const ClusterPcmResourceXBootstrapRound *old = &request_entry()->resource_x_bootstrap_round;
-	ResourceXDecodedAcquireIntent episode = old->acquire_intent;
-	ClusterPcmOwnSnapshot base;
-
-	UT_ASSERT_EQ(cluster_bufmgr_pcm_own_snapshot(&request_buf, &base), CLUSTER_PCM_OWN_OK);
-	if (base.pcm_state == PCM_STATE_X) {
-		base.pcm_state = PCM_STATE_N;
-		base.buffer_type = BUF_TYPE_PI;
-		base.generation++;
-	}
-	episode.path = RESOURCE_X_ACQUIRE_RESIDENT;
-	episode.base_generation = base.generation;
-	episode.reservation_token = base.reservation_token + 1;
-	UT_ASSERT_EQ(lm_master.state->requester_settlement_intent.slot.state, RESOURCE_X_INTENT_SLOT_STAGED);
-	UT_ASSERT_EQ(lm_successor_step(old, &base, &episode), RESOURCE_X_BOOTSTRAP_ROUND_WAIT);
-}
-
 /* Place the scheduler cut after the completed native grant. The incoming
  * BufferDesc sample is taken after the old writer's X-to-N handoff. */
 static void
