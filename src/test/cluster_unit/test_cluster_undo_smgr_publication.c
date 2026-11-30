@@ -122,6 +122,10 @@ static char basic_open_swap_target[MAXPGPATH];
 static bool header_locked, header_write_expected, pwrite_half;
 static unsigned header_writes;
 static unsigned file_preads;
+static bool watch_reuse_read;
+static int reuse_read_fd;
+static ClusterTTInventoryDirectory reuse_directory;
+static uint64 reuse_directory_sequence;
 
 bool
 cluster_undo_block0_header_write_lock(uint32 segment pg_attribute_unused(),
@@ -315,6 +319,18 @@ static ssize_t
 test_product_pread(int fd, void *buf, size_t nbytes, off_t offset)
 {
 	file_preads++;
+	if (watch_reuse_read) {
+		uint16 count;
+		uint64 sequence;
+		reuse_read_fd = fd;
+		UT_ASSERT(header_locked);
+		if (reuse_directory_sequence != 0) {
+			UT_ASSERT_EQ(cluster_tt_inventory_cold_sequence(&observed_key), UINT64_MAX);
+			UT_ASSERT(!cluster_tt_inventory_count_complete(&observed_key.scope, &reuse_directory,
+														   701, reuse_directory_sequence, &count,
+														   &sequence));
+		}
+	}
 	if (pread_forced_error) {
 		errno = EIO;
 		return -1;
@@ -438,7 +454,20 @@ test_redo_sync_directory(const char *path, bool is_dir)
 #define cluster_vis_bump_recovery_undo_redo_skips() (lifecycle_skips++)
 #pragma push_macro("ereport")
 #undef ereport
-#define ereport(level, rest) siglongjmp(*PG_exception_stack, 1)
+static void
+test_lifecycle_panic(void)
+{
+	/* A real PANIC does not unwind PG_FINALLY. Inspect at the report site. */
+	if (watch_reuse_read) {
+		UT_ASSERT(!header_locked);
+		UT_ASSERT(reuse_read_fd >= 0);
+		UT_ASSERT_EQ(fcntl(reuse_read_fd, F_GETFD), -1);
+		UT_ASSERT_EQ(errno, EBADF);
+		UT_ASSERT(cluster_tt_inventory_cold_sequence(&observed_key) != UINT64_MAX);
+	}
+	siglongjmp(*PG_exception_stack, 1);
+}
+#define ereport(level, rest) test_lifecycle_panic()
 #include "test_cluster_undo_lifecycle_native.inc"
 #define cluster_tt_durable_count_redo_apply() ((void)0)
 static const UBA InvalidUbaVal = InvalidUba_init;
@@ -2100,6 +2129,98 @@ UT_TEST(test_redo_segment_lifecycle_brackets_file_changes)
 	}
 }
 
+UT_TEST(test_reuse_rejection_preserves_file_and_retires_its_writer)
+{
+	enum { SHORT_FILE, WRONG_SEGMENT, CORRUPT_WITH_HEAD, EXISTING_EIO, CREATED_EIO };
+	for (int fault = SHORT_FILE; fault <= CREATED_EIO; fault++) {
+		ClusterUndoDecoded op = { .kind = CLUSTER_UNDO_KIND_SEGMENT_REUSE,
+								  .opcode = XLOG_UNDO_SEGMENT_REUSE,
+								  .instance = 1,
+								  .segment_id = 2,
+								  .expected_generation = 8,
+								  .new_generation = 9,
+								  .has_payload = true,
+								  .has_fpi = true,
+								  .payload_length = BLCKSZ };
+		PGAlignedBlock prior, source, observed;
+		char old_path[MAXPGPATH], target[MAXPGPATH];
+		off_t size = fault == SHORT_FILE ? BLCKSZ - 1 : fault == CREATED_EIO ? 0 : BLCKSZ;
+		int fd, dirfd, initial_syncs;
+		uint16 count;
+		uint64 sequence;
+		struct stat st;
+		volatile bool caught = false;
+
+		initialize_cold_inventory_file(old_path);
+		redo_open_intent = CLUSTER_UNDO_PATH_RUNTIME_SHARED;
+		UT_ASSERT_EQ(cluster_undo_path_resolve(redo_open_intent, 1, 2, target, sizeof(target)), 0);
+		cluster_undo_segment_make_header_bytes(2, 1, source.data);
+		((UndoSegmentHeaderData *)source.data)->wrap_count = 9;
+		cluster_undo_segment_make_header_bytes(fault == WRONG_SEGMENT ? 3 : 2, 1, prior.data);
+		((UndoSegmentHeaderData *)prior.data)->wrap_count = 8;
+		((UndoSegmentHeaderData *)prior.data)->tt_slots[47].first_undo_block
+			= uba_encode(2, 1, 47, 0);
+		UT_ASSERT(cluster_undo_segment_header_seal(prior.data));
+		if (fault == CORRUPT_WITH_HEAD)
+			prior.data[BLCKSZ - 1] ^= 1;
+		dirfd = open(publication_dir, O_RDONLY | O_DIRECTORY);
+		UT_ASSERT(dirfd >= 0);
+		reuse_directory_sequence = 0;
+		if (fault == CREATED_EIO) {
+			/* The census sees an absent leaf before redo creates it. */
+			reuse_directory = inventory_dir_identity(dirfd);
+			stage_test_image(&original_header);
+			stage_directory_range(dirfd, 1, 1, 256);
+			UT_ASSERT(cluster_tt_inventory_count_complete(
+				&observed_key.scope, &reuse_directory, 701, 0, &count, &reuse_directory_sequence));
+			UT_ASSERT_EQ(count, 1);
+		} else {
+			fd = open(target, O_CREAT | O_EXCL | O_RDWR, 0600);
+			UT_ASSERT(fd >= 0);
+			UT_ASSERT_EQ(pwrite(fd, prior.data, size, 0), size);
+			UT_ASSERT_EQ(close(fd), 0);
+		}
+
+		initial_syncs = fsync_calls;
+		lifecycle_applies = lifecycle_skips = redo_extend_calls = header_writes = 0;
+		reuse_read_fd = -1;
+		header_write_expected = watch_reuse_read = true;
+		pread_forced_error = fault == EXISTING_EIO || fault == CREATED_EIO;
+		PG_TRY();
+		{
+			cluster_undo_redo_segment_lifecycle(&op, (const uint8 *)source.data);
+		}
+		PG_CATCH();
+		{
+			caught = true;
+		}
+		PG_END_TRY();
+		watch_reuse_read = header_write_expected = pread_forced_error = false;
+		UT_ASSERT(caught);
+		UT_ASSERT(!header_locked);
+		UT_ASSERT_EQ(redo_extend_calls + header_writes + lifecycle_applies + lifecycle_skips, 0);
+		UT_ASSERT_EQ(fsync_calls, initial_syncs);
+		UT_ASSERT(reuse_read_fd >= 0);
+		UT_ASSERT_EQ(fcntl(reuse_read_fd, F_GETFD), -1);
+		UT_ASSERT_EQ(errno, EBADF);
+		fd = open(target, O_RDONLY);
+		UT_ASSERT(fd >= 0);
+		UT_ASSERT_EQ(fstat(fd, &st), 0);
+		UT_ASSERT_EQ(st.st_size, size);
+		UT_ASSERT_EQ(pread(fd, observed.data, size, 0), size);
+		UT_ASSERT_EQ(memcmp(observed.data, prior.data, size), 0);
+		if (fault == CREATED_EIO)
+			UT_ASSERT(!cluster_tt_inventory_count_complete(&observed_key.scope, &reuse_directory,
+														   701, reuse_directory_sequence, &count,
+														   &sequence));
+		UT_ASSERT_EQ(close(fd), 0);
+		UT_ASSERT_EQ(close(dirfd), 0);
+		cluster_undo_smgr_fd_cache_reset();
+		remove_if_present(target);
+		remove_if_present(old_path);
+	}
+}
+
 UT_TEST(test_redo_first_touch_invalidates_detached_reads_before_creation)
 {
 	enum {
@@ -2995,7 +3116,8 @@ main(void)
 
 	UT_ASSERT_NOT_NULL(mkdtemp(template));
 	strlcpy(publication_dir, template, sizeof(publication_dir));
-	UT_PLAN(59);
+	UT_PLAN(60);
+	UT_RUN(test_reuse_rejection_preserves_file_and_retires_its_writer);
 	UT_RUN(test_cold_install_cannot_inherit_another_namespaces_directory_bit);
 	UT_RUN(test_complete_inventory_requires_a_matching_staged_tt40_file);
 	UT_RUN(test_complete_inventory_counts_all_names_in_one_directory_at_one_sequence);

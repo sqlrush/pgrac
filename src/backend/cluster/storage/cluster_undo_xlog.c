@@ -1482,7 +1482,7 @@ cluster_undo_redo_segment_reuse(const ClusterUndoDecoded *decoded, const uint8 *
 	uint32 acquired_slot = UINT32_MAX;
 	PGAlignedBlock blockbuf, prepared;
 	ClusterUndoHeaderPrepareResultV1 decision;
-	const char *base;
+	int read_error = 0;
 	ssize_t nread;
 
 	/* Validate immutable source bytes before creating a directory or file. */
@@ -1510,18 +1510,46 @@ cluster_undo_redo_segment_reuse(const ClusterUndoDecoded *decoded, const uint8 *
 		close(fd);
 		ereport(PANIC, (errmsg("could not lock undo segment header during redo")));
 	}
+	/* The validated WAL image in prepared suffices only on a clean EOF from
+	 * this same empty regular file. Every complete read is a predecessor. */
+	decision = CLUSTER_UNDO_HEADER_BLOCKED;
+	errno = 0;
 	nread = pg_pread(fd, blockbuf.data, BLCKSZ, 0);
-	base = nread == BLCKSZ
-			   && cluster_undo_segment_header_integrity(blockbuf.data) != CLUSTER_UNDO_HEADER_CORRUPT
-			   ? blockbuf.data
-			   : NULL;
-	decision = cluster_undo_prepare_header_v1(decoded, payload, decoded->payload_length, base,
-											  prepared.data);
+	if (nread == BLCKSZ) {
+		const UndoSegmentHeaderData *prior = (const UndoSegmentHeaderData *)blockbuf.data;
+
+		/* Only a recognizable legacy image in this generation pair can
+		 * be repaired from torn bytes. Preparation still checks all heads. */
+		if (cluster_undo_segment_header_integrity(blockbuf.data) != CLUSTER_UNDO_HEADER_CORRUPT
+			|| (UndoSegmentHeader_identity_matches(blockbuf.data, decoded->segment_id,
+												   decoded->instance)
+				&& (prior->wrap_count == decoded->expected_generation
+					|| prior->wrap_count == decoded->new_generation)))
+			decision = cluster_undo_prepare_header_v1(decoded, payload, decoded->payload_length,
+													  blockbuf.data, prepared.data);
+	} else if (nread == 0 && errno == 0) {
+		struct stat st;
+
+		if (fstat(fd, &st) < 0)
+			read_error = errno;
+		else if (S_ISREG(st.st_mode) && st.st_size == 0)
+			decision = CLUSTER_UNDO_HEADER_APPLY;
+	} else if (nread <= 0)
+		read_error = errno;
 	if (decision == CLUSTER_UNDO_HEADER_BLOCKED) {
 		cluster_undo_block0_header_write_unlock(acquired_slot);
 		close(fd);
+		/* PANIC need not unwind the outer PG_FINALLY. Creation may have
+		 * registered a writer even if a competing creator supplied the FD. */
+		cluster_undo_smgr_finish_inventory_header(writer, NULL, NULL, NULL);
+		if (read_error != 0) {
+			errno = read_error;
+			ereport(PANIC, (errcode_for_file_access(),
+							errmsg("could not read undo segment \"%s\" for reuse redo: %m", path)));
+		}
 		ereport(PANIC, (errcode(ERRCODE_DATA_CORRUPTED),
-						errmsg("undo segment \"%s\" has an invalid reuse predecessor", path)));
+						errmsg("undo segment \"%s\" has an invalid reuse predecessor", path),
+						errdetail("Read %zd of %d header bytes.", nread, BLCKSZ)));
 	}
 	if (decision == CLUSTER_UNDO_HEADER_APPLY) {
 		ssize_t written;

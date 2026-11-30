@@ -8,6 +8,8 @@
  */
 #include "postgres.h"
 
+#include <sys/stat.h>
+
 #include <setjmp.h>
 
 #include "cluster/cluster_side_undo.h"
@@ -34,6 +36,10 @@ static bool note_accept;
 static bool note_pending;
 static bool expect_panic;
 static bool fail_sync;
+static ssize_t read_length = BLCKSZ;
+static int read_errno;
+static struct stat predecessor_stat;
+static bool fail_stat;
 static size_t last_write_length;
 static bool header_locked;
 static uint32 header_locks, header_unlocks;
@@ -113,8 +119,24 @@ fixture_read(int fd, void *buffer, size_t length, off_t offset)
 	UT_ASSERT_EQ(fd, 42);
 	UT_ASSERT_EQ(length, BLCKSZ);
 	UT_ASSERT_EQ(offset, 0);
-	memcpy(buffer, disk.data, length);
-	return length;
+	if (read_length > 0)
+		memcpy(buffer, disk.data, read_length);
+	if (read_errno)
+		errno = read_errno;
+	return read_length;
+}
+
+static int
+fixture_fstat(int fd, struct stat *st)
+{
+	UT_ASSERT_EQ(fd, 42);
+	UT_ASSERT(header_locked);
+	if (fail_stat) {
+		errno = EIO;
+		return -1;
+	}
+	*st = predecessor_stat;
+	return 0;
 }
 
 static ssize_t
@@ -216,7 +238,9 @@ fixture_dir_sync(const char *path, bool isdir)
 #define fsync_fname fixture_dir_sync
 #define cluster_vis_bump_recovery_undo_redo_applies() (applies++)
 #define cluster_vis_bump_recovery_undo_redo_skips() (skips++)
+#define fstat fixture_fstat
 #include "test_cluster_undo_lifecycle_native.inc"
+#undef fstat
 #define cluster_undo_redo_open_segment(instance_, segment_, path_, create_) fixture_open(path_, 0)
 #define cluster_tt_durable_count_redo_apply() ((void)0)
 static const UBA InvalidUbaVal = InvalidUba_init; /* the legacy stamp's head reset */
@@ -228,7 +252,10 @@ reset_io(void)
 	opens = writes = syncs = closes = extends = mkdirs = dirsyncs = applies = skips = 0;
 	notes = 0;
 	note_pending = false;
-	fail_sync = false;
+	fail_sync = fail_stat = false;
+	read_length = BLCKSZ;
+	read_errno = 0;
+	predecessor_stat = (struct stat){ .st_mode = S_IFREG, .st_size = UNDO_SEGMENT_SIZE_BYTES };
 	last_write_length = 0;
 	header_locks = header_unlocks = 0;
 	header_locked = false;
@@ -721,6 +748,155 @@ UT_TEST(test_native_reuse_durability_and_stale_generation)
 	}
 }
 
+static bool
+try_replay_record(uint8 opcode, void *payload, uint32 length)
+{
+	volatile bool accepted = true;
+
+	expect_panic = true;
+	if (setjmp(panic_jump) == 0)
+		apply_record(opcode, payload, length);
+	else
+		accepted = false;
+	expect_panic = false;
+	return accepted;
+}
+
+UT_TEST(test_native_torn_tt32_reuse_requires_empty_identifiable_slots)
+{
+	struct {
+		xl_undo_segment_reuse header;
+		uint8 image[BLCKSZ];
+	} wal = { 0 };
+	PGAlignedBlock image, before;
+
+	wal.header.instance = 3;
+	wal.header.segment_id = 513;
+	wal.header.old_generation = 8;
+	wal.header.new_generation = 9;
+	cluster_undo_segment_make_header_bytes(513, 3, image.data);
+	((UndoSegmentHeaderData *)image.data)->wrap_count = 9;
+	UT_ASSERT(cluster_undo_segment_header_seal(image.data));
+	memcpy(wal.image, image.data, BLCKSZ);
+	for (int fault = 0; fault < 6; fault++) {
+		UndoSegmentHeaderData *header = (UndoSegmentHeaderData *)disk.data;
+
+		cluster_undo_segment_make_header_bytes(513, 3, disk.data);
+		header->wrap_count = 8;
+		if (fault == 1)
+			header->tt_slots[47].first_undo_block = uba_encode(513, 1, 47, 0);
+		if (fault == 2)
+			header->tt_slots_count--;
+		if (fault == 3)
+			header->segment_id = 514;
+		if (fault == 4)
+			header->owner_instance = 2;
+		if (fault == 5)
+			header->wrap_count = 7;
+		UT_ASSERT(cluster_undo_segment_header_seal(disk.data));
+		disk.data[BLCKSZ - 1] ^= 1;
+		before = disk;
+		reset_io();
+		UT_ASSERT_EQ(try_replay_record(XLOG_UNDO_SEGMENT_REUSE, &wal, sizeof(wal)), fault == 0);
+		UT_ASSERT_EQ(writes, fault == 0);
+		UT_ASSERT_EQ(syncs, fault == 0);
+		UT_ASSERT_EQ(extends, fault == 0);
+		UT_ASSERT_EQ(applies, fault == 0);
+		UT_ASSERT_EQ(memcmp(disk.data, fault == 0 ? image.data : before.data, BLCKSZ), 0);
+		UT_ASSERT_EQ(header_locks, 1);
+		UT_ASSERT_EQ(header_unlocks, 1);
+		UT_ASSERT_EQ(closes, 1);
+	}
+}
+
+UT_TEST(test_native_reuse_requires_a_complete_predecessor_or_verified_eof)
+{
+	enum {
+		SHORT_READ,
+		READ_ERROR,
+		NONEMPTY_EOF,
+		EOF_WITH_ERROR,
+		STAT_ERROR,
+		NONREGULAR,
+		WRONG_SEGMENT,
+		WRONG_OWNER,
+		BAD_LAYOUT,
+		TOO_MANY_ACTIVE,
+		BAD_NEXT_SLOT,
+		HEAD_OLD,
+		HEAD_NEW,
+		TORN_WITH_HEAD,
+		TORN_STALE,
+		ZERO_PAGE,
+		CLEAN_EOF
+	};
+	struct {
+		xl_undo_segment_reuse header;
+		char image[BLCKSZ];
+	} wal = { 0 };
+
+	wal.header.instance = 3;
+	wal.header.segment_id = 513;
+	wal.header.old_generation = 8;
+	wal.header.new_generation = 9;
+	cluster_undo_segment_make_header_bytes(513, 3, wal.image);
+	((UndoSegmentHeaderData *)wal.image)->wrap_count = 9;
+
+	for (int fault = SHORT_READ; fault <= CLEAN_EOF; fault++) {
+		UndoSegmentHeaderData *header = (UndoSegmentHeaderData *)disk.data;
+		PGAlignedBlock before;
+
+		reset_io();
+		cluster_undo_segment_make_header_bytes(513, 3, disk.data);
+		header->wrap_count = fault == TORN_STALE ? 10 : fault == HEAD_NEW ? 9 : 8;
+		if (fault == WRONG_SEGMENT)
+			header->segment_id++;
+		if (fault == WRONG_OWNER)
+			header->owner_instance--;
+		if (fault == BAD_LAYOUT)
+			header->_pad_57[0] = 0xff;
+		if (fault == TOO_MANY_ACTIVE)
+			header->tt_active_count = TT_SLOTS_PER_SEGMENT + 1;
+		if (fault == BAD_NEXT_SLOT)
+			header->tt_next_free_slot = TT_SLOTS_PER_SEGMENT + 1;
+		if (fault == HEAD_OLD || fault == HEAD_NEW || fault == TORN_WITH_HEAD)
+			header->tt_slots[47].first_undo_block = uba_encode(513, 1, 47, 0);
+		UT_ASSERT(cluster_undo_segment_header_seal(disk.data));
+		if (fault == TORN_WITH_HEAD || fault == TORN_STALE)
+			disk.data[BLCKSZ - 1] ^= 1;
+		if (fault == ZERO_PAGE)
+			memset(disk.data, 0, BLCKSZ);
+		if (fault == SHORT_READ)
+			read_length = BLCKSZ - 1;
+		if (fault == READ_ERROR) {
+			read_length = -1;
+			read_errno = EIO;
+		}
+		if ((fault >= NONEMPTY_EOF && fault <= NONREGULAR) || fault == CLEAN_EOF) {
+			read_length = 0;
+			predecessor_stat.st_size = fault == NONEMPTY_EOF ? BLCKSZ : 0;
+			predecessor_stat.st_mode = fault == NONREGULAR ? S_IFDIR : S_IFREG;
+			fail_stat = fault == STAT_ERROR;
+			read_errno = fault == EOF_WITH_ERROR ? EIO : 0;
+		}
+		before = disk;
+		UT_ASSERT_EQ(try_replay_record(XLOG_UNDO_SEGMENT_REUSE, &wal, sizeof(wal)),
+					 fault == CLEAN_EOF);
+		UT_ASSERT_EQ(extends, fault == CLEAN_EOF);
+		UT_ASSERT_EQ(writes, fault == CLEAN_EOF);
+		UT_ASSERT_EQ(syncs, fault == CLEAN_EOF);
+		UT_ASSERT_EQ(dirsyncs, fault == CLEAN_EOF);
+		UT_ASSERT_EQ(applies, fault == CLEAN_EOF);
+		UT_ASSERT_EQ(skips, 0);
+		if (fault != CLEAN_EOF)
+			UT_ASSERT_EQ(memcmp(disk.data, before.data, BLCKSZ), 0);
+		UT_ASSERT_EQ(closes, 1);
+		UT_ASSERT_EQ(header_locks, 1);
+		UT_ASSERT_EQ(header_unlocks, 1);
+		UT_ASSERT(!header_locked);
+	}
+}
+
 UT_TEST(test_private_header_decision_preserves_native_generation_and_output)
 {
 	ClusterUndoDecoded decoded = { 0 };
@@ -937,7 +1113,9 @@ UT_TEST(test_native_delta_rejects_corrupt_header_before_identity)
 int
 main(void)
 {
-	UT_PLAN(14);
+	UT_PLAN(16);
+	UT_RUN(test_native_torn_tt32_reuse_requires_empty_identifiable_slots);
+	UT_RUN(test_native_reuse_requires_a_complete_predecessor_or_verified_eof);
 	UT_RUN(test_native_header_writers_seal_full_pages);
 	UT_RUN(test_native_delta_rejects_corrupt_header_before_identity);
 	UT_RUN(test_native_exact_commit_rejects_bad_header_before_write);
