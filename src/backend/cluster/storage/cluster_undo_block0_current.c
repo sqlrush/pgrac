@@ -1998,8 +1998,7 @@ current_reuse_predecessor_exact(const char disk_page[BLCKSZ], const char residen
 		|| memcmp(disk_page, resident_page, BLCKSZ) != 0)
 		return false;
 	for (i = 0; i < TT_SLOTS_PER_SEGMENT; i++) {
-		if (disk->tt_slots[i].status == TT_SLOT_ACTIVE
-			|| disk->tt_slots[i].status == TT_SLOT_INVALID)
+		if (!UndoSegmentSlot_status_allows_reuse(disk->tt_slots[i].status))
 			return false;
 	}
 	return true;
@@ -2528,7 +2527,7 @@ cluster_undo_block0_current_live_owner_reuse_exact(const ClusterUndoBlock0Logica
 		}
 		/* Only a stable, otherwise authorized predecessor is skippable. */
 		if (!cluster_undo_retention_scn_is_finite(original)
-			|| !UndoSegmentHeader_legacy_undo_heads_empty((const UndoSegmentHeaderData *)disk_block.data)) {
+			|| !UndoSegmentHeader_legacy_slots_allow_reuse((const UndoSegmentHeaderData *)disk_block.data)) {
 			if (retained != NULL)
 				*retained = true;
 			result = CLUSTER_UNDO_BLOCK0_AUTHORITY_DENIED;
@@ -2745,7 +2744,7 @@ cluster_undo_block0_current_live_owner_recycle_exact(const ClusterUndoBlock0Logi
 		if (already_recyclable) {
 			if (!cluster_undo_retention_scn_is_finite(original)
 				|| scn_time_cmp(horizon, original) < 0
-				|| !UndoSegmentHeader_legacy_undo_heads_empty(disk)) {
+				|| !UndoSegmentHeader_legacy_slots_allow_reuse(disk)) {
 				recycle_result = CLUSTER_UNDO_BLOCK0_RECYCLE_RETAINED;
 				goto recycle_done;
 			}

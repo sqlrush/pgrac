@@ -748,7 +748,7 @@ cluster_undo_prepare_header_at_lsn_v1(const ClusterUndoDecoded *decoded, const u
 				if (memcmp(prior.data, prepared.data, offsetof(UndoSegmentHeaderData, _reserved)) != 0)
 					return CLUSTER_UNDO_HEADER_BLOCKED;
 			}
-			if (base_valid && !UndoSegmentHeader_legacy_undo_heads_empty(before))
+			if (base_valid && !UndoSegmentHeader_legacy_slots_allow_reuse(before))
 				return CLUSTER_UNDO_HEADER_BLOCKED;
 		}
 	} else {

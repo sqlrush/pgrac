@@ -1069,6 +1069,9 @@ UT_TEST(test_native_reuse_requires_a_complete_predecessor_or_verified_eof)
 		BAD_LAYOUT,
 		TOO_MANY_ACTIVE,
 		BAD_NEXT_SLOT,
+		ACTIVE_OLD,
+		UNKNOWN_STATUS_OLD,
+		INVALID_STATUS_OLD,
 		HEAD_OLD,
 		HEAD_NEW,
 		TORN_WITH_HEAD,
@@ -1105,6 +1108,16 @@ UT_TEST(test_native_reuse_requires_a_complete_predecessor_or_verified_eof)
 			header->tt_active_count = TT_SLOTS_PER_SEGMENT + 1;
 		if (fault == BAD_NEXT_SLOT)
 			header->tt_next_free_slot = TT_SLOTS_PER_SEGMENT + 1;
+		if (fault == ACTIVE_OLD || fault == UNKNOWN_STATUS_OLD || fault == INVALID_STATUS_OLD) {
+			header->segment_state = SEGMENT_RECYCLABLE;
+			header->tt_slots[47].xid = 2048;
+			header->tt_slots[47].status = TT_SLOT_ACTIVE;
+			if (fault == UNKNOWN_STATUS_OLD)
+				header->tt_slots[47].status = TT_SLOT_RECYCLABLE + 1;
+			if (fault == INVALID_STATUS_OLD)
+				header->tt_slots[47].status = TT_SLOT_INVALID;
+			header->tt_active_count = fault == ACTIVE_OLD ? 1 : 0;
+		}
 		if (fault == HEAD_OLD || fault == HEAD_NEW || fault == TORN_WITH_HEAD)
 			header->tt_slots[47].first_undo_block = uba_encode(513, 1, 47, 0);
 		UT_ASSERT(cluster_undo_segment_header_seal(disk.data));

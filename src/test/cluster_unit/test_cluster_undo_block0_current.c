@@ -4265,15 +4265,16 @@ UT_TEST(test_terminal_reuse_chain_preserves_refs_and_horizon_before_generation_r
 	UT_ASSERT_EQ(flush_sync_calls, 2);
 }
 
-enum AnchoredSegmentOperation { MARK_COMMITTED, RETRY_MARK, REUSE_ANCHORED_SEGMENT };
+enum RetainedSegmentOperation { MARK_COMMITTED, RETRY_MARK, REUSE_SEGMENT };
 
 static void
-check_anchored_segment(enum AnchoredSegmentOperation operation)
+check_retained_segment(enum RetainedSegmentOperation operation, uint8 status, bool with_head)
 {
 	ClusterUndoBlock0LogicalKey key = test_key(1);
 	ClusterUndoBlock0Generation generation = { true, 7 };
 	PGAlignedBlock disk, resident, successor;
 	UndoSegmentHeaderData *header = (UndoSegmentHeaderData *)disk.data;
+	TTSlot *slot = &header->tt_slots[TT_SLOTS_PER_SEGMENT - 1];
 	bool retained = false;
 
 	reset_fixture();
@@ -4283,9 +4284,13 @@ check_anchored_segment(enum AnchoredSegmentOperation operation)
 	fake_grant_action = CLUSTER_GRD_GRANT_NOW;
 	fake_sample_generation = generation;
 	init_recyclable_block0(disk.data, key.segment_id, key.owner_instance, generation.value);
-	header->tt_slots[TT_SLOTS_PER_SEGMENT - 1].status = TT_SLOT_RECYCLABLE;
-	header->tt_slots[TT_SLOTS_PER_SEGMENT - 1].first_undo_block
-		= uba_encode(key.segment_id, 1, TT_SLOTS_PER_SEGMENT - 1, 0);
+	slot->status = status;
+	if (status == TT_SLOT_ACTIVE) {
+		slot->xid = 2048;
+		header->tt_active_count = 1;
+	}
+	if (with_head)
+		slot->first_undo_block = uba_encode(key.segment_id, 1, TT_SLOTS_PER_SEGMENT - 1, 0);
 	if (operation == MARK_COMMITTED)
 		header->segment_state = SEGMENT_COMMITTED;
 	UT_ASSERT(cluster_undo_segment_header_seal(disk.data));
@@ -4302,12 +4307,13 @@ check_anchored_segment(enum AnchoredSegmentOperation operation)
 	}
 	memcpy(fake_disk_page, disk.data, BLCKSZ);
 	memcpy(fake_pin_page, resident.data, BLCKSZ);
-	if (operation == REUSE_ANCHORED_SEGMENT) {
+	if (operation == REUSE_SEGMENT) {
 		init_fresh_successor_block0(successor.data, key.segment_id, key.owner_instance, 8);
 		UT_ASSERT_EQ(cluster_undo_block0_current_live_owner_reuse_exact(
 						 &key, &generation, successor.data, 1000, &retained),
-					 CLUSTER_UNDO_BLOCK0_AUTHORITY_DENIED);
-		UT_ASSERT(retained);
+					 with_head ? CLUSTER_UNDO_BLOCK0_AUTHORITY_DENIED
+								   : CLUSTER_UNDO_BLOCK0_IDENTITY_MISMATCH);
+		UT_ASSERT_EQ(retained, with_head);
 	} else {
 		UT_ASSERT_EQ(cluster_undo_block0_current_live_owner_recycle_exact(
 						 &key, 120, fake_epoch, 1000),
@@ -4343,17 +4349,28 @@ UT_TEST(test_legacy_retention_rejects_other_slot_layouts)
 
 UT_TEST(test_mark_preserves_last_undo_head)
 {
-	check_anchored_segment(MARK_COMMITTED);
+	check_retained_segment(MARK_COMMITTED, TT_SLOT_RECYCLABLE, true);
 }
 
 UT_TEST(test_mark_retry_preserves_last_undo_head)
 {
-	check_anchored_segment(RETRY_MARK);
+	check_retained_segment(RETRY_MARK, TT_SLOT_RECYCLABLE, true);
 }
 
 UT_TEST(test_generation_reuse_preserves_last_undo_head)
 {
-	check_anchored_segment(REUSE_ANCHORED_SEGMENT);
+	check_retained_segment(REUSE_SEGMENT, TT_SLOT_RECYCLABLE, true);
+}
+
+UT_TEST(test_recycling_retains_active_or_unknown_slot_without_undo)
+{
+	const uint8 statuses[] = { TT_SLOT_ACTIVE, TT_SLOT_RECYCLABLE + 1, TT_SLOT_INVALID };
+
+	for (unsigned i = 0; i < lengthof(statuses); i++) {
+		check_retained_segment(MARK_COMMITTED, statuses[i], false);
+		check_retained_segment(RETRY_MARK, statuses[i], false);
+		check_retained_segment(REUSE_SEGMENT, statuses[i], false);
+	}
 }
 
 UT_TEST(test_live_owner_recycle_aborted_needs_release_not_scn_age)
@@ -4829,7 +4846,7 @@ UT_TEST(test_capacity_xcur_scope_cancel_error_and_scur)
 int
 main(void)
 {
-	UT_PLAN(118);
+	UT_PLAN(119);
 	UT_RUN(test_lifecycle_rejects_replaced_file_before_already_or_wal);
 	UT_RUN(test_recycle_retry_checks_durable_predecessor_before_repair);
 	UT_RUN(test_recyclable_segment_needs_its_own_note);
@@ -4933,6 +4950,7 @@ main(void)
 	UT_RUN(test_mark_preserves_last_undo_head);
 	UT_RUN(test_mark_retry_preserves_last_undo_head);
 	UT_RUN(test_generation_reuse_preserves_last_undo_head);
+	UT_RUN(test_recycling_retains_active_or_unknown_slot_without_undo);
 	UT_RUN(test_live_owner_recycle_aborted_needs_release_not_scn_age);
 	UT_RUN(test_live_owner_recycle_rejects_invalid_horizon_before_authority_or_wal);
 	UT_RUN(test_recycle_rechecks_complete_disk_candidate_before_mark);
