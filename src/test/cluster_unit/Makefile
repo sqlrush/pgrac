@@ -199,7 +199,7 @@ TESTS = test_cluster_shared_fs_page test_cluster_relmap_lock test_cluster_vm_rea
 		test_cluster_page_producer \
 		test_cluster_page_anchor_cache \
 		test_cluster_page_stable_base \
-		test_cluster_side_xact \
+		test_cluster_side_xact test_cluster_drop_crash \
 		test_cluster_pi_contribution \
 		test_cluster_side_online_owner \
         test_cluster_cf_storage \
@@ -585,7 +585,7 @@ CLUSTER_BLOCK_APPLY_O = $(top_builddir)/src/backend/cluster/cluster_block_apply.
 		test_cluster_block_apply_btree_product.o
 SIMPLE_TESTS := $(filter-out test_cluster_page_anchor_cache,$(SIMPLE_TESTS))
 SIMPLE_TESTS := $(filter-out test_cluster_page_stable_base,$(SIMPLE_TESTS))
-SIMPLE_TESTS := $(filter-out test_cluster_side_xact test_cluster_pi_contribution,$(SIMPLE_TESTS))
+SIMPLE_TESTS := $(filter-out test_cluster_side_xact test_cluster_drop_crash test_cluster_pi_contribution,$(SIMPLE_TESTS))
 SIMPLE_TESTS := $(filter-out test_cluster_side_online_owner test_cluster_remote_xact_writer,$(SIMPLE_TESTS))
 SIMPLE_TESTS := $(filter-out test_cluster_r4_tx_enqueue,$(SIMPLE_TESTS))
 SIMPLE_TESTS := $(filter-out test_cluster_tx_exit_dispatch,$(SIMPLE_TESTS))
@@ -3337,7 +3337,15 @@ test_cluster_block_apply_heap_product.o: $(top_srcdir)/src/backend/cluster/clust
 test_cluster_heap_redo_uba_product.o: $(top_srcdir)/src/backend/cluster/cluster_uba.c
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
 
-test_cluster_heap_small_redo: test_cluster_heap_small_redo.c unit_test.h \
+# Use the native immutable VISIBLE record preflight in the detached heap fixture.
+test_cluster_heap_visible_preflight.inc: $(top_srcdir)/src/backend/access/heap/visibilitymap.c Makefile
+	awk '/^#define (MAPSIZE |HEAPBLOCKS_PER_(BYTE|PAGE) |HEAPBLK_TO_(MAPBLOCK|MAPBYTE|OFFSET)\()/ { print; defs++ } \
+	     /^(vm_redo_page_valid|vm_restore_result_image)\(/ { print "static bool"; emit=1; found++ } \
+	     /^visibilitymap_validate_visible_record\(/ { print "void"; emit=1; found++ } \
+	     emit { print } /^}/ { emit=0 } END { if (defs != 6 || found != 3 || emit) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
+test_cluster_heap_small_redo: test_cluster_heap_small_redo.c unit_test.h test_cluster_heap_visible_preflight.inc \
 		test_cluster_heap_small_native.inc test_cluster_heap_small_scn.inc \
 		test_cluster_heap_maintenance_native.inc test_cluster_heap_prune_helpers.inc \
 		test_cluster_block_apply_heap_product.o test_cluster_space_bufpage_product.o \
@@ -3986,11 +3994,13 @@ test_cluster_vm_repair_lpdead.inc: $(top_srcdir)/src/backend/access/heap/vacuuml
 	     END { if (found != 1 || done != 1 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
-# Preserve both complete native redo functions, without rewriting their bodies.
+# Compile the original VISIBLE validator and both native redo functions.
 test_cluster_vm_visible_replay.inc: $(top_srcdir)/src/backend/access/heap/visibilitymap.c Makefile
-	awk '/^vm_image_versioned_redo\(/ { print "static void"; emit=1; found++ } \
+	awk '/^vm_restore_result_image\(/ { print "static bool"; emit=1; found++ } \
+	     /^vm_image_versioned_redo\(/ { print "static void"; emit=1; found++ } \
+	     /^visibilitymap_validate_visible_record\(/ { print "void"; emit=1; found++ } \
 	     /^visibilitymap_set_versioned_redo\(/ { print "bool"; emit=1; found++ } \
-	     emit { print } /^}/ { emit=0 } END { if (found != 2 || emit) exit 1 }' $< > $@.tmp
+	     emit { print } /^}/ { emit=0 } END { if (found != 4 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
 test_cluster_vm_visible_replay: test_cluster_vm_visible_replay.c test_cluster_vm_redo_reader.o \
@@ -6250,13 +6260,53 @@ test_cluster_side_xact_stats.inc: $(top_srcdir)/src/backend/utils/activity/pgsta
 
 test_cluster_side_xact: $(top_builddir)/src/backend/cluster/cluster_wal_claim.o
 
-test_cluster_cold_relmap_side test_cluster_side_xact test_cluster_pi_contribution test_cluster_recovery_c0_plan test_cluster_cold_tt_redo test_cluster_relmap_pending_side test_cluster_relmap_census_side: %: %.c unit_test.h test_cluster_side_xact.c test_cluster_side_xact_stats.inc test_cluster_undo_header_identity.inc test_cluster_heap_small_scn.inc \
+test_cluster_drop_crash_allocator.inc: $(top_srcdir)/src/backend/catalog/catalog.c Makefile
+	awk '/^GetNewRelFileNumber\(/ { print "RelFileNumber"; emit=1; count++ } \
+	     emit { print } /^}/ { emit=0 } END { if (count != 1) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
+test_cluster_drop_crash_files.o: test_cluster_drop_crash_files.c test_cluster_drop_crash_files.h \
+		test_cluster_drop_crash_allocator.inc \
+		$(top_srcdir)/src/backend/cluster/storage/cluster_drop_witness.c \
+		$(top_srcdir)/src/backend/cluster/storage/cluster_smgr.c \
+		$(top_srcdir)/src/backend/cluster/storage/cluster_shared_fs_sharedfs.c
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
+
+# Exercise the selected cold COMMIT against the native DROP and allocator.
+DROP_CRASH_FIXTURE_OBJS = test_cluster_drop_crash_files.o test_cluster_drop_crash_space.o \
+		test_cluster_cold_space_final_product.o
+test_cluster_drop_crash_space.o: test_cluster_drop_crash_files.h test_cluster_drop_crash_space.h
+test_cluster_space_recovery: test_cluster_drop_crash_space_owner.inc test_cluster_drop_crash_space.h
+clean: clean-drop-crash
+.PHONY: clean-drop-crash
+clean-drop-crash:
+	rm -f test_cluster_drop_crash_allocator.inc test_cluster_drop_crash_native.inc
+
+test_cluster_drop_crash: test_cluster_drop_crash_space_passes.inc $(DROP_CRASH_FIXTURE_OBJS) test_cluster_drop_crash_replay.h test_cluster_drop_crash_space.h | test_cluster_space_recovery
+test_cluster_drop_crash: test_cluster_drop_crash_replay.o $(top_builddir)/src/backend/cluster/cluster_wal_claim.o xlogreader_fs.o
+test_cluster_drop_crash: CLUSTER_COLD_EXTRA_O = test_cluster_drop_crash_replay.o xlogreader_fs.o $(DROP_CRASH_FIXTURE_OBJS)
+
+test_cluster_drop_crash_replay.o: test_cluster_drop_crash_replay.c test_cluster_drop_crash_files.h test_cluster_drop_crash_replay.h test_cluster_drop_crash_space.h test_cluster_drop_crash_native.inc test_cluster_ko_unlink.inc
+	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
+
+test_cluster_cold_space_final_product.o test_cluster_space_storage_product.o \
+		test_cluster_drop_crash_files.o test_cluster_drop_crash_space.o test_cluster_drop_crash_replay.o: \
+		$(top_srcdir)/src/include/cluster/storage/cluster_drop_witness.h
+
+test_cluster_drop_crash_native.inc: $(top_srcdir)/src/backend/cluster/cluster_space_storage.c $(top_srcdir)/src/backend/storage/smgr/md.c Makefile
+	awk '/^struct ClusterSpace(Truncate|Drop)State \{/ { structure=1; n++ } \
+	     structure { print } /^};/ { structure=0 } \
+	     /^(space_identity_key_matches|space_namespace_capture|space_namespace|space_locator_compare|cluster_space_drop_distinct_targets|space_drop_namespace|space_drop_group_identity|space_drop_group_files|cluster_space_drop_replay_files_v1|space_drop_replay_commit|space_drop_physical_result|space_cold_drop_postcondition|space_cold_drop_sync|space_drop_replay_verify|space_drop_replay_finish|cluster_space_cold_drop_foreign_preflight_v1|cluster_space_cold_drop_foreign_v1|DropRelationFiles)\(/ { print prev; emit=1; n++ } \
+	     emit { print } /^}/ { emit=0 } { prev=$$0 } END { if (n != 20 || emit || structure) exit 1 }' $(filter %.c,$^) > $@.tmp
+	mv $@.tmp $@
+
+test_cluster_cold_relmap_side test_cluster_drop_crash test_cluster_side_xact test_cluster_pi_contribution test_cluster_recovery_c0_plan test_cluster_cold_tt_redo test_cluster_relmap_pending_side test_cluster_relmap_census_side: %: %.c unit_test.h test_cluster_side_xact.c test_cluster_side_xact_stats.inc test_cluster_undo_header_identity.inc test_cluster_heap_small_scn.inc \
 		test_cluster_side_online_owner_product.o $(CLUSTER_SIDE_HEAD_READER_O) \
 		test_cluster_side_xact_budget_product.o $(CLUSTER_SIDE_ONLINE_PLAN_TEST_O) \
 		$(CLUSTER_REMOTE_XACT_IDENTITY_O) \
 		$(SIDE_XACT_XACTDESC_O) $(SIDE_XACT_TT_2PC_RECORD_O) \
 		test_cluster_side_xact_undo_product.o $(CLUSTER_SIDE_ROUTE_O) $(CLUSTER_RF_ROUTE_O)
-	$(CC) $(CFLAGS) $(CPPFLAGS) $(if $(and $(filter yes,$(enable_pgrac_cluster)),$(filter test_cluster_side_xact,$@)),-DTEST_CLUSTER_SIDE_NATIVE_CLOG_OWNER) $< test_cluster_side_xact_budget_product.o \
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(if $(filter test_cluster_drop_crash,$@),-ffunction-sections -fdata-sections) $(if $(and $(filter yes,$(enable_pgrac_cluster)),$(filter test_cluster_side_xact,$@)),-DTEST_CLUSTER_SIDE_NATIVE_CLOG_OWNER) $< test_cluster_side_xact_budget_product.o \
 		test_cluster_side_online_owner_product.o $(CLUSTER_SIDE_HEAD_READER_O) \
 		$(CLUSTER_SIDE_ONLINE_PLAN_TEST_O) $(SIDE_XACT_XACTDESC_O) \
 		$(CLUSTER_REMOTE_XACT_IDENTITY_O) \
@@ -7139,7 +7189,7 @@ CLUSTER_COLD_PLAN_SPLIT_O = test_cluster_cold_recovery_plan_store_core.o test_cl
 	test_cluster_cold_recovery_plan_space_core.o test_cluster_cold_recovery_plan_schedule_core.o
 CLUSTER_COLD_PLAN_O = test_cluster_cold_recovery_plan_core.o $(CLUSTER_COLD_PLAN_SPLIT_O)
 
-test_cluster_cold_relmap: $(CLUSTER_COLD_PLAN_O)
+test_cluster_cold_relmap test_cluster_drop_crash: $(CLUSTER_COLD_PLAN_O)
 $(CLUSTER_COLD_PLAN_O) test_cluster_cold_recovery_startup_plan_core.o \
 		test_cluster_cold_recovery_refail_plan_core.o test_cluster_cold_recovery_replay_plan_core.o \
 		test_cluster_cold_recovery_startup_core.o test_cluster_recovery_scope_startup.o: \
@@ -9104,7 +9154,7 @@ clean distclean maintainer-clean:
 		test_cluster_btree_hw_insert_paths.inc test_cluster_btree_hw_search_paths.inc
 	rm -f test_cluster_sequence_version_helpers.inc test_cluster_sequence_version_native.inc test_cluster_sequence_hint.inc
 	rm -f test_cluster_relation_wal_types.inc test_cluster_relation_wal_native.inc
-	rm -f test_cluster_heap_small_native.inc test_cluster_heap_small_scn.inc
+	rm -f test_cluster_heap_small_native.inc test_cluster_heap_small_scn.inc test_cluster_heap_visible_preflight.inc
 	rm -f test_cluster_btree_redo_native.inc test_cluster_btree_pageinit.inc
 	rm -f test_cluster_btree_copytuple.inc test_cluster_btree_posting.inc
 	rm -f test_cluster_heap_maintenance_native.inc
@@ -13440,6 +13490,7 @@ test_cluster_r4_lock_order: test_cluster_r4_lock_order.c unit_test.h test_cluste
 
 # PGRAC: keep the real terminal-only resolver in the ITL capacity consumer
 # test. Origin responses and TX wakeups are controlled by the fixture.
+test_cluster_r4_itl_capacity: | test_cluster_r4_tx_outcome
 test_cluster_r4_itl_capacity: test_cluster_r4_itl_capacity.c test_cluster_r4_lock_order.c test_cluster_heap_capacity_vm_unwind.inc \
 		test_cluster_heap_writer_wait_delete.inc test_cluster_heap_writer_wait_update.inc \
 		test_cluster_heap_writer_wait_lock.inc \

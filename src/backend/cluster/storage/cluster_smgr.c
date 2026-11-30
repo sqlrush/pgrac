@@ -62,6 +62,7 @@
 #include "utils/memutils.h"
 
 #include "cluster/cluster_guc.h"
+#include "cluster/cluster_cold_recovery.h"
 #include "cluster/cluster_inject.h"
 #include "cluster/cluster_ko.h"
 #include "cluster/cluster_mrp.h" /* spec-6.4 INV-ADG5 — standby write gate */
@@ -595,6 +596,16 @@ cluster_smgr_unlink_fork(RelFileLocatorBackend rlocator, ForkNumber forknum, boo
 		return;
 	}
 
+	/* smgrdounlinkall calls us separately for each fork. An auxiliary
+	 * unlink can return after WARNING. Keep the cold identity pages until
+	 * all preceding auxiliary names are gone, so the COMMIT can retry. */
+	if (forknum == SPACE_FORKNUM && isRedo && cluster_shared_config && !IsBinaryUpgrade
+		&& !RelFileLocatorBackendIsTemp(rlocator) && cluster_cold_replay_window_active_v1()) {
+		if (cluster_shared_fs_get_active_ops() != &cluster_shared_fs_sharedfs_ops
+			|| !cluster_shared_fs_sharedfs_drop_aux_absent(rlocator.locator))
+			return;
+	}
+
 	cluster_smgr_forget_fsync(rlocator.locator, forknum);
 	cluster_shared_fs_unlink(rlocator.locator, forknum);
 }
@@ -720,6 +731,14 @@ cluster_smgr_drop_work_poll(uint32 *cursor, bool *completed)
 	return true;
 }
 
+bool
+cluster_smgr_sync_cold_drop_data(RelFileLocator locator)
+{
+	return cluster_shared_config && !IsBinaryUpgrade && cluster_cold_replay_window_active_v1()
+		&& cluster_shared_fs_get_active_ops() == &cluster_shared_fs_sharedfs_ops
+		&& cluster_shared_fs_sharedfs_sync_drop_data(locator);
+}
+
 void
 cluster_smgr_unlink(RelFileLocatorBackend rlocator, ForkNumber forknum, bool isRedo)
 {
@@ -754,7 +773,7 @@ cluster_smgr_unlink(RelFileLocatorBackend rlocator, ForkNumber forknum, bool isR
 		if (!(cluster_shared_config && !isRedo && !IsBinaryUpgrade
 			  && !RelFileLocatorBackendIsTemp(rlocator)
 			  && cluster_smgr_unlink_committed_drop(rlocator.locator)))
-			for (f = 0; f <= MAX_FORKNUM; f++)
+			for (f = MAIN_FORKNUM; f <= MAX_FORKNUM; f++)
 				cluster_smgr_unlink_fork(rlocator, f, isRedo);
 
 		/* No backend handles remain, including the retained MAIN tombstone. */

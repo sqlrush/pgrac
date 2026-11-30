@@ -7400,7 +7400,16 @@ xact_redo_commit(XLogReaderState *record, xl_xact_parsed_commit *parsed,
 		XLogFlush(lsn);
 
 		/* Make sure files supposed to be dropped are dropped */
-		DropRelationFiles(parsed->xlocators, parsed->nrels, true);
+#ifdef USE_PGRAC_CLUSTER
+		if (cluster_shared_config && parsed->nspace_drops > 0 && parsed->nrels > 1 &&
+			cluster_cold_replay_window_active_v1())
+		{
+			if (!cluster_space_drop_replay_files_v1(record, xid, false))
+				elog(PANIC, "xact_redo: cold SPACE deletion refused");
+		}
+		else
+#endif
+			DropRelationFiles(parsed->xlocators, parsed->nrels, true);
 #ifdef USE_PGRAC_CLUSTER
 		if (cluster_shared_config && cluster_cold_replay_window_active_v1()
 			&& !cluster_space_drop_replay_finish_v1(record, xid))

@@ -277,6 +277,21 @@ class StorageProbeTests(unittest.TestCase):
             self.assertEqual(reader.returncode, 3, stdout + stderr)
             self.assertEqual(json.loads(stdout.splitlines()[-1])["status"], "INCOMPLETE")
 
+    def test_version_barrier_requires_a_separate_writer_field(self):
+        for case, update in (("cache-reader", "write"), ("rename-reader", "rename")):
+            with self.subTest(case=case):
+                self.run_case("write", "--sequence", "1")
+                reader = self.start(case, "--sequence", "1")
+                self.run_case(update, "--sequence", "2", "--writer", "1")
+                # One decimal field, padded at the former scanner's field boundary.
+                command = f"GO {TOKEN} {2:031d}1\n"
+                stdout, stderr = reader.communicate(command, timeout=5)
+                self.assertEqual(reader.returncode, 3, stdout + stderr)
+                events = [json.loads(line) for line in stdout.splitlines()]
+                self.assertEqual((events[-1]["syscall"], events[-1]["status"]),
+                                 ("barrier-token", "INCOMPLETE"))
+                self.assertFalse(any(event["status"] == "PASS" for event in events))
+
     def test_offset_is_not_misrepresented_for_data_operations(self):
         self.run_case("write", "--offset", "4096", rc=2)
         held = self.start("fcntl-hold", "--offset", "16", "--length", "16")

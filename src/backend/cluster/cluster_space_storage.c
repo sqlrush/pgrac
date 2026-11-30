@@ -37,7 +37,7 @@
 #include "cluster/cluster_write_fence.h"
 #include "cluster/storage/cluster_shared_fs.h"
 #include "cluster/storage/cluster_smgr.h"
-#include "cluster/storage/cluster_shared_fs.h"
+#include "cluster/storage/cluster_drop_witness.h"
 #include "miscadmin.h"
 #include "storage/bufmgr.h"
 #include "storage/buf_internals.h"
@@ -1346,6 +1346,24 @@ space_locator_compare(const void *a, const void *b)
 	return 0;
 }
 
+/* Prepare the execution list separately from the immutable COMMIT. smgropen
+ * returns the same handle for duplicate locators; native deletion closes
+ * each supplied handle. Both cold consumers must supply it exactly once. */
+RelFileLocator *
+cluster_space_drop_distinct_targets(const RelFileLocator *locators, int nrels, int *count)
+{
+	RelFileLocator *targets = palloc((Size)nrels * sizeof(*targets));
+	int distinct = 0;
+
+	memcpy(targets, locators, (Size)nrels * sizeof(*targets));
+	qsort(targets, nrels, sizeof(*targets), space_locator_compare);
+	for (int i = 0; i < nrels; i++)
+		if (distinct == 0 || !RelFileLocatorEquals(targets[i], targets[distinct - 1]))
+			targets[distinct++] = targets[i];
+	*count = distinct;
+	return targets;
+}
+
 ClusterSpaceDropState *
 cluster_space_drop_prepare(const RelFileLocator *locators, int count)
 {
@@ -1897,16 +1915,51 @@ space_drop_namespace(RelFileLocator locator, uint16 origin_thread, bool cold_for
 	return true;
 }
 
+/* Bind the file to the reopened record and independently captured namespace. */
 static bool
-space_drop_replay_commit(XLogReaderState *record, TransactionId xid, bool cold_foreign)
+space_drop_group_identity(XLogReaderState *record, const xl_xact_parsed_commit *parsed,
+						  bool cold_foreign, ClusterDropWitnessV1 *group)
+{
+	ClusterSpaceStructureChange first;
+	ClusterSpaceIdentityKey key;
+	const ClusterSharedFsOps *ops = cluster_shared_fs_get_active_ops();
+
+	if (ops == NULL || ops->id != CLUSTER_SHARED_FS_BACKEND_CLUSTER_FS
+		|| parsed->nspace_drops < 2 || parsed->nspace_drops > (uint32)parsed->nrels
+		|| !cluster_space_structure_wal_decode(parsed->space_drops,
+											  CLUSTER_SPACE_STRUCTURE_WAL_BYTES, &first)
+		|| !space_drop_namespace(first.identity.result.key.locator,
+								 record->cluster_expected_thread_id, cold_foreign, &key, NULL)
+		|| !space_identity_key_matches(&key, &first.identity.result.key)
+		|| record->system_identifier != key.system_identifier)
+		return false;
+	group->system_identifier = key.system_identifier;
+	group->database_incarnation = key.database_incarnation;
+	memcpy(group->storage_uuid, key.storage_uuid, sizeof(group->storage_uuid));
+	group->origin_thread = record->cluster_expected_thread_id;
+	group->read_rec_ptr = record->ReadRecPtr;
+	group->end_rec_ptr = record->EndRecPtr;
+	group->xid = XLogRecGetXid(record);
+	group->record_crc = record->record->header.xl_crc;
+	group->count = parsed->nspace_drops;
+	group->payload = (const uint8 *)parsed->space_drops;
+	return true;
+}
+
+static bool
+space_drop_replay_commit(XLogReaderState *record, TransactionId xid, bool cold_foreign,
+						 bool **witness_retired)
 {
 	ClusterSpaceDropState *state;
 	RelFileLocator *sorted;
 	xl_xact_parsed_commit parsed;
+	bool *retired = NULL;
 	int count;
 	uint32 consumed = 0;
 	bool cold = cluster_shared_config && cluster_cold_replay_window_active_v1();
 
+	if (witness_retired != NULL)
+		*witness_retired = NULL;
 	if (record == NULL || record->record == NULL || !RecoveryInProgress()
 		|| !TransactionIdIsNormal(xid) || XLogRecGetRmid(record) != RM_XACT_ID
 		|| (XLogRecGetInfo(record) & XLOG_XACT_OPMASK) != XLOG_XACT_COMMIT
@@ -1917,7 +1970,7 @@ space_drop_replay_commit(XLogReaderState *record, TransactionId xid, bool cold_f
 		return false;
 	count = parsed.nrels;
 	if (count == 0)
-		return parsed.nspace_drops == 0;
+		return !cold_foreign && parsed.nspace_drops == 0;
 	if ((cluster_recmerge_apply_foreign && !cold_foreign) || (cold_foreign && !cold)
 		|| (Size)count
 			   > (MaxAllocSize - sizeof(*state)) / (sizeof(*sorted) + sizeof(*state->entries)))
@@ -1926,6 +1979,21 @@ space_drop_replay_commit(XLogReaderState *record, TransactionId xid, bool cold_f
 	sorted = palloc((Size)count * sizeof(*sorted));
 	memcpy(sorted, parsed.xlocators, (Size)count * sizeof(*sorted));
 	qsort(sorted, count, sizeof(*sorted), space_locator_compare);
+	if (cold && parsed.nspace_drops > 1) {
+		ClusterDropWitnessV1 group;
+		int witness;
+
+		if (!space_drop_group_identity(record, &parsed, cold_foreign, &group))
+			goto refused;
+		retired = palloc0((Size)group.count * sizeof(*retired));
+		witness = cluster_drop_witness_probe(&group, retired);
+		if (witness < 0)
+			goto refused;
+		if (witness == 0) {
+			pfree(retired);
+			retired = NULL;
+		}
+	}
 	for (int i = 0; i < count; i++) {
 		ClusterSpaceIdentityKey expected;
 		ClusterSpaceStructureChange change;
@@ -1960,7 +2028,8 @@ space_drop_replay_commit(XLogReaderState *record, TransactionId xid, bool cold_f
 			ClusterSpaceColdSourceV1 source
 				= { record->cluster_expected_thread_id, record->EndRecPtr };
 
-			if (!cluster_space_recovery_cold_drop_already_v1(&expected, &input, &source))
+			if ((retired == NULL || !retired[consumed - 1])
+				&& !cluster_space_recovery_cold_drop_already_v1(&expected, &input, &source))
 				goto refused;
 			continue;
 		}
@@ -1982,6 +2051,10 @@ space_drop_replay_commit(XLogReaderState *record, TransactionId xid, bool cold_f
 	}
 	if (consumed != parsed.nspace_drops)
 		goto refused;
+	if (witness_retired != NULL)
+		*witness_retired = retired;
+	else if (retired != NULL)
+		pfree(retired);
 	pfree(sorted);
 	if (cold) {
 		/* The original COMMIT owner deletes only after every target has
@@ -2004,6 +2077,8 @@ space_drop_replay_commit(XLogReaderState *record, TransactionId xid, bool cold_f
 	cluster_space_drop_finish(state);
 	return true;
 refused:
+	if (retired != NULL)
+		pfree(retired);
 	pfree(sorted);
 	cluster_space_drop_finish(state);
 	return false;
@@ -2012,7 +2087,111 @@ refused:
 bool
 cluster_space_drop_replay_commit(XLogReaderState *record, TransactionId xid)
 {
-	return space_drop_replay_commit(record, xid, false);
+	return space_drop_replay_commit(record, xid, false, NULL);
+}
+
+/* The sorted execution list may also contain local md relations. Compact it
+ * only after the entire record and the witness agree on every shared target. */
+static bool
+space_drop_group_files(XLogReaderState *record, const xl_xact_parsed_commit *parsed,
+					   RelFileLocator *targets, int count, bool cold_foreign, const bool *retired)
+{
+	ClusterDropWitnessV1 group;
+	int pending = 0;
+	uint32 member = 0;
+
+	if (!space_drop_group_identity(record, parsed, cold_foreign, &group))
+		return false;
+	for (int i = 0; i < count; i++) {
+		if (cluster_smgr_which_for(targets[i], InvalidBackendId) == 1) {
+			ClusterSpaceStructureChange change;
+
+			if (member >= group.count
+				|| !cluster_space_structure_wal_decode(
+					group.payload + (Size)member * CLUSTER_SPACE_STRUCTURE_WAL_BYTES,
+					CLUSTER_SPACE_STRUCTURE_WAL_BYTES, &change)
+				|| !RelFileLocatorEquals(targets[i], change.identity.result.key.locator))
+				return false;
+			member++;
+			if (retired != NULL && retired[member - 1])
+				continue;
+		}
+		targets[pending++] = targets[i];
+	}
+	if (member != group.count || !cluster_cold_replay_window_active_v1()
+		|| (cold_foreign && !cluster_undo_recovery_cold_source_synced_v1(group.origin_thread - 1)))
+		return false;
+	if (pending > 0)
+		DropRelationFiles(targets, pending, SMGR_UNLINK_COLD_DROP);
+	/* A per-fork WARNING can leave an auxiliary file. Every original SPACE
+	 * must survive until all data forks and reserved MAIN names are durable. */
+	for (int i = 0; i < pending; i++)
+		if (cluster_smgr_which_for(targets[i], InvalidBackendId) == 1
+			&& !cluster_smgr_sync_cold_drop_data(targets[i]))
+			return false;
+	if (!cluster_cold_replay_window_active_v1()
+		|| (cold_foreign && !cluster_undo_recovery_cold_source_synced_v1(group.origin_thread - 1))
+		|| (retired == NULL && !cluster_drop_witness_publish(&group))
+		|| cluster_drop_witness_probe(&group, NULL) != 1)
+		return false;
+	for (int i = 0; i < pending; i++) {
+		RelFileLocatorBackend backend = {targets[i], InvalidBackendId};
+		ClusterSpaceIdentityKey expected;
+
+		if (cluster_smgr_which_for(targets[i], InvalidBackendId) != 1)
+			continue;
+		/* Publishing/probing and each preceding unlink can perform I/O.
+		 * Recheck the protected namespace and retained source at this unlink. */
+		if (!cluster_cold_replay_window_active_v1()
+			|| !space_drop_namespace(targets[i], group.origin_thread, cold_foreign, &expected, NULL)
+			|| expected.system_identifier != group.system_identifier
+			|| expected.database_incarnation != group.database_incarnation
+			|| memcmp(expected.storage_uuid, group.storage_uuid, sizeof(group.storage_uuid)) != 0
+			|| (cold_foreign && !cluster_undo_recovery_cold_source_synced_v1(group.origin_thread - 1)))
+			return false;
+		cluster_smgr_unlink(backend, SPACE_FORKNUM, true);
+	}
+	return true;
+}
+
+bool
+cluster_space_drop_replay_files_v1(XLogReaderState *record, TransactionId xid, bool cold_foreign)
+{
+	xl_xact_parsed_commit parsed;
+	RelFileLocator *targets;
+	bool *retired = NULL;
+	int count;
+	volatile bool ok = false;
+
+	if (!cluster_shared_config || !cluster_cold_replay_window_active_v1()
+		|| !space_drop_replay_commit(record, xid, cold_foreign, &retired))
+		return false;
+	if (!ParseCommitRecord(XLogRecGetInfo(record), (xl_xact_commit *)XLogRecGetData(record),
+							  XLogRecGetDataLen(record), &parsed) || parsed.nrels <= 0
+		|| (cold_foreign && !cluster_undo_recovery_cold_source_synced_v1(
+								record->cluster_expected_thread_id - 1))) {
+		if (retired != NULL)
+			pfree(retired);
+		return false;
+	}
+	targets = cluster_space_drop_distinct_targets(parsed.xlocators, parsed.nrels, &count);
+	PG_TRY();
+	{
+		if (parsed.nspace_drops > 1)
+			ok = space_drop_group_files(record, &parsed, targets, count, cold_foreign, retired);
+		else {
+			DropRelationFiles(targets, count, SMGR_UNLINK_REDO);
+			ok = true;
+		}
+	}
+	PG_FINALLY();
+	{
+		pfree(targets);
+		if (retired != NULL)
+			pfree(retired);
+	}
+	PG_END_TRY();
+	return ok;
 }
 
 /* A postcondition only. The caller already executed the qualified native
@@ -2162,6 +2341,7 @@ space_drop_replay_finish(XLogReaderState *record, TransactionId xid, bool cold_f
 	} ColdDropResult;
 	xl_xact_parsed_commit parsed;
 	const ClusterSharedFsOps *ops;
+	ClusterDropWitnessV1 group;
 	ColdDropResult *results;
 	RelFileLocator *sorted;
 	uint32 count = 0;
@@ -2174,6 +2354,10 @@ space_drop_replay_finish(XLogReaderState *record, TransactionId xid, bool cold_f
 		return false;
 	ops = cluster_shared_fs_get_active_ops();
 	if (ops == NULL || ops->id != CLUSTER_SHARED_FS_BACKEND_CLUSTER_FS)
+		return false;
+	/* Match the reserved MAIN inodes to this record before syncing any member. */
+	if (parsed.nspace_drops > 1 && (!space_drop_group_identity(record, &parsed, cold_foreign, &group)
+									|| cluster_drop_witness_probe(&group, NULL) != 1))
 		return false;
 	/* One bounded allocation, including the native sort view, is released on
  * every refusal and ERROR. The complete WAL payload is borrowed unchanged. */
@@ -2220,6 +2404,9 @@ space_drop_replay_finish(XLogReaderState *record, TransactionId xid, bool cold_f
 											   &results[i].source, cold_foreign))
 				goto done;
 		ok = space_drop_replay_verify(record, xid, cold_foreign);
+		if (ok && parsed.nspace_drops > 1)
+			ok = (!cold_foreign || cluster_undo_recovery_cold_source_synced_v1(group.origin_thread - 1))
+				 && cluster_drop_witness_retire(&group);
 	done:;
 	}
 	PG_FINALLY();
@@ -2240,59 +2427,27 @@ bool
 cluster_space_cold_drop_foreign_preflight_v1(XLogReaderState *record, TransactionId xid)
 {
 	return cluster_shared_config && cluster_cold_replay_window_active_v1()
-		   && space_drop_replay_commit(record, xid, true);
+		   && space_drop_replay_commit(record, xid, true, NULL);
 }
 
 bool
 cluster_space_cold_drop_foreign_v1(XLogReaderState *record, TransactionId xid)
 {
-	xl_xact_parsed_commit parsed;
-	RelFileLocator *targets;
-	uint32 count = 0;
 	uint16 origin;
-	volatile bool ok = false;
 
-	if (!cluster_shared_config || !cluster_cold_replay_window_active_v1() || !RecoveryInProgress()
-		|| record == NULL || record->record == NULL
+	if (record == NULL || record->record == NULL
 		|| (origin = record->cluster_expected_thread_id) == 0 || origin > 128
 		|| !cluster_undo_recovery_cold_origin_authorized_v1(origin - 1)
-		|| !space_drop_replay_commit(record, xid, true)
-		|| !ParseCommitRecord(XLogRecGetInfo(record), (xl_xact_commit *)XLogRecGetData(record),
-							  XLogRecGetDataLen(record), &parsed)
-		|| parsed.nrels <= 0)
+		|| !cluster_space_cold_drop_foreign_preflight_v1(record, xid))
 		return false;
-	/* The native pending-delete list can repeat a locator; its typed tail
-	 * proves distinct targets. Keep the original record for every check, but
-	 * never pass duplicate SMgrRelation handles to native close/unlink. The
-	 * complete preflight above bounds nrels before this private allocation. */
-	targets = palloc((Size)parsed.nrels * sizeof(*targets));
-	PG_TRY();
-	{
-		memcpy(targets, parsed.xlocators, (Size)parsed.nrels * sizeof(*targets));
-		qsort(targets, parsed.nrels, sizeof(*targets), space_locator_compare);
-		for (int i = 0; i < parsed.nrels; i++)
-			if (count == 0 || !RelFileLocatorEquals(targets[i], targets[count - 1]))
-				targets[count++] = targets[i];
-		/* Sync the actual retained source outside CF, then prove every target
-		 * again. A source/namespace/tombstone lost during that I/O cannot delete.
-		 * Never flush this foreign record through local XLogFlush or alter the
-		 * ambient replay flag to enter an otherwise forbidden native route. */
-		if (cluster_undo_recovery_cold_source_sync_v1(origin - 1)
-			&& cluster_undo_recovery_cold_source_synced_v1(origin - 1)
-			&& space_drop_replay_commit(record, xid, true) && cluster_cold_replay_window_active_v1()
-			&& cluster_undo_recovery_cold_source_synced_v1(origin - 1)) {
-			DropRelationFiles(targets, count, true);
-			ok = cluster_undo_recovery_cold_source_synced_v1(origin - 1)
-				 && space_drop_replay_finish(record, xid, true)
-				 && cluster_undo_recovery_cold_source_synced_v1(origin - 1);
-		}
-	}
-	PG_FINALLY();
-	{
-		pfree(targets);
-	}
-	PG_END_TRY();
-	return ok;
+	/* Sync the retained foreign source, then reprove the original record at
+	 * the file boundary before executing its distinct native DROP targets. */
+	return cluster_undo_recovery_cold_source_sync_v1(origin - 1)
+		   && cluster_undo_recovery_cold_source_synced_v1(origin - 1)
+		   && cluster_space_drop_replay_files_v1(record, xid, true)
+		   && cluster_undo_recovery_cold_source_synced_v1(origin - 1)
+		   && space_drop_replay_finish(record, xid, true)
+		   && cluster_undo_recovery_cold_source_synced_v1(origin - 1);
 }
 
 static bool

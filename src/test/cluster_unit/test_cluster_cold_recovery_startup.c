@@ -2576,7 +2576,7 @@ compound_fixture(ClusterColdRecordV1 *record, ClusterColdSpaceOpV1 *op)
 
 UT_TEST(test_compound_dispatch_binds_complete_drop_array)
 {
-	for (int fault = 0; fault < 9; fault++) {
+	for (int fault = 0; fault < 11; fault++) {
 		ClusterColdRecordV1 record;
 		ClusterColdSpaceOpV1 op;
 		ClusterColdTypedV1 *typed = compound_fixture(&record, &op);
@@ -2597,8 +2597,12 @@ UT_TEST(test_compound_dispatch_binds_complete_drop_array)
 			record.info |= XLR_CHECK_CONSISTENCY;
 		if (fault == 8)
 			side_fixture[1].operations[1].xact.cold_completion_effects = false;
-		UT_ASSERT_EQ(consume_control(typed, &record), fault == 0);
-		UT_ASSERT_EQ(control_calls, fault == 0 ? 1 : 0);
+		if (fault == 9)
+			side_fixture[1].operations[1].xact.relation_count++; /* Sealed native repeat. */
+		if (fault == 10)
+			side_fixture[1].operations[1].xact.relation_count = 0;
+		UT_ASSERT_EQ(consume_control(typed, &record), fault == 0 || fault == 9);
+		UT_ASSERT_EQ(control_calls, fault == 0 || fault == 9 ? 1 : 0);
 		cluster_cold_replay_window_leave_v1();
 		cluster_cold_typed_destroy_v1(&typed);
 	}

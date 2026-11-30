@@ -77,6 +77,7 @@ EXPECTED = collections.Counter({
     ('src/backend/access/heap/vacuumlazy.c', 'lazy_vacuum_heap_page', 'PageIsAllVisible'): 1,
     ('src/backend/access/heap/visibilitymap.c', 'visibilitymap_set_empty', 'PageIsAllVisible'): 1,
     ('src/backend/access/heap/visibilitymap.c', 'visibilitymap_set_locked', 'PageIsAllVisible'): 2,
+    ('src/backend/access/heap/visibilitymap.c', 'visibilitymap_validate_visible_record', 'PageIsAllVisible'): 1,
     ('src/backend/access/heap/visibilitymap.c', 'visibilitymap_read_begin', 'visibilitymap_get_status'): 1,
     ('src/backend/access/heap/visibilitymap.c', 'visibilitymap_read_begin', 'visibilitymap_get_status_pinned'): 1,
     ('src/backend/access/heap/visibilitymap.c', 'visibilitymap_read_snapshot_begin', 'visibilitymap_read_begin'): 2,
@@ -108,6 +109,8 @@ MACROS = {
 # These checks detect removal of existing source boundaries. They do not
 # replace the behavioral fixtures for grant, snapshot or cleanup semantics.
 BOUNDARIES = {
+    (VM, "visibilitymap_validate_visible_record"): [
+        ("!PageIsAllVisible(image.data)", 1)],
     (VM, "visibilitymap_read_begin"): [
         ("if (!cluster_pcm_is_active()) return false;", 1),
         ("ClusterLockBufferShareBarrierAware(*vmbuf)", 1)],
@@ -227,6 +230,8 @@ def run(root):
     bad = audit(changed)
     tests.append(("reject a rewritten original raw-bit macro", bool(bad), bad))
     mutations = [
+        (VM, "visibilitymap_validate_visible_record", "PageIsAllVisible(image.data)",
+         "PageIsAllVisible(other_page)", "WAL result image check"),
         (VM, "visibilitymap_read_begin", "cluster_pcm_is_active()", "true", "current authority gate"),
         (VM, "visibilitymap_read_begin", "ClusterLockBufferShareBarrierAware", "read_without_current", "current S acquisition"),
         (VM, "visibilitymap_read_snapshot_begin", "cluster_undo_horizon_read_admission_current", "skip_admission_check", "retained admission check"),

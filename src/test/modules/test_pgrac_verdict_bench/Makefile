@@ -13,6 +13,7 @@ PGFILEDESC = "test_pgrac_verdict_bench - own-xid verdict resolver micro-benchmar
 
 EXTENSION = test_pgrac_verdict_bench
 DATA = test_pgrac_verdict_bench--1.0.sql
+TAP_TESTS = 1
 
 ifdef USE_PGXS
 PG_CONFIG = pg_config

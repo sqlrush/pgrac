@@ -65,6 +65,8 @@ extern bool visibilitymap_heap_page_is_empty(Page page);
 extern bool visibilitymap_set_empty(Relation rel, BlockNumber heapBlk, Buffer heapBuf,
 								   Buffer vmBuf,
 								   const struct ClusterSpaceIdentityObservationV1 *observation);
+/* Check the VISIBLE block pair and applying result images before standby conflicts. */
+extern void visibilitymap_validate_visible_record(struct XLogReaderState *record);
 /* True only after exact shared VM replay; false selects native nonshared redo. */
 extern bool visibilitymap_set_versioned_redo(struct XLogReaderState *record,
 											RelFileLocator locator, BlockNumber heapBlk,

@@ -14,7 +14,7 @@ HEAP = "src/backend/access/heap/heapam.c"
 VAC = "src/backend/access/heap/vacuumlazy.c"
 APIS = ("visibilitymap_set", "visibilitymap_set_retry_aware", "visibilitymap_set_empty",
         "visibilitymap_set_locked", "visibilitymap_set_versioned_redo", "vm_image_versioned_redo",
-        "log_heap_visible")
+        "visibilitymap_validate_visible_record", "log_heap_visible")
 TOKEN = re.compile(r"\b(" + "|".join(APIS) + r")\b")
 CALL = re.compile(r"\b(" + "|".join(APIS) + r")\s*\(")
 DECLARATION = re.compile(r"(?m)^(?:extern|static)\s+(?:void|bool|XLogRecPtr)\s+(?:"
@@ -24,6 +24,8 @@ EXPECTED = collections.Counter({
     (VM, "visibilitymap_set_retry_aware", "visibilitymap_set_locked"): 1,
     (VM, "visibilitymap_set_empty", "visibilitymap_set_locked"): 1,
     (VM, "visibilitymap_set_locked", "log_heap_visible"): 1,
+    (HEAP, "heap_xlog_visible", "visibilitymap_validate_visible_record"): 1,
+    (VM, "visibilitymap_set_versioned_redo", "visibilitymap_validate_visible_record"): 1,
     (VM, "visibilitymap_set_versioned_redo", "vm_image_versioned_redo"): 1,
     (VM, "visibilitymap_clear_redo", "vm_image_versioned_redo"): 1,
     (HEAP, "heap_multi_insert", "visibilitymap_set"): 1,
@@ -98,8 +100,11 @@ def audit(sources):
         "visibilitymap_set_empty": ["ClusterBufferCaptureMutationContext", "visibilitymap_heap_page_is_empty",
                                     "cluster_space_relation_identity_current_v1", "vm_redo_page_valid",
                                     "cluster_space_buffer_version_component"],
-        "visibilitymap_set_versioned_redo": ["XLOG_HEAP2_VISIBLE", "SizeOfHeapVisible",
-                                             "XLogRecGetRmid", "vm_image_versioned_redo"],
+        "visibilitymap_validate_visible_record": ["XLOG_HEAP2_VISIBLE", "SizeOfHeapVisible",
+                                                  "XLogRecGetRmid", "XLogRecBlockImageApply",
+                                                  "vm_restore_result_image", "RestoreBlockImage",
+                                                  "PageIsAllVisible"],
+        "visibilitymap_set_versioned_redo": ["visibilitymap_validate_visible_record", "vm_image_versioned_redo"],
         "visibilitymap_read_qualified_begin": ["PGRAC_VM_QUALIFIED_CATALOG_VERSION",
                                               "GetControlFileCatalogVersion", "visibilitymap_read_snapshot_begin"],
     }
@@ -143,7 +148,9 @@ def run(root):
         tests.append(("reject removed shared gate in " + name,
                       "unguarded setter: " + name in found, found))
     for owner, token in [("visibilitymap_set_empty", "ClusterBufferCaptureMutationContext"),
-                         ("visibilitymap_set_versioned_redo", "XLOG_HEAP2_VISIBLE"),
+                         ("visibilitymap_validate_visible_record", "XLOG_HEAP2_VISIBLE"),
+                         ("visibilitymap_validate_visible_record", "vm_restore_result_image"),
+                         ("visibilitymap_validate_visible_record", "PageIsAllVisible"),
                          ("visibilitymap_read_qualified_begin", "GetControlFileCatalogVersion")]:
         changed = dict(source)
         found = bodies(source[VM]).get(owner)

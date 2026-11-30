@@ -22,6 +22,8 @@
 #include "catalog/pg_tablespace_d.h"
 #include "catalog/storage.h"
 #include "catalog/storage_xlog.h"
+#include "cluster/cluster_adg_xlog.h"
+#include "cluster/cluster_backup.h"
 #include "cluster/cluster_guc.h"
 #include "cluster/cluster_inject.h"
 #include "cluster/cluster_cold_recovery.h"
@@ -39,6 +41,7 @@
 #include "cluster/cluster_xnode_profile.h"
 #include "cluster/storage/cluster_smgr.h"
 #include "cluster/storage/cluster_shared_fs.h"
+#include "cluster/storage/cluster_drop_witness.h"
 #include "miscadmin.h"
 #include "replication/origin.h"
 #include "storage/bufmgr.h"
@@ -238,9 +241,23 @@ static unsigned final_sync_calls;
 static unsigned final_sync_fault;
 static bool final_shared_backend = true;
 static bool drop_group_fixture;
+enum {
+	GROUP_OK,
+	GROUP_SECOND_SPACE_REMAINS,
+	GROUP_SECOND_RESULT_SYNC_FAILS,
+	GROUP_FIRST_SPACE_REAPPEARS,
+	GROUP_SECOND_DATA_SYNC_FAILS,
+	GROUP_WITNESS_PUBLISH_FAILS,
+	GROUP_WITNESS_RETIRE_FAILS,
+	GROUP_SOURCE_LOST_AFTER_PROBE,
+	GROUP_SOURCE_LOST_AFTER_FIRST_UNLINK
+};
 static unsigned drop_group_fault;
 static unsigned drop_open_target;
 static bool drop_first_changed;
+static bool group_witness_active;
+static unsigned group_data_syncs, group_space_unlinks, group_space_mask;
+static uint8 group_witness_payload[2 * CLUSTER_SPACE_STRUCTURE_WAL_BYTES];
 static bool foreign_drop_fixture, foreign_drop_authorized, foreign_drop_synced;
 static unsigned foreign_source_syncs, foreign_source_fault, foreign_proof_refuse_at;
 static bool foreign_second_local, foreign_lose_after_delete, foreign_lose_after_proof;
@@ -311,9 +328,9 @@ cluster_shared_fs_sharedfs_sync_drop_result(RelFileLocator target)
 	UT_ASSERT(post_drop_reads > 0 && cold_commit_window);
 	final_sync_calls++;
 	if (drop_group_fixture && target.relNumber == locator.relNumber + 1) {
-		if (drop_group_fault == 2)
+		if (drop_group_fault == GROUP_SECOND_RESULT_SYNC_FAILS)
 			return false;
-		if (drop_group_fault == 3)
+		if (drop_group_fault == GROUP_FIRST_SPACE_REAPPEARS)
 			drop_first_changed = true;
 	}
 	if (final_sync_fault == 6)
@@ -385,8 +402,7 @@ cluster_space_recovery_cold_drop_already_v1(const ClusterSpaceIdentityKey *key,
 											const ClusterSpaceColdSourceV1 *source)
 {
 	ClusterSpaceStructureChange drop;
-	unsigned target
-		= foreign_drop_fixture ? cold_drop_checks % (drop_group_fixture ? 2 : 1) : cold_drop_checks;
+	unsigned target = cold_drop_checks % ((drop_group_fixture || cold_drop_second_refused) ? 2 : 1);
 	UT_ASSERT(key->locator.spcOid == locator.spcOid && key->locator.dbOid == locator.dbOid
 			  && key->locator.relNumber == locator.relNumber + target);
 	UT_ASSERT_EQ(key->database_incarnation, 2);
@@ -425,8 +441,8 @@ TimestampTz replorigin_session_origin_timestamp;
 /* The two real native commit critical-region fragments below retain their
  * WAL/decision/checkpoint ordering. Profiling and unrelated observers are
  * boundaries; the SPACE owner is the real linked product implementation. */
-#define cluster_xp_begin(scope, bucket) ((void)0)
-#define cluster_xp_end(scope) ((void)0)
+#define cluster_xp_begin(scope, bucket) ((void)(scope))
+#define cluster_xp_end(scope) ((void)(scope))
 void
 cluster_backup_pending_commit_exit(void)
 {}
@@ -767,7 +783,7 @@ smgrexists(SMgrRelation rel, ForkNumber forknum)
 		if (post_drop_throw)
 			elog(ERROR, "injected post-unlink read failure");
 		if (forknum == SPACE_FORKNUM
-			&& ((drop_group_fault == 1 && drop_open_target == 1)
+			&& ((group_space_mask & (1U << drop_open_target))
 				|| (drop_first_changed && drop_open_target == 0)))
 			return true;
 		return (post_drop_forks & (1U << forknum)) != 0;
@@ -1340,9 +1356,9 @@ hash_seq_search(HASH_SEQ_STATUS *status)
 	abort();
 }
 void
-smgrdounlinkall(SMgrRelation *rels, int count, bool redo)
+smgrdounlinkall(SMgrRelation *rels, int count, SmgrUnlinkMode mode)
 {
-	if (count != 1 || rels[0] != &storage || redo || !delete_registered)
+	if (count != 1 || rels[0] != &storage || mode != SMGR_UNLINK_NORMAL || !delete_registered)
 		abort();
 	if (abort_writeback_watch)
 		UT_ASSERT_EQ(abort_writeback_calls, 1);
@@ -1767,6 +1783,8 @@ reset(void)
 	final_sync_calls = final_sync_fault = 0;
 	drop_group_fixture = drop_first_changed = false;
 	drop_group_fault = drop_open_target = 0;
+	group_witness_active = false;
+	group_data_syncs = group_space_unlinks = group_space_mask = 0;
 	foreign_drop_fixture = foreign_drop_authorized = foreign_drop_synced = false;
 	foreign_source_syncs = foreign_source_fault = foreign_proof_refuse_at = 0;
 	foreign_second_local = foreign_lose_after_delete = foreign_lose_after_proof = false;
@@ -4506,6 +4524,7 @@ drop_replay_record(XLogReaderState *reader, DecodedXLogRecord *decoded)
 	decoded->header.xl_rmid = RM_XACT_ID;
 	decoded->header.xl_info = wal_info;
 	decoded->header.xl_xid = 501;
+	decoded->header.xl_crc = UINT32_C(0x3cc5d00d);
 	decoded->main_data = (char *)commit_bytes;
 	decoded->main_data_len = commit_len;
 	decoded->max_block_id = -1;
@@ -4526,11 +4545,19 @@ native_commit_redo_prefix(XLogReaderState *record, xl_xact_parsed_commit *parsed
 }
 
 void
-DropRelationFiles(RelFileLocator *locators, int nlocators, bool isRedo)
+DropRelationFiles(RelFileLocator *locators, int nlocators, SmgrUnlinkMode mode)
 {
-	UT_ASSERT(drop_verify_fixture && isRedo);
+	UT_ASSERT(drop_verify_fixture);
+	UT_ASSERT_EQ(mode, drop_group_fixture ? SMGR_UNLINK_COLD_DROP : SMGR_UNLINK_REDO);
 	UT_ASSERT_EQ(nlocators, drop_group_fixture ? 2 : 1);
 	UT_ASSERT(RelFileLocatorEquals(locators[0], locator));
+	if (drop_group_fixture) {
+		RelFileLocator second = locator;
+
+		second.relNumber++;
+		UT_ASSERT(RelFileLocatorEquals(locators[1], second));
+		group_space_mask = 3; /* Both SPACE forks survive native data cleanup. */
+	}
 	UT_ASSERT_EQ(flush_calls, foreign_drop_fixture ? 0 : 1);
 	if (foreign_drop_fixture) {
 		UT_ASSERT(foreign_drop_authorized && foreign_drop_synced);
@@ -4544,6 +4571,93 @@ DropRelationFiles(RelFileLocator *locators, int nlocators, bool isRedo)
 		have_ref = false;
 	if (foreign_lose_after_delete)
 		foreign_drop_authorized = false;
+}
+
+bool
+cluster_smgr_sync_cold_drop_data(RelFileLocator target)
+{
+	RelFileLocator expected = locator;
+
+	expected.relNumber += group_data_syncs;
+	UT_ASSERT(drop_group_fixture && post_drop_calls == 1 && group_data_syncs < 2);
+	UT_ASSERT(RelFileLocatorEquals(expected, target));
+	UT_ASSERT_EQ(group_space_mask, 3);
+	UT_ASSERT(!group_witness_active);
+	group_data_syncs++;
+	return !(drop_group_fault == GROUP_SECOND_DATA_SYNC_FAILS && group_data_syncs == 2);
+}
+
+static bool
+group_witness_matches(const ClusterDropWitnessV1 *group)
+{
+	return group->system_identifier == 1 && group->database_incarnation == 2
+		&& memcmp(group->storage_uuid, ref.claim.identity.storage_uuid, 16) == 0
+		&& group->origin_thread == (foreign_drop_fixture ? 2 : 1)
+		&& group->read_rec_ptr == UINT64_C(0x10000200)
+		&& group->end_rec_ptr == UINT64_C(0x10000300) && group->xid == 501
+		&& group->record_crc == UINT32_C(0x3cc5d00d)
+		&& group->count == 2 && group->payload != NULL;
+}
+
+int
+cluster_drop_witness_probe(const ClusterDropWitnessV1 *group, bool *retired)
+{
+	if (!group_witness_active)
+		return 0;
+	if (!group_witness_matches(group)
+		|| memcmp(group_witness_payload, group->payload, sizeof(group_witness_payload)) != 0)
+		return -1;
+	if (retired != NULL)
+		for (unsigned i = 0; i < 2; i++)
+			retired[i] = (group_space_mask & (1U << i)) == 0;
+	if (drop_group_fault == GROUP_SOURCE_LOST_AFTER_PROBE && group_space_unlinks == 0)
+		foreign_drop_authorized = false;
+	return 1;
+}
+
+bool
+cluster_drop_witness_publish(const ClusterDropWitnessV1 *group)
+{
+	xl_xact_parsed_commit parsed;
+
+	UT_ASSERT(!group_witness_active && group_data_syncs == 2 && group_space_mask == 3);
+	UT_ASSERT_EQ(cold_drop_checks, 4);
+	UT_ASSERT(group_witness_matches(group));
+	UT_ASSERT(ParseCommitRecord(wal_info, (xl_xact_commit *)commit_bytes, commit_len, &parsed));
+	UT_ASSERT_EQ(parsed.nspace_drops, 2);
+	UT_ASSERT(memcmp(group->payload, parsed.space_drops, sizeof(group_witness_payload)) == 0);
+	if (drop_group_fault == GROUP_WITNESS_PUBLISH_FAILS)
+		return false;
+	memcpy(group_witness_payload, group->payload, sizeof(group_witness_payload));
+	group_witness_active = true;
+	return true;
+}
+
+void
+cluster_smgr_unlink(RelFileLocatorBackend target, ForkNumber forknum, bool is_redo)
+{
+	RelFileLocator expected = locator;
+
+	expected.relNumber += group_space_unlinks;
+	UT_ASSERT(group_witness_active && group_space_unlinks < 2);
+	UT_ASSERT(RelFileLocatorEquals(target.locator, expected));
+	UT_ASSERT(is_redo && forknum == SPACE_FORKNUM && target.backend == InvalidBackendId);
+	if (!(drop_group_fault == GROUP_SECOND_SPACE_REMAINS && group_space_unlinks == 1))
+		group_space_mask &= ~(1U << group_space_unlinks);
+	group_space_unlinks++;
+	if (drop_group_fault == GROUP_SOURCE_LOST_AFTER_FIRST_UNLINK && group_space_unlinks == 1)
+		foreign_drop_authorized = false;
+}
+
+bool
+cluster_drop_witness_retire(const ClusterDropWitnessV1 *group)
+{
+	UT_ASSERT_EQ(cluster_drop_witness_probe(group, NULL), 1);
+	UT_ASSERT(group_space_mask == 0 && !drop_first_changed && final_sync_calls == 2);
+	if (drop_group_fault == GROUP_WITNESS_RETIRE_FAILS)
+		return false;
+	group_witness_active = false;
+	return true;
 }
 
 static void
@@ -5175,9 +5289,26 @@ cold_drop_add_second(DecodedXLogRecord *decoded)
 	decoded->main_data_len = commit_len;
 }
 
+static void
+check_group_retirement(unsigned fault)
+{
+	UT_ASSERT_EQ(post_drop_calls, 1);
+	UT_ASSERT_EQ(group_data_syncs, 2);
+	if (fault == GROUP_SECOND_DATA_SYNC_FAILS || fault == GROUP_WITNESS_PUBLISH_FAILS) {
+		UT_ASSERT(!group_witness_active);
+		UT_ASSERT_EQ(group_space_unlinks + final_sync_calls, 0);
+		UT_ASSERT_EQ(group_space_mask, 3);
+	} else {
+		UT_ASSERT_EQ(group_witness_active, fault != GROUP_OK);
+		UT_ASSERT_EQ(group_space_unlinks, 2);
+		UT_ASSERT_EQ(group_space_mask, fault == GROUP_SECOND_SPACE_REMAINS ? 2 : 0);
+		UT_ASSERT_EQ(final_sync_calls, fault == GROUP_SECOND_SPACE_REMAINS ? 0 : 2);
+	}
+}
+
 UT_TEST(test_cold_native_drop_sync_checks_entire_group_before_and_after)
 {
-	for (unsigned fault = 0; fault <= 3; fault++) {
+	for (unsigned fault = GROUP_OK; fault <= GROUP_WITNESS_RETIRE_FAILS; fault++) {
 		XLogReaderState reader;
 		DecodedXLogRecord decoded;
 		Relation rel = drop_replay_record(&reader, &decoded);
@@ -5204,8 +5335,7 @@ UT_TEST(test_cold_native_drop_sync_checks_entire_group_before_and_after)
 		PG_END_TRY();
 		expecting_error = false;
 		UT_ASSERT_EQ(caught, fault != 0);
-		UT_ASSERT_EQ(final_sync_calls, fault == 1 ? 0 : 2);
-		UT_ASSERT_EQ(post_drop_calls, 1);
+		check_group_retirement(fault);
 		UT_ASSERT(!pinned && !locked);
 		FreeFakeRelcacheEntry(rel);
 	}
@@ -5259,7 +5389,8 @@ UT_TEST(test_cold_native_drop_sync_rejects_changed_complete_record)
 		UT_ASSERT(caught);
 		UT_ASSERT_EQ(reported_level, PANIC);
 		UT_ASSERT_EQ(final_sync_calls, 0);
-		UT_ASSERT_EQ(post_drop_calls, 1);
+		UT_ASSERT_EQ(post_drop_calls + group_data_syncs + group_space_unlinks, 0);
+		UT_ASSERT(!group_witness_active);
 		UT_ASSERT(!pinned && !locked);
 		FreeFakeRelcacheEntry(rel);
 	}
@@ -5370,7 +5501,7 @@ UT_TEST(test_cold_foreign_drop_preflight_proves_whole_group_without_mutation)
 
 UT_TEST(test_cold_foreign_drop_checks_all_targets_before_and_after_sync)
 {
-	for (unsigned fault = 0; fault < 4; fault++) {
+	for (unsigned fault = GROUP_OK; fault <= GROUP_WITNESS_RETIRE_FAILS; fault++) {
 		XLogReaderState reader;
 		DecodedXLogRecord decoded;
 		Relation rel = cold_foreign_drop_record(&reader, &decoded, true);
@@ -5378,38 +5509,72 @@ UT_TEST(test_cold_foreign_drop_checks_all_targets_before_and_after_sync)
 		drop_group_fault = fault;
 		UT_ASSERT_EQ(cluster_space_cold_drop_foreign_v1(&reader, 501), fault == 0);
 		UT_ASSERT_EQ(cold_drop_checks, 4);
-		UT_ASSERT_EQ(post_drop_calls, 1);
-		UT_ASSERT_EQ(final_sync_calls, fault == 1 ? 0 : 2);
+		check_group_retirement(fault);
 		UT_ASSERT_EQ(flush_calls, 0);
 		FreeFakeRelcacheEntry(rel);
 	}
 }
 
-UT_TEST(test_cold_foreign_drop_deduplicates_execution_not_original_record)
+UT_TEST(test_cold_foreign_drop_rechecks_source_at_each_space_unlink)
 {
-	XLogReaderState reader;
-	DecodedXLogRecord decoded;
-	Relation rel = cold_foreign_drop_record(&reader, &decoded, true);
-	xl_xact_parsed_commit parsed;
-	uint8 saved[sizeof(commit_bytes)];
-	uint32 one = 1;
+	for (unsigned unlinked = 0; unlinked <= 1; unlinked++) {
+		XLogReaderState reader;
+		DecodedXLogRecord decoded;
+		Relation rel = cold_foreign_drop_record(&reader, &decoded, true);
+		xl_xact_parsed_commit parsed;
 
-	UT_ASSERT(ParseCommitRecord(wal_info, (xl_xact_commit *)commit_bytes, commit_len, &parsed));
-	parsed.xlocators[1] = parsed.xlocators[0];
-	memcpy((char *)parsed.space_drops - sizeof(one), &one, sizeof(one));
-	commit_len -= CLUSTER_SPACE_STRUCTURE_WAL_BYTES;
-	decoded.main_data_len = commit_len;
-	drop_group_fixture = false;
-	memcpy(saved, commit_bytes, commit_len);
-	UT_ASSERT(cluster_space_cold_drop_foreign_v1(&reader, 501));
-	UT_ASSERT_EQ(cold_drop_checks, 2);
-	UT_ASSERT_EQ(post_drop_calls, 1);
-	UT_ASSERT_EQ(final_sync_calls, 1);
-	UT_ASSERT(memcmp(saved, commit_bytes, commit_len) == 0);
-	UT_ASSERT(ParseCommitRecord(wal_info, (xl_xact_commit *)commit_bytes, commit_len, &parsed));
-	UT_ASSERT_EQ(parsed.nrels, 2);
-	UT_ASSERT_EQ(parsed.nspace_drops, 1);
-	FreeFakeRelcacheEntry(rel);
+		drop_group_fault = unlinked == 0 ? GROUP_SOURCE_LOST_AFTER_PROBE
+										 : GROUP_SOURCE_LOST_AFTER_FIRST_UNLINK;
+		UT_ASSERT(!cluster_space_cold_drop_foreign_v1(&reader, 501));
+		UT_ASSERT(!foreign_drop_authorized && group_witness_active);
+		UT_ASSERT(ParseCommitRecord(wal_info, (xl_xact_commit *)commit_bytes, commit_len, &parsed));
+		UT_ASSERT_EQ(parsed.nspace_drops, 2);
+		UT_ASSERT(memcmp(group_witness_payload, parsed.space_drops, sizeof(group_witness_payload)) == 0);
+		UT_ASSERT_EQ(group_data_syncs, 2);
+		UT_ASSERT_EQ(group_space_unlinks, unlinked);
+		UT_ASSERT_EQ(group_space_mask, unlinked == 0 ? 3 : 2);
+		UT_ASSERT_EQ(final_sync_calls, 0);
+		FreeFakeRelcacheEntry(rel);
+	}
+}
+
+UT_TEST(test_cold_drop_deduplicates_execution_not_original_record)
+{
+	for (int foreign = 0; foreign <= 1; foreign++) {
+		XLogReaderState reader;
+		DecodedXLogRecord decoded;
+		Relation rel = drop_replay_record(&reader, &decoded);
+		xl_xact_parsed_commit parsed;
+		uint8 saved[sizeof(commit_bytes)];
+		uint32 one = 1;
+
+		cold_drop_add_second(&decoded);
+		cold_commit_window = cold_drop_proven = drop_verify_fixture = true;
+		foreign_drop_fixture = foreign_drop_authorized = cluster_recmerge_apply_foreign = foreign;
+		reader.cluster_expected_thread_id = foreign ? 2 : 1;
+		post_drop_forks = 1U << MAIN_FORKNUM;
+		main_blocks = 0;
+		UT_ASSERT(ParseCommitRecord(wal_info, (xl_xact_commit *)commit_bytes, commit_len, &parsed));
+		parsed.xlocators[1] = parsed.xlocators[0];
+		memcpy((char *)parsed.space_drops - sizeof(one), &one, sizeof(one));
+		commit_len -= CLUSTER_SPACE_STRUCTURE_WAL_BYTES;
+		decoded.main_data_len = commit_len;
+		memcpy(saved, commit_bytes, commit_len);
+		UT_ASSERT(ParseCommitRecord(wal_info, (xl_xact_commit *)commit_bytes, commit_len, &parsed));
+		if (foreign)
+			UT_ASSERT(cluster_space_cold_drop_foreign_v1(&reader, 501));
+		else {
+			native_commit_redo_prefix(&reader, &parsed, 501);
+			native_commit_redo_drop(&reader, &parsed, 501);
+		}
+		UT_ASSERT_EQ(cold_drop_checks, 2);
+		UT_ASSERT_EQ(post_drop_calls, 1);
+		UT_ASSERT_EQ(final_sync_calls, 1);
+		UT_ASSERT(memcmp(saved, commit_bytes, commit_len) == 0);
+		UT_ASSERT_EQ(parsed.nrels, 2);
+		UT_ASSERT_EQ(parsed.nspace_drops, 1);
+		FreeFakeRelcacheEntry(rel);
+	}
 }
 
 UT_TEST(test_cold_foreign_drop_requires_active_exact_cold_source)
@@ -6035,7 +6200,7 @@ int
 main(void)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
-	UT_PLAN(123);
+	UT_PLAN(124);
 	UT_RUN(test_original_space_step_orders_complete_install_before_commit);
 	UT_RUN(test_original_foreign_space_refusal_never_runs_commit_early);
 	UT_RUN(test_original_foreign_final_uses_exact_scope_without_reinstall);
@@ -6043,7 +6208,8 @@ main(void)
 	UT_RUN(test_cold_foreign_drop_executes_exact_source_without_local_flush);
 	UT_RUN(test_cold_foreign_drop_preflight_proves_whole_group_without_mutation);
 	UT_RUN(test_cold_foreign_drop_checks_all_targets_before_and_after_sync);
-	UT_RUN(test_cold_foreign_drop_deduplicates_execution_not_original_record);
+	UT_RUN(test_cold_foreign_drop_rechecks_source_at_each_space_unlink);
+	UT_RUN(test_cold_drop_deduplicates_execution_not_original_record);
 	UT_RUN(test_cold_foreign_drop_requires_active_exact_cold_source);
 	UT_RUN(test_cold_foreign_drop_keeps_native_foreign_refusal);
 	UT_RUN(test_cold_foreign_drop_refuses_partial_or_mixed_target_proof);

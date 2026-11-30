@@ -217,6 +217,7 @@ typedef struct ColdComponent {
  * start are the SPACE owner's inputs and keep a copy of their payload.
  */
 typedef struct ColdSpaceOp {
+	uint32 record_drop_count; /* distinct typed targets in the selected COMMIT */
 	void *payload;
 	uint32 payload_length;
 	uint32 record;
@@ -538,6 +539,9 @@ plan_valid(const ClusterColdPlanV1 *plan)
 {
 	return plan != NULL && plan->magic == CLUSTER_COLD_PLAN_MAGIC;
 }
+
+extern void cold_space_input_of(const ClusterColdPlanV1 *plan, const ColdSpaceOp *op,
+	ClusterColdSpaceInputV1 *out);
 
 /* cluster_cold_recovery_plan_store.c */
 extern bool cold_plan_reserve(ClusterColdPlanV1 *plan, Size bytes);

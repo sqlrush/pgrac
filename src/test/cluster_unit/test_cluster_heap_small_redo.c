@@ -28,6 +28,7 @@
 #include "cluster/cluster_guc.h"
 #include "cluster/cluster_itl.h"
 #include "cluster/cluster_uba.h"
+#include "cluster/storage/cluster_smgr.h"
 #include "storage/bufmgr.h"
 #include "storage/freespace.h"
 #include "storage/standby.h"
@@ -41,7 +42,7 @@ Block *LocalBufferBlockPointers;
 bool cluster_recmerge_window_active, cluster_recmerge_apply_foreign;
 HotStandbyState standbyState = STANDBY_DISABLED;
 uint64 cluster_recmerge_window_scn, cluster_recmerge_window_own_lsn;
-static PGAlignedBlock native_pages[2], detached_page, original, main_data;
+static PGAlignedBlock native_pages[2], detached_page, original, main_data, vm_result;
 #define native_page (native_pages[0])
 static XLogReaderState reader;
 static DecodedXLogRecord *decoded;
@@ -238,12 +239,25 @@ XLogRecGetBlockTagExtended(XLogReaderState *record, uint8 id, RelFileLocator *lo
 bool
 RestoreBlockImage(XLogReaderState *record, uint8 id, char *page)
 {
-	(void)record;
-	(void)id;
-	(void)page;
-	abort();
+	const DecodedBkpBlock *block;
+
+	if (record != &reader || id != 0 || !XLogRecHasBlockImage(record, id))
+		abort();
+	block = XLogRecGetBlock(record, id);
+	if (block->bkp_image != vm_result.data || block->bimg_len != BLCKSZ)
+		return false;
+	memcpy(page, block->bkp_image, BLCKSZ);
+	return true;
 }
 
+int
+cluster_smgr_which_for(RelFileLocator locator, BackendId backend)
+{
+	UT_ASSERT(locator.relNumber == 900 && backend == InvalidBackendId);
+	return cluster_shared_config ? 1 : 0;
+}
+
+#include "test_cluster_heap_visible_preflight.inc"
 #include "test_cluster_heap_small_scn.inc"
 #include "test_cluster_heap_small_native.inc"
 static void page_verify_redirects(Page page);
@@ -1022,6 +1036,16 @@ reset_visible(bool versioned, uint8 flags)
 	decoded->blocks[0].forknum = VISIBILITYMAP_FORKNUM;
 	decoded->blocks[0].blkno = 0;
 	decoded->has_page_version_edge = versioned;
+	if (versioned) {
+		PageInit(vm_result.data, BLCKSZ, 0);
+		((PageHeader) vm_result.data)->pd_block_scn = 101;
+		decoded->page_version_edge.result_token = 101;
+		PageGetContents(vm_result.data)[HEAPBLK_TO_MAPBYTE(block_number + 1)] =
+			flags << HEAPBLK_TO_OFFSET(block_number + 1);
+		decoded->blocks[0].has_image = decoded->blocks[0].apply_image = true;
+		decoded->blocks[0].bkp_image = vm_result.data;
+		decoded->blocks[0].bimg_len = BLCKSZ;
+	}
 	memset(&rec, 0, sizeof(rec));
 	rec.flags = flags;
 	memcpy(main_data.data, &rec, SizeOfHeapVisible);

@@ -411,6 +411,12 @@ typedef struct ClusterColdSpaceInputV1 {
 	XLogRecPtr end_rec_ptr;
 	const void *payload;
 	uint32 payload_length;
+	/* Complete typed tombstone array of this original multi-target COMMIT.
+	 * Borrows plan-owned bytes for both pass-1 checking and pass-2 replay. */
+	const uint8 *record_drops;
+	uint32 record_drop_count;
+	uint32 record_crc;
+	TransactionId xid;
 } ClusterColdSpaceInputV1;
 
 extern uint32 cluster_cold_plan_space_relation_count_v1(const ClusterColdPlanV1 *plan);
@@ -1674,7 +1680,11 @@ extern bool cluster_cold_typed_space_abort_final_v1(const ClusterColdTypedV1 *ty
 													uint32 relation, bool *aborted);
 
 extern bool cluster_cold_space_owner_v1(void);
-extern bool cluster_cold_typed_space_install_v1(const ClusterColdTypedV1 *typed, uint32 relation,
+extern bool cluster_cold_typed_space_check_v1(void *arg, const RelFileLocator *locator,
+											  const ClusterColdSpaceInputV1 *inputs, uint32 count,
+											  uint32 *order);
+extern bool cluster_cold_typed_space_install_v1(ClusterColdTypedV1 *typed, struct ClusterRecoveryFencePlan *fence,
+												uint32 relation,
 												uint32 through, bool step);
 
 /*

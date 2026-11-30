@@ -308,15 +308,171 @@ UT_TEST(test_refused_assembly_allows_reentry_without_another_publication)
 	UT_ASSERT_EQ(registered[1], 1);
 }
 
+/* Change the registered result, then use normal FPI assembly and decoding
+ * so the damaged publication is well framed and has a valid record CRC. */
+static void
+check_visible_image_refusal(bool heap_image, uint8 missing_bit)
+{
+	heap_replay_prepare(8, false, 0);
+	if (heap_image)
+		PageClearAllVisible(images[1].data);
+	else
+		PageGetContents(images[0].data)[0] &= ~missing_bit;
+	assembly_register_captured();
+	assembly_emit(true, 0);
+	UT_ASSERT(replay_read_raw(0));
+	UT_ASSERT(XLogRecBlockImageApply(replay_reader, 0));
+	UT_ASSERT(XLogRecBlockImageApply(replay_reader, 1));
+
+	for (unsigned cut = 0; cut < 4; cut++) {
+		PGAlignedBlock saved[2];
+		unsigned prior_dirty[2];
+		volatile bool caught = false;
+
+		heap_replay_restore_pages(cut);
+		memcpy(saved, pages, sizeof(saved));
+		prior_dirty[0] = dirty[0];
+		prior_dirty[1] = dirty[1];
+		standbyState = STANDBY_SNAPSHOT_READY;
+		expecting_error = true;
+		if (setjmp(error_jump) == 0)
+			heap_replay_apply();
+		else
+			caught = true;
+		expecting_error = false;
+		standbyState = STANDBY_DISABLED;
+		cluster_page_cold_redo_abort_v1();
+
+		UT_ASSERT(caught);
+		UT_ASSERT_EQ(assertion_failures, 0);
+		UT_ASSERT_EQ(heap_replay_failures, 0);
+		UT_ASSERT_EQ(standby_conflicts, 0);
+		UT_ASSERT_EQ(heap_replay_reads[0], 0);
+		UT_ASSERT_EQ(heap_replay_reads[1], 0);
+		UT_ASSERT_EQ(heap_replay_fsm, 0);
+		UT_ASSERT_EQ(dirty[0], prior_dirty[0]);
+		UT_ASSERT_EQ(dirty[1], prior_dirty[1]);
+		UT_ASSERT_EQ(memcmp(saved, pages, sizeof(saved)), 0);
+		UT_ASSERT(!pinned[0] && !pinned[1] && !held[0] && !held[1]);
+	}
+
+	/* Correct only the damaged bit and replay through the same entry. */
+	if (heap_image)
+		PageSetAllVisible(images[1].data);
+	else
+		PageGetContents(images[0].data)[0] |= missing_bit;
+	assembly_emit(true, 0);
+	UT_ASSERT(replay_read_raw(0));
+	heap_replay_restore_pages(0);
+	standbyState = STANDBY_SNAPSHOT_READY;
+	heap_replay_apply();
+	standbyState = STANDBY_DISABLED;
+	heap_replay_assert_result();
+	UT_ASSERT_EQ(standby_conflicts, 1);
+	UT_ASSERT_EQ(heap_replay_reads[0], 1);
+	UT_ASSERT_EQ(heap_replay_reads[1], 1);
+	UT_ASSERT_EQ(heap_replay_fsm, 1);
+}
+
+UT_TEST(test_applying_heap_image_requires_all_visible_before_side_effects)
+{
+	check_visible_image_refusal(true, 0);
+}
+
+UT_TEST(test_vm_image_requires_each_requested_bit_before_side_effects)
+{
+	check_visible_image_refusal(false, VISIBILITYMAP_ALL_VISIBLE);
+	check_visible_image_refusal(false, VISIBILITYMAP_ALL_FROZEN);
+}
+
+/* Exercise the locked WAL producer separately from nonempty VACUUM admission. */
+static void
+check_nonempty_av_only_wal_and_replay(bool catalog)
+{
+	StdRdOptions options = {0};
+	int saved_wal_level = wal_level;
+	const uint8 neighbor = VISIBILITYMAP_VALID_BITS << 2;
+	LVRelState state;
+	ClusterSpaceIdentityObservationV1 observed;
+	ItemId original;
+
+	MyBackendType = B_BACKEND;
+	insert_end_lsn = REPLAY_SEGMENT_START + UINT64_C(0x9000);
+	state = empty_reset(false, neighbor);
+	add_visible_test_tuple(false);
+	memcpy(before, pages, sizeof(pages));
+	original = PageGetItemId(before[0].data, FirstOffsetNumber);
+	UT_ASSERT(fixture_empty_identity_capture(&relation, &state.identity, &observed));
+	held[1] = writer[0] = writer[1] = true;
+	UT_ASSERT(!fixture_set_empty_observed(&observed));
+	UT_ASSERT_EQ(memcmp(before, pages, sizeof(pages)), 0);
+	UT_ASSERT_EQ(inserts + edge_count, 0);
+
+	relform.relkind = RELKIND_RELATION;
+	options.user_catalog_table = catalog;
+	relation.rd_options = (bytea *)&options;
+	wal_level = WAL_LEVEL_LOGICAL;
+	expected_cutoff = 17;
+	run_set(&relation, 0, 1, InvalidXLogRecPtr, 2, expected_cutoff,
+			VISIBILITYMAP_ALL_VISIBLE, &identity);
+	UT_ASSERT_EQ(inserts, 1);
+	UT_ASSERT_EQ(edge_count, 2);
+	wal_level = saved_wal_level;
+	relation.rd_options = NULL;
+	UT_ASSERT_EQ(published_visible_payload.flags, VISIBILITYMAP_ALL_VISIBLE |
+				 (catalog ? VISIBILITYMAP_XLOG_CATALOG_REL : 0));
+	replay_heap = pages[0];
+	replay_result = pages[1];
+	UnlockReleaseBuffer(1);
+	UnlockReleaseBuffer(2);
+
+	MyBackendType = B_STARTUP;
+	replay_identity_ok = true;
+	assembly_register_captured();
+	for (int fpw = 0; fpw <= 1; fpw++) {
+		assembly_emit(fpw != 0, 0);
+		UT_ASSERT(replay_read_raw(0));
+		for (unsigned cut = 0; cut < 4; cut++) {
+			ItemId item;
+
+			heap_replay_restore_pages(cut);
+			standbyState = STANDBY_SNAPSHOT_READY;
+			heap_replay_apply();
+			standbyState = STANDBY_DISABLED;
+			UT_ASSERT_EQ(standby_conflicts, 1);
+			UT_ASSERT_EQ(standby_horizon, expected_cutoff);
+			UT_ASSERT_EQ(standby_catalog, catalog);
+			heap_replay_assert_result();
+			UT_ASSERT_EQ(heap_replay_reads[0], (cut & 2) ? 0 : 1);
+			UT_ASSERT_EQ(heap_replay_reads[1], (cut & 1) ? 0 : 1);
+			item = PageGetItemId(pages[0].data, FirstOffsetNumber);
+			UT_ASSERT(ItemIdIsNormal(item));
+			UT_ASSERT_EQ(ItemIdGetLength(item), ItemIdGetLength(original));
+			UT_ASSERT_EQ(memcmp(PageGetItem(pages[0].data, item),
+								PageGetItem(before[0].data, original), ItemIdGetLength(original)), 0);
+			UT_ASSERT_EQ((uint8)*PageGetContents(pages[1].data), neighbor | VISIBILITYMAP_ALL_VISIBLE);
+		}
+	}
+}
+
+UT_TEST(test_nonempty_av_only_wal_and_replay)
+{
+	check_nonempty_av_only_wal_and_replay(false);
+	check_nonempty_av_only_wal_and_replay(true);
+}
+
 int
 main(void)
 {
-	UT_PLAN(5);
+	UT_PLAN(8);
 	UT_RUN(test_assembly_keeps_forced_vm_image_with_full_page_writes_off);
 	UT_RUN(test_assembly_binds_heap_image_with_full_page_writes_on);
 	UT_RUN(test_reassembly_rebinds_the_same_registration_image_choices);
 	UT_RUN(test_assembly_rejects_inconsistent_version_bindings_before_redo);
 	UT_RUN(test_refused_assembly_allows_reentry_without_another_publication);
+	UT_RUN(test_nonempty_av_only_wal_and_replay);
+	UT_RUN(test_applying_heap_image_requires_all_visible_before_side_effects);
+	UT_RUN(test_vm_image_requires_each_requested_bit_before_side_effects);
 	XLogReaderFree(replay_reader);
 	free(replay_raw);
 	UT_DONE();

@@ -42,6 +42,8 @@
 #include "cluster/cluster_space_storage.h"
 #include "cluster/cluster_side_online_plan.h"
 #include "cluster/cluster_space_recovery.h"
+#include "cluster/storage/cluster_drop_witness.h"
+#include "utils/memutils.h"
 
 /*
  * This translation unit is the production R-A11 owner.  Keep the capability
@@ -159,8 +161,149 @@ cluster_cold_typed_space_abort_final_v1(const ClusterColdTypedV1 *typed, uint32 
 	return true;
 }
 
+/* The group owner validates every physical member together. Grant this
+ * target's missing SPACE seed only when its exact native bytes are present. */
+static int
+cold_group_member(const ClusterDropWitnessV1 *group, const ClusterSpaceIdentityKey *key,
+				  const ClusterSpaceRecoveryInput *input)
+{
+	ClusterSpaceStructureChange change;
+	uint32 ordinal = UINT32_MAX;
+	bool *retired;
+	int status;
+
+	if (!cluster_space_structure_wal_decode(input->data, input->length, &change)
+		|| change.identity.action != CLUSTER_SPACE_WAL_TOMBSTONE
+		|| change.identity.result.key.database_incarnation != key->database_incarnation
+		|| change.identity.result.key.system_identifier != key->system_identifier
+		|| memcmp(change.identity.result.key.storage_uuid, key->storage_uuid, 16) != 0
+		|| !RelFileLocatorEquals(change.identity.result.key.locator, key->locator))
+		return -1;
+	for (uint32 i = 0; i < group->count; i++) {
+		if (memcmp(group->payload + (Size)i * input->length, input->data, input->length) != 0)
+			continue;
+		if (ordinal != UINT32_MAX)
+			return -1;
+		ordinal = i;
+	}
+	if (ordinal == UINT32_MAX)
+		return -1;
+	retired = palloc_extended((Size)group->count * sizeof(*retired), MCXT_ALLOC_NO_OOM);
+	if (retired == NULL)
+		return -1;
+	status = cluster_drop_witness_probe(group, retired);
+	if (status == 1 && !retired[ordinal])
+		status = 0;
+	pfree(retired);
+	return status;
+}
+
+/* The original ROOT scan decoded the complete native COMMIT into the SPACE
+ * plan in WAL order. Its pass-1 view and sealed pass-2 accessor borrow the
+ * same group. This remains available for the founder's native replay even
+ * when a different operation in that stream has no SIDE execution profile. */
+static int
+cold_space_drop_state(const ClusterColdTypedV1 *typed, const RelFileLocator *locator,
+					  const ClusterColdSpaceInputV1 *at)
+{
+	const ClusterColdParticipantV1 *part;
+	const ClusterWalSourceRef *source;
+	ClusterSpaceIdentityKey key = { 0 };
+	ClusterSpaceRecoveryInput input = { at->payload, at->payload_length };
+	ClusterDropWitnessV1 group = { 0 };
+
+	if (at->kind != CLUSTER_COLD_SPACE_DROP || at->record_drop_count < 2)
+		return 0;
+	if (at->participant >= typed->replay_count || at->participant >= typed->participant_count
+		|| at->participant >= CLUSTER_COLD_MAX_PARTICIPANTS || at->record_drops == NULL
+		|| at->record_drop_count > MaxAllocSize / CLUSTER_SPACE_STRUCTURE_WAL_BYTES
+		|| input.data == NULL || input.length != CLUSTER_SPACE_STRUCTURE_WAL_BYTES)
+		return -1;
+	part = &typed->participants[at->participant];
+	source = &typed->sources[at->participant];
+	if (!cluster_wal_claim_v2_ref_valid(&source->claim)
+		|| source->claim.identity.system_identifier != typed->observer.system_identifier
+		|| source->claim.database_incarnation != typed->observer.database_incarnation
+		|| memcmp(source->claim.identity.storage_uuid, typed->observer.storage_uuid, 16) != 0
+		|| source->claim.identity.origin_thread_id != part->thread_id
+		|| source->claim.identity.origin_owner_incarnation != part->owner_incarnation
+		|| source->timeline != part->timeline || at->read_rec_ptr < part->native_redo
+		|| at->end_rec_ptr <= at->read_rec_ptr || at->end_rec_ptr > part->tail_end)
+		return -1;
+	key.locator = *locator;
+	group.system_identifier = key.system_identifier = typed->observer.system_identifier;
+	group.database_incarnation = key.database_incarnation = typed->observer.database_incarnation;
+	memcpy(key.storage_uuid, typed->observer.storage_uuid, sizeof(key.storage_uuid));
+	memcpy(group.storage_uuid, key.storage_uuid, sizeof(group.storage_uuid));
+	group.origin_thread = part->thread_id;
+	group.read_rec_ptr = at->read_rec_ptr;
+	group.end_rec_ptr = at->end_rec_ptr;
+	group.xid = at->xid;
+	group.record_crc = at->record_crc;
+	group.count = at->record_drop_count;
+	group.payload = at->record_drops;
+	return cold_group_member(&group, &key, &input);
+}
+
+/* ADVANCEs have no stand-alone physical replay. The SPACE codec must
+ * still order their exact reservation edges before the witnessed DROP.
+ * Earlier CREATE/TRUNCATE steps need their own physical owner and seed. */
+static bool
+cold_witness_order(const ClusterColdTypedV1 *typed, const RelFileLocator *locator,
+	const ClusterColdSpaceInputV1 *inputs, uint32 count, uint32 drop, uint32 *order)
+{
+	ClusterSpaceIdentityKey key = { 0 };
+	ClusterSpaceRecoveryInput *owned;
+	bool ok;
+
+	if (count == 1) {
+		order[0] = 0;
+		return true;
+	}
+	for (uint32 i = 0; i < count; i++)
+		if (i != drop && inputs[i].kind != CLUSTER_COLD_SPACE_ADVANCE)
+			return false;
+	if ((Size)count > MaxAllocSize / sizeof(*owned))
+		return false;
+	owned = palloc_extended((Size)count * sizeof(*owned), MCXT_ALLOC_NO_OOM);
+	if (owned == NULL)
+		return false;
+	for (uint32 i = 0; i < count; i++)
+		owned[i] = (ClusterSpaceRecoveryInput){ inputs[i].payload, inputs[i].payload_length };
+	key.system_identifier = typed->observer.system_identifier;
+	key.database_incarnation = typed->observer.database_incarnation;
+	memcpy(key.storage_uuid, typed->observer.storage_uuid, sizeof(key.storage_uuid));
+	key.locator = *locator;
+	ok = cluster_space_recovery_order(owned, count, &key, order) && order[count - 1] == drop;
+	pfree(owned);
+	return ok;
+}
+
 bool
-cluster_cold_typed_space_install_v1(const ClusterColdTypedV1 *typed, uint32 relation,
+cluster_cold_typed_space_check_v1(void *arg, const RelFileLocator *locator,
+								  const ClusterColdSpaceInputV1 *inputs, uint32 count, uint32 *order)
+{
+	ClusterColdTypedV1 *typed = arg;
+
+	if (typed == NULL || locator == NULL || inputs == NULL || order == NULL || count == 0)
+		return false;
+	for (uint32 i = 0; i < count; i++) {
+		int state = cold_space_drop_state(typed, locator, &inputs[i]);
+		if (state < 0)
+			return false;
+		if (state > 0) {
+			if (!cold_witness_order(typed, locator, inputs, count, i, order))
+				return false;
+			typed->observer.space_relations_checked++;
+			return true;
+		}
+	}
+	return cluster_cold_space_check_v1(&typed->observer, locator, inputs, count, order);
+}
+
+bool
+cluster_cold_typed_space_install_v1(ClusterColdTypedV1 *typed, struct ClusterRecoveryFencePlan *fence,
+									uint32 relation,
 									uint32 through, bool step)
 {
 #ifdef CLUSTER_COLD_SPACE_OWNER_CONSUMER_V1
@@ -177,6 +320,26 @@ cluster_cold_typed_space_install_v1(const ClusterColdTypedV1 *typed, uint32 rela
 		|| through >= count
 		|| !cluster_cold_plan_space_input_v1(typed->plan, relation, through, &at))
 		return false;
+	if (at.kind == CLUSTER_COLD_SPACE_DROP && at.record_drop_count > 1) {
+		int state;
+
+		if (!cluster_cold_typed_sources_current_v1(typed, fence))
+			return false;
+		state = cold_space_drop_state(typed, &key.locator, &at);
+		if (state < 0 || !cluster_cold_typed_sources_current_v1(typed, fence))
+			return false;
+		if (state > 0) {
+			/* Only pass 1's sealed terminal DROP and its no-step ADVANCE
+			 * predecessors can consume this physical retirement evidence. */
+			if (!step || through != count - 1)
+				return false;
+			for (uint32 i = 0; i < through; i++)
+				if (!cluster_cold_plan_space_input_v1(typed->plan, relation, i, &at)
+					|| at.kind != CLUSTER_COLD_SPACE_ADVANCE)
+					return false;
+			return true;
+		}
+	}
 	key.system_identifier = typed->observer.system_identifier;
 	key.database_incarnation = typed->observer.database_incarnation;
 	memcpy(key.storage_uuid, typed->observer.storage_uuid, 16);

@@ -1385,8 +1385,7 @@ cold_scan_and_seal(ClusterColdTypedV1 *typed, const ColdRoot *roots,
 	}
 	if (!cold_side_create(typed))
 		return false;
-	detail = cluster_cold_plan_set_space_check_v1(typed->plan, cluster_cold_space_check_v1,
-												  &typed->observer);
+	detail = cluster_cold_plan_set_space_check_v1(typed->plan, cluster_cold_typed_space_check_v1, typed);
 	if (detail != CLUSTER_COLD_OK) {
 		cold_refuse(typed, detail, "SPACE check refused: %s", cold_detail_name(detail));
 		return false;
@@ -3597,7 +3596,8 @@ cold_record_drops_match(const ClusterColdRecordV1 *record, const RfSideOnlineOpe
 	if (operation->kind != RF_SIDE_ONLINE_OPERATION_XACT
 		|| operation->xact.kind != RF_SIDE_XACT_COMMIT || !operation->xact.cold_completion_effects
 		|| record->space_ops == NULL || operation->xact.space_drop_count != record->space_count
-		|| operation->xact.relation_count != record->space_count || operation->owned_payload == NULL
+		/* The sealed decoder accounts for every repeated native locator. */
+		|| operation->xact.relation_count < record->space_count || operation->owned_payload == NULL
 		|| offset > operation->owned_payload_length
 		|| record->space_count
 			   > (operation->owned_payload_length - offset) / CLUSTER_SPACE_STRUCTURE_WAL_BYTES)

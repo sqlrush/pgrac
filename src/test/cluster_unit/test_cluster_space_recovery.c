@@ -80,7 +80,8 @@ static ClusterRecoverySerialGuard serials[2];
 AuxProcType MyAuxProcType = NotAnAuxProcess;
 static bool recovery = true, cold_current = true;
 static bool cold_window = true, merge_claim = true;
-static uint16 cold_origins = 2;
+static uint16 cold_origins = 2, expected_origins = 2;
+static XLogRecPtr expected_upper = 200;
 static ClusterRecoveryFencePlan *cold_fence = (void *)7;
 static ClusterSpaceIdentityKey key;
 static RfContributorStreamCutV1 cuts[2];
@@ -159,10 +160,13 @@ static ResourceOwner source_owner = (void *)6;
 static bool
 cold_protected(void)
 {
-	return MyAuxProcType == StartupProcess && recovery && cold_current && cold_origins == 2
-		   && serials[0].held && serials[1].held
-		   && serials[0].mode == CLUSTER_RECOVERY_SERIAL_COLD_FORMED
-		   && serials[1].mode == CLUSTER_RECOVERY_SERIAL_COLD_FORMED;
+	if (MyAuxProcType != StartupProcess || !recovery || !cold_current
+		|| cold_origins != expected_origins || cold_origins == 0 || cold_origins > lengthof(serials))
+		return false;
+	for (uint16 i = 0; i < cold_origins; i++)
+		if (!serials[i].held || serials[i].mode != CLUSTER_RECOVERY_SERIAL_COLD_FORMED)
+			return false;
+	return true;
 }
 
 uint16
@@ -432,7 +436,7 @@ bool
 cluster_thread_recovery_authority_covers_window_v1(const ClusterThreadRecoveryAuthorityV1 *a,
 												   uint16 tid, XLogRecPtr lo, XLogRecPtr hi)
 {
-	return a->duty->origin_thread_id == tid && lo == 100 && hi == 200;
+	return a->duty->origin_thread_id == tid && lo == 100 && hi == expected_upper;
 }
 bool
 cluster_hw_lock(const ClusterResId *id, HwLock *lock)
@@ -512,10 +516,10 @@ smgrnblocks(SMgrRelation r, ForkNumber f)
 	return existing_blocks;
 }
 void
-DropRelationFiles(RelFileLocator *locators, int count, bool redo)
+DropRelationFiles(RelFileLocator *locators, int count, SmgrUnlinkMode mode)
 {
 	UT_ASSERT(cold_protected() && CurrentResourceOwner == source_owner);
-	UT_ASSERT(!pins && !locks && !hw_held && redo && count == 1);
+	UT_ASSERT(!pins && !locks && !hw_held && mode == SMGR_UNLINK_REDO && count == 1);
 	UT_ASSERT(RelFileLocatorEquals(locators[0], key.locator));
 	UT_ASSERT_EQ(source_sync_mask, 1);
 	abort_deletes++;
@@ -892,6 +896,9 @@ shared_buffer_write_error_callback(void *arg)
 	((void)(buf), (void)(out), CLUSTER_PAGE_WAL_FIRST_ABSENT)
 #define cluster_page_wal_first_clear_written_locked_v1(buf, observed, token)                       \
 	((void)(buf), (void)(observed), (void)(token), false)
+/* Optional write tracing is outside this standalone buffer manager. */
+#define cluster_block_io_trace_note(tag, event, version, sequence, holders) ((void)0)
+#define cluster_block_io_trace_write(buf, bytes) ((void)0)
 #include "test_cluster_space_recovery_flush.inc"
 
 static void
@@ -4450,9 +4457,15 @@ UT_TEST(test_cold_abort_preflight_io_error_unwinds_original_owner_for_retry)
 	}
 }
 
+#include "test_cluster_drop_crash_space_owner.inc"
+
 int
-main(void)
+main(int argc, char **argv)
 {
+	if (argc == 4 && strcmp(argv[1], "--drop-window") == 0)
+		return drop_window_owner(argv[2], argv[3]);
+	if (argc != 1)
+		return 2;
 	UT_PLAN(102);
 	UT_RUN(test_cold_final_abort_binds_original_input_before_result_check);
 	UT_RUN(test_cold_final_abort_accepts_actual_per_source_capture);

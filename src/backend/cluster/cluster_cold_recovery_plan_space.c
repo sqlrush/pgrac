@@ -315,13 +315,18 @@ space_shrink_pending(const ClusterColdPlanV1 *plan)
 }
 
 /* The SPACE owner's view of one stored effect. */
-static void
-space_input_of(const ClusterColdPlanV1 *plan, const ColdSpaceOp *op, ClusterColdSpaceInputV1 *out)
+void
+cold_space_input_of(const ClusterColdPlanV1 *plan, const ColdSpaceOp *op, ClusterColdSpaceInputV1 *out)
 {
 	const ColdRecord *record = cold_record(plan, op->record);
 
 	memset(out, 0, sizeof(*out));
 	out->kind = op->kind;
+	out->record_crc = record->record_crc;
+	out->xid = record->source_xid;
+	out->record_drop_count = op->record_drop_count;
+	if (op->record_drop_count != 0)
+		out->record_drops = cold_space_op(plan, record->first_component)->payload;
 	out->shrink_forks = op->shrink_forks;
 	out->participant = plan->participants[record->participant].input_index;
 	out->read_rec_ptr = record->read_rec_ptr;
@@ -346,7 +351,7 @@ space_relation_check(ClusterColdPlanV1 *plan, uint32 *slice, uint32 count, uint3
 	uint32 i;
 
 	for (i = 0; i < count; i++) {
-		space_input_of(plan, cold_space_op(plan, slice[i]), &inputs[i]);
+		cold_space_input_of(plan, cold_space_op(plan, slice[i]), &inputs[i]);
 		seen[i] = 0;
 	}
 	if (!plan->space_check(plan->space_check_arg, &first->locator, inputs, count, order)) {

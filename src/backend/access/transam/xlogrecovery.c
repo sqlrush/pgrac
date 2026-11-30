@@ -9913,7 +9913,7 @@ cluster_typed_replay_space_install(ClusterColdTypedReplay *rep, uint32 relation,
 	memset(&locator, 0, sizeof(locator));
 	if (!cluster_cold_plan_space_relation_v1(rep->typed->plan, relation, &locator, &count) ||
 		through >= count ||
-		!cluster_cold_typed_space_install_v1(rep->typed, relation, through, step))
+		!cluster_cold_typed_space_install_v1(rep->typed, *rep->fence_plan, relation, through, step))
 		cluster_typed_replay_space_refused(&locator, through);
 }
 

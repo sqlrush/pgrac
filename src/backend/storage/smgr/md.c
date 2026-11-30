@@ -1265,7 +1265,7 @@ ForgetDatabaseSyncRequests(Oid dbid)
  * DropRelationFiles -- drop files of all given relations
  */
 void
-DropRelationFiles(RelFileLocator *delrels, int ndelrels, bool isRedo)
+DropRelationFiles(RelFileLocator *delrels, int ndelrels, SmgrUnlinkMode mode)
 {
 	SMgrRelation *srels;
 	int			i;
@@ -1275,7 +1275,7 @@ DropRelationFiles(RelFileLocator *delrels, int ndelrels, bool isRedo)
 	{
 		SMgrRelation srel = smgropen(delrels[i], InvalidBackendId);
 
-		if (isRedo)
+		if (mode != SMGR_UNLINK_NORMAL)
 		{
 			ForkNumber	fork;
 
@@ -1285,7 +1285,7 @@ DropRelationFiles(RelFileLocator *delrels, int ndelrels, bool isRedo)
 		srels[i] = srel;
 	}
 
-	smgrdounlinkall(srels, ndelrels, isRedo);
+	smgrdounlinkall(srels, ndelrels, mode);
 
 	for (i = 0; i < ndelrels; i++)
 		smgrclose(srels[i]);

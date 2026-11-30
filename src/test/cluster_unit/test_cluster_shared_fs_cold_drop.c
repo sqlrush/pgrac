@@ -14,7 +14,9 @@ enum ColdSyncFault {
 	COLD_AUX_APPEAR,
 	COLD_MAIN_GROW,
 	COLD_STAT_FAIL,
-	COLD_CLOSE_FAIL
+	COLD_CLOSE_FAIL,
+	COLD_SPACE_SHRINK,
+	COLD_SPACE_REPLACE
 };
 
 static RelFileLocator cold_locator = { 1663, 5, 16384 };
@@ -65,6 +67,14 @@ cold_fsync(int fd)
 			errno = EIO;
 			return -1;
 		}
+		if (cold_fault == COLD_SPACE_REPLACE) {
+			snprintf(moved, sizeof(moved), "%s.old", cold_paths[SPACE_FORKNUM]);
+			if (rename(cold_paths[SPACE_FORKNUM], moved) != 0)
+				abort();
+			cold_file(cold_paths[SPACE_FORKNUM], false);
+			if (truncate(cold_paths[SPACE_FORKNUM], 2 * BLCKSZ) != 0)
+				abort();
+		}
 		if (cold_fault == COLD_DIR_REPLACE) {
 			snprintf(moved, sizeof(moved), "%s.old", cold_parent);
 			if (rename(cold_parent, moved) != 0 || mkdir(cold_parent, 0700) != 0)
@@ -96,6 +106,8 @@ cold_fsync(int fd)
 		if (cold_fault == COLD_AUX_APPEAR)
 			cold_file(cold_paths[SPACE_FORKNUM], false);
 		if (cold_fault == COLD_MAIN_GROW && pwrite(fd, "x", 1, st.st_size) != 1)
+			abort();
+		if (cold_fault == COLD_SPACE_SHRINK && truncate(cold_paths[SPACE_FORKNUM], BLCKSZ) != 0)
 			abort();
 	}
 	return fsync(fd);
@@ -287,6 +299,35 @@ UT_TEST(test_cold_existing_result_syncs_main_then_parent)
 	UT_ASSERT_EQ(cold_fd_count(), descriptors);
 }
 
+UT_TEST(test_cold_data_sync_keeps_exact_two_page_space)
+{
+	const enum ColdSyncFault faults[] = {
+		COLD_SYNC_OK, COLD_MAIN_SYNC_FAIL, COLD_DIR_SYNC_FAIL, COLD_SPACE_SHRINK, COLD_SPACE_REPLACE
+	};
+
+	for (unsigned i = 0; i < lengthof(faults); i++) {
+		char tag[64];
+		int descriptors;
+
+		snprintf(tag, sizeof(tag), "cold_data_sync_%u", i);
+		cold_setup(tag);
+		descriptors = cold_fd_count();
+		UT_ASSERT(!cluster_shared_fs_sharedfs_sync_drop_data(cold_locator));
+		cold_file(cold_paths[SPACE_FORKNUM], false);
+		UT_ASSERT_EQ(truncate(cold_paths[SPACE_FORKNUM], BLCKSZ), 0);
+		UT_ASSERT(!cluster_shared_fs_sharedfs_sync_drop_data(cold_locator));
+		UT_ASSERT_EQ(cold_main_syncs + cold_dir_syncs, 0);
+		UT_ASSERT_EQ(truncate(cold_paths[SPACE_FORKNUM], 2 * BLCKSZ), 0);
+		cold_fault = faults[i];
+		UT_ASSERT_EQ(cluster_shared_fs_sharedfs_sync_drop_data(cold_locator),
+					 cold_fault == COLD_SYNC_OK);
+		UT_ASSERT_EQ(cold_main_syncs, 1);
+		UT_ASSERT_EQ(cold_dir_syncs, cold_fault != COLD_MAIN_SYNC_FAIL && cold_fault != COLD_SPACE_SHRINK);
+		UT_ASSERT_EQ(cold_fd_count(), descriptors);
+		UT_ASSERT(!cluster_shared_fs_sharedfs_sync_drop_result(cold_locator));
+	}
+}
+
 UT_TEST(test_cold_sync_io_errors_and_drift_refuse_and_close)
 {
 	for (enum ColdSyncFault fault = COLD_MAIN_SYNC_FAIL; fault <= COLD_CLOSE_FAIL; fault++) {
@@ -361,12 +402,13 @@ UT_TEST(test_cold_links_and_disabled_sync_are_not_durable)
 int
 main(void)
 {
-	UT_PLAN(8);
+	UT_PLAN(9);
 	UT_RUN(test_create_existing_files_sync_all_directory_levels_without_mutation);
 	UT_RUN(test_create_sync_failures_and_namespace_drift_close_every_descriptor);
 	UT_RUN(test_create_sync_requires_each_ancestor_and_its_identity);
 	UT_RUN(test_create_missing_linked_disabled_and_unsupported_results_refuse);
 	UT_RUN(test_cold_existing_result_syncs_main_then_parent);
+	UT_RUN(test_cold_data_sync_keeps_exact_two_page_space);
 	UT_RUN(test_cold_sync_io_errors_and_drift_refuse_and_close);
 	UT_RUN(test_cold_incomplete_result_never_changes_files);
 	UT_RUN(test_cold_links_and_disabled_sync_are_not_durable);

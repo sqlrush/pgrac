@@ -501,15 +501,17 @@ smgrdosyncall(SMgrRelation *rels, int nrels)
  * should not be used during transactional operations, since it can't be
  * undone.
  *
- * If isRedo is true, it is okay for the underlying file(s) to be gone
- * already.
+ * Redo tolerates files already gone. For SMGR_UNLINK_COLD_DROP, leave shared
+ * SPACE to the record owner, which syncs the data forks and persists the
+ * complete group witness before retiring the first SPACE name.
  */
 void
-smgrdounlinkall(SMgrRelation *rels, int nrels, bool isRedo)
+smgrdounlinkall(SMgrRelation *rels, int nrels, SmgrUnlinkMode mode)
 {
 	int			i = 0;
 	RelFileLocatorBackend *rlocators;
 	ForkNumber	forknum;
+	bool		isRedo = (mode != SMGR_UNLINK_NORMAL);
 
 	if (nrels == 0)
 		return;
@@ -648,6 +650,7 @@ smgrdounlinkall(SMgrRelation *rels, int nrels, bool isRedo)
 	for (i = 0; i < nrels; i++)
 	{
 		int			which = rels[i]->smgr_which;
+		ForkNumber	lastfork = MAX_FORKNUM;
 
 #ifdef USE_PGRAC_CLUSTER
 		/* The irreversible shared COMMIT already transferred this exact
@@ -658,8 +661,11 @@ smgrdounlinkall(SMgrRelation *rels, int nrels, bool isRedo)
 			&& !RelFileLocatorBackendIsTemp(rlocators[i])
 			&& cluster_ko_shared_native_drop_deferred_v2(rlocators[i].locator))
 			continue;
+		if (mode == SMGR_UNLINK_COLD_DROP && which == CLUSTER_SMGR_SMGRSW_INDEX
+			&& !RelFileLocatorBackendIsTemp(rlocators[i]))
+			lastfork = SPACE_FORKNUM - 1;
 #endif
-		for (forknum = 0; forknum <= MAX_FORKNUM; forknum++)
+		for (forknum = 0; forknum <= lastfork; forknum++)
 			smgrsw[which].smgr_unlink(rlocators[i], forknum, isRedo);
 	}
 
