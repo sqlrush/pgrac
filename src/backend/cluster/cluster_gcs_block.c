@@ -14988,6 +14988,8 @@ gcs_block_resource_x_acquire_s_source_capture_with_plan(const ResourceXSourceDra
 	XLogRecPtr lsn = InvalidXLogRecPtr;
 	uint64 scn = 0;
 	uint32 capabilities = 0, requester_connection = 0, master_connection = 0;
+	const char *refusal_detail = NULL;
+	const char **detail = coverage_failure != NULL ? coverage_failure : &refusal_detail;
 	int buffer_id = -1;
 	BufferDesc *buf;
 
@@ -15064,7 +15066,7 @@ gcs_block_resource_x_acquire_s_source_capture_with_plan(const ResourceXSourceDra
 				result = retained_forward || coverage != NULL
 					? cluster_pcm_lock_resource_x_acquire_s_source_covered_capture_exact(work,
 						buffer_id, &prepared, page.data, &wal, requester_connection, master_connection, coverage,
-						&needs_plan, coverage_failure)
+						&needs_plan, detail)
 					: cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(work,
 						buffer_id, &prepared, page.data, &wal, requester_connection, master_connection);
 				/* This nonthrowing assignment must precede any notification or
@@ -15096,6 +15098,20 @@ gcs_block_resource_x_acquire_s_source_capture_with_plan(const ResourceXSourceDra
 		}
 	}
 	PG_END_TRY();
+	if (coverage == NULL && coverage_failure == NULL && cluster_trace_block_io && native_prepared && !handed_off) {
+		/* Sample after releasing the native reservation, including a long
+		 * sequence of retries without logging on every LMS pass. */
+		static uint64 returned;
+		uint64 sample = ++returned;
+
+		if (sample != 0 && (sample & (sample - 1)) == 0)
+			fprintf(stderr, "BLOCK_IO event=SOURCE_RETURN block=%u requester=%d request=" UINT64_FORMAT
+					" native_generation=" UINT64_FORMAT " reservation=" UINT64_FORMAT
+					" result=%d retained_forward=%d needs_plan=%d predicate=%s\n",
+					work->request.logical_assertion.resource.blockNum, (int)work->request.logical_assertion.requester_node,
+					work->request.assertion_sequence, current.generation, owned_prepared.reservation_token,
+					(int)result, retained_forward, needs_plan, refusal_detail != NULL ? refusal_detail : "source_capture");
+	}
 	if (needs_plan && result == RESOURCE_X_APPLY_LOCAL_WAIT) {
 		ClusterControlRootResult queued = cluster_pi_writeback_source_begin_v1(work, block);
 

@@ -7,6 +7,7 @@
 
 static PublishFixture lm_master;
 static int lm_mode;
+static void lm_probe_callback_wait(void);
 static ResourceXIntentSlot lm_notice_slot, lm_grant_slot;
 static bool lm_admit(const ResourceXDecodedFrame *request)
 {
@@ -106,7 +107,13 @@ static bool lm_settle(void)
 	NM_REQUIRE(cluster_resource_x_wire_decode(RESOURCE_X_MSG_SETTLEMENT_OR_RELEASE,
 		state->requester_settlement_intent.payload, state->requester_settlement_intent.slot.payload_bytes, &done, &reject));
 	lm_notice_slot = state->requester_settlement_intent.slot;
-	NM_REQUIRE(nm_master_callback(&state->requester_settlement_intent.slot, true));
+	if (lm_mode == 4) {
+		ResourceXIntentSlot staged;
+
+		NM_REQUIRE(cluster_pcm_lock_resource_x_outbound_intent_stage_capture_exact(
+			&lm_notice_slot, ++fake_pcm_clock_us, &staged) == RESOURCE_X_INTENT_STAGED);
+	} else
+		NM_REQUIRE(nm_master_callback(&state->requester_settlement_intent.slot, true));
 	NM_REQUIRE(lm_wire(RESOURCE_X_MSG_SETTLEMENT_OR_RELEASE, &done, &decoded));
 	env.msg_type = RESOURCE_X_MSG_SETTLEMENT_OR_RELEASE; env.epoch = 17;
 	env.source_node_id = env.dest_node_id = 0; env.payload_length = decoded.payload_bytes;
@@ -132,6 +139,10 @@ static bool lm_settle(void)
 	}
 	NM_REQUIRE(lm_wire(RESOURCE_X_MSG_SETTLEMENT_OR_RELEASE, &notice, &decoded));
 	NM_REQUIRE(lm_receive(RESOURCE_X_MSG_SETTLEMENT_OR_RELEASE, &decoded) == RESOURCE_X_APPLY_APPLIED);
+	if (lm_mode == 4) {
+		lm_probe_callback_wait();
+		NM_REQUIRE(nm_master_callback(&state->requester_settlement_intent.slot, true));
+	}
 	if (lm_mode == 2) NM_REQUIRE(lm_receive(RESOURCE_X_MSG_SETTLEMENT_OR_RELEASE, &decoded) == RESOURCE_X_APPLY_DUPLICATE);
 	NM_REQUIRE(nm_master_callback(&state->grant_intent.slot, true));
 	UT_ASSERT(memcmp(&state->requests[0], &empty, sizeof(empty)) == 0);
@@ -317,18 +328,38 @@ lm_successor_step(const ClusterPcmResourceXBootstrapRound *old,
 		10000, base, episode, &request, &terminal);
 }
 
+static void
+lm_probe_callback_wait(void)
+{
+	const ClusterPcmResourceXBootstrapRound *old = &request_entry()->resource_x_bootstrap_round;
+	ResourceXDecodedAcquireIntent episode = old->acquire_intent;
+	ClusterPcmOwnSnapshot base;
+
+	UT_ASSERT_EQ(cluster_bufmgr_pcm_own_snapshot(&request_buf, &base), CLUSTER_PCM_OWN_OK);
+	if (base.pcm_state == PCM_STATE_X) {
+		base.pcm_state = PCM_STATE_N;
+		base.buffer_type = BUF_TYPE_PI;
+		base.generation++;
+	}
+	episode.path = RESOURCE_X_ACQUIRE_RESIDENT;
+	episode.base_generation = base.generation;
+	episode.reservation_token = base.reservation_token + 1;
+	UT_ASSERT_EQ(lm_master.state->requester_settlement_intent.slot.state, RESOURCE_X_INTENT_SLOT_STAGED);
+	UT_ASSERT_EQ(lm_successor_step(old, &base, &episode), RESOURCE_X_BOOTSTRAP_ROUND_WAIT);
+}
+
 /* Place the scheduler cut after the completed native grant. The incoming
  * BufferDesc sample is taken after the old writer's X-to-N handoff. */
 static void
-lm_successor_cut(bool shared, bool master_outbound, bool bad_identity)
+lm_successor_cut(bool shared, bool master_outbound, unsigned invalid)
 {
 	ClusterPcmResourceXBootstrapRound old;
 	ClusterPcmOwnSnapshot base;
 	ResourceXDecodedAcquireIntent episode;
 	ClusterPcmResourceXMasterState *state;
-	ResourceXIntentSlot *local_slot;
+	int mode = !invalid && !master_outbound ? 4 : 0;
 
-	if (!(shared ? lm_read(0) : lm_writer(0, false))) return;
+	if (!(shared ? lm_read(mode) : lm_writer(mode, false))) return;
 	old = request_entry()->resource_x_bootstrap_round;
 	state = lm_master.state;
 	UT_ASSERT_EQ(cluster_bufmgr_pcm_own_snapshot(&request_buf, &base), CLUSTER_PCM_OWN_OK);
@@ -342,8 +373,17 @@ lm_successor_cut(bool shared, bool master_outbound, bool bad_identity)
 	episode.path = RESOURCE_X_ACQUIRE_RESIDENT;
 	episode.base_generation = base.generation;
 	episode.reservation_token = base.reservation_token + 1;
-	if (bad_identity) {
-		episode.requester_incarnation++;
+	if (invalid != 0) {
+		switch (invalid) {
+		case 1: episode.requester_incarnation++; break;
+		case 2: state->holder_status_intent.slot = lm_notice_slot; break;
+		case 3: state->holder_image_intent = lm_notice_slot; break;
+		case 4:
+			state->requester_settlement_intent.slot = lm_notice_slot;
+			state->requester_settlement_intent.slot.logical_generation++;
+			break;
+		case 5: state->settlement_retry.running = 1; break;
+		}
 		UT_ASSERT_EQ(lm_successor_step(&old, &base, &episode), RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED);
 		UT_ASSERT_EQ(request_entry()->resource_x_bootstrap_round.highest_attempt_floor, old.highest_attempt_floor);
 		return;
@@ -353,13 +393,6 @@ lm_successor_cut(bool shared, bool master_outbound, bool bad_identity)
 		state->block_intents[1].slot = lm_grant_slot;
 		state->source_settlement.state = RESOURCE_X_SOURCE_SETTLEMENT_PENDING;
 		state->source_settlement.intent.slot = lm_grant_slot;
-	} else {
-		local_slot = shared ? &state->requester_settlement_intent.slot : &state->holder_status_intent.slot;
-		*local_slot = lm_notice_slot;
-		UT_ASSERT_EQ(lm_successor_step(&old, &base, &episode), RESOURCE_X_BOOTSTRAP_ROUND_WAIT);
-		UT_ASSERT_EQ(request_entry()->resource_x_bootstrap_round.highest_attempt_floor, old.highest_attempt_floor);
-		UT_ASSERT(memcmp(local_slot, &lm_notice_slot, sizeof(*local_slot)) == 0);
-		memset(local_slot, 0, sizeof(*local_slot));
 	}
 	UT_ASSERT_EQ(lm_successor_step(&old, &base, &episode), RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST);
 	UT_ASSERT(request_entry()->resource_x_bootstrap_round.highest_attempt_floor > old.highest_attempt_floor);
@@ -371,9 +404,57 @@ lm_successor_cut(bool shared, bool master_outbound, bool bad_identity)
 }
 
 UT_TEST(test_master_outbound_preserved_across_local_X_successor) { lm_successor_cut(false, true, false); }
-UT_TEST(test_installed_X_waits_for_holder_callback) { lm_successor_cut(false, false, false); }
+UT_TEST(test_installed_X_waits_for_requester_callback) { lm_successor_cut(false, false, false); }
 UT_TEST(test_resident_S_waits_for_requester_callback) { lm_successor_cut(true, false, false); }
 UT_TEST(test_successor_rejects_changed_requester_identity) { lm_successor_cut(false, false, true); }
+
+UT_TEST(test_successor_rejects_wrong_slot_generation_and_retry)
+{
+	for (unsigned invalid = 2; invalid <= 5; invalid++)
+		lm_successor_cut(invalid == 4, false, invalid);
+}
+
+static ResourceXTargetInstallFollowState
+lm_install_capture(const ClusterPcmOwnSnapshot *sample, ResourceXTargetInstallContinuation *follow)
+{
+	const ClusterPcmResourceXBootstrapRound *r = &request_entry()->resource_x_bootstrap_round;
+	return cluster_pcm_lock_resource_x_bootstrap_round_target_install_capture_exact(&r->request.logical_assertion,
+		r->current_master_node, r->resource_formation, r->master_session_incarnation, r->r4_record_generation,
+		r->requester_sender_connection_generation, r->master_ingress_connection_generation,
+		10000, fake_pcm_clock_us + 900000, sample, follow);
+}
+
+UT_TEST(test_settled_X_install_followers_release_old_install_wait)
+{
+	ClusterPcmOwnSnapshot x;
+	ResourceXTargetInstallContinuation follow;
+	ResourceXAcquisitionRef ref;
+	ClusterPcmResourceXBootstrapRound *r;
+
+	if (!lm_writer(0, false)) return;
+	r = &request_entry()->resource_x_bootstrap_round;
+	UT_ASSERT_EQ(r->acquire_read_handoff, 1);
+	UT_ASSERT_EQ(r->delivery_executor_purpose, RESOURCE_X_DELIVERY_ACQUIRE_READ_SETTLED);
+	UT_ASSERT_EQ(cluster_bufmgr_pcm_own_snapshot(&request_buf, &x), CLUSTER_PCM_OWN_OK);
+	for (unsigned i = 0; i < 3; i++) {
+		UT_ASSERT_EQ(lm_install_capture(&x, &follow), RESOURCE_X_TARGET_INSTALL_TERMINAL);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_target_install_classify_exact(
+			&follow, &x, &ref), RESOURCE_X_TARGET_INSTALL_TERMINAL);
+		UT_ASSERT_EQ(ref.acquisition_generation, r->request.assertion_sequence);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_target_install_wait_exact(
+			&follow, RESOURCE_X_TARGET_INSTALL_INFLIGHT, 1), RESOURCE_X_APPLY_DUPLICATE);
+		x.reservation_token++;
+		x.flags = PCM_OWN_FLAG_REVOKING;
+		UT_ASSERT_EQ(lm_install_capture(&x, &follow), RESOURCE_X_TARGET_INSTALL_PREUSE_RETRY);
+		x.flags = 0;
+	}
+	x.semantic_buf_state |= BM_IO_IN_PROGRESS;
+	UT_ASSERT_EQ(lm_install_capture(&x, &follow), RESOURCE_X_TARGET_INSTALL_PREUSE_RETRY);
+	x.semantic_buf_state &= ~BM_IO_IN_PROGRESS;
+	x.semantic_buf_state |= BM_IO_ERROR;
+	UT_ASSERT_EQ(lm_install_capture(&x, &follow), RESOURCE_X_TARGET_INSTALL_RECOVERY_BLOCKED);
+	UT_ASSERT_EQ(r->delivery_target.buffer_id_plus_one, 1);
+}
 
 #define LM_READ(name, mode) UT_TEST(name) { UT_ASSERT(lm_read(mode)); }
 #define LM_WRITE(name, mode, prior) UT_TEST(name) { UT_ASSERT(lm_writer(mode, prior)); }
@@ -391,9 +472,11 @@ LM_WRITE(test_local_master_S_X_duplicate_frames, 2, true)
 LM_WRITE(test_local_master_S_X_failed_notice_send, 3, true)
 int main(void)
 {
-	UT_PLAN(17);
+	UT_PLAN(19);
+	UT_RUN(test_settled_X_install_followers_release_old_install_wait);
+	UT_RUN(test_successor_rejects_wrong_slot_generation_and_retry);
 	UT_RUN(test_master_outbound_preserved_across_local_X_successor);
-	UT_RUN(test_installed_X_waits_for_holder_callback);
+	UT_RUN(test_installed_X_waits_for_requester_callback);
 	UT_RUN(test_resident_S_waits_for_requester_callback);
 	UT_RUN(test_successor_rejects_changed_requester_identity);
 	UT_RUN(test_local_master_settled_X_directory_downgrades_and_clean_eviction);

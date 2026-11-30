@@ -424,6 +424,11 @@ cluster_wal_inputs.o: $(top_srcdir)/src/include/cluster/cluster_wal_inputs.h \
 	$(srcdir)/cluster_control_root_private.h $(srcdir)/cluster_recovery_anchor_private.h
 cluster_wal_cut.o: $(top_srcdir)/src/include/cluster/cluster_wal_cut.h \
 	$(top_srcdir)/src/include/cluster/cluster_wal_writer.h
+# Stack snapshots and the PI messages that embed them must agree on layout.
+cluster_pcm_lock.o cluster_gcs_block.o cluster_lms_outbound.o cluster_ko_lock.o \
+cluster_pi_data.o cluster_pi_writeback.o: $(top_srcdir)/src/include/cluster/cluster_pcm_lock.h
+cluster_pcm_lock.o cluster_ko_lock.o cluster_pi_data.o cluster_pi_writeback.o: \
+	$(top_srcdir)/src/include/cluster/cluster_pi_write.h
 cluster_pi_data.o cluster_pi_writeback.o: $(srcdir)/cluster_pi_data_wire.h \
 	$(top_srcdir)/src/include/cluster/cluster_pi_writeback.h
 
