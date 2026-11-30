@@ -166,7 +166,8 @@ main(void)
 	cluster_update_trace_event_at(&event, 3000000);
 	assert(cluster_update_trace_event_dropped_count() == 1);
 	assert(cluster_update_trace_event_snapshot(0, &observed) && observed.request_id == 42);
-	puts("update trace: disabled, nesting, exclusive conservation, ERROR, stale token, finite "
+	puts("1..1");
+	puts("ok 1 - update trace: disabled, nesting, exclusive conservation, ERROR, stale token, finite "
 		 "capture PASS");
 	return 0;
 }

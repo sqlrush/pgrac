@@ -611,6 +611,7 @@ cluster_cold_typed_relmap_create_accept_confirmation_v2(ClusterColdTypedV1 *type
 int main(int argc,char **argv)
 {
 	(void)argc; (void)argv;
+	UT_PLAN(59);
 	UT_RUN(copy_source_committed_map_into_independent_registered_pair);
 	UT_RUN(existing_target_never_overwritten_and_attempt_never_retried);
 	UT_RUN(guards_and_copied_carrier_precede_native_effects);

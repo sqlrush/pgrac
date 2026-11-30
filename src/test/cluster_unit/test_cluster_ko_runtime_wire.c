@@ -709,7 +709,7 @@ UT_TEST(test_production_capability_rejects_old_requests_before_any_owner)
 int
 main(void)
 {
-	UT_PLAN(28);
+	UT_PLAN(29);
 	UT_RUN(test_peer_stop_trace_default_off_and_exact_passive_owner_fields);
 	UT_RUN(test_peer_stage_timing_default_off_and_covers_real_continuations);
 	UT_RUN(test_committed_more_reports_each_batch_then_local_progress);

@@ -5905,7 +5905,7 @@ int
 main(void)
 {
 #ifndef PGRAC_TEST_REAL_PI_WRITEBACK
-	UT_PLAN(89);
+	UT_PLAN(90);
 	UT_RUN(receipt_rebuild_closed_identity_refuses_before_observation);
 	UT_RUN(receipt_rebuild_owns_allocation_and_publication);
 	UT_RUN(receipt_rebuild_allocation_error_releases_only_its_call);

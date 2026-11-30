@@ -101,6 +101,7 @@ int main(void) {
 	row = &observed[emits - 1]; assert(row->pins_seen == 40 && row->omitted == 8 && row->rows == 32);
 	assert(row->request_known && row->request_seq == 99 && row->tx_xid == 42);
 	assert(publications == 2 && memcmp(&published, row, sizeof(published)) == 0);
-	puts("TX resource collector: OFF, pin/hash/ledger identity, lock release and bounded cut PASS");
+	puts("1..1");
+	puts("ok 1 - TX resource collector: OFF, pin/hash/ledger identity, lock release and bounded cut PASS");
 	return 0;
 }

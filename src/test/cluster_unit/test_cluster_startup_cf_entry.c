@@ -7059,7 +7059,7 @@ main(void)
 		UT_DONE();
 		return ut_failed_count != 0;
 	}
-	UT_PLAN(267);
+	UT_PLAN(268);
 	UT_RUN(startup_cf_retirement_resamples_quorum_before_resuming_root);
 	UT_RUN(startup_cf_pending_quorum_honors_shutdown_and_authority_loss_after_ack);
 	UT_RUN(startup_cf_timeout_waits_for_exact_completion_before_begin);
@@ -7168,6 +7168,7 @@ main(void)
 	UT_RUN(generic_cf_refusal_consumes_authority_before_any_retry);
 	UT_RUN(generic_cf_drift_never_consumes_a_different_publication);
 	UT_RUN(generic_cf_unconfirmed_pin_release_never_restores_authority);
+	UT_RUN(rejoin_initial_cf_wait_rechecks_monotonic_deadline);
 	UT_RUN(rejoin_cf_wait_keeps_original_staged_publication);
 	UT_RUN(rejoin_unconfirmed_walr_is_not_a_cf_wait);
 	UT_RUN(rejoin_requalifies_at_actual_write_boundary);

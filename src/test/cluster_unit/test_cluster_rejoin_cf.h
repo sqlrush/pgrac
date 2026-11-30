@@ -19,6 +19,9 @@ static uint64 rejoin_proven_incarnation;
 static unsigned rejoin_reads, rejoin_imports, rejoin_publications;
 static unsigned rejoin_prepares, rejoin_publishes, rejoin_fences, rejoin_polls;
 static unsigned rejoin_change_during_read;
+static uint64 rejoin_monotonic_us;
+static bool rejoin_change_on_cf_wait;
+static uint64 rejoin_cf_wait_time;
 static bool rejoin_real_marker, rejoin_slot_valid, rejoin_lookup_uses_cf;
 static uint64 rejoin_slot_incarnation, rejoin_slot_generation;
 static ClusterJoinVerdict rejoin_vet_result;
@@ -49,8 +52,11 @@ rejoin_lookup(int32 node, ClusterControlRootIdentity *identity,
 	++rejoin_reads;
 	if (rejoin_lookup_uses_cf) {
 		++g_next_request_id;
-		if (!cluster_cf_lock(ShareLock))
+		if (!cluster_cf_lock(ShareLock)) {
+			if (rejoin_change_on_cf_wait)
+				rejoin_monotonic_us = rejoin_cf_wait_time;
 			return CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE;
+		}
 		UT_ASSERT(cluster_cf_held_is_clusterwide(ShareLock));
 	}
 	if (rejoin_lookup_result == CLUSTER_CONTROL_ROOT_OK_PRIMARY
@@ -61,7 +67,9 @@ rejoin_lookup(int32 node, ClusterControlRootIdentity *identity,
 		if (rejoin_reads == 2 && rejoin_change_during_read == 1)
 			++rejoin_slot_generation;
 		else if (rejoin_reads == 2 && rejoin_change_during_read == 2)
-			owner_clock = rejoin_stage.async.deadline_us;
+			rejoin_monotonic_us = rejoin_stage.async.deadline_us;
+		else if (rejoin_reads == 2 && rejoin_change_during_read == 3)
+			rejoin_monotonic_us = 0;
 	}
 	if (rejoin_lookup_uses_cf)
 		UT_ASSERT_EQ(cluster_cf_unlock_confirmed(ShareLock), CLUSTER_CF_RELEASE_CONFIRMED);
@@ -234,7 +242,7 @@ rejoin_external_release(int32 node)
 #define cluster_reconfig_poll_join_fence_stage rejoin_fence
 #define cluster_reconfig_set_prebump_sync_active rejoin_prebump
 #define cluster_reconfig_external_rejoin_release_slot rejoin_external_release
-#define cluster_storage_quorum_now_us() ((uint64)owner_clock)
+#define cluster_storage_quorum_now_us() (rejoin_monotonic_us)
 #include "test_cluster_rejoin_cf.inc"
 #undef cluster_storage_quorum_now_us
 #undef cluster_reconfig_external_rejoin_release_slot
@@ -284,8 +292,8 @@ rejoin_stage_reset(void)
 	rejoin_stage.submitted = true;
 	rejoin_stage.node_id = 0;
 	rejoin_stage.admitted_incarnation = 77;
-	rejoin_stage.async.deadline_us = (uint64)owner_clock + UINT64_C(10000000);
-	rejoin_stage.async.submitted_at = owner_clock;
+	rejoin_stage.async.deadline_us = rejoin_monotonic_us + UINT64_C(10000000);
+	rejoin_stage.async.submitted_at = rejoin_monotonic_us;
 	rejoin_stage.marker.magic = CLUSTER_JCMK_MAGIC;
 	rejoin_stage.marker.version = CLUSTER_JCMK_VERSION;
 	rejoin_stage.marker.phase = CLUSTER_JCMK_PHASE_COMMITTED;
@@ -338,6 +346,9 @@ rejoin_fixture(uint32 lifecycle)
 	rejoin_prepares = rejoin_publishes = rejoin_fences = rejoin_polls = 0;
 	rejoin_real_marker = rejoin_lookup_uses_cf = false;
 	rejoin_change_during_read = 0;
+	rejoin_change_on_cf_wait = false;
+	rejoin_monotonic_us = 1000;
+	owner_clock = Max(owner_clock, INT64CONST(1000000000000));
 	rejoin_slot_valid = true;
 	rejoin_slot_incarnation = 77;
 	rejoin_slot_generation = 1;
@@ -623,7 +634,7 @@ UT_TEST(rejoin_retained_ack_requires_its_exact_cf_receipt)
 /* Break caught: ACK survives a real context/member/slot change or deadline. */
 UT_TEST(rejoin_retained_ack_rechecks_context_and_original_deadline)
 {
-	for (unsigned field = 0; field < 14; ++field) {
+	for (unsigned field = 0; field < 15; ++field) {
 		uint64 before, cookie, epoch = owner_epoch, generation = owner_generation;
 		uint64 boot;
 		PGPROC *proc = MyProc;
@@ -661,9 +672,11 @@ UT_TEST(rejoin_retained_ack_rechecks_context_and_original_deadline)
 		else if (field == 11)
 			rejoin_vet_result = CLUSTER_JOIN_REJECT_NOT_READY;
 		else if (field == 12)
-			owner_clock = rejoin_stage.async.deadline_us;
-		else
+			rejoin_monotonic_us = rejoin_stage.async.deadline_us;
+		else if (field == 13)
 			entry_authority = false;
+		else
+			rejoin_monotonic_us = 0;
 		UT_ASSERT(cluster_reconfig_poll_join_commit_stage());
 		UT_ASSERT(!rejoin_stage.async.has_staged_event);
 		UT_ASSERT_EQ(pg_atomic_read_u64(&rejoin_state.join_reject_count), 1);
@@ -798,7 +811,7 @@ UT_TEST(rejoin_retained_ack_does_not_retry_hard_or_preexisting_cf)
 /* Break caught: a slot change/deadline during fresh I/O binds the old ACK. */
 UT_TEST(rejoin_retained_ack_requalifies_after_fresh_reads_before_bind)
 {
-	for (unsigned field = 1; field <= 2; ++field) {
+	for (unsigned field = 1; field <= 3; ++field) {
 		uint64 before, cookie;
 
 		rejoin_fixture(CLUSTER_CONTROL_ROOT_LIFECYCLE_CLOSED);
@@ -895,7 +908,9 @@ rejoin_drift_after_cf_read(void)
 {
 	UT_ASSERT(cluster_cf_held_is_clusterwide(ExclusiveLock));
 	if (rejoin_write_drift == 0)
-		owner_clock = rejoin_stage.async.deadline_us;
+		rejoin_monotonic_us = rejoin_stage.async.deadline_us;
+	else if (rejoin_write_drift == 2)
+		rejoin_monotonic_us = 0;
 	else
 		++rejoin_slot_generation;
 }
@@ -907,7 +922,7 @@ UT_TEST(rejoin_requalifies_at_actual_write_boundary)
 								  CLUSTER_CONTROL_ROOT_LIFECYCLE_RECOVERY_COMPLETE };
 
 	for (unsigned i = 0; i < lengthof(lifecycles); ++i)
-		for (rejoin_write_drift = 0; rejoin_write_drift < 2; ++rejoin_write_drift) {
+		for (rejoin_write_drift = 0; rejoin_write_drift < 3; ++rejoin_write_drift) {
 			rejoin_fixture(lifecycles[i]);
 			rejoin_real_marker = generic_rejoin_io = true;
 			g_seven_result = CLUSTER_LOCK_ACQUIRE_OK_GRANTED;
@@ -923,4 +938,25 @@ UT_TEST(rejoin_requalifies_at_actual_write_boundary)
 			UT_ASSERT(!cluster_cf_held(ExclusiveLock));
 			rejoin_finish();
 		}
+}
+
+UT_TEST(rejoin_initial_cf_wait_rechecks_monotonic_deadline)
+{
+	for (unsigned failure = 0; failure < 2; ++failure) {
+		uint64 cookie;
+
+		rejoin_fixture(CLUSTER_CONTROL_ROOT_LIFECYCLE_CLOSED);
+		rejoin_real_marker = rejoin_lookup_uses_cf = true;
+		rejoin_change_on_cf_wait = true;
+		rejoin_cf_wait_time = failure == 0 ? rejoin_stage.async.deadline_us : 0;
+		UT_ASSERT(cluster_reconfig_poll_join_commit_stage());
+		UT_ASSERT(!rejoin_stage.async.has_staged_event);
+		UT_ASSERT_EQ(pg_atomic_read_u64(&rejoin_state.join_reject_count), 1);
+		UT_ASSERT_EQ(rejoin_imports | rejoin_publications | rejoin_prepares | prepared_writes, 0);
+		cookie = cluster_cf_owner_cookie(ShareLock);
+		UT_ASSERT(cookie != 0 && acknowledge_retirements());
+		cluster_cf_retirement_poll();
+		UT_ASSERT(cluster_cf_release_completed(ShareLock, cookie));
+		rejoin_finish();
+	}
 }

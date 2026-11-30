@@ -263,6 +263,7 @@ int main(void) {
 		cluster_wait_trace_requester_gate_emit(&requester);
 	assert(strstr(last, "event=LIMIT family=PCM_REQUESTER_GATE") && strstr(last, "evidence_complete=0"));
 	forbid_ereport = false;
-	puts("tx identity / wait resources trace: OFF, identities and independent budgets PASS");
+	puts("1..1");
+	puts("ok 1 - tx identity / wait resources trace: OFF, identities and independent budgets PASS");
 	return 0;
 }

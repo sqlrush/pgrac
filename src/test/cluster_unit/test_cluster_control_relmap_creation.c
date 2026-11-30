@@ -721,6 +721,7 @@ main(int argc, char **argv)
 
 	if (argc > 1 && !strcmp(argv[1], "--original"))
 		return original_native_reservations_main(1, argv);
+	UT_PLAN(31);
 	UT_RUN(independent_target_persists_before_creator_borrow);
 	UT_RUN(complete_exact_pair_makes_only_target_available);
 	UT_RUN(existing_target_database_refuses_without_reissue);

@@ -2423,6 +2423,7 @@ test_cluster_startup_cf_callsite.inc: $(top_srcdir)/src/backend/access/transam/x
 	mv $@.tmp $@
 
 test_cluster_startup_cf_entry: test_cluster_startup_cf_entry.c test_cluster_cf_enqueue.c test_cluster_cf_deadline.h test_cluster_ir_pin_deadline.h test_cluster_seal_deadline.h \
+		$(top_srcdir)/src/include/cluster/cluster_cf_enqueue.h test_cluster_startup_interrupt_fixture.h \
 		$(top_srcdir)/src/backend/cluster/cluster_wal_inputs_job_private.h \
 		test_cluster_classification_cf.h test_cluster_classification_cf.inc \
 		test_cluster_typed_root_budget.h test_cluster_typed_root_budget.inc \

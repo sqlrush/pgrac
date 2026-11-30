@@ -3667,7 +3667,7 @@ cluster_reconfig_poll_join_fence_stage(void)
 
 /* The stage deadline is inherited once, never renewed by a CF attempt. */
 static bool
-cluster_reconfig_join_bind_context_current(TimestampTz now)
+cluster_reconfig_join_bind_context_current(uint64 now_us)
 {
 	ClusterReconfigJoinBindContinuation *bind = &join_commit_stage.bind;
 
@@ -3685,19 +3685,19 @@ cluster_reconfig_join_bind_context_current(TimestampTz now)
 			 || join_commit_stage.node_id != bind->marker.node_id
 			 || join_commit_stage.admitted_incarnation != bind->observed_incarnation
 			 || join_commit_stage.async.deadline_us == 0
-			 || (uint64)now >= join_commit_stage.async.deadline_us);
+			 || now_us == 0 || now_us >= join_commit_stage.async.deadline_us);
 }
 
 /* Do not block LMON: it owns the original CONTROL service needed for the
  * exact ACK. Returning pending leaves this work on its existing latch/tick.
  * No timeout slice, wake, or absent hold is a completion receipt. */
 static int
-cluster_reconfig_join_bind_cf_poll(TimestampTz now)
+cluster_reconfig_join_bind_cf_poll(uint64 now_us)
 {
 	ClusterReconfigJoinBindContinuation *bind = &join_commit_stage.bind;
 	ClusterCfRetirementSnapshot current;
 
-	if (!cluster_reconfig_join_bind_context_current(now))
+	if (!cluster_reconfig_join_bind_context_current(now_us))
 		return -1;
 	if (!bind->cf_waiting)
 		return cluster_cf_held(ShareLock) || cluster_cf_held(ExclusiveLock) ? -1 : 0;
@@ -3733,11 +3733,12 @@ cluster_reconfig_join_bind_current(bool publishing)
 	ClusterReconfigJoinBindContinuation *bind = &join_commit_stage.bind;
 	uint64 incarnation = 0;
 	uint64 generation = 0;
+	uint64 now_us = cluster_storage_quorum_now_us();
 
-	return (publishing ? cluster_reconfig_join_bind_context_current(GetCurrentTimestamp())
+	return (publishing ? cluster_reconfig_join_bind_context_current(now_us)
 							 && !bind->cf_waiting && !cluster_cf_held(ShareLock)
 							 && cluster_cf_held_is_clusterwide(ExclusiveLock)
-					   : cluster_reconfig_join_bind_cf_poll(GetCurrentTimestamp()) == 0)
+					   : cluster_reconfig_join_bind_cf_poll(now_us) == 0)
 		   && cluster_reconfig_get_observed_slot(join_commit_stage.node_id, &incarnation,
 												 &generation)
 		   && incarnation == bind->observed_incarnation && generation == bind->observed_generation
@@ -3876,7 +3877,7 @@ cluster_reconfig_poll_join_commit_stage(void)
 			}
 			bind->cf_mode = attempt.mode;
 			bind->cf_waiting = true;
-			if (cluster_reconfig_join_bind_cf_poll(GetCurrentTimestamp()) < 0)
+			if (cluster_reconfig_join_bind_cf_poll(cluster_storage_quorum_now_us()) < 0)
 				goto reject_bind;
 			return true;
 		}

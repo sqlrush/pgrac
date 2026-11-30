@@ -338,6 +338,7 @@ main(int argc, char **argv)
 {
 	(void)argc;
 	(void)argv;
+	UT_PLAN(8);
 	UT_RUN(real_pair_receipts_publish_then_ordinary_reader_uses_target_identity);
 	UT_RUN(each_sync_failure_keeps_receipt_output_and_persistent_creation_debt);
 	UT_RUN(missing_partial_corrupt_and_wrong_birth_never_produce_receipts);
