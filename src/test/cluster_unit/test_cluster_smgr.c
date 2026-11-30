@@ -44,6 +44,9 @@
 #include <stdarg.h>
 
 #include "cluster/cluster_ko.h"
+#include "cluster/cluster_sinval.h"
+#include "commands/tablespace.h"
+#include "storage/md.h"
 #include "cluster/storage/cluster_smgr.h"
 #include "cluster/storage/cluster_shared_fs.h"
 
@@ -255,13 +258,6 @@ errhint(const char *f pg_attribute_unused(), ...)
 {
 	return 0;
 }
-void
-elog_start(const char *f pg_attribute_unused(), int l pg_attribute_unused(),
-		   const char *fn pg_attribute_unused())
-{}
-void
-elog_finish(int e pg_attribute_unused(), const char *f pg_attribute_unused(), ...)
-{}
 void
 pre_format_elog_string(int n pg_attribute_unused(), const char *d pg_attribute_unused())
 {}
@@ -1017,6 +1013,7 @@ UT_TEST(test_remote_invalidation_counter_is_atomic_and_monotonic)
 	RelFileLocator rl = { .spcOid = 1664, .dbOid = 5, .relNumber = 16387 };
 	uint64 baseline;
 	uint64 final;
+	uint64 (*p_get)(void) = cluster_smgr_get_remote_invalidation_stub_call_count;
 
 	baseline = cluster_smgr_get_remote_invalidation_stub_call_count();
 
@@ -1038,7 +1035,6 @@ UT_TEST(test_remote_invalidation_counter_is_atomic_and_monotonic)
 	 * spec-2.27 amend will rename it in lockstep with the counter
 	 * rename.
 	 */
-	uint64 (*p_get)(void) = cluster_smgr_get_remote_invalidation_stub_call_count;
 	UT_ASSERT_NOT_NULL((void *)p_get);
 }
 

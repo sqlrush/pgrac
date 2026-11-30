@@ -4,6 +4,7 @@
 
 #include "storage/relfilelocator.h"
 
+extern unsigned drop_files_unlink_attempts;
 extern bool drop_files_setup(const char *root);
 extern bool drop_files_seed(RelFileLocator locator);
 extern bool drop_files_path(RelFileLocator locator, ForkNumber fork, char path[MAXPGPATH]);

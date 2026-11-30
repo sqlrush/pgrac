@@ -14,6 +14,7 @@
 #include "cluster/cluster_space_recovery.h"
 #include "cluster/cluster_undo_recovery.h"
 #include "cluster/cluster_wal_thread.h"
+#include "cluster/storage/cluster_drop_witness.h"
 #include "cluster/storage/cluster_shared_fs.h"
 #include "cluster/storage/cluster_smgr.h"
 #include "storage/md.h"
@@ -25,7 +26,7 @@
 
 static ClusterSpaceIdentityKey restart_key;
 static SMgrRelationData handles[2];
-static unsigned handle_count, sync_mask;
+static unsigned handle_count, sync_mask, live_space_mask;
 unsigned drop_crash_native_calls, drop_crash_sync_calls;
 
 void
@@ -36,11 +37,13 @@ drop_crash_replay_begin(const ClusterSpaceIdentityKey *key, const RelFileLocator
 		abort();
 	restart_key = *key;
 	handle_count = count;
-	sync_mask = 0;
+	sync_mask = live_space_mask = 0;
 	memset(handles, 0, sizeof(handles));
 	for (unsigned i = 0; i < count; i++) {
 		handles[i].smgr_rlocator = (RelFileLocatorBackend){targets[i], InvalidBackendId};
 		handles[i].smgr_which = CLUSTER_SMGR_SMGRSW_INDEX;
+		if (drop_files_exists(targets[i], SPACE_FORKNUM))
+			live_space_mask |= 1u << i;
 	}
 	drop_crash_native_calls = drop_crash_sync_calls = 0;
 }
@@ -81,12 +84,16 @@ target_blocks(SMgrRelation rel, ForkNumber fork)
 static void
 drop_buffers(SMgrRelation *rels, int count)
 {
+	int found = 0;
+
 	drop_crash_before_delete();
-	if (count != (int)handle_count)
+	for (unsigned i = 0; i < handle_count; i++)
+		if (live_space_mask & (1u << i)) {
+			if (found >= count || rels[found++] != &handles[i])
+				abort();
+		}
+	if (found == 0 || found != count)
 		abort();
-	for (int i = 0; i < count; i++)
-		if (rels[i] != &handles[i])
-			abort();
 	drop_crash_native_calls++;
 }
 

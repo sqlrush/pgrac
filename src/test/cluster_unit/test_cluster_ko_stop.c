@@ -4154,9 +4154,7 @@ static const struct {
 #define cluster_cr_pool_rel_generation_enabled() false
 #define cluster_cr_pool_unlink_locator(locator) ((void)(locator))
 #define cluster_cr_pool_bump_epoch() ((void)0)
-#define cluster_smgr_sync_cold_drop_data(locator) (abort(), false)
 #include "test_cluster_ko_unlink.inc"
-#undef cluster_smgr_sync_cold_drop_data
 #undef smgrdounlinkall
 #undef smgrsw
 #undef palloc

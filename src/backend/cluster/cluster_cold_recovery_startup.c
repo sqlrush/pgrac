@@ -1384,8 +1384,7 @@ cold_scan_and_seal(ClusterColdTypedV1 *typed, const ColdRoot *roots,
 	}
 	if (!cold_side_create(typed))
 		return false;
-	detail = cluster_cold_plan_set_space_check_v1(typed->plan, cluster_cold_space_check_v1,
-												  &typed->observer);
+	detail = cluster_cold_plan_set_space_check_v1(typed->plan, cluster_cold_typed_space_check_v1, typed);
 	if (detail != CLUSTER_COLD_OK) {
 		cold_refuse(typed, detail, "SPACE check refused: %s", cold_detail_name(detail));
 		return false;

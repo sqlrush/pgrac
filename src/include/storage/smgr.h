@@ -94,7 +94,7 @@ typedef uint8 SmgrUnlinkMode;
 #define SMGR_UNLINK_NORMAL		0
 #define SMGR_UNLINK_REDO		1
 #ifdef USE_PGRAC_CLUSTER
-/* Only a preflighted cold COMMIT with multiple typed DROP targets. */
+/* The cold COMMIT owner handles shared SPACE after its durable group barrier. */
 #define SMGR_UNLINK_COLD_DROP	2
 #endif
 

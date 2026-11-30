@@ -5,6 +5,7 @@
  * controlled unit boundaries. No postmaster or wall-clock deadline is needed.
  */
 #include "postgres.h"
+#include "port/pg_bswap.h"
 #include "cluster/cluster_remote_xact.h"
 #include <sys/wait.h>
 int drop_crash_inherited_side_main(void);
@@ -21,9 +22,12 @@ extern __typeof__(cluster_remote_xact_store_terminal_v2) side_fixture_store_term
 #include "test_cluster_drop_crash_files.h"
 #include "test_cluster_drop_crash_replay.h"
 #include "test_cluster_drop_crash_space.h"
+#include "test_cluster_drop_crash_space_passes.inc"
 
 static RelFileLocator targets[2];
 static unsigned target_count;
+static unsigned expected_native_calls;
+static char witness_path[MAXPGPATH];
 static struct stat main_before[lengthof(targets)];
 
 enum CrashWindow
@@ -40,6 +44,29 @@ enum CrashWindow
 	SECOND_AUX_UNLINK_FAILURE,
 	SECOND_SPACE_UNLINK_FAILURE
 };
+
+enum WitnessChange {
+	WITNESS_INTACT,
+	WITNESS_NEVER_PUBLISHED,
+	WITNESS_REMOVED,
+	WITNESS_BAD_CRC,
+	WITNESS_OTHER_DATABASE,
+	WITNESS_OTHER_END,
+	WITNESS_OTHER_XID,
+	WITNESS_OTHER_RECORD_CRC,
+	WITNESS_OTHER_PAYLOAD,
+	WITNESS_MISSING_MAIN,
+	WITNESS_REPLACED_MAIN,
+	WITNESS_ALL_RETIRED
+};
+
+static bool
+witness_absent(void)
+{
+	struct stat st;
+
+	return lstat(witness_path, &st) < 0 && errno == ENOENT;
+}
 
 static pg_crc32c
 record_crc(const XLogRecord *record)
@@ -117,6 +144,7 @@ read_commit_plan(int fd)
 	RfPageOnlineRecordIdentityV1 identity = { 0 };
 	RfDetachedRecordPlanV1 routed = { 0 };
 	FakeXactRecord bind;
+	ClusterWalSourceRef source = drop_pass_claim();
 	XLogRecPtr lower = 100;
 	RfContributorStreamCutV1 cut = { .failed_thread = 3, .timeline_id = 7,
 		.origin_owner_incarnation = 19, .flags = RF_CONTRIBUTOR_CUT_COMPLETE,
@@ -143,6 +171,10 @@ read_commit_plan(int fd)
 	memset(request.storage_uuid, 0x44, 16);
 	if (rf_side_online_plan_create_v1(&request, &plan) != RF_PAGE_PROOF_DETAIL_OK)
 		goto done;
+	if (!rf_side_online_plan_bind_sources_v1(plan, &source, 1)) {
+		rf_side_online_plan_destroy_v1(&plan);
+		goto done;
+	}
 	undo_header_bind(&bind, 0);
 	undo_header_feed(plan, &bind, lower);
 	identity.record.system_identifier = request.system_identifier;
@@ -192,7 +224,9 @@ cluster_remote_xact_store_terminal_v2(int origin, TransactionId xid, bool prepar
 	const uint8 digest[CLUSTER_REMOTE_XACT_PREPARE_DIGEST_BYTES],
 	ClusterRemoteXactOutcome outcome, SCN scn, TimestampTz time, bool wrap_valid, uint16 wrap)
 {
-	UT_ASSERT_EQ(drop_crash_native_calls, 1);
+	UT_ASSERT_EQ(drop_crash_native_calls, expected_native_calls);
+	if (target_count > 1)
+		UT_ASSERT(witness_absent());
 	UT_ASSERT_EQ(drop_crash_sync_calls, target_count);
 	for (unsigned i = 0; i < target_count; i++) {
 		UT_ASSERT(reserved_main(i));
@@ -257,8 +291,116 @@ read_images(RelFileLocator locator, ForkImages *images)
 	return true;
 }
 
+/* Alter a single field of the persisted big-endian v1 witness and, except
+ * for the CRC case, give the changed bytes a valid whole-image CRC32C. */
+static bool
+change_witness(enum WitnessChange change, const ClusterSpaceStructureChange *drop)
+{
+	enum { HEADER_BYTES = 80, CRC_OFFSET = 12 };
+	uint8 bytes[HEADER_BYTES + 2 * (CLUSTER_SPACE_STRUCTURE_WAL_BYTES + 32)];
+	struct stat st;
+	pg_crc32c crc;
+	uint32 encoded;
+	int fd = open(witness_path, O_RDWR | O_NOFOLLOW);
+	bool ok = false;
+
+	if (fd < 0)
+		return false;
+	if (fstat(fd, &st) != 0 || st.st_size != sizeof(bytes) ||
+		pread(fd, bytes, sizeof(bytes), 0) != sizeof(bytes))
+		goto done;
+	switch (change) {
+		case WITNESS_BAD_CRC:
+			bytes[CRC_OFFSET] ^= 1;
+			break;
+		case WITNESS_OTHER_DATABASE:
+			bytes[31] ^= 1; /* database_incarnation */
+			break;
+		case WITNESS_OTHER_END:
+			bytes[71] ^= 8; /* end_rec_ptr */
+			break;
+		case WITNESS_OTHER_XID:
+			bytes[75] ^= 1;
+			break;
+		case WITNESS_OTHER_RECORD_CRC:
+			bytes[79] ^= 1;
+			break;
+		case WITNESS_OTHER_PAYLOAD: {
+			ClusterSpaceStructureChange other = *drop;
+
+			/* A valid tombstone, but for a different object incarnation. */
+			other.identity.expected.incarnation[0]++;
+			other.identity.result.incarnation[0]++;
+			other.reservation.before.identity = other.identity.expected;
+			other.reservation.result.identity = other.identity.result;
+			if (!cluster_space_structure_wal_encode(&other, bytes + HEADER_BYTES,
+												   CLUSTER_SPACE_STRUCTURE_WAL_BYTES))
+				goto done;
+			break;
+		}
+		default:
+			goto done;
+	}
+	if (change != WITNESS_BAD_CRC) {
+		memset(bytes + CRC_OFFSET, 0, sizeof(encoded));
+		INIT_CRC32C(crc);
+		COMP_CRC32C(crc, bytes, sizeof(bytes));
+		FIN_CRC32C(crc);
+		encoded = pg_hton32(crc);
+		memcpy(bytes + CRC_OFFSET, &encoded, sizeof(encoded));
+	}
+	ok = pwrite(fd, bytes, sizeof(bytes), 0) == sizeof(bytes) && fsync(fd) == 0;
+done:
+	return close(fd) == 0 && ok;
+}
+
+static bool
+alter_partial_result(enum WitnessChange change, const ClusterSpaceStructureChange *drops)
+{
+	char path[MAXPGPATH], moved[MAXPGPATH];
+	int fd;
+
+	switch (change) {
+		case WITNESS_INTACT:
+			return true;
+		case WITNESS_REMOVED:
+			return unlink(witness_path) == 0;
+		case WITNESS_MISSING_MAIN:
+		case WITNESS_REPLACED_MAIN:
+			if (!drop_files_path(targets[0], MAIN_FORKNUM, path) ||
+				snprintf(moved, sizeof(moved), "%s.original", path) >= sizeof(moved) ||
+				rename(path, moved) != 0)
+				return false;
+			if (change == WITNESS_MISSING_MAIN)
+				return true;
+			fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+			return fd >= 0 && close(fd) == 0;
+		case WITNESS_ALL_RETIRED:
+			return drop_files_path(targets[1], SPACE_FORKNUM, path) && unlink(path) == 0;
+		default:
+			return change_witness(change, drops);
+	}
+}
+
+/* The same empty MAIN and missing first SPACE can exist without publication.
+ * Create this negative fixture before allowing the first recovery callback. */
+static bool
+partial_without_witness(void)
+{
+	char path[MAXPGPATH];
+
+	for (unsigned i = 0; i < target_count; i++) {
+		if (!drop_files_path(targets[i], MAIN_FORKNUM, path) || truncate(path, 0) != 0)
+			return false;
+		for (ForkNumber f = FSM_FORKNUM; f <= (i == 0 ? SPACE_FORKNUM : INIT_FORKNUM); f++)
+			if (!drop_files_path(targets[i], f, path) || unlink(path) != 0)
+				return false;
+	}
+	return witness_absent();
+}
+
 static void
-check_window_at_aux(enum CrashWindow window, ForkNumber aux_fork)
+check_window_fault(enum CrashWindow window, ForkNumber aux_fork, enum WitnessChange change)
 {
 	char root[] = "/tmp/pgrac-drop-crash-XXXXXX", mainpath[MAXPGPATH], aux[MAXPGPATH];
 	ClusterSpaceStructureChange drops[] = {space_drop_fixture(16384), space_drop_fixture(16385)};
@@ -324,6 +466,12 @@ check_window_at_aux(enum CrashWindow window, ForkNumber aux_fork)
 		UT_ASSERT(false);
 		goto done;
 	}
+	if (snprintf(witness_path, sizeof(witness_path), "%s/.pgrac-drop-%u-%016llx",
+				 root, op.identity.record.origin_thread,
+				 (unsigned long long)op.identity.record.end_rec_ptr) >= sizeof(witness_path))
+		abort();
+	UT_ASSERT(witness_absent());
+	expected_native_calls = 1;
 	if (window == DANGLING_AUX_UNLINK_FAILURE) {
 		UT_ASSERT(unlink(aux) == 0 && symlink("missing-target", aux) == 0);
 		UT_ASSERT(lstat(aux, &link_before) == 0 && S_ISLNK(link_before.st_mode));
@@ -335,6 +483,25 @@ check_window_at_aux(enum CrashWindow window, ForkNumber aux_fork)
 	native_commit_record_open(&header, &owner, &authority, true);
 	cold_source_fail = window == SOURCE_UNAVAILABLE;
 	drop_crash_replay_begin(&drops[0].identity.result.key, targets, target_count);
+	if (change == WITNESS_NEVER_PUBLISHED) {
+		unsigned unlinks = drop_files_unlink_attempts;
+
+		drop_files_set_unlink_fault(NULL);
+		UT_ASSERT(partial_without_witness());
+		rf_side_online_plan_destroy_v1(&plan);
+		plan = read_commit_plan(fileno(wal));
+		UT_ASSERT(plan != NULL && !drop_crash_space_install(plan, 1));
+		drop_crash_replay_begin(&drops[0].identity.result.key, targets, target_count);
+		UT_ASSERT_NE(rf_side_online_production_apply_record_v1(plan, 1, &op.identity, &owner),
+					 RF_PAGE_PROOF_DETAIL_OK);
+		UT_ASSERT_EQ(drop_files_unlink_attempts, unlinks);
+		UT_ASSERT_EQ(drop_crash_native_calls + drop_crash_sync_calls + canonical_writes
+					 + cold_clog_applies + cold_cache_calls + cold_stats_calls
+					 + prepare_apply.terminal_projection_stores, 0);
+		UT_ASSERT(reserved_main(0) && reserved_main(1));
+		UT_ASSERT(same_fork(targets[1], SPACE_FORKNUM, &before[1].forks[SPACE_FORKNUM]));
+		goto check_survivor;
+	}
 	detail = rf_side_online_production_apply_record_v1(plan, 1, &op.identity, &owner);
 	if (window == OTHER_RECORD || window == OTHER_INCARNATION || window == SOURCE_UNAVAILABLE
 		|| aux_failure) {
@@ -345,6 +512,9 @@ check_window_at_aux(enum CrashWindow window, ForkNumber aux_fork)
 			UT_ASSERT_EQ(canonical_writes + cold_clog_applies, 0);
 		else {
 			const unsigned last = target_count - 1;
+			bool retryable = change == WITNESS_INTACT || change == WITNESS_ALL_RETIRED;
+			unsigned unlinks;
+			struct stat observed_main;
 
 			drop_files_set_unlink_fault(NULL);
 			for (unsigned i = 0; i < target_count; i++)
@@ -366,10 +536,21 @@ check_window_at_aux(enum CrashWindow window, ForkNumber aux_fork)
 					for (ForkNumber f = FSM_FORKNUM; f < SPACE_FORKNUM; f++)
 						UT_ASSERT(!drop_files_exists(targets[i], f));
 			}
+			if (window == SECOND_SPACE_UNLINK_FAILURE) {
+				UT_ASSERT(lstat(witness_path, &retained) == 0 && S_ISREG(retained.st_mode));
+				UT_ASSERT(alter_partial_result(change, drops));
+				if (change == WITNESS_REPLACED_MAIN) {
+					UT_ASSERT(drop_files_path(targets[0], MAIN_FORKNUM, mainpath));
+					UT_ASSERT(stat(mainpath, &observed_main) == 0 && !reserved_main(0));
+				}
+			} else if (multiple)
+				UT_ASSERT(witness_absent());
+			unlinks = drop_files_unlink_attempts;
 			rf_side_online_plan_destroy_v1(&plan);
 			plan = read_commit_plan(fileno(wal));
-			UT_ASSERT(plan != NULL && drop_crash_space_install(plan, 1)
-					  == (window != SECOND_SPACE_UNLINK_FAILURE));
+			if (plan != NULL && window == SECOND_SPACE_UNLINK_FAILURE && change == WITNESS_INTACT)
+				check_drop_passes(plan, 1, 0);
+			UT_ASSERT(plan != NULL && drop_crash_space_install(plan, 1) == retryable);
 			/* Keep the committed TT bytes. Reopen the same record and
 			 * recheck each target's own SPACE identity before retrying. */
 			if (!ut_current_failed) {
@@ -378,19 +559,54 @@ check_window_at_aux(enum CrashWindow window, ForkNumber aux_fork)
 				cold_clog_applies = cold_clog_verifies = cold_cache_calls = 0;
 				cold_source_ready = false;
 				drop_crash_replay_begin(&drops[0].identity.result.key, targets, target_count);
+				expected_native_calls = change == WITNESS_ALL_RETIRED ? 0 : 1;
 				detail = rf_side_online_production_apply_record_v1(plan, 1, &op.identity, &owner);
 				UT_ASSERT_EQ(canonical_writes, 0);
-				if (window == SECOND_SPACE_UNLINK_FAILURE) {
+				if (!retryable) {
+					UT_ASSERT_EQ(drop_files_unlink_attempts, unlinks);
 					UT_ASSERT_NE(detail, RF_PAGE_PROOF_DETAIL_OK);
+					if (change == WITNESS_REMOVED)
+						UT_ASSERT(witness_absent());
+					else {
+						struct stat witness_after;
+
+						UT_ASSERT(lstat(witness_path, &witness_after) == 0 &&
+								  witness_after.st_dev == retained.st_dev &&
+								  witness_after.st_ino == retained.st_ino);
+					}
 					UT_ASSERT_EQ(drop_crash_native_calls + drop_crash_sync_calls
-								 + prepare_apply.terminal_projection_stores + cold_clog_applies, 0);
-					UT_ASSERT(reserved_main(0) && reserved_main(1));
+								 + cold_clog_applies + cold_cache_calls + cold_stats_calls
+								 + prepare_apply.terminal_projection_stores, 0);
+					UT_ASSERT(reserved_main(1));
+					if (change == WITNESS_MISSING_MAIN)
+						UT_ASSERT(!drop_files_exists(targets[0], MAIN_FORKNUM));
+					else if (change == WITNESS_REPLACED_MAIN) {
+						struct stat after_main;
+
+						UT_ASSERT(stat(mainpath, &after_main) == 0 && after_main.st_size == 0 &&
+								  after_main.st_dev == observed_main.st_dev &&
+								  after_main.st_ino == observed_main.st_ino);
+					} else
+						UT_ASSERT(reserved_main(0));
 					UT_ASSERT(!drop_files_exists(targets[0], SPACE_FORKNUM));
 					UT_ASSERT(same_fork(targets[1], SPACE_FORKNUM, &before[1].forks[SPACE_FORKNUM]));
 				} else {
 					UT_ASSERT_EQ(detail, RF_PAGE_PROOF_DETAIL_OK);
 					UT_ASSERT_EQ(prepare_apply.terminal_projection_stores, 1);
 					UT_ASSERT(lstat(aux, &retained) < 0 && errno == ENOENT);
+					if (multiple) {
+						unlinks = drop_files_unlink_attempts;
+						UT_ASSERT(witness_absent());
+						rf_side_online_plan_destroy_v1(&plan);
+						plan = read_commit_plan(fileno(wal));
+						UT_ASSERT(plan != NULL && !drop_crash_space_install(plan, 1));
+						drop_crash_replay_begin(&drops[0].identity.result.key, targets, target_count);
+						UT_ASSERT_NE(rf_side_online_production_apply_record_v1(plan, 1, &op.identity, &owner),
+									 RF_PAGE_PROOF_DETAIL_OK);
+						UT_ASSERT_EQ(drop_crash_native_calls + drop_crash_sync_calls, 0);
+						UT_ASSERT_EQ(drop_files_unlink_attempts, unlinks);
+						UT_ASSERT_EQ(prepare_apply.terminal_projection_stores, 1);
+					}
 				}
 			}
 		}
@@ -405,6 +621,11 @@ check_window_at_aux(enum CrashWindow window, ForkNumber aux_fork)
 		plan = read_commit_plan(fileno(wal));
 		UT_ASSERT(plan != NULL && !drop_crash_space_install(plan, 1));
 	}
+check_survivor:
+	/* After deliberate loss of A's MAIN, recovery is blocked. Check the
+	 * allocator against B's intact reservation in that fault case. */
+	if (change == WITNESS_MISSING_MAIN)
+		target = targets[1];
 	UT_ASSERT_EQ(drop_files_allocate(target, true), survivor.relNumber + 1);
 	UT_ASSERT_EQ(drop_files_allocate(target, false), survivor.relNumber + 1);
 	UT_ASSERT(read_images(survivor, &after) && memcmp(&saved_survivor, &after, sizeof(after)) == 0);
@@ -415,6 +636,12 @@ done:
 	rf_side_online_plan_destroy_v1(&plan);
 	UT_ASSERT_EQ(fclose(wal), 0);
 	UT_ASSERT(rmtree(root, true));
+}
+
+static void
+check_window_at_aux(enum CrashWindow window, ForkNumber aux_fork)
+{
+	check_window_fault(window, aux_fork, WITNESS_INTACT);
 }
 
 static void
@@ -440,9 +667,36 @@ UT_TEST(test_second_target_fsm_failure_retries_both_tombstones)
 	check_window_at_aux(SECOND_AUX_UNLINK_FAILURE, FSM_FORKNUM);
 }
 
-UT_TEST(test_partial_space_retirement_refuses_reopened_commit)
+UT_TEST(test_partial_space_retirement_retries_exact_reopened_commit)
 {
 	check_window_at_aux(SECOND_SPACE_UNLINK_FAILURE, SPACE_FORKNUM);
+}
+
+UT_TEST(test_partial_space_without_witness_never_deletes)
+{
+	check_window_fault(SECOND_SPACE_UNLINK_FAILURE, SPACE_FORKNUM, WITNESS_NEVER_PUBLISHED);
+	check_window_fault(SECOND_SPACE_UNLINK_FAILURE, SPACE_FORKNUM, WITNESS_REMOVED);
+}
+
+UT_TEST(test_changed_witness_cannot_discharge_original_commit)
+{
+	check_window_fault(SECOND_SPACE_UNLINK_FAILURE, SPACE_FORKNUM, WITNESS_BAD_CRC);
+	check_window_fault(SECOND_SPACE_UNLINK_FAILURE, SPACE_FORKNUM, WITNESS_OTHER_DATABASE);
+	check_window_fault(SECOND_SPACE_UNLINK_FAILURE, SPACE_FORKNUM, WITNESS_OTHER_END);
+	check_window_fault(SECOND_SPACE_UNLINK_FAILURE, SPACE_FORKNUM, WITNESS_OTHER_XID);
+	check_window_fault(SECOND_SPACE_UNLINK_FAILURE, SPACE_FORKNUM, WITNESS_OTHER_RECORD_CRC);
+	check_window_fault(SECOND_SPACE_UNLINK_FAILURE, SPACE_FORKNUM, WITNESS_OTHER_PAYLOAD);
+}
+
+UT_TEST(test_missing_or_replaced_main_refuses_before_unlink)
+{
+	check_window_fault(SECOND_SPACE_UNLINK_FAILURE, SPACE_FORKNUM, WITNESS_MISSING_MAIN);
+	check_window_fault(SECOND_SPACE_UNLINK_FAILURE, SPACE_FORKNUM, WITNESS_REPLACED_MAIN);
+}
+
+UT_TEST(test_all_retired_with_witness_syncs_without_native_delete)
+{
+	check_window_fault(SECOND_SPACE_UNLINK_FAILURE, SPACE_FORKNUM, WITNESS_ALL_RETIRED);
 }
 
 int
@@ -450,7 +704,7 @@ main(int argc, char **argv)
 {
 	if (argc != 1 || !drop_crash_space_program(argv[0]))
 		return 1;
-	UT_PLAN(13);
+	UT_PLAN(17);
 	UT_RUN(test_commit_crash_before_file_work);
 	UT_RUN(test_restart_after_durable_space);
 	UT_RUN(test_restart_with_partial_native_unlink);
@@ -463,7 +717,11 @@ main(int argc, char **argv)
 	UT_RUN(test_retry_after_init_unlink_failure);
 	UT_RUN(test_retry_after_dangling_aux_unlink_failure);
 	UT_RUN(test_second_target_fsm_failure_retries_both_tombstones);
-	UT_RUN(test_partial_space_retirement_refuses_reopened_commit);
+	UT_RUN(test_partial_space_retirement_retries_exact_reopened_commit);
+	UT_RUN(test_partial_space_without_witness_never_deletes);
+	UT_RUN(test_changed_witness_cannot_discharge_original_commit);
+	UT_RUN(test_missing_or_replaced_main_refuses_before_unlink);
+	UT_RUN(test_all_retired_with_witness_syncs_without_native_delete);
 	UT_DONE();
 	return ut_failed_count != 0;
 }

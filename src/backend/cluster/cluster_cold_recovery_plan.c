@@ -42,9 +42,12 @@
 
 #ifdef USE_PGRAC_CLUSTER
 
+#include "access/xact.h"
 #include "cluster/cluster_cold_recovery_plan_internal.h"
+#include "cluster/cluster_space_reservation.h"
 #include "cluster/cluster_xid_stripe_xlog.h"
 #include "cluster/storage/cluster_undo_xlog.h"
+#include "utils/memutils.h"
 #include "utils/relmapper.h"
 #include "catalog/pg_tablespace_d.h"
 
@@ -743,6 +746,7 @@ space_record_store(ClusterColdPlanV1 *plan, uint32 canonical, const ClusterColdR
 {
 	bool history = record->end_rec_ptr <= plan->participants[canonical].cut.native_redo;
 	uint32 kept = 0;
+	uint8 *packed = NULL;
 	ColdRecord *stored;
 	ClusterColdDetailV1 detail;
 	uint32 i;
@@ -762,6 +766,29 @@ space_record_store(ClusterColdPlanV1 *plan, uint32 canonical, const ClusterColdR
 										 (uint64)plan->space_count + kept, sizeof(ColdSpaceOp));
 	if (detail != CLUSTER_COLD_OK)
 		return detail;
+	/* The native decoder supplies one fixed-size tombstone per target. Keep
+	 * its original order and total allocation charge when packing that group.
+	 * History has no replay payload, including at an old DROP. */
+	if (!history && record->space_count > 1 && record->rmid == RM_XACT_ID
+		&& (record->info & XLOG_XACT_OPMASK) == XLOG_XACT_COMMIT
+		&& (record->info & XLR_INFO_MASK) == XLR_SPECIAL_REL_UPDATE) {
+		Size bytes;
+
+		if (record->space_count > MaxAllocSize / CLUSTER_SPACE_STRUCTURE_WAL_BYTES)
+			return CLUSTER_COLD_CAPACITY;
+		bytes = (Size)record->space_count * CLUSTER_SPACE_STRUCTURE_WAL_BYTES;
+		for (i = 0; i < record->space_count; i++)
+			if (record->space_ops[i].kind != CLUSTER_COLD_SPACE_DROP
+				|| record->space_ops[i].payload_length != CLUSTER_SPACE_STRUCTURE_WAL_BYTES)
+				return CLUSTER_COLD_SPACE_INVALID;
+		if (!cold_plan_reserve(plan, bytes))
+			return CLUSTER_COLD_CAPACITY;
+		packed = cold_alloc0(bytes);
+		if (packed == NULL) {
+			cold_plan_release(plan, bytes);
+			return CLUSTER_COLD_OOM;
+		}
+	}
 	stored = cold_record(plan, plan->record_count);
 	memset(stored, 0, sizeof(*stored));
 	stored->read_rec_ptr = record->read_rec_ptr;
@@ -786,7 +813,12 @@ space_record_store(ClusterColdPlanV1 *plan, uint32 canonical, const ClusterColdR
 			continue;
 		op = cold_space_op(plan, plan->space_count);
 		memset(op, 0, sizeof(*op));
-		if (!history) {
+		if (packed != NULL) {
+			op->payload = packed + (Size)i * CLUSTER_SPACE_STRUCTURE_WAL_BYTES;
+			op->payload_length = source->payload_length;
+			memcpy(op->payload, source->payload, source->payload_length);
+			op->record_drop_count = record->space_count;
+		} else if (!history) {
 			if (!cold_plan_reserve(plan, source->payload_length))
 				return CLUSTER_COLD_CAPACITY;
 			op->payload = cold_alloc0(source->payload_length);
@@ -1129,7 +1161,6 @@ cluster_cold_plan_space_input_v1(const ClusterColdPlanV1 *plan, uint32 relation,
 								 ClusterColdSpaceInputV1 *out)
 {
 	const ColdSpaceOp *op;
-	const ColdRecord *record;
 	uint32 at;
 
 	if (!plan_valid(plan) || plan->phase != COLD_PHASE_SEALED || out == NULL
@@ -1139,15 +1170,7 @@ cluster_cold_plan_space_input_v1(const ClusterColdPlanV1 *plan, uint32 relation,
 	if (input >= plan->space_relation_start[relation + 1] - plan->space_relation_start[relation])
 		return false;
 	op = cold_space_op(plan, plan->space_inputs[at]);
-	record = cold_record(plan, op->record);
-	memset(out, 0, sizeof(*out));
-	out->kind = op->kind;
-	out->shrink_forks = op->shrink_forks;
-	out->participant = plan->participants[record->participant].input_index;
-	out->read_rec_ptr = record->read_rec_ptr;
-	out->end_rec_ptr = record->end_rec_ptr;
-	out->payload = op->payload;
-	out->payload_length = op->payload_length;
+	cold_space_input_of(plan, op, out);
 	return true;
 }
 
@@ -1301,9 +1324,12 @@ cluster_cold_plan_destroy_v1(ClusterColdPlanV1 **plan_address)
 		cold_free(plan->component_chunks[i]);
 	if (plan->component_chunks != NULL)
 		cold_free(plan->component_chunks);
-	for (i = 0; i < plan->space_count; i++)
-		if (cold_space_op(plan, i)->payload != NULL)
-			cold_free(cold_space_op(plan, i)->payload);
+	for (i = 0; i < plan->space_count; i++) {
+		ColdSpaceOp *op = cold_space_op(plan, i);
+		if (op->payload != NULL && (op->record_drop_count == 0
+			|| i == cold_record(plan, op->record)->first_component))
+			cold_free(op->payload);
+	}
 	for (i = 0; i < plan->space_chunk_count; i++)
 		cold_free(plan->space_chunks[i]);
 	if (plan->space_chunks != NULL)

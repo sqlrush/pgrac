@@ -277,9 +277,11 @@ extern bool cluster_space_drop_replay_commit(XLogReaderState *record, Transactio
  * Neither replay authority nor a durable completion / missing-SPACE proof. */
 extern bool cluster_space_drop_replay_verify_v1(XLogReaderState *record, TransactionId xid);
 
-/* Original native cold COMMIT, after its qualified deletion: bind every
- * native/typed target, sync existing results, then recheck the whole set.
- * Not replay-from-absence authority or the final cold ROOT seal. */
+/* Revalidate the selected record, run native data deletion and retire live
+ * SPACE names under a durable group witness when there are multiple targets. */
+extern bool cluster_space_drop_replay_files_v1(XLogReaderState *record, TransactionId xid,
+											  bool cold_foreign);
+/* Sync and verify the whole result before retiring the group witness. */
 extern bool cluster_space_drop_replay_finish_v1(XLogReaderState *record, TransactionId xid);
 
 /* Executable cold foreign-source owner only, borrowing its immutable,

@@ -7394,18 +7394,8 @@ xact_redo_commit(XLogReaderState *record, xl_xact_parsed_commit *parsed,
 		if (cluster_shared_config && parsed->nspace_drops > 0 && parsed->nrels > 1 &&
 			cluster_cold_replay_window_active_v1())
 		{
-			int			count;
-			RelFileLocator *targets;
-
-			targets = cluster_space_drop_distinct_targets(parsed->xlocators, parsed->nrels, &count);
-			if ((uint32) count < parsed->nspace_drops)
-			{
-				pfree(targets);
-				elog(PANIC, "xact_redo: incomplete native SPACE deletion target set");
-			}
-			DropRelationFiles(targets, count, parsed->nspace_drops > 1
-							  ? SMGR_UNLINK_COLD_DROP : SMGR_UNLINK_REDO);
-			pfree(targets);
+			if (!cluster_space_drop_replay_files_v1(record, xid, false))
+				elog(PANIC, "xact_redo: cold SPACE deletion refused");
 		}
 		else
 #endif

@@ -1023,6 +1023,14 @@ cluster_cold_space_check_v1(void *arg, const RelFileLocator *locator,
 	return true;
 }
 
+bool
+cluster_cold_typed_space_check_v1(void *arg, const RelFileLocator *locator,
+								  const ClusterColdSpaceInputV1 *inputs, uint32 count, uint32 *order)
+{
+	ClusterColdTypedV1 *typed = arg;
+	return cluster_cold_space_check_v1(&typed->observer, locator, inputs, count, order);
+}
+
 /*
  * The participant census and its cold read scope.  By default the census
  * finds exactly the crashed roots the fence plan names, with their cuts;

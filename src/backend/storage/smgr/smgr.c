@@ -501,8 +501,9 @@ smgrdosyncall(SMgrRelation *rels, int nrels)
  * should not be used during transactional operations, since it can't be
  * undone.
  *
- * Redo tolerates files already gone. A grouped cold COMMIT keeps shared
- * SPACE until the data forks of every shared target have been handled.
+ * Redo tolerates files already gone. For SMGR_UNLINK_COLD_DROP, leave shared
+ * SPACE to the record owner, which syncs the data forks and persists the
+ * complete group witness before retiring the first SPACE name.
  */
 void
 smgrdounlinkall(SMgrRelation *rels, int nrels, SmgrUnlinkMode mode)
@@ -511,9 +512,6 @@ smgrdounlinkall(SMgrRelation *rels, int nrels, SmgrUnlinkMode mode)
 	RelFileLocatorBackend *rlocators;
 	ForkNumber	forknum;
 	bool		isRedo = (mode != SMGR_UNLINK_NORMAL);
-#ifdef USE_PGRAC_CLUSTER
-	int			ndeferred = 0;
-#endif
 
 	if (nrels == 0)
 		return;
@@ -665,26 +663,11 @@ smgrdounlinkall(SMgrRelation *rels, int nrels, SmgrUnlinkMode mode)
 			continue;
 		if (mode == SMGR_UNLINK_COLD_DROP && which == CLUSTER_SMGR_SMGRSW_INDEX
 			&& !RelFileLocatorBackendIsTemp(rlocators[i]))
-		{
 			lastfork = SPACE_FORKNUM - 1;
-			/* Reuse the consumed part of the locator array after invalidation. */
-			rlocators[ndeferred++] = rlocators[i];
-		}
 #endif
 		for (forknum = 0; forknum <= lastfork; forknum++)
 			smgrsw[which].smgr_unlink(rlocators[i], forknum, isRedo);
 	}
-
-#ifdef USE_PGRAC_CLUSTER
-	/* An auxiliary unlink can return after WARNING. Keep every target's
-	 * exact tombstone until the entire COMMIT's data work is durable. */
-	for (i = 0; i < ndeferred; i++)
-		if (!cluster_smgr_sync_cold_drop_data(rlocators[i].locator))
-			break;
-	if (i == ndeferred)
-		for (i = 0; i < ndeferred; i++)
-			smgrsw[CLUSTER_SMGR_SMGRSW_INDEX].smgr_unlink(rlocators[i], SPACE_FORKNUM, true);
-#endif
 
 	pfree(rlocators);
 }

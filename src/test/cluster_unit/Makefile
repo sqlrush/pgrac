@@ -6218,12 +6218,14 @@ test_cluster_drop_crash_allocator.inc: $(top_srcdir)/src/backend/catalog/catalog
 
 test_cluster_drop_crash_files.o: test_cluster_drop_crash_files.c test_cluster_drop_crash_files.h \
 		test_cluster_drop_crash_allocator.inc \
+		$(top_srcdir)/src/backend/cluster/storage/cluster_drop_witness.c \
 		$(top_srcdir)/src/backend/cluster/storage/cluster_smgr.c \
 		$(top_srcdir)/src/backend/cluster/storage/cluster_shared_fs_sharedfs.c
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
 
 # Exercise the selected cold COMMIT against the native DROP and allocator.
-DROP_CRASH_FIXTURE_OBJS = test_cluster_drop_crash_files.o test_cluster_drop_crash_space.o
+DROP_CRASH_FIXTURE_OBJS = test_cluster_drop_crash_files.o test_cluster_drop_crash_space.o \
+		test_cluster_cold_space_final_product.o
 test_cluster_drop_crash_space.o: test_cluster_drop_crash_files.h test_cluster_drop_crash_space.h
 test_cluster_space_recovery: test_cluster_drop_crash_space_owner.inc test_cluster_drop_crash_space.h
 clean: clean-drop-crash
@@ -6231,18 +6233,22 @@ clean: clean-drop-crash
 clean-drop-crash:
 	rm -f test_cluster_drop_crash_allocator.inc test_cluster_drop_crash_native.inc
 
-test_cluster_drop_crash: $(DROP_CRASH_FIXTURE_OBJS) test_cluster_drop_crash_replay.h test_cluster_drop_crash_space.h | test_cluster_space_recovery
+test_cluster_drop_crash: test_cluster_drop_crash_space_passes.inc $(DROP_CRASH_FIXTURE_OBJS) test_cluster_drop_crash_replay.h test_cluster_drop_crash_space.h | test_cluster_space_recovery
 test_cluster_drop_crash: test_cluster_drop_crash_replay.o $(top_builddir)/src/backend/cluster/cluster_wal_claim.o xlogreader_fs.o
 test_cluster_drop_crash: CLUSTER_COLD_EXTRA_O = test_cluster_drop_crash_replay.o xlogreader_fs.o $(DROP_CRASH_FIXTURE_OBJS)
 
 test_cluster_drop_crash_replay.o: test_cluster_drop_crash_replay.c test_cluster_drop_crash_files.h test_cluster_drop_crash_replay.h test_cluster_drop_crash_space.h test_cluster_drop_crash_native.inc test_cluster_ko_unlink.inc
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
 
+test_cluster_cold_space_final_product.o test_cluster_space_storage_product.o \
+		test_cluster_drop_crash_files.o test_cluster_drop_crash_space.o test_cluster_drop_crash_replay.o: \
+		$(top_srcdir)/src/include/cluster/storage/cluster_drop_witness.h
+
 test_cluster_drop_crash_native.inc: $(top_srcdir)/src/backend/cluster/cluster_space_storage.c $(top_srcdir)/src/backend/storage/smgr/md.c Makefile
 	awk '/^struct ClusterSpace(Truncate|Drop)State \{/ { structure=1; n++ } \
 	     structure { print } /^};/ { structure=0 } \
-	     /^(space_identity_key_matches|space_namespace_capture|space_namespace|space_locator_compare|cluster_space_drop_distinct_targets|space_drop_namespace|space_drop_replay_commit|space_drop_physical_result|space_cold_drop_postcondition|space_cold_drop_sync|space_drop_replay_verify|space_drop_replay_finish|cluster_space_cold_drop_foreign_preflight_v1|cluster_space_cold_drop_foreign_v1|DropRelationFiles)\(/ { print prev; emit=1; n++ } \
-	     emit { print } /^}/ { emit=0 } { prev=$$0 } END { if (n != 17 || emit || structure) exit 1 }' $(filter %.c,$^) > $@.tmp
+	     /^(space_identity_key_matches|space_namespace_capture|space_namespace|space_locator_compare|cluster_space_drop_distinct_targets|space_drop_namespace|space_drop_group_identity|space_drop_group_files|cluster_space_drop_replay_files_v1|space_drop_replay_commit|space_drop_physical_result|space_cold_drop_postcondition|space_cold_drop_sync|space_drop_replay_verify|space_drop_replay_finish|cluster_space_cold_drop_foreign_preflight_v1|cluster_space_cold_drop_foreign_v1|DropRelationFiles)\(/ { print prev; emit=1; n++ } \
+	     emit { print } /^}/ { emit=0 } { prev=$$0 } END { if (n != 20 || emit || structure) exit 1 }' $(filter %.c,$^) > $@.tmp
 	mv $@.tmp $@
 
 test_cluster_cold_relmap_side test_cluster_drop_crash test_cluster_side_xact test_cluster_pi_contribution test_cluster_recovery_c0_plan test_cluster_cold_tt_redo test_cluster_relmap_pending_side test_cluster_relmap_census_side: %: %.c unit_test.h test_cluster_side_xact.c test_cluster_side_xact_stats.inc test_cluster_undo_header_identity.inc test_cluster_heap_small_scn.inc \
@@ -7131,7 +7137,7 @@ CLUSTER_COLD_PLAN_SPLIT_O = test_cluster_cold_recovery_plan_store_core.o test_cl
 	test_cluster_cold_recovery_plan_space_core.o test_cluster_cold_recovery_plan_schedule_core.o
 CLUSTER_COLD_PLAN_O = test_cluster_cold_recovery_plan_core.o $(CLUSTER_COLD_PLAN_SPLIT_O)
 
-test_cluster_cold_relmap: $(CLUSTER_COLD_PLAN_O)
+test_cluster_cold_relmap test_cluster_drop_crash: $(CLUSTER_COLD_PLAN_O)
 $(CLUSTER_COLD_PLAN_O) test_cluster_cold_recovery_startup_plan_core.o \
 		test_cluster_cold_recovery_refail_plan_core.o test_cluster_cold_recovery_replay_plan_core.o \
 		test_cluster_cold_recovery_startup_core.o test_cluster_recovery_scope_startup.o: \

@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include "access/transam.h"
+#include "access/xlog.h"
 #include "catalog/catalog.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_tablespace_d.h"
@@ -14,6 +15,7 @@
 #include "cluster/cluster_inject.h"
 #include "cluster/cluster_mrp.h"
 #include "cluster/cluster_write_fence.h"
+#include "cluster/storage/cluster_drop_witness.h"
 #include "cluster/storage/cluster_shared_fs.h"
 #include "cluster/storage/cluster_smgr.h"
 #include "miscadmin.h"
@@ -27,6 +29,7 @@ static RelFileLocator next_candidate;
 static bool coupled_candidate;
 static volatile uint32 drop_interrupt_holdoff, drop_cancel_holdoff, drop_crit_section;
 static const char *failed_unlink_path;
+unsigned drop_files_unlink_attempts;
 
 void
 drop_files_set_unlink_fault(const char *path)
@@ -37,6 +40,7 @@ drop_files_set_unlink_fault(const char *path)
 static int
 drop_unlink(const char *path)
 {
+	drop_files_unlink_attempts++;
 	if (failed_unlink_path != NULL && strcmp(path, failed_unlink_path) == 0) {
 		errno = EACCES;
 		return -1;
@@ -96,6 +100,16 @@ static char *drop_root_pointer = drop_root;
 #include "../../backend/cluster/storage/cluster_shared_fs_sharedfs.c"
 #undef unlink
 
+/* Run the witness storage owner on the same root and original checksummed
+ * SPACE pages as the recovery subprocess. */
+#include "storage/bufpage.h"
+#include "storage/checksum.h"
+#include "storage/checksum_impl.h"
+#define cluster_shared_fs_get_active_ops() (&cluster_shared_fs_sharedfs_ops)
+#define DataChecksumsEnabled() true
+#include "../../backend/cluster/storage/cluster_drop_witness.c"
+#undef DataChecksumsEnabled
+
 /* Bind the original smgr's dispatch to its actual cluster_fs implementations.
  * No normal-commit owner or open-handle cache exists on this cold restart. */
 #define InterruptHoldoffCount drop_interrupt_holdoff
@@ -110,7 +124,6 @@ static char *drop_root_pointer = drop_root;
 #define cluster_shared_fs_truncate cluster_shared_fs_sharedfs_truncate
 #define cluster_shared_fs_unlink cluster_shared_fs_sharedfs_unlink
 #define cluster_shared_fs_close cluster_shared_fs_sharedfs_close
-#define cluster_shared_fs_get_active_ops() (&cluster_shared_fs_sharedfs_ops)
 #define RegisterSyncRequest drop_forget
 #define cluster_smgr_user_relations true
 #define cluster_shared_storage_backend CLUSTER_SHARED_FS_BACKEND_CLUSTER_FS
