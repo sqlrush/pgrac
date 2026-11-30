@@ -556,6 +556,24 @@ UT_TEST(test_native_replay_of_present_tt_state_survives_power_loss)
 	UT_ASSERT_EQ(notes, 1);
 }
 
+static void
+set_release_record_fields(ClusterUndoDecoded *decoded)
+{
+	decoded->kind = CLUSTER_UNDO_KIND_TT_CTRC_RELEASE;
+	decoded->opcode = XLOG_UNDO_TT_SLOT_CTRC_RELEASE;
+	decoded->format_version = CLUSTER_UNDO_TT_CTRC_RELEASE_VERSION;
+	decoded->flags = CLUSTER_UNDO_TT_CTRC_RELEASE_ALL_TOUCHED_ACKED;
+	decoded->terminal_status = TT_SLOT_ABORTED;
+	decoded->cluster_epoch = 11;
+	decoded->root_id = 12;
+	decoded->root_generation = 13;
+	decoded->formation_epoch = 14;
+	decoded->admission_record_generation = 15;
+	decoded->seal_generation = 16;
+	decoded->touched_nodes_low = 4;
+	memset(decoded->ack_set_digest, 0x5a, sizeof(decoded->ack_set_digest));
+}
+
 UT_TEST(test_private_abort_head_release_and_exact_stale_results)
 {
 	for (int exact = 0; exact < 2; exact++) {
@@ -597,19 +615,7 @@ UT_TEST(test_private_abort_head_release_and_exact_stale_results)
 		UT_ASSERT_EQ(cluster_undo_prepare_header_v1(&decoded, NULL, 0, base.data, result.data),
 					 CLUSTER_UNDO_HEADER_ALREADY);
 
-		decoded.kind = CLUSTER_UNDO_KIND_TT_CTRC_RELEASE;
-		decoded.opcode = XLOG_UNDO_TT_SLOT_CTRC_RELEASE;
-		decoded.format_version = CLUSTER_UNDO_TT_CTRC_RELEASE_VERSION;
-		decoded.flags = CLUSTER_UNDO_TT_CTRC_RELEASE_ALL_TOUCHED_ACKED;
-		decoded.terminal_status = TT_SLOT_ABORTED;
-		decoded.cluster_epoch = 11;
-		decoded.root_id = 12;
-		decoded.root_generation = 13;
-		decoded.formation_epoch = 14;
-		decoded.admission_record_generation = 15;
-		decoded.seal_generation = 16;
-		decoded.touched_nodes_low = 4;
-		memset(decoded.ack_set_digest, 0x5a, sizeof(decoded.ack_set_digest));
+		set_release_record_fields(&decoded);
 		UT_ASSERT_EQ(cluster_undo_prepare_header_v1(&decoded, NULL, 0, base.data, base.data),
 					 CLUSTER_UNDO_HEADER_APPLY);
 		UT_ASSERT_EQ(slot->flags, TT_SLOT_FLAG_CTRC_RELEASE_PROVEN);
@@ -832,6 +838,43 @@ UT_TEST(test_repeat_reuse_preserves_new_generation_after_abort_and_set_head)
 	}
 }
 
+UT_TEST(test_repeat_reuse_preserves_released_aborted_slot_with_head)
+{
+	ReuseWalFixture wal;
+	ClusterUndoDecoded release = { .instance = 3, .segment_id = 513, .slot_offset = 4,
+								   .expected_generation = 9, .wrap = 2, .xid = 701 };
+	ClusterUndoDecoded reuse = { .kind = CLUSTER_UNDO_KIND_SEGMENT_REUSE,
+								 .opcode = XLOG_UNDO_SEGMENT_REUSE, .instance = 3, .segment_id = 513,
+								 .expected_generation = 8, .new_generation = 9,
+								 .has_payload = true, .has_fpi = true, .payload_length = BLCKSZ };
+	PGAlignedBlock saved, out;
+	TTSlot *slot = &((UndoSegmentHeaderData *)disk.data)->tt_slots[4];
+	const UBA head = uba_encode(513, 2, 4, 48);
+
+	init_reuse_fixture(&wal);
+	apply_record(XLOG_UNDO_SEGMENT_REUSE, &wal, sizeof(wal));
+	replay_abort_and_head(0x2200);
+	set_release_record_fields(&release);
+	UT_ASSERT_EQ(cluster_undo_prepare_header_v1(&release, NULL, 0, disk.data, disk.data),
+				 CLUSTER_UNDO_HEADER_APPLY);
+	UT_ASSERT_EQ(slot->flags, TT_SLOT_FLAG_CTRC_RELEASE_PROVEN);
+	UT_ASSERT_EQ(memcmp(&slot->first_undo_block, &head, sizeof(head)), 0);
+	UT_ASSERT(cluster_undo_segment_header_seal(disk.data));
+	saved = durable = disk;
+	fixture_power_loss();
+	reset_io();
+	UT_ASSERT_EQ(cluster_undo_prepare_header_at_lsn_v1(
+					 &reuse, (const uint8 *)wal.image, BLCKSZ, 0x2000, disk.data, out.data),
+				 CLUSTER_UNDO_HEADER_ALREADY);
+	UT_ASSERT(try_replay_record(XLOG_UNDO_SEGMENT_REUSE, &wal, sizeof(wal)));
+	UT_ASSERT_EQ(skips, 1);
+	UT_ASSERT_EQ(extends + writes + applies, 0);
+	UT_ASSERT_EQ(syncs, 1);
+	UT_ASSERT_EQ(dirsyncs, 1);
+	UT_ASSERT_EQ(memcmp(disk.data, saved.data, BLCKSZ), 0);
+	UT_ASSERT_EQ(memcmp(durable.data, saved.data, BLCKSZ), 0);
+}
+
 UT_TEST(test_repeat_reuse_preserves_progress_without_an_undo_head)
 {
 	ReuseWalFixture wal;
@@ -868,7 +911,7 @@ UT_TEST(test_repeat_reuse_preserves_retired_slot_without_an_owner)
 
 UT_TEST(test_repeat_reuse_rejects_unproven_progress)
 {
-	enum { EARLY_LSN, OLD_GENERATION, WRONG_SEGMENT, TORN_HEAD, UNSEALED_HEAD, WRONG_SLOT, FOREIGN_LSN, UNUSED_HEAD };
+	enum { EARLY_LSN, OLD_GENERATION, WRONG_SEGMENT, TORN_HEAD, UNSEALED_HEAD, WRONG_SLOT, FOREIGN_LSN, UNKNOWN_FLAG, UNUSED_HEAD };
 	ReuseWalFixture wal;
 
 	for (int fault = EARLY_LSN; fault <= UNUSED_HEAD; fault++) {
@@ -886,6 +929,8 @@ UT_TEST(test_repeat_reuse_rejects_unproven_progress)
 			header->tt_slots[4].first_undo_block = uba_encode(513, 2, 5, 48);
 		if (fault == FOREIGN_LSN)
 			UT_ASSERT(PageSetLSNOrigin(disk.data, 1));
+		if (fault == UNKNOWN_FLAG)
+			header->tt_slots[4].flags = TT_SLOT_FLAG_CTRC_RELEASE_PROVEN | 0x80;
 		if (fault == UNUSED_HEAD)
 			header->tt_slots[4].status = TT_SLOT_UNUSED;
 		UT_ASSERT(cluster_undo_segment_header_seal(disk.data));
@@ -1314,8 +1359,9 @@ UT_TEST(test_native_delta_rejects_corrupt_header_before_identity)
 int
 main(void)
 {
-	UT_PLAN(23);
+	UT_PLAN(24);
 	UT_RUN(test_repeat_reuse_preserves_new_generation_after_abort_and_set_head);
+	UT_RUN(test_repeat_reuse_preserves_released_aborted_slot_with_head);
 	UT_RUN(test_repeat_reuse_preserves_progress_without_an_undo_head);
 	UT_RUN(test_repeat_reuse_preserves_retired_slot_without_an_owner);
 	UT_RUN(test_repeat_reuse_rejects_unproven_progress);

@@ -661,7 +661,9 @@ undo_reuse_progress_valid(const UndoSegmentHeaderData *header, XLogRecPtr replay
 			uint32 segment, block;
 			uint16 offset, row;
 
-			if (slot->status != TT_SLOT_ABORTED || slot->flags != TT_FLAGS_RESERVED
+			/* Publishing the release proof preserves an ABORTED slot's head. */
+			if (slot->status != TT_SLOT_ABORTED
+				|| (slot->flags != TT_FLAGS_RESERVED && slot->flags != TT_SLOT_FLAG_CTRC_RELEASE_PROVEN)
 				|| !uba_decode_record(slot->first_undo_block, &segment, &block, &offset, &row)
 				|| segment != header->segment_id || offset != i)
 				return false;
