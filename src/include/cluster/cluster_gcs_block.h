@@ -176,7 +176,7 @@ cluster_gcs_block_resource_x_source_finish_tick(const ResourceXAcquisitionRef *r
 struct RfPageOnlinePlanV1;
 extern ResourceXApplyResult cluster_gcs_block_resource_x_source_coverage_capture(
 	const ResourceXSourceDrainWork *work, const ResourceXDecodedFrame *expected,
-	const struct RfPageOnlinePlanV1 *coverage, const char **coverage_failure);
+	const ClusterPcmSourceCoverage *coverage, const char **coverage_failure);
 extern ResourceXApplyResult
 cluster_gcs_block_resource_x_source_drain_tick(const ResourceXSourceDrainWork *work);
 

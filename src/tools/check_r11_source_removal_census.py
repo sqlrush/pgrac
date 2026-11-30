@@ -24,7 +24,7 @@ L3_TREE = "be71cb8fa6bba4164f8f9b57e54adcc6ef2a34b5"
 CURRENT_PRODUCT_SNAPSHOT = {
     "algorithm": "sha256-canonical-path-blob-v1",
     "path_count": 2522,
-    "sha256": "fbb2a51465f55c6c92dfa38a6b2cea0e6e2d15187bd16702274eb03ffa7382c5"
+    "sha256": "15441384285cf605f2d7e31fe4fae5809cbcbca5ac9415083b7711fe67e405f7"
 }
 
 

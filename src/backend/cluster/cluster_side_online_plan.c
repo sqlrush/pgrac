@@ -3944,6 +3944,7 @@ side_space_input_contribution(const ClusterSpaceRecoveryInput *input,
 			|| change.action != CLUSTER_SPACE_RESERVATION_ADVANCE)
 			return false;
 		contribution.result = change.result.identity;
+		contribution.next_block = change.result.next_block;
 		contribution.result_token[1] = change.result_token;
 		contribution.page_mask = 2;
 	} else {
@@ -3952,6 +3953,7 @@ side_space_input_contribution(const ClusterSpaceRecoveryInput *input,
 		if (!cluster_space_structure_wal_decode(input->data, input->length, &change))
 			return false;
 		contribution.result = change.identity.result;
+		contribution.next_block = change.reservation.result.next_block;
 		contribution.result_token[0] = change.identity.result_token;
 		contribution.result_token[1] = change.reservation.result_token;
 		contribution.page_mask = 3;

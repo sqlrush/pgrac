@@ -2,6 +2,37 @@
  * WAL input and native descriptor acquisition are explicit provider seams.
  * No network, physical DATA completion or native qualification is simulated.
  * Author: SqlRush <sqlrush@gmail.com> */
+#include "postgres.h"
+#include "catalog/storage_xlog.h"
+#define cluster_page_wal_ref_retain_v1 replace_ref_retain
+#define cluster_page_wal_ref_release_v1 replace_ref_release
+#include "cluster/cluster_page_wal.h"
+#undef cluster_page_wal_ref_retain_v1
+#undef cluster_page_wal_ref_release_v1
+#include "cluster/cluster_space_reservation.h"
+#include "cluster/cluster_thread_recovery_fabric.h"
+static bool coverage_space, coverage_space_gap;
+static ClusterSpaceIdentity
+coverage_space_identity(const ClusterPageWalBindingV1 *wal)
+{
+	ClusterSpaceIdentity id = {0};
+	id.key.system_identifier = wal->identity.system_identifier;
+	id.key.database_incarnation = wal->source.claim.database_incarnation;
+	id.key.locator = wal->identity.locator;
+	memcpy(id.key.storage_uuid, wal->identity.storage_uuid, 16);
+	memcpy(id.incarnation, wal->version.segment_incarnation, 16);
+	id.sequence = id.operation = 1; id.state = CLUSTER_SPACE_IDENTITY_LIVE;
+	return id;
+}
+static void
+coverage_space_page(const ClusterPageWalBindingV1 *wal, BlockNumber next, Page page)
+{
+	ClusterSpaceReservation reservation = {coverage_space_identity(wal), next};
+	if (!cluster_space_reservation_page_encode(&reservation, wal->version.mutation_token, page, BLCKSZ))
+		abort();
+	PageSetLSNPreserveOrigin(page, wal->record_end);
+	if (!PageSetLSNOrigin(page, wal->source.claim.identity.origin_thread_id - 1)) abort();
+}
 #define PGRAC_TEST_REAL_SOURCE_COVERAGE 1
 #include <unistd.h>
 #include "postgres.h"
@@ -15,11 +46,31 @@
 #include "../../backend/cluster/cluster_wal_inputs_job_payload_private.h"
 #include "utils/resowner.h"
 
+/* The decoded xact fixture uses backend allocation. Keep all allocations in
+ * the same family as its palloc/pfree providers on ELF and Mach-O. */
+void *repalloc(void *ptr, Size size)
+{
+	void *replacement;
+	if (ptr == NULL) return palloc(size);
+	replacement = realloc(ptr, size);
+	if (replacement == NULL) abort();
+	return replacement;
+}
+char *pstrdup(const char *text)
+{
+	Size n = strlen(text) + 1;
+	char *copy = palloc(n);
+	memcpy(copy, text, n);
+	return copy;
+}
 ResourceOwner CurrentResourceOwner = (ResourceOwner)1;
 static ReplaceFixture *coverage_fixture;
 static BufferDesc coverage_buffer;
 bool cluster_normal_stop_continuation_allowed(void) { return true; }
 static bool coverage_input_wait, coverage_input_current = true, coverage_input_pinned;
+static uint64 coverage_clock;
+static bool coverage_clock_fixed;
+static unsigned coverage_plan_attempts;
 static unsigned coverage_plans, coverage_releases, coverage_aborts, coverage_buffer_lookups;
 static bool coverage_capture_error, coverage_corrupt_page;
 static ClusterControlRootResult coverage_begin_result = CLUSTER_CONTROL_ROOT_OK_PRIMARY;
@@ -150,7 +201,22 @@ coverage_job_log(int level, const char *format, ...)
 }
 #undef elog
 #define elog coverage_job_log
+static uint64 coverage_monotonic_us(void)
+{
+	if (!coverage_clock_fixed) coverage_clock += WB_RETRY_US;
+	return coverage_clock;
+}
+#define cluster_storage_quorum_now_us coverage_monotonic_us
+static const RfPageOnlinePlanV1 *coverage_get_page(const ClusterThreadRecoveryFabricPlanV1 *);
+static void coverage_destroy(ClusterThreadRecoveryFabricPlanV1 **);
+#define cluster_thread_recovery_fabric_page_plan_v1 coverage_get_page
+#define cluster_thread_recovery_fabric_plan_destroy_v1 coverage_destroy
+#include "storage/checksum.h"
+#include "test_cluster_source_coverage_space.inc"
 #include "test_cluster_source_coverage_job.inc"
+#undef cluster_thread_recovery_fabric_plan_destroy_v1
+#undef cluster_thread_recovery_fabric_page_plan_v1
+#undef cluster_storage_quorum_now_us
 #undef elog
 ClusterControlRootResult cluster_wal_inputs_begin_v1(const uint8 uuid[16], uint64 sysid, ClusterWalInputsV1 **out)
 {
@@ -166,20 +232,94 @@ ClusterControlRootResult cluster_wal_inputs_suspend_v1(ClusterWalInputsV1 *in)
 { coverage_input_pinned = false; return CLUSTER_CONTROL_ROOT_OK_PRIMARY; }
 void cluster_wal_inputs_release_v1(ClusterWalInputsV1 **in)
 { if (*in) coverage_releases++; *in = NULL; coverage_input_pinned = false; }
+/* Detached preflight is a provider seam of this fixture. SIDE consumes the
+ * original record payload, verifies the typed transition and seals the chain. */
+RfPageProofDetailV1
+rf_page_detached_preflight_v1(XLogReaderState *record, bool space_active,
+	const RfDetachedOwnerOpsV1 *ops, RfDetachedRecordPlanV1 *plan)
+{
+	memset(plan, 0, sizeof(*plan));
+	if (!coverage_space || !space_active || XLogRecHasAnyBlockRefs(record)
+		|| rf_opcode_route_lookup_v1(XLogRecGetRmid(record), XLogRecGetInfo(record),
+			false, true, &plan->route) != RF_OPCODE_ROUTE_OK)
+		return RF_PAGE_PROOF_DETAIL_INVALID_ARGUMENT;
+	plan->source_record = record; plan->preflight_complete = true;
+	return RF_PAGE_PROOF_DETAIL_OK;
+}
+static bool
+coverage_space_plan(ReplaceFixture *f, ClusterThreadRecoveryFabricPlanV1 **out)
+{
+	const ClusterPageWalBindingV1 *bindings[] = {&f->old.first, &f->old.last, &f->last};
+	RfContributorStreamCutV1 cut = {0};
+	ClusterThreadRecoveryFabricPlanRequestV1 req = {0};
+	ClusterSpaceStructureChange create = {0};
+	ClusterSpaceReservationChange advance = {0};
+
+	cut.failed_thread = 1; cut.timeline_id = 1;
+	cut.origin_owner_incarnation = f->last.source.claim.identity.origin_owner_incarnation;
+	cut.flags = RF_CONTRIBUTOR_CUT_COMPLETE; cut.scan_begin_inclusive = 80; cut.scan_end_exclusive = 200;
+	req.purpose = RF_SIDE_PLAN_PI_CONTRIBUTIONS; req.sources = &f->last.source;
+	req.physical_cuts = &cut; req.participant_count = 1; req.retention_binding_cookie = 41;
+	req.space_active = true; req.system_identifier = f->last.identity.system_identifier;
+	memcpy(req.storage_uuid, f->last.identity.storage_uuid, 16);
+	if (cluster_thread_recovery_fabric_plan_create_v1(&req, out) != RF_PAGE_PROOF_DETAIL_OK)
+		return false;
+	create.identity.action = CLUSTER_SPACE_WAL_CREATE; create.identity.nblocks = InvalidBlockNumber;
+	create.identity.result = coverage_space_identity(&f->last); create.identity.result_token = 70;
+	create.reservation.action = CLUSTER_SPACE_RESERVATION_INIT;
+	create.reservation.result.identity = create.identity.result;
+	create.reservation.result_token = 70;
+	advance.action = CLUSTER_SPACE_RESERVATION_ADVANCE; advance.result = create.reservation.result;
+	advance.result_token = 70;
+	for (int i = 0; i < 3; i++) {
+		const ClusterPageWalBindingV1 *wal = bindings[i];
+		uint8 bytes[CLUSTER_SPACE_STRUCTURE_WAL_BYTES];
+		DecodedXLogRecord decoded = {0};
+		XLogReaderState reader = {0};
+		if (i == 0) {
+			decoded.main_data_len = sizeof(bytes);
+			if (!cluster_space_structure_wal_encode(&create, bytes, sizeof(bytes))) return false;
+		} else {
+			advance.before = advance.result; advance.before_token = advance.result_token;
+			advance.first_block = advance.before.next_block;
+			advance.granted = i == 1 ? 17 : 10;
+			advance.result.next_block += advance.granted;
+			advance.result_token = wal->version.mutation_token;
+			decoded.main_data_len = CLUSTER_SPACE_RESERVATION_WAL_BYTES;
+			if (!cluster_space_reservation_wal_encode(&advance, bytes, decoded.main_data_len)) return false;
+		}
+		reader.record = &decoded; reader.system_identifier = req.system_identifier;
+		reader.ReadRecPtr = decoded.lsn = wal->record_start; reader.EndRecPtr = decoded.next_lsn = wal->record_end;
+		decoded.header.xl_rmid = wal->rmid; decoded.header.xl_info = wal->info;
+		decoded.header.xl_crc = wal->record_crc + (i == 1 && coverage_space_gap);
+		decoded.max_block_id = -1; decoded.main_data = (char *)bytes;
+		if (cluster_thread_recovery_fabric_plan_feed_record_v1(*out, &reader, 0) != RF_PAGE_PROOF_DETAIL_OK)
+			return false;
+	}
+	return cluster_thread_recovery_fabric_bind_database_v1(*out, create.identity.result.key.database_incarnation)
+		&& cluster_thread_recovery_fabric_plan_seal_v1(*out) == RF_PAGE_PROOF_DETAIL_OK;
+}
 ClusterControlRootResult cluster_wal_inputs_contributions_v1(ClusterWalInputsV1 *in, bool space,
 	ClusterThreadRecoveryFabricPlanV1 **out, uint64 *records, RfPageProofDetailV1 *detail)
 {
 	UT_ASSERT_EQ(MyBackendType, B_BG_WRITER); UT_ASSERT(coverage_input_pinned); UT_ASSERT_EQ(fake_lwlock_depth, 0);
 	*detail = RF_PAGE_PROOF_DETAIL_OK;
+	coverage_plan_attempts++;
 	if (coverage_input_wait) return CLUSTER_CONTROL_ROOT_RECONFIG_WAIT;
 	coverage_plans++;
+	if (coverage_space) {
+		bool sealed = coverage_space_plan(coverage_fixture, out);
+		UT_ASSERT(sealed); *records = 3;
+		return sealed ? CLUSTER_CONTROL_ROOT_OK_PRIMARY : CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+	}
 	if (!replace_plan(coverage_fixture)) return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
 	*out = (void *)coverage_fixture->plan; *records = 3; return CLUSTER_CONTROL_ROOT_OK_PRIMARY;
 }
-const RfPageOnlinePlanV1 *cluster_thread_recovery_fabric_page_plan_v1(const ClusterThreadRecoveryFabricPlanV1 *plan)
-{ return (const void *)plan; }
-void cluster_thread_recovery_fabric_plan_destroy_v1(ClusterThreadRecoveryFabricPlanV1 **plan)
+static const RfPageOnlinePlanV1 *coverage_get_page(const ClusterThreadRecoveryFabricPlanV1 *plan)
+{ return coverage_space ? cluster_thread_recovery_fabric_page_plan_v1(plan) : (const void *)plan; }
+static void coverage_destroy(ClusterThreadRecoveryFabricPlanV1 **plan)
 {
+	if (coverage_space) { cluster_thread_recovery_fabric_plan_destroy_v1(plan); return; }
 	if (*plan) rf_page_online_plan_destroy_v1(&coverage_fixture->plan);
 	*plan = NULL;
 }
@@ -206,7 +346,7 @@ static bool coverage_start(ReplaceFixture *f, ResourceXSourceDrainWork *work)
 static void coverage_end(ReplaceFixture *f)
 {
 	if (wb_notice) {
-		cluster_thread_recovery_fabric_plan_destroy_v1(&wb_notice->plan);
+		coverage_destroy(&wb_notice->plan);
 		cluster_wal_inputs_release_v1(&wb_notice->inputs); pfree(wb_notice); wb_notice = NULL;
 	}
 	free(wb_shared); wb_shared = NULL; replace_end(f); coverage_fixture = NULL;
@@ -369,6 +509,59 @@ UT_TEST(test_incomplete_input_waits_then_finishes_once)
 	coverage_input_wait = false; UT_ASSERT(wb_source_tick());
 	UT_ASSERT_EQ(coverage_plans, 1); UT_ASSERT_EQ(coverage_releases, 1);
 	UT_ASSERT_EQ(wb_shared->inbound_state, WB_EMPTY); UT_ASSERT_EQ(replace_references, refs);
+	coverage_end(&f);
+}
+UT_TEST(test_WAL_flush_wait_backs_off_and_yields_the_original_physical_slot)
+{
+	ReplaceFixture f;
+	ResourceXSourceDrainWork work, next;
+	ClusterPcmResourceXPiCarrier pi;
+
+	if (!coverage_start(&f, &work)) { UT_ASSERT(false); return; }
+	pi = f.old.source.m.state->pi_carrier;
+	coverage_enqueue(&f, &work);
+	coverage_clock = 1000000;
+	coverage_clock_fixed = coverage_input_wait = true;
+	coverage_plan_attempts = 0;
+	MyBackendType = B_BG_WRITER;
+	UT_ASSERT(wb_source_tick());
+	for (unsigned i = 0; i < 8; i++)
+		UT_ASSERT(wb_source_tick());
+	UT_ASSERT_EQ(coverage_plan_attempts, 1);
+	UT_ASSERT(!coverage_input_pinned);
+	coverage_clock += WB_RETRY_US;
+	UT_ASSERT(wb_source_tick());
+	UT_ASSERT_EQ(coverage_plan_attempts, 2);
+	coverage_clock += WB_OFFER_QUANTUM_US;
+	UT_ASSERT(wb_source_tick());
+	UT_ASSERT_EQ(wb_shared->inbound_state, WB_EMPTY);
+	UT_ASSERT(wb_notice == NULL);
+	UT_ASSERT(!f.old.source.m.state->holder_coverage_claimed);
+	UT_ASSERT(memcmp(&pi, &f.old.source.m.state->pi_carrier, sizeof(pi)) == 0);
+
+	/* A delayed peer now has the unchanged V1/V2 inbound slot. Local LMS
+	 * cannot reclaim it before a full remote retransmission interval. */
+	MyBackendType = B_LMS;
+	if (replace_claim(&next) || replace_claim(&next)) {
+		UT_ASSERT_EQ(cluster_pi_writeback_source_begin_v1(&next, &f.block),
+					 CLUSTER_CONTROL_ROOT_RECONFIG_WAIT);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_drain_complete_exact(
+						 &next, RESOURCE_X_APPLY_BAD_STATE), RESOURCE_X_APPLY_APPLIED);
+	} else UT_ASSERT(false);
+	UT_ASSERT_EQ(wb_shared->inbound_state, WB_EMPTY);
+	coverage_clock += WB_OFFER_QUANTUM_US;
+	MyBackendType = B_BG_WRITER;
+	(void)wb_source_tick();
+	MyBackendType = B_LMS;
+	if (replace_claim(&next) || replace_claim(&next)) {
+		coverage_enqueue(&f, &next);
+		MyBackendType = B_BG_WRITER;
+		coverage_input_wait = false;
+		UT_ASSERT(wb_source_tick());
+		UT_ASSERT_EQ(coverage_plans, 1);
+		UT_ASSERT_EQ(wb_shared->inbound_state, WB_EMPTY);
+	} else UT_ASSERT(false);
+	coverage_clock_fixed = false;
 	coverage_end(&f);
 }
 UT_TEST(test_unproved_current_retains_service_and_old_PI_then_rebuilds)
@@ -860,14 +1053,58 @@ UT_TEST(test_old_owner_cleanup_cannot_consume_replacement_BG_notice)
 	printf("# source lifecycle scenarios=%u; native input cleanup is a provider boundary\n", lifecycle_scenarios);
 }
 
+UT_TEST(test_space_reservation_forward_covers_old_PI_and_actual_holder_bytes)
+{
+	for (int fault = 0; fault < 5; fault++) {
+		ReplaceFixture f; ResourceXSourceDrainWork work;
+		ResourceXDecodedFrame retained;
+		int refs;
+		coverage_space = true; coverage_space_gap = fault == 1;
+		if (!coverage_start(&f, &work)) { UT_ASSERT(false); coverage_space = false; return; }
+		UT_ASSERT_EQ(f.prepared.pcm_state, PCM_STATE_X);
+		UT_ASSERT_EQ(f.old.source.m.state->pi_carrier.pi_refs, 1);
+		UT_ASSERT_EQ(f.old.source.m.state->pi_carrier.transport_refs, 0);
+		{
+			ClusterPageWalBindingV1 local = f.last;
+			local.record_crc += fault == 4;
+			UT_ASSERT(cluster_pcm_local_pi_record_v1(f.prepared.tag, &local));
+		}
+		refs = replace_references;
+		if (fault == 2) coverage_space_page(&f.last, 28, f.page.data);
+		if (fault == 3) f.page.data[BLCKSZ - 1] = 9;
+		UT_ASSERT_EQ(coverage_lms_capture(&f, &work), RESOURCE_X_APPLY_BAD_STATE);
+		UT_ASSERT_EQ(wb_shared->inbound_state, WB_QUEUED);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_drain_complete_exact(&work,
+			RESOURCE_X_APPLY_BAD_STATE), RESOURCE_X_APPLY_APPLIED);
+		MyBackendType = B_BG_WRITER;
+		cluster_trace_tx_identity = true;
+		UT_ASSERT(wb_source_tick());
+		UT_ASSERT_EQ(wb_shared->inbound_state, fault ? WB_QUEUED : WB_EMPTY);
+		UT_ASSERT_EQ(f.old.source.m.state->pi_carrier.transport_refs, fault ? 0 : 1);
+		UT_ASSERT_EQ(f.old.source.m.state->pi_carrier.pi_refs, 1);
+		UT_ASSERT_EQ(replace_references, refs);
+		if (fault) {
+			UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_coverage_snapshot_exact(&work,
+				&retained), RESOURCE_X_APPLY_APPLIED);
+			UT_ASSERT(strstr(coverage_last_deferred,
+				(fault == 1 || fault == 4) ? "coverage=space_ancestry" : "coverage=space_bytes") != NULL);
+		}
+		if (!fault && wb_shared->inbound_state != WB_EMPTY)
+			fprintf(stderr, "SPACE holder refusal %s\n", coverage_last_deferred);
+		cluster_trace_tx_identity = false; coverage_end(&f); coverage_space = false;
+	}
+}
 int main(void)
 {
-	UT_PLAN(34); UT_RUN(test_original_holder_park_job_carrier_and_LMS_resume);
+	UT_PLAN(36);
+	UT_RUN(test_space_reservation_forward_covers_old_PI_and_actual_holder_bytes);
+	UT_RUN(test_original_holder_park_job_carrier_and_LMS_resume);
 	UT_RUN(test_ROOT_lock_contention_keeps_the_same_service_and_PI);
 	UT_RUN(test_source_wait_trace_follows_the_original_job_across_requeues);
 	UT_RUN(test_old_DATA_completion_does_not_hide_the_new_FORWARD);
 	UT_RUN(test_ordinary_job_capacity_release_wakes_the_parked_source);
 	UT_RUN(test_incomplete_input_waits_then_finishes_once);
+	UT_RUN(test_WAL_flush_wait_backs_off_and_yields_the_original_physical_slot);
 	UT_RUN(test_unproved_current_retains_service_and_old_PI_then_rebuilds);
 	UT_RUN(test_input_revalidation_failure_does_not_cancel_master_service);
 	UT_RUN(test_BG_ERROR_requeues_the_original_job_and_claim);

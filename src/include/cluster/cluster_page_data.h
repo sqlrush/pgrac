@@ -46,6 +46,13 @@ extern void cluster_page_data_receipt_free_v1(ClusterPageDataReceiptV1 **receipt
 struct ClusterThreadRecoveryFabricPlanV1;
 struct ClusterPageWalBindingV1;
 struct ClusterSpaceStructureChange;
+/* NULL means the exact holder bytes and both original WAL endpoints are
+ * covered by this pinned PI contribution plan. No DATA/retirement authority. */
+extern const char *cluster_page_space_holder_failure_v1(
+	const struct ClusterThreadRecoveryFabricPlanV1 *fabric,
+	const struct ClusterPageWalBindingV1 *image, const char page[BLCKSZ],
+	const struct ClusterPageWalBindingV1 *first, const struct ClusterPageWalBindingV1 *last,
+	bool checksums);
 
 /* Resolve a structural SPACE0 binding to the original TRUNCATE or ordinary
  * COMMIT-DROP ending retired_incarnation in this receiver's sealed input.

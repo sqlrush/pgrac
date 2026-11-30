@@ -590,7 +590,12 @@ cluster_control_root.o: $(srcdir)/cluster_control_debt_v2.inc \
 
 # Keep the PCM snapshot producer and stack consumers on one native layout.
 # Author: SqlRush <sqlrush@gmail.com>
-cluster_pcm_lock.o cluster_gcs_block.o cluster_debug.o: $(top_srcdir)/src/include/cluster/cluster_pcm_lock.h
+# The PI cuts embed the master snapshot, including in writeback and retained WAL headers.
+cluster_clean_leave.o cluster_debug.o cluster_gcs_block.o cluster_ko_lock.o cluster_lmon.o \
+cluster_pcm_lock.o cluster_pi_data.o cluster_pi_writeback.o cluster_service_observe.o \
+cluster_wal_cut.o cluster_wal_retained_cut.o cluster_wal_retained_generation.o cluster_wal_retained_side.o: \
+	$(top_srcdir)/src/include/cluster/cluster_pcm_lock.h \
+	$(top_srcdir)/src/include/cluster/cluster_pi_write.h
 cluster_control_root.o cluster_control_native_files.o cluster_recovery_census.o \
 cluster_recovery_merge.o cluster_wal_inputs.o cluster_wal_retention.o: \
 	$(top_srcdir)/src/include/cluster/cluster_recovery_debt_internal.h

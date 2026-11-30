@@ -14982,11 +14982,13 @@ done:
  * and require one exact contribution, never the current receiver's WAL. */
 static bool
 cluster_page_data_space_operation(const ClusterThreadRecoveryFabricPlanV1 *fabric,
-								  const ClusterPageWalBindingV1 *wal, uint32 *out)
+								  const ClusterPageWalBindingV1 *wal, uint32 *out,
+								  RfSideSpaceContributionV1 *result)
 {
 	const RfSideOnlinePlanV1 *side = cluster_thread_recovery_fabric_side_plan_v1(fabric);
 	const RfPageOnlinePlanV1 *page = cluster_thread_recovery_fabric_page_plan_v1(fabric);
 	uint32 found = UINT32_MAX;
+	RfSideSpaceContributionV1 matched;
 
 	if (side == NULL || page == NULL || out == NULL || !cluster_page_wal_binding_shape_v1(wal)
 		|| wal->identity.forknum != SPACE_FORKNUM || wal->identity.blockno > 1)
@@ -15039,12 +15041,65 @@ cluster_page_data_space_operation(const ClusterThreadRecoveryFabricPlanV1 *fabri
 			if (found != UINT32_MAX)
 				return false;
 			found = i;
+			matched = contribution;
 		}
 	}
 	if (found == UINT32_MAX)
 		return false;
 	*out = found;
+	if (result != NULL) *result = matched;
 	return true;
+}
+
+const char *
+cluster_page_space_holder_failure_v1(const ClusterThreadRecoveryFabricPlanV1 *fabric,
+	const ClusterPageWalBindingV1 *image, const char page[BLCKSZ],
+	const ClusterPageWalBindingV1 *first, const ClusterPageWalBindingV1 *last, bool checksums)
+{
+	const RfSideOnlinePlanV1 *side = cluster_thread_recovery_fabric_side_plan_v1(fabric);
+	RfSideSpaceContributionV1 result;
+	uint32 lower, upper, captured;
+	bool terminal;
+	PGAlignedBlock expected;
+	PageHeader held = (PageHeader)page;
+	PageHeader header = (PageHeader)expected.data;
+
+	if (!cluster_thread_recovery_fabric_pi_contributions_v1(fabric) || side == NULL
+		|| !cluster_page_wal_binding_shape_v1(image) || !cluster_page_wal_binding_shape_v1(first)
+		|| !cluster_page_wal_binding_shape_v1(last) || image->identity.forknum != SPACE_FORKNUM
+		|| !rf_page_identity_equal_v1(&image->identity, &first->identity)
+		|| !rf_page_identity_equal_v1(&image->identity, &last->identity)
+		|| !cluster_page_wal_binding_matches_v1(image, image->identity.locator,
+			SPACE_FORKNUM, image->identity.blockno, (Page)page))
+		return "space_binding";
+	if (!cluster_page_data_space_operation(fabric, first, &lower, NULL)
+		|| !cluster_page_data_space_operation(fabric, last, &upper, NULL)
+		|| !cluster_page_data_space_operation(fabric, image, &captured, &result)
+		|| !rf_side_online_plan_space_covers_v1(side, &result.result.key, image->identity.blockno,
+			lower, upper, &terminal)
+		|| !rf_side_online_plan_space_covers_v1(side, &result.result.key, image->identity.blockno,
+			upper, captured, &terminal) || !terminal)
+		return "space_ancestry";
+
+	/* The sealed operation supplies the complete typed page, including the
+	 * reservation extent. The holder supplies only the local force-FPI bit. */
+	if (image->identity.blockno == 0) {
+		if (!cluster_space_identity_page_encode(&result.result, result.result_token[0],
+			expected.data, BLCKSZ)) return "space_identity";
+	} else {
+		ClusterSpaceReservation reservation = {result.result, result.next_block};
+		if (!cluster_space_reservation_page_encode(&reservation, result.result_token[1],
+			expected.data, BLCKSZ)) return "space_reservation";
+	}
+	PageSetLSNPreserveOrigin(expected.data, image->record_end);
+	if (!PageSetLSNOrigin(expected.data, image->source.claim.identity.origin_thread_id - 1))
+		return "space_binding";
+	header->pd_flags |= held->pd_flags & PD_CLUSTER_FORCE_FPI;
+	if (held->pd_checksum != 0) {
+		if (!checksums) return "checksum_disabled";
+		header->pd_checksum = pg_checksum_page(expected.data, image->identity.blockno);
+	}
+	return memcmp(expected.data, page, BLCKSZ) == 0 ? NULL : "space_bytes";
 }
 
 static ClusterSpaceIdentityKey
@@ -15078,7 +15133,7 @@ cluster_page_structural_record_v1(const ClusterPageWalBindingV1 *binding,
 		&& (binding->info & XLOG_XACT_OPMASK) == XLOG_XACT_COMMIT
 		&& (binding->info & XLOG_XACT_HAS_INFO) != 0))
 		return false;
-	if (!cluster_page_data_space_operation(plan, binding, &operation))
+	if (!cluster_page_data_space_operation(plan, binding, &operation, NULL))
 		return false;
 	key.system_identifier = binding->identity.system_identifier;
 	key.database_incarnation = binding->source.claim.database_incarnation;
@@ -15519,7 +15574,7 @@ cluster_page_data_bind_plan_v1(ClusterPageDataReceiptV1 *receipt,
 		|| target.database_incarnation != receipt->wal.source.claim.database_incarnation
 		|| ((receipt->wal.flags & CLUSTER_PAGE_WAL_NATIVE_FLUSHED) == 0
 			&& !cluster_page_data_pi_fact_v1(receipt, &storage_fact))
-		|| !cluster_page_data_space_operation(plan, &receipt->wal, &operation))
+		|| !cluster_page_data_space_operation(plan, &receipt->wal, &operation, NULL))
 		return false;
 	key = cluster_page_data_space_key(receipt);
 	if (!rf_side_online_plan_space_covers_v1(cluster_thread_recovery_fabric_side_plan_v1(plan),
@@ -15659,7 +15714,7 @@ cluster_page_data_space_terminal_binding(const ClusterSpaceIdentityKey *key, Blo
 	binding.record_crc = source.identity.record.record_crc;
 	binding.rmid = source.identity.record.rmid;
 	binding.info = source.identity.record.info;
-	if (!cluster_page_data_space_operation(fabric, &binding, &matched)
+	if (!cluster_page_data_space_operation(fabric, &binding, &matched, NULL)
 		|| matched != terminal.operation)
 		return false;
 	*out = binding;
@@ -15988,7 +16043,7 @@ cluster_page_data_covers_pi(const ClusterPageDataReceiptV1 *receipt, const RfPag
 		bool terminal;
 		return receipt->space_plan != NULL
 			   && cluster_thread_recovery_fabric_page_plan_v1(receipt->space_plan) == plan
-			   && cluster_page_data_space_operation(receipt->space_plan, pi, &operation)
+			   && cluster_page_data_space_operation(receipt->space_plan, pi, &operation, NULL)
 			   && rf_side_online_plan_space_covers_v1(
 				   cluster_thread_recovery_fabric_side_plan_v1(receipt->space_plan), &key,
 				   receipt->target.identity.blockno, operation, receipt->space_operation,

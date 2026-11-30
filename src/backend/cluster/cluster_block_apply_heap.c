@@ -725,6 +725,8 @@ apply_heap_update(XLogReaderState *record, uint8 block_id, char *page, bool hot_
 		memcpy(scratch.data, page, BLCKSZ);
 	}
 	if (rec.flags & XLH_UPDATE_ITL_DELTA) {
+		const char *delta;
+
 		new_delta = main_data + used;
 		if (!heap_delta_array_extent(new_delta, main_length - used, &new_extent))
 			return CLUSTER_BLKAPPLY_FAILED;
@@ -735,7 +737,7 @@ apply_heap_update(XLogReaderState *record, uint8 block_id, char *page, bool hot_
 				return CLUSTER_BLKAPPLY_FAILED;
 			used += old_extent;
 		}
-		const char *delta = block_id == 1 ? old_delta : new_delta;
+		delta = block_id == 1 ? old_delta : new_delta;
 		if (!heap_delta_array_valid(scratch.data, delta, block_id == 1 ? old_extent : new_extent,
 									ITL_FLAG_ACTIVE, true, &consumed))
 			return CLUSTER_BLKAPPLY_FAILED;
@@ -760,6 +762,8 @@ apply_heap_update(XLogReaderState *record, uint8 block_id, char *page, bool hot_
 		HeapTupleHeaderSetCmax(old_tuple, FirstCommandId, false);
 		old_tuple->t_ctid = newtid;
 		PageSetPrunable(scratch.data, XLogRecGetXid(record));
+		if (cross)
+			PageSetFull(scratch.data);
 		if (rec.flags & XLH_UPDATE_OLD_ALL_VISIBLE_CLEARED)
 			PageClearAllVisible(scratch.data);
 		if (cross && old_delta != NULL)

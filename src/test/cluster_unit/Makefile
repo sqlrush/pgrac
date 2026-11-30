@@ -3408,12 +3408,16 @@ test_cluster_heap_small_redo: test_cluster_heap_small_redo.c unit_test.h test_cl
 		test_cluster_heap_maintenance_native.inc test_cluster_heap_prune_helpers.inc \
 		test_cluster_block_apply_heap_product.o test_cluster_space_bufpage_product.o \
 		test_cluster_ctrc_itl_roles_product.o test_cluster_heap_redo_uba_product.o \
-		test_cluster_ctrc_transam_product.o $(CLUSTER_BLOCK_APPLY_O) $(CLUSTER_UNIT_PORT_LIBS)
+		test_cluster_ctrc_transam_product.o $(CLUSTER_BLOCK_APPLY_O) $(CLUSTER_UNIT_PORT_LIBS) \
+		$(CLUSTER_PAGE_ONLINE_PLAN_O) $(CLUSTER_PAGE_DETACHED_O) $(CLUSTER_RF_ROUTE_O) \
+		test_cluster_page_dependency_base.o xlogreader_fs.o $(CLUSTER_WAL_CLAIM_O)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< test_cluster_block_apply_heap_product.o \
 		test_cluster_space_bufpage_product.o test_cluster_ctrc_itl_roles_product.o \
 		test_cluster_heap_redo_uba_product.o test_cluster_ctrc_transam_product.o \
-		$(CLUSTER_BLOCK_APPLY_O) $(CLUSTER_UNIT_PORT_LIBS) \
-		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) -o $@
+		$(CLUSTER_BLOCK_APPLY_O) $(CLUSTER_PAGE_ONLINE_PLAN_O) $(CLUSTER_PAGE_DETACHED_O) \
+		$(CLUSTER_RF_ROUTE_O) test_cluster_page_dependency_base.o xlogreader_fs.o $(CLUSTER_WAL_CLAIM_O) \
+		$(top_builddir)/src/common/libpgcommon.a $(CLUSTER_UNIT_PORT_LIBS) \
+		$(LDFLAGS) $(R4_RUNTIME_VIS_TEST_DEAD_STRIP) -lssl -lcrypto $(filter -llz4 -lzstd,$(LIBS)) -o $@
 
 # PGRAC: native btree redo and page initializer for byte comparisons.
 test_cluster_btree_pageinit.inc: $(top_srcdir)/src/backend/access/nbtree/nbtpage.c Makefile
@@ -6385,11 +6389,11 @@ test_cluster_pi_contribution: test_cluster_pi_cold_owner.inc \
 CLUSTER_SIDE_ONLINE_OWNER_O = test_cluster_side_online_owner_product.o
 # The DATA integration uses the actual immutable fabric and typed SIDE
 # planner. The writeback scheduling fixture keeps its explicit input boundary.
-test_cluster_page_data test_cluster_sync_error test_cluster_pi_drop_storage test_cluster_abort_writer: PAGE_DATA_SPACE_OBJS = $(CLUSTER_THREAD_RECOVERY_FABRIC_PLAN_O) \
+test_cluster_page_data test_cluster_sync_error test_cluster_pi_drop_storage test_cluster_abort_writer test_cluster_source_coverage: PAGE_DATA_SPACE_OBJS = $(CLUSTER_THREAD_RECOVERY_FABRIC_PLAN_O) \
 		$(CLUSTER_SIDE_ONLINE_PLAN_TEST_O) $(CLUSTER_SIDE_XACT_O) $(SIDE_XACT_XACTDESC_O) \
 		$(SIDE_XACT_TT_2PC_RECORD_O) test_cluster_side_xact_undo_product.o \
 		$(CLUSTER_SIDE_ROUTE_O) $(CLUSTER_REMOTE_XACT_IDENTITY_O)
-test_cluster_page_data test_cluster_sync_error test_cluster_pi_drop_storage test_cluster_abort_writer: $(CLUSTER_THREAD_RECOVERY_FABRIC_PLAN_O) \
+test_cluster_page_data test_cluster_sync_error test_cluster_pi_drop_storage test_cluster_abort_writer test_cluster_source_coverage: $(CLUSTER_THREAD_RECOVERY_FABRIC_PLAN_O) \
 		$(CLUSTER_SIDE_ONLINE_PLAN_TEST_O) $(CLUSTER_SIDE_XACT_O) $(SIDE_XACT_XACTDESC_O) \
 		$(SIDE_XACT_TT_2PC_RECORD_O) test_cluster_side_xact_undo_product.o \
 		$(CLUSTER_SIDE_ROUTE_O) $(CLUSTER_REMOTE_XACT_IDENTITY_O)
@@ -22784,9 +22788,16 @@ clean distclean maintainer-clean: clean-resource-x-pi-handoff
 clean-resource-x-pi-handoff:
 	rm -f test_cluster_resource_x_pi_handoff
 
+test_cluster_resource_x_settlement_dispatch.inc: $(top_srcdir)/src/backend/cluster/cluster_gcs_block.c Makefile
+	awk '/^gcs_block_resource_x_fail_closed_current\(/ { print "static void"; emit=1; fence++ } \
+	     /^gcs_block_try_resource_x_frame\(/ { print "static bool"; emit=1; dispatch++ } \
+	     emit { print } /^}/ { emit=0 } \
+	     END { if (fence != 1 || dispatch != 1 || emit) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
 TESTS += test_cluster_resource_x_write_settlement
 all: test_cluster_resource_x_write_settlement
-test_cluster_resource_x_write_settlement: test_cluster_resource_x_pi_fixture.inc \
+test_cluster_resource_x_write_settlement: test_cluster_resource_x_settlement_dispatch.inc test_cluster_resource_x_pi_fixture.inc \
 		test_cluster_resource_x_consumed_ring.inc test_cluster_resource_x_consumed_lms.inc \
 		test_cluster_resource_x_clean_fixture.inc test_cluster_resource_x_source_done_fixture.inc \
 		test_cluster_resource_x_source_ack_fixture.inc test_cluster_resource_x_master_done_ingress.inc \
@@ -22796,7 +22807,7 @@ test_cluster_resource_x_write_settlement: test_cluster_resource_x_pi_fixture.inc
 clean distclean maintainer-clean: clean-resource-x-write-settlement
 .PHONY: clean-resource-x-write-settlement
 clean-resource-x-write-settlement:
-	rm -f test_cluster_resource_x_write_settlement
+	rm -f test_cluster_resource_x_write_settlement test_cluster_resource_x_settlement_dispatch.inc test_cluster_resource_x_settlement_dispatch.inc.tmp
 
 TESTS += test_cluster_resource_x_pi_replace
 all: test_cluster_resource_x_pi_replace
@@ -23284,13 +23295,13 @@ test_cluster_source_coverage: test_cluster_source_coverage.c test_cluster_resour
 		test_cluster_source_coverage_types.inc test_cluster_source_coverage_job.inc \
 		$(top_srcdir)/src/backend/cluster/cluster_wal_inputs_job_payload_private.h \
 		$(top_srcdir)/src/backend/cluster/cluster_wal_inputs_job_private.h \
-		test_cluster_source_coverage_gcs.inc $(top_builddir)/src/common/libpgcommon.a
+		test_cluster_source_coverage_gcs.inc test_cluster_source_coverage_space.inc $(top_builddir)/src/common/libpgcommon.a
 	$(CC) $(CFLAGS) $(CPPFLAGS) \
 		-DGCS_BLOCK_SOURCE_PATH='"$(top_srcdir)/src/backend/cluster/cluster_gcs_block.c"' \
 		-DPCM_LOCK_SOURCE_PATH='"$(top_srcdir)/src/backend/cluster/cluster_pcm_lock.c"' \
 		$< $(R4_RUNTIME_VIS_TEST_DEAD_STRIP) test_cluster_space_bufpage_product.o \
 		test_cluster_page_wal_product.o test_cluster_page_data_stable.o \
-		$(CLUSTER_VERSION_O) $(CLUSTER_PAGE_ONLINE_PLAN_O) $(CLUSTER_WAL_CLAIM_O) test_cluster_pi_replace_pcm.o \
+		$(PAGE_DATA_SPACE_OBJS) $(CLUSTER_RF_ROUTE_O) $(CLUSTER_VERSION_O) $(CLUSTER_PAGE_ONLINE_PLAN_O) $(CLUSTER_WAL_CLAIM_O) test_cluster_pi_replace_pcm.o \
 		$(CLUSTER_RESOURCE_X_IDENTITY_O) $(CLUSTER_RESOURCE_X_NODE_WIRE_O) $(CLUSTER_PCM_OWN_O) \
 		$(LDFLAGS) $(top_builddir)/src/common/libpgcommon.a $(CLUSTER_UNIT_PORT_LIBS) \
 		$(filter -lcrypto,$(LIBS)) -o $@
@@ -23304,6 +23315,12 @@ test_cluster_source_coverage_job.inc: $(top_srcdir)/src/backend/cluster/cluster_
 	     /^cluster_pi_writeback_source_begin_v1\(/ { print "ClusterControlRootResult"; emit=1; n++ } \
 	     emit { print } /^}/ { emit=0 } END { if (n != 7) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
+test_cluster_source_coverage_space.inc: $(top_srcdir)/src/backend/storage/buffer/bufmgr.c $(top_srcdir)/src/backend/cluster/cluster_control_root.c Makefile
+	awk '/^cluster_page_data_(source_covered_by|space_operation)\(/ { print "static bool"; emit=1; n++ } \
+	     /^cluster_page_space_holder_failure_v1\(/ { print "const char *"; emit=1; n++ } \
+	     /^cluster_control_root_identity_equal\(/ { print "bool"; emit=1; n++ } \
+	     emit { print } /^}/ { emit=0 } END { if (n != 4) exit 1 }' $< $(word 2,$^) > $@.tmp
+	mv $@.tmp $@
 test_cluster_source_coverage_gcs.inc: $(top_srcdir)/src/backend/cluster/cluster_gcs_block.c Makefile
 	awk '/^gcs_block_resource_x_acquire_s_source_capture_(owned|with_plan)\(/ { print "static ResourceXApplyResult"; emit=1; n++ } \
 	     /^cluster_gcs_block_resource_x_source_coverage_capture\(/ { print "ResourceXApplyResult"; emit=1; n++ } \
@@ -23312,6 +23329,7 @@ test_cluster_source_coverage_gcs.inc: $(top_srcdir)/src/backend/cluster/cluster_
 clean distclean maintainer-clean: clean-source-coverage
 .PHONY: clean-source-coverage
 clean-source-coverage:
+	rm -f test_cluster_source_coverage_space.inc test_cluster_source_coverage_space.inc.tmp
 	rm -f test_cluster_source_coverage test_cluster_source_coverage_replace.inc \
 		test_cluster_source_coverage_replace.inc.tmp test_cluster_source_coverage_types.inc \
 		test_cluster_source_coverage_job.inc test_cluster_source_coverage_gcs.inc \

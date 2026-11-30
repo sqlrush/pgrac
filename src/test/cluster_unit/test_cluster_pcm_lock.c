@@ -869,6 +869,11 @@ make_tag(uint32 blockno)
 	tag.relNumber = 100;
 	tag.forkNum = MAIN_FORKNUM;
 	tag.blockNum = blockno;
+#ifdef PGRAC_TEST_REAL_SOURCE_COVERAGE
+	if (coverage_space && blockno == 850) {
+		tag.dbOid = 5; tag.relNumber = 16389; tag.forkNum = SPACE_FORKNUM; tag.blockNum = 1;
+	}
+#endif
 	return tag;
 }
 
@@ -12654,6 +12659,8 @@ UT_TEST(test_resource_x_settled_retirement_tombstone_replays_and_frees_live_slot
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_install_settlement_exact(&settlement, 3, &snapshot),
 				 RESOURCE_X_APPLY_DUPLICATE);
 	UT_ASSERT_EQ(snapshot.phase, RESOURCE_X_MASTER_SETTLED);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_settled_retire_exact(&first_assert.common.logical_assertion,
+		41, &snapshot), RESOURCE_X_APPLY_DUPLICATE);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_master_snapshot_exact(
 					 &next_assert.common.logical_assertion, &snapshot),
 				 RESOURCE_X_APPLY_APPLIED);
