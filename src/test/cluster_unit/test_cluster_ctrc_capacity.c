@@ -4946,6 +4946,10 @@ UT_TEST(test_retain_reasons_preserve_peer_nonpeer_and_record_equality)
 			header.tt_slots[0].flags = 0x80;
 			header.tt_slots[0].first_undo_block.raw[0] = 1;
 			header.tt_slots[0].commit_scn = 900;
+			UT_ASSERT(!cluster_undo_segment_recyclable_for_mode_with_reasons(
+				&header, InvalidScn, false, &reasons));
+			UT_ASSERT_EQ(reasons, CLUSTER_UNDO_RETAIN_REFERENCE_PENDING);
+			header.tt_slots[0].first_undo_block = (UBA)InvalidUba_init;
 			UT_ASSERT(cluster_undo_segment_recyclable_for_mode_with_reasons(&header, InvalidScn,
 																			false, &reasons));
 			UT_ASSERT_EQ(reasons, 0);

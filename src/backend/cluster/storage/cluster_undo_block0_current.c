@@ -2527,7 +2527,8 @@ cluster_undo_block0_current_live_owner_reuse_exact(const ClusterUndoBlock0Logica
 			goto reuse_done;
 		}
 		/* Only a stable, otherwise authorized predecessor is skippable. */
-		if (!cluster_undo_retention_scn_is_finite(original)) {
+		if (!cluster_undo_retention_scn_is_finite(original)
+			|| !UndoSegmentHeader_legacy_undo_heads_empty((const UndoSegmentHeaderData *)disk_block.data)) {
 			if (retained != NULL)
 				*retained = true;
 			result = CLUSTER_UNDO_BLOCK0_AUTHORITY_DENIED;
@@ -2743,7 +2744,8 @@ cluster_undo_block0_current_live_owner_recycle_exact(const ClusterUndoBlock0Logi
 		}
 		if (already_recyclable) {
 			if (!cluster_undo_retention_scn_is_finite(original)
-				|| scn_time_cmp(horizon, original) < 0) {
+				|| scn_time_cmp(horizon, original) < 0
+				|| !UndoSegmentHeader_legacy_undo_heads_empty(disk)) {
 				recycle_result = CLUSTER_UNDO_BLOCK0_RECYCLE_RETAINED;
 				goto recycle_done;
 			}

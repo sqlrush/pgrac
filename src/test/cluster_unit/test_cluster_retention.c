@@ -46,6 +46,7 @@
 #include "cluster/cluster_tt_slot.h"
 #include "cluster/cluster_undo_retention.h"
 #include "cluster/cluster_undo_segment.h"
+#include "cluster/cluster_uba.h"
 
 #undef printf
 #undef fprintf
@@ -208,6 +209,33 @@ UT_TEST(test_u8b_committed_invalid_commit_scn_retained)
 
 
 /* ===== U5, U10: cluster_undo_segment_recyclable ===== */
+
+UT_TEST(test_last_undo_head_retains_each_terminal_or_empty_slot)
+{
+	const uint8 states[] = { TT_SLOT_UNUSED, TT_SLOT_RECYCLABLE, TT_SLOT_COMMITTED, TT_SLOT_ABORTED };
+	UndoSegmentHeaderData hdr;
+	const int last = TT_SLOTS_PER_SEGMENT - 1;
+	uint32 reasons;
+
+	for (unsigned i = 0; i < lengthof(states); i++) {
+		init_header(&hdr, SEGMENT_COMMITTED);
+		if (states[i] == TT_SLOT_COMMITTED || states[i] == TT_SLOT_ABORTED) {
+			set_committed_slot(&hdr, last, states[i] == TT_SLOT_COMMITTED ? mk_scn(5) : InvalidScn);
+			hdr.tt_slots[last].flags = TT_SLOT_FLAG_CTRC_RELEASE_PROVEN;
+		}
+		hdr.tt_slots[last].status = states[i];
+		for (int peer = 0; peer <= 1; peer++) {
+			hdr.tt_slots[last].first_undo_block = (UBA)InvalidUba_init;
+			UT_ASSERT(cluster_undo_segment_recyclable_for_mode_with_reasons(
+				&hdr, mk_scn(10), peer, &reasons));
+			UT_ASSERT_EQ(reasons, 0);
+			hdr.tt_slots[last].first_undo_block = uba_encode(1, 1, last, 0);
+			UT_ASSERT(!cluster_undo_segment_recyclable_for_mode_with_reasons(
+				&hdr, mk_scn(10), peer, &reasons));
+			UT_ASSERT_EQ(reasons, CLUSTER_UNDO_RETAIN_REFERENCE_PENDING);
+		}
+	}
+}
 
 UT_TEST(test_u5_segment_committed_watermark_below_horizon)
 {
@@ -737,7 +765,7 @@ UT_TEST(test_d3_retain_during_recovery)
 int
 main(void)
 {
-	UT_PLAN(39);
+	UT_PLAN(40);
 	UT_RUN(test_u1_committed_below_horizon_recyclable);
 	UT_RUN(test_u2_committed_above_horizon_retained);
 	UT_RUN(test_idle_report_is_not_a_retention_scn);
@@ -747,6 +775,7 @@ main(void)
 	UT_RUN(test_u8_invalid_horizon_retained);
 	UT_RUN(test_local_snapshot_publication_bounds);
 	UT_RUN(test_u8b_committed_invalid_commit_scn_retained);
+	UT_RUN(test_last_undo_head_retains_each_terminal_or_empty_slot);
 	UT_RUN(test_u5_segment_committed_watermark_below_horizon);
 	UT_RUN(test_u5_segment_committed_watermark_at_or_above_horizon);
 	UT_RUN(test_u5_segment_committed_no_committed_slot_recyclable);

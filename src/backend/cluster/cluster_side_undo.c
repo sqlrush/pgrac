@@ -615,16 +615,6 @@ undo_prepare_tt_slot(const ClusterUndoDecoded *decoded, UndoSegmentHeaderData *h
 													  : CLUSTER_UNDO_HEADER_APPLY;
 }
 
-/* Only called after the legacy layout and segment identity have been checked. */
-static bool
-undo_reuse_heads_empty(const UndoSegmentHeaderData *header)
-{
-	for (unsigned i = 0; i < TT_SLOTS_PER_SEGMENT; i++)
-		if (!UBA_is_invalid(header->tt_slots[i].first_undo_block))
-			return false;
-	return true;
-}
-
 ClusterUndoHeaderPrepareResultV1
 cluster_undo_prepare_header_v1(const ClusterUndoDecoded *decoded, const uint8 *payload,
 							   Size payload_length, const char *base, char *out)
@@ -675,7 +665,8 @@ cluster_undo_prepare_header_v1(const ClusterUndoDecoded *decoded, const uint8 *p
 			xl_undo_segment_reuse record = { 0 };
 			ClusterUndoSegReuseRedo decision;
 
-			if (!undo_reuse_heads_empty(header) || header->tt_active_count > TT_SLOTS_PER_SEGMENT
+			if (!UndoSegmentHeader_legacy_undo_heads_empty(header)
+				|| header->tt_active_count > TT_SLOTS_PER_SEGMENT
 				|| header->tt_next_free_slot >= TT_SLOTS_PER_SEGMENT)
 				return CLUSTER_UNDO_HEADER_BLOCKED;
 			if (base != NULL
@@ -689,7 +680,7 @@ cluster_undo_prepare_header_v1(const ClusterUndoDecoded *decoded, const uint8 *p
 			if (decision == CLUSTER_SEGREUSE_REDO_SKIP_STALE)
 				return CLUSTER_UNDO_HEADER_SKIP_STALE;
 			if (decision != CLUSTER_SEGREUSE_REDO_APPLY
-				|| (base_valid && !undo_reuse_heads_empty(before)))
+				|| (base_valid && !UndoSegmentHeader_legacy_undo_heads_empty(before)))
 				return CLUSTER_UNDO_HEADER_BLOCKED;
 		}
 	} else {
