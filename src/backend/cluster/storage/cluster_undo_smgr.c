@@ -744,10 +744,12 @@ cluster_undo_smgr_owner_header_file(ClusterUndoPathIntent intent, uint32 segment
 	ClusterTTInventoryFlush dirty = { 0 };
 	ClusterUndoSmgrRecoveryFileV1 observed;
 	int fd = header_cached_fd(intent, segment, owner);
+	uint64 before_lookup = fd >= 0 && intent == CLUSTER_UNDO_PATH_RUNTIME_SHARED
+							   ? cluster_tt_inventory_file_sequence(segment) : UINT64_MAX;
 	HeaderFileStatus status = header_file_status(fd, intent, segment, owner, file, &observed);
 
 	if (status == HEADER_FILE_MATCH) {
-		cluster_tt_inventory_note_named_file(segment, &observed);
+		cluster_tt_inventory_note_named_file(segment, before_lookup, &observed);
 		*file = observed;
 		return true;
 	}
@@ -873,7 +875,7 @@ cluster_undo_smgr_begin_cold_inventory(const ClusterUndoBlock0ResolvedRoot *root
 			== HEADER_FILE_MATCH)
 			(void)header_named_file(path, &key.file);
 		if (cached_fd_generation >= UINT64_MAX - 1) {
-			cluster_tt_inventory_note_named_file(segment_id, &key.file);
+			cluster_tt_inventory_note_named_file(segment_id, sequence, &key.file);
 			return false;
 		}
 		if (cluster_tt_inventory_cold_begin(&key, sequence, read, &retry))
@@ -914,6 +916,7 @@ cluster_undo_smgr_finish_cold_inventory(ClusterTTInventoryColdRead *read,
 	if (generation != NULL && cached_fd_generation == read->fd_generation
 		&& cluster_tt_inventory_local_scope(root, &final.scope)) {
 		ClusterUndoSmgrRecoveryFileV1 held;
+		uint64 before_lookup = cluster_tt_inventory_file_sequence(final.segment_id);
 		HeaderFileStatus status;
 
 		final.generation = *generation;
@@ -925,7 +928,7 @@ cluster_undo_smgr_finish_cold_inventory(ClusterTTInventoryColdRead *read,
 		else if (status == HEADER_FILE_INVALID)
 			(void)reject_header_fd(fd);
 		if (final.file.exists)
-			return cluster_tt_inventory_cold_publish(read, &final,
+			return cluster_tt_inventory_cold_publish(read, before_lookup, &final,
 													 status == HEADER_FILE_MATCH ? image : NULL);
 	}
 	read->sequence = 0;

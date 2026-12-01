@@ -28,7 +28,7 @@ typedef struct ClusterTTInventoryImageKey {
 typedef struct ClusterTTInventoryColdRead {
 	ClusterTTInventoryImageKey expected;
 	uint64 sequence;
-	uint64 change_sequence; /* excludes increments that only order an unindexed leaf */
+	uint64 change_sequence; /* excludes increments that only order file presence */
 	uint64 fd_generation; /* process-local cache installation used by this read */
 } ClusterTTInventoryColdRead;
 
@@ -166,15 +166,16 @@ extern bool cluster_tt_inventory_count_complete(const ClusterTTInventoryScope *s
 												TransactionId xid, uint64 expected_sequence,
 												uint16 *count, uint64 *sequence);
 
-/* In-memory halves used by the storage owner with the original and freshly
- * requalified physical identities. */
-extern void cluster_tt_inventory_note_named_file(uint32 segment_id,
+/* The storage owner samples before the pathname lookup. The sample orders
+ * that observation independently of the handle that supplied the page. */
+extern uint64 cluster_tt_inventory_file_sequence(uint32 segment_id);
+extern void cluster_tt_inventory_note_named_file(uint32 segment_id, uint64 before_lookup,
 												 const ClusterUndoSmgrRecoveryFileV1 *named);
 extern uint64 cluster_tt_inventory_cold_sequence(const ClusterTTInventoryImageKey *key);
 extern bool cluster_tt_inventory_cold_begin(const ClusterTTInventoryImageKey *key,
 											uint64 before_lookup, ClusterTTInventoryColdRead *read,
 											bool *retry_lookup);
-extern bool cluster_tt_inventory_cold_publish(ClusterTTInventoryColdRead *read,
+extern bool cluster_tt_inventory_cold_publish(ClusterTTInventoryColdRead *read, uint64 before_lookup,
 											  const ClusterTTInventoryImageKey *observed,
 											  const PGAlignedBlock *image);
 
