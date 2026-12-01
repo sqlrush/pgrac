@@ -10785,6 +10785,7 @@ cluster_gcs_block_acquire_begin(BufferDesc *buf, const ClusterPcmOwnSnapshot *ba
 	ClusterLmsEnqueueResult sent;
 	PcmXSessionAuthResult session;
 	uint64 now, slice, diagnostic_budget;
+	bool s_output_wait;
 
 	if (buf == NULL || base == NULL || fill == NULL
 		|| fill->admission.entered || fill->round_prepared || fill->preparing)
@@ -10816,11 +10817,26 @@ cluster_gcs_block_acquire_begin(BufferDesc *buf, const ClusterPcmOwnSnapshot *ba
 			&& gcs_block_resource_x_target_peer_matches_exact(&fill->admission,
 				fill->master_node, fill->master_connection))
 			break;
+		if (path == RESOURCE_X_ACQUIRE_RESIDENT)
+			return RESOURCE_X_APPLY_LOCAL_WAIT;
 		gcs_block_resource_x_observation_pause();
 	}
-	if (cluster_bufmgr_pcm_own_acquire_intent_exact(buf, base, token,
-		path, &fill->admission, NULL, &fill->episode) != CLUSTER_PCM_OWN_OK
-		|| !resource_x_assertion_init(&base->tag, cluster_node_id, &assertion))
+	s_output_wait = false;
+	if (cluster_bufmgr_pcm_own_observe_acquire_intent(buf, base, token, path,
+		&fill->admission, NULL, &fill->episode, fill->s_write_generation,
+		path == RESOURCE_X_ACQUIRE_RESIDENT && base->pcm_state == PCM_STATE_S && target_mode == PCM_STATE_X
+			? &s_output_wait : NULL) != CLUSTER_PCM_OWN_OK)
+	{
+		if (!s_output_wait)
+			return RESOURCE_X_APPLY_STALE;
+		/* Keep a stale admission or peer binding terminal even when the
+		 * descriptor changed solely because of concurrent physical output. */
+		result = gcs_block_acquire_domain_current(&fill->admission, &base->tag, &fill->gate,
+			fill->master_node, fill->master_session, fill->requester_connection, fill->master_connection);
+		return result == RESOURCE_X_APPLY_APPLIED || result == RESOURCE_X_APPLY_BAD_STATE
+			? RESOURCE_X_APPLY_LOCAL_WAIT : result;
+	}
+	if (!resource_x_assertion_init(&base->tag, cluster_node_id, &assertion))
 		return RESOURCE_X_APPLY_STALE;
 	/* Preparing the original round allocates no wire or authority. Old
 	 * diagnostic timestamps are retained, but never consumed as a timeout. */
@@ -10828,6 +10844,8 @@ cluster_gcs_block_acquire_begin(BufferDesc *buf, const ClusterPcmOwnSnapshot *ba
 		fill->prepared.common.logical_assertion = assertion;
 		result = gcs_block_first_fill_current(fill);
 		if (result == RESOURCE_X_APPLY_BAD_STATE) {
+			if (path == RESOURCE_X_ACQUIRE_RESIDENT)
+				return RESOURCE_X_APPLY_LOCAL_WAIT;
 			gcs_block_resource_x_observation_pause();
 			continue;
 		}
@@ -10838,11 +10856,8 @@ cluster_gcs_block_acquire_begin(BufferDesc *buf, const ClusterPcmOwnSnapshot *ba
 		if (path == RESOURCE_X_ACQUIRE_RESIDENT && base->pcm_state == PCM_STATE_N) {
 			result = cluster_bufmgr_pcm_own_acquire_preserve_resident_exact(buf,
 				base, &fill->episode, &fill->admission);
-			if (result == RESOURCE_X_APPLY_LOCAL_WAIT) {
-				gcs_block_resource_x_observation_pause();
-				continue;
-			}
-			if (result != RESOURCE_X_APPLY_APPLIED) return result;
+			if (result != RESOURCE_X_APPLY_APPLIED)
+				return result;
 		}
 		now = gcs_block_pcm_x_monotonic_us();
 		slice = (uint64)Max(cluster_gcs_block_retransmit_initial_backoff_ms, 1) * UINT64_C(1000);
@@ -10864,8 +10879,10 @@ cluster_gcs_block_acquire_begin(BufferDesc *buf, const ClusterPcmOwnSnapshot *ba
 			&& action != RESOURCE_X_BOOTSTRAP_ROUND_PREDECESSOR_WAIT
 			&& action != RESOURCE_X_BOOTSTRAP_ROUND_BACKPRESSURE)
 			return RESOURCE_X_APPLY_RECOVERY_BLOCKED;
-		/* No request from this E exists while an earlier resource owner is
-		 * completing. Observe the same domain again; never consume its grant. */
+		/* The holder or PI worker may need this buffer before the directory
+		 * can admit us. Return the unissued resident reservation first. */
+		if (path == RESOURCE_X_ACQUIRE_RESIDENT)
+			return RESOURCE_X_APPLY_LOCAL_WAIT;
 		gcs_block_resource_x_observation_pause();
 	}
 	result = cluster_pcm_lock_resource_x_install_claim_join_observe_exact(&assertion,
@@ -12715,7 +12732,7 @@ gcs_block_pcm_x_resource_x_source_block_to_n(const ResourceXDecodedFrame *block,
 				result = RESOURCE_X_APPLY_DUPLICATE;
 			else if (shared_s_source)
 				result = cluster_pcm_lock_resource_x_block_to_n_prepared_s_source_exact(
-					block, authenticated_master_node, &status, &image, &revoking, page_lsn,
+					block, authenticated_master_node, &status, &image, &revoking, buffer_id, r4_record_generation, page_lsn,
 					page_scn, image.body.image_envelope.page_checksum);
 			else if (tagless_target_x && target_x_drop)
 				result = cluster_pcm_lock_resource_x_block_to_n_drop_x_source_exact(

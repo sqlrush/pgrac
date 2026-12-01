@@ -293,7 +293,7 @@ static bool sx_identity_parent(int fd, int mode)
 		NM_REQUIRE(cluster_bufmgr_pcm_own_finish_s_release_to_n(&request_buf, &base, &released) == CLUSTER_PCM_OWN_OK);
 		LWLockRelease(BufferDescriptorGetContentLock(&request_buf)); base = released;
 		NM_REQUIRE(cluster_bufmgr_pcm_own_begin_x_reservation(&request_buf, &base, &token) == CLUSTER_PCM_OWN_OK);
-	} else NM_REQUIRE(cluster_bufmgr_pcm_begin_s_x_reservation(&request_buf, &base, &token) == CLUSTER_PCM_OWN_OK);
+	} else NM_REQUIRE(cluster_bufmgr_pcm_begin_s_x_reservation(&request_buf, &base, &token, NULL) == CLUSTER_PCM_OWN_OK);
 	NM_REQUIRE(cluster_semantic_activation_enter(CLUSTER_SEMANTIC_FEATURE_R11_RESOURCE_X_D5_CUTOVER_V1,
 		CLUSTER_SEMANTIC_TARGET_SIDE, &admission) == CLUSTER_SEMANTIC_ADMISSION_OK);
 	NM_REQUIRE(cluster_bufmgr_pcm_own_acquire_intent_exact(&request_buf, &base, token,

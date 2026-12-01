@@ -758,6 +758,20 @@ cluster_pcm_own_snapshot_locked(BufferDesc *buf, ClusterPcmOwnSnapshot *out)
 static ClusterPcmOwnSnapshot resident_wait_pending;
 static int resident_wait_id;
 static bool resident_wait_changes_token;
+static bool quiet_pi_armed, quiet_pi_bytes_race;
+static PGAlignedBlock quiet_pi_original_page;
+bool
+cluster_pcm_lock_resource_x_quiet_pi_exact(const ClusterPcmOwnSnapshot *native,
+	const ClusterPageWalBindingV1 *wal, const char *page)
+{
+	bool exact = quiet_pi_armed && native->flags == 0 && wal != NULL
+		&& cluster_pcm_own_snapshot_equal_exact(native, &resident_wait_pending)
+		&& memcmp(quiet_pi_original_page.data, page, BLCKSZ) == 0;
+	UT_ASSERT(!(pg_atomic_read_u32(&descriptors[1].bufferdesc.state) & BM_LOCKED));
+	if (exact && quiet_pi_bytes_race)
+		pages[1].data[BLCKSZ - 1] ^= 1;
+	return exact;
+}
 bool
 cluster_pcm_lock_resource_x_resident_pi_wait_exact(int32 id, const ClusterPcmOwnSnapshot *pending,
 	bool require_empty_pi_history)
@@ -2443,6 +2457,59 @@ pin_resident_pi_wait(BufferDesc *buf)
 	UnlockBufHdr(buf, (state | BM_VALID) + 1);
 	resident_wait_id = buf->buf_id;
 	(void)cluster_bufmgr_pcm_own_snapshot(buf, &resident_wait_pending);
+}
+
+static void
+release_unissued_pi(BufferDesc *buf)
+{
+	uint32 state = LockBufHdr(buf);
+	pg_atomic_write_u32(&own[buf->buf_id].flags, 0);
+	UnlockBufHdr(buf, state);
+	(void) cluster_bufmgr_pcm_own_snapshot(buf, &resident_wait_pending);
+	memcpy(quiet_pi_original_page.data, pages[buf->buf_id].data, BLCKSZ);
+}
+
+static void
+quiet_pinned_pi_creates_new_data_ack(void)
+{
+	ClusterWalSourceRef sources[3];
+	ClusterPcmPiStorageCutV1 cut;
+	ClusterPageDataReceiptV1 *receipt = NULL;
+	ClusterPiPhysicalAckV1 *ack = NULL;
+	RfPageOnlinePlanV1 *plan = prepare_storage_observation(sources, &cut);
+	BufferDesc *buf = &descriptors[1].bufferdesc;
+	uint32 state;
+
+	UT_ASSERT(cluster_bufmgr_observe_pi_storage_v1(&target, &cut, plan, sources, 3, &receipt));
+	physical_pi_from_source(&sources[0], 80);
+	state = LockBufHdr(buf);
+	UT_ASSERT(cluster_page_wal_pi_snapshot_locked_v1(buf, &logical_pi.first));
+	UnlockBufHdr(buf, state);
+	logical_pi.last = logical_pi.first;
+	logical_pi.resource = buf->tag;
+	logical_pi.binding_generation = 2;
+	logical_pi.revision = 7;
+	pin_resident_pi_wait(buf);
+	release_unissued_pi(buf);
+	UT_ASSERT(!cluster_bufmgr_ack_pi_at_data_v1(receipt, plan, sources, 3, (void *)1, &ack));
+	quiet_pi_bytes_race = quiet_pi_armed = true;
+	UT_ASSERT(!cluster_bufmgr_ack_pi_at_data_v1(receipt, plan, sources, 3, (void *)1, &ack));
+	quiet_pi_bytes_race = false;
+	memcpy(pages[1].data, quiet_pi_original_page.data, BLCKSZ);
+	UT_ASSERT_EQ(logical_pi_retire_calls, 0);
+	UT_ASSERT(cluster_bufmgr_ack_pi_at_data_v1(receipt, plan, sources, 3, (void *)1, &ack));
+	UT_ASSERT(ack != NULL);
+	UT_ASSERT_EQ(logical_pi_retire_calls, 1);
+	UT_ASSERT_EQ(cluster_pcm_own_flags_get(1), 0);
+	UT_ASSERT_EQ(BUF_STATE_GET_REFCOUNT(pg_atomic_read_u32(&buf->state)), 1);
+	UT_ASSERT_EQ(buf->pcm_state, PCM_STATE_N);
+	UT_ASSERT_EQ(pi_discards, 0);
+	quiet_pi_armed = false;
+	pg_atomic_fetch_sub_u32(&buf->state, 1);
+	cluster_page_data_pi_ack_free_v1(&ack);
+	cluster_page_data_receipt_free_v1(&receipt);
+	rf_page_online_plan_destroy_v1(&plan);
+	clean();
 }
 
 /* A resident requester owns its native pin and GP for the duration of
@@ -4425,7 +4492,7 @@ static void
 pinned_resident_pi_accepts_structural_ancestor_without_eviction(void)
 {
 	const SCN tokens[] = { 10, scn_encode(1, 20), 30 };
-	for (unsigned trial = 0; trial < 4; trial++) {
+	for (unsigned trial = 0; trial < 6; trial++) {
 		ClusterPageWalBindingV1 binding, pi[2];
 		ClusterSpaceStructureChange change;
 		ClusterPageStructuralReceiptV2 *receipt = NULL;
@@ -4440,7 +4507,7 @@ pinned_resident_pi_accepts_structural_ancestor_without_eviction(void)
 		UT_ASSERT(cluster_page_structural_from_ko_v2(7, 19, &pi[0].identity, plan, &receipt));
 		prepare_structural_ack_inputs(plan, pi);
 		physical_pi_from_binding(&pi[0]);
-		if (trial >= 2) {
+		if (trial == 2 || trial == 3) {
 			RfPageOnlineTargetViewV1 view;
 			uint32 state = LockBufHdr(buf);
 			cluster_page_wal_reset_reuse_locked(buf);
@@ -4452,6 +4519,10 @@ pinned_resident_pi_accepts_structural_ancestor_without_eviction(void)
 			memset(&logical_pi.last, 0, sizeof(logical_pi.last));
 		}
 		pin_resident_pi_wait(buf);
+		if (trial >= 4) {
+			release_unissued_pi(buf);
+			quiet_pi_armed = true;
+		}
 		memcpy(before.data, pages[1].data, BLCKSZ);
 		UT_ASSERT_EQ(cluster_bufmgr_discard_pi_at_structure_v2(receipt),
 					 CLUSTER_PI_PHYSICAL_RETAINED_COVERED);
@@ -4461,12 +4532,13 @@ pinned_resident_pi_accepts_structural_ancestor_without_eviction(void)
 		UT_ASSERT_EQ(logical_pi_retire_calls, 1);
 		UT_ASSERT_EQ(pi_discards, 0);
 		UT_ASSERT_EQ(BUF_STATE_GET_REFCOUNT(pg_atomic_read_u32(&buf->state)), 1);
-		UT_ASSERT_EQ(cluster_pcm_own_flags_get(1), PCM_OWN_FLAG_GRANT_PENDING);
+		UT_ASSERT_EQ(cluster_pcm_own_flags_get(1), trial >= 4 ? 0 : PCM_OWN_FLAG_GRANT_PENDING);
 		UT_ASSERT_EQ(cluster_pcm_own_gen_get(1), resident_wait_pending.generation);
 		UT_ASSERT_EQ(cluster_pcm_own_reservation_token_get(1), resident_wait_pending.reservation_token);
 		UT_ASSERT_EQ(buf->pcm_state, PCM_STATE_N);
 		UT_ASSERT_EQ(buf->buffer_type, BUF_TYPE_PI);
 		UT_ASSERT(resident[1] && memcmp(before.data, pages[1].data, BLCKSZ) == 0);
+		quiet_pi_armed = false;
 		pg_atomic_write_u32(&own[1].flags, 0);
 		pg_atomic_fetch_sub_u32(&buf->state, 1);
 		cluster_page_structural_pi_ack_free_v2(&ack);
@@ -6136,7 +6208,8 @@ int
 main(void)
 {
 #ifndef PGRAC_TEST_REAL_PI_WRITEBACK
-	UT_PLAN(93);
+	UT_PLAN(94);
+	UT_RUN(quiet_pinned_pi_creates_new_data_ack);
 	UT_RUN(pinned_resident_pi_accepts_terminal_data_without_eviction);
 	UT_RUN(pinned_clean_disk_mirror_requires_exact_empty_history);
 	UT_RUN(receipt_rebuild_closed_identity_refuses_before_observation);

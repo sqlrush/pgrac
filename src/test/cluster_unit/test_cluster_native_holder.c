@@ -196,7 +196,10 @@ static ClusterPcmOwnResult holder_abort_s_revoke(BufferDesc *, const ClusterPcmO
 #define cluster_bufmgr_pcm_own_begin_s_revoke holder_begin_s_revoke
 #define cluster_bufmgr_pcm_own_abort_s_revoke holder_abort_s_revoke
 #endif
+static ClusterPcmOwnResult holder_release_retained_fence(const BufferTag *, uint64, bool *);
+#define cluster_bufmgr_pcm_own_release_retained_fence_preserve_pi holder_release_retained_fence
 #include "test_cluster_native_holder_bufmgr.inc"
+#undef cluster_bufmgr_pcm_own_release_retained_fence_preserve_pi
 #undef LWLockReleaseWithoutSourceProgress
 #ifdef NATIVE_HOLDER_X_REQUESTER_COMPOSITION
 #undef cluster_bufmgr_pcm_current_image_locked
@@ -572,7 +575,7 @@ UT_TEST(test_holder_capture_native_downgrade_and_original_pair)
 	UT_ASSERT_EQ(holder_pins, 0); UT_ASSERT_EQ(holder_fuses, 0); complete_idle();
 }
 #define HOLDER_EQ(expr, expected) do { \
-	ResourceXApplyResult value = (expr); UT_ASSERT_EQ(value, (expected)); \
+	int value = (expr); UT_ASSERT_EQ(value, (expected)); \
 	if (value != (expected)) return; \
 } while (0)
 #define HOLDER_START(f) do { bool ok = holder_start(f); UT_ASSERT(ok); if (!ok) return; } while (0)
@@ -1725,7 +1728,7 @@ test_legacy_selected_s_loan_keeps_PI_until_exact_settlement(void)
 	if (!gcs_block_pcm_x_resource_x_build_source_frames(&block,&prepared,page.data,lsn,scn,&wal,83,
 		ep.requester_incarnation,PCM_STATE_S,&status,&image)) { UT_ASSERT(false); return; }
 	result=cluster_pcm_lock_resource_x_block_to_n_prepared_s_source_exact(&block,0,&status,&image,
-		&prepared,lsn,scn,image.body.image_envelope.page_checksum);
+		&prepared,0,77,lsn,scn,image.body.image_envelope.page_checksum);
 	UT_ASSERT_EQ(result,RESOURCE_X_APPLY_APPLIED); if(result!=RESOURCE_X_APPLY_APPLIED) return;
 	UT_ASSERT_EQ(cluster_bufmgr_pcm_own_finish_revoke_retain(&request_buf,&prepared,lsn,&pi,&finish_refusal,NULL),CLUSTER_PCM_OWN_OK);
 	UT_ASSERT_EQ(pi.pcm_state,PCM_STATE_N); UT_ASSERT_EQ(pi.buffer_type,BUF_TYPE_PI);

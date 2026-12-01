@@ -122,13 +122,92 @@ UT_TEST(test_nonvalid_PI_foreign_write_wait_cancel_preserves_original_IO)
 	request_native_unchanged(&before, state);
 	UT_ASSERT_EQ(complete_io_calls, 0); complete_idle();
 }
+/* Schedule a verified DATA receipt and its original physical ACK during the
+ * ordinary reader's retry slice. Local PI accounting, admission and native
+ * installation run through their production owners. */
+static uint64 up_start_token, up_start_generation;
+static PGAlignedBlock up_pi_bytes;
+static void
+up_retire_covered_pi(void)
+{
+	ClusterPcmLocalPiSnapshotV1 pi;
+	ClusterPcmResourceXBootstrapRound *round = &request_entry()->resource_x_bootstrap_round;
+
+	UT_ASSERT_EQ(request_buf.pcm_state, PCM_STATE_N);
+	UT_ASSERT_EQ(request_buf.buffer_type, BUF_TYPE_PI);
+	UT_ASSERT_EQ(ordinary_sends, 0); UT_ASSERT_EQ(round->phase, 0);
+	UT_ASSERT_EQ(round->highest_attempt_floor, 0);
+	UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0);
+	if (rl_waits != 1 || cluster_pcm_own_flags_get(0) != 0) {
+		printf("# N/PI pre-dispatch pause flags=%u bufmgr_waits=%u REQUESTs=%u\n",
+			cluster_pcm_own_flags_get(0), rl_waits, ordinary_sends);
+		pg_re_throw();
+	}
+	UT_ASSERT_EQ(cluster_pcm_own_reservation_token_get(0), up_start_token + 1);
+	UT_ASSERT_EQ(cluster_pcm_own_gen_get(0), up_start_generation);
+	UT_ASSERT(request_private_pin(BufferDescriptorGetBuffer(&request_buf)) > 0);
+	UT_ASSERT(memcmp(up_pi_bytes.data, disk_shared.data, BLCKSZ) == 0);
+	UT_ASSERT(cluster_pcm_local_pi_snapshot_v1(request_buf.tag, &pi));
+	UT_ASSERT(memcmp(&pi, &rl_pi_before, sizeof(pi)) == 0);
+	MyBackendType = B_LMS;
+	local_pi_covered = pi_receipt_valid = true; pi_storage_receipt_valid = false;
+	memset(&pi_receipt_cut, 0, sizeof(pi_receipt_cut)); pi_ack_cut = pi_receipt_cut;
+	pi_ack_available = UINT32_C(1) << cluster_node_id; pi_ack_imported = 0;
+	UT_ASSERT(cluster_pcm_local_pi_retire_v1(&pi, (const void *)&pi_receipt_fixture,
+		NULL, NULL, 0, pi_acks[cluster_node_id]));
+	UT_ASSERT(cluster_pcm_local_pi_snapshot_v1(request_buf.tag, &pi));
+	UT_ASSERT_EQ(pi.first.record_start, 0);
+	UT_ASSERT_EQ(cluster_pcm_own_gen_get(0), up_start_generation);
+	UT_ASSERT(memcmp(up_pi_bytes.data, disk_shared.data, BLCKSZ) == 0);
+	MyBackendType = B_BACKEND;
+	ordinary_on_pause = rl_on_wait = NULL;
+}
+UT_TEST(test_resident_shared_yields_unissued_PI_and_reacquires_after_retirement)
+{
+	bool refused = false;
+	ClusterPcmLocalPiSnapshotV1 pi;
+	rl_pi = local_pi_setup(make_tag(850));
+	rl_start(2, 2);
+	rl_preserve_pi();
+	up_start_generation = cluster_pcm_own_gen_get(0);
+	up_start_token = cluster_pcm_own_reservation_token_get(0);
+	memcpy(up_pi_bytes.data, disk_shared.data, BLCKSZ);
+	rl_barrier = true;
+	UT_ASSERT(!rl_run(&refused) && refused);
+	UT_ASSERT_EQ(rl_waits, 1); UT_ASSERT_EQ(ordinary_sends, 0);
+	UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0);
+	UT_ASSERT_EQ(cluster_pcm_own_gen_get(0), up_start_generation);
+	UT_ASSERT_EQ(cluster_pcm_own_reservation_token_get(0), up_start_token + 1);
+	UT_ASSERT(cluster_pcm_local_pi_snapshot_v1(request_buf.tag, &pi));
+	UT_ASSERT(memcmp(&pi, &rl_pi_before, sizeof(pi)) == 0);
+	UT_ASSERT(memcmp(up_pi_bytes.data, disk_shared.data, BLCKSZ) == 0);
+	rl_barrier = false; rl_waits = 0;
+	up_start_token = cluster_pcm_own_reservation_token_get(0);
+	ordinary_on_pause = rl_on_wait = up_retire_covered_pi;
+	UT_ASSERT(rl_run(NULL));
+	ordinary_on_pause = rl_on_wait = NULL;
+	UT_ASSERT_EQ(rl_waits, 1); UT_ASSERT_EQ(ordinary_pauses, 0);
+	UT_ASSERT_EQ(ordinary_sends, 1); UT_ASSERT_EQ(ordinary_panics, 0);
+	UT_ASSERT_EQ(prepared_episode.reservation_token, up_start_token + 2);
+	UT_ASSERT_EQ(prepared_episode.base_generation, up_start_generation);
+	UT_ASSERT_EQ(prepared_episode.path, RESOURCE_X_ACQUIRE_RESIDENT);
+	UT_ASSERT_EQ(request_buf.pcm_state, PCM_STATE_S);
+	UT_ASSERT_EQ(request_buf.buffer_type, BUF_TYPE_SCUR);
+	UT_ASSERT_EQ(cluster_pcm_own_gen_get(0), up_start_generation + 1);
+	UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0);
+	UT_ASSERT_EQ(complete_io_calls, 1); UT_ASSERT_EQ(complete_broadcasts, 1);
+	UT_ASSERT_EQ(disk_reads, 0); UT_ASSERT_EQ(rl_share_locks, 1);
+	UT_ASSERT(memcmp(disk_shared.data, disk_bytes.data, BLCKSZ) == 0);
+	rl_release();
+}
 int main(void)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
-	UT_PLAN(4);
+	UT_PLAN(5);
 	UT_RUN(test_nonvalid_PI_unissued_read_retires_only_its_reservation);
 	UT_RUN(test_nonvalid_PI_unissued_read_keeps_original_WAL_and_bytes);
 	UT_RUN(test_nonvalid_PI_cleanup_rejects_changed_native_and_process_owners);
 	UT_RUN(test_nonvalid_PI_foreign_write_wait_cancel_preserves_original_IO);
+	UT_RUN(test_resident_shared_yields_unissued_PI_and_reacquires_after_retirement);
 	UT_DONE(); return ut_failed_count == 0 ? 0 : 1;
 }

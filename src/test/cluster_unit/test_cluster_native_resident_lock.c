@@ -72,6 +72,7 @@ rl_begin(BufferDesc *buf, const ClusterPcmOwnSnapshot *base, uint64 token, Clust
 #define GetPrivateRefCount(buffer) request_private_pin(buffer)
 #define ereport(level, rest) ordinary_report(level)
 #define LWLockAcquire rl_content
+#undef CLUSTER_INJECTION_POINT
 #define CLUSTER_INJECTION_POINT(name) ((void)0)
 #define cluster_injection_should_skip rl_skip
 #define cluster_gcs_block_resident_read_begin rl_begin

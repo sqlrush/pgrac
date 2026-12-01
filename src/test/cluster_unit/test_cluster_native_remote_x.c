@@ -143,7 +143,7 @@ cross_issue(int master, ClusterGcsFirstFill *request, ResourceXDecodedFrame *fra
 	cluster_enabled = cluster_shared_config = cluster_gcs_block_local_cache = true;
 	NM_REQUIRE(cluster_bufmgr_pcm_own_snapshot(&request_buf, &base) == CLUSTER_PCM_OWN_OK);
 	NM_REQUIRE((base.pcm_state == PCM_STATE_S
-		? cluster_bufmgr_pcm_begin_s_x_reservation(&request_buf, &base, &token)
+		? cluster_bufmgr_pcm_begin_s_x_reservation(&request_buf, &base, &token, NULL)
 		: cluster_bufmgr_pcm_own_begin_x_reservation(&request_buf, &base, &token)) == CLUSTER_PCM_OWN_OK);
 	request_base = base;
 	request_token = token;
@@ -374,9 +374,174 @@ UT_TEST(test_cancel_crossed_S_X_quiets_only_returned_gp)
 	cross_cancel_cut = 2; cross_run(false); cross_cancel_cut = 0;
 }
 
+/* Exercise the S conversion and abort at the boundary before any directory
+ * request. Each foreign BufferIO is registered and closed by its own owner. */
+static void
+unissued_s_start(ClusterBufmgrFirstFill *read)
+{
+	rx_writer_start(3, 6);
+	pg_atomic_write_u64(&request_own.write_io_generation, 8); /* earlier, unrelated output */
+	pg_atomic_fetch_or_u32(&request_buf.state, BM_DIRTY | BM_JUST_DIRTIED | BM_PERMANENT);
+	read->buf = &request_buf;
+	read->resident = true;
+	read->owner = CurrentResourceOwner;
+	read->backend_id = MyBackendId;
+	read->backend_generation = MyProc->cluster_grd_generation;
+	UT_ASSERT_EQ(cluster_bufmgr_pcm_own_snapshot(&request_buf, &read->base), CLUSTER_PCM_OWN_OK);
+	UT_ASSERT_EQ(cluster_bufmgr_pcm_begin_s_x_reservation(&request_buf, &read->base,
+		&read->token, &read->request.s_write_generation),
+				 CLUSTER_PCM_OWN_OK);
+	read->pending = true;
+}
+
+static void
+unissued_s_output(unsigned cut)
+{
+	ClusterBufmgrFirstFill read = {0};
+	ResourceOwner output;
+	uint32 state;
+	uint64 write_generation;
+
+	unissued_s_start(&read);
+	output = ResourceOwnerCreate(NULL, "checkpoint-output");
+	/* BufferSync tags dirty permanent pages under the header lock even when
+	 * no output operation has started yet. */
+	state = stage_header_lock(&request_buf);
+	UnlockBufHdr(&request_buf, state | BM_CHECKPOINT_NEEDED);
+	if (cut != 0)
+	{
+		CurrentResourceOwner = output;
+		UT_ASSERT(holder_output_start(&request_buf, false));
+		if (cut > 1)
+		{
+			state = stage_header_lock(&request_buf);
+			UnlockBufHdr(&request_buf, state & ~BM_JUST_DIRTIED);
+			if (cut == 2)
+				holder_output_end(&request_buf, true, 0);
+			else if (cut == 3)
+				holder_output_abort(1);
+		}
+		CurrentResourceOwner = read.owner;
+	}
+	UT_ASSERT_EQ(cluster_gcs_block_acquire_begin(&request_buf, &read.base, read.token,
+		RESOURCE_X_ACQUIRE_RESIDENT, PCM_STATE_X, &read.request),
+		cut == 3 ? RESOURCE_X_APPLY_STALE : RESOURCE_X_APPLY_LOCAL_WAIT);
+	UT_ASSERT(!read.request.round_prepared);
+	UT_ASSERT_EQ(ordinary_sends, 0);
+	state = pg_atomic_read_u32(&request_buf.state);
+	write_generation = pg_atomic_read_u64(&request_own.write_io_generation);
+	UT_ASSERT(cluster_bufmgr_first_fill_abort_unissued(&read));
+	UT_ASSERT(read.unissued_quiet);
+	UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0);
+	UT_ASSERT_EQ(cluster_pcm_own_gen_get(0), read.base.generation);
+	UT_ASSERT_EQ(cluster_pcm_own_reservation_token_get(0), read.token);
+	UT_ASSERT_EQ(request_buf.pcm_state, PCM_STATE_S);
+	UT_ASSERT_EQ(request_buf.buffer_type, BUF_TYPE_SCUR);
+	UT_ASSERT_EQ(pg_atomic_read_u32(&request_buf.state), state);
+	UT_ASSERT_EQ(pg_atomic_read_u64(&request_own.write_io_generation), write_generation);
+	UT_ASSERT_EQ(ResourceOwnerHasBufferIO(output, 1), cut == 1 || cut == 4);
+	UT_ASSERT(!ResourceOwnerHasBufferIO(read.owner, 1));
+	UT_ASSERT_EQ(ordinary_sends, 0);
+	if (read.unissued_quiet)
+	{
+		cluster_bufmgr_first_fill_cleanup(&request_buf, &read);
+		UT_ASSERT(!read.pending);
+	}
+	if (cut == 1 || cut == 4)
+	{
+		CurrentResourceOwner = output;
+		holder_output_end(&request_buf, false, 0);
+		CurrentResourceOwner = read.owner;
+	}
+	complete_idle();
+}
+
+static void unissued_s_replace_session(void) { ordinary_master_session++; }
+
+UT_TEST(test_unissued_S_preserves_checkpoint_marker)
+{
+	ClusterBufmgrFirstFill read = {0};
+	unissued_s_output(0);
+	/* A new master session observed during native capture takes precedence
+	 * over a simultaneous, otherwise retryable checkpoint mark. */
+	unissued_s_start(&read);
+	pg_atomic_fetch_or_u32(&request_buf.state, BM_CHECKPOINT_NEEDED);
+	request_rechecks = 0;
+	request_hook = unissued_s_replace_session;
+	UT_ASSERT_EQ(cluster_gcs_block_acquire_begin(&request_buf, &read.base, read.token,
+		RESOURCE_X_ACQUIRE_RESIDENT, PCM_STATE_X, &read.request), RESOURCE_X_APPLY_STALE);
+	UT_ASSERT(!read.request.round_prepared);
+	UT_ASSERT_EQ(ordinary_sends, 0);
+	cluster_bufmgr_first_fill_cleanup(&request_buf, &read);
+	UT_ASSERT(!read.pending);
+	complete_idle();
+}
+UT_TEST(test_unissued_S_preserves_foreign_output_owner) { unissued_s_output(1); unissued_s_output(4); }
+UT_TEST(test_unissued_S_preserves_completed_output) { unissued_s_output(2); }
+UT_TEST(test_unissued_S_preserves_foreign_output_failure) { unissued_s_output(3); }
+
+UT_TEST(test_unissued_S_rejects_mismatched_owner_and_output)
+{
+	for (unsigned cut = 0; cut < 17; cut++)
+	{
+		ClusterBufmgrFirstFill read = {0};
+		ClusterPcmOwnEntry before;
+		uint32 state;
+		unissued_s_start(&read);
+		pg_atomic_fetch_or_u32(&request_buf.state, BM_CHECKPOINT_NEEDED);
+		switch (cut)
+		{
+			case 0: request_buf.tag.blockNum++; break;
+			case 1: pg_atomic_fetch_add_u64(&request_own.generation, 1); break;
+			case 2: pg_atomic_fetch_add_u64(&request_own.reservation_token, 1); break;
+			case 3: pg_atomic_write_u64(&request_own.delivery_attempt, 1); break;
+			case 4: pg_atomic_write_u64(&request_own.write_io_generation, 9); break;
+			case 5: pg_atomic_fetch_or_u32(&request_buf.state, BM_IO_IN_PROGRESS); break;
+			case 6: pg_atomic_fetch_or_u32(&request_buf.state, BM_IO_ERROR); break;
+			case 7: read.base.reservation_token = read.token; break;
+			case 8: read.base.flags = PCM_OWN_FLAG_REVOKING; break;
+			case 9: read.base.semantic_buf_state |= BM_IO_ERROR; break;
+			case 10: read.backend_generation++; break;
+			case 11: pg_atomic_fetch_and_u32(&request_buf.state, ~(BM_DIRTY | BM_JUST_DIRTIED | BM_CHECKPOINT_NEEDED)); break;
+			case 12: pg_atomic_write_u64(&request_own.write_io_generation, 6); break;
+			case 13: pg_atomic_write_u64(&request_own.write_io_generation, UINT64_MAX); break;
+			case 14: pg_atomic_write_u64(&request_own.writer_activation_token, 3); break;
+			case 15: pg_atomic_write_u64(&request_own.resource_x_activation_generation, 3); break;
+			case 16:
+				ResourceOwnerEnlargeBufferIOs(read.owner);
+				ResourceOwnerRememberBufferIO(read.owner, 1);
+				break;
+		}
+		if (cut != 10 && cut != 16)
+		{
+			UT_ASSERT_EQ(cluster_gcs_block_acquire_begin(&request_buf, &read.base, read.token,
+				RESOURCE_X_ACQUIRE_RESIDENT, PCM_STATE_X, &read.request), RESOURCE_X_APPLY_STALE);
+			UT_ASSERT(!read.request.round_prepared);
+			UT_ASSERT_EQ(ordinary_sends, 0);
+			cluster_gcs_block_first_fill_end(&read.request);
+		}
+		before = request_own;
+		state = pg_atomic_read_u32(&request_buf.state);
+		UT_ASSERT(!cluster_bufmgr_first_fill_abort_unissued(&read));
+		UT_ASSERT(!read.unissued_quiet);
+		request_native_unchanged(&before, state);
+		if (cut == 16)
+		{
+			UT_ASSERT(ResourceOwnerHasBufferIO(read.owner, 1));
+			ResourceOwnerForgetBufferIO(read.owner, 1);
+		}
+		UT_ASSERT_EQ(ordinary_sends, 0);
+	}
+}
+
 int main(void)
 {
-	UT_PLAN(9);
+	UT_PLAN(14);
+	UT_RUN(test_unissued_S_preserves_checkpoint_marker);
+	UT_RUN(test_unissued_S_preserves_foreign_output_owner);
+	UT_RUN(test_unissued_S_preserves_completed_output);
+	UT_RUN(test_unissued_S_preserves_foreign_output_failure);
+	UT_RUN(test_unissued_S_rejects_mismatched_owner_and_output);
 	UT_RUN(test_remote_X_dirty_to_ordinary_S);
 	UT_RUN(test_remote_X_dirty_to_ordinary_X);
 	UT_RUN(test_remote_X_DONE_before_holder_ACK);

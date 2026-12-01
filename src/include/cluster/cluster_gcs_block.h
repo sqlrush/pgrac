@@ -89,6 +89,7 @@ typedef struct ClusterGcsFirstFill {
 	ResourceXDecodedAcquireIntent episode;
 	ResourceXInstallClaimJoinObservation observation;
 	uint64 master_session;
+	uint64 s_write_generation; /* Native witness sampled before S conversion. */
 	int32 master_node;
 	uint32 requester_connection;
 	uint32 master_connection;

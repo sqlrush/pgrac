@@ -920,6 +920,13 @@ extern ClusterPcmOwnResult cluster_bufmgr_pcm_own_acquire_intent_exact(
 	BufferDesc *buf, const ClusterPcmOwnSnapshot *base, uint64 reservation_token, uint8 path,
 	const struct ClusterSemanticAdmissionToken *admission,
 	const ResourceXDecodedAcquireIntent *expected, ResourceXDecodedAcquireIntent *out);
+/* Initial S conversions may distinguish a verified physical-output race from
+ * other native refusals using the write generation captured at reservation. */
+extern ClusterPcmOwnResult cluster_bufmgr_pcm_own_observe_acquire_intent(
+	BufferDesc *buf, const ClusterPcmOwnSnapshot *base, uint64 reservation_token, uint8 path,
+	const struct ClusterSemanticAdmissionToken *admission,
+	const ResourceXDecodedAcquireIntent *expected, ResourceXDecodedAcquireIntent *out,
+	uint64 s_write_generation, bool *s_output_wait);
 /* Original pinned GP only, before REQUEST. No grant or native mutation;
  * an exact old local PI body is retained in its original bounded owner. */
 extern ResourceXApplyResult cluster_bufmgr_pcm_own_acquire_preserve_resident_exact(

@@ -385,13 +385,165 @@ UT_TEST(test_revoked_S_reacquires_S_through_real_peer_writer) { ss_run(0); }
 UT_TEST(test_S_read_successor_DONE_precedes_holder_ACK) { ss_run(2); }
 UT_TEST(test_S_read_successor_retains_inflight_image_and_notice) { ss_run(4); }
 UT_TEST(test_S_read_successor_resumes_original_content_wait) { ss_run(5); }
+/* Two serial X transfers. Node 2 starts its writer while its own original
+ * FIRST_FILL S still owes READ_NOTICE. Only the two local wait slices schedule
+ * the message handlers; M0 and the competing writer run in separate processes. */
+static int pd_master_fd, pd_writer_fd;
+static ClusterPcmResourceXMasterState *pd_read_state;
+static ResourceXDecodedFrame pd_forward;
+static uint64 pd_seed_attempt, pd_seed_generation, pd_seed_token;
+
+static void
+pd_roles(bool second)
+{
+	ss_roles(second);
+	nt_target_mode = PCM_STATE_X;
+}
+static bool
+pd_master(int reader, int writer, int mode)
+{
+	pd_roles(false);
+	NM_REQUIRE(nt_master(writer, reader, mode));
+	pd_roles(true);
+	return nt_master(reader, writer, mode);
+}
+static bool
+pd_writer(int master, int reader, int mode)
+{
+	pd_roles(false);
+	NM_REQUIRE(xt_requester(master, reader, mode, 2, 101));
+	/* The new holder dirties a byte before the return transfer. */
+	NM_REQUIRE(xt_use_writer(rx_prepare(NULL), true));
+	holder_writes = holder_write_notes = holder_output_wakes = holder_wal_flushes = 0;
+	holder_written_wal_flushes = 0; holder_redirty = false;
+	local_pi_writer_ready = local_pi_covered = false;
+	BufferDescriptorGetContentLock(&request_buf)->tranche = LWTRANCHE_BUFFER_CONTENT;
+	pd_roles(true);
+	return nt_holder(master, reader, mode);
+}
+static void
+pd_yield(void)
+{
+	ClusterPcmResourceXBootstrapRound *round = &request_entry()->resource_x_bootstrap_round;
+	uint32 flags = cluster_pcm_own_flags_get(0);
+	unsigned slice = wc_waits + ordinary_pauses;
+
+	UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	UT_ASSERT_EQ(ordinary_sends, 0);
+	UT_ASSERT_EQ(request_buf.pcm_state, PCM_STATE_S);
+	UT_ASSERT_EQ(round->request.assertion_sequence, pd_seed_attempt);
+	UT_ASSERT_EQ(cluster_pcm_own_gen_get(0), pd_seed_generation);
+	UT_ASSERT_EQ(flags, 0);
+	if (wc_waits == 0 || flags != 0) {
+		printf("# pre-dispatch S->X paused inside GCS with flags=%u, original read=%llu, resident REQUESTs=%u\n",
+			   flags, (unsigned long long)pd_seed_attempt, ordinary_sends);
+		pg_re_throw();
+	}
+	UT_ASSERT_EQ(cluster_pcm_own_reservation_token_get(0), pd_seed_token + slice);
+	MyBackendType = B_LMS;
+	if (slice == 1) {
+		UT_ASSERT_EQ(round->acquire_read_handoff, 1);
+		UT_ASSERT_EQ(round->resident_s_authorized, 0);
+		if (!xt_notice(pd_master_fd, pd_read_state, false)) pg_re_throw();
+		UT_ASSERT_EQ(round->resident_s_authorized, 1);
+		UT_ASSERT_EQ(round->has_acquire_intent, 0);
+		if (!nt_queue_forward(pd_master_fd, &pd_forward)) pg_re_throw();
+		UT_ASSERT_EQ(pd_forward.kind, RESOURCE_X_WIRE_BLOCK_TO_N);
+		UT_ASSERT(pd_forward.has_acquire_decision);
+		UT_ASSERT_EQ(pd_forward.body.acquire_decision.source_node, cluster_node_id);
+		UT_ASSERT_EQ(pd_forward.common.target_mode, PCM_STATE_X);
+	} else {
+		UT_ASSERT_EQ(slice, 2);
+		UT_ASSERT_EQ(round->resident_s_authorized, 1);
+		UT_ASSERT_EQ(round->has_acquire_intent, 0);
+		if (!nt_service_forward(pd_master_fd, pd_writer_fd, 0, pd_forward)) pg_re_throw();
+		UT_ASSERT_EQ(request_buf.pcm_state, PCM_STATE_N);
+		UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0);
+		UT_ASSERT_EQ(cluster_pcm_own_gen_get(0), pd_seed_generation + 1);
+		rx_on_wait = ordinary_on_pause = NULL;
+	}
+	MyBackendType = B_BACKEND;
+}
+static bool
+pd_reader(int master, int writer, int mode, int source, uint64 boot)
+{
+	ClusterBufmgrFirstFill read;
+	ClusterPcmResourceXMasterState *state;
+	ClusterPcmXWriterLedgerEntry *entry;
+	PGAlignedBlock before;
+	bool refused = false;
+	(void)source; (void)boot;
+	pd_roles(false);
+	ordinary_start(&read, 0);
+	cluster_node_id = nt_holder_node; nm_fd = master; nm_mode = mode;
+	ordinary_delivery_transport = nm_deliver;
+	NM_REQUIRE(ordinary_run(&read));
+	NM_REQUIRE(nm_requester_notice(&pd_read_state));
+	UT_ASSERT_EQ(request_buf.pcm_state, PCM_STATE_S);
+	UT_ASSERT_EQ(ordinary_sends, 1);
+	UT_ASSERT_EQ(pd_read_state->requester_settlement_intent.slot.state, RESOURCE_X_INTENT_SLOT_ARMED);
+	pd_seed_attempt = request_entry()->resource_x_bootstrap_round.request.assertion_sequence;
+	pd_seed_generation = cluster_pcm_own_gen_get(0);
+	pd_seed_token = cluster_pcm_own_reservation_token_get(0);
+	memcpy(before.data, disk_shared.data, BLCKSZ);
+	/* Reuse the drained REQUEST transport. All process, GRD, native and
+	 * still-armed settlement state from the first read remains in place. */
+	memset(&request_shared, 0, sizeof(request_shared));
+	pg_atomic_init_u64(&request_shared.resource_x_transport_mutation_sequence, 1);
+	ordinary_sends = ordinary_pauses = wc_waits = wc_failures = 0;
+	disk_reads = complete_io_calls = complete_commits = complete_broadcasts = 0;
+	wc_r4 = 77; wc_path = RESOURCE_X_WRITER_TARGET; wc_master = 0; wc_session_id = 31;
+	pd_master_fd = nc_fd = master; pd_writer_fd = nc_image_fd = writer;
+	nc_mode = mode; nc_source_node = 1; nc_source_boot = 101;
+	ordinary_delivery_transport = xt_deliver;
+	auth_observation_hook = nc_auth_peer;
+	/* A separate caller can refuse the first retry at its barrier. */
+	rx_barrier = true;
+	NM_REQUIRE(rx_prepare(&refused) == NULL && refused);
+	UT_ASSERT_EQ(wc_waits, 1); UT_ASSERT_EQ(ordinary_sends, 0);
+	UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0);
+	UT_ASSERT_EQ(request_buf.pcm_state, PCM_STATE_S);
+	UT_ASSERT_EQ(cluster_pcm_own_gen_get(0), pd_seed_generation);
+	UT_ASSERT_EQ(request_entry()->resource_x_bootstrap_round.acquire_read_handoff, 1);
+	UT_ASSERT_EQ(request_entry()->resource_x_bootstrap_round.highest_attempt_floor, pd_seed_attempt);
+	rx_barrier = false; wc_waits = 0;
+	pd_seed_token = cluster_pcm_own_reservation_token_get(0);
+	ordinary_on_pause = rx_on_wait = pd_yield;
+	entry = rx_prepare(NULL);
+	ordinary_on_pause = rx_on_wait = NULL;
+	NM_REQUIRE(entry != NULL);
+	UT_ASSERT_EQ(wc_waits, 2); UT_ASSERT_EQ(ordinary_pauses, 0);
+	UT_ASSERT_EQ(nc_request.common.observed_mode, PCM_STATE_N);
+	UT_ASSERT_EQ(nc_request.common.target_mode, PCM_STATE_X);
+	UT_ASSERT_EQ(prepared_episode.path, RESOURCE_X_ACQUIRE_RESIDENT);
+	UT_ASSERT_EQ(prepared_episode.base_generation, pd_seed_generation + 1);
+	UT_ASSERT(prepared_episode.reservation_token > pd_seed_token + 2);
+	UT_ASSERT_EQ(nc_request.common.assertion_sequence, pd_seed_attempt + 1);
+	UT_ASSERT_EQ(ordinary_sends, 1); UT_ASSERT_EQ(disk_reads, 0);
+	UT_ASSERT_EQ(complete_io_calls, 1); UT_ASSERT_EQ(complete_broadcasts, 1);
+	UT_ASSERT_EQ(request_buf.pcm_state, PCM_STATE_X);
+	UT_ASSERT_EQ(cluster_pcm_own_gen_get(0), pd_seed_generation + 2);
+	UT_ASSERT(memcmp(before.data, disk_shared.data, BLCKSZ) != 0);
+	UT_ASSERT(memcmp(disk_shared.data, nc_image.body.acquire_image.original_image.page_bytes, BLCKSZ) == 0);
+	NM_REQUIRE(xt_use_writer(entry, false));
+	NM_REQUIRE(nc_requester_state(&state));
+	NM_REQUIRE(xt_notice(master, state, true));
+	complete_idle();
+	return true;
+}
+UT_TEST(test_first_fill_notice_and_V4_drain_precede_one_fresh_resident_X)
+{
+	nt_master_role = pd_master; nt_holder_role = pd_writer; nt_requester = pd_reader;
+	nt_run(0);
+}
 int main(void)
 {
-	UT_PLAN(5);
+	UT_PLAN(6);
 	UT_RUN(test_settled_S_and_revoked_N_drop_evict_and_first_fill);
 	UT_RUN(test_revoked_S_reacquires_S_through_real_peer_writer);
 	UT_RUN(test_S_read_successor_DONE_precedes_holder_ACK);
 	UT_RUN(test_S_read_successor_retains_inflight_image_and_notice);
 	UT_RUN(test_S_read_successor_resumes_original_content_wait);
+	UT_RUN(test_first_fill_notice_and_V4_drain_precede_one_fresh_resident_X);
 	UT_DONE(); return ut_failed_count == 0 ? 0 : 1;
 }

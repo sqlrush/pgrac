@@ -70,6 +70,7 @@ static void ordinary_report(int level)
 	pg_re_throw();
 }
 static unsigned ordinary_peer_samples, ordinary_current_calls;
+static bool ordinary_session_unready_once, ordinary_peer_unready_once;
 static unsigned ordinary_unavailable_after_send, ordinary_unavailable;
 int cluster_gcs_block_retransmit_initial_backoff_ms = 1;
 static unsigned ordinary_pause_limit, ordinary_cancel_at;
@@ -87,6 +88,10 @@ ordinary_session(const BufferTag *tag, ResourceXGateSnapshot *gate, int32 *maste
 {
 	UT_ASSERT_EQ(fake_lwlock_depth, 0);
 	UT_ASSERT(BufferTagsEqual(tag, &request_base.tag));
+	if (ordinary_session_unready_once) {
+		ordinary_session_unready_once = false;
+		return PCM_X_SESSION_AUTH_SLOT_NOT_READY;
+	}
 	if (!cluster_pcm_lock_resource_x_gate_snapshot(gate) || gate->phase != RESOURCE_X_GATE_OPEN)
 		return PCM_X_SESSION_AUTH_INVALID;
 	*master = 0; *session = ordinary_master_session;
@@ -107,6 +112,10 @@ static bool
 ordinary_peer(int32 node, uint32 *generation)
 {
 	UT_ASSERT_EQ(node, 0);
+	if (ordinary_peer_unready_once) {
+		ordinary_peer_unready_once = false;
+		return false;
+	}
 	*generation = ++ordinary_peer_samples % 2 == 1 ? 51 : ordinary_connection;
 	return true;
 }
@@ -312,6 +321,7 @@ ordinary_start(ClusterBufmgrFirstFill *read, int profile)
 	ordinary_master_session = 31; ordinary_connection = 61;
 	ordinary_peer_samples = ordinary_current_calls = 0;
 	ordinary_unavailable = ordinary_unavailable_after_send = 0;
+	ordinary_session_unready_once = ordinary_peer_unready_once = false;
 	ordinary_disk_watermark = 90;
 	ordinary_pause_limit = 8; ordinary_cancel_at = 0; ordinary_send_error = false;
 	ordinary_on_pause = NULL;

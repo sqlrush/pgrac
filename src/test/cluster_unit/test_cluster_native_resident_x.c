@@ -136,6 +136,7 @@ static bool wc_object_current(uint64 revision)
 
 static bool rx_barrier;
 static bool rx_cancel_wait;
+static void (*rx_on_wait)(void);
 static void rx_deliver(void)
 {
 	ordinary_deliver();
@@ -156,6 +157,7 @@ static bool rx_wait(LWLock *lock, int32 id, uint32 waits, bool *barrier)
 	(void)lock; (void)id; (void)waits;
 	UT_ASSERT_EQ(fake_lwlock_depth, 0);
 	if (++wc_waits > 8 || rx_cancel_wait) pg_re_throw();
+	if (rx_on_wait != NULL) rx_on_wait();
 	if (rx_barrier && barrier != NULL) { *barrier = true; return false; }
 	return true;
 }

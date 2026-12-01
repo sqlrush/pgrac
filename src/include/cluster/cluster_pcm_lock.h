@@ -2188,6 +2188,8 @@ extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_s_preemption_abo
 extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_s_preemption_resume_exact(
 	const ResourceXDecodedFrame *block, int32 master, int32 buffer_id,
 	const struct ClusterPcmOwnSnapshot *pending, ResourceXDecodedAcquireIntent *episode);
+extern bool cluster_pcm_lock_resource_x_quiet_pi_exact(const struct ClusterPcmOwnSnapshot *native,
+	const ClusterPageWalBindingV1 *wal, const char *page);
 extern bool cluster_pcm_lock_resource_x_resident_pi_wait_exact(int32 buffer_id,
 	const struct ClusterPcmOwnSnapshot *pending, bool require_empty_pi_history);
 extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_preempted_base_exact(
@@ -2212,8 +2214,8 @@ extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_s_source_snapsho
 extern ResourceXApplyResult cluster_pcm_lock_resource_x_block_to_n_prepared_s_source_exact(
 	const ResourceXDecodedFrame *block, int32 authenticated_master_node,
 	const ResourceXDecodedFrame *blocked_status, const ResourceXDecodedFrame *image_envelope,
-	const struct ClusterPcmOwnSnapshot *prepared_source, XLogRecPtr prepared_page_lsn,
-	uint64 prepared_page_scn, uint32 prepared_page_checksum);
+	const struct ClusterPcmOwnSnapshot *prepared_source, int32 buffer_id, uint64 r4,
+	XLogRecPtr prepared_page_lsn, uint64 prepared_page_scn, uint32 prepared_page_checksum);
 /* Retention is PENDING and transport-invisible.  Publish the indivisible pair
  * only after the caller completed the exact physical source revoke.  The
  * query returns NOT_FOUND when only an exact older same-domain attempt is

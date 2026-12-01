@@ -10576,9 +10576,11 @@ test_cluster_native_acquire_intent: test_cluster_native_acquire_intent.c \
 test_cluster_native_acquire_intent.inc: $(top_srcdir)/src/backend/storage/buffer/bufmgr.c Makefile
 	awk '/^cluster_bufmgr_acquire_process_backend_id\(/ { print "static int32"; emit=1 } \
 	     /^cluster_bufmgr_acquire_process_matches\(/ { print "static bool"; emit=1 } \
+	     /^cluster_bufmgr_acquire_s_output\(/ { print "static bool"; emit=1 } \
+	     /^cluster_bufmgr_pcm_own_observe_acquire_intent\(/ { print "ClusterPcmOwnResult"; emit=1; found++ } \
 	     /^cluster_bufmgr_pcm_own_acquire_intent_exact\(/ { print "ClusterPcmOwnResult"; emit=1; found++ } \
 	     emit { print } /^}/ { emit=0 } \
-	     END { if (found != 1 || emit) exit 1 }' $< > $@.tmp
+	     END { if (found != 2 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 clean distclean maintainer-clean: clean-native-acquire-intent
 .PHONY: clean-native-acquire-intent
@@ -11687,7 +11689,7 @@ test_cluster_native_holder_bufmgr.inc: $(top_srcdir)/src/backend/storage/buffer/
 	     /^cluster_bufmgr_pcm_current_image_locked\(/ { print "static inline bool"; emit=1; shape++ } \
 	     /^typedef enum ClusterPcmOwnSSourceHardFailureReason/ { emit=1; types++ } \
 	     /^} ClusterPcmOwnSSourceHardFailureReason;/ { print; emit=0; next } \
-	     /^cluster_bufmgr_pcm_own_(snapshot_by_tag|begin_s_revoke|abort_s_revoke|begin_x_revoke|abort_x_revoke|prepare_x_source_image|finish_x_source|prepare_s_source_image|finish_s_source|finish_revoke_retain|finish_s_holder_revoke|release_pi_carrier_exact)\(/ { print "ClusterPcmOwnResult"; emit=1; pub++ } \
+	     /^cluster_bufmgr_pcm_own_(snapshot_by_tag|begin_s_revoke|abort_s_revoke|begin_x_revoke|abort_x_revoke|prepare_x_source_image|finish_x_source|prepare_s_source_image|finish_s_source|finish_revoke_retain|finish_s_holder_revoke|release_pi_carrier_exact|release_retained_fence_preserve_pi)\(/ { print "ClusterPcmOwnResult"; emit=1; pub++ } \
 	     /^cluster_bufmgr_pcm_own_(finish_x_to_s_downgrade|capture_x_source_locked|prepare_x_source_image_internal|prepare_s_source_image_internal|copy_source_image_exact|finish_revoke_drop_unpinned|finish_revoke_retain_internal)\(/ { print "static ClusterPcmOwnResult"; emit=1; priv++ } \
 	     /^cluster_bufmgr_(downgrade_record_pi|revoke_wal_retained_locked|gcs_copy_defer_data)\(/ { print "static bool"; emit=1; pi++ } \
 	     /^cluster_bufmgr_pcm_own_s_conversion_exact\(/ { print "static bool"; emit=1 } \
@@ -11696,7 +11698,7 @@ test_cluster_native_holder_bufmgr.inc: $(top_srcdir)/src/backend/storage/buffer/
 	     /^cluster_bufmgr_pcm_own_release_pi_carrier_rearm_exact\(/ { print "ClusterPcmOwnResult"; emit=1 } \
 	     /^cluster_bufmgr_pcm_own_(lend_control_s_revoke|finish_remote_s_rearm_exact|finish_remote_s_block_to_n|n_assertion_candidate_exact|s_holder_candidate_exact)\(/ { print "ClusterPcmOwnResult"; emit=1 } \
 	     /^cluster_bufmgr_pcm_control_s_receipt_resident\(/ { print "bool"; emit=1 } \
-	     emit { print } /^}/ { emit=0 } END { if (shape != 1 || types != 1 || pi != 3 || pub != 12 || priv != 7) exit 1 }' $< > $@.tmp
+	     emit { print } /^}/ { emit=0 } END { if (shape != 1 || types != 1 || pi != 3 || pub != 13 || priv != 7) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 test_cluster_native_control_s.inc: $(top_srcdir)/src/backend/cluster/cluster_gcs_block.c Makefile
 	awk '/^typedef (enum ResourceXSourceSettlementStage|struct ResourceXFirstFailureEvidence)/ { emit=1; n++ } \

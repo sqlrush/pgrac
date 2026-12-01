@@ -93,8 +93,8 @@ cluster_pcm_lock_resource_x_settled_retire_exact(const ResourceXAssertion *asser
 extern ResourceXApplyResult cluster_pcm_lock_resource_x_block_to_n_prepared_s_source_exact(
 	const ResourceXDecodedFrame *block, int32 authenticated_master_node,
 	const ResourceXDecodedFrame *blocked_status, const ResourceXDecodedFrame *image_envelope,
-	const ClusterPcmOwnSnapshot *prepared_source, XLogRecPtr prepared_page_lsn,
-	uint64 prepared_page_scn, uint32 prepared_page_checksum);
+	const ClusterPcmOwnSnapshot *prepared_source, int32 buffer_id, uint64 r4,
+	XLogRecPtr prepared_page_lsn, uint64 prepared_page_scn, uint32 prepared_page_checksum);
 #include "utils/timestamp.h"
 #include "utils/wait_event.h"
 
@@ -14043,7 +14043,7 @@ UT_TEST(test_resource_x_prepared_s_source_retains_one_exact_matching_pair)
 		prepared.flags = PCM_OWN_FLAG_REVOKING;
 		prepared.pcm_state = PCM_STATE_S;
 		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_block_to_n_prepared_s_source_exact(
-						 &block, 1, &status, &image, &prepared,
+						 &block, 1, &status, &image, &prepared, 0, 77,
 						 PageGetLSN((Page)image.body.image_envelope.page_bytes),
 						 image.body.image_envelope.page_scn_lsn,
 						 image.body.image_envelope.page_checksum),
@@ -14926,7 +14926,7 @@ retain_resource_x_test_settlement_pair_at_attempt(BufferTag tag, uint8 source_mo
 		prepared.flags = PCM_OWN_FLAG_REVOKING;
 		prepared.pcm_state = PCM_STATE_S;
 		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_block_to_n_prepared_s_source_exact(
-						 &block, 0, &status, &image, &prepared,
+						 &block, 0, &status, &image, &prepared, 0, 77,
 						 PageGetLSN((Page)image.body.image_envelope.page_bytes),
 						 image.body.image_envelope.page_scn_lsn,
 						 image.body.image_envelope.page_checksum),
@@ -18315,6 +18315,7 @@ UT_TEST(test_resource_x_x_source_defers_self_master_grd_transition_to_ingress)
 
 /* The actual ingress and LMS pump share the real PCM owner here. Only the
  * BufferDesc boundary is made BUSY, then released, without a second packet. */
+static ClusterPcmOwnResult (*settlement_native_release)(const BufferTag *, uint64, bool *);
 static unsigned settlement_test_release_calls;
 static unsigned settlement_test_fences;
 
@@ -18323,6 +18324,8 @@ cluster_bufmgr_pcm_own_release_retained_fence_preserve_pi(const BufferTag *tag, 
 														  bool *complete)
 {
 	UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	if (settlement_native_release != NULL)
+		return settlement_native_release(tag, generation, complete);
 	UT_ASSERT_EQ(generation, 60);
 	UT_ASSERT_EQ(tag->blockNum, make_tag(194).blockNum);
 	settlement_test_release_calls++;
@@ -24874,7 +24877,7 @@ UT_TEST(test_local_pi_read_only_carrier_does_not_create_writer_responsibility)
 	prepared.flags = PCM_OWN_FLAG_REVOKING;
 	prepared.pcm_state = PCM_STATE_S;
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_block_to_n_prepared_s_source_exact(
-					 &block, 1, &status, &image, &prepared, binding.record_end,
+					 &block, 1, &status, &image, &prepared, 0, 77, binding.record_end,
 					 binding.version.mutation_token, image.body.image_envelope.page_checksum),
 				 RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_holder_pair_publish_exact(

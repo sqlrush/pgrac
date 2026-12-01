@@ -203,9 +203,177 @@ LS_CASE(test_local_X_source_resident_X_duplicate, PCM_STATE_X, PCM_STATE_X, 3)
 LS_CASE(test_local_X_source_resident_X_late_callback, PCM_STATE_X, PCM_STATE_X, 4)
 LS_CASE(test_local_X_source_resident_X_busy, PCM_STATE_X, PCM_STATE_X, 5)
 #undef LS_CASE
+/* Exercise CONTROL_V1 against an actual installed and settled S. Both
+ * requester entry paths retain the same native authorization after NOTICE. */
+static bool
+control_settled_holder(bool resident, bool selected)
+{
+	ClusterBufmgrFirstFill first;
+	ClusterGcsFirstFill local = {0};
+	ResourceXDecodedFrame block = {0}, image, status, settlement, stale;
+	ClusterICEnvelope env = {0};
+	ClusterPcmResourceXBootstrapRound *round;
+	ResourceXSourceSettlementPlan plan;
+	ResourceXSourceSettlementCommitObservation observation;
+	ResourceXIntentSlot notice, status_slot, image_slot;
+	ResourceXWireReject reject;
+	ClusterPcmOwnSnapshot current, prepared, pi;
+	ClusterPcmOwnSourcePrepareRefusal refusal;
+	ClusterPcmOwnFinishRefusal finish_refusal;
+	ClusterPageWalBindingV1 wal;
+	PGAlignedBlock page;
+	uint64 scn, floor;
+	XLogRecPtr lsn;
+	uint8 status_bytes[RESOURCE_X_PROOF_V1_BYTES], image_bytes[RESOURCE_X_IMAGE_V2_BYTES];
+
+	if (resident) {
+		NM_REQUIRE(rf_start(&local, 1, 0));
+		NM_REQUIRE(rf_run() == RESOURCE_X_APPLY_APPLIED);
+		cluster_gcs_block_first_fill_end(&local);
+	} else {
+		ordinary_start(&first, 0);
+		NM_REQUIRE(ordinary_run(&first));
+	}
+	round = &request_entry()->resource_x_bootstrap_round;
+	NM_REQUIRE(round->resident_s_authorized == 0 && round->has_acquire_intent == 1);
+	NM_REQUIRE(round->acquire_intent.path ==
+		(resident ? RESOURCE_X_ACQUIRE_RESIDENT : RESOURCE_X_ACQUIRE_FIRST_FILL));
+	NM_REQUIRE(round->delivery_target.buffer_id_plus_one == 1);
+	floor = round->highest_attempt_floor;
+	block.kind = RESOURCE_X_WIRE_BLOCK_TO_N;
+	block.payload_bytes = RESOURCE_X_CONTROL_V1_BYTES;
+	block.common.logical_assertion.resource = request_buf.tag;
+	block.common.logical_assertion.requester_node = 2;
+	block.common.base_authority_generation = round->acquire_read_receipt.authority_generation;
+	block.common.authority_generation = block.common.base_authority_generation + (selected ? 2 : 0);
+	block.common.resource_formation = round->resource_formation;
+	block.common.master_session_incarnation = round->master_session_incarnation;
+	block.common.assertion_sequence = 93;
+	block.common.sender_connection_generation = 917;
+	block.common.action_node = cluster_node_id;
+	block.common.observed_mode = PCM_STATE_S;
+	block.common.target_mode = PCM_STATE_N;
+	block.common.source_candidate = block.common.retain_pi_if_dirty = selected;
+	block.common.flags = selected ? RESOURCE_X_COMMON_FLAG_AUTHORITY_WITH_IMAGE : 0;
+	NM_REQUIRE(lm_wire(RESOURCE_X_MSG_BLOCK_TO_N, &block, &status));
+	block = status;
+	MyBackendType = B_LMS;
+	holder_content_busy = false;
+	holder_peer_current = true;
+	legacy_stage_busy = false;
+	legacy_staged = legacy_published = legacy_replayed = 0;
+	BufferDescriptorGetContentLock(&request_buf)->tranche = LWTRANCHE_BUFFER_CONTENT;
+	BufferBlocks = disk_shared.data;
+	if (!selected) {
+		NM_REQUIRE(gcs_block_pcm_x_resource_x_remote_s_holder_block_to_n(
+			&block, 0, 61, 77, &request_admission) == RESOURCE_X_APPLY_BAD_STATE);
+		NM_REQUIRE(legacy_published == 0 && request_buf.pcm_state == PCM_STATE_S);
+		NM_REQUIRE(cluster_pcm_own_flags_get(0) == 0 && round->has_acquire_intent == 1);
+	}
+	notice = qn_stage();
+	NM_REQUIRE(cluster_pcm_lock_resource_x_requester_send_complete_exact(
+		&ordinary_material.ticket, true, ++fake_pcm_clock_us));
+	NM_REQUIRE(cluster_pcm_lock_resource_x_outbound_transport_complete_exact(
+		&notice, true, ++fake_pcm_clock_us));
+	NM_REQUIRE(rf_ack(false) == RESOURCE_X_APPLY_APPLIED);
+	NM_REQUIRE(round->resident_s_authorized == 1 && round->has_acquire_intent == 0);
+	NM_REQUIRE(cluster_bufmgr_pcm_own_snapshot(&request_buf, &current) == CLUSTER_PCM_OWN_OK);
+	if (!selected) {
+		stale = block;
+		stale.common.master_session_incarnation++;
+		NM_REQUIRE(gcs_block_pcm_x_resource_x_remote_s_holder_block_to_n(
+			&stale, 0, 61, 77, &request_admission) == RESOURCE_X_APPLY_STALE);
+		NM_REQUIRE(request_buf.pcm_state == PCM_STATE_S && cluster_pcm_own_flags_get(0) == 0);
+		NM_REQUIRE(legacy_published == 0 && round->resident_s_authorized == 1);
+		NM_REQUIRE(gcs_block_pcm_x_resource_x_remote_s_holder_block_to_n(
+			&block, 0, 61, 77, &request_admission) == RESOURCE_X_APPLY_APPLIED);
+		NM_REQUIRE(legacy_published == 1 && request_buf.pcm_state == PCM_STATE_N);
+		NM_REQUIRE(round->resident_s_authorized == 0);
+		NM_REQUIRE(gcs_block_pcm_x_resource_x_remote_s_holder_block_to_n(
+			&block, 0, 61, 77, &request_admission) == RESOURCE_X_APPLY_APPLIED);
+		NM_REQUIRE(legacy_replayed == 1);
+	} else {
+		NM_REQUIRE(cluster_bufmgr_pcm_own_prepare_s_source_image(&request_buf, &current, 0,
+			&prepared, page.data, &lsn, &scn, &refusal, &wal, NULL) == CLUSTER_PCM_OWN_OK);
+		NM_REQUIRE(gcs_block_pcm_x_resource_x_build_source_frames(&block, &prepared,
+			page.data, lsn, scn, &wal, 83, round->acquire_intent.requester_incarnation,
+			PCM_STATE_S, &status, &image));
+		NM_REQUIRE(cluster_pcm_lock_resource_x_block_to_n_prepared_s_source_exact(&block, 0,
+			&status, &image, &prepared, 1, 77, lsn, scn, image.body.image_envelope.page_checksum)
+			== RESOURCE_X_APPLY_STALE);
+		NM_REQUIRE(cluster_pcm_lock_resource_x_block_to_n_prepared_s_source_exact(&block, 0,
+			&status, &image, &prepared, 0, 78, lsn, scn, image.body.image_envelope.page_checksum)
+			== RESOURCE_X_APPLY_STALE);
+		NM_REQUIRE(round->resident_s_authorized == 1 && request_buf.pcm_state == PCM_STATE_S);
+		NM_REQUIRE(cluster_pcm_lock_resource_x_block_to_n_prepared_s_source_exact(&block, 0,
+			&status, &image, &prepared, 0, 77, lsn, scn, image.body.image_envelope.page_checksum)
+			== RESOURCE_X_APPLY_APPLIED);
+		NM_REQUIRE(cluster_bufmgr_pcm_own_finish_revoke_retain(&request_buf, &prepared,
+			lsn, &pi, &finish_refusal, NULL) == CLUSTER_PCM_OWN_OK);
+		NM_REQUIRE(cluster_pcm_lock_resource_x_holder_pair_publish_exact(
+			&block.common.logical_assertion, block.common.assertion_sequence, 0,
+			block.common.master_session_incarnation) == RESOURCE_X_APPLY_APPLIED);
+		NM_REQUIRE(cluster_pcm_lock_resource_x_holder_status_intent_snapshot_exact(
+			&block.common.logical_assertion, &status_slot, status_bytes, sizeof(status_bytes))
+			== RESOURCE_X_APPLY_APPLIED);
+		NM_REQUIRE(cluster_pcm_lock_resource_x_holder_image_intent_snapshot_exact(
+			&block.common.logical_assertion, &image_slot, image_bytes, sizeof(image_bytes))
+			== RESOURCE_X_APPLY_APPLIED);
+		NM_REQUIRE(nm_master_callback(&status_slot, true));
+		NM_REQUIRE(nm_master_callback(&image_slot, true));
+		NM_REQUIRE(cluster_resource_x_wire_decode(RESOURCE_X_MSG_BLOCKED_TO_N, status_bytes,
+			status_slot.payload_bytes, &settlement, &reject));
+		settlement.kind = RESOURCE_X_WIRE_SOURCE_SETTLEMENT_V2;
+		settlement.common.observed_mode = settlement.common.target_mode = PCM_STATE_N;
+		settlement.common.source_candidate = settlement.common.retain_pi_if_dirty = 1;
+		settlement.common.authority_generation = block.common.authority_generation;
+		settlement.common.sender_connection_generation = 61;
+		settlement.common.outcome = RESOURCE_X_OUTCOME_NONE;
+		settlement.common.flags = 0;
+		NM_REQUIRE(cluster_pcm_lock_resource_x_source_settlement_prepare_observed_exact(
+			&settlement, 0, &plan, &observation) == RESOURCE_X_APPLY_APPLIED);
+		NM_REQUIRE(plan.cover_action == RESOURCE_X_SETTLEMENT_COVER_NO_COVER);
+		stale = settlement;
+		stale.common.master_session_incarnation++;
+		NM_REQUIRE(cluster_pcm_lock_resource_x_source_settlement_prepare_observed_exact(
+			&stale, 0, &plan, &observation) == RESOURCE_X_APPLY_STALE);
+		NM_REQUIRE(cluster_pcm_own_flags_get(0) == PCM_OWN_FLAG_REVOKING);
+		NM_REQUIRE(lm_wire(RESOURCE_X_MSG_BLOCK_TO_N, &settlement, &status));
+		env.msg_type = RESOURCE_X_MSG_BLOCK_TO_N;
+		env.source_node_id = 0;
+		env.dest_node_id = cluster_node_id;
+		env.epoch = block.common.resource_formation;
+		env.payload_length = status.payload_bytes;
+		settlement_native_release = holder_release_retained_fence;
+		{
+			ResourceXApplyResult result = gcs_block_resource_x_source_settlement_ingress(&env, &status, 61);
+
+			settlement_native_release = NULL;
+			NM_REQUIRE(result == RESOURCE_X_APPLY_APPLIED);
+		}
+		NM_REQUIRE(gcs_block_resource_x_source_settlement_ingress(&env, &status, 61)
+			== RESOURCE_X_APPLY_DUPLICATE);
+		NM_REQUIRE(request_buf.pcm_state == PCM_STATE_N && request_buf.buffer_type == BUF_TYPE_PI);
+	}
+	NM_REQUIRE(round->resident_s_authorized == 0 && round->has_acquire_intent == 0);
+	NM_REQUIRE(round->delivery_target.buffer_id_plus_one == 0);
+	NM_REQUIRE(round->highest_attempt_floor == floor);
+	NM_REQUIRE(cluster_pcm_own_flags_get(0) == 0);
+	return true;
+}
+
+UT_TEST(test_control_settled_first_fill_s_status) { UT_ASSERT(control_settled_holder(false, false)); }
+UT_TEST(test_control_settled_first_fill_s_source) { UT_ASSERT(control_settled_holder(false, true)); }
+UT_TEST(test_control_settled_resident_s_status) { UT_ASSERT(control_settled_holder(true, false)); }
+UT_TEST(test_control_settled_resident_s_source) { UT_ASSERT(control_settled_holder(true, true)); }
+
 int main(void)
 {
-	UT_PLAN(20);
+	UT_PLAN(24);
+	UT_RUN(test_control_settled_first_fill_s_status);
+	UT_RUN(test_control_settled_first_fill_s_source);
+	UT_RUN(test_control_settled_resident_s_status);
+	UT_RUN(test_control_settled_resident_s_source);
 	UT_RUN(test_local_S_source_to_first_fill);
 	UT_RUN(test_local_S_source_first_fill_DONE_before_ACK);
 	UT_RUN(test_local_S_source_first_fill_duplicate);

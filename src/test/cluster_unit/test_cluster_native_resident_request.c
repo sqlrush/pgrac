@@ -485,16 +485,41 @@ resident_capacity_retire(void)
 		(const void *)&pi_receipt_fixture, NULL, NULL, 0, pi_acks[cluster_node_id]));
 	ordinary_on_pause = NULL;
 }
+UT_TEST(test_resident_unissued_domain_wait_returns_to_reservation_owner)
+{
+	for (int wait = 0; wait < 3; wait++) {
+		ClusterGcsFirstFill request;
+		ResourceXApplyResult result;
+
+		resident_start(&request, 1);
+		ordinary_session_unready_once = wait == 0;
+		ordinary_peer_unready_once = wait == 1;
+		ordinary_unavailable = wait == 2;
+		result = cluster_gcs_block_resident_read_begin(&request_buf,
+			&request_base, request_token, &request);
+		UT_ASSERT_EQ(result, RESOURCE_X_APPLY_LOCAL_WAIT);
+		UT_ASSERT(!request.round_prepared);
+		UT_ASSERT_EQ(ordinary_pauses, 0);
+		UT_ASSERT_EQ(ordinary_sends, 0);
+		UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), PCM_OWN_FLAG_GRANT_PENDING);
+		cluster_gcs_block_first_fill_end(&request);
+		complete_idle();
+	}
+}
+
 UT_TEST(test_resident_PI_capacity_cancel_precedes_REQUEST_and_keeps_old_duty)
 {
 	for (unsigned profile = 1; profile <= 2; profile++) {
 		ClusterBufmgrFirstFill read = {0}; ClusterPcmOwnEntry before;
-		ClusterPcmLocalPiSnapshotV1 after; volatile bool caught = false;
+		ClusterPcmLocalPiSnapshotV1 after;
+		volatile ResourceXApplyResult result = RESOURCE_X_APPLY_INVALID;
 		resident_capacity_start(&read, profile); before = request_own;
 		PG_TRY(); {
-			(void)cluster_gcs_block_resident_read_begin(&request_buf, &request_base, request_token, &read.request);
-		} PG_CATCH(); { caught = true; } PG_END_TRY();
-		UT_ASSERT(caught); UT_ASSERT_EQ(ordinary_pauses, ordinary_pause_limit);
+			result = cluster_gcs_block_resident_read_begin(&request_buf, &request_base,
+				request_token, &read.request);
+		} PG_CATCH(); { UT_ASSERT(false); } PG_END_TRY();
+		UT_ASSERT_EQ(result, RESOURCE_X_APPLY_LOCAL_WAIT);
+		UT_ASSERT_EQ(ordinary_pauses, 0);
 		UT_ASSERT_EQ(ordinary_sends, 0); UT_ASSERT(!read.request.round_prepared);
 		UT_ASSERT(memcmp(&before, &request_own, sizeof(before)) == 0);
 		UT_ASSERT_EQ(request_entry()->resource_x_bootstrap_round.highest_attempt_floor, 0);
@@ -508,15 +533,33 @@ UT_TEST(test_resident_PI_capacity_cancel_precedes_REQUEST_and_keeps_old_duty)
 		complete_idle();
 	}
 }
-UT_TEST(test_resident_PI_DATA_progress_allows_same_episode_one_REQUEST)
+UT_TEST(test_resident_PI_DATA_progress_allows_fresh_reservation_one_REQUEST)
 {
-	ClusterBufmgrFirstFill read = {0}; ClusterPcmOwnEntry before;
-	resident_capacity_start(&read, 2); before = request_own;
+	ClusterBufmgrFirstFill read = {0};
+	uint64 first_token;
+	uint32 state;
+
+	resident_capacity_start(&read, 2);
+	first_token = request_token;
 	ordinary_on_pause = resident_capacity_retire;
 	RESIDENT_REQUIRE_EQ(cluster_gcs_block_resident_read_begin(&request_buf, &request_base,
+		request_token, &read.request), RESOURCE_X_APPLY_LOCAL_WAIT);
+	cluster_bufmgr_first_fill_cleanup(&request_buf, &read);
+	UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0);
+	UT_ASSERT(!read.pending && !read.request.admission.entered);
+	resident_capacity_retire();
+
+	state = request_header_lock(&request_buf);
+	cluster_pcm_own_snapshot_locked(&request_buf, &request_base);
+	UT_ASSERT_EQ(cluster_pcm_own_reservation_begin_exact(0, request_base.generation,
+		PCM_OWN_FLAG_GRANT_PENDING, &request_token), CLUSTER_PCM_OWN_OK);
+	UnlockBufHdr(&request_buf, state);
+	memset(&read.request, 0, sizeof(read.request));
+	RESIDENT_REQUIRE_EQ(cluster_gcs_block_resident_read_begin(&request_buf, &request_base,
 		request_token, &read.request), RESOURCE_X_APPLY_APPLIED);
-	UT_ASSERT_EQ(ordinary_pauses, 1); UT_ASSERT_EQ(ordinary_sends, 1);
-	UT_ASSERT(memcmp(&before, &request_own, sizeof(before)) == 0);
+	UT_ASSERT_EQ(ordinary_pauses, 0);
+	UT_ASSERT_EQ(ordinary_sends, 1);
+	UT_ASSERT(request_token > first_token);
 	UT_ASSERT_EQ(read.request.episode.reservation_token, request_token);
 	UT_ASSERT_EQ(read.request.episode.base_generation, request_base.generation);
 	UT_ASSERT_EQ(cluster_gcs_block_first_fill_wait(&read.request), RESOURCE_X_APPLY_APPLIED);
@@ -617,7 +660,7 @@ main(void)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
 	share_wait_entries();
-	UT_PLAN(23);
+	UT_PLAN(24);
 	UT_RUN(test_resident_current_and_PI_issue_once_and_passively_join);
 	UT_RUN(test_resident_empty_wait_slices_keep_one_request);
 	UT_RUN(test_resident_completion_during_wait_enrollment_is_not_lost);
@@ -636,7 +679,8 @@ main(void)
 	UT_RUN(test_resident_quiet_settlement_does_not_sample_successor_native);
 	UT_RUN(test_resident_disk_quiet_codec_never_authorizes_normal_disk_completion);
 	UT_RUN(test_resident_PI_capacity_cancel_precedes_REQUEST_and_keeps_old_duty);
-	UT_RUN(test_resident_PI_DATA_progress_allows_same_episode_one_REQUEST);
+	UT_RUN(test_resident_unissued_domain_wait_returns_to_reservation_owner);
+	UT_RUN(test_resident_PI_DATA_progress_allows_fresh_reservation_one_REQUEST);
 	UT_RUN(test_resident_PI_valid_local_body_precedes_the_only_REQUEST);
 	UT_RUN(test_resident_PI_capture_wait_turnover_and_ERROR_keep_original_duty);
 	UT_RUN(test_resident_wait_error_releases_only_its_enrollment);

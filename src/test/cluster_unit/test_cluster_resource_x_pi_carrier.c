@@ -19,6 +19,7 @@ typedef struct PiFixture {
 	ClusterPcmLocalPiSnapshotV1 local;
 } PiFixture;
 
+static bool pi_mapped_native;
 static void (*pi_before_remote_forward)(const ResourceXDecodedFrame *forward);
 
 static bool
@@ -78,7 +79,7 @@ pi_start_target_service_connection(PiFixture *f, bool publish, int32 master, Pcm
 	s->prepared.flags = PCM_OWN_FLAG_REVOKING;
 	s->prepared.pcm_state = mode;
 	s->prepared.buffer_type = mode == PCM_STATE_X ? BUF_TYPE_XCUR : BUF_TYPE_SCUR;
-	s->prepared.semantic_buf_state = BM_VALID;
+	s->prepared.semantic_buf_state = BM_VALID | (pi_mapped_native ? BM_TAG_VALID : 0);
 	s->finished = s->prepared; s->finished.flags = 0;
 	if (target == PCM_STATE_X) {
 		s->finished.generation++; s->finished.pcm_state = PCM_STATE_N;
@@ -1430,6 +1431,81 @@ UT_TEST(test_initial_residency_cannot_discharge_existing_local_PI)
 	pi_end();
 }
 
+UT_TEST(test_unissued_token_turnover_keeps_original_PI_until_typed_retirement)
+{
+	PiFixture f;
+	ClusterPcmOwnSnapshot base;
+	ClusterPcmLocalPiSnapshotV1 after;
+	ClusterPageWalBindingV1 wrong;
+	struct StopPcmEntryLayout *entry;
+	char *page = f.source.page.data;
+
+	UT_ASSERT(pi_bodyless_start(&f, &base));
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&base, page), RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT(!cluster_pcm_lock_resource_x_quiet_pi_exact(&base, &f.last, page));
+	base.reservation_token++;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&base, page), RESOURCE_X_APPLY_LOCAL_WAIT);
+	UT_ASSERT(cluster_pcm_lock_resource_x_quiet_pi_exact(&base, &f.last, page));
+	wrong = f.last; wrong.record_crc++;
+	UT_ASSERT(!cluster_pcm_lock_resource_x_quiet_pi_exact(&base, &wrong, page));
+	page[BLCKSZ - 1] ^= 1;
+	UT_ASSERT(!cluster_pcm_lock_resource_x_quiet_pi_exact(&base, &f.last, page));
+	page[BLCKSZ - 1] ^= 1;
+	base.generation++;
+	UT_ASSERT(!cluster_pcm_lock_resource_x_quiet_pi_exact(&base, &f.last, page));
+	base.generation--;
+	entry = (struct StopPcmEntryLayout *)fake_pcm_entries.data[0];
+	UT_ASSERT(BufferTagsEqual(&entry->tag, &base.tag));
+	entry->resource_x_bootstrap_round.install_claim_source = 1;
+	UT_ASSERT(!cluster_pcm_lock_resource_x_quiet_pi_exact(&base, &f.last, page));
+	entry->resource_x_bootstrap_round.install_claim_source = 0;
+	entry->x_holder_node = cluster_node_id;
+	UT_ASSERT(!cluster_pcm_lock_resource_x_quiet_pi_exact(&base, &f.last, page));
+	entry->x_holder_node = -1;
+	pg_atomic_write_u32(&entry->s_holders_bitmap, (UINT32_C(1) << cluster_node_id));
+	UT_ASSERT(!cluster_pcm_lock_resource_x_quiet_pi_exact(&base, &f.last, page));
+	pg_atomic_write_u32(&entry->s_holders_bitmap, 0);
+	entry->resource_x_local_owner.state = 2; /* REVOKING */
+	UT_ASSERT(!cluster_pcm_lock_resource_x_quiet_pi_exact(&base, &f.last, page));
+	entry->resource_x_local_owner.state = 0;
+	UT_ASSERT(cluster_pcm_lock_resource_x_quiet_pi_exact(&base, &f.last, page));
+	UT_ASSERT(cluster_pcm_local_pi_snapshot_v1(base.tag, &after));
+	UT_ASSERT(memcmp(&f.local, &after, sizeof(after)) == 0);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&base, page), RESOURCE_X_APPLY_LOCAL_WAIT);
+	local_pi_covered = true;
+	UT_ASSERT(pi_retire(&f, false));
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&base, page), RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT(!cluster_pcm_lock_resource_x_quiet_pi_exact(&base, &f.last, page));
+	pi_end();
+}
+
+UT_TEST(test_original_X_to_N_source_retires_after_unissued_token_turnover)
+{
+	PiFixture f;
+	ClusterPcmOwnSnapshot base;
+	ResourceXIntentSlot staged;
+
+	bool ready;
+
+	pi_mapped_native = true;
+	ready = pi_resident_quiet(&f, &base, &staged);
+	pi_mapped_native = false;
+	if (!ready) { UT_ASSERT(false); return; }
+	UT_ASSERT_EQ(base.pcm_state, PCM_STATE_N);
+	UT_ASSERT_EQ(base.buffer_type, BUF_TYPE_PI);
+	base.reservation_token++;
+	UT_ASSERT(!cluster_pcm_lock_resource_x_quiet_pi_exact(&base, &f.last, f.source.page.data));
+	UT_ASSERT(cluster_pcm_lock_resource_x_outbound_transport_complete_exact(&staged, true, ++fake_pcm_clock_us));
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&base, f.source.page.data),
+		RESOURCE_X_APPLY_LOCAL_WAIT);
+	UT_ASSERT(cluster_pcm_lock_resource_x_quiet_pi_exact(&base, &f.last, f.source.page.data));
+	UT_ASSERT_EQ(f.source.m.state->pi_carrier.pi_refs, 1);
+	local_pi_covered = true;
+	UT_ASSERT(pi_retire(&f, false));
+	UT_ASSERT_EQ(pi_resident_round(&base), RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST);
+	pi_end();
+}
+
 UT_TEST(test_local_PI_without_A_seals_before_resident_overwrite)
 {
 	PiFixture f; ClusterPcmOwnSnapshot base; ClusterPcmLocalPiSnapshotV1 after;
@@ -1702,7 +1778,9 @@ UT_TEST(test_master_head_waits_for_live_claim_and_original_settlement_ACK)
 int
 main(void)
 {
-	UT_PLAN(40);
+	UT_PLAN(42);
+	UT_RUN(test_original_X_to_N_source_retires_after_unissued_token_turnover);
+	UT_RUN(test_unissued_token_turnover_keeps_original_PI_until_typed_retirement);
 	UT_RUN(test_pi_master_arms_settlement_without_retiring_pi);
 	UT_RUN(test_pi_transport_settlement_keeps_original_body_and_wal_scope);
 	UT_RUN(test_pi_retirement_after_transport_releases_body_with_ack_still_owned);

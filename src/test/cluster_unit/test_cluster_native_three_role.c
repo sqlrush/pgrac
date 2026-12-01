@@ -102,27 +102,31 @@ static bool nt_cleanup_work(ResourceXAcquisitionRef *ref)
 	}
 	return false;
 }
-static bool nt_holder(int master, int requester, int mode)
+static bool nt_queue_forward(int master, ResourceXDecodedFrame *block)
 {
-	HolderFixture f = {0}; ResourceXDecodedFrame block, image, ack, release, retired;
+	NM_REQUIRE(nm_receive(master, RESOURCE_X_MSG_BLOCK_TO_N, block));
+	NM_REQUIRE(BufferTagsEqual(&request_buf.tag, &block->common.logical_assertion.resource));
+	NM_REQUIRE(cluster_pcm_lock_resource_x_acquire_s_source_forward_exact(block, 0, 77, 61)
+		== RESOURCE_X_APPLY_APPLIED);
+	return true;
+}
+static bool nt_service_forward(int master, int requester, int mode, ResourceXDecodedFrame block)
+{
+	HolderFixture f = {0}; ResourceXDecodedFrame image, ack, release, retired;
 	ResourceXIntentSlot image_send, proof_send, retired_send;
 	ClusterPcmResourceXMasterState *state = NULL; ClusterICEnvelope env = {0};
 	ResourceXSourceDrainWork next; ResourceXAcquisitionRef cleanup_ref;
 	uint32 header; uint64 base;
-	NM_REQUIRE(nt_seed_holder(master, 0, nt_holder_node));
 	/* Preserve the actual installed mode, generation and local PCM owner. */
 	UT_ASSERT_EQ(cluster_node_id, nt_holder_node); UT_ASSERT_EQ(request_buf.pcm_state, nt_source_mode);
-	if (nt_install_source_wal) nt_install_source_wal();
 	base = cluster_pcm_own_gen_get(0);
 	holder_pins = holder_fuses = 0; holder_content_busy = false;
 	holder_after_prepare = NULL; holder_peer_current = true; holder_write_error = false;
 	holder_io_enters = holder_io_ends = 0;
 	holder_interrupt_repairs = holder_interrupt_releases = 0;
 	holder_requester_connection = 61; holder_requester_node = nt_requester_node; MyBackendType = B_LMS;
-	NM_REQUIRE(nm_receive(master, RESOURCE_X_MSG_BLOCK_TO_N, &block)); f.block = block;
-	UT_ASSERT(BufferTagsEqual(&request_buf.tag, &block.common.logical_assertion.resource));
+	f.block = block;
 	NM_REQUIRE(cluster_pcm_lock_resource_x_gate_snapshot(&f.gate));
-	NM_REQUIRE(cluster_pcm_lock_resource_x_acquire_s_source_forward_exact(&block, 0, 77, 61) == RESOURCE_X_APPLY_APPLIED);
 	NM_REQUIRE(holder_probe(&f.work));
 	header = request_header_lock(&request_buf);
 	cluster_pcm_own_snapshot_locked(&request_buf, &request_base); UnlockBufHdr(&request_buf, header);
@@ -181,6 +185,15 @@ static bool nt_holder(int master, int requester, int mode)
 	UT_ASSERT_EQ(state->holder_status_intent.slot.state, RESOURCE_X_INTENT_SLOT_EMPTY);
 	UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0); NM_REQUIRE(!holder_probe(&next));
 	holder_no_debt(); return true;
+}
+static bool nt_holder(int master, int requester, int mode)
+{
+	ResourceXDecodedFrame block;
+	NM_REQUIRE(nt_seed_holder(master, 0, nt_holder_node));
+	if (nt_install_source_wal) nt_install_source_wal();
+	MyBackendType = B_LMS;
+	NM_REQUIRE(nt_queue_forward(master, &block));
+	return nt_service_forward(master, requester, mode, block);
 }
 static bool (*nt_master_role)(int, int, int) = nt_master;
 static bool (*nt_holder_role)(int, int, int) = nt_holder;
