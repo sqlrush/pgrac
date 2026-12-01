@@ -3114,6 +3114,204 @@ UT_TEST(test_late_present_file_orders_unpublished_segment)
 	check_first_present_lookup(LATE_COLD_PRESENT);
 }
 
+enum ColdFinishFile {
+	FINISH_MATCH,
+	FINISH_NO_IMAGE,
+	FINISH_BAD_IMAGE,
+	FINISH_OTHER_ROOT,
+	FINISH_REPLACED,
+	FINISH_SHORT,
+	FINISH_ABSENT
+};
+
+static void
+check_finish_after_verified_absence(enum ColdFinishFile scenario)
+{
+	ClusterTTInventoryScope *scope = &observed_key.scope;
+	ClusterTTInventoryColdRead read = { 0 };
+	ClusterUndoBlock0ResolvedRoot other = inventory_root(1, 2);
+	ClusterTTInventoryDirectory directory;
+	ClusterUndoSmgrRecoveryFileV1 missing = { 0 };
+	PGAlignedBlock page;
+	char path[MAXPGPATH], saved[MAXPGPATH];
+	uint64 scanned, pending, q;
+	uint16 count;
+	int dirfd;
+
+	initialize_cold_inventory_file(path);
+	dirfd = open(publication_dir, O_RDONLY | O_DIRECTORY);
+	UT_ASSERT(dirfd >= 0);
+	stage_directory_range(dirfd, 1, 2, 256);
+	UT_ASSERT(
+		cluster_undo_smgr_begin_cold_inventory(&scope->root, 1, &observed_key.generation, &read));
+	UT_ASSERT(cluster_undo_smgr_read_block(scope->root.intent, 1, 1, 0, page.data));
+	UT_ASSERT_EQ(((UndoSegmentHeaderDataV2 *)page.data)->tt_slots[47].xid, 701);
+	UT_ASSERT(snprintf(saved, sizeof(saved), "%s.held", path) < (int)sizeof(saved));
+	UT_ASSERT_EQ(rename(path, saved), 0);
+	scanned = cluster_tt_inventory_address_sequence(scope, 1);
+	UT_ASSERT_EQ(scanned, read.sequence);
+	UT_ASSERT(inventory_lookup_leaf(scope, 1, dirfd, &directory, &missing));
+	UT_ASSERT(!missing.exists);
+	UT_ASSERT_EQ(rename(saved, path), 0);
+	UT_ASSERT(cluster_tt_inventory_finish_entry(scope, 1, scanned, &directory, &missing));
+	UT_ASSERT(cluster_tt_inventory_count_complete(scope, &directory, 701, 0, &count, &q));
+	UT_ASSERT_EQ(count, 0);
+
+	/* Leave a second ENOENT in flight across the final pathname check. */
+	UT_ASSERT_EQ(rename(path, saved), 0);
+	pending = cluster_tt_inventory_address_sequence(scope, 1);
+	UT_ASSERT(inventory_lookup_leaf(scope, 1, dirfd, &directory, &missing));
+	UT_ASSERT(!missing.exists);
+	if (scenario == FINISH_REPLACED)
+		write_segment_file(path, page.data, UNDO_SEGMENT_SIZE_BYTES);
+	else if (scenario != FINISH_ABSENT)
+		UT_ASSERT_EQ(rename(saved, path), 0);
+	if (scenario == FINISH_SHORT)
+		UT_ASSERT_EQ(truncate(path, BLCKSZ), 0);
+	if (scenario == FINISH_BAD_IMAGE)
+		page.data[BLCKSZ - 1] ^= 1;
+	UT_ASSERT(!cluster_undo_smgr_finish_cold_inventory(
+		&read, scenario == FINISH_OTHER_ROOT ? &other : &scope->root, &observed_key.generation,
+		scenario == FINISH_NO_IMAGE ? NULL : &page));
+	UT_ASSERT_EQ(read.sequence, 0);
+	UT_ASSERT_EQ(cluster_tt_inventory_finish_entry(scope, 1, pending, &directory, &missing),
+				 scenario == FINISH_ABSENT);
+	UT_ASSERT_EQ(cluster_tt_inventory_count_complete(scope, &directory, 701, 0, &count, &q),
+				 scenario == FINISH_ABSENT);
+
+	if (scenario == FINISH_ABSENT)
+		UT_ASSERT_EQ(rename(saved, path), 0);
+	if (scenario == FINISH_SHORT)
+		UT_ASSERT_EQ(truncate(path, UNDO_SEGMENT_SIZE_BYTES), 0);
+	UT_ASSERT(
+		cluster_undo_smgr_begin_cold_inventory(&scope->root, 1, &observed_key.generation, &read));
+	UT_ASSERT(cluster_undo_smgr_read_block(scope->root.intent, 1, 1, 0, page.data));
+	UT_ASSERT(cluster_undo_smgr_finish_cold_inventory(&read, &scope->root, &observed_key.generation,
+													  &page));
+	UT_ASSERT(cluster_undo_smgr_stage_inventory_entry(&scope->root, 1, dirfd));
+	UT_ASSERT(cluster_tt_inventory_count_complete(scope, &directory, 701, 0, &count, &q));
+	UT_ASSERT_EQ(count, 1);
+	UT_ASSERT_EQ(close(dirfd), 0);
+	cluster_undo_smgr_fd_cache_reset();
+	remove_if_present(path);
+	remove_if_present(saved);
+}
+
+UT_TEST(test_stale_cold_finish_revokes_verified_and_pending_absence)
+{
+	check_finish_after_verified_absence(FINISH_MATCH);
+}
+
+UT_TEST(test_rejected_cold_page_retains_the_actual_named_observation)
+{
+	for (enum ColdFinishFile scenario = FINISH_NO_IMAGE; scenario <= FINISH_ABSENT; scenario++)
+		check_finish_after_verified_absence(scenario);
+}
+
+UT_TEST(test_stale_finish_preserves_newer_capture_and_rejects_inflight_absence)
+{
+	ClusterTTInventoryScope *scope = &observed_key.scope;
+	ClusterTTInventoryColdRead older = { 0 }, newer = { 0 }, last = { 0 };
+	TTSlot slot;
+	ClusterTTInventoryDirectory directory;
+	ClusterUndoSmgrRecoveryFileV1 missing = { 0 };
+	PGAlignedBlock page;
+	char path[MAXPGPATH], saved[MAXPGPATH];
+	uint64 scanned, q;
+	uint16 count;
+	int dirfd;
+
+	initialize_cold_inventory_file(path);
+	dirfd = open(publication_dir, O_RDONLY | O_DIRECTORY);
+	UT_ASSERT(dirfd >= 0);
+	stage_directory_range(dirfd, 1, 2, 256);
+	UT_ASSERT(
+		cluster_undo_smgr_begin_cold_inventory(&scope->root, 1, &observed_key.generation, &last));
+	UT_ASSERT(
+		cluster_undo_smgr_begin_cold_inventory(&scope->root, 1, &observed_key.generation, &older));
+	UT_ASSERT(cluster_undo_smgr_read_block(scope->root.intent, 1, 1, 0, page.data));
+	UT_ASSERT(
+		cluster_undo_smgr_begin_cold_inventory(&scope->root, 1, &observed_key.generation, &newer));
+	UT_ASSERT(cluster_undo_smgr_read_block(scope->root.intent, 1, 1, 0, page.data));
+	UT_ASSERT(snprintf(saved, sizeof(saved), "%s.held", path) < (int)sizeof(saved));
+	UT_ASSERT_EQ(rename(path, saved), 0);
+	scanned = cluster_tt_inventory_address_sequence(scope, 1);
+	UT_ASSERT(inventory_lookup_leaf(scope, 1, dirfd, &directory, &missing));
+	UT_ASSERT(!missing.exists);
+	UT_ASSERT_EQ(rename(saved, path), 0);
+	UT_ASSERT(!cluster_undo_smgr_finish_cold_inventory(&older, &scope->root,
+													   &observed_key.generation, &page));
+	UT_ASSERT(!cluster_tt_inventory_finish_entry(scope, 1, scanned, &directory, &missing));
+	UT_ASSERT(cluster_undo_smgr_finish_cold_inventory(&newer, &scope->root,
+													  &observed_key.generation, &page));
+	UT_ASSERT(cluster_undo_smgr_stage_inventory_entry(&scope->root, 1, dirfd));
+	UT_ASSERT(cluster_tt_inventory_count_complete(scope, &directory, 701, 0, &count, &q));
+	UT_ASSERT_EQ(count, 1);
+	/* The last outstanding reader confirms the name after a newer page has
+	 * been published. An earlier missing lookup cannot evict those bytes. */
+	UT_ASSERT_EQ(rename(path, saved), 0);
+	scanned = cluster_tt_inventory_address_sequence(scope, 1);
+	UT_ASSERT(inventory_lookup_leaf(scope, 1, dirfd, &directory, &missing));
+	UT_ASSERT(!missing.exists);
+	UT_ASSERT_EQ(rename(saved, path), 0);
+	UT_ASSERT(!cluster_undo_smgr_finish_cold_inventory(&last, &scope->root,
+													   &observed_key.generation, &page));
+	UT_ASSERT(!cluster_tt_inventory_finish_entry(scope, 1, scanned, &directory, &missing));
+	UT_ASSERT(cluster_tt_inventory_candidate(&observed_key, 47, 701, &slot, &q));
+	UT_ASSERT(cluster_undo_smgr_stage_inventory_entry(&scope->root, 1, dirfd));
+	UT_ASSERT(cluster_tt_inventory_count_complete(scope, &directory, 701, 0, &count, &q));
+	UT_ASSERT_EQ(count, 1);
+	UT_ASSERT_EQ(close(dirfd), 0);
+	cluster_undo_smgr_fd_cache_reset();
+	remove_if_present(path);
+}
+
+UT_TEST(test_local_fd_limit_and_read_only_owner_check_order_named_presence)
+{
+	enum { FD_LIMIT, FD_MAX, OWNER_CHECK };
+	for (int scenario = FD_LIMIT; scenario <= OWNER_CHECK; scenario++) {
+		ClusterTTInventoryScope *scope = &observed_key.scope;
+		ClusterTTInventoryColdRead read = { 0 };
+		ClusterTTInventoryDirectory directory;
+		ClusterUndoSmgrRecoveryFileV1 missing = { 0 }, owner = { 0 };
+		PGAlignedBlock page;
+		char path[MAXPGPATH], saved[MAXPGPATH];
+		uint64 scanned, q;
+		uint16 count;
+		int dirfd;
+
+		initialize_cold_inventory_file(path);
+		dirfd = open(publication_dir, O_RDONLY | O_DIRECTORY);
+		UT_ASSERT(dirfd >= 0);
+		stage_directory_range(dirfd, 1, 2, 256);
+		UT_ASSERT(cluster_undo_smgr_read_block(scope->root.intent, 1, 1, 0, page.data));
+		UT_ASSERT(snprintf(saved, sizeof(saved), "%s.held", path) < (int)sizeof(saved));
+		UT_ASSERT_EQ(rename(path, saved), 0);
+		scanned = cluster_tt_inventory_address_sequence(scope, 1);
+		UT_ASSERT(inventory_lookup_leaf(scope, 1, dirfd, &directory, &missing));
+		UT_ASSERT(!missing.exists);
+		UT_ASSERT_EQ(rename(saved, path), 0);
+		if (scenario == OWNER_CHECK)
+			UT_ASSERT(cluster_undo_smgr_owner_header_file(scope->root.intent, 1, 1, &owner));
+		else {
+			uint64 saved_generation = cached_fd_generation;
+			unsigned reads = file_preads;
+
+			cached_fd_generation = scenario == FD_MAX ? UINT64_MAX : UINT64_MAX - 1;
+			UT_ASSERT(!cluster_undo_smgr_begin_cold_inventory(&scope->root, 1,
+															  &observed_key.generation, &read));
+			UT_ASSERT_EQ(read.sequence, 0);
+			UT_ASSERT_EQ(file_preads, reads);
+			cached_fd_generation = saved_generation;
+		}
+		UT_ASSERT(!cluster_tt_inventory_finish_entry(scope, 1, scanned, &directory, &missing));
+		UT_ASSERT(!cluster_tt_inventory_count_complete(scope, &directory, 701, 0, &count, &q));
+		UT_ASSERT_EQ(close(dirfd), 0);
+		cluster_undo_smgr_fd_cache_reset();
+		remove_if_present(path);
+	}
+}
+
 UT_TEST(test_newer_same_segment_capture_survives_old_publication_attempt)
 {
 	ClusterTTInventoryColdRead older = { 0 }, newer = { 0 };
@@ -4057,7 +4255,7 @@ main(void)
 
 	UT_ASSERT_NOT_NULL(mkdtemp(template));
 	strlcpy(publication_dir, template, sizeof(publication_dir));
-	UT_PLAN(77);
+	UT_PLAN(81);
 	UT_RUN(test_reuse_rejection_preserves_file_and_retires_its_writer);
 	UT_RUN(test_cold_install_cannot_inherit_another_namespaces_directory_bit);
 	UT_RUN(test_complete_inventory_requires_a_matching_staged_tt40_file);
@@ -4083,6 +4281,10 @@ main(void)
 	UT_RUN(test_first_directory_file_fences_older_absence);
 	UT_RUN(test_first_cold_file_fences_older_absence);
 	UT_RUN(test_late_present_file_orders_unpublished_segment);
+	UT_RUN(test_stale_cold_finish_revokes_verified_and_pending_absence);
+	UT_RUN(test_rejected_cold_page_retains_the_actual_named_observation);
+	UT_RUN(test_stale_finish_preserves_newer_capture_and_rejects_inflight_absence);
+	UT_RUN(test_local_fd_limit_and_read_only_owner_check_order_named_presence);
 	UT_RUN(test_newer_same_segment_capture_survives_old_publication_attempt);
 	UT_RUN(test_late_present_file_fences_missing_scan_of_another_namespace);
 	UT_RUN(test_cold_reads_of_unindexed_segments_make_progress);

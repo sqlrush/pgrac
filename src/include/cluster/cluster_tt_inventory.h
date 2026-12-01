@@ -168,6 +168,8 @@ extern bool cluster_tt_inventory_count_complete(const ClusterTTInventoryScope *s
 
 /* In-memory halves used by the storage owner with the original and freshly
  * requalified physical identities. */
+extern void cluster_tt_inventory_note_named_file(uint32 segment_id,
+												 const ClusterUndoSmgrRecoveryFileV1 *named);
 extern uint64 cluster_tt_inventory_cold_sequence(const ClusterTTInventoryImageKey *key);
 extern bool cluster_tt_inventory_cold_begin(const ClusterTTInventoryImageKey *key,
 											uint64 before_lookup, ClusterTTInventoryColdRead *read,

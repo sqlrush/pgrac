@@ -691,27 +691,39 @@ header_named_file(const char *path, ClusterUndoSmgrRecoveryFileV1 *file)
 }
 
 static HeaderFileStatus
-header_file_status(int fd, ClusterUndoPathIntent intent, uint32 segment_id, uint8 owner_instance,
-				   const ClusterUndoSmgrRecoveryFileV1 *expected,
-				   ClusterUndoSmgrRecoveryFileV1 *file)
+header_file_status_observed(int fd, ClusterUndoPathIntent intent, uint32 segment_id,
+							uint8 owner_instance, const ClusterUndoSmgrRecoveryFileV1 *expected,
+							ClusterUndoSmgrRecoveryFileV1 *file,
+							ClusterUndoSmgrRecoveryFileV1 *named)
 {
 	char path[MAXPGPATH];
-	ClusterUndoSmgrRecoveryFileV1 named;
 	HeaderFileStatus status;
 
+	memset(named, 0, sizeof(*named));
 	if (fd < 0)
 		return HEADER_FILE_UNVERIFIED;
 	status = header_shared_path(intent, segment_id, owner_instance, path);
 	if (status != HEADER_FILE_MATCH)
 		return status;
-	if (!undo_recovery_file_stat(fd, file) || !header_named_file(path, &named))
+	if (!undo_recovery_file_stat(fd, file) || !header_named_file(path, named))
 		return HEADER_FILE_INVALID;
-	if (!undo_recovery_file_same(&named, file)
+	if (!undo_recovery_file_same(named, file)
 		|| (expected != NULL && expected->exists && !undo_recovery_file_same(expected, file))) {
 		errno = ESTALE;
 		return HEADER_FILE_INVALID;
 	}
 	return HEADER_FILE_MATCH;
+}
+
+static HeaderFileStatus
+header_file_status(int fd, ClusterUndoPathIntent intent, uint32 segment_id, uint8 owner_instance,
+				   const ClusterUndoSmgrRecoveryFileV1 *expected,
+				   ClusterUndoSmgrRecoveryFileV1 *file)
+{
+	ClusterUndoSmgrRecoveryFileV1 named;
+
+	return header_file_status_observed(fd, intent, segment_id, owner_instance, expected, file,
+									   &named);
 }
 
 static bool
@@ -735,6 +747,7 @@ cluster_undo_smgr_owner_header_file(ClusterUndoPathIntent intent, uint32 segment
 	HeaderFileStatus status = header_file_status(fd, intent, segment, owner, file, &observed);
 
 	if (status == HEADER_FILE_MATCH) {
+		cluster_tt_inventory_note_named_file(segment, &observed);
 		*file = observed;
 		return true;
 	}
@@ -859,8 +872,10 @@ cluster_undo_smgr_begin_cold_inventory(const ClusterUndoBlock0ResolvedRoot *root
 		if (header_shared_path(root->intent, segment_id, key.scope.owner_instance, path)
 			== HEADER_FILE_MATCH)
 			(void)header_named_file(path, &key.file);
-		if (cached_fd_generation >= UINT64_MAX - 1)
+		if (cached_fd_generation >= UINT64_MAX - 1) {
+			cluster_tt_inventory_note_named_file(segment_id, &key.file);
 			return false;
+		}
 		if (cluster_tt_inventory_cold_begin(&key, sequence, read, &retry))
 			break;
 		/* Only a conflicting lookup overlapping this segment's publication
@@ -894,25 +909,24 @@ cluster_undo_smgr_finish_cold_inventory(ClusterTTInventoryColdRead *read,
 		return false;
 	/* The managed reader used the cached descriptor. Verify it against the
 	 * still-selected name before taking the inventory lock. A late failure
-	 * only discards this read; a concurrent writer keeps its own publication. */
+	 * denies publication, but a positive stat still contradicts absence. */
 	final = read->expected;
 	if (generation != NULL && cached_fd_generation == read->fd_generation
 		&& cluster_tt_inventory_local_scope(root, &final.scope)) {
+		ClusterUndoSmgrRecoveryFileV1 held;
 		HeaderFileStatus status;
 
 		final.generation = *generation;
 		fd = header_cached_fd(root->intent, final.segment_id, final.scope.owner_instance);
-		status = header_file_status(fd, root->intent, final.segment_id, final.scope.owner_instance,
-									NULL, &final.file);
-		if (cached_fd_generation == read->fd_generation) {
-			if (status == HEADER_FILE_MATCH && image != NULL)
-				return cluster_tt_inventory_cold_publish(read, &final, image);
-			/* A failed read can also have used an unlinked file. Drop only
-			 * the cached descriptor that no longer qualifies for this name.
-			 * cold_publish separately checks the file captured before I/O. */
-			if (status == HEADER_FILE_INVALID)
-				(void)reject_header_fd(fd);
-		}
+		status = header_file_status_observed(fd, root->intent, final.segment_id,
+											 final.scope.owner_instance, NULL, &held, &final.file);
+		if (cached_fd_generation != read->fd_generation)
+			image = NULL;
+		else if (status == HEADER_FILE_INVALID)
+			(void)reject_header_fd(fd);
+		if (final.file.exists)
+			return cluster_tt_inventory_cold_publish(read, &final,
+													 status == HEADER_FILE_MATCH ? image : NULL);
 	}
 	read->sequence = 0;
 	return false;

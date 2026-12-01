@@ -2104,6 +2104,65 @@ inventory_dirty_segment(ClusterTTInventoryBank *bank, int index)
 	inventory_set_covered(bank, index, false);
 }
 
+/* A final/read-only stat can disprove absence even when its caller may not
+ * install the page. It has no authority to displace a newer staged image. */
+static void
+inventory_note_named_file_locked(ClusterTTInventoryBank *bank, int index,
+								 const ClusterUndoSmgrRecoveryFileV1 *named)
+{
+	ClusterTTInventorySegment *segment = &bank->segments[index];
+	const ClusterUndoSmgrRecoveryFileV1 *known = &segment->key.file;
+	bool same_file = known->exists && named->size == UNDO_SEGMENT_SIZE_BYTES
+					 && known->size == named->size && known->device == named->device
+					 && known->inode == named->inode;
+	uint64 mask = UINT64CONST(1) << (index % 64);
+
+	if (segment->writers != 0) {
+		/* The writer owns its sequence until retirement. */
+		if (!same_file && segment->covered_write)
+			inventory_withhold_coverage(bank, index);
+		return;
+	}
+	if (segment->staged && !same_file) {
+		inventory_withhold_coverage(bank, index);
+		segment->sequence = bank->sequence;
+		return;
+	}
+	if (!segment->staged && (bank->covered[index / 64] & mask)) {
+		/* A verified absence may have arrived during the stat itself. */
+		inventory_withhold_coverage(bank, index);
+		return;
+	}
+
+	/* Fence all pending directory lookups. A confirmation of the same file
+	 * still permits the latest captured page to finish its own checks. */
+	inventory_advance_observation(bank);
+	if (segment->staged || !same_file)
+		segment->sequence = bank->sequence;
+	if (bank->sequence != UINT64_MAX)
+		bank->presence_only_steps++;
+}
+
+/* Only the locally selected runtime pathname supplies this observation.
+ * Like the generic writer, it needs no transaction or page-generation key. */
+void
+cluster_tt_inventory_note_named_file(uint32 segment_id, const ClusterUndoSmgrRecoveryFileV1 *named)
+{
+	ClusterTTInventoryBank *bank = TTInventory;
+	int index = inventory_segment_index(segment_id);
+	uint64 cycle;
+
+	if (index < 0 || !named->exists)
+		return;
+	cycle = pg_atomic_read_u64(&ClusterTTSlotShm->startup_cycle_next_xid);
+	if (!inventory_same_cycle(PgStartTime, cycle))
+		return;
+	LWLockAcquire(&bank->lock, LW_EXCLUSIVE);
+	if (bank->sequence < UINT64_MAX - 1 && inventory_bank_local_cycle(bank, cycle))
+		inventory_note_named_file_locked(bank, index, named);
+	LWLockRelease(&bank->lock);
+}
+
 /* Replace an unindexed or dirty page. Sequence advancement belongs to the
  * enclosing writer retirement or successful cold publication. */
 static bool
@@ -2417,6 +2476,9 @@ cluster_tt_inventory_cold_begin(const ClusterTTInventoryImageKey *key, uint64 be
 		}
 	}
 	if (can_capture && file_known && !segment->staged && bank->sequence < UINT64_MAX - 1) {
+		/* Unstaged keys cannot serve point lookups. Retain the captured file
+		 * for read-only confirmations until the next capture or install. */
+		segment->key.file = key->file;
 		read->expected = *key;
 		read->sequence = bank->sequence;
 		read->change_sequence = bank->sequence - bank->presence_only_steps;
@@ -2436,31 +2498,40 @@ cluster_tt_inventory_cold_publish(ClusterTTInventoryColdRead *read,
 	uint64 sequence;
 	uint64 namespace_id;
 	int index;
+	bool page_valid;
 	bool published = false;
 
 	if (read == NULL || read->sequence == 0)
 		return false;
 	sequence = read->sequence;
 	read->sequence = 0;
-	namespace_id = inventory_key_namespace(observed);
-	if (namespace_id == 0 || inventory_key_namespace(&read->expected) != namespace_id
-		|| !inventory_same_key(&read->expected, observed)
-		|| inventory_image_stride(observed, image) != sizeof(TTSlotV2))
+	if (observed == NULL || !observed->file.exists)
 		return false;
+	/* The selected local pathname identifies the physical segment even when
+	 * the supplied root no longer qualifies the page for that segment. */
 	index = inventory_segment_index(observed->segment_id);
+	namespace_id = inventory_scope_namespace(&observed->scope, NULL);
+	if (index < 0 || namespace_id == 0)
+		return false;
+	page_valid = inventory_key_namespace(observed) == namespace_id
+				 && inventory_key_namespace(&read->expected) == namespace_id
+				 && inventory_same_key(&read->expected, observed)
+				 && inventory_image_stride(observed, image) == sizeof(TTSlotV2);
 	LWLockAcquire(&bank->lock, LW_EXCLUSIVE);
-	/* An unindexed file on another segment may have been observed without
-	 * changing any coverage or image. All other global changes, and every
-	 * subsequent observation of this leaf, invalidate the detached read. */
-	if (bank->sequence < UINT64_MAX - 1 && sequence <= bank->sequence
-		&& read->change_sequence == bank->sequence - bank->presence_only_steps
-		&& sequence >= bank->segments[index].sequence && bank->active_writers == 0
-		&& !bank->segments[index].staged
+	/* Presence alone can leave both the captured file and coverage intact.
+	 * Require unchanged coverage and no superseding capture or publication. */
+	if (bank->sequence < UINT64_MAX - 1
 		&& inventory_bank_local_cycle(bank, observed->scope.cycle)) {
-		published
-			= inventory_install_image(bank, index, namespace_id, observed, image, sizeof(TTSlotV2));
-		if (published)
-			bank->sequence++;
+		if (page_valid && sequence <= bank->sequence
+			&& read->change_sequence == bank->sequence - bank->presence_only_steps
+			&& sequence >= bank->segments[index].sequence && bank->active_writers == 0
+			&& !bank->segments[index].staged) {
+			published = inventory_install_image(bank, index, namespace_id, observed, image,
+												sizeof(TTSlotV2));
+			if (published)
+				bank->sequence++;
+		} else
+			inventory_note_named_file_locked(bank, index, &observed->file);
 	}
 	LWLockRelease(&bank->lock);
 	return published;
