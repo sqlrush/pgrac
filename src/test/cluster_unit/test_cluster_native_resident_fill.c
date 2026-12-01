@@ -122,6 +122,53 @@ UT_TEST(test_resident_all_read_sources_complete_current_and_retired_PI_once)
 		rf_installed(source, 1); cluster_gcs_block_first_fill_end(&request); complete_idle();
 	}
 }
+/* Retain the original sealed WAL/page duty while two independent GP
+ * lifetimes finish before REQUEST. The fill must still use the new grant. */
+UT_TEST(test_released_unissued_GP_allows_resident_request_wait_and_fill)
+{
+	for (unsigned releases = 1; releases <= 3; releases += 2) {
+		ClusterBufmgrFirstFill read = {0};
+		ClusterPcmOwnSnapshot pending;
+		ClusterPcmLocalPiSnapshotV1 after;
+		uint64 sealed_token;
+		uint32 header;
+
+		resident_capacity_valid_page(&read, 2);
+		ordinary_profile = 2;
+		sealed_token = request_base.reservation_token;
+		RESIDENT_REQUIRE_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&request_base,
+			disk_shared.data), RESOURCE_X_APPLY_APPLIED);
+		for (unsigned i = 0; i < releases; i++) {
+			header = stage_header_lock(&request_buf);
+			UT_ASSERT_EQ(cluster_pcm_own_reservation_abort_exact(0, request_base.generation,
+				request_token, PCM_OWN_FLAG_GRANT_PENDING), CLUSTER_PCM_OWN_OK);
+			cluster_pcm_own_snapshot_locked(&request_buf, &request_base);
+			UT_ASSERT_EQ(cluster_pcm_own_reservation_begin_exact(0, request_base.generation,
+				PCM_OWN_FLAG_GRANT_PENDING, &request_token), CLUSTER_PCM_OWN_OK);
+			cluster_pcm_own_snapshot_locked(&request_buf, &pending);
+			UnlockBufHdr(&request_buf, header);
+		}
+		UT_ASSERT_EQ(request_base.reservation_token, sealed_token + releases);
+		UT_ASSERT_EQ(pending.reservation_token, request_base.reservation_token + 1);
+		RESIDENT_REQUIRE_EQ(cluster_gcs_block_resident_read_begin(&request_buf, &request_base,
+			request_token, &read.request), RESOURCE_X_APPLY_APPLIED);
+		UT_ASSERT_EQ(ordinary_sends, 1);
+		UT_ASSERT(cluster_pcm_lock_resource_x_resident_pi_wait_exact(0, &pending, false));
+		UT_ASSERT(!cluster_pcm_lock_resource_x_resident_pi_wait_exact(0, &pending, true));
+		RESIDENT_REQUIRE_EQ(cluster_gcs_block_first_fill_wait(&read.request), RESOURCE_X_APPLY_APPLIED);
+		RESIDENT_REQUIRE_EQ(claim_get(), RESOURCE_X_APPLY_APPLIED);
+		cluster_enabled = cluster_shared_config = true;
+		RESIDENT_REQUIRE_EQ(cluster_bufmgr_pcm_own_acquire_stage_begin_exact(&request_buf, &request_base,
+			request_token, RESOURCE_X_ACQUIRE_RESIDENT, &request_admission, &acquire_claim,
+			&prepared_claim), RESOURCE_X_APPLY_APPLIED);
+		RESIDENT_REQUIRE_EQ(rf_run(), RESOURCE_X_APPLY_APPLIED);
+		rf_installed(2, 1);
+		UT_ASSERT(cluster_pcm_local_pi_snapshot_v1(request_buf.tag, &after));
+		UT_ASSERT(memcmp(&after, &resident_capacity_pi, sizeof(after)) == 0);
+		cluster_gcs_block_first_fill_end(&read.request);
+		complete_idle();
+	}
+}
 UT_TEST(test_resident_completion_replay_never_copies_or_completes_IO_twice)
 {
 	ClusterGcsFirstFill request;
@@ -334,8 +381,9 @@ int
 main(void)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
-	UT_PLAN(11);
+	UT_PLAN(12);
 	UT_RUN(test_resident_all_read_sources_complete_current_and_retired_PI_once);
+	UT_RUN(test_released_unissued_GP_allows_resident_request_wait_and_fill);
 	UT_RUN(test_resident_completion_replay_never_copies_or_completes_IO_twice);
 	UT_RUN(test_resident_uncovered_PI_preserves_prepared_owner_and_old_bytes);
 	UT_RUN(test_resident_storage_error_aborts_only_original_new_input_IO);

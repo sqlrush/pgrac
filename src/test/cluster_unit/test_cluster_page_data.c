@@ -427,6 +427,7 @@ cluster_pi_data_read_v1(const ClusterPiDataV1 *job, ClusterPageWalBindingV1 *bin
 }
 static unsigned pi_discards;
 static int pi_discard_race;
+static void (*pi_before_final_mapping)(void);
 static int throw_at;
 static int concurrent_sync;
 static unsigned writes, syncs, reads, wal_flushes, aborts;
@@ -634,6 +635,11 @@ bool
 LWLockAcquire(LWLock *lock, LWLockMode mode)
 {
 	UT_ASSERT(lock == &mapping);
+	if (mode == LW_EXCLUSIVE && pi_before_final_mapping != NULL) {
+		void (*change)(void) = pi_before_final_mapping;
+		pi_before_final_mapping = NULL;
+		change();
+	}
 	if (mode == LW_EXCLUSIVE && pi_discard_race != 0) {
 		if (pi_discard_race == 1)
 			pg_atomic_fetch_add_u64(&own[data_slot].generation, 1);
@@ -4581,6 +4587,139 @@ pinned_resident_pi_accepts_structural_ancestor_without_eviction(void)
 }
 
 static void
+clear_released_mirror_attribution(void)
+{
+	BufferDesc *buf = &descriptors[1].bufferdesc;
+	uint32 state = LockBufHdr(buf);
+	cluster_page_wal_reset_reuse_locked(buf);
+	UnlockBufHdr(buf, state);
+}
+
+static ClusterPageWalBindingV1 next_mirror_binding;
+
+static void
+install_other_released_mirror_binding(void)
+{
+	physical_pi_from_binding(&next_mirror_binding);
+	pg_atomic_fetch_or_u32(&descriptors[1].bufferdesc.state, BM_VALID);
+}
+
+static void
+convert_released_mirror_to_shadow(void)
+{
+	pg_atomic_fetch_and_u32(&descriptors[1].bufferdesc.state, ~BM_VALID);
+}
+
+static void
+structural_released_mirror_retires_through_native_discard_and_ack(void)
+{
+	const SCN tokens[] = { 10, scn_encode(1, 20), 30 };
+	for (unsigned trial = 0; trial < 8; trial++) {
+		ClusterPageWalBindingV1 binding, pi[2], observed;
+		ClusterSpaceStructureChange change;
+		ClusterPageStructuralReceiptV2 *receipt = NULL;
+		ClusterPiStructuralAckV2 *ack = NULL;
+		BufferDesc *buf = &descriptors[1].bufferdesc;
+		bool unbound = (trial & 1) != 0, use_ack = (trial & 2) != 0;
+		uint32 state;
+		int32 node = -1;
+		ClusterThreadRecoveryFabricPlanV1 *plan = space_structural_plan_internal(
+			false, false, true, false, &binding, &change, tokens,
+			(trial & 4) ? VISIBILITYMAP_FORKNUM : MAIN_FORKNUM, pi);
+		prepare_structural_master(&binding, &change, &pi[0].identity, 1);
+		UT_ASSERT(cluster_page_structural_from_ko_v2(7, 19, &pi[0].identity, plan, &receipt));
+		prepare_structural_ack_inputs(plan, pi);
+		physical_pi_from_binding(&pi[0]);
+		pg_atomic_fetch_or_u32(&buf->state, BM_VALID);
+		if (unbound)
+			clear_released_mirror_attribution();
+		state = LockBufHdr(buf);
+		UT_ASSERT_EQ(BUF_STATE_GET_REFCOUNT(state), 0);
+		UT_ASSERT_EQ(cluster_page_wal_resident_pi_snapshot_locked_v1(buf, &observed),
+			unbound ? CLUSTER_PAGE_WAL_UNATTRIBUTED : CLUSTER_PAGE_WAL_CAPTURED);
+		UnlockBufHdr(buf, state);
+		if (use_ack) {
+			UT_ASSERT(cluster_bufmgr_ack_pi_at_structure_v2(receipt, (void *)1, &ack));
+			UT_ASSERT(cluster_page_structural_pi_ack_read_v2(ack, receipt, &node));
+			UT_ASSERT_EQ(node, cluster_node_id);
+		} else
+			UT_ASSERT_EQ(cluster_bufmgr_discard_pi_at_structure_v2(receipt),
+						 CLUSTER_PI_PHYSICAL_DISCARDED);
+		UT_ASSERT(!resident[1]);
+		UT_ASSERT_EQ(cluster_bufmgr_discard_pi_at_structure_v2(receipt), CLUSTER_PI_PHYSICAL_ABSENT);
+		UT_ASSERT_EQ(pi_discards, 1);
+		UT_ASSERT_EQ(logical_pi_retire_calls, use_ack ? 1 : 0);
+		UT_ASSERT_EQ(writes + reads + syncs + wal_flushes, 0);
+		cluster_page_structural_pi_ack_free_v2(&ack);
+		cluster_page_structural_receipt_free_v2(&receipt);
+		cluster_thread_recovery_fabric_plan_destroy_v1(&plan);
+		clean();
+	}
+}
+
+static void
+structural_released_mirror_rechecks_shape_and_wal_under_mapping_x(void)
+{
+	const SCN tokens[] = { 10, scn_encode(1, 20), 30 };
+	for (unsigned trial = 0; trial < 14; trial++) {
+		ClusterPageWalBindingV1 binding, pi[2], physical;
+		ClusterSpaceStructureChange change;
+		ClusterPageStructuralReceiptV2 *receipt = NULL;
+		ClusterPiStructuralAckV2 *ack = NULL;
+		BufferDesc *buf = &descriptors[1].bufferdesc;
+		ClusterThreadRecoveryFabricPlanV1 *incomplete = NULL;
+		ClusterThreadRecoveryFabricPlanV1 *plan = space_structural_plan_internal(
+			false, false, true, false, &binding, &change, tokens, MAIN_FORKNUM, pi);
+		prepare_structural_master(&binding, &change, &pi[0].identity, 1);
+		UT_ASSERT(cluster_page_structural_from_ko_v2(7, 19, &pi[0].identity, plan, &receipt));
+		prepare_structural_ack_inputs(plan, pi);
+		physical = pi[0];
+		if (trial == 0)
+			physical.version.segment_incarnation[0]++; /* Same tag, wrong incarnation. */
+		physical_pi_from_binding(&physical);
+		pg_atomic_fetch_or_u32(&buf->state, BM_VALID);
+		if (trial == 1)
+			((PageHeader)pages[1].data)->pd_block_scn++; /* Broken native attribution. */
+		if (trial == 2 || trial == 5 || trial == 12 || trial == 13)
+			clear_released_mirror_attribution();
+		if (trial == 2)
+			structural_scope_ready = false;
+		if (trial == 13) {
+			/* A genuinely empty slot still needs the complete old structural
+			 * chain, even if the same KO slot and tag are available. */
+			incomplete = space_structural_plan_internal(false, false, false, false,
+				&binding, &change, tokens, MAIN_FORKNUM, pi);
+			prepare_structural_master(&binding, &change, &pi[0].identity, 1);
+			receipt->plan = incomplete;
+			UT_ASSERT_EQ(cluster_bufmgr_discard_pi_at_structure_v2(receipt), CLUSTER_PI_PHYSICAL_RETRY);
+		}
+		/* Commit-time changes. The original producer must retain each subject. */
+		if (trial == 3) pi_before_final_mapping = clear_released_mirror_attribution;
+		if (trial == 4 || trial == 5) {
+			next_mirror_binding = pi[1];
+			pi_before_final_mapping = install_other_released_mirror_binding;
+		}
+		if (trial == 6) pi_before_final_mapping = convert_released_mirror_to_shadow;
+		if (trial == 7) pi_discard_race = 1;  /* Generation. */
+		if (trial == 8) pi_discard_race = 2;  /* New pin. */
+		if (trial == 9) pi_discard_race = 4;  /* Dirty. */
+		if (trial == 10) pi_discard_race = 5; /* REVOKING. */
+		if (trial == 11) pi_discard_race = 7; /* Changed tag. */
+		if (trial == 12) pi_discard_race = 3; /* Unattributed bytes changed. */
+		UT_ASSERT(!cluster_bufmgr_ack_pi_at_structure_v2(receipt, (void *)1, &ack));
+		UT_ASSERT(ack == NULL && resident[1]);
+		UT_ASSERT_EQ(pi_discards + logical_pi_retire_calls, 0);
+		UT_ASSERT(pi_before_final_mapping == NULL && pi_discard_race == 0);
+		pi_before_final_mapping = NULL;
+		pi_discard_race = 0;
+		cluster_page_structural_receipt_free_v2(&receipt);
+		cluster_thread_recovery_fabric_plan_destroy_v1(&incomplete);
+		cluster_thread_recovery_fabric_plan_destroy_v1(&plan);
+		clean();
+	}
+}
+
+static void
 structural_ack_requires_physical_completion_and_exact_local_responsibility(void)
 {
 	const SCN tokens[] = { 10, scn_encode(1, 20), 30 };
@@ -6372,7 +6511,7 @@ int
 main(void)
 {
 #ifndef PGRAC_TEST_REAL_PI_WRITEBACK
-	UT_PLAN(96);
+	UT_PLAN(98);
 	UT_RUN(quiet_pinned_pi_creates_new_data_ack);
 	UT_RUN(pinned_resident_pi_accepts_terminal_data_without_eviction);
 	UT_RUN(pinned_clean_disk_mirror_requires_exact_empty_history);
@@ -6398,6 +6537,8 @@ main(void)
 	UT_RUN(structural_ack_refuses_incomplete_inputs_and_postphysical_races);
 	UT_RUN(structural_ack_previous_boot_requires_original_retirement_proof);
 	UT_RUN(structural_ack_cannot_outlive_inputs_owner_writer_or_master_cut);
+	UT_RUN(structural_released_mirror_retires_through_native_discard_and_ack);
+	UT_RUN(structural_released_mirror_rechecks_shape_and_wal_under_mapping_x);
 	UT_RUN(structural_physical_discard_uses_exact_ancestry_and_original_buffer_owner);
 	UT_RUN(structural_physical_discard_refuses_races_and_successor_incarnations);
 	UT_RUN(structural_absent_or_current_requires_the_complete_old_chain);

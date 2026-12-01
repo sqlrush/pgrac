@@ -150,6 +150,27 @@ ns_quiet_pi_probe(bool bound)
 		cluster_pcm_own_snapshot_locked(&request_buf, &quiet);
 		UT_ASSERT_EQ(quiet.pcm_state, PCM_STATE_N);
 		UT_ASSERT_EQ(quiet.buffer_type, BUF_TYPE_PI);
+		UT_ASSERT_EQ(cluster_page_wal_resident_pi_snapshot_locked_v1(&request_buf, &wal),
+			bound ? CLUSTER_PAGE_WAL_CAPTURED : CLUSTER_PAGE_WAL_UNATTRIBUTED);
+		UnlockBufHdr(&request_buf, header);
+		printf("# pre-retry settled target=%u native=" UINT64_FORMAT " delivery=" UINT64_FORMAT
+			" completed=" UINT64_FORMAT " bound=%d\n", round->request.target_mode, quiet.reservation_token,
+			round->delivery_target.reservation_token, state->pi_carrier.completed.reservation_token, bound);
+		if (bound) UT_ASSERT_EQ(quiet.reservation_token, state->pi_carrier.completed.reservation_token);
+		UT_ASSERT(cluster_pcm_lock_resource_x_quiet_pi_exact(request_buf.buf_id, &quiet,
+			bound ? &wal : NULL, disk_shared.data));
+		if (!bound) {
+			/* Isolate the delivery-token comparison from the carrier floor.
+			 * This fixture's actual source revoke had its own reservation. */
+			ClusterPcmOwnSnapshot at_delivery = quiet;
+			at_delivery.reservation_token = round->delivery_target.reservation_token;
+			UT_ASSERT(cluster_pcm_lock_resource_x_quiet_pi_exact(request_buf.buf_id, &at_delivery,
+				NULL, disk_shared.data));
+			at_delivery.reservation_token--;
+			UT_ASSERT(!cluster_pcm_lock_resource_x_quiet_pi_exact(request_buf.buf_id, &at_delivery,
+				NULL, disk_shared.data));
+		}
+		header = request_header_lock(&request_buf);
 		UT_ASSERT_EQ(cluster_pcm_own_reservation_begin_exact(0, quiet.generation,
 			PCM_OWN_FLAG_GRANT_PENDING, &token), CLUSTER_PCM_OWN_OK);
 		UT_ASSERT_EQ(cluster_pcm_own_reservation_abort_exact(0, quiet.generation, token,

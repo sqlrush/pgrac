@@ -10440,6 +10440,8 @@ clean-resource-x-clean-settlement:
 
 TESTS += test_cluster_resource_x_pi_carrier
 all: test_cluster_resource_x_pi_carrier
+test_cluster_resource_x_pi_carrier: RESOURCE_X_PCM_TEST_O += $(CLUSTER_PCM_OWN_O)
+test_cluster_resource_x_pi_carrier test_cluster_resource_x_pi_replace: $(CLUSTER_PCM_OWN_O)
 test_cluster_resource_x_pi_carrier: test_cluster_resource_x_clean_fixture.inc \
 		test_cluster_resource_x_source_done_fixture.inc test_cluster_resource_x_source_ack_fixture.inc \
 		test_cluster_resource_x_master_done_ingress.inc test_cluster_resource_x_master_ack_fixture.inc \
@@ -11654,7 +11656,7 @@ test_cluster_resource_x_pi_replace: test_cluster_pi_replace_pcm.o test_cluster_r
 # supplies its own tracked allocator and has no backend ResourceOwner lifetime.
 test_cluster_resource_x_pi_replace: RESOURCE_X_PCM_TEST_COMMON_LIB = $(top_builddir)/src/common/libpgcommon.a
 test_cluster_resource_x_pi_replace: CLUSTER_VERSION_O += $(CLUSTER_PAGE_ONLINE_PLAN_O)
-test_cluster_resource_x_pi_replace: RESOURCE_X_PCM_TEST_O = test_cluster_pi_replace_pcm.o
+test_cluster_resource_x_pi_replace: RESOURCE_X_PCM_TEST_O = test_cluster_pi_replace_pcm.o $(CLUSTER_PCM_OWN_O)
 test_cluster_pi_replace_pcm.o: $(top_srcdir)/src/backend/cluster/cluster_pcm_lock.c Makefile \
 		$(top_srcdir)/src/include/cluster/cluster_pcm_lock.h \
 		$(top_srcdir)/src/include/cluster/cluster_resource_x_node_wire.h \

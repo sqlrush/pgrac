@@ -1137,6 +1137,7 @@ UT_TEST(test_covered_IMAGE_with_only_the_first_claim_on_another_thread)
 	receipt = replace_receipt(&f); UT_ASSERT_EQ(clean_receive(&receipt), RESOURCE_X_APPLY_APPLIED);
 	clean_send(&state->holder_status_intent.slot);
 	UT_ASSERT_EQ(state->holder_image.valid, RESOURCE_X_HOLDER_LOCAL_PI);
+	pi_abort_unissued(&quiet, 3);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&quiet, f.page.data),
 		RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT(memcmp(&old.first, &state->pi_carrier.first, sizeof(old.first)) == 0);

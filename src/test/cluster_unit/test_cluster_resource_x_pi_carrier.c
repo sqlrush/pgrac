@@ -12,6 +12,7 @@
  *-------------------------------------------------------------------------
  */
 #include "test_cluster_resource_x_clean_fixture.inc"
+#include "catalog/storage_xlog.h"
 
 typedef struct PiFixture {
 	CleanFixture source;
@@ -19,7 +20,6 @@ typedef struct PiFixture {
 	ClusterPcmLocalPiSnapshotV1 local;
 } PiFixture;
 
-static bool pi_mapped_native;
 static void (*pi_before_remote_forward)(const ResourceXDecodedFrame *forward);
 
 static bool
@@ -79,7 +79,7 @@ pi_start_target_service_connection(PiFixture *f, bool publish, int32 master, Pcm
 	s->prepared.flags = PCM_OWN_FLAG_REVOKING;
 	s->prepared.pcm_state = mode;
 	s->prepared.buffer_type = mode == PCM_STATE_X ? BUF_TYPE_XCUR : BUF_TYPE_SCUR;
-	s->prepared.semantic_buf_state = BM_VALID | (pi_mapped_native ? BM_TAG_VALID : 0);
+	s->prepared.semantic_buf_state = BM_VALID | BM_TAG_VALID;
 	s->finished = s->prepared; s->finished.flags = 0;
 	if (target == PCM_STATE_X) {
 		s->finished.generation++; s->finished.pcm_state = PCM_STATE_N;
@@ -216,6 +216,32 @@ pi_end(void)
 	cluster_shared_config = false; local_pi_writer_ready = false; local_pi_covered = false;
 	local_pi_coverage_filter = NULL;
 	structural_ack_valid = false;
+}
+
+/* The seal is immutable. Only native begin/abort may advance this test
+ * descriptor's token between the observed base and the next preflight. */
+static void
+pi_abort_unissued(ClusterPcmOwnSnapshot *base, int attempts)
+{
+	ClusterPcmOwnEntry slot = {0};
+	ClusterPcmOwnEntry *saved = ClusterPcmOwnArray;
+	uint64 token;
+
+	pg_atomic_init_u64(&slot.generation, base->generation);
+	pg_atomic_init_u64(&slot.reservation_token, base->reservation_token);
+	pg_atomic_init_u64(&slot.writer_activation_token, 0);
+	pg_atomic_init_u64(&slot.delivery_attempt, 0);
+	pg_atomic_init_u32(&slot.flags, 0);
+	ClusterPcmOwnArray = &slot;
+	for (int i = 0; i < attempts; i++) {
+		UT_ASSERT_EQ(cluster_pcm_own_reservation_begin_exact(0, base->generation,
+			PCM_OWN_FLAG_GRANT_PENDING, &token), CLUSTER_PCM_OWN_OK);
+		UT_ASSERT_EQ(cluster_pcm_own_reservation_abort_exact(0, base->generation,
+			token, PCM_OWN_FLAG_GRANT_PENDING), CLUSTER_PCM_OWN_OK);
+	}
+	base->reservation_token = pg_atomic_read_u64(&slot.reservation_token);
+	UT_ASSERT_EQ(pg_atomic_read_u32(&slot.flags), 0);
+	ClusterPcmOwnArray = saved;
 }
 
 UT_TEST(test_pi_master_arms_settlement_without_retiring_pi)
@@ -534,7 +560,7 @@ UT_TEST(test_resident_PI_rejects_uncovered_bytes_identity_and_malformed_carrier)
 		memcpy(page.data, f.source.page.data, BLCKSZ);
 		if (fault == 0) page.data[BLCKSZ - 1] ^= 1;
 		if (fault == 1) base.generation++;
-		if (fault == 2) base.reservation_token++;
+		if (fault == 2) base.reservation_token--;
 		if (fault == 3) base.tag.blockNum++;
 		if (fault == 4) base.writer_activation_token = 1;
 		if (fault == 5) f.source.m.state->pi_carrier.reserved[0] = 1;
@@ -570,6 +596,18 @@ UT_TEST(test_resident_PI_DATA_retirement_keeps_original_transport_and_allows_ref
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(
 		&initial, f.source.page.data), RESOURCE_X_APPLY_LOCAL_WAIT);
 	UT_ASSERT(memcmp(&before, f.source.m.state, sizeof(before)) == 0);
+	base.semantic_buf_state = BM_VALID;
+	UT_ASSERT(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&base,
+		f.source.page.data) != RESOURCE_X_APPLY_APPLIED);
+	pi_end();
+
+	UT_ASSERT(pi_start_target(&f, true, 0, PCM_STATE_X, PCM_STATE_X));
+	local_pi_covered = true; UT_ASSERT(pi_retire(&f, false));
+	base = f.source.m.state->pi_carrier.completed;
+	UT_ASSERT_EQ(base.flags, PCM_OWN_FLAG_REVOKING);
+	base.flags = 0;
+	UT_ASSERT(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&base,
+		f.source.page.data) != RESOURCE_X_APPLY_APPLIED);
 	pi_end();
 }
 
@@ -860,7 +898,7 @@ UT_TEST(test_resident_PI_pre_request_scope_native_and_receipt_guards)
 		UT_ASSERT(cluster_pcm_lock_resource_x_outbound_transport_complete_exact(&staged, true, ++fake_pcm_clock_us));
 		switch (fault) {
 		case 0: base.generation++; break;
-		case 1: base.reservation_token++; break;
+		case 1: base.reservation_token--; break;
 		case 2: {
 			ClusterPageWalBindingV1 later = f.last;
 			later.record_start = later.record_end; later.record_end += 10; later.version.mutation_token++;
@@ -1389,11 +1427,15 @@ UT_TEST(test_reacquired_shared_holder_preserves_PI_through_second_non_source_rev
 /* No source pair or A exists for this original local PI. Native bytes and
  * the existing typed DATA receipt remain explicit fixture inputs. */
 static bool
-pi_bodyless_start(PiFixture *f, ClusterPcmOwnSnapshot *base)
+pi_bodyless_start_tag(PiFixture *f, ClusterPcmOwnSnapshot *base, BufferTag tag)
 {
-	BufferTag tag = make_tag(850);
 	memset(f, 0, sizeof(*f)); memset(base, 0, sizeof(*base));
-	f->last = local_pi_setup(tag); f->first = f->last;
+	f->last = local_pi_setup(tag);
+	if (tag.forkNum == SPACE_FORKNUM) {
+		f->last.rmid = RM_SMGR_ID;
+		f->last.info = XLOG_SMGR_SPACE_IDENTITY | XLR_SPECIAL_REL_UPDATE;
+	}
+	f->first = f->last;
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17), RESOURCE_X_APPLY_APPLIED);
 	f->first.record_start = 80; f->first.record_end = 90;
 	f->first.version.mutation_token = 70;
@@ -1411,6 +1453,12 @@ pi_bodyless_start(PiFixture *f, ClusterPcmOwnSnapshot *base)
 	((PageHeader)f->source.page.data)->pd_block_scn = f->last.version.mutation_token;
 	return true;
 }
+static bool
+pi_bodyless_start(PiFixture *f, ClusterPcmOwnSnapshot *base)
+{
+	return pi_bodyless_start_tag(f, base, make_tag(850));
+}
+
 UT_TEST(test_initial_residency_cannot_discharge_existing_local_PI)
 {
 	PiFixture f;
@@ -1442,9 +1490,9 @@ UT_TEST(test_unissued_token_turnover_keeps_original_PI_until_typed_retirement)
 
 	UT_ASSERT(pi_bodyless_start(&f, &base));
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&base, page), RESOURCE_X_APPLY_APPLIED);
-	UT_ASSERT(!cluster_pcm_lock_resource_x_quiet_pi_exact(7, &base, &f.last, page));
-	base.reservation_token++;
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&base, page), RESOURCE_X_APPLY_LOCAL_WAIT);
+	UT_ASSERT(cluster_pcm_lock_resource_x_quiet_pi_exact(7, &base, &f.last, page));
+	pi_abort_unissued(&base, 3);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&base, page), RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT(cluster_pcm_lock_resource_x_quiet_pi_exact(7, &base, &f.last, page));
 	wrong = f.last; wrong.record_crc++;
 	UT_ASSERT(!cluster_pcm_lock_resource_x_quiet_pi_exact(7, &base, &wrong, page));
@@ -1471,7 +1519,7 @@ UT_TEST(test_unissued_token_turnover_keeps_original_PI_until_typed_retirement)
 	UT_ASSERT(cluster_pcm_lock_resource_x_quiet_pi_exact(7, &base, &f.last, page));
 	UT_ASSERT(cluster_pcm_local_pi_snapshot_v1(base.tag, &after));
 	UT_ASSERT(memcmp(&f.local, &after, sizeof(after)) == 0);
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&base, page), RESOURCE_X_APPLY_LOCAL_WAIT);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&base, page), RESOURCE_X_APPLY_APPLIED);
 	local_pi_covered = true;
 	UT_ASSERT(pi_retire(&f, false));
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&base, page), RESOURCE_X_APPLY_APPLIED);
@@ -1487,17 +1535,15 @@ UT_TEST(test_original_X_to_N_source_retires_after_unissued_token_turnover)
 
 	bool ready;
 
-	pi_mapped_native = true;
 	ready = pi_resident_quiet(&f, &base, &staged);
-	pi_mapped_native = false;
 	if (!ready) { UT_ASSERT(false); return; }
 	UT_ASSERT_EQ(base.pcm_state, PCM_STATE_N);
 	UT_ASSERT_EQ(base.buffer_type, BUF_TYPE_PI);
-	base.reservation_token++;
+	pi_abort_unissued(&base, 1);
 	UT_ASSERT(!cluster_pcm_lock_resource_x_quiet_pi_exact(7, &base, &f.last, f.source.page.data));
 	UT_ASSERT(cluster_pcm_lock_resource_x_outbound_transport_complete_exact(&staged, true, ++fake_pcm_clock_us));
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&base, f.source.page.data),
-		RESOURCE_X_APPLY_LOCAL_WAIT);
+		RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT(cluster_pcm_lock_resource_x_quiet_pi_exact(7, &base, &f.last, f.source.page.data));
 	UT_ASSERT_EQ(f.source.m.state->pi_carrier.pi_refs, 1);
 	local_pi_covered = true;
@@ -1509,13 +1555,17 @@ UT_TEST(test_original_X_to_N_source_retires_after_unissued_token_turnover)
 UT_TEST(test_local_PI_without_A_seals_before_resident_overwrite)
 {
 	PiFixture f; ClusterPcmOwnSnapshot base; ClusterPcmLocalPiSnapshotV1 after;
-	UT_ASSERT(pi_bodyless_start(&f, &base));
+	BufferTag tag = make_tag(850);
+	tag.forkNum = SPACE_FORKNUM;
+	tag.blockNum = 0;
+	UT_ASSERT(pi_bodyless_start_tag(&f, &base, tag));
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&base,
+		f.source.page.data), RESOURCE_X_APPLY_APPLIED);
+	pi_abort_unissued(&base, 1);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&base,
 		f.source.page.data), RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT(cluster_pcm_local_pi_snapshot_v1(base.tag, &after));
 	UT_ASSERT(memcmp(&f.local, &after, sizeof(after)) == 0);
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&base,
-		f.source.page.data), RESOURCE_X_APPLY_APPLIED);
 	pi_end();
 }
 UT_TEST(test_local_PI_cannot_be_sent_as_an_authorized_holder_image)
@@ -1539,7 +1589,7 @@ UT_TEST(test_local_PI_late_native_or_bytes_cannot_replace_original_body)
 			f.source.page.data), RESOURCE_X_APPLY_APPLIED);
 		wrong = base; memcpy(page.data, f.source.page.data, BLCKSZ);
 		if (cut == 0) wrong.generation++;
-		else if (cut == 1) wrong.reservation_token++;
+		else if (cut == 1) wrong.reservation_token--;
 		else if (cut == 2) page.data[BLCKSZ-1] ^= 1;
 		else if (cut == 3) wrong.tag.blockNum++;
 		else wrong.writer_activation_token = 1;

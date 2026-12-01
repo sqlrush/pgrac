@@ -27579,6 +27579,29 @@ pcm_resource_x_read_source_pair_clear(ClusterPcmResourceXMasterState *state)
 	memset(&state->pi_carrier, 0, sizeof(state->pi_carrier));
 }
 
+/* Aborting an unissued reservation advances only the local token.  The
+ * completed native handoff, mapping and activation fence must still match. */
+static bool
+pcm_resource_x_completed_fence_preserved(const ClusterPcmOwnSnapshot *base,
+	const ClusterPcmOwnSnapshot *completed)
+{
+	ClusterPcmOwnSnapshot canonical;
+
+	if (completed->flags != 0 || completed->reservation_token == 0
+		|| base->reservation_token < completed->reservation_token
+		|| completed->pcm_state != PCM_STATE_N
+		|| completed->semantic_buf_state != (BM_TAG_VALID | BM_VALID)
+		|| completed->writer_activation_token || completed->resource_x_activation_generation)
+		return false;
+	/* A locally sealed N/CURRENT keeps its original exact reservation. */
+	if (completed->buffer_type != BUF_TYPE_PI)
+		return completed->buffer_type == BUF_TYPE_CURRENT
+			&& cluster_pcm_own_snapshot_equal_exact(base, completed);
+	canonical = *base;
+	canonical.reservation_token = completed->reservation_token;
+	return cluster_pcm_own_snapshot_equal_exact(&canonical, completed);
+}
+
 /* Metadata capacity is observed before REQUEST under the same entry lock.
  * A NULL page is private to that preflight; the installer still requires
  * native ownership and byte-exact evidence through the public predicate. */
@@ -27605,12 +27628,16 @@ pcm_resource_x_resident_preserved_locked(struct GrdEntry *entry,
 				 && !state->pi_carrier.transport_refs)
 			result = RESOURCE_X_APPLY_APPLIED;
 	}
-	else if (local.first.record_start == 0 && !state->pi_carrier.pi_refs)
-		result = RESOURCE_X_APPLY_APPLIED;
+	else if (local.first.record_start == 0 && !state->pi_carrier.pi_refs) {
+		if (base->semantic_buf_state != (BM_TAG_VALID | BM_VALID))
+			result = RESOURCE_X_APPLY_INVALID;
+		else if (!state->pi_carrier.transport_refs || state->pi_carrier.completed.flags == 0)
+			result = RESOURCE_X_APPLY_APPLIED;
+	}
 	else if (state->holder_image.valid == RESOURCE_X_HOLDER_LOCAL_PI) {
 		ClusterPcmResourceXLocalPiBody body;
 		memcpy(&body, state->holder_image.payload, sizeof(body));
-		if (cluster_pcm_own_snapshot_equal_exact(base, &state->pi_carrier.completed)
+		if (pcm_resource_x_completed_fence_preserved(base, &state->pi_carrier.completed)
 			&& ((body.covered_local_revision != 0 && local.first.record_start != 0
 				 && local.revision == body.covered_local_revision)
 				|| (body.version == 1 && cluster_page_wal_same_mutation_v1(&local.first, &covered.first)
@@ -27620,7 +27647,7 @@ pcm_resource_x_resident_preserved_locked(struct GrdEntry *entry,
 	}
 	else if (state->pi_carrier.pi_refs == 1
 		&& state->holder_status.valid == RESOURCE_X_HOLDER_PAIR_PUBLISHED
-		&& cluster_pcm_own_snapshot_equal_exact(base, &state->pi_carrier.completed)
+		&& pcm_resource_x_completed_fence_preserved(base, &state->pi_carrier.completed)
 		&& cluster_page_wal_same_mutation_v1(&local.first, &covered.first)
 		&& cluster_page_wal_same_mutation_v1(&local.last, &covered.last)
 		&& pcm_resource_x_s_source_body_valid_inner(entry, state, &image)
@@ -29448,7 +29475,6 @@ cluster_pcm_lock_resource_x_quiet_pi_exact(int32 buffer_id, const ClusterPcmOwnS
 	const ClusterPcmResourceXBootstrapRound *round;
 	bool settled;
 	ClusterPcmResourceXMasterState *state;
-	ClusterPcmOwnSnapshot sealed;
 	struct GrdEntry *entry;
 	PcmEntryRef ref;
 	PcmEntryAcquireResult acquired;
@@ -29471,7 +29497,7 @@ cluster_pcm_lock_resource_x_quiet_pi_exact(int32 buffer_id, const ClusterPcmOwnS
 	settled = state != NULL && round->phase != RESOURCE_X_BOOTSTRAP_ROUND_EMPTY
 		&& round->delivery_target.buffer_id_plus_one == (uint32) buffer_id + 1
 		&& round->delivery_target.generation < native->generation
-		&& round->delivery_target.reservation_token < native->reservation_token
+		&& round->delivery_target.reservation_token <= native->reservation_token
 		&& pcm_resource_x_settled_requester_releasable_locked(entry, state);
 	empty.highest_attempt_floor = round->highest_attempt_floor;
 	empty.failed_attempt_floor = round->failed_attempt_floor;
@@ -29494,7 +29520,7 @@ cluster_pcm_lock_resource_x_quiet_pi_exact(int32 buffer_id, const ClusterPcmOwnS
 			goto done;
 		}
 		if (!pcm_resource_x_local_pi_only_locked(entry, state)
-			|| native->reservation_token <= state->pi_carrier.completed.reservation_token
+			|| native->reservation_token < state->pi_carrier.completed.reservation_token
 			|| !cluster_page_wal_binding_matches_v1(wal, BufTagGetRelFileLocator(&native->tag),
 				native->tag.forkNum, native->tag.blockNum, (Page) page))
 			goto done;
@@ -29507,10 +29533,7 @@ cluster_pcm_lock_resource_x_quiet_pi_exact(int32 buffer_id, const ClusterPcmOwnS
 			image_wal = local.last;
 		if (!cluster_page_wal_same_mutation_v1(wal, &image_wal))
 			goto done;
-		sealed = *native;
-		sealed.reservation_token = state->pi_carrier.completed.reservation_token;
-		valid = cluster_pcm_own_snapshot_equal_exact(&sealed, &state->pi_carrier.completed)
-			&& pcm_resource_x_resident_preserved_locked(entry, &sealed, page) == RESOURCE_X_APPLY_APPLIED;
+		valid = pcm_resource_x_resident_preserved_locked(entry, native, page) == RESOURCE_X_APPLY_APPLIED;
 	}
 done:
 	LWLockRelease(&entry->entry_lock.lock);

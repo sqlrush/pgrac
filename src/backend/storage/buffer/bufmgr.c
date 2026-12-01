@@ -16251,6 +16251,24 @@ cluster_pi_current_replaced_locked(BufferDesc *buf, uint32 state, bool quiet_cut
 		&& flags == PCM_OWN_FLAG_GRANT_PENDING && token != 0));
 }
 
+/* Both native observations must describe the same evictable PI shape. The
+ * resident WAL owner distinguishes truly empty history from a broken slot. */
+static ClusterPageWalCaptureResultV1
+cluster_pi_structural_discard_snapshot_locked(BufferDesc *buf, uint32 state,
+	bool *released_mirror, ClusterPageWalBindingV1 *pi)
+{
+	*released_mirror = cluster_bufmgr_pcm_x_retained_image_locked(buf, state);
+	if (!cluster_pi_physical_unfenced_locked(buf, state))
+		return CLUSTER_PAGE_WAL_INVARIANT_BROKEN;
+	if (*released_mirror) {
+		if (cluster_bufmgr_pcm_x_retained_image_reuse_blocked_locked(buf, state))
+			return CLUSTER_PAGE_WAL_INVARIANT_BROKEN;
+		return cluster_page_wal_resident_pi_snapshot_locked_v1(buf, pi);
+	}
+	return cluster_page_wal_pi_snapshot_locked_v1(buf, pi)
+		? CLUSTER_PAGE_WAL_CAPTURED : CLUSTER_PAGE_WAL_INVARIANT_BROKEN;
+}
+
 ClusterPiPhysicalResultV1
 cluster_bufmgr_discard_pi_at_structure_v2(const ClusterPageStructuralReceiptV2 *receipt)
 {
@@ -16265,7 +16283,8 @@ cluster_bufmgr_discard_pi_at_structure_v2(const ClusterPageStructuralReceiptV2 *
 	uint64 generation;
 	uint32 hash, state;
 	int id;
-	bool valid;
+	ClusterPageWalCaptureResultV1 captured;
+	bool released_mirror, still_released;
 	ClusterPiPhysicalResultV1 result = CLUSTER_PI_PHYSICAL_RETRY;
 
 	/* Whole-chain qualification also gates ABSENT/REPLACED. A missing old
@@ -16307,22 +16326,35 @@ cluster_bufmgr_discard_pi_at_structure_v2(const ClusterPageStructuralReceiptV2 *
 		return CLUSTER_PI_PHYSICAL_REPLACED;
 	}
 	generation = cluster_pcm_own_gen_get(id);
-	valid = BufferTagsEqual(&buf->tag, &tag) && cluster_pi_physical_unfenced_locked(buf, state)
-		&& cluster_page_wal_pi_snapshot_locked_v1(buf, &pi);
+	captured = BufferTagsEqual(&buf->tag, &tag)
+		? cluster_pi_structural_discard_snapshot_locked(buf, state, &released_mirror, &pi)
+		: CLUSTER_PAGE_WAL_INVARIANT_BROKEN;
+	if (captured == CLUSTER_PAGE_WAL_UNATTRIBUTED)
+		memcpy(mirror.data, BufHdrGetBlock(buf), BLCKSZ);
 	UnlockBufHdr(buf, state);
 	LWLockRelease(partition);
-	if (!valid || !cluster_page_structural_ancestor_v1(&receipt->terminal, &pi, receipt->plan))
+	/* A truly empty, unowned cache mirror is covered by the whole old
+	 * chain proved at entry. An attributed image has its own exact edge. */
+	if (captured != CLUSTER_PAGE_WAL_UNATTRIBUTED
+		&& (captured != CLUSTER_PAGE_WAL_CAPTURED
+			|| !cluster_page_structural_ancestor_v1(&receipt->terminal, &pi, receipt->plan)))
 		return result;
 
 	/* Reuse the native invalidation commit owner under its final mapping
 	 * and header locks. A concurrent same-tag install, pin or mutation must
 	 * preserve the replacement and leave retirement to a later exact cut. */
 	LWLockAcquire(partition, LW_EXCLUSIVE);
+	if (BufTableLookup(&tag, hash) != id) {
+		LWLockRelease(partition);
+		return result;
+	}
 	state = LockBufHdr(buf);
 	if (!BufferTagsEqual(&buf->tag, &tag) || cluster_pcm_own_gen_get(id) != generation
-		|| !cluster_pi_physical_unfenced_locked(buf, state)
-		|| !cluster_page_wal_pi_snapshot_locked_v1(buf, &reobserved)
-		|| memcmp(&pi, &reobserved, sizeof(pi)) != 0) {
+		|| cluster_pi_structural_discard_snapshot_locked(buf, state, &still_released, &reobserved) != captured
+		|| released_mirror != still_released
+		|| (captured == CLUSTER_PAGE_WAL_CAPTURED
+			? memcmp(&pi, &reobserved, sizeof(pi)) != 0
+			: memcmp(mirror.data, BufHdrGetBlock(buf), BLCKSZ) != 0)) {
 		UnlockBufHdr(buf, state);
 		LWLockRelease(partition);
 		return result;

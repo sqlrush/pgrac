@@ -23851,6 +23851,15 @@ UT_TEST(test_resident_first_grant_uses_reservation_token_after_slot_reuse)
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&base, page.data),
 				 RESOURCE_X_APPLY_APPLIED);
 
+	/* A released reservation on an otherwise unowned mapping keeps its bytes. */
+	base.reservation_token = 2;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&base, page.data),
+				 RESOURCE_X_APPLY_APPLIED);
+	base.semantic_buf_state = BM_VALID;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&base, page.data),
+				 RESOURCE_X_APPLY_INVALID);
+	base.semantic_buf_state = BM_TAG_VALID | BM_VALID;
+
 	base.generation = 0;
 	base.reservation_token = 1;
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&base, page.data),

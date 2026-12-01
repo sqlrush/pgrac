@@ -128,6 +128,40 @@ resident_refused(void)
 	UT_ASSERT_EQ(resident_aborts, 0); UT_ASSERT_EQ(wait_calls, 0);
 }
 
+static ClusterPcmLocalPiSnapshotV1 resident_capacity_pi;
+static void
+resident_capacity_start(ClusterBufmgrFirstFill *read, unsigned profile)
+{
+	ClusterPageWalBindingV1 wal = local_pi_setup(make_tag(850));
+	resident_start(&read->request, profile);
+	read->buf = &request_buf; read->base = request_base; read->token = request_token;
+	read->owner = CurrentResourceOwner; read->pending = read->resident = true;
+	read->backend_id = MyBackendId; read->backend_generation = MyProc->cluster_grd_generation;
+	cluster_enabled = cluster_shared_config = true; cluster_page_wal_shmem_init();
+	wal.identity.locator = BufTagGetRelFileLocator(&request_base.tag);
+	wal.identity.forknum = request_base.tag.forkNum; wal.identity.blockno = request_base.tag.blockNum;
+	wal.source.claim.identity.origin_node_id = cluster_node_id;
+	wal.source.claim.identity.origin_thread_id = cluster_node_id + 1;
+	wal.source.claim.identity.origin_owner_incarnation = cluster_qvotec_get_self_incarnation();
+	local_pi_writer = wal.source; local_pi_writer_ready = true;
+	UT_ASSERT(cluster_pcm_local_pi_record_first_v1(request_base.tag, &wal, &wal));
+	UT_ASSERT(cluster_pcm_local_pi_snapshot_v1(request_base.tag, &resident_capacity_pi));
+}
+
+static inline void
+resident_capacity_valid_page(ClusterBufmgrFirstFill *read, unsigned profile)
+{
+	resident_capacity_start(read, profile);
+	memset(disk_shared.data, 0, BLCKSZ);
+	((PageHeader)disk_shared.data)->pd_lower = SizeOfPageHeaderData;
+	((PageHeader)disk_shared.data)->pd_upper = BLCKSZ;
+	((PageHeader)disk_shared.data)->pd_special = BLCKSZ;
+	((PageHeader)disk_shared.data)->pd_pagesize_version = BLCKSZ | PG_PAGE_LAYOUT_VERSION;
+	PageXLogRecPtrSet(((PageHeader)disk_shared.data)->pd_lsn, resident_capacity_pi.last.record_end);
+	UT_ASSERT(PageSetLSNOrigin(disk_shared.data, cluster_node_id));
+	((PageHeader)disk_shared.data)->pd_block_scn = resident_capacity_pi.last.version.mutation_token;
+}
+
 UT_TEST(test_resident_current_and_PI_issue_once_and_passively_join)
 {
 	for (unsigned profile = 1; profile <= 2; profile++) {
@@ -453,25 +487,6 @@ UT_TEST(test_resident_disk_quiet_codec_never_authorizes_normal_disk_completion)
 	complete_idle();
 }
 
-static ClusterPcmLocalPiSnapshotV1 resident_capacity_pi;
-static void
-resident_capacity_start(ClusterBufmgrFirstFill *read, unsigned profile)
-{
-	ClusterPageWalBindingV1 wal = local_pi_setup(make_tag(850));
-	resident_start(&read->request, profile);
-	read->buf = &request_buf; read->base = request_base; read->token = request_token;
-	read->owner = CurrentResourceOwner; read->pending = read->resident = true;
-	read->backend_id = MyBackendId; read->backend_generation = MyProc->cluster_grd_generation;
-	cluster_enabled = cluster_shared_config = true; cluster_page_wal_shmem_init();
-	wal.identity.locator = BufTagGetRelFileLocator(&request_base.tag);
-	wal.identity.forknum = request_base.tag.forkNum; wal.identity.blockno = request_base.tag.blockNum;
-	wal.source.claim.identity.origin_node_id = cluster_node_id;
-	wal.source.claim.identity.origin_thread_id = cluster_node_id + 1;
-	wal.source.claim.identity.origin_owner_incarnation = cluster_qvotec_get_self_incarnation();
-	local_pi_writer = wal.source; local_pi_writer_ready = true;
-	UT_ASSERT(cluster_pcm_local_pi_record_first_v1(request_base.tag, &wal, &wal));
-	UT_ASSERT(cluster_pcm_local_pi_snapshot_v1(request_base.tag, &resident_capacity_pi));
-}
 static void
 resident_capacity_retire(void)
 {
@@ -565,20 +580,6 @@ UT_TEST(test_resident_PI_DATA_progress_allows_fresh_reservation_one_REQUEST)
 	UT_ASSERT_EQ(cluster_gcs_block_first_fill_wait(&read.request), RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT_EQ(ordinary_sends, 1); resident_unchanged_bytes();
 	cluster_gcs_block_first_fill_end(&read.request); complete_idle();
-}
-
-static void
-resident_capacity_valid_page(ClusterBufmgrFirstFill *read, unsigned profile)
-{
-	resident_capacity_start(read, profile);
-	memset(disk_shared.data, 0, BLCKSZ);
-	((PageHeader)disk_shared.data)->pd_lower = SizeOfPageHeaderData;
-	((PageHeader)disk_shared.data)->pd_upper = BLCKSZ;
-	((PageHeader)disk_shared.data)->pd_special = BLCKSZ;
-	((PageHeader)disk_shared.data)->pd_pagesize_version = BLCKSZ | PG_PAGE_LAYOUT_VERSION;
-	PageXLogRecPtrSet(((PageHeader)disk_shared.data)->pd_lsn, resident_capacity_pi.last.record_end);
-	UT_ASSERT(PageSetLSNOrigin(disk_shared.data, cluster_node_id));
-	((PageHeader)disk_shared.data)->pd_block_scn = resident_capacity_pi.last.version.mutation_token;
 }
 
 UT_TEST(test_resident_PI_valid_local_body_precedes_the_only_REQUEST)
