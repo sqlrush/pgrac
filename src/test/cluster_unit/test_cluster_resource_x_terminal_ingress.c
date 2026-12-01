@@ -2534,7 +2534,7 @@ UT_TEST(test_actual_eviction_hard_refusal_and_capacity_have_distinct_retry_cause
 {
 	int leg;
 
-	for (leg = 0; leg < 5; leg++) {
+	for (leg = 0; leg < 6; leg++) {
 		ResourceXTargetEvictionPlan plan;
 		bool retry_pending = true;
 		ResourceXApplyResult result;
@@ -2550,11 +2550,22 @@ UT_TEST(test_actual_eviction_hard_refusal_and_capacity_have_distinct_retry_cause
 			evict_commit_result = RESOURCE_X_APPLY_BAD_STATE;
 		if (leg == 4)
 			evict_queue_full = true;
+		if (leg == 5)
+			evict_commit_result = RESOURCE_X_APPLY_LOCAL_WAIT;
 		result = cluster_gcs_resource_x_target_evict_publish_exact(&plan, &retry_pending);
 		UT_ASSERT(result != RESOURCE_X_APPLY_APPLIED && result != RESOURCE_X_APPLY_DUPLICATE);
-		UT_ASSERT(retry_pending == (leg == 4));
+		UT_ASSERT(retry_pending == (leg == 4 || leg == 5));
 		UT_ASSERT(plan.prepared);
-		UT_ASSERT_EQ(evict_enqueues, leg == 3 ? 1 : 0);
+		UT_ASSERT_EQ(evict_enqueues, leg == 3 || leg == 5 ? 1 : 0);
+		if (leg == 5) {
+			UT_ASSERT_EQ(result, RESOURCE_X_APPLY_BAD_STATE);
+			UT_ASSERT(plan.release_admitted);
+			evict_commit_result = RESOURCE_X_APPLY_APPLIED;
+			UT_ASSERT_EQ(cluster_gcs_resource_x_target_evict_publish_exact(&plan, &retry_pending),
+						 RESOURCE_X_APPLY_APPLIED);
+			UT_ASSERT(!retry_pending && !plan.prepared);
+			UT_ASSERT_EQ(evict_enqueues, 1);
+		}
 	}
 	eviction_admission_closed = false;
 	terminal_identity_conflict = 0;

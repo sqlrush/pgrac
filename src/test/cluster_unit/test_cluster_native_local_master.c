@@ -8,6 +8,7 @@
 static PublishFixture lm_master;
 static int lm_mode;
 static ResourceXIntentSlot lm_notice_slot, lm_grant_slot;
+static bool (*lm_before_pick)(const ResourceXDecodedFrame *);
 static bool lm_admit(const ResourceXDecodedFrame *request)
 {
 	ClusterICEnvelope env = {0}; ResourceXMasterSnapshot snapshot;
@@ -18,6 +19,8 @@ static bool lm_admit(const ResourceXDecodedFrame *request)
 	env.msg_type = RESOURCE_X_MSG_ASSERT_X; env.epoch = 17;
 	env.source_node_id = env.dest_node_id = 0; env.payload_length = request->payload_bytes;
 	NM_REQUIRE(gcs_block_resource_x_bootstrapped_assert_ingress(&env, request, 1, &snapshot) == RESOURCE_X_APPLY_APPLIED);
+	if (lm_before_pick != NULL)
+		NM_REQUIRE(lm_before_pick(request));
 	lm_master.work = bootstrap_next_work();
 	NM_REQUIRE(acquire_canonical_resume(&lm_master.work) == RESOURCE_X_APPLY_APPLIED);
 	lm_master.plan = decision_plan_read(&lm_master.work);
@@ -313,7 +316,7 @@ lm_x_directory_or_evict(unsigned probe)
 	struct StopPcmEntryLayout *entry = request_entry();
 	ClusterPcmResourceXBootstrapRound *round = &entry->resource_x_bootstrap_round;
 	ClusterPcmResourceXBootstrapRound saved = *round;
-	volatile bool caught = false;
+	ResourceXApplyResult result;
 
 	if (probe == 3) {
 		ResourceXDecodedFrame release;
@@ -363,29 +366,25 @@ lm_x_directory_or_evict(unsigned probe)
 	LWLockAcquire(&entry->entry_lock.lock, LW_EXCLUSIVE);
 	if (probe == 2)
 		round->delivery_target.flags = PCM_OWN_FLAG_GRANT_PENDING;
-	fake_error_use_pg_exception_stack = true;
-	PG_TRY();
-	{
-		cluster_pcm_transition_apply((struct GrdEntry *)entry,
-			probe == 1 ? PCM_TRANS_X_TO_N_DOWNGRADE : PCM_TRANS_X_TO_S_DOWNGRADE, cluster_node_id);
-	}
-	PG_CATCH();
-	{
-		caught = true;
-	}
-	PG_END_TRY();
-	fake_error_use_pg_exception_stack = false;
+	result = cluster_pcm_transition_apply((struct GrdEntry *)entry,
+		probe == 5 ? PCM_TRANS_X_TO_N_RELEASE :
+		probe == 1 ? PCM_TRANS_X_TO_N_DOWNGRADE : PCM_TRANS_X_TO_S_DOWNGRADE, cluster_node_id);
 	LWLockRelease(&entry->entry_lock.lock);
-	UT_ASSERT_EQ(caught, probe == 2);
-	UT_ASSERT_EQ(pg_atomic_read_u32(&entry->master_state),
-		probe == 2 ? saved.request.target_mode : (probe == 1 ? PCM_STATE_N : PCM_STATE_S));
-	if (probe != 2)
-		UT_ASSERT(memcmp(round, &saved, sizeof(saved)) == 0);
+	if (probe == 2 || probe == 5) {
+		UT_ASSERT_EQ(result, probe == 2 ? RESOURCE_X_APPLY_RECOVERY_BLOCKED : RESOURCE_X_APPLY_LOCAL_WAIT);
+		UT_ASSERT_EQ(pg_atomic_read_u32(&entry->master_state), PCM_STATE_X);
+		if (probe == 2)
+			saved.delivery_target.flags = PCM_OWN_FLAG_GRANT_PENDING;
+	} else {
+		UT_ASSERT_EQ(result, RESOURCE_X_APPLY_APPLIED);
+		UT_ASSERT_EQ(pg_atomic_read_u32(&entry->master_state), probe == 1 ? PCM_STATE_N : PCM_STATE_S);
+	}
+	UT_ASSERT(memcmp(round, &saved, sizeof(saved)) == 0);
 }
 
 UT_TEST(test_local_master_settled_X_directory_downgrades_and_clean_eviction)
 {
-	for (unsigned probe = 0; probe < 5; probe++) {
+	for (unsigned probe = 0; probe < 6; probe++) {
 		UT_ASSERT(lm_writer(0, false));
 		lm_x_directory_or_evict(probe);
 	}

@@ -12141,7 +12141,7 @@ clean-native-local-holders:
 TESTS += test_cluster_native_local_source
 all: test_cluster_native_local_source
 test_cluster_native_local_source: test_cluster_native_local_source.c \
-		test_cluster_native_remote_x test_cluster_native_local_master \
+		test_cluster_native_remote_x test_cluster_native_local_master test_cluster_native_resident_lock_fixture.inc \
 		test_cluster_native_remote_x_fixture.inc test_cluster_native_local_master_read_fixture.inc
 	$(CC) $(CFLAGS) $(CPPFLAGS) \
 		-DGCS_BLOCK_SOURCE_PATH='"$(top_srcdir)/src/backend/cluster/cluster_gcs_block.c"' \

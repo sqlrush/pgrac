@@ -64,10 +64,21 @@ static bool nc_holder_start(HolderFixture *f, const ResourceXDecodedFrame *reque
 	if (mode == PCM_STATE_X) ((PageHeader)disk_shared.data)->pd_checksum ^= UINT16_MAX;
 	return true;
 }
+static bool (*nc_interleave_request)(int, HolderFixture *);
+static bool nc_master_consumed(int fd, PublishFixture *f)
+{
+	ResourceXDecodedFrame consumed;
+
+	NM_REQUIRE(nc_decode(f->state->grant_intent.payload, RESOURCE_X_MSG_SETTLEMENT_OR_RELEASE,
+		RESOURCE_X_SOURCE_COMPLETE_V11_BYTES, &consumed));
+	NM_REQUIRE(nm_send(fd, RESOURCE_X_MSG_SETTLEMENT_OR_RELEASE, &consumed));
+	NM_REQUIRE(nm_master_callback(&f->state->grant_intent.slot, true));
+	return true;
+}
 static bool nc_master_service(int fd, int mode, bool existing_current)
 {
 	HolderFixture f = {0}; PcmState source = mode == 0 ? PCM_STATE_S : PCM_STATE_X;
-	ResourceXDecodedFrame request, image, ack, done, release, retired, consumed;
+	ResourceXDecodedFrame request, image, ack, done, release, retired;
 	ResourceXIntentSlot image_send, master_release, holder_retired;
 	ResourceXMasterSnapshot snapshot; ClusterICEnvelope env = {0};
 	ResourceXSourceDrainWork next;
@@ -93,7 +104,7 @@ static bool nc_master_service(int fd, int mode, bool existing_current)
 	NM_REQUIRE(cluster_pcm_lock_resource_x_source_drain_complete_exact(&f.work, RESOURCE_X_APPLY_APPLIED) == RESOURCE_X_APPLY_APPLIED);
 	NM_REQUIRE(cluster_pcm_lock_resource_x_holder_image_exact(&f.block.common.logical_assertion, &image) == RESOURCE_X_APPLY_APPLIED);
 	NM_REQUIRE(cluster_pcm_lock_resource_x_holder_status_exact(&f.block.common.logical_assertion, &ack) == RESOURCE_X_APPLY_APPLIED);
-	UT_ASSERT_EQ(request_buf.pcm_state, PCM_STATE_S);
+	UT_ASSERT_EQ(request_buf.pcm_state, request.common.target_mode == PCM_STATE_X ? PCM_STATE_N : PCM_STATE_S);
 	UT_ASSERT_EQ(cluster_pcm_own_gen_get(0), existing_current ? request_base.generation : source == PCM_STATE_S ? 901 : 902);
 	UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0);
 	UT_ASSERT(memcmp(image.body.acquire_image.original_image.page_bytes, disk_shared.data, BLCKSZ) == 0);
@@ -131,11 +142,10 @@ static bool nc_master_service(int fd, int mode, bool existing_current)
 	NM_REQUIRE(cluster_pcm_lock_resource_x_source_settlement_ack_exact(&retired, 0, &snapshot) == RESOURCE_X_APPLY_APPLIED);
 	NM_REQUIRE(cluster_pcm_lock_resource_x_acquire_done_resume_exact(&f.master.work) == RESOURCE_X_APPLY_LOCAL_WAIT);
 	NM_REQUIRE(nc_callback(&master_release)); NM_REQUIRE(nc_callback(&holder_retired));
+	if (nc_interleave_request != NULL)
+		return nc_interleave_request(fd, &f);
 	NM_REQUIRE(cluster_pcm_lock_resource_x_acquire_done_resume_exact(&f.master.work) == RESOURCE_X_APPLY_APPLIED);
-	NM_REQUIRE(nc_decode(f.master.state->grant_intent.payload, RESOURCE_X_MSG_SETTLEMENT_OR_RELEASE,
-		RESOURCE_X_SOURCE_COMPLETE_V11_BYTES, &consumed));
-	NM_REQUIRE(nm_send(fd, RESOURCE_X_MSG_SETTLEMENT_OR_RELEASE, &consumed));
-	NM_REQUIRE(nm_master_callback(&f.master.state->grant_intent.slot, true));
+	NM_REQUIRE(nc_master_consumed(fd, &f.master));
 	UT_ASSERT_EQ(f.master.state->deferred_settlement.present, 0);
 	UT_ASSERT_EQ(f.master.state->requests[request.common.logical_assertion.requester_node].phase, RESOURCE_X_MASTER_NONE);
 	UT_ASSERT_EQ(f.master.state->holder_image.valid, 0); UT_ASSERT_EQ(f.master.state->holder_status.valid, 0);

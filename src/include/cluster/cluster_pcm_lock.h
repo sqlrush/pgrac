@@ -2659,7 +2659,7 @@ extern void cluster_pcm_grd_init(void);
  *	  fail-closed ereport(ERRCODE_FEATURE_NOT_SUPPORTED) (HC60).
  * ============================================================ */
 extern bool cluster_pcm_transition_legal(PcmState from, PcmState to, PcmLockTransition trans);
-extern void cluster_pcm_transition_apply(struct GrdEntry *entry, PcmLockTransition trans,
+extern ResourceXApplyResult cluster_pcm_transition_apply(struct GrdEntry *entry, PcmLockTransition trans,
 										 int holder_node_id);
 extern PcmGcsTransitionApplyResult
 cluster_pcm_lock_apply_gcs_transition_result(BufferTag tag, PcmLockTransition trans,

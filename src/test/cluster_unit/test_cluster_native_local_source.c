@@ -4,8 +4,16 @@
  * Author: SqlRush <sqlrush@gmail.com> */
 #include "test_cluster_native_remote_x_fixture.inc"
 #include "test_cluster_native_local_master_read_fixture.inc"
+#define cluster_gcs_block_resource_x_local_s_barrier_active(tag) \
+	(cluster_pcm_lock_resource_x_s_barrier_active(&(tag)) || \
+	 cluster_pcm_lock_resource_x_requester_s_barrier_active_exact(&(tag)))
+#define NATIVE_RESIDENT_LOCK_REUSE_FIXTURE
+#include "test_cluster_native_resident_lock_fixture.inc"
+#undef NATIVE_RESIDENT_LOCK_REUSE_FIXTURE
+#undef cluster_gcs_block_resource_x_local_s_barrier_active
 
 static int ls_fd, ls_mode;
+static int ls_peer = 1;
 static ResourceXDecodedFrame ls_ack;
 static unsigned ls_frames;
 
@@ -13,7 +21,7 @@ static bool ls_holder_ack(void)
 {
 	ResourceXMasterSnapshot snapshot;
 	auth_peer_boot = 101;
-	NM_REQUIRE(cluster_pcm_lock_resource_x_blocked_to_n_exact(&ls_ack, 1, &snapshot)
+	NM_REQUIRE(cluster_pcm_lock_resource_x_blocked_to_n_exact(&ls_ack, ls_peer, &snapshot)
 		== RESOURCE_X_APPLY_APPLIED);
 	return true;
 }
@@ -28,19 +36,19 @@ static bool ls_deliver_actual(void)
 	NM_REQUIRE(lm_wire(RESOURCE_X_MSG_ASSERT_X, &nc_request, &decoded));
 	cluster_lms_outbound_resource_x_send_complete(&ticket, true);
 	auth_peer_boot = 31; NM_REQUIRE(lm_admit(&decoded));
-	block = publish_decode(lm_master.state->block_intents[1].payload, true);
+	block = publish_decode(lm_master.state->block_intents[ls_peer].payload, true);
 	UT_ASSERT_EQ(block.body.acquire_decision.source_kind, RESOURCE_X_ACQUIRE_SOURCE_REMOTE_CURRENT);
-	UT_ASSERT_EQ(block.body.acquire_decision.source_node, 1);
+	UT_ASSERT_EQ(block.body.acquire_decision.source_node, ls_peer);
 	UT_ASSERT_EQ(block.body.acquire_decision.directory_mode, nt_source_mode);
 	UT_ASSERT_EQ(block.body.acquire_decision.required_holders_bitmap,
-		nt_target_mode == PCM_STATE_X || nt_source_mode == PCM_STATE_X ? 2 : 0);
-	NM_REQUIRE(nc_stage(&lm_master.state->block_intents[1].slot, &staged));
+		nt_target_mode == PCM_STATE_X || nt_source_mode == PCM_STATE_X ? (1u << ls_peer) : 0);
+	NM_REQUIRE(nc_stage(&lm_master.state->block_intents[ls_peer].slot, &staged));
 	NM_REQUIRE(nm_send(ls_fd, RESOURCE_X_MSG_BLOCK_TO_N, &block)); ls_frames++;
 	NM_REQUIRE(nc_callback(&staged));
 	NM_REQUIRE(nm_receive(ls_fd, RESOURCE_X_MSG_IMAGE_OR_GRANT, &nc_image)); ls_frames++;
 	prepared_episode = nc_request.body.acquire_intent;
 	input_observation = ordinary_active->observation;
-	env.msg_type = RESOURCE_X_MSG_IMAGE_OR_GRANT; env.source_node_id = 1; env.dest_node_id = 0;
+	env.msg_type = RESOURCE_X_MSG_IMAGE_OR_GRANT; env.source_node_id = ls_peer; env.dest_node_id = 0;
 	env.epoch = 17; env.payload_length = nc_image.payload_bytes; auth_peer_boot = 101;
 	NM_REQUIRE(gcs_block_resource_x_requester_join_ingress(&env, &nc_image, 61, &joined)
 		== RESOURCE_X_APPLY_APPLIED);
@@ -92,7 +100,7 @@ static bool ls_settle(void)
 	NM_REQUIRE(nm_send(ls_fd, RESOURCE_X_MSG_BLOCK_TO_N, &release)); ls_frames++;
 	NM_REQUIRE(nm_receive(ls_fd, RESOURCE_X_MSG_BLOCKED_TO_N, &retired)); ls_frames++;
 	auth_peer_boot = 101;
-	NM_REQUIRE(cluster_pcm_lock_resource_x_source_settlement_ack_exact(&retired, 1, &snapshot)
+	NM_REQUIRE(cluster_pcm_lock_resource_x_source_settlement_ack_exact(&retired, ls_peer, &snapshot)
 		== RESOURCE_X_APPLY_APPLIED);
 	/* A received retirement ACK cannot discard our in-flight physical send. */
 	NM_REQUIRE(cluster_pcm_lock_resource_x_acquire_done_resume_exact(&lm_master.work)
@@ -117,7 +125,7 @@ static bool ls_settle(void)
 	UT_ASSERT_EQ(request_entry()->resource_x_bootstrap_round.has_acquire_intent,
 		nt_target_mode == PCM_STATE_S ? 0 : 1);
 	UT_ASSERT_EQ(pg_atomic_read_u32(&((struct StopPcmEntryLayout *)fake_pcm_entries.data[0])->s_holders_bitmap),
-		nt_target_mode == PCM_STATE_S ? 3 : 0);
+		nt_target_mode == PCM_STATE_S ? (1u | (1u << ls_peer)) : 0);
 	UT_ASSERT_EQ(((struct StopPcmEntryLayout *)fake_pcm_entries.data[0])->x_holder_node,
 		nt_target_mode == PCM_STATE_X ? 0 : -1);
 	return !ut_current_failed;
@@ -367,9 +375,196 @@ UT_TEST(test_control_settled_first_fill_s_source) { UT_ASSERT(control_settled_ho
 UT_TEST(test_control_settled_resident_s_status) { UT_ASSERT(control_settled_holder(true, false)); }
 UT_TEST(test_control_settled_resident_s_source) { UT_ASSERT(control_settled_holder(true, true)); }
 
+/* M0 is H0 for the earlier X. Its native revocation has finished, while its
+ * directory still names H0 and the head is awaiting the original DONE resume. */
+static PublishFixture *ls_old_head;
+static bool ls_ordinary_reader;
+static bool ls_bad_session;
+static unsigned ls_barrier_releases;
+
+/* Ordinary SHARE waits at the original local barrier. The earlier owner
+ * retires before that caller can reserve and send its one REQUEST. */
+static void
+ls_retire_on_reader_wait(void)
+{
+	rl_on_wait = NULL;
+	UT_ASSERT_EQ(request_shared.rings[1].count, 0);
+	UT_ASSERT_EQ(ordinary_sends, 0);
+	UT_ASSERT(cluster_pcm_lock_resource_x_s_barrier_active(&request_buf.tag));
+	if (cluster_pcm_lock_resource_x_acquire_done_resume_exact(&ls_old_head->work) != RESOURCE_X_APPLY_APPLIED ||
+		!nc_master_consumed(ls_fd, ls_old_head)) pg_re_throw();
+	ls_barrier_releases++;
+}
+
+/* Exercise the full E/owner directly at the production resident-read boundary
+ * in addition to the ordinary caller's earlier starvation barrier. */
+static bool
+ls_issued_resident_read(void)
+{
+	ClusterGcsFirstFill request;
+	ClusterPcmOwnSnapshot base;
+	ClusterPcmGrantBeginWaitReason reason;
+	ResourceXDecodedFrame grant, image;
+	ResourceXRequesterJoinSnapshot joined;
+	ResourceXDeliveryClaim claim;
+	uint64 token;
+	bool covered;
+
+	NM_REQUIRE(cluster_pcm_own_begin_grant_reservation(&request_buf, PCM_LOCK_MODE_S,
+		&base, &token, &covered, &reason) == CLUSTER_PCM_OWN_OK && !covered);
+	NM_REQUIRE(rl_begin(&request_buf, &base, token, &request) == RESOURCE_X_APPLY_APPLIED);
+	NM_REQUIRE(cluster_gcs_block_first_fill_wait(&request) == RESOURCE_X_APPLY_APPLIED);
+	NM_REQUIRE(cluster_bufmgr_pcm_own_acquire_claim_exact(&request_buf, &base, token,
+		RESOURCE_X_ACQUIRE_RESIDENT, &request.admission, &request.observation,
+		&grant, &image, &joined, &claim) == RESOURCE_X_APPLY_APPLIED);
+	NM_REQUIRE(cluster_bufmgr_pcm_own_acquire_stage_begin_exact(&request_buf, &base, token,
+		RESOURCE_X_ACQUIRE_RESIDENT, &request.admission, &claim, &claim) == RESOURCE_X_APPLY_APPLIED);
+	NM_REQUIRE(cluster_bufmgr_pcm_own_acquire_fill_resident_exact(&request_buf, &base,
+		&request.episode, &request.admission, &claim) == RESOURCE_X_APPLY_APPLIED);
+	return true;
+}
+
+
+static bool
+ls_resume_old(const ResourceXDecodedFrame *fresh)
+{
+	ClusterPcmResourceXMasterState *state = ls_old_head->state;
+	ClusterPcmResourceXBootstrapRound *round = &request_entry()->resource_x_bootstrap_round;
+	ClusterPcmResourceXBootstrapRound before = *round;
+	int old = ls_old_head->work.request.logical_assertion.requester_node;
+	ResourceXApplyResult result;
+
+	NM_REQUIRE(cluster_node_id == 0 && old == ls_peer && old == 3 && fresh->common.logical_assertion.requester_node == 0);
+	NM_REQUIRE(ls_old_head->work.request.assertion_sequence == 986 && fresh->common.assertion_sequence == 1592);
+	NM_REQUIRE(state->requests[old].phase == RESOURCE_X_MASTER_WAIT_PROOF);
+	NM_REQUIRE(state->bootstrap_priority[0].enqueue_order > ls_old_head->work.enqueue_order);
+	NM_REQUIRE(state->bootstrap_priority[0].has_acquire_intent);
+	NM_REQUIRE(round->request.assertion_sequence == fresh->common.assertion_sequence);
+	NM_REQUIRE(round->phase == 1 /* REQUEST_DISPATCHED */ && round->has_acquire_intent);
+	NM_REQUIRE(memcmp(&round->acquire_intent, &fresh->body.acquire_intent, sizeof(round->acquire_intent)) == 0);
+	NM_REQUIRE(round->delivery_target.buffer_id_plus_one == 0 && !round->resident_s_authorized);
+	NM_REQUIRE(request_buf.pcm_state == PCM_STATE_N && request_entry()->x_holder_node == 0);
+	printf("# before old DONE resume head=%d/" UINT64_FORMAT " order=" UINT64_FORMAT
+		" requester=0/" UINT64_FORMAT " order=" UINT64_FORMAT " target=%u retained=%u delivery=%u\n",
+		old, ls_old_head->work.request.assertion_sequence, ls_old_head->work.enqueue_order,
+		round->request.assertion_sequence, state->bootstrap_priority[0].enqueue_order,
+		fresh->common.target_mode, round->has_acquire_intent, round->delivery_target.buffer_id_plus_one);
+	if (ls_bad_session) {
+		/* Preserve the real message and canonical history. Only the inspected
+		 * local binding is damaged; its independent session copy disagrees. */
+		uint64 transition = pg_atomic_read_u64(&request_entry()->transition_count_local);
+		round->master_session_incarnation++;
+		NM_REQUIRE(cluster_pcm_lock_resource_x_acquire_done_resume_exact(&ls_old_head->work)
+			== RESOURCE_X_APPLY_RECOVERY_BLOCKED);
+		NM_REQUIRE(state->requests[old].phase == RESOURCE_X_MASTER_WAIT_PROOF);
+		NM_REQUIRE(state->deferred_settlement.present == 4);
+		NM_REQUIRE(request_entry()->x_holder_node == 0 && request_buf.pcm_state == PCM_STATE_N);
+		NM_REQUIRE(pg_atomic_read_u64(&request_entry()->transition_count_local) == transition);
+		round->master_session_incarnation--;
+		NM_REQUIRE(memcmp(&before, round, sizeof(before)) == 0);
+		printf("# stale local session refused; original DONE and both requests retained\n");
+	}
+	fake_capture_round_log = true;
+	fake_error_use_pg_exception_stack = true;
+	result = cluster_pcm_lock_resource_x_acquire_done_resume_exact(&ls_old_head->work);
+	fake_error_use_pg_exception_stack = false;
+	NM_REQUIRE(result == RESOURCE_X_APPLY_APPLIED);
+	NM_REQUIRE(memcmp(&before, round, sizeof(before)) == 0);
+	NM_REQUIRE(state->requests[old].phase == RESOURCE_X_MASTER_NONE && request_entry()->x_holder_node == old);
+	NM_REQUIRE(nc_master_consumed(ls_fd, ls_old_head));
+	return true;
+}
+
+static bool
+ls_interleave(int fd, HolderFixture *f)
+{
+	ClusterPcmXWriterLedgerEntry *writer = NULL;
+	uint64 generation = cluster_pcm_own_gen_get(0);
+
+	/* This fixture seeds the incumbent GRD authority at attempt 41.
+	 * Give the real local REQUEST allocator its later captured floor. */
+	request_entry()->resource_x_bootstrap_round.highest_attempt_floor = 1591;
+	ls_old_head = &f->master;
+	lm_before_pick = ls_ordinary_reader ? NULL : ls_resume_old;
+	ls_fd = fd; ls_mode = 0; ls_frames = 0;
+	ordinary_connection = ready_connection_generation = 1;
+	nc_source_node = ls_peer; nc_source_boot = 101;
+	auth_observation_hook = nc_auth_peer; ordinary_delivery_transport = ls_deliver;
+	ordinary_active = NULL; ordinary_sends = 0;
+	MyBackendType = B_BACKEND; cluster_enabled = cluster_shared_config = cluster_gcs_block_local_cache = true;
+	ut_master_session = auth_peer_boot = 31;
+	if (ls_ordinary_reader) {
+		ls_barrier_releases = 0;
+		rl_waits = 0; rl_on_wait = ls_retire_on_reader_wait;
+		NM_REQUIRE(rl_run(NULL)); rl_actual_unlock(&request_buf);
+		NM_REQUIRE(ls_barrier_releases == 1);
+	} else if (nt_target_mode == PCM_STATE_S) {
+		NM_REQUIRE(ls_issued_resident_read());
+	} else {
+		writer = rx_prepare(NULL);
+		NM_REQUIRE(writer != NULL);
+		NM_REQUIRE(xt_use_writer(writer, false));
+	}
+	NM_REQUIRE(request_buf.pcm_state == nt_target_mode);
+	NM_REQUIRE(cluster_pcm_own_gen_get(0) == generation + 1);
+	NM_REQUIRE(ordinary_sends == 1 && disk_reads == 0);
+	NM_REQUIRE(lm_master.work.enqueue_order > f->master.work.enqueue_order);
+	NM_REQUIRE(ls_settle());
+	NM_REQUIRE(cluster_pcm_own_gen_get(0) == generation + 1);
+	NM_REQUIRE(lm_master.state->requests[0].phase == RESOURCE_X_MASTER_NONE);
+	printf("# ordered local install target=%u requests=%u generation=" UINT64_FORMAT "->" UINT64_FORMAT "\n",
+		nt_target_mode, ordinary_sends, generation, cluster_pcm_own_gen_get(0));
+	return !ut_current_failed;
+}
+
+static bool ls_master_then_requester(int fd, int target)
+{
+	ls_peer = 3; nt_source_mode = PCM_STATE_X; nt_target_mode = target;
+	nc_interleave_request = ls_interleave;
+	return nc_master_service(fd, 1, false);
+}
+static bool ls_writer_then_holder(int fd, int target)
+{
+	ResourceXDecodedFrame block;
+	/* Seed only the cold fixture's sequence history. The real caller must
+	 * allocate E 986, put it in the ring and let the real peer settle it. */
+	rx_writer_start(1, 4); cluster_node_id = 3;
+	NM_REQUIRE(cluster_pcm_lock_set_pending_x(request_buf.tag, 3, 1) == PCM_PENDING_X_RESERVE_OK);
+	NM_REQUIRE(cluster_pcm_lock_clear_pending_x_if(request_buf.tag, 3));
+	NM_REQUIRE(request_entry() != NULL);
+	request_entry()->resource_x_bootstrap_round.highest_attempt_floor = 985;
+	NM_REQUIRE(xt_requester_started(fd, fd, 0, 0, 31));
+	NM_REQUIRE(ordinary_sends == 1 && complete_broadcasts == 1);
+	nt_source_mode = PCM_STATE_X; nt_target_mode = target;
+	nt_holder_node = 3; nt_requester_node = 0; nt_keep_seed_bytes = true;
+	MyBackendType = B_LMS;
+	NM_REQUIRE(nt_queue_forward(fd, &block));
+	return nt_service_forward(fd, fd, 0, block);
+}
+UT_TEST(test_master_holder_old_DONE_refuses_inconsistent_session_before_mutation)
+{
+	ls_bad_session = true;
+	nm_run_roles(PCM_STATE_X, ls_master_then_requester, ls_writer_then_holder);
+	ls_bad_session = false;
+}
+UT_TEST(test_master_holder_old_DONE_releases_ordinary_S_barrier)
+{
+	ls_ordinary_reader = true;
+	nm_run_roles(PCM_STATE_S, ls_master_then_requester, ls_writer_then_holder);
+	ls_ordinary_reader = false;
+}
+UT_TEST(test_master_holder_old_DONE_preserves_queued_resident_S)
+{ nm_run_roles(PCM_STATE_S, ls_master_then_requester, ls_writer_then_holder); }
+UT_TEST(test_master_holder_old_DONE_preserves_queued_resident_X)
+{ nm_run_roles(PCM_STATE_X, ls_master_then_requester, ls_writer_then_holder); }
+
 int main(void)
 {
-	UT_PLAN(24);
+	UT_PLAN(28);
+	UT_RUN(test_master_holder_old_DONE_refuses_inconsistent_session_before_mutation);
+	UT_RUN(test_master_holder_old_DONE_releases_ordinary_S_barrier);
+	UT_RUN(test_master_holder_old_DONE_preserves_queued_resident_S);
+	UT_RUN(test_master_holder_old_DONE_preserves_queued_resident_X);
 	UT_RUN(test_control_settled_first_fill_s_status);
 	UT_RUN(test_control_settled_first_fill_s_source);
 	UT_RUN(test_control_settled_resident_s_status);

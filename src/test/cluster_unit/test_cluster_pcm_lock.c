@@ -5685,7 +5685,8 @@ UT_TEST(test_resource_x_bootstrap_round_fans_in_and_retries_same_attempt)
 {
 	BufferTag tag = make_tag(151);
 	ResourceXAssertion assertion;
-	ResourceXDecodedFrame first_dispatch;
+	ResourceXDecodedFrame first_dispatch, release;
+	ResourceXLocalOwnerHandle eviction;
 	ResourceXDecodedFrame retry_dispatch;
 	ResourceXDecodedFrame ack;
 	ResourceXDecodedFrame first_assertion;
@@ -5833,7 +5834,15 @@ UT_TEST(test_resource_x_bootstrap_round_fans_in_and_retries_same_attempt)
 	/* Losing node X clears only the joinable binding.  The next acquisition
 	 * advances past the retained/retired floor.  A mismatching follower cannot
 	 * clear that request, even if it presents the mismatch repeatedly. */
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_target_evict_prepare_exact(&tag, 0, 17, 31, 77,
+		91, 13, 81, 7, &release, &eviction), RESOURCE_X_APPLY_APPLIED);
 	cluster_pcm_lock_release(tag);
+	/* The tag-only physical release supplies no requester identity. The old
+	 * record remains under EVICTING until its exact release consumes it. */
+	UT_ASSERT(cluster_pcm_lock_resource_x_bootstrap_round_cover_matches_exact(&expected_ref, 31, 77, 91));
+	UT_ASSERT(!cluster_pcm_lock_resource_x_bootstrap_round_cover_matches_exact(&expected_ref, 31, 77, 92));
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_target_evict_commit_exact(&release, 0, 77, 91, &eviction),
+				 RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT(!cluster_pcm_lock_resource_x_bootstrap_round_cover_matches_exact(&expected_ref, 31,
 																			   77, 91));
 	action = cluster_pcm_lock_resource_x_bootstrap_round_step_exact(
@@ -6982,6 +6991,21 @@ UT_TEST(test_resource_x_failed_caller_cannot_join_later_head)
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_accept_ack_exact(&ack, 0, 62, 77, 1051,
 																			  &dispatch),
 				 RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED);
+	/* An absent failure witness cannot retire that head. Restore the exact old
+	 * witness before the ordinary rearm and its independent new caller. */
+	{
+		struct StopPcmEntryLayout *entry = hash_search((HTAB *)&fake_pcm_htab_token, &tag, HASH_FIND, NULL);
+		ClusterPcmResourceXBootstrapRound before;
+		if (entry == NULL) { UT_ASSERT(false); return; }
+		UT_ASSERT_EQ(entry->resource_x_bootstrap_round.failed_attempt_floor, first.common.assertion_sequence);
+		before = entry->resource_x_bootstrap_round;
+		entry->resource_x_bootstrap_round.failed_attempt_floor = 0;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_step_exact(&assertion, 0,
+			17, 31, 77, 51, 61, 4000, 900, 1052, 50, false, 0, &dispatch, &terminal),
+			RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED);
+		UT_ASSERT_EQ(entry->resource_x_bootstrap_round.request.assertion_sequence, first.common.assertion_sequence);
+		entry->resource_x_bootstrap_round = before;
+	}
 	/* The existing exact empty-binding recovery permits a different caller
 	 * to create attempt2. The failed caller must not inherit that request. */
 	UT_ASSERT_EQ(
@@ -7111,6 +7135,42 @@ UT_TEST(test_resource_x_dispatch_observation_projects_existing_claim_without_mut
 			UT_ASSERT_EQ(memcmp(entries_before, &fake_pcm_entries, sizeof(entries_before)), 0);
 		}
 	}
+}
+
+UT_TEST(test_pre_assert_clear_keeps_retained_request_and_cancel_floor)
+{
+	BufferTag tag = make_tag(216);
+	ResourceXAssertion assertion;
+	ResourceXDecodedFrame request;
+	ResourceXAcquisitionRef terminal;
+	ResourceXCallerWitness caller = {0};
+	struct StopPcmEntryLayout *entry;
+	ClusterPcmResourceXBootstrapRound before;
+	volatile bool raised = false;
+	volatile ResourceXApplyResult result = RESOURCE_X_APPLY_INVALID;
+
+	reset_fake_pcm_runtime(4);
+	cluster_node_id = 1;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17), RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT(resource_x_assertion_init(&tag, 1, &assertion));
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_step_caller_exact(&assertion,
+		0, 17, 31, 77, 51, 61, 10000, 9500, 100, 50, 0, 0, true, false, false, 0,
+		&caller, &request, &terminal), RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST);
+	entry = hash_search((HTAB *)&fake_pcm_htab_token, &tag, HASH_FIND, NULL);
+	UT_ASSERT(entry != NULL);
+	if (entry == NULL) return;
+	/* An exact wire key without ACK is insufficient to give up retained E. */
+	entry->resource_x_bootstrap_round.has_acquire_intent = 1;
+	before = entry->resource_x_bootstrap_round;
+	fake_error_use_pg_exception_stack = true;
+	PG_TRY(); {
+		result = cluster_pcm_lock_resource_x_bootstrap_round_discard_pre_assert_authority_drift_exact(
+			&request, 0, 77, 61, 50, 10000, 0, 0);
+	} PG_CATCH(); { raised = true; } PG_END_TRY();
+	fake_error_use_pg_exception_stack = false;
+	UT_ASSERT(!raised);
+	UT_ASSERT_EQ(result, RESOURCE_X_APPLY_BAD_STATE);
+	UT_ASSERT(memcmp(&entry->resource_x_bootstrap_round, &before, sizeof(before)) == 0);
 }
 
 UT_TEST(test_resource_x_pre_assert_authority_drift_cannot_discard_admitted_capable_round)
@@ -10275,6 +10335,13 @@ UT_TEST(test_resource_x_cached_x_to_s_commit_clears_only_exact_terminal_cover)
 				 RESOURCE_X_APPLY_STALE);
 	UT_ASSERT(
 		cluster_pcm_lock_resource_x_bootstrap_round_cover_matches_exact(&expected_ref, 31, 77, 8));
+	/* A late notification for an older native X cannot retire a newer terminal cover. */
+	revoking.generation = 7;
+	shared.generation = 8;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_note_x_to_s_exact(&revoking, &shared),
+				 RESOURCE_X_APPLY_NOT_FOUND);
+	UT_ASSERT(cluster_pcm_lock_resource_x_bootstrap_round_cover_matches_exact(&expected_ref, 31, 77, 8));
+	revoking.generation = 8;
 	shared.generation = 9;
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_note_x_to_s_exact(&revoking, &shared),
 				 RESOURCE_X_APPLY_APPLIED);
@@ -15418,7 +15485,7 @@ UT_TEST(test_resource_x_s_predecessor_retained_pair_blocks_local_bootstrap)
 	UT_ASSERT_EQ(bootstrap.common.assertion_sequence, UINT64_C(1));
 }
 
-UT_TEST(test_resource_x_s_predecessor_cancels_only_unbound_preassert_round)
+UT_TEST(test_resource_x_s_predecessor_preserves_dispatched_request)
 {
 	BufferTag tag = make_tag(226);
 	ResourceXAssertion assertion;
@@ -15430,6 +15497,8 @@ UT_TEST(test_resource_x_s_predecessor_cancels_only_unbound_preassert_round)
 	ResourceXSourceSettlementCommitObservation observation;
 	ResourceXSourceSettlementPlan plan;
 	ResourceXCallerWitness caller = { 0 };
+	ClusterPcmResourceXBootstrapRound retained;
+	struct StopPcmEntryLayout *entry;
 	ResourceXCallerWitness wrong_binding;
 
 	reset_fake_pcm_runtime(4);
@@ -15439,11 +15508,7 @@ UT_TEST(test_resource_x_s_predecessor_cancels_only_unbound_preassert_round)
 				 RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT(resource_x_assertion_init(&tag, 1, &assertion));
 
-	/* The successor sampled the resource before the predecessor pair became
-	 * visible, but it has dispatched only a non-authoritative kind-9 request:
-	 * no ACK/base or ASSERT exists yet.  Installing the exact older S pair must
-	 * atomically return that local round to EMPTY so SourceSettlement retains
-	 * its frozen EMPTY-only physical-release contract. */
+	/* This local request already owns its kind-9 attempt on the master. */
 	action = cluster_pcm_lock_resource_x_bootstrap_round_step_caller_exact(
 		&assertion, 0, 17, 31, 77, 51, 61, UINT64_C(1000), (UINT64_C(1000)) - (UINT64_C(100)),
 		UINT64_C(100), UINT64_C(50), 0, 0, true, true, false, 0, &caller, &bootstrap,
@@ -15451,10 +15516,12 @@ UT_TEST(test_resource_x_s_predecessor_cancels_only_unbound_preassert_round)
 	UT_ASSERT_EQ(action, RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST);
 	UT_ASSERT_EQ(bootstrap.common.assertion_sequence, UINT64_C(1));
 
+	entry = (struct StopPcmEntryLayout *)fake_pcm_entries.data[0];
+	retained = entry->resource_x_bootstrap_round;
 	retain_resource_x_test_settlement_pair(tag, PCM_STATE_S, UINT64_C(60), UINT64_C(61),
 										   UINT64_C(5), &settlement);
-	/* Cancellation does not let a witness cross a namespace just because the
-	 * local round is now EMPTY.  These reads must leave the saved witness intact. */
+	UT_ASSERT(memcmp(&retained, &entry->resource_x_bootstrap_round, sizeof(retained)) == 0);
+	/* The original caller still owns precisely its original namespace. */
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_caller_observe_exact(&assertion, 18, 31, 77, &caller),
 				 RESOURCE_X_APPLY_STALE);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_caller_observe_exact(&assertion, 17, 32, 77, &caller),
@@ -15468,7 +15535,7 @@ UT_TEST(test_resource_x_s_predecessor_cancels_only_unbound_preassert_round)
 		cluster_pcm_lock_resource_x_caller_observe_exact(&assertion, 17, 31, 77, &wrong_binding),
 		RESOURCE_X_APPLY_STALE);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_caller_observe_exact(&assertion, 17, 31, 77, &caller),
-				 RESOURCE_X_APPLY_DUPLICATE);
+				 RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT_EQ(caller.failed_attempt, UINT64_C(0));
 	memset(&plan, 0, sizeof(plan));
 	prepare_result
@@ -15480,29 +15547,13 @@ UT_TEST(test_resource_x_s_predecessor_cancels_only_unbound_preassert_round)
 	UT_ASSERT_EQ(plan.source_mode, (uint8)PCM_STATE_S);
 	UT_ASSERT_EQ(plan.cover_action, (uint8)RESOURCE_X_SETTLEMENT_COVER_NO_COVER);
 
-	/* Before drain, the same foreground invocation keeps its original absolute
-	 * deadline but owns no replacement round. */
-	action = cluster_pcm_lock_resource_x_bootstrap_round_step_caller_exact(
-		&assertion, 0, 17, 31, 77, 51, 61, UINT64_C(1000), (UINT64_C(1000)) - (UINT64_C(125)),
-		UINT64_C(125), UINT64_C(50), 0, 0, true, true, false, 0, &caller, &bootstrap,
-		&terminal_ref);
-	UT_ASSERT_EQ(action, RESOURCE_X_BOOTSTRAP_ROUND_PREDECESSOR_WAIT);
-	UT_ASSERT_EQ(bootstrap.kind, UINT8_C(0));
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_settlement_commit_exact(&settlement, 0, &plan,
 																			&observation),
 				 RESOURCE_X_APPLY_APPLIED);
-
-	/* Cancellation preserves the attempt floor.  The next legal round uses a
-	 * strictly higher attempt without refreshing the caller's deadline. */
-	action = cluster_pcm_lock_resource_x_bootstrap_round_step_caller_exact(
-		&assertion, 0, 17, 31, 77, 51, 61, UINT64_C(1000), (UINT64_C(1000)) - (UINT64_C(150)),
-		UINT64_C(150), UINT64_C(50), 0, 0, true, true, false, 0, &caller, &bootstrap,
-		&terminal_ref);
-	UT_ASSERT_EQ(action, RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST);
-	UT_ASSERT_EQ(bootstrap.common.assertion_sequence, UINT64_C(2));
+	UT_ASSERT(memcmp(&retained, &entry->resource_x_bootstrap_round, sizeof(retained)) == 0);
 }
 
-UT_TEST(test_resource_x_s_predecessor_cancellation_supersedes_old_wait)
+UT_TEST(test_resource_x_s_predecessor_settlement_preserves_original_wait)
 {
 	BufferTag tag = make_tag(227);
 	ResourceXAssertion assertion;
@@ -15513,6 +15564,8 @@ UT_TEST(test_resource_x_s_predecessor_cancellation_supersedes_old_wait)
 	ResourceXSourceSettlementCommitObservation observation;
 	ResourceXSourceSettlementPlan plan;
 	ResourceXCallerWitness caller = { 0 };
+	ClusterPcmResourceXBootstrapRound retained;
+	struct StopPcmEntryLayout *entry;
 
 	reset_fake_pcm_runtime(4);
 	cluster_node_id = 1;
@@ -15521,11 +15574,7 @@ UT_TEST(test_resource_x_s_predecessor_cancellation_supersedes_old_wait)
 				 RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT(resource_x_assertion_init(&tag, 1, &assertion));
 
-	/* This caller has already received WAIT for attempt 1 when the exact older
-	 * S predecessor becomes retained.  Retention legally cancels only that
-	 * unbound request.  The subsequent wait recheck must report that its old
-	 * predicate was superseded, rather than terminating the acquisition as a
-	 * generic stale failure. */
+	/* An enrolled caller can continue to wait on its original attempt. */
 	action = cluster_pcm_lock_resource_x_bootstrap_round_step_caller_exact(
 		&assertion, 0, 17, 31, 77, 51, 61, UINT64_C(1000), (UINT64_C(1000)) - (UINT64_C(100)),
 		UINT64_C(100), UINT64_C(50), 0, 0, true, true, false, 0, &caller, &bootstrap,
@@ -15538,26 +15587,11 @@ UT_TEST(test_resource_x_s_predecessor_cancellation_supersedes_old_wait)
 		&terminal_ref);
 	UT_ASSERT_EQ(action, RESOURCE_X_BOOTSTRAP_ROUND_WAIT);
 
+	entry = (struct StopPcmEntryLayout *)fake_pcm_entries.data[0];
+	retained = entry->resource_x_bootstrap_round;
 	retain_resource_x_test_settlement_pair(tag, PCM_STATE_S, UINT64_C(60), UINT64_C(61),
 										   UINT64_C(5), &settlement);
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_wait_exact(
-					 &assertion, 0, 17, 31, 77, 51, 61, UINT64_C(50), UINT64_MAX - 1, 1),
-				 RESOURCE_X_APPLY_DUPLICATE);
-
-	/* The old wait neither creates a replacement round nor refreshes the
-	 * caller's absolute deadline.  Until the exact pair drains, the next step
-	 * observes the predecessor; after drain it allocates attempt 2. */
-	action = cluster_pcm_lock_resource_x_bootstrap_round_step_caller_exact(
-		&assertion, 0, 17, 31, 77, 51, 61, UINT64_C(1000), (UINT64_C(1000)) - (UINT64_C(150)),
-		UINT64_C(150), UINT64_C(50), 0, 0, true, true, false, 0, &caller, &bootstrap,
-		&terminal_ref);
-	UT_ASSERT_EQ(action, RESOURCE_X_BOOTSTRAP_ROUND_REOBSERVE);
-	UT_ASSERT_EQ(bootstrap.kind, 0);
-	UT_ASSERT_EQ(terminal_ref.acquisition_generation, UINT64_C(0));
-	action = cluster_pcm_lock_resource_x_bootstrap_round_step_caller_exact(
-		&assertion, 0, 17, 31, 77, 51, 61, UINT64_C(1000), UINT64_C(850), UINT64_C(150),
-		UINT64_C(50), 0, 0, true, true, false, 0, &caller, &bootstrap, &terminal_ref);
-	UT_ASSERT_EQ(action, RESOURCE_X_BOOTSTRAP_ROUND_PREDECESSOR_WAIT);
+	UT_ASSERT(memcmp(&retained, &entry->resource_x_bootstrap_round, sizeof(retained)) == 0);
 	memset(&plan, 0, sizeof(plan));
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_settlement_prepare_exact(&settlement, 0, &plan),
 				 RESOURCE_X_APPLY_APPLIED);
@@ -15565,12 +15599,13 @@ UT_TEST(test_resource_x_s_predecessor_cancellation_supersedes_old_wait)
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_settlement_commit_exact(&settlement, 0, &plan,
 																			&observation),
 				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT(memcmp(&retained, &entry->resource_x_bootstrap_round, sizeof(retained)) == 0);
 	action = cluster_pcm_lock_resource_x_bootstrap_round_step_caller_exact(
-		&assertion, 0, 17, 31, 77, 51, 61, UINT64_C(1000), (UINT64_C(1000)) - (UINT64_C(175)),
-		UINT64_C(175), UINT64_C(50), 0, 0, true, true, false, 0, &caller, &bootstrap,
+		&assertion, 0, 17, 31, 77, 51, 61, UINT64_C(1000), UINT64_C(871),
+		UINT64_C(129), UINT64_C(50), 0, 0, true, true, false, 0, &caller, &bootstrap,
 		&terminal_ref);
-	UT_ASSERT_EQ(action, RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST);
-	UT_ASSERT_EQ(bootstrap.common.assertion_sequence, UINT64_C(2));
+	UT_ASSERT_EQ(action, RESOURCE_X_BOOTSTRAP_ROUND_WAIT);
+	UT_ASSERT_EQ(caller.joined_request.assertion_sequence, UINT64_C(1));
 }
 
 UT_TEST(test_resource_x_source_settlement_accepts_multi_blocker_authority_span)
@@ -17128,8 +17163,10 @@ UT_TEST(test_resource_x_late_delivery_requires_exact_normal_executor)
 		memcpy(header_before, &fake_pcm_header, sizeof(header_before));
 		memcpy(entries_before, &fake_pcm_entries, sizeof(entries_before));
 		for (transition = 0; transition < lengthof(transitions); transition++) {
-			UT_EXPECT_EREPORT(cluster_pcm_transition_apply(entry_ref.entry, transitions[transition],
-														   cluster_node_id));
+			/* The live delivery executor retains its target until its own completion. */
+			UT_ASSERT_EQ(cluster_pcm_transition_apply(entry_ref.entry, transitions[transition],
+													  cluster_node_id),
+						 RESOURCE_X_APPLY_LOCAL_WAIT);
 			UT_ASSERT_EQ(memcmp(entries_before, &fake_pcm_entries, sizeof(entries_before)), 0);
 			UT_ASSERT_EQ(memcmp(header_before, &fake_pcm_header, sizeof(header_before)), 0);
 		}
@@ -26596,7 +26633,7 @@ int
 main(void)
 {
 	setvbuf(stdout, NULL, _IOLBF, 0);
-	UT_PLAN(408);
+	UT_PLAN(409);
 	/* Observe the actual startup state before any runtime fixture overrides
 	 * the postmaster GUC or initializes shared PCM state and counters. */
 	UT_RUN(test_pcm_grd_max_entries_default_is_minus_one);
@@ -26732,6 +26769,7 @@ main(void)
 	UT_RUN(test_resource_x_s_caller_retains_ack_local_proof_admission);
 	UT_RUN(test_resource_x_bootstrap_round_binds_exact_direct_init_reservation);
 	UT_RUN(test_resource_x_dispatch_observation_projects_existing_claim_without_mutation);
+	UT_RUN(test_pre_assert_clear_keeps_retained_request_and_cancel_floor);
 	UT_RUN(test_resource_x_pre_assert_authority_drift_cannot_discard_admitted_capable_round);
 	UT_RUN(test_resource_x_direct_init_observer_is_join_only_and_keeps_round_deadline);
 	UT_RUN(test_resource_x_terminal_local_owner_serializes_recycle_and_revoke);
@@ -26857,8 +26895,8 @@ main(void)
 	UT_RUN(test_resource_x_predecessor_newer_pair_does_not_hide_contradictions);
 	UT_RUN(test_resource_x_predecessor_malformed_pair_is_not_progress);
 	UT_RUN(test_resource_x_gcs_predecessor_reobserve_is_not_authority);
-	UT_RUN(test_resource_x_s_predecessor_cancels_only_unbound_preassert_round);
-	UT_RUN(test_resource_x_s_predecessor_cancellation_supersedes_old_wait);
+	UT_RUN(test_resource_x_s_predecessor_preserves_dispatched_request);
+	UT_RUN(test_resource_x_s_predecessor_settlement_preserves_original_wait);
 	UT_RUN(test_resource_x_source_settlement_accepts_multi_blocker_authority_span);
 	UT_RUN(test_resource_x_source_settlement_drains_only_the_exact_retained_pair);
 	UT_RUN(test_resource_x_delegated_source_settlement_drains_only_exact_final);

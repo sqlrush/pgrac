@@ -19393,6 +19393,10 @@ cluster_gcs_resource_x_target_evict_publish_exact(ResourceXTargetEvictionPlan *p
 				plan->cached_ownership_generation, &plan->owner);
 			if (result == RESOURCE_X_APPLY_APPLIED || result == RESOURCE_X_APPLY_DUPLICATE)
 				plan->prepared = false;
+			else if (result == RESOURCE_X_APPLY_LOCAL_WAIT) {
+				result = RESOURCE_X_APPLY_BAD_STATE;
+				*retry_pending_out = true;
+			}
 		}
 	}
 	PG_CATCH();

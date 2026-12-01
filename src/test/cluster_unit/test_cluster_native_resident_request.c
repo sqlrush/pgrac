@@ -656,12 +656,156 @@ UT_TEST(test_resident_PI_capture_wait_turnover_and_ERROR_keep_original_duty)
 	}
 }
 
+/* Locate the original sealed tuple in this fixture's native GRD allocation.
+ * The lookup is read-only. Both the holder body and its WAL carrier are
+ * compared in full after the second ordinary begin. */
+static const ClusterPcmResourceXMasterState *
+resident_sealed_current(const ClusterPcmOwnSnapshot *base)
+{
+	const unsigned char *memory = (const unsigned char *) fake_pcm_header.data;
+	Size offset = offsetof(ClusterPcmResourceXMasterState, pi_carrier.completed);
+	const ClusterPcmResourceXMasterState *found = NULL;
+
+	for (Size i = 0; i + sizeof(*found) <= fake_pcm_header_requested_size; i += MAXIMUM_ALIGNOF) {
+		const ClusterPcmResourceXMasterState *candidate;
+		if (memcmp(memory + i + offset, base, sizeof(*base)) != 0)
+			continue;
+		candidate = (const ClusterPcmResourceXMasterState *)(memory + i);
+		if (candidate->holder_image.valid != RESOURCE_X_HOLDER_LOCAL_PI || candidate->pi_carrier.pi_refs != 1)
+			continue;
+		if (found != NULL) return NULL;
+		found = candidate;
+	}
+	return found;
+}
+
+static ResourceXApplyResult
+resident_current_begin(ClusterBufmgrFirstFill *read, uint8 target)
+{
+	if (target == PCM_STATE_S)
+		return cluster_gcs_block_resident_read_begin(read->buf, &read->base, read->token, &read->request);
+	return cluster_gcs_block_acquire_begin(read->buf, &read->base, read->token,
+		RESOURCE_X_ACQUIRE_RESIDENT, PCM_STATE_X, &read->request);
+}
+
+typedef enum ResidentRetryFault {
+	RESIDENT_RETRY_EXACT,
+	RESIDENT_RETRY_OLD_TOKEN,
+	RESIDENT_RETRY_NEW_GENERATION,
+	RESIDENT_RETRY_CHANGED_PAGE,
+	RESIDENT_RETRY_WRITER_ACTIVE,
+	RESIDENT_RETRY_ACTIVATION_GENERATION
+} ResidentRetryFault;
+
+static void
+resident_current_retry(uint8 target, ResidentRetryFault fault)
+{
+	ClusterBufmgrFirstFill read = {0};
+	ClusterPcmOwnSnapshot original;
+	ClusterPcmLocalPiSnapshotV1 local;
+	ClusterPcmResourceXHolderImage image;
+	ClusterPcmResourceXPiCarrier carrier;
+	const ClusterPcmResourceXMasterState *sealed;
+	ResourceXApplyResult result;
+	uint32 header;
+	int samples;
+
+	resident_capacity_valid_page(&read, 1);
+	original = read.base;
+	UT_ASSERT_EQ(original.pcm_state, PCM_STATE_N);
+	UT_ASSERT_EQ(original.buffer_type, BUF_TYPE_CURRENT);
+	UT_ASSERT_EQ(original.semantic_buf_state, BM_TAG_VALID | BM_VALID);
+	samples = object_admission_samples;
+	object_admission_allowed = false;
+	result = resident_current_begin(&read, target);
+	object_admission_allowed = true;
+	UT_ASSERT_EQ(result, RESOURCE_X_APPLY_LOCAL_WAIT);
+	UT_ASSERT(object_admission_samples > samples);
+	UT_ASSERT(!read.request.round_prepared);
+	UT_ASSERT_EQ(request_entry()->resource_x_bootstrap_round.highest_attempt_floor, 0);
+	UT_ASSERT_EQ(ordinary_sends, 0);
+	UT_ASSERT_EQ(request_shared.rings[1].count, 0);
+	sealed = resident_sealed_current(&original);
+	UT_ASSERT(sealed != NULL);
+	if (sealed == NULL) { complete_idle(); return; }
+	image = sealed->holder_image;
+	carrier = sealed->pi_carrier;
+
+	cluster_bufmgr_resident_release_unissued(&read);
+	UT_ASSERT(!read.pending && !read.request.admission.entered);
+	UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0);
+	UT_ASSERT_EQ(cluster_pcm_own_reservation_token_get(0), read.token);
+	header = request_header_lock(&request_buf);
+	if (fault == RESIDENT_RETRY_OLD_TOKEN)
+		pg_atomic_write_u64(&request_own.reservation_token, original.reservation_token - 1);
+	if (fault == RESIDENT_RETRY_NEW_GENERATION)
+		pg_atomic_fetch_add_u64(&request_own.generation, 1);
+	cluster_pcm_own_snapshot_locked(&request_buf, &read.base);
+	UT_ASSERT_EQ(cluster_pcm_own_reservation_begin_exact(0, read.base.generation,
+		PCM_OWN_FLAG_GRANT_PENDING, &read.token), CLUSTER_PCM_OWN_OK);
+	if (fault == RESIDENT_RETRY_WRITER_ACTIVE)
+		pg_atomic_write_u64(&request_own.writer_activation_token, read.token);
+	if (fault == RESIDENT_RETRY_ACTIVATION_GENERATION)
+		pg_atomic_write_u64(&request_own.resource_x_activation_generation, read.base.generation);
+	UnlockBufHdr(&request_buf, header);
+	if (fault == RESIDENT_RETRY_CHANGED_PAGE)
+		disk_shared.data[BLCKSZ - 1] ^= 1;
+	read.pending = true;
+
+	result = resident_current_begin(&read, target);
+	if (fault == RESIDENT_RETRY_EXACT) {
+		UT_ASSERT(read.base.reservation_token > original.reservation_token);
+		UT_ASSERT_EQ(result, RESOURCE_X_APPLY_APPLIED);
+		UT_ASSERT_EQ(ordinary_sends, 1);
+		UT_ASSERT_EQ(request_shared.rings[1].count, 1);
+		if (result == RESOURCE_X_APPLY_APPLIED) {
+			UT_ASSERT_EQ(read.request.observation.request.target_mode, target);
+			UT_ASSERT_EQ(read.request.episode.reservation_token, read.token);
+			UT_ASSERT_EQ(read.request.episode.base_generation, original.generation);
+		}
+	} else {
+		UT_ASSERT_EQ(result, (fault == RESIDENT_RETRY_WRITER_ACTIVE || fault == RESIDENT_RETRY_ACTIVATION_GENERATION)
+			? RESOURCE_X_APPLY_STALE : RESOURCE_X_APPLY_LOCAL_WAIT);
+		UT_ASSERT(!read.request.round_prepared);
+		UT_ASSERT_EQ(ordinary_sends, 0);
+		UT_ASSERT_EQ(request_shared.rings[1].count, 0);
+	}
+	UT_ASSERT(memcmp(&image, &sealed->holder_image, sizeof(image)) == 0);
+	UT_ASSERT(memcmp(&carrier, &sealed->pi_carrier, sizeof(carrier)) == 0);
+	UT_ASSERT(cluster_pcm_local_pi_snapshot_v1(original.tag, &local));
+	UT_ASSERT(memcmp(&local, &resident_capacity_pi, sizeof(local)) == 0);
+	cluster_gcs_block_first_fill_end(&read.request);
+	complete_idle();
+}
+
+UT_TEST(test_sealed_current_resident_S_reenters_after_unissued_capacity_wait)
+{
+	resident_current_retry(PCM_STATE_S, RESIDENT_RETRY_EXACT);
+}
+
+UT_TEST(test_sealed_current_resident_X_reenters_after_unissued_capacity_wait)
+{
+	resident_current_retry(PCM_STATE_X, RESIDENT_RETRY_EXACT);
+}
+
+UT_TEST(test_sealed_current_resident_S_rejects_changed_fence_or_page)
+{
+	for (ResidentRetryFault fault = RESIDENT_RETRY_OLD_TOKEN; fault <= RESIDENT_RETRY_ACTIVATION_GENERATION; fault++)
+		resident_current_retry(PCM_STATE_S, fault);
+}
+
+UT_TEST(test_sealed_current_resident_X_rejects_changed_fence_or_page)
+{
+	for (ResidentRetryFault fault = RESIDENT_RETRY_OLD_TOKEN; fault <= RESIDENT_RETRY_ACTIVATION_GENERATION; fault++)
+		resident_current_retry(PCM_STATE_X, fault);
+}
+
 int
 main(void)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
 	share_wait_entries();
-	UT_PLAN(24);
+	UT_PLAN(28);
 	UT_RUN(test_resident_current_and_PI_issue_once_and_passively_join);
 	UT_RUN(test_resident_empty_wait_slices_keep_one_request);
 	UT_RUN(test_resident_completion_during_wait_enrollment_is_not_lost);
@@ -686,6 +830,10 @@ main(void)
 	UT_RUN(test_resident_PI_capture_wait_turnover_and_ERROR_keep_original_duty);
 	UT_RUN(test_resident_wait_error_releases_only_its_enrollment);
 	UT_RUN(test_resident_wait_exit_releases_only_its_enrollment);
+	UT_RUN(test_sealed_current_resident_S_reenters_after_unissued_capacity_wait);
+	UT_RUN(test_sealed_current_resident_X_reenters_after_unissued_capacity_wait);
+	UT_RUN(test_sealed_current_resident_S_rejects_changed_fence_or_page);
+	UT_RUN(test_sealed_current_resident_X_rejects_changed_fence_or_page);
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;
 }

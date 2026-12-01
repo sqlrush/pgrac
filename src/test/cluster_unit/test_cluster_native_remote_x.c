@@ -93,11 +93,11 @@ static void xt_deliver(void)
 	nc_deliver();
 	input_observation = ordinary_active->observation;
 }
-static bool xt_requester(int master, int holder, int mode, int source, uint64 boot)
+static bool xt_requester_started(int master, int holder, int mode, int source, uint64 boot)
 {
 	ClusterPcmXWriterLedgerEntry *entry;
 	ClusterPcmResourceXMasterState *state = NULL;
-	rx_writer_start(1, 4); nc_fd = master; nc_image_fd = holder; nc_mode = mode;
+	nc_fd = master; nc_image_fd = holder; nc_mode = mode;
 	nc_source_node = source; nc_source_boot = boot;
 	input_grant.common.master_session_incarnation = 31; fake_gcs_master_node = 0;
 	auth_observation_hook = nc_auth_peer; ordinary_delivery_transport = xt_deliver;
@@ -112,6 +112,11 @@ static bool xt_requester(int master, int holder, int mode, int source, uint64 bo
 	NM_REQUIRE(nc_requester_state(&state)); NM_REQUIRE(xt_notice(master, state, true));
 	UT_ASSERT_EQ(ordinary_sends, 1); UT_ASSERT_EQ(complete_broadcasts, 1);
 	complete_idle(); return true;
+}
+static bool xt_requester(int master, int holder, int mode, int source, uint64 boot)
+{
+	rx_writer_start(1, 4);
+	return xt_requester_started(master, holder, mode, source, boot);
 }
 static void xt_run(int mode, PcmState target)
 {
