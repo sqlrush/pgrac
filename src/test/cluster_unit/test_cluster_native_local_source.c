@@ -410,6 +410,7 @@ ls_issued_resident_read(void)
 	uint64 token;
 	bool covered;
 
+	memset(&request, 0, sizeof(request));
 	NM_REQUIRE(cluster_pcm_own_begin_grant_reservation(&request_buf, PCM_LOCK_MODE_S,
 		&base, &token, &covered, &reason) == CLUSTER_PCM_OWN_OK && !covered);
 	NM_REQUIRE(rl_begin(&request_buf, &base, token, &request) == RESOURCE_X_APPLY_APPLIED);
