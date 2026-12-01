@@ -223,6 +223,16 @@ class LocalQuorum:
                 self.lock.close()
                 self.lock = None
 
+    def _host_veth_names(self):
+        result = self.run(['ip', '-j', 'link', 'show', 'type', 'veth'], best_effort_log=True)
+        rows = json.loads(result.stdout)
+        if not isinstance(rows, list):
+            raise ValueError('invalid host veth inventory')
+        names = {row['ifname'] for row in rows}
+        if not all(isinstance(name, str) and name for name in names):
+            raise ValueError('invalid host veth name')
+        return names
+
     def _stop_owned(self):
         # Databases must have been stopped by the caller before these services.
         errors = []
@@ -249,10 +259,13 @@ class LocalQuorum:
         # the bridge. Deleting the recorded host end also removes its peer.
         for link in reversed(self.host_links.copy()):
             try:
-                result = self.run(['ip', '-j', 'link', 'show', 'type', 'veth'], best_effort_log=True)
-                current = json.loads(result.stdout)
-                if any(item['ifname'] == link for item in current):
-                    self.run(['ip', 'link', 'del', link], best_effort_log=True)
+                if link in self._host_veth_names():
+                    try:
+                        self.run(['ip', 'link', 'del', link], best_effort_log=True)
+                    except (OSError, RuntimeError, subprocess.SubprocessError):
+                        # Reaping the peer namespace can remove this end after the listing.
+                        if link in self._host_veth_names():
+                            raise
                 self.host_links.remove(link)
             except Exception as error:
                 errors.append(f'{link}: {error}')

@@ -83,6 +83,36 @@ class CohortTest(unittest.TestCase):
                 self.assertEqual(links, original)
                 self.assertEqual(json.loads((q.root/'handles.json').read_text())['pending_host_links'], [])
 
+    def test_failed_veth_delete_rechecks_host_before_releasing_handle(self):
+        query = ['ip', '-j', 'link', 'show', 'type', 'veth']
+        for outcome in ('gone', 'still present', 'query failed', 'invalid inventory'):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as tmp, \
+                 patch('os.geteuid', return_value=0):
+                q = LocalQuorum(tmp, tmp, 1, 1000, 1000)
+                link = q.tag+'0'
+                q.owned_root = True
+                q.host_links.append(link)
+                present = SimpleNamespace(returncode=0, stdout=json.dumps([{'ifname': link}]), stderr='')
+                deleted = SimpleNamespace(returncode=1, stdout='', stderr=f'Cannot find device "{link}"')
+                inventory = {
+                    'gone': SimpleNamespace(returncode=0, stdout='[{"ifname":"unrelated"}]', stderr=''),
+                    'still present': present,
+                    'query failed': SimpleNamespace(returncode=1, stdout='', stderr='query failed'),
+                    'invalid inventory': SimpleNamespace(returncode=0, stdout='{}', stderr=''),
+                }[outcome]
+                with patch('local_quorum.subprocess.run', side_effect=[present, deleted, inventory]) as run:
+                    if outcome == 'gone':
+                        q.stop()
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, link):
+                            q.stop()
+                    self.assertEqual([call.args[0] for call in run.call_args_list],
+                                     [query, ['ip', 'link', 'del', link], query])
+                expected = [] if outcome == 'gone' else [link]
+                self.assertEqual(q.host_links, expected)
+                self.assertEqual(json.loads((q.root/'handles.json').read_text())['pending_host_links'],
+                                 expected)
+
     def test_veth_migration_failure_removes_owned_host_pair(self):
         for fault in ('migration', 'master', 'existing'):
             with self.subTest(fault=fault):
