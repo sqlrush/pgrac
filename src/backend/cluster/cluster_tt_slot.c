@@ -2221,16 +2221,21 @@ cluster_tt_inventory_finish_entry(const ClusterTTInventoryScope *scope, uint32 s
 	ClusterTTInventorySegment *segment;
 	bool covered = false;
 	bool changed = false;
+	bool can_qualify = false;
 
 	if (namespace_id == 0 || file == NULL)
 		return false;
 	segment = &bank->segments[index];
 	LWLockAcquire(&bank->lock, LW_EXCLUSIVE);
-	if (sequence != bank->sequence || sequence >= UINT64_MAX - 1 || bank->active_writers != 0
-		|| !inventory_bank_local_cycle(bank, scope->cycle))
+	if (sequence < segment->sequence || sequence > bank->sequence
+		|| bank->sequence >= UINT64_MAX - 1 || !inventory_bank_local_cycle(bank, scope->cycle))
 		goto done;
-
+	/* A leaf can contradict an older entry even if another segment changed.
+	 * Choosing a directory or adding coverage still requires the global cut. */
+	can_qualify = sequence == bank->sequence && bank->active_writers == 0;
 	if (directory != NULL && !inventory_same_directory(bank, namespace_id, directory)) {
+		if (!can_qualify)
+			goto done;
 		memset(bank->covered, 0, sizeof(bank->covered));
 		bank->covered_namespace = namespace_id;
 		bank->directory = *directory;
@@ -2251,12 +2256,13 @@ cluster_tt_inventory_finish_entry(const ClusterTTInventoryScope *scope, uint32 s
 	} else
 		covered = directory != NULL && !file->exists && segment->indexed_namespace == 0;
 
-	changed |= inventory_set_covered(bank, index, covered);
+	if (!covered || can_qualify)
+		changed |= inventory_set_covered(bank, index, covered);
 	if (changed)
 		bank->sequence++;
 done:
 	LWLockRelease(&bank->lock);
-	return covered;
+	return can_qualify && covered;
 }
 
 bool
