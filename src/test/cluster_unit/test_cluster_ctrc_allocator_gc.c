@@ -239,6 +239,60 @@ UT_TEST(test_actual_gc_rechecks_epoch_and_allocator_after_scur_release)
 	}
 }
 
+static bool change_epoch_on_rollover;
+static unsigned locked_rollovers;
+
+/* Complete the competing rollover just before the waiting acquisition wins
+ * the allocator lock. The nested owner uses its normal lock instrumentation. */
+static bool
+rollover_before_allocator_acquire(LWLock *lock, LWLockMode mode, bool acquire)
+{
+	if (lock == &gc_allocator.per_node[0].lock && acquire && mode == LW_EXCLUSIVE) {
+		external_lock_hook = gc_allocator_lock;
+		UT_ASSERT_EQ(gc_allocator_lock_depth, 0);
+		cluster_tt_slot_rollover(0, 2, NULL);
+		if (change_epoch_on_rollover)
+			test_cluster_epoch++;
+		locked_rollovers++;
+	}
+	return gc_allocator_lock(lock, mode, acquire);
+}
+
+static void
+arm_rollover_after_sample(void)
+{
+	external_lock_hook = rollover_before_allocator_acquire;
+}
+
+UT_TEST(test_gc_rollover_rechecks_the_folded_epoch_before_finishing)
+{
+	for (unsigned phase = 0; phase < 2; phase++) {
+		for (unsigned epoch_change = 0; epoch_change < 2; epoch_change++) {
+			ClusterCtrcOriginCertificateSnapshot snapshot;
+			ClusterUndoCleanerPassStats stats = { 0 };
+
+			(void)gc_reset(true);
+			UT_ASSERT(gc_publish(&snapshot));
+			locked_rollovers = 0;
+			change_epoch_on_rollover = epoch_change;
+			if (phase == 0)
+				external_lock_hook = rollover_before_allocator_acquire;
+			else
+				sample_release_hook = arm_rollover_after_sample;
+			UT_ASSERT_EQ(cluster_tt_slot_gc_current_pass(1000, 23, &stats), !epoch_change);
+			UT_ASSERT_EQ(locked_rollovers, 1);
+			UT_ASSERT_EQ(cluster_tt_slot_current_segment(0), 2);
+			UT_ASSERT_EQ(stats.shmem_tt_slots_gcd, 0);
+			UT_ASSERT_EQ(cluster_ctrc_stat_get(CTRC_STAT_L11_RELEASE_SAMPLE), phase);
+			UT_ASSERT_EQ(cluster_ctrc_stat_get(CTRC_STAT_L12_RECYCLE), 0);
+			UT_ASSERT_EQ(cluster_tt_slot_max_recycle_horizon(), InvalidScn);
+			UT_ASSERT_EQ(sample_holds, sample_releases);
+			UT_ASSERT_EQ(sample_admission_debt + gc_allocator_lock_depth, 0);
+		}
+	}
+	test_cluster_epoch = 13;
+}
+
 UT_TEST(test_actual_sampler_error_unwinds_gc_and_both_original_scopes)
 {
 	ClusterCtrcOriginCertificateSnapshot snapshot;
@@ -486,10 +540,11 @@ main(void)
 	/* Keep inherited assert-only helpers referenced in release builds. */
 	(void)native_lock_held_in_mode;
 	(void)native_lock_is_held;
-	UT_PLAN(7);
+	UT_PLAN(8);
 	UT_RUN(test_actual_gc_requires_shared_handoff_after_certificate_flush);
 	UT_RUN(test_actual_gc_keeps_native_canonical_and_admission_release_guards);
 	UT_RUN(test_actual_gc_rechecks_epoch_and_allocator_after_scur_release);
+	UT_RUN(test_gc_rollover_rechecks_the_folded_epoch_before_finishing);
 	UT_RUN(test_actual_sampler_error_unwinds_gc_and_both_original_scopes);
 	UT_RUN(test_original_capacity_cv_reenters_allocator_only_after_real_handoff_and_gc);
 	UT_RUN(test_certificate_flush_error_unwinds_original_cv_and_replays_before_gc);

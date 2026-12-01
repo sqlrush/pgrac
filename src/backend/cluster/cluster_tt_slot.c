@@ -912,7 +912,9 @@ cluster_tt_slot_gc_current_pass(SCN horizon, uint64 expected_epoch,
 		cluster_undo_capacity_write_scope_end(entered);
 	}
 	PG_END_TRY();
-	return result;
+	/* A binding change can end the scan without another slot mutation.
+	 * The cleaner may use this floor for old segments only in its original epoch. */
+	return result && !cluster_undo_horizon_epoch_fence_tripped(expected_epoch);
 }
 
 static bool
