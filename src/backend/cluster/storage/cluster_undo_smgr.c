@@ -838,30 +838,43 @@ cluster_undo_smgr_begin_cold_inventory(const ClusterUndoBlock0ResolvedRoot *root
 									   ClusterTTInventoryColdRead *read)
 {
 	ClusterTTInventoryImageKey key = { .segment_id = segment_id };
+	ClusterUndoSmgrRecoveryFileV1 held;
 	char path[MAXPGPATH];
-	uint64 sequence;
-	uint64 fd_generation;
+	int fd;
 
 	if (read == NULL || read->sequence != 0 || generation == NULL
 		|| !cluster_tt_inventory_local_scope(root, &key.scope))
 		return false;
 	key.generation = *generation;
-	sequence = cluster_tt_inventory_cold_sequence(&key);
-	if (sequence == UINT64_MAX)
-		return false;
-	if (header_shared_path(root->intent, segment_id, key.scope.owner_instance, path)
-		== HEADER_FILE_MATCH)
-		(void)header_named_file(path, &key.file);
-	/* The ordinary reader reuses this descriptor or installs exactly one
-	 * on a miss. A later eviction cannot vouch for the returned bytes. */
-	fd_generation = cached_fd_generation;
-	if (fd_generation >= UINT64_MAX - 1)
-		return false;
-	if (header_cached_fd(root->intent, segment_id, key.scope.owner_instance) < 0)
-		fd_generation++;
-	if (!cluster_tt_inventory_cold_begin(&key, sequence, read))
-		return false;
-	read->fd_generation = fd_generation;
+	for (int attempt = 0; attempt < 2; attempt++) {
+		uint64 sequence = cluster_tt_inventory_cold_sequence(&key);
+		bool retry;
+
+		if (sequence == UINT64_MAX)
+			return false;
+		memset(&key.file, 0, sizeof(key.file));
+		if (header_shared_path(root->intent, segment_id, key.scope.owner_instance, path)
+			== HEADER_FILE_MATCH)
+			(void)header_named_file(path, &key.file);
+		if (cached_fd_generation >= UINT64_MAX - 1)
+			return false;
+		if (cluster_tt_inventory_cold_begin(&key, sequence, read, &retry))
+			break;
+		/* Only a conflicting lookup overlapping this segment's publication
+		 * needs a second stat. Leave repeated overlap to the next pass. */
+		if (!retry || attempt != 0)
+			return false;
+	}
+
+	/* A writer may have left a descriptor to the displaced inode. The
+	 * ordinary block reader must reopen the selected file in that case. */
+	fd = header_cached_fd(root->intent, segment_id, key.scope.owner_instance);
+	if (fd >= 0
+		&& (!undo_recovery_file_stat(fd, &held) || !undo_recovery_file_same(&key.file, &held))) {
+		(void)reject_header_fd(fd);
+		fd = -1;
+	}
+	read->fd_generation = cached_fd_generation + (fd < 0 ? 1 : 0);
 	return true;
 }
 

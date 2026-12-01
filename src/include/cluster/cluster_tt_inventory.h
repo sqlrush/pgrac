@@ -169,7 +169,8 @@ extern bool cluster_tt_inventory_count_complete(const ClusterTTInventoryScope *s
  * requalified physical identities. */
 extern uint64 cluster_tt_inventory_cold_sequence(const ClusterTTInventoryImageKey *key);
 extern bool cluster_tt_inventory_cold_begin(const ClusterTTInventoryImageKey *key,
-											uint64 before_lookup, ClusterTTInventoryColdRead *read);
+											uint64 before_lookup, ClusterTTInventoryColdRead *read,
+											bool *retry_lookup);
 extern bool cluster_tt_inventory_cold_publish(ClusterTTInventoryColdRead *read,
 											  const ClusterTTInventoryImageKey *observed,
 											  const PGAlignedBlock *image);
