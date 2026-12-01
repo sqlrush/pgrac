@@ -479,7 +479,7 @@ holder_preempt_later_x(int holder, bool dirty, PcmState target)
 	state = request_header_lock(&request_buf);
 	cluster_pcm_own_snapshot_locked(&request_buf, &quiet);
 	UnlockBufHdr(&request_buf, state);
-	UT_ASSERT(cluster_pcm_lock_resource_x_resident_pi_wait_exact(id, &quiet, false));
+	UT_ASSERT(cluster_pcm_lock_resource_x_resident_pi_wait_exact(id, &quiet, false, disk_shared.data));
 #ifdef NATIVE_HOLDER_WRITEBACK
 	if (dirty) {
 		ClusterPcmLocalPiSnapshotV1 local;
@@ -489,12 +489,12 @@ holder_preempt_later_x(int holder, bool dirty, PcmState target)
 		UT_ASSERT(cluster_pcm_local_pi_record_v1(quiet.tag, &wal));
 		UT_ASSERT(cluster_pcm_local_pi_snapshot_v1(quiet.tag, &local));
 		UT_ASSERT(local.first.record_start != 0 && local.last.record_start != 0);
-		UT_ASSERT(!cluster_pcm_lock_resource_x_resident_pi_wait_exact(id, &quiet, true));
+		UT_ASSERT(!cluster_pcm_lock_resource_x_resident_pi_wait_exact(id, &quiet, true, disk_shared.data));
 	}
 #endif
-	UT_ASSERT(!cluster_pcm_lock_resource_x_resident_pi_wait_exact(id + 1, &quiet, false));
+	UT_ASSERT(!cluster_pcm_lock_resource_x_resident_pi_wait_exact(id + 1, &quiet, false, disk_shared.data));
 	quiet.reservation_token--;
-	UT_ASSERT(!cluster_pcm_lock_resource_x_resident_pi_wait_exact(id, &quiet, false));
+	UT_ASSERT(!cluster_pcm_lock_resource_x_resident_pi_wait_exact(id, &quiet, false, disk_shared.data));
 }
 UT_TEST(test_holder_preempts_later_resident_x_for_compatible_S_read)
 { holder_preempt_later_x(0, false, PCM_STATE_S); }
@@ -1492,6 +1492,195 @@ static ClusterPageWalBindingV1 writeback_install_wal(void)
 }
 #endif
 
+/* Exercise the auxiliary, no-acquire-E round on the same instance that owns
+ * both the master service and its original native full-A source. */
+/* No mocks for pair publication or retirement.  The cleaner shares the
+ * master's native directory and reaches the same observed, E-less entry as GCS. */
+static ResourceXBootstrapRoundAction
+undo_observe(const HolderFixture *f, uint64 formation, uint64 session, uint64 budget,
+			 ResourceXCallerWitness *caller, ResourceXDecodedFrame *dispatch)
+{
+	ResourceXAssertion assertion;
+	ResourceXAcquisitionRef terminal;
+	ClusterPcmOwnSnapshot observed;
+	ResourceXBootstrapRoundAction action;
+
+	UT_ASSERT(resource_x_assertion_init(&f->block.common.logical_assertion.resource,
+									   cluster_node_id, &assertion));
+	UT_ASSERT_EQ(cluster_bufmgr_pcm_own_snapshot(&request_buf, &observed), CLUSTER_PCM_OWN_OK);
+	fake_round_detail[0] = '\0';
+	fake_capture_round_log = true;
+	action = cluster_pcm_lock_resource_x_bootstrap_round_step_observed_exact(&assertion,
+		cluster_node_id, formation, session, 77, 1, 1, fake_pcm_clock_us + 5000000, budget,
+		fake_pcm_clock_us, 1000, 0, 0, true, true, false, 0, caller, &observed, dispatch, &terminal);
+	fake_capture_round_log = false;
+	if (*fake_round_detail)
+		printf("# %s\n", fake_round_detail);
+	return action;
+}
+
+static void
+undo_master_pair(bool published)
+{
+	HolderFixture f;
+	ResourceXDecodedFrame dispatch, settlement;
+	ResourceXCallerWitness caller = {0};
+	ResourceXBootstrapRoundAction action;
+	struct StopPcmEntryLayout *entry;
+	ClusterPcmResourceXBootstrapRound *round;
+	ResourceXReconfigToken freeze;
+	uint64 formation, session, floor;
+	int sleeps;
+	bool ready = holder_start_target(&f, PCM_STATE_S, PCM_STATE_X);
+
+	UT_ASSERT(ready);
+	if (!ready) return;
+	HOLDER_EQ(holder_capture(&f), RESOURCE_X_APPLY_APPLIED);
+	if (published) HOLDER_EQ(holder_finish(&f), RESOURCE_X_APPLY_APPLIED);
+	entry = hash_search((HTAB *)&fake_pcm_htab_token, &f.block.common.logical_assertion.resource,
+						HASH_FIND, NULL);
+	UT_ASSERT(entry != NULL);
+	if (entry == NULL) return;
+	round = &entry->resource_x_bootstrap_round;
+	formation = f.block.common.resource_formation;
+	session = f.block.common.master_session_incarnation;
+	floor = round->highest_attempt_floor;
+	UT_ASSERT_EQ(round->phase, 0);
+	UT_ASSERT_EQ(pg_atomic_read_u32(&entry->pi_holders_bitmap), 1);
+	UT_ASSERT_EQ(f.master.state->holder_status.valid, published ? 2 : 1);
+	UT_ASSERT_EQ(f.master.state->holder_image.valid, f.master.state->holder_status.valid);
+	MyBackendType = B_UNDO_CLEANER;
+	action = undo_observe(&f, formation, session, 5000000, &caller, &dispatch);
+	printf("# undo master=%d phase=%d pair=%d witness=%u image=%u action=%d attempt=" UINT64_FORMAT "\n",
+		cluster_node_id, round->phase, f.master.state->holder_status.valid,
+		f.master.state->holder_status.payload_bytes, f.master.state->holder_image.payload_bytes,
+		action, round->request.assertion_sequence);
+	UT_ASSERT_EQ(action, RESOURCE_X_BOOTSTRAP_ROUND_PREDECESSOR_WAIT);
+	UT_ASSERT_EQ(round->highest_attempt_floor, floor);
+	UT_ASSERT_EQ(round->request.assertion_sequence, 0);
+	UT_ASSERT_EQ(caller.joined_request.assertion_sequence, 0);
+	UT_ASSERT_EQ(dispatch.kind, 0);
+
+	/* An elapsed observation budget does not terminate this real predecessor.
+	 * The CV releases all enrollment state before the caller retries. */
+	sleeps = fake_cv_sleep_count;
+	HOLDER_EQ(cluster_pcm_lock_resource_x_predecessor_wait_exact(&request_buf.tag,
+		cluster_node_id, session, formation, 0, fake_pcm_clock_us - 1, 2000), RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(fake_cv_sleep_count, sleeps + 1);
+	UT_ASSERT(!fake_cv_prepared);
+
+	UT_ASSERT_EQ(undo_observe(&f, formation, session + 1, 5000000, &caller, &dispatch),
+				 RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED);
+	UT_ASSERT(strstr(fake_round_detail, "fail_branch=P2") != NULL);
+	UT_ASSERT(!cluster_pcm_rx_last_step_gate_frozen());
+	f.master.state->holder_status.payload[RESOURCE_X_WITNESS_V4_BYTES - 1] ^= 1;
+	UT_ASSERT_EQ(undo_observe(&f, formation, session, 5000000, &caller, &dispatch),
+				 RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED);
+	UT_ASSERT(strstr(fake_round_detail, "fail_branch=P2") != NULL);
+	UT_ASSERT(!cluster_pcm_rx_last_step_gate_frozen());
+	f.master.state->holder_status.payload[RESOURCE_X_WITNESS_V4_BYTES - 1] ^= 1;
+	UT_ASSERT_EQ(round->highest_attempt_floor, floor);
+	UT_ASSERT_EQ(round->request.assertion_sequence, 0);
+	if (!published) {
+		UT_ASSERT(cluster_resource_x_reconfig_cutover_begin_native_exact(&freeze));
+		UT_ASSERT_EQ(undo_observe(&f, formation, session, 5000000, &caller, &dispatch),
+					 RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED);
+		UT_ASSERT(strstr(fake_round_detail, "fail_branch=P1") != NULL);
+		UT_ASSERT(cluster_pcm_rx_last_step_gate_frozen());
+		UT_ASSERT(!cluster_pcm_rx_last_step_gate_frozen());
+		UT_ASSERT_EQ(undo_observe(&f, formation + 1, session, 5000000, &caller, &dispatch),
+					 RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED);
+		UT_ASSERT(!cluster_pcm_rx_last_step_gate_frozen());
+		UT_ASSERT_EQ(undo_observe(&f, formation, 0, 5000000, &caller, &dispatch),
+					 RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED);
+		UT_ASSERT(strstr(fake_round_detail, "fail_branch=P6") != NULL);
+		UT_ASSERT(!cluster_pcm_rx_last_step_gate_frozen());
+		return;
+	}
+
+	/* Finish the source's original work, both sends, SourceSettlement and the
+	 * physical ACK.  No cleaner's retry can substitute for any of them. */
+	UT_ASSERT(holder_control_settlement(&f, &settlement, RESOURCE_X_OUTCOME_QUIET_NO_IMAGE));
+	HOLDER_EQ(cluster_pcm_lock_resource_x_source_drain_complete_exact(&f.work,
+		RESOURCE_X_APPLY_APPLIED), RESOURCE_X_APPLY_APPLIED);
+	holder_send_control(&f, false, true);
+	holder_send_control(&f, true, true);
+	HOLDER_EQ(cluster_pcm_lock_resource_x_acquire_read_source_settlement_exact(&settlement, 0, 61),
+			  RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(undo_observe(&f, formation, session, 5000000, &caller, &dispatch),
+				 RESOURCE_X_BOOTSTRAP_ROUND_PREDECESSOR_WAIT);
+	holder_send_control(&f, false, true);
+	sleeps = fake_cv_sleep_count;
+	HOLDER_EQ(cluster_pcm_lock_resource_x_predecessor_wait_exact(&request_buf.tag, cluster_node_id,
+		session, formation, 0, fake_pcm_clock_us + 1000, 2000), RESOURCE_X_APPLY_DUPLICATE);
+	UT_ASSERT_EQ(fake_cv_sleep_count, sleeps);
+	UT_ASSERT_EQ(undo_observe(&f, formation, session, 0, &caller, &dispatch),
+				 RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED);
+	UT_ASSERT(strstr(fake_round_detail, "fail_branch=P3") != NULL);
+	MyBackendType = B_LMS;
+	stop_new_work_allowed = false;
+	UT_ASSERT_EQ(undo_observe(&f, formation, session, 5000000, &caller, &dispatch),
+				 RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED);
+	UT_ASSERT(strstr(fake_round_detail, "fail_branch=P4") != NULL);
+	MyBackendType = B_UNDO_CLEANER;
+	round->highest_attempt_floor = UINT64_MAX - 1;
+	UT_ASSERT_EQ(undo_observe(&f, formation, session, 5000000, &caller, &dispatch),
+				 RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED);
+	UT_ASSERT(strstr(fake_round_detail, "fail_branch=P5") != NULL);
+	round->highest_attempt_floor = floor;
+	UT_ASSERT_EQ(undo_observe(&f, formation, session, 5000000, &caller, &dispatch),
+				 RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST);
+	UT_ASSERT(round->request.assertion_sequence > floor);
+	UT_ASSERT_EQ(dispatch.kind, RESOURCE_X_WIRE_PREASSERT_BOOTSTRAP);
+	stop_new_work_allowed = true;
+}
+UT_TEST(test_undo_master_pending_full_pair) { undo_master_pair(false); }
+UT_TEST(test_undo_master_published_full_pair) { undo_master_pair(true); }
+
+UT_TEST(test_frozen_resident_round_requires_unissued_base_and_empty_head)
+{
+	HolderFixture f;
+	ClusterPcmOwnSnapshot base;
+	ResourceXDecodedAcquireIntent episode = {0};
+	ResourceXAssertion assertion;
+	ResourceXReconfigToken freeze;
+	ResourceXAcquisitionRef terminal;
+	ResourceXDecodedFrame dispatch;
+	struct StopPcmEntryLayout *entry;
+
+	if (!holder_stage_role(&f, PCM_STATE_S, PCM_STATE_X, 0)) { UT_ASSERT(false); return; }
+	UT_ASSERT_EQ(cluster_bufmgr_pcm_own_snapshot(&request_buf, &base), CLUSTER_PCM_OWN_OK);
+	UT_ASSERT(resource_x_assertion_init(&base.tag, cluster_node_id, &assertion));
+	entry = hash_search((HTAB *)&fake_pcm_htab_token, &base.tag, HASH_FIND, NULL);
+	UT_ASSERT(entry != NULL);
+	if (entry == NULL) return;
+	episode.requester_incarnation = cluster_qvotec_get_self_incarnation();
+	episode.backend_generation = 44;
+	episode.backend_id = 1;
+	episode.buffer_id = request_buf.buf_id;
+	episode.base_generation = base.generation;
+	episode.reservation_token = base.reservation_token + 1;
+	episode.cluster_epoch = 17;
+	episode.r4_generation = 77;
+	episode.path = RESOURCE_X_ACQUIRE_RESIDENT;
+	UT_ASSERT(cluster_resource_x_reconfig_cutover_begin_native_exact(&freeze));
+	for (int fault = 0; fault < 6; fault++) {
+		if (fault == 1) episode.base_generation++;
+		if (fault == 2) entry->resource_x_bootstrap_round.send.pending = 1;
+		if (fault == 3) entry->resource_x_bootstrap_round.phase = 1;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_round_step_exact(&assertion, 0,
+			fault == 4 ? f.gate.formation + 1 : f.gate.formation,
+			f.block.common.master_session_incarnation + (fault == 5), 77, 1, 1, 1000, 900, 100, 50,
+			&base, &episode, &dispatch, &terminal), RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED);
+		UT_ASSERT_EQ(cluster_pcm_rx_last_step_gate_frozen(), fault == 0);
+		UT_ASSERT_EQ(dispatch.kind, 0);
+		UT_ASSERT_EQ(entry->resource_x_bootstrap_round.highest_attempt_floor, 0);
+		if (fault == 1) episode.base_generation--;
+		if (fault == 2) entry->resource_x_bootstrap_round.send.pending = 0;
+		if (fault == 3) entry->resource_x_bootstrap_round.phase = 0;
+	}
+}
+
 static void test_legacy_status_is_passive_and_retires_with_original_mapping(void);
 static void test_legacy_control_runs_real_holder_and_replays_only_committed_status(void);
 static void test_legacy_selected_s_loan_keeps_PI_until_exact_settlement(void);
@@ -1502,7 +1691,10 @@ int holder_clean_fixture_main(void)
 int main(void)
 #endif
 {
-	UT_PLAN(51);
+	UT_PLAN(54);
+	UT_RUN(test_frozen_resident_round_requires_unissued_base_and_empty_head);
+	UT_RUN(test_undo_master_pending_full_pair);
+	UT_RUN(test_undo_master_published_full_pair);
 	UT_RUN(test_legacy_status_is_passive_and_retires_with_original_mapping);
 	UT_RUN(test_legacy_selected_s_loan_keeps_PI_until_exact_settlement);
 	UT_RUN(test_legacy_control_runs_real_holder_and_replays_only_committed_status);

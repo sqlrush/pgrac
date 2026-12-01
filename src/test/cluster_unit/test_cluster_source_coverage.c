@@ -358,6 +358,14 @@ static void coverage_source_job(bool imported)
 	if (wb_shared->inbound_state != WB_QUEUED) goto done;
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_drain_complete_exact(&work, RESOURCE_X_APPLY_BAD_STATE), RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_coverage_snapshot_exact(&work, &block), RESOURCE_X_APPLY_APPLIED);
+	/* The unissued clean-up caller observes the same retained cover throughout
+	 * the original PAGE writeback. A different master session cannot join it. */
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_predecessor_wait_exact(&block.common.logical_assertion.resource,
+		2, block.common.master_session_incarnation, block.common.resource_formation, 0,
+		fake_pcm_clock_us + 1000, 1000), RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_predecessor_wait_exact(&block.common.logical_assertion.resource,
+		2, block.common.master_session_incarnation + 1, block.common.resource_formation, 0,
+		fake_pcm_clock_us + 1000, 1000), RESOURCE_X_APPLY_STALE);
 	MyBackendType = B_BG_WRITER;
 	UT_ASSERT(wb_source_tick());
 	UT_ASSERT_EQ(coverage_plans, 1); UT_ASSERT_EQ(coverage_releases, 1);

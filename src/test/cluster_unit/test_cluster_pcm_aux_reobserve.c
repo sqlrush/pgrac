@@ -93,9 +93,9 @@ static ResourceXApplyResult
 fixture_acquire_internal(BufferDesc *buf, const BufferTag *tag, uint64 r4, uint64 direct_generation,
 						 uint64 direct_token, bool join, uint64 *deadline,
 						 ResourceXAuxiliaryAcquireContext *context, bool *creation_reobserve,
-						 ResourceXAcquisitionRef *out)
+						 bool *pass_deferred, ResourceXAcquisitionRef *out)
 {
-	UT_ASSERT(creation_reobserve == NULL);
+	UT_ASSERT(creation_reobserve == NULL && pass_deferred == NULL);
 	UT_ASSERT(buf != NULL);
 	UT_ASSERT(BufferTagsEqual(&context->resource, tag));
 	UT_ASSERT_EQ(r4, context->r4_record_generation);
@@ -201,8 +201,10 @@ fixture_open_gate(ResourceXGateSnapshot *gate)
 /* The acquired-authority branches are not part of this fixture: reaching
  * them after NOT_FOUND must fail, never manufacture a grant for the test. */
 static ResourceXApplyResult
-fixture_resident_x(BufferDesc *buf, const BufferTag *tag, uint64 r4, bool *barrier)
+fixture_resident_x(BufferDesc *buf, const BufferTag *tag, uint64 r4, bool *barrier,
+	bool *pass_deferred)
 {
+	UT_ASSERT(pass_deferred == NULL);
 	UT_ASSERT(BufferTagsEqual(&buf->tag, tag));
 	UT_ASSERT_EQ(tag->forkNum, VISIBILITYMAP_FORKNUM);
 	UT_ASSERT_EQ(r4, 6);
@@ -249,7 +251,7 @@ fixture_heap_lock_inner(Buffer buffer, bool *barrier, bool *replaced, bool *tran
 	UT_ASSERT(cluster_bufmgr_pcm_x_writer_prepare_target(
 				  buf, &tag, PCM_LOCK_MODE_X, 6, &deadline,
 				  barrier != NULL ? barrier : &local_barrier,
-				  transient != NULL ? transient : &local_transient, context)
+				  transient != NULL ? transient : &local_transient, context, NULL)
 			  == NULL);
 	UT_ASSERT(context != NULL && !context->reobserve);
 }
@@ -826,7 +828,7 @@ UT_TEST(fsm_handoff_is_excluded_and_vm_mapping_stays_pinned)
 		memcpy(&untouched, &fixture_buffers[0], sizeof(untouched));
 		UT_ASSERT(cluster_bufmgr_pcm_x_writer_prepare_target(&fixture_buffers[0], &tag,
 															 PCM_LOCK_MODE_X, 6, &deadline,
-															 &barrier, &transient, &context)
+															 &barrier, &transient, &context, NULL)
 				  == NULL);
 		UT_ASSERT(!context.reobserve);
 		UT_ASSERT_EQ(fixture_core_calls, 0);
@@ -857,7 +859,7 @@ UT_TEST(actual_prepare_does_not_turn_failed_history_or_namespace_into_retry)
 		if (sigsetjmp(fixture_error, 1) == 0) {
 			(void)cluster_bufmgr_pcm_x_writer_prepare_target(&fixture_buffers[0], &tag,
 															 PCM_LOCK_MODE_X, 6, &deadline,
-															 &barrier, &transient, &context);
+															 &barrier, &transient, &context, NULL);
 			UT_ASSERT(false);
 		}
 		UT_ASSERT_EQ(fixture_errors, 1);

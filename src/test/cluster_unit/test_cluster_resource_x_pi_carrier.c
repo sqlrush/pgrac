@@ -1479,6 +1479,35 @@ UT_TEST(test_initial_residency_cannot_discharge_existing_local_PI)
 	pi_end();
 }
 
+UT_TEST(test_sealed_current_mapping_survives_only_unissued_reservation_turnover)
+{
+	PiFixture f;
+	ClusterPcmOwnSnapshot base, observed;
+	ClusterPcmLocalPiSnapshotV1 original;
+	char *page = f.source.page.data;
+
+	UT_ASSERT(pi_bodyless_start(&f, &base));
+	base.buffer_type = BUF_TYPE_CURRENT;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&base, page),
+				 RESOURCE_X_APPLY_APPLIED);
+	observed = base;
+	pi_abort_unissued(&observed, 2);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&observed, page),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT(!cluster_pcm_lock_resource_x_quiet_pi_exact(7, &observed, &f.last, page));
+	observed.buffer_type = BUF_TYPE_PI;
+	UT_ASSERT(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&observed, page)
+			  != RESOURCE_X_APPLY_APPLIED);
+	observed.buffer_type = BUF_TYPE_CURRENT;
+	page[BLCKSZ - 1] ^= 1;
+	UT_ASSERT(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&observed, page)
+			  != RESOURCE_X_APPLY_APPLIED);
+	page[BLCKSZ - 1] ^= 1;
+	UT_ASSERT(cluster_pcm_local_pi_snapshot_v1(base.tag, &original));
+	UT_ASSERT(memcmp(&original, &f.local, sizeof(original)) == 0);
+	pi_end();
+}
+
 UT_TEST(test_unissued_token_turnover_keeps_original_PI_until_typed_retirement)
 {
 	PiFixture f;
@@ -1828,7 +1857,8 @@ UT_TEST(test_master_head_waits_for_live_claim_and_original_settlement_ACK)
 int
 main(void)
 {
-	UT_PLAN(42);
+	UT_PLAN(43);
+	UT_RUN(test_sealed_current_mapping_survives_only_unissued_reservation_turnover);
 	UT_RUN(test_original_X_to_N_source_retires_after_unissued_token_turnover);
 	UT_RUN(test_unissued_token_turnover_keeps_original_PI_until_typed_retirement);
 	UT_RUN(test_pi_master_arms_settlement_without_retiring_pi);

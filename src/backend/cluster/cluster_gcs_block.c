@@ -10875,6 +10875,9 @@ cluster_gcs_block_acquire_begin(BufferDesc *buf, const ClusterPcmOwnSnapshot *ba
 		fill->preparing = false;
 		if (fill->round_prepared)
 			break;
+		if (fill->periodic_writer && action == RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED
+			&& cluster_pcm_rx_last_step_gate_frozen())
+			return RESOURCE_X_APPLY_LOCAL_WAIT;
 		if (action != RESOURCE_X_BOOTSTRAP_ROUND_WAIT
 			&& action != RESOURCE_X_BOOTSTRAP_ROUND_PREDECESSOR_WAIT
 			&& action != RESOURCE_X_BOOTSTRAP_ROUND_BACKPRESSURE)
@@ -17359,7 +17362,7 @@ static ResourceXApplyResult gcs_block_resource_x_target_acquire_internal_trace_i
 	BufferDesc *buf, const BufferTag *expected_resource, uint64 r4_record_generation,
 	uint64 direct_init_ownership_generation, uint64 direct_init_reservation_token, bool join_only,
 	uint64 *absolute_deadline_us_io, ResourceXAuxiliaryAcquireContext *aux_context,
-	bool *creation_reobserve_out, ResourceXAcquisitionRef *ref_out);
+	bool *creation_reobserve_out, bool *pass_deferred, ResourceXAcquisitionRef *ref_out);
 
 /* A completed ordinary X keeps node residency independently of its original
  * executor. Export its original ref to the existing writer/use ledger; this
@@ -17419,6 +17422,22 @@ gcs_block_resource_x_acquire_cached_x_ref_exact(BufferDesc *buf,
 	}
 }
 
+/* Only an unjoined maintenance pass may leave this entry to the
+ * earlier source. It owns neither a dispatch nor a reservation. */
+static bool
+gcs_block_resource_x_defer_unjoined_pass(ResourceXBootstrapRoundAction action,
+	const ResourceXCallerWitness *caller, bool *pass_deferred)
+{
+	if (pass_deferred == NULL || caller->joined_request.assertion_sequence != 0
+		|| caller->failed_attempt != 0
+		|| (action != RESOURCE_X_BOOTSTRAP_ROUND_PREDECESSOR_WAIT
+			&& (action != RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED
+				|| !cluster_pcm_rx_last_step_gate_frozen())))
+		return false;
+	*pass_deferred = true;
+	return true;
+}
+
 /* Keep the existing trace bracket around cached ordinary use and the
  * original non-cached/direct-init owner. */
 static ResourceXApplyResult
@@ -17426,7 +17445,7 @@ gcs_block_resource_x_target_acquire_internal(
 	BufferDesc *buf, const BufferTag *expected_resource, uint64 r4_record_generation,
 	uint64 direct_init_ownership_generation, uint64 direct_init_reservation_token, bool join_only,
 	uint64 *absolute_deadline_us_io, ResourceXAuxiliaryAcquireContext *aux_context,
-	bool *creation_reobserve_out, ResourceXAcquisitionRef *ref_out)
+	bool *creation_reobserve_out, bool *pass_deferred, ResourceXAcquisitionRef *ref_out)
 {
 	ClusterXpScope trace;
 	ResourceXApplyResult result;
@@ -17443,7 +17462,7 @@ gcs_block_resource_x_target_acquire_internal(
 		return gcs_block_resource_x_target_acquire_internal_trace_impl(
 			buf, expected_resource, r4_record_generation, direct_init_ownership_generation,
 			direct_init_reservation_token, join_only, absolute_deadline_us_io, aux_context,
-			creation_reobserve_out, ref_out);
+			creation_reobserve_out, pass_deferred, ref_out);
 	}
 	cluster_xp_begin(&trace, CLXP_RESOURCE_X_ACQUIRE);
 	PG_TRY();
@@ -17458,7 +17477,7 @@ gcs_block_resource_x_target_acquire_internal(
 			result = gcs_block_resource_x_target_acquire_internal_trace_impl(
 				buf, expected_resource, r4_record_generation, direct_init_ownership_generation,
 				direct_init_reservation_token, join_only, absolute_deadline_us_io, aux_context,
-				creation_reobserve_out, ref_out);
+				creation_reobserve_out, pass_deferred, ref_out);
 	}
 	PG_FINALLY();
 	{
@@ -17473,7 +17492,7 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(
 	BufferDesc *buf, const BufferTag *expected_resource, uint64 r4_record_generation,
 	uint64 direct_init_ownership_generation, uint64 direct_init_reservation_token, bool join_only,
 	uint64 *absolute_deadline_us_io, ResourceXAuxiliaryAcquireContext *aux_context,
-	bool *creation_reobserve_out, ResourceXAcquisitionRef *ref_out)
+	bool *creation_reobserve_out, bool *pass_deferred, ResourceXAcquisitionRef *ref_out)
 {
 	BufferTag resource;
 	ClusterPcmOwnSnapshot own;
@@ -18352,6 +18371,10 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(
 					&terminal_ref);
 				cluster_content_trace_pair_event(BufferDescriptorGetBuffer(buf),
 					CLPAIR_ROUND_STEP, (int32)action);
+				if (gcs_block_resource_x_defer_unjoined_pass(action, caller_witness, pass_deferred)) {
+					result = RESOURCE_X_APPLY_LOCAL_WAIT;
+					break;
+				}
 				if (cached_local_x)
 					cluster_content_trace_pair_event(BufferDescriptorGetBuffer(buf),
 						CLPAIR_CACHED_X_SAMPLE, 0);
@@ -18566,7 +18589,7 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(
 						continue;
 					}
 					diagnostic_stage = "round-fail-closed";
-					result = RESOURCE_X_APPLY_STALE;
+					result = pass_deferred != NULL ? RESOURCE_X_APPLY_RECOVERY_BLOCKED : RESOURCE_X_APPLY_STALE;
 					break;
 				}
 				if (action == RESOURCE_X_BOOTSTRAP_ROUND_PREDECESSOR_WAIT) {
@@ -18945,6 +18968,8 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(
 				diagnostic_stage, diagnostic_request_sequence, ended_us);
 	}
 	cluster_semantic_activation_leave(&admission);
+	if (pass_deferred != NULL && *pass_deferred)
+		return result;
 	if (creation_reobserve) {
 		Assert(result == RESOURCE_X_APPLY_NOT_FOUND);
 		Assert(creation_reobserve_out != NULL);
@@ -19405,7 +19430,7 @@ cluster_gcs_resource_x_target_acquire_exact(BufferDesc *buf, uint64 r4_record_ge
 											ResourceXAcquisitionRef *ref_out)
 {
 	return gcs_block_resource_x_target_acquire_internal(buf, NULL, r4_record_generation, 0, 0,
-														false, NULL, NULL, NULL, ref_out);
+														false, NULL, NULL, NULL, NULL, ref_out);
 }
 
 ResourceXApplyResult
@@ -19413,13 +19438,15 @@ cluster_gcs_resource_x_target_acquire_until_exact(BufferDesc *buf,
 												  const BufferTag *expected_resource,
 												  uint64 r4_record_generation,
 												  uint64 *absolute_deadline_us_io,
-												  ResourceXAcquisitionRef *ref_out)
+												  bool *pass_deferred, ResourceXAcquisitionRef *ref_out)
 {
+	if (pass_deferred != NULL)
+		*pass_deferred = false;
 	if (expected_resource == NULL || absolute_deadline_us_io == NULL)
 		return RESOURCE_X_APPLY_INVALID;
 	return gcs_block_resource_x_target_acquire_internal(
 		buf, expected_resource, r4_record_generation, 0, 0, false, absolute_deadline_us_io, NULL,
-		NULL, ref_out);
+		NULL, pass_deferred, ref_out);
 }
 
 ResourceXApplyResult
@@ -19450,7 +19477,7 @@ cluster_gcs_resource_x_target_acquire_reobserve_exact(BufferDesc *buf,
 		return RESOURCE_X_APPLY_STALE;
 	return gcs_block_resource_x_target_acquire_internal(
 		buf, expected_resource, r4_record_generation, 0, 0, false, &context->absolute_deadline_us,
-		context, NULL, ref_out);
+		context, NULL, NULL, ref_out);
 }
 
 ResourceXApplyResult
@@ -19467,7 +19494,7 @@ cluster_gcs_resource_x_target_direct_init_acquire_exact(
 		return RESOURCE_X_APPLY_INVALID;
 	return gcs_block_resource_x_target_acquire_internal(
 		buf, expected_resource, r4_record_generation, direct_init_ownership_generation,
-		direct_init_reservation_token, false, NULL, NULL, creation_reobserve_out, ref_out);
+		direct_init_reservation_token, false, NULL, NULL, creation_reobserve_out, NULL, ref_out);
 }
 
 ResourceXApplyResult
@@ -19481,7 +19508,7 @@ cluster_gcs_resource_x_target_direct_init_join_exact(BufferDesc *buf,
 		return RESOURCE_X_APPLY_INVALID;
 	return gcs_block_resource_x_target_acquire_internal(
 		buf, expected_resource, 0, direct_init_ownership_generation, direct_init_reservation_token,
-		true, NULL, NULL, NULL, ref_out);
+		true, NULL, NULL, NULL, NULL, ref_out);
 }
 
 ResourceXApplyResult

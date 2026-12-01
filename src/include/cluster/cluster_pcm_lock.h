@@ -376,6 +376,7 @@ extern void cluster_pcm_rx_rejected_follower_note(uint64 before_generation,
 												  uint64 after_generation);
 extern void cluster_pcm_rx_dispatch_note(bool head_dispatch);
 extern uint8 cluster_pcm_rx_last_step_head_failure(void);
+extern bool cluster_pcm_rx_last_step_gate_frozen(void);
 
 /* One immediate wait result, process-local diagnostics only. */
 typedef enum PcmRxWaitFailure {
@@ -2193,7 +2194,7 @@ extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_s_preemption_res
 extern bool cluster_pcm_lock_resource_x_quiet_pi_exact(int32 buffer_id, const struct ClusterPcmOwnSnapshot *native,
 	const ClusterPageWalBindingV1 *wal, const char *page);
 extern bool cluster_pcm_lock_resource_x_resident_pi_wait_exact(int32 buffer_id,
-	const struct ClusterPcmOwnSnapshot *pending, bool require_empty_pi_history);
+	const struct ClusterPcmOwnSnapshot *pending, bool require_empty_pi_history, const char page[BLCKSZ]);
 extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_preempted_base_exact(
 	const ResourceXInstallClaimJoinObservation *observation, const ResourceXDecodedAcquireIntent *episode,
 	struct ClusterPcmOwnSnapshot *base);

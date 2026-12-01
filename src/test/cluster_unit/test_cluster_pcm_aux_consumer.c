@@ -219,11 +219,19 @@ fixture_acquire(BufferDesc *buf, const BufferTag *tag, uint64 r4_generation, uin
 	return RESOURCE_X_APPLY_APPLIED;
 }
 
+static ResourceXBootstrapRoundAction fixture_pass_action;
+static ResourceXCallerWitness fixture_pass_caller;
+static bool fixture_pass_frozen;
+#define cluster_pcm_rx_last_step_gate_frozen() fixture_pass_frozen
+#include "test_cluster_pcm_aux_pass_decision.inc"
+#undef cluster_pcm_rx_last_step_gate_frozen
+static uint32 fixture_gate_phase = RESOURCE_X_GATE_OPEN;
+
 static bool
 fixture_gate(ResourceXGateSnapshot *gate)
 {
 	memset(gate, 0, sizeof(*gate));
-	gate->phase = RESOURCE_X_GATE_OPEN;
+	gate->phase = fixture_gate_phase;
 	gate->formation = 2;
 	return true;
 }
@@ -425,10 +433,10 @@ pg_attribute_unused() fixture_object_current(uint64 revision)
  * Distributed acquisition remains an explicit fixture boundary. */
 static ResourceXApplyResult
 cluster_bufmgr_pcm_acquire_resident_x(BufferDesc *buf, const BufferTag *tag,
-	uint64 generation, bool *barrier)
+	uint64 generation, bool *barrier, bool *pass_deferred)
 {
 	UT_ASSERT(buf == &fixture_buf && BufferTagsEqual(tag, &fixture_buf.tag));
-	UT_ASSERT(!fixture_content_held && barrier == NULL);
+	UT_ASSERT(!fixture_content_held);
 	UT_ASSERT_EQ(generation, fixture_ledger_context.r4_record_generation);
 	/* This fixture already owns X. The ordinary N/S acquisition driver is
 	 * exercised separately; cached X continues to the real ledger consumer. */
@@ -439,12 +447,17 @@ cluster_bufmgr_pcm_acquire_resident_x(BufferDesc *buf, const BufferTag *tag,
 
 static ResourceXApplyResult
 fixture_writer_acquire(BufferDesc *buf, const BufferTag *tag, uint64 generation, uint64 *deadline,
-					   ResourceXAcquisitionRef *out)
+					   bool *pass_deferred, ResourceXAcquisitionRef *out)
 {
 	UT_ASSERT(buf == &fixture_buf && BufferTagsEqual(tag, &fixture_buf.tag));
 	UT_ASSERT(!fixture_content_held);
 	UT_ASSERT_EQ(generation, fixture_ledger_context.r4_record_generation);
 	UT_ASSERT(deadline != NULL);
+	if (fixture_pass_action != 0) {
+		if (gcs_block_resource_x_defer_unjoined_pass(fixture_pass_action, &fixture_pass_caller, pass_deferred))
+			return RESOURCE_X_APPLY_LOCAL_WAIT;
+		return RESOURCE_X_APPLY_RECOVERY_BLOCKED;
+	}
 	*out = fixture_ledger_context.ref;
 	return RESOURCE_X_APPLY_APPLIED;
 }
@@ -1006,6 +1019,39 @@ UT_TEST(test_actual_writer_object_scope_does_not_change_other_routes)
 	}
 }
 
+UT_TEST(test_maintenance_pass_defers_only_proven_pre_mutation_wait)
+{
+	for (int n = 0; n < 6; n++) {
+		volatile bool barrier = false, transient = false;
+		volatile bool caught = false;
+		uint64 deadline = 0;
+
+		fixture_ledger_reset();
+		fixture_pass_action = n == 0 || n >= 4 ? RESOURCE_X_BOOTSTRAP_ROUND_PREDECESSOR_WAIT
+			: RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED;
+		fixture_pass_frozen = n == 1;
+		memset(&fixture_pass_caller, 0, sizeof(fixture_pass_caller));
+		if (n == 4) fixture_pass_caller.joined_request.assertion_sequence = 1;
+		if (n == 5) fixture_pass_caller.failed_attempt = 1;
+		fixture_gate_phase = n == 1 || n == 2 ? RESOURCE_X_GATE_FROZEN : RESOURCE_X_GATE_OPEN;
+		if (sigsetjmp(fixture_error, 1) == 0) {
+			ClusterPcmXWriterLedgerEntry *entry = cluster_bufmgr_pcm_x_writer_prepare_target(
+				&fixture_buf, &fixture_buf.tag, PCM_LOCK_MODE_X, 6, &deadline,
+				(bool *)&barrier, (bool *)&transient, NULL, (bool *)&transient);
+			UT_ASSERT_NULL(entry);
+		} else
+			caught = true;
+		UT_ASSERT_EQ(caught, n >= 2);
+		UT_ASSERT_EQ(transient, n < 2);
+		UT_ASSERT(!barrier && !fixture_content_held);
+		UT_ASSERT_NULL(cluster_bufmgr_pcm_x_writer_find(&fixture_buf));
+		UT_ASSERT_EQ(fixture_state.private_refcount, 1);
+		UT_ASSERT_EQ(fixture_state.flags, 0);
+		UT_ASSERT_EQ(fixture_activate, 0);
+	}
+	fixture_pass_action = 0;
+	fixture_gate_phase = RESOURCE_X_GATE_OPEN;
+}
 UT_TEST(test_actual_normal_prepare_binds_object_sample_after_exact_grant)
 {
 	for (int allowed = 0; allowed <= 1; allowed++) {
@@ -1014,7 +1060,7 @@ UT_TEST(test_actual_normal_prepare_binds_object_sample_after_exact_grant)
 		fixture_ledger_reset();
 		fixture_object_allowed = allowed != 0;
 		entry = cluster_bufmgr_pcm_x_writer_prepare_target(
-			&fixture_buf, &fixture_buf.tag, PCM_LOCK_MODE_X, 6, &deadline, NULL, NULL, NULL);
+			&fixture_buf, &fixture_buf.tag, PCM_LOCK_MODE_X, 6, &deadline, NULL, NULL, NULL, NULL);
 		UT_ASSERT_NOT_NULL(entry);
 		UT_ASSERT_EQ(fixture_object_samples, 1);
 		UT_ASSERT_EQ(
@@ -1031,7 +1077,8 @@ UT_TEST(test_actual_normal_prepare_binds_object_sample_after_exact_grant)
 int
 main(void)
 {
-	UT_PLAN(19);
+	UT_PLAN(20);
+	UT_RUN(test_maintenance_pass_defers_only_proven_pre_mutation_wait);
 	UT_RUN(test_vm_peer_formats_between_arm_and_gate);
 	UT_RUN(test_vm_stale_gate_rejects_invalid_mapping_or_proof);
 	UT_RUN(test_unproven_not_found_keeps_original_creation_cleanup);

@@ -755,6 +755,24 @@ UT_TEST(test_malformed_page_and_tuple_geometry_retains_without_write)
 	}
 }
 
+UT_TEST(test_deferred_cleaner_receipt_progresses_on_the_next_pass)
+{
+	for (int lock = 1; lock <= 2; lock++) {
+		reuse_setup(true);
+		reuse_fail_lock = lock;
+		reuse_expect_retained();
+		UT_ASSERT_EQ(reuse_locks, lock);
+		UT_ASSERT_EQ(reuse_pins, 0);
+		UT_ASSERT_EQ(reuse_enters, reuse_leaves);
+		/* The next pass reobserves this same APPLIED receipt. */
+		reuse_fail_lock = 0;
+		UT_ASSERT(reuse_run());
+		UT_ASSERT_EQ(reuse_handle.participant->cleaned_count, 1);
+		UT_ASSERT_EQ(reuse_pins, 0);
+		UT_ASSERT_EQ(reuse_xlocks, 0);
+	}
+}
+
 UT_TEST(test_authority_and_both_current_rounds_remain_mandatory)
 {
 	unsigned leg;
@@ -2030,7 +2048,8 @@ UT_TEST(test_shared_cleaner_missing_identity_retains_receipt_without_mutation)
 int
 main(void)
 {
-	UT_PLAN(49);
+	UT_PLAN(50);
+	UT_RUN(test_deferred_cleaner_receipt_progresses_on_the_next_pass);
 	UT_RUN(test_aborted_history_final_guard_rejects_change_after_second_current);
 	UT_RUN(test_aborted_history_retires_only_with_all_three_proofs_without_floor);
 	UT_RUN(test_aborted_history_never_uses_absence_of_live_owner_as_abort_proof);

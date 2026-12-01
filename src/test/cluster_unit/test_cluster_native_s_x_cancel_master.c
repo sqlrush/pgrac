@@ -423,7 +423,7 @@ vm_lock_internal(Buffer buffer, int mode, bool *barrier, const ClusterBufferBarr
 	UT_ASSERT(request_private_pin(buffer) > 0);
 	if (replaced != NULL) *replaced = false;
 	entry = cluster_bufmgr_pcm_x_writer_prepare_target(&request_buf, &request_buf.tag,
-		PCM_LOCK_MODE_X, 77, &deadline, barrier, transient, aux);
+		PCM_LOCK_MODE_X, 77, &deadline, barrier, transient, aux, NULL);
 	UT_ASSERT(entry != NULL);
 	if (entry != NULL) {
 		LWLockAcquire(entry->content_lock, LW_EXCLUSIVE);

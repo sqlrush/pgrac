@@ -362,6 +362,34 @@ cluster_page_wal_resident_pi_snapshot_locked_v1(BufferDesc *buf, ClusterPageWalB
 	return page_wal_pi_snapshot_locked(buf, true, out);
 }
 
+/* A structural invalidation releases first independently of latest. Sample
+ * its exact slot, published LSN and immutable record under the buffer header.
+ * The returned values are copies, with no new references or flush authority. */
+bool
+cluster_page_wal_pi_first_snapshot_locked_v1(BufferDesc *buf, ClusterPageWalRefV1 *ref,
+	ClusterPageWalBindingV1 *binding)
+{
+	static const PageWalSlot empty;
+	const PageWalSlot *first;
+	XLogRecPtr floor;
+
+	if (bindings == NULL || buf == NULL || buf->buf_id < 0 || buf->buf_id >= NBuffers
+		|| ref == NULL || binding == NULL || (pg_atomic_read_u32(&buf->state) & BM_LOCKED) == 0)
+		return false;
+	first = &firsts[buf->buf_id];
+	floor = pg_atomic_read_u64(&first_lsns[buf->buf_id]);
+	if (floor == InvalidXLogRecPtr) {
+		if (memcmp(first, &empty, sizeof(empty)) != 0)
+			return false;
+		memset(binding, 0, sizeof(*binding));
+	} else if (floor != first->start
+		|| !cluster_page_wal_ref_read_v1(first, BufTagGetRelFileLocator(&buf->tag),
+			buf->tag.forkNum, buf->tag.blockNum, binding))
+		return false;
+	*ref = *first;
+	return true;
+}
+
 ClusterPageWalCaptureResultV1
 cluster_page_wal_eviction_snapshot_locked_v1(BufferDesc *buf, const ClusterPcmOwnSnapshot *fence,
 											 uint32 caller_pins, ClusterPageWalBindingV1 *out)

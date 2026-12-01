@@ -34,10 +34,10 @@ static ResourceXApplyResult
 gcs_block_resource_x_target_acquire_internal_trace_impl(
 	BufferDesc *buf, const BufferTag *tag, uint64 r4, uint64 native, uint64 token,
 	bool join, uint64 *deadline, ResourceXAuxiliaryAcquireContext *aux,
-	bool *creation, ResourceXAcquisitionRef *ref)
+	bool *creation, bool *pass_deferred, ResourceXAcquisitionRef *ref)
 {
 	(void)buf; (void)tag; (void)r4; (void)native; (void)token; (void)join;
-	(void)deadline; (void)aux; (void)creation; (void)ref;
+	(void)deadline; (void)aux; (void)creation; (void)pass_deferred; (void)ref;
 	wc_legacy++;
 	/* Preserve the original driver's input rejection at this leaf. */
 	if (deadline != NULL && *deadline == UINT64_MAX)
@@ -139,7 +139,7 @@ wc_acquire(ResourceXAcquisitionRef *ref)
 {
 	uint64 deadline = 0;
 	return cluster_gcs_resource_x_target_acquire_until_exact(&request_buf, &request_base.tag,
-		77, &deadline, ref);
+		77, &deadline, NULL, ref);
 }
 static ClusterPcmXWriterLedgerEntry *wc_prepare(void)
 {
@@ -148,7 +148,7 @@ static ClusterPcmXWriterLedgerEntry *wc_prepare(void)
 	PG_TRY();
 	{
 		entry = cluster_bufmgr_pcm_x_writer_prepare_target(&request_buf, &request_base.tag,
-			PCM_LOCK_MODE_X, 77, &deadline, NULL, NULL, NULL);
+			PCM_LOCK_MODE_X, 77, &deadline, NULL, NULL, NULL, NULL);
 	}
 	PG_CATCH(); { /* Keep an original ERROR as a failed method, not an abort. */ }
 	PG_END_TRY();
@@ -293,7 +293,7 @@ UT_TEST(test_cached_X_does_not_replace_non_X_or_known_new_owners)
 		if (n == 0) request_buf.pcm_state = PCM_STATE_N;
 		UT_ASSERT_EQ(gcs_block_resource_x_target_acquire_internal(&request_buf,
 			&request_base.tag, 77, n ? request_base.generation : 0,
-			n ? prepared_episode.reservation_token : 0, false, &deadline, NULL, NULL, &ref),
+			n ? prepared_episode.reservation_token : 0, false, &deadline, NULL, NULL, NULL, &ref),
 			RESOURCE_X_APPLY_RECOVERY_BLOCKED);
 		UT_ASSERT_EQ(wc_legacy, 1);
 		UT_ASSERT_EQ(request_shared.rings[1].count, 1);
@@ -306,7 +306,7 @@ UT_TEST(test_cached_X_public_deadline_guard_precedes_cached_success)
 		ResourceXAuxiliaryAcquireContext aux = {0}; BufferTag old;
 		XD_REQUIRE(wc_start(&f)); cluster_xnode_profile_enabled = trace;
 		UT_ASSERT_EQ(cluster_gcs_resource_x_target_acquire_until_exact(&request_buf,
-			&request_base.tag, 77, &deadline, &ref), RESOURCE_X_APPLY_INVALID);
+			&request_base.tag, 77, &deadline, NULL, &ref), RESOURCE_X_APPLY_INVALID);
 		old = request_base.tag; old.forkNum = VISIBILITYMAP_FORKNUM;
 		aux.active = true; aux.resource = old; aux.r4_record_generation = 77;
 		aux.absolute_deadline_us = UINT64_MAX;

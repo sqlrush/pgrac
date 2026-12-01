@@ -153,8 +153,11 @@ UT_TEST(test_released_unissued_GP_allows_resident_request_wait_and_fill)
 		RESIDENT_REQUIRE_EQ(cluster_gcs_block_resident_read_begin(&request_buf, &request_base,
 			request_token, &read.request), RESOURCE_X_APPLY_APPLIED);
 		UT_ASSERT_EQ(ordinary_sends, 1);
-		UT_ASSERT(cluster_pcm_lock_resource_x_resident_pi_wait_exact(0, &pending, false));
-		UT_ASSERT(!cluster_pcm_lock_resource_x_resident_pi_wait_exact(0, &pending, true));
+		UT_ASSERT(cluster_pcm_lock_resource_x_resident_pi_wait_exact(0, &pending, false, disk_shared.data));
+		disk_shared.data[BLCKSZ - 1] ^= 1;
+		UT_ASSERT(!cluster_pcm_lock_resource_x_resident_pi_wait_exact(0, &pending, false, disk_shared.data));
+		disk_shared.data[BLCKSZ - 1] ^= 1;
+		UT_ASSERT(!cluster_pcm_lock_resource_x_resident_pi_wait_exact(0, &pending, true, disk_shared.data));
 		RESIDENT_REQUIRE_EQ(cluster_gcs_block_first_fill_wait(&read.request), RESOURCE_X_APPLY_APPLIED);
 		RESIDENT_REQUIRE_EQ(claim_get(), RESOURCE_X_APPLY_APPLIED);
 		cluster_enabled = cluster_shared_config = true;

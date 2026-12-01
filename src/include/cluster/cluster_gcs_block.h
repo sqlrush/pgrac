@@ -95,6 +95,7 @@ typedef struct ClusterGcsFirstFill {
 	uint32 master_connection;
 	bool preparing;
 	bool round_prepared;
+	bool periodic_writer; /* Permit deferring a proven, unissued freeze. */
 } ClusterGcsFirstFill;
 
 /* One S/X request on the original owned reservation. Joining evidence does
@@ -4874,9 +4875,11 @@ cluster_gcs_resource_x_target_acquire_exact(BufferDesc *buf, uint64 r4_record_ge
 /* Stack-only retry variant for the bufmgr pre-use handoff.  A zero input
  * freezes the ordinary R7 absolute deadline; subsequent calls must present
  * the same nonzero value and can never refresh it. */
+/* A pass-based caller may yield its unjoined local wait to its scheduler.
+ * The out flag is true only for that adjudicated pre-dispatch decision. */
 extern ResourceXApplyResult cluster_gcs_resource_x_target_acquire_until_exact(
 	BufferDesc *buf, const BufferTag *expected_resource, uint64 r4_record_generation,
-	uint64 *absolute_deadline_us_io, ResourceXAcquisitionRef *ref_out);
+	uint64 *absolute_deadline_us_io, bool *pass_deferred, ResourceXAcquisitionRef *ref_out);
 
 /* Only a deliberate, unpinned VM/FSM handoff owner may opt into this entry.
  * NOT_FOUND plus context->reobserve exports no authority and requires the

@@ -141,7 +141,16 @@ static void ordinary_leave(ClusterSemanticAdmissionToken *admission)
 {
 	UT_ASSERT(admission->entered); admission->entered = false; ordinary_leaves++;
 }
-static uint64 ordinary_now(void) { return ++fake_pcm_clock_us; }
+static void (*ordinary_on_now)(void);
+static uint64 ordinary_now(void)
+{
+	if (ordinary_on_now != NULL) {
+		void (*run)(void) = ordinary_on_now;
+		ordinary_on_now = NULL;
+		run();
+	}
+	return ++fake_pcm_clock_us;
+}
 static uint64 ordinary_budget(void) { return 9000000; }
 static void ordinary_deliver(void);
 static void ordinary_pause(void)

@@ -16,7 +16,7 @@ static void xd_content_release(LWLock *lock)
 }
 
 static ResourceXApplyResult cluster_bufmgr_pcm_acquire_resident_x(
-	BufferDesc *buf, const BufferTag *expected, uint64 r4, bool *barrier);
+	BufferDesc *buf, const BufferTag *expected, uint64 r4, bool *barrier, bool *pass_deferred);
 
 #include "cluster/cluster_pcm_x_bufmgr.h"
 #include "cluster/cluster_xnode_profile.h"
@@ -49,10 +49,10 @@ static ResourceXApplyResult
 gcs_block_resource_x_target_acquire_internal_trace_impl(
 	BufferDesc *buf, const BufferTag *tag, uint64 r4, uint64 native, uint64 token,
 	bool join, uint64 *deadline, ResourceXAuxiliaryAcquireContext *aux,
-	bool *creation, ResourceXAcquisitionRef *ref)
+	bool *creation, bool *pass_deferred, ResourceXAcquisitionRef *ref)
 {
 	(void)buf; (void)tag; (void)r4; (void)native; (void)token; (void)join;
-	(void)deadline; (void)aux; (void)creation; (void)ref;
+	(void)deadline; (void)aux; (void)creation; (void)pass_deferred; (void)ref;
 	wc_legacy++;
 	/* Preserve the original driver's input rejection at this leaf. */
 	if (deadline != NULL && *deadline == UINT64_MAX)
@@ -201,7 +201,7 @@ static ClusterPcmXWriterLedgerEntry *rx_prepare(bool *barrier)
 	ClusterPcmXWriterLedgerEntry *volatile entry = NULL;
 	PG_TRY(); {
 		entry = cluster_bufmgr_pcm_x_writer_prepare_target(&request_buf, &request_buf.tag,
-			PCM_LOCK_MODE_X, 77, &deadline, barrier, NULL, NULL);
+			PCM_LOCK_MODE_X, 77, &deadline, barrier, NULL, NULL, NULL);
 	} PG_CATCH(); { } PG_END_TRY();
 	return entry;
 }
@@ -288,9 +288,9 @@ UT_TEST(test_cleaner_completes_and_settles_first_fill_resident_S_and_resident_X)
 			header = stage_header_lock(&request_buf);
 			cluster_pcm_own_snapshot_locked(&request_buf, &pending);
 			UnlockBufHdr(&request_buf, header);
-			UT_ASSERT(cluster_pcm_lock_resource_x_resident_pi_wait_exact(request_buf.buf_id, &pending, false));
+			UT_ASSERT(cluster_pcm_lock_resource_x_resident_pi_wait_exact(request_buf.buf_id, &pending, false, disk_shared.data));
 			RESIDENT_REQUIRE_EQ(cluster_gcs_block_first_fill_wait(&request), RESOURCE_X_APPLY_APPLIED);
-			UT_ASSERT(!cluster_pcm_lock_resource_x_resident_pi_wait_exact(request_buf.buf_id, &pending, false));
+			UT_ASSERT(!cluster_pcm_lock_resource_x_resident_pi_wait_exact(request_buf.buf_id, &pending, false, disk_shared.data));
 			RESIDENT_REQUIRE_EQ(claim_get(), RESOURCE_X_APPLY_APPLIED);
 			cluster_enabled = cluster_shared_config = true;
 			RESIDENT_REQUIRE_EQ(cluster_bufmgr_pcm_own_acquire_stage_begin_exact(&request_buf,
@@ -312,6 +312,95 @@ UT_TEST(test_cleaner_completes_and_settles_first_fill_resident_S_and_resident_X)
 		RESIDENT_REQUIRE_EQ(rf_ack(false), RESOURCE_X_APPLY_APPLIED);
 		UT_ASSERT_EQ(request_entry()->resource_x_bootstrap_round.delivery_executor_purpose,
 					 RESOURCE_X_DELIVERY_ACQUIRE_READ_SETTLED);
+		complete_idle();
+	}
+}
+
+UT_TEST(test_cleaner_resident_x_pre_dispatch_peer_wait_keeps_work_for_next_pass)
+{
+	bool deferred = false, barrier = false, transient = false;
+	uint64 deadline = 0;
+	volatile bool threw = false;
+	ClusterPcmXWriterLedgerEntry *entry;
+
+	rx_writer_start(2, 4);
+	MyBackendType = B_UNDO_CLEANER;
+	MyBackendId = request_proc.backendId = InvalidBackendId;
+	request_proc.pgprocno = MaxBackends + 2;
+	ordinary_peer_unready_once = true;
+	PG_TRY(); {
+		UT_ASSERT(cluster_bufmgr_pcm_x_writer_prepare_target(&request_buf, &request_buf.tag,
+			PCM_LOCK_MODE_X, 77, &deadline, &barrier, &transient, NULL, &deferred) == NULL);
+	} PG_CATCH(); { threw = true; } PG_END_TRY();
+	UT_ASSERT(!threw && deferred && !barrier);
+	UT_ASSERT_EQ(wc_waits, 0);
+	UT_ASSERT_EQ(wc_failures, 0);
+	UT_ASSERT_EQ(ordinary_sends, 0);
+	UT_ASSERT_EQ(ordinary_leaves, 1);
+	UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0);
+	UT_ASSERT_EQ(cluster_pcm_own_delivery_attempt_get(0), 0);
+	UT_ASSERT_EQ(request_buf.pcm_state, PCM_STATE_N);
+	UT_ASSERT_EQ(request_buf.buffer_type, BUF_TYPE_PI);
+	UT_ASSERT(cluster_bufmgr_pcm_x_writer_find(&request_buf) == NULL);
+	if (!threw && deferred) {
+		entry = rx_prepare(NULL);
+		UT_ASSERT(entry != NULL);
+		UT_ASSERT_EQ(ordinary_sends, 1);
+		UT_ASSERT_EQ(request_buf.pcm_state, PCM_STATE_X);
+		if (entry != NULL) cluster_bufmgr_pcm_x_writer_clear(entry);
+	}
+	complete_idle();
+}
+
+static bool rx_hard_gate;
+static void rx_change_gate_before_round(void)
+{
+	ResourceXGateSnapshot gate;
+	ResourceXReconfigToken token;
+
+	UT_ASSERT(cluster_pcm_lock_resource_x_gate_snapshot(&gate));
+	UT_ASSERT_EQ(gate.phase, RESOURCE_X_GATE_OPEN);
+	if (rx_hard_gate)
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_fail_closed_exact(&gate), RESOURCE_X_APPLY_APPLIED);
+	else
+		UT_ASSERT(cluster_resource_x_reconfig_freeze(gate.formation, gate.formation + 1, &token));
+}
+
+UT_TEST(test_cleaner_resident_x_unissued_freeze_releases_only_original_gp_and_yields_pass)
+{
+	for (int cut = 0; cut < 3; cut++) {
+		volatile bool threw = false;
+		bool deferred = false, barrier = false, transient = false;
+		uint64 deadline = 0;
+		int pins;
+
+		rx_writer_start(2, 4);
+		MyBackendType = B_UNDO_CLEANER;
+		MyBackendId = request_proc.backendId = InvalidBackendId;
+		request_proc.pgprocno = MaxBackends + 2;
+		pins = request_private_pin(BufferDescriptorGetBuffer(&request_buf));
+		/* GCS sampled master 0. A changed placement cannot defer even under FROZEN. */
+		fake_gcs_master_node = cut == 2 ? 2 : 0;
+		rx_hard_gate = cut == 1;
+		ordinary_on_now = rx_change_gate_before_round;
+		PG_TRY(); {
+			UT_ASSERT(cluster_bufmgr_pcm_x_writer_prepare_target(&request_buf, &request_buf.tag,
+				PCM_LOCK_MODE_X, 77, &deadline, &barrier, &transient, NULL, &deferred) == NULL);
+		} PG_CATCH(); { threw = true; } PG_END_TRY();
+		UT_ASSERT_EQ(threw, cut != 0);
+		if (!threw) { UT_ASSERT(deferred); UT_ASSERT(!barrier); }
+		UT_ASSERT_EQ(wc_failures, cut == 0 ? 0 : 1);
+		UT_ASSERT(ordinary_on_now == NULL);
+		UT_ASSERT_EQ(wc_waits, 0);
+		UT_ASSERT_EQ(ordinary_sends, 0);
+		UT_ASSERT_EQ(wc_legacy, 0);
+		UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0);
+		UT_ASSERT_EQ(cluster_pcm_own_delivery_attempt_get(0), 0);
+		UT_ASSERT_EQ(request_private_pin(BufferDescriptorGetBuffer(&request_buf)), pins);
+		UT_ASSERT(cluster_bufmgr_pcm_x_writer_find(&request_buf) == NULL);
+		UT_ASSERT(!LWLockHeldByMe(BufferDescriptorGetContentLock(&request_buf)));
+		UT_ASSERT(!ResourceOwnerHasBufferIO(original_io_owner, 1));
+		UT_ASSERT_EQ(ordinary_leaves, 1);
 		complete_idle();
 	}
 }
@@ -1031,7 +1120,9 @@ UT_TEST(test_local_S_X_retains_exact_local_WAL_binding_and_independent_PI)
 int main(void)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
-	UT_PLAN(34);
+	UT_PLAN(36);
+	UT_RUN(test_cleaner_resident_x_pre_dispatch_peer_wait_keeps_work_for_next_pass);
+	UT_RUN(test_cleaner_resident_x_unissued_freeze_releases_only_original_gp_and_yields_pass);
 	UT_RUN(test_cleaner_completes_and_settles_first_fill_resident_S_and_resident_X);
 	UT_RUN(test_resident_X_disk_and_remote_S_X_complete_original_native_owners);
 	UT_RUN(test_resident_X_completed_replay_never_copies_or_commits_twice);

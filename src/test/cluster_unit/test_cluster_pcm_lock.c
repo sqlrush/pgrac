@@ -683,6 +683,9 @@ static bool fake_cv_signaled = false;
 static uint32 fake_cv_sleep_wait_event = 0;
 static bool fake_cv_shutdown_on_sleep = false;
 static bool fake_error_use_pg_exception_stack = false;
+static bool fake_capture_round_log;
+static bool fake_handling_log;
+static char fake_round_detail[1024];
 static int fake_last_sqlerrcode = 0;
 volatile sig_atomic_t ProcDiePending = false;
 volatile uint32 InterruptHoldoffCount = 0;
@@ -1516,7 +1519,8 @@ cluster_gcs_block_fallback_verify_refresh(struct BufferDesc *buf pg_attribute_un
 bool
 errstart(int elevel, const char *domain pg_attribute_unused())
 {
-	return elevel >= ERROR;
+	fake_handling_log = elevel == LOG && fake_capture_round_log;
+	return fake_handling_log || elevel >= ERROR;
 }
 
 bool
@@ -1529,6 +1533,10 @@ void
 errfinish(const char *filename pg_attribute_unused(), int lineno pg_attribute_unused(),
 		  const char *funcname pg_attribute_unused())
 {
+	if (fake_handling_log) {
+		fake_handling_log = false;
+		return;
+	}
 	ut_ereport_fired_count++;
 	if ((fake_error_use_pg_exception_stack || ut_ereport_jump_armed) && PG_exception_stack != NULL)
 		siglongjmp(*PG_exception_stack, 1);
@@ -1562,8 +1570,15 @@ errhint(const char *fmt pg_attribute_unused(), ...)
 }
 
 int
-errdetail(const char *fmt pg_attribute_unused(), ...)
+errdetail(const char *fmt, ...)
 {
+	if (fake_handling_log && strstr(fmt, "fail_branch=") != NULL) {
+		va_list args;
+
+		va_start(args, fmt);
+		vsnprintf(fake_round_detail, sizeof(fake_round_detail), fmt, args);
+		va_end(args);
+	}
 	return 0;
 }
 
@@ -18707,12 +18722,23 @@ check_resource_x_source_settlement_drains_only_the_exact_retained_pair(bool dele
 		UT_ASSERT(settlement_test_release_calls > before);
 		UT_ASSERT_EQ(settlement_test_acks, 0);
 		UT_ASSERT_EQ(settlement_test_staged_ack.state, RESOURCE_X_INTENT_SLOT_STAGED);
+		/* A legacy settlement retains a short proof in the original physical
+		 * ACK slot.  Only its callback discharges that transport dependency. */
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_predecessor_wait_exact(&tag, 0,
+			settlement.common.master_session_incarnation, settlement.common.resource_formation,
+			0, fake_pcm_clock_us + 5000, 1000), RESOURCE_X_APPLY_APPLIED);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_predecessor_wait_exact(&tag, 0,
+			settlement.common.master_session_incarnation + 1, settlement.common.resource_formation,
+			0, fake_pcm_clock_us + 5000, 1000), RESOURCE_X_APPLY_STALE);
 		UT_ASSERT_EQ(gcs_block_resource_x_source_settlement_ingress(&env, &settlement, 61),
 					 RESOURCE_X_APPLY_DUPLICATE);
 		UT_ASSERT_EQ(settlement_test_fences, 0);
 		UT_ASSERT(cluster_pcm_lock_resource_x_outbound_transport_complete_exact(
 			&settlement_test_staged_ack, true, fake_pcm_clock_us));
 		settlement_test_acks++;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_predecessor_wait_exact(&tag, 0,
+			settlement.common.master_session_incarnation, settlement.common.resource_formation,
+			0, fake_pcm_clock_us + 5000, 1000), RESOURCE_X_APPLY_DUPLICATE);
 		settlement_test_wb = false;
 		UT_ASSERT_EQ(settlement_test_acks, 1);
 		UT_ASSERT_EQ(settlement_test_fences, 0);

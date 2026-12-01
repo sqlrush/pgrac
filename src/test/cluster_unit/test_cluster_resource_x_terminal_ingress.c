@@ -2710,7 +2710,7 @@ failed_round_snapshot(BufferDesc *buf, ClusterPcmOwnSnapshot *out)
 }
 
 static bool
-run_actual_failed_round_observation(bool direct_init, bool join_only,
+run_actual_failed_round_observation(bool direct_init, bool join_only, bool *pass_deferred,
 									ResourceXApplyResult *result_out)
 {
 	ClusterSemanticAdmissionToken admission
@@ -2800,7 +2800,7 @@ UT_TEST(test_actual_failed_round_observation_retries_only_exact_predecessor_shap
 			} else
 				peer_observation_gap
 					= CLUSTER_SEMANTIC_RESOURCE_X_PEER_OPEN_IMAGE_OBSERVATION_PENDING;
-			UT_ASSERT(run_actual_failed_round_observation(false, false, &result));
+			UT_ASSERT(run_actual_failed_round_observation(false, false, NULL, &result));
 			UT_ASSERT_EQ(terminal_pause_calls, 1);
 			UT_ASSERT_EQ(installs + publishes + evict_enqueues, 0);
 		}
@@ -2822,8 +2822,15 @@ UT_TEST(test_actual_failed_round_observation_retries_only_exact_predecessor_shap
 			failed_round_live.generation++;
 		if (leg == 2)
 			scenario = 10;
-		UT_ASSERT(!run_actual_failed_round_observation(leg == 3, leg == 4, &result));
+		UT_ASSERT(!run_actual_failed_round_observation(leg == 3, leg == 4, NULL, &result));
 		UT_ASSERT_EQ(result, RESOURCE_X_APPLY_STALE);
+		if (leg == 0) {
+			bool deferred = false;
+
+			UT_ASSERT(!run_actual_failed_round_observation(false, false, &deferred, &result));
+			UT_ASSERT_EQ(result, RESOURCE_X_APPLY_RECOVERY_BLOCKED);
+			UT_ASSERT(!deferred);
+		}
 		UT_ASSERT_EQ(terminal_pause_calls, 0);
 	}
 	session_gap = false;

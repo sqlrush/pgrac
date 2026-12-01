@@ -227,6 +227,11 @@ extern bool cluster_page_wal_pi_snapshot_locked_v1(struct BufferDesc *buf,
 extern ClusterPageWalCaptureResultV1 cluster_page_wal_resident_pi_snapshot_locked_v1(struct BufferDesc *buf,
 															ClusterPageWalBindingV1 *out);
 
+/* Exact first duty (empty or attributed) copied under the native header.
+ * Incomplete publication or unattributed first is refused. No reference is acquired. */
+extern bool cluster_page_wal_pi_first_snapshot_locked_v1(struct BufferDesc *buf,
+	ClusterPageWalRefV1 *ref, ClusterPageWalBindingV1 *binding);
+
 /* Original cached-X eviction owner: header locked, exact X+REVOKING fence,
  * clean bytes and only the caller's optional pin. An absent attribution is
  * explicit and cannot certify DATA or retire any responsibility. */

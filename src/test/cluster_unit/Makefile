@@ -5109,7 +5109,7 @@ clean distclean maintainer-clean:
 		test_cluster_pcm_eviction_owner.inc test_cluster_pcm_clock_sweep.inc \
 		test_cluster_resource_x_eviction_owner.inc \
 		test_cluster_resource_x_failed_round_observation.inc \
-		test_cluster_pcm_aux_consumer.inc test_cluster_pcm_aux_vm_init.inc test_cluster_pcm_aux_ledger.inc test_cluster_pcm_writer_prepare.inc \
+		test_cluster_pcm_aux_pass_decision.inc test_cluster_pcm_aux_pass_decision.inc.tmp test_cluster_pcm_aux_consumer.inc test_cluster_pcm_aux_vm_init.inc test_cluster_pcm_aux_ledger.inc test_cluster_pcm_writer_prepare.inc \
 		test_cluster_ctrc_dispatch.inc \
 		test_cluster_ctrc_run_pass.inc \
 		test_cluster_ctrc_read_scope.inc \
@@ -6317,7 +6317,11 @@ test_cluster_pcm_writer_prepare.inc: $(top_srcdir)/src/backend/storage/buffer/bu
 	     emit { print } /^}/ { emit=0 } END { if (found != 1) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
-test_cluster_pcm_aux_consumer: test_cluster_pcm_aux_consumer.c unit_test.h \
+test_cluster_pcm_aux_pass_decision.inc: $(top_srcdir)/src/backend/cluster/cluster_gcs_block.c Makefile
+	awk '/^gcs_block_resource_x_defer_unjoined_pass\(/ { print "static bool"; emit=1; n++ } \
+	     emit { print } /^}/ { emit=0 } END { if (n != 1 || emit) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+test_cluster_pcm_aux_consumer: test_cluster_pcm_aux_consumer.c unit_test.h test_cluster_pcm_aux_pass_decision.inc \
 		test_cluster_pcm_aux_consumer.inc test_cluster_pcm_aux_vm_init.inc test_cluster_pcm_aux_ledger.inc test_cluster_pcm_writer_prepare.inc \
 		$(CLUSTER_PCM_DIRECT_INIT_O) $(CLUSTER_RESOURCE_X_IDENTITY_O)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(CLUSTER_PCM_DIRECT_INIT_O) \
