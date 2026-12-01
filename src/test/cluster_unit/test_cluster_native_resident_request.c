@@ -132,9 +132,21 @@ UT_TEST(test_resident_current_and_PI_issue_once_and_passively_join)
 {
 	for (unsigned profile = 1; profile <= 2; profile++) {
 		ClusterGcsFirstFill request; ClusterPcmOwnEntry own;
+		ClusterPcmOwnSnapshot pending;
+		uint32 header;
 		resident_start(&request, profile); own = request_own;
 		RESIDENT_REQUIRE_EQ(cluster_gcs_block_resident_read_begin(&request_buf, &request_base, request_token, &request), RESOURCE_X_APPLY_APPLIED);
 		UT_ASSERT_EQ(request.episode.path, RESOURCE_X_ACQUIRE_RESIDENT);
+		header = stage_header_lock(&request_buf);
+		cluster_pcm_own_snapshot_locked(&request_buf, &pending);
+		UnlockBufHdr(&request_buf, header);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_pi_wait_exact(request_buf.buf_id, &pending, false),
+			pending.buffer_type == BUF_TYPE_PI);
+		/* Original N/PI has no retained WAL endpoints in this fixture. */
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_pi_wait_exact(request_buf.buf_id, &pending, true),
+			pending.buffer_type == BUF_TYPE_PI);
+		pending.generation++;
+		UT_ASSERT(!cluster_pcm_lock_resource_x_resident_pi_wait_exact(request_buf.buf_id, &pending, false));
 		UT_ASSERT_EQ(cluster_gcs_block_first_fill_wait(&request), RESOURCE_X_APPLY_APPLIED);
 		UT_ASSERT_EQ(ordinary_sends, 1); UT_ASSERT(memcmp(&own, &request_own, sizeof(own)) == 0);
 		resident_unchanged_bytes(); cluster_gcs_block_first_fill_end(&request); complete_idle();

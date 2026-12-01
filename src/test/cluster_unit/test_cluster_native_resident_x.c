@@ -277,10 +277,18 @@ UT_TEST(test_cleaner_completes_and_settles_first_fill_resident_S_and_resident_X)
 		if (path == 0) {
 			RX_REQUIRE(ordinary_run(&fill));
 		} else {
+			ClusterPcmOwnSnapshot pending;
+			uint32 header;
+
 			RESIDENT_REQUIRE_EQ(cluster_gcs_block_acquire_begin(&request_buf, &request_base,
 				request_token, RESOURCE_X_ACQUIRE_RESIDENT,
 				path == 1 ? PCM_STATE_S : PCM_STATE_X, &request), RESOURCE_X_APPLY_APPLIED);
+			header = stage_header_lock(&request_buf);
+			cluster_pcm_own_snapshot_locked(&request_buf, &pending);
+			UnlockBufHdr(&request_buf, header);
+			UT_ASSERT(cluster_pcm_lock_resource_x_resident_pi_wait_exact(request_buf.buf_id, &pending, false));
 			RESIDENT_REQUIRE_EQ(cluster_gcs_block_first_fill_wait(&request), RESOURCE_X_APPLY_APPLIED);
+			UT_ASSERT(!cluster_pcm_lock_resource_x_resident_pi_wait_exact(request_buf.buf_id, &pending, false));
 			RESIDENT_REQUIRE_EQ(claim_get(), RESOURCE_X_APPLY_APPLIED);
 			cluster_enabled = cluster_shared_config = true;
 			RESIDENT_REQUIRE_EQ(cluster_bufmgr_pcm_own_acquire_stage_begin_exact(&request_buf,

@@ -316,7 +316,7 @@ static void holder_native_start(PcmState mode)
 	holder_interrupt_repairs = holder_interrupt_releases = 0;
 	holder_requester_connection = 83; holder_requester_node = 1;
 }
-static bool holder_start_role(HolderFixture *f, PcmState mode, PcmState target, int32 holder)
+static bool holder_stage_role(HolderFixture *f, PcmState mode, PcmState target, int32 holder)
 {
 	uint32 state;
 	holder_native_start(mode);
@@ -332,13 +332,18 @@ static bool holder_start_role(HolderFixture *f, PcmState mode, PcmState target, 
 		ut_master_session = f->block.body.acquire_decision.holders[holder].boot_incarnation;
 	}
 	UT_ASSERT(cluster_pcm_lock_resource_x_gate_snapshot(&f->gate));
-	if (cluster_pcm_lock_resource_x_acquire_s_source_forward_exact(&f->block, 0, 77, 61)
-		!= RESOURCE_X_APPLY_APPLIED || !holder_probe(&f->work)) return false;
 	state = request_header_lock(&request_buf);
 	cluster_pcm_own_snapshot_locked(&request_buf, &request_base);
 	UnlockBufHdr(&request_buf, state);
 	return true;
 }
+static bool holder_forward(HolderFixture *f)
+{
+	return cluster_pcm_lock_resource_x_acquire_s_source_forward_exact(&f->block, 0, 77, 61)
+		== RESOURCE_X_APPLY_APPLIED && holder_probe(&f->work);
+}
+static bool holder_start_role(HolderFixture *f, PcmState mode, PcmState target, int32 holder)
+{ return holder_stage_role(f, mode, target, holder) && holder_forward(f); }
 static bool holder_start_target(HolderFixture *f, PcmState mode, PcmState target) { return holder_start_role(f, mode, target, 0); }
 static bool holder_start_mode(HolderFixture *f, PcmState mode) { return holder_start_target(f, mode, PCM_STATE_S); }
 static bool holder_start(HolderFixture *f) { return holder_start_mode(f, PCM_STATE_X); }
@@ -355,6 +360,200 @@ static ResourceXApplyResult holder_finish(HolderFixture *f)
 	if (result != RESOURCE_X_APPLY_APPLIED) return result;
 	return gcs_block_resource_x_acquire_s_source_finish_owned(&f->block, 0, 77, &request_buf, &f->prepared);
 }
+/* Keep the later resident E dispatched while the original LMS finishes the
+ * earlier master's S holder work. */
+static void holder_wrong_peer(void);
+#ifdef NATIVE_HOLDER_WRITEBACK
+static ClusterPageWalBindingV1 writeback_install_wal(void);
+#endif
+static void
+holder_preempt_later_x(int holder, bool dirty, PcmState target)
+{
+	HolderFixture f;
+	ClusterGcsFirstFill later = {0};
+	ClusterPcmOwnSnapshot quiet;
+	ResourceXApplyResult result;
+	uint32 state;
+	uint64 token;
+	int32 id;
+#ifdef NATIVE_HOLDER_WRITEBACK
+	ClusterPageWalBindingV1 wal = {0};
+#endif
+
+	if (!holder_stage_role(&f, PCM_STATE_S, target, holder)) { UT_ASSERT(false); return; }
+	if (dirty) {
+#ifdef NATIVE_HOLDER_WRITEBACK
+		cluster_enabled = cluster_shared_config = true;
+		cluster_page_wal_shmem_init();
+		wal = writeback_install_wal();
+#endif
+		pg_atomic_fetch_or_u32(&request_buf.state, BM_DIRTY | BM_JUST_DIRTIED);
+	}
+	state = request_header_lock(&request_buf);
+	cluster_pcm_own_snapshot_locked(&request_buf, &request_base);
+	UT_ASSERT_EQ(cluster_pcm_own_reservation_begin_exact(0, request_base.generation,
+		PCM_OWN_FLAG_GRANT_PENDING, &token), CLUSTER_PCM_OWN_OK);
+	UnlockBufHdr(&request_buf, state);
+	cluster_shared_catalog = true;
+	MyBackendType = B_BACKEND;
+	MyProc = &request_proc;
+	request_prepared.common.logical_assertion.resource = request_buf.tag;
+	ordinary_active = &later;
+	ordinary_master_session = f.block.common.master_session_incarnation;
+	result = cluster_gcs_block_acquire_begin(&request_buf, &request_base, token,
+		RESOURCE_X_ACQUIRE_RESIDENT, PCM_STATE_X, &later);
+	UT_ASSERT_EQ(result, RESOURCE_X_APPLY_APPLIED); if (result != RESOURCE_X_APPLY_APPLIED) return;
+	UT_ASSERT_EQ(ordinary_sends, 1);
+	MyBackendType = B_LMS;
+	if (!holder_forward(&f)) { UT_ASSERT(false); return; }
+	if (dirty) {
+		result = holder_capture(&f);
+		UT_ASSERT_EQ(result, RESOURCE_X_APPLY_BAD_STATE);
+		UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), PCM_OWN_FLAG_GRANT_PENDING);
+		UT_ASSERT_EQ(pg_atomic_read_u32(&request_buf.state) & BM_DIRTY, 0);
+	}
+	/* Lose the peer after protected capture, before the immutable pair takes it. */
+	holder_after_prepare = holder_wrong_peer;
+	UT_ASSERT_EQ(holder_capture(&f), RESOURCE_X_APPLY_STALE);
+	holder_after_prepare = NULL;
+	holder_peer_current = true;
+	UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), PCM_OWN_FLAG_GRANT_PENDING);
+	UT_ASSERT_EQ(cluster_pcm_own_reservation_token_get(0), token);
+	UT_ASSERT_EQ(cluster_pcm_own_gen_get(0), request_base.generation);
+	result = holder_capture(&f);
+	UT_ASSERT_EQ(result, RESOURCE_X_APPLY_APPLIED); if (result != RESOURCE_X_APPLY_APPLIED) return;
+	UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), PCM_OWN_FLAG_REVOKING);
+	UT_ASSERT_EQ(cluster_pcm_own_reservation_token_get(0), token);
+	if (target == PCM_STATE_S) {
+		ResourceXDecodedFrame image;
+		ResourceXDecodedAcquireIntent borrowed;
+		ResourceXAcquireSSourceState phase;
+		ClusterPcmOwnSnapshot prepared;
+
+		/* Interrupt after the physical return and before publishing its read
+		 * pair. Exactly the same S/g/t GP must allow the original LMS to resume. */
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_snapshot_exact(&f.block, 0,
+			&id, &prepared, &image, &phase), RESOURCE_X_APPLY_APPLIED);
+		UT_ASSERT_EQ(phase, RESOURCE_X_ACQUIRE_S_SOURCE_PENDING);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_preemption_resume_exact(&f.block,
+			0, id, &prepared, &borrowed), RESOURCE_X_APPLY_APPLIED);
+		UT_ASSERT_EQ(cluster_bufmgr_pcm_own_finish_preempted_s_source(&request_buf, &prepared,
+			&quiet, &borrowed), CLUSTER_PCM_OWN_OK);
+		UT_ASSERT_EQ(quiet.flags, 0); UT_ASSERT_EQ(quiet.reservation_token, token);
+	}
+	result = holder_finish(&f);
+	UT_ASSERT_EQ(result, RESOURCE_X_APPLY_APPLIED); if (result != RESOURCE_X_APPLY_APPLIED) return;
+	if (target == PCM_STATE_S) {
+		UT_ASSERT_EQ(request_buf.pcm_state, PCM_STATE_S);
+		UT_ASSERT_EQ(request_buf.buffer_type, BUF_TYPE_SCUR);
+		UT_ASSERT_EQ(cluster_pcm_own_gen_get(0), request_base.generation);
+		UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), PCM_OWN_FLAG_GRANT_PENDING);
+		UT_ASSERT_EQ(cluster_pcm_own_reservation_token_get(0), token);
+		UT_ASSERT_EQ(holder_finish(&f), RESOURCE_X_APPLY_DUPLICATE);
+		UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), PCM_OWN_FLAG_GRANT_PENDING);
+		/* The original conversion subsequently consumes the returned GP.
+		 * Replaying the read must leave that later native generation intact. */
+		state = request_header_lock(&request_buf);
+		UT_ASSERT_EQ(cluster_pcm_own_writer_grant_commit_exact(0, request_base.generation,
+			token, &quiet.generation), CLUSTER_PCM_OWN_OK);
+		request_buf.pcm_state = PCM_STATE_X;
+		request_buf.buffer_type = BUF_TYPE_XCUR;
+		UnlockBufHdr(&request_buf, state);
+		UT_ASSERT_EQ(holder_finish(&f), RESOURCE_X_APPLY_DUPLICATE);
+		UT_ASSERT_EQ(request_buf.pcm_state, PCM_STATE_X);
+		UT_ASSERT_EQ(cluster_pcm_own_gen_get(0), quiet.generation);
+		UT_ASSERT_EQ(cluster_pcm_own_writer_activation_token_get(0), token);
+		return;
+	}
+	UT_ASSERT_EQ(request_buf.pcm_state, PCM_STATE_N); UT_ASSERT_EQ(request_buf.buffer_type, BUF_TYPE_PI);
+	UT_ASSERT_EQ(cluster_pcm_own_gen_get(0), request_base.generation + 1);
+	UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), PCM_OWN_FLAG_GRANT_PENDING);
+	UT_ASSERT_EQ(cluster_pcm_own_reservation_token_get(0), token + 1);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_handoff_snapshot_exact(
+		&f.block, 0, &id, &quiet), RESOURCE_X_APPLY_DUPLICATE);
+	UT_ASSERT_EQ(quiet.generation, request_base.generation + 1);
+	UT_ASSERT_EQ(quiet.reservation_token, token); UT_ASSERT_EQ(quiet.flags, 0);
+	state = request_header_lock(&request_buf);
+	cluster_pcm_own_snapshot_locked(&request_buf, &quiet);
+	UnlockBufHdr(&request_buf, state);
+	UT_ASSERT(cluster_pcm_lock_resource_x_resident_pi_wait_exact(id, &quiet, false));
+#ifdef NATIVE_HOLDER_WRITEBACK
+	if (dirty) {
+		ClusterPcmLocalPiSnapshotV1 local;
+
+		/* The earlier ordinary hint write has its native lineage but no
+		 * logical PI yet. A new recorded obligation closes the empty case. */
+		UT_ASSERT(cluster_pcm_local_pi_record_v1(quiet.tag, &wal));
+		UT_ASSERT(cluster_pcm_local_pi_snapshot_v1(quiet.tag, &local));
+		UT_ASSERT(local.first.record_start != 0 && local.last.record_start != 0);
+		UT_ASSERT(!cluster_pcm_lock_resource_x_resident_pi_wait_exact(id, &quiet, true));
+	}
+#endif
+	UT_ASSERT(!cluster_pcm_lock_resource_x_resident_pi_wait_exact(id + 1, &quiet, false));
+	quiet.reservation_token--;
+	UT_ASSERT(!cluster_pcm_lock_resource_x_resident_pi_wait_exact(id, &quiet, false));
+}
+UT_TEST(test_holder_preempts_later_resident_x_for_compatible_S_read)
+{ holder_preempt_later_x(0, false, PCM_STATE_S); }
+/* A real local S conversion can coexist with an earlier v1 master command.
+ * V1 carries no complete decision or master enqueue order. */
+UT_TEST(test_legacy_control_requires_independent_local_holder_evidence)
+{
+	HolderFixture f;
+	ClusterGcsFirstFill later = {0};
+	ClusterPcmResourceXBootstrapRound candidate;
+	ResourceXDecodedCommon *block = &candidate.preempting_block;
+	uint32 state;
+	uint64 token;
+	ClusterPcmOwnSnapshot observed;
+
+	if (!holder_stage_role(&f, PCM_STATE_S, PCM_STATE_X, 2)) { UT_ASSERT(false); return; }
+	state = request_header_lock(&request_buf);
+	cluster_pcm_own_snapshot_locked(&request_buf, &request_base);
+	UT_ASSERT_EQ(cluster_pcm_own_reservation_begin_exact(0, request_base.generation,
+		PCM_OWN_FLAG_GRANT_PENDING, &token), CLUSTER_PCM_OWN_OK);
+	UnlockBufHdr(&request_buf, state);
+	cluster_shared_catalog = true;
+	MyBackendType = B_BACKEND;
+	MyProc = &request_proc;
+	request_prepared.common.logical_assertion.resource = request_buf.tag;
+	ordinary_active = &later;
+	ordinary_master_session = f.block.common.master_session_incarnation;
+	UT_ASSERT_EQ(cluster_gcs_block_acquire_begin(&request_buf, &request_base, token,
+		RESOURCE_X_ACQUIRE_RESIDENT, PCM_STATE_X, &later), RESOURCE_X_APPLY_APPLIED);
+	candidate = request_entry()->resource_x_bootstrap_round;
+	*block = f.block.common;
+	block->target_mode = PCM_STATE_N;
+	block->observed_mode = PCM_STATE_S;
+	block->source_candidate = block->retain_pi_if_dirty = block->flags = 0;
+	block->authority_generation = block->base_authority_generation;
+	block->sender_connection_generation = candidate.master_ingress_connection_generation;
+	state = request_header_lock(&request_buf);
+	cluster_pcm_own_snapshot_locked(&request_buf, &candidate.preempted_base);
+	UnlockBufHdr(&request_buf, state);
+	candidate.preempted_base.flags = 0;
+	candidate.preempted_base.generation++;
+	candidate.preempted_base.pcm_state = PCM_STATE_N;
+	candidate.preempted_base.buffer_type = BUF_TYPE_CURRENT;
+	request_entry()->resource_x_bootstrap_round = candidate;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_preempted_base_exact(&later.observation,
+		&later.episode, &observed), RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(observed.generation, request_base.generation + 1);
+	candidate.preempting_binding = 1;
+	request_entry()->resource_x_bootstrap_round = candidate;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_preempted_base_exact(&later.observation,
+		&later.episode, &observed), RESOURCE_X_APPLY_RECOVERY_BLOCKED);
+	candidate.preempting_binding = 0;
+	block->observed_mode = PCM_STATE_X;
+	request_entry()->resource_x_bootstrap_round = candidate;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_preempted_base_exact(&later.observation,
+		&later.episode, &observed), RESOURCE_X_APPLY_RECOVERY_BLOCKED);
+}
+UT_TEST(test_holder_preempts_later_resident_x_to_supply_image)
+{ holder_preempt_later_x(0, false, PCM_STATE_X); }
+UT_TEST(test_holder_preempts_later_resident_x_to_supply_witness)
+{ holder_preempt_later_x(2, false, PCM_STATE_X); }
+
 UT_TEST(test_holder_capture_native_downgrade_and_original_pair)
 {
 	HolderFixture f; ResourceXApplyResult result;
@@ -1290,13 +1489,24 @@ static ClusterPageWalBindingV1 writeback_install_wal(void)
 }
 #endif
 
+static void test_legacy_status_is_passive_and_retires_with_original_mapping(void);
+static void test_legacy_control_runs_real_holder_and_replays_only_committed_status(void);
+static void test_legacy_selected_s_loan_keeps_PI_until_exact_settlement(void);
+
 #if defined(NATIVE_HOLDER_WRITEBACK) || defined(NATIVE_MASTER_HOLDER_COMPOSITION)
 int holder_clean_fixture_main(void)
 #else
 int main(void)
 #endif
 {
-	UT_PLAN(44);
+	UT_PLAN(51);
+	UT_RUN(test_legacy_status_is_passive_and_retires_with_original_mapping);
+	UT_RUN(test_legacy_selected_s_loan_keeps_PI_until_exact_settlement);
+	UT_RUN(test_legacy_control_runs_real_holder_and_replays_only_committed_status);
+	UT_RUN(test_legacy_control_requires_independent_local_holder_evidence);
+	UT_RUN(test_holder_preempts_later_resident_x_for_compatible_S_read);
+	UT_RUN(test_holder_preempts_later_resident_x_to_supply_image);
+	UT_RUN(test_holder_preempts_later_resident_x_to_supply_witness);
 	UT_RUN(test_holder_capture_native_downgrade_and_original_pair);
 	UT_RUN(test_holder_real_busy_before_capture_keeps_one_work_until_release);
 	UT_RUN(test_holder_real_busy_after_capture_preserves_exact_native_fence_and_image);
@@ -1343,4 +1553,267 @@ int main(void)
 	UT_RUN(test_holder_all_roles_frozen_callbacks_keep_native_and_semantic_debt);
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;
+}
+
+/* Only authenticated membership and the physical ring are fixture leaves.
+ * The production v1 handler stages a real encoded STATUS and mutates the
+ * original BufferDesc and E; a repeated BLOCK has no image or grant. */
+static int legacy_staged, legacy_published, legacy_replayed;
+static bool legacy_stage_busy;
+
+static ClusterPcmOwnResult
+legacy_stage(int worker, uint32 master, const void *payload, uint16 len, const ClusterPcmOwnSnapshot *revoking,
+	ClusterLmsRemoteSStatusHandle *handle)
+{
+	ResourceXDecodedFrame status;
+	ResourceXWireReject reject;
+	UT_ASSERT_EQ(worker,0); UT_ASSERT_EQ(master,0); UT_ASSERT_EQ(revoking->flags, PCM_OWN_FLAG_REVOKING);
+	UT_ASSERT(cluster_resource_x_wire_decode(RESOURCE_X_MSG_BLOCKED_TO_N, payload, len, &status, &reject));
+	UT_ASSERT_EQ(status.common.outcome, RESOURCE_X_OUTCOME_OK);
+	if (legacy_stage_busy) return CLUSTER_PCM_OWN_BUSY;
+	legacy_staged++;
+	handle->reservation_token = revoking->reservation_token;
+	return CLUSTER_PCM_OWN_OK;
+}
+
+static ClusterPcmOwnResult
+legacy_publish(const ClusterLmsRemoteSStatusHandle *handle, const ClusterPcmOwnSnapshot *n)
+{
+	UT_ASSERT_EQ(handle->reservation_token,n->reservation_token); UT_ASSERT_EQ(n->flags,0);
+	UT_ASSERT_EQ(n->pcm_state,PCM_STATE_N); legacy_published++; return CLUSTER_PCM_OWN_OK;
+}
+#define cluster_gcs_lookup_master(tag) 0
+#define cluster_lms_workers 1
+#define cluster_lms_shard_for_tag(tag,workers) 0
+#define gcs_block_resource_x_remote_s_authority_result_exact(block,master,connection,admission) \
+	(holder_peer_result(admission, master, connection))
+#define gcs_block_resource_x_first_failure_from_block(evidence,...) memset(evidence,0,sizeof(*(evidence)))
+#define gcs_block_resource_x_first_failure_record(evidence) ((void)(evidence))
+#define gcs_block_resource_x_failure_decision_apply(decision) ((void)(decision))
+#define cluster_lms_outbound_stage_resource_x_remote_s_status_exact legacy_stage
+#define cluster_lms_outbound_publish_resource_x_remote_s_status_exact legacy_publish
+#define cluster_lms_outbound_cancel_resource_x_remote_s_status_exact(handle) CLUSTER_PCM_OWN_OK
+#define cluster_lms_outbound_enqueue_cap_bound(worker,type,dest,payload,length,required,connection) (++legacy_replayed > 0)
+#define cluster_qvotec_get_self_incarnation() request_entry()->resource_x_bootstrap_round.acquire_intent.requester_incarnation
+#define LWLockConditionalAcquire holder_conditional
+#define LWLockRelease holder_lock_release
+#include "test_cluster_native_control_s.inc"
+#undef LWLockRelease
+#undef LWLockConditionalAcquire
+#undef cluster_qvotec_get_self_incarnation
+#undef cluster_lms_outbound_enqueue_cap_bound
+#undef cluster_lms_outbound_cancel_resource_x_remote_s_status_exact
+#undef cluster_lms_outbound_publish_resource_x_remote_s_status_exact
+#undef cluster_lms_outbound_stage_resource_x_remote_s_status_exact
+#undef gcs_block_resource_x_failure_decision_apply
+#undef gcs_block_resource_x_first_failure_record
+#undef gcs_block_resource_x_first_failure_from_block
+#undef gcs_block_resource_x_remote_s_authority_result_exact
+#undef cluster_lms_shard_for_tag
+#undef cluster_lms_workers
+#undef cluster_gcs_lookup_master
+
+static void
+test_legacy_control_runs_real_holder_and_replays_only_committed_status(void)
+{
+	HolderFixture f;
+	ClusterGcsFirstFill later = {0};
+	ResourceXDecodedFrame v1 = {0}, decoded;
+	ResourceXWireReject reject;
+	ClusterPcmOwnSnapshot receipt;
+	uint8 bytes[RESOURCE_X_CONTROL_V1_BYTES];
+	uint16 len;
+	uint32 header;
+	uint64 token;
+	ResourceXApplyResult result;
+	if (!holder_stage_role(&f, PCM_STATE_S, PCM_STATE_X, 2)) { UT_ASSERT(false); return; }
+	header = request_header_lock(&request_buf);
+	cluster_pcm_own_snapshot_locked(&request_buf, &request_base);
+	UT_ASSERT_EQ(cluster_pcm_own_reservation_begin_exact(0, request_base.generation,
+		PCM_OWN_FLAG_GRANT_PENDING, &token), CLUSTER_PCM_OWN_OK);
+	UnlockBufHdr(&request_buf, header);
+	cluster_shared_catalog = true; MyBackendType = B_BACKEND; MyProc = &request_proc;
+	request_prepared.common.logical_assertion.resource = request_buf.tag;
+	ordinary_active = &later; ordinary_master_session = f.block.common.master_session_incarnation;
+	UT_ASSERT_EQ(cluster_gcs_block_acquire_begin(&request_buf, &request_base, token,
+		RESOURCE_X_ACQUIRE_RESIDENT, PCM_STATE_X, &later), RESOURCE_X_APPLY_APPLIED);
+	v1.kind = RESOURCE_X_WIRE_BLOCK_TO_N; v1.payload_bytes = RESOURCE_X_CONTROL_V1_BYTES;
+	v1.common = f.block.common; v1.common.observed_mode = PCM_STATE_S; v1.common.target_mode = PCM_STATE_N;
+	v1.common.source_candidate = v1.common.retain_pi_if_dirty = v1.common.flags = 0;
+	v1.common.authority_generation = v1.common.base_authority_generation; v1.common.sender_connection_generation = 917;
+	UT_ASSERT(cluster_resource_x_wire_encode(RESOURCE_X_MSG_BLOCK_TO_N,&v1,bytes,sizeof(bytes),&len,&reject));
+	UT_ASSERT(cluster_resource_x_wire_decode(RESOURCE_X_MSG_BLOCK_TO_N,bytes,len,&decoded,&reject));
+	UT_ASSERT(!decoded.has_acquire_decision);
+	printf("# bounded v1 status bytes %zu master state %zu\n",sizeof(ClusterPcmControlSStatus),sizeof(ClusterPcmResourceXMasterState));
+	legacy_staged = legacy_published = legacy_replayed = 0;
+	legacy_stage_busy = true; MyBackendType = B_LMS;
+	result = gcs_block_pcm_x_resource_x_remote_s_holder_block_to_n(&decoded,0,61,77,&request_admission);
+	UT_ASSERT_EQ(result, RESOURCE_X_APPLY_BAD_STATE);
+	UT_ASSERT_EQ(cluster_pcm_own_flags_get(0),PCM_OWN_FLAG_GRANT_PENDING);
+	UT_ASSERT_EQ(cluster_pcm_own_reservation_token_get(0),token);
+	legacy_stage_busy = false;
+	result = gcs_block_pcm_x_resource_x_remote_s_holder_block_to_n(&decoded,0,61,77,&request_admission);
+	UT_ASSERT_EQ(result,RESOURCE_X_APPLY_APPLIED); if (result != RESOURCE_X_APPLY_APPLIED) return;
+	UT_ASSERT_EQ(legacy_staged,1); UT_ASSERT_EQ(legacy_published,1); UT_ASSERT_EQ(legacy_replayed,0);
+	UT_ASSERT_EQ(request_buf.pcm_state,PCM_STATE_N); UT_ASSERT_EQ(request_buf.buffer_type,BUF_TYPE_CURRENT);
+	UT_ASSERT_EQ(cluster_pcm_own_flags_get(0),PCM_OWN_FLAG_GRANT_PENDING);
+	UT_ASSERT_EQ(cluster_pcm_own_reservation_token_get(0),token+1);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_preempted_base_exact(&later.observation,
+		&later.episode,&receipt), RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(receipt.generation,request_base.generation+1); UT_ASSERT_EQ(receipt.reservation_token,token);
+	decoded.common.assertion_sequence++;
+	UT_ASSERT_EQ(gcs_block_pcm_x_resource_x_remote_s_holder_block_to_n(&decoded,0,61,77,&request_admission),
+		RESOURCE_X_APPLY_BAD_STATE); UT_ASSERT_EQ(legacy_replayed,0);
+	decoded.common.assertion_sequence--;
+	UT_ASSERT_EQ(gcs_block_pcm_x_resource_x_remote_s_holder_block_to_n(&decoded,0,61,77,&request_admission),
+		RESOURCE_X_APPLY_APPLIED); UT_ASSERT_EQ(legacy_replayed,1);
+	UT_ASSERT_EQ(cluster_pcm_own_gen_get(0),receipt.generation); UT_ASSERT_EQ(cluster_pcm_own_flags_get(0),PCM_OWN_FLAG_GRANT_PENDING);
+}
+
+static void
+test_legacy_selected_s_loan_keeps_PI_until_exact_settlement(void)
+{
+	HolderFixture f;
+	ClusterGcsFirstFill later = {0};
+	ResourceXDecodedFrame block = {0}, image, status, settlement, loan;
+	ResourceXDecodedAcquireIntent ep;
+	ResourceXSourceSettlementPlan plan;
+	ResourceXSourceSettlementCommitObservation obs;
+	ClusterPcmOwnSnapshot pending, prepared, pi, quiet;
+	ClusterPcmOwnSourcePrepareRefusal refusal;
+	ClusterPageWalBindingV1 wal;
+	ClusterPcmOwnFinishRefusal finish_refusal;
+	PGAlignedBlock page;
+	XLogRecPtr lsn;
+	uint64 scn, token;
+	uint32 h;
+	ResourceXApplyResult result;
+	ResourceXIntentSlot si, ii;
+	uint8 sbuf[RESOURCE_X_PROOF_V1_BYTES], ibuf[RESOURCE_X_IMAGE_V2_BYTES];
+	if (!holder_stage_role(&f, PCM_STATE_S, PCM_STATE_X, 2)) { UT_ASSERT(false); return; }
+	h = request_header_lock(&request_buf);
+	cluster_pcm_own_snapshot_locked(&request_buf, &request_base);
+	UT_ASSERT_EQ(cluster_pcm_own_reservation_begin_exact(0, request_base.generation,
+		PCM_OWN_FLAG_GRANT_PENDING, &token), CLUSTER_PCM_OWN_OK);
+	cluster_pcm_own_snapshot_locked(&request_buf, &pending); UnlockBufHdr(&request_buf,h);
+	MyBackendType=B_BACKEND; MyProc=&request_proc; cluster_shared_catalog=true;
+	request_prepared.common.logical_assertion.resource=request_buf.tag;
+	ordinary_active=&later; ordinary_master_session=f.block.common.master_session_incarnation;
+	UT_ASSERT_EQ(cluster_gcs_block_acquire_begin(&request_buf,&request_base,token,RESOURCE_X_ACQUIRE_RESIDENT,
+		PCM_STATE_X,&later),RESOURCE_X_APPLY_APPLIED);
+	block.kind=RESOURCE_X_WIRE_BLOCK_TO_N; block.payload_bytes=RESOURCE_X_CONTROL_V1_BYTES;
+	block.common=f.block.common; block.common.target_mode=PCM_STATE_N; block.common.observed_mode=PCM_STATE_S;
+	block.common.source_candidate=block.common.retain_pi_if_dirty=1;
+	block.common.flags=RESOURCE_X_COMMON_FLAG_AUTHORITY_WITH_IMAGE;
+	block.common.authority_generation=block.common.base_authority_generation+3; block.common.sender_connection_generation=917;
+	MyBackendType=B_LMS;
+	result=cluster_pcm_lock_resource_x_control_s_loan_exact(&block,0,77,62,later.episode.requester_incarnation,0,&pending,&ep);
+	UT_ASSERT_EQ(result,RESOURCE_X_APPLY_BAD_STATE);
+	result=cluster_pcm_lock_resource_x_control_s_loan_exact(&block,0,77,61,later.episode.requester_incarnation+1,0,&pending,&ep);
+	UT_ASSERT_EQ(result,RESOURCE_X_APPLY_BAD_STATE);
+	block.common.observed_mode=PCM_STATE_X;
+	result=cluster_pcm_lock_resource_x_control_s_loan_exact(&block,0,77,61,later.episode.requester_incarnation,0,&pending,&ep);
+	UT_ASSERT_EQ(result,RESOURCE_X_APPLY_INVALID);
+	block.common.observed_mode=PCM_STATE_S;
+	pi=pending; pi.pcm_state=PCM_STATE_N; pi.buffer_type=BUF_TYPE_PI;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_control_s_loan_exact(&block,0,77,61,later.episode.requester_incarnation,0,&pi,&ep),RESOURCE_X_APPLY_INVALID);
+	result=cluster_pcm_lock_resource_x_control_s_loan_exact(&block,0,77,61,later.episode.requester_incarnation,0,&pending,&ep);
+	UT_ASSERT_EQ(result,RESOURCE_X_APPLY_APPLIED); if(result!=RESOURCE_X_APPLY_APPLIED) return;
+	UT_ASSERT_EQ(gcs_block_resource_x_control_s_prepare(&block,&ep,&request_buf,&pending,&prepared,
+		page.data,&lsn,&scn,&refusal,&wal),CLUSTER_PCM_OWN_OK);
+	UT_ASSERT_EQ(prepared.flags,PCM_OWN_FLAG_REVOKING);
+	if (!gcs_block_pcm_x_resource_x_build_source_frames(&block,&prepared,page.data,lsn,scn,&wal,83,
+		ep.requester_incarnation,PCM_STATE_S,&status,&image)) { UT_ASSERT(false); return; }
+	result=cluster_pcm_lock_resource_x_block_to_n_prepared_s_source_exact(&block,0,&status,&image,
+		&prepared,lsn,scn,image.body.image_envelope.page_checksum);
+	UT_ASSERT_EQ(result,RESOURCE_X_APPLY_APPLIED); if(result!=RESOURCE_X_APPLY_APPLIED) return;
+	UT_ASSERT_EQ(cluster_bufmgr_pcm_own_finish_revoke_retain(&request_buf,&prepared,lsn,&pi,&finish_refusal,NULL),CLUSTER_PCM_OWN_OK);
+	UT_ASSERT_EQ(pi.pcm_state,PCM_STATE_N); UT_ASSERT_EQ(pi.buffer_type,BUF_TYPE_PI);
+	UT_ASSERT_EQ(cluster_pcm_own_flags_get(0),PCM_OWN_FLAG_REVOKING);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_holder_pair_publish_exact(&block.common.logical_assertion,
+		block.common.assertion_sequence,0,block.common.master_session_incarnation),RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_holder_status_intent_snapshot_exact(&block.common.logical_assertion,
+		&si,sbuf,sizeof(sbuf)),RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_holder_image_intent_snapshot_exact(&block.common.logical_assertion,
+		&ii,ibuf,sizeof(ibuf)),RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_outbound_intent_stage_exact(&si,105),RESOURCE_X_INTENT_STAGED);
+	UT_ASSERT(cluster_pcm_lock_resource_x_outbound_intent_complete_exact(&si));
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_outbound_intent_stage_exact(&ii,106),RESOURCE_X_INTENT_STAGED);
+	UT_ASSERT(cluster_pcm_lock_resource_x_outbound_intent_complete_exact(&ii));
+	{ ResourceXWireReject reject; UT_ASSERT(cluster_resource_x_wire_decode(RESOURCE_X_MSG_BLOCKED_TO_N,sbuf,si.payload_bytes,&settlement,&reject)); }
+	settlement.kind=RESOURCE_X_WIRE_SOURCE_SETTLEMENT_V2; settlement.common.observed_mode=PCM_STATE_N;
+	settlement.common.target_mode=PCM_STATE_N; settlement.common.source_candidate=settlement.common.retain_pi_if_dirty=1;
+	settlement.common.authority_generation=block.common.authority_generation;
+	settlement.common.sender_connection_generation=61; settlement.common.outcome=RESOURCE_X_OUTCOME_NONE; settlement.common.flags=0;
+	result=cluster_pcm_lock_resource_x_source_settlement_prepare_observed_exact(&settlement,0,&plan,&obs);
+	if (result != RESOURCE_X_APPLY_APPLIED) printf("# settlement prepare stage %d mask %u phase %d\n",obs.commit_stage,obs.mismatch_mask,obs.current_round_phase);
+	UT_ASSERT_EQ(result,RESOURCE_X_APPLY_APPLIED); if(result!=RESOURCE_X_APPLY_APPLIED) return;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_control_s_source_plan_exact(&plan,&loan,&ep),RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(gcs_block_resource_x_control_s_release(&plan,&ep,&quiet),CLUSTER_PCM_OWN_OK);
+	{
+		ClusterPcmOwnSnapshot retried;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_control_s_source_plan_exact(&plan,&loan,&ep),RESOURCE_X_APPLY_APPLIED);
+		/* A different returned token cannot certify this interrupted release. */
+		h = request_header_lock(&request_buf);
+		pg_atomic_write_u64(&request_own.reservation_token,token+2);
+		UnlockBufHdr(&request_buf,h);
+		UT_ASSERT_EQ(gcs_block_resource_x_control_s_release(&plan,&ep,&retried),CLUSTER_PCM_OWN_STALE);
+		UT_ASSERT_EQ(cluster_pcm_own_reservation_token_get(0),token+2);
+		h = request_header_lock(&request_buf);
+		pg_atomic_write_u64(&request_own.reservation_token,token+1);
+		UnlockBufHdr(&request_buf,h);
+		UT_ASSERT_EQ(gcs_block_resource_x_control_s_release(&plan,&ep,&retried),CLUSTER_PCM_OWN_OK);
+		UT_ASSERT(cluster_pcm_own_snapshot_equal_exact(&retried,&quiet));
+		UT_ASSERT_EQ(cluster_pcm_own_reservation_token_get(0),token+1);
+	}
+
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_control_s_loan_end_exact(&loan,&ep,&quiet),RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_settlement_commit_exact(&settlement,0,&plan,&obs),RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_preempted_base_exact(&later.observation,&later.episode,&quiet),RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(cluster_pcm_own_flags_get(0),PCM_OWN_FLAG_GRANT_PENDING); UT_ASSERT_EQ(cluster_pcm_own_reservation_token_get(0),token+1);
+}
+
+static void
+test_legacy_status_is_passive_and_retires_with_original_mapping(void)
+{
+	HolderFixture f;
+	ResourceXDecodedFrame block = {0};
+	ClusterPcmOwnSnapshot quiet;
+	ResourceXApplyResult applied;
+	PcmRetireRefusal why;
+	uint64 binding;
+	BufferTag tag, other;
+	uint32 h;
+	const char *reason = NULL;
+	int32 before_stop, after_stop;
+	if (!holder_stage_role(&f, PCM_STATE_S, PCM_STATE_X, 2)) { UT_ASSERT(false); return; }
+	tag = request_buf.tag; other=tag; other.blockNum++;
+	request_prepared.common.logical_assertion.resource = tag;
+	legacy_staged=legacy_replayed=legacy_published=0; legacy_stage_busy=false;
+	MyBackendType=B_LMS;
+	block.kind=RESOURCE_X_WIRE_BLOCK_TO_N; block.payload_bytes=RESOURCE_X_CONTROL_V1_BYTES;
+	block.common=f.block.common; block.common.observed_mode=PCM_STATE_S; block.common.target_mode=PCM_STATE_N;
+	block.common.source_candidate=block.common.retain_pi_if_dirty=block.common.flags=0;
+	block.common.authority_generation=block.common.base_authority_generation; block.common.sender_connection_generation=917;
+	IsUnderPostmaster = true; cluster_enabled = true;
+	before_stop=cluster_pcm_normal_stop_poll(false,NULL,NULL,&reason);
+	applied=gcs_block_pcm_x_resource_x_remote_s_holder_block_to_n(&block,0,61,77,&request_admission);
+	UT_ASSERT_EQ(applied,RESOURCE_X_APPLY_APPLIED); if(applied!=RESOURCE_X_APPLY_APPLIED) return;
+	UT_ASSERT_EQ(legacy_published,1); UT_ASSERT_EQ(legacy_replayed,0);
+	UT_ASSERT_EQ(cluster_bufmgr_pcm_own_snapshot(&request_buf,&quiet),CLUSTER_PCM_OWN_OK);
+	UT_ASSERT_EQ(quiet.flags,0); UT_ASSERT_EQ(quiet.pcm_state,PCM_STATE_N);
+	binding=request_entry()->binding_generation;
+	after_stop=cluster_pcm_normal_stop_poll(false,NULL,NULL,&reason);
+	UT_ASSERT_EQ(before_stop,CLUSTER_NORMAL_STOP_READY); UT_ASSERT_EQ(after_stop,before_stop);
+	UT_ASSERT(cluster_bufmgr_pcm_control_s_receipt_resident(&tag,0,quiet.generation));
+	UT_ASSERT(!pcm_entry_retire_classify_exact(&tag,binding,&why));
+	UT_ASSERT_EQ(why,PCM_RETIRE_REFUSAL_RETAINED_PAIR_PRESENT);
+	UT_ASSERT_EQ(gcs_block_pcm_x_resource_x_remote_s_holder_block_to_n(&block,0,61,77,&request_admission),
+		RESOURCE_X_APPLY_APPLIED); UT_ASSERT_EQ(legacy_replayed,1);
+	h=request_header_lock(&request_buf); request_buf.tag=other; UnlockBufHdr(&request_buf,h);
+	UT_ASSERT(!cluster_bufmgr_pcm_control_s_receipt_resident(&tag,0,quiet.generation));
+	UT_ASSERT(pcm_entry_retire_classify_exact(&tag,binding,&why));
+	UT_ASSERT(pcm_entry_try_retire_exact(&tag,binding,PCM_RETIRE_REASON_BOUNDED_RECLAIM));
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_control_s_status_exact(&block,0,77,61,0,&quiet,
+		RESOURCE_X_CONTROL_S_REPLAY),RESOURCE_X_APPLY_NOT_FOUND);
 }

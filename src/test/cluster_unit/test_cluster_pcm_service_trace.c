@@ -58,7 +58,7 @@ service_boundary(const ResourceXDecodedFrame *block, int32 master, uint64 r4, in
 
 static ResourceXApplyResult
 gcs_block_pcm_x_resource_x_source_block_to_n(const ResourceXDecodedFrame *block,
-	int32 master, uint64 r4)
+	int32 master, uint64 r4, uint32 ingress pg_attribute_unused())
 {
 	source_calls++;
 	if (block == NULL) {
@@ -126,11 +126,11 @@ static ResourceXApplyResult run_nested_finish(void)
 UT_TEST(source_wrapper_preserves_result_and_retires)
 {
 	service_reset();
-	UT_ASSERT_EQ(gcs_block_pcm_x_resource_x_source_block_to_n_observed(&frame, 2, 103, &admission), RESOURCE_X_APPLY_STALE);
+	UT_ASSERT_EQ(gcs_block_pcm_x_resource_x_source_block_to_n_observed(&frame, 2, 103, 61, &admission), RESOURCE_X_APPLY_STALE);
 	UT_ASSERT_EQ(source_calls, 1); UT_ASSERT(!local_owner.pcm_serving);
-	UT_ASSERT_EQ(gcs_block_pcm_x_resource_x_source_block_to_n_observed(NULL, 2, 103, &admission), RESOURCE_X_APPLY_INVALID);
+	UT_ASSERT_EQ(gcs_block_pcm_x_resource_x_source_block_to_n_observed(NULL, 2, 103, 61, &admission), RESOURCE_X_APPLY_INVALID);
 	cluster_trace_tx_identity = false;
-	UT_ASSERT_EQ(gcs_block_pcm_x_resource_x_source_block_to_n_observed(&frame, 2, 103, &admission), RESOURCE_X_APPLY_STALE);
+	UT_ASSERT_EQ(gcs_block_pcm_x_resource_x_source_block_to_n_observed(&frame, 2, 103, 61, &admission), RESOURCE_X_APPLY_STALE);
 	UT_ASSERT_EQ(source_calls, 3); UT_ASSERT_EQ(logs, 0);
 }
 
@@ -142,7 +142,7 @@ UT_TEST(source_wrapper_error_retires_without_resurrection)
 	service_reset(); previous.request_seq = 999;
 	cluster_content_trace_service_begin(&outer, &previous);
 	service_throws = service_cleans = true;
-	PG_TRY(); { (void)gcs_block_pcm_x_resource_x_source_block_to_n_observed(&frame, 2, 103, &admission); }
+	PG_TRY(); { (void)gcs_block_pcm_x_resource_x_source_block_to_n_observed(&frame, 2, 103, 61, &admission); }
 	PG_CATCH(); { caught = true; }
 	PG_END_TRY();
 	UT_ASSERT(caught); UT_ASSERT(!local_owner.pcm_serving);
@@ -180,8 +180,7 @@ UT_TEST(native_admission_preserves_receiver_generation_and_nested_finish)
 	for (int origin = CLWAIT_PCM_SERVICE_INGRESS; origin <= CLWAIT_PCM_SERVICE_FINISH; origin++) {
 		admission.origin = expected_admission.origin = origin;
 		nested_finish = true;
-		UT_ASSERT_EQ(gcs_block_pcm_x_resource_x_source_block_to_n_observed(&frame, 2, 103,
-			&admission), RESOURCE_X_APPLY_STALE);
+		UT_ASSERT_EQ(gcs_block_pcm_x_resource_x_source_block_to_n_observed(&frame, 2, 103, 61, &admission), RESOURCE_X_APPLY_STALE);
 		UT_ASSERT(!local_owner.pcm_serving);
 	}
 	UT_ASSERT_EQ(source_calls, 3); UT_ASSERT_EQ(finish_calls, 3);
@@ -224,8 +223,7 @@ UT_TEST(native_admission_rejects_incomplete_or_mismatched_context)
 	service_reset();
 	admission.record_generation++; expected_admission = admission;
 	expected_admission.known = false;
-	UT_ASSERT_EQ(gcs_block_pcm_x_resource_x_source_block_to_n_observed(&frame, 2, 103,
-		&admission), RESOURCE_X_APPLY_STALE);
+	UT_ASSERT_EQ(gcs_block_pcm_x_resource_x_source_block_to_n_observed(&frame, 2, 103, 61, &admission), RESOURCE_X_APPLY_STALE);
 	UT_ASSERT(!local_owner.pcm_serving);
 }
 

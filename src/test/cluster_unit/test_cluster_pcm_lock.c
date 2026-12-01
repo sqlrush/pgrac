@@ -517,7 +517,7 @@ cluster_lms_wakeup(int worker_id)
 }
 
 #define FAKE_PCM_MAX_ENTRIES 24
-#define FAKE_PCM_ENTRY_BYTES 1568
+#define FAKE_PCM_ENTRY_BYTES 1744
 StaticAssertDecl(sizeof(struct StopPcmEntryLayout) == FAKE_PCM_ENTRY_BYTES,
 				 "negative fixture field offsets must match the generated original entry");
 
@@ -18363,7 +18363,14 @@ cluster_grd_outbound_enqueue_backend_msg(uint8 type, uint32 dest, const void *pa
 #define gcs_block_resource_x_source_settlement_failure_record(...) ((void)0)
 #define gcs_block_resource_x_fail_closed_current() (settlement_test_fences++)
 #define gcs_block_resource_x_diagnostic_should_log(...) false
+/* The legacy settlement fixture below only exercises an idle or settled X
+ * owner. Native control-S loan tests execute the physical release. */
+#define cluster_bufmgr_pcm_own_release_pi_carrier_rearm_exact(...) (abort(), CLUSTER_PCM_OWN_INVALID)
+#define gcs_block_resource_x_control_s_release test_settlement_unexpected_s_release
 #include "test_cluster_pcm_settlement_ingress.inc"
+#undef gcs_block_resource_x_control_s_release
+#undef cluster_bufmgr_pcm_own_release_pi_carrier_rearm_exact
+
 #undef gcs_block_resource_x_source_settlement_failure_record
 #undef gcs_block_resource_x_fail_closed_current
 #undef gcs_block_resource_x_diagnostic_should_log

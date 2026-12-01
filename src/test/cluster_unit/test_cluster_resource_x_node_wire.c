@@ -3425,6 +3425,48 @@ UT_TEST(test_disk_x_complete_first_fill_resident_and_all_six_results)
 				UINT64_C(0x9192939495969798) + (result < 2 ? 1 : 0));
 		}
 }
+/* The original request mode and E remain on the wire after an earlier
+ * request revoked S. Native completion includes both real ownership bumps. */
+UT_TEST(test_preempted_s_x_reports_physical_generation)
+{
+	uint8 bytes[TEST_SOURCE_COMPLETE_BYTES];
+	ResourceXDecodedFrame frame;
+	const uint64 base = UINT64_C(0x9192939495969798);
+	for (unsigned disk = 0; disk <= 1; disk++) {
+		unsigned offset = disk ? 224 : 736;
+		unsigned length = disk ? RESOURCE_X_COMPLETE_V5_BYTES : TEST_SOURCE_COMPLETE_BYTES;
+
+		for (unsigned result = 0; result < lengthof(source_complete_outcomes); result++) {
+			if (disk)
+				disk_x_complete_make(bytes, true, result);
+			else {
+				source_complete_make(bytes, PCM_STATE_X, 2, 1,
+					RESOURCE_X_ACQUIRE_SOURCE_REMOTE_CURRENT, true, result);
+				bytes[73] = PCM_STATE_X;
+			}
+			bytes[72] = PCM_STATE_S;
+			for (unsigned delta = 0; delta <= 3; delta++) {
+				bool valid = result < 2 ? delta == 2
+					: delta == 1 || (result >= 4 && delta == 0);
+				test_put_u64_be(bytes + offset, base + delta);
+				test_reseal(bytes, length);
+				if (!valid)
+					test_acquire_rejected(RESOURCE_X_MSG_SETTLEMENT_OR_RELEASE, bytes, length);
+				else if (disk)
+					(void)disk_x_complete_round_trip(bytes, &frame);
+				else
+					(void)source_complete_round_trip(bytes, &frame);
+			}
+		}
+	}
+	/* Merely changing the source choice cannot displace a requester that A
+	 * still lists as a holder. This frame otherwise has a valid S directory. */
+	source_complete_make(bytes, PCM_STATE_S, 10, 1, RESOURCE_X_ACQUIRE_SOURCE_REMOTE_CURRENT, true, 0);
+	bytes[73] = PCM_STATE_X; test_put_u32_be(bytes + 196, 2);
+	test_put_u64_be(bytes + 736, base + 2);
+	source_complete_reject(bytes);
+}
+
 UT_TEST(test_disk_x_complete_result_version_and_direction_cannot_alias)
 {
 	uint8 bytes[RESOURCE_X_COMPLETE_V5_BYTES];
@@ -3520,7 +3562,7 @@ UT_TEST(test_disk_x_complete_rebind_preserves_full_A_and_native_I)
 int
 main(void)
 {
-	UT_PLAN(150);
+	UT_PLAN(151);
 	UT_RUN(test_wire_kind_and_proof_domains_are_closed);
 	UT_RUN(test_reused_message_numbers_remain_exact);
 	UT_RUN(test_common_wire_layout_is_exact);
@@ -3664,6 +3706,7 @@ main(void)
 	UT_RUN(test_source_complete_disk_and_source_formats_cannot_alias);
 	UT_RUN(test_source_complete_known_x_preserves_full_a_and_invalid_kind_is_refused);
 	UT_RUN(test_disk_x_complete_first_fill_resident_and_all_six_results);
+	UT_RUN(test_preempted_s_x_reports_physical_generation);
 	UT_RUN(test_disk_x_complete_result_version_and_direction_cannot_alias);
 	UT_RUN(test_disk_x_complete_native_generation_and_write_IO_remain_strict);
 	UT_RUN(test_disk_x_complete_watermark_and_absent_image_are_not_relaxed);

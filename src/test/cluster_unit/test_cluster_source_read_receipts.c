@@ -406,10 +406,174 @@ UT_TEST(test_source_read_global_probe_and_real_LMS_handoff_keep_full_receipt)
 	UT_ASSERT_EQ(request_entry()->resource_x_bootstrap_round.delivery_executor_purpose, RESOURCE_X_DELIVERY_ACQUIRE_READ_SETTLED);
 }
 
+
+/* These are the two exact entry-record cuts supplied by the holder owner.
+ * The native snapshots here are explicit inputs, like sr_start above. */
+static void
+sr_borrow(ClusterPcmResourceXBootstrapRound *round, bool completed)
+{
+	round->preempting_block = round->request;
+	round->preempting_block.logical_assertion.requester_node = 2;
+	round->preempting_block.action_node = cluster_node_id;
+	round->preempting_block.authority_generation = 10000;
+	round->preempting_binding = 40;
+	round->preempting_order = 39;
+	round->preempted_base = request_base;
+	round->preempted_base.reservation_token = round->acquire_intent.reservation_token;
+	round->preempted_base.flags = completed ? 0 : PCM_OWN_FLAG_GRANT_PENDING;
+	if (completed) {
+		round->preempted_base.generation++;
+		round->preempted_base.pcm_state = PCM_STATE_N;
+		round->preempted_base.buffer_type = BUF_TYPE_CURRENT;
+	}
+}
+
+UT_TEST(test_displaced_S_X_wait_seal_requires_exact_resumed_N)
+{
+	EvidenceFixture f;
+	ResourceXDeliveryClaim claim;
+	ResourceXAcquireReadReceipt receipt;
+	ClusterPcmOwnSnapshot native;
+	ClusterPcmResourceXBootstrapRound *round;
+	UT_ASSERT(input_begin(&f, 1, 3));
+	round = &request_entry()->resource_x_bootstrap_round;
+	sr_borrow(round, false);
+	native = round->preempted_base;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_requester_acquire_wait_seal_exact(&input_observation,
+		&f.request.body.acquire_intent, 0, &native, &claim), RESOURCE_X_APPLY_LOCAL_WAIT);
+	UT_ASSERT_EQ(round->delivery_executor_purpose, 0);
+	sr_borrow(round, true);
+	native = round->preempted_base;
+	native.flags = PCM_OWN_FLAG_GRANT_PENDING;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_requester_acquire_wait_seal_exact(&input_observation,
+		&f.request.body.acquire_intent, 0, &native, &claim), RESOURCE_X_APPLY_STALE);
+	native.reservation_token++;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_requester_acquire_wait_seal_exact(&input_observation,
+		&f.request.body.acquire_intent, 0, &native, &claim), RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(claim.target.generation, native.generation);
+	UT_ASSERT_EQ(claim.target.reservation_token, native.reservation_token);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_requester_acquire_wait_observe_exact(&input_observation,
+		&f.request.body.acquire_intent, &claim, &receipt), RESOURCE_X_APPLY_APPLIED);
+	native.flags = 0;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_requester_acquire_wait_quiet_exact(&claim,
+		&f.request.body.acquire_intent, &receipt, &native), RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(round->send.episode, 1);
+}
+
+static void
+sr_displaced_settle(ClusterPcmResourceXBootstrapRound *round, const ClusterPcmOwnSnapshot *native)
+{
+	ResourceXAcquisitionRef cached, delivery;
+	ResourceXIntentSlot offered = {0}, staged;
+	ResourceXIntentProbeResult found = RESOURCE_X_INTENT_PROBE_IDLE;
+	ResourceXDecodedFrame done, release;
+	ResourceXWireReject reject;
+	ResourceXLocalOwnerHandle owner;
+	uint8 bytes[RESOURCE_X_SOURCE_COMPLETE_V11_BYTES];
+	uint32 examined;
+
+	for (int i = 0; i < 8 && found != RESOURCE_X_INTENT_PROBE_FOUND; i++) {
+		found = cluster_pcm_lock_resource_x_outbound_work_probe_exact(4, &offered, bytes, sizeof(bytes), &examined, &delivery);
+		if (found == RESOURCE_X_INTENT_PROBE_CORRUPT)
+			break;
+	}
+	UT_ASSERT_EQ(found, RESOURCE_X_INTENT_PROBE_FOUND);
+	if (found != RESOURCE_X_INTENT_PROBE_FOUND)
+		return;
+	UT_ASSERT(cluster_resource_x_wire_decode(RESOURCE_X_MSG_SETTLEMENT_OR_RELEASE,
+		bytes, offered.payload_bytes, &done, &reject));
+	UT_ASSERT_EQ(done.body.acquire_completion.native_generation, native->generation);
+	UT_ASSERT(memcmp(&done.body.acquire_completion.decision.episode, &round->acquire_intent, sizeof(round->acquire_intent)) == 0);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_outbound_intent_stage_capture_exact(&offered, ++fake_pcm_clock_us, &staged), RESOURCE_X_INTENT_STAGED);
+	auth_peer_boot = 31; /* Next ingress is the authenticated master. */
+	UT_ASSERT_EQ(sr_ack(done, false), RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(round->delivery_executor_purpose, RESOURCE_X_DELIVERY_ACQUIRE_READ_CONSUMED);
+	UT_ASSERT(cluster_pcm_lock_resource_x_outbound_transport_complete_exact(&staged, true, ++fake_pcm_clock_us));
+	UT_ASSERT_EQ(round->delivery_executor_purpose, RESOURCE_X_DELIVERY_ACQUIRE_READ_SETTLED);
+	UT_ASSERT_EQ(sr_ack(done, false), RESOURCE_X_APPLY_DUPLICATE);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_cached_x_ref_exact(&round->request.logical_assertion,
+		0, 17, 31, 77, native->generation - 1, &cached), RESOURCE_X_APPLY_STALE);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_cached_x_ref_exact(&round->request.logical_assertion,
+		0, 17, 31, 77, native->generation, &cached), RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(stop_pcm_poll(false, NULL, NULL, NULL), CLUSTER_NORMAL_STOP_READY);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_target_evict_prepare_exact(&native->tag,
+		0, 17, 31, 77, native->generation, native->reservation_token,
+		round->requester_sender_connection_generation, MyProc->pgprocno, &release, &owner), RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_target_evict_commit_exact(&release, 0, 77,
+		native->generation, &owner), RESOURCE_X_APPLY_APPLIED);
+}
+
+UT_TEST(test_displaced_S_X_disk_and_remote_use_one_original_E_through_T3_and_DONE)
+{
+	for (int profile = 1; profile <= 5; profile += 4) {
+		EvidenceFixture f;
+		ResourceXDeliveryClaim claim, prepared, execution;
+		ResourceXDecodedFrame grant, image;
+		ResourceXRequesterJoinSnapshot join;
+		ResourceXBufferInstallProof installed = {0};
+		ResourceXBufferActivationProof activated = {0};
+		ResourceXAcquireReadReceipt receipt = {0};
+		ResourceXAcquisitionRef ref;
+		ClusterPcmOwnSnapshot native;
+		ClusterPcmResourceXBootstrapRound *round;
+		const ResourceXDecodedAcquireIntent *e = &f.request.body.acquire_intent;
+		UT_ASSERT(input_begin(&f, profile, 3));
+		UT_ASSERT(cluster_pcm_lock_resource_x_requester_send_complete_exact(&f.ticket, true, ++fake_pcm_clock_us));
+		input_complete(&f, profile);
+		round = &request_entry()->resource_x_bootstrap_round;
+		sr_borrow(round, false);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_requester_acquire_claim_exact(&input_observation,
+			e, &grant, &image, &join, &claim), RESOURCE_X_APPLY_LOCAL_WAIT);
+		if (round->delivery_executor_purpose != 0) continue;
+		sr_borrow(round, true);
+		if (cluster_pcm_lock_resource_x_requester_acquire_claim_exact(&input_observation,
+			e, &grant, &image, &join, &claim) != RESOURCE_X_APPLY_APPLIED) { UT_ASSERT(false); continue; }
+		UT_ASSERT_EQ(claim.target.generation, e->base_generation + 1);
+		UT_ASSERT_EQ(claim.target.reservation_token, e->reservation_token + 1);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_requester_acquire_stage_begin_exact(&claim, e, &prepared), RESOURCE_X_APPLY_APPLIED);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_requester_acquire_execute_begin_exact(&prepared, e, &grant, &image,
+			&join, &execution), RESOURCE_X_APPLY_APPLIED);
+		receipt.authority_generation = grant.common.authority_generation;
+		receipt.decision_crc32c = grant.common.semantic_crc32c;
+		if (profile == 5) {
+			const ResourceXDecodedImageEnvelope *i = &image.body.acquire_image.original_image;
+			receipt.page_lsn = PageGetLSN((Page)i->page_bytes);
+			receipt.page_scn = ((PageHeader)i->page_bytes)->pd_block_scn;
+			receipt.page_crc32c = i->page_checksum;
+		}
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_requester_acquire_read_arm_exact(&execution, e, &receipt), RESOURCE_X_APPLY_APPLIED);
+		ref.assertion = round->request.logical_assertion;
+		ref.formation = round->resource_formation;
+		ref.acquisition_generation = round->request.assertion_sequence;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_t1_grant_delivery_exact(&ref, &execution), RESOURCE_X_APPLY_APPLIED);
+		installed.ownership_generation = e->base_generation + 2;
+		installed.writer_activation_token = e->reservation_token;
+		installed.resource_x_activation_generation = ref.acquisition_generation;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_requester_apply_delivery_exact(&ref, &installed, &execution), RESOURCE_X_APPLY_STALE);
+		installed.writer_activation_token++;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_requester_apply_delivery_exact(&ref, &installed, &execution), RESOURCE_X_APPLY_APPLIED);
+		activated.ownership_generation = installed.ownership_generation;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_requester_activate_delivery_exact(&ref, &activated, &execution), RESOURCE_X_APPLY_APPLIED);
+		native = round->preempted_base;
+		native.generation = activated.ownership_generation;
+		native.reservation_token++;
+		native.pcm_state = PCM_STATE_X;
+		native.buffer_type = BUF_TYPE_XCUR;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_requester_acquire_read_complete_exact(&execution, e, &receipt, &native), RESOURCE_X_APPLY_APPLIED);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_requester_acquire_read_handoff_exact(&execution, e, &receipt, &native), RESOURCE_X_APPLY_APPLIED);
+		UT_ASSERT_EQ(round->send.episode, 1);
+		UT_ASSERT_EQ(round->cached_ownership_generation, native.generation);
+		UT_ASSERT(memcmp(&round->acquire_intent, e, sizeof(*e)) == 0);
+		sr_displaced_settle(round, &native);
+	}
+}
+
 int
 main(void)
 {
-	UT_PLAN(15);
+	UT_PLAN(17);
+	UT_RUN(test_displaced_S_X_wait_seal_requires_exact_resumed_N);
+	UT_RUN(test_displaced_S_X_disk_and_remote_use_one_original_E_through_T3_and_DONE);
 	UT_RUN(test_source_read_arm_binds_S_and_X_original_image);
 	UT_RUN(test_source_read_changed_I_is_refused_before_arming);
 	UT_RUN(test_source_read_completion_and_notice_keep_all_of_A);

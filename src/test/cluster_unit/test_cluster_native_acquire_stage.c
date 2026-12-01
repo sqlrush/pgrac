@@ -67,6 +67,34 @@ stage_leave(const ResourceXDeliveryClaim *claim)
 															  &prepared_episode, claim);
 }
 
+UT_TEST(test_displaced_native_hold_uses_successor_gp)
+{
+	EvidenceFixture f;
+	ClusterPcmOwnSnapshot base, pending;
+
+	UT_ASSERT(stage_start(&f, 2, -1));
+	base = request_base;
+	prepared_episode.path = RESOURCE_X_ACQUIRE_RESIDENT;
+	base.pcm_state = PCM_STATE_N;
+	base.buffer_type = BUF_TYPE_CURRENT;
+	base.semantic_buf_state = BM_TAG_VALID | BM_VALID;
+	base.generation = prepared_episode.base_generation + 1;
+	base.reservation_token = prepared_episode.reservation_token;
+	request_buf.pcm_state = base.pcm_state;
+	request_buf.buffer_type = base.buffer_type;
+	pg_atomic_write_u32(&request_buf.state, base.semantic_buf_state);
+	pg_atomic_write_u64(&request_own.generation, base.generation);
+	pg_atomic_write_u64(&request_own.reservation_token, base.reservation_token + 1);
+	UT_ASSERT(cluster_bufmgr_acquire_prepared_native(&request_buf, &base, &prepared_episode,
+		acquire_claim.executor_sequence, CLUSTER_ACQUIRE_PREPARATION_ADOPT, &pending));
+	UT_ASSERT_EQ(pending.generation, base.generation);
+	UT_ASSERT_EQ(pending.reservation_token, base.reservation_token + 1);
+	UT_ASSERT_EQ(cluster_pcm_own_delivery_attempt_get(0), acquire_claim.executor_sequence);
+	/* A different base cannot release or adopt this executor. */
+	base.generation++;
+	UT_ASSERT(!cluster_bufmgr_acquire_prepared_native(&request_buf, &base, &prepared_episode,
+		acquire_claim.executor_sequence, CLUSTER_ACQUIRE_PREPARATION_WITHDRAW, &pending));
+}
 UT_TEST(test_stage_all_native_modes_fence_old_release_without_completing)
 {
 	for (int profile = 0; profile < 10; profile++) {
@@ -330,7 +358,8 @@ UT_TEST(test_stage_pcm_turnover_after_check_retains_stage_after_quiet_withdrawal
 int
 main(void)
 {
-	UT_PLAN(12);
+	UT_PLAN(13);
+	UT_RUN(test_displaced_native_hold_uses_successor_gp);
 	UT_RUN(test_stage_all_native_modes_fence_old_release_without_completing);
 	UT_RUN(test_stage_duplicate_old_and_forged_capabilities_do_not_touch_successor);
 	UT_RUN(test_stage_post_pcm_native_turnover_restores_only_quiet_preparation);

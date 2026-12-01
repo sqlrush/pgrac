@@ -1489,6 +1489,56 @@ rf_page_online_plan_holder_image_covers_v1(const RfPageOnlinePlanV1 *plan,
 }
 
 bool
+rf_page_online_plan_clean_mirror_v1(const RfPageOnlinePlanV1 *plan,
+	const RfPageIdentityV1 *identity, const uint8 incarnation[16], char page[BLCKSZ],
+	bool checksums_enabled)
+{
+	RfPageOnlineTargetViewV1 view;
+	PageHeader header = (PageHeader)page;
+	int origin;
+	uint16 checksum;
+	if (page == NULL || identity == NULL || incarnation == NULL
+		|| (identity->forknum != MAIN_FORKNUM && identity->forknum != VISIBILITYMAP_FORKNUM)
+		|| !rf_page_online_plan_find_target_v1(plan, identity, &view)
+		|| view.contributors == NULL || view.contributors->edge_count == 0
+		|| !page_layout_valid(page) || !PageGetLSNOrigin(page, &origin))
+		return false;
+	checksum = header->pd_checksum;
+	if (checksum != 0 && (!checksums_enabled || checksum != pg_checksum_page(page, identity->blockno)))
+		return false;
+	for (uint32 i = 0; i < view.contributors->edge_count; i++) {
+		const RfPageStableEdgeInputV1 *edge = &view.contributors->edges[i];
+		uint8 digest[32];
+		bool same;
+		if (edge->result_token != header->pd_block_scn || edge->record_identity.end_rec_ptr != PageGetLSN(page)
+			|| edge->record_identity.origin_thread != origin + 1
+			|| memcmp(edge->edge.result_incarnation, incarnation, 16) != 0)
+			continue;
+		if (i + 1 == view.contributors->edge_count && !view.history_only
+			&& view.canonical_page != NULL) {
+			/* Only the storage checksum may differ from canonical bytes. */
+			uint16 expected_checksum = ((const PageHeaderData *)view.canonical_page)->pd_checksum;
+			if (checksum != expected_checksum && checksum == 0)
+				return false;
+			header->pd_checksum = expected_checksum;
+			same = memcmp(page, view.canonical_page, BLCKSZ) == 0;
+			header->pd_checksum = checksum;
+			if (same) return true;
+		}
+		if (!anchor_flags(edge->edge.edge_flags) || !bytes_nonzero(edge->anchor_digest, 32))
+			return false;
+		if (page_sha256(page, digest) && memcmp(edge->anchor_digest, digest, 32) == 0)
+			return true;
+		if (checksum == 0) return false;
+		header->pd_checksum = 0;
+		same = page_sha256(page, digest) && memcmp(edge->anchor_digest, digest, 32) == 0;
+		header->pd_checksum = checksum;
+		return same;
+	}
+	return false;
+}
+
+bool
 rf_page_online_plan_page_prefix_v1(const RfPageOnlinePlanV1 *plan,
 								   const RfPageDataCoverageV1 *coverage, uint32 coverage_count,
 								   RfPageContributionPrefixV1 *prefixes, uint32 participant_count)

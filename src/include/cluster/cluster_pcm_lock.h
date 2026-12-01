@@ -689,6 +689,7 @@ typedef enum ResourceXTargetInstallFollowState {
 
 #define RESOURCE_X_TARGET_INSTALL_CAPTURE_REVOKE_TOKEN UINT8_C(0x01)
 #define RESOURCE_X_TARGET_INSTALL_CAPTURE_DIRECT_INIT UINT8_C(0x02)
+#define RESOURCE_X_TARGET_INSTALL_CAPTURE_NATIVE_BUSY UINT8_C(0x04)
 #define RESOURCE_X_INSTALL_CLAIM_NONE UINT8_C(0)
 #define RESOURCE_X_INSTALL_CLAIM_ORDINARY_T1 UINT8_C(1)
 #define RESOURCE_X_INSTALL_CLAIM_DIRECT_INIT UINT8_C(2)
@@ -720,7 +721,8 @@ extern ResourceXApplyResult cluster_pcm_lock_resource_x_install_claim_bind_direc
 	const ResourceXInstallClaimJoinObservation *observation,
 	const struct ClusterPcmOwnSnapshot *before, const struct ClusterPcmOwnSnapshot *after);
 #define RESOURCE_X_TARGET_INSTALL_CAPTURE_KNOWN_MASK                                               \
-	(RESOURCE_X_TARGET_INSTALL_CAPTURE_REVOKE_TOKEN | RESOURCE_X_TARGET_INSTALL_CAPTURE_DIRECT_INIT)
+	(RESOURCE_X_TARGET_INSTALL_CAPTURE_REVOKE_TOKEN | RESOURCE_X_TARGET_INSTALL_CAPTURE_DIRECT_INIT \
+	 | RESOURCE_X_TARGET_INSTALL_CAPTURE_NATIVE_BUSY)
 
 typedef struct ResourceXTargetInstallContinuation {
 	BufferTag resource;
@@ -2162,6 +2164,35 @@ extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_s_source_publish
 extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_s_source_handoff_snapshot_exact(
 	const ResourceXDecodedFrame *block, int32 authenticated_master_node, int32 *buffer_id,
 	struct ClusterPcmOwnSnapshot *completed);
+/* Lend the pending conversion to one authenticated predecessor. The
+ * requester always retains the identity of its original REQUEST. */
+typedef enum ResourceXControlSStatusAction {
+	RESOURCE_X_CONTROL_S_STAGE, RESOURCE_X_CONTROL_S_ABORT,
+	RESOURCE_X_CONTROL_S_COMMIT, RESOURCE_X_CONTROL_S_REPLAY
+} ResourceXControlSStatusAction;
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_control_s_status_exact(
+	const ResourceXDecodedFrame *block, int32 master, uint64 r4, uint32 ingress, int32 buffer_id,
+	const struct ClusterPcmOwnSnapshot *own, ResourceXControlSStatusAction action);
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_control_s_loan_exact(
+	const ResourceXDecodedFrame *block, int32 master, uint64 r4, uint32 ingress, uint64 local_boot, int32 buffer_id,
+	const struct ClusterPcmOwnSnapshot *pending, ResourceXDecodedAcquireIntent *episode);
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_control_s_loan_end_exact(
+	const ResourceXDecodedFrame *block, const ResourceXDecodedAcquireIntent *episode,
+	const struct ClusterPcmOwnSnapshot *quiet);
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_s_preemption_exact(
+	const ResourceXSourceDrainWork *work, const ResourceXDecodedFrame *block, int32 buffer_id,
+	const struct ClusterPcmOwnSnapshot *pending, ResourceXDecodedAcquireIntent *episode);
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_s_preemption_abort_exact(
+	const ResourceXSourceDrainWork *work, const ResourceXDecodedFrame *block, int32 buffer_id,
+	const ResourceXDecodedAcquireIntent *episode);
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_s_preemption_resume_exact(
+	const ResourceXDecodedFrame *block, int32 master, int32 buffer_id,
+	const struct ClusterPcmOwnSnapshot *pending, ResourceXDecodedAcquireIntent *episode);
+extern bool cluster_pcm_lock_resource_x_resident_pi_wait_exact(int32 buffer_id,
+	const struct ClusterPcmOwnSnapshot *pending, bool require_empty_pi_history);
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_preempted_base_exact(
+	const ResourceXInstallClaimJoinObservation *observation, const ResourceXDecodedAcquireIntent *episode,
+	struct ClusterPcmOwnSnapshot *base);
 extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_s_source_handoff_exact(
 	const ResourceXDecodedFrame *block, int32 authenticated_master_node, int32 buffer_id,
 	const struct ClusterPcmOwnSnapshot *pending, const struct ClusterPcmOwnSnapshot *completed);
@@ -2335,6 +2366,9 @@ typedef struct ResourceXSourceSettlementPlan {
 	uint8 reserved;
 	bool valid;
 } ResourceXSourceSettlementPlan;
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_control_s_source_plan_exact(
+	const ResourceXSourceSettlementPlan *plan, ResourceXDecodedFrame *block, ResourceXDecodedAcquireIntent *episode);
+
 
 extern ResourceXApplyResult cluster_pcm_lock_resource_x_source_settlement_prepare_exact(
 	const ResourceXDecodedFrame *settlement, int32 authenticated_master_node,

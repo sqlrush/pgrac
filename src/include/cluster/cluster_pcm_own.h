@@ -132,6 +132,8 @@ extern ClusterPcmOwnResult cluster_pcm_own_reservation_abort_exact(int buf_id,
  * instead of allocating a parallel grant token.  This exact, idempotent role
  * handoff changes only the singleton live flag; generation and token remain
  * unchanged until grant_commit_exact performs the sole ownership bump. */
+extern ClusterPcmOwnResult cluster_pcm_own_grant_to_revoke_handoff_exact(int buf_id, uint64 generation,
+	uint64 token);
 extern ClusterPcmOwnResult cluster_pcm_own_revoke_to_grant_handoff_exact(int buf_id,
 																		 uint64 expected_generation,
 																		 uint64 reservation_token);

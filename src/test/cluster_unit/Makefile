@@ -5720,8 +5720,9 @@ test_cluster_pcm_lms_intent_wait.inc: $(top_srcdir)/src/backend/cluster/cluster_
 test_cluster_pcm_settlement_ingress.inc: $(top_srcdir)/src/backend/cluster/cluster_gcs_block.c Makefile
 	awk '/^gcs_block_resource_x_source_settlement_(run|ingress|ingress_owned)\(/ { print "static ResourceXApplyResult"; emit=1; count++ } \
 	     /^cluster_gcs_block_resource_x_source_settlement_tick\(/ { print "ResourceXApplyResult"; emit=1; count++ } \
+	     /^gcs_block_resource_x_control_s_release\(/ { print "static ClusterPcmOwnResult"; emit=1; count++ } \
 	     emit { print } /^}/ { emit=0 } \
-	     END { if (count != 4 || emit) exit 1 }' $< > $@.tmp
+	     END { if (count != 5 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
 RESOURCE_X_PCM_TEST_O = test_cluster_pcm_lock_clock_product.o
@@ -5812,6 +5813,8 @@ test_cluster_pcm_transition_owner.inc: $(top_srcdir)/src/backend/storage/buffer/
 	     /^cluster_bufmgr_pcm_own_finish_revoke_drop_unpinned\(/ { print "static ClusterPcmOwnResult"; emit=1; drop++ } \
 	     /^cluster_bufmgr_pcm_own_finish_revoke_retain_internal\(/ { print "static ClusterPcmOwnResult"; emit=1; finish_internal++ } \
 	     /^cluster_bufmgr_pcm_own_finish_s_holder_revoke\(/ { print "ClusterPcmOwnResult"; emit=1; holder_finish++ } \
+	     /^cluster_bufmgr_pcm_own_pi_release_matches\(/ { print "static bool"; emit=1 } \
+	     /^cluster_bufmgr_pcm_own_release_pi_carrier_rearm_exact\(/ { print "ClusterPcmOwnResult"; emit=1 } \
 	     /^cluster_bufmgr_pcm_own_release_pi_carrier_exact\(/ { print "ClusterPcmOwnResult"; emit=1; pi_handoff++ } \
 	     /^cluster_bufmgr_pcm_own_finish_revoke_retain\(/ { print "ClusterPcmOwnResult"; emit=1; finish++ } \
 	     /^cluster_bufmgr_pcm_own_delivery_hold_begin_exact\(/ { print "ClusterPcmOwnResult"; emit=1; delivery_begin++ } \
@@ -5891,6 +5894,8 @@ test_cluster_pcm_s_prepare.inc: $(top_srcdir)/src/backend/storage/buffer/bufmgr.
 	     /^cluster_bufmgr_pcm_own_(prepare_s_source_image_internal|prepare_x_source_image_internal|capture_x_source_locked)\(/ { print "static ClusterPcmOwnResult"; emit=1 } \
 	     /^cluster_bufmgr_pcm_own_(begin_s_revoke|prepare_s_source_image|abort_s_revoke|finish_s_source|prepare_x_source_image|finish_x_source)\(/ \
 	       { print "ClusterPcmOwnResult"; emit=1; funcs++ } \
+	     /^cluster_bufmgr_pcm_own_s_conversion_exact\(/ { print "static bool"; emit=1 } \
+	     /^cluster_bufmgr_pcm_own_(prepare_preempted_s_source_image|finish_preempted_s_source|restore_s_conversion)\(/ { print "ClusterPcmOwnResult"; emit=1 } \
 	     emit { print } /^}/ { emit=0 } \
 	     END { if (types != 1 || funcs != 6 || emit) exit 1 }' $< > $@
 
@@ -7132,7 +7137,7 @@ test_cluster_resource_x_remote_s_types.inc: $(top_srcdir)/src/backend/cluster/cl
 
 test_cluster_resource_x_remote_s_staged_gate.inc: $(top_srcdir)/src/backend/cluster/cluster_gcs_block.c Makefile
 	awk '/\/\* The type-17.s authority is sampled again after cross-domain staging\./ { emit=1; begin++ } \
-	     emit && /if \(!LWLockConditionalAcquire\(content_lock, LW_EXCLUSIVE\)\)/ { emit=0; end++ } \
+	     emit && /mapped_result = cluster_pcm_lock_resource_x_control_s_status_exact/ { emit=0; end++ } \
 	     emit { print } \
 	     END { if (begin != 1 || end != 1 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
@@ -9759,6 +9764,8 @@ test_cluster_ko_source_io.inc: $(top_srcdir)/src/backend/storage/buffer/bufmgr.c
 	     /^cluster_bufmgr_pcm_own_copy_source_image_exact\(/ { print "static ClusterPcmOwnResult"; emit=1; copies++ } \
 	     /^cluster_bufmgr_pcm_own_prepare_[ns]_source_image_internal\(/ { print "static ClusterPcmOwnResult"; emit=1 } \
 	     /^cluster_bufmgr_pcm_own_(begin_s_revoke|prepare_[ns]_source_image|abort_[ns]_revoke)\(/ { print "ClusterPcmOwnResult"; emit=1; owners++ } \
+	     /^cluster_bufmgr_pcm_own_s_conversion_exact\(/ { print "static bool"; emit=1 } \
+	     /^cluster_bufmgr_pcm_own_(prepare_preempted_s_source_image|restore_s_conversion)\(/ { print "ClusterPcmOwnResult"; emit=1 } \
 	     emit { print } /^}/ { emit=0 } \
 	     END { if (snapshots != 2 || predicates != 2 || types != 1 || copies != 1 || owners != 5 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
@@ -10638,8 +10645,10 @@ test_cluster_native_acquire_input: test_cluster_native_acquire_input.c \
 		$(CLUSTER_RESOURCE_X_NODE_WIRE_O) $(CLUSTER_PCM_OWN_O) \
 		$(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PORT_LIBS) -o $@
 test_cluster_native_acquire_input.inc: $(top_srcdir)/src/backend/storage/buffer/bufmgr.c Makefile
-	awk '/^cluster_bufmgr_pcm_own_acquire_input_exact\(/ { print "ResourceXApplyResult"; emit=1; found++ } \
-	     emit { print } /^}/ { emit=0 } END { if (found != 1 || emit) exit 1 }' $< > $@.tmp
+	awk '/^cluster_bufmgr_acquire_resident_base\(/ { print "static ResourceXApplyResult"; emit=1; found++ } \
+	     /^cluster_bufmgr_acquire_wire_episode\(/ { print "static bool"; emit=1; found++ } \
+	     /^cluster_bufmgr_pcm_own_acquire_input_exact\(/ { print "ResourceXApplyResult"; emit=1; found++ } \
+	     emit { print } /^}/ { emit=0 } END { if (found != 3 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 test_cluster_native_request_fixture.inc: test_cluster_native_request_send.c Makefile
 	awk '/^UT_TEST\(/ { stop=1 } !stop { print; lines++ } \
@@ -11451,15 +11460,21 @@ test_cluster_native_x_writer_gcs.inc: $(top_srcdir)/src/backend/cluster/cluster_
 	     emit { print } /^}/ { emit=0 } \
 	     END { if (cache != 1 || driver != 1 || public != 4 || boolean != 1) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
-test_cluster_native_x_writer_ledger.inc: $(top_srcdir)/src/backend/storage/buffer/bufmgr.c Makefile
-	awk '/^typedef (enum ClusterPcmXWriterLedgerPhase|struct ClusterPcmXWriterLedgerEntry)/ { emit=1; types++ } \
-	     /^cluster_bufmgr_pcm_own_snapshot\(/ { print "ClusterPcmOwnResult"; emit=1; snapshot++ } \
+# Both native fixtures may be composed into one process.
+test_cluster_native_own_snapshot.inc: $(top_srcdir)/src/backend/storage/buffer/bufmgr.c Makefile
+	awk 'BEGIN { print "#ifndef TEST_CLUSTER_NATIVE_OWN_SNAPSHOT"; print "#define TEST_CLUSTER_NATIVE_OWN_SNAPSHOT" } \
+	     /^cluster_bufmgr_pcm_own_snapshot\(/ { print "ClusterPcmOwnResult"; emit=1; n++ } \
+	     emit { print } /^}/ { emit=0 } END { print "#endif"; if (n != 1 || emit) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+test_cluster_native_x_writer_ledger.inc: $(top_srcdir)/src/backend/storage/buffer/bufmgr.c Makefile test_cluster_native_own_snapshot.inc
+	awk 'BEGIN { print "#include \"test_cluster_native_own_snapshot.inc\"" } \
+	     /^typedef (enum ClusterPcmXWriterLedgerPhase|struct ClusterPcmXWriterLedgerEntry)/ { emit=1; types++ } \
 	     /^static ClusterPcmXWriterLedgerEntry cluster_bufmgr_pcm_x_writer_ledger\[/ { print; array++ } \
 	     /^cluster_bufmgr_pcm_x_writer_(find|free_entry|prepare_target)\(/ { print "static ClusterPcmXWriterLedgerEntry *"; emit=1; pointer++ } \
 	     /^cluster_bufmgr_pcm_x_writer_(entry_exact|activate)\(/ { print "static bool"; emit=1; boolean++ } \
 	     /^cluster_bufmgr_pcm_x_writer_(clear|object_sample|mark_releasing|release|exception_cleanup_all)\(/ { print "static void"; emit=1; action++ } \
 	     emit { print } /^}/ { emit=0 } \
-	     END { if (types != 2 || snapshot != 1 || array != 1 || pointer != 3 || boolean != 2 || action != 5) exit 1 }' $< > $@.tmp
+	     END { if (types != 2 || array != 1 || pointer != 3 || boolean != 2 || action != 5) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 test_cluster_native_x_writer: test_cluster_native_x_writer.c test_cluster_native_x_disk \
 		test_cluster_native_x_disk_fixture.inc test_cluster_native_x_writer_gcs.inc \
@@ -11478,7 +11493,7 @@ clean-native-x-writer:
 	rm -f test_cluster_native_x_writer test_cluster_native_x_disk_fixture.inc \
 		test_cluster_native_x_disk_fixture.inc.tmp test_cluster_native_x_writer_gcs.inc \
 		test_cluster_native_x_writer_gcs.inc.tmp test_cluster_native_x_writer_ledger.inc \
-		test_cluster_native_x_writer_ledger.inc.tmp
+		test_cluster_native_x_writer_ledger.inc.tmp test_cluster_native_own_snapshot.inc test_cluster_native_own_snapshot.inc.tmp
 
 TESTS += test_cluster_native_disk_guard
 all: test_cluster_native_disk_guard
@@ -11667,15 +11682,34 @@ test_cluster_native_holder: test_cluster_native_holder.c test_cluster_native_fir
 		test_cluster_pcm_lock_clock_product.o $(CLUSTER_RESOURCE_X_IDENTITY_O) \
 		$(CLUSTER_RESOURCE_X_NODE_WIRE_O) $(CLUSTER_PCM_OWN_O) \
 		$(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PORT_LIBS) -o $@
-test_cluster_native_holder_bufmgr.inc: $(top_srcdir)/src/backend/storage/buffer/bufmgr.c Makefile
-	awk '/^cluster_bufmgr_pcm_current_image_locked\(/ { print "static inline bool"; emit=1; shape++ } \
+test_cluster_native_holder_bufmgr.inc: $(top_srcdir)/src/backend/storage/buffer/bufmgr.c Makefile test_cluster_native_own_snapshot.inc
+	awk 'BEGIN { print "#include \"test_cluster_native_own_snapshot.inc\"" } \
+	     /^cluster_bufmgr_pcm_current_image_locked\(/ { print "static inline bool"; emit=1; shape++ } \
 	     /^typedef enum ClusterPcmOwnSSourceHardFailureReason/ { emit=1; types++ } \
 	     /^} ClusterPcmOwnSSourceHardFailureReason;/ { print; emit=0; next } \
 	     /^cluster_bufmgr_pcm_own_(snapshot_by_tag|begin_s_revoke|abort_s_revoke|begin_x_revoke|abort_x_revoke|prepare_x_source_image|finish_x_source|prepare_s_source_image|finish_s_source|finish_revoke_retain|finish_s_holder_revoke|release_pi_carrier_exact)\(/ { print "ClusterPcmOwnResult"; emit=1; pub++ } \
 	     /^cluster_bufmgr_pcm_own_(finish_x_to_s_downgrade|capture_x_source_locked|prepare_x_source_image_internal|prepare_s_source_image_internal|copy_source_image_exact|finish_revoke_drop_unpinned|finish_revoke_retain_internal)\(/ { print "static ClusterPcmOwnResult"; emit=1; priv++ } \
 	     /^cluster_bufmgr_(downgrade_record_pi|revoke_wal_retained_locked|gcs_copy_defer_data)\(/ { print "static bool"; emit=1; pi++ } \
+	     /^cluster_bufmgr_pcm_own_s_conversion_exact\(/ { print "static bool"; emit=1 } \
+	     /^cluster_bufmgr_pcm_own_(prepare_preempted_s_source_image|finish_preempted_s_source|restore_s_conversion)\(/ { print "ClusterPcmOwnResult"; emit=1 } \
+	     /^cluster_bufmgr_pcm_own_pi_release_matches\(/ { print "static bool"; emit=1 } \
+	     /^cluster_bufmgr_pcm_own_release_pi_carrier_rearm_exact\(/ { print "ClusterPcmOwnResult"; emit=1 } \
+	     /^cluster_bufmgr_pcm_own_(lend_control_s_revoke|finish_remote_s_rearm_exact|finish_remote_s_block_to_n|n_assertion_candidate_exact|s_holder_candidate_exact)\(/ { print "ClusterPcmOwnResult"; emit=1 } \
+	     /^cluster_bufmgr_pcm_control_s_receipt_resident\(/ { print "bool"; emit=1 } \
 	     emit { print } /^}/ { emit=0 } END { if (shape != 1 || types != 1 || pi != 3 || pub != 12 || priv != 7) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
+test_cluster_native_control_s.inc: $(top_srcdir)/src/backend/cluster/cluster_gcs_block.c Makefile
+	awk '/^typedef (enum ResourceXSourceSettlementStage|struct ResourceXFirstFailureEvidence)/ { emit=1; n++ } \
+	     /^gcs_block_resource_x_control_s_(prepare|abort)\(/ { print "static ClusterPcmOwnResult"; emit=1; n++ } \
+	     /^gcs_block_resource_x_remote_s_own_result\(/ { print "static ResourceXApplyResult"; emit=1; n++ } \
+	     /^gcs_block_resource_x_pre_mutation_domain\(/ { print "static ResourceXFailureDomain"; emit=1; n++ } \
+	     /^gcs_block_pcm_x_resource_x_remote_s_holder_block_to_n\(/ { print "static ResourceXApplyResult"; emit=1; n++ } \
+	     /^gcs_block_pcm_x_resource_x_dependency_crc\(/ { print "static uint32"; emit=1; n++ } \
+	     /^gcs_block_pcm_x_resource_x_build_source_frames\(/ { print "static bool"; emit=1; n++ } \
+	     /^gcs_block_resource_x_control_s_release\(/ { print "static ClusterPcmOwnResult"; emit=1; n++ } \
+	     emit { print } /^}/ { emit=0 } END { if (n != 10 || emit) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+test_cluster_native_holder: test_cluster_native_control_s.inc
 test_cluster_native_holder_gcs.inc: $(top_srcdir)/src/backend/cluster/cluster_gcs_block.c Makefile
 	awk '/^gcs_block_resource_x_acquire_s_(read_finish_owned|native_handoff_owned|source_finish_owned)\(/ { print "static ResourceXApplyResult"; emit=1; n++ } \
 	     /^gcs_block_resource_x_acquire_s_source_capture_(owned|with_plan)\(/ { print "static ResourceXApplyResult"; emit=1; n++ } \
@@ -11684,6 +11718,7 @@ test_cluster_native_holder_gcs.inc: $(top_srcdir)/src/backend/cluster/cluster_gc
 clean distclean maintainer-clean: clean-native-holder
 .PHONY: clean-native-holder
 clean-native-holder:
+	rm -f test_cluster_native_control_s.inc test_cluster_native_control_s.inc.tmp
 	rm -f test_cluster_native_holder test_cluster_native_holder_itl.inc \
 		test_cluster_native_holder_itl.inc.tmp test_cluster_native_holder_bufmgr.inc \
 		test_cluster_native_holder_bufmgr.inc.tmp test_cluster_native_holder_gcs.inc \
@@ -12056,7 +12091,7 @@ clean-native-local-master:
 # R/M share their real PCM entry while independently owned S peers revoke.
 TESTS += test_cluster_native_local_holders
 all: test_cluster_native_local_holders
-test_cluster_native_local_holders: test_cluster_native_local_holders.c \
+test_cluster_native_local_holders: test_cluster_native_local_holders.c test_cluster_native_clean_evict.inc \
 		test_cluster_native_multi_holder test_cluster_native_local_master \
 		test_cluster_native_multi_holder_fixture.inc test_cluster_native_local_master_read_fixture.inc
 	$(CC) $(CFLAGS) $(CPPFLAGS) \
@@ -12075,10 +12110,15 @@ test_cluster_native_local_master_read_fixture.inc: test_cluster_native_local_mas
 	     /^static bool lm_writer\(/ { emit=0; stop++ } \
 	     emit { print } END { if (start != 1 || stop != 1) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
+test_cluster_native_clean_evict.inc: $(top_srcdir)/src/backend/storage/buffer/bufmgr.c Makefile
+	awk '/^cluster_pcm_own_eviction_(begin|finish)_locked\(/ { print "static ClusterPcmOwnResult"; emit=1; found++ } \
+	     emit { print } /^}/ { emit=0 } END { if (found != 2 || emit) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
 clean distclean maintainer-clean: clean-native-local-holders
 .PHONY: clean-native-local-holders
 clean-native-local-holders:
-	rm -f test_cluster_native_local_holders test_cluster_native_multi_holder_fixture.inc \
+	rm -f test_cluster_native_local_holders test_cluster_native_clean_evict.inc test_cluster_native_clean_evict.inc.tmp \
+		test_cluster_native_multi_holder_fixture.inc \
 		test_cluster_native_multi_holder_fixture.inc.tmp test_cluster_native_local_master_read_fixture.inc \
 		test_cluster_native_local_master_read_fixture.inc.tmp
 

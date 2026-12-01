@@ -133,7 +133,9 @@ typedef enum ClusterPiPhysicalResultV1 {
 	CLUSTER_PI_PHYSICAL_RETRY = 0,
 	CLUSTER_PI_PHYSICAL_ABSENT,
 	CLUSTER_PI_PHYSICAL_REPLACED,
-	CLUSTER_PI_PHYSICAL_DISCARDED
+	CLUSTER_PI_PHYSICAL_DISCARDED,
+	/* Exact DATA covers the clean historical bytes retained under a resident pin. */
+	CLUSTER_PI_PHYSICAL_RETAINED_COVERED
 } ClusterPiPhysicalResultV1;
 
 /* Local physical consumer only. Drops a strictly unpinned, unfenced PI

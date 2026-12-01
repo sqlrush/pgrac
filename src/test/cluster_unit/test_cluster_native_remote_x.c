@@ -126,13 +126,265 @@ UT_TEST(test_remote_X_dirty_to_ordinary_X) { xt_run(0, PCM_STATE_X); }
 UT_TEST(test_remote_X_DONE_before_holder_ACK) { xt_run(2, PCM_STATE_X); }
 UT_TEST(test_remote_X_cleanup_waits_image_callback) { xt_run(4, PCM_STATE_X); }
 UT_TEST(test_remote_X_content_busy_keeps_original_service) { xt_run(5, PCM_STATE_X); }
+/* M0 orders the original requests. R1 wins, H2 holds a pending S->X.
+ * With a real S at R1 the master chooses R1's local current. With R1 at N
+ * and only H2 holding S, the very same H2 must supply the winning image. */
+static bool
+cross_issue(int master, ClusterGcsFirstFill *request, ResourceXDecodedFrame *frame)
+{
+	ClusterPcmOwnSnapshot base;
+	ResourceXIntentSlot ticket;
+	uint64 token;
+
+	memset(&request_shared, 0, sizeof(request_shared)); /* exhausted seed transport */
+	pg_atomic_init_u64(&request_shared.resource_x_transport_mutation_sequence, 1);
+	ordinary_sends = 0;
+	MyBackendType = B_BACKEND;
+	cluster_enabled = cluster_shared_config = cluster_gcs_block_local_cache = true;
+	NM_REQUIRE(cluster_bufmgr_pcm_own_snapshot(&request_buf, &base) == CLUSTER_PCM_OWN_OK);
+	NM_REQUIRE((base.pcm_state == PCM_STATE_S
+		? cluster_bufmgr_pcm_begin_s_x_reservation(&request_buf, &base, &token)
+		: cluster_bufmgr_pcm_own_begin_x_reservation(&request_buf, &base, &token)) == CLUSTER_PCM_OWN_OK);
+	request_base = base;
+	request_token = token;
+	NM_REQUIRE(cluster_gcs_block_acquire_begin(&request_buf, &base, token,
+		RESOURCE_X_ACQUIRE_RESIDENT, PCM_STATE_X, request) == RESOURCE_X_APPLY_APPLIED);
+	ticket = request_ticket(frame);
+	NM_REQUIRE(nm_send(master, RESOURCE_X_MSG_ASSERT_X, frame));
+	cluster_lms_outbound_resource_x_send_complete(&ticket, true);
+	UT_ASSERT_EQ(frame->common.observed_mode, base.pcm_state);
+	UT_ASSERT_EQ(frame->common.target_mode, PCM_STATE_X);
+	UT_ASSERT_EQ(ordinary_sends, 1);
+	return true;
+}
+
+static bool
+cross_master(int winner, int loser, int selected)
+{
+	PublishFixture first;
+	ResourceXDecodedFrame one, two, block, ack;
+	ClusterPcmResourceXBootstrapPriority *queued;
+	ResourceXMasterSnapshot snapshot;
+	ResourceXIntentSlot send;
+
+	if (selected) {
+		NM_REQUIRE(nm_master(loser, 0)); /* sole current is H2 */
+	} else {
+		NM_REQUIRE(nc_master(loser, 0));
+		NM_REQUIRE(nc_master_service(winner, 0, true));
+	}
+	NM_REQUIRE(nm_receive(winner, RESOURCE_X_MSG_ASSERT_X, &one));
+	NM_REQUIRE(nm_master_admit(&first, &one));
+	NM_REQUIRE(nm_receive(loser, RESOURCE_X_MSG_ASSERT_X, &two));
+	NM_REQUIRE(acquire_deliver(&two) == RESOURCE_X_APPLY_APPLIED);
+	queued = &first.state->bootstrap_priority[2];
+	NM_REQUIRE(queued->has_acquire_intent);
+	NM_REQUIRE(queued->enqueue_order > first.work.enqueue_order);
+	NM_REQUIRE(memcmp(&queued->acquire_intent, &two.body.acquire_intent, sizeof(queued->acquire_intent)) == 0);
+	UT_ASSERT_EQ(two.common.observed_mode, PCM_STATE_S);
+	UT_ASSERT_EQ(one.common.observed_mode, selected ? PCM_STATE_N : PCM_STATE_S);
+	block = publish_decode(first.state->block_intents[2].payload, true);
+	NM_REQUIRE(block.kind == RESOURCE_X_WIRE_BLOCK_TO_N && block.has_acquire_decision);
+	NM_REQUIRE(block.body.acquire_decision.source_node == (selected ? 2 : 1));
+	NM_REQUIRE(block.body.acquire_decision.required_holders_bitmap & (1u << 2));
+	NM_REQUIRE(nc_stage(&first.state->block_intents[2].slot, &send));
+	NM_REQUIRE(nm_send(loser, RESOURCE_X_MSG_BLOCK_TO_N, &block));
+	NM_REQUIRE(nc_callback(&send));
+	NM_REQUIRE(nm_receive(loser, RESOURCE_X_MSG_BLOCKED_TO_N, &ack));
+	NM_REQUIRE(cluster_pcm_lock_resource_x_blocked_to_n_exact(&ack, 2, &snapshot) == RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT(snapshot.blocked_holders_bitmap & (1u << 2));
+	return true;
+}
+
+static int cross_cancel_cut;
+static HolderFixture *cross_lender;
+static uint64 cross_token, cross_generation;
+static uint32 cross_interrupt_depth;
+static bool cross_finished_during_cancel;
+
+/* Schedule the original LMS after the cancelling backend enrolled on its
+ * CV. It still owns REVOKING at this cut and alone may finish that BLOCK. */
+static void
+cross_finish_during_cancel(void)
+{
+	/* A second query cancellation at the CV's interrupt check would abandon
+	 * this ERROR callback. Deliver it only if the backend still accepts it. */
+	UT_ASSERT_EQ(InterruptHoldoffCount, cross_interrupt_depth + 1);
+	if (InterruptHoldoffCount == cross_interrupt_depth)
+		pg_re_throw();
+	UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), PCM_OWN_FLAG_REVOKING);
+	UT_ASSERT_EQ(cluster_pcm_own_gen_get(0), cross_generation);
+	UT_ASSERT_EQ(cluster_pcm_own_reservation_token_get(0), cross_token);
+	MyBackendType = B_LMS;
+	cross_finished_during_cancel = holder_finish(cross_lender) == RESOURCE_X_APPLY_APPLIED;
+	MyBackendType = B_BACKEND;
+	UT_ASSERT(cross_finished_during_cancel);
+	UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), PCM_OWN_FLAG_GRANT_PENDING);
+	UT_ASSERT_EQ(cluster_pcm_own_gen_get(0), cross_generation + 1);
+	UT_ASSERT_EQ(cluster_pcm_own_reservation_token_get(0), cross_token + 1);
+}
+
+static bool
+cross_cancel_original(HolderFixture *f, const ClusterGcsFirstFill *request,
+	const ClusterPcmOwnSnapshot *before)
+{
+	volatile ClusterBufmgrFirstFill storage = {0};
+	ClusterBufmgrFirstFill *read = (ClusterBufmgrFirstFill *)&storage;
+	volatile bool caught = false;
+	ClusterPcmResourceXBootstrapRound *round = &request_entry()->resource_x_bootstrap_round;
+
+	read->buf = &request_buf; read->resident = true; read->pending = true;
+	read->base = request_base; read->token = request_token; read->request = *request;
+	read->owner = CurrentResourceOwner; read->backend_id = MyBackendId;
+	read->backend_generation = MyProc->cluster_grd_generation;
+	MyBackendType = B_BACKEND;
+	cross_lender = f; cross_token = before->reservation_token; cross_generation = before->generation;
+	cross_interrupt_depth = InterruptHoldoffCount;
+	fake_cv_prepare_hook = NULL;
+	if (cross_cancel_cut == 1)
+		fake_cv_prepare_hook = cross_finish_during_cancel;
+	else {
+		NM_REQUIRE(cluster_pcm_own_flags_get(0) == PCM_OWN_FLAG_GRANT_PENDING);
+		NM_REQUIRE(cluster_pcm_own_gen_get(0) == cross_generation + 1);
+		NM_REQUIRE(cluster_pcm_own_reservation_token_get(0) == cross_token + 1);
+	}
+	PG_TRY();
+	{
+		PG_ENSURE_ERROR_CLEANUP(cluster_bufmgr_first_fill_error, PointerGetDatum(read));
+		{ pg_re_throw(); }
+		PG_END_ENSURE_ERROR_CLEANUP(cluster_bufmgr_first_fill_error, PointerGetDatum(read));
+	}
+	PG_CATCH(); { caught = true; } PG_END_TRY();
+	NM_REQUIRE(caught && !read->pending && !read->request.admission.entered);
+	NM_REQUIRE(InterruptHoldoffCount == cross_interrupt_depth);
+	NM_REQUIRE(fake_cv_prepare_hook == NULL && (cross_cancel_cut != 1 || cross_finished_during_cancel));
+	NM_REQUIRE(round->delivery_executor_purpose == RESOURCE_X_DELIVERY_ACQUIRE_WAIT_QUIET);
+	NM_REQUIRE(round->cancelled_attempt_floor == request->observation.request.assertion_sequence);
+	NM_REQUIRE(cluster_pcm_own_flags_get(0) == 0 && cluster_pcm_own_delivery_attempt_get(0) == 0);
+	NM_REQUIRE(cluster_pcm_own_gen_get(0) == cross_generation + 1);
+	NM_REQUIRE(cluster_pcm_own_reservation_token_get(0) == cross_token + 1);
+	NM_REQUIRE(request_buf.pcm_state == PCM_STATE_N && !ResourceOwnerHasBufferIO(CurrentResourceOwner, 1));
+	MyBackendType = B_LMS;
+	return true;
+}
+
+static bool
+cross_holder(int master, int winner, int selected)
+{
+	ClusterGcsFirstFill local = {0};
+	ResourceXDecodedFrame original, reply, ack;
+	HolderFixture f = {0};
+	ClusterPcmOwnSnapshot before, after;
+	ResourceXSourceDrainWork wrong;
+	ResourceXAcquireSSourceState phase;
+	ResourceXApplyResult result;
+	int32 id;
+
+	if (selected) {
+		NM_REQUIRE(nm_parent_as(master, 0, 2));
+	} else {
+		NM_REQUIRE(nc_parent_role(master, master, 0, 0, 31, 2));
+	}
+	NM_REQUIRE(cross_issue(master, &local, &original));
+	NM_REQUIRE(nm_receive(master, RESOURCE_X_MSG_BLOCK_TO_N, &f.block));
+	MyBackendType = B_LMS;
+	holder_requester_node = 1; holder_requester_connection = 61;
+	holder_peer_current = true; holder_content_busy = false;
+	UT_ASSERT_EQ(f.block.common.logical_assertion.requester_node, 1);
+	UT_ASSERT_EQ(f.block.common.action_node, 2);
+	NM_REQUIRE(cluster_pcm_lock_resource_x_gate_snapshot(&f.gate));
+	NM_REQUIRE(cluster_pcm_lock_resource_x_acquire_s_source_forward_exact(&f.block, 0, 77, 61)
+		== RESOURCE_X_APPLY_APPLIED);
+	NM_REQUIRE(holder_probe(&f.work));
+	NM_REQUIRE(cluster_bufmgr_pcm_own_snapshot(&request_buf, &before) == CLUSTER_PCM_OWN_OK);
+	UT_ASSERT_EQ(before.flags, PCM_OWN_FLAG_GRANT_PENDING);
+	UT_ASSERT_EQ(before.reservation_token, original.body.acquire_intent.reservation_token);
+	UT_ASSERT_EQ(before.generation, original.body.acquire_intent.base_generation);
+	wrong = f.work;
+	wrong.authenticated_connection_generation++;
+	NM_REQUIRE(gcs_block_resource_x_acquire_s_source_capture_owned(&wrong, &f.block,
+		&request_admission, &f.gate) == RESOURCE_X_APPLY_STALE);
+	NM_REQUIRE(cluster_bufmgr_pcm_own_snapshot(&request_buf, &after) == CLUSTER_PCM_OWN_OK);
+	NM_REQUIRE(cluster_pcm_own_snapshot_equal_exact(&before, &after));
+
+	result = holder_capture(&f);
+	printf("# crossing selected=%d original_E=" UINT64_FORMAT " native=" UINT64_FORMAT
+		" token=" UINT64_FORMAT " capture=%d\n", selected, original.common.assertion_sequence,
+		before.generation, before.reservation_token, result);
+	NM_REQUIRE(result == RESOURCE_X_APPLY_APPLIED);
+	if (cross_cancel_cut == 1)
+		NM_REQUIRE(cross_cancel_original(&f, &local, &before));
+	else {
+		NM_REQUIRE(holder_finish(&f) == RESOURCE_X_APPLY_APPLIED);
+		if (cross_cancel_cut == 2)
+			NM_REQUIRE(cross_cancel_original(&f, &local, &before));
+	}
+	NM_REQUIRE(cluster_pcm_lock_resource_x_source_drain_complete_exact(&f.work, RESOURCE_X_APPLY_APPLIED)
+		== RESOURCE_X_APPLY_APPLIED);
+	NM_REQUIRE(cluster_pcm_lock_resource_x_acquire_s_source_snapshot_exact(&f.block, 0, &id,
+		&after, &reply, &phase) == RESOURCE_X_APPLY_APPLIED);
+	NM_REQUIRE(reply.kind == (selected ? RESOURCE_X_WIRE_IMAGE_ENVELOPE : RESOURCE_X_WIRE_BLOCKED_TO_N));
+	NM_REQUIRE(cluster_pcm_lock_resource_x_holder_status_exact(&f.block.common.logical_assertion, &ack)
+		== RESOURCE_X_APPLY_APPLIED);
+	NM_REQUIRE(nm_send(winner, selected ? RESOURCE_X_MSG_IMAGE_OR_GRANT : RESOURCE_X_MSG_BLOCKED_TO_N, &reply));
+	NM_REQUIRE(nm_send(master, RESOURCE_X_MSG_BLOCKED_TO_N, &ack));
+	UT_ASSERT_EQ(request_buf.pcm_state, PCM_STATE_N);
+	UT_ASSERT_EQ(ordinary_sends, 1);
+	UT_ASSERT_EQ(request_entry()->resource_x_bootstrap_round.request.assertion_sequence,
+		original.common.assertion_sequence);
+	UT_ASSERT(memcmp(&request_entry()->resource_x_bootstrap_round.acquire_intent,
+		&original.body.acquire_intent, sizeof(original.body.acquire_intent)) == 0);
+	return true;
+}
+
+static bool
+cross_winner(int master, int holder, int selected, int source, uint64 boot)
+{
+	ClusterGcsFirstFill local = {0};
+	ResourceXDecodedFrame request, reply;
+	if (selected) {
+		rx_writer_start(1, 4);
+	} else {
+		NM_REQUIRE(nc_parent_role(master, master, 0, 0, 31, 1));
+	}
+	NM_REQUIRE(cross_issue(master, &local, &request));
+	NM_REQUIRE(nm_receive(holder, selected ? RESOURCE_X_MSG_IMAGE_OR_GRANT : RESOURCE_X_MSG_BLOCKED_TO_N, &reply));
+	UT_ASSERT_EQ(reply.common.assertion_sequence, request.common.assertion_sequence);
+	UT_ASSERT_EQ(reply.common.logical_assertion.requester_node, 1);
+	UT_ASSERT_EQ(reply.common.action_node, 2);
+	return true;
+}
+
+static void
+cross_run(bool selected)
+{
+	nt_master_role = cross_master; nt_holder_role = cross_holder; nt_requester = cross_winner;
+	nt_run(selected);
+	nt_master_role = nt_master; nt_holder_role = nt_holder; nt_requester = nc_parent_from;
+}
+UT_TEST(test_crossed_S_X_serves_winner_non_source_witness) { cross_run(false); }
+UT_TEST(test_crossed_S_X_serves_winner_selected_source_image) { cross_run(true); }
+
+UT_TEST(test_cancel_crossed_S_X_waits_for_borrowed_holder)
+{
+	cross_cancel_cut = 1; cross_run(true); cross_cancel_cut = 0;
+}
+UT_TEST(test_cancel_crossed_S_X_quiets_only_returned_gp)
+{
+	cross_cancel_cut = 2; cross_run(false); cross_cancel_cut = 0;
+}
+
 int main(void)
 {
-	UT_PLAN(5);
+	UT_PLAN(9);
 	UT_RUN(test_remote_X_dirty_to_ordinary_S);
 	UT_RUN(test_remote_X_dirty_to_ordinary_X);
 	UT_RUN(test_remote_X_DONE_before_holder_ACK);
 	UT_RUN(test_remote_X_cleanup_waits_image_callback);
 	UT_RUN(test_remote_X_content_busy_keeps_original_service);
+	UT_RUN(test_crossed_S_X_serves_winner_non_source_witness);
+	UT_RUN(test_crossed_S_X_serves_winner_selected_source_image);
+	UT_RUN(test_cancel_crossed_S_X_waits_for_borrowed_holder);
+	UT_RUN(test_cancel_crossed_S_X_quiets_only_returned_gp);
 	UT_DONE(); return ut_failed_count == 0 ? 0 : 1;
 }

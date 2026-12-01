@@ -1272,6 +1272,19 @@ cluster_pcm_lock_resource_x_acquire_s_source_publish_exact(
 /* Shared carrier ownership is the input seam. Real native pin/content/fence
  * operations below must produce the exact completion consumed here. */
 ResourceXApplyResult
+cluster_pcm_lock_resource_x_acquire_s_preemption_exact(const ResourceXSourceDrainWork *work,
+	const ResourceXDecodedFrame *block, int32 buffer_id, const ClusterPcmOwnSnapshot *pending,
+	ResourceXDecodedAcquireIntent *episode)
+{ return RESOURCE_X_APPLY_NOT_FOUND; }
+ResourceXApplyResult
+cluster_pcm_lock_resource_x_acquire_s_preemption_resume_exact(const ResourceXDecodedFrame *block,
+	int32 master, int32 buffer_id, const ClusterPcmOwnSnapshot *pending, ResourceXDecodedAcquireIntent *episode)
+{ return RESOURCE_X_APPLY_NOT_FOUND; }
+ResourceXApplyResult
+cluster_pcm_lock_resource_x_acquire_s_preemption_abort_exact(const ResourceXSourceDrainWork *work,
+	const ResourceXDecodedFrame *block, int32 buffer_id, const ResourceXDecodedAcquireIntent *episode)
+{ UT_ASSERT(false); return RESOURCE_X_APPLY_INVALID; }
+ResourceXApplyResult
 cluster_pcm_lock_resource_x_acquire_s_source_handoff_snapshot_exact(
 	const ResourceXDecodedFrame *block, int32 master, int32 *id, ClusterPcmOwnSnapshot *pending)
 {
@@ -1349,7 +1362,11 @@ retained_drain_consume(ClusterPcmOwnHeldXRevoke held_x_revoke)
 	frame.common.sender_connection_generation = 51;
 #include "test_cluster_pcm_retained_drain_consumer.inc"
 	return RESOURCE_X_APPLY_APPLIED;
+#define control_s_loan false
+#define gcs_block_resource_x_control_s_abort(block,buf,snapshot,episode) (abort(), CLUSTER_PCM_OWN_INVALID)
 #include "test_cluster_pcm_pre_retained_cleanup.inc"
+#undef gcs_block_resource_x_control_s_abort
+#undef control_s_loan
 }
 #undef gcs_block_pcm_x_resource_x_abort_pre_arm
 #undef cluster_page_wal_ref_release_v1
@@ -10960,7 +10977,7 @@ UT_TEST(test_resource_x_remote_s_finish_requires_content_and_exact_revoke)
 
 	UT_ASSERT(__builtin_types_compatible_p(
 		__typeof__(&cluster_bufmgr_pcm_own_finish_remote_s_block_to_n), RemoteSFinishFn));
-	assert_ordered_in_function(source, "\ncluster_bufmgr_pcm_own_finish_remote_s_block_to_n(",
+	assert_ordered_in_function(source, "\ncluster_bufmgr_pcm_own_finish_remote_s_rearm_exact(",
 							   "\n/*\n * Release a passively pinned MAIN/INIT S mirror",
 							   finish_contract, lengthof(finish_contract));
 	free(source);

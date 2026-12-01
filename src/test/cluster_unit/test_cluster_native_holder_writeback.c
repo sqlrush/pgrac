@@ -264,6 +264,14 @@ UT_TEST(shared_source_hint_flush_yields_to_racing_checkpoint)
 	writeback_idle();
 }
 
+UT_TEST(dirty_S_conversion_preserves_WAL_and_supplies_older_witness)
+{
+	holder_writes = 0;
+	holder_preempt_later_x(2, true, PCM_STATE_X);
+	UT_ASSERT_EQ(holder_writes, 1);
+	writeback_file_matches();
+}
+
 UT_TEST(shared_source_hint_flush_writes_when_uncontended)
 {
 	HolderFixture f;
@@ -499,7 +507,8 @@ UT_TEST(dirty_activation_fence_refuses_before_output_IO_or_file_write)
 
 int main(void)
 {
-	UT_PLAN(16);
+	UT_PLAN(17);
+	UT_RUN(dirty_S_conversion_preserves_WAL_and_supplies_older_witness);
 	UT_RUN(dirty_current_write_completes_before_original_holder_publication);
 	UT_RUN(permanent_current_flushes_WAL_before_DATA_without_changing_shared_checksum);
 	UT_RUN(shared_source_parks_only_while_original_output_is_active);

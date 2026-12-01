@@ -261,6 +261,13 @@ cluster_pcm_own_reservation_handoff_exact(int buf_id, uint64 expected_generation
 }
 
 ClusterPcmOwnResult
+cluster_pcm_own_grant_to_revoke_handoff_exact(int buf_id, uint64 generation, uint64 token)
+{
+	return cluster_pcm_own_reservation_handoff_exact(buf_id, generation, token,
+		PCM_OWN_FLAG_GRANT_PENDING, PCM_OWN_FLAG_REVOKING);
+}
+
+ClusterPcmOwnResult
 cluster_pcm_own_revoke_to_grant_handoff_exact(int buf_id, uint64 expected_generation,
 											  uint64 reservation_token)
 {

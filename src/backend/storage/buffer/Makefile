@@ -22,5 +22,7 @@ OBJS = \
 
 include $(top_srcdir)/src/backend/common.mk
 
-# Native opt-in diagnostic publisher layout.
-bufmgr.o: $(top_srcdir)/src/include/cluster/cluster_content_trace.h
+# Native diagnostic, Resource-X snapshot, and embedded PI layouts.
+bufmgr.o: $(top_srcdir)/src/include/cluster/cluster_content_trace.h \
+	$(top_srcdir)/src/include/cluster/cluster_pcm_lock.h \
+	$(top_srcdir)/src/include/cluster/cluster_pi_write.h

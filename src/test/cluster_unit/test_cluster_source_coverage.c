@@ -101,6 +101,14 @@ ClusterPcmOwnResult cluster_bufmgr_pcm_own_prepare_s_source_image(BufferDesc *bu
 {
 	return cluster_bufmgr_pcm_own_prepare_x_source_image(buf, current, out, page, wal, refusal, write_generation);
 }
+ClusterPcmOwnResult cluster_bufmgr_pcm_own_prepare_preempted_s_source_image(BufferDesc *buf,
+	const ClusterPcmOwnSnapshot *current, SCN requested, ClusterPcmOwnSnapshot *out,
+	char page[BLCKSZ], XLogRecPtr *lsn, uint64 *scn, ClusterPcmOwnSourcePrepareRefusal *refusal,
+	ClusterPageWalBindingV1 *wal, uint64 *write_generation, const ResourceXDecodedAcquireIntent *episode)
+{ UT_ASSERT(false); return CLUSTER_PCM_OWN_INVALID; }
+ClusterPcmOwnResult cluster_bufmgr_pcm_own_restore_s_conversion(BufferDesc *buf,
+	const ClusterPcmOwnSnapshot *revoking, const ResourceXDecodedAcquireIntent *episode)
+{ UT_ASSERT(false); return CLUSTER_PCM_OWN_INVALID; }
 ClusterPcmOwnResult cluster_bufmgr_pcm_own_abort_x_revoke(BufferDesc *buf, const ClusterPcmOwnSnapshot *exact)
 { coverage_aborts++; return CLUSTER_PCM_OWN_OK; }
 ClusterPcmOwnResult cluster_bufmgr_pcm_own_abort_s_revoke(BufferDesc *buf, const ClusterPcmOwnSnapshot *exact)

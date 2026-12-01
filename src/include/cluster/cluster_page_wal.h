@@ -223,6 +223,10 @@ extern bool cluster_page_wal_output_binding_absent_v1(Buffer buffer);
 extern bool cluster_page_wal_pi_snapshot_locked_v1(struct BufferDesc *buf,
 												   ClusterPageWalBindingV1 *out);
 
+/* UNATTRIBUTED requires both native WAL slots and the first floor to be empty. */
+extern ClusterPageWalCaptureResultV1 cluster_page_wal_resident_pi_snapshot_locked_v1(struct BufferDesc *buf,
+															ClusterPageWalBindingV1 *out);
+
 /* Original cached-X eviction owner: header locked, exact X+REVOKING fence,
  * clean bytes and only the caller's optional pin. An absent attribution is
  * explicit and cannot certify DATA or retire any responsibility. */

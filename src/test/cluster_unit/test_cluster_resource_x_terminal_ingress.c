@@ -723,10 +723,10 @@ gcs_block_pcm_x_resource_x_source_block_to_n(
  * fixture keeps the original native mutation boundary for routing tests. */
 static ResourceXApplyResult
 gcs_block_pcm_x_resource_x_source_block_to_n_observed(
-	const ResourceXDecodedFrame *frame, int32 node, uint64 r4,
+	const ResourceXDecodedFrame *frame, int32 node, uint64 r4, uint32 ingress,
 	const ClusterWaitPcmAdmission *admission)
 {
-	UT_ASSERT_NOT_NULL(admission); source_admission = *admission; source_observations++;
+	UT_ASSERT(ingress != 0); UT_ASSERT_NOT_NULL(admission); source_admission = *admission; source_observations++;
 	return gcs_block_pcm_x_resource_x_source_block_to_n(frame, node, r4);
 }
 
@@ -1076,7 +1076,7 @@ run_actual_remote_s_staged_gate(void)
 	request.common.master_session_incarnation = 31;
 	request.common.resource_formation = 17;
 #define cluster_lms_outbound_cancel_resource_x_remote_s_status_exact remote_s_cancel
-#define cluster_bufmgr_pcm_own_abort_s_revoke remote_s_abort
+#define gcs_block_resource_x_control_s_abort(block,buf,snapshot,episode) remote_s_abort(buf,snapshot)
 #define gcs_block_resource_x_first_failure_from_block(evidence, ...)                               \
 	memset(evidence, 0, sizeof(*(evidence)))
 #define gcs_block_resource_x_first_failure_record(evidence) ((void)(evidence))
@@ -1086,7 +1086,7 @@ run_actual_remote_s_staged_gate(void)
 #undef gcs_block_resource_x_failure_decision_apply
 #undef gcs_block_resource_x_first_failure_record
 #undef gcs_block_resource_x_first_failure_from_block
-#undef cluster_bufmgr_pcm_own_abort_s_revoke
+#undef gcs_block_resource_x_control_s_abort
 #undef cluster_lms_outbound_cancel_resource_x_remote_s_status_exact
 	return RESOURCE_X_APPLY_APPLIED; /* Reached the unchanged physical-finish branch. */
 }
@@ -1919,7 +1919,17 @@ run_actual_source_first_cleanup(int route, bool semantic_retained)
 #define cluster_pcm_lock_resource_x_block_to_n_source_exact(a, b, c, d, first)                     \
 	first_pair_fixture((ClusterPageWalRefV1 *)(first))
 #define cluster_page_wal_ref_release_v1(first) first_release_fixture((ClusterPageWalRefV1 *)(first))
+/* This fixture injects first-WAL cleanup for a holder without a conversion. */
+	bool control_s_loan = false, revoke_started = false;
+	ResourceXDecodedFrame control_stub = {0};
+	const ResourceXDecodedFrame *block = &control_stub;
+#define gcs_block_resource_x_control_source_pair_exact(...) (abort(),false)
+#define gcs_block_resource_x_control_s_abort(...) (abort(),CLUSTER_PCM_OWN_INVALID)
+#define gcs_block_resource_x_fail_closed_current() abort()
 #include "test_cluster_resource_x_source_first_cleanup.inc"
+#undef gcs_block_resource_x_control_source_pair_exact
+#undef gcs_block_resource_x_control_s_abort
+#undef gcs_block_resource_x_fail_closed_current
 	return result;
 pre_retained_failure:
 	(void)cluster_page_wal_ref_release_v1(&page_first);

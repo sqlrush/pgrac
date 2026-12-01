@@ -899,6 +899,27 @@ resource_x_completion_body_valid(const ResourceXDecodedFrame *frame)
 	bool no_image = frame->common.outcome == RESOURCE_X_OUTCOME_QUIET_NO_IMAGE
 		|| frame->common.outcome == RESOURCE_X_OUTCOME_QUIET_NO_IMAGE_RETIRED;
 
+	bool quiet = no_image || frame->common.outcome == RESOURCE_X_OUTCOME_QUIET
+		|| frame->common.outcome == RESOURCE_X_OUTCOME_QUIET_RETIRED;
+	bool displaced = a->episode.path == RESOURCE_X_ACQUIRE_RESIDENT
+		&& frame->common.observed_mode == PCM_STATE_S && frame->common.target_mode == PCM_STATE_X
+		&& (disk || a->source_kind == RESOURCE_X_ACQUIRE_SOURCE_REMOTE_CURRENT);
+	uint64 native_base = a->episode.base_generation;
+
+	if (displaced) {
+		int32 requester = frame->common.logical_assertion.requester_node;
+
+		if (requester < 0 || requester >= RESOURCE_X_PROTOCOL_NODE_LIMIT
+			|| (a->holders_bitmap & (UINT32_C(1) << requester)) != 0)
+			return false;
+		/* Cancellation can release S before the earlier BLOCK reaches the
+		 * native descriptor. Only a no-image quiet can report that old cut. */
+		if (!(no_image && c->native_generation == native_base)) {
+			if (native_base >= UINT64_MAX - 2 || a->episode.reservation_token >= UINT64_MAX - 1)
+				return false;
+			native_base++;
+		}
+	}
 	return (frame->common.target_mode == (uint8)PCM_STATE_S
 			|| frame->common.target_mode == (uint8)PCM_STATE_X)
 		&& a->episode.base_generation < UINT64_MAX - 1
@@ -906,14 +927,12 @@ resource_x_completion_body_valid(const ResourceXDecodedFrame *frame)
 			? (frame->payload_bytes == RESOURCE_X_COMPLETE_V5_BYTES
 				&& (a->episode.path == RESOURCE_X_ACQUIRE_FIRST_FILL
 					|| (a->episode.path == RESOURCE_X_ACQUIRE_RESIDENT
-						&& frame->common.observed_mode == (uint8)PCM_STATE_N))
+						&& (frame->common.observed_mode == (uint8)PCM_STATE_N || displaced)))
 				&& a->holders_bitmap == 0 && a->required_holders_bitmap == 0 && a->pi_holders_bitmap == 0)
 			: (frame->payload_bytes == RESOURCE_X_SOURCE_COMPLETE_V11_BYTES
 				&& (a->source_kind == RESOURCE_X_ACQUIRE_SOURCE_REMOTE_CURRENT
 					|| a->source_kind == RESOURCE_X_ACQUIRE_SOURCE_LOCAL_CURRENT)))
-		&& c->native_generation == a->episode.base_generation
-			+ ((frame->common.outcome == RESOURCE_X_OUTCOME_QUIET
-				|| frame->common.outcome == RESOURCE_X_OUTCOME_QUIET_RETIRED || no_image) ? 0 : 1)
+		&& c->native_generation == native_base + (quiet ? 0 : 1)
 		&& (c->write_io_generation & 1) == 0
 		&& (no_image ? c->page_lsn == 0 && c->page_scn == 0 && c->page_crc32c == 0
 			: !SCN_VALID(a->disk_watermark_scn)

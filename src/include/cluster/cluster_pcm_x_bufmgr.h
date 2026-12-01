@@ -84,6 +84,40 @@ typedef struct ClusterPcmOwnSnapshot {
 	uint8 _reserved[2];
 } ClusterPcmOwnSnapshot;
 
+/* Pure checks on already-owned cuts, usable under BufHdr. The entry owner
+ * must bind any displaced cut to its original E and winning BLOCK before
+ * adopting a native hold or starting input IO. */
+static inline bool
+cluster_pcm_acquire_displaced_base(const ClusterPcmOwnSnapshot *base,
+	const ResourceXDecodedAcquireIntent *episode)
+{
+	return episode->path == RESOURCE_X_ACQUIRE_RESIDENT && base->pcm_state == PCM_STATE_N
+		&& episode->base_generation < UINT64_MAX - 2
+		&& base->generation == episode->base_generation + 1
+		&& base->reservation_token == episode->reservation_token
+		&& base->reservation_token < UINT64_MAX - 1;
+}
+
+static inline bool
+cluster_pcm_acquire_base_matches(const ClusterPcmOwnSnapshot *base,
+	const ResourceXDecodedAcquireIntent *episode)
+{
+	return base->flags == 0 && base->generation < UINT64_MAX - 1
+		&& base->reservation_token < UINT64_MAX - 1
+		&& ((base->generation == episode->base_generation
+				&& base->reservation_token + 1 == episode->reservation_token)
+			|| cluster_pcm_acquire_displaced_base(base, episode));
+}
+
+static inline bool
+cluster_pcm_acquire_input_mode(const ClusterPcmOwnSnapshot *base,
+	const ResourceXDecodedAcquireIntent *episode, const ResourceXDecodedCommon *request)
+{
+	return (request->observed_mode == PCM_STATE_N && !cluster_pcm_acquire_displaced_base(base, episode))
+		|| (request->observed_mode == PCM_STATE_S && request->target_mode == PCM_STATE_X
+			&& cluster_pcm_acquire_displaced_base(base, episode));
+}
+
 extern bool cluster_bufmgr_pcm_resident_mapping_absent(int32 buffer_id, const BufferTag *tag);
 
 /* Passive stop diagnostics, sampled under the same header lock as the
@@ -855,6 +889,9 @@ cluster_bufmgr_pcm_own_finish_s_release_to_n(BufferDesc *buf,
 /* Current-slice remote-S Resource-X adaptation.  The caller must hold
  * content EXCLUSIVE and present the exact REVOKING S tuple whose immutable
  * type-18 status is already retained in the existing LMS DATA ring. */
+extern bool cluster_bufmgr_pcm_control_s_receipt_resident(const BufferTag *tag, int id, uint64 generation);
+extern ClusterPcmOwnResult cluster_bufmgr_pcm_own_finish_remote_s_rearm_exact(BufferDesc *buf,
+	const ClusterPcmOwnSnapshot *revoking, ClusterPcmOwnSnapshot *quiet, const ResourceXDecodedAcquireIntent *episode);
 extern ClusterPcmOwnResult
 cluster_bufmgr_pcm_own_finish_remote_s_block_to_n(BufferDesc *buf,
 												  const ClusterPcmOwnSnapshot *expected_revoking,
@@ -1042,6 +1079,15 @@ extern ClusterPcmOwnResult cluster_bufmgr_pcm_own_prepare_s_source_image(
 	ClusterPcmOwnSnapshot *out_revoking, char block_data[BLCKSZ], XLogRecPtr *out_page_lsn,
 	uint64 *out_page_scn, ClusterPcmOwnSourcePrepareRefusal *out_refusal,
 	ClusterPageWalBindingV1 *out_wal, uint64 *out_write_generation);
+extern ClusterPcmOwnResult cluster_bufmgr_pcm_own_prepare_preempted_s_source_image(
+	BufferDesc *buf, const ClusterPcmOwnSnapshot *expected_s, SCN required_page_scn,
+	ClusterPcmOwnSnapshot *out_revoking, char block_data[BLCKSZ], XLogRecPtr *out_page_lsn,
+	uint64 *out_page_scn, ClusterPcmOwnSourcePrepareRefusal *out_refusal,
+	ClusterPageWalBindingV1 *out_wal, uint64 *out_write_generation, const ResourceXDecodedAcquireIntent *episode);
+extern ClusterPcmOwnResult cluster_bufmgr_pcm_own_lend_control_s_revoke(BufferDesc *buf, const ClusterPcmOwnSnapshot *expected,
+	const ResourceXDecodedAcquireIntent *episode, ClusterPcmOwnSnapshot *revoking);
+extern ClusterPcmOwnResult cluster_bufmgr_pcm_own_restore_s_conversion(BufferDesc *buf,
+	const ClusterPcmOwnSnapshot *revoking, const ResourceXDecodedAcquireIntent *episode);
 /* Prepare X source WAL/PI responsibility before the retained full-A handoff. */
 extern ClusterPcmOwnResult cluster_bufmgr_pcm_own_prepare_x_source_image(
 	BufferDesc *buf, const ClusterPcmOwnSnapshot *expected_x, ClusterPcmOwnSnapshot *out_revoking,
@@ -1052,6 +1098,9 @@ extern ClusterPcmOwnResult cluster_bufmgr_pcm_own_finish_x_source(BufferDesc *bu
 /* Complete only the temporary capture fence; retain current/S identity. */
 extern ClusterPcmOwnResult cluster_bufmgr_pcm_own_finish_s_source(BufferDesc *buf,
 	const ClusterPcmOwnSnapshot *expected_revoking, ClusterPcmOwnSnapshot *out_s);
+extern ClusterPcmOwnResult cluster_bufmgr_pcm_own_finish_preempted_s_source(BufferDesc *buf,
+	const ClusterPcmOwnSnapshot *expected_revoking, ClusterPcmOwnSnapshot *out_s,
+	const ResourceXDecodedAcquireIntent *episode);
 
 extern ClusterPcmOwnResult
 cluster_bufmgr_pcm_own_abort_s_revoke(BufferDesc *buf,
@@ -1068,6 +1117,9 @@ extern ClusterPcmOwnResult cluster_bufmgr_pcm_own_finish_revoke_retain(
  * and all retention; exact post-state replay does not bump generation. */
 extern ClusterPcmOwnResult cluster_bufmgr_pcm_own_release_pi_carrier_exact(int32 buffer_id,
 	const ClusterPcmOwnSnapshot *pending, ClusterPcmOwnSnapshot *completed);
+extern ClusterPcmOwnResult cluster_bufmgr_pcm_own_release_pi_carrier_rearm_exact(int32 buffer_id,
+	const ClusterPcmOwnSnapshot *pending, ClusterPcmOwnSnapshot *completed,
+	const ResourceXDecodedAcquireIntent *episode);
 extern ClusterPcmOwnResult cluster_bufmgr_pcm_own_release_retained_fence_preserve_pi(
 	const BufferTag *tag, uint64 source_generation, bool *release_applied_out);
 extern ClusterPcmOwnResult cluster_bufmgr_pcm_own_release_retained_image(const BufferTag *tag,

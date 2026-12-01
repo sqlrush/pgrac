@@ -517,6 +517,23 @@ test_retained_cache_is_not_live_pi(void)
 				 CLUSTER_PCM_OWN_OK);
 	UnlockBufHdr(buf, state);
 	UT_ASSERT_EQ(poll_stop(true), CLUSTER_NORMAL_STOP_READY);
+	/* A waiting acquire retains its private pin and GP while the valid N/PI
+	 * mirror is inaccessible. Only that request's abort and unpin let stop
+	 * see an ordinary clean cache remnant. No checkpoint shortcut is used. */
+	state = LockBufHdr(buf);
+	UT_ASSERT_EQ(cluster_pcm_own_reservation_begin_exact(0, 0, PCM_OWN_FLAG_GRANT_PENDING, &token),
+				 CLUSTER_PCM_OWN_OK);
+	UnlockBufHdr(buf, state + 1);
+	UT_ASSERT_EQ(poll_stop(true), CLUSTER_NORMAL_STOP_PENDING);
+	state = LockBufHdr(buf);
+	UT_ASSERT_EQ(cluster_pcm_own_reservation_abort_exact(0, 0, token, PCM_OWN_FLAG_GRANT_PENDING),
+				 CLUSTER_PCM_OWN_OK);
+	UnlockBufHdr(buf, state);
+	UT_ASSERT_EQ(poll_stop(true), CLUSTER_NORMAL_STOP_PENDING);
+	pg_atomic_fetch_sub_u32(&buf->state, 1);
+	UT_ASSERT_EQ(poll_stop(true), CLUSTER_NORMAL_STOP_READY);
+	UT_ASSERT_EQ(buf->buffer_type, BUF_TYPE_PI);
+	UT_ASSERT_EQ(buf->pcm_state, PCM_STATE_N);
 }
 
 static void

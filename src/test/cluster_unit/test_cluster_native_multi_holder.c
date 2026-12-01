@@ -274,14 +274,13 @@ static bool mh_cleanup_work(ResourceXAcquisitionRef *ref)
 	}
 	return false;
 }
-static bool mh_holder(int master, int requester, int mode, int node)
+static bool mh_holder_service(int master, int requester, int mode, int node, bool converting)
 {
 	HolderFixture f = {0}; ClusterPcmResourceXMasterState *state = NULL;
 	ResourceXDecodedFrame block, witness, ack, release, retired;
 	ResourceXIntentSlot witness_send, proof_send, reply; ResourceXSourceDrainWork next;
 	ResourceXAcquisitionRef ref; ResourceXAcquireSSourceState phase; ClusterPcmOwnSnapshot native;
 	int32 id; ClusterICEnvelope env = {0}; uint32 header; uint64 base;
-	NM_REQUIRE(nc_parent_role(master, master, 0, 0, 31, node));
 	mh_sent = 0;
 	base = cluster_pcm_own_gen_get(0); UT_ASSERT_EQ(request_buf.pcm_state, PCM_STATE_S);
 	holder_pins = holder_fuses = 0; holder_content_busy = false; holder_after_prepare = NULL;
@@ -333,11 +332,17 @@ static bool mh_holder(int master, int requester, int mode, int node)
 	NM_REQUIRE(mh_send(master, RESOURCE_X_MSG_BLOCKED_TO_N, &retired)); NM_REQUIRE(nc_callback(&reply));
 	UT_ASSERT_EQ(state->holder_image.valid, 0); UT_ASSERT_EQ(state->holder_status.valid, 0);
 	UT_ASSERT_EQ(state->settlement_retry.pending, 0); UT_ASSERT_EQ(state->pi_carrier.pi_refs, 0);
-	UT_ASSERT_EQ(state->pi_carrier.transport_refs, 0); UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0);
+	UT_ASSERT_EQ(state->pi_carrier.transport_refs, 0);
+	if (!converting) UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0);
 	UT_ASSERT_EQ(mh_sent, 3);
 	printf("# multi-holder mode=%d role=holder%d socket_frames=%u native=%llu->%llu\n",
 		mode, node, mh_sent, (unsigned long long)base, (unsigned long long)cluster_pcm_own_gen_get(0));
 	NM_REQUIRE(!holder_probe(&next)); holder_no_debt(); return true;
+}
+static bool mh_holder(int master, int requester, int mode, int node)
+{
+	NM_REQUIRE(nc_parent_role(master, master, 0, 0, 31, node));
+	return mh_holder_service(master, requester, mode, node, false);
 }
 static int mh_master_fd, mh_holder_fd, mh_other_fd, mh_mode;
 static void mh_auth(int32 node, unsigned sample)

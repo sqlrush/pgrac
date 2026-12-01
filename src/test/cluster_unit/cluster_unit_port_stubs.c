@@ -247,3 +247,9 @@ cluster_bufmgr_pcm_resident_mapping_absent(int32 buffer_id, const BufferTag *tag
 {
 	return false;
 }
+
+bool __attribute__((weak))
+cluster_bufmgr_pcm_control_s_receipt_resident(const BufferTag *tag, int id, uint64 generation)
+{
+	abort();
+}

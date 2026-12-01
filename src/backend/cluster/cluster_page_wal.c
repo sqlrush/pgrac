@@ -312,32 +312,54 @@ cluster_page_wal_output_binding_absent_v1(Buffer buffer)
 		   && memcmp(&bindings[buf->buf_id], &empty, sizeof(empty)) == 0;
 }
 
-bool
-cluster_page_wal_pi_snapshot_locked_v1(BufferDesc *buf, ClusterPageWalBindingV1 *out)
+static ClusterPageWalCaptureResultV1
+page_wal_pi_snapshot_locked(BufferDesc *buf, bool resident, ClusterPageWalBindingV1 *out)
 {
+	static const PageWalSlot empty;
 	ClusterPageWalBindingV1 value;
 	uint32 state;
 	if (bindings == NULL || buf == NULL || buf->buf_id < 0 || buf->buf_id >= NBuffers
 		|| out == NULL)
-		return false;
+		return CLUSTER_PAGE_WAL_INVARIANT_BROKEN;
 	state = pg_atomic_read_u32(&buf->state);
 	if ((state & (BM_LOCKED | BM_TAG_VALID | BM_PERMANENT))
 			!= (BM_LOCKED | BM_TAG_VALID | BM_PERMANENT)
+		|| ((state & BM_VALID) != 0) != resident
 		|| (state
-			& (BM_VALID | BM_DIRTY | BM_JUST_DIRTIED | BM_CHECKPOINT_NEEDED | BM_IO_ERROR
+			& (BM_DIRTY | BM_JUST_DIRTIED | BM_CHECKPOINT_NEEDED | BM_IO_ERROR
 			   | BM_IO_IN_PROGRESS))
 			   != 0
-		|| buf->buffer_type != BUF_TYPE_PI || buf->pcm_state != PCM_STATE_N
-		|| !page_wal_expand(buf, &value)
+		|| buf->buffer_type != BUF_TYPE_PI || buf->pcm_state != PCM_STATE_N)
+		return CLUSTER_PAGE_WAL_INVARIANT_BROKEN;
+	/* A failed expansion never means no history. For a disk mirror require
+	 * both original slots and the independently retained first LSN empty. */
+	if (resident && firsts != NULL && first_lsns != NULL
+		&& memcmp(&bindings[buf->buf_id], &empty, sizeof(empty)) == 0
+		&& memcmp(&firsts[buf->buf_id], &empty, sizeof(empty)) == 0
+		&& pg_atomic_read_u64(&first_lsns[buf->buf_id]) == 0)
+		return CLUSTER_PAGE_WAL_UNATTRIBUTED;
+	if (!page_wal_expand(buf, &value)
 		|| !cluster_page_wal_binding_matches_v1(&value, BufTagGetRelFileLocator(&buf->tag),
 												buf->tag.forkNum, buf->tag.blockNum,
 												BufferGetPage(BufferDescriptorGetBuffer(buf))))
-		return false;
+		return CLUSTER_PAGE_WAL_INVARIANT_BROKEN;
 	/* PI conversion retains this descriptor's claim reference. With its
 	 * header locked and no input I/O, neither reuse nor reread can release
 	 * that reference or alter the frozen bytes during this projection. */
 	*out = value;
-	return true;
+	return CLUSTER_PAGE_WAL_CAPTURED;
+}
+
+bool
+cluster_page_wal_pi_snapshot_locked_v1(BufferDesc *buf, ClusterPageWalBindingV1 *out)
+{
+	return page_wal_pi_snapshot_locked(buf, false, out) == CLUSTER_PAGE_WAL_CAPTURED;
+}
+
+ClusterPageWalCaptureResultV1
+cluster_page_wal_resident_pi_snapshot_locked_v1(BufferDesc *buf, ClusterPageWalBindingV1 *out)
+{
+	return page_wal_pi_snapshot_locked(buf, true, out);
 }
 
 ClusterPageWalCaptureResultV1

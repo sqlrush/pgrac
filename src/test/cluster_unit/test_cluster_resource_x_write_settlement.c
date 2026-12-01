@@ -633,6 +633,11 @@ UT_TEST(test_write_source_inflight_and_failed_callbacks_keep_original_carrier)
 	pending = clean_stage(&f.source.m.state->holder_image_intent);
 	UT_ASSERT_EQ(clean_receive(&request), RESOURCE_X_APPLY_LOCAL_WAIT);
 	UT_ASSERT_EQ(f.source.m.state->settlement_retry.pending, 1);
+	/* Extended receive retains a pending retry; it never claims a running
+	 * legacy receive. The same valid wire and carrier must fail closed. */
+	f.source.m.state->settlement_retry.running = 1;
+	UT_ASSERT_EQ(clean_receive(&request), RESOURCE_X_APPLY_RECOVERY_BLOCKED);
+	f.source.m.state->settlement_retry.running = 0;
 	clean_send(&f.source.m.state->holder_status_intent.slot);
 	UT_ASSERT_EQ(clean_receive(&request), RESOURCE_X_APPLY_LOCAL_WAIT);
 	UT_ASSERT(cluster_pcm_lock_resource_x_outbound_transport_complete_exact(&pending, false, ++fake_pcm_clock_us));
