@@ -124,7 +124,9 @@ typedef struct ClusterTTSlotAllocPerSegment {
  * bank for this origin, addressed by logical segment, outside per_node. */
 typedef struct ClusterTTInventorySegment {
 	ClusterTTInventoryImageKey key;
-	uint64 last_begin;
+	/* Global sequence at writer entry, then at publication of an image or a verified absence.
+	 * A lookup sampled before this value cannot invalidate this segment. */
+	uint64 sequence;
 	SCN recycle_horizon; /* belongs only to this staged image */
 	uint64 recycle_epoch;
 	uint64 indexed_namespace; /* zero until the first qualified image */
@@ -1989,9 +1991,11 @@ inventory_set_covered(ClusterTTInventoryBank *bank, int index, bool covered)
 
 	if (((*word & mask) != 0) == covered)
 		return false;
-	if (covered)
+	if (covered) {
 		*word |= mask;
-	else
+		if (bank->segments[index].indexed_namespace == 0)
+			bank->segments[index].sequence = bank->sequence + 1;
+	} else
 		*word &= ~mask;
 	return true;
 }
@@ -2039,6 +2043,7 @@ inventory_install_image(ClusterTTInventoryBank *bank, int index, uint64 namespac
 	inventory_set_covered(bank, index, false);
 	memcpy(bank->pages[index].data, image->data, BLCKSZ);
 	segment->key = *key;
+	segment->sequence = bank->sequence + 1; /* published by the enclosing caller */
 	segment->staged = true;
 	return true;
 }
@@ -2079,8 +2084,8 @@ cluster_tt_inventory_begin(const ClusterTTInventoryImageKey *expected,
 	segment->overlapped = segment->writers != 0;
 	bank->active_writers++;
 	segment->writers++;
-	segment->last_begin = ++bank->sequence;
-	write->sequence = segment->last_begin;
+	segment->sequence = ++bank->sequence;
+	write->sequence = segment->sequence;
 	write->expected = *expected;
 	write->startup_time = PgStartTime;
 	write->cycle = cycle;
@@ -2122,13 +2127,13 @@ cluster_tt_inventory_finish(ClusterTTInventoryWrite *write, const ClusterTTInven
 	segment = &bank->segments[index];
 	LWLockAcquire(&bank->lock, LW_EXCLUSIVE);
 	if (bank->startup_time != write->startup_time || bank->cycle != write->cycle
-		|| segment->writers == 0 || write->sequence > segment->last_begin) {
+		|| segment->writers == 0 || write->sequence > segment->sequence) {
 		LWLockRelease(&bank->lock);
 		memset(write, 0, sizeof(*write));
 		return false;
 	}
 	publish = stride != 0 && segment->writers == 1 && !segment->overlapped
-			  && write->sequence == segment->last_begin && bank->sequence < UINT64_MAX - 1;
+			  && write->sequence == segment->sequence && bank->sequence < UINT64_MAX - 1;
 	retain_coverage = publish && segment->covered_write && stride == sizeof(TTSlotV2)
 					  && bank->covered_namespace == namespace_id
 					  && inventory_same_key(&segment->key, key);
@@ -2280,8 +2285,13 @@ cluster_tt_inventory_cold_begin(const ClusterTTInventoryImageKey *key, uint64 be
 	index = inventory_segment_index(key->segment_id);
 	segment = &bank->segments[index];
 	LWLockAcquire(&bank->lock, LW_EXCLUSIVE);
-	if (bank->sequence == before_lookup && inventory_bank_local_cycle(bank, key->scope.cycle)
-		&& bank->active_writers == 0 && bank->sequence < UINT64_MAX - 1) {
+	if (segment->sequence <= before_lookup && before_lookup <= bank->sequence
+		&& bank->sequence < UINT64_MAX - 1 && inventory_bank_local_cycle(bank, key->scope.cycle)) {
+		/* An unrelated writer can disqualify this read, but not conceal a
+		 * change to the file we actually observed. Only an unchanged global
+		 * sequence admits I/O; invalidation only needs this segment's order. */
+		bool can_capture = bank->sequence == before_lookup && bank->active_writers == 0;
+
 		if (segment->indexed_namespace == 0 && inventory_set_covered(bank, index, false))
 			bank->sequence++;
 		if (segment->staged && segment->indexed_namespace == namespace_id) {
@@ -2296,7 +2306,7 @@ cluster_tt_inventory_cold_begin(const ClusterTTInventoryImageKey *key, uint64 be
 				bank->sequence++;
 			}
 		}
-		if (file_known && !segment->staged) {
+		if (can_capture && file_known && !segment->staged) {
 			if (bank->sequence == 0)
 				bank->sequence = 1;
 			read->expected = *key;

@@ -2580,6 +2580,165 @@ UT_TEST(test_cold_inventory_repairs_an_unverified_staged_file)
 	remove_if_present(path);
 }
 
+/* The leaf stat has returned its bytes when the hook runs. Finish a real
+ * in-place write on another covered segment before the first lookup resumes. */
+static ClusterTTInventoryImageKey other_write_key;
+static PGAlignedBlock other_write_page;
+static ClusterTTInventoryFlush other_flush;
+static bool leave_other_writer_open;
+
+static void
+finish_other_write(void)
+{
+	UT_ASSERT(cluster_undo_smgr_finish_inventory_header(&other_flush, &other_write_key.scope.root,
+														&other_write_key.generation, &other_write_page));
+}
+
+static void
+write_other_covered_segment(void)
+{
+	other_flush = (ClusterTTInventoryFlush){ 0 };
+	other_flush.write.expected = other_write_key;
+	UT_ASSERT(cluster_undo_smgr_write_inventory_header(&other_flush, &other_write_page));
+	if (!leave_other_writer_open)
+		finish_other_write();
+}
+
+static void
+initialize_other_covered_segment(char path[MAXPGPATH])
+{
+	PGAlignedBlock disk;
+	UndoSegmentHeaderDataV2 *header = (UndoSegmentHeaderDataV2 *)other_write_page.data;
+
+	initialize_inventory_segment(2, &other_write_key, &other_write_page, path);
+	UT_ASSERT(cluster_undo_smgr_read_block(other_write_key.scope.root.intent, 2, 1, 0, disk.data));
+	UT_ASSERT(cluster_undo_segment_make_header_v2_bytes(2, 1, other_write_page.data));
+	UT_ASSERT(cluster_undo_segment_header_seal(other_write_page.data));
+	leave_other_writer_open = false;
+	write_other_covered_segment();
+	header->tt_slots[1] = (TTSlotV2){ .xid = 880, .original_full_xid = 880,
+									 .status = TT_SLOT_ACTIVE, .wrap = 1 };
+	UT_ASSERT(cluster_undo_segment_header_seal(other_write_page.data));
+}
+
+UT_TEST(test_other_segment_write_cannot_hide_cold_file_replacement)
+{
+	for (unsigned finish_later = 0; finish_later < 2; finish_later++) {
+		ClusterTTInventoryColdRead read = { 0 };
+		ClusterTTInventoryScope *scope = &observed_key.scope;
+		ClusterTTInventoryDirectory directory;
+		PGAlignedBlock disk;
+		UndoSegmentHeaderDataV2 *next = (UndoSegmentHeaderDataV2 *)original_header.data;
+		TTSlot slot;
+		uint64 before, q;
+		uint16 count;
+		char path[MAXPGPATH], old[MAXPGPATH], other[MAXPGPATH];
+		int dirfd;
+
+		initialize_cold_inventory_file(path);
+		stage_test_image(&original_header);
+		initialize_other_covered_segment(other);
+		dirfd = open(publication_dir, O_RDONLY | O_DIRECTORY);
+		UT_ASSERT(dirfd >= 0);
+		directory = inventory_dir_identity(dirfd);
+		stage_directory_range(dirfd, 1, 1, 256);
+		UT_ASSERT(cluster_tt_inventory_count_complete(scope, &directory, 701, 0, &count, &before));
+		UT_ASSERT_EQ(count, 1);
+
+		UT_ASSERT(snprintf(old, sizeof(old), "%s.old", path) < (int)sizeof(old));
+		UT_ASSERT_EQ(rename(path, old), 0);
+		next->tt_slots[47].original_full_xid = next->tt_slots[47].xid = 702;
+		UT_ASSERT(cluster_undo_segment_header_seal(original_header.data));
+		write_segment_file(path, original_header.data, UNDO_SEGMENT_SIZE_BYTES);
+		leave_other_writer_open = finish_later;
+		after_header_stat = write_other_covered_segment;
+		UT_ASSERT(!cluster_undo_smgr_begin_cold_inventory(&scope->root, 1,
+														  &observed_key.generation, &read));
+		UT_ASSERT(after_header_stat == NULL);
+		if (finish_later)
+			finish_other_write();
+		UT_ASSERT(cluster_tt_inventory_cold_sequence(&observed_key) > before);
+		UT_ASSERT(!cluster_tt_inventory_count_complete(scope, &directory, 702, 0, &count, &q));
+		UT_ASSERT(!cluster_tt_inventory_candidate(&observed_key, 47, 701, &slot, &q));
+		UT_ASSERT_EQ(read.sequence, 0);
+		UT_ASSERT(cluster_undo_smgr_begin_cold_inventory(&scope->root, 1,
+														 &observed_key.generation, &read));
+		UT_ASSERT(cluster_undo_smgr_read_block(scope->root.intent, 1, 1, 0, disk.data));
+		UT_ASSERT(cluster_undo_smgr_finish_cold_inventory(&read, &scope->root,
+														  &observed_key.generation, &disk));
+		UT_ASSERT(!cluster_tt_inventory_count_complete(scope, &directory, 702, 0, &count, &q));
+		UT_ASSERT(cluster_undo_smgr_stage_inventory_entry(&scope->root, 1, dirfd));
+		UT_ASSERT(cluster_tt_inventory_count_complete(scope, &directory, 702, 0, &count, &q));
+		UT_ASSERT_EQ(count, 1);
+		UT_ASSERT(cluster_tt_inventory_count_complete(scope, &directory, 701, 0, &count, &q));
+		UT_ASSERT_EQ(count, 0);
+		UT_ASSERT(cluster_tt_inventory_count_complete(scope, &directory, 880, 0, &count, &q));
+		UT_ASSERT_EQ(count, 1);
+		UT_ASSERT_EQ(close(dirfd), 0);
+		cluster_undo_smgr_fd_cache_reset();
+		remove_if_present(old);
+		remove_if_present(path);
+		remove_if_present(other);
+	}
+}
+
+UT_TEST(test_late_file_observation_preserves_newer_same_segment_publication)
+{
+	for (unsigned cold = 0; cold < 2; cold++) {
+		ClusterTTInventoryScope *scope = &observed_key.scope;
+		ClusterTTInventoryImageKey observed;
+		ClusterTTInventoryColdRead read = { 0 };
+		ClusterTTInventoryDirectory directory;
+		ClusterTTInventoryFlush flush = { 0 };
+		struct stat st;
+		PGAlignedBlock disk;
+		TTSlot slot;
+		uint64 before, q;
+		uint16 count;
+		char path[MAXPGPATH], saved[MAXPGPATH];
+		int dirfd;
+
+		initialize_cold_inventory_file(path);
+		dirfd = open(publication_dir, O_RDONLY | O_DIRECTORY);
+		UT_ASSERT(dirfd >= 0);
+		directory = inventory_dir_identity(dirfd);
+		stage_directory_range(dirfd, 1, 2, 256);
+		before = cluster_tt_inventory_cold_sequence(&observed_key);
+		UT_ASSERT(snprintf(saved, sizeof(saved), "%s.saved", path) < (int)sizeof(saved));
+		UT_ASSERT_EQ(rename(path, saved), 0);
+		write_segment_file(path, original_header.data, UNDO_SEGMENT_SIZE_BYTES);
+		UT_ASSERT_EQ(stat(path, &st), 0);
+		observed = observed_key;
+		observed.file.device = st.st_dev;
+		observed.file.inode = st.st_ino;
+		UT_ASSERT(observed.file.inode != observed_key.file.inode);
+		UT_ASSERT_EQ(rename(saved, path), 0);
+		if (cold)
+			UT_ASSERT(cluster_undo_smgr_begin_cold_inventory(&scope->root, 1,
+															 &observed_key.generation, &read));
+		UT_ASSERT(cluster_undo_smgr_read_block(scope->root.intent, 1, 1, 0, disk.data));
+		if (cold)
+			UT_ASSERT(cluster_undo_smgr_finish_cold_inventory(&read, &scope->root,
+															  &observed_key.generation, &disk));
+		else {
+			flush.write.expected = observed_key;
+			UT_ASSERT(cluster_undo_smgr_write_inventory_header(&flush, &disk));
+			UT_ASSERT(cluster_undo_smgr_finish_inventory_header(&flush, &scope->root,
+																&observed_key.generation, &disk));
+		}
+		UT_ASSERT(!cluster_tt_inventory_cold_begin(&observed, before, &read));
+		UT_ASSERT(cluster_tt_inventory_candidate(&observed_key, 47, 701, &slot, &q));
+		UT_ASSERT(cluster_undo_smgr_stage_inventory_entry(&scope->root, 1, dirfd));
+		UT_ASSERT(!cluster_tt_inventory_cold_begin(&observed, before, &read));
+		UT_ASSERT(cluster_tt_inventory_candidate(&observed_key, 47, 701, &slot, &q));
+		UT_ASSERT(cluster_tt_inventory_count_complete(scope, &directory, 701, 0, &count, &q));
+		UT_ASSERT_EQ(count, 1);
+		UT_ASSERT_EQ(close(dirfd), 0);
+		cluster_undo_smgr_fd_cache_reset();
+		remove_if_present(path);
+	}
+}
+
 UT_TEST(test_cold_generation_change_invalidates_replaced_inventory_file)
 {
 	ClusterTTInventoryScope *scope = &observed_key.scope;
@@ -3245,7 +3404,7 @@ main(void)
 
 	UT_ASSERT_NOT_NULL(mkdtemp(template));
 	strlcpy(publication_dir, template, sizeof(publication_dir));
-	UT_PLAN(62);
+	UT_PLAN(64);
 	UT_RUN(test_reuse_rejection_preserves_file_and_retires_its_writer);
 	UT_RUN(test_cold_install_cannot_inherit_another_namespaces_directory_bit);
 	UT_RUN(test_complete_inventory_requires_a_matching_staged_tt40_file);
@@ -3266,6 +3425,8 @@ main(void)
 	UT_RUN(test_cold_capture_during_file_check_preserves_new_publication);
 	UT_RUN(test_cold_inventory_rechecks_the_read_sequence);
 	UT_RUN(test_cold_inventory_rechecks_the_owner_and_physical_file);
+	UT_RUN(test_late_file_observation_preserves_newer_same_segment_publication);
+	UT_RUN(test_other_segment_write_cannot_hide_cold_file_replacement);
 	UT_RUN(test_cold_generation_change_invalidates_replaced_inventory_file);
 	UT_RUN(test_cold_retry_reads_the_replacement_segment_file);
 	UT_RUN(test_owner_predecessor_file_tracks_the_descriptor_that_supplied_the_page);
