@@ -12,7 +12,9 @@
  */
 #define cluster_page_wal_ref_retain_v1 replace_ref_retain
 #define cluster_page_wal_ref_release_v1 replace_ref_release
+#define cluster_pcm_local_pi_record_first_v1 replace_initial_first
 #include "test_cluster_resource_x_pi_fixture.inc"
+#undef cluster_pcm_local_pi_record_first_v1
 #undef cluster_page_wal_ref_retain_v1
 #undef cluster_page_wal_ref_release_v1
 #include "cluster/cluster_page_online_plan.h"
@@ -41,6 +43,20 @@ static int replace_allocations, replace_references;
 static bool replace_cancel_after_retain;
 extern bool cluster_page_wal_ref_retain_v1(const ClusterPageWalBindingV1 *, ClusterPageWalRefV1 *);
 extern bool cluster_page_wal_ref_release_v1(ClusterPageWalRefV1 *);
+extern bool cluster_pcm_local_pi_record_first_v1(BufferTag, const ClusterPageWalBindingV1 *,
+	const ClusterPageWalBindingV1 *);
+static bool replace_mixed_origin;
+bool
+replace_initial_first(BufferTag tag, const ClusterPageWalBindingV1 *first, const ClusterPageWalBindingV1 *last)
+{
+	ClusterPageWalBindingV1 imported;
+	if (!replace_mixed_origin || first == NULL) return cluster_pcm_local_pi_record_first_v1(tag, first, last);
+	imported = *first;
+	imported.source.claim.identity.origin_node_id = 1;
+	imported.source.claim.identity.origin_thread_id = 2;
+	imported.source.claim.identity.origin_owner_incarnation = 71;
+	return cluster_pcm_local_pi_record_first_v1(tag, &imported, last);
+}
 void *palloc(Size size) { void *p = malloc(size); if (!p) abort(); replace_allocations++; return p; }
 void pfree(void *p) { if (p) replace_allocations--; free(p); }
 bool
@@ -342,7 +358,8 @@ replace_dependency(ReplaceFixture *f)
 	foreign.source.claim.identity.origin_node_id = 1;
 	foreign.source.claim.identity.origin_thread_id = 2;
 	foreign.source.claim.identity.origin_owner_incarnation = 71;
-	foreign.record_start = 5; foreign.record_end = 9;
+	foreign.record_start = f->old.first.source.claim.identity.origin_thread_id == 2 ? f->old.first.record_end : 5;
+	foreign.record_end = foreign.record_start + 4;
 	foreign.version.mutation_token = 85;
 	UT_ASSERT(cluster_pcm_local_pi_record_v1(f->old.local.resource, &foreign));
 	UT_ASSERT(cluster_pcm_local_pi_snapshot_v1(f->old.local.resource, &f->old.local));
@@ -814,6 +831,12 @@ replace_non_source_foreign_pi(bool same_resident)
 		UT_ASSERT_EQ(replace_references, refs);
 	}
 	if (same_resident) {
+		ClusterPcmOwnSnapshot released = quiet;
+		released.reservation_token++;
+		UT_ASSERT(body.covered_local_revision == local.revision && local.revision != 0);
+		UT_ASSERT(!cluster_page_wal_same_mutation_v1(&f.last, &local.last));
+		UT_ASSERT(cluster_pcm_lock_resource_x_quiet_pi_exact(7, &released, &f.last, f.page.data));
+		UT_ASSERT(!cluster_pcm_lock_resource_x_quiet_pi_exact(7, &released, &foreign, f.page.data));
 		UT_ASSERT(memcmp(body.page, f.page.data, BLCKSZ) == 0);
 		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&quiet, f.page.data),
 			RESOURCE_X_APPLY_APPLIED);
@@ -918,18 +941,209 @@ UT_TEST(test_foreign_scope_progress_after_coverage_refuses_handoff)
 }
 UT_TEST(test_covered_dependency_does_not_relabel_the_carrier_WAL_source)
 {
-	ReplaceFixture f; ClusterPageWalBindingV1 foreign; ClusterPcmResourceXMasterState before; int refs;
-	if (!replace_start(&f, true)) { UT_ASSERT(false); return; }
-	foreign = replace_dependency(&f); f.last.source = foreign.source;
-	if (!replace_dependency_plan(&f, true, &foreign, true)) { replace_end(&f); return; }
-	UT_ASSERT(rf_page_online_plan_image_covers_v1(f.plan, &f.last, f.page.data,
-		&f.old.local.first, &f.old.local.last));
-	before = *f.old.source.m.state; refs = replace_references;
-	UT_ASSERT_EQ(replace_prepare(&f), RESOURCE_X_APPLY_LOCAL_WAIT);
-	UT_ASSERT(memcmp(&before, f.old.source.m.state, sizeof(before)) == 0);
-	UT_ASSERT_EQ(replace_references, refs); replace_end(&f);
+	for (int cut = 0; cut < 5; cut++) {
+		bool writer = cut != 0;
+		ReplaceFixture f;
+		ResourceXSourceDrainWork work;
+		ClusterPageWalBindingV1 foreign;
+		ClusterPcmResourceXPiCarrier old;
+		ClusterPcmResourceXMasterState *state;
+		ClusterPageWalBindingV1 retained;
+		ClusterPcmLocalPiFloorV1 floor;
+		ResourceXDecodedFrame receipt, image;
+		ClusterPcmOwnSnapshot prepared, quiet;
+		ResourceXAcquireSSourceState phase;
+		ResourceXApplyResult result;
+		int32 id;
+		int refs;
+
+		if (cut == 1 || cut == 3) {
+			/* The old X holder settled X->N, then reacquired X without
+			 * a local mutation. Its next native receipt is a later generation. */
+			memset(&f, 0, sizeof(f));
+			if (!pi_start_target_service_connection(&f.old, true, 2, PCM_STATE_X, PCM_STATE_X, 0, 2)) {
+				UT_ASSERT(false); return;
+			}
+			quiet = f.old.source.finished; quiet.flags = 0;
+			UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_handoff_exact(&f.old.source.block,
+				2, 7, &f.old.source.finished, &quiet), RESOURCE_X_APPLY_APPLIED);
+			f.block = f.old.source.block;
+			f.old.source.done.has_acquire_decision = true;
+			f.old.source.done.payload_bytes = RESOURCE_X_SOURCE_COMPLETE_V11_BYTES;
+			clean_send(&f.old.source.m.state->holder_status_intent.slot);
+			clean_send(&f.old.source.m.state->holder_image_intent);
+			receipt = replace_receipt(&f);
+			UT_ASSERT_EQ(clean_receive(&receipt), RESOURCE_X_APPLY_APPLIED);
+			clean_send(&f.old.source.m.state->holder_status_intent.slot);
+			f.block.common.logical_assertion.requester_node = 3;
+			f.block.common.assertion_sequence++;
+			f.block.common.base_authority_generation = f.block.common.authority_generation++;
+			f.block.body.acquire_decision.enqueue_order++; f.block.body.acquire_decision.source_service_generation++;
+			f.block.body.acquire_decision.episode.requester_incarnation = 103;
+			f.prepared = f.old.source.prepared; f.prepared.generation = quiet.generation + 1;
+			f.last = f.old.last; f.last.record_start = 160; f.last.record_end = 200;
+			f.last.version.mutation_token = 90;
+		} else if (!replace_start(&f, true)) { UT_ASSERT(false); return; }
+		foreign = replace_dependency(&f); f.last.source = foreign.source;
+		f.prepared.semantic_buf_state = BM_VALID | BM_TAG_VALID;
+		f.finished = f.prepared; f.finished.flags = 0;
+		if (writer) {
+			f.block.common.target_mode = PCM_STATE_X;
+			f.block.body.acquire_decision.required_holders_bitmap =
+				f.block.body.acquire_decision.holders_bitmap & ~(UINT32_C(1) << 3);
+			UT_ASSERT(replace_block_encode(&f));
+			f.finished.generation++; f.finished.flags = PCM_OWN_FLAG_REVOKING;
+			f.finished.buffer_type = BUF_TYPE_PI; f.finished.pcm_state = PCM_STATE_N;
+		}
+		state = f.old.source.m.state; old = state->pi_carrier; refs = replace_references;
+		if (!replace_dependency_plan(&f, false, &foreign, true)) { replace_end(&f); return; }
+		UT_ASSERT_EQ(replace_prepare(&f), RESOURCE_X_APPLY_LOCAL_WAIT);
+		UT_ASSERT(memcmp(&old, &state->pi_carrier, sizeof(old)) == 0);
+		if (!replace_dependency_plan(&f, true, &foreign, true)) { replace_end(&f); return; }
+		result = replace_prepare(&f); UT_ASSERT_EQ(result, RESOURCE_X_APPLY_APPLIED);
+		if (result != RESOURCE_X_APPLY_APPLIED) { replace_end(&f); continue; }
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_snapshot_exact(&f.block,
+			2, &id, &prepared, &image, &phase), RESOURCE_X_APPLY_APPLIED);
+		UT_ASSERT_EQ(phase, RESOURCE_X_ACQUIRE_S_SOURCE_PENDING);
+		UT_ASSERT(cluster_page_wal_same_mutation_v1(&image.body.acquire_image.original_image.page_wal, &f.last));
+		UT_ASSERT(memcmp(image.body.acquire_image.original_image.page_bytes, f.page.data, BLCKSZ) == 0);
+		UT_ASSERT(replace_claim(&work));
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_publish_exact(&f.block,
+			2, 7, &f.prepared, &f.finished), RESOURCE_X_APPLY_APPLIED);
+		if (writer) {
+			quiet = f.finished; quiet.flags = 0;
+			UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_handoff_exact(&f.block,
+				2, 7, &f.finished, &quiet), RESOURCE_X_APPLY_APPLIED);
+		}
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_drain_complete_exact(&work,
+			RESOURCE_X_APPLY_APPLIED), RESOURCE_X_APPLY_APPLIED);
+		if (cut == 3) {
+			/* A covered DATA receipt can release WAL refs before either
+			 * transport callback. The immutable image and native work survive. */
+			local_pi_covered = true; UT_ASSERT(pi_retire(&f.old, false));
+			UT_ASSERT_EQ(state->pi_carrier.pi_refs, 0);
+			UT_ASSERT_EQ(state->pi_carrier.foreign_image_revision, 0);
+			UT_ASSERT_EQ(replace_references, refs - 4);
+			UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_snapshot_exact(&f.block,
+				2, &id, &prepared, &image, &phase), RESOURCE_X_APPLY_APPLIED);
+			UT_ASSERT_EQ(phase, RESOURCE_X_ACQUIRE_S_SOURCE_PUBLISHED);
+		}
+		clean_send(&state->holder_status_intent.slot); clean_send(&state->holder_image_intent);
+		receipt = replace_receipt(&f); UT_ASSERT_EQ(clean_receive(&receipt), RESOURCE_X_APPLY_APPLIED);
+		clean_send(&state->holder_status_intent.slot);
+		if (cut == 3) {
+			UT_ASSERT_EQ(state->holder_image.valid, 0); UT_ASSERT_EQ(replace_references, refs - 4);
+			replace_end(&f); continue;
+		}
+		UT_ASSERT_EQ(state->pi_carrier.transport_refs, 0); UT_ASSERT_EQ(state->pi_carrier.pi_refs, 1);
+		UT_ASSERT_EQ(state->holder_image.valid, writer ? RESOURCE_X_HOLDER_LOCAL_PI : RESOURCE_X_HOLDER_PAIR_PUBLISHED);
+		UT_ASSERT(memcmp(&old.first, &state->pi_carrier.first, sizeof(old.first)) == 0);
+		UT_ASSERT(memcmp(&old.last, &state->pi_carrier.last, sizeof(old.last)) == 0);
+		UT_ASSERT(cluster_page_wal_ref_read_v1(&state->pi_carrier.last, f.last.identity.locator,
+			MAIN_FORKNUM, f.last.identity.blockno, &retained));
+		UT_ASSERT(cluster_page_wal_same_mutation_v1(&retained, &f.old.last));
+		if (writer)
+			UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&quiet, f.page.data),
+				RESOURCE_X_APPLY_APPLIED);
+		if (cut == 4) {
+			/* Reacquired S becomes a non-source under the next X authority. */
+			f.block.common.assertion_sequence++;
+			f.block.common.base_authority_generation = f.block.common.authority_generation++;
+			f.block.body.acquire_decision.enqueue_order++; f.block.body.acquire_decision.source_service_generation++;
+			f.block.body.acquire_decision.source_node = 2;
+			f.block.body.acquire_decision.holders[0].grant_generation = f.block.common.base_authority_generation;
+			f.prepared.generation = quiet.generation + 1; f.prepared.reservation_token++;
+			f.finished = f.prepared; f.finished.generation++;
+			f.finished.pcm_state = PCM_STATE_N; f.finished.buffer_type = BUF_TYPE_PI;
+			UT_ASSERT(replace_block_encode(&f));
+			result = replace_prepare(&f); UT_ASSERT_EQ(result, RESOURCE_X_APPLY_APPLIED);
+			if (result != RESOURCE_X_APPLY_APPLIED) { replace_end(&f); continue; }
+			if (!replace_claim(&work)) UT_ASSERT(replace_claim(&work));
+			UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_publish_exact(&f.block,
+				2, 7, &f.prepared, &f.finished), RESOURCE_X_APPLY_APPLIED);
+			quiet = f.finished; quiet.flags = 0;
+			UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_handoff_exact(&f.block,
+				2, 7, &f.finished, &quiet), RESOURCE_X_APPLY_APPLIED);
+			UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_drain_complete_exact(&work,
+				RESOURCE_X_APPLY_APPLIED), RESOURCE_X_APPLY_APPLIED);
+			clean_send(&state->holder_status_intent.slot); clean_send(&state->holder_image_intent);
+			receipt = replace_receipt(&f); UT_ASSERT_EQ(clean_receive(&receipt), RESOURCE_X_APPLY_APPLIED);
+			clean_send(&state->holder_status_intent.slot);
+			UT_ASSERT_EQ(state->holder_image.valid, RESOURCE_X_HOLDER_LOCAL_PI);
+			UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&quiet, f.page.data),
+				RESOURCE_X_APPLY_APPLIED);
+		}
+		local_pi_covered = true; local_pi_coverage_filter = replace_without_foreign_DATA;
+		UT_ASSERT(!pi_retire(&f.old, writer)); local_pi_coverage_filter = replace_without_carrier_DATA;
+		UT_ASSERT(!pi_retire(&f.old, writer)); UT_ASSERT_EQ(replace_references, refs);
+		UT_ASSERT(cluster_pcm_local_pi_floor_v1(&f.old.first.source, &floor));
+		UT_ASSERT_EQ(floor.floor, f.old.first.record_start); UT_ASSERT_EQ(floor.bounded, 2);
+		UT_ASSERT(cluster_pcm_local_pi_floor_v1(&foreign.source, &floor)); UT_ASSERT_EQ(floor.unbounded, 1);
+		local_pi_coverage_filter = NULL;
+		UT_ASSERT(pi_retire(&f.old, writer)); UT_ASSERT_EQ(replace_references, refs - 4);
+		UT_ASSERT(cluster_pcm_local_pi_floor_v1(&f.old.first.source, &floor)); UT_ASSERT_EQ(floor.bounded, 0);
+		replace_end(&f);
+	}
 }
 
+UT_TEST(test_covered_IMAGE_with_only_the_first_claim_on_another_thread)
+{
+	ReplaceFixture f;
+	ResourceXSourceDrainWork work;
+	ClusterPageWalBindingV1 foreign;
+	ClusterPcmResourceXPiCarrier old;
+	ClusterPcmResourceXMasterState *state;
+	ClusterPcmOwnSnapshot quiet;
+	ResourceXDecodedFrame receipt, image;
+	ResourceXAcquireSSourceState phase;
+	ClusterPcmOwnSnapshot prepared;
+	ResourceXApplyResult result;
+	int32 id;
+	bool ready;
+	int refs;
+
+	replace_mixed_origin = true;
+	ready = replace_start(&f, true);
+	replace_mixed_origin = false;
+	if (!ready) { UT_ASSERT(false); return; }
+	state = f.old.source.m.state;
+	old = state->pi_carrier; refs = replace_references;
+	UT_ASSERT(cluster_page_wal_ref_read_v1(&old.first, f.last.identity.locator,
+		MAIN_FORKNUM, f.last.identity.blockno, &f.old.first));
+	UT_ASSERT_EQ(f.old.first.source.claim.identity.origin_thread_id, 2);
+	foreign = replace_dependency(&f);
+	UT_ASSERT_EQ(f.last.source.claim.identity.origin_thread_id, 1);
+	if (!replace_dependency_plan(&f, true, &foreign, true)) { replace_end(&f); return; }
+	f.block.common.target_mode = PCM_STATE_X;
+	f.block.body.acquire_decision.required_holders_bitmap =
+		f.block.body.acquire_decision.holders_bitmap & ~(UINT32_C(1) << 3);
+	UT_ASSERT(replace_block_encode(&f)); f.prepared.semantic_buf_state = BM_TAG_VALID | BM_VALID;
+	f.finished = f.prepared; f.finished.generation++;
+	f.finished.pcm_state = PCM_STATE_N; f.finished.buffer_type = BUF_TYPE_PI;
+	UT_ASSERT_EQ(replace_prepare(&f), RESOURCE_X_APPLY_APPLIED);
+	result = cluster_pcm_lock_resource_x_acquire_s_source_snapshot_exact(&f.block, 2, &id,
+		&prepared, &image, &phase);
+	UT_ASSERT_EQ(result, RESOURCE_X_APPLY_APPLIED);
+	if (result != RESOURCE_X_APPLY_APPLIED) { replace_end(&f); return; }
+	if (!replace_claim(&work)) { UT_ASSERT(false); replace_end(&f); return; }
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_publish_exact(&f.block, 2, 7,
+		&f.prepared, &f.finished), RESOURCE_X_APPLY_APPLIED);
+	quiet = f.finished; quiet.flags = 0;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_handoff_exact(&f.block, 2, 7,
+		&f.finished, &quiet), RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_drain_complete_exact(&work, RESOURCE_X_APPLY_APPLIED),
+		RESOURCE_X_APPLY_APPLIED);
+	clean_send(&state->holder_status_intent.slot); clean_send(&state->holder_image_intent);
+	receipt = replace_receipt(&f); UT_ASSERT_EQ(clean_receive(&receipt), RESOURCE_X_APPLY_APPLIED);
+	clean_send(&state->holder_status_intent.slot);
+	UT_ASSERT_EQ(state->holder_image.valid, RESOURCE_X_HOLDER_LOCAL_PI);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&quiet, f.page.data),
+		RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT(memcmp(&old.first, &state->pi_carrier.first, sizeof(old.first)) == 0);
+	UT_ASSERT(memcmp(&old.last, &state->pi_carrier.last, sizeof(old.last)) == 0);
+	UT_ASSERT_EQ(replace_references, refs);
+	replace_end(&f);
+}
 
 UT_TEST(test_ordinary_forward_retains_service_without_releasing_old_PI)
 {
@@ -990,7 +1204,7 @@ UT_TEST(test_parked_forward_coverage_consumes_the_original_claim)
 int
 main(void)
 {
-	UT_PLAN(27);
+	UT_PLAN(28);
 	UT_RUN(test_covered_successor_keeps_earliest_ref_and_original_lms_work);
 	UT_RUN(test_covered_pending_publication_keeps_transport_and_pi_separate);
 	UT_RUN(test_covered_replacement_waits_for_original_ack_callback);
@@ -1016,6 +1230,7 @@ main(void)
 	UT_RUN(test_foreign_dependency_cancel_releases_only_temporary_reference);
 	UT_RUN(test_foreign_scope_progress_after_coverage_refuses_handoff);
 	UT_RUN(test_covered_dependency_does_not_relabel_the_carrier_WAL_source);
+	UT_RUN(test_covered_IMAGE_with_only_the_first_claim_on_another_thread);
 	UT_RUN(test_ordinary_forward_retains_service_without_releasing_old_PI);
 	UT_RUN(test_parked_forward_coverage_consumes_the_original_claim);
 	UT_DONE(); return ut_failed_count == 0 ? 0 : 1;

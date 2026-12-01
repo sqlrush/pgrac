@@ -753,13 +753,16 @@ typedef struct ClusterPcmResourceXPiCarrier {
 	ClusterPageWalRefV1 first, last;
 	uint64 binding_generation;
 	uint64 pi_revision;
+	/* Sealed dual-scope proof for a foreign IMAGE; UINT64_MAX means the
+	 * local scope was empty. The original WAL references keep both floors. */
+	uint64 foreign_image_revision;
 	uint32 image_crc;
 	uint8 transport_refs;
 	uint8 pi_refs;
 	uint8 reserved[1];
 	uint8 returned_s_conversion;
 } ClusterPcmResourceXPiCarrier;
-StaticAssertDecl(sizeof(ClusterPcmResourceXPiCarrier) == 184, "bounded PI body references");
+StaticAssertDecl(sizeof(ClusterPcmResourceXPiCarrier) == 192, "bounded PI body references");
 
 /* Fits inside the original holder image payload. No assertion or A is
  * invented for a PI that predates that transport producer. */
@@ -929,7 +932,7 @@ StaticAssertDecl(sizeof(ClusterPcmResourceXRequesterJoin) == 13680,
 				 "Resource-X requester join must bound A, image and original ACKs");
 StaticAssertDecl(sizeof(ClusterPcmResourceXDeferredSettlement) == 784,
 				 "Resource-X deferred settlement must remain bounded");
-StaticAssertDecl(sizeof(ClusterPcmResourceXMasterState) == 87216 + sizeof(ClusterPcmControlSStatus),
+StaticAssertDecl(sizeof(ClusterPcmResourceXMasterState) == 87224 + sizeof(ClusterPcmControlSStatus),
 				 "D4 Resource-X master state must bind object generation");
 
 #define PCM_RESOURCE_X_HOT_SLOTS 128
@@ -26663,11 +26666,11 @@ pcm_resource_x_pi_prior_body_locked(const struct GrdEntry *entry,
 	if (state->holder_image.valid == RESOURCE_X_HOLDER_LOCAL_PI) {
 		ClusterPcmResourceXLocalPiBody body;
 
-		if (prior->body.acquire_decision.source_node == cluster_node_id
-			|| !pcm_resource_x_local_pi_body_decode(entry, state, NULL))
+		if (!pcm_resource_x_local_pi_body_decode(entry, state, NULL))
 			return false;
 		memcpy(&body, state->holder_image.payload, offsetof(ClusterPcmResourceXLocalPiBody, page));
-		return body.settlement_generation != 0
+		return (prior->body.acquire_decision.source_node != cluster_node_id || body.version == 2)
+			&& body.settlement_generation != 0
 			&& body.settlement_generation == state->settlement_retry.generation
 			&& body.settled_forward_crc == prior->common.semantic_crc32c;
 	}
@@ -27241,6 +27244,22 @@ pcm_resource_x_pi_prior_settlement_locked(struct GrdEntry *entry,
 		&& prior->common.authority_generation < next->common.authority_generation;
 }
 
+/* Include the independent WAL claims in the covered-image receipt. The
+ * original image checksum continues to authenticate the transport bytes. */
+static uint32
+pcm_resource_x_covered_image_crc(const ClusterPcmResourceXPiCarrier *carrier, uint32 image_crc)
+{
+	pg_crc32c crc;
+	if (!carrier->foreign_image_revision) return image_crc;
+	INIT_CRC32C(crc);
+	COMP_CRC32C(crc, &image_crc, sizeof(image_crc));
+	COMP_CRC32C(crc, &carrier->foreign_image_revision, sizeof(carrier->foreign_image_revision));
+	COMP_CRC32C(crc, &carrier->first, sizeof(carrier->first));
+	COMP_CRC32C(crc, &carrier->last, sizeof(carrier->last));
+	FIN_CRC32C(crc);
+	return (uint32)crc;
+}
+
 /* A local PI body is deliberately outside both old wire decoders. Its
  * native receipt and WAL refs name the original version, not a replacement
  * descriptor. Frozen membership cannot erase this local recovery duty. */
@@ -27258,7 +27277,9 @@ pcm_resource_x_pi_bytes_valid(const struct GrdEntry *entry, const ClusterPcmReso
 	INIT_CRC32C(crc); COMP_CRC32C(crc, &body, sizeof(body)); FIN_CRC32C(crc);
 	if (carrier->binding_generation != entry->binding_generation
 		|| carrier->pi_revision == 0 || carrier->pi_revision == UINT64_MAX
-		|| body.version != 1 || stored != (uint32)crc || carrier->image_crc != stored
+		|| (body.version != 1 && body.version != 2)
+		|| stored != (uint32)crc || carrier->image_crc != pcm_resource_x_covered_image_crc(carrier, stored)
+		|| ((body.version == 2) != (carrier->foreign_image_revision != 0))
 		|| body.covered_local_revision == UINT64_MAX || body.settlement_generation == UINT64_MAX
 		|| (body.settlement_generation == 0 && body.settled_forward_crc != 0)
 		|| body.binding_generation != carrier->binding_generation || body.pi_revision != carrier->pi_revision
@@ -27275,8 +27296,12 @@ pcm_resource_x_pi_bytes_valid(const struct GrdEntry *entry, const ClusterPcmReso
 		|| !cluster_page_wal_ref_read_v1(&carrier->last, BufTagGetRelFileLocator(&entry->tag),
 			entry->tag.forkNum, entry->tag.blockNum, &value.last)
 		|| !cluster_page_wal_same_mutation_v1(&body.first, &value.first)
-		|| !cluster_page_wal_same_mutation_v1(&body.last, &value.last)
-		|| !cluster_page_wal_binding_matches_v1(&value.last, BufTagGetRelFileLocator(&entry->tag),
+		|| (body.version == 1 && !cluster_page_wal_same_mutation_v1(&body.last, &value.last))
+		|| (body.version == 2 && ((pcm_local_pi_source_equal(&body.last.source, &value.first.source)
+				&& pcm_local_pi_source_equal(&body.last.source, &value.last.source))
+			|| memcmp(body.last.version.segment_incarnation, value.last.version.segment_incarnation, 16) != 0
+			|| (body.covered_local_revision && body.covered_local_revision != carrier->foreign_image_revision)))
+		|| !cluster_page_wal_binding_matches_v1(&body.last, BufTagGetRelFileLocator(&entry->tag),
 			entry->tag.forkNum, entry->tag.blockNum, body.page))
 		return false;
 	value.resource = entry->tag; value.binding_generation = carrier->binding_generation;
@@ -27378,7 +27403,8 @@ pcm_resource_x_pi_carrier_decode_locked(const struct GrdEntry *entry,
 		|| carrier->binding_generation != entry->binding_generation
 		|| carrier->pi_revision == UINT64_MAX
 		|| !pcm_resource_x_s_source_body_valid_inner(entry, state, &image)
-		|| image.common.semantic_crc32c != carrier->image_crc
+		|| pcm_resource_x_covered_image_crc(carrier, image.common.semantic_crc32c) != carrier->image_crc
+		|| (carrier->foreign_image_revision && !carrier->pi_refs)
 		|| (carrier->returned_s_conversion && (carrier->transport_refs != 1
 			|| state->holder_status.valid != RESOURCE_X_HOLDER_PAIR_PUBLISHED
 			|| image.common.target_mode != PCM_STATE_S || state->holder_acquire_s_native.pcm_state != PCM_STATE_S))
@@ -27437,7 +27463,13 @@ pcm_resource_x_pi_carrier_decode_locked(const struct GrdEntry *entry,
 			entry->tag.forkNum, entry->tag.blockNum, &value.first)
 		|| !cluster_page_wal_ref_read_v1(&carrier->last, BufTagGetRelFileLocator(&entry->tag),
 			entry->tag.forkNum, entry->tag.blockNum, &value.last)
-		|| !cluster_page_wal_same_mutation_v1(&value.last, &body->page_wal)
+		|| (carrier->foreign_image_revision
+			? ((pcm_local_pi_source_equal(&value.first.source, &body->page_wal.source)
+				&& pcm_local_pi_source_equal(&value.last.source, &body->page_wal.source))
+				|| memcmp(value.last.version.segment_incarnation, body->page_wal.version.segment_incarnation, 16) != 0
+				|| !cluster_page_wal_binding_matches_v1(&body->page_wal, BufTagGetRelFileLocator(&entry->tag),
+					entry->tag.forkNum, entry->tag.blockNum, (Page)body->page_bytes))
+			: !cluster_page_wal_same_mutation_v1(&value.last, &body->page_wal))
 		|| memcmp(value.first.version.segment_incarnation, value.last.version.segment_incarnation, 16) != 0)
 		return false;
 	if (scope != NULL) *scope = value;
@@ -27581,7 +27613,7 @@ pcm_resource_x_resident_preserved_locked(struct GrdEntry *entry,
 		if (cluster_pcm_own_snapshot_equal_exact(base, &state->pi_carrier.completed)
 			&& ((body.covered_local_revision != 0 && local.first.record_start != 0
 				 && local.revision == body.covered_local_revision)
-				|| (cluster_page_wal_same_mutation_v1(&local.first, &covered.first)
+				|| (body.version == 1 && cluster_page_wal_same_mutation_v1(&local.first, &covered.first)
 					&& cluster_page_wal_same_mutation_v1(&local.last, &covered.last)))
 			&& (page == NULL || memcmp(page, body.page, BLCKSZ) == 0))
 			result = RESOURCE_X_APPLY_APPLIED;
@@ -27744,6 +27776,14 @@ pcm_resource_x_pi_carrier_release_locked(struct GrdEntry *entry,
 		|| !pcm_resource_x_pi_carrier_decode_locked(entry, state, NULL)) return false;
 	if (!carrier->pi_refs) return true;
 	if (!pcm_resource_x_intent_mark_dirty()) return false;
+	if (carrier->foreign_image_revision && carrier->transport_refs
+		&& state->holder_image.kind == RESOURCE_X_WIRE_IMAGE_ENVELOPE) {
+		ResourceXDecodedFrame image;
+		if (!pcm_resource_x_s_source_body_valid_inner(entry, state, &image))
+			elog(PANIC, "PI retirement lost its validated source image");
+		carrier->image_crc = image.common.semantic_crc32c;
+	}
+	carrier->foreign_image_revision = 0;
 	if (!cluster_page_wal_ref_release_v1(&carrier->first)
 		|| !cluster_page_wal_ref_release_v1(&carrier->last))
 		elog(PANIC, "PI carrier lost its owned WAL references");
@@ -28206,8 +28246,9 @@ static bool
 pcm_resource_x_s_holder_keep_pi(struct GrdEntry *entry, const ClusterPcmResourceXMasterState *state,
 	const ClusterPcmOwnSnapshot *prepared, const char page_bytes[BLCKSZ],
 	const ClusterPageWalBindingV1 *page_wal, bool both_scopes_covered,
-	ClusterPcmResourceXHolderImage *image, uint32 *image_crc)
+	ClusterPcmResourceXHolderImage *image, uint32 *image_crc, uint64 *covered_foreign_revision)
 {
+	ClusterPcmResourceXPiCarrier retained = state->pi_carrier;
 	ClusterPcmLocalPiSnapshotV1 scope, local;
 	ClusterPcmResourceXLocalPiBody body = {0};
 	pg_crc32c crc;
@@ -28222,7 +28263,7 @@ pcm_resource_x_s_holder_keep_pi(struct GrdEntry *entry, const ClusterPcmResource
 		return false;
 	if (state->holder_image.valid == RESOURCE_X_HOLDER_LOCAL_PI) {
 		memcpy(&body, state->holder_image.payload, sizeof(body));
-		if (!both_scopes_covered && !cluster_page_wal_same_mutation_v1(page_wal, &scope.last))
+		if (!both_scopes_covered && !cluster_page_wal_same_mutation_v1(page_wal, &body.last))
 			return false;
 	} else {
 		ResourceXDecodedFrame previous;
@@ -28230,9 +28271,10 @@ pcm_resource_x_s_holder_keep_pi(struct GrdEntry *entry, const ClusterPcmResource
 		if (state->pi_carrier.completed.pcm_state != PCM_STATE_S
 			|| !pcm_resource_x_s_source_body_valid_inner(entry, state, &previous))
 			return false;
+		body.last = previous.body.acquire_image.original_image.page_wal;
 		memcpy(body.page, previous.body.acquire_image.original_image.page_bytes, BLCKSZ);
 	}
-	if (!cluster_page_wal_binding_matches_v1(&scope.last, BufTagGetRelFileLocator(&entry->tag),
+	if (!cluster_page_wal_binding_matches_v1(&body.last, BufTagGetRelFileLocator(&entry->tag),
 		entry->tag.forkNum, entry->tag.blockNum, body.page)) return false;
 	body.native = *prepared; body.native.generation++; body.native.pcm_state = PCM_STATE_N;
 	body.native.buffer_type = BUF_TYPE_PI; body.native.flags = 0;
@@ -28241,15 +28283,19 @@ pcm_resource_x_s_holder_keep_pi(struct GrdEntry *entry, const ClusterPcmResource
 	 * Retaining an older body still owns its PI, but cannot admit a current read. */
 	body.covered_local_revision = 0;
 	if (both_scopes_covered && local.first.record_start != 0
-		&& cluster_page_wal_same_mutation_v1(page_wal, &scope.last)
-		&& memcmp(body.page, page_bytes, BLCKSZ) == 0)
+		&& cluster_page_wal_same_mutation_v1(page_wal, &body.last)
+		&& memcmp(body.page, page_bytes, BLCKSZ) == 0) {
 		body.covered_local_revision = local.revision;
-	body.first = scope.first; body.last = scope.last; body.version = 1;
+		if (retained.foreign_image_revision)
+			retained.foreign_image_revision = local.revision;
+	}
+	body.first = scope.first; body.version = retained.foreign_image_revision ? 2 : 1;
 	body.crc = 0;
 	INIT_CRC32C(crc); COMP_CRC32C(crc, &body, sizeof(body)); FIN_CRC32C(crc);
 	body.crc = (uint32)crc;
 	memcpy(image->payload + RESOURCE_X_WITNESS_V4_BYTES, &body, sizeof(body));
-	*image_crc = body.crc;
+	*image_crc = pcm_resource_x_covered_image_crc(&retained, body.crc);
+	*covered_foreign_revision = retained.foreign_image_revision;
 	return true;
 }
 
@@ -28258,6 +28304,7 @@ typedef struct ClusterPcmPiReplacement {
 	ClusterPcmLocalPiSnapshotV1 local;
 	ClusterPageWalRefV1 last; /* owned until moved atomically */
 	bool coverage_job;
+	bool foreign_image;
 } ClusterPcmPiReplacement;
 
 static ResourceXApplyResult
@@ -28277,6 +28324,7 @@ pcm_resource_x_acquire_s_source_prepare_internal(const ResourceXDecodedFrame *bl
 	ResourceXSourceDrainWork work = {0};
 	bool replace = false;
 	uint32 retained_pi_crc = 0;
+	uint64 retained_foreign_revision = 0;
 
 	if (buffer_id < 0 || page_bytes == NULL || requester_connection == 0 || requester_connection == UINT32_MAX
 		|| master_connection == 0 || master_connection == UINT32_MAX
@@ -28348,7 +28396,7 @@ pcm_resource_x_acquire_s_source_prepare_internal(const ResourceXDecodedFrame *bl
 		 * endpoints may belong to different threads and retain separate owners. */
 		if (image.kind == RESOURCE_X_WIRE_BLOCKED_TO_N
 			&& !pcm_resource_x_s_holder_keep_pi(ref.entry, state, prepared, page_bytes, page_wal,
-				replacement != NULL && replacement->coverage_job, &image, &retained_pi_crc)) {
+				replacement != NULL && replacement->coverage_job, &image, &retained_pi_crc, &retained_foreign_revision)) {
 			result = RESOURCE_X_APPLY_LOCAL_WAIT; goto done;
 		}
 		replace = true;
@@ -28446,6 +28494,7 @@ pcm_resource_x_acquire_s_source_prepare_internal(const ResourceXDecodedFrame *bl
 		state->pi_carrier.completed = *prepared;
 		state->pi_carrier.transport_refs = 1;
 		state->pi_carrier.image_crc = retained_pi_crc;
+		state->pi_carrier.foreign_image_revision = retained_foreign_revision;
 	} else if (replace) {
 		ResourceXDecodedFrame decoded;
 		ResourceXWireReject reject;
@@ -28456,13 +28505,18 @@ pcm_resource_x_acquire_s_source_prepare_internal(const ResourceXDecodedFrame *bl
 		}
 		/* Full PAGE coverage and the same immutable WAL source preserve
 		 * earliest first and the separate local scope. Only last moves. */
-		if (!cluster_page_wal_ref_release_v1(&state->pi_carrier.last))
-			elog(PANIC, "PI replacement lost its original last reference");
-		state->pi_carrier.last = replacement->last;
-		memset(&replacement->last, 0, sizeof(replacement->last));
+		if (replacement->foreign_image)
+			state->pi_carrier.foreign_image_revision = replacement->local.first.record_start ? replacement->local.revision : UINT64_MAX;
+		else {
+			if (!cluster_page_wal_ref_release_v1(&state->pi_carrier.last))
+				elog(PANIC, "PI replacement lost its original last reference");
+			state->pi_carrier.last = replacement->last;
+			state->pi_carrier.foreign_image_revision = 0;
+			memset(&replacement->last, 0, sizeof(replacement->last));
+		}
 		state->pi_carrier.completed = *prepared;
 		state->pi_carrier.pi_revision++;
-		state->pi_carrier.image_crc = decoded.common.semantic_crc32c;
+		state->pi_carrier.image_crc = pcm_resource_x_covered_image_crc(&state->pi_carrier, decoded.common.semantic_crc32c);
 		state->pi_carrier.transport_refs = 1;
 	}
 	state->holder_status = status;
@@ -28574,10 +28628,10 @@ pcm_resource_x_acquire_s_source_covered_prepare(const ResourceXDecodedFrame *blo
 			const BufferTag *tag = &canonical.common.logical_assertion.resource;
 
 			replacement->coverage_job = coverage != NULL;
-			if (needs_proof && (!pcm_local_pi_source_equal(&scope.first.source, &wal.source)
-				|| !pcm_local_pi_source_equal(&scope.last.source, &wal.source))) {
-				if (coverage_failure != NULL) *coverage_failure = "pi_wal_source";
-			} else if (needs_proof && !cluster_page_wal_binding_matches_v1(&wal,
+			replacement->foreign_image = needs_proof
+				&& (!pcm_local_pi_source_equal(&scope.first.source, &wal.source)
+					|| !pcm_local_pi_source_equal(&scope.last.source, &wal.source));
+			if (needs_proof && !cluster_page_wal_binding_matches_v1(&wal,
 				BufTagGetRelFileLocator(tag), tag->forkNum, tag->blockNum, (Page)page.data)) {
 				if (coverage_failure != NULL) *coverage_failure = "current_page_wal_binding";
 			} else if (needs_proof) {
@@ -28590,14 +28644,15 @@ pcm_resource_x_acquire_s_source_covered_prepare(const ResourceXDecodedFrame *blo
 							coverage, &wal, page.data, &local->first, &local->last, checksums, coverage_failure));
 				} else {
 					/* The original immutable refs already cover this exact version. */
-					proven = cluster_page_wal_same_mutation_v1(&wal, &scope.last)
+					proven = !replacement->foreign_image && !replacement->carrier.foreign_image_revision
+						&& cluster_page_wal_same_mutation_v1(&wal, &scope.last)
 						&& (!local->first.record_start
 							|| (cluster_page_wal_same_mutation_v1(&local->first, &scope.first)
 								&& cluster_page_wal_same_mutation_v1(&local->last, &scope.last)));
 					*needs_plan = !proven;
 				}
 			}
-			if (proven && (!needs_proof || cluster_page_wal_ref_retain_v1(&wal, &replacement->last)))
+			if (proven && (!needs_proof || replacement->foreign_image || cluster_page_wal_ref_retain_v1(&wal, &replacement->last)))
 				result = pcm_resource_x_acquire_s_source_prepare_internal(&canonical, master, buffer_id, prepared,
 					page.data, &wal, requester_connection, master_connection, r4_generation, authenticated_connection,
 					claim, needs_proof ? replacement : NULL);
@@ -29296,8 +29351,15 @@ pcm_resource_x_preempted_base_locked(struct GrdEntry *entry,
 		return RESOURCE_X_APPLY_STALE;
 	if (!pcm_resource_x_s_preemption_valid(round))
 		return RESOURCE_X_APPLY_RECOVERY_BLOCKED;
-	if (pcm_resource_x_s_preemption_busy(round))
+	if (pcm_resource_x_s_preemption_busy(round)) {
+		/* The control-v1 source returns the native reservation through
+		 * SourceSettlement, which requires the original formation's gate. */
+		if (round->preempting_block.target_mode == PCM_STATE_N
+			&& round->preempting_block.source_candidate
+			&& !cluster_pcm_lock_resource_x_gate_open_exact(round->resource_formation))
+			return RESOURCE_X_APPLY_RECOVERY_BLOCKED;
 		return RESOURCE_X_APPLY_LOCAL_WAIT;
+	}
 	if (!pcm_resource_x_s_preemption_complete(round))
 		return RESOURCE_X_APPLY_NOT_FOUND;
 	*base = round->preempted_base;
@@ -29335,15 +29397,56 @@ pcm_resource_x_preempted_base_wait(PcmEntryWaitContext *context,
 	return result;
 }
 
+/* The physical caller has proved a fully empty native WAL registry and
+ * compared the complete page to its sealed terminal or FPI. Authenticate
+ * the subsequent S/X -> N and exclude all local PI obligations. */
+static bool
+pcm_resource_x_unbound_pi_retired_locked(struct GrdEntry *entry, const ClusterPcmResourceXMasterState *state)
+{
+	static const ClusterPageWalRefV1 no_ref;
+	static const ClusterPcmResourceXPiCarrier no_carrier;
+	static const ClusterPcmResourceXHolderStatus no_status;
+	static const ClusterPcmResourceXHolderImage no_image;
+	const ClusterPcmResourceXBootstrapRound *round = &entry->resource_x_bootstrap_round;
+	const ClusterPcmResourceXSettlementRetry *retry = &state->settlement_retry;
+	ResourceXDecodedFrame receipt;
+	const ResourceXDecodedAcquireDecision *decision = &receipt.body.acquire_completion.decision;
+
+	if (memcmp(&state->pi_carrier, &no_carrier, sizeof(no_carrier)) != 0
+		|| memcmp(&entry->local_pi_first, &no_ref, sizeof(no_ref)) != 0
+		|| memcmp(&entry->local_pi_last, &no_ref, sizeof(no_ref)) != 0
+		|| memcmp(&state->holder_pi_first, &no_ref, sizeof(no_ref)) != 0
+		|| memcmp(&state->holder_status, &no_status, sizeof(no_status)) != 0
+		|| memcmp(&state->holder_image, &no_image, sizeof(no_image)) != 0
+		|| state->holder_coverage_forward.valid || !pcm_resource_x_s_source_empty(state)
+		|| retry->generation == 0 || !pcm_resource_x_settlement_retry_decode_locked(entry, state, &receipt))
+		return false;
+	return receipt.has_acquire_decision && receipt.common.target_mode == PCM_STATE_X
+		&& decision->master_node == round->current_master_node
+		&& receipt.common.resource_formation == round->resource_formation
+		&& receipt.common.master_session_incarnation == round->master_session_incarnation
+		&& receipt.common.authority_generation > round->acquire_read_receipt.authority_generation
+		&& (decision->required_holders_bitmap & pcm_holder_bit(cluster_node_id)) != 0
+		&& decision->holders[cluster_node_id].boot_incarnation == cluster_qvotec_get_self_incarnation()
+		&& decision->holders[cluster_node_id].grant_generation == round->acquire_read_receipt.authority_generation
+		&& retry->retired_authority == receipt.common.authority_generation
+		&& retry->retired_formation == receipt.common.resource_formation
+		&& retry->retired_master_session == receipt.common.master_session_incarnation
+		&& retry->retired_master == decision->master_node && retry->retired_resource_binding == decision->resource_binding;
+}
+
 /* A released, unissued GP advances the native token while preserving the
  * old image. Match that image against its immutable PI-only carrier using
  * the carrier's original token. This observer grants no right to refill. */
 bool
-cluster_pcm_lock_resource_x_quiet_pi_exact(const ClusterPcmOwnSnapshot *native,
+cluster_pcm_lock_resource_x_quiet_pi_exact(int32 buffer_id, const ClusterPcmOwnSnapshot *native,
 	const ClusterPageWalBindingV1 *wal, const char *page)
 {
 	ClusterPcmResourceXBootstrapRound empty = {0};
 	ClusterPcmLocalPiSnapshotV1 local;
+	ClusterPageWalBindingV1 image_wal;
+	const ClusterPcmResourceXBootstrapRound *round;
+	bool settled;
 	ClusterPcmResourceXMasterState *state;
 	ClusterPcmOwnSnapshot sealed;
 	struct GrdEntry *entry;
@@ -29352,7 +29455,7 @@ cluster_pcm_lock_resource_x_quiet_pi_exact(const ClusterPcmOwnSnapshot *native,
 	bool valid = false;
 
 	if (ClusterPcm == NULL || cluster_node_id < 0 || cluster_node_id >= RESOURCE_X_PROTOCOL_NODE_LIMIT
-		|| native == NULL || wal == NULL || page == NULL || native->pcm_state != PCM_STATE_N
+		|| buffer_id < 0 || native == NULL || page == NULL || native->pcm_state != PCM_STATE_N
 		|| native->buffer_type != BUF_TYPE_PI || native->semantic_buf_state != (BM_TAG_VALID | BM_VALID)
 		|| native->flags || native->writer_activation_token || native->resource_x_activation_generation
 		|| native->generation == 0 || native->generation >= UINT64_MAX - 1
@@ -29362,14 +29465,22 @@ cluster_pcm_lock_resource_x_quiet_pi_exact(const ClusterPcmOwnSnapshot *native,
 	entry = ref.entry;
 	LWLockAcquire(&entry->entry_lock.lock, LW_SHARED);
 	state = pcm_resource_x_master_state_for_entry(entry);
-	empty.highest_attempt_floor = entry->resource_x_bootstrap_round.highest_attempt_floor;
-	empty.failed_attempt_floor = entry->resource_x_bootstrap_round.failed_attempt_floor;
-	empty.cancelled_attempt_floor = entry->resource_x_bootstrap_round.cancelled_attempt_floor;
+	round = &entry->resource_x_bootstrap_round;
+	/* A settled join retains its canonical grant/image. Reconstruct the
+	 * consumed notice and compare the prior delivery's exact mapped slot. */
+	settled = state != NULL && round->phase != RESOURCE_X_BOOTSTRAP_ROUND_EMPTY
+		&& round->delivery_target.buffer_id_plus_one == (uint32) buffer_id + 1
+		&& round->delivery_target.generation < native->generation
+		&& round->delivery_target.reservation_token < native->reservation_token
+		&& pcm_resource_x_settled_requester_releasable_locked(entry, state);
+	empty.highest_attempt_floor = round->highest_attempt_floor;
+	empty.failed_attempt_floor = round->failed_attempt_floor;
+	empty.cancelled_attempt_floor = round->cancelled_attempt_floor;
 	if (state != NULL && empty.highest_attempt_floor != UINT64_MAX
 		&& empty.failed_attempt_floor <= empty.highest_attempt_floor
 		&& empty.cancelled_attempt_floor <= empty.highest_attempt_floor
-		&& memcmp(&empty, &entry->resource_x_bootstrap_round, sizeof(empty)) == 0
-		&& pcm_resource_x_requester_join_empty_locked(&state->requester_join)
+		&& (settled || (memcmp(&empty, round, sizeof(empty)) == 0
+			&& pcm_resource_x_requester_join_empty_locked(&state->requester_join)))
 		&& pcm_resource_x_active_empty_locked(entry)
 		&& pcm_resource_x_local_owner_valid_locked(&entry->resource_x_local_owner)
 		&& entry->resource_x_local_owner.state == RESOURCE_X_LOCAL_OWNER_EMPTY
@@ -29377,15 +29488,31 @@ cluster_pcm_lock_resource_x_quiet_pi_exact(const ClusterPcmOwnSnapshot *native,
 		&& !(pg_atomic_read_u32(&entry->s_holders_bitmap) & pcm_holder_bit(cluster_node_id))
 		&& !entry->s_holder_refcount_local && !(state->pending_s_bitmap & pcm_holder_bit(cluster_node_id))
 		&& pcm_resource_x_s_source_intent_empty(&state->requester_settlement_intent.slot)
-		&& pcm_resource_x_local_pi_only_locked(entry, state)
-		&& native->reservation_token > state->pi_carrier.completed.reservation_token
-		&& pcm_local_pi_snapshot_locked(entry, &local)
-		&& cluster_page_wal_same_mutation_v1(wal, &local.last)) {
+		&& pcm_local_pi_snapshot_locked(entry, &local)) {
+		if (wal == NULL) {
+			valid = settled && pcm_resource_x_unbound_pi_retired_locked(entry, state);
+			goto done;
+		}
+		if (!pcm_resource_x_local_pi_only_locked(entry, state)
+			|| native->reservation_token <= state->pi_carrier.completed.reservation_token
+			|| !cluster_page_wal_binding_matches_v1(wal, BufTagGetRelFileLocator(&native->tag),
+				native->tag.forkNum, native->tag.blockNum, (Page) page))
+			goto done;
+		/* The descriptor identifies the sealed bytes. The local obligation
+		 * may include a foreign dependency with a different latest WAL. */
+		if (state->holder_image.valid == RESOURCE_X_HOLDER_LOCAL_PI)
+			memcpy(&image_wal, state->holder_image.payload + offsetof(ClusterPcmResourceXLocalPiBody, last),
+				sizeof(image_wal));
+		else
+			image_wal = local.last;
+		if (!cluster_page_wal_same_mutation_v1(wal, &image_wal))
+			goto done;
 		sealed = *native;
 		sealed.reservation_token = state->pi_carrier.completed.reservation_token;
 		valid = cluster_pcm_own_snapshot_equal_exact(&sealed, &state->pi_carrier.completed)
 			&& pcm_resource_x_resident_preserved_locked(entry, &sealed, page) == RESOURCE_X_APPLY_APPLIED;
 	}
+done:
 	LWLockRelease(&entry->entry_lock.lock);
 	pcm_entry_ref_release(&ref);
 	return valid;
@@ -29738,7 +29865,8 @@ cluster_pcm_lock_resource_x_acquire_read_source_settlement_exact(
 			 || !pcm_resource_x_s_source_empty(state))
 			&& !(state->pi_carrier.pi_refs == 1 && state->pi_carrier.transport_refs == 0
 				&& (pcm_resource_x_s_source_settlement_block_matches(state, &block)
-					|| (!source && state->holder_image.valid == RESOURCE_X_HOLDER_LOCAL_PI)))) {
+					|| (state->holder_image.valid == RESOURCE_X_HOLDER_LOCAL_PI
+						&& pcm_resource_x_pi_prior_body_locked(ref.entry, state, &block))))) {
 			result = RESOURCE_X_APPLY_LOCAL_WAIT; goto done;
 		}
 		if (!pcm_resource_x_read_source_ack_prepare(&request,
@@ -29844,17 +29972,35 @@ cluster_pcm_lock_resource_x_acquire_read_source_settlement_exact(
 	state->pi_carrier.transport_refs = 0;
 	if (!state->pi_carrier.pi_refs)
 		pcm_resource_x_read_source_pair_clear(state);
-	else if (!source) {
-		ClusterPcmResourceXLocalPiBody body;
+	else if (!source || (state->pi_carrier.foreign_image_revision && block.common.target_mode == PCM_STATE_X)) {
+		ClusterPcmResourceXLocalPiBody body = {0};
 		ClusterPcmResourceXPiCarrier retained = state->pi_carrier;
 		pg_crc32c crc;
 
-		memcpy(&body, state->holder_image.payload + RESOURCE_X_WITNESS_V4_BYTES, sizeof(body));
+		if (source) {
+			ResourceXDecodedFrame image;
+			const ResourceXDecodedImageEnvelope *envelope = &image.body.acquire_image.original_image;
+			/* The pair and both owned refs were validated under this lock.
+			 * Version 2 archives the proven terminal bytes and their actual
+			 * WAL separately from the unchanged retention endpoints. */
+			if (!pcm_resource_x_s_source_body_valid_inner(ref.entry, state, &image)
+				|| !cluster_page_wal_ref_read_v1(&retained.first, BufTagGetRelFileLocator(&ref.entry->tag),
+					ref.entry->tag.forkNum, ref.entry->tag.blockNum, &body.first))
+				elog(PANIC, "settlement lost its validated foreign source image");
+			body.native = retained.completed;
+			body.binding_generation = retained.binding_generation; body.pi_revision = retained.pi_revision;
+			body.version = 2; body.last = envelope->page_wal;
+			if (retained.foreign_image_revision != UINT64_MAX)
+				body.covered_local_revision = retained.foreign_image_revision;
+			memcpy(body.page, envelope->page_bytes, BLCKSZ);
+		} else
+			memcpy(&body, state->holder_image.payload + RESOURCE_X_WITNESS_V4_BYTES, sizeof(body));
 		body.settlement_generation = retry->generation;
 		body.settled_forward_crc = block.common.semantic_crc32c;
 		body.crc = 0;
 		INIT_CRC32C(crc); COMP_CRC32C(crc, &body, sizeof(body)); FIN_CRC32C(crc);
-		retained.image_crc = body.crc = (uint32)crc;
+		body.crc = (uint32)crc;
+		retained.image_crc = pcm_resource_x_covered_image_crc(&retained, body.crc);
 		pcm_resource_x_read_source_pair_clear(state);
 		state->holder_image.valid = RESOURCE_X_HOLDER_LOCAL_PI;
 		state->holder_image.payload_bytes = sizeof(body);

@@ -1563,6 +1563,7 @@ int main(void)
  * original BufferDesc and E; a repeated BLOCK has no image or grant. */
 static int legacy_staged, legacy_published, legacy_replayed;
 static bool legacy_stage_busy;
+static uint64 legacy_before, legacy_after;
 
 static ClusterPcmOwnResult
 legacy_stage(int worker, uint32 master, const void *payload, uint16 len, const ClusterPcmOwnSnapshot *revoking,
@@ -1591,7 +1592,9 @@ legacy_publish(const ClusterLmsRemoteSStatusHandle *handle, const ClusterPcmOwnS
 #define gcs_block_resource_x_remote_s_authority_result_exact(block,master,connection,admission) \
 	(holder_peer_result(admission, master, connection))
 #define gcs_block_resource_x_first_failure_from_block(evidence,...) memset(evidence,0,sizeof(*(evidence)))
-#define gcs_block_resource_x_first_failure_record(evidence) ((void)(evidence))
+#define gcs_block_resource_x_first_failure_record(evidence) \
+	do { legacy_before = (evidence)->buffer_generation_before; \
+		legacy_after = (evidence)->buffer_generation_after; } while (0)
 #define gcs_block_resource_x_failure_decision_apply(decision) ((void)(decision))
 #define cluster_lms_outbound_stage_resource_x_remote_s_status_exact legacy_stage
 #define cluster_lms_outbound_publish_resource_x_remote_s_status_exact legacy_publish
@@ -1649,7 +1652,18 @@ test_legacy_control_runs_real_holder_and_replays_only_committed_status(void)
 	UT_ASSERT(!decoded.has_acquire_decision);
 	printf("# bounded v1 status bytes %zu master state %zu\n",sizeof(ClusterPcmControlSStatus),sizeof(ClusterPcmResourceXMasterState));
 	legacy_staged = legacy_published = legacy_replayed = 0;
-	legacy_stage_busy = true; MyBackendType = B_LMS;
+	MyBackendType = B_LMS;
+	/* A busy content lock ends the loan attempt before a second snapshot. */
+	holder_content_busy = true;
+	legacy_after = UINT64_MAX;
+	result = gcs_block_pcm_x_resource_x_remote_s_holder_block_to_n(&decoded,0,61,77,&request_admission);
+	UT_ASSERT_EQ(result, RESOURCE_X_APPLY_BAD_STATE);
+	UT_ASSERT_EQ(legacy_before, request_base.generation);
+	UT_ASSERT_EQ(legacy_after, 0);
+	UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), PCM_OWN_FLAG_GRANT_PENDING);
+	UT_ASSERT_EQ(cluster_pcm_own_reservation_token_get(0), token);
+	holder_content_busy = false;
+	legacy_stage_busy = true;
 	result = gcs_block_pcm_x_resource_x_remote_s_holder_block_to_n(&decoded,0,61,77,&request_admission);
 	UT_ASSERT_EQ(result, RESOURCE_X_APPLY_BAD_STATE);
 	UT_ASSERT_EQ(cluster_pcm_own_flags_get(0),PCM_OWN_FLAG_GRANT_PENDING);
@@ -1674,7 +1688,7 @@ test_legacy_control_runs_real_holder_and_replays_only_committed_status(void)
 }
 
 static void
-test_legacy_selected_s_loan_keeps_PI_until_exact_settlement(void)
+legacy_selected_s_loan(void (*after_publish)(const ClusterGcsFirstFill *, const ResourceXDecodedFrame *, ClusterPcmResourceXMasterState *))
 {
 	HolderFixture f;
 	ClusterGcsFirstFill later = {0};
@@ -1748,6 +1762,10 @@ test_legacy_selected_s_loan_keeps_PI_until_exact_settlement(void)
 	settlement.common.target_mode=PCM_STATE_N; settlement.common.source_candidate=settlement.common.retain_pi_if_dirty=1;
 	settlement.common.authority_generation=block.common.authority_generation;
 	settlement.common.sender_connection_generation=61; settlement.common.outcome=RESOURCE_X_OUTCOME_NONE; settlement.common.flags=0;
+	if (after_publish != NULL) {
+		after_publish(&later, &settlement, f.master.state);
+		return;
+	}
 	result=cluster_pcm_lock_resource_x_source_settlement_prepare_observed_exact(&settlement,0,&plan,&obs);
 	if (result != RESOURCE_X_APPLY_APPLIED) printf("# settlement prepare stage %d mask %u phase %d\n",obs.commit_stage,obs.mismatch_mask,obs.current_round_phase);
 	UT_ASSERT_EQ(result,RESOURCE_X_APPLY_APPLIED); if(result!=RESOURCE_X_APPLY_APPLIED) return;
@@ -1774,6 +1792,12 @@ test_legacy_selected_s_loan_keeps_PI_until_exact_settlement(void)
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_settlement_commit_exact(&settlement,0,&plan,&obs),RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_preempted_base_exact(&later.observation,&later.episode,&quiet),RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT_EQ(cluster_pcm_own_flags_get(0),PCM_OWN_FLAG_GRANT_PENDING); UT_ASSERT_EQ(cluster_pcm_own_reservation_token_get(0),token+1);
+}
+
+static void
+test_legacy_selected_s_loan_keeps_PI_until_exact_settlement(void)
+{
+	legacy_selected_s_loan(NULL);
 }
 
 static void

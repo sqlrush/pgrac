@@ -16177,7 +16177,7 @@ cluster_pi_resident_wait_locked(BufferDesc *buf, uint32 state, ClusterPiResident
 		&& out->pending.reservation_token != 0 && out->pending.reservation_token < UINT64_MAX - 1
 		&& out->pending.writer_activation_token == 0 && out->pending.resource_x_activation_generation == 0
 		&& out->write_generation < UINT64_MAX - 1 && (out->write_generation & 1) == 0
-		&& (captured == CLUSTER_PAGE_WAL_CAPTURED || (flags == PCM_OWN_FLAG_GRANT_PENDING && out->unbound));
+		&& (captured == CLUSTER_PAGE_WAL_CAPTURED || out->unbound);
 }
 
 /* Both callers have validated the typed cut and matched its resource to
@@ -16204,7 +16204,8 @@ cluster_pi_resident_wait_recheck(BufferDesc *buf, LWLock *partition, uint32 hash
 
 	/* No entry lock is nested with the mapping or native header. */
 	if (original->pending.flags == 0
-		? !quiet_cut || !cluster_pcm_lock_resource_x_quiet_pi_exact(&original->pending, &original->wal, original_page)
+		? !quiet_cut || !cluster_pcm_lock_resource_x_quiet_pi_exact(buf->buf_id, &original->pending,
+			original->unbound ? NULL : &original->wal, original_page)
 		: !cluster_pcm_lock_resource_x_resident_pi_wait_exact(buf->buf_id, &original->pending, original->unbound))
 		return CLUSTER_PI_PHYSICAL_RETRY;
 	LWLockAcquire(partition, LW_SHARED);
@@ -16220,6 +16221,34 @@ cluster_pi_resident_wait_recheck(BufferDesc *buf, LWLock *partition, uint32 hash
 	}
 	LWLockRelease(partition);
 	return exact ? CLUSTER_PI_PHYSICAL_RETAINED_COVERED : CLUSTER_PI_PHYSICAL_RETRY;
+}
+
+/* REPLACED observes a different current copy; it never evicts or reads its
+ * page bytes. A local pin may survive and an S->X requester still owns S.
+ * Native source handoff must claim REVOKING under this same header first. */
+static bool
+cluster_pi_current_replaced_locked(BufferDesc *buf, uint32 state, bool quiet_cut)
+{
+	const uint32 required = BM_VALID | BM_TAG_VALID | BM_PERMANENT;
+	const uint32 busy = BM_IO_IN_PROGRESS | BM_IO_ERROR | BM_PIN_COUNT_WAITER;
+	uint64 generation, token;
+	uint32 flags;
+
+	if ((state & (required | busy)) != required || !cluster_bufmgr_pcm_current_image_locked(buf, state))
+		return false;
+	generation = cluster_pcm_own_gen_get(buf->buf_id);
+	token = cluster_pcm_own_reservation_token_get(buf->buf_id);
+	flags = cluster_pcm_own_flags_get(buf->buf_id);
+	if (generation == 0 || generation == UINT64_MAX || token == UINT64_MAX
+		|| cluster_pcm_own_writer_activation_token_get(buf->buf_id) != 0
+		|| cluster_pcm_own_resource_x_activation_generation_get(buf->buf_id) != 0
+		|| cluster_pcm_own_delivery_attempt_get(buf->buf_id) != 0
+		|| (pg_atomic_read_u64(&ClusterPcmOwnArray[buf->buf_id].write_io_generation) & 1) != 0)
+		return false;
+	if (BUF_STATE_GET_REFCOUNT(state) == 0)
+		return flags == 0;
+	return quiet_cut && (flags == 0 || (buf->pcm_state == PCM_STATE_S
+		&& flags == PCM_OWN_FLAG_GRANT_PENDING && token != 0));
 }
 
 ClusterPiPhysicalResultV1
@@ -16271,14 +16300,15 @@ cluster_bufmgr_discard_pi_at_structure_v2(const ClusterPageStructuralReceiptV2 *
 				cluster_pi_quiet_cut(&x_cut, &storage_cut))
 			: CLUSTER_PI_PHYSICAL_RETRY;
 	}
-	generation = cluster_pcm_own_gen_get(id);
-	valid = BufferTagsEqual(&buf->tag, &tag) && cluster_pi_physical_unfenced_locked(buf, state);
-	if (valid && cluster_bufmgr_pcm_current_image_locked(buf, state)) {
+	if (BufferTagsEqual(&buf->tag, &tag)
+		&& cluster_pi_current_replaced_locked(buf, state, cluster_pi_quiet_cut(&x_cut, &storage_cut))) {
 		UnlockBufHdr(buf, state);
 		LWLockRelease(partition);
 		return CLUSTER_PI_PHYSICAL_REPLACED;
 	}
-	valid = valid && cluster_page_wal_pi_snapshot_locked_v1(buf, &pi);
+	generation = cluster_pcm_own_gen_get(id);
+	valid = BufferTagsEqual(&buf->tag, &tag) && cluster_pi_physical_unfenced_locked(buf, state)
+		&& cluster_page_wal_pi_snapshot_locked_v1(buf, &pi);
 	UnlockBufHdr(buf, state);
 	LWLockRelease(partition);
 	if (!valid || !cluster_page_structural_ancestor_v1(&receipt->terminal, &pi, receipt->plan))
@@ -16486,15 +16516,33 @@ cluster_bufmgr_discard_pi_at_data_v1(const ClusterPageDataReceiptV1 *receipt,
 				cluster_pi_quiet_cut(&x_cut, &storage_cut))
 			: CLUSTER_PI_PHYSICAL_RETRY;
 	}
-	generation = cluster_pcm_own_gen_get(id);
-	valid = BufferTagsEqual(&buf->tag, &tag) && cluster_pi_physical_unfenced_locked(buf, state);
-	if (valid && cluster_bufmgr_pcm_current_image_locked(buf, state)) {
+	if (BufferTagsEqual(&buf->tag, &tag)
+		&& cluster_pi_current_replaced_locked(buf, state, cluster_pi_quiet_cut(&x_cut, &storage_cut))) {
+		ClusterPcmOwnSnapshot before, after;
+		uint64 write_generation = pg_atomic_read_u64(&ClusterPcmOwnArray[id].write_io_generation);
+
+		cluster_pcm_own_snapshot_locked(buf, &before);
 		UnlockBufHdr(buf, state);
 		LWLockRelease(partition);
-		return cluster_page_data_covers_missing_pi(receipt, plan, sources, source_count)
-				   ? CLUSTER_PI_PHYSICAL_REPLACED
-				   : result;
+		if (!cluster_page_data_covers_missing_pi(receipt, plan, sources, source_count))
+			return result;
+		/* DATA ancestry runs outside native locks. Recheck the original
+		 * mapping and current fence before publishing the observation. */
+		LWLockAcquire(partition, LW_SHARED);
+		if (BufTableLookup(&tag, hash) == id) {
+			state = LockBufHdr(buf);
+			cluster_pcm_own_snapshot_locked(buf, &after);
+			if (cluster_pcm_own_snapshot_equal_exact(&before, &after)
+				&& cluster_pi_current_replaced_locked(buf, state, cluster_pi_quiet_cut(&x_cut, &storage_cut))
+				&& pg_atomic_read_u64(&ClusterPcmOwnArray[id].write_io_generation) == write_generation)
+				result = CLUSTER_PI_PHYSICAL_REPLACED;
+			UnlockBufHdr(buf, state);
+		}
+		LWLockRelease(partition);
+		return result;
 	}
+	generation = cluster_pcm_own_gen_get(id);
+	valid = BufferTagsEqual(&buf->tag, &tag) && cluster_pi_physical_unfenced_locked(buf, state);
 	/* DRAIN can preserve a VALID N+PI mirror for an earlier pin. Once that
 	 * pin and every fence have drained, the original eviction owner may
 	 * remove this clean remnant. It is not the ordinary !VALID PI shape:
@@ -19893,6 +19941,8 @@ cluster_bufmgr_pcm_own_acquire_cancel_resident_wait_exact(BufferDesc *buf,
 
 		if (mapped == RESOURCE_X_APPLY_LOCAL_WAIT)
 			continue;
+		if (mapped == RESOURCE_X_APPLY_RECOVERY_BLOCKED)
+			return mapped;
 		if ((mapped != RESOURCE_X_APPLY_APPLIED && mapped != RESOURCE_X_APPLY_NOT_FOUND)
 			|| !cluster_bufmgr_acquire_resident_wait_context(buf, &entered_base, &entered, &original, owner))
 			return RESOURCE_X_APPLY_STALE;

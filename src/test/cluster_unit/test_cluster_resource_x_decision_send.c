@@ -162,7 +162,7 @@ UT_TEST(test_decision_send_exact_container_capacity)
 	UT_ASSERT_EQ(sizeof(ClusterPcmResourceXSourceSettlement), 896);
 	UT_ASSERT_EQ(sizeof(ClusterPcmResourceXRequesterJoin), 13680);
 	UT_ASSERT_EQ(sizeof(ClusterPcmControlSStatus), 136);
-	UT_ASSERT_EQ(sizeof(ClusterPcmResourceXMasterState), 87352);
+	UT_ASSERT_EQ(sizeof(ClusterPcmResourceXMasterState), 87360);
 	reset_fake_pcm_runtime(24);
 	/* Check the real allocation against the existing cohort budget even when
 	 * the ShmemInitStruct fixture's Assert is compiled out. */

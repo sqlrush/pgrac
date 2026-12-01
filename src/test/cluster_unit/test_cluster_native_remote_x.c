@@ -365,6 +365,125 @@ cross_run(bool selected)
 UT_TEST(test_crossed_S_X_serves_winner_non_source_witness) { cross_run(false); }
 UT_TEST(test_crossed_S_X_serves_winner_selected_source_image) { cross_run(true); }
 
+/* Use the same published v1 pair as the settlement test. Drive the original
+ * backend's ERROR callback while that pair still owns N/PI/REVOKING. */
+#include "test_cluster_native_cancel_gate.inc"
+static bool legacy_replace_formation;
+static ResourceXGateSnapshot legacy_original_gate;
+
+static void
+legacy_unexpected_wait(void)
+{
+	/* Bound a broken candidate that tries to sleep again after gate loss. */
+	UT_ASSERT(false);
+	pg_re_throw();
+}
+
+static void
+legacy_replace_on_wait_enrollment(void)
+{
+	LegacyCancelGate *gate = (void *)fake_pcm_header.data;
+	UT_ASSERT_EQ(InterruptHoldoffCount, cross_interrupt_depth + 1);
+	UT_ASSERT_EQ(pg_atomic_read_u32(&gate->resource_x_gate_phase), RESOURCE_X_GATE_OPEN);
+	UT_ASSERT_EQ(pg_atomic_read_u64(&gate->resource_x_gate_formation), legacy_original_gate.formation);
+	pg_atomic_write_u64(&gate->resource_x_gate_formation, legacy_original_gate.formation + 1);
+	fake_cv_prepare_hook = legacy_unexpected_wait;
+}
+
+static void
+legacy_cancel_after_publish(const ClusterGcsFirstFill *request, const ResourceXDecodedFrame *settlement,
+	ClusterPcmResourceXMasterState *state)
+{
+	struct StopPcmEntryLayout *entry = request_entry();
+	ClusterPcmResourceXMasterState debt;
+	struct StopPcmEntryLayout before;
+	PGAlignedBlock original_page;
+	ResourceXSourceSettlementPlan plan;
+	ResourceXSourceSettlementCommitObservation observation;
+	ClusterPcmOwnSnapshot native, after;
+	volatile ClusterBufmgrFirstFill storage = {0};
+	ClusterBufmgrFirstFill *read = (ClusterBufmgrFirstFill *)&storage;
+	volatile bool caught = false;
+	int sleeps;
+
+	UT_ASSERT_EQ(state->holder_status.valid, RESOURCE_X_HOLDER_PAIR_PUBLISHED);
+	UT_ASSERT_EQ(state->holder_image.valid, RESOURCE_X_HOLDER_PAIR_PUBLISHED);
+	UT_ASSERT_EQ(cluster_bufmgr_pcm_own_snapshot(&request_buf, &native), CLUSTER_PCM_OWN_OK);
+	UT_ASSERT_EQ(native.flags, PCM_OWN_FLAG_REVOKING);
+	UT_ASSERT_EQ(native.pcm_state, PCM_STATE_N);
+	UT_ASSERT_EQ(native.buffer_type, BUF_TYPE_PI);
+	UT_ASSERT(entry->resource_x_bootstrap_round.preempting_block.assertion_sequence != 0);
+	UT_ASSERT_EQ(entry->resource_x_bootstrap_round.preempted_base.flags, PCM_OWN_FLAG_GRANT_PENDING);
+	debt = *state;
+	before = *entry;
+	memcpy(original_page.data, disk_shared.data, BLCKSZ);
+	MyBackendType = B_BACKEND;
+	read->buf = &request_buf;
+	read->pending = read->resident = true;
+	read->base = request_base;
+	read->token = request->episode.reservation_token;
+	read->request = *request;
+	read->owner = CurrentResourceOwner;
+	read->backend_id = MyBackendId;
+	read->backend_generation = MyProc->cluster_grd_generation;
+	cross_interrupt_depth = InterruptHoldoffCount;
+	fake_cv_prepare_hook = NULL;
+	sleeps = fake_cv_sleep_count;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_preempted_base_exact(&request->observation,
+		&request->episode, &after), RESOURCE_X_APPLY_LOCAL_WAIT);
+	UT_ASSERT_EQ(fake_cv_sleep_count, sleeps + 1);
+	UT_ASSERT_EQ(fake_cv_timed_sleep_timeout, 10);
+	UT_ASSERT(cluster_pcm_lock_resource_x_gate_snapshot(&legacy_original_gate));
+	if (legacy_replace_formation)
+		fake_cv_prepare_hook = legacy_replace_on_wait_enrollment;
+	else {
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_fail_closed_exact(&legacy_original_gate),
+			RESOURCE_X_APPLY_APPLIED);
+		fake_cv_prepare_hook = legacy_unexpected_wait;
+	}
+	PG_TRY();
+	{
+		PG_ENSURE_ERROR_CLEANUP(cluster_bufmgr_first_fill_error, PointerGetDatum(read));
+		{ pg_re_throw(); }
+		PG_END_ENSURE_ERROR_CLEANUP(cluster_bufmgr_first_fill_error, PointerGetDatum(read));
+	}
+	PG_CATCH(); { caught = true; } PG_END_TRY();
+	fake_cv_prepare_hook = NULL;
+	UT_ASSERT(caught);
+	UT_ASSERT_EQ(ordinary_panics, 1);
+	UT_ASSERT_EQ(fake_cv_sleep_count, sleeps + 1);
+	UT_ASSERT_EQ(InterruptHoldoffCount, cross_interrupt_depth);
+	UT_ASSERT(!cluster_pcm_lock_resource_x_gate_open_exact(legacy_original_gate.formation));
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_settlement_prepare_observed_exact(settlement,
+		0, &plan, &observation), legacy_replace_formation ? RESOURCE_X_APPLY_STALE : RESOURCE_X_APPLY_RECOVERY_BLOCKED);
+	UT_ASSERT(read->pending && read->request.admission.entered);
+	if (ordinary_panics == 1)
+		UT_ASSERT_EQ(cluster_bufmgr_pcm_own_acquire_cancel_resident_wait_exact(&request_buf, &request_base,
+			&request->episode, &request->observation), RESOURCE_X_APPLY_RECOVERY_BLOCKED);
+	UT_ASSERT_EQ(memcmp(&before.resource_x_bootstrap_round, &entry->resource_x_bootstrap_round,
+		sizeof(before.resource_x_bootstrap_round)), 0);
+	UT_ASSERT_EQ(entry->local_pi_revision, before.local_pi_revision);
+	UT_ASSERT_EQ(memcmp(&entry->local_pi_first, &before.local_pi_first, sizeof(before.local_pi_first)), 0);
+	UT_ASSERT_EQ(memcmp(&entry->local_pi_last, &before.local_pi_last, sizeof(before.local_pi_last)), 0);
+	UT_ASSERT_EQ(memcmp(disk_shared.data, original_page.data, BLCKSZ), 0);
+	UT_ASSERT_EQ(memcmp(&debt, state, sizeof(debt)), 0);
+	UT_ASSERT_EQ(cluster_bufmgr_pcm_own_snapshot(&request_buf, &after), CLUSTER_PCM_OWN_OK);
+	UT_ASSERT(cluster_pcm_own_snapshot_equal_exact(&native, &after));
+	UT_ASSERT_EQ(ordinary_leaves, 0);
+	UT_ASSERT_EQ(cluster_pcm_own_delivery_attempt_get(0), 0);
+	UT_ASSERT(!fake_cv_prepared);
+}
+
+UT_TEST(test_published_control_s_loan_cancel_with_closed_gate)
+{
+	legacy_replace_formation = false;
+	legacy_selected_s_loan(legacy_cancel_after_publish);
+}
+UT_TEST(test_published_control_s_loan_cancel_with_replaced_formation)
+{
+	legacy_replace_formation = true;
+	legacy_selected_s_loan(legacy_cancel_after_publish);
+}
 UT_TEST(test_cancel_crossed_S_X_waits_for_borrowed_holder)
 {
 	cross_cancel_cut = 1; cross_run(true); cross_cancel_cut = 0;
@@ -536,7 +655,9 @@ UT_TEST(test_unissued_S_rejects_mismatched_owner_and_output)
 
 int main(void)
 {
-	UT_PLAN(14);
+	UT_PLAN(16);
+	UT_RUN(test_published_control_s_loan_cancel_with_closed_gate);
+	UT_RUN(test_published_control_s_loan_cancel_with_replaced_formation);
 	UT_RUN(test_unissued_S_preserves_checkpoint_marker);
 	UT_RUN(test_unissued_S_preserves_foreign_output_owner);
 	UT_RUN(test_unissued_S_preserves_completed_output);

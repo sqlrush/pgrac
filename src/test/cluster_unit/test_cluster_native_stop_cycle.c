@@ -121,6 +121,64 @@ static void ns_roles(bool second)
 
 /* Keep the first source's real S->N retirement in the same process, then
  * acquire X through its original native writer rather than resetting PCM. */
+/* Probe a private copy after the original native source and both transport
+ * callbacks retire. Keep the real delivery target, join, receipt and WAL. */
+static void
+ns_quiet_pi_probe(bool bound)
+{
+	ClusterPcmResourceXBootstrapRound *round = &request_entry()->resource_x_bootstrap_round;
+	ClusterPcmResourceXMasterState *state = NULL;
+	ClusterPcmOwnSnapshot quiet;
+	ClusterPageWalBindingV1 wal;
+	uint64 token;
+	uint32 header;
+	pid_t child;
+
+	fflush(NULL);
+	child = fork();
+	UT_ASSERT(child >= 0);
+	if (child == 0) {
+		UT_ASSERT(ns_settled_state(&state));
+		UT_ASSERT_EQ(round->resident_s_authorized, round->request.target_mode == PCM_STATE_S);
+		UT_ASSERT_EQ(round->send.pending, 0);
+		UT_ASSERT_EQ(round->delivery_executor_purpose, RESOURCE_X_DELIVERY_ACQUIRE_READ_SETTLED);
+		if (!bound) {
+			cluster_page_wal_shmem_init();
+			pg_atomic_fetch_or_u32(&request_buf.state, BM_PERMANENT);
+		}
+		header = request_header_lock(&request_buf);
+		cluster_pcm_own_snapshot_locked(&request_buf, &quiet);
+		UT_ASSERT_EQ(quiet.pcm_state, PCM_STATE_N);
+		UT_ASSERT_EQ(quiet.buffer_type, BUF_TYPE_PI);
+		UT_ASSERT_EQ(cluster_pcm_own_reservation_begin_exact(0, quiet.generation,
+			PCM_OWN_FLAG_GRANT_PENDING, &token), CLUSTER_PCM_OWN_OK);
+		UT_ASSERT_EQ(cluster_pcm_own_reservation_abort_exact(0, quiet.generation, token,
+			PCM_OWN_FLAG_GRANT_PENDING), CLUSTER_PCM_OWN_OK);
+		cluster_pcm_own_snapshot_locked(&request_buf, &quiet);
+		UT_ASSERT_EQ(cluster_page_wal_resident_pi_snapshot_locked_v1(&request_buf, &wal),
+			bound ? CLUSTER_PAGE_WAL_CAPTURED : CLUSTER_PAGE_WAL_UNATTRIBUTED);
+		UnlockBufHdr(&request_buf, header);
+		printf("# quiet historical target=%u phase=%u native-generation=%llu token=%llu bound=%d carrier=%u\n",
+			round->request.target_mode, round->phase, (unsigned long long)quiet.generation,
+			(unsigned long long)quiet.reservation_token, bound, state->pi_carrier.pi_refs);
+		UT_ASSERT(cluster_pcm_lock_resource_x_quiet_pi_exact(request_buf.buf_id, &quiet, bound ? &wal : NULL, disk_shared.data));
+		UT_ASSERT(!cluster_pcm_lock_resource_x_quiet_pi_exact(request_buf.buf_id + 1, &quiet,
+			bound ? &wal : NULL, disk_shared.data));
+		if (bound)
+			UT_ASSERT(!cluster_pcm_lock_resource_x_quiet_pi_exact(request_buf.buf_id, &quiet, NULL, disk_shared.data));
+		round->send.pending = 1;
+		UT_ASSERT(!cluster_pcm_lock_resource_x_quiet_pi_exact(request_buf.buf_id, &quiet, bound ? &wal : NULL, disk_shared.data));
+		round->send.pending = 0;
+		state->requester_join.grant_payload[1] ^= 1;
+		UT_ASSERT(!cluster_pcm_lock_resource_x_quiet_pi_exact(request_buf.buf_id, &quiet, bound ? &wal : NULL, disk_shared.data));
+		state->requester_join.grant_payload[1] ^= 1;
+		state->settlement_retry.running = 1;
+		UT_ASSERT(!cluster_pcm_lock_resource_x_quiet_pi_exact(request_buf.buf_id, &quiet, bound ? &wal : NULL, disk_shared.data));
+		fflush(NULL);
+		_exit(ut_current_failed ? 1 : 0);
+	}
+	if (child > 0) nm_wait_child(child);
+}
 static bool ns_reader_to_x(int master, int writer, int mode)
 {
 	ClusterPcmXWriterLedgerEntry *entry;
@@ -128,6 +186,7 @@ static bool ns_reader_to_x(int master, int writer, int mode)
 	ns_roles(false); nm_settled_observer = ss_capture;
 	NM_REQUIRE(nt_holder(master, writer, mode)); nm_settled_observer = NULL;
 	UT_ASSERT_EQ(request_buf.pcm_state, PCM_STATE_N);
+	ns_quiet_pi_probe(false);
 	ns_roles(true);
 	memset(&request_shared, 0, sizeof(request_shared));
 	pg_atomic_init_u64(&request_shared.resource_x_transport_mutation_sequence, 1);
@@ -411,6 +470,7 @@ static bool ns_writer(int master, int reader, int mode)
 		local_pi_writer_ready = local_pi_covered = false;
 		BufferDescriptorGetContentLock(&request_buf)->tranche = LWTRANCHE_BUFFER_CONTENT;
 		ns_roles(true); NM_REQUIRE(nt_holder(master, reader, mode));
+		ns_quiet_pi_probe(nt_install_source_wal != NULL);
 		if (nt_install_source_wal) return ns_pi_checkpoint();
 		NM_REQUIRE(ns_settled_boundaries());
 		ns_x_successor_probes();

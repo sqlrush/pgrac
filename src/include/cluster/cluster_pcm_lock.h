@@ -2188,7 +2188,9 @@ extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_s_preemption_abo
 extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_s_preemption_resume_exact(
 	const ResourceXDecodedFrame *block, int32 master, int32 buffer_id,
 	const struct ClusterPcmOwnSnapshot *pending, ResourceXDecodedAcquireIntent *episode);
-extern bool cluster_pcm_lock_resource_x_quiet_pi_exact(const struct ClusterPcmOwnSnapshot *native,
+/* NULL wal is valid only after the physical caller has proved an empty
+ * native registry and verified the full historical image against the cut. */
+extern bool cluster_pcm_lock_resource_x_quiet_pi_exact(int32 buffer_id, const struct ClusterPcmOwnSnapshot *native,
 	const ClusterPageWalBindingV1 *wal, const char *page);
 extern bool cluster_pcm_lock_resource_x_resident_pi_wait_exact(int32 buffer_id,
 	const struct ClusterPcmOwnSnapshot *pending, bool require_empty_pi_history);

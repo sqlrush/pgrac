@@ -14415,7 +14415,7 @@ gcs_block_pcm_x_resource_x_remote_s_holder_block_to_n(
 	ClusterPcmOwnResult cancel_result;
 	ClusterPcmOwnSnapshot current;
 	ClusterPcmOwnSnapshot released;
-	ClusterPcmOwnSnapshot revalidated;
+	ClusterPcmOwnSnapshot revalidated = { 0 };
 	ClusterPcmOwnSnapshot revoking;
 	ClusterLmsRemoteSStatusHandle status_handle;
 	LWLock *content_lock;
