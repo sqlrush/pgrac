@@ -1003,7 +1003,8 @@ cluster_tt_slot_gc_current_pass_capacity_body(SCN horizon, uint64 expected_epoch
 		 * final folded-epoch fence is repeated while the candidate is owned. */
 		LWLockAcquire(&seg->lock, LW_EXCLUSIVE);
 		if (seg->segment_id != segment_id || seg->binding_generation != binding_generation
-			|| memcmp(&seg->slots[i], &candidate, sizeof(candidate)) != 0) {
+			|| memcmp(&seg->slots[i], &candidate, sizeof(candidate)) != 0
+			|| cluster_tt_slot_is_protected(segment_id, (uint16)i)) {
 			LWLockRelease(&seg->lock);
 			continue;
 		}

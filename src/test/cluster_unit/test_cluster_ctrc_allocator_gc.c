@@ -123,6 +123,30 @@ gc_run(bool expected_fence, unsigned recycled)
 	}
 }
 
+UT_TEST(test_gc_preserves_recovered_prepared_slot_until_resolution)
+{
+	for (unsigned committed = 0; committed < 2; committed++) {
+		ClusterCtrcOriginCertificateSnapshot snapshot;
+		ClusterCtrcTxnKeyV1 key = gc_reset(committed != 0);
+		ClusterTTSlotAllocEntry original = gc_allocator.per_node[0].slots[0];
+
+		UT_ASSERT(cluster_tt_slot_protect(key.segment_id, key.slot_offset, key.slot_wrap, key.xid));
+		UT_ASSERT(gc_publish(&snapshot));
+		gc_run(true, 0);
+		UT_ASSERT_EQ(memcmp(&original, &gc_allocator.per_node[0].slots[0], sizeof(original)), 0);
+		UT_ASSERT_EQ(cluster_tt_slot_protected_count(), 1);
+		UT_ASSERT_EQ(cluster_tt_slot_max_recycle_horizon(), InvalidScn);
+		UT_ASSERT_EQ(cluster_ctrc_stat_get(CTRC_STAT_L12_RECYCLE), 0);
+
+		/* A prepared transaction on a different slot must not block this one. */
+		UT_ASSERT(cluster_tt_slot_protect(key.segment_id, 47, 0, key.xid + 47));
+		UT_ASSERT_EQ(cluster_tt_slot_unprotect_xid(key.xid), 1);
+		gc_run(true, 1);
+		UT_ASSERT_EQ(cluster_tt_slot_max_recycle_horizon(), committed ? 1000 : InvalidScn);
+		UT_ASSERT_EQ(cluster_tt_slot_unprotect_xid(key.xid + 47), 1);
+	}
+}
+
 UT_TEST(test_actual_gc_requires_shared_handoff_after_certificate_flush)
 {
 	for (unsigned committed = 0; committed < 2; committed++) {
@@ -540,7 +564,8 @@ main(void)
 	/* Keep inherited assert-only helpers referenced in release builds. */
 	(void)native_lock_held_in_mode;
 	(void)native_lock_is_held;
-	UT_PLAN(8);
+	UT_PLAN(9);
+	UT_RUN(test_gc_preserves_recovered_prepared_slot_until_resolution);
 	UT_RUN(test_actual_gc_requires_shared_handoff_after_certificate_flush);
 	UT_RUN(test_actual_gc_keeps_native_canonical_and_admission_release_guards);
 	UT_RUN(test_actual_gc_rechecks_epoch_and_allocator_after_scur_release);
