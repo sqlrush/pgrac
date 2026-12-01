@@ -230,6 +230,8 @@ static int semantic_leave_calls;
 static int sample_calls;
 static int copy_calls;
 static int held_test_pins;
+static uint32 prepared_segment;
+static unsigned prepared_segment_checks;
 static int pin_calls;
 static int unpin_calls;
 static int empty_calls;
@@ -939,6 +941,15 @@ cluster_undo_smgr_owner_header_file(ClusterUndoPathIntent intent, uint32 segment
 	return true;
 }
 
+bool
+cluster_tt_slot_segment_allows_reuse(uint32 segment_id)
+{
+	UT_ASSERT_EQ(held_test_pins, 0);
+	UT_ASSERT(!cluster_undo_block0_current_backend_has_guards());
+	prepared_segment_checks++;
+	return segment_id != prepared_segment;
+}
+
 void
 cluster_tt_slot_note_gated_recycle_horizon(SCN horizon)
 {
@@ -1327,6 +1338,7 @@ reset_fixture(void)
 	semantic_census_recheck_calls = semantic_leave_calls = 0;
 	sample_calls = copy_calls = 0;
 	held_test_pins = pin_calls = unpin_calls = empty_calls = 0;
+	prepared_segment = prepared_segment_checks = 0;
 	root_resolve_calls = frame_reserve_calls = frame_release_calls = 0;
 	provision_calls = provision_abort_calls = 0;
 	flush_sync_calls = 0;
@@ -4347,6 +4359,75 @@ UT_TEST(test_legacy_retention_rejects_other_slot_layouts)
 	}
 }
 
+UT_TEST(test_prepared_segment_survives_mark_repair_and_reuse)
+{
+	ClusterUndoBlock0LogicalKey key = test_key(1);
+	ClusterUndoBlock0Generation generation = { true, 7 };
+	PGAlignedBlock committed, recyclable, successor;
+	UndoSegmentHeaderData *header = (UndoSegmentHeaderData *)committed.data;
+	bool retained = false;
+
+	reset_fixture();
+	fake_modifier_side = CLUSTER_SEMANTIC_TARGET_SIDE;
+	fake_master = cluster_node_id;
+	fake_grant_action = CLUSTER_GRD_GRANT_NOW;
+	fake_sample_generation = generation;
+	init_recyclable_block0(committed.data, key.segment_id, key.owner_instance, 7);
+	header->segment_state = SEGMENT_COMMITTED;
+	header->tt_slots[47] = (TTSlot){ .xid = 701, .wrap = 3, .status = TT_SLOT_COMMITTED,
+									.commit_scn = 95, .flags = TT_SLOT_FLAG_CTRC_RELEASE_PROVEN };
+	UT_ASSERT(cluster_undo_segment_header_seal(committed.data));
+	memcpy(fake_disk_page, committed.data, BLCKSZ);
+	memcpy(fake_pin_page, committed.data, BLCKSZ);
+	prepared_segment = key.segment_id;
+	UT_ASSERT_EQ(cluster_undo_block0_current_live_owner_recycle_exact(&key, 100, fake_epoch, 1000),
+				 CLUSTER_UNDO_BLOCK0_RECYCLE_RETAINED);
+	UT_ASSERT_EQ(memcmp(fake_disk_page, committed.data, BLCKSZ), 0);
+	UT_ASSERT_EQ(memcmp(fake_pin_page, committed.data, BLCKSZ), 0);
+	UT_ASSERT_EQ(noted_recycle_horizon, InvalidScn);
+	UT_ASSERT_EQ(recycle_wal_calls, 0);
+	UT_ASSERT_EQ(flush_sync_calls, 0);
+
+	/* Use the actual marking path to establish the same-generation note. */
+	prepared_segment = key.segment_id + 1;
+	UT_ASSERT_EQ(cluster_undo_block0_current_live_owner_recycle_exact(&key, 100, fake_epoch, 1000),
+				 CLUSTER_UNDO_BLOCK0_RECYCLE_ADVANCED);
+	memcpy(recyclable.data, fake_disk_page, BLCKSZ);
+	memcpy(fake_pin_page, committed.data, BLCKSZ);
+	prepared_segment = key.segment_id;
+	UT_ASSERT_EQ(cluster_undo_block0_current_live_owner_recycle_exact(&key, 110, fake_epoch, 1000),
+				 CLUSTER_UNDO_BLOCK0_RECYCLE_RETAINED);
+	UT_ASSERT_EQ(memcmp(fake_pin_page, committed.data, BLCKSZ), 0);
+	UT_ASSERT_EQ(memcmp(fake_disk_page, recyclable.data, BLCKSZ), 0);
+	memcpy(fake_pin_page, recyclable.data, BLCKSZ);
+	init_fresh_successor_block0(successor.data, key.segment_id, key.owner_instance, 8);
+	fake_smgr_read_ok = false;
+	UT_ASSERT_EQ(cluster_undo_block0_current_live_owner_reuse_exact(&key, &generation, successor.data,
+																	1000, &retained),
+				 CLUSTER_UNDO_BLOCK0_IO_ERROR);
+	UT_ASSERT(!retained);
+	fake_smgr_read_ok = true;
+	UT_ASSERT_EQ(cluster_undo_block0_current_live_owner_reuse_exact(&key, &generation, successor.data,
+																	1000, &retained),
+				 CLUSTER_UNDO_BLOCK0_AUTHORITY_DENIED);
+	UT_ASSERT(retained);
+	UT_ASSERT_EQ(memcmp(fake_disk_page, recyclable.data, BLCKSZ), 0);
+	UT_ASSERT_EQ(memcmp(fake_pin_page, recyclable.data, BLCKSZ), 0);
+	UT_ASSERT_EQ(recycle_wal_calls, 1);
+	UT_ASSERT_EQ(reuse_wal_calls, 0);
+	UT_ASSERT_EQ(flush_sync_calls, 1);
+	UT_ASSERT_EQ(noted_recycle_horizon, 100);
+
+	prepared_segment = 0;
+	UT_ASSERT_EQ(cluster_undo_block0_current_live_owner_reuse_exact(&key, &generation, successor.data,
+																	1000, &retained),
+				 CLUSTER_UNDO_BLOCK0_OK);
+	UT_ASSERT(!retained);
+	UT_ASSERT_EQ(reuse_wal_calls, 1);
+	UT_ASSERT_EQ(memcmp(fake_disk_page, successor.data, BLCKSZ), 0);
+	UT_ASSERT_EQ(prepared_segment_checks, 6);
+}
+
 UT_TEST(test_mark_preserves_last_undo_head)
 {
 	check_retained_segment(MARK_COMMITTED, TT_SLOT_RECYCLABLE, true);
@@ -4846,7 +4927,7 @@ UT_TEST(test_capacity_xcur_scope_cancel_error_and_scur)
 int
 main(void)
 {
-	UT_PLAN(119);
+	UT_PLAN(120);
 	UT_RUN(test_lifecycle_rejects_replaced_file_before_already_or_wal);
 	UT_RUN(test_recycle_retry_checks_durable_predecessor_before_repair);
 	UT_RUN(test_recyclable_segment_needs_its_own_note);
@@ -4947,6 +5028,7 @@ main(void)
 	UT_RUN(test_live_owner_recycle_rejects_tt_drift_before_wal);
 	UT_RUN(test_live_owner_recycle_requires_release_on_every_committed_slot);
 	UT_RUN(test_legacy_retention_rejects_other_slot_layouts);
+	UT_RUN(test_prepared_segment_survives_mark_repair_and_reuse);
 	UT_RUN(test_mark_preserves_last_undo_head);
 	UT_RUN(test_mark_retry_preserves_last_undo_head);
 	UT_RUN(test_generation_reuse_preserves_last_undo_head);

@@ -2712,25 +2712,35 @@ cluster_tt_slot_unprotect_xid_capacity_body(TransactionId xid)
 	return removed;
 }
 
-bool
-cluster_tt_slot_is_protected(uint32 segment_id, uint16 slot_offset)
+/* A negative offset asks about any prepared binding in this segment. */
+static bool
+tt_slot_has_protected_binding(uint32 segment_id, int slot_offset)
 {
-	uint32 i;
-	bool hit = false;
-
-	if (ClusterTTSlotShm == NULL || ClusterTTSlotShm->protected_count == 0)
-		return false; /* empty-map fast path: no lock */
+	bool hit;
 
 	SpinLockAcquire(&ClusterTTSlotShm->protected_lock);
-	for (i = 0; i < ClusterTTSlotShm->protected_count; i++) {
+	hit = ClusterTTSlotShm->protected_count > CLUSTER_TT_PROTECTED_MAX;
+	for (uint32 i = 0; !hit && i < ClusterTTSlotShm->protected_count; i++) {
 		if (ClusterTTSlotShm->protected_slots[i].segment_id == segment_id
-			&& ClusterTTSlotShm->protected_slots[i].slot_offset == slot_offset) {
+			&& (slot_offset < 0 || ClusterTTSlotShm->protected_slots[i].slot_offset == slot_offset))
 			hit = true;
-			break;
-		}
 	}
 	SpinLockRelease(&ClusterTTSlotShm->protected_lock);
 	return hit;
+}
+
+bool
+cluster_tt_slot_is_protected(uint32 segment_id, uint16 slot_offset)
+{
+	if (ClusterTTSlotShm == NULL || ClusterTTSlotShm->protected_count == 0)
+		return false; /* empty-map fast path for the allocator */
+	return tt_slot_has_protected_binding(segment_id, slot_offset);
+}
+
+bool
+cluster_tt_slot_segment_allows_reuse(uint32 segment_id)
+{
+	return ClusterTTSlotShm != NULL && !tt_slot_has_protected_binding(segment_id, -1);
 }
 
 uint32

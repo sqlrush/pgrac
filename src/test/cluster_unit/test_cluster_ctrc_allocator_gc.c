@@ -123,6 +123,29 @@ gc_run(bool expected_fence, unsigned recycled)
 	}
 }
 
+UT_TEST(test_prepared_bindings_reserve_their_whole_segment)
+{
+	ClusterCtrcTxnKeyV1 key = gc_reset(true);
+
+	UT_ASSERT(cluster_tt_slot_segment_allows_reuse(1));
+	UT_ASSERT(cluster_tt_slot_protect(1, 47, 0, key.xid + 47));
+	UT_ASSERT(cluster_tt_slot_protect(1, 0, key.slot_wrap, key.xid));
+	UT_ASSERT(cluster_tt_slot_protect(2, 0, 1, key.xid + 48));
+	UT_ASSERT(!cluster_tt_slot_segment_allows_reuse(1));
+	UT_ASSERT_EQ(cluster_tt_slot_unprotect_xid(key.xid), 1);
+	UT_ASSERT(!cluster_tt_slot_segment_allows_reuse(1));
+	UT_ASSERT_EQ(cluster_tt_slot_unprotect_xid(key.xid + 47), 1);
+	UT_ASSERT(cluster_tt_slot_segment_allows_reuse(1));
+	UT_ASSERT(!cluster_tt_slot_segment_allows_reuse(2));
+	UT_ASSERT_EQ(cluster_tt_slot_unprotect_xid(key.xid + 48), 1);
+	gc_allocator.protected_count = CLUSTER_TT_PROTECTED_MAX + 1;
+	UT_ASSERT(!cluster_tt_slot_segment_allows_reuse(1));
+	gc_allocator.protected_count = 0;
+	ClusterTTSlotShm = NULL;
+	UT_ASSERT(!cluster_tt_slot_segment_allows_reuse(1));
+	ClusterTTSlotShm = &gc_allocator;
+}
+
 UT_TEST(test_gc_preserves_recovered_prepared_slot_until_resolution)
 {
 	for (unsigned committed = 0; committed < 2; committed++) {
@@ -564,7 +587,8 @@ main(void)
 	/* Keep inherited assert-only helpers referenced in release builds. */
 	(void)native_lock_held_in_mode;
 	(void)native_lock_is_held;
-	UT_PLAN(9);
+	UT_PLAN(10);
+	UT_RUN(test_prepared_bindings_reserve_their_whole_segment);
 	UT_RUN(test_gc_preserves_recovered_prepared_slot_until_resolution);
 	UT_RUN(test_actual_gc_requires_shared_handoff_after_certificate_flush);
 	UT_RUN(test_actual_gc_keeps_native_canonical_and_admission_release_guards);

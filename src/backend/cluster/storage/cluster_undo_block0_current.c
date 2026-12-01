@@ -2397,6 +2397,7 @@ cluster_undo_block0_current_live_owner_reuse_exact(const ClusterUndoBlock0Logica
 	ClusterSemanticAdmissionResult admission_result;
 	XLogRecPtr reuse_lsn;
 	bool root_ok;
+	bool prepared_allows_reuse;
 
 	if (retained != NULL)
 		*retained = false;
@@ -2431,6 +2432,9 @@ cluster_undo_block0_current_live_owner_reuse_exact(const ClusterUndoBlock0Logica
 		root_ok = current_owner_root(&admission, key, &root);
 		if (!root_ok)
 			goto reuse_done;
+		/* Recovery installs these pins before opening the instance. Only
+		 * resolution removes them afterwards. Sample outside block current. */
+		prepared_allows_reuse = cluster_tt_slot_segment_allows_reuse(key->segment_id);
 
 		step = admission.side == CLUSTER_SEMANTIC_SOURCE_SIDE
 				   ? cluster_undo_block0_current_acquire_begin_live_owner_source(
@@ -2526,7 +2530,7 @@ cluster_undo_block0_current_live_owner_reuse_exact(const ClusterUndoBlock0Logica
 			goto reuse_done;
 		}
 		/* Only a stable, otherwise authorized predecessor is skippable. */
-		if (!cluster_undo_retention_scn_is_finite(original)
+		if (!prepared_allows_reuse || !cluster_undo_retention_scn_is_finite(original)
 			|| !UndoSegmentHeader_legacy_slots_allow_reuse((const UndoSegmentHeaderData *)disk_block.data)) {
 			if (retained != NULL)
 				*retained = true;
@@ -2603,6 +2607,7 @@ cluster_undo_block0_current_live_owner_recycle_exact(const ClusterUndoBlock0Logi
 	XLogRecPtr recycle_lsn;
 	bool already_recyclable;
 	bool root_ok;
+	bool prepared_allows_reuse;
 
 	if (key == NULL || !cluster_undo_retention_scn_is_finite(horizon)
 		|| (expected_epoch == 0 && cluster_conf_node_count() != 4)
@@ -2638,6 +2643,9 @@ cluster_undo_block0_current_live_owner_recycle_exact(const ClusterUndoBlock0Logi
 		root_ok = current_owner_root(&admission, key, &root);
 		if (!root_ok)
 			goto recycle_done;
+		/* Recovery installs these pins before opening the instance. Only
+		 * resolution removes them afterwards. Sample outside block current. */
+		prepared_allows_reuse = cluster_tt_slot_segment_allows_reuse(key->segment_id);
 
 		step = admission.side == CLUSTER_SEMANTIC_SOURCE_SIDE
 				   ? cluster_undo_block0_current_acquire_begin_live_owner_source(
@@ -2737,7 +2745,7 @@ cluster_undo_block0_current_live_owner_recycle_exact(const ClusterUndoBlock0Logi
 			|| cluster_undo_block0_current_recheck_exclusive(&guard) != CLUSTER_UNDO_BLOCK0_OK)
 			goto recycle_done;
 		if (final_inventory_sequence != inventory_sequence
-			|| !cluster_undo_retention_horizon_enabled) {
+			|| !cluster_undo_retention_horizon_enabled || !prepared_allows_reuse) {
 			recycle_result = CLUSTER_UNDO_BLOCK0_RECYCLE_RETAINED;
 			goto recycle_done;
 		}
