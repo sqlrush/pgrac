@@ -880,14 +880,23 @@ cluster_undo_smgr_finish_cold_inventory(ClusterTTInventoryColdRead *read,
 	 * still-selected name before taking the inventory lock. A late failure
 	 * only discards this read; a concurrent writer keeps its own publication. */
 	final = read->expected;
-	if (image != NULL && generation != NULL && cached_fd_generation == read->fd_generation
+	if (generation != NULL && cached_fd_generation == read->fd_generation
 		&& cluster_tt_inventory_local_scope(root, &final.scope)) {
+		HeaderFileStatus status;
+
 		final.generation = *generation;
 		fd = header_cached_fd(root->intent, final.segment_id, final.scope.owner_instance);
-		if (header_file_status(fd, root->intent, final.segment_id, final.scope.owner_instance,
-							   &read->expected.file, &final.file)
-			== HEADER_FILE_MATCH)
-			return cluster_tt_inventory_cold_publish(read, &final, image);
+		status = header_file_status(fd, root->intent, final.segment_id, final.scope.owner_instance,
+									NULL, &final.file);
+		if (cached_fd_generation == read->fd_generation) {
+			if (status == HEADER_FILE_MATCH && image != NULL)
+				return cluster_tt_inventory_cold_publish(read, &final, image);
+			/* A failed read can also have used an unlinked file. Drop only
+			 * the cached descriptor that no longer qualifies for this name.
+			 * cold_publish separately checks the file captured before I/O. */
+			if (status == HEADER_FILE_INVALID)
+				(void)reject_header_fd(fd);
+		}
 	}
 	read->sequence = 0;
 	return false;

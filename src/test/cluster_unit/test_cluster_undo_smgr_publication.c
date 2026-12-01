@@ -2580,6 +2580,51 @@ UT_TEST(test_cold_inventory_repairs_an_unverified_staged_file)
 	remove_if_present(path);
 }
 
+UT_TEST(test_cold_retry_reads_the_replacement_segment_file)
+{
+	for (int failed_read = 0; failed_read <= 1; failed_read++) {
+		ClusterTTInventoryColdRead read = { 0 };
+		PGAlignedBlock page, replacement;
+		UndoSegmentHeaderDataV2 *header = (UndoSegmentHeaderDataV2 *)replacement.data;
+		TTSlot slot;
+		uint64 q;
+		unsigned reads;
+		char path[MAXPGPATH], old[MAXPGPATH];
+
+		initialize_cold_inventory_file(path);
+		reads = file_preads;
+		UT_ASSERT(cluster_undo_smgr_begin_cold_inventory(&observed_key.scope.root, 1,
+														 &observed_key.generation, &read));
+		pread_forced_error = failed_read;
+		UT_ASSERT_EQ(cluster_undo_smgr_read_block(observed_key.scope.root.intent, 1, 1, 0,
+												  page.data), !failed_read);
+		pread_forced_error = false;
+		UT_ASSERT(snprintf(old, sizeof(old), "%s.old", path) < (int)sizeof(old));
+		UT_ASSERT_EQ(rename(path, old), 0);
+		replacement = original_header;
+		header->tt_slots[47].original_full_xid = header->tt_slots[47].xid = 702;
+		UT_ASSERT(cluster_undo_segment_header_seal(replacement.data));
+		write_segment_file(path, replacement.data, UNDO_SEGMENT_SIZE_BYTES);
+		UT_ASSERT(!cluster_undo_smgr_finish_cold_inventory(&read, &observed_key.scope.root,
+														   &observed_key.generation,
+														   failed_read ? NULL : &page));
+		UT_ASSERT(!cluster_tt_inventory_candidate(&observed_key, 47, 701, &slot, &q));
+
+		UT_ASSERT(cluster_undo_smgr_begin_cold_inventory(&observed_key.scope.root, 1,
+														 &observed_key.generation, &read));
+		observed_key.file = read.expected.file;
+		UT_ASSERT(cluster_undo_smgr_read_block(observed_key.scope.root.intent, 1, 1, 0, page.data));
+		UT_ASSERT(cluster_undo_smgr_finish_cold_inventory(&read, &observed_key.scope.root,
+														  &observed_key.generation, &page));
+		UT_ASSERT_EQ(memcmp(page.data, replacement.data, BLCKSZ), 0);
+		UT_ASSERT(cluster_tt_inventory_candidate(&observed_key, 47, 702, &slot, &q));
+		UT_ASSERT_EQ(file_preads - reads, 2);
+		cluster_undo_smgr_fd_cache_reset();
+		remove_if_present(old);
+		remove_if_present(path);
+	}
+}
+
 UT_TEST(test_cold_inventory_rechecks_the_owner_and_physical_file)
 {
 	enum {
@@ -3136,7 +3181,7 @@ main(void)
 
 	UT_ASSERT_NOT_NULL(mkdtemp(template));
 	strlcpy(publication_dir, template, sizeof(publication_dir));
-	UT_PLAN(60);
+	UT_PLAN(61);
 	UT_RUN(test_reuse_rejection_preserves_file_and_retires_its_writer);
 	UT_RUN(test_cold_install_cannot_inherit_another_namespaces_directory_bit);
 	UT_RUN(test_complete_inventory_requires_a_matching_staged_tt40_file);
@@ -3157,6 +3202,7 @@ main(void)
 	UT_RUN(test_cold_capture_during_file_check_preserves_new_publication);
 	UT_RUN(test_cold_inventory_rechecks_the_read_sequence);
 	UT_RUN(test_cold_inventory_rechecks_the_owner_and_physical_file);
+	UT_RUN(test_cold_retry_reads_the_replacement_segment_file);
 	UT_RUN(test_owner_predecessor_file_tracks_the_descriptor_that_supplied_the_page);
 	UT_RUN(test_shared_header_io_requires_named_full_segment);
 	UT_RUN(test_slot_owner_generation_is_checked_before_any_write);
