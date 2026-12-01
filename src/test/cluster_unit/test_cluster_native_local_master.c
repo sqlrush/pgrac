@@ -1,9 +1,11 @@
 /* Requester and master share their actual PCM entry. Only authenticated
  * environment, transport scheduling and storage leaves are controlled.
  * Author: SqlRush <sqlrush@gmail.com> */
-#define NATIVE_MASTER_RESIDENT_WRITE_COMPOSITION
+#define NATIVE_HOLDER_X_REQUESTER_COMPOSITION
+#define NATIVE_MASTER_HOLDER_COMPOSITION
 #include "test_cluster_native_master_fixture.inc"
-#undef NATIVE_MASTER_RESIDENT_WRITE_COMPOSITION
+#undef NATIVE_MASTER_HOLDER_COMPOSITION
+#undef NATIVE_HOLDER_X_REQUESTER_COMPOSITION
 
 static PublishFixture lm_master;
 static int lm_mode;
@@ -136,6 +138,44 @@ lm_wait_for_notice(void)
 	return true;
 }
 
+/* A failed callback re-arms its original slot. The last stageable episode
+ * still owns its callback, but a rearmed maximum cannot acquire a sender. */
+static bool
+lm_exhaust_notice(void)
+{
+	ResourceXIntentSlot *slot = &lm_master.state->requester_settlement_intent.slot;
+	ResourceXIntentSlot exhausted, staged, observed;
+	uint8 payload[RESOURCE_X_ACQUIRE_IMAGE_V4_BYTES];
+	const ClusterPcmResourceXBootstrapRound *old = &request_entry()->resource_x_bootstrap_round;
+	ResourceXDecodedAcquireIntent next = old->acquire_intent;
+	ClusterPcmOwnSnapshot base;
+
+	NM_REQUIRE(nm_master_callback(slot, false));
+	NM_REQUIRE(slot->state == RESOURCE_X_INTENT_SLOT_ARMED && slot->last_attempt_us != 0);
+	slot->send_episode = UINT64_MAX - 1;
+	fake_pcm_clock_us += 1000000;
+	NM_REQUIRE(cluster_pcm_lock_resource_x_outbound_intent_stage_capture_exact(
+		slot, ++fake_pcm_clock_us, &staged) == RESOURCE_X_INTENT_STAGED);
+	NM_REQUIRE(staged.send_episode == UINT64_MAX);
+	NM_REQUIRE(cluster_pcm_lock_resource_x_outbound_intent_snapshot_exact(&staged,
+		&observed, payload, sizeof(payload)) == RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT(!cluster_pcm_lock_resource_x_outbound_transport_complete_exact(
+		&staged, false, ++fake_pcm_clock_us));
+	NM_REQUIRE(slot->state == RESOURCE_X_INTENT_SLOT_ARMED && slot->send_episode == UINT64_MAX);
+	NM_REQUIRE(cluster_bufmgr_pcm_own_snapshot(&request_buf, &base) == CLUSTER_PCM_OWN_OK);
+	next.path = RESOURCE_X_ACQUIRE_RESIDENT;
+	next.base_generation = base.generation;
+	next.reservation_token = base.reservation_token + 1;
+	UT_ASSERT_EQ(lm_successor_step(old, &base, &next), RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED);
+	exhausted = *slot;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_outbound_intent_snapshot_exact(slot,
+		&observed, payload, sizeof(payload)), RESOURCE_X_APPLY_STALE);
+	NM_REQUIRE(memcmp(&exhausted, slot, sizeof(exhausted)) == 0);
+	/* Replay the alternative successful callback on the last staged ticket. */
+	*slot = staged;
+	return true;
+}
+
 static bool lm_settle(void)
 {
 	ClusterPcmResourceXMasterState *state = NULL;
@@ -148,6 +188,7 @@ static bool lm_settle(void)
 		state->requester_settlement_intent.payload, state->requester_settlement_intent.slot.payload_bytes, &done, &reject));
 	lm_notice_slot = state->requester_settlement_intent.slot;
 	if (lm_mode == 4) NM_REQUIRE(lm_wait_for_notice());
+	if (lm_mode == 5) NM_REQUIRE(lm_exhaust_notice());
 	NM_REQUIRE(nm_master_callback(&state->requester_settlement_intent.slot, true));
 	NM_REQUIRE(lm_wire(RESOURCE_X_MSG_SETTLEMENT_OR_RELEASE, &done, &decoded));
 	env.msg_type = RESOURCE_X_MSG_SETTLEMENT_OR_RELEASE; env.epoch = 17;
@@ -468,9 +509,46 @@ LM_WRITE(test_local_master_S_X_current, 0, true)
 LM_WRITE(test_local_master_S_X_late_grant_callback, 1, true)
 LM_WRITE(test_local_master_S_X_duplicate_frames, 2, true)
 LM_WRITE(test_local_master_S_X_failed_notice_send, 3, true)
+LM_READ(test_local_master_exhausted_notice_preserves_final_callback, 5)
+
+UT_TEST(test_extended_settlement_has_no_running_claim)
+{
+	HolderFixture f;
+	ResourceXDecodedFrame request;
+	ClusterPcmResourceXSettlementRetry damaged;
+	bool ok = holder_start_role(&f, PCM_STATE_S, PCM_STATE_X, 2);
+
+	UT_ASSERT(ok);
+	if (!ok) return;
+	HOLDER_EQ(holder_capture(&f), RESOURCE_X_APPLY_APPLIED);
+	HOLDER_EQ(holder_finish(&f), RESOURCE_X_APPLY_APPLIED);
+	ok = holder_control_settlement(&f, &request, RESOURCE_X_OUTCOME_OK);
+	UT_ASSERT(ok);
+	if (!ok) return;
+	HOLDER_EQ(cluster_pcm_lock_resource_x_acquire_read_source_settlement_exact(&request, 0, 61),
+			  RESOURCE_X_APPLY_LOCAL_WAIT);
+	UT_ASSERT_EQ(f.master.state->settlement_retry.pending, 1);
+	UT_ASSERT_EQ(f.master.state->settlement_retry.running, 0);
+	f.master.state->settlement_retry.running = 1;
+	damaged = f.master.state->settlement_retry;
+	HOLDER_EQ(cluster_pcm_lock_resource_x_acquire_read_source_settlement_exact(&request, 0, 61),
+			  RESOURCE_X_APPLY_RECOVERY_BLOCKED);
+	UT_ASSERT(memcmp(&damaged, &f.master.state->settlement_retry, sizeof(damaged)) == 0);
+	f.master.state->settlement_retry.running = 0;
+	HOLDER_EQ(cluster_pcm_lock_resource_x_source_drain_complete_exact(&f.work, RESOURCE_X_APPLY_APPLIED),
+			  RESOURCE_X_APPLY_APPLIED);
+	holder_send_control(&f, false, true);
+	holder_send_control(&f, true, true);
+	HOLDER_EQ(cluster_pcm_lock_resource_x_acquire_read_source_settlement_exact(&request, 0, 61),
+			  RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(f.master.state->settlement_retry.pending, 0);
+	holder_send_control(&f, false, true);
+	holder_no_debt();
+}
+
 int main(void)
 {
-	UT_PLAN(25);
+	UT_PLAN(27);
 	UT_RUN(test_master_outbound_preserved_across_local_X_successor);
 	UT_RUN(test_installed_X_waits_for_requester_callback);
 	UT_RUN(test_resident_S_waits_for_requester_callback);
@@ -496,5 +574,7 @@ int main(void)
 	UT_RUN(test_local_master_S_X_late_grant_callback);
 	UT_RUN(test_local_master_S_X_duplicate_frames);
 	UT_RUN(test_local_master_S_X_failed_notice_send);
+	UT_RUN(test_extended_settlement_has_no_running_claim);
+	UT_RUN(test_local_master_exhausted_notice_preserves_final_callback);
 	UT_DONE(); return ut_failed_count == 0 ? 0 : 1;
 }

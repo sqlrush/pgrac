@@ -23250,6 +23250,7 @@ clean-native-unissued-pi:
 TESTS += test_cluster_native_local_master
 all: test_cluster_native_local_master
 test_cluster_native_local_master: test_cluster_native_local_master.c \
+		test_cluster_native_holder test_cluster_native_holder.c \
 		test_cluster_native_master test_cluster_native_resident_x \
 		test_cluster_native_master_fixture.inc test_cluster_native_resident_x_fixture.inc
 	$(CC) $(CFLAGS) $(CPPFLAGS) \

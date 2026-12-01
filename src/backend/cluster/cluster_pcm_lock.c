@@ -2369,7 +2369,8 @@ pcm_resource_x_settlement_retry_decode_locked(struct GrdEntry *entry,
 	if (decoded.has_acquire_decision) {
 		const ResourceXDecodedAcquireDecision *a = &decoded.body.acquire_completion.decision;
 
-		if (a->master_node != retry->master || decoded.common.action_node != cluster_node_id
+		/* Extended settlement is resumed by its receiver, without a running claim. */
+		if (retry->running || a->master_node != retry->master || decoded.common.action_node != cluster_node_id
 			|| (decoded.common.target_mode != PCM_STATE_S && decoded.common.target_mode != PCM_STATE_X)
 			|| (a->directory_mode != PCM_STATE_S && a->directory_mode != PCM_STATE_X)
 			|| decoded.common.sender_connection_generation != PGRAC_RESOURCE_X_RETAINED_SENDER_GENERATION)
@@ -5905,6 +5906,12 @@ cluster_pcm_lock_resource_x_intent_not_admitted_exact(ResourceXIntentSlot *slot,
 	/* A late refusal must not overwrite a newer staging/rearm episode. */
 	slot->last_attempt_us = now_us;
 	return RESOURCE_X_INTENT_NOT_ADMITTED;
+}
+
+static bool
+pcm_resource_x_intent_stage_exhausted(const ResourceXIntentSlot *slot)
+{
+	return slot->state == RESOURCE_X_INTENT_SLOT_ARMED && slot->send_episode == UINT64_MAX;
 }
 
 ResourceXIntentResult
@@ -17945,9 +17952,12 @@ pcm_resource_x_bootstrap_round_step_internal(
 		broadcast = true;
 	}
 	if (pcm_resource_x_acquire_retained(round)) {
+		ClusterPcmResourceXMasterState *state = pcm_resource_x_master_state_for_entry(entry);
+
 		/* Complete ordinary requests belong to the original master until a
 		 * semantic terminal. Legacy callers may wait, never rearm or consume. */
-		action = pcm_resource_x_requester_acquire_valid_locked(round)
+		action = state != NULL && pcm_resource_x_requester_acquire_valid_locked(round)
+			&& !pcm_resource_x_intent_stage_exhausted(&state->requester_settlement_intent.slot)
 			? RESOURCE_X_BOOTSTRAP_ROUND_WAIT : RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED;
 		goto round_step_done;
 	}
@@ -33734,6 +33744,7 @@ pcm_resource_x_acquire_read_notice_physical_valid(const ResourceXIntentSlot *slo
 	return slot->state >= RESOURCE_X_INTENT_SLOT_ARMED && slot->state <= RESOURCE_X_INTENT_SLOT_STAGED
 		&& slot->first_armed_us != 0 && slot->first_armed_us != UINT64_MAX
 		&& slot->last_attempt_us != UINT64_MAX && slot->last_send_us == 0
+		&& !pcm_resource_x_intent_stage_exhausted(slot)
 		&& (slot->last_attempt_us == 0
 			? slot->state == RESOURCE_X_INTENT_SLOT_ARMED && slot->send_episode == 0
 			: slot->last_attempt_us >= slot->first_armed_us)
@@ -36992,7 +37003,6 @@ pcm_resource_x_successor_slot_valid(struct GrdEntry *entry, ClusterPcmResourceXM
 		return index == PCM_OUT_REQUESTER_SETTLEMENT ? memcmp(slot, &empty, sizeof(empty)) == 0
 			: pcm_resource_x_s_source_intent_empty(slot);
 	if (!pcm_resource_x_acquire_read_notice_physical_valid(slot)
-		|| (slot->state == RESOURCE_X_INTENT_SLOT_ARMED && slot->send_episode == UINT64_MAX)
 		|| !pcm_resource_x_outbound_owner_valid(slot, index)
 		|| !pcm_resource_x_intent_payload_exact(slot->kind, slot->payload_bytes)
 		|| slot->body.owner_node != (uint32)cluster_node_id
