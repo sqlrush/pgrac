@@ -28,6 +28,7 @@ typedef struct ClusterTTInventoryImageKey {
 typedef struct ClusterTTInventoryColdRead {
 	ClusterTTInventoryImageKey expected;
 	uint64 sequence;
+	uint64 change_sequence; /* excludes increments that only order an unindexed leaf */
 	uint64 fd_generation; /* process-local cache installation used by this read */
 } ClusterTTInventoryColdRead;
 

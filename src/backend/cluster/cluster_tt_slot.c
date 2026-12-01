@@ -124,8 +124,8 @@ typedef struct ClusterTTSlotAllocPerSegment {
  * bank for this origin, addressed by logical segment, outside per_node. */
 typedef struct ClusterTTInventorySegment {
 	ClusterTTInventoryImageKey key;
-	/* Global sequence at writer entry, then at publication of an image or a verified absence.
-	 * An overlapping lookup can suspend coverage but cannot discard the image. */
+	/* Last writer entry, image publication, verified absence, or positive stat
+	 * before indexing. An overlapping lookup cannot displace a published image. */
 	uint64 sequence;
 	SCN recycle_horizon; /* belongs only to this staged image */
 	uint64 recycle_epoch;
@@ -163,6 +163,7 @@ StaticAssertDecl(sizeof(ClusterTTInventoryIndex) <= 1024 * 1024, "TT xid index e
 typedef struct ClusterTTInventoryBank {
 	LWLock lock;
 	uint64 sequence;
+	uint64 presence_only_steps; /* sequence increments that only order one unindexed leaf */
 	ClusterTTInventoryIndex index;
 	int64 startup_time;
 	uint64 cycle;
@@ -2013,6 +2014,38 @@ inventory_same_directory(const ClusterTTInventoryBank *bank, uint64 namespace_id
 		   && bank->directory.inode == directory->inode;
 }
 
+static void
+inventory_advance_observation(ClusterTTInventoryBank *bank)
+{
+	if (bank->sequence >= UINT64_MAX - 2)
+		bank->sequence = UINT64_MAX;
+	else
+		bank->sequence++;
+}
+
+/* A positive stat orders earlier ENOENT even before this leaf has an image.
+ * It cannot replace an active writer's sequence or erase a newer verified
+ * absence. Both of those retain their existing overlap handling. */
+static bool
+inventory_record_unindexed_file(ClusterTTInventoryBank *bank, int index, uint64 sampled,
+								bool exists, bool directory_changed)
+{
+	ClusterTTInventorySegment *segment = &bank->segments[index];
+	uint64 mask = UINT64CONST(1) << (index % 64);
+	bool removed;
+
+	if (!exists || segment->indexed_namespace != 0 || segment->writers != 0
+		|| (sampled < segment->sequence && (bank->covered[index / 64] & mask)))
+		return false;
+	Assert(!segment->staged);
+	removed = inventory_set_covered(bank, index, false);
+	inventory_advance_observation(bank);
+	segment->sequence = bank->sequence;
+	if (!removed && !directory_changed && bank->sequence != UINT64_MAX)
+		bank->presence_only_steps++;
+	return true;
+}
+
 /* Lose completeness without discarding the last verified page or absence. */
 static void
 inventory_withhold_coverage(ClusterTTInventoryBank *bank, int index)
@@ -2028,10 +2061,7 @@ inventory_withhold_coverage(ClusterTTInventoryBank *bank, int index)
 	/* Every such observation fences earlier directory lookups and cold reads,
 	 * even if coverage was already withheld. Keep the publication order of
 	 * the segment itself so a later lookup can still invalidate its image. */
-	if (bank->sequence >= UINT64_MAX - 2)
-		bank->sequence = UINT64_MAX;
-	else
-		bank->sequence++;
+	inventory_advance_observation(bank);
 }
 
 /* q predates an operation on this segment. The stat itself may be on either
@@ -2049,8 +2079,10 @@ inventory_conflicting_overlap(ClusterTTInventoryBank *bank, int index, uint64 na
 		if (lookup_verified && file->exists && file->size == segment->key.file.size
 			&& file->inode == segment->key.file.inode && file->device == segment->key.file.device)
 			return false;
-	} else if (segment->indexed_namespace == 0 && bank->covered_namespace == namespace_id
-			   && (bank->covered[index / 64] & mask)) {
+	} else if (segment->indexed_namespace == 0 && (bank->covered[index / 64] & mask)
+			   && (bank->covered_namespace == namespace_id || file->exists)) {
+		/* A late positive stat must also fence a pending scan that could
+		 * select another namespace. Keep the newer verified absence. */
 		if (missing_verified)
 			return false;
 	} else
@@ -2274,6 +2306,7 @@ cluster_tt_inventory_finish_entry(const ClusterTTInventoryScope *scope, uint32 s
 	bool covered = false;
 	bool changed = false;
 	bool can_qualify = false;
+	bool other_directory;
 
 	if (namespace_id == 0 || file == NULL)
 		return false;
@@ -2282,26 +2315,27 @@ cluster_tt_inventory_finish_entry(const ClusterTTInventoryScope *scope, uint32 s
 	if (sequence > bank->sequence || bank->sequence >= UINT64_MAX - 1
 		|| !inventory_bank_local_cycle(bank, scope->cycle))
 		goto done;
-	if (sequence < segment->sequence) {
-		bool verified = directory != NULL && inventory_same_directory(bank, namespace_id, directory);
-
-		inventory_conflicting_overlap(bank, index, namespace_id, file, verified,
-									 verified && !file->exists);
-		goto done;
-	}
 	/* A leaf can contradict an older entry even if another segment changed.
 	 * Choosing a directory or adding coverage still requires the global cut. */
 	can_qualify = sequence == bank->sequence && bank->active_writers == 0;
-	if (directory != NULL && !inventory_same_directory(bank, namespace_id, directory)) {
-		if (!can_qualify)
-			goto done;
+	other_directory = directory != NULL && !inventory_same_directory(bank, namespace_id, directory);
+	if (can_qualify && other_directory) {
 		memset(bank->covered, 0, sizeof(bank->covered));
 		memset(bank->needs_stat, 0, sizeof(bank->needs_stat));
 		bank->covered_namespace = namespace_id;
 		bank->directory = *directory;
 		changed = true;
 	}
-	if (bank->covered_namespace != namespace_id)
+	if (inventory_record_unindexed_file(bank, index, sequence, file->exists, changed))
+		goto done;
+	if (sequence < segment->sequence) {
+		bool verified = directory != NULL && !other_directory;
+
+		inventory_conflicting_overlap(bank, index, namespace_id, file, verified,
+									 verified && !file->exists);
+		goto done;
+	}
+	if (bank->covered_namespace != namespace_id || (other_directory && !can_qualify))
 		goto done;
 
 	if (segment->staged && segment->indexed_namespace == namespace_id) {
@@ -2344,6 +2378,7 @@ cluster_tt_inventory_cold_begin(const ClusterTTInventoryImageKey *key, uint64 be
 	int index;
 	bool captured = false;
 	bool file_known;
+	bool can_capture;
 
 	if (retry_lookup != NULL)
 		*retry_lookup = false;
@@ -2356,24 +2391,18 @@ cluster_tt_inventory_cold_begin(const ClusterTTInventoryImageKey *key, uint64 be
 	if (before_lookup > bank->sequence || bank->sequence >= UINT64_MAX - 1
 		|| !inventory_bank_local_cycle(bank, key->scope.cycle))
 		goto done;
-	if (before_lookup < segment->sequence) {
-		bool conflict = inventory_conflicting_overlap(bank, index, namespace_id, &key->file,
-													 file_known, false);
+	can_capture = bank->sequence == before_lookup && bank->active_writers == 0;
+	if (!inventory_record_unindexed_file(bank, index, before_lookup, key->file.exists, false)) {
+		if (before_lookup < segment->sequence) {
+			bool conflict = inventory_conflicting_overlap(bank, index, namespace_id, &key->file,
+														 file_known, false);
 
-		if (retry_lookup != NULL)
-			*retry_lookup = conflict;
-	} else {
-		/* An unrelated writer can disqualify this read, but not conceal a
-		 * change to the file we actually observed. Only an unchanged global
-		 * sequence admits I/O; invalidation only needs this segment's order. */
-		bool can_capture = bank->sequence == before_lookup && bank->active_writers == 0;
-
-		if (segment->indexed_namespace == 0) {
-			if (!file_known)
-				inventory_withhold_coverage(bank, index);
-			else if (inventory_set_covered(bank, index, false))
-				bank->sequence++;
+			if (retry_lookup != NULL)
+				*retry_lookup = conflict;
+			goto done;
 		}
+		if (segment->indexed_namespace == 0 && !file_known)
+			inventory_withhold_coverage(bank, index);
 		if (segment->staged && segment->indexed_namespace == namespace_id) {
 			/* A different inode at this address invalidates any generation.
 			 * An inconclusive lookup only applies to the requested generation. */
@@ -2386,13 +2415,12 @@ cluster_tt_inventory_cold_begin(const ClusterTTInventoryImageKey *key, uint64 be
 				bank->sequence++;
 			}
 		}
-		if (can_capture && file_known && !segment->staged) {
-			if (bank->sequence == 0)
-				bank->sequence = 1;
-			read->expected = *key;
-			read->sequence = bank->sequence;
-			captured = true;
-		}
+	}
+	if (can_capture && file_known && !segment->staged && bank->sequence < UINT64_MAX - 1) {
+		read->expected = *key;
+		read->sequence = bank->sequence;
+		read->change_sequence = bank->sequence - bank->presence_only_steps;
+		captured = true;
 	}
 done:
 	LWLockRelease(&bank->lock);
@@ -2421,7 +2449,12 @@ cluster_tt_inventory_cold_publish(ClusterTTInventoryColdRead *read,
 		return false;
 	index = inventory_segment_index(observed->segment_id);
 	LWLockAcquire(&bank->lock, LW_EXCLUSIVE);
-	if (sequence == bank->sequence && bank->sequence < UINT64_MAX - 1 && bank->active_writers == 0
+	/* An unindexed file on another segment may have been observed without
+	 * changing any coverage or image. All other global changes, and every
+	 * subsequent observation of this leaf, invalidate the detached read. */
+	if (bank->sequence < UINT64_MAX - 1 && sequence <= bank->sequence
+		&& read->change_sequence == bank->sequence - bank->presence_only_steps
+		&& sequence >= bank->segments[index].sequence && bank->active_writers == 0
 		&& !bank->segments[index].staged
 		&& inventory_bank_local_cycle(bank, observed->scope.cycle)) {
 		published

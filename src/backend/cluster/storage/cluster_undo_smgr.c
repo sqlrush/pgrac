@@ -679,6 +679,7 @@ header_named_file(const char *path, ClusterUndoSmgrRecoveryFileV1 *file)
 	if (lstat(path, &named) != 0)
 		return false;
 	if (!S_ISREG(named.st_mode) || named.st_size != UNDO_SEGMENT_SIZE_BYTES) {
+		*file = (ClusterUndoSmgrRecoveryFileV1){ .exists = true };
 		errno = ESTALE;
 		return false;
 	}
@@ -777,8 +778,10 @@ inventory_lookup_leaf(const ClusterTTInventoryScope *scope, uint32 segment_id, i
 		|| !inventory_directory_matches(path, &held))
 		return false;
 	if (fstatat(dirfd, leaf, &entry, AT_SYMLINK_NOFOLLOW) == 0) {
-		if (!S_ISREG(entry.st_mode) || entry.st_size != UNDO_SEGMENT_SIZE_BYTES)
+		if (!S_ISREG(entry.st_mode) || entry.st_size != UNDO_SEGMENT_SIZE_BYTES) {
+			*file = (ClusterUndoSmgrRecoveryFileV1){ .exists = true };
 			return false;
+		}
 		*file = (ClusterUndoSmgrRecoveryFileV1){ .exists = true,
 												 .device = entry.st_dev,
 												 .inode = entry.st_ino,
