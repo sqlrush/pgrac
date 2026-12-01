@@ -3507,7 +3507,7 @@ UT_TEST(tt_top_tx_c0_producer_derives_base_from_native_reuse)
 UT_TEST(tt_top_tx_c0_rebuilds_damaged_base_only_from_sealed_full_lifecycle)
 {
 	for (int image = 0; image < 3; image++) {
-		for (int fault = 0; fault < (image == 2 ? 4 : 3); fault++) {
+		for (int fault = 0; fault < (image == 2 ? 5 : 3); fault++) {
 			TtRedoFixture f;
 			FakeXactRecord fake;
 			PGAlignedBlock newer;
@@ -3518,11 +3518,15 @@ UT_TEST(tt_top_tx_c0_rebuilds_damaged_base_only_from_sealed_full_lifecycle)
 			ClusterColdTopTxC0ProducerResultV1 out;
 
 			tt_redo_fixture(&f, image == 0 ? 200 : 300, RF_SIDE_PLAN_RECOVERY);
-			/* Compare the same zero-checksum REUSE predecessor with and
-			 * without the retained slot 47 head. */
-			if (fault == 3)
-				((UndoSegmentHeaderData *)f.base.data)->tt_slots[47].first_undo_block
-					= (UBA)InvalidUba_init;
+			/* REUSE needs both a released head and an inactive predecessor. */
+			if (fault >= 3) {
+				UndoSegmentHeaderData *header = (UndoSegmentHeaderData *)f.base.data;
+
+				header->tt_slots[47].first_undo_block = (UBA)InvalidUba_init;
+				header->tt_slots[4].status = TT_SLOT_ABORTED;
+				if (fault == 4)
+					header->tt_slots[47].status = TT_SLOT_ABORTED;
+			}
 			UT_ASSERT(cluster_undo_segment_header_seal(f.base.data));
 			if (fault == 0)
 				((UndoSegmentHeaderData *)f.base.data)->segment_id ^= 1;
@@ -3566,9 +3570,9 @@ UT_TEST(tt_top_tx_c0_rebuilds_damaged_base_only_from_sealed_full_lifecycle)
 				tt_redo_destroy(&f);
 				continue;
 			}
-			if (fault == 2) {
-				/* Legacy zero is unverified. Neither INIT nor REUSE may erase
-				 * the retained slot 47 head missing from this cut. */
+			if (fault == 2 || fault == 3) {
+				/* A retained head or a still-active headless slot prevents
+				 * replacement of the predecessor and its inventory entry. */
 				tt_redo_refuses(&f, 0, 0);
 				UT_ASSERT(!cluster_cold_typed_tt_redo_inventory_v1(&f.typed));
 				tt_redo_destroy(&f);

@@ -2025,7 +2025,7 @@ UT_TEST(test_transaction_slot_redo_invalidates_inventory_only_on_write)
 
 UT_TEST(test_redo_segment_lifecycle_brackets_file_changes)
 {
-	enum { NEW_FILE, EXISTING, STALE, BAD_SOURCE, FILE_SYNC_ERROR, DIR_SYNC_ERROR };
+	enum { NEW_FILE, EXISTING, STALE, ACTIVE_PREDECESSOR, BAD_SOURCE, FILE_SYNC_ERROR, DIR_SYNC_ERROR };
 	static const struct {
 		uint8 opcode;
 		int condition;
@@ -2033,6 +2033,7 @@ UT_TEST(test_redo_segment_lifecycle_brackets_file_changes)
 				  { XLOG_UNDO_SEGMENT_INIT, EXISTING },
 				  { XLOG_UNDO_SEGMENT_REUSE, NEW_FILE },
 				  { XLOG_UNDO_SEGMENT_REUSE, EXISTING },
+				  { XLOG_UNDO_SEGMENT_REUSE, ACTIVE_PREDECESSOR },
 				  { XLOG_UNDO_SEGMENT_RECYCLE, EXISTING },
 				  { XLOG_UNDO_SEGMENT_RECYCLE, STALE },
 				  { XLOG_UNDO_SEGMENT_REUSE, STALE },
@@ -2044,9 +2045,9 @@ UT_TEST(test_redo_segment_lifecycle_brackets_file_changes)
 		int condition = cases[i].condition;
 		bool present = condition != NEW_FILE && condition != BAD_SOURCE;
 		bool skip = condition == STALE;
-		bool mutate = !skip && condition != BAD_SOURCE;
+		bool mutate = !skip && condition != BAD_SOURCE && condition != ACTIVE_PREDECESSOR;
 		bool refused = condition == BAD_SOURCE || condition == FILE_SYNC_ERROR
-					   || condition == DIR_SYNC_ERROR;
+					   || condition == DIR_SYNC_ERROR || condition == ACTIVE_PREDECESSOR;
 		ClusterUndoDecoded op = { .instance = 1, .segment_id = 2, .opcode = cases[i].opcode };
 		ClusterTTInventoryColdRead read = { 0 };
 		ClusterTTInventoryImageKey target_key = { 0 };
@@ -2073,12 +2074,22 @@ UT_TEST(test_redo_segment_lifecycle_brackets_file_changes)
 			= condition == BAD_SOURCE ? 9 : op.new_generation;
 		if (present) {
 			ClusterTTInventoryWrite writer = { 0 };
+			UndoSegmentHeaderData *header = (UndoSegmentHeaderData *)prior.data;
 			int fd;
 
 			initialize_inventory_segment(2, &target_key, &prior, target);
-			((UndoSegmentHeaderData *)prior.data)->segment_state = SEGMENT_COMMITTED;
-			target_key.generation.value = ((UndoSegmentHeaderData *)prior.data)->wrap_count
-				= skip ? 2 : 0;
+			header->segment_state = SEGMENT_COMMITTED;
+			if (op.opcode == XLOG_UNDO_SEGMENT_REUSE && !skip) {
+				header->segment_state = SEGMENT_RECYCLABLE;
+				if (condition == ACTIVE_PREDECESSOR)
+					header->tt_active_count = 1;
+				else {
+					header->tt_slots[0].status = TT_SLOT_COMMITTED;
+					header->tt_slots[0].commit_scn = 804;
+					header->tt_slots[0].flags = TT_SLOT_FLAG_CTRC_RELEASE_PROVEN;
+				}
+			}
+			target_key.generation.value = header->wrap_count = skip ? 2 : 0;
 			UT_ASSERT(cluster_undo_segment_header_seal(prior.data));
 			fd = open(target, O_RDWR);
 			UT_ASSERT(fd >= 0);
@@ -2116,10 +2127,19 @@ UT_TEST(test_redo_segment_lifecycle_brackets_file_changes)
 					 !mutate);
 		UT_ASSERT(cluster_tt_inventory_cold_sequence(&observed_key) != UINT64_MAX);
 		if (present) {
-			TTSlot slot;
+			TTSlot slot = { 0 };
 			uint64 sequence;
 			UT_ASSERT_EQ(cluster_tt_inventory_candidate(&target_key, 0, 701, &slot, &sequence),
-						 skip);
+						 skip || condition == ACTIVE_PREDECESSOR);
+			if (condition == ACTIVE_PREDECESSOR) {
+				int fd = open(target, O_RDONLY);
+
+				UT_ASSERT_EQ(slot.status, TT_SLOT_ACTIVE);
+				UT_ASSERT(fd >= 0);
+				UT_ASSERT_EQ(pread(fd, copy.data, BLCKSZ, 0), BLCKSZ);
+				UT_ASSERT_EQ(memcmp(copy.data, prior.data, BLCKSZ), 0);
+				UT_ASSERT_EQ(close(fd), 0);
+			}
 		}
 		if (condition == BAD_SOURCE)
 			UT_ASSERT_EQ(access(target, F_OK), -1);

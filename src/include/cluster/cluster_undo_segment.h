@@ -611,15 +611,27 @@ UndoSegmentHeader_has_legacy_slot_layout(const UndoSegmentHeaderData *hdr)
 		   && memcmp(hdr->_pad_57, legacy_reserved, sizeof(legacy_reserved)) == 0;
 }
 
-/* Checked legacy image only. A slot can retain undo in any transaction state. */
+/* Only known inactive states can belong to a segment about to be reused. */
 static inline bool
-UndoSegmentHeader_legacy_undo_heads_empty(const UndoSegmentHeaderData *hdr)
+UndoSegmentSlot_status_allows_reuse(uint8 status)
+{
+	return status == TT_SLOT_UNUSED || status == TT_SLOT_COMMITTED || status == TT_SLOT_ABORTED
+		   || status == TT_SLOT_RECYCLABLE;
+}
+
+/* A bound transaction can be active before its first undo write. */
+static inline bool
+UndoSegmentHeader_legacy_slots_allow_reuse(const UndoSegmentHeaderData *hdr)
 {
 	if (!UndoSegmentHeader_has_legacy_slot_layout(hdr))
 		return false;
-	for (unsigned i = 0; i < TT_SLOTS_PER_SEGMENT; i++)
-		if (!UBA_is_invalid(hdr->tt_slots[i].first_undo_block))
+	for (unsigned i = 0; i < TT_SLOTS_PER_SEGMENT; i++) {
+		const TTSlot *slot = &hdr->tt_slots[i];
+
+		if (!UndoSegmentSlot_status_allows_reuse(slot->status)
+			|| !UBA_is_invalid(slot->first_undo_block))
 			return false;
+	}
 	return true;
 }
 
