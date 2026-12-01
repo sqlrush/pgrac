@@ -2580,6 +2580,70 @@ UT_TEST(test_cold_inventory_repairs_an_unverified_staged_file)
 	remove_if_present(path);
 }
 
+UT_TEST(test_cold_generation_change_invalidates_replaced_inventory_file)
+{
+	ClusterTTInventoryScope *scope = &observed_key.scope;
+	ClusterUndoBlock0Generation next;
+	ClusterTTInventoryColdRead read = { 0 };
+	ClusterTTInventoryDirectory directory;
+	ClusterUndoBlock0ResolvedRoot other = inventory_root(2, 1);
+	PGAlignedBlock replacement, disk;
+	UndoSegmentHeaderDataV2 *header = (UndoSegmentHeaderDataV2 *)replacement.data;
+	uint16 count;
+	uint64 before, q;
+	unsigned reads;
+	bool captured;
+	char path[MAXPGPATH], old[MAXPGPATH];
+	int dirfd;
+
+	initialize_cold_inventory_file(path);
+	stage_test_image(&original_header);
+	dirfd = open(publication_dir, O_RDONLY | O_DIRECTORY);
+	UT_ASSERT(dirfd >= 0);
+	directory = inventory_dir_identity(dirfd);
+	stage_directory_range(dirfd, 1, 1, 256);
+	UT_ASSERT(cluster_tt_inventory_count_complete(scope, &directory, 702, 0, &count, &before));
+	UT_ASSERT_EQ(count, 0);
+	next = observed_key.generation;
+	next.value++;
+	/* A queued generation alone cannot invalidate this inode. */
+	UT_ASSERT(!cluster_undo_smgr_begin_cold_inventory(&scope->root, 1, &next, &read));
+	UT_ASSERT(cluster_tt_inventory_count_complete(scope, &directory, 701, before, &count, &q));
+	UT_ASSERT_EQ(count, 1);
+
+	UT_ASSERT(snprintf(old, sizeof(old), "%s.old", path) < (int)sizeof(old));
+	UT_ASSERT_EQ(rename(path, old), 0);
+	replacement = original_header;
+	header->wrap_count = next.value;
+	header->tt_slots[47].original_full_xid = header->tt_slots[47].xid = 702;
+	UT_ASSERT(cluster_undo_segment_header_seal(replacement.data));
+	write_segment_file(path, replacement.data, UNDO_SEGMENT_SIZE_BYTES);
+
+	reads = file_preads;
+	UT_ASSERT(!cluster_undo_smgr_begin_cold_inventory(&other, 1, &next, &read));
+	UT_ASSERT(cluster_tt_inventory_count_complete(scope, &directory, 701, before, &count, &q));
+	captured = cluster_undo_smgr_begin_cold_inventory(&scope->root, 1, &next, &read);
+	UT_ASSERT(!cluster_tt_inventory_count_complete(scope, &directory, 702, before, &count, &q));
+	UT_ASSERT(!cluster_tt_inventory_count_complete(scope, &directory, 702, 0, &count, &q));
+	UT_ASSERT(!cluster_tt_inventory_count_staged(scope, 701, &count, &q));
+	UT_ASSERT(captured);
+	UT_ASSERT_EQ(file_preads, reads);
+	UT_ASSERT(cluster_undo_smgr_read_block(scope->root.intent, 1, 1, 0, disk.data));
+	UT_ASSERT(cluster_undo_smgr_finish_cold_inventory(&read, &scope->root, &next, &disk));
+	UT_ASSERT(!cluster_tt_inventory_count_complete(scope, &directory, 702, 0, &count, &q));
+	UT_ASSERT(cluster_undo_smgr_stage_inventory_entry(&scope->root, 1, dirfd));
+	UT_ASSERT(cluster_tt_inventory_count_complete(scope, &directory, 702, 0, &count, &q));
+	UT_ASSERT_EQ(count, 1);
+	UT_ASSERT(q != before);
+	UT_ASSERT(cluster_tt_inventory_count_complete(scope, &directory, 701, q, &count, &q));
+	UT_ASSERT_EQ(count, 0);
+	UT_ASSERT_EQ(file_preads, reads + 1);
+	cluster_undo_smgr_fd_cache_reset();
+	UT_ASSERT_EQ(close(dirfd), 0);
+	remove_if_present(old);
+	remove_if_present(path);
+}
+
 UT_TEST(test_cold_retry_reads_the_replacement_segment_file)
 {
 	for (int failed_read = 0; failed_read <= 1; failed_read++) {
@@ -3181,7 +3245,7 @@ main(void)
 
 	UT_ASSERT_NOT_NULL(mkdtemp(template));
 	strlcpy(publication_dir, template, sizeof(publication_dir));
-	UT_PLAN(61);
+	UT_PLAN(62);
 	UT_RUN(test_reuse_rejection_preserves_file_and_retires_its_writer);
 	UT_RUN(test_cold_install_cannot_inherit_another_namespaces_directory_bit);
 	UT_RUN(test_complete_inventory_requires_a_matching_staged_tt40_file);
@@ -3202,6 +3266,7 @@ main(void)
 	UT_RUN(test_cold_capture_during_file_check_preserves_new_publication);
 	UT_RUN(test_cold_inventory_rechecks_the_read_sequence);
 	UT_RUN(test_cold_inventory_rechecks_the_owner_and_physical_file);
+	UT_RUN(test_cold_generation_change_invalidates_replaced_inventory_file);
 	UT_RUN(test_cold_retry_reads_the_replacement_segment_file);
 	UT_RUN(test_owner_predecessor_file_tracks_the_descriptor_that_supplied_the_page);
 	UT_RUN(test_shared_header_io_requires_named_full_segment);

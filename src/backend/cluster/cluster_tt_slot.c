@@ -2281,15 +2281,19 @@ cluster_tt_inventory_cold_begin(const ClusterTTInventoryImageKey *key, uint64 be
 	LWLockAcquire(&bank->lock, LW_EXCLUSIVE);
 	if (bank->sequence == before_lookup && inventory_bank_local_cycle(bank, key->scope.cycle)
 		&& bank->active_writers == 0 && bank->sequence < UINT64_MAX - 1) {
-		/* A queued request can outlive its generation. Only invalidate a
-		 * staged image when its own file has changed or cannot be verified. */
 		if (segment->indexed_namespace == 0 && inventory_set_covered(bank, index, false))
 			bank->sequence++;
-		if (segment->staged && inventory_same_generation(&segment->key, key)
-			&& (!file_known || segment->key.file.device != key->file.device
-				|| segment->key.file.inode != key->file.inode)) {
-			inventory_dirty_segment(bank, index);
-			bank->sequence++;
+		if (segment->staged && segment->indexed_namespace == namespace_id) {
+			/* A different inode at this address invalidates any generation.
+			 * An inconclusive lookup only applies to the requested generation. */
+			bool replaced = file_known && (segment->key.file.device != key->file.device
+										   || segment->key.file.inode != key->file.inode);
+			bool unverified = !file_known && segment->key.generation.value == key->generation.value;
+
+			if (replaced || unverified) {
+				inventory_dirty_segment(bank, index);
+				bank->sequence++;
+			}
 		}
 		if (file_known && !segment->staged) {
 			if (bank->sequence == 0)
