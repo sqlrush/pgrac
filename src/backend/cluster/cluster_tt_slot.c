@@ -2018,13 +2018,20 @@ static void
 inventory_withhold_coverage(ClusterTTInventoryBank *bank, int index)
 {
 	ClusterTTInventorySegment *segment = &bank->segments[index];
+	uint64 mask = UINT64CONST(1) << (index % 64);
 
 	if (segment->writers != 0)
 		segment->covered_write = false;
-	if (inventory_covered(bank, index)) {
-		bank->needs_stat[index / 64] |= UINT64CONST(1) << (index % 64);
+	if (bank->covered[index / 64] & mask)
+		bank->needs_stat[index / 64] |= mask;
+
+	/* Every such observation fences earlier directory lookups and cold reads,
+	 * even if coverage was already withheld. Keep the publication order of
+	 * the segment itself so a later lookup can still invalidate its image. */
+	if (bank->sequence >= UINT64_MAX - 2)
+		bank->sequence = UINT64_MAX;
+	else
 		bank->sequence++;
-	}
 }
 
 /* q predates an operation on this segment. The stat itself may be on either

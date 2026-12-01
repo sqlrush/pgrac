@@ -1869,7 +1869,7 @@ UT_TEST(test_inventory_absence_cannot_replace_an_indexed_segment)
  * writer on a different segment has already finished by the final check. */
 UT_TEST(test_cold_inventory_rechecks_the_read_sequence)
 {
-	enum { UNCHANGED, OTHER_FINISHED, OTHER_OPEN, NEWER_IMAGE, SECOND_READER };
+	enum { UNCHANGED, OTHER_FINISHED, OTHER_OPEN, NEWER_IMAGE, INCONCLUSIVE_FILE, SECOND_READER };
 	for (int scenario = UNCHANGED; scenario <= SECOND_READER; scenario++) {
 		ClusterTTInventoryColdRead read = { 0 }, second = { 0 };
 		ClusterTTInventoryWrite writer = { 0 };
@@ -1904,6 +1904,11 @@ UT_TEST(test_cold_inventory_rechecks_the_read_sequence)
 			UT_ASSERT(cluster_undo_smgr_write_inventory_header(&flush, &newer));
 			cluster_undo_smgr_finish_inventory_header(&flush, &observed_key.scope.root,
 													  &observed_key.generation, &newer);
+		} else if (scenario == INCONCLUSIVE_FILE) {
+			header_stat_error = EIO;
+			UT_ASSERT(!cluster_undo_smgr_begin_cold_inventory(&observed_key.scope.root, 1,
+															 &observed_key.generation, &second));
+			header_stat_error = 0;
 		} else if (scenario == SECOND_READER) {
 			UT_ASSERT(cluster_undo_smgr_begin_cold_inventory(&observed_key.scope.root, 1,
 															 &observed_key.generation, &second));
@@ -2805,12 +2810,24 @@ check_before_cold_retry_stat(void)
 }
 
 static void
-publish_then_replace_before_stat(void)
+replace_inventory_file(const char *path, const char *saved)
 {
-	ClusterTTInventoryFlush flush = { 0 };
 	PGAlignedBlock replacement = original_header;
 	TTSlotV2 *slot = &((UndoSegmentHeaderDataV2 *)replacement.data)->tt_slots[47];
 	struct stat st;
+
+	UT_ASSERT_EQ(rename(path, saved), 0);
+	slot->original_full_xid = slot->xid = 702;
+	UT_ASSERT(cluster_undo_segment_header_seal(replacement.data));
+	write_segment_file(path, replacement.data, UNDO_SEGMENT_SIZE_BYTES);
+	UT_ASSERT_EQ(stat(path, &st), 0);
+	UT_ASSERT(st.st_ino != observed_key.file.inode);
+}
+
+static void
+publish_then_replace_before_stat(void)
+{
+	ClusterTTInventoryFlush flush = { 0 };
 	uint64 q;
 	uint16 count;
 
@@ -2821,12 +2838,7 @@ publish_then_replace_before_stat(void)
 	UT_ASSERT(cluster_tt_inventory_count_complete(&observed_key.scope, &overlap_directory,
 												 701, 0, &count, &q));
 	UT_ASSERT_EQ(count, 1);
-	UT_ASSERT_EQ(rename(overlap_path, overlap_saved), 0);
-	slot->original_full_xid = slot->xid = 702;
-	UT_ASSERT(cluster_undo_segment_header_seal(replacement.data));
-	write_segment_file(overlap_path, replacement.data, UNDO_SEGMENT_SIZE_BYTES);
-	UT_ASSERT_EQ(stat(overlap_path, &st), 0);
-	UT_ASSERT(st.st_ino != observed_key.file.inode);
+	replace_inventory_file(overlap_path, overlap_saved);
 }
 
 static void
@@ -2889,6 +2901,115 @@ UT_TEST(test_same_segment_publish_and_replace_before_file_lookup)
 		remove_if_present(overlap_path);
 		remove_if_present(overlap_saved);
 	}
+}
+
+/* Split the real lookup from registration to interleave two readers on A.
+ * The older reader observes the replacement after the second reader has
+ * already inspected the old inode, but before it registers that result. */
+static void
+check_stale_directory_scan(bool was_covered, bool cold_lookup)
+{
+	ClusterTTInventoryScope *scope = &observed_key.scope;
+	ClusterTTInventoryDirectory directory;
+	ClusterUndoSmgrRecoveryFileV1 old = { 0 };
+	ClusterTTInventoryImageKey replacement;
+	ClusterTTInventoryColdRead read = { 0 };
+	PGAlignedBlock disk;
+	char path[MAXPGPATH], saved[MAXPGPATH];
+	TTSlot slot;
+	uint16 count;
+	uint64 before, scanned, q;
+	int dirfd;
+
+	initialize_cold_inventory_file(path);
+	UT_ASSERT(snprintf(saved, sizeof(saved), "%s.old", path) < (int)sizeof(saved));
+	dirfd = open(publication_dir, O_RDONLY | O_DIRECTORY);
+	UT_ASSERT(dirfd >= 0);
+	directory = inventory_dir_identity(dirfd);
+	stage_directory_range(dirfd, 1, 2, 256);
+	if (was_covered) {
+		UT_ASSERT(cluster_undo_smgr_read_block(scope->root.intent, 1, 1, 0, disk.data));
+		stage_test_image(&original_header);
+		UT_ASSERT(cluster_undo_smgr_stage_inventory_entry(&scope->root, 1, dirfd));
+		UT_ASSERT(cluster_tt_inventory_count_complete(scope, &directory, 701, 0, &count, &q));
+		UT_ASSERT_EQ(count, 1);
+	}
+	before = cluster_tt_inventory_address_sequence(scope, 1);
+	if (was_covered) {
+		ClusterTTInventoryFlush flush = { 0 };
+
+		flush.write.expected = observed_key;
+		UT_ASSERT(cluster_undo_smgr_write_inventory_header(&flush, &original_header));
+		UT_ASSERT(cluster_undo_smgr_finish_inventory_header(&flush, &scope->root,
+															&observed_key.generation, &original_header));
+		UT_ASSERT(cluster_tt_inventory_count_complete(scope, &directory, 701, 0, &count, &q));
+		leaf_lookup_error = EIO;
+		UT_ASSERT(!inventory_lookup_leaf(scope, 1, dirfd, &directory, &old));
+		leaf_lookup_error = 0;
+		UT_ASSERT(!cluster_tt_inventory_finish_entry(scope, 1, before, NULL, &old));
+	} else {
+		UT_ASSERT(cluster_undo_smgr_begin_cold_inventory(&scope->root, 1,
+														 &observed_key.generation, &read));
+		UT_ASSERT(cluster_undo_smgr_read_block(scope->root.intent, 1, 1, 0, disk.data));
+		UT_ASSERT(cluster_undo_smgr_finish_cold_inventory(&read, &scope->root,
+														  &observed_key.generation, &disk));
+	}
+	UT_ASSERT(!cluster_tt_inventory_count_complete(scope, &directory, 701, 0, &count, &q));
+	scanned = cluster_tt_inventory_address_sequence(scope, 1);
+	UT_ASSERT(scanned > before && scanned != UINT64_MAX);
+	UT_ASSERT(inventory_lookup_leaf(scope, 1, dirfd, &directory, &old));
+	UT_ASSERT(undo_recovery_file_same(&old, &observed_key.file));
+
+	replace_inventory_file(path, saved);
+	replacement = observed_key;
+	if (cold_lookup) {
+		bool retry;
+
+		UT_ASSERT(header_named_file(path, &replacement.file));
+		UT_ASSERT(!cluster_tt_inventory_cold_begin(&replacement, before, &read, &retry));
+		UT_ASSERT(retry);
+	} else {
+		UT_ASSERT(inventory_lookup_leaf(scope, 1, dirfd, &directory, &replacement.file));
+		UT_ASSERT(!cluster_tt_inventory_finish_entry(scope, 1, before, &directory, &replacement.file));
+	}
+	UT_ASSERT(!undo_recovery_file_same(&old, &replacement.file));
+	UT_ASSERT(!cluster_tt_inventory_finish_entry(scope, 1, scanned, &directory, &old));
+	UT_ASSERT(!cluster_tt_inventory_count_complete(scope, &directory, 702, 0, &count, &q));
+	UT_ASSERT(cluster_tt_inventory_candidate(&observed_key, 47, 701, &slot, &q));
+
+	/* A lookup sampled after the publication can still invalidate this page
+	 * even when another reader has since advanced the global sequence. */
+	UT_ASSERT(!cluster_tt_inventory_finish_entry(scope, 1, scanned, &directory, &replacement.file));
+	UT_ASSERT(!cluster_tt_inventory_candidate(&observed_key, 47, 701, &slot, &q));
+	UT_ASSERT(cluster_undo_smgr_begin_cold_inventory(&scope->root, 1, &observed_key.generation,
+													 &read));
+	UT_ASSERT(cluster_undo_smgr_read_block(scope->root.intent, 1, 1, 0, disk.data));
+	UT_ASSERT(cluster_undo_smgr_finish_cold_inventory(&read, &scope->root,
+													  &observed_key.generation, &disk));
+	UT_ASSERT(cluster_undo_smgr_stage_inventory_entry(&scope->root, 1, dirfd));
+	UT_ASSERT(cluster_tt_inventory_count_complete(scope, &directory, 702, 0, &count, &q));
+	UT_ASSERT_EQ(count, 1);
+	UT_ASSERT(cluster_tt_inventory_count_complete(scope, &directory, 701, q, &count, &q));
+	UT_ASSERT_EQ(count, 0);
+	cluster_undo_smgr_fd_cache_reset();
+	UT_ASSERT_EQ(close(dirfd), 0);
+	remove_if_present(saved);
+	remove_if_present(path);
+}
+
+UT_TEST(test_repeated_directory_conflict_rejects_inflight_coverage)
+{
+	check_stale_directory_scan(true, false);
+}
+
+UT_TEST(test_repeated_cold_conflict_rejects_inflight_coverage)
+{
+	check_stale_directory_scan(true, true);
+}
+
+UT_TEST(test_conflict_on_uncovered_staged_page_rejects_inflight_coverage)
+{
+	check_stale_directory_scan(false, false);
 }
 
 UT_TEST(test_late_directory_file_cannot_revoke_newer_verified_absence)
@@ -3677,7 +3798,7 @@ main(void)
 
 	UT_ASSERT_NOT_NULL(mkdtemp(template));
 	strlcpy(publication_dir, template, sizeof(publication_dir));
-	UT_PLAN(67);
+	UT_PLAN(70);
 	UT_RUN(test_reuse_rejection_preserves_file_and_retires_its_writer);
 	UT_RUN(test_cold_install_cannot_inherit_another_namespaces_directory_bit);
 	UT_RUN(test_complete_inventory_requires_a_matching_staged_tt40_file);
@@ -3700,6 +3821,9 @@ main(void)
 	UT_RUN(test_cold_inventory_rechecks_the_owner_and_physical_file);
 	UT_RUN(test_directory_observation_survives_another_covered_segments_write);
 	UT_RUN(test_same_segment_publish_and_replace_before_file_lookup);
+	UT_RUN(test_repeated_directory_conflict_rejects_inflight_coverage);
+	UT_RUN(test_repeated_cold_conflict_rejects_inflight_coverage);
+	UT_RUN(test_conflict_on_uncovered_staged_page_rejects_inflight_coverage);
 	UT_RUN(test_late_directory_file_cannot_revoke_newer_verified_absence);
 	UT_RUN(test_late_file_observation_preserves_newer_same_segment_publication);
 	UT_RUN(test_other_segment_write_cannot_hide_cold_file_replacement);
