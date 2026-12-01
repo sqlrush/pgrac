@@ -231,7 +231,10 @@ UT_TEST(test_actual_gc_rechecks_epoch_and_allocator_after_scur_release)
 		sample_release_hook = gc_allocator_change_after_sample;
 		gc_run(fault != 0, 0);
 		UT_ASSERT(sample_release_hook == NULL);
-		UT_ASSERT_EQ(cluster_ctrc_stat_get(CTRC_STAT_L11_RELEASE_SAMPLE), 1);
+		/* Epoch drift invalidates the sample itself; a changed allocator
+		 * binding or xid rejects it later at the slot recheck. */
+		UT_ASSERT_EQ(cluster_ctrc_stat_get(CTRC_STAT_L11_RELEASE_SAMPLE), fault != 0);
+		UT_ASSERT_EQ(native_under_current, 0);
 		UT_ASSERT_EQ(cluster_ctrc_stat_get(CTRC_STAT_L12_RECYCLE), 0);
 	}
 }

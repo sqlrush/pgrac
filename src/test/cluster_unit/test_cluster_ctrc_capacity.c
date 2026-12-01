@@ -167,7 +167,9 @@ static uint32 sample_record_segment = 1;
 static uint32 sample_current_segment = 1;
 static void (*sample_current_read_hook)(void);
 static bool sample_native_drift;
-static unsigned sample_native_calls;
+static unsigned sample_native_calls, sample_native_error_call;
+static unsigned native_before_current, native_under_current, native_after_current;
+static bool sample_root_changed;
 static TransactionId sample_native_order[64];
 static void (*sample_release_hook)(void);
 static PGAlignedBlock certificate_resident;
@@ -316,12 +318,26 @@ segment_native_is(TransactionId xid, uint8 status)
 	return false;
 }
 
+static void
+record_native_probe(void)
+{
+	if (sample_holds != sample_releases)
+		native_under_current++;
+	else if (sample_holds == 0)
+		native_before_current++;
+	else
+		native_after_current++;
+}
+
 bool
 TransactionIdDidCommit(TransactionId xid)
 {
+	record_native_probe();
 	if (sample_native_calls < lengthof(sample_native_order))
 		sample_native_order[sample_native_calls] = xid;
 	sample_native_calls++;
+	if (sample_native_calls == sample_native_error_call)
+		pg_re_throw();
 	if (history_inputs)
 		return xid >= 7001 && xid < 7001 + CLUSTER_UNDO_SEGS_PER_INSTANCE * TT_SLOTS_PER_SEGMENT;
 	if (segment_inputs) {
@@ -334,6 +350,7 @@ TransactionIdDidCommit(TransactionId xid)
 bool
 TransactionIdDidAbort(TransactionId xid)
 {
+	record_native_probe();
 	if (history_inputs)
 		return false;
 	if (segment_inputs)
@@ -344,6 +361,7 @@ TransactionIdDidAbort(TransactionId xid)
 bool
 TransactionIdIsInProgress(TransactionId xid)
 {
+	record_native_probe();
 	if (history_inputs)
 		return false;
 	if (segment_inputs)
@@ -398,7 +416,7 @@ cluster_semantic_activation_resolve_shared_undo_root_r4_terminal_census(
 	MemSet(out, 0, sizeof(*out));
 	out->intent = intent;
 	out->root_id = 37;
-	out->root_generation = 43;
+	out->root_generation = sample_root_changed ? 44 : 43;
 	if (segment_inputs) {
 		segment_root_calls++;
 		if (segment_root_drift && segment_root_calls > 1)
@@ -631,6 +649,9 @@ reset_capacity_sample(void)
 	sample_header.tt_slots[0].status = TT_SLOT_COMMITTED;
 	sample_header.tt_slots[0].commit_scn = 1000;
 	sample_commit = sample_admitted = sample_recheck = true;
+	native_before_current = native_under_current = native_after_current = 0;
+	sample_root_changed = false;
+	sample_native_error_call = 0;
 	sample_abort = sample_active = sample_native_drift = false;
 	sample_enters = sample_leaves = sample_holds = sample_releases = sample_native_calls = 0;
 	MemSet(sample_native_order, 0, sizeof(sample_native_order));
@@ -685,6 +706,105 @@ UT_TEST(test_sampler_error_releases_current_and_admission_under_optimization)
 		UT_ASSERT_EQ(sample_holds, 1);
 		UT_ASSERT_EQ(sample_holds, sample_releases);
 		UT_ASSERT_EQ(sample_enters, sample_leaves);
+	}
+	test_cluster_epoch = 13;
+}
+
+enum ReleaseProbeCase {
+	STABLE_COMMIT, STABLE_ABORT, CHANGE_OUTCOME, BECOME_ACTIVE, CHANGE_EPOCH,
+	LOSE_ADMISSION, CHANGE_ROOT
+};
+static enum ReleaseProbeCase release_probe_case;
+
+static void
+change_release_observation(void)
+{
+	switch (release_probe_case) {
+	case CHANGE_OUTCOME:
+		sample_commit = false;
+		sample_abort = true;
+		break;
+	case BECOME_ACTIVE:
+		sample_active = true;
+		break;
+	case CHANGE_EPOCH:
+		test_cluster_epoch++;
+		break;
+	case LOSE_ADMISSION:
+		sample_recheck = false;
+		break;
+	case CHANGE_ROOT:
+		sample_root_changed = true;
+		break;
+	default:
+		break;
+	}
+}
+
+UT_TEST(test_slot_release_brackets_current_with_unlocked_native_probes)
+{
+	for (release_probe_case = STABLE_COMMIT; release_probe_case <= CHANGE_ROOT;
+		 release_probe_case++) {
+		ClusterCtrcOriginCertificateSnapshot snapshot;
+		ClusterCtrcTxnKeyV1 key;
+		TTSlot *slot;
+		bool released;
+
+		test_cluster_epoch = 23;
+		key = reset_capacity_sample();
+		UT_ASSERT(ctrc_origin_certificate_snapshot_index_locked(0, &snapshot));
+		UT_ASSERT(ctrc_origin_certificate_commit_shared(&snapshot));
+		slot = &sample_header.tt_slots[0];
+		slot->flags = TT_SLOT_FLAG_CTRC_RELEASE_PROVEN;
+		if (release_probe_case == STABLE_ABORT) {
+			slot->status = TT_SLOT_ABORTED;
+			slot->commit_scn = InvalidScn;
+			sample_commit = false;
+			sample_abort = true;
+		}
+		sample_release_hook = change_release_observation;
+		released = cluster_ctrc_terminal_release_sample_exact(
+			1, 0, key.xid, key.slot_wrap, slot->status, slot->commit_scn, test_cluster_epoch);
+		UT_ASSERT_EQ(released, release_probe_case == STABLE_COMMIT
+							   || release_probe_case == STABLE_ABORT);
+		UT_ASSERT_EQ(native_before_current, 3);
+		UT_ASSERT_EQ(native_under_current, 0);
+		UT_ASSERT_EQ(native_after_current, 3);
+		UT_ASSERT_EQ(sample_holds, 1);
+		UT_ASSERT_EQ(sample_releases, 1);
+		UT_ASSERT_EQ(sample_admission_debt, 0);
+	}
+	test_cluster_epoch = 13;
+}
+
+UT_TEST(test_slot_release_probe_error_leaves_no_current_or_admission)
+{
+	test_cluster_epoch = 23;
+	for (unsigned error_call = 1; error_call <= 2; error_call++) {
+		ClusterCtrcOriginCertificateSnapshot snapshot;
+		ClusterCtrcTxnKeyV1 key = reset_capacity_sample();
+		volatile bool caught = false;
+
+		UT_ASSERT(ctrc_origin_certificate_snapshot_index_locked(0, &snapshot));
+		UT_ASSERT(ctrc_origin_certificate_commit_shared(&snapshot));
+		sample_header.tt_slots[0].flags = TT_SLOT_FLAG_CTRC_RELEASE_PROVEN;
+		sample_native_error_call = error_call;
+		PG_TRY();
+		{
+			(void)cluster_ctrc_terminal_release_sample_exact(
+				1, 0, key.xid, key.slot_wrap, TT_SLOT_COMMITTED, 1000, test_cluster_epoch);
+		}
+		PG_CATCH();
+		{
+			caught = true;
+		}
+		PG_END_TRY();
+		UT_ASSERT(caught);
+		UT_ASSERT_EQ(native_under_current, 0);
+		UT_ASSERT_EQ(sample_holds, error_call - 1);
+		UT_ASSERT_EQ(sample_holds, sample_releases);
+		UT_ASSERT_EQ(sample_enters, sample_leaves);
+		UT_ASSERT_EQ(sample_admission_debt, 0);
 	}
 	test_cluster_epoch = 13;
 }
@@ -5604,7 +5724,7 @@ int
 main(void)
 #endif
 {
-	UT_PLAN(111);
+	UT_PLAN(113);
 	UT_RUN(test_history_inventory_gc_drops_a_failed_ordinary_candidate_key);
 	UT_RUN(test_history_unknown_inventory_keeps_independent_original_gc_positive);
 	UT_RUN(test_history_unavailable_fence_preserves_actual_owner_positive);
@@ -5707,6 +5827,8 @@ main(void)
 
 	UT_RUN(test_sampler_error_releases_current_and_admission_under_optimization);
 	UT_RUN(test_actual_certificate_error_after_flush_retains_then_replays_handoff);
+	UT_RUN(test_slot_release_brackets_current_with_unlocked_native_probes);
+	UT_RUN(test_slot_release_probe_error_leaves_no_current_or_admission);
 	UT_RUN(test_handoff_exact_identity_and_all_slot_scan_never_mutate);
 	UT_RUN(test_capacity_completion_between_sample_and_origin_recheck_is_not_error);
 	UT_RUN(test_slot_reuse_waits_for_shared_certificate_handoff);

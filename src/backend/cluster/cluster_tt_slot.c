@@ -982,18 +982,19 @@ cluster_tt_slot_gc_current_pass_capacity_body(SCN horizon, uint64 expected_epoch
 		} else
 			recyclable
 				= cluster_tt_slot_recyclable(candidate.status, candidate.commit_scn, horizon);
-		if (!recyclable)
-			continue;
 
 		/*
 		 * spec-5.22e F-D2 epoch fence: re-verify the reconfig epoch before
 		 * every slot FREE.  A mid-pass epoch bump voids the folded floor's
-		 * member coverage -- stop mutating and abort the whole pass.
+		 * member coverage -- abort the pass even if the sampler rejected
+		 * this particular slot because it observed the same epoch change.
 		 */
 		if (cluster_undo_horizon_epoch_fence_tripped(expected_epoch)) {
 			fence_ok = false;
 			break;
 		}
+		if (!recyclable)
+			continue;
 
 		/* Phase 3: accept only the unchanged entry under the unchanged
 		 * binding generation.  This is the mutation point and therefore the

@@ -7060,6 +7060,18 @@ cluster_ctrc_reuse_handoff_complete(const UndoSegmentHeaderData *header, uint16 
 #endif
 }
 
+#ifndef CLUSTER_CTRC_UNIT_TEST
+static bool
+ctrc_native_terminal_matches(TransactionId xid, uint8 status)
+{
+	bool committed = TransactionIdDidCommit(xid);
+	bool aborted = TransactionIdDidAbort(xid);
+	bool active = TransactionIdIsInProgress(xid);
+
+	return !active && (status == TT_SLOT_COMMITTED ? committed && !aborted : aborted && !committed);
+}
+#endif
+
 /*
  * cluster_ctrc_terminal_release_sample_exact -- 8D-12 L11/L12.
  *
@@ -7089,12 +7101,6 @@ cluster_ctrc_terminal_release_sample_exact(uint32 segment_id, uint16 slot_offset
 	const UndoSegmentHeaderData *header;
 	TTSlot slot;
 	uint8 owner_instance;
-	bool native_commit_before;
-	bool native_abort_before;
-	bool native_progress_before;
-	bool native_commit_after;
-	bool native_abort_after;
-	bool native_progress_after;
 	bool admission_entered = false;
 	volatile bool current_active = false;
 	bool released = false;
@@ -7130,6 +7136,11 @@ cluster_ctrc_terminal_release_sample_exact(uint32 segment_id, uint16 slot_offset
 				logical.segment_id, &root))
 			goto release_sample_done;
 
+		/* The native probes can acquire CLOG or ProcArray locks. Bracket the
+		 * canonical slot copy and handoff without holding shared current. */
+		if (!ctrc_native_terminal_matches(xid, terminal_status))
+			goto release_sample_done;
+
 		step = cluster_undo_block0_current_acquire_begin_admitted(
 			&logical, CLUSTER_UNDO_BLOCK0_SCUR, cluster_ges_request_timeout_ms, &admission, &guard,
 			&failure);
@@ -7153,34 +7164,18 @@ cluster_ctrc_terminal_release_sample_exact(uint32 segment_id, uint16 slot_offset
 				   != CLUSTER_UNDO_BLOCK0_OK)
 			goto release_sample_done;
 
-		native_commit_before = TransactionIdDidCommit(xid);
-		native_abort_before = TransactionIdDidAbort(xid);
-		native_progress_before = TransactionIdIsInProgress(xid);
 		header = (const UndoSegmentHeaderData *)page.data;
 		if (header->segment_id != segment_id || header->owner_instance != owner_instance
 			|| header->wrap_count != generation.value
 			|| header->tt_slots_count != TT_SLOTS_PER_SEGMENT)
 			goto release_sample_done;
 		slot = header->tt_slots[slot_offset];
-		native_commit_after = TransactionIdDidCommit(xid);
-		native_abort_after = TransactionIdDidAbort(xid);
-		native_progress_after = TransactionIdIsInProgress(xid);
-		if (native_commit_before != native_commit_after || native_abort_before != native_abort_after
-			|| native_progress_before != native_progress_after || native_progress_after
-			|| slot.xid != xid || slot.wrap != slot_wrap || slot.status != terminal_status
+		if (slot.xid != xid || slot.wrap != slot_wrap || slot.status != terminal_status
 			|| slot.commit_scn != terminal_scn || slot.flags != TT_SLOT_FLAG_CTRC_RELEASE_PROVEN
-			|| !UBA_is_invalid(slot.first_undo_block)
-			|| (terminal_status == TT_SLOT_COMMITTED
-					? (!native_commit_after || native_abort_after)
-					: (!native_abort_after || native_commit_after)))
+			|| !UBA_is_invalid(slot.first_undo_block))
 			goto release_sample_done;
 
-		MemSet(&final_root, 0, sizeof(final_root));
-		if (!cluster_semantic_activation_resolve_shared_undo_root_r4_terminal_census(
-				&admission, CLUSTER_UNDO_PATH_RUNTIME_SHARED, logical.owner_instance,
-				logical.segment_id, &final_root)
-			|| !cluster_undo_block0_root_matches(&root, &final_root)
-			|| !cluster_semantic_activation_recheck_r4_terminal_census(&admission)
+		if (!cluster_semantic_activation_recheck_r4_terminal_census(&admission)
 			|| cluster_epoch_get_current() != expected_epoch
 			|| cluster_undo_block0_current_sample_generation(&guard, &root, &final_generation)
 				   != CLUSTER_UNDO_BLOCK0_OK
@@ -7203,6 +7198,14 @@ cluster_ctrc_terminal_release_sample_exact(uint32 segment_id, uint16 slot_offset
 			if (step != CLUSTER_UNDO_BLOCK0_CURRENT_RELEASED)
 				released = false;
 		}
+		if (released)
+			released = ctrc_native_terminal_matches(xid, terminal_status)
+					   && cluster_semantic_activation_resolve_shared_undo_root_r4_terminal_census(
+						   &admission, CLUSTER_UNDO_PATH_RUNTIME_SHARED, logical.owner_instance,
+						   logical.segment_id, &final_root)
+					   && cluster_undo_block0_root_matches(&root, &final_root)
+					   && cluster_semantic_activation_recheck_r4_terminal_census(&admission)
+					   && cluster_epoch_get_current() == expected_epoch;
 	}
 	PG_CATCH();
 	{
