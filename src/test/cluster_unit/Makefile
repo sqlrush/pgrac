@@ -2809,10 +2809,11 @@ test_cluster_storage_subtransaction: test_cluster_storage_delete_gate.inc test_c
 test_cluster_space_storage test_cluster_storage_subtransaction test_cluster_space_committed_drop test_cluster_storage_abort_writeback: %: %.c test_cluster_space_storage.c test_cluster_space_commit.inc test_cluster_space_commit_redo.inc test_cluster_space_commit_emit.inc unit_test.h test_cluster_space_catalog_product.o test_cluster_space_smgrdesc_product.o test_cluster_side_xact_xactdesc.o \
 		$(top_builddir)/src/backend/storage/page/checksum.o \
 		test_cluster_space_xlogutils_product.o \
-		test_cluster_space_storage_product.o $(CLUSTER_HW_O) \
+		test_cluster_space_storage_product.o test_cluster_space_producer_product.o $(CLUSTER_HW_O) \
 		$(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PORT_LIBS)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
-		test_cluster_space_storage_product.o test_cluster_space_catalog_product.o test_cluster_space_smgrdesc_product.o \
+		test_cluster_space_storage_product.o test_cluster_space_producer_product.o \
+		test_cluster_space_catalog_product.o test_cluster_space_smgrdesc_product.o \
 		$(top_builddir)/src/backend/storage/page/checksum.o \
 		test_cluster_space_xlogutils_product.o test_cluster_side_xact_xactdesc.o $(CLUSTER_HW_O) \
 		$(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PORT_LIBS) \
@@ -6668,9 +6669,11 @@ test_cluster_initdb_config: test_cluster_initdb_config.c unit_test.h \
 		$(CLUSTER_UNIT_PORT_LIBS) $(filter-out -lpgcommon -lpgport,$(LIBS)) -o $@
 
 test_cluster_initdb_base: test_cluster_initdb_base.c unit_test.h \
-		$(top_srcdir)/src/backend/cluster/cluster_initdb_base.c cluster_unit_port_stubs.o
+		$(top_srcdir)/src/backend/cluster/cluster_initdb_base.c test_cluster_space_producer_product.o \
+		$(top_builddir)/src/common/libpgcommon_srv.a cluster_unit_port_stubs.o
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
-		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(LDFLAGS) $(CLUSTER_UNIT_CRYPTOHASH_O) \
+		test_cluster_space_producer_product.o $(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(LDFLAGS) \
+		$(CLUSTER_UNIT_CRYPTOHASH_O) $(top_builddir)/src/common/libpgcommon_srv.a \
 		$(CLUSTER_UNIT_PORT_LIBS) $(filter-out -lpgcommon -lpgport,$(LIBS)) -o $@
 
 # Actual native checkpoint decoding, not a synthetic tail observation.

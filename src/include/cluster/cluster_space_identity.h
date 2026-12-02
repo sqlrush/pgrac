@@ -54,6 +54,9 @@ typedef enum ClusterSpaceIdentityTransition {
 } ClusterSpaceIdentityTransition;
 
 /* No I/O, allocation, authority acquisition or output mutation on failure. */
+extern bool cluster_space_identity_key_valid(const ClusterSpaceIdentityKey *key);
+extern bool cluster_space_identity_equal(const ClusterSpaceIdentity *left,
+										 const ClusterSpaceIdentity *right);
 extern bool cluster_space_identity_encode(const ClusterSpaceIdentity *identity, void *bytes,
 										  size_t length);
 extern bool cluster_space_identity_decode(const void *bytes, size_t length,

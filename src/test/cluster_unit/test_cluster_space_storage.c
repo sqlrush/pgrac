@@ -195,6 +195,7 @@ static unsigned space_readbacks;
 static bool readback_checksums;
 static int readback_fail_block, readback_corrupt_block, readback_corruption;
 static PGAlignedBlock before_space_readback[2];
+static uint64 truncate_before_tokens[2];
 static bool cold_truncate_fixture, cold_truncate_permitted, cold_vm_clear, cold_vm_stale;
 static bool cold_main_missing;
 static int cold_fork_flags;
@@ -477,10 +478,23 @@ pg_strong_random(void *bytes, size_t len)
 	return true;
 }
 
-uint64
-rf_page_mutation_token_next(void)
+SCN
+cluster_scn_current(void)
+{
+	return next_token - 1;
+}
+
+SCN
+cluster_scn_advance(void)
 {
 	return next_token++;
+}
+
+void
+cluster_scn_observe(SCN token)
+{
+	if (scn_local(token) >= next_token - 1)
+		next_token = scn_local(token) + 2;
 }
 
 bool
@@ -1206,12 +1220,15 @@ smgrdounlinkall(SMgrRelation *rels, int count, bool redo)
 	if (abort_writeback_watch)
 		UT_ASSERT_EQ(abort_writeback_calls, 1);
 	if (drop_owner) {
+		ClusterSpaceStructureChange drop;
+
+		UT_ASSERT(cluster_space_structure_wal_decode(wal_bytes, sizeof(wal_bytes), &drop));
 		UT_ASSERT_EQ(commit_decisions, 1);
 		UT_ASSERT_EQ(space_flushes, 2);
 		UT_ASSERT_EQ(space_syncs, 1);
 		UT_ASSERT_EQ(space_readbacks, 2);
 		UT_ASSERT_EQ(locked | pinned | CritSectionCount | MyProc->delayChkptFlags, 0);
-		UT_ASSERT_EQ(((PageHeader)page.data)->pd_block_scn, 18);
+		UT_ASSERT_EQ(((PageHeader)page.data)->pd_block_scn, drop.identity.result_token);
 		UT_ASSERT_EQ(PageGetLSN(page.data), UINT64_C(0x10000300));
 	}
 	unlink_calls++;
@@ -1370,6 +1387,8 @@ FlushRelationBuffers(Relation rel)
 {
 	UT_ASSERT(truncate_owner && rel == fake_relation && locked == 0);
 	UT_ASSERT_EQ(ko_calls, 1);
+	for (int i = 0; i < 2; i++)
+		truncate_before_tokens[i] = ((PageHeader)pages[i].data)->pd_block_scn;
 	relation_flushes++;
 }
 
@@ -1529,8 +1548,8 @@ smgrimmedsync(SMgrRelation rel, ForkNumber fork)
 		UT_ASSERT_EQ(CritSectionCount, 1);
 		UT_ASSERT_EQ(flush_calls, 1);
 		UT_ASSERT_EQ(MyProc->delayChkptFlags, DELAY_CHKPT_START | DELAY_CHKPT_COMPLETE);
-		UT_ASSERT_EQ(((PageHeader)pages[0].data)->pd_block_scn, 17);
-		UT_ASSERT_EQ(((PageHeader)pages[1].data)->pd_block_scn, 23);
+		for (int i = 0; i < 2; i++)
+			UT_ASSERT_EQ(((PageHeader)pages[i].data)->pd_block_scn, truncate_before_tokens[i]);
 		UT_ASSERT_EQ(fork, (ForkNumber)shrink_syncs);
 		shrink_syncs++;
 		if ((int)fork == fail_shrink_sync)
@@ -1690,6 +1709,13 @@ UT_TEST(test_real_create_binds_selected_namespace_and_wal)
 	UT_ASSERT_EQ(PageGetLSN(page.data), UINT64_C(0x10000200));
 	UT_ASSERT_EQ(((PageHeader)page.data)->pd_block_scn, 17);
 	UT_ASSERT(cluster_space_structure_wal_decode(wal_bytes, sizeof(wal_bytes), &change));
+	UT_ASSERT_EQ(change.identity.before_token | change.reservation.before_token, 0);
+	UT_ASSERT_EQ(change.identity.result_token, change.reservation.result_token);
+	UT_ASSERT_EQ(((PageHeader)pages[1].data)->pd_block_scn, change.identity.result_token);
+	UT_ASSERT_EQ(next_token, 18);
+	UT_ASSERT(!cluster_space_relation_create(locator));
+	UT_ASSERT_EQ(next_token, 18);
+	UT_ASSERT_EQ(wal_calls, 1);
 	UT_ASSERT_EQ(change.identity.result.key.database_incarnation, 2);
 	UT_ASSERT_EQ(change.identity.result.key.storage_uuid[15], 3);
 	UT_ASSERT_EQ(change.identity.result.incarnation[15], 0x45);
@@ -2589,6 +2615,31 @@ UT_TEST(test_reservation_owner_uses_exact_page_and_flushes_before_grant)
 	UT_ASSERT(!pinned && !locked);
 }
 
+UT_TEST(test_reservation_wal_and_page_follow_remote_token)
+{
+	for (unsigned i = 0; i < 2; i++) {
+		uint64 before = scn_encode(1, i == 0 ? 10 : 100);
+		ClusterSpaceIdentity identity;
+		ClusterSpaceReservation state = {0};
+		ClusterSpaceReservationChange logged;
+		HwLock lock;
+		uint32 granted = 0;
+
+		reservation_owner(&identity, &lock);
+		state.identity = identity;
+		UT_ASSERT(cluster_space_reservation_page_encode(&state, before, pages[1].data, BLCKSZ));
+		UT_ASSERT_EQ(cluster_space_reserve(&identity, &lock, 1, &granted), 0);
+		UT_ASSERT_EQ(granted, 1);
+		UT_ASSERT(cluster_space_reservation_wal_decode(wal_bytes, registered_len, &logged));
+		UT_ASSERT_EQ(logged.before_token, before);
+		UT_ASSERT_EQ(((PageHeader)pages[1].data)->pd_block_scn, logged.result_token);
+		UT_ASSERT(scn_local(logged.result_token) > scn_local(before));
+		if (i == 0)
+			UT_ASSERT_EQ(logged.result_token, 18);
+		UT_ASSERT_EQ(flush_calls, 1);
+	}
+}
+
 UT_TEST(test_reservation_owner_requires_identity_hw_and_exact_pcm_permission)
 {
 	for (int variant = 0; variant < 6; variant++) {
@@ -3045,6 +3096,66 @@ native_truncate_relation(void)
 	truncate_owner = true;
 	wal_calls = dirty_calls = flush_calls = capture_calls = 0;
 	return rel;
+}
+
+UT_TEST(test_truncate_token_covers_both_locked_pages)
+{
+	for (unsigned high = 0; high < 2; high++) {
+		Relation rel = native_truncate_relation();
+		ClusterSpaceStructureChange change;
+
+		((PageHeader)pages[high].data)->pd_block_scn = scn_encode(1, 100);
+		((PageHeader)pages[1 - high].data)->pd_block_scn = scn_encode(7, 10);
+		RelationTruncate(rel, 4);
+		UT_ASSERT(cluster_space_structure_wal_decode(wal_bytes, registered_len, &change));
+		UT_ASSERT(scn_local(change.identity.result_token) > 100);
+		UT_ASSERT_EQ(change.reservation.result_token, change.identity.result_token);
+		for (unsigned i = 0; i < 2; i++)
+			UT_ASSERT_EQ(((PageHeader)pages[i].data)->pd_block_scn, change.identity.result_token);
+		FreeFakeRelcacheEntry(rel);
+	}
+}
+
+UT_TEST(test_invalid_structure_predecessor_preserves_clock_and_pair)
+{
+	for (unsigned variant = 0; variant < 3; variant++) {
+		Relation rel = native_truncate_relation();
+		PGAlignedBlock before[2];
+		uint64 clock = next_token;
+		volatile bool caught = false;
+
+		((PageHeader)pages[0].data)->pd_block_scn = scn_encode(1, 100);
+		if (variant == 2) {
+			ClusterSpaceReservation r;
+			ClusterSpaceStructureChange birth;
+			uint64 token;
+
+			UT_ASSERT(cluster_space_structure_wal_decode(wal_bytes, sizeof(wal_bytes), &birth));
+			UT_ASSERT(cluster_space_reservation_page_decode(pages[1].data, BLCKSZ, SPACE_FORKNUM,
+				1, &birth.identity.result.key, &r, &token));
+			r.identity.incarnation[0] ^= 1;
+			UT_ASSERT(cluster_space_reservation_page_encode(&r, token, pages[1].data, BLCKSZ));
+		} else
+			((PageHeader)pages[1].data)->pd_block_scn = variant == 0 ? scn_encode(1, 0)
+				: (UINT64_C(128) << SCN_NODE_ID_SHIFT) | 5;
+		memcpy(before, pages, sizeof(before));
+		expecting_error = true;
+		PG_TRY();
+		{
+			RelationTruncate(rel, 4);
+		}
+		PG_CATCH();
+		{
+			caught = true;
+		}
+		PG_END_TRY();
+		UT_ASSERT(caught);
+		UT_ASSERT_EQ(next_token, clock);
+		UT_ASSERT_EQ(wal_calls + dirty_calls + truncate_calls, 0);
+		UT_ASSERT(memcmp(before, pages, sizeof(before)) == 0);
+		UT_ASSERT_EQ(pinned | locked | CritSectionCount, 0);
+		FreeFakeRelcacheEntry(rel);
+	}
 }
 
 UT_TEST(test_native_truncate_logs_pair_after_durable_base_before_publish)
@@ -4559,10 +4670,15 @@ UT_TEST(test_checkpoint_redo_may_begin_at_drop_commit)
 	DecodedXLogRecord decoded;
 	Relation rel = drop_replay_record(&reader, &decoded);
 
+	ClusterSpaceStructureChange drop;
+	uint64 before_replay = next_token;
+
+	UT_ASSERT(cluster_space_structure_wal_decode(wal_bytes, sizeof(wal_bytes), &drop));
 	/* CreateCheckPoint selects redo before waiting DELAY_CHKPT_START.
 	 * The preceding intent may therefore be outside restart input. */
 	UT_ASSERT(cluster_space_drop_replay_commit(&reader, 501));
-	UT_ASSERT_EQ(((PageHeader)page.data)->pd_block_scn, 18);
+	UT_ASSERT_EQ(((PageHeader)page.data)->pd_block_scn, drop.identity.result_token);
+	UT_ASSERT_EQ(next_token, before_replay);
 	UT_ASSERT(!pinned && !locked);
 	FreeFakeRelcacheEntry(rel);
 }
@@ -4729,7 +4845,7 @@ int
 main(void)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
-	UT_PLAN(94);
+	UT_PLAN(97);
 	UT_RUN(test_observed_create_captures_original_birth_without_owning_scope);
 	UT_RUN(test_observed_create_refuses_unbound_owner_before_effects);
 	UT_RUN(test_native_pending_delete_keeps_birth_before_create_scope_ends);
@@ -4788,6 +4904,7 @@ main(void)
 	UT_RUN(test_truncate_bad_reservation_cannot_change_identity_or_files);
 	UT_RUN(test_truncate_partial_restart_finishes_original_physical_owner);
 	UT_RUN(test_reservation_owner_uses_exact_page_and_flushes_before_grant);
+	UT_RUN(test_reservation_wal_and_page_follow_remote_token);
 	UT_RUN(test_reservation_owner_requires_identity_hw_and_exact_pcm_permission);
 	UT_RUN(test_extension_reservation_publishes_recovery_before_flush_or_grant);
 	UT_RUN(test_reservation_object_refusal_precedes_read_and_mutation);
@@ -4802,6 +4919,8 @@ main(void)
 	UT_RUN(test_reservation_opcode_cannot_perform_structural_init);
 	UT_RUN(test_private_owner_requires_exact_range_and_releases_hw);
 	UT_RUN(test_private_owner_releases_hw_on_wal_flush_error);
+	UT_RUN(test_truncate_token_covers_both_locked_pages);
+	UT_RUN(test_invalid_structure_predecessor_preserves_clock_and_pair);
 	UT_RUN(test_native_truncate_logs_pair_after_durable_base_before_publish);
 	UT_RUN(test_native_truncate_drains_surviving_origin_bindings_before_new_incarnation);
 	UT_RUN(test_native_truncate_failed_origin_drain_refuses_before_structural_change);

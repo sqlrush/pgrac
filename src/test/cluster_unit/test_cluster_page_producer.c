@@ -138,19 +138,28 @@ ordinary_component(uint8 block_id, uint8 before_kind, Page page, uint8 seed)
 	return component;
 }
 
-UT_TEST(test_token_next_delegates_once)
+UT_TEST(test_initial_token_requires_a_no_predecessor_kind)
 {
 	reset_allocator((SCN)901);
-	UT_ASSERT_EQ(rf_page_mutation_token_next(), UINT64_C(901));
+	UT_ASSERT_EQ(rf_page_mutation_token_initial((RfPageInitialTokenKind)0), 0);
+	UT_ASSERT_EQ(advance_calls, 0);
+	UT_ASSERT_EQ(rf_page_mutation_token_initial(RF_PAGE_TOKEN_INITDB), UINT64_C(901));
+	UT_ASSERT_EQ(observe_calls, 0);
 	UT_ASSERT_EQ(advance_calls, 1);
 }
 
-UT_TEST(test_token_observe_delegates_exact_value)
+UT_TEST(test_after_refuses_empty_or_nonadvancing_result)
 {
-	reset_allocator((SCN)1);
-	rf_page_mutation_token_observe(UINT64_C(777));
+	uint64 predecessor = scn_encode(1, 777);
+
+	reset_allocator(scn_encode(2, 777));
+	UT_ASSERT_EQ(rf_page_mutation_token_after(NULL, 1), 0);
+	UT_ASSERT_EQ(rf_page_mutation_token_after(&predecessor, 0), 0);
+	UT_ASSERT_EQ(observe_calls + advance_calls, 0);
+	UT_ASSERT_EQ(rf_page_mutation_token_after(&predecessor, 1), 0);
+	UT_ASSERT_EQ(advance_calls, 1);
 	UT_ASSERT_EQ(observe_calls, 1);
-	UT_ASSERT_EQ(observed_token, (SCN)777);
+	UT_ASSERT_EQ(observed_token, predecessor);
 }
 
 UT_TEST(test_prepare_captures_before_without_mutation)
@@ -437,8 +446,8 @@ int
 main(void)
 {
 	UT_PLAN(19);
-	UT_RUN(test_token_next_delegates_once);
-	UT_RUN(test_token_observe_delegates_exact_value);
+	UT_RUN(test_initial_token_requires_a_no_predecessor_kind);
+	UT_RUN(test_after_refuses_empty_or_nonadvancing_result);
 	UT_RUN(test_prepare_captures_before_without_mutation);
 	UT_RUN(test_exhausted_predecessor_keeps_page_and_output);
 	UT_RUN(test_reserved_origin_never_reaches_wraparound_observe);

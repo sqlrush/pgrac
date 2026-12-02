@@ -369,7 +369,9 @@ create_space(BaseCreate *create, uint32 start, BlockNumber blocks, ClusterSpaceI
 
 	structure.identity.action = CLUSTER_SPACE_WAL_CREATE;
 	structure.identity.nblocks = InvalidBlockNumber;
-	structure.identity.result_token = rf_page_mutation_token_next();
+	structure.identity.result_token = rf_page_mutation_token_initial(RF_PAGE_TOKEN_INITDB);
+	if (structure.identity.result_token == 0)
+		base_refuse("cannot allocate original SPACE creation token");
 	identity->key.system_identifier = create->context->system_identifier;
 	identity->key.database_incarnation = create->context->database_incarnation;
 	memcpy(identity->key.storage_uuid, create->context->storage_uuid, 16);
@@ -407,9 +409,15 @@ create_space(BaseCreate *create, uint32 start, BlockNumber blocks, ClusterSpaceI
 	}
 	if (blocks != 0) {
 		advance.action = CLUSTER_SPACE_RESERVATION_ADVANCE;
-		advance.before = advance.result = structure.reservation.result;
-		advance.before_token = structure.reservation.result_token;
-		advance.result_token = rf_page_mutation_token_next();
+		if (!cluster_space_reservation_page_decode(pages[1].data, BLCKSZ, SPACE_FORKNUM,
+				CLUSTER_SPACE_RESERVATION_BLOCK, &identity->key, &advance.before, &advance.before_token)
+			|| !cluster_space_identity_equal(&advance.before.identity, identity)
+			|| advance.before_token != structure.reservation.result_token)
+			base_refuse("original SPACE reservation predecessor changed");
+		advance.result = advance.before;
+		advance.result_token = rf_page_mutation_token_after(&advance.before_token, 1);
+		if (advance.result_token == 0)
+			base_refuse("cannot allocate original SPACE reservation token");
 		advance.granted = advance.result.next_block = blocks;
 		if (!cluster_space_reservation_wal_encode(&advance, bytes,
 												  CLUSTER_SPACE_RESERVATION_WAL_BYTES)

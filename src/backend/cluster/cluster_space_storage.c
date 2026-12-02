@@ -664,11 +664,19 @@ space_relation_create(RelFileLocator locator, uint64 create_serial,
 		return observed == NULL;
 	if (RecoveryInProgress()
 		|| !space_namespace_capture(locator, false, &identity->result.key, NULL,
-			observed != NULL ? &birth.namespace_source : NULL))
+			observed != NULL ? &birth.namespace_source : NULL)
+		|| !cluster_space_identity_key_valid(&identity->result.key))
 		return false;
 	identity->action = CLUSTER_SPACE_WAL_CREATE;
 	identity->nblocks = InvalidBlockNumber;
-	identity->result_token = rf_page_mutation_token_next();
+	/* This CREATE owns two absent pages. An existing fork cannot use an
+	 * initial token, even if its bytes happen to look unformatted. */
+	rel = smgropen(locator, InvalidBackendId);
+	if (smgrexists(rel, SPACE_FORKNUM))
+		return false;
+	identity->result_token = rf_page_mutation_token_initial(RF_PAGE_TOKEN_NEW_PAGE);
+	if (identity->result_token == 0)
+		return false;
 	identity->result.sequence = 1;
 	identity->result.operation = identity->result_token;
 	identity->result.state = CLUSTER_SPACE_IDENTITY_LIVE;
@@ -678,11 +686,6 @@ space_relation_create(RelFileLocator locator, uint64 create_serial,
 	change.reservation.result.identity = identity->result;
 	change.reservation.result_token = identity->result_token;
 	if (!cluster_space_structure_wal_encode(&change, bytes, sizeof(bytes)))
-		return false;
-	/* All namespace/randomness checks precede storage mutation. An existing
-	 * fork is never proof that this create owns its identity. */
-	rel = smgropen(locator, InvalidBackendId);
-	if (smgrexists(rel, SPACE_FORKNUM))
 		return false;
 	if (create_serial != 0 && !cluster_ko_create_write_begin_v3(locator, create_serial))
 		return false;
@@ -858,8 +861,8 @@ cluster_space_reserve(const ClusterSpaceIdentity *identity, const struct HwLock 
 		&& !cluster_ko_peer_current_valid_v3(&admission, expected.locator, SPACE_FORKNUM,
 											 CLUSTER_SPACE_RESERVATION_BLOCK))
 		goto done;
-	change.result_token = rf_page_mutation_token_next();
-	if (!cluster_space_reservation_wal_encode(&change, bytes, sizeof(bytes)))
+	change.result_token = rf_page_mutation_token_after(&change.before_token, 1);
+	if (change.result_token == 0 || !cluster_space_reservation_wal_encode(&change, bytes, sizeof(bytes)))
 		goto done;
 	memcpy(result.data, BufferGetPage(buffer), BLCKSZ);
 	if (cluster_space_reservation_apply(&change, &expected, result.data, BLCKSZ)
@@ -980,6 +983,7 @@ space_structure_prepare(const ClusterSpaceIdentityKey *expected, ClusterSpaceWal
 	ClusterSpaceWalChange *identity = &change.identity;
 	ClusterSpaceReservationChange *reservation = &change.reservation;
 	SMgrRelation smgr;
+	uint64 predecessors[2];
 	uint8 apply_mask;
 
 	Assert(action == CLUSTER_SPACE_WAL_TRUNCATE || action == CLUSTER_SPACE_WAL_TOMBSTONE);
@@ -1003,6 +1007,7 @@ space_structure_prepare(const ClusterSpaceIdentityKey *expected, ClusterSpaceWal
 												  expected, &reservation->before,
 												  &reservation->before_token)
 		|| identity->expected.state != CLUSTER_SPACE_IDENTITY_LIVE
+		|| !cluster_space_identity_equal(&identity->expected, &reservation->before.identity)
 		|| identity->expected.sequence == UINT64_MAX
 		|| (action == CLUSTER_SPACE_WAL_TRUNCATE && nblocks > reservation->before.next_block))
 		goto refused;
@@ -1020,7 +1025,12 @@ space_structure_prepare(const ClusterSpaceIdentityKey *expected, ClusterSpaceWal
 			goto refused;
 	} else
 		identity->result.state = CLUSTER_SPACE_IDENTITY_TOMBSTONED;
-	identity->result.operation = identity->result_token = rf_page_mutation_token_next();
+	predecessors[0] = identity->before_token;
+	predecessors[1] = reservation->before_token;
+	identity->result_token = rf_page_mutation_token_after(predecessors, lengthof(predecessors));
+	if (identity->result_token == 0)
+		goto refused;
+	identity->result.operation = identity->result_token;
 	reservation->action = action == CLUSTER_SPACE_WAL_TRUNCATE
 							  ? CLUSTER_SPACE_RESERVATION_RESET
 							  : CLUSTER_SPACE_RESERVATION_TOMBSTONE;
