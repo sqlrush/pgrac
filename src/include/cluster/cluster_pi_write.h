@@ -101,6 +101,8 @@ extern bool cluster_pcm_lock_pi_storage_matches_v1(const ClusterPcmPiStorageCutV
 /* Read/fsync/read storage under the original SPACE0 identity owner. The
  * requested version must be terminal in the sealed full-source plan.
  * No DATA write or X acquisition. Output/ERROR ownership matches DATA. */
+extern bool cluster_bufmgr_readback_pi_storage_v1(const ClusterPageDataTargetV1 *target,
+	const ClusterPcmPiStorageCutV1 *cut, ClusterWalInputsV1 *inputs, ClusterPageDataReceiptV1 **out);
 extern bool cluster_bufmgr_observe_pi_storage_v1(const ClusterPageDataTargetV1 *target,
 												 const ClusterPcmPiStorageCutV1 *cut,
 												 const RfPageOnlinePlanV1 *plan,
@@ -249,6 +251,10 @@ typedef struct ClusterPiVersionEvents {
 } ClusterPiVersionEvents;
 
 extern ClusterPiVersionEvents cluster_pcm_pi_version_events(void);
+/* Read-only check of the sealed PI body before DATA can discard a native
+ * buffer. The release owner must still revalidate its snapshot under lock. */
+extern bool cluster_pcm_local_pi_data_admissible_v1(const ClusterPcmLocalPiSnapshotV1 *local,
+													const ClusterPageDataTargetV1 *disk, bool absence_only);
 extern bool cluster_pcm_local_pi_retire_v1(const ClusterPcmLocalPiSnapshotV1 *local,
 										   const ClusterPageDataReceiptV1 *receipt,
 										   const RfPageOnlinePlanV1 *plan,

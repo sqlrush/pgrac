@@ -1351,12 +1351,59 @@ UT_TEST(test_equal_reader_requires_canonical_content_and_original_mutation)
 /* A settled holder can serve two readers without an intervening writer.
  * Use the original page and exact WAL binding for the second reader, then
  * offer that same version through the DATA receipt provider seam. */
+UT_TEST(test_equal_reader_keeps_pi_until_equal_durable_notice)
+{
+	ReplaceFixture f;
+	ResourceXSourceDrainWork work;
+	ClusterPcmResourceXMasterState before;
+	ResourceXApplyResult capture;
+	bool released;
+	int refs;
+
+	if (!replace_start(&f, true)) { UT_ASSERT(false); return; }
+	UT_ASSERT_EQ(f.old.source.finished.pcm_state, PCM_STATE_S);
+	UT_ASSERT_EQ(f.block.common.target_mode, PCM_STATE_S);
+	UT_ASSERT(f.block.common.authority_generation != f.old.source.block.common.authority_generation);
+	UT_ASSERT(f.block.common.logical_assertion.requester_node !=
+		f.old.source.block.common.logical_assertion.requester_node);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_forward_exact(&f.block, 2, 87, 61),
+		RESOURCE_X_APPLY_APPLIED);
+	if (!replace_claim(&work)) { UT_ASSERT(false); replace_end(&f); return; }
+	before = *f.old.source.m.state;
+	refs = replace_references;
+	UT_ASSERT_EQ(before.pi_carrier.pi_refs, 1);
+	UT_ASSERT_EQ(before.pi_carrier.transport_refs, 0);
+	capture = cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(&work, 7,
+		&f.prepared, f.old.source.page.data, &f.old.last, 83, 61);
+	UT_ASSERT_EQ(capture, RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(before.pi_carrier.pi_revision, f.old.source.m.state->pi_carrier.pi_revision);
+	UT_ASSERT(memcmp(&before.pi_carrier.first, &f.old.source.m.state->pi_carrier.first, sizeof(before.pi_carrier.first)) == 0);
+	UT_ASSERT(memcmp(&before.pi_carrier.last, &f.old.source.m.state->pi_carrier.last, sizeof(before.pi_carrier.last)) == 0);
+	UT_ASSERT_EQ(f.old.source.m.state->pi_carrier.pi_refs, 1);
+	UT_ASSERT_EQ(f.old.source.m.state->pi_carrier.transport_refs, 1);
+	UT_ASSERT_EQ(replace_references, refs);
+	local_pi_covered = true;
+	pi_disk_token = f.old.last.version.mutation_token;
+	released = pi_retire(&f.old, false);
+	UT_ASSERT(released);
+	UT_ASSERT_EQ(f.old.source.m.state->pi_carrier.pi_refs, 0);
+	UT_ASSERT_EQ(f.old.source.m.state->pi_carrier.transport_refs, 1);
+	printf("# successive readers %d/%d authorities %llu/%llu, page and disk %llu, capture %d, released %d, pi_refs %u, transport_refs %u\n",
+		f.old.source.block.common.logical_assertion.requester_node, work.request.logical_assertion.requester_node,
+		(unsigned long long)f.old.source.block.common.authority_generation,
+		(unsigned long long)work.request.authority_generation, (unsigned long long)pi_disk_token, capture, released,
+		f.old.source.m.state->pi_carrier.pi_refs, f.old.source.m.state->pi_carrier.transport_refs);
+	pi_disk_token = 0;
+	replace_end(&f);
+}
+
 int
 main(void)
 {
-	UT_PLAN(33);
+	UT_PLAN(34);
 	UT_RUN(test_equal_reader_requires_canonical_content_and_original_mutation);
 	UT_RUN(test_malformed_newer_page_keeps_sealed_pi_and_wal);
+	UT_RUN(test_equal_reader_keeps_pi_until_equal_durable_notice);
 	UT_RUN(test_newer_page_supersedes_quiet_pi_without_plan);
 	UT_RUN(test_equal_logical_time_preserves_quiet_pi);
 	UT_RUN(test_older_logical_time_preserves_quiet_pi);

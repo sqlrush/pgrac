@@ -13368,6 +13368,66 @@ pcm_pi_version_event(const char *event, const BufferTag *tag, SCN previous, SCN 
 				tag->forkNum, tag->blockNum, previous, current, scn_local(previous), scn_local(current), *count);
 }
 
+static bool pcm_pi_body_binding_locked(const struct GrdEntry *entry,
+	const ClusterPcmResourceXMasterState *state, ClusterPageWalBindingV1 *binding, SCN *version, PGAlignedBlock *retained_page);
+
+/* The receipt owns its target, including the version read back from DATA.
+ * Cross-incarnation disposal belongs to the independent structural owner. */
+static PcmPiVersionDecision
+pcm_pi_data_version_locked(struct GrdEntry *entry, ClusterPcmResourceXMasterState *state,
+	const ClusterPageDataTargetV1 *target, SCN *previous)
+{
+	ClusterPageWalBindingV1 binding;
+
+	if (!pcm_pi_body_binding_locked(entry, state, &binding, previous, NULL))
+		return PCM_PI_VERSION_INVALID;
+	return pcm_pi_compare_version(&binding, *previous, target);
+}
+
+bool
+cluster_pcm_local_pi_data_admissible_v1(const ClusterPcmLocalPiSnapshotV1 *local,
+	const ClusterPageDataTargetV1 *disk, bool absence_only)
+{
+	ClusterPcmLocalPiSnapshotV1 snapshot;
+	ClusterPcmResourceXMasterState *state;
+	PcmEntryAcquireResult acquired;
+	PcmEntryRef ref;
+	BufferTag tag;
+	PcmPiVersionDecision decision = PCM_PI_VERSION_INVALID;
+	SCN previous = InvalidScn;
+	bool valid;
+
+	if (!local || !disk || !cluster_shared_config || cluster_pcm_htab == NULL)
+		return false;
+	InitBufferTag(&tag, &disk->identity.locator, disk->identity.forknum, disk->identity.blockno);
+	if (!BufferTagsEqual(&tag, &local->resource))
+		return false;
+	if (!pcm_entry_ref_acquire(&tag, false, &ref, &acquired))
+		return acquired == PCM_ENTRY_ACQUIRE_NOT_FOUND && local->binding_generation == 0
+			&& local->revision == 0 && !local->first.record_start && !local->last.record_start;
+	LWLockAcquire(&ref.entry->entry_lock.lock, LW_SHARED);
+	state = pcm_resource_x_master_state_for_entry(ref.entry);
+	valid = state && pcm_local_pi_snapshot_locked(ref.entry, &snapshot)
+		&& memcmp(local, &snapshot, sizeof(snapshot)) == 0
+		&& pcm_resource_x_pi_carrier_decode_locked(ref.entry, state, NULL);
+	if (valid && absence_only) {
+		static const ClusterPageWalRefV1 empty;
+		valid = !snapshot.first.record_start && !snapshot.last.record_start
+			&& state->pi_carrier.pi_refs == 0 && state->pi_carrier.transport_refs == 0
+			&& memcmp(&state->holder_pi_first, &empty, sizeof(empty)) == 0;
+	}
+	if (valid && state->pi_carrier.pi_refs) {
+		decision = pcm_pi_data_version_locked(ref.entry, state, disk, &previous);
+		valid = decision == PCM_PI_VERSION_NEWER || decision == PCM_PI_VERSION_EQUAL;
+	}
+	LWLockRelease(&ref.entry->entry_lock.lock);
+	pcm_entry_ref_release(&ref);
+	if (decision == PCM_PI_VERSION_ORIGIN_CONFLICT)
+		pcm_pi_version_event("PI_RETIRE_ORIGIN_CONFLICT", &tag, previous, disk->version.mutation_token,
+			&pcm_pi_events.retire_not_newer);
+	return valid;
+}
+
 bool
 cluster_pcm_local_pi_retire_v1(const ClusterPcmLocalPiSnapshotV1 *local,
 							   const ClusterPageDataReceiptV1 *receipt,
@@ -13381,7 +13441,10 @@ cluster_pcm_local_pi_retire_v1(const ClusterPcmLocalPiSnapshotV1 *local,
 	PcmEntryRef ref;
 	PcmEntryAcquireResult acquired;
 	int32 ack_node;
-	bool result;
+	bool result, ordinary, releasing;
+	SCN previous = InvalidScn;
+	ClusterPageDataTargetV1 target = {0};
+	PcmPiVersionDecision decision = PCM_PI_VERSION_INVALID;
 	if (local == NULL || !cluster_shared_config || cluster_pcm_htab == NULL
 		|| !cluster_page_data_pi_ack_read_v1(ack, receipt, &ack_node) || ack_node != cluster_node_id
 		|| !cluster_page_data_covers_local_pi_v1(receipt, plan, sources, source_count, local))
@@ -13389,6 +13452,11 @@ cluster_pcm_local_pi_retire_v1(const ClusterPcmLocalPiSnapshotV1 *local,
 	if (!pcm_resource_x_pi_carrier_observe(local->resource, &carrier, &carrier_scope)
 		|| (carrier.pi_refs && !cluster_page_data_covers_local_pi_v1(
 			receipt, plan, sources, source_count, &carrier_scope)))
+		return false;
+	ordinary = cluster_pi_ordinary_version_fork(local->resource.forkNum);
+	releasing = ordinary && (carrier.pi_refs || local->first.record_start != InvalidXLogRecPtr);
+	previous = local->last.version.mutation_token;
+	if (releasing && !cluster_page_data_receipt_read_v1(receipt, &target))
 		return false;
 	if (!pcm_entry_ref_acquire(&local->resource, false, &ref, &acquired))
 		return acquired == PCM_ENTRY_ACQUIRE_NOT_FOUND && local->binding_generation == 0
@@ -13399,11 +13467,23 @@ cluster_pcm_local_pi_retire_v1(const ClusterPcmLocalPiSnapshotV1 *local,
 	result = pcm_local_pi_snapshot_locked(ref.entry, &current)
 			 && memcmp(&current, local, sizeof(current)) == 0
 			 && ref.entry->local_pi_revision < UINT64_MAX - 1
-			 && state != NULL && pcm_resource_x_pi_carrier_release_locked(ref.entry, state, &carrier);
+			 && state != NULL && memcmp(&state->pi_carrier, &carrier, sizeof(carrier)) == 0;
+	if (result && ordinary && carrier.pi_refs) {
+		decision = pcm_pi_data_version_locked(ref.entry, state, &target, &previous);
+		result = decision == PCM_PI_VERSION_NEWER || decision == PCM_PI_VERSION_EQUAL;
+	}
+	if (result)
+		result = pcm_resource_x_pi_carrier_release_locked(ref.entry, state, &carrier);
 	if (result)
 		pcm_local_pi_release_locked(ref.entry);
 	LWLockRelease(&ref.entry->entry_lock.lock);
 	pcm_entry_ref_release(&ref);
+	if (decision == PCM_PI_VERSION_ORIGIN_CONFLICT)
+		pcm_pi_version_event("PI_RETIRE_ORIGIN_CONFLICT", &local->resource, previous,
+			target.version.mutation_token, &pcm_pi_events.retire_not_newer);
+	else if (result && releasing)
+		pcm_pi_version_event("PI_RETIRE_HOLDER", &local->resource, previous,
+			target.version.mutation_token, &pcm_pi_events.retired_holder);
 	return result;
 }
 
@@ -13613,8 +13693,17 @@ cluster_pcm_local_pi_floor_v1(const ClusterWalSourceRef *source, ClusterPcmLocal
 					value.floor = scope->first.record_start;
 			} else if (pcm_local_pi_source_equal(&scope->last.source, source))
 				value.unbounded++;
-			else
+			else {
 				value.foreign++;
+				/* A replaced carrier no longer names all contributing WAL
+				 * threads. Keep the queried thread's published lower even
+				 * when neither remaining endpoint names it. */
+				if (owner && scope->revision > 1 &&
+					!(local.first.record_start != InvalidXLogRecPtr &&
+					  !pcm_local_pi_source_equal(&local.first.source, source) &&
+					  pcm_local_pi_source_equal(&local.last.source, source)))
+					value.unbounded++;
+			}
 		}
 	}
 	*out = value;
@@ -13878,8 +13967,16 @@ cluster_pcm_lock_pi_candidates_v1(uint32 *cursor, uint32 probe_budget, BufferTag
 			&& ((cluster_pcm_lock_pi_write_snapshot_v1(tag, &x)
 				 && x.binding_generation == generation)
 				|| (cluster_pcm_lock_pi_storage_snapshot_v1(tag, &s)
-					&& s.binding_generation == generation)))
+					&& s.binding_generation == generation))) {
+			/* Return one proof class per batch. Revisit the first unlike
+			 * slot on the next slice; its cut is resampled at that time. */
+			if (count != 0 && cluster_pi_ordinary_version_fork(tag.forkNum)
+				!= cluster_pi_ordinary_version_fork(tags[0].forkNum)) {
+				position--;
+				break;
+			}
 			tags[count++] = tag;
+		}
 	}
 	*cursor = position == (uint32)pcm_grd_effective ? 0 : position;
 	return count;
@@ -14556,6 +14653,20 @@ pcm_resource_x_hint_bootstrap_locked(const struct GrdEntry *entry,
 
 static bool pcm_pi_retirement_wake_pending_locked(struct GrdEntry *entry, bool removed_pi);
 
+/* Called only for a nonempty bitmap retired under the original exact cut.
+ * The same confirmed notification may be received again after the clear. */
+static void
+pcm_pi_master_retired(const BufferTag *tag, uint64 binding_generation, uint64 master_session,
+	uint32 holders)
+{
+	pcm_pi_events.retired_master++;
+	if (cluster_trace_tx_identity)
+		fprintf(stderr, "PI event=PI_RETIRE_MASTER tag=%u/%u/%u/%d/%u binding=" UINT64_FORMAT
+				" master_session=" UINT64_FORMAT " holders=%u count=" UINT64_FORMAT "\n",
+				tag->spcOid, tag->dbOid, tag->relNumber, tag->forkNum, tag->blockNum,
+				binding_generation, master_session, holders, pcm_pi_events.retired_master);
+}
+
 bool
 cluster_pcm_lock_pi_write_complete_v1(const ClusterPageDataReceiptV1 *receipt,
 									  const RfPageOnlinePlanV1 *plan,
@@ -14565,7 +14676,7 @@ cluster_pcm_lock_pi_write_complete_v1(const ClusterPageDataReceiptV1 *receipt,
 {
 	ClusterPcmPiWriteCutV1 cut, current;
 	struct GrdEntry *entry;
-	bool found, complete = false, wake_lms = false;
+	bool found, complete = false, wake_lms = false, removed = false;
 	if (holders_out != NULL)
 		*holders_out = 0;
 	/* Retained-input qualification may allocate. Finish it before any
@@ -14590,7 +14701,8 @@ cluster_pcm_lock_pi_write_complete_v1(const ClusterPageDataReceiptV1 *receipt,
 				current.pi_holders_bitmap = cut.pi_holders_bitmap;
 			if (memcmp(&cut, &current, sizeof(cut)) == 0) {
 				*holders_out = cut.pi_holders_bitmap;
-				if (pg_atomic_read_u32(&entry->pi_holders_bitmap) != 0)
+				removed = pg_atomic_read_u32(&entry->pi_holders_bitmap) != 0;
+				if (removed)
 					wake_lms = pcm_pi_retirement_wake_pending_locked(entry, true);
 				pg_atomic_write_u32(&entry->pi_holders_bitmap, 0);
 				entry->pi_watermark_lsn = InvalidXLogRecPtr;
@@ -14601,6 +14713,8 @@ cluster_pcm_lock_pi_write_complete_v1(const ClusterPageDataReceiptV1 *receipt,
 		LWLockRelease(&entry->entry_lock.lock);
 	}
 	LWLockRelease(&ClusterPcm->htab_lock.lock);
+	if (removed)
+		pcm_pi_master_retired(&cut.holder.assertion.resource, cut.binding_generation, cut.holder.master_session_incarnation, cut.pi_holders_bitmap);
 	if (wake_lms)
 		cluster_lms_wakeup(0);
 	return complete;
@@ -14631,7 +14745,7 @@ cluster_pcm_lock_pi_storage_complete_v1(const ClusterPageDataReceiptV1 *receipt,
 {
 	ClusterPcmPiStorageCutV1 cut, current;
 	struct GrdEntry *entry;
-	bool found, complete = false, wake_lms = false;
+	bool found, complete = false, wake_lms = false, removed = false;
 	if (holders_out != NULL)
 		*holders_out = 0;
 	if (holders_out == NULL || !cluster_shared_config || ClusterPcm == NULL
@@ -14652,8 +14766,8 @@ cluster_pcm_lock_pi_storage_complete_v1(const ClusterPageDataReceiptV1 *receipt,
 				current.pi_holders_bitmap = cut.pi_holders_bitmap;
 			if (memcmp(&cut, &current, sizeof(cut)) == 0) {
 				*holders_out = cut.pi_holders_bitmap;
-				wake_lms = pcm_pi_retirement_wake_pending_locked(entry,
-					pg_atomic_read_u32(&entry->pi_holders_bitmap) != 0);
+				removed = pg_atomic_read_u32(&entry->pi_holders_bitmap) != 0;
+				wake_lms = pcm_pi_retirement_wake_pending_locked(entry, removed);
 				pg_atomic_write_u32(&entry->pi_holders_bitmap, 0);
 				entry->pi_watermark_lsn = InvalidXLogRecPtr;
 				entry->pi_watermark_scn = InvalidScn;
@@ -14663,6 +14777,8 @@ cluster_pcm_lock_pi_storage_complete_v1(const ClusterPageDataReceiptV1 *receipt,
 		LWLockRelease(&entry->entry_lock.lock);
 	}
 	LWLockRelease(&ClusterPcm->htab_lock.lock);
+	if (removed)
+		pcm_pi_master_retired(&cut.resource, cut.binding_generation, cut.master_session_incarnation, cut.pi_holders_bitmap);
 	if (wake_lms)
 		cluster_lms_wakeup(0);
 	return complete;

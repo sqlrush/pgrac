@@ -338,23 +338,17 @@ wb_source_covered(const ClusterWalSourceRef *native, const ClusterWalSourceRef *
 }
 
 static bool
+wb_fact_namespace(const ClusterPiDataFactV1 *f, const ClusterWalSourceRef *peer)
+{
+	return cluster_pi_data_database_incarnation(f) == peer->claim.database_incarnation
+		&& f->binding.identity.system_identifier == peer->claim.identity.system_identifier
+		&& memcmp(f->binding.identity.storage_uuid, peer->claim.identity.storage_uuid, 16) == 0;
+}
+
+static bool
 wb_fact_valid(const ClusterPiDataFactV1 *f)
 {
-	static const ClusterPcmPiWriteCutV1 no_x;
-	static const ClusterPcmPiStorageCutV1 no_storage;
-	BufferTag tag;
-	if (f == NULL || !cluster_page_wal_binding_shape_v1(&f->binding))
-		return false;
-	if (!(cluster_pcm_pi_write_cut_valid_v1(&f->write_cut) && f->write_cut.pi_holders_bitmap != 0
-		  && memcmp(&f->storage_cut, &no_storage, sizeof(no_storage)) == 0
-		  && f->binding.flags == CLUSTER_PAGE_WAL_NATIVE_FLUSHED)
-		&& !(cluster_pcm_pi_storage_cut_valid_v1(&f->storage_cut)
-			 && f->storage_cut.pi_holders_bitmap != 0
-			 && memcmp(&f->write_cut, &no_x, sizeof(no_x)) == 0))
-		return false;
-	InitBufferTag(&tag, &f->binding.identity.locator, f->binding.identity.forknum,
-				  f->binding.identity.blockno);
-	return BufferTagsEqual(&tag, wb_tag(f));
+	return cluster_pi_data_fact_shape_v1(f);
 }
 
 static bool
@@ -375,7 +369,7 @@ wb_message_valid(const ClusterPiWritebackMessageV1 *m)
 		if (!wb_fact_valid(f) || peer == wb_master(f) || (wb_holders(f) & ((uint32)1u << peer)) == 0
 			|| wb_master(f) != wb_master(&m->facts[0])
 			|| wb_master_boot(f) != wb_master_boot(&m->facts[0])
-			|| !wb_namespace(&f->binding.source, &m->peer))
+			|| !wb_fact_namespace(f, &m->peer))
 			return false;
 		for (uint32 j = 0; j < i; j++)
 			if (BufferTagsEqual(wb_tag(f), wb_tag(&m->facts[j])))
@@ -453,6 +447,45 @@ wb_storage_decode(const uint8 *p, ClusterPcmPiStorageCutV1 *c)
 	return true;
 }
 
+/* DATA readback uses the reserved storage-cut words. The write-cut region
+ * and the original WAL claim remain zero on the wire. */
+static void
+wb_data_fact_encode(uint8 *p, const ClusterPiDataFactV1 *fact)
+{
+	pi_data_binding_encode(p, &fact->binding);
+	wb_storage_encode(p + 360, &fact->storage_cut);
+	if (cluster_pi_data_is_readback(fact)) {
+		pi_data_put(p + 360 + 56, fact->readback.database_incarnation, 8);
+		pi_data_put(p + 360 + 228, fact->readback.origin_plus_one, 4);
+	} else
+		pi_data_cut_encode(p + 232, &fact->write_cut);
+}
+
+static bool
+wb_data_fact_decode(const uint8 *p, ClusterPiDataFactV1 *fact)
+{
+	static const uint8 no_x[128];
+	const uint8 *storage = p + 360;
+	uint64 incarnation = pi_data_get(storage + 56, 8);
+
+	if (!pi_data_binding_decode(p, &fact->binding))
+		return false;
+	if (incarnation != 0) {
+		uint8 cut[232];
+
+		if (pi_data_get(storage + 184, 8) == 0 || memcmp(p + 232, no_x, sizeof(no_x)) != 0)
+			return false;
+		memcpy(cut, storage, sizeof(cut));
+		memset(cut + 56, 0, 8);
+		memset(cut + 228, 0, 4);
+		fact->readback.database_incarnation = incarnation;
+		fact->readback.origin_plus_one = pi_data_get(storage + 228, 4);
+		return wb_storage_decode(cut, &fact->storage_cut);
+	}
+	pi_data_cut_decode(p + 232, &fact->write_cut);
+	return wb_storage_decode(storage, &fact->storage_cut);
+}
+
 bool
 cluster_pi_writeback_encode_v1(const ClusterPiWritebackMessageV1 *m, uint8 *bytes, Size capacity,
 							   Size *length)
@@ -485,9 +518,7 @@ cluster_pi_writeback_encode_v1(const ClusterPiWritebackMessageV1 *m, uint8 *byte
 	for (uint32 i = 0; i < m->count; i++) {
 		uint8 *p
 			= bytes + CLUSTER_PI_WRITEBACK_HEADER_BYTES + (Size)i * CLUSTER_PI_WRITEBACK_FACT_BYTES;
-		pi_data_binding_encode(p, &m->facts[i].binding);
-		pi_data_cut_encode(p + 232, &m->facts[i].write_cut);
-		wb_storage_encode(p + 360, &m->facts[i].storage_cut);
+		wb_data_fact_encode(p, &m->facts[i]);
 	}
 	*length = n;
 	return true;
@@ -526,10 +557,8 @@ cluster_pi_writeback_decode_v1(const void *data, Size length, ClusterPiWriteback
 	for (uint32 i = 0; i < m.count; i++) {
 		const uint8 *p
 			= bytes + CLUSTER_PI_WRITEBACK_HEADER_BYTES + (Size)i * CLUSTER_PI_WRITEBACK_FACT_BYTES;
-		if (!pi_data_binding_decode(p, &m.facts[i].binding)
-			|| !wb_storage_decode(p + 360, &m.facts[i].storage_cut))
+		if (!wb_data_fact_decode(p, &m.facts[i]))
 			return false;
-		pi_data_cut_decode(p + 232, &m.facts[i].write_cut);
 	}
 	if (!wb_message_valid(&m))
 		return false;
@@ -657,7 +686,7 @@ wb_v2_message_valid(const ClusterPiWritebackMessageV2 *m)
 				|| s->ko.peer_boot != m->peer.claim.identity.origin_owner_incarnation
 				|| s->ko.origin_node != first->ko.origin_node
 				|| s->ko.origin_boot != first->ko.origin_boot
-				|| !wb_namespace(&f->binding.source, &m->peer))
+				|| !wb_fact_namespace(f, &m->peer))
 				return false;
 			/* A relation offer has no page/master authority. Do not pass it
 			 * through the page-holder tests or accept duplicate relations as
@@ -692,7 +721,7 @@ wb_v2_message_valid(const ClusterPiWritebackMessageV2 *m)
 		if (peer == wb_master(f) || (wb_holders(f) & ((uint32)1u << peer)) == 0
 			|| wb_master(f) != wb_master(wb_v2_page(&m->facts[0]))
 			|| wb_master_boot(f) != wb_master_boot(wb_v2_page(&m->facts[0]))
-			|| !wb_namespace(&f->binding.source, &m->peer))
+			|| !wb_fact_namespace(f, &m->peer))
 			return false;
 		for (uint32 j = 0; j < i; j++)
 			if (BufferTagsEqual(wb_tag(f), wb_tag(wb_v2_page(&m->facts[j]))))
@@ -708,9 +737,7 @@ wb_v2_fact_encode(uint8 *p, const ClusterPiWritebackFactV2 *fact)
 	pi_data_put(p, fact->kind, 2);
 	pi_data_put(p + 4, wb_v2_fact_bytes(fact), 4);
 	if (fact->kind == CLUSTER_PI_WRITEBACK_DATA_V2) {
-		pi_data_binding_encode(p + 8, &f->binding);
-		pi_data_cut_encode(p + 240, &f->write_cut);
-		wb_storage_encode(p + 368, &f->storage_cut);
+		wb_data_fact_encode(p + 8, f);
 	} else {
 		const ClusterPiStructuralFactV2 *s = &fact->proof.structural;
 		pi_data_put(p + 8, s->durability_flags, 4);
@@ -801,10 +828,8 @@ cluster_pi_writeback_decode_v2(const void *data, Size length, ClusterPiWriteback
 			return false;
 		if (fact->kind == CLUSTER_PI_WRITEBACK_DATA_V2) {
 			ClusterPiDataFactV1 *f = &fact->proof.data;
-			if (!pi_data_binding_decode(p + 8, &f->binding)
-				|| !wb_storage_decode(p + 368, &f->storage_cut))
+			if (!wb_data_fact_decode(p + 8, f))
 				return false;
-			pi_data_cut_decode(p + 240, &f->write_cut);
 		} else {
 			ClusterPiStructuralFactV2 *s = &fact->proof.structural;
 			ClusterPiDataFactV1 *f = &s->terminal;
@@ -1050,7 +1075,7 @@ wb_fact_current(const ClusterPiDataFactV1 *f, const ClusterWalSourceRef *peer, u
 		   && cluster_wal_thread_current_v2_ref(&local)
 		   && local.claim.identity.origin_node_id == cluster_node_id
 		   && local.claim.identity.origin_owner_incarnation == (master ? owner_boot : boot)
-		   && wb_namespace(&local, peer) && wb_namespace(&f->binding.source, peer)
+		   && wb_namespace(&local, peer) && wb_fact_namespace(f, peer)
 		   && (master || wb_source_covered(&local, peer));
 }
 
@@ -1880,6 +1905,24 @@ wb_plan_sources(const ClusterThreadRecoveryFabricPlanV1 *fabric, ClusterWalSourc
 	return true;
 }
 
+/* DATA uses only the authenticated retained-source identities. No record
+ * census, live WAL endpoint or PAGE replay plan is needed to compare SCNs. */
+static bool
+wb_input_sources(ClusterWalInputsV1 *inputs, ClusterWalSourceRef *sources, uint32 *count)
+{
+	*count = cluster_wal_inputs_count_v1(inputs);
+	if (*count == 0 || *count > CLUSTER_WAL_INPUTS_MAX)
+		return false;
+	for (uint32 i = 0; i < *count; i++) {
+		const ClusterWalInputV1 *item = cluster_wal_inputs_at_v1(inputs, i);
+
+		if (item == NULL)
+			return false;
+		sources[i] = item->source;
+	}
+	return true;
+}
+
 static void
 wb_server_finish(const void *reply)
 {
@@ -2321,6 +2364,7 @@ wb_process_remote_notice(void)
 	const RfPageOnlinePlanV1 *page;
 	uint64 records, epoch;
 	uint32 count, request_count;
+	bool needs_plan = false, has_ordinary = false;
 	bool v2 = wb_notice->version == 2;
 	ClusterControlRootResult result;
 	RfPageProofDetailV1 detail;
@@ -2356,22 +2400,37 @@ wb_process_remote_notice(void)
 		goto wait;
 	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 		goto invalid;
-	if (wb_notice->plan == NULL) {
+	for (uint32 i = 0; i < request_count; i++) {
+		if ((v2 && request_v2.facts[i].kind != CLUSTER_PI_WRITEBACK_DATA_V2)
+			|| !cluster_pi_ordinary_version_fork(wb_tag(v2 ? wb_v2_page(&request_v2.facts[i])
+															: &request.facts[i])->forkNum))
+			needs_plan = true;
+		else
+			has_ordinary = true;
+	}
+	if (needs_plan && wb_notice->plan == NULL) {
 		result = cluster_wal_inputs_contributions_v1(wb_notice->inputs, true, &wb_notice->plan,
 													 &records, &detail);
 		wb_plan_rejected(result, detail,
 						 wb_tag(v2 ? wb_v2_page(&request_v2.facts[0]) : &request.facts[0]),
 						 peer->claim.identity.origin_node_id, epoch,
 						 peer->claim.identity.origin_owner_incarnation);
-		if (result == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT)
+		/* A mixed notice permits an ordered partial ACK. A missing
+		 * structural plan cannot invalidate independently certified DATA. */
+		if (result == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT && !has_ordinary)
 			goto wait;
-		if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+		if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY
+			&& !(has_ordinary && wb_notice->plan == NULL
+				 && (result == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT
+					 || result == CLUSTER_CONTROL_ROOT_RANGE_INVALID)))
 			goto invalid;
 	}
-	if (!wb_notice_current() || !wb_plan_sources(wb_notice->plan, sources, &count)
+	if (!wb_notice_current()
+		|| !(wb_notice->plan != NULL ? wb_plan_sources(wb_notice->plan, sources, &count)
+						: wb_input_sources(wb_notice->inputs, sources, &count))
 		|| cluster_wal_inputs_revalidate_v1(wb_notice->inputs) != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 		goto invalid;
-	page = cluster_thread_recovery_fabric_page_plan_v1(wb_notice->plan);
+	page = wb_notice->plan != NULL ? cluster_thread_recovery_fabric_page_plan_v1(wb_notice->plan) : NULL;
 	if (v2) {
 		reply_v2 = request_v2;
 		reply_v2.verb = CLUSTER_PI_WRITEBACK_ACK;
@@ -2409,16 +2468,20 @@ wb_process_remote_notice(void)
 			goto invalid;
 		if (v2 && request_v2.facts[i].kind == CLUSTER_PI_WRITEBACK_STRUCTURAL_V2)
 			valid
-				= cluster_page_structural_from_notice_v2(wb_notice, i, wb_notice->plan, &structural)
+				= wb_notice->plan != NULL
+				  && cluster_page_structural_from_notice_v2(wb_notice, i, wb_notice->plan, &structural)
 				  && cluster_bufmgr_ack_pi_at_structure_v2(structural, wb_notice->inputs,
 														   &structural_ack)
 				  && cluster_page_structural_pi_ack_export_v2(structural_ack, structural, &native);
-		else
+		else {
+			bool ordinary = cluster_pi_ordinary_version_fork(wb_tag(fact)->forkNum);
+
 			valid = cluster_page_data_from_notice_v1(wb_notice, i, &receipt)
-					&& cluster_page_data_bind_plan_v1(receipt, wb_notice->plan)
-					&& cluster_bufmgr_ack_pi_at_data_v1(receipt, page, sources, count,
+					&& (ordinary || cluster_page_data_bind_plan_v1(receipt, wb_notice->plan))
+					&& cluster_bufmgr_ack_pi_at_data_v1(receipt, ordinary ? NULL : page, sources, count,
 														wb_notice->inputs, &ack)
 					&& cluster_page_data_pi_ack_export_v1(ack, receipt, &native);
+		}
 		valid = valid && native.epoch == epoch && native.startup_first_lsn == 0
 				&& wb_source_covered(&native.ref, peer)
 				&& (accepted == 0 || memcmp(&native.ref, accepted_peer, sizeof(native.ref)) == 0);
@@ -2731,6 +2794,9 @@ wb_batch_storage(uint32 index, const RfPageOnlinePlanV1 *page)
 	target.identity.locator = BufTagGetRelFileLocator(tag);
 	target.identity.forknum = tag->forkNum;
 	target.identity.blockno = tag->blockNum;
+	if (page == NULL && cluster_pi_ordinary_version_fork(tag->forkNum))
+		return cluster_bufmgr_readback_pi_storage_v1(&target, &wb_batch->storage_cuts[index],
+			wb_batch->inputs, &wb_batch->receipts[index]);
 	if (!rf_page_online_plan_find_target_v1(page, &target.identity, &view))
 		return false;
 	target.version = view.expected_result;
@@ -2956,28 +3022,38 @@ cluster_pi_writeback_checkpointer_tick_v1(void)
 		wb_batch->structure_handled = result == CLUSTER_CONTROL_ROOT_OK_PRIMARY;
 		goto done;
 	}
-	if (wb_batch->plan == NULL) {
+	if (wb_batch->source_count == 0) {
+		bool needs_plan = false;
 		uint64 records;
 		RfPageProofDetailV1 detail;
-		result = cluster_wal_inputs_contributions_v1(wb_batch->inputs, true, &wb_batch->plan,
-													 &records, &detail);
-		wb_plan_rejected(result, detail, &wb_batch->tags[0], cluster_node_id, wb_batch->epoch,
-						 wb_batch->local.claim.identity.origin_owner_incarnation);
-		if (result == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT)
-			goto wait;
-		if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY
-			|| !wb_plan_sources(wb_batch->plan, wb_batch->sources, &wb_batch->source_count))
+		for (uint32 i = 0; i < wb_batch->count; i++)
+			if (!cluster_pi_ordinary_version_fork(wb_batch->tags[i].forkNum))
+				needs_plan = true;
+		if (needs_plan) {
+			result = cluster_wal_inputs_contributions_v1(wb_batch->inputs, true, &wb_batch->plan,
+														 &records, &detail);
+			wb_plan_rejected(result, detail, &wb_batch->tags[0], cluster_node_id, wb_batch->epoch,
+							 wb_batch->local.claim.identity.origin_owner_incarnation);
+			if (result == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT)
+				goto wait;
+			if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+				goto done;
+		}
+		if (!(needs_plan ? wb_plan_sources(wb_batch->plan, wb_batch->sources, &wb_batch->source_count)
+						 : wb_input_sources(wb_batch->inputs, wb_batch->sources, &wb_batch->source_count)))
 			goto done;
-		page = cluster_thread_recovery_fabric_page_plan_v1(wb_batch->plan);
 		for (uint32 i = 0; i < wb_batch->count; i++) {
 			ClusterPcmPiWriteCutV1 x;
 			ClusterPcmPiStorageCutV1 s;
+			bool ordinary = cluster_pi_ordinary_version_fork(wb_batch->tags[i].forkNum);
+
+			page = ordinary ? NULL : cluster_thread_recovery_fabric_page_plan_v1(wb_batch->plan);
 			if (wb_batch->storage_cuts[i].binding_generation != 0)
 				(void)wb_batch_storage(i, page);
 			AbsorbSyncRequests();
 			wb_batch->qualified[i]
 				= wb_batch->receipts[i] != NULL
-				  && cluster_page_data_bind_plan_v1(wb_batch->receipts[i], wb_batch->plan)
+				  && (ordinary || cluster_page_data_bind_plan_v1(wb_batch->receipts[i], wb_batch->plan))
 				  && (cluster_page_data_pi_proof_v1(wb_batch->receipts[i], page, wb_batch->sources,
 													wb_batch->source_count, &x)
 					  || cluster_page_data_pi_storage_proof_v1(wb_batch->receipts[i], page,
@@ -2989,7 +3065,6 @@ cluster_pi_writeback_checkpointer_tick_v1(void)
 							wb_batch->local.claim.identity.origin_owner_incarnation);
 		}
 	}
-	page = cluster_thread_recovery_fabric_page_plan_v1(wb_batch->plan);
 	if (!wb_batch_current()
 		|| cluster_wal_inputs_revalidate_v1(wb_batch->inputs) != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 		goto done;
@@ -3013,6 +3088,8 @@ cluster_pi_writeback_checkpointer_tick_v1(void)
 			if (node == cluster_node_id) {
 				for (uint32 j = 0; j < wb_batch->group_count; j++) {
 					uint32 i = wb_batch->group_indices[j], n = wb_batch->ack_count[i];
+					page = cluster_pi_ordinary_version_fork(wb_batch->tags[i].forkNum) ? NULL
+						: cluster_thread_recovery_fabric_page_plan_v1(wb_batch->plan);
 					if (n >= RESOURCE_X_PROTOCOL_NODE_LIMIT
 						|| !cluster_bufmgr_ack_pi_at_data_v1(
 							wb_batch->receipts[i], page, wb_batch->sources, wb_batch->source_count,
@@ -3030,6 +3107,8 @@ cluster_pi_writeback_checkpointer_tick_v1(void)
 			if (!wb_batch_peer(node, &peer)) {
 				for (uint32 j = 0; j < wb_batch->group_count; j++) {
 					uint32 i = wb_batch->group_indices[j], n = wb_batch->ack_count[i];
+					page = cluster_pi_ordinary_version_fork(wb_batch->tags[i].forkNum) ? NULL
+						: cluster_thread_recovery_fabric_page_plan_v1(wb_batch->plan);
 					if (n >= RESOURCE_X_PROTOCOL_NODE_LIMIT
 						|| !cluster_bufmgr_ack_recovered_pi_at_data_v1(
 							wb_batch->receipts[i], page, wb_batch->sources, wb_batch->source_count,
@@ -3077,6 +3156,8 @@ cluster_pi_writeback_checkpointer_tick_v1(void)
 	for (uint32 i = 0; i < wb_batch->count; i++) {
 		uint32 holders;
 		bool completed;
+		page = cluster_pi_ordinary_version_fork(wb_batch->tags[i].forkNum) ? NULL
+						: cluster_thread_recovery_fabric_page_plan_v1(wb_batch->plan);
 		if (!wb_batch->qualified[i])
 			continue;
 		if (wb_batch->write_cuts[i].binding_generation != 0)

@@ -157,6 +157,8 @@ static ClusterPcmPiWriteCutV1 pi_receipt_cut;
 static ClusterPcmPiWriteCutV1 pi_ack_cut;
 static ClusterPcmPiStorageCutV1 pi_storage_receipt_cut, pi_storage_ack_cut;
 static bool pi_receipt_valid;
+static SCN pi_disk_token;
+static ClusterPageDataTargetV1 pi_disk_target;
 static bool pi_storage_receipt_valid;
 static char pi_receipt_fixture;
 static char pi_ack_fixtures[3];
@@ -365,6 +367,14 @@ cluster_wal_thread_current_v2_ref(ClusterWalSourceRef *out)
 	return true;
 }
 bool
+cluster_page_data_receipt_read_v1(const ClusterPageDataReceiptV1 *receipt, ClusterPageDataTargetV1 *target)
+{
+	if ((const void *)receipt != &pi_receipt_fixture || !pi_receipt_valid)
+		return false;
+	*target = pi_disk_target;
+	return true;
+}
+bool
 cluster_page_data_covers_local_pi_v1(const ClusterPageDataReceiptV1 *receipt,
 									 const RfPageOnlinePlanV1 *plan,
 									 const ClusterWalSourceRef *sources, uint32 source_count,
@@ -372,6 +382,12 @@ cluster_page_data_covers_local_pi_v1(const ClusterPageDataReceiptV1 *receipt,
 {
 	/* The actual sealed-plan/physical receipt owner is exercised separately
 	 * in test_cluster_page_data. This fixture never constructs DATA proof. */
+	if (local->last.record_start != InvalidXLogRecPtr) {
+		pi_disk_target.identity = local->last.identity;
+		pi_disk_target.database_incarnation = local->last.source.claim.database_incarnation;
+		pi_disk_target.version = local->last.version;
+		pi_disk_target.version.mutation_token = pi_disk_token ? pi_disk_token : scn_encode(0, 100000);
+	}
 	return local_pi_covered && (const void *)receipt == &pi_receipt_fixture
 		&& (local_pi_coverage_filter == NULL || local_pi_coverage_filter(local));
 }
@@ -11496,20 +11512,11 @@ UT_TEST(test_resource_x_adapter_head_rebinds_only_before_assert)
 }
 
 static void
-setup_pi_write_master_with_holders(BufferTag tag, uint32 holders)
+add_pi_write_master_with_holders(BufferTag tag, uint32 holders)
 {
 	ResourceXDecodedFrame assertion, settlement;
 	ResourceXDurableProof durable = { 0 };
 	ResourceXMasterSnapshot snapshot;
-	reset_fake_pcm_runtime(4);
-	cluster_node_id = 0;
-	cluster_shared_config = true;
-	pi_receipt_valid = false;
-	pi_storage_receipt_valid = false;
-	pi_ack_available = 7;
-	pi_ack_imported = 6; /* Explicit successful remote-import boundary. */
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
-				 RESOURCE_X_APPLY_APPLIED);
 	assertion = make_resource_x_master_frame(RESOURCE_X_WIRE_ASSERT_X, tag, 2, 2);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_exact(&assertion, 2, &snapshot),
 				 RESOURCE_X_APPLY_APPLIED);
@@ -11558,6 +11565,21 @@ setup_pi_write_master_with_holders(BufferTag tag, uint32 holders)
 			cluster_pcm_lock_pi_holder_note(tag, node);
 	UT_ASSERT_EQ(cluster_pcm_lock_pi_write_snapshot_v1(tag, &pi_receipt_cut), holders != 0);
 	pi_ack_cut = pi_receipt_cut;
+}
+
+static void
+setup_pi_write_master_with_holders(BufferTag tag, uint32 holders)
+{
+	reset_fake_pcm_runtime(4);
+	cluster_node_id = 0;
+	cluster_shared_config = true;
+	pi_receipt_valid = false;
+	pi_storage_receipt_valid = false;
+	pi_ack_available = 7;
+	pi_ack_imported = 6; /* Explicit successful remote-import boundary. */
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+				 RESOURCE_X_APPLY_APPLIED);
+	add_pi_write_master_with_holders(tag, holders);
 }
 
 /* Build a valid local SETTLED directory record, then release its physical
@@ -12108,6 +12130,7 @@ UT_TEST(test_pi_storage_completion_is_exact_and_idempotent)
 			BufferTag tag = make_tag(6520 + mode);
 			struct StopPcmEntryLayout *entry, expected;
 			uint32 holders;
+			ClusterPiVersionEvents events = cluster_pcm_pi_version_events();
 			setup_pi_write_master(tag);
 			release_pi_write_master(tag, mode != 0);
 			UT_ASSERT(cluster_pcm_lock_pi_storage_snapshot_v1(tag, &pi_storage_receipt_cut));
@@ -12139,6 +12162,7 @@ UT_TEST(test_pi_storage_completion_is_exact_and_idempotent)
 																  NULL, 0, pi_acks, 3, &holders));
 				UT_ASSERT_EQ(holders, 7);
 			}
+			UT_ASSERT_EQ(cluster_pcm_pi_version_events().retired_master, events.retired_master + (race == 0));
 			UT_ASSERT_EQ(memcmp(entry, &expected, sizeof(expected)), 0);
 			if (race == 6)
 				ut_master_session--;
@@ -12160,6 +12184,40 @@ UT_TEST(test_pi_write_master_requires_physical_confirmation)
 													 NULL, 0, &holders));
 	UT_ASSERT_EQ(holders, 0);
 	UT_ASSERT_EQ(memcmp(entry, &before, sizeof(before)), 0);
+	cluster_shared_config = false;
+}
+
+UT_TEST(test_pi_candidate_scan_separates_data_from_space_without_skipping)
+{
+	BufferTag expected[3] = {make_tag(6591), make_tag(6592), make_tag(6593)};
+	BufferTag batch[4];
+	bool seen[3] = {false};
+	uint32 cursor = 0, total = 0;
+
+	expected[1].forkNum = SPACE_FORKNUM;
+	expected[1].blockNum = 1;
+	expected[2].forkNum = VISIBILITYMAP_FORKNUM;
+	setup_pi_write_master_with_holders(expected[0], 3);
+	add_pi_write_master_with_holders(expected[1], 3);
+	add_pi_write_master_with_holders(expected[2], 3);
+	for (unsigned slice = 0; slice < 4; slice++) {
+		uint32 count = cluster_pcm_lock_pi_candidates_v1(&cursor, 4, batch, lengthof(batch));
+		for (uint32 i = 0; i < count; i++) {
+			UT_ASSERT_EQ(batch[i].forkNum == SPACE_FORKNUM, batch[0].forkNum == SPACE_FORKNUM);
+			for (unsigned j = 0; j < lengthof(expected); j++) {
+				if (BufferTagsEqual(&batch[i], &expected[j])) {
+					UT_ASSERT(!seen[j]);
+					seen[j] = true;
+				}
+			}
+		}
+		total += count;
+		if (cursor == 0)
+			break;
+	}
+	UT_ASSERT_EQ(cursor, 0);
+	UT_ASSERT_EQ(total, 3);
+	UT_ASSERT(seen[0] && seen[1] && seen[2]);
 	cluster_shared_config = false;
 }
 
@@ -24154,6 +24212,7 @@ UT_TEST(test_local_pi_retirement_requires_exact_responsibility_and_physical_ack)
 	ClusterPageWalBindingV1 b = local_pi_setup(tag);
 	ClusterPcmLocalPiSnapshotV1 before = { 0 }, current = { 0 }, empty = { 0 };
 	const ClusterPageDataReceiptV1 *receipt = (const void *)&pi_receipt_fixture;
+	uint64 released_before = cluster_pcm_pi_version_events().retired_holder;
 	UT_ASSERT(cluster_pcm_local_pi_record_v1(tag, &b));
 	UT_ASSERT(cluster_pcm_local_pi_snapshot_v1(tag, &before));
 	pi_receipt_valid = true;
@@ -24176,6 +24235,9 @@ UT_TEST(test_local_pi_retirement_requires_exact_responsibility_and_physical_ack)
 	UT_ASSERT_EQ(empty.first.record_start, 0);
 	UT_ASSERT_EQ(empty.last.record_start, 0);
 	UT_ASSERT(empty.revision > current.revision);
+	UT_ASSERT_EQ(cluster_pcm_pi_version_events().retired_holder, released_before + 1);
+	UT_ASSERT(cluster_pcm_local_pi_retire_v1(&empty, receipt, NULL, NULL, 0, pi_acks[0]));
+	UT_ASSERT_EQ(cluster_pcm_pi_version_events().retired_holder, released_before + 1);
 	UT_ASSERT(cluster_pcm_local_pi_record_v1(tag, &b));
 	UT_ASSERT(!cluster_pcm_local_pi_retire_v1(&current, receipt, NULL, NULL, 0, pi_acks[0]));
 	local_pi_writer_ready = false;
@@ -26739,7 +26801,7 @@ int
 main(void)
 {
 	setvbuf(stdout, NULL, _IOLBF, 0);
-	UT_PLAN(412);
+	UT_PLAN(413);
 	/* Observe the actual startup state before any runtime fixture overrides
 	 * the postmaster GUC or initializes shared PCM state and counters. */
 	UT_RUN(test_pcm_grd_max_entries_default_is_minus_one);
@@ -26920,6 +26982,7 @@ main(void)
 	UT_RUN(test_resource_x_settled_retirement_tombstone_replays_and_frees_live_slot);
 	UT_RUN(test_pi_write_master_exact_retirement);
 	UT_RUN(test_pi_write_master_requires_physical_confirmation);
+	UT_RUN(test_pi_candidate_scan_separates_data_from_space_without_skipping);
 	UT_RUN(test_pi_master_rejects_unqualified_foreign_ack_and_scans_bounded);
 	UT_RUN(test_pi_completion_requires_entire_unique_confirmation_set);
 	UT_RUN(test_shared_eviction_release_retires_through_the_original_storage_cut);

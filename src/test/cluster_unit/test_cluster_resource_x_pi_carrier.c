@@ -330,6 +330,13 @@ UT_TEST(test_pi_complete_chain_keeps_original_pi_bitmap_and_consumes_requester)
 	UT_ASSERT_EQ(consumed.common.outcome, RESOURCE_X_OUTCOME_DUPLICATE);
 	clean_send(&f.source.m.state->grant_intent.slot);
 	UT_ASSERT_EQ(f.source.m.state->deferred_settlement.present, 0);
+	/* The holder has acted on DATA; the master has not consumed its
+	 * physical ACK. A historical bitmap alone cannot block checkpoint. */
+	local_pi_covered = true;
+	UT_ASSERT(pi_retire(&f, false));
+	UT_ASSERT_EQ(f.source.m.state->pi_carrier.pi_refs, 0);
+	UT_ASSERT_EQ(pg_atomic_read_u32(&((struct StopPcmEntryLayout *)fake_pcm_entries.data[0])->pi_holders_bitmap), 1);
+	UT_ASSERT_EQ(stop_pcm_poll(false, NULL, NULL, NULL), CLUSTER_NORMAL_STOP_READY);
 	pi_end();
 }
 
@@ -1854,10 +1861,38 @@ UT_TEST(test_master_head_waits_for_live_claim_and_original_settlement_ACK)
 	}
 }
 
+UT_TEST(test_disk_covers_older_or_equal_pi)
+{
+	for (int i = 0; i < 4; i++) {
+		PiFixture f;
+		ClusterPcmResourceXMasterState before;
+		ClusterPcmLocalPiSnapshotV1 observed;
+		bool released;
+		ClusterPiVersionEvents events = cluster_pcm_pi_version_events();
+
+		if (!pi_start(&f, true)) { UT_ASSERT(false); return; }
+		before = *f.source.m.state;
+		local_pi_covered = true;
+		pi_disk_token = i == 3 ? f.last.version.mutation_token : scn_encode(1, 79 + i);
+		released = pi_retire(&f, false);
+		UT_ASSERT_EQ(released, i >= 2);
+		UT_ASSERT_EQ(cluster_pcm_pi_version_events().retired_holder, events.retired_holder + (i >= 2));
+		UT_ASSERT_EQ(cluster_pcm_pi_version_events().retire_not_newer, events.retire_not_newer + (i == 1));
+		if (i < 2) {
+			UT_ASSERT(memcmp(&before, f.source.m.state, sizeof(before)) == 0);
+			UT_ASSERT(cluster_pcm_local_pi_snapshot_v1(f.local.resource, &observed));
+			UT_ASSERT(memcmp(&observed, &f.local, sizeof(observed)) == 0);
+		}
+		pi_disk_token = 0;
+		pi_end();
+	}
+}
+
 int
 main(void)
 {
-	UT_PLAN(43);
+	UT_PLAN(44);
+	UT_RUN(test_disk_covers_older_or_equal_pi);
 	UT_RUN(test_sealed_current_mapping_survives_only_unissued_reservation_turnover);
 	UT_RUN(test_original_X_to_N_source_retires_after_unissued_token_turnover);
 	UT_RUN(test_unissued_token_turnover_keeps_original_PI_until_typed_retirement);
