@@ -49,6 +49,7 @@
 #include "cluster/cluster_ic_envelope.h" /* spec-2.9 D4:  ClusterICEnvelope + PGRAC_IC_MSG_BOC_BROADCAST */
 #include "cluster/cluster_ic_router.h" /* spec-2.9 D4: ClusterICFanoutResult */
 #include "access/xloginsert.h"
+#include "cluster/cluster_cold_recovery.h"
 #include "cluster/cluster_page_producer.h"
 #include "cluster/cluster_scn.h"
 #include "cluster/cluster_wal_thread.h"
@@ -1213,10 +1214,51 @@ UT_TEST(test_page_clock_three_round_trips)
 	cluster_scn_shmem_init();
 }
 
+/* Feed the two WAL streams in either order and run Startup's clock consumer. */
+UT_TEST(test_replayed_clock_covers_all_origins)
+{
+	ClusterColdParticipantV1 parts[2] = {0};
+	const SCN scns[] = {scn_encode(0, 500), scn_encode(1, 100)};
+	ClusterColdRecordV1 record = {0};
+
+	for (int i = 0; i < 2; i++) {
+		parts[i].thread_id = i + 1;
+		parts[i].timeline = 1;
+		parts[i].owner_incarnation = 11 + i;
+		parts[i].physical_lower = parts[i].native_redo = 0x1000;
+		parts[i].tail_end = 0x1100;
+	}
+	record.prev_rec_ptr = 0xfc0;
+	record.read_rec_ptr = 0x1000;
+	record.end_rec_ptr = 0x1100;
+	record.rmid = RM_XLOG_ID;
+	record.record_crc = 1;
+	for (int founder = 0; founder < 2; founder++) {
+		ClusterColdPlanV1 *plan = NULL;
+		SCN maximum;
+
+		cluster_node_id = founder;
+		cluster_scn_shmem_init();
+		UT_ASSERT(scn_local(cluster_scn_current()) < 500);
+		UT_ASSERT_EQ(cluster_cold_plan_create_v1(parts, 2, 1024 * 1024, &plan), CLUSTER_COLD_OK);
+		for (int i = 0; i < 2; i++) {
+			int participant = (founder + i) % 2;
+
+			record.scn = scns[participant];
+			UT_ASSERT_EQ(cluster_cold_plan_feed_v1(plan, participant, &record), CLUSTER_COLD_OK);
+		}
+		maximum = cluster_cold_plan_max_scn_v1(plan);
+		cluster_scn_recovery_replay_observe(maximum);
+		UT_ASSERT_EQ(maximum, scns[0]);
+		UT_ASSERT(scn_local(cluster_scn_current()) >= 500);
+		cluster_cold_plan_destroy_v1(&plan);
+	}
+}
+
 int
 main(void)
 {
-	UT_PLAN(52);
+	UT_PLAN(53);
 	UT_RUN(test_unadmitted_scn_does_not_create_initdb_authority);
 
 	/* Stage 1.4 stub (5) */
@@ -1305,6 +1347,7 @@ main(void)
 	use_page_clocks = true;
 	UT_RUN(test_page_clock_covers_all_predecessors);
 	UT_RUN(test_page_clock_three_round_trips);
+	UT_RUN(test_replayed_clock_covers_all_origins);
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;
 }

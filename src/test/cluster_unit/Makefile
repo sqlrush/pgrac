@@ -5327,7 +5327,7 @@ test_cluster_quorum_decision: test_cluster_quorum_decision.c unit_test.h \
 test_cluster_scn: test_cluster_scn.c unit_test.h \
 		$(CLUSTER_VERSION_O) $(CLUSTER_SCN_O) $(CLUSTER_PAGE_PRODUCER_O) cluster_unit_port_stubs.o
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< \
-		$(CLUSTER_VERSION_O) $(CLUSTER_SCN_O) $(CLUSTER_PAGE_PRODUCER_O) cluster_unit_port_stubs.o -o $@
+		$(CLUSTER_VERSION_O) $(CLUSTER_SCN_O) $(CLUSTER_PAGE_PRODUCER_O) $(CLUSTER_COLD_PLAN_O) $(CLUSTER_UNIT_PORT_LIBS) -o $@
 
 # spec-7.4 D1: test_cluster_scn_frontier links cluster_scn.o standalone
 # (same stub model as test_cluster_scn) and exercises the durable
@@ -9308,6 +9308,8 @@ test_cluster_control_root test_cluster_cf_authority: \
 CLUSTER_COLD_PLAN_SPLIT_O = test_cluster_cold_recovery_plan_store_core.o test_cluster_cold_recovery_plan_seal_core.o \
 	test_cluster_cold_recovery_plan_space_core.o test_cluster_cold_recovery_plan_schedule_core.o
 CLUSTER_COLD_PLAN_O = test_cluster_cold_recovery_plan_core.o $(CLUSTER_COLD_PLAN_SPLIT_O)
+
+test_cluster_scn: $(CLUSTER_COLD_PLAN_O) $(CLUSTER_UNIT_PORT_LIBS)
 
 test_cluster_cold_recovery_plan_core.o: $(top_srcdir)/src/backend/cluster/cluster_cold_recovery_plan.c \
 		$(top_srcdir)/src/include/cluster/cluster_cold_recovery_plan_internal.h \
