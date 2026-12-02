@@ -192,6 +192,23 @@ UT_TEST(test_exhausted_predecessor_keeps_page_and_output)
 	}
 }
 
+UT_TEST(test_reserved_origin_never_reaches_wraparound_observe)
+{
+	PGAlignedBlock pages[2];
+	RfPageProducerComponentV1 components[2];
+	RfPageProducerBatchV1 batch;
+	SCN corrupt = ((SCN)255 << SCN_NODE_ID_SHIFT) | (SCN_WRAP_PANIC_THRESHOLD - 1);
+
+	make_page(&pages[0], scn_encode(1, 500));
+	make_page(&pages[1], corrupt);
+	for (int i = 0; i < 2; i++)
+		components[i] = ordinary_component(i, RF_PAGE_STATE_PRESENT, pages[i].data, 3);
+	reset_allocator(41);
+	UT_ASSERT(!rf_page_producer_prepare_v1(components, 2, &batch));
+	UT_ASSERT_EQ(observe_calls, 0);
+	UT_ASSERT_EQ(advance_calls, 0);
+}
+
 UT_TEST(test_stamp_installs_result_token)
 {
 	PGAlignedBlock page;
@@ -419,11 +436,12 @@ UT_TEST(test_wal_registration_revalidates_stamped_pages)
 int
 main(void)
 {
-	UT_PLAN(18);
+	UT_PLAN(19);
 	UT_RUN(test_token_next_delegates_once);
 	UT_RUN(test_token_observe_delegates_exact_value);
 	UT_RUN(test_prepare_captures_before_without_mutation);
 	UT_RUN(test_exhausted_predecessor_keeps_page_and_output);
+	UT_RUN(test_reserved_origin_never_reaches_wraparound_observe);
 	UT_RUN(test_stamp_installs_result_token);
 	UT_RUN(test_multiblock_batch_uses_one_token);
 	UT_RUN(test_routed_component_has_zero_version_and_no_page);

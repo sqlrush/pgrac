@@ -1214,6 +1214,39 @@ UT_TEST(test_page_clock_three_round_trips)
 	cluster_scn_shmem_init();
 }
 
+/* Use the allocator's real atomic clock and a later malformed page in the batch. */
+static void
+check_invalid_predecessor(SCN valid, SCN invalid)
+{
+	PGAlignedBlock pages[2], original_pages[2];
+	RfPageProducerComponentV1 entries[2];
+	RfPageProducerBatchV1 batch, original_batch;
+	SCN clock = cluster_scn_current();
+	uint64 bumps = cluster_scn_observe_bump_count();
+
+	page_clock_component(&entries[0], &pages[0], 0, valid);
+	page_clock_component(&entries[1], &pages[1], 1, invalid);
+	memcpy(original_pages, pages, sizeof(pages));
+	memset(&original_batch, 0x5a, sizeof(original_batch));
+	memcpy(&batch, &original_batch, sizeof(batch));
+
+	UT_ASSERT(!rf_page_producer_prepare_v1(entries, 2, &batch));
+	UT_ASSERT_EQ(cluster_scn_current(), clock);
+	UT_ASSERT_EQ(cluster_scn_observe_bump_count(), bumps);
+	UT_ASSERT(memcmp(&batch, &original_batch, sizeof(batch)) == 0);
+	UT_ASSERT(memcmp(pages, original_pages, sizeof(pages)) == 0);
+}
+
+UT_TEST(test_invalid_present_predecessor_preserves_batch_and_clock)
+{
+	uint64 ahead = scn_local(cluster_scn_current()) + 100;
+	SCN reserved = (SCN)128 << SCN_NODE_ID_SHIFT;
+
+	check_invalid_predecessor(scn_encode(0, ahead), reserved | (ahead + 1));
+	check_invalid_predecessor(scn_encode(0, ahead), reserved | 1);
+	check_invalid_predecessor(scn_encode(0, ahead), scn_encode(1, 0));
+}
+
 /* Feed the two WAL streams in either order and run Startup's clock consumer. */
 UT_TEST(test_replayed_clock_covers_all_origins)
 {
@@ -1258,7 +1291,7 @@ UT_TEST(test_replayed_clock_covers_all_origins)
 int
 main(void)
 {
-	UT_PLAN(53);
+	UT_PLAN(54);
 	UT_RUN(test_unadmitted_scn_does_not_create_initdb_authority);
 
 	/* Stage 1.4 stub (5) */
@@ -1348,6 +1381,7 @@ main(void)
 	UT_RUN(test_page_clock_covers_all_predecessors);
 	UT_RUN(test_page_clock_three_round_trips);
 	UT_RUN(test_replayed_clock_covers_all_origins);
+	UT_RUN(test_invalid_present_predecessor_preserves_batch_and_clock);
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;
 }

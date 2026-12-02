@@ -56,14 +56,15 @@ component_shape_valid(const RfPageProducerComponentV1 *component)
 		return false;
 
 	if (component->page_class == RF_PAGE_CLASS_ORDINARY) {
-		uint64 before_token;
+		SCN before_token;
 
 		if (component->page == NULL || !incarnation_nonzero(component->segment_incarnation))
 			return false;
-		before_token = (uint64)((PageHeader)component->page)->pd_block_scn;
+		before_token = ((PageHeader)component->page)->pd_block_scn;
 		switch (component->before_kind) {
 		case RF_PAGE_STATE_PRESENT:
-			return !PageIsNew(component->page) && before_token != 0;
+			return !PageIsNew(component->page) && SCN_NODE_ID_VALID(scn_node_id(before_token))
+				   && scn_local(before_token) != 0;
 		case RF_PAGE_STATE_UNFORMATTED:
 		case RF_PAGE_STATE_ABSENT:
 			return PageIsNew(component->page) && before_token == 0;
