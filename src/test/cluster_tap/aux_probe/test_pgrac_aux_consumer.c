@@ -63,6 +63,7 @@ PG_FUNCTION_INFO_V1(test_pgrac_rx_trace_stats);
 PG_FUNCTION_INFO_V1(test_pgrac_rx_trace_export);
 PG_FUNCTION_INFO_V1(test_pgrac_rx_trace_release);
 PG_FUNCTION_INFO_V1(test_pgrac_lease_snapshot);
+PG_FUNCTION_INFO_V1(test_pgrac_clock_ticks);
 
 static uint64 operation_sequence;
 
@@ -71,6 +72,19 @@ probe_superuser(void)
 {
 	if (!superuser())
 		ereport(ERROR, (errmsg("consumer observation requires superuser")));
+}
+
+/* Units of the executing Linux server's /proc/pid/stat CPU counters. */
+Datum
+test_pgrac_clock_ticks(PG_FUNCTION_ARGS)
+{
+	long		ticks;
+
+	probe_superuser();
+	ticks = sysconf(_SC_CLK_TCK);
+	if (ticks <= 0)
+		ereport(ERROR, (errmsg("could not determine server clock ticks per second")));
+	PG_RETURN_INT64((int64) ticks);
 }
 
 /* Read-only diagnostics. In particular this does not call in_quorum(), which
