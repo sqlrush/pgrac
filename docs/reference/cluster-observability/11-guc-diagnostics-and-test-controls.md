@@ -44,7 +44,7 @@ SELECT name, setting, unit, context, source, pending_restart FROM pg_settings WH
 | 范围/枚举 | on / off |
 | Context | `superuser` |
 | 生效方式 | 超级用户可在会话或配置文件中设置 |
-| 输出 | 服务端日志中的 `TX_IDENTITY` 记录 |
+| 输出 | 服务端事务身份、源页交接和请求方前驱日志 |
 
 采集跨节点事务等待时，在各节点的诊断配置中设置
 `cluster.trace_tx_identity = on`，启动诊断实例后核对：
@@ -66,6 +66,24 @@ SHOW cluster.trace_tx_identity;
 窗口内合并重复记录。`WAKE_SUMMARY` 的 `count` 是实际唤醒数，`skipped_targets` 是扫描中
 跳过的 TARGET 槽数，`omitted` 是未逐条输出的唤醒接收者数。出现 LIMIT 或 omitted 时保留
 证据缺口；没有某条记录也不能证明对应事件未发生。请与配置、二进制身份和原始节点日志一起保存。
+
+诊断跨节点取块时，在所有参与节点的配置中设置 `cluster.trace_tx_identity = on` 并重载，
+让处理发送和接收的后台进程也采样。诊断结束后设回 `off` 并重载。
+按节点、完整 `tag`（表空间/数据库/关系/fork/块号）、`requester` 和 `attempt` 关联事件。
+
+| 事件 | 如何读 |
+|---|---|
+| `BLOCK_TO_N_ARRIVAL` | `sender` 是直接发送方，`stage` 和 `result` 标明接收处理的阶段和返回值。 |
+| `X_SOURCE_REFUSAL` | `job` 标识一次源端工作，`reason`、`raw`、`result` 是本次拒绝原因和返回值。重复拒绝聚合在 `counts`。若采到了事务槽，`slot`、`xid`、`itl_flags` 给出原值。 |
+| `ITL_STAMP_SKIP` | 用 `tag`、`xid` 和 `slot` 定位跳过本地事务槽回填的页，`reason` 表示首次失配条件。 |
+| `REQUESTER_PREDECESSOR_REFUSAL` | `predecessor_leaf` 标识此次拒绝的具体分支，`result` 是返回值，`inner=-1` 表示没有记录内层返回值。与同进程相邻的 bootstrap 日志配对读取调用方会话、代际和等待预算。 |
+
+前驱日志中的 `gate` 依次为阶段、formation 和冻结代际。`drain_r4`、`drain_attempt`
+和 `drain_connection` 标识源端工作。`transport_refs` 和 `pi_refs` 分别是传输与旧页引用数。
+`status`、`image` 依次为记录状态、帧类型、长度。相应的 `*_slot` 依次为槽状态、帧类型、
+所有者类型、逻辑代际、授权代际、目的节点和首次入队时间。`pair_wire_crc` 是原帧头读数。
+`retry` 依次记录代际、待处理和执行中标记，`retired` 依次为授权、资源绑定、formation、master 会话和节点。
+`old_decoded=1` 时才可解读旧请求的身份字段。日志在原前驱检查的同一把锁内取样。
 
 ## `cluster.trace_gcs_capacity`
 

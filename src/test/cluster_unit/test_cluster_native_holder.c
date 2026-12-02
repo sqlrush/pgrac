@@ -1645,6 +1645,13 @@ UT_TEST(test_clean_share_pair_precedes_local_request)
 	state->holder_status.payload[RESOURCE_X_WITNESS_V4_BYTES - 1] ^= 1;
 	UT_ASSERT_EQ(undo_observe(&f, formation, session, 5000000, &caller, &dispatch),
 				 RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED);
+	UT_ASSERT(strstr(fake_round_detail, "predecessor_leaf=") == NULL);
+	cluster_trace_tx_identity = true;
+	UT_ASSERT_EQ(undo_observe(&f, formation, session, 5000000, &caller, &dispatch),
+				 RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED);
+	UT_ASSERT(strstr(fake_round_detail, "predecessor_leaf=11") != NULL);
+	UT_ASSERT(strstr(fake_round_detail, "transport_refs=0 pi_refs=0") != NULL);
+	cluster_trace_tx_identity = false;
 	state->holder_status.payload[RESOURCE_X_WITNESS_V4_BYTES - 1] ^= 1;
 	UT_ASSERT_EQ(undo_observe(&f, formation, session + 1, 5000000, &caller, &dispatch),
 				 RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED);
