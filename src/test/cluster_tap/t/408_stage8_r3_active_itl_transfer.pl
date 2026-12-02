@@ -12,7 +12,7 @@ use lib "$FindBin::RealBin/../../perl";
 
 use PostgreSQL::Test::ClusterPRE2;
 use Test::More;
-use Time::HiRes qw(usleep);
+use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC usleep);
 
 sub state_value
 {
@@ -58,16 +58,9 @@ sub source_prepared
 	return 0;
 }
 
-sub start_blocking_query
-{
-	my ($session, $sql) = @_;
-	$session->query_until(qr/PGRAC_FIRED/,
-		"\\echo PGRAC_FIRED\n$sql;\n");
-}
-
 sub wait_for_wait_event
 {
-	my ($node, $query_pattern, $event, $seconds) = @_;
+	my ($node, $pid, $query_pattern, $event, $seconds) = @_;
 	my $deadline = time() + $seconds;
 
 	while (time() < $deadline)
@@ -75,26 +68,9 @@ sub wait_for_wait_event
 		my $observed = $node->safe_psql('postgres', qq{
 			SELECT coalesce(wait_event, '') FROM pg_stat_activity
 			 WHERE query LIKE '$query_pattern'
-			   AND pid <> pg_backend_pid()
+			   AND pid = $pid
 			   AND state = 'active' LIMIT 1});
 		return 1 if defined($observed) && $observed eq $event;
-		usleep(200_000);
-	}
-	return 0;
-}
-
-sub wait_for_value
-{
-	my ($node, $table, $ctid, $expected, $seconds) = @_;
-	my $deadline = time() + $seconds;
-
-	while (time() < $deadline)
-	{
-		my $observed = eval {
-			$node->safe_psql('postgres',
-				"SELECT ctr FROM $table WHERE ctid = '$ctid'");
-		};
-		return 1 if defined($observed) && $observed eq $expected;
 		usleep(200_000);
 	}
 	return 0;
@@ -104,7 +80,7 @@ sub make_same_block_table
 {
 	my ($node0, $node1, $table, $label, $nrows, $split_seed) = @_;
 	$nrows //= 2;
-	$node0->safe_psql('postgres', "CREATE TABLE $table (id int, ctr int)");
+	$node0->safe_psql('postgres', "CREATE TABLE $table (id int PRIMARY KEY, ctr int)");
 	my $path0 = $node0->safe_psql('postgres', "SELECT pg_relation_filepath('$table')");
 	my $path1 = $node1->safe_psql('postgres', "SELECT pg_relation_filepath('$table')");
 	is($path0, $path1, "$label shared relation path matches");
@@ -160,9 +136,11 @@ sub different_row_transfer
 		"$label did not use legacy master-holder destructive success");
 	is(pair_state_value($pair, 'gcs', 'block_x_transfer_ship_count'), $remote0,
 		"$label did not use legacy remote-holder destructive success");
+	# Resolving the old holder's transaction can itself start the return trip.
+	my $return_offset = -s $node1->logfile;
 	$holder->query_safe(uc($terminal));
 	$holder->quit;
-	return $rc == 0;
+	return $return_offset;
 }
 
 sub same_row_wait
@@ -172,21 +150,36 @@ sub same_row_wait
 	my $holder = $node0->background_psql('postgres', on_error_die => 1);
 	my $waiter = $node1->background_psql('postgres', on_error_die => 1);
 
+	my $holder_pid = $holder->query_safe('SELECT pg_backend_pid()');
+	my $waiter_pid = $waiter->query_safe('SELECT pg_backend_pid()');
+	note("$label holder=node0/$holder_pid waiter=node1/$waiter_pid key=1");
 	$holder->query_safe('BEGIN');
 	if ($kind eq 'data')
 	{
-		$holder->query_safe("UPDATE $table SET ctr = 200 WHERE ctid = '(0,1)'");
+		$holder->query_safe("UPDATE $table SET ctr = 200 WHERE id = 1 RETURNING id, ctr, ctid");
 	}
 	else
 	{
-		$holder->query_safe("SELECT ctr FROM $table WHERE ctid = '(0,1)' FOR UPDATE");
+		$holder->query_safe("SELECT ctr FROM $table WHERE id = 1 FOR UPDATE");
 	}
-	start_blocking_query($waiter, "UPDATE $table SET ctr = ctr + 1 WHERE ctid = '(0,1)'");
-	ok(wait_for_wait_event($node1, "%UPDATE $table SET ctr = ctr + 1%", 'GesTxEnqueueWait', 20),
+
+	# Save an exact result even when the UPDATE returns zero rows. psql
+	# keeps these variables in the waiting session until we collect them.
+	my $update = "UPDATE $table SET ctr = ctr + 1 WHERE id = 1 RETURNING ctr";
+	$waiter->query_until(qr/PGRAC_FIRED/,
+		"\\echo PGRAC_FIRED\nWITH changed AS ($update) " .
+		"SELECT count(*) AS affected, coalesce(string_agg(ctr::text, ','), 'none') AS returned " .
+		"FROM changed \\gset\n");
+	ok(wait_for_wait_event($node1, $waiter_pid, "%$update%", 'GesTxEnqueueWait', 20),
 		"$label same-row requester waits on the exact transaction");
 	$holder->query_safe(uc($terminal));
-	ok(wait_for_value($node1, $table, '(0,1)', $expected, 20),
-		"$label requester wakes and requalifies after $terminal");
+	my $start = clock_gettime(CLOCK_MONOTONIC);
+	my $result = $waiter->query_safe(q{\echo :affected :returned});
+	my $visible = $node1->safe_psql('postgres', "SELECT ctr FROM $table WHERE id = 1");
+	my $elapsed = clock_gettime(CLOCK_MONOTONIC) - $start;
+	note("$table waiter affected/returned=[$result] visible=[$visible] elapsed=$elapsed");
+	is_deeply([$result, $visible, $elapsed <= 20 ? 1 : 0], ["1 $expected", "$expected", 1],
+		"$label requester updates one row and reads its returned value after $terminal");
 	$waiter->quit;
 	$holder->quit;
 }
@@ -259,7 +252,7 @@ if (make_same_block_table($node0, $node1, 'r3_l7', 'L7 source commit', 2, 1))
 	different_row_transfer($pair, 'r3_l7', 'data', 'commit', 'L7 source commit', 1);
 	cmp_ok(pair_state_value($pair, 'xnode_lever', 'g_stamp_skipped_count'), '>', $skip0,
 		'L7 transferred-away source commit omits the local terminal hint');
-	is($node1->safe_psql('postgres', q{SELECT ctr FROM r3_l7 WHERE ctid = '(0,1)'}), '200',
+	is($node1->safe_psql('postgres', q{SELECT ctr FROM r3_l7 WHERE id = 2}), '200',
 		'L7 TT/CLOG/undo resolves the committed source version');
 }
 
@@ -272,10 +265,9 @@ if (make_same_block_table($node0, $node1, 'r3_l8', 'L8 source abort', 2, 1))
 
 if (make_same_block_table($node0, $node1, 'r3_l9', 'L9 away-and-back ABA', 2))
 {
-	different_row_transfer($pair, 'r3_l9', 'lock', 'rollback', 'L9 away leg');
 	my $tag = target_tag($node0, 'r3_l9');
-	my $capture_offset = -s $node1->logfile;
-	is($node0->safe_psql('postgres', 'UPDATE r3_l9 SET ctr = ctr + 1 WHERE id = 1'), '',
+	my $capture_offset = different_row_transfer($pair, 'r3_l9', 'lock', 'rollback', 'L9 away leg');
+	is($node0->safe_psql('postgres', 'UPDATE r3_l9 SET ctr = ctr + 1 WHERE id = 1 RETURNING id, ctr'), '1|102',
 		'L9 block returns to the former holder under a fresh ownership round');
 	ok(source_prepared($node1, $capture_offset, $tag, 0),
 		'L9 return trip used a new canonical SourcePrepare rather than stale proof');
