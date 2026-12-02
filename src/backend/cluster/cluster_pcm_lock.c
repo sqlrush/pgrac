@@ -28523,6 +28523,30 @@ pcm_resource_x_acquire_predecessor_locked(struct GrdEntry *entry,
 		return RESOURCE_X_APPLY_APPLIED;
 	}
 	if (state->pi_carrier.transport_refs != 0) return RESOURCE_X_APPLY_APPLIED;
+	/* A clean S source keeps its published pair until the original settlement
+	 * consumes it. Sending either frame clears only its physical send slot.
+	 * The validated pair above binds both slots, the native fence and the
+	 * zero carrier. An outstanding pair must still have its live grant. */
+	if (state->pi_carrier.pi_refs == 0
+		&& state->holder_status.valid == RESOURCE_X_HOLDER_PAIR_PUBLISHED
+		&& state->holder_image.valid == RESOURCE_X_HOLDER_PAIR_PUBLISHED
+		&& state->holder_image.kind == RESOURCE_X_WIRE_IMAGE_ENVELOPE
+		&& block.common.target_mode == PCM_STATE_S
+		&& block.body.acquire_decision.directory_mode == PCM_STATE_S
+		&& block.body.acquire_decision.source_node == cluster_node_id
+		&& !pcm_resource_x_s_preemption_busy(&entry->resource_x_bootstrap_round)) {
+		ClusterPcmLocalPiSnapshotV1 local;
+
+		if (!pcm_local_pi_snapshot_locked(entry, &local) || local.first.record_start != 0)
+			return RESOURCE_X_APPLY_RECOVERY_BLOCKED;
+		if (state->settlement_retry.pending || state->settlement_retry.running) {
+			if (!pcm_resource_x_settlement_retry_decode_locked(entry, state, &receipt)
+				|| !pcm_resource_x_read_source_block(&receipt, &frame)
+				|| !pcm_resource_x_s_source_settlement_block_matches(state, &frame))
+				return RESOURCE_X_APPLY_RECOVERY_BLOCKED;
+		}
+		return pcm_resource_x_s_source_domain_locked(entry, state, &block, master);
+	}
 	if (state->pi_carrier.pi_refs != 1 || state->holder_status.valid != RESOURCE_X_HOLDER_PAIR_PUBLISHED
 		|| !pcm_resource_x_s_source_intent_empty(&state->holder_status_intent.slot)
 		|| !pcm_resource_x_s_source_intent_empty(&state->holder_image_intent))

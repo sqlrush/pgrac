@@ -658,9 +658,52 @@ UT_TEST(test_unissued_S_rejects_mismatched_owner_and_output)
 	}
 }
 
+static uint64 predecessor_wait_token;
+
+static void
+xt_check_unissued_wait(void)
+{
+	UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0);
+	UT_ASSERT_EQ(cluster_pcm_own_reservation_token_get(0), ++predecessor_wait_token);
+	UT_ASSERT_EQ(request_entry()->resource_x_bootstrap_round.request.assertion_sequence, 0);
+	UT_ASSERT_EQ(ordinary_sends, 0);
+	/* After two observations simulate caller cancellation at the next sleep. */
+	if (wc_waits == 2) rx_cancel_wait = true;
+}
+
+UT_TEST(test_resident_x_releases_unissued_reservation_before_pair_recheck)
+{
+	HolderFixture f;
+	bool ready;
+
+	rx_writer_start(1, 1);
+	ready = holder_start_mode(&f, PCM_STATE_S);
+	UT_ASSERT(ready);
+	if (!ready) return;
+	HOLDER_EQ(holder_capture(&f), RESOURCE_X_APPLY_APPLIED);
+	HOLDER_EQ(holder_finish(&f), RESOURCE_X_APPLY_APPLIED);
+	HOLDER_EQ(cluster_pcm_lock_resource_x_source_drain_complete_exact(&f.work,
+		RESOURCE_X_APPLY_APPLIED), RESOURCE_X_APPLY_APPLIED);
+	MyBackendType = B_BACKEND;
+	MyProc = &request_proc;
+	cluster_shared_catalog = cluster_enabled = cluster_shared_config = true;
+	request_prepared.common.logical_assertion.resource = request_buf.tag;
+	ordinary_master_session = f.block.common.master_session_incarnation;
+	predecessor_wait_token = cluster_pcm_own_reservation_token_get(0);
+	rx_on_wait = xt_check_unissued_wait;
+	UT_ASSERT(rx_prepare(NULL) == NULL);
+	rx_on_wait = NULL;
+	rx_cancel_wait = false;
+	UT_ASSERT_EQ(wc_waits, 3);
+	UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0);
+	UT_ASSERT_EQ(f.master.state->holder_image.valid, 2);
+	UT_ASSERT_EQ(f.master.state->holder_status.valid, 2);
+}
+
 int main(void)
 {
-	UT_PLAN(16);
+	UT_PLAN(17);
+	UT_RUN(test_resident_x_releases_unissued_reservation_before_pair_recheck);
 	UT_RUN(test_published_control_s_loan_cancel_with_closed_gate);
 	UT_RUN(test_published_control_s_loan_cancel_with_replaced_formation);
 	UT_RUN(test_unissued_S_preserves_checkpoint_marker);

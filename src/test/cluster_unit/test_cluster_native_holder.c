@@ -1225,6 +1225,17 @@ holder_control_settlement(HolderFixture *f, ResourceXDecodedFrame *request, int 
 		request->body.acquire_completion.page_scn = 236;
 		request->body.acquire_completion.page_crc32c = 1234;
 	}
+	if (outcome == RESOURCE_X_OUTCOME_OK && decision.source_node == cluster_node_id) {
+		ResourceXDecodedFrame image;
+		const ClusterPcmResourceXHolderImage *body = &f->master.state->holder_image;
+
+		if (!cluster_resource_x_wire_decode(RESOURCE_X_MSG_IMAGE_OR_GRANT,
+				body->payload, body->payload_bytes, &image, &reject))
+			return false;
+		request->body.acquire_completion.page_lsn = PageGetLSN((Page)image.body.acquire_image.original_image.page_bytes);
+		request->body.acquire_completion.page_scn = image.body.acquire_image.source.original_proof.page_scn_lsn;
+		request->body.acquire_completion.page_crc32c = image.body.acquire_image.source.original_proof.page_checksum;
+	}
 	return cluster_resource_x_wire_encode(RESOURCE_X_MSG_BLOCK_TO_N, request, bytes, sizeof(bytes), &length, &reject)
 		&& length == sizeof(bytes)
 		&& cluster_resource_x_wire_decode(RESOURCE_X_MSG_BLOCK_TO_N, bytes, length, request, &reject);
@@ -1587,6 +1598,68 @@ undo_observe(const HolderFixture *f, uint64 formation, uint64 session, uint64 bu
 	return action;
 }
 
+UT_TEST(test_clean_share_pair_precedes_local_request)
+{
+	HolderFixture f;
+	ResourceXDecodedFrame dispatch, receipt, witness;
+	ResourceXCallerWitness caller = {0};
+	ResourceXWireReject reject;
+	struct StopPcmEntryLayout *entry;
+	ClusterPcmResourceXMasterState *state;
+	uint64 formation, session, floor;
+	int sleeps;
+	bool ready = holder_start_mode(&f, PCM_STATE_S);
+
+	UT_ASSERT(ready);
+	if (!ready) return;
+	HOLDER_EQ(holder_capture(&f), RESOURCE_X_APPLY_APPLIED);
+	HOLDER_EQ(holder_finish(&f), RESOURCE_X_APPLY_APPLIED);
+	HOLDER_EQ(cluster_pcm_lock_resource_x_source_drain_complete_exact(&f.work,
+		RESOURCE_X_APPLY_APPLIED), RESOURCE_X_APPLY_APPLIED);
+	state = f.master.state;
+	entry = hash_search((HTAB *)&fake_pcm_htab_token, &f.block.common.logical_assertion.resource,
+						HASH_FIND, NULL);
+	UT_ASSERT(entry != NULL);
+	if (entry == NULL) return;
+	formation = f.block.common.resource_formation;
+	session = f.block.common.master_session_incarnation;
+	floor = entry->resource_x_bootstrap_round.highest_attempt_floor;
+	UT_ASSERT_EQ(entry->resource_x_source_drain.r4_record_generation, 0);
+	UT_ASSERT_EQ(state->pi_carrier.pi_refs, 0);
+	UT_ASSERT_EQ(state->pi_carrier.transport_refs, 0);
+	UT_ASSERT_EQ(state->holder_status.valid, 2);
+	UT_ASSERT_EQ(state->holder_image.valid, 2);
+	UT_ASSERT_EQ(holder_slot(&f, false)->state, RESOURCE_X_INTENT_SLOT_ARMED);
+	UT_ASSERT_EQ(holder_slot(&f, true)->state, RESOURCE_X_INTENT_SLOT_ARMED);
+
+	UT_ASSERT_EQ(undo_observe(&f, formation, session, 5000000, &caller, &dispatch),
+				 RESOURCE_X_BOOTSTRAP_ROUND_PREDECESSOR_WAIT);
+	UT_ASSERT_EQ(entry->resource_x_bootstrap_round.highest_attempt_floor, floor);
+	UT_ASSERT_EQ(dispatch.kind, 0);
+	sleeps = fake_cv_sleep_count;
+	HOLDER_EQ(cluster_pcm_lock_resource_x_predecessor_wait_exact(&request_buf.tag,
+		cluster_node_id, session, formation, 0, fake_pcm_clock_us + 5000000, 2000),
+		RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(fake_cv_sleep_count, sleeps + 1);
+	UT_ASSERT(!fake_cv_prepared);
+	state->holder_status.payload[RESOURCE_X_WITNESS_V4_BYTES - 1] ^= 1;
+	UT_ASSERT_EQ(undo_observe(&f, formation, session, 5000000, &caller, &dispatch),
+				 RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED);
+	state->holder_status.payload[RESOURCE_X_WITNESS_V4_BYTES - 1] ^= 1;
+	UT_ASSERT_EQ(undo_observe(&f, formation, session + 1, 5000000, &caller, &dispatch),
+				 RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED);
+	holder_send_control(&f, false, true);
+	holder_send_control(&f, true, true);
+	UT_ASSERT_EQ(undo_observe(&f, formation, session, 5000000, &caller, &dispatch),
+				 RESOURCE_X_BOOTSTRAP_ROUND_PREDECESSOR_WAIT);
+	UT_ASSERT(holder_control_settlement(&f, &receipt, RESOURCE_X_OUTCOME_OK));
+	HOLDER_EQ(cluster_pcm_lock_resource_x_acquire_read_source_settlement_exact(&receipt, 0, 61),
+		RESOURCE_X_APPLY_APPLIED);
+	holder_send_control(&f, false, true);
+	UT_ASSERT_EQ(undo_observe(&f, formation, session, 5000000, &caller, &dispatch),
+				 RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST);
+}
+
 static void
 undo_master_pair(bool published)
 {
@@ -1759,8 +1832,9 @@ int holder_clean_fixture_main(void)
 int main(void)
 #endif
 {
-	UT_PLAN(56);
+	UT_PLAN(57);
 	UT_RUN(test_frozen_resident_round_requires_unissued_base_and_empty_head);
+	UT_RUN(test_clean_share_pair_precedes_local_request);
 	UT_RUN(test_undo_master_pending_full_pair);
 	UT_RUN(test_undo_master_published_full_pair);
 	UT_RUN(test_legacy_status_is_passive_and_retires_with_original_mapping);
