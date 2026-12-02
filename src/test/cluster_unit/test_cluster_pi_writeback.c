@@ -1608,6 +1608,51 @@ UT_TEST(checkpointer_scan_hint_cannot_outlive_gate_or_owner)
 	}
 }
 
+UT_TEST(readback_uses_the_held_input_scope_and_survives_a_wal_origin_restart)
+{
+	ClusterPageDataReceiptV1 *control = wb_setup(), *receipt = NULL;
+	ClusterWalInputsV1 *inputs = NULL;
+	ClusterPiDataFactV1 fact;
+	PGAlignedBlock disk;
+
+	/* A resident binding is not authority to issue a receipt outside the
+	 * complete source scope. The original full-binding path needs its plan. */
+	UT_ASSERT(cluster_page_data_pi_fact_v1(control, &fact));
+	logical_pi.resource = wb_storage_cut.resource;
+	logical_pi.binding_generation = 2;
+	logical_pi.revision = 7;
+	logical_pi.first = logical_pi.last = fact.binding;
+	UT_ASSERT(!cluster_bufmgr_observe_pi_storage_v1(&target, &wb_storage_cut, NULL,
+		wb_sources, 3, &receipt));
+	cluster_page_data_receipt_free_v1(&receipt);
+	UT_ASSERT(!cluster_bufmgr_readback_pi_storage_v1(&target, &wb_storage_cut, NULL, &receipt));
+
+	/* The stale boot is a completed WAL thread. The live master independently
+	 * verifies the same page on disk; its LSN-origin annotation stays intact. */
+	UT_ASSERT_EQ(pread(fileno(file), disk.data, BLCKSZ, 0), BLCKSZ);
+	UT_ASSERT(PageSetLSNOrigin(disk.data, 2));
+	PageSetChecksumInplace(disk.data, target.identity.blockno);
+	UT_ASSERT_EQ(pwrite(fileno(file), disk.data, BLCKSZ, 0), BLCKSZ);
+	wb_inputs[2].checkpoint.lifecycle = CLUSTER_CONTROL_ROOT_LIFECYCLE_RECOVERY_COMPLETE;
+	wb_inputs[2].current = false;
+	wb_boots[2]++;
+	UT_ASSERT_EQ(cluster_wal_inputs_begin_v1(target.identity.storage_uuid,
+		target.identity.system_identifier, &inputs), CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+	UT_ASSERT(cluster_bufmgr_readback_pi_storage_v1(&target, &wb_storage_cut, inputs, &receipt));
+	UT_ASSERT(cluster_page_data_pi_fact_v1(receipt, &fact));
+	UT_ASSERT_EQ(fact.readback.origin_plus_one, 3);
+	UT_ASSERT_EQ(fact.storage_cut.master_node, 0);
+	UT_ASSERT_EQ(fact.binding.record_start, 0);
+	UT_ASSERT_EQ(fact.binding.version.mutation_token, target.version.mutation_token);
+	UT_ASSERT_EQ(wb_plan_builds, 0);
+
+	cluster_wal_inputs_release_v1(&inputs);
+	cluster_page_data_receipt_free_v1(&receipt);
+	cluster_page_data_receipt_free_v1(&control);
+	rf_page_online_plan_destroy_v1(&wb_page_plan);
+	clean();
+}
+
 UT_TEST(readback_refuses_unfinished_recovery_and_changed_disk_or_master_cut)
 {
 	for (int fault_kind = 0; fault_kind < 8; fault_kind++) {
@@ -3128,7 +3173,7 @@ int
 main(void)
 {
 	printf("# sizeof_WritebackShared=%zu\n", sizeof(WritebackShared));
-	UT_PLAN(100);
+	UT_PLAN(101);
 	UT_RUN(retained_bgwriter_stops_ordinary_snapshot_wal_before_service_seal);
 	UT_RUN(retained_bgwriter_cancels_only_original_rebuild_input_scope_on_stop);
 	UT_RUN(writeback_original_bg_flush_stops_before_quiescence_is_reported);
@@ -3203,6 +3248,7 @@ main(void)
 	UT_RUN(checkpointer_scan_hint_cannot_outlive_gate_or_owner);
 	UT_RUN(checkpointer_batch_reaches_actual_local_and_remote_physical_owners);
 	UT_RUN(readback_without_mutation_binding_retires_three_physical_holders);
+	UT_RUN(readback_uses_the_held_input_scope_and_survives_a_wal_origin_restart);
 	UT_RUN(readback_refuses_unfinished_recovery_and_changed_disk_or_master_cut);
 	UT_RUN(readback_rejects_mixed_shapes_in_both_wire_versions);
 	UT_RUN(readback_cannot_retire_a_newer_pi_or_another_incarnation);

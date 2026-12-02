@@ -98,11 +98,12 @@ cluster_pcm_pi_storage_cut_valid_v1(const ClusterPcmPiStorageCutV1 *cut)
 extern bool cluster_pcm_lock_pi_storage_snapshot_v1(BufferTag tag, ClusterPcmPiStorageCutV1 *out);
 extern bool cluster_pcm_lock_pi_storage_matches_v1(const ClusterPcmPiStorageCutV1 *cut);
 
+/* Verify an ordinary page against the complete current ROOT scope across sync. */
+extern bool cluster_bufmgr_readback_pi_storage_v1(const ClusterPageDataTargetV1 *target,
+	const ClusterPcmPiStorageCutV1 *cut, ClusterWalInputsV1 *inputs, ClusterPageDataReceiptV1 **out);
 /* Read/fsync/read storage under the original SPACE0 identity owner. The
  * requested version must be terminal in the sealed full-source plan.
  * No DATA write or X acquisition. Output/ERROR ownership matches DATA. */
-extern bool cluster_bufmgr_readback_pi_storage_v1(const ClusterPageDataTargetV1 *target,
-	const ClusterPcmPiStorageCutV1 *cut, ClusterWalInputsV1 *inputs, ClusterPageDataReceiptV1 **out);
 extern bool cluster_bufmgr_observe_pi_storage_v1(const ClusterPageDataTargetV1 *target,
 												 const ClusterPcmPiStorageCutV1 *cut,
 												 const RfPageOnlinePlanV1 *plan,

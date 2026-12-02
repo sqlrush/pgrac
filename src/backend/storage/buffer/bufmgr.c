@@ -15868,44 +15868,6 @@ cluster_page_data_storage_page_valid(const ClusterPageWalBindingV1 *binding, Pag
 	return true;
 }
 
-/* A current descriptor or the directory can still own the exact mutation
- * now on disk. Neither is itself a durability witness: the caller samples
- * the live SPACE identity and verifies the fork across sync under the cut. */
-static bool
-cluster_page_storage_resident_binding(BufferTag tag, const RfPageIdentityV1 *page,
-									 uint64 database_incarnation, const ClusterWalSourceRef *sources,
-									 uint32 source_count, ClusterPageWalBindingV1 *binding)
-{
-	ClusterPcmOwnSnapshot owner;
-	ClusterPcmLocalPiSnapshotV1 local;
-	BufferDesc *buf;
-	bool found = false;
-
-	if (!cluster_pi_ordinary_version_fork(tag.forkNum) || sources == NULL
-		|| source_count == 0 || source_count > CLUSTER_WAL_INPUTS_MAX)
-		return false;
-	buf = cluster_page_data_try_hold(tag, false, &owner);
-	if (buf != NULL) {
-		found = cluster_page_wal_snapshot_v1(BufferDescriptorGetBuffer(buf), binding);
-		LWLockRelease(BufferDescriptorGetContentLock(buf));
-		cluster_bufmgr_unpin_for_gcs(buf);
-	}
-	if (!found) {
-		if (!cluster_pcm_local_pi_snapshot_v1(tag, &local) || !BufferTagsEqual(&tag, &local.resource)
-			|| local.binding_generation == 0 || local.revision == 0)
-			return false;
-		*binding = local.last;
-	}
-	if (!cluster_page_wal_binding_shape_v1(binding)
-		|| !rf_page_identity_equal_v1(page, &binding->identity)
-		|| binding->source.claim.database_incarnation != database_incarnation)
-		return false;
-	for (uint32 i = 0; i < source_count; i++)
-		if (cluster_page_data_source_covered_by(&binding->source, &sources[i]))
-			return true;
-	return false;
-}
-
 /* A storage observer cannot attribute unfinished thread recovery to a
  * particular block from the LSN hint in its page header. Check the complete
  * held ROOT scope and the resource gate across the physical operation. */
@@ -16018,16 +15980,7 @@ cluster_bufmgr_observe_pi_storage_internal(const ClusterPageDataTargetV1 *target
 		typed_target = *target;
 		typed_target.version = binding.version;
 		target = &typed_target;
-	} else if (plan == NULL) {
-		if (!cluster_page_storage_resident_binding(cut->resource, &target->identity,
-				target->database_incarnation, sources, source_count, &binding)
-			|| (target->version.mutation_token != 0
-				&& !rf_page_version_equal_v1(&target->version, &binding.version)))
-			return false;
-		typed_target = *target;
-		typed_target.version = binding.version;
-		target = &typed_target;
-	} else if (!cluster_page_data_terminal_binding(target, plan, sources, source_count, &binding))
+	} else if (plan == NULL || !cluster_page_data_terminal_binding(target, plan, sources, source_count, &binding))
 		return false;
 	if (cluster_smgr_which_for(target->identity.locator, InvalidBackendId) != 1
 		|| !cluster_wal_thread_current_v2_ref(&source)
