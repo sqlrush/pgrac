@@ -17238,6 +17238,24 @@ cluster_bufmgr_ack_pi_at_data_v1(const ClusterPageDataReceiptV1 *receipt,
 	}
 	/* The physical writer and WAL origin can be different nodes. Do not
 	 * infer a floor change here; only a later ROOT publication proves it. */
+	if (cluster_trace_tx_identity && !absence_only && plan == NULL
+		&& local.first.record_start != InvalidXLogRecPtr) {
+		const ClusterControlRootIdentity *origin = &local.first.source.claim.identity;
+		bool from_x = receipt->pi_cut.binding_generation != 0;
+
+		fprintf(stderr, "PI event=PI_RETIRE_RELEASE tag=%u/%u/%u/%d/%u "
+				"v_pi=" UINT64_FORMAT " v_disk=" UINT64_FORMAT
+				" writer=%d proof=%s observer=%d holder=%d wal_node=%d wal_boot=" UINT64_FORMAT
+				" thread=%u database=" UINT64_FORMAT " system=" UINT64_FORMAT
+				" released_lsn=" UINT64_FORMAT " revision=" UINT64_FORMAT "\n",
+				tag.spcOid, tag.dbOid, tag.relNumber, tag.forkNum, tag.blockNum,
+				local.last.version.mutation_token, receipt->target.version.mutation_token,
+				from_x ? receipt->pi_cut.holder.assertion.requester_node : -1,
+				from_x ? "holder_write" : "storage_readback", from_x ? -1 : receipt->storage_cut.master_node,
+				cluster_node_id, (int)origin->origin_node_id, origin->origin_owner_incarnation,
+				origin->origin_thread_id, local.first.source.claim.database_incarnation,
+				origin->system_identifier, local.first.record_start, local.revision);
+	}
 	*out = ack;
 	return true;
 }
