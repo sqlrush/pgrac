@@ -120,13 +120,18 @@ segment files for the extent of the capture.
 
 ## PI counters
 
-The fixture owns one SQL adapter, `pingpong.pi_snapshot(regclass, integer,
-integer)`, taking relation, fork and block. It returns SQL NULL on installations
-without a counter provider. On an instrumented server, bind its body to the
-reviewed read-only local counter source before starting the campaign. The
-driver calls it on all four controls before arming the first segment and after
-exporting the last segment. This window includes export gaps and background
-retirement of the selected block. Each node uses its own sampling clock.
+Install the TAP probe module on all four nodes. Include
+`test_pgrac_aux_consumer` in `shared_preload_libraries` and set
+`cluster.trace_tx_identity = on` before starting each postmaster. Forked
+processes then append events to the same per-instance, postmaster-lifetime
+file. The 128 MiB limit, a partial write or an unavailable archive makes the
+snapshot unavailable. Events from a producer that disables tracing increment
+the lost count for its block.
+
+The driver calls `pingpong.pi_snapshot(regclass, integer, integer)` for the
+relation, fork and block on all four control connections before arming the
+first segment and after exporting the last. The interval includes export gaps
+and background retirement. Each instance supplies its own monotonic clock.
 
 The adapter returns a JSONB object with these fields.
 

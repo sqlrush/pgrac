@@ -24,6 +24,8 @@
 #include "postgres.h"
 
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 
 #include "access/heapam.h"
 #include "access/htup_details.h"
@@ -33,6 +35,8 @@
 #include "catalog/pg_class.h"
 #include "catalog/pg_type.h"
 #include "cluster/cluster_pcm_lock.h"
+#include "cluster/cluster_pi_write.h"
+#include "cluster/cluster_membership.h"
 #include "cluster/cluster_qvotec.h"
 #include "cluster/cluster_guc.h"
 #include "cluster/cluster_space_storage.h"
@@ -64,6 +68,7 @@ PG_FUNCTION_INFO_V1(test_pgrac_rx_trace_export);
 PG_FUNCTION_INFO_V1(test_pgrac_rx_trace_release);
 PG_FUNCTION_INFO_V1(test_pgrac_lease_snapshot);
 PG_FUNCTION_INFO_V1(test_pgrac_clock_ticks);
+PG_FUNCTION_INFO_V1(test_pgrac_pi_snapshot);
 
 static uint64 operation_sequence;
 
@@ -72,6 +77,207 @@ probe_superuser(void)
 {
 	if (!superuser())
 		ereport(ERROR, (errmsg("consumer observation requires superuser")));
+}
+
+/* Test-only, postmaster-lifetime archive. All forked senders inherit the same
+ * unlinked append-only file. There is no database shared-memory allocation
+ * or restart state. A short append poisons the common open file description;
+ * an incomplete capture can never certify zero activity. */
+typedef struct ProbePiRecord {
+	BufferTag tag;
+	uint32 outcome;
+} ProbePiRecord;
+#define PROBE_PI_MAX_BYTES (128 * 1024 * 1024)
+#define PROBE_PI_DISABLED CLUSTER_PI_OUTCOME_COUNT
+static FILE *pi_archive;
+static ProbePiRecord shutdown_records[64];
+static unsigned shutdown_count;
+static bool shutdown_overflow;
+
+static void
+probe_pi_invalidate(int fd)
+{
+	int flags = fcntl(fd, F_GETFL);
+	if (flags >= 0)
+		(void) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
+static void
+probe_pi_append(const ProbePiRecord *records, unsigned count)
+{
+	int fd = fileno(pi_archive);
+	struct stat st;
+	Size len = count * sizeof(*records);
+	ssize_t written;
+
+	if (fstat(fd, &st) != 0 || st.st_size > PROBE_PI_MAX_BYTES - (off_t) len) {
+		probe_pi_invalidate(fd);
+		return;
+	}
+	do {
+		written = write(fd, records, len);
+	} while (written < 0 && errno == EINTR);
+	if (written != (ssize_t) len)
+		probe_pi_invalidate(fd);
+}
+
+static void
+probe_pi_event(const BufferTag *tag, ClusterPiTraceOutcome outcome)
+{
+	int saved_errno = errno;
+	ProbePiRecord record;
+
+	if (tag != NULL) {
+		record.tag = *tag;
+		record.outcome = cluster_trace_tx_identity ? outcome : PROBE_PI_DISABLED;
+	}
+	/* Only accumulate private scalars while the stop census holds its
+	 * directory lock. Its NULL callback follows the lock release. */
+	if (outcome == CLUSTER_PI_SHUTDOWN) {
+		if (tag != NULL) {
+			if (shutdown_count < lengthof(shutdown_records))
+				shutdown_records[shutdown_count++] = record;
+			else
+				shutdown_overflow = true;
+		} else {
+			if (shutdown_overflow)
+				probe_pi_invalidate(fileno(pi_archive));
+			else if (shutdown_count != 0)
+				probe_pi_append(shutdown_records, shutdown_count);
+			shutdown_count = 0;
+			shutdown_overflow = false;
+		}
+	} else if (tag != NULL)
+		probe_pi_append(&record, 1);
+	errno = saved_errno;
+}
+
+PGDLLEXPORT void _PG_init(void);
+void
+_PG_init(void)
+{
+#ifndef EXEC_BACKEND
+	int fd, flags;
+
+	if (!process_shared_preload_libraries_in_progress || IsUnderPostmaster
+		|| !cluster_trace_tx_identity)
+		return;
+	pi_archive = tmpfile();
+	if (pi_archive == NULL)
+		return;
+	fd = fileno(pi_archive);
+	flags = fcntl(fd, F_GETFL);
+	if (flags < 0 || fcntl(fd, F_SETFL, flags | O_APPEND) < 0
+		|| fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+		fclose(pi_archive);
+		pi_archive = NULL;
+		return;
+	}
+	cluster_pcm_pi_trace_hook = probe_pi_event;
+#endif
+}
+
+/* Sample all producer records up to a fixed byte boundary. The same control
+ * connection serves successive calls. Cache its last exact-tag prefix. */
+static bool
+probe_pi_counts(const BufferTag *tag, uint64 counts[CLUSTER_PI_OUTCOME_COUNT + 1], ino_t *inode)
+{
+	static BufferTag previous;
+	static off_t consumed;
+	static uint64 totals[CLUSTER_PI_OUTCOME_COUNT + 1];
+	ProbePiRecord batch[256];
+	struct stat st;
+	uint64 next[CLUSTER_PI_OUTCOME_COUNT + 1] = {0};
+	off_t offset = 0;
+	int flags, fd;
+
+	if (pi_archive == NULL)
+		return false;
+	fd = fileno(pi_archive);
+	flags = fcntl(fd, F_GETFL);
+	if (flags < 0 || (flags & (O_APPEND | O_NONBLOCK)) != O_APPEND
+		|| fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)
+		|| st.st_size < consumed || st.st_size > PROBE_PI_MAX_BYTES
+		|| st.st_size % sizeof(ProbePiRecord) != 0)
+		return false;
+	if (BufferTagsEqual(tag, &previous)) {
+		memcpy(next, totals, sizeof(next));
+		offset = consumed;
+	}
+	while (offset < st.st_size) {
+		Size len = Min((off_t) sizeof(batch), st.st_size - offset);
+		ssize_t got;
+		do {
+			got = pread(fd, batch, len, offset);
+		} while (got < 0 && errno == EINTR);
+		if (got != (ssize_t) len)
+			return false;
+		for (unsigned i = 0; i < len / sizeof(*batch); i++) {
+			if (batch[i].outcome > PROBE_PI_DISABLED)
+				return false;
+			if (BufferTagsEqual(tag, &batch[i].tag))
+				next[batch[i].outcome]++;
+		}
+		offset += len;
+	}
+	flags = fcntl(fd, F_GETFL);
+	if (flags < 0 || (flags & (O_APPEND | O_NONBLOCK)) != O_APPEND)
+		return false;
+	previous = *tag;
+	consumed = offset;
+	memcpy(totals, next, sizeof(next));
+	memcpy(counts, next, sizeof(next));
+	*inode = st.st_ino;
+	return true;
+}
+
+Datum
+test_pgrac_pi_snapshot(PG_FUNCTION_ARGS)
+{
+	Relation rel;
+	ClusterSpaceIdentity identity;
+	BufferTag tag;
+	uint64 counts[CLUSTER_PI_OUTCOME_COUNT + 1], boot;
+	instr_time sample;
+	ino_t inode;
+	int fork = PG_GETARG_INT32(1), block = PG_GETARG_INT32(2);
+	StringInfoData json;
+
+	probe_superuser();
+	if (pi_archive == NULL || !cluster_trace_tx_identity || block < 0
+		|| fork < MAIN_FORKNUM || fork > VISIBILITYMAP_FORKNUM)
+		PG_RETURN_NULL();
+	rel = table_open(PG_GETARG_OID(0), AccessShareLock);
+	if (rel->rd_rel->relpersistence != RELPERSISTENCE_PERMANENT
+		|| !cluster_space_relation_get_identity(rel, &identity)) {
+		table_close(rel, AccessShareLock);
+		PG_RETURN_NULL();
+	}
+	InitBufferTag(&tag, &rel->rd_locator, fork, block);
+	boot = cluster_membership_get_last_admitted_incarnation(cluster_node_id);
+	INSTR_TIME_SET_CURRENT(sample);
+	if (!boot || !probe_pi_counts(&tag, counts, &inode)) {
+		table_close(rel, AccessShareLock);
+		PG_RETURN_NULL();
+	}
+	table_close(rel, AccessShareLock);
+	initStringInfo(&json);
+	appendStringInfo(&json, "{\"enabled\":true,\"node\":%d,\"tag\":[%u,%u,%u,%d,%u],"
+		"\"boot\":\"" UINT64_FORMAT "\",\"generation\":\"" UINT64_FORMAT "\",\"incarnation\":\"",
+		cluster_node_id, tag.spcOid, tag.dbOid, tag.relNumber, fork, tag.blockNum,
+		boot, (uint64) inode);
+	for (unsigned i = 0; i < sizeof(identity.incarnation); i++)
+		appendStringInfo(&json, "%02x", identity.incarnation[i]);
+	appendStringInfo(&json, "\",\"sample_us\":" UINT64_FORMAT ",\"lost\":" UINT64_FORMAT ","
+		"\"PI_SUPERSEDE\":{\"create\":" UINT64_FORMAT ",\"supersede\":" UINT64_FORMAT
+		",\"replay\":" UINT64_FORMAT ",\"wait\":" UINT64_FORMAT ",\"reverse\":" UINT64_FORMAT
+		",\"refused\":" UINT64_FORMAT "},\"PI_RETIRE\":{\"holder\":" UINT64_FORMAT
+		",\"master\":" UINT64_FORMAT ",\"refused\":" UINT64_FORMAT ",\"shutdown\":" UINT64_FORMAT "}}",
+		(uint64) INSTR_TIME_GET_MICROSEC(sample), counts[PROBE_PI_DISABLED], counts[CLUSTER_PI_CREATE],
+		counts[CLUSTER_PI_SUPERSEDE], counts[CLUSTER_PI_REPLAY], counts[CLUSTER_PI_WAIT],
+		counts[CLUSTER_PI_REVERSE], counts[CLUSTER_PI_REPLACE_REFUSED], counts[CLUSTER_PI_RELEASE_HOLDER],
+		counts[CLUSTER_PI_CLEAR_MASTER], counts[CLUSTER_PI_RETIRE_REFUSED], counts[CLUSTER_PI_SHUTDOWN]);
+	PG_RETURN_DATUM(DirectFunctionCall1(jsonb_in, CStringGetDatum(json.data)));
 }
 
 /* Units of the executing Linux server's /proc/pid/stat CPU counters. */

@@ -1204,6 +1204,16 @@ UT_TEST(test_parked_forward_coverage_consumes_the_original_claim)
 	replace_end(&f);
 }
 
+static uint32 pi_observed_outcomes[CLUSTER_PI_OUTCOME_COUNT];
+static BufferTag pi_observed_tag;
+
+static void
+pi_observe_outcome(const BufferTag *tag, ClusterPiTraceOutcome outcome)
+{
+	if (tag != NULL && BufferTagsEqual(tag, &pi_observed_tag))
+		pi_observed_outcomes[outcome]++;
+}
+
 /* A new FORWARD owns a single claimed attempt.  Use its real capture entry
  * with no coverage job or WAL history input. */
 static void
@@ -1231,6 +1241,9 @@ capture_new_version(uint64 token, bool newer)
 	f.last.version.mutation_token = token;
 	((PageHeader) f.page.data)->pd_block_scn = token;
 	events = cluster_pcm_pi_version_events();
+	pi_observed_tag = f.old.local.resource;
+	memset(pi_observed_outcomes, 0, sizeof(pi_observed_outcomes));
+	cluster_pcm_pi_trace_hook = pi_observe_outcome;
 	result = cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(&work, 7,
 		&f.prepared, f.page.data, &f.last, 83, 61);
 	if (newer) {
@@ -1255,6 +1268,10 @@ capture_new_version(uint64 token, bool newer)
 		UT_ASSERT_EQ(result, RESOURCE_X_APPLY_RECOVERY_BLOCKED);
 		UT_ASSERT(memcmp(&before, f.old.source.m.state, sizeof(before)) == 0);
 	}
+	cluster_pcm_pi_trace_hook = NULL;
+	UT_ASSERT_EQ(pi_observed_outcomes[newer ? CLUSTER_PI_SUPERSEDE :
+		(scn_local(token) == 80 ? CLUSTER_PI_REPLACE_REFUSED : CLUSTER_PI_REVERSE)], 1);
+	UT_ASSERT_EQ(pi_observed_outcomes[CLUSTER_PI_RELEASE_HOLDER] + pi_observed_outcomes[CLUSTER_PI_CLEAR_MASTER], 0);
 	UT_ASSERT_EQ(cluster_pcm_pi_version_events().supersede_not_newer, events.supersede_not_newer + !newer);
 	UT_ASSERT_EQ(cluster_pcm_pi_version_events().superseded, events.superseded + newer);
 	UT_ASSERT_EQ(replace_references, refs);
@@ -1327,8 +1344,14 @@ UT_TEST(test_equal_reader_requires_canonical_content_and_original_mutation)
 			replace_checksums = true;
 			((PageHeader)copy.data)->pd_checksum = pg_checksum_page(copy.data, wal.identity.blockno);
 		}
+		pi_observed_tag = f.block.common.logical_assertion.resource;
+		memset(pi_observed_outcomes, 0, sizeof(pi_observed_outcomes));
+		cluster_pcm_pi_trace_hook = pi_observe_outcome;
 		result = cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(&work, 7,
 			&f.prepared, copy.data, &wal, 83, 61);
+		cluster_pcm_pi_trace_hook = NULL;
+		/* A new reader at equal version owns a fresh transport authorization. */
+		UT_ASSERT_EQ(pi_observed_outcomes[CLUSTER_PI_REPLAY], 0);
 		if (fault != 2) {
 			UT_ASSERT_EQ(result, RESOURCE_X_APPLY_RECOVERY_BLOCKED);
 			UT_ASSERT(memcmp(&before, f.old.source.m.state, sizeof(before)) == 0);

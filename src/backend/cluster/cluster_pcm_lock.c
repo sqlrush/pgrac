@@ -10777,6 +10777,8 @@ pcm_normal_stop_scan(bool require_pi_retired, bool retire_pi, BufferTag *tag_out
 			/* All current holders have really checkpointed this sealed
 			 * formation. Retire only conservative PI metadata, including
 			 * zero-watermark declarations; never erase protocol state. */
+			if (cluster_pcm_pi_trace_hook)
+				cluster_pcm_pi_trace_hook(&entry->tag, CLUSTER_PI_SHUTDOWN);
 			pg_atomic_write_u32(&entry->pi_holders_bitmap, 0);
 			entry->pi_watermark_lsn = InvalidXLogRecPtr;
 			entry->pi_watermark_scn = InvalidScn;
@@ -10873,6 +10875,8 @@ pcm_normal_stop_scan(bool require_pi_retired, bool retire_pi, BufferTag *tag_out
 	}
 	LWLockRelease(&ClusterPcm->htab_lock.lock);
 done:
+	if (retire_pi && cluster_pcm_pi_trace_hook)
+		cluster_pcm_pi_trace_hook(NULL, CLUSTER_PI_SHUTDOWN);
 	if (report) {
 		report->unavailable = reason;
 		return CLUSTER_NORMAL_STOP_INVALID;
@@ -13350,6 +13354,7 @@ pcm_pi_compare_version(const ClusterPageWalBindingV1 *previous, SCN old_version,
 /* Process-local event counts. A sample is emitted only for an observed
  * transition, after releasing the entry and its pin. */
 static ClusterPiVersionEvents pcm_pi_events;
+ClusterPiTraceHook cluster_pcm_pi_trace_hook = NULL;
 
 ClusterPiVersionEvents
 cluster_pcm_pi_version_events(void)
@@ -13422,6 +13427,8 @@ cluster_pcm_local_pi_data_admissible_v1(const ClusterPcmLocalPiSnapshotV1 *local
 	}
 	LWLockRelease(&ref.entry->entry_lock.lock);
 	pcm_entry_ref_release(&ref);
+	if (decision == PCM_PI_VERSION_ORIGIN_CONFLICT && cluster_pcm_pi_trace_hook)
+		cluster_pcm_pi_trace_hook(&tag, CLUSTER_PI_RETIRE_REFUSED);
 	if (decision == PCM_PI_VERSION_ORIGIN_CONFLICT)
 		pcm_pi_version_event("PI_RETIRE_ORIGIN_CONFLICT", &tag, previous, disk->version.mutation_token,
 			&pcm_pi_events.retire_not_newer);
@@ -13478,6 +13485,12 @@ cluster_pcm_local_pi_retire_v1(const ClusterPcmLocalPiSnapshotV1 *local,
 		pcm_local_pi_release_locked(ref.entry);
 	LWLockRelease(&ref.entry->entry_lock.lock);
 	pcm_entry_ref_release(&ref);
+	if (cluster_pcm_pi_trace_hook) {
+		if (decision == PCM_PI_VERSION_ORIGIN_CONFLICT)
+			cluster_pcm_pi_trace_hook(&local->resource, CLUSTER_PI_RETIRE_REFUSED);
+		else if (result && releasing)
+			cluster_pcm_pi_trace_hook(&local->resource, CLUSTER_PI_RELEASE_HOLDER);
+	}
 	if (decision == PCM_PI_VERSION_ORIGIN_CONFLICT)
 		pcm_pi_version_event("PI_RETIRE_ORIGIN_CONFLICT", &local->resource, previous,
 			target.version.mutation_token, &pcm_pi_events.retire_not_newer);
@@ -14660,6 +14673,8 @@ pcm_pi_master_retired(const BufferTag *tag, uint64 binding_generation, uint64 ma
 	uint32 holders)
 {
 	pcm_pi_events.retired_master++;
+	if (cluster_pcm_pi_trace_hook)
+		cluster_pcm_pi_trace_hook(tag, CLUSTER_PI_CLEAR_MASTER);
 	if (cluster_trace_tx_identity)
 		fprintf(stderr, "PI event=PI_RETIRE_MASTER tag=%u/%u/%u/%d/%u binding=" UINT64_FORMAT
 				" master_session=" UINT64_FORMAT " holders=%u count=" UINT64_FORMAT "\n",
@@ -28627,6 +28642,7 @@ cluster_pcm_lock_resource_x_resident_image_preserved_exact(
 {
 	PcmEntryRef ref;
 	PcmEntryAcquireResult acquired;
+	bool created = false;
 	ResourceXApplyResult result;
 
 	if (base == NULL || page == NULL || base->generation >= UINT64_MAX-1
@@ -28643,10 +28659,14 @@ cluster_pcm_lock_resource_x_resident_image_preserved_exact(
 	LWLockAcquire(&ref.entry->entry_lock.lock, LW_EXCLUSIVE);
 	result = pcm_resource_x_resident_preserved_locked(ref.entry, base, page);
 	if (result == RESOURCE_X_APPLY_LOCAL_WAIT && base->generation != 0
-		&& base->reservation_token != 0)
+		&& base->reservation_token != 0) {
 		result = pcm_resource_x_local_pi_seal_locked(ref.entry, base, page);
+		created = result == RESOURCE_X_APPLY_APPLIED;
+	}
 	LWLockRelease(&ref.entry->entry_lock.lock);
 	pcm_entry_ref_release(&ref);
+	if (created && cluster_pcm_pi_trace_hook)
+		cluster_pcm_pi_trace_hook(&base->tag, CLUSTER_PI_CREATE);
 	return result;
 }
 
@@ -29413,6 +29433,7 @@ pcm_resource_x_acquire_s_source_prepare_internal(const ResourceXDecodedFrame *bl
 	bool replace = false;
 	SCN old_version = InvalidScn, new_version = InvalidScn;
 	PcmPiVersionDecision version = PCM_PI_VERSION_INVALID;
+	bool had_pi = false;
 	uint32 retained_pi_crc = 0;
 	uint64 retained_foreign_revision = 0;
 
@@ -29443,6 +29464,7 @@ pcm_resource_x_acquire_s_source_prepare_internal(const ResourceXDecodedFrame *bl
 	}
 	result = pcm_resource_x_s_source_ack_capacity_locked(ref.entry, state);
 	if (result != RESOURCE_X_APPLY_APPLIED) goto done;
+	had_pi = state->pi_carrier.pi_refs != 0;
 	if (!state->pi_carrier.pi_refs && state->pi_carrier.transport_refs
 		&& !pcm_resource_x_s_source_block_matches(state, &canonical)) {
 		result = RESOURCE_X_APPLY_LOCAL_WAIT; goto done;
@@ -29679,6 +29701,23 @@ done:
 	else if (version == PCM_PI_VERSION_NEWER && result == RESOURCE_X_APPLY_APPLIED)
 		pcm_pi_version_event("PI_SUPERSEDE", &canonical.common.logical_assertion.resource,
 			old_version, new_version, &pcm_pi_events.superseded);
+	if (had_pi && cluster_pcm_pi_trace_hook) {
+		ClusterPiTraceOutcome outcome;
+
+		if (result == RESOURCE_X_APPLY_LOCAL_WAIT)
+			outcome = CLUSTER_PI_WAIT;
+		else if (result == RESOURCE_X_APPLY_DUPLICATE)
+			outcome = CLUSTER_PI_REPLAY;
+		else if (version == PCM_PI_VERSION_OLDER)
+			outcome = CLUSTER_PI_REVERSE;
+		else if (result != RESOURCE_X_APPLY_APPLIED)
+			outcome = CLUSTER_PI_REPLACE_REFUSED;
+		else if (version == PCM_PI_VERSION_NEWER)
+			outcome = CLUSTER_PI_SUPERSEDE;
+		else
+			return result; /* No version change or retransmission. */
+		cluster_pcm_pi_trace_hook(&canonical.common.logical_assertion.resource, outcome);
+	}
 	return result;
 }
 
@@ -30006,6 +30045,7 @@ cluster_pcm_lock_resource_x_acquire_s_source_publish_exact(const ResourceXDecode
 	ClusterPcmResourceXBootstrapRound *round;
 	bool resume_shared_read;
 	bool reuse_carrier;
+	bool created = false;
 
 	if (buffer_id < 0 || finished == NULL || !pcm_resource_x_s_source_block_valid(block, master, &canonical)
 		|| !pcm_resource_x_s_source_native_valid(prepared, &canonical.common.logical_assertion.resource))
@@ -30082,6 +30122,7 @@ cluster_pcm_lock_resource_x_acquire_s_source_publish_exact(const ResourceXDecode
 		result = RESOURCE_X_APPLY_RECOVERY_BLOCKED; goto done;
 	}
 	carrier.returned_s_conversion = resume_shared_read;
+	created = !reuse_carrier && carrier.pi_refs != 0;
 	state->pi_carrier = carrier; /* move both references, before either send */
 	state->holder_status.valid = RESOURCE_X_HOLDER_PAIR_PUBLISHED;
 	state->holder_image.valid = RESOURCE_X_HOLDER_PAIR_PUBLISHED;
@@ -30095,6 +30136,8 @@ cluster_pcm_lock_resource_x_acquire_s_source_publish_exact(const ResourceXDecode
 done:
 	LWLockRelease(&ref.entry->entry_lock.lock);
 	pcm_entry_ref_release(&ref);
+	if (created && cluster_pcm_pi_trace_hook)
+		cluster_pcm_pi_trace_hook(&canonical.common.logical_assertion.resource, CLUSTER_PI_CREATE);
 	return result;
 }
 

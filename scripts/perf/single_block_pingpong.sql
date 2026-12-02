@@ -24,9 +24,7 @@ CREATE FUNCTION pingpong.trace_release(bigint) RETURNS boolean
   AS '$libdir/test_pgrac_aux_consumer', 'test_pgrac_rx_trace_release' LANGUAGE C STRICT;
 CREATE FUNCTION pingpong.clock_ticks() RETURNS bigint
   AS '$libdir/test_pgrac_aux_consumer', 'test_pgrac_clock_ticks' LANGUAGE C STABLE;
--- Replace the body with the installed read-only counter provider when available.
--- NULL preserves unknown coverage for servers without PI instrumentation.
 CREATE FUNCTION pingpong.pi_snapshot(regclass, integer, integer) RETURNS jsonb
-  LANGUAGE sql STABLE STRICT AS 'SELECT NULL::jsonb';
+  AS '$libdir/test_pgrac_aux_consumer', 'test_pgrac_pi_snapshot' LANGUAGE C VOLATILE STRICT;
 COMMIT;
 VACUUM (FREEZE, ANALYZE) pingpong.aux_mutate;

@@ -252,6 +252,27 @@ typedef struct ClusterPiVersionEvents {
 } ClusterPiVersionEvents;
 
 extern ClusterPiVersionEvents cluster_pcm_pi_version_events(void);
+typedef enum ClusterPiTraceOutcome {
+	CLUSTER_PI_CREATE,
+	CLUSTER_PI_SUPERSEDE,
+	CLUSTER_PI_REPLAY,
+	CLUSTER_PI_WAIT,
+	CLUSTER_PI_REVERSE,
+	CLUSTER_PI_REPLACE_REFUSED,
+	CLUSTER_PI_RELEASE_HOLDER,
+	CLUSTER_PI_CLEAR_MASTER,
+	CLUSTER_PI_RETIRE_REFUSED,
+	CLUSTER_PI_SHUTDOWN,
+	CLUSTER_PI_OUTCOME_COUNT
+} ClusterPiTraceOutcome;
+
+/* Optional observer, installed before fork. It cannot authorize a transition.
+ * The callback must not throw, allocate, or acquire a database lock.
+ * SHUTDOWN tags are delivered under the directory lock. Buffer them until
+ * the matching NULL-tag callback after lock release before doing any I/O. */
+typedef void (*ClusterPiTraceHook)(const BufferTag *, ClusterPiTraceOutcome);
+extern PGDLLIMPORT ClusterPiTraceHook cluster_pcm_pi_trace_hook;
+
 /* Read-only check of the sealed PI body before DATA can discard a native
  * buffer. The release owner must still revalidate its snapshot under lock. */
 extern bool cluster_pcm_local_pi_data_admissible_v1(const ClusterPcmLocalPiSnapshotV1 *local,
