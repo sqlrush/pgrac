@@ -308,7 +308,7 @@ wal_change_valid(const ClusterSpaceWalChange *change)
 }
 
 bool
-cluster_space_wal_encode(const ClusterSpaceWalChange *change, void *bytes, size_t length)
+cluster_space_wal_reencode(const ClusterSpaceWalChange *change, void *bytes, size_t length)
 {
 	uint8 encoded[CLUSTER_SPACE_WAL_BYTES];
 
@@ -329,6 +329,13 @@ cluster_space_wal_encode(const ClusterSpaceWalChange *change, void *bytes, size_
 		return false;
 	memcpy(bytes, encoded, sizeof(encoded));
 	return true;
+}
+
+bool
+cluster_space_wal_encode(const ClusterSpaceWalChange *change, void *bytes, size_t length)
+{
+	return change != NULL && scn_page_token_follows(change->result_token, change->before_token)
+		&& cluster_space_wal_reencode(change, bytes, length);
 }
 
 bool

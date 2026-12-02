@@ -31,6 +31,7 @@
 #include "access/xlog.h"
 #include "access/xlog_internal.h"
 #include "access/xloginsert.h"
+#include "cluster/cluster_scn.h"
 #include "catalog/pg_control.h"
 #include "common/pg_lzcompress.h"
 #include "executor/instrument.h"
@@ -156,6 +157,7 @@ XLogEncodePageVersionEdgeV1(uint8 *output, Size output_capacity,
 	for (i = 0; i < entry_count; i++)
 	{
 		if (!xlog_page_edge_entry_valid(&entries[i]) ||
+			!scn_page_token_follows(result_token, entries[i].before.mutation_token) ||
 			(i > 0 && entries[i - 1].block_id >= entries[i].block_id))
 			return false;
 		for (j = 0; j < i; j++)

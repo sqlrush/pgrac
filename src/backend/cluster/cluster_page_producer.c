@@ -25,20 +25,9 @@ incarnation_nonzero(const uint8 incarnation[16])
 static uint64
 allocate_after_validated(SCN predecessor)
 {
-	SCN token;
+	SCN token = cluster_scn_allocate_page_token(predecessor);
 
-	if (scn_local(predecessor) == SCN_MAX_LOCAL)
-		return 0;
-	if (predecessor != InvalidScn && scn_local(cluster_scn_current()) < scn_local(predecessor)) {
-		/* Observe advances past the predecessor; allocation needs one more tick. */
-		if (scn_local(predecessor) == SCN_MAX_LOCAL - 1)
-			return 0;
-		cluster_scn_observe(predecessor);
-	}
-	token = cluster_scn_advance();
-	if (!SCN_NODE_ID_VALID(scn_node_id(token)) || scn_local(token) <= scn_local(predecessor))
-		return 0;
-	return token;
+	return scn_page_token_follows(token, predecessor) ? token : InvalidScn;
 }
 
 uint64
@@ -60,11 +49,23 @@ rf_page_mutation_token_after(const uint64 *predecessors, size_t count)
 }
 
 uint64
-rf_page_mutation_token_initial(RfPageInitialTokenKind kind)
+rf_page_mutation_token_initial(RfPageInitialTokenKind kind, const Page *pages, size_t count)
 {
 	if (kind != RF_PAGE_TOKEN_NEW_PAGE && kind != RF_PAGE_TOKEN_UNFORMATTED_PAGE
 		&& kind != RF_PAGE_TOKEN_INITDB)
 		return 0;
+	if (count == 0) {
+		/* The creation owner verified the target fork/block is absent. */
+		if (kind != RF_PAGE_TOKEN_NEW_PAGE || pages != NULL)
+			return 0;
+	} else {
+		if (pages == NULL)
+			return 0;
+		for (size_t i = 0; i < count; ++i)
+			if (pages[i] == NULL || !PageIsNew(pages[i])
+				|| ((PageHeader)pages[i])->pd_block_scn != InvalidScn)
+				return 0;
+	}
 	return allocate_after_validated(InvalidScn);
 }
 
@@ -110,7 +111,8 @@ rf_page_producer_prepare_v1(const RfPageProducerComponentV1 *components, uint8 c
 	uint64 predecessors[RF_PAGE_PRODUCER_MAX_COMPONENTS];
 	size_t present = 0;
 	RfPageInitialTokenKind initial_kind = RF_PAGE_TOKEN_NEW_PAGE;
-	bool has_ordinary_page = false;
+	Page initial_pages[RF_PAGE_PRODUCER_MAX_COMPONENTS];
+	size_t initial_count = 0;
 	uint64 token;
 	int i;
 	int j;
@@ -140,11 +142,13 @@ rf_page_producer_prepare_v1(const RfPageProducerComponentV1 *components, uint8 c
 			if (component->before_kind != RF_PAGE_STATE_ABSENT)
 				memcpy(entry->before.segment_incarnation, component->segment_incarnation, 16);
 			entry->before.mutation_token = (uint64)((PageHeader)component->page)->pd_block_scn;
-			has_ordinary_page = true;
 			if (component->before_kind == RF_PAGE_STATE_PRESENT)
 				predecessors[present++] = entry->before.mutation_token;
-			else if (component->before_kind == RF_PAGE_STATE_UNFORMATTED)
-				initial_kind = RF_PAGE_TOKEN_UNFORMATTED_PAGE;
+			else {
+				initial_pages[initial_count++] = component->page;
+				if (component->before_kind == RF_PAGE_STATE_UNFORMATTED)
+					initial_kind = RF_PAGE_TOKEN_UNFORMATTED_PAGE;
+			}
 			memcpy(entry->result_incarnation, component->segment_incarnation, 16);
 			prepared.ordinary_pages[i] = component->page;
 		} else if (component->page_class == RF_PAGE_CLASS_REBUILDABLE_FSM)
@@ -155,8 +159,8 @@ rf_page_producer_prepare_v1(const RfPageProducerComponentV1 *components, uint8 c
 
 	if (present > 0)
 		token = rf_page_mutation_token_after(predecessors, present);
-	else if (has_ordinary_page)
-		token = rf_page_mutation_token_initial(initial_kind);
+	else if (initial_count > 0)
+		token = rf_page_mutation_token_initial(initial_kind, initial_pages, initial_count);
 	else
 		/* A routed/rebuildable-only WAL batch stamps no page version. */
 		token = allocate_after_validated(InvalidScn);
@@ -187,7 +191,7 @@ rf_page_producer_stamp_v1(RfPageProducerBatchV1 *batch)
 
 		if (entry->page_class != RF_PAGE_CLASS_ORDINARY)
 			continue;
-		if (page == NULL
+		if (page == NULL || !scn_page_token_follows(batch->result_token, entry->before.mutation_token)
 			|| (uint64)((PageHeader)page)->pd_block_scn != entry->before.mutation_token)
 			return false;
 	}

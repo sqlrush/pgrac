@@ -15322,8 +15322,8 @@ cluster_page_structural_owner_current(const ClusterPageStructuralReceiptV2 *rece
 			   && memcmp(&s->terminal.storage_cut, &receipt->storage_cut,
 						 sizeof(receipt->storage_cut))
 					  == 0
-			   && cluster_space_structure_wal_encode(&s->change, wal, sizeof(wal))
-			   && cluster_space_structure_wal_encode(&receipt->change, expected, sizeof(expected))
+			   && cluster_space_structure_wal_reencode(&s->change, wal, sizeof(wal))
+			   && cluster_space_structure_wal_reencode(&receipt->change, expected, sizeof(expected))
 			   && memcmp(wal, expected, sizeof(wal)) == 0
 			   && cluster_ko_shared_encode_v2(&s->ko, ko, sizeof(ko))
 			   && cluster_ko_shared_encode_v2(&receipt->ko, ko_expected, sizeof(ko_expected))
@@ -15332,7 +15332,7 @@ cluster_page_structural_owner_current(const ClusterPageStructuralReceiptV2 *rece
 	return cluster_ko_shared_structure_observation_v2(receipt->slot, receipt->serial, &terminal,
 													  wal, sizeof(wal))
 		   && memcmp(&terminal, &receipt->terminal, sizeof(terminal)) == 0
-		   && cluster_space_structure_wal_encode(&receipt->change, expected, sizeof(expected))
+		   && cluster_space_structure_wal_reencode(&receipt->change, expected, sizeof(expected))
 		   && memcmp(wal, expected, sizeof(wal)) == 0;
 }
 
@@ -15416,7 +15416,7 @@ cluster_page_structural_from_ko_v2(uint32 slot, uint64 serial,
 					&& decoded.identity.action != CLUSTER_SPACE_WAL_TOMBSTONE)
 				|| !cluster_page_structural_record_v1(&value.terminal, decoded.identity.expected.incarnation,
 					plan, &value.change)
-				|| !cluster_space_structure_wal_encode(&value.change, actual, sizeof(actual))
+				|| !cluster_space_structure_wal_reencode(&value.change, actual, sizeof(actual))
 				|| memcmp(wal, actual, sizeof(wal)) != 0
 				|| !cluster_page_structural_page_covered(&value.terminal, &value.change, page, plan))
 				break;
@@ -15473,10 +15473,10 @@ cluster_page_structural_from_notice_v2(const ClusterPiWritebackNoticeV1 *notice,
 	PG_TRY();
 	{
 		do {
-			if (!cluster_space_structure_wal_encode(&s->change, expected, sizeof(expected))
+			if (!cluster_space_structure_wal_reencode(&s->change, expected, sizeof(expected))
 				|| !cluster_page_structural_record_v1(
 					&s->terminal.binding, s->change.identity.expected.incarnation, plan, &value.change)
-				|| !cluster_space_structure_wal_encode(&value.change, actual, sizeof(actual))
+				|| !cluster_space_structure_wal_reencode(&value.change, actual, sizeof(actual))
 				|| memcmp(expected, actual, sizeof(expected)) != 0)
 				break;
 			value.magic = UINT64_C(0x5047535452454332);
@@ -15532,7 +15532,7 @@ cluster_page_structural_pi_fact_v2(const ClusterPageStructuralReceiptV2 *receipt
 		|| !cluster_ko_shared_structure_observation_v2(
 			receipt->slot, receipt->serial, &proof->terminal.binding, actual, sizeof(actual))
 		|| memcmp(&proof->terminal.binding, &receipt->terminal, sizeof(receipt->terminal)) != 0
-		|| !cluster_space_structure_wal_encode(&receipt->change, expected, sizeof(expected))
+		|| !cluster_space_structure_wal_reencode(&receipt->change, expected, sizeof(expected))
 		|| memcmp(actual, expected, sizeof(actual)) != 0
 		|| !cluster_ko_shared_structure_peer_v2(receipt->slot, receipt->serial, peer, &proof->ko))
 		return false;

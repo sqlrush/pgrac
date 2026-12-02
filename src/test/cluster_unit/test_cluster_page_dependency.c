@@ -634,9 +634,11 @@ UT_TEST(test_native_delta_decode_ignores_absent_image_fields)
 	memset(&wire, 0, sizeof(wire));
 	*record = fixture.decoded.record.header;
 	next = wire.data + SizeOfXLogRecord;
-	UT_ASSERT(XLogEncodePageVersionEdgeV1((uint8 *)next, BLCKSZ - SizeOfXLogRecord, 7,
+	UT_ASSERT(XLogEncodePageVersionEdgeV1((uint8 *)next, BLCKSZ - SizeOfXLogRecord, 901,
 										  fixture.decoded.record.page_version_edge.entries, 1,
 										  &edge_bytes));
+	/* Recreate the historical native-endian 900 -> 7 edge. */
+	memcpy(next + 8, &fixture.decoded.record.page_version_edge.result_token, sizeof(uint64));
 	next += edge_bytes;
 	block_header.id = 0;
 	block_header.fork_flags = MAIN_FORKNUM | BKPBLOCK_HAS_DATA;

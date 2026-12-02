@@ -198,6 +198,16 @@ scn_local(SCN scn)
 }
 
 
+/* Production page edges advance logical time across origins. A zero
+ * predecessor denotes a birth. Historical replay compares exact tokens. */
+static inline bool
+scn_page_token_follows(SCN result, SCN before)
+{
+	return SCN_NODE_ID_VALID(scn_node_id(result))
+		&& (before == InvalidScn || (SCN_NODE_ID_VALID(scn_node_id(before)) && scn_local(before) != 0))
+		&& scn_local(result) > scn_local(before);
+}
+
 #ifndef FRONTEND
 
 #include "datatype/timestamp.h" /* TimestampTz (backend only) */
@@ -238,6 +248,7 @@ extern SCN cluster_scn_time_predecessor(SCN scn);
  * Public advance / observe API (single-node; spec-1.15 + spec-1.16).
  */
 extern SCN cluster_scn_advance(void);
+extern SCN cluster_scn_allocate_page_token(SCN predecessor);
 extern void cluster_scn_observe(SCN remote_scn);
 extern SCN cluster_scn_current(void);
 extern uint64 cluster_scn_advance_count(void);

@@ -14,4 +14,6 @@ cluster_scn_observe(SCN predecessor)
 	if (scn_local(predecessor) >= TEST_PAGE_CLOCK)
 		TEST_PAGE_CLOCK = scn_local(predecessor) + 1;
 }
+#include "test_page_producer_allocate.h"
+
 #undef TEST_PAGE_CLOCK

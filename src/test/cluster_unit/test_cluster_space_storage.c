@@ -478,6 +478,9 @@ pg_strong_random(void *bytes, size_t len)
 	return true;
 }
 
+#ifndef TEST_SPACE_REAL_PAGE_CLOCK
+#include "test_page_producer_allocate.h"
+
 SCN
 cluster_scn_current(void)
 {
@@ -496,6 +499,8 @@ cluster_scn_observe(SCN token)
 	if (scn_local(token) >= next_token - 1)
 		next_token = scn_local(token) + 2;
 }
+
+#endif
 
 bool
 cluster_wal_thread_current_v2_ref(ClusterWalSourceRef *out)
@@ -2280,7 +2285,7 @@ truncate_record(XLogReaderState *reader, DecodedXLogRecord *decoded)
 	reservation->result_token = change->result_token;
 	reservation->first_block = reservation->result.next_block = 4;
 	if (!cluster_space_reservation_page_encode(&reservation->before, 99, pages[1].data, BLCKSZ)
-		|| !cluster_space_structure_wal_encode(&pair, wal_bytes, sizeof(wal_bytes)))
+		|| !cluster_space_structure_wal_reencode(&pair, wal_bytes, sizeof(wal_bytes)))
 		abort();
 	memset(decoded, 0, sizeof(*decoded));
 	memset(reader, 0, sizeof(*reader));

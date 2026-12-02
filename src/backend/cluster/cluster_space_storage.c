@@ -674,7 +674,7 @@ space_relation_create(RelFileLocator locator, uint64 create_serial,
 	rel = smgropen(locator, InvalidBackendId);
 	if (smgrexists(rel, SPACE_FORKNUM))
 		return false;
-	identity->result_token = rf_page_mutation_token_initial(RF_PAGE_TOKEN_NEW_PAGE);
+	identity->result_token = rf_page_mutation_token_initial(RF_PAGE_TOKEN_NEW_PAGE, NULL, 0);
 	if (identity->result_token == 0)
 		return false;
 	identity->result.sequence = 1;
@@ -1760,7 +1760,7 @@ space_drop_prepare_replay(const ClusterSpaceStructureChange *change,
 			goto refused;
 		memcpy(entry->result[i].data, BufferGetPage(entry->buffers[i]), BLCKSZ);
 	}
-	if (!cluster_space_structure_wal_encode(change, wal, sizeof(wal))
+	if (!cluster_space_structure_wal_reencode(change, wal, sizeof(wal))
 		|| !cluster_space_recovery_prepare(&input, 1, expected, entry->result[0].data,
 										   entry->result[1].data, &order, &prepared))
 		goto refused;

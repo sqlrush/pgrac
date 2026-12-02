@@ -6551,7 +6551,7 @@ cluster_ko_shared_structure_accept_v2(const ClusterPiWritebackNoticeV1 *notice, 
 	incoming.terminal = fact.proof.structural.terminal.binding;
 	if (incoming.request.peer_node != cluster_node_id
 		|| incoming.request.origin_node == cluster_node_id
-		|| !cluster_space_structure_wal_encode(&fact.proof.structural.change, incoming.structure,
+		|| !cluster_space_structure_wal_reencode(&fact.proof.structural.change, incoming.structure,
 											   sizeof(incoming.structure))
 		|| !ko_shared_members(&incoming.request, incoming.peer_boots, &generation)
 		|| memcmp(&incoming.request, &fact.proof.structural.ko, sizeof(incoming.request)) != 0

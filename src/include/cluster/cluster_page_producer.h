@@ -49,7 +49,8 @@ typedef enum RfPageInitialTokenKind {
 /* The owner binds each PRESENT token to its locked page before calling.
  * A zero return refuses the mutation. Neither entry point writes any page. */
 extern uint64 rf_page_mutation_token_after(const uint64 *predecessors, size_t count);
-extern uint64 rf_page_mutation_token_initial(RfPageInitialTokenKind kind);
+/* Supply every existing target. Only a verified absent target takes NULL, 0. */
+extern uint64 rf_page_mutation_token_initial(RfPageInitialTokenKind kind, const Page *pages, size_t count);
 
 extern bool rf_page_producer_prepare_v1(const RfPageProducerComponentV1 *components,
 										uint8 component_count, RfPageProducerBatchV1 *batch);

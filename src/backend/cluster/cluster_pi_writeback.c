@@ -575,7 +575,7 @@ wb_v2_structural_valid(const ClusterPiStructuralFactV2 *s, bool offer)
 	if (!cluster_page_wal_binding_shape_v1(b) || !cluster_wal_claim_v2_ref_valid(&b->source.claim)
 		|| b->flags != CLUSTER_PAGE_WAL_NATIVE_FLUSHED || b->identity.forknum != SPACE_FORKNUM
 		|| b->identity.blockno != 0
-		|| !cluster_space_structure_wal_encode(&s->change, structure, sizeof(structure))
+		|| !cluster_space_structure_wal_reencode(&s->change, structure, sizeof(structure))
 		|| !cluster_ko_shared_encode_v2(ko, ko_bytes, sizeof(ko_bytes))
 		|| ko->verb != CLUSTER_KO_SHARED_REQUEST)
 		return false;
@@ -715,7 +715,7 @@ wb_v2_fact_encode(uint8 *p, const ClusterPiWritebackFactV2 *fact)
 		const ClusterPiStructuralFactV2 *s = &fact->proof.structural;
 		pi_data_put(p + 8, s->durability_flags, 4);
 		pi_data_binding_encode(p + 16, &f->binding);
-		if (!cluster_space_structure_wal_encode(&s->change, p + 248,
+		if (!cluster_space_structure_wal_reencode(&s->change, p + 248,
 												CLUSTER_SPACE_STRUCTURE_WAL_BYTES)
 			|| !cluster_ko_shared_encode_v2(&s->ko, p + 904, CLUSTER_KO_SHARED_V2_BYTES))
 			return false;
