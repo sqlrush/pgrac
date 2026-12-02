@@ -4961,6 +4961,7 @@ check_r11_source_removal_census:
 # Standard PG targets
 # ----------
 clean distclean maintainer-clean:
+	rm -f test_cluster_scn_finish.inc test_cluster_scn_finish.inc.tmp
 	rm -f test_cluster_relation_size.inc
 	rm -f test_cluster_pcm_master_receipt.inc test_cluster_pcm_master_receipt.inc.tmp
 	rm -f test_cluster_first_fill_hot_block.inc test_cluster_first_fill_hot_block.inc.tmp
@@ -5317,14 +5318,15 @@ test_cluster_quorum_decision: test_cluster_quorum_decision.c unit_test.h \
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< \
 		$(CLUSTER_VERSION_O) $(CLUSTER_QUORUM_DECISION_O) -o $@
 
-# test_cluster_scn links cluster_scn.o standalone (spec-1.15 Sprint A).
-# cluster_scn.c references shmem / lwlock / fmgr / superuser / ereport
-# / GetCurrentTimestamp / cluster_injection_should_skip; all stubbed in
-# test_cluster_scn.c since the unit test only exercises pure-function
-# cmp helpers (scn_time_cmp / scn_total_cmp / scn_recovery_cmp) and
-# the inline encoding macros.  Runtime advance/observe paths (LWLock-
-# protected SCN counter) are TAP-tested in t/065_scn_encoding.pl.
-test_cluster_scn: test_cluster_scn.c unit_test.h \
+# Exercise the original Startup finish and private input layouts against the SCN clock.
+test_cluster_scn_finish.inc: $(top_srcdir)/src/backend/access/transam/xlogrecovery.c Makefile
+	awk '/^typedef struct (XLogRecoveryCtlData|ClusterColdTypedReplay)$$/ { emit=1; types++ } \
+	     /^cluster_typed_replay_finish\(/ { print "static void"; emit=1; funcs++ } \
+	     emit { print } /^}/ { emit=0 } \
+	     END { if (types != 2 || funcs != 1 || emit) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
+test_cluster_scn: test_cluster_scn.c unit_test.h test_cluster_scn_finish.inc \
 		$(CLUSTER_VERSION_O) $(CLUSTER_SCN_O) $(CLUSTER_PAGE_PRODUCER_O) cluster_unit_port_stubs.o
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< \
 		$(CLUSTER_VERSION_O) $(CLUSTER_SCN_O) $(CLUSTER_PAGE_PRODUCER_O) $(CLUSTER_COLD_PLAN_O) $(CLUSTER_UNIT_PORT_LIBS) -o $@

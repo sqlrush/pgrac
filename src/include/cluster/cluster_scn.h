@@ -540,6 +540,9 @@ extern void cluster_scn_boc_broadcast_handler(const struct ClusterICEnvelope *en
  */
 extern void cluster_scn_recovery_replay_observe(SCN scn);
 
+/* Restore and verify a sealed WAL peak before publishing recovered generations. */
+extern bool cluster_scn_recovery_cover_peak(SCN peak);
+
 
 /*
  * Shmem hookup.
