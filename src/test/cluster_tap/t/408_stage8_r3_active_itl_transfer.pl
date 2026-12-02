@@ -193,7 +193,8 @@ sub same_row_wait
 
 my $pair = PostgreSQL::Test::ClusterPRE2->new_cluster(
 	'stage8_r3_active_itl',
-	nodes => 2, blackbox => 1, required_operations => [],
+	# OPEN requires four members. Only node0 and node1 act on the test rows.
+	nodes => 4, blackbox => 1, required_operations => [],
 	extra_conf          => [
 		'autovacuum = off',
 		'cluster.trace_tx_identity = on',
