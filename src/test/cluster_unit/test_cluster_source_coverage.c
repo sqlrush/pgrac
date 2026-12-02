@@ -80,7 +80,7 @@ ClusterPcmOwnResult cluster_bufmgr_pcm_own_snapshot_by_tag(const BufferTag *tag,
 	*id = 7; *out = coverage_fixture->prepared; out->flags = 0; return CLUSTER_PCM_OWN_OK;
 }
 ClusterPcmOwnResult cluster_bufmgr_pcm_own_prepare_x_source_image(BufferDesc *buf,
-	const ClusterPcmOwnSnapshot *current, ClusterPcmOwnSnapshot *out, char page[BLCKSZ], ClusterPageWalBindingV1 *wal,
+	const ClusterPcmOwnSnapshot *current, bool writer_handoff, ClusterPcmOwnSnapshot *out, char page[BLCKSZ], ClusterPageWalBindingV1 *wal,
 	ClusterPcmOwnSourcePrepareRefusal *refusal, uint64 *write_generation, ClusterXSourceSample *sample)
 {
 	*refusal = CLUSTER_PCM_OWN_SOURCE_PREPARE_REFUSAL_NONE;
@@ -100,7 +100,7 @@ ClusterPcmOwnResult cluster_bufmgr_pcm_own_prepare_s_source_image(BufferDesc *bu
 	char page[BLCKSZ], XLogRecPtr *lsn, uint64 *scn, ClusterPcmOwnSourcePrepareRefusal *refusal,
 	ClusterPageWalBindingV1 *wal, uint64 *write_generation)
 {
-	return cluster_bufmgr_pcm_own_prepare_x_source_image(buf, current, out, page, wal, refusal, write_generation, NULL);
+	return cluster_bufmgr_pcm_own_prepare_x_source_image(buf, current, false, out, page, wal, refusal, write_generation, NULL);
 }
 ClusterPcmOwnResult cluster_bufmgr_pcm_own_prepare_preempted_s_source_image(BufferDesc *buf,
 	const ClusterPcmOwnSnapshot *current, SCN requested, ClusterPcmOwnSnapshot *out,
@@ -139,7 +139,13 @@ static ResourceXApplyResult coverage_session_recheck(const BufferTag *tag,
 }
 #define gcs_block_resource_x_gate_session_snapshot_result coverage_session_sample
 #define gcs_block_resource_x_gate_session_recheck_result coverage_session_recheck
+#define cluster_shared_catalog true
+#define cluster_itl_page_has_active_slot(page) false
+#define cluster_lever_g_note_active_itl_transfer() UT_ASSERT(false)
 #include "test_cluster_source_coverage_gcs.inc"
+#undef cluster_lever_g_note_active_itl_transfer
+#undef cluster_itl_page_has_active_slot
+#undef cluster_shared_catalog
 #undef gcs_block_resource_x_gate_session_snapshot_result
 #undef gcs_block_resource_x_gate_session_recheck_result
 #undef GetBufferDescriptor

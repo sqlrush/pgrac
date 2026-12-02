@@ -336,13 +336,19 @@ UT_TEST(output_release_before_BUSY_return_is_not_lost)
 static void writeback_itl_progress(bool release_before_complete)
 {
 	for (int target = PCM_STATE_S; target <= PCM_STATE_X; target++) {
-		HolderFixture f; ResourceXSourceDrainWork next; PageHeader page;
+		HolderFixture f; ResourceXSourceDrainWork next;
 		WRITEBACK_START(&f, target);
-		page = (PageHeader)disk_shared.data;
-		page->pd_flags |= PD_HAS_ITL; page->pd_special = BLCKSZ - CLUSTER_ITL_ARRAY_SIZE;
-		page->pd_upper = page->pd_special;
-		memset(ClusterPageGetItlSlots(disk_shared.data), 0, CLUSTER_ITL_ARRAY_SIZE);
-		ClusterPageGetItlSlots(disk_shared.data)[0].flags = ITL_FLAG_ACTIVE;
+		holder_build_active_page(ITL_FLAG_ACTIVE);
+		if (target == PCM_STATE_X) {
+			HOLDER_EQ(holder_capture(&f), RESOURCE_X_APPLY_APPLIED);
+			HOLDER_EQ(holder_finish(&f), RESOURCE_X_APPLY_APPLIED);
+			HOLDER_EQ(cluster_pcm_lock_resource_x_source_drain_complete_exact(&f.work,
+				RESOURCE_X_APPLY_APPLIED), RESOURCE_X_APPLY_APPLIED);
+			UT_ASSERT(!holder_probe(&next)); UT_ASSERT_EQ(ordinary_sends, 0);
+			UT_ASSERT_EQ(holder_writes, 0); UT_ASSERT_EQ(disk_reads, 0);
+			writeback_idle();
+			continue;
+		}
 		for (int event = 0; event < 2; event++) {
 			HOLDER_EQ(holder_capture(&f), RESOURCE_X_APPLY_BAD_STATE);
 			UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0);

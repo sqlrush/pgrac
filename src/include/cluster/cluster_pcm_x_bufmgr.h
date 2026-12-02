@@ -1106,7 +1106,8 @@ extern ClusterPcmOwnResult cluster_bufmgr_pcm_own_restore_s_conversion(BufferDes
 	const ClusterPcmOwnSnapshot *revoking, const ResourceXDecodedAcquireIntent *episode);
 /* Prepare X source WAL/PI responsibility before the retained full-A handoff. */
 extern ClusterPcmOwnResult cluster_bufmgr_pcm_own_prepare_x_source_image(
-	BufferDesc *buf, const ClusterPcmOwnSnapshot *expected_x, ClusterPcmOwnSnapshot *out_revoking,
+	BufferDesc *buf, const ClusterPcmOwnSnapshot *expected_x, bool writer_handoff,
+	ClusterPcmOwnSnapshot *out_revoking,
 	char block_data[BLCKSZ], ClusterPageWalBindingV1 *out_wal, ClusterPcmOwnSourcePrepareRefusal *out_refusal,
 	uint64 *out_write_generation, ClusterXSourceSample *sample);
 extern ClusterPcmOwnResult cluster_bufmgr_pcm_own_finish_x_source(BufferDesc *buf,

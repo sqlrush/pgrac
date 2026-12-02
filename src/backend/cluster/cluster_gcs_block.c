@@ -15314,6 +15314,7 @@ gcs_block_resource_x_acquire_s_source_capture_with_plan(const ResourceXSourceDra
 	volatile ResourceXApplyResult result = RESOURCE_X_APPLY_RECOVERY_BLOCKED;
 	volatile bool native_prepared = false, handed_off = false;
 	bool retained_forward = false, needs_plan = false;
+	bool writer_handoff;
 	PGIOAlignedBlock page;
 	ClusterPageWalBindingV1 wal = {0};
 	XLogRecPtr lsn = InvalidXLogRecPtr;
@@ -15389,6 +15390,9 @@ gcs_block_resource_x_acquire_s_source_capture_with_plan(const ResourceXSourceDra
 		if (result != RESOURCE_X_APPLY_APPLIED) return gcs_source_trace(work, "capture", "preemption", result, -1, NULL);
 		preempt = true;
 	}
+	writer_handoff = current.pcm_state == PCM_STATE_X && block->common.target_mode == PCM_STATE_X
+		&& (current.tag.forkNum == MAIN_FORKNUM || current.tag.forkNum == INIT_FORKNUM)
+		&& cluster_pcm_x_buffer_tag_tracked(&current.tag, cluster_shared_catalog);
 	buf = GetBufferDescriptor(buffer_id);
 	trace_generation = cluster_trace_block_io
 		&& block->body.acquire_decision.episode.path == RESOURCE_X_ACQUIRE_FIRST_FILL
@@ -15396,7 +15400,7 @@ gcs_block_resource_x_acquire_s_source_capture_with_plan(const ResourceXSourceDra
 	PG_TRY();
 	{
 		own = current.pcm_state == PCM_STATE_X
-			? cluster_bufmgr_pcm_own_prepare_x_source_image(buf, &current, &prepared, page.data,
+			? cluster_bufmgr_pcm_own_prepare_x_source_image(buf, &current, writer_handoff, &prepared, page.data,
 				&wal, &refusal, trace_generation, cluster_trace_tx_identity ? &sample : NULL)
 			: preempt
 			? cluster_bufmgr_pcm_own_prepare_preempted_s_source_image(buf, &current, (SCN)0,
@@ -15436,6 +15440,9 @@ gcs_block_resource_x_acquire_s_source_capture_with_plan(const ResourceXSourceDra
 				 * further observation after shared ownership was transferred. */
 				if (result == RESOURCE_X_APPLY_APPLIED || result == RESOURCE_X_APPLY_DUPLICATE)
 					handed_off = true;
+				if (result == RESOURCE_X_APPLY_APPLIED && writer_handoff
+					&& cluster_itl_page_has_active_slot((Page)page.data))
+					cluster_lever_g_note_active_itl_transfer();
 			}
 		} else {
 			reason = sample.reason ? sample.reason : (current.pcm_state == PCM_STATE_X ? "x_prepare" : "s_prepare");

@@ -26,8 +26,10 @@ sub state_value
 sub pair_state_value
 {
 	my ($pair, $category, $key) = @_;
-	return state_value($pair->node0, $category, $key)
-		+ state_value($pair->node1, $category, $key);
+	my $node0 = state_value($pair->node0, $category, $key);
+	my $node1 = state_value($pair->node1, $category, $key);
+	note("$key node0=$node0 node1=$node1") if $key eq 'g_active_itl_transfer_count';
+	return $node0 + $node1;
 }
 
 sub start_blocking_query

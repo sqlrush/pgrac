@@ -1626,7 +1626,13 @@ capture_coverage_unexpected(void)
 #define gcs_block_resource_x_fail_closed_current() (source_finish_fuses++)
 #define GetBufferDescriptor(id) ((void)(id), transition_buf)
 #define ereport(elevel, ...) ereport_domain(elevel, TEXTDOMAIN, __VA_ARGS__)
+#define cluster_shared_catalog true
+#define cluster_itl_page_has_active_slot(page) false
+#define cluster_lever_g_note_active_itl_transfer() UT_ASSERT(false)
 #include "test_cluster_pcm_s_capture_consumer.inc"
+#undef cluster_lever_g_note_active_itl_transfer
+#undef cluster_itl_page_has_active_slot
+#undef cluster_shared_catalog
 #undef ereport
 #undef cluster_pcm_lock_resource_x_source_capture_probe_exact
 #undef cluster_pcm_lock_resource_x_acquire_s_source_covered_capture_exact

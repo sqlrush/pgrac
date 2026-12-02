@@ -19,6 +19,7 @@
 #undef gcs_block_resource_x_payload_candidate
 
 #include "cluster/cluster_itl.h"
+#include "cluster/cluster_uba.h"
 #include "cluster/cluster_page_online_plan.h"
 #include "cluster/cluster_pi_writeback.h"
 #include "test_cluster_native_holder_itl.inc"
@@ -266,7 +267,10 @@ static ErrorData holder_error = { .message = "controlled storage ERROR" };
 #define CopyErrorData() (&holder_error)
 #define FreeErrorData(error) ((void)(error))
 #define FlushErrorState() ((void)0)
+static unsigned holder_active_transfers;
+#define cluster_lever_g_note_active_itl_transfer() (++holder_active_transfers)
 #include "test_cluster_native_holder_gcs.inc"
+#undef cluster_lever_g_note_active_itl_transfer
 #undef FlushErrorState
 #undef FreeErrorData
 #undef CopyErrorData
@@ -891,23 +895,87 @@ UT_TEST(test_holder_captured_bytes_and_real_native_ACK_reach_original_master)
 	UT_ASSERT_EQ(f.master.state->requests[1].final_authority_generation, 0);
 	UT_ASSERT_EQ(holder_slot(&f, true)->state, RESOURCE_X_INTENT_SLOT_ARMED); holder_no_debt();
 }
-UT_TEST(test_holder_X_to_N_real_native_PI_handoff)
+/* Row A has an unfinished insert or row lock. Row B is independently writable. */
+static void
+holder_build_active_page(ClusterItlFlags flags)
+{
+	Page page = disk_shared.data;
+	PageHeader h = (PageHeader)page;
+	ClusterItlSlotData *slot;
+	const Size tuple_size = MAXALIGN(SizeofHeapTupleHeader) + sizeof(uint32);
+	const TransactionId writer = 4195104;
+
+	h->pd_flags |= PD_HAS_ITL;
+	h->pd_special = h->pd_upper = BLCKSZ - CLUSTER_ITL_SPECIAL_SIZE;
+	h->pd_lower = SizeOfPageHeaderData + 2 * sizeof(ItemIdData);
+	memset(page + h->pd_special, 0, CLUSTER_ITL_SPECIAL_SIZE);
+	slot = ClusterPageGetItlSlots(page);
+	slot->flags = flags;
+	slot->xid = writer;
+	slot->wrap = 1;
+	slot->lock_count = 1;
+	slot->undo_segment_head = uba_encode(1, 0, 22, 0);
+	slot->first_change_lsn = PageGetLSN(page);
+	for (OffsetNumber off = FirstOffsetNumber; off <= 2; off++)
+	{
+		HeapTupleHeader row;
+		uint32 key = off;
+
+		h->pd_upper -= MAXALIGN(tuple_size);
+		ItemIdSetNormal(PageGetItemId(page, off), h->pd_upper, tuple_size);
+		row = (HeapTupleHeader)PageGetItem(page, PageGetItemId(page, off));
+		memset(row, 0, tuple_size);
+		row->t_hoff = MAXALIGN(SizeofHeapTupleHeader);
+		HeapTupleHeaderSetNatts(row, 1);
+		HeapTupleHeaderSetXmin(row, FrozenTransactionId);
+		row->t_infomask = HEAP_XMAX_INVALID;
+		row->t_itl_slot_idx = CLUSTER_ITL_SLOT_UNALLOCATED;
+		ItemPointerSet(&row->t_ctid, request_buf.tag.blockNum, off);
+		memcpy((char *)row + row->t_hoff, &key, sizeof(key));
+		if (off == 1 && flags == ITL_FLAG_ACTIVE)
+		{
+			HeapTupleHeaderSetXmin(row, writer);
+			row->t_itl_slot_idx = 0;
+		}
+		else if (off == 1)
+		{
+			HeapTupleHeaderSetXmax(row, writer);
+			row->t_infomask = HEAP_XMAX_LOCK_ONLY | HEAP_XMAX_EXCL_LOCK;
+		}
+	}
+	h->pd_checksum = pg_checksum_page(page, request_buf.tag.blockNum);
+}
+
+static void
+holder_X_to_N_pi_handoff(ClusterItlFlags flags)
 {
 	HolderFixture f; ResourceXDecodedFrame image, ack; ResourceXMasterSnapshot out;
+	PGIOAlignedBlock original;
+	unsigned before = holder_active_transfers;
 	bool ok = holder_start_target(&f, PCM_STATE_X, PCM_STATE_X); UT_ASSERT(ok); if (!ok) return;
+	if (flags != ITL_FLAG_FREE)
+	{
+		cluster_shared_catalog = true;
+		holder_build_active_page(flags);
+	}
+	memcpy(original.data, disk_shared.data, BLCKSZ);
 	HOLDER_EQ(holder_capture(&f), RESOURCE_X_APPLY_APPLIED);
 	HOLDER_EQ(holder_finish(&f), RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT_EQ(request_buf.pcm_state, PCM_STATE_N); UT_ASSERT_EQ(request_buf.buffer_type, BUF_TYPE_PI);
 	UT_ASSERT_EQ(cluster_pcm_own_gen_get(0), 902); UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0);
 	UT_ASSERT_EQ(pg_atomic_read_u32(&request_buf.state) & (BM_VALID | BM_IO_ERROR | BM_IO_IN_PROGRESS), BM_VALID);
 	HOLDER_EQ(cluster_pcm_lock_resource_x_holder_image_exact(&f.block.common.logical_assertion, &image), RESOURCE_X_APPLY_APPLIED);
-	UT_ASSERT(memcmp(image.body.acquire_image.original_image.page_bytes, disk_shared.data, BLCKSZ) == 0);
+	UT_ASSERT(memcmp(image.body.acquire_image.original_image.page_bytes, original.data, BLCKSZ) == 0);
 	HOLDER_EQ(cluster_pcm_lock_resource_x_holder_status_exact(&f.block.common.logical_assertion, &ack), RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT_EQ(ack.body.acquire_witness.original_ack.target_mode, PCM_STATE_N);
 	HOLDER_EQ(cluster_pcm_lock_resource_x_blocked_to_n_exact(&ack, 0, &out), RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT_EQ(f.master.state->requests[1].final_authority_generation, 0);
+	UT_ASSERT_EQ(holder_active_transfers - before, flags == ITL_FLAG_FREE ? 0 : 1);
 	holder_no_debt();
 }
+UT_TEST(test_holder_X_to_N_real_native_PI_handoff) { holder_X_to_N_pi_handoff(ITL_FLAG_FREE); }
+UT_TEST(test_holder_X_to_N_active_data_handoff) { holder_X_to_N_pi_handoff(ITL_FLAG_ACTIVE); }
+UT_TEST(test_holder_X_to_N_active_locker_handoff) { holder_X_to_N_pi_handoff(ITL_FLAG_LOCK_ONLY_ACTIVE); }
 UT_TEST(test_holder_S_to_N_real_native_PI_handoff)
 {
 	HolderFixture f;
@@ -1691,7 +1759,7 @@ int holder_clean_fixture_main(void)
 int main(void)
 #endif
 {
-	UT_PLAN(54);
+	UT_PLAN(56);
 	UT_RUN(test_frozen_resident_round_requires_unissued_base_and_empty_head);
 	UT_RUN(test_undo_master_pending_full_pair);
 	UT_RUN(test_undo_master_published_full_pair);
@@ -1723,6 +1791,8 @@ int main(void)
 	UT_RUN(test_holder_stale_master_before_capture_never_reserves_native);
 	UT_RUN(test_holder_captured_bytes_and_real_native_ACK_reach_original_master);
 	UT_RUN(test_holder_X_to_N_real_native_PI_handoff);
+	UT_RUN(test_holder_X_to_N_active_data_handoff);
+	UT_RUN(test_holder_X_to_N_active_locker_handoff);
 	UT_RUN(test_holder_S_to_N_real_native_PI_handoff);
 	UT_RUN(test_holder_N_busy_preserves_same_service_until_content_or_IO_event);
 	UT_RUN(test_holder_N_interrupted_after_native_commit_adopts_once);
