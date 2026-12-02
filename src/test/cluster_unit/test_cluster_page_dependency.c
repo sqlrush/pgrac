@@ -127,6 +127,7 @@ record_init(RecordFixture *fixture, uint64 before, uint64 result, bool image, Of
  * queue and native image/delta codecs execute together. */
 static char empty_side_plan, source_pin;
 static unsigned source_visits;
+static unsigned expected_sources = 3;
 static int source_failure;
 /* Independent original checkpoints; no cross-thread LSN ordering. */
 static unsigned source_completed;
@@ -190,7 +191,9 @@ cluster_control_root_recovery_visit(const ClusterControlRootSnapshot *root,
 	UT_ASSERT_EQ(token->origin_thread_id, thread);
 	if (source_failure == 1 && thread == 2)
 		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
-	if (thread == 1)
+	if (expected_sources == 1)
+		record_init(&fixture, 10, 11, false, BLCKSZ - 1, 0xc3);
+	else if (thread == 1)
 		record_init(&fixture, 60, 7, false, BLCKSZ - 1, 0xc3);
 	else if (thread == 2)
 		record_init(&fixture, source_failure == 2 ? 901 : 900, 60, false, BLCKSZ - 2, 0xb2);
@@ -226,7 +229,7 @@ cluster_control_root_recovery_visit(const ClusterControlRootSnapshot *root,
 RfPageProofDetailV1
 rf_side_online_plan_create_v1(const RfSideOnlinePlanRequestV1 *request, RfSideOnlinePlanV1 **out)
 {
-	UT_ASSERT_EQ(request->participant_count, 3);
+	UT_ASSERT_EQ(request->participant_count, expected_sources);
 	*out = (RfSideOnlinePlanV1 *)&empty_side_plan;
 	return RF_PAGE_PROOF_DETAIL_OK;
 }
@@ -283,6 +286,29 @@ rf_side_record_census_v1(const RfDetachedRecordPlanV1 *record pg_attribute_unuse
 	abort();
 }
 
+static void
+init_authority(uint16 thread, ClusterRecoveryDutyKey *duty, ClusterControlRootSnapshot *root,
+			   ClusterControlRootReadToken *token, ClusterThreadRecoveryAuthorityV1 *authority)
+{
+	duty->system_identifier = 99;
+	memset(duty->storage_uuid, 3, 16);
+	duty->origin_thread_id = thread;
+	duty->origin_node_id = thread - 1;
+	duty->authority_uuid[0] = 1;
+	duty->thread_claim_created_at = 10;
+	duty->origin_owner_incarnation = 11;
+	duty->root_lineage_seq = 12;
+	root->identity = *duty;
+	root->checkpoint_tli = root->tail_tli = thread;
+	root->checkpoint_lower_lsn = 0x100;
+	root->validated_tail_lsn_exclusive = 0x200;
+	token->origin_thread_id = thread;
+	authority->duty = duty;
+	authority->root_snapshot = root;
+	authority->root_token = token;
+	authority->retention_pin = (ClusterWalRetentionPin *)&source_pin;
+}
+
 static RfPageProofDetailV1
 scan_three_roots(ClusterThreadRecoveryFabricPlanV1 **out, uint64 *records)
 {
@@ -294,26 +320,46 @@ scan_three_roots(ClusterThreadRecoveryFabricPlanV1 **out, uint64 *records)
 
 	source_visits = 0;
 	for (i = 0; i < 3; i++) {
-		duties[i].system_identifier = 99;
-		memset(duties[i].storage_uuid, 3, 16);
-		duties[i].origin_thread_id = i + 1;
-		duties[i].origin_node_id = i;
-		duties[i].authority_uuid[0] = 1;
-		duties[i].thread_claim_created_at = 10;
-		duties[i].origin_owner_incarnation = 11;
-		duties[i].root_lineage_seq = 12;
-		roots[i].identity = duties[i];
-		roots[i].checkpoint_tli = roots[i].tail_tli = i + 1;
-		roots[i].checkpoint_lower_lsn = 0x100;
-		roots[i].validated_tail_lsn_exclusive = 0x200;
-		tokens[i].origin_thread_id = i + 1;
-		authorities[i].duty = &duties[i];
-		authorities[i].root_snapshot = &roots[i];
-		authorities[i].root_token = &tokens[i];
-		authorities[i].retention_pin = (ClusterWalRetentionPin *)&source_pin;
+		init_authority(i + 1, &duties[i], &roots[i], &tokens[i], &authorities[i]);
 	}
 	return cluster_thread_recovery_fabric_scan_roots_v1(authorities, 3, source_failure == 5, out,
 														records);
+}
+
+/* Apply and publish are unreachable when a singleton window lacks its base. */
+RfPageProofDetailV1
+cluster_thread_recovery_fabric_apply_sources_v1(const ClusterThreadRecoveryFabricPlanV1 *plan,
+												const ClusterThreadRecoveryAuthorityV1 *authorities,
+												uint32 count,
+												ClusterThreadRecoveryFabricApplyResultV1 *result)
+{
+	abort();
+}
+
+UT_TEST(test_single_dead_thread_delta_only_stays_frozen)
+{
+	ClusterThreadRecoveryAuthorityV1 authority = { 0 };
+	ClusterRecoveryDutyKey duty = { 0 };
+	ClusterControlRootSnapshot root = { 0 };
+	ClusterControlRootReadToken token = { 0 };
+	ClusterThreadRecoveryFabricApplyResultV1 applied;
+	ClusterThreadReplayStats stats;
+	uint64 records = 99;
+	init_authority(1, &duty, &root, &token, &authority);
+	expected_sources = 1;
+	source_completed = source_failure = source_visits = 0;
+	UT_ASSERT_EQ(cluster_thread_recovery_fabric_execute_root_v1(1, 0x100, 0x200, &authority, false,
+																&applied, &records),
+				 RF_PAGE_PROOF_DETAIL_ANCHOR_MISSING);
+	UT_ASSERT_EQ(source_visits, 1);
+	UT_ASSERT_EQ(records, 0);
+	source_visits = 0;
+	UT_ASSERT_EQ(cluster_thread_recovery_replay_one_window(1, 0x100, 0x200, 1, &authority, &stats),
+				 CLUSTER_THREADREC_BLOCKED);
+	UT_ASSERT_EQ(source_visits, 1);
+	UT_ASSERT_EQ(stats.blocks_applied, 0);
+	UT_ASSERT_EQ(stats.recovered_through, 0);
+	expected_sources = 3;
 }
 
 UT_TEST(test_original_root_scanner_resolves_reverse_three_origin_native_page_chain)
@@ -1184,7 +1230,8 @@ UT_TEST(test_holder_fpi_unknown_header_flags_keep_exact_payload)
 int
 main(void)
 {
-	UT_PLAN(23);
+	UT_PLAN(24);
+	UT_RUN(test_single_dead_thread_delta_only_stays_frozen);
 	UT_RUN(test_same_thread_generations_keep_separate_prefixes_and_full_claims);
 	UT_RUN(test_reverse_real_fpi_delta_chain_owns_reader_bytes);
 	UT_RUN(test_cycle_and_branch_do_not_expose_canonical_pages);

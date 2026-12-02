@@ -272,6 +272,7 @@ cluster_pcm_vm_clear_note(const BufferTag *tag, BlockNumber heapblock)
 	(void)heapblock;
 }
 
+#ifndef TEST_ASSEMBLED_WAL
 bool
 XLogCheckBufferNeedsBackup(Buffer buffer)
 {
@@ -280,15 +281,22 @@ XLogCheckBufferNeedsBackup(Buffer buffer)
 	return false;
 }
 
+#endif
+
 #define TEST_PAGE_CLOCK next_token
 #include "test_page_producer_clock.h"
 
 SCN
 cluster_scn_advance(void)
 {
+	#ifdef TEST_ASSEMBLED_WAL
+	return scn_encode(cluster_node_id, ++next_token);
+#else
 	return ++next_token;
+#endif
 }
 
+#ifndef TEST_ASSEMBLED_WAL
 void
 XLogBeginInsert(void)
 {
@@ -388,6 +396,8 @@ XLogInsert(RmgrId rmid, uint8 info)
 	begun = false;
 	return 200;
 }
+
+#endif /* TEST_ASSEMBLED_WAL */
 
 bool
 errstart(int elevel, const char *domain)

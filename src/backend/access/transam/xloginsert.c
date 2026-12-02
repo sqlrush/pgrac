@@ -196,6 +196,25 @@ XLogEncodePageVersionEdgeV1(uint8 *output, Size output_capacity,
 #ifndef PGRAC_XLOG_PAGE_EDGE_ENCODER_ONLY
 
 /*
+ * A valid foreign page LSN has no position in our checkpoint stream.  Treat
+ * it as preceding redo for the FPW decision.  It can then never become the
+ * fpw_lsn used to recheck a skipped image at insertion.  Pages without a
+ * recorded origin retain PostgreSQL's numeric checkpoint comparison.
+ */
+static inline XLogRecPtr
+XLogPageLSNForFullPageWrite(Page page)
+{
+#ifdef USE_PGRAC_CLUSTER
+	int			origin;
+
+	if (cluster_shared_config && PageGetLSNOrigin(page, &origin) &&
+		origin != cluster_node_id)
+		return InvalidXLogRecPtr;
+#endif
+	return PageGetLSN(page);
+}
+
+/*
  * Guess the maximum buffer size required to store a compressed version of
  * backup block image.
  */
@@ -928,7 +947,7 @@ XLogRecordAssemble(RmgrId rmid, uint8 info,
 		/* Determine if this block needs to be backed up.  STOP-06 explicit
 		 * FORCE_IMAGE wins over NO_IMAGE/WILL_INIT and !doPageWrites. */
 		{
-			XLogRecPtr	page_lsn = PageGetLSN(regbuf->page);
+			XLogRecPtr	page_lsn = XLogPageLSNForFullPageWrite(regbuf->page);
 
 			needs_backup = XLogPageVersionImageRequiredV1(regbuf->flags,
 				doPageWrites, page_lsn, RedoRecPtr);
@@ -1423,7 +1442,7 @@ XLogCheckBufferNeedsBackup(Buffer buffer)
 
 	page = BufferGetPage(buffer);
 
-	if (doPageWrites && PageGetLSN(page) <= RedoRecPtr)
+	if (doPageWrites && XLogPageLSNForFullPageWrite(page) <= RedoRecPtr)
 		return true;			/* buffer requires backup */
 
 	return false;				/* buffer does not need to be backed up */
