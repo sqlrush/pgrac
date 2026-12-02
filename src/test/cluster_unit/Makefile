@@ -78,7 +78,7 @@ TESTS = test_cluster_relation_size test_cluster_vm_read_visibility test_cluster_
         test_cluster_ic_mock test_cluster_inject test_cluster_pgstat \
         test_cluster_debug test_cluster_shared_fs test_cluster_shared_fs_sharedfs test_cluster_shared_fs_block_device test_cluster_raw_device_capacity test_cluster_smgr \
         test_cluster_scn test_cluster_scn_frontier test_cluster_block_format test_cluster_itl_slot \
-        test_cluster_space_fork test_cluster_space_identity test_cluster_space_page_verify test_cluster_space_table_size test_cluster_space_wal test_cluster_space_storage test_cluster_space_token_clock test_cluster_space_recovery test_cluster_space_cache test_cluster_space_recovery_route test_cluster_space_copy test_cluster_space_copy_version test_cluster_heap_insert_version test_cluster_vm_version test_cluster_vm_redo \
+        test_cluster_space_fork test_cluster_space_identity test_cluster_space_page_verify test_cluster_space_table_size test_cluster_space_wal test_cluster_space_storage test_cluster_space_token_clock test_cluster_space_recovery test_cluster_space_cache test_cluster_space_recovery_route test_cluster_space_copy test_cluster_space_copy_version test_cluster_heap_insert_version test_cluster_heap_handoff_wal test_cluster_vm_version test_cluster_vm_redo \
         test_cluster_buffer_desc test_cluster_pcm_lock test_cluster_pcm_own test_cluster_pcm_direct_init test_cluster_resource_x_identity test_cluster_resource_x_node_wire test_cluster_resource_x_retry test_cluster_resource_x_handoff test_cluster_share_barrier test_cluster_heap_barrier test_cluster_bufmgr_pcm_hook test_cluster_gcs_dispatch test_cluster_gcs_block test_cluster_gcs_block_retransmit test_cluster_gcs_block_2way test_cluster_gcs_block_3way test_cluster_gcs_block_lost_write test_cluster_gcs_block_dedup_reclaim test_cluster_gcs_block_dedup_htab test_cluster_sinval test_cluster_sinval_ack test_cluster_stage2_acceptance test_cluster_tt_status test_cluster_tt_status_hint test_cluster_visibility_fork test_cluster_visibility_decide_scn test_cluster_snapshot_source test_cluster_itl_touch test_cluster_active_itl_transfer test_cluster_itl_wal test_cluster_uba \
         test_cluster_startup_phase test_cluster_authority_storage test_cluster_serving_sample test_cluster_lmon test_cluster_lck test_cluster_diag test_cluster_stats test_cluster_cssd test_cluster_qvotec test_cluster_voting_disk_io test_cluster_quorum_decision \
         test_cluster_xlog test_cluster_xlog_insert_end test_cluster_subtrans_startup test_cluster_subtrans_durability test_cluster_subtrans_order test_cluster_clog_startup test_cluster_multixact_startup test_cluster_multixact_limits test_cluster_multixact_limits_io test_cluster_commit_ts_startup test_cluster_tt_slot test_cluster_undo_segment \
@@ -87,7 +87,7 @@ TESTS = test_cluster_relation_size test_cluster_vm_read_visibility test_cluster_
         test_cluster_tt_slot_allocator test_cluster_itl_reader_real_triple \
         test_cluster_hw_handoff test_cluster_lms_native_probe \
         test_cluster_itl_cleanout test_cluster_visibility_inject test_cluster_itl_cleanout_perf \
-        test_cluster_heap_lock_tuple test_cluster_heap_epq_wait test_cluster_heap_inplace test_cluster_heap_inplace_version test_cluster_heap_maintenance_version test_cluster_vm_visible_version test_cluster_btree_build_version test_cluster_btree_leaf_version test_cluster_perf_gates \
+        test_cluster_heap_lock_tuple test_cluster_heap_epq_wait test_cluster_heap_inplace test_cluster_heap_inplace_version test_cluster_heap_maintenance_version test_cluster_vm_visible_version test_cluster_btree_build_version test_cluster_btree_leaf_version test_cluster_btree_handoff_wal test_cluster_perf_gates \
 	        test_cluster_subtrans test_cluster_multixact test_cluster_multixact_current test_cluster_multixact_current_stats test_cluster_multixact_served test_cluster_mxid_stripe \
 		test_cluster_r4_d10_hint_source test_cluster_r4_d10_tt_source test_cluster_r4_d10_multi_source \
         test_cluster_undo_format \
@@ -488,7 +488,7 @@ SIMPLE_TESTS := $(filter-out test_cluster_thread_recovery_authority,$(SIMPLE_TES
 SIMPLE_TESTS := $(filter-out test_cluster_page_online_plan,$(SIMPLE_TESTS))
 SIMPLE_TESTS := $(filter-out test_cluster_page_replay_batch,$(SIMPLE_TESTS))
 SIMPLE_TESTS := $(filter-out test_cluster_page_install,$(SIMPLE_TESTS))
-SIMPLE_TESTS := $(filter-out test_cluster_page_producer test_cluster_space_fork test_cluster_space_identity test_cluster_space_page_verify test_cluster_space_table_size test_cluster_space_wal test_cluster_space_storage test_cluster_space_token_clock test_cluster_space_recovery test_cluster_space_cache test_cluster_space_recovery_route test_cluster_space_copy test_cluster_space_copy_version test_cluster_heap_insert_version test_cluster_vm_version test_cluster_vm_redo,$(SIMPLE_TESTS))
+SIMPLE_TESTS := $(filter-out test_cluster_page_producer test_cluster_space_fork test_cluster_space_identity test_cluster_space_page_verify test_cluster_space_table_size test_cluster_space_wal test_cluster_space_storage test_cluster_space_token_clock test_cluster_space_recovery test_cluster_space_cache test_cluster_space_recovery_route test_cluster_space_copy test_cluster_space_copy_version test_cluster_heap_insert_version test_cluster_heap_handoff_wal test_cluster_vm_version test_cluster_vm_redo,$(SIMPLE_TESTS))
 SIMPLE_TESTS := $(filter-out test_cluster_space_lazy_fork,$(SIMPLE_TESTS))
 SIMPLE_TESTS := $(filter-out test_cluster_pcm_stop_cv test_cluster_pcm_wait_exit,$(SIMPLE_TESTS))
 SIMPLE_TESTS := $(filter-out test_cluster_generic_version test_cluster_generic_redo,$(SIMPLE_TESTS))
@@ -498,7 +498,7 @@ SIMPLE_TESTS := $(filter-out test_cluster_heap_inplace_version test_cluster_heap
 SIMPLE_TESTS := $(filter-out test_cluster_vm_visible_version,$(SIMPLE_TESTS))
 SIMPLE_TESTS := $(filter-out test_cluster_btree_build_version,$(SIMPLE_TESTS))
 TESTS += test_cluster_space_extend
-SIMPLE_TESTS := $(filter-out test_cluster_btree_leaf_version,$(SIMPLE_TESTS))
+SIMPLE_TESTS := $(filter-out test_cluster_btree_leaf_version test_cluster_btree_handoff_wal,$(SIMPLE_TESTS))
 TESTS += test_cluster_btree_structure_version
 TESTS += test_cluster_btree_hw_restart
 TESTS += test_cluster_btree_hw_paths
@@ -1596,13 +1596,20 @@ clean-page-image-coverage:
 test_cluster_page_dependency_base.o: $(top_srcdir)/src/backend/cluster/cluster_page_stable_base.c
 	$(CC) $(CFLAGS) $(CPPFLAGS) -DUSE_CLUSTER_UNIT -ffunction-sections -fdata-sections -c $< -o $@
 
+test_thread_window_product.o: $(top_srcdir)/src/backend/cluster/cluster_thread_recovery_orchestrator.c
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
+
 test_cluster_page_dependency: test_cluster_page_dependency.c unit_test.h \
+		$(CLUSTER_THREAD_RECOVERY_FABRIC_EXECUTE_O) test_thread_window_env.o \
+		test_thread_window_product.o \
 		$(top_srcdir)/src/include/storage/bufpage.h \
 		$(CLUSTER_THREAD_RECOVERY_FABRIC_SCAN_O) $(CLUSTER_THREAD_RECOVERY_FABRIC_PLAN_O) \
 		$(CLUSTER_PAGE_ONLINE_PLAN_O) $(CLUSTER_PAGE_DETACHED_O) $(CLUSTER_RF_ROUTE_O) \
 		$(CLUSTER_BLOCK_APPLY_O) test_cluster_space_bufpage_product.o \
 		test_cluster_page_dependency_base.o xlogreader_fs.o $(XLOG_PAGE_EDGE_ENCODER_O)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(CLUSTER_PAGE_ONLINE_PLAN_O) \
+		$(CLUSTER_THREAD_RECOVERY_FABRIC_EXECUTE_O) test_thread_window_env.o \
+		test_thread_window_product.o \
 		$(CLUSTER_THREAD_RECOVERY_FABRIC_SCAN_O) $(CLUSTER_THREAD_RECOVERY_FABRIC_PLAN_O) \
 		$(CLUSTER_PAGE_DETACHED_O) $(CLUSTER_RF_ROUTE_O) $(CLUSTER_BLOCK_APPLY_O) \
 		test_cluster_space_bufpage_product.o test_cluster_page_dependency_base.o xlogreader_fs.o \
@@ -1971,7 +1978,14 @@ test_cluster_btree_leaf_dedup_helpers.inc: $(top_srcdir)/src/backend/access/nbtr
 	     emit { print } /^}/ { emit=0 } END { if (found != 8) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
-test_cluster_btree_leaf_version: test_cluster_btree_leaf_version.c unit_test.h \
+HANDOFF_WAL_SUPPORT = test_handoff_wal.o test_cluster_vm_redo_reader.o
+test_cluster_heap_handoff_wal test_cluster_btree_handoff_wal: HANDOFF_WAL_OBJS = $(HANDOFF_WAL_SUPPORT)
+test_cluster_heap_handoff_wal test_cluster_btree_handoff_wal: HANDOFF_WAL_LIBS = $(LDFLAGS) $(filter -llz4 -lzstd,$(LIBS))
+test_cluster_heap_handoff_wal test_cluster_btree_handoff_wal: $(HANDOFF_WAL_SUPPORT)
+
+test_cluster_btree_handoff_wal: test_cluster_btree_leaf_version.c
+
+test_cluster_btree_leaf_version test_cluster_btree_handoff_wal: %: %.c unit_test.h \
 		test_cluster_btree_leaf_cycle.inc \
 		test_cluster_btree_unique_hint.inc test_cluster_btree_scan_hint.inc \
 		test_cluster_btree_leaf_meta.inc test_cluster_btree_leaf_vacuum.inc \
@@ -1980,11 +1994,11 @@ test_cluster_btree_leaf_version: test_cluster_btree_leaf_version.c unit_test.h \
 		test_cluster_space_bufpage_product.o test_cluster_space_producer_product.o \
 		test_cluster_space_storage_product.o test_cluster_inplace_itemptr_product.o \
 		$(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PORT_LIBS)
-	$(CC) $(CFLAGS) $(CPPFLAGS) $< test_cluster_space_bufpage_product.o \
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(HANDOFF_WAL_OBJS) test_cluster_space_bufpage_product.o \
 		test_cluster_space_producer_product.o test_cluster_space_storage_product.o \
 		test_cluster_inplace_itemptr_product.o \
 		$(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PORT_LIBS) \
-		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) -o $@
+		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(HANDOFF_WAL_LIBS) -o $@
 
 # PGRAC: native btree bulk writer; exact helpers linked without replacements.
 test_cluster_btree_build_writer.inc: $(top_srcdir)/src/backend/access/nbtree/nbtsort.c Makefile
@@ -2244,7 +2258,10 @@ test_cluster_heap_lock_vm_needed.inc: $(top_srcdir)/src/backend/access/heap/heap
 	     emit { print } /^}/ { emit=0 } END { if (count != 1 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
-test_cluster_heap_insert_version: test_cluster_heap_lock_vm_needed.inc
+test_cluster_heap_insert_version test_cluster_heap_handoff_wal: test_cluster_heap_lock_vm_needed.inc
+
+test_cluster_heap_handoff_wal test_cluster_btree_handoff_wal: test_handoff_wal.h \
+		test_page_producer_clock.h test_page_producer_allocate.h $(top_srcdir)/src/include/utils/rel.h
 
 test_cluster_heap_lock_capture.inc: $(top_srcdir)/src/backend/access/heap/heapam.c Makefile
 	awk '/PGRAC: tuple-lock versions are captured/ { emit=1; count++ } \
@@ -2334,6 +2351,9 @@ test_cluster_vm_redo_xlogutils.o: $(top_srcdir)/src/backend/access/transam/xlogu
 		-DXLogReadBufferForRedoExtended=vm_redo_unused_for_redo \
 		-ffunction-sections -fdata-sections -c $< -o $@
 
+test_handoff_wal.o: test_handoff_wal.c test_handoff_wal.h $(top_srcdir)/src/backend/access/transam/xloginsert.c
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
+
 test_cluster_vm_redo_reader.o: $(top_srcdir)/src/backend/access/transam/xlogreader.c
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
 
@@ -2351,7 +2371,9 @@ test_cluster_vm_redo: test_cluster_vm_redo.c test_cluster_vm_redo_consumers.inc 
 		$(CLUSTER_UNIT_PORT_LIBS) $(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(LDFLAGS) \
 		$(filter-out -lpgcommon -lpgport,$(LIBS)) -o $@
 
-test_cluster_heap_insert_version: test_cluster_heap_insert_version.c test_cluster_heap_maintenance_policy.inc unit_test.h \
+test_cluster_heap_handoff_wal: test_cluster_heap_insert_version.c
+
+test_cluster_heap_insert_version test_cluster_heap_handoff_wal: %: %.c test_cluster_heap_maintenance_policy.inc unit_test.h \
 		test_cluster_heap_multi_version.inc test_cluster_heap_multi_capture.inc \
 		test_cluster_heap_insert_version.inc test_cluster_heap_put_tuple.inc \
 		test_cluster_heap_confirm_version.inc test_cluster_heap_spec_abort_version.inc \
@@ -2363,9 +2385,10 @@ test_cluster_heap_insert_version: test_cluster_heap_insert_version.c test_cluste
 		test_cluster_heap_lock_capture.inc test_cluster_heap_chain_capture.inc test_cluster_heap_chain_no_itl_capture.inc \
 		test_cluster_space_bufpage_product.o test_cluster_space_producer_product.o test_cluster_space_storage_product.o \
 		$(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PORT_LIBS)
-	$(CC) $(CFLAGS) $(CPPFLAGS) $< test_cluster_space_bufpage_product.o \
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(HANDOFF_WAL_OBJS) test_cluster_space_bufpage_product.o \
 		test_cluster_space_producer_product.o test_cluster_space_storage_product.o $(top_builddir)/src/common/libpgcommon_srv.a \
-		$(CLUSTER_UNIT_PORT_LIBS) $(R4_RUNTIME_VIS_TEST_DEAD_STRIP) -o $@
+		$(CLUSTER_UNIT_PORT_LIBS) \
+		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(HANDOFF_WAL_LIBS) -o $@
 
 # PGRAC: exercise the frontend-safe native relpath consumer, not a copied map.
 test_cluster_space_fork: test_cluster_space_fork.c unit_test.h
@@ -5058,6 +5081,7 @@ clean distclean maintainer-clean:
 	rm -f test_cluster_fresh_control.inc test_cluster_fresh_startup.inc test_cluster_fresh_read.inc \
 		test_cluster_fresh_boolean.inc test_cluster_fresh_index.inc test_cluster_fresh_utility.inc \
 		test_cluster_fresh_catalog_index.inc test_cluster_shared_utility.inc
+	rm -f test_handoff_wal.o test_thread_window_product.o test_thread_window_env.o
 	rm -f $(TESTS) pgrac_fenced_live_rejoin_client probe_pgrac_fenced_cib \
 		test_cluster_heap_inplace_version.inc test_cluster_heap_inplace_legacy_version.inc \
 		test_cluster_heap_confirm_version.inc test_cluster_heap_spec_abort_version.inc \

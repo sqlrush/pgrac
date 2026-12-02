@@ -227,6 +227,7 @@ MarkBufferDirtyHint(Buffer buffer, bool standard)
 	UT_ASSERT(buffer == 1 && content_locked && standard);
 	hints++;
 }
+#ifndef TEST_ASSEMBLED_WAL
 void
 XLogBeginInsert(void)
 {
@@ -270,6 +271,8 @@ XLogInsert(RmgrId rmgr, uint8 info)
 	inserts++;
 	return UINT64_C(0x9000);
 }
+
+#endif /* TEST_ASSEMBLED_WAL */
 
 /* Single integer key fixture; native posting-list construction stays real. */
 int
