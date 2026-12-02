@@ -19,6 +19,7 @@
 #undef cluster_page_wal_ref_release_v1
 #include "cluster/cluster_page_online_plan.h"
 #include "access/xlogreader.h"
+#include "storage/checksum.h"
 
 /* On the parent, exercise its real refusal, not a missing-symbol stub. */
 #if !defined(CLUSTER_PCM_COVERED_PI_SOURCE_V1) || defined(CLUSTER_TEST_PI_REPLACE_BASELINE)
@@ -38,7 +39,8 @@ typedef struct ReplaceFixture {
 } ReplaceFixture;
 
 /* Standalone allocation and version comparison leaves for the actual plan. */
-bool DataChecksumsEnabled(void) { return false; }
+static bool replace_checksums;
+bool DataChecksumsEnabled(void) { return replace_checksums; }
 static int replace_allocations, replace_references;
 static bool replace_cancel_after_retain;
 extern bool cluster_page_wal_ref_retain_v1(const ClusterPageWalBindingV1 *, ClusterPageWalRefV1 *);
@@ -1202,10 +1204,162 @@ UT_TEST(test_parked_forward_coverage_consumes_the_original_claim)
 	replace_end(&f);
 }
 
+/* A new FORWARD owns a single claimed attempt.  Use its real capture entry
+ * with no coverage job or WAL history input. */
+static void
+capture_new_version(uint64 token, bool newer)
+{
+	ReplaceFixture f;
+	ResourceXSourceDrainWork work;
+	ClusterPcmResourceXMasterState before;
+	ResourceXApplyResult result;
+	ClusterPcmLocalPiSnapshotV1 after;
+	ClusterPiVersionEvents events;
+	int refs;
+
+	if (!replace_start(&f, true)) { UT_ASSERT(false); return; }
+	result = cluster_pcm_lock_resource_x_acquire_s_source_forward_exact(&f.block, 2, 87, 61);
+	UT_ASSERT_EQ(result, RESOURCE_X_APPLY_APPLIED);
+	if (result != RESOURCE_X_APPLY_APPLIED || !replace_claim(&work)) {
+		UT_ASSERT(false); replace_end(&f); return;
+	}
+	/* The bytes and held references survive recycling. No historical
+	 * record or decoded graph remains available when the FORWARD runs. */
+	rf_page_online_plan_destroy_v1(&f.plan);
+	before = *f.old.source.m.state;
+	refs = replace_references;
+	f.last.version.mutation_token = token;
+	((PageHeader) f.page.data)->pd_block_scn = token;
+	events = cluster_pcm_pi_version_events();
+	result = cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(&work, 7,
+		&f.prepared, f.page.data, &f.last, 83, 61);
+	if (newer) {
+		UT_ASSERT_EQ(result, RESOURCE_X_APPLY_APPLIED);
+		UT_ASSERT_EQ(f.old.source.m.state->pi_carrier.pi_refs, 1);
+		UT_ASSERT_EQ(f.old.source.m.state->pi_carrier.transport_refs, 1);
+		UT_ASSERT_EQ(f.old.source.m.state->pi_carrier.pi_revision, before.pi_carrier.pi_revision + 1);
+		UT_ASSERT(cluster_page_wal_ref_read_v1(&f.old.source.m.state->pi_carrier.last,
+			f.last.identity.locator, f.last.identity.forknum, f.last.identity.blockno, &after.last));
+		UT_ASSERT(cluster_page_wal_same_mutation_v1(&f.last, &after.last));
+		/* Endpoints alone cannot exclude an intermediate WAL source. */
+		ClusterWalSourceRef middle = f.last.source;
+		ClusterPcmLocalPiFloorV1 floor;
+		middle.claim.identity.origin_node_id = 2;
+		middle.claim.identity.origin_thread_id = 3;
+		middle.claim.identity.origin_owner_incarnation = 73;
+		UT_ASSERT(cluster_pcm_local_pi_floor_v1(&middle, &floor));
+		UT_ASSERT(floor.unbounded > 0);
+		UT_ASSERT(memcmp(&before.pi_carrier.first, &f.old.source.m.state->pi_carrier.first,
+			sizeof(before.pi_carrier.first)) == 0);
+	} else {
+		UT_ASSERT_EQ(result, RESOURCE_X_APPLY_RECOVERY_BLOCKED);
+		UT_ASSERT(memcmp(&before, f.old.source.m.state, sizeof(before)) == 0);
+	}
+	UT_ASSERT_EQ(cluster_pcm_pi_version_events().supersede_not_newer, events.supersede_not_newer + !newer);
+	UT_ASSERT_EQ(cluster_pcm_pi_version_events().superseded, events.superseded + newer);
+	UT_ASSERT_EQ(replace_references, refs);
+	replace_end(&f);
+}
+
+UT_TEST(test_newer_page_supersedes_quiet_pi_without_plan) { capture_new_version(90, true); }
+UT_TEST(test_equal_logical_time_preserves_quiet_pi) { capture_new_version((UINT64_C(1) << 56) | 80, false); }
+UT_TEST(test_older_logical_time_preserves_quiet_pi) { capture_new_version((UINT64_C(1) << 56) | 79, false); }
+
+UT_TEST(test_malformed_newer_page_keeps_sealed_pi_and_wal)
+{
+	for (int fault = 0; fault < 4; fault++) {
+		ReplaceFixture f;
+		ResourceXSourceDrainWork work;
+		ClusterPcmResourceXMasterState before;
+		int refs;
+
+		if (!replace_start(&f, true)) { UT_ASSERT(false); return; }
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_forward_exact(&f.block, 2, 87, 61),
+			RESOURCE_X_APPLY_APPLIED);
+		if (!replace_claim(&work)) { UT_ASSERT(false); replace_end(&f); return; }
+		before = *f.old.source.m.state;
+		refs = replace_references;
+		replace_checksums = fault >= 2;
+		if (fault == 0)
+			((PageHeader) f.page.data)->pd_lower = BLCKSZ + 1;
+		else if (fault == 1)
+			((PageHeader) f.page.data)->pd_checksum = 1;
+		else {
+			((PageHeader) f.page.data)->pd_checksum = pg_checksum_page(f.page.data, f.last.identity.blockno);
+			if (fault == 2) f.page.data[BLCKSZ - 1] ^= 1;
+		}
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(&work, 7,
+			&f.prepared, f.page.data, &f.last, 83, 61), fault == 3 ? RESOURCE_X_APPLY_APPLIED : RESOURCE_X_APPLY_RECOVERY_BLOCKED);
+		if (fault != 3)
+			UT_ASSERT(memcmp(&before, f.old.source.m.state, sizeof(before)) == 0);
+		replace_checksums = false;
+		UT_ASSERT_EQ(replace_references, refs);
+		replace_end(&f);
+	}
+}
+
+UT_TEST(test_equal_reader_requires_canonical_content_and_original_mutation)
+{
+	for (int fault = 0; fault < 3; fault++) {
+		ReplaceFixture f;
+		ResourceXSourceDrainWork work;
+		ClusterPcmResourceXMasterState before;
+		ClusterPageWalBindingV1 wal;
+		ClusterPiVersionEvents events;
+		ResourceXDecodedFrame image;
+		PGAlignedBlock copy;
+		ResourceXWireReject reject;
+		ResourceXApplyResult result;
+
+		if (!replace_start(&f, true)) { UT_ASSERT(false); return; }
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_forward_exact(&f.block, 2, 87, 61),
+					 RESOURCE_X_APPLY_APPLIED);
+		if (!replace_claim(&work)) { UT_ASSERT(false); replace_end(&f); return; }
+		before = *f.old.source.m.state;
+		events = cluster_pcm_pi_version_events();
+		wal = f.old.last;
+		memcpy(copy.data, f.old.source.page.data, BLCKSZ);
+		if (fault == 0)
+			copy.data[BLCKSZ - 1] ^= 1;
+		else if (fault == 1)
+			wal.record_crc++;
+		else {
+			replace_checksums = true;
+			((PageHeader)copy.data)->pd_checksum = pg_checksum_page(copy.data, wal.identity.blockno);
+		}
+		result = cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(&work, 7,
+			&f.prepared, copy.data, &wal, 83, 61);
+		if (fault != 2) {
+			UT_ASSERT_EQ(result, RESOURCE_X_APPLY_RECOVERY_BLOCKED);
+			UT_ASSERT(memcmp(&before, f.old.source.m.state, sizeof(before)) == 0);
+			UT_ASSERT_EQ(cluster_pcm_pi_version_events().supersede_not_newer,
+						 events.supersede_not_newer + 1);
+		} else {
+			const ClusterPcmResourceXHolderImage *fresh = &f.old.source.m.state->holder_image;
+			UT_ASSERT_EQ(result, RESOURCE_X_APPLY_APPLIED);
+			UT_ASSERT(cluster_resource_x_wire_decode(RESOURCE_X_MSG_IMAGE_OR_GRANT,
+				fresh->payload, fresh->payload_bytes, &image, &reject));
+			UT_ASSERT(memcmp(image.body.acquire_image.original_image.page_bytes,
+							 f.old.source.page.data, BLCKSZ) == 0);
+			UT_ASSERT_EQ(image.common.authority_generation, f.block.common.authority_generation);
+		}
+		replace_checksums = false;
+		replace_end(&f);
+	}
+}
+
+/* A settled holder can serve two readers without an intervening writer.
+ * Use the original page and exact WAL binding for the second reader, then
+ * offer that same version through the DATA receipt provider seam. */
 int
 main(void)
 {
-	UT_PLAN(28);
+	UT_PLAN(33);
+	UT_RUN(test_equal_reader_requires_canonical_content_and_original_mutation);
+	UT_RUN(test_malformed_newer_page_keeps_sealed_pi_and_wal);
+	UT_RUN(test_newer_page_supersedes_quiet_pi_without_plan);
+	UT_RUN(test_equal_logical_time_preserves_quiet_pi);
+	UT_RUN(test_older_logical_time_preserves_quiet_pi);
 	UT_RUN(test_covered_successor_keeps_earliest_ref_and_original_lms_work);
 	UT_RUN(test_covered_pending_publication_keeps_transport_and_pi_separate);
 	UT_RUN(test_covered_replacement_waits_for_original_ack_callback);

@@ -253,3 +253,19 @@ cluster_bufmgr_pcm_control_s_receipt_resident(const BufferTag *tag, int id, uint
 {
 	abort();
 }
+
+/* Use the native logical-time comparison even in PCM-only link targets. */
+#pragma weak scn_time_cmp
+#include "test_cluster_heap_small_scn.inc"
+
+/* Directory-only fixtures use the server checksum implementation. Fixtures
+ * with a configured database supply their own enabled-state provider. */
+#include "storage/bufpage.h"
+#include "storage/checksum.h"
+#pragma weak pg_checksum_page
+#include "storage/checksum_impl.h"
+bool __attribute__((weak))
+DataChecksumsEnabled(void)
+{
+	return false;
+}

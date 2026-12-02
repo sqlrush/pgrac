@@ -15440,8 +15440,13 @@ gcs_block_resource_x_acquire_s_source_capture_with_plan(const ResourceXSourceDra
 					block->common.logical_assertion.requester_node, requester_connection);
 			}
 			if (result == RESOURCE_X_APPLY_APPLIED) {
-				reason = retained_forward || coverage != NULL ? "covered_capture" : "capture_exact";
-				result = retained_forward || coverage != NULL
+				/* SPACE still uses the structural recovery proof. Ordinary
+				 * holders consume the original LMS claim in the entry itself. */
+				bool structural_proof = work->request.logical_assertion.resource.forkNum == SPACE_FORKNUM
+					&& (coverage != NULL || retained_forward);
+
+				reason = structural_proof ? "covered_capture" : "capture_exact";
+				result = structural_proof
 					? cluster_pcm_lock_resource_x_acquire_s_source_covered_capture_exact(work,
 						buffer_id, &prepared, page.data, &wal, requester_connection, master_connection, coverage,
 						&needs_plan, detail)
@@ -15545,7 +15550,8 @@ cluster_gcs_block_resource_x_source_coverage_capture(const ResourceXSourceDrainW
 	ResourceXDecodedFrame block;
 	volatile ResourceXApplyResult result = RESOURCE_X_APPLY_STALE;
 	int32 master = -1; uint64 session = 0;
-	if (MyBackendType != B_BG_WRITER || work == NULL || expected == NULL || coverage == NULL)
+	if (MyBackendType != B_BG_WRITER || work == NULL || expected == NULL || coverage == NULL
+		|| work->request.logical_assertion.resource.forkNum != SPACE_FORKNUM)
 		return RESOURCE_X_APPLY_INVALID;
 	if (cluster_semantic_activation_enter(CLUSTER_SEMANTIC_FEATURE_R11_RESOURCE_X_D5_CUTOVER_V1,
 		CLUSTER_SEMANTIC_TARGET_SIDE, &admission) != CLUSTER_SEMANTIC_ADMISSION_OK)

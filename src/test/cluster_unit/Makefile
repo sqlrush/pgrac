@@ -1663,6 +1663,8 @@ test_cluster_heap_small_native.inc: $(top_srcdir)/src/backend/access/heap/heapam
 	     emit { print } /^}/ { emit=0 } END { if (found != 10) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
+cluster_unit_port_stubs.o: test_cluster_heap_small_scn.inc
+
 test_cluster_heap_small_scn.inc: $(top_srcdir)/src/backend/cluster/cluster_scn.c Makefile
 	awk '/^scn_time_cmp\(/ { print "int"; emit=1; found++ } \
 	     emit { print } /^}/ { emit=0 } END { if (found != 1) exit 1 }' $< > $@.tmp

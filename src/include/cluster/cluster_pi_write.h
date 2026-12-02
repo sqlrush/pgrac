@@ -230,6 +230,25 @@ extern bool cluster_page_data_covers_local_pi_v1(const ClusterPageDataReceiptV1 
 												 const ClusterWalSourceRef *sources,
 												 uint32 source_count,
 												 const ClusterPcmLocalPiSnapshotV1 *local);
+/* This selects the ordinary PAGE family after the caller has proven that
+ * the resource actually owns WAL-backed PI. SPACE uses its SIDE proof. */
+static inline bool
+cluster_pi_ordinary_version_fork(ForkNumber forknum)
+{
+	return forknum == MAIN_FORKNUM || forknum == VISIBILITYMAP_FORKNUM;
+}
+
+/* Process-local observations. Consumers take differences within one process
+ * lifetime or aggregate the lock-free trace records by producer. */
+typedef struct ClusterPiVersionEvents {
+	uint64 superseded;
+	uint64 supersede_not_newer;
+	uint64 retired_holder;
+	uint64 retire_not_newer;
+	uint64 retired_master;
+} ClusterPiVersionEvents;
+
+extern ClusterPiVersionEvents cluster_pcm_pi_version_events(void);
 extern bool cluster_pcm_local_pi_retire_v1(const ClusterPcmLocalPiSnapshotV1 *local,
 										   const ClusterPageDataReceiptV1 *receipt,
 										   const RfPageOnlinePlanV1 *plan,

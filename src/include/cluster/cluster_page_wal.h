@@ -57,6 +57,17 @@ typedef struct ClusterPageWalInstallV1 {
 	uint16 source_slot;
 } ClusterPageWalInstallV1;
 
+static inline bool
+cluster_page_wal_image_layout_valid_v1(const char page[BLCKSZ])
+{
+	const PageHeader header = (const PageHeader)page;
+
+	return !PageIsNew((Page)page) && PageGetPageSize((Page)page) == BLCKSZ
+		   && PageGetPageLayoutVersion((Page)page) == PG_PAGE_LAYOUT_VERSION
+		   && header->pd_lower >= SizeOfPageHeaderData && header->pd_lower <= header->pd_upper
+		   && header->pd_upper <= header->pd_special && header->pd_special <= BLCKSZ;
+}
+
 /* Pure carrier consistency. Validation cannot certify a new flush or grant
  * authority. The match helper also requires aligned page bytes and an
  * independently selected physical address. */

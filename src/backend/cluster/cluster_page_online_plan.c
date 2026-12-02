@@ -125,17 +125,6 @@ bytes_nonzero(const uint8 *bytes, Size size)
 	return value != 0;
 }
 
-static bool
-page_layout_valid(const char page[BLCKSZ])
-{
-	const PageHeader header = (const PageHeader)page;
-
-	return !PageIsNew((Page)page) && PageGetPageSize((Page)page) == BLCKSZ
-		   && PageGetPageLayoutVersion((Page)page) == PG_PAGE_LAYOUT_VERSION
-		   && header->pd_lower >= SizeOfPageHeaderData && header->pd_lower <= header->pd_upper
-		   && header->pd_upper <= header->pd_special && header->pd_special <= BLCKSZ;
-}
-
 /* The XLOG rmgr carries several physical formats. Keep the WAL writer's
  * exact omitted interval on this terminal image, never across a later edge. */
 static bool
@@ -660,7 +649,7 @@ apply_ordered_record(RfPageOnlinePlanV1 *plan, const RfDetachedRecordPlanV1 *rec
 		detail = rf_page_detached_apply_v1(record_plan, i, old_page, item->canonical.data);
 		if (detail != RF_PAGE_PROOF_DETAIL_OK)
 			goto fail;
-		if (!page_layout_valid(item->canonical.data)
+		if (!cluster_page_wal_image_layout_valid_v1(item->canonical.data)
 			|| ((PageHeader)item->canonical.data)->pd_block_scn
 				   != component->result.mutation_token) {
 			detail = RF_PAGE_PROOF_DETAIL_IMAGE_INTEGRITY_FAILED;
@@ -1429,7 +1418,7 @@ image_coverage_failure(const RfPageOnlinePlanV1 *plan,
 		|| memcmp(image->version.segment_incarnation, first->version.segment_incarnation, 16) != 0
 		|| memcmp(image->version.segment_incarnation, last->version.segment_incarnation, 16) != 0
 		|| image->identity.reserved_zero != 0 || first->identity.reserved_zero != 0
-		|| last->identity.reserved_zero != 0 || !page_layout_valid(page)
+		|| last->identity.reserved_zero != 0 || !cluster_page_wal_image_layout_valid_v1(page)
 		|| !cluster_page_wal_binding_matches_v1(image, image->identity.locator,
 			image->identity.forknum, image->identity.blockno, (Page)page))
 		return "image_binding";
@@ -1501,7 +1490,7 @@ rf_page_online_plan_clean_mirror_v1(const RfPageOnlinePlanV1 *plan,
 		|| (identity->forknum != MAIN_FORKNUM && identity->forknum != VISIBILITYMAP_FORKNUM)
 		|| !rf_page_online_plan_find_target_v1(plan, identity, &view)
 		|| view.contributors == NULL || view.contributors->edge_count == 0
-		|| !page_layout_valid(page) || !PageGetLSNOrigin(page, &origin))
+		|| !cluster_page_wal_image_layout_valid_v1(page) || !PageGetLSNOrigin(page, &origin))
 		return false;
 	checksum = header->pd_checksum;
 	if (checksum != 0 && (!checksums_enabled || checksum != pg_checksum_page(page, identity->blockno)))

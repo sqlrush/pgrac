@@ -72,6 +72,7 @@
 #include "portability/instr_time.h"
 #include "storage/backendid.h" /* PGRAC: spec-6.14 D9 amend — no-backend-identity guard */
 #include "storage/buf_internals.h"
+#include "storage/checksum.h"
 #include "storage/condition_variable.h" /* PGRAC: spec-2.31 D1 — wait_cv */
 #include "storage/ipc.h"
 #include "storage/lwlock.h"
@@ -13314,6 +13315,57 @@ cluster_pcm_local_pi_snapshot_v1(BufferTag tag, ClusterPcmLocalPiSnapshotV1 *out
 	if (result)
 		*out = value;
 	return result;
+}
+
+typedef enum PcmPiVersionDecision {
+	PCM_PI_VERSION_NEWER,
+	PCM_PI_VERSION_INVALID,
+	PCM_PI_VERSION_OLDER,
+	PCM_PI_VERSION_EQUAL,
+	PCM_PI_VERSION_ORIGIN_CONFLICT,
+	PCM_PI_VERSION_IMAGE_CONFLICT,
+	PCM_PI_VERSION_WAL_CONFLICT
+} PcmPiVersionDecision;
+
+static PcmPiVersionDecision
+pcm_pi_compare_version(const ClusterPageWalBindingV1 *previous, SCN old_version,
+	const ClusterPageDataTargetV1 *current)
+{
+	SCN new_version = current->version.mutation_token;
+
+	if (!rf_page_identity_equal_v1(&previous->identity, &current->identity)
+		|| previous->source.claim.database_incarnation != current->database_incarnation
+		|| memcmp(previous->version.segment_incarnation, current->version.segment_incarnation, 16) != 0
+		|| old_version != previous->version.mutation_token
+		|| scn_local(old_version) == 0 || scn_local(new_version) == 0
+		|| !SCN_NODE_ID_VALID(scn_node_id(old_version)) || !SCN_NODE_ID_VALID(scn_node_id(new_version)))
+		return PCM_PI_VERSION_INVALID;
+	if (scn_time_cmp(new_version, old_version) > 0)
+		return PCM_PI_VERSION_NEWER;
+	if (scn_time_cmp(new_version, old_version) < 0)
+		return PCM_PI_VERSION_OLDER;
+	return new_version == old_version ? PCM_PI_VERSION_EQUAL : PCM_PI_VERSION_ORIGIN_CONFLICT;
+}
+
+/* Process-local event counts. A sample is emitted only for an observed
+ * transition, after releasing the entry and its pin. */
+static ClusterPiVersionEvents pcm_pi_events;
+
+ClusterPiVersionEvents
+cluster_pcm_pi_version_events(void)
+{
+	return pcm_pi_events;
+}
+
+static void
+pcm_pi_version_event(const char *event, const BufferTag *tag, SCN previous, SCN current, uint64 *count)
+{
+	++*count;
+	if (cluster_trace_tx_identity)
+		fprintf(stderr, "PI event=%s tag=%u/%u/%u/%d/%u old=" UINT64_FORMAT
+				" new=" UINT64_FORMAT " old_time=" UINT64_FORMAT " new_time=" UINT64_FORMAT
+				" count=" UINT64_FORMAT "\n", event, tag->spcOid, tag->dbOid, tag->relNumber,
+				tag->forkNum, tag->blockNum, previous, current, scn_local(previous), scn_local(current), *count);
 }
 
 bool
@@ -29182,12 +29234,49 @@ pcm_resource_x_s_holder_keep_pi(struct GrdEntry *entry, const ClusterPcmResource
 	return true;
 }
 
+/* entry_lock protects the body selected by the already validated carrier.
+ * In particular an old v2 IMAGE may belong to a source other than last. */
+static bool
+pcm_pi_body_binding_locked(const struct GrdEntry *entry,
+	const ClusterPcmResourceXMasterState *state, ClusterPageWalBindingV1 *binding, SCN *version, PGAlignedBlock *retained_page)
+{
+	const ClusterPcmResourceXHolderImage *image = &state->holder_image;
+	const char *page;
+	SCN token;
+	ResourceXDecodedFrame decoded;
+
+	if (!state->pi_carrier.pi_refs)
+		return false;
+	if (image->valid == RESOURCE_X_HOLDER_LOCAL_PI || image->kind == RESOURCE_X_WIRE_BLOCKED_TO_N) {
+		const uint8 *body = image->payload;
+
+		if (image->kind == RESOURCE_X_WIRE_BLOCKED_TO_N)
+			body += RESOURCE_X_WITNESS_V4_BYTES;
+		memcpy(binding, body + offsetof(ClusterPcmResourceXLocalPiBody, last), sizeof(*binding));
+		page = (const char *) body + offsetof(ClusterPcmResourceXLocalPiBody, page);
+	} else {
+		if (!pcm_resource_x_s_source_body_valid_inner(entry, state, &decoded))
+			return false;
+		*binding = decoded.body.acquire_image.original_image.page_wal;
+		page = (const char *) decoded.body.acquire_image.original_image.page_bytes;
+	}
+	memcpy(&token, page + offsetof(PageHeaderData, pd_block_scn), sizeof(token));
+	if (token != binding->version.mutation_token || !SCN_NODE_ID_VALID(scn_node_id(token)) || scn_local(token) == 0)
+		return false;
+	*version = token;
+	if (retained_page != NULL)
+		memcpy(retained_page->data, page, BLCKSZ);
+	return true;
+}
+
 typedef struct ClusterPcmPiReplacement {
 	ClusterPcmResourceXPiCarrier carrier; /* comparison only, owns no refs */
 	ClusterPcmLocalPiSnapshotV1 local;
 	ClusterPageWalRefV1 last; /* owned until moved atomically */
 	bool coverage_job;
 	bool foreign_image;
+	bool versioned;
+	bool image_checksum_valid;
 } ClusterPcmPiReplacement;
 
 static ResourceXApplyResult
@@ -29206,6 +29295,8 @@ pcm_resource_x_acquire_s_source_prepare_internal(const ResourceXDecodedFrame *bl
 	ResourceXApplyResult result;
 	ResourceXSourceDrainWork work = {0};
 	bool replace = false;
+	SCN old_version = InvalidScn, new_version = InvalidScn;
+	PcmPiVersionDecision version = PCM_PI_VERSION_INVALID;
 	uint32 retained_pi_crc = 0;
 	uint64 retained_foreign_revision = 0;
 
@@ -29265,12 +29356,45 @@ pcm_resource_x_acquire_s_source_prepare_internal(const ResourceXDecodedFrame *bl
 						&& prepared->generation == state->pi_carrier.completed.generation)))) {
 			result = RESOURCE_X_APPLY_LOCAL_WAIT; goto done;
 		}
+		if (replacement != NULL && replacement->versioned && image.kind == RESOURCE_X_WIRE_IMAGE_ENVELOPE) {
+			ClusterPageWalBindingV1 old_binding;
+			PGAlignedBlock retained;
+			/* Page LSN and checksum are storage metadata. The original WAL
+			 * identity and native checksum have their own checks. */
+			const Size content_start = offsetof(PageHeaderData, pd_flags);
+
+			memcpy(&new_version, page_bytes + offsetof(PageHeaderData, pd_block_scn), sizeof(new_version));
+			if (pcm_pi_body_binding_locked(ref.entry, state, &old_binding, &old_version, &retained)) {
+				ClusterPageDataTargetV1 current = {
+					.database_incarnation = page_wal->source.claim.database_incarnation,
+					.identity = page_wal->identity, .version = page_wal->version
+				};
+
+				if (new_version == current.version.mutation_token)
+					version = pcm_pi_compare_version(&old_binding, old_version, &current);
+			}
+			if (version == PCM_PI_VERSION_EQUAL) {
+				if (!cluster_page_wal_same_mutation_v1(&old_binding, page_wal))
+					version = PCM_PI_VERSION_WAL_CONFLICT;
+				else if (memcmp(retained.data + content_start, page_bytes + content_start,
+								BLCKSZ - content_start) != 0)
+					version = PCM_PI_VERSION_IMAGE_CONFLICT;
+				else if (!pcm_resource_x_s_source_records(&canonical, master, prepared,
+							retained.data, &old_binding, requester_connection, master_connection,
+							&status, &image))
+					version = PCM_PI_VERSION_INVALID;
+			}
+			if ((version != PCM_PI_VERSION_NEWER && version != PCM_PI_VERSION_EQUAL)
+				|| (version == PCM_PI_VERSION_NEWER && !replacement->image_checksum_valid)) {
+				result = RESOURCE_X_APPLY_RECOVERY_BLOCKED; goto done;
+			}
+		}
 		if (state->holder_image.valid == RESOURCE_X_HOLDER_LOCAL_PI) {
 			bool source = canonical.body.acquire_decision.source_node == cluster_node_id;
 
 			if (image.kind != (source ? RESOURCE_X_WIRE_IMAGE_ENVELOPE : RESOURCE_X_WIRE_BLOCKED_TO_N)
 				|| (source && replacement == NULL)
-				|| ((replacement == NULL || !replacement->coverage_job) && memcmp(page_bytes,
+				|| ((replacement == NULL || (!replacement->coverage_job && !replacement->versioned)) && memcmp(page_bytes,
 					state->holder_image.payload + offsetof(ClusterPcmResourceXLocalPiBody, page), BLCKSZ) != 0)) {
 				result = RESOURCE_X_APPLY_LOCAL_WAIT; goto done;
 			}
@@ -29386,19 +29510,22 @@ pcm_resource_x_acquire_s_source_prepare_internal(const ResourceXDecodedFrame *bl
 			image.payload_bytes, &decoded, &reject)) {
 			result = RESOURCE_X_APPLY_RECOVERY_BLOCKED; goto done;
 		}
-		/* Full PAGE coverage and the same immutable WAL source preserve
-		 * earliest first and the separate local scope. Only last moves. */
-		if (replacement->foreign_image)
-			state->pi_carrier.foreign_image_revision = replacement->local.first.record_start ? replacement->local.revision : UINT64_MAX;
-		else {
-			if (!cluster_page_wal_ref_release_v1(&state->pi_carrier.last))
-				elog(PANIC, "PI replacement lost its original last reference");
-			state->pi_carrier.last = replacement->last;
-			state->pi_carrier.foreign_image_revision = 0;
-			memset(&replacement->last, 0, sizeof(replacement->last));
+		/* A new reader of an unchanged page owns new envelopes and one
+		 * transport reference. Its PI body and WAL owners stay in place. */
+		if (version != PCM_PI_VERSION_EQUAL) {
+			if (replacement->foreign_image)
+				state->pi_carrier.foreign_image_revision = replacement->local.first.record_start
+					? replacement->local.revision : UINT64_MAX;
+			else {
+				if (!cluster_page_wal_ref_release_v1(&state->pi_carrier.last))
+					elog(PANIC, "PI replacement lost its original last reference");
+				state->pi_carrier.last = replacement->last;
+				state->pi_carrier.foreign_image_revision = 0;
+				memset(&replacement->last, 0, sizeof(replacement->last));
+			}
+			state->pi_carrier.pi_revision++;
 		}
 		state->pi_carrier.completed = *prepared;
-		state->pi_carrier.pi_revision++;
 		state->pi_carrier.image_crc = pcm_resource_x_covered_image_crc(&state->pi_carrier, decoded.common.semantic_crc32c);
 		state->pi_carrier.transport_refs = 1;
 	}
@@ -29426,6 +29553,16 @@ pcm_resource_x_acquire_s_source_prepare_internal(const ResourceXDecodedFrame *bl
 done:
 	LWLockRelease(&ref.entry->entry_lock.lock);
 	pcm_entry_ref_release(&ref);
+	if (version == PCM_PI_VERSION_OLDER || version == PCM_PI_VERSION_ORIGIN_CONFLICT ||
+		version == PCM_PI_VERSION_WAL_CONFLICT || version == PCM_PI_VERSION_IMAGE_CONFLICT)
+		pcm_pi_version_event(version == PCM_PI_VERSION_OLDER ? "PI_SUPERSEDE_OLDER" :
+			version == PCM_PI_VERSION_ORIGIN_CONFLICT ? "PI_SUPERSEDE_ORIGIN_CONFLICT" :
+			version == PCM_PI_VERSION_WAL_CONFLICT ? "PI_SUPERSEDE_WAL_CONFLICT" :
+			"PI_SUPERSEDE_IMAGE_CONFLICT", &canonical.common.logical_assertion.resource,
+			old_version, new_version, &pcm_pi_events.supersede_not_newer);
+	else if (version == PCM_PI_VERSION_NEWER && result == RESOURCE_X_APPLY_APPLIED)
+		pcm_pi_version_event("PI_SUPERSEDE", &canonical.common.logical_assertion.resource,
+			old_version, new_version, &pcm_pi_events.superseded);
 	return result;
 }
 
@@ -29577,6 +29714,50 @@ cluster_pcm_lock_resource_x_acquire_s_source_covered_capture_exact(const Resourc
 		work->authenticated_connection_generation, coverage, work, needs_plan, coverage_failure);
 }
 
+/* A resident buffer may carry no stored checksum. When it carries one,
+ * validate it on private aligned bytes before taking the entry lock. */
+static bool
+pcm_pi_native_image_valid(const BufferTag *tag, const char page[BLCKSZ])
+{
+	const PageHeaderData *header = (const PageHeaderData *)page;
+	PGAlignedBlock copy;
+
+	if (!cluster_page_wal_image_layout_valid_v1(page))
+		return false;
+	if (header->pd_checksum == 0)
+		return true;
+	if (!DataChecksumsEnabled())
+		return false;
+	memcpy(copy.data, page, BLCKSZ);
+	return pg_checksum_page(copy.data, tag->blockNum) == header->pd_checksum;
+}
+
+/* The caller's replacement outlives this exception frame. Its WAL reference
+ * is either transferred under the entry lock or released here on every exit. */
+static ResourceXApplyResult
+pcm_pi_capture_replacement(const ResourceXDecodedFrame *block, const ResourceXSourceDrainWork *work,
+	int32 buffer_id, const ClusterPcmOwnSnapshot *prepared, const char page_bytes[BLCKSZ],
+	const ClusterPageWalBindingV1 *wal, uint32 requester_connection, uint32 master_connection,
+	ClusterPcmPiReplacement *replacement)
+{
+	ResourceXApplyResult result = RESOURCE_X_APPLY_LOCAL_WAIT;
+
+	PG_TRY();
+	{
+		if (cluster_page_wal_ref_retain_v1(wal, &replacement->last))
+			result = pcm_resource_x_acquire_s_source_prepare_internal(block, work->master_node,
+				buffer_id, prepared, page_bytes, wal, requester_connection, master_connection,
+				work->r4_record_generation, work->authenticated_connection_generation, work, replacement);
+	}
+	PG_FINALLY();
+	{
+		if (replacement->last.source_flags && !cluster_page_wal_ref_release_v1(&replacement->last))
+			elog(PANIC, "PI handoff lost its unused WAL reference");
+	}
+	PG_END_TRY();
+	return result;
+}
+
 ResourceXApplyResult
 cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(const ResourceXSourceDrainWork *work,
 	int32 buffer_id, const ClusterPcmOwnSnapshot *prepared, const char page_bytes[BLCKSZ],
@@ -29589,6 +29770,28 @@ cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(const ResourceXSource
 	 * the same entry-lock transaction that replaces FORWARD with the pair. */
 	result = cluster_pcm_lock_resource_x_acquire_s_source_drain_snapshot_exact(work, &block);
 	if (result != RESOURCE_X_APPLY_APPLIED) return result;
+	if (cluster_pi_ordinary_version_fork(work->request.logical_assertion.resource.forkNum)
+		&& block.body.acquire_decision.source_node == cluster_node_id) {
+		const BufferTag *tag = &work->request.logical_assertion.resource;
+		ClusterPcmPiReplacement replacement = {0};
+		ClusterPcmLocalPiSnapshotV1 scope;
+
+		if (!pcm_resource_x_pi_carrier_observe(*tag, &replacement.carrier, &scope))
+			return RESOURCE_X_APPLY_RECOVERY_BLOCKED;
+		if (replacement.carrier.pi_refs && !replacement.carrier.transport_refs) {
+			if (!cluster_pcm_local_pi_snapshot_v1(*tag, &replacement.local)
+				|| !cluster_page_wal_binding_matches_v1(page_wal, BufTagGetRelFileLocator(tag),
+					tag->forkNum, tag->blockNum, (Page) page_bytes)
+				|| page_wal->flags != CLUSTER_PAGE_WAL_NATIVE_FLUSHED
+				|| !cluster_page_wal_image_layout_valid_v1(page_bytes))
+				return RESOURCE_X_APPLY_RECOVERY_BLOCKED;
+
+			replacement.image_checksum_valid = pcm_pi_native_image_valid(tag, page_bytes);
+			replacement.versioned = true;
+			return pcm_pi_capture_replacement(&block, work, buffer_id, prepared, page_bytes,
+				page_wal, requester_connection, master_connection, &replacement);
+		}
+	}
 	return pcm_resource_x_acquire_s_source_prepare_internal(&block, work->master_node, buffer_id,
 		prepared, page_bytes, page_wal, requester_connection, master_connection,
 		work->r4_record_generation, work->authenticated_connection_generation, work, NULL);
