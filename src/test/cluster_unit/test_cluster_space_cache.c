@@ -169,6 +169,11 @@ BufferGetLSNAtomic(Buffer buffer)
 {
 	return PageGetLSN(page.data);
 }
+void
+BufferCopyLSNAtomic(Buffer buffer, Page copy)
+{
+	PageCopyLSN(copy, page.data);
+}
 #define TEST_PAGE_CLOCK next_token
 #include "test_page_producer_clock.h"
 

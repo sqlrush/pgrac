@@ -5,6 +5,50 @@ int heap_registration_tests_main(void);
 #include "test_cluster_heap_insert_version.c"
 #undef main
 #include "test_handoff_wal.h"
+#include "catalog/pg_control.h"
+#include "storage/proc.h"
+
+static PGPROC hint_process;
+PGPROC *MyProc = &hint_process;
+bool wal_log_hints = true;
+static unsigned hint_lock_calls;
+static bool restamp_after_unlock;
+
+bool
+DataChecksumsEnabled(void)
+{
+	return false;
+}
+
+XLogRecPtr
+GetRedoRecPtr(void)
+{
+	return 0x4000;
+}
+
+uint32
+LockBufHdr(BufferDesc *desc)
+{
+	uint32 state = pg_atomic_fetch_or_u32(&desc->state, BM_LOCKED);
+
+	UT_ASSERT((state & BM_LOCKED) == 0);
+	hint_lock_calls++;
+	return state | BM_LOCKED;
+}
+
+static void
+hint_unlock(BufferDesc *desc, uint32 state)
+{
+	UnlockBufHdr(desc, state);
+	if (restamp_after_unlock)
+		PageSetLSN(pages[0].data, 0x9900);
+}
+
+#define BufferIsPinned(buffer) ((buffer) == 1)
+#define UnlockBufHdr(desc, state) hint_unlock(desc, state)
+#include "test_handoff_atomic_lsn.inc"
+#undef UnlockBufHdr
+#undef BufferIsPinned
 
 static void
 append_tuple(void)
@@ -121,18 +165,23 @@ UT_TEST(test_foreign_no_image_and_force_precedence)
 	UT_ASSERT(handoff_record->blocks[0].apply_image);
 }
 
-UT_TEST(test_unstamped_and_nonshared_use_numeric_checkpoint_rule)
+UT_TEST(test_unstamped_shared_page_requires_first_image)
 {
+	int origin;
+
 	cluster_node_id = 0;
 	reset(true, false, false);
 	handoff_wal_reset(0x4000, true);
+	run_insert(true, false, 0); /* The next insert modifies an existing block. */
 	PageSetLSN(pages[0].data, 0x8000);
 	PageClearLSNOrigin(pages[0].data);
-	UT_ASSERT(!XLogCheckBufferNeedsBackup(1));
-	XLogBeginInsert();
-	XLogRegisterBuffer(0, 1, REGBUF_STANDARD);
-	XLogInsert(RM_GENERIC_ID, 0);
-	UT_ASSERT(!handoff_record->blocks[0].apply_image);
+	UT_ASSERT(XLogCheckBufferNeedsBackup(1));
+	append_tuple();
+	expect_image(0, true);
+	UT_ASSERT_EQ(handoff_fpw_lsn, InvalidXLogRecPtr);
+	UT_ASSERT(PageGetLSNOrigin(pages[0].data, &origin) && origin == 0);
+	append_tuple();
+	expect_image(0, false);
 	PageSetLSN(pages[0].data, 0x4000);
 	PageClearLSNOrigin(pages[0].data);
 	UT_ASSERT(XLogCheckBufferNeedsBackup(1));
@@ -144,6 +193,8 @@ UT_TEST(test_unstamped_and_nonshared_use_numeric_checkpoint_rule)
 	XLogRegisterBuffer(0, 1, REGBUF_STANDARD);
 	XLogInsert(RM_GENERIC_ID, 0);
 	UT_ASSERT(!handoff_record->blocks[0].apply_image);
+	PageClearLSNOrigin(pages[0].data);
+	UT_ASSERT(!XLogCheckBufferNeedsBackup(1));
 }
 
 UT_TEST(test_foreign_never_enters_minimum_local_retry_lsn)
@@ -169,12 +220,69 @@ UT_TEST(test_foreign_never_enters_minimum_local_retry_lsn)
 	UT_ASSERT_EQ(handoff_attempts, 3);
 }
 
+static void
+setup_fsm_hint(int origin)
+{
+	reset(true, false, false);
+	handoff_wal_reset(0x4000, true);
+	MyProc->delayChkptFlags = DELAY_CHKPT_START;
+	forks[0] = FSM_FORKNUM;
+	cluster_node_id = 0;
+	PageSetLSN(pages[0].data, 0x8000);
+	PageSetLSNOrigin(pages[0].data, origin);
+	hint_lock_calls = 0;
+	restamp_after_unlock = false;
+}
+
+UT_TEST(test_foreign_fsm_hint_records_snapshot_before_concurrent_restamp)
+{
+	PGAlignedBlock image;
+	int origin;
+
+	setup_fsm_hint(1);
+	restamp_after_unlock = true;
+	UT_ASSERT(XLogSaveBufferForHint(1, false) != InvalidXLogRecPtr);
+	if (handoff_attempts == 0)
+		return;
+	UT_ASSERT_EQ(hint_lock_calls, 1);
+	UT_ASSERT_EQ(handoff_record->header.xl_rmid, RM_XLOG_ID);
+	UT_ASSERT_EQ(handoff_record->header.xl_info & ~XLR_INFO_MASK, XLOG_FPI_FOR_HINT);
+	UT_ASSERT(handoff_record->blocks[0].apply_image);
+	UT_ASSERT_EQ(handoff_record->blocks[0].bimg_len, BLCKSZ);
+	UT_ASSERT_EQ(handoff_record->page_version_edge.entries[0].page_class, RF_PAGE_CLASS_REBUILDABLE_FSM);
+	memcpy(image.data, handoff_record->blocks[0].bkp_image, BLCKSZ);
+	UT_ASSERT_EQ(PageGetLSN(image.data), 0x8000);
+	UT_ASSERT(PageGetLSNOrigin(image.data, &origin) && origin == 1);
+	UT_ASSERT_EQ(PageGetLSN(pages[0].data), 0x9900);
+}
+
+UT_TEST(test_local_fsm_hint_above_redo_omits_record)
+{
+	setup_fsm_hint(0);
+	UT_ASSERT_EQ(XLogSaveBufferForHint(1, false), InvalidXLogRecPtr);
+	UT_ASSERT_EQ(hint_lock_calls, 1);
+	UT_ASSERT_EQ(handoff_attempts, 0);
+}
+
+UT_TEST(test_unstamped_fsm_hint_above_redo_records_image)
+{
+	setup_fsm_hint(-1);
+	UT_ASSERT(XLogSaveBufferForHint(1, false) != InvalidXLogRecPtr);
+	if (handoff_attempts == 0)
+		return;
+	UT_ASSERT(handoff_record->blocks[0].apply_image);
+	UT_ASSERT_EQ(handoff_fpw_lsn, InvalidXLogRecPtr);
+}
+
 int
 main(void)
 {
-	UT_PLAN(7);
+	UT_PLAN(10);
+	UT_RUN(test_foreign_fsm_hint_records_snapshot_before_concurrent_restamp);
+	UT_RUN(test_local_fsm_hint_above_redo_omits_record);
+	UT_RUN(test_unstamped_fsm_hint_above_redo_records_image);
 	UT_RUN(test_foreign_no_image_and_force_precedence);
-	UT_RUN(test_unstamped_and_nonshared_use_numeric_checkpoint_rule);
+	UT_RUN(test_unstamped_shared_page_requires_first_image);
 	UT_RUN(test_foreign_never_enters_minimum_local_retry_lsn);
 	UT_RUN(test_ordinary_heap_round_trip_and_next_local_write);
 	UT_RUN(test_foreign_below_redo_and_local_above_redo);

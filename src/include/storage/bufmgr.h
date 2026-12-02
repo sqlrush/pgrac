@@ -292,6 +292,9 @@ extern void DropDatabaseBuffers(Oid dbid);
 
 extern bool BufferIsPermanent(Buffer buffer);
 extern XLogRecPtr BufferGetLSNAtomic(Buffer buffer);
+#ifdef USE_PGRAC_CLUSTER
+extern void BufferCopyLSNAtomic(Buffer buffer, Page copy);
+#endif
 
 #ifdef NOT_USED
 extern void PrintPinnedBufs(void);

@@ -196,10 +196,9 @@ XLogEncodePageVersionEdgeV1(uint8 *output, Size output_capacity,
 #ifndef PGRAC_XLOG_PAGE_EDGE_ENCODER_ONLY
 
 /*
- * A valid foreign page LSN has no position in our checkpoint stream.  Treat
- * it as preceding redo for the FPW decision.  It can then never become the
- * fpw_lsn used to recheck a skipped image at insertion.  Pages without a
- * recorded origin retain PostgreSQL's numeric checkpoint comparison.
+ * Only a known local LSN has a position in our checkpoint stream.  Treat
+ * foreign or unmarked pages as preceding redo so their coordinates cannot
+ * enter the fpw_lsn used to recheck skipped images at insertion.
  */
 static inline XLogRecPtr
 XLogPageLSNForFullPageWrite(Page page)
@@ -207,8 +206,8 @@ XLogPageLSNForFullPageWrite(Page page)
 #ifdef USE_PGRAC_CLUSTER
 	int			origin;
 
-	if (cluster_shared_config && PageGetLSNOrigin(page, &origin) &&
-		origin != cluster_node_id)
+	if (cluster_shared_config &&
+		(!PageGetLSNOrigin(page, &origin) || origin != cluster_node_id))
 		return InvalidXLogRecPtr;
 #endif
 	return PageGetLSN(page);
@@ -1478,6 +1477,7 @@ XLogSaveBufferForHint(Buffer buffer, bool buffer_std)
 #ifdef USE_PGRAC_CLUSTER
 	bool rebuildable = false;
 	RfPageProducerBatchV1 hint_batch;
+	PageHeaderData coordinate = {0};
 
 	if (cluster_shared_config && !BufferIsLocal(buffer) && BufferIsPermanent(buffer))
 	{
@@ -1511,7 +1511,15 @@ XLogSaveBufferForHint(Buffer buffer, bool buffer_std)
 	 * only holding a share-lock on the page, we must take the buffer header
 	 * lock when we look at the LSN.
 	 */
-	lsn = BufferGetLSNAtomic(buffer);
+#ifdef USE_PGRAC_CLUSTER
+	if (cluster_shared_config)
+	{
+		BufferCopyLSNAtomic(buffer, (Page) &coordinate);
+		lsn = XLogPageLSNForFullPageWrite((Page) &coordinate);
+	}
+	else
+#endif
+		lsn = BufferGetLSNAtomic(buffer);
 
 	if (lsn <= RedoRecPtr)
 	{
@@ -1553,6 +1561,11 @@ XLogSaveBufferForHint(Buffer buffer, bool buffer_std)
 		else
 			memcpy(copied_buffer.data, origdata, BLCKSZ);
 
+#ifdef USE_PGRAC_CLUSTER
+		/* A concurrent hint writer may have restamped the source after unlock. */
+		if (cluster_shared_config)
+			PageCopyLSN(copied_buffer.data, (Page) &coordinate);
+#endif
 		XLogBeginInsert();
 
 		if (buffer_std)
