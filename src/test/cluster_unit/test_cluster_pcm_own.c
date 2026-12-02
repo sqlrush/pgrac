@@ -1625,7 +1625,9 @@ capture_coverage_unexpected(void)
 #define gcs_block_pcm_x_resource_x_peer_ready_exact(node, connection) capture_master_sample(connection)
 #define gcs_block_resource_x_fail_closed_current() (source_finish_fuses++)
 #define GetBufferDescriptor(id) ((void)(id), transition_buf)
+#define ereport(elevel, ...) ereport_domain(elevel, TEXTDOMAIN, __VA_ARGS__)
 #include "test_cluster_pcm_s_capture_consumer.inc"
+#undef ereport
 #undef cluster_pcm_lock_resource_x_source_capture_probe_exact
 #undef cluster_pcm_lock_resource_x_acquire_s_source_covered_capture_exact
 #undef cluster_pi_writeback_source_begin_v1

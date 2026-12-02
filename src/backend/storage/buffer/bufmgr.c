@@ -23208,6 +23208,19 @@ cluster_bufmgr_terminal_stamp_authority(Buffer buffer, const BufferTag *expected
 	return true;
 }
 
+static void
+cluster_log_itl_stamp_skip(const ClusterItlTouchRecord *record, ClusterItlStampSkipReason reason,
+						  const ClusterPcmOwnSnapshot *own)
+{
+	elog(LOG, "ITL_STAMP_SKIP node=%d tag=%u/%u/%u/%d/%u xid=%u slot=%u reason=%d"
+		 " own_known=%d own_flags=%u writer_activation_token=" UINT64_FORMAT
+		 " resource_x_activation_generation=" UINT64_FORMAT,
+		 cluster_node_id, record->key.rloc.spcOid, record->key.rloc.dbOid, record->key.rloc.relNumber,
+		 record->key.forknum, record->key.block, record->proof.xid, record->key.slot_idx, reason,
+		 own != NULL, own ? own->flags : 0, own ? own->writer_activation_token : 0,
+		 own ? own->resource_x_activation_generation : 0);
+}
+
 Buffer
 cluster_bufmgr_lock_resident_for_exact_itl_stamp(const struct ClusterItlTouchRecord *record,
 												 ClusterItlStampSkipReason *out_reason)
@@ -23237,6 +23250,8 @@ cluster_bufmgr_lock_resident_for_exact_itl_stamp(const struct ClusterItlTouchRec
 	if (!proof->valid)
 	{
 		*out_reason = CLUSTER_ITL_STAMP_SKIP_INVALID_PROOF;
+		if (cluster_trace_tx_identity)
+			cluster_log_itl_stamp_skip(record, *out_reason, NULL);
 		return InvalidBuffer;
 	}
 
@@ -23266,6 +23281,8 @@ cluster_bufmgr_lock_resident_for_exact_itl_stamp(const struct ClusterItlTouchRec
 	{
 		LWLockRelease(partition_lock);
 		*out_reason = CLUSTER_ITL_STAMP_SKIP_NOT_RESIDENT;
+		if (cluster_trace_tx_identity)
+			cluster_log_itl_stamp_skip(record, *out_reason, NULL);
 		return InvalidBuffer;
 	}
 	buf = GetBufferDescriptor(buf_id);
@@ -23279,6 +23296,8 @@ cluster_bufmgr_lock_resident_for_exact_itl_stamp(const struct ClusterItlTouchRec
 	{
 		LWLockRelease(partition_lock);
 		*out_reason = CLUSTER_ITL_STAMP_SKIP_OWNERSHIP_GENERATION_CHANGED;
+		if (cluster_trace_tx_identity)
+			cluster_log_itl_stamp_skip(record, *out_reason, NULL);
 		return InvalidBuffer;
 	}
 
@@ -23288,6 +23307,8 @@ cluster_bufmgr_lock_resident_for_exact_itl_stamp(const struct ClusterItlTouchRec
 	if (pin_result == PIN_BUFFER_LOOKUP_RETRY)
 	{
 		*out_reason = CLUSTER_ITL_STAMP_SKIP_OWNERSHIP_FLAGS_BUSY;
+		if (cluster_trace_tx_identity)
+			cluster_log_itl_stamp_skip(record, *out_reason, NULL);
 		return InvalidBuffer;
 	}
 
@@ -23340,6 +23361,8 @@ cluster_bufmgr_lock_resident_for_exact_itl_stamp(const struct ClusterItlTouchRec
 		LWLockRelease(BufferDescriptorGetContentLock(buf));
 		ReleaseBuffer(BufferDescriptorGetBuffer(buf));
 		*out_reason = reason;
+		if (cluster_trace_tx_identity)
+			cluster_log_itl_stamp_skip(record, reason, &own);
 		return InvalidBuffer;
 	}
 
@@ -23373,6 +23396,8 @@ cluster_bufmgr_lock_resident_for_exact_itl_stamp(const struct ClusterItlTouchRec
 		LWLockRelease(BufferDescriptorGetContentLock(buf));
 		ReleaseBuffer(BufferDescriptorGetBuffer(buf));
 		*out_reason = reason;
+		if (cluster_trace_tx_identity)
+			cluster_log_itl_stamp_skip(record, reason, &own);
 		return InvalidBuffer;
 	}
 
@@ -25926,7 +25951,7 @@ static ClusterPcmOwnResult
 cluster_bufmgr_pcm_own_capture_x_source_locked(BufferDesc *buf,
 	const ClusterPcmOwnSnapshot *prepared, ClusterPcmOwnSnapshot *out_revoking,
 	char block_data[BLCKSZ], ClusterPageWalBindingV1 *out_wal,
-	volatile bool *content_locked, volatile bool *io_started)
+	volatile bool *content_locked, volatile bool *io_started, ClusterXSourceSample *sample)
 {
 	ClusterPcmOwnResult result = CLUSTER_PCM_OWN_OK;
 	uint32 state = LockBufHdr(buf);
@@ -25943,18 +25968,30 @@ cluster_bufmgr_pcm_own_capture_x_source_locked(BufferDesc *buf,
 	if (cluster_shared_config && !cluster_page_wal_snapshot_v1(BufferDescriptorGetBuffer(buf), out_wal)) {
 		ClusterPageWalRefV1 first;
 		state = LockBufHdr(buf);
-		if (cluster_page_wal_first_observe_locked_v1(buf, &first) != CLUSTER_PAGE_WAL_FIRST_ABSENT)
+		if (cluster_page_wal_first_observe_locked_v1(buf, &first) != CLUSTER_PAGE_WAL_FIRST_ABSENT) {
+			if (sample) sample->reason = "capture_wal_binding";
 			result = CLUSTER_PCM_OWN_CORRUPT;
+		}
 		UnlockBufHdr(buf, state);
 	}
-	if (result == CLUSTER_PCM_OWN_OK && !cluster_bufmgr_downgrade_record_pi(buf, content_locked))
+	if (result == CLUSTER_PCM_OWN_OK && !cluster_bufmgr_downgrade_record_pi(buf, content_locked)) {
+		if (sample) sample->reason = "record_pi";
 		return CLUSTER_PCM_OWN_BUSY;
+	}
 	if (result != CLUSTER_PCM_OWN_OK) return result;
 	state = LockBufHdr(buf);
-	if (!cluster_pcm_own_fence_matches_locked(buf, prepared)) result = CLUSTER_PCM_OWN_STALE;
-	else if ((state & BM_IO_ERROR) != 0 || !cluster_bufmgr_pcm_current_image_locked(buf, state)) result = CLUSTER_PCM_OWN_CORRUPT;
-	else if ((state & (BM_DIRTY | BM_JUST_DIRTIED | BM_CHECKPOINT_NEEDED | BM_IO_IN_PROGRESS)) != 0)
+	if (!cluster_pcm_own_fence_matches_locked(buf, prepared)) {
+		if (sample) sample->reason = "capture_fence";
+		result = CLUSTER_PCM_OWN_STALE;
+	}
+	else if ((state & BM_IO_ERROR) != 0 || !cluster_bufmgr_pcm_current_image_locked(buf, state)) {
+		if (sample) sample->reason = "capture_image";
+		result = CLUSTER_PCM_OWN_CORRUPT;
+	}
+	else if ((state & (BM_DIRTY | BM_JUST_DIRTIED | BM_CHECKPOINT_NEEDED | BM_IO_IN_PROGRESS)) != 0) {
+		if (sample) sample->reason = "capture_dirty_or_io";
 		result = CLUSTER_PCM_OWN_BUSY;
+	}
 	else {
 		cluster_pcm_own_snapshot_post_state_locked(buf, state, out_revoking);
 		memcpy(block_data, BufHdrGetBlock(buf), BLCKSZ);
@@ -25973,7 +26010,8 @@ static ClusterPcmOwnResult
 cluster_bufmgr_pcm_own_prepare_x_source_image_internal(BufferDesc *buf,
 	const ClusterPcmOwnSnapshot *expected_x, ClusterPcmOwnSnapshot *out_revoking,
 	char block_data[BLCKSZ], ClusterPageWalBindingV1 *out_wal,
-	ClusterPcmOwnSourcePrepareRefusal *out_refusal, uint64 *out_write_generation)
+	ClusterPcmOwnSourcePrepareRefusal *out_refusal, uint64 *out_write_generation,
+	ClusterXSourceSample *sample)
 {
 	ClusterPcmOwnSnapshot prepared = {0};
 	volatile ClusterPcmOwnSnapshot unwind_prepared;
@@ -25988,21 +26026,31 @@ cluster_bufmgr_pcm_own_prepare_x_source_image_internal(BufferDesc *buf,
 	if (out_wal != NULL) memset(out_wal, 0, sizeof(*out_wal));
 	if (buf == NULL || expected_x == NULL || out_revoking == NULL || block_data == NULL || out_wal == NULL
 		|| expected_x->pcm_state != PCM_STATE_X || expected_x->flags != 0
-		|| expected_x->writer_activation_token != 0 || expected_x->resource_x_activation_generation != 0)
+		|| expected_x->writer_activation_token != 0 || expected_x->resource_x_activation_generation != 0) {
+		if (sample) sample->reason = "prepare_input";
 		return CLUSTER_PCM_OWN_INVALID;
-	if (ClusterPcmOwnArray == NULL) return CLUSTER_PCM_OWN_NOT_READY;
+	}
+	if (ClusterPcmOwnArray == NULL) {
+		if (sample) sample->reason = "ownership_not_ready";
+		return CLUSTER_PCM_OWN_NOT_READY;
+	}
 	tag = expected_x->tag; hash = BufTableHashCode(&tag);
 	mapping_lock = BufMappingPartitionLock(hash);
 	LWLockAcquire(mapping_lock, LW_SHARED);
 	state = LockBufHdr(buf);
 	if (BufTableLookup(&tag, hash) != buf->buf_id
-		|| !cluster_pcm_own_fence_matches_locked(buf, expected_x) || (state & BM_VALID) == 0)
+		|| !cluster_pcm_own_fence_matches_locked(buf, expected_x) || (state & BM_VALID) == 0) {
+		if (sample) sample->reason = "header_mapping_fence_valid";
 		result = CLUSTER_PCM_OWN_STALE;
-	else if ((state & BM_IO_ERROR) != 0 || !cluster_bufmgr_pcm_current_image_locked(buf, state))
+	}
+	else if ((state & BM_IO_ERROR) != 0 || !cluster_bufmgr_pcm_current_image_locked(buf, state)) {
+		if (sample) sample->reason = "header_io_error_or_image";
 		result = CLUSTER_PCM_OWN_CORRUPT;
+	}
 	else if ((state & BM_IO_IN_PROGRESS) == 0)
 		result = CLUSTER_PCM_OWN_OK;
 	else {
+		if (sample) sample->reason = "header_io_in_progress";
 		*out_refusal = CLUSTER_PCM_OWN_SOURCE_PREPARE_REFUSAL_IO_IN_PROGRESS;
 		if (out_write_generation != NULL)
 			*out_write_generation = pg_atomic_read_u64(&ClusterPcmOwnArray[buf->buf_id].write_io_generation);
@@ -26022,9 +26070,23 @@ cluster_bufmgr_pcm_own_prepare_x_source_image_internal(BufferDesc *buf,
 				if (result == CLUSTER_PCM_OWN_OK) {
 					unwind_prepared = prepared; prepared_here = true;
 					result = cluster_bufmgr_pcm_own_capture_x_source_locked(buf, &prepared, out_revoking,
-						block_data, out_wal, &content_locked, &io_started);
-				}
+						block_data, out_wal, &content_locked, &io_started, sample);
+				} else if (sample)
+					sample->reason = "begin_x_revoke";
 			} else {
+				if (sample) {
+					const ClusterItlSlotData *slots = ClusterPageGetItlSlots((Page) BufHdrGetBlock(buf));
+
+					sample->reason = "active_itl";
+					for (int i = 0; i < CLUSTER_ITL_INITRANS_DEFAULT; i++) {
+						if (slots[i].flags == ITL_FLAG_ACTIVE || slots[i].flags == ITL_FLAG_LOCK_ONLY_ACTIVE) {
+							sample->slot = i;
+							sample->xid = slots[i].xid;
+							sample->flags = slots[i].flags;
+							break;
+						}
+					}
+				}
 				/* This observation changed nothing. Its own unlock is not
 				 * the external writer/ITL event that can resume this service. */
 				result = CLUSTER_PCM_OWN_BUSY;
@@ -26032,6 +26094,7 @@ cluster_bufmgr_pcm_own_prepare_x_source_image_internal(BufferDesc *buf,
 				content_locked = false;
 			}
 		} else {
+			if (sample) sample->reason = "content_lock";
 			*out_refusal = CLUSTER_PCM_OWN_SOURCE_PREPARE_REFUSAL_CONTENT_LOCK;
 			if (out_write_generation != NULL)
 				*out_write_generation = pg_atomic_read_u64(&ClusterPcmOwnArray[buf->buf_id].write_io_generation);
@@ -26039,7 +26102,10 @@ cluster_bufmgr_pcm_own_prepare_x_source_image_internal(BufferDesc *buf,
 		}
 		if (content_locked) { LWLockRelease(content_lock); content_locked = false; }
 		if (result == CLUSTER_PCM_OWN_OK && out_wal->record_start != InvalidXLogRecPtr
-			&& !cluster_page_wal_flush_source_v1(out_wal, out_wal)) result = CLUSTER_PCM_OWN_STALE;
+			&& !cluster_page_wal_flush_source_v1(out_wal, out_wal)) {
+			if (sample) sample->reason = "wal_flush";
+			result = CLUSTER_PCM_OWN_STALE;
+		}
 	}
 	PG_CATCH();
 	{
@@ -26059,8 +26125,10 @@ cluster_bufmgr_pcm_own_prepare_x_source_image_internal(BufferDesc *buf,
 	}
 	PG_END_TRY();
 	if (result != CLUSTER_PCM_OWN_OK) {
-		if (prepared_here && cluster_bufmgr_pcm_own_abort_x_revoke(buf, &prepared) != CLUSTER_PCM_OWN_OK)
+		if (prepared_here && cluster_bufmgr_pcm_own_abort_x_revoke(buf, &prepared) != CLUSTER_PCM_OWN_OK) {
+			if (sample) sample->reason = "abort_x_revoke";
 			result = CLUSTER_PCM_OWN_CORRUPT;
+		}
 		memset(out_revoking, 0, sizeof(*out_revoking));
 	}
 	cluster_bufmgr_unpin_for_gcs(buf);
@@ -26073,7 +26141,8 @@ ClusterPcmOwnResult
 cluster_bufmgr_pcm_own_prepare_x_source_image(BufferDesc *buf,
 	const ClusterPcmOwnSnapshot *expected_x, ClusterPcmOwnSnapshot *out_revoking,
 	char block_data[BLCKSZ], ClusterPageWalBindingV1 *out_wal,
-	ClusterPcmOwnSourcePrepareRefusal *out_refusal, uint64 *out_write_generation)
+	ClusterPcmOwnSourcePrepareRefusal *out_refusal, uint64 *out_write_generation,
+	ClusterXSourceSample *sample)
 {
 	ClusterKoDirectoryIoV3 io = {0};
 	ClusterPcmOwnResult result;
@@ -26083,14 +26152,15 @@ cluster_bufmgr_pcm_own_prepare_x_source_image(BufferDesc *buf,
 	*out_refusal = CLUSTER_PCM_OWN_SOURCE_PREPARE_REFUSAL_NONE;
 	if (buf == NULL || expected_x == NULL || out_revoking == NULL || block_data == NULL || out_wal == NULL
 		|| expected_x->pcm_state != PCM_STATE_X || expected_x->flags != 0 || ClusterPcmOwnArray == NULL)
-		return cluster_bufmgr_pcm_own_prepare_x_source_image_internal(buf, expected_x, out_revoking, block_data, out_wal, out_refusal, out_write_generation);
+		return cluster_bufmgr_pcm_own_prepare_x_source_image_internal(buf, expected_x, out_revoking, block_data, out_wal, out_refusal, out_write_generation, sample);
 	if (!cluster_ko_directory_io_begin_v3(BufTagGetRelFileLocator(&expected_x->tag), &io)) {
 		memset(out_revoking, 0, sizeof(*out_revoking)); memset(out_wal, 0, sizeof(*out_wal));
+		if (sample) sample->reason = "ko_directory_io";
 		return CLUSTER_PCM_OWN_BUSY;
 	}
 	PG_TRY();
 	{
-		result = cluster_bufmgr_pcm_own_prepare_x_source_image_internal(buf, expected_x, out_revoking, block_data, out_wal, out_refusal, out_write_generation);
+		result = cluster_bufmgr_pcm_own_prepare_x_source_image_internal(buf, expected_x, out_revoking, block_data, out_wal, out_refusal, out_write_generation, sample);
 	}
 	PG_FINALLY();
 	{

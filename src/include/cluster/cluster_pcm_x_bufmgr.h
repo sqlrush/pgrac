@@ -399,6 +399,15 @@ typedef enum ClusterPcmOwnSourcePrepareRefusal {
 	CLUSTER_PCM_OWN_SOURCE_PREPARE_REFUSAL_IO_IN_PROGRESS
 } ClusterPcmOwnSourcePrepareRefusal;
 
+/* Diagnostic sample copied while the X source's native locks are held. */
+typedef struct ClusterXSourceSample
+{
+	const char *reason;
+	int slot;
+	TransactionId xid;
+	uint16 flags;
+} ClusterXSourceSample;
+
 /* Process-local disposition returned by the header-locked grant-begin
  * classifier.  READ_IMAGE is a node-wide one-shot content bracket, not a
  * cached S cover and not a live grant reservation; keeping it distinct lets
@@ -1099,7 +1108,7 @@ extern ClusterPcmOwnResult cluster_bufmgr_pcm_own_restore_s_conversion(BufferDes
 extern ClusterPcmOwnResult cluster_bufmgr_pcm_own_prepare_x_source_image(
 	BufferDesc *buf, const ClusterPcmOwnSnapshot *expected_x, ClusterPcmOwnSnapshot *out_revoking,
 	char block_data[BLCKSZ], ClusterPageWalBindingV1 *out_wal, ClusterPcmOwnSourcePrepareRefusal *out_refusal,
-	uint64 *out_write_generation);
+	uint64 *out_write_generation, ClusterXSourceSample *sample);
 extern ClusterPcmOwnResult cluster_bufmgr_pcm_own_finish_x_source(BufferDesc *buf,
 	const ClusterPcmOwnSnapshot *prepared, const char image[BLCKSZ], ClusterPcmOwnSnapshot *out_s);
 /* Complete only the temporary capture fence; retain current/S identity. */

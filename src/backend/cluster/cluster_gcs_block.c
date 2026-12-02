@@ -15162,6 +15162,142 @@ cluster_gcs_block_resource_x_source_finish_tick(const ResourceXAcquisitionRef *r
 /* The original LMS claim owns this complete FORWARD before capture. Native
  * prepare remains reversible until the exact PCM transaction takes the pair.
  * No retry request, duplicate capture queue, or pin crosses that handoff. */
+/* BEGIN holder source diagnostics */
+#ifndef GCS_HOLDER_SOURCE_TRACE_DEFINED
+#define GCS_HOLDER_SOURCE_TRACE_DEFINED
+#include "portability/instr_time.h"
+#include "cluster/cluster_guc.h"
+
+/* Only outstanding refusals need process-local storage. A recycled request
+ * gets a fresh counter set. Abandoned samples age out on bucket access. */
+typedef struct GcsSourceTraceEntry
+{
+	struct GcsSourceTraceEntry *next;
+	BufferTag tag;
+	uint64 attempt, formation, session, last_seen, last_report;
+	int32 requester;
+	const char *stage;
+	const char *last_reason;
+	int last_raw, last_result, nreasons;
+	struct { const char *name; uint64 count; } reasons[64];
+} GcsSourceTraceEntry;
+
+static inline ResourceXApplyResult
+gcs_source_trace(const ResourceXSourceDrainWork *work, const char *stage,
+				 const char *reason, ResourceXApplyResult result, int raw,
+				 const ClusterXSourceSample *sample)
+{
+	static GcsSourceTraceEntry *buckets[256];
+	const BufferTag *tag;
+	GcsSourceTraceEntry **link, *entry;
+	bool done = result == RESOURCE_X_APPLY_APPLIED || result == RESOURCE_X_APPLY_DUPLICATE;
+	instr_time clock;
+	uint64 now;
+	int i;
+	const char *event = NULL;
+
+	if (!cluster_trace_tx_identity || work == NULL)
+		return result;
+	tag = &work->request.logical_assertion.resource;
+	INSTR_TIME_SET_CURRENT(clock);
+	now = INSTR_TIME_GET_MICROSEC(clock);
+	link = &buckets[(tag->blockNum ^ tag->relNumber ^ work->request.assertion_sequence) % lengthof(buckets)];
+	while ((entry = *link) != NULL)
+	{
+		if (BufferTagsEqual(&entry->tag, tag) && entry->attempt == work->request.assertion_sequence
+			&& entry->requester == work->request.logical_assertion.requester_node
+			&& entry->formation == work->request.resource_formation
+			&& entry->session == work->request.master_session_incarnation
+			&& strcmp(entry->stage, stage) == 0)
+			break;
+		if (now - entry->last_seen > UINT64CONST(300000000))
+		{
+			*link = entry->next;
+			free(entry);
+		}
+		else
+			link = &entry->next;
+	}
+	if (entry == NULL && !done)
+	{
+		entry = calloc(1, sizeof(*entry));
+		if (entry == NULL)
+			return result;
+		*link = entry;
+		entry->tag = *tag;
+		entry->attempt = work->request.assertion_sequence;
+		entry->formation = work->request.resource_formation;
+		entry->session = work->request.master_session_incarnation;
+		entry->requester = work->request.logical_assertion.requester_node;
+		entry->stage = stage;
+		event = "first";
+	}
+	if (done)
+		event = "complete";
+	else
+	{
+		entry->last_seen = now;
+		for (i = 0; i < entry->nreasons && strcmp(entry->reasons[i].name, reason) != 0; i++)
+			;
+		if (i < lengthof(entry->reasons))
+		{
+			if (i == entry->nreasons)
+				entry->reasons[entry->nreasons++].name = reason;
+			entry->reasons[i].count++;
+		}
+		if (!event && (strcmp(entry->last_reason, reason) != 0 ||
+					   entry->last_raw != raw || entry->last_result != (int) result))
+			event = "change";
+		else if (!event && now - entry->last_report >= UINT64CONST(5000000))
+			event = "periodic";
+		entry->last_reason = reason;
+		entry->last_raw = raw;
+		entry->last_result = result;
+	}
+	if (event)
+	{
+		char counts[3072] = "";
+		size_t used = 0;
+
+		if (entry)
+		{
+			entry->last_report = now;
+			for (i = 0; i < entry->nreasons && used < sizeof(counts) - 1; i++)
+				used += snprintf(counts + used, sizeof(counts) - used, "%s%s:" UINT64_FORMAT,
+								 i ? "," : "", entry->reasons[i].name, entry->reasons[i].count);
+		}
+		ereport(LOG, (errmsg_internal("X_SOURCE_REFUSAL node=%d tag=%u/%u/%u/%d/%u requester=%d attempt=" UINT64_FORMAT
+			 " job=" UINT64_FORMAT " formation=" UINT64_FORMAT " session=" UINT64_FORMAT
+			 " stage=%s event=%s reason=%s result=%d raw=%d slot=%d xid=%u itl_flags=%u counts=%s",
+			 cluster_node_id, tag->spcOid, tag->dbOid, tag->relNumber, tag->forkNum, tag->blockNum,
+			 work->request.logical_assertion.requester_node, work->request.assertion_sequence,
+			 work->attempt_generation, work->request.resource_formation, work->request.master_session_incarnation,
+			 stage, event, reason, (int)result, raw, sample ? sample->slot : -1,
+			 sample ? sample->xid : 0, sample ? sample->flags : 0, counts[0] ? counts : "-")));
+	}
+	if (done && entry)
+	{
+		*link = entry->next;
+		free(entry);
+	}
+	return result;
+}
+
+static inline void
+gcs_source_trace_arrival(const ResourceXDecodedFrame *frame, uint32 sender, const char *stage, int result)
+{
+	const BufferTag *tag = &frame->common.logical_assertion.resource;
+
+	if (cluster_trace_tx_identity && frame->kind == RESOURCE_X_WIRE_BLOCK_TO_N)
+		ereport(LOG, (errmsg_internal("BLOCK_TO_N_ARRIVAL node=%d tag=%u/%u/%u/%d/%u sender=%u requester=%d attempt=" UINT64_FORMAT
+			 " formation=" UINT64_FORMAT " session=" UINT64_FORMAT " stage=%s result=%d", cluster_node_id,
+			 tag->spcOid, tag->dbOid, tag->relNumber, tag->forkNum, tag->blockNum, sender,
+			 frame->common.logical_assertion.requester_node, frame->common.assertion_sequence,
+			 frame->common.resource_formation, frame->common.master_session_incarnation, stage, result)));
+}
+#endif
+/* END holder source diagnostics */
+
 static ResourceXApplyResult
 gcs_block_resource_x_acquire_s_source_capture_with_plan(const ResourceXSourceDrainWork *work,
 	const ResourceXDecodedFrame *block, const ClusterSemanticAdmissionToken *admission,
@@ -15185,6 +15321,9 @@ gcs_block_resource_x_acquire_s_source_capture_with_plan(const ResourceXSourceDra
 	uint32 capabilities = 0, requester_connection = 0, master_connection = 0;
 	const char *refusal_detail = NULL;
 	const char **detail = coverage_failure != NULL ? coverage_failure : &refusal_detail;
+	const char *volatile reason = "snapshot_by_tag";
+	ClusterXSourceSample sample = {.slot = -1};
+	int raw = -1;
 	int buffer_id = -1;
 	BufferDesc *buf;
 
@@ -15204,34 +15343,37 @@ gcs_block_resource_x_acquire_s_source_capture_with_plan(const ResourceXSourceDra
 		|| work->r4_record_generation != admission->record_generation
 		|| gate->formation != work->request.resource_formation
 		|| !cluster_semantic_activation_recheck(admission))
-		return RESOURCE_X_APPLY_STALE;
+		return gcs_source_trace(work, "capture", "admission_or_request", RESOURCE_X_APPLY_STALE, -1, NULL);
 	result = gcs_block_resource_x_gate_session_recheck_result(
 		&work->request.logical_assertion.resource, gate, work->master_node,
 		work->request.master_session_incarnation);
-	if (result != RESOURCE_X_APPLY_APPLIED) return result;
+	if (result != RESOURCE_X_APPLY_APPLIED) return gcs_source_trace(work, "capture", "gate_session", result, -1, NULL);
 	if (!gcs_block_pcm_x_resource_x_peer_ready_exact(work->master_node, &master_connection))
-		return RESOURCE_X_APPLY_BAD_STATE;
+		return gcs_source_trace(work, "capture", "master_not_ready", RESOURCE_X_APPLY_BAD_STATE, -1, NULL);
 	if (master_connection != work->authenticated_connection_generation)
-		return RESOURCE_X_APPLY_STALE;
+		return gcs_source_trace(work, "capture", "master_connection", RESOURCE_X_APPLY_STALE, -1, NULL);
 	if (!cluster_sf_peer_capability_word_sample(block->common.logical_assertion.requester_node,
 		PGRAC_IC_HELLO_CAP_GCS_RESOURCE_X_CONVERT_V1, &capabilities, &requester_connection))
-		return RESOURCE_X_APPLY_BAD_STATE;
+		return gcs_source_trace(work, "capture", "requester_capability", RESOURCE_X_APPLY_BAD_STATE, -1, NULL);
 	result = gcs_block_resource_x_target_peer_result_exact(admission,
 		block->common.logical_assertion.requester_node, requester_connection);
-	if (result != RESOURCE_X_APPLY_APPLIED) return result;
+	if (result != RESOURCE_X_APPLY_APPLIED) return gcs_source_trace(work, "capture", "requester_peer", result, -1, NULL);
 	if (coverage == NULL) {
 		result = cluster_pcm_lock_resource_x_source_capture_probe_exact(work, block);
 		if (result == RESOURCE_X_APPLY_APPLIED)
 			retained_forward = true;
 		else if (result != RESOURCE_X_APPLY_NOT_FOUND)
-			return result;
+			return gcs_source_trace(work, "capture", "capture_probe", result, -1, NULL);
 	}
 	own = cluster_bufmgr_pcm_own_snapshot_by_tag(&work->request.logical_assertion.resource, &buffer_id, &current);
-	if (own == CLUSTER_PCM_OWN_BUSY) return RESOURCE_X_APPLY_BAD_STATE;
+	if (own == CLUSTER_PCM_OWN_BUSY) return gcs_source_trace(work, "capture", "buffer_busy", RESOURCE_X_APPLY_BAD_STATE, own, NULL);
 	if (own != CLUSTER_PCM_OWN_OK || buffer_id < 0 || buffer_id >= NBuffers)
+	{
+		raw = own;
 		goto fail_closed;
+	}
 	if (current.pcm_state != block->body.acquire_decision.directory_mode)
-		return RESOURCE_X_APPLY_BAD_STATE;
+		return gcs_source_trace(work, "capture", "directory_mode", RESOURCE_X_APPLY_BAD_STATE, current.pcm_state, NULL);
 	if (current.flags != 0) {
 		if (current.pcm_state != PCM_STATE_S || current.flags != PCM_OWN_FLAG_GRANT_PENDING
 			|| (current.semantic_buf_state & BM_IO_IN_PROGRESS) != 0
@@ -15239,12 +15381,12 @@ gcs_block_resource_x_acquire_s_source_capture_with_plan(const ResourceXSourceDra
 				&& !(block->common.target_mode == PCM_STATE_S
 					&& block->body.acquire_decision.source_node == cluster_node_id))
 			|| block->common.logical_assertion.requester_node == cluster_node_id)
-			return RESOURCE_X_APPLY_BAD_STATE;
+			return gcs_source_trace(work, "capture", "ownership_flags", RESOURCE_X_APPLY_BAD_STATE, current.flags, NULL);
 		result = cluster_pcm_lock_resource_x_acquire_s_preemption_exact(work, block,
 			buffer_id, &current, &conversion);
 		if (result == RESOURCE_X_APPLY_LOCAL_WAIT || result == RESOURCE_X_APPLY_NOT_FOUND)
-			return RESOURCE_X_APPLY_BAD_STATE;
-		if (result != RESOURCE_X_APPLY_APPLIED) return result;
+			return gcs_source_trace(work, "capture", "preemption_wait", RESOURCE_X_APPLY_BAD_STATE, result, NULL);
+		if (result != RESOURCE_X_APPLY_APPLIED) return gcs_source_trace(work, "capture", "preemption", result, -1, NULL);
 		preempt = true;
 	}
 	buf = GetBufferDescriptor(buffer_id);
@@ -15255,7 +15397,7 @@ gcs_block_resource_x_acquire_s_source_capture_with_plan(const ResourceXSourceDra
 	{
 		own = current.pcm_state == PCM_STATE_X
 			? cluster_bufmgr_pcm_own_prepare_x_source_image(buf, &current, &prepared, page.data,
-				&wal, &refusal, trace_generation)
+				&wal, &refusal, trace_generation, cluster_trace_tx_identity ? &sample : NULL)
 			: preempt
 			? cluster_bufmgr_pcm_own_prepare_preempted_s_source_image(buf, &current, (SCN)0,
 				&prepared, page.data, &lsn, &scn, &refusal, &wal, trace_generation, &conversion)
@@ -15264,18 +15406,26 @@ gcs_block_resource_x_acquire_s_source_capture_with_plan(const ResourceXSourceDra
 		if (own == CLUSTER_PCM_OWN_OK) {
 			owned_prepared = prepared;
 			native_prepared = true;
+			reason = "gate_recheck";
 			result = gcs_block_resource_x_gate_session_recheck_result(
 				&work->request.logical_assertion.resource, gate, work->master_node,
 				work->request.master_session_incarnation);
-			if (!cluster_semantic_activation_recheck(admission))
+			if (!cluster_semantic_activation_recheck(admission)) {
+				reason = "admission_recheck";
 				result = RESOURCE_X_APPLY_STALE;
-			if (result == RESOURCE_X_APPLY_APPLIED)
+			}
+			if (result == RESOURCE_X_APPLY_APPLIED) {
+				reason = "master_recheck";
 				result = gcs_block_resource_x_target_peer_result_exact(admission,
 					work->master_node, master_connection);
-			if (result == RESOURCE_X_APPLY_APPLIED)
+			}
+			if (result == RESOURCE_X_APPLY_APPLIED) {
+				reason = "requester_recheck";
 				result = gcs_block_resource_x_target_peer_result_exact(admission,
 					block->common.logical_assertion.requester_node, requester_connection);
+			}
 			if (result == RESOURCE_X_APPLY_APPLIED) {
+				reason = retained_forward || coverage != NULL ? "covered_capture" : "capture_exact";
 				result = retained_forward || coverage != NULL
 					? cluster_pcm_lock_resource_x_acquire_s_source_covered_capture_exact(work,
 						buffer_id, &prepared, page.data, &wal, requester_connection, master_connection, coverage,
@@ -15288,6 +15438,8 @@ gcs_block_resource_x_acquire_s_source_capture_with_plan(const ResourceXSourceDra
 					handed_off = true;
 			}
 		} else {
+			reason = sample.reason ? sample.reason : (current.pcm_state == PCM_STATE_X ? "x_prepare" : "s_prepare");
+			raw = (int)own;
 			if (trace_generation != NULL && own == CLUSTER_PCM_OWN_BUSY
 				&& (refusal == CLUSTER_PCM_OWN_SOURCE_PREPARE_REFUSAL_CONTENT_LOCK
 					|| refusal == CLUSTER_PCM_OWN_SOURCE_PREPARE_REFUSAL_IO_IN_PROGRESS))
@@ -15306,6 +15458,7 @@ gcs_block_resource_x_acquire_s_source_capture_with_plan(const ResourceXSourceDra
 				? cluster_bufmgr_pcm_own_abort_x_revoke(buf, &exact)
 				: preempt ? cluster_bufmgr_pcm_own_restore_s_conversion(buf, &exact, &conversion)
 				: cluster_bufmgr_pcm_own_abort_s_revoke(buf, &exact)) != CLUSTER_PCM_OWN_OK) {
+				reason = "abort_reservation";
 				gcs_block_resource_x_fail_closed_current();
 				result = RESOURCE_X_APPLY_RECOVERY_BLOCKED;
 			}
@@ -15319,6 +15472,7 @@ gcs_block_resource_x_acquire_s_source_capture_with_plan(const ResourceXSourceDra
 				|| !cluster_pcm_own_fence_equal_exact(&restored, &current)
 				|| cluster_pcm_lock_resource_x_acquire_s_preemption_abort_exact(work, block,
 					buffer_id, &conversion) != RESOURCE_X_APPLY_APPLIED) {
+				reason = "abort_preemption";
 				gcs_block_resource_x_fail_closed_current();
 				result = RESOURCE_X_APPLY_RECOVERY_BLOCKED;
 			}
@@ -15342,13 +15496,15 @@ gcs_block_resource_x_acquire_s_source_capture_with_plan(const ResourceXSourceDra
 	if (needs_plan && result == RESOURCE_X_APPLY_LOCAL_WAIT) {
 		ClusterControlRootResult queued = cluster_pi_writeback_source_begin_v1(work, block);
 
-		return queued == CLUSTER_CONTROL_ROOT_OK_PRIMARY || queued == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT
-			? RESOURCE_X_APPLY_BAD_STATE : RESOURCE_X_APPLY_RECOVERY_BLOCKED;
+		return gcs_source_trace(work, "capture", "begin_v1",
+			queued == CLUSTER_CONTROL_ROOT_OK_PRIMARY || queued == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT
+			? RESOURCE_X_APPLY_BAD_STATE : RESOURCE_X_APPLY_RECOVERY_BLOCKED, queued, NULL);
 	}
-	if (result != RESOURCE_X_APPLY_RECOVERY_BLOCKED) return result;
+	if (result != RESOURCE_X_APPLY_RECOVERY_BLOCKED)
+		return gcs_source_trace(work, "capture", reason, result, raw, &sample);
 fail_closed:
 	gcs_block_resource_x_fail_closed_current();
-	return RESOURCE_X_APPLY_RECOVERY_BLOCKED;
+	return gcs_source_trace(work, "capture", reason, RESOURCE_X_APPLY_RECOVERY_BLOCKED, raw, &sample);
 }
 
 static ResourceXApplyResult
@@ -15405,34 +15561,46 @@ cluster_gcs_block_resource_x_source_drain_tick(const ResourceXSourceDrainWork *w
 	uint64 session = 0;
 	uint32 connection = 0;
 	int32 master = -1;
+	const char *reason = "admission";
 
 	if (MyBackendType != B_LMS || work == NULL)
-		return RESOURCE_X_APPLY_INVALID;
+		return gcs_source_trace(work, "drain", "role_or_work", RESOURCE_X_APPLY_INVALID, MyBackendType, NULL);
 	memset(&admission, 0, sizeof(admission));
 	if (cluster_semantic_activation_enter(CLUSTER_SEMANTIC_FEATURE_R11_RESOURCE_X_D5_CUTOVER_V1,
 										  CLUSTER_SEMANTIC_TARGET_SIDE, &admission)
 		!= CLUSTER_SEMANTIC_ADMISSION_OK) {
 		(void)cluster_pcm_lock_resource_x_source_drain_complete_exact(work, RESOURCE_X_APPLY_STALE);
-		return RESOURCE_X_APPLY_STALE;
+		return gcs_source_trace(work, "drain", "admission_enter", RESOURCE_X_APPLY_STALE, -1, NULL);
 	}
 	PG_TRY();
 	{
 		sample = gcs_block_resource_x_gate_session_snapshot_result(
 			&work->request.logical_assertion.resource, &gate, &master, &session);
-		if (!cluster_semantic_activation_recheck(&admission)
-			|| admission.record_generation != work->r4_record_generation
-			|| gate.formation != work->request.resource_formation)
+		if (!cluster_semantic_activation_recheck(&admission)) {
+			reason = "admission_recheck";
 			result = RESOURCE_X_APPLY_STALE;
-		else if (cluster_gcs_pcm_x_auth_result_retryable(sample))
+		} else if (admission.record_generation != work->r4_record_generation) {
+			reason = "admission_generation";
+			result = RESOURCE_X_APPLY_STALE;
+		} else if (gate.formation != work->request.resource_formation) {
+			reason = "formation";
+			result = RESOURCE_X_APPLY_STALE;
+		} else if (cluster_gcs_pcm_x_auth_result_retryable(sample)) {
+			reason = "session_retryable";
 			result = RESOURCE_X_APPLY_BAD_STATE;
-		else if (sample != PCM_X_SESSION_AUTH_OK || master != work->master_node
-				 || session != work->request.master_session_incarnation)
+		} else if (sample != PCM_X_SESSION_AUTH_OK || master != work->master_node
+				 || session != work->request.master_session_incarnation) {
+			reason = sample != PCM_X_SESSION_AUTH_OK ? "session_auth" :
+				master != work->master_node ? "master_mismatch" : "session_mismatch";
 			result = RESOURCE_X_APPLY_STALE;
-		else if (!gcs_block_pcm_x_resource_x_peer_ready_exact(master, &connection))
+		} else if (!gcs_block_pcm_x_resource_x_peer_ready_exact(master, &connection)) {
+			reason = "master_not_ready";
 			result = RESOURCE_X_APPLY_BAD_STATE;
-		else if (connection != work->authenticated_connection_generation)
+		} else if (connection != work->authenticated_connection_generation) {
+			reason = "master_connection";
 			result = RESOURCE_X_APPLY_STALE;
-		else {
+		} else {
+			reason = "target_peer";
 			result = gcs_block_resource_x_target_peer_result_exact(&admission, master, connection);
 			if (result == RESOURCE_X_APPLY_APPLIED) {
 				ClusterWaitPcmAdmission observation;
@@ -15449,25 +15617,33 @@ cluster_gcs_block_resource_x_source_drain_tick(const ResourceXSourceDrainWork *w
 					/* Recover the complete immutable forward from the original
 					 * pair, not a second admission/capture of the same request.
 					 * The claim survives caller exit and owns native completion. */
+					reason = "drain_snapshot";
 					result = cluster_pcm_lock_resource_x_acquire_s_source_drain_snapshot_exact(work, &block);
-					if (result == RESOURCE_X_APPLY_APPLIED)
+					if (result == RESOURCE_X_APPLY_APPLIED) {
+						reason = "source_snapshot";
 						result = cluster_pcm_lock_resource_x_acquire_s_source_snapshot_exact(
 							&block, master, &buffer_id, &prepared, &image, &pair_state);
+					}
 					if (result == RESOURCE_X_APPLY_APPLIED
 						&& pair_state == RESOURCE_X_ACQUIRE_S_SOURCE_FORWARD) {
+						reason = "capture";
 						result = gcs_block_resource_x_acquire_s_source_capture_owned(
 							work, &block, &admission, &gate);
-						if (result == RESOURCE_X_APPLY_APPLIED || result == RESOURCE_X_APPLY_DUPLICATE)
+						if (result == RESOURCE_X_APPLY_APPLIED || result == RESOURCE_X_APPLY_DUPLICATE) {
+							reason = "captured_snapshot";
 							result = cluster_pcm_lock_resource_x_acquire_s_source_snapshot_exact(
 								&block, master, &buffer_id, &prepared, &image, &pair_state);
+						}
 					}
 					if (result == RESOURCE_X_APPLY_APPLIED) {
 						if ((pair_state != RESOURCE_X_ACQUIRE_S_SOURCE_PENDING
 							 && pair_state != RESOURCE_X_ACQUIRE_S_SOURCE_PUBLISHED)
-							|| buffer_id < 0 || buffer_id >= NBuffers)
+							|| buffer_id < 0 || buffer_id >= NBuffers) {
+							reason = "pair_state_or_buffer";
 							result = RESOURCE_X_APPLY_RECOVERY_BLOCKED;
-						else {
+						} else {
 							result = RESOURCE_X_APPLY_RECOVERY_BLOCKED;
+							reason = "finish";
 							result = gcs_block_resource_x_source_finish_owned_observed(
 								&block, master, admission.record_generation, GetBufferDescriptor(buffer_id),
 								prepared, &image, held_x, owner, false, false, false, false,
@@ -15478,6 +15654,7 @@ cluster_gcs_block_resource_x_source_drain_tick(const ResourceXSourceDrainWork *w
 					block.kind = RESOURCE_X_WIRE_BLOCK_TO_N;
 					block.payload_bytes = RESOURCE_X_CONTROL_V1_BYTES;
 					block.common = work->request;
+					reason = "block_to_n";
 					result = gcs_block_pcm_x_resource_x_source_block_to_n_observed(
 						&block, master, admission.record_generation, work->authenticated_connection_generation, &observation);
 				}
@@ -15497,7 +15674,7 @@ cluster_gcs_block_resource_x_source_drain_tick(const ResourceXSourceDrainWork *w
 	PG_END_TRY();
 	if (result == RESOURCE_X_APPLY_APPLIED || result == RESOURCE_X_APPLY_DUPLICATE)
 		gcs_block_resource_x_stage_ready_tag(&work->request.logical_assertion.resource);
-	return result;
+	return gcs_source_trace(work, "drain", reason, result, sample, NULL);
 }
 
 /* Called only under a current target admission in the existing LMS process.
@@ -16909,15 +17086,18 @@ gcs_block_try_resource_x_frame(const ClusterICEnvelope *env, const void *payload
 	cluster_pcm_lock_resource_x_trace_frame(RESOURCE_X_TRACE_RECEIVE, &frame,
 											(int32)env->source_node_id, 0);
 	if (env->epoch != cluster_epoch_get_current()) {
+		gcs_source_trace_arrival(&frame, env->source_node_id, "epoch", -1);
 		return true;
 	}
 	if ((int32)env->source_node_id == cluster_node_id) {
 		if (!gcs_block_pcm_x_resource_x_peer_ready_exact(cluster_node_id, &connection_generation)) {
+			gcs_source_trace_arrival(&frame, env->source_node_id, "local_connection", -1);
 			return true;
 		}
 	} else if (!cluster_sf_peer_capability_word_sample((int32)env->source_node_id,
 													   PGRAC_IC_HELLO_CAP_GCS_RESOURCE_X_CONVERT_V1,
 													   &capability_word, &connection_generation)) {
+		gcs_source_trace_arrival(&frame, env->source_node_id, "peer_capability", -1);
 		return true;
 	}
 	/* Tier1 envelope verification has already bound this frame to the
@@ -16926,8 +17106,10 @@ gcs_block_try_resource_x_frame(const ClusterICEnvelope *env, const void *payload
 	 * pre-send rebound generation is deliberately not numerically comparable
 	 * with it.  Retain the local sample only for same-node drift checks. */
 	authenticated_capability_generation = connection_generation;
-	if (authenticated_capability_generation == 0)
+	if (authenticated_capability_generation == 0) {
+		gcs_source_trace_arrival(&frame, env->source_node_id, "connection_generation", -1);
 		return true;
+	}
 	memset(&snapshot, 0, sizeof(snapshot));
 	memset(&join_snapshot, 0, sizeof(join_snapshot));
 	/* These consumers do not sample a master request.  Do not print an
@@ -16958,6 +17140,7 @@ gcs_block_try_resource_x_frame(const ClusterICEnvelope *env, const void *payload
 	case RESOURCE_X_WIRE_BLOCK_TO_N:
 		result
 			= gcs_block_resource_x_type17_ingress(env, &frame, authenticated_capability_generation);
+		gcs_source_trace_arrival(&frame, env->source_node_id, "ingress", result);
 		break;
 	case RESOURCE_X_WIRE_SOURCE_SETTLEMENT_V2:
 		result = gcs_block_resource_x_source_settlement_ingress(

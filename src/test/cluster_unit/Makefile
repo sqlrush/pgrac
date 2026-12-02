@@ -5884,7 +5884,8 @@ test_cluster_pcm_source_finish_consumer.inc: $(top_srcdir)/src/backend/cluster/c
 # PGRAC: real bounded discard/PI owners, not copies of their decisions.
 # Author: SqlRush <sqlrush@gmail.com>
 test_cluster_pcm_s_capture_consumer.inc: $(top_srcdir)/src/backend/cluster/cluster_gcs_block.c Makefile
-	awk '/^gcs_block_resource_x_acquire_s_source_capture_(owned|with_plan)\(/ { print "static ResourceXApplyResult"; emit=1; capture++ } \
+	awk '/^\/\* BEGIN holder source diagnostics \*\//,/^\/\* END holder source diagnostics \*\// { print; next } \
+	     /^gcs_block_resource_x_acquire_s_source_capture_(owned|with_plan)\(/ { print "static ResourceXApplyResult"; emit=1; capture++ } \
 	     emit { print } /^}/ { emit=0 } \
 	     END { if (capture != 2 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
@@ -7079,7 +7080,8 @@ test_cluster_gcs_shared_registration.inc: $(top_srcdir)/src/backend/cluster/clus
 # Compile the actual terminal ingress verbatim. Dependencies are explicit
 # fixture doubles; the master/source decision and call sequence are product C.
 test_cluster_resource_x_terminal_owner.inc: $(top_srcdir)/src/backend/cluster/cluster_gcs_block.c Makefile
-	awk '/^\/\* Begin ordinary acquire STALE observation/ { observation=1 } \
+	awk '/^\/\* BEGIN holder source diagnostics \*\//,/^\/\* END holder source diagnostics \*\// { print; next } \
+	     /^\/\* Begin ordinary acquire STALE observation/ { observation=1 } \
 	     observation { print } /^\/\* End ordinary acquire STALE observation/ { observation=0 } \
 	     /^gcs_block_pcm_service_admission\(/ { print "static void"; emit=1; service_admission++ } \
 	     /^gcs_block_resource_x_requester_terminal_try\(/ { print "static ResourceXApplyResult"; emit=1; owner++ } \
@@ -10535,7 +10537,8 @@ test_cluster_resource_x_requester_evidence_fixture.inc: test_cluster_resource_x_
 	mv $@.tmp $@
 
 test_cluster_resource_x_requester_ingress.inc: $(top_srcdir)/src/backend/cluster/cluster_gcs_block.c Makefile
-	awk '/^typedef enum GcsBlockResourceXDiagnostic / { emit=1; types++ } \
+	awk '/^\/\* BEGIN holder source diagnostics \*\//,/^\/\* END holder source diagnostics \*\// { print; next } \
+	     /^typedef enum GcsBlockResourceXDiagnostic / { emit=1; types++ } \
 	     /^gcs_block_resource_x_frame_diagnostic\(/ { print "static GcsBlockResourceXDiagnostic"; emit=1; bodies++ } \
 	     /^gcs_block_resource_x_requester_join_ingress\(/ { print "static ResourceXApplyResult"; emit=1; bodies++ } \
 	     /^gcs_block_resource_x_gate_session_recheck_result\(/ { print "static ResourceXApplyResult"; emit=1; bodies++ } \
@@ -11626,7 +11629,8 @@ clean-resource-x-pi-handoff:
 	rm -f test_cluster_resource_x_pi_handoff
 
 test_cluster_resource_x_settlement_dispatch.inc: $(top_srcdir)/src/backend/cluster/cluster_gcs_block.c Makefile
-	awk '/^gcs_block_resource_x_fail_closed_current\(/ { print "static void"; emit=1; fence++ } \
+	awk '/^\/\* BEGIN holder source diagnostics \*\//,/^\/\* END holder source diagnostics \*\// { print; next } \
+	     /^gcs_block_resource_x_fail_closed_current\(/ { print "static void"; emit=1; fence++ } \
 	     /^gcs_block_try_resource_x_frame\(/ { print "static bool"; emit=1; dispatch++ } \
 	     emit { print } /^}/ { emit=0 } \
 	     END { if (fence != 1 || dispatch != 1 || emit) exit 1 }' $< > $@.tmp
@@ -11719,7 +11723,8 @@ test_cluster_native_control_s.inc: $(top_srcdir)/src/backend/cluster/cluster_gcs
 	mv $@.tmp $@
 test_cluster_native_holder: test_cluster_native_control_s.inc
 test_cluster_native_holder_gcs.inc: $(top_srcdir)/src/backend/cluster/cluster_gcs_block.c Makefile
-	awk '/^gcs_block_resource_x_acquire_s_(read_finish_owned|native_handoff_owned|source_finish_owned)\(/ { print "static ResourceXApplyResult"; emit=1; n++ } \
+	awk '/^\/\* BEGIN holder source diagnostics \*\//,/^\/\* END holder source diagnostics \*\// { print; next } \
+	     /^gcs_block_resource_x_acquire_s_(read_finish_owned|native_handoff_owned|source_finish_owned)\(/ { print "static ResourceXApplyResult"; emit=1; n++ } \
 	     /^gcs_block_resource_x_acquire_s_source_capture_(owned|with_plan)\(/ { print "static ResourceXApplyResult"; emit=1; n++ } \
 	     emit { print } /^}/ { emit=0 } END { if (n != 5) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
@@ -12190,7 +12195,8 @@ test_cluster_source_coverage_space.inc: $(top_srcdir)/src/backend/storage/buffer
 	     emit { print } /^}/ { emit=0 } END { if (n != 4) exit 1 }' $< $(word 2,$^) > $@.tmp
 	mv $@.tmp $@
 test_cluster_source_coverage_gcs.inc: $(top_srcdir)/src/backend/cluster/cluster_gcs_block.c Makefile
-	awk '/^gcs_block_resource_x_acquire_s_source_capture_(owned|with_plan)\(/ { print "static ResourceXApplyResult"; emit=1; n++ } \
+	awk '/^\/\* BEGIN holder source diagnostics \*\//,/^\/\* END holder source diagnostics \*\// { print; next } \
+	     /^gcs_block_resource_x_acquire_s_source_capture_(owned|with_plan)\(/ { print "static ResourceXApplyResult"; emit=1; n++ } \
 	     /^cluster_gcs_block_resource_x_source_coverage_capture\(/ { print "ResourceXApplyResult"; emit=1; n++ } \
 	     emit { print } /^}/ { emit=0 } END { if (n != 3) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
