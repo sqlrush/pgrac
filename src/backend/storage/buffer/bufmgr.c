@@ -26008,7 +26008,7 @@ cluster_bufmgr_pcm_own_capture_x_source_locked(BufferDesc *buf,
  * Author: SqlRush <sqlrush@gmail.com> */
 static ClusterPcmOwnResult
 cluster_bufmgr_pcm_own_prepare_x_source_image_internal(BufferDesc *buf,
-	const ClusterPcmOwnSnapshot *expected_x, bool writer_handoff, ClusterPcmOwnSnapshot *out_revoking,
+	const ClusterPcmOwnSnapshot *expected_x, ClusterPcmOwnSnapshot *out_revoking,
 	char block_data[BLCKSZ], ClusterPageWalBindingV1 *out_wal,
 	ClusterPcmOwnSourcePrepareRefusal *out_refusal, uint64 *out_write_generation,
 	ClusterXSourceSample *sample)
@@ -26065,8 +26065,10 @@ cluster_bufmgr_pcm_own_prepare_x_source_image_internal(BufferDesc *buf,
 	{
 		if (LWLockConditionalAcquire(content_lock, LW_EXCLUSIVE)) {
 			content_locked = true;
-			/* A writer receives the current image including its live row locks. */
-			if (writer_handoff || !cluster_itl_page_has_active_slot((Page)BufHdrGetBlock(buf))) {
+			/* Tracked heap images carry their transaction slots to the next reader or writer. */
+			if (((tag.forkNum == MAIN_FORKNUM || tag.forkNum == INIT_FORKNUM)
+				 && cluster_pcm_x_buffer_tag_tracked(&tag, cluster_shared_catalog))
+				|| !cluster_itl_page_has_active_slot((Page)BufHdrGetBlock(buf))) {
 				result = cluster_bufmgr_pcm_own_begin_x_revoke(buf, expected_x, &prepared);
 				if (result == CLUSTER_PCM_OWN_OK) {
 					unwind_prepared = prepared; prepared_here = true;
@@ -26140,7 +26142,7 @@ cluster_bufmgr_pcm_own_prepare_x_source_image_internal(BufferDesc *buf,
  * Author: SqlRush <sqlrush@gmail.com> */
 ClusterPcmOwnResult
 cluster_bufmgr_pcm_own_prepare_x_source_image(BufferDesc *buf,
-	const ClusterPcmOwnSnapshot *expected_x, bool writer_handoff, ClusterPcmOwnSnapshot *out_revoking,
+	const ClusterPcmOwnSnapshot *expected_x, ClusterPcmOwnSnapshot *out_revoking,
 	char block_data[BLCKSZ], ClusterPageWalBindingV1 *out_wal,
 	ClusterPcmOwnSourcePrepareRefusal *out_refusal, uint64 *out_write_generation,
 	ClusterXSourceSample *sample)
@@ -26153,7 +26155,7 @@ cluster_bufmgr_pcm_own_prepare_x_source_image(BufferDesc *buf,
 	*out_refusal = CLUSTER_PCM_OWN_SOURCE_PREPARE_REFUSAL_NONE;
 	if (buf == NULL || expected_x == NULL || out_revoking == NULL || block_data == NULL || out_wal == NULL
 		|| expected_x->pcm_state != PCM_STATE_X || expected_x->flags != 0 || ClusterPcmOwnArray == NULL)
-		return cluster_bufmgr_pcm_own_prepare_x_source_image_internal(buf, expected_x, writer_handoff, out_revoking, block_data, out_wal, out_refusal, out_write_generation, sample);
+		return cluster_bufmgr_pcm_own_prepare_x_source_image_internal(buf, expected_x, out_revoking, block_data, out_wal, out_refusal, out_write_generation, sample);
 	if (!cluster_ko_directory_io_begin_v3(BufTagGetRelFileLocator(&expected_x->tag), &io)) {
 		memset(out_revoking, 0, sizeof(*out_revoking)); memset(out_wal, 0, sizeof(*out_wal));
 		if (sample) sample->reason = "ko_directory_io";
@@ -26161,7 +26163,7 @@ cluster_bufmgr_pcm_own_prepare_x_source_image(BufferDesc *buf,
 	}
 	PG_TRY();
 	{
-		result = cluster_bufmgr_pcm_own_prepare_x_source_image_internal(buf, expected_x, writer_handoff, out_revoking, block_data, out_wal, out_refusal, out_write_generation, sample);
+		result = cluster_bufmgr_pcm_own_prepare_x_source_image_internal(buf, expected_x, out_revoking, block_data, out_wal, out_refusal, out_write_generation, sample);
 	}
 	PG_FINALLY();
 	{

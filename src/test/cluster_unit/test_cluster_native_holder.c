@@ -806,18 +806,37 @@ UT_TEST(test_holder_S_storage_unavailable_does_not_replace_resident_current)
 	HOLDER_EQ(holder_finish(&f), RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT_EQ(holder_slot(&f, true)->state, RESOURCE_X_INTENT_SLOT_ARMED); holder_no_debt();
 }
-UT_TEST(test_holder_native_itl_active_slot_defers_same_current_before_revoke)
+static void holder_build_active_page(ClusterItlFlags flags);
+
+UT_TEST(test_holder_read_downgrade_preserves_active_data_and_locker_slots)
 {
-	HolderFixture f; PageHeader page; HOLDER_START(&f);
-	page = (PageHeader)disk_shared.data;
-	page->pd_flags |= PD_HAS_ITL; page->pd_special = BLCKSZ - CLUSTER_ITL_ARRAY_SIZE;
-	ClusterPageGetItlSlots(disk_shared.data)[0].flags = ITL_FLAG_ACTIVE;
-	HOLDER_EQ(holder_capture(&f), RESOURCE_X_APPLY_BAD_STATE);
-	UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0); UT_ASSERT_EQ(cluster_pcm_own_gen_get(0), 901);
-	UT_ASSERT_EQ(f.master.state->holder_status.valid, RESOURCE_X_ACQUIRE_S_SOURCE_FORWARD);
-	ClusterPageGetItlSlots(disk_shared.data)[0].flags = ITL_FLAG_FREE;
-	HOLDER_EQ(holder_capture(&f), RESOURCE_X_APPLY_APPLIED);
-	HOLDER_EQ(holder_finish(&f), RESOURCE_X_APPLY_APPLIED); holder_no_debt();
+	const ClusterItlFlags flags[] = {ITL_FLAG_ACTIVE, ITL_FLAG_LOCK_ONLY_ACTIVE};
+	for (unsigned n = 0; n < lengthof(flags); n++) {
+		HolderFixture f;
+		PGIOAlignedBlock before;
+		ResourceXDecodedFrame image, ack;
+		ResourceXMasterSnapshot out;
+		unsigned count;
+
+		HOLDER_START(&f);
+		holder_build_active_page(flags[n]);
+		memcpy(before.data, disk_shared.data, BLCKSZ);
+		count = holder_active_transfers;
+		HOLDER_EQ(holder_capture(&f), RESOURCE_X_APPLY_APPLIED);
+		HOLDER_EQ(holder_finish(&f), RESOURCE_X_APPLY_APPLIED);
+		UT_ASSERT_EQ(request_buf.pcm_state, PCM_STATE_S);
+		UT_ASSERT_EQ(request_buf.buffer_type, BUF_TYPE_SCUR);
+		UT_ASSERT_EQ(holder_active_transfers, count + 1);
+		HOLDER_EQ(cluster_pcm_lock_resource_x_holder_image_exact(&f.block.common.logical_assertion, &image),
+			RESOURCE_X_APPLY_APPLIED);
+		UT_ASSERT(memcmp(before.data, image.body.acquire_image.original_image.page_bytes, BLCKSZ) == 0);
+		HOLDER_EQ(cluster_pcm_lock_resource_x_holder_status_exact(&f.block.common.logical_assertion, &ack),
+			RESOURCE_X_APPLY_APPLIED);
+		UT_ASSERT_EQ(ack.body.acquire_witness.original_ack.observed_mode, PCM_STATE_X);
+		UT_ASSERT_EQ(ack.body.acquire_witness.original_ack.target_mode, PCM_STATE_S);
+		HOLDER_EQ(cluster_pcm_lock_resource_x_blocked_to_n_exact(&ack, 0, &out), RESOURCE_X_APPLY_APPLIED);
+		holder_no_debt();
+	}
 }
 UT_TEST(test_holder_real_full_ring_keeps_immutable_pair_and_both_send_owners)
 {
@@ -1865,7 +1884,7 @@ int main(void)
 	UT_RUN(test_holder_S_missing_current_floor_cannot_refresh_from_newer_disk);
 	UT_RUN(test_holder_S_current_keeps_exact_identity_shape_and_IO_refusals);
 	UT_RUN(test_holder_S_content_busy_waits_same_service_without_reading_disk);
-	UT_RUN(test_holder_native_itl_active_slot_defers_same_current_before_revoke);
+	UT_RUN(test_holder_read_downgrade_preserves_active_data_and_locker_slots);
 	UT_RUN(test_holder_real_full_ring_keeps_immutable_pair_and_both_send_owners);
 	UT_RUN(test_holder_real_transport_failure_rearms_same_payload_and_success_keeps_semantic_debt);
 	UT_RUN(test_holder_shared_work_retires_only_after_real_native_publish);

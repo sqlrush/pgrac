@@ -75,6 +75,7 @@ SHOW cluster.trace_tx_identity;
 |---|---|
 | `BLOCK_TO_N_ARRIVAL` | `sender` 是直接发送方，`stage` 和 `result` 标明接收处理的阶段和返回值。 |
 | `X_SOURCE_REFUSAL` | `job` 标识一次源端工作，`reason`、`raw`、`result` 是本次拒绝原因和返回值。重复拒绝聚合在 `counts`。若采到了事务槽，`slot`、`xid`、`itl_flags` 给出原值。 |
+| `ACTIVE_ITL_READ_DOWNGRADE` | 当前页携带活动事务槽降为共享读。按进程记录首次及累计次数达到 2 的幂的事件，`count` 为开启跟踪期间的累计数。 |
 | `ITL_STAMP_SKIP` | 用 `tag`、`xid` 和 `slot` 定位跳过本地事务槽回填的页，`reason` 表示首次失配条件。 |
 | `REQUESTER_PREDECESSOR_REFUSAL` | `predecessor_leaf` 标识此次拒绝的具体分支，`result` 是返回值，`inner=-1` 表示没有记录内层返回值。与同进程相邻的 bootstrap 日志配对读取调用方会话、代际和等待预算。 |
 

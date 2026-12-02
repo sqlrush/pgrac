@@ -15295,6 +15295,21 @@ gcs_source_trace_arrival(const ResourceXDecodedFrame *frame, uint32 sender, cons
 			 frame->common.logical_assertion.requester_node, frame->common.assertion_sequence,
 			 frame->common.resource_formation, frame->common.master_session_incarnation, stage, result)));
 }
+/* Report the first read downgrade and cumulative powers of two per process. */
+static inline void
+gcs_trace_active_read_downgrade(const ResourceXSourceDrainWork *work)
+{
+	static uint64 count;
+	const BufferTag *tag = &work->request.logical_assertion.resource;
+
+	count++;
+	if ((count & (count - 1)) == 0)
+		ereport(LOG, (errmsg_internal("ACTIVE_ITL_READ_DOWNGRADE node=%d tag=%u/%u/%u/%d/%u requester=%d "
+			"attempt=" UINT64_FORMAT " formation=" UINT64_FORMAT " session=" UINT64_FORMAT " count=" UINT64_FORMAT,
+			cluster_node_id, tag->spcOid, tag->dbOid, tag->relNumber, tag->forkNum, tag->blockNum,
+			work->request.logical_assertion.requester_node, work->request.assertion_sequence,
+			work->request.resource_formation, work->request.master_session_incarnation, count)));
+}
 #endif
 /* END holder source diagnostics */
 
@@ -15314,7 +15329,6 @@ gcs_block_resource_x_acquire_s_source_capture_with_plan(const ResourceXSourceDra
 	volatile ResourceXApplyResult result = RESOURCE_X_APPLY_RECOVERY_BLOCKED;
 	volatile bool native_prepared = false, handed_off = false;
 	bool retained_forward = false, needs_plan = false;
-	bool writer_handoff;
 	PGIOAlignedBlock page;
 	ClusterPageWalBindingV1 wal = {0};
 	XLogRecPtr lsn = InvalidXLogRecPtr;
@@ -15390,9 +15404,6 @@ gcs_block_resource_x_acquire_s_source_capture_with_plan(const ResourceXSourceDra
 		if (result != RESOURCE_X_APPLY_APPLIED) return gcs_source_trace(work, "capture", "preemption", result, -1, NULL);
 		preempt = true;
 	}
-	writer_handoff = current.pcm_state == PCM_STATE_X && block->common.target_mode == PCM_STATE_X
-		&& (current.tag.forkNum == MAIN_FORKNUM || current.tag.forkNum == INIT_FORKNUM)
-		&& cluster_pcm_x_buffer_tag_tracked(&current.tag, cluster_shared_catalog);
 	buf = GetBufferDescriptor(buffer_id);
 	trace_generation = cluster_trace_block_io
 		&& block->body.acquire_decision.episode.path == RESOURCE_X_ACQUIRE_FIRST_FILL
@@ -15400,7 +15411,7 @@ gcs_block_resource_x_acquire_s_source_capture_with_plan(const ResourceXSourceDra
 	PG_TRY();
 	{
 		own = current.pcm_state == PCM_STATE_X
-			? cluster_bufmgr_pcm_own_prepare_x_source_image(buf, &current, writer_handoff, &prepared, page.data,
+			? cluster_bufmgr_pcm_own_prepare_x_source_image(buf, &current, &prepared, page.data,
 				&wal, &refusal, trace_generation, cluster_trace_tx_identity ? &sample : NULL)
 			: preempt
 			? cluster_bufmgr_pcm_own_prepare_preempted_s_source_image(buf, &current, (SCN)0,
@@ -15440,9 +15451,12 @@ gcs_block_resource_x_acquire_s_source_capture_with_plan(const ResourceXSourceDra
 				 * further observation after shared ownership was transferred. */
 				if (result == RESOURCE_X_APPLY_APPLIED || result == RESOURCE_X_APPLY_DUPLICATE)
 					handed_off = true;
-				if (result == RESOURCE_X_APPLY_APPLIED && writer_handoff
-					&& cluster_itl_page_has_active_slot((Page)page.data))
+				if (result == RESOURCE_X_APPLY_APPLIED && current.pcm_state == PCM_STATE_X
+					&& cluster_itl_page_has_active_slot((Page)page.data)) {
 					cluster_lever_g_note_active_itl_transfer();
+					if (cluster_trace_tx_identity && block->common.target_mode == PCM_STATE_S)
+						gcs_trace_active_read_downgrade(work);
+				}
 			}
 		} else {
 			reason = sample.reason ? sample.reason : (current.pcm_state == PCM_STATE_X ? "x_prepare" : "s_prepare");

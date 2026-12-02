@@ -330,25 +330,15 @@ UT_TEST(output_release_before_BUSY_return_is_not_lost)
 	HOLDER_EQ(holder_finish(&f), RESOURCE_X_APPLY_APPLIED); writeback_idle();
 }
 
-/* An active ITL is an input to the probe, not progress made by the probe.
- * Schedule an external content release on either side of BUSY completion;
- * even an unrelated release permits just one new observation, not a loop. */
+/* A real content conflict can span unrelated releases even when the page
+ * contains active transactions. Releasing the lock permits the next probe. */
 static void writeback_itl_progress(bool release_before_complete)
 {
 	for (int target = PCM_STATE_S; target <= PCM_STATE_X; target++) {
 		HolderFixture f; ResourceXSourceDrainWork next;
 		WRITEBACK_START(&f, target);
 		holder_build_active_page(ITL_FLAG_ACTIVE);
-		if (target == PCM_STATE_X) {
-			HOLDER_EQ(holder_capture(&f), RESOURCE_X_APPLY_APPLIED);
-			HOLDER_EQ(holder_finish(&f), RESOURCE_X_APPLY_APPLIED);
-			HOLDER_EQ(cluster_pcm_lock_resource_x_source_drain_complete_exact(&f.work,
-				RESOURCE_X_APPLY_APPLIED), RESOURCE_X_APPLY_APPLIED);
-			UT_ASSERT(!holder_probe(&next)); UT_ASSERT_EQ(ordinary_sends, 0);
-			UT_ASSERT_EQ(holder_writes, 0); UT_ASSERT_EQ(disk_reads, 0);
-			writeback_idle();
-			continue;
-		}
+		holder_content_busy = true;
 		for (int event = 0; event < 2; event++) {
 			HOLDER_EQ(holder_capture(&f), RESOURCE_X_APPLY_BAD_STATE);
 			UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0);
@@ -374,9 +364,9 @@ static void writeback_itl_progress(bool release_before_complete)
 		HOLDER_EQ(cluster_pcm_lock_resource_x_source_drain_complete_exact(&f.work,
 			RESOURCE_X_APPLY_BAD_STATE), RESOURCE_X_APPLY_APPLIED);
 		UT_ASSERT(!holder_probe(&next));
-		/* Controlled page-owner input; this is not an undo/commit proof. */
+		/* The active transaction still owns the row when the content lock becomes available. */
 		LWLockAcquire(BufferDescriptorGetContentLock(&request_buf), LW_EXCLUSIVE);
-		ClusterPageGetItlSlots(disk_shared.data)[0].flags = ITL_FLAG_FREE;
+		holder_content_busy = false;
 		holder_lock_release(BufferDescriptorGetContentLock(&request_buf));
 		WRITEBACK_PROBE(&next); f.work = next;
 		HOLDER_EQ(holder_capture(&f), RESOURCE_X_APPLY_APPLIED);

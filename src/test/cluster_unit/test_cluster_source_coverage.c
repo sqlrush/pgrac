@@ -80,7 +80,7 @@ ClusterPcmOwnResult cluster_bufmgr_pcm_own_snapshot_by_tag(const BufferTag *tag,
 	*id = 7; *out = coverage_fixture->prepared; out->flags = 0; return CLUSTER_PCM_OWN_OK;
 }
 ClusterPcmOwnResult cluster_bufmgr_pcm_own_prepare_x_source_image(BufferDesc *buf,
-	const ClusterPcmOwnSnapshot *current, bool writer_handoff, ClusterPcmOwnSnapshot *out, char page[BLCKSZ], ClusterPageWalBindingV1 *wal,
+	const ClusterPcmOwnSnapshot *current, ClusterPcmOwnSnapshot *out, char page[BLCKSZ], ClusterPageWalBindingV1 *wal,
 	ClusterPcmOwnSourcePrepareRefusal *refusal, uint64 *write_generation, ClusterXSourceSample *sample)
 {
 	*refusal = CLUSTER_PCM_OWN_SOURCE_PREPARE_REFUSAL_NONE;
@@ -100,7 +100,7 @@ ClusterPcmOwnResult cluster_bufmgr_pcm_own_prepare_s_source_image(BufferDesc *bu
 	char page[BLCKSZ], XLogRecPtr *lsn, uint64 *scn, ClusterPcmOwnSourcePrepareRefusal *refusal,
 	ClusterPageWalBindingV1 *wal, uint64 *write_generation)
 {
-	return cluster_bufmgr_pcm_own_prepare_x_source_image(buf, current, false, out, page, wal, refusal, write_generation, NULL);
+	return cluster_bufmgr_pcm_own_prepare_x_source_image(buf, current, out, page, wal, refusal, write_generation, NULL);
 }
 ClusterPcmOwnResult cluster_bufmgr_pcm_own_prepare_preempted_s_source_image(BufferDesc *buf,
 	const ClusterPcmOwnSnapshot *current, SCN requested, ClusterPcmOwnSnapshot *out,
