@@ -10,9 +10,48 @@
  *-------------------------------------------------------------------------
  */
 int pcm_fixture_main(void);
+#define errmsg_internal pcm_fixture_default_errmsg_internal
 #define main pcm_fixture_main
 #include "test_cluster_pcm_lock.c"
 #undef main
+#undef errmsg_internal
+
+static unsigned owned_rows, owned_allocations;
+static char owned_lines[2][256], owned_summary[128];
+
+void *
+palloc_extended(Size size, int flags)
+{
+	UT_ASSERT_EQ(flags, MCXT_ALLOC_NO_OOM);
+	owned_allocations++;
+	return malloc(size);
+}
+
+void
+pfree(void *p)
+{
+	free(p);
+}
+
+int
+errmsg_internal(const char *format, ...)
+{
+	va_list args;
+
+	if (fake_handling_log) {
+		va_start(args, format);
+		if (strstr(format, "PCM_PROTOCOL_OWNED slot=") != NULL) {
+			UT_ASSERT_EQ(fake_lwlock_depth, 0);
+			if (owned_rows < lengthof(owned_lines))
+				vsnprintf(owned_lines[owned_rows], sizeof(owned_lines[0]), format, args);
+			owned_rows++;
+		} else if (strstr(format, "ownership census owned=") != NULL)
+			vsnprintf(owned_summary, sizeof(owned_summary), format, args);
+		va_end(args);
+	}
+	return 0;
+}
+
 
 static struct StopPcmEntryLayout *
 directory_entry(BufferTag tag)
@@ -1109,6 +1148,60 @@ UT_TEST(test_real_settled_local_drop_stays_pending_until_original_am03_retiremen
 	}
 }
 
+UT_TEST(test_failed_checkpoint_reports_each_retained_receipt_outside_locks)
+{
+	BufferTag tags[2] = {make_tag(6806), make_tag(6807)};
+	const char *reason;
+	bool under = IsUnderPostmaster, enabled = cluster_enabled;
+	ResourceXDecodedFrame request, ack;
+
+	pi_relation_scan_setup();
+	for (unsigned i = 0; i < lengthof(tags); i++) {
+		request = make_resource_x_bootstrap_request(tags[i], 1);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(
+			&request, 1, 61, 77, 31, 71, 31, &ack), RESOURCE_X_APPLY_APPLIED);
+	}
+	UT_ASSERT_EQ(stop_pcm_poll(false, NULL, NULL, &reason), CLUSTER_NORMAL_STOP_PENDING);
+	UT_ASSERT_STR_EQ(reason, "PCM_PROTOCOL_OWNED");
+	IsUnderPostmaster = cluster_enabled = true;
+	fake_capture_round_log = true;
+	cluster_trace_tx_identity = false;
+	cluster_pcm_normal_stop_report_owned();
+	UT_ASSERT_EQ(owned_rows, 0);
+	UT_ASSERT_EQ(owned_allocations, 0);
+	cluster_trace_tx_identity = true;
+	cluster_pcm_normal_stop_report_owned();
+	UT_ASSERT_EQ(owned_rows, 2);
+	for (unsigned i = 0; i < lengthof(tags); i++) {
+		char expected[128];
+		struct StopPcmEntryLayout *entry = directory_entry(tags[i]);
+
+		snprintf(expected, sizeof(expected), "slot=%u tag=1663/1/100/0/%u", entry->registry_slot, tags[i].blockNum);
+		UT_ASSERT(strstr(owned_lines[0], expected) || strstr(owned_lines[1], expected));
+		UT_ASSERT_STR_CONTAINS(owned_lines[i], "retained=1 local_owner=0");
+		UT_ASSERT_STR_CONTAINS(owned_lines[i], "receipts=0x2");
+	}
+	UT_ASSERT_STR_CONTAINS(owned_summary, "owned=2 busy=0 status=COMPLETE");
+	UT_ASSERT_EQ(stop_pcm_poll(false, NULL, NULL, &reason), CLUSTER_NORMAL_STOP_PENDING);
+	UT_ASSERT_STR_EQ(reason, "PCM_PROTOCOL_OWNED");
+	/* A busy entry cannot stall the original PANIC. Report the gap without
+	 * misclassifying it as owned or idle. The other slot remains visible. */
+	wait_graph_conditional_fail_at = 2;
+	owned_rows = 0;
+	cluster_pcm_normal_stop_report_owned();
+	UT_ASSERT_EQ(owned_rows, 1);
+	UT_ASSERT_STR_CONTAINS(owned_summary, "owned=1 busy=1 status=PARTIAL");
+	wait_graph_conditional_fail_at = 1;
+	owned_rows = 0;
+	cluster_pcm_normal_stop_report_owned();
+	UT_ASSERT_EQ(owned_rows, 0);
+	UT_ASSERT_STR_CONTAINS(owned_summary, "status=PCM_DIRECTORY_BUSY");
+	cluster_trace_tx_identity = fake_capture_round_log = false;
+	IsUnderPostmaster = under;
+	cluster_enabled = enabled;
+	cluster_shared_config = false;
+}
+
 UT_TEST(test_pcm_stop_first_refusal_keeps_original_locked_identity)
 {
 	BufferTag tag = drop_settled_master_fixture(true);
@@ -1250,7 +1343,8 @@ UT_TEST(test_pcm_stop_refusal_distinguishes_original_protocol_and_outer_guards)
 int
 main(void)
 {
-	UT_PLAN(38);
+	UT_PLAN(39);
+	UT_RUN(test_failed_checkpoint_reports_each_retained_receipt_outside_locks);
 	UT_RUN(test_object_retire_pending_never_hides_another_invalid_entry_or_registry);
 	UT_RUN(test_settled_object_retirement_keeps_every_unqualified_responsibility);
 	UT_RUN(test_pcm_stop_refusal_distinguishes_original_protocol_and_outer_guards);

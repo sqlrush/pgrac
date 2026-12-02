@@ -33,6 +33,7 @@ static jmp_buf exit_boundary;
 static int exit_code, checkpoint_calls, stopped_calls, complete_calls, prepare_calls;
 static int old_prepare_calls, old_close_calls, old_drain_calls, thread_close_calls;
 static int report_calls, config_calls;
+static unsigned owned_reports;
 static bool pi_scope_retained;
 static unsigned pi_scope_releases;
 static bool retry_apply, retry_applied, shared_config_saw_retry;
@@ -149,6 +150,13 @@ record(char c)
 	trace[trace_pos++] = c;
 	trace[trace_pos] = 0;
 }
+void
+cluster_pcm_normal_stop_report_owned(void)
+{
+	UT_ASSERT_EQ(checkpoint_calls, 0);
+	owned_reports++;
+}
+
 void
 cluster_pi_writeback_checkpointer_release_v1(void)
 {
@@ -469,7 +477,7 @@ reset_fixture(void)
 	old_prepare_calls = old_close_calls = old_drain_calls = thread_close_calls = 0;
 	report_calls = config_calls = trace_pos = 0;
 	pi_scope_retained = true;
-	pi_scope_releases = 0;
+	pi_scope_releases = owned_reports = 0;
 	trace[0] = last_message[0] = last_detail[0] = 0;
 	original_wait_logs = 0;
 	exit_code = -1;
@@ -533,6 +541,7 @@ UT_TEST(current_calls_real_shutdown_between_two_current_barriers)
 {
 	reset_fixture();
 	run_handler();
+	UT_ASSERT_EQ(owned_reports, 0);
 	assert_no_fallback();
 	UT_ASSERT_EQ(exit_code, 0);
 	UT_ASSERT(strcmp(trace, "RPWSCE") == 0);
@@ -545,6 +554,7 @@ UT_TEST(current_prepare_failure_never_checkpoints_or_falls_back)
 	reset_fixture();
 	prepare_ok = false;
 	run_handler();
+	UT_ASSERT_EQ(owned_reports, 1);
 	assert_no_fallback();
 	UT_ASSERT_EQ(exit_code, 1);
 	UT_ASSERT_EQ(checkpoint_calls, 0);
@@ -597,6 +607,7 @@ UT_TEST(preexisting_failure_cannot_run_shutdown_checkpoint)
 	reset_fixture();
 	failure = CLUSTER_NORMAL_STOP_FAILURE_SERVICE;
 	run_handler();
+	UT_ASSERT_EQ(owned_reports, 1);
 	assert_no_fallback();
 	UT_ASSERT_EQ(exit_code, 1);
 	UT_ASSERT_EQ(checkpoint_calls, 0);

@@ -850,6 +850,7 @@ extern ClusterNormalStopPollResult cluster_bufmgr_normal_stop_poll(bool post_che
 																   struct buftag *tag_out,
 																   int *buffer_id_out,
 																   const char **reason_out);
+extern void cluster_pcm_normal_stop_report_owned(void);
 extern ClusterNormalStopPollResult cluster_pcm_normal_stop_poll(bool post_checkpoint,
 																struct buftag *tag_out,
 																uint32 *slot_out,

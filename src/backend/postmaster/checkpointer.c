@@ -863,6 +863,8 @@ HandleCheckpointerInterrupts(void)
 				|| !cluster_normal_stop_checkpoint_prepare(&phase1_full_stop_plan,
 														   &normal_stop_observation)
 				|| cluster_normal_stop_failure() != CLUSTER_NORMAL_STOP_FAILURE_NONE)
+			{
+				cluster_pcm_normal_stop_report_owned();
 				ereport(PANIC,
 						(errmsg("cluster normal-stop: pre-checkpoint barrier failed"),
 						 errdetail("failure=%u module=%s reason=%s object=%s",
@@ -872,6 +874,7 @@ HandleCheckpointerInterrupts(void)
 								   normal_stop_observation.reason ? normal_stop_observation.reason
 																  : "STICKY_FAILURE",
 								   normal_stop_observation.object)));
+			}
 		} else {
 			phase1_full_stop_prepare_result
 				= cluster_clean_leave_phase1_full_stop_prepare_exact(&phase1_full_stop_plan);

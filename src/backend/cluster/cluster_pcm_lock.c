@@ -79,6 +79,7 @@
 #include "storage/shmem.h"
 #include "storage/spin.h"
 #include "utils/elog.h"
+#include "utils/memutils.h"
 #include "utils/hsearch.h"	 /* PGRAC: spec-2.30 D2 — HTAB API */
 #include "pgstat.h"			 /* pgstat_report_wait_start/end */
 #include "utils/timestamp.h" /* PGRAC: spec-2.30 D1 — TimestampTz */
@@ -10595,9 +10596,21 @@ pcm_normal_stop_refusal_publish(const PcmNormalStopRefusalV1 *f)
 		 f->retry_running, f->source_settlement, f->priority);
 }
 
+typedef struct PcmStopOwnedSlot {
+	BufferTag tag;
+	uint32 slot, local_owner, round, pi_refs, transport_refs, settlement, pending_s, receipts;
+	bool active, retained, busy;
+} PcmStopOwnedSlot;
+
+typedef struct PcmStopOwnedReport {
+	PcmStopOwnedSlot *slots;
+	uint32 count, busy;
+	const char *unavailable;
+} PcmStopOwnedReport;
+
 static ClusterNormalStopPollResult
 pcm_normal_stop_scan(bool require_pi_retired, bool retire_pi, BufferTag *tag_out, uint32 *slot_out,
-					 const char **reason_out)
+					 const char **reason_out, PcmStopOwnedReport *report)
 {
 	static const ClusterPcmResourceXSlot empty_slot;
 	static const ClusterPcmResourceXMasterState empty_state;
@@ -10638,7 +10651,13 @@ pcm_normal_stop_scan(bool require_pi_retired, bool retire_pi, BufferTag *tag_out
 		reason = "PCM_PI_RETIRE_WITHOUT_ALL_CHECKPOINTS";
 		goto done;
 	}
-	LWLockAcquire(&ClusterPcm->htab_lock.lock, LW_SHARED);
+	if (report) {
+		if (!LWLockConditionalAcquire(&ClusterPcm->htab_lock.lock, LW_SHARED)) {
+			reason = "PCM_DIRECTORY_BUSY";
+			goto done;
+		}
+	} else
+		LWLockAcquire(&ClusterPcm->htab_lock.lock, LW_SHARED);
 	gate = pg_atomic_read_u32(&ClusterPcm->resource_x_gate_phase);
 	if (gate > RESOURCE_X_GATE_FROZEN
 		|| pg_atomic_read_u32(&ClusterPcm->resource_x_intent_generation_exhausted) != 0) {
@@ -10660,7 +10679,21 @@ pcm_normal_stop_scan(bool require_pi_retired, bool retire_pi, BufferTag *tag_out
 
 		/* Directory S keeps this original entry and its sidecar alive,
 		 * without creating a lookup pin or invoking a retire path. */
-		LWLockAcquire(&entry->entry_lock.lock, retire_pi ? LW_EXCLUSIVE : LW_SHARED);
+		if (report) {
+			if (!LWLockConditionalAcquire(&entry->entry_lock.lock, LW_SHARED)) {
+				if (report->count < (uint32)pcm_grd_effective) {
+					PcmStopOwnedSlot *row = &report->slots[report->count++];
+
+					row->busy = true;
+					row->tag = entry->tag;
+					row->slot = entry->registry_slot;
+					report->busy++;
+				} else
+					report->unavailable = "PCM_REGISTRY_OVERFLOW";
+				continue;
+			}
+		} else
+			LWLockAcquire(&entry->entry_lock.lock, retire_pi ? LW_EXCLUSIVE : LW_SHARED);
 		valid = pcm_resource_x_protocol_state_for_cut_locked(entry, &active, &retained, durable_stop_cut,
 			!require_pi_retired, &failure);
 		if (!valid || entry->binding_generation == 0 || entry->binding_generation == UINT64_MAX
@@ -10748,6 +10781,36 @@ pcm_normal_stop_scan(bool require_pi_retired, bool retire_pi, BufferTag *tag_out
 			entry->pi_watermark_scn = InvalidScn;
 			pcm_local_pi_release_locked(entry);
 		}
+		if (report) {
+			if (current == CLUSTER_NORMAL_STOP_PENDING && strcmp(current_reason, "PCM_PROTOCOL_OWNED") == 0) {
+				const ClusterPcmResourceXMasterState *state = &cluster_pcm_resource_x_master_states[entry->registry_slot];
+				PcmStopOwnedSlot *row;
+
+				if (report->count >= (uint32)pcm_grd_effective) {
+					report->unavailable = "PCM_REGISTRY_OVERFLOW";
+					LWLockRelease(&entry->entry_lock.lock);
+					continue;
+				}
+				row = &report->slots[report->count++];
+				row->busy = false;
+				row->tag = entry->tag;
+				row->slot = entry->registry_slot;
+				row->active = active;
+				row->retained = retained;
+				row->local_owner = entry->resource_x_local_owner.state;
+				row->round = entry->resource_x_bootstrap_round.phase;
+				row->pi_refs = state->pi_carrier.pi_refs;
+				row->transport_refs = state->pi_carrier.transport_refs;
+				row->settlement = state->source_settlement.state;
+				row->pending_s = state->pending_s_bitmap;
+				row->receipts = 0;
+				for (unsigned n = 0; n < RESOURCE_X_PROTOCOL_NODE_LIMIT; n++)
+					if (state->bootstrap_receipts[n].state != RESOURCE_X_BOOTSTRAP_RECEIPT_EMPTY)
+						row->receipts |= UINT32_C(1) << n;
+			}
+			LWLockRelease(&entry->entry_lock.lock);
+			continue;
+		}
 		if (current == CLUSTER_NORMAL_STOP_INVALID && result == CLUSTER_NORMAL_STOP_INVALID)
 			additional_invalid = true;
 		if ((current == CLUSTER_NORMAL_STOP_INVALID && result != CLUSTER_NORMAL_STOP_INVALID)
@@ -10763,6 +10826,10 @@ pcm_normal_stop_scan(bool require_pi_retired, bool retire_pi, BufferTag *tag_out
 			}
 		}
 		LWLockRelease(&entry->entry_lock.lock);
+	}
+	if (report) {
+		LWLockRelease(&ClusterPcm->htab_lock.lock);
+		return CLUSTER_NORMAL_STOP_INVALID; /* A diagnostic pass cannot authorize shutdown. */
 	}
 	/* Check the other direction too: an empty hash cannot hide a live
 	 * registry or an orphaned sidecar. Retired generations are history;
@@ -10805,6 +10872,10 @@ pcm_normal_stop_scan(bool require_pi_retired, bool retire_pi, BufferTag *tag_out
 	}
 	LWLockRelease(&ClusterPcm->htab_lock.lock);
 done:
+	if (report) {
+		report->unavailable = reason;
+		return CLUSTER_NORMAL_STOP_INVALID;
+	}
 	/* One exact dead-object proof cannot justify any other refusing entry,
 	 * gate or reverse-registry binding. Keep the original INVALID when the
 	 * same census contains another refusal; AM03 must retire real history
@@ -10830,7 +10901,7 @@ ClusterNormalStopPollResult
 cluster_pcm_normal_stop_poll(bool post_checkpoint, BufferTag *tag_out, uint32 *slot_out,
 							 const char **reason_out)
 {
-	return pcm_normal_stop_scan(post_checkpoint, false, tag_out, slot_out, reason_out);
+	return pcm_normal_stop_scan(post_checkpoint, false, tag_out, slot_out, reason_out, NULL);
 }
 
 ClusterNormalStopPollResult
@@ -10839,19 +10910,54 @@ cluster_pcm_normal_stop_local_checkpoint_poll(BufferTag *tag_out, uint32 *slot_o
 {
 	/* The PI predicate is this owner's only pre/post checkpoint difference.
 	 * Every directory, terminal protocol, registry and reference check stays. */
-	return pcm_normal_stop_scan(false, false, tag_out, slot_out, reason_out);
+	return pcm_normal_stop_scan(false, false, tag_out, slot_out, reason_out, NULL);
 }
 
 ClusterNormalStopPollResult
 cluster_pcm_normal_stop_pi_retire(BufferTag *tag_out, uint32 *slot_out, const char **reason_out)
 {
 	ClusterNormalStopPollResult result;
-	result = pcm_normal_stop_scan(false, false, tag_out, slot_out, reason_out);
+	result = pcm_normal_stop_scan(false, false, tag_out, slot_out, reason_out, NULL);
 	if (result == CLUSTER_NORMAL_STOP_READY)
-		result = pcm_normal_stop_scan(false, true, tag_out, slot_out, reason_out);
+		result = pcm_normal_stop_scan(false, true, tag_out, slot_out, reason_out, NULL);
 	if (result == CLUSTER_NORMAL_STOP_READY)
 		result = cluster_pcm_normal_stop_poll(true, tag_out, slot_out, reason_out);
 	return result;
+}
+
+/* Only called after the checkpointer has decided to PANIC. A held lock or
+ * insufficient report space must not prevent the original failure. */
+void
+cluster_pcm_normal_stop_report_owned(void)
+{
+	PcmStopOwnedReport report = {0};
+
+	if (!cluster_trace_tx_identity)
+		return;
+	if (pcm_grd_effective > 0 && (Size)pcm_grd_effective <= MaxAllocSize / sizeof(*report.slots))
+		report.slots = palloc_extended(sizeof(*report.slots) * pcm_grd_effective, MCXT_ALLOC_NO_OOM);
+	if (report.slots == NULL) {
+		elog(LOG, "PCM pre-checkpoint ownership census unavailable: no report storage");
+		return;
+	}
+	(void)pcm_normal_stop_scan(false, false, NULL, NULL, NULL, &report);
+	for (uint32 i = 0; i < report.count; i++) {
+		const PcmStopOwnedSlot *r = &report.slots[i];
+
+		if (r->busy) {
+			elog(LOG, "PCM pre-checkpoint entry busy slot=%u tag=%u/%u/%u/%d/%u",
+				 r->slot, r->tag.spcOid, r->tag.dbOid, r->tag.relNumber, r->tag.forkNum, r->tag.blockNum);
+			continue;
+		}
+		elog(LOG, "PCM_PROTOCOL_OWNED slot=%u tag=%u/%u/%u/%d/%u active=%d retained=%d local_owner=%u"
+			 " round=%u pi_refs=%u transport_refs=%u source_settlement=%u pending_s=0x%x receipts=0x%x",
+			 r->slot, r->tag.spcOid, r->tag.dbOid, r->tag.relNumber, r->tag.forkNum, r->tag.blockNum,
+			 r->active, r->retained, r->local_owner, r->round, r->pi_refs, r->transport_refs,
+			 r->settlement, r->pending_s, r->receipts);
+	}
+	elog(LOG, "PCM pre-checkpoint ownership census owned=%u busy=%u status=%s", report.count - report.busy,
+		 report.busy, report.unavailable ? report.unavailable : (report.busy ? "PARTIAL" : "COMPLETE"));
+	pfree(report.slots);
 }
 
 /* Original locked state classification, shared by the diagnostic projection
