@@ -58,6 +58,36 @@ sub source_prepared
 	return 0;
 }
 
+# Match one writer's new X reservation to its native installation, and then
+# to the peer's successful capture for that same request and master session.
+sub return_x_prepared
+{
+	my ($writer_node, $writer_offset, $source_node, $source_offset, $pid, $tag) = @_;
+	my $identity = qr/request=([1-9][0-9]*) epoch=[1-9][0-9]* session=([1-9][0-9]*) backend_generation=[1-9][0-9]* generation=[0-9]+ token=[1-9][0-9]*/;
+	my (@requests, @installs);
+	open my $writer_log, '<', $writer_node->logfile or die $!;
+	seek $writer_log, $writer_offset, 0 or die $!;
+	while (<$writer_log>)
+	{
+		push @requests, [$1, $2, $3]
+		  if /BLOCK_IO event=X_REQUEST node=0 pid=$pid tag=\Q$tag\E ($identity) x_grant_mono_us=0$/;
+		push @installs, $1
+		  if /BLOCK_IO event=X_INSTALL node=0 pid=$pid tag=\Q$tag\E ($identity) x_grant_mono_us=[1-9][0-9]*$/;
+	}
+	note("L9 writer=$pid tag=$tag X requests=" . scalar(@requests) . " installs=" . scalar(@installs));
+	return 0 unless @requests == 1 && @installs == 1 && $requests[0][0] eq $installs[0];
+	my (undef, $attempt, $session) = @{$requests[0]};
+	open my $source_log, '<', $source_node->logfile or die $!;
+	seek $source_log, $source_offset, 0 or die $!;
+	my $captures = 0;
+	while (<$source_log>)
+	{
+		$captures++ if /X_SOURCE_REFUSAL node=1 tag=\Q$tag\E requester=0 attempt=$attempt job=\d+ formation=\d+ session=$session stage=capture event=complete reason=(?:capture_exact|covered_capture) result=0 /;
+	}
+	note("L9 attempt=$attempt master_session=$session matching captures=$captures");
+	return $captures == 1;
+}
+
 sub wait_for_wait_event
 {
 	my ($node, $pid, $query_pattern, $event, $seconds) = @_;
@@ -80,7 +110,6 @@ sub make_same_block_table
 {
 	my ($node0, $node1, $table, $label, $nrows, $split_seed) = @_;
 	$nrows //= 2;
-	$node0->safe_psql('postgres', "CREATE TABLE $table (id int PRIMARY KEY, ctr int)");
 	my $path0 = $node0->safe_psql('postgres', "SELECT pg_relation_filepath('$table')");
 	my $path1 = $node1->safe_psql('postgres', "SELECT pg_relation_filepath('$table')");
 	is($path0, $path1, "$label shared relation path matches");
@@ -104,7 +133,7 @@ sub make_same_block_table
 
 sub different_row_transfer
 {
-	my ($pair, $table, $kind, $terminal, $label, $split_seed) = @_;
+	my ($pair, $table, $kind, $terminal, $label, $split_seed, $return_trip) = @_;
 	my ($node0, $node1) = ($pair->node0, $pair->node1);
 	my $tag = target_tag($node0, $table);
 	my $active0 = pair_state_value($pair, 'xnode_lever', 'g_active_itl_transfer_count');
@@ -136,11 +165,10 @@ sub different_row_transfer
 		"$label did not use legacy master-holder destructive success");
 	is(pair_state_value($pair, 'gcs', 'block_x_transfer_ship_count'), $remote0,
 		"$label did not use legacy remote-holder destructive success");
-	# Resolving the old holder's transaction can itself start the return trip.
-	my $return_offset = -s $node1->logfile;
+	# Run the return writer before rollback can let the cleaner reacquire X.
+	$return_trip->($tag) if $return_trip;
 	$holder->query_safe(uc($terminal));
 	$holder->quit;
-	return $return_offset;
 }
 
 sub same_row_wait
@@ -156,7 +184,8 @@ sub same_row_wait
 	$holder->query_safe('BEGIN');
 	if ($kind eq 'data')
 	{
-		$holder->query_safe("UPDATE $table SET ctr = 200 WHERE id = 1 RETURNING id, ctr, ctid");
+		my $version = $holder->query_safe("UPDATE $table SET ctr = 200 WHERE id = 1 RETURNING id, ctr, ctid, xmin");
+		note("$label holder wrote [$version]");
 	}
 	else
 	{
@@ -165,23 +194,24 @@ sub same_row_wait
 
 	# Save an exact result even when the UPDATE returns zero rows. psql
 	# keeps these variables in the waiting session until we collect them.
-	my $update = "UPDATE $table SET ctr = ctr + 1 WHERE id = 1 RETURNING ctr";
+	my $update = "UPDATE $table SET ctr = ctr + 1 WHERE id = 1 RETURNING id, ctr";
 	$waiter->query_until(qr/PGRAC_FIRED/,
 		"\\echo PGRAC_FIRED\nWITH changed AS ($update) " .
-		"SELECT count(*) AS affected, coalesce(string_agg(ctr::text, ','), 'none') AS returned " .
+		"SELECT count(*) AS affected, coalesce(string_agg(id::text || '|' || ctr::text, ','), 'none') AS returned " .
 		"FROM changed \\gset\n");
 	ok(wait_for_wait_event($node1, $waiter_pid, "%$update%", 'GesTxEnqueueWait', 20),
 		"$label same-row requester waits on the exact transaction");
 	$holder->query_safe(uc($terminal));
 	my $start = clock_gettime(CLOCK_MONOTONIC);
 	my $result = $waiter->query_safe(q{\echo :affected :returned});
-	my $visible = $node1->safe_psql('postgres', "SELECT ctr FROM $table WHERE id = 1");
+	my $visible = $node1->safe_psql('postgres', "SELECT id, ctr FROM $table WHERE id = 1");
 	my $elapsed = clock_gettime(CLOCK_MONOTONIC) - $start;
 	note("$table waiter affected/returned=[$result] visible=[$visible] elapsed=$elapsed");
-	is_deeply([$result, $visible, $elapsed <= 20 ? 1 : 0], ["1 $expected", "$expected", 1],
+	is_deeply([$result, $visible, $elapsed <= 20 ? 1 : 0], ["1 1|$expected", "1|$expected", 1],
 		"$label requester updates one row and reads its returned value after $terminal");
 	$waiter->quit;
 	$holder->quit;
+	return $result eq "1 1|$expected" && $visible eq "1|$expected";
 }
 
 my $pair = PostgreSQL::Test::ClusterPRE2->new_cluster(
@@ -191,6 +221,7 @@ my $pair = PostgreSQL::Test::ClusterPRE2->new_cluster(
 	extra_conf          => [
 		'autovacuum = off',
 		'cluster.trace_tx_identity = on',
+		'cluster.trace_block_io = on',
 		'cluster.ges_request_timeout_ms = 30000',
 		'cluster.cssd_heartbeat_interval_ms = 2000',
 		'cluster.cssd_dead_deadband_factor = 10',
@@ -203,6 +234,21 @@ my ($node0, $node1) = ($pair->node0, $pair->node1);
 is($node0->safe_psql('postgres', 'SHOW cluster.block_self_contained'), 'off',
 	'L1 compatibility setting starts off');
 
+# Publish the fixture schema before any remote actor looks up a test table.
+# Keep the commit-conflict case first so its result survives later failures.
+my @tables = qw(r3_l1 r3_l2 r3_l3 r3_l4 r3_l5 r3_l6 r3_l7 r3_l8 r3_l9 r3_l10_on r3_l10_off);
+$node0->safe_psql('postgres', join('; ', map { "CREATE TABLE $_ (id int PRIMARY KEY, ctr int)" } @tables));
+$node0->safe_psql('postgres', 'CHECKPOINT');
+
+if (make_same_block_table($node0, $node1, 'r3_l2', 'L2 DATA same-row commit', 2))
+{
+	unless (same_row_wait($pair, 'r3_l2', 'data', 'commit', 201, 'L2 DATA commit'))
+	{
+		$pair->stop_cluster;
+		BAIL_OUT('L2 committed-row update needs comparison with the parent binary');
+	}
+}
+
 if (make_same_block_table($node0, $node1, 'r3_l1', 'L1 DATA different-row', 2, 1))
 {
 	different_row_transfer($pair, 'r3_l1', 'data', 'rollback', 'L1 DATA', 1);
@@ -211,11 +257,6 @@ if (make_same_block_table($node0, $node1, 'r3_l1', 'L1 DATA different-row', 2, 1
 if (make_same_block_table($node0, $node1, 'r3_l4', 'L4 LOCK_ONLY different-row', 2))
 {
 	different_row_transfer($pair, 'r3_l4', 'lock', 'rollback', 'L4 LOCK_ONLY');
-}
-
-if (make_same_block_table($node0, $node1, 'r3_l2', 'L2 DATA same-row commit', 2))
-{
-	same_row_wait($pair, 'r3_l2', 'data', 'commit', 201, 'L2 DATA commit');
 }
 
 if (make_same_block_table($node0, $node1, 'r3_l3', 'L3 DATA same-row abort', 2))
@@ -265,12 +306,18 @@ if (make_same_block_table($node0, $node1, 'r3_l8', 'L8 source abort', 2, 1))
 
 if (make_same_block_table($node0, $node1, 'r3_l9', 'L9 away-and-back ABA', 2))
 {
-	my $tag = target_tag($node0, 'r3_l9');
-	my $capture_offset = different_row_transfer($pair, 'r3_l9', 'lock', 'rollback', 'L9 away leg');
-	is($node0->safe_psql('postgres', 'UPDATE r3_l9 SET ctr = ctr + 1 WHERE id = 1 RETURNING id, ctr'), '1|102',
-		'L9 block returns to the former holder under a fresh ownership round');
-	ok(source_prepared($node1, $capture_offset, $tag, 0),
-		'L9 return trip used a new canonical SourcePrepare rather than stale proof');
+	different_row_transfer($pair, 'r3_l9', 'lock', 'rollback', 'L9 away leg', 0, sub {
+		my ($tag) = @_;
+		my $writer = $node0->background_psql('postgres', on_error_die => 1);
+		my $pid = $writer->query_safe('SELECT pg_backend_pid()');
+		my $source_offset = -s $node1->logfile;
+		my $writer_offset = -s $node0->logfile;
+		my $row = $writer->query_safe('UPDATE r3_l9 SET ctr = ctr + 1 WHERE id = 1 RETURNING id, ctr');
+		is($row, '1|102', 'L9 return writer updates the original logical row');
+		ok(return_x_prepared($node0, $writer_offset, $node1, $source_offset, $pid, $tag) && $row eq '1|102',
+			'L9 return writer installs the new X supplied by node1 for its own UPDATE');
+		$writer->quit;
+	});
 }
 
 for my $setting ('on', 'off')
