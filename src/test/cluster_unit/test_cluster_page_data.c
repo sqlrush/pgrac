@@ -44,6 +44,7 @@
 #include "storage/smgr.h"
 #include "storage/shmem.h"
 #include "utils/resowner.h"
+#include "test_space_historical_wal.h"
 #include "unit_test.h"
 
 UT_DEFINE_GLOBALS();
@@ -3887,7 +3888,7 @@ space_structural_plan_with_prior(bool drop, bool gap, bool seal, bool successor,
 		}
 		if (role == 0) {
 			length = CLUSTER_SPACE_RESERVATION_WAL_BYTES;
-			UT_ASSERT(cluster_space_reservation_wal_encode(&advance, payload.data, length));
+			UT_ASSERT(historical_reservation_wal(&advance, payload.data, length));
 		} else {
 			if (i == 2) {
 				end.identity.expected = end.identity.result;
@@ -3933,11 +3934,11 @@ space_structural_plan_with_prior(bool drop, bool gap, bool seal, bool successor,
 				STRUCTURAL_APPEND(one);
 #undef STRUCTURAL_APPEND
 				UT_ASSERT(
-					cluster_space_structure_wal_encode(&end, p, CLUSTER_SPACE_STRUCTURE_WAL_BYTES));
+					cluster_space_structure_wal_reencode(&end, p, CLUSTER_SPACE_STRUCTURE_WAL_BYTES));
 				length = p - payload.data + CLUSTER_SPACE_STRUCTURE_WAL_BYTES;
 			} else {
 				length = CLUSTER_SPACE_STRUCTURE_WAL_BYTES;
-				UT_ASSERT(cluster_space_structure_wal_encode(&end, payload.data, length));
+				UT_ASSERT(cluster_space_structure_wal_reencode(&end, payload.data, length));
 			}
 		}
 		reader.record = &decoded;
@@ -4013,7 +4014,7 @@ prepare_structural_master(const ClusterPageWalBindingV1 *binding,
 {
 	structural_scope_ready = true;
 	structural_terminal = *binding;
-	UT_ASSERT(cluster_space_structure_wal_encode(change, structural_wal, sizeof(structural_wal)));
+	UT_ASSERT(cluster_space_structure_wal_reencode(change, structural_wal, sizeof(structural_wal)));
 	target.identity = *page;
 	if (mode == 0) {
 		structural_write_cut = data_pi_cut();
@@ -5549,9 +5550,9 @@ structural_binding_joins_original_record_and_retained_incarnation_end(void)
 		ClusterThreadRecoveryFabricPlanV1 *plan
 			= space_structural_plan(drop, false, true, false, &binding, &expected);
 		UT_ASSERT(cluster_page_structural_record_v1(&binding, identity.incarnation, plan, &actual));
-		UT_ASSERT(cluster_space_structure_wal_encode(&actual, actual_bytes, sizeof(actual_bytes)));
+		UT_ASSERT(cluster_space_structure_wal_reencode(&actual, actual_bytes, sizeof(actual_bytes)));
 		UT_ASSERT(
-			cluster_space_structure_wal_encode(&expected, expected_bytes, sizeof(expected_bytes)));
+			cluster_space_structure_wal_reencode(&expected, expected_bytes, sizeof(expected_bytes)));
 		UT_ASSERT(memcmp(actual_bytes, expected_bytes, sizeof(actual_bytes)) == 0);
 		/* The original immutable claim can be covered by a later ceiling. */
 		binding.source.claim.max_config_generation = 1;
@@ -5681,7 +5682,7 @@ space_contribution_plan(const ClusterWalSourceRef sources[2], bool later, bool g
 		uint32 length;
 		if (i == 0) {
 			length = CLUSTER_SPACE_STRUCTURE_WAL_BYTES;
-			UT_ASSERT(cluster_space_structure_wal_encode(&create, wal, length));
+			UT_ASSERT(cluster_space_structure_wal_reencode(&create, wal, length));
 		} else {
 			if (i == 2) {
 				advance.before = advance.result;
@@ -5692,7 +5693,7 @@ space_contribution_plan(const ClusterWalSourceRef sources[2], bool later, bool g
 				advance.result_token = 19;
 			}
 			length = CLUSTER_SPACE_RESERVATION_WAL_BYTES;
-			UT_ASSERT(cluster_space_reservation_wal_encode(&advance, wal, length));
+			UT_ASSERT(historical_reservation_wal(&advance, wal, length));
 		}
 		reader.record = &decoded;
 		reader.ReadRecPtr = decoded.lsn = i == 2 ? 0x200 : 0x100;

@@ -10,6 +10,7 @@
 #undef cluster_page_wal_ref_retain_v1
 #undef cluster_page_wal_ref_release_v1
 #include "cluster/cluster_space_reservation.h"
+#include "test_space_historical_wal.h"
 #include "cluster/cluster_thread_recovery_fabric.h"
 static bool coverage_space, coverage_space_gap;
 static ClusterSpaceIdentity
@@ -274,7 +275,7 @@ coverage_space_plan(ReplaceFixture *f, ClusterThreadRecoveryFabricPlanV1 **out)
 			advance.result.next_block += advance.granted;
 			advance.result_token = wal->version.mutation_token;
 			decoded.main_data_len = CLUSTER_SPACE_RESERVATION_WAL_BYTES;
-			if (!cluster_space_reservation_wal_encode(&advance, bytes, decoded.main_data_len)) return false;
+			if (!historical_reservation_wal(&advance, bytes, decoded.main_data_len)) return false;
 		}
 		reader.record = &decoded; reader.system_identifier = req.system_identifier;
 		reader.ReadRecPtr = decoded.lsn = wal->record_start; reader.EndRecPtr = decoded.next_lsn = wal->record_end;

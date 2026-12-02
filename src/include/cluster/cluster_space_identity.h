@@ -98,6 +98,9 @@ typedef struct ClusterSpaceWalChange {
 
 extern bool cluster_space_wal_encode(const ClusterSpaceWalChange *change, void *bytes,
 									 size_t length);
+/* Canonical bytes for an existing record or recovery receipt. */
+extern bool cluster_space_wal_reencode(const ClusterSpaceWalChange *change, void *bytes,
+									 size_t length);
 extern bool cluster_space_wal_decode(const void *bytes, size_t length, ClusterSpaceWalChange *out);
 /* Byte transition only; no locks, I/O, WAL insertion, or implicit authority.
  * Refusal and ALREADY leave the entire page unchanged. APPLY creates bytes

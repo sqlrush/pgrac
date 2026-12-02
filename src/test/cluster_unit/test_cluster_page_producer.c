@@ -55,6 +55,8 @@ static uint64 registered_token;
 static uint8 registered_count;
 static RfPageVersionEdgeEntryV1 registered_entries[RF_PAGE_PRODUCER_MAX_COMPONENTS];
 
+#include "test_page_producer_allocate.h"
+
 SCN
 cluster_scn_current(void)
 {
@@ -140,10 +142,13 @@ ordinary_component(uint8 block_id, uint8 before_kind, Page page, uint8 seed)
 
 UT_TEST(test_initial_token_requires_a_no_predecessor_kind)
 {
+	PGAlignedBlock fresh = {0};
+	Page target = fresh.data;
+
 	reset_allocator((SCN)901);
-	UT_ASSERT_EQ(rf_page_mutation_token_initial((RfPageInitialTokenKind)0), 0);
+	UT_ASSERT_EQ(rf_page_mutation_token_initial((RfPageInitialTokenKind)0, &target, 1), 0);
 	UT_ASSERT_EQ(advance_calls, 0);
-	UT_ASSERT_EQ(rf_page_mutation_token_initial(RF_PAGE_TOKEN_INITDB), UINT64_C(901));
+	UT_ASSERT_EQ(rf_page_mutation_token_initial(RF_PAGE_TOKEN_INITDB, &target, 1), UINT64_C(901));
 	UT_ASSERT_EQ(observe_calls, 0);
 	UT_ASSERT_EQ(advance_calls, 1);
 }
@@ -354,6 +359,16 @@ UT_TEST(test_stamp_drift_is_zero_mutation_for_whole_batch)
 	UT_ASSERT(!rf_page_producer_stamp_v1(&batch));
 	UT_ASSERT_EQ(((PageHeader)pages[0].data)->pd_block_scn, (SCN)10);
 	UT_ASSERT_EQ(((PageHeader)pages[1].data)->pd_block_scn, (SCN)21);
+
+	/* Restore the source sample, then supply a result that fails only
+	 * for the second page. Neither page may receive a partial stamp. */
+	((PageHeader)pages[1].data)->pd_block_scn = 20;
+	batch.result_token = scn_encode(2, 18);
+	UT_ASSERT(!rf_page_producer_stamp_v1(&batch));
+	UT_ASSERT(!batch.stamped);
+	UT_ASSERT_EQ(((PageHeader)pages[0].data)->pd_block_scn, (SCN)10);
+	UT_ASSERT_EQ(((PageHeader)pages[1].data)->pd_block_scn, (SCN)20);
+	UT_ASSERT_EQ(register_calls, 0);
 }
 
 UT_TEST(test_absent_and_unformatted_before_shapes)

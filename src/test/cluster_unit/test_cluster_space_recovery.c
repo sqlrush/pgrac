@@ -46,6 +46,7 @@
 #include "storage/checksum.h"
 #include "storage/checksum_impl.h"
 #include "utils/resowner.h"
+#include "test_space_historical_wal.h"
 #include "unit_test.h"
 
 UT_DEFINE_GLOBALS();
@@ -740,7 +741,7 @@ make_plan(void)
 			change.reservation.action = CLUSTER_SPACE_RESERVATION_INIT;
 			change.reservation.result = changes[0].before;
 			change.reservation.result_token = changes[0].before_token;
-			UT_ASSERT(cluster_space_structure_wal_encode(&change, structural_bytes,
+			UT_ASSERT(cluster_space_structure_wal_reencode(&change, structural_bytes,
 														 sizeof(structural_bytes)));
 			decoded.main_data = (char *)structural_bytes;
 			decoded.main_data_len = sizeof(structural_bytes);
@@ -763,7 +764,7 @@ make_plan(void)
 			change.reservation.result.next_block = change.reservation.first_block = 5;
 			change.reservation.before_token = 80;
 			change.reservation.result_token = 19;
-			UT_ASSERT(cluster_space_structure_wal_encode(&change, structural_bytes,
+			UT_ASSERT(cluster_space_structure_wal_reencode(&change, structural_bytes,
 														 sizeof(structural_bytes)));
 			decoded.main_data = (char *)structural_bytes;
 			decoded.main_data_len = sizeof(structural_bytes);
@@ -861,7 +862,7 @@ reset(void)
 		source_redo[i] = 100;
 		source_database[i] = 42;
 		UT_ASSERT(
-			cluster_space_reservation_wal_encode(&changes[i], payload[i], sizeof(payload[i])));
+			historical_reservation_wal(&changes[i], payload[i], sizeof(payload[i])));
 		operations[i].kind = RF_SIDE_ONLINE_OPERATION_SPACE;
 		operations[i].space_key = key;
 		operations[i].owned_payload = payload[i];
@@ -1310,7 +1311,7 @@ UT_TEST(test_interleaved_writers_use_durable_successor_before_suffix)
 	changes[1].before.next_block = changes[1].first_block = 9;
 	changes[1].result.next_block = 13;
 	changes[1].before_token = 7;
-	UT_ASSERT(cluster_space_reservation_wal_encode(&changes[1], payload[1], sizeof(payload[1])));
+	UT_ASSERT(historical_reservation_wal(&changes[1], payload[1], sizeof(payload[1])));
 	make_plan();
 	survivor_advance(9, 7, true);
 	UT_ASSERT(cluster_space_recovery_preflight_v1(fabric, sources, 2, &batch));
@@ -1520,7 +1521,7 @@ create_input(int shape)
 	changes[0].before.next_block = changes[0].first_block = 0;
 	changes[0].result.next_block = 4;
 	changes[1] = changes[0];
-	UT_ASSERT(cluster_space_reservation_wal_encode(&changes[1], payload[1], sizeof(payload[1])));
+	UT_ASSERT(historical_reservation_wal(&changes[1], payload[1], sizeof(payload[1])));
 	make_plan();
 	exists = shape != 0;
 	existing_blocks = shape < 2 ? 0 : (shape == 2 ? 1 : 2);
@@ -1922,7 +1923,7 @@ UT_TEST(test_compact_cold_history_successor_requires_physical_proof)
 		changes[1].result.next_block = 13;
 		changes[1].before_token = 7;
 		UT_ASSERT(
-			cluster_space_reservation_wal_encode(&changes[1], payload[1], sizeof(payload[1])));
+			historical_reservation_wal(&changes[1], payload[1], sizeof(payload[1])));
 		make_plan();
 		survivor_advance(9, 7, durable);
 		before = pages[1];
@@ -2071,7 +2072,7 @@ compact_lifecycle(ClusterSpaceRecoveryInput inputs[4], ClusterSpaceColdSourceV1 
 	advance.result.next_block = 9;
 	advance.before_token = 19;
 	advance.result_token = 77;
-	UT_ASSERT(cluster_space_reservation_wal_encode(&advance, bytes[2],
+	UT_ASSERT(historical_reservation_wal(&advance, bytes[2],
 												   CLUSTER_SPACE_RESERVATION_WAL_BYTES));
 	drop = (ClusterSpaceStructureChange){ 0 };
 	drop.identity.action = CLUSTER_SPACE_WAL_TOMBSTONE;
@@ -2089,7 +2090,7 @@ compact_lifecycle(ClusterSpaceRecoveryInput inputs[4], ClusterSpaceColdSourceV1 
 	drop.reservation.result.identity = drop.identity.result;
 	drop.reservation.before_token = 77;
 	drop.reservation.result_token = 88;
-	UT_ASSERT(cluster_space_structure_wal_encode(&drop, bytes[3], sizeof(bytes[3])));
+	UT_ASSERT(cluster_space_structure_wal_reencode(&drop, bytes[3], sizeof(bytes[3])));
 	for (int i = 0; i < 4; i++) {
 		inputs[i]
 			= (ClusterSpaceRecoveryInput){ bytes[i], i % 2 ? CLUSTER_SPACE_STRUCTURE_WAL_BYTES
@@ -2226,7 +2227,7 @@ UT_TEST(test_compact_cold_truncate_qualifies_history_advance_gap)
 		UT_ASSERT(cluster_space_structure_wal_decode(bytes[1], sizeof(bytes[1]), &truncate));
 		truncate.reservation.before.next_block = 9;
 		truncate.reservation.before_token = 7;
-		UT_ASSERT(cluster_space_structure_wal_encode(&truncate, bytes[1], sizeof(bytes[1])));
+		UT_ASSERT(cluster_space_structure_wal_reencode(&truncate, bytes[1], sizeof(bytes[1])));
 		survivor_advance(9, 7, durable);
 		cold_main_blocks = 9;
 		UT_ASSERT_EQ(cluster_space_cold_install_v1(&key, inputs, origin, 4, 1, SMGR_TRUNCATE_ALL),
@@ -2396,7 +2397,7 @@ UT_TEST(test_compact_cold_physical_refusal_precedes_all_prefix_mutations)
 	truncate.reservation.result.next_block = truncate.reservation.first_block = 2;
 	truncate.reservation.before_token = 80;
 	truncate.reservation.result_token = 19;
-	UT_ASSERT(cluster_space_structure_wal_encode(&truncate, bytes, sizeof(bytes)));
+	UT_ASSERT(cluster_space_structure_wal_reencode(&truncate, bytes, sizeof(bytes)));
 	inputs[2] = (ClusterSpaceRecoveryInput){ bytes, sizeof(bytes) };
 	origins[2] = (ClusterSpaceColdSourceV1){ 2, 160 };
 	memcpy(before, pages, sizeof(before));

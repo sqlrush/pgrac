@@ -181,6 +181,8 @@ UT_TEST(test_tombstone_and_invalid_action_shapes)
 	change.nblocks = InvalidBlockNumber;
 	memcpy(change.result.incarnation, change.expected.incarnation, 16);
 	change.result.state = CLUSTER_SPACE_IDENTITY_TOMBSTONED;
+	UT_ASSERT(!cluster_space_wal_encode(&change, bytes, sizeof(bytes)));
+	change.result_token = 18;
 	UT_ASSERT(cluster_space_wal_encode(&change, bytes, sizeof(bytes)));
 	UT_ASSERT(cluster_space_identity_page_encode(&change.expected, 17, page.data, BLCKSZ));
 	UT_ASSERT_EQ(cluster_space_wal_apply(&change, &change.result.key, page.data, BLCKSZ),

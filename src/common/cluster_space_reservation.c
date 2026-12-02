@@ -240,8 +240,8 @@ change_valid(const ClusterSpaceReservationChange *change)
 	return false;
 }
 
-bool
-cluster_space_reservation_wal_encode(const ClusterSpaceReservationChange *change,
+static bool
+cluster_space_reservation_wal_reencode(const ClusterSpaceReservationChange *change,
 									 void *bytes, size_t length)
 {
 	uint8 encoded[CLUSTER_SPACE_RESERVATION_WAL_BYTES] = {0};
@@ -265,6 +265,14 @@ cluster_space_reservation_wal_encode(const ClusterSpaceReservationChange *change
 		return false;
 	memcpy(bytes, encoded, sizeof(encoded));
 	return true;
+}
+
+bool
+cluster_space_reservation_wal_encode(const ClusterSpaceReservationChange *change,
+									 void *bytes, size_t length)
+{
+	return change != NULL && scn_page_token_follows(change->result_token, change->before_token)
+		&& cluster_space_reservation_wal_reencode(change, bytes, length);
 }
 
 bool
@@ -365,19 +373,28 @@ structure_matches(const ClusterSpaceStructureChange *change, const uint8 *encode
 }
 
 bool
-cluster_space_structure_wal_encode(const ClusterSpaceStructureChange *change,
+cluster_space_structure_wal_reencode(const ClusterSpaceStructureChange *change,
 									void *bytes, size_t length)
 {
 	uint8 encoded[CLUSTER_SPACE_STRUCTURE_WAL_BYTES];
 
 	if (change == NULL || bytes == NULL || length != sizeof(encoded)
-		|| !cluster_space_wal_encode(&change->identity, encoded, CLUSTER_SPACE_WAL_BYTES)
-		|| !cluster_space_reservation_wal_encode(&change->reservation,
+		|| !cluster_space_wal_reencode(&change->identity, encoded, CLUSTER_SPACE_WAL_BYTES)
+		|| !cluster_space_reservation_wal_reencode(&change->reservation,
 			encoded + CLUSTER_SPACE_WAL_BYTES, CLUSTER_SPACE_RESERVATION_WAL_BYTES)
 		|| !structure_matches(change, encoded))
 		return false;
 	memcpy(bytes, encoded, sizeof(encoded));
 	return true;
+}
+
+bool
+cluster_space_structure_wal_encode(const ClusterSpaceStructureChange *change,
+									void *bytes, size_t length)
+{
+	return change != NULL && scn_page_token_follows(change->identity.result_token, change->identity.before_token)
+		&& scn_page_token_follows(change->reservation.result_token, change->reservation.before_token)
+		&& cluster_space_structure_wal_reencode(change, bytes, length);
 }
 
 bool
@@ -409,7 +426,7 @@ cluster_space_structure_apply(const ClusterSpaceStructureChange *change,
 
 	if (identity_page == NULL || reservation_page == NULL || length != BLCKSZ || apply_mask == NULL
 		|| (a <= b ? b - a : a - b) < BLCKSZ
-		|| !cluster_space_structure_wal_encode(change, encoded, sizeof(encoded)))
+		|| !cluster_space_structure_wal_reencode(change, encoded, sizeof(encoded)))
 		return CLUSTER_SPACE_IDENTITY_INVALID;
 	memcpy(prepared[0].data, identity_page, BLCKSZ);
 	memcpy(prepared[1].data, reservation_page, BLCKSZ);

@@ -360,6 +360,7 @@ create_space(BaseCreate *create, uint32 start, BlockNumber blocks, ClusterSpaceI
 	ClusterSpaceStructureChange structure = { 0 };
 	ClusterSpaceReservationChange advance = { 0 };
 	PGAlignedBlock pages[2] = { 0 };
+	Page initial_pages[] = {pages[0].data, pages[1].data};
 	uint8 bytes[CLUSTER_SPACE_STRUCTURE_WAL_BYTES];
 	uint8 apply;
 	char name[40];
@@ -369,7 +370,7 @@ create_space(BaseCreate *create, uint32 start, BlockNumber blocks, ClusterSpaceI
 
 	structure.identity.action = CLUSTER_SPACE_WAL_CREATE;
 	structure.identity.nblocks = InvalidBlockNumber;
-	structure.identity.result_token = rf_page_mutation_token_initial(RF_PAGE_TOKEN_INITDB);
+	structure.identity.result_token = rf_page_mutation_token_initial(RF_PAGE_TOKEN_INITDB, initial_pages, lengthof(initial_pages));
 	if (structure.identity.result_token == 0)
 		base_refuse("cannot allocate original SPACE creation token");
 	identity->key.system_identifier = create->context->system_identifier;

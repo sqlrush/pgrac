@@ -87,6 +87,9 @@ cluster_space_reservation_apply(const ClusterSpaceReservationChange *change,
  * apply_mask bit0/bit1 identifies changed pages; output is untouched on refusal. */
 extern bool cluster_space_structure_wal_encode(const ClusterSpaceStructureChange *change,
 											   void *bytes, size_t length);
+/* Canonical bytes for an existing record or recovery receipt. */
+extern bool cluster_space_structure_wal_reencode(const ClusterSpaceStructureChange *change,
+											   void *bytes, size_t length);
 extern bool cluster_space_structure_wal_decode(const void *bytes, size_t length,
 											   ClusterSpaceStructureChange *out);
 extern ClusterSpaceIdentityTransition

@@ -256,6 +256,8 @@ static unsigned wal_records, clock_observations;
 static ClusterSpaceStructureChange logged_birth;
 static ClusterSpaceReservationChange logged_advance;
 
+#include "test_page_producer_allocate.h"
+
 SCN
 cluster_scn_current(void)
 {
