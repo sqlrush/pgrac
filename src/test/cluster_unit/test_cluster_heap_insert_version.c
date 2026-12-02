@@ -280,6 +280,9 @@ XLogCheckBufferNeedsBackup(Buffer buffer)
 	return false;
 }
 
+#define TEST_PAGE_CLOCK next_token
+#include "test_page_producer_clock.h"
+
 SCN
 cluster_scn_advance(void)
 {

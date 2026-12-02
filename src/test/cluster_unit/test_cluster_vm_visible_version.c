@@ -211,6 +211,9 @@ log_newpage_buffer(Buffer buffer, bool standard)
 	(void)standard;
 	abort(); /* Shared initialization has its own record, not a new FPI here. */
 }
+#define TEST_PAGE_CLOCK next_token
+#include "test_page_producer_clock.h"
+
 SCN
 cluster_scn_advance(void)
 {

@@ -873,6 +873,25 @@ cluster_scn_recovery_replay_observe(SCN scn)
 	cluster_scn_observe(scn);
 }
 
+/* A sealed replay peak is a publication prerequisite, unlike optional XACT observations. */
+bool
+cluster_scn_recovery_cover_peak(SCN peak)
+{
+	uint64 local = scn_local(peak);
+
+	if (peak == InvalidScn)
+		return true; /* An all-zero history has no clock requirement. */
+	/* Observe needs one tick beyond the peak, below the clock's hard stop. */
+	if (!SCN_NODE_ID_VALID(scn_node_id(peak)) || local == 0
+		|| local >= SCN_WRAP_PANIC_THRESHOLD - 1)
+		return false;
+
+	cluster_scn_recovery_replay_observe(peak);
+	/* Early recovery can skip observation or lack a readable local stamp. */
+	return cluster_enabled && cluster_scn_state != NULL
+		   && scn_local(cluster_scn_current()) >= local;
+}
+
 static bool
 cluster_scn_pending_commit_register_locked(SCN commit_scn)
 {

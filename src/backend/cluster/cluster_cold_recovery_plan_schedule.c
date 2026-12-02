@@ -7,8 +7,8 @@
  *	  record is ready when every applied component's chain predecessor has
  *	  been scheduled, and the CREATE or TRUNCATE that made its incarnation
  *	  the relation's SPACE identity.  Among the ready stream heads the
- *	  smallest (xl_scn, thread, owner incarnation, LSN) goes next; SCN only
- *	  breaks ties.  No ready head is a cycle, refused before any change.
+ *	  smallest (logical SCN, thread, owner incarnation, LSN) goes next.
+ *	  No ready head is a cycle, refused before any change.
  *
  * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
@@ -31,6 +31,7 @@
 #ifdef USE_PGRAC_CLUSTER
 
 #include "cluster/cluster_cold_recovery_plan_internal.h"
+#include "cluster/cluster_scn.h"
 
 /* Per-participant lists of replayable records, with a cursor each. */
 typedef struct ColdScheduleWork {
@@ -111,12 +112,15 @@ record_scheduled_kind(const ClusterColdPlanV1 *plan, uint32 record)
 			   || (stored->flags & COLD_RECORD_SPACE_STEP) != 0);
 }
 
-/* Deterministic candidate key: (xl_scn, thread, owner incarnation, LSN). */
+/* Compare logical time first, then canonical participant and stream LSN. */
 static bool
 record_key_less(const ColdRecord *left, const ColdRecord *right)
 {
-	if (left->scn != right->scn)
-		return left->scn < right->scn;
+	uint64 left_time = scn_local(left->scn);
+	uint64 right_time = scn_local(right->scn);
+
+	if (left_time != right_time)
+		return left_time < right_time;
 	if (left->participant != right->participant)
 		return left->participant < right->participant;
 	return left->read_rec_ptr < right->read_rec_ptr;

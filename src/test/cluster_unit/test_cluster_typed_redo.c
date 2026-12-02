@@ -393,6 +393,49 @@ UT_TEST(xlog_fpi_skips_without_read_or_release_and_applies_exact_image)
 		cluster_page_cold_redo_end_v1(&reader);
 	}
 }
+/* Exercise the native delta branch of the original buffer reader. */
+static XLogRedoAction
+read_at_watermark(SCN record_scn, SCN page_scn, XLogRecPtr page_lsn)
+{
+	Buffer buffer = InvalidBuffer;
+	XLogRedoAction action;
+
+	reset();
+	verdict.action = CLUSTER_COLD_REDO_NATIVE;
+	PageXLogRecPtrSet(((PageHeader)data.data)->pd_lsn, page_lsn);
+	((PageHeader)data.data)->pd_block_scn = page_scn;
+	cluster_recmerge_window_active = true;
+	cluster_recmerge_window_scn = record_scn;
+	action = XLogReadBufferForRedoExtended(&reader, 0, RBM_NORMAL, false, &buffer);
+	UT_ASSERT_EQ(buffer, 1);
+	UT_ASSERT_EQ(locks, 1);
+	UT_ASSERT_EQ(dirty, 0);
+	UnlockReleaseBuffer(buffer);
+	return action;
+}
+
+UT_TEST(older_foreign_record_is_already_covered)
+{
+	UT_ASSERT_EQ(read_at_watermark(scn_encode(1, 100), scn_encode(0, 500), 0x100), BLK_DONE);
+}
+
+UT_TEST(newer_record_redoes_foreign_page)
+{
+	UT_ASSERT_EQ(read_at_watermark(scn_encode(0, 500), scn_encode(1, 100), 0x300), BLK_NEEDS_REDO);
+}
+
+UT_TEST(equal_logical_times_respect_stream_boundaries)
+{
+	/* Equal foreign watermarks cover the version regardless of the unrelated page LSN. */
+	UT_ASSERT_EQ(read_at_watermark(scn_encode(1, 100), scn_encode(0, 100), 0x100), BLK_DONE);
+	UT_ASSERT_EQ(read_at_watermark(scn_encode(0, 100), scn_encode(1, 100), 0x100), BLK_DONE);
+	UT_ASSERT_EQ(read_at_watermark(scn_encode(1, 100), scn_encode(0, 100), 0x300), BLK_DONE);
+
+	/* The same stream can log several records at one SCN. This one ends at 0x200. */
+	UT_ASSERT_EQ(read_at_watermark(scn_encode(1, 100), scn_encode(1, 100), 0x100), BLK_NEEDS_REDO);
+	UT_ASSERT_EQ(read_at_watermark(scn_encode(1, 100), scn_encode(1, 100), 0x200), BLK_DONE);
+}
+
 UT_TEST(native_and_wrong_record_keep_their_original_boundaries)
 {
 	Buffer buffer;
@@ -420,7 +463,7 @@ int
 main(void)
 {
 	decoded = calloc(1, offsetof(DecodedXLogRecord, blocks) + sizeof(DecodedBkpBlock));
-	UT_PLAN(9);
+	UT_PLAN(12);
 	UT_RUN(skip_never_opens_storage_or_returns_buffer);
 	UT_RUN(apply_ignores_numeric_lsn_and_scn_and_stamps_under_lock);
 	UT_RUN(expected_token_incarnation_and_completion_must_match);
@@ -430,6 +473,9 @@ main(void)
 	UT_RUN(unformatted_delta_refuses_before_data_io);
 	UT_RUN(dirty_violations_are_reported_only_after_critical_section);
 	UT_RUN(xlog_fpi_skips_without_read_or_release_and_applies_exact_image);
+	UT_RUN(older_foreign_record_is_already_covered);
+	UT_RUN(newer_record_redoes_foreign_page);
+	UT_RUN(equal_logical_times_respect_stream_boundaries);
 	free(decoded);
 	UT_DONE();
 	return ut_failed_count ? 1 : 0;

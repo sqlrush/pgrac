@@ -149,7 +149,8 @@
  *	              replayed natively; another generation's native control
  *	              records (checkpoints, counters, standby) have no effect on
  *	              the founder, whose SCN is advanced past every record of
- *	              the plan.  Pass 2 starts only once every consumer it
+ *	              the plan and verified against its peak before publication.
+ *	              Pass 2 starts only once every consumer it
  *	              needs exists (cluster_cold_typed_ready_v1), including a
  *	              restartpoint owner that does not adopt own checkpoints
  *	              replayed inside it.  After pass 2 every fenced generation
@@ -3570,6 +3571,8 @@ cluster_typed_replay_publish(ClusterColdTypedReplay *rep, const ClusterColdRepla
 static void
 cluster_typed_replay_finish(ClusterColdTypedReplay *rep, const ClusterColdReplayResultV1 *result)
 {
+	SCN			peak = cluster_cold_plan_max_scn_v1(rep->typed->plan);
+
 	if (result->own_read != InvalidXLogRecPtr)
 	{
 		SpinLockAcquire(&XLogRecoveryCtl->info_lck);
@@ -3583,7 +3586,12 @@ cluster_typed_replay_finish(ClusterColdTypedReplay *rep, const ClusterColdReplay
 	 * below the plan's highest SCN; the founder's clock must pass them all
 	 * before any of its own commits, also for records not replayed here.
 	 */
-	cluster_scn_recovery_replay_observe((SCN) cluster_cold_plan_max_scn_v1(rep->typed->plan));
+	if (!cluster_scn_recovery_cover_peak(peak))
+		ereport(FATAL,
+				(errcode(ERRCODE_CLUSTER_MERGED_RECOVERY_BLOCKED),
+				 errmsg("cold recovery clock does not cover the sealed WAL peak"),
+				 errdetail("Peak origin %d, logical time " UINT64_FORMAT ".",
+						   scn_node_id(peak), scn_local(peak))));
 	if (*rep->fence_plan != NULL &&
 		!cluster_recovery_merge_fence_plan_revalidate_nowait(*rep->fence_plan))
 	{

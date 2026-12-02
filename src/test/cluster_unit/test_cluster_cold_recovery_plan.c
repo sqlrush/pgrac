@@ -29,6 +29,7 @@
 #include "postgres.h"
 
 #include "cluster/cluster_cold_recovery.h"
+#include "cluster/cluster_scn.h"
 
 #include "unit_test.h"
 
@@ -187,6 +188,39 @@ UT_TEST(test_enumeration_and_scn_ties_do_not_change_schedule)
 	UT_ASSERT_STR_EQ(sig_forward, sig_reverse);
 	destroy_plan(&plan_forward);
 	destroy_plan(&plan_reverse);
+}
+
+/* Two independent blocks leave both stream heads ready at the same time. */
+static void
+check_ready_order(SCN thread2_scn, SCN thread1_scn, const char *expected_order)
+{
+	ClusterColdParticipantV1 parts[] = { part(2, 12, 0x1000, 0x1000, 0x2000),
+										part(1, 11, 0x3000, 0x3000, 0x4000) };
+	ClusterColdComponentV1 first = delta(0, 100, 0, 1, 2);
+	ClusterColdComponentV1 second = delta(0, 100, 1, 3, 4);
+	ClusterColdPlanV1 *plan = make_plan(parts, 2);
+	ObserveTable table = { 0 };
+	ClusterColdDiagV1 diag;
+	char signature[128];
+
+	UT_ASSERT_EQ(feed(plan, 0, 0x1000, 0x2000, thread2_scn, 1, &first), CLUSTER_COLD_OK);
+	UT_ASSERT_EQ(feed(plan, 1, 0x3000, 0x4000, thread1_scn, 1, &second), CLUSTER_COLD_OK);
+	observe_set(&table, 100, 0, CLUSTER_COLD_DATA_PRESENT, ver(INC_I, 1));
+	observe_set(&table, 100, 1, CLUSTER_COLD_DATA_PRESENT, ver(INC_I, 3));
+	UT_ASSERT_EQ(cluster_cold_plan_seal_v1(plan, observe, &table, &diag), CLUSTER_COLD_OK);
+	schedule_signature(plan, parts, signature, sizeof(signature));
+	UT_ASSERT_STR_EQ(signature, expected_order);
+	destroy_plan(&plan);
+}
+
+UT_TEST(test_ready_heads_use_logical_time)
+{
+	check_ready_order(scn_encode(1, 100), scn_encode(0, 500), "t2@1000;t1@3000;");
+}
+
+UT_TEST(test_ready_heads_break_time_tie_by_canonical_participant)
+{
+	check_ready_order(scn_encode(0, 100), scn_encode(1, 100), "t1@3000;t2@1000;");
 }
 
 /* Opaque tokens: a numerically decreasing chain is still exact. */
@@ -945,13 +979,15 @@ UT_TEST(test_compact_plan_capacity)
 int
 main(void)
 {
-	UT_PLAN(32);
+	UT_PLAN(34);
 	UT_RUN(test_lower_lag_old_fpi_cannot_overwrite_newer_durable);
 	UT_RUN(test_data_behind_history_is_refused);
 	UT_RUN(test_a_b_c_exact_order_ignores_scn_and_lsn);
 	UT_RUN(test_interleaved_writers_follow_both_page_chains);
 	UT_RUN(test_enumeration_and_scn_ties_do_not_change_schedule);
 	UT_RUN(test_opaque_tokens_have_no_numeric_order);
+	UT_RUN(test_ready_heads_use_logical_time);
+	UT_RUN(test_ready_heads_break_time_tie_by_canonical_participant);
 	UT_RUN(test_missing_ancestor_refused_before_mutation);
 	UT_RUN(test_chain_gap_between_generations_refused);
 	UT_RUN(test_cycle_and_repeated_version_refused);
