@@ -284,6 +284,9 @@ log_newpage(RelFileLocator *locator, ForkNumber forknum, BlockNumber block, Page
 	PageSetLSN(page, 50);
 	return 50;
 }
+#define TEST_PAGE_CLOCK token
+#include "test_page_producer_clock.h"
+
 SCN
 cluster_scn_advance(void)
 {

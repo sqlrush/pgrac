@@ -5325,9 +5325,9 @@ test_cluster_quorum_decision: test_cluster_quorum_decision.c unit_test.h \
 # the inline encoding macros.  Runtime advance/observe paths (LWLock-
 # protected SCN counter) are TAP-tested in t/065_scn_encoding.pl.
 test_cluster_scn: test_cluster_scn.c unit_test.h \
-		$(CLUSTER_VERSION_O) $(CLUSTER_SCN_O) cluster_unit_port_stubs.o
+		$(CLUSTER_VERSION_O) $(CLUSTER_SCN_O) $(CLUSTER_PAGE_PRODUCER_O) cluster_unit_port_stubs.o
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< \
-		$(CLUSTER_VERSION_O) $(CLUSTER_SCN_O) cluster_unit_port_stubs.o -o $@
+		$(CLUSTER_VERSION_O) $(CLUSTER_SCN_O) $(CLUSTER_PAGE_PRODUCER_O) cluster_unit_port_stubs.o -o $@
 
 # spec-7.4 D1: test_cluster_scn_frontier links cluster_scn.o standalone
 # (same stub model as test_cluster_scn) and exercises the durable
@@ -12430,3 +12430,10 @@ clean-native-stop-census:
 TESTS += test_cluster_resource_x_acquire_stale
 all: test_cluster_resource_x_acquire_stale
 test_cluster_resource_x_acquire_stale: test_cluster_resource_x_acquire_stale.c test_cluster_resource_x_acquire_ingress.c test_cluster_resource_x_acquire_fixture.inc test_cluster_resource_x_acquire_candidate.inc cluster_unit_port_stubs.o
+
+# Rebuild the isolated consumers when their clock fixture changes.
+test_cluster_btree_build_version test_cluster_btree_leaf_version test_cluster_btree_structure_version \
+	test_cluster_generic_version test_cluster_heap_inplace_version test_cluster_heap_insert_version \
+	test_cluster_heap_maintenance_version test_cluster_heap_update_temp_lock test_cluster_r4_lock_order \
+	test_cluster_sequence_version test_cluster_space_cache test_cluster_space_copy_version \
+	test_cluster_vm_version test_cluster_vm_visible_version: test_page_producer_clock.h

@@ -177,6 +177,9 @@ BufferGetBlockNumber(Buffer buffer)
 	UT_ASSERT_EQ(buffer, 1);
 	return expected_info == XLOG_BTREE_META_CLEANUP ? 0 : 7;
 }
+#define TEST_PAGE_CLOCK next_token
+#include "test_page_producer_clock.h"
+
 SCN
 cluster_scn_advance(void)
 {

@@ -203,6 +203,9 @@ BufferGetBlockNumber(Buffer buffer)
 	Assert(buffer > 0 && buffer <= 6);
 	return blocks[buffer - 1];
 }
+#define TEST_PAGE_CLOCK token
+#include "test_page_producer_clock.h"
+
 SCN
 cluster_scn_advance(void)
 {

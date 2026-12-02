@@ -88,6 +88,7 @@ rf_page_producer_prepare_v1(const RfPageProducerComponentV1 *components, uint8 c
 							RfPageProducerBatchV1 *batch)
 {
 	RfPageProducerBatchV1 prepared;
+	SCN predecessor = InvalidScn;
 	uint64 token;
 	int i;
 	int j;
@@ -117,6 +118,8 @@ rf_page_producer_prepare_v1(const RfPageProducerComponentV1 *components, uint8 c
 			if (component->before_kind != RF_PAGE_STATE_ABSENT)
 				memcpy(entry->before.segment_incarnation, component->segment_incarnation, 16);
 			entry->before.mutation_token = (uint64)((PageHeader)component->page)->pd_block_scn;
+			if (scn_local(entry->before.mutation_token) > scn_local(predecessor))
+				predecessor = entry->before.mutation_token;
 			memcpy(entry->result_incarnation, component->segment_incarnation, 16);
 			prepared.ordinary_pages[i] = component->page;
 		} else if (component->page_class == RF_PAGE_CLASS_REBUILDABLE_FSM)
@@ -125,9 +128,18 @@ rf_page_producer_prepare_v1(const RfPageProducerComponentV1 *components, uint8 c
 			entry->result_kind = RF_PAGE_STATE_ROUTED;
 	}
 
-	/* This is deliberately after complete validation and before any stamp. */
+	/* A transferred page can be ahead of the local clock. Observe the
+	 * greatest predecessor once, after the whole batch has validated. */
+	if (scn_local(predecessor) == SCN_MAX_LOCAL)
+		return false;
+	if (SCN_VALID(predecessor) && scn_local(cluster_scn_current()) < scn_local(predecessor)) {
+		/* Observe advances past the predecessor; allocation needs one more tick. */
+		if (scn_local(predecessor) == SCN_MAX_LOCAL - 1)
+			return false;
+		rf_page_mutation_token_observe(predecessor);
+	}
 	token = rf_page_mutation_token_next();
-	if (token == 0)
+	if (scn_local(token) <= scn_local(predecessor))
 		return false;
 	prepared.result_token = token;
 	prepared.entry_count = component_count;

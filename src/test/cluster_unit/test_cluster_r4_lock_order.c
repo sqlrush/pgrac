@@ -2116,12 +2116,16 @@ cluster_wal_writer_ready(TimeLineID timeline pg_attribute_unused())
 	/* Native first-start INSTALL is outside this lock-order fixture. */
 	abort();
 }
+static SCN ut_prune_clock;
+#define TEST_PAGE_CLOCK ut_prune_clock
+#include "test_page_producer_clock.h"
+
 SCN
 cluster_scn_advance(void)
 {
 	UT_ASSERT(ut_prune_fixture_active && ut_hot_content_lock_held);
 	UT_ASSERT_EQ(CritSectionCount, 0);
-	return 101;
+	return ++ut_prune_clock;
 }
 void
 XLogRegisterPageVersionEdge(uint64 token, const RfPageVersionEdgeEntryV1 *edges, uint8 count)
@@ -6648,6 +6652,7 @@ ut_prune_begin(UtR4HotProductFixture *fixture, HeapHotSearchResult *hot, Relatio
 	ut_prune_recycled = false;
 	ut_prune_verdict_kind = CLUSTER_UNDO_VERDICT_COMMITTED_EXACT;
 	ut_prune_fixture_active = true;
+	ut_prune_clock = 100;
 	ut_prune_reclaimed = 0;
 	ut_prune_resolve_calls = 0;
 	ut_prune_member = true;

@@ -48,6 +48,8 @@
 #include "cluster/cluster_conf.h"		 /* CLUSTER_MAX_NODES */
 #include "cluster/cluster_ic_envelope.h" /* spec-2.9 D4:  ClusterICEnvelope + PGRAC_IC_MSG_BOC_BROADCAST */
 #include "cluster/cluster_ic_router.h" /* spec-2.9 D4: ClusterICFanoutResult */
+#include "access/xloginsert.h"
+#include "cluster/cluster_page_producer.h"
 #include "cluster/cluster_scn.h"
 #include "cluster/cluster_wal_thread.h"
 #include "utils/memutils.h"
@@ -175,6 +177,8 @@ elog_finish(int e pg_attribute_unused(), const char *f pg_attribute_unused(), ..
  *	→ cluster_scn_shmem_init body 执行 atomic init zero loop →
  *	cluster_scn_state 真指向 valid buffer → atomic ops 真生效.
  */
+static bool use_page_clocks;
+
 void *
 ShmemInitStruct(const char *name, Size size, bool *foundPtr)
 {
@@ -186,14 +190,17 @@ ShmemInitStruct(const char *name, Size size, bool *foundPtr)
 		uint64 force_align;
 		char data[16384]; /* generous;  spec-7.4 D1 grew the state past 8KB
 		                   * (durable frontier registry + remote cache) */
-	} scn_buf;
-	static bool scn_initialized = false;
+	} scn_buf[3];
+	static bool scn_initialized[3];
 
 	if (name != NULL && strcmp(name, "pgrac cluster scn") == 0) {
-		Assert(size <= sizeof(scn_buf.data)); /* catch shmem layout growth */
-		*foundPtr = scn_initialized;
-		scn_initialized = true; /* subsequent calls see found=true */
-		return scn_buf.data;
+		unsigned bank = use_page_clocks ? 1 + cluster_node_id : 0;
+
+		if (size > sizeof(scn_buf[bank].data))
+			abort();
+		*foundPtr = scn_initialized[bank];
+		scn_initialized[bank] = true;
+		return scn_buf[bank].data;
 	}
 
 	/* All other names:  retain spec-1.X stub behavior. */
@@ -1143,10 +1150,73 @@ UT_TEST(test_unadmitted_scn_does_not_create_initdb_authority)
 	UT_ASSERT(!cluster_scn_initdb_base_begin());
 }
 
+/* These page tests stop before WAL insertion. */
+void
+XLogRegisterPageVersionEdge(uint64 token, const RfPageVersionEdgeEntryV1 *entries, uint8 count)
+{
+	abort();
+}
+
+static void
+page_clock_component(RfPageProducerComponentV1 *entry, PGAlignedBlock *block, uint8 id, SCN before)
+{
+	PageHeader page = (PageHeader) block->data;
+
+	memset(block, 0, sizeof(*block));
+	page->pd_upper = BLCKSZ;
+	page->pd_block_scn = before;
+	memset(entry, 0, sizeof(*entry));
+	entry->component_ordinal = entry->block_id = id;
+	entry->before_kind = RF_PAGE_STATE_PRESENT;
+	entry->page_class = RF_PAGE_CLASS_ORDINARY;
+	entry->segment_incarnation[0] = 1;
+	entry->page = block->data;
+}
+
+UT_TEST(test_page_clock_covers_all_predecessors)
+{
+	PGAlignedBlock pages[2];
+	RfPageProducerComponentV1 entries[2];
+	RfPageProducerBatchV1 batch;
+
+	cluster_node_id = 0;
+	cluster_scn_shmem_init();
+	UT_ASSERT(scn_local(cluster_scn_current()) < 100);
+	page_clock_component(&entries[0], &pages[0], 0, scn_encode(1, 100));
+	page_clock_component(&entries[1], &pages[1], 1, scn_encode(2, 50));
+	UT_ASSERT(rf_page_producer_prepare_v1(entries, 2, &batch));
+	UT_ASSERT(rf_page_producer_stamp_v1(&batch));
+	UT_ASSERT_EQ(scn_node_id(batch.result_token), 0);
+	UT_ASSERT(scn_local(batch.result_token) > 100);
+	UT_ASSERT_EQ(((PageHeader) pages[0].data)->pd_block_scn, batch.result_token);
+	UT_ASSERT_EQ(((PageHeader) pages[1].data)->pd_block_scn, batch.result_token);
+}
+
+UT_TEST(test_page_clock_three_round_trips)
+{
+	PGAlignedBlock page;
+	RfPageProducerComponentV1 entry;
+	RfPageProducerBatchV1 batch;
+
+	page_clock_component(&entry, &page, 0, scn_encode(1, 100));
+	for (int handoff = 0; handoff < 6; handoff++) {
+		SCN before = ((PageHeader) page.data)->pd_block_scn;
+
+		cluster_node_id = handoff % 2;
+		cluster_scn_shmem_init();
+		UT_ASSERT(rf_page_producer_prepare_v1(&entry, 1, &batch));
+		UT_ASSERT(rf_page_producer_stamp_v1(&batch));
+		UT_ASSERT_EQ(scn_node_id(((PageHeader) page.data)->pd_block_scn), cluster_node_id);
+		UT_ASSERT(scn_time_cmp(((PageHeader) page.data)->pd_block_scn, before) > 0);
+	}
+	cluster_node_id = 0;
+	cluster_scn_shmem_init();
+}
+
 int
 main(void)
 {
-	UT_PLAN(50);
+	UT_PLAN(52);
 	UT_RUN(test_unadmitted_scn_does_not_create_initdb_authority);
 
 	/* Stage 1.4 stub (5) */
@@ -1232,6 +1302,9 @@ main(void)
 	UT_RUN(test_spec212_single_observe_real_behavior);
 	UT_RUN(test_spec212_max_gap_update_ascending_remote_scn);
 
+	use_page_clocks = true;
+	UT_RUN(test_page_clock_covers_all_predecessors);
+	UT_RUN(test_page_clock_three_round_trips);
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;
 }
