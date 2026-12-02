@@ -2063,7 +2063,7 @@ _bt_split(Relation rel, Relation heaprel, BTScanInsert itup_key, Buffer buf,
 	 * updated version of the page.  We need this because XLogInsert will
 	 * examine the LSN and possibly dump it in a page image.
 	 */
-	PageSetLSN(leftpage, PageGetLSN(origpage));
+	PageCopyLSN(leftpage, origpage);
 
 	/*
 	 * Determine page offset number of existing overlapped-with-orignewitem

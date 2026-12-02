@@ -499,7 +499,7 @@ SIMPLE_TESTS := $(filter-out test_cluster_vm_visible_version,$(SIMPLE_TESTS))
 SIMPLE_TESTS := $(filter-out test_cluster_btree_build_version,$(SIMPLE_TESTS))
 TESTS += test_cluster_space_extend
 SIMPLE_TESTS := $(filter-out test_cluster_btree_leaf_version test_cluster_btree_handoff_wal,$(SIMPLE_TESTS))
-TESTS += test_cluster_btree_structure_version
+TESTS += test_cluster_btree_structure_version test_cluster_btree_split_handoff_wal
 TESTS += test_cluster_btree_hw_restart
 TESTS += test_cluster_btree_hw_paths
 TESTS += test_cluster_sequence_version test_cluster_sequence_ddl
@@ -1886,7 +1886,9 @@ test_cluster_btree_structure_insert.inc: $(top_srcdir)/src/backend/access/nbtree
 	     END { if (found != 1) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
-test_cluster_btree_structure_version: test_cluster_btree_structure_version.c unit_test.h \
+test_cluster_btree_split_handoff_wal: test_cluster_btree_structure_version.c test_page_producer_clock.h test_page_producer_allocate.h
+
+test_cluster_btree_structure_version test_cluster_btree_split_handoff_wal: %: %.c unit_test.h \
 		test_cluster_btree_hw_needed.inc \
 		test_cluster_btree_structure_helpers.inc test_cluster_btree_structure_alloc.inc \
 		test_cluster_btree_structure_root.inc \
@@ -1896,11 +1898,11 @@ test_cluster_btree_structure_version: test_cluster_btree_structure_version.c uni
 		test_cluster_space_bufpage_product.o test_cluster_space_producer_product.o \
 		test_cluster_space_storage_product.o test_cluster_inplace_itemptr_product.o \
 		$(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PORT_LIBS)
-	$(CC) $(CFLAGS) $(CPPFLAGS) $< test_cluster_space_bufpage_product.o \
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(HANDOFF_WAL_OBJS) test_cluster_space_bufpage_product.o \
 		test_cluster_space_producer_product.o test_cluster_space_storage_product.o \
 		test_cluster_inplace_itemptr_product.o \
 		$(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PORT_LIBS) \
-		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) -o $@
+		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(HANDOFF_WAL_LIBS) -o $@
 
 test_cluster_btree_hw_paths: test_cluster_btree_hw_paths.c test_cluster_btree_structure_version.c \
 		test_cluster_btree_hw_insert_paths.inc test_cluster_btree_hw_search_paths.inc \
@@ -1979,9 +1981,17 @@ test_cluster_btree_leaf_dedup_helpers.inc: $(top_srcdir)/src/backend/access/nbtr
 	mv $@.tmp $@
 
 HANDOFF_WAL_SUPPORT = test_handoff_wal.o test_cluster_vm_redo_reader.o
-test_cluster_heap_handoff_wal test_cluster_btree_handoff_wal: HANDOFF_WAL_OBJS = $(HANDOFF_WAL_SUPPORT)
-test_cluster_heap_handoff_wal test_cluster_btree_handoff_wal: HANDOFF_WAL_LIBS = $(LDFLAGS) $(filter -llz4 -lzstd,$(LIBS))
-test_cluster_heap_handoff_wal test_cluster_btree_handoff_wal: $(HANDOFF_WAL_SUPPORT)
+test_cluster_heap_handoff_wal test_cluster_btree_handoff_wal test_cluster_btree_split_handoff_wal: HANDOFF_WAL_OBJS = $(HANDOFF_WAL_SUPPORT)
+test_cluster_heap_handoff_wal test_cluster_btree_handoff_wal test_cluster_btree_split_handoff_wal: HANDOFF_WAL_LIBS = $(LDFLAGS) $(filter -llz4 -lzstd,$(LIBS))
+test_cluster_heap_handoff_wal test_cluster_btree_handoff_wal test_cluster_btree_split_handoff_wal: $(HANDOFF_WAL_SUPPORT)
+
+test_cluster_heap_handoff_wal: test_handoff_atomic_lsn.inc
+test_handoff_atomic_lsn.inc: $(top_srcdir)/src/backend/storage/buffer/bufmgr.c Makefile
+	awk '/^BufferGetLSNAtomic\(/ {print "XLogRecPtr"; emit=1; seen++} \
+	     /^BufferReadLSNAtomic\(/ {print "static inline XLogRecPtr"; emit=1} \
+	     /^BufferCopyLSNAtomic\(/ {print "void"; emit=1} \
+	     emit {print} /^}/ {emit=0} END {if (seen != 1) exit 1}' $< > $@.tmp
+	mv $@.tmp $@
 
 test_cluster_btree_handoff_wal: test_cluster_btree_leaf_version.c
 
@@ -2260,7 +2270,7 @@ test_cluster_heap_lock_vm_needed.inc: $(top_srcdir)/src/backend/access/heap/heap
 
 test_cluster_heap_insert_version test_cluster_heap_handoff_wal: test_cluster_heap_lock_vm_needed.inc
 
-test_cluster_heap_handoff_wal test_cluster_btree_handoff_wal: test_handoff_wal.h \
+test_cluster_heap_handoff_wal test_cluster_btree_handoff_wal test_cluster_btree_split_handoff_wal: test_handoff_wal.h \
 		test_page_producer_clock.h test_page_producer_allocate.h $(top_srcdir)/src/include/utils/rel.h
 
 test_cluster_heap_lock_capture.inc: $(top_srcdir)/src/backend/access/heap/heapam.c Makefile
@@ -2460,8 +2470,9 @@ test_cluster_space_census_mutation.inc: $(top_srcdir)/src/backend/access/heap/he
 	mv $@.tmp $@
 
 test_cluster_space_fsm_hint.inc: $(top_srcdir)/src/backend/access/transam/xloginsert.c Makefile
-	awk '/^XLogSaveBufferForHint\(/ { print "XLogRecPtr"; emit=1; found++ } \
-	     emit { print } /^}/ { emit=0 } END { if (found != 1) exit 1 }' $< > $@.tmp
+	awk '/^XLogPageLSNForFullPageWrite\(/ { print "static inline XLogRecPtr"; emit=1; found++ } \
+	     /^XLogSaveBufferForHint\(/ { print "XLogRecPtr"; emit=1; found++ } \
+	     emit { print } /^}/ { emit=0 } END { if (found != 2) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
 test_cluster_space_fsm_truncate.inc: $(top_srcdir)/src/backend/storage/freespace/freespace.c Makefile
@@ -5074,7 +5085,7 @@ clean distclean maintainer-clean:
 		test_cluster_heap_freeze_body.inc test_cluster_heap_freeze_helpers.inc test_cluster_heap_vacuum_version.inc
 	rm -f test_cluster_space_cache_insert.inc test_cluster_space_cache_delete.inc test_cluster_space_cache_allocation.inc test_cluster_space_cache_update.inc
 	rm -f test_cluster_space_hint_owners.inc test_cluster_space_census_types.inc test_cluster_space_census_mutation.inc test_cluster_space_cleanout_product.o
-	rm -f test_cluster_space_fsm_hint.inc
+	rm -f test_cluster_space_fsm_hint.inc test_handoff_atomic_lsn.inc
 	rm -f test_cluster_space_fsm_truncate.inc test_cluster_space_fsm_product.o
 	rm -f test_cluster_space_xmax_hint.inc
 	rm -f test_cluster_page_dependency_base.o

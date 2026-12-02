@@ -309,6 +309,7 @@ MarkBufferDirty(Buffer buffer)
 	UT_ASSERT(locked[buffer - 1] && CritSectionCount == 1);
 	dirties |= 1U << (buffer - 1);
 }
+#ifndef TEST_ASSEMBLED_WAL
 void
 XLogBeginInsert(void)
 {
@@ -356,6 +357,7 @@ XLogInsert(RmgrId rmgr, uint8 info)
 	wal_count++;
 	return 0x9000;
 }
+#endif
 BTCycleId
 _bt_vacuum_cycleid(Relation rel)
 {

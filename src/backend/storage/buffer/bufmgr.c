@@ -12944,36 +12944,49 @@ BufferIsPermanent(Buffer buffer)
 }
 
 /*
- * BufferGetLSNAtomic
- *		Retrieves the LSN of the buffer atomically using a buffer header lock.
- *		This is necessary for some callers who may not have an exclusive lock
- *		on the buffer.
+ * Shared hint writers can stamp a page with a new WAL coordinate while other
+ * writers hold a shared content lock.  Sample its LSN and (if requested)
+ * its origin together under the same buffer header lock as the stamp.
  */
+static inline XLogRecPtr
+BufferReadLSNAtomic(Buffer buffer, Page copy)
+{
+	Page		page = BufferGetPage(buffer);
+	BufferDesc *bufHdr = NULL;
+	XLogRecPtr	lsn;
+	uint32		buf_state = 0;
+
+	if (XLogHintBitIsNeeded() && !BufferIsLocal(buffer))
+	{
+		Assert(BufferIsValid(buffer));
+		Assert(BufferIsPinned(buffer));
+		bufHdr = GetBufferDescriptor(buffer - 1);
+		buf_state = LockBufHdr(bufHdr);
+	}
+
+	lsn = PageGetLSN(page);
+	if (copy != NULL)
+		PageCopyLSN(copy, page);
+
+	if (bufHdr != NULL)
+		UnlockBufHdr(bufHdr, buf_state);
+	return lsn;
+}
+
 XLogRecPtr
 BufferGetLSNAtomic(Buffer buffer)
 {
-	char	   *page = BufferGetPage(buffer);
-	BufferDesc *bufHdr;
-	XLogRecPtr	lsn;
-	uint32		buf_state;
-
-	/*
-	 * If we don't need locking for correctness, fastpath out.
-	 */
-	if (!XLogHintBitIsNeeded() || BufferIsLocal(buffer))
-		return PageGetLSN(page);
-
-	/* Make sure we've got a real buffer, and that we hold a pin on it. */
-	Assert(BufferIsValid(buffer));
-	Assert(BufferIsPinned(buffer));
-
-	bufHdr = GetBufferDescriptor(buffer - 1);
-	buf_state = LockBufHdr(bufHdr);
-	lsn = PageGetLSN(page);
-	UnlockBufHdr(bufHdr, buf_state);
-
-	return lsn;
+	return BufferReadLSNAtomic(buffer, NULL);
 }
+
+#ifdef USE_PGRAC_CLUSTER
+void
+BufferCopyLSNAtomic(Buffer buffer, Page copy)
+{
+	Assert(copy != NULL);
+	(void) BufferReadLSNAtomic(buffer, copy);
+}
+#endif
 
 /* ---------------------------------------------------------------------
  *		DropRelationBuffers
