@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "cluster/cluster_scn.h"
 #include "unit_test.h"
 UT_DEFINE_GLOBALS();
 
@@ -485,6 +486,28 @@ reused_link_inode_does_not_restore_original_link(void)
 	side_route_case(14, 3);
 }
 
+static void
+checkpoint_high_water_uses_logical_time(void)
+{
+	SCN older = scn_encode(2, 100);
+	SCN newer = scn_encode(1, 500);
+
+	UT_ASSERT_EQ(creation_checkpoint_high_water(InvalidScn, newer), newer);
+	UT_ASSERT_EQ(creation_checkpoint_high_water(older, newer), newer);
+	UT_ASSERT_EQ(creation_checkpoint_high_water(newer, older), newer);
+	UT_ASSERT_EQ(creation_checkpoint_high_water(newer, InvalidScn), newer);
+}
+
+static void
+checkpoint_high_water_retains_first_stamp_on_tie(void)
+{
+	SCN first = scn_encode(1, 500);
+	SCN second = scn_encode(2, 500);
+
+	UT_ASSERT_EQ(creation_checkpoint_high_water(first, second), first);
+	UT_ASSERT_EQ(creation_checkpoint_high_water(second, first), second);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -535,7 +558,9 @@ main(int argc, char **argv)
 			pause();
 	}
 	strlcpy(executable, argv[0], sizeof(executable));
-	UT_PLAN(10);
+	UT_PLAN(12);
+	UT_RUN(checkpoint_high_water_uses_logical_time);
+	UT_RUN(checkpoint_high_water_retains_first_stamp_on_tie);
 	UT_RUN(storage_contract_is_original_unverified_and_rechecked);
 	UT_RUN(side_routes_retain_actual_original_directories);
 	UT_RUN(side_routes_reject_unqualified_inputs_before_moving);
