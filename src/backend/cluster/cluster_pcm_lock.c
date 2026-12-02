@@ -28602,6 +28602,21 @@ pcm_resource_x_legacy_ack_predecessor_locked(struct GrdEntry *entry,
 		? RESOURCE_X_APPLY_APPLIED : pcm_predecessor_refusal(trace, "04b", RESOURCE_X_APPLY_RECOVERY_BLOCKED);
 }
 
+/* A completion carrying an image must describe the bytes witnessed by
+ * the selected source. A non-source holder has no page proof to compare. */
+static bool
+pcm_source_completion_matches_page(const ResourceXDecodedFrame *receipt,
+								   const ResourceXDecodedAcquireWitness *witness)
+{
+	const ResourceXDecodedAcquireCompletion *completion = &receipt->body.acquire_completion;
+
+	return completion->decision.source_node != cluster_node_id
+		|| receipt->common.outcome == RESOURCE_X_OUTCOME_QUIET_NO_IMAGE
+		|| (witness->has_source_proof
+			&& completion->page_scn == witness->original_proof.page_scn_lsn
+			&& completion->page_crc32c == witness->original_proof.page_checksum);
+}
+
 /* Complete-A sources use their typed receipt, not the legacy pair decoder.
  * A PI-only body is capacity, not transport. Its original physical ACK must
  * still finish before a new REQUEST. No old responsibility is retired here. */
@@ -28619,7 +28634,8 @@ pcm_resource_x_acquire_predecessor_locked(struct GrdEntry *entry,
 	uint8 bytes[RESOURCE_X_DECISION_V4_BYTES];
 	uint16 length;
 
-	if (state == NULL) return pcm_predecessor_refusal(trace, "01", RESOURCE_X_APPLY_RECOVERY_BLOCKED);
+	if (state == NULL || !pcm_resource_x_settlement_retry_decode_locked(entry, state, &receipt))
+		return pcm_predecessor_refusal(trace, "01", RESOURCE_X_APPLY_RECOVERY_BLOCKED);
 	if (state->holder_coverage_forward.valid != 0) {
 		if (!pcm_resource_x_s_source_coverage_valid(entry, state, &block))
 			return pcm_predecessor_refusal(trace, "02", RESOURCE_X_APPLY_RECOVERY_BLOCKED);
@@ -28675,6 +28691,12 @@ pcm_resource_x_acquire_predecessor_locked(struct GrdEntry *entry,
 		if (!cluster_resource_x_wire_encode(RESOURCE_X_MSG_BLOCK_TO_N, &frame, bytes, sizeof(bytes), &length, &reject)
 			|| !cluster_resource_x_wire_decode(RESOURCE_X_MSG_BLOCK_TO_N, bytes, length, &block, &reject))
 			return pcm_predecessor_refusal(trace, "12", RESOURCE_X_APPLY_RECOVERY_BLOCKED);
+		if (state->settlement_retry.pending
+			&& (!receipt.has_acquire_decision
+				|| !pcm_resource_x_read_source_block(&receipt, &frame)
+				|| !pcm_resource_x_s_source_settlement_block_matches(state, &frame)
+				|| !pcm_source_completion_matches_page(&receipt, &witness)))
+			return pcm_predecessor_refusal(trace, "16.settlement", RESOURCE_X_APPLY_RECOVERY_BLOCKED);
 	}
 	pcm_predecessor_decoded(trace, &block);
 	if (block.common.resource_formation != formation || block.common.master_session_incarnation != session
@@ -28716,12 +28738,6 @@ pcm_resource_x_acquire_predecessor_locked(struct GrdEntry *entry,
 
 		if (!pcm_local_pi_snapshot_locked(entry, &local) || local.first.record_start != 0)
 			return pcm_predecessor_refusal(trace, "16.wal", RESOURCE_X_APPLY_RECOVERY_BLOCKED);
-		if (state->settlement_retry.pending || state->settlement_retry.running) {
-			if (!pcm_resource_x_settlement_retry_decode_locked(entry, state, &receipt)
-				|| !pcm_resource_x_read_source_block(&receipt, &frame)
-				|| !pcm_resource_x_s_source_settlement_block_matches(state, &frame))
-				return pcm_predecessor_refusal(trace, "16.settlement", RESOURCE_X_APPLY_RECOVERY_BLOCKED);
-		}
 		return pcm_resource_x_s_source_domain_observed(entry, state, &block, master, trace, "16.domain");
 	}
 	if (state->pi_carrier.pi_refs != 1)
@@ -30670,9 +30686,7 @@ cluster_pcm_lock_resource_x_acquire_read_source_settlement_exact(
 	if (!pcm_resource_x_s_source_settlement_block_matches(state, &block)
 		|| !cluster_resource_x_wire_decode(RESOURCE_X_MSG_BLOCKED_TO_N, state->holder_status.payload,
 			state->holder_status.payload_bytes, &proof, &reject)
-		|| (source && request.common.outcome != RESOURCE_X_OUTCOME_QUIET_NO_IMAGE
-			&& (request.body.acquire_completion.page_scn != proof.body.acquire_witness.original_proof.page_scn_lsn
-				|| request.body.acquire_completion.page_crc32c != proof.body.acquire_witness.original_proof.page_checksum))) {
+		|| !pcm_source_completion_matches_page(&request, &proof.body.acquire_witness)) {
 		result = RESOURCE_X_APPLY_STALE; goto done;
 	}
 	if ((request.common.target_mode == PCM_STATE_X

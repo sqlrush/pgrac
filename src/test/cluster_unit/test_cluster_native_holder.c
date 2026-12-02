@@ -1617,6 +1617,86 @@ undo_observe(const HolderFixture *f, uint64 formation, uint64 session, uint64 bu
 	return action;
 }
 
+typedef enum CleanPredecessorReceipt
+{
+	CLEAN_RECEIPT_ABSENT,
+	CLEAN_RECEIPT_PENDING,
+	CLEAN_RECEIPT_BAD_GENERATION,
+	CLEAN_RECEIPT_BAD_SCN,
+	CLEAN_RECEIPT_BAD_CHECKSUM
+} CleanPredecessorReceipt;
+
+static void
+check_clean_share_predecessor(CleanPredecessorReceipt cut, ResourceXBootstrapRoundAction expected)
+{
+	HolderFixture f;
+	ResourceXDecodedFrame receipt, dispatch;
+	ResourceXCallerWitness caller = {0};
+	ClusterPcmResourceXSettlementRetry *retry;
+	ResourceXWireReject reject;
+	uint16 length;
+	bool ready = holder_start_mode(&f, PCM_STATE_S);
+
+	UT_ASSERT(ready);
+	if (!ready) return;
+	HOLDER_EQ(holder_capture(&f), RESOURCE_X_APPLY_APPLIED);
+	HOLDER_EQ(holder_finish(&f), RESOURCE_X_APPLY_APPLIED);
+	HOLDER_EQ(cluster_pcm_lock_resource_x_source_drain_complete_exact(&f.work,
+		RESOURCE_X_APPLY_APPLIED), RESOURCE_X_APPLY_APPLIED);
+	retry = &f.master.state->settlement_retry;
+	if (cut == CLEAN_RECEIPT_BAD_GENERATION)
+		retry->generation = UINT64_MAX;
+	else if (cut != CLEAN_RECEIPT_ABSENT)
+	{
+		UT_ASSERT(holder_control_settlement(&f, &receipt, RESOURCE_X_OUTCOME_OK));
+		HOLDER_EQ(cluster_pcm_lock_resource_x_acquire_read_source_settlement_exact(&receipt, 0, 61),
+				  RESOURCE_X_APPLY_LOCAL_WAIT);
+		UT_ASSERT_EQ(retry->pending, 1);
+		if (cut == CLEAN_RECEIPT_BAD_SCN || cut == CLEAN_RECEIPT_BAD_CHECKSUM)
+		{
+			UT_ASSERT(cluster_resource_x_wire_decode(RESOURCE_X_MSG_BLOCK_TO_N, retry->payload,
+				RESOURCE_X_SOURCE_COMPLETE_V11_BYTES, &receipt, &reject));
+			if (cut == CLEAN_RECEIPT_BAD_SCN)
+				receipt.body.acquire_completion.page_scn++;
+			else
+				receipt.body.acquire_completion.page_crc32c ^= 1;
+			UT_ASSERT(cluster_resource_x_wire_encode(RESOURCE_X_MSG_BLOCK_TO_N, &receipt,
+				retry->payload, sizeof(retry->payload), &length, &reject));
+			UT_ASSERT_EQ(length, RESOURCE_X_SOURCE_COMPLETE_V11_BYTES);
+		}
+	}
+	holder_send_control(&f, false, true);
+	holder_send_control(&f, true, true);
+	UT_ASSERT_EQ(undo_observe(&f, f.block.common.resource_formation,
+		f.block.common.master_session_incarnation, 5000000, &caller, &dispatch), expected);
+	UT_ASSERT_EQ(dispatch.kind, 0);
+}
+
+UT_TEST(test_clean_share_empty_retry_waits)
+{
+	check_clean_share_predecessor(CLEAN_RECEIPT_ABSENT, RESOURCE_X_BOOTSTRAP_ROUND_PREDECESSOR_WAIT);
+}
+
+UT_TEST(test_clean_share_matching_pending_receipt_waits)
+{
+	check_clean_share_predecessor(CLEAN_RECEIPT_PENDING, RESOURCE_X_BOOTSTRAP_ROUND_PREDECESSOR_WAIT);
+}
+
+UT_TEST(test_clean_share_invalid_retry_is_refused)
+{
+	check_clean_share_predecessor(CLEAN_RECEIPT_BAD_GENERATION, RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED);
+}
+
+UT_TEST(test_clean_share_pending_wrong_page_scn_is_refused)
+{
+	check_clean_share_predecessor(CLEAN_RECEIPT_BAD_SCN, RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED);
+}
+
+UT_TEST(test_clean_share_pending_wrong_page_crc_is_refused)
+{
+	check_clean_share_predecessor(CLEAN_RECEIPT_BAD_CHECKSUM, RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED);
+}
+
 UT_TEST(test_clean_share_pair_precedes_local_request)
 {
 	HolderFixture f;
@@ -1858,8 +1938,13 @@ int holder_clean_fixture_main(void)
 int main(void)
 #endif
 {
-	UT_PLAN(57);
+	UT_PLAN(62);
 	UT_RUN(test_frozen_resident_round_requires_unissued_base_and_empty_head);
+	UT_RUN(test_clean_share_empty_retry_waits);
+	UT_RUN(test_clean_share_matching_pending_receipt_waits);
+	UT_RUN(test_clean_share_invalid_retry_is_refused);
+	UT_RUN(test_clean_share_pending_wrong_page_scn_is_refused);
+	UT_RUN(test_clean_share_pending_wrong_page_crc_is_refused);
 	UT_RUN(test_clean_share_pair_precedes_local_request);
 	UT_RUN(test_undo_master_pending_full_pair);
 	UT_RUN(test_undo_master_published_full_pair);
