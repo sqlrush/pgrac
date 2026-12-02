@@ -1886,6 +1886,10 @@ wb_server_finish(const void *reply)
 	uint64 revision = wb_notice->revision;
 	uint32 version = wb_notice->version;
 	bool released = false;
+
+	/* Only a remote notice may retire through the reply channel. */
+	if (version != 1 && version != 2)
+		return;
 	cluster_thread_recovery_fabric_plan_destroy_v1(&wb_notice->plan);
 	cluster_wal_inputs_release_v1(&wb_notice->inputs);
 	pfree(wb_notice);
@@ -1987,7 +1991,7 @@ wb_source_tick(void)
 	TimestampTz started, now;
 	bool restart = false;
 	bool queued, claimed = false;
-	bool resume_source = false;
+	bool resume_source = false, yielded = false;
 	uint64 wait_started, last_sample;
 	uint64 tick_us = cluster_storage_quorum_now_us();
 	bool trace_defer, trace_coverage;
@@ -2074,8 +2078,8 @@ wb_source_tick(void)
 		SpinLockAcquire(&wb_shared->lock);
 		wb_shared->source_yielded_us = tick_us;
 		SpinLockRelease(&wb_shared->lock);
-		wb_server_finish(NULL);
-		return true;
+		yielded = true;
+		goto done;
 	}
 	if (wb_notice->inputs == NULL) {
 		branch = "inputs_begin";
@@ -2151,6 +2155,10 @@ done:
 	if (restart)
 		goto deferred;
 	cluster_pcm_lock_resource_x_source_drain_content_released();
+	if (yielded) {
+		cluster_lmon_wakeup();
+		return true;
+	}
 	if (cluster_trace_tx_identity) {
 		now = GetCurrentTimestamp();
 		elog(LOG, "PGRAC_SOURCE_COVERAGE phase=END node=%d requester=%d sequence=" UINT64_FORMAT
@@ -2206,20 +2214,16 @@ deferred:
 	return true;
 }
 
+static bool wb_process_remote_notice(void);
+
 bool
 cluster_pi_writeback_bgwriter_tick_v1(void)
 {
-	ClusterPiWritebackMessageV1 request, reply;
-	ClusterPiWritebackMessageV2 request_v2, reply_v2;
-	const ClusterWalSourceRef *peer;
-	ClusterWalSourceRef acknowledged_native = { 0 };
-	ClusterWalSourceRef sources[CLUSTER_WAL_INPUTS_MAX];
-	const RfPageOnlinePlanV1 *page;
-	uint64 revision, records, epoch;
-	uint32 count, version, request_count;
-	bool queued, v2;
-	ClusterControlRootResult result;
-	RfPageProofDetailV1 detail;
+	ClusterPiWritebackMessageV1 request;
+	ClusterPiWritebackMessageV2 request_v2;
+	uint64 revision;
+	uint32 version;
+	bool queued;
 	cluster_pi_writeback_bgwriter_quiesced_v1();
 	if (MyBackendType != B_BG_WRITER || wb_shared == NULL || !wb_background() || !cluster_enabled
 		|| !cluster_shared_config || !cluster_normal_stop_continuation_allowed())
@@ -2232,11 +2236,13 @@ cluster_pi_writeback_bgwriter_tick_v1(void)
 	if (cluster_normal_stop_requested()) {
 		bool cancel_unstarted = false;
 		SpinLockAcquire(&wb_shared->lock);
-		if (wb_shared->inbound_state == WB_QUEUED && wb_shared->inbound_pid == 0
+		if ((wb_shared->inbound_version == 1 || wb_shared->inbound_version == 2)
+			&& wb_shared->inbound_state == WB_QUEUED && wb_shared->inbound_pid == 0
 			&& !wb_shared->physical_started && !wb_shared->reply_pending) {
 			wb_shared->inbound_state = WB_EMPTY;
 			cancel_unstarted = true;
-		} else if (wb_notice != NULL && wb_shared->inbound_state == WB_RUNNING
+		} else if (wb_notice != NULL && (wb_notice->version == 1 || wb_notice->version == 2)
+			&& wb_shared->inbound_state == WB_RUNNING
 			&& wb_shared->inbound_pid == MyProcPid && !wb_shared->physical_started
 			&& wb_shared->inbound_revision == wb_notice->revision
 			&& wb_shared->inbound_version == wb_notice->version)
@@ -2256,8 +2262,13 @@ cluster_pi_writeback_bgwriter_tick_v1(void)
 		wb_shared->bgwriter_procno = MyProc->pgprocno;
 		wb_shared->bgwriter_pid = MyProcPid;
 	}
-	queued = wb_shared->inbound_state == WB_QUEUED;
 	version = wb_shared->inbound_version;
+	if (version == WB_LOCAL_SOURCE &&
+		(wb_shared->inbound_state == WB_QUEUED || wb_shared->inbound_state == WB_RUNNING)) {
+		SpinLockRelease(&wb_shared->lock);
+		return wb_source_tick();
+	}
+	queued = (version == 1 || version == 2) && wb_shared->inbound_state == WB_QUEUED;
 	if (version == 2)
 		request_v2 = wb_shared->inbound_v2;
 	else
@@ -2296,7 +2307,24 @@ cluster_pi_writeback_bgwriter_tick_v1(void)
 		wb_server_finish(NULL);
 		return true;
 	}
-	v2 = wb_notice->version == 2;
+	return wb_process_remote_notice();
+}
+
+static bool
+wb_process_remote_notice(void)
+{
+	ClusterPiWritebackMessageV1 request, reply;
+	ClusterPiWritebackMessageV2 request_v2, reply_v2;
+	const ClusterWalSourceRef *peer;
+	ClusterWalSourceRef acknowledged_native = { 0 };
+	ClusterWalSourceRef sources[CLUSTER_WAL_INPUTS_MAX];
+	const RfPageOnlinePlanV1 *page;
+	uint64 records, epoch;
+	uint32 count, request_count;
+	bool v2 = wb_notice->version == 2;
+	ClusterControlRootResult result;
+	RfPageProofDetailV1 detail;
+
 	if (v2 && wb_notice->request_v2.facts[0].kind == CLUSTER_PI_WRITEBACK_STRUCTURE_OFFER_V2) {
 		/* Responsibility transfer needs no WAL read pin. Every eventual
 		 * page retirement still builds and verifies its own sealed plan. */
@@ -3145,7 +3173,7 @@ cluster_pi_writeback_lmon_tick_v1(void)
 		SpinLockAcquire(&wb_shared->lock);
 		if (wb_shared->inbound_state == WB_QUEUED && wb_shared->inbound_pid == 0
 			&& !wb_shared->physical_started && !wb_shared->reply_pending
-			&& wb_shared->inbound_version != WB_LOCAL_SOURCE) {
+			&& (wb_shared->inbound_version == 1 || wb_shared->inbound_version == 2)) {
 			wb_shared->inbound_state = WB_EMPTY;
 			wb_shared->reply_pending = false;
 			wb_shared->physical_started = false;

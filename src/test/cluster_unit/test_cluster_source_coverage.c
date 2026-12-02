@@ -185,7 +185,17 @@ static void coverage_destroy(ClusterThreadRecoveryFabricPlanV1 **);
 #define cluster_thread_recovery_fabric_plan_destroy_v1 coverage_destroy
 #include "storage/checksum.h"
 #include "test_cluster_source_coverage_space.inc"
+/* Schedule the LMS enqueue at the stop probe immediately after the local scan. */
+static bool (*coverage_stop_probe)(void);
+static bool coverage_remote_unexpected(void) { UT_ASSERT(false); return false; }
+#define cluster_normal_stop_requested() (coverage_stop_probe && coverage_stop_probe())
+#define wb_process_remote_notice() coverage_remote_unexpected()
+#define wb_current(...) coverage_remote_unexpected()
+#define wb_request_current_v2(...) coverage_remote_unexpected()
+#define wb_cleanup_register() ((void)0)
+#define cluster_pi_writeback_bgwriter_quiesced_v1() ((void)0)
 #include "test_cluster_source_coverage_job.inc"
+#undef cluster_normal_stop_requested
 #undef cluster_thread_recovery_fabric_plan_destroy_v1
 #undef cluster_thread_recovery_fabric_page_plan_v1
 #undef cluster_storage_quorum_now_us
@@ -1083,9 +1093,57 @@ UT_TEST(test_space_reservation_forward_covers_old_PI_and_actual_holder_bytes)
 		cluster_trace_tx_identity = false; coverage_end(&f); coverage_space = false;
 	}
 }
+static ResourceXSourceDrainWork *interleaved_work;
+static bool stop_after_enqueue;
+
+static bool
+enqueue_after_local_scan(void)
+{
+	coverage_stop_probe = NULL;
+	MyBackendType = B_LMS;
+	UT_ASSERT_EQ(wb_shared->inbound_state, WB_EMPTY);
+	UT_ASSERT(coverage_enqueue(coverage_fixture, interleaved_work));
+	UT_ASSERT_EQ(coverage_fixture->old.source.m.state->holder_coverage_claimed, 1);
+	MyBackendType = B_BG_WRITER;
+	return stop_after_enqueue;
+}
+
+static void
+check_local_source_after_scan(bool stopping)
+{
+	ReplaceFixture f;
+	ResourceXSourceDrainWork work, next = {0};
+
+	if (!coverage_start(&f, &work)) { UT_ASSERT(false); return; }
+	interleaved_work = &work;
+	stop_after_enqueue = stopping;
+	coverage_stop_probe = enqueue_after_local_scan;
+	MyBackendType = B_BG_WRITER;
+	UT_ASSERT(cluster_pi_writeback_bgwriter_tick_v1());
+	UT_ASSERT(coverage_stop_probe == NULL);
+	UT_ASSERT_EQ(coverage_plans, 1);
+	UT_ASSERT_EQ(f.old.source.m.state->holder_coverage_claimed, 0);
+	UT_ASSERT_EQ(wb_shared->inbound_state, WB_EMPTY);
+	MyBackendType = B_LMS;
+	if (replace_claim(&next) || replace_claim(&next)) {
+		UT_ASSERT_EQ(next.attempt_generation, work.attempt_generation + 2);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_publish_exact(&f.block, 2, 7,
+			&f.prepared, &f.finished), RESOURCE_X_APPLY_APPLIED);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_drain_complete_exact(&next,
+			RESOURCE_X_APPLY_APPLIED), RESOURCE_X_APPLY_APPLIED);
+	} else UT_ASSERT(false);
+	coverage_stop_probe = NULL;
+	interleaved_work = NULL;
+	coverage_end(&f);
+}
+UT_TEST(test_remote_claim_preserves_interleaved_local_source) { check_local_source_after_scan(false); }
+UT_TEST(test_stop_preserves_interleaved_local_source) { check_local_source_after_scan(true); }
+
 int main(void)
 {
-	UT_PLAN(37);
+	UT_PLAN(39);
+	UT_RUN(test_remote_claim_preserves_interleaved_local_source);
+	UT_RUN(test_stop_preserves_interleaved_local_source);
 	UT_RUN(test_space_reservation_forward_covers_old_PI_and_actual_holder_bytes);
 	UT_RUN(test_original_holder_park_job_carrier_and_LMS_resume);
 	UT_RUN(test_foreign_image_queues_once_preserving_the_original_source_job);

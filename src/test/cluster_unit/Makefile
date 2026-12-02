@@ -12178,9 +12178,10 @@ test_cluster_source_coverage_types.inc: $(top_srcdir)/src/backend/cluster/cluste
 test_cluster_source_coverage_job.inc: $(top_srcdir)/src/backend/cluster/cluster_pi_writeback.c Makefile
 	awk '/^wb_local_advance_locked\(/ { print "static bool"; emit=1; n++ } \
 	     /^wb_(server_finish|forget_server|resource_release|exit)\(/ { print "static void"; emit=1; n++ } \
-	     /^wb_source_tick\(/ { print "static bool"; emit=1; n++ } \
+	     /^wb_(source_tick|notice_current|background)\(/ { print "static bool"; emit=1; n++ } \
+	     /^cluster_pi_writeback_bgwriter_tick_v1\(/ { print "bool"; emit=1; n++ } \
 	     /^cluster_pi_writeback_source_begin_v1\(/ { print "ClusterControlRootResult"; emit=1; n++ } \
-	     emit { print } /^}/ { emit=0 } END { if (n != 7) exit 1 }' $< > $@.tmp
+	     emit { print } /^}/ { emit=0 } END { if (n != 10) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 test_cluster_source_coverage_space.inc: $(top_srcdir)/src/backend/storage/buffer/bufmgr.c $(top_srcdir)/src/backend/cluster/cluster_control_root.c Makefile
 	awk '/^cluster_page_data_(source_covered_by|space_operation)\(/ { print "static bool"; emit=1; n++ } \

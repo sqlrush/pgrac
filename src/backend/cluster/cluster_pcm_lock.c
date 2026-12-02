@@ -4598,6 +4598,13 @@ pcm_resource_x_terminal_request_identity_valid(const ClusterPcmResourceXMasterRe
 	return request->source_disposition == RESOURCE_X_DISPOSITION_DURABLE_STORAGE;
 }
 
+static bool
+pcm_delivery_target_empty(const ResourceXDeliveryTarget *target)
+{
+	static const ResourceXDeliveryTarget empty;
+	return memcmp(target, &empty, sizeof(empty)) == 0;
+}
+
 /* EMPTY can retain lifetime floors, but no request, E, claim or send. */
 static bool
 pcm_resource_x_empty_round_exact(const ClusterPcmResourceXBootstrapRound *round)
@@ -8237,10 +8244,12 @@ pcm_holder_transition_round_check(struct GrdEntry *entry, PcmLockTransition tran
 	ResourceXApplyResult refused = RESOURCE_X_APPLY_RECOVERY_BLOCKED;
 
 	if (round->phase == RESOURCE_X_BOOTSTRAP_ROUND_EMPTY) {
-		if (!target && !pcm_resource_x_acquire_retained(round))
+		if (pcm_resource_x_empty_round_exact(round))
 			return RESOURCE_X_APPLY_APPLIED;
 		goto refuse;
 	}
+	if (!target && !pcm_delivery_target_empty(&round->delivery_target))
+		goto refuse;
 	/* A legacy holder notification has no requester identity. It cannot
 	 * clear a round or displace a live native delivery from this entry. */
 	if (cause == NULL) {
@@ -9687,6 +9696,66 @@ cluster_pcm_lock_acquire_buffer_source(BufferDesc *buf, ClusterPcmReadSource *so
 	return source->kind;
 }
 
+/* Keep the wait record in the caller's frame so it survives error unwinding. */
+static ResourceXApplyResult
+pcm_wait_holder_transition_locked(PcmEntryRef *ref, PcmLockTransition trans,
+								  int holder, PcmEntryWaitContext *wait)
+{
+	struct GrdEntry *entry = ref->entry;
+	uint64 generation = pg_atomic_read_u64(&entry->transition_count_local);
+	ResourceXApplyResult result;
+
+	wait->ref = *ref;
+	ref->pinned = false;
+	PG_TRY();
+	{
+		pcm_entry_wait_push(wait);
+		pcm_entry_wait_ref_begin(wait);
+		wait->cv_prepared = true;
+		ConditionVariablePrepareToSleep(&entry->wait_cv);
+		do {
+			LWLockRelease(&entry->entry_lock.lock);
+			pcm_frontend_wait_check_shutdown();
+			(void)ConditionVariableTimedSleep(&entry->wait_cv, 100, WAIT_EVENT_PCM_COMPATIBLE_STATE_WAIT);
+			CHECK_FOR_INTERRUPTS();
+			pcm_entry_lock_exclusive(entry);
+			if (pg_atomic_read_u64(&entry->transition_count_local) != generation ||
+				entry->x_holder_node != holder)
+				result = RESOURCE_X_APPLY_STALE;
+			else
+				result = cluster_pcm_transition_apply(entry, trans, holder);
+		} while (result == RESOURCE_X_APPLY_LOCAL_WAIT);
+		pcm_entry_wait_context_cancel_wait(wait);
+		*ref = wait->ref;
+		wait->ref.pinned = false;
+	}
+	PG_FINALLY();
+	{
+		pcm_entry_wait_context_cleanup(wait);
+	}
+	PG_END_TRY();
+	return result;
+}
+
+/* The tag-only API returns only after the holder transition is applied. */
+static void
+pcm_legacy_holder_transition_locked(PcmEntryRef *ref, PcmLockTransition trans, int holder)
+{
+	ResourceXApplyResult result = cluster_pcm_transition_apply(ref->entry, trans, holder);
+
+	if (result == RESOURCE_X_APPLY_LOCAL_WAIT) {
+		PcmEntryWaitContext wait = {0};
+
+		result = pcm_wait_holder_transition_locked(ref, trans, holder, &wait);
+	}
+	if (result != RESOURCE_X_APPLY_APPLIED) {
+		LWLockRelease(&ref->entry->entry_lock.lock);
+		pcm_entry_ref_release(ref);
+		ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						errmsg("PCM holder transition could not complete: result=%d", (int) result)));
+	}
+}
+
 void
 cluster_pcm_lock_release(BufferTag tag)
 {
@@ -9767,12 +9836,7 @@ cluster_pcm_lock_release(BufferTag tag)
 							   "PGRAC_NODE=%d PGRAC_ATTEMPT=0 ",
 							   cluster_node_id)));
 		}
-		if (pcm_transition_apply_with_cause(entry, PCM_TRANS_X_TO_N_RELEASE, holder_node, NULL)
-			!= RESOURCE_X_APPLY_APPLIED) {
-			LWLockRelease(&entry->entry_lock.lock);
-			pcm_entry_ref_release(&entry_ref);
-			return;
-		}
+		pcm_legacy_holder_transition_locked(&entry_ref, PCM_TRANS_X_TO_N_RELEASE, holder_node);
 		broadcast_needed = true;
 	} else if (cur == PCM_STATE_S) {
 		if ((pg_atomic_read_u32(&entry->s_holders_bitmap) & holder_bit) == 0) {
@@ -10199,7 +10263,7 @@ cluster_pcm_lock_downgrade(BufferTag tag, PcmLockMode target_mode, bool keep_pi)
 								  cluster_node_id)));
 	}
 
-	cluster_pcm_transition_apply(entry, trans, holder_node);
+	pcm_legacy_holder_transition_locked(&entry_ref, trans, holder_node);
 
 	LWLockRelease(&entry->entry_lock.lock);
 	pcm_entry_ref_release(&entry_ref);
@@ -16704,6 +16768,23 @@ pcm_resource_x_delivery_mutation_allowed_locked(const struct GrdEntry *entry,
 		   && now_us != UINT64_MAX;
 }
 
+/* A terminal delivery must still describe the original N -> X install.
+ * Later reversible reservations may advance the live token at G+1. */
+static bool
+pcm_delivery_install_matches(const ClusterPcmResourceXBootstrapRound *round)
+{
+	const ResourceXDeliveryTarget *target = &round->delivery_target;
+	return target->buffer_id_plus_one > 0 && target->buffer_id_plus_one <= (uint32) NBuffers
+		&& target->generation < UINT64_MAX - 1
+		&& target->generation + 1 == round->cached_ownership_generation
+		&& target->generation == round->install_claim_pending_generation
+		&& round->install_claim_source != RESOURCE_X_INSTALL_CLAIM_NONE
+		&& pcm_resource_x_install_claim_valid_locked(round)
+		&& ((target->flags == 0 && target->reservation_token < round->install_claim_reservation_token)
+			|| (target->flags == PCM_OWN_FLAG_GRANT_PENDING
+				&& target->reservation_token == round->install_claim_reservation_token));
+}
+
 ResourceXApplyResult
 cluster_pcm_lock_resource_x_delivery_complete_exact(const ResourceXDeliveryClaim *claim,
 													const ClusterPcmOwnSnapshot *terminal_x)
@@ -16735,8 +16816,7 @@ cluster_pcm_lock_resource_x_delivery_complete_exact(const ResourceXDeliveryClaim
 		|| !pcm_resource_x_bootstrap_round_terminal_cover_exact_locked(
 			entry_ref.entry, round, &ref, claim->observation.request.master_session_incarnation,
 			claim->observation.r4_record_generation, terminal_x->generation)
-		|| round->install_claim_reservation_token == 0
-		|| round->install_claim_reservation_token == UINT64_MAX
+		|| !pcm_delivery_install_matches(round)
 		|| terminal_x->reservation_token < round->install_claim_reservation_token
 		|| terminal_x->reservation_token == UINT64_MAX)
 		result = RESOURCE_X_APPLY_STALE;
@@ -21913,17 +21993,13 @@ cluster_pcm_lock_resource_x_target_evict_commit_exact(const ResourceXDecodedFram
 		if (result != RESOURCE_X_APPLY_APPLIED)
 			goto unlock;
 	} else if (!pcm_resource_x_round_clear_ready(round, RX_CLEAR_EVICT, &release->common)) {
-		const ResourceXDeliveryTarget *target = &round->delivery_target;
-
 		pcm_resource_x_round_clear_trace(round, RX_CLEAR_EVICT, &release->common, "retained");
 		/* Only the original delivery owner may keep the frozen release pending. */
 		result = RESOURCE_X_APPLY_BAD_STATE;
 		if (pcm_resource_x_round_clear_authorized(round, RX_CLEAR_EVICT, &release->common)
 			&& pcm_resource_x_install_claim_ref_exact_locked(round, &handle->ref)
-			&& target->buffer_id_plus_one > 0 && target->buffer_id_plus_one <= (uint32) NBuffers
-			&& target->generation < UINT64_MAX - 1 && target->reservation_token != UINT64_MAX
-			&& (target->flags == 0 || (target->flags == PCM_OWN_FLAG_GRANT_PENDING
-									   && target->reservation_token != 0)))
+			&& pcm_delivery_install_matches(round)
+			&& handle->reservation_token >= round->install_claim_reservation_token)
 			result = RESOURCE_X_APPLY_LOCAL_WAIT;
 		goto unlock;
 	}
@@ -25209,6 +25285,9 @@ pcm_resource_x_settled_s_block_locked(struct GrdEntry *entry, const ResourceXDec
 
 /* A held S may serve an earlier master request while this instance
  * independently waits for its own conversion. */
+static bool pcm_resource_x_source_precedes_request_locked(struct GrdEntry *entry,
+	const ResourceXDecodedCommon *cause, int32 authenticated_master_node);
+
 static ResourceXApplyResult
 pcm_resource_x_s_predecessor_retain_round_locked(struct GrdEntry *entry,
 														 const ResourceXDecodedFrame *block,
@@ -25232,7 +25311,8 @@ pcm_resource_x_s_predecessor_retain_round_locked(struct GrdEntry *entry,
 			? RESOURCE_X_APPLY_APPLIED : RESOURCE_X_APPLY_BAD_STATE;
 	}
 	if (round->phase == RESOURCE_X_BOOTSTRAP_ROUND_EMPTY)
-		return RESOURCE_X_APPLY_APPLIED;
+		return pcm_resource_x_empty_round_exact(round) ? RESOURCE_X_APPLY_APPLIED
+													   : RESOURCE_X_APPLY_RECOVERY_BLOCKED;
 	/* Every other phase remains owned by SourceSettlement's existing total
 	 * cover table.  Retention itself does not preempt or reinterpret it. */
 	if (round->phase != RESOURCE_X_BOOTSTRAP_ROUND_REQUEST_DISPATCHED)
@@ -25263,9 +25343,12 @@ pcm_resource_x_s_predecessor_retain_round_locked(struct GrdEntry *entry,
 	}
 	/* The older BLOCK owns only its holder's retained/native work. The
 	 * dispatched waiter, including its attempt floor, remains intact. */
+	if (round->r4_record_generation != r4 ||
+		!pcm_resource_x_source_precedes_request_locked(entry, &block->common, authenticated_master_node))
+		return RESOURCE_X_APPLY_BAD_STATE;
 	if (cluster_trace_tx_identity)
 		pcm_resource_x_round_clear_trace(round, RX_CLEAR_S_PREDECESSOR, &block->common, "retained");
-	return round->delivery_target.buffer_id_plus_one ? RESOURCE_X_APPLY_BAD_STATE : RESOURCE_X_APPLY_APPLIED;
+	return RESOURCE_X_APPLY_APPLIED;
 }
 
 static bool
@@ -30336,6 +30419,12 @@ cluster_pcm_lock_resource_x_acquire_read_source_settlement_exact(
 	if (state == NULL) { result = RESOURCE_X_APPLY_RECOVERY_BLOCKED; goto done; }
 	result = pcm_resource_x_s_source_domain_locked(ref.entry, state, &block, master);
 	if (result != RESOURCE_X_APPLY_APPLIED) goto done;
+	round = &ref.entry->resource_x_bootstrap_round;
+	if ((round->phase == RESOURCE_X_BOOTSTRAP_ROUND_EMPTY && !pcm_resource_x_empty_round_exact(round))
+		|| (!round->delivery_target.buffer_id_plus_one && !pcm_delivery_target_empty(&round->delivery_target))) {
+		result = RESOURCE_X_APPLY_RECOVERY_BLOCKED;
+		goto done;
+	}
 	retry = &state->settlement_retry;
 	if (!pcm_resource_x_settlement_retry_decode_locked(ref.entry, state, NULL)
 		|| !pcm_resource_x_pi_carrier_decode_locked(ref.entry, state, NULL)) {
@@ -30407,7 +30496,6 @@ cluster_pcm_lock_resource_x_acquire_read_source_settlement_exact(
 			result = RESOURCE_X_APPLY_LOCAL_WAIT; goto done;
 		}
 	}
-	round = &ref.entry->resource_x_bootstrap_round;
 	/* Full-E keeps its own installed receipt and native successor proof.
 	 * A known-new X instead has a standalone terminal cover, which this
 	 * exact source settlement consumes together with the native handoff. */
@@ -31244,7 +31332,7 @@ pcm_resource_x_source_precedes_request_locked(struct GrdEntry *entry,
 		|| round->current_master_node != authenticated_master_node
 		|| round->resource_formation != cause->resource_formation
 		|| round->master_session_incarnation != cause->master_session_incarnation
-		|| round->resident_s_authorized || round->delivery_target.buffer_id_plus_one
+		|| round->resident_s_authorized || !pcm_delivery_target_empty(&round->delivery_target)
 		|| !pcm_resource_x_requester_acquire_valid_locked(round))
 		return false;
 	if (round->has_acquire_intent)
@@ -31407,6 +31495,9 @@ pcm_resource_x_source_settlement_plan_build_locked(struct GrdEntry *entry,
 	candidate.authenticated_master_node = authenticated_master_node;
 	candidate.source_mode = source_mode;
 	round = &entry->resource_x_bootstrap_round;
+	if ((round->phase == RESOURCE_X_BOOTSTRAP_ROUND_EMPTY && !pcm_resource_x_empty_round_exact(round))
+		|| (!round->delivery_target.buffer_id_plus_one && !pcm_delivery_target_empty(&round->delivery_target)))
+		return RESOURCE_X_APPLY_RECOVERY_BLOCKED;
 	if (round->phase == RESOURCE_X_BOOTSTRAP_ROUND_EMPTY
 		|| pcm_resource_x_control_s_source_plan(round, &candidate)
 		|| pcm_resource_x_source_precedes_request_locked(entry, &settlement->common, authenticated_master_node))
@@ -31844,7 +31935,7 @@ pcm_resource_x_source_settlement_close_terminal_cover_locked(
 		mismatch_mask |= RESOURCE_X_SOURCE_SETTLEMENT_MISMATCH_TERMINAL_OWNERSHIP;
 	if (round->r4_record_generation != plan->terminal_r4_record_generation)
 		mismatch_mask |= RESOURCE_X_SOURCE_SETTLEMENT_MISMATCH_TERMINAL_COVER;
-	if (round->delivery_target.buffer_id_plus_one != 0)
+	if (!pcm_delivery_target_empty(&round->delivery_target))
 		mismatch_mask |= RESOURCE_X_SOURCE_SETTLEMENT_MISMATCH_TERMINAL_COVER;
 	if (mismatch_mask == 0
 		&& !pcm_resource_x_bootstrap_round_terminal_cover_exact_locked(

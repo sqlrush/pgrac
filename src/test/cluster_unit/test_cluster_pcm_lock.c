@@ -15007,6 +15007,21 @@ retain_resource_x_test_settlement_pair_at_attempt(BufferTag tag, uint8 source_mo
 		prepared.reservation_token = 77;
 		prepared.flags = PCM_OWN_FLAG_REVOKING;
 		prepared.pcm_state = PCM_STATE_S;
+		struct StopPcmEntryLayout *local = hash_search((HTAB *)&fake_pcm_htab_token, &tag, HASH_FIND, NULL);
+		if (local && local->resource_x_bootstrap_round.phase == 1 /* REQUEST_DISPATCHED */) {
+			ClusterPcmResourceXBootstrapRound *round = &local->resource_x_bootstrap_round;
+			ResourceXDecodedFrame unused;
+
+			round->master_session_incarnation++;
+			UT_ASSERT_EQ(cluster_pcm_lock_resource_x_block_to_n_prepared_s_source_exact(
+				&block, 0, &status, &image, &prepared, 0, 77,
+				PageGetLSN((Page)image.body.image_envelope.page_bytes),
+				image.body.image_envelope.page_scn_lsn, image.body.image_envelope.page_checksum),
+				RESOURCE_X_APPLY_BAD_STATE);
+			UT_ASSERT(cluster_pcm_lock_resource_x_holder_image_exact(&block.common.logical_assertion,
+				&unused) != RESOURCE_X_APPLY_APPLIED);
+			round->master_session_incarnation--;
+		}
 		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_block_to_n_prepared_s_source_exact(
 						 &block, 0, &status, &image, &prepared, 0, 77,
 						 PageGetLSN((Page)image.body.image_envelope.page_bytes),
@@ -15546,6 +15561,25 @@ UT_TEST(test_resource_x_s_predecessor_preserves_dispatched_request)
 		return;
 	UT_ASSERT_EQ(plan.source_mode, (uint8)PCM_STATE_S);
 	UT_ASSERT_EQ(plan.cover_action, (uint8)RESOURCE_X_SETTLEMENT_COVER_NO_COVER);
+
+	/* A change after BLOCK admission must still refuse both settlement phases.
+	 * Restoring the original round makes the same unconsumed plan usable. */
+	{
+		ResourceXSourceSettlementPlan refused;
+
+		entry->resource_x_bootstrap_round.master_session_incarnation++;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_settlement_prepare_exact(&settlement, 0, &refused),
+					 RESOURCE_X_APPLY_BAD_STATE);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_settlement_commit_exact(&settlement, 0, &plan, &observation),
+					 RESOURCE_X_APPLY_BAD_STATE);
+		entry->resource_x_bootstrap_round.master_session_incarnation--;
+		entry->resource_x_bootstrap_round.delivery_target.reservation_token = 7;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_settlement_prepare_exact(&settlement, 0, &refused),
+					 RESOURCE_X_APPLY_RECOVERY_BLOCKED);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_settlement_commit_exact(&settlement, 0, &plan, &observation),
+					 RESOURCE_X_APPLY_RECOVERY_BLOCKED);
+		entry->resource_x_bootstrap_round.delivery_target.reservation_token = 0;
+	}
 
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_settlement_commit_exact(&settlement, 0, &plan,
 																			&observation),
@@ -16529,6 +16563,59 @@ setup_terminal_delivery_observer(DeliveryObserverFixture *fixture)
 	setup_delivery_observer(fixture, true);
 }
 
+UT_TEST(test_eviction_waits_only_for_completable_delivery)
+{
+	DeliveryObserverFixture f;
+	ResourceXDecodedFrame release;
+	ResourceXLocalOwnerHandle handle;
+	ClusterPcmResourceXBootstrapRound *round;
+	setup_terminal_delivery_observer(&f);
+	round = &((struct StopPcmEntryLayout *)fake_pcm_entries.data[0])->resource_x_bootstrap_round;
+	/* Prepare a real eviction, then inject the reported overlap at commit.
+	 * A fresh eviction is itself excluded while this executor is active. */
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_delivery_complete_exact(&f.delivery, &f.installed),
+		RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_target_evict_prepare_exact(&f.assertion.resource,
+		0, 17, 31, 77, 8, 3, 81, 7, &release, &handle), RESOURCE_X_APPLY_APPLIED);
+	round->delivery_target = f.delivery.target;
+	round->delivery_executor_purpose = f.delivery.purpose;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_target_evict_commit_exact(&release, 0, 77, 8, &handle),
+		RESOURCE_X_APPLY_LOCAL_WAIT);
+	round->delivery_target.generation++;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_target_evict_commit_exact(&release, 0, 77, 8, &handle),
+		RESOURCE_X_APPLY_BAD_STATE);
+	round->delivery_target.generation--;
+	round->install_claim_reservation_token = 0;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_target_evict_commit_exact(&release, 0, 77, 8, &handle),
+		RESOURCE_X_APPLY_BAD_STATE);
+	round->install_claim_reservation_token = 1;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_delivery_complete_exact(&f.delivery, &f.installed),
+		RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_target_evict_commit_exact(&release, 0, 77, 8, &handle),
+		RESOURCE_X_APPLY_APPLIED);
+}
+
+UT_TEST(test_legacy_x_release_and_downgrade_report_malformed_target)
+{
+	for (int downgrade = 0; downgrade <= 1; downgrade++) {
+		BufferTag tag = make_tag(291);
+		volatile bool refused = false;
+		reset_fake_pcm_runtime(4);
+		cluster_pcm_lock_acquire(tag, PCM_LOCK_MODE_X);
+		struct StopPcmEntryLayout *entry = hash_search((HTAB *)&fake_pcm_htab_token, &tag, HASH_FIND, NULL);
+		entry->resource_x_bootstrap_round.delivery_target.reservation_token = 7;
+		fake_error_use_pg_exception_stack = true;
+		PG_TRY(); {
+			if (downgrade) cluster_pcm_lock_downgrade(tag, PCM_LOCK_MODE_S, true);
+			else cluster_pcm_lock_release(tag);
+		} PG_CATCH(); { refused = true; } PG_END_TRY();
+		fake_error_use_pg_exception_stack = false;
+		UT_ASSERT(refused);
+		UT_ASSERT_EQ(cluster_pcm_lock_query(tag), PCM_LOCK_MODE_X);
+		UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	}
+}
+
 UT_TEST(test_resource_x_wait_threshold_does_not_fail_owned_delivery)
 {
 	DeliveryObserverFixture fixture;
@@ -16938,6 +17025,25 @@ release_delivery_after_wait_enrollment(void)
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_delivery_complete_exact(
 					 &delivery_release_on_enroll->delivery, &delivery_release_on_enroll->installed),
 				 RESOURCE_X_APPLY_APPLIED);
+}
+
+UT_TEST(test_legacy_x_release_waits_for_original_delivery)
+{
+	DeliveryObserverFixture fixture;
+
+	setup_terminal_delivery_observer(&fixture);
+	/* The tag-only release is a local-master entry point. Install the
+	 * corresponding directory holder alongside the real delivery. */
+	fake_gcs_master_node = cluster_node_id;
+	cluster_pcm_lock_acquire(fixture.assertion.resource, PCM_LOCK_MODE_X);
+	delivery_release_on_enroll = &fixture;
+	fake_cv_prepare_hook = release_delivery_after_wait_enrollment;
+	cluster_pcm_lock_release(fixture.assertion.resource);
+	UT_ASSERT(fake_cv_prepare_hook == NULL);
+	UT_ASSERT_EQ(cluster_pcm_lock_query(fixture.assertion.resource), PCM_LOCK_MODE_N);
+	UT_ASSERT_EQ(fake_cv_prepare_count, fake_cv_cancel_count);
+	UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	delivery_release_on_enroll = NULL;
 }
 
 UT_TEST(test_resource_x_delivery_release_before_sleep_and_original_deadline)
@@ -26633,7 +26739,7 @@ int
 main(void)
 {
 	setvbuf(stdout, NULL, _IOLBF, 0);
-	UT_PLAN(409);
+	UT_PLAN(412);
 	/* Observe the actual startup state before any runtime fixture overrides
 	 * the postmaster GUC or initializes shared PCM state and counters. */
 	UT_RUN(test_pcm_grd_max_entries_default_is_minus_one);
@@ -26873,6 +26979,9 @@ main(void)
 	UT_RUN(test_resource_x_install_trace_keeps_queue_continuations_separate);
 	UT_RUN(test_resource_x_delivery_release_before_sleep_and_original_deadline);
 	UT_RUN(test_resource_x_observed_step_preserves_strict_successor_proof);
+	UT_RUN(test_eviction_waits_only_for_completable_delivery);
+	UT_RUN(test_legacy_x_release_waits_for_original_delivery);
+	UT_RUN(test_legacy_x_release_and_downgrade_report_malformed_target);
 	UT_RUN(test_resource_x_wait_threshold_does_not_fail_owned_delivery);
 	UT_RUN(test_resource_x_delayed_image_uses_same_live_authority_after_threshold);
 	UT_RUN(test_resource_x_lost_image_replays_pair_after_physical_completion);

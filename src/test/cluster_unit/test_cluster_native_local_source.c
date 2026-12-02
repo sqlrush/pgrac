@@ -454,6 +454,15 @@ ls_resume_old(const ResourceXDecodedFrame *fresh)
 		/* Preserve the real message and canonical history. Only the inspected
 		 * local binding is damaged; its independent session copy disagrees. */
 		uint64 transition = pg_atomic_read_u64(&request_entry()->transition_count_local);
+		memset(round, 0, sizeof(*round));
+		round->highest_attempt_floor = before.highest_attempt_floor;
+		round->delivery_target.reservation_token = 7;
+		NM_REQUIRE(cluster_pcm_lock_resource_x_acquire_done_resume_exact(&ls_old_head->work)
+			== RESOURCE_X_APPLY_RECOVERY_BLOCKED);
+		NM_REQUIRE(state->requests[old].phase == RESOURCE_X_MASTER_WAIT_PROOF &&
+			state->deferred_settlement.present == 4 && request_entry()->x_holder_node == 0);
+		NM_REQUIRE(pg_atomic_read_u64(&request_entry()->transition_count_local) == transition);
+		*round = before;
 		round->master_session_incarnation++;
 		NM_REQUIRE(cluster_pcm_lock_resource_x_acquire_done_resume_exact(&ls_old_head->work)
 			== RESOURCE_X_APPLY_RECOVERY_BLOCKED);
