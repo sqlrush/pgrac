@@ -10,7 +10,7 @@ use FindBin;
 use lib "$FindBin::RealBin/../lib";
 use lib "$FindBin::RealBin/../../perl";
 
-use PostgreSQL::Test::ClusterPair;
+use PostgreSQL::Test::ClusterPRE2;
 use Test::More;
 use Time::HiRes qw(usleep);
 
@@ -20,7 +20,8 @@ sub state_value
 	my $value = $node->safe_psql('postgres',
 		qq{SELECT value FROM pg_cluster_state
 		   WHERE category='$category' AND key='$key'});
-	return defined($value) && $value ne '' ? $value + 0 : 0;
+	BAIL_OUT("missing $category/$key counter") unless defined($value) && $value =~ /^\d+$/;
+	return $value + 0;
 }
 
 sub pair_state_value
@@ -30,6 +31,31 @@ sub pair_state_value
 	my $node1 = state_value($pair->node1, $category, $key);
 	note("$key node0=$node0 node1=$node1") if $key eq 'g_active_itl_transfer_count';
 	return $node0 + $node1;
+}
+
+# The immutable native source record identifies the exact page and requester.
+# Only inspect the source log written while the peer was acquiring that page.
+sub target_tag
+{
+	my ($node, $table) = @_;
+	my $tag = $node->safe_psql('postgres', qq{
+		SELECT format('%s/%s/%s/0/0', coalesce(nullif(c.reltablespace, 0), d.dattablespace),
+					  d.oid, pg_relation_filenode(c.oid))
+		FROM pg_class c, pg_database d
+		WHERE c.oid = '$table'::regclass AND d.datname = current_database()});
+	BAIL_OUT("missing target identity for $table") unless $tag =~ /^\d+\/\d+\/\d+\/0\/0$/;
+	return $tag;
+}
+
+sub source_prepared
+{
+	my ($node, $offset, $tag, $requester) = @_;
+	open my $log, '<', $node->logfile or die $!;
+	seek $log, $offset, 0 or die $!;
+	while (<$log>) {
+		return 1 if /X_SOURCE_REFUSAL .* tag=\Q$tag\E requester=$requester .* stage=capture event=complete reason=(?:capture_exact|covered_capture) result=0 /;
+	}
+	return 0;
 }
 
 sub start_blocking_query
@@ -79,7 +105,6 @@ sub make_same_block_table
 	my ($node0, $node1, $table, $label, $nrows, $split_seed) = @_;
 	$nrows //= 2;
 	$node0->safe_psql('postgres', "CREATE TABLE $table (id int, ctr int)");
-	$node1->safe_psql('postgres', "CREATE TABLE $table (id int, ctr int)");
 	my $path0 = $node0->safe_psql('postgres', "SELECT pg_relation_filepath('$table')");
 	my $path1 = $node1->safe_psql('postgres', "SELECT pg_relation_filepath('$table')");
 	is($path0, $path1, "$label shared relation path matches");
@@ -105,7 +130,7 @@ sub different_row_transfer
 {
 	my ($pair, $table, $kind, $terminal, $label, $split_seed) = @_;
 	my ($node0, $node1) = ($pair->node0, $pair->node1);
-	my $prepare0 = pair_state_value($pair, 'pcm', 'pcm_x_queue_revoke_count');
+	my $tag = target_tag($node0, $table);
 	my $active0 = pair_state_value($pair, 'xnode_lever', 'g_active_itl_transfer_count');
 	my $self0 = pair_state_value($pair, 'gcs', 'block_x_self_ship_count');
 	my $remote0 = pair_state_value($pair, 'gcs', 'block_x_transfer_ship_count');
@@ -122,13 +147,13 @@ sub different_row_transfer
 	{
 		$holder->query_safe("SELECT ctr FROM $table WHERE ctid = '$source_ctid' FOR UPDATE");
 	}
+	my $capture_offset = -s $node0->logfile;
 	my ($rc, undef, $err) = $node1->psql('postgres',
 		"UPDATE $table SET ctr = ctr + 1 WHERE ctid = '$requester_ctid'");
 	is($rc, 0, "$label different-row requester completes while source is active");
 	unlike($err, qr/53R9H|held in X by a remote|cross-node write/i,
 		"$label did not enter legacy refusal");
-	cmp_ok(pair_state_value($pair, 'pcm', 'pcm_x_queue_revoke_count'), '>', $prepare0,
-		"$label entered canonical SourcePrepare");
+	ok(source_prepared($node0, $capture_offset, $tag, 1), "$label entered canonical SourcePrepare");
 	cmp_ok(pair_state_value($pair, 'xnode_lever', 'g_active_itl_transfer_count'), '>', $active0,
 		"$label counted the first immutable active-X source image");
 	is(pair_state_value($pair, 'gcs', 'block_x_self_ship_count'), $self0,
@@ -166,18 +191,17 @@ sub same_row_wait
 	$holder->quit;
 }
 
-my $pair = PostgreSQL::Test::ClusterPair->new_pair(
+my $pair = PostgreSQL::Test::ClusterPRE2->new_cluster(
 	'stage8_r3_active_itl',
-	quorum_voting_disks => 3,
-	shared_data         => 1,
+	nodes => 2, blackbox => 1, required_operations => [],
 	extra_conf          => [
 		'autovacuum = off',
+		'cluster.trace_tx_identity = on',
 		'cluster.ges_request_timeout_ms = 30000',
 		'cluster.cssd_heartbeat_interval_ms = 2000',
 		'cluster.cssd_dead_deadband_factor = 10',
 	]);
-$pair->start_pair;
-usleep(3_000_000);
+$pair->start_cluster;
 
 ok($pair->wait_for_peer_state(0, 1, 'connected', 30), 'L1 node0 sees node1 connected');
 ok($pair->wait_for_peer_state(1, 0, 'connected', 30), 'L1 node1 sees node0 connected');
@@ -248,23 +272,21 @@ if (make_same_block_table($node0, $node1, 'r3_l8', 'L8 source abort', 2, 1))
 if (make_same_block_table($node0, $node1, 'r3_l9', 'L9 away-and-back ABA', 2))
 {
 	different_row_transfer($pair, 'r3_l9', 'lock', 'rollback', 'L9 away leg');
-	my $prepare0 = pair_state_value($pair, 'pcm', 'pcm_x_queue_revoke_count');
+	my $tag = target_tag($node0, 'r3_l9');
+	my $capture_offset = -s $node1->logfile;
 	is($node0->safe_psql('postgres', 'UPDATE r3_l9 SET ctr = ctr + 1 WHERE id = 1'), '',
 		'L9 block returns to the former holder under a fresh ownership round');
-	cmp_ok(pair_state_value($pair, 'pcm', 'pcm_x_queue_revoke_count'), '>', $prepare0,
+	ok(source_prepared($node1, $capture_offset, $tag, 0),
 		'L9 return trip used a new canonical SourcePrepare rather than stale proof');
 }
 
 for my $setting ('on', 'off')
 {
-	for my $node ($node0, $node1)
-	{
-		$node->safe_psql('postgres',
-			"ALTER SYSTEM SET cluster.block_self_contained = $setting");
-	}
-	$pair->stop_pair;
-	$pair->start_pair;
-	usleep(3_000_000);
+	# Both members consume the same authoritative COMMON configuration.
+	$node0->safe_psql('postgres',
+		"ALTER SYSTEM SET cluster.block_self_contained = $setting");
+	$pair->stop_cluster;
+	$pair->restart_cluster;
 	ok($pair->wait_for_peer_state(0, 1, 'connected', 30),
 		"L10 peers reconnect after $setting restart");
 	is($node0->safe_psql('postgres', 'SHOW cluster.block_self_contained'), $setting,
@@ -276,5 +298,5 @@ for my $setting ('on', 'off')
 	}
 }
 
-$pair->stop_pair;
+$pair->stop_cluster;
 done_testing();
