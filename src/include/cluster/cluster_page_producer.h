@@ -40,8 +40,16 @@ typedef struct RfPageProducerBatchV1 {
 	RfPageVersionEdgeEntryV1 entries[RF_PAGE_PRODUCER_MAX_COMPONENTS];
 } RfPageProducerBatchV1;
 
-extern uint64 rf_page_mutation_token_next(void);
-extern void rf_page_mutation_token_observe(uint64 token);
+typedef enum RfPageInitialTokenKind {
+	RF_PAGE_TOKEN_NEW_PAGE = 1,
+	RF_PAGE_TOKEN_UNFORMATTED_PAGE,
+	RF_PAGE_TOKEN_INITDB
+} RfPageInitialTokenKind;
+
+/* The owner binds each PRESENT token to its locked page before calling.
+ * A zero return refuses the mutation. Neither entry point writes any page. */
+extern uint64 rf_page_mutation_token_after(const uint64 *predecessors, size_t count);
+extern uint64 rf_page_mutation_token_initial(RfPageInitialTokenKind kind);
 
 extern bool rf_page_producer_prepare_v1(const RfPageProducerComponentV1 *components,
 										uint8 component_count, RfPageProducerBatchV1 *batch);

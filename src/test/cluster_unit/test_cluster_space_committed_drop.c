@@ -136,7 +136,8 @@ setup_committed(Relation *relation, bool missing)
 		UT_ASSERT(cluster_space_reservation_page_decode(pages[1].data, BLCKSZ,
 			SPACE_FORKNUM, 1, &ko_key, &reservation, &token));
 		reservation.next_block++;
-		token = rf_page_mutation_token_next();
+		token = rf_page_mutation_token_after(&token, 1);
+		UT_ASSERT(token != 0);
 		UT_ASSERT(cluster_space_reservation_page_encode(&reservation, token,
 			pages[1].data, BLCKSZ));
 	}

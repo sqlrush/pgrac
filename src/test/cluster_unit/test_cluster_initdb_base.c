@@ -249,10 +249,99 @@ UT_TEST(replaced_directory_refuses)
 	cleanup();
 }
 
+/* The founder owns two new private pages. After CREATE, the second record
+ * must observe block 1 even if the clock presented to that write is behind. */
+static SCN clock_time;
+static unsigned wal_records, clock_observations;
+static ClusterSpaceStructureChange logged_birth;
+static ClusterSpaceReservationChange logged_advance;
+
+SCN
+cluster_scn_current(void)
+{
+	return clock_time;
+}
+
+SCN
+cluster_scn_advance(void)
+{
+	return ++clock_time;
+}
+
+void
+cluster_scn_observe(SCN token)
+{
+	clock_observations++;
+	clock_time = Max(scn_local(token), clock_time) + 1;
+}
+
+void
+XLogBeginInsert(void)
+{}
+
+void
+XLogRegisterData(char *bytes, uint32 len)
+{
+	if (wal_records == 0)
+		UT_ASSERT(cluster_space_structure_wal_decode(bytes, len, &logged_birth));
+	else
+		UT_ASSERT(cluster_space_reservation_wal_decode(bytes, len, &logged_advance));
+}
+
+XLogRecPtr
+XLogInsert(RmgrId rmid, uint8 info)
+{
+	UT_ASSERT_EQ(rmid, RM_SMGR_ID);
+	UT_ASSERT_EQ(info, (wal_records == 0 ? XLOG_SMGR_SPACE_IDENTITY : XLOG_SMGR_SPACE_RESERVATION)
+					   | XLR_SPECIAL_REL_UPDATE);
+	return ++wal_records;
+}
+
+void
+XLogFlush(XLogRecPtr lsn)
+{
+	if (lsn == 1) {
+		UT_ASSERT_EQ(clock_observations, 0);
+		clock_time = 17;
+	}
+}
+
+UT_TEST(initdb_creates_one_pair_then_observes_reservation_page)
+{
+	PgracInitdbWalContext context = {0};
+	BaseFile file = {.relation = 1259};
+	BaseCreate create = {.context = &context, .files = &file};
+	ClusterSpaceIdentity identity = {0};
+	PGAlignedBlock pair[2];
+	int fd;
+
+	pg_cryptohash_free(prepare());
+	context.system_identifier = 1;
+	context.database_incarnation = 2;
+	context.storage_uuid[15] = 3;
+	create.dirs[0].target = fixture_parent;
+	clock_time = 99;
+	create_space(&create, 0, 4, &identity);
+	UT_ASSERT_EQ(wal_records, 2);
+	UT_ASSERT_EQ(logged_birth.identity.before_token | logged_birth.reservation.before_token, 0);
+	UT_ASSERT_EQ(logged_birth.identity.result_token, 100);
+	UT_ASSERT_EQ(logged_birth.reservation.result_token, 100);
+	UT_ASSERT_EQ(logged_advance.before_token, 100);
+	UT_ASSERT_EQ(clock_observations, 1);
+	UT_ASSERT(scn_local(logged_advance.result_token) > 100);
+	fd = openat(fixture_parent, "1259_space", O_RDONLY);
+	UT_ASSERT(fd >= 0 && read(fd, pair, sizeof(pair)) == sizeof(pair));
+	UT_ASSERT_EQ(((PageHeader)pair[0].data)->pd_block_scn, 100);
+	UT_ASSERT_EQ(((PageHeader)pair[1].data)->pd_block_scn, logged_advance.result_token);
+	UT_ASSERT(close(fd) == 0 && unlinkat(fixture_parent, "1259_space", 0) == 0);
+	cleanup();
+}
+
 int
 main(void)
 {
-	UT_PLAN(9);
+	UT_PLAN(10);
+	UT_RUN(initdb_creates_one_pair_then_observes_reservation_page);
 	UT_RUN(persisted_bytes_read_back_before_success);
 	UT_RUN(fsync_failure_is_terminal);
 	UT_RUN(changed_persisted_bytes_refuse);
@@ -263,4 +352,5 @@ main(void)
 	UT_RUN(directory_is_persisted_and_closed);
 	UT_RUN(replaced_directory_refuses);
 	UT_DONE();
+	return ut_failed_count != 0;
 }
