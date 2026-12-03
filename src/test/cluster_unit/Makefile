@@ -5248,9 +5248,10 @@ cluster_qvotec_io_test.o: cluster_qvotec_io_test.c $(top_srcdir)/src/backend/clu
 # Retain the actual functions reached by the voting fixture, not unrelated
 # startup-directory and postmaster entry points from the same source file.
 # The leave fixture supplies these semantic-owner leaves for its ordinary cases.
-test_cluster_stop_activation_product.o: test_cluster_qvotec_activation_product.c \
+test_cluster_stop_activation_product.o: test_cluster_qvotec_activation_product.c Makefile \
 		$(top_srcdir)/src/backend/cluster/cluster_semantic_activation.c
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections \
+		-Dcluster_semantic_activation_phase1_pristine=test_stop_product_phase1_pristine \
 		-Dcluster_semantic_normal_stop_match=test_stop_product_match \
 		-Dcluster_semantic_normal_stop_poll=test_stop_product_poll \
 		-Dcluster_semantic_normal_stop_current_epoch=test_stop_product_epoch \
