@@ -479,6 +479,22 @@ cluster_ko_shared_cut_current_v2(const ClusterKoSharedMessageV2 *request)
 	UT_ASSERT(request != NULL && request->verb == CLUSTER_KO_SHARED_REQUEST);
 	return wb_ko_current;
 }
+static bool wb_formation_available = true;
+
+bool
+cluster_reconfig_capture_formation_snapshot_v1(uint16 origin, ClusterFormationSnapshotV1 *snapshot)
+{
+	if (!wb_formation_available || origin != cluster_node_id + 1)
+		return false;
+	memset(snapshot, 0, sizeof(*snapshot));
+	snapshot->local_epoch = wb_epoch;
+	for (unsigned n = 0; n < lengthof(wb_boots); n++) {
+		snapshot->membership.membership_state[n] = CLUSTER_MEMBER_MEMBER;
+		snapshot->membership.last_admitted_incarnation[n] = wb_boots[n];
+	}
+	return true;
+}
+
 uint64
 cluster_membership_get_last_admitted_incarnation(int32 node)
 {
@@ -1013,7 +1029,8 @@ ResourceXApplyResult cluster_gcs_block_resource_x_source_coverage_capture(
 	const ResourceXSourceDrainWork *work, const ResourceXDecodedFrame *block, const ClusterPcmSourceCoverage *page,
 	const char **coverage_failure)
 { (void)work; (void)block; (void)page; (void)coverage_failure; UT_ASSERT(false); return RESOURCE_X_APPLY_INVALID; }
-void cluster_pcm_lock_resource_x_source_drain_content_released(void) { }
+static unsigned wb_drain_wakes;
+void cluster_pcm_lock_resource_x_source_drain_content_released(void) { wb_drain_wakes++; }
 #include "../../backend/cluster/cluster_pi_writeback.c"
 #undef cluster_page_structural_pi_fact_v2
 #undef cluster_ko_shared_structure_offer_next_v2
@@ -1452,7 +1469,7 @@ UT_TEST(writeback_never_acknowledges_missing_ancestry_or_busy_physical_pi)
 UT_TEST(writeback_stale_master_cannot_pin_the_completed_reply)
 {
 	for (int version = 1; version <= 2; version++) {
-		for (int change = 0; change < 3; change++) {
+		for (int change = 0; change < 4; change++) {
 			const char *reason;
 			ClusterPageDataReceiptV1 *data = wb_setup();
 			ClusterPiWritebackJobV1 *job;
@@ -1474,15 +1491,20 @@ UT_TEST(writeback_stale_master_cannot_pin_the_completed_reply)
 			wb_select(1, B_LMON);
 			if (change == 0) wb_epoch++;
 			if (change == 1) wb_boots[0]++;
-			if (change == 2) wb_route = 2;
+			if (change == 2) wb_boots[1]++;
+			if (change == 3) ack_boot++;
 			wb_membership_generation++; /* changing view proves no successor */
 			cluster_pi_writeback_lmon_tick_v1();
 			UT_ASSERT(wb_shared->reply_pending);
 			wb_membership_generation++;
+			wb_drain_wakes = 0;
 			wb_now += WB_RETRY_US;
 			cluster_pi_writeback_lmon_tick_v1();
 			UT_ASSERT_EQ(wb_sends, 1);
 			UT_ASSERT_EQ(wb_shared->inbound_state, WB_EMPTY);
+			wb_now += WB_RETRY_US;
+			cluster_pi_writeback_lmon_tick_v1();
+			UT_ASSERT_EQ(wb_drain_wakes, 1);
 			UT_ASSERT(!wb_shared->reply_pending && !wb_shared->physical_started);
 			UT_ASSERT_EQ(cluster_pi_writeback_normal_stop_poll_v1(&reason), CLUSTER_NORMAL_STOP_READY);
 			UT_ASSERT_EQ(pi_discards, 1);
@@ -1493,6 +1515,45 @@ UT_TEST(writeback_stale_master_cannot_pin_the_completed_reply)
 			rf_page_online_plan_destroy_v1(&wb_page_plan);
 			clean();
 		}
+	}
+}
+
+UT_TEST(temporary_route_change_preserves_the_original_reply)
+{
+	for (int version = 1; version <= 2; version++) {
+		ClusterPageDataReceiptV1 *data = wb_setup();
+		ClusterPiWritebackJobV1 *job;
+
+		if (version == 2)
+			wb_local_caps = wb_peer_caps = PGRAC_IC_HELLO_CAP_PI_STRUCTURAL_V2;
+		job = wb_start(data);
+		physical_pi_from_source(&wb_sources[1], 6);
+		wb_deliver(0, 1, wb_wire, wb_length);
+		wb_select(1, B_BG_WRITER);
+		UT_ASSERT(cluster_pi_writeback_bgwriter_tick_v1());
+		wb_select(1, B_LMON);
+		wb_route = 2;
+		cluster_pi_writeback_lmon_tick_v1();
+		UT_ASSERT(wb_shared->reply_pending);
+		UT_ASSERT_EQ(wb_shared->inbound_state, WB_REPLIED);
+		UT_ASSERT_EQ(wb_sends, 1);
+		wb_route = 0;
+		wb_now += WB_RETRY_US;
+		cluster_pi_writeback_lmon_tick_v1();
+		UT_ASSERT_EQ(wb_sends, 2);
+		UT_ASSERT_EQ(wb_destination, 0);
+		if (wb_destination == 0) {
+			wb_deliver(1, 0, wb_wire, wb_length);
+			wb_select(0, B_CHECKPOINTER);
+			UT_ASSERT_EQ(cluster_pi_writeback_poll_v1(job), CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+			UT_ASSERT_EQ(version == 1 ? job->accepted.count : job->accepted_v2.count, 1);
+		}
+		UT_ASSERT_EQ(pi_discards, 1);
+		wb_select(0, B_CHECKPOINTER);
+		cluster_pi_writeback_release_v1(&job);
+		cluster_page_data_receipt_free_v1(&data);
+		rf_page_online_plan_destroy_v1(&wb_page_plan);
+		clean();
 	}
 }
 
@@ -1896,12 +1957,43 @@ done:
 	clean();
 }
 
+#include "../../backend/cluster/cluster_wal_retained_cut_internal.h"
+#include "test_cluster_writeback_retained_sources.inc"
+
+/* Check the next checkpoint's eligible bounds while the original reply is
+ * delayed. The checkpointer owns publication, not the master ACK. */
+static void
+check_notice_wal_bounds(bool released)
+{
+	RetainedCutWork *work = calloc(1, sizeof(*work));
+
+	UT_ASSERT(work != NULL);
+	if (!work)
+		return;
+	UT_ASSERT(cluster_page_wal_dirty_floor_v1(&wb_sources[1], &work->dirty));
+	/* This buffer's first WAL record belongs to the original writer. Until
+	 * release, a foreign first record pins the holder at its published lower. */
+	UT_ASSERT_EQ(work->dirty.foreign, released ? 0 : 1);
+	UT_ASSERT_EQ(work->dirty.dirty, released ? 0 : 1);
+	UT_ASSERT(retained_sources(work, (ClusterWalInputsV1 *)&wb_inputs, &wb_sources[1]));
+	UT_ASSERT_EQ(work->self, 1);
+	UT_ASSERT_EQ(work->sources[1].bound, released ? 0x400 : 0x100);
+	UT_ASSERT_EQ(work->sources[0].bound, 0x50);
+	UT_ASSERT_EQ(work->sources[2].bound, 0x70);
+	free(work);
+}
+
 UT_TEST(delayed_notice_releases_original_holder_and_new_cut_clears_absent_pi)
 {
 	ClusterPageDataReceiptV1 *previous = wb_setup();
 	ClusterPiWritebackMessageV1 reply;
 	uint64 previous_nonce = 0;
+	const XLogRecPtr lower[] = {0x50, 0x100, 0x70};
 
+	for (unsigned i = 0; i < lengthof(lower); i++) {
+		wb_inputs[i].checkpoint.checkpoint_lower_lsn = lower[i];
+		wb_inputs[i].native_redo = 0x400;
+	}
 	wb_storage_cut.pi_holders_bitmap = 2;
 	physical_pi_from_source(&wb_sources[1], 6);
 	for (int round = 0; round < 2; round++) {
@@ -1911,13 +2003,16 @@ UT_TEST(delayed_notice_releases_original_holder_and_new_cut_clears_absent_pi)
 		wb_select(0, B_LMON);
 		cluster_pi_writeback_lmon_tick_v1();
 		UT_ASSERT_EQ(wb_destination, 1);
-		if (round == 0)
+		if (round == 0) {
 			wb_storage_cut.authority.transition_count++;
+			check_notice_wal_bounds(false);
+		}
 		wb_deliver(0, 1, wb_wire, wb_length);
 		wb_select(1, B_BG_WRITER);
 		UT_ASSERT(cluster_pi_writeback_bgwriter_tick_v1());
 		UT_ASSERT_EQ(pi_discards, 1);
 		UT_ASSERT(!resident[1]);
+		check_notice_wal_bounds(true);
 		wb_select(1, B_LMON);
 		cluster_pi_writeback_lmon_tick_v1();
 		UT_ASSERT_EQ(wb_destination, 0);
@@ -1930,6 +2025,13 @@ UT_TEST(delayed_notice_releases_original_holder_and_new_cut_clears_absent_pi)
 		UT_ASSERT(cluster_pi_writeback_checkpointer_tick_v1());
 		UT_ASSERT_EQ(wb_master_completions, round);
 		UT_ASSERT_EQ(wb_storage_cut.pi_holders_bitmap, round == 0 ? 2 : 0);
+		{
+			ClusterPiWritebackRejectionsV1 observed;
+
+			UT_ASSERT(cluster_pi_writeback_rejections_v1(&observed));
+			UT_ASSERT_EQ(observed.attempts[CLUSTER_PI_WRITEBACK_REMOTE_ACK], 1);
+		}
+		check_notice_wal_bounds(true);
 	}
 	cluster_pi_writeback_checkpointer_release_v1();
 	cluster_page_data_receipt_free_v1(&previous);
@@ -1960,6 +2062,8 @@ UT_TEST(older_disk_waits_without_a_local_or_peer_rejection)
 			wb_deliver(1, 0, wb_wire, wb_length);
 			wb_select(0, B_CHECKPOINTER);
 			UT_ASSERT(cluster_pi_writeback_checkpointer_tick_v1());
+			UT_ASSERT(cluster_pi_writeback_rejections_v1(&counters));
+			UT_ASSERT_EQ(counters.attempts[CLUSTER_PI_WRITEBACK_REMOTE_ACK], 0);
 			wb_select(1, B_BG_WRITER);
 		}
 		UT_ASSERT(cluster_pi_writeback_rejections_v1(&counters));
@@ -2255,11 +2359,16 @@ UT_TEST(checkpointer_batch_skips_local_retry_and_retires_other_page)
 		{
 			ClusterPiWritebackRejectionsV1 observed;
 			UT_ASSERT(cluster_pi_writeback_rejections_v1(&observed));
-			UT_ASSERT_EQ(observed.attempts[remote ? CLUSTER_PI_WRITEBACK_REMOTE_ACK
-												  : CLUSTER_PI_WRITEBACK_LOCAL_ACK],
-						 1);
+			UT_ASSERT_EQ(observed.attempts[CLUSTER_PI_WRITEBACK_REMOTE_ACK], 0);
+			if (remote) {
+				wb_select(1, B_BG_WRITER);
+				UT_ASSERT(cluster_pi_writeback_rejections_v1(&observed));
+				UT_ASSERT_EQ(observed.attempts[CLUSTER_PI_WRITEBACK_PEER_PHYSICAL], 1);
+				wb_select(0, B_CHECKPOINTER);
+			} else
+				UT_ASSERT_EQ(observed.attempts[CLUSTER_PI_WRITEBACK_LOCAL_ACK], 1);
 			UT_ASSERT_EQ(observed.log_events, 1);
-			UT_ASSERT_EQ(wb_log_calls[0], 1);
+			UT_ASSERT_EQ(wb_log_calls[remote ? 1 : 0], 1);
 			UT_ASSERT(BufferTagsEqual(&observed.last_resource, &wb_storage_cut.resource));
 		}
 		if (remote)
@@ -2758,6 +2867,65 @@ UT_TEST(retained_rebuild_error_cleanup_and_postapply_root_check)
 }
 
 #include "test_cluster_pi_writeback_v2.inc"
+
+UT_TEST(structural_reply_retires_only_after_a_stable_member_boot_advance)
+{
+	ClusterPageDataReceiptV1 *receipt = wb_setup();
+	ClusterPiDataFactV1 data;
+	ClusterPiWritebackMessageV2 request;
+	uint8 bytes[CLUSTER_PI_WRITEBACK_MAX_BYTES_V2];
+	Size length;
+	uint64 revision;
+
+	UT_ASSERT(cluster_page_data_pi_fact_v1(receipt, &data));
+	data.binding.source = wb_sources[0];
+	wb_v2_offer_fixture(&request, &data, false);
+	wb_offer_accept_mask = 1;
+	UT_ASSERT(cluster_pi_writeback_encode_v2(&request, bytes, sizeof(bytes), &length));
+	wb_deliver(0, 1, bytes, length);
+	wb_select(1, B_BG_WRITER);
+	UT_ASSERT(cluster_pi_writeback_bgwriter_tick_v1());
+	UT_ASSERT_EQ(wb_shared->reply_v2.count, 1);
+	revision = wb_shared->inbound_revision;
+	wb_select(1, B_LMON);
+	wb_drain_wakes = 0;
+	wb_ko_current = false;
+	wb_membership_generation += 2; /* A new view alone does not retire the reply. */
+	cluster_pi_writeback_lmon_tick_v1();
+	UT_ASSERT(wb_shared->reply_pending);
+	wb_boots[2]++;
+	wb_membership_generation++;
+	wb_now += WB_RETRY_US;
+	cluster_pi_writeback_lmon_tick_v1();
+	UT_ASSERT(wb_shared->reply_pending);
+	UT_ASSERT_EQ(wb_drain_wakes, 0);
+	wb_membership_generation++;
+	wb_formation_available = false;
+	wb_now += WB_RETRY_US;
+	cluster_pi_writeback_lmon_tick_v1();
+	UT_ASSERT(wb_shared->reply_pending);
+	UT_ASSERT_EQ(wb_drain_wakes, 0);
+	wb_formation_available = true;
+	wb_now += WB_RETRY_US;
+	cluster_pi_writeback_lmon_tick_v1();
+	UT_ASSERT(!wb_shared->reply_pending);
+	UT_ASSERT_EQ(wb_shared->inbound_state, WB_EMPTY);
+	wb_now += WB_RETRY_US;
+	cluster_pi_writeback_lmon_tick_v1();
+	UT_ASSERT_EQ(wb_drain_wakes, 1);
+	UT_ASSERT_EQ(wb_sends, 0);
+	wb_ko_current = true;
+	request.nonce++;
+	request.facts[0].proof.structural.ko.member_digest[0]++;
+	UT_ASSERT(cluster_pi_writeback_encode_v2(&request, bytes, sizeof(bytes), &length));
+	wb_deliver(0, 1, bytes, length);
+	UT_ASSERT_EQ(wb_shared->inbound_state, WB_QUEUED);
+	UT_ASSERT_EQ(wb_shared->inbound_revision, revision + 1);
+	wb_select(0, B_CHECKPOINTER);
+	cluster_page_data_receipt_free_v1(&receipt);
+	rf_page_online_plan_destroy_v1(&wb_page_plan);
+	clean();
+}
 
 static void
 wb_ack_still_owned_at_transport(void)
@@ -3326,7 +3494,7 @@ int
 main(void)
 {
 	printf("# sizeof_WritebackShared=%zu\n", sizeof(WritebackShared));
-	UT_PLAN(105);
+	UT_PLAN(107);
 	UT_RUN(retained_bgwriter_stops_ordinary_snapshot_wal_before_service_seal);
 	UT_RUN(retained_bgwriter_cancels_only_original_rebuild_input_scope_on_stop);
 	UT_RUN(writeback_original_bg_flush_stops_before_quiescence_is_reported);
@@ -3397,6 +3565,7 @@ main(void)
 	UT_RUN(writeback_never_acknowledges_missing_ancestry_or_busy_physical_pi);
 	UT_RUN(writeback_reply_is_retired_and_retries_only_transport_refusal);
 	UT_RUN(writeback_stale_master_cannot_pin_the_completed_reply);
+	UT_RUN(temporary_route_change_preserves_the_original_reply);
 	UT_RUN(checkpointer_partial_registry_scan_keeps_original_owner_active);
 	UT_RUN(checkpointer_nonempty_round_hint_is_consumed_at_wrap);
 	UT_RUN(checkpointer_scan_hint_cannot_outlive_gate_or_owner);
@@ -3432,6 +3601,7 @@ main(void)
 	UT_RUN(retained_rebuild_progress_continues_without_bgwriter_delay);
 	UT_RUN(retained_census_spill_retries_exact_pending_without_reading_or_rescanning);
 	UT_RUN(retained_rebuild_error_cleanup_and_postapply_root_check);
+	UT_RUN(structural_reply_retires_only_after_a_stable_member_boot_advance);
 	UT_DONE();
 	return ut_failed_count ? 1 : 0;
 }

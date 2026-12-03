@@ -269,7 +269,10 @@ static ErrorData holder_error = { .message = "controlled storage ERROR" };
 #define FlushErrorState() ((void)0)
 static unsigned holder_active_transfers;
 #define cluster_lever_g_note_active_itl_transfer() (++holder_active_transfers)
+/* This fixture sets BM_LOCKED but its legacy helper returns the prior state. */
+#define LockBufHdr(buf) (stage_header_lock(buf) | BM_LOCKED)
 #include "test_cluster_native_holder_gcs.inc"
+#undef LockBufHdr
 #undef cluster_lever_g_note_active_itl_transfer
 #undef FlushErrorState
 #undef FreeErrorData
