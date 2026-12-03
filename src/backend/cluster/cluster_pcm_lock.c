@@ -9871,7 +9871,7 @@ pcm_lock_release_local(BufferTag tag, PcmLockMode saved_mode)
 						holder_node, (int) cur, x_holder),
 				 errdetail("PGRAC_FAMILY=RESOURCE_X PGRAC_REASON=CALLER_CAUSE_UNPROVEN "
 						   "PGRAC_NODE=%d PGRAC_ATTEMPT=0 tag=%u/%u/%u/%d/%u state=%d "
-						   "saved_mode=%d x_holder=%d readers=%#x pi=%#x progress=%#x pending_x=%d pending_s=%#x "
+						   "saved_mode=%d x_holder=%d readers=%08x pi=%08x progress=%08x pending_x=%d pending_s=%08x "
 						   "resident_s=%d round_buf=%d intent=%d purpose=%d requester_phase=%d "
 						   "deferred=%d source_settlement=%d binding=" UINT64_FORMAT " request=" UINT64_FORMAT,
 						   cluster_node_id, tag.spcOid, tag.dbOid, tag.relNumber, tag.forkNum,
