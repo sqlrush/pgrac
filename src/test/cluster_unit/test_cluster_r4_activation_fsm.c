@@ -10789,6 +10789,23 @@ UT_TEST(test_terminal_peer_disconnect_allows_only_normal_stop_receipt_observatio
 	test_gate_reset();
 }
 
+UT_TEST(test_terminal_identity_first_refusal_identifies_member)
+{
+	ClusterSemanticActivationRecord open;
+	uint8 root[CLUSTER_UNDO_ROOT_DESCRIPTOR_BYTES];
+	int peer = -1;
+	const char *reason;
+
+	ut_a148_stop_identity(&open, root, 0);
+	UT_ASSERT(semantic_activation_ack_terminal_identity_failure(SemanticActivationAckTable, &peer)
+			  == NULL);
+	test_remote_admitted_incarnations[3]++;
+	reason = semantic_activation_ack_terminal_identity_failure(SemanticActivationAckTable, &peer);
+	UT_ASSERT(reason != NULL && strcmp(reason, "admitted_incarnation") == 0);
+	UT_ASSERT_EQ(peer, 3);
+	test_gate_reset();
+}
+
 UT_TEST(test_terminal_peer_disconnect_does_not_cover_identity_or_capability_contradiction)
 {
 	ClusterSemanticActivationRecord open;
@@ -11454,7 +11471,7 @@ static void test_serving_finish_root(void);
 int
 main(void)
 {
-	UT_PLAN(387);
+	UT_PLAN(388);
 	UT_RUN(test_member_commit_gap_before_all_peer_receipts);
 	UT_RUN(test_member_commit_request_waits_for_real_predecessor_receipts);
 	UT_RUN(test_member_commit_request_rejects_old_or_changed_identity);
@@ -11827,6 +11844,7 @@ main(void)
 	UT_RUN(test_a148_stop_identity_rejects_record_and_namespace_contradictions);
 	UT_RUN(test_a148_stop_identity_observation_gaps_do_not_publish_partial_identity);
 	UT_RUN(test_terminal_peer_disconnect_allows_only_normal_stop_receipt_observation);
+	UT_RUN(test_terminal_identity_first_refusal_identifies_member);
 	UT_RUN(test_terminal_peer_disconnect_does_not_cover_identity_or_capability_contradiction);
 	UT_RUN(test_stop_real_observation_survives_terminal_peer_alive_clear);
 	UT_RUN(test_a148_stop_identity_rechecks_each_original_publication);

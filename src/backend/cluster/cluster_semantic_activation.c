@@ -1272,63 +1272,86 @@ semantic_activation_ack_current_authority(int32 local_node_id, uint64 *out_membe
  * replacement authority.  A later consumer still needs the normal coherent
  * snapshot and complete-image revalidation before using the carrier.
  */
+static const char *
+semantic_activation_ack_terminal_identity_failure(const ClusterSemanticActivationAckTableV1 *image,
+												  int *failed_peer)
+{
+	uint64 lo, hi, epoch;
+
+	*failed_peer = -1;
+	if (image == NULL)
+		return "missing_table";
+	if (image->expected_members_lo == 0 && image->expected_members_hi == 0)
+		return "empty_members";
+	if (cluster_epoch_get_current() != image->transition_epoch)
+		return "current_epoch";
+	if (cluster_reconfig_lmon_snapshot_admitted_membership(&lo, &hi, &epoch)) {
+		if (lo != image->expected_members_lo || hi != image->expected_members_hi)
+			return "snapshot_members";
+		if (epoch != image->transition_epoch)
+			return "snapshot_epoch";
+	}
+
+	for (int node = 0; node < CLUSTER_MAX_NODES; node++) {
+		const SemanticActivationAckTuple *tuple = &image->expected[node];
+		bool member = semantic_activation_ack_member_present(image->expected_members_lo,
+															 image->expected_members_hi, node);
+		ClusterMembershipState state = cluster_membership_get_state(node);
+
+		*failed_peer = node;
+		if (!member) {
+			if (state == CLUSTER_MEMBER_MEMBER)
+				return "unexpected_member";
+			continue;
+		}
+		if (state != CLUSTER_MEMBER_MEMBER)
+			return "member_state";
+		if (tuple->node_id != (uint32)node)
+			return "tuple_node";
+		if (tuple->admitted_incarnation == 0
+			|| cluster_membership_get_last_admitted_incarnation(node)
+				   != tuple->admitted_incarnation)
+			return "admitted_incarnation";
+		if (node == cluster_node_id) {
+			uint64 boot = cluster_qvotec_get_self_incarnation();
+
+			if (boot != 0 && boot != tuple->boot_id)
+				return "self_boot";
+		} else {
+			uint64 boot, generation;
+
+			if (cluster_reconfig_get_observed_slot(node, &boot, &generation)) {
+				uint64 observed_epoch;
+
+				if (generation == 0)
+					return "observed_generation";
+				if (boot != tuple->boot_id)
+					return "observed_boot";
+				observed_epoch = cluster_reconfig_get_observed_epoch(node);
+				if (observed_epoch != image->transition_epoch) {
+					if (cluster_trace_tx_identity)
+						elog(LOG,
+							 "semantic terminal vote contradiction peer=%d boot=" UINT64_FORMAT
+							 " expected_boot=" UINT64_FORMAT " generation=" UINT64_FORMAT
+							 " epoch=" UINT64_FORMAT " expected_epoch=" UINT64_FORMAT,
+							 node, boot, tuple->boot_id, generation, observed_epoch,
+							 image->transition_epoch);
+					return "observed_epoch";
+				}
+			}
+		}
+	}
+	*failed_peer = -1;
+	return NULL;
+}
+
 static bool
 semantic_activation_ack_terminal_identity_not_contradicted(
 	const ClusterSemanticActivationAckTableV1 *image)
 {
-	uint64 snapshot_members_lo = 0;
-	uint64 snapshot_members_hi = 0;
-	uint64 snapshot_epoch = 0;
-	int node;
+	int peer;
 
-	if (image == NULL || (image->expected_members_lo == 0 && image->expected_members_hi == 0)
-		|| cluster_epoch_get_current() != image->transition_epoch)
-		return false;
-
-	/* A successfully captured snapshot is positive evidence.  If its exact
-	 * identity differs, this is drift rather than temporary unavailability. */
-	if (cluster_reconfig_lmon_snapshot_admitted_membership(&snapshot_members_lo,
-														   &snapshot_members_hi, &snapshot_epoch)
-		&& (snapshot_members_lo != image->expected_members_lo
-			|| snapshot_members_hi != image->expected_members_hi
-			|| snapshot_epoch != image->transition_epoch))
-		return false;
-
-	for (node = 0; node < CLUSTER_MAX_NODES; node++) {
-		bool expected_member = semantic_activation_ack_member_present(
-			image->expected_members_lo, image->expected_members_hi, node);
-		ClusterMembershipState state = cluster_membership_get_state(node);
-
-		if (!expected_member) {
-			if (state == CLUSTER_MEMBER_MEMBER)
-				return false;
-			continue;
-		}
-		if (state != CLUSTER_MEMBER_MEMBER || image->expected[node].node_id != (uint32)node
-			|| image->expected[node].admitted_incarnation == 0
-			|| cluster_membership_get_last_admitted_incarnation(node)
-				   != image->expected[node].admitted_incarnation)
-			return false;
-
-		if (node == cluster_node_id) {
-			uint64 self_incarnation = cluster_qvotec_get_self_incarnation();
-
-			if (self_incarnation != 0 && self_incarnation != image->expected[node].boot_id)
-				return false;
-		} else {
-			uint64 observed_incarnation = 0;
-			uint64 observed_generation = 0;
-
-			if (cluster_reconfig_get_observed_slot(node, &observed_incarnation,
-												   &observed_generation)
-				&& (observed_generation == 0
-					|| observed_incarnation != image->expected[node].boot_id
-					|| cluster_reconfig_get_observed_epoch(node) != image->transition_epoch))
-				return false;
-		}
-	}
-
-	return true;
+	return semantic_activation_ack_terminal_identity_failure(image, &peer) == NULL;
 }
 
 void
@@ -3687,6 +3710,118 @@ semantic_activation_ack_source_open_carrier_not_contradicted(void)
 	return true;
 }
 
+/* Return the first refusal from the original short-circuit sequence. */
+static const char *
+semantic_terminal_retention_failure(ClusterSemanticActivationAckTableV1 *image,
+									SemanticActivationAdmissionSnapshot *gate, int *peer)
+{
+	if (semantic_activation_ack_ingress_pending(&semantic_activation_ack_local_ingress) != 0)
+		return "ingress_empty";
+	if (semantic_activation_ack_local_pending_send.pending_members_lo != 0)
+		return "send_low_empty";
+	if (semantic_activation_ack_local_pending_send.pending_members_hi != 0)
+		return "send_high_empty";
+	if (semantic_activation_ack_local_pending_send.invalidated)
+		return "send_valid";
+	if (semantic_activation_ack_local_request_origin.active)
+		return "origin_idle";
+	if (semantic_activation_ack_local_stage_ahead.count != 0)
+		return "stages_empty";
+	if (semantic_activation_ack_local_request_ahead.valid)
+		return "requests_empty";
+	if (!semantic_activation_ack_table_snapshot(image))
+		return "table_sample";
+	if (!semantic_activation_snapshot(gate))
+		return "gate_sample";
+	if (image->stage != CLUSTER_SEMANTIC_ACTIVATION_ACK_STAGE_OPEN_APPLIED)
+		return "open_stage";
+	if (image->flags
+		!= (CLUSTER_SEMANTIC_ACTIVATION_ACK_FLAG_EXPECTED_VALID
+			| CLUSTER_SEMANTIC_ACTIVATION_ACK_FLAG_COMPLETE))
+		return "flags";
+	if (image->expected_members_lo == 0)
+		return "expected_nonempty";
+	if (image->observed_members_lo != image->expected_members_lo)
+		return "low_complete";
+	if (image->observed_members_hi != image->expected_members_hi)
+		return "high_complete";
+	if (image->rollback_feature_bitmap != 0)
+		return "rollback_empty";
+	if (!semantic_activation_ack_image_structural(image))
+		return "structural";
+	if (!semantic_activation_full_ack_table_matches(
+			image->observed, image->observed_members_lo, image->observed_members_hi,
+			image->expected, image->expected_members_lo, image->expected_members_hi))
+		return "rows_equal";
+	if (gate->transition_closed)
+		return "gate_open";
+	if (gate->active_bits != image->target_feature_bitmap)
+		return "active_bits";
+	if (gate->record_generation != image->record_generation)
+		return "gate_generation";
+	if (gate->formation_epoch != image->transition_epoch)
+		return "gate_epoch";
+	if (cluster_epoch_get_current() != gate->formation_epoch)
+		return "live_epoch";
+	return semantic_activation_ack_terminal_identity_failure(image, peer);
+}
+
+static void
+semantic_trace_stop_state(const char *site, const ClusterSemanticActivationAckTableV1 *image,
+						  const SemanticActivationAdmissionSnapshot *gate)
+{
+	elog(LOG,
+		 "semantic stop %s node=%d stage=%u flags=%u nonce=" UINT64_FORMAT
+		 " observed=" UINT64_FORMAT "/" UINT64_FORMAT " expected=" UINT64_FORMAT "/" UINT64_FORMAT
+		 " epoch=" UINT64_FORMAT " gen=" UINT64_FORMAT " source=" UINT64_FORMAT
+		 " target=" UINT64_FORMAT " rollback=" UINT64_FORMAT " gate_valid=%d gate_closed=%d"
+		 " gate_epoch=" UINT64_FORMAT " gate_gen=" UINT64_FORMAT " gate_bits=" UINT64_FORMAT,
+		 site, cluster_node_id, image->stage, image->flags, image->round_nonce,
+		 image->observed_members_lo, image->observed_members_hi, image->expected_members_lo,
+		 image->expected_members_hi, image->transition_epoch, image->record_generation,
+		 image->source_feature_bitmap, image->target_feature_bitmap, image->rollback_feature_bitmap,
+		 gate != NULL, gate ? gate->transition_closed : -1, gate ? gate->formation_epoch : 0,
+		 gate ? gate->record_generation : 0, gate ? gate->active_bits : 0);
+	elog(LOG,
+		 "semantic stop %s predicates ingress=%u send_lo=" UINT64_FORMAT " send_hi=" UINT64_FORMAT
+		 " invalidated=%d origin=%d stages=%u ahead=%d"
+		 " structure=%d rows_match=%d current_epoch=" UINT64_FORMAT,
+		 site,
+		 (unsigned)semantic_activation_ack_ingress_pending(&semantic_activation_ack_local_ingress),
+		 semantic_activation_ack_local_pending_send.pending_members_lo,
+		 semantic_activation_ack_local_pending_send.pending_members_hi,
+		 semantic_activation_ack_local_pending_send.invalidated,
+		 semantic_activation_ack_local_request_origin.active,
+		 semantic_activation_ack_local_stage_ahead.count,
+		 semantic_activation_ack_local_request_ahead.valid,
+		 semantic_activation_ack_image_structural(image),
+		 semantic_activation_full_ack_table_matches(
+			 image->observed, image->observed_members_lo, image->observed_members_hi,
+			 image->expected, image->expected_members_lo, image->expected_members_hi),
+		 cluster_epoch_get_current());
+	for (int node = 0; node < CLUSTER_PHASE1_FULL_STOP_MEMBER_COUNT; node++) {
+		const SemanticActivationAckTuple *t = &image->expected[node];
+		uint64 boot = 0, generation = 0;
+		ClusterSfPeerCap cap = { 0 };
+		bool slot = cluster_reconfig_get_observed_slot(node, &boot, &generation);
+		bool link
+			= node != cluster_node_id && cluster_sf_peer_capability_record_snapshot(node, &cap);
+
+		elog(LOG,
+			 "semantic stop %s peer=%d state=%d admitted=" UINT64_FORMAT
+			 " expected_inc=" UINT64_FORMAT " expected_boot=" UINT64_FORMAT
+			 " expected_link=" UINT64_FORMAT " slot=%d boot=" UINT64_FORMAT " gen=" UINT64_FORMAT
+			 " epoch=" UINT64_FORMAT " fresh=%d cap_sample=%d"
+			 " connected=%d link_gen=%u cap_bits=%u",
+			 site, node, cluster_membership_get_state(node),
+			 cluster_membership_get_last_admitted_incarnation(node), t->admitted_incarnation,
+			 t->boot_id, t->control_connection_generation, slot, boot, generation,
+			 cluster_reconfig_get_observed_epoch(node),
+			 cluster_reconfig_get_observed_fresh_alive(node), link, cap.valid, cap.generation,
+			 cap.bits);
+	}
+}
+
 static void
 semantic_activation_ack_lmon_drain(void)
 {
@@ -3701,6 +3836,8 @@ semantic_activation_ack_lmon_drain(void)
 	uint64 publication_seq;
 	int32 current_coordinator_node;
 	uint32 consumed = 0;
+	const char *retention_failure;
+	int failed_peer = -1;
 	bool closed_image_valid;
 	bool closed_snapshot_valid;
 
@@ -3763,34 +3900,9 @@ semantic_activation_ack_lmon_drain(void)
 		 * Consumers and stage drivers remain fail-closed until current authority
 		 * is visible again; observable contradictions still invalidate the whole
 		 * round below. */
-		if (semantic_activation_ack_ingress_pending(&semantic_activation_ack_local_ingress) == 0
-			&& semantic_activation_ack_local_pending_send.pending_members_lo == 0
-			&& semantic_activation_ack_local_pending_send.pending_members_hi == 0
-			&& !semantic_activation_ack_local_pending_send.invalidated
-			&& !semantic_activation_ack_local_request_origin.active
-			&& semantic_activation_ack_local_stage_ahead.count == 0
-			&& !semantic_activation_ack_local_request_ahead.valid
-			&& semantic_activation_ack_table_snapshot(&terminal_image)
-			&& semantic_activation_snapshot(&terminal_snapshot)
-			&& terminal_image.stage == CLUSTER_SEMANTIC_ACTIVATION_ACK_STAGE_OPEN_APPLIED
-			&& terminal_image.flags
-				   == (CLUSTER_SEMANTIC_ACTIVATION_ACK_FLAG_EXPECTED_VALID
-					   | CLUSTER_SEMANTIC_ACTIVATION_ACK_FLAG_COMPLETE)
-			&& terminal_image.expected_members_lo != 0
-			&& terminal_image.observed_members_lo == terminal_image.expected_members_lo
-			&& terminal_image.observed_members_hi == terminal_image.expected_members_hi
-			&& terminal_image.rollback_feature_bitmap == 0
-			&& semantic_activation_ack_image_structural(&terminal_image)
-			&& semantic_activation_full_ack_table_matches(
-				terminal_image.observed, terminal_image.observed_members_lo,
-				terminal_image.observed_members_hi, terminal_image.expected,
-				terminal_image.expected_members_lo, terminal_image.expected_members_hi)
-			&& !terminal_snapshot.transition_closed
-			&& terminal_snapshot.active_bits == terminal_image.target_feature_bitmap
-			&& terminal_snapshot.record_generation == terminal_image.record_generation
-			&& terminal_snapshot.formation_epoch == terminal_image.transition_epoch
-			&& cluster_epoch_get_current() == terminal_snapshot.formation_epoch
-			&& semantic_activation_ack_terminal_identity_not_contradicted(&terminal_image))
+		retention_failure = semantic_terminal_retention_failure(&terminal_image, &terminal_snapshot,
+																&failed_peer);
+		if (retention_failure == NULL)
 			return;
 		closed_image_valid = semantic_activation_ack_table_snapshot(&closed_image);
 		closed_snapshot_valid
@@ -3815,6 +3927,14 @@ semantic_activation_ack_lmon_drain(void)
 			return;
 		/* Report the exact samples used by the failed retention check, before
 		 * clearing the carrier.  These observations do not grant authority. */
+		if (cluster_trace_tx_identity && closed_image_valid
+			&& (closed_image.expected_members_lo || closed_image.expected_members_hi)) {
+			elog(LOG,
+				 "semantic terminal retention first_false=%s peer=%d (preceding predicates true)",
+				 retention_failure, failed_peer);
+			semantic_trace_stop_state("retention", &closed_image,
+									  closed_snapshot_valid ? &closed_snapshot : NULL);
+		}
 		if (closed_image_valid
 			&& (closed_image.expected_members_lo != 0 || closed_image.expected_members_hi != 0))
 			ereport(
@@ -14709,6 +14829,21 @@ cluster_semantic_normal_stop_match(
 	result = CLUSTER_NORMAL_STOP_READY;
 	reason = "SEMANTIC_STOP_IDENTITY_READY";
 done:
+	if (cluster_trace_tx_identity && result == CLUSTER_NORMAL_STOP_PENDING) {
+		static uint64 reported_generation;
+		static uint64 reported_epoch;
+		if (reported_generation != open_record->record_generation
+			|| reported_epoch != open_record->transition_epoch) {
+			ClusterSemanticActivationAckTableV1 sample = { 0 };
+			SemanticActivationAdmissionSnapshot gate;
+
+			reported_generation = open_record->record_generation;
+			reported_epoch = open_record->transition_epoch;
+			(void)semantic_activation_ack_table_snapshot(&sample);
+			semantic_trace_stop_state("first_pending", &sample,
+									  semantic_activation_snapshot(&gate) ? &gate : NULL);
+		}
+	}
 	if (reason_out != NULL)
 		*reason_out = reason;
 	return result;

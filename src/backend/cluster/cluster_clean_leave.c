@@ -3797,6 +3797,43 @@ cl_normal_stop_wait_snapshot(char *out, Size out_size)
 	return true;
 }
 
+static void
+cl_normal_stop_trace_closure_proofs(void)
+{
+	uint32 maps[9];
+	uint64 epoch, request[CLUSTER_PHASE1_FULL_STOP_MEMBER_COUNT];
+	uint64 release[CLUSTER_PHASE1_FULL_STOP_MEMBER_COUNT];
+	uint64 incarnation[CLUSTER_PHASE1_FULL_STOP_MEMBER_COUNT];
+
+	LWLockAcquire(&cl_state->lock, LW_SHARED);
+	epoch = cl_normal_stop->epoch;
+	maps[0] = cl_state->ack_bitmap[0];
+	maps[1] = cl_state->phase1_release_request_sent[0];
+	maps[2] = cl_state->phase1_release_request_seen[0];
+	maps[3] = cl_state->phase1_release_reply_sent[0];
+	maps[4] = cl_state->phase1_release_reply_seen[0];
+	maps[5] = cl_state->phase1_release_receipt_sent[0];
+	maps[6] = cl_state->phase1_release_receipt_seen[0];
+	maps[7] = cl_state->phase1_post_stopped_reply_sent[0];
+	maps[8] = cl_state->phase1_post_stopped_reply_pending[0];
+	for (int node = 0; node < CLUSTER_PHASE1_FULL_STOP_MEMBER_COUNT; node++) {
+		request[node] = cl_normal_stop->peer_request_nonce[node];
+		release[node] = cl_state->phase1_release_request_nonce[node];
+		incarnation[node] = cl_normal_stop->member_incarnations[node];
+	}
+	LWLockRelease(&cl_state->lock);
+	elog(LOG,
+		 "semantic stop first_pending epoch=" UINT64_FORMAT
+		 " ack=%x requests_sent/seen=%x/%x replies_sent/seen=%x/%x receipts_sent/seen=%x/%x"
+		 " stopped_reply_sent/pending=%x/%x",
+		 epoch, maps[0], maps[1], maps[2], maps[3], maps[4], maps[5], maps[6], maps[7], maps[8]);
+	for (int node = 0; node < CLUSTER_PHASE1_FULL_STOP_MEMBER_COUNT; node++)
+		elog(LOG,
+			 "semantic stop first_pending peer=%d incarnation=" UINT64_FORMAT
+			 " predecessor_nonce=" UINT64_FORMAT " release_nonce=" UINT64_FORMAT,
+			 node, incarnation[node], request[node], release[node]);
+}
+
 /* Wait on the original checkpointer latch and the attempt's existing absolute
  * deadline. LMON's original completed duty and each cleaner's park wake this
  * latch; no sleep timer, renewed budget or second shutdown driver is added. */
@@ -3809,6 +3846,7 @@ cl_normal_stop_checkpoint_run(ClusterPhase1FullStopPlan *plan,
 	ClNormalStopCheckpointProgress progress = { 0 };
 	unsigned step = after_checkpoint ? 1 : 0;
 	uint32 expected = cl_normal_stop_config_service_mask();
+	bool semantic_pending_reported = false;
 	uint64 last_diagnostic_us = 0;
 	progress.after_checkpoint = after_checkpoint;
 	if (observation == NULL)
@@ -3870,6 +3908,12 @@ cl_normal_stop_checkpoint_run(ClusterPhase1FullStopPlan *plan,
 		if (result != CLUSTER_NORMAL_STOP_READY) {
 			char snapshot[256];
 			uint64 diagnostic_now = cluster_storage_quorum_now_us();
+			if (cluster_trace_tx_identity && !semantic_pending_reported
+				&& observation->reason != NULL
+				&& strcmp(observation->reason, "SEMANTIC_STOP_OBSERVATION_PENDING") == 0) {
+				semantic_pending_reported = true;
+				cl_normal_stop_trace_closure_proofs();
+			}
 			/* Passive on the existing wake path: no new timer or retry. */
 			if ((result == CLUSTER_NORMAL_STOP_INVALID
 				 || cluster_normal_stop_failure() != CLUSTER_NORMAL_STOP_FAILURE_NONE
