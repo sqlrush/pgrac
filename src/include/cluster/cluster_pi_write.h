@@ -98,9 +98,13 @@ cluster_pcm_pi_storage_cut_valid_v1(const ClusterPcmPiStorageCutV1 *cut)
 extern bool cluster_pcm_lock_pi_storage_snapshot_v1(BufferTag tag, ClusterPcmPiStorageCutV1 *out);
 extern bool cluster_pcm_lock_pi_storage_matches_v1(const ClusterPcmPiStorageCutV1 *cut);
 
-/* Verify an ordinary page against the complete current ROOT scope across sync. */
+/* Verify a versioned page against the complete current ROOT scope across sync. */
 extern bool cluster_bufmgr_readback_pi_storage_v1(const ClusterPageDataTargetV1 *target,
 	const ClusterPcmPiStorageCutV1 *cut, ClusterWalInputsV1 *inputs, ClusterPageDataReceiptV1 **out);
+/* A verified tombstone selects the existing SIDE terminal path; it is never DATA. */
+extern bool cluster_bufmgr_readback_pi_storage_status_v1(const ClusterPageDataTargetV1 *target,
+	const ClusterPcmPiStorageCutV1 *cut, ClusterWalInputsV1 *inputs,
+	ClusterPageDataReceiptV1 **out, bool *tombstoned);
 /* Read/fsync/read storage under the original SPACE0 identity owner. The
  * requested version must be terminal in the sealed full-source plan.
  * No DATA write or X acquisition. Output/ERROR ownership matches DATA. */
@@ -234,12 +238,17 @@ extern bool cluster_page_data_covers_local_pi_v1(const ClusterPageDataReceiptV1 
 												 const ClusterWalSourceRef *sources,
 												 uint32 source_count,
 												 const ClusterPcmLocalPiSnapshotV1 *local);
-/* This selects the ordinary PAGE family after the caller has proven that
- * the resource actually owns WAL-backed PI. SPACE uses its SIDE proof. */
 static inline bool
 cluster_pi_ordinary_version_fork(ForkNumber forknum)
 {
 	return forknum == MAIN_FORKNUM || forknum == VISIBILITYMAP_FORKNUM;
+}
+
+static inline bool
+cluster_pi_versioned_page(ForkNumber forknum, BlockNumber blockno)
+{
+	return cluster_pi_ordinary_version_fork(forknum)
+		|| (forknum == SPACE_FORKNUM && blockno <= 1);
 }
 
 /* Process-local observations. Consumers take differences within one process

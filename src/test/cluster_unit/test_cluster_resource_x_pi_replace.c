@@ -172,7 +172,8 @@ replace_start_phase(ReplaceFixture *f, unsigned phase)
 	memset(f, 0, sizeof(*f));
 	PcmState mode = PCM_STATE_S;
 #ifdef PGRAC_TEST_REAL_SOURCE_COVERAGE
-	if (coverage_space || coverage_holder == PCM_STATE_X) mode = PCM_STATE_X;
+	if (coverage_space) mode = coverage_space_mode;
+	else if (coverage_holder == PCM_STATE_X) mode = PCM_STATE_X;
 #endif
 	if (!pi_start_target_service_connection(&f->old, true, 2, mode, PCM_STATE_S, 0, 2)) return false;
 	f->request = pi_request(&f->old);
@@ -197,6 +198,12 @@ replace_start_phase(ReplaceFixture *f, unsigned phase)
 	if (coverage_holder != PCM_STATE_N)
 		return true; /* The resident handoff compares the same WAL mutation. */
 	if (coverage_space) {
+		if (coverage_space_target == PCM_STATE_S) {
+			f->last = f->old.last;
+			memcpy(f->page.data, f->old.source.page.data, BLCKSZ);
+			f->prepared.generation = f->old.source.finished.generation + 1;
+			return true;
+		}
 		f->block.common.target_mode = PCM_STATE_X;
 		f->block.body.acquire_decision.required_holders_bitmap =
 			f->block.body.acquire_decision.holders_bitmap & ~(UINT32_C(1) << 3);

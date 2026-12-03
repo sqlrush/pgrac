@@ -6021,7 +6021,7 @@ space_data_rejects_missing_or_substituted_original_contribution(void)
 		ClusterWalSourceRef sources[2], selected[2];
 		ClusterPageWalBindingV1 ancestor;
 		ClusterPageDataReceiptV1 *receipt = NULL;
-		ClusterPcmPiWriteCutV1 cut, untouched;
+		ClusterPcmPiWriteCutV1 cut, untouched, proven;
 		ClusterThreadRecoveryFabricPlanV1 *fabric;
 		space_receipt_setup(1, sources, &ancestor);
 		cut = data_pi_cut();
@@ -6046,10 +6046,13 @@ space_data_rejects_missing_or_substituted_original_contribution(void)
 		fabric = space_contribution_plan(selected, false, fault == 7, fault != 8);
 		UT_ASSERT(!cluster_page_data_bind_plan_v1(receipt, fabric));
 		memset(&untouched, 0xa5, sizeof(untouched));
-		cut = untouched;
-		UT_ASSERT(!cluster_page_data_pi_proof_v1(
-			receipt, cluster_thread_recovery_fabric_page_plan_v1(fabric), selected, 2, &cut));
-		UT_ASSERT_EQ(memcmp(&cut, &untouched, sizeof(cut)), 0);
+		proven = untouched;
+		/* An unsealed fabric exposes no PAGE plan. The original live
+		 * writer can independently prove its synchronized disk version. */
+		UT_ASSERT_EQ(cluster_thread_recovery_fabric_page_plan_v1(fabric) == NULL, fault == 8);
+		UT_ASSERT_EQ(cluster_page_data_pi_proof_v1(receipt,
+			cluster_thread_recovery_fabric_page_plan_v1(fabric), selected, 2, &proven), fault == 8);
+		UT_ASSERT_EQ(memcmp(&proven, fault == 8 ? &cut : &untouched, sizeof(proven)), 0);
 		UT_ASSERT_EQ(pi_discards + logical_pi_retire_calls, 0);
 		cluster_page_data_receipt_free_v1(&receipt);
 		cluster_thread_recovery_fabric_plan_destroy_v1(&fabric);
@@ -6142,13 +6145,9 @@ remote_space_receipt_rebinds_receiver_plan_before_physical_ack(void)
 	clean();
 }
 
-static ClusterThreadRecoveryFabricPlanV1 *
-space_storage_fixture(int block, bool later, bool gap, ClusterWalSourceRef sources[2],
-					  ClusterPageWalBindingV1 *ancestor, ClusterPcmPiStorageCutV1 *cut)
+static void
+space_storage_cut(int block, ClusterPcmPiStorageCutV1 *cut)
 {
-	ClusterThreadRecoveryFabricPlanV1 *plan;
-	space_receipt_setup(block, sources, ancestor);
-	plan = space_contribution_plan(sources, later, gap, true);
 	memset(cut, 0, sizeof(*cut));
 	cut->resource = descriptors[block].bufferdesc.tag;
 	cut->authority.state = PCM_STATE_N;
@@ -6167,7 +6166,250 @@ space_storage_fixture(int block, bool later, bool gap, ClusterWalSourceRef sourc
 	resident[block] = false;
 	storage_read = true;
 	writes = syncs = reads = wal_flushes = 0;
+}
+
+static ClusterThreadRecoveryFabricPlanV1 *
+space_storage_fixture(int block, bool later, bool gap, ClusterWalSourceRef sources[2],
+					  ClusterPageWalBindingV1 *ancestor, ClusterPcmPiStorageCutV1 *cut)
+{
+	ClusterThreadRecoveryFabricPlanV1 *plan;
+	space_receipt_setup(block, sources, ancestor);
+	plan = space_contribution_plan(sources, later, gap, true);
+	space_storage_cut(block, cut);
 	return plan;
+}
+
+static void
+space_version_readback_setup(int block, ClusterWalSourceRef sources[2],
+							ClusterPageWalBindingV1 *ancestor, ClusterPcmPiStorageCutV1 *cut)
+{
+	space_receipt_setup(block, sources, ancestor);
+	space_storage_cut(block, cut);
+	cut->master_session_incarnation = writer.claim.identity.origin_owner_incarnation;
+	recovered_count = 2;
+	recovered_pinned = recovered_ready = true;
+	recovered_state = CLUSTER_MEMBER_MEMBER;
+	recovered_boot = cut->master_session_incarnation;
+	for (uint32 i = 0; i < recovered_count; i++) {
+		recovered_inputs[i] = (ClusterWalInputV1){0};
+		recovered_inputs[i].source = sources[i];
+		recovered_inputs[i].kind = CLUSTER_WAL_INPUT_CHECKPOINT;
+		recovered_inputs[i].checkpoint.lifecycle = CLUSTER_CONTROL_ROOT_LIFECYCLE_OPEN;
+		recovered_inputs[i].current = true;
+	}
+}
+
+static void
+space_readback_authenticates_both_typed_disk_pages_without_a_plan(void)
+{
+	for (int block = 0; block < 2; block++) {
+		ClusterWalSourceRef sources[2];
+		ClusterPcmPiStorageCutV1 cut, proven;
+		ClusterPageWalBindingV1 ancestor;
+		ClusterPageDataReceiptV1 *receipt = NULL;
+		ClusterPiDataFactV1 fact = {0};
+		ClusterPageDataTargetV1 requested;
+		space_version_readback_setup(block, sources, &ancestor, &cut);
+		requested = target;
+		memset(&requested.version, 0, sizeof(requested.version));
+		UT_ASSERT(cluster_bufmgr_readback_pi_storage_v1(&requested, &cut, (void *)1, &receipt));
+		UT_ASSERT_EQ(reads, 2);
+		UT_ASSERT_EQ(syncs, 1);
+		UT_ASSERT_EQ(writes + wal_flushes, 0);
+		UT_ASSERT(cluster_page_data_pi_fact_v1(receipt, &fact));
+		UT_ASSERT(cluster_pi_data_is_readback(&fact));
+		UT_ASSERT(rf_page_version_equal_v1(&target.version, &fact.binding.version));
+		UT_ASSERT(cluster_page_data_pi_storage_proof_v1(receipt, NULL, sources, 2, &proven));
+		cluster_page_data_receipt_free_v1(&receipt);
+		clean();
+	}
+}
+
+static void
+space_readback_checks_typed_key_incarnation_and_fences(void)
+{
+	for (int block = 0; block < 2; block++)
+		for (int fault_kind = 0; fault_kind < 10; fault_kind++) {
+			ClusterWalSourceRef sources[2];
+			ClusterPcmPiStorageCutV1 cut;
+			ClusterPageWalBindingV1 ancestor;
+			ClusterPageDataReceiptV1 *receipt = NULL;
+			ClusterSpaceIdentity wrong;
+			PGAlignedBlock disk;
+			space_version_readback_setup(block, sources, &ancestor, &cut);
+			wrong = identity;
+			if (fault_kind == 0) wrong.key.locator.relNumber++;
+			if (fault_kind == 1) wrong.incarnation[0]++;
+			if (fault_kind == 2) wrong.state = CLUSTER_SPACE_IDENTITY_TOMBSTONED;
+			if (fault_kind <= 3) {
+				if ((block == 0) != (fault_kind == 3)) {
+					UT_ASSERT(cluster_space_identity_page_encode(&wrong, target.version.mutation_token,
+						disk.data, BLCKSZ));
+				} else {
+					ClusterSpaceReservation reservation = {0};
+					reservation.identity = wrong;
+					reservation.next_block = 17;
+					UT_ASSERT(cluster_space_reservation_page_encode(&reservation,
+						target.version.mutation_token, disk.data, BLCKSZ));
+				}
+				PageSetChecksumInplace(disk.data, block);
+				UT_ASSERT_EQ(pwrite(fileno(file), disk.data, BLCKSZ, 0), BLCKSZ);
+			}
+			if (fault_kind == 4) bad_checksum = true;
+			if (fault_kind == 5) bad_bytes = true;
+			if (fault_kind == 6) storage_cut_changed = true;
+			if (fault_kind == 7) recovered_inputs[0].checkpoint.lifecycle = CLUSTER_CONTROL_ROOT_LIFECYCLE_RECOVERY_REQUIRED;
+			if (fault_kind == 8) cut.master_session_incarnation++;
+			if (fault_kind == 9) {
+				if (block == 0) cut.resource.blockNum++;
+				else storage_space_changed = true;
+			}
+			UT_ASSERT(!cluster_bufmgr_readback_pi_storage_v1(&target, &cut, (void *)1, &receipt));
+			UT_ASSERT(receipt == NULL);
+			if (fault_kind <= 4)
+				UT_ASSERT(reads >= 1);
+			if (fault_kind == 5 || fault_kind == 6)
+				UT_ASSERT(reads == 2 && syncs == 1);
+			UT_ASSERT_EQ(writes + pi_discards + logical_pi_retire_calls, 0);
+			cluster_page_data_receipt_free_v1(&receipt);
+			clean();
+		}
+}
+
+static void
+space_readback_routes_only_verified_tombstones_to_terminal_proof(void)
+{
+	for (int block = 0; block < 2; block++)
+		for (int mode = 0; mode < 5; mode++) {
+			ClusterWalSourceRef sources[2];
+			ClusterPcmPiStorageCutV1 cut;
+			ClusterPageWalBindingV1 ancestor;
+			ClusterPageDataReceiptV1 *receipt = NULL;
+			ClusterSpaceReservation reservation = {0};
+			bool tombstoned = false;
+			space_version_readback_setup(block, sources, &ancestor, &cut);
+			identity.state = CLUSTER_SPACE_IDENTITY_TOMBSTONED;
+			UT_ASSERT(cluster_space_identity_page_encode(&identity, target.version.mutation_token,
+				pages[0].data, BLCKSZ));
+			reservation.identity = identity;
+			UT_ASSERT(cluster_space_reservation_page_encode(&reservation, target.version.mutation_token,
+				pages[1].data, BLCKSZ));
+			PageSetChecksumInplace(pages[block].data, block);
+			UT_ASSERT_EQ(pwrite(fileno(file), pages[block].data, BLCKSZ, 0), BLCKSZ);
+			if (mode == 1) bad_checksum = true;
+			if (mode == 2) storage_cut_changed = true;
+			if (mode == 3) target.version.segment_incarnation[0]++;
+			if (mode == 4) recovered_inputs[0].checkpoint.lifecycle = CLUSTER_CONTROL_ROOT_LIFECYCLE_RECOVERY_REQUIRED;
+			UT_ASSERT(!cluster_bufmgr_readback_pi_storage_status_v1(&target, &cut, (void *)1,
+				&receipt, &tombstoned));
+			UT_ASSERT_EQ(tombstoned, mode == 0);
+			UT_ASSERT(!receipt && !pi_discards);
+			if (mode == 0)
+				UT_ASSERT(reads == 2 && syncs == 1);
+			clean();
+		}
+}
+
+static void
+space_holder_checks_version_and_live_notice_before_retirement(void)
+{
+	for (int block = 0; block < 2; block++)
+		for (int mode = 0; mode < 9; mode++) {
+			ClusterWalSourceRef sources[2];
+			ClusterPcmPiStorageCutV1 cut;
+			ClusterPageWalBindingV1 ancestor;
+			ClusterPageDataReceiptV1 *receipt = NULL, *imported = NULL;
+			ClusterPiPhysicalAckV1 *ack = NULL;
+			bool older = false;
+			space_version_readback_setup(block, sources, &ancestor, &cut);
+			UT_ASSERT(cluster_bufmgr_readback_pi_storage_v1(&target, &cut, (void *)1, &receipt));
+			if (receipt == NULL) continue;
+			UT_ASSERT(cluster_page_data_pi_fact_v1(receipt, &notice_fact));
+			notice_ready = true;
+			writer = sources[0];
+			cluster_node_id = 0;
+			UT_ASSERT(cluster_page_data_from_notice_v1((void *)1, 0, &imported));
+			ancestor.version.mutation_token = target.version.mutation_token;
+			if (mode == 1) ancestor.version.mutation_token--;
+			if (mode == 2) ancestor.version.mutation_token++;
+			if (mode == 3) ancestor.version.mutation_token = scn_encode(1, target.version.mutation_token);
+			space_physical_pi(&ancestor, 0);
+			logical_pi.resource = cut.resource;
+			logical_pi.revision = logical_pi.binding_generation = 1;
+			logical_pi.first = logical_pi.last = ancestor;
+			if (mode == 4) logical_pi.last.version.segment_incarnation[0]++;
+			if (mode == 5) notice_ready = false;
+			if (mode == 6) recovered_boot++;
+			if (mode == 7) logical_pi.last.rmid = RM_HEAP_ID;
+			if (mode == 8) logical_pi.first.info = block == 0 ? XLOG_SMGR_SPACE_RESERVATION : XLOG_SMGR_TRUNCATE;
+			UT_ASSERT_EQ(cluster_bufmgr_ack_pi_at_data_status_v1(imported, NULL, sources, 2,
+				(void *)1, &ack, &older), mode < 2);
+			UT_ASSERT_EQ(ack != NULL, mode < 2);
+			UT_ASSERT_EQ(older, mode == 2);
+			UT_ASSERT_EQ(pi_discards, mode < 2);
+			UT_ASSERT_EQ(resident[block], mode >= 2);
+			cluster_page_data_pi_ack_free_v1(&ack);
+			cluster_page_data_receipt_free_v1(&imported);
+			cluster_page_data_receipt_free_v1(&receipt);
+			clean();
+		}
+}
+
+static void
+space_unbound_mirror_matches_only_the_certified_live_disk_image(void)
+{
+	for (int block = 0; block < 2; block++) {
+		ClusterWalSourceRef sources[2];
+		ClusterPcmPiStorageCutV1 cut;
+		ClusterPageWalBindingV1 ancestor;
+		ClusterPageDataReceiptV1 *receipt = NULL;
+		ClusterPiPhysicalAckV1 *ack = NULL;
+		BufferDesc *buf = &descriptors[block].bufferdesc;
+		PGAlignedBlock original;
+		uint32 state;
+		space_version_readback_setup(block, sources, &ancestor, &cut);
+		UT_ASSERT(cluster_bufmgr_readback_pi_storage_v1(&target, &cut, (void *)1, &receipt));
+		if (receipt == NULL) continue;
+		memcpy(original.data, pages[block].data, BLCKSZ);
+		resident[block] = true;
+		buf->pcm_state = PCM_STATE_N;
+		buf->buffer_type = BUF_TYPE_PI;
+		state = LockBufHdr(buf);
+		cluster_page_wal_reset_reuse_locked(buf);
+		UnlockBufHdr(buf, (state & BM_TAG_VALID) | BM_PERMANENT);
+		pin_resident_pi_wait(buf);
+		pages[block].data[BLCKSZ - 1] ^= 1;
+		PageSetChecksumInplace(pages[block].data, block);
+		UT_ASSERT(!cluster_bufmgr_ack_pi_at_data_v1(receipt, NULL, sources, 2, (void *)1, &ack));
+		UT_ASSERT_EQ(logical_pi_retire_calls, 0);
+		memcpy(pages[block].data, original.data, BLCKSZ);
+		UT_ASSERT(cluster_bufmgr_ack_pi_at_data_v1(receipt, NULL, sources, 2, (void *)1, &ack));
+		UT_ASSERT_EQ(logical_pi_retire_calls, 1);
+		UT_ASSERT_EQ(pi_discards, 0);
+		UT_ASSERT_EQ(BUF_STATE_GET_REFCOUNT(pg_atomic_read_u32(&buf->state)), 1);
+		UT_ASSERT_EQ(buf->buffer_type, BUF_TYPE_PI);
+		pg_atomic_write_u32(&own[block].flags, 0);
+		pg_atomic_fetch_sub_u32(&buf->state, 1);
+		cluster_page_data_pi_ack_free_v1(&ack);
+		cluster_page_data_receipt_free_v1(&receipt);
+		clean();
+	}
+}
+
+static void
+space_current_writer_proves_only_live_versions_without_a_plan(void)
+{
+	for (int block = 0; block < 2; block++)
+		for (int tombstone = 0; tombstone < 2; tombstone++) {
+			ClusterPageDataReceiptV1 *receipt = NULL;
+			ClusterPcmPiWriteCutV1 cut, proven;
+			space_fixture(block, tombstone);
+			cut = data_pi_cut();
+			UT_ASSERT(cluster_bufmgr_write_tag_data_at_cut_v1(&identity.key, &cut, &receipt));
+			UT_ASSERT_EQ(cluster_page_data_pi_proof_v1(receipt, NULL, &writer, 1, &proven), !tombstone);
+			cluster_page_data_receipt_free_v1(&receipt);
+			clean();
+		}
 }
 
 static void
@@ -6853,7 +7095,13 @@ int
 main(void)
 {
 #ifndef PGRAC_TEST_REAL_PI_WRITEBACK
-	UT_PLAN(102);
+	UT_PLAN(108);
+	UT_RUN(space_readback_routes_only_verified_tombstones_to_terminal_proof);
+	UT_RUN(space_unbound_mirror_matches_only_the_certified_live_disk_image);
+	UT_RUN(space_readback_authenticates_both_typed_disk_pages_without_a_plan);
+	UT_RUN(space_readback_checks_typed_key_incarnation_and_fences);
+	UT_RUN(space_holder_checks_version_and_live_notice_before_retirement);
+	UT_RUN(space_current_writer_proves_only_live_versions_without_a_plan);
 	UT_RUN(new_boot_answers_only_for_its_own_empty_pi);
 	UT_RUN(ordinary_forwarded_pi_retires_after_origin_wal_recycling);
 	UT_RUN(version_refusal_keeps_physical_pi_before_ack);

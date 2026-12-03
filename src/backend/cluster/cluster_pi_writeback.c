@@ -165,6 +165,7 @@ typedef struct WritebackBatch {
 	uint32 ack_count[CLUSTER_PI_WRITEBACK_MAX];
 	uint32 group_indices[CLUSTER_PI_WRITEBACK_MAX];
 	bool qualified[CLUSTER_PI_WRITEBACK_MAX];
+	bool terminal_space[CLUSTER_PI_WRITEBACK_MAX];
 	ClusterPiDataV1 *data_job;
 	ClusterPiWritebackJobV1 *physical_job;
 	ClusterWalInputsV1 *inputs;
@@ -299,6 +300,17 @@ wb_tag(const ClusterPiDataFactV1 *f)
 {
 	return f->write_cut.binding_generation != 0 ? &f->write_cut.holder.assertion.resource
 												: &f->storage_cut.resource;
+}
+
+/* An XACT record on a SPACE page needs the original committed removal
+ * proof. Only the structural plan can authorize it. */
+static bool
+wb_space_terminal_record(const ClusterPiDataFactV1 *fact)
+{
+	return fact->binding.identity.forknum == SPACE_FORKNUM
+		&& fact->binding.rmid == RM_XACT_ID
+		&& (fact->binding.info & XLOG_XACT_OPMASK) == XLOG_XACT_COMMIT
+		&& (fact->binding.info & XLOG_XACT_HAS_INFO) != 0;
 }
 
 static int32
@@ -2418,7 +2430,7 @@ wb_process_remote_notice(void)
 	const RfPageOnlinePlanV1 *page;
 	uint64 records, epoch;
 	uint32 count, request_count;
-	bool needs_plan = false, has_ordinary = false;
+	bool needs_plan = false, has_versioned_data = false;
 	bool v2 = wb_notice->version == 2;
 	ClusterControlRootResult result;
 	RfPageProofDetailV1 detail;
@@ -2455,12 +2467,12 @@ wb_process_remote_notice(void)
 	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 		goto invalid;
 	for (uint32 i = 0; i < request_count; i++) {
+		const ClusterPiDataFactV1 *fact = v2 ? wb_v2_page(&request_v2.facts[i]) : &request.facts[i];
 		if ((v2 && request_v2.facts[i].kind != CLUSTER_PI_WRITEBACK_DATA_V2)
-			|| !cluster_pi_ordinary_version_fork(wb_tag(v2 ? wb_v2_page(&request_v2.facts[i])
-															: &request.facts[i])->forkNum))
+			|| wb_space_terminal_record(fact))
 			needs_plan = true;
 		else
-			has_ordinary = true;
+			has_versioned_data = true;
 	}
 	if (needs_plan && wb_notice->plan == NULL) {
 		result = cluster_wal_inputs_contributions_v1(wb_notice->inputs, true, &wb_notice->plan,
@@ -2471,10 +2483,10 @@ wb_process_remote_notice(void)
 						 peer->claim.identity.origin_owner_incarnation);
 		/* A mixed notice permits an ordered partial ACK. A missing
 		 * structural plan cannot invalidate independently certified DATA. */
-		if (result == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT && !has_ordinary)
+		if (result == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT && !has_versioned_data)
 			goto wait;
 		if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY
-			&& !(has_ordinary && wb_notice->plan == NULL
+			&& !(has_versioned_data && wb_notice->plan == NULL
 				 && (result == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT
 					 || result == CLUSTER_CONTROL_ROOT_RANGE_INVALID)))
 			goto invalid;
@@ -2528,11 +2540,11 @@ wb_process_remote_notice(void)
 														   &structural_ack)
 				  && cluster_page_structural_pi_ack_export_v2(structural_ack, structural, &native);
 		else {
-			bool ordinary = cluster_pi_ordinary_version_fork(wb_tag(fact)->forkNum);
+			bool versioned = !wb_space_terminal_record(fact);
 
 			valid = cluster_page_data_from_notice_v1(wb_notice, i, &receipt)
-					&& (ordinary || cluster_page_data_bind_plan_v1(receipt, wb_notice->plan))
-					&& cluster_bufmgr_ack_pi_at_data_status_v1(receipt, ordinary ? NULL : page, sources, count,
+					&& (versioned || cluster_page_data_bind_plan_v1(receipt, wb_notice->plan))
+					&& cluster_bufmgr_ack_pi_at_data_status_v1(receipt, versioned ? NULL : page, sources, count,
 														wb_notice->inputs, &ack, &disk_older)
 					&& cluster_page_data_pi_ack_export_v1(ack, receipt, &native);
 		}
@@ -2825,38 +2837,43 @@ wb_batch_data(void)
 	return true;
 }
 
-static bool
-wb_batch_storage(uint32 index, const RfPageOnlinePlanV1 *page)
+static void
+wb_batch_readback(uint32 index)
 {
-	RfPageOnlineTargetViewV1 view;
-	ClusterPageDataTargetV1 target = { 0 };
 	const BufferTag *tag = &wb_batch->tags[index];
+	ClusterPageDataTargetV1 target = {0};
 
-	if (wb_batch->tags[index].forkNum == SPACE_FORKNUM) {
-		ClusterSpaceIdentityKey key = { 0 };
-		key.system_identifier = wb_batch->local.claim.identity.system_identifier;
-		key.database_incarnation = wb_batch->local.claim.database_incarnation;
-		memcpy(key.storage_uuid, wb_batch->local.claim.identity.storage_uuid, 16);
-		key.locator = BufTagGetRelFileLocator(&wb_batch->tags[index]);
-		return cluster_bufmgr_observe_pi_space_storage_v1(
-			&key, &wb_batch->storage_cuts[index], wb_batch->plan, wb_batch->sources,
-			wb_batch->source_count, &wb_batch->receipts[index]);
-	}
 	target.database_incarnation = wb_batch->local.claim.database_incarnation;
 	target.identity.system_identifier = wb_batch->local.claim.identity.system_identifier;
 	memcpy(target.identity.storage_uuid, wb_batch->local.claim.identity.storage_uuid, 16);
 	target.identity.locator = BufTagGetRelFileLocator(tag);
 	target.identity.forknum = tag->forkNum;
 	target.identity.blockno = tag->blockNum;
-	if (page == NULL && cluster_pi_ordinary_version_fork(tag->forkNum))
-		return cluster_bufmgr_readback_pi_storage_v1(&target, &wb_batch->storage_cuts[index],
-			wb_batch->inputs, &wb_batch->receipts[index]);
-	if (!rf_page_online_plan_find_target_v1(page, &target.identity, &view))
-		return false;
-	target.version = view.expected_result;
-	return cluster_bufmgr_observe_pi_storage_plan_v1(&target, &wb_batch->storage_cuts[index],
-							wb_batch->plan, wb_batch->sources, wb_batch->source_count,
-							&wb_batch->receipts[index]);
+	(void) cluster_bufmgr_readback_pi_storage_status_v1(&target, &wb_batch->storage_cuts[index],
+			wb_batch->inputs, &wb_batch->receipts[index], &wb_batch->terminal_space[index]);
+}
+
+static const RfPageOnlinePlanV1 *
+wb_batch_page_plan(uint32 index)
+{
+	return wb_batch->terminal_space[index] && wb_batch->plan != NULL
+		? cluster_thread_recovery_fabric_page_plan_v1(wb_batch->plan) : NULL;
+}
+
+static bool
+wb_batch_terminal_storage(uint32 index)
+{
+	ClusterSpaceIdentityKey key = {0};
+	ClusterPiDataFactV1 fact;
+
+	key.system_identifier = wb_batch->local.claim.identity.system_identifier;
+	key.database_incarnation = wb_batch->local.claim.database_incarnation;
+	memcpy(key.storage_uuid, wb_batch->local.claim.identity.storage_uuid, 16);
+	key.locator = BufTagGetRelFileLocator(&wb_batch->tags[index]);
+	return cluster_bufmgr_observe_pi_space_storage_v1(&key, &wb_batch->storage_cuts[index],
+			wb_batch->plan, wb_batch->sources, wb_batch->source_count, &wb_batch->receipts[index])
+		&& cluster_page_data_pi_fact_v1(wb_batch->receipts[index], &fact)
+		&& wb_space_terminal_record(&fact);
 }
 
 static bool
@@ -3077,37 +3094,53 @@ cluster_pi_writeback_checkpointer_tick_v1(void)
 		goto done;
 	}
 	if (wb_batch->source_count == 0) {
-		bool needs_plan = false;
+		const BufferTag *terminal_tag = NULL;
+		bool has_versioned_data = false;
 		uint64 records;
 		RfPageProofDetailV1 detail;
-		for (uint32 i = 0; i < wb_batch->count; i++)
-			if (!cluster_pi_ordinary_version_fork(wb_batch->tags[i].forkNum))
-				needs_plan = true;
-		if (needs_plan) {
+		for (uint32 i = 0; i < wb_batch->count; i++) {
+			ClusterPiDataFactV1 fact;
+			if (!wb_batch->terminal_space[i] && wb_batch->receipts[i] == NULL
+				&& wb_batch->storage_cuts[i].binding_generation != 0)
+				wb_batch_readback(i);
+			if (wb_batch->write_cuts[i].binding_generation != 0
+				&& wb_batch->tags[i].forkNum == SPACE_FORKNUM
+				&& cluster_page_data_pi_fact_v1(wb_batch->receipts[i], &fact))
+				wb_batch->terminal_space[i] = wb_space_terminal_record(&fact);
+			if (wb_batch->terminal_space[i])
+				terminal_tag = &wb_batch->tags[i];
+			else if (wb_batch->receipts[i] != NULL)
+				has_versioned_data = true;
+		}
+		if (terminal_tag != NULL) {
 			result = cluster_wal_inputs_contributions_v1(wb_batch->inputs, true, &wb_batch->plan,
 														 &records, &detail);
-			wb_plan_rejected(result, detail, &wb_batch->tags[0], cluster_node_id, wb_batch->epoch,
+			wb_plan_rejected(result, detail, terminal_tag, cluster_node_id, wb_batch->epoch,
 							 wb_batch->local.claim.identity.origin_owner_incarnation);
-			if (result == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT)
+			if (result == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT && !has_versioned_data)
 				goto wait;
-			if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+			if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY
+				&& !(has_versioned_data && wb_batch->plan == NULL
+					&& (result == CLUSTER_CONTROL_ROOT_RANGE_INVALID
+						|| result == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT)))
 				goto done;
 		}
-		if (!(needs_plan ? wb_plan_sources(wb_batch->plan, wb_batch->sources, &wb_batch->source_count)
+		if (!(wb_batch->plan != NULL ? wb_plan_sources(wb_batch->plan, wb_batch->sources, &wb_batch->source_count)
 						 : wb_input_sources(wb_batch->inputs, wb_batch->sources, &wb_batch->source_count)))
 			goto done;
 		for (uint32 i = 0; i < wb_batch->count; i++) {
 			ClusterPcmPiWriteCutV1 x;
 			ClusterPcmPiStorageCutV1 s;
-			bool ordinary = cluster_pi_ordinary_version_fork(wb_batch->tags[i].forkNum);
+			bool versioned = !wb_batch->terminal_space[i];
 
-			page = ordinary ? NULL : cluster_thread_recovery_fabric_page_plan_v1(wb_batch->plan);
-			if (wb_batch->storage_cuts[i].binding_generation != 0)
-				(void)wb_batch_storage(i, page);
+			page = wb_batch_page_plan(i);
+			if (!versioned && wb_batch->storage_cuts[i].binding_generation != 0
+				&& (page == NULL || !wb_batch_terminal_storage(i)))
+				cluster_page_data_receipt_free_v1(&wb_batch->receipts[i]);
 			AbsorbSyncRequests();
 			wb_batch->qualified[i]
 				= wb_batch->receipts[i] != NULL
-				  && (ordinary || cluster_page_data_bind_plan_v1(wb_batch->receipts[i], wb_batch->plan))
+				  && (versioned || (page != NULL && cluster_page_data_bind_plan_v1(wb_batch->receipts[i], wb_batch->plan)))
 				  && (cluster_page_data_pi_proof_v1(wb_batch->receipts[i], page, wb_batch->sources,
 													wb_batch->source_count, &x)
 					  || cluster_page_data_pi_storage_proof_v1(wb_batch->receipts[i], page,
@@ -3143,8 +3176,7 @@ cluster_pi_writeback_checkpointer_tick_v1(void)
 				for (uint32 j = 0; j < wb_batch->group_count; j++) {
 					uint32 i = wb_batch->group_indices[j], n = wb_batch->ack_count[i];
 					bool disk_older = false;
-					page = cluster_pi_ordinary_version_fork(wb_batch->tags[i].forkNum) ? NULL
-						: cluster_thread_recovery_fabric_page_plan_v1(wb_batch->plan);
+					page = wb_batch_page_plan(i);
 					if (n >= RESOURCE_X_PROTOCOL_NODE_LIMIT
 						|| !cluster_bufmgr_ack_pi_at_data_status_v1(
 							wb_batch->receipts[i], page, wb_batch->sources, wb_batch->source_count,
@@ -3163,8 +3195,7 @@ cluster_pi_writeback_checkpointer_tick_v1(void)
 			if (!wb_batch_peer(node, &peer)) {
 				for (uint32 j = 0; j < wb_batch->group_count; j++) {
 					uint32 i = wb_batch->group_indices[j], n = wb_batch->ack_count[i];
-					page = cluster_pi_ordinary_version_fork(wb_batch->tags[i].forkNum) ? NULL
-						: cluster_thread_recovery_fabric_page_plan_v1(wb_batch->plan);
+					page = wb_batch_page_plan(i);
 					if (n >= RESOURCE_X_PROTOCOL_NODE_LIMIT
 						|| !cluster_bufmgr_ack_recovered_pi_at_data_v1(
 							wb_batch->receipts[i], page, wb_batch->sources, wb_batch->source_count,
@@ -3202,7 +3233,7 @@ cluster_pi_writeback_checkpointer_tick_v1(void)
 				/* An omitted ordinary page stays pending. The holder owns the
 				 * reason (including an older disk); count actual import failures here. */
 				if (n >= RESOURCE_X_PROTOCOL_NODE_LIMIT
-					|| !cluster_pi_ordinary_version_fork(wb_batch->tags[i].forkNum)
+					|| wb_batch->terminal_space[i]
 					|| !cluster_page_data_pi_fact_v1(wb_batch->receipts[i], &fact)
 					|| wb_reply_contains_data(wb_batch->physical_job, &fact))
 					wb_rejected(CLUSTER_PI_WRITEBACK_REMOTE_ACK, &wb_batch->tags[i], node,
@@ -3219,8 +3250,7 @@ cluster_pi_writeback_checkpointer_tick_v1(void)
 	for (uint32 i = 0; i < wb_batch->count; i++) {
 		uint32 holders;
 		bool completed;
-		page = cluster_pi_ordinary_version_fork(wb_batch->tags[i].forkNum) ? NULL
-						: cluster_thread_recovery_fabric_page_plan_v1(wb_batch->plan);
+		page = wb_batch_page_plan(i);
 		if (!wb_batch->qualified[i])
 			continue;
 		if (wb_batch->write_cuts[i].binding_generation != 0)

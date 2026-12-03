@@ -15717,6 +15717,16 @@ cluster_page_data_bind_plan_v1(ClusterPageDataReceiptV1 *receipt,
 	return true;
 }
 
+/* A committed tombstone requires the original structural record and proof. */
+static bool
+cluster_page_data_live_space_binding(const ClusterPageWalBindingV1 *wal)
+{
+	uint8 opcode = wal->info & ~XLR_INFO_MASK;
+
+	return wal->rmid == RM_SMGR_ID && (opcode == XLOG_SMGR_SPACE_IDENTITY
+		|| (wal->identity.blockno == 1 && opcode == XLOG_SMGR_SPACE_RESERVATION));
+}
+
 /* A current writer's original receipt is issued only after write, fork sync
  * and byte-for-byte readback; remote writers return the same certified fact.
  * Imported NOTIFY must still belong to its live authenticated request. */
@@ -15727,13 +15737,20 @@ cluster_page_data_durable_write_current(const ClusterPageDataReceiptV1 *receipt,
 	ClusterPiDataFactV1 fact;
 
 	if (sources == NULL || source_count == 0 || source_count > CLUSTER_WAL_INPUTS_MAX
-		|| !cluster_pi_ordinary_version_fork(receipt->target.identity.forknum)
+		|| !cluster_pi_versioned_page(receipt->target.identity.forknum, receipt->target.identity.blockno)
 		|| !rf_page_identity_valid_v1(&receipt->target.identity)
 		|| !rf_page_version_present_v1(&receipt->target.version)
 		|| scn_local(receipt->target.version.mutation_token) == 0
 		|| !SCN_NODE_ID_VALID(scn_node_id(receipt->target.version.mutation_token))
 		|| !cluster_page_data_pi_fact_v1(receipt, &fact)
 		|| !cluster_page_data_notice_current(receipt))
+		return false;
+	/* The legacy typed storage receipt and committed tombstone still
+	 * require their structural proof. Only a live writer or a typed disk
+	 * readback may certify a same-incarnation SPACE version here. */
+	if (receipt->target.identity.forknum == SPACE_FORKNUM && !receipt->storage_readback
+		&& (receipt->storage_cut.binding_generation != 0
+			|| !cluster_page_data_live_space_binding(&fact.binding)))
 		return false;
 	if (receipt->storage_readback) {
 		const ClusterPcmPiStorageCutV1 *cut = &fact.storage_cut;
@@ -15773,7 +15790,7 @@ cluster_page_data_pi_proof_v1(const ClusterPageDataReceiptV1 *receipt,
 		|| !cluster_pcm_pi_write_cut_valid_v1(&receipt->pi_cut)
 		|| receipt->pi_cut.pi_holders_bitmap == 0)
 		return false;
-	if (target.identity.forknum == SPACE_FORKNUM) {
+	if (plan != NULL && target.identity.forknum == SPACE_FORKNUM) {
 		if (receipt->space_plan == NULL
 			|| cluster_thread_recovery_fabric_page_plan_v1(receipt->space_plan) != plan
 			|| !cluster_page_data_prefix_v1(plan, sources, source_count, NULL, 0, prefixes))
@@ -15988,13 +16005,21 @@ cluster_page_readback_ready(BufferTag tag, ClusterWalInputsV1 *inputs)
 }
 
 static bool
-cluster_page_readback_image_valid(Page page, BlockNumber block)
+cluster_page_readback_image_valid(Page page, const RfPageIdentityV1 *id,
+								  const ClusterSpaceIdentityKey *key, ClusterSpaceIdentity *identity)
 {
 	PageHeader header = (PageHeader)page;
-	return cluster_page_wal_image_layout_valid_v1(page)
-		&& (header->pd_flags & (~PD_VALID_FLAG_BITS | PD_SPACE_METADATA | PD_UNDO_SEG_HEADER)) == 0
-		&& scn_local(header->pd_block_scn) != 0 && SCN_NODE_ID_VALID(scn_node_id(header->pd_block_scn))
-		&& (!DataChecksumsEnabled() || header->pd_checksum == pg_checksum_page(page, block));
+	uint64 token;
+
+	if (!cluster_page_wal_image_layout_valid_v1(page)
+		|| (header->pd_flags & (~PD_VALID_FLAG_BITS | PD_UNDO_SEG_HEADER)) != 0
+		|| scn_local(header->pd_block_scn) == 0 || !SCN_NODE_ID_VALID(scn_node_id(header->pd_block_scn))
+		|| (DataChecksumsEnabled() && header->pd_checksum != pg_checksum_page(page, id->blockno)))
+		return false;
+	if (id->forknum != SPACE_FORKNUM)
+		return (header->pd_flags & PD_SPACE_METADATA) == 0;
+
+	return cluster_space_page_identity(page, id->blockno, key, identity, &token);
 }
 
 static bool
@@ -16003,14 +16028,14 @@ cluster_bufmgr_observe_pi_storage_internal(const ClusterPageDataTargetV1 *target
 										   const RfPageOnlinePlanV1 *plan,
 										   const ClusterWalSourceRef *sources, uint32 source_count,
 										   const ClusterThreadRecoveryFabricPlanV1 *fabric,
-									   ClusterWalInputsV1 *readback_inputs,
+									   ClusterWalInputsV1 *readback_inputs, bool *tombstoned,
 										   ClusterPageDataReceiptV1 **out)
 {
 	static const uint8 no_incarnation[16];
 	ClusterWalSourceRef source, current;
 	ClusterPageWalBindingV1 binding;
 	ClusterSpaceIdentityKey key = { 0 };
-	ClusterSpaceIdentity identity, expected_identity;
+	ClusterSpaceIdentity identity, expected_identity, disk_identity;
 	ClusterPageDataTargetV1 typed_target;
 	uint32 typed_operation = UINT32_MAX;
 	bool typed;
@@ -16043,7 +16068,8 @@ cluster_bufmgr_observe_pi_storage_internal(const ClusterPageDataTargetV1 *target
 	memcpy(key.storage_uuid, target->identity.storage_uuid, 16);
 	key.locator = target->identity.locator;
 	if (readback_inputs != NULL) {
-		if (plan != NULL || fabric != NULL || !cluster_pi_ordinary_version_fork(target->identity.forknum)
+		if (plan != NULL || fabric != NULL
+			|| !cluster_pi_versioned_page(target->identity.forknum, target->identity.blockno)
 			|| !rf_page_identity_valid_v1(&target->identity)
 			|| !cluster_page_readback_ready(cut->resource, readback_inputs))
 			return false;
@@ -16121,7 +16147,7 @@ cluster_bufmgr_observe_pi_storage_internal(const ClusterPageDataTargetV1 *target
 							|| (!typed && identity.state != CLUSTER_SPACE_IDENTITY_LIVE)
 							|| ((readback_inputs == NULL || memcmp(target->version.segment_incarnation, no_incarnation, 16) != 0)
 								&& memcmp(identity.incarnation, target->version.segment_incarnation, 16) != 0)
-							|| (typed
+							|| (typed && readback_inputs == NULL
 								&& (identity.state != expected_identity.state
 									|| identity.sequence != expected_identity.sequence
 									|| identity.operation != expected_identity.operation))))
@@ -16130,13 +16156,13 @@ cluster_bufmgr_observe_pi_storage_internal(const ClusterPageDataTargetV1 *target
 				rel = smgropen(key.locator, InvalidBackendId);
 				smgrread(rel, target->identity.forknum, target->identity.blockno, before.data);
 				if ((readback_inputs != NULL
-					? !cluster_page_readback_image_valid(before.data, data_tag.blockNum)
+					? !cluster_page_readback_image_valid(before.data, &target->identity, &key, &disk_identity)
 					: !cluster_page_data_storage_page_valid(&binding, before.data, typed ? &expected_identity : NULL)))
 					break;
 				smgrimmedsync(rel, target->identity.forknum);
 				smgrread(rel, target->identity.forknum, target->identity.blockno, after.data);
 				if ((readback_inputs != NULL
-					? !cluster_page_readback_image_valid(after.data, data_tag.blockNum)
+					? !cluster_page_readback_image_valid(after.data, &target->identity, &key, &disk_identity)
 					: !cluster_page_data_storage_page_valid(&binding, after.data, typed ? &expected_identity : NULL))
 					|| memcmp(before.data, after.data, BLCKSZ) != 0
 					|| (space != NULL
@@ -16148,8 +16174,15 @@ cluster_bufmgr_observe_pi_storage_internal(const ClusterPageDataTargetV1 *target
 					|| (drop_identity && !cluster_ko_pi_storage_identity_current_v3(&ko_identity)))
 					break;
 				if (readback_inputs != NULL) {
+					if (typed) {
+						if ((space != NULL && !cluster_space_identity_equal(&disk_identity, &identity))
+							|| (memcmp(target->version.segment_incarnation, no_incarnation, 16) != 0
+								&& memcmp(disk_identity.incarnation, target->version.segment_incarnation, 16) != 0))
+							break;
+						memcpy(binding.version.segment_incarnation, disk_identity.incarnation, 16);
+					} else
+						memcpy(binding.version.segment_incarnation, identity.incarnation, 16);
 					binding.version.mutation_token = ((PageHeader)after.data)->pd_block_scn;
-					memcpy(binding.version.segment_incarnation, identity.incarnation, 16);
 					if ((target->version.mutation_token != 0
 						 && !rf_page_version_equal_v1(&target->version, &binding.version))
 						|| source.claim.identity.origin_node_id != cut->master_node
@@ -16176,6 +16209,14 @@ cluster_bufmgr_observe_pi_storage_internal(const ClusterPageDataTargetV1 *target
 		if (complete && readback_inputs != NULL)
 			complete = cluster_page_readback_ready(data_tag, readback_inputs)
 				&& cluster_pcm_lock_pi_storage_matches_v1(&observed);
+		if (complete && readback_inputs != NULL && typed
+			&& disk_identity.state == CLUSTER_SPACE_IDENTITY_TOMBSTONED) {
+			/* Route only a fully revalidated observation. The committed end
+			 * and its original WAL remain the responsibility of SIDE. */
+			if (tombstoned != NULL)
+				*tombstoned = true;
+			complete = false;
+		}
 		if (complete) {
 			receipt = palloc0(sizeof(*receipt));
 			receipt->magic = UINT64_C(0x5047444154413031);
@@ -16197,7 +16238,7 @@ cluster_bufmgr_observe_pi_storage_internal(const ClusterPageDataTargetV1 *target
 					complete = false;
 				}
 			}
-			if (typed) {
+			if (typed && readback_inputs == NULL) {
 				receipt->space_plan = fabric;
 				receipt->space_operation = typed_operation;
 				receipt->space_terminal = true;
@@ -16230,15 +16271,25 @@ cluster_bufmgr_observe_pi_storage_v1(const ClusterPageDataTargetV1 *target,
 									 ClusterPageDataReceiptV1 **out)
 {
 	return cluster_bufmgr_observe_pi_storage_internal(target, cut, plan, sources, source_count,
-													  NULL, NULL, out);
+													  NULL, NULL, NULL, out);
 }
 
 bool
 cluster_bufmgr_readback_pi_storage_v1(const ClusterPageDataTargetV1 *target,
 	const ClusterPcmPiStorageCutV1 *cut, ClusterWalInputsV1 *inputs, ClusterPageDataReceiptV1 **out)
 {
+	return cluster_bufmgr_readback_pi_storage_status_v1(target, cut, inputs, out, NULL);
+}
+
+bool
+cluster_bufmgr_readback_pi_storage_status_v1(const ClusterPageDataTargetV1 *target,
+	const ClusterPcmPiStorageCutV1 *cut, ClusterWalInputsV1 *inputs,
+	ClusterPageDataReceiptV1 **out, bool *tombstoned)
+{
+	if (tombstoned != NULL)
+		*tombstoned = false;
 	return inputs != NULL && cluster_bufmgr_observe_pi_storage_internal(target, cut, NULL, NULL, 0,
-		NULL, inputs, out);
+		NULL, inputs, tombstoned, out);
 }
 
 bool
@@ -16249,7 +16300,7 @@ cluster_bufmgr_observe_pi_storage_plan_v1(const ClusterPageDataTargetV1 *target,
 	if (plan == NULL || !cluster_thread_recovery_fabric_pi_contributions_v1(plan))
 		return false;
 	return cluster_bufmgr_observe_pi_storage_internal(target, cut,
-		cluster_thread_recovery_fabric_page_plan_v1(plan), sources, source_count, plan, NULL, out);
+		cluster_thread_recovery_fabric_page_plan_v1(plan), sources, source_count, plan, NULL, NULL, out);
 }
 
 bool
@@ -16271,7 +16322,7 @@ cluster_bufmgr_observe_pi_space_storage_v1(const ClusterSpaceIdentityKey *key,
 	target.identity.blockno = cut->resource.blockNum;
 	return cluster_bufmgr_observe_pi_storage_internal(
 		&target, cut, cluster_thread_recovery_fabric_page_plan_v1(plan), sources, source_count,
-		plan, NULL, out);
+		plan, NULL, NULL, out);
 }
 
 bool
@@ -16287,7 +16338,7 @@ cluster_page_data_pi_storage_proof_v1(const ClusterPageDataReceiptV1 *receipt,
 		|| !cluster_pcm_pi_storage_cut_valid_v1(&receipt->storage_cut)
 		|| receipt->storage_cut.pi_holders_bitmap == 0)
 		return false;
-	if (target.identity.forknum == SPACE_FORKNUM) {
+	if (plan != NULL && target.identity.forknum == SPACE_FORKNUM) {
 		RfPageContributionPrefixV1 prefixes[RF_PAGE_STABLE_MAX_PARTICIPANTS];
 		if (receipt->space_plan == NULL || !receipt->space_terminal
 			|| cluster_thread_recovery_fabric_page_plan_v1(receipt->space_plan) != plan
@@ -16322,7 +16373,7 @@ cluster_page_data_covers_pi(const ClusterPageDataReceiptV1 *receipt, const RfPag
 		|| memcmp(receipt->target.version.segment_incarnation, pi->version.segment_incarnation, 16)
 			   != 0)
 		return false;
-	if (receipt->target.identity.forknum == SPACE_FORKNUM) {
+	if (plan != NULL && receipt->target.identity.forknum == SPACE_FORKNUM) {
 		ClusterSpaceIdentityKey key = cluster_page_data_space_key(receipt);
 		uint32 operation;
 		bool terminal;
@@ -16343,6 +16394,7 @@ cluster_page_data_covers_pi(const ClusterPageDataReceiptV1 *receipt, const RfPag
 		/* This binding belongs to the holder's immutable PI, even after
 		 * the originating writer has released its copy and recycled WAL. */
 		if (!cluster_page_wal_binding_shape_v1(pi)
+			|| (pi->identity.forknum == SPACE_FORKNUM && !cluster_page_data_live_space_binding(pi))
 			|| pi->source.claim.database_incarnation != receipt->target.database_incarnation
 			|| scn_local(old) == 0 || !SCN_NODE_ID_VALID(scn_node_id(old))
 			|| scn_local(disk) == 0 || !SCN_NODE_ID_VALID(scn_node_id(disk)))
@@ -16738,7 +16790,7 @@ cluster_page_data_covers_missing_pi(const ClusterPageDataReceiptV1 *receipt,
 {
 	ClusterPageWalBindingV1 terminal, original = receipt->wal;
 
-	if (receipt->target.identity.forknum == SPACE_FORKNUM)
+	if (plan != NULL && receipt->target.identity.forknum == SPACE_FORKNUM)
 		return receipt->space_plan != NULL && receipt->space_terminal
 			&& cluster_thread_recovery_fabric_page_plan_v1(receipt->space_plan) == plan;
 
@@ -16772,8 +16824,9 @@ cluster_pi_data_disk_mirror(const ClusterPageDataReceiptV1 *receipt, char page[B
 	BufferDesc *volatile space = NULL;
 	volatile bool matches = false;
 	uint16 checksum = ((PageHeader) page)->pd_checksum;
+	bool identity_page = id->forknum == SPACE_FORKNUM && id->blockno == 0;
 
-	if (!cluster_pi_ordinary_version_fork(id->forknum)
+	if (!cluster_pi_versioned_page(id->forknum, id->blockno)
 		|| !cluster_page_wal_image_layout_valid_v1(page)
 		|| (receipt->storage_readback
 			? ((PageHeader)page)->pd_block_scn != receipt->target.version.mutation_token
@@ -16786,25 +16839,31 @@ cluster_pi_data_disk_mirror(const ClusterPageDataReceiptV1 *receipt, char page[B
 	PG_TRY();
 	{
 		ClusterPcmOwnSnapshot owner, after;
-		ClusterSpaceIdentity identity;
+		ClusterSpaceIdentity identity, disk_identity;
 		uint64 token;
 
-		space = cluster_page_data_try_hold(space_tag, false, &owner, NULL);
-		if (space != NULL
+		/* A pinned SPACE/0 PI cannot also be acquired as a current buffer.
+		 * Its disk image supplies the typed identity under DROP exclusion. */
+		if (!identity_page)
+			space = cluster_page_data_try_hold(space_tag, false, &owner, NULL);
+		if (identity_page || (space != NULL
 			&& cluster_space_identity_page_decode(BufHdrGetBlock(space), BLCKSZ, SPACE_FORKNUM, 0,
 												  &key, &identity, &token)
 			&& identity.state == CLUSTER_SPACE_IDENTITY_LIVE
-			&& memcmp(identity.incarnation, receipt->target.version.segment_incarnation, 16) == 0) {
+			&& memcmp(identity.incarnation, receipt->target.version.segment_incarnation, 16) == 0)) {
 			PGAlignedBlock disk;
 			SMgrRelation rel = smgropen(id->locator, InvalidBackendId);
 
 			smgrread(rel, id->forknum, id->blockno, disk.data);
-			if (receipt->storage_readback ? cluster_page_readback_image_valid(disk.data, id->blockno)
-				: cluster_page_data_storage_page_valid(&receipt->wal, disk.data, NULL)) {
+			if (cluster_page_readback_image_valid(disk.data, id, &key, &disk_identity)
+				&& (id->forknum != SPACE_FORKNUM
+					|| (disk_identity.state == CLUSTER_SPACE_IDENTITY_LIVE
+						&& memcmp(disk_identity.incarnation, receipt->target.version.segment_incarnation, 16) == 0
+						&& (identity_page || cluster_space_identity_equal(&disk_identity, &identity))))) {
 				((PageHeader) disk.data)->pd_checksum = checksum;
 				matches = memcmp(page, disk.data, BLCKSZ) == 0
-					&& cluster_page_data_holder_ready(space, &space_tag, false, &after)
-					&& cluster_pcm_own_fence_equal_exact(&owner, &after);
+					&& (identity_page || (cluster_page_data_holder_ready(space, &space_tag, false, &after)
+										  && cluster_pcm_own_fence_equal_exact(&owner, &after)));
 			}
 		}
 	}
@@ -16835,7 +16894,7 @@ cluster_pi_data_clean_mirror(const ClusterPageDataReceiptV1 *receipt,
 	PGAlignedBlock canonical;
 	BlockNumber block = target->identity.blockno;
 	uint16 checksum;
-	if (plan == NULL && cluster_pi_ordinary_version_fork(target->identity.forknum))
+	if (plan == NULL && cluster_pi_versioned_page(target->identity.forknum, block))
 		return cluster_pi_data_disk_mirror(receipt, page);
 	if (target->identity.forknum != SPACE_FORKNUM)
 		return rf_page_online_plan_clean_mirror_v1(plan, &target->identity,
@@ -17319,7 +17378,7 @@ cluster_bufmgr_ack_pi_at_data_status_v1(const ClusterPageDataReceiptV1 *receipt,
 			/* A new live boot can answer only for its own empty mappings.
 			 * It cannot discharge any obligation held by the old session. */
 			if (plan != NULL || receipt->notice == NULL || inputs == NULL
-				|| !cluster_pi_ordinary_version_fork(receipt->target.identity.forknum))
+				|| !cluster_pi_versioned_page(receipt->target.identity.forknum, receipt->target.identity.blockno))
 				return false;
 			absence_only = true;
 		}
@@ -17330,7 +17389,8 @@ cluster_bufmgr_ack_pi_at_data_status_v1(const ClusterPageDataReceiptV1 *receipt,
 		return false;
 	InitBufferTag(&tag, &receipt->target.identity.locator, receipt->target.identity.forknum,
 				  receipt->target.identity.blockno);
-	consumption.check_revision = cluster_pi_ordinary_version_fork(tag.forkNum);
+	consumption.check_revision = cluster_pi_ordinary_version_fork(tag.forkNum)
+		|| (plan == NULL && cluster_pi_versioned_page(tag.forkNum, tag.blockNum));
 	if (!cluster_pcm_local_pi_snapshot_v1(tag, &local)
 		|| !cluster_page_data_covers_local_pi(receipt, plan, sources, source_count, &local, disk_older)
 		|| (consumption.check_revision && !cluster_pcm_local_pi_data_admissible_v1(&local,
@@ -26159,8 +26219,15 @@ cluster_bufmgr_pcm_own_prepare_s_source_image_internal(
 		UnlockBufHdr(buf, buf_state);
 		PG_TRY();
 		{
-			FlushBuffer(buf, NULL, IOOBJECT_RELATION, IOCONTEXT_NORMAL);
-			*out_refusal = CLUSTER_PCM_OWN_SOURCE_PREPARE_REFUSAL_DIRTY_FLUSHED;
+			if (cluster_shared_config && buf->tag.forkNum == SPACE_FORKNUM && buf->tag.blockNum <= 1
+				&& (buf_state & BM_DIRTY)
+				&& !cluster_page_wal_output_snapshot_v1(BufferDescriptorGetBuffer(buf), &wal))
+				result = CLUSTER_PCM_OWN_CORRUPT;
+			else {
+				FlushBuffer(buf, NULL, IOOBJECT_RELATION, IOCONTEXT_NORMAL);
+				*out_refusal = CLUSTER_PCM_OWN_SOURCE_PREPARE_REFUSAL_DIRTY_FLUSHED;
+				result = CLUSTER_PCM_OWN_BUSY;
+			}
 			LWLockRelease(content_lock);
 			content_locked = false;
 			UnpinBuffer(buf);
@@ -26175,6 +26242,8 @@ cluster_bufmgr_pcm_own_prepare_s_source_image_internal(
 			PG_RE_THROW();
 		}
 		PG_END_TRY();
+		if (result == CLUSTER_PCM_OWN_CORRUPT)
+			return result;
 		return CLUSTER_PCM_OWN_BUSY;
 	}
 	else
@@ -26268,8 +26337,13 @@ cluster_bufmgr_pcm_own_prepare_s_source_image_internal(
 				result = cluster_bufmgr_pcm_own_copy_source_image_exact(
 					buf, &live, local_page, false, out_revoking,
 					block_data, out_page_lsn, out_page_scn);
-			if (result == CLUSTER_PCM_OWN_OK && cluster_shared_config && out_wal != NULL)
-				(void)cluster_page_wal_snapshot_v1(BufferDescriptorGetBuffer(buf), &wal);
+			if (result == CLUSTER_PCM_OWN_OK && cluster_shared_config && out_wal != NULL
+				&& !cluster_page_wal_snapshot_v1(BufferDescriptorGetBuffer(buf), &wal)
+				&& buf->tag.forkNum == SPACE_FORKNUM && buf->tag.blockNum <= 1
+				&& !cluster_page_wal_clean_source_unbound_v1(buf)) {
+				hard_failure_reason = CLUSTER_PCM_S_SOURCE_HARD_POST_LOCK_CURRENT_IMAGE;
+				result = CLUSTER_PCM_OWN_CORRUPT;
+			}
 			LWLockRelease(content_lock);
 			content_locked = false;
 		} else if (result == CLUSTER_PCM_OWN_OK) {
@@ -26414,6 +26488,10 @@ cluster_bufmgr_pcm_own_capture_x_source_locked(BufferDesc *buf,
 		ClusterPageWalBindingV1 data_wal;
 		bool known = cluster_shared_config
 			&& cluster_page_wal_output_snapshot_v1(BufferDescriptorGetBuffer(buf), &data_wal);
+		if (cluster_shared_config && buf->tag.forkNum == SPACE_FORKNUM && buf->tag.blockNum <= 1 && !known) {
+			if (sample) sample->reason = "capture_wal_binding";
+			return CLUSTER_PCM_OWN_CORRUPT;
+		}
 		FlushBufferWithRecovery(buf, NULL, IOOBJECT_RELATION, IOCONTEXT_NORMAL,
 			NULL, io_started, known ? &data_wal : NULL, NULL);
 	}
@@ -26450,8 +26528,15 @@ cluster_bufmgr_pcm_own_capture_x_source_locked(BufferDesc *buf,
 		memcpy(block_data, BufHdrGetBlock(buf), BLCKSZ);
 	}
 	UnlockBufHdr(buf, state);
-	if (result == CLUSTER_PCM_OWN_OK && cluster_shared_config)
-		(void)cluster_page_wal_snapshot_v1(BufferDescriptorGetBuffer(buf), out_wal);
+	if (result == CLUSTER_PCM_OWN_OK && cluster_shared_config
+		&& !cluster_page_wal_snapshot_v1(BufferDescriptorGetBuffer(buf), out_wal)
+		&& buf->tag.forkNum == SPACE_FORKNUM && buf->tag.blockNum <= 1) {
+		if (!cluster_page_wal_clean_source_unbound_v1(buf)) {
+			if (sample) sample->reason = "capture_wal_binding";
+			return CLUSTER_PCM_OWN_CORRUPT;
+		}
+		memset(out_wal, 0, sizeof(*out_wal));
+	}
 	return result;
 }
 

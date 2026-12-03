@@ -312,10 +312,38 @@ cluster_page_wal_output_binding_absent_v1(Buffer buffer)
 		   && memcmp(&bindings[buf->buf_id], &empty, sizeof(empty)) == 0;
 }
 
+static bool
+page_wal_slots_empty(const BufferDesc *buf)
+{
+	static const PageWalSlot empty;
+
+	return firsts != NULL && first_lsns != NULL
+		&& memcmp(&bindings[buf->buf_id], &empty, sizeof(empty)) == 0
+		&& memcmp(&firsts[buf->buf_id], &empty, sizeof(empty)) == 0
+		&& pg_atomic_read_u64(&first_lsns[buf->buf_id]) == InvalidXLogRecPtr;
+}
+
+bool
+cluster_page_wal_clean_source_unbound_v1(BufferDesc *buf)
+{
+	uint32 state;
+	bool unbound;
+
+	if (buf == NULL || bindings == NULL || buf->buf_id < 0 || buf->buf_id >= NBuffers
+		|| !LWLockHeldByMeInMode(BufferDescriptorGetContentLock(buf), LW_EXCLUSIVE))
+		return false;
+	state = LockBufHdr(buf);
+	unbound = buf->tag.forkNum == SPACE_FORKNUM && buf->tag.blockNum <= 1
+		&& (state & (BM_TAG_VALID | BM_VALID | BM_PERMANENT)) == (BM_TAG_VALID | BM_VALID | BM_PERMANENT)
+		&& !(state & (BM_DIRTY | BM_JUST_DIRTIED | BM_CHECKPOINT_NEEDED | BM_IO_ERROR | BM_IO_IN_PROGRESS))
+		&& page_wal_slots_empty(buf);
+	UnlockBufHdr(buf, state);
+	return unbound;
+}
+
 static ClusterPageWalCaptureResultV1
 page_wal_pi_snapshot_locked(BufferDesc *buf, bool resident, ClusterPageWalBindingV1 *out)
 {
-	static const PageWalSlot empty;
 	ClusterPageWalBindingV1 value;
 	uint32 state;
 	if (bindings == NULL || buf == NULL || buf->buf_id < 0 || buf->buf_id >= NBuffers
@@ -333,10 +361,7 @@ page_wal_pi_snapshot_locked(BufferDesc *buf, bool resident, ClusterPageWalBindin
 		return CLUSTER_PAGE_WAL_INVARIANT_BROKEN;
 	/* A failed expansion never means no history. For a disk mirror require
 	 * both original slots and the independently retained first LSN empty. */
-	if (resident && firsts != NULL && first_lsns != NULL
-		&& memcmp(&bindings[buf->buf_id], &empty, sizeof(empty)) == 0
-		&& memcmp(&firsts[buf->buf_id], &empty, sizeof(empty)) == 0
-		&& pg_atomic_read_u64(&first_lsns[buf->buf_id]) == 0)
+	if (resident && page_wal_slots_empty(buf))
 		return CLUSTER_PAGE_WAL_UNATTRIBUTED;
 	if (!page_wal_expand(buf, &value)
 		|| !cluster_page_wal_binding_matches_v1(&value, BufTagGetRelFileLocator(&buf->tag),

@@ -218,6 +218,13 @@ cluster_page_wal_output_binding_absent_v1(Buffer buffer)
 	return memcmp(&transition_page_wal, &empty, sizeof(empty)) == 0;
 }
 bool
+cluster_page_wal_clean_source_unbound_v1(BufferDesc *buf)
+{
+	static const ClusterPageWalBindingV1 empty;
+	UT_ASSERT(transition_content_held && transition_content_mode == LW_EXCLUSIVE);
+	return memcmp(&transition_page_wal, &empty, sizeof(empty)) == 0;
+}
+bool
 cluster_pcm_lock_pi_obligations_absent_v1(BufferTag tag)
 {
 	UT_ASSERT(transition_content_held);
@@ -5390,6 +5397,38 @@ UT_TEST(test_real_gcs_exact_source_recheck_and_error_cleanup)
 	}
 }
 
+UT_TEST(test_space_s_source_distinguishes_empty_and_partial_wal)
+{
+	for (int fault = 0; fault < 2; fault++) {
+		BufferDesc buf;
+		ClusterPcmOwnEntry entry, *saved = ClusterPcmOwnArray;
+		ClusterPcmOwnSnapshot before, revoking;
+		ClusterPcmOwnSourcePrepareRefusal refusal;
+		PGAlignedBlock page;
+		ClusterPageWalBindingV1 wal;
+		XLogRecPtr lsn;
+		SCN scn;
+		ClusterPcmOwnResult result;
+
+		transition_fixture(&buf, &entry, &before, false);
+		buf.tag.forkNum = SPACE_FORKNUM;
+		buf.tag.blockNum = 1;
+		pg_atomic_fetch_or_u32(&buf.state, BM_PERMANENT);
+		pg_atomic_write_u32(&entry.flags, 0);
+		UT_ASSERT_EQ(cluster_bufmgr_pcm_own_snapshot(&buf, &before), CLUSTER_PCM_OWN_OK);
+		transition_s_prepare = transition_copy_active = cluster_shared_config = true;
+		if (fault == 1) transition_page_wal.record_crc = 1;
+		result = cluster_bufmgr_pcm_own_prepare_s_source_image(&buf, &before, 0, &revoking,
+			page.data, &lsn, &scn, &refusal, &wal, NULL);
+		UT_ASSERT_EQ(result, fault ? CLUSTER_PCM_OWN_CORRUPT : CLUSTER_PCM_OWN_OK);
+		UT_ASSERT_EQ(transition_flush_count, 0);
+		if (result == CLUSTER_PCM_OWN_OK)
+			UT_ASSERT_EQ(cluster_bufmgr_pcm_own_abort_s_revoke(&buf, &revoking), CLUSTER_PCM_OWN_OK);
+		UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0);
+		cluster_shared_config = transition_s_prepare = transition_copy_active = false;
+		ClusterPcmOwnArray = saved;
+	}
+}
 UT_TEST(test_real_s_source_owns_wal_certification_cleanup)
 {
 	for (int scenario = 0; scenario < 3; scenario++) {
@@ -12611,7 +12650,8 @@ UT_TEST(test_native_relation_layout_stays_with_the_prepared_buffer)
 int
 main(void)
 {
-	UT_PLAN(243);
+	UT_PLAN(244);
+	UT_RUN(test_space_s_source_distinguishes_empty_and_partial_wal);
 	UT_RUN(test_native_relation_layout_stays_with_the_prepared_buffer);
 	UT_RUN(test_native_flush_refuses_cr_before_starting_io);
 	UT_RUN(test_shared_leave_releases_dirty_and_clean_x_through_exact_owner);

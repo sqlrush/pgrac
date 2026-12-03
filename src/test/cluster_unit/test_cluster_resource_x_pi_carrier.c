@@ -64,7 +64,8 @@ pi_start_target_service_connection(PiFixture *f, bool publish, int32 master, Pcm
 	if (coverage_space) {
 		f->first.rmid = f->last.rmid = RM_SMGR_ID;
 		f->first.info = XLOG_SMGR_SPACE_IDENTITY | XLR_SPECIAL_REL_UPDATE;
-		f->last.info = XLOG_SMGR_SPACE_RESERVATION | XLR_SPECIAL_REL_UPDATE;
+		f->last.info = (coverage_space_block == 1 ? XLOG_SMGR_SPACE_RESERVATION : XLOG_SMGR_SPACE_IDENTITY)
+			| XLR_SPECIAL_REL_UPDATE;
 	}
 #endif
 	cluster_enabled = cluster_shared_config = true;

@@ -15328,14 +15328,12 @@ gcs_block_resource_x_acquire_s_source_capture_with_plan(const ResourceXSourceDra
 	ClusterPcmOwnResult own;
 	volatile ResourceXApplyResult result = RESOURCE_X_APPLY_RECOVERY_BLOCKED;
 	volatile bool native_prepared = false, handed_off = false;
-	bool retained_forward = false, needs_plan = false;
+	bool retained_forward = false;
 	PGIOAlignedBlock page;
 	ClusterPageWalBindingV1 wal = {0};
 	XLogRecPtr lsn = InvalidXLogRecPtr;
 	uint64 scn = 0;
 	uint32 capabilities = 0, requester_connection = 0, master_connection = 0;
-	const char *refusal_detail = NULL;
-	const char **detail = coverage_failure != NULL ? coverage_failure : &refusal_detail;
 	const char *volatile reason = "snapshot_by_tag";
 	ClusterXSourceSample sample = {.slot = -1};
 	int raw = -1;
@@ -15440,10 +15438,6 @@ gcs_block_resource_x_acquire_s_source_capture_with_plan(const ResourceXSourceDra
 					block->common.logical_assertion.requester_node, requester_connection);
 			}
 			if (result == RESOURCE_X_APPLY_APPLIED) {
-				/* SPACE still uses the structural recovery proof. Ordinary
-				 * holders consume the original LMS claim in the entry itself. */
-				bool structural_proof = work->request.logical_assertion.resource.forkNum == SPACE_FORKNUM
-					&& (coverage != NULL || retained_forward);
 				bool standard_main = false;
 
 				if (prepared.tag.forkNum == MAIN_FORKNUM) {
@@ -15452,11 +15446,12 @@ gcs_block_resource_x_acquire_s_source_capture_with_plan(const ResourceXSourceDra
 					standard_main = cluster_buffer_standard_main_locked(buf, state, &prepared);
 					UnlockBufHdr(buf, state);
 				}
-				reason = structural_proof ? "covered_capture" : "capture_exact";
-				result = structural_proof
+				/* Only an already claimed background job supplies a plan. */
+				reason = coverage != NULL ? "covered_capture" : "capture_exact";
+				result = coverage != NULL
 					? cluster_pcm_lock_resource_x_acquire_s_source_covered_capture_exact(work,
 						buffer_id, &prepared, page.data, &wal, requester_connection, master_connection, coverage,
-						&needs_plan, detail)
+						NULL, coverage_failure)
 					: cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(work,
 						buffer_id, &prepared, page.data, &wal, requester_connection, master_connection, standard_main);
 				/* This nonthrowing assignment must precede any notification or
@@ -15521,17 +15516,10 @@ gcs_block_resource_x_acquire_s_source_capture_with_plan(const ResourceXSourceDra
 		if (sample != 0 && (sample & (sample - 1)) == 0)
 			fprintf(stderr, "BLOCK_IO event=SOURCE_RETURN block=%u requester=%d request=" UINT64_FORMAT
 					" native_generation=" UINT64_FORMAT " reservation=" UINT64_FORMAT
-					" result=%d retained_forward=%d needs_plan=%d predicate=%s\n",
+					" result=%d retained_forward=%d predicate=%s\n",
 					work->request.logical_assertion.resource.blockNum, (int)work->request.logical_assertion.requester_node,
 					work->request.assertion_sequence, current.generation, owned_prepared.reservation_token,
-					(int)result, retained_forward, needs_plan, refusal_detail != NULL ? refusal_detail : "source_capture");
-	}
-	if (needs_plan && result == RESOURCE_X_APPLY_LOCAL_WAIT) {
-		ClusterControlRootResult queued = cluster_pi_writeback_source_begin_v1(work, block);
-
-		return gcs_source_trace(work, "capture", "begin_v1",
-			queued == CLUSTER_CONTROL_ROOT_OK_PRIMARY || queued == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT
-			? RESOURCE_X_APPLY_BAD_STATE : RESOURCE_X_APPLY_RECOVERY_BLOCKED, queued, NULL);
+					(int)result, retained_forward, reason);
 	}
 	if (result != RESOURCE_X_APPLY_RECOVERY_BLOCKED)
 		return gcs_source_trace(work, "capture", reason, result, raw, &sample);

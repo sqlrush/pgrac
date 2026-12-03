@@ -42,6 +42,55 @@ static void writeback_file_matches(void)
 	UT_ASSERT(memcmp(actual.data, shared.data, BLCKSZ) == 0);
 }
 
+static void
+space_native_capture(PcmState mode)
+{
+	for (int fault = 0; fault < 3; fault++) {
+		HolderFixture f;
+		ClusterPcmOwnSnapshot reserved;
+		ClusterPcmOwnSourcePrepareRefusal refusal;
+		PGAlignedBlock page;
+		ClusterPageWalBindingV1 wal = {0};
+		ClusterPcmOwnResult result;
+		XLogRecPtr lsn;
+		SCN token;
+
+		if (!holder_start_mode(&f, mode)) { UT_ASSERT(false); return; }
+		cluster_enabled = cluster_shared_config = true;
+		cluster_page_wal_shmem_init();
+		holder_writes = 0;
+		/* Only the protected native capture is driven here; the wire/PCM
+		 * consumer exercises the encoded SPACE bytes in source_coverage. */
+		request_buf.tag.forkNum = SPACE_FORKNUM;
+		request_buf.tag.blockNum = mode == PCM_STATE_X ? 0 : 1;
+		request_base.tag = request_buf.tag;
+		pg_atomic_fetch_or_u32(&request_buf.state, BM_PERMANENT);
+		if (fault == 1) {
+			(void)writeback_install_wal();
+			((PageHeader)disk_shared.data)->pd_block_scn++;
+		} else if (fault == 2)
+			writeback_dirty();
+		result = mode == PCM_STATE_X
+			? cluster_bufmgr_pcm_own_prepare_x_source_image(&request_buf, &request_base,
+				&reserved, page.data, &wal, &refusal, NULL, NULL)
+			: cluster_bufmgr_pcm_own_prepare_s_source_image(&request_buf, &request_base, 0,
+				&reserved, page.data, &lsn, &token, &refusal, &wal, NULL);
+		UT_ASSERT_EQ(result, fault ? CLUSTER_PCM_OWN_CORRUPT : CLUSTER_PCM_OWN_OK);
+		UT_ASSERT_EQ(holder_writes, 0);
+		if (result == CLUSTER_PCM_OWN_OK) {
+			UT_ASSERT_EQ(wal.record_start, 0);
+			if (mode == PCM_STATE_X)
+				UT_ASSERT_EQ(cluster_bufmgr_pcm_own_abort_x_revoke(&request_buf, &reserved), CLUSTER_PCM_OWN_OK);
+			else
+				UT_ASSERT_EQ(cluster_bufmgr_pcm_own_abort_s_revoke(&request_buf, &reserved), CLUSTER_PCM_OWN_OK);
+		}
+		UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0);
+		cluster_shared_config = false;
+	}
+}
+UT_TEST(space_x_native_requires_clean_and_unbound_slots) { space_native_capture(PCM_STATE_X); }
+UT_TEST(space_s_native_requires_clean_and_unbound_slots) { space_native_capture(PCM_STATE_S); }
+
 UT_TEST(dirty_current_write_completes_before_original_holder_publication)
 {
 	HolderFixture f;
@@ -546,7 +595,9 @@ int main(int argc, char **argv)
 		emit_flushed_holder_image();
 		return ut_current_failed || fflush(stdout) != 0;
 	}
-	UT_PLAN(17);
+	UT_PLAN(19);
+	UT_RUN(space_x_native_requires_clean_and_unbound_slots);
+	UT_RUN(space_s_native_requires_clean_and_unbound_slots);
 	UT_RUN(dirty_S_conversion_preserves_WAL_and_supplies_older_witness);
 	UT_RUN(dirty_current_write_completes_before_original_holder_publication);
 	UT_RUN(permanent_current_flushes_WAL_before_DATA_without_changing_shared_checksum);

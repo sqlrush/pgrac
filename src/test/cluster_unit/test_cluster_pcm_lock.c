@@ -822,7 +822,7 @@ make_tag(uint32 blockno)
 	if (blockno == 850)
 		tag.forkNum = coverage_fork;
 	if (coverage_space && blockno == 850) {
-		tag.dbOid = 5; tag.relNumber = 16389; tag.forkNum = SPACE_FORKNUM; tag.blockNum = 1;
+		tag.dbOid = 5; tag.relNumber = 16389; tag.forkNum = SPACE_FORKNUM; tag.blockNum = coverage_space_block;
 	}
 #endif
 	return tag;
@@ -12189,7 +12189,7 @@ UT_TEST(test_pi_write_master_requires_physical_confirmation)
 	cluster_shared_config = false;
 }
 
-UT_TEST(test_pi_candidate_scan_separates_data_from_space_without_skipping)
+UT_TEST(test_pi_candidate_scan_returns_all_versioned_pages_without_skipping)
 {
 	BufferTag expected[3] = {make_tag(6591), make_tag(6592), make_tag(6593)};
 	BufferTag batch[4];
@@ -12204,8 +12204,9 @@ UT_TEST(test_pi_candidate_scan_separates_data_from_space_without_skipping)
 	add_pi_write_master_with_holders(expected[2], 3);
 	for (unsigned slice = 0; slice < 4; slice++) {
 		uint32 count = cluster_pcm_lock_pi_candidates_v1(&cursor, 4, batch, lengthof(batch));
+		if (slice == 0)
+			UT_ASSERT_EQ(count, 3);
 		for (uint32 i = 0; i < count; i++) {
-			UT_ASSERT_EQ(batch[i].forkNum == SPACE_FORKNUM, batch[0].forkNum == SPACE_FORKNUM);
 			for (unsigned j = 0; j < lengthof(expected); j++) {
 				if (BufferTagsEqual(&batch[i], &expected[j])) {
 					UT_ASSERT(!seen[j]);
@@ -26984,7 +26985,7 @@ main(void)
 	UT_RUN(test_resource_x_settled_retirement_tombstone_replays_and_frees_live_slot);
 	UT_RUN(test_pi_write_master_exact_retirement);
 	UT_RUN(test_pi_write_master_requires_physical_confirmation);
-	UT_RUN(test_pi_candidate_scan_separates_data_from_space_without_skipping);
+	UT_RUN(test_pi_candidate_scan_returns_all_versioned_pages_without_skipping);
 	UT_RUN(test_pi_master_rejects_unqualified_foreign_ack_and_scans_bounded);
 	UT_RUN(test_pi_completion_requires_entire_unique_confirmation_set);
 	UT_RUN(test_shared_eviction_release_retires_through_the_original_storage_cut);

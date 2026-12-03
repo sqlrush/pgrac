@@ -2417,37 +2417,117 @@ UT_TEST(writeback_rejections_survive_batches_and_throttle_per_boot_epoch)
 	clean();
 }
 
-UT_TEST(writeback_plan_rejection_is_visible_without_discharging_pi)
+UT_TEST(space_readback_failure_keeps_directory_debt_without_building_a_plan)
 {
-	for (unsigned waiting = 0; waiting < 2; waiting++) {
+	for (BlockNumber block = 0; block <= 1; block++) {
 		ClusterPageDataReceiptV1 *data = wb_setup();
 		ClusterPiWritebackRejectionsV1 observed;
 		uint32 holders = wb_storage_cut.pi_holders_bitmap;
-		/* SPACE still requires a complete structural plan. */
+
+		data_slot = block;
 		wb_storage_cut.resource.forkNum = SPACE_FORKNUM;
-		wb_storage_cut.resource.blockNum = 1;
-		wb_plan_failure_wait = waiting != 0;
+		wb_storage_cut.resource.blockNum = block;
 		rebuild_plan_failure = RF_PAGE_PROOF_DETAIL_SIDE_INCOMPLETE;
 		for (unsigned attempt = 0; attempt < 2; attempt++) {
 			wb_candidates = true;
 			UT_ASSERT(cluster_pi_writeback_checkpointer_tick_v1());
-			UT_ASSERT_EQ(wb_master_completions, 0);
 			UT_ASSERT_EQ(wb_storage_cut.pi_holders_bitmap, holders);
-			UT_ASSERT_EQ(pi_discards, 0);
-			UT_ASSERT_EQ(wb_sends, 0);
+			UT_ASSERT_EQ(wb_master_completions + pi_discards + wb_sends, 0);
 			UT_ASSERT(!wb_inputs_pinned[0]);
 		}
-		UT_ASSERT_EQ(wb_log_calls[0], 1);
+		UT_ASSERT_EQ(wb_plan_builds, 0);
 		UT_ASSERT(cluster_pi_writeback_rejections_v1(&observed));
-		UT_ASSERT_EQ(observed.attempts[CLUSTER_PI_WRITEBACK_CONTRIBUTION_PLAN], 2);
-		UT_ASSERT_EQ(observed.last_plan_result, waiting ? CLUSTER_CONTROL_ROOT_RECONFIG_WAIT
-														: CLUSTER_CONTROL_ROOT_RANGE_INVALID);
-		UT_ASSERT_EQ(observed.last_plan_detail, RF_PAGE_PROOF_DETAIL_SIDE_INCOMPLETE);
+		UT_ASSERT_EQ(observed.attempts[CLUSTER_PI_WRITEBACK_DATA_PROOF], 2);
+		UT_ASSERT_EQ(observed.attempts[CLUSTER_PI_WRITEBACK_CONTRIBUTION_PLAN], 0);
 		cluster_pi_writeback_checkpointer_release_v1();
 		cluster_page_data_receipt_free_v1(&data);
 		rf_page_online_plan_destroy_v1(&wb_page_plan);
 		clean();
 	}
+}
+
+static void
+wb_seed_space_disk(int block)
+{
+	ClusterSpaceReservation reservation = {0};
+	PGAlignedBlock disk;
+
+	reservation.identity = identity;
+	reservation.next_block = 17;
+	UT_ASSERT(block == 0
+		? cluster_space_identity_page_encode(&identity, 80, disk.data, BLCKSZ)
+		: cluster_space_reservation_page_encode(&reservation, 80, disk.data, BLCKSZ));
+	PageSetLSNPreserveOrigin(disk.data, 0x200);
+	UT_ASSERT(PageSetLSNOrigin(disk.data, 0));
+	PageSetChecksumInplace(disk.data, block);
+	UT_ASSERT_EQ(pwrite(fileno(file), disk.data, BLCKSZ, 0), BLCKSZ);
+	data_slot = block;
+	wb_storage_cut.resource.forkNum = SPACE_FORKNUM;
+	wb_storage_cut.resource.blockNum = block;
+	resident[block] = false;
+	wb_storage_cut.master_node = 0;
+	wb_storage_cut.master_session_incarnation = wb_boots[0];
+	wb_storage_cut.pi_holders_bitmap = 2;
+}
+
+UT_TEST(space_disk_readback_clears_absent_remote_pi_without_building_a_plan)
+{
+	for (int block = 0; block <= 1; block++) {
+		ClusterPageDataReceiptV1 *control = wb_setup();
+		ClusterPiDataFactV1 fact;
+		wb_seed_space_disk(block);
+		wb_select(0, B_CHECKPOINTER);
+		wb_candidates = true;
+		rebuild_plan_failure = RF_PAGE_PROOF_DETAIL_SIDE_INCOMPLETE;
+		UT_ASSERT(cluster_pi_writeback_checkpointer_tick_v1());
+		UT_ASSERT(wb_batch && wb_batch->receipts[0]);
+		if (wb_batch && wb_batch->receipts[0]) {
+			UT_ASSERT(cluster_page_data_pi_fact_v1(wb_batch->receipts[0], &fact));
+			UT_ASSERT(cluster_pi_data_is_readback(&fact));
+			UT_ASSERT_EQ(fact.binding.identity.blockno, block);
+			wb_select(0, B_LMON);
+			cluster_pi_writeback_lmon_tick_v1();
+			UT_ASSERT_EQ(wb_destination, 1);
+			wb_deliver(0, 1, wb_wire, wb_length);
+			wb_select(1, B_BG_WRITER);
+			UT_ASSERT(cluster_pi_writeback_bgwriter_tick_v1());
+			UT_ASSERT_EQ(pi_discards, 0);
+			wb_select(1, B_LMON);
+			cluster_pi_writeback_lmon_tick_v1();
+			wb_deliver(1, 0, wb_wire, wb_length);
+			wb_select(0, B_CHECKPOINTER);
+			UT_ASSERT(cluster_pi_writeback_checkpointer_tick_v1());
+		}
+		UT_ASSERT_EQ(wb_master_completions, 1);
+		UT_ASSERT_EQ(wb_storage_cut.pi_holders_bitmap, 0);
+		UT_ASSERT_EQ(wb_plan_builds, 0);
+		cluster_pi_writeback_checkpointer_release_v1();
+		cluster_page_data_receipt_free_v1(&control);
+		rf_page_online_plan_destroy_v1(&wb_page_plan);
+		clean();
+	}
+}
+
+UT_TEST(space_tombstone_requires_the_committed_end_before_clearing_a_holder)
+{
+	ClusterPageDataReceiptV1 *control = wb_setup();
+	ClusterPiWritebackRejectionsV1 observed;
+
+	identity.state = CLUSTER_SPACE_IDENTITY_TOMBSTONED;
+	wb_seed_space_disk(0);
+	rebuild_plan_failure = RF_PAGE_PROOF_DETAIL_SIDE_INCOMPLETE;
+	wb_candidates = true;
+	UT_ASSERT(cluster_pi_writeback_checkpointer_tick_v1());
+	UT_ASSERT_EQ(wb_plan_builds, 1);
+	UT_ASSERT_EQ(wb_storage_cut.pi_holders_bitmap, 2);
+	UT_ASSERT_EQ(wb_master_completions + pi_discards + wb_sends, 0);
+	UT_ASSERT(cluster_pi_writeback_rejections_v1(&observed));
+	UT_ASSERT_EQ(observed.attempts[CLUSTER_PI_WRITEBACK_CONTRIBUTION_PLAN], 1);
+	UT_ASSERT_EQ(observed.last_plan_detail, RF_PAGE_PROOF_DETAIL_SIDE_INCOMPLETE);
+	cluster_pi_writeback_checkpointer_release_v1();
+	cluster_page_data_receipt_free_v1(&control);
+	rf_page_online_plan_destroy_v1(&wb_page_plan);
+	clean();
 }
 
 UT_TEST(writeback_initial_allocation_error_cannot_orphan_running_owner)
@@ -3494,7 +3574,7 @@ int
 main(void)
 {
 	printf("# sizeof_WritebackShared=%zu\n", sizeof(WritebackShared));
-	UT_PLAN(107);
+	UT_PLAN(109);
 	UT_RUN(retained_bgwriter_stops_ordinary_snapshot_wal_before_service_seal);
 	UT_RUN(retained_bgwriter_cancels_only_original_rebuild_input_scope_on_stop);
 	UT_RUN(writeback_original_bg_flush_stops_before_quiescence_is_reported);
@@ -3585,7 +3665,9 @@ main(void)
 	UT_RUN(checkpointer_batch_skips_local_retry_and_retires_other_page);
 	UT_RUN(older_disk_waits_without_a_local_or_peer_rejection);
 	UT_RUN(writeback_rejections_survive_batches_and_throttle_per_boot_epoch);
-	UT_RUN(writeback_plan_rejection_is_visible_without_discharging_pi);
+	UT_RUN(space_readback_failure_keeps_directory_debt_without_building_a_plan);
+	UT_RUN(space_disk_readback_clears_absent_remote_pi_without_building_a_plan);
+	UT_RUN(space_tombstone_requires_the_committed_end_before_clearing_a_holder);
 	UT_RUN(remote_plan_rejection_is_visible_but_ordinary_cut_wait_is_silent);
 	UT_RUN(writeback_initial_allocation_error_cannot_orphan_running_owner);
 	UT_RUN(retained_rebuild_never_completes_with_unmapped_side_contributions);

@@ -68,7 +68,7 @@ cluster_pi_data_fact_shape_v1(const ClusterPiDataFactV1 *fact)
 			|| memcmp(&b->source, &no_source, sizeof(no_source)) != 0
 			|| b->record_start != 0 || b->record_crc != 0 || b->rmid != 0
 			|| b->info != 0 || b->flags != 0
-			|| !cluster_pi_ordinary_version_fork(b->identity.forknum)
+			|| !cluster_pi_versioned_page(b->identity.forknum, b->identity.blockno)
 			|| !rf_page_identity_valid_v1(&b->identity) || !rf_page_version_present_v1(&b->version)
 			|| scn_local(b->version.mutation_token) == 0
 			|| !SCN_NODE_ID_VALID(scn_node_id(b->version.mutation_token)))

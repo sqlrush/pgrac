@@ -137,6 +137,17 @@ cluster_page_wal_snapshot_v1(Buffer buffer, ClusterPageWalBindingV1 *out)
 	return true;
 }
 
+/* This fixture exercises MAIN. A SPACE-specific WAL probe is a wrong route. */
+static bool
+source_unexpected_space_probe(void)
+{
+	UT_ASSERT(false);
+	return false;
+}
+
+#define cluster_page_wal_output_snapshot_v1(buffer, out) source_unexpected_space_probe()
+#define cluster_page_wal_clean_source_unbound_v1(buf) source_unexpected_space_probe()
+
 bool
 cluster_page_wal_flush_source_v1(const ClusterPageWalBindingV1 *in,
 								 ClusterPageWalBindingV1 *out)

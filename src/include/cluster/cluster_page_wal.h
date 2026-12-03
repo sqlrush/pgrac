@@ -227,6 +227,8 @@ extern bool cluster_page_wal_output_snapshot_v1(Buffer buffer, ClusterPageWalBin
 /* Exact empty latest slot under the output owner's existing content lock.
  * A failed snapshot is not evidence of absence. No PI or I/O permission. */
 extern bool cluster_page_wal_output_binding_absent_v1(Buffer buffer);
+/* Exact clean SPACE source under content-X: latest, first and first LSN are empty. */
+extern bool cluster_page_wal_clean_source_unbound_v1(struct BufferDesc *buf);
 
 /* Strict frozen PI projection under the descriptor header lock. No pin or
  * content lock is borrowed; !BM_VALID/PI/N/no-I/O excludes byte mutation.
