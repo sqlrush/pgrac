@@ -3287,7 +3287,7 @@ int
 main(void)
 {
 	printf("# sizeof_WritebackShared=%zu\n", sizeof(WritebackShared));
-	UT_PLAN(102);
+	UT_PLAN(104);
 	UT_RUN(retained_bgwriter_stops_ordinary_snapshot_wal_before_service_seal);
 	UT_RUN(retained_bgwriter_cancels_only_original_rebuild_input_scope_on_stop);
 	UT_RUN(writeback_original_bg_flush_stops_before_quiescence_is_reported);

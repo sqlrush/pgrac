@@ -56,6 +56,7 @@
 #include "cluster/storage/cluster_smgr.h"
 #include "cluster/cluster_pcm_lock.h"
 #include "cluster/cluster_page_online_plan.h"
+#include "cluster/cluster_page_image_compare.h"
 #include "cluster/cluster_ic_tier1.h"
 #include "cluster/cluster_sf_dep.h"
 #include "cluster/cluster_qvotec.h"

@@ -1195,7 +1195,7 @@ UT_TEST(test_stop_preserves_interleaved_local_source) { check_local_source_after
 
 int main(void)
 {
-	UT_PLAN(39);
+	UT_PLAN(40);
 	UT_RUN(test_remote_claim_preserves_interleaved_local_source);
 	UT_RUN(test_stop_preserves_interleaved_local_source);
 	UT_RUN(test_space_reservation_forward_covers_old_PI_and_actual_holder_bytes);
