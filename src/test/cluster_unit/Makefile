@@ -6938,11 +6938,12 @@ test_cluster_drop_work test_cluster_drop_z test_cluster_drop_z_wb test_cluster_d
 		$(CLUSTER_HW_LEASE_O) $(CLUSTER_KO_O) test_cluster_ko_writeback_codec.o test_cluster_page_data_stable.o $(CLUSTER_WAL_CLAIM_O) \
 		$(top_srcdir)/src/backend/cluster/cluster_ko_lock.c \
 		$(top_srcdir)/src/backend/cluster/storage/cluster_smgr.c \
-		$(top_srcdir)/src/backend/cluster/storage/cluster_shared_fs_sharedfs.c
+		$(top_srcdir)/src/backend/cluster/storage/cluster_shared_fs_sharedfs.c \
+		$(CLUSTER_UNIT_CRYPTOHASH_O) $(top_builddir)/src/common/libpgcommon_srv.a
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< $(CLUSTER_HW_LEASE_O) $(CLUSTER_KO_O) \
 		test_cluster_ko_writeback_codec.o test_cluster_page_data_stable.o $(CLUSTER_WAL_CLAIM_O) $(DROP_CHAIN_EXTRA_OBJS) \
 		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(LDFLAGS) \
-		$(top_builddir)/src/common/libpgcommon.a $(filter -lcrypto,$(LIBS)) \
+		$(CLUSTER_UNIT_CRYPTOHASH_O) $(top_builddir)/src/common/libpgcommon_srv.a $(filter -lcrypto,$(LIBS)) \
 		$(CLUSTER_UNIT_PORT_LIBS) -o $@
 
 TESTS += test_cluster_drop_z test_cluster_drop_z_wb test_cluster_drop_z_full
