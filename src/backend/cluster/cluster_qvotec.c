@@ -3148,7 +3148,8 @@ qvotec_clear_self_alive_on_clean_shutdown(void)
 	blanked.node_id = (uint32)cluster_node_id;
 	blanked.incarnation = qvotec_self_incarnation;
 	blanked.heartbeat_ts_us = (uint64)GetCurrentTimestamp();
-	blanked.current_epoch = pg_atomic_read_u64(&QvotecShmem->current_epoch_at_boot);
+	/* Survivors still validate this epoch after ALIVE is cleared. */
+	blanked.current_epoch = cluster_epoch_get_current();
 	blanked.flags = 0; /* ALIVE bit cleared — that's the whole point */
 
 	for (i = 0; i < qvotec_n_disks; i++) {
