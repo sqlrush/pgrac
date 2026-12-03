@@ -532,7 +532,7 @@ typedef struct ClusterReconfigState {
 	ClusterFenceMarker startup_expected_fence;
 	uint64 startup_formation_incarnations[CLUSTER_MAX_NODES];
 
-	/* Selected CRC-valid slot on a trusted disk with its raw ALIVE bit clear.
+	/* Same-boot INITIAL exit on every readable disk, with a readable majority.
 	 * A zero bit conveys no exit evidence. Published under observed_bootstrap_seq. */
 	pg_atomic_uint64 observed_alive_cleared[(CLUSTER_MAX_NODES + 63) / 64];
 } ClusterReconfigState;
@@ -767,6 +767,7 @@ extern bool cluster_reconfig_get_observed_fresh_alive(int32 node_id);
 extern void cluster_reconfig_bootstrap_publish_begin(void);
 extern void cluster_reconfig_bootstrap_publish_in_quorum(bool in_quorum);
 extern void cluster_reconfig_publish_alive_cleared(const uint64 *cleared);
+extern uint64 cluster_reconfig_stop_observation_sequence(void);
 extern bool cluster_reconfig_observed_exit_matches(int32 node_id, uint64 incarnation,
 												   uint64 generation);
 extern void cluster_reconfig_bootstrap_publish_end(void);

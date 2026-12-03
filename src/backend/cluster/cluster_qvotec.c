@@ -3629,6 +3629,7 @@ qvotec_poll_once(void)
 	ClusterUndoRootDescriptorRequest undo_root_descriptor_request;
 	ClusterVotingSlot self_slot;
 	ClusterVotingDiskIoState io_states[CLUSTER_MAX_VOTING_DISKS];
+	bool disk_readable[CLUSTER_MAX_VOTING_DISKS] = { false };
 	bool own_prior_read_ok[CLUSTER_MAX_VOTING_DISKS] = { false };
 	bool renew_authority = cluster_shared_config;
 	bool authority_config_ok = false;
@@ -3971,8 +3972,9 @@ poll_reject_pending:
 		 * failures — they must propagate into the decide() input. */
 		io_states[i] = CLUSTER_VOTING_DISK_IO_OK;
 		if (cluster_shared_config) {
-			cluster_voting_disk_read_slots(qvotec_fds[i], i, 0, CLUSTER_MAX_NODES,
-										   &qvotec_slot_matrix[i * CLUSTER_MAX_NODES], slot_states);
+			disk_readable[i] = cluster_voting_disk_read_slots(
+				qvotec_fds[i], i, 0, CLUSTER_MAX_NODES,
+				&qvotec_slot_matrix[i * CLUSTER_MAX_NODES], slot_states);
 			post_io_mono_us = qvotec_slot_read_clocks(&read_wall_us);
 			if (post_io_mono_us < read_mono_us) {
 				qvotec_abort_poll(qvotec_admission_publish_begin(false));
@@ -3985,9 +3987,14 @@ poll_reject_pending:
 			ClusterVotingSlot *cell = &qvotec_slot_matrix[i * CLUSTER_MAX_NODES + node];
 			ClusterVotingDiskIoState rrc;
 
-			rrc = cluster_shared_config
-					  ? slot_states[node]
-					  : cluster_voting_disk_read_slot(qvotec_fds[i], i, node, cell);
+			if (cluster_shared_config)
+				rrc = slot_states[node];
+			else {
+				bool readable;
+
+				rrc = cluster_voting_disk_sample_slot(qvotec_fds[i], i, node, cell, &readable);
+				disk_readable[i] |= readable;
+			}
 			if (rrc == CLUSTER_VOTING_DISK_IO_OK && cell->generation != 0
 				&& io_states[i] == CLUSTER_VOTING_DISK_IO_OK) {
 				QvotecSlotProgress *progress = &qvotec_slot_progress[i][node];
@@ -4853,9 +4860,29 @@ poll_reject_pending:
 					best_disk = i;
 				}
 			}
-			if (best_slot != NULL && io_states[best_disk] == CLUSTER_VOTING_DISK_IO_OK
-				&& (best_slot->flags & CLUSTER_VOTING_SLOT_FLAG_ALIVE) == 0)
-				alive_cleared[node / 64] |= UINT64_C(1) << (node % 64);
+			/* Exit writes advance generation separately on each disk. A newer
+			 * clear cannot cover an older ALIVE vote. A failed self-write
+			 * later in this poll cannot hide a disk we already read. */
+			if (best_slot != NULL && disk_readable[best_disk] && best_incarnation != 0
+				&& best_epoch == CLUSTER_EPOCH_INITIAL
+				&& (best_slot->flags & CLUSTER_VOTING_SLOT_FLAG_ALIVE) == 0) {
+				int agreeing = 0;
+
+				for (i = 0; i < qvotec_n_disks; i++) {
+					const ClusterVotingSlot *slot = &qvotec_slot_matrix[i * CLUSTER_MAX_NODES + node];
+
+					if (!disk_readable[i])
+						continue;
+					if (slot->generation == 0 || slot->node_id != node
+						|| slot->incarnation != best_incarnation
+						|| slot->current_epoch != CLUSTER_EPOCH_INITIAL
+						|| (slot->flags & CLUSTER_VOTING_SLOT_FLAG_ALIVE) != 0)
+						break;
+					agreeing++;
+				}
+				if (i == qvotec_n_disks && agreeing > qvotec_n_disks / 2)
+					alive_cleared[node / 64] |= UINT64_C(1) << (node % 64);
+			}
 			cluster_reconfig_record_observed_slot((int32)node, best_incarnation, best_gen,
 												  best_epoch);
 			/* A node-level alive bit may come from a different incarnation

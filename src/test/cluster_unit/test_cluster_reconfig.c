@@ -2737,6 +2737,12 @@ static bool ut_stop_tail_proved;
 static ClusterSemanticActivationRecord ut_stop_open;
 static uint8 ut_stop_root[CLUSTER_UNDO_ROOT_DESCRIPTOR_BYTES];
 
+bool
+cluster_normal_stop_requested(void)
+{
+	return ut_stop_tail_proved;
+}
+
 /* Five-leg owner proof is tested through the actual exchange in the
  * normal-stop suite. Here only that boundary input is supplied; membership
  * and QVOTEC observed-slot producers/getters are the real linked product. */

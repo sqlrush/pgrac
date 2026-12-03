@@ -249,6 +249,13 @@ ClusterVotingDiskIoState
 cluster_voting_disk_read_slot(int fd, int expected_disk_index, uint32 node_id,
 							  ClusterVotingSlot *out)
 {
+	return cluster_voting_disk_sample_slot(fd, expected_disk_index, node_id, out, NULL);
+}
+
+ClusterVotingDiskIoState
+cluster_voting_disk_sample_slot(int fd, int expected_disk_index, uint32 node_id,
+								ClusterVotingSlot *out, bool *disk_readable)
+{
 	/* 512-byte aligned buffer for O_DIRECT compatibility. */
 	union {
 		ClusterVotingSlot slot;
@@ -258,6 +265,8 @@ cluster_voting_disk_read_slot(int fd, int expected_disk_index, uint32 node_id,
 	ssize_t nread;
 	pg_crc32c expected_crc;
 
+	if (disk_readable != NULL)
+		*disk_readable = false;
 	if (fd < 0)
 		return CLUSTER_VOTING_DISK_IO_NOT_TRIED;
 	if (out == NULL)
@@ -270,6 +279,8 @@ cluster_voting_disk_read_slot(int fd, int expected_disk_index, uint32 node_id,
 	nread
 		= pread(fd, aligned.bytes, CLUSTER_VOTING_SLOT_BYTES, CLUSTER_VOTING_SLOT_OFFSET(node_id));
 	voting_disk_io_disarm_timeout();
+	if (disk_readable != NULL)
+		*disk_readable = nread > 0;
 	if (nread != CLUSTER_VOTING_SLOT_BYTES) {
 		/* Short read / EIO / EOF / SIGALRM-interrupted (timeout) —
 		 * defensive treat as torn or failed.  voting_disk_io_timeout_
@@ -325,7 +336,7 @@ cluster_voting_disk_read_slot(int fd, int expected_disk_index, uint32 node_id,
  * caller still validates raw marker payloads and applies its original quorum.
  * Author: SqlRush <sqlrush@gmail.com> */
 static ClusterVotingDiskIoState
-voting_disk_read_range(int fd, off_t offset, uint32 count, void *out)
+voting_disk_read_range(int fd, off_t offset, uint32 count, void *out, bool *readable)
 {
 	char aligned[CLUSTER_MAX_NODES * CLUSTER_VOTING_SLOT_BYTES] __attribute__((aligned(512)));
 	size_t bytes;
@@ -338,26 +349,29 @@ voting_disk_read_range(int fd, off_t offset, uint32 count, void *out)
 	voting_disk_io_arm_timeout();
 	nread = pread(fd, aligned, bytes, offset);
 	voting_disk_io_disarm_timeout();
+	if (readable != NULL)
+		*readable = nread > 0;
 	if (nread != (ssize_t)bytes)
 		return CLUSTER_VOTING_DISK_IO_FAILED;
 	memcpy(out, aligned, bytes);
 	return CLUSTER_VOTING_DISK_IO_OK;
 }
 
-void
+bool
 cluster_voting_disk_read_slots(int fd, int expected_disk_index, uint32 first_node, uint32 count,
 							   ClusterVotingSlot *out, ClusterVotingDiskIoState *states)
 {
 	ClusterVotingDiskIoState rc;
+	bool readable = false;
 	/* A bounded output must be unambiguously failed even for bad arguments. */
 	if (states != NULL && count <= CLUSTER_MAX_NODES)
 		for (uint32 i = 0; i < count; ++i)
 			states[i] = CLUSTER_VOTING_DISK_IO_FAILED;
 	if (out == NULL || states == NULL || first_node >= CLUSTER_MAX_NODES || count == 0
 		|| count > CLUSTER_MAX_NODES - first_node)
-		return;
+		return false;
 	memset(out, 0, (size_t)count * sizeof(*out));
-	rc = voting_disk_read_range(fd, CLUSTER_VOTING_SLOT_OFFSET(first_node), count, out);
+	rc = voting_disk_read_range(fd, CLUSTER_VOTING_SLOT_OFFSET(first_node), count, out, &readable);
 	for (uint32 i = 0; i < count; ++i) {
 		ClusterVotingSlot *slot = &out[i];
 		states[i] = rc;
@@ -370,6 +384,7 @@ cluster_voting_disk_read_slots(int fd, int expected_disk_index, uint32 first_nod
 				 || (expected_disk_index >= 0 && slot->disk_index != (uint32)expected_disk_index))
 			states[i] = CLUSTER_VOTING_DISK_IO_FAILED;
 	}
+	return readable;
 }
 
 ClusterVotingDiskIoState
@@ -378,7 +393,7 @@ cluster_voting_disk_read_join_slots(int fd, uint32 first_node, uint32 count, voi
 	if (first_node >= CLUSTER_MAX_NODES || count == 0 || count > CLUSTER_MAX_NODES - first_node)
 		return CLUSTER_VOTING_DISK_IO_FAILED;
 	return voting_disk_read_range(fd, CLUSTER_VOTING_JOIN_SLOT_OFFSET(first_node), count,
-								  out_slots);
+								  out_slots, NULL);
 }
 
 ClusterVotingDiskIoState
@@ -387,7 +402,7 @@ cluster_voting_disk_read_formation_slots(int fd, uint32 first_node, uint32 count
 	if (first_node >= CLUSTER_MAX_NODES || count == 0 || count > CLUSTER_MAX_NODES - first_node)
 		return CLUSTER_VOTING_DISK_IO_FAILED;
 	return voting_disk_read_range(fd, CLUSTER_VOTING_FORMATION_SLOT_OFFSET(first_node), count,
-								  out_slots);
+								  out_slots, NULL);
 }
 
 

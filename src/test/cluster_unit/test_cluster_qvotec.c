@@ -2554,17 +2554,27 @@ cluster_qvotec_test_poll_read_slot(int fd, uint32 disk, uint32 node, ClusterVoti
 	return fence_poll_after_read(disk, node, cluster_voting_disk_read_slot(fd, disk, node, out));
 }
 
-void cluster_qvotec_test_poll_read_slots(int fd, int disk, uint32 first, uint32 count,
+ClusterVotingDiskIoState cluster_qvotec_test_sample_slot(int, int, uint32, ClusterVotingSlot *, bool *);
+ClusterVotingDiskIoState
+cluster_qvotec_test_sample_slot(int fd, int disk, uint32 node, ClusterVotingSlot *out, bool *readable)
+{
+	ClusterVotingDiskIoState state = cluster_voting_disk_sample_slot(fd, disk, node, out, readable);
+
+	return fence_poll_after_read(disk, node, state);
+}
+
+bool cluster_qvotec_test_poll_read_slots(int fd, int disk, uint32 first, uint32 count,
 										 ClusterVotingSlot *out, ClusterVotingDiskIoState *states);
-void
+bool
 cluster_qvotec_test_poll_read_slots(int fd, int disk, uint32 first, uint32 count,
 									ClusterVotingSlot *out, ClusterVotingDiskIoState *states)
 {
-	cluster_voting_disk_read_slots(fd, disk, first, count, out, states);
+	bool readable = cluster_voting_disk_read_slots(fd, disk, first, count, out, states);
 	if (arm_cold_delay && disk == 0)
 		delay_after_read_wall = true;
 	for (uint32 i = 0; i < count; ++i)
 		states[i] = fence_poll_after_read(disk, first + i, states[i]);
+	return readable;
 }
 
 static void
@@ -3341,11 +3351,11 @@ extern bool test_qvotec_terminal_identity(const uint64 boots[4], uint64 transiti
 
 typedef enum StopPeerCase {
 	STOP_EXIT, STOP_STALE_ALIVE, STOP_WRONG_EPOCH, STOP_WRONG_BOOT,
-	STOP_WRONG_ADMISSION, STOP_MATCHING_EPOCH
+	STOP_WRONG_ADMISSION, STOP_MATCHING_EPOCH, STOP_PARTIAL_EXIT
 } StopPeerCase;
 
 static const char *const stop_case_names[] = {
-	"exit", "stale-alive", "wrong-epoch", "wrong-boot", "wrong-admission", "matching-epoch"
+	"exit", "stale-alive", "wrong-epoch", "wrong-boot", "wrong-admission", "matching-epoch", "partial-exit"
 };
 
 static void
@@ -3359,7 +3369,7 @@ check_last_member_after_peer_exit(StopPeerCase scenario)
 	ClusterReconfigState observed = {0};
 	ClusterVotingSlot winner = {0};
 	bool retained;
-	uint64 expected_epoch = (scenario == STOP_EXIT || scenario == STOP_STALE_ALIVE)
+	uint64 expected_epoch = (scenario == STOP_EXIT || scenario == STOP_STALE_ALIVE || scenario == STOP_PARTIAL_EXIT)
 								? CLUSTER_EPOCH_INITIAL : transition_epoch;
 
 	UT_ASSERT(fence_poll_fixture(&set, &marker));
@@ -3395,7 +3405,12 @@ check_last_member_after_peer_exit(StopPeerCase scenario)
 			slot.heartbeat_ts_us = (uint64)mock_now;
 			UT_ASSERT_EQ(cluster_voting_disk_write_slot(fds[d], &slot), CLUSTER_VOTING_DISK_IO_OK);
 		}
-		UT_ASSERT(cluster_qvotec_test_clean_shutdown(fds, PGSA_TEST_DISKS, boots[node], 12));
+		if (scenario == STOP_PARTIAL_EXIT && node == 2) {
+			int first_only[PGSA_TEST_DISKS] = {fds[0], -1, -1};
+
+			UT_ASSERT(!cluster_qvotec_test_clean_shutdown(first_only, PGSA_TEST_DISKS, boots[node], 12));
+		} else
+			UT_ASSERT(cluster_qvotec_test_clean_shutdown(fds, PGSA_TEST_DISKS, boots[node], 12));
 		for (int d = 0; d < PGSA_TEST_DISKS; d++) {
 			ClusterVotingSlot slot = {0};
 
@@ -3403,12 +3418,17 @@ check_last_member_after_peer_exit(StopPeerCase scenario)
 			UT_ASSERT_EQ(cluster_voting_disk_read_slot(set.fds[d], d, node, &slot),
 						 CLUSTER_VOTING_DISK_IO_OK);
 			UT_ASSERT_EQ(slot.incarnation, boots[node]);
+			if (scenario == STOP_PARTIAL_EXIT && node == 2 && d != 0) {
+				UT_ASSERT_EQ(slot.generation, 10 + d);
+				UT_ASSERT((slot.flags & CLUSTER_VOTING_SLOT_FLAG_ALIVE) != 0);
+				continue;
+			}
 			UT_ASSERT_EQ(slot.generation, 13 + d);
 			UT_ASSERT_EQ(slot.flags & CLUSTER_VOTING_SLOT_FLAG_ALIVE, 0);
 			UT_ASSERT_EQ(slot.current_epoch, CLUSTER_EPOCH_INITIAL);
 			/* Negative controls isolate node 2. The stale-ALIVE twin differs
 			 * from normal exit only in the slot flag and heartbeat age. */
-			if (scenario != STOP_EXIT && scenario != STOP_STALE_ALIVE)
+			if (scenario != STOP_EXIT && scenario != STOP_STALE_ALIVE && scenario != STOP_PARTIAL_EXIT)
 				slot.current_epoch = transition_epoch;
 			if (node == 2) {
 				if (scenario == STOP_STALE_ALIVE) {
@@ -3419,7 +3439,7 @@ check_last_member_after_peer_exit(StopPeerCase scenario)
 				else if (scenario == STOP_WRONG_BOOT)
 					slot.incarnation++;
 			}
-			if (scenario != STOP_EXIT)
+			if (scenario != STOP_EXIT && scenario != STOP_PARTIAL_EXIT)
 				UT_ASSERT_EQ(cluster_voting_disk_write_slot(set.fds[d], &slot),
 							 CLUSTER_VOTING_DISK_IO_OK);
 		}
@@ -3440,12 +3460,13 @@ check_last_member_after_peer_exit(StopPeerCase scenario)
 		UT_ASSERT(!observed_fresh[node]);
 		UT_ASSERT(cluster_reconfig_get_observed_slot(node, &incarnation, &generation));
 		UT_ASSERT_EQ(incarnation, boots[node] + (node == 2 && scenario == STOP_WRONG_BOOT));
-		UT_ASSERT_EQ(generation, 15);
+		UT_ASSERT_EQ(generation, node == 2 && scenario == STOP_PARTIAL_EXIT ? 13 : 15);
 		UT_ASSERT_EQ(cluster_reconfig_get_observed_epoch(node),
 					 expected_epoch + (node == 2 && scenario == STOP_WRONG_EPOCH));
 	}
 	retained = test_qvotec_terminal_identity(boots, transition_epoch);
-	UT_ASSERT_EQ(cluster_voting_disk_read_slot(set.fds[2], 2, 2, &winner), CLUSTER_VOTING_DISK_IO_OK);
+	UT_ASSERT_EQ(cluster_voting_disk_read_slot(set.fds[scenario == STOP_PARTIAL_EXIT ? 0 : 2],
+											 scenario == STOP_PARTIAL_EXIT ? 0 : 2, 2, &winner), CLUSTER_VOTING_DISK_IO_OK);
 	UT_ASSERT_EQ((winner.flags & CLUSTER_VOTING_SLOT_FLAG_ALIVE) != 0, scenario == STOP_STALE_ALIVE);
 	printf("# %s raw-ALIVE=%u boot=%llu generation=%llu epoch=%llu fresh=%d retained=%d\n",
 		   stop_case_names[scenario], (unsigned)(winner.flags & CLUSTER_VOTING_SLOT_FLAG_ALIVE),
@@ -3483,6 +3504,11 @@ UT_TEST(test_last_member_wrong_boot)
 UT_TEST(test_last_member_wrong_admission)
 {
 	check_last_member_after_peer_exit(STOP_WRONG_ADMISSION);
+}
+
+UT_TEST(test_last_member_partial_exit)
+{
+	check_last_member_after_peer_exit(STOP_PARTIAL_EXIT);
 }
 
 UT_TEST(test_last_member_matching_epoch)
@@ -5959,7 +5985,7 @@ UT_TEST(test_whole_admission_has_one_wait_budget_and_keeps_real_loss)
 int
 main(void)
 {
-	UT_PLAN(125);
+	UT_PLAN(126);
 	UT_RUN(test_voting_slot_size_512);
 	UT_RUN(test_voting_slot_field_offsets);
 	UT_RUN(test_qvotec_preserves_replacement_request_per_disk_fail_closed);
@@ -6042,6 +6068,7 @@ main(void)
 	UT_RUN(test_last_member_wrong_boot);
 	UT_RUN(test_last_member_wrong_admission);
 	UT_RUN(test_last_member_matching_epoch);
+	UT_RUN(test_last_member_partial_exit);
 	UT_RUN(test_normal_stop_all_disks_and_real_startup_consumer);
 	UT_RUN(test_pre2_startup_unread_predecessor_cannot_reach_ready);
 	UT_RUN(test_pre2_startup_torn_predecessor_is_not_a_clean_observation);
