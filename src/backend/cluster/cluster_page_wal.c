@@ -612,13 +612,23 @@ cluster_page_wal_publish_install_v1(Buffer buffer, ClusterPageWalInstallV1 *prep
 }
 
 void
-cluster_page_wal_release_install_v1(ClusterPageWalInstallV1 *prepared)
+cluster_page_wal_release_install_observed_v1(ClusterPageWalInstallV1 *prepared,
+										   void (*on_failure)(void *), void *context)
 {
 	if (prepared != NULL) {
-		if (!page_wal_source_release(prepared->source_slot))
+		if (!page_wal_source_release(prepared->source_slot)) {
+			if (on_failure != NULL)
+				on_failure(context);
 			elog(PANIC, "page WAL preparation lost its source reference");
+		}
 		prepared->source_slot = 0;
 	}
+}
+
+void
+cluster_page_wal_release_install_v1(ClusterPageWalInstallV1 *prepared)
+{
+	cluster_page_wal_release_install_observed_v1(prepared, NULL, NULL);
 }
 
 bool

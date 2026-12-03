@@ -185,6 +185,7 @@ extern int	errmsg_plural(const char *fmt_singular, const char *fmt_plural,
 extern int	errdetail(const char *fmt,...) pg_attribute_printf(1, 2);
 extern int	errdetail_internal(const char *fmt,...) pg_attribute_printf(1, 2);
 
+extern int errdetail_log_pending_error(void);
 extern int	errdetail_log(const char *fmt,...) pg_attribute_printf(1, 2);
 
 extern int	errdetail_log_plural(const char *fmt_singular,

@@ -142,6 +142,8 @@ void XLogFlush(XLogRecPtr lsn) { (void)lsn; holder_unexpected_write(); }
 #endif
 #define smgropen disk_open
 #define smgrread disk_read
+/* This composition has no backend ErrorData stack. */
+int errdetail_log_pending_error(void) { return 0; }
 #ifdef NATIVE_HOLDER_WRITEBACK
 #define AbortBufferIO holder_output_abort
 #else

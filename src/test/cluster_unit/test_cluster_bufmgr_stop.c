@@ -54,6 +54,8 @@ bool errstart(int level, const char *domain) { (void) domain; return level == LO
 bool errstart_cold(int level, const char *domain) { return errstart(level, domain); }
 void errfinish(const char *file, int line, const char *fn)
 { (void) file; (void) line; (void) fn; trace_count++; }
+/* The standalone buffer fixture has no backend error stack. */
+int errdetail_log_pending_error(void) { return 0; }
 int errmsg_internal(const char *fmt, ...)
 {
 	va_list ap;

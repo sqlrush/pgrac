@@ -1580,6 +1580,26 @@ geterrmsg(void)
 }
 
 /*
+ * Report the original error below this diagnostic's own error frame. A
+ * nested cleanup error may also be pending. Do not pop, copy or flush either.
+ */
+int
+errdetail_log_pending_error(void)
+{
+	for (int i = 0; i < errordata_stack_depth; i++)
+	{
+		const ErrorData *e = &errordata[i];
+
+		if (e->elevel >= ERROR)
+			return errdetail_log("original_sqlstate=%s original_message=%s original_location=%s:%d original_function=%s",
+								 unpack_sql_state(e->sqlerrcode), e->message ? e->message : "-",
+								 e->filename ? e->filename : "-", e->lineno,
+								 e->funcname ? e->funcname : "-");
+	}
+	return errdetail_log("original_error=none");
+}
+
+/*
  * geterrlevel --- return the currently set SQLSTATE error level
  *
  * This is only intended for use in error callback subroutines, since there

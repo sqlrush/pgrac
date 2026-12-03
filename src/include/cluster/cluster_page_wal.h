@@ -300,6 +300,8 @@ extern bool cluster_page_wal_prepare_input_install_with_wait_v1(struct BufferDes
 	const struct ClusterPcmOwnSnapshot *pending, uint64 attempt,
 	const ClusterPageWalBindingV1 *carrier, Page image, ClusterPageWalInstallV1 *prepared, bool *capacity_wait);
 extern bool cluster_page_wal_publish_install_v1(Buffer buffer, ClusterPageWalInstallV1 *prepared);
+extern void cluster_page_wal_release_install_observed_v1(ClusterPageWalInstallV1 *prepared,
+	void (*on_failure)(void *), void *context);
 extern void cluster_page_wal_release_install_v1(ClusterPageWalInstallV1 *prepared);
 /* Original T2/T3 owner, still content-X: compare the installed attribution
  * with that acquisition's original carrier, including explicit absence.
