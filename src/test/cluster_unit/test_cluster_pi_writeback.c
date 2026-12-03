@@ -1896,6 +1896,47 @@ done:
 	clean();
 }
 
+UT_TEST(delayed_notice_releases_original_holder_and_new_cut_clears_absent_pi)
+{
+	ClusterPageDataReceiptV1 *previous = wb_setup();
+	ClusterPiWritebackMessageV1 reply;
+	uint64 previous_nonce = 0;
+
+	wb_storage_cut.pi_holders_bitmap = 2;
+	physical_pi_from_source(&wb_sources[1], 6);
+	for (int round = 0; round < 2; round++) {
+		wb_candidates = true;
+		wb_select(0, B_CHECKPOINTER);
+		UT_ASSERT(cluster_pi_writeback_checkpointer_tick_v1());
+		wb_select(0, B_LMON);
+		cluster_pi_writeback_lmon_tick_v1();
+		UT_ASSERT_EQ(wb_destination, 1);
+		if (round == 0)
+			wb_storage_cut.authority.transition_count++;
+		wb_deliver(0, 1, wb_wire, wb_length);
+		wb_select(1, B_BG_WRITER);
+		UT_ASSERT(cluster_pi_writeback_bgwriter_tick_v1());
+		UT_ASSERT_EQ(pi_discards, 1);
+		UT_ASSERT(!resident[1]);
+		wb_select(1, B_LMON);
+		cluster_pi_writeback_lmon_tick_v1();
+		UT_ASSERT_EQ(wb_destination, 0);
+		UT_ASSERT(cluster_pi_writeback_decode_v1(wb_wire, wb_length, &reply));
+		UT_ASSERT_EQ(reply.count, 1);
+		UT_ASSERT(reply.nonce > previous_nonce);
+		previous_nonce = reply.nonce;
+		wb_deliver(1, 0, wb_wire, wb_length);
+		wb_select(0, B_CHECKPOINTER);
+		UT_ASSERT(cluster_pi_writeback_checkpointer_tick_v1());
+		UT_ASSERT_EQ(wb_master_completions, round);
+		UT_ASSERT_EQ(wb_storage_cut.pi_holders_bitmap, round == 0 ? 2 : 0);
+	}
+	cluster_pi_writeback_checkpointer_release_v1();
+	cluster_page_data_receipt_free_v1(&previous);
+	rf_page_online_plan_destroy_v1(&wb_page_plan);
+	clean();
+}
+
 UT_TEST(checkpointer_batch_reaches_actual_local_and_remote_physical_owners)
 {
 	ClusterPageDataReceiptV1 *previous = wb_setup();
@@ -3320,6 +3361,7 @@ main(void)
 	UT_RUN(checkpointer_partial_registry_scan_keeps_original_owner_active);
 	UT_RUN(checkpointer_nonempty_round_hint_is_consumed_at_wrap);
 	UT_RUN(checkpointer_scan_hint_cannot_outlive_gate_or_owner);
+	UT_RUN(delayed_notice_releases_original_holder_and_new_cut_clears_absent_pi);
 	UT_RUN(checkpointer_batch_reaches_actual_local_and_remote_physical_owners);
 	UT_RUN(readback_without_mutation_binding_retires_three_physical_holders);
 	UT_RUN(readback_loads_missing_space_identity_and_rechecks_the_cut);
