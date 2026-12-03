@@ -698,7 +698,9 @@ capture_pair_event(Buffer buffer pg_attribute_unused(), ClusterContentTracePairE
 
 #define cluster_content_trace_pair_event capture_pair_event
 #define memcpy copy_bytes
+#define cluster_pcm_lock_s_eviction_pending(tag, buffer_id) false
 #include "test_cluster_buffer_cr_owner.inc"
+#undef cluster_pcm_lock_s_eviction_pending
 #undef memcpy
 #undef cluster_content_trace_pair_event
 

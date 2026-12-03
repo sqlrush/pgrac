@@ -653,6 +653,27 @@ cluster_pcm_own_eviction_capture_locked(BufferDesc *buf, ClusterPcmOwnEvictionCa
 	cluster_pcm_own_snapshot_locked(buf, out);
 }
 
+/* Never acquire the GRD entry lock under the mapping or buffer header lock.
+ * On return both locks are held, with the current header state in *state. */
+static bool
+cluster_bufmgr_s_eviction_ready_locked(BufferDesc *buf, LWLock *partition,
+									   uint32 *state, const ClusterPcmOwnEvictionCapture *before)
+{
+	ClusterPcmOwnEvictionCapture after;
+	uint32 original = *state;
+	bool pending;
+
+	UnlockBufHdr(buf, original);
+	LWLockRelease(partition);
+	pending = cluster_pcm_lock_s_eviction_pending(&before->tag, buf->buf_id);
+	LWLockAcquire(partition, LW_EXCLUSIVE);
+	*state = LockBufHdr(buf);
+	if (pending || *state != original)
+		return false;
+	cluster_pcm_own_eviction_capture_locked(buf, &after);
+	return cluster_pcm_own_snapshot_equal_exact(before, &after);
+}
+
 /* Begin the reversible half of a TARGET cached-X eviction while the caller
  * still owns the old mapping and BufferDesc header.  This publishes only the
  * exact REVOKING token; tag, mode, generation, and mapping remain unchanged
@@ -9303,6 +9324,12 @@ InvalidateBufferCommitLocked(BufferDesc *buf, BufferTag *oldTag, uint32 oldHash,
 		return cluster_bufmgr_resource_x_target_evict_locked(
 			buf, oldTag, oldHash, oldPartitionLock, buf_state,
 			&eviction_capture, r4_record_generation, 0, true);
+	if (cluster_shared_config && eviction_capture.pcm_state == PCM_STATE_S && cluster_pcm_is_active()
+		&& !cluster_bufmgr_s_eviction_ready_locked(buf, oldPartitionLock, &buf_state, &eviction_capture)) {
+		UnlockBufHdr(buf, buf_state);
+		LWLockRelease(oldPartitionLock);
+		return false;
+	}
 	eviction_result = cluster_pcm_own_eviction_commit_locked(
 		buf, &eviction_capture, &observed_generation, &observed_flags);
 	if (eviction_result != CLUSTER_PCM_OWN_OK)
@@ -9670,6 +9697,12 @@ InvalidateVictimBuffer(BufferDesc *buf_hdr)
 		return cluster_bufmgr_resource_x_target_evict_locked(
 			buf_hdr, &tag, hash, partition_lock, buf_state,
 			&eviction_capture, r4_record_generation, 1, false);
+	if (cluster_shared_config && eviction_capture.pcm_state == PCM_STATE_S && cluster_pcm_is_active()
+		&& !cluster_bufmgr_s_eviction_ready_locked(buf_hdr, partition_lock, &buf_state, &eviction_capture)) {
+		UnlockBufHdr(buf_hdr, buf_state);
+		LWLockRelease(partition_lock);
+		return false;
+	}
 	eviction_result = cluster_pcm_own_eviction_commit_locked(
 		buf_hdr, &eviction_capture, &observed_generation,
 		&observed_flags);
@@ -9738,9 +9771,12 @@ InvalidateVictimBuffer(BufferDesc *buf_hdr)
 		PG_CATCH();
 		{
 			elog(LOG,
-				 "cluster PCM clock-sweep eviction release failed for buffer %d mode=%d; "
+				 "cluster PCM clock-sweep eviction release failed for buffer %d mode=%d "
+				 "tag=%u/%u/%u/%d/%u type=%d generation=" UINT64_FORMAT " token=" UINT64_FORMAT "; "
 				 "old mapping is removed and the Resource-X gate is fail-closed",
-				 buf_hdr->buf_id, (int)old_pcm_mode);
+				 buf_hdr->buf_id, (int)old_pcm_mode, tag.spcOid, tag.dbOid, tag.relNumber,
+				 tag.forkNum, tag.blockNum, eviction_capture.buffer_type, eviction_capture.generation,
+				 eviction_capture.reservation_token);
 			PG_RE_THROW();
 		}
 		PG_END_TRY();

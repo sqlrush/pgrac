@@ -9793,8 +9793,8 @@ pcm_legacy_holder_transition_locked(PcmEntryRef *ref, PcmLockTransition trans, i
 	}
 }
 
-void
-cluster_pcm_lock_release(BufferTag tag)
+static void
+pcm_lock_release_local(BufferTag tag, PcmLockMode saved_mode)
 {
 	PcmEntryRef entry_ref;
 	PcmEntryAcquireResult acquire_result;
@@ -9806,25 +9806,6 @@ cluster_pcm_lock_release(BufferTag tag)
 	uint32 holder_bit;
 	bool broadcast_needed = false;
 	bool fast_retire = false;
-
-	CLUSTER_INJECTION_POINT("cluster-pcm-release-pre");
-
-	if (cluster_pcm_htab == NULL)
-		PCM_STUB_DISABLED_PATH;
-
-	/*
-	 * PGRAC: spec-2.32 D5 — HC78 release must symmetrize wire if acquire
-	 * went through master.  master==self short-circuits to spec-2.31 local
-	 * path (HC72).
-	 */
-	{
-		int master_node = cluster_gcs_lookup_master(tag);
-
-		if (master_node != cluster_node_id) {
-			cluster_gcs_send_transition_and_wait(tag, PCM_TRANS_S_TO_N_RELEASE, master_node);
-			return;
-		}
-	}
 
 	holder_node = cluster_node_id;
 	if (holder_node < 0 || holder_node >= 32)
@@ -9861,18 +9842,44 @@ cluster_pcm_lock_release(BufferTag tag)
 	 *	                broadcast only when state truly went to N (X waiter
 	 *	                wakes); same-node refcount-only paths skip broadcast.
 	 */
+	if ((saved_mode != PCM_LOCK_MODE_N && cur != saved_mode)
+		|| (cur == PCM_STATE_X && entry->x_holder_node != holder_node)) {
+		/* Capture a coherent refusal before dropping the entry pin. */
+		int x_holder = entry->x_holder_node;
+		uint32 readers = pg_atomic_read_u32(&entry->s_holders_bitmap);
+		uint32 pi = pg_atomic_read_u32(&entry->pi_holders_bitmap);
+		uint32 progress = entry->resource_x_progress_flags;
+		int pending_x = entry->pending_x_requester_node;
+		ClusterPcmResourceXMasterState *master = pcm_resource_x_master_state_for_entry(entry);
+		uint32 pending_s = master ? master->pending_s_bitmap : 0;
+		int resident_s = entry->resource_x_bootstrap_round.resident_s_authorized;
+		int round_buf = entry->resource_x_bootstrap_round.acquire_intent.buffer_id;
+		uint64 binding = entry_ref.binding_generation;
+		uint64 sequence = entry->resource_x_bootstrap_round.request.assertion_sequence;
+		int intent = entry->resource_x_bootstrap_round.has_acquire_intent;
+		int purpose = entry->resource_x_bootstrap_round.delivery_executor_purpose;
+		int phase = master && holder_node < RESOURCE_X_PROTOCOL_NODE_LIMIT
+			? (int) master->requests[holder_node].phase : -1;
+		int deferred = master ? (int) master->deferred_settlement.present : -1;
+		int source_settlement = master ? (int) master->source_settlement.state : -1;
+
+		LWLockRelease(&entry->entry_lock.lock);
+		pcm_entry_ref_release(&entry_ref);
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("cluster_pcm_lock_release: node %d cannot release directory mode %d (X holder %d)",
+						holder_node, (int) cur, x_holder),
+				 errdetail("PGRAC_FAMILY=RESOURCE_X PGRAC_REASON=CALLER_CAUSE_UNPROVEN "
+						   "PGRAC_NODE=%d PGRAC_ATTEMPT=0 tag=%u/%u/%u/%d/%u state=%d "
+						   "saved_mode=%d x_holder=%d readers=%#x pi=%#x progress=%#x pending_x=%d pending_s=%#x "
+						   "resident_s=%d round_buf=%d intent=%d purpose=%d requester_phase=%d "
+						   "deferred=%d source_settlement=%d binding=" UINT64_FORMAT " request=" UINT64_FORMAT,
+						   cluster_node_id, tag.spcOid, tag.dbOid, tag.relNumber, tag.forkNum,
+						   tag.blockNum, (int) cur, (int) saved_mode, x_holder, readers, pi, progress,
+						   pending_x, pending_s, resident_s, round_buf, intent, purpose, phase, deferred,
+						   source_settlement, binding, sequence)));
+	}
 	if (cur == PCM_STATE_X) {
-		if (entry->x_holder_node != holder_node) {
-			LWLockRelease(&entry->entry_lock.lock);
-			pcm_entry_ref_release(&entry_ref);
-			ereport(ERROR,
-					(errcode(ERRCODE_DATA_CORRUPTED),
-					 errmsg("cluster_pcm_lock_release: node %d cannot release X held by node %d",
-							holder_node, entry->x_holder_node),
-					 errdetail("PGRAC_FAMILY=RESOURCE_X PGRAC_REASON=CALLER_CAUSE_UNPROVEN "
-							   "PGRAC_NODE=%d PGRAC_ATTEMPT=0 ",
-							   cluster_node_id)));
-		}
 		pcm_legacy_holder_transition_locked(&entry_ref, PCM_TRANS_X_TO_N_RELEASE, holder_node);
 		broadcast_needed = true;
 	} else if (cur == PCM_STATE_S) {
@@ -9929,6 +9936,22 @@ cluster_pcm_lock_release(BufferTag tag)
 										 PCM_RETIRE_REASON_HOLDER_RELEASE);
 }
 
+
+void
+cluster_pcm_lock_release(BufferTag tag)
+{
+	int master_node;
+
+	CLUSTER_INJECTION_POINT("cluster-pcm-release-pre");
+	if (cluster_pcm_htab == NULL)
+		PCM_STUB_DISABLED_PATH;
+	master_node = cluster_gcs_lookup_master(tag);
+	if (master_node != cluster_node_id) {
+		cluster_gcs_send_transition_and_wait(tag, PCM_TRANS_S_TO_N_RELEASE, master_node);
+		return;
+	}
+	pcm_lock_release_local(tag, PCM_LOCK_MODE_N);
+}
 
 /*
  * PGRAC: spec-2.33 D7 hardening — BufferDesc/mode-aware release.
@@ -10049,10 +10072,11 @@ cluster_pcm_lock_release_saved_tag_for_eviction(BufferTag tag, PcmLockMode mode)
 
 	/*
 	 * Local master remains authoritative in the local GRD entry.  Reuse the
-	 * existing tag-only release path so refcount and wakeup semantics stay in
+	 * local release path with the saved mode so refcount and wakeups stay in
 	 * one place.
 	 */
-	cluster_pcm_lock_release(tag);
+	CLUSTER_INJECTION_POINT("cluster-pcm-release-pre");
+	pcm_lock_release_local(tag, mode);
 }
 
 void
@@ -12467,6 +12491,28 @@ cluster_pcm_lock_resource_x_s_barrier_active_exact(const BufferTag *tag)
 	LWLockRelease(&entry->entry_lock.lock);
 	pcm_entry_ref_release(&entry_ref);
 	return active;
+}
+
+/* The installed image can be read before its master consumes settlement.
+ * Keep that native mapping available to the original requester until then. */
+bool
+cluster_pcm_lock_s_eviction_pending(const BufferTag *tag, int32 buffer_id)
+{
+	PcmEntryRef ref;
+	PcmEntryAcquireResult result;
+	ClusterPcmResourceXBootstrapRound *round;
+	bool pending;
+
+	if (!pcm_entry_ref_acquire(tag, false, &ref, &result))
+		return result != PCM_ENTRY_ACQUIRE_NOT_FOUND;
+	LWLockAcquire(&ref.entry->entry_lock.lock, LW_SHARED);
+	round = &ref.entry->resource_x_bootstrap_round;
+	pending = round->has_acquire_intent == 1
+		&& round->request.target_mode == PCM_STATE_S
+		&& round->acquire_intent.buffer_id == buffer_id;
+	LWLockRelease(&ref.entry->entry_lock.lock);
+	pcm_entry_ref_release(&ref);
+	return pending;
 }
 
 bool

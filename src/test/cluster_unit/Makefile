@@ -5975,6 +5975,7 @@ test_cluster_pcm_downgrade.inc: $(top_srcdir)/src/backend/storage/buffer/bufmgr.
 
 test_cluster_pcm_eviction_gate.inc: $(top_srcdir)/src/backend/storage/buffer/bufmgr.c Makefile
 	awk '/^cluster_pcm_own_eviction_capture_locked\(/ { print "static inline void"; emit=1; capture++ } \
+	     /^cluster_bufmgr_s_eviction_ready_locked\(/ { print "static bool"; emit=1 } \
 	     /^(InvalidateBufferCommitLocked|InvalidateVictimBuffer)\(/ { print "static bool"; emit=1; gate++ } \
 	     emit { print } /^}/ { emit=0 } \
 	     END { if (gate != 2 || capture != 1 || emit) exit 1 }' $< > $@.tmp
@@ -8901,6 +8902,7 @@ test_cluster_buffer_mapping: test_cluster_buffer_mapping.c unit_test.h \
 # supplied by the same fixtures as the buffer mapping tests.
 test_cluster_buffer_cr_owner.inc: $(top_srcdir)/src/backend/storage/buffer/bufmgr.c Makefile
 	awk '/^cluster_bufmgr_ko_read_sample\(/ { print "static bool"; emit=1; ko_sample++ } \
+	     /^cluster_bufmgr_s_eviction_ready_locked\(/ { print "static bool"; emit=1 } \
 	     /^cluster_bufmgr_ko_native_read_sample\(/ { print "static bool"; emit=1; ko_native_sample++ } \
 	     /^cluster_bufmgr_ko_remember_pin\(/ { print "static void"; emit=1; ko_remember++ } \
 	     /^cluster_bufmgr_should_pcm_track\(/ { print "static inline bool"; emit=1; track++ } \

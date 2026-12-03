@@ -252,6 +252,8 @@ static bool ss_reader(int master, int writer, int mode)
 	NM_REQUIRE(nc_decode(state->requester_settlement_intent.payload,
 		RESOURCE_X_MSG_SETTLEMENT_OR_RELEASE, RESOURCE_X_SOURCE_COMPLETE_V11_BYTES, &done));
 	NM_REQUIRE(nc_stage(&state->requester_settlement_intent.slot, &staged));
+	NM_REQUIRE(cluster_pcm_lock_s_eviction_pending(&request_buf.tag, request_buf.buf_id));
+	NM_REQUIRE(!cluster_pcm_lock_s_eviction_pending(&request_buf.tag, request_buf.buf_id + 1));
 	before = request_entry()->resource_x_bootstrap_round;
 	NM_REQUIRE(ss_accept(&ss_old_consumed, RESOURCE_X_APPLY_STALE));
 	NM_REQUIRE(!cluster_pcm_lock_resource_x_outbound_transport_complete_exact(
@@ -269,6 +271,7 @@ static bool ss_reader(int master, int writer, int mode)
 	UT_ASSERT_EQ(request_entry()->resource_x_bootstrap_round.resident_s_authorized, 1);
 	UT_ASSERT_EQ(request_entry()->resource_x_bootstrap_round.has_acquire_intent, 0);
 	UT_ASSERT_EQ(request_entry()->resource_x_bootstrap_round.send.pending, 0);
+	NM_REQUIRE(!cluster_pcm_lock_s_eviction_pending(&request_buf.tag, request_buf.buf_id));
 	/* The next local reader consumes the resulting real S without REQUEST. */
 	NM_REQUIRE(rl_run(NULL)); rl_actual_unlock(&request_buf);
 	UT_ASSERT_EQ(ordinary_sends, 1); UT_ASSERT_EQ(disk_reads, 0);

@@ -3964,6 +3964,21 @@ cluster_pcm_lock_retire_evicted_s(const BufferTag *tag, int32 buffer_id, PcmLock
 	UT_ASSERT_EQ(token, cluster_pcm_own_reservation_token_get(buffer_id));
 }
 
+static bool eviction_unsettled_reader;
+static bool eviction_other_pin;
+static bool
+eviction_reader_pending(const BufferTag *tag, int32 buffer_id)
+{
+	UT_ASSERT(!transition_mapping_held);
+	UT_ASSERT((pg_atomic_read_u32(&transition_buf->state) & BM_LOCKED) == 0);
+	UT_ASSERT(BufferTagsEqual(tag, &transition_buf->tag));
+	UT_ASSERT_EQ(buffer_id, transition_buf->buf_id);
+	if (eviction_other_pin)
+		pg_atomic_fetch_add_u32(&transition_buf->state, BUF_REFCOUNT_ONE);
+	return eviction_unsettled_reader;
+}
+#define cluster_pcm_lock_s_eviction_pending eviction_reader_pending
+
 static int eviction_legacy_releases;
 static void
 eviction_legacy_release(BufferTag tag, PcmLockMode mode)
@@ -4013,6 +4028,7 @@ static void failed_read_native_tail(BufferDesc *, BufferTag *, uint32, LWLock *,
 #undef cluster_bufmgr_cr_invalidate_locked
 #undef InvalidateBufferCommitTailLocked
 #undef InvalidateBufferCommitLocked
+#undef cluster_pcm_lock_s_eviction_pending
 #undef cluster_pcm_lock_release_saved_tag_for_eviction
 #undef cluster_pcm_x_buffer_tag_tracked
 #undef cluster_pcm_is_active
@@ -4276,6 +4292,56 @@ UT_TEST(test_shared_leave_closed_target_keeps_x_before_mapping_removal)
 	UT_ASSERT_EQ(eviction_private_pins, 0);
 	UT_ASSERT(!eviction_mapping_deleted);
 	drop_fixture_done(saved);
+}
+
+UT_TEST(test_pending_read_settlement_preserves_s_mapping_until_eviction_can_release_it)
+{
+	ClusterPcmOwnEntry *saved = ClusterPcmOwnArray;
+	for (int victim = 0; victim < 2; victim++) {
+		BufferDesc buf;
+		ClusterPcmOwnEntry owner;
+		BufferTag tag;
+		uint32 state = BM_VALID | BM_TAG_VALID | (victim ? BUF_REFCOUNT_ONE : 0);
+		uint64 generation;
+
+		drop_fixture(&buf, &owner, false);
+		tag = buf.tag;
+		buf.pcm_state = PCM_STATE_S;
+		buf.buffer_type = BUF_TYPE_SCUR;
+		pg_atomic_write_u32(&buf.state, state);
+		generation = cluster_pcm_own_gen_get(buf.buf_id);
+		eviction_path = RESOURCE_X_WRITER_TARGET;
+		eviction_private_pins = victim;
+		eviction_mapping_deleted = false;
+		eviction_legacy_releases = 0;
+		for (int attempt = 0; attempt < 3; attempt++) {
+			bool removed;
+
+			eviction_unsettled_reader = attempt == 0;
+			eviction_other_pin = attempt == 1;
+			if (victim)
+				removed = InvalidateVictimBuffer(&buf);
+			else {
+				eviction_mapping_acquire(&transition_mapping_lock, LW_EXCLUSIVE);
+				removed = InvalidateBufferCommitLocked(&buf, &tag, 0, &transition_mapping_lock,
+													   transition_lock_header(&buf));
+			}
+			UT_ASSERT_EQ(removed, attempt == 2);
+			UT_ASSERT_EQ(eviction_mapping_deleted, removed);
+			UT_ASSERT(!transition_mapping_held);
+			UT_ASSERT_EQ(eviction_legacy_releases, removed ? 1 : 0);
+			if (eviction_other_pin)
+				pg_atomic_fetch_sub_u32(&buf.state, BUF_REFCOUNT_ONE);
+			if (!removed) {
+				UT_ASSERT(BufferTagsEqual(&buf.tag, &tag));
+				UT_ASSERT_EQ(buf.pcm_state, PCM_STATE_S);
+				UT_ASSERT_EQ(cluster_pcm_own_gen_get(buf.buf_id), generation);
+				UT_ASSERT_EQ(pg_atomic_read_u32(&buf.state), state);
+			}
+		}
+		pg_atomic_write_u32(&buf.state, 0);
+		drop_fixture_done(saved);
+	}
 }
 
 UT_TEST(test_shared_non_target_x_eviction_keeps_mapping_and_ownership)
@@ -12611,7 +12677,7 @@ UT_TEST(test_native_relation_layout_stays_with_the_prepared_buffer)
 int
 main(void)
 {
-	UT_PLAN(243);
+	UT_PLAN(244);
 	UT_RUN(test_native_relation_layout_stays_with_the_prepared_buffer);
 	UT_RUN(test_native_flush_refuses_cr_before_starting_io);
 	UT_RUN(test_shared_leave_releases_dirty_and_clean_x_through_exact_owner);
@@ -12623,6 +12689,7 @@ main(void)
 	UT_RUN(test_r_a22_downgrade_hands_first_record_to_local_pi_first);
 	UT_RUN(test_r_a22_real_flush_clears_first_record_after_its_write);
 	UT_RUN(test_shared_downgrade_pi_failure_keeps_x_and_releases_original_revoke);
+	UT_RUN(test_pending_read_settlement_preserves_s_mapping_until_eviction_can_release_it);
 	UT_RUN(test_shared_non_target_x_eviction_keeps_mapping_and_ownership);
 	UT_RUN(test_shared_invalidate_rejects_mismatched_x_mode);
 	UT_RUN(test_shared_old_invalidate_preserves_x_installed_after_its_pin);

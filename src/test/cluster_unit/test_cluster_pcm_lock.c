@@ -3510,6 +3510,25 @@ UT_TEST(test_pcm_d5_remote_master_s_eviction_never_retires_rebound_projection)
 	pcm_entry_ref_release(&ref);
 }
 
+UT_TEST(test_pcm_saved_s_eviction_cannot_release_an_exclusive_grant)
+{
+	BufferTag tag = make_tag(326);
+	PcmAuthoritySnapshot before;
+	PcmAuthoritySnapshot after;
+
+	reset_fake_pcm_runtime(4);
+	cluster_node_id = 0;
+	cluster_pcm_lock_acquire(tag, PCM_LOCK_MODE_X);
+	UT_ASSERT(cluster_pcm_lock_authority_snapshot(tag, &before));
+	/* Even a later X owned by the same node is not the saved S grant. */
+	UT_EXPECT_EREPORT(cluster_pcm_lock_release_saved_tag_for_eviction(tag, PCM_LOCK_MODE_S));
+	UT_ASSERT(cluster_pcm_lock_authority_snapshot(tag, &after));
+	UT_ASSERT_EQ(after.state, before.state);
+	UT_ASSERT_EQ(after.x_holder_node, before.x_holder_node);
+	UT_ASSERT_EQ(after.s_holders_bitmap, before.s_holders_bitmap);
+	UT_ASSERT_EQ(after.transition_count, before.transition_count);
+}
+
 UT_TEST(test_pcm_d7_remote_s_eviction_closes_pending_x_to_s_master_state)
 {
 	BufferTag tag = make_tag(326);
@@ -26803,7 +26822,7 @@ int
 main(void)
 {
 	setvbuf(stdout, NULL, _IOLBF, 0);
-	UT_PLAN(413);
+	UT_PLAN(414);
 	/* Observe the actual startup state before any runtime fixture overrides
 	 * the postmaster GUC or initializes shared PCM state and counters. */
 	UT_RUN(test_pcm_grd_max_entries_default_is_minus_one);
@@ -26861,6 +26880,7 @@ main(void)
 	UT_RUN(test_pcm_d5_last_holder_release_fast_retires_exact_binding);
 	UT_RUN(test_pcm_d5_remote_master_s_eviction_fast_retires_closed_requester_projection);
 	UT_RUN(test_pcm_d5_remote_master_s_eviction_never_retires_rebound_projection);
+	UT_RUN(test_pcm_saved_s_eviction_cannot_release_an_exclusive_grant);
 	UT_RUN(test_pcm_d7_remote_s_eviction_closes_pending_x_to_s_master_state);
 	UT_RUN(test_pcm_d5_durable_pi_discard_fast_retires_exact_binding);
 	UT_RUN(test_shared_pi_responsibilities_survive_legacy_retirement);
