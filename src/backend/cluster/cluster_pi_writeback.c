@@ -2463,7 +2463,7 @@ wb_process_remote_notice(void)
 		const ClusterPiDataFactV1 *fact = v2 ? wb_v2_page(&request_v2.facts[i]) : &request.facts[i];
 		uint32 accepted = v2 ? reply_v2.count : reply.count;
 		const ClusterWalSourceRef *accepted_peer = v2 ? &acknowledged_native : &reply.peer;
-		bool valid;
+		bool valid, disk_older = false;
 		if (!cluster_normal_stop_continuation_allowed())
 			goto invalid;
 		if (v2 && request_v2.facts[i].kind == CLUSTER_PI_WRITEBACK_STRUCTURAL_V2)
@@ -2478,8 +2478,8 @@ wb_process_remote_notice(void)
 
 			valid = cluster_page_data_from_notice_v1(wb_notice, i, &receipt)
 					&& (ordinary || cluster_page_data_bind_plan_v1(receipt, wb_notice->plan))
-					&& cluster_bufmgr_ack_pi_at_data_v1(receipt, ordinary ? NULL : page, sources, count,
-														wb_notice->inputs, &ack)
+					&& cluster_bufmgr_ack_pi_at_data_status_v1(receipt, ordinary ? NULL : page, sources, count,
+														wb_notice->inputs, &ack, &disk_older)
 					&& cluster_page_data_pi_ack_export_v1(ack, receipt, &native);
 		}
 		valid = valid && native.epoch == epoch && native.startup_first_lsn == 0
@@ -2496,7 +2496,7 @@ wb_process_remote_notice(void)
 				reply.peer = native.ref;
 				reply.facts[reply.count++] = request.facts[i];
 			}
-		} else
+		} else if (!disk_older)
 			wb_rejected(CLUSTER_PI_WRITEBACK_PEER_PHYSICAL, wb_tag(fact), wb_master(fact), epoch,
 						peer->claim.identity.origin_owner_incarnation);
 		cluster_page_structural_pi_ack_free_v2(&structural_ack);
@@ -3088,14 +3088,16 @@ cluster_pi_writeback_checkpointer_tick_v1(void)
 			if (node == cluster_node_id) {
 				for (uint32 j = 0; j < wb_batch->group_count; j++) {
 					uint32 i = wb_batch->group_indices[j], n = wb_batch->ack_count[i];
+					bool disk_older = false;
 					page = cluster_pi_ordinary_version_fork(wb_batch->tags[i].forkNum) ? NULL
 						: cluster_thread_recovery_fabric_page_plan_v1(wb_batch->plan);
 					if (n >= RESOURCE_X_PROTOCOL_NODE_LIMIT
-						|| !cluster_bufmgr_ack_pi_at_data_v1(
+						|| !cluster_bufmgr_ack_pi_at_data_status_v1(
 							wb_batch->receipts[i], page, wb_batch->sources, wb_batch->source_count,
-							wb_batch->inputs, &wb_batch->acks[i][n])) {
+							wb_batch->inputs, &wb_batch->acks[i][n], &disk_older)) {
 						wb_batch->qualified[i] = false;
-						wb_rejected(CLUSTER_PI_WRITEBACK_LOCAL_ACK, &wb_batch->tags[i], node,
+						if (!disk_older)
+							wb_rejected(CLUSTER_PI_WRITEBACK_LOCAL_ACK, &wb_batch->tags[i], node,
 									wb_batch->epoch,
 									wb_batch->local.claim.identity.origin_owner_incarnation);
 						continue;

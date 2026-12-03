@@ -1937,6 +1937,45 @@ UT_TEST(delayed_notice_releases_original_holder_and_new_cut_clears_absent_pi)
 	clean();
 }
 
+UT_TEST(older_disk_waits_without_a_local_or_peer_rejection)
+{
+	for (int peer = 0; peer <= 1; peer++) {
+		ClusterPageDataReceiptV1 *previous = wb_setup();
+		ClusterPiWritebackRejectionsV1 counters;
+
+		wb_storage_cut.pi_holders_bitmap = 1u << peer;
+		wb_candidates = true;
+		physical_pi_from_source(&wb_sources[peer], target.version.mutation_token + 1);
+		wb_select(0, B_CHECKPOINTER);
+		UT_ASSERT(cluster_pi_writeback_checkpointer_tick_v1());
+		if (peer) {
+			wb_select(0, B_LMON);
+			cluster_pi_writeback_lmon_tick_v1();
+			wb_deliver(0, 1, wb_wire, wb_length);
+			wb_select(1, B_BG_WRITER);
+			UT_ASSERT(cluster_pi_writeback_bgwriter_tick_v1());
+			UT_ASSERT_EQ(wb_shared->reply.count, 0);
+			wb_select(1, B_LMON);
+			cluster_pi_writeback_lmon_tick_v1();
+			wb_deliver(1, 0, wb_wire, wb_length);
+			wb_select(0, B_CHECKPOINTER);
+			UT_ASSERT(cluster_pi_writeback_checkpointer_tick_v1());
+			wb_select(1, B_BG_WRITER);
+		}
+		UT_ASSERT(cluster_pi_writeback_rejections_v1(&counters));
+		UT_ASSERT_EQ(counters.attempts[peer ? CLUSTER_PI_WRITEBACK_PEER_PHYSICAL
+			: CLUSTER_PI_WRITEBACK_LOCAL_ACK], 0);
+		UT_ASSERT_EQ(pi_discards, 0);
+		UT_ASSERT(resident[1]);
+		UT_ASSERT_EQ(wb_storage_cut.pi_holders_bitmap, 1u << peer);
+		wb_select(0, B_CHECKPOINTER);
+		cluster_pi_writeback_checkpointer_release_v1();
+		cluster_page_data_receipt_free_v1(&previous);
+		rf_page_online_plan_destroy_v1(&wb_page_plan);
+		clean();
+	}
+}
+
 UT_TEST(checkpointer_batch_reaches_actual_local_and_remote_physical_owners)
 {
 	ClusterPageDataReceiptV1 *previous = wb_setup();
@@ -3287,7 +3326,7 @@ int
 main(void)
 {
 	printf("# sizeof_WritebackShared=%zu\n", sizeof(WritebackShared));
-	UT_PLAN(104);
+	UT_PLAN(105);
 	UT_RUN(retained_bgwriter_stops_ordinary_snapshot_wal_before_service_seal);
 	UT_RUN(retained_bgwriter_cancels_only_original_rebuild_input_scope_on_stop);
 	UT_RUN(writeback_original_bg_flush_stops_before_quiescence_is_reported);
@@ -3375,6 +3414,7 @@ main(void)
 	UT_RUN(checkpointer_mixes_recovery_and_remote_ack_only_in_original_scope);
 	UT_RUN(remote_batch_preserves_other_page_when_one_pi_retries);
 	UT_RUN(checkpointer_batch_skips_local_retry_and_retires_other_page);
+	UT_RUN(older_disk_waits_without_a_local_or_peer_rejection);
 	UT_RUN(writeback_rejections_survive_batches_and_throttle_per_boot_epoch);
 	UT_RUN(writeback_plan_rejection_is_visible_without_discharging_pi);
 	UT_RUN(remote_plan_rejection_is_visible_but_ordinary_cut_wait_is_silent);

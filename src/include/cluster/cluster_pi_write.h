@@ -331,6 +331,11 @@ extern bool cluster_bufmgr_ack_pi_at_data_v1(const ClusterPageDataReceiptV1 *rec
 											 const ClusterWalSourceRef *sources,
 											 uint32 source_count, ClusterWalInputsV1 *inputs,
 											 ClusterPiPhysicalAckV1 **out);
+extern bool cluster_bufmgr_ack_pi_at_data_status_v1(const ClusterPageDataReceiptV1 *receipt,
+											 const RfPageOnlinePlanV1 *plan,
+											 const ClusterWalSourceRef *sources,
+											 uint32 source_count, ClusterWalInputsV1 *inputs,
+											 ClusterPiPhysicalAckV1 **out, bool *disk_older);
 /* Master-local alternative for a durably recovered DEAD executor, not a
  * physical observation at a remote instance. Requires the complete selected
  * input set and terminal DATA ancestry for this page. The acknowledgement

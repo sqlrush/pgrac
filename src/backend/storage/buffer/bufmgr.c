@@ -16281,7 +16281,7 @@ cluster_page_data_pi_storage_proof_v1(const ClusterPageDataReceiptV1 *receipt,
 static bool
 cluster_page_data_covers_pi(const ClusterPageDataReceiptV1 *receipt, const RfPageOnlinePlanV1 *plan,
 							const ClusterWalSourceRef *sources, uint32 source_count,
-							const ClusterPageWalBindingV1 *pi)
+							const ClusterPageWalBindingV1 *pi, bool *disk_older)
 {
 	if (!rf_page_identity_equal_v1(&receipt->target.identity, &pi->identity)
 		|| memcmp(receipt->target.version.segment_incarnation, pi->version.segment_incarnation, 16)
@@ -16307,10 +16307,13 @@ cluster_page_data_covers_pi(const ClusterPageDataReceiptV1 *receipt, const RfPag
 
 		/* This binding belongs to the holder's immutable PI, even after
 		 * the originating writer has released its copy and recycled WAL. */
-		return cluster_page_wal_binding_shape_v1(pi)
-			&& pi->source.claim.database_incarnation == receipt->target.database_incarnation
-			&& scn_local(old) != 0 && SCN_NODE_ID_VALID(scn_node_id(old))
-			&& (order > 0 || (order == 0 && disk == old));
+		if (!cluster_page_wal_binding_shape_v1(pi)
+			|| pi->source.claim.database_incarnation != receipt->target.database_incarnation
+			|| scn_local(old) == 0 || !SCN_NODE_ID_VALID(scn_node_id(old))
+			|| scn_local(disk) == 0 || !SCN_NODE_ID_VALID(scn_node_id(disk)))
+			return false;
+		if (order < 0 && disk_older) *disk_older = true;
+		return order > 0 || (order == 0 && disk == old);
 	}
 	for (uint32 i = 0; i < rf_page_online_plan_target_count_v1(plan); i++) {
 		RfPageOnlineTargetViewV1 view;
@@ -16624,11 +16627,11 @@ absent:
 	return CLUSTER_PI_PHYSICAL_ABSENT;
 }
 
-bool
-cluster_page_data_covers_local_pi_v1(const ClusterPageDataReceiptV1 *receipt,
+static bool
+cluster_page_data_covers_local_pi(const ClusterPageDataReceiptV1 *receipt,
 									 const RfPageOnlinePlanV1 *plan,
 									 const ClusterWalSourceRef *sources, uint32 source_count,
-									 const ClusterPcmLocalPiSnapshotV1 *local)
+									 const ClusterPcmLocalPiSnapshotV1 *local, bool *disk_older)
 {
 	static const ClusterPageWalBindingV1 empty = { 0 };
 	ClusterPageDataTargetV1 target;
@@ -16656,8 +16659,17 @@ cluster_page_data_covers_local_pi_v1(const ClusterPageDataReceiptV1 *receipt,
 	return local->binding_generation != 0 && local->revision != 0
 		   && cluster_page_wal_binding_shape_v1(&local->first)
 		   && cluster_page_wal_binding_shape_v1(&local->last)
-		   && cluster_page_data_covers_pi(receipt, plan, sources, source_count, &local->first)
-		   && cluster_page_data_covers_pi(receipt, plan, sources, source_count, &local->last);
+		   && cluster_page_data_covers_pi(receipt, plan, sources, source_count, &local->first, disk_older)
+		   && cluster_page_data_covers_pi(receipt, plan, sources, source_count, &local->last, disk_older);
+}
+
+bool
+cluster_page_data_covers_local_pi_v1(const ClusterPageDataReceiptV1 *receipt,
+									 const RfPageOnlinePlanV1 *plan,
+									 const ClusterWalSourceRef *sources, uint32 source_count,
+									 const ClusterPcmLocalPiSnapshotV1 *local)
+{
+	return cluster_page_data_covers_local_pi(receipt, plan, sources, source_count, local, NULL);
 }
 
 bool
@@ -16873,7 +16885,7 @@ static ClusterPiPhysicalResultV1
 cluster_pi_observe_or_discard(const ClusterPageDataReceiptV1 *receipt,
 									 const RfPageOnlinePlanV1 *plan,
 									 const ClusterWalSourceRef *sources, uint32 source_count, bool absence_only,
-									 ClusterPiNativeDiscard *pending)
+									 ClusterPiNativeDiscard *pending, bool *disk_older)
 {
 	ClusterPageDataTargetV1 target;
 	ClusterPcmPiWriteCutV1 x_cut = {0};
@@ -16916,7 +16928,7 @@ cluster_pi_observe_or_discard(const ClusterPageDataReceiptV1 *receipt,
 		return cluster_page_data_covers_missing_pi(receipt, plan, sources, source_count)
 			&& (waiting.unbound
 				? cluster_pi_data_clean_mirror(receipt, plan, mirror.data)
-				: cluster_page_data_covers_pi(receipt, plan, sources, source_count, &waiting.wal))
+				: cluster_page_data_covers_pi(receipt, plan, sources, source_count, &waiting.wal, disk_older))
 			? cluster_pi_resident_wait_recheck(buf, partition, hash, &waiting, mirror.data,
 				cluster_pi_quiet_cut(&x_cut, &storage_cut))
 			: CLUSTER_PI_PHYSICAL_RETRY;
@@ -16972,7 +16984,7 @@ cluster_pi_observe_or_discard(const ClusterPageDataReceiptV1 *receipt,
 	LWLockRelease(partition);
 	if (!valid || (released_mirror
 		? !cluster_page_data_covers_missing_pi(receipt, plan, sources, source_count)
-		: !cluster_page_data_covers_pi(receipt, plan, sources, source_count, &pi)))
+		: !cluster_page_data_covers_pi(receipt, plan, sources, source_count, &pi, disk_older)))
 		return result;
 
 	if (pending) return CLUSTER_PI_PHYSICAL_PREPARED;
@@ -17009,7 +17021,7 @@ cluster_bufmgr_discard_pi_at_data_v1(const ClusterPageDataReceiptV1 *receipt,
 									 const RfPageOnlinePlanV1 *plan,
 									 const ClusterWalSourceRef *sources, uint32 source_count)
 {
-	return cluster_pi_observe_or_discard(receipt, plan, sources, source_count, false, NULL);
+	return cluster_pi_observe_or_discard(receipt, plan, sources, source_count, false, NULL, NULL);
 }
 
 static bool
@@ -17227,10 +17239,10 @@ cluster_bufmgr_ack_pi_at_structure_v2(const ClusterPageStructuralReceiptV2 *rece
 }
 
 bool
-cluster_bufmgr_ack_pi_at_data_v1(const ClusterPageDataReceiptV1 *receipt,
+cluster_bufmgr_ack_pi_at_data_status_v1(const ClusterPageDataReceiptV1 *receipt,
 								 const RfPageOnlinePlanV1 *plan, const ClusterWalSourceRef *sources,
 								 uint32 source_count, ClusterWalInputsV1 *inputs,
-								 ClusterPiPhysicalAckV1 **out)
+								 ClusterPiPhysicalAckV1 **out, bool *disk_older)
 {
 	ClusterWalWriterToken writer, after;
 	ClusterPcmPiWriteCutV1 x_cut;
@@ -17244,6 +17256,7 @@ cluster_bufmgr_ack_pi_at_data_v1(const ClusterPageDataReceiptV1 *receipt,
 	uint32 expected;
 	bool found = false, absence_only = false;
 
+	if (disk_older) *disk_older = false;
 	if (out == NULL || *out != NULL || sources == NULL || source_count == 0
 		|| source_count > RF_PAGE_STABLE_MAX_PARTICIPANTS || !cluster_pi_ack_local_writer(&writer))
 		return false;
@@ -17284,11 +17297,11 @@ cluster_bufmgr_ack_pi_at_data_v1(const ClusterPageDataReceiptV1 *receipt,
 				  receipt->target.identity.blockno);
 	consumption.check_revision = cluster_pi_ordinary_version_fork(tag.forkNum);
 	if (!cluster_pcm_local_pi_snapshot_v1(tag, &local)
-		|| !cluster_page_data_covers_local_pi_v1(receipt, plan, sources, source_count, &local)
+		|| !cluster_page_data_covers_local_pi(receipt, plan, sources, source_count, &local, disk_older)
 		|| (consumption.check_revision && !cluster_pcm_local_pi_data_admissible_v1(&local,
-			&receipt->target, absence_only, &consumption.carrier_revision, NULL)))
+			&receipt->target, absence_only, &consumption.carrier_revision, disk_older)))
 		return false;
-	result = cluster_pi_observe_or_discard(receipt, plan, sources, source_count, absence_only, &pending);
+	result = cluster_pi_observe_or_discard(receipt, plan, sources, source_count, absence_only, &pending, disk_older);
 	if ((result != CLUSTER_PI_PHYSICAL_ABSENT && result != CLUSTER_PI_PHYSICAL_REPLACED
 		 && result != CLUSTER_PI_PHYSICAL_PREPARED && result != CLUSTER_PI_PHYSICAL_RETAINED_COVERED)
 		|| !cluster_pi_ack_local_writer(&after) || memcmp(&writer, &after, sizeof(writer)) != 0)
@@ -17333,6 +17346,15 @@ cluster_bufmgr_ack_pi_at_data_v1(const ClusterPageDataReceiptV1 *receipt,
 	}
 	*out = ack;
 	return true;
+}
+
+bool
+cluster_bufmgr_ack_pi_at_data_v1(const ClusterPageDataReceiptV1 *receipt,
+								 const RfPageOnlinePlanV1 *plan, const ClusterWalSourceRef *sources,
+								 uint32 source_count, ClusterWalInputsV1 *inputs,
+								 ClusterPiPhysicalAckV1 **out)
+{
+	return cluster_bufmgr_ack_pi_at_data_status_v1(receipt, plan, sources, source_count, inputs, out, NULL);
 }
 
 static bool
