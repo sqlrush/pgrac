@@ -22,6 +22,7 @@
 #include "cluster/cluster_pi_data.h"
 #include "cluster/cluster_pi_writeback.h"
 #include "cluster/cluster_page_wal.h"
+#include "cluster/cluster_page_image_compare.h"
 #include "cluster/cluster_pcm_x_bufmgr.h"
 #include "cluster/cluster_space_storage.h"
 #include "cluster/cluster_space_recovery.h"
@@ -143,6 +144,8 @@ cluster_ko_directory_io_begin_v3(RelFileLocator locator, ClusterKoDirectoryIoV3 
 	return true;
 }
 
+static bool directory_io_end_refused;
+
 bool
 cluster_ko_directory_io_end_v3(const ClusterKoDirectoryIoV3 *scope)
 {
@@ -155,7 +158,7 @@ cluster_ko_directory_io_end_v3(const ClusterKoDirectoryIoV3 *scope)
 		receipt_published_at_end = *structural_publication_out != NULL;
 	directory_io_entered = false;
 	directory_io_ends++;
-	return true;
+	return !directory_io_end_refused;
 }
 
 /* KO's exact snapshot/marker races run in test_cluster_ko_drop_io. Here
@@ -208,8 +211,9 @@ cluster_pcm_local_pi_snapshot_v1(BufferTag tag, ClusterPcmLocalPiSnapshotV1 *out
 static bool pi_body_version_refused;
 bool
 cluster_pcm_local_pi_data_admissible_v1(const ClusterPcmLocalPiSnapshotV1 *local,
-	const ClusterPageDataTargetV1 *disk, bool absence_only, uint64 *revision, bool *older)
+	const ClusterPageDataTargetV1 *disk, bool absence_only, uint64 *revision, bool *older, bool *needs_space_image)
 {
+	if (needs_space_image) *needs_space_image = false;
 	if (revision) *revision = 7;
 	if (older) *older = false;
 	return !pi_body_version_refused
@@ -1165,7 +1169,7 @@ reset_for_fork_internal(ForkNumber data_fork, bool seed_data_record)
 	PageHeader p = (PageHeader)pages[1].data;
 
 	UT_ASSERT(!directory_io_entered);
-	directory_io_denied = false;
+	directory_io_denied = directory_io_end_refused = false;
 	pi_drop_available = pi_drop_sampled = pi_drop_expire_sync = false;
 	pi_drop_current = true;
 	memset(&pi_drop_request, 0, sizeof(pi_drop_request));
@@ -6180,16 +6184,12 @@ space_storage_fixture(int block, bool later, bool gap, ClusterWalSourceRef sourc
 }
 
 static void
-space_version_readback_setup(int block, ClusterWalSourceRef sources[2],
-							ClusterPageWalBindingV1 *ancestor, ClusterPcmPiStorageCutV1 *cut)
+space_holder_inputs(const ClusterWalSourceRef sources[2])
 {
-	space_receipt_setup(block, sources, ancestor);
-	space_storage_cut(block, cut);
-	cut->master_session_incarnation = writer.claim.identity.origin_owner_incarnation;
 	recovered_count = 2;
 	recovered_pinned = recovered_ready = true;
 	recovered_state = CLUSTER_MEMBER_MEMBER;
-	recovered_boot = cut->master_session_incarnation;
+	recovered_boot = sources[1].claim.identity.origin_owner_incarnation;
 	for (uint32 i = 0; i < recovered_count; i++) {
 		recovered_inputs[i] = (ClusterWalInputV1){0};
 		recovered_inputs[i].source = sources[i];
@@ -6197,6 +6197,16 @@ space_version_readback_setup(int block, ClusterWalSourceRef sources[2],
 		recovered_inputs[i].checkpoint.lifecycle = CLUSTER_CONTROL_ROOT_LIFECYCLE_OPEN;
 		recovered_inputs[i].current = true;
 	}
+}
+
+static void
+space_version_readback_setup(int block, ClusterWalSourceRef sources[2],
+							ClusterPageWalBindingV1 *ancestor, ClusterPcmPiStorageCutV1 *cut)
+{
+	space_receipt_setup(block, sources, ancestor);
+	space_storage_cut(block, cut);
+	cut->master_session_incarnation = writer.claim.identity.origin_owner_incarnation;
+	space_holder_inputs(sources);
 }
 
 static void
@@ -6314,13 +6324,17 @@ static void
 space_holder_checks_version_and_live_notice_before_retirement(void)
 {
 	for (int block = 0; block < 2; block++)
-		for (int mode = 0; mode < 9; mode++) {
+		for (int mode = 0; mode < 10; mode++) {
 			ClusterWalSourceRef sources[2];
 			ClusterPcmPiStorageCutV1 cut;
 			ClusterPageWalBindingV1 ancestor;
 			ClusterPageDataReceiptV1 *receipt = NULL, *imported = NULL;
 			ClusterPiPhysicalAckV1 *ack = NULL;
 			bool older = false;
+			bool accepted = mode == 1 || mode == 9 || (mode == 0 && block == 0);
+			uint64 conflicts = cluster_pcm_pi_version_events().retire_not_newer;
+			PGAlignedBlock original;
+			ClusterPcmLocalPiSnapshotV1 references;
 			space_version_readback_setup(block, sources, &ancestor, &cut);
 			UT_ASSERT(cluster_bufmgr_readback_pi_storage_v1(&target, &cut, (void *)1, &receipt));
 			if (receipt == NULL) continue;
@@ -6333,7 +6347,13 @@ space_holder_checks_version_and_live_notice_before_retirement(void)
 			if (mode == 1) ancestor.version.mutation_token--;
 			if (mode == 2) ancestor.version.mutation_token++;
 			if (mode == 3) ancestor.version.mutation_token = scn_encode(1, target.version.mutation_token);
-			space_physical_pi(&ancestor, 0);
+			/* Match the disk origin flag; isolate the reservation payload
+			 * mismatch, then vary only LSN and checksum in the equal control. */
+			ancestor.source = sources[block];
+			if (mode == 9)
+				ancestor.record_end += 8;
+			space_physical_pi(&ancestor, mode == 9 ? 17 : 0);
+			memcpy(original.data, pages[block].data, BLCKSZ);
 			logical_pi.resource = cut.resource;
 			logical_pi.revision = logical_pi.binding_generation = 1;
 			logical_pi.first = logical_pi.last = ancestor;
@@ -6342,17 +6362,84 @@ space_holder_checks_version_and_live_notice_before_retirement(void)
 			if (mode == 6) recovered_boot++;
 			if (mode == 7) logical_pi.last.rmid = RM_HEAP_ID;
 			if (mode == 8) logical_pi.first.info = block == 0 ? XLOG_SMGR_SPACE_RESERVATION : XLOG_SMGR_TRUNCATE;
+			references = logical_pi;
+			reads = syncs = 0;
 			UT_ASSERT_EQ(cluster_bufmgr_ack_pi_at_data_status_v1(imported, NULL, sources, 2,
-				(void *)1, &ack, &older), mode < 2);
-			UT_ASSERT_EQ(ack != NULL, mode < 2);
+				(void *)1, &ack, &older), accepted);
+			UT_ASSERT_EQ(ack != NULL, accepted);
 			UT_ASSERT_EQ(older, mode == 2);
-			UT_ASSERT_EQ(pi_discards, mode < 2);
-			UT_ASSERT_EQ(resident[block], mode >= 2);
+			UT_ASSERT_EQ(cluster_pcm_pi_version_events().retire_not_newer - conflicts, mode == 0 && block == 1);
+			UT_ASSERT_EQ(pi_discards, accepted);
+			UT_ASSERT_EQ(resident[block], !accepted);
+			if (mode == 0 || mode == 9)
+				UT_ASSERT(reads == 2 && syncs == 1);
+			if (!accepted) {
+				UT_ASSERT_EQ(logical_pi_retire_calls, 0);
+				UT_ASSERT(memcmp(&logical_pi, &references, sizeof(references)) == 0);
+				UT_ASSERT(memcmp(original.data, pages[block].data, BLCKSZ) == 0);
+			}
 			cluster_page_data_pi_ack_free_v1(&ack);
 			cluster_page_data_receipt_free_v1(&imported);
 			cluster_page_data_receipt_free_v1(&receipt);
 			clean();
 		}
+}
+
+static void
+space_writer_notice_checks_the_original_disk_version_before_discard(void)
+{
+	for (int mode = 0; mode < 7; mode++) {
+		ClusterWalSourceRef sources[2];
+		ClusterPcmPiWriteCutV1 cut;
+		ClusterPageWalBindingV1 held;
+		ClusterPageDataReceiptV1 *written = NULL, *imported = NULL;
+		ClusterPiPhysicalAckV1 *ack = NULL;
+		PGAlignedBlock disk, original;
+		uint64 conflicts = cluster_pcm_pi_version_events().retire_not_newer;
+		space_receipt_setup(1, sources, &held);
+		space_holder_inputs(sources);
+		cut = data_pi_cut();
+		UT_ASSERT(cluster_bufmgr_write_tag_data_at_cut_v1(&identity.key, &cut, &written));
+		UT_ASSERT(cluster_page_data_pi_fact_v1(written, &notice_fact));
+		notice_ready = true;
+		storage_read = true;
+		writer = sources[0];
+		cluster_node_id = 0;
+		UT_ASSERT(cluster_page_data_from_notice_v1((void *)1, 0, &imported));
+		held = notice_fact.binding;
+		held.record_end += 8;
+		space_physical_pi(&held, mode == 1 ? 0 : 17);
+		if (mode == 2) {
+			UT_ASSERT_EQ(pread(fileno(file), disk.data, BLCKSZ, 0), BLCKSZ);
+			((PageHeader)disk.data)->pd_block_scn++;
+			PageSetChecksumInplace(disk.data, 1);
+			UT_ASSERT_EQ(pwrite(fileno(file), disk.data, BLCKSZ, 0), BLCKSZ);
+		}
+		if (mode == 3) bad_bytes = true;
+		if (mode == 4) bad_checksum = true;
+		if (mode == 5) directory_io_end_refused = true;
+		if (mode == 6) resident[0] = false;
+		managed_identity_reads = 0;
+		memcpy(original.data, pages[1].data, BLCKSZ);
+		reads = syncs = 0;
+		UT_ASSERT_EQ(cluster_bufmgr_ack_pi_at_data_v1(imported, NULL, sources, 2,
+			(void *)1, &ack), mode == 0);
+		UT_ASSERT_EQ(ack != NULL, mode == 0);
+		UT_ASSERT_EQ(pi_discards, mode == 0);
+		UT_ASSERT_EQ(resident[1], mode != 0);
+		UT_ASSERT_EQ(cluster_pcm_pi_version_events().retire_not_newer - conflicts, mode == 1);
+		UT_ASSERT_EQ(managed_identity_reads, 0);
+		if (mode < 4)
+			UT_ASSERT(reads == 2 && syncs == 1);
+		if (mode != 0) {
+			UT_ASSERT_EQ(logical_pi_retire_calls, 0);
+			UT_ASSERT(memcmp(original.data, pages[1].data, BLCKSZ) == 0);
+		}
+		cluster_page_data_pi_ack_free_v1(&ack);
+		cluster_page_data_receipt_free_v1(&imported);
+		cluster_page_data_receipt_free_v1(&written);
+		clean();
+	}
 }
 
 static void
@@ -7095,7 +7182,8 @@ int
 main(void)
 {
 #ifndef PGRAC_TEST_REAL_PI_WRITEBACK
-	UT_PLAN(108);
+	UT_PLAN(109);
+	UT_RUN(space_writer_notice_checks_the_original_disk_version_before_discard);
 	UT_RUN(space_readback_routes_only_verified_tombstones_to_terminal_proof);
 	UT_RUN(space_unbound_mirror_matches_only_the_certified_live_disk_image);
 	UT_RUN(space_readback_authenticates_both_typed_disk_pages_without_a_plan);

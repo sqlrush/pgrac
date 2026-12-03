@@ -104,6 +104,7 @@
 #include "cluster/cluster_pi_writeback.h"
 #include "cluster/cluster_scn.h"
 #include "cluster/cluster_page_wal.h"
+#include "cluster/cluster_page_image_compare.h"
 #include "cluster/cluster_wal_thread.h"
 #include "cluster/cluster_wal_writer.h"
 #include "cluster/cluster_qvotec.h"
@@ -16023,6 +16024,24 @@ cluster_page_readback_image_valid(Page page, const RfPageIdentityV1 *id,
 }
 
 static bool
+cluster_pi_sync_read_page(SMgrRelation rel, const RfPageIdentityV1 *id,
+	const ClusterSpaceIdentityKey *key, const ClusterPageWalBindingV1 *binding,
+	const ClusterSpaceIdentity *expected, ClusterSpaceIdentity *decoded, PGAlignedBlock *after)
+{
+	PGAlignedBlock before;
+
+	smgrread(rel, id->forknum, id->blockno, before.data);
+	if (!(binding == NULL ? cluster_page_readback_image_valid(before.data, id, key, decoded)
+						  : cluster_page_data_storage_page_valid(binding, before.data, expected)))
+		return false;
+	smgrimmedsync(rel, id->forknum);
+	smgrread(rel, id->forknum, id->blockno, after->data);
+	return (binding == NULL ? cluster_page_readback_image_valid(after->data, id, key, decoded)
+							: cluster_page_data_storage_page_valid(binding, after->data, expected))
+		&& memcmp(before.data, after->data, BLCKSZ) == 0;
+}
+
+static bool
 cluster_bufmgr_observe_pi_storage_internal(const ClusterPageDataTargetV1 *target,
 										   const ClusterPcmPiStorageCutV1 *cut,
 										   const RfPageOnlinePlanV1 *plan,
@@ -16044,7 +16063,7 @@ cluster_bufmgr_observe_pi_storage_internal(const ClusterPageDataTargetV1 *target
 	BufferTag space_tag, data_tag;
 	BufferDesc *volatile space = NULL;
 	ErrorContextCallback *saved_context = error_context_stack;
-	PGAlignedBlock before, after;
+	PGAlignedBlock after;
 	volatile bool complete = false;
 	volatile bool physical_cleanup_complete = false;
 	uint64 token;
@@ -16154,17 +16173,9 @@ cluster_bufmgr_observe_pi_storage_internal(const ClusterPageDataTargetV1 *target
 						break;
 				}
 				rel = smgropen(key.locator, InvalidBackendId);
-				smgrread(rel, target->identity.forknum, target->identity.blockno, before.data);
-				if ((readback_inputs != NULL
-					? !cluster_page_readback_image_valid(before.data, &target->identity, &key, &disk_identity)
-					: !cluster_page_data_storage_page_valid(&binding, before.data, typed ? &expected_identity : NULL)))
-					break;
-				smgrimmedsync(rel, target->identity.forknum);
-				smgrread(rel, target->identity.forknum, target->identity.blockno, after.data);
-				if ((readback_inputs != NULL
-					? !cluster_page_readback_image_valid(after.data, &target->identity, &key, &disk_identity)
-					: !cluster_page_data_storage_page_valid(&binding, after.data, typed ? &expected_identity : NULL))
-					|| memcmp(before.data, after.data, BLCKSZ) != 0
+				if (!cluster_pi_sync_read_page(rel, &target->identity, &key,
+						readback_inputs == NULL ? &binding : NULL, typed ? &expected_identity : NULL,
+						&disk_identity, &after)
 					|| (space != NULL
 						&& (!cluster_page_data_holder_ready(space, &space_tag, false, &live)
 							|| !cluster_pcm_own_fence_equal_exact(&space_owner, &live)))
@@ -16811,6 +16822,114 @@ cluster_page_data_covers_missing_pi(const ClusterPageDataReceiptV1 *receipt,
 	return cluster_page_wal_same_mutation_v1(&terminal, &original);
 }
 
+/* Owned by one native observation/ACK. Both physical and detached PI may
+ * consume the same durable bytes, each under its own final revision guard. */
+typedef struct ClusterPiDataImages {
+	ClusterWalInputsV1 *inputs;
+	bool disk_ready;
+	PGAlignedBlock disk;
+	PGAlignedBlock mirror;
+} ClusterPiDataImages;
+
+static bool
+cluster_pi_space_read_disk(const ClusterPageDataReceiptV1 *receipt, const ClusterWalSourceRef *sources,
+	uint32 count, ClusterPiDataImages *images)
+{
+	const ClusterPageDataTargetV1 *target = &receipt->target;
+	const RfPageIdentityV1 *id = &target->identity;
+	ClusterSpaceIdentityKey key = cluster_page_data_space_key(receipt);
+	ClusterKoDirectoryIoV3 io;
+	BufferDesc *volatile space = NULL;
+	BufferTag tag, identity_tag;
+	volatile bool verified = false;
+	ErrorContextCallback *saved_context = error_context_stack;
+
+	if (images->disk_ready)
+		return true;
+	InitBufferTag(&tag, &id->locator, id->forknum, id->blockno);
+	InitBufferTag(&identity_tag, &id->locator, SPACE_FORKNUM, 0);
+	if (id->forknum != SPACE_FORKNUM || id->blockno > 1 || images->inputs == NULL
+		|| !cluster_page_readback_ready(tag, images->inputs)
+		|| !cluster_page_data_durable_write_current(receipt, sources, count)
+		|| cluster_smgr_which_for(id->locator, InvalidBackendId) != 1
+		|| !cluster_ko_directory_io_begin_v3(key.locator, &io))
+		return false;
+	PG_TRY();
+	{
+		ClusterPcmOwnSnapshot owner, after;
+		ClusterSpaceIdentity live, disk;
+		uint64 token;
+
+		/* A holder retries a missing identity without requesting another grant. */
+		if (id->blockno == 1)
+			space = cluster_page_data_try_hold(identity_tag, false, &owner, NULL);
+		if ((id->blockno == 0 || (space != NULL
+				&& cluster_space_identity_page_decode(BufHdrGetBlock(space), BLCKSZ,
+					SPACE_FORKNUM, 0, &key, &live, &token)))
+			&& cluster_pi_sync_read_page(smgropen(key.locator, InvalidBackendId), id, &key,
+										 NULL, NULL, &disk, &images->disk)
+			&& disk.state == CLUSTER_SPACE_IDENTITY_LIVE
+			&& memcmp(disk.incarnation, target->version.segment_incarnation, 16) == 0
+			&& ((PageHeader)images->disk.data)->pd_block_scn == target->version.mutation_token
+			&& (space == NULL || (cluster_space_identity_equal(&disk, &live)
+				&& cluster_page_data_holder_ready(space, &identity_tag, false, &after)
+				&& cluster_pcm_own_fence_equal_exact(&owner, &after))))
+			verified = cluster_page_readback_ready(tag, images->inputs)
+				&& cluster_page_data_durable_write_current(receipt, sources, count);
+	}
+	PG_FINALLY();
+	{
+		error_context_stack = saved_context;
+		if (space != NULL) {
+			if (InterruptHoldoffCount == 0)
+				HOLD_INTERRUPTS();
+			LWLockRelease(BufferDescriptorGetContentLock(space));
+			cluster_bufmgr_unpin_for_gcs(space);
+		}
+		if (!cluster_ko_directory_io_end_v3(&io))
+			verified = false;
+	}
+	PG_END_TRY();
+	images->disk_ready = verified;
+	return verified;
+}
+
+/* A strictly older bound PI is already covered by the version proof. An
+ * equal SPACE version also needs the certified disk contents. */
+static bool
+cluster_pi_space_mirror_covered(const ClusterPageDataReceiptV1 *receipt,
+	const ClusterWalSourceRef *sources, uint32 count, ClusterPiDataImages *images,
+	const ClusterPageWalBindingV1 *wal, bool exact_version)
+{
+	const ClusterPageDataTargetV1 *target = &receipt->target;
+	const RfPageIdentityV1 *id = &target->identity;
+	ClusterSpaceIdentityKey key = cluster_page_data_space_key(receipt);
+	const char *held = images->mirror.data;
+	ClusterSpaceIdentity identity;
+	uint64 version;
+	uint16 checksum = ((const PageHeaderData *)held)->pd_checksum;
+
+	if ((exact_version && checksum != 0
+		 && (!DataChecksumsEnabled() || checksum != pg_checksum_page((char *)held, id->blockno)))
+		|| !cluster_space_page_identity(held, id->blockno, &key, &identity, &version)
+		|| (wal != NULL && version != wal->version.mutation_token)
+		|| identity.state != CLUSTER_SPACE_IDENTITY_LIVE
+		|| memcmp(identity.incarnation, target->version.segment_incarnation, 16) != 0
+		|| !SCN_NODE_ID_VALID(scn_node_id(version)) || scn_local(version) == 0)
+		return false;
+	if (version != target->version.mutation_token)
+		return !exact_version && scn_time_cmp(version, target->version.mutation_token) < 0;
+	if (!cluster_pi_space_read_disk(receipt, sources, count, images))
+		return false;
+	if (!cluster_page_resident_images_equal_v1(SPACE_FORKNUM, false, held, images->disk.data)) {
+		BufferTag tag;
+		InitBufferTag(&tag, &id->locator, id->forknum, id->blockno);
+		cluster_pcm_pi_retire_image_conflict(&tag, version);
+		return false;
+	}
+	return true;
+}
+
 /* An unregistered pinned mirror has no original mutation to look up. Match
  * its bytes to the certified DATA on disk under the current segment identity.
  * The caller separately rechecks the original native fence and empty history. */
@@ -16824,9 +16943,8 @@ cluster_pi_data_disk_mirror(const ClusterPageDataReceiptV1 *receipt, char page[B
 	BufferDesc *volatile space = NULL;
 	volatile bool matches = false;
 	uint16 checksum = ((PageHeader) page)->pd_checksum;
-	bool identity_page = id->forknum == SPACE_FORKNUM && id->blockno == 0;
 
-	if (!cluster_pi_versioned_page(id->forknum, id->blockno)
+	if (!cluster_pi_ordinary_version_fork(id->forknum)
 		|| !cluster_page_wal_image_layout_valid_v1(page)
 		|| (receipt->storage_readback
 			? ((PageHeader)page)->pd_block_scn != receipt->target.version.mutation_token
@@ -16842,28 +16960,21 @@ cluster_pi_data_disk_mirror(const ClusterPageDataReceiptV1 *receipt, char page[B
 		ClusterSpaceIdentity identity, disk_identity;
 		uint64 token;
 
-		/* A pinned SPACE/0 PI cannot also be acquired as a current buffer.
-		 * Its disk image supplies the typed identity under DROP exclusion. */
-		if (!identity_page)
-			space = cluster_page_data_try_hold(space_tag, false, &owner, NULL);
-		if (identity_page || (space != NULL
+		space = cluster_page_data_try_hold(space_tag, false, &owner, NULL);
+		if (space != NULL
 			&& cluster_space_identity_page_decode(BufHdrGetBlock(space), BLCKSZ, SPACE_FORKNUM, 0,
 												  &key, &identity, &token)
 			&& identity.state == CLUSTER_SPACE_IDENTITY_LIVE
-			&& memcmp(identity.incarnation, receipt->target.version.segment_incarnation, 16) == 0)) {
+			&& memcmp(identity.incarnation, receipt->target.version.segment_incarnation, 16) == 0) {
 			PGAlignedBlock disk;
 			SMgrRelation rel = smgropen(id->locator, InvalidBackendId);
 
 			smgrread(rel, id->forknum, id->blockno, disk.data);
-			if (cluster_page_readback_image_valid(disk.data, id, &key, &disk_identity)
-				&& (id->forknum != SPACE_FORKNUM
-					|| (disk_identity.state == CLUSTER_SPACE_IDENTITY_LIVE
-						&& memcmp(disk_identity.incarnation, receipt->target.version.segment_incarnation, 16) == 0
-						&& (identity_page || cluster_space_identity_equal(&disk_identity, &identity))))) {
+			if (cluster_page_readback_image_valid(disk.data, id, &key, &disk_identity)) {
 				((PageHeader) disk.data)->pd_checksum = checksum;
 				matches = memcmp(page, disk.data, BLCKSZ) == 0
-					&& (identity_page || (cluster_page_data_holder_ready(space, &space_tag, false, &after)
-										  && cluster_pcm_own_fence_equal_exact(&owner, &after)));
+					&& cluster_page_data_holder_ready(space, &space_tag, false, &after)
+					&& cluster_pcm_own_fence_equal_exact(&owner, &after);
 			}
 		}
 	}
@@ -16894,7 +17005,7 @@ cluster_pi_data_clean_mirror(const ClusterPageDataReceiptV1 *receipt,
 	PGAlignedBlock canonical;
 	BlockNumber block = target->identity.blockno;
 	uint16 checksum;
-	if (plan == NULL && cluster_pi_versioned_page(target->identity.forknum, block))
+	if (plan == NULL)
 		return cluster_pi_data_disk_mirror(receipt, page);
 	if (target->identity.forknum != SPACE_FORKNUM)
 		return rf_page_online_plan_clean_mirror_v1(plan, &target->identity,
@@ -16933,6 +17044,7 @@ typedef struct ClusterPiNativeDiscard {
 	uint64 generation;
 	uint64 token;
 	bool released_mirror;
+	const char *space_mirror;
 	ClusterPageWalBindingV1 wal;
 } ClusterPiNativeDiscard;
 
@@ -16959,6 +17071,7 @@ cluster_pi_commit_native_discard(void *arg)
 		|| cluster_pcm_own_reservation_token_get(buf->buf_id) != pending->token
 		|| buf->pcm_state != PCM_STATE_N || buf->buffer_type != BUF_TYPE_PI
 		|| !cluster_pi_physical_unfenced_locked(buf, state)
+		|| (pending->space_mirror && memcmp(pending->space_mirror, BufHdrGetBlock(buf), BLCKSZ) != 0)
 		|| (pending->released_mirror
 			? (!cluster_bufmgr_pcm_x_retained_image_locked(buf, state)
 				|| cluster_bufmgr_pcm_x_retained_image_reuse_blocked_locked(buf, state))
@@ -16979,14 +17092,14 @@ static ClusterPiPhysicalResultV1
 cluster_pi_observe_or_discard(const ClusterPageDataReceiptV1 *receipt,
 									 const RfPageOnlinePlanV1 *plan,
 									 const ClusterWalSourceRef *sources, uint32 source_count, bool absence_only,
-									 ClusterPiNativeDiscard *pending, bool *disk_older)
+									 ClusterPiNativeDiscard *pending, bool *disk_older, ClusterPiDataImages *images)
 {
 	ClusterPageDataTargetV1 target;
 	ClusterPcmPiWriteCutV1 x_cut = {0};
 	ClusterPcmPiStorageCutV1 storage_cut;
 	ClusterPageWalBindingV1 pi, reobserved;
 	ClusterPiResidentWait waiting;
-	PGAlignedBlock mirror;
+	bool versioned_space;
 	BufferTag tag;
 	BufferDesc *buf;
 	LWLock *partition;
@@ -17003,6 +17116,7 @@ cluster_pi_observe_or_discard(const ClusterPageDataReceiptV1 *receipt,
 													  &storage_cut)))
 		return result;
 	InitBufferTag(&tag, &target.identity.locator, target.identity.forknum, target.identity.blockno);
+	versioned_space = plan == NULL && tag.forkNum == SPACE_FORKNUM;
 	hash = BufTableHashCode(&tag);
 	partition = BufMappingPartitionLock(hash);
 	LWLockAcquire(partition, LW_SHARED);
@@ -17016,14 +17130,15 @@ cluster_pi_observe_or_discard(const ClusterPageDataReceiptV1 *receipt,
 		goto absent;
 	}
 	if (!absence_only && BufferTagsEqual(&buf->tag, &tag) && cluster_pi_resident_wait_locked(buf, state, &waiting)) {
-		memcpy(mirror.data, BufHdrGetBlock(buf), BLCKSZ);
+		memcpy(images->mirror.data, BufHdrGetBlock(buf), BLCKSZ);
 		UnlockBufHdr(buf, state);
 		LWLockRelease(partition);
 		return cluster_page_data_covers_missing_pi(receipt, plan, sources, source_count)
-			&& (waiting.unbound
-				? cluster_pi_data_clean_mirror(receipt, plan, mirror.data)
-				: cluster_page_data_covers_pi(receipt, plan, sources, source_count, &waiting.wal, disk_older))
-			? cluster_pi_resident_wait_recheck(buf, partition, hash, &waiting, mirror.data,
+			&& (waiting.unbound ? (versioned_space || cluster_pi_data_clean_mirror(receipt, plan, images->mirror.data))
+								: cluster_page_data_covers_pi(receipt, plan, sources, source_count, &waiting.wal, disk_older))
+			&& (!versioned_space || cluster_pi_space_mirror_covered(receipt, sources, source_count,
+																	images, waiting.unbound ? NULL : &waiting.wal, waiting.unbound))
+			? cluster_pi_resident_wait_recheck(buf, partition, hash, &waiting, images->mirror.data,
 				cluster_pi_quiet_cut(&x_cut, &storage_cut))
 			: CLUSTER_PI_PHYSICAL_RETRY;
 	}
@@ -17066,7 +17181,10 @@ cluster_pi_observe_or_discard(const ClusterPageDataReceiptV1 *receipt,
 	released_mirror = valid && cluster_bufmgr_pcm_x_retained_image_locked(buf, state)
 		&& !cluster_bufmgr_pcm_x_retained_image_reuse_blocked_locked(buf, state);
 	valid = valid && (released_mirror || cluster_page_wal_pi_snapshot_locked_v1(buf, &pi));
+	if (valid && versioned_space)
+		memcpy(images->mirror.data, BufHdrGetBlock(buf), BLCKSZ);
 	if (valid && pending) {
+		pending->space_mirror = versioned_space ? images->mirror.data : NULL;
 		pending->buf = buf;
 		pending->tag = tag;
 		pending->generation = generation;
@@ -17081,6 +17199,9 @@ cluster_pi_observe_or_discard(const ClusterPageDataReceiptV1 *receipt,
 		: !cluster_page_data_covers_pi(receipt, plan, sources, source_count, &pi, disk_older)))
 		return result;
 
+	if (versioned_space && !cluster_pi_space_mirror_covered(receipt, sources, source_count,
+			images, released_mirror ? NULL : &pi, false))
+		return result;
 	if (pending) return CLUSTER_PI_PHYSICAL_PREPARED;
 
 	/* The ordinary InvalidateBuffer wrapper drops the header while taking
@@ -17090,6 +17211,7 @@ cluster_pi_observe_or_discard(const ClusterPageDataReceiptV1 *receipt,
 	state = LockBufHdr(buf);
 	if (!BufferTagsEqual(&buf->tag, &tag) || cluster_pcm_own_gen_get(id) != generation
 		|| !cluster_pi_physical_unfenced_locked(buf, state)
+		|| (versioned_space && memcmp(images->mirror.data, BufHdrGetBlock(buf), BLCKSZ) != 0)
 		|| (released_mirror
 			? (!cluster_bufmgr_pcm_x_retained_image_locked(buf, state)
 				|| cluster_bufmgr_pcm_x_retained_image_reuse_blocked_locked(buf, state))
@@ -17115,7 +17237,10 @@ cluster_bufmgr_discard_pi_at_data_v1(const ClusterPageDataReceiptV1 *receipt,
 									 const RfPageOnlinePlanV1 *plan,
 									 const ClusterWalSourceRef *sources, uint32 source_count)
 {
-	return cluster_pi_observe_or_discard(receipt, plan, sources, source_count, false, NULL, NULL);
+	ClusterPiDataImages images;
+	images.inputs = NULL;
+	images.disk_ready = false;
+	return cluster_pi_observe_or_discard(receipt, plan, sources, source_count, false, NULL, NULL, &images);
 }
 
 static bool
@@ -17343,6 +17468,8 @@ cluster_bufmgr_ack_pi_at_data_status_v1(const ClusterPageDataReceiptV1 *receipt,
 	ClusterPcmPiStorageCutV1 storage_cut;
 	ClusterPcmLocalPiSnapshotV1 local;
 	ClusterPiDataConsumption consumption = {0};
+	ClusterPiDataImages images;
+	bool needs_space_image = false;
 	ClusterPiNativeDiscard pending = {0};
 	BufferTag tag;
 	ClusterPiPhysicalAckV1 *ack;
@@ -17350,6 +17477,8 @@ cluster_bufmgr_ack_pi_at_data_status_v1(const ClusterPageDataReceiptV1 *receipt,
 	uint32 expected;
 	bool found = false, absence_only = false;
 
+	images.inputs = inputs;
+	images.disk_ready = false;
 	if (disk_older) *disk_older = false;
 	if (out == NULL || *out != NULL || sources == NULL || source_count == 0
 		|| source_count > RF_PAGE_STABLE_MAX_PARTICIPANTS || !cluster_pi_ack_local_writer(&writer))
@@ -17394,11 +17523,12 @@ cluster_bufmgr_ack_pi_at_data_status_v1(const ClusterPageDataReceiptV1 *receipt,
 	if (!cluster_pcm_local_pi_snapshot_v1(tag, &local)
 		|| !cluster_page_data_covers_local_pi(receipt, plan, sources, source_count, &local, disk_older)
 		|| (consumption.check_revision && !cluster_pcm_local_pi_data_admissible_v1(&local,
-			&receipt->target, absence_only, &consumption.carrier_revision, disk_older)))
+			&receipt->target, absence_only, &consumption.carrier_revision, disk_older, &needs_space_image)))
 		return false;
-	result = cluster_pi_observe_or_discard(receipt, plan, sources, source_count, absence_only, &pending, disk_older);
+	result = cluster_pi_observe_or_discard(receipt, plan, sources, source_count, absence_only, &pending, disk_older, &images);
 	if ((result != CLUSTER_PI_PHYSICAL_ABSENT && result != CLUSTER_PI_PHYSICAL_REPLACED
 		 && result != CLUSTER_PI_PHYSICAL_PREPARED && result != CLUSTER_PI_PHYSICAL_RETAINED_COVERED)
+		|| (needs_space_image && !cluster_pi_space_read_disk(receipt, sources, source_count, &images))
 		|| !cluster_pi_ack_local_writer(&after) || memcmp(&writer, &after, sizeof(writer)) != 0)
 		return false;
 	ack = palloc0(sizeof(*ack));
@@ -17408,11 +17538,12 @@ cluster_bufmgr_ack_pi_at_data_status_v1(const ClusterPageDataReceiptV1 *receipt,
 	ack->owner = CurrentResourceOwner;
 	ack->pid = getpid();
 	ack->node = cluster_node_id;
+	consumption.space_disk_page = images.disk_ready ? images.disk.data : NULL;
 	if (result == CLUSTER_PI_PHYSICAL_PREPARED) {
 		consumption.commit_discard = cluster_pi_commit_native_discard;
 		consumption.discard = &pending;
 	}
-	if (!(absence_only ? cluster_pcm_local_pi_data_admissible_v1(&local, &receipt->target, true, NULL, NULL)
+	if (!(absence_only ? cluster_pcm_local_pi_data_admissible_v1(&local, &receipt->target, true, NULL, NULL, NULL)
 					   : cluster_pcm_local_pi_consume_v1(&local, receipt, plan, sources, source_count, ack, &consumption))) {
 		cluster_page_data_pi_ack_free_v1(&ack);
 		return false;

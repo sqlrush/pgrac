@@ -625,7 +625,9 @@ typedef enum ResourceXApplyResult {
 	RESOURCE_X_APPLY_INVALID,
 	RESOURCE_X_APPLY_RECOVERY_BLOCKED,
 	/* Finite local owner occupied; wait, never a wire or transaction error. */
-	RESOURCE_X_APPLY_LOCAL_WAIT
+	RESOURCE_X_APPLY_LOCAL_WAIT,
+	/* Local capture observed a bound SPACE terminal needing its original SIDE proof. */
+	RESOURCE_X_APPLY_SPACE_TERMINAL
 } ResourceXApplyResult;
 
 typedef enum ResourceXBootstrapRoundAction {

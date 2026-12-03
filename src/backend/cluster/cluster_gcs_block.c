@@ -15521,6 +15521,16 @@ gcs_block_resource_x_acquire_s_source_capture_with_plan(const ResourceXSourceDra
 					work->request.assertion_sequence, current.generation, owned_prepared.reservation_token,
 					(int)result, retained_forward, reason);
 	}
+	/* The ordinary version path cannot publish a COMMIT tombstone. Hand only
+	 * that exact retained FORWARD to the original structural proof owner,
+	 * after returning the native reservation. */
+	if (result == RESOURCE_X_APPLY_SPACE_TERMINAL && coverage == NULL) {
+		ClusterControlRootResult queued = cluster_pi_writeback_source_begin_v1(work, block);
+
+		return gcs_source_trace(work, "capture", "space_terminal",
+			queued == CLUSTER_CONTROL_ROOT_OK_PRIMARY || queued == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT
+			? RESOURCE_X_APPLY_BAD_STATE : RESOURCE_X_APPLY_RECOVERY_BLOCKED, queued, NULL);
+	}
 	if (result != RESOURCE_X_APPLY_RECOVERY_BLOCKED)
 		return gcs_source_trace(work, "capture", reason, result, raw, &sample);
 fail_closed:

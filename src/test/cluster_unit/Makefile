@@ -2526,12 +2526,15 @@ test_cluster_space_recovery_flush.inc: $(top_srcdir)/src/backend/storage/buffer/
 	     /^FlushOneBufferForSpaceRecovery\(/ { print "bool"; emit=1; n++ } \
 	     emit { print } emit && /^}/ { emit=0 } END { if (n != 2) exit 1 }' $< > $@
 
-test_cluster_page_data.inc: $(top_srcdir)/src/backend/storage/buffer/bufmgr.c Makefile
+test_cluster_page_data.inc: $(top_srcdir)/src/backend/storage/buffer/bufmgr.c $(top_srcdir)/src/backend/cluster/cluster_pcm_lock.c Makefile
 	awk '/^cluster_bufmgr_pcm_x_retained_image_reuse_blocked_locked\(/ { print "static inline bool"; helper=1; h++ } \
 	     helper { print; if ($$0 ~ /^}/) helper=0; next } \
 	     /^\/\* PGRAC DATA receipt implementation/ { emit=1; n++ } \
 	     emit && /^#endif/ { print; emit=0 } emit { print } \
 	     END { if (n != 1 || h != 1 || emit || helper) exit 1 }' $< > $@
+	awk '/^static ClusterPiVersionEvents pcm_pi_events;/ { emit=1 } \
+	     /^cluster_pcm_pi_retire_image_conflict\(/ { last=1 } emit { print } \
+	     last && /^}/ { end++; exit } END { if (!emit || end != 1) exit 1 }' $(word 2,$^) >> $@
 
 # PGRAC: FlushBuffer wraps FlushBufferWithAttempt; declare and extract both.
 test_cluster_page_flush.inc: $(top_srcdir)/src/backend/storage/buffer/bufmgr.c Makefile

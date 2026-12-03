@@ -18,7 +18,7 @@
 #include "utils/rel.h"
 static PcmState coverage_holder = PCM_STATE_N;
 static ForkNumber coverage_fork = MAIN_FORKNUM;
-static bool coverage_space, coverage_space_gap;
+static bool coverage_space, coverage_space_gap, coverage_native_wal_absent;
 static BlockNumber coverage_space_block = 1;
 static PcmState coverage_space_mode = PCM_STATE_X, coverage_space_target = PCM_STATE_X;
 static ClusterSpaceIdentity
@@ -134,7 +134,10 @@ ClusterPcmOwnResult cluster_bufmgr_pcm_own_prepare_x_source_image(BufferDesc *bu
 		*out = coverage_fixture->prepared;
 	memcpy(page, coverage_fixture->page.data, BLCKSZ);
 	if (coverage_corrupt_page) page[BLCKSZ - 1] ^= 1;
-	*wal = coverage_fixture->last;
+	if (coverage_native_wal_absent)
+		memset(wal, 0, sizeof(*wal));
+	else
+		*wal = coverage_fixture->last;
 	/* The native content unlock wakes the real source-drain generation. */
 	cluster_pcm_lock_resource_x_source_drain_content_released();
 	return CLUSTER_PCM_OWN_OK;
@@ -289,15 +292,62 @@ rf_page_detached_preflight_v1(XLogReaderState *record, bool space_active,
 	plan->source_record = record; plan->preflight_complete = true;
 	return RF_PAGE_PROOF_DETAIL_OK;
 }
+/* Generate the same COMMIT payload consumed by the retained SPACE owner. */
+static Size
+coverage_commit_drop(ReplaceFixture *f, PGAlignedBlock *payload, ClusterSpaceStructureChange *drop)
+{
+	xl_xact_commit commit = {.xact_time = 123456};
+	xl_xact_xinfo xinfo = {.xinfo = XACT_XINFO_HAS_RELFILELOCATORS | XACT_XINFO_HAS_SCN
+		| XACT_XINFO_HAS_TT_COMMIT | XACT_XINFO_HAS_SPACE_DROP};
+	xl_xact_scn scn = {.scn = 99};
+	xl_xact_tt_commit tt = {.instance = 1, .segment_id = 1, .segment_generation = 11,
+		.slot_offset = 4, .wrap = 7, .xid = 802, .format_version = CLUSTER_XACT_TT_COMMIT_VERSION,
+		.commit_scn = scn.scn};
+	uint32 one = 1;
+	char *p = payload->data;
+	ClusterSpaceIdentity id = coverage_space_identity(&f->old.last);
+
+	memset(drop, 0, sizeof(*drop));
+	drop->identity.action = CLUSTER_SPACE_WAL_TOMBSTONE;
+	drop->identity.nblocks = InvalidBlockNumber;
+	drop->identity.expected = drop->identity.result = id;
+	drop->identity.before_token = f->old.first.version.mutation_token;
+	drop->identity.result.operation = drop->identity.result_token = f->last.version.mutation_token;
+	drop->identity.result.state = CLUSTER_SPACE_IDENTITY_TOMBSTONED;
+	drop->identity.result.sequence++;
+	drop->reservation.action = CLUSTER_SPACE_RESERVATION_TOMBSTONE;
+	drop->reservation.before.identity = id;
+	drop->reservation.before.next_block = drop->reservation.result.next_block = 17;
+	/* SPACE/1 ADVANCE at SCN 80 leaves SPACE/0 at its CREATE SCN. */
+	drop->reservation.before_token = 80;
+	drop->reservation.result.identity = drop->identity.result;
+	drop->reservation.result_token = drop->identity.result_token;
+#define DROP_APPEND(value) do { memcpy(p, &(value), sizeof(value)); p += sizeof(value); } while (0)
+	DROP_APPEND(commit); DROP_APPEND(xinfo); DROP_APPEND(one); DROP_APPEND(id.key.locator);
+	DROP_APPEND(scn); DROP_APPEND(tt); DROP_APPEND(one);
+#undef DROP_APPEND
+	return cluster_space_structure_wal_encode(drop, p, CLUSTER_SPACE_STRUCTURE_WAL_BYTES)
+		? (Size)(p - payload->data) + CLUSTER_SPACE_STRUCTURE_WAL_BYTES : 0;
+}
+
 static bool
 coverage_space_plan(ReplaceFixture *f, ClusterThreadRecoveryFabricPlanV1 **out)
 {
-	const ClusterPageWalBindingV1 *bindings[] = {&f->old.first, &f->old.last, &f->last};
+	ClusterPageWalBindingV1 reservation = f->old.last;
+	const ClusterPageWalBindingV1 *bindings[] = {&f->old.first, &reservation, &f->last};
 	RfContributorStreamCutV1 cut = {0};
 	ClusterThreadRecoveryFabricPlanRequestV1 req = {0};
 	ClusterSpaceStructureChange create = {0};
 	ClusterSpaceReservationChange advance = {0};
 
+	if (f->last.rmid == RM_XACT_ID && (f->last.identity.blockno == 0 || f->old.last.rmid == RM_XACT_ID)) {
+		reservation.rmid = RM_SMGR_ID;
+		reservation.identity.blockno = 1;
+		reservation.info = XLOG_SMGR_SPACE_RESERVATION | XLR_SPECIAL_REL_UPDATE;
+		reservation.record_start = 120;
+		reservation.record_end = 144;
+		reservation.version.mutation_token = 80;
+	}
 	cut.failed_thread = 1; cut.timeline_id = 1;
 	cut.origin_owner_incarnation = f->last.source.claim.identity.origin_owner_incarnation;
 	cut.flags = RF_CONTRIBUTOR_CUT_COMPLETE; cut.scan_begin_inclusive = 80; cut.scan_end_exclusive = 200;
@@ -316,12 +366,18 @@ coverage_space_plan(ReplaceFixture *f, ClusterThreadRecoveryFabricPlanV1 **out)
 	advance.result_token = 70;
 	for (int i = 0; i < 3; i++) {
 		const ClusterPageWalBindingV1 *wal = bindings[i];
-		uint8 bytes[CLUSTER_SPACE_STRUCTURE_WAL_BYTES];
+		PGAlignedBlock payload;
+		uint8 *bytes = (uint8 *)payload.data;
 		DecodedXLogRecord decoded = {0};
 		XLogReaderState reader = {0};
 		if (i == 0) {
-			decoded.main_data_len = sizeof(bytes);
-			if (!cluster_space_structure_wal_encode(&create, bytes, sizeof(bytes))) return false;
+			decoded.main_data_len = CLUSTER_SPACE_STRUCTURE_WAL_BYTES;
+			if (!cluster_space_structure_wal_encode(&create, bytes, decoded.main_data_len)) return false;
+		} else if (wal->rmid == RM_XACT_ID) {
+			ClusterSpaceStructureChange drop;
+			decoded.header.xl_xid = 802;
+			decoded.main_data_len = coverage_commit_drop(f, &payload, &drop);
+			if (!decoded.main_data_len) return false;
 		} else {
 			advance.before = advance.result; advance.before_token = advance.result_token;
 			advance.first_block = advance.before.next_block;
@@ -334,7 +390,7 @@ coverage_space_plan(ReplaceFixture *f, ClusterThreadRecoveryFabricPlanV1 **out)
 		reader.record = &decoded; reader.system_identifier = req.system_identifier;
 		reader.ReadRecPtr = decoded.lsn = wal->record_start; reader.EndRecPtr = decoded.next_lsn = wal->record_end;
 		decoded.header.xl_rmid = wal->rmid; decoded.header.xl_info = wal->info;
-		decoded.header.xl_crc = wal->record_crc + (i == 1 && coverage_space_gap);
+		decoded.header.xl_crc = wal->record_crc + (coverage_space_gap && i == (f->old.last.rmid == RM_XACT_ID ? 2 : (int)f->last.identity.blockno));
 		decoded.max_block_id = -1; decoded.main_data = (char *)bytes;
 		if (cluster_thread_recovery_fabric_plan_feed_record_v1(*out, &reader, 0) != RF_PAGE_PROOF_DETAIL_OK)
 			return false;
@@ -415,7 +471,7 @@ static void coverage_end(ReplaceFixture *f)
 		cluster_wal_inputs_release_v1(&wb_notice->inputs); pfree(wb_notice); wb_notice = NULL;
 	}
 	free(wb_shared); wb_shared = NULL; replace_end(f); coverage_fixture = NULL;
-	coverage_space = coverage_space_gap = false;
+	coverage_space = coverage_space_gap = coverage_native_wal_absent = false;
 	coverage_space_block = 1;
 	coverage_space_mode = coverage_space_target = PCM_STATE_X;
 }
@@ -1406,6 +1462,218 @@ space_equal_unbound(BlockNumber blockno, PcmState holder, PcmState target)
 UT_TEST(space_identity_clean_unbound_equal_handoff) { space_equal_unbound(0, PCM_STATE_X, PCM_STATE_X); }
 UT_TEST(space_reservation_clean_unbound_equal_handoff) { space_equal_unbound(1, PCM_STATE_S, PCM_STATE_S); }
 
+static void
+space_bound_identity_refusal(BlockNumber blockno)
+{
+	/* Both bodies carry a separately valid typed identity. The WAL on each
+	 * side must describe its own body before its SCN can advance a PI. */
+	for (int fault = 0; fault < 6; fault++) {
+		ReplaceFixture f;
+		ResourceXSourceDrainWork work;
+		ClusterPcmResourceXMasterState before;
+		ClusterPageWalBindingV1 typed;
+		int refs;
+		bool ready;
+
+		coverage_space = true;
+		coverage_space_block = blockno;
+		pi_seed_page = fault == 3 ? space_seed_other_incarnation : NULL;
+		ready = coverage_start_phase(&f, &work, true, false);
+		pi_seed_page = NULL;
+		if (!ready) { UT_ASSERT(false); return; }
+		before = *f.old.source.m.state;
+		refs = replace_references;
+		typed = f.last;
+		if (fault == 0) typed.version.segment_incarnation[0] ^= 0x7f;
+		if (fault == 1) typed.source.claim.database_incarnation++;
+		if (fault == 2) typed.identity.locator.relNumber++;
+		if (fault == 4) { f.last.rmid = RM_XACT_ID; f.last.info = XLOG_XACT_COMMIT | XLOG_XACT_HAS_INFO; }
+		if (fault == 5) f.last.info = XLOG_SMGR_CREATE;
+		coverage_space_page(&typed, 27, f.page.data);
+		coverage_expected_fail_closed = true;
+		UT_ASSERT_EQ(coverage_lms_capture(&f, &work), RESOURCE_X_APPLY_RECOVERY_BLOCKED);
+		coverage_expected_fail_closed = false;
+		UT_ASSERT(memcmp(&before, f.old.source.m.state, sizeof(before)) == 0);
+		UT_ASSERT_EQ(replace_references, refs);
+		UT_ASSERT_EQ(wb_shared->inbound_state, WB_EMPTY);
+		UT_ASSERT_EQ(coverage_plan_attempts, 0);
+		coverage_end(&f);
+	}
+}
+UT_TEST(space_identity_bound_body_must_match_each_wal) { space_bound_identity_refusal(0); }
+UT_TEST(space_reservation_bound_body_must_match_each_wal) { space_bound_identity_refusal(1); }
+
+/* A reservation ADVANCE only changes block one. Block zero's retained
+ * upper WAL reference still points at the original two-page CREATE. */
+static void
+space_seed_create(Page page, ClusterPageWalBindingV1 *wal)
+{
+	wal->record_start = 80;
+	wal->record_end = 90;
+	wal->version.mutation_token = 70;
+	coverage_space_page(wal, 0, page);
+}
+
+/* Seed the settled transport of the very same COMMIT used by the next
+ * reader. Its first ref still belongs to CREATE. */
+static void
+space_seed_committed_tombstone(Page page, ClusterPageWalBindingV1 *wal)
+{
+	ClusterSpaceIdentity id = coverage_space_identity(wal);
+	ClusterSpaceReservation reservation;
+
+	wal->rmid = RM_XACT_ID;
+	wal->info = XLOG_XACT_COMMIT | XLOG_XACT_HAS_INFO;
+	wal->record_start = 160;
+	wal->record_end = 200;
+	wal->version.mutation_token = 90;
+	id.sequence++;
+	id.operation = wal->version.mutation_token;
+	id.state = CLUSTER_SPACE_IDENTITY_TOMBSTONED;
+	reservation.identity = id;
+	reservation.next_block = 17;
+	UT_ASSERT(wal->identity.blockno == 0
+		? cluster_space_identity_page_encode(&id, wal->version.mutation_token, page, BLCKSZ)
+		: cluster_space_reservation_page_encode(&reservation, wal->version.mutation_token, page, BLCKSZ));
+	PageSetLSNPreserveOrigin(page, wal->record_end);
+	UT_ASSERT(PageSetLSNOrigin(page, 0));
+}
+
+static void
+space_commit_tombstone_handoff(BlockNumber blockno, bool same, bool unbound)
+{
+	ReplaceFixture f;
+	ResourceXSourceDrainWork work;
+	ClusterPcmResourceXMasterState before;
+	ClusterSpaceStructureChange drop;
+	PGAlignedBlock payload;
+	xl_xact_parsed_commit parsed;
+	ClusterSpaceReservation old;
+	PGAlignedBlock id_page, reservation_page;
+	uint8 mask;
+	int refs;
+	Size len;
+	bool ready;
+	ResourceXDecodedFrame image;
+	ResourceXWireReject reject;
+	uint64 superseded = cluster_pcm_pi_version_events().superseded;
+
+	coverage_space = true;
+	coverage_space_block = blockno;
+	pi_seed_page = same ? space_seed_committed_tombstone : blockno == 0 ? space_seed_create : NULL;
+	ready = coverage_start_phase(&f, &work, true, false);
+	pi_seed_page = NULL;
+	if (!ready) { UT_ASSERT(false); return; }
+	before = *f.old.source.m.state;
+	refs = replace_references;
+	f.last.rmid = RM_XACT_ID;
+	f.last.info = XLOG_XACT_COMMIT | XLOG_XACT_HAS_INFO;
+	len = coverage_commit_drop(&f, &payload, &drop);
+	UT_ASSERT(len && ParseCommitRecord(f.last.info, (xl_xact_commit *)payload.data, len, &parsed));
+	UT_ASSERT_EQ(parsed.nspace_drops, 1);
+	UT_ASSERT(cluster_space_structure_wal_decode(parsed.space_drops, CLUSTER_SPACE_STRUCTURE_WAL_BYTES, &drop));
+	UT_ASSERT(cluster_space_identity_page_encode(&drop.identity.expected, drop.identity.before_token,
+		id_page.data, BLCKSZ));
+	old = drop.reservation.before;
+	UT_ASSERT(cluster_space_reservation_page_encode(&old, drop.reservation.before_token, reservation_page.data, BLCKSZ));
+	UT_ASSERT_EQ(cluster_space_structure_apply(&drop, &old.identity.key, id_page.data,
+		reservation_page.data, BLCKSZ, &mask), CLUSTER_SPACE_IDENTITY_APPLY);
+	UT_ASSERT_EQ(mask, 3);
+	memcpy(f.page.data, blockno ? reservation_page.data : id_page.data, BLCKSZ);
+	PageSetLSNPreserveOrigin(f.page.data, f.last.record_end);
+	UT_ASSERT(PageSetLSNOrigin(f.page.data, 0));
+	if (same) {
+		PGAlignedBlock original = f.page;
+		ClusterPageWalBindingV1 exact = f.last;
+
+		for (int fault = 0; fault < 4; fault++) {
+			f.page = original;
+			f.last = exact;
+			if (fault == 0)
+				f.page.data[BLCKSZ - 1] ^= 1;
+			else if (fault == 1)
+				f.last.record_crc++;
+			else {
+				if (fault == 2) f.last.version.mutation_token--;
+				else f.last.version.mutation_token = scn_encode(1, scn_local(exact.version.mutation_token));
+				if (blockno)
+					UT_ASSERT(cluster_space_reservation_page_encode(&drop.reservation.result,
+						f.last.version.mutation_token, f.page.data, BLCKSZ));
+				else
+					UT_ASSERT(cluster_space_identity_page_encode(&drop.identity.result,
+						f.last.version.mutation_token, f.page.data, BLCKSZ));
+				PageSetLSNPreserveOrigin(f.page.data, f.last.record_end);
+				UT_ASSERT(PageSetLSNOrigin(f.page.data, 0));
+			}
+			coverage_expected_fail_closed = true;
+			UT_ASSERT_EQ(coverage_lms_capture(&f, &work), RESOURCE_X_APPLY_RECOVERY_BLOCKED);
+			coverage_expected_fail_closed = false;
+			UT_ASSERT(memcmp(&before, f.old.source.m.state, sizeof(before)) == 0);
+			UT_ASSERT_EQ(wb_shared->inbound_state, WB_EMPTY);
+		}
+		f.page = original;
+		f.last = exact;
+	}
+	if (unbound) {
+		coverage_native_wal_absent = true;
+		PageSetLSNPreserveOrigin(f.page.data, f.last.record_end + 8);
+		((PageHeader)f.page.data)->pd_checksum ^= 1;
+	}
+	coverage_expected_fail_closed = unbound;
+	UT_ASSERT_EQ(coverage_lms_capture(&f, &work), RESOURCE_X_APPLY_BAD_STATE);
+	coverage_expected_fail_closed = false;
+	before.holder_coverage_claimed = 1;
+	UT_ASSERT(memcmp(&before, f.old.source.m.state, sizeof(before)) == 0);
+	UT_ASSERT_EQ(replace_references, refs);
+	UT_ASSERT_EQ(coverage_plan_attempts, 0);
+	UT_ASSERT_EQ(wb_shared->inbound_state, WB_QUEUED);
+	if (!ut_current_failed) {
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_drain_complete_exact(&work,
+			RESOURCE_X_APPLY_BAD_STATE), RESOURCE_X_APPLY_APPLIED);
+		MyBackendType = B_BG_WRITER;
+		coverage_space_gap = true;
+		UT_ASSERT(wb_source_tick());
+		UT_ASSERT_EQ(wb_shared->inbound_state, WB_QUEUED);
+		UT_ASSERT_EQ(f.old.source.m.state->pi_carrier.pi_revision, before.pi_carrier.pi_revision);
+		coverage_space_gap = false;
+		if (unbound) {
+			/* A recapture different from the originally parked mirror must
+			 * not acquire the retained body's WAL. */
+			f.page.data[BLCKSZ - 1] ^= 1;
+			coverage_expected_fail_closed = true;
+			UT_ASSERT(wb_source_tick());
+			coverage_expected_fail_closed = false;
+			UT_ASSERT_EQ(wb_shared->inbound_state, WB_QUEUED);
+			UT_ASSERT(memcmp(&before, f.old.source.m.state, sizeof(before)) == 0);
+			f.page.data[BLCKSZ - 1] ^= 1;
+		}
+		UT_ASSERT(wb_source_tick());
+		UT_ASSERT_EQ(wb_shared->inbound_state, WB_EMPTY);
+		UT_ASSERT_EQ(coverage_plan_attempts, unbound ? 3 : 2);
+		UT_ASSERT_EQ(f.old.source.m.state->pi_carrier.transport_refs, 1);
+		UT_ASSERT_EQ(f.old.source.m.state->pi_carrier.pi_revision, before.pi_carrier.pi_revision + !same);
+		if (same) {
+			UT_ASSERT(memcmp(&before.pi_carrier.first, &f.old.source.m.state->pi_carrier.first, sizeof(before.pi_carrier.first)) == 0);
+			UT_ASSERT(memcmp(&before.pi_carrier.last, &f.old.source.m.state->pi_carrier.last, sizeof(before.pi_carrier.last)) == 0);
+		}
+		UT_ASSERT(cluster_resource_x_wire_decode(RESOURCE_X_MSG_IMAGE_OR_GRANT, f.old.source.m.state->holder_image.payload,
+			f.old.source.m.state->holder_image.payload_bytes, &image, &reject));
+		UT_ASSERT_EQ(image.common.assertion_sequence, work.request.assertion_sequence);
+		UT_ASSERT(cluster_page_wal_same_mutation_v1(&image.body.acquire_image.original_image.page_wal, &f.last));
+		UT_ASSERT(memcmp(image.body.acquire_image.original_image.page_bytes, unbound ? f.old.source.page.data : f.page.data, BLCKSZ) == 0);
+		UT_ASSERT_EQ(cluster_pcm_pi_version_events().superseded, superseded);
+	}
+	coverage_end(&f);
+}
+UT_TEST(space_identity_commit_tombstone_finishes_with_structural_proof) { space_commit_tombstone_handoff(0, false, false); }
+UT_TEST(space_reservation_commit_tombstone_finishes_with_structural_proof) { space_commit_tombstone_handoff(1, false, false); }
+
+UT_TEST(space_identity_same_commit_tombstone_needs_original_proof) { space_commit_tombstone_handoff(0, true, false); }
+UT_TEST(space_reservation_same_commit_tombstone_needs_original_proof) { space_commit_tombstone_handoff(1, true, false); }
+
+UT_TEST(space_identity_unbound_tombstone_uses_retained_committed_end) { space_commit_tombstone_handoff(0, true, true); }
+UT_TEST(space_reservation_unbound_tombstone_uses_retained_committed_end) { space_commit_tombstone_handoff(1, true, true); }
+
 /* The master frames and native page acquisition are fixture inputs. Each
  * holder runs its own PCM state, captures and publishes the actual IMAGE. */
 static bool
@@ -1513,6 +1781,64 @@ space_disk_token(FILE *disk, const void *page, const ClusterSpaceIdentityKey *ke
 		&& cluster_space_reservation_page_decode(after.data, BLCKSZ, SPACE_FORKNUM, 1, key, &reservation, token);
 }
 
+static void
+space_equal_data_retires_matching_carrier(BlockNumber block)
+{
+	ReplaceFixture f;
+	ResourceXSourceDrainWork work;
+	ResourceXDecodedFrame image, delivered;
+	ClusterPiDataConsumption pending = {.check_revision = true};
+	ClusterPcmResourceXMasterState before;
+	ClusterPageDataTargetV1 target = {0};
+	PGAlignedBlock disk;
+	uint64 conflicts;
+	bool needs_image = false;
+
+	coverage_space = true;
+	coverage_space_block = block;
+	if (!coverage_start_phase(&f, &work, true, false)) { UT_ASSERT(false); return; }
+	if (!space_publish_x(&f, &work, &image)) { UT_ASSERT(false); goto done; }
+	clean_send(&f.old.source.m.state->holder_status_intent.slot);
+	clean_send(&f.old.source.m.state->holder_image_intent);
+	delivered = replace_receipt(&f);
+	UT_ASSERT_EQ(clean_receive(&delivered), RESOURCE_X_APPLY_APPLIED);
+	before = *f.old.source.m.state;
+	UT_ASSERT_EQ(before.pi_carrier.pi_refs, 1);
+	UT_ASSERT_EQ(before.pi_carrier.transport_refs, 0);
+	UT_ASSERT(cluster_pcm_local_pi_snapshot_v1(f.prepared.tag, &f.old.local));
+	local_pi_covered = true;
+	pi_disk_token = f.last.version.mutation_token;
+	UT_ASSERT(!pi_retire(&f.old, false));
+	target.identity = f.last.identity;
+	target.database_incarnation = f.last.source.claim.database_incarnation;
+	target.version = f.last.version;
+	UT_ASSERT(cluster_pcm_local_pi_data_admissible_v1(&f.old.local, &target, false,
+		&pending.carrier_revision, NULL, &needs_image));
+	UT_ASSERT(needs_image);
+	memcpy(disk.data, image.body.acquire_image.original_image.page_bytes, BLCKSZ);
+	pending.space_disk_page = disk.data;
+	/* Unused bytes are material on SPACE pages. */
+	disk.data[BLCKSZ - 1] ^= 1;
+	conflicts = cluster_pcm_pi_version_events().retire_not_newer;
+	UT_ASSERT(!cluster_pcm_local_pi_consume_v1(&f.old.local, (const void *)&pi_receipt_fixture,
+		NULL, NULL, 0, pi_acks[0], &pending));
+	UT_ASSERT_EQ(cluster_pcm_pi_version_events().retire_not_newer, conflicts + 1);
+	UT_ASSERT(memcmp(&before, f.old.source.m.state, sizeof(before)) == 0);
+
+	disk.data[BLCKSZ - 1] ^= 1;
+	PageSetLSNPreserveOrigin(disk.data, PageGetLSN(disk.data) + 1);
+	((PageHeader) disk.data)->pd_checksum ^= 1;
+	UT_ASSERT(cluster_pcm_local_pi_consume_v1(&f.old.local, (const void *)&pi_receipt_fixture,
+		NULL, NULL, 0, pi_acks[0], &pending));
+	UT_ASSERT_EQ(f.old.source.m.state->pi_carrier.pi_refs, 0);
+	UT_ASSERT_EQ(cluster_pcm_pi_version_events().retire_not_newer, conflicts + 1);
+done:
+	pi_disk_token = 0;
+	coverage_end(&f);
+}
+UT_TEST(space_identity_equal_data_requires_carrier_bytes) { space_equal_data_retires_matching_carrier(0); }
+UT_TEST(space_reservation_equal_data_requires_carrier_bytes) { space_equal_data_retires_matching_carrier(1); }
+
 UT_TEST(space_reservation_two_holders_return_current_then_retire)
 {
 	ReplaceFixture f;
@@ -1577,6 +1903,11 @@ UT_TEST(space_reservation_two_holders_return_current_then_retire)
 	if (!ok) { fclose(disk); goto done; }
 	UT_ASSERT(!pi_retire(&f.old, false));
 	UT_ASSERT_EQ(state->pi_carrier.pi_refs, 1);
+	/* A DATA target does not carry the bytes of a same-version SPACE page. */
+	pi_disk_token = f.last.version.mutation_token;
+	UT_ASSERT(!pi_retire(&f.old, false));
+	UT_ASSERT_EQ(state->pi_carrier.pi_refs, 1);
+	if (!state->pi_carrier.pi_refs) { fclose(disk); goto done; }
 	ok = space_disk_token(disk, incoming.body.acquire_image.original_image.page_bytes, &id.key, &pi_disk_token);
 	fclose(disk);
 	UT_ASSERT(ok);
@@ -1786,9 +2117,19 @@ UT_TEST(granted_exclusive_page_class_reaches_resident_handoff)
 int main(int argc, char **argv)
 {
 	coverage_executable = argv[0];
-	UT_PLAN(52);
+	UT_PLAN(62);
+	UT_RUN(space_identity_unbound_tombstone_uses_retained_committed_end);
+	UT_RUN(space_reservation_unbound_tombstone_uses_retained_committed_end);
+	UT_RUN(space_identity_same_commit_tombstone_needs_original_proof);
+	UT_RUN(space_reservation_same_commit_tombstone_needs_original_proof);
+	UT_RUN(space_identity_bound_body_must_match_each_wal);
+	UT_RUN(space_reservation_bound_body_must_match_each_wal);
+	UT_RUN(space_identity_commit_tombstone_finishes_with_structural_proof);
+	UT_RUN(space_reservation_commit_tombstone_finishes_with_structural_proof);
 	UT_RUN(space_identity_clean_unbound_equal_handoff);
 	UT_RUN(space_reservation_clean_unbound_equal_handoff);
+	UT_RUN(space_identity_equal_data_requires_carrier_bytes);
+	UT_RUN(space_reservation_equal_data_requires_carrier_bytes);
 	UT_RUN(space_reservation_two_holders_return_current_then_retire);
 	UT_RUN(space_identity_x_forward_uses_version);
 	UT_RUN(space_reservation_x_forward_uses_version);

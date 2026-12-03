@@ -1564,7 +1564,7 @@ UT_TEST(test_durable_notice_cannot_retire_a_superseding_carrier)
 	disk.version = f.old.last.version;
 	disk.version.mutation_token = 100;
 	UT_ASSERT(cluster_pcm_local_pi_snapshot_v1(f.prepared.tag, &local));
-	UT_ASSERT(cluster_pcm_local_pi_data_admissible_v1(&local, &disk, false, &pending.carrier_revision, NULL));
+	UT_ASSERT(cluster_pcm_local_pi_data_admissible_v1(&local, &disk, false, &pending.carrier_revision, NULL, NULL));
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_forward_exact(&f.block, 2, 87, 61),
 		RESOURCE_X_APPLY_APPLIED);
 	if (!replace_claim(&work)) { UT_ASSERT(false); replace_end(&f); return; }

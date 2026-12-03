@@ -290,12 +290,15 @@ extern PGDLLIMPORT ClusterPiTraceHook cluster_pcm_pi_trace_hook;
 typedef struct ClusterPiDataConsumption {
 	uint64 carrier_revision;
 	bool check_revision;
+	/* Receipt-bound DATA readback, valid through this synchronous call. */
+	const char *space_disk_page;
 	bool (*commit_discard)(void *);
 	void *discard;
 } ClusterPiDataConsumption;
 
 extern bool cluster_pcm_local_pi_data_admissible_v1(const ClusterPcmLocalPiSnapshotV1 *local,
-													const ClusterPageDataTargetV1 *disk, bool absence_only, uint64 *carrier_revision, bool *older);
+													const ClusterPageDataTargetV1 *disk, bool absence_only, uint64 *carrier_revision, bool *older, bool *needs_space_image);
+extern void cluster_pcm_pi_retire_image_conflict(const BufferTag *tag, SCN version);
 extern bool cluster_pcm_local_pi_retire_v1(const ClusterPcmLocalPiSnapshotV1 *local,
 										   const ClusterPageDataReceiptV1 *receipt,
 										   const RfPageOnlinePlanV1 *plan,
