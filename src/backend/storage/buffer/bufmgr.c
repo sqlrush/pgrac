@@ -16860,9 +16860,15 @@ cluster_pi_space_read_disk(const ClusterPageDataReceiptV1 *receipt, const Cluste
 		ClusterSpaceIdentity live, disk;
 		uint64 token;
 
-		/* A holder retries a missing identity without requesting another grant. */
-		if (id->blockno == 1)
-			space = cluster_page_data_try_hold(identity_tag, false, &owner, NULL);
+		if (id->blockno == 1) {
+			bool missing;
+
+			space = cluster_page_data_try_hold(identity_tag, false, &owner, &missing);
+			/* Load a missing SPACE/0 under DROP exclusion. The next pass
+			 * pins and verifies it before comparing the reservation page. */
+			if (missing)
+				(void) cluster_space_relation_read_identity(key.locator, &live);
+		}
 		if ((id->blockno == 0 || (space != NULL
 				&& cluster_space_identity_page_decode(BufHdrGetBlock(space), BLCKSZ,
 					SPACE_FORKNUM, 0, &key, &live, &token)))

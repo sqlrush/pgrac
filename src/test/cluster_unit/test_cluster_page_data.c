@@ -6386,6 +6386,59 @@ space_holder_checks_version_and_live_notice_before_retirement(void)
 }
 
 static void
+space_holder_loads_missing_identity_before_retrying_retirement(void)
+{
+	for (int mismatch = 0; mismatch < 2; mismatch++) {
+		ClusterWalSourceRef sources[2];
+		ClusterPcmPiStorageCutV1 cut;
+		ClusterPageWalBindingV1 held;
+		ClusterPageDataReceiptV1 *receipt = NULL, *imported = NULL;
+		ClusterPiPhysicalAckV1 *ack = NULL;
+		PGAlignedBlock original;
+		uint64 conflicts = cluster_pcm_pi_version_events().retire_not_newer;
+
+		space_version_readback_setup(1, sources, &held, &cut);
+		UT_ASSERT(cluster_bufmgr_readback_pi_storage_v1(&target, &cut, (void *)1, &receipt));
+		UT_ASSERT(cluster_page_data_pi_fact_v1(receipt, &notice_fact));
+		notice_ready = true;
+		writer = sources[0];
+		cluster_node_id = 0;
+		held.version.mutation_token = target.version.mutation_token;
+		held.source = sources[1];
+		space_physical_pi(&held, mismatch ? 0 : 17);
+		memcpy(original.data, pages[1].data, BLCKSZ);
+		resident[0] = false;
+		managed_identity_reads = reads = syncs = 0;
+
+		UT_ASSERT(cluster_page_data_from_notice_v1((void *)1, 0, &imported));
+		UT_ASSERT(!cluster_bufmgr_ack_pi_at_data_v1(imported, NULL, sources, 2, (void *)1, &ack));
+		UT_ASSERT(ack == NULL && resident[1] && pi_discards == 0 && logical_pi_retire_calls == 0);
+		UT_ASSERT(memcmp(original.data, pages[1].data, BLCKSZ) == 0);
+		UT_ASSERT(resident[0] && managed_identity_reads == 1);
+		UT_ASSERT(reads == 0 && syncs == 0 && !directory_io_entered);
+		UT_ASSERT_EQ(cluster_pcm_pi_version_events().retire_not_newer, conflicts);
+		cluster_page_data_receipt_free_v1(&imported);
+
+		/* The next notice must verify the loaded identity and compare the
+		 * two SPACE/1 images before it can acknowledge this holder. */
+		UT_ASSERT(cluster_page_data_from_notice_v1((void *)1, 0, &imported));
+		UT_ASSERT_EQ(cluster_bufmgr_ack_pi_at_data_v1(imported, NULL, sources, 2, (void *)1, &ack), !mismatch);
+		UT_ASSERT_EQ(ack != NULL, !mismatch);
+		UT_ASSERT_EQ(pi_discards, !mismatch);
+		UT_ASSERT_EQ(logical_pi_retire_calls, !mismatch);
+		UT_ASSERT_EQ(resident[1], mismatch);
+		UT_ASSERT(reads == 2 && syncs == 1 && managed_identity_reads == 1);
+		UT_ASSERT_EQ(cluster_pcm_pi_version_events().retire_not_newer - conflicts, mismatch);
+		if (mismatch)
+			UT_ASSERT(memcmp(original.data, pages[1].data, BLCKSZ) == 0);
+		cluster_page_data_pi_ack_free_v1(&ack);
+		cluster_page_data_receipt_free_v1(&imported);
+		cluster_page_data_receipt_free_v1(&receipt);
+		clean();
+	}
+}
+
+static void
 space_writer_notice_checks_the_original_disk_version_before_discard(void)
 {
 	for (int mode = 0; mode < 7; mode++) {
@@ -6418,7 +6471,7 @@ space_writer_notice_checks_the_original_disk_version_before_discard(void)
 		if (mode == 3) bad_bytes = true;
 		if (mode == 4) bad_checksum = true;
 		if (mode == 5) directory_io_end_refused = true;
-		if (mode == 6) resident[0] = false;
+		if (mode == 6) busy[0] = true; /* A busy resident page is not missing. */
 		managed_identity_reads = 0;
 		memcpy(original.data, pages[1].data, BLCKSZ);
 		reads = syncs = 0;
@@ -7182,7 +7235,8 @@ int
 main(void)
 {
 #ifndef PGRAC_TEST_REAL_PI_WRITEBACK
-	UT_PLAN(109);
+	UT_PLAN(110);
+	UT_RUN(space_holder_loads_missing_identity_before_retrying_retirement);
 	UT_RUN(space_writer_notice_checks_the_original_disk_version_before_discard);
 	UT_RUN(space_readback_routes_only_verified_tombstones_to_terminal_proof);
 	UT_RUN(space_unbound_mirror_matches_only_the_certified_live_disk_image);
