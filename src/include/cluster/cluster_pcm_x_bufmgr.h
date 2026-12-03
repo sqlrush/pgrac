@@ -96,12 +96,20 @@ cluster_relation_standard_main(char kind, Oid am)
 		|| kind == RELKIND_SEQUENCE;
 }
 
+/* A grant changes a current descriptor's type while retaining its tag. */
+static inline bool
+cluster_buffer_has_current_layout(uint8 buffer_type)
+{
+	return buffer_type == BUF_TYPE_CURRENT || buffer_type == BUF_TYPE_SCUR
+		|| buffer_type == BUF_TYPE_XCUR;
+}
+
 static inline void
 cluster_buffer_note_relation_locked(BufferDesc *buf, uint32 state, const RelFileLocator *locator,
 								   char kind, Oid am)
 {
 	Assert(state & BM_LOCKED);
-	if ((state & BM_TAG_VALID) && buf->buffer_type == BUF_TYPE_CURRENT
+	if ((state & BM_TAG_VALID) && cluster_buffer_has_current_layout(buf->buffer_type)
 		&& buf->tag.forkNum == MAIN_FORKNUM && BufTagMatchesRelFileLocator(&buf->tag, locator))
 		buf->standard_main_page = cluster_relation_standard_main(kind, am);
 }
@@ -110,7 +118,7 @@ static inline bool
 cluster_buffer_standard_main_locked(BufferDesc *buf, uint32 state, const ClusterPcmOwnSnapshot *prepared)
 {
 	Assert(state & BM_LOCKED);
-	return buf->standard_main_page && buf->buffer_type == BUF_TYPE_CURRENT
+	return buf->standard_main_page && cluster_buffer_has_current_layout(buf->buffer_type)
 		&& (state & (BM_VALID | BM_TAG_VALID)) == (BM_VALID | BM_TAG_VALID)
 		&& BufferTagsEqual(&buf->tag, &prepared->tag)
 		&& buf->tag.forkNum == MAIN_FORKNUM && prepared->generation != 0

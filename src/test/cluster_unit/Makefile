@@ -6104,7 +6104,7 @@ test_cluster_pcm_page_identity.inc: $(top_srcdir)/src/backend/cluster/cluster_pa
 	     END { if (bytes != 1 || identity != 2 || scn != 2 || emit) exit 1 }' $(filter %.c,$^) > $@.tmp
 	mv $@.tmp $@
 
-test_cluster_pcm_own: test_cluster_pcm_own.c unit_test.h \
+test_cluster_pcm_own: test_cluster_pcm_own.c unit_test.h $(top_srcdir)/src/include/cluster/cluster_pcm_x_bufmgr.h \
 		test_cluster_pcm_page_identity.inc \
 		test_cluster_pcm_snapshot_owner.inc test_cluster_pcm_transition_owner.inc \
 		test_cluster_pcm_abort_read_image.inc \
@@ -12223,7 +12223,8 @@ clean-native-local-source:
 TESTS += test_cluster_source_coverage
 all: test_cluster_source_coverage
 test_cluster_source_coverage: test_cluster_source_coverage.c test_cluster_resource_x_pi_replace test_cluster_native_holder_writeback \
-		test_cluster_source_coverage_replace.inc \
+		test_cluster_source_coverage_replace.inc test_cluster_source_coverage_grant.inc \
+		$(top_srcdir)/src/include/cluster/cluster_pcm_x_bufmgr.h \
 		test_cluster_source_coverage_types.inc test_cluster_source_coverage_job.inc \
 		test_cluster_source_coverage_gcs.inc test_cluster_source_coverage_space.inc $(CLUSTER_UNIT_CRYPTOHASH_O) $(top_builddir)/src/common/libpgcommon_srv.a
 	$(CC) $(CFLAGS) $(CPPFLAGS) \
@@ -12235,6 +12236,10 @@ test_cluster_source_coverage: test_cluster_source_coverage.c test_cluster_resour
 		$(CLUSTER_RESOURCE_X_IDENTITY_O) $(CLUSTER_RESOURCE_X_NODE_WIRE_O) $(CLUSTER_PCM_OWN_O) \
 		$(LDFLAGS) $(CLUSTER_UNIT_CRYPTOHASH_O) $(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PORT_LIBS) \
 		$(filter -lcrypto,$(LIBS)) -o $@
+test_cluster_source_coverage_grant.inc: $(top_srcdir)/src/backend/storage/buffer/bufmgr.c Makefile
+	awk '/^(cluster_pcm_own_snapshot_post_state_locked|cluster_pcm_own_snapshot_locked|cluster_pcm_own_finish_grant_reservation|cluster_note_relation_page)\(/ { print prev; emit=1; n++ } \
+	     emit { print } /^}/ { emit=0 } { prev=$$0 } END { if (n != 4) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
 test_cluster_source_coverage_types.inc: $(top_srcdir)/src/backend/cluster/cluster_pi_writeback.c Makefile
 	awk '/^#define WB_RETRY_US/ { emit=1 } /^static WritebackBatch \*wb_batch;/ { emit=0; next } emit { print }' $< > $@.tmp
 	mv $@.tmp $@
@@ -12261,6 +12266,7 @@ test_cluster_source_coverage_gcs.inc: $(top_srcdir)/src/backend/cluster/cluster_
 clean distclean maintainer-clean: clean-source-coverage
 .PHONY: clean-source-coverage
 clean-source-coverage:
+	rm -f test_cluster_source_coverage_grant.inc test_cluster_source_coverage_grant.inc.tmp
 	rm -f test_cluster_source_coverage_space.inc test_cluster_source_coverage_space.inc.tmp
 	rm -f test_cluster_source_coverage test_cluster_source_coverage_replace.inc \
 		test_cluster_source_coverage_replace.inc.tmp test_cluster_source_coverage_types.inc \

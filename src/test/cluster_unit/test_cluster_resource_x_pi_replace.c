@@ -172,7 +172,7 @@ replace_start_phase(ReplaceFixture *f, unsigned phase)
 	memset(f, 0, sizeof(*f));
 	PcmState mode = PCM_STATE_S;
 #ifdef PGRAC_TEST_REAL_SOURCE_COVERAGE
-	if (coverage_space) mode = PCM_STATE_X;
+	if (coverage_space || coverage_holder == PCM_STATE_X) mode = PCM_STATE_X;
 #endif
 	if (!pi_start_target_service_connection(&f->old, true, 2, mode, PCM_STATE_S, 0, 2)) return false;
 	f->request = pi_request(&f->old);
@@ -186,7 +186,7 @@ replace_start_phase(ReplaceFixture *f, unsigned phase)
 	f->block.body.acquire_decision.source_service_generation++;
 	f->block.body.acquire_decision.episode.requester_incarnation = f->block.body.acquire_decision.holders[3].boot_incarnation;
 #ifdef PGRAC_TEST_REAL_SOURCE_COVERAGE
-	if (coverage_space) f->block.body.acquire_decision.episode.requester_incarnation = 103;
+	if (mode == PCM_STATE_X) f->block.body.acquire_decision.episode.requester_incarnation = 103;
 #endif
 	UT_ASSERT(cluster_resource_x_wire_encode(RESOURCE_X_MSG_BLOCK_TO_N, &f->block, bytes, sizeof(bytes), &length, &reject));
 	UT_ASSERT(cluster_resource_x_wire_decode(RESOURCE_X_MSG_BLOCK_TO_N, bytes, length, &f->block, &reject));
@@ -194,6 +194,8 @@ replace_start_phase(ReplaceFixture *f, unsigned phase)
 	f->last = f->old.last; f->last.record_start = 160; f->last.record_end = 200;
 	f->last.version.mutation_token = 90;
 	#ifdef PGRAC_TEST_REAL_SOURCE_COVERAGE
+	if (coverage_holder != PCM_STATE_N)
+		return true; /* The resident handoff compares the same WAL mutation. */
 	if (coverage_space) {
 		f->block.common.target_mode = PCM_STATE_X;
 		f->block.body.acquire_decision.required_holders_bitmap =

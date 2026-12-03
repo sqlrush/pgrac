@@ -1556,6 +1556,7 @@ source_tick_run(const ResourceXAcquisitionRef *ref, const ClusterSemanticAdmissi
  * PCM record handoff, peer samples and semantic admission are seams here. */
 static ResourceXApplyResult capture_handoff_result, capture_domain_result;
 static unsigned capture_handoffs, capture_domain_checks;
+static bool capture_expected_standard_main;
 static bool capture_throw, capture_domain_after_prepare, capture_peer_missing;
 static ResourceXSourceDrainWork capture_work;
 static ResourceXDecodedFrame capture_block;
@@ -1572,6 +1573,7 @@ cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(const ResourceXSource
 	UT_ASSERT_EQ(id, transition_buf->buf_id); UT_ASSERT_EQ(requester, 83); UT_ASSERT_EQ(master, 61);
 	UT_ASSERT_EQ(prepared->flags, PCM_OWN_FLAG_REVOKING);
 	UT_ASSERT_EQ(memcmp(page, transition_page.data, BLCKSZ), 0);
+	UT_ASSERT_EQ(standard_main, capture_expected_standard_main);
 	capture_handoffs++;
 	if (capture_throw) pg_re_throw();
 	if (capture_handoff_result == RESOURCE_X_APPLY_APPLIED) {
@@ -11727,6 +11729,7 @@ capture_fixture(BufferDesc *buf, ClusterPcmOwnEntry *entry)
 {
 	acquire_source_fixture(buf, entry); pg_atomic_write_u32(&entry->flags, 0);
 	capture_handoffs = capture_domain_checks = 0;
+	capture_expected_standard_main = false;
 	capture_throw = capture_domain_after_prepare = capture_peer_missing = false;
 	capture_handoff_result = capture_domain_result = RESOURCE_X_APPLY_APPLIED;
 	memset(&capture_work, 0, sizeof(capture_work)); memset(&capture_block, 0, sizeof(capture_block));
@@ -11754,7 +11757,15 @@ capture_consume(void)
 UT_TEST(test_full_a_s_forward_real_capture_hands_off_before_native_finish)
 {
 	BufferDesc buf; ClusterPcmOwnEntry entry; ClusterPcmOwnEntry *saved = ClusterPcmOwnArray;
+	RelFileLocator locator;
+	uint32 state;
+
 	capture_fixture(&buf, &entry);
+	locator = BufTagGetRelFileLocator(&buf.tag);
+	state = transition_lock_header(&buf);
+	cluster_buffer_note_relation_locked(&buf, state, &locator, RELKIND_RELATION, HEAP_TABLE_AM_OID);
+	UnlockBufHdr(&buf, state);
+	capture_expected_standard_main = true;
 	UT_ASSERT_EQ(capture_consume(), RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT_EQ(capture_handoffs, 1); UT_ASSERT_EQ(capture_domain_checks, 2);
 	UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), PCM_OWN_FLAG_REVOKING);
