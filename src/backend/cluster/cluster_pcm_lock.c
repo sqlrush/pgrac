@@ -1278,6 +1278,10 @@ static bool pcm_resource_x_local_pi_body_decode(const struct GrdEntry *entry,
 	const ClusterPcmResourceXMasterState *state, ClusterPcmLocalPiSnapshotV1 *scope);
 static bool pcm_resource_x_pi_carrier_observe(BufferTag tag,
 	ClusterPcmResourceXPiCarrier *observation, ClusterPcmLocalPiSnapshotV1 *scope);
+static bool pcm_resource_x_pi_carrier_release_ready_locked(struct GrdEntry *entry,
+	ClusterPcmResourceXMasterState *state, const ClusterPcmResourceXPiCarrier *observed);
+static void pcm_resource_x_pi_carrier_release_finish_locked(struct GrdEntry *entry,
+	ClusterPcmResourceXMasterState *state);
 static bool pcm_resource_x_pi_carrier_release_locked(struct GrdEntry *entry,
 	ClusterPcmResourceXMasterState *state, const ClusterPcmResourceXPiCarrier *observed);
 static void pcm_resource_x_read_source_pair_clear(ClusterPcmResourceXMasterState *state);
@@ -13391,7 +13395,7 @@ pcm_pi_data_version_locked(struct GrdEntry *entry, ClusterPcmResourceXMasterStat
 
 bool
 cluster_pcm_local_pi_data_admissible_v1(const ClusterPcmLocalPiSnapshotV1 *local,
-	const ClusterPageDataTargetV1 *disk, bool absence_only)
+	const ClusterPageDataTargetV1 *disk, bool absence_only, uint64 *carrier_revision, bool *older)
 {
 	ClusterPcmLocalPiSnapshotV1 snapshot;
 	ClusterPcmResourceXMasterState *state;
@@ -13402,6 +13406,8 @@ cluster_pcm_local_pi_data_admissible_v1(const ClusterPcmLocalPiSnapshotV1 *local
 	SCN previous = InvalidScn;
 	bool valid;
 
+	if (carrier_revision) *carrier_revision = 0;
+	if (older) *older = false;
 	if (!local || !disk || !cluster_shared_config || cluster_pcm_htab == NULL)
 		return false;
 	InitBufferTag(&tag, &disk->identity.locator, disk->identity.forknum, disk->identity.blockno);
@@ -13425,6 +13431,8 @@ cluster_pcm_local_pi_data_admissible_v1(const ClusterPcmLocalPiSnapshotV1 *local
 		decision = pcm_pi_data_version_locked(ref.entry, state, disk, &previous);
 		valid = decision == PCM_PI_VERSION_NEWER || decision == PCM_PI_VERSION_EQUAL;
 	}
+	if (valid && carrier_revision) *carrier_revision = state->pi_carrier.pi_revision;
+	if (older) *older = decision == PCM_PI_VERSION_OLDER;
 	LWLockRelease(&ref.entry->entry_lock.lock);
 	pcm_entry_ref_release(&ref);
 	if (decision == PCM_PI_VERSION_ORIGIN_CONFLICT && cluster_pcm_pi_trace_hook)
@@ -13436,10 +13444,11 @@ cluster_pcm_local_pi_data_admissible_v1(const ClusterPcmLocalPiSnapshotV1 *local
 }
 
 bool
-cluster_pcm_local_pi_retire_v1(const ClusterPcmLocalPiSnapshotV1 *local,
+cluster_pcm_local_pi_consume_v1(const ClusterPcmLocalPiSnapshotV1 *local,
 							   const ClusterPageDataReceiptV1 *receipt,
 							   const RfPageOnlinePlanV1 *plan, const ClusterWalSourceRef *sources,
-							   uint32 source_count, const ClusterPiPhysicalAckV1 *ack)
+							   uint32 source_count, const ClusterPiPhysicalAckV1 *ack,
+							   const ClusterPiDataConsumption *consumption)
 {
 	ClusterPcmLocalPiSnapshotV1 current;
 	ClusterPcmLocalPiSnapshotV1 carrier_scope;
@@ -13457,6 +13466,8 @@ cluster_pcm_local_pi_retire_v1(const ClusterPcmLocalPiSnapshotV1 *local,
 		|| !cluster_page_data_covers_local_pi_v1(receipt, plan, sources, source_count, local))
 		return false;
 	if (!pcm_resource_x_pi_carrier_observe(local->resource, &carrier, &carrier_scope)
+		|| (consumption && consumption->check_revision
+			&& carrier.pi_revision != consumption->carrier_revision)
 		|| (carrier.pi_refs && !cluster_page_data_covers_local_pi_v1(
 			receipt, plan, sources, source_count, &carrier_scope)))
 		return false;
@@ -13465,10 +13476,18 @@ cluster_pcm_local_pi_retire_v1(const ClusterPcmLocalPiSnapshotV1 *local,
 	previous = local->last.version.mutation_token;
 	if (releasing && !cluster_page_data_receipt_read_v1(receipt, &target))
 		return false;
-	if (!pcm_entry_ref_acquire(&local->resource, false, &ref, &acquired))
-		return acquired == PCM_ENTRY_ACQUIRE_NOT_FOUND && local->binding_generation == 0
-			   && local->revision == 0 && local->first.record_start == 0
-			   && local->last.record_start == 0;
+	if (!pcm_entry_ref_acquire(&local->resource, false, &ref, &acquired)) {
+		if (acquired != PCM_ENTRY_ACQUIRE_NOT_FOUND || local->binding_generation || local->revision
+			|| local->first.record_start || local->last.record_start)
+			return false;
+		if (!consumption || !consumption->commit_discard) return true;
+		/* Exclude a new entry between the absence check and the native commit. */
+		LWLockAcquire(&ClusterPcm->htab_lock.lock, LW_SHARED);
+		result = hash_search(cluster_pcm_htab, &local->resource, HASH_FIND, NULL) == NULL
+			&& consumption->commit_discard(consumption->discard);
+		LWLockRelease(&ClusterPcm->htab_lock.lock);
+		return result;
+	}
 	pcm_entry_lock_exclusive(ref.entry);
 	state = pcm_resource_x_master_state_for_entry(ref.entry);
 	result = pcm_local_pi_snapshot_locked(ref.entry, &current)
@@ -13480,7 +13499,11 @@ cluster_pcm_local_pi_retire_v1(const ClusterPcmLocalPiSnapshotV1 *local,
 		result = decision == PCM_PI_VERSION_NEWER || decision == PCM_PI_VERSION_EQUAL;
 	}
 	if (result)
-		result = pcm_resource_x_pi_carrier_release_locked(ref.entry, state, &carrier);
+		result = pcm_resource_x_pi_carrier_release_ready_locked(ref.entry, state, &carrier);
+	if (result && consumption && consumption->commit_discard)
+		result = consumption->commit_discard(consumption->discard);
+	if (result && carrier.pi_refs)
+		pcm_resource_x_pi_carrier_release_finish_locked(ref.entry, state);
 	if (result)
 		pcm_local_pi_release_locked(ref.entry);
 	LWLockRelease(&ref.entry->entry_lock.lock);
@@ -13498,6 +13521,14 @@ cluster_pcm_local_pi_retire_v1(const ClusterPcmLocalPiSnapshotV1 *local,
 		pcm_pi_version_event("PI_RETIRE_HOLDER", &local->resource, previous,
 			target.version.mutation_token, &pcm_pi_events.retired_holder);
 	return result;
+}
+
+bool
+cluster_pcm_local_pi_retire_v1(const ClusterPcmLocalPiSnapshotV1 *local,
+	const ClusterPageDataReceiptV1 *receipt, const RfPageOnlinePlanV1 *plan,
+	const ClusterWalSourceRef *sources, uint32 count, const ClusterPiPhysicalAckV1 *ack)
+{
+	return cluster_pcm_local_pi_consume_v1(local, receipt, plan, sources, count, ack, NULL);
 }
 
 bool
@@ -28720,15 +28751,20 @@ pcm_resource_x_pi_only_carrier_locked(struct GrdEntry *entry,
 }
 
 static bool
-pcm_resource_x_pi_carrier_release_locked(struct GrdEntry *entry,
+pcm_resource_x_pi_carrier_release_ready_locked(struct GrdEntry *entry,
 	ClusterPcmResourceXMasterState *state, const ClusterPcmResourceXPiCarrier *observed)
 {
 	ClusterPcmResourceXPiCarrier *carrier = &state->pi_carrier;
 
 	if (memcmp(carrier, observed, sizeof(*carrier)) != 0
 		|| !pcm_resource_x_pi_carrier_decode_locked(entry, state, NULL)) return false;
-	if (!carrier->pi_refs) return true;
-	if (!pcm_resource_x_intent_mark_dirty()) return false;
+	return !carrier->pi_refs || pcm_resource_x_intent_mark_dirty();
+}
+static void
+pcm_resource_x_pi_carrier_release_finish_locked(struct GrdEntry *entry,
+	ClusterPcmResourceXMasterState *state)
+{
+	ClusterPcmResourceXPiCarrier *carrier = &state->pi_carrier;
 	if (carrier->foreign_image_revision && carrier->transport_refs
 		&& state->holder_image.kind == RESOURCE_X_WIRE_IMAGE_ENVELOPE) {
 		ResourceXDecodedFrame image;
@@ -28752,6 +28788,14 @@ pcm_resource_x_pi_carrier_release_locked(struct GrdEntry *entry,
 	}
 	if (!carrier->transport_refs) pcm_resource_x_read_source_pair_clear(state);
 	ConditionVariableBroadcast(&entry->wait_cv);
+}
+
+static bool
+pcm_resource_x_pi_carrier_release_locked(struct GrdEntry *entry,
+	ClusterPcmResourceXMasterState *state, const ClusterPcmResourceXPiCarrier *observed)
+{
+	if (!pcm_resource_x_pi_carrier_release_ready_locked(entry, state, observed)) return false;
+	if (state->pi_carrier.pi_refs) pcm_resource_x_pi_carrier_release_finish_locked(entry, state);
 	return true;
 }
 

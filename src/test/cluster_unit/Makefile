@@ -5887,6 +5887,7 @@ test_cluster_pcm_abort_read_image.inc: $(top_srcdir)/src/backend/storage/buffer/
 
 test_cluster_pcm_failed_read_eviction.inc: $(top_srcdir)/src/backend/storage/buffer/bufmgr.c Makefile
 	awk '/^InvalidateBufferCommitLocked\(/ { print "static bool"; emit=1; commit++ } \
+	     /^InvalidateBufferUnmapLocked\(/ { print "static uint32"; emit=1 } \
 	     /^InvalidateBufferCommitTailLocked\(/ { print "static void"; emit=1; tail++ } \
 	     emit { print } /^}/ { emit=0 } \
 	     END { if (commit != 1 || tail != 1 || emit) exit 1 }' $< > $@.tmp
@@ -8906,6 +8907,7 @@ test_cluster_buffer_cr_owner.inc: $(top_srcdir)/src/backend/storage/buffer/bufmg
 	     /^cluster_bufmgr_cr_(publish|copy)_v1\(/ { print "bool"; emit=1; cache++ } \
 	     /^cluster_pcm_own_eviction_commit_locked\(/ { print "static ClusterPcmOwnResult"; emit=1; commit++ } \
 	     /^InvalidateBufferCommitLocked\(/ { print "static bool"; emit=1; drop++ } \
+	     /^InvalidateBufferUnmapLocked\(/ { print "static uint32"; emit=1 } \
 	     /^InvalidateBufferCommitTailLocked\(/ { print "static void"; emit=1; tail++ } \
 	     /^InvalidateVictimBuffer\(/ { print "static bool"; emit=1; victim++ } \
 	     /^GetVictimBuffer\(/ { print "static Buffer"; emit=1; get_victim++ } \

@@ -138,7 +138,8 @@ typedef enum ClusterPiPhysicalResultV1 {
 	CLUSTER_PI_PHYSICAL_REPLACED,
 	CLUSTER_PI_PHYSICAL_DISCARDED,
 	/* Exact DATA covers the clean historical bytes retained under a resident pin. */
-	CLUSTER_PI_PHYSICAL_RETAINED_COVERED
+	CLUSTER_PI_PHYSICAL_RETAINED_COVERED,
+	CLUSTER_PI_PHYSICAL_PREPARED /* Internal DATA observation awaiting joint consumption. */
 } ClusterPiPhysicalResultV1;
 
 /* Local physical consumer only. Drops a strictly unpinned, unfenced PI
@@ -275,13 +276,28 @@ extern PGDLLIMPORT ClusterPiTraceHook cluster_pcm_pi_trace_hook;
 
 /* Read-only check of the sealed PI body before DATA can discard a native
  * buffer. The release owner must still revalidate its snapshot under lock. */
+/* Process-local participants of one DATA consumption. The callback only
+ * commits a previously validated native discard. Failure leaves it intact. */
+typedef struct ClusterPiDataConsumption {
+	uint64 carrier_revision;
+	bool check_revision;
+	bool (*commit_discard)(void *);
+	void *discard;
+} ClusterPiDataConsumption;
+
 extern bool cluster_pcm_local_pi_data_admissible_v1(const ClusterPcmLocalPiSnapshotV1 *local,
-													const ClusterPageDataTargetV1 *disk, bool absence_only);
+													const ClusterPageDataTargetV1 *disk, bool absence_only, uint64 *carrier_revision, bool *older);
 extern bool cluster_pcm_local_pi_retire_v1(const ClusterPcmLocalPiSnapshotV1 *local,
 										   const ClusterPageDataReceiptV1 *receipt,
 										   const RfPageOnlinePlanV1 *plan,
 										   const ClusterWalSourceRef *sources, uint32 source_count,
 										   const ClusterPiPhysicalAckV1 *ack);
+extern bool cluster_pcm_local_pi_consume_v1(const ClusterPcmLocalPiSnapshotV1 *local,
+										   const ClusterPageDataReceiptV1 *receipt,
+										   const RfPageOnlinePlanV1 *plan,
+										   const ClusterWalSourceRef *sources, uint32 source_count,
+										   const ClusterPiPhysicalAckV1 *ack,
+									   const ClusterPiDataConsumption *consumption);
 
 extern bool
 cluster_page_structural_covers_local_pi_v2(const ClusterPageStructuralReceiptV2 *receipt,

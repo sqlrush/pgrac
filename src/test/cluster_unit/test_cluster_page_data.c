@@ -191,7 +191,7 @@ static bool redeclare_scan_test;
 static int redeclare_scope = 1;
 static unsigned redeclare_content_attempts;
 static ClusterPcmLocalPiSnapshotV1 logical_pi;
-static bool logical_pi_raced;
+static bool logical_pi_raced, data_mapping_busy;
 static unsigned logical_pi_retire_calls;
 
 bool
@@ -208,23 +208,26 @@ cluster_pcm_local_pi_snapshot_v1(BufferTag tag, ClusterPcmLocalPiSnapshotV1 *out
 static bool pi_body_version_refused;
 bool
 cluster_pcm_local_pi_data_admissible_v1(const ClusterPcmLocalPiSnapshotV1 *local,
-	const ClusterPageDataTargetV1 *disk, bool absence_only)
+	const ClusterPageDataTargetV1 *disk, bool absence_only, uint64 *revision, bool *older)
 {
+	if (revision) *revision = 7;
+	if (older) *older = false;
 	return !pi_body_version_refused
 		&& (!absence_only || (!local->first.record_start && !local->last.record_start));
 }
 
 bool
-cluster_pcm_local_pi_retire_v1(const ClusterPcmLocalPiSnapshotV1 *local,
+cluster_pcm_local_pi_consume_v1(const ClusterPcmLocalPiSnapshotV1 *local,
 							   const ClusterPageDataReceiptV1 *receipt,
 							   const RfPageOnlinePlanV1 *plan, const ClusterWalSourceRef *sources,
-							   uint32 source_count, const ClusterPiPhysicalAckV1 *ack)
+							   uint32 source_count, const ClusterPiPhysicalAckV1 *ack, const ClusterPiDataConsumption *consumption)
 {
 	int32 node;
 	logical_pi_retire_calls++;
 	return !pi_body_version_refused && !logical_pi_raced && cluster_page_data_pi_ack_read_v1(ack, receipt, &node)
 		   && node == cluster_node_id
-		   && cluster_page_data_covers_local_pi_v1(receipt, plan, sources, source_count, local);
+		   && cluster_page_data_covers_local_pi_v1(receipt, plan, sources, source_count, local)
+		   && (!consumption->commit_discard || consumption->commit_discard(consumption->discard));
 }
 
 bool
@@ -468,6 +471,7 @@ static ClusterPageDataTargetV1 target;
 static ClusterWalSourceRef writer;
 static uint64 ack_writer_epoch = 1, ack_boot = 9;
 static bool ack_writer_ready = true, ack_epoch_race;
+static int data_writer_reads_until_change;
 static bool ack_retired_allowed;
 static unsigned ack_retired_calls;
 static ClusterWalSourceRef ack_retired_source, ack_retired_writer;
@@ -568,6 +572,8 @@ cluster_wal_writer_begin(TimeLineID timeline, ClusterWalWriterToken *out)
 	if (!ack_writer_ready || timeline != writer.timeline)
 		return CLUSTER_CONTROL_ROOT_RECONFIG_WAIT;
 	out->ref = writer;
+	if (data_writer_reads_until_change > 0 && --data_writer_reads_until_change == 0)
+		ack_writer_epoch++;
 	out->epoch = ack_writer_epoch;
 	out->startup_first_lsn = 0;
 	return CLUSTER_CONTROL_ROOT_OK_PRIMARY;
@@ -693,6 +699,8 @@ LWLockAcquire(LWLock *lock, LWLockMode mode)
 bool
 LWLockConditionalAcquire(LWLock *lock, LWLockMode mode)
 {
+	if (lock == &mapping)
+		return !data_mapping_busy && LWLockAcquire(lock, mode);
 	for (int i = 0; i < 2; i++)
 		if (lock == BufferDescriptorGetContentLock(&descriptors[i].bufferdesc)) {
 			if (redeclare_scan_test)
@@ -1047,6 +1055,23 @@ InvalidateBufferCommitLocked(BufferDesc *buf, BufferTag *tag, uint32 hash, LWLoc
 	pi_discards++;
 	return true;
 }
+/* The same native eviction seam as standalone discard, now reached only
+ * after the checked logical owner accepts the original observation. */
+static bool
+cluster_pi_unmap_for_retirement_locked(BufferDesc *buf, BufferTag *tag, uint32 hash,
+	LWLock *partition, uint32 state, uint64 *generation, uint64 *token)
+{
+	bool done = InvalidateBufferCommitLocked(buf, tag, hash, partition, state);
+	*generation = cluster_pcm_own_gen_get(buf->buf_id);
+	*token = cluster_pcm_own_reservation_token_get(buf->buf_id);
+	return done;
+}
+static void
+cluster_pi_finish_native_discard(BufferDesc *buf, const BufferTag *tag, uint64 generation, uint64 token)
+{
+	UT_ASSERT(!resident[buf->buf_id]);
+}
+
 static void
 shared_buffer_write_error_callback(void *arg)
 {
@@ -2869,7 +2894,7 @@ physical_ack_consumes_original_prior_exit_and_full_retained_scope(void)
 static void
 physical_ack_requires_actual_consumption_and_original_boot(void)
 {
-	for (int c = 0; c < 11; c++) {
+	for (int c = 0; c < 13; c++) {
 		ClusterWalSourceRef sources[3], native;
 		ClusterPcmPiStorageCutV1 cut;
 		ClusterPageDataReceiptV1 *receipt = NULL;
@@ -2905,18 +2930,23 @@ physical_ack_requires_actual_consumption_and_original_boot(void)
 		if (c == 9)
 			MyBackendType = B_LMON;
 		if (c == 10)
-			ack_epoch_race = true;
+			logical_pi_raced = true;
+		if (c == 12) data_mapping_busy = true;
+		if (c == 11)
+			data_writer_reads_until_change = 2;
 		UT_ASSERT_EQ(cluster_bufmgr_ack_pi_at_data_v1(receipt, plan, sources, 3, NULL, &ack),
 					 c < 3);
-		UT_ASSERT_EQ(pi_discards, c == 0 || c == 10 ? 1 : 0);
+		UT_ASSERT_EQ(pi_discards, c == 0 ? 1 : 0);
 		if (c < 3) {
 			UT_ASSERT(cluster_page_data_pi_ack_read_v1(ack, receipt, &node));
 			UT_ASSERT_EQ(node, 0);
 		} else
 			UT_ASSERT(ack == NULL);
-		if (c == 10) {
-			/* Failure after discard keeps master responsibility; a retry
-			 * observes actual absence under the new token. */
+		if (c >= 10) {
+			/* The original descriptor and its WAL survive final refusal. */
+			UT_ASSERT(resident[1]);
+			UT_ASSERT_EQ(descriptors[1].bufferdesc.buffer_type, BUF_TYPE_PI);
+			logical_pi_raced = data_mapping_busy = false;
 			UT_ASSERT(cluster_bufmgr_ack_pi_at_data_v1(receipt, plan, sources, 3, NULL, &ack));
 			UT_ASSERT(cluster_page_data_pi_ack_read_v1(ack, receipt, &node));
 			UT_ASSERT_EQ(pi_discards, 1);

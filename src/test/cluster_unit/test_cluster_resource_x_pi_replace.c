@@ -1389,6 +1389,40 @@ UT_TEST(test_equal_reader_requires_canonical_content_and_original_mutation)
 /* A settled holder can serve two readers without an intervening writer.
  * Use the original page and exact WAL binding for the second reader, then
  * offer that same version through the DATA receipt provider seam. */
+UT_TEST(test_durable_notice_cannot_retire_a_superseding_carrier)
+{
+	ReplaceFixture f;
+	ClusterPageDataTargetV1 disk = {0};
+	ClusterPcmLocalPiSnapshotV1 local;
+	ResourceXSourceDrainWork work;
+	ClusterPiDataConsumption pending = {.check_revision = true};
+	int refs;
+
+	if (!replace_start(&f, true)) { UT_ASSERT(false); return; }
+	disk.identity = f.old.last.identity;
+	disk.database_incarnation = f.old.last.source.claim.database_incarnation;
+	disk.version = f.old.last.version;
+	disk.version.mutation_token = 100;
+	UT_ASSERT(cluster_pcm_local_pi_snapshot_v1(f.prepared.tag, &local));
+	UT_ASSERT(cluster_pcm_local_pi_data_admissible_v1(&local, &disk, false, &pending.carrier_revision, NULL));
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_forward_exact(&f.block, 2, 87, 61),
+		RESOURCE_X_APPLY_APPLIED);
+	if (!replace_claim(&work)) { UT_ASSERT(false); replace_end(&f); return; }
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(&work, 7,
+		&f.prepared, f.page.data, &f.last, 83, 61), RESOURCE_X_APPLY_APPLIED);
+	refs = replace_references;
+	local_pi_covered = pi_receipt_valid = true;
+	pi_ack_available = 1; pi_ack_imported = 0;
+	memset(&pi_receipt_cut, 0, sizeof(pi_receipt_cut)); pi_ack_cut = pi_receipt_cut;
+	pi_disk_token = disk.version.mutation_token;
+	UT_ASSERT(!cluster_pcm_local_pi_consume_v1(&local, (const void *)&pi_receipt_fixture,
+		NULL, NULL, 0, pi_acks[0], &pending));
+	UT_ASSERT_EQ(f.old.source.m.state->pi_carrier.pi_refs, 1);
+	UT_ASSERT_EQ(replace_references, refs);
+	pi_disk_token = 0;
+	replace_end(&f);
+}
+
 UT_TEST(test_equal_reader_keeps_pi_until_equal_durable_notice)
 {
 	ReplaceFixture f;
@@ -1438,7 +1472,8 @@ UT_TEST(test_equal_reader_keeps_pi_until_equal_durable_notice)
 int
 main(void)
 {
-	UT_PLAN(34);
+	UT_PLAN(35);
+	UT_RUN(test_durable_notice_cannot_retire_a_superseding_carrier);
 	UT_RUN(test_equal_reader_requires_canonical_content_and_original_mutation);
 	UT_RUN(test_resident_handoff_checks_layout_independently_of_disk_checksum);
 	UT_RUN(test_equal_reader_keeps_pi_until_equal_durable_notice);

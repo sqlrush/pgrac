@@ -9308,17 +9308,12 @@ InvalidateBufferCommitLocked(BufferDesc *buf, BufferTag *oldTag, uint32 oldHash,
  * The latter passes N/false because its master-visible release is driven by
  * the queue protocol, not the cache-eviction wire.
  */
-static void
-InvalidateBufferCommitTailLocked(BufferDesc *buf, BufferTag *oldTag, uint32 oldHash,
-								 LWLock *oldPartitionLock, uint32 buf_state,
-								 uint8 old_pcm_mode, bool release_pcm_holder)
+/* The caller has committed the ownership tuple and still holds both locks. */
+static uint32
+InvalidateBufferUnmapLocked(BufferDesc *buf, BufferTag *oldTag, uint32 oldHash,
+							LWLock *oldPartitionLock, uint32 buf_state)
 {
-	uint32		oldFlags;
-#ifdef USE_PGRAC_CLUSTER
-	uint64 generation = cluster_pcm_own_gen_get(buf->buf_id);
-	uint64 token = cluster_pcm_own_reservation_token_get(buf->buf_id);
-#endif
-
+	uint32 oldFlags;
 	/*
 	 * Clear out the buffer's tag and flags.  We must do this to ensure that
 	 * linear scans of the buffer array don't think the buffer is valid.
@@ -9351,8 +9346,22 @@ InvalidateBufferCommitTailLocked(BufferDesc *buf, BufferTag *oldTag, uint32 oldH
 	 * Done with mapping lock.
 	 */
 	LWLockRelease(oldPartitionLock);
-#ifdef USE_PGRAC_CLUSTER
+	return oldFlags;
+}
 
+static void
+InvalidateBufferCommitTailLocked(BufferDesc *buf, BufferTag *oldTag, uint32 oldHash,
+								 LWLock *oldPartitionLock, uint32 buf_state,
+								 uint8 old_pcm_mode, bool release_pcm_holder)
+{
+	uint32		oldFlags;
+#ifdef USE_PGRAC_CLUSTER
+	uint64 generation = cluster_pcm_own_gen_get(buf->buf_id);
+	uint64 token = cluster_pcm_own_reservation_token_get(buf->buf_id);
+#endif
+
+	oldFlags = InvalidateBufferUnmapLocked(buf, oldTag, oldHash, oldPartitionLock, buf_state);
+#ifdef USE_PGRAC_CLUSTER
 	/*
 	 * The descriptor tag is intentionally already cleared.  Releasing by the
 	 * immutable capture avoids the old temporary tag restoration race.  On a
@@ -9386,6 +9395,38 @@ InvalidateBufferCommitTailLocked(BufferDesc *buf, BufferTag *oldTag, uint32 oldH
 	 */
 	StrategyFreeBuffer(buf);
 }
+
+#ifdef USE_PGRAC_CLUSTER
+/* N/PI has no current holder to release. Delay its GRD cleanup until the
+ * retirement owner drops entry-X; the buffer stays off the freelist. */
+static bool
+cluster_pi_unmap_for_retirement_locked(BufferDesc *buf, BufferTag *tag, uint32 hash,
+	LWLock *partition, uint32 state, uint64 *generation, uint64 *token)
+{
+	ClusterPcmOwnEvictionCapture capture;
+	uint64 observed_generation;
+	uint32 observed_flags;
+	cluster_pcm_own_eviction_capture_locked(buf, &capture);
+	if (cluster_pcm_own_eviction_commit_locked(buf, &capture, &observed_generation,
+			&observed_flags) != CLUSTER_PCM_OWN_OK) {
+		UnlockBufHdr(buf, state);
+		LWLockRelease(partition);
+		return false;
+	}
+	*generation = cluster_pcm_own_gen_get(buf->buf_id);
+	*token = cluster_pcm_own_reservation_token_get(buf->buf_id);
+	InvalidateBufferUnmapLocked(buf, tag, hash, partition, state);
+	return true;
+}
+
+static void
+cluster_pi_finish_native_discard(BufferDesc *buf, const BufferTag *tag, uint64 generation, uint64 token)
+{
+	if (cluster_pcm_is_active() && cluster_pcm_x_buffer_tag_tracked(tag, cluster_shared_catalog))
+		cluster_pcm_lock_retire_evicted_s(tag, buf->buf_id, PCM_STATE_N, generation, token);
+	StrategyFreeBuffer(buf);
+}
+#endif
 
 /*
  * InvalidateBufferTry -- bounded, non-waiting variant of InvalidateBuffer
@@ -16780,10 +16821,59 @@ cluster_pi_data_clean_mirror(const ClusterPageDataReceiptV1 *receipt,
 	return memcmp(canonical.data, page, BLCKSZ) == 0;
 }
 
+typedef struct ClusterPiNativeDiscard {
+	BufferTag tag;
+	BufferDesc *buf;
+	uint64 generation;
+	uint64 token;
+	bool released_mirror;
+	ClusterPageWalBindingV1 wal;
+} ClusterPiNativeDiscard;
+
+/* Called under the original directory authority. Never wait for the mapping
+ * here: a competing native owner can finish and the next notice can retry. */
+static bool
+cluster_pi_commit_native_discard(void *arg)
+{
+	ClusterPiNativeDiscard *pending = arg;
+	BufferDesc *buf = pending->buf;
+	uint32 hash = BufTableHashCode(&pending->tag);
+	LWLock *partition = BufMappingPartitionLock(hash);
+	ClusterPageWalBindingV1 wal;
+	uint32 state;
+
+	if (!LWLockConditionalAcquire(partition, LW_EXCLUSIVE)) return false;
+	if (BufTableLookup(&pending->tag, hash) != buf->buf_id) {
+		LWLockRelease(partition);
+		return false;
+	}
+	state = LockBufHdr(buf);
+	if (!BufferTagsEqual(&buf->tag, &pending->tag)
+		|| cluster_pcm_own_gen_get(buf->buf_id) != pending->generation
+		|| cluster_pcm_own_reservation_token_get(buf->buf_id) != pending->token
+		|| buf->pcm_state != PCM_STATE_N || buf->buffer_type != BUF_TYPE_PI
+		|| !cluster_pi_physical_unfenced_locked(buf, state)
+		|| (pending->released_mirror
+			? (!cluster_bufmgr_pcm_x_retained_image_locked(buf, state)
+				|| cluster_bufmgr_pcm_x_retained_image_reuse_blocked_locked(buf, state))
+			: (!cluster_page_wal_pi_snapshot_locked_v1(buf, &wal)
+				|| memcmp(&wal, &pending->wal, sizeof(wal)) != 0)))
+		goto retry;
+
+	return cluster_pi_unmap_for_retirement_locked(buf, &pending->tag, hash, partition,
+		state, &pending->generation, &pending->token);
+
+retry:
+	UnlockBufHdr(buf, state);
+	LWLockRelease(partition);
+	return false;
+}
+
 static ClusterPiPhysicalResultV1
 cluster_pi_observe_or_discard(const ClusterPageDataReceiptV1 *receipt,
 									 const RfPageOnlinePlanV1 *plan,
-									 const ClusterWalSourceRef *sources, uint32 source_count, bool absence_only)
+									 const ClusterWalSourceRef *sources, uint32 source_count, bool absence_only,
+									 ClusterPiNativeDiscard *pending)
 {
 	ClusterPageDataTargetV1 target;
 	ClusterPcmPiWriteCutV1 x_cut = {0};
@@ -16870,12 +16960,22 @@ cluster_pi_observe_or_discard(const ClusterPageDataReceiptV1 *receipt,
 	released_mirror = valid && cluster_bufmgr_pcm_x_retained_image_locked(buf, state)
 		&& !cluster_bufmgr_pcm_x_retained_image_reuse_blocked_locked(buf, state);
 	valid = valid && (released_mirror || cluster_page_wal_pi_snapshot_locked_v1(buf, &pi));
+	if (valid && pending) {
+		pending->buf = buf;
+		pending->tag = tag;
+		pending->generation = generation;
+		pending->token = cluster_pcm_own_reservation_token_get(id);
+		pending->released_mirror = released_mirror;
+		if (!released_mirror) pending->wal = pi;
+	}
 	UnlockBufHdr(buf, state);
 	LWLockRelease(partition);
 	if (!valid || (released_mirror
 		? !cluster_page_data_covers_missing_pi(receipt, plan, sources, source_count)
 		: !cluster_page_data_covers_pi(receipt, plan, sources, source_count, &pi)))
 		return result;
+
+	if (pending) return CLUSTER_PI_PHYSICAL_PREPARED;
 
 	/* The ordinary InvalidateBuffer wrapper drops the header while taking
 	 * mapping-X. Use its existing commit owner under the final exact locks
@@ -16909,7 +17009,7 @@ cluster_bufmgr_discard_pi_at_data_v1(const ClusterPageDataReceiptV1 *receipt,
 									 const RfPageOnlinePlanV1 *plan,
 									 const ClusterWalSourceRef *sources, uint32 source_count)
 {
-	return cluster_pi_observe_or_discard(receipt, plan, sources, source_count, false);
+	return cluster_pi_observe_or_discard(receipt, plan, sources, source_count, false, NULL);
 }
 
 static bool
@@ -17136,6 +17236,8 @@ cluster_bufmgr_ack_pi_at_data_v1(const ClusterPageDataReceiptV1 *receipt,
 	ClusterPcmPiWriteCutV1 x_cut;
 	ClusterPcmPiStorageCutV1 storage_cut;
 	ClusterPcmLocalPiSnapshotV1 local;
+	ClusterPiDataConsumption consumption = {0};
+	ClusterPiNativeDiscard pending = {0};
 	BufferTag tag;
 	ClusterPiPhysicalAckV1 *ack;
 	ClusterPiPhysicalResultV1 result;
@@ -17180,13 +17282,15 @@ cluster_bufmgr_ack_pi_at_data_v1(const ClusterPageDataReceiptV1 *receipt,
 		return false;
 	InitBufferTag(&tag, &receipt->target.identity.locator, receipt->target.identity.forknum,
 				  receipt->target.identity.blockno);
+	consumption.check_revision = cluster_pi_ordinary_version_fork(tag.forkNum);
 	if (!cluster_pcm_local_pi_snapshot_v1(tag, &local)
 		|| !cluster_page_data_covers_local_pi_v1(receipt, plan, sources, source_count, &local)
-		|| (cluster_pi_ordinary_version_fork(tag.forkNum) && !cluster_pcm_local_pi_data_admissible_v1(&local, &receipt->target, absence_only)))
+		|| (consumption.check_revision && !cluster_pcm_local_pi_data_admissible_v1(&local,
+			&receipt->target, absence_only, &consumption.carrier_revision, NULL)))
 		return false;
-	result = cluster_pi_observe_or_discard(receipt, plan, sources, source_count, absence_only);
+	result = cluster_pi_observe_or_discard(receipt, plan, sources, source_count, absence_only, &pending);
 	if ((result != CLUSTER_PI_PHYSICAL_ABSENT && result != CLUSTER_PI_PHYSICAL_REPLACED
-		 && result != CLUSTER_PI_PHYSICAL_DISCARDED && result != CLUSTER_PI_PHYSICAL_RETAINED_COVERED)
+		 && result != CLUSTER_PI_PHYSICAL_PREPARED && result != CLUSTER_PI_PHYSICAL_RETAINED_COVERED)
 		|| !cluster_pi_ack_local_writer(&after) || memcmp(&writer, &after, sizeof(writer)) != 0)
 		return false;
 	ack = palloc0(sizeof(*ack));
@@ -17196,11 +17300,17 @@ cluster_bufmgr_ack_pi_at_data_v1(const ClusterPageDataReceiptV1 *receipt,
 	ack->owner = CurrentResourceOwner;
 	ack->pid = getpid();
 	ack->node = cluster_node_id;
-	if (!(absence_only ? cluster_pcm_local_pi_data_admissible_v1(&local, &receipt->target, true)
-					   : cluster_pcm_local_pi_retire_v1(&local, receipt, plan, sources, source_count, ack))) {
+	if (result == CLUSTER_PI_PHYSICAL_PREPARED) {
+		consumption.commit_discard = cluster_pi_commit_native_discard;
+		consumption.discard = &pending;
+	}
+	if (!(absence_only ? cluster_pcm_local_pi_data_admissible_v1(&local, &receipt->target, true, NULL, NULL)
+					   : cluster_pcm_local_pi_consume_v1(&local, receipt, plan, sources, source_count, ack, &consumption))) {
 		cluster_page_data_pi_ack_free_v1(&ack);
 		return false;
 	}
+	if (consumption.commit_discard)
+		cluster_pi_finish_native_discard(pending.buf, &tag, pending.generation, pending.token);
 	/* The physical writer and WAL origin can be different nodes. Do not
 	 * infer a floor change here; only a later ROOT publication proves it. */
 	if (cluster_trace_tx_identity && !absence_only && plan == NULL
