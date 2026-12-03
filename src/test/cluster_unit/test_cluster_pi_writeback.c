@@ -1449,6 +1449,53 @@ UT_TEST(writeback_never_acknowledges_missing_ancestry_or_busy_physical_pi)
 	}
 }
 
+UT_TEST(writeback_stale_master_cannot_pin_the_completed_reply)
+{
+	for (int version = 1; version <= 2; version++) {
+		for (int change = 0; change < 3; change++) {
+			const char *reason;
+			ClusterPageDataReceiptV1 *data = wb_setup();
+			ClusterPiWritebackJobV1 *job;
+
+			if (version == 2)
+				wb_local_caps = wb_peer_caps = PGRAC_IC_HELLO_CAP_PI_STRUCTURAL_V2;
+			job = wb_start(data);
+			physical_pi_from_source(&wb_sources[1], 6);
+			wb_deliver(0, 1, wb_wire, wb_length);
+			wb_select(1, B_BG_WRITER);
+			UT_ASSERT(cluster_pi_writeback_bgwriter_tick_v1());
+			UT_ASSERT_EQ(pi_discards, 1);
+			UT_ASSERT_EQ(wb_shared->inbound_version, version);
+			UT_ASSERT_EQ(wb_shared->inbound_state, WB_REPLIED);
+			UT_ASSERT(wb_shared->reply_pending);
+
+			wb_stop = true;
+			cluster_pi_writeback_bgwriter_quiesced_v1();
+			wb_select(1, B_LMON);
+			if (change == 0) wb_epoch++;
+			if (change == 1) wb_boots[0]++;
+			if (change == 2) wb_route = 2;
+			wb_membership_generation++; /* changing view proves no successor */
+			cluster_pi_writeback_lmon_tick_v1();
+			UT_ASSERT(wb_shared->reply_pending);
+			wb_membership_generation++;
+			wb_now += WB_RETRY_US;
+			cluster_pi_writeback_lmon_tick_v1();
+			UT_ASSERT_EQ(wb_sends, 1);
+			UT_ASSERT_EQ(wb_shared->inbound_state, WB_EMPTY);
+			UT_ASSERT(!wb_shared->reply_pending && !wb_shared->physical_started);
+			UT_ASSERT_EQ(cluster_pi_writeback_normal_stop_poll_v1(&reason), CLUSTER_NORMAL_STOP_READY);
+			UT_ASSERT_EQ(pi_discards, 1);
+			UT_ASSERT_EQ(wb_master_completions, 0);
+			wb_select(0, B_CHECKPOINTER);
+			cluster_pi_writeback_release_v1(&job);
+			cluster_page_data_receipt_free_v1(&data);
+			rf_page_online_plan_destroy_v1(&wb_page_plan);
+			clean();
+		}
+	}
+}
+
 UT_TEST(writeback_reply_is_retired_and_retries_only_transport_refusal)
 {
 	ClusterPageDataReceiptV1 *data = wb_setup();
@@ -3029,10 +3076,10 @@ UT_TEST(writeback_stop_entered_io_retries_and_sends_bound_reply)
   UT_ASSERT_EQ(wb_shared->inbound_state,WB_REPLIED);
   UT_ASSERT(wb_shared->reply_pending);
   wb_select(1,B_LMON);
-  wb_boots[0]++;
+  wb_quorum=false;
   cluster_pi_writeback_lmon_tick_v1();
   UT_ASSERT(wb_shared->reply_pending);
-  wb_boots[0]--;
+  wb_quorum=true;
   wb_now+=WB_RETRY_US;
   cluster_pi_writeback_lmon_tick_v1();
   UT_ASSERT(!wb_shared->reply_pending);
@@ -3173,7 +3220,7 @@ int
 main(void)
 {
 	printf("# sizeof_WritebackShared=%zu\n", sizeof(WritebackShared));
-	UT_PLAN(101);
+	UT_PLAN(102);
 	UT_RUN(retained_bgwriter_stops_ordinary_snapshot_wal_before_service_seal);
 	UT_RUN(retained_bgwriter_cancels_only_original_rebuild_input_scope_on_stop);
 	UT_RUN(writeback_original_bg_flush_stops_before_quiescence_is_reported);
@@ -3243,6 +3290,7 @@ main(void)
 	UT_RUN(writeback_wait_keeps_one_scope_and_stop_cancels_actual_owner);
 	UT_RUN(writeback_never_acknowledges_missing_ancestry_or_busy_physical_pi);
 	UT_RUN(writeback_reply_is_retired_and_retries_only_transport_refusal);
+	UT_RUN(writeback_stale_master_cannot_pin_the_completed_reply);
 	UT_RUN(checkpointer_partial_registry_scan_keeps_original_owner_active);
 	UT_RUN(checkpointer_nonempty_round_hint_is_consumed_at_wrap);
 	UT_RUN(checkpointer_scan_hint_cannot_outlive_gate_or_owner);

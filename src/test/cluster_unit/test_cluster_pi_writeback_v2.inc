@@ -1418,7 +1418,7 @@ UT_TEST(writeback_v2_reply_rechecks_identity_after_physical_completion)
 			wb_shared->reply_v2.facts[0].proof.data.storage_cut.authority.transition_count++;
 		cluster_pi_writeback_lmon_tick_v1();
 		UT_ASSERT_EQ(wb_sends | wb_master_completions, 0);
-		UT_ASSERT(wb_shared->reply_pending);
+		UT_ASSERT_EQ(wb_shared->reply_pending, fault == 0 || fault == 3);
 		UT_ASSERT(!wb_inputs_pinned[1]);
 		wb_select(0, B_CHECKPOINTER);
 		cluster_page_data_receipt_free_v1(&receipt);

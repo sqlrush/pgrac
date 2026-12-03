@@ -3200,6 +3200,72 @@ done:
 	return true;
 }
 
+/* A transport refusal or incomplete membership view is retryable. Only a
+ * positively observed successor can finish the old, already processed reply. */
+static bool
+wb_lmon_retire_stale_reply(uint64 revision, const ClusterPiWritebackMessageV1 *v1,
+						  const ClusterPiWritebackMessageV2 *v2)
+{
+	static uint64 retired;
+	uint32 count = v1 ? v1->count : v2->count;
+	uint64 epoch = v1 ? v1->epoch : v2->epoch;
+	const ClusterWalSourceRef *peer = v1 ? &v1->peer : &v2->peer;
+	uint64 generation = cluster_membership_cut_generation();
+	uint64 current = cluster_epoch_get_current();
+	bool removed = false;
+
+	if (!count || count > CLUSTER_PI_WRITEBACK_MAX || !current || current < epoch
+		|| !cluster_qvotec_in_quorum() || cluster_reconfig_has_pending_prebump_stage()
+		|| !cluster_membership_cut_generation_current(generation))
+		return false;
+	for (uint32 i = 0; i < count; i++) {
+		const ClusterPiDataFactV1 *page = v1 ? &v1->facts[i] : wb_v2_page(&v2->facts[i]);
+		bool offer = v2 && v2->facts[i].kind == CLUSTER_PI_WRITEBACK_STRUCTURE_OFFER_V2;
+		int32 owner, successor;
+		uint64 old_boot, boot, self;
+
+		if (page == NULL)
+			return false;
+		owner = offer ? v2->facts[i].proof.structural.ko.origin_node : wb_master(page);
+		old_boot = offer ? v2->facts[i].proof.structural.ko.origin_boot : wb_master_boot(page);
+		boot = cluster_membership_get_last_admitted_incarnation(owner);
+		self = cluster_qvotec_get_self_incarnation();
+		successor = offer ? owner : cluster_gcs_lookup_master(*wb_tag(page));
+		if (current == epoch && !(boot && boot != old_boot)
+			&& !(self && self != peer->claim.identity.origin_owner_incarnation)
+			&& !(successor >= 0 && successor != owner
+				 && cluster_membership_get_state(successor) == CLUSTER_MEMBER_MEMBER))
+			continue;
+		if (!cluster_membership_cut_generation_current(generation)
+			|| cluster_epoch_get_current() != current || cluster_reconfig_has_pending_prebump_stage())
+			return false;
+
+		SpinLockAcquire(&wb_shared->lock);
+		if (wb_shared->inbound_revision == revision && wb_shared->inbound_version == (v1 ? 1 : 2)
+			&& wb_shared->inbound_state == WB_REPLIED && wb_shared->reply_pending
+			&& wb_shared->inbound_pid == 0) {
+			wb_shared->inbound_state = WB_EMPTY;
+			wb_shared->reply_pending = false;
+			wb_shared->physical_started = false;
+			removed = true;
+		}
+		SpinLockRelease(&wb_shared->lock);
+		if (removed) {
+			const BufferTag *tag = wb_tag(page);
+			if (retired < UINT64_MAX) retired++;
+			if (cluster_trace_tx_identity)
+				elog(LOG, "PI event=STALE_REPLY_RETIRED tag=%u/%u/%u/%d/%u revision=" UINT64_FORMAT
+					 " master=%d current_master=%d epoch=" UINT64_FORMAT " current_epoch=" UINT64_FORMAT
+					 " master_boot=" UINT64_FORMAT " observed_boot=" UINT64_FORMAT " count=" UINT64_FORMAT,
+					 tag->spcOid, tag->dbOid, tag->relNumber, tag->forkNum, tag->blockNum, revision,
+					 owner, successor, epoch, current, old_boot, boot, retired);
+			cluster_pcm_lock_resource_x_source_drain_content_released();
+		}
+		return removed;
+	}
+	return false;
+}
+
 static void
 wb_lmon_reply_v2(uint64 revision, const ClusterPiWritebackMessageV2 *request,
 				 const ClusterPiWritebackMessageV2 *reply)
@@ -3294,6 +3360,10 @@ cluster_pi_writeback_lmon_tick_v1(void)
 		&& cluster_pi_writeback_encode_v1(&request, bytes, sizeof(bytes), &length))
 		(void)cluster_ic_send_envelope(PGRAC_IC_MSG_PI_WRITEBACK,
 									   request.peer.claim.identity.origin_node_id, bytes, length);
+	if (replied && (inbound_version == 1 || inbound_version == 2)
+		&& wb_lmon_retire_stale_reply(inbound_revision, inbound_version == 1 ? &inbound : NULL,
+									 inbound_version == 2 ? &inbound_v2 : NULL))
+		replied = false;
 	if (replied && inbound_version == 2)
 		wb_lmon_reply_v2(inbound_revision, &inbound_v2, &reply_v2);
 	if (replied && inbound_version == 1 && wb_current(&inbound, false)
