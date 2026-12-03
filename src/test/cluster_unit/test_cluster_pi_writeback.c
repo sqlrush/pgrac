@@ -1655,6 +1655,32 @@ UT_TEST(checkpointer_scan_hint_cannot_outlive_gate_or_owner)
 	}
 }
 
+UT_TEST(readback_loads_missing_space_identity_and_rechecks_the_cut)
+{
+	ClusterPageDataReceiptV1 *control = wb_setup(), *receipt = NULL;
+	ClusterWalInputsV1 *inputs = NULL;
+
+	UT_ASSERT_EQ(cluster_wal_inputs_begin_v1(target.identity.storage_uuid,
+		target.identity.system_identifier, &inputs), CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+	resident[0] = false;
+	managed_identity_reads = reads = syncs = 0;
+	UT_ASSERT(!cluster_bufmgr_readback_pi_storage_v1(&target, &wb_storage_cut, inputs, &receipt));
+	UT_ASSERT_EQ(managed_identity_reads, 1);
+	UT_ASSERT(!receipt && reads == 0 && syncs == 0);
+	storage_cut_current = false;
+	UT_ASSERT(!cluster_bufmgr_readback_pi_storage_v1(&target, &wb_storage_cut, inputs, &receipt));
+	storage_cut_current = true;
+	UT_ASSERT(cluster_bufmgr_readback_pi_storage_v1(&target, &wb_storage_cut, inputs, &receipt));
+	UT_ASSERT_EQ(reads, 2);
+	UT_ASSERT_EQ(syncs, 1);
+	UT_ASSERT_EQ(managed_identity_reads, 1);
+	cluster_wal_inputs_release_v1(&inputs);
+	cluster_page_data_receipt_free_v1(&receipt);
+	cluster_page_data_receipt_free_v1(&control);
+	rf_page_online_plan_destroy_v1(&wb_page_plan);
+	clean();
+}
+
 UT_TEST(readback_uses_the_held_input_scope_and_survives_a_wal_origin_restart)
 {
 	ClusterPageDataReceiptV1 *control = wb_setup(), *receipt = NULL;
@@ -3296,6 +3322,7 @@ main(void)
 	UT_RUN(checkpointer_scan_hint_cannot_outlive_gate_or_owner);
 	UT_RUN(checkpointer_batch_reaches_actual_local_and_remote_physical_owners);
 	UT_RUN(readback_without_mutation_binding_retires_three_physical_holders);
+	UT_RUN(readback_loads_missing_space_identity_and_rechecks_the_cut);
 	UT_RUN(readback_uses_the_held_input_scope_and_survives_a_wal_origin_restart);
 	UT_RUN(readback_refuses_unfinished_recovery_and_changed_disk_or_master_cut);
 	UT_RUN(readback_rejects_mixed_shapes_in_both_wire_versions);

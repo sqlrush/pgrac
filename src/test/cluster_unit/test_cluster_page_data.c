@@ -105,6 +105,18 @@ static bool locks[2], resident[2], busy[2], selected, sf_blocked, bad_checksum, 
 /* The actual KO exclusion/marker race is covered by test_cluster_ko_drop_io.
  * This boundary checks the CP caller's range and final cleanup ordering. */
 static bool directory_io_denied, directory_io_entered;
+static unsigned managed_identity_reads;
+
+bool
+cluster_space_relation_read_identity(RelFileLocator locator, ClusterSpaceIdentity *out)
+{
+	UT_ASSERT(RelFileLocatorEquals(locator, BufTagGetRelFileLocator(&descriptors[0].bufferdesc.tag)));
+	UT_ASSERT(directory_io_entered && !locks[0] && pins[0] == 0);
+	managed_identity_reads++;
+	resident[0] = true;
+	memset(out, 0, sizeof(*out));
+	return true;
+}
 static bool require_data_io_scope;
 static unsigned directory_io_begins, directory_io_ends;
 static RelFileLocator directory_io_locator;

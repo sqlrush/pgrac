@@ -14464,7 +14464,7 @@ cluster_page_data_holder_ready(BufferDesc *buf, const BufferTag *tag, bool data,
 }
 
 static BufferDesc *
-cluster_page_data_try_hold(BufferTag tag, bool data, ClusterPcmOwnSnapshot *snapshot)
+cluster_page_data_try_hold(BufferTag tag, bool data, ClusterPcmOwnSnapshot *snapshot, bool *missing)
 {
 	uint32 hash = BufTableHashCode(&tag);
 	LWLock *partition = BufMappingPartitionLock(hash);
@@ -14472,9 +14472,13 @@ cluster_page_data_try_hold(BufferTag tag, bool data, ClusterPcmOwnSnapshot *snap
 	uint32 state;
 	int id;
 
+	if (missing != NULL)
+		*missing = false;
 	LWLockAcquire(partition, LW_SHARED);
 	id = BufTableLookup(&tag, hash);
 	if (id < 0) {
+		if (missing != NULL)
+			*missing = true;
 		LWLockRelease(partition);
 		return NULL;
 	}
@@ -14603,7 +14607,7 @@ cluster_bufmgr_write_page_data_internal(const ClusterPageDataTargetV1 *target,
 				uint16 stored_checksum;
 				int page_origin;
 
-				space = cluster_page_data_try_hold(space_tag, identity_target, &space_owner);
+				space = cluster_page_data_try_hold(space_tag, identity_target, &space_owner, NULL);
 				if (space == NULL
 					|| !cluster_space_identity_page_decode(BufHdrGetBlock(space), BLCKSZ, SPACE_FORKNUM,
 														   0, &key, &space_identity, &space_token)
@@ -14616,7 +14620,7 @@ cluster_bufmgr_write_page_data_internal(const ClusterPageDataTargetV1 *target,
 					data = space;
 					data_owner = space_owner;
 				} else
-					data = cluster_page_data_try_hold(data_tag, true, &data_owner);
+					data = cluster_page_data_try_hold(data_tag, true, &data_owner, NULL);
 				data_locked = data != NULL;
 				if (data == NULL
 					|| (cut != NULL
@@ -16008,7 +16012,15 @@ cluster_bufmgr_observe_pi_storage_internal(const ClusterPageDataTargetV1 *target
 				/* The resident path keeps its original identity-S proof. Only
 				 * its unavailable-buffer case can use an exact DROP capture. */
 				if (!typed || target->identity.blockno != 0) {
-					space = cluster_page_data_try_hold(space_tag, false, &space_owner);
+					bool missing;
+
+					space = cluster_page_data_try_hold(space_tag, false, &space_owner, &missing);
+					if (missing && readback_inputs != NULL) {
+						/* Warm SPACE/0 under DROP exclusion. A later pass takes
+						 * a fresh cut and verifies identity under its content lock. */
+						(void) cluster_space_relation_read_identity(key.locator, &identity);
+						break;
+					}
 					if (space == NULL && !typed && fabric != NULL
 						&& cluster_ko_pi_storage_identity_v3(&key,
 							target->version.segment_incarnation, &io, &ko_identity)) {
@@ -16689,7 +16701,7 @@ cluster_pi_data_disk_mirror(const ClusterPageDataReceiptV1 *receipt, char page[B
 		ClusterSpaceIdentity identity;
 		uint64 token;
 
-		space = cluster_page_data_try_hold(space_tag, false, &owner);
+		space = cluster_page_data_try_hold(space_tag, false, &owner, NULL);
 		if (space != NULL
 			&& cluster_space_identity_page_decode(BufHdrGetBlock(space), BLCKSZ, SPACE_FORKNUM, 0,
 												  &key, &identity, &token)
