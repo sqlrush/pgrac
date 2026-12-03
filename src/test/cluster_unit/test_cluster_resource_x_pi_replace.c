@@ -21,6 +21,7 @@
 #include "access/xlogreader.h"
 #include "access/nbtree.h"
 #include "catalog/pg_control.h"
+#include "commands/sequence.h"
 #include "storage/checksum.h"
 
 /* On the parent, exercise its real refusal, not a missing-symbol stub. */
@@ -1189,7 +1190,7 @@ UT_TEST(test_parked_forward_coverage_consumes_the_original_claim)
 		7, &f.prepared, f.page.data, &f.last, 83, 61, &(ClusterPcmSourceCoverage){.page = f.plan}, NULL, NULL);
 #else
 	result = cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(&work,
-		7, &f.prepared, f.page.data, &f.last, 83, 61);
+		7, &f.prepared, f.page.data, &f.last, 83, 61, true);
 #endif
 	UT_ASSERT_EQ(result, RESOURCE_X_APPLY_APPLIED);
 	if (result == RESOURCE_X_APPLY_APPLIED) {
@@ -1247,7 +1248,7 @@ capture_new_version(uint64 token, bool newer)
 	memset(pi_observed_outcomes, 0, sizeof(pi_observed_outcomes));
 	cluster_pcm_pi_trace_hook = pi_observe_outcome;
 	result = cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(&work, 7,
-		&f.prepared, f.page.data, &f.last, 83, 61);
+		&f.prepared, f.page.data, &f.last, 83, 61, true);
 	if (newer) {
 		UT_ASSERT_EQ(result, RESOURCE_X_APPLY_APPLIED);
 		UT_ASSERT_EQ(f.old.source.m.state->pi_carrier.pi_refs, 1);
@@ -1313,7 +1314,7 @@ UT_TEST(test_resident_handoff_checks_layout_independently_of_disk_checksum)
 			}
 		}
 		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(&work, 7,
-			&f.prepared, f.page.data, &f.last, 83, 61),
+			&f.prepared, f.page.data, &f.last, 83, 61, true),
 			fault == 0 ? RESOURCE_X_APPLY_RECOVERY_BLOCKED : RESOURCE_X_APPLY_APPLIED);
 		if (fault == 0)
 			UT_ASSERT(memcmp(&before, f.old.source.m.state, sizeof(before)) == 0);
@@ -1340,6 +1341,104 @@ seed_btree_hint_fpi(Page page, ClusterPageWalBindingV1 *binding)
 	ItemIdSetNormal(&h->pd_linp[0], h->pd_upper, sizeof(tuple));
 	tuple.t_info = sizeof(tuple);
 	memcpy(page + h->pd_upper, &tuple, sizeof(tuple));
+}
+
+enum ResidentTestPage { TEST_EMPTY_LEAF, TEST_LEAF, TEST_INTERNAL, TEST_META, TEST_HEAP, TEST_SEQUENCE, TEST_RAW, TEST_INVALID };
+static enum ResidentTestPage resident_test_page;
+
+static void
+seed_managed_page(Page page, ClusterPageWalBindingV1 *binding)
+{
+	PageHeader h = (PageHeader)page;
+	BTPageOpaque opaque;
+
+	seed_btree_hint_fpi(page, binding);
+	opaque = BTPageGetOpaque(page);
+	switch (resident_test_page) {
+	case TEST_EMPTY_LEAF:
+		h->pd_lower = SizeOfPageHeaderData;
+		h->pd_upper = h->pd_special;
+		break;
+	case TEST_INTERNAL:
+		opaque->btpo_flags = 0;
+		opaque->btpo_level = 1;
+		break;
+	case TEST_META:
+		h->pd_lower = SizeOfPageHeaderData + MAXALIGN(sizeof(BTMetaPageData));
+		h->pd_upper = h->pd_special;
+		((BTMetaPageData *)PageGetContents(page))->btm_magic = BTREE_MAGIC;
+		opaque->btpo_flags = BTP_META;
+		break;
+	case TEST_HEAP:
+	case TEST_SEQUENCE:
+	case TEST_RAW:
+		h->pd_special = resident_test_page == TEST_SEQUENCE ? BLCKSZ - MAXALIGN(sizeof(uint32)) : BLCKSZ;
+		h->pd_upper = h->pd_special - MAXALIGN(MinHeapTupleSize);
+		ItemIdSetNormal(&h->pd_linp[0], h->pd_upper, MAXALIGN(MinHeapTupleSize));
+		((HeapTupleHeader)(page + h->pd_upper))->t_hoff = MAXALIGN(MinHeapTupleSize);
+		if (resident_test_page == TEST_SEQUENCE)
+			((sequence_magic *)(page + h->pd_special))->magic = SEQ_MAGIC;
+		break;
+	case TEST_INVALID:
+		h->pd_lower = h->pd_upper + sizeof(ItemIdData);
+		break;
+	case TEST_LEAF:
+		break;
+	}
+}
+
+static void
+check_resident_handoff(enum ResidentTestPage kind)
+{
+	ReplaceFixture f;
+	ResourceXSourceDrainWork work;
+	PGAlignedBlock copy;
+	PageHeader h = (PageHeader)copy.data;
+	bool ready;
+
+	resident_test_page = kind;
+	pi_seed_page = seed_managed_page;
+	ready = replace_start(&f, true);
+	pi_seed_page = NULL;
+	if (!ready) { UT_ASSERT(false); return; }
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_forward_exact(&f.block, 2, 87, 61),
+				 RESOURCE_X_APPLY_APPLIED);
+	if (!replace_claim(&work)) { UT_ASSERT(false); replace_end(&f); return; }
+	memcpy(copy.data, f.old.source.page.data, BLCKSZ);
+	/* A failed capture leaves the initial claim available for the next probe. */
+	{
+		Size offsets[] = {offsetof(PageHeaderData, pd_upper), SizeOfPageHeaderData, h->pd_upper, h->pd_special};
+		for (unsigned i = 0; i < lengthof(offsets); i++) {
+			if (offsets[i] >= BLCKSZ || (i == 1 && offsets[i] == h->pd_lower))
+				continue;
+			copy.data[offsets[i]] ^= 1;
+			UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(&work, 7,
+				&f.prepared, copy.data, &f.old.last, 83, 61, kind != TEST_RAW), RESOURCE_X_APPLY_RECOVERY_BLOCKED);
+			copy.data[offsets[i]] ^= 1;
+		}
+	}
+	copy.data[h->pd_lower + 2] ^= 1;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(&work, 7,
+		&f.prepared, copy.data, &f.old.last, 83, 61, kind != TEST_RAW),
+		kind == TEST_RAW || kind == TEST_INVALID ? RESOURCE_X_APPLY_RECOVERY_BLOCKED : RESOURCE_X_APPLY_APPLIED);
+	if (kind == TEST_RAW || kind == TEST_INVALID) {
+		copy.data[h->pd_lower + 2] ^= 1;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(&work, 7,
+			&f.prepared, copy.data, &f.old.last, 83, 61, kind != TEST_RAW), RESOURCE_X_APPLY_APPLIED);
+	}
+	replace_end(&f);
+}
+
+UT_TEST(test_managed_main_page_handoffs)
+{
+	for (enum ResidentTestPage kind = TEST_EMPTY_LEAF; kind <= TEST_SEQUENCE; kind++)
+		check_resident_handoff(kind);
+}
+
+UT_TEST(test_unclassified_main_page_keeps_all_bytes)
+{
+	check_resident_handoff(TEST_RAW);
+	check_resident_handoff(TEST_INVALID);
 }
 
 UT_TEST(test_equal_reader_requires_canonical_content_and_original_mutation)
@@ -1387,7 +1486,7 @@ UT_TEST(test_equal_reader_requires_canonical_content_and_original_mutation)
 		memset(pi_observed_outcomes, 0, sizeof(pi_observed_outcomes));
 		cluster_pcm_pi_trace_hook = pi_observe_outcome;
 		result = cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(&work, 7,
-			&f.prepared, copy.data, &wal, 83, 61);
+			&f.prepared, copy.data, &wal, 83, 61, true);
 		cluster_pcm_pi_trace_hook = NULL;
 		/* A new reader at equal version owns a fresh transport authorization. */
 		UT_ASSERT_EQ(pi_observed_outcomes[CLUSTER_PI_REPLAY], 0);
@@ -1436,7 +1535,7 @@ UT_TEST(test_durable_notice_cannot_retire_a_superseding_carrier)
 		RESOURCE_X_APPLY_APPLIED);
 	if (!replace_claim(&work)) { UT_ASSERT(false); replace_end(&f); return; }
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(&work, 7,
-		&f.prepared, f.page.data, &f.last, 83, 61), RESOURCE_X_APPLY_APPLIED);
+		&f.prepared, f.page.data, &f.last, 83, 61, true), RESOURCE_X_APPLY_APPLIED);
 	refs = replace_references;
 	local_pi_covered = pi_receipt_valid = true;
 	pi_ack_available = 1; pi_ack_imported = 0;
@@ -1474,7 +1573,7 @@ UT_TEST(test_equal_reader_keeps_pi_until_equal_durable_notice)
 	UT_ASSERT_EQ(before.pi_carrier.pi_refs, 1);
 	UT_ASSERT_EQ(before.pi_carrier.transport_refs, 0);
 	capture = cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(&work, 7,
-		&f.prepared, f.old.source.page.data, &f.old.last, 83, 61);
+		&f.prepared, f.old.source.page.data, &f.old.last, 83, 61, true);
 	UT_ASSERT_EQ(capture, RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT_EQ(before.pi_carrier.pi_revision, f.old.source.m.state->pi_carrier.pi_revision);
 	UT_ASSERT(memcmp(&before.pi_carrier.first, &f.old.source.m.state->pi_carrier.first, sizeof(before.pi_carrier.first)) == 0);
@@ -1507,7 +1606,9 @@ UT_TEST(test_equal_reader_keeps_pi_until_equal_durable_notice)
 int
 main(void)
 {
-	UT_PLAN(35);
+	UT_PLAN(37);
+	UT_RUN(test_managed_main_page_handoffs);
+	UT_RUN(test_unclassified_main_page_keeps_all_bytes);
 	UT_RUN(test_durable_notice_cannot_retire_a_superseding_carrier);
 	UT_RUN(test_equal_reader_requires_canonical_content_and_original_mutation);
 	UT_RUN(test_resident_handoff_checks_layout_independently_of_disk_checksum);

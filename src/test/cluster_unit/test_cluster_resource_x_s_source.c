@@ -759,7 +759,7 @@ static ResourceXApplyResult
 ss_capture(SSourceFixture *f, const ResourceXSourceDrainWork *work)
 {
 	return cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(work, 7,
-		&f->prepared, f->page.data, NULL, 83, 61);
+		&f->prepared, f->page.data, NULL, 83, 61, false);
 }
 
 UT_TEST(test_s_source_forward_reserves_full_a_before_any_native_tuple)

@@ -6796,6 +6796,25 @@ ReadBuffer(Relation reln, BlockNumber blockNum)
 	return ReadBufferExtended(reln, MAIN_FORKNUM, blockNum, RBM_NORMAL, NULL);
 }
 
+#ifdef USE_PGRAC_CLUSTER
+static void
+cluster_note_relation_page(Relation rel, ForkNumber fork, Buffer buffer)
+{
+	BufferDesc *buf;
+	uint32 state;
+
+	if (!cluster_shared_config || !rel || buffer <= 0 || fork != MAIN_FORKNUM
+		|| rel->rd_rel->relpersistence != RELPERSISTENCE_PERMANENT
+		|| RelationGetSmgr(rel)->smgr_which != CLUSTER_SMGR_SMGRSW_INDEX)
+		return;
+	buf = GetBufferDescriptor(buffer - 1);
+	state = LockBufHdr(buf);
+	cluster_buffer_note_relation_locked(buf, state, &rel->rd_locator, rel->rd_rel->relkind,
+									   rel->rd_rel->relam);
+	UnlockBufHdr(buf, state);
+}
+#endif
+
 /*
  * ReadBufferExtended -- returns a buffer containing the requested
  *		block of the requested relation.  If the blknum
@@ -6882,6 +6901,9 @@ ReadBufferExtended(Relation reln, ForkNumber forkNum, BlockNumber blockNum,
 	pgstat_count_buffer_read(reln);
 	buf = ReadBuffer_common(RelationGetSmgr(reln), reln->rd_rel->relpersistence,
 							forkNum, blockNum, mode, strategy, &hit);
+#ifdef USE_PGRAC_CLUSTER
+	cluster_note_relation_page(reln, forkNum, buf);
+#endif
 	if (hit)
 		pgstat_count_buffer_hit(reln);
 	return buf;
@@ -7152,6 +7174,9 @@ ExtendBufferedRelTo(BufferManagerRelation bmr,
 		buffer = ReadBuffer_common(bmr.smgr, bmr.relpersistence,
 								   fork, extend_to - 1, mode, strategy,
 								   &hit);
+#ifdef USE_PGRAC_CLUSTER
+		cluster_note_relation_page(bmr.rel, fork, buffer);
+#endif
 	}
 
 	return buffer;
@@ -8475,6 +8500,9 @@ retry_lookup:
 	}
 #endif
 	victim_buf_hdr->tag = newTag;
+#ifdef USE_PGRAC_CLUSTER
+	victim_buf_hdr->standard_main_page = false;
+#endif
 
 	/*
 	 * Make sure BM_PERMANENT is set for buffers that must be written at every
@@ -9119,7 +9147,7 @@ cluster_bufmgr_cr_publish_v1(Buffer buffer, const BufferCrKey *key, const void *
 	buf->buffer_type = BUF_TYPE_CR;
 	buf->pcm_state = PCM_STATE_N;
 	buf->pi_flags = 0;
-	buf->cluster_padding_1 = 0;
+	buf->standard_main_page = 0;
 	buf->block_scn = ((PageHeader) BufHdrGetBlock(buf))->pd_block_scn;
 	buf->cr.prev_id = -1;
 	buf->cr.next_id = head;
@@ -9971,6 +9999,10 @@ ExtendBufferedRelCommon(BufferManagerRelation bmr,
 		first_block = ExtendBufferedRelShared(bmr, fork, strategy, flags,
 											  extend_by, extend_upto,
 											  buffers, &extend_by, preheld_hw, preheld_identity, preheld_ko_serial);
+#ifdef USE_PGRAC_CLUSTER
+	for (uint32 i = 0; i < extend_by; i++)
+		cluster_note_relation_page(bmr.rel, fork, buffers[i]);
+#endif
 	*extended_by = extend_by;
 
 	TRACE_POSTGRESQL_BUFFER_EXTEND_DONE(fork,
@@ -10531,6 +10563,9 @@ retry_extend_collision:
 			Assert(BUF_STATE_GET_REFCOUNT(buf_state) == 1);
 
 			victim_buf_hdr->tag = tag;
+#ifdef USE_PGRAC_CLUSTER
+			victim_buf_hdr->standard_main_page = false;
+#endif
 
 			buf_state |= BM_TAG_VALID | BUF_USAGECOUNT_ONE;
 			if (bmr.relpersistence == RELPERSISTENCE_PERMANENT || fork == INIT_FORKNUM)

@@ -1565,7 +1565,7 @@ static ResourceXGateSnapshot capture_gate;
 ResourceXApplyResult
 cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(const ResourceXSourceDrainWork *work,
 	int32 id, const ClusterPcmOwnSnapshot *prepared, const char page[BLCKSZ],
-	const ClusterPageWalBindingV1 *wal pg_attribute_unused(), uint32 requester, uint32 master)
+	const ClusterPageWalBindingV1 *wal pg_attribute_unused(), uint32 requester, uint32 master, bool standard_main)
 {
 	UT_ASSERT_EQ(transition_pin_count, 0); UT_ASSERT(!transition_content_held && !transition_mapping_held);
 	UT_ASSERT(memcmp(work, &capture_work, sizeof(*work)) == 0);
@@ -1629,7 +1629,9 @@ capture_coverage_unexpected(void)
 #define cluster_shared_catalog true
 #define cluster_itl_page_has_active_slot(page) false
 #define cluster_lever_g_note_active_itl_transfer() UT_ASSERT(false)
+#define LockBufHdr transition_lock_header
 #include "test_cluster_pcm_s_capture_consumer.inc"
+#undef LockBufHdr
 #undef cluster_lever_g_note_active_itl_transfer
 #undef cluster_itl_page_has_active_slot
 #undef cluster_shared_catalog
@@ -12559,10 +12561,47 @@ UT_TEST(test_published_pi_handoff_busy_waits_without_republishing_or_new_request
 	}
 }
 
+UT_TEST(test_native_relation_layout_stays_with_the_prepared_buffer)
+{
+	BufferDesc buf = {0};
+	ClusterPcmOwnSnapshot prepared = {0};
+	RelFileLocator locator = { 1663, 10, 17000 };
+	ClusterPcmOwnEntry entry = {0};
+	ClusterPcmOwnEntry *saved = ClusterPcmOwnArray;
+	uint32 state = BM_LOCKED | BM_TAG_VALID | BM_VALID;
+
+	ClusterPcmOwnArray = &entry;
+	pg_atomic_init_u64(&entry.generation, 11);
+	buf.buffer_type = BUF_TYPE_CURRENT;
+	InitBufferTag(&buf.tag, &locator, MAIN_FORKNUM, 2);
+	prepared.tag = buf.tag;
+	prepared.generation = 11;
+	UT_ASSERT(!cluster_buffer_standard_main_locked(&buf, state, &prepared));
+	cluster_buffer_note_relation_locked(&buf, state, &locator, RELKIND_INDEX, BTREE_AM_OID);
+	UT_ASSERT(cluster_buffer_standard_main_locked(&buf, state, &prepared));
+	prepared.generation++;
+	UT_ASSERT(!cluster_buffer_standard_main_locked(&buf, state, &prepared));
+	prepared.generation--;
+	prepared.tag.blockNum++;
+	UT_ASSERT(!cluster_buffer_standard_main_locked(&buf, state, &prepared));
+	prepared.tag = buf.tag;
+	UT_ASSERT(!cluster_buffer_standard_main_locked(&buf, state & ~BM_VALID, &prepared));
+	cluster_buffer_note_relation_locked(&buf, state, &locator, RELKIND_INDEX, HASH_AM_OID);
+	UT_ASSERT(!cluster_buffer_standard_main_locked(&buf, state, &prepared));
+	locator.relNumber++;
+	cluster_buffer_note_relation_locked(&buf, state, &locator, RELKIND_RELATION, HEAP_TABLE_AM_OID);
+	UT_ASSERT(!cluster_buffer_standard_main_locked(&buf, state, &prepared));
+	UT_ASSERT(cluster_relation_standard_main(RELKIND_RELATION, HEAP_TABLE_AM_OID));
+	UT_ASSERT(cluster_relation_standard_main(RELKIND_SEQUENCE, InvalidOid));
+	UT_ASSERT(!cluster_relation_standard_main(RELKIND_RELATION, InvalidOid));
+	ClusterPcmOwnArray = saved;
+}
+
 int
 main(void)
 {
-	UT_PLAN(242);
+	UT_PLAN(243);
+	UT_RUN(test_native_relation_layout_stays_with_the_prepared_buffer);
 	UT_RUN(test_native_flush_refuses_cr_before_starting_io);
 	UT_RUN(test_shared_leave_releases_dirty_and_clean_x_through_exact_owner);
 	UT_RUN(test_shared_leave_write_and_sync_error_keep_x_and_mapping);

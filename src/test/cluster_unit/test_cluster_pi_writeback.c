@@ -479,6 +479,22 @@ cluster_ko_shared_cut_current_v2(const ClusterKoSharedMessageV2 *request)
 	UT_ASSERT(request != NULL && request->verb == CLUSTER_KO_SHARED_REQUEST);
 	return wb_ko_current;
 }
+static bool wb_formation_available = true;
+
+bool
+cluster_reconfig_capture_formation_snapshot_v1(uint16 origin, ClusterFormationSnapshotV1 *snapshot)
+{
+	if (!wb_formation_available || origin != cluster_node_id + 1)
+		return false;
+	memset(snapshot, 0, sizeof(*snapshot));
+	snapshot->local_epoch = wb_epoch;
+	for (unsigned n = 0; n < lengthof(wb_boots); n++) {
+		snapshot->membership.membership_state[n] = CLUSTER_MEMBER_MEMBER;
+		snapshot->membership.last_admitted_incarnation[n] = wb_boots[n];
+	}
+	return true;
+}
+
 uint64
 cluster_membership_get_last_admitted_incarnation(int32 node)
 {
@@ -2852,6 +2868,65 @@ UT_TEST(retained_rebuild_error_cleanup_and_postapply_root_check)
 
 #include "test_cluster_pi_writeback_v2.inc"
 
+UT_TEST(structural_reply_retires_only_after_a_stable_member_boot_advance)
+{
+	ClusterPageDataReceiptV1 *receipt = wb_setup();
+	ClusterPiDataFactV1 data;
+	ClusterPiWritebackMessageV2 request;
+	uint8 bytes[CLUSTER_PI_WRITEBACK_MAX_BYTES_V2];
+	Size length;
+	uint64 revision;
+
+	UT_ASSERT(cluster_page_data_pi_fact_v1(receipt, &data));
+	data.binding.source = wb_sources[0];
+	wb_v2_offer_fixture(&request, &data, false);
+	wb_offer_accept_mask = 1;
+	UT_ASSERT(cluster_pi_writeback_encode_v2(&request, bytes, sizeof(bytes), &length));
+	wb_deliver(0, 1, bytes, length);
+	wb_select(1, B_BG_WRITER);
+	UT_ASSERT(cluster_pi_writeback_bgwriter_tick_v1());
+	UT_ASSERT_EQ(wb_shared->reply_v2.count, 1);
+	revision = wb_shared->inbound_revision;
+	wb_select(1, B_LMON);
+	wb_drain_wakes = 0;
+	wb_ko_current = false;
+	wb_membership_generation += 2; /* A new view alone does not retire the reply. */
+	cluster_pi_writeback_lmon_tick_v1();
+	UT_ASSERT(wb_shared->reply_pending);
+	wb_boots[2]++;
+	wb_membership_generation++;
+	wb_now += WB_RETRY_US;
+	cluster_pi_writeback_lmon_tick_v1();
+	UT_ASSERT(wb_shared->reply_pending);
+	UT_ASSERT_EQ(wb_drain_wakes, 0);
+	wb_membership_generation++;
+	wb_formation_available = false;
+	wb_now += WB_RETRY_US;
+	cluster_pi_writeback_lmon_tick_v1();
+	UT_ASSERT(wb_shared->reply_pending);
+	UT_ASSERT_EQ(wb_drain_wakes, 0);
+	wb_formation_available = true;
+	wb_now += WB_RETRY_US;
+	cluster_pi_writeback_lmon_tick_v1();
+	UT_ASSERT(!wb_shared->reply_pending);
+	UT_ASSERT_EQ(wb_shared->inbound_state, WB_EMPTY);
+	wb_now += WB_RETRY_US;
+	cluster_pi_writeback_lmon_tick_v1();
+	UT_ASSERT_EQ(wb_drain_wakes, 1);
+	UT_ASSERT_EQ(wb_sends, 0);
+	wb_ko_current = true;
+	request.nonce++;
+	request.facts[0].proof.structural.ko.member_digest[0]++;
+	UT_ASSERT(cluster_pi_writeback_encode_v2(&request, bytes, sizeof(bytes), &length));
+	wb_deliver(0, 1, bytes, length);
+	UT_ASSERT_EQ(wb_shared->inbound_state, WB_QUEUED);
+	UT_ASSERT_EQ(wb_shared->inbound_revision, revision + 1);
+	wb_select(0, B_CHECKPOINTER);
+	cluster_page_data_receipt_free_v1(&receipt);
+	rf_page_online_plan_destroy_v1(&wb_page_plan);
+	clean();
+}
+
 static void
 wb_ack_still_owned_at_transport(void)
 {
@@ -3419,7 +3494,7 @@ int
 main(void)
 {
 	printf("# sizeof_WritebackShared=%zu\n", sizeof(WritebackShared));
-	UT_PLAN(106);
+	UT_PLAN(107);
 	UT_RUN(retained_bgwriter_stops_ordinary_snapshot_wal_before_service_seal);
 	UT_RUN(retained_bgwriter_cancels_only_original_rebuild_input_scope_on_stop);
 	UT_RUN(writeback_original_bg_flush_stops_before_quiescence_is_reported);
@@ -3526,6 +3601,7 @@ main(void)
 	UT_RUN(retained_rebuild_progress_continues_without_bgwriter_delay);
 	UT_RUN(retained_census_spill_retries_exact_pending_without_reading_or_rescanning);
 	UT_RUN(retained_rebuild_error_cleanup_and_postapply_root_check);
+	UT_RUN(structural_reply_retires_only_after_a_stable_member_boot_advance);
 	UT_DONE();
 	return ut_failed_count ? 1 : 0;
 }

@@ -29467,6 +29467,7 @@ typedef struct ClusterPcmPiReplacement {
 	bool coverage_job;
 	bool foreign_image;
 	bool versioned;
+	bool standard_main;
 } ClusterPcmPiReplacement;
 
 static ResourceXApplyResult
@@ -29570,7 +29571,8 @@ pcm_resource_x_acquire_s_source_prepare_internal(const ResourceXDecodedFrame *bl
 			if (version == PCM_PI_VERSION_EQUAL) {
 				if (!cluster_page_wal_same_mutation_v1(&old_binding, page_wal))
 					version = PCM_PI_VERSION_WAL_CONFLICT;
-				else if (!cluster_page_resident_images_equal_v1(&old_binding, page_bytes, retained.data))
+				else if (!cluster_page_resident_images_equal_v1(old_binding.identity.forknum,
+							 replacement->standard_main, page_bytes, retained.data))
 					version = PCM_PI_VERSION_IMAGE_CONFLICT;
 				else if (!pcm_resource_x_s_source_records(&canonical, master, prepared,
 							retained.data, &old_binding, requester_connection, master_connection,
@@ -29599,6 +29601,12 @@ pcm_resource_x_acquire_s_source_prepare_internal(const ResourceXDecodedFrame *bl
 			result = RESOURCE_X_APPLY_LOCAL_WAIT; goto done;
 		}
 		replace = true;
+	}
+	/* Only an equal mutation with byte-identical meaningful contents can
+	 * reuse a nonstandard image. All other versions keep their layout gate. */
+	if (replacement && replacement->versioned && version != PCM_PI_VERSION_EQUAL
+		&& !cluster_page_wal_image_layout_valid_v1(page_bytes)) {
+		result = RESOURCE_X_APPLY_RECOVERY_BLOCKED; goto done;
 	}
 	if (claim != NULL && memcmp(claim, &ref.entry->resource_x_source_drain, sizeof(*claim)) != 0) {
 		result = RESOURCE_X_APPLY_STALE; goto done;
@@ -29952,7 +29960,7 @@ pcm_pi_capture_replacement(const ResourceXDecodedFrame *block, const ResourceXSo
 ResourceXApplyResult
 cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(const ResourceXSourceDrainWork *work,
 	int32 buffer_id, const ClusterPcmOwnSnapshot *prepared, const char page_bytes[BLCKSZ],
-	const ClusterPageWalBindingV1 *page_wal, uint32 requester_connection, uint32 master_connection)
+	const ClusterPageWalBindingV1 *page_wal, uint32 requester_connection, uint32 master_connection, bool standard_main)
 {
 	ResourceXDecodedFrame block;
 	ResourceXApplyResult result;
@@ -29973,11 +29981,11 @@ cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(const ResourceXSource
 			if (!cluster_pcm_local_pi_snapshot_v1(*tag, &replacement.local)
 				|| !cluster_page_wal_binding_matches_v1(page_wal, BufTagGetRelFileLocator(tag),
 					tag->forkNum, tag->blockNum, (Page) page_bytes)
-				|| page_wal->flags != CLUSTER_PAGE_WAL_NATIVE_FLUSHED
-				|| !cluster_page_wal_image_layout_valid_v1(page_bytes))
+				|| page_wal->flags != CLUSTER_PAGE_WAL_NATIVE_FLUSHED)
 				return RESOURCE_X_APPLY_RECOVERY_BLOCKED;
 
 			replacement.versioned = true;
+			replacement.standard_main = standard_main;
 			return pcm_pi_capture_replacement(&block, work, buffer_id, prepared, page_bytes,
 				page_wal, requester_connection, master_connection, &replacement);
 		}

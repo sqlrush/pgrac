@@ -15444,14 +15444,21 @@ gcs_block_resource_x_acquire_s_source_capture_with_plan(const ResourceXSourceDra
 				 * holders consume the original LMS claim in the entry itself. */
 				bool structural_proof = work->request.logical_assertion.resource.forkNum == SPACE_FORKNUM
 					&& (coverage != NULL || retained_forward);
+				bool standard_main = false;
 
+				if (prepared.tag.forkNum == MAIN_FORKNUM) {
+					uint32 state = LockBufHdr(buf);
+
+					standard_main = cluster_buffer_standard_main_locked(buf, state, &prepared);
+					UnlockBufHdr(buf, state);
+				}
 				reason = structural_proof ? "covered_capture" : "capture_exact";
 				result = structural_proof
 					? cluster_pcm_lock_resource_x_acquire_s_source_covered_capture_exact(work,
 						buffer_id, &prepared, page.data, &wal, requester_connection, master_connection, coverage,
 						&needs_plan, detail)
 					: cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(work,
-						buffer_id, &prepared, page.data, &wal, requester_connection, master_connection);
+						buffer_id, &prepared, page.data, &wal, requester_connection, master_connection, standard_main);
 				/* This nonthrowing assignment must precede any notification or
 				 * further observation after shared ownership was transferred. */
 				if (result == RESOURCE_X_APPLY_APPLIED || result == RESOURCE_X_APPLY_DUPLICATE)

@@ -144,7 +144,16 @@ static ResourceXApplyResult coverage_session_recheck(const BufferTag *tag,
 #define cluster_shared_catalog true
 #define cluster_itl_page_has_active_slot(page) false
 #define cluster_lever_g_note_active_itl_transfer() UT_ASSERT(false)
+static uint32
+coverage_lock_header(BufferDesc *buf)
+{
+	uint32 state = pg_atomic_fetch_or_u32(&buf->state, BM_LOCKED);
+	UT_ASSERT(!(state & BM_LOCKED));
+	return state | BM_LOCKED;
+}
+#define LockBufHdr coverage_lock_header
 #include "test_cluster_source_coverage_gcs.inc"
+#undef LockBufHdr
 #undef cluster_lever_g_note_active_itl_transfer
 #undef cluster_itl_page_has_active_slot
 #undef cluster_shared_catalog

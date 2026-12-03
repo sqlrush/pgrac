@@ -355,7 +355,7 @@ typedef struct BufferDesc
 	uint8		buffer_type;	/* offset 52; BufferType enum; BUF_TYPE_CURRENT at stage 1.6 */
 	uint8		pcm_state;		/* offset 53; PcmState enum; PCM_STATE_N at stage 1.6 */
 	uint8		pi_flags;		/* offset 54; BufferFlags bitfield; 0 at stage 1.6 (no PI) */
-	uint8		cluster_padding_1;	/* offset 55; 1B padding for 8B alignment of block_scn; 0 at stage 1.6 */
+	uint8		standard_main_page;	/* offset 55; relcache-confirmed standard MAIN layout for this tag */
 	SCN			block_scn;		/* offset 56; page-level SCN (spec-1.4 typedef); InvalidScn at stage 1.6 */
 	/* end of 64B BufferDesc segment 1 at offset 64 */
 
@@ -506,7 +506,7 @@ BufferCrHeaderValid(const BufferDesc *buf, uint32 state)
 	return buf != NULL && buf->buffer_type == BUF_TYPE_CR &&
 		BufferCrTagValid(&buf->tag) &&
 		buf->pcm_state == PCM_STATE_N && buf->pi_flags == 0 &&
-		buf->cluster_padding_1 == 0 &&
+		buf->standard_main_page == 0 &&
 		(state & (BM_VALID | BM_TAG_VALID)) == (BM_VALID | BM_TAG_VALID) &&
 		(state & forbidden) == 0 && buf->buf_id >= 0 && buf->buf_id < NBuffers &&
 		buf->cr_anchor_generation != 0 && buf->cr.scan_identity != 0 &&
@@ -568,7 +568,7 @@ ClusterInitBufferDescFields(BufferDesc *buf)
 	buf->buffer_type = BUF_TYPE_CURRENT;
 	buf->pcm_state = PCM_STATE_N;
 	buf->pi_flags = 0;
-	buf->cluster_padding_1 = 0;
+	buf->standard_main_page = 0;
 	buf->cr_chain_head = INVALID_BUFFER_ID;
 	buf->block_scn = InvalidScn;
 

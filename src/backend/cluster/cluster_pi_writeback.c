@@ -16,6 +16,7 @@
 #include "cluster/cluster_pi_writeback.h"
 #include "cluster/cluster_qvotec.h"
 #include "cluster/cluster_reconfig.h"
+#include "cluster/cluster_recovery_duty.h"
 #include "cluster/cluster_sf_dep.h"
 #include "cluster/cluster_shmem.h"
 #include "cluster/cluster_storage_quorum.h"
@@ -51,6 +52,12 @@ typedef struct WritebackSourceRequest {
 StaticAssertDecl(sizeof(WritebackSourceRequest) <= sizeof(ClusterPiWritebackMessageV2),
 	"local source proof must fit the original writeback slot");
 
+/* Local evidence from the same membership cut that authenticated the request. */
+typedef struct WritebackMemberFloors {
+	uint64 generation;
+	uint64 boot[CLUSTER_MAX_NODES];
+} WritebackMemberFloors;
+
 typedef struct WritebackShared {
 	slock_t lock;
 	/* Invalidates a local READY sample before publishing a new notice or
@@ -79,6 +86,7 @@ typedef struct WritebackShared {
 		ClusterPiWritebackMessageV2 inbound_v2;
 		WritebackSourceRequest source_request;
 	};
+	WritebackMemberFloors inbound_floors;
 	union {
 		ClusterPiWritebackMessageV1 reply;
 		ClusterPiWritebackMessageV2 reply_v2;
@@ -1769,12 +1777,49 @@ cluster_pi_writeback_structure_offer_read_v2(const ClusterPiWritebackNoticeV1 *n
 										CLUSTER_PI_WRITEBACK_STRUCTURE_OFFER_V2);
 }
 
+static bool
+wb_has_structural_fact(const ClusterPiWritebackMessageV2 *request)
+{
+	for (uint32 i = 0; i < request->count; i++)
+		if (request->facts[i].kind != CLUSTER_PI_WRITEBACK_DATA_V2)
+			return true;
+	return false;
+}
+
+static bool
+wb_sample_member_floors(uint64 epoch, uint64 generation, WritebackMemberFloors *floors)
+{
+	ClusterFormationSnapshotV1 snapshot;
+
+	if (!cluster_membership_cut_generation_current(generation)
+		|| !cluster_reconfig_capture_formation_snapshot_v1(cluster_node_id + 1, &snapshot)
+		|| snapshot.local_epoch != epoch || snapshot.prebump_sync_active || snapshot.self_join_failed
+		|| snapshot.reserved[0] || snapshot.reserved[1]
+		|| !cluster_membership_cut_generation_current(generation))
+		return false;
+	for (int n = 0; n < CLUSTER_MAX_NODES; n++) {
+		uint8 state = snapshot.membership.membership_state[n];
+		uint64 boot = snapshot.membership.last_admitted_incarnation[n];
+
+		if (snapshot.pending_join_bitmap[n / 8] || state == CLUSTER_MEMBER_JOINING
+			|| state > CLUSTER_MEMBER_REMOVED || boot == UINT64_MAX
+			|| (state == CLUSTER_MEMBER_MEMBER && !boot))
+			return false;
+		floors->boot[n] = boot;
+	}
+	floors->generation = generation;
+	return true;
+}
+
 /* Relation offers reach the original KO owner before an ownership ACK is
  * possible. They never use a page receipt as a substitute for that owner. */
 static void
 wb_ingress_v2(const ClusterICEnvelope *env, const void *payload)
 {
 	ClusterPiWritebackMessageV2 m;
+	WritebackMemberFloors floors;
+	uint64 generation;
+	bool structural;
 	int32 procno = -1, pid = 0;
 	if (!cluster_pi_writeback_decode_v2(payload, env->payload_length, &m) || env->epoch != m.epoch)
 		return;
@@ -1804,12 +1849,15 @@ wb_ingress_v2(const ClusterICEnvelope *env, const void *payload)
 		SpinLockRelease(&wb_shared->lock);
 		return;
 	}
+	structural = wb_has_structural_fact(&m);
+	generation = structural ? cluster_membership_cut_generation() : 0;
 	if (m.verb != CLUSTER_PI_WRITEBACK_NOTIFY
 		|| env->source_node_id
 			   != (uint32)(m.facts[0].kind == CLUSTER_PI_WRITEBACK_STRUCTURE_OFFER_V2
 							   ? m.facts[0].proof.structural.ko.origin_node
 							   : wb_master(wb_v2_page(&m.facts[0])))
-		|| !wb_request_current_v2(&m, false))
+		|| !wb_request_current_v2(&m, false)
+		|| (structural && !wb_sample_member_floors(m.epoch, generation, &floors)))
 		return;
 	SpinLockAcquire(&wb_shared->lock);
 	if ((wb_shared->inbound_state == WB_EMPTY
@@ -1821,6 +1869,8 @@ wb_ingress_v2(const ClusterICEnvelope *env, const void *payload)
 		if (wb_shared->inbound_state != WB_REPLIED || wb_shared->inbound_version != 2
 			|| memcmp(&m, &wb_shared->inbound_v2, sizeof(m)) != 0) {
 			wb_shared->inbound_v2 = m;
+			if (structural)
+				wb_shared->inbound_floors = floors;
 			wb_shared->inbound_version = 2;
 			wb_shared->inbound_revision++;
 			wb_shared->inbound_state = WB_QUEUED;
@@ -3213,11 +3263,26 @@ done:
 	return true;
 }
 
+/* A digest mismatch alone can be temporary. Its admitted boot floors, in
+ * contrast, cannot go backwards within the original epoch. */
+static bool
+wb_member_boot_advanced(uint64 epoch, uint64 generation, const WritebackMemberFloors *original)
+{
+	WritebackMemberFloors current;
+
+	if (generation == original->generation || !wb_sample_member_floors(epoch, generation, &current))
+		return false;
+	for (int n = 0; n < CLUSTER_MAX_NODES; n++)
+		if (current.boot[n] > original->boot[n])
+			return true;
+	return false;
+}
+
 /* A transport refusal or incomplete membership view is retryable. Only a
  * change to the original epoch or incarnation can retire a processed reply. */
 static bool
 wb_lmon_retire_stale_reply(uint64 revision, const ClusterPiWritebackMessageV1 *v1,
-						  const ClusterPiWritebackMessageV2 *v2)
+						  const ClusterPiWritebackMessageV2 *v2, const WritebackMemberFloors *floors)
 {
 	static uint64 retired;
 	uint32 count = v1 ? v1->count : v2->count;
@@ -3226,11 +3291,13 @@ wb_lmon_retire_stale_reply(uint64 revision, const ClusterPiWritebackMessageV1 *v
 	uint64 generation = cluster_membership_cut_generation();
 	uint64 current = cluster_epoch_get_current();
 	bool removed = false;
+	bool member_advanced;
 
 	if (!count || count > CLUSTER_PI_WRITEBACK_MAX || !current || current < epoch
 		|| !cluster_qvotec_in_quorum() || cluster_reconfig_has_pending_prebump_stage()
 		|| !cluster_membership_cut_generation_current(generation))
 		return false;
+	member_advanced = current == epoch && floors && wb_member_boot_advanced(epoch, generation, floors);
 	for (uint32 i = 0; i < count; i++) {
 		const ClusterPiDataFactV1 *page = v1 ? &v1->facts[i] : wb_v2_page(&v2->facts[i]);
 		bool offer = v2 && v2->facts[i].kind == CLUSTER_PI_WRITEBACK_STRUCTURE_OFFER_V2;
@@ -3244,7 +3311,7 @@ wb_lmon_retire_stale_reply(uint64 revision, const ClusterPiWritebackMessageV1 *v
 		boot = cluster_membership_get_last_admitted_incarnation(owner);
 		self = cluster_qvotec_get_self_incarnation();
 		peer_boot = cluster_membership_get_last_admitted_incarnation(peer->claim.identity.origin_node_id);
-		if (current == epoch && !(boot && boot != old_boot)
+		if (current == epoch && !member_advanced && !(boot && boot != old_boot)
 			&& !(self && self != peer->claim.identity.origin_owner_incarnation)
 			&& !(peer_boot && peer_boot != peer->claim.identity.origin_owner_incarnation))
 			continue;
@@ -3321,6 +3388,8 @@ cluster_pi_writeback_lmon_tick_v1(void)
 	ClusterPiWritebackMessageV2 request_v2, reply_v2, inbound_v2;
 	uint64 revision, inbound_revision;
 	uint32 inbound_version, outbound_version;
+	WritebackMemberFloors floors;
+	bool structural_reply = false;
 	bool pending, replied, released = false;
 	uint8 bytes[CLUSTER_PI_WRITEBACK_MAX_BYTES_V2];
 	Size length;
@@ -3353,6 +3422,9 @@ cluster_pi_writeback_lmon_tick_v1(void)
 	if (inbound_version == 2) {
 		reply_v2 = wb_shared->reply_v2;
 		inbound_v2 = wb_shared->inbound_v2;
+		structural_reply = replied && wb_has_structural_fact(&inbound_v2);
+		if (structural_reply)
+			floors = wb_shared->inbound_floors;
 	} else {
 		reply = wb_shared->reply;
 		inbound = wb_shared->inbound;
@@ -3374,7 +3446,7 @@ cluster_pi_writeback_lmon_tick_v1(void)
 									   request.peer.claim.identity.origin_node_id, bytes, length);
 	if (replied && (inbound_version == 1 || inbound_version == 2)
 		&& wb_lmon_retire_stale_reply(inbound_revision, inbound_version == 1 ? &inbound : NULL,
-									 inbound_version == 2 ? &inbound_v2 : NULL))
+									 inbound_version == 2 ? &inbound_v2 : NULL, structural_reply ? &floors : NULL))
 		replied = false;
 	if (replied && inbound_version == 2)
 		wb_lmon_reply_v2(inbound_revision, &inbound_v2, &reply_v2);

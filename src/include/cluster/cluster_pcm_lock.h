@@ -2151,7 +2151,7 @@ extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_s_source_capture
 	const ResourceXSourceDrainWork *work, int32 buffer_id,
 	const struct ClusterPcmOwnSnapshot *prepared, const char page_bytes[BLCKSZ],
 	const ClusterPageWalBindingV1 *page_wal, uint32 requester_connection_generation,
-	uint32 master_connection_generation);
+	uint32 master_connection_generation, bool standard_main);
 /* Only a claimed original source-drain attempt may recover its complete
  * forward from the original immutable pair. All outputs survive refusal. */
 extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_s_source_drain_snapshot_exact(
