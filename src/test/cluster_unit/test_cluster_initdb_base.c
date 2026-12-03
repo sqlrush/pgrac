@@ -75,12 +75,13 @@ test_close(int fd)
 bool
 errstart(int level, const char *domain)
 {
-	return true;
+	/* The ARM runtime CRC selector logs once before checking SPACE bytes. */
+	return level != DEBUG1;
 }
 bool
 errstart_cold(int level, const char *domain)
 {
-	return true;
+	return errstart(level, domain);
 }
 int
 errmsg(const char *fmt, ...)
@@ -308,6 +309,13 @@ XLogFlush(XLogRecPtr lsn)
 	}
 }
 
+UT_TEST(crc_selection_debug_does_not_enter_failure_injection)
+{
+	UT_ASSERT(!errstart(DEBUG1, NULL));
+	UT_ASSERT(!errstart_cold(DEBUG1, NULL));
+	UT_ASSERT(errstart_cold(FATAL, NULL));
+}
+
 UT_TEST(initdb_creates_one_pair_then_observes_reservation_page)
 {
 	PgracInitdbWalContext context = {0};
@@ -342,7 +350,8 @@ UT_TEST(initdb_creates_one_pair_then_observes_reservation_page)
 int
 main(void)
 {
-	UT_PLAN(10);
+	UT_PLAN(11);
+	UT_RUN(crc_selection_debug_does_not_enter_failure_injection);
 	UT_RUN(initdb_creates_one_pair_then_observes_reservation_page);
 	UT_RUN(persisted_bytes_read_back_before_success);
 	UT_RUN(fsync_failure_is_terminal);
