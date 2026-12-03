@@ -3835,7 +3835,6 @@ semantic_activation_ack_stop_open_round(void)
 	}
 	/* No producer or consumer can interleave in this process-local LMON ring. */
 	ingress->consumer_seq += count;
-	semantic_activation_ack_lmon_send_pending();
 	return true;
 }
 
@@ -4186,8 +4185,15 @@ semantic_activation_ack_lmon_drain_active(void)
 static bool
 semantic_activation_ack_lmon_drain(void)
 {
-	if (semantic_activation_ack_stop_owns_open())
-		return semantic_activation_ack_stop_open_round();
+	if (semantic_activation_ack_stop_owns_open()) {
+		bool stable = semantic_activation_ack_stop_open_round();
+
+		/* Vote publication gates ingress and withdrawal. An unadmitted
+		 * outbound ACK still belongs to this LMON while its table survives. */
+		if (semantic_activation_ack_stop_owns_open())
+			semantic_activation_ack_lmon_send_pending();
+		return stable;
+	}
 	semantic_activation_ack_lmon_drain_active();
 	return !semantic_activation_ack_stop_owns_open();
 }

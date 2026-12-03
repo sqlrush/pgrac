@@ -7958,6 +7958,17 @@ test_cluster_r4_activation_fsm: test_cluster_r4_activation_fsm.c unit_test.h tes
 		$(CLUSTER_UNIT_CRYPTOHASH_O) $(top_builddir)/src/common/libpgcommon_srv.a \
 		$(CLUSTER_UNIT_PORT_LIBS) $(LDFLAGS) -lssl -lcrypto -o $@
 
+# Pass the actual semantic stop identity to the isolated stop-controller fixture.
+.PHONY: check_stop_open_ack_retry
+check: check_stop_open_ack_retry
+check_stop_open_ack_retry: test_cluster_r4_activation_fsm test_cluster_normal_stop
+	@set -e; input=$$(mktemp ./stop-open-ack.XXXXXX); trap 'rm -f "$$input"' 0; \
+	for vote in stable odd; do \
+		./test_cluster_r4_activation_fsm --stop-open-ack-$$vote "$$input"; \
+		./test_cluster_normal_stop --finish-stop-open-ack "$$input"; \
+		echo "# OPEN ACK admitted, gate open, RELEASE sealed, QVOTEC cleared ($$vote)"; \
+	done; echo "ok - retained OPEN ACK reaches normal-stop seal"
+
 # Stage 8 R4 D6 lifecycle/store RED tranche: link the real heap HOT lifecycle,
 # index-handler ownership switch, executor buffer-slot implementation and heap
 # tuple copy.  Function sections keep this intermediate tranche independent of

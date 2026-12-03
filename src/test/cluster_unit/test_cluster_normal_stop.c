@@ -2953,6 +2953,9 @@ reset_identity(void)
 	identity_reserve_on_wal_read = 0;
 }
 
+/* Supplied only by the joined outbound-ACK/normal-stop regression. */
+static FILE *stop_open_ack_input;
+
 static void
 reset_pre2_members(uint32 members, int self)
 {
@@ -2969,6 +2972,19 @@ reset_pre2_members(uint32 members, int self)
 			identity_formation.membership.membership_state[node] = CLUSTER_MEMBER_ABSENT;
 			identity_formation.membership.last_admitted_incarnation[node] = 0;
 		}
+	if (stop_open_ack_input != NULL) {
+		uint64 boots[4];
+
+		UT_ASSERT_EQ(fread(&identity_open, sizeof(identity_open), 1, stop_open_ack_input), 1);
+		UT_ASSERT_EQ(fread(identity_root, sizeof(identity_root), 1, stop_open_ack_input), 1);
+		UT_ASSERT_EQ(fread(boots, sizeof(boots), 1, stop_open_ack_input), 1);
+		UT_ASSERT_EQ(fgetc(stop_open_ack_input), EOF);
+		UT_ASSERT(!ferror(stop_open_ack_input));
+		UT_ASSERT_EQ(identity_open.admitted_members_lo, members);
+		UT_ASSERT_EQ(identity_open.transition_epoch, identity_semantic_epoch);
+		UT_ASSERT(memcmp(identity_formation.membership.last_admitted_incarnation, boots,
+						 sizeof(boots)) == 0);
+	}
 }
 
 UT_TEST(test_pre2_stop_clean_restart_binds_current_epoch_and_original_record)
@@ -6705,6 +6721,7 @@ UT_TEST(test_last_member_exit_votes_through_release_and_seal)
 	UT_ASSERT_EQ(pg_atomic_read_u32(&cl_normal_stop->service_seal), 2);
 	MyAuxProcType = QvotecProcess;
 	UT_ASSERT(cluster_normal_stop_qvotec_complete(true));
+	UT_ASSERT(cluster_normal_stop_qvotec_cleared());
 	stop_use_vote_observations = false;
 	ReconfigShmem = NULL;
 	cluster_shared_config = false;
@@ -6847,8 +6864,15 @@ UT_TEST(test_pre_front_buffer_observation_never_advances_cut)
 }
 
 int
-main(void)
+main(int argc, char **argv)
 {
+	if (argc == 3 && strcmp(argv[1], "--finish-stop-open-ack") == 0) {
+		stop_open_ack_input = fopen(argv[2], "rb");
+		if (stop_open_ack_input == NULL)
+			return 1;
+		test_last_member_exit_votes_through_release_and_seal();
+		return fclose(stop_open_ack_input) != 0 || ut_current_failed;
+	}
 	if (getenv("PGRAC_CF_RETIRE_ONLY") != NULL) {
 		UT_PLAN(1);
 		UT_RUN(test_precheckpoint_wait_drives_its_own_cf_retirement);

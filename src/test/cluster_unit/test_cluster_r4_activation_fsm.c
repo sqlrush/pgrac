@@ -10851,12 +10851,12 @@ UT_TEST(test_a142_current_member_change_prevents_native_projection)
 }
 
 static void
-ut_a148_stop_identity(ClusterSemanticActivationRecord *open, uint8 *bytes, uint64 epoch)
+ut_stop_identity_on_node(ClusterSemanticActivationRecord *open, uint8 *bytes, uint64 epoch, int node)
 {
 	ClusterSemanticAdmissionToken token;
 	ClusterUndoRootDescriptorV1 root;
 	ClusterSemanticActivationAckTableV1 *table;
-	ut_resource_x_open_carrier_setup_at_epoch(&token, epoch);
+	ut_resource_x_open_carrier_setup_on_node(&token, epoch, node);
 	IsUnderPostmaster = true;
 	table = SemanticActivationAckTable;
 	memset(open, 0, sizeof(*open));
@@ -10879,6 +10879,12 @@ ut_a148_stop_identity(ClusterSemanticActivationRecord *open, uint8 *bytes, uint6
 	root.system_identifier = test_system_identifier;
 	UT_ASSERT(cluster_undo_root_descriptor_encode(&root, bytes));
 	UT_ASSERT(semantic_activation_pgrd_snapshot_publish(bytes));
+}
+
+static void
+ut_a148_stop_identity(ClusterSemanticActivationRecord *open, uint8 *bytes, uint64 epoch)
+{
+	ut_stop_identity_on_node(open, bytes, epoch, 0);
 }
 
 UT_TEST(test_a148_stop_identity_matches_full_record_root_and_current_members)
@@ -11212,6 +11218,113 @@ ut_a148_complete_stop_read(const ClusterSemanticActivationRecord *open)
 	UT_ASSERT(cluster_semantic_activation_qvotec_poll_record_read(&request));
 	UT_ASSERT(cluster_semantic_activation_qvotec_complete_record_read(
 		request.request_seq, CLUSTER_SEMANTIC_ACTIVATION_OK, false, bytes));
+}
+
+/* Feed the durable identity returned by the semantic owner into the stop
+ * controller fixture. Both executables retain their original owner code. */
+static void
+stop_open_ack_retry(const char *path, bool odd)
+{
+	ClusterSemanticActivationRecord open, observed;
+	ClusterSemanticActivationAckTableV1 *table, complete;
+	SemanticActivationAdmissionSnapshot gate;
+	uint8 root[CLUSTER_UNDO_ROOT_DESCRIPTOR_BYTES], observed_root[sizeof(root)];
+	uint64 boots[4], consumer;
+	FILE *file;
+
+	ut_stop_identity_on_node(&open, root, 9, 3);
+	table = SemanticActivationAckTable;
+	/* Use the four boots independently installed in the stop fixture. */
+	for (int node = 0; node < 4; node++) {
+		uint64 boot = 100 + node;
+
+		test_remote_admitted_incarnations[node] = boot;
+		table->expected[node].boot_id = table->expected[node].admitted_incarnation = boot;
+		table->observed[node] = table->expected[node];
+	}
+	test_qvotec_self_incarnation = test_last_admitted_incarnation = table->expected[3].boot_id;
+	UT_ASSERT(semantic_activation_ack_self_tuple(3, test_local_capability_word,
+												 open.transition_epoch, open.record_generation,
+												 &table->expected[3]));
+	open.coordinator_incarnation = table->expected[0].boot_id;
+	ut_terminal_members_and_sessions();
+	MyAuxProcType = LmonProcess;
+	/* Three peer rows arrived first. The local durable read supplies the
+	 * last row, marks COMPLETE and produces the original outbound ACK. */
+	table->flags = CLUSTER_SEMANTIC_ACTIVATION_ACK_FLAG_EXPECTED_VALID;
+	table->observed_members_lo &= ~(UINT64_C(1) << 3);
+	memset(&table->observed[3], 0, sizeof(table->observed[3]));
+	test_gate_publish(4, open.source_feature_bitmap, open.record_generation - 1,
+					  open.transition_epoch, true);
+	test_resource_x_cutover_digest_valid = test_resource_x_cutover_thawed = true;
+	test_resource_x_cutover_token.old_formation = 17;
+	test_resource_x_cutover_token.new_formation = 18;
+	test_resource_x_cutover_token.freeze_generation = 1;
+	test_resource_x_cutover_digest = 99;
+	test_send_results[0] = CLUSTER_IC_SEND_NOT_ADMITTED;
+	test_send_results[1] = test_send_results[2] = CLUSTER_IC_SEND_DONE;
+	cluster_semantic_activation_lmon_tick();
+	ut_a148_complete_stop_read(&open);
+	cluster_semantic_activation_lmon_tick();
+	UT_ASSERT(table->flags & CLUSTER_SEMANTIC_ACTIVATION_ACK_FLAG_COMPLETE);
+	UT_ASSERT_EQ(semantic_activation_ack_local_pending_send.pending_members_lo, 1);
+	UT_ASSERT_EQ(test_send_calls[0], 1);
+	complete = *table;
+	enqueue_stop_open_acks(&complete, false);
+	consumer = semantic_activation_ack_local_ingress.consumer_seq;
+
+	test_terminal_stop = true;
+	test_vote_seq = odd ? 3 : 4;
+	cluster_semantic_activation_lmon_tick(); /* Still full. */
+	UT_ASSERT_EQ(test_send_calls[0], 2);
+	UT_ASSERT_EQ(semantic_activation_ack_local_pending_send.pending_members_lo, 1);
+	UT_ASSERT(semantic_activation_snapshot(&gate) && gate.transition_closed);
+	test_send_results[0] = CLUSTER_IC_SEND_DONE;
+	cluster_semantic_activation_lmon_tick();
+	UT_ASSERT_EQ(test_send_calls[0], 3);
+	UT_ASSERT_EQ(test_send_calls[1], 1);
+	UT_ASSERT_EQ(test_send_calls[2], 1);
+	for (int i = 1; i <= 2; i++) {
+		UT_ASSERT_EQ(test_send_history_payload_lengths[0][i],
+					 CLUSTER_SEMANTIC_ACTIVATION_ACK_WIRE_BYTES);
+		UT_ASSERT(memcmp(test_send_history_payloads[0][0], test_send_history_payloads[0][i],
+						 CLUSTER_SEMANTIC_ACTIVATION_ACK_WIRE_BYTES) == 0);
+	}
+	UT_ASSERT_EQ(semantic_activation_ack_local_pending_send.pending_members_lo, 0);
+	UT_ASSERT(!semantic_activation_ack_local_pending_send.invalidated);
+	UT_ASSERT_EQ(semantic_activation_ack_local_ingress.consumer_seq, consumer);
+	UT_ASSERT(memcmp(&complete, table, sizeof(complete)) == 0);
+	UT_ASSERT(semantic_activation_snapshot(&gate));
+	UT_ASSERT_EQ(gate.transition_closed, odd);
+	if (odd)
+		test_vote_seq = 4; /* Finish publication; the stable variant never changes vote. */
+	cluster_semantic_activation_lmon_tick();
+	cluster_semantic_activation_lmon_tick();
+	UT_ASSERT(semantic_activation_snapshot(&gate) && !gate.transition_closed);
+	UT_ASSERT_EQ(gate.active_bits, open.target_feature_bitmap);
+	UT_ASSERT_EQ(gate.record_generation, open.record_generation);
+	UT_ASSERT_EQ(semantic_activation_ack_local_ingress.consumer_seq, consumer + 2);
+	UT_ASSERT_EQ(test_send_calls[0], 3);
+	if (ut_current_failed)
+		return;
+
+	UT_ASSERT_EQ(cluster_semantic_normal_stop_read_identity(&observed, observed_root, boots, NULL),
+				 CLUSTER_NORMAL_STOP_PENDING);
+	ut_a148_complete_stop_read(&open);
+	UT_ASSERT_EQ(cluster_semantic_normal_stop_read_identity(&observed, observed_root, boots, NULL),
+				 CLUSTER_NORMAL_STOP_READY);
+	UT_ASSERT(memcmp(&observed, &open, sizeof(open)) == 0);
+	UT_ASSERT(memcmp(observed_root, root, sizeof(root)) == 0);
+	if (ut_current_failed)
+		return;
+	file = fopen(path, "wb");
+	UT_ASSERT(file != NULL);
+	if (file != NULL) {
+		UT_ASSERT_EQ(fwrite(&observed, sizeof(observed), 1, file), 1);
+		UT_ASSERT_EQ(fwrite(observed_root, sizeof(observed_root), 1, file), 1);
+		UT_ASSERT_EQ(fwrite(boots, sizeof(boots), 1, file), 1);
+		UT_ASSERT_EQ(fclose(file), 0);
+	}
 }
 
 UT_TEST(test_a148_stop_read_uses_original_mailbox_before_identity)
@@ -11739,8 +11852,13 @@ static void test_serving_finish_root(void);
 #include "test_cluster_commit_carrier.h"
 
 int
-main(void)
+main(int argc, char **argv)
 {
+	if (argc == 3 && (strcmp(argv[1], "--stop-open-ack-odd") == 0
+					  || strcmp(argv[1], "--stop-open-ack-stable") == 0)) {
+		stop_open_ack_retry(argv[2], strcmp(argv[1], "--stop-open-ack-odd") == 0);
+		return ut_current_failed != 0;
+	}
 	UT_PLAN(397);
 	UT_RUN(test_member_commit_gap_before_all_peer_receipts);
 	UT_RUN(test_member_commit_request_waits_for_real_predecessor_receipts);
