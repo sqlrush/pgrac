@@ -1698,11 +1698,16 @@ UT_TEST(test_phase_writer_death_uses_original_exit_without_fixing_odd)
 
 UT_TEST(test_rf_a1_phase3_establishes_formation_and_phase4_does_not_respawn)
 {
+	TimestampTz start;
+
 	reset_phase_service_fixture(true);
 	cluster_allow_single_node = false;
 	cluster_voting_disks = "disk1,disk2,disk3";
 
+	start = GetCurrentTimestamp();
 	cluster_run_startup_sequence();
+	UT_ASSERT_EQ(cluster_phase3_startup_deadline(),
+				 TimestampTzPlusMilliseconds(start, cluster_phase3_timeout * 1000));
 	UT_ASSERT_EQ((int)cluster_current_phase(), (int)CLUSTER_PHASE_3_RECOVERY);
 	UT_ASSERT_STR_EQ(phase4_events, "CcQqVFXLrG");
 	UT_ASSERT_EQ((int)cluster_authority_readiness_get(), (int)CLUSTER_AUTHORITY_RECOVERY_READY);
@@ -2996,6 +3001,7 @@ UT_TEST(test_rf_a1_cluster_disabled_keeps_phase3_and_phase4_empty)
 	cluster_enabled = false;
 
 	cluster_run_startup_sequence();
+	UT_ASSERT_EQ(cluster_phase3_startup_deadline(), 0);
 	cluster_run_phase4_sequence();
 
 	UT_ASSERT_STR_EQ(phase4_events, "");

@@ -27,6 +27,7 @@
 #include "cluster/cluster_qvotec.h"
 #include "cluster/cluster_reconfig.h"
 #include "cluster/cluster_sf_dep.h"
+#include "cluster/cluster_startup_phase.h"
 #include "cluster/cluster_undo_smgr.h"
 #include "cluster/storage/cluster_undo_block0_current.h"
 #include "storage/ipc.h"
@@ -66,6 +67,12 @@ ProcessInterrupts(void)
 {}
 
 /* Dependency-light tests do not establish a clean startup. */
+TimestampTz
+cluster_phase3_startup_deadline(void)
+{
+	return 0;
+}
+
 bool
 cluster_qvotec_prior_unclean_death(void)
 {
