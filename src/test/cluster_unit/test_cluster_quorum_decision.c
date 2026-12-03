@@ -36,6 +36,7 @@
 
 #include <string.h>
 
+#include "cluster/cluster_epoch.h"
 #include "cluster/cluster_quorum_decision.h"
 
 #undef printf
@@ -400,6 +401,7 @@ static struct {
 	uint64 incarnation[CLUSTER_MAX_NODES];
 	uint64 generation[CLUSTER_MAX_NODES];
 	bool fresh[CLUSTER_MAX_NODES];
+	uint64 cleared[(CLUSTER_MAX_NODES + 63) / 64];
 	bool publishing;
 	bool in_quorum;
 	int begin_count;
@@ -441,6 +443,13 @@ capture_bootstrap_fresh(int32 node, bool fresh)
 }
 
 static void
+capture_bootstrap_cleared(const uint64 *bits)
+{
+	UT_ASSERT(bootstrap_capture.publishing);
+	memcpy(bootstrap_capture.cleared, bits, sizeof(bootstrap_capture.cleared));
+}
+
+static void
 capture_bootstrap_quorum(bool in_quorum)
 {
 	UT_ASSERT(bootstrap_capture.publishing);
@@ -457,6 +466,7 @@ publish_bootstrap_fixture(ClusterVotingSlot *qvotec_slot_matrix,
 						  uint64 heartbeat_timeout_us)
 {
 	const int qvotec_n_disks = N_DISKS;
+	bool disk_readable[N_DISKS];
 	/* This slice exercises bootstrap publication, not the optional INITIAL
 	 * diagnostic. Supply its original context without a new authority. */
 	const bool formation_scan = false;
@@ -465,12 +475,14 @@ publish_bootstrap_fixture(ClusterVotingSlot *qvotec_slot_matrix,
 	int i;
 
 	const uint64 publish_mono_us = UINT64_C(1000000);
+	uint64 alive_cleared[(CLUSTER_MAX_NODES + 63) / 64] = {0};
 	ClusterVotingSlot projected[N_DISKS * CLUSTER_MAX_NODES];
 
 	memset(&bootstrap_capture, 0, sizeof(bootstrap_capture));
 	memset(qvotec_slot_progress, 0, sizeof(qvotec_slot_progress));
 	memcpy(projected, qvotec_slot_matrix, sizeof(projected));
 	for (int disk = 0; disk < N_DISKS; disk++) {
+		disk_readable[disk] = io_states[disk] == CLUSTER_VOTING_DISK_IO_OK;
 		for (uint32 index = 0; index < CLUSTER_MAX_NODES; index++) {
 			ClusterVotingSlot *slot = &projected[disk * CLUSTER_MAX_NODES + index];
 			QvotecSlotProgress *progress = &qvotec_slot_progress[disk][index];
@@ -484,6 +496,7 @@ publish_bootstrap_fixture(ClusterVotingSlot *qvotec_slot_matrix,
 	}
 	(void)decide_quorum_view(projected, io_states, N_DISKS, CLUSTER_MAX_NODES, 0, 1000,
 							 publish_mono_us, heartbeat_timeout_us, &decision);
+#define cluster_reconfig_publish_alive_cleared capture_bootstrap_cleared
 #define cluster_reconfig_bootstrap_publish_begin capture_bootstrap_begin
 #define cluster_reconfig_bootstrap_publish_end capture_bootstrap_end
 #define cluster_reconfig_record_observed_slot capture_bootstrap_slot
@@ -492,6 +505,7 @@ publish_bootstrap_fixture(ClusterVotingSlot *qvotec_slot_matrix,
 #define cluster_conf_lookup_node(node) ((const ClusterNodeInfo *)NULL)
 #include "test_cluster_qvotec_bootstrap_publish.inc"
 #undef cluster_conf_lookup_node
+#undef cluster_reconfig_publish_alive_cleared
 #undef cluster_reconfig_bootstrap_publish_begin
 #undef cluster_reconfig_bootstrap_publish_end
 #undef cluster_reconfig_record_observed_slot
@@ -524,6 +538,7 @@ UT_TEST(test_bootstrap_cannot_pair_clean_old_identity_with_new_alive_bit)
 	UT_ASSERT(bootstrap_capture.in_quorum);
 	UT_ASSERT_EQ(bootstrap_capture.incarnation[1], UINT64_C(1000));
 	UT_ASSERT_EQ(bootstrap_capture.generation[1], UINT64_C(902));
+	UT_ASSERT_EQ(bootstrap_capture.cleared[0], 0);
 	UT_ASSERT(!bootstrap_capture.fresh[1]);
 
 	/* The next ordinary poll converges after all disks carry the new writer.
@@ -534,6 +549,44 @@ UT_TEST(test_bootstrap_cannot_pair_clean_old_identity_with_new_alive_bit)
 	publish_bootstrap_fixture(slots, io, TEST_NOW_US, TEST_HEARTBEAT_TIMEOUT_US);
 	UT_ASSERT_EQ(bootstrap_capture.incarnation[1], UINT64_C(2000));
 	UT_ASSERT(bootstrap_capture.fresh[1]);
+	UT_ASSERT_EQ(bootstrap_capture.cleared[0], 0);
+}
+
+UT_TEST(test_exit_needs_all_readable_disks_and_a_majority)
+{
+	ClusterVotingSlot slots[N_DISKS * CLUSTER_MAX_NODES] = {0};
+	ClusterVotingDiskIoState io[N_DISKS];
+
+	for (int d = 0; d < N_DISKS; d++) {
+		io[d] = CLUSTER_VOTING_DISK_IO_OK;
+		make_slot(&slots[d * CLUSTER_MAX_NODES + 1], d, 1, 1000, 10 + d, 0,
+				  CLUSTER_VOTING_SLOT_FLAG_ALIVE);
+	}
+	/* First write of a clean exit, followed by a crash. */
+	make_slot(&slots[1], 0, 1, 1000, 13, 0, 0);
+	publish_bootstrap_fixture(slots, io, TEST_NOW_US, TEST_HEARTBEAT_TIMEOUT_US);
+	UT_ASSERT_EQ(bootstrap_capture.cleared[0], 0);
+	for (int d = 1; d < N_DISKS; d++)
+		make_slot(&slots[d * CLUSTER_MAX_NODES + 1], d, 1, 1000, 13 + d, 0, 0);
+	publish_bootstrap_fixture(slots, io, TEST_NOW_US, TEST_HEARTBEAT_TIMEOUT_US);
+	UT_ASSERT_EQ(bootstrap_capture.cleared[0], 2);
+	slots[1].current_epoch = 7;
+	publish_bootstrap_fixture(slots, io, TEST_NOW_US, TEST_HEARTBEAT_TIMEOUT_US);
+	UT_ASSERT_EQ(bootstrap_capture.cleared[0], 0);
+	slots[1].current_epoch = 0;
+	slots[1].incarnation++;
+	publish_bootstrap_fixture(slots, io, TEST_NOW_US, TEST_HEARTBEAT_TIMEOUT_US);
+	UT_ASSERT_EQ(bootstrap_capture.cleared[0], 0);
+	memset(&slots[1], 0, sizeof(slots[1]));
+	publish_bootstrap_fixture(slots, io, TEST_NOW_US, TEST_HEARTBEAT_TIMEOUT_US);
+	UT_ASSERT_EQ(bootstrap_capture.cleared[0], 0);
+	io[0] = CLUSTER_VOTING_DISK_IO_FAILED;
+	publish_bootstrap_fixture(slots, io, TEST_NOW_US, TEST_HEARTBEAT_TIMEOUT_US);
+	UT_ASSERT_EQ(bootstrap_capture.cleared[0], 2);
+	io[1] = CLUSTER_VOTING_DISK_IO_FAILED;
+	memset(&slots[CLUSTER_MAX_NODES + 1], 0, sizeof(slots[1]));
+	publish_bootstrap_fixture(slots, io, TEST_NOW_US, TEST_HEARTBEAT_TIMEOUT_US);
+	UT_ASSERT_EQ(bootstrap_capture.cleared[0], 0);
 }
 
 UT_TEST(test_bootstrap_selected_disk_must_be_trusted)
@@ -549,6 +602,10 @@ UT_TEST(test_bootstrap_selected_disk_must_be_trusted)
 	UT_ASSERT(bootstrap_capture.in_quorum);
 	UT_ASSERT_EQ(bootstrap_capture.incarnation[1], UINT64_C(1000));
 	UT_ASSERT(!bootstrap_capture.fresh[1]);
+
+	slots[2 * CLUSTER_MAX_NODES + 1].flags = 0;
+	publish_bootstrap_fixture(slots, io, TEST_NOW_US, TEST_HEARTBEAT_TIMEOUT_US);
+	UT_ASSERT_EQ(bootstrap_capture.cleared[0], 0);
 }
 
 UT_TEST(test_bootstrap_selected_heartbeat_boundary_and_missing_identity)
@@ -583,7 +640,7 @@ UT_TEST(test_bootstrap_selected_heartbeat_boundary_and_missing_identity)
 int
 main(void)
 {
-	UT_PLAN(17);
+	UT_PLAN(18);
 	UT_RUN(test_d_1_three_disks_all_ok_majority);
 	UT_RUN(test_d_2_two_of_three_disks_ok_still_majority);
 	UT_RUN(test_d_3_one_of_three_disks_ok_uncertain);
@@ -598,6 +655,7 @@ main(void)
 	UT_RUN(test_d_12_stale_collision_ignored);
 	UT_RUN(test_d_13_epoch_recovery_includes_stale_slots);
 	UT_RUN(test_d_10_null_inputs_lost_defensive);
+	UT_RUN(test_exit_needs_all_readable_disks_and_a_majority);
 	UT_RUN(test_bootstrap_cannot_pair_clean_old_identity_with_new_alive_bit);
 	UT_RUN(test_bootstrap_selected_disk_must_be_trusted);
 	UT_RUN(test_bootstrap_selected_heartbeat_boundary_and_missing_identity);

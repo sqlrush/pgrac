@@ -1382,6 +1382,32 @@ UT_TEST(test_reconfig_shmem_size_positive)
 }
 
 
+UT_TEST(test_stop_exit_requires_the_same_completed_poll)
+{
+	const int node = CLUSTER_MAX_NODES - 1;
+	uint64 cleared[(CLUSTER_MAX_NODES + 63) / 64] = {0};
+
+	cleared[node / 64] = UINT64_C(1) << (node % 64);
+	reconfig_init_done = false;
+	cluster_reconfig_shmem_init();
+	UT_ASSERT(!cluster_reconfig_observed_exit_matches(node, 17, 23));
+	cluster_reconfig_bootstrap_publish_begin();
+	cluster_reconfig_record_observed_slot(node, 17, 23, CLUSTER_EPOCH_INITIAL);
+	cluster_reconfig_publish_alive_cleared(cleared);
+	UT_ASSERT(!cluster_reconfig_observed_exit_matches(node, 17, 23));
+	cluster_reconfig_bootstrap_publish_end();
+	UT_ASSERT(cluster_reconfig_observed_exit_matches(node, 17, 23));
+	UT_ASSERT(!cluster_reconfig_observed_exit_matches(node, 18, 23));
+	UT_ASSERT(!cluster_reconfig_observed_exit_matches(node, 17, 24));
+	cluster_reconfig_bootstrap_revoke();
+	UT_ASSERT(!cluster_reconfig_observed_exit_matches(node, 17, 23));
+	cluster_reconfig_bootstrap_publish_begin();
+	cluster_reconfig_record_observed_slot(node, 17, 23, 8);
+	cluster_reconfig_publish_alive_cleared(cleared);
+	cluster_reconfig_bootstrap_publish_end();
+	UT_ASSERT(!cluster_reconfig_observed_exit_matches(node, 17, 23));
+}
+
 UT_TEST(test_reconfig_shmem_init_idempotent)
 {
 	ReconfigEvent evt;
@@ -1528,7 +1554,7 @@ UT_TEST(test_startup_formation_lock_busy_with_pgproc)
 /* spec-5.15A: the node-local replacement episode is part of the existing
  * reconfig region and starts as the exact canonical empty image.  Together
  * with the v3 mailbox widening plus P04's volatile fast-rejoin evidence this
- * is the 13,936-byte shared state shape. */
+ * is the 13,952-byte shared state shape. */
 UT_TEST(test_reconfig_replacement_episode_is_embedded_and_zero_initialized)
 {
 	ClusterReconfigState *state;
@@ -1539,7 +1565,7 @@ UT_TEST(test_reconfig_replacement_episode_is_embedded_and_zero_initialized)
 	state = (ClusterReconfigState *)reconfig_shmem_storage;
 	memset(&empty_episode, 0, sizeof(empty_episode));
 
-	UT_ASSERT_EQ(sizeof(ClusterReconfigState), 13936);
+	UT_ASSERT_EQ(sizeof(ClusterReconfigState), 13952);
 	UT_ASSERT_EQ(memcmp(&state->replacement_episode, &empty_episode, sizeof(empty_episode)), 0);
 }
 
@@ -2742,6 +2768,12 @@ ut_prepare_exact_r4_membership(void)
 static bool ut_stop_tail_proved;
 static ClusterSemanticActivationRecord ut_stop_open;
 static uint8 ut_stop_root[CLUSTER_UNDO_ROOT_DESCRIPTOR_BYTES];
+
+bool
+cluster_normal_stop_requested(void)
+{
+	return ut_stop_tail_proved;
+}
 
 /* Five-leg owner proof is tested through the actual exchange in the
  * normal-stop suite. Here only that boundary input is supplied; membership
@@ -5597,7 +5629,7 @@ UT_TEST(test_reconfig_region3_mailbox_request_word_is_exact_duplex)
 
 	ut_join_setup();
 	state = (ClusterReconfigState *)reconfig_shmem_storage;
-	UT_ASSERT_EQ(sizeof(ClusterReconfigState), 13936);
+	UT_ASSERT_EQ(sizeof(ClusterReconfigState), 13952);
 	UT_ASSERT_EQ(CLUSTER_JOIN_MARKER_REQUEST_TARGET_MASK, UINT32_C(0x0000007f));
 	UT_ASSERT_EQ(CLUSTER_JOIN_MARKER_REQUEST_RESERVED_MASK, UINT32_C(0x7fffff80));
 	UT_ASSERT_EQ(CLUSTER_JOIN_MARKER_REQUEST_VERIFY_COMMITTED_CLOSED, UINT32_C(0x80000000));
@@ -8693,6 +8725,7 @@ main(void)
 	UT_RUN(test_reconfig_event_sizeof_bounds);
 	UT_RUN(test_reconfig_shmem_size_positive);
 	UT_RUN(test_reconfig_shmem_init_idempotent);
+	UT_RUN(test_stop_exit_requires_the_same_completed_poll);
 	UT_RUN(test_membership_cut_generation_uses_original_shmem_owner);
 	UT_RUN(test_formation_snapshot_no_pgproc_never_blocks_on_reconfig_lock);
 	UT_RUN(test_self_join_admitted_no_pgproc_never_blocks_on_reconfig_lock);

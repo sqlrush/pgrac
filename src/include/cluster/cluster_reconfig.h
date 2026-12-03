@@ -531,13 +531,17 @@ typedef struct ClusterReconfigState {
 	ClusterFormationCommitMarker startup_formation;
 	ClusterFenceMarker startup_expected_fence;
 	uint64 startup_formation_incarnations[CLUSTER_MAX_NODES];
+
+	/* Same-boot INITIAL exit on every readable disk, with a readable majority.
+	 * A zero bit conveys no exit evidence. Published under observed_bootstrap_seq. */
+	pg_atomic_uint64 observed_alive_cleared[(CLUSTER_MAX_NODES + 63) / 64];
 } ClusterReconfigState;
 
 /* PGRAC: includes the observation sequence and exact startup cohort binding;
  * the allocator uses sizeof, and all processes require the same build.
  * Author: SqlRush <sqlrush@gmail.com> */
-StaticAssertDecl(sizeof(ClusterReconfigState) == 13936,
-				 "cluster reconfig state must remain exactly 13,936 bytes");
+StaticAssertDecl(sizeof(ClusterReconfigState) == 13952,
+				 "cluster reconfig state must remain exactly 13,952 bytes");
 
 
 /* ============================================================
@@ -767,6 +771,10 @@ extern bool cluster_reconfig_get_observed_fresh_alive(int32 node_id);
  */
 extern void cluster_reconfig_bootstrap_publish_begin(void);
 extern void cluster_reconfig_bootstrap_publish_in_quorum(bool in_quorum);
+extern void cluster_reconfig_publish_alive_cleared(const uint64 *cleared);
+extern uint64 cluster_reconfig_stop_observation_sequence(void);
+extern bool cluster_reconfig_observed_exit_matches(int32 node_id, uint64 incarnation,
+												   uint64 generation);
 extern void cluster_reconfig_bootstrap_publish_end(void);
 /* The poll owner can lose its clock before reading any new slot evidence. */
 static inline void

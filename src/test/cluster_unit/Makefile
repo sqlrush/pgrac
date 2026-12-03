@@ -1251,14 +1251,14 @@ test_cluster_normal_stop_lms.inc: $(top_srcdir)/src/backend/cluster/cluster_lms.
 	     emit { print } /^}/ { emit=0 } END { if (count != 2) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
-test_cluster_normal_stop: test_cluster_normal_stop.c test_cluster_normal_stop_cleaner.inc test_cluster_normal_stop_sinval.inc test_cluster_normal_stop_lms.inc unit_test.h \
+test_cluster_normal_stop: test_cluster_normal_stop.c test_cluster_qvotec_observation.inc test_cluster_stop_membership_observation.inc test_cluster_stop_activation_product.o test_cluster_normal_stop_cleaner.inc test_cluster_normal_stop_sinval.inc test_cluster_normal_stop_lms.inc unit_test.h \
 		$(top_srcdir)/src/backend/cluster/cluster_service_observe.c cluster_unit_service_stubs.o \
 		$(top_srcdir)/src/backend/cluster/cluster_clean_leave.c \
 		$(top_srcdir)/src/backend/cluster/cluster_control_root_private.h \
 		$(top_srcdir)/src/backend/cluster/cluster_lms_data_plane.c \
 		$(top_srcdir)/src/include/cluster/cluster_clean_leave.h $(CLUSTER_CLEAN_LEAVE_POLICY_O)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
-		$(CLUSTER_CLEAN_LEAVE_POLICY_O) \
+		$(CLUSTER_CLEAN_LEAVE_POLICY_O) test_cluster_stop_activation_product.o \
 		cluster_unit_service_stubs.o \
 		$(top_builddir)/src/common/libpgcommon_srv.a \
 		$(CLUSTER_UNIT_PORT_LIBS) \
@@ -5008,6 +5008,7 @@ check_r11_source_removal_census:
 # ----------
 clean distclean maintainer-clean:
 	rm -f test_cluster_writeback_retained_sources.inc test_cluster_writeback_retained_sources.inc.tmp
+	rm -f test_cluster_qvotec_observation.inc test_cluster_qvotec_observation.inc.tmp
 	rm -f test_cluster_scn_finish.inc test_cluster_scn_finish.inc.tmp
 	rm -f test_cluster_relation_size.inc
 	rm -f test_cluster_pcm_master_receipt.inc test_cluster_pcm_master_receipt.inc.tmp
@@ -5246,7 +5247,17 @@ cluster_qvotec_io_test.o: cluster_qvotec_io_test.c $(top_srcdir)/src/backend/clu
 
 # Retain the actual functions reached by the voting fixture, not unrelated
 # startup-directory and postmaster entry points from the same source file.
-test_cluster_qvotec_activation_product.o: $(top_srcdir)/src/backend/cluster/cluster_semantic_activation.c
+# The leave fixture supplies these semantic-owner leaves for its ordinary cases.
+test_cluster_stop_activation_product.o: test_cluster_qvotec_activation_product.c \
+		$(top_srcdir)/src/backend/cluster/cluster_semantic_activation.c
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections \
+		-Dcluster_semantic_normal_stop_match=test_stop_product_match \
+		-Dcluster_semantic_normal_stop_poll=test_stop_product_poll \
+		-Dcluster_semantic_normal_stop_current_epoch=test_stop_product_epoch \
+		-Dcluster_semantic_normal_stop_read_identity=test_stop_product_read -c $< -o $@
+
+test_cluster_qvotec_activation_product.o: test_cluster_qvotec_activation_product.c \
+		$(top_srcdir)/src/backend/cluster/cluster_semantic_activation.c
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
 
 test_cluster_storage_quorum_product.o: $(top_srcdir)/src/backend/cluster/cluster_storage_quorum.c \
@@ -5254,7 +5265,17 @@ test_cluster_storage_quorum_product.o: $(top_srcdir)/src/backend/cluster/cluster
 	$(CC) $(CFLAGS) $(CPPFLAGS) -Dclock_gettime=cluster_qvotec_test_clock_gettime \
 		-ffunction-sections -fdata-sections -c $< -o $@
 
-test_cluster_qvotec: test_cluster_qvotec.c unit_test.h \
+# Build the four-member voting fixture against the actual shared observation
+# functions. Only their local shared-memory attachment is supplied by the test.
+test_cluster_qvotec_observation.inc: $(top_srcdir)/src/backend/cluster/cluster_reconfig.c Makefile
+	awk '/^#else \/\* !USE_PGRAC_CLUSTER/ { exit } \
+	     /^cluster_reconfig_(record_observed_slot|get_observed_slot|get_observed_epoch|bootstrap_publish_begin|bootstrap_publish_end|publish_alive_cleared|observed_exit_matches|stop_observation_sequence)\(/ { print prev; emit=1; n++ } \
+	     emit { print } /^}/ { emit=0 } { prev=$$0 } \
+	     END { if (n != 8 || emit) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
+test_cluster_qvotec: test_cluster_qvotec.c unit_test.h test_cluster_qvotec_observation.inc \
+		$(top_srcdir)/src/include/cluster/cluster_reconfig.h \
 		$(top_srcdir)/src/include/cluster/cluster_qvotec.h \
 		$(top_srcdir)/src/include/cluster/cluster_storage_quorum.h \
 		cluster_unit_no_normal_stop.h \
@@ -7945,6 +7966,17 @@ test_cluster_r4_activation_fsm: test_cluster_r4_activation_fsm.c unit_test.h tes
 		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) \
 		$(CLUSTER_UNIT_CRYPTOHASH_O) $(top_builddir)/src/common/libpgcommon_srv.a \
 		$(CLUSTER_UNIT_PORT_LIBS) $(LDFLAGS) -lssl -lcrypto -o $@
+
+# Pass the actual semantic stop identity to the isolated stop-controller fixture.
+.PHONY: check_stop_open_ack_retry
+check: check_stop_open_ack_retry
+check_stop_open_ack_retry: test_cluster_r4_activation_fsm test_cluster_normal_stop
+	@set -e; input=$$(mktemp ./stop-open-ack.XXXXXX); trap 'rm -f "$$input"' 0; \
+	for vote in stable odd; do \
+		./test_cluster_r4_activation_fsm --stop-open-ack-$$vote "$$input"; \
+		./test_cluster_normal_stop --finish-stop-open-ack "$$input"; \
+		echo "# OPEN ACK admitted, gate open, RELEASE sealed, QVOTEC cleared ($$vote)"; \
+	done; echo "ok - retained OPEN ACK reaches normal-stop seal"
 
 # Stage 8 R4 D6 lifecycle/store RED tranche: link the real heap HOT lifecycle,
 # index-handler ownership switch, executor buffer-slot implementation and heap

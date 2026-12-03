@@ -716,6 +716,8 @@ cluster_reconfig_shmem_init(void)
 		}
 		/* RF-ROOT P9 verification (cold-formation): bootstrap publication
 		 * seqlock starts even (stable, seq 0) + in-quorum snapshot closed. */
+		for (int i = 0; i < lengthof(ReconfigShmem->observed_alive_cleared); i++)
+			pg_atomic_init_u64(&ReconfigShmem->observed_alive_cleared[i], 0);
 		pg_atomic_init_u64(&ReconfigShmem->observed_bootstrap_seq, 0);
 		pg_atomic_init_u64(&ReconfigShmem->bootstrap_in_quorum, 0);
 
@@ -2330,7 +2332,53 @@ cluster_reconfig_bootstrap_publish_begin(void)
 	if (ReconfigShmem != NULL) {
 		pg_atomic_fetch_add_u64(&ReconfigShmem->observed_bootstrap_seq, 1);
 		pg_write_barrier();
+		/* An aborted poll also opens this window, but publishes no slots. */
+		for (int i = 0; i < lengthof(ReconfigShmem->observed_alive_cleared); i++)
+			pg_atomic_write_u64(&ReconfigShmem->observed_alive_cleared[i], 0);
 	}
+}
+
+void
+cluster_reconfig_publish_alive_cleared(const uint64 *cleared)
+{
+	if (ReconfigShmem != NULL)
+		for (int i = 0; i < lengthof(ReconfigShmem->observed_alive_cleared); i++)
+			pg_atomic_write_u64(&ReconfigShmem->observed_alive_cleared[i], cleared[i]);
+}
+
+/* Bracket stop-only observations, including the selected boot and generation. */
+uint64
+cluster_reconfig_stop_observation_sequence(void)
+{
+	uint64 seq;
+
+	pg_read_barrier();
+	seq = ReconfigShmem == NULL ? 0 : pg_atomic_read_u64(&ReconfigShmem->observed_bootstrap_seq);
+	pg_read_barrier();
+	return seq;
+}
+
+/* Bind the all-readable-disks exit proof to its published identity. */
+bool
+cluster_reconfig_observed_exit_matches(int32 node_id, uint64 incarnation, uint64 generation)
+{
+	uint64 seq;
+	bool matches;
+
+	if (ReconfigShmem == NULL || node_id < 0 || node_id >= CLUSTER_MAX_NODES
+		|| incarnation == 0 || generation == 0)
+		return false;
+	seq = pg_atomic_read_u64(&ReconfigShmem->observed_bootstrap_seq);
+	if (seq == 0 || (seq & 1) != 0)
+		return false;
+	pg_read_barrier();
+	matches = pg_atomic_read_u64(&ReconfigShmem->observed_incarnation[node_id]) == incarnation
+			  && pg_atomic_read_u64(&ReconfigShmem->observed_generation[node_id]) == generation
+			  && pg_atomic_read_u64(&ReconfigShmem->observed_epoch[node_id]) == CLUSTER_EPOCH_INITIAL
+			  && (pg_atomic_read_u64(&ReconfigShmem->observed_alive_cleared[node_id / 64])
+				  & (UINT64_C(1) << (node_id % 64))) != 0;
+	pg_read_barrier();
+	return matches && seq == pg_atomic_read_u64(&ReconfigShmem->observed_bootstrap_seq);
 }
 
 void
@@ -7886,9 +7934,14 @@ cluster_reconfig_r4_membership_observations_current(
 	ClusterR4MembershipSnapshot *candidate, bool freeze_generations,
 	const ClusterSemanticActivationRecord *stop_record, const uint8 *stop_root, int32 terminal_peer)
 {
+	bool has_stop_identity = stop_record != NULL && stop_root != NULL;
+	/* The serving observer also calls the semantic stop matcher. */
+	bool stopping = has_stop_identity && cluster_normal_stop_requested();
+	uint64 seq = stopping ? cluster_reconfig_stop_observation_sequence() : 0;
 	int node;
 
-	if (candidate == NULL || cluster_qvotec_get_status() != CLUSTER_QVOTEC_READY
+	if ((stopping && (seq & 1) != 0) || candidate == NULL
+		|| cluster_qvotec_get_status() != CLUSTER_QVOTEC_READY
 		|| !cluster_qvotec_in_quorum() || cluster_epoch_get_current() != candidate->formation_epoch
 		|| !cluster_storage_quorum_allows_members(candidate->admitted_members_lo,
 												  candidate->admitted_members_hi)
@@ -7897,6 +7950,8 @@ cluster_reconfig_r4_membership_observations_current(
 	for (node = 0; node < CLUSTER_MAX_NODES; node++) {
 		uint64 generation = 0;
 		uint64 incarnation = 0;
+		uint64 epoch;
+		bool stale;
 		bool admitted = node < 64
 							? (candidate->admitted_members_lo & (UINT64_C(1) << node)) != 0
 							: (candidate->admitted_members_hi & (UINT64_C(1) << (node - 64))) != 0;
@@ -7905,19 +7960,28 @@ cluster_reconfig_r4_membership_observations_current(
 			continue;
 		if (cluster_conf_lookup_node(node) == NULL
 			|| !cluster_reconfig_get_observed_slot(node, &incarnation, &generation)
-			|| generation == 0 || incarnation != candidate->admitted_incarnation[node]
-			|| (node != terminal_peer && !cluster_reconfig_get_observed_fresh_alive(node)
-				&& (stop_record == NULL || stop_root == NULL || node == cluster_node_id
-					|| !cluster_normal_stop_peer_receipt_tail(stop_record, stop_root, node,
-															  incarnation)))
-			|| cluster_reconfig_get_observed_epoch(node) != candidate->formation_epoch)
+			|| generation == 0 || incarnation != candidate->admitted_incarnation[node])
 			return false;
+		/* Normal membership still needs a current heartbeat and epoch.
+		 * RELEASE receipts cover a stopped peer's liveness. Only a complete
+		 * same-boot exit can also account for its INITIAL epoch. */
+		stale = node != terminal_peer && !cluster_reconfig_get_observed_fresh_alive(node);
+		epoch = cluster_reconfig_get_observed_epoch(node);
+		if (stale || epoch != candidate->formation_epoch) {
+			if (!has_stop_identity || node == cluster_node_id
+				|| !cluster_normal_stop_peer_receipt_tail(stop_record, stop_root, node, incarnation))
+				return false;
+			if (epoch != candidate->formation_epoch
+				&& (!stopping || epoch != CLUSTER_EPOCH_INITIAL
+					|| !cluster_reconfig_observed_exit_matches(node, incarnation, generation)))
+				return false;
+		}
 		if (freeze_generations)
 			candidate->observed_generation[node] = generation;
 		else if (candidate->observed_generation[node] != generation)
 			return false;
 	}
-	return true;
+	return !stopping || seq == cluster_reconfig_stop_observation_sequence();
 }
 
 /* Exact projection of the admitted MEMBER SSOT, also used by initial mount.
@@ -10656,6 +10720,24 @@ cluster_reconfig_get_observed_fresh_alive(int32 node_id pg_attribute_unused())
 void
 cluster_reconfig_bootstrap_publish_begin(void)
 {}
+
+void
+cluster_reconfig_publish_alive_cleared(const uint64 *cleared pg_attribute_unused())
+{}
+
+uint64
+cluster_reconfig_stop_observation_sequence(void)
+{
+	return 0;
+}
+
+bool
+cluster_reconfig_observed_exit_matches(int32 node_id pg_attribute_unused(),
+									   uint64 incarnation pg_attribute_unused(),
+									   uint64 generation pg_attribute_unused())
+{
+	return false;
+}
 
 void
 cluster_reconfig_bootstrap_publish_in_quorum(bool in_quorum pg_attribute_unused())
