@@ -716,6 +716,8 @@ cluster_reconfig_shmem_init(void)
 		}
 		/* RF-ROOT P9 verification (cold-formation): bootstrap publication
 		 * seqlock starts even (stable, seq 0) + in-quorum snapshot closed. */
+		for (int i = 0; i < lengthof(ReconfigShmem->observed_alive_cleared); i++)
+			pg_atomic_init_u64(&ReconfigShmem->observed_alive_cleared[i], 0);
 		pg_atomic_init_u64(&ReconfigShmem->observed_bootstrap_seq, 0);
 		pg_atomic_init_u64(&ReconfigShmem->bootstrap_in_quorum, 0);
 
@@ -2309,7 +2311,42 @@ cluster_reconfig_bootstrap_publish_begin(void)
 	if (ReconfigShmem != NULL) {
 		pg_atomic_fetch_add_u64(&ReconfigShmem->observed_bootstrap_seq, 1);
 		pg_write_barrier();
+		/* An aborted poll also opens this window, but publishes no slots. */
+		for (int i = 0; i < lengthof(ReconfigShmem->observed_alive_cleared); i++)
+			pg_atomic_write_u64(&ReconfigShmem->observed_alive_cleared[i], 0);
 	}
+}
+
+void
+cluster_reconfig_publish_alive_cleared(const uint64 *cleared)
+{
+	if (ReconfigShmem != NULL)
+		for (int i = 0; i < lengthof(ReconfigShmem->observed_alive_cleared); i++)
+			pg_atomic_write_u64(&ReconfigShmem->observed_alive_cleared[i], cleared[i]);
+}
+
+/* Only retention of an already completed OPEN at normal stop may consume this.
+ * Bind the raw bit to the same selected boot, generation and INITIAL epoch. */
+bool
+cluster_reconfig_observed_exit_matches(int32 node_id, uint64 incarnation, uint64 generation)
+{
+	uint64 seq;
+	bool matches;
+
+	if (ReconfigShmem == NULL || node_id < 0 || node_id >= CLUSTER_MAX_NODES
+		|| incarnation == 0 || generation == 0)
+		return false;
+	seq = pg_atomic_read_u64(&ReconfigShmem->observed_bootstrap_seq);
+	if (seq == 0 || (seq & 1) != 0)
+		return false;
+	pg_read_barrier();
+	matches = pg_atomic_read_u64(&ReconfigShmem->observed_incarnation[node_id]) == incarnation
+			  && pg_atomic_read_u64(&ReconfigShmem->observed_generation[node_id]) == generation
+			  && pg_atomic_read_u64(&ReconfigShmem->observed_epoch[node_id]) == CLUSTER_EPOCH_INITIAL
+			  && (pg_atomic_read_u64(&ReconfigShmem->observed_alive_cleared[node_id / 64])
+				  & (UINT64_C(1) << (node_id % 64))) != 0;
+	pg_read_barrier();
+	return matches && seq == pg_atomic_read_u64(&ReconfigShmem->observed_bootstrap_seq);
 }
 
 void
@@ -10635,6 +10672,18 @@ cluster_reconfig_get_observed_fresh_alive(int32 node_id pg_attribute_unused())
 void
 cluster_reconfig_bootstrap_publish_begin(void)
 {}
+
+void
+cluster_reconfig_publish_alive_cleared(const uint64 *cleared pg_attribute_unused())
+{}
+
+bool
+cluster_reconfig_observed_exit_matches(int32 node_id pg_attribute_unused(),
+									   uint64 incarnation pg_attribute_unused(),
+									   uint64 generation pg_attribute_unused())
+{
+	return false;
+}
 
 void
 cluster_reconfig_bootstrap_publish_in_quorum(bool in_quorum pg_attribute_unused())

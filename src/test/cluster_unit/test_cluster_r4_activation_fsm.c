@@ -281,6 +281,7 @@ static uint64 test_qvotec_self_incarnation = UINT64_C(0x445566778899aabb);
 static uint64 test_last_admitted_incarnation = UINT64_C(0x445566778899aabb);
 static uint64 test_remote_admitted_incarnations[CLUSTER_MAX_NODES];
 static bool test_observed_slot_valid[CLUSTER_MAX_NODES];
+static bool test_observed_slot_cleared[CLUSTER_MAX_NODES];
 static uint64 test_observed_slot_incarnation[CLUSTER_MAX_NODES];
 static uint64 test_observed_slot_generation[CLUSTER_MAX_NODES];
 static uint64 test_observed_slot_epoch[CLUSTER_MAX_NODES];
@@ -784,6 +785,15 @@ uint64
 cluster_reconfig_get_observed_epoch(int32 node_id)
 {
 	return node_id >= 0 && node_id < CLUSTER_MAX_NODES ? test_observed_slot_epoch[node_id] : 0;
+}
+
+bool
+cluster_reconfig_observed_exit_matches(int32 node, uint64 incarnation, uint64 generation)
+{
+	return node >= 0 && node < CLUSTER_MAX_NODES && test_observed_slot_valid[node]
+		   && test_observed_slot_cleared[node] && test_observed_slot_epoch[node] == 0
+		   && test_observed_slot_incarnation[node] == incarnation
+		   && test_observed_slot_generation[node] == generation;
 }
 
 int
@@ -1397,6 +1407,7 @@ test_gate_reset(void)
 	test_qvotec_self_incarnation = UINT64_C(0x445566778899aabb);
 	test_last_admitted_incarnation = UINT64_C(0x445566778899aabb);
 	memset(test_remote_admitted_incarnations, 0, sizeof(test_remote_admitted_incarnations));
+	memset(test_observed_slot_cleared, 0, sizeof(test_observed_slot_cleared));
 	memset(test_observed_slot_valid, 0, sizeof(test_observed_slot_valid));
 	memset(test_observed_slot_incarnation, 0, sizeof(test_observed_slot_incarnation));
 	memset(test_observed_slot_generation, 0, sizeof(test_observed_slot_generation));
@@ -8173,6 +8184,44 @@ UT_TEST(test_145h_resource_x_open_carrier_survives_unavailable_snapshot)
 	test_gate_reset();
 }
 
+/* The completed carrier belongs to the same four boots. QVOTEC selects
+ * the peers' exit records after the admitted snapshot becomes unavailable. */
+static void
+check_exit_record_retention(bool stopping)
+{
+	ClusterSemanticAdmissionToken token;
+	ClusterSemanticActivationAckTableV1 before;
+
+	ut_resource_x_open_carrier_setup(&token);
+	before = *SemanticActivationAckTable;
+	test_terminal_stop = stopping;
+	test_membership_snapshot_valid = false;
+	for (int peer = 1; peer < 4; peer++) {
+		test_observed_slot_cleared[peer] = true;
+		test_observed_slot_valid[peer] = true;
+		test_observed_slot_epoch[peer] = 0;
+		test_observed_slot_generation[peer] = 15;
+		test_observed_slot_incarnation[peer] = before.expected[peer].boot_id;
+	}
+	semantic_activation_ack_lmon_drain();
+	if (stopping)
+		UT_ASSERT(memcmp(&before, SemanticActivationAckTable, sizeof(before)) == 0);
+	else
+		UT_ASSERT_EQ(SemanticActivationAckTable->expected_members_lo, 0);
+	test_terminal_stop = false;
+	test_gate_reset();
+}
+
+UT_TEST(test_stopping_retains_completed_open_after_peer_exits)
+{
+	check_exit_record_retention(true);
+}
+
+UT_TEST(test_running_rejects_initial_peer_epoch_for_completed_open)
+{
+	check_exit_record_retention(false);
+}
+
 /* An exact snapshot with a different formation is contradictory evidence,
  * not temporary unavailability.  The completed carrier belongs to the old
  * round and must be invalidated as a whole. */
@@ -11454,7 +11503,7 @@ static void test_serving_finish_root(void);
 int
 main(void)
 {
-	UT_PLAN(387);
+	UT_PLAN(389);
 	UT_RUN(test_member_commit_gap_before_all_peer_receipts);
 	UT_RUN(test_member_commit_request_waits_for_real_predecessor_receipts);
 	UT_RUN(test_member_commit_request_rejects_old_or_changed_identity);
@@ -11743,6 +11792,8 @@ main(void)
 	UT_RUN(test_ordinary_open_reaches_real_master_route_and_stale_peer_does_not);
 	UT_RUN(test_r4_peer_ordinary_open_rechecks_every_member_and_feature);
 	UT_RUN(test_145h_resource_x_open_carrier_survives_unavailable_snapshot);
+	UT_RUN(test_stopping_retains_completed_open_after_peer_exits);
+	UT_RUN(test_running_rejects_initial_peer_epoch_for_completed_open);
 	UT_RUN(test_145i_resource_x_open_carrier_invalidates_formation_drift);
 	UT_RUN(test_resource_x_capture_returns_only_the_current_open_peer_boot);
 	UT_RUN(test_145j_resource_x_peer_match_reports_first_failed_predicate);

@@ -800,7 +800,7 @@ static bool semantic_activation_ack_current_authority(int32 local_node_id, uint6
 													  int32 *out_coordinator_node)
 	pg_attribute_unused();
 static bool semantic_activation_ack_terminal_identity_not_contradicted(
-	const ClusterSemanticActivationAckTableV1 *image);
+	const ClusterSemanticActivationAckTableV1 *image, bool stopping_open);
 static bool semantic_activation_ack_member_present(uint64 members_lo, uint64 members_hi,
 												   int32 node_id);
 static bool
@@ -1274,7 +1274,7 @@ semantic_activation_ack_current_authority(int32 local_node_id, uint64 *out_membe
  */
 static bool
 semantic_activation_ack_terminal_identity_not_contradicted(
-	const ClusterSemanticActivationAckTableV1 *image)
+	const ClusterSemanticActivationAckTableV1 *image, bool stopping_open)
 {
 	uint64 snapshot_members_lo = 0;
 	uint64 snapshot_members_hi = 0;
@@ -1320,11 +1320,17 @@ semantic_activation_ack_terminal_identity_not_contradicted(
 			uint64 observed_generation = 0;
 
 			if (cluster_reconfig_get_observed_slot(node, &observed_incarnation,
-												   &observed_generation)
-				&& (observed_generation == 0
-					|| observed_incarnation != image->expected[node].boot_id
-					|| cluster_reconfig_get_observed_epoch(node) != image->transition_epoch))
-				return false;
+												   &observed_generation)) {
+				uint64 epoch = cluster_reconfig_get_observed_epoch(node);
+
+				if (observed_generation == 0 || observed_incarnation != image->expected[node].boot_id)
+					return false;
+				if (epoch != image->transition_epoch
+					&& !(stopping_open && epoch == CLUSTER_EPOCH_INITIAL
+						 && cluster_reconfig_observed_exit_matches(node, observed_incarnation,
+																   observed_generation)))
+					return false;
+			}
 		}
 	}
 
@@ -3526,7 +3532,7 @@ semantic_activation_ack_carrier_not_contradicted(
 		|| snapshot->active_bits != image->source_feature_bitmap
 		|| snapshot->formation_epoch != image->transition_epoch
 		|| cluster_epoch_get_current() != image->transition_epoch
-		|| !semantic_activation_ack_terminal_identity_not_contradicted(image))
+		|| !semantic_activation_ack_terminal_identity_not_contradicted(image, false))
 		return false;
 
 	if (!snapshot->transition_closed) {
@@ -3790,7 +3796,8 @@ semantic_activation_ack_lmon_drain(void)
 			&& terminal_snapshot.record_generation == terminal_image.record_generation
 			&& terminal_snapshot.formation_epoch == terminal_image.transition_epoch
 			&& cluster_epoch_get_current() == terminal_snapshot.formation_epoch
-			&& semantic_activation_ack_terminal_identity_not_contradicted(&terminal_image))
+			&& semantic_activation_ack_terminal_identity_not_contradicted(&terminal_image,
+																	cluster_normal_stop_requested()))
 			return;
 		closed_image_valid = semantic_activation_ack_table_snapshot(&closed_image);
 		closed_snapshot_valid

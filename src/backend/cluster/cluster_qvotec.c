@@ -4825,6 +4825,7 @@ poll_reject_pending:
 	 */
 	{
 		uint32 node;
+		uint64 alive_cleared[(CLUSTER_MAX_NODES + 63) / 64] = {0};
 		uint64 publish_mono_us = cluster_storage_quorum_now_us();
 
 		if (publish_mono_us < post_io_mono_us) {
@@ -4852,6 +4853,9 @@ poll_reject_pending:
 					best_disk = i;
 				}
 			}
+			if (best_slot != NULL && io_states[best_disk] == CLUSTER_VOTING_DISK_IO_OK
+				&& (best_slot->flags & CLUSTER_VOTING_SLOT_FLAG_ALIVE) == 0)
+				alive_cleared[node / 64] |= UINT64_C(1) << (node % 64);
 			cluster_reconfig_record_observed_slot((int32)node, best_incarnation, best_gen,
 												  best_epoch);
 			/* A node-level alive bit may come from a different incarnation
@@ -4882,6 +4886,7 @@ poll_reject_pending:
 				}
 			}
 		}
+		cluster_reconfig_publish_alive_cleared(alive_cleared);
 		cluster_reconfig_bootstrap_publish_in_quorum(decision.quorum_state
 													 == CLUSTER_QVOTEC_QUORUM_OK);
 		cluster_reconfig_bootstrap_publish_end();

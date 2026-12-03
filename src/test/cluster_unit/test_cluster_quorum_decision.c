@@ -400,6 +400,7 @@ static struct {
 	uint64 incarnation[CLUSTER_MAX_NODES];
 	uint64 generation[CLUSTER_MAX_NODES];
 	bool fresh[CLUSTER_MAX_NODES];
+	uint64 cleared[(CLUSTER_MAX_NODES + 63) / 64];
 	bool publishing;
 	bool in_quorum;
 	int begin_count;
@@ -441,6 +442,13 @@ capture_bootstrap_fresh(int32 node, bool fresh)
 }
 
 static void
+capture_bootstrap_cleared(const uint64 *bits)
+{
+	UT_ASSERT(bootstrap_capture.publishing);
+	memcpy(bootstrap_capture.cleared, bits, sizeof(bootstrap_capture.cleared));
+}
+
+static void
 capture_bootstrap_quorum(bool in_quorum)
 {
 	UT_ASSERT(bootstrap_capture.publishing);
@@ -465,6 +473,7 @@ publish_bootstrap_fixture(ClusterVotingSlot *qvotec_slot_matrix,
 	int i;
 
 	const uint64 publish_mono_us = UINT64_C(1000000);
+	uint64 alive_cleared[(CLUSTER_MAX_NODES + 63) / 64] = {0};
 	ClusterVotingSlot projected[N_DISKS * CLUSTER_MAX_NODES];
 
 	memset(&bootstrap_capture, 0, sizeof(bootstrap_capture));
@@ -484,6 +493,7 @@ publish_bootstrap_fixture(ClusterVotingSlot *qvotec_slot_matrix,
 	}
 	(void)decide_quorum_view(projected, io_states, N_DISKS, CLUSTER_MAX_NODES, 0, 1000,
 							 publish_mono_us, heartbeat_timeout_us, &decision);
+#define cluster_reconfig_publish_alive_cleared capture_bootstrap_cleared
 #define cluster_reconfig_bootstrap_publish_begin capture_bootstrap_begin
 #define cluster_reconfig_bootstrap_publish_end capture_bootstrap_end
 #define cluster_reconfig_record_observed_slot capture_bootstrap_slot
@@ -492,6 +502,7 @@ publish_bootstrap_fixture(ClusterVotingSlot *qvotec_slot_matrix,
 #define cluster_conf_lookup_node(node) ((const ClusterNodeInfo *)NULL)
 #include "test_cluster_qvotec_bootstrap_publish.inc"
 #undef cluster_conf_lookup_node
+#undef cluster_reconfig_publish_alive_cleared
 #undef cluster_reconfig_bootstrap_publish_begin
 #undef cluster_reconfig_bootstrap_publish_end
 #undef cluster_reconfig_record_observed_slot
@@ -524,6 +535,7 @@ UT_TEST(test_bootstrap_cannot_pair_clean_old_identity_with_new_alive_bit)
 	UT_ASSERT(bootstrap_capture.in_quorum);
 	UT_ASSERT_EQ(bootstrap_capture.incarnation[1], UINT64_C(1000));
 	UT_ASSERT_EQ(bootstrap_capture.generation[1], UINT64_C(902));
+	UT_ASSERT_EQ(bootstrap_capture.cleared[0], 2);
 	UT_ASSERT(!bootstrap_capture.fresh[1]);
 
 	/* The next ordinary poll converges after all disks carry the new writer.
@@ -534,6 +546,7 @@ UT_TEST(test_bootstrap_cannot_pair_clean_old_identity_with_new_alive_bit)
 	publish_bootstrap_fixture(slots, io, TEST_NOW_US, TEST_HEARTBEAT_TIMEOUT_US);
 	UT_ASSERT_EQ(bootstrap_capture.incarnation[1], UINT64_C(2000));
 	UT_ASSERT(bootstrap_capture.fresh[1]);
+	UT_ASSERT_EQ(bootstrap_capture.cleared[0], 0);
 }
 
 UT_TEST(test_bootstrap_selected_disk_must_be_trusted)
@@ -549,6 +562,10 @@ UT_TEST(test_bootstrap_selected_disk_must_be_trusted)
 	UT_ASSERT(bootstrap_capture.in_quorum);
 	UT_ASSERT_EQ(bootstrap_capture.incarnation[1], UINT64_C(1000));
 	UT_ASSERT(!bootstrap_capture.fresh[1]);
+
+	slots[2 * CLUSTER_MAX_NODES + 1].flags = 0;
+	publish_bootstrap_fixture(slots, io, TEST_NOW_US, TEST_HEARTBEAT_TIMEOUT_US);
+	UT_ASSERT_EQ(bootstrap_capture.cleared[0], 0);
 }
 
 UT_TEST(test_bootstrap_selected_heartbeat_boundary_and_missing_identity)

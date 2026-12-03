@@ -5000,6 +5000,7 @@ check_r11_source_removal_census:
 # Standard PG targets
 # ----------
 clean distclean maintainer-clean:
+	rm -f test_cluster_qvotec_observation.inc test_cluster_qvotec_observation.inc.tmp
 	rm -f test_cluster_scn_finish.inc test_cluster_scn_finish.inc.tmp
 	rm -f test_cluster_relation_size.inc
 	rm -f test_cluster_pcm_master_receipt.inc test_cluster_pcm_master_receipt.inc.tmp
@@ -5238,7 +5239,8 @@ cluster_qvotec_io_test.o: cluster_qvotec_io_test.c $(top_srcdir)/src/backend/clu
 
 # Retain the actual functions reached by the voting fixture, not unrelated
 # startup-directory and postmaster entry points from the same source file.
-test_cluster_qvotec_activation_product.o: $(top_srcdir)/src/backend/cluster/cluster_semantic_activation.c
+test_cluster_qvotec_activation_product.o: test_cluster_qvotec_activation_product.c \
+		$(top_srcdir)/src/backend/cluster/cluster_semantic_activation.c
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
 
 test_cluster_storage_quorum_product.o: $(top_srcdir)/src/backend/cluster/cluster_storage_quorum.c \
@@ -5246,7 +5248,17 @@ test_cluster_storage_quorum_product.o: $(top_srcdir)/src/backend/cluster/cluster
 	$(CC) $(CFLAGS) $(CPPFLAGS) -Dclock_gettime=cluster_qvotec_test_clock_gettime \
 		-ffunction-sections -fdata-sections -c $< -o $@
 
-test_cluster_qvotec: test_cluster_qvotec.c unit_test.h \
+# Build the four-member voting fixture against the actual shared observation
+# functions. Only their local shared-memory attachment is supplied by the test.
+test_cluster_qvotec_observation.inc: $(top_srcdir)/src/backend/cluster/cluster_reconfig.c Makefile
+	awk '/^#else \/\* !USE_PGRAC_CLUSTER/ { exit } \
+	     /^cluster_reconfig_(record_observed_slot|get_observed_slot|get_observed_epoch|bootstrap_publish_begin|bootstrap_publish_end|publish_alive_cleared|observed_exit_matches)\(/ { print prev; emit=1; n++ } \
+	     emit { print } /^}/ { emit=0 } { prev=$$0 } \
+	     END { if (n != 7 || emit) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
+test_cluster_qvotec: test_cluster_qvotec.c unit_test.h test_cluster_qvotec_observation.inc \
+		$(top_srcdir)/src/include/cluster/cluster_reconfig.h \
 		$(top_srcdir)/src/include/cluster/cluster_qvotec.h \
 		$(top_srcdir)/src/include/cluster/cluster_storage_quorum.h \
 		cluster_unit_no_normal_stop.h \
