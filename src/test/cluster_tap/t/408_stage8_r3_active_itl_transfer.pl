@@ -220,6 +220,8 @@ my $pair = PostgreSQL::Test::ClusterPRE2->new_cluster(
 	nodes => 4, blackbox => 1, required_operations => [],
 	extra_conf          => [
 		'autovacuum = off',
+		# Startup logs the first failed UNDO identity check at DEBUG1.
+		'log_min_messages = debug1',
 		'cluster.trace_tx_identity = on',
 		'cluster.trace_block_io = on',
 		'cluster.ges_request_timeout_ms = 30000',
