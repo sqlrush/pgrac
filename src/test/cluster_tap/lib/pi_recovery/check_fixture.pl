@@ -68,4 +68,20 @@ rejects(qr/bypass|eligible base set/, sub {
 ok(eval {PIRecovery::check_remaining($lower,{B=>$edge->{start}},$lower);1}, 'remaining WAL stays available after directory clear') or diag($@);
 rejects(qr/remaining WAL/, sub {PIRecovery::check_remaining($lower,{B=>$edge->{start}},{%$lower,B=>$edge->{end}})},
 	'clearing this block cannot recycle another outstanding source');
+my $w = {node=>0,thread=>1,boot=>'deed',wal_generation=>12};
+my $native = {node=>0,thread=>1,boot=>'deed',generation=>12,
+	start=>'00000003fffffff0',end=>'0000000400000020'};
+my $floor = PIRecovery::sql_lsn_hex('3/FFFFFFF0');
+my $flushed = PIRecovery::sql_lsn_hex('4/20');
+ok(eval {PIRecovery::check_handoff_wal({last=>$native},$w,$floor,$flushed);1},
+	'handoff record lies inside the original flushed source interval') or diag($@);
+for my $case ([boot=>'beef'],[generation=>13],[start=>'00000003ffffffef'],
+	[end=>'0000000400000021'])
+{
+	my ($key,$value) = @$case;
+	rejects(qr/handoff/, sub { PIRecovery::check_handoff_wal(
+		{last=>{%$native,$key=>$value}},$w,$floor,$flushed) }, "reject mismatched $key");
+}
+rejects(qr/native WAL/, sub { PIRecovery::sql_lsn_hex('1/100000000') },
+	'reject oversized native LSN half');
 done_testing();

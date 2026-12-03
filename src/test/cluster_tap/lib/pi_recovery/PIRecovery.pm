@@ -306,6 +306,34 @@ sub prepare_table
 	return ($path, "1663/$1/$2/0/0");
 }
 
+# The module reads the existing PCM owner under its own lock. Bind it once
+# before a crash; observations after the stop only execute SELECT.
+sub bind_holder_probe
+{
+	my ($node) = @_;
+	$node->safe_psql('postgres', q{
+		CREATE FUNCTION public.pi_tap_local_holder(oid,oid,oid) RETURNS text
+		AS '$libdir/test_pi_recovery', 'test_pi_recovery_holder'
+		LANGUAGE C STRICT VOLATILE}, timeout => 30);
+}
+
+sub holder_sample
+{
+	my ($c,$id,$writer,$tag,$label) = @_;
+	my @locator = $tag =~ m{\A([1-9][0-9]*)/([1-9][0-9]*)/([1-9][0-9]*)/0/0\z};
+	die 'expected fixture main fork block zero' unless @locator == 3;
+	my $raw = $c->node($id)->safe_psql('postgres',
+		"SELECT public.pi_tap_local_holder(" . join(',', @locator) . ")", timeout => 30);
+	die "no native holder WAL sample at $label on node $id" unless length $raw;
+	my $s = decode_json($raw);
+	equal($s->{tag}, $tag, 'local holder physical address');
+	equal($s->{system_identifier}, $c->{system_identifier}, 'local holder database');
+	equal($s->{node}, $id, 'sampled holder member');
+	equal($s->{boot}, $writer->{boot}, 'sampled holder boot');
+	Test::More::note("$label native holder $raw");
+	return $s;
+}
+
 sub check_rows
 {
 	my ($c, $expected) = @_;
@@ -316,6 +344,64 @@ sub check_rows
 			count(*),string_agg(id::text,',' ORDER BY id) FROM pi_recovery_commits}, timeout => 30),
 			$expected, 'recovered rows and exact committed transaction ledger');
 	}
+}
+
+# Convert the native SQL spelling without floating-point arithmetic.
+sub sql_lsn_hex
+{
+	my ($lsn) = @_;
+	my ($hi,$lo) = $lsn =~ m{\A([0-9A-Fa-f]{1,8})/([0-9A-Fa-f]{1,8})\z};
+	die 'invalid native WAL position' unless defined $hi;
+	return sprintf('%08x%08x',hex($hi),hex($lo));
+}
+
+sub check_handoff_wal
+{
+	my ($held,$writer,$start,$flushed) = @_;
+	my $edge = $held->{last};
+	for my $field (qw(node thread boot))
+	{
+		equal($edge->{$field},$writer->{$field},"handoff source $field");
+	}
+	equal($edge->{generation},$writer->{wal_generation},'handoff WAL generation');
+	die 'retained record outside the observed handoff WAL interval'
+		unless lsn($edge->{start}) ge $start && lsn($edge->{end}) le $flushed
+		&& $edge->{start} lt $edge->{end};
+}
+
+# After the committed control has recovered, hand the page from A to B
+# again. The live psql session acknowledges its UPDATE and INSERT and stays
+# idle inside that transaction until its postmaster is stopped.
+sub crash_open_requester_transaction
+{
+	my ($c,$tag,$writers) = @_;
+	my ($holder,$requester) = ($c->node(0),$c->node(1));
+	bind_holder_probe($holder);
+	my $start = sql_lsn_hex($holder->safe_psql('postgres',
+		'SELECT pg_current_wal_insert_lsn()', timeout => 30));
+	$holder->safe_psql('postgres', transaction(3,1), timeout => 30);
+	my $flushed = sql_lsn_hex($holder->safe_psql('postgres',
+		'SELECT pg_current_wal_flush_lsn()', timeout => 30));
+	my $session = $requester->background_psql('postgres', timeout => 30);
+	$session->query_safe(transaction(4,0));
+	equal($session->query_safe(q{SELECT v FROM pi_recovery_page WHERE id=1 AND
+		EXISTS (SELECT FROM pi_recovery_commits WHERE id=4)}), 15,
+		'requester observed its uncommitted row and ledger entry');
+	my $before = holder_sample($c,0,$writers->[0],$tag,'before requester stop');
+	check_handoff_wal($before,$writers->[0],$start,$flushed);
+	member_ctl($c,'stop',1);
+	eval { $session->quit }; # psql loses its backend on immediate shutdown.
+	my $live = holder_sample($c,0,$writers->[0],$tag,'requester down');
+	same($live,$before,'surviving holder and both original WAL references');
+	member_ctl($c,'rejoin',1);
+	my $fresh = $c->wait_open;
+	equal($fresh->[1]{thread},$writers->[1]{thread},'original requester thread');
+	die 'requester boot unchanged after second crash' if $fresh->[1]{boot} eq $writers->[1]{boot};
+	for my $id (0,2,3)
+	{
+		equal($fresh->[$id]{boot},$writers->[$id]{boot},'original survivor boot');
+	}
+	check_rows($c,'1=7|3|1,2,3');
 }
 
 # This independent SQL leg can exercise crash recovery on an installed cohort
@@ -355,6 +441,7 @@ sub run_committed_restart
 			equal($fresh->[$victim]{thread},$original->[$victim]{thread},'restarted original WAL thread');
 			die 'original boot survived immediate stop' if $fresh->[$victim]{boot} eq $original->[$victim]{boot};
 			check_rows($c, $family eq 'holder' ? '1=15|4|1,2,3,4' : '1=3|2|1,2');
+			crash_open_requester_transaction($c,$tag,$fresh) if $family eq 'requester';
 			$c->stop_cluster;
 		}, ['cluster.trace_block_io=on','cluster.trace_tx_identity=on','synchronous_commit=on']);
 	});
@@ -366,6 +453,8 @@ sub run_case
 	my @n = $c->nodes;
 	my $sql = sub { $_[0]->safe_psql('postgres', $_[1], timeout => 30) };
 	my ($path,$tag) = prepare_table($n[0]);
+	my $unsent = $family eq 'retire' && $phase eq 'synced_unsent';
+	bind_holder_probe($n[0]) if $unsent || ($family eq 'holder' && $phase eq 'published');
 	my @writers = map { my $w = $_; +{ map { $_ => $w->{$_} } qw(node thread incarnation wal_generation boot) } } @{$c->{writers}};
 	my $req = {system_identifier=>$c->{system_identifier}, tag=>$tag, writers=>\@writers,
 		family=>$family, phase=>$phase, fault=>$fault, name=>"pi_${family}_$phase", node=>3};
@@ -486,7 +575,16 @@ sub run_case
 	}
 
 	my $retire_key;
-	my $unsent = $family eq 'retire' && $phase eq 'synced_unsent';
+	die 'unsent cut requires both original holders to survive' if $unsent && $victim < 2;
+	my @local;
+	if ($unsent || ($family eq 'holder' && $phase eq 'published'))
+	{
+		for my $id ($unsent ? (0,1) : (0))
+		{
+			$local[$id] = holder_sample($c,$id,$writers[$id],$tag,'cut');
+			equal($local[$id]{last}{incarnation},$inc,'holder WAL segment at cut');
+		}
+	}
 	if ($family eq 'retire' && !$unsent)
 	{
 		$retire_key = $cut->{retirement_key};
@@ -506,6 +604,14 @@ sub run_case
 	die 'missing original request or durable cut identity' unless $unsent || (defined $original_id && length $original_id);
 	my @live = grep { $_ != $victim } 0..3;
 	member_ctl($c, 'stop', $victim);
+	if ($unsent)
+	{
+		for my $id (0,1)
+		{
+			my $live = holder_sample($c,$id,$writers[$id],$tag,'master down');
+			same($live,$local[$id],'original holder WAL references after master exit');
+		}
+	}
 	my $crash = $obs->('pi_recovery_sample','failed_instance',
 		node=>0+$live[0], victim=>0+$victim, ($unsent ? () : (receipt_id=>$original_id)));
 	same($crash->{writer},$writers[$victim],'fenced original boot');

@@ -43,6 +43,21 @@ class BootLogTest(unittest.TestCase):
         self.assertEqual(self.driver.command.call_count, 2)
         self.assertIn("original boot", self.log.read_text())
 
+    def test_two_crashes_preserve_both_intervals(self):
+        self.stop_and_log()
+        control(self.driver, 0, self.start)
+        with self.log.open("a") as stream:
+            stream.write("second boot\n")
+        self.stop_and_log()
+        control(self.driver, 0, self.start)
+        cuts = [call.args[0]["immediate_stop"] for call in self.driver.record.call_args_list]
+        self.assertEqual(len(cuts), 2)
+        self.assertLess(cuts[0]["boundary"], cuts[1]["offset"])
+        self.assertLess(cuts[1]["offset"], cuts[1]["boundary"])
+        for cut in cuts:
+            receipt = self.driver.root / f'pi-test-immediate-stop-0-{cut["offset"]}.json'
+            self.assertEqual(json.loads(receipt.read_text()), cut)
+
     def test_wrong_data(self):
         with self.assertRaisesRegex(ValueError, "arguments"):
             control(self.driver, 0, ["-D", "/wrong", "-m", "immediate", "stop"])

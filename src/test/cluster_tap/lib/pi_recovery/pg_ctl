@@ -28,7 +28,7 @@ def control(driver, member, argv):
         raise ValueError("unexpected TAP member arguments")
     state = json.loads(driver.state_path.read_text())
     offset = state["log_offsets"][str(member)]
-    receipt = driver.root / "pi-test-immediate-stop.json"
+    receipt = driver.root / f"pi-test-immediate-stop-{member}-{offset}.json"
 
     if argv == stop:
         if receipt.exists() or not driver.native_ready(node):
