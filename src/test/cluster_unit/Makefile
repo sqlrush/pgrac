@@ -1251,14 +1251,14 @@ test_cluster_normal_stop_lms.inc: $(top_srcdir)/src/backend/cluster/cluster_lms.
 	     emit { print } /^}/ { emit=0 } END { if (count != 2) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
-test_cluster_normal_stop: test_cluster_normal_stop.c test_cluster_normal_stop_cleaner.inc test_cluster_normal_stop_sinval.inc test_cluster_normal_stop_lms.inc unit_test.h \
+test_cluster_normal_stop: test_cluster_normal_stop.c test_cluster_qvotec_observation.inc test_cluster_stop_membership_observation.inc test_cluster_stop_activation_product.o test_cluster_normal_stop_cleaner.inc test_cluster_normal_stop_sinval.inc test_cluster_normal_stop_lms.inc unit_test.h \
 		$(top_srcdir)/src/backend/cluster/cluster_service_observe.c cluster_unit_service_stubs.o \
 		$(top_srcdir)/src/backend/cluster/cluster_clean_leave.c \
 		$(top_srcdir)/src/backend/cluster/cluster_control_root_private.h \
 		$(top_srcdir)/src/backend/cluster/cluster_lms_data_plane.c \
 		$(top_srcdir)/src/include/cluster/cluster_clean_leave.h $(CLUSTER_CLEAN_LEAVE_POLICY_O)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
-		$(CLUSTER_CLEAN_LEAVE_POLICY_O) \
+		$(CLUSTER_CLEAN_LEAVE_POLICY_O) test_cluster_stop_activation_product.o \
 		cluster_unit_service_stubs.o \
 		$(top_builddir)/src/common/libpgcommon_srv.a \
 		$(CLUSTER_UNIT_PORT_LIBS) \
@@ -5239,6 +5239,15 @@ cluster_qvotec_io_test.o: cluster_qvotec_io_test.c $(top_srcdir)/src/backend/clu
 
 # Retain the actual functions reached by the voting fixture, not unrelated
 # startup-directory and postmaster entry points from the same source file.
+# The leave fixture supplies these semantic-owner leaves for its ordinary cases.
+test_cluster_stop_activation_product.o: test_cluster_qvotec_activation_product.c \
+		$(top_srcdir)/src/backend/cluster/cluster_semantic_activation.c
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections \
+		-Dcluster_semantic_normal_stop_match=test_stop_product_match \
+		-Dcluster_semantic_normal_stop_poll=test_stop_product_poll \
+		-Dcluster_semantic_normal_stop_current_epoch=test_stop_product_epoch \
+		-Dcluster_semantic_normal_stop_read_identity=test_stop_product_read -c $< -o $@
+
 test_cluster_qvotec_activation_product.o: test_cluster_qvotec_activation_product.c \
 		$(top_srcdir)/src/backend/cluster/cluster_semantic_activation.c
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
@@ -5252,9 +5261,9 @@ test_cluster_storage_quorum_product.o: $(top_srcdir)/src/backend/cluster/cluster
 # functions. Only their local shared-memory attachment is supplied by the test.
 test_cluster_qvotec_observation.inc: $(top_srcdir)/src/backend/cluster/cluster_reconfig.c Makefile
 	awk '/^#else \/\* !USE_PGRAC_CLUSTER/ { exit } \
-	     /^cluster_reconfig_(record_observed_slot|get_observed_slot|get_observed_epoch|bootstrap_publish_begin|bootstrap_publish_end|publish_alive_cleared|observed_exit_matches)\(/ { print prev; emit=1; n++ } \
+	     /^cluster_reconfig_(record_observed_slot|get_observed_slot|get_observed_epoch|bootstrap_publish_begin|bootstrap_publish_end|publish_alive_cleared|observed_exit_matches|stop_observation_sequence)\(/ { print prev; emit=1; n++ } \
 	     emit { print } /^}/ { emit=0 } { prev=$$0 } \
-	     END { if (n != 7 || emit) exit 1 }' $< > $@.tmp
+	     END { if (n != 8 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
 test_cluster_qvotec: test_cluster_qvotec.c unit_test.h test_cluster_qvotec_observation.inc \

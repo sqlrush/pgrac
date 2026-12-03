@@ -2757,6 +2757,77 @@ cluster_semantic_normal_stop_read_identity(ClusterSemanticActivationRecord *out,
 	return identity_read_result;
 }
 
+static ClusterReconfigState *ReconfigShmem;
+#include "test_cluster_qvotec_observation.inc"
+
+static bool stop_use_vote_observations;
+static unsigned stop_release_matches;
+extern void test_stop_seed_completed_open(const ClusterSemanticActivationRecord *open, const uint64 boots[4]);
+extern bool test_stop_keeps_completed_open(void);
+
+const ClusterNodeInfo *
+cluster_conf_lookup_node(int32 node)
+{
+	static const ClusterNodeInfo configured = {0};
+
+	return node >= 0 && node < 4 ? &configured : NULL;
+}
+
+int
+cluster_qvotec_get_status(void)
+{
+	return CLUSTER_QVOTEC_READY;
+}
+
+bool
+cluster_storage_quorum_allows_members(uint64 lo, uint64 hi)
+{
+	return identity_quorum && lo == identity_open.admitted_members_lo && hi == 0;
+}
+
+bool
+cluster_reconfig_get_observed_fresh_alive(int32 node)
+{
+	return node == cluster_node_id;
+}
+
+ClusterMembershipState
+cluster_membership_get_state(int32 node)
+{
+	return node >= 0 && node < 4 ? CLUSTER_MEMBER_MEMBER : CLUSTER_MEMBER_REMOVED;
+}
+
+uint64
+cluster_membership_get_last_admitted_incarnation(int32 node)
+{
+	return identity_formation.membership.last_admitted_incarnation[node];
+}
+
+bool
+cluster_reconfig_lmon_snapshot_admitted_membership(uint64 *lo, uint64 *hi, uint64 *epoch)
+{
+	/* Peers have stopped heartbeating. */
+	return false;
+}
+
+#include "test_cluster_stop_membership_observation.inc"
+
+static bool
+stop_release_votes_current(const ClusterSemanticActivationRecord *open, const uint8 *root)
+{
+	ClusterR4MembershipSnapshot snapshot = {0};
+
+	snapshot.formation_epoch = cluster_epoch_get_current();
+	snapshot.admitted_members_lo = open->admitted_members_lo;
+	snapshot.local_self_boot_incarnation = identity_self_incarnation;
+	for (int node = 0; node < 4; node++)
+		snapshot.admitted_incarnation[node] = cluster_membership_get_last_admitted_incarnation(node);
+	stop_release_matches++;
+	return test_stop_keeps_completed_open()
+		   && cluster_reconfig_r4_membership_observations_current(&snapshot, true, open, root, -1)
+		   && cluster_reconfig_r4_membership_observations_current(&snapshot, false, open, root, -1);
+}
+
 ClusterNormalStopPollResult
 cluster_semantic_normal_stop_match(const ClusterSemanticActivationRecord *open,
 								   const uint8 root[CLUSTER_UNDO_ROOT_DESCRIPTOR_BYTES],
@@ -2772,6 +2843,8 @@ cluster_semantic_normal_stop_match(const ClusterSemanticActivationRecord *open,
 	if (memcmp(open, &identity_open, sizeof(*open)) != 0
 		|| memcmp(root, identity_root, sizeof(identity_root)) != 0)
 		return CLUSTER_NORMAL_STOP_INVALID;
+	if (stop_use_vote_observations && !stop_release_votes_current(open, root))
+		return CLUSTER_NORMAL_STOP_PENDING;
 	/* Full semantic matcher is tested independently with the real capability
 	 * invalidation. This fixture composes its result with actual close owners. */
 	if (disconnected_terminal_peer >= 0
@@ -6593,6 +6666,50 @@ UT_TEST(test_pre2_declared_pair_full_close_requires_last_real_receipt)
 	cluster_shared_config = false;
 }
 
+UT_TEST(test_last_member_exit_votes_through_release_and_seal)
+{
+	ClusterPhase1FullStopPlan plan;
+	ClusterReconfigState observations = {0};
+	const uint64 boots[4] = {100, 101, 102, 103};
+	uint64 cleared[2] = {7, 0};
+
+	UT_ASSERT(pre2_declared_to_release(15, 3, &plan));
+	test_stop_seed_completed_open(&identity_open, boots);
+	release_reply_on_request = true;
+	release_receipt_on_reply = false;
+	MyAuxProcType = LmonProcess;
+	cl_normal_stop_release_lmon_tick();
+	for (int peer = 0; peer < 3; peer++)
+		release_peer_message(peer, CLUSTER_PHASE1_FULL_STOP_WIRE_RECEIPT, 3000 + peer);
+	cl_normal_stop_release_lmon_tick();
+	UT_ASSERT_EQ(cl_state->phase1_release_receipt_seen[0], 7);
+	ReconfigShmem = &observations;
+	cluster_reconfig_bootstrap_publish_begin();
+	for (int node = 0; node < 4; node++)
+		cluster_reconfig_record_observed_slot(node, boots[node], 31 + node,
+											  node == 3 ? plan.epoch : CLUSTER_EPOCH_INITIAL);
+	cluster_reconfig_publish_alive_cleared(cleared);
+	cluster_reconfig_bootstrap_publish_end();
+	UT_ASSERT(test_stop_keeps_completed_open());
+	stop_use_vote_observations = true;
+	stop_release_matches = 0;
+	MyAuxProcType = CheckpointerProcess;
+	cluster_reconfig_bootstrap_publish_begin();
+	UT_ASSERT_EQ(cluster_normal_stop_close_poll(&plan, NULL), CLUSTER_NORMAL_STOP_PENDING);
+	UT_ASSERT(!cluster_normal_stop_protocol_closed());
+	cluster_reconfig_publish_alive_cleared(cleared);
+	cluster_reconfig_bootstrap_publish_end();
+	UT_ASSERT_EQ(cluster_normal_stop_close_poll(&plan, NULL), CLUSTER_NORMAL_STOP_READY);
+	UT_ASSERT(stop_release_matches >= 2);
+	UT_ASSERT(cluster_normal_stop_protocol_closed());
+	UT_ASSERT_EQ(pg_atomic_read_u32(&cl_normal_stop->service_seal), 2);
+	MyAuxProcType = QvotecProcess;
+	UT_ASSERT(cluster_normal_stop_qvotec_complete(true));
+	stop_use_vote_observations = false;
+	ReconfigShmem = NULL;
+	cluster_shared_config = false;
+}
+
 UT_TEST(test_pre2_pair_identity_rejects_root_serving_set_mismatch)
 {
 	for (int fault = 4; fault <= 6; fault++) {
@@ -6738,7 +6855,7 @@ main(void)
 		UT_DONE();
 		return ut_failed_count != 0;
 	}
-	UT_PLAN(173);
+	UT_PLAN(174);
 	UT_RUN(test_wall_steps_do_not_move_front_cut);
 	UT_RUN(test_wall_steps_do_not_move_checkpoint_tail);
 	UT_RUN(test_unavailable_clock_cannot_start_or_extend_stop);
@@ -6912,6 +7029,7 @@ main(void)
 	UT_RUN(test_pre2_pair_release_never_shrinks_or_rebinds_members);
 	UT_RUN(test_pre2_pair_rejects_nondeclared_release_reply_even_after_seal);
 	UT_RUN(test_pre2_pair_identity_rejects_root_serving_set_mismatch);
+	UT_RUN(test_last_member_exit_votes_through_release_and_seal);
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;
 }

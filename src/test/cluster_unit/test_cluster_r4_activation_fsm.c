@@ -163,6 +163,14 @@ static ClusterSfPeerCap test_terminal_peer_record;
 static ClusterSemanticActivationRecord test_terminal_peer_open;
 static uint8 test_terminal_peer_root[CLUSTER_UNDO_ROOT_DESCRIPTOR_BYTES];
 static bool test_stop_real_observation;
+static uint64 test_vote_seq = 2;
+static bool test_vote_changes_during_read;
+
+uint64
+cluster_reconfig_stop_observation_sequence(void)
+{
+	return test_vote_seq;
+}
 bool cluster_shared_config;
 static ClusterWalSourceRef test_first_writer;
 static bool test_first_writer_installed, test_first_writer_initialized;
@@ -776,6 +784,10 @@ cluster_reconfig_get_observed_slot(int32 node_id, uint64 *incarnation, uint64 *g
 	if (node_id < 0 || node_id >= CLUSTER_MAX_NODES || incarnation == NULL || generation == NULL
 		|| !test_observed_slot_valid[node_id])
 		return false;
+	if (test_vote_changes_during_read) {
+		test_vote_seq += 2;
+		test_vote_changes_during_read = false;
+	}
 	*incarnation = test_observed_slot_incarnation[node_id];
 	*generation = test_observed_slot_generation[node_id];
 	return true;
@@ -8217,6 +8229,41 @@ UT_TEST(test_stopping_retains_completed_open_after_peer_exits)
 	check_exit_record_retention(true);
 }
 
+UT_TEST(test_stop_retries_unstable_peer_publication_before_withdrawing_open)
+{
+	for (int changed = 0; changed < 2; changed++) {
+		for (int exits = 0; exits < 2; exits++) {
+			ClusterSemanticAdmissionToken token;
+			ClusterSemanticActivationAckTableV1 before;
+
+			ut_resource_x_open_carrier_setup_at_epoch(&token, 9);
+			before = *SemanticActivationAckTable;
+			test_terminal_stop = true;
+			test_membership_snapshot_valid = false;
+			test_observed_slot_valid[1] = true;
+			test_observed_slot_generation[1] = 16;
+			test_observed_slot_incarnation[1] = before.expected[1].boot_id + 1;
+			test_vote_seq = changed ? 4 : 3;
+			test_vote_changes_during_read = changed;
+			semantic_activation_ack_lmon_drain();
+			UT_ASSERT(memcmp(&before, SemanticActivationAckTable, sizeof(before)) == 0);
+			test_vote_seq = 6;
+			test_vote_changes_during_read = false;
+			test_observed_slot_incarnation[1] = before.expected[1].boot_id;
+			test_observed_slot_epoch[1] = 0;
+			test_observed_slot_cleared[1] = exits;
+			semantic_activation_ack_lmon_drain();
+			if (exits)
+				UT_ASSERT(memcmp(&before, SemanticActivationAckTable, sizeof(before)) == 0);
+			else
+				UT_ASSERT_EQ(SemanticActivationAckTable->expected_members_lo, 0);
+			test_terminal_stop = false;
+			test_gate_reset();
+		}
+	}
+	test_vote_seq = 2;
+}
+
 UT_TEST(test_running_rejects_initial_peer_epoch_for_completed_open)
 {
 	check_exit_record_retention(false);
@@ -11503,7 +11550,7 @@ static void test_serving_finish_root(void);
 int
 main(void)
 {
-	UT_PLAN(389);
+	UT_PLAN(390);
 	UT_RUN(test_member_commit_gap_before_all_peer_receipts);
 	UT_RUN(test_member_commit_request_waits_for_real_predecessor_receipts);
 	UT_RUN(test_member_commit_request_rejects_old_or_changed_identity);
@@ -11794,6 +11841,7 @@ main(void)
 	UT_RUN(test_145h_resource_x_open_carrier_survives_unavailable_snapshot);
 	UT_RUN(test_stopping_retains_completed_open_after_peer_exits);
 	UT_RUN(test_running_rejects_initial_peer_epoch_for_completed_open);
+	UT_RUN(test_stop_retries_unstable_peer_publication_before_withdrawing_open);
 	UT_RUN(test_145i_resource_x_open_carrier_invalidates_formation_drift);
 	UT_RUN(test_resource_x_capture_returns_only_the_current_open_peer_boot);
 	UT_RUN(test_145j_resource_x_peer_match_reports_first_failed_predicate);

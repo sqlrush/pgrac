@@ -3693,6 +3693,33 @@ semantic_activation_ack_source_open_carrier_not_contradicted(void)
 	return true;
 }
 
+static bool
+semantic_activation_ack_keep_completed_open(const ClusterSemanticActivationAckTableV1 *image,
+											const SemanticActivationAdmissionSnapshot *snapshot)
+{
+	uint64 seq;
+	bool matches;
+
+	if (!semantic_activation_full_ack_table_matches(
+			image->observed, image->observed_members_lo, image->observed_members_hi,
+			image->expected, image->expected_members_lo, image->expected_members_hi)
+		|| snapshot->transition_closed || snapshot->active_bits != image->target_feature_bitmap
+		|| snapshot->record_generation != image->record_generation
+		|| snapshot->formation_epoch != image->transition_epoch
+		|| cluster_epoch_get_current() != snapshot->formation_epoch)
+		return false;
+	if (!cluster_normal_stop_requested())
+		return semantic_activation_ack_terminal_identity_not_contradicted(image, false);
+
+	/* Retain the complete table while the peer votes are changing. RELEASE
+	 * independently requires a stable positive membership observation. */
+	seq = cluster_reconfig_stop_observation_sequence();
+	if ((seq & 1) != 0)
+		return true;
+	matches = semantic_activation_ack_terminal_identity_not_contradicted(image, true);
+	return seq != cluster_reconfig_stop_observation_sequence() || matches;
+}
+
 static void
 semantic_activation_ack_lmon_drain(void)
 {
@@ -3787,17 +3814,7 @@ semantic_activation_ack_lmon_drain(void)
 			&& terminal_image.observed_members_hi == terminal_image.expected_members_hi
 			&& terminal_image.rollback_feature_bitmap == 0
 			&& semantic_activation_ack_image_structural(&terminal_image)
-			&& semantic_activation_full_ack_table_matches(
-				terminal_image.observed, terminal_image.observed_members_lo,
-				terminal_image.observed_members_hi, terminal_image.expected,
-				terminal_image.expected_members_lo, terminal_image.expected_members_hi)
-			&& !terminal_snapshot.transition_closed
-			&& terminal_snapshot.active_bits == terminal_image.target_feature_bitmap
-			&& terminal_snapshot.record_generation == terminal_image.record_generation
-			&& terminal_snapshot.formation_epoch == terminal_image.transition_epoch
-			&& cluster_epoch_get_current() == terminal_snapshot.formation_epoch
-			&& semantic_activation_ack_terminal_identity_not_contradicted(&terminal_image,
-																	cluster_normal_stop_requested()))
+			&& semantic_activation_ack_keep_completed_open(&terminal_image, &terminal_snapshot))
 			return;
 		closed_image_valid = semantic_activation_ack_table_snapshot(&closed_image);
 		closed_snapshot_valid
