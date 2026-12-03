@@ -252,6 +252,141 @@ UT_TEST(test_clean_formation_actual_loader_requires_exact_installed_claim)
 	}
 }
 
+/* Arm the transition at each of the three points in the actual UNDO load. */
+static int formation_probe_stage, formation_sample_number;
+
+static void
+test_change_local_admission(ClusterFormationSnapshotV1 *sample)
+{
+	if (!test_normal_guard_owned || (formation_probe_stage >= 1 && cold_probe_count[0] == 0)
+		|| (formation_probe_stage == 2 && cold_read_count[255] == 0))
+		return;
+	formation_sample_number++;
+	if (formation_probe_stage < 0)
+		sample->self_join_admitted = (formation_sample_number % 2 == 0);
+	else {
+		sample->self_join_admitted = formation_sample_number >= 2;
+		if (formation_sample_number == 2) {
+			test_clean_admitted = true;
+			test_raw_formation_hook = NULL;
+		}
+	}
+}
+
+UT_TEST(test_clean_formation_local_admission_between_samples)
+{
+	const char *failure;
+	for (int stage = 0; stage < 3; stage++) {
+		ut_cold_setup(2);
+		test_clean_formation_bind();
+		ut_cold_file(255, TT_SLOT_ABORTED);
+		test_clean_admitted = false;
+		UT_ASSERT(cluster_semantic_normal_start_prepare(true, 0, &failure));
+		test_clean_install();
+		formation_probe_stage = stage;
+		formation_sample_number = 0;
+		test_raw_formation_hook = test_change_local_admission;
+		UT_ASSERT(cluster_semantic_normal_start_finish(&failure));
+		UT_ASSERT_EQ(formation_sample_number, 2);
+		UT_ASSERT_EQ(cluster_semantic_normal_start_state(), CLUSTER_NORMAL_START_TARGET_READY);
+		UT_ASSERT_EQ(cold_read_count[255], 1);
+		test_raw_formation_hook = NULL;
+		test_clean_admitted = true;
+		cluster_shared_config = false;
+		ut_cold_cleanup();
+	}
+}
+
+UT_TEST(test_clean_formation_continuous_churn_stops_at_deadline)
+{
+	const char *failure;
+	ut_cold_setup(2);
+	test_clean_formation_bind();
+	UT_ASSERT(cluster_semantic_normal_start_prepare(true, 0, &failure));
+	test_clean_install();
+	formation_probe_stage = -1;
+	formation_sample_number = 0;
+	test_raw_formation_hook = test_change_local_admission;
+	test_formation_diagnostics = true;
+	UT_ASSERT(!cluster_semantic_normal_start_finish(&failure));
+	UT_ASSERT_EQ(cluster_semantic_normal_start_state(), CLUSTER_NORMAL_START_FAILED);
+	UT_ASSERT_EQ(test_formation_now, test_formation_deadline);
+	UT_ASSERT(formation_sample_number >= 4);
+	UT_ASSERT(strstr(test_formation_last_log, "no stable formation snapshot") != NULL);
+	UT_ASSERT_EQ(cold_probe_count[0], 0);
+	test_raw_formation_hook = NULL;
+	cluster_shared_config = false;
+	ut_cold_cleanup();
+}
+
+static void
+test_stable_pair_arrives_at_deadline(ClusterFormationSnapshotV1 *sample)
+{
+	formation_sample_number++;
+	sample->self_join_admitted = formation_sample_number >= 2;
+	if (formation_sample_number == 4)
+		test_formation_now = test_formation_deadline;
+}
+
+UT_TEST(test_clean_formation_retry_cannot_extend_deadline)
+{
+	const char *failure;
+	for (int expired = 0; expired < 2; expired++) {
+		ut_cold_setup(2);
+		test_clean_formation_bind();
+		UT_ASSERT(cluster_semantic_normal_start_prepare(true, 0, &failure));
+		test_clean_install();
+		formation_sample_number = 0;
+		test_raw_formation_hook = test_stable_pair_arrives_at_deadline;
+		if (expired)
+			test_formation_deadline = test_formation_now;
+		UT_ASSERT(!cluster_semantic_normal_start_finish(&failure));
+		UT_ASSERT_EQ(formation_sample_number, expired ? 2 : 4);
+		UT_ASSERT_EQ(test_wait_sleep_calls, expired ? 0 : 1);
+		UT_ASSERT_EQ(cold_probe_count[0], 0);
+		UT_ASSERT_EQ(cluster_semantic_normal_start_state(), CLUSTER_NORMAL_START_FAILED);
+		test_raw_formation_hook = NULL;
+		cluster_shared_config = false;
+		ut_cold_cleanup();
+	}
+}
+
+UT_TEST(test_clean_formation_stable_identity_contradictions)
+{
+	/* Each saved field is independently bound, including all four boots. */
+	const char *failure;
+	const char *fields[]
+		= { "members_lo",			"formation_epoch",		"formation_marker_generation",
+			"arbiter_incarnation",	"admitted_incarnation", "admitted_incarnation",
+			"admitted_incarnation", "admitted_incarnation" };
+	for (int fault = 0; fault < lengthof(fields); fault++) {
+		ut_cold_setup(2);
+		test_clean_formation_bind();
+		UT_ASSERT(cluster_semantic_normal_start_prepare(true, 0, &failure));
+		test_clean_install();
+		if (fault == 0)
+			NormalStartCompletion->clean_formation.members_lo ^= 2;
+		else if (fault == 1)
+			NormalStartCompletion->clean_formation.formation_epoch++;
+		else if (fault == 2)
+			NormalStartCompletion->clean_formation.formation_marker_generation++;
+		else if (fault == 3)
+			NormalStartCompletion->clean_formation.arbiter_incarnation++;
+		else
+			NormalStartCompletion->clean_formation.admitted_incarnation[fault - 4]++;
+		test_formation_diagnostics = true;
+		UT_ASSERT(!cluster_semantic_normal_start_finish(&failure));
+		UT_ASSERT_EQ(cluster_semantic_normal_start_state(), CLUSTER_NORMAL_START_FAILED);
+		UT_ASSERT_EQ(cold_probe_count[0], 0);
+		UT_ASSERT_EQ(test_wait_sleep_calls, 0);
+		UT_ASSERT(strstr(test_formation_last_log, fields[fault]) != NULL);
+		UT_ASSERT(strstr(test_formation_last_log, "expected=") != NULL);
+		UT_ASSERT(strstr(test_formation_last_log, "observed=") != NULL);
+		cluster_shared_config = false;
+		ut_cold_cleanup();
+	}
+}
+
 UT_TEST(test_clean_formation_ready_enters_original_restart_read_owner)
 {
 	const char *failure;

@@ -38,6 +38,8 @@
 #include "cluster/cluster_replacement_wire.h"
 #include "cluster/cluster_semantic_activation.h"
 #include "cluster/cluster_sf_dep.h"
+#include "cluster/cluster_startup_phase.h"
+#include "utils/timestamp.h"
 #include "cluster/cluster_write_fence.h"
 #include "cluster/cluster_terminal_ref_census.h"
 #include "cluster/cluster_control_root.h" /* bit22 feature bit (contract OPEN_APPLIED) */
@@ -12712,19 +12714,59 @@ normal_start_prepare_failed(const char **failure, const char *reason)
 	return false;
 }
 
+/* Emit only the first failed comparison. DEBUG1 can be enabled on Startup
+ * with log_min_messages; never acquire another sample for the diagnostic. */
+static bool
+normal_start_equal(const char *field, int index, uint64 observed, uint64 expected)
+{
+	if (observed == expected)
+		return true;
+	if (AmStartupProcess())
+		ereport(DEBUG1, (errmsg("normal startup: %s index=%d expected=" UINT64_FORMAT
+								" observed=" UINT64_FORMAT,
+								field, index, expected, observed)));
+	return false;
+}
+
+static bool
+normal_start_valid_id(const char *field, int index, uint64 observed)
+{
+	if (observed != 0 && observed != UINT64_MAX)
+		return true;
+	if (AmStartupProcess())
+		ereport(DEBUG1, (errmsg("normal startup: %s index=%d expected=nonzero,nonmax"
+								" observed=" UINT64_FORMAT,
+								field, index, observed)));
+	return false;
+}
+
+static bool
+normal_start_zero_bytes(const char *field, const uint8 *value, Size len)
+{
+	for (Size i = 0; i < len; i++)
+		if (value[i] != 0)
+			return normal_start_equal(field, i, value[i], 0);
+	return true;
+}
+
 static bool
 normal_start_closed_snapshot(SemanticActivationAdmissionSnapshot *gate)
 {
 	int side;
 	int feature;
-	if (!semantic_activation_snapshot(gate) || !gate->transition_closed || gate->active_bits != 0
-		|| gate->record_generation != 0
-		|| gate->formation_epoch
-			   != (cluster_shared_config ? cluster_epoch_get_current() : CLUSTER_EPOCH_INITIAL))
+	if (!normal_start_equal("gate.snapshot", -1, semantic_activation_snapshot(gate), true)
+		|| !normal_start_equal("gate.closed", -1, gate->transition_closed, true)
+		|| !normal_start_equal("gate.active_bits", -1, gate->active_bits, 0)
+		|| !normal_start_equal("gate.record_generation", -1, gate->record_generation, 0)
+		|| !normal_start_equal("gate.formation_epoch", -1, gate->formation_epoch,
+							   cluster_shared_config ? cluster_epoch_get_current()
+													 : CLUSTER_EPOCH_INITIAL))
 		return false;
 	for (side = 0; side < 2; side++)
 		for (feature = 0; feature < 64; feature++)
-			if (pg_atomic_read_u32(&SemanticActivationShmem->inflight[side][feature]) != 0)
+			if (!normal_start_equal(
+					"gate.inflight", side * 64 + feature,
+					pg_atomic_read_u32(&SemanticActivationShmem->inflight[side][feature]), 0))
 				return false;
 	return true;
 }
@@ -12767,6 +12809,71 @@ normal_start_binding(const ClusterNormalStartCompletion *image, uint8 out[32])
 	return normal_start_sha256(bytes, sizeof(bytes), out);
 }
 
+/* On Startup only, obtain a stable pair before classifying any field.
+ * A capture failure or loss of authority is not a retryable pair. */
+static bool
+normal_start_read_formation(ClusterFormationSnapshotV1 *first)
+{
+	ClusterFormationSnapshotV1 second;
+	TimestampTz deadline = 0, now;
+
+	for (;;) {
+		if (!normal_start_equal("quorum", -1, cluster_qvotec_in_quorum(), true)
+			|| !normal_start_equal("write_fence", -1, cluster_write_fence_allowed(), true)
+			|| !normal_start_equal(
+				"first_capture", -1,
+				cluster_reconfig_capture_formation_snapshot_v1(cluster_node_id + 1, first), true))
+			return false;
+		if (!AmStartupProcess())
+			return true; /* The serving caller rechecks after validating this sample. */
+		if (!normal_start_equal(
+				"second_capture", -1,
+				cluster_reconfig_capture_formation_snapshot_v1(cluster_node_id + 1, &second), true))
+			return false;
+		if (memcmp(first, &second, sizeof(second)) == 0) {
+			if (deadline == 0 || (now = GetCurrentTimestamp()) < deadline)
+				return true;
+			ereport(LOG, (errmsg("normal startup: no stable formation snapshot before deadline; "
+								 "expected_before=" INT64_FORMAT " observed=" INT64_FORMAT,
+								 deadline, now)));
+			return false;
+		}
+		if (!normal_start_equal("quorum", -1, cluster_qvotec_in_quorum(), true)
+			|| !normal_start_equal("write_fence", -1, cluster_write_fence_allowed(), true))
+			return false;
+		if (deadline == 0)
+			deadline = cluster_phase3_startup_deadline();
+		now = GetCurrentTimestamp();
+		if (now >= deadline)
+			break;
+		CHECK_FOR_INTERRUPTS();
+		pg_usleep((long)Min(INT64CONST(1000), deadline - now));
+		CHECK_FOR_INTERRUPTS();
+		if (GetCurrentTimestamp() >= deadline)
+			break;
+	}
+	/* Report the two original samples. A new diagnostic read could hide
+	 * the edge that actually exhausted the phase owner's budget. */
+	for (Size i = 0; i < sizeof(second); i++) {
+		uint8 left = ((const uint8 *)first)[i];
+		uint8 right = ((const uint8 *)&second)[i];
+
+		if (left != right) {
+			ereport(
+				LOG,
+				(errmsg("normal startup: no stable formation snapshot before deadline " INT64_FORMAT
+						"; first unequal byte=%zu expected=%u observed=%u, "
+						"self_join_admitted=%u/%u epoch=" UINT64_FORMAT "/" UINT64_FORMAT
+						" generation=" UINT64_FORMAT "/" UINT64_FORMAT,
+						deadline, i, left, right, first->self_join_admitted,
+						second.self_join_admitted, first->local_epoch, second.local_epoch,
+						first->startup_formation_generation, second.startup_formation_generation)));
+			break;
+		}
+	}
+	return false;
+}
+
 /* The accepted full startup formation precedes native INSTALL and final
  * local stripe admission. Reading it creates neither writer nor service
  * authority. LMON must additionally require the latter admission for ACK. */
@@ -12778,41 +12885,55 @@ normal_start_capture_clean_formation(ClusterInitialCleanFormationSnapshot *out,
 	ClusterInitialCleanFormationSnapshot image = { 0 };
 
 	memset(out, 0, sizeof(*out));
-	if (cluster_node_id < 0 || cluster_node_id >= 4 || !cluster_qvotec_in_quorum()
-		|| !cluster_write_fence_allowed()
-		|| !cluster_reconfig_capture_formation_snapshot_v1(cluster_node_id + 1, &formation)
-		|| formation.local_epoch == 0 || formation.local_epoch == UINT64_MAX
-		|| formation.local_epoch != cluster_epoch_get_current()
-		|| formation.startup_formation_generation == 0
-		|| formation.startup_formation_generation == UINT64_MAX || formation.self_join_admitted > 1
-		|| (require_admitted && !formation.self_join_admitted) || formation.self_join_failed
-		|| formation.prebump_sync_active || formation.applied.event_id != 0
-		|| formation.applied.reconfig_kind != RECONFIG_KIND_NONE
-		|| !semantic_activation_bytes_are_zero(formation.reserved, sizeof(formation.reserved))
-		|| !semantic_activation_bytes_are_zero(formation.pending_join_bitmap,
-											   sizeof(formation.pending_join_bitmap))
-		|| !semantic_activation_bytes_are_zero(formation.excluded_bitmap,
-											   sizeof(formation.excluded_bitmap))
-		|| !semantic_activation_bytes_are_zero(formation.clean_departed_bitmap,
-											   sizeof(formation.clean_departed_bitmap))
-		|| !semantic_activation_bytes_are_zero(formation.removed_bitmap,
-											   sizeof(formation.removed_bitmap)))
+	if (!normal_start_equal("four_node_origin", cluster_node_id,
+							cluster_node_id >= 0 && cluster_node_id < 4, true)
+		|| !normal_start_read_formation(&formation)
+		|| !normal_start_valid_id("local_epoch", -1, formation.local_epoch)
+		|| !normal_start_equal("local_epoch", -1, formation.local_epoch,
+							   cluster_epoch_get_current())
+		|| !normal_start_valid_id("formation_marker_generation", -1,
+								  formation.startup_formation_generation)
+		|| (formation.self_join_admitted != 0
+			&& !normal_start_equal("self_join_admitted", -1, formation.self_join_admitted, 1))
+		|| (require_admitted
+			&& !normal_start_equal("self_join_admitted", -1, formation.self_join_admitted, 1))
+		|| !normal_start_equal("self_join_failed", -1, formation.self_join_failed, 0)
+		|| !normal_start_equal("prebump_sync_active", -1, formation.prebump_sync_active, 0)
+		|| !normal_start_equal("applied.event_id", -1, formation.applied.event_id, 0)
+		|| !normal_start_equal("applied.reconfig_kind", -1, formation.applied.reconfig_kind,
+							   RECONFIG_KIND_NONE)
+		|| !normal_start_zero_bytes("reserved", formation.reserved, sizeof(formation.reserved))
+		|| !normal_start_zero_bytes("pending_join_bitmap", formation.pending_join_bitmap,
+									sizeof(formation.pending_join_bitmap))
+		|| !normal_start_zero_bytes("excluded_bitmap", formation.excluded_bitmap,
+									sizeof(formation.excluded_bitmap))
+		|| !normal_start_zero_bytes("clean_departed_bitmap", formation.clean_departed_bitmap,
+									sizeof(formation.clean_departed_bitmap))
+		|| !normal_start_zero_bytes("removed_bitmap", formation.removed_bitmap,
+									sizeof(formation.removed_bitmap)))
 		return false;
 	for (unsigned node = 0; node < CLUSTER_MAX_NODES; node++) {
-		if ((node < 4) != (formation.membership.membership_state[node] == CLUSTER_MEMBER_MEMBER))
+		if (!normal_start_equal(
+				"membership.member", node,
+				formation.membership.membership_state[node] == CLUSTER_MEMBER_MEMBER, node < 4))
 			return false;
 		if (node < 4) {
 			image.admitted_incarnation[node] = formation.membership.last_admitted_incarnation[node];
-			if (image.admitted_incarnation[node] == 0
-				|| image.admitted_incarnation[node] == UINT64_MAX)
+			if (!normal_start_valid_id("admitted_incarnation", node,
+									   image.admitted_incarnation[node]))
 				return false;
 		}
 	}
-	if (image.admitted_incarnation[cluster_node_id] != cluster_qvotec_get_self_incarnation()
-		|| !cluster_reconfig_capture_formation_snapshot_v1(cluster_node_id + 1, &after)
-		|| memcmp(&formation, &after, sizeof(formation)) != 0
-		|| formation.local_epoch != cluster_epoch_get_current() || !cluster_qvotec_in_quorum()
-		|| !cluster_write_fence_allowed())
+	if (!normal_start_equal("local_boot", cluster_node_id,
+							image.admitted_incarnation[cluster_node_id],
+							cluster_qvotec_get_self_incarnation())
+		|| (!AmStartupProcess()
+			&& (!cluster_reconfig_capture_formation_snapshot_v1(cluster_node_id + 1, &after)
+				|| memcmp(&formation, &after, sizeof(formation)) != 0))
+		|| !normal_start_equal("local_epoch", -1, cluster_epoch_get_current(),
+							   formation.local_epoch)
+		|| !normal_start_equal("quorum", -1, cluster_qvotec_in_quorum(), true)
+		|| !normal_start_equal("write_fence", -1, cluster_write_fence_allowed(), true))
 		return false;
 	image.members_lo = 15;
 	image.formation_epoch = formation.local_epoch;
@@ -12827,16 +12948,45 @@ static bool
 normal_start_clean_formation_current(const ClusterNormalStartCompletion *image)
 {
 	ClusterInitialCleanFormationSnapshot current;
-	return image->epoch != 0 && image->epoch != UINT64_MAX
-		   && normal_start_capture_clean_formation(&current, !AmStartupProcess())
-		   && current.formation_epoch == image->epoch && current.formation_marker_generation != 0
-		   && current.formation_marker_generation != UINT64_MAX && current.members_lo == 15
-		   && current.members_hi == 0 && current.arbiter_node == 0
-		   && current.arbiter_incarnation != 0
-		   && current.arbiter_incarnation == current.admitted_incarnation[0]
-		   && current.admitted_incarnation[image->node_id] == image->boot_incarnation
-		   && memcmp(&current, &image->clean_formation, sizeof(current)) == 0
-		   && cluster_epoch_get_current() == image->epoch;
+	const ClusterInitialCleanFormationSnapshot *saved = &image->clean_formation;
+
+	if (!normal_start_valid_id("saved_epoch", -1, image->epoch)
+		|| !normal_start_capture_clean_formation(&current, !AmStartupProcess())
+		|| !normal_start_equal("formation_epoch", -1, current.formation_epoch, image->epoch)
+		|| !normal_start_valid_id("formation_marker_generation", -1,
+								  current.formation_marker_generation)
+		|| !normal_start_equal("members_lo", -1, current.members_lo, 15)
+		|| !normal_start_equal("members_hi", -1, current.members_hi, 0)
+		|| !normal_start_equal("arbiter_node", -1, current.arbiter_node, 0)
+		|| !normal_start_valid_id("arbiter_incarnation", 0, current.arbiter_incarnation)
+		|| !normal_start_equal("arbiter_incarnation", 0, current.arbiter_incarnation,
+							   current.admitted_incarnation[0])
+		|| !normal_start_equal("local_boot", image->node_id,
+							   current.admitted_incarnation[image->node_id],
+							   image->boot_incarnation))
+		return false;
+	/* Keep the complete saved-image comparison as the authority. Decode the
+	 * first difference only on refusal, without re-reading shared state. */
+	if (memcmp(&current, saved, sizeof(current)) != 0) {
+		if (!normal_start_equal("formation_marker_generation", -1,
+								current.formation_marker_generation,
+								saved->formation_marker_generation)
+			|| !normal_start_equal("formation_epoch", -1, current.formation_epoch,
+								   saved->formation_epoch)
+			|| !normal_start_equal("members_lo", -1, current.members_lo, saved->members_lo)
+			|| !normal_start_equal("members_hi", -1, current.members_hi, saved->members_hi)
+			|| !normal_start_equal("arbiter_node", -1, current.arbiter_node, saved->arbiter_node)
+			|| !normal_start_equal("arbiter_incarnation", -1, current.arbiter_incarnation,
+								   saved->arbiter_incarnation))
+			return false;
+		for (int node = 0; node < 4; node++)
+			if (!normal_start_equal("admitted_incarnation", node,
+									current.admitted_incarnation[node],
+									saved->admitted_incarnation[node]))
+				return false;
+		return false;
+	}
+	return normal_start_equal("local_epoch", -1, cluster_epoch_get_current(), image->epoch);
 }
 
 static bool
@@ -12878,6 +13028,20 @@ normal_start_clean_input_valid(const ClusterNormalStartCompletion *image,
 }
 
 static bool
+normal_start_same_bytes(const char *field, const void *current, const void *saved, Size length)
+{
+	const uint8 *observed = current;
+	const uint8 *expected = saved;
+
+	if (memcmp(current, saved, length) == 0)
+		return true;
+	for (Size i = 0; i < length; i++)
+		if (observed[i] != expected[i])
+			return normal_start_equal(field, i, observed[i], expected[i]);
+	return false;
+}
+
+static bool
 normal_start_clean_writer_current(const ClusterNormalStartCompletion *image)
 {
 	ClusterWalSourceRef current;
@@ -12885,22 +13049,38 @@ normal_start_clean_writer_current(const ClusterNormalStartCompletion *image)
 	const ClusterWalStartupCleanInputV1 *input = &image->clean_input;
 	if (!cluster_shared_config)
 		return true;
-	return image->node_id == cluster_node_id && image->system_identifier == GetSystemIdentifier()
-		   && image->boot_incarnation == cluster_qvotec_get_self_incarnation()
-		   && image->epoch == cluster_epoch_get_current() && !cluster_qvotec_prior_unclean_death()
-		   && cluster_wal_claim_v2_encode(&input->successor, encoded)
-				  == CLUSTER_CONTROL_ROOT_OK_PRIMARY
-		   && normal_start_sha256(encoded, sizeof(encoded), digest)
-		   && cluster_wal_thread_current_v2_ref(&current) && current.timeline == input->timeline
-		   && memcmp(&current.claim.identity, &input->successor.identity,
-					 sizeof(current.claim.identity))
-				  == 0
-		   && current.claim.database_incarnation == input->successor.database_incarnation
-		   && current.claim.max_config_generation == input->successor.config_generation
-		   && memcmp(current.claim.claim_sha256, digest, sizeof(digest)) == 0
-		   && cluster_wal_thread_clean_writer_matches(&current, image->epoch)
-		   && normal_start_binding(image, binding)
-		   && memcmp(image->restart_binding, binding, sizeof(binding)) == 0;
+	return normal_start_equal("writer.node_id", -1, cluster_node_id, image->node_id)
+		   && normal_start_equal("writer.system_identifier", -1, GetSystemIdentifier(),
+								 image->system_identifier)
+		   && normal_start_equal("writer.boot", -1, cluster_qvotec_get_self_incarnation(),
+								 image->boot_incarnation)
+		   && normal_start_equal("writer.epoch", -1, cluster_epoch_get_current(), image->epoch)
+		   && normal_start_equal("writer.prior_unclean_death", -1,
+								 cluster_qvotec_prior_unclean_death(), false)
+		   && normal_start_equal("writer.claim_encode", -1,
+								 cluster_wal_claim_v2_encode(&input->successor, encoded),
+								 CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+		   && normal_start_equal("writer.hash", -1,
+								 normal_start_sha256(encoded, sizeof(encoded), digest), true)
+		   && normal_start_equal("writer.current", -1, cluster_wal_thread_current_v2_ref(&current),
+								 true)
+		   && normal_start_equal("writer.timeline", -1, current.timeline, input->timeline)
+		   && normal_start_same_bytes("writer.identity", &current.claim.identity,
+									  &input->successor.identity, sizeof(current.claim.identity))
+		   && normal_start_equal("writer.database_incarnation", -1,
+								 current.claim.database_incarnation,
+								 input->successor.database_incarnation)
+		   && normal_start_equal("writer.config_generation", -1,
+								 current.claim.max_config_generation,
+								 input->successor.config_generation)
+		   && normal_start_same_bytes("writer.claim_sha256", current.claim.claim_sha256, digest,
+									  sizeof(digest))
+		   && normal_start_equal("writer.installed", -1,
+								 cluster_wal_thread_clean_writer_matches(&current, image->epoch),
+								 true)
+		   && normal_start_equal("writer.binding", -1, normal_start_binding(image, binding), true)
+		   && normal_start_same_bytes("writer.restart_binding", binding, image->restart_binding,
+									  sizeof(binding));
 }
 
 static bool
@@ -12914,13 +13094,22 @@ normal_start_clean_installed(const ClusterNormalStartCompletion *image)
 static bool
 normal_start_identity_current(const ClusterNormalStartCompletion *image)
 {
-	return image->node_id == cluster_node_id && image->node_id >= 0
-		   && image->node_id < CLUSTER_MAX_NODES && image->system_identifier != 0
-		   && image->system_identifier == GetSystemIdentifier() && image->boot_incarnation != 0
-		   && image->boot_incarnation == cluster_qvotec_get_self_incarnation()
-		   && (cluster_shared_config ? normal_start_clean_formation_current(image)
-									 : image->epoch == CLUSTER_EPOCH_INITIAL)
-		   && image->epoch == cluster_epoch_get_current() && !cluster_qvotec_prior_unclean_death();
+	return normal_start_equal("node_id", -1, cluster_node_id, image->node_id)
+		   && normal_start_equal("valid_node_id", image->node_id,
+								 image->node_id >= 0 && image->node_id < CLUSTER_MAX_NODES, true)
+		   && normal_start_equal("saved_system_identifier_nonzero", -1,
+								 image->system_identifier != 0, true)
+		   && normal_start_equal("system_identifier", -1, GetSystemIdentifier(),
+								 image->system_identifier)
+		   && normal_start_equal("saved_boot_nonzero", -1, image->boot_incarnation != 0, true)
+		   && normal_start_equal("boot_incarnation", -1, cluster_qvotec_get_self_incarnation(),
+								 image->boot_incarnation)
+		   && (cluster_shared_config
+				   ? normal_start_clean_formation_current(image)
+				   : normal_start_equal("epoch", -1, image->epoch, CLUSTER_EPOCH_INITIAL))
+		   && normal_start_equal("epoch", -1, cluster_epoch_get_current(), image->epoch)
+		   && normal_start_equal("prior_unclean_death", -1, cluster_qvotec_prior_unclean_death(),
+								 false);
 }
 
 bool
@@ -13067,15 +13256,21 @@ normal_start_loading_current(const ClusterNormalStartCompletion *image, bool roo
 	uint8 pgsa[512], pgrd[512], mirror[512];
 	char directory[MAXPGPATH];
 	bool zero = false;
-	if (!AmStartupProcess()
-		|| cluster_semantic_normal_start_state() != CLUSTER_NORMAL_START_TARGET_LOADING
+	if (!normal_start_equal("startup_process", -1, AmStartupProcess(), true)
+		|| !normal_start_equal("state", -1, cluster_semantic_normal_start_state(),
+							   CLUSTER_NORMAL_START_TARGET_LOADING)
 		|| !normal_start_identity_current(image) || !normal_start_closed_snapshot(&gate)
-		|| !normal_start_clean_installed(image) || !normal_start_checkpoint_captured
-		|| normal_start_checkpoint_invalid
-		|| image->own_checkpoint_lsn != normal_start_checkpoint.lsn
-		|| image->own_redo_lsn != normal_start_checkpoint.redo
-		|| image->own_next_full_xid != normal_start_checkpoint.next_full_xid
-		|| image->own_checkpoint_scn != normal_start_checkpoint.scn)
+		|| !normal_start_clean_installed(image)
+		|| !normal_start_equal("checkpoint.captured", -1, normal_start_checkpoint_captured, true)
+		|| !normal_start_equal("checkpoint.invalid", -1, normal_start_checkpoint_invalid, false)
+		|| !normal_start_equal("checkpoint.lsn", -1, normal_start_checkpoint.lsn,
+							   image->own_checkpoint_lsn)
+		|| !normal_start_equal("checkpoint.redo", -1, normal_start_checkpoint.redo,
+							   image->own_redo_lsn)
+		|| !normal_start_equal("checkpoint.next_full_xid", -1,
+							   normal_start_checkpoint.next_full_xid, image->own_next_full_xid)
+		|| !normal_start_equal("checkpoint.scn", -1, normal_start_checkpoint.scn,
+							   image->own_checkpoint_scn))
 		return false;
 	if (!roots)
 		return true;
@@ -13221,6 +13416,19 @@ normal_start_terminal_header(const PGAlignedBlock *page, uint32 segment, uint8 o
 	return true;
 }
 
+/* Keep the segment and the position alongside the predicate logged from
+ * the original reads. A probe and its unpin can fail on different guards. */
+static bool
+normal_start_segment_current(const ClusterNormalStartCompletion *image, uint32 segment,
+							 const char *position)
+{
+	if (normal_start_loading_current(image, false))
+		return true;
+	ereport(DEBUG1, (errmsg("normal startup UNDO segment %u at %s failed identity recheck", segment,
+							position)));
+	return false;
+}
+
 static bool
 normal_start_load(NormalStartPass *pass, const char **failure)
 {
@@ -13249,13 +13457,13 @@ normal_start_load(NormalStartPass *pass, const char **failure)
 		ClusterUndoSmgrFinalState state;
 		ClusterUndoBlock0ResidentCensusItem *item;
 		CHECK_FOR_INTERRUPTS();
-		if (!normal_start_loading_current(&pass->image, false)) {
+		if (!normal_start_segment_current(&pass->image, first + index, "before probe")) {
 			*failure = "NORMAL_START_IDENTITY_CHANGED";
 			return false;
 		}
 		state = cluster_undo_smgr_probe_segment(CLUSTER_UNDO_PATH_RUNTIME_SHARED, first + index,
 												owner, page.data);
-		if (!normal_start_loading_current(&pass->image, false)) {
+		if (!normal_start_segment_current(&pass->image, first + index, "after probe")) {
 			*failure = "NORMAL_START_IDENTITY_CHANGED";
 			return false;
 		}
@@ -13316,7 +13524,7 @@ normal_start_load(NormalStartPass *pass, const char **failure)
 			return false;
 		}
 		cluster_undo_block0_unpin(&pass->pin);
-		if (!normal_start_loading_current(&pass->image, false)) {
+		if (!normal_start_segment_current(&pass->image, item->logical.segment_id, "after unpin")) {
 			*failure = "NORMAL_START_IDENTITY_CHANGED";
 			return false;
 		}

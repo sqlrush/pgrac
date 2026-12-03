@@ -1671,6 +1671,14 @@ cluster_phase_snapshot(ClusterPhaseSnapshot *out)
 }
 
 TimestampTz
+cluster_phase3_startup_deadline(void)
+{
+	return cluster_phase_state == NULL
+			   ? 0
+			   : (TimestampTz)pg_atomic_read_u64(&cluster_phase_state->startup_recovery_deadline);
+}
+
+TimestampTz
 cluster_phase_started_at(ClusterStartupPhase phase)
 {
 	ClusterPhaseSnapshot snapshot;
@@ -1774,6 +1782,7 @@ cluster_phase_shmem_init(void)
 		LWLockInitialize(&cluster_phase_state->lwlock, LWTRANCHE_CLUSTER_STARTUP_PHASE);
 		pg_atomic_init_u32(&cluster_phase_state->authority_readiness, CLUSTER_AUTHORITY_OFF);
 		pg_atomic_init_u32(&cluster_phase_state->authority_managed, 0);
+		pg_atomic_init_u64(&cluster_phase_state->startup_recovery_deadline, 0);
 		pg_atomic_init_u32(&cluster_phase_state->current_phase, CLUSTER_PHASE_PRE_INIT);
 		pg_atomic_init_u32(&cluster_phase_state->phase_change_count, 0);
 	}
@@ -3452,6 +3461,10 @@ cluster_run_startup_sequence(void)
 			break;
 		}
 	}
+
+	/* The normal Startup child (including EXEC_BACKEND) inherits the absolute
+	 * budget that produced this formation. A deferred JOIN has no budget. */
+	pg_atomic_write_u64(&cluster_phase_state->startup_recovery_deadline, phase3_recovery_deadline);
 
 	/* Driver leaves phase machinery at CLUSTER_PHASE_3_RECOVERY.
 	 * cluster_run_phase4_sequence() advances to CLUSTER_PHASE_4_NORMAL

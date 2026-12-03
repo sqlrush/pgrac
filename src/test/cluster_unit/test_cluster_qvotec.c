@@ -54,6 +54,7 @@
 #include "cluster/cluster_conf.h"
 #include "cluster/cluster_epoch.h"
 #include "cluster/cluster_reconfig.h"
+#include "cluster/cluster_startup_phase.h"
 #include "cluster/cluster_wal_claim.h"
 #include "cluster/cluster_wal_thread.h"
 #include "cluster/cluster_wal_writer.h"
@@ -580,6 +581,13 @@ void
 cluster_storage_corosync_sample(ClusterStorageQuorumView *out)
 {
 	*out = storage_sample;
+}
+
+/* The voting fixture never runs the postmaster startup phase. */
+TimestampTz
+cluster_phase3_startup_deadline(void)
+{
+	return 0;
 }
 
 TimestampTz

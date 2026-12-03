@@ -179,6 +179,8 @@ typedef struct PhaseRunFailContext {
 extern const char *cluster_startup_phase_to_string(ClusterStartupPhase phase);
 extern ClusterStartupPhase cluster_current_phase(void);
 extern TimestampTz cluster_phase_started_at(ClusterStartupPhase phase);
+/* Original phase-3 deadline passed to StartupXLOG; zero when none was issued. */
+extern TimestampTz cluster_phase3_startup_deadline(void);
 
 
 /* ----------
@@ -292,6 +294,7 @@ typedef struct ClusterPhaseSharedState {
 	uint64 authority_storage_generation;
 	ClusterFenceAuthorityProof authority_fence;
 	ClusterFormationSnapshotV1 authority_formation;
+	pg_atomic_uint64 startup_recovery_deadline;
 } ClusterPhaseSharedState;
 
 
