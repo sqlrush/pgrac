@@ -15263,7 +15263,6 @@ gcs_source_trace(const ResourceXSourceDrainWork *work, const char *stage,
 
 	if (!cluster_trace_tx_identity || work == NULL)
 		return result;
-	cluster_wait_probe_flush(false);
 	tag = &work->request.logical_assertion.resource;
 	INSTR_TIME_SET_CURRENT(clock);
 	now = INSTR_TIME_GET_MICROSEC(clock);

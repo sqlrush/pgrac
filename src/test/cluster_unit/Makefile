@@ -10046,13 +10046,16 @@ test_cluster_catalog_trace: test_cluster_catalog_trace.c cluster_catalog_trace_t
 
 # Cross-layer wait diagnostics: production collector with backend-private fixtures.
 test_cluster_wait_resources.inc: $(top_srcdir)/src/backend/storage/buffer/bufmgr.c Makefile
-	awk '/^cluster_buffer_wait_trace_pin\(/ { print "static void"; emit=1; pin++ } \
+	awk '/^(probe_hold|probe_held_lock)\(/ { print "static void"; emit=1; held++ } \
+	     /^cluster_buffer_probe_holds\(/ { print "void"; emit=1; holds++ } \
+	     /^cluster_buffer_wait_trace_pin\(/ { print "static void"; emit=1; pin++ } \
 	     /^cluster_buffer_trace_tx_wait\(/ { print "void"; emit=1; collect++ } \
 	     emit { print } /^}/ { emit=0 } \
-	     END { if (pin != 1 || collect != 1 || emit) exit 1 }' $< > $@.tmp
+	     END { if (pin != 1 || collect != 1 || held != 2 || holds != 1 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
 test_cluster_wait_resources: test_cluster_wait_resources.c test_cluster_wait_resources.inc \
+		$(top_srcdir)/src/backend/cluster/cluster_wait_probe.c \
 		$(top_srcdir)/src/include/cluster/cluster_wait_trace.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< -o $@
 

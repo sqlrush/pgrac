@@ -199,6 +199,34 @@ UT_TEST(test_source_read_completion_and_notice_keep_all_of_A)
 		UT_ASSERT_EQ(notice.body.acquire_completion.page_crc32c, sr_receipt.page_crc32c);
 	}
 }
+UT_TEST(test_handoff_observes_occupied_settlement_without_changing_it)
+{
+	EvidenceFixture f;
+	ResourceXSettlementSlotObservation observation = {-1, 0, 0};
+	ResourceXIntentSlot *slot;
+
+	UT_ASSERT(sr_start(&f, 3));
+	if (!sr_arm()) return;
+	sr_native.generation++;
+	sr_native.flags = 0;
+	sr_native.pcm_state = PCM_STATE_S;
+	sr_native.buffer_type = BUF_TYPE_SCUR;
+	sr_native.semantic_buf_state = BM_TAG_VALID | BM_VALID;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_requester_acquire_read_complete_exact(
+		&execution_claim, &prepared_episode, &sr_receipt, &sr_native), RESOURCE_X_APPLY_APPLIED);
+	slot = &sr_state->requester_settlement_intent.slot;
+	for (int state = RESOURCE_X_INTENT_SLOT_ARMED; state <= RESOURCE_X_INTENT_SLOT_STAGED; state++) {
+		slot->state = state;
+		slot->logical_generation = 1628;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_requester_acquire_read_handoff_observed_exact(
+			&execution_claim, &prepared_episode, &sr_receipt, &sr_native, &observation), RESOURCE_X_APPLY_LOCAL_WAIT);
+		UT_ASSERT_EQ(observation.state, state);
+		UT_ASSERT_EQ(observation.occupant_request, 1628);
+		UT_ASSERT_EQ(observation.new_request, execution_claim.observation.request.assertion_sequence);
+		UT_ASSERT_EQ(slot->state, state);
+		UT_ASSERT_EQ(slot->logical_generation, 1628);
+	}
+}
 UT_TEST(test_source_read_ACK_then_callback_settles_exactly_once)
 {
 	EvidenceFixture f; ResourceXIntentSlot staged; ResourceXDecodedFrame notice;
@@ -571,12 +599,13 @@ UT_TEST(test_displaced_S_X_disk_and_remote_use_one_original_E_through_T3_and_DON
 int
 main(void)
 {
-	UT_PLAN(17);
+	UT_PLAN(18);
 	UT_RUN(test_displaced_S_X_wait_seal_requires_exact_resumed_N);
 	UT_RUN(test_displaced_S_X_disk_and_remote_use_one_original_E_through_T3_and_DONE);
 	UT_RUN(test_source_read_arm_binds_S_and_X_original_image);
 	UT_RUN(test_source_read_changed_I_is_refused_before_arming);
 	UT_RUN(test_source_read_completion_and_notice_keep_all_of_A);
+	UT_RUN(test_handoff_observes_occupied_settlement_without_changing_it);
 	UT_RUN(test_source_read_ACK_then_callback_settles_exactly_once);
 	UT_RUN(test_source_read_callback_before_ACK_keeps_logical_debt);
 	UT_RUN(test_source_read_failed_callback_after_ACK_does_not_reoffer);

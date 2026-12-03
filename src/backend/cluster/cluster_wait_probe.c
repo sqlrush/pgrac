@@ -2,6 +2,7 @@
 #include "postgres.h"
 #ifdef USE_PGRAC_CLUSTER
 #include "miscadmin.h"
+#include "storage/ipc.h"
 #include "cluster/cluster_guc.h"
 #include "cluster/cluster_storage_quorum.h"
 #include "cluster/cluster_wait_probe.h"
@@ -15,6 +16,35 @@ typedef struct WaitEntry {
 	ClusterWaitProbeCadence cadence;
 } WaitEntry;
 static WaitEntry waits[128][4];
+
+typedef struct FlagEdge {
+	BufferTag tag;
+	uint64 time, generation, token;
+	int buffer;
+	uint32 old_flag, new_flag;
+	const char *operation;
+} FlagEdge;
+
+typedef struct PendingWait {
+	ClusterWaitProbeState state;
+	ClusterWaitProbeReason reason;
+	ClusterWaitProbeHolds holds;
+	uint64 time, age, count;
+	unsigned event;
+} PendingWait;
+
+typedef struct ProbeBatch {
+	FlagEdge edges[256];
+	PendingWait records[48];
+	unsigned edge_count, record_count;
+	uint64 lost_edges, lost_records;
+} ProbeBatch;
+
+/* A drain owns the detached bank until its last logging callback returns. */
+static ProbeBatch banks[2];
+static unsigned producer;
+static volatile sig_atomic_t flushing;
+static uint64 last_flush;
 
 static unsigned
 wait_bucket(const BufferTag *tag, int site, uint64 request)
@@ -48,10 +78,10 @@ cluster_wait_probe_report(const ClusterWaitProbeState *s, const ClusterWaitProbe
 	WaitEntry *bucket, *entry;
 	uint64 now;
 	unsigned event;
-	char holds[2048] = "-";
+	ProbeBatch *batch;
+	PendingWait *record;
 
 	if (!cluster_trace_tx_identity || !s || !r || !r->field) return;
-	cluster_wait_probe_flush(false);
 	now = cluster_storage_quorum_now_us();
 	if (now == 0) return;
 	bucket = waits[wait_bucket(&s->tag, s->site, s->request)];
@@ -79,7 +109,45 @@ cluster_wait_probe_report(const ClusterWaitProbeState *s, const ClusterWaitProbe
 	entry->last_field = r->field;
 	event = cluster_wait_probe_due(&entry->cadence, now, r->id);
 	if (!event) return;
-	if (event & CLPROBE_STALL) cluster_buffer_probe_holds(holds, sizeof(holds));
+	batch = &banks[producer];
+	if (batch->record_count == lengthof(batch->records)) {
+		batch->lost_records++;
+		return;
+	}
+	record = &batch->records[batch->record_count];
+	record->state = *s;
+	record->reason = *r;
+	record->time = now;
+	record->age = now - entry->cadence.first;
+	record->count = entry->cadence.count;
+	record->event = event;
+	if (event & CLPROBE_STALL)
+		cluster_buffer_probe_holds(&record->holds);
+	batch->record_count++;
+}
+
+static void
+emit_wait(const PendingWait *record)
+{
+	const ClusterWaitProbeState *s = &record->state;
+	const ClusterWaitProbeReason *r = &record->reason;
+	const ClusterWaitProbeHolds *h = &record->holds;
+	char holds[4096] = "-";
+
+	if (record->event & CLPROBE_STALL) {
+		Size used = 0;
+		for (unsigned i = 0; i < h->count; i++) {
+			const ClusterWaitProbeHold *row = &h->rows[i];
+			const BufferTag *tag = &row->tag;
+
+			/* A row of fixed-width scalar values needs fewer than 100 bytes. */
+			used += snprintf(holds + used, sizeof(holds) - used, "%c%d:%d@%u/%u/%u/%d/%u ",
+							 row->kind, row->buffer, row->value, tag->spcOid, tag->dbOid, tag->relNumber,
+							 tag->forkNum, tag->blockNum);
+		}
+		snprintf(holds + used, sizeof(holds) - used, "omitted=%u overflow_pins=%u",
+				 h->omitted, h->overflow_pins);
+	}
 	elog(LOG, "PCM_LOCAL_WAIT site=%d branch=%d exit=%d predicate=%s actual=" UINT64_FORMAT
 		 " expected=" UINT64_FORMAT " node=%d pid=%d tag_scope=%d tag=%u/%u/%u/%d/%u requester=%d request=" UINT64_FORMAT
 		 " session=" UINT64_FORMAT " round=%d buf_id=%d native_known=%d pcm=%d page_type=%d flags=%u"
@@ -89,36 +157,23 @@ cluster_wait_probe_report(const ClusterWaitProbeState *s, const ClusterWaitProbe
 		 s->site,s->branch,r->id,r->field,r->actual,r->expected,cluster_node_id,MyProcPid,s->tag_scope,
 		 s->tag.spcOid,s->tag.dbOid,s->tag.relNumber,s->tag.forkNum,s->tag.blockNum,
 		 s->requester,s->request,s->session,s->round,s->buf_id,s->native_known,s->pcm,s->page_type,
-		 s->flags,r->pi_known,r->pi_refs,r->transport_refs,r->pi_revision,s->generation,s->token,now,now-entry->cadence.first,entry->cadence.count,
-		 (event & CLPROBE_STALL) != 0, holds);
+		 s->flags,r->pi_known,r->pi_refs,r->transport_refs,r->pi_revision,s->generation,s->token,record->time,record->age,record->count,
+		 (record->event & CLPROBE_STALL) != 0, holds);
 }
-
-/* Mutators run under the buffer header lock. Copy scalars only there; the
- * backend and LMS drain the records outside the header lock. Overflow is
- * reported so an unpaired endpoint cannot become a latency observation. */
-typedef struct FlagEdge {
-	BufferTag tag;
-	uint64 time, generation, token;
-	int buffer;
-	uint32 old_flag, new_flag;
-	const char *operation;
-} FlagEdge;
-static FlagEdge edges[256];
-static unsigned edge_count;
-static uint64 dropped, last_flush;
 
 void
 cluster_wait_probe_edge(int buf_id, uint64 generation, uint64 token, uint32 old_flag,
 						uint32 new_flag, const char *operation)
 {
+	ProbeBatch *batch = &banks[producer];
 	FlagEdge *edge;
 
 	if (!cluster_trace_tx_identity || !BufferDescriptors || buf_id < 0 || buf_id >= NBuffers) return;
-	if (edge_count == lengthof(edges)) {
-		dropped++;
+	if (batch->edge_count == lengthof(batch->edges)) {
+		batch->lost_edges++;
 		return;
 	}
-	edge = &edges[edge_count++];
+	edge = &batch->edges[batch->edge_count];
 	edge->time = cluster_storage_quorum_now_us();
 	edge->tag = GetBufferDescriptor(buf_id)->tag;
 	edge->buffer = buf_id;
@@ -127,19 +182,15 @@ cluster_wait_probe_edge(int buf_id, uint64 generation, uint64 token, uint32 old_
 	edge->old_flag = old_flag;
 	edge->new_flag = new_flag;
 	edge->operation = operation;
+	batch->edge_count++;
 }
 
-void
-cluster_wait_probe_flush(bool force)
+static void
+emit_edges(const FlagEdge *edges, unsigned edge_count, uint64 dropped)
 {
-	uint64 now;
 	char batch[4096];
 	int used = 0;
 
-	if (!edge_count || !cluster_trace_tx_identity) return;
-	now = cluster_storage_quorum_now_us();
-	if (!force && edge_count < lengthof(edges)/2 && now-last_flush < UINT64_C(5000000)) return;
-	last_flush = now;
 	for (unsigned i = 0; i < edge_count; i++) {
 		const FlagEdge *e = &edges[i];
 		used += snprintf(batch+used, sizeof(batch)-used, " %u/%u/%u/%d/%u,%d," UINT64_FORMAT
@@ -153,6 +204,48 @@ cluster_wait_probe_flush(bool force)
 			dropped = 0;
 		}
 	}
-	edge_count = 0;
+}
+
+void
+cluster_wait_probe_flush(bool force)
+{
+	ProbeBatch *batch = &banks[producer];
+	unsigned records, edges;
+	uint64 lost_records, lost_edges, now;
+
+	if (!cluster_trace_tx_identity || flushing || CritSectionCount || InterruptHoldoffCount ||
+		proc_exit_inprogress || shmem_exit_inprogress || geterrmsg() != NULL ||
+		(force && !AmRegularBackendProcess() && MyBackendType != B_LMS))
+		return;
+	if (!batch->edge_count && !batch->record_count)
+		return;
+	now = cluster_storage_quorum_now_us();
+	if (!force && !batch->record_count && batch->edge_count < lengthof(batch->edges)/2 &&
+		now - last_flush < UINT64_C(5000000))
+		return;
+
+	flushing = true;
+	producer ^= 1;
+	records = batch->record_count;
+	edges = batch->edge_count;
+	lost_records = batch->lost_records;
+	lost_edges = batch->lost_edges;
+	batch->record_count = batch->edge_count = 0;
+	batch->lost_records = batch->lost_edges = 0;
+	last_flush = now;
+	PG_TRY();
+	{
+		for (unsigned i = 0; i < records; i++)
+			emit_wait(&batch->records[i]);
+		if (lost_records)
+			elog(LOG, "PCM_LOCAL_WAIT_OVERFLOW node=%d pid=%d dropped=" UINT64_FORMAT,
+				 cluster_node_id, MyProcPid, lost_records);
+		emit_edges(batch->edges, edges, lost_edges);
+	}
+	PG_FINALLY();
+	{
+		flushing = false;
+	}
+	PG_END_TRY();
 }
 #endif

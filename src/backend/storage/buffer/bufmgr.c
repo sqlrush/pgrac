@@ -3900,6 +3900,8 @@ cluster_bufmgr_resource_x_wait_retry(LWLock *content_lock, int32 buffer_id,
 			ClusterWaitProbeReason why = {branch, predicate, value, 0};
 
 			cluster_wait_probe_report(&probe, &why);
+			/* Header and target content lock are released before this latch wait. */
+			cluster_wait_probe_flush(false);
 		}
 		cluster_content_trace_wait_set(CLCONTENT_RETRY, &wait);
 	}
@@ -6407,26 +6409,20 @@ cluster_buffer_trace_tx_wait(ClusterWaitTraceSite site, uint64 wait_seq,
 
 
 #ifdef USE_PGRAC_CLUSTER
-typedef struct ProbeHolds {
-	char *dst;
-	Size size, used;
-	unsigned omitted;
-} ProbeHolds;
-
 static void
-probe_hold(ProbeHolds *out, char kind, Buffer buffer, int value)
+probe_hold(ClusterWaitProbeHolds *out, char kind, Buffer buffer, int value)
 {
-	int written;
-	const BufferTag *tag;
+	ClusterWaitProbeHold *row;
 
-	if (out->size - out->used < 96) {
+	if (out->count == lengthof(out->rows)) {
 		out->omitted++;
 		return;
 	}
-	tag = &GetBufferDescriptor(buffer-1)->tag;
-	written = snprintf(out->dst+out->used, out->size-out->used, "%c%d:%d@%u/%u/%u/%d/%u ",
-					   kind, buffer, value, tag->spcOid, tag->dbOid, tag->relNumber, tag->forkNum, tag->blockNum);
-	out->used += written;
+	row = &out->rows[out->count++];
+	row->tag = GetBufferDescriptor(buffer-1)->tag;
+	row->buffer = buffer;
+	row->value = value;
+	row->kind = kind;
 }
 
 static void
@@ -6438,24 +6434,16 @@ probe_held_lock(LWLock *lock, LWLockMode mode, void *context)
 }
 
 void
-cluster_buffer_probe_holds(char *dst, Size size)
+cluster_buffer_probe_holds(ClusterWaitProbeHolds *out)
 {
-	ProbeHolds out = {dst, size, 0, 0};
-
-	ForEachLWLockHeldByMe(probe_held_lock, &out);
+	out->count = out->omitted = 0;
+	out->overflow_pins = PrivateRefCountOverflowed;
+	ForEachLWLockHeldByMe(probe_held_lock, out);
 	for (int i = 0; i < REFCOUNT_ARRAY_ENTRIES; i++)
 		if (PrivateRefCountArray[i].refcount > 0)
-			probe_hold(&out, 'P', PrivateRefCountArray[i].buffer, PrivateRefCountArray[i].refcount);
-	if (PrivateRefCountOverflowed && PrivateRefCountHash) {
-		HASH_SEQ_STATUS scan;
-		PrivateRefCountEntry *entry;
-
-		hash_seq_init(&scan, PrivateRefCountHash);
-		while ((entry = hash_seq_search(&scan)) != NULL)
-			if (entry->refcount > 0) probe_hold(&out, 'P', entry->buffer, entry->refcount);
-	}
-	snprintf(dst+out.used, size-out.used, "omitted=%u", out.omitted);
+			probe_hold(out, 'P', PrivateRefCountArray[i].buffer, PrivateRefCountArray[i].refcount);
 }
+
 #endif
 
 static void ReservePrivateRefCountEntry(void);
@@ -17884,9 +17872,6 @@ cluster_page_data_pi_ack_free_v1(ClusterPiPhysicalAckV1 **ack)
 void
 ReleaseBuffer(Buffer buffer)
 {
-#ifdef USE_PGRAC_CLUSTER
-	if (cluster_trace_tx_identity) cluster_wait_probe_flush(false);
-#endif
 	if (!BufferIsValid(buffer))
 		elog(ERROR, "bad buffer ID: %d", buffer);
 
@@ -20830,7 +20815,8 @@ cluster_bufmgr_cleanup_message(const char *site, const char *caller, const char 
 	int code, int trigger_result, bool owner_matches, BufferDesc *buf,
 	const ResourceXDeliveryClaim *original, const ResourceXDecodedAcquireIntent *episode,
 	int close_result, int purpose, const char *handoff_exit, int handoff_result,
-	int inner_close, int inner_purpose, int cut, int physical, int recover, int result)
+	int inner_close, int inner_purpose, int cut, int physical, int recover, int result,
+	const volatile ResourceXSettlementSlotObservation *slot, const volatile ResourceXSettlementSlotObservation *prior)
 {
 	const ResourceXDecodedCommon *request = &original->observation.request;
 	const BufferTag *tag = &request->logical_assertion.resource;
@@ -20846,7 +20832,9 @@ cluster_bufmgr_cleanup_message(const char *site, const char *caller, const char 
 		" epoch=" UINT64_FORMAT " r4=" UINT64_FORMAT
 		" close=%d purpose=%d handoff_exit=%s handoff=%d inner_close=%d inner_purpose=%d"
 		" cut=%d physical=%d recover=%d result=%d buf=%d pcm=%u page_type=%u pi=%d flags=%u"
-		" generation=" UINT64_FORMAT " token=" UINT64_FORMAT " buf_state=0x%08x",
+		" generation=" UINT64_FORMAT " token=" UINT64_FORMAT " buf_state=0x%08x"
+		" settlement_state=%d occupant_request=" UINT64_FORMAT " new_request=" UINT64_FORMAT
+		" trigger_settlement_state=%d trigger_occupant_request=" UINT64_FORMAT " trigger_new_request=" UINT64_FORMAT,
 		site, caller, trigger, code, trigger_result, owner_matches,
 		tag->spcOid, tag->dbOid, tag->relNumber, tag->forkNum, tag->blockNum,
 		request->logical_assertion.requester_node, request->assertion_sequence,
@@ -20857,7 +20845,9 @@ cluster_bufmgr_cleanup_message(const char *site, const char *caller, const char 
 		episode->base_generation, episode->reservation_token, episode->cluster_epoch, episode->r4_generation,
 		close_result, purpose, handoff_exit, handoff_result, inner_close, inner_purpose, cut, physical, recover,
 		result, id, buf->pcm_state, page_type, page_type == BUF_TYPE_PI, cluster_pcm_own_flags_get(id),
-		cluster_pcm_own_gen_get(id), cluster_pcm_own_reservation_token_get(id), pg_atomic_read_u32(&buf->state));
+		cluster_pcm_own_gen_get(id), cluster_pcm_own_reservation_token_get(id), pg_atomic_read_u32(&buf->state),
+		slot ? slot->state : -1, slot ? slot->occupant_request : 0, slot ? slot->new_request : 0,
+		prior ? prior->state : -1, prior ? prior->occupant_request : 0, prior ? prior->new_request : 0);
 }
 
 /* Original pre-C disk error guard. No native C occurs inside this scope.
@@ -20946,7 +20936,7 @@ cluster_bufmgr_acquire_prepare_cleanup_from(int code, Datum arg, const char *cal
 		ereport(LOG, (cluster_bufmgr_cleanup_message("prepare", caller, step, code, trigger_result, owner_matches,
 			guard->buf, &guard->original, &guard->episode, close_result,
 			close_result == RESOURCE_X_APPLY_APPLIED ? (int) current.purpose : -1,
-			"-", -1, -1, -1, -1, -1, -1, result), errdetail_log_pending_error()));
+			"-", -1, -1, -1, -1, -1, -1, result, NULL, NULL), errdetail_log_pending_error()));
 		ereport(PANIC, (errcode(ERRCODE_INTERNAL_ERROR),
 			errmsg("could not quiesce original disk acquisition before owner cleanup")));
 	}
@@ -21025,10 +21015,11 @@ cluster_bufmgr_pcm_own_acquire_prepare_disk_exact(BufferDesc *buf,
 typedef struct ClusterAcquireHandoffTrace {
 	const char *step;
 	int close_result, purpose, cut, physical, recover, result;
+	ResourceXSettlementSlotObservation slot;
 } ClusterAcquireHandoffTrace;
 
 /* -1 means the original operation did not reach the corresponding check. */
-#define CLUSTER_HANDOFF_TRACE_INIT {"not_called", -1, -1, -1, -1, -1, -1}
+#define CLUSTER_HANDOFF_TRACE_INIT {"not_called", -1, -1, -1, -1, -1, -1, {-1, 0, 0}}
 
 static ResourceXApplyResult
 cluster_bufmgr_acquire_disk_handoff_observed(const ClusterAcquireDiskGuard *guard, volatile ClusterAcquireHandoffTrace *trace)
@@ -21135,8 +21126,8 @@ cluster_bufmgr_acquire_disk_handoff_observed(const ClusterAcquireDiskGuard *guar
 			&execution, &receipt, CLUSTER_ACQUIRE_READ_RELEASED, &terminal))
 		return RESOURCE_X_APPLY_RECOVERY_BLOCKED;
 	trace->step = "handoff_exact";
-	return cluster_pcm_lock_resource_x_requester_acquire_read_handoff_exact(
-		&execution, &guard->episode, &receipt, &terminal);
+	return cluster_pcm_lock_resource_x_requester_acquire_read_handoff_observed_exact(
+		&execution, &guard->episode, &receipt, &terminal, &trace->slot);
 }
 
 static ResourceXApplyResult
@@ -21148,7 +21139,7 @@ cluster_bufmgr_acquire_disk_installed_handoff(const ClusterAcquireDiskGuard *gua
 
 static void
 cluster_bufmgr_acquire_disk_episode_cleanup_from(int code, Datum arg, const char *caller,
-	const char *trigger, int trigger_result)
+	const char *trigger, int trigger_result, const volatile ResourceXSettlementSlotObservation *prior)
 {
 	const ClusterAcquireDiskGuard *guard = (const ClusterAcquireDiskGuard *)DatumGetPointer(arg);
 	ResourceXDeliveryClaim current;
@@ -21185,7 +21176,7 @@ cluster_bufmgr_acquire_disk_episode_cleanup_from(int code, Datum arg, const char
 		ereport(LOG, (cluster_bufmgr_cleanup_message("episode_exception", caller, trigger, code, trigger_result,
 			owner_matches, guard->buf, &guard->original, &guard->episode, close_result, purpose,
 			trace.step, trace.result, trace.close_result, trace.purpose, trace.cut, trace.physical,
-			trace.recover, result), errdetail_log_pending_error()));
+			trace.recover, result, &trace.slot, prior), errdetail_log_pending_error()));
 		ereport(PANIC, (errcode(ERRCODE_INTERNAL_ERROR),
 			errmsg("could not finish original disk acquisition cleanup")));
 	}
@@ -21194,7 +21185,7 @@ cluster_bufmgr_acquire_disk_episode_cleanup_from(int code, Datum arg, const char
 		ereport(LOG, (cluster_bufmgr_cleanup_message("episode_result", caller, trigger, code, trigger_result,
 			owner_matches, guard->buf, &guard->original, &guard->episode, close_result, purpose,
 			trace.step, trace.result, trace.close_result, trace.purpose, trace.cut, trace.physical,
-			trace.recover, result), errdetail_log_pending_error()));
+			trace.recover, result, &trace.slot, prior), errdetail_log_pending_error()));
 		ereport(PANIC, (errcode(ERRCODE_INTERNAL_ERROR),
 			errmsg("could not hand off original disk acquisition before IO cleanup")));
 	}
@@ -21203,7 +21194,7 @@ cluster_bufmgr_acquire_disk_episode_cleanup_from(int code, Datum arg, const char
 static void
 cluster_bufmgr_acquire_disk_episode_cleanup(int code, Datum arg)
 {
-	cluster_bufmgr_acquire_disk_episode_cleanup_from(code, arg, "error_or_exit_callback", "callback", -1);
+	cluster_bufmgr_acquire_disk_episode_cleanup_from(code, arg, "error_or_exit_callback", "callback", -1, NULL);
 }
 
 ResourceXApplyResult
@@ -21268,7 +21259,7 @@ cluster_bufmgr_pcm_own_acquire_fill_disk_exact(BufferDesc *buf,
 	}
 	PG_END_ENSURE_ERROR_CLEANUP(cluster_bufmgr_acquire_disk_episode_cleanup, PointerGetDatum(&guard));
 	if (result != RESOURCE_X_APPLY_APPLIED && result != RESOURCE_X_APPLY_DUPLICATE)
-		cluster_bufmgr_acquire_disk_episode_cleanup_from(0, PointerGetDatum(&guard), "fill_disk", diagnostic_step, result);
+		cluster_bufmgr_acquire_disk_episode_cleanup_from(0, PointerGetDatum(&guard), "fill_disk", diagnostic_step, result, &handoff.slot);
 	return result;
 }
 /* End original disk episode lifecycle. */
@@ -21345,7 +21336,7 @@ cluster_bufmgr_image_release_failure(void *context)
 
 	ereport(LOG, (cluster_bufmgr_cleanup_message("image_wal_release", "image_stage_cleanup", "source_ref_release",
 		guard->cleanup_code, guard->wal.source_slot, CurrentResourceOwner == guard->owner,
-		guard->buf, guard->execution, guard->episode, -1, -1, "-", -1, -1, -1, -1, -1, -1, false),
+		guard->buf, guard->execution, guard->episode, -1, -1, "-", -1, -1, -1, -1, -1, -1, false, NULL, NULL),
 		errdetail_log_pending_error()));
 }
 
@@ -21548,7 +21539,7 @@ cluster_bufmgr_pcm_own_acquire_fill_image_exact(BufferDesc *buf,
 	}
 	PG_END_ENSURE_ERROR_CLEANUP(cluster_bufmgr_acquire_disk_episode_cleanup, PointerGetDatum(&guard));
 	if (result != RESOURCE_X_APPLY_APPLIED && result != RESOURCE_X_APPLY_DUPLICATE)
-		cluster_bufmgr_acquire_disk_episode_cleanup_from(0, PointerGetDatum(&guard), "fill_image", diagnostic_step, result);
+		cluster_bufmgr_acquire_disk_episode_cleanup_from(0, PointerGetDatum(&guard), "fill_image", diagnostic_step, result, &handoff.slot);
 	if (result == RESOURCE_X_APPLY_RECOVERY_BLOCKED && cluster_trace_tx_identity)
 		ereport(LOG, (errmsg_internal("first-fill image result6 observation"),
 			errdetail_internal("step=%s result=6", diagnostic_step)));
@@ -21578,7 +21569,7 @@ cluster_bufmgr_acquire_first_fill_cleanup(BufferDesc *buf,
 	guard.episode = *episode;
 	guard.original = *prepared;
 	if (ResourceOwnerHasBufferIO(guard.owner, BufferDescriptorGetBuffer(buf))) {
-		cluster_bufmgr_acquire_disk_episode_cleanup_from(0, PointerGetDatum(&guard), "first_fill_cleanup", "owner_has_io", -1);
+		cluster_bufmgr_acquire_disk_episode_cleanup_from(0, PointerGetDatum(&guard), "first_fill_cleanup", "owner_has_io", -1, NULL);
 		return;
 	}
 	if (executor_entered && prepared->purpose == RESOURCE_X_DELIVERY_ACQUIRE_PREPARED
@@ -21631,7 +21622,7 @@ cluster_bufmgr_acquire_first_fill_cleanup(BufferDesc *buf,
 	if (!terminal) {
 		ereport(LOG, (cluster_bufmgr_cleanup_message("first_fill_terminal", "first_fill_cleanup", "terminal_false",
 			0, -1, CurrentResourceOwner == guard.owner, buf, prepared, episode, -1, -1, "-", -1, -1, -1,
-			-1, -1, -1, terminal), errdetail_log_pending_error()));
+			-1, -1, -1, terminal, NULL, NULL), errdetail_log_pending_error()));
 		ereport(PANIC, (errcode(ERRCODE_INTERNAL_ERROR),
 			errmsg("could not prove original first buffer fill executor terminal")));
 	}
@@ -21704,7 +21695,7 @@ cluster_bufmgr_acquire_resident_cleanup(int code, Datum arg)
 			&& cluster_pcm_lock_resource_x_requester_acquire_read_handed_off_exact(
 				&guard->original.original, &guard->original.episode) == RESOURCE_X_APPLY_APPLIED)
 			return;
-		cluster_bufmgr_acquire_disk_episode_cleanup_from(code, PointerGetDatum(&guard->original), "resident_cleanup", "local_s_x_not_handed_off", -1);
+		cluster_bufmgr_acquire_disk_episode_cleanup_from(code, PointerGetDatum(&guard->original), "resident_cleanup", "local_s_x_not_handed_off", -1, NULL);
 		return;
 	}
 	(void)code;
@@ -21725,7 +21716,7 @@ cluster_bufmgr_acquire_resident_cleanup(int code, Datum arg)
 			ereport(LOG, (cluster_bufmgr_cleanup_message("resident", "resident_cleanup", "quiet_unarmed",
 				code, -1, CurrentResourceOwner == guard->original.owner, guard->original.buf,
 				&guard->original.original, &guard->original.episode, -1, -1, "-", -1, -1, -1, -1, -1, -1,
-				result), errdetail_log_pending_error()));
+				result, NULL, NULL), errdetail_log_pending_error()));
 			ereport(PANIC, (errcode(ERRCODE_INTERNAL_ERROR),
 				errmsg("could not quiesce original resident read before input IO")));
 		}
@@ -21850,7 +21841,7 @@ cluster_bufmgr_acquire_fill_local_current(BufferDesc *buf,
 	}
 	PG_END_ENSURE_ERROR_CLEANUP(cluster_bufmgr_acquire_disk_episode_cleanup, PointerGetDatum(&guard));
 	if (result != RESOURCE_X_APPLY_APPLIED && result != RESOURCE_X_APPLY_DUPLICATE)
-		cluster_bufmgr_acquire_disk_episode_cleanup_from(0, PointerGetDatum(&guard), "local_current", "acquire_result", result);
+		cluster_bufmgr_acquire_disk_episode_cleanup_from(0, PointerGetDatum(&guard), "local_current", "acquire_result", result, NULL);
 	return result;
 }
 

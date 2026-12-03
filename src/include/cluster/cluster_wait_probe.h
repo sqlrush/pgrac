@@ -100,5 +100,16 @@ cluster_wait_probe_native(int site, int branch, const ClusterWaitProbeReason *re
 extern void cluster_wait_probe_end(const BufferTag *tag, int site, uint64 request, int requester);
 extern void cluster_wait_probe_edge(int buf_id, uint64 generation, uint64 token, uint32 old_flag, uint32 new_flag, const char *operation);
 extern void cluster_wait_probe_flush(bool force);
-extern void cluster_buffer_probe_holds(char *dst, Size size);
+/* Always bounded. Copy lock/pin identities at the event, format only at drain. */
+typedef struct ClusterWaitProbeHold {
+	BufferTag tag;
+	Buffer buffer;
+	int value;
+	char kind;
+} ClusterWaitProbeHold;
+typedef struct ClusterWaitProbeHolds {
+	ClusterWaitProbeHold rows[32];
+	unsigned count, omitted, overflow_pins;
+} ClusterWaitProbeHolds;
+extern void cluster_buffer_probe_holds(ClusterWaitProbeHolds *out);
 #endif

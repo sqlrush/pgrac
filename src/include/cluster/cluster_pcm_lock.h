@@ -3032,6 +3032,15 @@ extern ResourceXApplyResult cluster_pcm_lock_resource_x_requester_acquire_read_r
 extern ResourceXApplyResult cluster_pcm_lock_resource_x_requester_acquire_read_handoff_exact(
 	const ResourceXDeliveryClaim *execution, const ResourceXDecodedAcquireIntent *episode,
 	const ResourceXAcquireReadReceipt *receipt, const struct ClusterPcmOwnSnapshot *terminal);
+/* Process-local observation of the occupied settlement slot under its entry lock. */
+typedef struct ResourceXSettlementSlotObservation {
+	int state;
+	uint64 occupant_request, new_request;
+} ResourceXSettlementSlotObservation;
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_requester_acquire_read_handoff_observed_exact(
+	const ResourceXDeliveryClaim *execution, const ResourceXDecodedAcquireIntent *episode,
+	const ResourceXAcquireReadReceipt *receipt, const struct ClusterPcmOwnSnapshot *terminal,
+	volatile ResourceXSettlementSlotObservation *observation);
 /* Observe only an already-retained exact handoff; never native permission. */
 extern ResourceXApplyResult cluster_pcm_lock_resource_x_requester_acquire_read_handed_off_exact(
 	const ResourceXDeliveryClaim *execution, const ResourceXDecodedAcquireIntent *episode);

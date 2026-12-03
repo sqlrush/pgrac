@@ -6,9 +6,15 @@
 #include "cluster/cluster_pcm_own.h"
 #include "cluster/cluster_wait_trace.h"
 #include "utils/hsearch.h"
+#include "miscadmin.h"
+#include "storage/ipc.h"
+#include "cluster/cluster_storage_quorum.h"
+#include "cluster/cluster_guc.h"
 #include <assert.h>
 #include <stdio.h>
 #undef fprintf
+#undef snprintf
+#undef vsnprintf
 
 typedef struct PrivateRefCountEntry { Buffer buffer; int32 refcount; } PrivateRefCountEntry;
 typedef struct ClusterPcmXWriterLedgerEntry {
@@ -63,12 +69,95 @@ void cluster_content_trace_wait_set(ClusterContentTraceWait kind, const ClusterW
 #define hash_seq_init test_hash_init
 #define hash_seq_search test_hash_search
 #define hash_seq_term test_hash_term
+#define REFCOUNT_ARRAY_ENTRIES lengthof(PrivateRefCountArray)
+static BufferDesc *test_content_desc(LWLock *lock) { return lock == &buffers[0].content_lock ? &buffers[0] : NULL; }
+#define BufferDescriptorFromContentLock test_content_desc
+void ForEachLWLockHeldByMe(void (*callback)(LWLock *, LWLockMode, void *), void *arg)
+{
+	callback(&buffers[0].content_lock, LW_SHARED, arg);
+}
 #include "test_cluster_wait_resources.inc"
+
+/* Run the production queues with a logging callback that tries to drain again. */
+volatile uint32 CritSectionCount, InterruptHoldoffCount;
+bool proc_exit_inprogress, shmem_exit_inprogress;
+BackendType MyBackendType = B_BACKEND;
+int cluster_node_id, MyProcPid, NBuffers = 64;
+BufferDescPadded *BufferDescriptors;
+sigjmp_buf *PG_exception_stack;
+ErrorContextCallback *error_context_stack;
+void pg_re_throw(void) { abort(); }
+static const char *active_error;
+const char *geterrmsg(void) { return active_error; }
+static uint64 probe_time = 100;
+uint64 cluster_storage_quorum_now_us(void) { return probe_time; }
+static unsigned output_rows;
+static char last_row[8192];
+static ClusterWaitProbeState nested_state = {.site = 99};
+static ClusterWaitProbeReason reason = {.field = "test"};
+static void test_probe_log(const char *format,...) pg_attribute_printf(1, 2);
+static void
+test_probe_log(const char *format,...)
+{
+	va_list args;
+	va_start(args, format);
+	vsnprintf(last_row, sizeof(last_row), format, args);
+	va_end(args);
+	if (++output_rows == 1) {
+		cluster_wait_probe_report(&nested_state, &reason);
+		cluster_wait_probe_flush(true);
+	}
+}
+#undef elog
+#define elog(level, ...) test_probe_log(__VA_ARGS__)
+#include "../../backend/cluster/cluster_wait_probe.c"
+
+static void
+test_probe_capture_and_drain(void)
+{
+	ClusterWaitProbeState state = {.site = 15};
+	cluster_trace_tx_identity = true;
+	CritSectionCount = 1;
+	cluster_wait_probe_report(&state, &reason);
+	PrivateRefCountOverflowed = 40;
+	PrivateRefCountArray[0].buffer = 1;
+	PrivateRefCountArray[0].refcount = 2;
+	probe_time += 5000000;
+	cluster_wait_probe_report(&state, &reason);
+	cluster_wait_probe_flush(true);
+	assert(output_rows == 0 && hash_cursor == 0 && hash_terminated == 0);
+	CritSectionCount = 0;
+	InterruptHoldoffCount = 1;
+	cluster_wait_probe_flush(true);
+	InterruptHoldoffCount = 0;
+	active_error = "original error";
+	cluster_wait_probe_flush(true);
+	active_error = NULL;
+	shmem_exit_inprogress = true;
+	cluster_wait_probe_flush(true);
+	shmem_exit_inprogress = false;
+	MyBackendType = B_STARTUP;
+	cluster_wait_probe_flush(true);
+	assert(output_rows == 0);
+	MyBackendType = B_BACKEND;
+	cluster_wait_probe_flush(true);
+	assert(output_rows == 2 && strstr(last_row, "overflow_pins=40") && strstr(last_row, "P1:2@"));
+	cluster_wait_probe_flush(true);
+	assert(output_rows == 3 && strstr(last_row, "site=99"));
+	cluster_wait_probe_flush(true);
+	assert(output_rows == 3);
+	cluster_trace_tx_identity = false;
+	PrivateRefCountOverflowed = 0;
+	memset(PrivateRefCountArray, 0, sizeof(PrivateRefCountArray));
+	reads = 0;
+}
 
 int main(void) {
 	/* Same wait across token churn: first, 5s progress, then a stall every 30s.
 	 * Completing the request resets the timer even if the same slot is reused. */
 	ClusterWaitProbeCadence cadence = {0};
+	ClusterWaitTrace *row;
+	test_probe_capture_and_drain();
 	assert(cluster_wait_probe_due(&cadence, 100, 17) == CLPROBE_FIRST);
 	assert(cluster_wait_probe_due(&cadence, 200, 17) == 0);
 	assert(cluster_wait_probe_due(&cadence, 300, 18) == CLPROBE_CHANGED);
@@ -77,7 +166,6 @@ int main(void) {
 	assert(cluster_wait_probe_due(&cadence, 35000100, 18) & CLPROBE_STALL);
 	assert(cadence.count == 6);
 
-	ClusterWaitTrace *row;
 	/* OFF must not touch even deliberately invalid backend references. */
 	PrivateRefCountArray[0].buffer = INT_MAX; PrivateRefCountArray[0].refcount = 1;
 	cluster_buffer_trace_tx_wait(CLWAIT_SITE_TX_TARGET, 31, 4195393, 0);

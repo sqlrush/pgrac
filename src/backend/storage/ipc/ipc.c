@@ -25,9 +25,6 @@
  */
 
 #include "postgres.h"
-#ifdef USE_PGRAC_CLUSTER
-#include "cluster/cluster_wait_probe.h"
-#endif
 
 #include <signal.h>
 #include <unistd.h>
@@ -204,11 +201,6 @@ proc_exit_prepare(int code)
 	error_context_stack = NULL;
 	/* For the same reason, reset debug_query_string before it's clobbered */
 	debug_query_string = NULL;
-
-	/* Flush the process-private reservation tail before detaching buffers. */
-#ifdef USE_PGRAC_CLUSTER
-	cluster_wait_probe_flush(true);
-#endif
 
 	/* do our shared memory exits first */
 	shmem_exit(code);

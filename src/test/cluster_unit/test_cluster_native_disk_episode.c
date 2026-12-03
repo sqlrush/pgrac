@@ -59,10 +59,11 @@ de_continue(BufferDesc *buf, const ClusterPcmOwnSnapshot *base,
 #ifndef DISK_EPISODE_RED
 static ResourceXApplyResult
 de_handoff(const ResourceXDeliveryClaim *execution, const ResourceXDecodedAcquireIntent *episode,
-	const ResourceXAcquireReadReceipt *receipt, const ClusterPcmOwnSnapshot *terminal)
+	const ResourceXAcquireReadReceipt *receipt, const ClusterPcmOwnSnapshot *terminal,
+	volatile ResourceXSettlementSlotObservation *observation)
 {
-	ResourceXApplyResult result = cluster_pcm_lock_resource_x_requester_acquire_read_handoff_exact(
-		execution, episode, receipt, terminal);
+	ResourceXApplyResult result = cluster_pcm_lock_resource_x_requester_acquire_read_handoff_observed_exact(
+		execution, episode, receipt, terminal, observation);
 	de_event(4);
 	return result;
 }
@@ -80,12 +81,12 @@ de_handoff_content_acquire(LWLock *lock, LWLockMode mode)
 #define GetPrivateRefCount(buffer) request_private_pin(buffer)
 #define cluster_bufmgr_pcm_own_acquire_prepare_disk_exact de_prepare
 #define cluster_bufmgr_pcm_own_acquire_continue_disk_exact de_continue
-#define cluster_pcm_lock_resource_x_requester_acquire_read_handoff_exact de_handoff
+#define cluster_pcm_lock_resource_x_requester_acquire_read_handoff_observed_exact de_handoff
 #define ereport(level, rest) dg_native_report(level)
 #include "test_cluster_native_disk_episode.inc"
 #undef LWLockAcquire
 #undef ereport
-#undef cluster_pcm_lock_resource_x_requester_acquire_read_handoff_exact
+#undef cluster_pcm_lock_resource_x_requester_acquire_read_handoff_observed_exact
 #undef cluster_bufmgr_pcm_own_acquire_continue_disk_exact
 #undef cluster_bufmgr_pcm_own_acquire_prepare_disk_exact
 #undef GetPrivateRefCount

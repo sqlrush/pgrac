@@ -36441,7 +36441,8 @@ pcm_resource_x_acquire_read_notice_identity(const ResourceXIntentSlot *slot,
 static ResourceXApplyResult
 pcm_resource_x_acquire_read_notice_mode(
 	const ResourceXDeliveryClaim *execution, const ResourceXDecodedAcquireIntent *episode,
-	const ResourceXAcquireReadReceipt *receipt, const ClusterPcmOwnSnapshot *terminal, bool handoff)
+	const ResourceXAcquireReadReceipt *receipt, const ClusterPcmOwnSnapshot *terminal, bool handoff,
+	volatile ResourceXSettlementSlotObservation *observation)
 {
 	PcmEntryRef ref;
 	PcmEntryAcquireResult acquired;
@@ -36503,6 +36504,11 @@ pcm_resource_x_acquire_read_notice_mode(
 		goto done;
 	}
 	if (intent->slot.state != RESOURCE_X_INTENT_SLOT_EMPTY) {
+		if (observation) {
+			observation->state = intent->slot.state;
+			observation->occupant_request = intent->slot.logical_generation;
+			observation->new_request = frame.common.assertion_sequence;
+		}
 		result = intent->slot.state <= RESOURCE_X_INTENT_SLOT_STAGED
 			? RESOURCE_X_APPLY_LOCAL_WAIT : RESOURCE_X_APPLY_RECOVERY_BLOCKED;
 		goto done;
@@ -36529,7 +36535,7 @@ cluster_pcm_lock_resource_x_requester_acquire_read_notice_exact(
 	const ResourceXDeliveryClaim *execution, const ResourceXDecodedAcquireIntent *episode,
 	const ResourceXAcquireReadReceipt *receipt, const ClusterPcmOwnSnapshot *terminal)
 {
-	return pcm_resource_x_acquire_read_notice_mode(execution, episode, receipt, terminal, false);
+	return pcm_resource_x_acquire_read_notice_mode(execution, episode, receipt, terminal, false, NULL);
 }
 
 /* Only the original BufferDesc adapter supplies this released native proof.
@@ -36540,7 +36546,16 @@ cluster_pcm_lock_resource_x_requester_acquire_read_handoff_exact(
 	const ResourceXDeliveryClaim *execution, const ResourceXDecodedAcquireIntent *episode,
 	const ResourceXAcquireReadReceipt *receipt, const ClusterPcmOwnSnapshot *terminal)
 {
-	return pcm_resource_x_acquire_read_notice_mode(execution, episode, receipt, terminal, true);
+	return pcm_resource_x_acquire_read_notice_mode(execution, episode, receipt, terminal, true, NULL);
+}
+
+ResourceXApplyResult
+cluster_pcm_lock_resource_x_requester_acquire_read_handoff_observed_exact(
+	const ResourceXDeliveryClaim *execution, const ResourceXDecodedAcquireIntent *episode,
+	const ResourceXAcquireReadReceipt *receipt, const ClusterPcmOwnSnapshot *terminal,
+	volatile ResourceXSettlementSlotObservation *observation)
+{
+	return pcm_resource_x_acquire_read_notice_mode(execution, episode, receipt, terminal, true, observation);
 }
 
 /* Reconstruct the original executor only from its retained full-E owner.

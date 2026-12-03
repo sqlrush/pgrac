@@ -54,6 +54,7 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "cluster/cluster_wait_probe.h"
 #include "cluster/cluster_cf_enqueue.h"
 #include "cluster/cluster_service_observe.h"
 #include "cluster/cluster_lock_owner.h"
@@ -1128,6 +1129,7 @@ LmsMain(void)
 	}
 	if (ShutdownRequestPending || lms_shutdown_requested()) {
 		pg_atomic_write_u64(&cluster_lms_state->recovery_ready_generation, 0);
+		cluster_wait_probe_flush(true);
 		proc_exit(0);
 	}
 
@@ -1166,6 +1168,7 @@ LmsMain(void)
 		volatile bool work_completed = false;
 
 		CHECK_FOR_INTERRUPTS();
+		cluster_wait_probe_flush(false);
 
 		if (ConfigReloadPending) {
 			ConfigReloadPending = false;
@@ -1289,6 +1292,7 @@ LmsMain(void)
 	pg_atomic_write_u64(&cluster_lms_state->recovery_ready_generation, 0);
 	pg_atomic_write_u64(&cluster_lms_state->serving_requested_generation, 0);
 
+	cluster_wait_probe_flush(true);
 	proc_exit(0);
 }
 
@@ -1388,6 +1392,7 @@ LmsWorkerMain(int worker_id)
 		volatile bool work_completed = false;
 
 		CHECK_FOR_INTERRUPTS();
+		cluster_wait_probe_flush(false);
 
 		if (ConfigReloadPending) {
 			ConfigReloadPending = false;
