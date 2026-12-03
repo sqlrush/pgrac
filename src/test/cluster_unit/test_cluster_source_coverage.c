@@ -36,6 +36,7 @@ coverage_space_page(const ClusterPageWalBindingV1 *wal, BlockNumber next, Page p
 }
 #define PGRAC_TEST_REAL_SOURCE_COVERAGE 1
 #include <unistd.h>
+#include <sys/wait.h>
 #include "test_cluster_source_coverage_replace.inc"
 #include "cluster/cluster_pi_writeback.h"
 #include "cluster/cluster_wal_inputs.h"
@@ -1193,9 +1194,60 @@ check_local_source_after_scan(bool stopping)
 UT_TEST(test_remote_claim_preserves_interleaved_local_source) { check_local_source_after_scan(false); }
 UT_TEST(test_stop_preserves_interleaved_local_source) { check_local_source_after_scan(true); }
 
-int main(void)
+static const char *coverage_executable;
+
+UT_TEST(checksummed_disk_mutation_supersedes_quiet_pi_after_holder_writeback)
 {
-	UT_PLAN(40);
+	char producer[MAXPGPATH];
+	ResourceXDecodedImageEnvelope image;
+	ResourceXSourceDrainWork work;
+	ReplaceFixture f;
+	ClusterPcmResourceXPiCarrier previous;
+	ClusterPageWalBindingV1 last;
+	FILE *stream = tmpfile();
+	int status;
+	pid_t pid;
+
+	UT_ASSERT(stream != NULL);
+	if (!stream) return;
+	strlcpy(producer, coverage_executable, sizeof(producer));
+	get_parent_directory(producer);
+	join_path_components(producer, producer[0] ? producer : ".", "test_cluster_native_holder_writeback");
+	fflush(NULL);
+	pid = fork();
+	if (pid == 0) {
+		if (dup2(fileno(stream), STDOUT_FILENO) < 0) _exit(126);
+		execl(producer, producer, "--emit-flushed-holder-image", (char *) NULL);
+		_exit(127);
+	}
+	UT_ASSERT(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	rewind(stream);
+	UT_ASSERT_EQ(fread(&image, sizeof(image), 1, stream), 1);
+	UT_ASSERT_EQ(fgetc(stream), EOF);
+	fclose(stream);
+	if (ut_current_failed) return;
+
+	if (!coverage_start_phase(&f, &work, true, false)) { UT_ASSERT(false); return; }
+	previous = f.old.source.m.state->pi_carrier;
+	memcpy(f.page.data, image.page_bytes, BLCKSZ);
+	f.last = image.page_wal;
+	replace_checksums = true;
+	UT_ASSERT_EQ(coverage_lms_capture(&f, &work), RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(f.old.source.m.state->pi_carrier.pi_revision, previous.pi_revision + 1);
+	UT_ASSERT(memcmp(&previous.first, &f.old.source.m.state->pi_carrier.first, sizeof(previous.first)) == 0);
+	UT_ASSERT(cluster_page_wal_ref_read_v1(&f.old.source.m.state->pi_carrier.last,
+		f.last.identity.locator, f.last.identity.forknum, f.last.identity.blockno, &last));
+	UT_ASSERT(cluster_page_wal_same_mutation_v1(&last, &f.last));
+	UT_ASSERT_EQ(coverage_plan_attempts, 0);
+	replace_checksums = false;
+	coverage_end(&f);
+}
+
+int main(int argc, char **argv)
+{
+	coverage_executable = argv[0];
+	UT_PLAN(41);
+	UT_RUN(checksummed_disk_mutation_supersedes_quiet_pi_after_holder_writeback);
 	UT_RUN(test_remote_claim_preserves_interleaved_local_source);
 	UT_RUN(test_stop_preserves_interleaved_local_source);
 	UT_RUN(test_space_reservation_forward_covers_old_PI_and_actual_holder_bytes);

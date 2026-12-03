@@ -501,8 +501,51 @@ UT_TEST(dirty_activation_fence_refuses_before_output_IO_or_file_write)
 	UT_ASSERT_EQ(cluster_pcm_own_writer_activation_token_get(0), 77); writeback_idle();
 }
 
-int main(void)
+/* Pass the actual capture to the separate successor instance. */
+static void
+emit_flushed_holder_image(void)
 {
+	HolderFixture f;
+	ResourceXDecodedFrame image;
+	ClusterPcmOwnSnapshot native;
+	ResourceXAcquireSSourceState phase;
+	ClusterPageWalBindingV1 wal;
+	int32 id;
+	uint16 checksum;
+
+	WRITEBACK_START(&f, PCM_STATE_S);
+	UT_ASSERT_EQ(pread(fileno(disk_file), disk_shared.data, BLCKSZ, 0), BLCKSZ);
+	UT_ASSERT(PageIsVerifiedExtended(disk_shared.data, request_buf.tag.blockNum, 0));
+	checksum = ((PageHeader)disk_shared.data)->pd_checksum;
+	UT_ASSERT(checksum != 0);
+	LWLockAcquire(BufferDescriptorGetContentLock(&request_buf), LW_EXCLUSIVE);
+	((PageHeader)disk_shared.data)->pd_block_scn++;
+	PageSetLSNPreserveOrigin(disk_shared.data, PageGetLSN(disk_shared.data) + 32);
+	disk_shared.data[BLCKSZ - 1] ^= 0x5a;
+	writeback_dirty();
+	LWLockRelease(BufferDescriptorGetContentLock(&request_buf));
+	wal = writeback_install_wal();
+	HOLDER_EQ(holder_capture(&f), RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(holder_writes, 1);
+	writeback_file_matches();
+	UT_ASSERT_EQ(((PageHeader)disk_shared.data)->pd_checksum, checksum);
+	UT_ASSERT(((PageHeader)holder_written.data)->pd_checksum != checksum);
+	HOLDER_EQ(cluster_pcm_lock_resource_x_acquire_s_source_snapshot_exact(&f.block, 0,
+		&id, &native, &image, &phase), RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT(memcmp(disk_shared.data, image.body.acquire_image.original_image.page_bytes, BLCKSZ) == 0);
+	UT_ASSERT(cluster_page_wal_same_mutation_v1(&wal, &image.body.acquire_image.original_image.page_wal));
+	HOLDER_EQ(holder_finish(&f), RESOURCE_X_APPLY_APPLIED);
+	if (!ut_current_failed)
+		UT_ASSERT_EQ(fwrite(&image.body.acquire_image.original_image,
+			sizeof(ResourceXDecodedImageEnvelope), 1, stdout), 1);
+}
+
+int main(int argc, char **argv)
+{
+	if (argc == 2 && strcmp(argv[1], "--emit-flushed-holder-image") == 0) {
+		emit_flushed_holder_image();
+		return ut_current_failed || fflush(stdout) != 0;
+	}
 	UT_PLAN(17);
 	UT_RUN(dirty_S_conversion_preserves_WAL_and_supplies_older_witness);
 	UT_RUN(dirty_current_write_completes_before_original_holder_publication);

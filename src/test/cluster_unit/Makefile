@@ -12210,7 +12210,7 @@ clean-native-local-source:
 # Original retained source -> bounded BG proof job -> exact carrier.
 TESTS += test_cluster_source_coverage
 all: test_cluster_source_coverage
-test_cluster_source_coverage: test_cluster_source_coverage.c test_cluster_resource_x_pi_replace \
+test_cluster_source_coverage: test_cluster_source_coverage.c test_cluster_resource_x_pi_replace test_cluster_native_holder_writeback \
 		test_cluster_source_coverage_replace.inc \
 		test_cluster_source_coverage_types.inc test_cluster_source_coverage_job.inc \
 		test_cluster_source_coverage_gcs.inc test_cluster_source_coverage_space.inc $(top_builddir)/src/common/libpgcommon.a
