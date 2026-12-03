@@ -53,6 +53,7 @@
 #include "common/sha2.h"
 #include "port/atomics.h"
 #include "port/pg_crc32c.h"
+#include "postmaster/startup.h"
 #include "storage/ipc.h"
 #include "storage/fd.h"
 #include "storage/shmem.h"
@@ -12802,68 +12803,109 @@ normal_start_binding(const ClusterNormalStartCompletion *image, uint8 out[32])
 	return normal_start_sha256(bytes, sizeof(bytes), out);
 }
 
-/* On Startup only, obtain a stable pair before classifying any field.
- * A capture failure or loss of authority is not a retryable pair. */
+/* The ordinary JOIN convergence timer belongs to LMON and uses monotonic
+ * microseconds. Before it is armed, bound this read to one 20 ms JOIN poll.
+ * Keep the earliest observed bound even if admission clears the timer. */
+static long
+normal_start_retry_us(TimestampTz phase_deadline, uint64 *join_limit)
+{
+	long delay = 1000;
+	uint64 armed = cluster_reconfig_self_join_deadline_us();
+
+	if (phase_deadline != 0) {
+		TimestampTz now = GetCurrentTimestamp();
+
+		if (now >= phase_deadline)
+			return 0;
+		delay = (long)Min((int64)delay, phase_deadline - now);
+	}
+	if (armed != 0 && (*join_limit == 0 || armed < *join_limit))
+		*join_limit = armed;
+	if (phase_deadline == 0 || *join_limit != 0) {
+		uint64 now = cluster_storage_quorum_now_us();
+
+		if (now == 0 || now > UINT64_MAX - 20000)
+			return 0;
+		if (*join_limit == 0)
+			*join_limit = now + 20000;
+		if (now >= *join_limit)
+			return 0;
+		delay = (long)Min((uint64)delay, *join_limit - now);
+	}
+	return delay;
+}
+
+/* Only Startup retries an unstable pair or a busy formation lock. */
 static bool
 normal_start_read_formation(ClusterFormationSnapshotV1 *first)
 {
 	ClusterFormationSnapshotV1 second;
-	TimestampTz deadline = 0, now;
+	TimestampTz deadline = 0;
+	/* A successful JOIN may clear its timer between our first two reads. */
+	uint64 join_limit = AmStartupProcess() ? cluster_reconfig_self_join_deadline_us() : 0;
+	bool retrying = false;
+	bool busy = false;
 
 	for (;;) {
-		if (!normal_start_equal("quorum", -1, cluster_qvotec_in_quorum(), true)
-			|| !normal_start_equal("write_fence", -1, cluster_write_fence_allowed(), true)
-			|| !normal_start_equal(
-				"first_capture", -1,
-				cluster_reconfig_capture_formation_snapshot_v1(cluster_node_id + 1, first), true))
-			return false;
-		if (!AmStartupProcess())
-			return true; /* The serving caller rechecks after validating this sample. */
-		if (!normal_start_equal(
-				"second_capture", -1,
-				cluster_reconfig_capture_formation_snapshot_v1(cluster_node_id + 1, &second), true))
-			return false;
-		if (memcmp(first, &second, sizeof(second)) == 0) {
-			if (deadline == 0 || (now = GetCurrentTimestamp()) < deadline)
-				return true;
-			ereport(LOG, (errmsg("normal startup: no stable formation snapshot before deadline; "
-								 "expected_before=" INT64_FORMAT " observed=" INT64_FORMAT,
-								 deadline, now)));
-			return false;
-		}
+		long delay;
+
 		if (!normal_start_equal("quorum", -1, cluster_qvotec_in_quorum(), true)
 			|| !normal_start_equal("write_fence", -1, cluster_write_fence_allowed(), true))
 			return false;
-		if (deadline == 0)
-			deadline = cluster_phase3_startup_deadline();
-		now = GetCurrentTimestamp();
-		if (now >= deadline)
-			break;
-		CHECK_FOR_INTERRUPTS();
-		pg_usleep((long)Min(INT64CONST(1000), deadline - now));
-		CHECK_FOR_INTERRUPTS();
-		if (GetCurrentTimestamp() >= deadline)
-			break;
-	}
-	/* Report the two original samples. A new diagnostic read could hide
-	 * the edge that actually exhausted the phase owner's budget. */
-	for (Size i = 0; i < sizeof(second); i++) {
-		uint8 left = ((const uint8 *)first)[i];
-		uint8 right = ((const uint8 *)&second)[i];
+		if (!AmStartupProcess())
+			return normal_start_equal("first_capture", -1,
+				cluster_reconfig_capture_formation_snapshot_v1(cluster_node_id + 1, first), true);
 
-		if (left != right) {
-			ereport(
-				LOG,
-				(errmsg("normal startup: no stable formation snapshot before deadline " INT64_FORMAT
-						"; first unequal byte=%zu expected=%u observed=%u, "
-						"self_join_admitted=%u/%u epoch=" UINT64_FORMAT "/" UINT64_FORMAT
-						" generation=" UINT64_FORMAT "/" UINT64_FORMAT,
-						deadline, i, left, right, first->self_join_admitted,
-						second.self_join_admitted, first->local_epoch, second.local_epoch,
-						first->startup_formation_generation, second.startup_formation_generation)));
+		if (!cluster_reconfig_try_startup_formation_v1(cluster_node_id + 1, first, &busy)) {
+			if (!busy)
+				return normal_start_equal("first_capture", -1, false, true);
+		} else if (!cluster_reconfig_try_startup_formation_v1(cluster_node_id + 1, &second, &busy)) {
+			if (!busy)
+				return normal_start_equal("second_capture", -1, false, true);
+		} else if (memcmp(first, &second, sizeof(second)) == 0) {
+			if (!retrying || normal_start_retry_us(deadline, &join_limit) > 0)
+				return true;
 			break;
 		}
+
+		if (!normal_start_equal("quorum", -1, cluster_qvotec_in_quorum(), true)
+			|| !normal_start_equal("write_fence", -1, cluster_write_fence_allowed(), true))
+			return false;
+		if (!retrying) {
+			deadline = cluster_phase3_startup_deadline();
+			retrying = true;
+		}
+		HandleStartupProcInterrupts();
+		CHECK_FOR_INTERRUPTS();
+		delay = normal_start_retry_us(deadline, &join_limit);
+		if (delay == 0)
+			break;
+		pg_usleep(delay);
+		HandleStartupProcInterrupts();
+		CHECK_FOR_INTERRUPTS();
+		if (normal_start_retry_us(deadline, &join_limit) == 0)
+			break;
 	}
+	if (!busy) {
+		for (Size i = 0; i < sizeof(second); i++) {
+			uint8 left = ((const uint8 *)first)[i];
+			uint8 right = ((const uint8 *)&second)[i];
+
+			if (left != right) {
+				ereport(LOG, (errmsg("normal startup: no stable formation snapshot before deadline; "
+									 "first unequal byte=%zu expected=%u observed=%u, "
+									 "self_join_admitted=%u/%u epoch=" UINT64_FORMAT "/" UINT64_FORMAT
+									 " generation=" UINT64_FORMAT "/" UINT64_FORMAT,
+									 i, left, right, first->self_join_admitted, second.self_join_admitted,
+									 first->local_epoch, second.local_epoch,
+									 first->startup_formation_generation, second.startup_formation_generation)));
+				return false;
+			}
+		}
+	}
+	ereport(LOG, (errmsg("normal startup: no stable formation snapshot before deadline; "
+						 "formation_lock_busy=%d phase_deadline=" INT64_FORMAT
+						 " join_read_deadline_us=" UINT64_FORMAT, busy, deadline, join_limit)));
 	return false;
 }
 

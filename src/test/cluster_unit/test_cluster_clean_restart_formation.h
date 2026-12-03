@@ -320,6 +320,96 @@ UT_TEST(test_clean_formation_continuous_churn_stops_at_deadline)
 }
 
 static void
+test_alternating_admission(ClusterFormationSnapshotV1 *sample)
+{
+	sample->self_join_admitted = (++formation_sample_number % 2 == 0);
+}
+
+static void
+test_first_pair_changes(ClusterFormationSnapshotV1 *sample)
+{
+	sample->self_join_admitted = ++formation_sample_number > 1;
+}
+
+UT_TEST(test_deferred_join_without_deadline_retries_stable_pair)
+{
+	ClusterFormationSnapshotV1 snapshot;
+	TimestampTz began;
+	ut_cold_setup(2);
+	test_clean_formation_bind();
+	formation_sample_number = 0;
+	test_raw_formation_hook = test_first_pair_changes;
+	test_formation_deadline = 0;
+	UT_ASSERT(normal_start_read_formation(&snapshot));
+	UT_ASSERT_EQ(test_wait_sleep_calls, 1);
+	UT_ASSERT_EQ(snapshot.self_join_admitted, 1);
+
+	/* With no signed deadline an endlessly changing pair still expires. */
+	test_raw_formation_hook = test_alternating_admission;
+	began = test_formation_now;
+	UT_ASSERT(!normal_start_read_formation(&snapshot));
+	UT_ASSERT_EQ(test_formation_now - began, 20000);
+	ut_cold_cleanup();
+}
+
+static void
+test_admission_clears_join_timer(ClusterFormationSnapshotV1 *sample)
+{
+	test_alternating_admission(sample);
+	test_join_deadline = 0;
+}
+
+UT_TEST(test_deferred_join_honors_armed_monotonic_deadline)
+{
+	ClusterFormationSnapshotV1 snapshot;
+	uint64 original;
+	ut_cold_setup(2);
+	test_clean_formation_bind();
+	test_formation_deadline = 0;
+	test_join_deadline = (uint64)test_formation_now + 1000000 + 2500;
+	test_raw_formation_hook = test_alternating_admission;
+	UT_ASSERT(!normal_start_read_formation(&snapshot));
+	UT_ASSERT_EQ((uint64)test_formation_now + 1000000, test_join_deadline);
+	UT_ASSERT_EQ(test_wait_sleep_calls, 3);
+
+	/* Admission may clear LMON's timer between the two captures. */
+	original = (uint64)test_formation_now + 1000000 + 1250;
+	test_join_deadline = original;
+	test_raw_formation_hook = test_admission_clears_join_timer;
+	UT_ASSERT(!normal_start_read_formation(&snapshot));
+	UT_ASSERT_EQ((uint64)test_formation_now + 1000000, original);
+	ut_cold_cleanup();
+}
+
+UT_TEST(test_startup_lock_contention_cannot_outwait_deadline)
+{
+	ClusterFormationSnapshotV1 snapshot;
+	ut_cold_setup(2);
+	test_clean_formation_bind();
+	test_formation_lock_busy = true;
+	UT_ASSERT(!normal_start_read_formation(&snapshot));
+	UT_ASSERT_EQ(test_formation_now, test_formation_deadline);
+	UT_ASSERT_EQ(test_wait_sleep_calls, 4);
+	ut_cold_cleanup();
+}
+
+UT_TEST(test_startup_signal_interrupts_unstable_read)
+{
+	ClusterFormationSnapshotV1 snapshot;
+	ut_cold_setup(2);
+	test_clean_formation_bind();
+	test_raw_formation_hook = test_alternating_admission;
+	test_signal_on_wait = true;
+	if (sigsetjmp(test_startup_exit, 1) == 0) {
+		(void)normal_start_read_formation(&snapshot);
+		UT_ASSERT(false);
+	}
+	UT_ASSERT_EQ(test_wait_sleep_calls, 1);
+	UT_ASSERT(test_formation_now < test_formation_deadline);
+	ut_cold_cleanup();
+}
+
+static void
 test_stable_pair_arrives_at_deadline(ClusterFormationSnapshotV1 *sample)
 {
 	formation_sample_number++;

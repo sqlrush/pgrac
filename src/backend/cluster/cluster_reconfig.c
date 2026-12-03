@@ -747,6 +747,7 @@ cluster_reconfig_shmem_init(void)
 		pg_atomic_init_u64(&ReconfigShmem->join_pending_count, 0);
 		pg_atomic_init_u64(&ReconfigShmem->join_apply_count, 0);
 		pg_atomic_init_u64(&ReconfigShmem->join_reject_count, 0);
+		pg_atomic_init_u64(&ReconfigShmem->self_join_deadline_us, 0);
 		pg_atomic_init_u64(&ReconfigShmem->join_timeout_count, 0);
 		pg_atomic_init_u64(&ReconfigShmem->clean_departed_cleared_count, 0);
 		pg_atomic_init_u64(&ReconfigShmem->marker_slow_ack_count, 0);
@@ -843,24 +844,24 @@ cluster_reconfig_capture_formation_locked(int32 origin_node, ClusterFormationSna
 	out->local_epoch = cluster_epoch_get_current();
 }
 
-bool
-cluster_reconfig_capture_formation_snapshot_v1(uint16 origin_thread,
-											   ClusterFormationSnapshotV1 *out)
+static bool
+cluster_reconfig_capture_formation(uint16 origin_thread, ClusterFormationSnapshotV1 *out, bool *busy)
 {
 	int32 origin_node;
 
+	if (busy != NULL)
+		*busy = false;
 	if (out == NULL || origin_thread == 0 || origin_thread > CLUSTER_MAX_NODES
 		|| ReconfigShmem == NULL)
 		return false;
 	origin_node = (int32)origin_thread - 1;
 	memset(out, 0, sizeof(*out));
-	/* A1: Postmaster drives phase 3 before StartupProcess exists, so it has
-	 * no PGPROC with which LWLockAcquire could queue.  Preserve blocking
-	 * snapshot semantics for ordinary processes; the no-PGPROC caller may
-	 * only take an immediately available shared lock and lets the existing
-	 * phase-3 deadline loop retry contention. */
-	if (MyProc == NULL) {
+	/* Postmaster cannot queue without a PGPROC. The normal Startup reader
+	 * supplies busy so that its original deadline also bounds lock contention. */
+	if (MyProc == NULL || busy != NULL) {
 		if (!LWLockConditionalAcquire(&ReconfigShmem->lock, LW_SHARED)) {
+			if (busy != NULL)
+				*busy = true;
 			return false;
 		}
 	} else
@@ -874,6 +875,26 @@ cluster_reconfig_capture_formation_snapshot_v1(uint16 origin_thread,
 		return false;
 	}
 	return true;
+}
+
+bool
+cluster_reconfig_capture_formation_snapshot_v1(uint16 origin_thread, ClusterFormationSnapshotV1 *out)
+{
+	return cluster_reconfig_capture_formation(origin_thread, out, NULL);
+}
+
+bool
+cluster_reconfig_try_startup_formation_v1(uint16 origin_thread, ClusterFormationSnapshotV1 *out,
+										 bool *busy)
+{
+	return busy != NULL && cluster_reconfig_capture_formation(origin_thread, out, busy);
+}
+
+/* LMON owns this OS-monotonic deadline. A contended reader cannot take its lock. */
+uint64
+cluster_reconfig_self_join_deadline_us(void)
+{
+	return ReconfigShmem == NULL ? 0 : pg_atomic_read_u64(&ReconfigShmem->self_join_deadline_us);
 }
 
 static void
@@ -4836,7 +4857,7 @@ cluster_reconfig_publish_replacement_member_closed(
 	cluster_membership_set_state(cluster_node_id, CLUSTER_MEMBER_MEMBER);
 	ReconfigShmem->self_join_admitted = 0;
 	ReconfigShmem->self_join_failed = 0;
-	ReconfigShmem->self_join_deadline_us = 0;
+	pg_atomic_write_u64(&ReconfigShmem->self_join_deadline_us, 0);
 	LWLockRelease(&ReconfigShmem->lock);
 	return true;
 }
@@ -4931,7 +4952,7 @@ cluster_reconfig_qvotec_observe_replacement_admitted(const int *fds, int n_disks
 	cluster_membership_record_admitted(cluster_node_id, admitted.fresh_incarnation);
 	ReconfigShmem->self_join_admitted = 0;
 	ReconfigShmem->self_join_failed = 0;
-	ReconfigShmem->self_join_deadline_us = 0;
+	pg_atomic_write_u64(&ReconfigShmem->self_join_deadline_us, 0);
 	published = true;
 
 out:
@@ -4960,7 +4981,7 @@ cluster_reconfig_open_replacement_admission(const ClusterReplacementEpisode *exp
 
 	cluster_write_fence_authority_cache_invalidate();
 	ReconfigShmem->self_join_admitted = 1;
-	ReconfigShmem->self_join_deadline_us = 0;
+	pg_atomic_write_u64(&ReconfigShmem->self_join_deadline_us, 0);
 	LWLockRelease(&ReconfigShmem->lock);
 	return true;
 }
@@ -5103,7 +5124,7 @@ cluster_reconfig_note_self_admitted(uint64 admitted_epoch, const ClusterFenceMar
 	cluster_membership_set_state(cluster_node_id, CLUSTER_MEMBER_MEMBER);
 	ReconfigShmem->self_join_admitted = 1;
 	ReconfigShmem->self_join_failed = 0;
-	ReconfigShmem->self_join_deadline_us = 0;
+	pg_atomic_write_u64(&ReconfigShmem->self_join_deadline_us, 0);
 	LWLockRelease(&ReconfigShmem->lock);
 }
 
@@ -5360,7 +5381,7 @@ cluster_reconfig_pre_publish_handoff_locked_current(uint64 expected_self_incarna
 
 	membership = cluster_membership_get_state(cluster_node_id);
 	return ReconfigShmem->self_join_admitted == 0 && ReconfigShmem->self_join_failed == 0
-		   && ReconfigShmem->self_join_deadline_us == 0
+		   && cluster_reconfig_self_join_deadline_us() == 0
 		   && cluster_replacement_episode_is_empty(&ReconfigShmem->replacement_episode)
 		   && !clean_departed_test_bit_locked(ReconfigShmem->removed_bitmap, cluster_node_id)
 		   && cluster_membership_get_last_admitted_incarnation(cluster_node_id)
@@ -5648,7 +5669,7 @@ cluster_reconfig_joiner_self_tick(void)
 	bool managed_join_readonly_pivot;
 	bool replacement_admitted;
 	bool in_quorum;
-	uint64 now_us;
+	uint64 now_us, join_deadline_us;
 
 	if (ReconfigShmem == NULL || (!cluster_online_join && !offpath_fast_rejoin_active_local))
 		return;
@@ -5763,7 +5784,7 @@ cluster_reconfig_joiner_self_tick(void)
 				cluster_write_fence_authority_cache_invalidate();
 				ReconfigShmem->self_join_admitted = 0;
 				ReconfigShmem->self_join_failed = 0;
-				ReconfigShmem->self_join_deadline_us = 0;
+				pg_atomic_write_u64(&ReconfigShmem->self_join_deadline_us, 0);
 				cluster_membership_set_state(cluster_node_id, CLUSTER_MEMBER_JOINING);
 				LWLockRelease(&ReconfigShmem->lock);
 			}
@@ -5823,7 +5844,7 @@ cluster_reconfig_joiner_self_tick(void)
 				LWLockAcquire(&ReconfigShmem->lock, LW_EXCLUSIVE);
 				ReconfigShmem->self_join_admitted = 0;
 				ReconfigShmem->self_join_failed = 0;
-				ReconfigShmem->self_join_deadline_us = 0;
+				pg_atomic_write_u64(&ReconfigShmem->self_join_deadline_us, 0);
 				if (sv != CLUSTER_XID_STRIPE_JOIN_HOLD
 					|| !cluster_reconfig_publish_self_current_floor_locked(cluster_node_id,
 																		   control_incarnation)) {
@@ -5844,13 +5865,13 @@ cluster_reconfig_joiner_self_tick(void)
 				cluster_write_fence_authority_cache_invalidate();
 				ReconfigShmem->self_join_admitted = 0;
 				ReconfigShmem->self_join_failed = 0;
-				ReconfigShmem->self_join_deadline_us = 0;
+				pg_atomic_write_u64(&ReconfigShmem->self_join_deadline_us, 0);
 				cluster_membership_set_state(cluster_node_id, CLUSTER_MEMBER_JOINING);
 				LWLockRelease(&ReconfigShmem->lock);
 				return;
 			}
 			ReconfigShmem->self_join_failed = 0;
-			ReconfigShmem->self_join_deadline_us = 0;
+			pg_atomic_write_u64(&ReconfigShmem->self_join_deadline_us, 0);
 			/* MEMBER is already visible with an equal floor.  Only now may the
 			 * write gate and process-local decision latch open. */
 			ReconfigShmem->self_join_admitted = 1;
@@ -5939,7 +5960,7 @@ cluster_reconfig_joiner_self_tick(void)
 			if (!ReconfigShmem->self_join_admitted && !ReconfigShmem->self_join_failed) {
 				cluster_write_fence_authority_cache_invalidate();
 				ReconfigShmem->self_join_failed = 1;
-				ReconfigShmem->self_join_deadline_us = 0;
+				pg_atomic_write_u64(&ReconfigShmem->self_join_deadline_us, 0);
 				cluster_membership_set_state(cluster_node_id, CLUSTER_MEMBER_REJECTED);
 			}
 			LWLockRelease(&ReconfigShmem->lock);
@@ -5955,9 +5976,9 @@ cluster_reconfig_joiner_self_tick(void)
 		if (progress == STRIPE_JOIN_CLAIM_OWNED || progress == STRIPE_JOIN_PROCEED) {
 			LWLockAcquire(&ReconfigShmem->lock, LW_EXCLUSIVE);
 			if (!ReconfigShmem->self_join_admitted && !ReconfigShmem->self_join_failed
-				&& ReconfigShmem->self_join_deadline_us == 0)
-				ReconfigShmem->self_join_deadline_us
-					= now_us + (uint64)cluster_join_convergence_timeout_ms * 1000ULL;
+				&& cluster_reconfig_self_join_deadline_us() == 0)
+				pg_atomic_write_u64(&ReconfigShmem->self_join_deadline_us,
+									now_us + (uint64)cluster_join_convergence_timeout_ms * 1000ULL);
 			LWLockRelease(&ReconfigShmem->lock);
 		}
 	}
@@ -5965,9 +5986,9 @@ cluster_reconfig_joiner_self_tick(void)
 	/* Gate decided.  If closed + not yet admitted, fail closed on timeout (53R61);
 	 * note_self_admitted opens the gate directly when self's COMMITTED marker is
 	 * observed. */
+	join_deadline_us = cluster_reconfig_self_join_deadline_us();
 	if (!ReconfigShmem->self_join_admitted && !ReconfigShmem->self_join_failed
-		&& ReconfigShmem->self_join_deadline_us != 0
-		&& now_us >= ReconfigShmem->self_join_deadline_us) {
+		&& join_deadline_us != 0 && now_us >= join_deadline_us) {
 		LWLockAcquire(&ReconfigShmem->lock, LW_EXCLUSIVE);
 		cluster_write_fence_authority_cache_invalidate();
 		ReconfigShmem->self_join_failed = 1;
@@ -9411,7 +9432,7 @@ cluster_reconfig_cold_formation_admit(const ClusterFormationCommitMarker *marker
 		memcpy(ReconfigShmem->startup_formation_incarnations, incarnation_by_node,
 			   sizeof(ReconfigShmem->startup_formation_incarnations));
 		ReconfigShmem->self_join_admitted = 0;
-		ReconfigShmem->self_join_deadline_us = 0;
+		pg_atomic_write_u64(&ReconfigShmem->self_join_deadline_us, 0);
 		joiner_gate_decided = false;
 		return; /* native startup, never this marker, earns writer installation */
 	}
@@ -9482,7 +9503,7 @@ cluster_reconfig_cold_formation_admit(const ClusterFormationCommitMarker *marker
 	joiner_gate_decided = true;
 	ReconfigShmem->self_join_admitted = 1;
 	ReconfigShmem->self_join_failed = 0;
-	ReconfigShmem->self_join_deadline_us = 0;
+	pg_atomic_write_u64(&ReconfigShmem->self_join_deadline_us, 0);
 	cold_formation_state.admission_done = true;
 	ereport(LOG, (errmsg("cluster membership: node %d cold formation admitted "
 						 "(generation %llu, %u members) via quorum-majority "

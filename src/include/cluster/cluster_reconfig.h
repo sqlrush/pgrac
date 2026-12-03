@@ -373,7 +373,7 @@ typedef struct ClusterReconfigState {
 	 * convergence/commit deadline set when the gate closes (joiner self-tick).
 	 */
 	uint8 self_join_failed;
-	uint64 self_join_deadline_us;
+	pg_atomic_uint64 self_join_deadline_us; /* Startup may read while the reconfig lock is busy. */
 
 	/*
 	 * spec-5.15 D6 — online-join observability counters (lifetime; no lock,
@@ -570,6 +570,11 @@ extern void cluster_reconfig_get_last_event(ReconfigEvent *out);
 extern bool cluster_reconfig_has_pending_prebump_stage(void);
 extern bool cluster_reconfig_capture_formation_snapshot_v1(uint16 origin_thread,
 														   struct ClusterFormationSnapshotV1 *out);
+/* The Startup reader distinguishes only lock contention from a failed capture. */
+extern bool cluster_reconfig_try_startup_formation_v1(uint16 origin_thread,
+													   struct ClusterFormationSnapshotV1 *out,
+													   bool *busy);
+extern uint64 cluster_reconfig_self_join_deadline_us(void);
 
 
 /* Same-call serving observation, not a retained admission token. All outputs

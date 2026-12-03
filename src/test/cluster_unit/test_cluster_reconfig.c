@@ -1493,6 +1493,38 @@ UT_TEST(test_self_join_admitted_no_pgproc_never_blocks_on_reconfig_lock)
 }
 
 
+UT_TEST(test_startup_formation_lock_busy_with_pgproc)
+{
+	ClusterFormationSnapshotV1 snapshot, zero = { 0 };
+	ClusterReconfigState *state;
+	PGPROC proc = { 0 };
+	PGPROC *saved_proc = MyProc;
+	bool busy = false;
+
+	reconfig_init_done = false;
+	cluster_reconfig_shmem_init();
+	state = (ClusterReconfigState *)reconfig_shmem_storage;
+	pg_atomic_write_u64(&state->self_join_deadline_us, 12000);
+	MyProc = &proc;
+	ut_lwlock_conditional_calls = ut_lwlock_blocking_calls = 0;
+	ut_lwlock_conditional_result = false;
+	memset(&snapshot, 0xff, sizeof(snapshot));
+	UT_ASSERT(!cluster_reconfig_try_startup_formation_v1(1, &snapshot, &busy));
+	UT_ASSERT(busy);
+	UT_ASSERT_EQ(memcmp(&snapshot, &zero, sizeof(snapshot)), 0);
+	UT_ASSERT_EQ(cluster_reconfig_self_join_deadline_us(), 12000);
+	UT_ASSERT_EQ(ut_lwlock_conditional_calls, 1);
+	UT_ASSERT_EQ(ut_lwlock_blocking_calls, 0);
+	ut_lwlock_conditional_result = true;
+	UT_ASSERT(cluster_reconfig_try_startup_formation_v1(1, &snapshot, &busy));
+	UT_ASSERT(!busy);
+	UT_ASSERT(!cluster_reconfig_try_startup_formation_v1(0, &snapshot, &busy));
+	UT_ASSERT(!busy);
+	UT_ASSERT_EQ(ut_lwlock_blocking_calls, 0);
+	pg_atomic_write_u64(&state->self_join_deadline_us, 0);
+	MyProc = saved_proc;
+}
+
 /* spec-5.15A: the node-local replacement episode is part of the existing
  * reconfig region and starts as the exact canonical empty image.  Together
  * with the v3 mailbox widening plus P04's volatile fast-rejoin evidence this
@@ -3783,7 +3815,7 @@ UT_TEST(test_late_initial_node_becomes_online_joiner)
 		ut_xid_stripe_verdict = CLUSTER_XID_STRIPE_JOIN_HOLD;
 		cluster_reconfig_lmon_tick();
 		UT_ASSERT_EQ(state->self_join_admitted, 0);
-		UT_ASSERT_EQ(state->self_join_deadline_us, 0);
+		UT_ASSERT_EQ(pg_atomic_read_u64(&state->self_join_deadline_us), 0);
 
 		/* Same peer incarnation, but current durable evidence now says the
 		 * cluster is formed.  The slow node may cease to be in the current
@@ -3798,7 +3830,7 @@ UT_TEST(test_late_initial_node_becomes_online_joiner)
 		UT_ASSERT_EQ((int)cluster_membership_get_state(cluster_node_id),
 					 (int)CLUSTER_MEMBER_JOINING);
 		UT_ASSERT_EQ(state->self_join_admitted, 0);
-		UT_ASSERT_EQ(state->self_join_deadline_us, 0);
+		UT_ASSERT_EQ(pg_atomic_read_u64(&state->self_join_deadline_us), 0);
 		UT_ASSERT_EQ(ut_xid_stripe_join_progress_calls, 0);
 		UT_ASSERT_EQ((int)cluster_reconfig_self_join_gate_verdict(),
 					 (int)CLUSTER_JOIN_GATE_BLOCK_53R60);
@@ -3844,7 +3876,7 @@ UT_TEST(test_late_joiner_does_not_adopt_stale_peer_epoch)
 		UT_ASSERT_EQ((int)cluster_membership_get_state(cluster_node_id),
 					 (int)CLUSTER_MEMBER_ABSENT);
 		UT_ASSERT_EQ(state->self_join_admitted, 0);
-		UT_ASSERT_EQ(state->self_join_deadline_us, 0);
+		UT_ASSERT_EQ(pg_atomic_read_u64(&state->self_join_deadline_us), 0);
 		UT_ASSERT_EQ(ut_xid_stripe_join_progress_calls, 0);
 		fflush(stdout);
 		_exit(ut_current_failed == 0 ? 0 : 1);
@@ -3887,7 +3919,7 @@ UT_TEST(test_late_joiner_epoch_adoption_waits_for_exact_publish_window)
 		UT_ASSERT_EQ(cluster_epoch_get_current(), CLUSTER_EPOCH_INITIAL);
 		UT_ASSERT_EQ((int)cluster_membership_get_state(cluster_node_id),
 					 (int)CLUSTER_MEMBER_ABSENT);
-		UT_ASSERT_EQ(state->self_join_deadline_us, 0);
+		UT_ASSERT_EQ(pg_atomic_read_u64(&state->self_join_deadline_us), 0);
 
 		cluster_reconfig_bootstrap_publish_end();
 		cluster_reconfig_lmon_tick();
@@ -3895,7 +3927,7 @@ UT_TEST(test_late_joiner_epoch_adoption_waits_for_exact_publish_window)
 		UT_ASSERT_EQ((int)cluster_membership_get_state(cluster_node_id),
 					 (int)CLUSTER_MEMBER_JOINING);
 		UT_ASSERT_EQ(state->self_join_admitted, 0);
-		UT_ASSERT_EQ(state->self_join_deadline_us, 0);
+		UT_ASSERT_EQ(pg_atomic_read_u64(&state->self_join_deadline_us), 0);
 		UT_ASSERT_EQ(ut_xid_stripe_join_progress_calls, 0);
 		fflush(stdout);
 		_exit(ut_current_failed == 0 ? 0 : 1);
@@ -3938,7 +3970,7 @@ UT_TEST(test_late_joiner_deadline_starts_only_after_stripe_claim_owned)
 		cluster_reconfig_lmon_tick();
 		UT_ASSERT_EQ((int)cluster_membership_get_state(cluster_node_id),
 					 (int)CLUSTER_MEMBER_JOINING);
-		UT_ASSERT_EQ(state->self_join_deadline_us, 0);
+		UT_ASSERT_EQ(pg_atomic_read_u64(&state->self_join_deadline_us), 0);
 		UT_ASSERT_EQ(state->self_join_failed, 0);
 		UT_ASSERT_EQ(ut_xid_stripe_join_progress_calls, 0);
 
@@ -3947,18 +3979,18 @@ UT_TEST(test_late_joiner_deadline_starts_only_after_stripe_claim_owned)
 		cluster_reconfig_lmon_tick();
 		UT_ASSERT_EQ(ut_xid_stripe_join_progress_calls, 1);
 		UT_ASSERT(!ut_xid_stripe_progress_last_may_seed);
-		UT_ASSERT_EQ(state->self_join_deadline_us, 0);
+		UT_ASSERT_EQ(pg_atomic_read_u64(&state->self_join_deadline_us), 0);
 		UT_ASSERT_EQ(state->self_join_failed, 0);
 
 		/* The exact staged/pending own-slot claim starts the deadline once. */
 		ut_xid_stripe_progress = STRIPE_JOIN_CLAIM_OWNED;
 		cluster_reconfig_lmon_tick();
 		UT_ASSERT_EQ(ut_xid_stripe_join_progress_calls, 2);
-		UT_ASSERT(state->self_join_deadline_us != 0);
-		first_deadline = state->self_join_deadline_us;
+		UT_ASSERT(pg_atomic_read_u64(&state->self_join_deadline_us) != 0);
+		first_deadline = pg_atomic_read_u64(&state->self_join_deadline_us);
 		cluster_reconfig_lmon_tick();
 		UT_ASSERT_EQ(ut_xid_stripe_join_progress_calls, 3);
-		UT_ASSERT_EQ(state->self_join_deadline_us, first_deadline);
+		UT_ASSERT_EQ(pg_atomic_read_u64(&state->self_join_deadline_us), first_deadline);
 		UT_ASSERT_EQ(state->self_join_failed, 0);
 		fflush(stdout);
 		_exit(ut_current_failed == 0 ? 0 : 1);
@@ -3999,14 +4031,14 @@ UT_TEST(test_clean_leave_suppresses_late_joiner_classification_and_progress)
 		ut_clean_leave_in_progress = true;
 		cluster_reconfig_lmon_tick();
 		UT_ASSERT_EQ(ut_xid_stripe_join_progress_calls, 0);
-		UT_ASSERT_EQ(state->self_join_deadline_us, 0);
+		UT_ASSERT_EQ(pg_atomic_read_u64(&state->self_join_deadline_us), 0);
 		UT_ASSERT_EQ(state->self_join_failed, 0);
 
 		ut_clean_leave_in_progress = false;
 		cluster_reconfig_lmon_tick();
 		UT_ASSERT_EQ(ut_xid_stripe_join_progress_calls, 1);
-		UT_ASSERT(state->self_join_deadline_us != 0);
-		first_deadline = state->self_join_deadline_us;
+		UT_ASSERT(pg_atomic_read_u64(&state->self_join_deadline_us) != 0);
+		first_deadline = pg_atomic_read_u64(&state->self_join_deadline_us);
 		UT_ASSERT_EQ(first_deadline, formation_mono_us
 					 + (uint64)cluster_join_convergence_timeout_ms * 1000);
 		formation_wall_us += INT64_C(86400000000);
@@ -4022,7 +4054,7 @@ UT_TEST(test_clean_leave_suppresses_late_joiner_classification_and_progress)
 		ut_clean_leave_in_progress = true;
 		cluster_reconfig_lmon_tick();
 		UT_ASSERT_EQ(ut_xid_stripe_join_progress_calls, 3);
-		UT_ASSERT_EQ(state->self_join_deadline_us, first_deadline);
+		UT_ASSERT_EQ(pg_atomic_read_u64(&state->self_join_deadline_us), first_deadline);
 		UT_ASSERT_EQ(state->self_join_failed, 0);
 		fflush(stdout);
 		_exit(ut_current_failed == 0 ? 0 : 1);
@@ -4075,7 +4107,7 @@ UT_TEST(test_epoch0_late_founder_classifies_only_after_recovery)
 		ut_recovery_in_progress = true;
 		cluster_reconfig_lmon_tick();
 		UT_ASSERT_EQ(ut_xid_stripe_join_progress_calls, 0);
-		UT_ASSERT_EQ(state->self_join_deadline_us, 0);
+		UT_ASSERT_EQ(pg_atomic_read_u64(&state->self_join_deadline_us), 0);
 		UT_ASSERT_EQ(state->self_join_admitted, 0);
 
 		/* After StartupXLOG, the same fresh/current admitted epoch-0 peer
@@ -4087,7 +4119,7 @@ UT_TEST(test_epoch0_late_founder_classifies_only_after_recovery)
 		UT_ASSERT(!ut_xid_stripe_progress_last_may_seed);
 		UT_ASSERT_EQ((int)cluster_membership_get_state(cluster_node_id),
 					 (int)CLUSTER_MEMBER_JOINING);
-		UT_ASSERT(state->self_join_deadline_us != 0);
+		UT_ASSERT(pg_atomic_read_u64(&state->self_join_deadline_us) != 0);
 		UT_ASSERT_EQ(state->self_join_failed, 0);
 		fflush(stdout);
 		_exit(ut_current_failed == 0 ? 0 : 1);
@@ -4173,7 +4205,7 @@ ut_prepare_epoch0_managed_handoff(void)
 	cluster_membership_set_state(cluster_node_id, CLUSTER_MEMBER_MEMBER);
 	state->self_join_admitted = 0;
 	state->self_join_failed = 0;
-	state->self_join_deadline_us = 0;
+	pg_atomic_write_u64(&state->self_join_deadline_us, 0);
 	ut_xid_stripe_disk_state = CLUSTER_XID_STRIPE_DISK_PUBLISHED;
 	ut_wal_slot_verdict[0] = CLUSTER_WAL_SLOT_OK;
 	ut_wal_slot[0].thread_id = 1;
@@ -4221,12 +4253,12 @@ UT_TEST(test_pre_publish_join_handoff_is_exact_idempotent_and_nonblocking)
 
 	admitted_before = state->self_join_admitted;
 	failed_before = state->self_join_failed;
-	deadline_before = state->self_join_deadline_us;
+	deadline_before = pg_atomic_read_u64(&state->self_join_deadline_us);
 	ut_set_self_incarnation_sequence(UINT64_C(83), UINT64_C(83), UINT64_C(83));
 	UT_ASSERT(cluster_reconfig_stage_pre_publish_join_handoff(UINT64_C(83), UINT64_C(82)));
 	UT_ASSERT_EQ(state->self_join_admitted, admitted_before);
 	UT_ASSERT_EQ(state->self_join_failed, failed_before);
-	UT_ASSERT_EQ(state->self_join_deadline_us, deadline_before);
+	UT_ASSERT_EQ(pg_atomic_read_u64(&state->self_join_deadline_us), deadline_before);
 	UT_ASSERT_EQ(cluster_membership_get_last_admitted_incarnation(cluster_node_id), UINT64_C(82));
 }
 
@@ -4275,7 +4307,7 @@ UT_TEST(test_pre_publish_join_handoff_rejects_nonexact_state)
 	UT_ASSERT(!cluster_reconfig_pre_publish_join_handoff_current());
 
 	state = ut_prepare_epoch0_managed_handoff();
-	state->self_join_deadline_us = UINT64_C(9001);
+	pg_atomic_write_u64(&state->self_join_deadline_us, UINT64_C(9001));
 	cluster_membership_set_state(cluster_node_id, CLUSTER_MEMBER_JOINING);
 	UT_ASSERT(!cluster_reconfig_pre_publish_join_handoff_current());
 
@@ -4285,7 +4317,7 @@ UT_TEST(test_pre_publish_join_handoff_rejects_nonexact_state)
 	UT_ASSERT_EQ((int)cluster_membership_get_state(cluster_node_id), (int)CLUSTER_MEMBER_JOINING);
 	UT_ASSERT_EQ(state->self_join_admitted, 0);
 	UT_ASSERT_EQ(state->self_join_failed, 0);
-	UT_ASSERT_EQ(state->self_join_deadline_us, 0);
+	UT_ASSERT_EQ(pg_atomic_read_u64(&state->self_join_deadline_us), 0);
 	/* The failed call cannot publish admission or reopen writes.  A later
 	 * classifier starts from a fresh current incarnation/floor sample; the
 	 * handoff does not retain a second cross-boot identity authority. */
@@ -4332,7 +4364,7 @@ UT_TEST(test_epoch0_managed_pivot_drives_ordinary_join_owner)
 		UT_ASSERT_EQ((int)cluster_membership_get_state(cluster_node_id),
 					 (int)CLUSTER_MEMBER_JOINING);
 		UT_ASSERT_EQ(state->self_join_admitted, 0);
-		UT_ASSERT(state->self_join_deadline_us != 0);
+		UT_ASSERT(pg_atomic_read_u64(&state->self_join_deadline_us) != 0);
 
 		/* Exact JCMK may arrive before PGXS/JOIN WAL.  The existing admission
 		 * callback must keep the tuple write-closed until the unified stripe
@@ -4439,7 +4471,7 @@ UT_TEST(test_late_joiner_stripe_refuse_is_terminal_fail_closed)
 		UT_ASSERT_EQ(ut_xid_stripe_join_progress_calls, 1);
 		UT_ASSERT_EQ(state->self_join_admitted, 0);
 		UT_ASSERT_EQ(state->self_join_failed, 1);
-		UT_ASSERT_EQ(state->self_join_deadline_us, 0);
+		UT_ASSERT_EQ(pg_atomic_read_u64(&state->self_join_deadline_us), 0);
 		UT_ASSERT_EQ((int)cluster_membership_get_state(cluster_node_id),
 					 (int)CLUSTER_MEMBER_REJECTED);
 		UT_ASSERT_EQ((int)cluster_reconfig_self_join_gate_verdict(),
@@ -8638,7 +8670,7 @@ UT_TEST(test_membership_cut_generation_uses_original_shmem_owner)
 int
 main(void)
 {
-	UT_PLAN(164);
+	UT_PLAN(165);
 	UT_RUN(test_stop_membership_terminal_peer_is_not_online_admission);
 	UT_RUN(test_stop_membership_preserves_all_nonliveness_requirements);
 	UT_RUN(test_stop_reconfig_shared_owners);
@@ -8664,6 +8696,7 @@ main(void)
 	UT_RUN(test_membership_cut_generation_uses_original_shmem_owner);
 	UT_RUN(test_formation_snapshot_no_pgproc_never_blocks_on_reconfig_lock);
 	UT_RUN(test_self_join_admitted_no_pgproc_never_blocks_on_reconfig_lock);
+	UT_RUN(test_startup_formation_lock_busy_with_pgproc);
 	UT_RUN(test_terminal_membership_allows_only_target_freshness_gap);
 	UT_RUN(test_terminal_membership_preserves_identity_and_quorum);
 	UT_RUN(test_r4_membership_snapshot_captures_exact_current_four_node_view);
