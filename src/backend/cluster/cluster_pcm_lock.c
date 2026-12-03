@@ -29497,7 +29497,6 @@ pcm_resource_x_acquire_s_source_prepare_internal(const ResourceXDecodedFrame *bl
 			PGAlignedBlock retained;
 			/* The last disk checksum need not describe the resident bytes.
 			 * The envelope CRC covers the bytes sent to the requester. */
-			const Size content_start = offsetof(PageHeaderData, pd_flags);
 
 			memcpy(&new_version, page_bytes + offsetof(PageHeaderData, pd_block_scn), sizeof(new_version));
 			if (pcm_pi_body_binding_locked(ref.entry, state, &old_binding, &old_version, &retained)) {
@@ -29512,8 +29511,7 @@ pcm_resource_x_acquire_s_source_prepare_internal(const ResourceXDecodedFrame *bl
 			if (version == PCM_PI_VERSION_EQUAL) {
 				if (!cluster_page_wal_same_mutation_v1(&old_binding, page_wal))
 					version = PCM_PI_VERSION_WAL_CONFLICT;
-				else if (memcmp(retained.data + content_start, page_bytes + content_start,
-								BLCKSZ - content_start) != 0)
+				else if (!cluster_page_resident_images_equal_v1(&old_binding, page_bytes, retained.data))
 					version = PCM_PI_VERSION_IMAGE_CONFLICT;
 				else if (!pcm_resource_x_s_source_records(&canonical, master, prepared,
 							retained.data, &old_binding, requester_connection, master_connection,

@@ -1365,6 +1365,34 @@ holder_has_slot_hole(const ClusterPageWalBindingV1 *image, const char *canonical
 }
 
 static const char *
+holder_payload_difference(const ClusterPageWalBindingV1 *image, const char *page,
+						  const char *canonical, bool fpi_hole)
+{
+	const PageHeaderData *h = (const PageHeaderData *)canonical;
+
+	if (memcmp(page + SizeOfPageHeaderData, canonical + SizeOfPageHeaderData,
+			   h->pd_lower - SizeOfPageHeaderData) != 0)
+		return "line_pointer_or_header_data";
+	if (memcmp(page + h->pd_upper, canonical + h->pd_upper, BLCKSZ - h->pd_upper) != 0)
+		return "tuple_or_special";
+	if (memcmp(page + h->pd_lower, canonical + h->pd_lower, h->pd_upper - h->pd_lower) != 0 &&
+		!holder_has_slot_hole(image, canonical, fpi_hole))
+		return "page_payload";
+	return NULL;
+}
+
+bool
+cluster_page_resident_images_equal_v1(const ClusterPageWalBindingV1 *image,
+									  const char page[BLCKSZ], const char retained[BLCKSZ])
+{
+	const Size start = offsetof(PageHeaderData, pd_flags);
+
+	return cluster_page_wal_image_layout_valid_v1(retained)
+		&& memcmp(page + start, retained + start, SizeOfPageHeaderData - start) == 0
+		&& holder_payload_difference(image, page, retained, false) == NULL;
+}
+
+static const char *
 holder_image_difference(const ClusterPageWalBindingV1 *image, const char *page,
 						const RfPageOnlineTargetV1 *target, bool checksums_enabled)
 {
@@ -1388,15 +1416,7 @@ holder_image_difference(const ClusterPageWalBindingV1 *image, const char *page,
 		if (pg_checksum_page(scratch.data, image->identity.blockno) != held->pd_checksum)
 			return "checksum";
 	}
-	if (memcmp(page + SizeOfPageHeaderData, canonical + SizeOfPageHeaderData,
-			   h->pd_lower - SizeOfPageHeaderData) != 0)
-		return "line_pointer_or_header_data";
-	if (memcmp(page + h->pd_upper, canonical + h->pd_upper, BLCKSZ - h->pd_upper) != 0)
-		return "tuple_or_special";
-	if (memcmp(page + h->pd_lower, canonical + h->pd_lower, h->pd_upper - h->pd_lower) != 0 &&
-		!holder_has_slot_hole(image, canonical, target->xlog_fpi_omitted_hole))
-		return "page_payload";
-	return NULL;
+	return holder_payload_difference(image, page, canonical, target->xlog_fpi_omitted_hole);
 }
 
 static const char *

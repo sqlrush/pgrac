@@ -1325,7 +1325,7 @@ UT_TEST(test_resident_handoff_checks_layout_independently_of_disk_checksum)
 
 UT_TEST(test_equal_reader_requires_canonical_content_and_original_mutation)
 {
-	for (int fault = 0; fault < 3; fault++) {
+	for (int fault = 0; fault < 4; fault++) {
 		ReplaceFixture f;
 		ResourceXSourceDrainWork work;
 		ClusterPcmResourceXMasterState before;
@@ -1345,10 +1345,14 @@ UT_TEST(test_equal_reader_requires_canonical_content_and_original_mutation)
 		wal = f.old.last;
 		memcpy(copy.data, f.old.source.page.data, BLCKSZ);
 		if (fault == 0)
-			copy.data[BLCKSZ - 1] ^= 1;
+			((PageHeader)copy.data)->pd_prune_xid++;
 		else if (fault == 1)
 			wal.record_crc++;
-		else {
+		else if (fault == 3) {
+			PageHeader h = (PageHeader)copy.data;
+			UT_ASSERT(h->pd_lower < h->pd_upper);
+			copy.data[h->pd_lower] ^= 1;
+		} else {
 			replace_checksums = true;
 			((PageHeader)copy.data)->pd_checksum = pg_checksum_page(copy.data, wal.identity.blockno);
 		}
@@ -1360,7 +1364,7 @@ UT_TEST(test_equal_reader_requires_canonical_content_and_original_mutation)
 		cluster_pcm_pi_trace_hook = NULL;
 		/* A new reader at equal version owns a fresh transport authorization. */
 		UT_ASSERT_EQ(pi_observed_outcomes[CLUSTER_PI_REPLAY], 0);
-		if (fault != 2) {
+		if (fault < 2) {
 			UT_ASSERT_EQ(result, RESOURCE_X_APPLY_RECOVERY_BLOCKED);
 			UT_ASSERT(memcmp(&before, f.old.source.m.state, sizeof(before)) == 0);
 			UT_ASSERT_EQ(cluster_pcm_pi_version_events().supersede_not_newer,
@@ -1372,6 +1376,9 @@ UT_TEST(test_equal_reader_requires_canonical_content_and_original_mutation)
 				fresh->payload, fresh->payload_bytes, &image, &reject));
 			UT_ASSERT(memcmp(image.body.acquire_image.original_image.page_bytes,
 							 f.old.source.page.data, BLCKSZ) == 0);
+			UT_ASSERT_EQ(f.old.source.m.state->pi_carrier.pi_revision, before.pi_carrier.pi_revision);
+			UT_ASSERT(memcmp(&before.pi_carrier.first, &f.old.source.m.state->pi_carrier.first, sizeof(before.pi_carrier.first)) == 0);
+			UT_ASSERT(memcmp(&before.pi_carrier.last, &f.old.source.m.state->pi_carrier.last, sizeof(before.pi_carrier.last)) == 0);
 			UT_ASSERT_EQ(image.common.authority_generation, f.block.common.authority_generation);
 		}
 		replace_checksums = false;

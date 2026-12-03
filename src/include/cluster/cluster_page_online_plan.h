@@ -118,6 +118,8 @@ extern bool rf_page_online_plan_image_covers_v1(
  * proof; tolerates a verified checksum from a checksums-enabled cluster and
  * unused space on positively identified MAIN slot pages. If supplied, reason
  * receives a static failure description or NULL on success. */
+extern bool cluster_page_resident_images_equal_v1(const struct ClusterPageWalBindingV1 *image,
+												  const char page[BLCKSZ], const char retained[BLCKSZ]);
 extern bool rf_page_online_plan_holder_image_covers_v1(
 	const RfPageOnlinePlanV1 *plan, const struct ClusterPageWalBindingV1 *image,
 	const char page[BLCKSZ], const struct ClusterPageWalBindingV1 *first,
