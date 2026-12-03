@@ -24,6 +24,8 @@
 #include "access/transam.h"
 #include "access/xlogdefs.h"
 #include "cluster/cluster_pcm_own.h"
+#include "catalog/pg_am_d.h"
+#include "catalog/pg_class_d.h"
 #include "cluster/cluster_pcm_lock.h"
 #include "cluster/cluster_page_wal.h"
 #include "storage/buf_internals.h"
@@ -83,6 +85,45 @@ typedef struct ClusterPcmOwnSnapshot {
 	uint8 buffer_type;
 	uint8 _reserved[2];
 } ClusterPcmOwnSnapshot;
+
+/* Only the relcache can identify the access method of an ordinary MAIN page. */
+static inline bool
+cluster_relation_standard_main(char kind, Oid am)
+{
+	return ((kind == RELKIND_RELATION || kind == RELKIND_MATVIEW || kind == RELKIND_TOASTVALUE)
+			&& am == HEAP_TABLE_AM_OID)
+		|| (kind == RELKIND_INDEX && am == BTREE_AM_OID)
+		|| kind == RELKIND_SEQUENCE;
+}
+
+/* A grant changes a current descriptor's type while retaining its tag. */
+static inline bool
+cluster_buffer_has_current_layout(uint8 buffer_type)
+{
+	return buffer_type == BUF_TYPE_CURRENT || buffer_type == BUF_TYPE_SCUR
+		|| buffer_type == BUF_TYPE_XCUR;
+}
+
+static inline void
+cluster_buffer_note_relation_locked(BufferDesc *buf, uint32 state, const RelFileLocator *locator,
+								   char kind, Oid am)
+{
+	Assert(state & BM_LOCKED);
+	if ((state & BM_TAG_VALID) && cluster_buffer_has_current_layout(buf->buffer_type)
+		&& buf->tag.forkNum == MAIN_FORKNUM && BufTagMatchesRelFileLocator(&buf->tag, locator))
+		buf->standard_main_page = cluster_relation_standard_main(kind, am);
+}
+
+static inline bool
+cluster_buffer_standard_main_locked(BufferDesc *buf, uint32 state, const ClusterPcmOwnSnapshot *prepared)
+{
+	Assert(state & BM_LOCKED);
+	return buf->standard_main_page && cluster_buffer_has_current_layout(buf->buffer_type)
+		&& (state & (BM_VALID | BM_TAG_VALID)) == (BM_VALID | BM_TAG_VALID)
+		&& BufferTagsEqual(&buf->tag, &prepared->tag)
+		&& buf->tag.forkNum == MAIN_FORKNUM && prepared->generation != 0
+		&& cluster_pcm_own_gen_get(buf->buf_id) == prepared->generation;
+}
 
 /* Pure checks on already-owned cuts, usable under BufHdr. The entry owner
  * must bind any displaced cut to its original E and winning BLOCK before

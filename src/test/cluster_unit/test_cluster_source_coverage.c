@@ -12,6 +12,11 @@
 #include "cluster/cluster_space_reservation.h"
 #include "test_space_historical_wal.h"
 #include "cluster/cluster_thread_recovery_fabric.h"
+#include "cluster/cluster_buffer_desc.h"
+#include "cluster/storage/cluster_smgr.h"
+#include "utils/rel.h"
+static PcmState coverage_holder = PCM_STATE_N;
+static ForkNumber coverage_fork = MAIN_FORKNUM;
 static bool coverage_space, coverage_space_gap;
 static ClusterSpaceIdentity
 coverage_space_identity(const ClusterPageWalBindingV1 *wal)
@@ -75,11 +80,33 @@ void cluster_lmon_wakeup(void) { }
 static void *coverage_zero(Size n) { void *p = palloc(n); memset(p, 0, n); return p; }
 #define palloc0 coverage_zero
 #define GetBufferDescriptor(id) (&coverage_buffer)
+static uint32
+coverage_lock_header(BufferDesc *buf)
+{
+	uint32 state = pg_atomic_fetch_or_u32(&buf->state, BM_LOCKED);
+	UT_ASSERT(!(state & BM_LOCKED));
+	return state | BM_LOCKED;
+}
+#define LockBufHdr coverage_lock_header
+#define LWLockHeldByMe(lock) LWLockHeldByMeInMode((lock), LW_EXCLUSIVE)
+#define RelationGetSmgr(rel) ((rel)->rd_smgr) /* Already-open storage handle. */
+#include "test_cluster_source_coverage_grant.inc"
+#undef RelationGetSmgr
+#undef LWLockHeldByMe
 ClusterPcmOwnResult cluster_bufmgr_pcm_own_snapshot_by_tag(const BufferTag *tag, int *id, ClusterPcmOwnSnapshot *out)
 {
 	UT_ASSERT_EQ(fake_lwlock_depth, 0); UT_ASSERT(BufferTagsEqual(tag, &coverage_fixture->prepared.tag));
 	coverage_buffer_lookups++;
-	*id = 7; *out = coverage_fixture->prepared; out->flags = 0; return CLUSTER_PCM_OWN_OK;
+	*id = 7;
+	if (coverage_holder != PCM_STATE_N) {
+		uint32 state = LockBufHdr(&coverage_buffer);
+		cluster_pcm_own_snapshot_locked(&coverage_buffer, out);
+		UnlockBufHdr(&coverage_buffer, state);
+	} else {
+		*out = coverage_fixture->prepared;
+		out->flags = 0;
+	}
+	return CLUSTER_PCM_OWN_OK;
 }
 ClusterPcmOwnResult cluster_bufmgr_pcm_own_prepare_x_source_image(BufferDesc *buf,
 	const ClusterPcmOwnSnapshot *current, ClusterPcmOwnSnapshot *out, char page[BLCKSZ], ClusterPageWalBindingV1 *wal,
@@ -90,7 +117,17 @@ ClusterPcmOwnResult cluster_bufmgr_pcm_own_prepare_x_source_image(BufferDesc *bu
 	UT_ASSERT(MyBackendType == B_BG_WRITER || MyBackendType == B_LMS);
 	UT_ASSERT_EQ(coverage_input_pinned, MyBackendType == B_BG_WRITER);
 	if (coverage_capture_error) { coverage_capture_error = false; pg_re_throw(); }
-	*out = coverage_fixture->prepared; memcpy(page, coverage_fixture->page.data, BLCKSZ);
+	if (coverage_holder != PCM_STATE_N) {
+		uint64 token;
+		uint32 state = LockBufHdr(buf);
+		ClusterPcmOwnResult result = cluster_pcm_own_reservation_begin_exact(buf->buf_id,
+			current->generation, PCM_OWN_FLAG_REVOKING, &token);
+		cluster_pcm_own_snapshot_locked(buf, out);
+		UnlockBufHdr(buf, state);
+		if (result != CLUSTER_PCM_OWN_OK) return result;
+	} else
+		*out = coverage_fixture->prepared;
+	memcpy(page, coverage_fixture->page.data, BLCKSZ);
 	if (coverage_corrupt_page) page[BLCKSZ - 1] ^= 1;
 	*wal = coverage_fixture->last;
 	/* The native content unlock wakes the real source-drain generation. */
@@ -113,7 +150,17 @@ ClusterPcmOwnResult cluster_bufmgr_pcm_own_restore_s_conversion(BufferDesc *buf,
 	const ClusterPcmOwnSnapshot *revoking, const ResourceXDecodedAcquireIntent *episode)
 { UT_ASSERT(false); return CLUSTER_PCM_OWN_INVALID; }
 ClusterPcmOwnResult cluster_bufmgr_pcm_own_abort_x_revoke(BufferDesc *buf, const ClusterPcmOwnSnapshot *exact)
-{ coverage_aborts++; return CLUSTER_PCM_OWN_OK; }
+{
+	coverage_aborts++;
+	if (coverage_holder != PCM_STATE_N) {
+		uint32 state = LockBufHdr(buf);
+		ClusterPcmOwnResult result = cluster_pcm_own_reservation_abort_exact(buf->buf_id,
+			exact->generation, exact->reservation_token, PCM_OWN_FLAG_REVOKING);
+		UnlockBufHdr(buf, state);
+		return result;
+	}
+	return CLUSTER_PCM_OWN_OK;
+}
 ClusterPcmOwnResult cluster_bufmgr_pcm_own_abort_s_revoke(BufferDesc *buf, const ClusterPcmOwnSnapshot *exact)
 { return cluster_bufmgr_pcm_own_abort_x_revoke(buf, exact); }
 /* Failure reporting is a leaf, not an admission decision. Frozen-gate
@@ -145,6 +192,7 @@ static ResourceXApplyResult coverage_session_recheck(const BufferTag *tag,
 #define cluster_itl_page_has_active_slot(page) false
 #define cluster_lever_g_note_active_itl_transfer() UT_ASSERT(false)
 #include "test_cluster_source_coverage_gcs.inc"
+#undef LockBufHdr
 #undef cluster_lever_g_note_active_itl_transfer
 #undef cluster_itl_page_has_active_slot
 #undef cluster_shared_catalog
@@ -1243,10 +1291,111 @@ UT_TEST(checksummed_disk_mutation_supersedes_quiet_pi_after_holder_writeback)
 	coverage_end(&f);
 }
 
+/* Start with a settled PI, grant the successor from N, and register its
+ * relation under BufHdr. The LMS captures the same WAL mutation again. */
+static void
+check_granted_page_handoff(PcmState mode, enum ResidentTestPage kind, ForkNumber fork)
+{
+	ReplaceFixture f;
+	ResourceXSourceDrainWork work;
+	ClusterPcmOwnEntry entries[8] = {0};
+	ClusterPcmOwnEntry *saved = ClusterPcmOwnArray;
+	ClusterPcmOwnSnapshot base;
+	FormData_pg_class catalog = {0};
+	SMgrRelationData smgr = {0};
+	RelationData relation = {0};
+	uint64 token, generation;
+	uint32 state;
+	bool ready;
+	bool standard = kind != TEST_RAW && fork == MAIN_FORKNUM;
+	char relkind = kind == TEST_HEAP ? RELKIND_RELATION : RELKIND_INDEX;
+	Oid am = kind == TEST_HEAP ? HEAP_TABLE_AM_OID : kind == TEST_RAW ? HASH_AM_OID : BTREE_AM_OID;
+
+	coverage_holder = mode;
+	coverage_fork = fork;
+	/* An unknown index can carry bytes shaped exactly like a heap page.
+	 * The base page with no line pointers also lays out the VM bitmap. */
+	resident_test_page = kind == TEST_RAW ? TEST_HEAP : kind;
+	pi_seed_page = fork == VISIBILITYMAP_FORKNUM ? NULL : seed_managed_page;
+	ready = coverage_start_phase(&f, &work, true, false);
+	pi_seed_page = NULL;
+	UT_ASSERT(ready);
+	if (ready) {
+		memset(&coverage_buffer, 0, sizeof(coverage_buffer));
+		coverage_buffer.buf_id = 7;
+		coverage_buffer.tag = f.block.common.logical_assertion.resource;
+		UT_ASSERT_EQ(coverage_buffer.tag.forkNum, fork);
+		pg_atomic_init_u32(&coverage_buffer.state, BM_TAG_VALID | BM_VALID);
+		ClusterPcmOwnArray = entries;
+		pg_atomic_init_u64(&entries[7].generation, f.old.source.finished.generation);
+		state = coverage_lock_header(&coverage_buffer);
+		cluster_pcm_own_snapshot_locked(&coverage_buffer, &base);
+		UT_ASSERT_EQ(cluster_pcm_own_reservation_begin_exact(7, base.generation,
+			PCM_OWN_FLAG_GRANT_PENDING, &token), CLUSTER_PCM_OWN_OK);
+		UnlockBufHdr(&coverage_buffer, state);
+		UT_ASSERT_EQ(cluster_pcm_own_finish_grant_reservation(&coverage_buffer, &base,
+			token, mode, false, &generation, NULL), CLUSTER_PCM_OWN_OK);
+		UT_ASSERT_EQ(coverage_buffer.buffer_type, mode == PCM_STATE_S ? BUF_TYPE_SCUR : BUF_TYPE_XCUR);
+		relation.rd_rel = &catalog;
+		relation.rd_locator = BufTagGetRelFileLocator(&coverage_buffer.tag);
+		relation.rd_smgr = &smgr;
+		catalog.relpersistence = RELPERSISTENCE_PERMANENT;
+		catalog.relkind = relkind;
+		catalog.relam = am;
+		smgr.smgr_which = CLUSTER_SMGR_SMGRSW_INDEX;
+		cluster_note_relation_page(&relation, fork, BufferDescriptorGetBuffer(&coverage_buffer));
+
+		memcpy(f.page.data, f.old.source.page.data, BLCKSZ);
+		f.last = f.old.last;
+		coverage_expected_fail_closed = true;
+		f.last.record_crc++;
+		UT_ASSERT_EQ(coverage_lms_capture(&f, &work), RESOURCE_X_APPLY_RECOVERY_BLOCKED);
+		f.last = f.old.last;
+		f.page.data[kind == TEST_META ? SizeOfPageHeaderData : BLCKSZ - 1] ^= 1;
+		UT_ASSERT_EQ(coverage_lms_capture(&f, &work), RESOURCE_X_APPLY_RECOVERY_BLOCKED);
+		memcpy(f.page.data, f.old.source.page.data, BLCKSZ);
+		coverage_expected_fail_closed = !standard;
+		f.page.data[((PageHeader)f.page.data)->pd_lower] ^= 1;
+		UT_ASSERT_EQ(coverage_lms_capture(&f, &work),
+			standard ? RESOURCE_X_APPLY_APPLIED : RESOURCE_X_APPLY_RECOVERY_BLOCKED);
+		coverage_expected_fail_closed = false;
+		if (!standard) {
+			memcpy(f.page.data, f.old.source.page.data, BLCKSZ);
+			UT_ASSERT_EQ(coverage_lms_capture(&f, &work), RESOURCE_X_APPLY_APPLIED);
+		}
+		UT_ASSERT_EQ(coverage_aborts, standard ? 2 : 3);
+		coverage_end(&f);
+	}
+	ClusterPcmOwnArray = saved;
+	coverage_holder = PCM_STATE_N;
+	coverage_fork = MAIN_FORKNUM;
+	memset(&coverage_buffer, 0, sizeof(coverage_buffer));
+}
+
+static void
+check_granted_page_classes(PcmState mode)
+{
+	check_granted_page_handoff(mode, TEST_HEAP, MAIN_FORKNUM);
+	check_granted_page_handoff(mode, TEST_EMPTY_LEAF, MAIN_FORKNUM);
+	check_granted_page_handoff(mode, TEST_META, MAIN_FORKNUM);
+	check_granted_page_handoff(mode, TEST_RAW, MAIN_FORKNUM);
+	check_granted_page_handoff(mode, TEST_HEAP, VISIBILITYMAP_FORKNUM);
+}
+UT_TEST(granted_shared_page_class_reaches_resident_handoff)
+{
+	check_granted_page_classes(PCM_STATE_S);
+}
+UT_TEST(granted_exclusive_page_class_reaches_resident_handoff)
+{
+	check_granted_page_classes(PCM_STATE_X);
+}
+
 int main(int argc, char **argv)
 {
 	coverage_executable = argv[0];
-	UT_PLAN(41);
+	UT_PLAN(43);
+	UT_RUN(granted_shared_page_class_reaches_resident_handoff);
+	UT_RUN(granted_exclusive_page_class_reaches_resident_handoff);
 	UT_RUN(checksummed_disk_mutation_supersedes_quiet_pi_after_holder_writeback);
 	UT_RUN(test_remote_claim_preserves_interleaved_local_source);
 	UT_RUN(test_stop_preserves_interleaved_local_source);

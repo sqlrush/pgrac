@@ -819,6 +819,8 @@ make_tag(uint32 blockno)
 	tag.forkNum = MAIN_FORKNUM;
 	tag.blockNum = blockno;
 #ifdef PGRAC_TEST_REAL_SOURCE_COVERAGE
+	if (blockno == 850)
+		tag.forkNum = coverage_fork;
 	if (coverage_space && blockno == 850) {
 		tag.dbOid = 5; tag.relNumber = 16389; tag.forkNum = SPACE_FORKNUM; tag.blockNum = 1;
 	}

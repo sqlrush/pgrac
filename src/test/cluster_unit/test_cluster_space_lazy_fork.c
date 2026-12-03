@@ -230,6 +230,14 @@ ReadBuffer_common(SMgrRelation rel, char persistence, ForkNumber fork, BlockNumb
 	return block + 1;
 }
 
+/* The lazy-fork fixture returns auxiliary-fork buffer numbers without
+ * allocating shared descriptors. Only MAIN can publish a relation layout. */
+static void
+cluster_note_relation_page(Relation rel, ForkNumber fork, Buffer buffer)
+{
+	UT_ASSERT(rel == &relation && fork == expected_fork && fork != MAIN_FORKNUM && buffer > 0);
+}
+
 #undef elog
 #undef ereport
 #define elog(...) pg_re_throw()

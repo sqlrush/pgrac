@@ -20,6 +20,7 @@ typedef struct PiFixture {
 	ClusterPcmLocalPiSnapshotV1 local;
 } PiFixture;
 
+static void (*pi_seed_page)(Page page, ClusterPageWalBindingV1 *binding);
 static void (*pi_before_remote_forward)(const ResourceXDecodedFrame *forward);
 
 static bool
@@ -69,11 +70,6 @@ pi_start_target_service_connection(PiFixture *f, bool publish, int32 master, Pcm
 	cluster_enabled = cluster_shared_config = true;
 	cluster_page_wal_shmem_init();
 	local_pi_writer = f->last.source; local_pi_writer_ready = true;
-	if (!cluster_pcm_local_pi_record_first_v1(s->block.common.logical_assertion.resource,
-		&f->first, &f->last)
-		|| !cluster_pcm_local_pi_snapshot_v1(s->block.common.logical_assertion.resource, &f->local)) {
-		UT_ASSERT(false); return false;
-	}
 	s->prepared.tag = s->block.common.logical_assertion.resource;
 	s->prepared.generation = 901; s->prepared.reservation_token = 77;
 	s->prepared.flags = PCM_OWN_FLAG_REVOKING;
@@ -99,6 +95,13 @@ pi_start_target_service_connection(PiFixture *f, bool publish, int32 master, Pcm
 	if (coverage_space)
 		coverage_space_page(&f->last, 17, s->page.data);
 #endif
+	if (pi_seed_page)
+		pi_seed_page(s->page.data, &f->last);
+	if (!cluster_pcm_local_pi_record_first_v1(s->block.common.logical_assertion.resource,
+		&f->first, &f->last)
+		|| !cluster_pcm_local_pi_snapshot_v1(s->block.common.logical_assertion.resource, &f->local)) {
+		UT_ASSERT(false); return false;
+	}
 	/* A nonzero service identity uses the real original LMS work producer;
 	 * native publication and later settlement remain the same fixture. */
 	if (service_r4 != 0)
@@ -731,7 +734,7 @@ pi_capacity_lifetimes(PcmState mode, bool data_first)
 		if (!pi_capacity_claim(&work)) UT_ASSERT(pi_capacity_claim(&work));
 		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_coverage_claim_exact(&work, &block, true, false), RESOURCE_X_APPLY_APPLIED);
 		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(&work,
-			7, &next, f.source.page.data, &f.last, 83, 61), RESOURCE_X_APPLY_APPLIED);
+			7, &next, f.source.page.data, &f.last, 83, 61, false), RESOURCE_X_APPLY_APPLIED);
 	}
 	UT_ASSERT_EQ(f.source.m.state->holder_image.valid, RESOURCE_X_HOLDER_PAIR_PENDING);
 	UT_ASSERT_EQ(f.source.m.state->holder_status.authority_generation, block.common.authority_generation);
@@ -1128,10 +1131,10 @@ pi_reacquired_holder(PiFixture *f, const ClusterPcmOwnSnapshot *quiet, PcmState 
 
 		wrong_connection.authenticated_connection_generation++;
 		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(&wrong_connection, 7, &prepared,
-			s->page.data, &f->last, 83, 61), RESOURCE_X_APPLY_STALE);
+			s->page.data, &f->last, 83, 61, false), RESOURCE_X_APPLY_STALE);
 		wrong_mapping.tag.blockNum++;
 		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(&work, 7, &wrong_mapping,
-			s->page.data, &f->last, 83, 61), RESOURCE_X_APPLY_INVALID);
+			s->page.data, &f->last, 83, 61, false), RESOURCE_X_APPLY_INVALID);
 		UT_ASSERT_EQ(s->m.state->holder_image.valid, RESOURCE_X_HOLDER_LOCAL_PI);
 		UT_ASSERT(memcmp(&prior, &s->m.state->pi_carrier, sizeof(prior)) == 0);
 		/* A non-source witness retains the old body and both WAL owners.
@@ -1142,7 +1145,7 @@ pi_reacquired_holder(PiFixture *f, const ClusterPcmOwnSnapshot *quiet, PcmState 
 		UT_ASSERT(cluster_page_wal_binding_matches_v1(&resident_wal, BufTagGetRelFileLocator(&prepared.tag),
 			prepared.tag.forkNum, prepared.tag.blockNum, wrong.data));
 		result = cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(&work, 7, &prepared,
-			wrong.data, &resident_wal, 83, 61);
+			wrong.data, &resident_wal, 83, 61, false);
 	} else {
 		wrong.data[BLCKSZ - 1] ^= 1;
 		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_covered_capture_exact(&work, 7, &prepared,
@@ -1266,7 +1269,7 @@ pi_non_source_revocation(PcmState reacquired)
 		resident = s->page;
 		resident.data[BLCKSZ - 1] ^= 1;
 		result = cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(&work, 7, &prepared,
-			resident.data, &f.last, 83, 61);
+			resident.data, &f.last, 83, 61, false);
 		UT_ASSERT_EQ(result, RESOURCE_X_APPLY_APPLIED);
 		if (result != RESOURCE_X_APPLY_APPLIED) return;
 		finished = prepared; finished.generation++; finished.pcm_state = PCM_STATE_N; finished.buffer_type = BUF_TYPE_PI;

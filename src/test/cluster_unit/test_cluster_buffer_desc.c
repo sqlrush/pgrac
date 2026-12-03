@@ -188,7 +188,7 @@ UT_TEST(test_cluster_init_buffer_desc_fields_writes_all_placeholders)
 	buf.buffer_type = BUF_TYPE_CURRENT;
 	buf.pcm_state = PCM_STATE_N;
 	buf.pi_flags = 0;
-	buf.cluster_padding_1 = 0;
+	buf.standard_main_page = 0;
 	buf.cr_chain_head = INVALID_BUFFER_ID;
 	buf.block_scn = InvalidScn;
 	buf.cr_scn = InvalidScn;
@@ -205,7 +205,7 @@ UT_TEST(test_cluster_init_buffer_desc_fields_writes_all_placeholders)
 	UT_ASSERT_EQ((int)buf.buffer_type, (int)BUF_TYPE_CURRENT);
 	UT_ASSERT_EQ((int)buf.pcm_state, (int)PCM_STATE_N);
 	UT_ASSERT_EQ((int)buf.pi_flags, 0);
-	UT_ASSERT_EQ((int)buf.cluster_padding_1, 0);
+	UT_ASSERT_EQ((int)buf.standard_main_page, 0);
 	UT_ASSERT_EQ((int)buf.cr_chain_head, (int)INVALID_BUFFER_ID);
 	UT_ASSERT_EQ((int)buf.block_scn, (int)InvalidScn);
 	UT_ASSERT_EQ((int)buf.cr_scn, (int)InvalidScn);
@@ -394,7 +394,7 @@ UT_TEST(test_cr_never_matches_current_pi_or_dirty_io_work)
 	buf.pi_flags = 1;
 	UT_ASSERT(!BufferCrStateValid(&buf, state));
 	buf.pi_flags = 0;
-	buf.cluster_padding_1 = 1;
+	buf.standard_main_page = 1;
 	UT_ASSERT(!BufferCrStateValid(&buf, state));
 }
 

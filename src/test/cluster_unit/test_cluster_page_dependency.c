@@ -21,6 +21,7 @@
 #include "cluster/cluster_thread_recovery_authority.h"
 #include "cluster/cluster_thread_recovery_fabric.h"
 #include "cluster/cluster_wal_tail.h"
+#include "cluster/cluster_page_image_compare.h"
 #include "storage/bufpage.h"
 #include "unit_test.h"
 
@@ -1150,7 +1151,15 @@ check_holder_image(HolderPageKind kind, uint8 fpi_op)
 	}
 	holder.data[h->pd_lower + 3] ^= 0x39;
 	UT_ASSERT(HOLDER_COVERS(false) == slots);
+	UT_ASSERT(cluster_page_resident_images_equal_v1(forknum, slots || kind == HOLDER_BTREE_META, holder.data,
+		target.canonical_page) == (slots || kind == HOLDER_BTREE_META));
 	if (kind == HOLDER_BTREE && fpi_op != 0) {
+		PGAlignedBlock candidate, retained;
+
+		memcpy(candidate.data, holder.data, BLCKSZ);
+		memcpy(retained.data, target.canonical_page, BLCKSZ);
+		((PageHeader)candidate.data)->pd_lower = ((PageHeader)retained.data)->pd_lower = SizeOfPageHeaderData;
+		UT_ASSERT(cluster_page_resident_images_equal_v1(forknum, true, candidate.data, retained.data));
 		/* A reserved bit on the holder alone also precludes normalization. */
 		h->pd_flags ^= 0x1000;
 		UT_ASSERT(!HOLDER_COVERS(false));
@@ -1181,6 +1190,8 @@ check_holder_image(HolderPageKind kind, uint8 fpi_op)
 			if (positions[i] == BLCKSZ) continue; /* no special area on a plain heap */
 			holder.data[positions[i]] ^= 1;
 			UT_ASSERT(!HOLDER_COVERS(true));
+			UT_ASSERT(!cluster_page_resident_images_equal_v1(forknum, slots || kind == HOLDER_BTREE_META,
+				holder.data, target.canonical_page));
 			if (i == 0) UT_ASSERT(reason && strcmp(reason, "page_header") == 0);
 			holder.data[positions[i]] ^= 1;
 		}
@@ -1213,6 +1224,30 @@ UT_TEST(test_holder_hint_fpi_binds_btree_slots)
 	check_holder_image(HOLDER_BTREE, XLOG_FPI_FOR_HINT);
 }
 
+UT_TEST(test_resident_layout_fallback_compares_full_payload)
+{
+	ClusterPageWalBindingV1 binding = {0};
+	PGAlignedBlock retained = {0}, candidate;
+	PageHeader h = (PageHeader)retained.data;
+	ForkNumber forks[] = {MAIN_FORKNUM, VISIBILITYMAP_FORKNUM, SPACE_FORKNUM, SPACE_FORKNUM};
+
+	for (unsigned n = 0; n < lengthof(forks); n++) {
+		binding.identity.forknum = forks[n];
+		binding.identity.blockno = n == 3 ? 1 : 0;
+		PageInit(retained.data, BLCKSZ, 0);
+		if (!n) h->pd_lower = h->pd_upper + 1;
+		memcpy(candidate.data, retained.data, BLCKSZ);
+		((PageHeader)candidate.data)->pd_checksum++;
+		PageXLogRecPtrSet(((PageHeader)candidate.data)->pd_lsn, UINT64CONST(42));
+		UT_ASSERT(cluster_page_resident_images_equal_v1(binding.identity.forknum, true, candidate.data, retained.data));
+		for (Size at = SizeOfPageHeaderData; at < BLCKSZ; at++) {
+			candidate.data[at] ^= 1;
+			UT_ASSERT(!cluster_page_resident_images_equal_v1(binding.identity.forknum, true, candidate.data, retained.data));
+			candidate.data[at] ^= 1;
+		}
+	}
+}
+
 UT_TEST(test_holder_hint_fpi_keeps_unknown_and_vm_payload)
 {
 	check_holder_image(HOLDER_UNKNOWN_OPAQUE, XLOG_FPI_FOR_HINT);
@@ -1230,7 +1265,8 @@ UT_TEST(test_holder_fpi_unknown_header_flags_keep_exact_payload)
 int
 main(void)
 {
-	UT_PLAN(24);
+	UT_PLAN(25);
+	UT_RUN(test_resident_layout_fallback_compares_full_payload);
 	UT_RUN(test_single_dead_thread_delta_only_stays_frozen);
 	UT_RUN(test_same_thread_generations_keep_separate_prefixes_and_full_claims);
 	UT_RUN(test_reverse_real_fpi_delta_chain_owns_reader_bytes);
