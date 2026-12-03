@@ -216,6 +216,7 @@ cluster_external_fence_runtime_active(void)
 	return test_reserve_mode && test_reserve_provider;
 }
 static bool test_quorum_publishing;
+static LOCKMODE test_eor_publish_at_cf;
 
 bool
 cluster_qvotec_in_quorum(void)
@@ -248,14 +249,30 @@ cluster_write_fence_read_durable_authority(ClusterFenceAuthorityProof *out)
 		out->marker.fenced_dead_bitmap[0] = 8;
 	return CLUSTER_FENCE_AUTHORITY_OK;
 }
+static bool test_formation_publishing;
+
 bool
 cluster_reconfig_capture_formation_snapshot_v1(uint16 thread, ClusterFormationSnapshotV1 *out)
 {
 	if (!test_reserve_mode || thread != cluster_node_id + 1)
 		return false;
 	*out = test_reserve_formation;
+	if (test_formation_publishing)
+		out->startup_formation_generation = 0;
 	return true;
 }
+
+bool
+cluster_reconfig_sample_formation(uint16 thread, ClusterFormationSnapshotV1 *out, bool *pending)
+{
+	*pending = test_formation_publishing;
+	if (*pending) {
+		memset(out, 0, sizeof(*out));
+		return false;
+	}
+	return cluster_reconfig_capture_formation_snapshot_v1(thread, out);
+}
+
 ClusterStartupExitResult
 cluster_startup_exit_request(const ClusterStartupExitCut *cut, uint8 digest[32])
 {
@@ -438,6 +455,8 @@ GetFlushRecPtr(TimeLineID *tli)
 bool
 ClusterXLogStartupFlushCovers(XLogRecPtr end, TimeLineID timeline)
 {
+	if (test_eor_publish_at_cf != NoLock && test_eor_publish_at_cf == test_actual_cf)
+		test_quorum_publishing = true;
 	return test_startup_bound && MyBackendType == B_STARTUP && test_flush >= end
 		   && test_flush_tli == timeline;
 }
@@ -8920,6 +8939,12 @@ UT_TEST(test_closed_root_waits_for_quorum_publication)
 	result = cluster_control_root_v3_startup_advance_clean(&restart, &observed);
 	test_reserve_quorum = true;
 	UT_ASSERT_EQ(result, CLUSTER_CONTROL_ROOT_STALE_TOKEN);
+	test_formation_publishing = true;
+	result = cluster_control_root_v3_startup_advance_clean(&restart, &observed);
+	test_formation_publishing = false;
+	UT_ASSERT_EQ(result, CLUSTER_CONTROL_ROOT_ADMISSION_PENDING);
+	UT_ASSERT(v2_zero(&observed, sizeof(observed)));
+	UT_ASSERT_EQ(test_actual_cf, NoLock);
 	v2_assert_primary_unchanged(before);
 }
 
@@ -9888,6 +9913,88 @@ v3_startup_checkpoint_fixture(uint8 before[66048], ControlRootImage *root,
 	memcpy(before, root->bytes, 66048);
 	v3_startup_native_record(&op, candidate);
 	return op;
+}
+
+UT_TEST(test_startup_checkpoint_retries_pending_owner_after_releasing_cf_and_walr)
+{
+	uint8 before[CLUSTER_CONTROL_ROOT_FILE_BYTES];
+	ControlRootImage root;
+	ControlFileData candidate;
+	ClusterWalStartupImage op = v3_startup_checkpoint_fixture(before, &root, &candidate), out;
+	ClusterControlRootResult result;
+	const LOCKMODE modes[] = { ShareLock, ExclusiveLock };
+
+	if (ut_current_failed)
+		return;
+	for (unsigned i = 0; i < lengthof(modes); i++) {
+		test_eor_publish_at_cf = modes[i];
+		memset(&out, 0xa5, sizeof(out));
+		result = cluster_control_root_v3_startup_checkpoint(&op.claim.identity, op.operation_uuid,
+															&candidate, test_checkpoint_end, &out);
+		test_eor_publish_at_cf = NoLock;
+		test_quorum_publishing = false;
+		UT_ASSERT_EQ(result, CLUSTER_CONTROL_ROOT_ADMISSION_PENDING);
+		UT_ASSERT(v2_zero(&out, sizeof(out)));
+		UT_ASSERT_EQ(test_actual_cf, NoLock);
+		UT_ASSERT_EQ(test_walr_begin_calls, test_walr_end_calls);
+		v2_assert_primary_unchanged(before);
+	}
+
+	test_reserve_quorum = false;
+	result = cluster_control_root_v3_startup_checkpoint(&op.claim.identity, op.operation_uuid,
+														&candidate, test_checkpoint_end, &out);
+	test_reserve_quorum = true;
+	UT_ASSERT_EQ(result, CLUSTER_CONTROL_ROOT_STALE_TOKEN);
+	UT_ASSERT(v2_zero(&out, sizeof(out)));
+	v2_assert_primary_unchanged(before);
+	UT_ASSERT_EQ(cluster_control_root_v3_startup_checkpoint(&op.claim.identity, op.operation_uuid,
+															&candidate, test_checkpoint_end, &out),
+				 CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+	UT_ASSERT_EQ(out.phase, CLUSTER_WAL_STARTUP_DURABLE);
+	test_reserve_mode = false;
+}
+
+UT_TEST(test_startup_install_retries_pending_owner_after_releasing_cf_and_walr)
+{
+	uint8 before[CLUSTER_CONTROL_ROOT_FILE_BYTES];
+	ControlRootImage root;
+	ControlFileData candidate;
+	ClusterWalStartupImage op = v3_startup_checkpoint_fixture(before, &root, &candidate), durable;
+	ClusterWalSourceRef writer;
+	ClusterControlRootResult result;
+	char path[MAXPGPATH];
+	const LOCKMODE modes[] = { ShareLock, ExclusiveLock };
+
+	if (ut_current_failed)
+		return;
+	history_stage_dirs(0);
+	UT_ASSERT_EQ(cluster_control_root_v3_startup_checkpoint(&op.claim.identity, op.operation_uuid,
+															&candidate, test_checkpoint_end, &durable),
+				 CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+	path_for(path, sizeof(path), CLUSTER_CONTROL_ROOT_REL_PATH);
+	read_all_or_abort(path, before, sizeof(before));
+	for (unsigned i = 0; i < lengthof(modes); i++) {
+		test_eor_publish_at_cf = modes[i];
+		memset(&writer, 0xa5, sizeof(writer));
+		result = cluster_control_root_v3_startup_install_writer(&durable, &writer);
+		test_eor_publish_at_cf = NoLock;
+		test_quorum_publishing = false;
+		UT_ASSERT_EQ(result, CLUSTER_CONTROL_ROOT_ADMISSION_PENDING);
+		UT_ASSERT(v2_zero(&writer, sizeof(writer)));
+		UT_ASSERT_EQ(test_actual_cf, NoLock);
+		UT_ASSERT_EQ(test_walr_begin_calls, test_walr_end_calls);
+		v2_assert_primary_unchanged(before);
+	}
+	test_reserve_quorum = false;
+	result = cluster_control_root_v3_startup_install_writer(&durable, &writer);
+	test_reserve_quorum = true;
+	UT_ASSERT_EQ(result, CLUSTER_CONTROL_ROOT_STALE_TOKEN);
+	UT_ASSERT(v2_zero(&writer, sizeof(writer)));
+	v2_assert_primary_unchanged(before);
+	UT_ASSERT_EQ(cluster_control_root_v3_startup_install_writer(&durable, &writer),
+				 CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+	UT_ASSERT(cluster_control_root_identity_equal(&writer.claim.identity, &op.claim.identity));
+	test_reserve_mode = false;
 }
 
 UT_TEST(test_v3_startup_checkpoint_publishes_only_actual_new_durability)
@@ -22743,7 +22850,9 @@ main(int argc, char **argv)
 		UT_DONE();
 		return ut_failed_count ? 1 : 0;
 	}
-	UT_PLAN(449);
+	UT_PLAN(451);
+	UT_RUN(test_startup_checkpoint_retries_pending_owner_after_releasing_cf_and_walr);
+	UT_RUN(test_startup_install_retries_pending_owner_after_releasing_cf_and_walr);
 	UT_RUN(test_closed_root_waits_for_quorum_publication);
 	UT_RUN(test_checkpoint_cf_refusal_cannot_hide_staging_discard_failure);
 	UT_RUN(test_clean_restart_without_provider_keeps_collective_exit_and_actual_install);

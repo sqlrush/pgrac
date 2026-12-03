@@ -273,8 +273,15 @@ cluster_config_members_mount_status(void)
 	ClusterR4MembershipSnapshot members;
 	ClusterConfigMembersKey key;
 	ClusterSharedConfigActive common;
-	if (!cluster_shared_config_mount_observe(&proof)
-		|| !cluster_reconfig_lmon_snapshot_r4_membership(&members)
+	bool observed = cluster_shared_config_mount_observe(&proof);
+	ClusterMountMembershipRead membership = cluster_reconfig_read_mount_membership(&members);
+
+	if (membership == CLUSTER_MOUNT_MEMBERSHIP_QUORUM_LOST)
+		return CLUSTER_CONFIG_MOUNT_QUORUM_LOST;
+	if (membership == CLUSTER_MOUNT_MEMBERSHIP_PUBLISHING
+		|| (!observed && proof.result == CLUSTER_CONFIG_MOUNT_PUBLISHING))
+		return CLUSTER_CONFIG_MOUNT_PUBLISHING;
+	if (membership != CLUSTER_MOUNT_MEMBERSHIP_READY || !observed
 		|| proof.self_incarnation != members.local_self_boot_incarnation
 		|| !make_key(&proof.key.ref, &members, &key) || memcmp(&key, &proof.key, sizeof(key)) != 0
 		|| !cluster_shared_config_common_profile(&common))

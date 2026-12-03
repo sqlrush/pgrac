@@ -128,7 +128,10 @@ static bool phase3_join_readonly_deferred = false;
 static bool
 cluster_phase_state_lock_acquire(LWLockMode mode)
 {
-	if (MyProc == NULL)
+	/* Startup can enter here with CF or WALR during a native acquisition or
+	 * release. Its lock owner retains every unconfirmed release for polling. */
+	if (MyProc == NULL || (cluster_shared_config && IsUnderPostmaster && MyBackendType == B_STARTUP
+						   && cluster_current_phase() == CLUSTER_PHASE_3_RECOVERY))
 		return LWLockConditionalAcquire(&cluster_phase_state->lwlock, mode);
 	LWLockAcquire(&cluster_phase_state->lwlock, mode);
 	return true;
@@ -266,16 +269,34 @@ cluster_authority_binding_copy(ClusterAuthorityBindingLocal *out)
 	return cluster_authority_binding_copy_internal(out, false, NULL);
 }
 
+static bool cluster_phase_retry_before(TimestampTz deadline, long slice_us);
+
 static bool
 cluster_authority_clear_matching_internal(const ClusterAuthorityBindingLocal *binding,
 										  const char *caller, bool preserve_handoff_identity,
-										  bool quorum_lost)
+										  bool quorum_lost, const TimestampTz *deadline)
 {
 	bool cleared = false;
 
 	if (cluster_phase_state == NULL || binding == NULL)
 		return false;
-	if (!cluster_phase_state_lock_acquire(LW_EXCLUSIVE))
+	if (deadline != NULL) {
+		/* Keep the denied identity across contention. A later majority cannot
+		 * cancel its loss, and a replacement must survive the comparison below. */
+		while (!LWLockConditionalAcquire(&cluster_phase_state->lwlock, LW_EXCLUSIVE)) {
+			if (IsUnderPostmaster) {
+				CHECK_FOR_INTERRUPTS();
+				if (!PostmasterIsAlive())
+					proc_exit(1);
+			}
+			if (!cluster_phase_retry_before(*deadline, 1000L))
+				ereport(FATAL,
+						(errcode(ERRCODE_CLUSTER_CONTROLFILE_AUTHORITY_UNAVAILABLE),
+						 errmsg("could not retire denied startup authority before the phase deadline"),
+						 errdetail("Authority retirement was waiting for the phase-state lock (%s).",
+								   caller)));
+		}
+	} else if (!cluster_phase_state_lock_acquire(LW_EXCLUSIVE))
 		return false;
 	if (pg_atomic_read_u32(&cluster_phase_state->authority_managed) != 0
 		&& (ClusterAuthorityReadiness)pg_atomic_read_u32(&cluster_phase_state->authority_readiness)
@@ -338,17 +359,11 @@ cluster_authority_clear_matching_internal(const ClusterAuthorityBindingLocal *bi
 }
 
 static bool
-cluster_authority_clear_matching(const ClusterAuthorityBindingLocal *binding, const char *caller)
-{
-	return cluster_authority_clear_matching_internal(binding, caller, false, false);
-}
-
-static bool
 cluster_authority_clear_matching_quorum(const ClusterAuthorityBindingLocal *binding,
 										const char *caller, ClusterAuthorityQuorumState quorum)
 {
 	return cluster_authority_clear_matching_internal(binding, caller, false,
-													 quorum == CLUSTER_AUTHORITY_QUORUM_LOST);
+													 quorum == CLUSTER_AUTHORITY_QUORUM_LOST, NULL);
 }
 
 /* The exact pivot clears authority readiness and every authority-bearing
@@ -359,7 +374,7 @@ static bool
 cluster_authority_clear_matching_for_handoff(const ClusterAuthorityBindingLocal *binding)
 {
 	return cluster_authority_clear_matching_internal(binding, "phase3_join_readonly_pivot", true,
-													 false);
+													 false, NULL);
 }
 
 bool
@@ -519,11 +534,14 @@ cluster_serving_generation_current(const ClusterAuthorityBindingLocal *binding)
  * stale". */
 static const char *
 cluster_authority_binding_components_identity_failure(const ClusterAuthorityBindingLocal *binding,
-													  bool serving, bool require_seal,
-													  bool require_member,
-													  bool refresh_identity_only)
+													  bool serving,
+													  ClusterFormationWitnessResult *observation)
 {
 	ClusterFormationWitnessResult formation_result;
+	bool pending;
+
+	if (observation != NULL)
+		*observation = CLUSTER_FORMATION_WITNESS_CAPABILITY_UNAVAILABLE;
 
 	if (binding == NULL || binding->boot_incarnation == 0 || binding->lms_generation == 0)
 		return "BINDING_IDENTITY";
@@ -538,50 +556,31 @@ cluster_authority_binding_components_identity_failure(const ClusterAuthorityBind
 		return "ADMITTED_BOOT_CHANGED";
 	if (cluster_lms_get_lms_restart_generation() != binding->lms_generation)
 		return "LMS_GENERATION_CHANGED";
-	if (require_member && !cluster_membership_is_member(cluster_node_id))
+	if (!cluster_membership_is_member(cluster_node_id))
 		return "NOT_MEMBER";
-	if (require_seal
-		&& !cluster_grd_recovery_authority_is_current(binding->boot_incarnation,
-													  binding->lms_generation))
+	/* The classified recovery probe already owns the exact quorum sample. */
+	if (!(observation != NULL
+			  ? cluster_grd_recovery_seal_matches(binding->boot_incarnation, binding->lms_generation)
+			  : cluster_grd_recovery_authority_is_current(binding->boot_incarnation,
+														  binding->lms_generation)))
 		return "GRD_SEAL_CHANGED";
 	if (serving)
 		return cluster_serving_formation_failure(binding);
-	formation_result = cluster_formation_classification_revalidate_nowait(
-		binding->origin_thread, &binding->authority, &binding->formation);
-	if (formation_result == CLUSTER_FORMATION_WITNESS_READY
-		|| (refresh_identity_only && formation_result == CLUSTER_FORMATION_WITNESS_CACHE_EXPIRED))
+	formation_result = cluster_formation_sample_classification(
+		binding->origin_thread, &binding->authority, &binding->formation, &pending);
+	if (observation != NULL)
+		*observation = pending ? CLUSTER_FORMATION_WITNESS_PUBLISHING : formation_result;
+	if (formation_result == CLUSTER_FORMATION_WITNESS_READY)
 		return NULL;
 	return "RECOVERY_FORMATION";
 }
 
 static bool
-cluster_authority_binding_components_identity_current(const ClusterAuthorityBindingLocal *binding,
-													  bool serving, bool require_seal,
-													  bool require_member,
-													  bool refresh_identity_only)
-{
-	return cluster_authority_binding_components_identity_failure(
-			   binding, serving, require_seal, require_member, refresh_identity_only)
-		   == NULL;
-}
-
-static bool
-cluster_authority_binding_components_current_internal(const ClusterAuthorityBindingLocal *binding,
-													  bool serving, bool require_seal,
-													  bool require_member,
-													  bool refresh_identity_only)
-{
-	return cluster_authority_binding_components_identity_current(
-			   binding, serving, require_seal, require_member, refresh_identity_only)
-		   && cluster_authority_quorum_current(binding) == CLUSTER_AUTHORITY_QUORUM_CURRENT;
-}
-
-static bool
 cluster_authority_binding_components_current(const ClusterAuthorityBindingLocal *binding,
-											 bool serving)
+											bool serving)
 {
-	return cluster_authority_binding_components_current_internal(binding, serving, true, true,
-																 false);
+	return cluster_authority_binding_components_identity_failure(binding, serving, NULL) == NULL
+		   && cluster_authority_quorum_current(binding) == CLUSTER_AUTHORITY_QUORUM_CURRENT;
 }
 
 static const char *
@@ -591,8 +590,7 @@ cluster_authority_binding_external_identity_failure(const ClusterAuthorityBindin
 	ClusterStartupPhase phase = cluster_current_phase();
 	const char *failure;
 
-	failure = cluster_authority_binding_components_identity_failure(binding, serving, true, true,
-																	false);
+	failure = cluster_authority_binding_components_identity_failure(binding, serving, NULL);
 	if (failure != NULL)
 		return failure;
 	if (serving) {
@@ -1017,40 +1015,44 @@ cluster_recovery_transport_components_current(void)
 	return false;
 }
 
+/* Sample the immutable binding and its live components once. A failed read
+ * can retain the binding for its owner without authorizing a recovery call. */
+static ClusterFormationWitnessResult
+cluster_sample_recovery_binding(ClusterAuthorityBindingLocal *binding,
+								const TimestampTz *deadline)
+{
+	ClusterAuthorityQuorumState quorum;
+	ClusterFormationWitnessResult formation;
+	const char *failure;
+	bool busy;
+
+	if (!cluster_authority_binding_copy_internal(binding, deadline != NULL, &busy))
+		return busy ? CLUSTER_FORMATION_WITNESS_PUBLISHING
+					: CLUSTER_FORMATION_WITNESS_CAPABILITY_UNAVAILABLE;
+	if (binding->state != CLUSTER_AUTHORITY_RECOVERY_READY)
+		return CLUSTER_FORMATION_WITNESS_CAPABILITY_UNAVAILABLE;
+	quorum = cluster_authority_quorum_current(binding);
+	failure = cluster_authority_binding_components_identity_failure(
+		binding, false, &formation);
+	if (quorum == CLUSTER_AUTHORITY_QUORUM_LOST
+		|| (failure != NULL && formation != CLUSTER_FORMATION_WITNESS_PUBLISHING
+			&& formation != CLUSTER_FORMATION_WITNESS_CACHE_EXPIRED)) {
+		cluster_authority_clear_matching_internal(binding, "recovery_authority_stale", false,
+												  quorum == CLUSTER_AUTHORITY_QUORUM_LOST, deadline);
+		return CLUSTER_FORMATION_WITNESS_UNSTABLE;
+	}
+	if (cluster_current_phase() != CLUSTER_PHASE_3_RECOVERY || !cluster_lms_is_recovery_ready())
+		return CLUSTER_FORMATION_WITNESS_CAPABILITY_UNAVAILABLE;
+	return quorum == CLUSTER_AUTHORITY_QUORUM_PENDING ? CLUSTER_FORMATION_WITNESS_PUBLISHING
+													 : formation;
+}
+
 bool
 cluster_recovery_authority_is_current(void)
 {
 	ClusterAuthorityBindingLocal binding;
-	ClusterAuthorityQuorumState quorum;
-	bool identity_current;
-	bool current;
 
-	if (!cluster_authority_binding_copy(&binding))
-		return false;
-	if (binding.state != CLUSTER_AUTHORITY_RECOVERY_READY)
-		return false;
-	quorum = cluster_authority_quorum_current(&binding);
-	identity_current = cluster_authority_binding_external_identity_current(&binding, false);
-	current = identity_current && quorum == CLUSTER_AUTHORITY_QUORUM_CURRENT;
-	if (!current) {
-		/* AD-023 §3: only a real component loss invalidates the binding.
-		 * The recovery allowlist additionally gates on phase == PHASE_3;
-		 * once StartupXLOG advances to phase 4 the binding is the
-		 * postmaster's pending SERVING upgrade and must survive requesters
-		 * that only fail the phase gate.  Clearing on the phase gate alone
-		 * stranded phase 4 with an OFF binding that nothing re-binds
-		 * (begin() is phase-3 gated), guaranteeing the phase4
-		 * serving-publication timeout. */
-		/* Expiry grants nothing, but is not loss of the immutable generation.
-		 * Preserve only that identity so the original startup owner can obtain
-		 * a new exact witness. Real component/formation drift still clears it. */
-		if (quorum == CLUSTER_AUTHORITY_QUORUM_LOST
-			|| (!identity_current
-				&& !cluster_authority_binding_components_identity_current(&binding, false, true,
-																		  true, true)))
-			cluster_authority_clear_matching_quorum(&binding, "recovery_authority_stale", quorum);
-	}
-	return current;
+	return cluster_sample_recovery_binding(&binding, NULL) == CLUSTER_FORMATION_WITNESS_READY;
 }
 
 ClusterFormationWitnessResult
@@ -1062,19 +1064,17 @@ cluster_authority_startup_refresh_recovery(int timeout_ms)
 	ClusterFormationSnapshotV1 formation;
 	ClusterFormationWitnessResult result;
 	uint16 origin = 0;
+	TimestampTz deadline;
 
 	if (!cluster_shared_config || !IsUnderPostmaster || MyBackendType != B_STARTUP
 		|| !AmStartupProcess() || MyProc == NULL || CritSectionCount != 0
 		|| cluster_cf_held(ShareLock) || cluster_cf_held(ExclusiveLock)
-		|| cluster_current_phase() != CLUSTER_PHASE_3_RECOVERY || timeout_ms < 1
-		|| !cluster_authority_binding_copy(&binding)
-		|| binding.state != CLUSTER_AUTHORITY_RECOVERY_READY)
+		|| cluster_current_phase() != CLUSTER_PHASE_3_RECOVERY || timeout_ms < 0)
 		return CLUSTER_FORMATION_WITNESS_CAPABILITY_UNAVAILABLE;
-	if (cluster_recovery_authority_is_current())
-		return CLUSTER_FORMATION_WITNESS_READY;
-	if (!cluster_authority_binding_components_current_internal(&binding, false, true, true, true)
-		|| !cluster_lms_is_recovery_ready())
-		return CLUSTER_FORMATION_WITNESS_CAPABILITY_UNAVAILABLE;
+	deadline = cluster_phase_recovery_read_deadline();
+	result = cluster_sample_recovery_binding(&binding, &deadline);
+	if (timeout_ms == 0 || result != CLUSTER_FORMATION_WITNESS_CACHE_EXPIRED)
+		return result;
 
 	/* No phase/CF lock spans this real majority read. It renews evidence for
 	 * this same boot, never creates formation or swaps a stale binding. */
@@ -1094,11 +1094,12 @@ cluster_authority_startup_refresh_recovery(int timeout_ms)
 				 || memcmp(&binding.formation, &formation, sizeof(formation)) != 0)
 			result = CLUSTER_FORMATION_WITNESS_UNSTABLE;
 		if (result != CLUSTER_FORMATION_WITNESS_READY)
-			cluster_authority_clear_matching(&binding, "startup_refresh_changed");
+			cluster_authority_clear_matching_internal(&binding, "startup_refresh_changed", false, false,
+													  &deadline);
 	}
 	cluster_formation_witness_destroy(&witness);
-	if (result == CLUSTER_FORMATION_WITNESS_READY && !cluster_recovery_authority_is_current())
-		result = CLUSTER_FORMATION_WITNESS_UNSTABLE;
+	if (result == CLUSTER_FORMATION_WITNESS_READY)
+		result = cluster_sample_recovery_binding(&binding, &deadline);
 	return result;
 }
 
@@ -1128,7 +1129,7 @@ cluster_configuration_read_transport_is_current(const ClusterResId *resid, LOCKM
 }
 
 static bool
-cluster_authority_publish_serving(bool *pending)
+cluster_authority_publish_serving(bool *pending, const TimestampTz *deadline)
 {
 	ClusterAuthorityBindingLocal binding;
 	ClusterAuthorityQuorumState quorum;
@@ -1148,7 +1149,7 @@ cluster_authority_publish_serving(bool *pending)
 	bool valid;
 
 	*pending = false;
-	if (!cluster_authority_binding_copy_internal(&binding, MyProc == NULL, pending)
+	if (!cluster_authority_binding_copy_internal(&binding, true, pending)
 		|| binding.state != CLUSTER_AUTHORITY_RECOVERY_READY
 		|| cluster_current_phase() != CLUSTER_PHASE_4_NORMAL)
 		return false;
@@ -1156,9 +1157,17 @@ cluster_authority_publish_serving(bool *pending)
 	 * Missing evidence waits without destroying the valid recovery binding.
 	 * This is initial admission only; an online pending value never evicts
 	 * an already serving instance. */
-	if (cluster_shared_config
-		&& cluster_config_members_mount_status() != CLUSTER_CONFIG_MOUNT_MATCH)
-		return false;
+	if (cluster_shared_config) {
+		ClusterConfigMountResult mount = cluster_config_members_mount_status();
+
+		if (mount != CLUSTER_CONFIG_MOUNT_MATCH) {
+			*pending = mount == CLUSTER_CONFIG_MOUNT_PUBLISHING;
+			if (mount == CLUSTER_CONFIG_MOUNT_QUORUM_LOST)
+				cluster_authority_clear_matching_internal(&binding, "publish_serving_mount_loss",
+														  false, true, deadline);
+			return false;
+		}
+	}
 	/* Validate every generation component while service is still unpublished. */
 	cssd_ready = cluster_cssd_get_status() == CLUSTER_CSSD_READY;
 	qvotec_ready = cluster_qvotec_get_status() == CLUSTER_QVOTEC_READY;
@@ -1197,7 +1206,8 @@ cluster_authority_publish_serving(bool *pending)
 					   (unsigned long long)admitted_incarnation, (unsigned long long)lms_generation,
 					   (unsigned long long)binding.lms_generation, lms_ready, (int)formation_result,
 					   grd_current)));
-		cluster_authority_clear_matching_quorum(&binding, "publish_serving_stale", quorum);
+		cluster_authority_clear_matching_internal(&binding, "publish_serving_stale", false,
+												  quorum == CLUSTER_AUTHORITY_QUORUM_LOST, deadline);
 		return false;
 	}
 	/* PGRAC: a contended final write requires a fresh complete accept pass. */
@@ -1232,7 +1242,7 @@ cluster_authority_readiness_publish_serving(void)
 {
 	bool pending;
 
-	return cluster_authority_publish_serving(&pending);
+	return cluster_authority_publish_serving(&pending, NULL);
 }
 
 /* All serving consumers share this call's DB/storage observation. Unknown
@@ -2011,7 +2021,7 @@ cluster_advance_phase(ClusterStartupPhase target)
 static int cluster_phase_timeout_for(ClusterStartupPhase phase);
 static int cluster_phase_remaining_budget_ms(TimestampTz deadline, int driver_buffer_ms);
 static bool cluster_phase4_wal_state_configured(void);
-static bool cluster_phase4_wait_for_quorum(TimestampTz deadline, const char **detail);
+static bool cluster_phase4_wait_for_quorum(TimestampTz deadline, const char **detail, bool *publication_wait);
 static int phase3_cssd_pid = 0;
 static int phase3_qvotec_pid = 0;
 static int phase3_lms_pid = 0;
@@ -2308,7 +2318,7 @@ cluster_phase3_wait_for_live_formation(TimestampTz deadline, bool allow_join_rea
  * edge).  This does not replace the binding or create a second authority.
  */
 static ClusterFormationWitnessResult
-cluster_phase4_refresh_serving_formation(int timeout_ms)
+cluster_phase4_refresh_serving_formation(int timeout_ms, bool publication_wait, TimestampTz deadline)
 {
 	ClusterAuthorityBindingLocal binding;
 	ClusterFormationWitnessV1 *witness = NULL;
@@ -2316,13 +2326,29 @@ cluster_phase4_refresh_serving_formation(int timeout_ms)
 	ClusterFormationSnapshotV1 fresh_formation;
 	ClusterFormationWitnessResult result;
 	uint16 fresh_origin_thread = 0;
+	bool pending = false;
 
-	if (timeout_ms <= 0 || !cluster_authority_binding_copy(&binding)
-		|| binding.state != CLUSTER_AUTHORITY_RECOVERY_READY
-		|| !cluster_reconfig_self_join_admitted())
-		return CLUSTER_FORMATION_WITNESS_CAPABILITY_UNAVAILABLE;
+	if (timeout_ms <= 0 || !cluster_authority_binding_copy_internal(&binding, true, &pending)
+		|| binding.state != CLUSTER_AUTHORITY_RECOVERY_READY)
+		return pending ? CLUSTER_FORMATION_WITNESS_PUBLISHING
+					   : CLUSTER_FORMATION_WITNESS_CAPABILITY_UNAVAILABLE;
 
-	result = cluster_formation_witness_build_live_wait(binding.origin_thread, timeout_ms, &witness);
+	if (cluster_shared_config) {
+		ClusterAuthorityQuorumState quorum = cluster_authority_quorum_current(&binding);
+
+		if (quorum == CLUSTER_AUTHORITY_QUORUM_LOST)
+			goto quorum_lost;
+		if (quorum == CLUSTER_AUTHORITY_QUORUM_PENDING)
+			return CLUSTER_FORMATION_WITNESS_PUBLISHING;
+	}
+	if (!cluster_reconfig_sample_self_join(&pending))
+		return pending ? CLUSTER_FORMATION_WITNESS_PUBLISHING
+					   : CLUSTER_FORMATION_WITNESS_CAPABILITY_UNAVAILABLE;
+
+	result = cluster_shared_config
+				 ? cluster_formation_witness_build_phase4_wait(binding.origin_thread, timeout_ms,
+															   publication_wait, &witness)
+				 : cluster_formation_witness_build_live_wait(binding.origin_thread, timeout_ms, &witness);
 	if (result == CLUSTER_FORMATION_WITNESS_READY) {
 		if (!cluster_formation_witness_copy_classification_v1(witness, &fresh_origin_thread,
 															  &fresh_authority, &fresh_formation))
@@ -2334,12 +2360,28 @@ cluster_phase4_refresh_serving_formation(int timeout_ms)
 														 &binding.authority.marker)
 				 || !cluster_formation_snapshot_matches_v1(&binding.formation, &fresh_formation))
 			result = CLUSTER_FORMATION_WITNESS_UNSTABLE;
-		else
-			result = cluster_formation_classification_revalidate_nowait(
-				binding.origin_thread, &binding.authority, &binding.formation);
+		else {
+			result = cluster_formation_sample_classification(
+				binding.origin_thread, &binding.authority, &binding.formation, &pending);
+			if (pending)
+				result = CLUSTER_FORMATION_WITNESS_PUBLISHING;
+		}
 	}
 	cluster_formation_witness_destroy(&witness);
+	if (cluster_shared_config) {
+		ClusterAuthorityQuorumState quorum = cluster_authority_quorum_current(&binding);
+
+		if (result == CLUSTER_FORMATION_WITNESS_QUORUM_LOST || quorum == CLUSTER_AUTHORITY_QUORUM_LOST)
+			goto quorum_lost;
+		if (result == CLUSTER_FORMATION_WITNESS_READY && quorum == CLUSTER_AUTHORITY_QUORUM_PENDING)
+			result = CLUSTER_FORMATION_WITNESS_PUBLISHING;
+	}
 	return result;
+
+quorum_lost:
+	cluster_authority_clear_matching_internal(&binding, "phase4_refresh_quorum_lost", false, true,
+											  &deadline);
+	return CLUSTER_FORMATION_WITNESS_QUORUM_LOST;
 }
 
 /* Check the join and quorum independently. A confirmed refusal wins even
@@ -2475,7 +2517,7 @@ phase_3_handler(PhaseRunFailContext *fail_ctx)
 	}
 
 	if (cluster_phase4_wal_state_configured() && cluster_conf_node_count() > 1
-		&& !cluster_phase4_wait_for_quorum(phase3_recovery_deadline, &fail_ctx->detail)) {
+		&& !cluster_phase4_wait_for_quorum(phase3_recovery_deadline, &fail_ctx->detail, NULL)) {
 		fail_ctx->errcode = ERRCODE_CLUSTER_QUORUM_LOST;
 		fail_ctx->errmsg = "cluster phase 3: QVOTEC did not establish quorum in time";
 		fail_ctx->errhint = "Restore a voting-disk majority and verify the lease-aware "
@@ -2678,7 +2720,7 @@ establish_recovery_authority:
  * phase-4 RECOVERY_READY -> SERVING_READY transition. */
 static PhaseRunResult
 cluster_phase4_establish_join_readonly_authority(TimestampTz deadline,
-												 PhaseRunFailContext *fail_ctx)
+												 PhaseRunFailContext *fail_ctx, bool *publication_wait)
 {
 	ClusterFenceAuthorityProof formation_authority;
 	ClusterFormationSnapshotV1 formation_snapshot;
@@ -2698,8 +2740,11 @@ cluster_phase4_establish_join_readonly_authority(TimestampTz deadline,
 			join = cluster_phase_join_read(false);
 		if (join == CLUSTER_QUORUM_PRESENT)
 			break;
-		if (join == CLUSTER_QUORUM_PUBLISHING && cluster_phase_retry_before(deadline, 20000L))
-			continue;
+		if (join == CLUSTER_QUORUM_PUBLISHING) {
+			*publication_wait = true;
+			if (cluster_phase_retry_before(deadline, 20000L))
+				continue;
+		}
 		fail_ctx->errcode = ERRCODE_CLUSTER_WAL_RETENTION_BLOCKED;
 		if (join == CLUSTER_QUORUM_PUBLISHING)
 			fail_ctx->detail = "Could not obtain a stable join read before the phase deadline.";
@@ -2856,12 +2901,14 @@ cluster_phase4_wal_state_configured(void)
 
 
 static bool
-cluster_phase4_wait_for_quorum(TimestampTz deadline, const char **detail)
+cluster_phase4_wait_for_quorum(TimestampTz deadline, const char **detail, bool *publication_wait)
 {
 	TimestampTz next_report = 0;
 	for (;;) {
 		ClusterQuorumRead quorum = cluster_qvotec_read_quorum();
 
+		if (quorum == CLUSTER_QUORUM_PUBLISHING && publication_wait != NULL)
+			*publication_wait = true;
 		if (quorum == CLUSTER_QUORUM_PRESENT)
 			return true;
 		if (GetCurrentTimestamp() >= next_report) {
@@ -2983,6 +3030,7 @@ phase_4_handler(PhaseRunFailContext *fail_ctx)
 	TimestampTz phase4_start;
 	TimestampTz phase4_deadline;
 	bool registry_configured;
+	bool publication_wait = false;
 
 	Assert(!IsUnderPostmaster);
 
@@ -3039,7 +3087,7 @@ phase_4_handler(PhaseRunFailContext *fail_ctx)
 	}
 
 	if (registry_configured && cluster_conf_node_count() > 1
-		&& !cluster_phase4_wait_for_quorum(phase4_deadline, &fail_ctx->detail)) {
+		&& !cluster_phase4_wait_for_quorum(phase4_deadline, &fail_ctx->detail, &publication_wait)) {
 		fail_ctx->errcode = ERRCODE_CLUSTER_QUORUM_LOST;
 		fail_ctx->errmsg = "cluster phase 4: QVOTEC quorum was lost after recovery";
 		fail_ctx->errhint = "Restore a voting-disk majority and verify the lease-aware "
@@ -3052,7 +3100,7 @@ phase_4_handler(PhaseRunFailContext *fail_ctx)
 	 * build that authority here under this same phase-4 absolute deadline;
 	 * the ordinary phase-3 path and all already-admitted boots are unchanged. */
 	if (registry_configured && phase3_join_readonly_deferred
-		&& cluster_phase4_establish_join_readonly_authority(phase4_deadline, fail_ctx)
+		&& cluster_phase4_establish_join_readonly_authority(phase4_deadline, fail_ctx, &publication_wait)
 			   == PHASE_RUN_FATAL)
 		return PHASE_RUN_FATAL;
 
@@ -3091,6 +3139,8 @@ phase_4_handler(PhaseRunFailContext *fail_ctx)
 	 * state first and re-check the exact predicate after the wait.
 	 */
 	if (registry_configured) {
+		ClusterFormationWitnessResult refresh_result = CLUSTER_FORMATION_WITNESS_CAPABILITY_UNAVAILABLE;
+
 		if (!cluster_lms_enabled) {
 			fail_ctx->errcode = ERRCODE_CLUSTER_LMS_UNAVAILABLE;
 			fail_ctx->errmsg = "cluster phase 4: LMS is disabled for a formed WAL registry";
@@ -3132,8 +3182,10 @@ phase_4_handler(PhaseRunFailContext *fail_ctx)
 		 * stripe join gate after recovery; wait for that exact admission byte
 		 * before issuing the existing LMS SERVING request. */
 		for (;;) {
-			if (cluster_reconfig_self_join_admitted())
+			bool busy;
+			if (cluster_reconfig_sample_self_join(&busy))
 				break;
+			publication_wait |= busy;
 			if (GetCurrentTimestamp() >= phase4_deadline) {
 				fail_ctx->errcode = ERRCODE_CLUSTER_LMS_UNAVAILABLE;
 				fail_ctx->errmsg = "cluster phase 4: xid stripe admission is unavailable";
@@ -3149,28 +3201,43 @@ phase_4_handler(PhaseRunFailContext *fail_ctx)
 		 * when it is the same immutable marker/formation already bound to this
 		 * recovery generation. */
 		for (;;) {
-			ClusterFormationWitnessResult refresh_result;
-			int refresh_ms = cluster_phase_remaining_budget_ms(phase4_deadline, 5000);
+			int64 remaining_us = phase4_deadline - GetCurrentTimestamp();
+			int refresh_ms = (int)Min(Max(remaining_us, 0) / 1000, 100);
 
-			if (refresh_ms > 100)
-				refresh_ms = 100;
-			refresh_result = cluster_phase4_refresh_serving_formation(refresh_ms);
-			if (refresh_result == CLUSTER_FORMATION_WITNESS_READY)
+			if (refresh_ms == 0) {
+				if (remaining_us > 0)
+					pg_usleep((long)remaining_us);
 				break;
+			}
+			refresh_result = cluster_phase4_refresh_serving_formation(refresh_ms, publication_wait,
+																	  phase4_deadline);
+			if (refresh_result == CLUSTER_FORMATION_WITNESS_PUBLISHING)
+				publication_wait = true;
+			if (refresh_result == CLUSTER_FORMATION_WITNESS_READY) {
+				if (GetCurrentTimestamp() >= phase4_deadline)
+					refresh_result = CLUSTER_FORMATION_WITNESS_PUBLISHING;
+				break;
+			}
 			if ((refresh_result != CLUSTER_FORMATION_WITNESS_OWNER_MISMATCH
 				 && refresh_result != CLUSTER_FORMATION_WITNESS_UNSTABLE
 				 && refresh_result != CLUSTER_FORMATION_WITNESS_MARKER_UNPROVEN
 				 && refresh_result != CLUSTER_FORMATION_WITNESS_IO_FAILED
-				 && refresh_result != CLUSTER_FORMATION_WITNESS_CAPABILITY_UNAVAILABLE)
-				|| GetCurrentTimestamp() >= phase4_deadline) {
+				 && refresh_result != CLUSTER_FORMATION_WITNESS_CAPABILITY_UNAVAILABLE
+				 && refresh_result != CLUSTER_FORMATION_WITNESS_PUBLISHING)
+				|| !cluster_phase_retry_before(phase4_deadline, 20000L))
+				break;
+		}
+		if (refresh_result != CLUSTER_FORMATION_WITNESS_READY) {
+			if (refresh_result == CLUSTER_FORMATION_WITNESS_PUBLISHING)
+				fail_ctx->detail = "Could not obtain a stable formation read before the phase deadline.";
+			else if (refresh_result != CLUSTER_FORMATION_WITNESS_QUORUM_LOST)
 				cluster_authority_readiness_clear();
-				fail_ctx->errcode = ERRCODE_CLUSTER_LMS_UNAVAILABLE;
-				fail_ctx->errmsg = "cluster phase 4: serving formation proof is unavailable";
-				fail_ctx->errhint = "The post-recovery durable marker and exact admitted "
-									"formation must still match the phase-3 authority binding.";
-				return PHASE_RUN_FATAL;
-			}
-			pg_usleep(20000L);
+			fail_ctx->errcode = refresh_result == CLUSTER_FORMATION_WITNESS_QUORUM_LOST
+									? ERRCODE_CLUSTER_QUORUM_LOST : ERRCODE_CLUSTER_LMS_UNAVAILABLE;
+			fail_ctx->errmsg = "cluster phase 4: serving formation proof is unavailable";
+			fail_ctx->errhint = "The post-recovery durable marker and exact admitted "
+								"formation must still match the phase-3 authority binding.";
+			return PHASE_RUN_FATAL;
 		}
 		if (!cluster_lms_request_serving()) {
 			cluster_authority_readiness_clear();
@@ -3197,7 +3264,7 @@ phase_4_handler(PhaseRunFailContext *fail_ctx)
 		for (;;) {
 			bool pending;
 
-			if (cluster_authority_publish_serving(&pending))
+			if (cluster_authority_publish_serving(&pending, &phase4_deadline))
 				break;
 			if (!cluster_phase_retry_before(phase4_deadline, 20000L)) {
 				if (!pending)
@@ -3591,32 +3658,20 @@ cluster_run_phase4_sequence(void)
 	 * closed.  Before crossing into phase 4, observe the unchanged
 	 * stripe/JOIN-WAL/JCMK owner until it admits or rejects this boot.  This
 	 * loop owns no deadline: classification/WAIT_EVIDENCE must not consume an
-	 * admission budget, and LMON remains the sole join-timeout owner. */
+	 * admission budget, and LMON remains the sole join-timeout owner.
+	 * Once admitted, phase 4 rechecks the latch under its original deadline. */
 	if (phase3_join_readonly_deferred) {
 		while (!cluster_reconfig_self_join_admitted()) {
 			ClusterMembershipState self_state = cluster_membership_get_state(cluster_node_id);
 
 			if (self_state == CLUSTER_MEMBER_REJECTED || self_state == CLUSTER_MEMBER_REMOVED)
-				break;
+				ereport(FATAL,
+						(errcode(ERRCODE_CLUSTER_JOIN_REJECTED_STALE),
+						 errmsg("cluster startup phase %s failed: JOIN_READONLY admission rejected",
+								cluster_startup_phase_to_string(phase)),
+						 errhint("The ordinary stripe/JOIN-WAL/JCMK owner reached its "
+								 "existing fail-closed terminal before phase 4.")));
 			pg_usleep(20000L);
-		}
-		for (;;) {
-			bool busy;
-			ClusterMembershipState state;
-
-			if (cluster_reconfig_sample_self_join(&busy))
-				break;
-			state = cluster_membership_get_state(cluster_node_id);
-			if (busy && state != CLUSTER_MEMBER_REJECTED && state != CLUSTER_MEMBER_REMOVED) {
-				pg_usleep(20000L);
-				continue;
-			}
-			ereport(FATAL,
-					(errcode(ERRCODE_CLUSTER_JOIN_REJECTED_STALE),
-					 errmsg("cluster startup phase %s failed: JOIN_READONLY admission rejected",
-							cluster_startup_phase_to_string(CLUSTER_PHASE_4_NORMAL)),
-					 errhint("The ordinary stripe/JOIN-WAL/JCMK owner reached its "
-							 "existing fail-closed terminal before phase 4.")));
 		}
 	}
 

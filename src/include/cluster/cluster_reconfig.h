@@ -996,6 +996,15 @@ typedef struct ClusterR4MembershipSnapshot {
 
 extern bool
 cluster_reconfig_snapshot_initial_clean_formation(ClusterInitialCleanFormationSnapshot *out);
+typedef enum ClusterMountMembershipRead {
+	CLUSTER_MOUNT_MEMBERSHIP_UNPROVEN,
+	CLUSTER_MOUNT_MEMBERSHIP_READY,
+	CLUSTER_MOUNT_MEMBERSHIP_PUBLISHING,
+	CLUSTER_MOUNT_MEMBERSHIP_QUORUM_LOST
+} ClusterMountMembershipRead;
+
+extern ClusterMountMembershipRead
+cluster_reconfig_read_mount_membership(ClusterR4MembershipSnapshot *out);
 extern bool cluster_reconfig_lmon_snapshot_r4_membership(ClusterR4MembershipSnapshot *out);
 /* Read-only terminal inquiry: only this remote MEMBER may lack freshness.
  * This is not an online liveness/admission or block-owner projection. */

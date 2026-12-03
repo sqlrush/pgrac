@@ -1029,6 +1029,8 @@ test_cluster_checkpoint_native.inc: $(top_srcdir)/src/backend/access/transam/xlo
 
 test_cluster_startup_writer_native.inc: $(top_srcdir)/src/backend/access/transam/xlog.c Makefile
 	awk '/^ClusterStartupConfigurationRequire\(/ || /^ClusterStartupWriterSelect\(/ || /^ClusterStartupCrashSeal\(/ { print "static void"; emit=1; count++ } \
+	     /^ClusterStartupReadTimeLeft\(/ { print "static int64"; emit=1 } \
+	     /^ClusterStartupReadBudget\(/ { print "static long"; emit=1 } \
 	     /^ClusterCf(ConsumerWaitSlice|RetirementPending)\(/ { print "static bool"; emit=1 } \
 	     /^ClusterStartupWriterBegin\(/ { print "static XLogRecPtr"; emit=1; count++ } \
 	     /^cluster_wal_startup_clean_input_v1\(/ { print "ClusterControlRootResult"; emit=1; count++ } \
@@ -1040,6 +1042,8 @@ test_cluster_startup_writer_native.inc: $(top_srcdir)/src/backend/access/transam
 # Join the actual CF timeout/retirement producer to the native caller boundary.
 test_cluster_startup_cf_entry.inc: $(top_srcdir)/src/backend/access/transam/xlog.c Makefile
 	awk '/^ClusterCf(ConsumerWaitSlice|RetirementPending)\(/ { print "static bool"; emit=1; consumers++ } \
+	     /^ClusterStartupReadTimeLeft\(/ { print "static int64"; emit=1 } \
+	     /^ClusterStartupReadBudget\(/ { print "static long"; emit=1 } \
 	     /^ClusterStartupWriterMayWaitForCf\(/ { print "static bool"; emit=1; guards++ } \
 	     /^ClusterStartupWriterAwaitCfRetirement\(/ { print "static void"; emit=1; waiters++ } \
 	     /^ClusterStartupWriterBegin\(/ { print "static XLogRecPtr"; emit=1; begins++ } \
@@ -4814,7 +4818,7 @@ test_cluster_serving_sample.inc: $(top_srcdir)/src/backend/cluster/cluster_qvote
 	awk '/^typedef struct ClusterQvotecShmem / { emit=1 } \
 	     /^static ClusterQvotecShmem \*QvotecShmem =/ || /^static volatile sig_atomic_t cluster_writes_frozen =/ { print } \
 	     /^qvotec_admission_denied\(/ || /^qvotec_storage_admission_denied\(/ || /^qvotec_admission_sample\(/ || /^qvotec_check_admission_once\(/ { print "static bool"; emit=1; n++ } \
-	     /^cluster_qvotec_read_quorum\(/ { print "ClusterQuorumRead"; emit=1 } \
+	     /^cluster_qvotec_read_quorum(_sample)?\(/ { print "ClusterQuorumRead"; emit=1 } \
 	     /^cluster_qvotec_check_admission\(/ || /^cluster_qvotec_in_quorum\(/ { n++; if (n > 6) exit 0; print "bool"; emit=1 } \
 	     emit { print } /^}/ { emit=0 } END { if (n != 7) exit 1 }' $< > $@.tmp
 	awk '/^cluster_replacement_episode_is_empty\(/ { print "bool"; emit=1; n++ } \
@@ -5302,19 +5306,20 @@ test_cluster_qvotec_baseline.inc: $(top_srcdir)/src/backend/cluster/cluster_qvot
 	mv $@.tmp $@
 
 test_cluster_reconfig: test_cluster_reconfig.c unit_test.h test_cluster_qvotec_baseline.inc \
+		$(top_srcdir)/src/backend/cluster/cluster_config_members.c \
 		$(CLUSTER_VERSION_O) $(CLUSTER_RECONFIG_O) $(CLUSTER_EPOCH_O) \
 		$(CLUSTER_EPOCH_BALLOT_O) \
 		$(CLUSTER_TOUCHED_PEERS_O) $(CLUSTER_MEMBERSHIP_O) \
 		$(CLUSTER_REPLACEMENT_EPISODE_O) $(CLUSTER_REPLACEMENT_WIRE_O) \
 		$(CLUSTER_FORMATION_MARKER_O)
-	$(CC) $(CFLAGS) $(CPPFLAGS) $< \
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
 		$(CLUSTER_VERSION_O) $(CLUSTER_RECONFIG_O) $(CLUSTER_EPOCH_O) \
 		$(CLUSTER_EPOCH_BALLOT_O) \
 		$(CLUSTER_TOUCHED_PEERS_O) $(CLUSTER_MEMBERSHIP_O) \
 		$(CLUSTER_REPLACEMENT_EPISODE_O) $(CLUSTER_REPLACEMENT_WIRE_O) \
 		$(CLUSTER_FORMATION_MARKER_O) \
 		$(top_builddir)/src/common/libpgcommon_srv.a \
-		$(CLUSTER_UNIT_PORT_LIBS) -o $@
+		$(CLUSTER_UNIT_PORT_LIBS) $(R4_RUNTIME_VIS_TEST_DEAD_STRIP) -o $@
 
 # spec-2.6 Sprint A Step 2 D3: cluster_voting_disk_io.o standalone test.
 # Real syscalls (open / pread / pwrite / fdatasync) on a temp file —

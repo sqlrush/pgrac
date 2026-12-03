@@ -1749,22 +1749,30 @@ pending_or_unknown:
 }
 
 ClusterQuorumRead
-cluster_qvotec_read_quorum(void)
+cluster_qvotec_read_quorum_sample(ClusterQvotecAdmissionCheck *out)
 {
-	ClusterQvotecAdmissionCheck check;
-
-	if (!cluster_shared_config)
+	if (!cluster_shared_config) {
+		memset(out, 0, sizeof(*out));
 		return cluster_qvotec_in_quorum() ? CLUSTER_QUORUM_PRESENT : CLUSTER_QUORUM_ABSENT;
-	if (cluster_qvotec_check_admission(&check)) {
+	}
+	if (cluster_qvotec_check_admission(out)) {
 		/* The exhausted sequence is sticky until shmem reinitialization.
 		 * No further publication can complete it. */
-		if (!check.continuity_valid
+		if (!out->continuity_valid
 			&& pg_atomic_read_u64(&QvotecShmem->admission_sequence) == UINT64_MAX)
 			return CLUSTER_QUORUM_ABSENT;
 		return CLUSTER_QUORUM_PRESENT;
 	}
-	return cluster_qvotec_admission_publishing(&check) ? CLUSTER_QUORUM_PUBLISHING
-													   : CLUSTER_QUORUM_ABSENT;
+	return cluster_qvotec_admission_publishing(out) ? CLUSTER_QUORUM_PUBLISHING
+												   : CLUSTER_QUORUM_ABSENT;
+}
+
+ClusterQuorumRead
+cluster_qvotec_read_quorum(void)
+{
+	ClusterQvotecAdmissionCheck check;
+
+	return cluster_qvotec_read_quorum_sample(&check);
 }
 
 bool

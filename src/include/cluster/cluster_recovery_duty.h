@@ -59,7 +59,9 @@ typedef enum ClusterFormationWitnessResult {
 	CLUSTER_FORMATION_WITNESS_IO_FAILED = 8,
 	CLUSTER_FORMATION_WITNESS_CORRUPT = 9,
 	/* No permission. The immutable identity may be retained for a fresh read. */
-	CLUSTER_FORMATION_WITNESS_CACHE_EXPIRED = 10
+	CLUSTER_FORMATION_WITNESS_CACHE_EXPIRED = 10,
+	CLUSTER_FORMATION_WITNESS_PUBLISHING = 11,
+	CLUSTER_FORMATION_WITNESS_QUORUM_LOST = 12
 } ClusterFormationWitnessResult;
 
 /* Process-local last builder sample only. It grants no formation, membership,
@@ -193,6 +195,12 @@ cluster_formation_witness_build_wait(uint16 origin_thread, bool opening_new_duty
 extern ClusterFormationWitnessResult
 cluster_formation_witness_build_live_wait(uint16 origin_thread, int timeout_ms,
 										  ClusterFormationWitnessV1 **out);
+extern ClusterFormationWitnessResult cluster_formation_witness_build_phase4_wait(
+	uint16 origin_thread, int timeout_ms, bool publication_wait, ClusterFormationWitnessV1 **out);
+extern ClusterFormationWitnessResult cluster_reconfig_sample_phase4_formation(
+	uint16 origin_thread, ClusterFormationSnapshotV1 *out);
+extern ClusterFormationWitnessResult
+cluster_reconfig_sample_phase4_fence(ClusterFenceAuthorityProof *out);
 extern ClusterFormationWitnessResult
 cluster_formation_witness_build_recovery_control_wait(uint16 origin_thread, int timeout_ms,
 													  ClusterFormationWitnessV1 **out);

@@ -3881,6 +3881,14 @@ cluster_wal_thread_id(void)
 }
 
 ClusterFormationWitnessResult
+cluster_formation_witness_build_phase4_wait(uint16 origin_thread, int timeout_ms,
+										   bool publication_wait pg_attribute_unused(),
+										   ClusterFormationWitnessV1 **out)
+{
+	return cluster_formation_witness_build_live_wait(origin_thread, timeout_ms, out);
+}
+
+ClusterFormationWitnessResult
 cluster_formation_witness_build_live_wait(uint16 origin_thread pg_attribute_unused(),
 										  int timeout_ms pg_attribute_unused(),
 										  ClusterFormationWitnessV1 **out)

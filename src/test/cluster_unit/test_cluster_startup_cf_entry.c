@@ -173,9 +173,16 @@ cluster_checkpoint_wait_budget_remaining_us(uint64 started pg_attribute_unused()
 	UT_ASSERT(false);
 	return 0;
 }
-static void
-ClusterStartupConfigurationRequire(void)
+TimestampTz
+cluster_phase_recovery_read_deadline(void)
 {
+	UT_ASSERT(false); /* These cases never observe a publishing owner. */
+	return 0;
+}
+static void
+ClusterStartupConfigurationRequire(TimestampTz *read_deadline)
+{
+	UT_ASSERT(*read_deadline == DT_NOEND);
 	UT_ASSERT(!cluster_cf_held(ShareLock) && !cluster_cf_held(ExclusiveLock));
 	++entry_config_calls;
 	if (!entry_authority)

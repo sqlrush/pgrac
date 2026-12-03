@@ -392,6 +392,7 @@ proc_exit(int code)
 	_exit(10 + code);
 }
 static bool phase_exclusive_busy;
+static bool phase_shared_busy;
 static int phase_binding_drift;
 
 static void
@@ -442,7 +443,7 @@ bool
 LWLockConditionalAcquire(LWLock *lock pg_attribute_unused(), LWLockMode mode pg_attribute_unused())
 {
 	phase_lwlock_conditional_calls++;
-	if (mode == LW_EXCLUSIVE && phase_exclusive_busy)
+	if ((mode == LW_EXCLUSIVE && phase_exclusive_busy) || (mode == LW_SHARED && phase_shared_busy))
 		return false;
 	phase_before_exclusive(mode);
 	if (phase_lwlock_conditional_result)
@@ -566,6 +567,7 @@ static uint64 phase_test_last_admitted_incarnation = 11;
 static bool phase_test_membership_member = true;
 static ClusterMembershipState phase_test_nonmember_state = CLUSTER_MEMBER_JOINING;
 static bool phase_test_self_join_admitted = false;
+static unsigned phase_test_join_busy_reads;
 static uint64 phase_test_episode_epoch = 0;
 static bool phase_test_join_remaster = false;
 bool cluster_shared_config = false;
@@ -734,6 +736,7 @@ cluster_qvotec_in_quorum(void)
 }
 
 static int phase_quorum_busy_reads;
+static bool phase_admission_publishing;
 
 ClusterQuorumRead
 cluster_qvotec_read_quorum(void)
@@ -751,6 +754,11 @@ cluster_qvotec_check_admission(ClusterQvotecAdmissionCheck *out)
 	bool allowed = cluster_qvotec_in_quorum();
 
 	memset(out, 0, sizeof(*out));
+	if (allowed && phase_admission_publishing) {
+		out->result = CLUSTER_QVOTEC_ADMISSION_ALLOWED;
+		out->continuity_pending = true;
+		return false;
+	}
 	out->result = allowed ? CLUSTER_QVOTEC_ADMISSION_ALLOWED : CLUSTER_QVOTEC_ADMISSION_DB_STATE;
 	if (allowed) {
 		out->continuity.quorum_generation = 1;
@@ -801,6 +809,25 @@ cluster_formation_witness_build_live_wait(uint16 origin_thread pg_attribute_unus
 			   ? (ClusterFormationWitnessV1 *)(uintptr_t)1
 			   : NULL;
 	return phase_test_formation_result;
+}
+
+static int phase_live_shared_reads;
+static int phase_live_publication_reads;
+static bool phase_live_publish_then_lose;
+
+ClusterFormationWitnessResult
+cluster_formation_witness_build_phase4_wait(uint16 origin, int timeout_ms, bool publication_wait,
+											ClusterFormationWitnessV1 **out)
+{
+	phase_live_shared_reads++;
+	if (publication_wait)
+		phase_live_publication_reads++;
+	if (phase_live_publish_then_lose) {
+		phase4_test_in_quorum = false;
+		*out = NULL;
+		return CLUSTER_FORMATION_WITNESS_PUBLISHING;
+	}
+	return cluster_formation_witness_build_live_wait(origin, timeout_ms, out);
 }
 
 ClusterFormationWitnessResult
@@ -968,16 +995,16 @@ cluster_grd_recovery_authority_barrier_wait(
 }
 
 bool
-cluster_grd_recovery_authority_is_current(uint64 boot_incarnation, uint64 lms_generation)
+cluster_grd_recovery_seal_matches(uint64 boot_incarnation, uint64 lms_generation)
 {
 	return phase_test_grd_authority_ok && boot_incarnation == 11
 		   && lms_generation == phase_test_lms_generation;
 }
 
 bool
-cluster_grd_recovery_seal_matches(uint64 boot, uint64 generation)
+cluster_grd_recovery_authority_is_current(uint64 boot, uint64 generation)
 {
-	return cluster_grd_recovery_authority_is_current(boot, generation);
+	return !phase_admission_publishing && cluster_grd_recovery_seal_matches(boot, generation);
 }
 
 bool
@@ -1057,6 +1084,11 @@ cluster_reconfig_self_join_admitted(void)
 bool
 cluster_reconfig_sample_self_join(bool *busy)
 {
+	if (phase_test_join_busy_reads > 0) {
+		phase_test_join_busy_reads--;
+		*busy = true;
+		return false;
+	}
 	*busy = false;
 	return cluster_reconfig_self_join_admitted();
 }
@@ -1252,6 +1284,7 @@ reset_phase_service_fixture(bool formed_registry)
 	phase_test_formation_unavailable_attempts = 0;
 	phase_marker_busy_reads = 0;
 	phase_quorum_busy_reads = 0;
+	phase_admission_publishing = false;
 	phase_stable_read_detail = false;
 	phase_busy_at_serving = false;
 	phase_test_formation_unavailable_advance_us = 0;
@@ -1281,6 +1314,7 @@ reset_phase_service_fixture(bool formed_registry)
 	phase_test_membership_member = true;
 	phase_test_nonmember_state = CLUSTER_MEMBER_JOINING;
 	phase_test_self_join_admitted = true;
+	phase_test_join_busy_reads = 0;
 	cluster_shared_config = false;
 	phase_test_control_acquire_ready = false;
 	phase_test_hw_worker = false;
@@ -2339,6 +2373,154 @@ UT_TEST(test_phase3_waits_for_publishing_marker)
 	UT_ASSERT_EQ(cluster_authority_readiness_get(), CLUSTER_AUTHORITY_RECOVERY_READY);
 }
 
+UT_TEST(test_recovery_formation_publication_retains_matching_binding)
+{
+	reset_phase_service_fixture(true);
+	cluster_shared_config = true;
+	cluster_run_startup_sequence();
+	phase_marker_busy_reads = 2;
+	UT_ASSERT(!cluster_recovery_authority_is_current());
+	UT_ASSERT_EQ(cluster_authority_readiness_get(), CLUSTER_AUTHORITY_RECOVERY_READY);
+	phase_marker_busy_reads = 0;
+	UT_ASSERT(cluster_recovery_authority_is_current());
+
+	/* A stable contradiction still invalidates the exact recovery owner. */
+	phase_test_classification_current = false;
+	UT_ASSERT(!cluster_recovery_authority_is_current());
+	UT_ASSERT_EQ(cluster_authority_readiness_get(), CLUSTER_AUTHORITY_OFF);
+}
+
+UT_TEST(test_startup_configuration_probe_distinguishes_publication_from_loss)
+{
+	static PGPROC startup_proc;
+
+	reset_phase_service_fixture(true);
+	cluster_shared_config = true;
+	cluster_run_startup_sequence();
+	IsUnderPostmaster = true;
+	MyBackendType = B_STARTUP;
+	MyAuxProcType = StartupProcess;
+	MyProc = &startup_proc;
+	phase_lwlock_blocking_calls = 0;
+	phase_lwlock_conditional_result = false;
+	UT_ASSERT_EQ(cluster_authority_startup_refresh_recovery(0), CLUSTER_FORMATION_WITNESS_PUBLISHING);
+	UT_ASSERT_EQ(phase_lwlock_blocking_calls, 0);
+	UT_ASSERT_EQ(cluster_authority_readiness_get(), CLUSTER_AUTHORITY_RECOVERY_READY);
+	phase_lwlock_conditional_result = true;
+	phase_admission_publishing = true;
+	UT_ASSERT_EQ(cluster_authority_startup_refresh_recovery(0), CLUSTER_FORMATION_WITNESS_PUBLISHING);
+	UT_ASSERT_EQ(cluster_authority_readiness_get(), CLUSTER_AUTHORITY_RECOVERY_READY);
+	phase_admission_publishing = false;
+	phase_marker_busy_reads = 1;
+	UT_ASSERT_EQ(cluster_authority_startup_refresh_recovery(0), CLUSTER_FORMATION_WITNESS_PUBLISHING);
+	UT_ASSERT_EQ(cluster_authority_readiness_get(), CLUSTER_AUTHORITY_RECOVERY_READY);
+	UT_ASSERT_EQ(cluster_authority_startup_refresh_recovery(0), CLUSTER_FORMATION_WITNESS_READY);
+	phase_test_fence_cache_expired = true;
+	UT_ASSERT_EQ(cluster_authority_startup_refresh_recovery(0), CLUSTER_FORMATION_WITNESS_CACHE_EXPIRED);
+	phase4_test_in_quorum = false;
+	UT_ASSERT_NE(cluster_authority_startup_refresh_recovery(0), CLUSTER_FORMATION_WITNESS_PUBLISHING);
+	UT_ASSERT_EQ(cluster_authority_readiness_get(), CLUSTER_AUTHORITY_OFF);
+	MyProc = NULL;
+	IsUnderPostmaster = false;
+	reset_phase_service_fixture(true);
+}
+
+static void
+phase_restore_quorum_and_unlock(void)
+{
+	UT_ASSERT_EQ(phase_lwlock_depth, 0);
+	phase4_test_in_quorum = true;
+	phase_exclusive_busy = false;
+	phase_sleep_hook = NULL;
+}
+
+UT_TEST(test_startup_retires_original_denial_after_phase_lock_contention)
+{
+	static PGPROC startup_proc;
+	volatile bool fatal = false;
+	TimestampTz deadline;
+
+	for (int fault = 0; fault < 3; fault++) {
+		reset_phase_service_fixture(true);
+		cluster_shared_config = true;
+		cluster_run_startup_sequence();
+		IsUnderPostmaster = true;
+		MyBackendType = B_STARTUP;
+		MyAuxProcType = StartupProcess;
+		MyProc = &startup_proc;
+		deadline = cluster_phase_recovery_read_deadline();
+		phase_lwlock_blocking_calls = 0;
+		phase_exclusive_busy = true;
+		phase4_test_in_quorum = false;
+		if (fault < 2) {
+			phase_sleep_hook = phase_restore_quorum_and_unlock;
+			phase_binding_drift = fault == 1 ? 2 : 0;
+			UT_ASSERT_EQ(cluster_authority_startup_refresh_recovery(0), CLUSTER_FORMATION_WITNESS_UNSTABLE);
+			UT_ASSERT(phase_sleep_hook == NULL);
+			if (fault == 0) {
+				UT_ASSERT_EQ(cluster_authority_readiness_get(), CLUSTER_AUTHORITY_OFF);
+				UT_ASSERT_EQ(phase_fixture_state->authority_quorum_generation, UINT64_MAX);
+			} else {
+				UT_ASSERT_EQ(cluster_authority_readiness_get(), CLUSTER_AUTHORITY_RECOVERY_READY);
+				UT_ASSERT_NE(phase_fixture_state->authority_quorum_generation, UINT64_MAX);
+			}
+		} else {
+			phase4_test_now = deadline - 1000;
+			phase4_capture_fatal = true;
+			if (setjmp(phase4_fatal_jump) == 0)
+				(void)cluster_authority_startup_refresh_recovery(0);
+			else
+				fatal = true;
+			phase4_capture_fatal = false;
+			UT_ASSERT(fatal);
+			UT_ASSERT_EQ(phase4_test_now, deadline);
+			UT_ASSERT_EQ(cluster_authority_readiness_get(), CLUSTER_AUTHORITY_RECOVERY_READY);
+		}
+		UT_ASSERT_EQ(phase_lwlock_blocking_calls, 0);
+		phase_exclusive_busy = false;
+		phase_binding_drift = 0;
+		phase_sleep_hook = NULL;
+		MyProc = NULL;
+		IsUnderPostmaster = false;
+	}
+	reset_phase_service_fixture(true);
+}
+
+UT_TEST(test_admitted_join_lock_wait_uses_phase4_budget)
+{
+	volatile bool fatal = false;
+	int saved_timeout = cluster_phase4_timeout;
+	TimestampTz admitted_at;
+
+	reset_phase_service_fixture(true);
+	cluster_allow_single_node = false;
+	cluster_voting_disks = "disk1,disk2,disk3";
+	phase_test_cf_peer_verified = true;
+	phase_test_membership_member = false;
+	phase_test_self_join_admitted = false;
+	phase_test_epoch0_late_founder_evidence = true;
+	cluster_run_startup_sequence();
+
+	phase_test_membership_member = true;
+	phase_test_self_join_admitted = true;
+	/* More 20ms lock misses than fit in the original one-second budget. */
+	phase_test_join_busy_reads = 60;
+	cluster_phase4_timeout = 1;
+	admitted_at = phase4_test_now;
+	phase4_capture_fatal = true;
+	if (setjmp(phase4_fatal_jump) == 0)
+		cluster_run_phase4_sequence();
+	else
+		fatal = true;
+	phase4_capture_fatal = false;
+	cluster_phase4_timeout = saved_timeout;
+	UT_ASSERT(fatal && phase_stable_read_detail);
+	UT_ASSERT_EQ(phase4_test_now - admitted_at, USECS_PER_SEC);
+	UT_ASSERT(phase_test_join_busy_reads > 0);
+	UT_ASSERT_EQ(cluster_authority_readiness_get(), CLUSTER_AUTHORITY_OFF);
+	UT_ASSERT_EQ(phase_test_lms_start_calls, 0);
+}
+
 UT_TEST(test_join_readonly_retries_publication_without_restarting_children)
 {
 	reset_phase_service_fixture(true);
@@ -2426,6 +2608,108 @@ UT_TEST(test_serving_keeps_binding_during_marker_publication)
 	UT_ASSERT_EQ(cluster_authority_readiness_get(), CLUSTER_AUTHORITY_RECOVERY_READY);
 	UT_ASSERT(cluster_authority_readiness_publish_serving());
 	UT_ASSERT_EQ(cluster_authority_readiness_get(), CLUSTER_AUTHORITY_SERVING_READY);
+}
+
+UT_TEST(test_phase4_refresh_uses_owned_published_witness_and_retires_new_loss)
+{
+	volatile bool fatal = false;
+	int saved = cluster_phase4_timeout;
+	TimestampTz started;
+
+	for (int loss = 0; loss < 2; loss++) {
+		reset_phase_service_fixture(true);
+		cluster_shared_config = true;
+		test_mount_result = CLUSTER_CONFIG_MOUNT_MATCH;
+		cluster_run_startup_sequence();
+		phase_quorum_busy_reads = 1;
+		phase_live_shared_reads = phase_live_publication_reads = 0;
+		phase_live_publish_then_lose = loss != 0;
+		cluster_phase4_timeout = 1;
+		started = phase4_test_now;
+		phase4_capture_fatal = true;
+		if (setjmp(phase4_fatal_jump) == 0)
+			cluster_run_phase4_sequence();
+		else
+			fatal = true;
+		phase4_capture_fatal = false;
+		UT_ASSERT_EQ(phase_live_shared_reads, 1);
+		UT_ASSERT_EQ(phase_live_publication_reads, 1);
+		UT_ASSERT_EQ(fatal, loss != 0);
+		if (loss) {
+			UT_ASSERT_EQ(phase4_test_now - started, 100000);
+			UT_ASSERT_EQ(cluster_authority_readiness_get(), CLUSTER_AUTHORITY_OFF);
+			UT_ASSERT_EQ(phase_fixture_state->authority_quorum_generation, UINT64_MAX);
+		} else
+			UT_ASSERT_EQ(cluster_authority_readiness_get(), CLUSTER_AUTHORITY_SERVING_READY);
+	}
+	phase_live_publish_then_lose = false;
+	cluster_phase4_timeout = saved;
+	reset_phase_service_fixture(true);
+}
+
+UT_TEST(test_phase4_formation_lock_deadline_keeps_recovery_binding)
+{
+	volatile bool fatal = false;
+	int saved = cluster_phase4_timeout;
+	TimestampTz started;
+
+	reset_phase_service_fixture(true);
+	cluster_shared_config = true;
+	cluster_run_startup_sequence();
+	started = phase4_test_now;
+	phase_shared_busy = true;
+	cluster_phase4_timeout = 1;
+	phase4_capture_fatal = true;
+	if (setjmp(phase4_fatal_jump) == 0)
+		cluster_run_phase4_sequence();
+	else
+		fatal = true;
+	phase4_capture_fatal = false;
+	cluster_phase4_timeout = saved;
+	phase_shared_busy = false;
+	UT_ASSERT(fatal && phase_stable_read_detail);
+	UT_ASSERT_EQ(phase4_test_now - started, USECS_PER_SEC);
+	UT_ASSERT_EQ(cluster_authority_readiness_get(), CLUSTER_AUTHORITY_RECOVERY_READY);
+}
+
+UT_TEST(test_shared_mount_publication_deadline_keeps_recovery_binding)
+{
+	volatile bool fatal = false;
+	int saved = cluster_phase4_timeout;
+	TimestampTz started;
+
+	reset_phase_service_fixture(true);
+	cluster_shared_config = true;
+	cluster_run_startup_sequence();
+	started = phase4_test_now;
+	test_mount_result = CLUSTER_CONFIG_MOUNT_PUBLISHING;
+	cluster_phase4_timeout = 1;
+	phase4_capture_fatal = true;
+	if (setjmp(phase4_fatal_jump) == 0)
+		cluster_run_phase4_sequence();
+	else
+		fatal = true;
+	phase4_capture_fatal = false;
+	cluster_phase4_timeout = saved;
+	UT_ASSERT(fatal && phase_stable_read_detail);
+	UT_ASSERT_EQ(phase4_test_now - started, USECS_PER_SEC);
+	UT_ASSERT_EQ(cluster_authority_readiness_get(), CLUSTER_AUTHORITY_RECOVERY_READY);
+}
+
+UT_TEST(test_shared_mount_quorum_loss_clears_matching_binding_on_this_attempt)
+{
+	reset_phase_service_fixture(true);
+	cluster_shared_config = true;
+	cluster_run_startup_sequence();
+	cluster_advance_phase(CLUSTER_PHASE_4_NORMAL);
+	test_mount_result = CLUSTER_CONFIG_MOUNT_PUBLISHING;
+	UT_ASSERT(!cluster_authority_readiness_publish_serving());
+	UT_ASSERT_EQ(cluster_authority_readiness_get(), CLUSTER_AUTHORITY_RECOVERY_READY);
+	test_mount_result = CLUSTER_CONFIG_MOUNT_QUORUM_LOST;
+	UT_ASSERT(!cluster_authority_readiness_publish_serving());
+	UT_ASSERT_EQ(cluster_authority_readiness_get(), CLUSTER_AUTHORITY_OFF);
+	UT_ASSERT_EQ(phase_fixture_state->authority_quorum_generation, UINT64_MAX);
+	UT_ASSERT_EQ(phase_fixture_state->authority_storage_generation, UINT64_MAX);
 }
 
 UT_TEST(test_static_common_blocks_serving_without_destroying_recovery)
@@ -2603,6 +2887,19 @@ UT_TEST(test_native_initializer_walr_share_nowait_reaches_all_startup_gates)
 	UT_ASSERT(ges_readiness_allows_protocol_request(GES_REQ_OPCODE_RELEASE, &req.resid, NoLock,
 													cluster_serving_ready_is_current()));
 	UT_ASSERT(!cluster_serving_ready_is_current());
+	/* S1/GES can re-enter phase state while unwinding a CF/WALR owner.
+	 * No new grant or confirmed release follows from an unavailable lock. */
+	phase_test_cf_held = true;
+	phase_lwlock_conditional_result = false;
+	phase_lwlock_blocking_calls = 0;
+	UT_ASSERT(!cluster_recovery_authority_request_allowed(&req.resid, req.lockmode, true));
+	UT_ASSERT_EQ(cluster_lock_acquire_s1_entry(&req), CLUSTER_LOCK_ACQUIRE_FAIL_LMS_UNAVAILABLE);
+	UT_ASSERT(!ges_readiness_allows_local_release_origin(&req.resid, false));
+	UT_ASSERT_EQ(phase_lwlock_blocking_calls, 0);
+	UT_ASSERT_EQ(cluster_authority_readiness_get(), CLUSTER_AUTHORITY_RECOVERY_READY);
+	phase_lwlock_conditional_result = true;
+	UT_ASSERT(ges_readiness_allows_local_release_origin(&req.resid, false));
+	phase_test_cf_held = false;
 	MyProc = NULL;
 	IsUnderPostmaster = false;
 	reset_phase_service_fixture(true);
@@ -3329,8 +3626,14 @@ UT_TEST(test_nonshared_phase4_keeps_original_activation_entry)
 int
 main(void)
 {
-	UT_PLAN(71);
+	UT_PLAN(79);
+	UT_RUN(test_phase4_refresh_uses_owned_published_witness_and_retires_new_loss);
+	UT_RUN(test_phase4_formation_lock_deadline_keeps_recovery_binding);
+	UT_RUN(test_startup_retires_original_denial_after_phase_lock_contention);
 	UT_RUN(test_join_readonly_retries_publication_without_restarting_children);
+	UT_RUN(test_admitted_join_lock_wait_uses_phase4_budget);
+	UT_RUN(test_startup_configuration_probe_distinguishes_publication_from_loss);
+	UT_RUN(test_recovery_formation_publication_retains_matching_binding);
 	UT_RUN(test_serving_persistent_publication_reaches_deadline_without_clearing_binding);
 	UT_RUN(test_phase3_persistent_marker_stops_at_original_deadline);
 	UT_RUN(test_serving_rejects_proven_loss_during_marker_publication);
@@ -3357,6 +3660,8 @@ main(void)
 	UT_RUN(test_native_initializer_walr_share_nowait_reaches_all_startup_gates);
 	UT_RUN(test_native_initializer_walr_share_cannot_borrow_another_role_or_generation);
 	UT_RUN(test_expired_cache_refuses_control_without_destroying_refresh_identity);
+	UT_RUN(test_shared_mount_publication_deadline_keeps_recovery_binding);
+	UT_RUN(test_shared_mount_quorum_loss_clears_matching_binding_on_this_attempt);
 	UT_RUN(test_static_common_blocks_serving_without_destroying_recovery);
 	UT_RUN(test_phase_enum_values_frozen);
 	UT_RUN(test_phase_last_is_shutdown);

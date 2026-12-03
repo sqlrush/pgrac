@@ -14,6 +14,7 @@
 #include "cluster/cluster_wal_thread.h"
 #include "common/cryptohash.h"
 #include "common/sha2.h"
+#include "miscadmin.h"
 
 #include "../../backend/cluster/cluster_control_root_private.h"
 
@@ -32,12 +33,26 @@ UT_DEFINE_GLOBALS();
 
 /* Postmaster-only shared startup is covered by test_cluster_formation_witness. */
 bool cluster_shared_config;
+BackendType MyBackendType;
+bool IsUnderPostmaster;
 struct PGPROC *MyProc;
 bool
 cluster_reconfig_read_formation_fence_snapshot(ClusterFenceAuthorityProof *out)
 {
 	memset(out, 0, sizeof(*out));
 	return false;
+}
+
+ClusterFormationWitnessResult
+cluster_reconfig_sample_phase4_formation(uint16 origin pg_attribute_unused(),
+										ClusterFormationSnapshotV1 *out pg_attribute_unused())
+{
+	return CLUSTER_FORMATION_WITNESS_CAPABILITY_UNAVAILABLE;
+}
+ClusterFormationWitnessResult
+cluster_reconfig_sample_phase4_fence(ClusterFenceAuthorityProof *out pg_attribute_unused())
+{
+	return CLUSTER_FORMATION_WITNESS_MARKER_UNPROVEN;
 }
 
 static ClusterControlRootResult ut_root_lookup_result;

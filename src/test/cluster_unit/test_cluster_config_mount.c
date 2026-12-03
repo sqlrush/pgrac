@@ -144,6 +144,24 @@ UT_TEST(wrong_owner_or_torn_lifetime_never_publishes_match)
 	UT_ASSERT(!cluster_shared_config_mount_observe(&observed));
 }
 
+UT_TEST(mount_receipt_distinguishes_active_publication_from_missing_and_exhausted)
+{
+	ClusterConfigMountProof observed;
+
+	setup();
+	pg_atomic_write_u32(&delivery_family->lmon_pid, MyProcPid);
+	MyBackendType = B_STARTUP;
+	UT_ASSERT(!cluster_shared_config_mount_observe(&observed));
+	UT_ASSERT_EQ(observed.result, CLUSTER_CONFIG_MOUNT_UNPROVEN);
+	pg_atomic_write_u64(&delivery_family->mount_sequence, 3);
+	UT_ASSERT(!cluster_shared_config_mount_observe(&observed));
+	UT_ASSERT_EQ(observed.result, CLUSTER_CONFIG_MOUNT_PUBLISHING);
+	UT_ASSERT_EQ(observed.self_incarnation, 0);
+	pg_atomic_write_u64(&delivery_family->mount_sequence, PG_UINT64_MAX);
+	UT_ASSERT(!cluster_shared_config_mount_observe(&observed));
+	UT_ASSERT_EQ(observed.result, CLUSTER_CONFIG_MOUNT_UNPROVEN);
+}
+
 UT_TEST(new_shmem_generation_rejects_old_family_child)
 {
 	ClusterConfigMountProof expected = proof(), observed;
@@ -186,9 +204,10 @@ UT_TEST(parent_profile_is_not_an_application_census)
 int
 main(void)
 {
-	UT_PLAN(4);
+	UT_PLAN(5);
 	UT_RUN(real_fork_publication_and_reap_retire_receipt);
 	UT_RUN(wrong_owner_or_torn_lifetime_never_publishes_match);
+	UT_RUN(mount_receipt_distinguishes_active_publication_from_missing_and_exhausted);
 	UT_RUN(new_shmem_generation_rejects_old_family_child);
 	UT_RUN(parent_profile_is_not_an_application_census);
 	if (delivery_family != NULL)

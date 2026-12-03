@@ -64,6 +64,8 @@ typedef struct CfHoldState {
 	ClusterLockOwner owner; /* Stable S5/reconstruction/S6 ownership. */
 } CfHoldState;
 
+TimestampTz cluster_cf_startup_read_deadline = DT_NOEND;
+
 static CfHoldState cf_hold_x;
 static CfHoldState cf_hold_s;
 static uint64 cf_retired_x, cf_retired_s;
@@ -192,6 +194,7 @@ cf_lock(LOCKMODE mode, bool cooperative, const void *caller)
 	ClusterLockAcquireRequest *req = &slot->owner.request;
 	const ClusterGesTimeoutDetail *timeout;
 	bool resume;
+	TimestampTz now;
 
 	cf_attempt_begin(mode, cooperative, caller);
 	cf_attempt_owner(slot);
@@ -260,9 +263,20 @@ cf_lock(LOCKMODE mode, bool cooperative, const void *caller)
 	req->lockmethod_id = DEFAULT_LOCKMETHOD;
 	req->dontwait = false; /* block until granted or timeout */
 	req->sessionLock = false;
-	req->caller_local_start_ts_ms = (uint64)(GetCurrentTimestamp() / 1000);
+	now = GetCurrentTimestamp();
+	req->caller_local_start_ts_ms = (uint64)(now / 1000);
 	/* spec-5.6 Dc4b: bound the CF acquire wait and label it ClusterCfEnqueueWait. */
 	req->timeout_ms = cluster_cf_enqueue_timeout_ms;
+	if (MyBackendType == B_STARTUP && cluster_cf_startup_read_deadline != DT_NOEND) {
+		int64 remaining_ms = (cluster_cf_startup_read_deadline - now) / 1000;
+
+		/* Zero means the default GES timeout, not a zero-length attempt. */
+		if (remaining_ms < 1) {
+			cf_attempt.startup_budget_exhausted = true;
+			return false;
+		}
+		req->timeout_ms = (int)Min(req->timeout_ms, remaining_ms);
+	}
 	req->wait_event = WAIT_EVENT_CLUSTER_CF_ENQUEUE;
 
 	/* Visible cleanup responsibility precedes every possible S3/S4 mutation;

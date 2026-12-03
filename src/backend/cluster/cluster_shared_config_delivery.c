@@ -210,7 +210,7 @@ cluster_shared_config_mount_publish(const ClusterConfigMountProof *proof)
 bool
 cluster_shared_config_mount_observe(ClusterConfigMountProof *proof)
 {
-	uint64 generation, after, sequence;
+	uint64 generation, after, sequence, sequence_after;
 	uint32 pid;
 	if (proof == NULL)
 		return false;
@@ -219,19 +219,30 @@ cluster_shared_config_mount_observe(ClusterConfigMountProof *proof)
 		return false;
 	pid = pg_atomic_read_u32(&delivery_family->lmon_pid);
 	sequence = pg_atomic_read_u64(&delivery_family->mount_sequence);
-	if (pid == 0 || sequence == 0 || (sequence & 1))
+	if (pid == 0 || sequence == 0 || sequence == PG_UINT64_MAX)
 		return false;
+	if ((sequence & 1) == 0) {
+		pg_read_barrier();
+		*proof = delivery_family->mount;
+	}
 	pg_read_barrier();
-	*proof = delivery_family->mount;
-	pg_read_barrier();
+	sequence_after = pg_atomic_read_u64(&delivery_family->mount_sequence);
 	if (!delivery_current(&after) || after != generation
-		|| pg_atomic_read_u32(&delivery_family->lmon_pid) != pid
-		|| pg_atomic_read_u64(&delivery_family->mount_sequence) != sequence) {
+		|| pg_atomic_read_u32(&delivery_family->lmon_pid) != pid) {
 		memset(proof, 0, sizeof(*proof));
 		return false;
 	}
-	return proof->result == CLUSTER_CONFIG_MOUNT_MATCH
-		   || proof->result == CLUSTER_CONFIG_MOUNT_MISMATCH;
+	if ((sequence & 1) || sequence != sequence_after) {
+		memset(proof, 0, sizeof(*proof));
+		if (sequence_after != 0 && sequence_after != PG_UINT64_MAX)
+			proof->result = CLUSTER_CONFIG_MOUNT_PUBLISHING;
+		return false;
+	}
+	if (proof->result == CLUSTER_CONFIG_MOUNT_MATCH
+		|| proof->result == CLUSTER_CONFIG_MOUNT_MISMATCH)
+		return true;
+	memset(proof, 0, sizeof(*proof));
+	return false;
 }
 
 /* Static common values are captured after native startup application, before

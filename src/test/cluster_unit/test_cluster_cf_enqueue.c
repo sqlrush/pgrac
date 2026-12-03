@@ -1112,6 +1112,44 @@ UT_TEST(test_lock_timeout_and_wait_event)
 	UT_ASSERT_EQ(g_last_wait_event, (uint32)WAIT_EVENT_CLUSTER_CF_ENQUEUE);
 }
 
+UT_TEST(test_startup_publication_caps_cf_wait)
+{
+	BackendType saved_type = MyBackendType;
+	TimestampTz saved_clock = owner_clock;
+	int64 saved_step = owner_clock_step;
+	int short_budget, normal_budget, calls;
+	bool granted, expired;
+
+	MyBackendType = B_STARTUP;
+	owner_clock_step = 0;
+	g_seven_result = CLUSTER_LOCK_ACQUIRE_OK_GRANTED;
+	g_s5_result = CLUSTER_LOCK_ACQUIRE_OK_GRANTED;
+	cluster_cf_startup_read_deadline = owner_clock + 17999;
+	granted = cluster_cf_lock(ShareLock);
+	short_budget = g_last_timeout_ms;
+	if (granted)
+		cluster_cf_unlock(ShareLock);
+	owner_clock = cluster_cf_startup_read_deadline - 999;
+	calls = g_seven_count;
+	expired = cluster_cf_lock(ExclusiveLock);
+	if (expired)
+		cluster_cf_unlock(ExclusiveLock);
+	calls = g_seven_count - calls;
+	cluster_cf_startup_read_deadline = DT_NOEND;
+	(void)cluster_cf_lock(ShareLock);
+	normal_budget = g_last_timeout_ms;
+	cluster_cf_unlock(ShareLock);
+	MyBackendType = saved_type;
+	owner_clock_step = saved_step;
+	owner_clock = saved_clock;
+
+	UT_ASSERT(granted);
+	UT_ASSERT_EQ(short_budget, 17);
+	UT_ASSERT(!expired);
+	UT_ASSERT_EQ(calls, 0);
+	UT_ASSERT_EQ(normal_budget, cluster_cf_enqueue_timeout_ms);
+}
+
 UT_TEST(test_stop_cf_original_holds_and_confirmed_retirement)
 {
 	const char *reason;
@@ -1965,7 +2003,7 @@ main(void)
 	pg_atomic_init_u32(&owner_proc.cluster_grd_registered_count, 0);
 	pg_atomic_init_u64(&owner_proc.cluster_grd_redeclare_acked, 0);
 	pg_atomic_init_u64(&owner_proc.cluster_grd_redeclare_acked_epoch, 0);
-	UT_PLAN(45);
+	UT_PLAN(46);
 	UT_RUN(test_cf_resid_encode);
 	UT_RUN(test_lock_grant_then_release);
 	UT_RUN(test_held_and_write_permitted);
@@ -1982,6 +2020,7 @@ main(void)
 	UT_RUN(test_lock_s5_fail);
 	UT_RUN(test_lock_notavail);
 	UT_RUN(test_lock_timeout_and_wait_event);
+	UT_RUN(test_startup_publication_caps_cf_wait);
 	UT_RUN(test_stop_cf_original_holds_and_confirmed_retirement);
 	UT_RUN(test_stop_cf_separates_old_skip_from_post_checkpoint_permission);
 	UT_RUN(test_private_cf_is_enumerated_before_s5_and_until_release);

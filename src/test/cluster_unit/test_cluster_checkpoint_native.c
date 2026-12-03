@@ -94,7 +94,14 @@ static bool typed_wait, shutdown_on_wait, normal_stop_requested, shutdown_after_
 static unsigned wait_log_count, budget_charges, exhaust_after_charge;
 static int native_sqlstate;
 static int native_report_level;
-static char wait_detail[768];
+static char wait_detail[768], startup_error[256];
+static bool lose_recovery_on_wait, pending_recovery_on_wait;
+static int first_refresh_ms, last_refresh_ms;
+static unsigned expired_cache_waits, timed_refresh_after_publication;
+static bool initial_refresh_publishing, initial_refresh_expired;
+static unsigned writer_publishing_step;
+static bool finish_after_read_deadline, expire_in_control_lock, lose_binding_during_control_wait;
+static unsigned control_lock_busy, control_lock_tries, control_blocking_locks;
 static LOCKMODE retiring_mode;
 
 static void
@@ -187,17 +194,31 @@ cluster_cf_held_is_usable(LOCKMODE mode)
 	return cf_mode == mode;
 }
 
-/* PGRAC: readiness is diagnostic-only at this adapter boundary. */
+/* The recovery owner revokes this binding on confirmed loss. */
 ClusterAuthorityReadiness
 cluster_authority_readiness_get(void)
 {
-	return CLUSTER_AUTHORITY_RECOVERY_READY;
+	return waits && lose_recovery_on_wait ? CLUSTER_AUTHORITY_OFF : CLUSTER_AUTHORITY_RECOVERY_READY;
 }
 
 ClusterFormationWitnessResult
 cluster_authority_startup_refresh_recovery(int timeout_ms)
 {
-	UT_ASSERT_EQ(timeout_ms, 100);
+	UT_ASSERT(timeout_ms >= 0 && timeout_ms <= 100);
+	if (first_refresh_ms == -1)
+		first_refresh_ms = timeout_ms;
+	last_refresh_ms = timeout_ms;
+	if (waits && waits <= expired_cache_waits) {
+		if (timeout_ms > 0)
+			timed_refresh_after_publication++;
+		return CLUSTER_FORMATION_WITNESS_CACHE_EXPIRED;
+	}
+	if (waits && lose_recovery_on_wait)
+		return CLUSTER_FORMATION_WITNESS_CAPABILITY_UNAVAILABLE;
+	if (initial_refresh_publishing || (waits && pending_recovery_on_wait))
+		return CLUSTER_FORMATION_WITNESS_PUBLISHING;
+	if (timeout_ms == 0 && initial_refresh_expired)
+		return CLUSTER_FORMATION_WITNESS_CACHE_EXPIRED;
 	return retiring_mode == NoLock ? CLUSTER_FORMATION_WITNESS_READY
 								   : CLUSTER_FORMATION_WITNESS_UNSTABLE;
 }
@@ -222,6 +243,44 @@ static unsigned self_seal_calls;
 static ClusterControlRootResult self_seal_returns[4];
 
 static TimestampTz startup_quorum_now = 10000000;
+TimestampTz cluster_cf_startup_read_deadline = DT_NOEND;
+static TimestampTz enclosing_cf_deadline;
+static bool inspect_cf_deadline, fail_bounded_cf_call, reject_short_startup_cf;
+static unsigned bounded_cf_calls;
+
+static void
+observe_startup_cf_scope(void)
+{
+	if (!inspect_cf_deadline)
+		return;
+	if (waits == 0) {
+		UT_ASSERT_EQ(cluster_cf_startup_read_deadline, enclosing_cf_deadline);
+		return;
+	}
+	UT_ASSERT_EQ(cluster_cf_startup_read_deadline,
+				 Min(enclosing_cf_deadline, cluster_phase_recovery_read_deadline()));
+	bounded_cf_calls++;
+	if (fail_bounded_cf_call)
+		ereport(ERROR, (errmsg("fixture error inside bounded CF operation")));
+}
+
+static bool
+fixture_short_startup_cf(LOCKMODE mode)
+{
+	if (!reject_short_startup_cf || waits == 0)
+		return false;
+	startup_quorum_now = cluster_phase_recovery_read_deadline() - 500;
+	cf_attempt_begin(mode, false, NULL);
+	cf_attempt.startup_budget_exhausted = true;
+	return true;
+}
+
+static void
+finish_slow_observation(void)
+{
+	if (finish_after_read_deadline && waits > 0)
+		startup_quorum_now = 11000001;
+}
 
 TimestampTz
 cluster_phase_recovery_read_deadline(void)
@@ -233,6 +292,14 @@ TimestampTz
 GetCurrentTimestamp(void)
 {
 	return startup_quorum_now;
+}
+void
+pg_usleep(long microsec)
+{
+	UT_ASSERT(microsec > 0 && microsec < 1000);
+	UT_ASSERT_EQ(cf_mode, NoLock);
+	UT_ASSERT(!local_lock && CritSectionCount == 0);
+	startup_quorum_now += microsec;
 }
 bool
 TimestampDifferenceExceeds(TimestampTz start, TimestampTz end, int msec)
@@ -304,8 +371,15 @@ errstart_cold(int l, const char *d)
 	return errstart(l, d);
 }
 int
-errmsg(const char *f pg_attribute_unused(), ...)
+errmsg(const char *f, ...)
 {
+	if (native_report_level >= ERROR) {
+		va_list args;
+
+		va_start(args, f);
+		vsnprintf(startup_error, sizeof(startup_error), f, args);
+		va_end(args);
+	}
 	return 0;
 }
 int
@@ -355,10 +429,30 @@ bool
 LWLockAcquire(LWLock *l, LWLockMode m)
 {
 	UT_ASSERT(l == ControlFileLock && m == LW_EXCLUSIVE && cf_mode == NoLock && !local_lock);
+	control_blocking_locks++;
+	if (expire_in_control_lock || control_lock_busy > 0)
+		startup_quorum_now = 11000000;
 	local_lock = true;
 	local_updates++;
 	return true;
 }
+
+bool
+LWLockConditionalAcquire(LWLock *l, LWLockMode m)
+{
+	UT_ASSERT(l == ControlFileLock && m == LW_EXCLUSIVE && cf_mode == NoLock && !local_lock);
+	control_lock_tries++;
+	if (control_lock_busy > 0) {
+		control_lock_busy--;
+		return false;
+	}
+	local_lock = true;
+	local_updates++;
+	if (expire_in_control_lock)
+		startup_quorum_now = 11000000;
+	return true;
+}
+
 void
 LWLockRelease(LWLock *l)
 {
@@ -373,6 +467,9 @@ cluster_cf_held(LOCKMODE m)
 bool
 cluster_cf_lock(LOCKMODE m)
 {
+	observe_startup_cf_scope();
+	if (fixture_short_startup_cf(m))
+		return false;
 	UT_ASSERT(m == ShareLock && cf_mode == NoLock && !local_lock && CritSectionCount == 0);
 	UT_ASSERT_EQ(retiring_mode, NoLock);
 	if (direct_wait_slices > 0) {
@@ -506,7 +603,11 @@ WaitLatch(Latch *l, int e, long t, uint32 event)
 	UT_ASSERT_EQ(cf_mode, NoLock);
 	UT_ASSERT(!local_lock && CritSectionCount == 0);
 	UT_ASSERT_EQ(current.checkPoint, expected_control_checkpoint);
+	if (inspect_cf_deadline)
+		UT_ASSERT_EQ(cluster_cf_startup_read_deadline, enclosing_cf_deadline);
 	waits++;
+	if (lose_binding_during_control_wait && control_lock_tries > 0)
+		startup_binding_ok = false;
 	startup_quorum_now += t * 1000;
 	if (waits > 32)
 		siglongjmp(error_boundary, 1); /* Bound the fixture, never the product wait. */
@@ -611,6 +712,7 @@ cluster_control_root_v3_startup_checkpoint(const ClusterControlRootIdentity *sel
 										   const uint8 uuid[16], const ControlFileData *c,
 										   XLogRecPtr end, ClusterWalStartupImage *out)
 {
+	observe_startup_cf_scope();
 	UT_ASSERT_EQ(cf_mode, NoLock);
 	UT_ASSERT(!local_lock && CritSectionCount == 0 && MyBackendType == B_STARTUP);
 	UT_ASSERT(
@@ -626,6 +728,7 @@ cluster_control_root_v3_startup_checkpoint(const ClusterControlRootIdentity *sel
 ClusterControlRootResult
 cluster_wal_thread_install_startup(const ClusterWalStartupImage *durable)
 {
+	observe_startup_cf_scope();
 	UT_ASSERT_EQ(cf_mode, NoLock);
 	UT_ASSERT(!local_lock && CritSectionCount == 0 && startup_calls > 0);
 	UT_ASSERT_EQ(durable->phase, CLUSTER_WAL_STARTUP_DURABLE);
@@ -640,6 +743,7 @@ cluster_control_root_v3_read_thread_locked(const ClusterControlRootIdentity *sel
 										   ClusterControlRootFileToken *token)
 {
 	UT_ASSERT(install_calls > 0 && cf_mode == ShareLock && !local_lock);
+	finish_slow_observation();
 	UT_ASSERT(memcmp(self, &clusterStartupWriter.claim.identity, sizeof(*self)) == 0);
 	memset(root, 0, sizeof(*root));
 	memset(token, 0, sizeof(*token));
@@ -670,10 +774,12 @@ ClusterControlRootResult
 cluster_control_root_v3_startup_advance_clean(const ClusterWalSourceRef *restart,
 											  ClusterWalStartupImage *out)
 {
+	observe_startup_cf_scope();
 	UT_ASSERT(cf_mode == NoLock && !local_lock && CritSectionCount == 0);
 	UT_ASSERT(memcmp(restart, &ref, sizeof(ref)) == 0);
 	UT_ASSERT_EQ(current.checkPoint, expected_control_checkpoint);
 	UT_ASSERT(advance_calls < lengthof(advance_returns));
+	finish_slow_observation();
 	*out = offered;
 	return fixture_root_result(advance_returns[advance_calls++]);
 }
@@ -682,15 +788,23 @@ ClusterControlRootResult
 cluster_control_root_v3_startup_read_writer(const ClusterControlRootIdentity *self,
 											const uint8 uuid[16], ClusterWalStartupImage *out)
 {
+	observe_startup_cf_scope();
 	UT_ASSERT(cf_mode == NoLock && !local_lock && CritSectionCount == 0);
 	UT_ASSERT(clusterStartupWriterSelected && !clusterStartupWriterBound);
 	UT_ASSERT(memcmp(self, &clusterStartupWriter.claim.identity, sizeof(*self)) == 0);
 	UT_ASSERT(memcmp(uuid, clusterStartupWriter.operation_uuid, 16) == 0);
 	writer_read_calls++;
+	if (fixture_short_startup_cf(ShareLock))
+		return CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE;
+	if (writer_publishing_step == 1) {
+		writer_publishing_step = 0;
+		return CLUSTER_CONTROL_ROOT_ADMISSION_PENDING;
+	}
 	if (writer_wait_step == 1) {
 		writer_wait_step = 0;
 		return fixture_root_result(CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE);
 	}
+	finish_slow_observation();
 	*out = offered;
 	if (writer_read_changed)
 		out->formation_epoch++;
@@ -701,11 +815,16 @@ ClusterControlRootResult
 cluster_control_root_v3_startup_route_writer(const ClusterControlRootIdentity *self,
 											 const uint8 uuid[16], ClusterWalStartupImage *out)
 {
+	observe_startup_cf_scope();
 	UT_ASSERT(cf_mode == NoLock && !local_lock && CritSectionCount == 0);
 	UT_ASSERT(!clusterStartupWriterBound && bind_calls == 0 && advance_calls > 0);
 	UT_ASSERT(memcmp(self, &offered.claim.identity, sizeof(*self)) == 0);
 	UT_ASSERT(memcmp(uuid, offered.operation_uuid, 16) == 0);
 	route_calls++;
+	if (writer_publishing_step == 2) {
+		writer_publishing_step = 0;
+		return CLUSTER_CONTROL_ROOT_ADMISSION_PENDING;
+	}
 	if (writer_wait_step == 2) {
 		writer_wait_step = 0;
 		return fixture_root_result(CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE);
@@ -718,11 +837,16 @@ ClusterControlRootResult
 cluster_wal_writer_startup_prepare(const ClusterControlRootIdentity *self, const uint8 uuid[16],
 								   XLogRecPtr *first)
 {
+	observe_startup_cf_scope();
 	UT_ASSERT(cf_mode == NoLock && !local_lock && CritSectionCount == 0);
 	UT_ASSERT(!clusterStartupWriterBound && route_calls >= 1);
 	UT_ASSERT(memcmp(self, &offered.claim.identity, sizeof(*self)) == 0);
 	UT_ASSERT(memcmp(uuid, offered.operation_uuid, 16) == 0);
 	bind_calls++;
+	if (writer_publishing_step == 3) {
+		writer_publishing_step = 0;
+		return CLUSTER_CONTROL_ROOT_ADMISSION_PENDING;
+	}
 	if (writer_wait_step >= 3) {
 		startup_binding_present = fail_prepare_with_binding;
 		if (writer_wait_step == 4)
@@ -731,6 +855,7 @@ cluster_wal_writer_startup_prepare(const ClusterControlRootIdentity *self, const
 		*first = 0;
 		return fixture_root_result(CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE);
 	}
+	finish_slow_observation();
 	*first = offered.first_segment_lsn;
 	return bind_ok ? CLUSTER_CONTROL_ROOT_OK_PRIMARY : CLUSTER_CONTROL_ROOT_IDENTITY_MISMATCH;
 }
@@ -783,6 +908,9 @@ native_candidate(bool shutdown)
 static void
 reset_fixture(void)
 {
+	cluster_cf_startup_read_deadline = enclosing_cf_deadline = DT_NOEND;
+	inspect_cf_deadline = fail_bounded_cf_call = reject_short_startup_cf = false;
+	bounded_cf_calls = 0;
 	memset(&cf_attempt, 0, sizeof(cf_attempt));
 	retirement_polls = retire_remaining = direct_wait_slices = writer_wait_step = 0;
 	required_retire_polls = 3;
@@ -840,6 +968,15 @@ reset_fixture(void)
 	memset(&offered, 0, sizeof(offered));
 	memset(&input, 0, sizeof(input));
 	startup_quorum_now = 10000000;
+	startup_error[0] = '\0';
+	lose_recovery_on_wait = pending_recovery_on_wait = false;
+	initial_refresh_publishing = initial_refresh_expired = false;
+	finish_after_read_deadline = expire_in_control_lock = lose_binding_during_control_wait = false;
+	control_lock_busy = control_lock_tries = control_blocking_locks = 0;
+	expired_cache_waits = timed_refresh_after_publication = 0;
+	first_refresh_ms = -1;
+	last_refresh_ms = 0;
+	writer_publishing_step = 0;
 	memset(advance_returns, 0, sizeof(advance_returns));
 	advance_calls = route_calls = bind_calls = writer_read_calls = 0;
 	restart_ok = route_ok = bind_ok = writer_read_ok = true;
@@ -2005,6 +2142,331 @@ UT_TEST(clean_selection_retries_quorum_only_inside_phase_budget)
 	UT_ASSERT_EQ(startup_directory_calls | bind_calls | route_calls, 0);
 }
 
+UT_TEST(native_configuration_classifies_first_publication_before_root)
+{
+	for (unsigned source = 0; source < 2; source++) {
+		writer_begin_fixture();
+		startup_quorum_now = 10998600;
+		if (source == 0)
+			initial_refresh_publishing = true;
+		else
+			mount_result = CLUSTER_CONFIG_MOUNT_PUBLISHING;
+		UT_ASSERT(!startup_first_native_site());
+		UT_ASSERT_EQ(native_error_level, FATAL);
+		UT_ASSERT_EQ(first_refresh_ms, 1);
+		UT_ASSERT_EQ(startup_quorum_now, 11000000);
+		UT_ASSERT_EQ(waits, 1);
+		UT_ASSERT_EQ(advance_calls | startup_directory_calls, 0);
+		UT_ASSERT(strstr(startup_error, "stable") != NULL);
+	}
+	writer_begin_fixture();
+	mount_result = CLUSTER_CONFIG_MOUNT_QUORUM_LOST;
+	UT_ASSERT(!startup_first_native_site());
+	UT_ASSERT_EQ(native_error_level, FATAL);
+	UT_ASSERT_EQ(waits | advance_calls | startup_directory_calls, 0);
+	UT_ASSERT(strstr(startup_error, "recovery authority") != NULL);
+
+	/* The phase budget applies to publication. An ordinary expired cache
+	 * can still renew a stable, unchanged identity after that budget. */
+	writer_begin_fixture();
+	startup_quorum_now = 11001000;
+	initial_refresh_expired = true;
+	UT_ASSERT(startup_first_native_site());
+	UT_ASSERT_EQ(first_refresh_ms, 0);
+	UT_ASSERT_EQ(last_refresh_ms, 100);
+	UT_ASSERT_EQ(advance_calls, 1);
+}
+
+UT_TEST(native_startup_rejects_stable_read_completed_after_publication_deadline)
+{
+	ClusterWalStartupCleanInputV1 got, zero = { 0 };
+
+	writer_begin_fixture();
+	finish_after_read_deadline = true;
+	advance_returns[0] = CLUSTER_CONTROL_ROOT_ADMISSION_PENDING;
+	UT_ASSERT(!startup_first_native_site());
+	UT_ASSERT(!clusterStartupWriterSelected);
+	UT_ASSERT_EQ(startup_directory_calls, 0);
+
+	clean_input_fixture();
+	finish_after_read_deadline = true;
+	writer_publishing_step = 1;
+	UT_ASSERT_EQ(cluster_wal_startup_clean_input_v1(&got), CLUSTER_CONTROL_ROOT_ADMISSION_PENDING);
+	UT_ASSERT_EQ(memcmp(&got, &zero, sizeof(got)), 0);
+
+	writer_begin_fixture();
+	finish_after_read_deadline = true;
+	writer_publishing_step = 3;
+	UT_ASSERT_EQ(writer_begin(), InvalidXLogRecPtr);
+	UT_ASSERT(!clusterStartupWriterBound);
+
+	startup_fixture();
+	finish_after_read_deadline = true;
+	returns[0] = CLUSTER_CONTROL_ROOT_ADMISSION_PENDING;
+	UT_ASSERT(!startup_publish());
+	UT_ASSERT_EQ(cf_mode, NoLock);
+	UT_ASSERT_EQ(reads, 1);
+	UT_ASSERT(!clusterStartupWriterInstalled);
+	UT_ASSERT_EQ(local_updates, 0);
+}
+
+UT_TEST(startup_quorum_publication_waits_for_the_original_cached_witness)
+{
+	for (unsigned persistent = 0; persistent < 2; ++persistent) {
+		writer_begin_fixture();
+		startup_quorum_now = 10942000;
+		advance_returns[0] = CLUSTER_CONTROL_ROOT_ADMISSION_PENDING;
+		expired_cache_waits = persistent ? 100 : 1;
+		UT_ASSERT_EQ(startup_first_native_site(), !persistent);
+		UT_ASSERT_EQ(timed_refresh_after_publication, 0);
+		UT_ASSERT_EQ(advance_calls, persistent ? 1 : 2);
+		UT_ASSERT_EQ(waits, persistent ? 3 : 2);
+		UT_ASSERT_EQ(clusterStartupWriterSelected, !persistent);
+		if (persistent) {
+			UT_ASSERT_EQ(startup_quorum_now, 11000000);
+			UT_ASSERT_EQ(native_error_level, FATAL);
+			UT_ASSERT(strstr(startup_error, "stable") != NULL);
+		}
+	}
+}
+
+UT_TEST(startup_refused_cf_request_consumes_last_half_millisecond_without_an_owner)
+{
+	ClusterWalStartupCleanInputV1 got, zero = { 0 };
+
+	for (unsigned op = 0; op < 3; op++) {
+		if (op == 0)
+			clean_input_fixture();
+		else if (op == 1) {
+			writer_begin_fixture();
+			UT_ASSERT(startup_first_native_site());
+		} else
+			startup_fixture();
+		reject_short_startup_cf = true;
+		if (op == 2) {
+			returns[0] = CLUSTER_CONTROL_ROOT_ADMISSION_PENDING;
+			UT_ASSERT(!startup_publish());
+			UT_ASSERT_EQ(install_calls, 1);
+			UT_ASSERT_EQ(reads, 0);
+		} else {
+			writer_publishing_step = 1;
+			if (op == 0) {
+				UT_ASSERT_EQ(cluster_wal_startup_clean_input_v1(&got),
+							 CLUSTER_CONTROL_ROOT_ADMISSION_PENDING);
+				UT_ASSERT_EQ(memcmp(&got, &zero, sizeof(got)), 0);
+			} else
+				UT_ASSERT_EQ(writer_bind(), InvalidXLogRecPtr);
+			UT_ASSERT_EQ(route_calls | bind_calls, 0);
+		}
+		UT_ASSERT_EQ(startup_quorum_now, 11000000);
+		UT_ASSERT_EQ(waits, 1);
+		UT_ASSERT_EQ(retiring_mode, NoLock);
+		UT_ASSERT(cf_attempt.startup_budget_exhausted);
+		UT_ASSERT(!cluster_cf_attempt_wait_slice(&cf_attempt));
+		if (op != 0)
+			UT_ASSERT(strstr(startup_error, "stable") != NULL);
+	}
+}
+
+UT_TEST(startup_root_cf_calls_inherit_and_restore_the_original_read_deadline)
+{
+	ClusterWalStartupCleanInputV1 input_image;
+
+	for (unsigned op = 0; op < 5; ++op) {
+		if (op == 1)
+			clean_input_fixture();
+		else if (op == 3)
+			startup_fixture();
+		else {
+			writer_begin_fixture();
+			if (op == 2)
+				UT_ASSERT(startup_first_native_site());
+		}
+		inspect_cf_deadline = true;
+		enclosing_cf_deadline = op == 2 ? 10950000 : 11050000;
+		cluster_cf_startup_read_deadline = enclosing_cf_deadline;
+		switch (op) {
+		case 0:
+		case 4:
+			advance_returns[0] = CLUSTER_CONTROL_ROOT_ADMISSION_PENDING;
+			fail_bounded_cf_call = op == 4;
+			UT_ASSERT_EQ(startup_first_native_site(), op != 4);
+			UT_ASSERT_EQ(bounded_cf_calls, 1);
+			break;
+		case 1:
+			writer_publishing_step = 1;
+			UT_ASSERT_EQ(cluster_wal_startup_clean_input_v1(&input_image),
+						 CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+			UT_ASSERT_EQ(bounded_cf_calls, 1);
+			break;
+		case 2:
+			writer_publishing_step = 1;
+			UT_ASSERT_EQ(writer_bind(), wal_segment_size);
+			UT_ASSERT_EQ(bounded_cf_calls, 3); /* read, route, prepare */
+			break;
+		case 3:
+			returns[0] = CLUSTER_CONTROL_ROOT_ADMISSION_PENDING;
+			UT_ASSERT(startup_publish());
+			UT_ASSERT_EQ(bounded_cf_calls, 3); /* durable, install, CF readback */
+			break;
+		}
+		UT_ASSERT_EQ(cluster_cf_startup_read_deadline, enclosing_cf_deadline);
+	}
+}
+
+UT_TEST(startup_checkpoint_local_control_lock_uses_original_publication_deadline)
+{
+	ControlFileData before;
+
+	for (unsigned fault = 0; fault < 4; ++fault) {
+		startup_fixture();
+		startup_quorum_now = 10942000;
+		returns[0] = CLUSTER_CONTROL_ROOT_ADMISSION_PENDING;
+		before = current;
+		control_lock_busy = fault == 1 ? 100 : 1;
+		expire_in_control_lock = fault == 2;
+		lose_binding_during_control_wait = fault == 3;
+		UT_ASSERT_EQ(startup_publish(), fault == 0);
+		UT_ASSERT_EQ(control_blocking_locks, 0);
+		UT_ASSERT_EQ(startup_calls, 2);
+		UT_ASSERT_EQ(install_calls, 1);
+		UT_ASSERT_EQ(reads, 1);
+		UT_ASSERT(!local_lock && cf_mode == NoLock);
+		UT_ASSERT_EQ(clusterStartupWriterInstalled, fault == 0);
+		if (fault == 0) {
+			UT_ASSERT_EQ(control_lock_tries, 2);
+			UT_ASSERT_EQ(current.checkPoint, candidate.checkPoint);
+		} else {
+			UT_ASSERT_EQ(memcmp(&current, &before, sizeof(current)), 0);
+			UT_ASSERT_EQ(native_error_level, ERROR);
+			if (fault != 3) {
+				UT_ASSERT_EQ(startup_quorum_now, 11000000);
+				UT_ASSERT(strstr(startup_error, "deadline") != NULL);
+			}
+		}
+	}
+
+	startup_fixture();
+	expire_in_control_lock = true;
+	UT_ASSERT(startup_publish());
+	UT_ASSERT_EQ(control_blocking_locks, 1);
+	UT_ASSERT_EQ(control_lock_tries, 0);
+	UT_ASSERT_EQ(current.checkPoint, candidate.checkPoint);
+}
+
+UT_TEST(clean_selection_refuses_revoked_recovery_after_quorum_publication)
+{
+	writer_begin_fixture();
+	advance_returns[0] = CLUSTER_CONTROL_ROOT_ADMISSION_PENDING;
+	lose_recovery_on_wait = true;
+	UT_ASSERT(!startup_first_native_site());
+	UT_ASSERT_EQ(native_error_level, FATAL);
+	UT_ASSERT_EQ(waits, 1);
+	UT_ASSERT_EQ(advance_calls, 1);
+	UT_ASSERT_EQ(startup_directory_calls | route_calls | bind_calls, 0);
+	UT_ASSERT(strstr(startup_error, "recovery authority") != NULL);
+}
+
+UT_TEST(clean_selection_original_deadline_bounds_nested_refresh_and_cf_retirement)
+{
+	for (unsigned fault = 0; fault < 2; fault++) {
+		writer_begin_fixture();
+		startup_quorum_now = 10949000;
+		advance_returns[0] = CLUSTER_CONTROL_ROOT_ADMISSION_PENDING;
+		if (fault == 0)
+			pending_recovery_on_wait = true;
+		else {
+			typed_wait = true;
+			advance_returns[1] = CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE;
+			required_retire_polls = 100;
+		}
+		UT_ASSERT(!startup_first_native_site());
+		UT_ASSERT_EQ(native_error_level, FATAL);
+		UT_ASSERT_EQ(startup_quorum_now, 11000000);
+		UT_ASSERT_EQ(advance_calls, fault == 0 ? 1 : 2);
+		UT_ASSERT_EQ(last_refresh_ms, 0);
+		UT_ASSERT(strstr(startup_error, "stable") != NULL);
+		UT_ASSERT_EQ(startup_directory_calls | bind_calls, 0);
+	}
+}
+
+UT_TEST(selected_writer_publication_retries_only_unfinished_binding_step)
+{
+	for (unsigned step = 1; step <= 3; step++) {
+		writer_begin_fixture();
+		writer_publishing_step = step;
+		UT_ASSERT_EQ(writer_begin(), wal_segment_size);
+		UT_ASSERT_EQ(waits, 1);
+		UT_ASSERT_EQ(writer_read_calls, step == 1 ? 2 : 1);
+		UT_ASSERT_EQ(route_calls, step == 2 ? 2 : 1);
+		UT_ASSERT_EQ(bind_calls, step == 3 ? 2 : 1);
+		UT_ASSERT(clusterStartupWriterBound);
+		writer_begin_fixture();
+		startup_quorum_now = 10999000;
+		writer_publishing_step = step;
+		UT_ASSERT_EQ(writer_begin(), InvalidXLogRecPtr);
+		UT_ASSERT_EQ(startup_quorum_now, 11000000);
+		UT_ASSERT(!clusterStartupWriterBound);
+		UT_ASSERT(strstr(startup_error, "stable") != NULL);
+	}
+	writer_begin_fixture();
+	writer_publishing_step = 1;
+	writer_read_ok = false;
+	UT_ASSERT_EQ(writer_begin(), InvalidXLogRecPtr);
+	UT_ASSERT_EQ(waits, 1);
+	UT_ASSERT_EQ(writer_read_calls, 2);
+	UT_ASSERT_EQ(route_calls | bind_calls, 0);
+	UT_ASSERT(!clusterStartupWriterBound);
+}
+
+UT_TEST(selected_writer_checkpoint_retries_publication_without_replaying_durable_steps)
+{
+	for (unsigned step = 0; step < 2; step++) {
+		startup_fixture();
+		(step == 0 ? returns : install_returns)[0] = CLUSTER_CONTROL_ROOT_ADMISSION_PENDING;
+		UT_ASSERT(startup_publish());
+		UT_ASSERT_EQ(waits, 1);
+		UT_ASSERT_EQ(startup_calls, step == 0 ? 2 : 1);
+		UT_ASSERT_EQ(install_calls, step == 1 ? 2 : 1);
+		UT_ASSERT_EQ(local_updates, 1);
+		startup_fixture();
+		startup_quorum_now = 10999000;
+		(step == 0 ? returns : install_returns)[0] = CLUSTER_CONTROL_ROOT_ADMISSION_PENDING;
+		UT_ASSERT(!startup_publish());
+		UT_ASSERT_EQ(native_error_level, ERROR);
+		UT_ASSERT_EQ(startup_quorum_now, 11000000);
+		UT_ASSERT(!clusterStartupWriterInstalled);
+		UT_ASSERT_EQ(local_updates, 0);
+		UT_ASSERT(strstr(startup_error, "stable") != NULL);
+	}
+	startup_fixture();
+	returns[0] = CLUSTER_CONTROL_ROOT_ADMISSION_PENDING;
+	returns[1] = CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+	UT_ASSERT(!startup_publish());
+	UT_ASSERT_EQ(waits, 1);
+	UT_ASSERT_EQ(startup_calls, 2);
+	UT_ASSERT_EQ(install_calls | local_updates, 0);
+	UT_ASSERT(!clusterStartupWriterInstalled);
+}
+
+UT_TEST(clean_input_observation_retries_publishing_before_normal_start_classification)
+{
+	ClusterWalStartupCleanInputV1 got, zero = { 0 };
+
+	clean_input_fixture();
+	writer_publishing_step = 1;
+	UT_ASSERT_EQ(cluster_wal_startup_clean_input_v1(&got), CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+	UT_ASSERT_EQ(writer_read_calls, 2);
+	UT_ASSERT_EQ(waits, 1);
+	clean_input_fixture();
+	startup_quorum_now = 10999000;
+	writer_publishing_step = 1;
+	UT_ASSERT_EQ(cluster_wal_startup_clean_input_v1(&got), CLUSTER_CONTROL_ROOT_ADMISSION_PENDING);
+	UT_ASSERT_EQ(startup_quorum_now, 11000000);
+	UT_ASSERT_EQ(writer_read_calls, 1);
+	UT_ASSERT_EQ(memcmp(&got, &zero, sizeof(got)), 0);
+}
+
 UT_TEST(writer_begin_routes_only_after_all_target_initializing)
 {
 	writer_begin_fixture();
@@ -2563,7 +3025,18 @@ main(void)
 		UT_DONE();
 		return ut_failed_count != 0;
 	}
-	UT_PLAN(68);
+	UT_PLAN(79);
+	UT_RUN(startup_refused_cf_request_consumes_last_half_millisecond_without_an_owner);
+	UT_RUN(startup_quorum_publication_waits_for_the_original_cached_witness);
+	UT_RUN(startup_root_cf_calls_inherit_and_restore_the_original_read_deadline);
+	UT_RUN(startup_checkpoint_local_control_lock_uses_original_publication_deadline);
+	UT_RUN(native_startup_rejects_stable_read_completed_after_publication_deadline);
+	UT_RUN(native_configuration_classifies_first_publication_before_root);
+	UT_RUN(clean_selection_refuses_revoked_recovery_after_quorum_publication);
+	UT_RUN(clean_selection_original_deadline_bounds_nested_refresh_and_cf_retirement);
+	UT_RUN(selected_writer_publication_retries_only_unfinished_binding_step);
+	UT_RUN(selected_writer_checkpoint_retries_publication_without_replaying_durable_steps);
+	UT_RUN(clean_input_observation_retries_publishing_before_normal_start_classification);
 	UT_RUN(clean_selection_retries_quorum_only_inside_phase_budget);
 	UT_RUN(native_empty_input_requires_the_original_bound_initializer);
 	UT_RUN(shutdown_wait_log_carries_the_remaining_wait_budget);

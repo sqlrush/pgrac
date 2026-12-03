@@ -63,6 +63,9 @@
 #include "cluster/cluster_wal_state.h"
 #include "cluster/cluster_write_fence.h" /* spec-4.12 D4 marker submit stubs */
 
+/* Exercise the mount decision with the real two-pass membership capture. */
+#include "../../backend/cluster/cluster_config_members.c"
+
 #undef printf
 #undef fprintf
 #undef snprintf
@@ -81,6 +84,8 @@ UT_DEFINE_GLOBALS();
 static uint64 ut_storage_members[2] = { UINT64_MAX, UINT64_MAX };
 static int ut_storage_member_reads;
 static int ut_quorum_reads;
+static int ut_quorum_fault_read;
+static ClusterQuorumRead ut_quorum_fault_result;
 static uint64 ut_epoch_on_unlock;
 
 bool
@@ -712,6 +717,30 @@ cluster_qvotec_in_quorum(void)
 	return ut_in_quorum_value;
 }
 
+ClusterQuorumRead
+cluster_qvotec_read_quorum_sample(ClusterQvotecAdmissionCheck *out)
+{
+	ClusterQuorumRead result
+		= cluster_qvotec_in_quorum() ? CLUSTER_QUORUM_PRESENT : CLUSTER_QUORUM_ABSENT;
+
+	if (ut_quorum_fault_read == -1 || ut_quorum_fault_read == ut_quorum_reads)
+		result = ut_quorum_fault_result;
+	memset(out, 0, sizeof(*out));
+	if (result == CLUSTER_QUORUM_PRESENT) {
+		out->result = CLUSTER_QVOTEC_ADMISSION_ALLOWED;
+		out->continuity_valid = true;
+		out->storage.stable = true;
+		out->storage.result = CLUSTER_STORAGE_CHECK_ALLOWED;
+		memcpy(out->storage.view.members, ut_storage_members, sizeof(ut_storage_members));
+	} else if (result == CLUSTER_QUORUM_PUBLISHING) {
+		out->result = CLUSTER_QVOTEC_ADMISSION_STORAGE;
+		out->storage.result = CLUSTER_STORAGE_CHECK_UNSTABLE;
+		out->storage.snapshot_stop = CLUSTER_STORAGE_SNAPSHOT_READ_LIMIT;
+	} else
+		out->result = CLUSTER_QVOTEC_ADMISSION_DB_STATE;
+	return result;
+}
+
 uint64
 cluster_qvotec_get_self_incarnation(void)
 {
@@ -1248,6 +1277,7 @@ ut_reset_mocks(void)
 	memset(&ut_formation_authority, 0, sizeof(ut_formation_authority));
 	ut_storage_members[0] = ut_storage_members[1] = UINT64_MAX;
 	ut_storage_member_reads = ut_quorum_reads = 0;
+	ut_quorum_fault_read = 0;
 	ut_epoch_on_unlock = 0;
 	for (i = 0; i < CLUSTER_MAX_NODES; i++) {
 		ut_peer_state[i] = CLUSTER_CSSD_PEER_ALIVE;
@@ -1412,6 +1442,8 @@ UT_TEST(test_formation_snapshot_no_pgproc_never_blocks_on_reconfig_lock)
 	ClusterFormationSnapshotV1 snapshot;
 	ClusterFormationSnapshotV1 zero;
 	PGPROC fake_proc;
+	BackendType saved_backend_type = MyBackendType;
+	bool pending;
 
 	reconfig_init_done = false;
 	cluster_reconfig_shmem_init();
@@ -1446,6 +1478,20 @@ UT_TEST(test_formation_snapshot_no_pgproc_never_blocks_on_reconfig_lock)
 	UT_ASSERT(cluster_reconfig_capture_formation_snapshot_v1(1, &snapshot));
 	UT_ASSERT_EQ(ut_lwlock_conditional_calls, 0);
 	UT_ASSERT_EQ(ut_lwlock_blocking_calls, 1);
+
+	/* The startup owner can hold CF while rechecking formation. Release it
+	 * on contention so a publication retry can return to the phase clock. */
+	MyBackendType = B_STARTUP;
+	ut_lwlock_conditional_result = false;
+	ut_lwlock_blocking_calls = ut_lwlock_conditional_calls = 0;
+	memset(&snapshot, 0xa5, sizeof(snapshot));
+	UT_ASSERT(!cluster_reconfig_sample_formation(1, &snapshot, &pending));
+	UT_ASSERT(pending);
+	UT_ASSERT_EQ(ut_lwlock_conditional_calls, 1);
+	UT_ASSERT_EQ(ut_lwlock_blocking_calls, 0);
+	UT_ASSERT_EQ(memcmp(&snapshot, &zero, sizeof(snapshot)), 0);
+	MyBackendType = saved_backend_type;
+	ut_lwlock_conditional_result = true;
 	MyProc = NULL;
 }
 
@@ -2883,6 +2929,91 @@ UT_TEST(test_r4_membership_snapshot_captures_exact_current_four_node_view)
 		UT_ASSERT_EQ(snapshot.admitted_incarnation[node], 0);
 		UT_ASSERT_EQ(snapshot.observed_generation[node], 0);
 	}
+}
+
+static ClusterConfigMountProof ut_mount_proof;
+static bool ut_mount_proof_available;
+
+bool
+cluster_shared_config_mount_observe(ClusterConfigMountProof *proof)
+{
+	*proof = ut_mount_proof;
+	return ut_mount_proof_available;
+}
+
+bool
+cluster_shared_config_common_profile(ClusterSharedConfigActive *common)
+{
+	*common = ut_mount_proof.common;
+	return true;
+}
+
+UT_TEST(test_shared_mount_preserves_quorum_at_each_membership_observation)
+{
+	ClusterSharedConfigRef ref = { 0 };
+	ClusterR4MembershipSnapshot members, empty = { 0 };
+	static PGPROC startup;
+	PGPROC *saved_proc = MyProc;
+
+	ut_prepare_exact_r4_membership();
+	cluster_shared_config = true;
+	UT_ASSERT(cluster_epoch_observe_remote(7));
+	for (int node = 0; node < 4; ++node)
+		cluster_reconfig_record_observed_slot(node, 100 + node, 20 + node, 7);
+	UT_ASSERT(cluster_reconfig_lmon_snapshot_r4_membership(&members));
+	ref.identity.system_identifier = ref.identity.database_incarnation = ref.identity.generation = 1;
+	ref.identity.storage_uuid[0] = ref.identity.authority_uuid[0] = ref.sha256[0] = 1;
+	ref.identity.configured[0] = 15;
+	memset(&ut_mount_proof, 0, sizeof(ut_mount_proof));
+	UT_ASSERT(make_key(&ref, &members, &ut_mount_proof.key));
+	ut_mount_proof.result = CLUSTER_CONFIG_MOUNT_MATCH;
+	ut_mount_proof.self_incarnation = members.local_self_boot_incarnation;
+	ut_mount_proof_available = true;
+	UT_ASSERT_EQ(cluster_config_members_mount_status(), CLUSTER_CONFIG_MOUNT_MATCH);
+
+	/* Entry, pre-copy validation and post-copy validation must all carry
+	 * their own answer. A later successful sample cannot undo a denial. */
+	for (int pass = 1; pass <= 3; ++pass) {
+		ut_quorum_fault_read = pass;
+		ut_quorum_reads = 0;
+		ut_quorum_fault_result = CLUSTER_QUORUM_PUBLISHING;
+		UT_ASSERT_EQ(cluster_config_members_mount_status(), CLUSTER_CONFIG_MOUNT_PUBLISHING);
+		UT_ASSERT_EQ(ut_quorum_reads, pass);
+		ut_quorum_reads = 0;
+		ut_quorum_fault_result = CLUSTER_QUORUM_ABSENT;
+		UT_ASSERT_EQ(cluster_config_members_mount_status(), CLUSTER_CONFIG_MOUNT_QUORUM_LOST);
+		UT_ASSERT_EQ(ut_quorum_reads, pass);
+	}
+	/* Even overlapping receipt publication cannot mask a sampled loss. */
+	ut_mount_proof_available = false;
+	ut_mount_proof.result = CLUSTER_CONFIG_MOUNT_PUBLISHING;
+	ut_quorum_fault_read = -1;
+	UT_ASSERT_EQ(cluster_config_members_mount_status(), CLUSTER_CONFIG_MOUNT_QUORUM_LOST);
+	ut_quorum_fault_read = 0;
+	UT_ASSERT_EQ(cluster_config_members_mount_status(), CLUSTER_CONFIG_MOUNT_PUBLISHING);
+	ut_mount_proof.result = CLUSTER_CONFIG_MOUNT_UNPROVEN;
+	UT_ASSERT_EQ(cluster_config_members_mount_status(), CLUSTER_CONFIG_MOUNT_UNPROVEN);
+	ut_mount_proof.result = CLUSTER_CONFIG_MOUNT_MATCH;
+	ut_mount_proof_available = true;
+	MyProc = &startup;
+	for (int cut = 1; cut <= 2; ++cut) {
+		ut_lwlock_conditional_calls = ut_lwlock_blocking_calls = 0;
+		ut_lwlock_conditional_fail_call = cut;
+		memset(&members, 0xa5, sizeof(members));
+		UT_ASSERT_EQ(cluster_reconfig_read_mount_membership(&members),
+					 CLUSTER_MOUNT_MEMBERSHIP_PUBLISHING);
+		UT_ASSERT_EQ(ut_lwlock_blocking_calls, 0);
+		UT_ASSERT_EQ(ut_lwlock_conditional_calls, cut);
+		UT_ASSERT(memcmp(&members, &empty, sizeof(empty)) == 0);
+	}
+	MyProc = saved_proc;
+	ut_lwlock_conditional_fail_call = 0;
+	ut_storage_members[0] = 7;
+	UT_ASSERT_EQ(cluster_config_members_mount_status(), CLUSTER_CONFIG_MOUNT_UNPROVEN);
+	ut_storage_members[0] = UINT64_MAX;
+	UT_ASSERT_EQ(cluster_config_members_mount_status(), CLUSTER_CONFIG_MOUNT_MATCH);
+	cluster_shared_config = false;
+	ut_prepare_exact_r4_membership();
 }
 
 UT_TEST(test_r4_membership_snapshot_fails_closed_on_inexact_member_evidence)
@@ -7244,6 +7375,11 @@ UT_TEST(test_pre2_published_fence_snapshot_is_readonly_and_bound_to_owner)
 		MyProc = NULL;
 		ut_lwlock_blocking_calls = 0;
 		UT_ASSERT_EQ(cluster_reconfig_read_formation_fence_snapshot(&proof), fault == 0);
+		UT_ASSERT_EQ(cluster_reconfig_sample_phase4_fence(&proof),
+					 fault == 0 ? CLUSTER_FORMATION_WITNESS_READY
+					 : fault == 6 ? CLUSTER_FORMATION_WITNESS_QUORUM_LOST
+					 : fault == 7 ? CLUSTER_FORMATION_WITNESS_PUBLISHING
+								  : CLUSTER_FORMATION_WITNESS_MARKER_UNPROVEN);
 		UT_ASSERT_EQ(ut_lwlock_blocking_calls, 0);
 		if (fault == 0) {
 			UT_ASSERT_EQ(memcmp(&proof, &ut_formation_authority, sizeof(proof)), 0);
@@ -7251,6 +7387,16 @@ UT_TEST(test_pre2_published_fence_snapshot_is_readonly_and_bound_to_owner)
 		} else {
 			ClusterFenceAuthorityProof zero = { 0 };
 			UT_ASSERT_EQ(memcmp(&proof, &zero, sizeof(proof)), 0);
+		}
+		if (fault == 0 || fault == 4) {
+			ClusterFenceAuthorityProof zero = { 0 };
+
+			ut_quorum_fault_read = -1;
+			ut_quorum_fault_result = CLUSTER_QUORUM_PUBLISHING;
+			UT_ASSERT_EQ(cluster_reconfig_sample_phase4_fence(&proof),
+						 fault == 0 ? CLUSTER_FORMATION_WITNESS_PUBLISHING
+									: CLUSTER_FORMATION_WITNESS_MARKER_UNPROVEN);
+			UT_ASSERT_EQ(memcmp(&proof, &zero, sizeof(zero)), 0);
 		}
 		ut_lwlock_conditional_result = true;
 		pre2_initial_restore();
@@ -7812,7 +7958,8 @@ UT_TEST(test_pre2_initial_stale_commit_and_failed_fence_cannot_admit)
 UT_TEST(test_pre2_cold_control_before_native_then_stripe)
 {
 	ClusterReconfigState *state = pre2_cold_fixture(0);
-	ClusterFormationSnapshotV1 snapshot;
+	ClusterFormationSnapshotV1 snapshot, zero = { 0 };
+	bool pending;
 
 	ut_xid_stripe_verdict = CLUSTER_XID_STRIPE_JOIN_PROCEED;
 	for (int i = 0; i < 3; ++i)
@@ -7824,6 +7971,26 @@ UT_TEST(test_pre2_cold_control_before_native_then_stripe)
 	UT_ASSERT(cluster_reconfig_capture_formation_snapshot_v1(2, &snapshot));
 	UT_ASSERT_EQ(snapshot.startup_formation_generation, 4);
 	UT_ASSERT_EQ(snapshot.self_join_admitted, 0);
+	ut_quorum_fault_read = -1;
+	ut_quorum_fault_result = CLUSTER_QUORUM_PUBLISHING;
+	ut_in_quorum_value = false; /* legacy bool projection of the same pending read */
+	UT_ASSERT(!cluster_reconfig_sample_formation(2, &snapshot, &pending));
+	UT_ASSERT(pending);
+	UT_ASSERT_EQ(memcmp(&snapshot, &zero, sizeof(snapshot)), 0);
+	UT_ASSERT_EQ(cluster_reconfig_sample_phase4_formation(2, &snapshot),
+				 CLUSTER_FORMATION_WITNESS_PUBLISHING);
+	ut_quorum_fault_result = CLUSTER_QUORUM_ABSENT;
+	UT_ASSERT_EQ(cluster_reconfig_sample_phase4_formation(2, &snapshot),
+				 CLUSTER_FORMATION_WITNESS_QUORUM_LOST);
+	UT_ASSERT_EQ(memcmp(&snapshot, &zero, sizeof(snapshot)), 0);
+	UT_ASSERT(cluster_reconfig_sample_formation(2, &snapshot, &pending));
+	UT_ASSERT(!pending);
+	UT_ASSERT_EQ(snapshot.startup_formation_generation, 0);
+	ut_quorum_fault_read = 0;
+	ut_in_quorum_value = true;
+	UT_ASSERT(cluster_reconfig_sample_formation(2, &snapshot, &pending));
+	UT_ASSERT(!pending);
+	UT_ASSERT_EQ(snapshot.startup_formation_generation, 4);
 	ut_recovery_in_progress = false;
 	pre2_cold_tick();
 	UT_ASSERT_EQ(state->self_join_admitted, 0);
@@ -7843,6 +8010,12 @@ UT_TEST(test_pre2_cold_control_before_native_then_stripe)
 	cluster_membership_record_admitted(0, 67);
 	UT_ASSERT(cluster_reconfig_capture_formation_snapshot_v1(2, &snapshot));
 	UT_ASSERT_EQ(snapshot.startup_formation_generation, 0);
+	ut_quorum_fault_read = -1;
+	ut_quorum_fault_result = CLUSTER_QUORUM_PUBLISHING;
+	UT_ASSERT(cluster_reconfig_sample_formation(2, &snapshot, &pending));
+	UT_ASSERT(!pending);
+	UT_ASSERT_EQ(snapshot.startup_formation_generation, 0);
+	ut_quorum_fault_read = 0;
 	cluster_shared_config = false;
 }
 
@@ -8648,7 +8821,7 @@ UT_TEST(test_membership_cut_generation_uses_original_shmem_owner)
 int
 main(void)
 {
-	UT_PLAN(164);
+	UT_PLAN(165);
 	UT_RUN(test_stop_membership_terminal_peer_is_not_online_admission);
 	UT_RUN(test_stop_membership_preserves_all_nonliveness_requirements);
 	UT_RUN(test_stop_reconfig_shared_owners);
@@ -8676,6 +8849,7 @@ main(void)
 	UT_RUN(test_self_join_admitted_no_pgproc_never_blocks_on_reconfig_lock);
 	UT_RUN(test_terminal_membership_allows_only_target_freshness_gap);
 	UT_RUN(test_terminal_membership_preserves_identity_and_quorum);
+	UT_RUN(test_shared_mount_preserves_quorum_at_each_membership_observation);
 	UT_RUN(test_r4_membership_snapshot_captures_exact_current_four_node_view);
 	UT_RUN(test_r4_membership_snapshot_fails_closed_on_inexact_member_evidence);
 	UT_RUN(test_r4_membership_cannot_admit_a_different_storage_component);

@@ -5724,6 +5724,16 @@ startup_operation_owner(const ControlRootImage *root, const ClusterWalStartupIma
 }
 
 static ClusterControlRootResult
+startup_read_formation(ClusterFormationSnapshotV1 *formation)
+{
+	bool pending;
+
+	if (cluster_reconfig_sample_formation(cluster_node_id + 1, formation, &pending))
+		return CLUSTER_CONTROL_ROOT_OK_PRIMARY;
+	return pending ? CLUSTER_CONTROL_ROOT_ADMISSION_PENDING : CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+}
+
+static ClusterControlRootResult
 reserve_clean_owner_current(const ClusterStartupExitCut *cut)
 {
 	if (cut->key.coordinator != (uint32)cluster_node_id)
@@ -5747,8 +5757,9 @@ reserve_clean_reobserve(ReserveCleanWork *work, const ClusterStartupExitCut *exp
 	result = reserve_clean_owner_current(expected);
 	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 		return result;
-	if (!cluster_reconfig_capture_formation_snapshot_v1(cluster_node_id + 1, &formation))
-		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+	result = startup_read_formation(&formation);
+	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+		return result;
 	result
 		= read_control_version(expected->key.storage_uuid, expected->key.system_identifier,
 							   &work->scan.base, &common, &token, CONTROL_ROOT_HEADER_VERSION_V3);
@@ -6010,8 +6021,10 @@ reserve_clean_publish(ReserveCleanWork *work, const ClusterStartupExitCut *expec
 	result = reserve_clean_owner_current(expected);
 	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 		return result;
-	if (!cluster_reconfig_capture_formation_snapshot_v1(cluster_node_id + 1, &formation)
-		|| memcmp(&formation, &work->formation, sizeof(formation)) != 0
+	result = startup_read_formation(&formation);
+	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+		return result;
+	if (memcmp(&formation, &work->formation, sizeof(formation)) != 0
 		|| cluster_startup_exit_request(&work->cut, evidence) != CLUSTER_STARTUP_EXIT_READY
 		|| memcmp(evidence, work->evidence, sizeof(evidence)) != 0)
 		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
@@ -6103,8 +6116,10 @@ startup_initialized_reobserve(ReserveCleanWork *work, bool published)
 			   CLUSTER_CONTROL_ROOT_FILE_BYTES)
 		!= 0)
 		return CLUSTER_CONTROL_ROOT_CAS_CONFLICT;
-	if (!cluster_reconfig_capture_formation_snapshot_v1(cluster_node_id + 1, &formation)
-		|| memcmp(&formation, &work->formation, sizeof(formation)) != 0)
+	result = startup_read_formation(&formation);
+	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+		return result;
+	if (memcmp(&formation, &work->formation, sizeof(formation)) != 0)
 		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
 	result = startup_complete_formation(&work->base, &formation, true,
 										CLUSTER_WAL_STARTUP_INITIALIZED);
@@ -6314,8 +6329,9 @@ startup_advance_observe(StartupAdvanceWork *work, const ClusterWalSourceRef *res
 			cluster_qvotec_get_self_incarnation(), work->root.header.v2.configured);
 		if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 			return result;
-		if (!cluster_reconfig_capture_formation_snapshot_v1(node + 1, &work->formation))
-			return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+		result = startup_read_formation(&work->formation);
+		if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+			return result;
 		result = startup_complete_formation(&work->root, &work->formation, true,
 											CLUSTER_WAL_STARTUP_CLEAN);
 		if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
@@ -6332,9 +6348,11 @@ startup_advance_observe(StartupAdvanceWork *work, const ClusterWalSourceRef *res
 	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 		return result;
 	if (work->op.input_kind == CLUSTER_WAL_STARTUP_INITIALIZED && work->op.formation_epoch == 0) {
-		if (!startup_initialized_root(&work->root)
-			|| !cluster_reconfig_capture_formation_snapshot_v1(node + 1, &work->formation))
+		if (!startup_initialized_root(&work->root))
 			return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+		result = startup_read_formation(&work->formation);
+		if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+			return result;
 		result = startup_complete_formation(&work->root, &work->formation, true,
 											CLUSTER_WAL_STARTUP_INITIALIZED);
 		return result;
@@ -6457,11 +6475,15 @@ static ClusterControlRootResult
 startup_operation_formation(const ControlRootImage *root, uint32 phase, bool allow_progress,
 							uint32 kind, ClusterFormationSnapshotV1 *formation)
 {
+	ClusterControlRootResult result;
+
 	if (root->header.activation_state != CLUSTER_CONTROL_ROOT_ACTIVATION_ACTIVE
 		|| root->header.v2.database_state != CLUSTER_CONTROL_ROOT_DATABASE_MOUNTED
-		|| root->header.v2.serving[0] != 0 || root->header.v2.serving[1] != 0
-		|| !cluster_reconfig_capture_formation_snapshot_v1(cluster_node_id + 1, formation))
+		|| root->header.v2.serving[0] != 0 || root->header.v2.serving[1] != 0)
 		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+	result = startup_read_formation(formation);
+	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+		return result;
 	if (formation->local_epoch == 0 || formation->prebump_sync_active != 0
 		|| formation->self_join_failed != 0
 		|| !bytes_are_zero(formation->reserved, sizeof(formation->reserved))
@@ -6471,7 +6493,6 @@ startup_operation_formation(const ControlRootImage *root, uint32 phase, bool all
 		bool required = (root->header.v2.configured[node / 64] & (UINT64_C(1) << (node % 64))) != 0;
 		bool member = formation->membership.membership_state[node] == CLUSTER_MEMBER_MEMBER;
 		ClusterWalStartupImage op;
-		ClusterControlRootResult result;
 		if (required != member)
 			return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
 		if (!required)
@@ -6869,16 +6890,16 @@ typedef struct StartupCheckpointWork {
 	ClusterFormationSnapshotV1 formation;
 } StartupCheckpointWork;
 
-static bool
+static ClusterControlRootResult
 startup_checkpoint_owner(const StartupCheckpointWork *work, const ClusterControlRootIdentity *self,
 						 XLogRecPtr end)
 {
 	/* The dedicated EOR accessor observes native fsync before recovery DONE. */
-	return GetXLogInsertEndRecPtr() == end && ClusterXLogStartupFlushCovers(end, work->op.timeline)
-		   && startup_operation_owner(&work->scan.base, &work->op)
-				  == CLUSTER_CONTROL_ROOT_OK_PRIMARY
-		   && cluster_wal_writer_startup_matches(self, work->op.operation_uuid,
-												 work->op.first_segment_lsn);
+	if (GetXLogInsertEndRecPtr() != end || !ClusterXLogStartupFlushCovers(end, work->op.timeline)
+		|| !cluster_wal_writer_startup_matches(self, work->op.operation_uuid,
+											   work->op.first_segment_lsn))
+		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+	return startup_operation_owner(&work->scan.base, &work->op);
 }
 
 static ClusterControlRootResult
@@ -6904,9 +6925,11 @@ startup_checkpoint_reobserve(StartupCheckpointWork *work, const ClusterControlRo
 	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 		return result;
 	if (memcmp(&formation, &work->formation, sizeof(formation)) != 0
-		|| !startup_checkpoint_owner(work, self, end)
 		|| !checkpoint_v2_wal_paths_current(scan, self))
 		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+	result = startup_checkpoint_owner(work, self, end);
+	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+		return result;
 	result = cluster_wal_claim_v2_read(cluster_wal_threads_dir, &scan->source_ref.claim, &claim);
 	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 		return result;
@@ -6943,8 +6966,11 @@ startup_checkpoint_publish(StartupCheckpointWork *work, const ClusterControlRoot
 		 && work->op.phase != CLUSTER_WAL_STARTUP_DURABLE)
 		|| memcmp(operation_uuid, work->op.operation_uuid, 16) != 0
 		|| !cluster_control_root_identity_equal(self, &work->op.claim.identity)
-		|| work->op.segment_size != wal_segment_size || !startup_checkpoint_owner(work, self, end))
+		|| work->op.segment_size != wal_segment_size)
 		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+	result = startup_checkpoint_owner(work, self, end);
+	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+		return result;
 	result = startup_operation_formation(&scan->base, CLUSTER_WAL_STARTUP_INITIALIZING, true,
 										 work->op.input_kind, &work->formation);
 	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
@@ -7381,9 +7407,11 @@ startup_install_publish(StartupInstallWork *work, const ClusterWalStartupImage *
 	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 		return result;
 	if (check->op.config_generation != scan->base.header.v2.config_generation
-		|| check->op.segment_size != wal_segment_size
-		|| !startup_checkpoint_owner(check, self, end))
+		|| check->op.segment_size != wal_segment_size)
 		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+	result = startup_checkpoint_owner(check, self, end);
+	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+		return result;
 	result = startup_operation_formation(&scan->base, CLUSTER_WAL_STARTUP_INITIALIZING, true,
 										 check->op.input_kind, &check->formation);
 	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)

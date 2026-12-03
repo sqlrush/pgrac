@@ -9,6 +9,9 @@
 
 #include "cluster/cluster_recovery_duty.h"
 #include "cluster/cluster_semantic_activation.h" /* ACK stage enum (G3 stub) */
+#include "cluster/cluster_startup_phase.h"
+#include "miscadmin.h"
+#include "storage/proc.h"
 #include "storage/latch.h"						 /* recovery path retry stubs (MyLatch/WaitLatch) */
 
 #undef printf
@@ -26,6 +29,15 @@ UT_DEFINE_GLOBALS();
 
 static ClusterFormationSnapshotV1 snapshots[2];
 static int snapshot_call;
+static int conditional_samples;
+static int busy_sample;
+static int refresh_waits;
+static bool cache_race_on_publish;
+BackendType MyBackendType;
+bool IsUnderPostmaster;
+static ClusterStartupPhase fixture_phase;
+static int lost_sample;
+static ClusterFormationWitnessResult fence_sample;
 static bool snapshot_available;
 static ClusterFenceAuthorityProof durable_proof;
 static ClusterFenceAuthorityReadResult durable_result;
@@ -80,6 +92,7 @@ void
 pg_usleep(long microsec)
 {
 	(void)microsec;
+	refresh_waits++;
 }
 
 bool
@@ -97,8 +110,32 @@ cluster_reconfig_capture_formation_snapshot_v1(uint16 origin_thread,
 bool
 cluster_reconfig_sample_formation(uint16 origin, ClusterFormationSnapshotV1 *out, bool *pending)
 {
-	*pending = false;
-	return cluster_reconfig_capture_formation_snapshot_v1(origin, out);
+	conditional_samples++;
+	*pending = conditional_samples == busy_sample;
+	return !*pending && cluster_reconfig_capture_formation_snapshot_v1(origin, out);
+}
+
+ClusterFormationWitnessResult
+cluster_reconfig_sample_phase4_formation(uint16 origin, ClusterFormationSnapshotV1 *out)
+{
+	bool pending;
+	bool captured = cluster_reconfig_sample_formation(origin, out, &pending);
+
+	if (lost_sample == conditional_samples)
+		return CLUSTER_FORMATION_WITNESS_QUORUM_LOST;
+	if (captured)
+		return CLUSTER_FORMATION_WITNESS_READY;
+	return pending ? CLUSTER_FORMATION_WITNESS_PUBLISHING
+				   : CLUSTER_FORMATION_WITNESS_CAPABILITY_UNAVAILABLE;
+}
+
+ClusterFormationWitnessResult
+cluster_reconfig_sample_phase4_fence(ClusterFenceAuthorityProof *out)
+{
+	if (fence_sample != CLUSTER_FORMATION_WITNESS_READY)
+		return fence_sample;
+	return cluster_reconfig_read_formation_fence_snapshot(out) ? CLUSTER_FORMATION_WITNESS_READY
+															  : CLUSTER_FORMATION_WITNESS_MARKER_UNPROVEN;
 }
 
 ClusterFenceAuthorityReadResult
@@ -121,6 +158,10 @@ cluster_write_fence_authority_cache_publish_if_unchanged(const ClusterFenceMarke
 	(void)published_at_us;
 	(void)expected_sequence;
 	reader_publications++;
+	if (cache_race_on_publish) {
+		cache_sequence += 2;
+		return false;
+	}
 	return cache_publish_ok;
 }
 
@@ -277,6 +318,7 @@ GetCurrentTimestamp(void)
 	return ut_retry_now_us;
 }
 
+#undef TimestampTzPlusMilliseconds
 TimestampTz
 TimestampTzPlusMilliseconds(TimestampTz t, int64 ms)
 {
@@ -319,10 +361,10 @@ cluster_lms_is_recovery_ready(void)
 	return false;
 }
 
-int
+ClusterStartupPhase
 cluster_current_phase(void)
 {
-	return 0;
+	return fixture_phase;
 }
 
 bool
@@ -382,6 +424,12 @@ build_ready_fixture(void)
 	durable_proof.total_disk_count = 3;
 	snapshot_call = 0;
 	snapshot_available = true;
+	conditional_samples = busy_sample = refresh_waits = 0;
+	cache_race_on_publish = false;
+	MyBackendType = B_INVALID;
+	fixture_phase = CLUSTER_PHASE_PRE_INIT;
+	fence_sample = CLUSTER_FORMATION_WITNESS_READY;
+	lost_sample = 0;
 	durable_result = CLUSTER_FENCE_AUTHORITY_OK;
 	cache_publish_ok = true;
 	cache_result = CLUSTER_FENCE_CACHE_MATCH;
@@ -663,6 +711,138 @@ build_initial_postmaster_fixture(void)
 	cluster_shared_config = true;
 }
 
+UT_TEST(test_startup_refresh_returns_publishing_from_either_snapshot_to_its_owner)
+{
+	static PGPROC startup;
+
+	for (int cut = 1; cut <= 2; cut++) {
+		ClusterFormationWitnessV1 *witness = NULL;
+
+		build_initial_postmaster_fixture();
+		MyProc = &startup;
+		MyBackendType = B_STARTUP;
+		busy_sample = cut;
+		UT_ASSERT_EQ(cluster_formation_witness_build_recovery_control_wait(1, 10, &witness),
+					 CLUSTER_FORMATION_WITNESS_PUBLISHING);
+		UT_ASSERT_NULL(witness);
+		UT_ASSERT_EQ(durable_reads, cut - 1);
+		UT_ASSERT_EQ(reader_publications, 0);
+		UT_ASSERT_EQ(conditional_samples, cut);
+		UT_ASSERT_EQ(refresh_waits, 0);
+		cluster_formation_witness_destroy(&witness);
+		/* The next call must rebuild both snapshots around a new disk read. */
+		busy_sample = 0;
+		UT_ASSERT_EQ(cluster_formation_witness_build_recovery_control_wait(1, 10, &witness),
+					 CLUSTER_FORMATION_WITNESS_READY);
+		UT_ASSERT_EQ(conditional_samples, cut + 2);
+		cluster_formation_witness_destroy(&witness);
+		snapshot_available = false;
+		UT_ASSERT_EQ(cluster_formation_witness_build_recovery_control_wait(1, 10, &witness),
+					 CLUSTER_FORMATION_WITNESS_CAPABILITY_UNAVAILABLE);
+		UT_ASSERT_NULL(witness);
+	}
+	build_ready_fixture();
+}
+
+UT_TEST(test_startup_refresh_returns_marker_publication_without_starting_a_wait)
+{
+	static PGPROC startup;
+	ClusterFormationWitnessV1 *witness = NULL;
+
+	build_initial_postmaster_fixture();
+	MyProc = &startup;
+	MyBackendType = B_STARTUP;
+	cache_sequence = 3;
+	UT_ASSERT_EQ(cluster_formation_witness_build_recovery_control_wait(1, 1, &witness),
+				 CLUSTER_FORMATION_WITNESS_PUBLISHING);
+	UT_ASSERT_NULL(witness);
+	UT_ASSERT_EQ(refresh_waits, 0);
+	UT_ASSERT_EQ(durable_reads, 0);
+	cache_sequence = 4;
+	cache_race_on_publish = true;
+	UT_ASSERT_EQ(cluster_formation_witness_build_recovery_control_wait(1, 1, &witness),
+				 CLUSTER_FORMATION_WITNESS_PUBLISHING);
+	UT_ASSERT_NULL(witness);
+	UT_ASSERT_EQ(refresh_waits, 0);
+	UT_ASSERT_EQ(durable_reads, 1);
+	cache_sequence = UINT64_MAX;
+	UT_ASSERT(cluster_formation_witness_build_recovery_control_wait(1, 1, &witness)
+			  != CLUSTER_FORMATION_WITNESS_PUBLISHING);
+	UT_ASSERT_NULL(witness);
+	build_ready_fixture();
+}
+
+UT_TEST(test_phase4_live_retries_publication_from_original_quorum_proof)
+{
+	ClusterFormationWitnessV1 *witness = NULL;
+
+	build_initial_postmaster_fixture();
+	fixture_phase = CLUSTER_PHASE_4_NORMAL;
+	snapshots[0].self_join_admitted = snapshots[1].self_join_admitted = 1;
+	for (int cut = 1; cut <= 2; ++cut) {
+		conditional_samples = refresh_waits = durable_reads = reader_publications = 0;
+		busy_sample = cut;
+		UT_ASSERT_EQ(cluster_formation_witness_build_phase4_wait(1, 1, false, &witness),
+					 CLUSTER_FORMATION_WITNESS_PUBLISHING);
+		UT_ASSERT_NULL(witness);
+		UT_ASSERT_EQ(refresh_waits, 0);
+		UT_ASSERT_EQ(reader_publications, 0);
+		UT_ASSERT_EQ(durable_reads, cut - 1);
+		cluster_formation_witness_destroy(&witness);
+	}
+	busy_sample = 0;
+	durable_reads = reader_publications = qvotec_proof_reads = 0;
+	cache_sequence = 3;
+	UT_ASSERT_EQ(cluster_formation_witness_build_phase4_wait(1, 1, true, &witness),
+				 CLUSTER_FORMATION_WITNESS_PUBLISHING);
+	UT_ASSERT_NULL(witness);
+	cache_sequence = 4;
+	UT_ASSERT_EQ(cluster_formation_witness_build_phase4_wait(1, 1, true, &witness),
+				 CLUSTER_FORMATION_WITNESS_READY);
+	UT_ASSERT_NOT_NULL(witness);
+	UT_ASSERT_EQ(qvotec_proof_reads, 1);
+	cluster_formation_witness_destroy(&witness);
+	cache_drift_on_revalidation = true;
+	UT_ASSERT_EQ(cluster_formation_witness_build_phase4_wait(1, 1, true, &witness),
+				 CLUSTER_FORMATION_WITNESS_PUBLISHING);
+	UT_ASSERT_NULL(witness);
+	cache_drift_on_revalidation = false;
+	fence_sample = CLUSTER_FORMATION_WITNESS_PUBLISHING;
+	UT_ASSERT_EQ(cluster_formation_witness_build_phase4_wait(1, 1, true, &witness),
+				 CLUSTER_FORMATION_WITNESS_PUBLISHING);
+	UT_ASSERT_NULL(witness);
+	fence_sample = CLUSTER_FORMATION_WITNESS_QUORUM_LOST;
+	UT_ASSERT_EQ(cluster_formation_witness_build_phase4_wait(1, 1, true, &witness),
+				 CLUSTER_FORMATION_WITNESS_QUORUM_LOST);
+	UT_ASSERT_NULL(witness);
+	fence_sample = CLUSTER_FORMATION_WITNESS_READY;
+	for (int cut = 1; cut <= 2; ++cut) {
+		conditional_samples = 0;
+		lost_sample = cut;
+		UT_ASSERT_EQ(cluster_formation_witness_build_phase4_wait(1, 1, true, &witness),
+					 CLUSTER_FORMATION_WITNESS_QUORUM_LOST);
+		UT_ASSERT_NULL(witness);
+	}
+	lost_sample = 0;
+	/* Expired cache or an unjoined LIVE member cannot use a valid receipt. */
+	cache_result = CLUSTER_FENCE_CACHE_EXPIRED;
+	UT_ASSERT(cluster_formation_witness_build_phase4_wait(1, 1, true, &witness)
+			  != CLUSTER_FORMATION_WITNESS_READY);
+	UT_ASSERT_NULL(witness);
+	cache_result = CLUSTER_FENCE_CACHE_MATCH;
+	snapshots[0].self_join_admitted = snapshots[1].self_join_admitted = 0;
+	UT_ASSERT_EQ(cluster_formation_witness_build_phase4_wait(1, 1, true, &witness),
+				 CLUSTER_FORMATION_WITNESS_UNSTABLE);
+	UT_ASSERT_NULL(witness);
+	fixture_phase = CLUSTER_PHASE_RUNNING;
+	UT_ASSERT_EQ(cluster_formation_witness_build_phase4_wait(1, 1, false, &witness),
+				 CLUSTER_FORMATION_WITNESS_CAPABILITY_UNAVAILABLE);
+	UT_ASSERT_NULL(witness);
+	UT_ASSERT_EQ(durable_reads, 0);
+	UT_ASSERT_EQ(reader_publications, 0);
+	build_ready_fixture();
+}
+
 UT_TEST(test_shared_postmaster_uses_published_proof_without_disk_or_renewal)
 {
 	for (int cold = 0; cold < 2; ++cold) {
@@ -718,7 +898,7 @@ UT_TEST(test_shared_postmaster_missing_or_expired_proof_has_no_io_fallback)
 int
 main(void)
 {
-	UT_PLAN(10);
+	UT_PLAN(13);
 	UT_RUN(test_witness_bad_arguments_leave_null);
 	UT_RUN(test_witness_ready_borrow_revalidate_destroy);
 	UT_RUN(test_witness_unstable_or_unavailable_never_installs_handle);
@@ -727,6 +907,9 @@ main(void)
 	UT_RUN(test_recovery_control_witness_is_initial_only_and_survives_gate_open);
 	UT_RUN(test_cold_start_control_requires_exact_fence_and_stable_binding);
 	UT_RUN(test_recovery_control_failure_diagnostic_does_not_grant_a_witness);
+	UT_RUN(test_startup_refresh_returns_publishing_from_either_snapshot_to_its_owner);
+	UT_RUN(test_startup_refresh_returns_marker_publication_without_starting_a_wait);
+	UT_RUN(test_phase4_live_retries_publication_from_original_quorum_proof);
 	UT_RUN(test_shared_postmaster_uses_published_proof_without_disk_or_renewal);
 	UT_RUN(test_shared_postmaster_missing_or_expired_proof_has_no_io_fallback);
 	UT_DONE();

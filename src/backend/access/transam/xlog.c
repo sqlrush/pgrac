@@ -6237,8 +6237,13 @@ ClusterCfConsumerWaitSlice(uint64 before, const char *consumer, const char *oper
 {
 	ClusterCfAttemptObservation observed;
 
-	if (!cluster_cf_last_attempt_since(before, &observed)
-		|| !cluster_cf_attempt_wait_slice(&observed))
+	if (!cluster_cf_last_attempt_since(before, &observed))
+		return false;
+	/* No CF request was sent. The Startup caller consumes the last
+	 * fraction of its phase budget without claiming an owner or cookie. */
+	if (MyBackendType == B_STARTUP && observed.startup_budget_exhausted)
+		return true;
+	if (!cluster_cf_attempt_wait_slice(&observed))
 		return false;
 	*waiting = observed;
 	if (!*logged) {
@@ -6285,30 +6290,82 @@ ClusterCfRetirementPending(ClusterCfAttemptObservation *waiting)
 	return false;
 }
 
+/* A read that finishes late cannot grant authority. Hard failures and CF
+ * release results are classified by the caller before this success check. */
+static int64
+ClusterStartupReadTimeLeft(TimestampTz deadline, int elevel)
+{
+	int64 remaining_us;
+
+	if (deadline == DT_NOEND)
+		return PG_INT64_MAX;
+	remaining_us = deadline - GetCurrentTimestamp();
+	if (remaining_us > 0)
+		return remaining_us;
+	ereport(elevel,
+			(errcode(ERRCODE_CLUSTER_CONTROLFILE_AUTHORITY_UNAVAILABLE),
+			 errmsg("could not obtain a stable startup read before the phase deadline")));
+	return 0;
+}
+
+/* Only a publishing observation starts this wait. Keep the original phase
+ * deadline through configuration, CF retirement and later lock/CAS retries. */
+static long
+ClusterStartupReadBudget(TimestampTz *deadline, bool publishing, long limit_ms, int elevel)
+{
+	int64 remaining_us;
+
+	if (publishing && *deadline == DT_NOEND)
+		*deadline = cluster_phase_recovery_read_deadline();
+	remaining_us = ClusterStartupReadTimeLeft(*deadline, elevel);
+	while (remaining_us > 0 && remaining_us < 1000) {
+		/* Neither WaitLatch nor witness refresh can request a fractional ms. */
+		pg_usleep((long)remaining_us);
+		HandleStartupProcInterrupts();
+		CHECK_FOR_INTERRUPTS();
+		remaining_us = ClusterStartupReadTimeLeft(*deadline, elevel);
+	}
+	return (long)Min(remaining_us / 1000, limit_ms);
+}
+
 /* PGRAC: wait outside native WAL/CF critical sections for the original LMON
  * to compare actual static parent values. An object merely being published
  * proves neither application nor compatibility. No age can grant admission.
  * Author: SqlRush <sqlrush@gmail.com> */
 static void
-ClusterStartupConfigurationRequire(void)
+ClusterStartupConfigurationRequire(TimestampTz *read_deadline)
 {
 	ClusterFormationWitnessResult last_proof = CLUSTER_FORMATION_WITNESS_READY;
 
 	for (;;) {
 		ClusterConfigMountResult result;
 		ClusterFormationWitnessResult proof;
+		long refresh_ms = 0;
+		bool publishing = false;
+
 		HandleStartupProcInterrupts();
 		CHECK_FOR_INTERRUPTS();
 		ResetLatch(MyLatch);
-		if (ClusterCfRetirementPending(NULL)) {
-			(void)WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 20,
-							WAIT_EVENT_CLUSTER_STARTUP_PHASE_3);
-			continue;
-		}
+		(void)ClusterStartupReadTimeLeft(*read_deadline, FATAL);
+		if (ClusterCfRetirementPending(NULL))
+			goto wait_for_configuration;
 		/* The finite phase-3 witness may expire before configuration or native
 		 * writer installation finishes. Renew it here under the actual startup
-		 * owner, outside CF/WAL critical sections; LMON performs no disk read. */
-		proof = cluster_authority_startup_refresh_recovery(100);
+		 * owner, outside CF/WAL critical sections. During a publishing retry,
+		 * only observe QVOTEC's cache; disk refresh may require an unbounded
+		 * invalidation wait for the publisher. */
+		if (*read_deadline == DT_NOEND) {
+			TimestampTz phase_deadline = cluster_phase_recovery_read_deadline();
+
+			refresh_ms = Min((int64)100,
+							 Max((int64)0, (phase_deadline - GetCurrentTimestamp()) / 1000));
+		}
+		proof = cluster_authority_startup_refresh_recovery((int)refresh_ms);
+		/* A stable, expired marker can still be renewed by its original
+		 * owner if no publication wait was started. */
+		if (*read_deadline == DT_NOEND && refresh_ms == 0
+			&& proof == CLUSTER_FORMATION_WITNESS_CACHE_EXPIRED)
+			proof = cluster_authority_startup_refresh_recovery(100);
 		if (proof != last_proof) {
 			ereport(LOG, (errmsg("native startup control proof changed"),
 						 errdetail("PGRAC_FAMILY=STARTUP_CONTROL operation=config_mount "
@@ -6318,13 +6375,26 @@ ClusterStartupConfigurationRequire(void)
 		}
 		result = proof == CLUSTER_FORMATION_WITNESS_READY
 					 ? cluster_config_members_mount_status() : CLUSTER_CONFIG_MOUNT_UNPROVEN;
-		if (result == CLUSTER_CONFIG_MOUNT_MATCH)
+		if (result == CLUSTER_CONFIG_MOUNT_MATCH) {
+			(void)ClusterStartupReadTimeLeft(*read_deadline, FATAL);
 			return;
+		}
+		if (result == CLUSTER_CONFIG_MOUNT_QUORUM_LOST
+			|| (proof != CLUSTER_FORMATION_WITNESS_READY
+				&& (*read_deadline != DT_NOEND || proof == CLUSTER_FORMATION_WITNESS_UNSTABLE
+					|| proof == CLUSTER_FORMATION_WITNESS_CORRUPT)
+				&& cluster_authority_readiness_get() == CLUSTER_AUTHORITY_OFF))
+			ereport(FATAL, (errcode(ERRCODE_CLUSTER_CONTROLFILE_AUTHORITY_UNAVAILABLE),
+							errmsg("native startup lost its recovery authority")));
+		publishing = proof == CLUSTER_FORMATION_WITNESS_PUBLISHING
+					 || result == CLUSTER_CONFIG_MOUNT_PUBLISHING;
 		if (result == CLUSTER_CONFIG_MOUNT_MISMATCH)
 			ereport(FATAL, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 							errmsg("shared configuration is incompatible with mounted members"),
 							errdetail("PGRAC_REASON=CONFIG_COMMON_MISMATCH")));
-		(void)WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 20,
+wait_for_configuration:
+		(void)WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+						ClusterStartupReadBudget(read_deadline, publishing, 20, FATAL),
 						WAIT_EVENT_CLUSTER_STARTUP_PHASE_3);
 	}
 }
@@ -6339,7 +6409,7 @@ ClusterStartupWriterSelect(void)
 	ClusterWalSourceRef restart;
 	ClusterWalStartupImage selected;
 	ClusterControlRootResult result;
-	TimestampTz quorum_deadline = 0;
+	TimestampTz read_deadline = DT_NOEND;
 
 	if (MyBackendType != B_STARTUP || !cluster_shared_config || !cluster_enabled
 		|| !cluster_controlfile_shared_authority || clusterStartupWriterSelected
@@ -6351,39 +6421,27 @@ ClusterStartupWriterSelect(void)
 		ereport(FATAL, (errcode(ERRCODE_CLUSTER_CONTROLFILE_AUTHORITY_UNAVAILABLE),
 						errmsg("native clean startup has no exact immutable input")));
 	for (;;) {
-		long wait_ms = 20;
+		long wait_ms;
 
 		HandleStartupProcInterrupts();
 		CHECK_FOR_INTERRUPTS();
-		ClusterStartupConfigurationRequire();
-		if (quorum_deadline != 0 && GetCurrentTimestamp() >= quorum_deadline)
+		ClusterStartupConfigurationRequire(&read_deadline);
+		CLUSTER_CF_STARTUP_CALL(read_deadline,
+								result = cluster_control_root_v3_startup_advance_clean(&restart, &selected));
+		if (result != CLUSTER_CONTROL_ROOT_ADMISSION_PENDING
+			&& result != CLUSTER_CONTROL_ROOT_RECONFIG_WAIT
+			&& result != CLUSTER_CONTROL_ROOT_CAS_CONFLICT
+			&& result != CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE)
 			break;
-		result = cluster_control_root_v3_startup_advance_clean(&restart, &selected);
-		if (result == CLUSTER_CONTROL_ROOT_ADMISSION_PENDING) {
-			TimestampTz now = GetCurrentTimestamp();
-
-			quorum_deadline = cluster_phase_recovery_read_deadline();
-			if (now >= quorum_deadline)
-				break;
-			wait_ms = Min(wait_ms, (quorum_deadline - now + 999) / 1000);
-		} else if (result != CLUSTER_CONTROL_ROOT_RECONFIG_WAIT
-				   && result != CLUSTER_CONTROL_ROOT_CAS_CONFLICT
-				   && result != CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE)
-			break;
-		else
-			quorum_deadline = 0;
-		/* The original attempt dropped CF/WALR. Lock contention or a
-		 * pending collective exit witness grants no side effects. A missing
-		 * peer target is not permission to reduce the startup cohort. */
+		wait_ms = ClusterStartupReadBudget(&read_deadline,
+										   result == CLUSTER_CONTROL_ROOT_ADMISSION_PENDING,
+										   20, FATAL);
+		/* The original attempt dropped CF/WALR. Only its owned phase can
+		 * reobserve, and a missing peer never reduces the startup cohort. */
 		(void)WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, wait_ms,
 						WAIT_EVENT_CLUSTER_STARTUP_PHASE_3);
 		ResetLatch(MyLatch);
 	}
-	if (result == CLUSTER_CONTROL_ROOT_ADMISSION_PENDING)
-		ereport(
-			FATAL,
-			(errcode(ERRCODE_CLUSTER_CONTROLFILE_AUTHORITY_UNAVAILABLE),
-			 errmsg("could not obtain a stable startup quorum read before the phase deadline")));
 	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 		ereport(
 			FATAL,
@@ -6406,6 +6464,7 @@ ClusterStartupWriterSelect(void)
 		|| ControlFile->checkPointCopy.ThisTimeLineID != selected.timeline)
 		ereport(FATAL, (errcode(ERRCODE_CLUSTER_CONTROLFILE_AUTHORITY_UNAVAILABLE),
 						errmsg("native startup contradicts its selected clean input")));
+	(void)ClusterStartupReadTimeLeft(read_deadline, FATAL);
 	clusterStartupWriter = selected;
 	clusterStartupWriterSelected = true;
 }
@@ -6421,27 +6480,60 @@ cluster_wal_startup_clean_input_v1(ClusterWalStartupCleanInputV1 *out)
 	ClusterWalStartupImage observed;
 	ClusterWalStartupCleanInputV1 image = { 0 };
 	ClusterControlRootResult result;
+	TimestampTz read_deadline = DT_NOEND;
 
 	if (out == NULL)
 		return CLUSTER_CONTROL_ROOT_INVALID_ARGUMENT;
 	memset(out, 0, sizeof(*out));
-	if (MyBackendType != B_STARTUP || !cluster_shared_config || !cluster_enabled
-		|| !cluster_controlfile_shared_authority || !clusterStartupWriterSelected
-		|| clusterStartupWriterBound || clusterStartupWriterInstalled || CritSectionCount != 0
-		|| ShutdownRequestPending || InRecovery || ArchiveRecoveryRequested
-		|| ControlFile->state != DB_SHUTDOWNED || LWLockHeldByMe(ControlFileLock)
-		|| cluster_cf_held(ShareLock) || cluster_cf_held(ExclusiveLock)
-		|| clusterStartupWriter.input_kind != CLUSTER_WAL_STARTUP_CLEAN
-		|| clusterStartupWriter.phase != CLUSTER_WAL_STARTUP_INITIALIZING)
-		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
-	result = cluster_control_root_v3_startup_read_writer(
-		&clusterStartupWriter.claim.identity, clusterStartupWriter.operation_uuid, &observed);
+	for (;;) {
+		long wait_ms;
+		uint64 before;
+
+		if (MyBackendType != B_STARTUP || !cluster_shared_config || !cluster_enabled
+			|| !cluster_controlfile_shared_authority || !clusterStartupWriterSelected
+			|| clusterStartupWriterBound || clusterStartupWriterInstalled || CritSectionCount != 0
+			|| ShutdownRequestPending || InRecovery || ArchiveRecoveryRequested
+			|| ControlFile->state != DB_SHUTDOWNED || LWLockHeldByMe(ControlFileLock)
+			|| cluster_cf_held(ShareLock) || cluster_cf_held(ExclusiveLock)
+			|| clusterStartupWriter.input_kind != CLUSTER_WAL_STARTUP_CLEAN
+			|| clusterStartupWriter.phase != CLUSTER_WAL_STARTUP_INITIALIZING)
+			return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+		before = cluster_cf_attempt_sequence();
+		CLUSTER_CF_STARTUP_CALL(read_deadline,
+								result = cluster_control_root_v3_startup_read_writer(
+									&clusterStartupWriter.claim.identity,
+									clusterStartupWriter.operation_uuid, &observed));
+		if (result == CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE && read_deadline != DT_NOEND) {
+			ClusterCfAttemptObservation attempt;
+
+			if (cluster_cf_last_attempt_since(before, &attempt)
+				&& (attempt.startup_budget_exhausted || cluster_cf_attempt_wait_slice(&attempt))
+				&& ClusterStartupReadBudget(&read_deadline, false, 1, LOG) == 0)
+				return CLUSTER_CONTROL_ROOT_ADMISSION_PENDING;
+		}
+		if (result != CLUSTER_CONTROL_ROOT_ADMISSION_PENDING)
+			break;
+		HandleStartupProcInterrupts();
+		CHECK_FOR_INTERRUPTS();
+		ResetLatch(MyLatch);
+		wait_ms = ClusterStartupReadBudget(&read_deadline, true, 20, LOG);
+		if (wait_ms == 0)
+			return result;
+		(void)WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, wait_ms,
+						WAIT_EVENT_CLUSTER_STARTUP_PHASE_3);
+		HandleStartupProcInterrupts();
+		CHECK_FOR_INTERRUPTS();
+		if (ClusterStartupReadTimeLeft(read_deadline, LOG) == 0)
+			return result;
+	}
 	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 		return result;
 	if (memcmp(&observed, &clusterStartupWriter, sizeof(observed)) != 0
 		|| ControlFile->checkPoint != observed.input_record_start
 		|| ControlFile->checkPointCopy.ThisTimeLineID != observed.input_timeline)
 		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+	if (ClusterStartupReadTimeLeft(read_deadline, LOG) == 0)
+		return CLUSTER_CONTROL_ROOT_ADMISSION_PENDING;
 	image.predecessor = observed.predecessor.snapshot.identity;
 	memcpy(image.predecessor_claim_sha256, observed.predecessor.refs.claim_sha256, 32);
 	image.successor = observed.claim;
@@ -6490,9 +6582,11 @@ ClusterStartupCrashSeal(void)
 		ereport(FATAL, (errcode(ERRCODE_CLUSTER_CONTROLFILE_AUTHORITY_UNAVAILABLE),
 						errmsg("crashed shared startup has no exact immutable input")));
 	for (;;) {
+		TimestampTz read_deadline = DT_NOEND;
+
 		HandleStartupProcInterrupts();
 		CHECK_FOR_INTERRUPTS();
-		ClusterStartupConfigurationRequire();
+		ClusterStartupConfigurationRequire(&read_deadline);
 		result = cluster_control_root_v3_self_seal_v1(&restart, min_dead_us, &sealed, &token);
 		if (result != CLUSTER_CONTROL_ROOT_STALE_TOKEN
 			&& result != CLUSTER_CONTROL_ROOT_CAS_CONFLICT
@@ -6653,6 +6747,7 @@ ClusterStartupWriterBegin(const EndOfWalRecoveryInfo *input)
 	const char *operation = "read";
 	unsigned step = 0;
 	bool wait_logged = false;
+	TimestampTz read_deadline = DT_NOEND;
 	ClusterCfAttemptObservation waiting = { 0 };
 
 	if (input == NULL || MyBackendType != B_STARTUP || !cluster_shared_config || !cluster_enabled
@@ -6679,13 +6774,15 @@ ClusterStartupWriterBegin(const EndOfWalRecoveryInfo *input)
 						errmsg("native recovery result contradicts its selected clean input")));
 	for (;;) {
 		uint64 before;
+		bool publishing = false;
 
 		HandleStartupProcInterrupts();
 		CHECK_FOR_INTERRUPTS();
 		ResetLatch(MyLatch);
+		(void)ClusterStartupReadTimeLeft(read_deadline, FATAL);
 		if (ClusterCfRetirementPending(&waiting))
 			goto wait_for_owner;
-		ClusterStartupConfigurationRequire();
+		ClusterStartupConfigurationRequire(&read_deadline);
 		if (memcmp(&selected, &clusterStartupWriter, sizeof(selected)) != 0
 			|| !clusterStartupWriterSelected || clusterStartupWriterBound
 			|| clusterStartupWriterInstalled || ControlFile->state != DB_SHUTDOWNED
@@ -6698,21 +6795,26 @@ ClusterStartupWriterBegin(const EndOfWalRecoveryInfo *input)
 							errmsg("native initialization owner changed before WAL binding")));
 		before = cluster_cf_attempt_sequence();
 		if (step == 0)
-			result = cluster_control_root_v3_startup_read_writer(&selected.claim.identity,
-															 selected.operation_uuid, &routed);
+			CLUSTER_CF_STARTUP_CALL(read_deadline,
+									result = cluster_control_root_v3_startup_read_writer(
+										&selected.claim.identity, selected.operation_uuid, &routed));
 		else if (step == 1)
-			result = cluster_control_root_v3_startup_route_writer(&selected.claim.identity,
-															  selected.operation_uuid, &routed);
+			CLUSTER_CF_STARTUP_CALL(read_deadline,
+									result = cluster_control_root_v3_startup_route_writer(
+										&selected.claim.identity, selected.operation_uuid, &routed));
 		else
-			result = cluster_wal_writer_startup_prepare(&selected.claim.identity,
-													 selected.operation_uuid, &first);
+			CLUSTER_CF_STARTUP_CALL(read_deadline,
+									result = cluster_wal_writer_startup_prepare(
+										&selected.claim.identity, selected.operation_uuid, &first));
 		if (step == 2 && result != CLUSTER_CONTROL_ROOT_OK_PRIMARY
 			&& cluster_wal_writer_startup_binding_present())
 			ereport(FATAL, (errcode(ERRCODE_CLUSTER_CONTROLFILE_AUTHORITY_UNAVAILABLE),
 							errmsg("failed native WAL preparation retained a local binding")));
-		if (result == CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE
-			&& ClusterCfConsumerWaitSlice(before, "startup_writer", operation, 0, &wait_logged,
-										  &waiting))
+		publishing = result == CLUSTER_CONTROL_ROOT_ADMISSION_PENDING;
+		if (publishing
+			|| (result == CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE
+				&& ClusterCfConsumerWaitSlice(before, "startup_writer", operation, 0, &wait_logged,
+											  &waiting)))
 			goto wait_for_owner;
 		if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 			break;
@@ -6725,7 +6827,8 @@ ClusterStartupWriterBegin(const EndOfWalRecoveryInfo *input)
 		operation = step == 1 ? "route" : "prepare";
 		continue;
 wait_for_owner:
-		(void)WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 20,
+		(void)WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+						ClusterStartupReadBudget(&read_deadline, publishing, 20, FATAL),
 						WAIT_EVENT_CLUSTER_STARTUP_PHASE_3);
 	}
 	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY || first != selected.first_segment_lsn)
@@ -6735,6 +6838,7 @@ wait_for_owner:
 				 errdetail(
 					 "PGRAC_FAMILY=CONTROL_ROOT PGRAC_REASON=STARTUP_WAL_ROUTE_UNPROVEN operation=%s result=%d",
 					 operation, (int)result)));
+	(void)ClusterStartupReadTimeLeft(read_deadline, FATAL);
 	clusterStartupWriter = selected;
 	clusterStartupWriterBound = true;
 	return first;
@@ -8834,6 +8938,7 @@ ClusterStartupCheckpointPublish(const ControlFileData *candidate, XLogRecPtr end
 	ClusterControlRootFileToken token;
 	ControlFileData selected;
 	bool durable_selected = false, install_selected = false, wait_logged = false;
+	TimestampTz read_deadline = DT_NOEND;
 	ClusterCfAttemptObservation waiting = { 0 };
 	uint32 node = clusterStartupWriter.claim.identity.origin_node_id;
 
@@ -8848,11 +8953,13 @@ ClusterStartupCheckpointPublish(const ControlFileData *candidate, XLogRecPtr end
 						errmsg("native successor publication requires its bound initializer")));
 	for (;;) {
 		uint64 before;
+		bool publishing = false;
 		const char *operation = !durable_selected ? "durable" : !install_selected ? "install" : "readback";
 
 		HandleStartupProcInterrupts();
 		CHECK_FOR_INTERRUPTS();
 		ResetLatch(MyLatch);
+		(void)ClusterStartupReadTimeLeft(read_deadline, ERROR);
 		if (ClusterCfRetirementPending(&waiting))
 			goto wait_for_owner;
 		if (ShutdownRequestPending
@@ -8863,23 +8970,27 @@ ClusterStartupCheckpointPublish(const ControlFileData *candidate, XLogRecPtr end
 							errmsg("native successor publication lost its initialization owner")));
 		before = cluster_cf_attempt_sequence();
 		if (!durable_selected) {
-			result = cluster_control_root_v3_startup_checkpoint(
-				&clusterStartupWriter.claim.identity, clusterStartupWriter.operation_uuid,
-				candidate, end, &durable);
+			CLUSTER_CF_STARTUP_CALL(read_deadline,
+									result = cluster_control_root_v3_startup_checkpoint(
+										&clusterStartupWriter.claim.identity,
+										clusterStartupWriter.operation_uuid, candidate, end, &durable));
 			if (result == CLUSTER_CONTROL_ROOT_OK_PRIMARY) {
 				durable_selected = true;
 				continue;
 			}
 		} else if (!install_selected) {
-			result = cluster_wal_thread_install_startup(&durable);
+			CLUSTER_CF_STARTUP_CALL(read_deadline, result = cluster_wal_thread_install_startup(&durable));
 			if (result == CLUSTER_CONTROL_ROOT_OK_PRIMARY) {
 				install_selected = true;
 				continue;
 			}
 		} else {
 			/* CF01 has no ROOT result to classify. Do not synthesize one. */
+			bool locked;
+
 			root = palloc(sizeof(*root));
-			if (cluster_cf_lock(ShareLock))
+			CLUSTER_CF_STARTUP_CALL(read_deadline, locked = cluster_cf_lock(ShareLock));
+			if (locked)
 				break;
 			pfree(root);
 			if (ClusterCfConsumerWaitSlice(before, "startup_checkpoint", operation, 0, &wait_logged,
@@ -8888,7 +8999,8 @@ ClusterStartupCheckpointPublish(const ControlFileData *candidate, XLogRecPtr end
 			ereport(ERROR, (errcode(ERRCODE_CLUSTER_CONTROLFILE_AUTHORITY_UNAVAILABLE),
 							errmsg("could not read the installed native successor")));
 		}
-		if (result != CLUSTER_CONTROL_ROOT_CAS_CONFLICT
+		publishing = result == CLUSTER_CONTROL_ROOT_ADMISSION_PENDING;
+		if (!publishing && result != CLUSTER_CONTROL_ROOT_CAS_CONFLICT
 			&& !(result == CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE
 				 && ClusterCfConsumerWaitSlice(before, "startup_checkpoint", operation, 0,
 											   &wait_logged, &waiting)))
@@ -8898,7 +9010,8 @@ ClusterStartupCheckpointPublish(const ControlFileData *candidate, XLogRecPtr end
 				 errdetail("PGRAC_FAMILY=CONTROL_ROOT PGRAC_REASON=STARTUP_CHECKPOINT_UNPROVEN result=%d",
 						   (int)result)));
 wait_for_owner:
-		(void)WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 20,
+		(void)WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+						ClusterStartupReadBudget(&read_deadline, publishing, 20, ERROR),
 						WAIT_EVENT_CLUSTER_STARTUP_PHASE_3);
 	}
 	/* Read only the installed projection. A readback wait did not repeat
@@ -8944,7 +9057,33 @@ wait_for_owner:
 			 errdetail(
 				 "PGRAC_FAMILY=CONTROL_ROOT PGRAC_REASON=STARTUP_INSTALL_VIEW_UNPROVEN result=%d",
 				 (int)result)));
-	LWLockAcquire(ControlFileLock, LW_EXCLUSIVE);
+	if (read_deadline == DT_NOEND)
+		LWLockAcquire(ControlFileLock, LW_EXCLUSIVE);
+	else {
+		/* The projection is already durable and read back. Wait for only
+		 * its local copy, outside CF/WALR, without redoing either step. */
+		for (;;) {
+			ResetLatch(MyLatch);
+			HandleStartupProcInterrupts();
+			CHECK_FOR_INTERRUPTS();
+			(void)ClusterStartupReadTimeLeft(read_deadline, ERROR);
+			if (LWLockConditionalAcquire(ControlFileLock, LW_EXCLUSIVE))
+				break;
+			(void)WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+							ClusterStartupReadBudget(&read_deadline, false, 20, ERROR),
+							WAIT_EVENT_CLUSTER_STARTUP_PHASE_3);
+			if (!cluster_wal_writer_startup_matches(&clusterStartupWriter.claim.identity,
+													clusterStartupWriter.operation_uuid,
+													clusterStartupWriter.first_segment_lsn))
+				ereport(ERROR, (errcode(ERRCODE_CLUSTER_CONTROLFILE_AUTHORITY_UNAVAILABLE),
+								errmsg("native successor publication lost its initialization owner")));
+		}
+		if (GetCurrentTimestamp() >= read_deadline) {
+			LWLockRelease(ControlFileLock);
+			ereport(ERROR, (errcode(ERRCODE_CLUSTER_CONTROLFILE_AUTHORITY_UNAVAILABLE),
+							errmsg("could not install the stable startup checkpoint before the phase deadline")));
+		}
+	}
 	*ControlFile = selected;
 	LWLockRelease(ControlFileLock);
 	clusterStartupWriterInstalled = true;

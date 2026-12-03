@@ -572,6 +572,8 @@ cluster_qvotec_admission_publishing(const ClusterQvotecAdmissionCheck *check)
 
 /* Only PRESENT admits. Retry PUBLISHING under the caller's existing deadline. */
 extern ClusterQuorumRead cluster_qvotec_read_quorum(void);
+/* Shared-mode member coverage must use the same admitted storage view. */
+extern ClusterQuorumRead cluster_qvotec_read_quorum_sample(ClusterQvotecAdmissionCheck *out);
 
 /* Shape A (crash-rejoin re-declare barrier): prior-incarnation self-slot
  * carried ALIVE at startup => this boot follows an UNCLEAN death. */

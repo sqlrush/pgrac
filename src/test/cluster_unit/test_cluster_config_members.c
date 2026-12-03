@@ -85,6 +85,12 @@ cluster_reconfig_lmon_snapshot_r4_membership(ClusterR4MembershipSnapshot *out)
 	out->local_self_boot_incarnation = live.admitted_incarnation[cluster_node_id];
 	return member_available;
 }
+ClusterMountMembershipRead
+cluster_reconfig_read_mount_membership(ClusterR4MembershipSnapshot *out)
+{
+	return cluster_reconfig_lmon_snapshot_r4_membership(out) ? CLUSTER_MOUNT_MEMBERSHIP_READY
+															: CLUSTER_MOUNT_MEMBERSHIP_UNPROVEN;
+}
 uint32
 cluster_ic_local_capability_word(void)
 {

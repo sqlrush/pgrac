@@ -1280,7 +1280,8 @@ struct ClusterFormationWitnessV1 {
 typedef enum ClusterFormationWitnessMode {
 	CLUSTER_FORMATION_WITNESS_MODE_DUTY = 0,
 	CLUSTER_FORMATION_WITNESS_MODE_LIVE = 1,
-	CLUSTER_FORMATION_WITNESS_MODE_RECOVERY_CONTROL = 2
+	CLUSTER_FORMATION_WITNESS_MODE_RECOVERY_CONTROL = 2,
+	CLUSTER_FORMATION_WITNESS_MODE_PHASE4
 } ClusterFormationWitnessMode;
 
 static uint64
@@ -1317,15 +1318,37 @@ formation_authority_result(ClusterFenceAuthorityReadResult result)
 }
 
 static ClusterFormationWitnessResult
+formation_witness_capture(uint16 origin_thread, ClusterFormationSnapshotV1 *snapshot,
+						  bool startup_refresh, bool phase4)
+{
+	bool pending = false;
+
+	if (phase4)
+		return cluster_reconfig_sample_phase4_formation(origin_thread, snapshot);
+	if (startup_refresh) {
+		if (cluster_reconfig_sample_formation(origin_thread, snapshot, &pending))
+			return CLUSTER_FORMATION_WITNESS_READY;
+		if (pending)
+			return CLUSTER_FORMATION_WITNESS_PUBLISHING;
+	} else if (cluster_reconfig_capture_formation_snapshot_v1(origin_thread, snapshot))
+		return CLUSTER_FORMATION_WITNESS_READY;
+	return CLUSTER_FORMATION_WITNESS_CAPABILITY_UNAVAILABLE;
+}
+
+static ClusterFormationWitnessResult
 formation_witness_build_wait_internal(uint16 origin_thread, bool opening_new_duty,
-									  ClusterFormationWitnessMode mode, int timeout_ms,
+									  ClusterFormationWitnessMode mode, int timeout_ms, bool publication_wait,
 									  ClusterFormationWitnessV1 **out)
 {
 	ClusterFormationWitnessResult last = CLUSTER_FORMATION_WITNESS_UNSTABLE;
 	uint64 start_us;
 	uint64 deadline_us;
-	bool published_proof = cluster_shared_config && MyProc == NULL
+	bool phase4 = mode == CLUSTER_FORMATION_WITNESS_MODE_PHASE4;
+	bool startup_refresh = cluster_shared_config && MyBackendType == B_STARTUP && MyProc != NULL
 						   && mode == CLUSTER_FORMATION_WITNESS_MODE_RECOVERY_CONTROL;
+	bool published_proof = (phase4 && publication_wait)
+						   || (cluster_shared_config && MyProc == NULL
+							   && mode == CLUSTER_FORMATION_WITNESS_MODE_RECOVERY_CONTROL);
 
 	formation_diagnostic_reset(origin_thread);
 	if (out == NULL || *out != NULL || origin_thread == 0 || origin_thread > CLUSTER_MAX_NODES
@@ -1348,20 +1371,31 @@ formation_witness_build_wait_internal(uint16 origin_thread, bool opening_new_dut
 		formation_diagnostic_reset(origin_thread);
 		proof_sequence = cluster_write_fence_authority_cache_sequence();
 		if ((proof_sequence & UINT64_C(1)) != 0 || proof_sequence >= UINT64_MAX - 1) {
+			if (startup_refresh || phase4) {
+				last = proof_sequence >= UINT64_MAX - 1 ? CLUSTER_FORMATION_WITNESS_CAPABILITY_UNAVAILABLE
+													   : CLUSTER_FORMATION_WITNESS_PUBLISHING;
+				return formation_diagnostic_result(last, "fence.cache_sequence");
+			}
 			last = formation_diagnostic_result(CLUSTER_FORMATION_WITNESS_UNSTABLE,
 											   "fence.cache_sequence");
 			goto retry;
 		}
-		if (!cluster_reconfig_capture_formation_snapshot_v1(origin_thread, &f1))
-			return formation_diagnostic_result(CLUSTER_FORMATION_WITNESS_CAPABILITY_UNAVAILABLE,
-											   "snapshot.first");
+		last = formation_witness_capture(origin_thread, &f1, startup_refresh, phase4);
+		if (last != CLUSTER_FORMATION_WITNESS_READY)
+			return formation_diagnostic_result(last, "snapshot.first");
 		formation_diagnostic_snapshot(&f1, origin_thread);
 		/* The postmaster cannot turn its 1ms wait into competing voting I/O.
 		 * Only QVOTEC refreshes this proof, under the unchanged disk judge. */
-		read_result = published_proof ? (cluster_reconfig_read_formation_fence_snapshot(&authority)
-											 ? CLUSTER_FENCE_AUTHORITY_OK
-											 : CLUSTER_FENCE_AUTHORITY_NO_MAJORITY)
-									  : cluster_write_fence_read_durable_authority(&authority);
+		if (phase4 && published_proof) {
+			last = cluster_reconfig_sample_phase4_fence(&authority);
+			if (last != CLUSTER_FORMATION_WITNESS_READY)
+				return formation_diagnostic_result(last, "fence.phase4_receipt");
+			read_result = CLUSTER_FENCE_AUTHORITY_OK;
+		} else if (published_proof)
+			read_result = cluster_reconfig_read_formation_fence_snapshot(&authority)
+							  ? CLUSTER_FENCE_AUTHORITY_OK : CLUSTER_FENCE_AUTHORITY_NO_MAJORITY;
+		else
+			read_result = cluster_write_fence_read_durable_authority(&authority);
 		formation_last_diagnostic.fence_result = read_result;
 		formation_last_diagnostic.fence_captured = read_result == CLUSTER_FENCE_AUTHORITY_OK;
 		formation_last_diagnostic.fence_agree = authority.agree_disk_count;
@@ -1370,12 +1404,12 @@ formation_witness_build_wait_internal(uint16 origin_thread, bool opening_new_dut
 		formation_last_diagnostic.predicate = "fence.authority_read";
 		last = formation_authority_result(read_result);
 		if (last == CLUSTER_FORMATION_WITNESS_READY) {
-			if (!cluster_reconfig_capture_formation_snapshot_v1(origin_thread, &f2))
-				return formation_diagnostic_result(CLUSTER_FORMATION_WITNESS_CAPABILITY_UNAVAILABLE,
-												   "snapshot.second");
+			last = formation_witness_capture(origin_thread, &f2, startup_refresh, phase4);
+			if (last != CLUSTER_FORMATION_WITNESS_READY)
+				return formation_diagnostic_result(last, "snapshot.second");
 			formation_diagnostic_snapshot(&f2, origin_thread);
 			formation_last_diagnostic.predicate = "formation.decision";
-			if (mode == CLUSTER_FORMATION_WITNESS_MODE_LIVE)
+			if (phase4 || mode == CLUSTER_FORMATION_WITNESS_MODE_LIVE)
 				last = formation_witness_decide_live_v1(&f1, &authority, &f2, origin_thread);
 			else if (mode == CLUSTER_FORMATION_WITNESS_MODE_RECOVERY_CONTROL)
 				last = formation_witness_decide_recovery_control_v1(&f1, &authority, &f2,
@@ -1391,16 +1425,29 @@ formation_witness_build_wait_internal(uint16 origin_thread, bool opening_new_dut
 					return formation_diagnostic_result(
 						CLUSTER_FORMATION_WITNESS_CAPABILITY_UNAVAILABLE, "clock");
 				if (published_proof) {
+					bool pending = false;
 					ClusterFenceAuthorityCacheResult cached
-						= cluster_write_fence_revalidate_cached_nowait(&authority.marker, now_us);
-					if (cached != CLUSTER_FENCE_CACHE_MATCH
-						|| cluster_write_fence_authority_cache_sequence() != proof_sequence) {
+						= cluster_write_fence_sample_cached(&authority.marker, now_us, &pending);
+					uint64 after = cluster_write_fence_authority_cache_sequence();
+
+					if (cached != CLUSTER_FENCE_CACHE_MATCH || after != proof_sequence) {
+						if (phase4 && after < UINT64_MAX - 1
+							&& (pending || (cached == CLUSTER_FENCE_CACHE_MATCH && after != proof_sequence)))
+							return formation_diagnostic_result(CLUSTER_FORMATION_WITNESS_PUBLISHING,
+															   "fence.cache_revalidate");
 						last = formation_diagnostic_result(CLUSTER_FORMATION_WITNESS_UNSTABLE,
 														   "fence.cache_revalidate");
 						goto retry;
 					}
 				} else if (!cluster_write_fence_authority_cache_publish_if_unchanged(
 							   &authority.marker, now_us, proof_sequence)) {
+					if (startup_refresh || phase4) {
+						uint64 after = cluster_write_fence_authority_cache_sequence();
+
+						if (after != proof_sequence && after < UINT64_MAX - 1)
+							return formation_diagnostic_result(CLUSTER_FORMATION_WITNESS_PUBLISHING,
+															   "fence.cache_publish");
+					}
 					last = formation_diagnostic_result(CLUSTER_FORMATION_WITNESS_UNSTABLE,
 													   "fence.cache_publish");
 					goto retry;
@@ -1427,6 +1474,8 @@ formation_witness_build_wait_internal(uint16 origin_thread, bool opening_new_dut
 			&& last != CLUSTER_FORMATION_WITNESS_IO_FAILED)
 			return formation_diagnostic_result(last, formation_last_diagnostic.predicate);
 	retry:
+		if (phase4)
+			return last;  /* The phase owner checks the same binding and deadline on every retry. */
 		now_us = formation_monotonic_us();
 		if (now_us == 0 || now_us >= deadline_us)
 			return formation_diagnostic_result(last, formation_last_diagnostic.predicate);
@@ -1439,7 +1488,7 @@ cluster_formation_witness_build_wait(uint16 origin_thread, bool opening_new_duty
 									 ClusterFormationWitnessV1 **out)
 {
 	return formation_witness_build_wait_internal(
-		origin_thread, opening_new_duty, CLUSTER_FORMATION_WITNESS_MODE_DUTY, timeout_ms, out);
+		origin_thread, opening_new_duty, CLUSTER_FORMATION_WITNESS_MODE_DUTY, timeout_ms, false, out);
 }
 
 ClusterFormationWitnessResult
@@ -1447,7 +1496,19 @@ cluster_formation_witness_build_live_wait(uint16 origin_thread, int timeout_ms,
 										  ClusterFormationWitnessV1 **out)
 {
 	return formation_witness_build_wait_internal(
-		origin_thread, false, CLUSTER_FORMATION_WITNESS_MODE_LIVE, timeout_ms, out);
+		origin_thread, false, CLUSTER_FORMATION_WITNESS_MODE_LIVE, timeout_ms, false, out);
+}
+
+ClusterFormationWitnessResult
+cluster_formation_witness_build_phase4_wait(uint16 origin_thread, int timeout_ms, bool publication_wait,
+										   ClusterFormationWitnessV1 **out)
+{
+	if (!cluster_shared_config || IsUnderPostmaster || MyProc != NULL
+		|| cluster_current_phase() != CLUSTER_PHASE_4_NORMAL)
+		return CLUSTER_FORMATION_WITNESS_CAPABILITY_UNAVAILABLE;
+	return formation_witness_build_wait_internal(origin_thread, false,
+												 CLUSTER_FORMATION_WITNESS_MODE_PHASE4,
+												 timeout_ms, publication_wait, out);
 }
 
 ClusterFormationWitnessResult
@@ -1455,7 +1516,7 @@ cluster_formation_witness_build_recovery_control_wait(uint16 origin_thread, int 
 													  ClusterFormationWitnessV1 **out)
 {
 	return formation_witness_build_wait_internal(
-		origin_thread, false, CLUSTER_FORMATION_WITNESS_MODE_RECOVERY_CONTROL, timeout_ms, out);
+		origin_thread, false, CLUSTER_FORMATION_WITNESS_MODE_RECOVERY_CONTROL, timeout_ms, false, out);
 }
 
 ClusterFormationWitnessResult

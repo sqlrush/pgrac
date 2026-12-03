@@ -291,6 +291,7 @@ typedef struct ClusterColdFormationState {
 static ClusterColdFormationState cold_formation_state;
 static uint64 cold_formation_commit_nonce = 0;
 static bool cluster_reconfig_startup_formation_current_locked(void);
+static bool cluster_reconfig_sample_startup_formation_locked(uint64 epoch, bool *pending, bool *quorum_lost);
 static bool cluster_reconfig_observed_formation_read(ClusterFormationCommitMarker *marker,
 													 uint64 *incarnations);
 
@@ -843,48 +844,70 @@ cluster_reconfig_capture_formation_locked(int32 origin_node, ClusterFormationSna
 	out->local_epoch = cluster_epoch_get_current();
 }
 
-bool
-cluster_reconfig_sample_formation(uint16 origin_thread, ClusterFormationSnapshotV1 *out,
-								  bool *pending)
+static bool
+cluster_reconfig_sample_formation_internal(uint16 origin_thread, ClusterFormationSnapshotV1 *out,
+								  bool *pending, bool *quorum_lost)
 {
 	int32 origin_node;
 
-	*pending = false;
+	if (pending != NULL)
+		*pending = false;
 	if (out == NULL || origin_thread == 0 || origin_thread > CLUSTER_MAX_NODES
 		|| ReconfigShmem == NULL)
 		return false;
 	origin_node = (int32)origin_thread - 1;
 	memset(out, 0, sizeof(*out));
-	/* A1: Postmaster drives phase 3 before StartupProcess exists, so it has
-	 * no PGPROC with which LWLockAcquire could queue.  Preserve blocking
-	 * snapshot semantics for ordinary processes; the no-PGPROC caller may
-	 * only take an immediately available shared lock and lets the existing
-	 * phase-3 deadline loop retry contention. */
-	if (MyProc == NULL) {
+	/* Postmaster has no PGPROC. Startup may own CF and must release it
+	 * before waiting on a publishing formation. */
+	if (MyProc == NULL || (pending != NULL && MyBackendType == B_STARTUP)) {
 		if (!LWLockConditionalAcquire(&ReconfigShmem->lock, LW_SHARED)) {
-			*pending = true;
+			if (pending != NULL)
+				*pending = true;
 			return false;
 		}
 	} else
 		LWLockAcquire(&ReconfigShmem->lock, LW_SHARED);
 	cluster_reconfig_capture_formation_locked(origin_node, out);
-	if (cluster_reconfig_startup_formation_current_locked())
+	/* Legacy observers can consume a snapshot with no qualified generation.
+	 * Startup owners must distinguish that stable fact from publication. */
+	if (pending != NULL ? cluster_reconfig_sample_startup_formation_locked(out->local_epoch, pending, quorum_lost)
+						: cluster_reconfig_startup_formation_current_locked())
 		out->startup_formation_generation = ReconfigShmem->startup_formation.formation_generation;
 	LWLockRelease(&ReconfigShmem->lock);
 	if (out->local_epoch != cluster_epoch_get_current()) {
-		memset(out, 0, sizeof(*out));
-		return false;
-	}
-	return true;
+		if (pending != NULL)
+			*pending = false;
+	} else if ((pending == NULL || !*pending) && (quorum_lost == NULL || !*quorum_lost))
+		return true;
+	memset(out, 0, sizeof(*out));
+	return false;
+}
+
+bool
+cluster_reconfig_sample_formation(uint16 origin_thread, ClusterFormationSnapshotV1 *out, bool *pending)
+{
+	return cluster_reconfig_sample_formation_internal(origin_thread, out, pending, NULL);
+}
+
+ClusterFormationWitnessResult
+cluster_reconfig_sample_phase4_formation(uint16 origin_thread, ClusterFormationSnapshotV1 *out)
+{
+	bool pending = false;
+	bool lost = false;
+
+	if (cluster_reconfig_sample_formation_internal(origin_thread, out, &pending, &lost))
+		return CLUSTER_FORMATION_WITNESS_READY;
+	if (lost)
+		return CLUSTER_FORMATION_WITNESS_QUORUM_LOST;
+	return pending ? CLUSTER_FORMATION_WITNESS_PUBLISHING
+				   : CLUSTER_FORMATION_WITNESS_CAPABILITY_UNAVAILABLE;
 }
 
 bool
 cluster_reconfig_capture_formation_snapshot_v1(uint16 origin_thread,
 											   ClusterFormationSnapshotV1 *out)
 {
-	bool pending;
-
-	return cluster_reconfig_sample_formation(origin_thread, out, &pending);
+	return cluster_reconfig_sample_formation(origin_thread, out, NULL);
 }
 
 static void
@@ -7882,17 +7905,45 @@ out:
 	return valid;
 }
 
+/* Mount needs the verdict from the read that refused. A second observation
+ * can already belong to a different publication. Other projections retain
+ * their existing boolean admission and storage coverage checks. */
+static bool
+cluster_reconfig_r4_quorum_current(const ClusterR4MembershipSnapshot *members,
+								   ClusterMountMembershipRead *failure)
+{
+	ClusterQvotecAdmissionCheck check;
+	ClusterQuorumRead quorum;
+
+	if (failure == NULL)
+		return cluster_qvotec_get_status() == CLUSTER_QVOTEC_READY && cluster_qvotec_in_quorum();
+
+	quorum = cluster_qvotec_read_quorum_sample(&check);
+	if (quorum != CLUSTER_QUORUM_PRESENT) {
+		*failure = quorum == CLUSTER_QUORUM_PUBLISHING ? CLUSTER_MOUNT_MEMBERSHIP_PUBLISHING
+													   : CLUSTER_MOUNT_MEMBERSHIP_QUORUM_LOST;
+		return false;
+	}
+	return cluster_qvotec_get_status() == CLUSTER_QVOTEC_READY
+		   && (members == NULL || !cluster_shared_config
+			   || (check.storage.stable && check.storage.result == CLUSTER_STORAGE_CHECK_ALLOWED
+				   && (members->admitted_members_lo & ~check.storage.view.members[0]) == 0
+				   && (members->admitted_members_hi & ~check.storage.view.members[1]) == 0));
+}
+
 static bool
 cluster_reconfig_r4_membership_observations_current(
 	ClusterR4MembershipSnapshot *candidate, bool freeze_generations,
-	const ClusterSemanticActivationRecord *stop_record, const uint8 *stop_root, int32 terminal_peer)
+	const ClusterSemanticActivationRecord *stop_record, const uint8 *stop_root, int32 terminal_peer,
+	ClusterMountMembershipRead *failure)
 {
 	int node;
 
-	if (candidate == NULL || cluster_qvotec_get_status() != CLUSTER_QVOTEC_READY
-		|| !cluster_qvotec_in_quorum() || cluster_epoch_get_current() != candidate->formation_epoch
-		|| !cluster_storage_quorum_allows_members(candidate->admitted_members_lo,
-												  candidate->admitted_members_hi)
+	if (candidate == NULL || !cluster_reconfig_r4_quorum_current(candidate, failure)
+		|| cluster_epoch_get_current() != candidate->formation_epoch
+		|| (failure == NULL
+			&& !cluster_storage_quorum_allows_members(candidate->admitted_members_lo,
+													 candidate->admitted_members_hi))
 		|| cluster_qvotec_get_self_incarnation() != candidate->local_self_boot_incarnation)
 		return false;
 	for (node = 0; node < CLUSTER_MAX_NODES; node++) {
@@ -7921,6 +7972,20 @@ cluster_reconfig_r4_membership_observations_current(
 	return true;
 }
 
+/* The mount owner retries only within its phase deadline, including when
+ * Startup has a PGPROC. The other observers retain their lock contract. */
+static bool
+cluster_reconfig_r4_snapshot_lock(int32 terminal_peer, ClusterMountMembershipRead *failure)
+{
+	if (terminal_peer < 0 && failure == NULL)
+		return cluster_reconfig_handoff_lock_acquire(LW_SHARED);
+	if (LWLockConditionalAcquire(&ReconfigShmem->lock, LW_SHARED))
+		return true;
+	if (failure != NULL)
+		*failure = CLUSTER_MOUNT_MEMBERSHIP_PUBLISHING;
+	return false;
+}
+
 /* Exact projection of the admitted MEMBER SSOT, also used by initial mount.
  * A postmaster observer must never queue without a PGPROC. This
  * helper is observation-only: it copies under the reconfiguration lock,
@@ -7929,7 +7994,8 @@ cluster_reconfig_r4_membership_observations_current(
 static bool
 cluster_reconfig_lmon_snapshot_r4_membership_internal(
 	ClusterR4MembershipSnapshot *out, const ClusterSemanticActivationRecord *stop_record,
-	const uint8 *stop_root, int32 terminal_peer)
+	const uint8 *stop_root, int32 terminal_peer,
+	ClusterMountMembershipRead *failure)
 {
 	ClusterR4MembershipSnapshot candidate;
 	uint64 self_bit;
@@ -7940,15 +8006,14 @@ cluster_reconfig_lmon_snapshot_r4_membership_internal(
 		memset(out, 0, sizeof(*out));
 	if (ReconfigShmem == NULL || out == NULL || cluster_node_id < 0
 		|| cluster_node_id >= CLUSTER_MAX_NODES
-		|| cluster_qvotec_get_status() != CLUSTER_QVOTEC_READY || !cluster_qvotec_in_quorum())
+		|| !cluster_reconfig_r4_quorum_current(NULL, failure))
 		return false;
 	memset(&candidate, 0, sizeof(candidate));
 	candidate.local_self_boot_incarnation = cluster_qvotec_get_self_incarnation();
 	if (candidate.local_self_boot_incarnation == 0)
 		return false;
 
-	if (!(terminal_peer >= 0 ? LWLockConditionalAcquire(&ReconfigShmem->lock, LW_SHARED)
-							 : cluster_reconfig_handoff_lock_acquire(LW_SHARED)))
+	if (!cluster_reconfig_r4_snapshot_lock(terminal_peer, failure))
 		return false;
 	candidate.formation_epoch = cluster_epoch_get_current();
 	for (node = 0; node < CLUSTER_MAX_NODES; node++) {
@@ -7975,11 +8040,10 @@ cluster_reconfig_lmon_snapshot_r4_membership_internal(
 								 : (candidate.admitted_members_hi & self_bit) == 0)
 		|| candidate.admitted_incarnation[cluster_node_id] != candidate.local_self_boot_incarnation
 		|| !cluster_reconfig_r4_membership_observations_current(&candidate, true, stop_record,
-																stop_root, terminal_peer))
+																stop_root, terminal_peer, failure))
 		return false;
 
-	if (!(terminal_peer >= 0 ? LWLockConditionalAcquire(&ReconfigShmem->lock, LW_SHARED)
-							 : cluster_reconfig_handoff_lock_acquire(LW_SHARED)))
+	if (!cluster_reconfig_r4_snapshot_lock(terminal_peer, failure))
 		return false;
 	if (cluster_epoch_get_current() != candidate.formation_epoch)
 		exact = false;
@@ -7998,16 +8062,26 @@ cluster_reconfig_lmon_snapshot_r4_membership_internal(
 	LWLockRelease(&ReconfigShmem->lock);
 	if (!exact
 		|| !cluster_reconfig_r4_membership_observations_current(&candidate, false, stop_record,
-																stop_root, terminal_peer))
+																stop_root, terminal_peer, failure))
 		return false;
 	*out = candidate;
 	return true;
 }
 
+ClusterMountMembershipRead
+cluster_reconfig_read_mount_membership(ClusterR4MembershipSnapshot *out)
+{
+	ClusterMountMembershipRead failure = CLUSTER_MOUNT_MEMBERSHIP_UNPROVEN;
+
+	if (cluster_reconfig_lmon_snapshot_r4_membership_internal(out, NULL, NULL, -1, &failure))
+		return CLUSTER_MOUNT_MEMBERSHIP_READY;
+	return failure;
+}
+
 bool
 cluster_reconfig_lmon_snapshot_r4_membership(ClusterR4MembershipSnapshot *out)
 {
-	return cluster_reconfig_lmon_snapshot_r4_membership_internal(out, NULL, NULL, -1);
+	return cluster_reconfig_lmon_snapshot_r4_membership_internal(out, NULL, NULL, -1, NULL);
 }
 
 bool
@@ -8021,7 +8095,7 @@ cluster_reconfig_terminal_peer_membership(int32 peer_node_id, ClusterR4Membershi
 	if (out == NULL || cut == 0 || peer_node_id < 0 || peer_node_id >= CLUSTER_MAX_NODES
 		|| peer_node_id == cluster_node_id
 		|| !cluster_reconfig_lmon_snapshot_r4_membership_internal(&candidate, NULL, NULL,
-																  peer_node_id)
+																  peer_node_id, NULL)
 		|| candidate.admitted_incarnation[peer_node_id] == 0
 		|| !cluster_membership_cut_generation_current(cut))
 		return false;
@@ -8067,7 +8141,7 @@ cluster_reconfig_normal_stop_snapshot_admitted_membership(
 	if (open_record == NULL || root_descriptor == NULL || out_members_lo == NULL
 		|| out_members_hi == NULL || out_formation_epoch == NULL
 		|| !cluster_reconfig_lmon_snapshot_r4_membership_internal(&snapshot, open_record,
-																  root_descriptor, -1))
+																  root_descriptor, -1, NULL))
 		return false;
 	*out_members_lo = snapshot.admitted_members_lo;
 	*out_members_hi = snapshot.admitted_members_hi;
@@ -8907,7 +8981,7 @@ cluster_reconfig_formation_qvotec_publish_disk_snapshot(
 }
 
 static bool
-cluster_reconfig_formation_disk_snapshot_current(void)
+cluster_reconfig_formation_disk_snapshot_fresh(void)
 {
 	const ClusterFormationDiskSnapshot *s = &ReconfigShmem->formation_disk_snapshot;
 	uint64 now = cluster_storage_quorum_now_us();
@@ -8916,40 +8990,69 @@ cluster_reconfig_formation_disk_snapshot_current(void)
 	return cluster_write_fence_enforcement == CLUSTER_WRITE_FENCE_ENFORCE_ON && s->complete
 		   && s->sampled_at_us > 0 && now >= s->sampled_at_us && now - s->sampled_at_us < lease
 		   && s->self_incarnation != 0
-		   && s->self_incarnation == cluster_qvotec_get_self_incarnation()
-		   && cluster_qvotec_in_quorum();
+		   && s->self_incarnation == cluster_qvotec_get_self_incarnation();
+}
+
+static bool
+cluster_reconfig_formation_disk_snapshot_current(void)
+{
+	return cluster_reconfig_formation_disk_snapshot_fresh() && cluster_qvotec_in_quorum();
 }
 
 /* QVOTEC's original majority proof, for the postmaster's phase3 consumer.
  * The consumer must also revalidate the exact tuple against the 5s fence
  * cache; neither reading nor copying this sample renews it.
  * Author: SqlRush <sqlrush@gmail.com> */
-bool
-cluster_reconfig_read_formation_fence_snapshot(ClusterFenceAuthorityProof *out)
+static ClusterFormationWitnessResult
+cluster_reconfig_fence_snapshot(ClusterFenceAuthorityProof *out, bool phase4)
 {
 	bool valid;
+	ClusterFormationWitnessResult refused = CLUSTER_FORMATION_WITNESS_MARKER_UNPROVEN;
 	const ClusterFenceAuthorityProof *proof;
 
 	if (out == NULL)
-		return false;
+		return CLUSTER_FORMATION_WITNESS_MARKER_UNPROVEN;
 	memset(out, 0, sizeof(*out));
 	if (ReconfigShmem == NULL || !cluster_shared_config)
-		return false;
-	if (MyProc == NULL) {
+		return CLUSTER_FORMATION_WITNESS_MARKER_UNPROVEN;
+	if (MyProc == NULL || phase4) {
 		if (!LWLockConditionalAcquire(&ReconfigShmem->lock, LW_SHARED))
-			return false;
+			return CLUSTER_FORMATION_WITNESS_PUBLISHING;
 	} else
 		LWLockAcquire(&ReconfigShmem->lock, LW_SHARED);
 	proof = &ReconfigShmem->formation_disk_snapshot.fence;
-	valid = cluster_reconfig_formation_disk_snapshot_current() && proof->total_disk_count > 0
-			&& proof->total_disk_count <= CLUSTER_MAX_VOTING_DISKS
+	valid = phase4 ? cluster_reconfig_formation_disk_snapshot_fresh()
+				   : cluster_reconfig_formation_disk_snapshot_current();
+	valid = valid && proof->total_disk_count > 0 && proof->total_disk_count <= CLUSTER_MAX_VOTING_DISKS
 			&& proof->agree_disk_count <= proof->total_disk_count
 			&& proof->agree_disk_count > proof->total_disk_count / 2
 			&& cluster_fence_marker_valid_v1(&proof->marker);
+	if (phase4) {
+		ClusterQvotecAdmissionCheck check;
+		ClusterQuorumRead quorum = cluster_qvotec_read_quorum_sample(&check);
+
+		if (quorum == CLUSTER_QUORUM_ABSENT)
+			refused = CLUSTER_FORMATION_WITNESS_QUORUM_LOST;
+		else if (quorum == CLUSTER_QUORUM_PUBLISHING && valid)
+			refused = CLUSTER_FORMATION_WITNESS_PUBLISHING;
+		valid = valid && quorum == CLUSTER_QUORUM_PRESENT;
+	}
 	if (valid)
 		*out = *proof;
 	LWLockRelease(&ReconfigShmem->lock);
-	return valid;
+	return valid ? CLUSTER_FORMATION_WITNESS_READY : refused;
+}
+
+bool
+cluster_reconfig_read_formation_fence_snapshot(ClusterFenceAuthorityProof *out)
+{
+	return cluster_reconfig_fence_snapshot(out, false) == CLUSTER_FORMATION_WITNESS_READY;
+}
+
+ClusterFormationWitnessResult
+cluster_reconfig_sample_phase4_fence(ClusterFenceAuthorityProof *out)
+{
+	return cluster_reconfig_fence_snapshot(out, true);
 }
 
 /* The accepted cohort's identity does not depend on a second qualification
@@ -9200,6 +9303,29 @@ cluster_reconfig_formation_fence_exact(const ClusterFenceAuthorityProof *proof, 
 		if (proof->marker.fenced_dead_bitmap[b] != 0)
 			return false;
 	return true;
+}
+
+static bool
+cluster_reconfig_sample_startup_formation_locked(uint64 epoch, bool *pending, bool *quorum_lost)
+{
+	ClusterQvotecAdmissionCheck check;
+	ClusterQuorumRead quorum;
+	uint64 members[2];
+
+	if (cluster_reconfig_startup_cohort_identity_at_epoch(
+			&ReconfigShmem->startup_formation, ReconfigShmem->startup_formation_incarnations,
+			true, epoch, members) != NULL)
+		return false;
+	quorum = cluster_qvotec_read_quorum_sample(&check);
+	if (quorum_lost != NULL && quorum == CLUSTER_QUORUM_ABSENT)
+		*quorum_lost = true;
+	if (check.storage.stable && check.storage.result == CLUSTER_STORAGE_CHECK_ALLOWED
+		&& ((members[0] & ~check.storage.view.members[0]) != 0
+			|| (members[1] & ~check.storage.view.members[1]) != 0))
+		return false;
+	*pending = quorum == CLUSTER_QUORUM_PUBLISHING;
+	return quorum == CLUSTER_QUORUM_PRESENT && check.storage.stable
+		   && check.storage.result == CLUSTER_STORAGE_CHECK_ALLOWED;
 }
 
 static bool
@@ -10735,6 +10861,21 @@ void
 cluster_reconfig_formation_qvotec_publish_disk_snapshot(
 	const ClusterFormationDiskSnapshot *snapshot pg_attribute_unused())
 {}
+ClusterFormationWitnessResult
+cluster_reconfig_sample_phase4_fence(ClusterFenceAuthorityProof *out)
+{
+	if (out != NULL)
+		memset(out, 0, sizeof(*out));
+	return CLUSTER_FORMATION_WITNESS_CAPABILITY_UNAVAILABLE;
+}
+ClusterFormationWitnessResult
+cluster_reconfig_sample_phase4_formation(uint16 origin_thread pg_attribute_unused(),
+										ClusterFormationSnapshotV1 *out)
+{
+	if (out != NULL)
+		memset(out, 0, sizeof(*out));
+	return CLUSTER_FORMATION_WITNESS_CAPABILITY_UNAVAILABLE;
+}
 bool
 cluster_reconfig_read_formation_fence_snapshot(ClusterFenceAuthorityProof *out)
 {
@@ -10900,6 +11041,14 @@ cluster_reconfig_lmon_snapshot_admitted_membership(uint64 *out_members_lo, uint6
 	if (out_formation_epoch != NULL)
 		*out_formation_epoch = 0;
 	return false;
+}
+
+ClusterMountMembershipRead
+cluster_reconfig_read_mount_membership(ClusterR4MembershipSnapshot *out)
+{
+	if (out != NULL)
+		memset(out, 0, sizeof(*out));
+	return CLUSTER_MOUNT_MEMBERSHIP_UNPROVEN;
 }
 
 bool

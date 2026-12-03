@@ -54,7 +54,9 @@ typedef struct ClusterConfigMembersObservation {
 typedef enum ClusterConfigMountResult {
 	CLUSTER_CONFIG_MOUNT_UNPROVEN = 0,
 	CLUSTER_CONFIG_MOUNT_MATCH,
-	CLUSTER_CONFIG_MOUNT_MISMATCH
+	CLUSTER_CONFIG_MOUNT_MISMATCH,
+	CLUSTER_CONFIG_MOUNT_PUBLISHING,
+	CLUSTER_CONFIG_MOUNT_QUORUM_LOST
 } ClusterConfigMountResult;
 
 /* Transient value proof, owned by the original LMON/native family. It cannot
@@ -68,6 +70,7 @@ typedef struct ClusterConfigMountProof {
 
 extern ClusterConfigMountResult cluster_config_members_mount_status(void);
 extern void cluster_shared_config_mount_publish(const ClusterConfigMountProof *proof);
+/* On a torn receipt the output carries only PUBLISHING; stable absence is UNPROVEN. */
 extern bool cluster_shared_config_mount_observe(ClusterConfigMountProof *proof);
 
 /* Refusal clears nonaliasing output; an alias leaves both carriers untouched. */

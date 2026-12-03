@@ -82,6 +82,30 @@ extern void cluster_cf_resid_encode(ClusterResId *dst);
  *	An unconfirmed release retains the exact cleanup record, not authority.
  *	Use cluster_cf_unlock_confirmed when the caller must consume the verdict.
  */
+/* Process-local ceiling for the current native Startup call, restored by its caller. */
+extern PGDLLIMPORT TimestampTz cluster_cf_startup_read_deadline;
+/* Scope an acquisition ceiling to one synchronous call, including its
+ * error cleanup. An enclosing tighter deadline always retains ownership. */
+#define CLUSTER_CF_STARTUP_CALL(deadline, call) \
+	do { \
+		const TimestampTz saved_cf_deadline = cluster_cf_startup_read_deadline; \
+		const TimestampTz requested_cf_deadline = (deadline); \
+		if (requested_cf_deadline >= saved_cf_deadline) { \
+			call; \
+		} else { \
+			PG_TRY(); \
+			{ \
+				cluster_cf_startup_read_deadline = requested_cf_deadline; \
+				call; \
+			} \
+			PG_FINALLY(); \
+			{ \
+				cluster_cf_startup_read_deadline = saved_cf_deadline; \
+			} \
+			PG_END_TRY(); \
+		} \
+	} while (0)
+
 extern bool cluster_cf_lock(LOCKMODE mode);
 
 /* PGRAC: an observation of one process-local attempt, never lock authority.
@@ -100,6 +124,7 @@ typedef struct ClusterCfAttemptObservation {
 	uint64 request_epoch;
 	uint64 control_owner_id;
 	bool classified_wait;
+	bool startup_budget_exhausted; /* Refused before a new request was sent. */
 } ClusterCfAttemptObservation;
 
 extern uint64 cluster_cf_attempt_sequence(void);
