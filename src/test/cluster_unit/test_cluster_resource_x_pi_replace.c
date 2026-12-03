@@ -1282,7 +1282,7 @@ UT_TEST(test_newer_page_supersedes_quiet_pi_without_plan) { capture_new_version(
 UT_TEST(test_equal_logical_time_preserves_quiet_pi) { capture_new_version((UINT64_C(1) << 56) | 80, false); }
 UT_TEST(test_older_logical_time_preserves_quiet_pi) { capture_new_version((UINT64_C(1) << 56) | 79, false); }
 
-UT_TEST(test_malformed_newer_page_keeps_sealed_pi_and_wal)
+UT_TEST(test_resident_handoff_checks_layout_independently_of_disk_checksum)
 {
 	for (int fault = 0; fault < 4; fault++) {
 		ReplaceFixture f;
@@ -1302,13 +1302,21 @@ UT_TEST(test_malformed_newer_page_keeps_sealed_pi_and_wal)
 		else if (fault == 1)
 			((PageHeader) f.page.data)->pd_checksum = 1;
 		else {
-			((PageHeader) f.page.data)->pd_checksum = pg_checksum_page(f.page.data, f.last.identity.blockno);
-			if (fault == 2) f.page.data[BLCKSZ - 1] ^= 1;
+			PageHeader page = (PageHeader) f.page.data;
+			page->pd_checksum = pg_checksum_page(f.page.data, f.last.identity.blockno);
+			if (fault == 2) {
+				/* A dirty resident page still has the checksum of the previous write. */
+				f.page.data[BLCKSZ - 1] ^= 1;
+				UT_ASSERT(page->pd_checksum != pg_checksum_page(f.page.data, f.last.identity.blockno));
+			}
 		}
 		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(&work, 7,
-			&f.prepared, f.page.data, &f.last, 83, 61), fault == 3 ? RESOURCE_X_APPLY_APPLIED : RESOURCE_X_APPLY_RECOVERY_BLOCKED);
-		if (fault != 3)
+			&f.prepared, f.page.data, &f.last, 83, 61),
+			fault == 0 ? RESOURCE_X_APPLY_RECOVERY_BLOCKED : RESOURCE_X_APPLY_APPLIED);
+		if (fault == 0)
 			UT_ASSERT(memcmp(&before, f.old.source.m.state, sizeof(before)) == 0);
+		else
+			UT_ASSERT_EQ(f.old.source.m.state->pi_carrier.pi_revision, before.pi_carrier.pi_revision + 1);
 		replace_checksums = false;
 		UT_ASSERT_EQ(replace_references, refs);
 		replace_end(&f);
@@ -1425,7 +1433,7 @@ main(void)
 {
 	UT_PLAN(34);
 	UT_RUN(test_equal_reader_requires_canonical_content_and_original_mutation);
-	UT_RUN(test_malformed_newer_page_keeps_sealed_pi_and_wal);
+	UT_RUN(test_resident_handoff_checks_layout_independently_of_disk_checksum);
 	UT_RUN(test_equal_reader_keeps_pi_until_equal_durable_notice);
 	UT_RUN(test_newer_page_supersedes_quiet_pi_without_plan);
 	UT_RUN(test_equal_logical_time_preserves_quiet_pi);

@@ -72,7 +72,6 @@
 #include "portability/instr_time.h"
 #include "storage/backendid.h" /* PGRAC: spec-6.14 D9 amend — no-backend-identity guard */
 #include "storage/buf_internals.h"
-#include "storage/checksum.h"
 #include "storage/condition_variable.h" /* PGRAC: spec-2.31 D1 — wait_cv */
 #include "storage/ipc.h"
 #include "storage/lwlock.h"
@@ -29412,7 +29411,6 @@ typedef struct ClusterPcmPiReplacement {
 	bool coverage_job;
 	bool foreign_image;
 	bool versioned;
-	bool image_checksum_valid;
 } ClusterPcmPiReplacement;
 
 static ResourceXApplyResult
@@ -29497,8 +29495,8 @@ pcm_resource_x_acquire_s_source_prepare_internal(const ResourceXDecodedFrame *bl
 		if (replacement != NULL && replacement->versioned && image.kind == RESOURCE_X_WIRE_IMAGE_ENVELOPE) {
 			ClusterPageWalBindingV1 old_binding;
 			PGAlignedBlock retained;
-			/* Page LSN and checksum are storage metadata. The original WAL
-			 * identity and native checksum have their own checks. */
+			/* The last disk checksum need not describe the resident bytes.
+			 * The envelope CRC covers the bytes sent to the requester. */
 			const Size content_start = offsetof(PageHeaderData, pd_flags);
 
 			memcpy(&new_version, page_bytes + offsetof(PageHeaderData, pd_block_scn), sizeof(new_version));
@@ -29522,8 +29520,7 @@ pcm_resource_x_acquire_s_source_prepare_internal(const ResourceXDecodedFrame *bl
 							&status, &image))
 					version = PCM_PI_VERSION_INVALID;
 			}
-			if ((version != PCM_PI_VERSION_NEWER && version != PCM_PI_VERSION_EQUAL)
-				|| (version == PCM_PI_VERSION_NEWER && !replacement->image_checksum_valid)) {
+			if (version != PCM_PI_VERSION_NEWER && version != PCM_PI_VERSION_EQUAL) {
 				result = RESOURCE_X_APPLY_RECOVERY_BLOCKED; goto done;
 			}
 		}
@@ -29869,24 +29866,6 @@ cluster_pcm_lock_resource_x_acquire_s_source_covered_capture_exact(const Resourc
 		work->authenticated_connection_generation, coverage, work, needs_plan, coverage_failure);
 }
 
-/* A resident buffer may carry no stored checksum. When it carries one,
- * validate it on private aligned bytes before taking the entry lock. */
-static bool
-pcm_pi_native_image_valid(const BufferTag *tag, const char page[BLCKSZ])
-{
-	const PageHeaderData *header = (const PageHeaderData *)page;
-	PGAlignedBlock copy;
-
-	if (!cluster_page_wal_image_layout_valid_v1(page))
-		return false;
-	if (header->pd_checksum == 0)
-		return true;
-	if (!DataChecksumsEnabled())
-		return false;
-	memcpy(copy.data, page, BLCKSZ);
-	return pg_checksum_page(copy.data, tag->blockNum) == header->pd_checksum;
-}
-
 /* The caller's replacement outlives this exception frame. Its WAL reference
  * is either transferred under the entry lock or released here on every exit. */
 static ResourceXApplyResult
@@ -29941,7 +29920,6 @@ cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(const ResourceXSource
 				|| !cluster_page_wal_image_layout_valid_v1(page_bytes))
 				return RESOURCE_X_APPLY_RECOVERY_BLOCKED;
 
-			replacement.image_checksum_valid = pcm_pi_native_image_valid(tag, page_bytes);
 			replacement.versioned = true;
 			return pcm_pi_capture_replacement(&block, work, buffer_id, prepared, page_bytes,
 				page_wal, requester_connection, master_connection, &replacement);
