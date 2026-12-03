@@ -4814,6 +4814,7 @@ test_cluster_serving_sample.inc: $(top_srcdir)/src/backend/cluster/cluster_qvote
 	awk '/^typedef struct ClusterQvotecShmem / { emit=1 } \
 	     /^static ClusterQvotecShmem \*QvotecShmem =/ || /^static volatile sig_atomic_t cluster_writes_frozen =/ { print } \
 	     /^qvotec_admission_denied\(/ || /^qvotec_storage_admission_denied\(/ || /^qvotec_admission_sample\(/ || /^qvotec_check_admission_once\(/ { print "static bool"; emit=1; n++ } \
+	     /^cluster_qvotec_read_quorum\(/ { print "ClusterQuorumRead"; emit=1 } \
 	     /^cluster_qvotec_check_admission\(/ || /^cluster_qvotec_in_quorum\(/ { n++; if (n > 6) exit 0; print "bool"; emit=1 } \
 	     emit { print } /^}/ { emit=0 } END { if (n != 7) exit 1 }' $< > $@.tmp
 	awk '/^cluster_replacement_episode_is_empty\(/ { print "bool"; emit=1; n++ } \
@@ -4827,6 +4828,7 @@ test_cluster_serving_sample.inc: $(top_srcdir)/src/backend/cluster/cluster_qvote
 	     emit { print } /^}/ { emit=0 } END { if (n != 6) exit 1 }' \
 	     $(top_srcdir)/src/backend/cluster/cluster_reconfig.c >> $@.tmp
 	awk '/^cluster_grd_authority_member\(/ || /^cluster_grd_authority_map_is_current\(/ || /^cluster_grd_recovery_authority_current_internal\(/ { print "static bool"; emit=1; n++ } \
+	     /^cluster_grd_recovery_seal_matches\(/ { print "bool"; emit=1 } \
 	     /^cluster_grd_recovery_authority_is_current\(/ || /^cluster_grd_recovery_authority_for_admission\(/ { print "bool"; emit=1; n++ } \
 	     emit { print } /^}/ { emit=0 } END { if (n != 5) exit 1 }' \
 	     $(top_srcdir)/src/backend/cluster/cluster_grd.c >> $@.tmp

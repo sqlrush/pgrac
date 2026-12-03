@@ -373,6 +373,7 @@ UT_TEST(test_mutation_guard_keeps_cache_unavailable_until_change_finishes)
 	ClusterFenceMarker marker = cache_marker(UINT64_C(0xAA));
 	uint64 expected_sequence;
 	uint64 odd_sequence;
+	bool pending;
 
 	attach_cache();
 	expected_sequence = cluster_write_fence_authority_cache_sequence();
@@ -382,9 +383,15 @@ UT_TEST(test_mutation_guard_keeps_cache_unavailable_until_change_finishes)
 	UT_ASSERT(odd_sequence != 0);
 	UT_ASSERT_EQ(cluster_write_fence_revalidate_cached_nowait(&marker, UINT64_C(1000000)),
 				 CLUSTER_FENCE_CACHE_UNAVAILABLE);
+	UT_ASSERT_EQ(cluster_write_fence_sample_cached(&marker, UINT64_C(1000000), &pending),
+				 CLUSTER_FENCE_CACHE_UNAVAILABLE);
+	UT_ASSERT(pending);
 	cluster_write_fence_authority_cache_mutation_end(odd_sequence);
 	UT_ASSERT_EQ(cluster_write_fence_revalidate_cached_nowait(&marker, UINT64_C(1000000)),
 				 CLUSTER_FENCE_CACHE_INVALID);
+	UT_ASSERT_EQ(cluster_write_fence_sample_cached(&marker, UINT64_C(1000000), &pending),
+				 CLUSTER_FENCE_CACHE_INVALID);
+	UT_ASSERT(!pending);
 }
 
 /* These production interleaving hooks exist only in cassert builds. */

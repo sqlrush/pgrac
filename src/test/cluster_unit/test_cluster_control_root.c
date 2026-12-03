@@ -78,6 +78,7 @@
 #include "cluster/cluster_thread_recovery_authority.h"
 #include "cluster/cluster_write_fence.h"
 #include "cluster/cluster_grd.h"
+#include "cluster/cluster_qvotec.h"
 
 /* backend global provided by xlog.c in a real server; the cluster_unit
  * fixture uses the default 16MiB segment size (segment 1 covers
@@ -214,10 +215,20 @@ cluster_external_fence_runtime_active(void)
 {
 	return test_reserve_mode && test_reserve_provider;
 }
+static bool test_quorum_publishing;
+
 bool
 cluster_qvotec_in_quorum(void)
 {
-	return test_reserve_mode && test_reserve_quorum;
+	return test_reserve_mode && test_reserve_quorum && !test_quorum_publishing;
+}
+
+ClusterQuorumRead
+cluster_qvotec_read_quorum(void)
+{
+	if (test_quorum_publishing && test_reserve_mode && test_reserve_quorum)
+		return CLUSTER_QUORUM_PUBLISHING;
+	return cluster_qvotec_in_quorum() ? CLUSTER_QUORUM_PRESENT : CLUSTER_QUORUM_ABSENT;
 }
 bool
 cluster_write_fence_enforcing(void)
@@ -8886,6 +8897,31 @@ v3_driver_restart(const ControlRootImage *root, unsigned node)
 }
 
 #include "test_cluster_control_root_first_start.inc"
+
+UT_TEST(test_closed_root_waits_for_quorum_publication)
+{
+	uint8 before[66048];
+	ControlRootImage root;
+	ClusterWalStartupImage observed;
+	ClusterWalSourceRef restart;
+	ClusterControlRootResult result;
+
+	v3_reserve_fixture(before, &root);
+	restart = v3_driver_restart(&root, 3);
+	test_quorum_publishing = true;
+	result = cluster_control_root_v3_startup_advance_clean(&restart, &observed);
+	test_quorum_publishing = false;
+	UT_ASSERT_EQ(result, CLUSTER_CONTROL_ROOT_ADMISSION_PENDING);
+	UT_ASSERT(v2_zero(&observed, sizeof(observed)));
+	UT_ASSERT_EQ(test_actual_cf, NoLock);
+	UT_ASSERT_EQ(cluster_control_root_v3_startup_advance_clean(&restart, &observed),
+				 CLUSTER_CONTROL_ROOT_RECONFIG_WAIT);
+	test_reserve_quorum = false;
+	result = cluster_control_root_v3_startup_advance_clean(&restart, &observed);
+	test_reserve_quorum = true;
+	UT_ASSERT_EQ(result, CLUSTER_CONTROL_ROOT_STALE_TOKEN);
+	v2_assert_primary_unchanged(before);
+}
 
 UT_TEST(test_v3_native_driver_prepares_sparse_targets_then_returns_initializing)
 {
@@ -22707,7 +22743,8 @@ main(int argc, char **argv)
 		UT_DONE();
 		return ut_failed_count ? 1 : 0;
 	}
-	UT_PLAN(448);
+	UT_PLAN(449);
+	UT_RUN(test_closed_root_waits_for_quorum_publication);
 	UT_RUN(test_checkpoint_cf_refusal_cannot_hide_staging_discard_failure);
 	UT_RUN(test_clean_restart_without_provider_keeps_collective_exit_and_actual_install);
 	UT_RUN(test_clean_restart_without_provider_refuses_missing_exit_formation_and_fence);

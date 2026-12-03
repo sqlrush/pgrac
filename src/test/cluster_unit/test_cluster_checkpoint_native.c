@@ -221,10 +221,18 @@ int cluster_cssd_heartbeat_interval_ms = 1000, cluster_cssd_dead_deadband_factor
 static unsigned self_seal_calls;
 static ClusterControlRootResult self_seal_returns[4];
 
+static TimestampTz startup_quorum_now = 10000000;
+
+TimestampTz
+cluster_phase_recovery_read_deadline(void)
+{
+	return 11000000;
+}
+
 TimestampTz
 GetCurrentTimestamp(void)
 {
-	return 10000000;
+	return startup_quorum_now;
 }
 bool
 TimestampDifferenceExceeds(TimestampTz start, TimestampTz end, int msec)
@@ -499,6 +507,7 @@ WaitLatch(Latch *l, int e, long t, uint32 event)
 	UT_ASSERT(!local_lock && CritSectionCount == 0);
 	UT_ASSERT_EQ(current.checkPoint, expected_control_checkpoint);
 	waits++;
+	startup_quorum_now += t * 1000;
 	if (waits > 32)
 		siglongjmp(error_boundary, 1); /* Bound the fixture, never the product wait. */
 	if (shutdown_on_wait)
@@ -830,6 +839,7 @@ reset_fixture(void)
 	startup_calls = install_calls = 0;
 	memset(&offered, 0, sizeof(offered));
 	memset(&input, 0, sizeof(input));
+	startup_quorum_now = 10000000;
 	memset(advance_returns, 0, sizeof(advance_returns));
 	advance_calls = route_calls = bind_calls = writer_read_calls = 0;
 	restart_ok = route_ok = bind_ok = writer_read_ok = true;
@@ -1977,6 +1987,24 @@ UT_TEST(clean_restart_rejects_wrong_shutdown_tail_at_each_native_boundary)
 	UT_ASSERT_EQ(native_writes | local_updates, 0);
 }
 
+UT_TEST(clean_selection_retries_quorum_only_inside_phase_budget)
+{
+	writer_begin_fixture();
+	advance_returns[0] = CLUSTER_CONTROL_ROOT_ADMISSION_PENDING;
+	UT_ASSERT(startup_first_native_site());
+	UT_ASSERT_EQ(advance_calls, 2);
+	UT_ASSERT_EQ(waits, 1);
+
+	writer_begin_fixture();
+	startup_quorum_now += 999000;
+	advance_returns[0] = CLUSTER_CONTROL_ROOT_ADMISSION_PENDING;
+	UT_ASSERT(!startup_first_native_site());
+	UT_ASSERT_EQ(advance_calls, 1);
+	UT_ASSERT_EQ(waits, 1);
+	UT_ASSERT_EQ(startup_quorum_now, 11000000);
+	UT_ASSERT_EQ(startup_directory_calls | bind_calls | route_calls, 0);
+}
+
 UT_TEST(writer_begin_routes_only_after_all_target_initializing)
 {
 	writer_begin_fixture();
@@ -2535,7 +2563,8 @@ main(void)
 		UT_DONE();
 		return ut_failed_count != 0;
 	}
-	UT_PLAN(67);
+	UT_PLAN(68);
+	UT_RUN(clean_selection_retries_quorum_only_inside_phase_budget);
 	UT_RUN(native_empty_input_requires_the_original_bound_initializer);
 	UT_RUN(shutdown_wait_log_carries_the_remaining_wait_budget);
 	UT_RUN(writer_prepare_nonok_with_binding_is_not_retried_or_cleared);

@@ -19,12 +19,14 @@
  *-------------------------------------------------------------------------
  */
 #define main startup_phase_fixture_main
+#define cluster_qvotec_read_quorum fixture_read_quorum
 #define cluster_qvotec_in_quorum fixture_disk_quorum_current
 #define cluster_qvotec_check_admission fixture_quorum_check_admission
 #define pg_usleep fixture_startup_usleep
 #include "test_cluster_startup_phase.c"
 #undef pg_usleep
 #undef cluster_qvotec_check_admission
+#undef cluster_qvotec_read_quorum
 #undef cluster_qvotec_in_quorum
 #undef main
 
@@ -71,6 +73,7 @@ pg_usleep(long microsec)
 	}
 }
 
+ClusterQuorumRead cluster_qvotec_read_quorum(void);
 bool cluster_qvotec_in_quorum(void);
 bool cluster_qvotec_check_admission(ClusterQvotecAdmissionCheck *out);
 
@@ -119,6 +122,17 @@ cluster_qvotec_check_admission(ClusterQvotecAdmissionCheck *out)
 		pg_atomic_fetch_add_u32(&authority_storage.sequence, 1);
 	}
 	return allowed;
+}
+
+ClusterQuorumRead
+cluster_qvotec_read_quorum(void)
+{
+	ClusterQvotecAdmissionCheck check;
+
+	if (cluster_qvotec_check_admission(&check))
+		return CLUSTER_QUORUM_PRESENT;
+	return cluster_qvotec_admission_publishing(&check) ? CLUSTER_QUORUM_PUBLISHING
+													   : CLUSTER_QUORUM_ABSENT;
 }
 
 bool

@@ -94,6 +94,13 @@ cluster_reconfig_capture_formation_snapshot_v1(uint16 origin_thread,
 	return true;
 }
 
+bool
+cluster_reconfig_sample_formation(uint16 origin, ClusterFormationSnapshotV1 *out, bool *pending)
+{
+	*pending = false;
+	return cluster_reconfig_capture_formation_snapshot_v1(origin, out);
+}
+
 ClusterFenceAuthorityReadResult
 cluster_write_fence_read_durable_authority(ClusterFenceAuthorityProof *out)
 {
@@ -203,6 +210,13 @@ cluster_write_fence_revalidate_cached_nowait(const ClusterFenceMarker *expected,
 	if (cache_drift_on_revalidation)
 		cache_sequence += 2;
 	return cache_result;
+}
+
+ClusterFenceAuthorityCacheResult
+cluster_write_fence_sample_cached(const ClusterFenceMarker *marker, uint64 now, bool *pending)
+{
+	*pending = false;
+	return cluster_write_fence_revalidate_cached_nowait(marker, now);
 }
 
 /* RF-ROOT P6 (L4 admission / phase-3 gate diag refs): cluster_recovery_duty.o

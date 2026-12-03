@@ -861,6 +861,8 @@ extern ClusterFenceAuthorityReadResult
 cluster_write_fence_read_durable_authority(ClusterFenceAuthorityProof *out);
 extern ClusterFenceAuthorityCacheResult
 cluster_write_fence_revalidate_cached_nowait(const ClusterFenceMarker *expected, uint64 now_us);
+extern ClusterFenceAuthorityCacheResult
+cluster_write_fence_sample_cached(const ClusterFenceMarker *expected, uint64 now_us, bool *pending);
 extern void cluster_write_fence_authority_cache_invalidate(void);
 extern uint64 cluster_write_fence_authority_cache_mutation_begin(void);
 extern void cluster_write_fence_authority_cache_mutation_end(uint64 odd_sequence);

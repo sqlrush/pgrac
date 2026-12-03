@@ -844,11 +844,12 @@ cluster_reconfig_capture_formation_locked(int32 origin_node, ClusterFormationSna
 }
 
 bool
-cluster_reconfig_capture_formation_snapshot_v1(uint16 origin_thread,
-											   ClusterFormationSnapshotV1 *out)
+cluster_reconfig_sample_formation(uint16 origin_thread, ClusterFormationSnapshotV1 *out,
+								  bool *pending)
 {
 	int32 origin_node;
 
+	*pending = false;
 	if (out == NULL || origin_thread == 0 || origin_thread > CLUSTER_MAX_NODES
 		|| ReconfigShmem == NULL)
 		return false;
@@ -861,6 +862,7 @@ cluster_reconfig_capture_formation_snapshot_v1(uint16 origin_thread,
 	 * phase-3 deadline loop retry contention. */
 	if (MyProc == NULL) {
 		if (!LWLockConditionalAcquire(&ReconfigShmem->lock, LW_SHARED)) {
+			*pending = true;
 			return false;
 		}
 	} else
@@ -874,6 +876,15 @@ cluster_reconfig_capture_formation_snapshot_v1(uint16 origin_thread,
 		return false;
 	}
 	return true;
+}
+
+bool
+cluster_reconfig_capture_formation_snapshot_v1(uint16 origin_thread,
+											   ClusterFormationSnapshotV1 *out)
+{
+	bool pending;
+
+	return cluster_reconfig_sample_formation(origin_thread, out, &pending);
 }
 
 static void
@@ -5128,20 +5139,31 @@ cluster_reconfig_note_self_admitted(uint64 admitted_epoch, const ClusterFenceMar
  *	delays, never grants).
  */
 bool
-cluster_reconfig_self_join_admitted(void)
+cluster_reconfig_sample_self_join(bool *busy)
 {
 	bool admitted;
 
+	*busy = false;
 	if (ReconfigShmem == NULL)
 		return false;
 	if (MyProc == NULL) {
-		if (!LWLockConditionalAcquire(&ReconfigShmem->lock, LW_SHARED))
+		if (!LWLockConditionalAcquire(&ReconfigShmem->lock, LW_SHARED)) {
+			*busy = true;
 			return false;
+		}
 	} else
 		LWLockAcquire(&ReconfigShmem->lock, LW_SHARED);
 	admitted = ReconfigShmem->self_join_admitted != 0;
 	LWLockRelease(&ReconfigShmem->lock);
 	return admitted;
+}
+
+bool
+cluster_reconfig_self_join_admitted(void)
+{
+	bool busy;
+
+	return cluster_reconfig_sample_self_join(&busy);
 }
 
 /* Read one peer's qvotec-published slot identity, epoch, and freshness from a

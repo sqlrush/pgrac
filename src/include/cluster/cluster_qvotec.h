@@ -553,6 +553,26 @@ typedef struct ClusterQvotecAdmissionCheck {
 } ClusterQvotecAdmissionCheck;
 
 extern bool cluster_qvotec_check_admission(ClusterQvotecAdmissionCheck *out);
+
+typedef enum ClusterQuorumRead {
+	CLUSTER_QUORUM_ABSENT,
+	CLUSTER_QUORUM_PRESENT,
+	CLUSTER_QUORUM_PUBLISHING
+} ClusterQuorumRead;
+
+static inline bool
+cluster_qvotec_admission_publishing(const ClusterQvotecAdmissionCheck *check)
+{
+	return (check->result == CLUSTER_QVOTEC_ADMISSION_STORAGE
+			&& check->storage.result == CLUSTER_STORAGE_CHECK_UNSTABLE
+			&& (check->storage.snapshot_stop == CLUSTER_STORAGE_SNAPSHOT_DEADLINE
+				|| check->storage.snapshot_stop == CLUSTER_STORAGE_SNAPSHOT_READ_LIMIT))
+		   || (check->result == CLUSTER_QVOTEC_ADMISSION_ALLOWED && check->continuity_pending);
+}
+
+/* Only PRESENT admits. Retry PUBLISHING under the caller's existing deadline. */
+extern ClusterQuorumRead cluster_qvotec_read_quorum(void);
+
 /* Shape A (crash-rejoin re-declare barrier): prior-incarnation self-slot
  * carried ALIVE at startup => this boot follows an UNCLEAN death. */
 extern bool cluster_qvotec_prior_unclean_death(void);

@@ -202,6 +202,10 @@ extern ClusterFormationWitnessResult
 cluster_formation_classification_revalidate_nowait(uint16 origin_thread,
 												   const ClusterFenceAuthorityProof *authority,
 												   const ClusterFormationSnapshotV1 *snapshot);
+extern ClusterFormationWitnessResult
+cluster_formation_sample_classification(uint16 origin_thread,
+										const ClusterFenceAuthorityProof *authority,
+										const ClusterFormationSnapshotV1 *snapshot, bool *pending);
 extern bool cluster_formation_snapshot_matches_v1(const ClusterFormationSnapshotV1 *expected,
 												  const ClusterFormationSnapshotV1 *observed);
 /* Copy the immutable classification already owned by an admitted witness.

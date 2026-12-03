@@ -570,6 +570,9 @@ extern void cluster_reconfig_get_last_event(ReconfigEvent *out);
 extern bool cluster_reconfig_has_pending_prebump_stage(void);
 extern bool cluster_reconfig_capture_formation_snapshot_v1(uint16 origin_thread,
 														   struct ClusterFormationSnapshotV1 *out);
+extern bool cluster_reconfig_sample_formation(uint16 origin_thread,
+											  struct ClusterFormationSnapshotV1 *out,
+											  bool *pending);
 
 
 /* Same-call serving observation, not a retained admission token. All outputs
@@ -926,6 +929,7 @@ struct ClusterFenceMarker;
 extern void cluster_reconfig_note_self_admitted(uint64 admitted_epoch,
 												const struct ClusterFenceMarker *marker);
 extern bool cluster_reconfig_self_join_admitted(void); /* RF-ROOT P6 */
+extern bool cluster_reconfig_sample_self_join(bool *busy);
 /* Approved epoch-0 late-founder bridge.  This is a read-only conjunction of
  * current QVOTEC peer identity, exact admitted membership, and the already-
  * published stripe face.  It grants neither membership nor xid authority. */

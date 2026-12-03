@@ -6339,6 +6339,7 @@ ClusterStartupWriterSelect(void)
 	ClusterWalSourceRef restart;
 	ClusterWalStartupImage selected;
 	ClusterControlRootResult result;
+	TimestampTz quorum_deadline = 0;
 
 	if (MyBackendType != B_STARTUP || !cluster_shared_config || !cluster_enabled
 		|| !cluster_controlfile_shared_authority || clusterStartupWriterSelected
@@ -6350,21 +6351,39 @@ ClusterStartupWriterSelect(void)
 		ereport(FATAL, (errcode(ERRCODE_CLUSTER_CONTROLFILE_AUTHORITY_UNAVAILABLE),
 						errmsg("native clean startup has no exact immutable input")));
 	for (;;) {
+		long wait_ms = 20;
+
 		HandleStartupProcInterrupts();
 		CHECK_FOR_INTERRUPTS();
 		ClusterStartupConfigurationRequire();
-		result = cluster_control_root_v3_startup_advance_clean(&restart, &selected);
-		if (result != CLUSTER_CONTROL_ROOT_RECONFIG_WAIT
-			&& result != CLUSTER_CONTROL_ROOT_CAS_CONFLICT
-			&& result != CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE)
+		if (quorum_deadline != 0 && GetCurrentTimestamp() >= quorum_deadline)
 			break;
+		result = cluster_control_root_v3_startup_advance_clean(&restart, &selected);
+		if (result == CLUSTER_CONTROL_ROOT_ADMISSION_PENDING) {
+			TimestampTz now = GetCurrentTimestamp();
+
+			quorum_deadline = cluster_phase_recovery_read_deadline();
+			if (now >= quorum_deadline)
+				break;
+			wait_ms = Min(wait_ms, (quorum_deadline - now + 999) / 1000);
+		} else if (result != CLUSTER_CONTROL_ROOT_RECONFIG_WAIT
+				   && result != CLUSTER_CONTROL_ROOT_CAS_CONFLICT
+				   && result != CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE)
+			break;
+		else
+			quorum_deadline = 0;
 		/* The original attempt dropped CF/WALR. Lock contention or a
 		 * pending collective exit witness grants no side effects. A missing
 		 * peer target is not permission to reduce the startup cohort. */
-		(void)WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 20,
+		(void)WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, wait_ms,
 						WAIT_EVENT_CLUSTER_STARTUP_PHASE_3);
 		ResetLatch(MyLatch);
 	}
+	if (result == CLUSTER_CONTROL_ROOT_ADMISSION_PENDING)
+		ereport(
+			FATAL,
+			(errcode(ERRCODE_CLUSTER_CONTROLFILE_AUTHORITY_UNAVAILABLE),
+			 errmsg("could not obtain a stable startup quorum read before the phase deadline")));
 	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 		ereport(
 			FATAL,

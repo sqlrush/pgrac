@@ -368,10 +368,11 @@ cluster_write_fence_authority_cache_invalidate(void)
 }
 
 ClusterFenceAuthorityCacheResult
-cluster_write_fence_revalidate_cached_nowait(const ClusterFenceMarker *expected, uint64 now_us)
+cluster_write_fence_sample_cached(const ClusterFenceMarker *expected, uint64 now_us, bool *pending)
 {
 	int attempt;
 
+	*pending = false;
 	if (expected == NULL)
 		return CLUSTER_FENCE_CACHE_INVALID;
 	if (cluster_write_fence_shmem == NULL)
@@ -401,7 +402,16 @@ cluster_write_fence_revalidate_cached_nowait(const ClusterFenceMarker *expected,
 														   &observed, published_at_us, expiry_us,
 														   now_us);
 	}
+	*pending = true;
 	return CLUSTER_FENCE_CACHE_UNAVAILABLE;
+}
+
+ClusterFenceAuthorityCacheResult
+cluster_write_fence_revalidate_cached_nowait(const ClusterFenceMarker *expected, uint64 now_us)
+{
+	bool pending;
+
+	return cluster_write_fence_sample_cached(expected, now_us, &pending);
 }
 
 /*

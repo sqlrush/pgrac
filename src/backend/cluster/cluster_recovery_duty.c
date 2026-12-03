@@ -1513,18 +1513,19 @@ cluster_formation_snapshot_matches_v1(const ClusterFormationSnapshotV1 *expected
  * generation-bound counterpart of copy_classification_v1(): a copied proof
  * never becomes a timeless authority token. */
 ClusterFormationWitnessResult
-cluster_formation_classification_revalidate_nowait(uint16 origin_thread,
-												   const ClusterFenceAuthorityProof *authority,
-												   const ClusterFormationSnapshotV1 *snapshot)
+cluster_formation_sample_classification(uint16 origin_thread,
+										const ClusterFenceAuthorityProof *authority,
+										const ClusterFormationSnapshotV1 *snapshot, bool *pending)
 {
 	ClusterFormationSnapshotV1 current;
 	ClusterFenceAuthorityCacheResult cache_result;
 	uint64 now_us;
 
+	*pending = false;
 	if (origin_thread == 0 || origin_thread > CLUSTER_MAX_NODES || authority == NULL
 		|| snapshot == NULL)
 		return CLUSTER_FORMATION_WITNESS_BAD_ARGUMENT;
-	if (!cluster_reconfig_capture_formation_snapshot_v1(origin_thread, &current))
+	if (!cluster_reconfig_sample_formation(origin_thread, &current, pending))
 		return CLUSTER_FORMATION_WITNESS_CAPABILITY_UNAVAILABLE;
 	if (!cluster_formation_snapshot_matches_v1(snapshot, &current))
 		return CLUSTER_FORMATION_WITNESS_UNSTABLE;
@@ -1532,13 +1533,23 @@ cluster_formation_classification_revalidate_nowait(uint16 origin_thread,
 	now_us = formation_monotonic_us();
 	if (now_us == 0)
 		return CLUSTER_FORMATION_WITNESS_CAPABILITY_UNAVAILABLE;
-	cache_result = cluster_write_fence_revalidate_cached_nowait(&authority->marker, now_us);
+	cache_result = cluster_write_fence_sample_cached(&authority->marker, now_us, pending);
 	if (cache_result == CLUSTER_FENCE_CACHE_EXPIRED)
 		return CLUSTER_FORMATION_WITNESS_CACHE_EXPIRED;
 	return cache_result == CLUSTER_FENCE_CACHE_MATCH ? CLUSTER_FORMATION_WITNESS_READY
 		   : cache_result == CLUSTER_FENCE_CACHE_STALE
 			   ? CLUSTER_FORMATION_WITNESS_UNSTABLE
 			   : CLUSTER_FORMATION_WITNESS_CAPABILITY_UNAVAILABLE;
+}
+
+ClusterFormationWitnessResult
+cluster_formation_classification_revalidate_nowait(uint16 origin_thread,
+												   const ClusterFenceAuthorityProof *authority,
+												   const ClusterFormationSnapshotV1 *snapshot)
+{
+	bool pending;
+
+	return cluster_formation_sample_classification(origin_thread, authority, snapshot, &pending);
 }
 
 bool

@@ -143,6 +143,7 @@ typedef struct PhaseRunFailContext {
 	int errcode;		 /* handler-specific SQLSTATE; 0 = driver default 53R09 */
 	const char *errmsg;	 /* optional override; NULL = driver default */
 	const char *errhint; /* optional override; NULL = driver default */
+	const char *detail;	 /* also reported if the outer phase timer expires */
 } PhaseRunFailContext;
 
 
@@ -179,6 +180,7 @@ typedef struct PhaseRunFailContext {
 extern const char *cluster_startup_phase_to_string(ClusterStartupPhase phase);
 extern ClusterStartupPhase cluster_current_phase(void);
 extern TimestampTz cluster_phase_started_at(ClusterStartupPhase phase);
+extern TimestampTz cluster_phase_recovery_read_deadline(void);
 
 
 /* ----------
@@ -292,6 +294,8 @@ typedef struct ClusterPhaseSharedState {
 	uint64 authority_storage_generation;
 	ClusterFenceAuthorityProof authority_fence;
 	ClusterFormationSnapshotV1 authority_formation;
+	/* Postmaster-owned phase budget, also visible after EXEC_BACKEND. */
+	pg_atomic_uint64 recovery_read_deadline;
 } ClusterPhaseSharedState;
 
 

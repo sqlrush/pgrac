@@ -154,21 +154,11 @@ typedef enum ClusterAuthorityQuorumState {
 /* Only a stable original admission sample may prove continuity. A publishing
  * owner grants nothing until its next stable sample, but publication alone
  * is not evidence that this immutable boot lost authority. */
-static bool
-cluster_authority_quorum_pending(const ClusterQvotecAdmissionCheck *check)
-{
-	return (check->result == CLUSTER_QVOTEC_ADMISSION_STORAGE
-			&& check->storage.result == CLUSTER_STORAGE_CHECK_UNSTABLE
-			&& (check->storage.snapshot_stop == CLUSTER_STORAGE_SNAPSHOT_DEADLINE
-				|| check->storage.snapshot_stop == CLUSTER_STORAGE_SNAPSHOT_READ_LIMIT))
-		   || (check->result == CLUSTER_QVOTEC_ADMISSION_ALLOWED && check->continuity_pending);
-}
-
 static ClusterAuthorityQuorumState
 cluster_authority_quorum_from_sample(const ClusterAuthorityBindingLocal *binding,
 									 const ClusterQvotecAdmissionCheck *check, bool allowed)
 {
-	if (cluster_authority_quorum_pending(check))
+	if (cluster_qvotec_admission_publishing(check))
 		return CLUSTER_AUTHORITY_QUORUM_PENDING;
 	if (!allowed || !check->continuity_valid || binding == NULL || binding->quorum_generation == 0
 		|| binding->storage_generation == 0
@@ -655,16 +645,18 @@ cluster_authority_readiness_begin_internal(uint16 origin_thread,
 		|| formation->membership.membership_state[origin_node] != CLUSTER_MEMBER_MEMBER
 		|| formation_floor != live_floor
 		|| (live_floor != boot_incarnation
-			&& (cluster_reconfig_self_join_admitted() || live_floor >= boot_incarnation))
-		|| cluster_formation_classification_revalidate_nowait(origin_thread, authority, formation)
-			   != CLUSTER_FORMATION_WITNESS_READY)
+			&& (live_floor >= boot_incarnation || cluster_reconfig_sample_self_join(pending)
+				|| *pending)))
+		return false;
+	if (cluster_formation_sample_classification(origin_thread, authority, formation, pending)
+		!= CLUSTER_FORMATION_WITNESS_READY)
 		return false;
 
 	if (cluster_shared_config) {
 		bool allowed = cluster_qvotec_check_admission(&check);
 
 		if (!allowed || !check.continuity_valid) {
-			*pending = cluster_authority_quorum_pending(&check);
+			*pending = cluster_qvotec_admission_publishing(&check);
 			return false;
 		}
 		if (check.continuity.quorum_generation == 0
@@ -673,8 +665,10 @@ cluster_authority_readiness_begin_internal(uint16 origin_thread,
 			|| check.continuity.storage_generation == UINT64_MAX)
 			return false;
 	}
-	if (!cluster_phase_state_lock_acquire(LW_EXCLUSIVE))
+	if (!cluster_phase_state_lock_acquire(LW_EXCLUSIVE)) {
+		*pending = true;
 		return false;
+	}
 	if ((ClusterAuthorityReadiness)pg_atomic_read_u32(&cluster_phase_state->authority_readiness)
 		!= CLUSTER_AUTHORITY_OFF) {
 		LWLockRelease(&cluster_phase_state->lwlock);
@@ -715,13 +709,25 @@ cluster_authority_readiness_begin(uint16 origin_thread, const ClusterFenceAuthor
 													  &pending);
 }
 
+/* The publisher owns completion. Never start another sample at the deadline. */
+static bool
+cluster_phase_retry_before(TimestampTz deadline, long slice_us)
+{
+	TimestampTz now = GetCurrentTimestamp();
+
+	if (now >= deadline)
+		return false;
+	pg_usleep((long)Min(deadline - now, slice_us));
+	return GetCurrentTimestamp() < deadline;
+}
+
 /* Original startup owner and absolute phase deadline; no new service gate,
  * waiting role or renewed lease is introduced by a publishing sample. */
 static bool
 cluster_authority_readiness_begin_wait(uint16 origin_thread,
 									   const ClusterFenceAuthorityProof *authority,
 									   const ClusterFormationSnapshotV1 *formation,
-									   TimestampTz deadline)
+									   TimestampTz deadline, const char **detail)
 {
 	for (;;) {
 		bool pending;
@@ -729,9 +735,12 @@ cluster_authority_readiness_begin_wait(uint16 origin_thread,
 		if (cluster_authority_readiness_begin_internal(origin_thread, authority, formation,
 													   &pending))
 			return true;
-		if (!pending || GetCurrentTimestamp() >= deadline)
+		if (!pending)
 			return false;
-		pg_usleep(20000L);
+		if (!cluster_phase_retry_before(deadline, 20000L)) {
+			*detail = "Could not obtain a stable authority read before the phase deadline.";
+			return false;
+		}
 	}
 }
 
@@ -1118,12 +1127,15 @@ cluster_configuration_read_transport_is_current(const ClusterResId *resid, LOCKM
 		   && cluster_startup_control_transport_is_current(resid, mode);
 }
 
-bool
-cluster_authority_readiness_publish_serving(void)
+static bool
+cluster_authority_publish_serving(bool *pending)
 {
 	ClusterAuthorityBindingLocal binding;
 	ClusterAuthorityQuorumState quorum;
 	bool identity_current;
+	bool formation_pending;
+	bool join_pending;
+	bool joined;
 	ClusterFormationWitnessResult formation_result;
 	bool cssd_ready;
 	bool qvotec_ready;
@@ -1135,7 +1147,8 @@ cluster_authority_readiness_publish_serving(void)
 	uint64 lms_generation;
 	bool valid;
 
-	if (!cluster_authority_binding_copy(&binding)
+	*pending = false;
+	if (!cluster_authority_binding_copy_internal(&binding, MyProc == NULL, pending)
 		|| binding.state != CLUSTER_AUTHORITY_RECOVERY_READY
 		|| cluster_current_phase() != CLUSTER_PHASE_4_NORMAL)
 		return false;
@@ -1149,24 +1162,28 @@ cluster_authority_readiness_publish_serving(void)
 	/* Validate every generation component while service is still unpublished. */
 	cssd_ready = cluster_cssd_get_status() == CLUSTER_CSSD_READY;
 	qvotec_ready = cluster_qvotec_get_status() == CLUSTER_QVOTEC_READY;
-	quorum = cluster_authority_quorum_current(&binding);
-	in_quorum = quorum == CLUSTER_AUTHORITY_QUORUM_CURRENT;
 	self_incarnation = cluster_qvotec_get_self_incarnation();
 	admitted_incarnation = cluster_membership_get_last_admitted_incarnation(cluster_node_id);
 	lms_generation = cluster_lms_get_lms_restart_generation();
 	lms_ready = cluster_lms_is_ready();
-	formation_result = cluster_formation_classification_revalidate_nowait(
-		binding.origin_thread, &binding.authority, &binding.formation);
-	grd_current = cluster_grd_recovery_authority_is_current(binding.boot_incarnation,
-															binding.lms_generation);
+	formation_result = cluster_formation_sample_classification(
+		binding.origin_thread, &binding.authority, &binding.formation, &formation_pending);
+	grd_current
+		= cluster_grd_recovery_seal_matches(binding.boot_incarnation, binding.lms_generation);
+	joined = cluster_reconfig_sample_self_join(&join_pending);
+	quorum = cluster_authority_quorum_current(&binding);
+	in_quorum = quorum == CLUSTER_AUTHORITY_QUORUM_CURRENT;
 	identity_current = cssd_ready && qvotec_ready && self_incarnation == binding.boot_incarnation
 					   && admitted_incarnation == binding.boot_incarnation
-					   && lms_generation == binding.lms_generation && lms_ready
-					   && formation_result == CLUSTER_FORMATION_WITNESS_READY && grd_current
-					   && cluster_reconfig_self_join_admitted();
-	valid = identity_current && in_quorum;
-	if (identity_current && quorum == CLUSTER_AUTHORITY_QUORUM_PENDING)
+					   && lms_generation == binding.lms_generation && lms_ready && grd_current
+					   && (joined || join_pending);
+	if (identity_current && quorum != CLUSTER_AUTHORITY_QUORUM_LOST
+		&& (formation_pending || formation_result == CLUSTER_FORMATION_WITNESS_READY)
+		&& (formation_pending || join_pending || quorum == CLUSTER_AUTHORITY_QUORUM_PENDING)) {
+		*pending = true;
 		return false;
+	}
+	valid = identity_current && in_quorum && formation_result == CLUSTER_FORMATION_WITNESS_READY;
 	if (!valid) {
 		ereport(
 			LOG,
@@ -1184,8 +1201,10 @@ cluster_authority_readiness_publish_serving(void)
 		return false;
 	}
 	/* PGRAC: a contended final write requires a fresh complete accept pass. */
-	if (!LWLockConditionalAcquire(&cluster_phase_state->lwlock, LW_EXCLUSIVE))
+	if (!LWLockConditionalAcquire(&cluster_phase_state->lwlock, LW_EXCLUSIVE)) {
+		*pending = true;
 		return false;
+	}
 	if (pg_atomic_read_u32(&cluster_phase_state->authority_managed) != 0
 		&& (ClusterAuthorityReadiness)pg_atomic_read_u32(&cluster_phase_state->authority_readiness)
 			   == binding.state
@@ -1206,6 +1225,14 @@ cluster_authority_readiness_publish_serving(void)
 		valid = false;
 	LWLockRelease(&cluster_phase_state->lwlock);
 	return valid;
+}
+
+bool
+cluster_authority_readiness_publish_serving(void)
+{
+	bool pending;
+
+	return cluster_authority_publish_serving(&pending);
 }
 
 /* All serving consumers share this call's DB/storage observation. Unknown
@@ -1351,7 +1378,7 @@ cluster_authority_serving_admission_current_v1(const ClusterQvotecAdmissionCheck
 	if (!cluster_shared_config || check == NULL)
 		return false;
 	if ((check->result != CLUSTER_QVOTEC_ADMISSION_ALLOWED || !check->continuity_valid)
-		&& !cluster_authority_quorum_pending(check))
+		&& !cluster_qvotec_admission_publishing(check))
 		return false;
 	if (!cluster_authority_binding_copy_internal(&binding, true, &busy)) {
 		*pending = busy && cluster_authority_readiness_get() == CLUSTER_AUTHORITY_SERVING_READY;
@@ -1365,7 +1392,7 @@ cluster_authority_serving_admission_current_v1(const ClusterQvotecAdmissionCheck
 	if (!cluster_serving_generation_identity_with_cssd(&binding, cssd_status)
 		|| binding.formation.local_epoch != cluster_epoch_get_current())
 		return false;
-	if (cluster_authority_quorum_pending(check)) {
+	if (cluster_qvotec_admission_publishing(check)) {
 		*pending = true;
 		return false;
 	}
@@ -1774,6 +1801,7 @@ cluster_phase_shmem_init(void)
 		LWLockInitialize(&cluster_phase_state->lwlock, LWTRANCHE_CLUSTER_STARTUP_PHASE);
 		pg_atomic_init_u32(&cluster_phase_state->authority_readiness, CLUSTER_AUTHORITY_OFF);
 		pg_atomic_init_u32(&cluster_phase_state->authority_managed, 0);
+		pg_atomic_init_u64(&cluster_phase_state->recovery_read_deadline, 0);
 		pg_atomic_init_u32(&cluster_phase_state->current_phase, CLUSTER_PHASE_PRE_INIT);
 		pg_atomic_init_u32(&cluster_phase_state->phase_change_count, 0);
 	}
@@ -1983,11 +2011,25 @@ cluster_advance_phase(ClusterStartupPhase target)
 static int cluster_phase_timeout_for(ClusterStartupPhase phase);
 static int cluster_phase_remaining_budget_ms(TimestampTz deadline, int driver_buffer_ms);
 static bool cluster_phase4_wal_state_configured(void);
-static bool cluster_phase4_wait_for_quorum(TimestampTz deadline);
+static bool cluster_phase4_wait_for_quorum(TimestampTz deadline, const char **detail);
 static int phase3_cssd_pid = 0;
 static int phase3_qvotec_pid = 0;
 static int phase3_lms_pid = 0;
-static TimestampTz phase3_recovery_deadline = 0;
+/* Child readers share the exact deadline chosen before the startup fork. */
+TimestampTz
+cluster_phase_recovery_read_deadline(void)
+{
+	return cluster_phase_state == NULL
+			   ? 0
+			   : (TimestampTz)pg_atomic_read_u64(&cluster_phase_state->recovery_read_deadline);
+}
+
+static void
+cluster_phase_set_recovery_deadline(TimestampTz deadline)
+{
+	if (cluster_phase_state != NULL)
+		pg_atomic_write_u64(&cluster_phase_state->recovery_read_deadline, (uint64)deadline);
+}
 
 /*
  * A recovery-control founder can discover the already-running cluster only
@@ -2300,6 +2342,21 @@ cluster_phase4_refresh_serving_formation(int timeout_ms)
 	return result;
 }
 
+/* Check the join and quorum independently. A confirmed refusal wins even
+ * when the other owner is publishing. Only the phase owner waits. */
+static ClusterQuorumRead
+cluster_phase_join_read(bool check_quorum)
+{
+	bool busy;
+	bool joined = cluster_reconfig_sample_self_join(&busy);
+	ClusterQuorumRead quorum;
+
+	if (!joined && !busy)
+		return CLUSTER_QUORUM_ABSENT;
+	quorum = check_quorum ? cluster_qvotec_read_quorum() : CLUSTER_QUORUM_PRESENT;
+	return busy && quorum == CLUSTER_QUORUM_PRESENT ? CLUSTER_QUORUM_PUBLISHING : quorum;
+}
+
 static PhaseRunResult
 phase_3_handler(PhaseRunFailContext *fail_ctx)
 {
@@ -2314,6 +2371,7 @@ phase_3_handler(PhaseRunFailContext *fail_ctx)
 	bool bind_failed;
 	bool barrier_failed;
 	bool resume_join_readonly = phase3_join_readonly_deferred;
+	TimestampTz phase3_recovery_deadline = cluster_phase_recovery_read_deadline();
 
 	Assert(!IsUnderPostmaster);
 	Assert(fail_ctx != NULL);
@@ -2328,11 +2386,25 @@ phase_3_handler(PhaseRunFailContext *fail_ctx)
 	 * children.  Its authority-only budget is created after ordinary admission;
 	 * it cannot respawn a child or establish authority before that edge. */
 	if (resume_join_readonly) {
-		if (phase3_recovery_deadline == 0 || GetCurrentTimestamp() >= phase3_recovery_deadline
-			|| cluster_cssd_get_status() != CLUSTER_CSSD_READY
-			|| cluster_qvotec_get_status() != CLUSTER_QVOTEC_READY || !cluster_qvotec_in_quorum()
-			|| !cluster_cf_phase2_peer_verified() || !cluster_reconfig_self_join_admitted()) {
+		for (;;) {
+			ClusterQuorumRead quorum;
+
+			if (phase3_recovery_deadline == 0 || GetCurrentTimestamp() >= phase3_recovery_deadline
+				|| cluster_cssd_get_status() != CLUSTER_CSSD_READY
+				|| cluster_qvotec_get_status() != CLUSTER_QVOTEC_READY
+				|| !cluster_cf_phase2_peer_verified())
+				quorum = CLUSTER_QUORUM_ABSENT;
+			else
+				quorum = cluster_phase_join_read(true);
+			if (quorum == CLUSTER_QUORUM_PRESENT)
+				break;
+			if (quorum == CLUSTER_QUORUM_PUBLISHING
+				&& cluster_phase_retry_before(phase3_recovery_deadline, 20000L))
+				continue;
 			fail_ctx->errcode = ERRCODE_CLUSTER_WAL_RETENTION_BLOCKED;
+			if (quorum == CLUSTER_QUORUM_PUBLISHING)
+				fail_ctx->detail
+					= "Could not obtain a stable quorum read before the phase deadline.";
 			fail_ctx->errmsg = "cluster phase 3: JOIN_READONLY admission is not current";
 			fail_ctx->errhint = "The fresh peer proof, quorum, original phase-3 deadline, "
 								"and exact post-recovery admission must all remain current.";
@@ -2364,6 +2436,7 @@ phase_3_handler(PhaseRunFailContext *fail_ctx)
 	 */
 	phase3_recovery_deadline = TimestampTzPlusMilliseconds(
 		GetCurrentTimestamp(), cluster_phase_timeout_for(CLUSTER_PHASE_3_RECOVERY) * 1000);
+	cluster_phase_set_recovery_deadline(phase3_recovery_deadline);
 
 	phase3_cssd_pid = cluster_cssd_start();
 	if (phase3_cssd_pid <= 0) {
@@ -2402,7 +2475,7 @@ phase_3_handler(PhaseRunFailContext *fail_ctx)
 	}
 
 	if (cluster_phase4_wal_state_configured() && cluster_conf_node_count() > 1
-		&& !cluster_phase4_wait_for_quorum(phase3_recovery_deadline)) {
+		&& !cluster_phase4_wait_for_quorum(phase3_recovery_deadline, &fail_ctx->detail)) {
 		fail_ctx->errcode = ERRCODE_CLUSTER_QUORUM_LOST;
 		fail_ctx->errmsg = "cluster phase 3: QVOTEC did not establish quorum in time";
 		fail_ctx->errhint = "Restore a voting-disk majority and verify the lease-aware "
@@ -2432,7 +2505,7 @@ establish_recovery_authority:
 		/* The ordinary stripe/JCMK state machine owns admission timing.  The
 		 * pre-StartupXLOG phase budget must not become, or be mistaken for, a
 		 * second admission deadline. */
-		phase3_recovery_deadline = 0;
+		cluster_phase_set_recovery_deadline(0);
 		return PHASE_RUN_OK;
 	}
 
@@ -2445,8 +2518,8 @@ establish_recovery_authority:
 			return PHASE_RUN_FATAL;
 		}
 		if (!cluster_authority_readiness_begin_wait(formation_origin_thread, &formation_authority,
-													&formation_snapshot,
-													phase3_recovery_deadline)) {
+													&formation_snapshot, phase3_recovery_deadline,
+													&fail_ctx->detail)) {
 			fail_ctx->errcode = ERRCODE_CLUSTER_WAL_RETENTION_BLOCKED;
 			fail_ctx->errmsg = "cluster phase 3: live formation could not bind this boot";
 			fail_ctx->errhint = "Verify the current QVOTEC incarnation equals the admitted "
@@ -2525,7 +2598,7 @@ establish_recovery_authority:
 						&formation_origin_thread, &formation_authority, &formation_snapshot)
 					|| !cluster_authority_readiness_begin_wait(
 						formation_origin_thread, &formation_authority, &formation_snapshot,
-						phase3_recovery_deadline)) {
+						phase3_recovery_deadline, &fail_ctx->detail)) {
 					bind_failed = true;
 					break;
 				}
@@ -2560,7 +2633,7 @@ establish_recovery_authority:
 														&formation_authority, &formation_snapshot)
 				|| !cluster_authority_readiness_begin_wait(
 					formation_origin_thread, &formation_authority, &formation_snapshot,
-					phase3_recovery_deadline)) {
+					phase3_recovery_deadline, &fail_ctx->detail)) {
 				bind_failed = true;
 				break;
 			}
@@ -2617,9 +2690,19 @@ cluster_phase4_establish_join_readonly_authority(TimestampTz deadline,
 	bool bind_failed = false;
 	bool barrier_failed = false;
 
-	if (!phase3_join_readonly_deferred || cluster_current_phase() != CLUSTER_PHASE_4_NORMAL
-		|| !cluster_cf_phase2_peer_verified() || !cluster_reconfig_self_join_admitted()) {
+	for (;;) {
+		ClusterQuorumRead join = CLUSTER_QUORUM_ABSENT;
+
+		if (phase3_join_readonly_deferred && cluster_current_phase() == CLUSTER_PHASE_4_NORMAL
+			&& cluster_cf_phase2_peer_verified())
+			join = cluster_phase_join_read(false);
+		if (join == CLUSTER_QUORUM_PRESENT)
+			break;
+		if (join == CLUSTER_QUORUM_PUBLISHING && cluster_phase_retry_before(deadline, 20000L))
+			continue;
 		fail_ctx->errcode = ERRCODE_CLUSTER_WAL_RETENTION_BLOCKED;
+		if (join == CLUSTER_QUORUM_PUBLISHING)
+			fail_ctx->detail = "Could not obtain a stable join read before the phase deadline.";
 		fail_ctx->errmsg = "cluster phase 4: JOIN_READONLY admission is not current";
 		fail_ctx->errhint = "The fresh peer proof and exact stripe/JOIN-WAL/JCMK "
 							"admission must remain current before authority publication.";
@@ -2641,7 +2724,7 @@ cluster_phase4_establish_join_readonly_authority(TimestampTz deadline,
 		return PHASE_RUN_FATAL;
 	}
 	if (!cluster_authority_readiness_begin_wait(formation_origin_thread, &formation_authority,
-												&formation_snapshot, deadline)) {
+												&formation_snapshot, deadline, &fail_ctx->detail)) {
 		fail_ctx->errcode = ERRCODE_CLUSTER_WAL_RETENTION_BLOCKED;
 		fail_ctx->errmsg = "cluster phase 4: admitted JOIN_READONLY formation could not bind";
 		fail_ctx->errhint = "The admission incarnation and formation must remain exact.";
@@ -2681,7 +2764,8 @@ cluster_phase4_establish_join_readonly_authority(TimestampTz deadline,
 					deadline, false, &formation_result, &formation_origin_thread,
 					&formation_authority, &formation_snapshot)
 				|| !cluster_authority_readiness_begin_wait(
-					formation_origin_thread, &formation_authority, &formation_snapshot, deadline)) {
+					formation_origin_thread, &formation_authority, &formation_snapshot, deadline,
+					&fail_ctx->detail)) {
 				bind_failed = true;
 				break;
 			}
@@ -2708,8 +2792,9 @@ cluster_phase4_establish_join_readonly_authority(TimestampTz deadline,
 		if (!cluster_phase3_wait_for_live_formation(deadline, false, &formation_result,
 													&formation_origin_thread, &formation_authority,
 													&formation_snapshot)
-			|| !cluster_authority_readiness_begin_wait(
-				formation_origin_thread, &formation_authority, &formation_snapshot, deadline)) {
+			|| !cluster_authority_readiness_begin_wait(formation_origin_thread,
+													   &formation_authority, &formation_snapshot,
+													   deadline, &fail_ctx->detail)) {
 			bind_failed = true;
 			break;
 		}
@@ -2771,20 +2856,24 @@ cluster_phase4_wal_state_configured(void)
 
 
 static bool
-cluster_phase4_wait_for_quorum(TimestampTz deadline)
+cluster_phase4_wait_for_quorum(TimestampTz deadline, const char **detail)
 {
 	TimestampTz next_report = 0;
 	for (;;) {
-		if (cluster_qvotec_in_quorum())
+		ClusterQuorumRead quorum = cluster_qvotec_read_quorum();
+
+		if (quorum == CLUSTER_QUORUM_PRESENT)
 			return true;
 		if (GetCurrentTimestamp() >= next_report) {
 			elog(LOG, "cluster startup: waiting for recovery quorum, state=%s",
 				 cluster_qvotec_get_quorum_state_name());
 			next_report = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), 5000);
 		}
-		if (GetCurrentTimestamp() >= deadline)
+		if (!cluster_phase_retry_before(deadline, 100000L)) {
+			if (quorum == CLUSTER_QUORUM_PUBLISHING)
+				*detail = "Could not obtain a stable quorum read before the phase deadline.";
 			return false;
-		pg_usleep(100000L);
+		}
 	}
 }
 
@@ -2950,7 +3039,7 @@ phase_4_handler(PhaseRunFailContext *fail_ctx)
 	}
 
 	if (registry_configured && cluster_conf_node_count() > 1
-		&& !cluster_phase4_wait_for_quorum(phase4_deadline)) {
+		&& !cluster_phase4_wait_for_quorum(phase4_deadline, &fail_ctx->detail)) {
 		fail_ctx->errcode = ERRCODE_CLUSTER_QUORUM_LOST;
 		fail_ctx->errmsg = "cluster phase 4: QVOTEC quorum was lost after recovery";
 		fail_ctx->errhint = "Restore a voting-disk majority and verify the lease-aware "
@@ -3106,17 +3195,22 @@ phase_4_handler(PhaseRunFailContext *fail_ctx)
 		 * predicate itself reports stale.
 		 */
 		for (;;) {
-			if (cluster_authority_readiness_publish_serving())
+			bool pending;
+
+			if (cluster_authority_publish_serving(&pending))
 				break;
-			if (GetCurrentTimestamp() >= phase4_deadline) {
-				cluster_authority_readiness_clear();
+			if (!cluster_phase_retry_before(phase4_deadline, 20000L)) {
+				if (!pending)
+					cluster_authority_readiness_clear();
 				fail_ctx->errcode = ERRCODE_CLUSTER_LMS_UNAVAILABLE;
+				if (pending)
+					fail_ctx->detail
+						= "Could not obtain a stable SERVING read before the phase deadline.";
 				fail_ctx->errmsg = "cluster phase 4: serving authority publication failed";
 				fail_ctx->errhint = "A stale formation, QVOTEC incarnation, LMS generation, or "
 									"GRD seal cannot publish ordinary GES/GCS service.";
 				return PHASE_RUN_FATAL;
 			}
-			pg_usleep(20000L);
 		}
 
 		cluster_validate_running_configuration();
@@ -3295,7 +3389,7 @@ cluster_run_startup_sequence(void)
 	 * skeleton starting point.
 	 */
 	phase3_join_readonly_deferred = false;
-	phase3_recovery_deadline = 0;
+	cluster_phase_set_recovery_deadline(0);
 	cluster_advance_phase(CLUSTER_PHASE_0_BASE);
 #ifdef USE_ASSERT_CHECKING
 	/* PGRAC: validated phase state; the first cluster child may now be forked. */
@@ -3387,6 +3481,7 @@ cluster_run_startup_sequence(void)
 							errmsg("cluster startup phase %s exceeded timeout (%ld.%03d s > %d s)",
 								   cluster_startup_phase_to_string(phase), elapsed_secs,
 								   microsecs / 1000, timeout_secs),
+							fail_ctx.detail ? errdetail("%s", fail_ctx.detail) : 0,
 							errhint("Increase cluster.phase%d_timeout GUC or "
 									"fix handler hang (handler must self-bound "
 									"blocking waits via WaitLatch+timeout per the "
@@ -3419,6 +3514,7 @@ cluster_run_startup_sequence(void)
 							cluster_startup_phase_to_string(phase),
 							fail_ctx.errmsg != NULL ? fail_ctx.errmsg
 													: "see postmaster log for diagnostics"),
+					 fail_ctx.detail ? errdetail("%s", fail_ctx.detail) : 0,
 					 errhint("%s",
 							 fail_ctx.errhint != NULL
 								 ? fail_ctx.errhint
@@ -3504,13 +3600,24 @@ cluster_run_phase4_sequence(void)
 				break;
 			pg_usleep(20000L);
 		}
-		if (!cluster_reconfig_self_join_admitted())
+		for (;;) {
+			bool busy;
+			ClusterMembershipState state;
+
+			if (cluster_reconfig_sample_self_join(&busy))
+				break;
+			state = cluster_membership_get_state(cluster_node_id);
+			if (busy && state != CLUSTER_MEMBER_REJECTED && state != CLUSTER_MEMBER_REMOVED) {
+				pg_usleep(20000L);
+				continue;
+			}
 			ereport(FATAL,
 					(errcode(ERRCODE_CLUSTER_JOIN_REJECTED_STALE),
 					 errmsg("cluster startup phase %s failed: JOIN_READONLY admission rejected",
 							cluster_startup_phase_to_string(CLUSTER_PHASE_4_NORMAL)),
 					 errhint("The ordinary stripe/JOIN-WAL/JCMK owner reached its "
 							 "existing fail-closed terminal before phase 4.")));
+		}
 	}
 
 	Assert(!IsUnderPostmaster);
@@ -3538,6 +3645,7 @@ cluster_run_phase4_sequence(void)
 						errmsg("cluster startup phase %s exceeded timeout (%ld.%03d s > %d s)",
 							   cluster_startup_phase_to_string(phase), elapsed_secs,
 							   microsecs / 1000, timeout_secs),
+						fail_ctx.detail ? errdetail("%s", fail_ctx.detail) : 0,
 						errhint("Increase cluster.phase%d_timeout GUC or "
 								"fix handler hang.",
 								(int)phase - 1)));
@@ -3555,6 +3663,7 @@ cluster_run_phase4_sequence(void)
 							   cluster_startup_phase_to_string(phase),
 							   fail_ctx.errmsg != NULL ? fail_ctx.errmsg
 													   : "see postmaster log for diagnostics"),
+						fail_ctx.detail ? errdetail("%s", fail_ctx.detail) : 0,
 						errhint("%s", fail_ctx.errhint != NULL
 										  ? fail_ctx.errhint
 										  : "spec-1.13 documents the phase 4 handler contract.")));

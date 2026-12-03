@@ -5635,11 +5635,12 @@ typedef struct ReserveCleanWork {
 	LOCKMODE cf_mode;
 } ReserveCleanWork;
 
-static bool
+static ClusterControlRootResult
 startup_owner_for_input(uint64 system_identifier, uint64 epoch, uint64 incarnation,
 						const uint64 required[2], uint32 kind)
 {
 	ClusterFenceAuthorityProof authority;
+	ClusterQuorumRead quorum;
 
 	if (MyBackendType != B_STARTUP || ShutdownRequestPending || !enableFsync || !cluster_enabled
 		|| !cluster_shared_config || !cluster_controlfile_shared_authority || system_identifier == 0
@@ -5647,22 +5648,29 @@ startup_owner_for_input(uint64 system_identifier, uint64 epoch, uint64 incarnati
 		|| cluster_node_id >= CLUSTER_MAX_NODES || epoch == 0 || incarnation == 0
 		|| cluster_qvotec_get_self_incarnation() != incarnation
 		|| cluster_membership_get_state(cluster_node_id) != CLUSTER_MEMBER_MEMBER
-		|| cluster_membership_get_last_admitted_incarnation(cluster_node_id) != incarnation
-		|| !cluster_qvotec_in_quorum() || cluster_reconfig_has_pending_prebump_stage()
+		|| cluster_membership_get_last_admitted_incarnation(cluster_node_id) != incarnation)
+		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+	quorum = cluster_qvotec_read_quorum();
+	if (quorum == CLUSTER_QUORUM_ABSENT || cluster_reconfig_has_pending_prebump_stage()
 		|| (kind != CLUSTER_WAL_STARTUP_CLEAN && kind != CLUSTER_WAL_STARTUP_INITIALIZED)
 		|| !cluster_write_fence_enforcing() || !cluster_write_fence_allowed()
-		|| cluster_epoch_get_current() != epoch
-		|| cluster_write_fence_read_durable_authority(&authority) != CLUSTER_FENCE_AUTHORITY_OK
+		|| cluster_epoch_get_current() != epoch)
+		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+	if (quorum == CLUSTER_QUORUM_PUBLISHING)
+		return CLUSTER_CONTROL_ROOT_ADMISSION_PENDING;
+	if (cluster_write_fence_read_durable_authority(&authority) != CLUSTER_FENCE_AUTHORITY_OK
 		|| authority.marker.fence_epoch != epoch)
-		return false;
+		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
 	for (unsigned node = 0; node < CLUSTER_MAX_NODES; ++node)
 		if ((required[node / 64] & (UINT64_C(1) << (node % 64))) != 0
 			&& cluster_fence_marker_node_is_fenced(authority.marker.fenced_dead_bitmap, node))
-			return false;
-	return cluster_epoch_get_current() == epoch && cluster_write_fence_allowed();
+			return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+	if (cluster_epoch_get_current() != epoch || !cluster_write_fence_allowed())
+		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+	return CLUSTER_CONTROL_ROOT_OK_PRIMARY;
 }
 
-static bool
+static ClusterControlRootResult
 startup_owner_current(uint64 system_identifier, uint64 epoch, uint64 incarnation,
 					  const uint64 required[2])
 {
@@ -5673,7 +5681,7 @@ startup_owner_current(uint64 system_identifier, uint64 epoch, uint64 incarnation
 /* The original CLEAN reservation proves collective exit; kind4 proves no
  * previous admitted writer existed. Both still require the complete current
  * formation and durable write fence, without borrowing recovery authority. */
-static bool
+static ClusterControlRootResult
 startup_complete_formation(const ControlRootImage *root,
 						   const ClusterFormationSnapshotV1 *formation, bool seed, uint32 kind)
 {
@@ -5690,24 +5698,24 @@ startup_complete_formation(const ControlRootImage *root,
 		|| !bytes_are_zero(formation->clean_departed_bitmap,
 						   sizeof(formation->clean_departed_bitmap))
 		|| !bytes_are_zero(formation->removed_bitmap, sizeof(formation->removed_bitmap)))
-		return false;
+		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
 	for (unsigned node = 0; node < CLUSTER_MAX_NODES; node++) {
 		bool required = (root->header.v2.configured[node / 64] & (UINT64_C(1) << (node % 64))) != 0;
 		if (required != (formation->membership.membership_state[node] == CLUSTER_MEMBER_MEMBER))
-			return false;
+			return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
 		if (required
 			&& (formation->membership.last_admitted_incarnation[node] == 0
 				|| (seed
 					&& formation->membership.last_admitted_incarnation[node]
 						   == root->records[node].identity.origin_owner_incarnation)))
-			return false;
+			return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
 	}
 	return startup_owner_for_input(root->header.system_identifier, formation->local_epoch,
 								   cluster_qvotec_get_self_incarnation(),
 								   root->header.v2.configured, kind);
 }
 
-static bool
+static ClusterControlRootResult
 startup_operation_owner(const ControlRootImage *root, const ClusterWalStartupImage *op)
 {
 	return startup_owner_for_input(op->claim.identity.system_identifier, op->formation_epoch,
@@ -5715,12 +5723,13 @@ startup_operation_owner(const ControlRootImage *root, const ClusterWalStartupIma
 								   root->header.v2.configured, op->input_kind);
 }
 
-static bool
+static ClusterControlRootResult
 reserve_clean_owner_current(const ClusterStartupExitCut *cut)
 {
-	return cut->key.coordinator == (uint32)cluster_node_id
-		   && startup_owner_current(cut->key.system_identifier, cut->key.epoch,
-									cut->key.coordinator_incarnation, cut->required);
+	if (cut->key.coordinator != (uint32)cluster_node_id)
+		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+	return startup_owner_current(cut->key.system_identifier, cut->key.epoch,
+								 cut->key.coordinator_incarnation, cut->required);
 }
 
 /* CF is held only for selection/reselection, never while decoding WAL. Full
@@ -5735,8 +5744,10 @@ reserve_clean_reobserve(ReserveCleanWork *work, const ClusterStartupExitCut *exp
 	uint8 digest[32];
 	ClusterControlRootResult result;
 
-	if (!reserve_clean_owner_current(expected)
-		|| !cluster_reconfig_capture_formation_snapshot_v1(cluster_node_id + 1, &formation))
+	result = reserve_clean_owner_current(expected);
+	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+		return result;
+	if (!cluster_reconfig_capture_formation_snapshot_v1(cluster_node_id + 1, &formation))
 		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
 	result
 		= read_control_version(expected->key.storage_uuid, expected->key.system_identifier,
@@ -5744,8 +5755,10 @@ reserve_clean_reobserve(ReserveCleanWork *work, const ClusterStartupExitCut *exp
 	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY
 		&& result != CLUSTER_CONTROL_ROOT_OK_PRIMARY_DEGRADED)
 		return result;
-	if (!startup_complete_formation(&work->scan.base, &formation, true, CLUSTER_WAL_STARTUP_CLEAN))
-		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+	result
+		= startup_complete_formation(&work->scan.base, &formation, true, CLUSTER_WAL_STARTUP_CLEAN);
+	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+		return result;
 	result = cluster_control_root_v3_clean_exit_cut(
 		work->scan.base.bytes, CLUSTER_CONTROL_ROOT_FILE_BYTES, expected->key.storage_uuid,
 		expected->key.system_identifier, &formation, &cut);
@@ -5994,8 +6007,10 @@ reserve_clean_publish(ReserveCleanWork *work, const ClusterStartupExitCut *expec
 		if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 			return result;
 	}
-	if (!reserve_clean_owner_current(expected)
-		|| !cluster_reconfig_capture_formation_snapshot_v1(cluster_node_id + 1, &formation)
+	result = reserve_clean_owner_current(expected);
+	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+		return result;
+	if (!cluster_reconfig_capture_formation_snapshot_v1(cluster_node_id + 1, &formation)
 		|| memcmp(&formation, &work->formation, sizeof(formation)) != 0
 		|| cluster_startup_exit_request(&work->cut, evidence) != CLUSTER_STARTUP_EXIT_READY
 		|| memcmp(evidence, work->evidence, sizeof(evidence)) != 0)
@@ -6018,8 +6033,9 @@ cluster_control_root_v3_reserve_clean(const ClusterStartupExitCut *expected,
 		return CLUSTER_CONTROL_ROOT_INVALID_ARGUMENT;
 	if (cluster_cf_held_is_clusterwide(ShareLock) || cluster_cf_held_is_clusterwide(ExclusiveLock))
 		return CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE;
-	if (!reserve_clean_owner_current(expected))
-		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+	result = reserve_clean_owner_current(expected);
+	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+		return result;
 	result = storage_contract_check(expected->key.storage_uuid, true);
 	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 		return result;
@@ -6088,10 +6104,13 @@ startup_initialized_reobserve(ReserveCleanWork *work, bool published)
 		!= 0)
 		return CLUSTER_CONTROL_ROOT_CAS_CONFLICT;
 	if (!cluster_reconfig_capture_formation_snapshot_v1(cluster_node_id + 1, &formation)
-		|| memcmp(&formation, &work->formation, sizeof(formation)) != 0
-		|| !startup_complete_formation(&work->base, &formation, true,
-									   CLUSTER_WAL_STARTUP_INITIALIZED)
-		|| !startup_initialized_root(&work->base))
+		|| memcmp(&formation, &work->formation, sizeof(formation)) != 0)
+		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+	result = startup_complete_formation(&work->base, &formation, true,
+										CLUSTER_WAL_STARTUP_INITIALIZED);
+	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+		return result;
+	if (!startup_initialized_root(&work->base))
 		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
 	for (unsigned node = 0; node < CLUSTER_MAX_NODES; node++) {
 		ClusterWalStartupImage original, selected;
@@ -6290,13 +6309,17 @@ startup_advance_observe(StartupAdvanceWork *work, const ClusterWalSourceRef *res
 		|| memcmp(restart->claim.claim_sha256, work->root.refs[node].claim_sha256, 32) != 0)
 		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
 	if (work->root.header.v2.database_state == CLUSTER_CONTROL_ROOT_DATABASE_CLOSED) {
-		if (!startup_owner_current(
-				restart->claim.identity.system_identifier, cluster_epoch_get_current(),
-				cluster_qvotec_get_self_incarnation(), work->root.header.v2.configured)
-			|| !cluster_reconfig_capture_formation_snapshot_v1(node + 1, &work->formation)
-			|| !startup_complete_formation(&work->root, &work->formation, true,
-										   CLUSTER_WAL_STARTUP_CLEAN))
+		result = startup_owner_current(
+			restart->claim.identity.system_identifier, cluster_epoch_get_current(),
+			cluster_qvotec_get_self_incarnation(), work->root.header.v2.configured);
+		if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+			return result;
+		if (!cluster_reconfig_capture_formation_snapshot_v1(node + 1, &work->formation))
 			return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+		result = startup_complete_formation(&work->root, &work->formation, true,
+											CLUSTER_WAL_STARTUP_CLEAN);
+		if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+			return result;
 		return cluster_control_root_v3_clean_exit_cut(
 			work->root.bytes, CLUSTER_CONTROL_ROOT_FILE_BYTES, restart->claim.identity.storage_uuid,
 			restart->claim.identity.system_identifier, &work->formation, &work->cut);
@@ -6310,14 +6333,16 @@ startup_advance_observe(StartupAdvanceWork *work, const ClusterWalSourceRef *res
 		return result;
 	if (work->op.input_kind == CLUSTER_WAL_STARTUP_INITIALIZED && work->op.formation_epoch == 0) {
 		if (!startup_initialized_root(&work->root)
-			|| !cluster_reconfig_capture_formation_snapshot_v1(node + 1, &work->formation)
-			|| !startup_complete_formation(&work->root, &work->formation, true,
-										   CLUSTER_WAL_STARTUP_INITIALIZED))
+			|| !cluster_reconfig_capture_formation_snapshot_v1(node + 1, &work->formation))
 			return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
-		return CLUSTER_CONTROL_ROOT_OK_PRIMARY;
+		result = startup_complete_formation(&work->root, &work->formation, true,
+											CLUSTER_WAL_STARTUP_INITIALIZED);
+		return result;
 	}
-	if (!startup_operation_owner(&work->root, &work->op)
-		|| work->op.claim.identity.origin_owner_incarnation != cluster_qvotec_get_self_incarnation()
+	result = startup_operation_owner(&work->root, &work->op);
+	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+		return result;
+	if (work->op.claim.identity.origin_owner_incarnation != cluster_qvotec_get_self_incarnation()
 		|| work->op.formation_epoch != cluster_epoch_get_current())
 		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
 	return CLUSTER_CONTROL_ROOT_OK_PRIMARY;
@@ -6478,9 +6503,7 @@ startup_operation_formation(const ControlRootImage *root, uint32 phase, bool all
 				   != formation->membership.last_admitted_incarnation[node])
 			return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
 	}
-	if (!startup_complete_formation(root, formation, false, kind))
-		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
-	return CLUSTER_CONTROL_ROOT_OK_PRIMARY;
+	return startup_complete_formation(root, formation, false, kind);
 }
 
 static ClusterControlRootResult
@@ -6504,9 +6527,11 @@ startup_prepare_target_locked(StartupTargetWork *work, const ClusterControlRootI
 	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 		return result;
 	if (!cluster_control_root_identity_equal(self, &work->op.claim.identity)
-		|| memcmp(operation_uuid, work->op.operation_uuid, 16) != 0
-		|| !startup_operation_owner(&work->base, &work->op))
+		|| memcmp(operation_uuid, work->op.operation_uuid, 16) != 0)
 		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+	result = startup_operation_owner(&work->base, &work->op);
+	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+		return result;
 	if (work->op.phase != phase) {
 		/* The coordinator may BEGIN after this peer observed RESERVED and
 		 * dropped CF-S. Only the exact same operation and complete formation
@@ -6545,9 +6570,11 @@ startup_prepare_target_locked(StartupTargetWork *work, const ClusterControlRootI
 										 &formation);
 	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 		return result;
-	if (memcmp(&formation, &work->formation, sizeof(formation)) != 0
-		|| !startup_operation_owner(&work->base, &work->op))
+	if (memcmp(&formation, &work->formation, sizeof(formation)) != 0)
 		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+	result = startup_operation_owner(&work->base, &work->op);
+	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+		return result;
 	return cluster_wal_startup_empty_locked(&work->observed, node, false, false);
 }
 
@@ -6673,9 +6700,11 @@ startup_begin_locked(StartupBeginWork *work, const ClusterControlRootIdentity *s
 	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 		return result;
 	if (!cluster_control_root_identity_equal(self, &target->op.claim.identity)
-		|| memcmp(operation_uuid, target->op.operation_uuid, 16) != 0
-		|| !startup_operation_owner(&target->base, &target->op))
+		|| memcmp(operation_uuid, target->op.operation_uuid, 16) != 0)
 		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+	result = startup_operation_owner(&target->base, &target->op);
+	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+		return result;
 	result = startup_operation_formation(&target->base, CLUSTER_WAL_STARTUP_RESERVED, false,
 										 target->op.input_kind, &target->formation);
 	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
@@ -6743,9 +6772,11 @@ startup_begin_locked(StartupBeginWork *work, const ClusterControlRootIdentity *s
 										 target->op.input_kind, &formation);
 	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 		return result;
-	if (memcmp(&formation, &target->formation, sizeof(formation)) != 0
-		|| !startup_operation_owner(&target->base, &target->op))
+	if (memcmp(&formation, &target->formation, sizeof(formation)) != 0)
 		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+	result = startup_operation_owner(&target->base, &target->op);
+	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+		return result;
 	for (unsigned node = 0; node < CLUSTER_MAX_NODES; ++node) {
 		if (work->operations[node].phase == 0)
 			continue;
@@ -6765,9 +6796,11 @@ startup_begin_locked(StartupBeginWork *work, const ClusterControlRootIdentity *s
 										 target->op.input_kind, &formation);
 	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 		return result;
-	if (memcmp(&formation, &target->formation, sizeof(formation)) != 0
-		|| !startup_operation_owner(&target->base, &target->op))
+	if (memcmp(&formation, &target->formation, sizeof(formation)) != 0)
 		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+	result = startup_operation_owner(&target->base, &target->op);
+	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+		return result;
 	*out = token;
 	return CLUSTER_CONTROL_ROOT_OK_PRIMARY;
 }
@@ -6843,6 +6876,7 @@ startup_checkpoint_owner(const StartupCheckpointWork *work, const ClusterControl
 	/* The dedicated EOR accessor observes native fsync before recovery DONE. */
 	return GetXLogInsertEndRecPtr() == end && ClusterXLogStartupFlushCovers(end, work->op.timeline)
 		   && startup_operation_owner(&work->scan.base, &work->op)
+				  == CLUSTER_CONTROL_ROOT_OK_PRIMARY
 		   && cluster_wal_writer_startup_matches(self, work->op.operation_uuid,
 												 work->op.first_segment_lsn);
 }

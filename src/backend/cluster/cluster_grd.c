@@ -1910,6 +1910,13 @@ cluster_grd_recovery_authority_current_internal(uint64 boot_incarnation, uint64 
 	return true;
 }
 
+/* Phase 4 validates quorum continuity separately in this same publication attempt. */
+bool
+cluster_grd_recovery_seal_matches(uint64 boot_incarnation, uint64 lms_generation)
+{
+	return cluster_grd_recovery_authority_current_internal(boot_incarnation, lms_generation, false);
+}
+
 bool
 cluster_grd_recovery_authority_is_current(uint64 boot_incarnation, uint64 lms_generation)
 {

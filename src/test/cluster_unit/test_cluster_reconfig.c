@@ -1454,6 +1454,7 @@ UT_TEST(test_self_join_admitted_no_pgproc_never_blocks_on_reconfig_lock)
 {
 	ClusterReconfigState *state;
 	PGPROC fake_proc;
+	bool busy;
 
 	reconfig_init_done = false;
 	cluster_reconfig_shmem_init();
@@ -1464,6 +1465,15 @@ UT_TEST(test_self_join_admitted_no_pgproc_never_blocks_on_reconfig_lock)
 	 * entering LWLockQueueSelf. */
 	MyProc = NULL;
 	ut_lwlock_conditional_result = false;
+	UT_ASSERT(!cluster_reconfig_sample_self_join(&busy));
+	UT_ASSERT(busy);
+	{
+		ClusterFormationSnapshotV1 snapshot;
+		UT_ASSERT(!cluster_reconfig_sample_formation(1, &snapshot, &busy));
+		UT_ASSERT(busy);
+		UT_ASSERT(!cluster_reconfig_sample_formation(0, &snapshot, &busy));
+		UT_ASSERT(!busy);
+	}
 	ut_lwlock_blocking_calls = 0;
 	ut_lwlock_conditional_calls = 0;
 	UT_ASSERT(!cluster_reconfig_self_join_admitted());

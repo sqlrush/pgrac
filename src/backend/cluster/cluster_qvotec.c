@@ -1748,6 +1748,25 @@ pending_or_unknown:
 	return false;
 }
 
+ClusterQuorumRead
+cluster_qvotec_read_quorum(void)
+{
+	ClusterQvotecAdmissionCheck check;
+
+	if (!cluster_shared_config)
+		return cluster_qvotec_in_quorum() ? CLUSTER_QUORUM_PRESENT : CLUSTER_QUORUM_ABSENT;
+	if (cluster_qvotec_check_admission(&check)) {
+		/* The exhausted sequence is sticky until shmem reinitialization.
+		 * No further publication can complete it. */
+		if (!check.continuity_valid
+			&& pg_atomic_read_u64(&QvotecShmem->admission_sequence) == UINT64_MAX)
+			return CLUSTER_QUORUM_ABSENT;
+		return CLUSTER_QUORUM_PRESENT;
+	}
+	return cluster_qvotec_admission_publishing(&check) ? CLUSTER_QUORUM_PUBLISHING
+													   : CLUSTER_QUORUM_ABSENT;
+}
+
 bool
 cluster_qvotec_in_quorum(void)
 {

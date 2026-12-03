@@ -617,6 +617,7 @@ extern bool cluster_grd_recovery_authority_barrier_wait(const ClusterFormationSn
 														uint64 boot_incarnation,
 														uint64 lms_generation, int timeout_ms);
 extern void cluster_grd_recovery_authority_lmon_tick(void);
+extern bool cluster_grd_recovery_seal_matches(uint64 boot_incarnation, uint64 lms_generation);
 extern bool cluster_grd_recovery_authority_is_current(uint64 boot_incarnation,
 													  uint64 lms_generation);
 struct ClusterQvotecAdmissionCheck;

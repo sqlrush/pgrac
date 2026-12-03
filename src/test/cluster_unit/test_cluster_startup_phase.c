@@ -167,6 +167,7 @@ static bool phase4_capture_fatal = false;
 static int phase4_last_elevel = 0;
 static int phase4_last_sqlstate;
 static char phase4_last_error[512];
+static bool phase_stable_read_detail;
 static bool capture_authority_clear;
 static int authority_clear_logs;
 static bool authority_clear_under_lock;
@@ -230,6 +231,13 @@ errmsg_internal(const char *f pg_attribute_unused(), ...)
 int
 errdetail(const char *f, ...)
 {
+	if (strcmp(f, "%s") == 0) {
+		va_list ap;
+		va_start(ap, f);
+		if (strstr(va_arg(ap, const char *), "stable") != NULL)
+			phase_stable_read_detail = true;
+		va_end(ap);
+	}
 	if (capture_authority_clear && strstr(f, "PGRAC_FAMILY=AUTHORITY_CLEAR") != NULL) {
 		va_list ap;
 		va_start(ap, f);
@@ -725,6 +733,18 @@ cluster_qvotec_in_quorum(void)
 	return phase4_test_in_quorum;
 }
 
+static int phase_quorum_busy_reads;
+
+ClusterQuorumRead
+cluster_qvotec_read_quorum(void)
+{
+	if (phase_quorum_busy_reads > 0) {
+		phase_quorum_busy_reads--;
+		return CLUSTER_QUORUM_PUBLISHING;
+	}
+	return cluster_qvotec_in_quorum() ? CLUSTER_QUORUM_PRESENT : CLUSTER_QUORUM_ABSENT;
+}
+
 bool
 cluster_qvotec_check_admission(ClusterQvotecAdmissionCheck *out)
 {
@@ -840,18 +860,33 @@ cluster_formation_witness_revalidate_nowait(
 											 : CLUSTER_FORMATION_WITNESS_UNSTABLE;
 }
 
+static int phase_marker_busy_reads;
+static bool phase_busy_at_serving;
+
 ClusterFormationWitnessResult
 cluster_formation_classification_revalidate_nowait(
 	uint16 origin_thread pg_attribute_unused(),
 	const ClusterFenceAuthorityProof *authority pg_attribute_unused(),
 	const ClusterFormationSnapshotV1 *snapshot pg_attribute_unused())
 {
+	if (phase_marker_busy_reads > 0) {
+		phase_marker_busy_reads--;
+		return CLUSTER_FORMATION_WITNESS_CAPABILITY_UNAVAILABLE;
+	}
 	if (phase_test_classification_current && snapshot->local_epoch == phase_test_formation_epoch
 		&& phase_test_fence_cache_expired)
 		return CLUSTER_FORMATION_WITNESS_CACHE_EXPIRED;
 	return phase_test_classification_current && snapshot->local_epoch == phase_test_formation_epoch
 			   ? CLUSTER_FORMATION_WITNESS_READY
 			   : CLUSTER_FORMATION_WITNESS_UNSTABLE;
+}
+
+ClusterFormationWitnessResult
+cluster_formation_sample_classification(uint16 origin, const ClusterFenceAuthorityProof *authority,
+										const ClusterFormationSnapshotV1 *snapshot, bool *pending)
+{
+	*pending = phase_marker_busy_reads > 0;
+	return cluster_formation_classification_revalidate_nowait(origin, authority, snapshot);
 }
 
 #include "test_cluster_startup_snapshot_native.inc"
@@ -940,6 +975,12 @@ cluster_grd_recovery_authority_is_current(uint64 boot_incarnation, uint64 lms_ge
 }
 
 bool
+cluster_grd_recovery_seal_matches(uint64 boot, uint64 generation)
+{
+	return cluster_grd_recovery_authority_is_current(boot, generation);
+}
+
+bool
 cluster_grd_recovery_authority_for_admission(uint64 boot_incarnation, uint64 lms_generation,
 											 const ClusterQvotecAdmissionCheck *check,
 											 bool *pending)
@@ -1011,6 +1052,13 @@ bool
 cluster_reconfig_self_join_admitted(void)
 {
 	return phase_test_self_join_admitted;
+}
+
+bool
+cluster_reconfig_sample_self_join(bool *busy)
+{
+	*busy = false;
+	return cluster_reconfig_self_join_admitted();
 }
 
 bool
@@ -1164,6 +1212,8 @@ bool
 cluster_lms_wait_for_ready(int timeout_ms pg_attribute_unused())
 {
 	record_phase4_event('l');
+	if (phase_busy_at_serving)
+		phase_marker_busy_reads = INT_MAX;
 	return true;
 }
 bool
@@ -1200,6 +1250,10 @@ reset_phase_service_fixture(bool formed_registry)
 	phase_test_qvotec_ready_ok = true;
 	phase_test_formation_result = CLUSTER_FORMATION_WITNESS_READY;
 	phase_test_formation_unavailable_attempts = 0;
+	phase_marker_busy_reads = 0;
+	phase_quorum_busy_reads = 0;
+	phase_stable_read_detail = false;
+	phase_busy_at_serving = false;
 	phase_test_formation_unavailable_advance_us = 0;
 	phase_test_classification_current = true;
 	phase_test_grd_authority_ok = true;
@@ -2269,6 +2323,111 @@ UT_TEST(test_pre2_survivor_reconstruction_rechecks_event)
 
 /* Real serving publisher, with the member observation as an explicit boundary.
  * No full-cluster startup certification is inferred from this test. */
+UT_TEST(test_phase3_waits_for_publishing_marker)
+{
+	volatile bool fatal = false;
+
+	reset_phase_service_fixture(true);
+	phase_marker_busy_reads = 2;
+	phase4_capture_fatal = true;
+	if (setjmp(phase4_fatal_jump) == 0)
+		cluster_run_startup_sequence();
+	else
+		fatal = true;
+	phase4_capture_fatal = false;
+	UT_ASSERT(!fatal);
+	UT_ASSERT_EQ(cluster_authority_readiness_get(), CLUSTER_AUTHORITY_RECOVERY_READY);
+}
+
+UT_TEST(test_join_readonly_retries_publication_without_restarting_children)
+{
+	reset_phase_service_fixture(true);
+	cluster_allow_single_node = false;
+	cluster_voting_disks = "disk1,disk2,disk3";
+	phase_test_cf_peer_verified = true;
+	phase_test_membership_member = false;
+	phase_test_self_join_admitted = false;
+	phase_test_epoch0_late_founder_evidence = true;
+	cluster_run_startup_sequence();
+	UT_ASSERT_EQ(cluster_authority_readiness_get(), CLUSTER_AUTHORITY_OFF);
+
+	phase_test_membership_member = true;
+	phase_test_self_join_admitted = true;
+	phase_quorum_busy_reads = 1;
+	phase_marker_busy_reads = 1;
+	cluster_run_phase4_sequence();
+	UT_ASSERT_EQ(phase_quorum_busy_reads, 0);
+	UT_ASSERT_EQ(phase_marker_busy_reads, 0);
+	UT_ASSERT_EQ(phase_test_lms_start_calls, 1);
+	UT_ASSERT_EQ(cluster_authority_readiness_get(), CLUSTER_AUTHORITY_SERVING_READY);
+}
+
+UT_TEST(test_phase3_persistent_marker_stops_at_original_deadline)
+{
+	volatile bool fatal = false;
+	int saved = cluster_phase3_timeout;
+
+	reset_phase_service_fixture(true);
+	cluster_phase3_timeout = 1;
+	phase_marker_busy_reads = INT_MAX;
+	phase4_capture_fatal = true;
+	if (setjmp(phase4_fatal_jump) == 0)
+		cluster_run_startup_sequence();
+	else
+		fatal = true;
+	phase4_capture_fatal = false;
+	cluster_phase3_timeout = saved;
+	UT_ASSERT(fatal && phase_stable_read_detail);
+	UT_ASSERT_EQ(phase4_test_now, cluster_phase_recovery_read_deadline());
+	UT_ASSERT_EQ(cluster_authority_readiness_get(), CLUSTER_AUTHORITY_OFF);
+}
+
+UT_TEST(test_serving_persistent_publication_reaches_deadline_without_clearing_binding)
+{
+	volatile bool fatal = false;
+	int saved = cluster_phase4_timeout;
+	TimestampTz started;
+
+	reset_phase_service_fixture(true);
+	cluster_run_startup_sequence();
+	started = phase4_test_now;
+	cluster_phase4_timeout = 1;
+	phase_busy_at_serving = true;
+	phase4_capture_fatal = true;
+	if (setjmp(phase4_fatal_jump) == 0)
+		cluster_run_phase4_sequence();
+	else
+		fatal = true;
+	phase4_capture_fatal = false;
+	cluster_phase4_timeout = saved;
+	UT_ASSERT(fatal && phase_stable_read_detail);
+	UT_ASSERT_EQ(phase4_test_now - started, USECS_PER_SEC);
+	UT_ASSERT_EQ(cluster_authority_readiness_get(), CLUSTER_AUTHORITY_RECOVERY_READY);
+}
+
+UT_TEST(test_serving_rejects_proven_loss_during_marker_publication)
+{
+	reset_phase_service_fixture(true);
+	cluster_run_startup_sequence();
+	cluster_advance_phase(CLUSTER_PHASE_4_NORMAL);
+	phase_marker_busy_reads = 1;
+	phase4_test_in_quorum = false;
+	UT_ASSERT(!cluster_authority_readiness_publish_serving());
+	UT_ASSERT_EQ(cluster_authority_readiness_get(), CLUSTER_AUTHORITY_OFF);
+}
+
+UT_TEST(test_serving_keeps_binding_during_marker_publication)
+{
+	reset_phase_service_fixture(true);
+	cluster_run_startup_sequence();
+	cluster_advance_phase(CLUSTER_PHASE_4_NORMAL);
+	phase_marker_busy_reads = 1;
+	UT_ASSERT(!cluster_authority_readiness_publish_serving());
+	UT_ASSERT_EQ(cluster_authority_readiness_get(), CLUSTER_AUTHORITY_RECOVERY_READY);
+	UT_ASSERT(cluster_authority_readiness_publish_serving());
+	UT_ASSERT_EQ(cluster_authority_readiness_get(), CLUSTER_AUTHORITY_SERVING_READY);
+}
+
 UT_TEST(test_static_common_blocks_serving_without_destroying_recovery)
 {
 	reset_phase_service_fixture(true);
@@ -3170,7 +3329,13 @@ UT_TEST(test_nonshared_phase4_keeps_original_activation_entry)
 int
 main(void)
 {
-	UT_PLAN(65);
+	UT_PLAN(71);
+	UT_RUN(test_join_readonly_retries_publication_without_restarting_children);
+	UT_RUN(test_serving_persistent_publication_reaches_deadline_without_clearing_binding);
+	UT_RUN(test_phase3_persistent_marker_stops_at_original_deadline);
+	UT_RUN(test_serving_rejects_proven_loss_during_marker_publication);
+	UT_RUN(test_phase3_waits_for_publishing_marker);
+	UT_RUN(test_serving_keeps_binding_during_marker_publication);
 	UT_RUN(test_join_readonly_wait_does_not_publish_or_repeat_startup);
 	UT_RUN(test_phase_callbacks_and_public_terminal_entries_publish_once);
 	UT_RUN(test_phase_exit_error_does_not_leave_partial_publication);

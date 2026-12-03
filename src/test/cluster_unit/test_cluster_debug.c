@@ -162,6 +162,12 @@ cluster_qvotec_in_quorum(void)
 	return false;
 }
 
+ClusterQuorumRead
+cluster_qvotec_read_quorum(void)
+{
+	return cluster_qvotec_in_quorum() ? CLUSTER_QUORUM_PRESENT : CLUSTER_QUORUM_ABSENT;
+}
+
 bool
 cluster_qvotec_check_admission(ClusterQvotecAdmissionCheck *out)
 {
@@ -3925,6 +3931,14 @@ cluster_formation_classification_revalidate_nowait(
 	return CLUSTER_FORMATION_WITNESS_CAPABILITY_UNAVAILABLE;
 }
 
+ClusterFormationWitnessResult
+cluster_formation_sample_classification(uint16 origin, const ClusterFenceAuthorityProof *authority,
+										const ClusterFormationSnapshotV1 *snapshot, bool *pending)
+{
+	*pending = false;
+	return cluster_formation_classification_revalidate_nowait(origin, authority, snapshot);
+}
+
 bool
 cluster_formation_snapshot_matches_v1(
 	const ClusterFormationSnapshotV1 *expected pg_attribute_unused(),
@@ -4014,6 +4028,12 @@ cluster_grd_recovery_authority_is_current(uint64 boot_incarnation pg_attribute_u
 										  uint64 lms_generation pg_attribute_unused())
 {
 	return false;
+}
+
+bool
+cluster_grd_recovery_seal_matches(uint64 boot, uint64 generation)
+{
+	return cluster_grd_recovery_authority_is_current(boot, generation);
 }
 
 /* The diagnostic fixture owns no serving identity or completed GRD seal. */
@@ -4119,6 +4139,13 @@ bool
 cluster_reconfig_self_join_admitted(void)
 {
 	return false;
+}
+
+bool
+cluster_reconfig_sample_self_join(bool *busy)
+{
+	*busy = false;
+	return cluster_reconfig_self_join_admitted();
 }
 
 bool

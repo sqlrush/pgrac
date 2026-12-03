@@ -14,6 +14,8 @@
 #define main startup_fixture_main
 #define ShmemInitStruct fixture_ShmemInitStruct
 #define pg_usleep fixture_pg_usleep
+#define cluster_grd_recovery_seal_matches fixture_grd_seal_matches
+#define cluster_qvotec_read_quorum fixture_read_quorum
 #define cluster_qvotec_in_quorum fixture_in_quorum
 #define cluster_qvotec_check_admission fixture_check_admission
 #define cluster_reconfig_capture_serving_formation_v1 fixture_capture_serving
@@ -35,6 +37,8 @@
 #undef cluster_grd_recovery_authority_for_admission
 #undef cluster_reconfig_capture_serving_formation_v1
 #undef cluster_qvotec_check_admission
+#undef cluster_grd_recovery_seal_matches
+#undef cluster_qvotec_read_quorum
 #undef cluster_qvotec_in_quorum
 #undef pg_usleep
 #undef ShmemInitStruct
@@ -74,6 +78,8 @@ void *ShmemInitStruct(const char *name, Size size, bool *found);
 void pg_usleep(long microsec);
 uint64 cluster_lms_get_lms_restart_generation(void);
 bool cluster_qvotec_check_admission(ClusterQvotecAdmissionCheck *out);
+bool cluster_grd_recovery_seal_matches(uint64 boot, uint64 generation);
+ClusterQuorumRead cluster_qvotec_read_quorum(void);
 bool cluster_qvotec_in_quorum(void);
 bool cluster_grd_recovery_authority_is_current(uint64 boot, uint64 generation);
 bool cluster_grd_recovery_authority_for_admission(uint64 boot, uint64 generation,
@@ -517,6 +523,23 @@ UT_TEST(serving_follows_monotonic_lease_across_wall_steps)
 	UT_ASSERT(!cluster_serving_ready_is_current());
 }
 
+UT_TEST(startup_quorum_distinguishes_publication_and_loss)
+{
+	sample_setup();
+	pg_atomic_fetch_add_u32(&QvotecShmem->storage_quorum.sequence, 1);
+	sample_oversleep = true;
+	UT_ASSERT_EQ(cluster_qvotec_read_quorum(), CLUSTER_QUORUM_PUBLISHING);
+	pg_atomic_fetch_add_u32(&QvotecShmem->storage_quorum.sequence, 1);
+	UT_ASSERT_EQ(cluster_qvotec_read_quorum(), CLUSTER_QUORUM_PRESENT);
+	pg_atomic_fetch_add_u64(&QvotecShmem->admission_sequence, 1);
+	UT_ASSERT_EQ(cluster_qvotec_read_quorum(), CLUSTER_QUORUM_PUBLISHING);
+	pg_atomic_write_u32(&QvotecShmem->quorum_state, CLUSTER_QVOTEC_QUORUM_LOST);
+	UT_ASSERT_EQ(cluster_qvotec_read_quorum(), CLUSTER_QUORUM_ABSENT);
+	pg_atomic_write_u32(&QvotecShmem->quorum_state, CLUSTER_QVOTEC_QUORUM_OK);
+	pg_atomic_write_u64(&QvotecShmem->admission_sequence, UINT64_MAX);
+	UT_ASSERT_EQ(cluster_qvotec_read_quorum(), CLUSTER_QUORUM_ABSENT);
+}
+
 UT_TEST(deadline_projects_pending_through_real_formation_and_grd)
 {
 	ClusterQvotecAdmissionCheck check;
@@ -721,7 +744,8 @@ UT_TEST(checkpoint_prepare_waits_for_real_formation_lock_and_refuses_real_loss)
 int
 main(void)
 {
-	UT_PLAN(8);
+	UT_PLAN(9);
+	UT_RUN(startup_quorum_distinguishes_publication_and_loss);
 	UT_RUN(serving_follows_monotonic_lease_across_wall_steps);
 	UT_RUN(deadline_projects_pending_through_real_formation_and_grd);
 	UT_RUN(serving_deadline_preserves_binding_until_proven_loss_or_identity_drift);
