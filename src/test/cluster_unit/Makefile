@@ -2588,6 +2588,34 @@ test_cluster_page_data_scn.inc: $(top_srcdir)/src/backend/cluster/cluster_scn.c 
 	awk '/^scn_(time|total)_cmp\(/ { print "int"; emit=1; n++ } \
 	     emit { print } emit && /^}/ { emit=0 } END { if (n != 2) exit 1 }' $< > $@
 
+# Run the complete managed identity read in its own PCM fixture process.
+test_cluster_page_data_identity_space.inc: $(top_srcdir)/src/backend/cluster/cluster_space_storage.c Makefile
+	awk '/^(space_namespace_capture|space_namespace|space_read_locked_identity|space_read_identity)\(/ {print "static bool"; emit=1; n++} \
+		 /^space_read_identity_buffer\(/ {print "static Buffer"; emit=1; n++} \
+		 /^cluster_space_relation_read_identity\(/ {print "bool"; emit=1; n++} \
+		 emit {print} emit && /^}/ {emit=0} END {if (n != 6 || emit) exit 1}' $< > $@.tmp
+	mv $@.tmp $@
+test_cluster_page_data_identity_buffer.inc: $(top_srcdir)/src/backend/storage/buffer/bufmgr.c Makefile
+	awk '/^ReadBuffer_common\(/ {print "static Buffer"; emit=1; n++} \
+		 /^ReadBufferWithoutRelcache\(/ {print "Buffer"; emit=1; n++} \
+		 emit {print} emit && /^}/ {emit=0} END {if (n != 2 || emit) exit 1}' $< > $@.tmp
+	mv $@.tmp $@
+test_cluster_page_data_identity_driver: cluster_space_identity_read_driver.c test_cluster_native_resident_lock \
+		test_cluster_native_resident_lock_fixture.inc test_cluster_page_data_identity_buffer.inc \
+		test_cluster_page_data_identity_space.inc
+	$(CC) $(CFLAGS) $(CPPFLAGS) \
+		-DGCS_BLOCK_SOURCE_PATH='"$(top_srcdir)/src/backend/cluster/cluster_gcs_block.c"' \
+		-DPCM_LOCK_SOURCE_PATH='"$(top_srcdir)/src/backend/cluster/cluster_pcm_lock.c"' \
+		$< test_cluster_space_bufpage_product.o test_cluster_page_wal_product.o test_cluster_page_data_stable.o \
+		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(CLUSTER_VERSION_O) \
+		test_cluster_pcm_lock_clock_product.o $(CLUSTER_RESOURCE_X_IDENTITY_O) \
+		$(CLUSTER_RESOURCE_X_NODE_WIRE_O) $(CLUSTER_PCM_OWN_O) \
+		$(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PORT_LIBS) -o $@
+test_cluster_page_data test_cluster_pi_writeback test_cluster_sync_error test_cluster_pi_drop_storage test_cluster_abort_writer: test_cluster_page_data_identity_driver
+clean distclean maintainer-clean: clean-page-data-identity-driver
+.PHONY: clean-page-data-identity-driver
+clean-page-data-identity-driver:
+	rm -f test_cluster_page_data_identity_driver test_cluster_page_data_identity_space.inc test_cluster_page_data_identity_buffer.inc
 test_cluster_page_data: test_cluster_page_data.c
 test_cluster_abort_writer: test_cluster_abort_writer.c test_cluster_page_data.c test_cluster_abort_writer_flush.inc
 
@@ -2633,7 +2661,7 @@ test_cluster_page_data test_cluster_pi_writeback test_cluster_sync_error test_cl
 		$(CLUSTER_UNIT_CRYPTOHASH_O) \
 		$(top_builddir)/src/common/libpgcommon_srv.a $(top_builddir)/src/common/libpgcommon.a \
 		$(CLUSTER_UNIT_PORT_LIBS)
-	$(CC) $(CFLAGS) $(CPPFLAGS) $(srcdir)/$@.c test_cluster_page_data_stable.o test_cluster_page_wal_product.o $(CLUSTER_WAL_CLAIM_O) \
+	$(CC) $(CFLAGS) $(CPPFLAGS) -DPAGE_DATA_IDENTITY_DRIVER='"$(CURDIR)/test_cluster_page_data_identity_driver"' $(srcdir)/$@.c test_cluster_page_data_stable.o test_cluster_page_wal_product.o $(CLUSTER_WAL_CLAIM_O) \
 		$(PAGE_DATA_SPACE_OBJS) $(PI_WRITEBACK_CODEC_OBJS) \
 		$(top_builddir)/src/backend/storage/lmgr/s_lock.o \
 		$(CLUSTER_PAGE_ONLINE_PLAN_O) $(CLUSTER_PAGE_DETACHED_O) $(CLUSTER_RF_ROUTE_O) \

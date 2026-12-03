@@ -95,6 +95,7 @@ BufferUsage pgBufferUsage;
 static BufferDescPadded descriptors[2];
 BufferDescPadded *BufferDescriptors = descriptors;
 static PGAlignedBlock pages[2];
+static PGAlignedBlock space_identity_disk;
 char *BufferBlocks = (char *)pages;
 Block *LocalBufferBlockPointers;
 static ClusterPcmOwnEntry own[2];
@@ -108,15 +109,82 @@ static bool locks[2], resident[2], busy[2], selected, sf_blocked, bad_checksum, 
 static bool directory_io_denied, directory_io_entered;
 static unsigned managed_identity_reads;
 
+/* A separate fixture process owns the native grant and physical read. Only
+ * the tuple and bytes exported after its completed install become visible
+ * to this holder. No holder callback manufactures PCM authority. */
+static bool
+managed_identity_read(RelFileLocator locator, ClusterSpaceIdentity *out)
+{
+	FILE *input = tmpfile(), *output = tmpfile();
+	BufferDesc *buf = &descriptors[0].bufferdesc;
+	ClusterSpaceIdentityKey key;
+	PGAlignedBlock installed;
+	uint64 installed_token;
+	uint8 mode, type;
+	pid_t pid, waited;
+	int status;
+	bool ok = false;
+	ClusterWalSourceRef source;
+	const char *shape = "cold";
+
+	if (input == NULL || output == NULL || !cluster_wal_thread_current_v2_ref(&source))
+		goto done;
+	if (resident[0])
+		shape = buf->buffer_type == BUF_TYPE_PI ? "revoked" : "mapped";
+	memset(&key, 0, sizeof(key));
+	key.locator = locator;
+	key.system_identifier = source.claim.identity.system_identifier;
+	key.database_incarnation = source.claim.database_incarnation;
+	memcpy(key.storage_uuid, source.claim.identity.storage_uuid, sizeof(key.storage_uuid));
+	if (fwrite(&key, sizeof(key), 1, input) != 1
+		|| fwrite(space_identity_disk.data, BLCKSZ, 1, input) != 1 || fflush(input) != 0)
+		goto done;
+	rewind(input);
+	pid = fork();
+	if (pid == 0) {
+		if (dup2(fileno(input), STDIN_FILENO) < 0 || dup2(fileno(output), STDOUT_FILENO) < 0)
+			_exit(126);
+		execl(PAGE_DATA_IDENTITY_DRIVER, PAGE_DATA_IDENTITY_DRIVER, shape, (char *)NULL);
+		_exit(127);
+	}
+	if (pid < 0)
+		goto done;
+	do {
+		waited = waitpid(pid, &status, 0);
+	} while (waited < 0 && errno == EINTR);
+	if (waited != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+		rewind(output);
+		for (int c; (c = fgetc(output)) != EOF; )
+			fputc(c, stderr);
+		goto done;
+	}
+	rewind(output);
+	if (fread(&mode, sizeof(mode), 1, output) != 1
+		|| fread(&type, sizeof(type), 1, output) != 1 || fread(installed.data, BLCKSZ, 1, output) != 1
+		|| fgetc(output) != EOF || mode != PCM_STATE_S || type != BUF_TYPE_SCUR
+		|| !cluster_space_identity_page_decode(installed.data, BLCKSZ, SPACE_FORKNUM,
+											 0, &key, out, &installed_token))
+		goto done;
+	buf->pcm_state = mode;
+	buf->buffer_type = type;
+	memcpy(pages[0].data, installed.data, BLCKSZ);
+	resident[0] = true;
+	ok = true;
+done:
+	if (input != NULL)
+		fclose(input);
+	if (output != NULL)
+		fclose(output);
+	return ok;
+}
+
 bool
 cluster_space_relation_read_identity(RelFileLocator locator, ClusterSpaceIdentity *out)
 {
 	UT_ASSERT(RelFileLocatorEquals(locator, BufTagGetRelFileLocator(&descriptors[0].bufferdesc.tag)));
-	UT_ASSERT(directory_io_entered && !locks[0] && pins[0] == 0);
+	UT_ASSERT(!locks[0] && pins[0] == 0);
 	managed_identity_reads++;
-	resident[0] = true;
-	memset(out, 0, sizeof(*out));
-	return true;
+	return managed_identity_read(locator, out);
 }
 static bool require_data_io_scope;
 static unsigned directory_io_begins, directory_io_ends;
@@ -1232,6 +1300,7 @@ reset_for_fork_internal(ForkNumber data_fork, bool seed_data_record)
 	identity.operation = 1;
 	identity.state = CLUSTER_SPACE_IDENTITY_LIVE;
 	UT_ASSERT(cluster_space_identity_page_encode(&identity, 10, pages[0].data, BLCKSZ));
+	memcpy(space_identity_disk.data, pages[0].data, BLCKSZ);
 	p->pd_lower = SizeOfPageHeaderData;
 	p->pd_upper = p->pd_special = BLCKSZ;
 	p->pd_pagesize_version = BLCKSZ | PG_PAGE_LAYOUT_VERSION;
@@ -5840,6 +5909,7 @@ space_receipt_setup(int block, ClusterWalSourceRef sources[2], ClusterPageWalBin
 	target.identity.blockno = block;
 	target.version.mutation_token = block == 0 ? 50 : 80;
 	UT_ASSERT(cluster_space_identity_page_encode(&identity, 50, pages[0].data, BLCKSZ));
+	memcpy(space_identity_disk.data, pages[0].data, BLCKSZ);
 	reservation.identity = identity;
 	reservation.next_block = 17;
 	UT_ASSERT(cluster_space_reservation_page_encode(&reservation, 80, pages[1].data, BLCKSZ));
@@ -6434,6 +6504,32 @@ space_holder_loads_missing_identity_before_retrying_retirement(void)
 		cluster_page_data_pi_ack_free_v1(&ack);
 		cluster_page_data_receipt_free_v1(&imported);
 		cluster_page_data_receipt_free_v1(&receipt);
+		clean();
+	}
+}
+
+static void
+space_identity_managed_read_acquires_cold_and_revoked_pages(void)
+{
+	for (int mapped = 0; mapped < 2; mapped++) {
+		ClusterWalSourceRef sources[2];
+		ClusterPageWalBindingV1 held;
+		ClusterSpaceIdentity loaded = {0}, installed = {0};
+		uint64 token = 0;
+
+		space_receipt_setup(1, sources, &held);
+		resident[0] = mapped;
+		descriptors[0].bufferdesc.pcm_state = PCM_STATE_N;
+		descriptors[0].bufferdesc.buffer_type = BUF_TYPE_PI;
+		/* Only the file contains a decodable SPACE/0 identity. */
+		memset(pages[0].data, 0, BLCKSZ);
+		UT_ASSERT(cluster_space_relation_read_identity(identity.key.locator, &loaded));
+		UT_ASSERT(cluster_space_identity_equal(&identity, &loaded));
+		UT_ASSERT(descriptors[0].bufferdesc.pcm_state == PCM_STATE_S);
+		UT_ASSERT(cluster_space_identity_page_decode(pages[0].data, BLCKSZ,
+			SPACE_FORKNUM, 0, &identity.key, &installed, &token));
+		UT_ASSERT(cluster_space_identity_equal(&installed, &loaded));
+		UT_ASSERT_EQ(token, 50);
 		clean();
 	}
 }
@@ -7235,7 +7331,8 @@ int
 main(void)
 {
 #ifndef PGRAC_TEST_REAL_PI_WRITEBACK
-	UT_PLAN(110);
+	UT_PLAN(111);
+	UT_RUN(space_identity_managed_read_acquires_cold_and_revoked_pages);
 	UT_RUN(space_holder_loads_missing_identity_before_retrying_retirement);
 	UT_RUN(space_writer_notice_checks_the_original_disk_version_before_discard);
 	UT_RUN(space_readback_routes_only_verified_tombstones_to_terminal_proof);
