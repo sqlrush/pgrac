@@ -11706,11 +11706,11 @@ test_cluster_resource_x_pi_replace: test_cluster_pi_replace_pcm.o test_cluster_r
 		test_cluster_resource_x_master_ack_fixture.inc test_cluster_resource_x_acquire_fixture.inc \
 		test_cluster_resource_x_acquire_candidate.inc test_cluster_resource_x_decision_owner_layout.inc \
 		cluster_unit_port_stubs.o cluster_catalog_trace_test.o $(CLUSTER_PAGE_ONLINE_PLAN_O) \
-		$(top_builddir)/src/common/libpgcommon.a
+		$(CLUSTER_UNIT_CRYPTOHASH_O) $(top_builddir)/src/common/libpgcommon_srv.a
 # This component executes the actual immutable PAGE plan together with PCM.
 # Hash bytes with the real frontend implementation: this standalone fixture
 # supplies its own tracked allocator and has no backend ResourceOwner lifetime.
-test_cluster_resource_x_pi_replace: RESOURCE_X_PCM_TEST_COMMON_LIB = $(top_builddir)/src/common/libpgcommon.a
+test_cluster_resource_x_pi_replace: RESOURCE_X_PCM_TEST_COMMON_LIB = $(CLUSTER_UNIT_CRYPTOHASH_O) $(top_builddir)/src/common/libpgcommon_srv.a
 test_cluster_resource_x_pi_replace: CLUSTER_VERSION_O += $(CLUSTER_PAGE_ONLINE_PLAN_O)
 test_cluster_resource_x_pi_replace: RESOURCE_X_PCM_TEST_O = test_cluster_pi_replace_pcm.o $(CLUSTER_PCM_OWN_O)
 test_cluster_pi_replace_pcm.o: $(top_srcdir)/src/backend/cluster/cluster_pcm_lock.c Makefile \
@@ -12215,7 +12215,7 @@ all: test_cluster_source_coverage
 test_cluster_source_coverage: test_cluster_source_coverage.c test_cluster_resource_x_pi_replace test_cluster_native_holder_writeback \
 		test_cluster_source_coverage_replace.inc \
 		test_cluster_source_coverage_types.inc test_cluster_source_coverage_job.inc \
-		test_cluster_source_coverage_gcs.inc test_cluster_source_coverage_space.inc $(top_builddir)/src/common/libpgcommon.a
+		test_cluster_source_coverage_gcs.inc test_cluster_source_coverage_space.inc $(CLUSTER_UNIT_CRYPTOHASH_O) $(top_builddir)/src/common/libpgcommon_srv.a
 	$(CC) $(CFLAGS) $(CPPFLAGS) \
 		-DGCS_BLOCK_SOURCE_PATH='"$(top_srcdir)/src/backend/cluster/cluster_gcs_block.c"' \
 		-DPCM_LOCK_SOURCE_PATH='"$(top_srcdir)/src/backend/cluster/cluster_pcm_lock.c"' \
@@ -12223,7 +12223,7 @@ test_cluster_source_coverage: test_cluster_source_coverage.c test_cluster_resour
 		test_cluster_page_wal_product.o test_cluster_page_data_stable.o \
 		$(PAGE_DATA_SPACE_OBJS) $(CLUSTER_RF_ROUTE_O) $(CLUSTER_VERSION_O) $(CLUSTER_PAGE_ONLINE_PLAN_O) $(CLUSTER_WAL_CLAIM_O) test_cluster_pi_replace_pcm.o \
 		$(CLUSTER_RESOURCE_X_IDENTITY_O) $(CLUSTER_RESOURCE_X_NODE_WIRE_O) $(CLUSTER_PCM_OWN_O) \
-		$(LDFLAGS) $(top_builddir)/src/common/libpgcommon.a $(CLUSTER_UNIT_PORT_LIBS) \
+		$(LDFLAGS) $(CLUSTER_UNIT_CRYPTOHASH_O) $(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PORT_LIBS) \
 		$(filter -lcrypto,$(LIBS)) -o $@
 test_cluster_source_coverage_types.inc: $(top_srcdir)/src/backend/cluster/cluster_pi_writeback.c Makefile
 	awk '/^#define WB_RETRY_US/ { emit=1 } /^static WritebackBatch \*wb_batch;/ { emit=0; next } emit { print }' $< > $@.tmp
