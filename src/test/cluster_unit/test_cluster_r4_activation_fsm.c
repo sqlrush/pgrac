@@ -7954,8 +7954,8 @@ UT_TEST(test_145g_peer_open_matches_consumes_open_proof)
 }
 
 static void
-ut_resource_x_open_carrier_setup_at_epoch(ClusterSemanticAdmissionToken *token,
-										  uint64 transition_epoch)
+ut_resource_x_open_carrier_setup_on_node(ClusterSemanticAdmissionToken *token,
+										 uint64 transition_epoch, int local_node)
 {
 	const uint32 resource_x_caps = CLUSTER_SEMANTIC_ACTIVATION_ACK_REQUIRED_CAPS
 								   | PGRAC_IC_HELLO_CAP_GCS_RESOURCE_X_CONVERT_V1;
@@ -7969,7 +7969,7 @@ ut_resource_x_open_carrier_setup_at_epoch(ClusterSemanticAdmissionToken *token,
 	test_capability_store_missing = false;
 	test_gate_reset();
 	table = SemanticActivationAckTable;
-	cluster_node_id = 0;
+	cluster_node_id = local_node;
 	test_membership_snapshot_valid = true;
 	test_membership_snapshot_lo = UINT64_C(0x0f);
 	test_membership_snapshot_hi = 0;
@@ -8025,6 +8025,13 @@ ut_resource_x_open_carrier_setup_at_epoch(ClusterSemanticAdmissionToken *token,
 	token->side = CLUSTER_SEMANTIC_TARGET_SIDE;
 	token->entered = true;
 	UT_ASSERT(cluster_semantic_activation_resource_x_peer_open_matches(token, 2, 19));
+}
+
+static void
+ut_resource_x_open_carrier_setup_at_epoch(ClusterSemanticAdmissionToken *token,
+										  uint64 transition_epoch)
+{
+	ut_resource_x_open_carrier_setup_on_node(token, transition_epoch, 0);
 }
 
 static void
@@ -8262,6 +8269,84 @@ UT_TEST(test_stop_retries_unstable_peer_publication_before_withdrawing_open)
 		}
 	}
 	test_vote_seq = 2;
+}
+
+/* On member 3, two authenticated OPEN acknowledgements are waiting when
+ * member 1 leaves. The second frame may contradict the saved input. */
+static void
+check_stop_queued_open_acks(bool changes_during_read, bool changed_connection, bool changed_boot)
+{
+	ClusterSemanticAdmissionToken token;
+	ClusterSemanticActivationAckTableV1 before;
+	ClusterSemanticActivationAckWireV1 ack;
+	ClusterICEnvelope envelope = { 0 };
+	uint8 payload[CLUSTER_SEMANTIC_ACTIVATION_ACK_WIRE_BYTES];
+
+	ut_resource_x_open_carrier_setup_on_node(&token, 9, 3);
+	before = *SemanticActivationAckTable;
+	semantic_activation_restart_request_from_table(&before, &ack, 2);
+	ack.kind = CLUSTER_SEMANTIC_ACTIVATION_ACK_KIND_ACK;
+	ack.result = CLUSTER_SEMANTIC_ACTIVATION_ACK_RESULT_OK;
+	ack.boot_id = before.observed[2].boot_id;
+	ack.admitted_incarnation = before.observed[2].admitted_incarnation;
+	ack.capability_word = before.observed[2].capability_word;
+	UT_ASSERT(cluster_semantic_activation_ack_wire_encode(&ack, payload));
+	envelope.msg_type = PGRAC_IC_MSG_SEMANTIC_ACTIVATION_ACK_V1;
+	envelope.payload_length = sizeof(payload);
+	envelope.source_node_id = 2;
+	envelope.dest_node_id = 3;
+	envelope.epoch = before.transition_epoch;
+	cluster_semantic_activation_ack_handler(&envelope, payload);
+	if (changed_connection)
+		test_peer_capability_generation++;
+	cluster_semantic_activation_ack_handler(&envelope, payload);
+	UT_ASSERT_EQ(
+		semantic_activation_ack_ingress_pending(&semantic_activation_ack_local_ingress), 2);
+
+	test_terminal_stop = true;
+	test_membership_snapshot_valid = false;
+	test_observed_slot_valid[1] = true;
+	test_observed_slot_cleared[1] = true;
+	test_observed_slot_generation[1] = 16;
+	test_observed_slot_epoch[1] = CLUSTER_EPOCH_INITIAL;
+	test_observed_slot_incarnation[1] = before.expected[1].boot_id + 1;
+	test_vote_seq = changes_during_read ? 4 : 3;
+	test_vote_changes_during_read = changes_during_read;
+	semantic_activation_ack_lmon_drain();
+	UT_ASSERT(memcmp(&before, SemanticActivationAckTable, sizeof(before)) == 0);
+	UT_ASSERT_EQ(
+		semantic_activation_ack_ingress_pending(&semantic_activation_ack_local_ingress), 2);
+
+	test_vote_seq = 6;
+	if (!changed_boot)
+		test_observed_slot_incarnation[1] = before.expected[1].boot_id;
+	semantic_activation_ack_lmon_drain();
+	if (changed_boot || changed_connection)
+		UT_ASSERT_EQ(SemanticActivationAckTable->expected_members_lo, 0);
+	else {
+		UT_ASSERT(memcmp(&before, SemanticActivationAckTable, sizeof(before)) == 0);
+		UT_ASSERT_EQ(
+			semantic_activation_ack_ingress_pending(&semantic_activation_ack_local_ingress), 0);
+	}
+	test_vote_seq = 2;
+	test_vote_changes_during_read = false;
+	test_gate_reset();
+}
+
+UT_TEST(test_stop_queued_open_retransmits_survive_odd_publication)
+{
+	check_stop_queued_open_acks(false, false, false);
+}
+
+UT_TEST(test_stop_queued_open_retransmits_survive_changing_publication)
+{
+	check_stop_queued_open_acks(true, false, false);
+}
+
+UT_TEST(test_stop_queued_open_rechecks_connection_and_peer_boot_after_publication)
+{
+	check_stop_queued_open_acks(false, true, false);
+	check_stop_queued_open_acks(true, false, true);
 }
 
 UT_TEST(test_running_rejects_initial_peer_epoch_for_completed_open)
@@ -11550,7 +11635,7 @@ static void test_serving_finish_root(void);
 int
 main(void)
 {
-	UT_PLAN(390);
+	UT_PLAN(393);
 	UT_RUN(test_member_commit_gap_before_all_peer_receipts);
 	UT_RUN(test_member_commit_request_waits_for_real_predecessor_receipts);
 	UT_RUN(test_member_commit_request_rejects_old_or_changed_identity);
@@ -11842,6 +11927,9 @@ main(void)
 	UT_RUN(test_stopping_retains_completed_open_after_peer_exits);
 	UT_RUN(test_running_rejects_initial_peer_epoch_for_completed_open);
 	UT_RUN(test_stop_retries_unstable_peer_publication_before_withdrawing_open);
+	UT_RUN(test_stop_queued_open_retransmits_survive_odd_publication);
+	UT_RUN(test_stop_queued_open_retransmits_survive_changing_publication);
+	UT_RUN(test_stop_queued_open_rechecks_connection_and_peer_boot_after_publication);
 	UT_RUN(test_145i_resource_x_open_carrier_invalidates_formation_drift);
 	UT_RUN(test_resource_x_capture_returns_only_the_current_open_peer_boot);
 	UT_RUN(test_145j_resource_x_peer_match_reports_first_failed_predicate);

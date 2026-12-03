@@ -1923,6 +1923,25 @@ semantic_activation_ack_lmon_install_authorized_request(
 														: SEMANTIC_ACTIVATION_ACK_CONSUME_REJECTED;
 }
 
+static bool
+semantic_activation_ack_matches_round(const ClusterSemanticActivationAckWireV1 *message,
+									  const ClusterSemanticActivationAckTableV1 *image)
+{
+	return message->kind == CLUSTER_SEMANTIC_ACTIVATION_ACK_KIND_ACK
+		   && message->stage == image->stage && message->coordinator_node == image->coordinator_node
+		   && message->round_nonce == image->round_nonce
+		   && message->admitted_members_lo == image->expected_members_lo
+		   && message->admitted_members_hi == image->expected_members_hi
+		   && message->transition_epoch == image->transition_epoch
+		   && message->record_generation == image->record_generation
+		   && message->source_feature_bitmap == image->source_feature_bitmap
+		   && message->target_feature_bitmap == image->target_feature_bitmap
+		   && message->rollback_feature_bitmap == image->rollback_feature_bitmap
+		   && message->capability_sample_digest == image->capability_sample_digest
+		   && memcmp(message->restart_binding, image->restart_binding,
+					 sizeof(message->restart_binding)) == 0;
+}
+
 static SemanticActivationAckConsumeResult
 semantic_activation_ack_lmon_apply_item(const SemanticActivationAckIngressItem *item,
 										uint64 current_members_lo, uint64 current_members_hi,
@@ -1952,18 +1971,7 @@ semantic_activation_ack_lmon_apply_item(const SemanticActivationAckIngressItem *
 	}
 
 	message = &item->message;
-	if (message->kind != CLUSTER_SEMANTIC_ACTIVATION_ACK_KIND_ACK || message->stage != image.stage
-		|| message->coordinator_node != image.coordinator_node
-		|| message->round_nonce != image.round_nonce
-		|| message->admitted_members_lo != image.expected_members_lo
-		|| message->admitted_members_hi != image.expected_members_hi
-		|| message->transition_epoch != image.transition_epoch
-		|| message->record_generation != image.record_generation
-		|| message->source_feature_bitmap != image.source_feature_bitmap
-		|| message->target_feature_bitmap != image.target_feature_bitmap
-		|| message->rollback_feature_bitmap != image.rollback_feature_bitmap
-		|| message->capability_sample_digest != image.capability_sample_digest
-		|| memcmp(message->restart_binding, image.restart_binding, 32) != 0)
+	if (!semantic_activation_ack_matches_round(message, &image))
 		return SEMANTIC_ACTIVATION_ACK_CONSUME_STALE;
 	if (message->result == CLUSTER_SEMANTIC_ACTIVATION_ACK_RESULT_REFUSED) {
 		uint32 required_caps;
@@ -3694,9 +3702,45 @@ semantic_activation_ack_source_open_carrier_not_contradicted(void)
 }
 
 static bool
+semantic_activation_ack_drain_stop_duplicates(const ClusterSemanticActivationAckTableV1 *image)
+{
+	SemanticActivationAckIngress *ingress = &semantic_activation_ack_local_ingress;
+	SemanticActivationAckIngressItem item;
+
+	while (semantic_activation_ack_ingress_peek(ingress, &item)) {
+		const int32 source = item.authenticated_source_node_id;
+		const SemanticActivationAckTuple *row;
+
+		if (!semantic_activation_ack_matches_round(&item.message, image)
+			|| item.message.result != CLUSTER_SEMANTIC_ACTIVATION_ACK_RESULT_OK
+			|| item.local_receiver_node_id != cluster_node_id
+			|| !semantic_activation_ack_member_present(image->observed_members_lo,
+													   image->observed_members_hi, source))
+			return false;
+		row = &image->observed[source];
+		if (item.message.member_node != row->node_id || item.message.boot_id != row->boot_id
+			|| item.message.admitted_incarnation != row->admitted_incarnation
+			|| item.message.capability_word != row->capability_word
+			|| item.sampled_capability_word != row->capability_word
+			|| item.sampled_capability_generation != row->control_connection_generation
+			|| item.sampled_capability_generation != row->capability_generation)
+			return false;
+		(void)semantic_activation_ack_ingress_poll(ingress, &item);
+	}
+	return true;
+}
+
+static bool
 semantic_activation_ack_keep_completed_open(const ClusterSemanticActivationAckTableV1 *image,
 											const SemanticActivationAdmissionSnapshot *snapshot)
 {
+	const bool stopping = cluster_normal_stop_requested();
+	const bool idle = semantic_activation_ack_local_pending_send.pending_members_lo == 0
+					  && semantic_activation_ack_local_pending_send.pending_members_hi == 0
+					  && !semantic_activation_ack_local_pending_send.invalidated
+					  && !semantic_activation_ack_local_request_origin.active
+					  && semantic_activation_ack_local_stage_ahead.count == 0
+					  && !semantic_activation_ack_local_request_ahead.valid;
 	uint64 seq;
 	bool matches;
 
@@ -3708,8 +3752,10 @@ semantic_activation_ack_keep_completed_open(const ClusterSemanticActivationAckTa
 		|| snapshot->formation_epoch != image->transition_epoch
 		|| cluster_epoch_get_current() != snapshot->formation_epoch)
 		return false;
-	if (!cluster_normal_stop_requested())
-		return semantic_activation_ack_terminal_identity_not_contradicted(image, false);
+	if (!stopping)
+		return idle
+			   && semantic_activation_ack_ingress_pending(&semantic_activation_ack_local_ingress) == 0
+			   && semantic_activation_ack_terminal_identity_not_contradicted(image, false);
 
 	/* Retain the complete table while the peer votes are changing. RELEASE
 	 * independently requires a stable positive membership observation. */
@@ -3717,7 +3763,12 @@ semantic_activation_ack_keep_completed_open(const ClusterSemanticActivationAckTa
 	if ((seq & 1) != 0)
 		return true;
 	matches = semantic_activation_ack_terminal_identity_not_contradicted(image, true);
-	return seq != cluster_reconfig_stop_observation_sequence() || matches;
+	if (seq != cluster_reconfig_stop_observation_sequence())
+		return true;
+
+	/* Only retire retransmissions of rows already in this complete image.
+	 * Use the connection sample taken at receipt, even if the peer has left. */
+	return matches && idle && semantic_activation_ack_drain_stop_duplicates(image);
 }
 
 static void
@@ -3796,14 +3847,7 @@ semantic_activation_ack_lmon_drain(void)
 		 * Consumers and stage drivers remain fail-closed until current authority
 		 * is visible again; observable contradictions still invalidate the whole
 		 * round below. */
-		if (semantic_activation_ack_ingress_pending(&semantic_activation_ack_local_ingress) == 0
-			&& semantic_activation_ack_local_pending_send.pending_members_lo == 0
-			&& semantic_activation_ack_local_pending_send.pending_members_hi == 0
-			&& !semantic_activation_ack_local_pending_send.invalidated
-			&& !semantic_activation_ack_local_request_origin.active
-			&& semantic_activation_ack_local_stage_ahead.count == 0
-			&& !semantic_activation_ack_local_request_ahead.valid
-			&& semantic_activation_ack_table_snapshot(&terminal_image)
+		if (semantic_activation_ack_table_snapshot(&terminal_image)
 			&& semantic_activation_snapshot(&terminal_snapshot)
 			&& terminal_image.stage == CLUSTER_SEMANTIC_ACTIVATION_ACK_STAGE_OPEN_APPLIED
 			&& terminal_image.flags
