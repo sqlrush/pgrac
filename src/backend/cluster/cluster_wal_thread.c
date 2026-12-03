@@ -526,10 +526,12 @@ cluster_wal_thread_install_startup(const ClusterWalStartupImage *expected)
 	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 		return result;
 	if (installed.claim.identity.origin_node_id != cluster_node_id
-		|| installed.claim.identity.origin_thread_id != cluster_wal_thread_id()
-		|| !cluster_wal_writer_startup_matches(&installed.claim.identity, expected->operation_uuid,
-											   expected->first_segment_lsn))
+		|| installed.claim.identity.origin_thread_id != cluster_wal_thread_id())
 		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+	result = cluster_wal_writer_startup_status(&installed.claim.identity, expected->operation_uuid,
+											  expected->first_segment_lsn);
+	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+		return result;
 	initialized_epoch
 		= expected->input_kind == CLUSTER_WAL_STARTUP_INITIALIZED ? expected->formation_epoch : 0;
 	clean_epoch = expected->input_kind == CLUSTER_WAL_STARTUP_CLEAN ? expected->formation_epoch : 0;

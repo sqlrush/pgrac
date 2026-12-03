@@ -5636,11 +5636,24 @@ typedef struct ReserveCleanWork {
 } ReserveCleanWork;
 
 static ClusterControlRootResult
+startup_fence_status(uint64 epoch)
+{
+	ClusterWriteFenceObservation fence;
+
+	cluster_write_fence_observe(&fence);
+	if (fence.enforcing && fence.epoch_current == epoch && fence.allowed)
+		return CLUSTER_CONTROL_ROOT_OK_PRIMARY;
+	return cluster_write_fence_live_shortening(&fence, epoch)
+			   ? CLUSTER_CONTROL_ROOT_ADMISSION_PENDING : CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+}
+
+static ClusterControlRootResult
 startup_owner_for_input(uint64 system_identifier, uint64 epoch, uint64 incarnation,
 						const uint64 required[2], uint32 kind)
 {
 	ClusterFenceAuthorityProof authority;
 	ClusterQuorumRead quorum;
+	ClusterControlRootResult initial, final;
 
 	if (MyBackendType != B_STARTUP || ShutdownRequestPending || !enableFsync || !cluster_enabled
 		|| !cluster_shared_config || !cluster_controlfile_shared_authority || system_identifier == 0
@@ -5653,10 +5666,12 @@ startup_owner_for_input(uint64 system_identifier, uint64 epoch, uint64 incarnati
 	quorum = cluster_qvotec_read_quorum();
 	if (quorum == CLUSTER_QUORUM_ABSENT || cluster_reconfig_has_pending_prebump_stage()
 		|| (kind != CLUSTER_WAL_STARTUP_CLEAN && kind != CLUSTER_WAL_STARTUP_INITIALIZED)
-		|| !cluster_write_fence_enforcing() || !cluster_write_fence_allowed()
 		|| cluster_epoch_get_current() != epoch)
 		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
-	if (quorum == CLUSTER_QUORUM_PUBLISHING)
+	initial = startup_fence_status(epoch);
+	if (initial == CLUSTER_CONTROL_ROOT_STALE_TOKEN)
+		return initial;
+	if (quorum == CLUSTER_QUORUM_PUBLISHING && initial == CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 		return CLUSTER_CONTROL_ROOT_ADMISSION_PENDING;
 	if (cluster_write_fence_read_durable_authority(&authority) != CLUSTER_FENCE_AUTHORITY_OK
 		|| authority.marker.fence_epoch != epoch)
@@ -5665,9 +5680,12 @@ startup_owner_for_input(uint64 system_identifier, uint64 epoch, uint64 incarnati
 		if ((required[node / 64] & (UINT64_C(1) << (node % 64))) != 0
 			&& cluster_fence_marker_node_is_fenced(authority.marker.fenced_dead_bitmap, node))
 			return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
-	if (cluster_epoch_get_current() != epoch || !cluster_write_fence_allowed())
+	if (cluster_epoch_get_current() != epoch)
 		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
-	return CLUSTER_CONTROL_ROOT_OK_PRIMARY;
+	final = startup_fence_status(epoch);
+	/* A shortening never masks a revoked durable majority or other hard
+	 * evidence. Return to the outer owner for a fresh whole attempt. */
+	return final == CLUSTER_CONTROL_ROOT_OK_PRIMARY ? initial : final;
 }
 
 static ClusterControlRootResult
@@ -6894,12 +6912,17 @@ static ClusterControlRootResult
 startup_checkpoint_owner(const StartupCheckpointWork *work, const ClusterControlRootIdentity *self,
 						 XLogRecPtr end)
 {
+	ClusterControlRootResult writer, owner;
+
 	/* The dedicated EOR accessor observes native fsync before recovery DONE. */
-	if (GetXLogInsertEndRecPtr() != end || !ClusterXLogStartupFlushCovers(end, work->op.timeline)
-		|| !cluster_wal_writer_startup_matches(self, work->op.operation_uuid,
-											   work->op.first_segment_lsn))
+	if (GetXLogInsertEndRecPtr() != end || !ClusterXLogStartupFlushCovers(end, work->op.timeline))
 		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
-	return startup_operation_owner(&work->scan.base, &work->op);
+	writer = cluster_wal_writer_startup_status(self, work->op.operation_uuid,
+											 work->op.first_segment_lsn);
+	if (writer != CLUSTER_CONTROL_ROOT_OK_PRIMARY && writer != CLUSTER_CONTROL_ROOT_ADMISSION_PENDING)
+		return writer;
+	owner = startup_operation_owner(&work->scan.base, &work->op);
+	return owner == CLUSTER_CONTROL_ROOT_OK_PRIMARY ? writer : owner;
 }
 
 static ClusterControlRootResult

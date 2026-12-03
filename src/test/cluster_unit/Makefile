@@ -1022,7 +1022,7 @@ test_cluster_checkpoint_error: test_cluster_checkpoint_error.c test_cluster_chec
 # Author: SqlRush <sqlrush@gmail.com>
 test_cluster_checkpoint_native.inc: $(top_srcdir)/src/backend/access/transam/xlog.c Makefile
 	awk '/^Cluster(CheckpointV3|StartupCheckpoint)(Prepare|Publish)\(/ { print "static void"; emit=1; count++ } \
-	     /^ClusterCheckpointYieldForShutdown\(/ { print "static void"; emit=1 } \
+	     /^ClusterCheckpointYieldForShutdown\(/ || /^ClusterStartupCheckpointRequireWriter\(/ { print "static void"; emit=1 } \
 	     /^ClusterStartupFileSync\(/ { print "static bool"; emit=1; count++ } \
 	     emit { print } /^}/ { emit=0 } END { if (count != 5) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
@@ -4813,6 +4813,7 @@ test_cluster_authority_storage: test_cluster_authority_storage.c test_cluster_st
 # Compose the original admission/formation/GRD bodies without success stubs.
 test_cluster_serving_sample.inc: $(top_srcdir)/src/backend/cluster/cluster_qvotec.c \
 		$(top_srcdir)/src/backend/cluster/cluster_reconfig.c \
+		$(top_srcdir)/src/backend/cluster/cluster_cssd.c \
 		$(top_srcdir)/src/backend/cluster/cluster_grd.c \
 		$(top_srcdir)/src/backend/cluster/cluster_replacement_episode.c Makefile
 	awk '/^typedef struct ClusterQvotecShmem / { emit=1 } \
@@ -4836,6 +4837,10 @@ test_cluster_serving_sample.inc: $(top_srcdir)/src/backend/cluster/cluster_qvote
 	     /^cluster_grd_recovery_authority_is_current\(/ || /^cluster_grd_recovery_authority_for_admission\(/ { print "bool"; emit=1; n++ } \
 	     emit { print } /^}/ { emit=0 } END { if (n != 5) exit 1 }' \
 	     $(top_srcdir)/src/backend/cluster/cluster_grd.c >> $@.tmp
+	awk '/^cluster_cssd_lock_acquire\(/ { print "static bool"; emit=1; n++ } \
+	     /^cluster_cssd_get_status(_nowait)?\(/ { print "ClusterCssdStatus"; emit=1; n++ } \
+	     emit { print } /^}/ { emit=0 } END { if (n != 3) exit 1 }' \
+	     $(top_srcdir)/src/backend/cluster/cluster_cssd.c >> $@.tmp
 	mv $@.tmp $@
 
 # Exercise the complete original send gates with the real serving sampler.

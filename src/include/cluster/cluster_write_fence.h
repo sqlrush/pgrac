@@ -738,6 +738,10 @@ typedef enum ClusterFenceMarkerSubmitResult {
 typedef struct ClusterWriteFenceShmem {
 	pg_atomic_uint64 authorized_epoch;	 /* fence_epoch from the durable majority marker */
 	pg_atomic_uint64 lease_expire_at_us; /* qvotec-refreshed lease deadline */
+	/* QVOTEC records why it invalidated the lease. Only a still-live, shorter
+	 * deadline on the identical marker permits a startup re-observation. */
+	pg_atomic_uint64 shortened_lease_until_us;
+	ClusterFenceMarker last_refresh_marker; /* sole refresh owner only */
 	pg_atomic_uint32 self_fenced;		 /* this node is in fenced_dead_bitmap */
 	pg_atomic_uint32 fence_engaged;		 /* spec-4.12b D3: one-way bring-up latch -- set on
 										  * the first authority refresh OR durable self-fence.
@@ -896,8 +900,20 @@ typedef struct ClusterWriteFenceObservation {
 	uint64 now_us;
 	uint64 expiry_us;
 	uint64 last_refresh_us;
+	uint64 shortened_lease_until_us; /* only for a zero lease, never permission */
 	uint64 event_id;
 } ClusterWriteFenceObservation;
+
+/* The zero sample is still a denial. The producer's shorter deadline is
+ * evidence to re-read only while the original epoch and time are valid. */
+static inline bool
+cluster_write_fence_live_shortening(const ClusterWriteFenceObservation *s, uint64 epoch)
+{
+	return s->enforcing && s->attached && s->engaged && !s->self_fenced && !s->allowed
+		   && epoch != 0 && s->epoch_current == epoch && s->authorized_epoch == epoch
+		   && s->expiry_us == 0 && s->last_refresh_us != 0 && s->last_refresh_us <= s->now_us
+		   && s->now_us < s->shortened_lease_until_us;
+}
 
 extern void cluster_write_fence_observe(ClusterWriteFenceObservation *out);
 extern const char *cluster_write_fence_observation_reason(const ClusterWriteFenceObservation *s);

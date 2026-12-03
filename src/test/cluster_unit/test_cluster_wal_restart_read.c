@@ -113,12 +113,13 @@ cluster_control_bootstrap_wal_route(const char *pgdata pg_attribute_unused(),
 	return route_result;
 }
 
-bool
-cluster_wal_writer_startup_matches(const ClusterControlRootIdentity *self, const uint8 uuid[16],
+ClusterControlRootResult
+cluster_wal_writer_startup_status(const ClusterControlRootIdentity *self, const uint8 uuid[16],
 								   XLogRecPtr first)
 {
 	return startup_binding && uuid[0] == 0x27 && first == 2 * wal_segment_size
-		   && memcmp(self, &installed_writer.claim.identity, sizeof(*self)) == 0;
+		   && memcmp(self, &installed_writer.claim.identity, sizeof(*self)) == 0
+			   ? CLUSTER_CONTROL_ROOT_OK_PRIMARY : CLUSTER_CONTROL_ROOT_STALE_TOKEN;
 }
 
 uint16

@@ -527,6 +527,7 @@ cluster_config_members_mount_status(void)
 	return test_mount_result;
 }
 static int phase4_quorum_check_calls = 0;
+static int phase_test_cssd_status_reads;
 static ClusterCssdStatus phase_test_cssd_status = CLUSTER_CSSD_DOWN;
 static ClusterQvotecStatus phase_test_qvotec_status = CLUSTER_QVOTEC_DOWN;
 static bool phase_test_cssd_spawn_ok = true;
@@ -680,6 +681,7 @@ cluster_cssd_wait_for_ready(int timeout_ms pg_attribute_unused())
 ClusterCssdStatus
 cluster_cssd_get_status(void)
 {
+	phase_test_cssd_status_reads++;
 	return phase_test_cssd_status;
 }
 static bool phase_test_cssd_status_busy;
@@ -2390,6 +2392,38 @@ UT_TEST(test_recovery_formation_publication_retains_matching_binding)
 	UT_ASSERT_EQ(cluster_authority_readiness_get(), CLUSTER_AUTHORITY_OFF);
 }
 
+UT_TEST(test_checkpoint_rechecks_original_majority_after_wait)
+{
+	static PGPROC startup_proc;
+
+	for (unsigned fault = 0; fault < 3; fault++) {
+		bool pending;
+		TimestampTz deadline;
+
+		reset_phase_service_fixture(true);
+		cluster_shared_config = true;
+		cluster_run_startup_sequence();
+		IsUnderPostmaster = true;
+		MyBackendType = B_STARTUP;
+		MyAuxProcType = StartupProcess;
+		MyProc = &startup_proc;
+		deadline = cluster_phase_recovery_read_deadline();
+		phase_admission_publishing = true;
+		UT_ASSERT(!cluster_authority_startup_quorum_current(deadline, &pending) && pending);
+		phase_admission_publishing = false;
+		if (fault == 1)
+			phase4_test_in_quorum = false;
+		if (fault == 2)
+			phase_fixture_state->authority_quorum_generation++;
+		UT_ASSERT_EQ(cluster_authority_startup_quorum_current(deadline, &pending), fault == 0);
+		UT_ASSERT(!pending);
+		UT_ASSERT_EQ(cluster_authority_readiness_get(),
+					 fault == 0 ? CLUSTER_AUTHORITY_RECOVERY_READY : CLUSTER_AUTHORITY_OFF);
+		MyProc = NULL;
+		IsUnderPostmaster = false;
+	}
+}
+
 UT_TEST(test_startup_configuration_probe_distinguishes_publication_from_loss)
 {
 	static PGPROC startup_proc;
@@ -2417,9 +2451,13 @@ UT_TEST(test_startup_configuration_probe_distinguishes_publication_from_loss)
 	UT_ASSERT_EQ(cluster_authority_startup_refresh_recovery(0), CLUSTER_FORMATION_WITNESS_READY);
 	phase_test_fence_cache_expired = true;
 	UT_ASSERT_EQ(cluster_authority_startup_refresh_recovery(0), CLUSTER_FORMATION_WITNESS_CACHE_EXPIRED);
+	/* A terminal quorum read must retire the binding before touching CSSD. */
+	phase_test_cssd_status_reads = 0;
 	phase4_test_in_quorum = false;
 	UT_ASSERT_NE(cluster_authority_startup_refresh_recovery(0), CLUSTER_FORMATION_WITNESS_PUBLISHING);
 	UT_ASSERT_EQ(cluster_authority_readiness_get(), CLUSTER_AUTHORITY_OFF);
+	UT_ASSERT_EQ(phase_test_cssd_status_reads, 0);
+	UT_ASSERT_EQ(phase_fixture_state->authority_quorum_generation, UINT64_MAX);
 	MyProc = NULL;
 	IsUnderPostmaster = false;
 	reset_phase_service_fixture(true);
@@ -2647,6 +2685,74 @@ UT_TEST(test_phase4_refresh_uses_owned_published_witness_and_retires_new_loss)
 	reset_phase_service_fixture(true);
 }
 
+UT_TEST(test_phase4_entry_retires_the_binding_that_lost_quorum)
+{
+	for (int replaced = 0; replaced < 2; replaced++) {
+		volatile bool fatal = false;
+		TimestampTz started;
+
+		reset_phase_service_fixture(true);
+		cluster_shared_config = true;
+		test_mount_result = CLUSTER_CONFIG_MOUNT_MATCH;
+		cluster_run_startup_sequence();
+		UT_ASSERT_EQ(cluster_authority_readiness_get(), CLUSTER_AUTHORITY_RECOVERY_READY);
+		phase4_test_in_quorum = false;
+		/* The first sleep restores quorum. The denial must survive until
+		 * the phase lock is available, and belong only to the sampled boot. */
+		phase_exclusive_busy = true;
+		phase_sleep_hook = phase_restore_quorum_and_unlock;
+		phase_binding_drift = replaced ? 2 : 0;
+		started = phase4_test_now;
+		phase4_capture_fatal = true;
+		if (setjmp(phase4_fatal_jump) == 0)
+			cluster_run_phase4_sequence();
+		else
+			fatal = true;
+		phase4_capture_fatal = false;
+		UT_ASSERT(fatal);
+		UT_ASSERT_EQ(phase4_last_sqlstate, ERRCODE_CLUSTER_QUORUM_LOST);
+		UT_ASSERT_EQ(phase4_test_now - started, 1000);
+		UT_ASSERT_EQ(cluster_authority_readiness_get(),
+					 replaced ? CLUSTER_AUTHORITY_RECOVERY_READY : CLUSTER_AUTHORITY_OFF);
+		UT_ASSERT_EQ(phase_fixture_state->authority_quorum_generation == UINT64_MAX, !replaced);
+		UT_ASSERT_EQ(phase_fixture_state->authority_storage_generation == UINT64_MAX, !replaced);
+		phase_binding_drift = 0;
+		phase_exclusive_busy = false;
+	}
+	reset_phase_service_fixture(true);
+}
+
+UT_TEST(test_unbound_join_can_establish_quorum_in_both_phases)
+{
+	reset_phase_service_fixture(true);
+	cluster_shared_config = true;
+	test_mount_result = CLUSTER_CONFIG_MOUNT_MATCH;
+	phase_test_cf_peer_verified = true;
+	phase_test_membership_member = false;
+	phase_test_self_join_admitted = false;
+	phase_test_epoch0_late_founder_evidence = true;
+	phase4_test_in_quorum = false;
+	phase_sleep_hook = phase_restore_quorum_and_unlock;
+	cluster_run_startup_sequence();
+	UT_ASSERT(phase_sleep_hook == NULL);
+	UT_ASSERT_EQ(cluster_authority_readiness_get(), CLUSTER_AUTHORITY_OFF);
+
+	phase_test_membership_member = true;
+	phase_test_self_join_admitted = true;
+	phase4_test_in_quorum = false;
+	phase_sleep_hook = phase_restore_quorum_and_unlock;
+	cluster_run_phase4_sequence();
+	UT_ASSERT(phase_sleep_hook == NULL);
+	UT_ASSERT_EQ(cluster_authority_readiness_get(), CLUSTER_AUTHORITY_SERVING_READY);
+}
+
+static void
+phase_hold_formation_lock_after_join_read(void)
+{
+	phase_shared_busy = true;
+	phase_sleep_hook = NULL;
+}
+
 UT_TEST(test_phase4_formation_lock_deadline_keeps_recovery_binding)
 {
 	volatile bool fatal = false;
@@ -2657,7 +2763,9 @@ UT_TEST(test_phase4_formation_lock_deadline_keeps_recovery_binding)
 	cluster_shared_config = true;
 	cluster_run_startup_sequence();
 	started = phase4_test_now;
-	phase_shared_busy = true;
+	/* Let the entry quorum check complete before contending formation. */
+	phase_test_join_busy_reads = 1;
+	phase_sleep_hook = phase_hold_formation_lock_after_join_read;
 	cluster_phase4_timeout = 1;
 	phase4_capture_fatal = true;
 	if (setjmp(phase4_fatal_jump) == 0)
@@ -3626,12 +3734,15 @@ UT_TEST(test_nonshared_phase4_keeps_original_activation_entry)
 int
 main(void)
 {
-	UT_PLAN(79);
+	UT_PLAN(82);
 	UT_RUN(test_phase4_refresh_uses_owned_published_witness_and_retires_new_loss);
 	UT_RUN(test_phase4_formation_lock_deadline_keeps_recovery_binding);
+	UT_RUN(test_phase4_entry_retires_the_binding_that_lost_quorum);
+	UT_RUN(test_unbound_join_can_establish_quorum_in_both_phases);
 	UT_RUN(test_startup_retires_original_denial_after_phase_lock_contention);
 	UT_RUN(test_join_readonly_retries_publication_without_restarting_children);
 	UT_RUN(test_admitted_join_lock_wait_uses_phase4_budget);
+	UT_RUN(test_checkpoint_rechecks_original_majority_after_wait);
 	UT_RUN(test_startup_configuration_probe_distinguishes_publication_from_loss);
 	UT_RUN(test_recovery_formation_publication_retains_matching_binding);
 	UT_RUN(test_serving_persistent_publication_reaches_deadline_without_clearing_binding);

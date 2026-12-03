@@ -198,14 +198,15 @@ static unsigned test_startup_exit_requests;
 static bool test_startup_bound;
 static ClusterWalStartupImage test_startup_operation;
 
-bool
-cluster_wal_writer_startup_matches(const ClusterControlRootIdentity *self,
+ClusterControlRootResult
+cluster_wal_writer_startup_status(const ClusterControlRootIdentity *self,
 								   const uint8 operation_uuid[16], XLogRecPtr first_segment)
 {
 	return test_startup_bound && MyBackendType == B_STARTUP
 		   && cluster_control_root_identity_equal(self, &test_startup_operation.claim.identity)
 		   && memcmp(operation_uuid, test_startup_operation.operation_uuid, 16) == 0
-		   && first_segment == test_startup_operation.first_segment_lsn;
+		   && first_segment == test_startup_operation.first_segment_lsn
+			   ? CLUSTER_CONTROL_ROOT_OK_PRIMARY : CLUSTER_CONTROL_ROOT_STALE_TOKEN;
 }
 
 /* Explicit distributed-owner boundaries. Actual root, configuration, claim,
@@ -615,6 +616,20 @@ cluster_write_fence_allowed(void)
 		return test_fence;
 	abort();
 }
+static bool test_shortening;
+void
+cluster_write_fence_observe(ClusterWriteFenceObservation *fence)
+{
+	memset(fence, 0, sizeof(*fence));
+	fence->enforcing = cluster_write_fence_enforcing();
+	fence->attached = fence->engaged = true;
+	fence->allowed = cluster_write_fence_allowed() && !test_shortening;
+	fence->epoch_current = fence->authorized_epoch = test_epoch;
+	fence->last_refresh_us = fence->now_us = 1;
+	fence->expiry_us = test_shortening ? 0 : 100;
+	fence->shortened_lease_until_us = test_shortening ? 10 : 0;
+}
+
 void
 cluster_write_fence_reject_if_fenced(const char *op)
 {
@@ -8927,6 +8942,18 @@ UT_TEST(test_closed_root_waits_for_quorum_publication)
 
 	v3_reserve_fixture(before, &root);
 	restart = v3_driver_restart(&root, 3);
+	test_shortening = true;
+	UT_ASSERT_EQ(cluster_control_root_v3_startup_advance_clean(&restart, &observed),
+				 CLUSTER_CONTROL_ROOT_ADMISSION_PENDING);
+	test_reserve_quorum = false;
+	UT_ASSERT_EQ(cluster_control_root_v3_startup_advance_clean(&restart, &observed),
+				 CLUSTER_CONTROL_ROOT_STALE_TOKEN);
+	test_reserve_quorum = true;
+	test_reserve_fault = 1; /* durable marker changed despite identical cached permission */
+	UT_ASSERT_EQ(cluster_control_root_v3_startup_advance_clean(&restart, &observed),
+				 CLUSTER_CONTROL_ROOT_STALE_TOKEN);
+	test_reserve_fault = 0;
+	test_shortening = false;
 	test_quorum_publishing = true;
 	result = cluster_control_root_v3_startup_advance_clean(&restart, &observed);
 	test_quorum_publishing = false;

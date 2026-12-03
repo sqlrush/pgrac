@@ -173,6 +173,8 @@ cluster_write_fence_shmem_init(void)
 		 */
 		pg_atomic_init_u64(&cluster_write_fence_shmem->authorized_epoch, 0);
 		pg_atomic_init_u64(&cluster_write_fence_shmem->lease_expire_at_us, 0);
+		pg_atomic_init_u64(&cluster_write_fence_shmem->shortened_lease_until_us, 0);
+		memset(&cluster_write_fence_shmem->last_refresh_marker, 0, sizeof(ClusterFenceMarker));
 		pg_atomic_init_u32(&cluster_write_fence_shmem->self_fenced, 0);
 		memset(cluster_write_fence_shmem->fenced_dead_bitmap, 0,
 			   sizeof(cluster_write_fence_shmem->fenced_dead_bitmap));
@@ -506,6 +508,9 @@ write_fence_allowed_observed(ClusterWriteFenceObservation *out)
 		out->now_us = now_us;
 		out->last_refresh_us = issued_at_us;
 		out->expiry_us = lease_expire_us;
+		if (region_attached && lease_expire_us == 0)
+			out->shortened_lease_until_us
+				= pg_atomic_read_u64(&cluster_write_fence_shmem->shortened_lease_until_us);
 	}
 	return allowed;
 }
@@ -728,8 +733,11 @@ cluster_write_fence_reject_if_fenced(const char *op)
 void
 cluster_write_fence_revoke_lease(void)
 {
-	if (cluster_write_fence_shmem != NULL)
+	if (cluster_write_fence_shmem != NULL) {
+		pg_atomic_write_u64(&cluster_write_fence_shmem->shortened_lease_until_us, 0);
+		pg_write_barrier();
 		pg_atomic_write_u64(&cluster_write_fence_shmem->lease_expire_at_us, 0);
+	}
 }
 
 /*
@@ -749,7 +757,7 @@ cluster_write_fence_refresh_from_marker(const ClusterFenceMarker *m, uint64 leas
 {
 	bool self_fenced;
 	uint64 latched_epoch;
-	uint64 latched_lease;
+	uint64 latched_lease, shortened_until = 0;
 	uint64 now_us = cluster_storage_quorum_now_us();
 	uint8 latched_dead[CLUSTER_FENCE_MARKER_DEAD_BITMAP_BYTES];
 
@@ -785,8 +793,13 @@ cluster_write_fence_refresh_from_marker(const ClusterFenceMarker *m, uint64 leas
 		&& m->fence_epoch == latched_epoch && latched_epoch == cluster_epoch_get_current()
 		&& m->fence_event_id == pg_atomic_read_u64(&cluster_write_fence_shmem->fence_event_id)
 		&& memcmp(m->fenced_dead_bitmap, latched_dead, sizeof(latched_dead)) == 0
-		&& now_us != 0 && latched_lease > now_us && lease_expire_us >= latched_lease)
-		goto publish_lease;
+		&& now_us != 0 && latched_lease > now_us) {
+		if (lease_expire_us >= latched_lease)
+			goto publish_lease;
+		if (lease_expire_us > now_us
+			&& cluster_fence_marker_semantic_equal(m, &cluster_write_fence_shmem->last_refresh_marker))
+			shortened_until = lease_expire_us;
+	}
 
 	/*
 	 * spec-4.12b Hardening v1.0.2 (self-fence grace race, P0 8.A).  If THIS authority
@@ -819,6 +832,12 @@ cluster_write_fence_refresh_from_marker(const ClusterFenceMarker *m, uint64 leas
 		pg_write_barrier();
 	}
 
+	/* Publish the reason before the zero it describes. QVOTEC replaces this
+	 * diagnostic on EVERY invalidation (including explicit revocation). It
+	 * remains readable if the lease was zero when the reader sampled it and
+	 * publication has finished since. It never changes the write gate. */
+	pg_atomic_write_u64(&cluster_write_fence_shmem->shortened_lease_until_us, shortened_until);
+	pg_write_barrier();
 	/* 1. invalidate the lease so any concurrent reader fails closed mid-update. */
 	pg_atomic_write_u64(&cluster_write_fence_shmem->lease_expire_at_us, 0);
 	pg_write_barrier();
@@ -846,6 +865,7 @@ cluster_write_fence_refresh_from_marker(const ClusterFenceMarker *m, uint64 leas
 
 	/* 3. publish the lease LAST -- this is what makes the token usable. */
 publish_lease:
+	cluster_write_fence_shmem->last_refresh_marker = *m;
 #ifdef USE_CLUSTER_UNIT
 	if (cluster_write_fence_test_before_lease_publish_hook != NULL)
 		cluster_write_fence_test_before_lease_publish_hook();

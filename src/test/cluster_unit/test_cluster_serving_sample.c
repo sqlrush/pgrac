@@ -12,6 +12,8 @@
  *-------------------------------------------------------------------------
  */
 #define main startup_fixture_main
+#define cluster_cssd_get_status fixture_cssd_get_status
+#define cluster_cssd_get_status_nowait fixture_cssd_get_status_nowait
 #define ShmemInitStruct fixture_ShmemInitStruct
 #define pg_usleep fixture_pg_usleep
 #define cluster_grd_recovery_seal_matches fixture_grd_seal_matches
@@ -42,6 +44,8 @@
 #undef cluster_qvotec_in_quorum
 #undef pg_usleep
 #undef ShmemInitStruct
+#undef cluster_cssd_get_status
+#undef cluster_cssd_get_status_nowait
 #undef main
 
 #include <time.h>
@@ -147,7 +151,23 @@ cluster_conf_lookup_node(int32 node)
 	return node >= 0 && node < 4 ? &declared[node] : NULL;
 }
 
+static ClusterCssdShmem sample_cssd;
+static ClusterCssdShmem *CssdShmem = &sample_cssd;
+static bool sample_cssd_contended;
+
+static bool
+sample_conditional_acquire(LWLock *lock, LWLockMode mode)
+{
+	if (lock == &sample_cssd.lwlock && sample_cssd_contended)
+		return false;
+	return LWLockConditionalAcquire(lock, mode);
+}
+
+ClusterCssdStatus cluster_cssd_get_status(void);
+ClusterCssdStatus cluster_cssd_get_status_nowait(bool *busy);
+#define LWLockConditionalAcquire sample_conditional_acquire
 #include "test_cluster_serving_sample.inc"
+#undef LWLockConditionalAcquire
 
 /* These are transport boundaries only; admission below runs through the
  * production QVOTEC, formation, GRD and SERVING functions above. */
@@ -325,7 +345,7 @@ cluster_cf_authority_read_check(ControlFileData *out, bool *pending)
 	return true;
 }
 static void
-ClusterStartupCheckpointPrepare(int flags, ControlFileData *selected)
+ClusterStartupCheckpointPrepare(int flags, ControlFileData *selected, TimestampTz *startup_deadline)
 {
 	UT_ASSERT(false);
 }
@@ -430,7 +450,8 @@ sample_setup(void)
 	phase_lwlock_conditional_result = true;
 	cluster_phase_shmem_init();
 	cluster_shared_config = true;
-	phase_test_cssd_status = CLUSTER_CSSD_READY;
+	sample_cssd.status = CLUSTER_CSSD_READY;
+	sample_cssd_contended = false;
 	phase_test_qvotec_status = CLUSTER_QVOTEC_READY;
 	/* Deliberately poison the old success stubs. The tested chain must not
 	 * consult either one, even though the remaining process fixture uses it. */
@@ -538,6 +559,40 @@ UT_TEST(startup_quorum_distinguishes_publication_and_loss)
 	pg_atomic_write_u32(&QvotecShmem->quorum_state, CLUSTER_QVOTEC_QUORUM_OK);
 	pg_atomic_write_u64(&QvotecShmem->admission_sequence, UINT64_MAX);
 	UT_ASSERT_EQ(cluster_qvotec_read_quorum(), CLUSTER_QUORUM_ABSENT);
+}
+
+UT_TEST(publish_serving_rechecks_cssd_lock_and_quorum_sequence)
+{
+	for (int fault = 0; fault < 4; fault++) {
+		sample_setup();
+		pg_atomic_write_u32(&sample_phase.current_phase, CLUSTER_PHASE_4_NORMAL);
+		pg_atomic_write_u32(&sample_phase.authority_readiness, CLUSTER_AUTHORITY_RECOVERY_READY);
+		test_mount_result = CLUSTER_CONFIG_MOUNT_MATCH;
+		sample_cssd_contended = true;
+		pg_atomic_fetch_add_u64(&QvotecShmem->admission_sequence, 1);
+		if (fault == 1)
+			pg_atomic_write_u32(&QvotecShmem->quorum_state, CLUSTER_QVOTEC_QUORUM_LOST);
+		if (fault == 2)
+			phase_test_lms_generation++;
+		if (fault == 3) {
+			sample_cssd_contended = false;
+			sample_cssd.status = CLUSTER_CSSD_STARTING;
+		}
+		UT_ASSERT(!cluster_authority_readiness_publish_serving());
+		if (fault == 0) {
+			UT_ASSERT_EQ(cluster_authority_readiness_get(), CLUSTER_AUTHORITY_RECOVERY_READY);
+			/* A stable majority alone cannot publish while CSSD is unreadable. */
+			pg_atomic_fetch_add_u64(&QvotecShmem->admission_sequence, 1);
+			UT_ASSERT(!cluster_authority_readiness_publish_serving());
+			UT_ASSERT_EQ(cluster_authority_readiness_get(), CLUSTER_AUTHORITY_RECOVERY_READY);
+			sample_cssd_contended = false;
+			UT_ASSERT(cluster_authority_readiness_publish_serving());
+			UT_ASSERT_EQ(cluster_authority_readiness_get(), CLUSTER_AUTHORITY_SERVING_READY);
+		} else {
+			UT_ASSERT_EQ(cluster_authority_readiness_get(), CLUSTER_AUTHORITY_OFF);
+			UT_ASSERT_EQ(sample_phase.authority_quorum_generation == UINT64_MAX, fault == 1);
+		}
+	}
 }
 
 UT_TEST(deadline_projects_pending_through_real_formation_and_grd)
@@ -723,7 +778,7 @@ UT_TEST(checkpoint_prepare_waits_for_real_formation_lock_and_refuses_real_loss)
 			phase4_capture_fatal = true;
 			if (setjmp(phase4_fatal_jump) == 0)
 				ClusterCheckpointV3Prepare(shutdown ? CHECKPOINT_IS_SHUTDOWN : CHECKPOINT_FORCE,
-										   &selected);
+										   &selected, NULL);
 			else
 				raised = true;
 			phase4_capture_fatal = false;
@@ -744,7 +799,8 @@ UT_TEST(checkpoint_prepare_waits_for_real_formation_lock_and_refuses_real_loss)
 int
 main(void)
 {
-	UT_PLAN(9);
+	UT_PLAN(10);
+	UT_RUN(publish_serving_rechecks_cssd_lock_and_quorum_sequence);
 	UT_RUN(startup_quorum_distinguishes_publication_and_loss);
 	UT_RUN(serving_follows_monotonic_lease_across_wall_steps);
 	UT_RUN(deadline_projects_pending_through_real_formation_and_grd);

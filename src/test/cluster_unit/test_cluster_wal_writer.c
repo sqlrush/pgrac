@@ -58,6 +58,8 @@ LWLockPadded *MainLWLockArray = test_lwlocks;
 static bool held = true, mapping_held, active = true, member = true, fence = true, prebump,
 			have_ref = true;
 static bool fence_epoch_lag, fence_lease_zero, fence_expired, self_fenced;
+static uint64 shortened_until;
+static bool lost_quorum;
 static uint64 epoch = 7, incarnation = 99;
 static uint64 initialized_writer_epoch, clean_writer_epoch;
 static ClusterWalSourceRef ref;
@@ -116,6 +118,11 @@ cluster_reconfig_has_pending_prebump_stage(void)
 {
 	return prebump;
 }
+ClusterQuorumRead
+cluster_qvotec_read_quorum(void)
+{
+	return lost_quorum ? CLUSTER_QUORUM_ABSENT : CLUSTER_QUORUM_PRESENT;
+}
 void
 cluster_write_fence_observe(ClusterWriteFenceObservation *o)
 {
@@ -125,6 +132,8 @@ cluster_write_fence_observe(ClusterWriteFenceObservation *o)
 	o->authorized_epoch = epoch - (fence_epoch_lag ? 1 : 0);
 	o->self_fenced = self_fenced;
 	o->now_us = 100;
+	o->last_refresh_us = 50;
+	o->shortened_lease_until_us = shortened_until;
 	o->expiry_us = fence_lease_zero ? 0 : fence_expired ? 99 : 10000;
 	if (fence_epoch_lag || fence_lease_zero || fence_expired || self_fenced)
 		o->allowed = false;
@@ -528,7 +537,8 @@ fixture(void)
 	route_result = CLUSTER_CONTROL_ROOT_OK_PRIMARY;
 	held = active = member = fence = have_ref = true;
 	mapping_held = false;
-	fence_epoch_lag = fence_lease_zero = fence_expired = self_fenced = false;
+	fence_epoch_lag = fence_lease_zero = fence_expired = self_fenced = lost_quorum = false;
+	shortened_until = 0;
 	enableFsync = cluster_enabled = cluster_shared_config = true;
 	prebump = false;
 	MyBackendType = B_BACKEND;
@@ -1084,6 +1094,30 @@ UT_TEST(test_startup_binds_only_revalidated_actual_empty_owner)
 	MyProcPid--;
 }
 
+UT_TEST(test_selected_writer_only_waits_for_verified_live_shortening)
+{
+	XLogRecPtr start;
+	ClusterControlRootIdentity id;
+
+	startup_fixture();
+	UT_ASSERT_EQ(cluster_wal_writer_startup_prepare(&ref.claim.identity, startup_op.operation_uuid,
+												   &start), CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+	id = ref.claim.identity;
+	fence_lease_zero = true;
+	for (int i = 0; i < 8; ++i) {
+		shortened_until = i == 1 ? 0 : i == 2 ? 100 : 500;
+		fence_epoch_lag = i == 3;
+		prebump = i == 4;
+		lost_quorum = i == 5;
+		self_fenced = i == 6;
+		if (i == 7)
+			id.origin_owner_incarnation++;
+		UT_ASSERT(!cluster_wal_writer_startup_matches(&id, startup_op.operation_uuid, start));
+		UT_ASSERT_EQ(cluster_wal_writer_startup_status(&id, startup_op.operation_uuid, start),
+					 i == 0 ? CLUSTER_CONTROL_ROOT_ADMISSION_PENDING : CLUSTER_CONTROL_ROOT_STALE_TOKEN);
+	}
+}
+
 UT_TEST(test_startup_rejects_changed_selection_route_or_owner)
 {
 	for (unsigned fault = 0; fault < 16; fault++) {
@@ -1541,7 +1575,8 @@ UT_TEST(test_requested_flush_rejects_foreign_or_unsafe_context_without_io)
 int
 main(void)
 {
-	UT_PLAN(38);
+	UT_PLAN(39);
+	UT_RUN(test_selected_writer_only_waits_for_verified_live_shortening);
 	UT_RUN(test_repeated_write_refusals_while_prechecks_succeed);
 	UT_RUN(test_writer_needs_valid_clock_only_while_waiting);
 	UT_RUN(test_writer_regains_authority_at_deadline);

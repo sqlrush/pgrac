@@ -332,6 +332,7 @@ extern void cluster_authority_readiness_clear(void);
 extern bool cluster_recovery_transport_is_current(void);
 extern bool cluster_recovery_transport_components_current(void); /* RF-ROOT P6 */
 extern bool cluster_recovery_authority_is_current(void);
+extern bool cluster_authority_startup_quorum_current(TimestampTz deadline, bool *pending);
 /* Actual StartupProcess only, outside CF/critical sections. Re-read the same
  * bound control proof; never create a binding or publish ordinary service. */
 /* A zero wait samples the current binding without renewing an expired witness. */

@@ -100,6 +100,9 @@ static int first_refresh_ms, last_refresh_ms;
 static unsigned expired_cache_waits, timed_refresh_after_publication;
 static bool initial_refresh_publishing, initial_refresh_expired;
 static unsigned writer_publishing_step;
+static unsigned binding_publishing_waits;
+static bool delay_writer_after_readback;
+static TimestampTz checkpoint_deadline;
 static bool finish_after_read_deadline, expire_in_control_lock, lose_binding_during_control_wait;
 static unsigned control_lock_busy, control_lock_tries, control_blocking_locks;
 static LOCKMODE retiring_mode;
@@ -199,6 +202,14 @@ ClusterAuthorityReadiness
 cluster_authority_readiness_get(void)
 {
 	return waits && lose_recovery_on_wait ? CLUSTER_AUTHORITY_OFF : CLUSTER_AUTHORITY_RECOVERY_READY;
+}
+
+bool
+cluster_authority_startup_quorum_current(TimestampTz deadline, bool *pending)
+{
+	UT_ASSERT_EQ(deadline, cluster_phase_recovery_read_deadline());
+	*pending = false;
+	return cluster_authority_readiness_get() == CLUSTER_AUTHORITY_RECOVERY_READY;
 }
 
 ClusterFormationWitnessResult
@@ -659,15 +670,26 @@ cluster_control_root_v3_shutdown_checkpoint_publish(const ClusterControlRootIden
 	return result;
 }
 
+ClusterControlRootResult
+cluster_wal_writer_startup_status(const ClusterControlRootIdentity *self, const uint8 uuid[16],
+								   XLogRecPtr first)
+{
+	if (!startup_binding_ok || !fence_ok || !provider_ok || prebump
+		|| epoch != clusterStartupWriter.formation_epoch
+		|| memcmp(self, &clusterStartupWriter.claim.identity, sizeof(*self)) != 0
+		|| memcmp(uuid, clusterStartupWriter.operation_uuid, 16) != 0
+		|| first != clusterStartupWriter.first_segment_lsn)
+		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+	if (waits < binding_publishing_waits || (delay_writer_after_readback && reads != 0 && waits == 0))
+		return CLUSTER_CONTROL_ROOT_ADMISSION_PENDING;
+	return CLUSTER_CONTROL_ROOT_OK_PRIMARY;
+}
+
 bool
 cluster_wal_writer_startup_matches(const ClusterControlRootIdentity *self, const uint8 uuid[16],
 								   XLogRecPtr first)
 {
-	return startup_binding_ok && fence_ok && provider_ok && !prebump
-		   && epoch == clusterStartupWriter.formation_epoch
-		   && memcmp(self, &clusterStartupWriter.claim.identity, sizeof(*self)) == 0
-		   && memcmp(uuid, clusterStartupWriter.operation_uuid, 16) == 0
-		   && first == clusterStartupWriter.first_segment_lsn;
+	return cluster_wal_writer_startup_status(self, uuid, first) == CLUSTER_CONTROL_ROOT_OK_PRIMARY;
 }
 
 bool cluster_wal_writer_startup_binding_present(void);
@@ -910,7 +932,9 @@ reset_fixture(void)
 {
 	cluster_cf_startup_read_deadline = enclosing_cf_deadline = DT_NOEND;
 	inspect_cf_deadline = fail_bounded_cf_call = reject_short_startup_cf = false;
-	bounded_cf_calls = 0;
+	bounded_cf_calls = binding_publishing_waits = 0;
+	delay_writer_after_readback = false;
+	checkpoint_deadline = DT_NOEND;
 	memset(&cf_attempt, 0, sizeof(cf_attempt));
 	retirement_polls = retire_remaining = direct_wait_slices = writer_wait_step = 0;
 	required_retire_polls = 3;
@@ -993,7 +1017,7 @@ prepare(int flags)
 {
 	if (sigsetjmp(error_boundary, 1))
 		return false;
-	ClusterCheckpointV3Prepare(flags, &candidate);
+	ClusterCheckpointV3Prepare(flags, &candidate, &checkpoint_deadline);
 	return true;
 }
 static bool
@@ -1001,7 +1025,7 @@ publish(void)
 {
 	if (sigsetjmp(error_boundary, 1))
 		return false;
-	ClusterCheckpointV3Publish(&candidate, 220);
+	ClusterCheckpointV3Publish(&candidate, 220, checkpoint_deadline);
 	return true;
 }
 
@@ -1380,7 +1404,7 @@ startup_prepare(int flags)
 {
 	if (sigsetjmp(error_boundary, 1))
 		return false;
-	ClusterCheckpointV3Prepare(flags, &candidate);
+	ClusterCheckpointV3Prepare(flags, &candidate, &checkpoint_deadline);
 	return true;
 }
 
@@ -1389,7 +1413,7 @@ startup_publish(void)
 {
 	if (sigsetjmp(error_boundary, 1))
 		return false;
-	ClusterCheckpointV3Publish(&candidate, 220);
+	ClusterCheckpointV3Publish(&candidate, 220, checkpoint_deadline);
 	return true;
 }
 
@@ -1467,6 +1491,34 @@ UT_TEST(startup_prepare_rejects_other_purposes_and_lost_owner)
 		UT_ASSERT(!startup_prepare(flags));
 		UT_ASSERT_EQ(local_updates | native_writes, 0);
 	}
+}
+
+UT_TEST(startup_checkpoint_keeps_prepare_deadline_across_wal)
+{
+	startup_fixture();
+	startup_quorum_now = 10975000;
+	binding_publishing_waits = 1;
+	UT_ASSERT(startup_prepare(CHECKPOINT_END_OF_RECOVERY));
+	UT_ASSERT_EQ(waits, 1);
+	/* The native work between the callbacks consumed the final 5 ms. */
+	candidate.checkPoint = 200;
+	startup_quorum_now = 11000000;
+	UT_ASSERT(!startup_publish());
+	UT_ASSERT_EQ(startup_calls | install_calls | local_updates, 0);
+	UT_ASSERT(!clusterStartupWriterInstalled);
+}
+
+UT_TEST(startup_readback_rechecks_recovery_binding_after_writer_wait)
+{
+	startup_fixture();
+	delay_writer_after_readback = true;
+	lose_recovery_on_wait = true;
+	UT_ASSERT(!startup_publish());
+	UT_ASSERT_EQ(waits, 1);
+	UT_ASSERT_EQ(startup_calls, 1);
+	UT_ASSERT_EQ(install_calls, 1);
+	UT_ASSERT_EQ(local_updates, 0);
+	UT_ASSERT(!clusterStartupWriterInstalled);
 }
 
 UT_TEST(startup_publish_installs_only_actual_root_projection)
@@ -2449,6 +2501,48 @@ UT_TEST(selected_writer_checkpoint_retries_publication_without_replaying_durable
 	UT_ASSERT(!clusterStartupWriterInstalled);
 }
 
+UT_TEST(clean_input_retires_classified_cf_slice_after_publication)
+{
+	ClusterWalStartupCleanInputV1 got, zero = { 0 };
+	const ClusterControlRootResult expected[] = {
+		CLUSTER_CONTROL_ROOT_OK_PRIMARY, CLUSTER_CONTROL_ROOT_ADMISSION_PENDING,
+		CLUSTER_CONTROL_ROOT_STALE_TOKEN, CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE
+	};
+
+	for (unsigned i = 0; i < lengthof(expected); i++) {
+		clean_input_fixture();
+		writer_publishing_step = writer_wait_step = 1;
+		typed_wait = i != 3;
+		writer_read_changed = i == 2;
+		if (i == 1)
+			startup_quorum_now = 10950000;
+		UT_ASSERT_EQ(cluster_wal_startup_clean_input_v1(&got), expected[i]);
+		UT_ASSERT_EQ(writer_read_calls, i == 0 || i == 2 ? 3 : 2);
+		UT_ASSERT_EQ(retiring_mode, i == 1 ? ExclusiveLock : NoLock);
+		if (i != 0)
+			UT_ASSERT_EQ(memcmp(&got, &zero, sizeof(got)), 0);
+		if (i == 1)
+			UT_ASSERT_EQ(startup_quorum_now, 11000000);
+	}
+}
+
+UT_TEST(checkpoint_reobserves_original_writer_during_live_lease_shortening)
+{
+	for (unsigned fault = 0; fault < 3; fault++) {
+		startup_fixture();
+		startup_quorum_now = 10950000;
+		binding_publishing_waits = fault == 1 ? 100 : 1;
+		change_epoch_on_wait = fault == 2;
+		UT_ASSERT_EQ(startup_publish(), fault == 0);
+		UT_ASSERT_EQ(startup_calls, fault == 0 ? 1 : 0);
+		UT_ASSERT_EQ(install_calls, fault == 0 ? 1 : 0);
+		UT_ASSERT_EQ(local_updates, fault == 0 ? 1 : 0);
+		UT_ASSERT_EQ(waits, fault == 1 ? 3 : 1);
+		if (fault == 1)
+			UT_ASSERT_EQ(startup_quorum_now, 11000000);
+	}
+}
+
 UT_TEST(clean_input_observation_retries_publishing_before_normal_start_classification)
 {
 	ClusterWalStartupCleanInputV1 got, zero = { 0 };
@@ -3025,7 +3119,9 @@ main(void)
 		UT_DONE();
 		return ut_failed_count != 0;
 	}
-	UT_PLAN(79);
+	UT_PLAN(83);
+	UT_RUN(clean_input_retires_classified_cf_slice_after_publication);
+	UT_RUN(checkpoint_reobserves_original_writer_during_live_lease_shortening);
 	UT_RUN(startup_refused_cf_request_consumes_last_half_millisecond_without_an_owner);
 	UT_RUN(startup_quorum_publication_waits_for_the_original_cached_witness);
 	UT_RUN(startup_root_cf_calls_inherit_and_restore_the_original_read_deadline);
@@ -3092,6 +3188,8 @@ main(void)
 	UT_RUN(early_shutdown_never_calls_untyped_writer_for_root_v3);
 	UT_RUN(startup_prepare_uses_only_bound_initializer_without_serving);
 	UT_RUN(startup_prepare_rejects_other_purposes_and_lost_owner);
+	UT_RUN(startup_checkpoint_keeps_prepare_deadline_across_wal);
+	UT_RUN(startup_readback_rechecks_recovery_binding_after_writer_wait);
 	UT_RUN(startup_publish_installs_only_actual_root_projection);
 	UT_RUN(startup_publish_reobserves_cas_without_holding_locks);
 	UT_RUN(startup_publish_refusal_never_installs_in_memory_candidate);

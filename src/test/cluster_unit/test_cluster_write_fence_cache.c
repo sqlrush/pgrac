@@ -555,15 +555,17 @@ UT_TEST(test_nonrenewal_keeps_invalidate_then_publish)
 {
 	int leg;
 
-	for (leg = 0; leg < 9; leg++) {
+	for (leg = 0; leg < 11; leg++) {
 		ClusterFenceMarker marker = cache_marker(17);
 		uint64 initial_expiry = leg == 4 ? 100 : (leg == 8 ? 0 : 500);
 		uint64 new_expiry = 900;
+		uint64 old_epoch, new_epoch;
 		bool allowed_after = true;
 
 		attach_cache();
 		attach_epoch();
-		marker.fence_epoch = cluster_epoch_get_current();
+		cluster_epoch_advance_for_reconfig(&old_epoch, &new_epoch);
+		marker.fence_epoch = new_epoch;
 		cluster_write_fence_refresh_from_marker(&marker, initial_expiry);
 		switch (leg) {
 		case 0:
@@ -595,6 +597,14 @@ UT_TEST(test_nonrenewal_keeps_invalidate_then_publish)
 			break; /* explicit shortening */
 		case 8:
 			break; /* prior authority not usable */
+		case 9:
+			new_expiry = 400;
+			marker.fence_generation++;
+			break;
+		case 10:
+			new_expiry = 400;
+			marker.issuer_node_id++;
+			break;
 		}
 		cluster_write_fence_test_before_lease_publish_hook = observe_before_lease_publish;
 		cluster_write_fence_refresh_from_marker(&marker, new_expiry);
@@ -603,6 +613,20 @@ UT_TEST(test_nonrenewal_keeps_invalidate_then_publish)
 		UT_ASSERT(!publication_observed.allowed);
 		UT_ASSERT_EQ(publication_observed.expiry_us, 0);
 		UT_ASSERT_EQ(cluster_write_fence_allowed(), allowed_after);
+		UT_ASSERT_EQ(cluster_write_fence_live_shortening(&publication_observed,
+														cluster_epoch_get_current()), leg == 7);
+		if (leg == 7) {
+			ClusterWriteFenceObservation revoked;
+
+			mono_us = new_expiry;
+			publication_observed.now_us = mono_us;
+			UT_ASSERT(!cluster_write_fence_live_shortening(&publication_observed, marker.fence_epoch));
+			cluster_write_fence_revoke_lease();
+			mono_us = 100;
+			cluster_write_fence_observe(&revoked);
+			UT_ASSERT_EQ(revoked.expiry_us, 0);
+			UT_ASSERT_EQ(revoked.shortened_lease_until_us, 0);
+		}
 	}
 }
 

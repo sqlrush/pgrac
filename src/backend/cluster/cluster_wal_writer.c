@@ -54,8 +54,8 @@ writer_select(ClusterWalWriterToken *work)
 	return cluster_wal_thread_current_v2_ref(&work->ref);
 }
 
-ClusterControlRootResult
-cluster_wal_writer_check(const ClusterWalWriterToken *work)
+static ClusterControlRootResult
+writer_check(const ClusterWalWriterToken *work, bool startup_observation)
 {
 	ClusterWriteFenceObservation fence;
 	ClusterWalWriterToken fresh = { 0 };
@@ -86,16 +86,25 @@ cluster_wal_writer_check(const ClusterWalWriterToken *work)
 	if (!fence.enforcing || !fence.attached || !fence.engaged || fence.self_fenced
 		|| fence.epoch_current == 0 || (fence.expiry_us != 0 && fence.now_us >= fence.expiry_us))
 		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
-	/* A healthy survivor's epoch can advance before QVOTEC republishes its
-	 * token (lease is zero during that publication). None of these observations
-	 * permits I/O/ACK. Defer to the native caller, which releases WALWriteLock
-	 * before waiting and starts a fresh exact attempt. Never adopt a new epoch
-	 * inside an already-running WAL write. */
-	if (fence.expiry_us == 0 || fence.epoch_current != work->epoch
-		|| fence.authorized_epoch != work->epoch || cluster_epoch_get_current() != work->epoch
-		|| cluster_reconfig_has_pending_prebump_stage())
+	/* Normal WAL writers release WALWriteLock before waiting for any change.
+	 * An initializer can only re-observe a positively identified live lease
+	 * shortening on its original owner, epoch and quorum. */
+	if (!startup_observation && fence.expiry_us == 0)
 		return CLUSTER_CONTROL_ROOT_RECONFIG_WAIT;
+	if (fence.epoch_current != work->epoch || fence.authorized_epoch != work->epoch
+		|| cluster_epoch_get_current() != work->epoch || cluster_reconfig_has_pending_prebump_stage())
+		return startup_observation ? CLUSTER_CONTROL_ROOT_STALE_TOKEN : CLUSTER_CONTROL_ROOT_RECONFIG_WAIT;
+	if (fence.expiry_us == 0)
+		return cluster_write_fence_live_shortening(&fence, work->epoch)
+				   && cluster_qvotec_read_quorum() != CLUSTER_QUORUM_ABSENT
+				   ? CLUSTER_CONTROL_ROOT_ADMISSION_PENDING : CLUSTER_CONTROL_ROOT_STALE_TOKEN;
 	return fence.allowed ? CLUSTER_CONTROL_ROOT_OK_PRIMARY : CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+}
+
+ClusterControlRootResult
+cluster_wal_writer_check(const ClusterWalWriterToken *work)
+{
+	return writer_check(work, false);
 }
 
 ClusterControlRootResult
@@ -344,7 +353,7 @@ cluster_wal_writer_startup_prepare(const ClusterControlRootIdentity *self,
 	memcpy(writer_startup.operation_uuid, op.operation_uuid, 16);
 	writer_startup.ref = work.ref;
 	writer_startup.valid = true;
-	result = cluster_wal_writer_check(&work);
+	result = writer_check(&work, true);
 	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 		memset(&writer_startup, 0, sizeof(writer_startup));
 	else
@@ -359,15 +368,27 @@ cluster_wal_writer_startup_binding_present(void)
 	return writer_startup.valid;
 }
 
+ClusterControlRootResult
+cluster_wal_writer_startup_status(const ClusterControlRootIdentity *self,
+								  const uint8 operation_uuid[16], XLogRecPtr first_segment)
+{
+	ClusterWalWriterToken work = { 0 };
+	ClusterControlRootResult result;
+
+	work.epoch = cluster_epoch_get_current();
+	if (self == NULL || operation_uuid == NULL || MyBackendType != B_STARTUP
+		|| !writer_select(&work) || work.startup_first_lsn != first_segment
+		|| memcmp(self, &work.ref.claim.identity, sizeof(*self)) != 0
+		|| memcmp(operation_uuid, writer_startup.operation_uuid, 16) != 0)
+		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+	result = writer_check(&work, true);
+	return result == CLUSTER_CONTROL_ROOT_IDENTITY_MISMATCH ? CLUSTER_CONTROL_ROOT_STALE_TOKEN : result;
+}
+
 bool
 cluster_wal_writer_startup_matches(const ClusterControlRootIdentity *self,
 								   const uint8 operation_uuid[16], XLogRecPtr first_segment)
 {
-	ClusterWalWriterToken work = { 0 };
-	work.epoch = cluster_epoch_get_current();
-	return self != NULL && operation_uuid != NULL && MyBackendType == B_STARTUP
-		   && writer_select(&work) && work.startup_first_lsn == first_segment
-		   && memcmp(self, &work.ref.claim.identity, sizeof(*self)) == 0
-		   && memcmp(operation_uuid, writer_startup.operation_uuid, 16) == 0
-		   && cluster_wal_writer_check(&work) == CLUSTER_CONTROL_ROOT_OK_PRIMARY;
+	return cluster_wal_writer_startup_status(self, operation_uuid, first_segment)
+		   == CLUSTER_CONTROL_ROOT_OK_PRIMARY;
 }

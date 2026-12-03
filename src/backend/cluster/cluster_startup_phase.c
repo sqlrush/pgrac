@@ -1032,13 +1032,17 @@ cluster_sample_recovery_binding(ClusterAuthorityBindingLocal *binding,
 	if (binding->state != CLUSTER_AUTHORITY_RECOVERY_READY)
 		return CLUSTER_FORMATION_WITNESS_CAPABILITY_UNAVAILABLE;
 	quorum = cluster_authority_quorum_current(binding);
-	failure = cluster_authority_binding_components_identity_failure(
-		binding, false, &formation);
-	if (quorum == CLUSTER_AUTHORITY_QUORUM_LOST
-		|| (failure != NULL && formation != CLUSTER_FORMATION_WITNESS_PUBLISHING
-			&& formation != CLUSTER_FORMATION_WITNESS_CACHE_EXPIRED)) {
+	if (quorum == CLUSTER_AUTHORITY_QUORUM_LOST) {
+		/* No component read can restore this generation's quorum. */
 		cluster_authority_clear_matching_internal(binding, "recovery_authority_stale", false,
-												  quorum == CLUSTER_AUTHORITY_QUORUM_LOST, deadline);
+												  true, deadline);
+		return CLUSTER_FORMATION_WITNESS_UNSTABLE;
+	}
+	failure = cluster_authority_binding_components_identity_failure(binding, false, &formation);
+	if (failure != NULL && formation != CLUSTER_FORMATION_WITNESS_PUBLISHING
+		&& formation != CLUSTER_FORMATION_WITNESS_CACHE_EXPIRED) {
+		cluster_authority_clear_matching_internal(binding, "recovery_authority_stale", false,
+												  false, deadline);
 		return CLUSTER_FORMATION_WITNESS_UNSTABLE;
 	}
 	if (cluster_current_phase() != CLUSTER_PHASE_3_RECOVERY || !cluster_lms_is_recovery_ready())
@@ -1053,6 +1057,28 @@ cluster_recovery_authority_is_current(void)
 	ClusterAuthorityBindingLocal binding;
 
 	return cluster_sample_recovery_binding(&binding, NULL) == CLUSTER_FORMATION_WITNESS_READY;
+}
+
+/* A selected writer that waited must still belong to the original quorum.
+ * This check neither renews a disk witness nor waits for a component lock. */
+bool
+cluster_authority_startup_quorum_current(TimestampTz deadline, bool *pending)
+{
+	ClusterAuthorityBindingLocal binding;
+	ClusterAuthorityQuorumState quorum;
+
+	*pending = false;
+	if (!cluster_shared_config || MyBackendType != B_STARTUP || !AmStartupProcess()
+		|| cluster_current_phase() != CLUSTER_PHASE_3_RECOVERY
+		|| !cluster_authority_binding_copy_internal(&binding, true, pending)
+		|| binding.state != CLUSTER_AUTHORITY_RECOVERY_READY)
+		return false;
+	quorum = cluster_authority_quorum_current(&binding);
+	if (quorum == CLUSTER_AUTHORITY_QUORUM_LOST)
+		cluster_authority_clear_matching_internal(&binding, "startup_checkpoint_quorum_lost",
+												  false, true, &deadline);
+	*pending = quorum == CLUSTER_AUTHORITY_QUORUM_PENDING;
+	return quorum == CLUSTER_AUTHORITY_QUORUM_CURRENT;
 }
 
 ClusterFormationWitnessResult
@@ -1133,12 +1159,13 @@ cluster_authority_publish_serving(bool *pending, const TimestampTz *deadline)
 {
 	ClusterAuthorityBindingLocal binding;
 	ClusterAuthorityQuorumState quorum;
-	bool identity_current;
+	bool identity_mismatch;
 	bool formation_pending;
 	bool join_pending;
 	bool joined;
 	ClusterFormationWitnessResult formation_result;
 	bool cssd_ready;
+	bool cssd_busy;
 	bool qvotec_ready;
 	bool in_quorum;
 	bool lms_ready;
@@ -1146,7 +1173,7 @@ cluster_authority_publish_serving(bool *pending, const TimestampTz *deadline)
 	uint64 self_incarnation;
 	uint64 admitted_incarnation;
 	uint64 lms_generation;
-	bool valid;
+	bool published = false;
 
 	*pending = false;
 	if (!cluster_authority_binding_copy_internal(&binding, true, pending)
@@ -1169,7 +1196,7 @@ cluster_authority_publish_serving(bool *pending, const TimestampTz *deadline)
 		}
 	}
 	/* Validate every generation component while service is still unpublished. */
-	cssd_ready = cluster_cssd_get_status() == CLUSTER_CSSD_READY;
+	cssd_ready = cluster_cssd_get_status_nowait(&cssd_busy) == CLUSTER_CSSD_READY;
 	qvotec_ready = cluster_qvotec_get_status() == CLUSTER_QVOTEC_READY;
 	self_incarnation = cluster_qvotec_get_self_incarnation();
 	admitted_incarnation = cluster_membership_get_last_admitted_incarnation(cluster_node_id);
@@ -1182,18 +1209,13 @@ cluster_authority_publish_serving(bool *pending, const TimestampTz *deadline)
 	joined = cluster_reconfig_sample_self_join(&join_pending);
 	quorum = cluster_authority_quorum_current(&binding);
 	in_quorum = quorum == CLUSTER_AUTHORITY_QUORUM_CURRENT;
-	identity_current = cssd_ready && qvotec_ready && self_incarnation == binding.boot_incarnation
-					   && admitted_incarnation == binding.boot_incarnation
-					   && lms_generation == binding.lms_generation && lms_ready && grd_current
-					   && (joined || join_pending);
-	if (identity_current && quorum != CLUSTER_AUTHORITY_QUORUM_LOST
-		&& (formation_pending || formation_result == CLUSTER_FORMATION_WITNESS_READY)
-		&& (formation_pending || join_pending || quorum == CLUSTER_AUTHORITY_QUORUM_PENDING)) {
-		*pending = true;
-		return false;
-	}
-	valid = identity_current && in_quorum && formation_result == CLUSTER_FORMATION_WITNESS_READY;
-	if (!valid) {
+	identity_mismatch = (!cssd_ready && !cssd_busy) || !qvotec_ready
+						|| self_incarnation != binding.boot_incarnation
+						|| admitted_incarnation != binding.boot_incarnation
+						|| lms_generation != binding.lms_generation || !lms_ready || !grd_current
+						|| (!joined && !join_pending);
+	if (identity_mismatch || quorum == CLUSTER_AUTHORITY_QUORUM_LOST
+		|| (!formation_pending && formation_result != CLUSTER_FORMATION_WITNESS_READY)) {
 		ereport(
 			LOG,
 			(errmsg("cluster phase 4: serving authority diagnostic"),
@@ -1208,6 +1230,10 @@ cluster_authority_publish_serving(bool *pending, const TimestampTz *deadline)
 					   grd_current)));
 		cluster_authority_clear_matching_internal(&binding, "publish_serving_stale", false,
 												  quorum == CLUSTER_AUTHORITY_QUORUM_LOST, deadline);
+		return false;
+	}
+	if (cssd_busy || formation_pending || join_pending || !in_quorum) {
+		*pending = true;
 		return false;
 	}
 	/* PGRAC: a contended final write requires a fresh complete accept pass. */
@@ -1228,13 +1254,13 @@ cluster_authority_publish_serving(bool *pending, const TimestampTz *deadline)
 			   == 0
 		&& memcmp(&cluster_phase_state->authority_formation, &binding.formation,
 				  sizeof(binding.formation))
-			   == 0)
+			   == 0) {
 		pg_atomic_write_u32(&cluster_phase_state->authority_readiness,
 							CLUSTER_AUTHORITY_SERVING_READY);
-	else
-		valid = false;
+		published = true;
+	}
 	LWLockRelease(&cluster_phase_state->lwlock);
-	return valid;
+	return published;
 }
 
 bool
@@ -2905,7 +2931,32 @@ cluster_phase4_wait_for_quorum(TimestampTz deadline, const char **detail, bool *
 {
 	TimestampTz next_report = 0;
 	for (;;) {
-		ClusterQuorumRead quorum = cluster_qvotec_read_quorum();
+		ClusterAuthorityBindingLocal binding;
+		ClusterQuorumRead quorum;
+		bool bound = false;
+
+		/* A majority refusal retires only the recovery identity present
+		 * before that observation. Phase 3 and a deferred, unbound join
+		 * still wait for their first majority. */
+		if (cluster_current_phase() == CLUSTER_PHASE_4_NORMAL
+			&& cluster_authority_readiness_get() == CLUSTER_AUTHORITY_RECOVERY_READY) {
+			bool busy;
+
+			bound = cluster_authority_binding_copy_internal(&binding, true, &busy)
+					&& binding.state == CLUSTER_AUTHORITY_RECOVERY_READY;
+			if (busy) {
+				if (cluster_phase_retry_before(deadline, 20000L))
+					continue;
+				*detail = "Could not obtain a stable recovery binding before the phase deadline.";
+				return false;
+			}
+		}
+		quorum = cluster_qvotec_read_quorum();
+		if (quorum == CLUSTER_QUORUM_ABSENT && bound) {
+			cluster_authority_clear_matching_internal(&binding, "phase4_entry_quorum_lost",
+													  false, true, &deadline);
+			return false;
+		}
 
 		if (quorum == CLUSTER_QUORUM_PUBLISHING && publication_wait != NULL)
 			*publication_wait = true;
