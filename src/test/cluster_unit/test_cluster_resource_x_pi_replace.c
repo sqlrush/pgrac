@@ -19,6 +19,8 @@
 #undef cluster_page_wal_ref_release_v1
 #include "cluster/cluster_page_online_plan.h"
 #include "access/xlogreader.h"
+#include "access/nbtree.h"
+#include "catalog/pg_control.h"
 #include "storage/checksum.h"
 
 /* On the parent, exercise its real refusal, not a missing-symbol stub. */
@@ -1323,9 +1325,26 @@ UT_TEST(test_resident_handoff_checks_layout_independently_of_disk_checksum)
 	}
 }
 
+static void
+seed_btree_hint_fpi(Page page, ClusterPageWalBindingV1 *binding)
+{
+	PageHeader h = (PageHeader)page;
+	IndexTupleData tuple = {0};
+
+	binding->rmid = RM_XLOG_ID;
+	binding->info = XLOG_FPI_FOR_HINT;
+	h->pd_special = BLCKSZ - MAXALIGN(sizeof(BTPageOpaqueData));
+	h->pd_upper = h->pd_special - MAXALIGN(sizeof(tuple));
+	h->pd_lower = SizeOfPageHeaderData + sizeof(ItemIdData);
+	BTPageGetOpaque(page)->btpo_flags = BTP_LEAF;
+	ItemIdSetNormal(&h->pd_linp[0], h->pd_upper, sizeof(tuple));
+	tuple.t_info = sizeof(tuple);
+	memcpy(page + h->pd_upper, &tuple, sizeof(tuple));
+}
+
 UT_TEST(test_equal_reader_requires_canonical_content_and_original_mutation)
 {
-	for (int fault = 0; fault < 4; fault++) {
+	for (int fault = 0; fault < 7; fault++) {
 		ReplaceFixture f;
 		ResourceXSourceDrainWork work;
 		ClusterPcmResourceXMasterState before;
@@ -1335,8 +1354,12 @@ UT_TEST(test_equal_reader_requires_canonical_content_and_original_mutation)
 		PGAlignedBlock copy;
 		ResourceXWireReject reject;
 		ResourceXApplyResult result;
+		bool ready;
 
-		if (!replace_start(&f, true)) { UT_ASSERT(false); return; }
+		pi_seed_page = fault >= 4 ? seed_btree_hint_fpi : NULL;
+		ready = replace_start(&f, true);
+		pi_seed_page = NULL;
+		if (!ready) { UT_ASSERT(false); return; }
 		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_forward_exact(&f.block, 2, 87, 61),
 					 RESOURCE_X_APPLY_APPLIED);
 		if (!replace_claim(&work)) { UT_ASSERT(false); replace_end(&f); return; }
@@ -1348,7 +1371,11 @@ UT_TEST(test_equal_reader_requires_canonical_content_and_original_mutation)
 			((PageHeader)copy.data)->pd_prune_xid++;
 		else if (fault == 1)
 			wal.record_crc++;
-		else if (fault == 3) {
+		else if (fault == 5)
+			copy.data[((PageHeader)copy.data)->pd_upper] ^= 1;
+		else if (fault == 6)
+			BTPageGetOpaque(copy.data)->btpo_next++;
+		else if (fault == 3 || fault == 4) {
 			PageHeader h = (PageHeader)copy.data;
 			UT_ASSERT(h->pd_lower < h->pd_upper);
 			copy.data[h->pd_lower] ^= 1;
@@ -1364,7 +1391,7 @@ UT_TEST(test_equal_reader_requires_canonical_content_and_original_mutation)
 		cluster_pcm_pi_trace_hook = NULL;
 		/* A new reader at equal version owns a fresh transport authorization. */
 		UT_ASSERT_EQ(pi_observed_outcomes[CLUSTER_PI_REPLAY], 0);
-		if (fault < 2) {
+		if (fault < 2 || fault >= 5) {
 			UT_ASSERT_EQ(result, RESOURCE_X_APPLY_RECOVERY_BLOCKED);
 			UT_ASSERT(memcmp(&before, f.old.source.m.state, sizeof(before)) == 0);
 			UT_ASSERT_EQ(cluster_pcm_pi_version_events().supersede_not_newer,
@@ -1429,6 +1456,7 @@ UT_TEST(test_equal_reader_keeps_pi_until_equal_durable_notice)
 	ResourceXSourceDrainWork work;
 	ClusterPcmResourceXMasterState before;
 	ResourceXApplyResult capture;
+	ClusterPcmLocalPiFloorV1 floor;
 	bool released;
 	int refs;
 
@@ -1456,8 +1484,15 @@ UT_TEST(test_equal_reader_keeps_pi_until_equal_durable_notice)
 	UT_ASSERT_EQ(replace_references, refs);
 	local_pi_covered = true;
 	pi_disk_token = f.old.last.version.mutation_token;
+	UT_ASSERT(cluster_pcm_local_pi_floor_v1(&f.old.first.source, &floor));
+	UT_ASSERT_EQ(floor.floor, f.old.first.record_start);
+	UT_ASSERT(floor.bounded > 0);
 	released = pi_retire(&f.old, false);
 	UT_ASSERT(released);
+	UT_ASSERT(cluster_pcm_local_pi_floor_v1(&f.old.first.source, &floor));
+	UT_ASSERT_EQ(floor.bounded, 0);
+	UT_ASSERT_EQ(floor.unbounded, 0);
+	UT_ASSERT_EQ(floor.floor, InvalidXLogRecPtr);
 	UT_ASSERT_EQ(f.old.source.m.state->pi_carrier.pi_refs, 0);
 	UT_ASSERT_EQ(f.old.source.m.state->pi_carrier.transport_refs, 1);
 	printf("# successive readers %d/%d authorities %llu/%llu, page and disk %llu, capture %d, released %d, pi_refs %u, transport_refs %u\n",

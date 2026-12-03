@@ -1600,6 +1600,7 @@ test_thread_window_product.o: $(top_srcdir)/src/backend/cluster/cluster_thread_r
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
 
 test_cluster_page_dependency: test_cluster_page_dependency.c unit_test.h \
+		$(top_srcdir)/src/include/cluster/cluster_page_image_compare.h \
 		$(CLUSTER_THREAD_RECOVERY_FABRIC_EXECUTE_O) test_thread_window_env.o \
 		test_thread_window_product.o \
 		$(top_srcdir)/src/include/storage/bufpage.h \
@@ -2605,6 +2606,12 @@ test_cluster_page_data test_cluster_pi_writeback test_cluster_sync_error test_cl
 test_cluster_page_data test_cluster_sync_error test_cluster_pi_drop_storage test_cluster_abort_writer: $(CLUSTER_KO_O)
 test_cluster_pi_writeback: test_cluster_pi_writeback_v2.inc $(CLUSTER_KO_O) $(CLUSTER_RESOURCE_X_NODE_WIRE_O) $(CLUSTER_RESOURCE_X_IDENTITY_O)
 test_cluster_pi_writeback: PI_WRITEBACK_CODEC_OBJS += $(CLUSTER_RESOURCE_X_NODE_WIRE_O) $(CLUSTER_RESOURCE_X_IDENTITY_O)
+test_cluster_pi_writeback: test_cluster_writeback_retained_sources.inc
+test_cluster_writeback_retained_sources.inc: $(top_srcdir)/src/backend/cluster/cluster_wal_retained_cut.c
+	awk '/^retained_complete_by\(/ { print "static void"; emit=1; n++ } \
+	     /^retained_(own_floors|sources)\(/ { print "static bool"; emit=1; n++ } \
+	     emit { print } emit && /^}/ { emit=0 } END { if (n != 3 || emit) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
 test_cluster_pi_writeback: test_cluster_pi_writeback.c test_cluster_page_data.c \
 		$(top_srcdir)/src/backend/cluster/cluster_pi_rebuild.c \
 		$(top_srcdir)/src/include/cluster/cluster_pi_rebuild.h \
@@ -5000,6 +5007,7 @@ check_r11_source_removal_census:
 # Standard PG targets
 # ----------
 clean distclean maintainer-clean:
+	rm -f test_cluster_writeback_retained_sources.inc test_cluster_writeback_retained_sources.inc.tmp
 	rm -f test_cluster_scn_finish.inc test_cluster_scn_finish.inc.tmp
 	rm -f test_cluster_relation_size.inc
 	rm -f test_cluster_pcm_master_receipt.inc test_cluster_pcm_master_receipt.inc.tmp
@@ -11715,6 +11723,7 @@ test_cluster_resource_x_pi_replace: RESOURCE_X_PCM_TEST_COMMON_LIB = $(CLUSTER_U
 test_cluster_resource_x_pi_replace: CLUSTER_VERSION_O += $(CLUSTER_PAGE_ONLINE_PLAN_O)
 test_cluster_resource_x_pi_replace: RESOURCE_X_PCM_TEST_O = test_cluster_pi_replace_pcm.o $(CLUSTER_PCM_OWN_O)
 test_cluster_pi_replace_pcm.o: $(top_srcdir)/src/backend/cluster/cluster_pcm_lock.c Makefile \
+		$(top_srcdir)/src/include/cluster/cluster_page_image_compare.h \
 		$(top_srcdir)/src/include/cluster/cluster_pcm_lock.h \
 		$(top_srcdir)/src/include/cluster/cluster_resource_x_node_wire.h \
 		$(top_srcdir)/src/include/cluster/cluster_page_online_plan.h

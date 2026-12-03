@@ -4,6 +4,7 @@
 
 #include "access/htup_details.h"
 #include "access/nbtree.h"
+#include "catalog/pg_control.h"
 #include "cluster/cluster_page_wal.h"
 
 /*
@@ -109,10 +110,16 @@ cluster_page_resident_images_equal_v1(const ClusterPageWalBindingV1 *image,
 									  const char page[BLCKSZ], const char retained[BLCKSZ])
 {
 	const Size start = offsetof(PageHeaderData, pd_flags);
+	const PageHeaderData *h = (const PageHeaderData *)retained;
+	uint8 op = image->info & ~XLR_INFO_MASK;
+	/* A resident generic FPI has no decoded block header. Require actual
+	 * slots; holder_has_slot_hole verifies their tuples and special space. */
+	bool slot_fpi = image->rmid == RM_XLOG_ID && (op == XLOG_FPI || op == XLOG_FPI_FOR_HINT)
+		&& h->pd_lower > SizeOfPageHeaderData;
 
 	return cluster_page_wal_image_layout_valid_v1(retained)
 		&& memcmp(page + start, retained + start, SizeOfPageHeaderData - start) == 0
-		&& holder_payload_difference(image, page, retained, false) == NULL;
+		&& holder_payload_difference(image, page, retained, slot_fpi) == NULL;
 }
 
 #endif

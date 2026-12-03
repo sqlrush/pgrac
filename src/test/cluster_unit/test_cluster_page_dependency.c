@@ -21,6 +21,7 @@
 #include "cluster/cluster_thread_recovery_authority.h"
 #include "cluster/cluster_thread_recovery_fabric.h"
 #include "cluster/cluster_wal_tail.h"
+#include "cluster/cluster_page_image_compare.h"
 #include "storage/bufpage.h"
 #include "unit_test.h"
 
@@ -1150,7 +1151,18 @@ check_holder_image(HolderPageKind kind, uint8 fpi_op)
 	}
 	holder.data[h->pd_lower + 3] ^= 0x39;
 	UT_ASSERT(HOLDER_COVERS(false) == slots);
+	UT_ASSERT(cluster_page_resident_images_equal_v1(&bindings[count - 1], holder.data,
+		target.canonical_page) == slots);
 	if (kind == HOLDER_BTREE && fpi_op != 0) {
+		ClusterPageWalBindingV1 other = bindings[count - 1];
+		PGAlignedBlock candidate, retained;
+
+		other.info = XLOG_CHECKPOINT_ONLINE;
+		UT_ASSERT(!cluster_page_resident_images_equal_v1(&other, holder.data, target.canonical_page));
+		memcpy(candidate.data, holder.data, BLCKSZ);
+		memcpy(retained.data, target.canonical_page, BLCKSZ);
+		((PageHeader)candidate.data)->pd_lower = ((PageHeader)retained.data)->pd_lower = SizeOfPageHeaderData;
+		UT_ASSERT(!cluster_page_resident_images_equal_v1(&bindings[count - 1], candidate.data, retained.data));
 		/* A reserved bit on the holder alone also precludes normalization. */
 		h->pd_flags ^= 0x1000;
 		UT_ASSERT(!HOLDER_COVERS(false));
@@ -1181,6 +1193,8 @@ check_holder_image(HolderPageKind kind, uint8 fpi_op)
 			if (positions[i] == BLCKSZ) continue; /* no special area on a plain heap */
 			holder.data[positions[i]] ^= 1;
 			UT_ASSERT(!HOLDER_COVERS(true));
+			UT_ASSERT(!cluster_page_resident_images_equal_v1(&bindings[count - 1],
+				holder.data, target.canonical_page));
 			if (i == 0) UT_ASSERT(reason && strcmp(reason, "page_header") == 0);
 			holder.data[positions[i]] ^= 1;
 		}

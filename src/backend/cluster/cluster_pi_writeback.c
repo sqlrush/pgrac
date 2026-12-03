@@ -1561,6 +1561,23 @@ cluster_pi_writeback_poll_v1(ClusterPiWritebackJobV1 *job)
 	return CLUSTER_CONTROL_ROOT_OK_PRIMARY;
 }
 
+/* poll has already verified the reply as an ordered subset of the request. */
+static bool
+wb_reply_contains_data(const ClusterPiWritebackJobV1 *job, const ClusterPiDataFactV1 *fact)
+{
+	if (job->version == 2) {
+		for (uint32 i = 0; i < job->accepted_v2.count; i++)
+			if (job->accepted_v2.facts[i].kind == CLUSTER_PI_WRITEBACK_DATA_V2
+				&& memcmp(fact, &job->accepted_v2.facts[i].proof.data, sizeof(*fact)) == 0)
+				return true;
+	} else if (job->version == 1) {
+		for (uint32 i = 0; i < job->accepted.count; i++)
+			if (memcmp(fact, &job->accepted.facts[i], sizeof(*fact)) == 0)
+				return true;
+	}
+	return false;
+}
+
 bool
 cluster_pi_writeback_ack_read_v1(const ClusterPiWritebackJobV1 *job, uint32 index,
 								 const ClusterPageDataReceiptV1 *receipt,
@@ -1568,7 +1585,7 @@ cluster_pi_writeback_ack_read_v1(const ClusterPiWritebackJobV1 *job, uint32 inde
 {
 	ClusterPiDataFactV1 fact;
 	ClusterWalWriterToken peer = { 0 };
-	bool found = false;
+
 	if (job == NULL || out == NULL || job->pid != getpid() || job->owner != CurrentResourceOwner
 		|| !wb_background() || !job->complete || job->stale
 		|| !cluster_page_data_pi_fact_v1(receipt, &fact) || !wb_master_fact_cut(&fact))
@@ -1580,29 +1597,16 @@ cluster_pi_writeback_ack_read_v1(const ClusterPiWritebackJobV1 *job, uint32 inde
 			|| !wb_job_current(job)
 			|| memcmp(&fact, &job->requested_v2.facts[index].proof.data, sizeof(fact)) != 0)
 			return false;
-		for (uint32 i = 0; i < job->accepted_v2.count; i++)
-			if (job->accepted_v2.facts[i].kind == CLUSTER_PI_WRITEBACK_DATA_V2
-				&& memcmp(&fact, &job->accepted_v2.facts[i].proof.data, sizeof(fact)) == 0) {
-				found = true;
-				break;
-			}
 		peer.ref = job->accepted_v2.peer;
 		peer.epoch = job->accepted_v2.epoch;
 	} else if (job->version == 1) {
 		if (index >= job->requested.count || !wb_reply_matches(&job->requested, &job->accepted)
 			|| memcmp(&fact, &job->requested.facts[index], sizeof(fact)) != 0)
 			return false;
-		for (uint32 i = 0; i < job->accepted.count; i++)
-			if (memcmp(&fact, &job->accepted.facts[i], sizeof(fact)) == 0) {
-				found = true;
-				break;
-			}
 		peer.ref = job->accepted.peer;
 		peer.epoch = job->accepted.epoch;
 	}
-	if (!found)
-		return false;
-	if (!cluster_pi_writeback_ack_current_v1(&fact, &peer))
+	if (!wb_reply_contains_data(job, &fact) || !cluster_pi_writeback_ack_current_v1(&fact, &peer))
 		return false;
 	*out = peer;
 	return true;
@@ -3142,10 +3146,17 @@ cluster_pi_writeback_checkpointer_tick_v1(void)
 			if (n >= RESOURCE_X_PROTOCOL_NODE_LIMIT
 				|| !cluster_page_data_pi_ack_import_v1(
 					wb_batch->physical_job, j, wb_batch->receipts[i], &wb_batch->acks[i][n])) {
+				ClusterPiDataFactV1 fact;
+
 				wb_batch->qualified[i] = false;
-				wb_rejected(CLUSTER_PI_WRITEBACK_REMOTE_ACK, &wb_batch->tags[i], node,
-							wb_batch->epoch,
-							wb_batch->local.claim.identity.origin_owner_incarnation);
+				/* An omitted ordinary page stays pending. The holder owns the
+				 * reason (including an older disk); count actual import failures here. */
+				if (n >= RESOURCE_X_PROTOCOL_NODE_LIMIT
+					|| !cluster_pi_ordinary_version_fork(wb_batch->tags[i].forkNum)
+					|| !cluster_page_data_pi_fact_v1(wb_batch->receipts[i], &fact)
+					|| wb_reply_contains_data(wb_batch->physical_job, &fact))
+					wb_rejected(CLUSTER_PI_WRITEBACK_REMOTE_ACK, &wb_batch->tags[i], node,
+								wb_batch->epoch, wb_batch->local.claim.identity.origin_owner_incarnation);
 				continue;
 			}
 			wb_batch->ack_count[i]++;
@@ -3203,7 +3214,7 @@ done:
 }
 
 /* A transport refusal or incomplete membership view is retryable. Only a
- * positively observed successor can finish the old, already processed reply. */
+ * change to the original epoch or incarnation can retire a processed reply. */
 static bool
 wb_lmon_retire_stale_reply(uint64 revision, const ClusterPiWritebackMessageV1 *v1,
 						  const ClusterPiWritebackMessageV2 *v2)
@@ -3223,8 +3234,8 @@ wb_lmon_retire_stale_reply(uint64 revision, const ClusterPiWritebackMessageV1 *v
 	for (uint32 i = 0; i < count; i++) {
 		const ClusterPiDataFactV1 *page = v1 ? &v1->facts[i] : wb_v2_page(&v2->facts[i]);
 		bool offer = v2 && v2->facts[i].kind == CLUSTER_PI_WRITEBACK_STRUCTURE_OFFER_V2;
-		int32 owner, successor;
-		uint64 old_boot, boot, self;
+		int32 owner;
+		uint64 old_boot, boot, self, peer_boot;
 
 		if (page == NULL)
 			return false;
@@ -3232,11 +3243,10 @@ wb_lmon_retire_stale_reply(uint64 revision, const ClusterPiWritebackMessageV1 *v
 		old_boot = offer ? v2->facts[i].proof.structural.ko.origin_boot : wb_master_boot(page);
 		boot = cluster_membership_get_last_admitted_incarnation(owner);
 		self = cluster_qvotec_get_self_incarnation();
-		successor = offer ? owner : cluster_gcs_lookup_master(*wb_tag(page));
+		peer_boot = cluster_membership_get_last_admitted_incarnation(peer->claim.identity.origin_node_id);
 		if (current == epoch && !(boot && boot != old_boot)
 			&& !(self && self != peer->claim.identity.origin_owner_incarnation)
-			&& !(successor >= 0 && successor != owner
-				 && cluster_membership_get_state(successor) == CLUSTER_MEMBER_MEMBER))
+			&& !(peer_boot && peer_boot != peer->claim.identity.origin_owner_incarnation))
 			continue;
 		if (!cluster_membership_cut_generation_current(generation)
 			|| cluster_epoch_get_current() != current || cluster_reconfig_has_pending_prebump_stage())
@@ -3257,10 +3267,10 @@ wb_lmon_retire_stale_reply(uint64 revision, const ClusterPiWritebackMessageV1 *v
 			if (retired < UINT64_MAX) retired++;
 			if (cluster_trace_tx_identity)
 				elog(LOG, "PI event=STALE_REPLY_RETIRED tag=%u/%u/%u/%d/%u revision=" UINT64_FORMAT
-					 " master=%d current_master=%d epoch=" UINT64_FORMAT " current_epoch=" UINT64_FORMAT
+					 " master=%d epoch=" UINT64_FORMAT " current_epoch=" UINT64_FORMAT
 					 " master_boot=" UINT64_FORMAT " observed_boot=" UINT64_FORMAT " count=" UINT64_FORMAT,
 					 tag->spcOid, tag->dbOid, tag->relNumber, tag->forkNum, tag->blockNum, revision,
-					 owner, successor, epoch, current, old_boot, boot, retired);
+					 owner, epoch, current, old_boot, boot, retired);
 			cluster_pcm_lock_resource_x_source_drain_content_released();
 		}
 		return removed;

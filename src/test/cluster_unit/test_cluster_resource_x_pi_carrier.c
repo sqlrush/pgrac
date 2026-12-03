@@ -20,6 +20,7 @@ typedef struct PiFixture {
 	ClusterPcmLocalPiSnapshotV1 local;
 } PiFixture;
 
+static void (*pi_seed_page)(Page page, ClusterPageWalBindingV1 *binding);
 static void (*pi_before_remote_forward)(const ResourceXDecodedFrame *forward);
 
 static bool
@@ -69,11 +70,6 @@ pi_start_target_service_connection(PiFixture *f, bool publish, int32 master, Pcm
 	cluster_enabled = cluster_shared_config = true;
 	cluster_page_wal_shmem_init();
 	local_pi_writer = f->last.source; local_pi_writer_ready = true;
-	if (!cluster_pcm_local_pi_record_first_v1(s->block.common.logical_assertion.resource,
-		&f->first, &f->last)
-		|| !cluster_pcm_local_pi_snapshot_v1(s->block.common.logical_assertion.resource, &f->local)) {
-		UT_ASSERT(false); return false;
-	}
 	s->prepared.tag = s->block.common.logical_assertion.resource;
 	s->prepared.generation = 901; s->prepared.reservation_token = 77;
 	s->prepared.flags = PCM_OWN_FLAG_REVOKING;
@@ -99,6 +95,13 @@ pi_start_target_service_connection(PiFixture *f, bool publish, int32 master, Pcm
 	if (coverage_space)
 		coverage_space_page(&f->last, 17, s->page.data);
 #endif
+	if (pi_seed_page)
+		pi_seed_page(s->page.data, &f->last);
+	if (!cluster_pcm_local_pi_record_first_v1(s->block.common.logical_assertion.resource,
+		&f->first, &f->last)
+		|| !cluster_pcm_local_pi_snapshot_v1(s->block.common.logical_assertion.resource, &f->local)) {
+		UT_ASSERT(false); return false;
+	}
 	/* A nonzero service identity uses the real original LMS work producer;
 	 * native publication and later settlement remain the same fixture. */
 	if (service_r4 != 0)
