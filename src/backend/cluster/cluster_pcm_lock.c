@@ -29469,6 +29469,33 @@ typedef struct ClusterPcmPiReplacement {
 	bool versioned;
 } ClusterPcmPiReplacement;
 
+/* Pair a refused successor with the original carrier's observed release.
+ * Only an armed, local benchmark capture decodes the existing holder witness. */
+static pg_noinline void
+pcm_rx_trace_carrier(const ClusterPcmResourceXMasterState *state,
+					 const ResourceXDecodedCommon *request, uint16 detail)
+{
+	ResourceXDecodedFrame witness;
+	ResourceXWireReject reject;
+	ResourceXTraceEvent event = {0};
+
+	if (!cluster_resource_x_wire_decode(RESOURCE_X_MSG_BLOCKED_TO_N,
+			state->holder_status.payload, state->holder_status.payload_bytes, &witness, &reject))
+		return;
+	event.kind = RESOURCE_X_TRACE_APPLY;
+	event.detail = detail;
+	event.assertion = witness.common.logical_assertion;
+	event.formation = witness.common.resource_formation;
+	event.master_session = witness.common.master_session_incarnation;
+	event.attempt = witness.common.assertion_sequence;
+	event.base_generation = witness.common.base_authority_generation;
+	event.value[0] = state->pi_carrier.binding_generation;
+	event.value[1] = state->pi_carrier.pi_revision;
+	event.value[2] = request->logical_assertion.requester_node;
+	event.value[3] = request->assertion_sequence;
+	cluster_pcm_lock_resource_x_trace_note(&event);
+}
+
 static ResourceXApplyResult
 pcm_resource_x_acquire_s_source_prepare_internal(const ResourceXDecodedFrame *block,
 	int32 master, int32 buffer_id, const ClusterPcmOwnSnapshot *prepared, const char page_bytes[BLCKSZ],
@@ -29521,6 +29548,8 @@ pcm_resource_x_acquire_s_source_prepare_internal(const ResourceXDecodedFrame *bl
 	had_pi = state->pi_carrier.pi_refs != 0;
 	if (!state->pi_carrier.pi_refs && state->pi_carrier.transport_refs
 		&& !pcm_resource_x_s_source_block_matches(state, &canonical)) {
+		if (pg_atomic_read_u64(&ClusterPcm->trace_active_epoch) != 0)
+			pcm_rx_trace_carrier(state, &canonical.common, RESOURCE_X_DELIVERY_TRACE_CARRIER_BUSY);
 		result = RESOURCE_X_APPLY_LOCAL_WAIT; goto done;
 	}
 	if (state->pi_carrier.pi_refs && !pcm_resource_x_s_source_block_matches(state, &canonical)) {
@@ -29549,6 +29578,8 @@ pcm_resource_x_acquire_s_source_prepare_internal(const ResourceXDecodedFrame *bl
 				&& (prepared->generation < state->pi_carrier.completed.generation
 					|| (state->pi_carrier.completed.pcm_state == PCM_STATE_N
 						&& prepared->generation == state->pi_carrier.completed.generation)))) {
+			if (state->pi_carrier.transport_refs && pg_atomic_read_u64(&ClusterPcm->trace_active_epoch) != 0)
+				pcm_rx_trace_carrier(state, &canonical.common, RESOURCE_X_DELIVERY_TRACE_CARRIER_BUSY);
 			result = RESOURCE_X_APPLY_LOCAL_WAIT; goto done;
 		}
 		if (replacement != NULL && replacement->versioned && image.kind == RESOURCE_X_WIRE_IMAGE_ENVELOPE) {
@@ -31276,6 +31307,8 @@ cluster_pcm_lock_resource_x_acquire_read_source_settlement_exact(
 		}
 	}
 	state->pi_carrier.returned_s_conversion = 0;
+	if (state->pi_carrier.transport_refs && pg_atomic_read_u64(&ClusterPcm->trace_active_epoch) != 0)
+		pcm_rx_trace_carrier(state, &request.common, RESOURCE_X_DELIVERY_TRACE_CARRIER_RELEASE);
 	state->pi_carrier.transport_refs = 0;
 	if (!state->pi_carrier.pi_refs)
 		pcm_resource_x_read_source_pair_clear(state);

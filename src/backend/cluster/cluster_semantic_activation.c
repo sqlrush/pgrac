@@ -1286,10 +1286,16 @@ semantic_activation_ack_terminal_identity_failure(const ClusterSemanticActivatio
 	if (cluster_epoch_get_current() != image->transition_epoch)
 		return "current_epoch";
 	if (cluster_reconfig_lmon_snapshot_admitted_membership(&lo, &hi, &epoch)) {
-		if (lo != image->expected_members_lo || hi != image->expected_members_hi)
-			return "snapshot_members";
-		if (epoch != image->transition_epoch)
-			return "snapshot_epoch";
+		if (lo != image->expected_members_lo || hi != image->expected_members_hi
+			|| epoch != image->transition_epoch) {
+			if (cluster_trace_tx_identity)
+				elog(LOG, "semantic terminal membership contradiction members=" UINT64_FORMAT "/" UINT64_FORMAT
+					 " expected=" UINT64_FORMAT "/" UINT64_FORMAT " epoch=" UINT64_FORMAT
+					 " expected_epoch=" UINT64_FORMAT, lo, hi, image->expected_members_lo,
+					 image->expected_members_hi, epoch, image->transition_epoch);
+			return lo != image->expected_members_lo || hi != image->expected_members_hi
+				? "snapshot_members" : "snapshot_epoch";
+		}
 	}
 
 	for (int node = 0; node < CLUSTER_MAX_NODES; node++) {

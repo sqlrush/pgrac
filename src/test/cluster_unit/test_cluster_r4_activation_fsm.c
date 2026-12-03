@@ -10799,6 +10799,14 @@ UT_TEST(test_terminal_identity_first_refusal_identifies_member)
 	ut_a148_stop_identity(&open, root, 0);
 	UT_ASSERT(semantic_activation_ack_terminal_identity_failure(SemanticActivationAckTable, &peer)
 			  == NULL);
+	test_membership_snapshot_epoch++;
+	reason = semantic_activation_ack_terminal_identity_failure(SemanticActivationAckTable, &peer);
+	UT_ASSERT(reason != NULL && strcmp(reason, "snapshot_epoch") == 0);
+	test_membership_snapshot_lo ^= UINT64_C(4);
+	reason = semantic_activation_ack_terminal_identity_failure(SemanticActivationAckTable, &peer);
+	UT_ASSERT(reason != NULL && strcmp(reason, "snapshot_members") == 0);
+	test_membership_snapshot_lo ^= UINT64_C(4);
+	test_membership_snapshot_epoch--;
 	test_remote_admitted_incarnations[3]++;
 	reason = semantic_activation_ack_terminal_identity_failure(SemanticActivationAckTable, &peer);
 	UT_ASSERT(reason != NULL && strcmp(reason, "admitted_incarnation") == 0);

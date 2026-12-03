@@ -80,6 +80,7 @@
 #include "cluster/cluster_semantic_activation.h"
 #include "cluster/cluster_membership.h" /* v1.0.4 — cluster_membership_is_member (P1-2 INV-J8) */
 #include "cluster/cluster_shmem.h"
+#include "cluster/cluster_sf_dep.h"
 #include "cluster/cluster_startup_phase.h"
 #include "cluster/cluster_storage_quorum.h"
 #include "cluster/cluster_terminal_ref_census.h"
@@ -3798,9 +3799,11 @@ cl_normal_stop_wait_snapshot(char *out, Size out_size)
 }
 
 static void
-cl_normal_stop_trace_closure_proofs(void)
+cl_normal_stop_trace_closure_proofs(const char *reason)
 {
-	uint32 maps[9];
+	ClusterSfPeerCap control[CLUSTER_MAX_NODES];
+	bool control_sample, control_busy;
+	uint32 maps[9], transport_drained;
 	uint64 epoch, request[CLUSTER_PHASE1_FULL_STOP_MEMBER_COUNT];
 	uint64 release[CLUSTER_PHASE1_FULL_STOP_MEMBER_COUNT];
 	uint64 incarnation[CLUSTER_PHASE1_FULL_STOP_MEMBER_COUNT];
@@ -3816,22 +3819,26 @@ cl_normal_stop_trace_closure_proofs(void)
 	maps[6] = cl_state->phase1_release_receipt_seen[0];
 	maps[7] = cl_state->phase1_post_stopped_reply_sent[0];
 	maps[8] = cl_state->phase1_post_stopped_reply_pending[0];
+	transport_drained = pg_atomic_read_u32(&cl_state->phase1_release_transport_drained);
 	for (int node = 0; node < CLUSTER_PHASE1_FULL_STOP_MEMBER_COUNT; node++) {
 		request[node] = cl_normal_stop->peer_request_nonce[node];
 		release[node] = cl_state->phase1_release_request_nonce[node];
 		incarnation[node] = cl_normal_stop->member_incarnations[node];
 	}
 	LWLockRelease(&cl_state->lock);
+	control_sample = cluster_sf_peer_capability_table_try_snapshot(control, CLUSTER_MAX_NODES, &control_busy);
 	elog(LOG,
-		 "semantic stop first_pending epoch=" UINT64_FORMAT
+		 "semantic stop closure reason=%s epoch=" UINT64_FORMAT
 		 " ack=%x requests_sent/seen=%x/%x replies_sent/seen=%x/%x receipts_sent/seen=%x/%x"
-		 " stopped_reply_sent/pending=%x/%x",
-		 epoch, maps[0], maps[1], maps[2], maps[3], maps[4], maps[5], maps[6], maps[7], maps[8]);
+		 " stopped_reply_sent/pending=%x/%x transport_drained=%u",
+		 reason, epoch, maps[0], maps[1], maps[2], maps[3], maps[4], maps[5], maps[6], maps[7], maps[8], transport_drained);
 	for (int node = 0; node < CLUSTER_PHASE1_FULL_STOP_MEMBER_COUNT; node++)
 		elog(LOG,
-			 "semantic stop first_pending peer=%d incarnation=" UINT64_FORMAT
-			 " predecessor_nonce=" UINT64_FORMAT " release_nonce=" UINT64_FORMAT,
-			 node, incarnation[node], request[node], release[node]);
+			 "semantic stop closure peer=%d incarnation=" UINT64_FORMAT
+			 " predecessor_nonce=" UINT64_FORMAT " release_nonce=" UINT64_FORMAT
+			 " control_sample=%d control_busy=%d control_valid=%d control_generation=%u",
+			 node, incarnation[node], request[node], release[node], control_sample, control_busy,
+			 control_sample && control[node].valid, control_sample ? control[node].generation : 0);
 }
 
 /* Wait on the original checkpointer latch and the attempt's existing absolute
@@ -3846,7 +3853,8 @@ cl_normal_stop_checkpoint_run(ClusterPhase1FullStopPlan *plan,
 	ClNormalStopCheckpointProgress progress = { 0 };
 	unsigned step = after_checkpoint ? 1 : 0;
 	uint32 expected = cl_normal_stop_config_service_mask();
-	bool semantic_pending_reported = false;
+	const char *last_closure_reason = NULL;
+	uint64 last_closure_us = 0;
 	uint64 last_diagnostic_us = 0;
 	progress.after_checkpoint = after_checkpoint;
 	if (observation == NULL)
@@ -3908,11 +3916,15 @@ cl_normal_stop_checkpoint_run(ClusterPhase1FullStopPlan *plan,
 		if (result != CLUSTER_NORMAL_STOP_READY) {
 			char snapshot[256];
 			uint64 diagnostic_now = cluster_storage_quorum_now_us();
-			if (cluster_trace_tx_identity && !semantic_pending_reported
-				&& observation->reason != NULL
-				&& strcmp(observation->reason, "SEMANTIC_STOP_OBSERVATION_PENDING") == 0) {
-				semantic_pending_reported = true;
-				cl_normal_stop_trace_closure_proofs();
+			if (cluster_trace_tx_identity && step == 2 && observation->reason != NULL
+				&& (last_closure_reason == NULL
+					|| strcmp(last_closure_reason, observation->reason) != 0
+					|| result == CLUSTER_NORMAL_STOP_INVALID
+					|| (diagnostic_now >= last_closure_us
+						&& diagnostic_now - last_closure_us >= UINT64_C(1000000)))) {
+				cl_normal_stop_trace_closure_proofs(observation->reason);
+				last_closure_reason = observation->reason;
+				last_closure_us = diagnostic_now;
 			}
 			/* Passive on the existing wake path: no new timer or retry. */
 			if ((result == CLUSTER_NORMAL_STOP_INVALID

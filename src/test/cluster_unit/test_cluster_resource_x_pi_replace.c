@@ -634,12 +634,37 @@ UT_TEST(test_cancel_after_new_ref_reservation_releases_only_temporary_owner)
 UT_TEST(test_unsettled_old_transport_keeps_original_capacity)
 {
 	ReplaceFixture f; ClusterPcmResourceXMasterState before; int refs;
+	ResourceXTraceEvent rows[32];
+	const ResourceXTraceEvent *blocked = NULL, *released = NULL;
+	uint32 count;
 	if (!replace_start_phase(&f, 0)) { UT_ASSERT(false); return; }
+	UT_ASSERT(cluster_pcm_lock_resource_x_trace_begin(&f.block.common.logical_assertion.resource, 1));
 	before = *f.old.source.m.state; refs = replace_references;
 	UT_ASSERT_EQ(replace_prepare(&f), RESOURCE_X_APPLY_LOCAL_WAIT);
 	UT_ASSERT(memcmp(&before, f.old.source.m.state, sizeof(before)) == 0);
 	UT_ASSERT_EQ(replace_references, refs);
 	UT_ASSERT_EQ(clean_receive(&f.request), RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT(cluster_pcm_lock_resource_x_trace_seal(1));
+	count = cluster_pcm_lock_resource_x_trace_read(1, 0, rows, lengthof(rows));
+	for (uint32 i = 0; i < count; i++) {
+		if (rows[i].kind == RESOURCE_X_TRACE_APPLY && rows[i].detail == RESOURCE_X_DELIVERY_TRACE_CARRIER_BUSY)
+			blocked = &rows[i];
+		if (rows[i].kind == RESOURCE_X_TRACE_APPLY && rows[i].detail == RESOURCE_X_DELIVERY_TRACE_CARRIER_RELEASE)
+			released = &rows[i];
+	}
+	UT_ASSERT(blocked && released);
+	if (blocked && released) {
+		UT_ASSERT(blocked < released && resource_x_assertion_equal(&blocked->assertion, &released->assertion));
+		UT_ASSERT_EQ(blocked->formation, released->formation);
+		UT_ASSERT_EQ(blocked->master_session, released->master_session);
+		UT_ASSERT_EQ(blocked->attempt, released->attempt);
+		UT_ASSERT_EQ(blocked->base_generation, released->base_generation);
+		UT_ASSERT_EQ(blocked->value[0], released->value[0]);
+		UT_ASSERT_EQ(blocked->value[1], released->value[1]);
+		UT_ASSERT_EQ(blocked->value[2], f.block.common.logical_assertion.requester_node);
+		UT_ASSERT_EQ(blocked->value[3], f.block.common.assertion_sequence);
+	}
+	UT_ASSERT(cluster_pcm_lock_resource_x_trace_release(1));
 	clean_send(&f.old.source.m.state->holder_status_intent.slot);
 	UT_ASSERT_EQ(replace_prepare(&f), RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT_EQ(replace_references, refs);

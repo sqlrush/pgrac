@@ -46,6 +46,17 @@ UT_DEFINE_GLOBALS();
 bool cluster_trace_cleanup;
 bool cluster_trace_normal_stop;
 static unsigned stop_trace_records, stop_trace_ko_calls;
+static bool release_cut_logged, control_cut_logged;
+
+bool
+cluster_sf_peer_capability_table_try_snapshot(ClusterSfPeerCap *out, uint32 capacity, bool *busy)
+{
+	Assert(capacity == CLUSTER_MAX_NODES);
+	MemSet(out, 0, capacity * sizeof(*out));
+	*busy = false;
+	out[1].generation = 19;
+	return true;
+}
 static char stop_trace_detail[1024];
 
 void
@@ -1234,8 +1245,20 @@ errmsg(const char *format pg_attribute_unused(), ...)
 	return 0;
 }
 int
-errmsg_internal(const char *format pg_attribute_unused(), ...)
+errmsg_internal(const char *format, ...)
 {
+	if (strstr(format, "semantic stop closure ") != NULL) {
+		char line[512];
+		va_list args;
+		va_start(args, format);
+		vsnprintf(line, sizeof(line), format, args);
+		va_end(args);
+		if (strstr(line, "reason=NORMAL_STOP_DURABLE_CLOSE_AWAIT_RELEASE ")
+			&& strstr(line, "receipts_sent/seen=0/0 "))
+			release_cut_logged = true;
+		if (strstr(line, "closure peer=1 ") && strstr(line, "control_valid=0 control_generation=19"))
+			control_cut_logged = true;
+	}
 	return 0;
 }
 int
@@ -6380,8 +6403,12 @@ UT_TEST(test_pre2_actual_closed_waits_for_release_then_drains_publication_once)
 	UT_ASSERT(pre2_declared_to_post_messages(15, 2, 15, &plan));
 	durable_close_all = false;
 	durable_close_calls = identity_pre2_checkpoint_reads = 0;
+	control_cut_logged = release_cut_logged = false;
+	cluster_trace_normal_stop = cluster_trace_tx_identity = true;
 	start_checkpoint_wait(checkpoint_closed_release_wait);
 	UT_ASSERT(complete_after_checkpoint(&plan, NULL));
+	cluster_trace_normal_stop = cluster_trace_tx_identity = false;
+	UT_ASSERT(release_cut_logged && control_cut_logged);
 	checkpoint_wait_action = NULL;
 	UT_ASSERT_EQ(durable_close_calls, 2);
 	UT_ASSERT_EQ(identity_pre2_checkpoint_reads, 1);
