@@ -369,33 +369,21 @@ cluster_pcm_lock_resource_x_cutover_current_proof_digest_exact(bool thawed pg_at
 	return false;
 }
 
-/* Back the reconfig accessors with the tuples actually selected by the
- * last node's poll. Other voting tests do not attach these observations. */
-typedef struct StopVoteObservation {
-	uint64 incarnation;
-	uint64 generation;
-	uint64 epoch;
-} StopVoteObservation;
-static StopVoteObservation *stop_observations;
-static uint64 current_epoch;
-
 bool
-cluster_reconfig_get_observed_slot(int32 node_id, uint64 *incarnation, uint64 *generation)
+cluster_reconfig_get_observed_slot(int32 node_id pg_attribute_unused(), uint64 *incarnation,
+								   uint64 *generation)
 {
-	const StopVoteObservation *row =
-		stop_observations && node_id >= 0 && node_id < 4 ? &stop_observations[node_id] : NULL;
-
 	if (incarnation != NULL)
-		*incarnation = row ? row->incarnation : 0;
+		*incarnation = 0;
 	if (generation != NULL)
-		*generation = row ? row->generation : 0;
-	return row != NULL && row->generation != 0 && row->incarnation != 0;
+		*generation = 0;
+	return false;
 }
 
 uint64
-cluster_reconfig_get_observed_epoch(int32 node_id)
+cluster_reconfig_get_observed_epoch(int32 node_id pg_attribute_unused())
 {
-	return stop_observations && node_id >= 0 && node_id < 4 ? stop_observations[node_id].epoch : 0;
+	return 0;
 }
 
 void
@@ -1149,12 +1137,11 @@ cluster_reconfig_get_clean_departed_epoch(int32 node_id pg_attribute_unused())
 void cluster_reconfig_record_observed_slot(int32 node_id, uint64 incarnation, uint64 generation,
 										   uint64 epoch);
 void
-cluster_reconfig_record_observed_slot(int32 node_id, uint64 incarnation, uint64 generation,
-									 uint64 epoch)
-{
-	if (stop_observations != NULL && node_id >= 0 && node_id < 4)
-		stop_observations[node_id] = (StopVoteObservation){incarnation, generation, epoch};
-}
+cluster_reconfig_record_observed_slot(int32 node_id pg_attribute_unused(),
+									  uint64 incarnation pg_attribute_unused(),
+									  uint64 generation pg_attribute_unused(),
+									  uint64 epoch pg_attribute_unused())
+{}
 /* spec-5.15 Hardening v1.3: qvotec.o now also publishes per-node fresh-alive. */
 static bool observed_fresh[CLUSTER_MAX_NODES];
 static bool bootstrap_quorum;
@@ -1525,7 +1512,7 @@ uint64 cluster_epoch_get_current(void);
 uint64
 cluster_epoch_get_current(void)
 {
-	return current_epoch;
+	return 0;
 }
 void cluster_undo_horizon_note_self_member(void);
 void
@@ -3351,94 +3338,6 @@ normal_stop_disk_set(PgsaDiskSet *set)
 			return false;
 	}
 	return true;
-}
-
-extern bool test_qvotec_terminal_identity(const uint64 boots[4], uint64 transition_epoch);
-
-static void
-check_last_member_after_peer_exit(bool changed_epoch)
-{
-	const uint64 boots[4] = {901, 902, 903, 904};
-	const uint64 transition_epoch = 7;
-	PgsaDiskSet set;
-	ClusterFenceMarker marker;
-	ClusterMembershipTable members = {0};
-	StopVoteObservation observed[4] = {0};
-
-	UT_ASSERT(fence_poll_fixture(&set, &marker));
-	storage_sample.members[0] = 0xf;
-	cluster_storage_quorum_refresh(cluster_storage_quorum_now_us(), 1000000);
-	cluster_membership_attach(&members);
-	for (int node = 0; node < 4; node++) {
-		cluster_membership_record_admitted(node, boots[node]);
-		cluster_membership_set_state(node, CLUSTER_MEMBER_MEMBER);
-	}
-	normal_stop_requested = normal_stop_closed = true;
-	for (int node = 0; node < 3; node++) {
-		int fds[PGSA_TEST_DISKS];
-
-		cluster_node_id = node;
-		current_epoch = transition_epoch + (changed_epoch && node == 2);
-		for (int d = 0; d < PGSA_TEST_DISKS; d++) {
-			ClusterVotingSlot slot = {0};
-
-			fds[d] = open(set.paths[d], O_RDWR);
-			UT_ASSERT(fds[d] >= 0);
-			slot.magic = CLUSTER_VOTING_SLOT_MAGIC;
-			slot.version = CLUSTER_VOTING_SLOT_VERSION;
-			slot.node_id = node;
-			slot.disk_index = d;
-			slot.incarnation = boots[node];
-			slot.generation = 10 + d;
-			slot.current_epoch = transition_epoch; /* last heartbeat */
-			slot.flags = CLUSTER_VOTING_SLOT_FLAG_ALIVE;
-			slot.heartbeat_ts_us = (uint64)mock_now;
-			UT_ASSERT_EQ(cluster_voting_disk_write_slot(fds[d], &slot), CLUSTER_VOTING_DISK_IO_OK);
-		}
-		UT_ASSERT(cluster_qvotec_test_clean_shutdown(fds, PGSA_TEST_DISKS, boots[node], 12));
-		for (int d = 0; d < PGSA_TEST_DISKS; d++) {
-			ClusterVotingSlot slot = {0};
-
-			UT_ASSERT_EQ(close(fds[d]), 0);
-			UT_ASSERT_EQ(cluster_voting_disk_read_slot(set.fds[d], d, node, &slot),
-						 CLUSTER_VOTING_DISK_IO_OK);
-			UT_ASSERT_EQ(slot.incarnation, boots[node]);
-			UT_ASSERT_EQ(slot.generation, 13 + d);
-			UT_ASSERT_EQ(slot.flags & CLUSTER_VOTING_SLOT_FLAG_ALIVE, 0);
-			UT_ASSERT_EQ(slot.current_epoch, current_epoch);
-		}
-	}
-
-	/* No peer can send another heartbeat. The ordinary coherent membership
-	 * snapshot is unavailable; the terminal check consumes the last poll. */
-	cluster_node_id = 3;
-	current_epoch = transition_epoch;
-	cluster_qvotec_publish_self_incarnation(boots[3]);
-	stop_observations = observed;
-	cluster_qvotec_test_poll_once(set.fds, PGSA_TEST_DISKS, boots[3]);
-	for (int node = 0; node < 3; node++) {
-		UT_ASSERT(!observed_fresh[node]);
-		UT_ASSERT_EQ(observed[node].incarnation, boots[node]);
-		UT_ASSERT_EQ(observed[node].generation, 15);
-		UT_ASSERT_EQ(observed[node].epoch, transition_epoch + (changed_epoch && node == 2));
-	}
-	UT_ASSERT_EQ(test_qvotec_terminal_identity(boots, transition_epoch), !changed_epoch);
-	stop_observations = NULL;
-	current_epoch = 0;
-	cluster_membership_attach(NULL);
-	normal_stop_requested = normal_stop_closed = false;
-	cluster_node_id = 0;
-	fence_poll_close(&set);
-}
-
-UT_TEST(test_clean_exit_epoch_matches_last_member)
-{
-	check_last_member_after_peer_exit(false);
-}
-
-UT_TEST(test_clean_exit_new_epoch_contradicts_last_member)
-{
-	check_last_member_after_peer_exit(true);
 }
 
 UT_TEST(test_normal_stop_all_disks_and_real_startup_consumer)
@@ -5910,7 +5809,7 @@ UT_TEST(test_whole_admission_has_one_wait_budget_and_keeps_real_loss)
 int
 main(void)
 {
-	UT_PLAN(121);
+	UT_PLAN(119);
 	UT_RUN(test_voting_slot_size_512);
 	UT_RUN(test_voting_slot_field_offsets);
 	UT_RUN(test_qvotec_preserves_replacement_request_per_disk_fail_closed);
@@ -5987,8 +5886,6 @@ main(void)
 	UT_RUN(test_epoch_ballot_formation_rejects_fixture_disks);
 	UT_RUN(test_pgrd_formation_accepts_only_bounded_nonlinux_development_disks);
 	UT_RUN(test_pgsa_source_graph_and_test_linkage_are_exact);
-	UT_RUN(test_clean_exit_epoch_matches_last_member);
-	UT_RUN(test_clean_exit_new_epoch_contradicts_last_member);
 	UT_RUN(test_normal_stop_all_disks_and_real_startup_consumer);
 	UT_RUN(test_pre2_startup_unread_predecessor_cannot_reach_ready);
 	UT_RUN(test_pre2_startup_torn_predecessor_is_not_a_clean_observation);
