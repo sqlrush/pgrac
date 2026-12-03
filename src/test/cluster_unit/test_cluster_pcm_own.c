@@ -9350,7 +9350,11 @@ UT_TEST(test_bufmgr_d5a_commitlocked_uses_locked_commit_and_saved_tag_release)
 			"cluster_pcm_own_eviction_capture_locked", "cluster_pcm_own_eviction_commit_locked",
 			"eviction_result != CLUSTER_PCM_OWN_OK", "InvalidateBufferCommitTailLocked" };
 	static const char *const tail_contract[]
-		= { "ClearBufferTag", "UnlockBufHdr", "cluster_pcm_lock_release_saved_tag_for_eviction" };
+		= { "InvalidateBufferUnmapLocked(buf, oldTag, oldHash, oldPartitionLock, buf_state)",
+			"cluster_pcm_lock_release_saved_tag_for_eviction(", "*oldTag,", "StrategyFreeBuffer(buf)" };
+	static const char *const unmap_contract[]
+		= { "ClearBufferTag(&buf->tag)", "UnlockBufHdr", "BufTableDelete(oldTag, oldHash)",
+			"LWLockRelease(oldPartitionLock)" };
 	char *source = read_bufmgr_source();
 
 	/* Descriptor reuse is a single header-authority commit.  A live token,
@@ -9362,6 +9366,9 @@ UT_TEST(test_bufmgr_d5a_commitlocked_uses_locked_commit_and_saved_tag_release)
 	assert_ordered_in_function(source, "\nInvalidateBufferCommitLocked(",
 							   "\n/*\n * InvalidateBufferCommitTailLocked", commit_contract,
 							   lengthof(commit_contract));
+	assert_ordered_in_function(source, "\nInvalidateBufferUnmapLocked(",
+							   "\nInvalidateBufferCommitTailLocked(", unmap_contract,
+							   lengthof(unmap_contract));
 	assert_ordered_in_function(source, "\nInvalidateBufferCommitTailLocked(",
 							   "\n/*\n * InvalidateBufferTry", tail_contract,
 							   lengthof(tail_contract));

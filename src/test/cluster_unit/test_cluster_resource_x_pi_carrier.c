@@ -1122,26 +1122,39 @@ pi_reacquired_holder(PiFixture *f, const ClusterPcmOwnSnapshot *quiet, PcmState 
 	prepared.reservation_token += 2; prepared.generation++;
 	prepared.pcm_state = reacquired; prepared.buffer_type = source ? BUF_TYPE_XCUR : BUF_TYPE_SCUR;
 	if (!source) {
-		ClusterPageWalBindingV1 wrong_wal = f->last;
 		ResourceXSourceDrainWork wrong_connection = work;
+		ClusterPcmOwnSnapshot wrong_mapping = prepared;
+		ClusterPageWalBindingV1 resident_wal = f->last;
 
-		wrong_wal.record_end++;
-		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(&work, 7, &prepared,
-			s->page.data, &wrong_wal, 83, 61), RESOURCE_X_APPLY_LOCAL_WAIT);
 		wrong_connection.authenticated_connection_generation++;
 		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(&wrong_connection, 7, &prepared,
 			s->page.data, &f->last, 83, 61), RESOURCE_X_APPLY_STALE);
+		wrong_mapping.tag.blockNum++;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(&work, 7, &wrong_mapping,
+			s->page.data, &f->last, 83, 61), RESOURCE_X_APPLY_INVALID);
+		UT_ASSERT_EQ(s->m.state->holder_image.valid, RESOURCE_X_HOLDER_LOCAL_PI);
+		UT_ASSERT(memcmp(&prior, &s->m.state->pi_carrier, sizeof(prior)) == 0);
+		/* A non-source witness retains the old body and both WAL owners.
+		 * It does not send (or adopt) this resident page's WAL or bytes. */
+		resident_wal.record_end++;
+		PageXLogRecPtrSet(((PageHeader) wrong.data)->pd_lsn, resident_wal.record_end);
+		wrong.data[BLCKSZ - 1] ^= 1;
+		UT_ASSERT(cluster_page_wal_binding_matches_v1(&resident_wal, BufTagGetRelFileLocator(&prepared.tag),
+			prepared.tag.forkNum, prepared.tag.blockNum, wrong.data));
+		result = cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(&work, 7, &prepared,
+			wrong.data, &resident_wal, 83, 61);
+	} else {
+		wrong.data[BLCKSZ - 1] ^= 1;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_covered_capture_exact(&work, 7, &prepared,
+			wrong.data, &f->last, 83, 61, NULL, &needs_plan, NULL), RESOURCE_X_APPLY_LOCAL_WAIT);
+		UT_ASSERT_EQ(s->m.state->holder_image.valid, RESOURCE_X_HOLDER_LOCAL_PI);
+		UT_ASSERT(memcmp(&prior, &s->m.state->pi_carrier, sizeof(prior)) == 0);
+		result = cluster_pcm_lock_resource_x_acquire_s_source_covered_capture_exact(&work, 7, &prepared,
+			s->page.data, &f->last, 83, 61, NULL, &needs_plan, NULL);
+		UT_ASSERT(!needs_plan);
 	}
-	wrong.data[BLCKSZ - 1] ^= 1;
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_covered_capture_exact(&work, 7, &prepared,
-		wrong.data, &f->last, 83, 61, NULL, &needs_plan, NULL), RESOURCE_X_APPLY_LOCAL_WAIT);
-	UT_ASSERT_EQ(s->m.state->holder_image.valid, RESOURCE_X_HOLDER_LOCAL_PI);
-	UT_ASSERT(memcmp(&prior, &s->m.state->pi_carrier, sizeof(prior)) == 0);
-	result = cluster_pcm_lock_resource_x_acquire_s_source_covered_capture_exact(&work, 7, &prepared,
-		s->page.data, &f->last, 83, 61, NULL, &needs_plan, NULL);
 	UT_ASSERT_EQ(result, RESOURCE_X_APPLY_APPLIED);
 	if (result != RESOURCE_X_APPLY_APPLIED) return;
-	UT_ASSERT(!needs_plan);
 	UT_ASSERT_EQ(s->m.state->pi_carrier.transport_refs, 1);
 	UT_ASSERT_EQ(s->m.state->pi_carrier.pi_refs, 1);
 	finished = prepared; finished.generation++; finished.pcm_state = source ? PCM_STATE_S : PCM_STATE_N;
