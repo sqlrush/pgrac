@@ -275,6 +275,12 @@ void __attribute__((weak))
 cluster_wait_probe_report(const ClusterWaitProbeState *state, const ClusterWaitProbeReason *reason) {}
 void __attribute__((weak))
 cluster_wait_probe_end(const BufferTag *tag, int site, uint64 request, int requester) {}
+const char * __attribute__((weak))
+cluster_wait_probe_last_edge(int buf_id, const BufferTag *tag, uint64 *time, uint64 *generation)
+{
+	*time = *generation = 0;
+	return "unknown";
+}
 void __attribute__((weak))
 cluster_wait_probe_edge(int buf_id, uint64 generation, uint64 token, uint32 old_flag, uint32 new_flag, const char *operation) {}
 void __attribute__((weak))

@@ -17502,8 +17502,13 @@ gcs_block_resource_x_target_install_classify_coherent(
 		continuation, before, &candidate_ref);
 	memset(&after, 0, sizeof(after));
 	snapshot_result = cluster_bufmgr_pcm_own_snapshot(buf, &after);
-	if (snapshot_result != CLUSTER_PCM_OWN_OK)
-		return gcs_block_resource_x_target_install_snapshot_result(snapshot_result);
+	if (snapshot_result != CLUSTER_PCM_OWN_OK) {
+		ResourceXApplyResult result = gcs_block_resource_x_target_install_snapshot_result(snapshot_result);
+
+		if (result == RESOURCE_X_APPLY_RECOVERY_BLOCKED)
+			cluster_pcm_log_follow_refusal(&continuation->resource, "target-install-follow-classify", snapshot_result);
+		return result;
+	}
 	*follow_state_out = cluster_pcm_x_target_install_follow_adjudicate_exact(
 		before, &after, raw_state, &candidate_ref, NULL);
 	*terminal_ref_out = candidate_ref;
@@ -18251,6 +18256,8 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(
 									 == RESOURCE_X_TARGET_INSTALL_RECOVERY_BLOCKED
 								 ? RESOURCE_X_APPLY_RECOVERY_BLOCKED
 								 : RESOURCE_X_APPLY_INVALID;
+					if (result == RESOURCE_X_APPLY_RECOVERY_BLOCKED)
+						cluster_pcm_log_follow_refusal(&resource, diagnostic_stage, -1);
 					break;
 				}
 				target_install_observation_result
@@ -18880,6 +18887,8 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(
 					}
 					diagnostic_stage = "round-fail-closed";
 					result = pass_deferred != NULL ? RESOURCE_X_APPLY_RECOVERY_BLOCKED : RESOURCE_X_APPLY_STALE;
+					if (result == RESOURCE_X_APPLY_RECOVERY_BLOCKED)
+						cluster_pcm_log_follow_refusal(&resource, diagnostic_stage, -1);
 					break;
 				}
 				if (action == RESOURCE_X_BOOTSTRAP_ROUND_PREDECESSOR_WAIT) {

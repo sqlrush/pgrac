@@ -375,6 +375,7 @@ extern bool cluster_pcm_rx_stats_snapshot(PcmRxStats *out);
 extern void cluster_pcm_rx_rejected_follower_note(uint64 before_generation,
 												  uint64 after_generation);
 extern void cluster_pcm_rx_dispatch_note(bool head_dispatch);
+extern void cluster_pcm_log_follow_refusal(const BufferTag *tag, const char *stage, int native_recheck);
 extern uint8 cluster_pcm_rx_last_step_head_failure(void);
 extern bool cluster_pcm_rx_last_step_gate_frozen(void);
 
@@ -3056,6 +3057,10 @@ extern ResourceXApplyResult cluster_pcm_lock_resource_x_requester_acquire_read_s
 
 /* Local unpublished cleanup retains the original receipt independently of
  * live admission. QUIET is not master consumption or permission to reuse E. */
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_requester_acquire_read_close_observe_slot_exact(
+	const ResourceXDeliveryClaim *execution, const ResourceXDecodedAcquireIntent *episode,
+	ResourceXDeliveryClaim *current_out, ResourceXAcquireReadReceipt *receipt_out,
+	volatile ResourceXSettlementSlotObservation *slot);
 extern ResourceXApplyResult cluster_pcm_lock_resource_x_requester_acquire_read_close_observe_exact(
 	const ResourceXDeliveryClaim *execution, const ResourceXDecodedAcquireIntent *episode,
 	ResourceXDeliveryClaim *current_out, ResourceXAcquireReadReceipt *receipt_out);

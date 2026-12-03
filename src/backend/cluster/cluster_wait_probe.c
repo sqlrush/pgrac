@@ -185,6 +185,27 @@ cluster_wait_probe_edge(int buf_id, uint64 generation, uint64 token, uint32 old_
 	batch->edge_count++;
 }
 
+/* Only unflushed records from this process can identify a local write point. */
+const char *
+cluster_wait_probe_last_edge(int buf_id, const BufferTag *tag, uint64 *time, uint64 *generation)
+{
+	const ProbeBatch *batch = &banks[producer];
+
+	*time = *generation = 0;
+	if (batch->lost_edges == 0) {
+		for (unsigned i = batch->edge_count; i > 0; --i) {
+			const FlagEdge *edge = &batch->edges[i - 1];
+
+			if (edge->buffer == buf_id && BufferTagsEqual(&edge->tag, tag)) {
+				*time = edge->time;
+				*generation = edge->generation;
+				return edge->operation;
+			}
+		}
+	}
+	return "unknown";
+}
+
 static void
 emit_edges(const FlagEdge *edges, unsigned edge_count, uint64 dropped)
 {

@@ -98,6 +98,7 @@ cluster_wait_probe_native(int site, int branch, const ClusterWaitProbeReason *re
 	cluster_wait_probe_report(&state, reason);
 }
 extern void cluster_wait_probe_end(const BufferTag *tag, int site, uint64 request, int requester);
+extern const char *cluster_wait_probe_last_edge(int buf_id, const BufferTag *tag, uint64 *time, uint64 *generation);
 extern void cluster_wait_probe_edge(int buf_id, uint64 generation, uint64 token, uint32 old_flag, uint32 new_flag, const char *operation);
 extern void cluster_wait_probe_flush(bool force);
 /* Always bounded. Copy lock/pin identities at the event, format only at drain. */

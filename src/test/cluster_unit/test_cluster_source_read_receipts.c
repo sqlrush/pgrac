@@ -203,6 +203,8 @@ UT_TEST(test_handoff_observes_occupied_settlement_without_changing_it)
 {
 	EvidenceFixture f;
 	ResourceXSettlementSlotObservation observation = {-1, 0, 0};
+	ResourceXDeliveryClaim current;
+	ResourceXAcquireReadReceipt receipt;
 	ResourceXIntentSlot *slot;
 
 	UT_ASSERT(sr_start(&f, 3));
@@ -218,6 +220,12 @@ UT_TEST(test_handoff_observes_occupied_settlement_without_changing_it)
 	for (int state = RESOURCE_X_INTENT_SLOT_ARMED; state <= RESOURCE_X_INTENT_SLOT_STAGED; state++) {
 		slot->state = state;
 		slot->logical_generation = 1628;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_requester_acquire_read_close_observe_slot_exact(
+			&execution_claim, &prepared_episode, &current, &receipt, &observation), RESOURCE_X_APPLY_APPLIED);
+		UT_ASSERT_EQ(observation.state, state);
+		UT_ASSERT_EQ(observation.occupant_request, 1628);
+		UT_ASSERT_EQ(observation.new_request, execution_claim.observation.request.assertion_sequence);
+		observation.state = -1;
 		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_requester_acquire_read_handoff_observed_exact(
 			&execution_claim, &prepared_episode, &sr_receipt, &sr_native, &observation), RESOURCE_X_APPLY_LOCAL_WAIT);
 		UT_ASSERT_EQ(observation.state, state);

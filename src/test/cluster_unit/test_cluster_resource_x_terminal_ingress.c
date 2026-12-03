@@ -2712,6 +2712,16 @@ UT_TEST(test_eviction_retains_first_separately_from_latest)
 static ClusterPcmOwnSnapshot failed_round_live;
 static ResourceXApplyResult failed_round_entry_result;
 static bool failed_round_pair;
+static unsigned failed_round_logs;
+
+void
+cluster_pcm_log_follow_refusal(const BufferTag *tag, const char *stage, int native_recheck)
+{
+	UT_ASSERT(BufferTagsEqual(tag, &delivery_ref.assertion.resource));
+	UT_ASSERT(strcmp(stage, "round-fail-closed") == 0 && native_recheck == -1);
+	failed_round_logs++;
+}
+
 
 static ClusterPcmOwnResult
 failed_round_snapshot(BufferDesc *buf, ClusterPcmOwnSnapshot *out)
@@ -2838,7 +2848,9 @@ UT_TEST(test_actual_failed_round_observation_retries_only_exact_predecessor_shap
 		if (leg == 0) {
 			bool deferred = false;
 
+			failed_round_logs = 0;
 			UT_ASSERT(!run_actual_failed_round_observation(false, false, &deferred, &result));
+			UT_ASSERT_EQ(failed_round_logs, 1);
 			UT_ASSERT_EQ(result, RESOURCE_X_APPLY_RECOVERY_BLOCKED);
 			UT_ASSERT(!deferred);
 		}
