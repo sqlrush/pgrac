@@ -28,7 +28,7 @@ header. The VM and FSM calls use distinct frozen heap pages and modify and
 restore visibility bits or free-space entries. All workers address VM block 0
 and FSM leaf block 2 respectively. These probes use 8 KiB pages.
 
-## Run one group
+## Check the four identities
 
 Keep the build manifest produced by the trusted build job with its executable.
 It is a JSON object with the full Git `source_commit` and the `binary_sha256`
@@ -37,6 +37,27 @@ of the resulting installed `postgres`, plus the `module_sha256` of the installed
 The driver checks both files on all control and worker connections. It records the manifest digest, database
 and postmaster identities, per-node hashes of effective `pg_settings`, and an
 ordered four-node configuration hash. Raw setting values stay on the servers.
+
+Run the identity preflight before spending a group. It opens one control session
+per service, checks node order, both file digests and the common database, then
+closes the sessions. It prints a JSON receipt with the build and configuration
+hashes and negotiated client encodings. The preflight can be repeated, including
+after the campaign is full. It never opens workers, arms a trace or accesses the
+campaign directory. Exit zero here means the identity checks succeeded.
+
+```sh
+python3 scripts/perf/run_single_block_pingpong.py --preflight \
+  --service bench0 --service bench1 --service bench2 --service bench3 \
+  --build-manifest /bench/build.json
+```
+
+Both modes request UTF8 on every connection, including against SQL_ASCII
+databases. An identity error writes a JSON diagnostic to stderr with the client
+encoding, returned row and value types, mismatched fields, and the expected and
+actual node, executable and module digests. A failed query records a null row.
+A measured group also preserves this diagnostic in its ledger.
+
+## Run one group
 
 ```sh
 python3 scripts/perf/run_single_block_pingpong.py \

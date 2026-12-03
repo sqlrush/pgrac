@@ -113,14 +113,53 @@ async def one(conn, query, params=()):
         return row[0]
 
 
+class IdentityError(EvidenceError):
+    def __init__(self, detail):
+        self.detail = detail
+        super().__init__('identity check failed on node %d: %s' %
+                         (detail['expected']['node'], detail['reason']))
+
+
 async def identify(conn, node, build):
-    cur = await conn.execute(IDENTITY)
-    row = dict(zip([col.name for col in cur.description], await cur.fetchone()))
-    if row['node'] != node or row['binary_sha256'] != build['binary_sha256']:
-        raise EvidenceError('unexpected connected node or running executable on node %d' % node)
-    if row['module_sha256'] != build['module_sha256']:
-        raise EvidenceError('unexpected installed probe on node %d' % node)
-    return row
+    expected = dict(node=node, binary_sha256=build['binary_sha256'],
+                    module_sha256=build['module_sha256'])
+    try:
+        encoding = conn.info.parameter_status('client_encoding')
+    except Exception:
+        # A closed connection may no longer expose libpq's parameter status.
+        encoding = None
+    raw = None
+    mismatches = []
+    sqlstate = None
+    try:
+        cur = await conn.execute(IDENTITY)
+        values = await cur.fetchone()
+        if values is None:
+            raise EvidenceError('identity query returned no row')
+        raw = dict(zip((col.name for col in cur.description), values, strict=True))
+        # psycopg returns text as bytes under SQL_ASCII. All projected text is
+        # an identifier, a timestamp, or a hex digest. Keep numeric types intact.
+        row = {k: v.decode('ascii') if isinstance(v, bytes) else v for k, v in raw.items()}
+        mismatches = [k for k, v in expected.items() if row[k] != v]
+        if not mismatches:
+            return row
+        reason = 'mismatched ' + ', '.join(mismatches)
+    except Exception as exc:
+        # A libpq error message can contain connection information.
+        reason = str(exc) if isinstance(exc, EvidenceError) else type(exc).__name__
+        sqlstate = getattr(exc, 'sqlstate', None)
+
+    # Retain the returned values and their wire-loader types even on a decode
+    # failure. Only IDENTITY's projected columns are included.
+    returned = None if raw is None else {
+        k: v.decode('ascii', 'backslashreplace') if isinstance(v, bytes) else v
+        for k, v in raw.items()}
+    detail = dict(reason=reason, client_encoding=encoding,
+                  row=returned, types={k: type(v).__name__ for k, v in (raw or {}).items()},
+                  expected=expected, actual={k: (returned or {}).get(k) for k in expected},
+                  mismatches=mismatches, sqlstate=sqlstate)
+    print(json.dumps(detail), file=sys.stderr, flush=True)
+    raise IdentityError(detail)
 
 
 def settings_id(nodes):
@@ -323,25 +362,41 @@ def error_text(exc):
     return type(exc).__name__
 
 
+async def connect_member(stack, service):
+    import psycopg
+    conn = await psycopg.AsyncConnection.connect(service=service, autocommit=True,
+                                                  application_name='single_block_pingpong',
+                                                  client_encoding='UTF8', connect_timeout=5)
+    stack.push_async_callback(conn.close)
+    return conn
+
+
+async def open_controls(stack, services, build):
+    controls, nodes = [], []
+    for n in NODES:
+        control = await connect_member(stack, services[n])
+        controls.append(control)
+        nodes.append(await identify(control, n, build))
+    if len({(n['system_id'], n['db']) for n in nodes}) != 1:
+        raise EvidenceError('nodes belong to different databases')
+    return controls, nodes
+
+
+async def preflight(services, build):
+    async with AsyncExitStack() as stack:
+        controls, nodes = await open_controls(stack, services, build)
+        return dict(mode='preflight', status='OK', build=build, nodes=nodes,
+                    client_encodings=[c.info.parameter_status('client_encoding') for c in controls],
+                    config_sha256=settings_id(nodes))
+
+
 async def run(args, folder, build, ledger):
     import psycopg
-    controls, workers, nodes, sequences = [], {}, [], {}
+    workers, sequences = {}, {}
     # Leave time inside the group cap for the final sealed export on an interrupted call.
     work_deadline = asyncio.get_running_loop().time() + GROUP_SECONDS - 50
     async with AsyncExitStack() as stack:
-        async def connect(node):
-            conn = await psycopg.AsyncConnection.connect(service=args.service[node], autocommit=True,
-                                                         application_name='single_block_pingpong',
-                                                         connect_timeout=5)
-            stack.push_async_callback(conn.close)
-            return conn
-
-        for n in NODES:
-            control = await connect(n)
-            controls.append(control)
-            nodes.append(await identify(control, n, build))
-        if len({(n['system_id'], n['db']) for n in nodes}) != 1:
-            raise EvidenceError('nodes belong to different databases')
+        controls, nodes = await open_controls(stack, args.service, build)
         ledger.update(nodes=nodes, config_sha256=settings_id(nodes))
         save_json(folder/'ledger.json', ledger)
         for previous in sorted(folder.parent.glob('group-*/ledger.json')):
@@ -350,7 +405,7 @@ async def run(args, folder, build, ledger):
                 raise EvidenceError('configuration changed within the campaign')
         for slot in range(args.clients_per_node):
             for n in NODES:
-                worker = await connect(n)
+                worker = await connect_member(stack, args.service[n])
                 ident = await identify(worker, n, build)
                 if {**ident, 'pid':nodes[n]['pid']} != nodes[n]:
                     raise EvidenceError('worker and control identities differ')
@@ -391,15 +446,29 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--service', action='append', required=True, help='libpq service, node order 0..3')
     parser.add_argument('--clients-per-node', type=int, choices=(1,), default=1)
-    parser.add_argument('--lms-cpu', action='store_true', required=True,
+    parser.add_argument('--lms-cpu', action='store_true',
                         help='measure all LMS workers on each Linux node around each timed segment')
     parser.add_argument('--build-manifest', type=Path, required=True)
-    parser.add_argument('--campaign', type=Path, required=True)
+    parser.add_argument('--campaign', type=Path, help='durable campaign directory for a measured run')
+    parser.add_argument('--preflight', action='store_true',
+                        help='check the four control connections and build identities without reserving a group')
     args = parser.parse_args()
     if len(args.service) != 4 or len(set(args.service)) != 4:
         parser.error('four distinct services in node order required')
     if sys.version_info < (3, 11):
         parser.error('driver requires Python 3.11 or newer')
+    if not args.preflight and (args.campaign is None or not args.lms_cpu):
+        parser.error('a measured run requires --campaign and --lms-cpu')
+    if args.preflight:
+        try:
+            build = build_manifest(args.build_manifest)
+            report = asyncio.run(preflight(args.service, build))
+        except (Exception, KeyboardInterrupt) as exc:
+            print(json.dumps(dict(mode='preflight', status='FAIL', error=error_text(exc))), file=sys.stderr)
+            return 1
+        print(json.dumps(report))
+        return 0
+
     build = build_manifest(args.build_manifest)
     import psycopg  # fail before spending a group if runtime dependency is missing
     shape = dict(clients_per_node=args.clients_per_node, seconds_per_scenario=MIN_SECONDS,
@@ -422,6 +491,8 @@ def main():
             asyncio.run(bounded())
         except (Exception, KeyboardInterrupt) as exc:
             ledger['error'] = error_text(exc)
+            if isinstance(exc, IdentityError):
+                ledger['identity_error'] = exc.detail
         exit_code = finish_group(folder, ledger, time.monotonic_ns() - group_start)
         print(ledger['status'], folder/'ledger.json')
         return exit_code
