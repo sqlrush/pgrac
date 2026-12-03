@@ -66,6 +66,17 @@ void cluster_content_trace_wait_set(ClusterContentTraceWait kind, const ClusterW
 #include "test_cluster_wait_resources.inc"
 
 int main(void) {
+	/* Same wait across token churn: first, 5s progress, then a stall every 30s.
+	 * Completing the request resets the timer even if the same slot is reused. */
+	ClusterWaitProbeCadence cadence = {0};
+	assert(cluster_wait_probe_due(&cadence, 100, 17) == CLPROBE_FIRST);
+	assert(cluster_wait_probe_due(&cadence, 200, 17) == 0);
+	assert(cluster_wait_probe_due(&cadence, 300, 18) == CLPROBE_CHANGED);
+	assert(cluster_wait_probe_due(&cadence, 5000100, 18) & CLPROBE_STALL);
+	assert(!(cluster_wait_probe_due(&cadence, 6000100, 18) & CLPROBE_STALL));
+	assert(cluster_wait_probe_due(&cadence, 35000100, 18) & CLPROBE_STALL);
+	assert(cadence.count == 6);
+
 	ClusterWaitTrace *row;
 	/* OFF must not touch even deliberately invalid backend references. */
 	PrivateRefCountArray[0].buffer = INT_MAX; PrivateRefCountArray[0].refcount = 1;

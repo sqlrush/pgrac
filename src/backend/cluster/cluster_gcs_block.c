@@ -10803,6 +10803,7 @@ cluster_gcs_block_acquire_begin(BufferDesc *buf, const ClusterPcmOwnSnapshot *ba
 	PcmXSessionAuthResult session;
 	uint64 now, slice, diagnostic_budget;
 	bool s_output_wait;
+	ClusterWaitProbeReason peer = {2401, "gate_session", 0, PCM_X_SESSION_AUTH_OK};
 
 	if (buf == NULL || base == NULL || fill == NULL
 		|| fill->admission.entered || fill->round_prepared || fill->preparing)
@@ -10827,13 +10828,17 @@ cluster_gcs_block_acquire_begin(BufferDesc *buf, const ClusterPcmOwnSnapshot *ba
 		session = gcs_block_resource_x_gate_session_snapshot_result(&base->tag,
 			&fill->gate, &fill->master_node, &fill->master_session);
 		if (session != PCM_X_SESSION_AUTH_OK) {
+			peer = (ClusterWaitProbeReason){2401, "gate_session", session, PCM_X_SESSION_AUTH_OK};
 			if (!cluster_gcs_pcm_x_auth_result_retryable(session))
 				return RESOURCE_X_APPLY_RECOVERY_BLOCKED;
-		} else if (gcs_block_pcm_x_resource_x_peer_ready_exact(fill->master_node, &fill->requester_connection)
-			&& gcs_block_pcm_x_resource_x_peer_ready_exact(fill->master_node, &fill->master_connection)
-			&& gcs_block_resource_x_target_peer_matches_exact(&fill->admission,
-				fill->master_node, fill->master_connection))
+		} else if ((gcs_block_pcm_x_resource_x_peer_ready_exact(fill->master_node, &fill->requester_connection) || !cluster_wait_probe_mismatch(&peer, 2402, "requester_connection_ready", 0, 1))
+			&& (gcs_block_pcm_x_resource_x_peer_ready_exact(fill->master_node, &fill->master_connection) || !cluster_wait_probe_mismatch(&peer, 2403, "master_connection_ready", 0, 1))
+			&& (gcs_block_resource_x_target_peer_matches_exact(&fill->admission,
+				fill->master_node, fill->master_connection) || !cluster_wait_probe_mismatch(&peer, 2404, "target_peer_matches", 0, 1)))
 			break;
+		if (cluster_trace_tx_identity)
+			cluster_wait_probe_native(24, peer.id, &peer, &base->tag, cluster_node_id,
+				0, fill->master_session, -1, buf->buf_id, base);
 		if (path == RESOURCE_X_ACQUIRE_RESIDENT)
 			return RESOURCE_X_APPLY_LOCAL_WAIT;
 		gcs_block_resource_x_observation_pause();
@@ -10850,6 +10855,11 @@ cluster_gcs_block_acquire_begin(BufferDesc *buf, const ClusterPcmOwnSnapshot *ba
 		 * descriptor changed solely because of concurrent physical output. */
 		result = gcs_block_acquire_domain_current(&fill->admission, &base->tag, &fill->gate,
 			fill->master_node, fill->master_session, fill->requester_connection, fill->master_connection);
+		if (cluster_trace_tx_identity) {
+			ClusterWaitProbeReason reason = {2405, "S_write_in_progress", s_output_wait, 0};
+			cluster_wait_probe_native(24, 2405, &reason, &base->tag, cluster_node_id,
+				fill->prepared.common.assertion_sequence, fill->master_session, -1, buf->buf_id, base);
+		}
 		return result == RESOURCE_X_APPLY_APPLIED || result == RESOURCE_X_APPLY_BAD_STATE
 			? RESOURCE_X_APPLY_LOCAL_WAIT : result;
 	}
@@ -10861,6 +10871,11 @@ cluster_gcs_block_acquire_begin(BufferDesc *buf, const ClusterPcmOwnSnapshot *ba
 		fill->prepared.common.logical_assertion = assertion;
 		result = gcs_block_first_fill_current(fill);
 		if (result == RESOURCE_X_APPLY_BAD_STATE) {
+			if (cluster_trace_tx_identity) {
+			ClusterWaitProbeReason reason = {2406, "first_fill_current", result, RESOURCE_X_APPLY_APPLIED};
+			cluster_wait_probe_native(24, 2406, &reason, &base->tag, cluster_node_id,
+				fill->prepared.common.assertion_sequence, fill->master_session, -1, buf->buf_id, base);
+		}
 			if (path == RESOURCE_X_ACQUIRE_RESIDENT)
 				return RESOURCE_X_APPLY_LOCAL_WAIT;
 			gcs_block_resource_x_observation_pause();
@@ -10873,6 +10888,13 @@ cluster_gcs_block_acquire_begin(BufferDesc *buf, const ClusterPcmOwnSnapshot *ba
 		if (path == RESOURCE_X_ACQUIRE_RESIDENT && base->pcm_state == PCM_STATE_N) {
 			result = cluster_bufmgr_pcm_own_acquire_preserve_resident_exact(buf,
 				base, &fill->episode, &fill->admission);
+			if (result == RESOURCE_X_APPLY_LOCAL_WAIT) {
+				if (cluster_trace_tx_identity) {
+			ClusterWaitProbeReason reason = {2407, "resident_PI_preservation", result, RESOURCE_X_APPLY_APPLIED};
+			cluster_wait_probe_native(24, 2407, &reason, &base->tag, cluster_node_id,
+				fill->prepared.common.assertion_sequence, fill->master_session, -1, buf->buf_id, base);
+		}
+			}
 			if (result != RESOURCE_X_APPLY_APPLIED)
 				return result;
 		}
@@ -10893,12 +10915,23 @@ cluster_gcs_block_acquire_begin(BufferDesc *buf, const ClusterPcmOwnSnapshot *ba
 		if (fill->round_prepared)
 			break;
 		if (fill->periodic_writer && action == RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED
-			&& cluster_pcm_rx_last_step_gate_frozen())
+			&& cluster_pcm_rx_last_step_gate_frozen()) {
+			if (cluster_trace_tx_identity) {
+			ClusterWaitProbeReason reason = {2408, "unissued_gate_frozen", 1, 0};
+			cluster_wait_probe_native(24, 2408, &reason, &base->tag, cluster_node_id,
+				fill->prepared.common.assertion_sequence, fill->master_session, -1, buf->buf_id, base);
+		}
 			return RESOURCE_X_APPLY_LOCAL_WAIT;
+		}
 		if (action != RESOURCE_X_BOOTSTRAP_ROUND_WAIT
 			&& action != RESOURCE_X_BOOTSTRAP_ROUND_PREDECESSOR_WAIT
 			&& action != RESOURCE_X_BOOTSTRAP_ROUND_BACKPRESSURE)
 			return RESOURCE_X_APPLY_RECOVERY_BLOCKED;
+		if (cluster_trace_tx_identity) {
+			ClusterWaitProbeReason reason = {2409, "round_action", action, RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST};
+			cluster_wait_probe_native(24, 2409, &reason, &base->tag, cluster_node_id,
+				fill->prepared.common.assertion_sequence, fill->master_session, -1, buf->buf_id, base);
+		}
 		/* The holder or PI worker may need this buffer before the directory
 		 * can admit us. Return the unissued resident reservation first. */
 		if (path == RESOURCE_X_ACQUIRE_RESIDENT)
@@ -10917,6 +10950,8 @@ cluster_gcs_block_acquire_begin(BufferDesc *buf, const ClusterPcmOwnSnapshot *ba
 		buf, base, token, path, target_mode, &fill->admission);
 	if (sent != CLUSTER_LMS_ENQUEUE_ADMITTED)
 		return RESOURCE_X_APPLY_RECOVERY_BLOCKED;
+	if (cluster_trace_tx_identity)
+		cluster_wait_probe_end(&base->tag, 24, 0, cluster_node_id);
 	cluster_block_io_trace_acquire_source(&fill->prepared.common, &fill->episode, fill->master_node,
 		"REQUEST", CLUSTER_PCM_SOURCE_FAIL, 0, false);
 	return cluster_pcm_lock_resource_x_install_claim_join_observe_exact(&assertion,
@@ -15228,6 +15263,7 @@ gcs_source_trace(const ResourceXSourceDrainWork *work, const char *stage,
 
 	if (!cluster_trace_tx_identity || work == NULL)
 		return result;
+	cluster_wait_probe_flush(false);
 	tag = &work->request.logical_assertion.resource;
 	INSTR_TIME_SET_CURRENT(clock);
 	now = INSTR_TIME_GET_MICROSEC(clock);

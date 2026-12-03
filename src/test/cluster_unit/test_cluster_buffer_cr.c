@@ -123,7 +123,8 @@ static bool
 cluster_bufmgr_resource_x_wait_retry(LWLock *content pg_attribute_unused(),
 									 int32 id pg_attribute_unused(),
 									 uint32 index pg_attribute_unused(),
-									 bool *refused pg_attribute_unused())
+									 bool *refused pg_attribute_unused(),
+						 int branch, const char *predicate, uint64 value, uint64 request)
 {
 	abort();
 }

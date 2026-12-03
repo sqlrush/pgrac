@@ -73,7 +73,8 @@ static void wc_close(const ResourceXGateSnapshot *gate)
 {
 	(void)cluster_pcm_lock_resource_x_gate_fail_closed_exact(gate);
 }
-static bool wc_wait(LWLock *lock, int32 id, uint32 n, bool *barrier)
+static bool wc_wait(LWLock *lock, int32 id, uint32 n, bool *barrier,
+	int branch, const char *predicate, uint64 value, uint64 request)
 {
 	(void)lock; (void)id; (void)n; (void)barrier;
 	if (++wc_waits > 2) pg_re_throw();

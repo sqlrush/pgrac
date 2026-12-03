@@ -16,7 +16,8 @@ static ClusterConf rl_conf = {.node_count = 4};
 ClusterConf *ClusterConfShmem = &rl_conf;
 bool cluster_recmerge_window_active = false;
 static bool
-rl_wait(LWLock *lock, int32 id, uint32 waits, bool *barrier)
+rl_wait(LWLock *lock, int32 id, uint32 waits, bool *barrier,
+	int branch, const char *predicate, uint64 value, uint64 request)
 {
 	(void)waits;
 	UT_ASSERT(lock == BufferDescriptorGetContentLock(&request_buf));

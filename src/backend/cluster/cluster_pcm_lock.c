@@ -1222,7 +1222,7 @@ static ResourceXApplyResult pcm_resource_x_holder_pair_decode_observed(const Clu
 static ResourceXApplyResult pcm_resource_x_acquire_predecessor_locked(
 	struct GrdEntry *entry, int32 master, uint64 session, uint64 formation, PcmPredecessorTrace *trace);
 static ResourceXApplyResult pcm_resource_x_resident_preserved_locked(
-	struct GrdEntry *entry, const ClusterPcmOwnSnapshot *base, const char *page, bool standard_main);
+	struct GrdEntry *entry, const ClusterPcmOwnSnapshot *base, const char *page, bool standard_main, ClusterWaitProbeReason *why);
 static ResourceXApplyResult pcm_resource_x_predecessor_wait_observation_locked(
 	struct GrdEntry *entry, int32 current_master_node, uint64 current_master_session,
 	uint64 current_formation, uint64 expected_carrier_generation);
@@ -18577,6 +18577,8 @@ pcm_resource_x_bootstrap_round_step_internal(
 	ResourceXGateSnapshot gate;
 	ClusterWaitRequesterGate rejected;
 	bool report_rejected = false;
+	ClusterWaitProbeReason wait_reason = {0};
+	ClusterWaitProbeReason *why = cluster_trace_tx_identity ? &wait_reason : NULL;
 	int32 unmapped_buffer = -1;
 	ClusterKoCurrentAdmissionV3 object_admission;
 	RelFileLocator locator;
@@ -18641,8 +18643,14 @@ pcm_resource_x_bootstrap_round_step_internal(
 												   assertion->resource.blockNum, &object_admission);
 
 	if (!pcm_entry_ref_acquire(&assertion->resource, allow_create, &entry_ref, &acquire_result)) {
-		if (allow_create && acquire_result == PCM_ENTRY_ACQUIRE_NO_CAPACITY)
+		if (allow_create && acquire_result == PCM_ENTRY_ACQUIRE_NO_CAPACITY) {
+			if (why) {
+				cluster_wait_probe_mismatch(why, 2321, "entry_capacity", acquire_result, 0);
+				cluster_wait_probe_native(23, why->id, why, &assertion->resource,
+					assertion->requester_node, 0, master_session_incarnation, -1, -1, acquire_base);
+			}
 			return RESOURCE_X_BOOTSTRAP_ROUND_BACKPRESSURE;
+		}
 		return pcm_resource_x_round_early_failure(assertion, current_master_node, resource_formation,
 			"P6", "entry_reference", false);
 	}
@@ -18668,8 +18676,17 @@ pcm_resource_x_bootstrap_round_step_internal(
 		absent = cluster_bufmgr_pcm_resident_mapping_absent(old_buffer, &assertion->resource);
 		pcm_entry_lock_exclusive(entry);
 		if (round->highest_attempt_floor != attempt) {
+			if (why) {
+				cluster_wait_probe_mismatch(why, 2322, "old_mapping_attempt_unchanged", round->highest_attempt_floor, attempt);
+				diagnostic_phase = round->phase;
+				diagnostic_attempt = round->request.assertion_sequence;
+			}
 			LWLockRelease(&entry->entry_lock.lock);
 			pcm_entry_ref_release(&entry_ref);
+			if (why)
+				cluster_wait_probe_native(23, why->id, why, &assertion->resource,
+					assertion->requester_node, diagnostic_attempt, master_session_incarnation,
+					diagnostic_phase, acquire_episode ? acquire_episode->buffer_id : -1, acquire_base);
 			return RESOURCE_X_BOOTSTRAP_ROUND_BACKPRESSURE;
 		}
 		if (absent)
@@ -18723,8 +18740,17 @@ pcm_resource_x_bootstrap_round_step_internal(
 			|| !cluster_ko_peer_current_valid_v3(&object_admission, locator,
 												 BufTagGetForkNum(&assertion->resource),
 												 assertion->resource.blockNum))) {
+		if (why) {
+			cluster_wait_probe_mismatch(why, 2323, "object_admission_current", sampled ? 1 : 0, 1);
+			diagnostic_phase = round->phase;
+			diagnostic_attempt = round->request.assertion_sequence;
+		}
 		LWLockRelease(&entry->entry_lock.lock);
 		pcm_entry_ref_release(&entry_ref);
+		if (why)
+			cluster_wait_probe_native(23, why->id, why, &assertion->resource,
+				assertion->requester_node, diagnostic_attempt, master_session_incarnation,
+				diagnostic_phase, acquire_episode ? acquire_episode->buffer_id : -1, acquire_base);
 		return RESOURCE_X_BOOTSTRAP_ROUND_BACKPRESSURE;
 	}
 	if (pcm_resource_x_caller_observe_locked(entry, caller) != RESOURCE_X_APPLY_APPLIED) {
@@ -18739,7 +18765,7 @@ pcm_resource_x_bootstrap_round_step_internal(
 	if (acquire_episode != NULL && acquire_episode->path == RESOURCE_X_ACQUIRE_RESIDENT
 		&& acquire_base->pcm_state == PCM_STATE_N
 		&& (round->has_acquire_intent == 0 || pcm_resource_x_acquire_x_installed(round))) {
-		ResourceXApplyResult capacity = pcm_resource_x_resident_preserved_locked(entry, acquire_base, NULL, false);
+		ResourceXApplyResult capacity = pcm_resource_x_resident_preserved_locked(entry, acquire_base, NULL, false, why);
 		if (capacity != RESOURCE_X_APPLY_APPLIED) {
 			action = capacity == RESOURCE_X_APPLY_LOCAL_WAIT
 				? RESOURCE_X_BOOTSTRAP_ROUND_BACKPRESSURE : RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED;
@@ -18756,6 +18782,7 @@ pcm_resource_x_bootstrap_round_step_internal(
 		successor_reject = pcm_resource_x_acquire_successor_locked(entry, acquire_base, acquire_episode,
 																  unmapped_buffer, &waiting);
 		if (successor_reject != NULL || waiting) {
+			cluster_wait_probe_mismatch(why, 2301, "successor_wait", waiting, 0);
 			action = waiting ? RESOURCE_X_BOOTSTRAP_ROUND_WAIT : RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED;
 			goto round_step_done;
 		}
@@ -18769,6 +18796,7 @@ pcm_resource_x_bootstrap_round_step_internal(
 
 		/* The retained requester must be able to deliver its original notice
 		 * before the settled-successor path can run. */
+		cluster_wait_probe_mismatch(why, 2302, "retained_acquire", round->delivery_executor_purpose, 0);
 		action = pcm_resource_x_requester_acquire_valid_locked(round) && state != NULL
 			&& (state->requester_settlement_intent.slot.state == RESOURCE_X_INTENT_SLOT_EMPTY
 				|| pcm_resource_x_acquire_read_notice_physical_valid(&state->requester_settlement_intent.slot))
@@ -18782,8 +18810,17 @@ pcm_resource_x_bootstrap_round_step_internal(
 		/* Only the complete B-E-B binder or the T1 installer can publish the
 		 * claim.  A follower's tuple alone cannot make it the physical owner. */
 		pcm_rx_trace_join(round, now_us);
+		if (why) {
+			cluster_wait_probe_mismatch(why, 2324, "install_claim_present", round->install_claim_source, 1);
+			diagnostic_phase = round->phase;
+			diagnostic_attempt = round->request.assertion_sequence;
+		}
 		LWLockRelease(&entry->entry_lock.lock);
 		pcm_entry_ref_release(&entry_ref);
+		if (why)
+			cluster_wait_probe_native(23, why->id, why, &assertion->resource,
+				assertion->requester_node, diagnostic_attempt, master_session_incarnation,
+				diagnostic_phase, acquire_episode ? acquire_episode->buffer_id : -1, acquire_base);
 		return RESOURCE_X_BOOTSTRAP_ROUND_WAIT;
 	}
 	pcm_resource_x_semantic_mutation_mark();
@@ -18847,6 +18884,7 @@ pcm_resource_x_bootstrap_round_step_internal(
 				   && !(round->acquire_read_handoff == 1 && pcm_resource_x_acquire_x_installed(round))) {
 			/* T3 can precede physical delivery-hold release. The existing
 			 * installer alone completes this bracket; no usable ref yet. */
+			cluster_wait_probe_mismatch(why, 2310, "delivery_hold", round->delivery_target.buffer_id_plus_one, 0);
 			action = RESOURCE_X_BOOTSTRAP_ROUND_WAIT;
 		} else if (round->delivery_target.buffer_id_plus_one != 0
 				   && (observed == NULL || !pcm_resource_x_acquire_x_handoff_valid_locked(entry)
@@ -18858,19 +18896,23 @@ pcm_resource_x_bootstrap_round_step_internal(
 			action = RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED;
 		} else if (round->delivery_target.buffer_id_plus_one != 0
 				   && (observed->semantic_buf_state & BM_IO_IN_PROGRESS) != 0) {
+			cluster_wait_probe_mismatch(why, 2311, "buffer_IO", observed->semantic_buf_state & BM_IO_IN_PROGRESS, 0);
 			action = RESOURCE_X_BOOTSTRAP_ROUND_WAIT;
 		} else if (!cached_local_x) {
 			/* BufferDesc and the round are separate lock domains.  A caller may
 			 * have sampled the pre-T3 descriptor immediately before T3 published
 			 * this cover.  Re-probe instead of destroying exact terminal evidence. */
+			cluster_wait_probe_mismatch(why, 2312, "cached_X", cached_local_x, 1);
 			action = RESOURCE_X_BOOTSTRAP_ROUND_WAIT;
 		} else if (!pcm_resource_x_local_owner_valid_locked(&entry->resource_x_local_owner)) {
 			pcm_resource_x_head_fail_locked(entry, RESOURCE_X_HEAD_FAILURE_NONE);
 			broadcast = true;
 			action = RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED;
 		} else if (entry->resource_x_local_owner.state != RESOURCE_X_LOCAL_OWNER_EMPTY) {
-			if (pcm_resource_x_local_owner_round_exact_locked(entry, round))
+			if (pcm_resource_x_local_owner_round_exact_locked(entry, round)) {
+				cluster_wait_probe_mismatch(why, 2313, "local_owner", entry->resource_x_local_owner.state, RESOURCE_X_LOCAL_OWNER_EMPTY);
 				action = RESOURCE_X_BOOTSTRAP_ROUND_WAIT;
+			}
 			else {
 				pcm_resource_x_head_fail_locked(entry, RESOURCE_X_HEAD_FAILURE_NONE);
 				broadcast = true;
@@ -18891,6 +18933,7 @@ pcm_resource_x_bootstrap_round_step_internal(
 			   && round->phase != RESOURCE_X_BOOTSTRAP_ROUND_FAILED_CLOSED) {
 		/* Binding transfers dispatch/install ownership to LMS, including
 		 * intervals between its exclusive executor claims. */
+		cluster_wait_probe_mismatch(why, 2314, "LMS_delivery_hold", round->delivery_target.buffer_id_plus_one, 0);
 		action = RESOURCE_X_BOOTSTRAP_ROUND_WAIT;
 	} else if (cached_local_x
 			   && pcm_resource_x_request_observation_matches_locked(
@@ -18925,6 +18968,7 @@ pcm_resource_x_bootstrap_round_step_internal(
 		 * conversion.  Keep this requester round byte-empty until its exact
 		 * SourceSettlement closes; no attempt, base, or master priority is
 		 * created by this wait. */
+		if (why) cluster_wait_probe_mismatch(why, 2320, trace && trace->leaf ? trace->leaf : "predecessor_outstanding", predecessor_result, RESOURCE_X_APPLY_NOT_FOUND);
 		action = RESOURCE_X_BOOTSTRAP_ROUND_PREDECESSOR_WAIT;
 	} else if (round->phase == RESOURCE_X_BOOTSTRAP_ROUND_EMPTY
 			   && predecessor_result != RESOURCE_X_APPLY_NOT_FOUND) {
@@ -19007,8 +19051,10 @@ pcm_resource_x_bootstrap_round_step_internal(
 		 * same round and last_dispatch_us before the caller enters the critical
 		 * section.  Preserve that newer progress and let the caller resample;
 		 * the original absolute deadline and attempt remain unchanged. */
+		cluster_wait_probe_mismatch(why, 2315, "dispatch_clock", now_us, round->last_dispatch_us);
 		action = RESOURCE_X_BOOTSTRAP_ROUND_WAIT;
 	} else if (round->phase == RESOURCE_X_BOOTSTRAP_ROUND_BASE_BOUND) {
+		cluster_wait_probe_mismatch(why, 2316, "base_bound", round->phase, RESOURCE_X_BOOTSTRAP_ROUND_TERMINAL_X_CACHED);
 		action = RESOURCE_X_BOOTSTRAP_ROUND_WAIT;
 	} else if (!pcm_resource_x_requester_send_due_locked(
 				   round,
@@ -19025,8 +19071,10 @@ pcm_resource_x_bootstrap_round_step_internal(
 				now_us, CLWAIT_REQUESTER_ROUND, &rejected);
 			report_rejected = true;
 		}
+		cluster_wait_probe_mismatch(why, 2317, "requester_send_due", 0, 1);
 		action = RESOURCE_X_BOOTSTRAP_ROUND_WAIT;
 	} else if (now_us - round->last_dispatch_us < round->retry_slice_us) {
+		cluster_wait_probe_mismatch(why, 2318, "retry_slice_elapsed", now_us - round->last_dispatch_us, round->retry_slice_us);
 		action = RESOURCE_X_BOOTSTRAP_ROUND_WAIT;
 	} else if (round->phase == RESOURCE_X_BOOTSTRAP_ROUND_REQUEST_DISPATCHED) {
 		round->last_dispatch_us = now_us;
@@ -19080,8 +19128,19 @@ round_step_done:
 			master_ingress_connection_generation, direct_init_ownership_generation,
 			direct_init_reservation_token);
 	}
+	if (why && (action == RESOURCE_X_BOOTSTRAP_ROUND_WAIT ||
+		action == RESOURCE_X_BOOTSTRAP_ROUND_PREDECESSOR_WAIT ||
+		action == RESOURCE_X_BOOTSTRAP_ROUND_BACKPRESSURE)) {
+		diagnostic_phase = round->phase;
+		diagnostic_attempt = round->request.assertion_sequence;
+	}
 	LWLockRelease(&entry->entry_lock.lock);
 	pcm_entry_ref_release(&entry_ref);
+	if (why && why->field && action != RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED)
+		cluster_wait_probe_native(23, why->id, why, &assertion->resource,
+			assertion->requester_node, diagnostic_attempt, master_session_incarnation,
+			diagnostic_phase, acquire_episode ? acquire_episode->buffer_id : -1,
+			acquire_base ? acquire_base : observed);
 	if (report_rejected)
 		cluster_wait_trace_requester_gate_emit(&rejected);
 	if (action == RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED)
@@ -28640,7 +28699,7 @@ pcm_resident_predecessor_bytes_equal(const BufferTag *tag, bool standard_main,
  * native ownership and byte-exact evidence through the public predicate. */
 static ResourceXApplyResult
 pcm_resource_x_resident_preserved_locked(struct GrdEntry *entry,
-	const ClusterPcmOwnSnapshot *base, const char *page, bool standard_main)
+	const ClusterPcmOwnSnapshot *base, const char *page, bool standard_main, ClusterWaitProbeReason *why)
 {
 	ClusterPcmResourceXMasterState *state;
 	ClusterPcmLocalPiSnapshotV1 local, covered;
@@ -28657,42 +28716,48 @@ pcm_resource_x_resident_preserved_locked(struct GrdEntry *entry,
 		if (base->buffer_type != BUF_TYPE_CURRENT
 			|| base->semantic_buf_state != (BM_TAG_VALID | BM_VALID))
 			result = RESOURCE_X_APPLY_INVALID;
-		else if (local.first.record_start == 0 && !state->pi_carrier.pi_refs
-				 && !state->pi_carrier.transport_refs)
+		else if ((local.first.record_start == 0 || !cluster_wait_probe_mismatch(why, 2201, "local_WAL_first_empty", local.first.record_start, 0)) && (!state->pi_carrier.pi_refs || !cluster_wait_probe_mismatch(why, 2202, "carrier_PI_empty", state->pi_carrier.pi_refs, 0))
+				 && (!state->pi_carrier.transport_refs || !cluster_wait_probe_mismatch(why, 2203, "carrier_transport_empty", state->pi_carrier.transport_refs, 0)))
 			result = RESOURCE_X_APPLY_APPLIED;
 	}
 	else if (local.first.record_start == 0 && !state->pi_carrier.pi_refs) {
 		if (base->semantic_buf_state != (BM_TAG_VALID | BM_VALID))
 			result = RESOURCE_X_APPLY_INVALID;
-		else if (!state->pi_carrier.transport_refs || state->pi_carrier.completed.flags == 0)
+		else if (!state->pi_carrier.transport_refs || (state->pi_carrier.completed.flags == 0 || !cluster_wait_probe_mismatch(why, 2204, "completed_flags_clear", state->pi_carrier.completed.flags, 0)))
 			result = RESOURCE_X_APPLY_APPLIED;
 	}
 	else if (state->holder_image.valid == RESOURCE_X_HOLDER_LOCAL_PI) {
 		ClusterPcmResourceXLocalPiBody body;
 		memcpy(&body, state->holder_image.payload, sizeof(body));
-		if (pcm_resource_x_completed_fence_preserved(base, &state->pi_carrier.completed)
+		if ((pcm_resource_x_completed_fence_preserved(base, &state->pi_carrier.completed) || !cluster_wait_probe_mismatch(why, 2205, "local_body_completed_fence", 0, 1))
 			&& ((body.covered_local_revision != 0 && local.first.record_start != 0
 				 && local.revision == body.covered_local_revision)
-				|| (body.version == 1 && pcm_pi_same_resident_version(&local.first, &covered.first)
-					&& pcm_pi_same_resident_version(&local.last, &covered.last)))
-			&& pcm_resident_predecessor_bytes_equal(&base->tag, standard_main, page, body.page))
+				|| ((body.version == 1 || !cluster_wait_probe_mismatch(why, 2208, "body_version", body.version, 1)) && (pcm_pi_same_resident_version(&local.first, &covered.first) || !cluster_wait_probe_mismatch(why, 2206, "first_mutation_equal", local.first.version.mutation_token, covered.first.version.mutation_token))
+					&& (pcm_pi_same_resident_version(&local.last, &covered.last) || !cluster_wait_probe_mismatch(why, 2207, "last_mutation_equal", local.last.version.mutation_token, covered.last.version.mutation_token))))
+			&& (pcm_resident_predecessor_bytes_equal(&base->tag, standard_main, page, body.page) || !cluster_wait_probe_mismatch(why, 2209, "sealed_bytes_equal", 0, 1)))
 			result = RESOURCE_X_APPLY_APPLIED;
 	}
-	else if (state->pi_carrier.pi_refs == 1
-		&& state->holder_status.valid == RESOURCE_X_HOLDER_PAIR_PUBLISHED
-		&& pcm_resource_x_completed_fence_preserved(base, &state->pi_carrier.completed)
-		&& pcm_pi_same_resident_version(&local.first, &covered.first)
-		&& pcm_pi_same_resident_version(&local.last, &covered.last)
-		&& pcm_resource_x_s_source_body_valid_inner(entry, state, &image)
-		&& pcm_resident_predecessor_bytes_equal(&base->tag, standard_main, page,
-			(const char *)image.body.acquire_image.original_image.page_bytes))
+	else if ((state->pi_carrier.pi_refs == 1 || !cluster_wait_probe_mismatch(why, 2210, "one_PI_reference", state->pi_carrier.pi_refs, 1))
+		&& (state->holder_status.valid == RESOURCE_X_HOLDER_PAIR_PUBLISHED || !cluster_wait_probe_mismatch(why, 2211, "published_holder_pair", state->holder_status.valid, RESOURCE_X_HOLDER_PAIR_PUBLISHED))
+		&& (pcm_resource_x_completed_fence_preserved(base, &state->pi_carrier.completed) || !cluster_wait_probe_mismatch(why, 2214, "pair_completed_fence", 0, 1))
+		&& (pcm_pi_same_resident_version(&local.first, &covered.first) || !cluster_wait_probe_mismatch(why, 2215, "pair_first_version", 0, 1))
+		&& (pcm_pi_same_resident_version(&local.last, &covered.last) || !cluster_wait_probe_mismatch(why, 2216, "pair_last_version", 0, 1))
+		&& (pcm_resource_x_s_source_body_valid_inner(entry, state, &image) || !cluster_wait_probe_mismatch(why, 2212, "holder_body_valid", 0, 1))
+		&& (pcm_resident_predecessor_bytes_equal(&base->tag, standard_main, page,
+			(const char *)image.body.acquire_image.original_image.page_bytes) || !cluster_wait_probe_mismatch(why, 2213, "previous_image_bytes_equal", 0, 1)))
 		result = RESOURCE_X_APPLY_APPLIED;
+	if (why && state && result == RESOURCE_X_APPLY_LOCAL_WAIT) {
+		why->pi_known = true;
+		why->pi_refs = state->pi_carrier.pi_refs;
+		why->transport_refs = state->pi_carrier.transport_refs;
+		why->pi_revision = state->pi_carrier.pi_revision;
+	}
 	return result;
 }
 
 static ResourceXApplyResult
 pcm_resource_x_local_pi_seal_locked(struct GrdEntry *entry,
-	const ClusterPcmOwnSnapshot *base, const char *page)
+	const ClusterPcmOwnSnapshot *base, const char *page, ClusterWaitProbeReason *why)
 {
 	static const ClusterPcmResourceXHolderStatus empty_status;
 	static const ClusterPcmResourceXHolderImage empty_image;
@@ -28707,25 +28772,25 @@ pcm_resource_x_local_pi_seal_locked(struct GrdEntry *entry,
 		|| local.first.record_start == 0 || local.revision == 0 || local.revision == UINT64_MAX
 		|| !pcm_resource_x_pi_carrier_decode_locked(entry, state, NULL))
 		return RESOURCE_X_APPLY_RECOVERY_BLOCKED;
-	if (!pcm_resource_x_s_source_empty(state)
-		|| memcmp(&state->holder_status, &empty_status, sizeof(empty_status)) != 0
-		|| memcmp(&state->holder_image, &empty_image, sizeof(empty_image)) != 0
-		|| !pcm_resource_x_s_source_intent_empty(&state->holder_status_intent.slot)
-		|| !pcm_resource_x_s_source_intent_empty(&state->holder_image_intent)
-		|| state->holder_pi_first.source_flags != 0 || state->pi_carrier.pi_refs || state->pi_carrier.transport_refs
-		|| entry->resource_x_source_drain.r4_record_generation != 0
-		|| state->holder_coverage_forward.valid != 0)
+	if ((!pcm_resource_x_s_source_empty(state) && cluster_wait_probe_mismatch(why, 2230, "source_pair_empty", 0, 1))
+		|| (memcmp(&state->holder_status, &empty_status, sizeof(empty_status)) != 0 && cluster_wait_probe_mismatch(why, 2231, "holder_status_empty", state->holder_status.valid, 0))
+		|| (memcmp(&state->holder_image, &empty_image, sizeof(empty_image)) != 0 && cluster_wait_probe_mismatch(why, 2232, "holder_image_empty", state->holder_image.valid, 0))
+		|| (!pcm_resource_x_s_source_intent_empty(&state->holder_status_intent.slot) && cluster_wait_probe_mismatch(why, 2233, "holder_status_intent_empty", state->holder_status_intent.slot.state, 0))
+		|| (!pcm_resource_x_s_source_intent_empty(&state->holder_image_intent) && cluster_wait_probe_mismatch(why, 2234, "holder_image_intent_empty", state->holder_image_intent.state, 0))
+		|| (state->holder_pi_first.source_flags != 0 && cluster_wait_probe_mismatch(why, 2235, "old_WAL_refs", state->holder_pi_first.source_flags, 0)) || (state->pi_carrier.pi_refs && cluster_wait_probe_mismatch(why, 2236, "carrier_PI_refs", state->pi_carrier.pi_refs, 0)) || (state->pi_carrier.transport_refs && cluster_wait_probe_mismatch(why, 2237, "carrier_transport_refs", state->pi_carrier.transport_refs, 0))
+		|| (entry->resource_x_source_drain.r4_record_generation != 0 && cluster_wait_probe_mismatch(why, 2238, "source_drain_generation", entry->resource_x_source_drain.r4_record_generation, 0))
+		|| (state->holder_coverage_forward.valid != 0 && cluster_wait_probe_mismatch(why, 2239, "forward_valid", state->holder_coverage_forward.valid, 0)))
 		return RESOURCE_X_APPLY_LOCAL_WAIT;
 	memcpy(body.page, page, BLCKSZ);
-	if (!cluster_page_wal_binding_matches_v1(&local.last, BufTagGetRelFileLocator(&entry->tag),
-		entry->tag.forkNum, entry->tag.blockNum, body.page))
+	if ((!cluster_page_wal_binding_matches_v1(&local.last, BufTagGetRelFileLocator(&entry->tag),
+		entry->tag.forkNum, entry->tag.blockNum, body.page) && cluster_wait_probe_mismatch(why, 2240, "page_matches_last_WAL", 0, 1)))
 		return RESOURCE_X_APPLY_LOCAL_WAIT;
 	body.native = *base; body.binding_generation = local.binding_generation;
 	body.pi_revision = local.revision; body.first = local.first; body.last = local.last; body.version = 1;
 	INIT_CRC32C(crc); COMP_CRC32C(crc, &body, sizeof(body)); FIN_CRC32C(crc); body.crc = (uint32)crc;
-	if (!cluster_page_wal_ref_retain_v1(&local.first, &carrier.first))
+	if ((!cluster_page_wal_ref_retain_v1(&local.first, &carrier.first) && cluster_wait_probe_mismatch(why, 2241, "first_WAL_retain", 0, 1)))
 		return RESOURCE_X_APPLY_LOCAL_WAIT;
-	if (!cluster_page_wal_ref_retain_v1(&local.last, &carrier.last)) {
+	if ((!cluster_page_wal_ref_retain_v1(&local.last, &carrier.last) && cluster_wait_probe_mismatch(why, 2242, "last_WAL_retain", 0, 1))) {
 		if (!cluster_page_wal_ref_release_v1(&carrier.first))
 			elog(PANIC, "local PI lost its prepared WAL reference");
 		return RESOURCE_X_APPLY_LOCAL_WAIT;
@@ -28756,6 +28821,8 @@ cluster_pcm_lock_resource_x_resident_image_preserved_layout(
 	PcmEntryRef ref;
 	PcmEntryAcquireResult acquired;
 	bool created = false;
+	ClusterWaitProbeReason reason = {0};
+	ClusterWaitProbeReason *why = cluster_trace_tx_identity ? &reason : NULL;
 	ResourceXApplyResult result;
 
 	if (base == NULL || page == NULL || base->generation >= UINT64_MAX-1
@@ -28770,14 +28837,16 @@ cluster_pcm_lock_resource_x_resident_image_preserved_layout(
 	if (!pcm_entry_ref_acquire(&base->tag, false, &ref, &acquired))
 		return RESOURCE_X_APPLY_NOT_FOUND;
 	LWLockAcquire(&ref.entry->entry_lock.lock, LW_EXCLUSIVE);
-	result = pcm_resource_x_resident_preserved_locked(ref.entry, base, page, standard_main);
+	result = pcm_resource_x_resident_preserved_locked(ref.entry, base, page, standard_main, why);
 	if (result == RESOURCE_X_APPLY_LOCAL_WAIT && base->generation != 0
 		&& base->reservation_token != 0) {
-		result = pcm_resource_x_local_pi_seal_locked(ref.entry, base, page);
+		result = pcm_resource_x_local_pi_seal_locked(ref.entry, base, page, why);
 		created = result == RESOURCE_X_APPLY_APPLIED;
 	}
 	LWLockRelease(&ref.entry->entry_lock.lock);
 	pcm_entry_ref_release(&ref);
+	if (why && result == RESOURCE_X_APPLY_LOCAL_WAIT)
+		cluster_wait_probe_native(22, why->id, why, &base->tag, cluster_node_id, 0, 0, -1, -1, base);
 	if (created && cluster_pcm_pi_trace_hook)
 		cluster_pcm_pi_trace_hook(&base->tag, CLUSTER_PI_CREATE);
 	return result;
@@ -29464,39 +29533,53 @@ static bool
 pcm_resource_x_s_holder_keep_pi(struct GrdEntry *entry, const ClusterPcmResourceXMasterState *state,
 	const ClusterPcmOwnSnapshot *prepared, const char page_bytes[BLCKSZ],
 	const ClusterPageWalBindingV1 *page_wal, bool both_scopes_covered, bool independent,
-	ClusterPcmResourceXHolderImage *image, uint32 *image_crc, uint64 *covered_foreign_revision)
+	ClusterPcmResourceXHolderImage *image, uint32 *image_crc, uint64 *covered_foreign_revision,
+	ClusterWaitProbeReason *why)
 {
 	ClusterPcmResourceXPiCarrier retained = state->pi_carrier;
 	ClusterPcmLocalPiSnapshotV1 scope, local;
 	ClusterPcmResourceXLocalPiBody body = {0};
 	pg_crc32c crc;
 
-	if (prepared->semantic_buf_state != (BM_TAG_VALID | BM_VALID)
-		|| prepared->generation >= UINT64_MAX - 2 || prepared->reservation_token >= UINT64_MAX - 1
-		|| !pcm_resource_x_pi_carrier_decode_locked(entry, state, &scope)
-		|| !pcm_local_pi_snapshot_locked(entry, &local)
+	if ((prepared->semantic_buf_state != (BM_TAG_VALID | BM_VALID)
+			&& cluster_wait_probe_mismatch(why, 2140, "prepared_semantic_bits", prepared->semantic_buf_state, BM_TAG_VALID | BM_VALID))
+		|| (prepared->generation >= UINT64_MAX - 2
+			&& cluster_wait_probe_mismatch(why, 2141, "generation_below_limit", prepared->generation, UINT64_MAX - 3)) || (prepared->reservation_token >= UINT64_MAX - 1
+			&& cluster_wait_probe_mismatch(why, 2142, "token_below_limit", prepared->reservation_token, UINT64_MAX - 2))
+		|| (!pcm_resource_x_pi_carrier_decode_locked(entry, state, &scope)
+			&& cluster_wait_probe_mismatch(why, 2143, "carrier_decodes", 0, 1))
+		|| (!pcm_local_pi_snapshot_locked(entry, &local)
+			&& cluster_wait_probe_mismatch(why, 2144, "local_pi_snapshot", 0, 1))
 		|| (!both_scopes_covered && local.first.record_start != 0
 			&& (independent
-				? (!pcm_pi_same_page_incarnation(&local.first, &scope.first)
-					|| !pcm_pi_same_page_incarnation(&local.last, &scope.last))
-				: (!cluster_page_wal_same_mutation_v1(&local.first, &scope.first)
-					|| !cluster_page_wal_same_mutation_v1(&local.last, &scope.last)))))
+				? ((!pcm_pi_same_page_incarnation(&local.first, &scope.first)
+			&& cluster_wait_probe_mismatch(why, 2145, "same_page_incarnation_first", local.first.version.mutation_token, scope.first.version.mutation_token))
+					|| (!pcm_pi_same_page_incarnation(&local.last, &scope.last)
+			&& cluster_wait_probe_mismatch(why, 2146, "same_page_incarnation_last", local.last.version.mutation_token, scope.last.version.mutation_token)))
+				: ((!cluster_page_wal_same_mutation_v1(&local.first, &scope.first)
+			&& cluster_wait_probe_mismatch(why, 2147, "same_mutation_first", local.first.version.mutation_token, scope.first.version.mutation_token))
+					|| (!cluster_page_wal_same_mutation_v1(&local.last, &scope.last)
+			&& cluster_wait_probe_mismatch(why, 2148, "same_mutation_last", local.last.version.mutation_token, scope.last.version.mutation_token))))))
 		return false;
 	if (state->holder_image.valid == RESOURCE_X_HOLDER_LOCAL_PI) {
 		memcpy(&body, state->holder_image.payload, sizeof(body));
-		if (!both_scopes_covered && !independent && !cluster_page_wal_same_mutation_v1(page_wal, &body.last))
+		if (!both_scopes_covered && !independent && (!cluster_page_wal_same_mutation_v1(page_wal, &body.last)
+			&& cluster_wait_probe_mismatch(why, 2149, "local_body_mutation", page_wal->version.mutation_token, body.last.version.mutation_token)))
 			return false;
 	} else {
 		ResourceXDecodedFrame previous;
 
-		if (state->pi_carrier.completed.pcm_state != PCM_STATE_S
-			|| !pcm_resource_x_s_source_body_valid_inner(entry, state, &previous))
+		if ((state->pi_carrier.completed.pcm_state != PCM_STATE_S
+			&& cluster_wait_probe_mismatch(why, 2150, "completed_mode_is_S", state->pi_carrier.completed.pcm_state, PCM_STATE_S))
+			|| (!pcm_resource_x_s_source_body_valid_inner(entry, state, &previous)
+			&& cluster_wait_probe_mismatch(why, 2151, "previous_body_valid", 0, 1)))
 			return false;
 		body.last = previous.body.acquire_image.original_image.page_wal;
 		memcpy(body.page, previous.body.acquire_image.original_image.page_bytes, BLCKSZ);
 	}
-	if (!cluster_page_wal_binding_matches_v1(&body.last, BufTagGetRelFileLocator(&entry->tag),
-		entry->tag.forkNum, entry->tag.blockNum, body.page)) return false;
+	if ((!cluster_page_wal_binding_matches_v1(&body.last, BufTagGetRelFileLocator(&entry->tag),
+		entry->tag.forkNum, entry->tag.blockNum, body.page)
+			&& cluster_wait_probe_mismatch(why, 2152, "retained_page_matches_WAL", 0, 1))) return false;
 	body.native = *prepared; body.native.generation++; body.native.pcm_state = PCM_STATE_N;
 	body.native.buffer_type = BUF_TYPE_PI; body.native.flags = 0;
 	body.binding_generation = scope.binding_generation; body.pi_revision = scope.revision;
@@ -29742,7 +29825,10 @@ pcm_resource_x_acquire_s_source_prepare_internal(const ResourceXDecodedFrame *bl
 	PcmPiVersionDecision version = PCM_PI_VERSION_INVALID;
 	bool had_pi = false;
 	uint32 retained_pi_crc = 0;
+	int observed_phase = -1;
 	uint64 retained_foreign_revision = 0;
+	ClusterWaitProbeReason observation = {0};
+	ClusterWaitProbeReason *why = cluster_trace_tx_identity ? &observation : NULL;
 
 	if (buffer_id < 0 || page_bytes == NULL || requester_connection == 0 || requester_connection == UINT32_MAX
 		|| master_connection == 0 || master_connection == UINT32_MAX
@@ -29763,19 +29849,32 @@ pcm_resource_x_acquire_s_source_prepare_internal(const ResourceXDecodedFrame *bl
 	state = pcm_resource_x_master_state_for_entry(ref.entry);
 	if (state == NULL) { result = RESOURCE_X_APPLY_RECOVERY_BLOCKED; goto done; }
 	result = pcm_resource_x_s_source_retired_locked(ref.entry, state, &canonical);
-	if (result != RESOURCE_X_APPLY_APPLIED) goto done;
+	if (result != RESOURCE_X_APPLY_APPLIED) {
+		if (result == RESOURCE_X_APPLY_LOCAL_WAIT && why)
+			cluster_wait_probe_mismatch(why, 2103, "source_retired_result", result, RESOURCE_X_APPLY_APPLIED);
+		goto done;
+	}
 	result = pcm_resource_x_s_source_domain_locked(ref.entry, state, &canonical, master);
-	if (result != RESOURCE_X_APPLY_APPLIED) goto done;
+	if (result != RESOURCE_X_APPLY_APPLIED) {
+		if (result == RESOURCE_X_APPLY_LOCAL_WAIT && why)
+			cluster_wait_probe_mismatch(why, 2102, "source_domain_result", result, RESOURCE_X_APPLY_APPLIED);
+		goto done;
+	}
 	if (!pcm_resource_x_pi_carrier_decode_locked(ref.entry, state, NULL)) {
 		result = RESOURCE_X_APPLY_RECOVERY_BLOCKED; goto done;
 	}
 	result = pcm_resource_x_s_source_ack_capacity_locked(ref.entry, state);
-	if (result != RESOURCE_X_APPLY_APPLIED) goto done;
+	if (result != RESOURCE_X_APPLY_APPLIED) {
+		if (result == RESOURCE_X_APPLY_LOCAL_WAIT && why)
+			cluster_wait_probe_mismatch(why, 2101, "ack_send_slot_state", state->holder_status_intent.slot.state, RESOURCE_X_INTENT_SLOT_EMPTY);
+		goto done;
+	}
 	had_pi = state->pi_carrier.pi_refs != 0;
 	if (!state->pi_carrier.pi_refs && state->pi_carrier.transport_refs
 		&& !pcm_resource_x_s_source_block_matches(state, &canonical)) {
 		if (pg_atomic_read_u64(&ClusterPcm->trace_active_epoch) != 0)
 			pcm_rx_trace_carrier(state, &canonical.common, RESOURCE_X_DELIVERY_TRACE_CARRIER_BUSY);
+		if (why) cluster_wait_probe_mismatch(why, 2104, "transport_only_refs", state->pi_carrier.transport_refs, 0);
 		result = RESOURCE_X_APPLY_LOCAL_WAIT; goto done;
 	}
 	if (state->pi_carrier.pi_refs && !pcm_resource_x_s_source_block_matches(state, &canonical)) {
@@ -29785,25 +29884,43 @@ pcm_resource_x_acquire_s_source_prepare_internal(const ResourceXDecodedFrame *bl
 			&& canonical.body.acquire_decision.source_node != cluster_node_id
 			&& cluster_pi_ordinary_version_fork(ref.entry->tag.forkNum);
 
-		if ((replacement == NULL && image.kind != RESOURCE_X_WIRE_BLOCKED_TO_N) || r4_generation == 0
-			|| (claim != NULL && (state->holder_coverage_claimed != (replacement != NULL && replacement->coverage_job ? 1 : 0)
-				|| !pcm_resource_x_s_source_coverage_valid(ref.entry, state, NULL)))
-			|| state->pi_carrier.transport_refs || state->pi_carrier.completed.flags != 0
-			|| state->pi_carrier.pi_revision >= UINT64_MAX - 1
-			|| state->holder_status_intent.slot.state != RESOURCE_X_INTENT_SLOT_EMPTY
-			|| state->holder_image_intent.state != RESOURCE_X_INTENT_SLOT_EMPTY
-			|| state->holder_pi_first.source_flags != 0
-			|| (claim == NULL && ref.entry->resource_x_source_drain.r4_record_generation != 0)
-			|| (replacement != NULL && (memcmp(&state->pi_carrier, &replacement->carrier, sizeof(state->pi_carrier)) != 0
-				|| !pcm_local_pi_snapshot_locked(ref.entry, &local)
-				|| memcmp(&local, &replacement->local, sizeof(local)) != 0))
-			|| !pcm_resource_x_s_source_pair_valid(ref.entry, state)
-			|| !pcm_resource_x_pi_prior_settlement_locked(ref.entry, state, &canonical, &prior)
-			|| !pcm_resource_x_pi_prior_body_locked(ref.entry, state, &prior)
+		if (((replacement == NULL && image.kind != RESOURCE_X_WIRE_BLOCKED_TO_N
+			&& cluster_wait_probe_mismatch(why, 2110, "no_replacement_image_kind", image.kind, RESOURCE_X_WIRE_BLOCKED_TO_N))) || (r4_generation == 0
+			&& cluster_wait_probe_mismatch(why, 2111, "r4_generation_nonzero", r4_generation, 1))
+			|| (claim != NULL && ((state->holder_coverage_claimed != (replacement != NULL && replacement->coverage_job ? 1 : 0)
+			&& cluster_wait_probe_mismatch(why, 2112, "coverage_claimed", state->holder_coverage_claimed, replacement != NULL && replacement->coverage_job))
+				|| (!pcm_resource_x_s_source_coverage_valid(ref.entry, state, NULL)
+			&& cluster_wait_probe_mismatch(why, 2113, "coverage_valid", 0, 1))))
+			|| (state->pi_carrier.transport_refs && cluster_wait_probe_mismatch(why, 2114, "transport_refs", state->pi_carrier.transport_refs, 0)) || (state->pi_carrier.completed.flags != 0
+			&& cluster_wait_probe_mismatch(why, 2115, "carrier_completed_flags", state->pi_carrier.completed.flags, 0))
+			|| (state->pi_carrier.pi_revision >= UINT64_MAX - 1
+			&& cluster_wait_probe_mismatch(why, 2116, "pi_revision_limit", state->pi_carrier.pi_revision, UINT64_MAX - 2))
+			|| (state->holder_status_intent.slot.state != RESOURCE_X_INTENT_SLOT_EMPTY
+			&& cluster_wait_probe_mismatch(why, 2117, "status_slot", state->holder_status_intent.slot.state, RESOURCE_X_INTENT_SLOT_EMPTY))
+			|| (state->holder_image_intent.state != RESOURCE_X_INTENT_SLOT_EMPTY
+			&& cluster_wait_probe_mismatch(why, 2118, "image_slot", state->holder_image_intent.state, RESOURCE_X_INTENT_SLOT_EMPTY))
+			|| (state->holder_pi_first.source_flags != 0
+			&& cluster_wait_probe_mismatch(why, 2119, "first_source_flags", state->holder_pi_first.source_flags, 0))
+			|| (claim == NULL && (ref.entry->resource_x_source_drain.r4_record_generation != 0
+			&& cluster_wait_probe_mismatch(why, 2120, "source_drain_generation", ref.entry->resource_x_source_drain.r4_record_generation, 0)))
+			|| (replacement != NULL && ((memcmp(&state->pi_carrier, &replacement->carrier, sizeof(state->pi_carrier)) != 0
+			&& cluster_wait_probe_mismatch(why, 2121, "carrier_snapshot_equal", 0, 1))
+				|| (!pcm_local_pi_snapshot_locked(ref.entry, &local)
+			&& cluster_wait_probe_mismatch(why, 2122, "local_pi_snapshot", 0, 1))
+				|| (memcmp(&local, &replacement->local, sizeof(local)) != 0
+			&& cluster_wait_probe_mismatch(why, 2123, "local_snapshot_equal", 0, 1))))
+			|| (!pcm_resource_x_s_source_pair_valid(ref.entry, state)
+			&& cluster_wait_probe_mismatch(why, 2124, "prior_pair_valid", 0, 1))
+			|| (!pcm_resource_x_pi_prior_settlement_locked(ref.entry, state, &canonical, &prior)
+			&& cluster_wait_probe_mismatch(why, 2125, "prior_settlement_valid", 0, 1))
+			|| (!pcm_resource_x_pi_prior_body_locked(ref.entry, state, &prior)
+			&& cluster_wait_probe_mismatch(why, 2126, "prior_body_valid", 0, 1))
 			|| (buffer_id == state->holder_acquire_s_buffer_id
-				&& (prepared->generation < state->pi_carrier.completed.generation
+				&& ((prepared->generation < state->pi_carrier.completed.generation
+			&& cluster_wait_probe_mismatch(why, 2127, "prepared_generation_at_least_completed", prepared->generation, state->pi_carrier.completed.generation))
 					|| (state->pi_carrier.completed.pcm_state == PCM_STATE_N
-						&& prepared->generation == state->pi_carrier.completed.generation)))) {
+						&& (prepared->generation == state->pi_carrier.completed.generation
+			&& cluster_wait_probe_mismatch(why, 2128, "prepared_generation_after_N", prepared->generation, state->pi_carrier.completed.generation + 1)))))) {
 			if (state->pi_carrier.transport_refs && pg_atomic_read_u64(&ClusterPcm->trace_active_epoch) != 0)
 				pcm_rx_trace_carrier(state, &canonical.common, RESOURCE_X_DELIVERY_TRACE_CARRIER_BUSY);
 			result = RESOURCE_X_APPLY_LOCAL_WAIT; goto done;
@@ -29842,10 +29959,13 @@ pcm_resource_x_acquire_s_source_prepare_internal(const ResourceXDecodedFrame *bl
 		if (state->holder_image.valid == RESOURCE_X_HOLDER_LOCAL_PI) {
 			bool source = canonical.body.acquire_decision.source_node == cluster_node_id;
 
-			if (image.kind != (source ? RESOURCE_X_WIRE_IMAGE_ENVELOPE : RESOURCE_X_WIRE_BLOCKED_TO_N)
-				|| (source && replacement == NULL)
-				|| (!independent && (replacement == NULL || (!replacement->coverage_job && !replacement->versioned)) && memcmp(page_bytes,
-					state->holder_image.payload + offsetof(ClusterPcmResourceXLocalPiBody, page), BLCKSZ) != 0)) {
+			if ((image.kind != (source ? RESOURCE_X_WIRE_IMAGE_ENVELOPE : RESOURCE_X_WIRE_BLOCKED_TO_N)
+			&& cluster_wait_probe_mismatch(why, 2129, "outgoing_kind", image.kind, source ? RESOURCE_X_WIRE_IMAGE_ENVELOPE : RESOURCE_X_WIRE_BLOCKED_TO_N))
+				|| ((source && replacement == NULL
+			&& cluster_wait_probe_mismatch(why, 2130, "source_has_replacement", 0, 1)))
+				|| (!independent && (replacement == NULL || (!replacement->coverage_job && !replacement->versioned)) && (memcmp(page_bytes,
+					state->holder_image.payload + offsetof(ClusterPcmResourceXLocalPiBody, page), BLCKSZ) != 0
+			&& cluster_wait_probe_mismatch(why, 2131, "local_body_bytes_equal", 0, 1)))) {
 				result = RESOURCE_X_APPLY_LOCAL_WAIT; goto done;
 			}
 		}
@@ -29853,7 +29973,7 @@ pcm_resource_x_acquire_s_source_prepare_internal(const ResourceXDecodedFrame *bl
 		 * endpoints may belong to different threads and retain separate owners. */
 		if (image.kind == RESOURCE_X_WIRE_BLOCKED_TO_N
 			&& !pcm_resource_x_s_holder_keep_pi(ref.entry, state, prepared, page_bytes, page_wal,
-				replacement != NULL && replacement->coverage_job, independent, &image, &retained_pi_crc, &retained_foreign_revision)) {
+				replacement != NULL && replacement->coverage_job, independent, &image, &retained_pi_crc, &retained_foreign_revision, why)) {
 			result = RESOURCE_X_APPLY_LOCAL_WAIT; goto done;
 		}
 		replace = true;
@@ -30007,8 +30127,19 @@ pcm_resource_x_acquire_s_source_prepare_internal(const ResourceXDecodedFrame *bl
 	}
 	result = RESOURCE_X_APPLY_APPLIED;
 done:
+	if (why && result == RESOURCE_X_APPLY_LOCAL_WAIT && state) {
+		observed_phase = ref.entry->resource_x_bootstrap_round.phase;
+		why->pi_known = true;
+		why->pi_refs = state->pi_carrier.pi_refs;
+		why->transport_refs = state->pi_carrier.transport_refs;
+		why->pi_revision = state->pi_carrier.pi_revision;
+	}
 	LWLockRelease(&ref.entry->entry_lock.lock);
 	pcm_entry_ref_release(&ref);
+	if (why && result == RESOURCE_X_APPLY_LOCAL_WAIT)
+		cluster_wait_probe_native(21, why->id, why, &canonical.common.logical_assertion.resource,
+			canonical.common.logical_assertion.requester_node, canonical.common.assertion_sequence,
+			canonical.common.master_session_incarnation, observed_phase, buffer_id, prepared);
 	if (version == PCM_PI_VERSION_OLDER || version == PCM_PI_VERSION_ORIGIN_CONFLICT ||
 		version == PCM_PI_VERSION_WAL_CONFLICT || version == PCM_PI_VERSION_IMAGE_CONFLICT)
 		pcm_pi_version_event(version == PCM_PI_VERSION_OLDER ? "PI_SUPERSEDE_OLDER" :
@@ -30149,6 +30280,13 @@ pcm_resource_x_acquire_s_source_covered_prepare(const ResourceXDecodedFrame *blo
 				result = pcm_resource_x_acquire_s_source_prepare_internal(&canonical, master, buffer_id, prepared,
 					page.data, &wal, requester_connection, master_connection, r4_generation, authenticated_connection,
 					claim, needs_proof ? replacement : NULL);
+			else if (cluster_trace_tx_identity) {
+				ClusterWaitProbeReason why = {proven ? 2162 : 2161,
+					proven ? "coverage_WAL_retain" : "coverage_proven", 0, 1};
+				cluster_wait_probe_native(21, why.id, &why, tag,
+					canonical.common.logical_assertion.requester_node, canonical.common.assertion_sequence,
+					canonical.common.master_session_incarnation, -1, buffer_id, prepared);
+			}
 		}
 	}
 	PG_FINALLY();
@@ -30203,6 +30341,12 @@ pcm_pi_capture_replacement(const ResourceXDecodedFrame *block, const ResourceXSo
 			result = pcm_resource_x_acquire_s_source_prepare_internal(block, work->master_node,
 				buffer_id, prepared, page_bytes, wal, requester_connection, master_connection,
 				work->r4_record_generation, work->authenticated_connection_generation, work, replacement);
+		else if (cluster_trace_tx_identity) {
+			ClusterWaitProbeReason why = {2160, "replacement_WAL_retain", 0, 1};
+			cluster_wait_probe_native(21, why.id, &why, &work->request.logical_assertion.resource,
+				work->request.logical_assertion.requester_node, work->request.assertion_sequence,
+				work->request.master_session_incarnation, -1, buffer_id, prepared);
+		}
 	}
 	PG_FINALLY();
 	{
@@ -31056,7 +31200,7 @@ cluster_pcm_lock_resource_x_quiet_pi_exact(int32 buffer_id, const ClusterPcmOwnS
 			image_wal = local.last;
 		if (!cluster_page_wal_same_mutation_v1(wal, &image_wal))
 			goto done;
-		valid = pcm_resource_x_resident_preserved_locked(entry, native, page, false) == RESOURCE_X_APPLY_APPLIED;
+		valid = pcm_resource_x_resident_preserved_locked(entry, native, page, false, NULL) == RESOURCE_X_APPLY_APPLIED;
 	}
 done:
 	LWLockRelease(&entry->entry_lock.lock);
@@ -31116,7 +31260,7 @@ cluster_pcm_lock_resource_x_resident_pi_wait_exact(int32 buffer_id, const Cluste
 		if (pcm_resource_x_s_preemption_complete(round)
 			? cluster_pcm_own_snapshot_equal_exact(&round->preempted_base, &base)
 			: round->request.observed_mode == PCM_STATE_N)
-			valid = pcm_resource_x_resident_preserved_locked(ref.entry, &base, page, false) == RESOURCE_X_APPLY_APPLIED;
+			valid = pcm_resource_x_resident_preserved_locked(ref.entry, &base, page, false, NULL) == RESOURCE_X_APPLY_APPLIED;
 		if (valid && require_empty_pi_history) {
 			static const ClusterPageWalBindingV1 empty_wal;
 			ClusterPcmLocalPiSnapshotV1 local;

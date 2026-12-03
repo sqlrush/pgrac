@@ -3403,16 +3403,37 @@ cluster_bufmgr_pcm_own_acquire_preserve_resident_exact(BufferDesc *buf,
 	if (LWLockHeldByMe(content)) return RESOURCE_X_APPLY_BAD_STATE;
 	own = cluster_bufmgr_pcm_own_acquire_intent_exact(buf, base, episode->reservation_token,
 		episode->path, admission, episode, &checked);
-	if (own != CLUSTER_PCM_OWN_OK)
+	if (own != CLUSTER_PCM_OWN_OK) {
+		if (own == CLUSTER_PCM_OWN_BUSY) {
+			if (cluster_trace_tx_identity) {
+			ClusterWaitProbeReason reason = {2501, "native_intent_current", own, CLUSTER_PCM_OWN_OK};
+			cluster_wait_probe_native(25, 2501, &reason, &base->tag, cluster_node_id,
+				0, 0, -1, buf->buf_id, base);
+		}
+		}
 		return own == CLUSTER_PCM_OWN_BUSY ? RESOURCE_X_APPLY_LOCAL_WAIT : RESOURCE_X_APPLY_STALE;
+	}
 	/* Avoid a page copy for the ordinary no-PI case. The original entry
 	 * preflight still rechecks capacity atomically with round preparation. */
 	if (!cluster_pcm_local_pi_snapshot_v1(base->tag, &pi)) return RESOURCE_X_APPLY_RECOVERY_BLOCKED;
 	if (pi.first.record_start == 0) return RESOURCE_X_APPLY_APPLIED;
 	write_generation = pg_atomic_read_u64(&ClusterPcmOwnArray[buf->buf_id].write_io_generation);
-	if ((write_generation & 1) != 0 || write_generation >= UINT64_MAX-1)
+	if ((write_generation & 1) != 0 || write_generation >= UINT64_MAX-1) {
+		if (cluster_trace_tx_identity) {
+			ClusterWaitProbeReason reason = {2502, "write_generation_available", write_generation, write_generation & ~UINT64_C(1)};
+			cluster_wait_probe_native(25, 2502, &reason, &base->tag, cluster_node_id,
+				0, 0, -1, buf->buf_id, base);
+		}
 		return RESOURCE_X_APPLY_LOCAL_WAIT;
-	if (!LWLockConditionalAcquire(content, LW_EXCLUSIVE)) return RESOURCE_X_APPLY_LOCAL_WAIT;
+	}
+	if (!LWLockConditionalAcquire(content, LW_EXCLUSIVE)) {
+		if (cluster_trace_tx_identity) {
+			ClusterWaitProbeReason reason = {2503, "exclusive_content_available", 0, 1};
+			cluster_wait_probe_native(25, 2503, &reason, &base->tag, cluster_node_id,
+				0, 0, -1, buf->buf_id, base);
+		}
+		return RESOURCE_X_APPLY_LOCAL_WAIT;
+	}
 	expected = *base; expected.flags = PCM_OWN_FLAG_GRANT_PENDING;
 	expected.reservation_token = episode->reservation_token;
 	PG_TRY();
@@ -3429,8 +3450,16 @@ cluster_bufmgr_pcm_own_acquire_preserve_resident_exact(BufferDesc *buf,
 	if (!captured) return RESOURCE_X_APPLY_STALE;
 	own = cluster_bufmgr_pcm_own_acquire_intent_exact(buf, base, episode->reservation_token,
 		episode->path, admission, episode, &checked);
-	if (own != CLUSTER_PCM_OWN_OK)
+	if (own != CLUSTER_PCM_OWN_OK) {
+		if (own == CLUSTER_PCM_OWN_BUSY) {
+			if (cluster_trace_tx_identity) {
+			ClusterWaitProbeReason reason = {2504, "native_intent_current", own, CLUSTER_PCM_OWN_OK};
+			cluster_wait_probe_native(25, 2504, &reason, &base->tag, cluster_node_id,
+				0, 0, -1, buf->buf_id, base);
+		}
+		}
 		return own == CLUSTER_PCM_OWN_BUSY ? RESOURCE_X_APPLY_LOCAL_WAIT : RESOURCE_X_APPLY_STALE;
+	}
 	return cluster_pcm_lock_resource_x_resident_image_preserved_layout(base, page.data, buf->standard_main_page);
 }
 
@@ -3787,7 +3816,8 @@ cluster_bufmgr_pcm_own_acquire_stage_release_exact(BufferDesc *buf,
 
 static bool
 cluster_bufmgr_resource_x_wait_retry(LWLock *content_lock, int32 buffer_id,
-								 uint32 wait_index, bool *barrier_refused)
+								 uint32 wait_index, bool *barrier_refused, int branch,
+								 const char *predicate, uint64 value, uint64 request)
 {
 	ResourceXGateSnapshot gate;
 	long delay_ms;
@@ -3816,6 +3846,8 @@ cluster_bufmgr_resource_x_wait_retry(LWLock *content_lock, int32 buffer_id,
 	CHECK_FOR_INTERRUPTS();
 	if (cluster_trace_tx_identity) {
 		ClusterWaitTrace wait = {0};
+		BufferTag slot_tag = {0};
+		int tag_scope = 0;
 		wait.site = CLWAIT_SITE_RESOURCE_X_RETRY;
 		wait.buffer = buffer_id + 1;
 		wait.formation = gate.formation;
@@ -3828,13 +3860,22 @@ cluster_bufmgr_resource_x_wait_retry(LWLock *content_lock, int32 buffer_id,
 		if (buffer_id >= 0 && buffer_id < NBuffers && ClusterPcmOwnArray != NULL) {
 			BufferDesc *buf = GetBufferDescriptor(buffer_id);
 			uint32 state = pg_atomic_read_u32(&buf->state);
+			if (wait.private_pins > 0) {
+				slot_tag = buf->tag;
+				tag_scope = 2;
+			}
 			/* One original header-lock CAS, never a spin/retry. The tuple
 			 * belongs to this sampled slot; only a caller pin binds its tag. */
 			if (!(state & BM_LOCKED) && pg_atomic_compare_exchange_u32(
 				&buf->state, &state, state | BM_LOCKED)) {
+				if (state & BM_TAG_VALID) {
+					slot_tag = buf->tag;
+					tag_scope = wait.private_pins > 0 ? 2 : 1;
+				}
 				wait.entry_known = true;
 				wait.buffer_state = state;
 				wait.own_state = buf->pcm_state;
+				wait.buffer_type = buf->buffer_type;
 				wait.own_generation = cluster_pcm_own_gen_get(buffer_id);
 				wait.reservation = cluster_pcm_own_reservation_token_get(buffer_id);
 				wait.own_flags = cluster_pcm_own_flags_get(buffer_id);
@@ -3846,6 +3887,19 @@ cluster_bufmgr_resource_x_wait_retry(LWLock *content_lock, int32 buffer_id,
 				}
 				UnlockBufHdr(buf, state | BM_LOCKED);
 			}
+		}
+
+		{
+			ClusterWaitProbeState probe = {
+				.tag = slot_tag, .tag_scope = tag_scope, .site = wait.site, .branch = branch,
+				.requester = cluster_node_id, .request = request, .round = -1,
+				.buf_id = buffer_id, .native_known = wait.entry_known,
+				.pcm = wait.own_state, .page_type = wait.buffer_type, .flags = wait.own_flags,
+				.generation = wait.own_generation, .token = wait.reservation
+			};
+			ClusterWaitProbeReason why = {branch, predicate, value, 0};
+
+			cluster_wait_probe_report(&probe, &why);
 		}
 		cluster_content_trace_wait_set(CLCONTENT_RETRY, &wait);
 	}
@@ -4488,7 +4542,8 @@ cluster_bufmgr_pcm_begin_grant_reservation_wait(BufferDesc *buf, PcmLockMode req
 			{
 				if (!cluster_bufmgr_resource_x_wait_retry(
 						BufferDescriptorGetContentLock(buf), buf->buf_id,
-						waits, barrier_refused))
+						waits, barrier_refused,
+					1501, "local_s_barrier", 1, 0))
 					return result;
 				if (waits < PG_UINT32_MAX)
 					waits++;
@@ -4510,7 +4565,8 @@ cluster_bufmgr_pcm_begin_grant_reservation_wait(BufferDesc *buf, PcmLockMode req
 			{
 				wait_reason = CLUSTER_PCM_GRANT_WAIT_RESOURCE_X_BARRIER;
 				if (!cluster_bufmgr_resource_x_wait_retry(
-						content_lock, buf->buf_id, waits, barrier_refused))
+						content_lock, buf->buf_id, waits, barrier_refused,
+					1502, "reclaim_local_s_barrier", 1, 0))
 					return result;
 				if (waits < PG_UINT32_MAX)
 					waits++;
@@ -4545,7 +4601,8 @@ cluster_bufmgr_pcm_begin_grant_reservation_wait(BufferDesc *buf, PcmLockMode req
 			return result;
 		if (!cluster_bufmgr_resource_x_wait_retry(
 				BufferDescriptorGetContentLock(buf), buf->buf_id,
-				waits, barrier_refused))
+				waits, barrier_refused,
+					1503, "grant_wait_reason", wait_reason, 0))
 			return result;
 		if (waits < PG_UINT32_MAX)
 			waits++;
@@ -4609,7 +4666,8 @@ cluster_bufmgr_pcm_retry_denied_rearm(BufferDesc *buf, PcmLockMode pcm_mode,
 
 	if (!cluster_bufmgr_resource_x_wait_retry(
 			BufferDescriptorGetContentLock(buf), buf->buf_id,
-			wait_index, barrier_refused))
+			wait_index, barrier_refused,
+					1504, "reservation_retry", own_result, 0))
 		return CLUSTER_BUFMGR_PCM_RETRY_BARRIER_REFUSED;
 
 	own_result = cluster_bufmgr_pcm_begin_grant_reservation_wait(
@@ -5072,7 +5130,8 @@ cluster_bufmgr_pcm_x_writer_track_target_direct_init(
 			/* No ledger or permission is exported during an observation gap.
 			 * Revalidate the original post-T3 ownership after every wait. */
 			(void)cluster_bufmgr_resource_x_wait_retry(BufferDescriptorGetContentLock(buf),
-													   buf->buf_id, 0, NULL);
+													   buf->buf_id, 0, NULL,
+					1505, "writer_context_recheck", context_result, 0);
 			continue;
 		}
 		if (context_result != RESOURCE_X_APPLY_APPLIED) {
@@ -5158,7 +5217,8 @@ cluster_bufmgr_pcm_x_writer_activate(
 		 * reuse a physical snapshot taken before releasing that lock. */
 			LWLockRelease(entry->content_lock);
 			cluster_content_trace_pair_event(BufferDescriptorGetBuffer(buf), CLPAIR_ACTIVATE_WAIT, context_result);
-			(void)cluster_bufmgr_resource_x_wait_retry(entry->content_lock, buf->buf_id, 0, NULL);
+			(void)cluster_bufmgr_resource_x_wait_retry(entry->content_lock, buf->buf_id, 0, NULL,
+					1506, "direct_init_context", context_result, 0);
 			LWLockAcquire(entry->content_lock, LW_EXCLUSIVE);
 			continue;
 		}
@@ -5671,7 +5731,8 @@ cluster_bufmgr_pcm_join_aux_direct_init_exact(
 	{
 		(void) cluster_bufmgr_resource_x_wait_retry(
 			BufferDescriptorGetContentLock(buf), buf->buf_id,
-			wait_index, NULL);
+			wait_index, NULL,
+					1507, "terminal_round_observation", result, 0);
 	}
 	else if ((result != RESOURCE_X_APPLY_APPLIED
 		 && result != RESOURCE_X_APPLY_DUPLICATE)
@@ -6029,7 +6090,8 @@ cluster_bufmgr_pcm_gate_direct_init(BufferDesc *buf, ClusterPcmDirectInitKind ki
 				 * no header/content lock. Resample the whole descriptor and
 				 * validate that same proof after the observation recovers. */
 					(void)cluster_bufmgr_resource_x_wait_retry(BufferDescriptorGetContentLock(buf),
-															   buf->buf_id, 0, NULL);
+															   buf->buf_id, 0, NULL,
+					1508, "activation_context", resource_x_result, 0);
 					continue;
 				}
 				if (resource_x_result != RESOURCE_X_APPLY_APPLIED) {
@@ -6335,6 +6397,59 @@ cluster_buffer_trace_tx_wait(ClusterWaitTraceSite site, uint64 wait_seq,
 	if (summary.snapshot == 0)
 		return;
 	cluster_wait_trace_emit(CLWAIT_TX_SUMMARY, &summary);
+}
+#endif
+
+
+#ifdef USE_PGRAC_CLUSTER
+typedef struct ProbeHolds {
+	char *dst;
+	Size size, used;
+	unsigned omitted;
+} ProbeHolds;
+
+static void
+probe_hold(ProbeHolds *out, char kind, Buffer buffer, int value)
+{
+	int written;
+	const BufferTag *tag;
+
+	if (out->size - out->used < 96) {
+		out->omitted++;
+		return;
+	}
+	tag = &GetBufferDescriptor(buffer-1)->tag;
+	written = snprintf(out->dst+out->used, out->size-out->used, "%c%d:%d@%u/%u/%u/%d/%u ",
+					   kind, buffer, value, tag->spcOid, tag->dbOid, tag->relNumber, tag->forkNum, tag->blockNum);
+	out->used += written;
+}
+
+static void
+probe_held_lock(LWLock *lock, LWLockMode mode, void *context)
+{
+	BufferDesc *buf = BufferDescriptorFromContentLock(lock);
+
+	if (buf) probe_hold(context, 'L', BufferDescriptorGetBuffer(buf), mode);
+}
+
+void
+cluster_buffer_probe_holds(char *dst, Size size)
+{
+	ProbeHolds out = {dst, size, 0, 0};
+
+	ForEachLWLockHeldByMe(probe_held_lock, &out);
+	for (int i = 0; i < REFCOUNT_ARRAY_ENTRIES; i++)
+		if (PrivateRefCountArray[i].refcount > 0)
+			probe_hold(&out, 'P', PrivateRefCountArray[i].buffer, PrivateRefCountArray[i].refcount);
+	if (PrivateRefCountOverflowed && PrivateRefCountHash) {
+		HASH_SEQ_STATUS scan;
+		PrivateRefCountEntry *entry;
+
+		hash_seq_init(&scan, PrivateRefCountHash);
+		while ((entry = hash_seq_search(&scan)) != NULL)
+			if (entry->refcount > 0) probe_hold(&out, 'P', entry->buffer, entry->refcount);
+	}
+	snprintf(dst+out.used, size-out.used, "omitted=%u", out.omitted);
 }
 #endif
 
@@ -7656,6 +7771,12 @@ static void
 cluster_bufmgr_resident_release_unissued(ClusterBufmgrFirstFill *read)
 {
 	Assert(read->resident && read->pending && !read->request.round_prepared);
+	if (cluster_trace_tx_identity) {
+		ClusterWaitProbeReason why = {2601, "withdraw_unissued_reservation", read->token, 0};
+		cluster_wait_probe_native(26, 2601, &why, &read->base.tag, cluster_node_id,
+			read->request.prepared.common.assertion_sequence, read->request.master_session,
+			-1, read->buf->buf_id, &read->base);
+	}
 	cluster_bufmgr_first_fill_cleanup(read->buf, read);
 	Assert(!read->pending && !read->request.admission.entered);
 	memset(&read->request, 0, sizeof(read->request));
@@ -7807,6 +7928,7 @@ cluster_bufmgr_pcm_acquire_resident_x(BufferDesc *buf, const BufferTag *expected
 
 			result = RESOURCE_X_APPLY_NOT_FOUND;
 			for (;;) {
+				ClusterWaitProbeReason why = {1509, "native_resident_reservation", 0, 0};
 				native = cluster_bufmgr_pcm_own_snapshot(buf, &read->base);
 				if (native != CLUSTER_PCM_OWN_OK
 					|| !BufferTagsEqual(expected, &read->base.tag)) {
@@ -7819,10 +7941,10 @@ cluster_bufmgr_pcm_acquire_resident_x(BufferDesc *buf, const BufferTag *expected
 					result = RESOURCE_X_APPLY_RECOVERY_BLOCKED;
 					break;
 				}
-				if (read->base.flags == 0 && cluster_pcm_own_delivery_attempt_get(buf->buf_id) == 0
-					&& read->base.writer_activation_token == 0 && read->base.resource_x_activation_generation == 0
-					&& (read->base.semantic_buf_state & BM_IO_IN_PROGRESS) == 0
-					&& (pg_atomic_read_u64(&ClusterPcmOwnArray[buf->buf_id].write_io_generation) & 1) == 0) {
+				if (cluster_wait_probe_is_zero(&why, 1509, "native_flags", read->base.flags) && cluster_wait_probe_is_zero(&why, 1509, "delivery_attempt", cluster_pcm_own_delivery_attempt_get(buf->buf_id))
+					&& cluster_wait_probe_is_zero(&why, 1509, "writer_activation", read->base.writer_activation_token) && cluster_wait_probe_is_zero(&why, 1509, "activation_generation", read->base.resource_x_activation_generation)
+					&& cluster_wait_probe_is_zero(&why, 1509, "IO_in_progress", read->base.semantic_buf_state & BM_IO_IN_PROGRESS)
+					&& cluster_wait_probe_is_zero(&why, 1509, "write_IO_generation_odd", pg_atomic_read_u64(&ClusterPcmOwnArray[buf->buf_id].write_io_generation) & 1)) {
 					if (read->base.pcm_state == PCM_STATE_N
 						? read->base.semantic_buf_state != (BM_TAG_VALID | BM_VALID)
 							|| (read->base.buffer_type != BUF_TYPE_CURRENT && read->base.buffer_type != BUF_TYPE_PI)
@@ -7839,13 +7961,15 @@ cluster_bufmgr_pcm_acquire_resident_x(BufferDesc *buf, const BufferTag *expected
 						result = RESOURCE_X_APPLY_APPLIED;
 						break;
 					}
+					why.actual = native;
 					if (native != CLUSTER_PCM_OWN_BUSY && native != CLUSTER_PCM_OWN_STALE) {
 						result = RESOURCE_X_APPLY_RECOVERY_BLOCKED;
 						break;
 					}
 				}
 				if (!cluster_bufmgr_resource_x_wait_retry(BufferDescriptorGetContentLock(buf),
-						buf->buf_id, waits, barrier)) {
+						buf->buf_id, waits, barrier,
+					1509, why.field, why.actual, 0)) {
 					result = RESOURCE_X_APPLY_RECOVERY_BLOCKED;
 					break;
 				}
@@ -7863,7 +7987,8 @@ cluster_bufmgr_pcm_acquire_resident_x(BufferDesc *buf, const BufferTag *expected
 					break;
 				}
 				if (!cluster_bufmgr_resource_x_wait_retry(BufferDescriptorGetContentLock(buf),
-						buf->buf_id, waits, barrier)) {
+						buf->buf_id, waits, barrier,
+					1510, "unissued_resident_x", result, 0)) {
 					result = RESOURCE_X_APPLY_RECOVERY_BLOCKED;
 					break;
 				}
@@ -7903,7 +8028,8 @@ cluster_bufmgr_pcm_acquire_resident_x(BufferDesc *buf, const BufferTag *expected
 					if (result != RESOURCE_X_APPLY_LOCAL_WAIT)
 						break;
 					if (!cluster_bufmgr_resource_x_wait_retry(BufferDescriptorGetContentLock(buf),
-							buf->buf_id, waits, barrier))
+							buf->buf_id, waits, barrier,
+					1511, "resident_x_install", result, read->request.prepared.common.assertion_sequence))
 						break;
 					if (waits < PG_UINT32_MAX) waits++;
 				}
@@ -7971,7 +8097,8 @@ cluster_bufmgr_pcm_lock_shared(BufferDesc *buf, bool *barrier_refused)
 				if (result == RESOURCE_X_APPLY_LOCAL_WAIT && !read->request.round_prepared) {
 					cluster_bufmgr_resident_release_unissued(read);
 					if (!cluster_bufmgr_resource_x_wait_retry(BufferDescriptorGetContentLock(buf),
-							buf->buf_id, waits, barrier_refused))
+							buf->buf_id, waits, barrier_refused,
+					1512, "unissued_resident_s", result, 0))
 						break;
 					if (waits < PG_UINT32_MAX) waits++;
 					continue;
@@ -7997,7 +8124,8 @@ cluster_bufmgr_pcm_lock_shared(BufferDesc *buf, bool *barrier_refused)
 						/* PI/write completion is a local event under this same
 						 * prepared E, not permission to request another source. */
 						if (!cluster_bufmgr_resource_x_wait_retry(BufferDescriptorGetContentLock(buf),
-								buf->buf_id, waits, barrier_refused))
+								buf->buf_id, waits, barrier_refused,
+					1513, "resident_s_install", result, read->request.prepared.common.assertion_sequence))
 							break;
 						if (waits < PG_UINT32_MAX) waits++;
 					}
@@ -8483,7 +8611,8 @@ retry_lookup:
 		{
 			(void) cluster_bufmgr_resource_x_wait_retry(
 				BufferDescriptorGetContentLock(buf), buf->buf_id,
-				aux_pin_waits, NULL);
+				aux_pin_waits, NULL,
+					1514, "lookup_pin", pin_result, 0);
 			if (aux_pin_waits < PG_UINT32_MAX)
 				aux_pin_waits++;
 			goto retry_lookup;
@@ -8589,7 +8718,8 @@ retry_lookup:
 		{
 			(void) cluster_bufmgr_resource_x_wait_retry(
 				BufferDescriptorGetContentLock(existing_buf_hdr),
-				existing_buf_hdr->buf_id, aux_pin_waits, NULL);
+				existing_buf_hdr->buf_id, aux_pin_waits, NULL,
+					1515, "lookup_existing_pin", pin_result, 0);
 			if (aux_pin_waits < PG_UINT32_MAX)
 				aux_pin_waits++;
 			goto retry_lookup;
@@ -9064,7 +9194,8 @@ cluster_bufmgr_resource_x_target_evict_locked(
 			if (publish_result != RESOURCE_X_APPLY_BAD_STATE || !retry_pending)
 				break;
 			(void)cluster_bufmgr_resource_x_wait_retry(BufferDescriptorGetContentLock(buf),
-													   buf->buf_id, 0, NULL);
+													   buf->buf_id, 0, NULL,
+					1516, "eviction_publication", publish_result, 0);
 		}
 	}
 	PG_CATCH();
@@ -10651,7 +10782,8 @@ retry_extend_collision:
 			{
 				(void) cluster_bufmgr_resource_x_wait_retry(
 					BufferDescriptorGetContentLock(existing_hdr),
-					existing_hdr->buf_id, aux_pin_waits, NULL);
+					existing_hdr->buf_id, aux_pin_waits, NULL,
+					1517, "extend_existing_pin", pin_result, 0);
 				if (aux_pin_waits < PG_UINT32_MAX)
 					aux_pin_waits++;
 				goto retry_extend_collision;
@@ -17739,6 +17871,9 @@ cluster_page_data_pi_ack_free_v1(ClusterPiPhysicalAckV1 **ack)
 void
 ReleaseBuffer(Buffer buffer)
 {
+#ifdef USE_PGRAC_CLUSTER
+	if (cluster_trace_tx_identity) cluster_wait_probe_flush(false);
+#endif
 	if (!BufferIsValid(buffer))
 		elog(ERROR, "bad buffer ID: %d", buffer);
 
@@ -28765,6 +28900,7 @@ cluster_bufmgr_shared_leave_release_x(BufferDesc *buf)
 		uint32		buf_state;
 		SMgrRelation reln;
 		bool		released;
+		ClusterWaitProbeReason why = {0};
 
 		ReservePrivateRefCountEntry();
 		buf_state = LockBufHdr(buf);
@@ -28773,14 +28909,15 @@ cluster_bufmgr_shared_leave_release_x(BufferDesc *buf)
 			UnlockBufHdr(buf, buf_state);
 			return false;
 		}
-		if (!cluster_bufmgr_pcm_aux_pin_admission_locked(buf)
-			|| cluster_pcm_own_flags_get(buf->buf_id) != 0
-			|| BUF_STATE_GET_REFCOUNT(buf_state) != 0
-			|| (buf_state & BM_IO_IN_PROGRESS) != 0)
+		if (!cluster_wait_probe_is_zero(&why, 1518, "aux_pin_admission_refused", !cluster_bufmgr_pcm_aux_pin_admission_locked(buf))
+			|| !cluster_wait_probe_is_zero(&why, 1518, "active_ownership_flag", cluster_pcm_own_flags_get(buf->buf_id))
+			|| !cluster_wait_probe_is_zero(&why, 1518, "pin_count", BUF_STATE_GET_REFCOUNT(buf_state))
+			|| !cluster_wait_probe_is_zero(&why, 1518, "IO_in_progress", buf_state & BM_IO_IN_PROGRESS))
 		{
 			UnlockBufHdr(buf, buf_state);
 			(void) cluster_bufmgr_resource_x_wait_retry(
-				BufferDescriptorGetContentLock(buf), buf->buf_id, 0, NULL);
+				BufferDescriptorGetContentLock(buf), buf->buf_id, 0, NULL,
+					1518, why.field, why.actual, 0);
 			continue;
 		}
 		if ((buf_state & (BM_TAG_VALID | BM_VALID)) != (BM_TAG_VALID | BM_VALID))
@@ -28808,7 +28945,8 @@ cluster_bufmgr_shared_leave_release_x(BufferDesc *buf)
 			return true;
 		}
 		(void) cluster_bufmgr_resource_x_wait_retry(
-			BufferDescriptorGetContentLock(buf), buf->buf_id, 0, NULL);
+			BufferDescriptorGetContentLock(buf), buf->buf_id, 0, NULL,
+					1519, "victim_invalidated", !released, 0);
 	}
 }
 

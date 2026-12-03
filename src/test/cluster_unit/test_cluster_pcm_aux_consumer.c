@@ -262,7 +262,8 @@ pg_attribute_unused() fixture_context_result(const ResourceXWriterUseContext *co
 
 static bool
 pg_attribute_unused()
-	fixture_observation_wait(LWLock *content, int32 buffer, uint32 wait_index, bool *barrier)
+	fixture_observation_wait(LWLock *content, int32 buffer, uint32 wait_index, bool *barrier,
+	int branch, const char *predicate, uint64 value, uint64 request)
 {
 	UT_ASSERT(content == BufferDescriptorGetContentLock(&fixture_buf));
 	UT_ASSERT_EQ(buffer, 0);

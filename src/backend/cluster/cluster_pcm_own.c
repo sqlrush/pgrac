@@ -33,6 +33,8 @@
 
 #include "cluster/cluster_pcm_own.h"
 #include "cluster/cluster_shmem.h"
+#include "cluster/cluster_guc.h"
+#include "cluster/cluster_wait_probe.h"
 
 ClusterPcmOwnEntry *ClusterPcmOwnArray = NULL;
 
@@ -174,6 +176,8 @@ cluster_pcm_own_reservation_begin_internal(int buf_id, uint64 expected_generatio
 	 * monotonic and is never cleared. */
 	pg_atomic_write_u64(&entry->reservation_token, old_token);
 	pg_atomic_write_u32(&entry->flags, reservation_flag);
+	if (cluster_trace_tx_identity)
+		cluster_wait_probe_edge(buf_id, expected_generation, old_token, 0, reservation_flag, "begin");
 	*out_token = old_token;
 	return CLUSTER_PCM_OWN_OK;
 }
@@ -218,6 +222,8 @@ cluster_pcm_own_reservation_abort_exact(int buf_id, uint64 expected_generation,
 		return CLUSTER_PCM_OWN_BUSY;
 
 	pg_atomic_write_u32(&entry->flags, 0);
+	if (cluster_trace_tx_identity)
+		cluster_wait_probe_edge(buf_id, expected_generation, reservation_token, reservation_flag, 0, "abort");
 	return CLUSTER_PCM_OWN_OK;
 }
 
@@ -257,6 +263,8 @@ cluster_pcm_own_reservation_handoff_exact(int buf_id, uint64 expected_generation
 		return CLUSTER_PCM_OWN_BUSY;
 
 	pg_atomic_write_u32(&entry->flags, target_flag);
+	if (cluster_trace_tx_identity)
+		cluster_wait_probe_edge(buf_id, expected_generation, reservation_token, source_flag, target_flag, "handoff");
 	return CLUSTER_PCM_OWN_OK;
 }
 
@@ -318,6 +326,8 @@ cluster_pcm_own_grant_commit_exact(int buf_id, uint64 expected_generation, uint6
 	generation++;
 	pg_atomic_write_u64(&entry->generation, generation);
 	pg_atomic_write_u32(&entry->flags, 0);
+	if (cluster_trace_tx_identity)
+		cluster_wait_probe_edge(buf_id, expected_generation, reservation_token, flags, 0, "grant");
 	*out_committed_generation = generation;
 	return CLUSTER_PCM_OWN_OK;
 }
@@ -368,6 +378,8 @@ cluster_pcm_own_delivery_read_commit_exact(int buf_id, uint64 expected_generatio
 	 * existing header lock makes this one coherent native transition. */
 	pg_atomic_write_u64(&entry->generation, expected_generation + 1);
 	pg_atomic_write_u32(&entry->flags, 0);
+	if (cluster_trace_tx_identity)
+		cluster_wait_probe_edge(buf_id, expected_generation, reservation_token, flags, 0, "read");
 	*out_committed_generation = expected_generation + 1;
 	return CLUSTER_PCM_OWN_OK;
 }
@@ -412,6 +424,8 @@ cluster_pcm_own_writer_grant_commit_exact(int buf_id, uint64 expected_generation
 	generation++;
 	pg_atomic_write_u64(&entry->generation, generation);
 	pg_atomic_write_u32(&entry->flags, 0);
+	if (cluster_trace_tx_identity)
+		cluster_wait_probe_edge(buf_id, expected_generation, reservation_token, flags, 0, "writer");
 	pg_atomic_write_u64(&entry->writer_activation_token, reservation_token);
 	*out_committed_generation = generation;
 	return CLUSTER_PCM_OWN_OK;
@@ -572,6 +586,8 @@ cluster_pcm_own_revoke_commit_exact(int buf_id, uint64 expected_generation,
 	generation++;
 	pg_atomic_write_u64(&entry->generation, generation);
 	pg_atomic_write_u32(&entry->flags, 0);
+	if (cluster_trace_tx_identity)
+		cluster_wait_probe_edge(buf_id, expected_generation, reservation_token, flags, 0, "revoke");
 	*out_committed_generation = generation;
 	return CLUSTER_PCM_OWN_OK;
 }
@@ -616,6 +632,8 @@ cluster_pcm_own_revoke_retain_commit_exact(int buf_id, uint64 expected_generatio
 	pg_atomic_write_u64(&entry->generation, generation);
 	/* Unlike an ordinary revoke, this token is the descriptor-retention pin.
 	 * Keep REVOKING published until exact image-record drain. */
+	if (cluster_trace_tx_identity)
+		cluster_wait_probe_edge(buf_id, expected_generation, reservation_token, flags, flags, "retain");
 	*out_committed_generation = generation;
 	return CLUSTER_PCM_OWN_OK;
 }
@@ -650,6 +668,8 @@ cluster_pcm_own_revoke_retain_release_exact(int buf_id, uint64 committed_generat
 		return CLUSTER_PCM_OWN_STALE;
 
 	pg_atomic_write_u32(&entry->flags, 0);
+	if (cluster_trace_tx_identity)
+		cluster_wait_probe_edge(buf_id, committed_generation, reservation_token, flags, 0, "release");
 	return CLUSTER_PCM_OWN_OK;
 }
 

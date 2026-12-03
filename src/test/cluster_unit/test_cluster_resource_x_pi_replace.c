@@ -17,6 +17,8 @@
 #undef cluster_pcm_local_pi_record_first_v1
 #undef cluster_page_wal_ref_retain_v1
 #undef cluster_page_wal_ref_release_v1
+#include "cluster/cluster_wait_trace.h"
+#include "cluster/cluster_guc.h"
 #include "cluster/cluster_page_online_plan.h"
 #include "access/xlogreader.h"
 #include "access/nbtree.h"
@@ -457,12 +459,35 @@ UT_TEST(test_covered_pending_publication_keeps_transport_and_pi_separate)
 	replace_end(&f);
 }
 
+static int capture_exit;
+static uint64 capture_actual, capture_expected, capture_attempt;
+
+void
+cluster_wait_probe_report(const ClusterWaitProbeState *state, const ClusterWaitProbeReason *reason)
+{
+	if (state->site == 21) {
+		capture_exit = reason->id;
+		capture_actual = reason->actual;
+		capture_expected = reason->expected;
+		capture_attempt = state->request;
+	}
+}
+
 UT_TEST(test_covered_replacement_waits_for_original_ack_callback)
 {
 	ReplaceFixture f; ClusterPcmResourceXMasterState before;
 	if (!replace_start(&f, false)) { UT_ASSERT(false); return; }
 	before = *f.old.source.m.state;
 	UT_ASSERT_EQ(replace_prepare(&f), RESOURCE_X_APPLY_LOCAL_WAIT);
+	UT_ASSERT(memcmp(&before, f.old.source.m.state, sizeof(before)) == 0);
+	UT_ASSERT_EQ(capture_exit, 0);
+	cluster_trace_tx_identity = true;
+	UT_ASSERT_EQ(replace_prepare(&f), RESOURCE_X_APPLY_LOCAL_WAIT);
+	cluster_trace_tx_identity = false;
+	UT_ASSERT_EQ(capture_exit, 2101);
+	UT_ASSERT_EQ(capture_actual, before.holder_status_intent.slot.state);
+	UT_ASSERT_EQ(capture_expected, RESOURCE_X_INTENT_SLOT_EMPTY);
+	UT_ASSERT_EQ(capture_attempt, f.block.common.assertion_sequence);
 	UT_ASSERT(memcmp(&before, f.old.source.m.state, sizeof(before)) == 0);
 	clean_send(&f.old.source.m.state->holder_status_intent.slot);
 	UT_ASSERT_EQ(replace_prepare(&f), RESOURCE_X_APPLY_APPLIED);

@@ -10,8 +10,8 @@
 #define CLUSTER_WAIT_TRACE_H
 
 #include "storage/buf_internals.h"
-
 #ifdef USE_PGRAC_CLUSTER
+#include "cluster/cluster_wait_probe.h"
 #define CLUSTER_WAIT_TRACE_LIMIT 32768U
 #define CLUSTER_WAIT_TRACE_RESOURCES 32U
 

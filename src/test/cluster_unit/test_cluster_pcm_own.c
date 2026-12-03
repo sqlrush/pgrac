@@ -3964,7 +3964,8 @@ eviction_publish(ResourceXTargetEvictionPlan *plan, bool *retry_pending_out)
 }
 
 static bool
-eviction_wait(LWLock *content_lock, int32 buffer_id, uint32 wait_index, bool *barrier)
+eviction_wait(LWLock *content_lock, int32 buffer_id, uint32 wait_index, bool *barrier,
+	int branch, const char *predicate, uint64 value, uint64 request)
 {
 	UT_ASSERT(content_lock == BufferDescriptorGetContentLock(transition_buf));
 	UT_ASSERT_EQ(buffer_id, transition_buf->buf_id);
@@ -4168,7 +4169,8 @@ leave_sync(SMgrRelation reln, ForkNumber forknum)
 }
 
 static bool
-leave_wait(LWLock *content, int32 id, uint32 index, bool *barrier)
+leave_wait(LWLock *content, int32 id, uint32 index, bool *barrier,
+	int branch, const char *predicate, uint64 value, uint64 request)
 {
 	UT_ASSERT(!transition_mapping_held && !transition_content_held);
 	UT_ASSERT_EQ(eviction_private_pins, 0);

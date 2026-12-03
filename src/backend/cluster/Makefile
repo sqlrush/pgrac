@@ -363,6 +363,7 @@ OBJS = \
 	cluster_xnode_lever.o \
 	cluster_xnode_profile.o \
 	cluster_update_trace.o \
+	cluster_wait_probe.o \
 	cluster_tx_identity_trace.o \
 	cluster_block_io_trace.o \
 	cluster_content_trace.o \

@@ -269,3 +269,13 @@ DataChecksumsEnabled(void)
 {
 	return false;
 }
+
+/* The standalone protocol fixtures have no logging backend or physical pins. */
+void __attribute__((weak))
+cluster_wait_probe_report(const ClusterWaitProbeState *state, const ClusterWaitProbeReason *reason) {}
+void __attribute__((weak))
+cluster_wait_probe_end(const BufferTag *tag, int site, uint64 request, int requester) {}
+void __attribute__((weak))
+cluster_wait_probe_edge(int buf_id, uint64 generation, uint64 token, uint32 old_flag, uint32 new_flag, const char *operation) {}
+void __attribute__((weak))
+cluster_wait_probe_flush(bool force) {}
