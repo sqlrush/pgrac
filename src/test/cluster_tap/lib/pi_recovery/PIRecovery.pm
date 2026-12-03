@@ -184,6 +184,84 @@ sub retirement
 		'actual exits per original holder');
 }
 
+# Before the first send the durable object is the page, not a notice. Sample
+# each original holder locally, both before the crash and on the survivors.
+sub unsent_pi
+{
+	my ($s,$holder,$writers) = @_;
+	my @pi = grep { $_->{kind} eq 'pi' && $_->{node} == $holder } @{$s->{bases}};
+	die 'expected one original PI per holder' unless @pi == 1;
+	my $pi = $pi[0];
+	equal($pi->{tag},$s->{tag},'PI page');
+	equal($pi->{incarnation},$s->{incarnation},'PI incarnation');
+	equal($pi->{boot},$writers->[$holder]{boot},'PI holder boot');
+	token($pi->{scn});
+	die 'missing original PI identity' unless $pi->{revision} =~ /\A[1-9][0-9]*\z/
+		&& $pi->{sha} =~ /\A[0-9a-f]{64}\z/;
+	die 'empty holder WAL inventory' unless ref($pi->{needed}) eq 'HASH' && keys %{$pi->{needed}};
+	for my $source (keys %{$pi->{needed}})
+	{
+		die 'missing holder WAL interval' unless exists $s->{needed}{$source}
+			&& lsn($s->{needed}{$source}) le lsn($pi->{needed}{$source});
+	}
+	return $pi;
+}
+
+sub check_unsent_holders
+{
+	my ($cut,$survivor,$disk,$writers) = @_;
+	equal($survivor->{tag},$cut->{tag},'same unsent page');
+	equal($survivor->{incarnation},$cut->{incarnation},'same unsent incarnation');
+	same($cut->{durable},$disk,'disk read at the synchronized cut');
+	same($survivor->{durable},$disk,'disk reread after master exit');
+	retirement('synced_unsent',$survivor);
+	for my $holder (0,1)
+	{
+		my $first = unsent_pi($cut,$holder,$writers);
+		my $live = unsent_pi($survivor,$holder,$writers);
+		for my $field (qw(revision scn sha needed))
+		{
+			same($live->{$field},$first->{$field},"surviving holder $holder $field");
+		}
+	}
+	check_lowers($cut->{lower},$cut->{needed},$survivor->{lower});
+}
+
+sub check_reissued_notice
+{
+	my ($cut,$r,$writers) = @_;
+	my $key = $r->{retirement_key};
+	my $master = $r->{master};
+	die 'missing replacement master' unless defined $master && $master =~ /\A[0-3]\z/
+		&& $master != $cut->{master};
+	equal($key->{master},$master,'new master issued the notice');
+	equal($key->{master_boot},$writers->[$master]{boot},'new master boot');
+	equal($r->{master_boot},$key->{master_boot},'current directory master boot');
+	for my $field (qw(tag incarnation))
+	{
+		equal($r->{$field},$cut->{$field},"recovered $field");
+		equal($key->{$field},$cut->{$field},"reissued $field");
+	}
+	equal($key->{disk_scn},$cut->{durable}{scn},'reissued full disk version');
+	same($r->{durable},$cut->{durable},'new proof covers synchronized bytes');
+	die 'missing reissued nonce or cut' unless $key->{nonce} =~ /\A[1-9][0-9]*\z/
+		&& $key->{cut} && $cut->{storage_cut} && $key->{cut} ne $cut->{storage_cut};
+	# Some producers reserve a nonce before sending. It is optional at the
+	# old master; when present it must not be reused by the new issuer.
+	my $old = $cut->{retirement_key};
+	die 'reused unsent nonce' if defined $old && $old->{nonce} && $key->{nonce} eq $old->{nonce};
+	for my $holder (0,1)
+	{
+		my $pi = unsent_pi($cut,$holder,$writers);
+		my $ack = $key->{holders}[$holder];
+		for my $field (qw(node boot revision))
+		{
+			equal($ack->{$field},$pi->{$field},"reissued holder $holder $field");
+		}
+	}
+	retirement('after_clear',$r);
+}
+
 sub transaction
 {
 	my ($i, $commit) = @_;
@@ -408,7 +486,8 @@ sub run_case
 	}
 
 	my $retire_key;
-	if ($family eq 'retire')
+	my $unsent = $family eq 'retire' && $phase eq 'synced_unsent';
+	if ($family eq 'retire' && !$unsent)
 	{
 		$retire_key = $cut->{retirement_key};
 		die 'missing durable nonce or cut' unless $retire_key->{nonce} && $retire_key->{cut};
@@ -424,22 +503,26 @@ sub run_case
 		}
 	}
 	my $original_id = $cut->{receipt_id};
-	die 'missing original request or durable cut identity' unless defined $original_id && length $original_id;
+	die 'missing original request or durable cut identity' unless $unsent || (defined $original_id && length $original_id);
 	my @live = grep { $_ != $victim } 0..3;
 	member_ctl($c, 'stop', $victim);
 	my $crash = $obs->('pi_recovery_sample','failed_instance',
-		node=>0+$live[0], victim=>0+$victim, receipt_id=>$original_id);
+		node=>0+$live[0], victim=>0+$victim, ($unsent ? () : (receipt_id=>$original_id)));
 	same($crash->{writer},$writers[$victim],'fenced original boot');
-	if ($family eq 'retire')
+	if ($unsent)
+	{
+		check_unsent_holders($cut,$crash,disk_page($file),\@writers);
+	}
+	elsif ($family eq 'retire')
 	{
 		same($crash->{retirement_key},$retire_key,'survivor retains the original retirement identity');
 		retirement($phase,$crash);
 		check_lowers($cut->{lower},$cut->{needed},$crash->{lower}) unless $phase eq 'after_clear';
 	}
 	die 'missing fenced recovery window' unless $crash->{duty} && $crash->{token} && $crash->{terminal_proof};
-	my %scope = (receipt_id=>$original_id, node=>0+$live[0], victim=>0+$victim,
+	my %scope = (($unsent ? () : (receipt_id=>$original_id)), node=>0+$live[0], victim=>0+$victim,
 		map { $_=>$crash->{$_} } qw(duty token terminal_proof));
-	$scope{retirement_key} = $retire_key if $family eq 'retire';
+	$scope{retirement_key} = $retire_key if $family eq 'retire' && !$unsent;
 	$obs->('barrier_release','after_exit',%scope);
 	if ($fault ne 'none')
 	{
@@ -476,7 +559,19 @@ sub run_case
 	my $r = $obs->('pi_recovery_sample','recovered',%scope);
 	# ROOT lower reread on the survivor while the original duty is
 	# outstanding, before completion is allowed to release its fence.
-	check_lowers($cut->{lower},$cut->{needed},$r->{held_lower}) unless $phase eq 'after_clear';
+	if ($unsent)
+	{
+		check_reissued_notice($cut,$r,\@writers);
+		# At this boundary a holder can already have released. Protect all
+		# remaining WAL duties and allow a released source's floor to advance.
+		check_remaining($old->{lower},$r->{held_needed},$r->{held_lower});
+		die 'missing new receipt identity' unless defined $r->{receipt_id} && length $r->{receipt_id};
+		@scope{qw(receipt_id retirement_key)} = @{$r}{qw(receipt_id retirement_key)};
+	}
+	else
+	{
+		check_lowers($cut->{lower},$cut->{needed},$r->{held_lower}) unless $phase eq 'after_clear';
+	}
 	check_replay($cut,$r,$victim,$family eq 'requester' && $phase ne 'installed');
 	same(disk_page($file),$r->{durable},'independent physical final readback');
 	equal($r->{complete_publications},1,'one durable completion');
