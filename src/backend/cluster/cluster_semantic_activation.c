@@ -869,13 +869,26 @@ semantic_activation_ack_ingress_peek(const SemanticActivationAckIngress *ingress
 	return true;
 }
 
+/* LMON owns the table and ingress. Once normal stop owns a complete OPEN,
+ * even a successful ordinary membership read can describe the old slots. */
+static bool
+semantic_activation_ack_stop_owns_open(void)
+{
+	return SemanticActivationAckTable != NULL
+		   && SemanticActivationAckTable->stage == CLUSTER_SEMANTIC_ACTIVATION_ACK_STAGE_OPEN_APPLIED
+		   && (SemanticActivationAckTable->flags & CLUSTER_SEMANTIC_ACTIVATION_ACK_FLAG_COMPLETE)
+		   && cluster_normal_stop_requested();
+}
+
 static bool
 semantic_activation_ack_ingress_poll(SemanticActivationAckIngress *ingress,
 									 SemanticActivationAckIngressItem *out)
 {
 	uint64 pending;
 
-	if (ingress == NULL || out == NULL)
+	if (ingress == NULL || out == NULL
+		|| (ingress == &semantic_activation_ack_local_ingress
+			&& semantic_activation_ack_stop_owns_open()))
 		return false;
 	pending = ingress->producer_seq - ingress->consumer_seq;
 	if (pending == 0 || pending > CLUSTER_SEMANTIC_ACTIVATION_ACK_INGRESS_CAPACITY)
@@ -1722,7 +1735,8 @@ semantic_activation_ack_lmon_accept_current_commit_applied_request(
 	uint32 local_capability_word) pg_attribute_unused();
 
 static bool
-semantic_activation_ack_table_publish(const ClusterSemanticActivationAckTableV1 *image)
+semantic_activation_ack_table_publish_checked(const ClusterSemanticActivationAckTableV1 *image,
+											 uint64 stop_seq)
 {
 	const Size payload_offset = offsetof(ClusterSemanticActivationAckTableV1, stage);
 	uint64 seq;
@@ -1731,6 +1745,12 @@ semantic_activation_ack_table_publish(const ClusterSemanticActivationAckTableV1 
 		return false;
 	seq = pg_atomic_read_u64(&SemanticActivationAckTable->publication_seq);
 	if ((seq & UINT64_C(1)) != 0 || seq > UINT64_MAX - 2)
+		return false;
+	if (stop_seq != 0) {
+		if (!semantic_activation_ack_stop_owns_open() || (stop_seq & 1) != 0
+			|| cluster_reconfig_stop_observation_sequence() != stop_seq)
+			return false;
+	} else if (semantic_activation_ack_stop_owns_open())
 		return false;
 
 	pg_atomic_write_u64(&SemanticActivationAckTable->publication_seq, seq + 1);
@@ -1741,6 +1761,12 @@ semantic_activation_ack_table_publish(const ClusterSemanticActivationAckTableV1 
 	pg_write_barrier();
 	pg_atomic_write_u64(&SemanticActivationAckTable->publication_seq, seq + 2);
 	return true;
+}
+
+static bool
+semantic_activation_ack_table_publish(const ClusterSemanticActivationAckTableV1 *image)
+{
+	return semantic_activation_ack_table_publish_checked(image, 0);
 }
 
 static bool
@@ -1793,19 +1819,11 @@ semantic_activation_ack_image_structural(const ClusterSemanticActivationAckTable
 }
 
 static bool
-semantic_activation_ack_image_invalidate(ClusterSemanticActivationAckTableV1 *image)
+semantic_activation_ack_image_invalidate_checked(ClusterSemanticActivationAckTableV1 *image,
+												uint64 stop_seq)
 {
-	if (semantic_activation_restart.requested && !semantic_activation_restart.opened) {
-		semantic_activation_restart_diagnostic_note(0, cluster_node_id,
-													"SEMANTIC_ACK_ROUND_IDENTITY_INVALID", true);
-		semantic_activation_restart.failed = true;
-	}
-	if (image == NULL)
+	if (image == NULL || (stop_seq == 0 && semantic_activation_ack_stop_owns_open()))
 		return false;
-	memset(&semantic_activation_ack_local_stage_ahead, 0,
-		   sizeof(semantic_activation_ack_local_stage_ahead));
-	memset(&semantic_activation_ack_local_request_ahead, 0,
-		   sizeof(semantic_activation_ack_local_request_ahead));
 	image->flags = 0;
 	image->expected_members_lo = 0;
 	image->expected_members_hi = 0;
@@ -1813,7 +1831,24 @@ semantic_activation_ack_image_invalidate(ClusterSemanticActivationAckTableV1 *im
 	image->observed_members_hi = 0;
 	memset(image->expected, 0, sizeof(image->expected));
 	memset(image->observed, 0, sizeof(image->observed));
-	return semantic_activation_ack_table_publish(image);
+	if (stop_seq != 0 && !semantic_activation_ack_table_publish_checked(image, stop_seq))
+		return false;
+	if (semantic_activation_restart.requested && !semantic_activation_restart.opened) {
+		semantic_activation_restart_diagnostic_note(0, cluster_node_id,
+													"SEMANTIC_ACK_ROUND_IDENTITY_INVALID", true);
+		semantic_activation_restart.failed = true;
+	}
+	memset(&semantic_activation_ack_local_stage_ahead, 0,
+		   sizeof(semantic_activation_ack_local_stage_ahead));
+	memset(&semantic_activation_ack_local_request_ahead, 0,
+		   sizeof(semantic_activation_ack_local_request_ahead));
+	return stop_seq != 0 || semantic_activation_ack_table_publish(image);
+}
+
+static bool
+semantic_activation_ack_image_invalidate(ClusterSemanticActivationAckTableV1 *image)
+{
+	return semantic_activation_ack_image_invalidate_checked(image, 0);
 }
 
 static SemanticActivationAckConsumeResult
@@ -3014,6 +3049,9 @@ semantic_activation_ack_lmon_invalidate_active(void)
 {
 	ClusterSemanticActivationAckTableV1 image;
 
+	if (semantic_activation_ack_stop_owns_open())
+		return;
+
 	semantic_activation_lmon_member_pgrd_read_request_seq = 0;
 	memset(&semantic_activation_ack_local_stage_ahead, 0,
 		   sizeof(semantic_activation_ack_local_stage_ahead));
@@ -3702,47 +3740,46 @@ semantic_activation_ack_source_open_carrier_not_contradicted(void)
 }
 
 static bool
-semantic_activation_ack_drain_stop_duplicates(const ClusterSemanticActivationAckTableV1 *image)
+semantic_activation_ack_stop_duplicates_match(const ClusterSemanticActivationAckTableV1 *image, uint32 count)
 {
-	SemanticActivationAckIngress *ingress = &semantic_activation_ack_local_ingress;
-	SemanticActivationAckIngressItem item;
+	const SemanticActivationAckIngress *ingress = &semantic_activation_ack_local_ingress;
+	uint32 i;
 
-	while (semantic_activation_ack_ingress_peek(ingress, &item)) {
-		const int32 source = item.authenticated_source_node_id;
+	for (i = 0; i < count; i++) {
+		const SemanticActivationAckIngressItem *item = &ingress->items[
+			(ingress->consumer_seq + i) % CLUSTER_SEMANTIC_ACTIVATION_ACK_INGRESS_CAPACITY];
+		const int32 source = item->authenticated_source_node_id;
 		const SemanticActivationAckTuple *row;
 
-		if (!semantic_activation_ack_matches_round(&item.message, image)
-			|| item.message.result != CLUSTER_SEMANTIC_ACTIVATION_ACK_RESULT_OK
-			|| item.local_receiver_node_id != cluster_node_id
+		if (!semantic_activation_ack_matches_round(&item->message, image)
+			|| item->message.result != CLUSTER_SEMANTIC_ACTIVATION_ACK_RESULT_OK
+			|| item->local_receiver_node_id != cluster_node_id
 			|| !semantic_activation_ack_member_present(image->observed_members_lo,
 													   image->observed_members_hi, source))
 			return false;
 		row = &image->observed[source];
-		if (item.message.member_node != row->node_id || item.message.boot_id != row->boot_id
-			|| item.message.admitted_incarnation != row->admitted_incarnation
-			|| item.message.capability_word != row->capability_word
-			|| item.sampled_capability_word != row->capability_word
-			|| item.sampled_capability_generation != row->control_connection_generation
-			|| item.sampled_capability_generation != row->capability_generation)
+		if (item->message.member_node != row->node_id || item->message.boot_id != row->boot_id
+			|| item->message.admitted_incarnation != row->admitted_incarnation
+			|| item->message.capability_word != row->capability_word
+			|| item->sampled_capability_word != row->capability_word
+			|| item->sampled_capability_generation != row->control_connection_generation
+			|| item->sampled_capability_generation != row->capability_generation)
 			return false;
-		(void)semantic_activation_ack_ingress_poll(ingress, &item);
 	}
 	return true;
 }
 
 static bool
 semantic_activation_ack_keep_completed_open(const ClusterSemanticActivationAckTableV1 *image,
-											const SemanticActivationAdmissionSnapshot *snapshot)
+											const SemanticActivationAdmissionSnapshot *snapshot,
+											bool stopping)
 {
-	const bool stopping = cluster_normal_stop_requested();
 	const bool idle = semantic_activation_ack_local_pending_send.pending_members_lo == 0
 					  && semantic_activation_ack_local_pending_send.pending_members_hi == 0
 					  && !semantic_activation_ack_local_pending_send.invalidated
 					  && !semantic_activation_ack_local_request_origin.active
 					  && semantic_activation_ack_local_stage_ahead.count == 0
 					  && !semantic_activation_ack_local_request_ahead.valid;
-	uint64 seq;
-	bool matches;
 
 	if (!semantic_activation_full_ack_table_matches(
 			image->observed, image->observed_members_lo, image->observed_members_hi,
@@ -3752,27 +3789,58 @@ semantic_activation_ack_keep_completed_open(const ClusterSemanticActivationAckTa
 		|| snapshot->formation_epoch != image->transition_epoch
 		|| cluster_epoch_get_current() != snapshot->formation_epoch)
 		return false;
-	if (!stopping)
-		return idle
-			   && semantic_activation_ack_ingress_pending(&semantic_activation_ack_local_ingress) == 0
-			   && semantic_activation_ack_terminal_identity_not_contradicted(image, false);
+	return (stopping || (idle && semantic_activation_ack_ingress_pending(
+										 &semantic_activation_ack_local_ingress) == 0))
+		   && semantic_activation_ack_terminal_identity_not_contradicted(image, stopping);
+}
 
-	/* Retain the complete table while the peer votes are changing. RELEASE
-	 * independently requires a stable positive membership observation. */
-	seq = cluster_reconfig_stop_observation_sequence();
-	if ((seq & 1) != 0)
-		return true;
-	matches = semantic_activation_ack_terminal_identity_not_contradicted(image, true);
-	if (seq != cluster_reconfig_stop_observation_sequence())
-		return true;
+/* Check the entire batch before committing either the queue position or a
+ * tombstone. The original even sequence covers both ordinary membership
+ * samples, the per-member identities and every authenticated queued row. */
+static bool
+semantic_activation_ack_stop_open_round(void)
+{
+	ClusterSemanticActivationAckTableV1 image;
+	SemanticActivationAdmissionSnapshot snapshot;
+	SemanticActivationAckIngress *ingress = &semantic_activation_ack_local_ingress;
+	uint64 seq = cluster_reconfig_stop_observation_sequence();
+	uint32 count;
+	bool matches;
 
-	/* Only retire retransmissions of rows already in this complete image.
-	 * Use the connection sample taken at receipt, even if the peer has left. */
-	return matches && idle && semantic_activation_ack_drain_stop_duplicates(image);
+	if (seq == 0 || (seq & 1) != 0 || !semantic_activation_ack_table_snapshot(&image)
+		|| !semantic_activation_snapshot(&snapshot))
+		return false;
+	/* The last row can precede the local OPEN gate. Leave this exact closed
+	 * predecessor to its existing stage driver, with its queue untouched. */
+	if (snapshot.transition_closed
+		&& semantic_activation_ack_carrier_not_contradicted(&image, &snapshot, false))
+		return seq == cluster_reconfig_stop_observation_sequence();
+
+	count = semantic_activation_ack_ingress_pending(ingress);
+	matches = (image.flags & CLUSTER_SEMANTIC_ACTIVATION_ACK_FLAG_EXPECTED_VALID) != 0
+			  && semantic_activation_ack_image_structural(&image)
+			  && semantic_activation_ack_keep_completed_open(&image, &snapshot, true)
+			  && semantic_activation_ack_stop_duplicates_match(&image, count);
+	if (pg_atomic_read_u64(&image.publication_seq)
+			!= pg_atomic_read_u64(&SemanticActivationAckTable->publication_seq)
+		|| seq != cluster_reconfig_stop_observation_sequence())
+		return false;
+	if (!matches) {
+		if (semantic_activation_ack_image_invalidate_checked(&image, seq)) {
+			semantic_activation_lmon_member_pgrd_read_request_seq = 0;
+			memset(&semantic_activation_ack_local_request_origin, 0,
+				   sizeof(semantic_activation_ack_local_request_origin));
+		}
+		return false;
+	}
+	/* No producer or consumer can interleave in this process-local LMON ring. */
+	ingress->consumer_seq += count;
+	semantic_activation_ack_lmon_send_pending();
+	return true;
 }
 
 static void
-semantic_activation_ack_lmon_drain(void)
+semantic_activation_ack_lmon_drain_active(void)
 {
 	ClusterSemanticActivationAckTableV1 closed_image;
 	SemanticActivationAdmissionSnapshot closed_snapshot;
@@ -3858,7 +3926,7 @@ semantic_activation_ack_lmon_drain(void)
 			&& terminal_image.observed_members_hi == terminal_image.expected_members_hi
 			&& terminal_image.rollback_feature_bitmap == 0
 			&& semantic_activation_ack_image_structural(&terminal_image)
-			&& semantic_activation_ack_keep_completed_open(&terminal_image, &terminal_snapshot))
+			&& semantic_activation_ack_keep_completed_open(&terminal_image, &terminal_snapshot, false))
 			return;
 		closed_image_valid = semantic_activation_ack_table_snapshot(&closed_image);
 		closed_snapshot_valid
@@ -3923,8 +3991,8 @@ semantic_activation_ack_lmon_drain(void)
 				&& item.message.result == CLUSTER_SEMANTIC_ACTIVATION_ACK_RESULT_OK
 				&& item.message.transition_epoch == cluster_epoch_get_current())
 				break;
-			(void)semantic_activation_ack_ingress_poll(&semantic_activation_ack_local_ingress,
-													   &item);
+			if (!semantic_activation_ack_ingress_poll(&semantic_activation_ack_local_ingress, &item))
+				break;
 			consumed++;
 			if (!semantic_activation_ack_pending_send_begin_refused(
 					&semantic_activation_ack_local_pending_send, &item,
@@ -4113,6 +4181,15 @@ semantic_activation_ack_lmon_drain(void)
 		}
 	}
 	semantic_activation_ack_lmon_send_pending();
+}
+
+static bool
+semantic_activation_ack_lmon_drain(void)
+{
+	if (semantic_activation_ack_stop_owns_open())
+		return semantic_activation_ack_stop_open_round();
+	semantic_activation_ack_lmon_drain_active();
+	return !semantic_activation_ack_stop_owns_open();
 }
 
 typedef enum SemanticActivationHeldLocks {
@@ -14283,11 +14360,11 @@ cluster_semantic_activation_lmon_tick(void)
 {
 	SemanticActivationAdmissionSnapshot snapshot;
 	uint64 current_epoch;
+	bool ack_round_stable = semantic_activation_ack_lmon_drain();
 
-	semantic_activation_ack_lmon_drain();
 	if (SemanticActivationShmem == NULL)
 		return;
-	if (semantic_serving_lmon_tick())
+	if (semantic_serving_lmon_tick() || !ack_round_stable)
 		return;
 	/* A normal-stop read owns the same original LMON/QVOTEC slot until its
 	 * result has been consumed. Do not recycle a completed-but-unconsumed

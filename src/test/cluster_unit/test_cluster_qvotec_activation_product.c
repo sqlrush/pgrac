@@ -63,5 +63,6 @@ test_stop_seed_completed_open(const ClusterSemanticActivationRecord *open, const
 bool
 test_stop_keeps_completed_open(void)
 {
-	return semantic_activation_ack_keep_completed_open(&stop_image, &stop_snapshot);
+	return semantic_activation_ack_keep_completed_open(&stop_image, &stop_snapshot,
+													 cluster_normal_stop_requested());
 }

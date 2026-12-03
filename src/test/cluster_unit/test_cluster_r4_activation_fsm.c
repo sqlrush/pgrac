@@ -8271,6 +8271,33 @@ UT_TEST(test_stop_retries_unstable_peer_publication_before_withdrawing_open)
 	test_vote_seq = 2;
 }
 
+static void
+enqueue_stop_open_acks(const ClusterSemanticActivationAckTableV1 *before, bool changed_connection)
+{
+	ClusterSemanticActivationAckWireV1 ack;
+	ClusterICEnvelope envelope = { 0 };
+	uint8 payload[CLUSTER_SEMANTIC_ACTIVATION_ACK_WIRE_BYTES];
+
+	semantic_activation_restart_request_from_table(before, &ack, 2);
+	ack.kind = CLUSTER_SEMANTIC_ACTIVATION_ACK_KIND_ACK;
+	ack.result = CLUSTER_SEMANTIC_ACTIVATION_ACK_RESULT_OK;
+	ack.boot_id = before->observed[2].boot_id;
+	ack.admitted_incarnation = before->observed[2].admitted_incarnation;
+	ack.capability_word = before->observed[2].capability_word;
+	UT_ASSERT(cluster_semantic_activation_ack_wire_encode(&ack, payload));
+	envelope.msg_type = PGRAC_IC_MSG_SEMANTIC_ACTIVATION_ACK_V1;
+	envelope.payload_length = sizeof(payload);
+	envelope.source_node_id = 2;
+	envelope.dest_node_id = 3;
+	envelope.epoch = before->transition_epoch;
+	cluster_semantic_activation_ack_handler(&envelope, payload);
+	if (changed_connection)
+		test_peer_capability_generation++;
+	cluster_semantic_activation_ack_handler(&envelope, payload);
+	UT_ASSERT_EQ(
+		semantic_activation_ack_ingress_pending(&semantic_activation_ack_local_ingress), 2);
+}
+
 /* On member 3, two authenticated OPEN acknowledgements are waiting when
  * member 1 leaves. The second frame may contradict the saved input. */
 static void
@@ -8278,31 +8305,10 @@ check_stop_queued_open_acks(bool changes_during_read, bool changed_connection, b
 {
 	ClusterSemanticAdmissionToken token;
 	ClusterSemanticActivationAckTableV1 before;
-	ClusterSemanticActivationAckWireV1 ack;
-	ClusterICEnvelope envelope = { 0 };
-	uint8 payload[CLUSTER_SEMANTIC_ACTIVATION_ACK_WIRE_BYTES];
 
 	ut_resource_x_open_carrier_setup_on_node(&token, 9, 3);
 	before = *SemanticActivationAckTable;
-	semantic_activation_restart_request_from_table(&before, &ack, 2);
-	ack.kind = CLUSTER_SEMANTIC_ACTIVATION_ACK_KIND_ACK;
-	ack.result = CLUSTER_SEMANTIC_ACTIVATION_ACK_RESULT_OK;
-	ack.boot_id = before.observed[2].boot_id;
-	ack.admitted_incarnation = before.observed[2].admitted_incarnation;
-	ack.capability_word = before.observed[2].capability_word;
-	UT_ASSERT(cluster_semantic_activation_ack_wire_encode(&ack, payload));
-	envelope.msg_type = PGRAC_IC_MSG_SEMANTIC_ACTIVATION_ACK_V1;
-	envelope.payload_length = sizeof(payload);
-	envelope.source_node_id = 2;
-	envelope.dest_node_id = 3;
-	envelope.epoch = before.transition_epoch;
-	cluster_semantic_activation_ack_handler(&envelope, payload);
-	if (changed_connection)
-		test_peer_capability_generation++;
-	cluster_semantic_activation_ack_handler(&envelope, payload);
-	UT_ASSERT_EQ(
-		semantic_activation_ack_ingress_pending(&semantic_activation_ack_local_ingress), 2);
-
+	enqueue_stop_open_acks(&before, changed_connection);
 	test_terminal_stop = true;
 	test_membership_snapshot_valid = false;
 	test_observed_slot_valid[1] = true;
@@ -8347,6 +8353,106 @@ UT_TEST(test_stop_queued_open_rechecks_connection_and_peer_boot_after_publicatio
 {
 	check_stop_queued_open_acks(false, true, false);
 	check_stop_queued_open_acks(true, false, true);
+}
+
+/* The ordinary reader samples the actual slot predicate twice. During an
+ * odd publication it can still see the entire old, fresh membership. */
+static void
+check_stop_with_readable_old_slots(bool change_during_read, bool connection_conflict)
+{
+	ClusterSemanticAdmissionToken token;
+	ClusterSemanticActivationAckTableV1 before;
+	uint64 lo, hi, epoch;
+	uint64 consumer;
+
+	ut_resource_x_open_carrier_setup_on_node(&token, 9, 3);
+	ut_terminal_members_and_sessions();
+	before = *SemanticActivationAckTable;
+	enqueue_stop_open_acks(&before, connection_conflict);
+	consumer = semantic_activation_ack_local_ingress.consumer_seq;
+	test_terminal_stop = true;
+	test_capability_missing_peer = 2; /* Disconnect after the authenticated receive. */
+	test_vote_seq = 3;
+	UT_ASSERT(cluster_reconfig_lmon_snapshot_admitted_membership(&lo, &hi, &epoch));
+	UT_ASSERT_EQ(lo, before.expected_members_lo);
+	UT_ASSERT_EQ(epoch, before.transition_epoch);
+	if (change_during_read) {
+		test_vote_seq = 4;
+		test_vote_changes_during_read = true;
+	}
+	cluster_semantic_activation_lmon_tick();
+	UT_ASSERT(memcmp(&before, SemanticActivationAckTable, sizeof(before)) == 0);
+	UT_ASSERT_EQ(semantic_activation_ack_local_ingress.consumer_seq, consumer);
+
+	test_vote_seq = 6;
+	cluster_semantic_activation_lmon_tick();
+	if (connection_conflict)
+		UT_ASSERT_EQ(SemanticActivationAckTable->expected_members_lo, 0);
+	else {
+		UT_ASSERT(memcmp(&before, SemanticActivationAckTable, sizeof(before)) == 0);
+		UT_ASSERT_EQ(semantic_activation_ack_local_ingress.consumer_seq, consumer + 2);
+	}
+	test_vote_seq = 2;
+	test_vote_changes_during_read = false;
+	test_gate_reset();
+}
+
+UT_TEST(test_stop_old_fresh_slots_cannot_release_queued_ack_while_publishing)
+{
+	check_stop_with_readable_old_slots(false, false);
+}
+
+UT_TEST(test_stop_rechecks_entire_open_batch_after_ordinary_membership_read)
+{
+	check_stop_with_readable_old_slots(true, false);
+	check_stop_with_readable_old_slots(true, true);
+}
+
+/* A final ACK or a stop request can transfer ownership inside the ordinary
+ * drain. Exercise the queue and table writers directly at that boundary. */
+UT_TEST(test_stop_complete_open_rejects_ordinary_dequeue_and_replacement)
+{
+	ClusterSemanticAdmissionToken token;
+	ClusterSemanticActivationAckTableV1 before;
+	ClusterSemanticActivationAckTableV1 replacement = { 0 };
+	SemanticActivationAckIngressItem item = { 0 };
+	uint64 consumer;
+
+	ut_resource_x_open_carrier_setup_on_node(&token, 9, 3);
+	before = *SemanticActivationAckTable;
+	enqueue_stop_open_acks(&before, false);
+	consumer = semantic_activation_ack_local_ingress.consumer_seq;
+	test_terminal_stop = true;
+	test_vote_seq = 3;
+	UT_ASSERT(!semantic_activation_ack_ingress_poll(&semantic_activation_ack_local_ingress, &item));
+	UT_ASSERT_EQ(semantic_activation_ack_local_ingress.consumer_seq, consumer);
+	semantic_activation_ack_lmon_invalidate_active();
+	UT_ASSERT(memcmp(&before, SemanticActivationAckTable, sizeof(before)) == 0);
+	UT_ASSERT(!semantic_activation_ack_table_publish(&replacement));
+	UT_ASSERT(memcmp(&before, SemanticActivationAckTable, sizeof(before)) == 0);
+	test_vote_seq = 2;
+	test_gate_reset();
+}
+
+/* A complete OPEN ACK image can precede the local gate publication. */
+UT_TEST(test_stop_keeps_complete_open_while_original_gate_finishes)
+{
+	ClusterSemanticAdmissionToken token;
+	ClusterSemanticActivationAckTableV1 before;
+	SemanticActivationAdmissionSnapshot gate;
+
+	ut_resource_x_open_carrier_setup_on_node(&token, 9, 3);
+	ut_terminal_members_and_sessions();
+	before = *SemanticActivationAckTable;
+	test_gate_publish(4, before.source_feature_bitmap, before.record_generation - 1,
+					  before.transition_epoch, true);
+	UT_ASSERT(semantic_activation_snapshot(&gate));
+	UT_ASSERT(semantic_activation_ack_carrier_not_contradicted(&before, &gate, false));
+	test_terminal_stop = true;
+	test_vote_seq = 4;
+	semantic_activation_ack_lmon_drain();
+	UT_ASSERT(memcmp(&before, SemanticActivationAckTable, sizeof(before)) == 0);
+	test_gate_reset();
 }
 
 UT_TEST(test_running_rejects_initial_peer_epoch_for_completed_open)
@@ -11635,7 +11741,7 @@ static void test_serving_finish_root(void);
 int
 main(void)
 {
-	UT_PLAN(393);
+	UT_PLAN(397);
 	UT_RUN(test_member_commit_gap_before_all_peer_receipts);
 	UT_RUN(test_member_commit_request_waits_for_real_predecessor_receipts);
 	UT_RUN(test_member_commit_request_rejects_old_or_changed_identity);
@@ -11925,11 +12031,15 @@ main(void)
 	UT_RUN(test_r4_peer_ordinary_open_rechecks_every_member_and_feature);
 	UT_RUN(test_145h_resource_x_open_carrier_survives_unavailable_snapshot);
 	UT_RUN(test_stopping_retains_completed_open_after_peer_exits);
+	UT_RUN(test_stop_complete_open_rejects_ordinary_dequeue_and_replacement);
+	UT_RUN(test_stop_keeps_complete_open_while_original_gate_finishes);
 	UT_RUN(test_running_rejects_initial_peer_epoch_for_completed_open);
 	UT_RUN(test_stop_retries_unstable_peer_publication_before_withdrawing_open);
 	UT_RUN(test_stop_queued_open_retransmits_survive_odd_publication);
 	UT_RUN(test_stop_queued_open_retransmits_survive_changing_publication);
 	UT_RUN(test_stop_queued_open_rechecks_connection_and_peer_boot_after_publication);
+	UT_RUN(test_stop_old_fresh_slots_cannot_release_queued_ack_while_publishing);
+	UT_RUN(test_stop_rechecks_entire_open_batch_after_ordinary_membership_read);
 	UT_RUN(test_145i_resource_x_open_carrier_invalidates_formation_drift);
 	UT_RUN(test_resource_x_capture_returns_only_the_current_open_peer_boot);
 	UT_RUN(test_145j_resource_x_peer_match_reports_first_failed_predicate);
