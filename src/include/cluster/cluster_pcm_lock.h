@@ -3081,9 +3081,20 @@ extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_read_source_sett
 extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_source_done_snapshot_exact(
 	const ResourceXBootstrapWork *work, ResourceXDecodedFrame *notice_out);
 
+struct ClusterPageDataTargetV1;
+/* Compare an authenticated incoming version to the original held PI.
+ * NOT_FOUND requests an independently observed incoming identity. */
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_wait_incoming_capacity(
+	const ResourceXInstallClaimJoinObservation *observation);
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_predecessor_version(
+	const BufferTag *tag, const struct ClusterPageDataTargetV1 *incoming,
+	const char *page, bool standard_main);
+
 /* Preserve an exact original local PI in the existing holder-body quota if
  * that body is empty; existing E/A/fence evidence is never replaced. This
  * grants no access. The caller protects/rechecks native GP and page bytes. */
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_resident_image_preserved_layout(
+	const struct ClusterPcmOwnSnapshot *base, const char *page, bool standard_main);
 extern ResourceXApplyResult cluster_pcm_lock_resource_x_resident_image_preserved_exact(
 	const struct ClusterPcmOwnSnapshot *base, const char *page);
 

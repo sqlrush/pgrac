@@ -18,6 +18,7 @@
 #include "storage/bufmgr.h"
 #include "storage/shmem.h"
 #include "storage/spin.h"
+#include "utils/wait_event.h"
 
 #define PAGE_WAL_SOURCE_SLOTS 256
 #define PAGE_WAL_SOURCE_MASK UINT16_C(0x7fff)
@@ -41,6 +42,8 @@ typedef struct PageWalSource {
  */
 typedef struct PageWalShared {
 	slock_t source_lock;
+	ConditionVariable source_available;
+	bool source_waiting;
 	pg_atomic_uint32 cold_redo_failed;
 	PageWalSource sources[PAGE_WAL_SOURCE_SLOTS];
 	PageWalSlot slots[FLEXIBLE_ARRAY_MEMBER];
@@ -51,16 +54,6 @@ static PageWalShared *page_wal_shared;
 #define bindings (page_wal_shared == NULL ? NULL : page_wal_shared->slots)
 #define firsts (page_wal_shared->slots + NBuffers)
 #define first_lsns ((pg_atomic_uint64 *)(firsts + NBuffers))
-
-static bool
-page_wal_same_source(const ClusterWalSourceRef *a, const ClusterWalSourceRef *b)
-{
-	return memcmp(&a->claim.identity, &b->claim.identity, sizeof(a->claim.identity)) == 0
-		   && a->claim.database_incarnation == b->claim.database_incarnation
-		   && a->claim.max_config_generation == b->claim.max_config_generation
-		   && memcmp(a->claim.claim_sha256, b->claim.claim_sha256, 32) == 0
-		   && a->timeline == b->timeline;
-}
 
 /* Only this bounded local pool lock is taken under the original content or
  * descriptor reuse lock. Never allocate, do I/O, or acquire a buffer/GCS lock
@@ -75,7 +68,7 @@ page_wal_source_acquire(const ClusterWalSourceRef *source)
 		if (entry->references == 0) {
 			if (unused == 0)
 				unused = i;
-		} else if (page_wal_same_source(source, &entry->source)) {
+		} else if (cluster_page_wal_same_source_v1(source, &entry->source)) {
 			if (entry->references != UINT32_MAX) {
 				entry->references++;
 				chosen = i;
@@ -97,17 +90,53 @@ done:
 static bool
 page_wal_source_release(uint16 index)
 {
-	bool valid;
+	bool valid, notify = false;
 	if (index == 0)
 		return true;
 	if (page_wal_shared == NULL || index > PAGE_WAL_SOURCE_SLOTS)
 		return false;
 	SpinLockAcquire(&page_wal_shared->source_lock);
 	valid = page_wal_shared->sources[index - 1].references != 0;
-	if (valid)
-		page_wal_shared->sources[index - 1].references--;
+	if (valid) {
+		uint32 remaining = --page_wal_shared->sources[index - 1].references;
+		if ((remaining == 0 || remaining == UINT32_MAX - 1) && page_wal_shared->source_waiting) {
+			page_wal_shared->source_waiting = false;
+			notify = true;
+		}
+	}
 	SpinLockRelease(&page_wal_shared->source_lock);
+	if (notify)
+		ConditionVariableBroadcast(&page_wal_shared->source_available);
 	return valid;
+}
+
+/* Enrol before examining capacity. A release before enrolment is visible in
+ * the pool; a later release wakes all sources competing for the freed slot.
+ * Each wake or slice returns to the caller to recheck the original grant. */
+void
+cluster_page_wal_wait_for_source_v1(const ClusterWalSourceRef *source)
+{
+	bool free_slot = false, exact = false, can_use = false;
+	ConditionVariable *cv = &page_wal_shared->source_available;
+
+	ConditionVariablePrepareToSleep(cv);
+	SpinLockAcquire(&page_wal_shared->source_lock);
+	for (int i = 0; i < PAGE_WAL_SOURCE_SLOTS; i++) {
+		const PageWalSource *entry = &page_wal_shared->sources[i];
+		if (!entry->references)
+			free_slot = true;
+		else if (cluster_page_wal_same_source_v1(source, &entry->source)) {
+			exact = true;
+			can_use = entry->references < UINT32_MAX;
+			break;
+		}
+	}
+	can_use = exact ? can_use : free_slot;
+	if (!can_use) page_wal_shared->source_waiting = true;
+	SpinLockRelease(&page_wal_shared->source_lock);
+	if (!can_use)
+		(void) ConditionVariableTimedSleep(cv, 100, WAIT_EVENT_PCM_COMPATIBLE_STATE_WAIT);
+	ConditionVariableCancelSleep();
 }
 
 /* One more reference on a source the caller already references. */
@@ -232,11 +261,11 @@ cluster_page_wal_flush_source_v1(const ClusterPageWalBindingV1 *binding,
 		return false;
 	result = *binding;
 	if ((binding->flags & CLUSTER_PAGE_WAL_NATIVE_FLUSHED) == 0) {
-		if (!page_wal_same_source(&binding->source, &current)
+		if (!cluster_page_wal_same_source_v1(&binding->source, &current)
 			|| binding->record_end > GetXLogInsertRecPtr())
 			return false;
 		XLogFlush(binding->record_end);
-		if (!cluster_wal_thread_current_v2_ref(&after) || !page_wal_same_source(&current, &after))
+		if (!cluster_wal_thread_current_v2_ref(&after) || !cluster_page_wal_same_source_v1(&current, &after))
 			return false;
 		result.flags = CLUSTER_PAGE_WAL_NATIVE_FLUSHED;
 	}
@@ -427,7 +456,7 @@ cluster_page_wal_eviction_snapshot_locked_v1(BufferDesc *buf, const ClusterPcmOw
 
 static bool
 page_wal_prepare_carrier(BufferDesc *buf, uint32 state, const ClusterPageWalBindingV1 *carrier,
-	Page image, ClusterPageWalInstallV1 *prepared)
+	Page image, ClusterPageWalInstallV1 *prepared, bool *capacity_wait)
 {
 	static const ClusterPageWalBindingV1 zero = { 0 };
 	ClusterPageWalInstallV1 result = { 0 };
@@ -441,11 +470,13 @@ page_wal_prepare_carrier(BufferDesc *buf, uint32 state, const ClusterPageWalBind
 			|| memcmp(current.claim.identity.storage_uuid, carrier->identity.storage_uuid, 16) != 0
 			|| current.claim.database_incarnation != carrier->source.claim.database_incarnation
 			|| ((carrier->flags & CLUSTER_PAGE_WAL_NATIVE_FLUSHED) == 0
-				&& !page_wal_same_source(&current, &carrier->source)))
+				&& !cluster_page_wal_same_source_v1(&current, &carrier->source)))
 			return false;
 		result.source_slot = page_wal_source_acquire(&carrier->source);
-		if (result.source_slot == 0)
+		if (result.source_slot == 0) {
+			if (capacity_wait != NULL) *capacity_wait = true;
 			return false;
+		}
 	}
 	result.binding = *carrier;
 	*prepared = result;
@@ -453,11 +484,12 @@ page_wal_prepare_carrier(BufferDesc *buf, uint32 state, const ClusterPageWalBind
 }
 
 bool
-cluster_page_wal_prepare_install_v1(Buffer buffer, const ClusterPageWalBindingV1 *carrier,
-									Page image, ClusterPageWalInstallV1 *prepared)
+cluster_page_wal_prepare_install_with_wait_v1(Buffer buffer, const ClusterPageWalBindingV1 *carrier,
+									Page image, ClusterPageWalInstallV1 *prepared, bool *capacity_wait)
 {
 	BufferDesc *buf;
 	uint32 state;
+	if (capacity_wait != NULL) *capacity_wait = false;
 	if (bindings == NULL || buffer <= 0 || buffer > NBuffers || carrier == NULL || image == NULL
 		|| prepared == NULL || !cluster_enabled || !cluster_shared_config)
 		return false;
@@ -468,7 +500,14 @@ cluster_page_wal_prepare_install_v1(Buffer buffer, const ClusterPageWalBindingV1
 	if ((state & (BM_VALID | BM_TAG_VALID)) != (BM_VALID | BM_TAG_VALID)
 		|| (state & (BM_IO_ERROR | BM_IO_IN_PROGRESS)) != 0)
 		return false;
-	return page_wal_prepare_carrier(buf, state, carrier, image, prepared);
+	return page_wal_prepare_carrier(buf, state, carrier, image, prepared, capacity_wait);
+}
+
+bool
+cluster_page_wal_prepare_install_v1(Buffer buffer, const ClusterPageWalBindingV1 *carrier,
+									Page image, ClusterPageWalInstallV1 *prepared)
+{
+	return cluster_page_wal_prepare_install_with_wait_v1(buffer, carrier, image, prepared, NULL);
 }
 
 /* Process-local diagnostic only. Comparisons retain original short circuit
@@ -505,15 +544,16 @@ cluster_page_wal_log_input_refusal_v1(void)
 }
 
 bool
-cluster_page_wal_prepare_input_install_v1(BufferDesc *buf,
+cluster_page_wal_prepare_input_install_with_wait_v1(BufferDesc *buf,
 	const ClusterPcmOwnSnapshot *pending, uint64 attempt,
-	const ClusterPageWalBindingV1 *carrier, Page image, ClusterPageWalInstallV1 *prepared)
+	const ClusterPageWalBindingV1 *carrier, Page image, ClusterPageWalInstallV1 *prepared, bool *capacity_wait)
 {
 	uint32 state;
 	bool exact;
 
 #define INPUT_OBSERVE(expression) page_wal_input_observe(#expression, 0, 1, (expression))
 	page_wal_input_refusal.predicate = NULL;
+	if (capacity_wait != NULL) *capacity_wait = false;
 
 	if (!INPUT_OBSERVE(bindings != NULL) || !INPUT_OBSERVE(buf != NULL) || !INPUT_OBSERVE(pending != NULL) || !INPUT_OBSERVE(carrier != NULL) || !INPUT_OBSERVE(image != NULL)
 		|| !INPUT_OBSERVE(prepared != NULL) || !INPUT_OBSERVE(cluster_enabled) || !INPUT_OBSERVE(cluster_shared_config)
@@ -540,9 +580,17 @@ cluster_page_wal_prepare_input_install_v1(BufferDesc *buf,
 		&& INPUT_OBSERVE(cluster_pcm_own_delivery_attempt_get(buf->buf_id) == attempt)
 		&& INPUT_OBSERVE((pg_atomic_read_u64(&ClusterPcmOwnArray[buf->buf_id].write_io_generation) & 1) == 0);
 	UnlockBufHdr(buf, state);
-	return exact && page_wal_prepare_carrier(buf, state, carrier, image, prepared);
+	return exact && page_wal_prepare_carrier(buf, state, carrier, image, prepared, capacity_wait);
 #undef INPUT_OBSERVE
 }
+bool
+cluster_page_wal_prepare_input_install_v1(BufferDesc *buf,
+	const ClusterPcmOwnSnapshot *pending, uint64 attempt,
+	const ClusterPageWalBindingV1 *carrier, Page image, ClusterPageWalInstallV1 *prepared)
+{
+	return cluster_page_wal_prepare_input_install_with_wait_v1(buf, pending, attempt, carrier, image, prepared, NULL);
+}
+
 bool
 cluster_page_wal_publish_install_v1(Buffer buffer, ClusterPageWalInstallV1 *prepared)
 {
@@ -553,7 +601,7 @@ cluster_page_wal_publish_install_v1(Buffer buffer, ClusterPageWalInstallV1 *prep
 		return false;
 	if (memcmp(&prepared->binding, &zero, sizeof(zero)) != 0
 		&& (prepared->source_slot == 0 || prepared->source_slot > PAGE_WAL_SOURCE_SLOTS
-			|| !page_wal_same_source(&prepared->binding.source,
+			|| !cluster_page_wal_same_source_v1(&prepared->binding.source,
 									 &page_wal_shared->sources[prepared->source_slot - 1].source)))
 		return false;
 	if (!page_wal_source_release(bindings[buffer - 1].source_flags & PAGE_WAL_SOURCE_MASK))
@@ -639,6 +687,7 @@ cluster_page_wal_shmem_init(void)
 	if (!found) {
 		memset(page_wal_shared, 0, cluster_page_wal_shmem_size());
 		SpinLockInit(&page_wal_shared->source_lock);
+		ConditionVariableInit(&page_wal_shared->source_available);
 		pg_atomic_init_u32(&page_wal_shared->cold_redo_failed, 0);
 		for (int i = 0; i < NBuffers; i++)
 			pg_atomic_init_u64(&first_lsns[i], 0);
@@ -774,7 +823,7 @@ page_wal_capture_native(Buffer buffer, const RfPageVersionEdgeEntryV1 *edge, uin
 	if (old_source > PAGE_WAL_SOURCE_SLOTS)
 		return CLUSTER_PAGE_WAL_INVARIANT_BROKEN;
 	if (old_source != 0
-		&& page_wal_same_source(&page_wal_shared->sources[old_source - 1].source, &value.source))
+		&& cluster_page_wal_same_source_v1(&page_wal_shared->sources[old_source - 1].source, &value.source))
 		source = old_source; /* ordinary same-writer hot path needs no pool lock */
 	else {
 		source = page_wal_source_acquire(&value.source);
@@ -1051,7 +1100,7 @@ cluster_page_wal_dirty_floor_v1(const ClusterWalSourceRef *source, ClusterPageWa
 				continue;
 			if (index != 0 && index <= PAGE_WAL_SOURCE_SLOTS) {
 				attributed = true;
-				own = page_wal_same_source(&owner, source);
+				own = cluster_page_wal_same_source_v1(&owner, source);
 			}
 			break;
 		}

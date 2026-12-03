@@ -880,6 +880,10 @@ cluster_bufmgr_pcm_own_s_holder_candidate_exact(BufferDesc *buf,
 /* Read one verified shared-storage page into actor-private aligned staging.
  * This function takes no BufferDesc pin/content lock and publishes no
  * ownership; callers bind the result with Resource-X snapshot/revalidation. */
+struct SMgrRelationData;
+extern ResourceXApplyResult cluster_bufmgr_validate_incoming_predecessor(
+	BufferDesc *buf, const BufferTag *tag, const char *page, const ClusterPageWalBindingV1 *binding,
+	struct SMgrRelationData *disk);
 extern bool cluster_bufmgr_read_storage_image_for_resource_x(BufferTag tag, char block_data[BLCKSZ],
 															 XLogRecPtr *out_page_lsn,
 															 uint64 *out_page_scn);

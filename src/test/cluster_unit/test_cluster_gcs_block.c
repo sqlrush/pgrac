@@ -3353,7 +3353,7 @@ UT_TEST(test_resource_x_direct_init_remote_carrier_is_aux_only_exact_r9_install)
 			"GcsBlockResourceXDirectInitProofAllowedExact(",
 			"cluster_bufmgr_pcm_own_n_direct_init_candidate_exact(",
 			"gcs_block_pcm_x_resource_x_prepare_target_x(",
-			"remote_proof ? &joined_image : NULL",
+			"remote_proof ? &joined_image : (install_durable_pi ? &durable_image : NULL)",
 			"if (direct_init_bound && !remote_proof)",
 			"cluster_bufmgr_pcm_own_direct_init_bind_x_by_tag_exact(",
 			"cluster_bufmgr_pcm_own_activate_x_by_tag(",
@@ -6212,7 +6212,7 @@ UT_TEST(test_resource_x_target_waits_only_exact_retained_predecessor_after_cache
 
 	/* Every missing half, widened generation, non-monotonic token, authority
 	 * drift, special acquisition path, or exhausted deadline stays fail closed. */
-	UT_ASSERT(!cluster_gcs_resource_x_target_retained_predecessor_retry_exact(
+	UT_ASSERT(cluster_gcs_resource_x_target_retained_predecessor_retry_exact(
 		RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED, false, false, &before, CLUSTER_PCM_OWN_OK, &live,
 		false, true, true, UINT64_C(900), UINT64_C(1000)));
 	UT_ASSERT(!cluster_gcs_resource_x_target_retained_predecessor_retry_exact(

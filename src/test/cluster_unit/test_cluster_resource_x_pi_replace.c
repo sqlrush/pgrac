@@ -1308,6 +1308,42 @@ capture_new_version(uint64 token, bool newer)
 	replace_end(&f);
 }
 
+UT_TEST(test_requester_orders_received_page_against_held_pi)
+{
+	ReplaceFixture f;
+	PGAlignedBlock page;
+	ClusterPageDataTargetV1 target;
+	BufferTag tag;
+	uint64 revision;
+	int refs;
+
+	if (!replace_start(&f, true)) { UT_ASSERT(false); return; }
+	tag = f.old.local.resource;
+	revision = f.old.source.m.state->pi_carrier.pi_revision;
+	refs = replace_references;
+	for (int fault = 0; fault < 7; fault++) {
+		target.database_incarnation = f.old.last.source.claim.database_incarnation;
+		target.identity = f.old.last.identity;
+		target.version = f.old.last.version;
+		memcpy(page.data, f.old.source.page.data, BLCKSZ);
+		switch (fault) {
+			case 0: break;
+			case 1: target.version.mutation_token++; break;
+			case 2: target.version.mutation_token--; break;
+			case 3: target.database_incarnation++; break;
+			case 4: target.version.segment_incarnation[0] ^= 1; break;
+			case 5: ((PageHeader)page.data)->pd_prune_xid++; break;
+			case 6: target.identity.blockno++; break;
+		}
+		((PageHeader)page.data)->pd_block_scn = target.version.mutation_token;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_predecessor_version(&tag, &target,
+			page.data, true), fault < 2 ? RESOURCE_X_APPLY_APPLIED : RESOURCE_X_APPLY_RECOVERY_BLOCKED);
+	}
+	UT_ASSERT_EQ(f.old.source.m.state->pi_carrier.pi_revision, revision);
+	UT_ASSERT_EQ(replace_references, refs);
+	replace_end(&f);
+}
+
 UT_TEST(test_newer_page_supersedes_quiet_pi_without_plan) { capture_new_version(90, true); }
 UT_TEST(test_equal_logical_time_preserves_quiet_pi) { capture_new_version((UINT64_C(1) << 56) | 80, false); }
 UT_TEST(test_older_logical_time_preserves_quiet_pi) { capture_new_version((UINT64_C(1) << 56) | 79, false); }
@@ -1468,7 +1504,7 @@ UT_TEST(test_unclassified_main_page_keeps_all_bytes)
 	check_resident_handoff(TEST_INVALID);
 }
 
-UT_TEST(test_equal_reader_requires_canonical_content_and_original_mutation)
+UT_TEST(test_equal_reader_requires_canonical_content_and_incarnation)
 {
 	for (int fault = 0; fault < 7; fault++) {
 		ReplaceFixture f;
@@ -1495,8 +1531,12 @@ UT_TEST(test_equal_reader_requires_canonical_content_and_original_mutation)
 		memcpy(copy.data, f.old.source.page.data, BLCKSZ);
 		if (fault == 0)
 			((PageHeader)copy.data)->pd_prune_xid++;
-		else if (fault == 1)
+		else if (fault == 1) {
+			wal.record_start = wal.record_end;
+			wal.record_end += 32;
 			wal.record_crc++;
+			PageSetLSNPreserveOrigin(copy.data, wal.record_end);
+		}
 		else if (fault == 5)
 			copy.data[((PageHeader)copy.data)->pd_upper] ^= 1;
 		else if (fault == 6)
@@ -1517,7 +1557,7 @@ UT_TEST(test_equal_reader_requires_canonical_content_and_original_mutation)
 		cluster_pcm_pi_trace_hook = NULL;
 		/* A new reader at equal version owns a fresh transport authorization. */
 		UT_ASSERT_EQ(pi_observed_outcomes[CLUSTER_PI_REPLAY], 0);
-		if (fault < 2 || fault >= 5) {
+		if (fault == 0 || fault >= 5) {
 			UT_ASSERT_EQ(result, RESOURCE_X_APPLY_RECOVERY_BLOCKED);
 			UT_ASSERT(memcmp(&before, f.old.source.m.state, sizeof(before)) == 0);
 			UT_ASSERT_EQ(cluster_pcm_pi_version_events().supersede_not_newer,
@@ -1633,11 +1673,12 @@ UT_TEST(test_equal_reader_keeps_pi_until_equal_durable_notice)
 int
 main(void)
 {
-	UT_PLAN(37);
+	UT_PLAN(38);
+	UT_RUN(test_requester_orders_received_page_against_held_pi);
 	UT_RUN(test_managed_main_page_handoffs);
 	UT_RUN(test_unclassified_main_page_keeps_all_bytes);
 	UT_RUN(test_durable_notice_cannot_retire_a_superseding_carrier);
-	UT_RUN(test_equal_reader_requires_canonical_content_and_original_mutation);
+	UT_RUN(test_equal_reader_requires_canonical_content_and_incarnation);
 	UT_RUN(test_resident_handoff_checks_layout_independently_of_disk_checksum);
 	UT_RUN(test_equal_reader_keeps_pi_until_equal_durable_notice);
 	UT_RUN(test_newer_page_supersedes_quiet_pi_without_plan);

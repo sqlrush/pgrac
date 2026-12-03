@@ -20,6 +20,8 @@
  *-------------------------------------------------------------------------
  */
 #include "test_cluster_native_acquire_execution_fixture.inc"
+#include "cluster/cluster_page_image_compare.h"
+#include "cluster/cluster_space_reservation.h"
 #include "storage/checksum.h"
 #include "storage/checksum_impl.h"
 #include "storage/shmem.h"
@@ -32,6 +34,12 @@ static void (*disk_on_enter)(void), (*disk_on_open)(void), (*disk_on_read)(void)
 	(*disk_on_end)(void);
 static XLogRecPtr disk_lsn;
 static uint64 disk_scn;
+/* A separate physical SPACE/0 page is available only in fixtures that
+ * create a segment identity for the data file. */
+static PGIOAlignedBlock disk_identity;
+static bool disk_has_identity;
+static unsigned disk_identity_reads;
+
 static bool disk_online_join, disk_boot_decided, disk_extension;
 static unsigned disk_extension_probes;
 static void (*disk_on_extension)(void);
@@ -95,6 +103,11 @@ static void
 disk_read(SMgrRelation rel, ForkNumber fork, BlockNumber block, void *page)
 {
 	disk_idle();
+	if (disk_has_identity && fork == SPACE_FORKNUM && block == 0) {
+		disk_identity_reads++;
+		memcpy(page, disk_identity.data, BLCKSZ);
+		return;
+	}
 	disk_reads++;
 	UT_ASSERT(rel == (SMgrRelation)disk_file);
 	UT_ASSERT_EQ(fork, request_base.tag.forkNum);
@@ -184,6 +197,8 @@ disk_start_watermark(EvidenceFixture *f, int profile, uint64 watermark)
 	disk_boot_decided = true;
 	disk_extension = false;
 	disk_extension_probes = 0;
+	disk_has_identity = false;
+	disk_identity_reads = 0;
 	disk_on_extension = NULL;
 	disk_enters = disk_ends = disk_opens = disk_reads = disk_bad_pages = disk_traces = 0;
 	disk_enter_ok = disk_end_ok = true;

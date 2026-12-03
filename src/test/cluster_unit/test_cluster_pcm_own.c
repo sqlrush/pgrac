@@ -346,10 +346,11 @@ cluster_pcm_local_pi_record_first_v1(BufferTag tag, const ClusterPageWalBindingV
 	return true;
 }
 bool
-cluster_page_wal_prepare_install_v1(Buffer buffer, const ClusterPageWalBindingV1 *carrier,
-									Page image, ClusterPageWalInstallV1 *prepared)
+cluster_page_wal_prepare_install_with_wait_v1(Buffer buffer, const ClusterPageWalBindingV1 *carrier,
+									Page image, ClusterPageWalInstallV1 *prepared, bool *capacity_wait)
 {
 	UT_ASSERT(transition_content_held);
+	*capacity_wait = false;
 	if (!transition_wal_prepare_ok)
 		return false;
 	memset(prepared, 0, sizeof(*prepared));
@@ -903,7 +904,9 @@ transition_flush_with_output(BufferDesc *buf, volatile bool *wrote)
 #define MemoryContextSwitchTo(context) ((void)(context))
 #define FlushBufferWithAttempt(buf, rel, object, context, wrote)                                   \
 	transition_flush_with_output(buf, wrote)
+#define ConditionVariableBroadcast(cv) (transition_io_wakes++)
 #include "test_cluster_pcm_transition_owner.inc"
+#undef ConditionVariableBroadcast
 
 /* The native last-private-pin path is production C. Only process-local pin
  * bookkeeping and waiter signalling are fixture boundaries. */
@@ -1760,7 +1763,24 @@ cluster_pcm_lock_resource_x_aux_creation_reobserve_exact(
 	return creation_fixture_result;
 }
 
+static ConditionVariable predecessor_cv;
+static unsigned predecessor_enrolled, predecessor_sleeps, predecessor_cancelled;
+static void
+predecessor_sleep(ConditionVariable *cv)
+{
+	UT_ASSERT(cv == &predecessor_cv);
+	UT_ASSERT_EQ(predecessor_enrolled, predecessor_cancelled + 1);
+	predecessor_sleeps++;
+}
+#define BufferDescriptorGetIOCV(buf) (&predecessor_cv)
+#define ConditionVariablePrepareToSleep(cv) (predecessor_enrolled++)
+#define ConditionVariableTimedSleep(cv, ms, event) predecessor_sleep(cv)
+#define ConditionVariableCancelSleep() (predecessor_cancelled++)
 #include "test_cluster_pcm_preassert_owner.inc"
+#undef ConditionVariableCancelSleep
+#undef ConditionVariableTimedSleep
+#undef ConditionVariablePrepareToSleep
+#undef BufferDescriptorGetIOCV
 
 static void
 gcs_block_resource_x_first_failure_record(const ResourceXFirstFailureEvidence *failure)
@@ -1870,6 +1890,9 @@ static void assert_ordered_in_function(const char *source, const char *function_
 									   int needle_count);
 static void assert_source_range_contains(const char *start, const char *end, const char *needle);
 
+static bool predecessor_pair_missing;
+static bool predecessor_wait_selected;
+
 bool
 cluster_pcm_lock_resource_x_holder_pair_retained_fence_exact(const BufferTag *tag, int32 master,
 															 uint64 session, uint64 formation,
@@ -1880,7 +1903,7 @@ cluster_pcm_lock_resource_x_holder_pair_retained_fence_exact(const BufferTag *ta
 	UT_ASSERT_EQ(session, UINT64_C(842379567870890));
 	UT_ASSERT_EQ(formation, 2);
 	UT_ASSERT_EQ(generation, 48);
-	return true;
+	return !predecessor_pair_missing;
 }
 
 /* The entire production N/predecessor interlock, with only the entry answer
@@ -1909,13 +1932,14 @@ n_predecessor_consume(BufferDesc *buf, const ClusterPcmOwnSnapshot *initial)
 		if (iteration != 0)
 			UT_ASSERT_EQ(cluster_bufmgr_pcm_own_snapshot(buf, &own), CLUSTER_PCM_OWN_OK);
 #define gcs_block_resource_x_requester_wait_note(context, reason) ((void)(reason))
-#define gcs_block_resource_x_observation_pause() ((void)0)
+#define retry_slice_us UINT64_C(100000)
 #include "test_cluster_pcm_n_predecessor_consumer.inc"
-#undef gcs_block_resource_x_observation_pause
+#undef retry_slice_us
 #undef gcs_block_resource_x_requester_wait_note
 		break;
 	}
 	UT_ASSERT(iteration < 4);
+	predecessor_wait_selected = target_retained_release_inflight;
 	(void)target_retained_release_post_mutation;
 	(void)diagnostic_n_predecessor_result;
 	(void)diagnostic_n_predecessor_pair;
@@ -2042,6 +2066,38 @@ UT_TEST(test_real_n_predecessor_clears_output_for_every_changed_snapshot_byte)
 	UT_ASSERT_EQ(cluster_bufmgr_pcm_own_n_predecessor_observe_exact(&buf, &before, &retained),
 				 CLUSTER_PCM_OWN_NOT_READY);
 	UT_ASSERT(!retained);
+	ClusterPcmOwnArray = saved;
+}
+
+UT_TEST(test_revoking_pi_waits_before_pair_publication)
+{
+	BufferDesc buf;
+	ClusterPcmOwnEntry entry;
+	ClusterPcmOwnEntry *saved = ClusterPcmOwnArray;
+	ClusterPcmOwnSnapshot before;
+	ResourceXApplyResult result;
+
+	n_predecessor_fixture(&buf, &entry, BUF_TYPE_PI);
+	pg_atomic_write_u32(&entry.flags, PCM_OWN_FLAG_REVOKING);
+	UT_ASSERT_EQ(cluster_bufmgr_pcm_own_snapshot(&buf, &before), CLUSTER_PCM_OWN_OK);
+	predecessor_pair_missing = true;
+	preassert_fuses = 0;
+	result = n_predecessor_consume(&buf, &before);
+	UT_ASSERT_EQ(result, RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT(predecessor_wait_selected);
+	UT_ASSERT_EQ(preassert_fuses, 0);
+	predecessor_enrolled = predecessor_sleeps = predecessor_cancelled = 0;
+	gcs_block_wait_native_predecessor(&buf, &before, 100000);
+	UT_ASSERT_EQ(predecessor_sleeps, 1);
+	pg_atomic_write_u32(&entry.flags, 0);
+	gcs_block_wait_native_predecessor(&buf, &before, 100000);
+	UT_ASSERT_EQ(predecessor_sleeps, 1);
+	UT_ASSERT_EQ(predecessor_enrolled, 2);
+	UT_ASSERT_EQ(predecessor_cancelled, 2);
+	UT_ASSERT_EQ(cluster_bufmgr_pcm_own_snapshot(&buf, &before), CLUSTER_PCM_OWN_OK);
+	UT_ASSERT_EQ(n_predecessor_consume(&buf, &before), RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT(!predecessor_wait_selected);
+	predecessor_pair_missing = false;
 	ClusterPcmOwnArray = saved;
 }
 
@@ -12677,7 +12733,7 @@ UT_TEST(test_native_relation_layout_stays_with_the_prepared_buffer)
 int
 main(void)
 {
-	UT_PLAN(244);
+	UT_PLAN(245);
 	UT_RUN(test_native_relation_layout_stays_with_the_prepared_buffer);
 	UT_RUN(test_native_flush_refuses_cr_before_starting_io);
 	UT_RUN(test_shared_leave_releases_dirty_and_clean_x_through_exact_owner);
@@ -12859,6 +12915,7 @@ main(void)
 	UT_RUN(test_real_n_predecessor_does_not_fence_a_lost_physical_observation);
 	UT_RUN(test_real_n_predecessor_classifies_one_physical_image_without_mutation);
 	UT_RUN(test_real_n_predecessor_clears_output_for_every_changed_snapshot_byte);
+	UT_RUN(test_revoking_pi_waits_before_pair_publication);
 	UT_RUN(test_real_n_predecessor_consumer_keeps_stable_image_contradictions_closed);
 	UT_RUN(test_full_a_s_source_uses_real_native_finish_before_exact_publish);
 	UT_RUN(test_full_a_s_source_real_busy_keeps_same_native_reservation);

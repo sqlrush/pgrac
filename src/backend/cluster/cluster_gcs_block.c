@@ -10691,6 +10691,23 @@ gcs_block_resource_x_gate_session_recheck(const BufferTag *tag,
 		   == RESOURCE_X_APPLY_APPLIED;
 }
 
+/* A native revoke can precede the entry's settlement records. Enrol on the
+ * descriptor before rechecking the fenced observation to avoid a lost wake. */
+static void
+gcs_block_wait_native_predecessor(BufferDesc *buf, const ClusterPcmOwnSnapshot *before,
+								  uint64 slice_us)
+{
+	ConditionVariable *cv = BufferDescriptorGetIOCV(buf);
+	ClusterPcmOwnSnapshot current;
+
+	ConditionVariablePrepareToSleep(cv);
+	if (cluster_bufmgr_pcm_own_snapshot(buf, &current) == CLUSTER_PCM_OWN_OK
+		&& cluster_pcm_own_snapshot_equal_exact(&current, before))
+		(void) ConditionVariableTimedSleep(cv, Max(1L, (long)(slice_us / 1000)),
+										   WAIT_EVENT_PCM_COMPATIBLE_STATE_WAIT);
+	ConditionVariableCancelSleep();
+}
+
 static void
 gcs_block_resource_x_observation_pause(void)
 {
@@ -12913,6 +12930,7 @@ PGRAC_PCM_X_FENCE_DOMINATED(gcs_block_pcm_x_reserved_image_write_exact)
 {
 	PGAlignedBlock verified;
 	ClusterPageWalInstallV1 prepared_wal = { 0 };
+	bool capacity_wait = false;
 	ClusterPcmOwnSnapshot live;
 	ClusterPcmOwnResult own_result;
 	Page page;
@@ -12926,9 +12944,9 @@ PGRAC_PCM_X_FENCE_DOMINATED(gcs_block_pcm_x_reserved_image_write_exact)
 		|| ((PageHeader)verified.data)->pd_block_scn != image->page_scn
 		|| cluster_gcs_block_compute_checksum(verified.data) != image->page_checksum
 		|| (cluster_shared_config
-			&& !cluster_page_wal_prepare_install_v1(
-				BufferDescriptorGetBuffer(buf), &image->page_wal, verified.data, &prepared_wal)))
-		return CLUSTER_PCM_OWN_CORRUPT;
+			&& !cluster_page_wal_prepare_install_with_wait_v1(
+				BufferDescriptorGetBuffer(buf), &image->page_wal, verified.data, &prepared_wal, &capacity_wait)))
+		return capacity_wait ? CLUSTER_PCM_OWN_BUSY : CLUSTER_PCM_OWN_CORRUPT;
 	own_result = cluster_bufmgr_pcm_own_snapshot(buf, &live);
 	if (own_result != CLUSTER_PCM_OWN_OK)
 		goto done;
@@ -13325,6 +13343,7 @@ gcs_block_pcm_x_resource_x_join_terminal_try(const ResourceXAssertion *assertion
 	ResourceXCurrentImage image;
 	ResourceXCurrentImage durable_image;
 	ResourceXCurrentImage joined_image;
+	bool install_durable_pi;
 	ResourceXDurableProof durable;
 	ResourceXBufferInstallProof install_proof;
 	ResourceXBufferActivationProof activation_proof;
@@ -13581,9 +13600,20 @@ gcs_block_pcm_x_resource_x_join_terminal_try(const ResourceXAssertion *assertion
 				}
 			}
 
+			install_durable_pi = durable_proof && !direct_init_bound
+				&& target_base.buffer_type == BUF_TYPE_PI;
+
+			if (remote_proof || durable_proof) {
+				result = cluster_bufmgr_validate_incoming_predecessor(
+					GetBufferDescriptor(target_buffer_id), &ref.assertion.resource, aligned_image.data,
+					remote_proof ? &joined_image.page_wal : NULL, NULL);
+				if (result != RESOURCE_X_APPLY_APPLIED)
+					break;
+			}
 			buffer_result = gcs_block_pcm_x_resource_x_prepare_target_x(
 				&ref, expected_local_generation, true, direct_init_bound, direct_init_token,
-				local_proof, durable_proof, remote_proof ? &joined_image : NULL, &aligned_image,
+				local_proof, durable_proof && !install_durable_pi,
+				remote_proof ? &joined_image : (install_durable_pi ? &durable_image : NULL), &aligned_image,
 				&image, &committed_generation, delivery_claim);
 			if (buffer_result != RESOURCE_X_BUFFER_T2_INSTALLED
 				&& buffer_result != RESOURCE_X_BUFFER_ALREADY_INSTALLED) {
@@ -18348,7 +18378,7 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(
 									gate.formation, own.generation);
 							diagnostic_n_predecessor_pair = pair_exact;
 							diagnostic_n_predecessor_result = CLUSTER_PCM_OWN_INVALID;
-							if (pair_exact) {
+							if (pair_exact || own.flags == PCM_OWN_FLAG_REVOKING) {
 								current_candidate_result
 									= cluster_bufmgr_pcm_own_n_predecessor_observe_exact(
 										buf, &own, &buffer_exact);
@@ -18358,11 +18388,15 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(
 									gcs_block_resource_x_requester_wait_note(
 										&wait_diagnostic, PCM_RX_WAIT_OBSERVATION);
 									if (current_candidate_result == CLUSTER_PCM_OWN_BUSY)
-										gcs_block_resource_x_observation_pause();
+										gcs_block_wait_native_predecessor(buf, &own, retry_slice_us);
 									continue;
 								}
 							}
-							target_retained_release_inflight = pair_exact && buffer_exact;
+							/* REVOKING belongs to the native holder. Its settlement can
+							 * precede publication of the transport pair. Neither observation
+							 * is a grant or a statement about the incoming page version. */
+							target_retained_release_inflight = buffer_exact
+								&& (own.flags == PCM_OWN_FLAG_REVOKING || pair_exact);
 							target_retained_release_post_mutation
 								= target_retained_release_inflight && own.flags == 0;
 							if (pair_exact && !buffer_exact && own.flags == 0) {
@@ -18522,6 +18556,10 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(
 															 PCM_RX_WAIT_PREDECESSOR);
 					now_us = gcs_block_pcm_x_monotonic_us();
 					CHECK_FOR_INTERRUPTS();
+					if (own.flags == PCM_OWN_FLAG_REVOKING) {
+						gcs_block_wait_native_predecessor(buf, &own, retry_slice_us);
+						continue;
+					}
 					wait_result = cluster_pcm_lock_resource_x_predecessor_wait_exact(
 						&resource, master_node, master_session, gate.formation, own.generation,
 						absolute_deadline_us, retry_slice_us);
@@ -18786,7 +18824,7 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(
 								&assertion.resource, master_node, master_session, gate.formation,
 								failure_live.generation);
 						round_drift_retained_buffer_exact
-							= round_drift_retained_pair_exact
+							= (round_drift_retained_pair_exact || failure_live.flags == PCM_OWN_FLAG_REVOKING)
 							  && cluster_bufmgr_pcm_own_n_retained_release_inflight_exact(
 								  buf, &failure_live);
 					}

@@ -46,6 +46,12 @@
 #include "utils/resowner.h"
 #include "test_space_historical_wal.h"
 #include "unit_test.h"
+#include "storage/condition_variable.h"
+
+/* This fixture has no waiter on the page-WAL source pool. */
+void ConditionVariableInit(ConditionVariable *cv) { memset(cv, 0, sizeof(*cv)); }
+void ConditionVariableBroadcast(ConditionVariable *cv) { UT_ASSERT(false); }
+
 
 UT_DEFINE_GLOBALS();
 static uint32 wait_event;

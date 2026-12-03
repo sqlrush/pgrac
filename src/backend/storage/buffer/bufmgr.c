@@ -99,6 +99,7 @@
 #include "cluster/cluster_space_storage.h"
 #include "cluster/cluster_space_recovery.h"
 #include "cluster/cluster_page_data.h"
+#include "cluster/cluster_page_image_compare.h"
 #include "cluster/cluster_pi_write.h"
 #include "cluster/cluster_pi_data.h"
 #include "cluster/cluster_pi_writeback.h"
@@ -1055,7 +1056,8 @@ cluster_bufmgr_pcm_own_n_predecessor_observe_exact(BufferDesc *buf,
 	cluster_pcm_own_snapshot_locked(buf, &live);
 	if (!cluster_pcm_own_snapshot_equal_exact(&live, expected_n))
 		result = CLUSTER_PCM_OWN_STALE;
-	else if ((live.semantic_buf_state & (BM_TAG_VALID | BM_VALID)) != (BM_TAG_VALID | BM_VALID)
+	else if (!(live.semantic_buf_state & BM_TAG_VALID)
+			 || !(live.semantic_buf_state & (BM_VALID | BM_IO_IN_PROGRESS))
 			 || (live.semantic_buf_state & BM_IO_ERROR) != 0
 			 || (live.buffer_type != (uint8)BUF_TYPE_CURRENT
 				 && live.buffer_type != (uint8)BUF_TYPE_PI)
@@ -1317,6 +1319,7 @@ cluster_bufmgr_pcm_own_activate_x_by_tag(const ResourceXAcquisitionRef *ref,
 	PGAlignedBlock verified;
 	PGAlignedBlock previous;
 	ClusterPageWalInstallV1 prepared_wal = { 0 };
+	bool capacity_wait = false;
 	BufferDesc *buf;
 	BufferTag lookup_tag;
 	ClusterPcmOwnSnapshot expected;
@@ -1391,9 +1394,9 @@ cluster_bufmgr_pcm_own_activate_x_by_tag(const ResourceXAcquisitionRef *ref,
 	image_checksum = cluster_gcs_block_compute_checksum(image->page_bytes);
 	if (image_checksum != image->page_checksum
 		|| (cluster_shared_config
-			&& !cluster_page_wal_prepare_install_v1(
-				BufferDescriptorGetBuffer(buf), &image->page_wal, verified.data, &prepared_wal)))
-		result = RESOURCE_X_BUFFER_CORRUPT;
+			&& !cluster_page_wal_prepare_install_with_wait_v1(
+				BufferDescriptorGetBuffer(buf), &image->page_wal, verified.data, &prepared_wal, &capacity_wait)))
+		result = capacity_wait ? RESOURCE_X_BUFFER_BUSY : RESOURCE_X_BUFFER_CORRUPT;
 	else
 	{
 		buf_state = LockBufHdr(buf);
@@ -3428,7 +3431,7 @@ cluster_bufmgr_pcm_own_acquire_preserve_resident_exact(BufferDesc *buf,
 		episode->path, admission, episode, &checked);
 	if (own != CLUSTER_PCM_OWN_OK)
 		return own == CLUSTER_PCM_OWN_BUSY ? RESOURCE_X_APPLY_LOCAL_WAIT : RESOURCE_X_APPLY_STALE;
-	return cluster_pcm_lock_resource_x_resident_image_preserved_exact(base, page.data);
+	return cluster_pcm_lock_resource_x_resident_image_preserved_layout(base, page.data, buf->standard_main_page);
 }
 
 /* The mapper retains the holder's exact N cut until the requester settles.
@@ -4037,6 +4040,114 @@ cluster_bufmgr_acquire_disk_io_cleanup(int code, Datum arg)
 
 /* Each physical read keeps the original E, IO owner and master watermark.
  * A storage refresh is not another acquisition or another native completion. */
+/* Read the segment identity only when a held PI needs it and the grant
+ * supplied no WAL binding. The caller owns this relation's KO I/O scope.
+ * No recursive content-lock acquisition or WAL scan is needed here. */
+static ResourceXApplyResult
+cluster_bufmgr_predecessor_storage(const BufferTag *tag, const char *page,
+								   bool standard_main, SMgrRelation relation)
+{
+	ClusterWalSourceRef source;
+	ClusterSpaceIdentityKey key = {0};
+	ClusterSpaceIdentity identity;
+	ClusterSpaceReservation reservation;
+	ClusterPageDataTargetV1 target = {0};
+	PGIOAlignedBlock storage;
+	uint64 token;
+	const char *identity_page;
+
+	if (!cluster_wal_thread_current_v2_ref(&source))
+		return RESOURCE_X_APPLY_STALE;
+	key.system_identifier = source.claim.identity.system_identifier;
+	key.database_incarnation = source.claim.database_incarnation;
+	memcpy(key.storage_uuid, source.claim.identity.storage_uuid, sizeof(key.storage_uuid));
+	key.locator = BufTagGetRelFileLocator(tag);
+	if (tag->forkNum == SPACE_FORKNUM && tag->blockNum == 1) {
+		if (!cluster_space_reservation_page_decode(page, BLCKSZ, SPACE_FORKNUM, 1,
+												   &key, &reservation, &token))
+			return RESOURCE_X_APPLY_RECOVERY_BLOCKED;
+		identity = reservation.identity;
+	} else {
+		if (tag->forkNum == SPACE_FORKNUM && tag->blockNum == 0)
+			identity_page = page;
+		else {
+			smgrread(relation, SPACE_FORKNUM, 0, storage.data);
+			if (!PageIsVerifiedForFork(storage.data, SPACE_FORKNUM, 0, PIV_LOG_WARNING))
+				return RESOURCE_X_APPLY_RECOVERY_BLOCKED;
+			identity_page = storage.data;
+		}
+		if (!cluster_space_identity_page_decode(identity_page, BLCKSZ, SPACE_FORKNUM, 0,
+												&key, &identity, &token))
+			return RESOURCE_X_APPLY_RECOVERY_BLOCKED;
+	}
+	if (identity.state != CLUSTER_SPACE_IDENTITY_LIVE)
+		return RESOURCE_X_APPLY_STALE;
+	target.database_incarnation = key.database_incarnation;
+	target.identity.system_identifier = key.system_identifier;
+	memcpy(target.identity.storage_uuid, key.storage_uuid, sizeof(key.storage_uuid));
+	target.identity.locator = key.locator;
+	target.identity.forknum = tag->forkNum;
+	target.identity.blockno = tag->blockNum;
+	memcpy(target.version.segment_incarnation, identity.incarnation, sizeof(identity.incarnation));
+	memcpy(&target.version.mutation_token, page + offsetof(PageHeaderData, pd_block_scn),
+		   sizeof(target.version.mutation_token));
+	return cluster_pcm_lock_resource_x_predecessor_version(tag, &target, page, standard_main);
+}
+
+ResourceXApplyResult
+cluster_bufmgr_validate_incoming_predecessor(BufferDesc *buf, const BufferTag *tag,
+	const char *page, const ClusterPageWalBindingV1 *binding, SMgrRelation disk)
+{
+	ClusterPageDataTargetV1 target = {0};
+	ClusterKoDirectoryIoV3 io;
+	PGIOAlignedBlock sample;
+	ResourceXApplyResult result;
+	bool standard_main;
+	uint32 state;
+
+	/* Unversioned forks retain their existing typed storage/holder proofs. */
+	if (!cluster_shared_config || (!cluster_pi_ordinary_version_fork(tag->forkNum)
+		&& !(tag->forkNum == SPACE_FORKNUM && tag->blockNum <= 1)))
+		return RESOURCE_X_APPLY_APPLIED;
+	state = LockBufHdr(buf);
+	if (!(state & BM_TAG_VALID) || !BufferTagsEqual(&buf->tag, tag)) {
+		UnlockBufHdr(buf, state);
+		return RESOURCE_X_APPLY_STALE;
+	}
+	standard_main = tag->forkNum == MAIN_FORKNUM && buf->standard_main_page;
+	UnlockBufHdr(buf, state);
+	if (binding && binding->version.mutation_token) {
+		target.database_incarnation = binding->source.claim.database_incarnation;
+		target.identity = binding->identity;
+		target.version = binding->version;
+		return cluster_pcm_lock_resource_x_predecessor_version(tag, &target, page, standard_main);
+	}
+	result = cluster_pcm_lock_resource_x_predecessor_version(tag, NULL, page, standard_main);
+	if (result != RESOURCE_X_APPLY_NOT_FOUND)
+		return result;
+	if (disk != NULL)
+		return cluster_bufmgr_predecessor_storage(tag, page, standard_main, disk);
+
+	/* A clean remote image can carry no WAL binding. Use independent disk
+	 * evidence only if it still describes these exact meaningful bytes. */
+	if (!cluster_ko_directory_io_begin_v3(BufTagGetRelFileLocator(tag), &io))
+		return RESOURCE_X_APPLY_LOCAL_WAIT;
+	PG_TRY();
+	{
+		disk = smgropen(BufTagGetRelFileLocator(tag), InvalidBackendId);
+		smgrread(disk, tag->forkNum, tag->blockNum, sample.data);
+		if (!PageIsVerifiedForFork(sample.data, tag->forkNum, tag->blockNum, PIV_LOG_WARNING))
+			result = RESOURCE_X_APPLY_RECOVERY_BLOCKED;
+		else if (!cluster_page_resident_images_equal_v1(tag->forkNum, standard_main,
+														page, sample.data))
+			result = RESOURCE_X_APPLY_LOCAL_WAIT;
+		else
+			result = cluster_bufmgr_predecessor_storage(tag, sample.data, standard_main, disk);
+	}
+	PG_FINALLY(); { cluster_bufmgr_acquire_disk_io_cleanup(0, PointerGetDatum(&io)); } PG_END_TRY();
+	return result;
+}
+
 static ResourceXApplyResult
 cluster_bufmgr_acquire_disk_read_once(BufferDesc *buf,
 	const ClusterPcmOwnSnapshot *base, const ResourceXDecodedAcquireIntent *episode,
@@ -4047,6 +4158,8 @@ cluster_bufmgr_acquire_disk_read_once(BufferDesc *buf,
 	volatile bool read = false, ended = false;
 	uint64 observed;
 	Page page = (Page)scratch->data;
+
+	ResourceXApplyResult predecessor = RESOURCE_X_APPLY_APPLIED;
 
 	if (!cluster_bufmgr_acquire_disk_owned(buf, base, episode, admission, execution,
 			io_owner, &observed) || observed != watermark)
@@ -4066,6 +4179,8 @@ cluster_bufmgr_acquire_disk_read_once(BufferDesc *buf,
 					execution->observation.master_node, "DISK_BEGIN", CLUSTER_PCM_SOURCE_DISK_GRANT,
 					watermark, false);
 				smgrread(reln, BufTagGetForkNum(&base->tag), base->tag.blockNum, scratch->data);
+				predecessor = cluster_bufmgr_validate_incoming_predecessor(buf, &base->tag,
+					scratch->data, NULL, reln);
 				read = true;
 			}
 		}
@@ -4075,6 +4190,8 @@ cluster_bufmgr_acquire_disk_read_once(BufferDesc *buf,
 	if (!ended)
 		ereport(PANIC, (errcode(ERRCODE_INTERNAL_ERROR),
 			errmsg("could not close original disk acquisition IO scope")));
+	if (predecessor != RESOURCE_X_APPLY_APPLIED)
+		return predecessor;
 	if (!read)
 		return RESOURCE_X_APPLY_RECOVERY_BLOCKED;
 	if (!PageIsVerifiedForFork(page, BufTagGetForkNum(&base->tag), base->tag.blockNum,
@@ -4126,9 +4243,17 @@ cluster_bufmgr_pcm_own_acquire_read_disk_exact(BufferDesc *buf,
 	/* Preserve the original lost-write detector's single storage refresh.
 	 * Both reads remain under this one immutable master decision. */
 	for (unsigned attempt = 0; attempt < 2; attempt++) {
-		ResourceXApplyResult result = cluster_bufmgr_acquire_disk_read_once(buf, &original,
-			&entered, admission, &owned, io_owner, watermark, &scratch);
+		ResourceXApplyResult result;
 		GcsLostWriteVerdict verdict;
+
+		for (;;) {
+			result = cluster_bufmgr_acquire_disk_read_once(buf, &original, &entered, admission,
+				&owned, io_owner, watermark, &scratch);
+			if (result != RESOURCE_X_APPLY_LOCAL_WAIT) break;
+			result = cluster_pcm_lock_resource_x_wait_incoming_capacity(&owned.observation);
+			if (result != RESOURCE_X_APPLY_APPLIED) break;
+			CHECK_FOR_INTERRUPTS();
+		}
 
 		if (result != RESOURCE_X_APPLY_APPLIED)
 			return result;
@@ -20968,6 +21093,10 @@ cluster_bufmgr_acquire_stage_image(BufferDesc *buf, const ClusterPcmOwnSnapshot 
 	volatile bool copied = false;
 	volatile bool wal_prepared = false, wal_published = false;
 	bool rechecked = false, native_rechecked = false;
+	bool capacity_wait = false;
+	ResourceXApplyResult predecessor;
+
+retry:
 
 	if (!cluster_bufmgr_acquire_image_owned(buf, base, episode, admission, execution, owner, &grant, &image)
 		|| !cluster_bufmgr_acquire_disk_stage_native(buf, base, episode, execution,
@@ -20982,14 +21111,25 @@ cluster_bufmgr_acquire_stage_image(BufferDesc *buf, const ClusterPcmOwnSnapshot 
 	if (!cluster_bufmgr_acquire_image_page_valid(page.data, &base->tag)
 		|| staged.page_crc32c != source->page_checksum || staged.page_scn != source->page_scn_lsn)
 		return RESOURCE_X_APPLY_BAD_STATE;
+	predecessor = cluster_bufmgr_validate_incoming_predecessor(buf, &base->tag, page.data,
+														   &source->page_wal, NULL);
+	if (predecessor == RESOURCE_X_APPLY_LOCAL_WAIT) {
+		predecessor = cluster_pcm_lock_resource_x_wait_incoming_capacity(&execution->observation);
+		if (predecessor == RESOURCE_X_APPLY_APPLIED) {
+			CHECK_FOR_INTERRUPTS();
+			goto retry;
+		}
+	}
+	if (predecessor != RESOURCE_X_APPLY_APPLIED)
+		return predecessor;
 	guard.buf = buf;
 	PG_ENSURE_ERROR_CLEANUP(cluster_bufmgr_acquire_image_stage_cleanup, PointerGetDatum(&guard));
 	{
 		LWLockAcquire(content, LW_EXCLUSIVE);
 		PG_TRY();
 		{
-			if ((wal_prepared = cluster_page_wal_prepare_input_install_v1(buf, &staged.pending,
-					execution->executor_sequence, &source->page_wal, page.data, &guard.wal))) {
+			if ((wal_prepared = cluster_page_wal_prepare_input_install_with_wait_v1(buf, &staged.pending,
+					execution->executor_sequence, &source->page_wal, page.data, &guard.wal, &capacity_wait))) {
 				copied = cluster_bufmgr_acquire_disk_stage_native(buf, base, episode, execution,
 					owner, staged.write_io_generation, &page, &staged);
 				if (copied)
@@ -21003,6 +21143,11 @@ cluster_bufmgr_acquire_stage_image(BufferDesc *buf, const ClusterPcmOwnSnapshot 
 		PG_END_TRY();
 	}
 	PG_END_ENSURE_ERROR_CLEANUP(cluster_bufmgr_acquire_image_stage_cleanup, PointerGetDatum(&guard));
+	if (!wal_prepared && capacity_wait) {
+		cluster_page_wal_wait_for_source_v1(&source->page_wal.source);
+		CHECK_FOR_INTERRUPTS();
+		goto retry;
+	}
 	if (!wal_prepared)
 		cluster_page_wal_log_input_refusal_v1();
 	/* Full E/A/all-H/source/WAL evidence is re-read only outside content and
@@ -21412,6 +21557,52 @@ cluster_bufmgr_acquire_fill_local_current(BufferDesc *buf,
 	return result;
 }
 
+static ResourceXApplyResult
+cluster_bufmgr_capture_resident_predecessor(const ClusterAcquireDiskGuard *guard,
+	const ClusterSemanticAdmissionToken *admission, PGIOAlignedBlock *page, uint64 *generation)
+{
+	BufferDesc *buf = guard->buf;
+	LWLock *content = BufferDescriptorGetContentLock(buf);
+	ConditionVariable *cv = BufferDescriptorGetIOCV(buf);
+	bool standard_main;
+	ResourceXApplyResult result;
+
+	for (;;) {
+		volatile bool captured = false;
+		uint64 observed;
+		if (!cluster_bufmgr_acquire_execution_context_io(buf, &guard->episode, admission, guard->owner, false))
+			return RESOURCE_X_APPLY_STALE;
+		observed = pg_atomic_read_u64(&ClusterPcmOwnArray[buf->buf_id].write_io_generation);
+		if (observed >= UINT64_MAX - 1) return RESOURCE_X_APPLY_RECOVERY_BLOCKED;
+		if (observed & 1) {
+			ConditionVariablePrepareToSleep(cv);
+			if (observed == pg_atomic_read_u64(&ClusterPcmOwnArray[buf->buf_id].write_io_generation))
+				(void)ConditionVariableTimedSleep(cv, 100, WAIT_EVENT_BUFFER_IO);
+			ConditionVariableCancelSleep();
+			CHECK_FOR_INTERRUPTS();
+			return RESOURCE_X_APPLY_LOCAL_WAIT;
+		}
+		LWLockAcquire(content, LW_EXCLUSIVE);
+		PG_TRY(); {
+			captured = cluster_bufmgr_acquire_resident_native(guard, observed, page, false);
+			standard_main = buf->standard_main_page;
+		}
+		PG_FINALLY(); { LWLockRelease(content); } PG_END_TRY();
+		if (!captured) {
+			if (pg_atomic_read_u64(&ClusterPcmOwnArray[buf->buf_id].write_io_generation) != observed)
+				continue;
+			return RESOURCE_X_APPLY_RECOVERY_BLOCKED;
+		}
+		result = cluster_pcm_lock_resource_x_resident_image_preserved_layout(&guard->base, page->data, standard_main);
+		if (result != RESOURCE_X_APPLY_LOCAL_WAIT) {
+			*generation = observed;
+			return result;
+		}
+		result = cluster_pcm_lock_resource_x_wait_incoming_capacity(&guard->original.observation);
+		return result == RESOURCE_X_APPLY_APPLIED ? RESOURCE_X_APPLY_LOCAL_WAIT : result;
+	}
+}
+
 ResourceXApplyResult
 cluster_bufmgr_pcm_own_acquire_fill_resident_exact(BufferDesc *buf,
 	const ClusterPcmOwnSnapshot *base, const ResourceXDecodedAcquireIntent *episode,
@@ -21459,18 +21650,8 @@ cluster_bufmgr_pcm_own_acquire_fill_resident_exact(BufferDesc *buf,
 	}
 	if (current.purpose != RESOURCE_X_DELIVERY_ACQUIRE_PREPARED)
 		return RESOURCE_X_APPLY_BAD_STATE;
-	write_io_generation = pg_atomic_read_u64(&ClusterPcmOwnArray[buf->buf_id].write_io_generation);
-	if ((write_io_generation & 1) != 0 || write_io_generation >= UINT64_MAX - 1)
-		return RESOURCE_X_APPLY_LOCAL_WAIT;
-	LWLockAcquire(content, LW_EXCLUSIVE);
-	PG_TRY();
-	{
-		captured = cluster_bufmgr_acquire_resident_native(&guard.original,
-			write_io_generation, &old_page, false);
-	}
-	PG_FINALLY(); { LWLockRelease(content); } PG_END_TRY();
-	if (!captured) return RESOURCE_X_APPLY_RECOVERY_BLOCKED;
-	result = cluster_pcm_lock_resource_x_resident_image_preserved_exact(base, old_page.data);
+	result = cluster_bufmgr_capture_resident_predecessor(&guard.original, admission, &old_page,
+		&write_io_generation);
 	if (result != RESOURCE_X_APPLY_APPLIED) return result;
 	PG_ENSURE_ERROR_CLEANUP(cluster_bufmgr_acquire_resident_cleanup, PointerGetDatum(&guard));
 	{
@@ -21478,18 +21659,29 @@ cluster_bufmgr_pcm_own_acquire_fill_resident_exact(BufferDesc *buf,
 		result = cluster_bufmgr_pcm_own_acquire_execute_begin_exact(buf, base, episode,
 			admission, prepared, &grant, &image, &join, &execution);
 		if (result == RESOURCE_X_APPLY_APPLIED) {
-			LWLockAcquire(content, LW_EXCLUSIVE);
-			PG_TRY();
-			{
-				captured = cluster_bufmgr_acquire_resident_native(&guard.original,
-					write_io_generation, &old_page, true);
+			for (;;) {
+				LWLockAcquire(content, LW_EXCLUSIVE);
+				PG_TRY(); {
+					captured = cluster_bufmgr_acquire_resident_native(&guard.original,
+						write_io_generation, &old_page, true);
+				}
+				PG_FINALLY(); { LWLockRelease(content); } PG_END_TRY();
+				if (captured) break;
+				if (write_io_generation == pg_atomic_read_u64(
+						&ClusterPcmOwnArray[buf->buf_id].write_io_generation)) {
+					result = RESOURCE_X_APPLY_RECOVERY_BLOCKED;
+					break;
+				}
+				do {
+					result = cluster_bufmgr_capture_resident_predecessor(&guard.original, admission,
+						&old_page, &write_io_generation);
+				} while (result == RESOURCE_X_APPLY_LOCAL_WAIT);
+				if (result != RESOURCE_X_APPLY_APPLIED) break;
 			}
-			PG_FINALLY(); { LWLockRelease(content); } PG_END_TRY();
-			if (!captured) result = RESOURCE_X_APPLY_RECOVERY_BLOCKED;
-			else if (grant.body.acquire_decision.source_kind == RESOURCE_X_ACQUIRE_SOURCE_DISK)
+			if (captured && grant.body.acquire_decision.source_kind == RESOURCE_X_ACQUIRE_SOURCE_DISK)
 				result = cluster_bufmgr_pcm_own_acquire_fill_disk_exact(buf, &guard.physical.base,
 					episode, admission, prepared);
-			else
+			else if (captured)
 				result = cluster_bufmgr_pcm_own_acquire_fill_image_exact(buf, &guard.physical.base,
 					episode, admission, prepared);
 		}
@@ -27952,6 +28144,8 @@ cluster_bufmgr_pcm_own_release_pi_carrier_rearm_exact(int32 buffer_id,
 			}
 			UnlockBufHdr(buf, state);
 			LWLockRelease(content); content_held = false;
+			if (result == CLUSTER_PCM_OWN_OK)
+				ConditionVariableBroadcast(BufferDescriptorGetIOCV(buf));
 		}
 	}
 	PG_CATCH();
@@ -28083,6 +28277,8 @@ cluster_bufmgr_pcm_own_release_retained_fence_preserve_pi(
 	}
 	UnlockBufHdr(buf, buf_state);
 	LWLockRelease(content_lock);
+	if (released)
+		ConditionVariableBroadcast(BufferDescriptorGetIOCV(buf));
 	if (released)
 		elog(DEBUG1,
 			 "cluster PCM retained transfer fence released: image=kept-pi buffer=%d rel=%u fork=%d blk=%u gen=%llu token=%llu",
@@ -28221,6 +28417,8 @@ cluster_bufmgr_pcm_own_release_retained_image(const BufferTag *tag,
 
 	UnlockBufHdr(buf, buf_state);
 	LWLockRelease(content_lock);
+	if (result == CLUSTER_PCM_OWN_OK)
+		ConditionVariableBroadcast(BufferDescriptorGetIOCV(buf));
 	if (fx_log)
 		elog(LOG,
 			 "cluster PCM retained image released: image=%s buffer=%d rel=%u fork=%d blk=%u "

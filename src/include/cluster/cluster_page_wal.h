@@ -57,6 +57,9 @@ typedef struct ClusterPageWalInstallV1 {
 	uint16 source_slot;
 } ClusterPageWalInstallV1;
 
+/* Retry one source reservation outside content and header locks. */
+extern void cluster_page_wal_wait_for_source_v1(const ClusterWalSourceRef *source);
+
 static inline bool
 cluster_page_wal_image_layout_valid_v1(const char page[BLCKSZ])
 {
@@ -119,6 +122,26 @@ extern bool cluster_page_wal_flush_source_v1(const ClusterPageWalBindingV1 *bind
 											 ClusterPageWalBindingV1 *certified);
 extern bool cluster_page_wal_same_mutation_v1(const ClusterPageWalBindingV1 *a,
 											  const ClusterPageWalBindingV1 *b);
+static inline bool
+cluster_page_wal_same_source_v1(const ClusterWalSourceRef *a, const ClusterWalSourceRef *b)
+{
+	return memcmp(&a->claim.identity, &b->claim.identity, sizeof(a->claim.identity)) == 0
+		   && a->claim.database_incarnation == b->claim.database_incarnation
+		   && a->claim.max_config_generation == b->claim.max_config_generation
+		   && memcmp(a->claim.claim_sha256, b->claim.claim_sha256, 32) == 0
+		   && a->timeline == b->timeline;
+}
+
+/* Two distinct WAL records can describe one page version. Two descriptions
+ * of the same immutable record must agree on its boundary and contents. */
+static inline bool
+cluster_page_wal_record_conflicts_v1(const ClusterPageWalBindingV1 *a,
+									const ClusterPageWalBindingV1 *b)
+{
+	return a->record_start == b->record_start && cluster_page_wal_same_source_v1(&a->source, &b->source)
+		&& (a->record_end != b->record_end || a->record_crc != b->record_crc
+			|| a->rmid != b->rmid || a->info != b->info);
+}
 
 extern Size cluster_page_wal_shmem_size(void);
 extern void cluster_page_wal_shmem_init(void);
@@ -261,6 +284,9 @@ cluster_page_wal_eviction_snapshot_locked_v1(struct BufferDesc *buf,
 extern bool cluster_page_wal_prepare_install_v1(Buffer buffer,
 												const ClusterPageWalBindingV1 *carrier, Page image,
 												ClusterPageWalInstallV1 *prepared);
+extern bool cluster_page_wal_prepare_install_with_wait_v1(Buffer buffer,
+												const ClusterPageWalBindingV1 *carrier, Page image,
+												ClusterPageWalInstallV1 *prepared, bool *capacity_wait);
 /* Original first-fill IO, content-X and exact native delivery fence. This
  * prepares attribution only; the caller publishes in the same lock hold. */
 struct BufferDesc;
@@ -270,6 +296,9 @@ extern void cluster_page_wal_log_input_refusal_v1(void);
 extern bool cluster_page_wal_prepare_input_install_v1(struct BufferDesc *buf,
 	const struct ClusterPcmOwnSnapshot *pending, uint64 attempt,
 	const ClusterPageWalBindingV1 *carrier, Page image, ClusterPageWalInstallV1 *prepared);
+extern bool cluster_page_wal_prepare_input_install_with_wait_v1(struct BufferDesc *buf,
+	const struct ClusterPcmOwnSnapshot *pending, uint64 attempt,
+	const ClusterPageWalBindingV1 *carrier, Page image, ClusterPageWalInstallV1 *prepared, bool *capacity_wait);
 extern bool cluster_page_wal_publish_install_v1(Buffer buffer, ClusterPageWalInstallV1 *prepared);
 extern void cluster_page_wal_release_install_v1(ClusterPageWalInstallV1 *prepared);
 /* Original T2/T3 owner, still content-X: compare the installed attribution

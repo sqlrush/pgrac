@@ -31,6 +31,8 @@ static bool
 rf_start(ClusterGcsFirstFill *request, unsigned native, int source)
 {
 	resident_start(request, native); ordinary_profile = source;
+	disk_has_identity = false;
+	disk_identity_reads = 0;
 	rf_enlarge_error = false;
 	/* The request-only prefix resets shared mode after its IO setup.
 	 * Physical fill exercises the real shared WAL/KO and image providers. */
@@ -73,7 +75,8 @@ rf_installed(int source, unsigned io_attempts)
 	UT_ASSERT_EQ(pg_atomic_read_u32(&request_buf.state) & (BM_VALID | BM_IO_ERROR | BM_IO_IN_PROGRESS), BM_VALID);
 	UT_ASSERT(!ResourceOwnerHasBufferIO(original_io_owner, 1));
 	UT_ASSERT(memcmp(disk_shared.data, disk_bytes.data, BLCKSZ) == 0);
-	UT_ASSERT_EQ(disk_reads, source == 0 ? 1 : 0);
+	UT_ASSERT_EQ(disk_reads, source == 0 || disk_has_identity ? 1 : 0);
+	UT_ASSERT_EQ(disk_identity_reads, disk_has_identity ? 1 : 0);
 	UT_ASSERT_EQ(complete_io_calls, io_attempts); UT_ASSERT_EQ(complete_commits, 1);
 	UT_ASSERT_EQ(complete_broadcasts, 1);
 	UT_ASSERT_EQ(ordinary_sends, 1);
@@ -133,7 +136,19 @@ UT_TEST(test_released_unissued_GP_allows_resident_request_wait_and_fill)
 		uint64 sealed_token;
 		uint32 header;
 
+		ClusterSpaceIdentity identity = {0};
 		resident_capacity_valid_page(&read, 2);
+		identity.key.system_identifier = resident_capacity_pi.last.identity.system_identifier;
+		identity.key.database_incarnation = resident_capacity_pi.last.source.claim.database_incarnation;
+		memcpy(identity.key.storage_uuid, resident_capacity_pi.last.identity.storage_uuid, 16);
+		identity.key.locator = BufTagGetRelFileLocator(&request_base.tag);
+		memcpy(identity.incarnation, resident_capacity_pi.last.version.segment_incarnation, 16);
+		identity.sequence = identity.operation = 1;
+		identity.state = CLUSTER_SPACE_IDENTITY_LIVE;
+		UT_ASSERT(cluster_space_identity_page_encode(&identity, 1, disk_identity.data, BLCKSZ));
+		((PageHeader)disk_identity.data)->pd_checksum = pg_checksum_page(disk_identity.data, 0);
+		disk_has_identity = true;
+		disk_identity_reads = 0;
 		ordinary_profile = 2;
 		sealed_token = request_base.reservation_token;
 		RESIDENT_REQUIRE_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&request_base,

@@ -147,6 +147,13 @@ cluster_grd_pi_rebuild_blocked_v1(BufferTag tag)
 {
 	return pi_service_blocked;
 }
+static bool pi_rebuild_observation_pending;
+bool
+cluster_grd_pi_rebuild_blocked_sample_v1(BufferTag tag, bool *pending)
+{
+	*pending = pi_service_blocked && pi_rebuild_observation_pending;
+	return cluster_grd_pi_rebuild_blocked_v1(tag);
+}
 static bool stop_new_work_allowed = true;
 static int stop_new_work_calls;
 static bool stop_pi_cut_allowed;
@@ -16269,7 +16276,9 @@ run_actual_gcs_predecessor_consumer(BufferTag resource, uint64 observed_generati
 		}
 #define gcs_block_resource_x_requester_wait_note(state, reason)                                    \
 	(*(state) |= UINT64_C(1) << (reason))
+#define gcs_block_wait_native_predecessor(buf, own, slice) UT_ASSERT(false) /* entry-CV fixture */
 #include "test_cluster_pcm_predecessor_consumer.inc"
+#undef gcs_block_wait_native_predecessor
 #undef gcs_block_resource_x_requester_wait_note
 		result = RESOURCE_X_APPLY_BAD_STATE; /* No production exit may fall through. */
 		break;

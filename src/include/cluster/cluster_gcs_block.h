@@ -444,7 +444,8 @@ cluster_gcs_resource_x_target_retained_predecessor_retry_exact(
 {
 	if (action != RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED || direct_init || join_only
 		|| before_x == NULL || live_n == NULL || live_result != CLUSTER_PCM_OWN_OK
-		|| !retained_pair_exact || !retained_buffer_exact || !authority_recheck_allows_resample
+		|| (!retained_pair_exact && live_n->flags != PCM_OWN_FLAG_REVOKING)
+		|| !retained_buffer_exact || !authority_recheck_allows_resample
 		|| now_us == 0 || now_us == UINT64_MAX || absolute_deadline_us == 0
 		|| absolute_deadline_us == UINT64_MAX)
 		return false;

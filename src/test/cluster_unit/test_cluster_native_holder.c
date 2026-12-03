@@ -1744,6 +1744,15 @@ UT_TEST(test_clean_share_pair_precedes_local_request)
 		RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT_EQ(fake_cv_sleep_count, sleeps + 1);
 	UT_ASSERT(!fake_cv_prepared);
+	/* An unfinished observation has an owner in the same membership.
+	 * A stable refusal does not confer a grant on either caller. */
+	pi_service_blocked = pi_rebuild_observation_pending = true;
+	UT_ASSERT_EQ(undo_observe(&f, formation, session, 5000000, &caller, &dispatch),
+				 RESOURCE_X_BOOTSTRAP_ROUND_PREDECESSOR_WAIT);
+	pi_rebuild_observation_pending = false;
+	UT_ASSERT_EQ(undo_observe(&f, formation, session, 5000000, &caller, &dispatch),
+				 RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED);
+	pi_service_blocked = false;
 	state->holder_status.payload[RESOURCE_X_WITNESS_V4_BYTES - 1] ^= 1;
 	UT_ASSERT_EQ(undo_observe(&f, formation, session, 5000000, &caller, &dispatch),
 				 RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED);

@@ -36,6 +36,11 @@
 #include "storage/shmem.h"
 #include "utils/rel.h"
 #include "unit_test.h"
+#include "storage/condition_variable.h"
+
+/* No source-pool waiter in the copy fixture. */
+void ConditionVariableInit(ConditionVariable *cv) { memset(cv, 0, sizeof(*cv)); }
+void ConditionVariableBroadcast(ConditionVariable *cv) { UT_ASSERT(false); }
 
 UT_DEFINE_GLOBALS();
 

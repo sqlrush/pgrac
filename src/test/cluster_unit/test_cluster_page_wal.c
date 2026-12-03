@@ -41,6 +41,21 @@ Block *LocalBufferBlockPointers;
 int NBuffers = 1, NLocBuffer, cluster_node_id = 0;
 bool cluster_enabled = true, cluster_shared_config = true;
 static bool locked, exclusive, permitted, selected;
+/* Single-process CV scheduler. The release during sleep exercises the
+ * real bounded pool and its producer notification. */
+static ConditionVariable *pool_cv;
+static unsigned pool_wakes;
+static void (*pool_on_wait)(void);
+void ConditionVariableInit(ConditionVariable *cv) { memset(cv, 0, sizeof(*cv)); }
+void ConditionVariablePrepareToSleep(ConditionVariable *cv) { pool_cv = cv; }
+bool ConditionVariableCancelSleep(void) { pool_cv = NULL; return false; }
+void ConditionVariableBroadcast(ConditionVariable *cv) { if (cv == pool_cv) pool_wakes++; }
+bool ConditionVariableTimedSleep(ConditionVariable *cv, long timeout, uint32 event)
+{
+	UT_ASSERT(cv == pool_cv && timeout > 0 && pool_on_wait != NULL);
+	if (pool_on_wait != NULL) pool_on_wait();
+	return false;
+}
 static ClusterSpaceIdentity space;
 static ClusterWalSourceRef writer;
 static void *shared_memory;
@@ -982,11 +997,19 @@ drop_first(int index)
 }
 
 static void
+make_first_source_available(void)
+{
+	UT_ASSERT(cluster_page_wal_forget_v1(1));
+	drop_first(0);
+}
+
+static void
 bounded_claim_pool_and_t2_reservation_release(void)
 {
 	ClusterPageWalBindingV1 carrier, observed;
 	ClusterPageWalInstallV1 prepared = { 0 };
 	unsigned before_allocations;
+	bool capacity_wait = false;
 	reset_many();
 	before_allocations = allocations;
 	for (int i = 0; i < 256; i++)
@@ -997,11 +1020,16 @@ bounded_claim_pool_and_t2_reservation_release(void)
 	carrier.identity.blockno = many_descriptors[257].bufferdesc.tag.blockNum;
 	carrier.source = writer;
 	carrier.flags = CLUSTER_PAGE_WAL_NATIVE_FLUSHED;
-	UT_ASSERT(!cluster_page_wal_prepare_install_v1(258, &carrier, many_pages[257].data, &prepared));
+	UT_ASSERT(!cluster_page_wal_prepare_install_with_wait_v1(258, &carrier, many_pages[257].data, &prepared, &capacity_wait));
 	UT_ASSERT_EQ(prepared.source_slot, 0);
-	UT_ASSERT(cluster_page_wal_forget_v1(1));
-	drop_first(0);
-	UT_ASSERT(cluster_page_wal_prepare_install_v1(258, &carrier, many_pages[257].data, &prepared));
+	UT_ASSERT(capacity_wait);
+	pool_wakes = 0;
+	pool_on_wait = make_first_source_available;
+	cluster_page_wal_wait_for_source_v1(&carrier.source);
+	pool_on_wait = NULL;
+	UT_ASSERT_EQ(pool_wakes, 1);
+	UT_ASSERT(cluster_page_wal_prepare_install_with_wait_v1(258, &carrier, many_pages[257].data, &prepared, &capacity_wait));
+	UT_ASSERT(!capacity_wait);
 	/* Preparation pins its source before any page or authority mutation. */
 	UT_ASSERT_EQ(capture_many(256, 501), CLUSTER_PAGE_WAL_UNATTRIBUTED);
 	cluster_page_wal_release_install_v1(&prepared); /* failed/duplicate T2 */
@@ -1015,7 +1043,7 @@ bounded_claim_pool_and_t2_reservation_release(void)
 				 CLUSTER_PAGE_WAL_FIRST_UNATTRIBUTED);
 	cluster_page_wal_reset_reuse_locked(&many_descriptors[256].bufferdesc);
 	pg_atomic_fetch_and_u32(&many_descriptors[256].bufferdesc.state, ~BM_LOCKED);
-	UT_ASSERT(cluster_page_wal_prepare_install_v1(258, &carrier, many_pages[257].data, &prepared));
+	UT_ASSERT(cluster_page_wal_prepare_install_with_wait_v1(258, &carrier, many_pages[257].data, &prepared, &capacity_wait));
 	UT_ASSERT(cluster_page_wal_publish_install_v1(258, &prepared));
 	UT_ASSERT_EQ(prepared.source_slot, 0);
 	UT_ASSERT(!cluster_page_wal_publish_install_v1(258, &prepared));

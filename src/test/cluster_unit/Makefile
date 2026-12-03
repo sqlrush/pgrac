@@ -6045,6 +6045,7 @@ test_cluster_pcm_clock_sweep.inc: $(top_srcdir)/src/backend/storage/buffer/freel
 
 test_cluster_pcm_preassert_owner.inc: $(top_srcdir)/src/backend/cluster/cluster_gcs_block.c Makefile
 	awk '/^typedef enum ResourceXSourceSettlementStage/ { emit=1; stage++ } \
+	     /^gcs_block_wait_native_predecessor\(/ { print "static void"; emit=1; wait_native++ } \
 	     /^typedef struct ResourceXFirstFailureEvidence/ { emit=1; evidence++ } \
 	     /^gcs_block_pcm_x_resource_x_remote_s_own_result\(/ { print "static ResourceXApplyResult"; emit=1; mapping++ } \
 	     /^gcs_block_resource_x_pre_mutation_domain\(/ { print "static ResourceXFailureDomain"; emit=1; domain++ } \
@@ -6053,7 +6054,7 @@ test_cluster_pcm_preassert_owner.inc: $(top_srcdir)/src/backend/cluster/cluster_
 	     /^gcs_block_resource_x_target_install_capture_coherent\(/ { print "static ResourceXApplyResult"; emit=1; capture++ } \
 	     /^gcs_block_resource_x_aux_creation_reobserve_coherent\(/ { print "static ResourceXApplyResult"; emit=1; creation++ } \
 	     emit { print } /^}/ { emit=0 } \
-	     END { if (stage != 1 || evidence != 1 || mapping != 1 || domain != 1 || snapshot != 1 || observation != 1 || capture != 1 || creation != 1 || emit) exit 1 }' $< > $@.tmp
+	     END { if (stage != 1 || wait_native != 1 || evidence != 1 || mapping != 1 || domain != 1 || snapshot != 1 || observation != 1 || capture != 1 || creation != 1 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
 test_cluster_pcm_n_predecessor_consumer.inc: $(top_srcdir)/src/backend/cluster/cluster_gcs_block.c Makefile
