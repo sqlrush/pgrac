@@ -29313,9 +29313,17 @@ pcm_resource_x_s_source_records(const ResourceXDecodedFrame *block, int32 master
 }
 
 static bool
+pcm_pi_same_page_incarnation(const ClusterPageWalBindingV1 *left, const ClusterPageWalBindingV1 *right)
+{
+	return rf_page_identity_equal_v1(&left->identity, &right->identity)
+		&& left->source.claim.database_incarnation == right->source.claim.database_incarnation
+		&& memcmp(left->version.segment_incarnation, right->version.segment_incarnation, 16) == 0;
+}
+
+static bool
 pcm_resource_x_s_holder_keep_pi(struct GrdEntry *entry, const ClusterPcmResourceXMasterState *state,
 	const ClusterPcmOwnSnapshot *prepared, const char page_bytes[BLCKSZ],
-	const ClusterPageWalBindingV1 *page_wal, bool both_scopes_covered,
+	const ClusterPageWalBindingV1 *page_wal, bool both_scopes_covered, bool independent,
 	ClusterPcmResourceXHolderImage *image, uint32 *image_crc, uint64 *covered_foreign_revision)
 {
 	ClusterPcmResourceXPiCarrier retained = state->pi_carrier;
@@ -29328,12 +29336,15 @@ pcm_resource_x_s_holder_keep_pi(struct GrdEntry *entry, const ClusterPcmResource
 		|| !pcm_resource_x_pi_carrier_decode_locked(entry, state, &scope)
 		|| !pcm_local_pi_snapshot_locked(entry, &local)
 		|| (!both_scopes_covered && local.first.record_start != 0
-			&& (!cluster_page_wal_same_mutation_v1(&local.first, &scope.first)
-				|| !cluster_page_wal_same_mutation_v1(&local.last, &scope.last))))
+			&& (independent
+				? (!pcm_pi_same_page_incarnation(&local.first, &scope.first)
+					|| !pcm_pi_same_page_incarnation(&local.last, &scope.last))
+				: (!cluster_page_wal_same_mutation_v1(&local.first, &scope.first)
+					|| !cluster_page_wal_same_mutation_v1(&local.last, &scope.last)))))
 		return false;
 	if (state->holder_image.valid == RESOURCE_X_HOLDER_LOCAL_PI) {
 		memcpy(&body, state->holder_image.payload, sizeof(body));
-		if (!both_scopes_covered && !cluster_page_wal_same_mutation_v1(page_wal, &body.last))
+		if (!both_scopes_covered && !independent && !cluster_page_wal_same_mutation_v1(page_wal, &body.last))
 			return false;
 	} else {
 		ResourceXDecodedFrame previous;
@@ -29470,6 +29481,9 @@ pcm_resource_x_acquire_s_source_prepare_internal(const ResourceXDecodedFrame *bl
 	if (state->pi_carrier.pi_refs && !pcm_resource_x_s_source_block_matches(state, &canonical)) {
 		ClusterPcmLocalPiSnapshotV1 local;
 		ResourceXDecodedFrame prior;
+		bool independent = claim != NULL && image.kind == RESOURCE_X_WIRE_BLOCKED_TO_N
+			&& canonical.body.acquire_decision.source_node != cluster_node_id
+			&& cluster_pi_ordinary_version_fork(ref.entry->tag.forkNum);
 
 		if ((replacement == NULL && image.kind != RESOURCE_X_WIRE_BLOCKED_TO_N) || r4_generation == 0
 			|| (claim != NULL && (state->holder_coverage_claimed != (replacement != NULL && replacement->coverage_job ? 1 : 0)
@@ -29527,7 +29541,7 @@ pcm_resource_x_acquire_s_source_prepare_internal(const ResourceXDecodedFrame *bl
 
 			if (image.kind != (source ? RESOURCE_X_WIRE_IMAGE_ENVELOPE : RESOURCE_X_WIRE_BLOCKED_TO_N)
 				|| (source && replacement == NULL)
-				|| ((replacement == NULL || (!replacement->coverage_job && !replacement->versioned)) && memcmp(page_bytes,
+				|| (!independent && (replacement == NULL || (!replacement->coverage_job && !replacement->versioned)) && memcmp(page_bytes,
 					state->holder_image.payload + offsetof(ClusterPcmResourceXLocalPiBody, page), BLCKSZ) != 0)) {
 				result = RESOURCE_X_APPLY_LOCAL_WAIT; goto done;
 			}
@@ -29536,7 +29550,7 @@ pcm_resource_x_acquire_s_source_prepare_internal(const ResourceXDecodedFrame *bl
 		 * endpoints may belong to different threads and retain separate owners. */
 		if (image.kind == RESOURCE_X_WIRE_BLOCKED_TO_N
 			&& !pcm_resource_x_s_holder_keep_pi(ref.entry, state, prepared, page_bytes, page_wal,
-				replacement != NULL && replacement->coverage_job, &image, &retained_pi_crc, &retained_foreign_revision)) {
+				replacement != NULL && replacement->coverage_job, independent, &image, &retained_pi_crc, &retained_foreign_revision)) {
 			result = RESOURCE_X_APPLY_LOCAL_WAIT; goto done;
 		}
 		replace = true;

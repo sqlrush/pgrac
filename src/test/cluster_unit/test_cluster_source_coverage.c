@@ -315,7 +315,8 @@ static void coverage_destroy(ClusterThreadRecoveryFabricPlanV1 **plan)
 	if (*plan) rf_page_online_plan_destroy_v1(&coverage_fixture->plan);
 	*plan = NULL;
 }
-static bool coverage_start_phase(ReplaceFixture *f, ResourceXSourceDrainWork *work, bool quiet, bool retired)
+static bool coverage_start_holder(ReplaceFixture *f, ResourceXSourceDrainWork *work,
+	bool quiet, bool retired, bool nonsource)
 {
 	ResourceXApplyResult r;
 	if (!replace_start(f, quiet)) return false;
@@ -329,9 +330,21 @@ static bool coverage_start_phase(ReplaceFixture *f, ResourceXSourceDrainWork *wo
 	pg_atomic_init_u64(&wb_shared->local_revision, 1); wb_shared->bgwriter_procno = -1;
 	wb_notice = NULL;
 	if (retired) { local_pi_covered = true; UT_ASSERT(pi_retire(&f->old, false)); }
+	if (nonsource) {
+		f->block.common.target_mode = PCM_STATE_X;
+		f->block.body.acquire_decision.source_node = 2;
+		f->block.body.acquire_decision.required_holders_bitmap =
+			f->block.body.acquire_decision.holders_bitmap & ~(UINT32_C(1) << 3);
+		f->prepared.semantic_buf_state = BM_TAG_VALID | BM_VALID;
+		if (!replace_block_encode(f)) return false;
+	}
 	r = cluster_pcm_lock_resource_x_acquire_s_source_forward_exact(&f->block, 2, 77, 61);
 	UT_ASSERT_EQ(r, RESOURCE_X_APPLY_APPLIED);
 	return r == RESOURCE_X_APPLY_APPLIED && replace_claim(work);
+}
+static bool coverage_start_phase(ReplaceFixture *f, ResourceXSourceDrainWork *work, bool quiet, bool retired)
+{
+	return coverage_start_holder(f, work, quiet, retired, false);
 }
 static bool coverage_start(ReplaceFixture *f, ResourceXSourceDrainWork *work)
 {
@@ -394,6 +407,58 @@ capture_without_writeback(bool imported)
 	if (imported)
 		UT_ASSERT(floor.unbounded > 0);
 	memset(&coverage_foreign, 0, sizeof(coverage_foreign));
+	coverage_end(&f);
+}
+UT_TEST(test_nonsource_revoke_keeps_independent_local_and_carrier_wal)
+{
+	ReplaceFixture f;
+	ResourceXSourceDrainWork work;
+	ClusterPcmResourceXMasterState *state;
+	ClusterPcmResourceXPiCarrier old;
+	ClusterPcmLocalPiSnapshotV1 local;
+	ClusterPageWalBindingV1 foreign;
+	ClusterPcmOwnSnapshot quiet;
+	ResourceXDecodedFrame witness, receipt;
+	ResourceXApplyResult result;
+	int refs;
+
+	if (!coverage_start_holder(&f, &work, true, false, true)) { UT_ASSERT(false); return; }
+	state = f.old.source.m.state;
+	old = state->pi_carrier;
+	foreign = replace_dependency(&f);
+	refs = replace_references;
+	result = coverage_lms_capture(&f, &work);
+	UT_ASSERT_EQ(result, RESOURCE_X_APPLY_APPLIED);
+	if (result != RESOURCE_X_APPLY_APPLIED) goto done;
+	f.finished = f.prepared;
+	f.finished.generation++;
+	f.finished.pcm_state = PCM_STATE_N;
+	f.finished.buffer_type = BUF_TYPE_PI;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_publish_exact(&f.block,
+		2, 7, &f.prepared, &f.finished), RESOURCE_X_APPLY_APPLIED);
+	quiet = f.finished;
+	quiet.flags = 0;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_handoff_exact(&f.block,
+		2, 7, &f.finished, &quiet), RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_drain_complete_exact(&work,
+		RESOURCE_X_APPLY_APPLIED), RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_holder_status_exact(&f.block.common.logical_assertion,
+		&witness), RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT(!witness.body.acquire_witness.has_source_proof);
+	UT_ASSERT_EQ(witness.common.assertion_sequence, work.request.assertion_sequence);
+	UT_ASSERT_EQ(state->holder_status.destination_node, work.master_node);
+	clean_send(&state->holder_status_intent.slot);
+	clean_send(&state->holder_image_intent);
+	receipt = replace_receipt(&f);
+	UT_ASSERT_EQ(clean_receive(&receipt), RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(state->holder_image.valid, RESOURCE_X_HOLDER_LOCAL_PI);
+	UT_ASSERT_EQ(replace_references, refs);
+	UT_ASSERT(memcmp(&old.first, &state->pi_carrier.first, sizeof(old.first)) == 0);
+	UT_ASSERT(memcmp(&old.last, &state->pi_carrier.last, sizeof(old.last)) == 0);
+	UT_ASSERT(cluster_pcm_local_pi_snapshot_v1(f.prepared.tag, &local));
+	UT_ASSERT(cluster_page_wal_same_mutation_v1(&local.last, &foreign));
+	UT_ASSERT_EQ(coverage_plan_attempts, 0);
+done:
 	coverage_end(&f);
 }
 UT_TEST(test_lms_supersedes_without_writeback) { capture_without_writeback(false); }
@@ -1134,6 +1199,7 @@ int main(void)
 	UT_RUN(test_remote_claim_preserves_interleaved_local_source);
 	UT_RUN(test_stop_preserves_interleaved_local_source);
 	UT_RUN(test_space_reservation_forward_covers_old_PI_and_actual_holder_bytes);
+	UT_RUN(test_nonsource_revoke_keeps_independent_local_and_carrier_wal);
 	UT_RUN(test_lms_supersedes_without_writeback);
 	UT_RUN(test_lms_supersedes_from_another_wal_thread);
 	UT_RUN(test_ROOT_lock_contention_keeps_the_same_service_and_PI);
