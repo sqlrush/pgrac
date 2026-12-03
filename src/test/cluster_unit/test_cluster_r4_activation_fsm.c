@@ -8,6 +8,7 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "postmaster/startup.h"
 
 #include "cluster/cluster_conf.h"
 #include "cluster/cluster_clean_leave.h"
@@ -28,6 +29,8 @@
 #include "cluster/cluster_replacement_wire.h"
 #include "cluster/cluster_semantic_activation.h"
 #include "cluster/cluster_sf_dep.h"
+#include "cluster/cluster_startup_phase.h"
+#include "utils/timestamp.h"
 #include "cluster/cluster_terminal_ref_census.h"
 #include "cluster/cluster_wal_thread.h"
 #include "cluster/cluster_wal_writer.h"
@@ -155,6 +158,13 @@ static int test_peer_capability_sample_calls[CLUSTER_MAX_NODES];
 static int test_capability_missing_peer = -1;
 static uint64 test_capability_missing_bitmap;
 static bool test_capture_activation_log;
+static bool test_formation_diagnostics;
+static char test_formation_last_log[512];
+static TimestampTz test_formation_now, test_formation_deadline;
+static uint64 test_join_deadline;
+static bool test_formation_lock_busy, test_signal_on_wait;
+static sigjmp_buf test_startup_exit;
+static void (*test_raw_formation_hook)(ClusterFormationSnapshotV1 *);
 static unsigned test_activation_diag_logs;
 static char test_activation_last_diag[512];
 static bool test_terminal_peer_record_enabled;
@@ -640,9 +650,10 @@ ProcessInterrupts(void)
 {}
 
 static void
-test_pg_usleep(long microsec pg_attribute_unused())
+test_pg_usleep(long microsec)
 {
 	test_wait_sleep_calls++;
+	test_formation_now += microsec;
 	if (test_complete_after_wait_sleeps > 0
 		&& test_wait_sleep_calls == test_complete_after_wait_sleeps)
 		test_wait_completion_succeeded = semantic_activation_utility_mailbox_complete(
@@ -892,6 +903,11 @@ bool
 cluster_reconfig_capture_formation_snapshot_v1(uint16 origin_thread,
 											   ClusterFormationSnapshotV1 *out)
 {
+	if (test_formation_lock_busy) {
+		/* Model the old LWLockAcquire returning after the phase expired. */
+		test_formation_now += 10000;
+		return false;
+	}
 	memset(out, 0, sizeof(*out));
 	if (!test_serving_formation_valid || origin_thread != cluster_node_id + 1)
 		return false;
@@ -905,8 +921,30 @@ cluster_reconfig_capture_formation_snapshot_v1(uint16 origin_thread,
 		out->membership.last_admitted_incarnation[node]
 			= cluster_membership_get_last_admitted_incarnation(node);
 	}
+	if (test_raw_formation_hook != NULL)
+		test_raw_formation_hook(out);
 	return true;
 }
+bool
+cluster_reconfig_try_startup_formation_v1(uint16 thread, ClusterFormationSnapshotV1 *out, bool *busy)
+{
+	*busy = test_formation_lock_busy;
+	return !*busy && cluster_reconfig_capture_formation_snapshot_v1(thread, out);
+}
+
+uint64
+cluster_reconfig_self_join_deadline_us(void)
+{
+	return test_join_deadline;
+}
+
+void
+HandleStartupProcInterrupts(void)
+{
+	if (test_signal_on_wait && test_wait_sleep_calls != 0)
+		siglongjmp(test_startup_exit, 1);
+}
+
 ClusterControlRootResult
 cluster_control_root_v3_serving_poll(const ClusterSemanticActivationRecord *open, const uint8 *root,
 									 ClusterControlRootFileToken *out)
@@ -1151,7 +1189,8 @@ test_read_barrier(void)
 bool
 errstart(int elevel, const char *domain pg_attribute_unused())
 {
-	return test_capture_activation_log && elevel == LOG;
+	return (test_capture_activation_log && elevel == LOG)
+		   || (test_formation_diagnostics && (elevel == DEBUG1 || elevel == LOG));
 }
 
 bool
@@ -1175,6 +1214,11 @@ int
 errmsg(const char *fmt, ...)
 {
 	va_list args;
+	if (test_formation_diagnostics && strstr(fmt, "normal startup:") != NULL) {
+		va_start(args, fmt);
+		vsnprintf(test_formation_last_log, sizeof(test_formation_last_log), fmt, args);
+		va_end(args);
+	}
 	if (test_capture_activation_log && strstr(fmt, "semantic activation round") != NULL) {
 		test_activation_diag_logs++;
 		va_start(args, fmt);
@@ -1207,10 +1251,16 @@ errhint(const char *fmt pg_attribute_unused(), ...)
 /* Exercise the real product-local policy helpers without exporting a test API. */
 #define cluster_undo_block0_r4_prerequisite_snapshot test_r4a_prerequisite_snapshot
 #define pg_usleep test_pg_usleep
+#define GetCurrentTimestamp() (test_formation_now)
+#define cluster_storage_quorum_now_us() ((uint64)test_formation_now + 1000000)
+#define cluster_phase3_startup_deadline() (test_formation_deadline)
 #ifndef CLUSTER_ACTIVATION_TEST_SOURCE
 #define CLUSTER_ACTIVATION_TEST_SOURCE "../../backend/cluster/cluster_semantic_activation.c"
 #endif
 #include CLUSTER_ACTIVATION_TEST_SOURCE
+#undef cluster_storage_quorum_now_us
+#undef cluster_phase3_startup_deadline
+#undef GetCurrentTimestamp
 #undef pg_usleep
 
 #undef printf
@@ -1253,6 +1303,13 @@ test_gate_reset(void)
 {
 	cluster_shared_config = false;
 	test_capture_activation_log = false;
+	test_formation_diagnostics = false;
+	test_formation_last_log[0] = '\0';
+	test_raw_formation_hook = NULL;
+	test_formation_now = 50000;
+	test_formation_deadline = 53500;
+	test_formation_lock_busy = test_signal_on_wait = false;
+	test_join_deadline = 0;
 	test_activation_diag_logs = 0;
 	test_activation_last_diag[0] = '\0';
 	test_capability_missing_bitmap = 0;
@@ -11479,7 +11536,7 @@ static void test_serving_finish_root(void);
 int
 main(void)
 {
-	UT_PLAN(388);
+	UT_PLAN(396);
 	UT_RUN(test_member_commit_gap_before_all_peer_receipts);
 	UT_RUN(test_member_commit_request_waits_for_real_predecessor_receipts);
 	UT_RUN(test_member_commit_request_rejects_old_or_changed_identity);
@@ -11790,6 +11847,14 @@ main(void)
 	UT_RUN(test_clean_formation_missing_original_input_cannot_classify_ready);
 	UT_RUN(test_clean_formation_bridge_contradictions_fail_before_loading);
 	UT_RUN(test_clean_formation_actual_loader_requires_exact_installed_claim);
+	UT_RUN(test_clean_formation_local_admission_between_samples);
+	UT_RUN(test_clean_formation_continuous_churn_stops_at_deadline);
+	UT_RUN(test_deferred_join_without_deadline_retries_stable_pair);
+	UT_RUN(test_deferred_join_honors_armed_monotonic_deadline);
+	UT_RUN(test_startup_lock_contention_cannot_outwait_deadline);
+	UT_RUN(test_startup_signal_interrupts_unstable_read);
+	UT_RUN(test_clean_formation_retry_cannot_extend_deadline);
+	UT_RUN(test_clean_formation_stable_identity_contradictions);
 	UT_RUN(test_clean_formation_ready_enters_original_restart_read_owner);
 	UT_RUN(test_clean_restart_rejects_previous_ack_wire_version);
 	UT_RUN(test_clean_formation_all_nodes_reach_current_open_without_rewriting_pgsa);

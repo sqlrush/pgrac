@@ -53,6 +53,8 @@
 #include "cluster/cluster_lmon.h"
 #include "cluster/cluster_conf.h"
 #include "cluster/cluster_reconfig.h"
+#include "cluster/cluster_startup_phase.h"
+#include "postmaster/startup.h"
 #include "cluster/cluster_wal_claim.h"
 #include "cluster/cluster_wal_thread.h"
 #include "cluster/cluster_wal_writer.h"
@@ -585,6 +587,34 @@ void
 cluster_storage_corosync_sample(ClusterStorageQuorumView *out)
 {
 	*out = storage_sample;
+}
+
+/* These fixtures never run the normal Startup formation loop. */
+void
+HandleStartupProcInterrupts(void)
+{
+	abort();
+}
+
+uint64
+cluster_reconfig_self_join_deadline_us(void)
+{
+	abort();
+}
+
+bool
+cluster_reconfig_try_startup_formation_v1(uint16 thread pg_attribute_unused(),
+										 struct ClusterFormationSnapshotV1 *out pg_attribute_unused(),
+										 bool *busy pg_attribute_unused())
+{
+	abort();
+}
+
+/* The voting fixture never runs the postmaster startup phase. */
+TimestampTz
+cluster_phase3_startup_deadline(void)
+{
+	return 0;
 }
 
 TimestampTz
