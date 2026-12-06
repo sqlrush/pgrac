@@ -2699,7 +2699,7 @@ test_cluster_page_data test_cluster_pi_writeback test_cluster_sync_error test_cl
 
 # The SQL object-size seam must use its bound storage provider.
 test_cluster_relation_size.inc: $(top_srcdir)/src/backend/utils/adt/dbsize.c Makefile
-	awk '/^calculate_relation_size\(/ { print "static int64"; emit=1; n++ } \
+	awk '/^calculate_relation_size\(/ { print "static int64\n/* cppcheck-suppress constParameterPointer */"; emit=1; n++ } \
 	     emit { print } emit && /^}/ { emit=0 } END { if (n != 1 || emit) exit 1 }' $< > $@
 
 test_cluster_relation_size: test_cluster_relation_size.c test_cluster_relation_size.inc unit_test.h $(CLUSTER_UNIT_PORT_LIBS)

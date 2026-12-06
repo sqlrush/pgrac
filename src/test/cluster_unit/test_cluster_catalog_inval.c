@@ -23,10 +23,13 @@ static SharedInvalidationMessage published[8];
 static int published_count;
 volatile uint32 CritSectionCount;
 
+extern int test_current_tx_nest_level;
+int test_current_tx_nest_level = 1;
+
 int
 GetCurrentTransactionNestLevel(void)
 {
-	return 1;
+	return test_current_tx_nest_level;
 }
 void
 AssertCouldGetRelation(void)
