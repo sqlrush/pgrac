@@ -4039,7 +4039,10 @@ SELECT pid, wait_event_type, wait_event FROM pg_stat_activity WHERE wait_event i
    <varname>object</varname> <literal>temp relation</literal>. Also, the
    background writer does not perform reads, so <varname>reads</varname> will
    be NULL in rows for <varname>backend_type</varname> <literal>background
-   writer</literal>.
+   writer</literal>. In PGRAC cluster mode, the <literal>checkpointer</literal>
+   row for <literal>relation</literal> in the <literal>normal</literal> context
+   reports reads, hits, and evictions, including those incurred when reading a
+   SPACE identity page.
   </para>
 
   <para>

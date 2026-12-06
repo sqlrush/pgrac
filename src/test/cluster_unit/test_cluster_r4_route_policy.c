@@ -6,12 +6,14 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "cluster/cluster_content_trace.h"
 
 #include <setjmp.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
 #include "cluster/cluster_conf.h"
+#include "cluster/cluster_block_io_trace.h"
 #include "cluster/cluster_cr_server.h"
 #include "cluster/cluster_cssd.h"
 #include "cluster/cluster_epoch.h"
@@ -57,6 +59,7 @@
 #include "storage/latch.h"
 #include "storage/ipc.h"
 #include "storage/buf_internals.h"
+#include "utils/resowner_private.h"
 
 #undef printf
 
@@ -113,6 +116,16 @@ extern ClusterCrBuildResult cluster_gcs_block_cr_fetch_and_wait(BufferTag tag, S
 /* Backend globals reached by the narrow production route section. */
 sigjmp_buf *PG_exception_stack = NULL;
 MemoryContext CurrentMemoryContext = (MemoryContext)0x1;
+ResourceOwner CurrentResourceOwner = NULL;
+/* This legacy route fixture has no native IO registrations. The native
+ * first-fill composition exercises the real ResourceOwner implementation. */
+bool
+ResourceOwnerHasBufferIO(ResourceOwner owner, Buffer buffer pg_attribute_unused())
+{
+	if (owner != NULL)
+		abort();
+	return false;
+}
 ErrorContextCallback *error_context_stack = NULL;
 volatile sig_atomic_t InterruptPending = false;
 volatile sig_atomic_t QueryCancelPending = false;
@@ -120,6 +133,10 @@ volatile sig_atomic_t ProcDiePending = false;
 volatile uint32 InterruptHoldoffCount = 0;
 volatile uint32 QueryCancelHoldoffCount = 0;
 volatile uint32 CritSectionCount = 0;
+static ConditionVariableMinimallyPadded route_io_cv;
+ConditionVariableMinimallyPadded *BufferIOCVArray = &route_io_cv;
+static uint32 route_wait_event;
+uint32 *my_wait_event_info = &route_wait_event;
 static Latch route_test_latch;
 Latch *MyLatch = &route_test_latch;
 static int retry_latch_wait_calls;
@@ -172,6 +189,8 @@ int cluster_lms_workers = 4;
 ClusterConf *ClusterConfShmem = NULL;
 bool cluster_smart_fusion = false;
 BackendId MyBackendId = 1;
+int MyProcPid = 1234;
+TimestampTz MyStartTimestamp = 1;
 BackendType MyBackendType = B_BACKEND;
 int cluster_gcs_reply_timeout_ms = 5000;
 int cluster_gcs_block_retransmit_max_retries = 4;
@@ -181,6 +200,74 @@ int cluster_injection_armed_count = 0;
 char *BufferBlocks = NULL;
 Block *LocalBufferBlockPointers = NULL;
 int NBuffers = 0;
+bool cluster_trace_tx_identity;
+bool cluster_trace_gcs_capacity;
+static ClusterWaitTrace retry_trace;
+static unsigned retry_trace_set, retry_trace_clear;
+static int retry_private_pins;
+/* This route fixture has no first-fill receipt or OS sleepers. The original
+ * first-fill and observation-ON owners run in their dedicated fixtures. */
+void
+cluster_content_trace_gcs_capacity(const ClusterContentTraceGcsCapacity *cut)
+{
+	(void)cut;
+	abort();
+}
+
+void
+cluster_block_io_trace_source(const ClusterPcmReadSource *source, const char *phase)
+{
+	(void)source;
+	(void)phase;
+	abort();
+}
+
+void
+cluster_block_io_trace_failed(BufferTag tag, const char *bytes, const char *source, uint32 expected,
+							  uint32 calculated)
+{
+	(void)tag;
+	UT_ASSERT_NOT_NULL(bytes);
+	UT_ASSERT_NOT_NULL(source);
+	UT_ASSERT_EQ(strcmp(source, "WIRE"), 0);
+	UT_ASSERT(expected != calculated);
+}
+
+void
+cluster_pcm_lock_check_shutdown_wait(void)
+{
+	/* No shutdown is in progress; original cancellation remains in the GCS
+	 * caller and the existing ProcessInterrupts/exit-callback fixture. */
+}
+
+bool
+cluster_lms_outbound_wait_capacity(int worker_id, uint64 epoch)
+{
+	(void)worker_id;
+	(void)epoch;
+	abort();
+}
+static bool retry_trace_throw;
+static bool retry_trace_header_busy;
+void
+cluster_content_trace_wait_set(ClusterContentTraceWait kind, const ClusterWaitTrace *wait)
+{
+	UT_ASSERT_EQ(kind, CLCONTENT_RETRY);
+	retry_trace = *wait;
+	retry_trace_set++;
+}
+void
+cluster_content_trace_wait_clear(ClusterContentTraceWait kind)
+{
+	UT_ASSERT_EQ(kind, CLCONTENT_RETRY);
+	retry_trace_clear++;
+}
+static inline int32
+GetPrivateRefCount(Buffer buffer)
+{
+	(void)buffer;
+	return retry_private_pins;
+}
 int NLocBuffer = 0;
 ClusterXnodeProfileShared *ClusterXnodeProfileCtl = NULL;
 bool cluster_xnode_profile_enabled = false;
@@ -520,6 +607,13 @@ cluster_membership_is_member(int32 node_id pg_attribute_unused())
 	return true;
 }
 
+ClusterMembershipState
+cluster_membership_get_state(int32 node_id)
+{
+	(void)node_id;
+	abort(); /* Only the separate first-fill path samples this provider. */
+}
+
 bool
 cluster_multixact_current_resolve_origin_member_proof(
 	TransactionId member_xid pg_attribute_unused(), uint8 member_status pg_attribute_unused(),
@@ -576,6 +670,21 @@ cluster_reconfig_get_observed_slot(int32 node_id pg_attribute_unused(), uint64 *
 	if (generation != NULL)
 		*generation = UINT64_C(1);
 	return true;
+}
+
+bool
+cluster_reconfig_get_observed_fresh_alive(int32 node_id)
+{
+	(void)node_id;
+	abort(); /* No first-fill source authentication is supplied by this test. */
+}
+
+bool
+cluster_sf_peer_pcm_x_connection_generation(int32 peer_id, uint32 *generation)
+{
+	(void)peer_id;
+	(void)generation;
+	abort();
 }
 
 bool
@@ -715,6 +824,7 @@ cluster_xid_origin_slot(TransactionId xid pg_attribute_unused())
 static int reply_lock_acquire_calls;
 static int reply_lock_release_calls;
 static int reply_cv_signal_calls;
+static int reply_cv_broadcast_calls;
 
 #define REQUESTER_REPLY_SCRIPT_CAPACITY 12
 
@@ -742,11 +852,39 @@ ConditionVariableSignal(ConditionVariable *cv pg_attribute_unused())
 	reply_cv_signal_calls++;
 }
 
+void
+ConditionVariableBroadcast(ConditionVariable *cv)
+{
+	UT_ASSERT_NOT_NULL(cv);
+	reply_cv_broadcast_calls++;
+}
+
 static int reply_cv_prepare_calls;
 static int reply_cv_timed_sleep_calls;
 static int reply_cv_cancel_calls;
 static ConditionVariable *reply_cv_prepared[REQUESTER_REPLY_SCRIPT_CAPACITY];
 static TimestampTz route_test_now;
+static bool route_legacy_clock(void);
+static bool route_deliver_original_read_reply(uint32 event);
+static int route_stage_enrollments;
+static int route_stage_waits;
+static ConditionVariable route_stage_space;
+static bool route_stage_prepared;
+
+/* The ring belongs to the standalone LMS fixture in the composed G5 test.
+ * This route fixture scripts only the publishing boundary and its time. */
+#ifndef G5_ROUTE_RUNTIME
+ConditionVariable *
+cluster_lms_outbound_prepare_capacity(int worker, bool *full)
+{
+	if (worker != 0 || cluster_lms_workers <= 0)
+		return NULL;
+	route_stage_enrollments++;
+	ConditionVariablePrepareToSleep(&route_stage_space);
+	*full = true;
+	return &route_stage_space;
+}
+#endif
 static bool reply_cv_timed_sleep_raise;
 
 void
@@ -758,6 +896,8 @@ ResetLatch(Latch *latch)
 int
 WaitLatch(Latch *latch, int wake_events, long timeout, uint32 wait_event)
 {
+	if (retry_trace_throw)
+		siglongjmp(*PG_exception_stack, 1);
 	UT_ASSERT(latch == MyLatch);
 	UT_ASSERT((wake_events & (WL_TIMEOUT | WL_EXIT_ON_PM_DEATH))
 			  == (WL_TIMEOUT | WL_EXIT_ON_PM_DEATH));
@@ -766,7 +906,8 @@ WaitLatch(Latch *latch, int wake_events, long timeout, uint32 wait_event)
 		UT_ASSERT_EQ(wait_event, WAIT_EVENT_PCM_BLOCK_CONVERT_WAIT);
 		UT_ASSERT(!capacity_content_held);
 		UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0);
-		UT_ASSERT_EQ(pg_atomic_read_u32(&capacity_buffer.state) & BM_LOCKED, 0);
+		UT_ASSERT_EQ(pg_atomic_read_u32(&capacity_buffer.state) & BM_LOCKED,
+					 retry_trace_header_busy ? BM_LOCKED : 0);
 	} else {
 		long factor = timeout / cluster_gcs_block_retransmit_initial_backoff_ms;
 
@@ -806,6 +947,10 @@ ProcessInterrupts(void)
 void
 ConditionVariablePrepareToSleep(ConditionVariable *cv pg_attribute_unused())
 {
+	if (cv == &route_stage_space) {
+		route_stage_prepared = true;
+		return;
+	}
 	if (reply_cv_prepare_calls < REQUESTER_REPLY_SCRIPT_CAPACITY)
 		reply_cv_prepared[reply_cv_prepare_calls] = cv;
 	reply_cv_prepare_calls++;
@@ -816,6 +961,17 @@ ConditionVariableTimedSleep(ConditionVariable *cv pg_attribute_unused(),
 							long timeout pg_attribute_unused(),
 							uint32 wait_event_info pg_attribute_unused())
 {
+	bool delivered = route_deliver_original_read_reply(wait_event_info);
+
+	if (route_legacy_clock() && !delivered) {
+		UT_ASSERT(timeout > 0);
+		route_test_now += (TimestampTz)timeout * 1000;
+	}
+	if (cv == &route_stage_space) {
+		UT_ASSERT(route_stage_prepared);
+		route_stage_waits++;
+		return true;
+	}
 	reply_cv_timed_sleep_calls++;
 	if (reply_cv_timed_sleep_raise)
 		siglongjmp(*PG_exception_stack, 1);
@@ -824,9 +980,35 @@ ConditionVariableTimedSleep(ConditionVariable *cv pg_attribute_unused(),
 	return false;
 }
 
+ConditionVariableWaitResult
+ConditionVariableTimedSleepWithCheck(ConditionVariable *cv, long timeout, uint32 event,
+									 bool (*stop_wait)(void *), void *arg)
+{
+	bool timed_out;
+
+	if (stop_wait && stop_wait(arg))
+		return CV_WAIT_STOPPED;
+	timed_out = ConditionVariableTimedSleep(cv, timeout, event);
+	if (stop_wait && stop_wait(arg))
+		return CV_WAIT_STOPPED;
+	return timed_out ? CV_WAIT_TIMED_OUT : CV_WAIT_SIGNALED;
+}
+
+void
+ConditionVariableSleep(ConditionVariable *cv, uint32 event)
+{
+	(void)cv;
+	(void)event;
+	UT_ASSERT(false);
+}
+
 bool
 ConditionVariableCancelSleep(void)
 {
+	if (route_stage_prepared) {
+		route_stage_prepared = false;
+		return true;
+	}
 	reply_cv_cancel_calls++;
 	return false;
 }
@@ -1084,6 +1266,12 @@ typedef struct RequesterSendCapture {
 	bool suppress_reply;
 	int suppress_reply_calls;
 	int refuse_enqueue_calls;
+	ClusterLmsEnqueueResult refusal_result;
+	ClusterLmsEnqueueResult stage_results[REQUESTER_REPLY_SCRIPT_CAPACITY];
+	bool drift_on_refusal;
+	bool deliver_original_read;
+	bool deliver_during_backoff;
+	GcsBlockRequestPayload original_read;
 	uint32 refuse_enqueue_mask;
 	bool corrupt_reply_checksum;
 	bool corrupt_reply_identity;
@@ -1108,6 +1296,13 @@ typedef struct RequesterSendCapture {
 } RequesterSendCapture;
 
 static RequesterSendCapture requester_send;
+
+static bool
+route_legacy_clock(void)
+{
+	return requester_send.legacy_read;
+}
+
 static bool capacity_acquire_success;
 
 bool
@@ -1120,6 +1315,14 @@ cluster_pcm_lock_acquire_buffer(BufferDesc *buf, PcmLockMode mode, bool *retry_d
 	}
 	return cluster_gcs_send_block_request_and_wait(buf, PCM_TRANS_N_TO_S, UT_MASTER_NODE, false,
 												   retry_denied);
+}
+
+ClusterPcmReadSourceKind
+cluster_pcm_lock_acquire_buffer_source(BufferDesc *buf, ClusterPcmReadSource *source)
+{
+	(void)buf;
+	(void)source;
+	abort(); /* These legacy resident probes pass NULL; never fake a grant. */
 }
 
 /* The real bufmgr rearm and header snapshots below are generated verbatim.
@@ -1164,11 +1367,31 @@ cluster_bufmgr_resource_x_writer_report_failure(ResourceXApplyResult result pg_a
 #include "test_cluster_pcm_snapshot_owner.inc"
 #define cluster_pcm_lock_resource_x_gate_snapshot capacity_gate_snapshot
 #define cluster_gcs_block_resource_x_local_s_barrier_active capacity_local_barrier
+#define cluster_pcm_lock_resource_x_wait_s_barrier(tag) RESOURCE_X_APPLY_NOT_FOUND
 #define LWLockHeldByMe capacity_lock_held
 #define GetBufferDescriptor(id) ((void)(id), &capacity_buffer)
+/* Logging only is a fixture boundary here. The actual default-off helper
+ * and critical-section exclusion execute in test_cluster_bufmgr_stop. */
+static bool route_cleanup_trace_raise;
+static void
+cluster_bufmgr_trace_cleanup(BufferDesc *buf, const char *stage, uint64 attempt)
+{
+	(void)buf;
+	(void)stage;
+	(void)attempt;
+	if (route_cleanup_trace_raise) {
+		route_cleanup_trace_raise = false;
+		siglongjmp(*PG_exception_stack, 1);
+	}
+}
+#define cluster_bufmgr_pcm_own_wake_waiters route_publish_slot_change
+#define cluster_bufmgr_resident_wait_now() ((uint64)0) /* Ordinary S has no caller deadline. */
 #include "test_cluster_gcs_read_rearm_owner.inc"
+#undef cluster_bufmgr_resident_wait_now
+#undef cluster_bufmgr_pcm_own_wake_waiters
 #undef GetBufferDescriptor
 #undef LWLockHeldByMe
+#undef cluster_pcm_lock_resource_x_wait_s_barrier
 #undef cluster_gcs_block_resource_x_local_s_barrier_active
 #undef cluster_pcm_lock_resource_x_gate_snapshot
 
@@ -1623,6 +1846,8 @@ cluster_grd_outbound_enqueue_backend_msg(uint8 msg_type, uint32 dest_node_id, co
 		|| (call_index < 32
 			&& (requester_send.refuse_enqueue_mask & (UINT32_C(1) << call_index)) != 0))
 		return false;
+	if (requester_send.deliver_original_read && call_index == 0)
+		requester_send.original_read = requester_send.request.base;
 	if (requester_send.suppress_reply || call_index < requester_send.suppress_reply_calls)
 		return true;
 
@@ -1644,6 +1869,43 @@ cluster_grd_outbound_enqueue_backend_msg(uint8 msg_type, uint32 dest_node_id, co
 		reply.header.request_id++;
 	env = route_test_envelope(PGRAC_IC_MSG_GCS_BLOCK_REPLY, reply_step.envelope_source_node,
 							  (uint32)cluster_node_id, sizeof(reply));
+	cluster_gcs_handle_block_reply_envelope(&env, &reply);
+	return true;
+}
+
+/* Deliver the first admitted REQUEST after the refused retransmission has
+ * returned and the requester has gone back to its original reply slot. */
+static bool
+route_deliver_original_read_reply(uint32 event)
+{
+	const GcsBlockRequestPayload *original = &requester_send.original_read;
+	struct {
+		GcsBlockReplyHeader header;
+		char page[GCS_BLOCK_DATA_SIZE];
+	} reply = { 0 };
+	ClusterICEnvelope env;
+
+	if (!requester_send.deliver_original_read)
+		return false;
+	if (requester_send.deliver_during_backoff) {
+		if (event != WAIT_EVENT_GCS_BLOCK_RETRANSMIT_WAIT || requester_send.calls != 1)
+			return false;
+	} else if (requester_send.calls != 2)
+		return false;
+	requester_send.deliver_original_read = false;
+	UT_ASSERT_EQ(requester_send.stage_results[0], CLUSTER_LMS_ENQUEUE_ADMITTED);
+	if (!requester_send.deliver_during_backoff)
+		UT_ASSERT_EQ(requester_send.stage_results[1], CLUSTER_LMS_ENQUEUE_UNAVAILABLE);
+	UT_ASSERT_EQ(memcmp(original, &requester_send.request.base, sizeof(*original)), 0);
+	reply.header.request_id = original->request_id;
+	reply.header.epoch = original->epoch;
+	reply.header.requester_backend_id = original->requester_backend_id;
+	reply.header.sender_node = UT_MASTER_NODE;
+	reply.header.transition_id = original->transition_id;
+	reply.header.status = GCS_BLOCK_REPLY_DENIED_PENDING_X;
+	GcsBlockReplyHeaderSetForwardingMasterNode(&reply.header, GCS_BLOCK_REPLY_NO_FORWARDING_MASTER);
+	env = route_test_envelope(PGRAC_IC_MSG_GCS_BLOCK_REPLY, UT_MASTER_NODE, cluster_node_id,
+							  sizeof(reply));
 	cluster_gcs_handle_block_reply_envelope(&env, &reply);
 	return true;
 }
@@ -1802,7 +2064,8 @@ scn_time_cmp(SCN a, SCN b)
 TimestampTz
 GetCurrentTimestamp(void)
 {
-	route_test_now += 2000;
+	if (!route_legacy_clock())
+		route_test_now += 2000;
 	return route_test_now;
 }
 
@@ -1823,7 +2086,8 @@ cluster_ic_get_msg_type_info(uint8 msg_type)
 													.handler = NULL,
 													.plane = CLUSTER_IC_PLANE_DATA };
 
-	return msg_type == PGRAC_IC_MSG_GCS_BLOCK_REPLY || msg_type == PGRAC_IC_MSG_GCS_BLOCK_FORWARD
+	return msg_type == PGRAC_IC_MSG_GCS_BLOCK_REQUEST || msg_type == PGRAC_IC_MSG_GCS_BLOCK_REPLY
+				   || msg_type == PGRAC_IC_MSG_GCS_BLOCK_FORWARD
 			   ? &data_info
 			   : NULL;
 }
@@ -1832,12 +2096,24 @@ ClusterLmsEnqueueResult
 cluster_lms_outbound_try_enqueue(int worker_id, uint8 msg_type, uint32 destination,
 								 const void *payload, uint16 length)
 {
+	ClusterLmsEnqueueResult result;
+	int call = requester_send.calls;
+
 	UT_ASSERT(worker_id >= 0 && worker_id < cluster_lms_workers);
 	if (sync_forward_invalid)
 		return CLUSTER_LMS_ENQUEUE_INVALID;
-	return cluster_grd_outbound_enqueue_backend_msg(msg_type, destination, payload, length)
-			   ? CLUSTER_LMS_ENQUEUE_ADMITTED
-			   : CLUSTER_LMS_ENQUEUE_FULL;
+	if (cluster_grd_outbound_enqueue_backend_msg(msg_type, destination, payload, length))
+		result = CLUSTER_LMS_ENQUEUE_ADMITTED;
+	else {
+		result = requester_send.refusal_result == CLUSTER_LMS_ENQUEUE_ADMITTED
+					 ? CLUSTER_LMS_ENQUEUE_FULL
+					 : requester_send.refusal_result;
+		if (requester_send.drift_on_refusal)
+			route_test_epoch++;
+	}
+	if (requester_send.legacy_read && call >= 0 && call < REQUESTER_REPLY_SCRIPT_CAPACITY)
+		requester_send.stage_results[call] = result;
+	return result;
 }
 
 bool
@@ -1958,6 +2234,8 @@ cluster_gcs_block_payload_shard(uint8 msg_type, const void *payload, uint16 payl
 {
 	if (payload == NULL || n_workers <= 0)
 		return -1;
+	if (msg_type == PGRAC_IC_MSG_GCS_BLOCK_REQUEST && payload_len == sizeof(GcsBlockRequestPayload))
+		return 0;
 	if (msg_type == PGRAC_IC_MSG_GCS_BLOCK_FORWARD
 		&& (payload_len == sizeof(ClusterR4CrForwardPayload)
 			|| payload_len == sizeof(GcsBlockForwardPayload)))
@@ -4761,6 +5039,9 @@ UT_TEST(test_read_outbound_refusal_preserves_publication_boundary)
 
 		route_test_reset_public_target_requester();
 		requester_send.legacy_read = true;
+		/* Malformed X/clean frames are terminal even before publication. */
+		if (mode == 1 || mode == 2)
+			requester_send.refusal_result = CLUSTER_LMS_ENQUEUE_INVALID;
 		requester_send.refuse_enqueue_mask = mode < 3 ? 1U : 2U;
 		if (mode >= 3) {
 			requester_send.suppress_reply_calls = 1;
@@ -4785,6 +5066,8 @@ UT_TEST(test_read_outbound_refusal_preserves_publication_boundary)
 		PG_exception_stack = saved_stack;
 		route_ereport_armed = false;
 		UT_ASSERT_EQ(caught, mode == 1 || mode == 2 || mode == 4);
+		if (mode == 1 || mode == 2)
+			UT_ASSERT_EQ(route_ereport_sqlstate, ERRCODE_CONNECTION_FAILURE);
 		UT_ASSERT(!granted);
 		UT_ASSERT_EQ(retry_denied, mode == 0 || mode == 3);
 		UT_ASSERT_EQ(requester_send.done_calls, mode == 3 ? 1 : 0);
@@ -4796,6 +5079,106 @@ UT_TEST(test_read_outbound_refusal_preserves_publication_boundary)
 		}
 		if (mode == 4)
 			UT_ASSERT_EQ(process_interrupt_calls, 0);
+		route_test_assert_public_target_slot_is_canonical();
+	}
+	route_test_reset_public_target_requester();
+	cluster_gcs_reply_timeout_ms = saved_timeout;
+	cluster_gcs_block_retransmit_max_retries = saved_retries;
+	cluster_node_id = saved_node;
+}
+
+UT_TEST(test_original_read_reply_interrupts_retransmit_backoff)
+{
+	int saved_node = cluster_node_id;
+	int saved_retries = cluster_gcs_block_retransmit_max_retries;
+	int saved_timeout = cluster_gcs_reply_timeout_ms;
+	BufferDesc buffer = { 0 };
+	bool retry_denied = false;
+
+	cluster_node_id = UT_REQUESTER_NODE;
+	cluster_gcs_block_retransmit_max_retries = 1;
+	cluster_gcs_reply_timeout_ms = 2;
+	route_test_reset_public_target_requester();
+	requester_send.legacy_read = true;
+	requester_send.deliver_original_read = true;
+	requester_send.deliver_during_backoff = true;
+	requester_send.suppress_reply_calls = 1;
+	route_test_first_reply_retry();
+	requester_send.reply_steps[1] = requester_send.reply_steps[0];
+	requester_send.reply_steps[1].status = GCS_BLOCK_REPLY_DENIED_PENDING_X;
+	requester_send.reply_step_count = 2;
+	buffer.tag = route_test_tag();
+	UT_ASSERT(!cluster_gcs_send_block_request_and_wait(&buffer, PCM_TRANS_N_TO_S, UT_MASTER_NODE,
+													   false, &retry_denied));
+	UT_ASSERT(retry_denied);
+	UT_ASSERT_EQ(requester_send.calls, 1);
+	UT_ASSERT_EQ(reply_cv_signal_calls, 1);
+	UT_ASSERT_EQ(requester_send.done_calls, 1);
+	UT_ASSERT_EQ(requester_send.done[0].request_id, requester_send.request_ids[0]);
+	UT_ASSERT_EQ(route_test_now, 2000); /* Original reply timeout only. */
+	route_test_assert_public_target_slot_is_canonical();
+	route_test_reset_public_target_requester();
+	cluster_gcs_reply_timeout_ms = saved_timeout;
+	cluster_gcs_block_retransmit_max_retries = saved_retries;
+	cluster_node_id = saved_node;
+}
+
+UT_TEST(test_read_unavailable_keeps_only_the_admitted_request)
+{
+	int saved_node = cluster_node_id;
+	int saved_retries = cluster_gcs_block_retransmit_max_retries;
+	int saved_timeout = cluster_gcs_reply_timeout_ms;
+
+	cluster_node_id = UT_REQUESTER_NODE;
+	cluster_gcs_block_retransmit_max_retries = 1;
+	cluster_gcs_reply_timeout_ms = 2;
+	for (int mode = 0; mode < 4; mode++) {
+		bool retransmit = (mode & 1) != 0;
+		bool epoch_drift = (mode & 2) != 0;
+		BufferDesc buffer = { 0 };
+		bool retry_denied = false;
+		volatile bool caught = false;
+		sigjmp_buf jump;
+		sigjmp_buf *saved_stack = PG_exception_stack;
+
+		route_test_reset_public_target_requester();
+		route_stage_enrollments = route_stage_waits = 0;
+		requester_send.legacy_read = true;
+		requester_send.refuse_enqueue_mask = retransmit ? 2U : 1U;
+		requester_send.refusal_result = CLUSTER_LMS_ENQUEUE_UNAVAILABLE;
+		requester_send.drift_on_refusal = epoch_drift;
+		requester_send.suppress_reply_calls = retransmit ? 1 : 0;
+		requester_send.deliver_original_read = retransmit && !epoch_drift;
+		buffer.tag = route_test_tag();
+		route_ereport_sqlstate = 0;
+		route_ereport_armed = true;
+		if (sigsetjmp(jump, 1) == 0) {
+			PG_exception_stack = &jump;
+			UT_ASSERT(!cluster_gcs_send_block_request_and_wait(
+				&buffer, PCM_TRANS_N_TO_S, UT_MASTER_NODE, false, &retry_denied));
+		} else
+			caught = true;
+		PG_exception_stack = saved_stack;
+		route_ereport_armed = false;
+
+		UT_ASSERT_EQ(caught, epoch_drift);
+		UT_ASSERT_EQ(route_ereport_sqlstate, epoch_drift ? ERRCODE_CONNECTION_FAILURE : 0);
+		UT_ASSERT_EQ(retry_denied, !epoch_drift);
+		UT_ASSERT_EQ(requester_send.calls, retransmit ? 2 : 1);
+		UT_ASSERT_EQ(requester_send.stage_results[retransmit ? 1 : 0],
+					 CLUSTER_LMS_ENQUEUE_UNAVAILABLE);
+		UT_ASSERT(requester_send.slot_armed_by_call[0]);
+		if (retransmit) {
+			UT_ASSERT_EQ(requester_send.stage_results[0], CLUSTER_LMS_ENQUEUE_ADMITTED);
+			UT_ASSERT(requester_send.slot_armed_by_call[1]);
+			UT_ASSERT_EQ(requester_send.request_ids[0], requester_send.request_ids[1]);
+		}
+		UT_ASSERT_EQ(reply_cv_signal_calls, retransmit && !epoch_drift ? 1 : 0);
+		UT_ASSERT_EQ(requester_send.done_calls, retransmit && !epoch_drift ? 1 : 0);
+		if (requester_send.done_calls)
+			UT_ASSERT_EQ(requester_send.done[0].request_id, requester_send.request_ids[0]);
+		UT_ASSERT_EQ(route_stage_enrollments, 0);
+		UT_ASSERT_EQ(route_stage_waits, 0);
 		route_test_assert_public_target_slot_is_canonical();
 	}
 	route_test_reset_public_target_requester();
@@ -4817,7 +5200,7 @@ UT_TEST(test_shared_acquire_error_retires_only_its_quiescent_n_reservation)
 	cluster_gcs_block_retransmit_max_retries = 0;
 	cluster_gcs_reply_timeout_ms = 1;
 	NBuffers = 1;
-	for (mode = 0; mode < 15; mode++) {
+	for (mode = 0; mode < 16; mode++) {
 		ClusterPcmOwnEntry entry, before;
 		ClusterPcmOwnSnapshot base;
 		ClusterPcmGrantBeginWaitReason wait_reason;
@@ -4835,6 +5218,7 @@ UT_TEST(test_shared_acquire_error_retires_only_its_quiescent_n_reservation)
 		requester_send.suppress_reply = true;
 		cluster_gcs_reply_timeout_ms = mode == 14 ? 10 : 1;
 		reply_cv_timed_sleep_raise = mode == 14;
+		route_cleanup_trace_raise = mode == 15;
 		capacity_acquire_success = mode == 12;
 		if (mode == 13)
 			requester_send.refuse_enqueue_calls = 1;
@@ -4848,7 +5232,8 @@ UT_TEST(test_shared_acquire_error_retires_only_its_quiescent_n_reservation)
 		capacity_buffer.buffer_type = BUF_TYPE_CURRENT;
 		pg_atomic_init_u32(&capacity_buffer.state, BM_VALID | BM_TAG_VALID);
 		UT_ASSERT_EQ(cluster_pcm_own_begin_grant_reservation(&capacity_buffer, PCM_LOCK_MODE_S,
-															 &base, &token, &covered, &wait_reason),
+															 &base, &token, &covered, &wait_reason,
+															 NULL, NULL),
 					 CLUSTER_PCM_OWN_OK);
 		UT_ASSERT(!covered);
 		if (mode == 1)
@@ -4879,24 +5264,24 @@ UT_TEST(test_shared_acquire_error_retires_only_its_quiescent_n_reservation)
 		if (sigsetjmp(jump, 1) == 0) {
 			PG_exception_stack = &jump;
 			granted = cluster_bufmgr_pcm_acquire_shared_owned(&capacity_buffer, &base, token,
-															  &retry_denied);
+															  &retry_denied, NULL);
 		} else
 			caught = true;
 		PG_exception_stack = saved_stack;
 		route_ereport_armed = false;
-		UT_ASSERT_EQ(caught, mode < 12 || mode == 14);
+		UT_ASSERT_EQ(caught, mode < 12 || mode == 14 || mode == 15);
 		UT_ASSERT_EQ(granted, mode == 12);
 		UT_ASSERT_EQ(retry_denied, mode == 13);
 		UT_ASSERT_EQ(requester_send.done_calls, 0);
 		UT_ASSERT_EQ(memcmp(&capacity_buffer, &buffer_before, sizeof(buffer_before)), 0);
-		if (mode == 0 || mode == 14) {
+		if (mode == 0 || mode == 14 || mode == 15) {
 			uint64 next_token = 0;
 			ClusterPcmOwnSnapshot next_base;
 
 			UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0);
 			UT_ASSERT_EQ(cluster_pcm_own_begin_grant_reservation(&capacity_buffer, PCM_LOCK_MODE_S,
 																 &next_base, &next_token, &covered,
-																 &wait_reason),
+																 &wait_reason, NULL, NULL),
 						 CLUSTER_PCM_OWN_OK);
 			UT_ASSERT_EQ(next_token, token + 1);
 		} else
@@ -4918,10 +5303,12 @@ UT_TEST(test_real_capacity_refusal_to_exact_rearm_cancel_gate_and_successor)
 	int saved_buffers = NBuffers;
 	int saved_node = cluster_node_id;
 	int saved_retries = cluster_gcs_block_retransmit_max_retries;
+	int saved_timeout = cluster_gcs_reply_timeout_ms;
 	int mode;
 
 	cluster_node_id = UT_REQUESTER_NODE;
 	cluster_gcs_block_retransmit_max_retries = 0;
+	cluster_gcs_reply_timeout_ms = 40;
 	NBuffers = 1;
 	for (mode = 0; mode < 10; mode++) {
 		ClusterPcmOwnEntry entry, before;
@@ -4953,7 +5340,8 @@ UT_TEST(test_real_capacity_refusal_to_exact_rearm_cancel_gate_and_successor)
 		capacity_gate_open = true;
 		capacity_content_held = false;
 		UT_ASSERT_EQ(cluster_pcm_own_begin_grant_reservation(&capacity_buffer, PCM_LOCK_MODE_S,
-															 &base, &token, &covered, &wait_reason),
+															 &base, &token, &covered, &wait_reason,
+															 NULL, NULL),
 					 CLUSTER_PCM_OWN_OK);
 		UT_ASSERT_EQ(token, 8);
 		UT_ASSERT(!covered);
@@ -5028,6 +5416,7 @@ UT_TEST(test_real_capacity_refusal_to_exact_rearm_cancel_gate_and_successor)
 	NBuffers = saved_buffers;
 	cluster_node_id = saved_node;
 	cluster_gcs_block_retransmit_max_retries = saved_retries;
+	cluster_gcs_reply_timeout_ms = saved_timeout;
 	route_test_reset_public_target_requester();
 }
 
@@ -7047,10 +7436,84 @@ UT_TEST(test_internal_origin_refusals_do_not_enter_backend_reply_table)
 	}
 }
 
+UT_TEST(test_native_retry_trace_samples_owner_generation_and_clears)
+{
+	ClusterPcmOwnEntry own;
+
+	ClusterPcmOwnEntry *saved_own = ClusterPcmOwnArray;
+
+	int saved_buffers = NBuffers;
+	bool refused = false;
+	unsigned before_set = retry_trace_set, before_clear = retry_trace_clear;
+	sigjmp_buf stack;
+	sigjmp_buf *saved_stack = PG_exception_stack;
+	bool caught = false;
+
+	memset(&own, 0, sizeof(own));
+	ClusterPcmOwnArray = &own;
+	NBuffers = 1;
+	capacity_buffer.tag = (BufferTag){ .spcOid = 1,
+									   .dbOid = 2,
+									   .relNumber = 3,
+									   .forkNum = SPACE_FORKNUM,
+									   .blockNum = 1 };
+	pg_atomic_init_u32(&capacity_buffer.state, BM_TAG_VALID);
+	pg_atomic_init_u64(&own.generation, 37);
+	pg_atomic_init_u64(&own.reservation_token, 38);
+	cluster_trace_tx_identity = true;
+	retry_private_pins = 1;
+	capacity_wait_active = true;
+	capacity_content_held = false;
+	capacity_gate_open = true;
+	retry_latch_cancel = false;
+	retry_latch_epoch_drift = false;
+	sync_forward_terminate = false;
+	cluster_bufmgr_resource_x_wait_retry(&capacity_buffer.content_lock, 0, 0, &refused, 1501,
+										 "local_s_barrier", 1, 0);
+	UT_ASSERT_EQ(retry_trace_set, before_set + 1);
+	UT_ASSERT_EQ(retry_trace_clear, before_clear + 1);
+	UT_ASSERT(retry_trace.tag_known);
+	UT_ASSERT(retry_trace.entry_known);
+	UT_ASSERT_EQ(retry_trace.own_generation, 37);
+	UT_ASSERT_EQ(retry_trace.reservation, 38);
+	UT_ASSERT_EQ(retry_trace.tag.blockNum, 1);
+	UT_ASSERT_EQ(pg_atomic_read_u32(&capacity_buffer.state), BM_TAG_VALID);
+	retry_private_pins = 0;
+	cluster_bufmgr_resource_x_wait_retry(&capacity_buffer.content_lock, 0, 0, &refused, 1501,
+										 "local_s_barrier", 1, 0);
+	UT_ASSERT(!retry_trace.tag_known);
+	UT_ASSERT(retry_trace.entry_known);
+	pg_atomic_write_u32(&capacity_buffer.state, BM_TAG_VALID | BM_LOCKED);
+	retry_trace_header_busy = true;
+	cluster_bufmgr_resource_x_wait_retry(&capacity_buffer.content_lock, 0, 0, &refused, 1501,
+										 "local_s_barrier", 1, 0);
+	UT_ASSERT(!retry_trace.entry_known);
+	UT_ASSERT(!retry_trace.tag_known);
+	UT_ASSERT_EQ(pg_atomic_read_u32(&capacity_buffer.state), BM_TAG_VALID | BM_LOCKED);
+	retry_trace_header_busy = false;
+	pg_atomic_write_u32(&capacity_buffer.state, BM_TAG_VALID);
+	retry_trace_throw = true;
+	PG_exception_stack = &stack;
+	if (sigsetjmp(stack, 0) == 0)
+		cluster_bufmgr_resource_x_wait_retry(&capacity_buffer.content_lock, 0, 0, &refused, 1501,
+											 "local_s_barrier", 1, 0);
+	else
+		caught = true;
+	PG_exception_stack = saved_stack;
+	retry_trace_throw = false;
+	UT_ASSERT(caught);
+	UT_ASSERT_EQ(retry_trace_clear, before_clear + 4);
+	cluster_trace_tx_identity = false;
+	capacity_wait_active = false;
+	ClusterPcmOwnArray = saved_own;
+	NBuffers = saved_buffers;
+}
+
 int
 main(void)
 {
-	UT_PLAN(136);
+	UT_PLAN(139);
+	UT_RUN(test_native_retry_trace_samples_owner_generation_and_clears);
 	UT_RUN(test_current_mx_updater_precommit_final_release_failure_is_unknown);
 	UT_RUN(test_current_mx_origin_retry_keeps_unknown_release_and_deadline_fences);
 	UT_RUN(test_current_mx_precommit_origin_releases_before_retry);
@@ -7135,6 +7598,8 @@ main(void)
 	UT_RUN(test_direct_s_capacity_refusal_returns_owned_retry_without_done);
 	UT_RUN(test_capacity_retry_excludes_write_clean_forwarded_and_unverified_reply);
 	UT_RUN(test_read_outbound_refusal_preserves_publication_boundary);
+	UT_RUN(test_original_read_reply_interrupts_retransmit_backoff);
+	UT_RUN(test_read_unavailable_keeps_only_the_admitted_request);
 	UT_RUN(test_shared_acquire_error_retires_only_its_quiescent_n_reservation);
 	UT_RUN(test_real_capacity_refusal_to_exact_rearm_cancel_gate_and_successor);
 	UT_RUN(test_target_wrapper_status25_beyond_old_limit_waits_for_full);

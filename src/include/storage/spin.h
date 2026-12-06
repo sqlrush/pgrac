@@ -48,6 +48,13 @@
  *
  *-------------------------------------------------------------------------
  */
+
+/*
+ * PGRAC MODIFICATIONS
+ * Modified by: SqlRush <sqlrush@gmail.com>
+ *
+ * Provide a single nonblocking attempt to acquire a spinlock.
+ */
 #ifndef SPIN_H
 #define SPIN_H
 
@@ -60,6 +67,10 @@
 #define SpinLockInit(lock)	S_INIT_LOCK(lock)
 
 #define SpinLockAcquire(lock) S_LOCK(lock)
+
+/* One attempt, without spinning or sleeping. A spurious failure is allowed;
+ * callers must treat false as unavailable, not as an ownership observation. */
+#define SpinLockTryAcquire(lock) (TAS(lock) == 0)
 
 #define SpinLockRelease(lock) S_UNLOCK(lock)
 

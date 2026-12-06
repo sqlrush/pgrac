@@ -413,9 +413,30 @@ cluster_ic_send_envelope(uint8 msg_type, int32 dest_node_id, const void *payload
 	return CLUSTER_IC_SEND_DONE;
 }
 
+/* Optional composition boundary for protocol owners exercised over this
+ * real receive parser. Ordinary tier1 tests leave it unset. */
+static ClusterICDispatchResult (*ut_dispatch_hook)(const ClusterICEnvelope *, const void *, int32);
+
+static bool ut_observe_data;
+ClusterICDispatchResult
+cluster_ic_dispatch_data_envelope(const ClusterICEnvelope *env, const void *payload, int32 peer,
+								  ClusterICDataObservation *observation)
+{
+	if (ut_observe_data) {
+		if (ut_dispatch_pending) {
+			UT_ASSERT_EQ(observation->connection_generation, 0);
+			observation->connection_generation = 61;
+		} else
+			UT_ASSERT_EQ(observation->connection_generation, 61);
+	}
+	return cluster_ic_dispatch_envelope(env, payload, peer);
+}
+
 ClusterICDispatchResult
 cluster_ic_dispatch_envelope(const ClusterICEnvelope *env, const void *payload, int32 peer_id)
 {
+	if (ut_dispatch_hook != NULL)
+		return ut_dispatch_hook(env, payload, peer_id);
 	(void)env;
 	(void)payload;
 	(void)peer_id;
@@ -423,6 +444,19 @@ cluster_ic_dispatch_envelope(const ClusterICEnvelope *env, const void *payload, 
 		return CLUSTER_IC_DISPATCH_PENDING;
 	ut_dispatch_count++;
 	return CLUSTER_IC_DISPATCH_DONE;
+}
+
+static ClusterICControlIngress ut_control_ingress;
+static unsigned ut_control_ingress_calls;
+ClusterICDispatchResult
+cluster_ic_dispatch_control_envelope(const ClusterICEnvelope *env, const void *payload,
+									 int32 peer_id, const ClusterICControlIngress *ingress)
+{
+	memset(&ut_control_ingress, 0, sizeof(ut_control_ingress));
+	if (ingress != NULL)
+		ut_control_ingress = *ingress;
+	ut_control_ingress_calls++;
+	return cluster_ic_dispatch_envelope(env, payload, peer_id);
 }
 
 ClusterICEnvelopeVerifyResult
@@ -991,6 +1025,10 @@ UT_TEST(test_pending_receive_retains_original_frame_until_next_pass)
 	fd_set rfds;
 	struct timeval tv = { 5, 0 };
 	uint64 before = ut_dispatch_count;
+	ClusterICPlane saved_plane = tier1_my_plane;
+
+	tier1_my_plane = CLUSTER_IC_PLANE_DATA;
+	ut_observe_data = true;
 
 	memset(&frame, 0, sizeof(frame));
 	frame.env.msg_type = 44;
@@ -1005,6 +1043,7 @@ UT_TEST(test_pending_receive_retains_original_frame_until_next_pass)
 	ut_dispatch_pending = true;
 	UT_ASSERT(cluster_ic_tier1_recv_heartbeat_drain(UT_PEER_ID, ut_tx_fd));
 	UT_ASSERT_EQ(ut_dispatch_count, before);
+	UT_ASSERT(cluster_ic_tier1_recv_observation_pending(UT_PEER_ID));
 	UT_ASSERT_EQ(tier1_recv_buf_len[UT_PEER_ID], PGRAC_IC_ENVELOPE_BYTES);
 	UT_ASSERT_EQ(tier1_recv_payload_filled[UT_PEER_ID], sizeof(frame.bytes));
 	UT_ASSERT(memcmp(tier1_recv_payload_buf_dyn[UT_PEER_ID], frame.bytes, sizeof(frame.bytes))
@@ -1012,9 +1051,43 @@ UT_TEST(test_pending_receive_retains_original_frame_until_next_pass)
 	ut_dispatch_pending = false;
 	UT_ASSERT(cluster_ic_tier1_recv_heartbeat_drain(UT_PEER_ID, ut_tx_fd));
 	UT_ASSERT_EQ(ut_dispatch_count, before + 1);
+	UT_ASSERT(!cluster_ic_tier1_recv_observation_pending(UT_PEER_ID));
 	UT_ASSERT_EQ(tier1_recv_buf_len[UT_PEER_ID], 0);
 	UT_ASSERT(cluster_ic_tier1_recv_heartbeat_drain(UT_PEER_ID, ut_tx_fd));
 	UT_ASSERT_EQ(ut_dispatch_count, before + 1);
+	UT_ASSERT_EQ(tier1_recv_observation[UT_PEER_ID].connection_generation, 0);
+	ut_observe_data = false;
+	tier1_my_plane = saved_plane;
+}
+
+UT_TEST(test_control_ingress_captures_actual_tcp_stream_across_pending)
+{
+	ClusterICEnvelope env = { 0 };
+	ClusterICTier1Stream stream;
+	fd_set rfds;
+	struct timeval tv = { 5, 0 };
+	unsigned before = ut_control_ingress_calls;
+	UT_ASSERT(cluster_ic_tier1_stream_capture(UT_PEER_ID, &stream));
+	env.msg_type = 44;
+	env.epoch = stream.epoch;
+	env.source_node_id = UT_PEER_ID;
+	env.dest_node_id = cluster_node_id;
+	UT_ASSERT_EQ(send(ut_rx_fd, &env, sizeof(env), 0), sizeof(env));
+	FD_ZERO(&rfds);
+	FD_SET(ut_tx_fd, &rfds);
+	UT_ASSERT_EQ(select(ut_tx_fd + 1, &rfds, NULL, NULL, &tv), 1);
+	ut_dispatch_pending = true;
+	UT_ASSERT(cluster_ic_tier1_recv_heartbeat_drain(UT_PEER_ID, ut_tx_fd));
+	UT_ASSERT_EQ(ut_control_ingress_calls, before + 1);
+	UT_ASSERT_EQ(ut_control_ingress.carrier, CLUSTER_IC_CONTROL_TCP);
+	UT_ASSERT_EQ(ut_control_ingress.serial, stream.serial);
+	UT_ASSERT_EQ(ut_control_ingress.owner_pid, stream.owner_pid);
+	UT_ASSERT_EQ(ut_control_ingress.epoch, stream.epoch);
+	UT_ASSERT_EQ(ut_control_ingress.source_node, UT_PEER_ID);
+	ut_dispatch_pending = false;
+	UT_ASSERT(cluster_ic_tier1_recv_heartbeat_drain(UT_PEER_ID, ut_tx_fd));
+	UT_ASSERT_EQ(ut_control_ingress_calls, before + 2);
+	UT_ASSERT_EQ(ut_control_ingress.serial, stream.serial);
 }
 
 UT_TEST(test_stream_reconnect_is_not_same_epoch_or_diagnostic_identity)
@@ -1847,7 +1920,7 @@ int
 main(void)
 {
 	MyProcPid = getpid();
-	UT_PLAN(33);
+	UT_PLAN(34);
 
 	UT_RUN(test_stop_poll_requires_initialized_actual_plane_owner);
 	UT_RUN(test_connect_registers_peer_fd);
@@ -1865,6 +1938,7 @@ main(void)
 	UT_RUN(test_stream_reconnect_is_not_same_epoch_or_diagnostic_identity);
 	UT_RUN(test_recv_drain_yields_after_bounded_frames);
 	UT_RUN(test_pending_receive_retains_original_frame_until_next_pass);
+	UT_RUN(test_control_ingress_captures_actual_tcp_stream_across_pending);
 	UT_RUN(test_empty_and_partial_receive_do_not_renew_heartbeat);
 	UT_RUN(test_stop_poll_real_partial_envelope_and_payload);
 	UT_RUN(test_stop_poll_malformed_state_overrides_earlier_pending);

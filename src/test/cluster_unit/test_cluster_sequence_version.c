@@ -329,6 +329,9 @@ BufferGetBlockNumber(Buffer buffer)
 	UT_ASSERT_EQ(buffer, 1);
 	return 0;
 }
+#define TEST_PAGE_CLOCK token
+#include "test_page_producer_clock.h"
+
 SCN
 cluster_scn_advance(void)
 {

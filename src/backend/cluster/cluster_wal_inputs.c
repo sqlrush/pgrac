@@ -8,10 +8,12 @@
 
 #include "access/xlog.h"
 #include "cluster/cluster_cf_enqueue.h"
+#include "cluster/cluster_epoch.h"
 #include "cluster/cluster_guc.h"
 #include "cluster/cluster_qvotec.h"
 #include "cluster/cluster_wal_inputs.h"
 #include "cluster/cluster_wal_retention.h"
+#include "cluster/cluster_wal_thread.h"
 #include "cluster/cluster_wal_writer.h"
 #include "cluster/cluster_wal_cut.h"
 #include "common/cryptohash.h"
@@ -43,6 +45,8 @@ struct ClusterWalInputsV1 {
 	uint32 local_index;
 	ClusterWalWriterFlushV1 local_cut;
 	ClusterWalCutV1 *remote[CLUSTER_WAL_INPUTS_MAX];
+	ClusterWalCutV1 *waiting_cut;
+	uint64 occupied_cut_revision;
 };
 
 typedef struct WalInputsWork {
@@ -249,6 +253,22 @@ cluster_wal_inputs_local_predecessor_retired_v1(ClusterWalInputsV1 *inputs,
 	lower = old->source.claim.identity.root_lineage_seq;
 	if (lower == 0 || lower >= lineage || lineage - lower > inputs->count)
 		return false;
+	/* The original creation input was never an admitted writer and therefore
+	 * has no prior-exit vote. Its actual INITIALIZED INSTALL publishes a
+	 * separate, epoch-bound qualification; bind it to the immutable restart
+	 * source and the complete selected inputs. CLOSED/lineage alone cannot
+	 * establish this alternative, and CLEAN INSTALL never qualifies here. */
+	if (lower == 1 && lineage == 2 && old->kind == CLUSTER_WAL_INPUT_CHECKPOINT
+		&& old->checkpoint.lifecycle == CLUSTER_CONTROL_ROOT_LIFECYCLE_CLOSED
+		&& old->checkpoint.checkpoint_source_kind == CLUSTER_CONTROL_ROOT_CHECKPOINT_NATIVE_V1) {
+		ClusterWalSourceRef restart;
+		uint64 epoch = cluster_epoch_get_current();
+
+		if (cluster_wal_thread_initialized_writer_matches(writer, epoch)
+			&& cluster_wal_thread_restart_v2_ref(&restart)
+			&& memcmp(&restart, predecessor, sizeof(restart)) == 0)
+			return inputs_current(inputs) && cluster_epoch_get_current() == epoch;
+	}
 	/* Native INSTALL atomically selects the successor and retains the full
 	 * CLOSED predecessor union after consuming the original clean exit.
 	 * Anchor that chain at the actual prior-exit witness for this boot; no
@@ -723,11 +743,14 @@ inputs_remote_sample(ClusterWalInputsV1 *inputs, uint32 index, ClusterWalWriterF
 	ClusterControlRootResult result;
 	ClusterWalSourceRef selected;
 	if (inputs->remote[index] == NULL) {
-		result = cluster_wal_cut_begin_v1(&item->source, &inputs->remote[index]);
+		result = cluster_wal_cut_begin_wait_v1(&item->source, &inputs->remote[index],
+											   &inputs->occupied_cut_revision);
 		if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 			return result;
 	}
 	result = cluster_wal_cut_poll_v1(inputs->remote[index], out);
+	inputs->waiting_cut
+		= result == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT ? inputs->remote[index] : NULL;
 	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 		return result;
 	selected = out->writer.ref;
@@ -743,6 +766,28 @@ inputs_remote_sample(ClusterWalInputsV1 *inputs, uint32 index, ClusterWalWriterF
 		|| out->flushed_end < out->complete_end)
 		return CLUSTER_CONTROL_ROOT_RANGE_INVALID;
 	return CLUSTER_CONTROL_ROOT_OK_PRIMARY;
+}
+
+ClusterControlRootResult
+cluster_wal_inputs_waiting_cut_v1(ClusterWalInputsV1 *inputs, bool consume)
+{
+	ClusterControlRootResult result;
+
+	if (!inputs_owned(inputs) || inputs->stale || !inputs->suspended)
+		return CLUSTER_CONTROL_ROOT_ABSENT;
+	if (inputs->occupied_cut_revision) {
+		if (cluster_wal_cut_slot_busy_v1(inputs->occupied_cut_revision))
+			return CLUSTER_CONTROL_ROOT_RECONFIG_WAIT;
+		if (consume)
+			inputs->occupied_cut_revision = 0;
+		return CLUSTER_CONTROL_ROOT_OK_PRIMARY; /* Retry admission to the now-released slot. */
+	}
+	if (inputs->waiting_cut == NULL)
+		return CLUSTER_CONTROL_ROOT_ABSENT;
+	result = cluster_wal_cut_wait_result_v1(inputs->waiting_cut);
+	if (consume && result != CLUSTER_CONTROL_ROOT_RECONFIG_WAIT)
+		inputs->waiting_cut = NULL;
+	return result;
 }
 
 ClusterControlRootResult
@@ -951,6 +996,7 @@ inputs_contribution_build(ClusterWalInputsV1 *inputs, bool space_active, WalCont
 	request.participant_count = work->count;
 	request.retention_binding_cookie = (uint64)(uintptr_t)inputs;
 	request.space_active = space_active;
+	request.purpose = RF_SIDE_PLAN_PI_CONTRIBUTIONS;
 	/* NULL redo_starts deliberately keeps every retained contribution.
 	 * This graph cannot authorize replay; native recovery has a different
 	 * owner and must select its same-anchor actual redo start. */

@@ -611,18 +611,248 @@ UT_TEST(startup_shutdown_interrupts_retirement_without_forgetting_owner)
 	MyAuxProcType = NotAnAuxProcess;
 }
 
+/* Original background-writer safe point between its last IO and WaitLatch. */
+static void
+bgwriter_before_sleep(void)
+{
+#define cluster_wal_cut_consume_completion_v1() false
+#define cluster_pi_writeback_bgwriter_needs_wakeup_v1() false
+#define cluster_normal_stop_protocol_closed() false
+#define SetLatch(latch) ((latch)->is_set = true)
+#include "test_cluster_bgwriter_before_sleep.inc"
+#undef SetLatch
+#undef cluster_normal_stop_protocol_closed
+#undef cluster_pi_writeback_bgwriter_needs_wakeup_v1
+#undef cluster_wal_cut_consume_completion_v1
+}
+
+/* The producer executes the original master/cut/creator checks. Only the
+ * kernel latch delivery and the local PGPROC array are supplied by the test. */
+static PGPROC bg_procs[128];
+static PROC_HDR bg_header;
+static unsigned bg_ack_wakes;
+#define ProcGlobal (&bg_header)
+#define control_driver retire_driver
+#define SetLatch(latch)                                                                            \
+	do {                                                                                           \
+		UT_ASSERT((latch) == MyLatch);                                                             \
+		(latch)->is_set = true;                                                                    \
+		bg_ack_wakes++;                                                                            \
+	} while (0)
+#include "test_cluster_bgwriter_retire_ack.inc"
+#undef SetLatch
+#undef control_driver
+#undef ProcGlobal
+
+static void
+bgwriter_fixture_bind(const ClusterControlRequestCut *cut)
+{
+	MyBackendType = B_BG_WRITER;
+	bg_header.allProcs = bg_procs;
+	bg_header.allProcCount = lengthof(bg_procs);
+	MyProc = &bg_procs[127];
+	MyProc->pgprocno = 127;
+	MyProc->pid = MyProcPid;
+	MyLatch = &MyProc->procLatch;
+	MyLatch->is_set = false;
+	pg_atomic_init_u32(&MyProc->cluster_grd_registered_count, 0);
+	pg_atomic_init_u64(&MyProc->cluster_grd_redeclare_acked, 0);
+	pg_atomic_init_u64(&MyProc->cluster_grd_redeclare_acked_epoch, 0);
+	cluster_node_id = 3;
+	owner_epoch = cut->epoch;
+	owner_routing_generation = cut->generation;
+	owner_routing_master = cut->master;
+	bg_ack_wakes = 0;
+}
+
+UT_TEST(bgwriter_consumes_only_its_confirmed_wal_retirement_before_sleep)
+{
+	ClusterLockAcquireRequest request = walr_fixture_request();
+	ClusterControlRequestView view;
+	ClusterControlRequestCut cut
+		= { .epoch = 1, .generation = UINT64CONST(4294967297), .master = 1 };
+	ClusterControlRetireMessage ack, wrong;
+	ClusterControlRequestHandle ack_handle;
+	uint32 cursor = 0;
+	unsigned waits = owner_wait_calls;
+	unsigned lmon_wakes_before;
+
+	bgwriter_fixture_bind(&cut);
+	g_next_request_id = 309476;
+	g_s5_result = CLUSTER_LOCK_ACQUIRE_FAIL_INTERNAL;
+	UT_ASSERT_EQ(walr_request_acquire_actual(&request), CLUSTER_LOCK_ACQUIRE_FAIL_INTERNAL);
+	UT_ASSERT_EQ(native_refs[ShareLock], 0);
+	UT_ASSERT(cluster_control_request_next(&cursor, &view));
+	UT_ASSERT_EQ(view.state, CLUSTER_CONTROL_REQUEST_ABANDONED);
+	UT_ASSERT_EQ(view.message.key.resid.field1, 2);
+	UT_ASSERT_EQ(view.message.key.holder.node_id, 3);
+	UT_ASSERT_EQ(view.message.key.holder.procno, 127);
+	UT_ASSERT_EQ(view.message.key.holder.request_id, 309476);
+	UT_ASSERT_EQ(view.owner.pid, 12037);
+	ack_handle = view.handle;
+	UT_ASSERT(cluster_control_request_claim(&view.handle, retire_driver, &cut, &ack));
+	ack.verb = CLUSTER_CONTROL_RETIRED;
+	wrong = ack;
+	wrong.exchange_id++;
+	control_receive_ack(&wrong, cut.master);
+	UT_ASSERT_EQ(bg_ack_wakes, 0);
+	bgwriter_before_sleep();
+	UT_ASSERT(!cluster_control_request_empty());
+	control_receive_ack(&ack, cut.master);
+	UT_ASSERT_EQ(bg_ack_wakes, 1);
+	UT_ASSERT(MyLatch->is_set);
+	UT_ASSERT(cluster_control_request_snapshot(&ack_handle, &view));
+	UT_ASSERT_EQ(view.state, CLUSTER_CONTROL_REQUEST_TERMINAL);
+
+	/* A stale routing cut cannot discharge even a matching terminal ACK. */
+	owner_routing_generation++;
+	lmon_wakes_before = owner_lmon_empty_wakes;
+	bgwriter_before_sleep();
+	UT_ASSERT(!cluster_control_request_empty());
+	UT_ASSERT_EQ(owner_lmon_empty_wakes, lmon_wakes_before);
+	owner_routing_generation--;
+	bgwriter_before_sleep();
+	UT_ASSERT(cluster_control_request_empty());
+	UT_ASSERT_EQ(owner_lmon_empty_wakes, lmon_wakes_before + 1);
+	UT_ASSERT_EQ(pg_atomic_read_u32(&MyProc->cluster_grd_registered_count), 0);
+	UT_ASSERT_EQ(owner_wait_calls, waits);
+	UT_ASSERT_EQ(native_refs[ShareLock], 0);
+	/* Keep subsequent tests isolated when running against an unpatched tree. */
+	if (!cluster_control_request_empty())
+		cluster_lock_owners_service_poll();
+}
+
+UT_TEST(bgwriter_preserves_returned_wal_guard_and_its_native_ref)
+{
+	ClusterLockAcquireRequest request = walr_fixture_request();
+
+	UT_ASSERT_EQ(walr_request_acquire_actual(&request), CLUSTER_LOCK_ACQUIRE_OK_GRANTED);
+	bgwriter_before_sleep();
+	UT_ASSERT(cluster_lock_owner_request_usable(&request));
+	UT_ASSERT(!cluster_control_request_empty());
+	UT_ASSERT_EQ(native_refs[ShareLock], 1);
+	UT_ASSERT_EQ(walr_request_release_actual(&request), CLUSTER_LOCK_ACQUIRE_PENDING);
+	bgwriter_before_sleep();
+	UT_ASSERT(!cluster_control_request_empty());
+	UT_ASSERT(acknowledge_retirements());
+	bgwriter_before_sleep();
+	/* The retiring guard still owns its native USERLOCK until the actual
+	 * WALR caller releases it. Only its confirmed remote receipt is gone. */
+	UT_ASSERT(cluster_control_request_empty());
+	UT_ASSERT_EQ(native_refs[ShareLock], 1);
+	UT_ASSERT_EQ(walr_request_release_actual(&request), CLUSTER_LOCK_ACQUIRE_OK_GRANTED);
+	UT_ASSERT_EQ(native_refs[ShareLock], 0);
+}
+
+UT_TEST(bgwriter_consumes_only_confirmed_retiring_cf_before_sleep)
+{
+	ClusterControlRequestCut cut
+		= { .epoch = 1, .generation = UINT64CONST(4294967297), .master = 1 };
+	ClusterControlRequestView view;
+	ClusterControlRetireMessage ack;
+	uint32 cursor = 0;
+	unsigned lmon_wakes_before;
+
+	bgwriter_fixture_bind(&cut);
+	g_next_request_id = 309500;
+	g_seven_result = CLUSTER_LOCK_ACQUIRE_OK_GRANTED;
+	g_s5_result = CLUSTER_LOCK_ACQUIRE_OK_GRANTED;
+	UT_ASSERT(cluster_cf_lock(ShareLock));
+	UT_ASSERT(cluster_cf_held(ShareLock));
+	UT_ASSERT(cluster_cf_held_is_usable(ShareLock));
+	/* Usable CF hold must survive the pre-sleep retirement poll. */
+	bgwriter_before_sleep();
+	UT_ASSERT(cluster_cf_held(ShareLock));
+	UT_ASSERT(cluster_cf_held_is_usable(ShareLock));
+	UT_ASSERT(!cluster_control_request_empty());
+
+	/* Unconfirmed release leaves cf_hold_s retiring and non-usable. */
+	UT_ASSERT_EQ(cluster_cf_unlock_confirmed(ShareLock), CLUSTER_CF_RELEASE_UNCONFIRMED);
+	UT_ASSERT(cluster_cf_held(ShareLock));
+	UT_ASSERT(!cluster_cf_held_is_usable(ShareLock));
+	UT_ASSERT(cluster_control_request_next(&cursor, &view));
+	UT_ASSERT_EQ(view.state, CLUSTER_CONTROL_REQUEST_ABANDONED);
+	UT_ASSERT_EQ(view.message.key.holder.request_id, 309500);
+
+	/* Still ABANDONED: pre-sleep poll must keep cf_hold_s and registry slot. */
+	lmon_wakes_before = owner_lmon_empty_wakes;
+	bgwriter_before_sleep();
+	UT_ASSERT(cluster_cf_held(ShareLock));
+	UT_ASSERT(!cluster_control_request_empty());
+	UT_ASSERT_EQ(owner_lmon_empty_wakes, lmon_wakes_before);
+
+	/* Once confirmed TERMINAL at the current cut, pre-sleep poll retires CF,
+	 * clears registered_count and wakes LMON because the registry emptied. */
+	UT_ASSERT(cluster_control_request_claim(&view.handle, retire_driver, &cut, &ack));
+	ack.verb = CLUSTER_CONTROL_RETIRED;
+	control_receive_ack(&ack, cut.master);
+	UT_ASSERT_EQ(bg_ack_wakes, 1);
+	bgwriter_before_sleep();
+	UT_ASSERT(!cluster_cf_held(ShareLock));
+	UT_ASSERT(cluster_control_request_empty());
+	UT_ASSERT_EQ(pg_atomic_read_u32(&MyProc->cluster_grd_registered_count), 0);
+	UT_ASSERT_EQ(owner_lmon_empty_wakes, lmon_wakes_before + 1);
+	if (cluster_cf_held(ShareLock))
+		cluster_cf_retirement_poll();
+}
+
+UT_TEST(forget_retiring_request_wakes_lmon_only_when_registry_empties)
+{
+	ClusterControlRequestCut cut
+		= { .epoch = 1, .generation = UINT64CONST(4294967297), .master = 1 };
+	ClusterLockAcquireRequest first = walr_fixture_request();
+	ClusterLockAcquireRequest second = walr_fixture_request();
+	ClusterControlRequestView views[2];
+	ClusterControlRetireMessage ack;
+	uint32 cursor = 0;
+	unsigned found = 0;
+	unsigned lmon_wakes_before;
+
+	bgwriter_fixture_bind(&cut);
+	g_s5_result = CLUSTER_LOCK_ACQUIRE_FAIL_INTERNAL;
+	g_next_request_id = 309601;
+	UT_ASSERT_EQ(walr_request_acquire_actual(&first), CLUSTER_LOCK_ACQUIRE_FAIL_INTERNAL);
+	second.resid.field1 = 3;
+	g_next_request_id = 309602;
+	UT_ASSERT_EQ(walr_request_acquire_actual(&second), CLUSTER_LOCK_ACQUIRE_FAIL_INTERNAL);
+	while (found < 2 && cluster_control_request_next(&cursor, &views[found]))
+		found++;
+	UT_ASSERT_EQ(found, 2);
+
+	/* Acknowledge and consume only the first slot: registry is still non-empty,
+	 * so forgetting it must not trigger the empty-registry LMON wakeup. */
+	UT_ASSERT(cluster_control_request_claim(&views[0].handle, retire_driver, &cut, &ack));
+	ack.verb = CLUSTER_CONTROL_RETIRED;
+	control_receive_ack(&ack, cut.master);
+	lmon_wakes_before = owner_lmon_empty_wakes;
+	cluster_lock_owners_service_poll();
+	UT_ASSERT(!cluster_control_request_empty());
+	UT_ASSERT_EQ(owner_lmon_empty_wakes, lmon_wakes_before);
+
+	/* Acknowledge and consume the last remaining slot: registry becomes empty
+	 * and LMON must be woken after the forget completes. */
+	UT_ASSERT(cluster_control_request_claim(&views[1].handle, retire_driver, &cut, &ack));
+	ack.verb = CLUSTER_CONTROL_RETIRED;
+	control_receive_ack(&ack, cut.master);
+	cluster_lock_owners_service_poll();
+	UT_ASSERT(cluster_control_request_empty());
+	UT_ASSERT_EQ(owner_lmon_empty_wakes, lmon_wakes_before + 1);
+	UT_ASSERT_EQ(pg_atomic_read_u32(&MyProc->cluster_grd_registered_count), 0);
+}
+
 int
 main(void)
 {
-	MyProcPid = 4002;
-	owner_proc.pgprocno = 42;
+	MyProcPid = 12037;
+	owner_proc.pgprocno = 127;
 	pg_atomic_init_u32(&owner_proc.cluster_grd_registered_count, 0);
 	pg_atomic_init_u64(&owner_proc.cluster_grd_redeclare_acked, 0);
 	pg_atomic_init_u64(&owner_proc.cluster_grd_redeclare_acked_epoch, 0);
 	cluster_control_request_shmem_init();
 	retire_driver = cluster_control_request_driver_start();
 	cluster_shared_config = true;
-	UT_PLAN(13);
+	cluster_lock_owner_register_exit_hook();
+	UT_PLAN(17);
 	UT_RUN(native_s_is_kept_until_exact_retirement);
 	UT_RUN(failed_native_publication_keeps_only_owned_cleanup);
 	UT_RUN(upgrade_uses_new_attempt_and_downgrade_keeps_confirmed_identity);
@@ -636,6 +866,11 @@ main(void)
 	UT_RUN(foreground_release_waits_but_lmon_never_waits_on_itself);
 	UT_RUN(shared_nowait_keeps_transport_and_retirement_budget);
 	UT_RUN(startup_shutdown_interrupts_retirement_without_forgetting_owner);
+	MyBackendType = B_BG_WRITER;
+	UT_RUN(bgwriter_preserves_returned_wal_guard_and_its_native_ref);
+	UT_RUN(bgwriter_consumes_only_its_confirmed_wal_retirement_before_sleep);
+	UT_RUN(bgwriter_consumes_only_confirmed_retiring_cf_before_sleep);
+	UT_RUN(forget_retiring_request_wakes_lmon_only_when_registry_empties);
 	UT_DONE();
 	return ut_failed_count != 0;
 }

@@ -8,6 +8,11 @@
 #
 #-------------------------------------------------------------------------
 
+# PGRAC MODIFICATIONS
+# Modified by: SqlRush <sqlrush@gmail.com>
+# Rebuild lightweight lock and process objects when the content trace
+# layout changes.
+
 subdir = src/backend/storage/lmgr
 top_builddir = ../../../..
 include $(top_builddir)/src/Makefile.global
@@ -50,3 +55,6 @@ clean distclean:
 
 maintainer-clean: clean
 	rm -f lwlocknames.h lwlocknames.c
+
+# Native opt-in diagnostic publisher layout.
+lwlock.o proc.o: $(top_srcdir)/src/include/cluster/cluster_content_trace.h

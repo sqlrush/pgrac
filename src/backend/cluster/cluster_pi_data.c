@@ -13,6 +13,7 @@
 #include "cluster/cluster_lmon.h"
 #include "cluster/cluster_membership.h"
 #include "cluster/cluster_pi_data.h"
+#include "cluster/cluster_pi_writeback.h"
 #include "cluster/cluster_qvotec.h"
 #include "cluster/cluster_reconfig.h"
 #include "cluster/cluster_shmem.h"
@@ -50,6 +51,12 @@ struct ClusterPiDataV1 {
 	ResourceOwner owner;
 	pid_t pid;
 	uint64 revision;
+	uint64 logical_nonce;
+	/* Each prerequisite can complete at most once in this private batch. */
+	uint64 resumed_nonces[CLUSTER_PI_WRITEBACK_MAX];
+	unsigned int resume_count;
+	bool suspended;
+	bool imported;
 	bool stale;
 	bool complete;
 	ClusterPiDataMessageV1 requested;
@@ -209,15 +216,21 @@ pi_data_background(void)
 static void
 pi_data_cancel(ClusterPiDataV1 *job)
 {
+	bool released = false;
+
 	if (job == NULL || job->pid != getpid())
 		return;
 	if (pi_data_shared != NULL) {
 		SpinLockAcquire(&pi_data_shared->lock);
 		if (pi_data_shared->outbound_pid == MyProcPid
-			&& pi_data_shared->outbound_revision == job->revision)
+			&& pi_data_shared->outbound_revision == job->revision) {
 			pi_data_shared->outbound_pid = 0;
+			released = true;
+		}
 		SpinLockRelease(&pi_data_shared->lock);
 	}
+	if (released && ProcGlobal != NULL && ProcGlobal->checkpointerLatch != NULL)
+		SetLatch(ProcGlobal->checkpointerLatch);
 	job->stale = true;
 	if (pi_data_active == job)
 		pi_data_active = NULL;
@@ -251,8 +264,8 @@ pi_data_exit(int code pg_attribute_unused(), Datum arg pg_attribute_unused())
 	}
 }
 
-static void
-pi_data_register_cleanup(void)
+void
+cluster_pi_data_register_cleanup_v1(void)
 {
 	if (!pi_data_callbacks) {
 		RegisterResourceReleaseCallback(pi_data_resource_release, NULL);
@@ -261,13 +274,38 @@ pi_data_register_cleanup(void)
 	}
 }
 
+static ClusterControlRootResult
+pi_data_acquire_slot(ClusterPiDataV1 *job, const ClusterPiDataMessageV1 *request)
+{
+	ClusterControlRootResult result = CLUSTER_CONTROL_ROOT_RECONFIG_WAIT;
+
+	SpinLockAcquire(&pi_data_shared->lock);
+	if (pi_data_shared->outbound_revision == UINT64_MAX)
+		result = CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+	else if (pi_data_shared->outbound_pid == 0) {
+		job->revision = ++pi_data_shared->outbound_revision;
+		pi_data_shared->outbound_pid = MyProcPid;
+		pi_data_shared->outbound_complete = false;
+		pi_data_shared->outbound = *request;
+		memset(&pi_data_shared->completed, 0, sizeof(pi_data_shared->completed));
+		result = CLUSTER_CONTROL_ROOT_OK_PRIMARY;
+	}
+	SpinLockRelease(&pi_data_shared->lock);
+	if (result == CLUSTER_CONTROL_ROOT_OK_PRIMARY) {
+		job->requested = *request;
+		pi_data_active = job;
+		cluster_lmon_wakeup();
+	}
+	return result;
+}
+
 ClusterControlRootResult
 cluster_pi_data_begin_v1(const ClusterSpaceIdentityKey *key, const ClusterPcmPiWriteCutV1 *cut,
 						 ClusterPiDataV1 **out)
 {
 	ClusterPiDataMessageV1 request = { 0 };
+	ClusterControlRootResult result;
 	ClusterPiDataV1 *job;
-	bool acquired = false;
 	if (key == NULL || cut == NULL || out == NULL || *out != NULL || !pi_data_background()
 		|| pi_data_shared == NULL || MyProcPid <= 0)
 		return CLUSTER_CONTROL_ROOT_INVALID_ARGUMENT;
@@ -290,26 +328,69 @@ cluster_pi_data_begin_v1(const ClusterSpaceIdentityKey *key, const ClusterPcmPiW
 	job = palloc0(sizeof(*job));
 	job->owner = CurrentResourceOwner;
 	job->pid = getpid();
-	job->requested = request;
-	pi_data_register_cleanup();
+	job->logical_nonce = request.nonce;
+	cluster_pi_data_register_cleanup_v1();
+	result = pi_data_acquire_slot(job, &request);
+	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY) {
+		pfree(job);
+		return result;
+	}
+	*out = job;
+	return CLUSTER_CONTROL_ROOT_OK_PRIMARY;
+}
+
+/* Suspend only an unanswered request. A concurrently installed receipt wins.
+ * All page and WAL evidence stays with the original page owners. */
+bool
+cluster_pi_data_suspend_v1(ClusterPiDataV1 *job)
+{
+	bool detached = false;
+
+	if (MyBackendType != B_CHECKPOINTER || job == NULL || job != pi_data_active
+		|| job->owner != CurrentResourceOwner || job->pid != getpid()
+		|| job->resume_count == lengthof(job->resumed_nonces) || job->stale)
+		return false;
 	SpinLockAcquire(&pi_data_shared->lock);
-	if (pi_data_shared->outbound_pid == 0 && pi_data_shared->outbound_revision != UINT64_MAX) {
-		job->revision = ++pi_data_shared->outbound_revision;
-		pi_data_shared->outbound_pid = MyProcPid;
-		pi_data_shared->outbound_complete = false;
-		pi_data_shared->outbound = request;
-		memset(&pi_data_shared->completed, 0, sizeof(pi_data_shared->completed));
-		acquired = true;
+	if (pi_data_shared->outbound_pid == MyProcPid
+		&& pi_data_shared->outbound_revision == job->revision
+		&& !pi_data_shared->outbound_complete) {
+		pi_data_shared->outbound_pid = 0;
+		detached = true;
 	}
 	SpinLockRelease(&pi_data_shared->lock);
-	if (!acquired) {
-		pfree(job);
-		return CLUSTER_CONTROL_ROOT_RECONFIG_WAIT;
+	if (detached) {
+		pi_data_active = NULL;
+		job->suspended = true;
 	}
-	pi_data_active = job;
-	*out = job;
-	cluster_lmon_wakeup();
-	return CLUSTER_CONTROL_ROOT_OK_PRIMARY;
+	return detached;
+}
+
+ClusterControlRootResult
+cluster_pi_data_resume_v1(ClusterPiDataV1 *job)
+{
+	ClusterPiDataMessageV1 request;
+	ClusterControlRootResult result;
+
+	if (MyBackendType != B_CHECKPOINTER || job == NULL || job->pid != getpid()
+		|| job->owner != CurrentResourceOwner || !job->suspended || job->stale)
+		return CLUSTER_CONTROL_ROOT_INVALID_ARGUMENT;
+	if (pi_data_active != NULL)
+		return CLUSTER_CONTROL_ROOT_RECONFIG_WAIT;
+	request = job->requested;
+	if (!pi_data_master_cut(&request))
+		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+	if (!pg_strong_random(&request.nonce, sizeof(request.nonce)) || request.nonce == 0
+		|| request.nonce == job->logical_nonce)
+		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+	for (unsigned int i = 0; i < job->resume_count; i++)
+		if (request.nonce == job->resumed_nonces[i])
+			return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+	result = pi_data_acquire_slot(job, &request);
+	if (result == CLUSTER_CONTROL_ROOT_OK_PRIMARY) {
+		job->resumed_nonces[job->resume_count++] = request.nonce;
+		job->suspended = false;
+	}
+	return result;
 }
 
 bool
@@ -318,7 +399,7 @@ cluster_pi_data_read_v1(const ClusterPiDataV1 *job, ClusterPageWalBindingV1 *bin
 {
 	if (job == NULL || binding == NULL || cut == NULL || job->pid != getpid()
 		|| job->owner != CurrentResourceOwner || !pi_data_background() || job->stale
-		|| !job->complete || !pi_data_same_request(&job->requested, &job->accepted)
+		|| !job->complete || job->imported || !pi_data_same_request(&job->requested, &job->accepted)
 		|| job->accepted.verb != CLUSTER_PI_DATA_WRITTEN || !pi_data_master_cut(&job->accepted))
 		return false;
 	*binding = job->accepted.binding;
@@ -333,6 +414,8 @@ cluster_pi_data_poll_v1(ClusterPiDataV1 *job, ClusterPageDataReceiptV1 **out)
 	bool accepted = false, owned = false;
 	if (job == NULL || out == NULL || *out != NULL || job->pid != getpid()
 		|| job->owner != CurrentResourceOwner || !pi_data_background())
+		return CLUSTER_CONTROL_ROOT_INVALID_ARGUMENT;
+	if (job->suspended || job->imported)
 		return CLUSTER_CONTROL_ROOT_INVALID_ARGUMENT;
 	if (job->stale || !pi_data_master_cut(&job->requested)) {
 		pi_data_cancel(job);
@@ -362,8 +445,10 @@ cluster_pi_data_poll_v1(ClusterPiDataV1 *job, ClusterPageDataReceiptV1 **out)
 		job->stale = false;
 		job->complete = true;
 	}
-	return cluster_page_data_from_remote_v1(job, out) ? CLUSTER_CONTROL_ROOT_OK_PRIMARY
-													  : CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+	if (!cluster_page_data_from_remote_v1(job, out))
+		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+	job->imported = true;
+	return CLUSTER_CONTROL_ROOT_OK_PRIMARY;
 }
 
 void
@@ -382,6 +467,7 @@ cluster_pi_data_ingress_v1(const ClusterICEnvelope *env, const void *payload)
 {
 	ClusterPiDataMessageV1 m;
 	int32 procno = -1, pid = 0;
+	bool accepted = false;
 	if (MyBackendType != B_LMON || pi_data_shared == NULL || env == NULL
 		|| env->msg_type != PGRAC_IC_MSG_PI_DATA || env->dest_node_id != (uint32)cluster_node_id
 		|| !cluster_pi_data_decode_v1(payload, env->payload_length, &m) || env->epoch != m.epoch)
@@ -396,14 +482,16 @@ cluster_pi_data_ingress_v1(const ClusterICEnvelope *env, const void *payload)
 			 || pi_data_shared->inbound_state == PI_DATA_REPLIED)
 			&& pi_data_shared->inbound_revision != UINT64_MAX) {
 			/* Retain a completed duplicate without rewriting a later version. */
-			if (pi_data_shared->inbound_state != PI_DATA_REPLIED
+			if (pi_data_shared->inbound.verb != CLUSTER_PI_DATA_WRITTEN
 				|| !pi_data_same_request(&pi_data_shared->inbound, &m)) {
 				pi_data_shared->inbound = m;
 				pi_data_shared->inbound_revision++;
 				pi_data_shared->inbound_state = PI_DATA_QUEUED;
 				pi_data_shared->inbound_reply_pending = false;
-			} else
+			} else {
+				pi_data_shared->inbound_state = PI_DATA_REPLIED;
 				pi_data_shared->inbound_reply_pending = true;
+			}
 			procno = pi_data_shared->bgwriter_procno;
 			pid = pi_data_shared->bgwriter_pid;
 		}
@@ -421,8 +509,13 @@ cluster_pi_data_ingress_v1(const ClusterICEnvelope *env, const void *payload)
 		&& pi_data_same_request(&pi_data_shared->outbound, &m)) {
 		pi_data_shared->completed = m;
 		pi_data_shared->outbound_complete = true;
+		accepted = true;
 	}
 	SpinLockRelease(&pi_data_shared->lock);
+	/* The checkpointer owns production DATA batches. A matching completion
+	 * makes its suspended item runnable even when the next tick is distant. */
+	if (accepted && ProcGlobal != NULL && ProcGlobal->checkpointerLatch != NULL)
+		SetLatch(ProcGlobal->checkpointerLatch);
 }
 
 static bool
@@ -447,7 +540,7 @@ cluster_pi_data_bgwriter_tick_v1(void)
 	if (MyBackendType != B_BG_WRITER || pi_data_shared == NULL || !pi_data_background()
 		|| !cluster_enabled || !cluster_shared_config)
 		return false;
-	pi_data_register_cleanup();
+	cluster_pi_data_register_cleanup_v1();
 	SpinLockAcquire(&pi_data_shared->lock);
 	if (MyProc != NULL) {
 		pi_data_shared->bgwriter_procno = MyProc->pgprocno;
@@ -485,6 +578,8 @@ cluster_pi_data_bgwriter_tick_v1(void)
 			&& pi_data_shared->inbound_revision == revision) {
 			if (complete)
 				pi_data_shared->inbound = m;
+			/* The deferred identity read belongs to bgwriter. Finish this
+			 * attempt without a receipt so other DATA can enter the slot. */
 			pi_data_shared->inbound_state = complete ? PI_DATA_REPLIED : PI_DATA_EMPTY;
 			pi_data_shared->inbound_pid = 0;
 			pi_data_shared->inbound_reply_pending = complete;
@@ -552,13 +647,16 @@ cluster_pi_data_lmon_tick_v1(void)
 		if (send) {
 			result = cluster_ic_send_envelope(PGRAC_IC_MSG_PI_DATA, reply.cut.master_node, bytes,
 											  sizeof(bytes));
-			if (result != CLUSTER_IC_SEND_DONE && result != CLUSTER_IC_SEND_WOULD_BLOCK) {
-				SpinLockAcquire(&pi_data_shared->lock);
-				if (pi_data_shared->inbound_revision == inbound_revision
-					&& pi_data_shared->inbound_state == PI_DATA_REPLIED)
+			SpinLockAcquire(&pi_data_shared->lock);
+			if (pi_data_shared->inbound_revision == inbound_revision
+				&& pi_data_shared->inbound_state == PI_DATA_REPLIED) {
+				if (result != CLUSTER_IC_SEND_DONE && result != CLUSTER_IC_SEND_WOULD_BLOCK)
 					pi_data_shared->inbound_reply_pending = true;
-				SpinLockRelease(&pi_data_shared->lock);
+				else if (!pi_data_shared->inbound_reply_pending)
+					/* Keep the last WRITTEN as the duplicate-reply cache. */
+					pi_data_shared->inbound_state = PI_DATA_EMPTY;
 			}
+			SpinLockRelease(&pi_data_shared->lock);
 		}
 	}
 	pi_data_sent_revision = revision;

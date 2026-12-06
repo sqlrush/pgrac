@@ -81,9 +81,13 @@ int NBuffers = 16;
 int MaxBackends = 8;
 int cluster_node_id = 0;
 BackendType MyBackendType = B_BACKEND;
+AuxProcType MyAuxProcType = NotAnAuxProcess;
+int MyProcPid = 2901;
 static bool allow_new_service_participant = true;
 static unsigned new_service_participant_calls;
 static unsigned wake_count;
+static ConditionVariable release_cv;
+static unsigned release_broadcasts;
 static uint64 test_now_us = UINT64_C(1000000);
 static uint32 test_capability_generation = 19;
 static uint64 test_cluster_epoch = 13;
@@ -104,6 +108,88 @@ static void (*wakeup_hook)(void);
 /* Optional boundary for a caller's native/truncation guards; shared CTRC
  * lock ordering is still checked by the original fixture below. */
 static bool (*external_lock_hook)(LWLock *lock, LWLockMode mode, bool acquire);
+static bool read_scope_enter_refused;
+static unsigned read_scope_entered, read_scope_left;
+bool cluster_shared_config;
+int cluster_interconnect_tier = CLUSTER_IC_TIER_1;
+static bool publication_fenced, fence_at_receipt_lock;
+static uint64 publication_revision = 1;
+static int publication_smgr = 1;
+
+int
+cluster_smgr_which_for(RelFileLocator locator pg_attribute_unused(),
+					   BackendId backend pg_attribute_unused())
+{
+	return publication_smgr;
+}
+
+/* KO is a boundary here: the actual shared PREPARE and its lock order,
+ * participant, receipt, locator and handle publication are under test. */
+bool
+cluster_ko_peer_admission_begin_v3(RelFileLocator locator, ClusterKoPeerAdmissionV3 *out)
+{
+	UT_ASSERT_EQ(held_count, 0);
+	MemSet(out, 0, sizeof(*out));
+	if (publication_fenced && locator.relNumber == 9001)
+		return false;
+	out->locator = locator;
+	out->revision = publication_revision;
+	return true;
+}
+
+bool
+cluster_ko_peer_admission_current_v3(const ClusterKoPeerAdmissionV3 *sample, RelFileLocator locator)
+{
+	return sample != NULL && sample->revision != 0 && sample->revision == publication_revision
+		   && sample->cleaner.serial == 0 && sample->extension_serial == 0
+		   && RelFileLocatorEquals(sample->locator, locator);
+}
+
+bool
+cluster_ko_peer_read_begin_v3(RelFileLocator locator, ForkNumber fork, BlockNumber block,
+							  ClusterKoPeerAdmissionV3 *out)
+{
+	if (cluster_ko_peer_admission_begin_v3(locator, out))
+		return true;
+	if (!cluster_ctrc_cleaner_read_scope_snapshot_v3(locator, fork, block, &out->cleaner))
+		return false;
+	out->locator = locator;
+	out->revision = publication_revision;
+	out->fork = fork;
+	out->block = block;
+	return true;
+}
+
+bool
+cluster_ko_peer_read_current_v3(const ClusterKoPeerAdmissionV3 *sample, RelFileLocator locator,
+								ForkNumber fork, BlockNumber block)
+{
+	if (sample->cleaner.serial == 0)
+		return cluster_ko_peer_admission_current_v3(sample, locator);
+	return sample->revision == publication_revision && sample->extension_serial == 0
+		   && sample->fork == fork && sample->block == block
+		   && RelFileLocatorEquals(sample->locator, locator)
+		   && cluster_ctrc_cleaner_read_scope_current_v3(&sample->cleaner, locator, fork, block);
+}
+
+bool
+cluster_ko_cleaner_enter_v3(RelFileLocator locator, const ClusterCtrcCleanerReadScopeV3 *scope)
+{
+	UT_ASSERT_EQ(held_count, 0);
+	UT_ASSERT(cluster_ctrc_cleaner_read_scope_current_v3(scope, locator, SPACE_FORKNUM, 0));
+	if (read_scope_enter_refused)
+		return false;
+	read_scope_entered++;
+	return true;
+}
+
+void
+cluster_ko_cleaner_leave_v3(RelFileLocator locator pg_attribute_unused(),
+							const ClusterCtrcCleanerReadScopeV3 *scope pg_attribute_unused())
+{
+	UT_ASSERT_EQ(held_count, 0);
+	read_scope_left++;
+}
 
 bool
 cluster_normal_stop_service_new_work(bool modifies_data)
@@ -266,6 +352,11 @@ LWLockAcquire(LWLock *lock, LWLockMode mode)
 	if (lock == &CtrcShared->receipt_lock)
 		last_pool_mode = mode;
 	test_lock_enter(lock, true);
+	if (lock == &CtrcShared->receipt_lock && fence_at_receipt_lock) {
+		fence_at_receipt_lock = false;
+		publication_fenced = true;
+		publication_revision++;
+	}
 	return true;
 }
 
@@ -303,6 +394,20 @@ ShmemInitStruct(const char *name pg_attribute_unused(), Size size, bool *found)
 {
 	*found = false;
 	return calloc(1, size);
+}
+
+ConditionVariable *
+cluster_undo_cleaner_release_cv(void)
+{
+	return &release_cv;
+}
+
+void
+ConditionVariableBroadcast(ConditionVariable *cv)
+{
+	if (cv != &release_cv)
+		abort();
+	release_broadcasts++;
 }
 
 void
@@ -370,6 +475,7 @@ reset_fixture(void)
 	CtrcShared = NULL;
 	cluster_ctrc_shmem_init();
 	wake_count = 0;
+	release_broadcasts = 0;
 	test_now_us = UINT64_C(1000000);
 	spin_acquisitions = 0;
 	sleepable_acquisitions = 0;
@@ -384,6 +490,16 @@ reset_fixture(void)
 	wakeup_hook = NULL;
 	paused_actor_count = 0;
 	InterruptPending = 0;
+	MyAuxProcType = NotAnAuxProcess;
+	memset(&CtrcReadScope, 0, sizeof(CtrcReadScope));
+	CtrcReadSerial = 0;
+	read_scope_enter_refused = false;
+	read_scope_entered = read_scope_left = 0;
+	cluster_shared_config = false;
+	cluster_interconnect_tier = CLUSTER_IC_TIER_1;
+	publication_fenced = fence_at_receipt_lock = false;
+	publication_revision = 1;
+	publication_smgr = 1;
 }
 
 static ClusterCtrcOriginEntry *
@@ -858,12 +974,349 @@ prepare_fixture_receipt(ClusterCtrcOriginEntry *origin, uint64 operation_id,
 		&origin->key, &origin->touched[0], origin->grant_generation, &publication, &target, handle);
 }
 
-static bool
-seed_cancelled_ack_at(unsigned origin_index, ClusterCtrcParticipantEntry *snapshot,
-					  ClusterCtrcReceipt *receipt, ClusterCtrcLocalReleaseAckV1 *ack,
-					  uint64 *participant_index, uint64 *receipt_index)
+/* A closed object cannot acquire a new CTRC producer, including a caller
+ * whose admission sample became stale while taking the original locks. */
+UT_TEST(test_object_fence_refuses_new_receipt_without_publishing_participant)
 {
-	ClusterCtrcOriginEntry *origin = seed_origin(origin_index, 1);
+	for (unsigned race = 0; race < 2; race++) {
+		ClusterCtrcOriginEntry *origin;
+		ClusterCtrcReceiptHandle handle;
+		ClusterCtrcParticipantEntry before;
+		uint64 pi, journal;
+
+		reset_fixture();
+		origin = seed_origin(0, 1);
+		UT_ASSERT(ctrc_participant_index(&origin->key, 0, &pi));
+		before = ctrc_participant_entries()[pi];
+		journal = CtrcShared->global_journal_generation;
+		cluster_shared_config = true;
+		publication_fenced = race == 0;
+		fence_at_receipt_lock = race != 0;
+		UT_ASSERT_EQ(prepare_fixture_receipt(origin, 201, &handle), CLUSTER_CTRC_PREPARE_REFUSED);
+		UT_ASSERT(!handle.valid);
+		UT_ASSERT_EQ(memcmp(&before, &ctrc_participant_entries()[pi], sizeof(before)), 0);
+		UT_ASSERT_EQ(ctrc_participant_receipt_heads()[pi], 0);
+		for (uint64 i = 0; i < CtrcShared->receipt_entries; i++)
+			UT_ASSERT_EQ(ctrc_receipt_entries()[i].state, CTRC_RECEIPT_FREE);
+		if (!race)
+			UT_ASSERT_EQ(CtrcShared->global_journal_generation, journal);
+		UT_ASSERT_EQ(held_count, 0);
+	}
+}
+
+UT_TEST(test_object_fence_retains_exact_duplicate_and_original_cancel)
+{
+	ClusterCtrcOriginEntry *origin;
+	ClusterCtrcReceiptHandle first, duplicate, refused;
+	ClusterCtrcParticipantEntry before;
+	ClusterCtrcReceipt receipt;
+
+	reset_fixture();
+	origin = seed_origin(0, 1);
+	cluster_shared_config = true;
+	UT_ASSERT_EQ(prepare_fixture_receipt(origin, 201, &first), CLUSTER_CTRC_PREPARE_READY);
+	before = *first.participant;
+	receipt = *first.receipt;
+	publication_fenced = true;
+	publication_revision++;
+	UT_ASSERT_EQ(prepare_fixture_receipt(origin, 201, &duplicate), CLUSTER_CTRC_PREPARE_DUPLICATE);
+	UT_ASSERT_EQ(duplicate.receipt_index, first.receipt_index);
+	UT_ASSERT_EQ(prepare_fixture_receipt(origin, 202, &refused), CLUSTER_CTRC_PREPARE_REFUSED);
+	UT_ASSERT(!refused.valid);
+	UT_ASSERT_EQ(memcmp(&before, first.participant, sizeof(before)), 0);
+	UT_ASSERT_EQ(memcmp(&receipt, first.receipt, sizeof(receipt)), 0);
+	for (unsigned kind = 0; kind < 4; kind++) {
+		ClusterCtrcParticipantIdentity identity = origin->touched[0];
+		ClusterCtrcPublicationIdV1 publication = receipt.publication;
+		ClusterCtrcTargetV1 target = receipt.target;
+		uint32 grant = origin->grant_generation;
+
+		publication.journal_sequence = publication.key_sequence
+			= publication.journal_slot_generation = 0;
+		if (kind == 0)
+			identity.boot_incarnation++;
+		if (kind == 1)
+			grant++;
+		if (kind == 2)
+			target.block_number++;
+		if (kind == 3)
+			publication.descriptor_hash++;
+		UT_ASSERT_EQ(cluster_ctrc_receipt_prepare_shared(&origin->key, &identity, grant,
+														 &publication, &target, &refused),
+					 CLUSTER_CTRC_PREPARE_REFUSED);
+		UT_ASSERT(!refused.valid);
+		UT_ASSERT_EQ(memcmp(&before, first.participant, sizeof(before)), 0);
+		UT_ASSERT_EQ(memcmp(&receipt, first.receipt, sizeof(receipt)), 0);
+	}
+	UT_ASSERT(cluster_ctrc_receipt_cancel_shared(&first));
+	UT_ASSERT_EQ(first.receipt->state, CTRC_RECEIPT_CANCELLED);
+}
+
+UT_TEST(test_object_receipt_gate_does_not_change_private_or_other_tier)
+{
+	for (unsigned kind = 0; kind < 3; kind++) {
+		ClusterCtrcOriginEntry *origin;
+		ClusterCtrcReceiptHandle handle;
+
+		reset_fixture();
+		origin = seed_origin(0, 1);
+		publication_fenced = true;
+		cluster_shared_config = kind != 0;
+		publication_smgr = kind == 1 ? 0 : 1;
+		cluster_interconnect_tier = kind == 2 ? CLUSTER_IC_TIER_2 : CLUSTER_IC_TIER_1;
+		UT_ASSERT_EQ(prepare_fixture_receipt(origin, 201, &handle), CLUSTER_CTRC_PREPARE_READY);
+		UT_ASSERT(handle.valid);
+	}
+}
+
+static bool
+seed_applied_read_scope(ClusterCtrcParticipantEntry *participant, ClusterCtrcReceipt *receipt,
+						uint64 *participant_index, uint64 *receipt_index)
+{
+	ClusterCtrcOriginEntry *origin = seed_origin(0, 1);
+	ClusterCtrcReceiptHandle handle;
+	ClusterCtrcApplyToken token;
+	ClusterCtrcTargetV1 target;
+
+	if (prepare_fixture_receipt(origin, 81, &handle) != CLUSTER_CTRC_PREPARE_READY)
+		return false;
+	target = handle.receipt->target;
+	target.kind = CTRC_TARGET_EXACT_ITL_SLOT;
+	target.itl_xid = origin->key.xid;
+	target.itl_class = 1;
+	target.itl_slot_wrap = 1;
+	target.uba[0] = 1;
+	target.planned_predecessor_sha256[0] = 1;
+	target.planned_successor_sha256[0] = 2;
+	if (cluster_ctrc_receipt_apply_shared(&handle, &target, &token) != CLUSTER_CTRC_APPLY_APPLIED
+		|| cluster_ctrc_participant_close(handle.participant, &origin->touched[0],
+										  origin->grant_generation, origin->seal_generation)
+			   != CLUSTER_CTRC_CLOSE_PENDING_DRAIN)
+		return false;
+	*participant = *handle.participant;
+	*receipt = *handle.receipt;
+	*participant_index = handle.participant_index;
+	*receipt_index = handle.receipt_index;
+	CtrcWorkerId = 0;
+	MyBackendType = B_UNDO_CLEANER;
+	MyAuxProcType = UndoCleanerProcess;
+	return true;
+}
+
+UT_TEST(test_original_cleaner_scope_binds_one_receipt_and_its_space_read)
+{
+	ClusterCtrcParticipantEntry participant;
+	ClusterCtrcReceipt receipt;
+	ClusterCtrcCleanerReadScopeV3 proof;
+	uint64 pi, ri, serial = 0;
+	RelFileLocator locator;
+
+	reset_fixture();
+	UT_ASSERT(seed_applied_read_scope(&participant, &receipt, &pi, &ri));
+	locator = (RelFileLocator){ receipt.target.spc_oid, receipt.target.db_oid,
+								receipt.target.rel_number };
+	UT_ASSERT(!cluster_ctrc_cleaner_read_scope_snapshot_v3(locator, MAIN_FORKNUM, 44, &proof));
+	UT_ASSERT(ctrc_cleaner_read_scope_begin(&participant, &receipt, pi, ri, &serial));
+	UT_ASSERT(serial > 0);
+	UT_ASSERT(cluster_ctrc_cleaner_read_scope_snapshot_v3(locator, MAIN_FORKNUM, 44, &proof));
+	UT_ASSERT_EQ(proof.pid, MyProcPid);
+	UT_ASSERT_EQ(proof.serial, serial);
+	UT_ASSERT_EQ(proof.formation_epoch, participant.identity.formation_epoch);
+	UT_ASSERT(cluster_ctrc_cleaner_read_scope_current_v3(&proof, locator, MAIN_FORKNUM, 44));
+	UT_ASSERT(cluster_ctrc_cleaner_read_scope_snapshot_v3(locator, SPACE_FORKNUM, 0, &proof));
+	UT_ASSERT(!cluster_ctrc_cleaner_read_scope_snapshot_v3(locator, SPACE_FORKNUM, 1, &proof));
+	UT_ASSERT(!cluster_ctrc_cleaner_read_scope_snapshot_v3(locator, MAIN_FORKNUM, 45, &proof));
+	UT_ASSERT(!cluster_ctrc_cleaner_read_scope_snapshot_v3(locator, FSM_FORKNUM, 44, &proof));
+	locator.relNumber++;
+	UT_ASSERT(!cluster_ctrc_cleaner_read_scope_snapshot_v3(locator, MAIN_FORKNUM, 44, &proof));
+	locator.relNumber--;
+	UT_ASSERT(!ctrc_cleaner_read_scope_end(serial + 1));
+	UT_ASSERT(ctrc_cleaner_read_scope_end(serial));
+	UT_ASSERT(!cluster_ctrc_cleaner_read_scope_current_v3(&proof, locator, SPACE_FORKNUM, 0));
+	UT_ASSERT_EQ(ctrc_receipt_entries()[ri].state, CTRC_RECEIPT_APPLIED);
+	UT_ASSERT_EQ(held_count, 0);
+}
+
+UT_TEST(test_cleaner_scope_rejects_wrong_owner_and_receipt_drift)
+{
+	for (unsigned kind = 0; kind < 12; kind++) {
+		ClusterCtrcParticipantEntry participant;
+		ClusterCtrcReceipt receipt;
+		uint64 pi, ri, serial = 0;
+		reset_fixture();
+		UT_ASSERT(seed_applied_read_scope(&participant, &receipt, &pi, &ri));
+		switch (kind) {
+		case 0:
+			MyBackendType = B_BACKEND;
+			break;
+		case 1:
+			MyAuxProcType = CheckpointerProcess;
+			break;
+		case 2:
+			CtrcWorkerId = 1;
+			break;
+		case 3:
+			participant.seal_generation++;
+			break;
+		case 4:
+			participant.identity.boot_incarnation++;
+			break;
+		case 5:
+			receipt.publication.journal_slot_generation++;
+			break;
+		case 6:
+			receipt.target.block_number++;
+			break;
+		case 7:
+			ctrc_receipt_entries()[ri].state = CTRC_RECEIPT_CLEANED;
+			break;
+		case 8:
+			ctrc_participant_entries()[pi].state = CTRC_PARTICIPANT_OPEN;
+			break;
+		case 9:
+			ctrc_receipt_links()[ri].participant_plus_one = pi + 2;
+			break;
+		case 10:
+			CtrcReadSerial = UINT64_MAX;
+			break;
+		case 11:
+			MyProcPid = 0;
+			break;
+		}
+		UT_ASSERT(!ctrc_cleaner_read_scope_begin(&participant, &receipt, pi, ri, &serial));
+		UT_ASSERT_EQ(serial, 0);
+		UT_ASSERT(!CtrcReadScope.active);
+		UT_ASSERT_EQ(held_count, 0);
+		MyProcPid = 2901;
+		CtrcReadSerial = 0;
+	}
+}
+
+UT_TEST(test_cleaner_scope_current_is_local_and_expires_with_original_attempt)
+{
+	ClusterCtrcParticipantEntry participant;
+	ClusterCtrcReceipt receipt;
+	ClusterCtrcCleanerReadScopeV3 proof;
+	uint64 pi, ri, serial = 0, second = 0;
+	RelFileLocator locator;
+	unsigned before;
+
+	reset_fixture();
+	UT_ASSERT(seed_applied_read_scope(&participant, &receipt, &pi, &ri));
+	locator = (RelFileLocator){ receipt.target.spc_oid, receipt.target.db_oid,
+								receipt.target.rel_number };
+	UT_ASSERT(ctrc_cleaner_read_scope_begin(&participant, &receipt, pi, ri, &serial));
+	UT_ASSERT(!ctrc_cleaner_read_scope_begin(&participant, &receipt, pi, ri, &second));
+	UT_ASSERT(cluster_ctrc_cleaner_read_scope_snapshot_v3(locator, MAIN_FORKNUM, 44, &proof));
+	before = sleepable_acquisitions;
+	UT_ASSERT(cluster_ctrc_cleaner_read_scope_current_v3(&proof, locator, MAIN_FORKNUM, 44));
+	UT_ASSERT_EQ(sleepable_acquisitions, before);
+	MyProcPid++;
+	UT_ASSERT(!cluster_ctrc_cleaner_read_scope_current_v3(&proof, locator, MAIN_FORKNUM, 44));
+	MyProcPid--;
+	UT_ASSERT(ctrc_cleaner_read_scope_end(serial));
+	UT_ASSERT(ctrc_cleaner_read_scope_begin(&participant, &receipt, pi, ri, &second));
+	UT_ASSERT(second > serial);
+	UT_ASSERT(!cluster_ctrc_cleaner_read_scope_current_v3(&proof, locator, MAIN_FORKNUM, 44));
+	UT_ASSERT(ctrc_cleaner_read_scope_end(second));
+}
+
+UT_TEST(test_concurrent_original_discharge_does_not_end_running_cleaner_attempt)
+{
+	ClusterCtrcParticipantEntry participant;
+	ClusterCtrcReceipt receipt;
+	ClusterCtrcCleanerReadScopeV3 proof;
+	ClusterCtrcDurability durability = { 0 };
+	uint64 pi, ri, serial = 0;
+	RelFileLocator locator;
+
+	reset_fixture();
+	UT_ASSERT(seed_applied_read_scope(&participant, &receipt, &pi, &ri));
+	locator = (RelFileLocator){ receipt.target.spc_oid, receipt.target.db_oid,
+								receipt.target.rel_number };
+	UT_ASSERT(ctrc_cleaner_read_scope_begin(&participant, &receipt, pi, ri, &serial));
+	durability.highest_local_lsn = durability.local_flush_lsn = 100;
+	UT_ASSERT_EQ(cluster_ctrc_receipt_discharge_itl(&ctrc_participant_entries()[pi],
+													&ctrc_receipt_entries()[ri],
+													CTRC_ITL_TERMINAL_INDEPENDENT, &durability),
+				 CLUSTER_CTRC_DISCHARGE_CLEANED);
+	UT_ASSERT_EQ(ctrc_receipt_entries()[ri].state, CTRC_RECEIPT_CLEANED);
+	UT_ASSERT(cluster_ctrc_cleaner_read_scope_snapshot_v3(locator, MAIN_FORKNUM, 44, &proof));
+	UT_ASSERT_EQ(read_scope_entered, 1);
+	UT_ASSERT_EQ(read_scope_left, 0);
+	UT_ASSERT(ctrc_cleaner_read_scope_end(serial));
+	UT_ASSERT_EQ(read_scope_left, 1);
+	UT_ASSERT(!cluster_ctrc_cleaner_read_scope_current_v3(&proof, locator, MAIN_FORKNUM, 44));
+	UT_ASSERT(!ctrc_cleaner_read_scope_begin(&participant, &receipt, pi, ri, &serial));
+}
+
+static unsigned read_driver_mode, read_driver_calls;
+
+static bool
+read_driver_physical(const ClusterCtrcParticipantEntry *participant pg_attribute_unused(),
+					 const ClusterCtrcReceipt *receipt, uint64 pi pg_attribute_unused(),
+					 uint64 ri pg_attribute_unused())
+{
+	ClusterCtrcCleanerReadScopeV3 proof;
+	RelFileLocator locator
+		= { receipt->target.spc_oid, receipt->target.db_oid, receipt->target.rel_number };
+
+	read_driver_calls++;
+	UT_ASSERT_EQ(read_scope_entered, 1);
+	UT_ASSERT(cluster_ctrc_cleaner_read_scope_snapshot_v3(locator, receipt->target.fork_number,
+														  receipt->target.block_number, &proof));
+	if (read_driver_mode == 2)
+		pg_re_throw();
+	return read_driver_mode == 1;
+}
+
+#define ctrc_cleaner_clean_next_receipt read_driver_next
+#define ctrc_cleaner_clean_itl_receipt read_driver_physical
+#define ctrc_cleaner_clean_current_mx_receipt read_driver_physical
+#include "test_cluster_ctrc_read_scope.inc"
+#undef ctrc_cleaner_clean_next_receipt
+#undef ctrc_cleaner_clean_itl_receipt
+#undef ctrc_cleaner_clean_current_mx_receipt
+
+UT_TEST(test_original_cleaner_driver_expires_read_scope_on_return_error_and_refusal)
+{
+	for (unsigned mode = 0; mode < 4; mode++) {
+		ClusterCtrcParticipantEntry participant;
+		ClusterCtrcReceipt receipt;
+		uint64 pi, ri;
+		volatile bool caught = false;
+		volatile bool result = false;
+
+		reset_fixture();
+		UT_ASSERT(seed_applied_read_scope(&participant, &receipt, &pi, &ri));
+		read_driver_mode = mode;
+		read_driver_calls = 0;
+		read_scope_enter_refused = mode == 3;
+		PG_TRY();
+		{
+			result = read_driver_next();
+		}
+		PG_CATCH();
+		{
+			caught = true;
+		}
+		PG_END_TRY();
+		UT_ASSERT_EQ(caught, mode == 2);
+		UT_ASSERT_EQ(result, mode == 1);
+		UT_ASSERT_EQ(read_driver_calls, mode == 3 ? 0 : 1);
+		UT_ASSERT_EQ(read_scope_entered, mode == 3 ? 0 : 1);
+		UT_ASSERT_EQ(read_scope_left, read_scope_entered);
+		UT_ASSERT(!CtrcReadScope.active);
+		UT_ASSERT_EQ(ctrc_receipt_entries()[ri].state, CTRC_RECEIPT_APPLIED);
+		UT_ASSERT_EQ(held_count, 0);
+	}
+}
+
+static bool
+seed_cancelled_origin_ack(ClusterCtrcOriginEntry *origin, ClusterCtrcParticipantEntry *snapshot,
+						  ClusterCtrcReceipt *receipt, ClusterCtrcLocalReleaseAckV1 *ack,
+						  uint64 *participant_index, uint64 *receipt_index)
+{
 	ClusterCtrcReceiptHandle handle;
 	ClusterCtrcParticipantEntry *participant;
 	ClusterCtrcDurability durability = { 0 };
@@ -882,6 +1335,15 @@ seed_cancelled_ack_at(unsigned origin_index, ClusterCtrcParticipantEntry *snapsh
 	*receipt = ctrc_receipt_entries()[*receipt_index];
 	return cluster_ctrc_participant_ack_from_snapshot(snapshot, receipt, 1, &durability, ack)
 		   == CLUSTER_CTRC_ACK_RELEASED;
+}
+
+static bool
+seed_cancelled_ack_at(unsigned origin_index, ClusterCtrcParticipantEntry *snapshot,
+					  ClusterCtrcReceipt *receipt, ClusterCtrcLocalReleaseAckV1 *ack,
+					  uint64 *participant_index, uint64 *receipt_index)
+{
+	return seed_cancelled_origin_ack(seed_origin(origin_index, 1), snapshot, receipt, ack,
+									 participant_index, receipt_index);
 }
 
 static bool
@@ -1859,17 +2321,22 @@ UT_TEST(test_ack_batch_final_count_summary_and_identity_faults_are_isolated)
  * and finally cleanup. Only physical I/O/network leaves are fixture inputs. */
 static bool driver_other_progress;
 static bool driver_interrupt;
+static void (*driver_before_receipt)(void);
+static bool (*driver_publish)(const ClusterCtrcOriginCertificateSnapshot *);
+static void (*driver_send)(const ClusterCtrcCloseDispatch *, Size);
 
 static bool
 driver_no_receipt(void)
 {
+	if (driver_before_receipt != NULL)
+		driver_before_receipt();
 	return false;
 }
 
 static bool
-driver_no_certificate(const ClusterCtrcOriginCertificateSnapshot *snapshot pg_attribute_unused())
+driver_no_certificate(const ClusterCtrcOriginCertificateSnapshot *snapshot)
 {
-	return false;
+	return driver_publish != NULL && driver_publish(snapshot);
 }
 
 static bool
@@ -1884,6 +2351,8 @@ static void
 driver_dispatch_boundary(const ClusterCtrcCloseDispatch *dispatches pg_attribute_unused(),
 						 Size count pg_attribute_unused())
 {
+	if (driver_send != NULL)
+		driver_send(dispatches, count);
 	if (driver_other_progress)
 		cluster_ctrc_stat_bump(CTRC_STAT_SEMANTIC_PROGRESS);
 	if (driver_interrupt)
@@ -2454,7 +2923,7 @@ main(void)
 
 	if (!cluster_ctrc_capacity_compute(NBuffers, MaxBackends, 4, &capacity))
 		abort();
-	UT_PLAN(55);
+	UT_PLAN(63);
 	printf("# CTRC header_bytes=%zu total_bytes=%zu\n", sizeof(ClusterCtrcSharedHeader),
 		   capacity.total_bytes);
 	UT_RUN(test_new_seals_do_not_starve_old_pending);
@@ -2512,6 +2981,14 @@ main(void)
 	UT_RUN(test_normal_stop_cleaner_idle_is_local_ownership_not_progress);
 	UT_RUN(test_normal_stop_new_close_tombstone_is_not_retained_completion);
 	UT_RUN(test_normal_stop_close_validation_and_local_caller_are_not_service_admission);
+	UT_RUN(test_original_cleaner_scope_binds_one_receipt_and_its_space_read);
+	UT_RUN(test_cleaner_scope_rejects_wrong_owner_and_receipt_drift);
+	UT_RUN(test_cleaner_scope_current_is_local_and_expires_with_original_attempt);
+	UT_RUN(test_original_cleaner_driver_expires_read_scope_on_return_error_and_refusal);
+	UT_RUN(test_concurrent_original_discharge_does_not_end_running_cleaner_attempt);
+	UT_RUN(test_object_fence_refuses_new_receipt_without_publishing_participant);
+	UT_RUN(test_object_fence_retains_exact_duplicate_and_original_cancel);
+	UT_RUN(test_object_receipt_gate_does_not_change_private_or_other_tier);
 	free(CtrcShared);
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;

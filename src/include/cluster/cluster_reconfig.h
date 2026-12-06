@@ -105,7 +105,7 @@ typedef enum ClusterReplacementCommittedClosedPublishResultV1 {
 #include "cluster/cluster_write_fence.h"
 
 /* QVOTEC-only disk observation; memory, never a persistent authority.
- * sampled_at_us is the beginning of the scan, not the end of a slow I/O.
+ * sampled_at_us records CLOCK_MONOTONIC microseconds at scan start.
  * Author: SqlRush <sqlrush@gmail.com> */
 typedef struct ClusterFormationDiskSnapshot {
 	uint64 sampled_at_us;
@@ -373,7 +373,7 @@ typedef struct ClusterReconfigState {
 	 * convergence/commit deadline set when the gate closes (joiner self-tick).
 	 */
 	uint8 self_join_failed;
-	uint64 self_join_deadline_us;
+	pg_atomic_uint64 self_join_deadline_us; /* Startup may read while the reconfig lock is busy. */
 
 	/*
 	 * spec-5.15 D6 — online-join observability counters (lifetime; no lock,
@@ -531,13 +531,17 @@ typedef struct ClusterReconfigState {
 	ClusterFormationCommitMarker startup_formation;
 	ClusterFenceMarker startup_expected_fence;
 	uint64 startup_formation_incarnations[CLUSTER_MAX_NODES];
+
+	/* Same-boot INITIAL exit on every readable disk, with a readable majority.
+	 * A zero bit conveys no exit evidence. Published under observed_bootstrap_seq. */
+	pg_atomic_uint64 observed_alive_cleared[(CLUSTER_MAX_NODES + 63) / 64];
 } ClusterReconfigState;
 
 /* PGRAC: includes the observation sequence and exact startup cohort binding;
  * the allocator uses sizeof, and all processes require the same build.
  * Author: SqlRush <sqlrush@gmail.com> */
-StaticAssertDecl(sizeof(ClusterReconfigState) == 13936,
-				 "cluster reconfig state must remain exactly 13,936 bytes");
+StaticAssertDecl(sizeof(ClusterReconfigState) == 13952,
+				 "cluster reconfig state must remain exactly 13,952 bytes");
 
 
 /* ============================================================
@@ -570,6 +574,11 @@ extern void cluster_reconfig_get_last_event(ReconfigEvent *out);
 extern bool cluster_reconfig_has_pending_prebump_stage(void);
 extern bool cluster_reconfig_capture_formation_snapshot_v1(uint16 origin_thread,
 														   struct ClusterFormationSnapshotV1 *out);
+/* The Startup reader distinguishes only lock contention from a failed capture. */
+extern bool cluster_reconfig_try_startup_formation_v1(uint16 origin_thread,
+													  struct ClusterFormationSnapshotV1 *out,
+													  bool *busy);
+extern uint64 cluster_reconfig_self_join_deadline_us(void);
 
 
 /* Same-call serving observation, not a retained admission token. All outputs
@@ -762,7 +771,22 @@ extern bool cluster_reconfig_get_observed_fresh_alive(int32 node_id);
  */
 extern void cluster_reconfig_bootstrap_publish_begin(void);
 extern void cluster_reconfig_bootstrap_publish_in_quorum(bool in_quorum);
+extern void cluster_reconfig_publish_alive_cleared(const uint64 *cleared);
+extern uint64 cluster_reconfig_stop_observation_sequence(void);
+extern bool cluster_reconfig_observed_exit_matches(int32 node_id, uint64 incarnation,
+												   uint64 generation);
 extern void cluster_reconfig_bootstrap_publish_end(void);
+/* The poll owner can lose its clock before reading any new slot evidence. */
+static inline void
+cluster_reconfig_bootstrap_revoke(void)
+{
+	cluster_reconfig_bootstrap_publish_begin();
+	cluster_reconfig_bootstrap_publish_in_quorum(false);
+	for (int node = 0; node < CLUSTER_MAX_NODES; node++)
+		cluster_reconfig_record_observed_fresh_alive(node, false);
+	cluster_reconfig_bootstrap_publish_end();
+}
+
 extern bool cluster_reconfig_bootstrap_proof_node(int32 node_id, uint64 *out_incarnation);
 
 /*
@@ -822,16 +846,16 @@ extern ClusterJoinMarkerSubmitResult
 cluster_reconfig_submit_join_marker(int32 target_node, const ClusterJoinCommitMarker *m);
 extern bool cluster_reconfig_submit_join_marker_async(ClusterMarkerAsync *a, int32 target_node,
 													  const ClusterJoinCommitMarker *m,
-													  ClusterMarkerAsyncKind kind, TimestampTz now);
+													  ClusterMarkerAsyncKind kind, uint64 now);
 extern bool
 cluster_reconfig_submit_replacement_marker_v3_async(ClusterMarkerAsync *a, int32 target_node,
 													const ClusterReplacementCommitMarkerV3 *marker,
-													ClusterMarkerAsyncKind kind, TimestampTz now);
+													ClusterMarkerAsyncKind kind, uint64 now);
 extern bool cluster_reconfig_verify_replacement_committed_closed_async(ClusterMarkerAsync *a,
 																	   int32 target_node,
-																	   TimestampTz now);
+																	   uint64 now);
 extern ClusterMarkerPollResult cluster_reconfig_poll_join_marker_async(ClusterMarkerAsync *a,
-																	   TimestampTz now,
+																	   uint64 now,
 																	   uint32 *out_result,
 																	   uint64 *out_elapsed_us);
 extern bool

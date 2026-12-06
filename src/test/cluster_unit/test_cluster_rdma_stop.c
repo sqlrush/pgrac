@@ -86,6 +86,13 @@ cluster_ic_envelope_verify(const ClusterICEnvelope *env, const void *payload, ui
 }
 
 ClusterICDispatchResult
+cluster_ic_dispatch_data_envelope(const ClusterICEnvelope *env, const void *payload, int32 peer,
+								  ClusterICDataObservation *observation)
+{
+	return cluster_ic_dispatch_envelope(env, payload, peer);
+}
+
+ClusterICDispatchResult
 cluster_ic_dispatch_envelope(const ClusterICEnvelope *env, const void *payload, int32 peer)
 {
 	ClusterICDispatchResult result = dispatch_result;

@@ -40,6 +40,7 @@
 
 #include "cluster/cluster_shmem.h" /* cluster_shmem_register_region */
 #include "cluster/cluster_write_fence.h"
+#include "cluster/cluster_pcm_wakeup.h"
 
 /*
  * spec-2.4 D1 / Q1 修订:
@@ -167,6 +168,7 @@ cluster_epoch_advance_for_reconfig(uint64 *old_out, uint64 *new_out)
 	*old_out = old_val;
 	*new_out = old_val + 1;
 	cluster_write_fence_authority_cache_mutation_end(cache_mutation);
+	cluster_pcm_wake_gate_waiters();
 }
 
 /*
@@ -187,6 +189,7 @@ cluster_epoch_adopt_admitted(uint64 admitted_epoch)
 	uint64 old_val;
 	uint64 cache_mutation = 0;
 	bool mutation_started = false;
+	bool advanced = false;
 
 	if (cluster_epoch_state == NULL)
 		return;
@@ -200,12 +203,16 @@ cluster_epoch_adopt_admitted(uint64 admitted_epoch)
 			mutation_started = true;
 		}
 		if (pg_atomic_compare_exchange_u64(&cluster_epoch_state->current_epoch, &old_val,
-										   admitted_epoch))
+										   admitted_epoch)) {
+			advanced = true;
 			break;
+		}
 		/* CAS lost — re-read and retry */
 	}
 	if (mutation_started)
 		cluster_write_fence_authority_cache_mutation_end(cache_mutation);
+	if (advanced)
+		cluster_pcm_wake_gate_waiters();
 }
 
 /*
@@ -244,6 +251,7 @@ cluster_epoch_advance_for_reconfig_if_baseline(uint64 baseline, uint64 *new_out)
 	cluster_write_fence_authority_cache_mutation_end(cache_mutation);
 	if (advanced) {
 		*new_out = baseline + 1;
+		cluster_pcm_wake_gate_waiters();
 		return true;
 	}
 
@@ -308,6 +316,7 @@ cluster_epoch_observe_remote(uint64 remote_epoch)
 		if (pg_atomic_compare_exchange_u64(&cluster_epoch_state->current_epoch, &cur_val,
 										   remote_epoch)) {
 			cluster_write_fence_authority_cache_mutation_end(cache_mutation);
+			cluster_pcm_wake_gate_waiters();
 			return true;
 		}
 		/* CAS lost — re-read and retry */

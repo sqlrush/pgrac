@@ -42,6 +42,7 @@
 
 #include "cluster/cluster_ic_rdma.h"
 #include "cluster/cluster_clean_leave.h"
+#include "cluster/cluster_content_trace.h"
 #include "cluster/cluster_lmon.h"
 #include "cluster/cluster_epoch.h"
 #include "cluster/cluster_qvotec.h"
@@ -109,6 +110,17 @@ static int test_pcm_reclaim_ticks = 0;
 static ClusterCleanLeaveSharedState test_stop_region;
 static ClusterLeaveState *cl_state = &test_stop_region.leave;
 static ClusterNormalStopState *cl_normal_stop;
+static unsigned test_deadline_calls;
+static uint32 test_deadline_reason;
+
+/* Record the real failure hook; graph export has separate collector tests. */
+void
+cluster_content_trace_deadline_dump(uint32 reason)
+{
+	test_deadline_reason = reason;
+	test_deadline_calls++;
+}
+
 static uint32 cl_normal_stop_service_depth, cl_normal_stop_service_bit;
 AuxProcType MyAuxProcType = LmonProcess;
 sigjmp_buf *PG_exception_stack;
@@ -352,6 +364,7 @@ format_elog_string(const char *f pg_attribute_unused(), ...)
 static bool test_lwlock_conditional_result = true;
 static int test_lwlock_blocking_calls = 0;
 static int test_lwlock_conditional_calls = 0;
+static long ready_sleep_us;
 
 void
 LWLockInitialize(LWLock *lock pg_attribute_unused(), int tranche_id pg_attribute_unused())
@@ -1117,8 +1130,10 @@ ProcessInterrupts(void)
 {}
 
 void
-pg_usleep(long microsec pg_attribute_unused())
-{}
+pg_usleep(long microsec)
+{
+	ready_sleep_us += microsec;
+}
 
 /* Sprint B: Latch / WaitLatch / ResetLatch stubs (LmonMain runtime
  * is not invoked at unit-test level). */
@@ -1385,7 +1400,6 @@ UT_TEST(test_lmon_public_symbols_linkable)
 {
 	UT_ASSERT_NOT_NULL((void *)cluster_lmon_start);
 	UT_ASSERT_NOT_NULL((void *)cluster_lmon_wait_for_ready);
-	UT_ASSERT_NOT_NULL((void *)cluster_lmon_request_shutdown);
 	UT_ASSERT_NOT_NULL((void *)cluster_lmon_status);
 	UT_ASSERT_NOT_NULL((void *)cluster_lmon_status_to_string);
 	UT_ASSERT_NOT_NULL((void *)cluster_lmon_shmem_size);
@@ -2285,15 +2299,15 @@ UT_TEST(test_stop_suppression_reads_request_without_pm_lock_or_identity)
 	cl_normal_stop = &test_stop_region.normal_stop;
 	pg_atomic_init_u32(&cl_normal_stop->requested, 1);
 	test_lwlock_blocking_calls = test_lwlock_conditional_calls = 0;
-	test_lmon_state.reconfig_suppressed = false;
+	pg_atomic_write_u32(&test_lmon_state.reconfig_suppressed, 0);
 	MyProc = NULL;
 	UT_ASSERT(cluster_lmon_reconfig_suppressed());
 	UT_ASSERT_EQ(test_lwlock_blocking_calls, 0);
 	UT_ASSERT_EQ(test_lwlock_conditional_calls, 0);
-	UT_ASSERT(!test_lmon_state.reconfig_suppressed);
+	UT_ASSERT_EQ(pg_atomic_read_u32(&test_lmon_state.reconfig_suppressed), 0);
 	pg_atomic_write_u32(&cl_normal_stop->requested, 0);
 	UT_ASSERT(!cluster_lmon_reconfig_suppressed());
-	UT_ASSERT_EQ(test_lwlock_blocking_calls, 1); /* unchanged legacy getter */
+	UT_ASSERT_EQ(test_lwlock_blocking_calls, 0); /* both stop branches remain nonblocking */
 	cl_normal_stop = NULL;
 }
 
@@ -2512,10 +2526,51 @@ UT_TEST(test_normal_stop_control_diagnostic_does_not_change_ready)
 	cl_normal_stop = NULL; /* Do not leak this stop into later non-stop duties. */
 }
 
+/* PGRAC: neither a busy READY observation nor a stop intent queues the PM. */
+UT_TEST(test_postmaster_ready_busy_and_suppression_are_nonblocking)
+{
+	test_lmon_shmem_found = false;
+	cluster_lmon_shmem_init();
+	test_lmon_state.status = CLUSTER_LMON_READY;
+	IsUnderPostmaster = false;
+	test_lwlock_conditional_result = false;
+	test_lwlock_blocking_calls = 0;
+	ready_sleep_us = 0;
+	UT_ASSERT(!cluster_lmon_wait_for_ready(37));
+	UT_ASSERT_EQ(test_lwlock_blocking_calls, 0);
+	UT_ASSERT_EQ(ready_sleep_us, 37000);
+	cluster_lmon_suppress_reconfig();
+	UT_ASSERT(cluster_lmon_reconfig_suppressed());
+	UT_ASSERT_EQ(test_lwlock_blocking_calls, 0);
+	UT_ASSERT_EQ(test_lmon_state.status, CLUSTER_LMON_READY);
+	cluster_lmon_shmem_init(); /* Existing attach cannot clear the one-way intent. */
+	UT_ASSERT(cluster_lmon_reconfig_suppressed());
+	test_lwlock_conditional_result = true;
+	UT_ASSERT(cluster_lmon_wait_for_ready(37));
+	test_lmon_shmem_found = false;
+	cluster_lmon_shmem_init();
+}
+
+UT_TEST(test_stop_deadline_preserves_failure_and_exports_reason)
+{
+	memset(&test_stop_region, 0, sizeof(test_stop_region));
+	cl_normal_stop = &test_stop_region.normal_stop;
+	pg_atomic_init_u32(&cl_normal_stop->failure_reason, CLUSTER_NORMAL_STOP_FAILURE_NONE);
+	test_deadline_calls = test_deadline_reason = 0;
+	cluster_normal_stop_fail(CLUSTER_NORMAL_STOP_FAILURE_DEADLINE);
+	UT_ASSERT_EQ(cluster_normal_stop_failure(), CLUSTER_NORMAL_STOP_FAILURE_DEADLINE);
+	UT_ASSERT_EQ(test_deadline_calls, 1);
+	UT_ASSERT_EQ(test_deadline_reason, CLUSTER_NORMAL_STOP_FAILURE_DEADLINE);
+	cluster_normal_stop_fail(CLUSTER_NORMAL_STOP_FAILURE_MODULE);
+	UT_ASSERT_EQ(cluster_normal_stop_failure(), CLUSTER_NORMAL_STOP_FAILURE_DEADLINE);
+	UT_ASSERT_EQ(test_deadline_calls, 1);
+	cl_normal_stop = NULL;
+}
+
 int
 main(void)
 {
-	UT_PLAN(44);
+	UT_PLAN(46);
 	UT_RUN(test_lmon_status_enum_values_frozen);
 	UT_RUN(test_lmon_shared_state_size_under_4kb);
 	UT_RUN(test_lmon_status_to_string_lookup);
@@ -2560,6 +2615,8 @@ main(void)
 	UT_RUN(test_online_late_publication_keeps_existing_drain_schedule);
 	UT_RUN(test_stop_drains_dispatch_created_work_before_post_dispatch_idle);
 	UT_RUN(test_stop_control_debt_survives_until_service_completion);
+	UT_RUN(test_postmaster_ready_busy_and_suppression_are_nonblocking);
+	UT_RUN(test_stop_deadline_preserves_failure_and_exports_reason);
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;
 }

@@ -179,12 +179,24 @@ extern void cluster_conf_shmem_init(void);
 extern void cluster_conf_load(void);
 
 /*
- * Lookup helper: O(node_count) scan through ClusterConfShmem->nodes.
- * Returns NULL if node_id is not in the topology.  Future readers
- * (Interconnect / Heartbeat) will use this rather than re-implementing
- * the scan.
+ * Lookup helper: O(1) process-local index over the postmaster-static
+ * topology loaded into ClusterConfShmem.  A changed shmem pointer or
+ * declared node_count rebuilds the index; same-pointer/same-count mutation
+ * is outside the startup loader contract.  Returns NULL if node_id is not
+ * in the topology.  Readers (Interconnect / Heartbeat) use this rather than
+ * re-implementing a scan.
  */
 extern const ClusterNodeInfo *cluster_conf_lookup_node(int32 node_id);
+
+/* Owned diagnostic copy of an already-current index. Never initializes or
+ * rebuilds the process cache; an unprepared/stale index remains unknown. */
+typedef struct ClusterConfDeclaredNodes {
+	uint32 count;
+	int32 nodes[CLUSTER_MAX_NODES];
+	bool known;
+} ClusterConfDeclaredNodes;
+
+extern bool cluster_conf_declared_nodes_observe(ClusterConfDeclaredNodes *out);
 
 /* Returns ClusterConfShmem->node_count, with NULL safety. */
 extern int cluster_conf_node_count(void);

@@ -75,6 +75,9 @@ extern ClusterControlRootResult cluster_wal_inputs_cold_begin_v1(const uint8 sto
 extern ClusterControlRootResult cluster_wal_inputs_root_token_v1(ClusterWalInputsV1 *inputs,
 																 ClusterControlRootFileToken *out);
 extern ClusterControlRootResult cluster_wal_inputs_revalidate_v1(ClusterWalInputsV1 *inputs);
+/* Scheduling only. Inspect or consume a terminal cut/slot hint on a suspended scope. */
+extern ClusterControlRootResult cluster_wal_inputs_waiting_cut_v1(ClusterWalInputsV1 *inputs,
+																  bool consume);
 extern uint32 cluster_wal_inputs_count_v1(ClusterWalInputsV1 *inputs);
 extern const ClusterWalInputV1 *cluster_wal_inputs_at_v1(ClusterWalInputsV1 *inputs, uint32 index);
 

@@ -156,7 +156,7 @@ extern bool cluster_storage_quorum_decode_component(ClusterStorageQuorumView *ou
 													const uint32 map[CLUSTER_MAX_NODES]);
 extern void cluster_storage_quorum_attach(ClusterStorageQuorumState *state, bool initialize);
 extern uint64 cluster_storage_quorum_now_us(void);
-extern void cluster_storage_quorum_refresh(uint64 now_us, uint64 duration_us);
+extern bool cluster_storage_quorum_refresh(uint64 now_us, uint64 duration_us);
 extern bool cluster_storage_quorum_snapshot(ClusterStorageQuorumView *out);
 extern bool cluster_storage_quorum_allows_node(int node_id);
 extern bool cluster_storage_quorum_check_node(int node_id, ClusterStorageQuorumCheck *out);

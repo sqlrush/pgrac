@@ -19,6 +19,14 @@
  *
  *-------------------------------------------------------------------------
  */
+
+/*
+ * PGRAC MODIFICATIONS
+ * Modified by: SqlRush <sqlrush@gmail.com>
+ *
+ * Declare condition-variable wait outcomes and the predicate-aware
+ * sleep interface.
+ */
 #ifndef CONDITION_VARIABLE_H
 #define CONDITION_VARIABLE_H
 
@@ -56,6 +64,16 @@ extern void ConditionVariableInit(ConditionVariable *cv);
 extern void ConditionVariableSleep(ConditionVariable *cv, uint32 wait_event_info);
 extern bool ConditionVariableTimedSleep(ConditionVariable *cv, long timeout,
 										uint32 wait_event_info);
+typedef enum ConditionVariableWaitResult
+{
+	CV_WAIT_SIGNALED,
+	CV_WAIT_TIMED_OUT,
+	CV_WAIT_STOPPED
+} ConditionVariableWaitResult;
+
+/* stop_wait may request a predicate recheck on a plain latch wake. */
+extern ConditionVariableWaitResult ConditionVariableTimedSleepWithCheck(ConditionVariable *cv,
+			long timeout, uint32 wait_event_info, bool (*stop_wait)(void *), void *arg);
 extern bool ConditionVariableCancelSleep(void);
 
 /*

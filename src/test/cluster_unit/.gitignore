@@ -7,3 +7,6 @@ test_cluster_*
 test_pgrac_*
 !test_pgrac_*.c
 !test_pgrac_*.h
+/test_pi_cell_holder
+/test_pi_cell_holder_fixture.inc
+/test_pi_cell_holder_fixture.inc.tmp

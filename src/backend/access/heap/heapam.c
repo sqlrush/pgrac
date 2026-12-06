@@ -35,6 +35,7 @@
  *   Record bounded metadata for shared MVCC selection misses.
  *   Keep cluster-only VM acquisition plans out of non-cluster builds.
  *   Bind inplace WAL private images and visible pages to one exact version.
+ *   Reject unsupported shared-heap subtransactions before creating receipts.
  */
 #include "postgres.h"
 
@@ -59,6 +60,7 @@
 #include "access/xloginsert.h"
 #include "access/xlogutils.h"
 #include "catalog/catalog.h"
+#include "catalog/pg_control.h"
 #include "catalog/pg_database.h"
 #include "catalog/pg_database_d.h"
 #include "catalog/pg_replication_origin.h"
@@ -108,6 +110,7 @@
 #include "cluster/cluster_writer_chain.h" /* spec-7.1a D0 terminal-writer chaining */
 #include "cluster/cluster_xid_stripe.h" /* spec-7.1a D5 foreign-class chain floor */
 #include "cluster/cluster_xnode_profile.h" /* diagnostic wait phase trace */
+#include "cluster/cluster_native_itl_trace.h"
 #include "cluster/cluster_itl_touch.h"	/* xact-local touch list */
 #include "cluster/cluster_scn.h"		/* cluster_scn_advance / SCN */
 #include "cluster/cluster_space_storage.h" /* PGRAC: native page-version WAL */
@@ -136,12 +139,9 @@ static inline bool
 cluster_itl_write_path_enabled(Relation relation)
 {
 	/*
-	 * spec-3.4a activated top-level shared-buffer heap writes; spec-3.5
-	 * (Q4=A) removes the subxact barrier (former
-	 * GetCurrentTransactionNestLevel() <= 1 gate).  Subxact DML now
-	 * exercises the same ITL/TT cluster path as top-level DML;  SUBTRANS
-	 * cross-node visibility (spec-3.5 D7/D8) propagates child SUBCOMMITTED
-	 * + parent_key chain to peers.
+	 * PGRAC: routing describes storage, not transaction eligibility.  A
+	 * subtransaction must ERROR at the mutation entry, never return false
+	 * here and silently mutate shared pages through the native path.
 	 *
 	 * spec-3.4b D9: tighten the node_id range from `>= 0` to the explicit
 	 * valid window [0, SCN_MAX_VALID_NODE_ID].  Multi-instance allocator
@@ -165,6 +165,34 @@ cluster_itl_write_path_enabled(Relation relation)
 	return cluster_heap_itl_relation_route(
 		cluster_storage_mode_enabled(), RelationUsesLocalBuffers(relation),
 		cluster_shared_catalog, relation->rd_locator.relNumber);
+}
+
+/* PGRAC: reject before canonical, undo or CTRC preparation.  A row-lock
+ * operation can enter a subtransaction before it has an assigned child XID. */
+static void
+cluster_heap_itl_require_supported_xact(Relation relation, const char *operation)
+{
+	TransactionId current_xid;
+
+	if (!cluster_itl_write_path_enabled(relation))
+		return;
+	if (IsSubTransaction())
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("shared-heap %s on relation \"%s\" does not support subtransactions",
+						operation, RelationGetRelationName(relation)),
+				 errdetail("PGRAC_FAMILY=HEAP_ITL "
+						   "PGRAC_REASON=SHARED_ITL_SUBTRANSACTION_UNSUPPORTED PGRAC_NODE=%d",
+						   cluster_node_id),
+				 errhint("Execute this operation in a top-level transaction. "
+						 "SAVEPOINT, PL/pgSQL EXCEPTION blocks, psql ON_ERROR_ROLLBACK "
+						 "and driver autosave create subtransactions.")));
+	current_xid = GetCurrentTransactionIdIfAny();
+	if (TransactionIdIsValid(current_xid)
+		&& !TransactionIdEquals(current_xid, GetTopTransactionIdIfAny()))
+		ereport(ERROR,
+				(errcode(ERRCODE_INTERNAL_ERROR),
+				 errmsg("shared-heap top-level transaction identity mismatch")));
 }
 
 typedef struct ClusterHeapItlTerminalCensus
@@ -614,7 +642,8 @@ typedef enum ClusterHeapPreparedUndoResult
 	CLUSTER_HEAP_PREPARED_UNDO_READY = 0,
 	CLUSTER_HEAP_PREPARED_UNDO_APPLIED = CLUSTER_HEAP_PREPARED_UNDO_READY,
 	CLUSTER_HEAP_PREPARED_UNDO_RETRY_REQUIRED,
-	CLUSTER_HEAP_PREPARED_UNDO_REFUSED
+	CLUSTER_HEAP_PREPARED_UNDO_REFUSED,
+	CLUSTER_HEAP_PREPARED_UNDO_WOULD_BLOCK
 } ClusterHeapPreparedUndoResult;
 
 typedef struct ClusterHeapPreparedUndoTargetPlan
@@ -707,9 +736,13 @@ static bool
 cluster_heap_itl_alloc_once(Buffer buffer, TransactionId xid,
 							bool lock_only, uint8 *slot_index_out)
 {
-	return lock_only
+	bool selected = lock_only
 		? cluster_itl_alloc_or_reuse_lock_slot(buffer, xid, slot_index_out)
 			: cluster_itl_alloc_or_reuse_slot(buffer, xid, slot_index_out);
+	if (unlikely(cluster_trace_tx_identity))
+		cluster_native_itl_trace_selected(buffer, xid,
+			selected ? *slot_index_out : UINT8_MAX, selected);
+	return selected;
 }
 
 
@@ -1196,11 +1229,18 @@ cluster_heap_itl_census_page_revalidated(
 		GetBufferDescriptor(buffer - 1), &live_pcm);
 	if (!PageHasItl(page)
 		|| snapshot_result != CLUSTER_PCM_OWN_OK
-		|| !cluster_heap_itl_terminal_census_pcm_authority(&live_pcm))
+		/* Ordinary lock admission has completed. A drain published since
+		 * then must yield to this content holder until it unlocks. */
+		|| (!cluster_heap_itl_terminal_census_pcm_authority(&live_pcm)
+			&& !cluster_heap_itl_terminal_census_pcm_retry_required(&live_pcm))
+		|| !BufferTagsEqual(&live_pcm.tag, &census->pcm.tag)
+		|| !LWLockHeldByMeInMode(BufferDescriptorGetContentLock(GetBufferDescriptor(buffer - 1)),
+								 LW_EXCLUSIVE)
+		|| (live_pcm.pcm_state == PCM_STATE_X
+			&& !cluster_bufmgr_pcm_x_content_holder_write_permitted(GetBufferDescriptor(buffer - 1))))
 		return false;
 	*current_page_authorized = live_pcm.pcm_state == (uint8) PCM_STATE_X;
-	return BufferTagsEqual(&live_pcm.tag, &census->pcm.tag)
-		&& live_pcm.generation == census->pcm.generation
+	return live_pcm.generation == census->pcm.generation
 		&& live_pcm.reservation_token == census->pcm.reservation_token
 		&& live_pcm.resource_x_activation_generation
 			   == census->pcm.resource_x_activation_generation
@@ -1224,7 +1264,10 @@ cluster_heap_itl_census_validate_terminal(
 	uint8 terminal_flags;
 
 	Assert(terminal_flags_out != NULL);
-	if (memcmp(slot, captured, sizeof(*slot)) != 0
+	if (resolution->outcome != census->outcomes[slot_index]
+		|| resolution->locator_echo.tt_wrap == TT_WRAP_INVALID
+		|| !cluster_tx_outcome_proof_is_valid(resolution->outcome, resolution->proof_kind)
+		|| memcmp(slot, captured, sizeof(*slot)) != 0
 		|| !cluster_tx_locator_from_itl_terminal_census(
 			page, slot_index, &live_locator, &reason)
 		|| memcmp(&live_locator, &census->locators[slot_index],
@@ -1332,12 +1375,14 @@ cluster_heap_itl_resolve_terminal_census(ClusterHeapItlTerminalCensus *census)
 
 static ClusterHeapItlTerminalBatchApplyResult
 cluster_heap_itl_apply_terminal_census(
-	Buffer buffer, const ClusterHeapItlTerminalCensus *census)
+	Buffer buffer, const ClusterHeapItlTerminalCensus *census, TransactionId xid, bool pinned_same_page)
 {
 	ClusterHeapItlTerminalBatchApplyResult result = {
 		CLUSTER_HEAP_ITL_BATCH_REFUSED, 0, 0};
 	bool current_page_authorized = false;
 	bool tuple_refs_changed = false;
+	bool same_plan;
+	uint8 eligible = census->terminal_mask;
 	uint8 terminal_flags[CLUSTER_ITL_INITRANS_DEFAULT] = {0};
 	RfPageProducerBatchV1 hint_batch;
 	ClusterSpaceHintResult hint_result = CLUSTER_SPACE_HINT_NATIVE;
@@ -1350,21 +1395,29 @@ cluster_heap_itl_apply_terminal_census(
 		|| census->terminal_count
 			   != cluster_heap_itl_slot_mask_count(census->terminal_mask))
 		return result;
-	if (!cluster_heap_itl_census_page_revalidated(
-			buffer, census, &current_page_authorized))
-	{
-		if (current_page_authorized)
-			result.kind = CLUSTER_HEAP_ITL_BATCH_STALE_CURRENT_X;
-		return result;
+	/* A continuously pinned page can return with a fresh native X. Its
+	 * caller must requalify the old tuple plan, but an identical slot still
+	 * names the same transaction and undo history under the newly held X. */
+	same_plan = cluster_heap_itl_census_page_revalidated(buffer, census, &current_page_authorized);
+	if (!same_plan) {
+		if (!current_page_authorized)
+			return result;
+		result.kind = CLUSTER_HEAP_ITL_BATCH_STALE_CURRENT_X;
+		if (!pinned_same_page)
+			return result;
 	}
-	if (census->terminal_mask == 0)
-	{
-		result.kind = CLUSTER_HEAP_ITL_BATCH_EXACT_NO_TERMINAL;
+	for (i = 0; i < CLUSTER_ITL_INITRANS_DEFAULT; i++)
+		if ((eligible & CLUSTER_HEAP_ITL_SLOT_BIT(i)) &&
+			(census->slots[i].xid == xid || TransactionIdIsCurrentTransactionId(census->slots[i].xid)))
+			eligible &= ~CLUSTER_HEAP_ITL_SLOT_BIT(i);
+	if (eligible == 0) {
+		if (same_plan)
+			result.kind = CLUSTER_HEAP_ITL_BATCH_EXACT_NO_TERMINAL;
 		return result;
 	}
 	for (i = 0; i < CLUSTER_ITL_INITRANS_DEFAULT; i++)
 	{
-		if ((census->terminal_mask & CLUSTER_HEAP_ITL_SLOT_BIT(i)) != 0
+		if ((eligible & CLUSTER_HEAP_ITL_SLOT_BIT(i)) != 0
 			&& !cluster_heap_itl_census_validate_terminal(
 				buffer, i, census, &terminal_flags[i]))
 		{
@@ -1381,11 +1434,13 @@ cluster_heap_itl_apply_terminal_census(
 		if (hint_result == CLUSTER_SPACE_HINT_SKIPPED)
 			return result;
 	}
+	if (hint_result == CLUSTER_SPACE_HINT_NATIVE)
+		START_CRIT_SECTION();
 	for (i = 0; i < CLUSTER_ITL_INITRANS_DEFAULT; i++)
 	{
 		ClusterItlSlotData *slot;
 
-		if ((census->terminal_mask & CLUSTER_HEAP_ITL_SLOT_BIT(i)) == 0)
+		if ((eligible & CLUSTER_HEAP_ITL_SLOT_BIT(i)) == 0)
 			continue;
 		slot = &ClusterPageGetItlSlots(BufferGetPage(buffer))[i];
 		slot->commit_scn = census->outcomes[i] == CLUSTER_TX_COMMITTED
@@ -1398,13 +1453,22 @@ cluster_heap_itl_apply_terminal_census(
 		result.stamped_count++;
 	}
 	Assert(result.stamped_count > 0);
-	Assert(result.stamped_count == census->terminal_count);
-	if (hint_result == CLUSTER_SPACE_HINT_VERSIONED)
-		cluster_space_hint_finish(buffer, true, &hint_batch);
-	else
-		MarkBufferDirtyHint(buffer, true);
-	/* Even our own hint cleanup can invalidate the DML owner's tuple plan. */
-	result.kind = tuple_refs_changed ? CLUSTER_HEAP_ITL_BATCH_STALE_CURRENT_X
+	Assert(result.stamped_mask == eligible);
+	MarkBufferDirty(buffer);
+	if (hint_result == CLUSTER_SPACE_HINT_VERSIONED) {
+		XLogRecPtr lsn;
+
+		XLogBeginInsert();
+		XLogRegisterBuffer(0, buffer, REGBUF_FORCE_IMAGE | REGBUF_STANDARD);
+		if (!rf_page_producer_register_wal_v1(&hint_batch))
+			elog(PANIC, "cannot register ITL terminal page version");
+		lsn = XLogInsert(RM_XLOG_ID, XLOG_FPI);
+		PageSetLSN(BufferGetPage(buffer), lsn);
+	} else if (BufferIsPermanent(buffer))
+		log_newpage_buffer(buffer, true);
+	END_CRIT_SECTION();
+	/* Clearing lock-only tuple references also requires fresh DML qualification. */
+	result.kind = !same_plan || tuple_refs_changed ? CLUSTER_HEAP_ITL_BATCH_STALE_CURRENT_X
 									 : CLUSTER_HEAP_ITL_BATCH_EXACT_STAMPED;
 	return result;
 }
@@ -1457,13 +1521,11 @@ cluster_heap_itl_unwind_pair_for_terminal_census(
 }
 
 static ClusterHeapItlCapacityResult
-cluster_heap_itl_ensure_capacity_with_terminal_census(Buffer buffer, TransactionId xid,
-													  bool lock_only)
+cluster_heap_itl_check_capacity(Buffer buffer, TransactionId xid, bool lock_only,
+								ClusterHeapItlRetryReason *retry_reason)
 {
 	ClusterHeapItlTerminalCensus census;
 	volatile ClusterHeapItlCapacityResult result = CLUSTER_HEAP_ITL_CAPACITY_EXHAUSTED_OR_REFUSED;
-	volatile bool recycle_guard_armed = false;
-	volatile bool recycle_guard_unlocked = false;
 	ClusterHeapItlCensusCaptureResult capture_result;
 
 	Assert(BufferIsValid(buffer));
@@ -1474,49 +1536,20 @@ cluster_heap_itl_ensure_capacity_with_terminal_census(Buffer buffer, Transaction
 		return CLUSTER_HEAP_ITL_CAPACITY_EXHAUSTED_OR_REFUSED;
 	capture_result = cluster_heap_itl_capture_terminal_census(buffer, &census);
 	if (capture_result != CLUSTER_HEAP_ITL_CENSUS_CAPTURED) {
+		*retry_reason = HEAP_ITL_RETRY_PCM_REVOKING;
 		cluster_heap_itl_finish_terminal_census(&census);
 		return capture_result == CLUSTER_HEAP_ITL_CENSUS_CAPTURE_RETRY_REQUALIFY
 				   ? CLUSTER_HEAP_ITL_CAPACITY_RETRY_REQUALIFY
 				   : CLUSTER_HEAP_ITL_CAPACITY_EXHAUSTED_OR_REFUSED;
 	}
-	if (census.pcm.pcm_state == (uint8)PCM_STATE_X) {
-		ClusterBufmgrItlRecycleGuardResult arm_result;
-
-		arm_result = cluster_bufmgr_itl_recycle_guard_arm(buffer, &census.pcm);
-		if (arm_result != CLUSTER_BUFMGR_ITL_RECYCLE_ARMED) {
-			cluster_heap_itl_finish_terminal_census(&census);
-			return arm_result == CLUSTER_BUFMGR_ITL_RECYCLE_RETRY_REQUALIFY
-					   ? CLUSTER_HEAP_ITL_CAPACITY_RETRY_REQUALIFY
-					   : CLUSTER_HEAP_ITL_CAPACITY_EXHAUSTED_OR_REFUSED;
-		}
-		recycle_guard_armed = true;
-	}
-
 	PG_TRY();
 	{
 		ClusterHeapItlTerminalBatchApplyResult apply_result;
 
-		if (recycle_guard_armed) {
-			cluster_bufmgr_itl_recycle_guard_unlock(buffer);
-			recycle_guard_unlocked = true;
-		} else
-			LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
+		LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
 		cluster_heap_itl_resolve_terminal_census(&census);
-		if (recycle_guard_armed) {
-			if (!cluster_bufmgr_itl_recycle_guard_relock(buffer))
-				ereport(ERROR,
-						(errcode(ERRCODE_OBJECT_IN_USE),
-						 errmsg("Resource-X ITL recycle guard could not reacquire exact "
-								"content authority"),
-						 errdetail("PGRAC_FAMILY=RESOURCE_X PGRAC_REASON=CALLER_CAUSE_UNPROVEN "
-								   "PGRAC_NODE=%d PGRAC_ATTEMPT=0 ",
-								   cluster_node_id)));
-			recycle_guard_unlocked = false;
-			recycle_guard_armed = false;
-		} else
-			LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
-
-		apply_result = cluster_heap_itl_apply_terminal_census(buffer, &census);
+		LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
+		apply_result = cluster_heap_itl_apply_terminal_census(buffer, &census, xid, true);
 		if (apply_result.kind == CLUSTER_HEAP_ITL_BATCH_EXACT_STAMPED)
 			result = cluster_itl_has_allocatable_slot(buffer, xid, lock_only)
 						 ? CLUSTER_HEAP_ITL_CAPACITY_READY
@@ -1526,19 +1559,28 @@ cluster_heap_itl_ensure_capacity_with_terminal_census(Buffer buffer, Transaction
 				 * tuple/page plan.  Only its existing DML owner may restart
 				 * after this unlocked interval; do not refresh just the ITL
 				 * census underneath that stale plan. */
+			*retry_reason = HEAP_ITL_RETRY_CENSUS_IDENTITY;
 			result = CLUSTER_HEAP_ITL_CAPACITY_RETRY_REQUALIFY;
 		}
 	}
 	PG_FINALLY();
 	{
-		if (recycle_guard_armed && recycle_guard_unlocked)
-			cluster_bufmgr_itl_recycle_guard_cancel(buffer);
 		cluster_heap_itl_finish_terminal_census(&census);
 		memset(&census, 0, sizeof(census));
 	}
 	PG_END_TRY();
 	return result;
 }
+
+#ifdef USE_CLUSTER_UNIT
+static ClusterHeapItlCapacityResult
+cluster_heap_itl_ensure_capacity_with_terminal_census(Buffer buffer, TransactionId xid, bool lock_only)
+{
+	ClusterHeapItlRetryReason reason = HEAP_ITL_RETRY_NONE;
+
+	return cluster_heap_itl_check_capacity(buffer, xid, lock_only, &reason);
+}
+#endif
 
 static int
 cluster_heap_itl_remaining_wait_ms(uint64 *deadline_us, uint64 now_us, int budget_ms)
@@ -1610,6 +1652,92 @@ cluster_heap_itl_capacity_diagnostic(const ClusterHeapItlTerminalCensus *census,
 	}
 }
 
+#define HEAP_ITL_MAX_IDENTICAL_RETRIES 3
+
+static const char *const cluster_heap_itl_retry_names[] = {
+	[HEAP_ITL_RETRY_NONE] = "none",
+	[HEAP_ITL_RETRY_CENSUS_IDENTITY] = "census_identity",
+	[HEAP_ITL_RETRY_PCM_REVOKING] = "pcm_revoking",
+	[HEAP_ITL_RETRY_CAPACITY_FULL] = "capacity_full",
+	[HEAP_ITL_RETRY_DML_IDENTITY] = "dml_identity",
+	[HEAP_ITL_RETRY_RECEIPT_RECHECK] = "receipt_recheck",
+	[HEAP_ITL_RETRY_PENDING_IDENTITY] = "pending_identity",
+	[HEAP_ITL_RETRY_PREPARE_PENDING] = "prepare_pending",
+	[HEAP_ITL_RETRY_PREPARED_IDENTITY] = "prepared_identity",
+};
+
+static void
+cluster_heap_itl_record_retry(ClusterHeapItlRetry *retry, ClusterHeapItlRetryReason reason, Buffer buffer,
+							 const ClusterUndoRecordPrepareReceipt *receipt, bool lock_only)
+{
+	ClusterHeapItlRetryKey key;
+	ClusterPcmOwnSnapshot pcm;
+	Page page = BufferGetPage(buffer);
+
+	if (cluster_bufmgr_pcm_own_snapshot(GetBufferDescriptor(buffer - 1), &pcm) != CLUSTER_PCM_OWN_OK
+		|| !PageHasItl(page))
+		ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						errmsg("lost page identity before ITL retry")));
+	MemSet(&key, 0, sizeof(key));
+	key.tag = pcm.tag;
+	key.generation = pcm.generation;
+	key.token = pcm.reservation_token;
+	key.activation = pcm.resource_x_activation_generation;
+	key.writer_token = pcm.writer_activation_token;
+	key.pcm_state = pcm.pcm_state;
+	key.flags = pcm.flags;
+	if (reason == HEAP_ITL_RETRY_RECEIPT_RECHECK)
+		key.receipt_sequence = receipt->reservation_sequence;
+	key.pending = receipt->ctrc_pending_mask;
+	key.prepared = receipt->ctrc_prepared_mask;
+	key.applied = receipt->ctrc_applied_mask;
+	for (int i = 0; i < CLUSTER_ITL_INITRANS_DEFAULT; i++) {
+		const ClusterItlSlotData *slot = &ClusterPageGetItlSlots(page)[i];
+
+		key.slots[i].xid = slot->xid;
+		key.slots[i].wrap = slot->wrap;
+		key.slots[i].uba = slot->undo_segment_head;
+		key.slots[i].flags = slot->flags;
+	}
+	retry->total++;
+	if (retry->reason == reason &&
+		memcmp(&key, &retry->key, sizeof(key)) == 0)
+		retry->same++;
+	else
+		retry->same = 1;
+	memcpy(&retry->key, &key, sizeof(key));
+	retry->reason = reason;
+	if (retry->same == HEAP_ITL_MAX_IDENTICAL_RETRIES + 1 || (cluster_trace_tx_identity &&
+		(retry->same == 1 || (retry->same & (retry->same - 1)) == 0))) {
+		/* Index, xid, wrap, state and two 64-bit UBA words fit in 80 bytes. */
+		char slots[CLUSTER_ITL_INITRANS_DEFAULT * 80 + 1];
+		size_t used = 0;
+
+		for (int i = 0; i < CLUSTER_ITL_INITRANS_DEFAULT; i++)
+			used += snprintf(slots + used, sizeof(slots) - used,
+							 " %d/%u/%u/%u/" UINT64_FORMAT "/" UINT64_FORMAT, i, key.slots[i].xid,
+							 key.slots[i].wrap, key.slots[i].flags, key.slots[i].uba.raw[0],
+							 key.slots[i].uba.raw[1]);
+		ereport(LOG, (errmsg("heap ITL retry"),
+					  errdetail("site=%s reason=%s total=" UINT64_FORMAT " same=%u block=%u "
+								"generation=" UINT64_FORMAT " token=" UINT64_FORMAT
+								" flags=%u receipt=%u/%u/%u slots=%s",
+								lock_only ? "tuple_lock" : "update", cluster_heap_itl_retry_names[reason], retry->total,
+								retry->same, key.tag.blockNum, key.generation, key.token, key.flags,
+								key.pending, key.prepared, key.applied, slots)));
+	}
+}
+
+/* A signaled holder still has to fit in the original operation budget. */
+static ClusterTxwResult
+cluster_heap_itl_holder_wait_result(ResourceXApplyResult owner, uint64 *deadline_us)
+{
+	if (owner == RESOURCE_X_APPLY_LOCAL_WAIT ||
+		cluster_heap_itl_remaining_wait_ms(deadline_us, cluster_heap_itl_now_us(), 0) == 0)
+		return CLUSTER_TXW_TIMEOUT;
+	return owner == RESOURCE_X_APPLY_REOBSERVE ? CLUSTER_TXW_RETRY : CLUSTER_TXW_UNPROVABLE;
+}
+
 /* Called after ordinary allocation and terminal census failed.
  * Recapture under the current page bracket: the preceding census may have
  * unlocked/relocked it.  This capture is never stamped or recycled.  All
@@ -1617,10 +1745,11 @@ cluster_heap_itl_capacity_diagnostic(const ClusterHeapItlTerminalCensus *census,
  * or waiting, and the caller must restart page/tuple qualification afterwards.
  * There is deliberately no new wait protocol, retry loop or receipt cancel. */
 static ClusterTxwResult
-cluster_heap_itl_wait_capacity_after_census(Buffer old_buffer, Buffer new_buffer,
+cluster_heap_itl_wait_capacity(Buffer old_buffer, Buffer new_buffer,
 											Buffer full_buffer, TransactionId xid,
 											bool lock_only,
-											uint64 *deadline_us, const char **diagnostic_reason)
+											uint64 *deadline_us, const char **diagnostic_reason,
+											ClusterHeapItlRetry *retry)
 {
 	ClusterHeapItlTerminalCensus census;
 	ClusterHeapItlCensusCaptureResult capture_result;
@@ -1629,8 +1758,9 @@ cluster_heap_itl_wait_capacity_after_census(Buffer old_buffer, Buffer new_buffer
 	ClusterTxwResult result = CLUSTER_TXW_UNPROVABLE;
 	bool fresh_capacity = false;
 	volatile bool terminal = false;
-	volatile bool active = false;
+	volatile unsigned active_slots = 0;
 	volatile bool unprovable = false;
+	volatile bool census_current = false;
 	uint8 i;
 	int remaining_ms;
 	uint64 wait_deadline;
@@ -1649,8 +1779,7 @@ cluster_heap_itl_wait_capacity_after_census(Buffer old_buffer, Buffer new_buffer
 	 * content authority is still held; this check never allocates or stamps. */
 	if (capture_result == CLUSTER_HEAP_ITL_CENSUS_CAPTURED)
 		fresh_capacity = cluster_itl_has_allocatable_slot(full_buffer, xid, lock_only);
-	/* No recycle guard is armed by this path; its capture requires flags=0.
-	 * The earlier terminal-census owner has already finished/cancelled. */
+	/* Resolve blockers and register the transaction wait outside both content locks. */
 	if (new_buffer != old_buffer)
 		LockBuffer(new_buffer, BUFFER_LOCK_UNLOCK);
 	LockBuffer(old_buffer, BUFFER_LOCK_UNLOCK);
@@ -1677,6 +1806,18 @@ cluster_heap_itl_wait_capacity_after_census(Buffer old_buffer, Buffer new_buffer
 		*diagnostic_reason = "ITL_CAPACITY_WAIT_EXPIRED";
 		return CLUSTER_TXW_TIMEOUT;
 	}
+	if (retry && capture_result == CLUSTER_HEAP_ITL_CENSUS_CAPTURE_RETRY_REQUALIFY) {
+		ResourceXApplyResult owner;
+
+		cluster_heap_itl_finish_terminal_census(&census);
+		*diagnostic_reason = "ITL_REVOKING_HOLDER";
+		if (cluster_heap_itl_remaining_wait_ms(deadline_us, cluster_heap_itl_now_us(),
+											  cluster_ges_request_timeout_ms) == 0)
+			return CLUSTER_TXW_TIMEOUT;
+		owner = cluster_bufmgr_pcm_wait_native_change(GetBufferDescriptor(full_buffer - 1),
+													  &census.pcm, *deadline_us);
+		return cluster_heap_itl_holder_wait_result(owner, deadline_us);
+	}
 	if (capture_result != CLUSTER_HEAP_ITL_CENSUS_CAPTURED) {
 		cluster_heap_itl_finish_terminal_census(&census);
 		if (capture_result == CLUSTER_HEAP_ITL_CENSUS_CAPTURE_RETRY_REQUALIFY) {
@@ -1688,7 +1829,7 @@ cluster_heap_itl_wait_capacity_after_census(Buffer old_buffer, Buffer new_buffer
 		cluster_heap_itl_capacity_diagnostic(&census, capture_result, "CAPTURE");
 		return CLUSTER_TXW_UNPROVABLE;
 	}
-	if (fresh_capacity) {
+	if (fresh_capacity && (!retry || retry->same <= HEAP_ITL_MAX_IDENTICAL_RETRIES)) {
 		cluster_heap_itl_finish_terminal_census(&census);
 		*diagnostic_reason = "ITL_FRESH_REQUALIFY";
 		return CLUSTER_TXW_RETRY;
@@ -1718,41 +1859,51 @@ cluster_heap_itl_wait_capacity_after_census(Buffer old_buffer, Buffer new_buffer
 				unprovable = true;
 				continue;
 			}
-			if ((census.terminal_mask & CLUSTER_HEAP_ITL_SLOT_BIT(i)) != 0)
-				terminal = true;
-			else if (census.outcomes[i] == CLUSTER_TX_IN_PROGRESS) {
-				/* A lock-only caller may already own a data slot, but that
-				 * does not supply its distinct lock slot. Never wait on self. */
-				if (resolution->locator_echo.xid == xid)
-					continue;
-				if (!active)
+			if (census.outcomes[i] == CLUSTER_TX_IN_PROGRESS) {
+				active_slots++;
+				if (!TransactionIdIsValid(blocker.xid) && resolution->locator_echo.xid != xid &&
+					!TransactionIdIsCurrentTransactionId(resolution->locator_echo.xid))
 					blocker = resolution->locator_echo;
-				active = true; /* lowest slot index wins, never a raw-xid key */
-			} else
+			} else if ((census.terminal_mask & CLUSTER_HEAP_ITL_SLOT_BIT(i)) != 0 &&
+					   resolution->locator_echo.xid != xid &&
+					   !TransactionIdIsCurrentTransactionId(resolution->locator_echo.xid))
+				terminal = true;
+			else
 				unprovable = true;
 		}
-		if (!cluster_semantic_activation_recheck_r4_terminal_census(&census.admission))
-			unprovable = true;
+		census_current = cluster_semantic_activation_recheck_r4_terminal_census(&census.admission);
 	}
 	PG_FINALLY();
 	{
 		cluster_heap_itl_finish_terminal_census(&census);
 	}
 	PG_END_TRY();
-	if (unprovable) {
+	if (!census_current) {
 		cluster_vis_evidence_note(CLUSTER_VIS_METRIC_ITL_UNPROVABLE);
 		cluster_heap_itl_capacity_diagnostic(&census, capture_result, "RESOLVE");
 		return CLUSTER_TXW_UNPROVABLE;
 	}
-	if (terminal) {
+	if (terminal && (!retry || retry->same <= HEAP_ITL_MAX_IDENTICAL_RETRIES)) {
+		/* Only ask the caller to recapture and apply exact terminal proofs.
+		 * An unrelated unknown slot is neither changed nor made reusable. */
 		*diagnostic_reason = "ITL_FRESH_REQUALIFY";
 		return CLUSTER_TXW_RETRY;
 	}
-	if (!active) {
+	if (active_slots != CLUSTER_ITL_INITRANS_DEFAULT || !TransactionIdIsValid(blocker.xid)) {
+		if (retry && retry->same > HEAP_ITL_MAX_IDENTICAL_RETRIES && (terminal || fresh_capacity) && !unprovable) {
+			*diagnostic_reason = "ITL_NO_IDENTIFIABLE_COMPLETION";
+			return CLUSTER_TXW_UNPROVABLE;
+		}
+		if (unprovable) {
+			cluster_vis_evidence_note(CLUSTER_VIS_METRIC_ITL_UNPROVABLE);
+			cluster_heap_itl_capacity_diagnostic(&census, capture_result, "RESOLVE");
+			return CLUSTER_TXW_UNPROVABLE;
+		}
 		cluster_vis_evidence_note(CLUSTER_VIS_METRIC_ITL_PROTECTED);
 		*diagnostic_reason = "ITL_PROTECTED_HISTORY_CAPACITY";
 		return CLUSTER_TXW_UNPROVABLE;
 	}
+	/* Every slot is proven active. Wait for one foreign owner, then requalify the page. */
 	cluster_vis_evidence_note(CLUSTER_VIS_METRIC_ITL_SELECTED);
 	remaining_ms = cluster_heap_itl_remaining_wait_ms(deadline_us, cluster_heap_itl_now_us(),
 													  cluster_ges_request_timeout_ms);
@@ -1809,6 +1960,51 @@ cluster_heap_itl_wait_capacity_after_census(Buffer old_buffer, Buffer new_buffer
 	else if (result == CLUSTER_TXW_UNPROVABLE)
 		cluster_vis_evidence_note(CLUSTER_VIS_METRIC_ITL_UNPROVABLE);
 	return result;
+}
+
+static ClusterTxwResult
+cluster_heap_itl_wait_capacity_after_census(Buffer old_buffer, Buffer new_buffer, Buffer full_buffer,
+										   TransactionId xid, bool lock_only, uint64 *deadline_us,
+										   const char **diagnostic_reason)
+{
+	return cluster_heap_itl_wait_capacity(old_buffer, new_buffer, full_buffer, xid, lock_only,
+										  deadline_us, diagnostic_reason, NULL);
+}
+
+/* Both callers own exactly one requalification after all off-page work.
+ * A capacity or holder conflict waits immediately. Identity drift is
+ * requalified, but identical observations may not spin without a wait. */
+ClusterHeapItlRetryAction
+cluster_heap_itl_retry_wait(ClusterHeapItlRetry *retry, ClusterHeapItlRetryReason reason, Buffer oldbuf,
+							Buffer newbuf, Buffer fullbuf, TransactionId xid, bool lock_only,
+							const ClusterUndoRecordPrepareReceipt *receipt, uint64 *deadline_us)
+{
+	const char *diagnostic;
+	ClusterTxwResult result;
+
+	cluster_heap_itl_record_retry(retry, reason, fullbuf, receipt, lock_only);
+	/* The tuple-lock caller drops content and rechecks its original undo
+	 * reservation, including the blocking block0 sample. ITL allocation
+	 * cannot settle that reservation, even after several identical misses. */
+	if (reason == HEAP_ITL_RETRY_RECEIPT_RECHECK)
+		return deadline_us != NULL ? CLUSTER_ITL_REQUALIFY : CLUSTER_ITL_WOULD_BLOCK;
+	if (reason != HEAP_ITL_RETRY_CAPACITY_FULL && reason != HEAP_ITL_RETRY_PCM_REVOKING &&
+		retry->same <= HEAP_ITL_MAX_IDENTICAL_RETRIES)
+		return CLUSTER_ITL_REQUALIFY;
+	if (deadline_us == NULL)
+		return CLUSTER_ITL_WOULD_BLOCK;
+	result = cluster_heap_itl_wait_capacity(oldbuf, newbuf, fullbuf, xid, lock_only, deadline_us,
+											&diagnostic, retry);
+	if (result != CLUSTER_TXW_RETRY && result != CLUSTER_TXW_RESOLVED)
+		ereport(ERROR,
+				(errcode(result == CLUSTER_TXW_TIMEOUT ? ERRCODE_CLUSTER_GES_TIMEOUT :
+						 result == CLUSTER_TXW_DEADLOCK ? ERRCODE_T_R_DEADLOCK_DETECTED :
+						 ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("could not complete heap ITL capacity wait"),
+				 errdetail("PGRAC_FAMILY=ITL_CAPACITY PGRAC_REASON=%s retry=%s same=%u "
+						   "wait_result=%d deadline_us=" UINT64_FORMAT,
+						   diagnostic, cluster_heap_itl_retry_names[reason], retry->same, (int)result, *deadline_us)));
+	return CLUSTER_ITL_WAITED_UNLOCKED;
 }
 
 #ifdef USE_CLUSTER_UNIT
@@ -1928,13 +2124,64 @@ cluster_heap_test_itl_relation_route(
 #endif
 
 
+/* Only a conditional undo miss enters this path. Keep one contention
+ * deadline across off-page attempts. READY receipts have no age limit. */
+static void
+cluster_heap_check_receipt_retry_deadline(const ClusterHeapItlRetry *retry, uint64 *deadline_us)
+{
+	if (retry->reason == HEAP_ITL_RETRY_RECEIPT_RECHECK &&
+		cluster_heap_itl_remaining_wait_ms(deadline_us, cluster_heap_itl_now_us(),
+										   cluster_ges_request_timeout_ms) == 0)
+		ereport(ERROR, (errcode(ERRCODE_CLUSTER_GES_TIMEOUT),
+						errmsg("heap tuple lock timed out rechecking its undo reservation"),
+						errdetail("PGRAC_FAMILY=UNDO_RECEIPT PGRAC_REASON=RECHECK_TIMEOUT "
+								  "reservation=" UINT64_FORMAT " same=%u deadline_us=" UINT64_FORMAT,
+								  retry->key.receipt_sequence, retry->same, *deadline_us)));
+}
+
+bool
+cluster_heap_itl_finish_pending_prepare(ClusterHeapItlRetryReason reason, ClusterUndoRecordPrepareReceipt *receipt,
+									   bool targets_invalidated)
+{
+	if (reason != HEAP_ITL_RETRY_PREPARE_PENDING || targets_invalidated ||
+		!(receipt->ctrc_pending_mask & 1) || (receipt->ctrc_prepared_mask & 1))
+		return false;
+	if (!cluster_undo_record_ctrc_prepare_pending(receipt, 0))
+		ereport(ERROR, (errcode(ERRCODE_CLUSTER_UNDO_RECORD_INVALID_UBA),
+						errmsg("CTRC receipt preparation failed before heap tuple lock"),
+						cluster_heap_undo_receipt_errdetail(true)));
+	return true;
+}
+
+/* The tuple-lock owner must settle its own work before reacquiring the heap. */
+void
+cluster_heap_tuple_lock_retry_undo(Buffer buffer, bool content_unlocked, const ClusterHeapItlRetry *retry,
+								   ClusterUndoRecordPrepareReceipt *receipt, bool targets_invalidated,
+								   uint16 segment_id, uint16 slot_offset, uint64 prepare_deadline_us,
+								   uint64 *wait_deadline_us)
+{
+	if (!content_unlocked)
+		LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
+	cluster_heap_check_receipt_retry_deadline(retry, wait_deadline_us);
+	if (!cluster_heap_itl_finish_pending_prepare(retry->reason, receipt, targets_invalidated) &&
+		!cluster_heap_retry_undo_record_exact(UNDO_RECORD_ITL, sizeof(UndoItlPayload),
+											 segment_id, slot_offset, (UBA)InvalidUba_init,
+											 prepare_deadline_us, receipt, targets_invalidated))
+		ereport(ERROR, (errcode(ERRCODE_CLUSTER_UNDO_RECORD_INVALID_UBA),
+						errmsg("cluster undo reservation expired before heap tuple lock retry"),
+						cluster_heap_undo_receipt_errdetail(false)));
+	cluster_heap_check_receipt_retry_deadline(retry, wait_deadline_us);
+}
+
 static ClusterHeapPreparedUndoResult
 cluster_heap_itl_prepare_prepared_undo(Relation relation, Buffer buffer, HeapTuple tuple,
 									   TransactionId xid, bool lock_only,
 									   ClusterUndoRecordPrepareReceipt *receipt, uint16 payload_len,
 									   bool *targets_invalidated, const char **refusal_reason,
-									   uint64 *capacity_wait_deadline_us, bool *content_unlocked)
+									   uint64 *capacity_wait_deadline_us, bool *content_unlocked,
+									   ClusterHeapItlRetry *retry)
 {
+	ClusterHeapItlRetryReason retry_reason = HEAP_ITL_RETRY_NONE;
 	ClusterHeapItlCapacityResult capacity_result;
 	ClusterHeapDmlAuthorityGuard dml_guard;
 	ClusterCtrcTargetV1 pending_target;
@@ -1945,16 +2192,20 @@ cluster_heap_itl_prepare_prepared_undo(Relation relation, Buffer buffer, HeapTup
 		*content_unlocked = false;
 	if (refusal_reason != NULL)
 		*refusal_reason = NULL;
-	capacity_result = cluster_heap_itl_ensure_capacity_with_terminal_census(
-		buffer, xid, lock_only);
+	capacity_result = cluster_heap_itl_check_capacity(buffer, xid, lock_only, &retry_reason);
 	*targets_invalidated = false;
 	if (capacity_result == CLUSTER_HEAP_ITL_CAPACITY_RETRY_REQUALIFY)
-		return CLUSTER_HEAP_PREPARED_UNDO_RETRY_REQUIRED;
+		goto requalify;
 	if (capacity_result != CLUSTER_HEAP_ITL_CAPACITY_READY) {
 		if (lock_only && receipt->ctrc_applied_mask == 0
 			&& capacity_wait_deadline_us != NULL && content_unlocked != NULL) {
 			ClusterTxwResult wait_result;
 			const char *wait_reason;
+
+			if (retry) {
+				retry_reason = HEAP_ITL_RETRY_CAPACITY_FULL;
+				goto requalify;
+			}
 
 			/* The wait releases content, so its wake requires fresh page/tuple
 			 * qualification, not receipt invalidation. Preserve the receipt
@@ -1991,11 +2242,15 @@ cluster_heap_itl_prepare_prepared_undo(Relation relation, Buffer buffer, HeapTup
 	 * after any tuple-header change has returned RETRY_REQUALIFY above.
 	 * No target for this DML publication has crossed APPLY yet. */
 	if (!cluster_heap_dml_authority_guard_capture(
-			buffer, tuple, &dml_guard))
-		return CLUSTER_HEAP_PREPARED_UNDO_RETRY_REQUIRED;
+			buffer, tuple, &dml_guard)) {
+		retry_reason = HEAP_ITL_RETRY_DML_IDENTITY;
+		goto requalify;
+	}
 	if (!cluster_undo_record_prepared_recheck(receipt, payload_len)) {
-		if (receipt->ctrc_applied_mask == 0)
-			return CLUSTER_HEAP_PREPARED_UNDO_RETRY_REQUIRED;
+		if (receipt->ctrc_applied_mask == 0) {
+			retry_reason = HEAP_ITL_RETRY_RECEIPT_RECHECK;
+			goto requalify;
+		}
 		reason = "POST_APPLY_PREPARED_RECHECK";
 		goto refused;
 	}
@@ -2013,8 +2268,10 @@ cluster_heap_itl_prepare_prepared_undo(Relation relation, Buffer buffer, HeapTup
 		}
 	} else if (!cluster_undo_record_ctrc_pending_recheck(receipt, 0, &pending_target)) {
 		*targets_invalidated = true;
-		if (receipt->ctrc_applied_mask == 0)
-			return CLUSTER_HEAP_PREPARED_UNDO_RETRY_REQUIRED;
+		if (receipt->ctrc_applied_mask == 0) {
+			retry_reason = HEAP_ITL_RETRY_PENDING_IDENTITY;
+			goto requalify;
+		}
 		reason = "POST_APPLY_PENDING_RECHECK";
 		goto refused;
 	}
@@ -2024,16 +2281,30 @@ cluster_heap_itl_prepare_prepared_undo(Relation relation, Buffer buffer, HeapTup
 				relation, buffer, xid, lock_only, receipt, 0,
 				&pending_target))
 			return CLUSTER_HEAP_PREPARED_UNDO_READY;
-		return CLUSTER_HEAP_PREPARED_UNDO_RETRY_REQUIRED;
+		retry_reason = HEAP_ITL_RETRY_PREPARE_PENDING;
+		goto requalify;
 	}
 	if (!cluster_undo_record_ctrc_pending_matches(receipt, 0, &pending_target)) {
 		*targets_invalidated = true;
-		if (receipt->ctrc_applied_mask == 0)
-			return CLUSTER_HEAP_PREPARED_UNDO_RETRY_REQUIRED;
+		if (receipt->ctrc_applied_mask == 0) {
+			retry_reason = HEAP_ITL_RETRY_PREPARED_IDENTITY;
+			goto requalify;
+		}
 		reason = "POST_APPLY_PENDING_MISMATCH";
 		goto refused;
 	}
 	return CLUSTER_HEAP_PREPARED_UNDO_READY;
+
+requalify:
+	if (retry) {
+		ClusterHeapItlRetryAction action = cluster_heap_itl_retry_wait(
+			retry, retry_reason, buffer, buffer, buffer, xid, lock_only, receipt, capacity_wait_deadline_us);
+
+		if (action == CLUSTER_ITL_WOULD_BLOCK)
+			return CLUSTER_HEAP_PREPARED_UNDO_WOULD_BLOCK;
+		*content_unlocked = action == CLUSTER_ITL_WAITED_UNLOCKED;
+	}
+	return CLUSTER_HEAP_PREPARED_UNDO_RETRY_REQUIRED;
 
 refused:
 	if (refusal_reason != NULL)
@@ -2235,6 +2506,29 @@ cluster_heap_test_itl_alloc_with_terminal_census(Buffer buffer,
 {
 	return cluster_heap_itl_alloc_with_terminal_census(
 		buffer, xid, lock_only, slot_index_out);
+}
+
+ClusterHeapItlCapacityResult
+cluster_heap_test_itl_retry_capacity(Buffer buffer, TransactionId xid, bool lock_only, int attempts)
+{
+	ClusterHeapItlRetry retry = {0};
+	ClusterUndoRecordPrepareReceipt receipt = {0};
+	uint64 deadline = 0;
+
+	for (int i = 0; i < attempts; i++) {
+		ClusterHeapItlRetryReason reason = HEAP_ITL_RETRY_NONE;
+		ClusterHeapItlCapacityResult result = cluster_heap_itl_check_capacity(buffer, xid,
+																			  lock_only, &reason);
+		if (result == CLUSTER_HEAP_ITL_CAPACITY_READY)
+			return result;
+		if (result == CLUSTER_HEAP_ITL_CAPACITY_EXHAUSTED_OR_REFUSED)
+			reason = HEAP_ITL_RETRY_CAPACITY_FULL;
+		if (!cluster_heap_itl_retry_wait(&retry, reason, buffer, buffer, buffer, xid,
+										 lock_only, &receipt, &deadline))
+			LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
+		LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
+	}
+	return CLUSTER_HEAP_ITL_CAPACITY_RETRY_REQUALIFY;
 }
 
 ClusterHeapItlCapacityResult
@@ -2842,7 +3136,9 @@ heapgetpage(TableScanDesc sscan, BlockNumber block)
 	 * full page write. Until we can prove that beyond doubt, let's check each
 	 * tuple for visibility the hard way.
 	 */
-	all_visible = PageIsAllVisible(page) && !snapshot->takenDuringRecovery;
+	/* PGRAC: shared pages always use the original precise tuple check. */
+	all_visible = !cluster_heap_maintenance_restricted(scan->rs_base.rs_rd) &&
+		PageIsAllVisible(page) && !snapshot->takenDuringRecovery;
 
 	for (lineoff = FirstOffsetNumber; lineoff <= lines; lineoff++)
 	{
@@ -6074,7 +6370,7 @@ void
 heap_insert(Relation relation, HeapTuple tup, CommandId cid,
 			int options, BulkInsertState bistate)
 {
-	TransactionId xid = GetCurrentTransactionId();
+	TransactionId xid;
 	HeapTuple	heaptup;
 	Buffer		buffer;
 	Buffer		vmbuffer = InvalidBuffer;
@@ -6101,6 +6397,14 @@ heap_insert(Relation relation, HeapTuple tup, CommandId cid,
 	TransactionId canonical_xid = InvalidTransactionId;
 #endif
 
+	/* PGRAC: reject before acquiring a bulk lease or preparing tuple bytes. */
+	if ((options & HEAP_INSERT_FROZEN) && cluster_heap_maintenance_restricted(relation))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("frozen insertion is not supported for shared heaps"),
+				 errhint("Use COPY or INSERT without freezing tuples.")));
+	xid = GetCurrentTransactionId();
+
 	/* Cheap, simplistic check that the tuple matches the rel's rowtype. */
 	Assert(HeapTupleHeaderGetNatts(tup->t_data) <=
 		   RelationGetNumberOfAttributes(relation));
@@ -6115,6 +6419,7 @@ heap_insert(Relation relation, HeapTuple tup, CommandId cid,
 	 * -> LockRelationForExtension.  No-op for a regular insert (bistate == NULL ->
 	 * HW alone) or after the lease is already held.
 	 */
+	cluster_heap_itl_require_supported_xact(relation, "INSERT");
 	cluster_dl_bulk_acquire(relation, bistate);
 #endif
 
@@ -6172,7 +6477,7 @@ cluster_heap_insert_retry:
 	cluster_itl_write_scn = InvalidScn;
 #endif
 	buffer = RelationGetBufferForTuple(relation, heaptup->t_len,
-									   InvalidBuffer, options, bistate,
+									   NULL, options, bistate,
 									   &vmbuffer, NULL,
 									   0);
 
@@ -6250,7 +6555,7 @@ cluster_heap_insert_retry:
 
 			undo_result = cluster_heap_itl_prepare_prepared_undo(
 				relation, buffer, NULL, canonical_xid, false, &undo_receipt,
-				sizeof(UndoInsertPayload), &targets_invalidated, NULL, NULL, NULL);
+				sizeof(UndoInsertPayload), &targets_invalidated, NULL, NULL, NULL, NULL);
 			if (undo_result
 				== CLUSTER_HEAP_PREPARED_UNDO_RETRY_REQUIRED)
 			{
@@ -6830,7 +7135,7 @@ void
 heap_multi_insert(Relation relation, TupleTableSlot **slots, int ntuples,
 				  CommandId cid, int options, BulkInsertState bistate)
 {
-	TransactionId xid = GetCurrentTransactionId();
+	TransactionId xid;
 	HeapTuple  *heaptuples;
 	int			i;
 	int			ndone;
@@ -6850,6 +7155,14 @@ heap_multi_insert(Relation relation, TupleTableSlot **slots, int ntuples,
 	ClusterSpaceIdentity cluster_page_identity;
 	RfPageProducerBatchV1 cluster_page_versions;
 #endif
+
+	/* PGRAC: reject before acquiring a bulk lease or preparing tuple bytes. */
+	if ((options & HEAP_INSERT_FROZEN) && cluster_heap_maintenance_restricted(relation))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("frozen insertion is not supported for shared heaps"),
+				 errhint("Use COPY or INSERT without freezing tuples.")));
+	xid = GetCurrentTransactionId();
 
 	/* currently not needed (thus unsupported) for heap_multi_insert() */
 	Assert(!(options & HEAP_INSERT_NO_LOGICAL));
@@ -6976,7 +7289,7 @@ heap_multi_insert(Relation relation, TupleTableSlot **slots, int ntuples,
 		 * empty page. See all_frozen_set below.
 		 */
 		buffer = RelationGetBufferForTuple(relation, heaptuples[ndone]->t_len,
-										   InvalidBuffer, options, bistate,
+										   NULL, options, bistate,
 										   &vmbuffer, NULL,
 										   npages - npages_used);
 		page = BufferGetPage(buffer);
@@ -7065,7 +7378,10 @@ heap_multi_insert(Relation relation, TupleTableSlot **slots, int ntuples,
 									   vmbuffer, VISIBILITYMAP_VALID_BITS);
 		}
 		else if (all_frozen_set)
+		{
+			Assert(!cluster_heap_maintenance_restricted(relation));
 			PageSetAllVisible(page);
+		}
 
 		/*
 		 * XXX Should we set PageSetPrunable on this page ? See heap_insert()
@@ -7212,6 +7528,7 @@ heap_multi_insert(Relation relation, TupleTableSlot **slots, int ntuples,
 		 */
 		if (all_frozen_set)
 		{
+			Assert(!cluster_heap_maintenance_restricted(relation));
 			Assert(PageIsAllVisible(page));
 			Assert(visibilitymap_pin_ok(BufferGetBlockNumber(buffer), vmbuffer));
 
@@ -10048,8 +10365,12 @@ cluster_current_mx_stamp_published(ClusterCurrentMxStampPlan *plan)
 
 	if (plan == NULL || !plan->active)
 		return;
-	Assert(cluster_multixact_current_heap_publish_transition(
-		plan->stage, CMX_HEAP_EVENT_PUBLISH, &next_stage));
+	if (!cluster_multixact_current_heap_publish_transition(
+			plan->stage, CMX_HEAP_EVENT_PUBLISH, &next_stage))
+		ereport(ERROR,
+				(errcode(ERRCODE_INTERNAL_ERROR),
+				 errmsg("invalid current MultiXact publication stage %d", plan->stage)));
+	Assert(next_stage == CMX_HEAP_STAGE_REFERENCE_PUBLISHED);
 	plan->stage = next_stage;
 	for (i = 0; i < plan->receipt_count; i++)
 		cluster_ctrc_note_publication_after_apply(&plan->handles[i], true);
@@ -10930,9 +11251,6 @@ cluster_heap_lock_vm_needs_clear(Relation relation, BlockNumber heap_block,
 	bool		needed;
 
 	Assert(BufferIsValid(vmbuffer) && visibilitymap_pin_ok(heap_block, vmbuffer));
-	if (visibilitymap_get_status(relation, heap_block, &vmbuffer)
-		& VISIBILITYMAP_ALL_FROZEN)
-		return true;
 	if (!ClusterLockBufferShareBarrierAware(vmbuffer))
 		return true;
 	needed = (visibilitymap_get_status(relation, heap_block, &vmbuffer)
@@ -11021,6 +11339,7 @@ heap_delete(Relation relation, ItemPointer tid,
 			elog(ERROR, "shared heap delete requires a live SPACE identity");
 		cluster_page_versioned = true;
 	}
+	cluster_heap_itl_require_supported_xact(relation, "DELETE");
 	canonical_xid = GetTopTransactionId();
 	if (cluster_itl_write_path_enabled(relation)
 		&& !cluster_tt_local_prepare_canonical_active(
@@ -11441,7 +11760,7 @@ cluster_writer_terminal:				/* PGRAC: spec-7.1a D0 chained result */
 			undo_payload_len = sizeof(UndoDeletePayload) + (uint16) tp.t_len;
 			undo_result = cluster_heap_itl_prepare_prepared_undo(
 				relation, buffer, &tp, canonical_xid, false, &undo_receipt, undo_payload_len,
-				&targets_invalidated, NULL, NULL, NULL);
+				&targets_invalidated, NULL, NULL, NULL, NULL);
 
 			if (undo_result
 				== CLUSTER_HEAP_PREPARED_UNDO_RETRY_REQUIRED)
@@ -12191,6 +12510,7 @@ heap_update(Relation relation, ItemPointer otid, HeapTuple newtup,
 	SCN			cluster_itl_old_write_scn = InvalidScn;
 	SCN			cluster_itl_new_write_scn = InvalidScn;
 	ClusterHeapItlTerminalCensus cluster_itl_update_census = {0};
+	ClusterHeapItlRetry itl_retry = {0};
 	uint64 itl_capacity_absolute_deadline_us = 0;
 	Buffer itl_capacity_wait_buffer = InvalidBuffer;
 	bool		cluster_itl_update_census_pending = false;
@@ -12287,6 +12607,7 @@ heap_update(Relation relation, ItemPointer otid, HeapTuple newtup,
 			elog(ERROR, "shared heap update requires a live SPACE identity");
 		cluster_page_versioned = true;
 	}
+	cluster_heap_itl_require_supported_xact(relation, "UPDATE");
 	canonical_xid = GetTopTransactionId();
 	if (cluster_itl_write_path_enabled(relation)
 		&& !cluster_tt_local_prepare_canonical_active(
@@ -13444,7 +13765,7 @@ l_pgrac_reacquire:
 			{
 				/* It doesn't fit, must use RelationGetBufferForTuple. */
 				newbuf = RelationGetBufferForTuple(relation, heaptup->t_len,
-												   buffer, 0, NULL,
+												   &buffer, 0, NULL,
 												   &vmbuffer_new, &vmbuffer,
 												   0);
 				/* We're all done. */
@@ -13492,6 +13813,8 @@ l_pgrac_reacquire:
 		heaptup = newtup;
 	}
 
+	/* HIO may have reread the old logical block into another descriptor. */
+	page = BufferGetPage(buffer);
 #ifdef USE_PGRAC_CLUSTER
 	/* TEMP_LOCK protects the logical row, not its physical location in a
 	 * newer image. Both same-page and allocation retries converge here. */
@@ -13604,6 +13927,7 @@ l_pgrac_reacquire:
 		bool census_was_pending = cluster_itl_update_census_pending;
 		bool old_capacity;
 		uint8 old_capacity_slot;
+		ClusterHeapItlRetryReason old_retry_reason = HEAP_ITL_RETRY_CENSUS_IDENTITY;
 		ClusterHeapItlCapacityResult old_capacity_result;
 		ClusterHeapDmlAuthorityGuard old_dml_guard;
 		ClusterHeapDmlAuthorityGuard new_dml_guard;
@@ -13662,7 +13986,7 @@ l_pgrac_reacquire:
 				census_buffer = newbuf;
 			if (BufferIsValid(census_buffer))
 				census_apply_result = cluster_heap_itl_apply_terminal_census(
-					census_buffer, &cluster_itl_update_census);
+					census_buffer, &cluster_itl_update_census, canonical_xid, false);
 			cluster_itl_update_census_pending = false;
 		}
 
@@ -13675,8 +13999,7 @@ l_pgrac_reacquire:
 			old_capacity_result = CLUSTER_HEAP_ITL_CAPACITY_READY;
 		else if (newbuf == buffer && !census_was_pending)
 			old_capacity_result
-				= cluster_heap_itl_ensure_capacity_with_terminal_census(
-					buffer, canonical_xid, false);
+				= cluster_heap_itl_check_capacity(buffer, canonical_xid, false, &old_retry_reason);
 		else if (census_was_pending
 				 && cluster_itl_update_census_old_page)
 			old_capacity_result
@@ -13700,6 +14023,11 @@ l_pgrac_reacquire:
 				&cluster_itl_update_census);
 		if (old_capacity_result == CLUSTER_HEAP_ITL_CAPACITY_RETRY_REQUALIFY)
 		{
+			Buffer fullbuf = census_was_pending && !cluster_itl_update_census_old_page ? newbuf : buffer;
+			ClusterHeapItlRetryAction action = cluster_heap_itl_retry_wait(&itl_retry, old_retry_reason, buffer, newbuf,
+													   fullbuf, canonical_xid, false, &undo_receipt,
+													   &itl_capacity_absolute_deadline_us);
+
 			/* No CTRC target has been applied or slot selected.  Release the
 			 * exact holder so the frozen type-17 successor can finish, then
 			 * reuse UPDATE's established pre-APPLY requalification owner. */
@@ -13711,11 +14039,12 @@ l_pgrac_reacquire:
 			}
 			cid = pgrac_entry_cid;
 			iscombo = false;
-			if (newbuf != buffer) {
-				UnlockReleaseBuffer(newbuf);
-				newbuf = buffer;
+			if (action == CLUSTER_ITL_REQUALIFY) {
+				if (newbuf != buffer)
+					UnlockReleaseBuffer(newbuf);
+				LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
 			}
-			LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
+			newbuf = buffer;
 			if (!cluster_heap_restart_update_undo_record_exact(
 					&canonical_binding, undo_prepare_deadline_us,
 					&undo_receipt))
@@ -14181,7 +14510,7 @@ l_pgrac_reacquire:
 	 * share one VM buffer: lock it ONCE (a second acquire of the
 	 * non-reentrant content lock self-deadlocks — caught live by PG219
 	 * hanging at test 110).  When the two VM buffers differ, lock in
-	 * ascending buffer-id order so reverse-direction concurrent updates
+	 * ascending VM block order so reverse-direction concurrent updates
 	 * cannot ABBA.
 	 */
 	vm_locked = false;
@@ -14199,6 +14528,7 @@ l_pgrac_reacquire:
 		RelFileLocator refused_rlocator = {0};
 		ForkNumber refused_forknum = InvalidForkNumber;
 		BlockNumber refused_blocknum = InvalidBlockNumber;
+#endif
 		RelFileLocator old_vm_rlocator = {0};
 		ForkNumber old_vm_forknum = InvalidForkNumber;
 		BlockNumber old_vm_blocknum = InvalidBlockNumber;
@@ -14212,16 +14542,20 @@ l_pgrac_reacquire:
 		if (need_new)
 			BufferGetTag(vmbuffer_new, &new_vm_rlocator, &new_vm_forknum,
 						 &new_vm_blocknum);
-#endif
 
-		if (need_old && need_new && vmbuffer_new == vmbuffer)
-			need_new = false;	/* same map page: one lock covers both */
+		if (need_old && need_new)
+		{
+			Assert(RelFileLocatorEquals(old_vm_rlocator, new_vm_rlocator));
+			Assert(old_vm_forknum == VISIBILITYMAP_FORKNUM && new_vm_forknum == VISIBILITYMAP_FORKNUM);
+			if (vmbuffer_new == vmbuffer)
+				need_new = false;	/* same map page: one lock covers both */
+		}
 
 		/* One adapter owns all declared aliases. Every failed acquisition
 		 * reaches the original caller-owned unwind, including after repeated
 		 * contention; a retry count is not an authority contradiction. */
 		for (int vm_leg = 0; vm_leg < 2; vm_leg++) {
-			bool new_first = need_old && need_new && vmbuffer_new < vmbuffer;
+			bool new_first = need_old && need_new && new_vm_blocknum < old_vm_blocknum;
 			bool is_new = new_first ? vm_leg == 0 : vm_leg == 1;
 			Buffer *target = is_new ? &vmbuffer_new : &vmbuffer;
 #ifdef USE_PGRAC_CLUSTER
@@ -15657,6 +15991,7 @@ heap_lock_tuple_internal(Relation relation, HeapTuple tuple,
 	ClusterUndoRecordPrepareReceipt undo_receipt = {0};
 	ClusterCtrcReceiptHandle cluster_lock_ctrc_handle = {0};
 	uint64		undo_prepare_deadline_us = 0;
+	ClusterHeapItlRetry itl_retry = {0};
 	uint64		itl_capacity_absolute_deadline_us = 0;
 	TransactionId canonical_xid = InvalidTransactionId;
 #endif
@@ -15673,6 +16008,7 @@ heap_lock_tuple_internal(Relation relation, HeapTuple tuple,
 			elog(ERROR, "shared heap tuple lock requires a live SPACE identity");
 		cluster_page_versioned = true;
 	}
+	cluster_heap_itl_require_supported_xact(relation, "LOCK");
 	canonical_xid = GetTopTransactionId();
 	if (cluster_itl_lock_path_enabled(relation)
 		&& !cluster_tt_local_prepare_canonical_active(
@@ -16748,35 +17084,23 @@ failed:
 					relation, *buffer, tuple, canonical_xid, true, &undo_receipt,
 					sizeof(UndoItlPayload), &targets_invalidated, &refusal_reason,
 					wait_policy == LockWaitBlock ? &itl_capacity_absolute_deadline_us : NULL,
-					&content_unlocked);
+					&content_unlocked, &itl_retry);
+				if (undo_result == CLUSTER_HEAP_PREPARED_UNDO_WOULD_BLOCK) {
+					if (wait_policy == LockWaitSkip) {
+						result = TM_WouldBlock;
+						goto failed;
+					}
+					ereport(ERROR, (errcode(ERRCODE_LOCK_NOT_AVAILABLE),
+									errmsg("could not obtain lock on row in relation \"%s\"",
+										   RelationGetRelationName(relation))));
+				}
 				if (undo_result
 					== CLUSTER_HEAP_PREPARED_UNDO_RETRY_REQUIRED)
 				{
-					bool ctrc_prepare_only
-						= (undo_receipt.ctrc_pending_mask & UINT8_C(1)) != 0
-						  && (undo_receipt.ctrc_prepared_mask & UINT8_C(1)) == 0;
-
-					if (!content_unlocked)
-						LockBuffer(*buffer, BUFFER_LOCK_UNLOCK);
-					if (ctrc_prepare_only && !targets_invalidated) {
-						if (!cluster_undo_record_ctrc_prepare_pending(
-								&undo_receipt, 0))
-							ereport(
-								ERROR,
-								(errcode(ERRCODE_CLUSTER_UNDO_RECORD_INVALID_UBA),
-								 errmsg("CTRC receipt preparation failed before heap tuple lock"),
-								 cluster_heap_undo_receipt_errdetail(true)));
-					} else {
-						if (!cluster_heap_retry_undo_record_exact(
-								UNDO_RECORD_ITL, sizeof(UndoItlPayload),
-								(uint16)canonical_binding.segment_id, canonical_binding.slot_offset,
-								(UBA)InvalidUba_init, undo_prepare_deadline_us, &undo_receipt,
-								targets_invalidated))
-							ereport(ERROR, (errcode(ERRCODE_CLUSTER_UNDO_RECORD_INVALID_UBA),
-											errmsg("cluster undo reservation expired before heap "
-												   "tuple lock retry"),
-											cluster_heap_undo_receipt_errdetail(false)));
-					}
+					cluster_heap_tuple_lock_retry_undo(
+						*buffer, content_unlocked, &itl_retry, &undo_receipt, targets_invalidated,
+						(uint16)canonical_binding.segment_id, canonical_binding.slot_offset,
+						undo_prepare_deadline_us, &itl_capacity_absolute_deadline_us);
 					cluster_heap_lock_with_vm_repin(
 						relation, block, *buffer, &vmbuffer);
 					page = BufferGetPage(*buffer);
@@ -18272,7 +18596,7 @@ l4:
 			undo_result = cluster_heap_itl_prepare_prepared_undo(
 				rel, buf, &mytup, canonical_xid, true, &cluster_chain_receipt,
 				sizeof(UndoItlPayload), &targets_invalidated, NULL,
-				&cluster_chain_capacity_deadline_us, &content_unlocked);
+				&cluster_chain_capacity_deadline_us, &content_unlocked, NULL);
 			if (undo_result == CLUSTER_HEAP_PREPARED_UNDO_RETRY_REQUIRED)
 			{
 				bool prepare_only
@@ -18705,6 +19029,7 @@ heap_lock_updated_tuple(Relation rel,
 		ClusterCanonicalTxnBinding canonical_binding = {0};
 		TransactionId canonical_xid;
 
+		cluster_heap_itl_require_supported_xact(rel, "UPDATE CHAIN LOCK");
 		canonical_xid = GetTopTransactionId();
 		if (cluster_itl_lock_path_enabled(rel)
 			&& !cluster_tt_local_prepare_canonical_active(canonical_xid,
@@ -18776,6 +19101,7 @@ heap_lock_updated_tuple_authoritative(
 
 	if (ItemPointerIndicatesMovedPartitions(&successor->tid))
 		return TM_Ok;
+	cluster_heap_itl_require_supported_xact(rel, "UPDATE CHAIN LOCK");
 	canonical_xid = GetTopTransactionId();
 	if (cluster_itl_lock_path_enabled(rel)
 		&& !cluster_tt_local_prepare_canonical_active(canonical_xid,
@@ -20467,6 +20793,13 @@ heap_freeze_execute_prepared(Relation rel, Buffer buffer,
 		&& rel->rd_rel->relpersistence == RELPERSISTENCE_PERMANENT
 		&& cluster_smgr_which_for(rel->rd_locator, InvalidBackendId) == 1;
 #endif
+
+	/* PGRAC: reject before transaction checks or tuple changes. */
+	if (cluster_heap_maintenance_restricted(rel))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("freezing shared heap tuples is not supported"),
+				 errhint("Run VACUUM for supported maintenance without advancing freeze cutoffs.")));
 
 	Assert(ntuples > 0);
 
@@ -23689,6 +24022,10 @@ heap_xlog_update(XLogReaderState *record, bool hot_update)
 			PageClearAllVisible(page);
 
 #ifdef USE_PGRAC_CLUSTER
+		/* heap_update marks the old page full when the tuple moves off-page. */
+		if (oldblk != newblk)
+			PageSetFull(page);
+
 		/*
 		 * PGRAC (spec-3.4a D9): replay block 1 (old page) ITL delta if
 		 * present.  Main data layout when XLH_UPDATE_ITL_DELTA set:

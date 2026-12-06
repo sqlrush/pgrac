@@ -1,5 +1,7 @@
 # Releases and version identification
 
+[v0.136.0 PRE2 preview](v0.136.0.md) covers four-node update concurrency, event-driven waits, and outstanding shutdown and ITL limitations.
+
 Author: SqlRush <sqlrush@gmail.com>
 
 ## Current release

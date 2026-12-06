@@ -124,7 +124,7 @@ _bt_dedup_pass(Relation rel, Buffer buf, IndexTuple newitem, Size newitemsz,
 	 * examine the LSN and possibly dump it in a page image.
 	 */
 	newpage = PageGetTempPageCopySpecial(page);
-	PageSetLSN(newpage, PageGetLSN(page));
+	PageCopyLSN(newpage, page);
 
 	/* Copy high key, if any */
 	if (!P_RIGHTMOST(opaque))

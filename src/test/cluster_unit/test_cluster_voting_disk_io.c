@@ -903,6 +903,7 @@ UT_TEST(test_batch_slots_validate_every_header_and_crc)
 	UT_ASSERT(fd >= 0);
 	for (int fault = 0; fault < 5; ++fault) {
 		ClusterVotingSlot bad __attribute__((aligned(512)));
+		bool readable = false;
 		UT_ASSERT_EQ(cluster_voting_disk_format(fd, CLUSTER_MAX_NODES, 0),
 					 CLUSTER_VOTING_DISK_IO_OK);
 		UT_ASSERT_EQ(cluster_voting_disk_read_slot(fd, 0, 71, &bad), CLUSTER_VOTING_DISK_IO_OK);
@@ -918,7 +919,9 @@ UT_TEST(test_batch_slots_validate_every_header_and_crc)
 		if (fault == 4)
 			bad.crc32c++;
 		UT_ASSERT_EQ(pwrite(fd, &bad, sizeof(bad), CLUSTER_VOTING_SLOT_OFFSET(71)), sizeof(bad));
-		cluster_voting_disk_read_slots(fd, 0, 0, CLUSTER_MAX_NODES, slots, states);
+		UT_ASSERT(cluster_voting_disk_read_slots(fd, 0, 0, CLUSTER_MAX_NODES, slots, states));
+		UT_ASSERT_EQ(cluster_voting_disk_sample_slot(fd, 0, 71, &bad, &readable), states[71]);
+		UT_ASSERT(readable);
 		for (int node = 0; node < CLUSTER_MAX_NODES; ++node)
 			UT_ASSERT_EQ(states[node], node != 71	? CLUSTER_VOTING_DISK_IO_OK
 									   : fault == 4 ? CLUSTER_VOTING_DISK_IO_TORN
@@ -939,14 +942,14 @@ UT_TEST(test_batch_short_io_bounds_and_raw_regions)
 	uint8 observed[sizeof(raw)];
 	UT_ASSERT(fd >= 0);
 	UT_ASSERT_EQ(cluster_voting_disk_format(fd, CLUSTER_MAX_NODES, 0), CLUSTER_VOTING_DISK_IO_OK);
-	cluster_voting_disk_read_slots(fd, 0, CLUSTER_MAX_NODES - 1, 2, slots, states);
+	UT_ASSERT(!cluster_voting_disk_read_slots(fd, 0, CLUSTER_MAX_NODES - 1, 2, slots, states));
 	UT_ASSERT_EQ(states[0], CLUSTER_VOTING_DISK_IO_FAILED);
 	UT_ASSERT_EQ(states[1], CLUSTER_VOTING_DISK_IO_FAILED);
-	cluster_voting_disk_read_slots(-1, 0, 0, 2, slots, states);
+	UT_ASSERT(!cluster_voting_disk_read_slots(-1, 0, 0, 2, slots, states));
 	UT_ASSERT_EQ(states[0], CLUSTER_VOTING_DISK_IO_NOT_TRIED);
 	UT_ASSERT_EQ(states[1], CLUSTER_VOTING_DISK_IO_NOT_TRIED);
 	UT_ASSERT_EQ(ftruncate(fd, 2 * CLUSTER_VOTING_SLOT_BYTES - 1), 0);
-	cluster_voting_disk_read_slots(fd, 0, 0, 2, slots, states);
+	UT_ASSERT(cluster_voting_disk_read_slots(fd, 0, 0, 2, slots, states));
 	UT_ASSERT_EQ(states[0], CLUSTER_VOTING_DISK_IO_FAILED);
 	UT_ASSERT_EQ(states[1], CLUSTER_VOTING_DISK_IO_FAILED);
 	for (int region = 0; region < 2; ++region) {

@@ -58,6 +58,7 @@
 #include "cluster/cluster_resource_x_node_wire.h"
 #include "cluster/cluster_scn.h"   /* spec-2.41 D2 — SCN dual watermark */
 #include "storage/buf_internals.h" /* BufferTag */
+#include "cluster/cluster_pcm_read_source.h"
 
 #ifdef USE_PGRAC_CLUSTER
 
@@ -186,7 +187,9 @@ typedef enum PcmRetireReason {
 	PCM_RETIRE_REASON_RESOURCE_X_SETTLED,
 	PCM_RETIRE_REASON_PI_DISCARDED,
 	PCM_RETIRE_REASON_FORMATION_SWEEP,
-	PCM_RETIRE_REASON_BOUNDED_RECLAIM
+	PCM_RETIRE_REASON_BOUNDED_RECLAIM,
+	/* Runtime directory terminal, not DATA/physical ACK/full-cut completion. */
+	PCM_RETIRE_REASON_OBJECT_RETIRED
 } PcmRetireReason;
 
 #define PCM_GRD_RECLAIM_SOFT_PERCENT 75
@@ -372,7 +375,10 @@ extern bool cluster_pcm_rx_stats_snapshot(PcmRxStats *out);
 extern void cluster_pcm_rx_rejected_follower_note(uint64 before_generation,
 												  uint64 after_generation);
 extern void cluster_pcm_rx_dispatch_note(bool head_dispatch);
+extern void cluster_pcm_log_follow_refusal(const BufferTag *tag, const char *stage,
+										   int native_recheck);
 extern uint8 cluster_pcm_rx_last_step_head_failure(void);
+extern bool cluster_pcm_rx_last_step_gate_frozen(void);
 
 /* One immediate wait result, process-local diagnostics only. */
 typedef enum PcmRxWaitFailure {
@@ -442,6 +448,32 @@ typedef struct PcmGrdProtocolDebtStats {
 
 StaticAssertDecl(sizeof(PcmGrdProtocolDebtStats) == 7 * sizeof(uint64),
 				 "PcmGrdProtocolDebtStats must remain a fixed read-only gauge cohort");
+
+/* First refusing source-site and its original locked values. Pure diagnostics,
+ * not wire, retirement authority or a normal-stop decision input. */
+typedef struct PcmNormalStopRefusalV1 {
+	uint32 code, source_line;
+	int32 pid, node, request_node, x_holder, pending_x;
+	int64 captured_pg_us;
+	BufferTag tag, registry_tag;
+	uint32 slot, registry_state, registry_reserved, lifecycle, gate;
+	uint64 binding, registry_binding, state_binding, formation, gate_formation, authority;
+	uint32 pins, waits, transport, mode, s_holders, pi_holders, local_refs, master_holder, convert;
+	uint64 pending_x_lsn;
+	uint32 owner_state, owner_buffer, round_phase, send_pending;
+	uint64 owner_generation, attempt, round_formation, round_master_session, delivery_sequence;
+	uint32 local_pi_first, local_pi_last;
+	uint64 pi_lsn, pi_scn;
+	uint32 request_phase, tombstone_valid, tombstone_phase;
+	int32 tombstone_node;
+	uint64 request_formation, request_session, assertion, base, final_authority;
+	uint64 requester_connection, requester_target;
+	uint32 sender_connection, holder_status, holder_image, grant, requester_settlement;
+	uint32 requester_join_grant, requester_join_image, deferred, retry_pending, retry_running;
+	uint32 source_settlement, priority;
+} PcmNormalStopRefusalV1;
+
+extern bool cluster_pcm_normal_stop_first_refusal_v1(PcmNormalStopRefusalV1 *out);
 
 typedef struct PcmEntryRef {
 	GrdEntry *entry;
@@ -548,6 +580,19 @@ typedef struct ResourceXSourceFinishClaim {
 	int32 buffer_id;
 } ResourceXSourceFinishClaim;
 
+/* A retained authenticated control request, never an authority or raw pin.
+ * Every retry must enter current semantic admission and recheck the peer. */
+typedef struct ResourceXSourceDrainWork {
+	ResourceXDecodedCommon request;
+	uint64 r4_record_generation;
+	uint64 attempt_generation;
+	uint32 authenticated_connection_generation;
+	int32 master_node;
+} ResourceXSourceDrainWork;
+
+StaticAssertDecl(sizeof(ResourceXSourceDrainWork) == 120,
+				 "Resource-X local source-drain work must remain bounded");
+
 #define RESOURCE_X_PROGRESS_BOUND UINT32_C(0x00000001)
 #define RESOURCE_X_PROGRESS_T1 UINT32_C(0x00000002)
 #define RESOURCE_X_PROGRESS_T2 UINT32_C(0x00000004)
@@ -580,7 +625,15 @@ typedef enum ResourceXApplyResult {
 	RESOURCE_X_APPLY_STALE,
 	RESOURCE_X_APPLY_BAD_STATE,
 	RESOURCE_X_APPLY_INVALID,
-	RESOURCE_X_APPLY_RECOVERY_BLOCKED
+	RESOURCE_X_APPLY_RECOVERY_BLOCKED,
+	/* Finite local owner occupied; wait, never a wire or transaction error. */
+	RESOURCE_X_APPLY_LOCAL_WAIT,
+	/* Local observer must reacquire. Never encoded in a network frame. */
+	RESOURCE_X_APPLY_REOBSERVE,
+	/* Local capture observed a bound SPACE terminal needing its original SIDE proof. */
+	RESOURCE_X_APPLY_SPACE_TERMINAL,
+	/* Caller-local: stop withdrew demand for an unclaimed PI identity warmup. */
+	RESOURCE_X_APPLY_STOP_WARMUP
 } ResourceXApplyResult;
 
 typedef enum ResourceXBootstrapRoundAction {
@@ -591,7 +644,9 @@ typedef enum ResourceXBootstrapRoundAction {
 	RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED,
 	RESOURCE_X_BOOTSTRAP_ROUND_BACKPRESSURE,
 	RESOURCE_X_BOOTSTRAP_ROUND_PREDECESSOR_WAIT,
-	RESOURCE_X_BOOTSTRAP_ROUND_REOBSERVE
+	RESOURCE_X_BOOTSTRAP_ROUND_REOBSERVE,
+	/* Only the observed caller has the native descriptor and its IO CV. */
+	RESOURCE_X_BOOTSTRAP_ROUND_WAIT_BUFFER_IO
 } ResourceXBootstrapRoundAction;
 
 /* D1 read-only projection of the existing requester round.  It deliberately
@@ -645,6 +700,7 @@ typedef enum ResourceXTargetInstallFollowState {
 
 #define RESOURCE_X_TARGET_INSTALL_CAPTURE_REVOKE_TOKEN UINT8_C(0x01)
 #define RESOURCE_X_TARGET_INSTALL_CAPTURE_DIRECT_INIT UINT8_C(0x02)
+#define RESOURCE_X_TARGET_INSTALL_CAPTURE_NATIVE_BUSY UINT8_C(0x04)
 #define RESOURCE_X_INSTALL_CLAIM_NONE UINT8_C(0)
 #define RESOURCE_X_INSTALL_CLAIM_ORDINARY_T1 UINT8_C(1)
 #define RESOURCE_X_INSTALL_CLAIM_DIRECT_INIT UINT8_C(2)
@@ -676,7 +732,9 @@ extern ResourceXApplyResult cluster_pcm_lock_resource_x_install_claim_bind_direc
 	const ResourceXInstallClaimJoinObservation *observation,
 	const struct ClusterPcmOwnSnapshot *before, const struct ClusterPcmOwnSnapshot *after);
 #define RESOURCE_X_TARGET_INSTALL_CAPTURE_KNOWN_MASK                                               \
-	(RESOURCE_X_TARGET_INSTALL_CAPTURE_REVOKE_TOKEN | RESOURCE_X_TARGET_INSTALL_CAPTURE_DIRECT_INIT)
+	(RESOURCE_X_TARGET_INSTALL_CAPTURE_REVOKE_TOKEN                                                \
+	 | RESOURCE_X_TARGET_INSTALL_CAPTURE_DIRECT_INIT                                               \
+	 | RESOURCE_X_TARGET_INSTALL_CAPTURE_NATIVE_BUSY)
 
 typedef struct ResourceXTargetInstallContinuation {
 	BufferTag resource;
@@ -784,7 +842,10 @@ typedef enum ResourceXIntentProbeResult {
 	/* Local work only: never encoded as a wire intent. */
 	RESOURCE_X_INTENT_PROBE_DELIVERY = 5,
 	RESOURCE_X_INTENT_PROBE_SOURCE_FINISH = 6,
-	RESOURCE_X_INTENT_PROBE_SOURCE_SETTLEMENT = 7
+	RESOURCE_X_INTENT_PROBE_SOURCE_SETTLEMENT = 7,
+	RESOURCE_X_INTENT_PROBE_MASTER_DURABLE = 8,
+	RESOURCE_X_INTENT_PROBE_BOOTSTRAP = 9,
+	RESOURCE_X_INTENT_PROBE_SOURCE_DRAIN = 10
 } ResourceXIntentProbeResult;
 
 typedef enum ResourceXIntentState {
@@ -859,6 +920,7 @@ typedef struct ResourceXMasterSnapshot {
 	uint64 resource_formation;
 	uint64 master_session_incarnation;
 	uint64 assertion_sequence;
+	uint64 requester_boot_incarnation;
 	uint64 final_authority_generation;
 	uint64 source_carrier_generation;
 	uint64 requester_target_generation;
@@ -871,17 +933,52 @@ typedef struct ResourceXMasterSnapshot {
 	uint8 is_head;
 } ResourceXMasterSnapshot;
 
-StaticAssertDecl(sizeof(ResourceXMasterSnapshot) == 96,
-				 "ResourceXMasterSnapshot layout must remain 96 bytes");
+StaticAssertDecl(sizeof(ResourceXMasterSnapshot) == 104,
+				 "ResourceXMasterSnapshot layout must remain 104 bytes");
+
+/* Local LMS work reference, never a wire frame or a durable proof. */
+typedef struct ResourceXMasterDurableWork {
+	ResourceXMasterSnapshot head;
+	uint64 binding_generation;
+	uint64 master_generation;
+	uint64 transition_generation;
+	uint64 r4_record_generation;
+	int32 master_node;
+	uint32 reserved;
+} ResourceXMasterDurableWork;
+
+StaticAssertDecl(sizeof(ResourceXMasterDurableWork) <= RESOURCE_X_PROOF_V1_BYTES,
+				 "local master work must fit the existing probe payload");
+
+/* Exact retained master-queue reference; local work, never wire authority. */
+typedef struct ResourceXBootstrapWork {
+	ResourceXDecodedCommon request;
+	uint64 binding_generation;
+	uint64 enqueue_order;
+	uint64 r4_record_generation;
+	uint32 authenticated_ingress_connection_generation;
+	uint32 master_sender_connection_generation;
+	ResourceXDecodedAcquireIntent acquire_intent;
+	bool has_acquire_intent;
+	uint8 reserved[7];
+	uint64 authenticated_requester_boot;
+} ResourceXBootstrapWork;
+
+StaticAssertDecl(sizeof(ResourceXBootstrapWork) <= RESOURCE_X_PROOF_V1_BYTES,
+				 "bootstrap work must fit the existing probe payload");
 
 #define RESOURCE_X_REQUESTER_JOIN_HAS_IMAGE UINT32_C(0x00000001)
 #define RESOURCE_X_REQUESTER_JOIN_HAS_GRANT UINT32_C(0x00000002)
 #define RESOURCE_X_REQUESTER_JOIN_READY UINT32_C(0x00000004)
 #define RESOURCE_X_REQUESTER_JOIN_TERMINAL UINT32_C(0x00000008)
 #define RESOURCE_X_REQUESTER_JOIN_AUTHORITY_WITH_IMAGE UINT32_C(0x00000010)
-#define RESOURCE_X_REQUESTER_JOIN_KNOWN_MASK UINT32_C(0x0000001f)
+/* Wire evidence is not native installation, permission to read disk, or C. */
+#define RESOURCE_X_REQUESTER_JOIN_ACQUIRE UINT32_C(0x00000020)
+#define RESOURCE_X_REQUESTER_JOIN_EVIDENCE_COMPLETE UINT32_C(0x00000040)
+#define RESOURCE_X_REQUESTER_JOIN_KNOWN_MASK UINT32_C(0x0000007f)
 
-/* Requester-local retained view of the two independent type-15 halves.
+/* Requester-local retained view of grant/image material. ACQUIRE evidence
+ * additionally includes all required holder witnesses, separately from READY.
  * Connection-generation freshness is validated by ingress but is not part
  * of this logical equality snapshot. */
 typedef struct ResourceXRequesterJoinSnapshot {
@@ -947,7 +1044,9 @@ typedef enum ResourceXTraceKind {
 typedef enum ResourceXDeliveryTraceDetail {
 	RESOURCE_X_DELIVERY_TRACE_CLAIM = 128,
 	RESOURCE_X_DELIVERY_TRACE_COMPLETE,
-	RESOURCE_X_DELIVERY_TRACE_CALLBACK
+	RESOURCE_X_DELIVERY_TRACE_CALLBACK,
+	RESOURCE_X_DELIVERY_TRACE_CARRIER_BUSY,
+	RESOURCE_X_DELIVERY_TRACE_CARRIER_RELEASE
 } ResourceXDeliveryTraceDetail;
 
 typedef struct ResourceXTraceEvent {
@@ -975,6 +1074,7 @@ typedef struct ResourceXTraceStats {
 	uint64 epoch;
 	uint64 count;
 	uint64 overflow;
+	uint64 suppressed;
 	uint64 late_events;
 	uint64 exported;
 	uint64 started_us;
@@ -1170,6 +1270,72 @@ typedef struct PcmAuthoritySnapshot {
 StaticAssertDecl(sizeof(PcmAuthoritySnapshot) == 64,
 				 "PcmAuthoritySnapshot process-local layout must remain 64 bytes");
 
+/* Process-local receipt of this master's X or its last S before copying a grant image. */
+typedef struct PcmLegacySelfXGrant {
+	BufferTag tag;
+	uint64 binding;
+	PcmAuthoritySnapshot authority;
+} PcmLegacySelfXGrant;
+
+extern bool cluster_pcm_lock_observe_self_x(BufferTag tag, PcmLegacySelfXGrant *out);
+
+extern bool cluster_pcm_lock_master_grant_observed_x(const PcmLegacySelfXGrant *expected,
+													 int32 requester, XLogRecPtr page_lsn,
+													 SCN page_scn, uint64 request, uint64 epoch);
+
+/* Provenance of an original current grant, never an independent permission.
+ * All-zero means UNKNOWN. The original physical owner retires this record;
+ * fresh membership observations cannot supply the boot of an old grant. */
+typedef struct ResourceXHolderGrantProvenance {
+	uint64 boot_incarnation;
+	uint64 grant_generation;
+	uint64 resource_formation;
+	uint64 master_session_incarnation;
+	int32 master_node;
+	uint32 reserved;
+} ResourceXHolderGrantProvenance;
+
+StaticAssertDecl(sizeof(ResourceXHolderGrantProvenance) == 40,
+				 "original holder grant provenance must remain bounded");
+
+/* Process-local input to the master service, not an authority decision or
+ * a source grant. Only known_holders_bitmap entries have original boot/grant
+ * provenance in this domain; all other holder pairs remain zero/UNKNOWN.
+ * Publication must recheck this input in the original entry owner. */
+typedef struct ResourceXAcquireServiceSnapshot {
+	ResourceXBootstrapWork work;
+	PcmAuthoritySnapshot directory;
+	uint64 authority_generation;
+	uint64 canonical_base_generation;
+	uint64 pi_watermark_lsn;
+	uint64 pi_watermark_scn;
+	uint32 current_holders_bitmap;
+	uint32 required_holders_bitmap;
+	uint32 pi_holders_bitmap;
+	int32 master_node;
+	ResourceXDecodedAcquireHolder holders[RESOURCE_X_PROTOCOL_NODE_LIMIT];
+	uint32 known_holders_bitmap;
+	uint32 reserved;
+} ResourceXAcquireServiceSnapshot;
+
+StaticAssertDecl(sizeof(ResourceXAcquireServiceSnapshot) == 840,
+				 "acquisition service input must remain bounded and process-local");
+
+/* Unpublished master plan, never a wire grant or authority reservation.
+ * A publisher must rebuild it under the original entry owner before sealing
+ * the same E and reserving proposed_authority_generation.  Discarding this
+ * process-local value changes no shared responsibility. */
+typedef struct ResourceXAcquireDecisionPlan {
+	ResourceXAcquireServiceSnapshot input;
+	ResourceXDecodedAcquireDecision decision;
+	uint64 proposed_authority_generation;
+	uint32 service_holders_bitmap;
+	uint32 reserved;
+} ResourceXAcquireDecisionPlan;
+
+StaticAssertDecl(sizeof(ResourceXAcquireDecisionPlan) == 1496,
+				 "unpublished acquisition plan must remain bounded and local");
+
 typedef enum PcmXTransferCommitResult {
 	PCM_X_TRANSFER_COMMIT_OK = 0,
 	PCM_X_TRANSFER_COMMIT_NOT_FOUND,
@@ -1256,11 +1422,18 @@ extern bool cluster_enabled;
 extern int cluster_node_id;
 extern bool cluster_recmerge_window_active; /* cluster_recovery_merge.c */
 
+/* Startup must install exit cleanup even if replay temporarily suppresses PCM. */
+static inline bool
+cluster_pcm_is_configured(void)
+{
+	return cluster_enabled && cluster_node_id >= 0 && cluster_conf_has_peers()
+		   && cluster_pcm_grd_max_entries != 0;
+}
+
 static inline bool
 cluster_pcm_is_active(void)
 {
-	return cluster_enabled && cluster_node_id >= 0 && cluster_conf_has_peers()
-		   && cluster_pcm_grd_max_entries != 0 && !cluster_recmerge_window_active;
+	return cluster_pcm_is_configured() && !cluster_recmerge_window_active;
 }
 
 
@@ -1328,6 +1501,36 @@ extern void cluster_pcm_lock_acquire(BufferTag tag, PcmLockMode mode);
  */
 extern bool cluster_pcm_lock_acquire_buffer(BufferDesc *buf, PcmLockMode mode,
 											bool *out_retry_denied);
+extern ClusterPcmReadSourceKind
+cluster_pcm_lock_acquire_buffer_source(BufferDesc *buf, ClusterPcmReadSource *source);
+extern PcmGcsTransitionApplyResult cluster_pcm_lock_apply_disk_read_grant(BufferTag tag,
+																		  int32 holder_node_id);
+
+/* First-fill source authority is registered by the master before shipping. */
+extern PcmGcsTransitionApplyResult
+cluster_pcm_lock_read_grant_begin(BufferTag tag, int32 requester, int32 backend, uint64 request_id,
+								  uint64 epoch, TimestampTz deadline, bool create,
+								  ClusterPcmReadGrant *out);
+extern bool cluster_pcm_lock_read_grant_done(const ClusterPcmReadGrantKey *key,
+											 int32 authenticated_sender, bool installed);
+extern bool cluster_pcm_lock_read_grant_holder_done(const ClusterPcmReadGrant *service,
+													int32 authenticated_holder);
+extern bool cluster_pcm_lock_read_grant_holder_failed(const ClusterPcmReadGrant *service,
+													  int32 authenticated_holder);
+/* The caller first consumes the exact holder's no-delivery return. This
+ * reselects only after a native source change, preserving the original claim. */
+extern PcmGcsTransitionApplyResult
+cluster_pcm_lock_read_grant_reselect_returned(const ClusterPcmReadGrant *service,
+											  int32 authenticated_holder, ClusterPcmReadGrant *out);
+extern void cluster_pcm_lock_check_shutdown_wait(void);
+extern bool cluster_pcm_lock_read_grant_revoke_ack(const ClusterPcmReadGrantKey *key);
+extern bool cluster_pcm_lock_read_grant_retire_notice_admitted(const ClusterPcmReadGrantKey *key);
+extern bool cluster_pcm_lock_read_grant_absent(const ClusterPcmReadGrantKey *key);
+extern bool cluster_pcm_lock_read_grant_blocker_snapshot(BufferTag tag, int requester,
+														 ClusterPcmReadGrant *out);
+extern bool cluster_pcm_lock_read_grant_work(uint32 *cursor, int worker, int workers,
+											 TimestampTz now, uint64 current_epoch,
+											 ClusterPcmReadGrant *out);
 
 /*
  * PGRAC: spec-5.2a D2 — clean-page X-transfer arm (backend-local, one-shot).
@@ -1380,6 +1583,10 @@ extern bool cluster_pcm_clean_page_xfer_consume(void);
  */
 extern void cluster_pcm_lock_unlock_content_buffer(BufferDesc *buf, PcmLockMode mode);
 extern void cluster_pcm_lock_release_saved_tag_for_eviction(BufferTag tag, PcmLockMode mode);
+extern bool cluster_pcm_lock_s_eviction_pending(const BufferTag *tag, int32 buffer_id);
+extern void cluster_pcm_lock_retire_evicted_s(const BufferTag *tag, int32 buffer_id,
+											  PcmLockMode old_mode, uint64 eviction_generation,
+											  uint64 reservation_token);
 extern void cluster_pcm_lock_release_buffer_for_eviction(BufferDesc *buf, PcmLockMode mode);
 /* PGRAC: spec-5.2 D11 / P0-26 — commit a local-master X transfer only if the
  * full remote-X authority sampled before the wire round is unchanged.  The
@@ -1457,17 +1664,53 @@ cluster_pcm_lock_resource_x_assert_exact(const ResourceXDecodedFrame *assertion,
  * caller passes independently authenticated/current connection, R4, and
  * master-session values; the exact ASSERT consumes the receipt under the
  * same resource entry lock that creates the canonical master request. */
+/* V3 intents retain their complete identity in the original admission FIFO.
+ * APPLIED/DUPLICATE leaves ack_out empty; this is not a grant or completion. */
 extern ResourceXApplyResult cluster_pcm_lock_resource_x_bootstrap_request_exact(
 	const ResourceXDecodedFrame *request, int32 authenticated_source_node,
 	uint32 authenticated_ingress_connection_generation, uint64 r4_record_generation,
 	uint64 current_master_session_incarnation, uint32 master_sender_connection_generation,
-	ResourceXDecodedFrame *ack_out);
+	uint64 authenticated_requester_boot, ResourceXDecodedFrame *ack_out);
+/* LMS must revalidate current semantic, peer and session admission first.
+ * V3 hands the same FIFO head to the original unsealed canonical queue;
+ * its full identity remains retained and ack_out stays empty. Forget may
+ * retire this pair only while no conditional service responsibility exists. */
+extern ResourceXApplyResult
+cluster_pcm_lock_resource_x_bootstrap_resume_exact(const ResourceXBootstrapWork *work,
+												   ResourceXDecodedFrame *ack_out);
+/* Caller authenticates/rechecks semantic, peer and R4 domains as for resume.
+ * Snapshot only an exact, unsealed canonical FIFO head under the entry lock.
+ * If expected is supplied it must match that entire coherent input. Refusal
+ * preserves out, including when expected == out. No raw entry reference or
+ * authorization leaves this helper; a future issuer must use the locked
+ * builder again before reserving authority or arming an original producer. */
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_service_snapshot_exact(
+	const ResourceXBootstrapWork *work, const ResourceXAcquireServiceSnapshot *expected,
+	ResourceXAcquireServiceSnapshot *out);
+/* Same authenticated caller contract as the input snapshot. Choose only a
+ * fully proven current source or an N/no-PI disk source. No shared state,
+ * producer, wire frame or permission is published. All refusals preserve out,
+ * including expected == &out->input; ordinary unavailability stays local. */
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_decision_plan_exact(
+	const ResourceXBootstrapWork *work, const ResourceXAcquireServiceSnapshot *expected,
+	ResourceXAcquireDecisionPlan *out);
+/* Same authenticated caller contract as the input snapshot. Rebuild the
+ * same canonical head under its original entry owner, reserve A
+ * once and retain its immutable parallel sends. expected, when supplied,
+ * applies to first publication; an exact duplicate retains the original A
+ * without resampling or rearming. No authority is returned to a caller here:
+ * only the original staged transport owners may deliver the retained bytes.
+ * Not yet used by ordinary callers; conditional completion remains separate. */
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_decision_publish_exact(
+	const ResourceXBootstrapWork *work, const ResourceXAcquireServiceSnapshot *expected);
+extern void cluster_pcm_lock_resource_x_bootstrap_forget_exact(const ResourceXBootstrapWork *work);
 extern bool cluster_pcm_lock_resource_x_s_barrier_active(const BufferTag *tag);
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_wait_s_barrier(const BufferTag *tag);
 extern ResourceXApplyResult cluster_pcm_lock_resource_x_assert_bootstrapped_exact(
 	const ResourceXDecodedFrame *assertion, int32 authenticated_source_node,
 	uint32 authenticated_ingress_connection_generation, uint64 r4_record_generation,
 	uint64 current_master_session_incarnation, uint32 current_master_sender_connection_generation,
-	ResourceXMasterSnapshot *out);
+	uint64 authenticated_requester_boot, ResourceXMasterSnapshot *out);
 /* Process-local membership in one node head.  This is not authority and is
  * never copied to another caller.  A failed witness cannot be reset by a
  * background installation, shared binding clear, or a later caller's head. */
@@ -1516,6 +1759,34 @@ typedef struct ResourceXDeliveryTarget {
 
 #define RESOURCE_X_DELIVERY_NORMAL UINT8_C(1)
 #define RESOURCE_X_DELIVERY_CLEANUP UINT8_C(2)
+#define RESOURCE_X_DELIVERY_ACQUIRE_PREPARED UINT8_C(3)
+#define RESOURCE_X_DELIVERY_ACQUIRE_EXECUTING UINT8_C(4)
+#define RESOURCE_X_DELIVERY_ACQUIRE_READ_ARMED UINT8_C(5)
+#define RESOURCE_X_DELIVERY_ACQUIRE_READ_COMPLETE UINT8_C(6)
+#define RESOURCE_X_DELIVERY_ACQUIRE_READ_NOTICE UINT8_C(7)
+#define RESOURCE_X_DELIVERY_ACQUIRE_READ_CONSUMED UINT8_C(8)
+#define RESOURCE_X_DELIVERY_ACQUIRE_READ_SETTLED UINT8_C(9)
+#define RESOURCE_X_DELIVERY_ACQUIRE_READ_SEALING UINT8_C(10)
+#define RESOURCE_X_DELIVERY_ACQUIRE_READ_QUIET UINT8_C(11)
+#define RESOURCE_X_DELIVERY_ACQUIRE_READ_QUIET_CONSUMED UINT8_C(12)
+#define RESOURCE_X_DELIVERY_ACQUIRE_UNARMED_SEALING UINT8_C(13)
+#define RESOURCE_X_DELIVERY_ACQUIRE_UNARMED_QUIET UINT8_C(14)
+#define RESOURCE_X_DELIVERY_ACQUIRE_UNARMED_CONSUMED UINT8_C(15)
+/* Local cancellation before an executor exists; no A is manufactured. */
+#define RESOURCE_X_DELIVERY_ACQUIRE_WAIT_SEALING UINT8_C(16)
+#define RESOURCE_X_DELIVERY_ACQUIRE_WAIT_QUIET UINT8_C(17)
+/* Immutable evidence retained by the original full-E executor. This is not
+ * caller authority or a PAGE/WAL memory-source proof for disk bytes. */
+typedef struct ResourceXAcquireReadReceipt {
+	uint64 authority_generation;
+	uint64 write_io_generation;
+	XLogRecPtr page_lsn;
+	uint64 page_scn;
+	uint32 page_crc32c;
+	uint32 decision_crc32c;
+} ResourceXAcquireReadReceipt;
+StaticAssertDecl(sizeof(ResourceXAcquireReadReceipt) == 40,
+				 "Resource-X first-fill completion evidence has no implicit padding");
 typedef struct ResourceXDeliveryClaim {
 	ResourceXInstallClaimJoinObservation observation;
 	ResourceXDeliveryTarget target;
@@ -1523,6 +1794,34 @@ typedef struct ResourceXDeliveryClaim {
 	uint8 purpose;
 	uint8 reserved[7];
 } ResourceXDeliveryClaim;
+
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_requester_acquire_wait_observe_exact(
+	const ResourceXInstallClaimJoinObservation *observation,
+	const ResourceXDecodedAcquireIntent *episode, ResourceXDeliveryClaim *out,
+	ResourceXAcquireReadReceipt *receipt);
+/* N->S first-fill/resident read: APPLIED retires only an original unsent
+ * round. DUPLICATE retains the handed-off full E and returns its actual
+ * observation for exact cancel. Neither result authorizes native bytes. */
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_first_fill_retire_unsent_exact(
+	const ResourceXInstallClaimJoinObservation *prepared,
+	const ResourceXDecodedAcquireIntent *episode, ResourceXInstallClaimJoinObservation *issued);
+/* One local interruptible CV slice. NOT_FOUND means incomplete material,
+ * never requester retry, a new attempt, or permission to read bytes. */
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_requester_acquire_wait_exact(
+	const ResourceXInstallClaimJoinObservation *observation,
+	const ResourceXDecodedAcquireIntent *episode);
+/* Issued ordinary request: sleep on its entry CV until material arrives or
+ * its driver's original domain changes. The callback runs without PCM locks. */
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_requester_acquire_wait_domain(
+	const ResourceXInstallClaimJoinObservation *observation,
+	const ResourceXDecodedAcquireIntent *episode, bool (*domain_changed)(void *), void *arg);
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_requester_acquire_wait_seal_exact(
+	const ResourceXInstallClaimJoinObservation *observation,
+	const ResourceXDecodedAcquireIntent *episode, uint64 write_io_generation,
+	const struct ClusterPcmOwnSnapshot *native, ResourceXDeliveryClaim *out);
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_requester_acquire_wait_quiet_exact(
+	const ResourceXDeliveryClaim *sealed, const ResourceXDecodedAcquireIntent *episode,
+	const ResourceXAcquireReadReceipt *receipt, const struct ClusterPcmOwnSnapshot *terminal);
 
 extern ResourceXApplyResult
 cluster_pcm_lock_resource_x_t1_grant_delivery_exact(const ResourceXAcquisitionRef *ref,
@@ -1764,6 +2063,14 @@ extern ResourceXApplyResult cluster_pcm_lock_resource_x_source_finish_defer_exac
 	const ResourceXDecodedFrame *block, int32 master_node,
 	const struct ClusterPcmOwnSnapshot *revoking, const ResourceXLocalOwnerHandle *owner,
 	int buffer_id);
+extern ResourceXApplyResult
+cluster_pcm_lock_resource_x_source_drain_defer_exact(const ResourceXDecodedFrame *block,
+													 int32 master_node, uint64 r4_record_generation,
+													 uint32 authenticated_connection_generation);
+extern ResourceXApplyResult
+cluster_pcm_lock_resource_x_source_drain_complete_exact(const ResourceXSourceDrainWork *work,
+														ResourceXApplyResult result);
+extern void cluster_pcm_lock_resource_x_source_drain_content_released(void);
 extern ResourceXApplyResult cluster_pcm_lock_resource_x_source_finish_claim_exact(
 	const ResourceXAcquisitionRef *successor, int32 owner_procno, ResourceXSourceFinishClaim *out);
 extern ResourceXApplyResult cluster_pcm_lock_resource_x_terminal_x_revoke_finish_drop_exact(
@@ -1781,6 +2088,14 @@ extern ResourceXApplyResult cluster_pcm_lock_resource_x_bootstrap_round_failure_
 extern bool cluster_pcm_lock_resource_x_bootstrap_round_cover_matches_exact(
 	const ResourceXAcquisitionRef *ref, uint64 master_session_incarnation,
 	uint64 r4_record_generation, uint64 cached_ownership_generation);
+/* Read-only full-E completion projection. The caller must still recheck
+ * native ownership and the current domain before using content-X. */
+struct ClusterWriterFailure;
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_cached_x_ref_exact(
+	const ResourceXAssertion *assertion, int32 current_master_node, uint64 resource_formation,
+	uint64 master_session_incarnation, uint64 r4_record_generation,
+	uint64 cached_ownership_generation, ResourceXAcquisitionRef *ref_out,
+	struct ClusterWriterFailure *cause);
 extern ResourceXApplyResult
 cluster_pcm_lock_resource_x_bootstrap_round_invalidate_ownership_loss_exact(
 	const ResourceXAssertion *assertion, int32 current_master_node, uint64 resource_formation,
@@ -1813,11 +2128,156 @@ extern ResourceXApplyResult cluster_pcm_lock_resource_x_block_to_n_prepared_x_so
 	const ResourceXDecodedFrame *blocked_status, const ResourceXDecodedFrame *image_envelope,
 	const struct ClusterPcmOwnSnapshot *revoking, const ResourceXLocalOwnerHandle *owner,
 	struct ClusterPageWalRefV1 *holder_first);
+/* Complete-A S source. Caller owns the exact native REVOKING tuple and
+ * protected page bytes continuously through reservation. A retained PENDING
+ * pair is a no-cancel-through responsibility of the original source worker;
+ * requester cancellation/exit cannot discard it. This boundary does not
+ * grant requester authority or retire PI/source settlement. */
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_s_source_prepare_exact(
+	const ResourceXDecodedFrame *block, int32 authenticated_master_node, int32 buffer_id,
+	const struct ClusterPcmOwnSnapshot *prepared, const char page_bytes[BLCKSZ],
+	const ClusterPageWalBindingV1 *page_wal, uint32 requester_connection_generation,
+	uint32 master_connection_generation);
+/* Production handoff: reserve the same pair and its original LMS work in
+ * one entry-lock transaction. The caller must not abort after APPLIED. */
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_s_source_service_prepare_exact(
+	const ResourceXDecodedFrame *block, int32 authenticated_master_node, int32 buffer_id,
+	const struct ClusterPcmOwnSnapshot *prepared, const char page_bytes[BLCKSZ],
+	const ClusterPageWalBindingV1 *page_wal, uint32 requester_connection_generation,
+	uint32 master_connection_generation, uint64 r4_record_generation,
+	uint32 authenticated_connection_generation);
+/* Same-source PI body replacement. Caller retains the immutable PAGE plan,
+ * source owners and exact native fence through the call. APPLIED moves native
+ * completion to original LMS work; caller cleanup cannot abort it. */
+#define CLUSTER_PCM_COVERED_PI_SOURCE_V1 1
+struct RfPageOnlinePlanV1;
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_s_source_covered_prepare_exact(
+	const ResourceXDecodedFrame *block, int32 authenticated_master_node, int32 buffer_id,
+	const struct ClusterPcmOwnSnapshot *prepared, const char page_bytes[BLCKSZ],
+	const ClusterPageWalBindingV1 *page_wal, uint32 requester_connection_generation,
+	uint32 master_connection_generation, uint64 r4_record_generation,
+	uint32 authenticated_connection_generation, const struct RfPageOnlinePlanV1 *coverage);
+/* Before native capture, retain the full authenticated FORWARD in the
+ * original holder capacity. BUSY returns to its same background claim. */
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_s_source_forward_exact(
+	const ResourceXDecodedFrame *block, int32 authenticated_master_node,
+	uint64 r4_record_generation, uint32 authenticated_connection_generation);
+/* A claimed original FORWARD is atomically replaced by its real native
+ * pair. APPLIED/DUPLICATE transfers native completion: never abort after it. */
+extern ResourceXApplyResult
+cluster_pcm_lock_resource_x_source_coverage_snapshot_exact(const ResourceXSourceDrainWork *work,
+														   ResourceXDecodedFrame *block);
+/* LMS pre-capture: APPLIED identifies an exact retained FORWARD; NOT_FOUND
+ * admits an ordinary capture. A busy original ACK yields LOCAL_WAIT. */
+extern ResourceXApplyResult
+cluster_pcm_lock_resource_x_source_capture_probe_exact(const ResourceXSourceDrainWork *work,
+													   const ResourceXDecodedFrame *expected);
+extern ResourceXApplyResult
+cluster_pcm_lock_resource_x_source_coverage_claim_exact(const ResourceXSourceDrainWork *work,
+														const ResourceXDecodedFrame *block,
+														bool claimed, bool cancel);
+extern void
+cluster_pcm_lock_resource_x_source_coverage_wait_capacity(const ResourceXSourceDrainWork *work,
+														  bool (*available)(void));
+#define CLUSTER_PCM_SOURCE_COVERAGE_JOB_V1 1
+struct ClusterThreadRecoveryFabricPlanV1;
+/* Borrowed for this synchronous capture only. The original input owner
+ * supplies the typed verifier together with its pinned fabric. */
+typedef struct ClusterPcmSourceCoverage {
+	const struct RfPageOnlinePlanV1 *page;
+	const struct ClusterThreadRecoveryFabricPlanV1 *fabric;
+	const char *(*space_failure)(const struct ClusterThreadRecoveryFabricPlanV1 *,
+								 const ClusterPageWalBindingV1 *, const char *,
+								 const ClusterPageWalBindingV1 *, const ClusterPageWalBindingV1 *,
+								 bool, bool *);
+	/* Stack-owned result for this exact bgwriter attempt. */
+	bool *invalid_space_ancestor;
+} ClusterPcmSourceCoverage;
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_s_source_covered_capture_exact(
+	const ResourceXSourceDrainWork *work, int32 buffer_id,
+	const struct ClusterPcmOwnSnapshot *prepared, const char page[BLCKSZ],
+	const struct ClusterPageWalBindingV1 *wal, uint32 requester_connection,
+	uint32 master_connection, const ClusterPcmSourceCoverage *coverage, bool *needs_plan,
+	const char **coverage_failure);
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_s_source_capture_exact(
+	const ResourceXSourceDrainWork *work, int32 buffer_id,
+	const struct ClusterPcmOwnSnapshot *prepared, const char page_bytes[BLCKSZ],
+	const ClusterPageWalBindingV1 *page_wal, uint32 requester_connection_generation,
+	uint32 master_connection_generation, bool standard_main);
+/* Only a claimed original source-drain attempt may recover its complete
+ * forward from the original immutable pair. All outputs survive refusal. */
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_s_source_drain_snapshot_exact(
+	const ResourceXSourceDrainWork *work, ResourceXDecodedFrame *block);
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_s_source_publish_exact(
+	const ResourceXDecodedFrame *block, int32 authenticated_master_node, int32 buffer_id,
+	const struct ClusterPcmOwnSnapshot *prepared, const struct ClusterPcmOwnSnapshot *finished);
+/* Original S/X->N carrier handoff. Snapshot returns APPLIED while its exact
+ * native fence is owned, DUPLICATE after the independent receipt is quiet.
+ * Refusals preserve outputs. Completion owns no PI/DATA retirement proof. */
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_s_source_handoff_snapshot_exact(
+	const ResourceXDecodedFrame *block, int32 authenticated_master_node, int32 *buffer_id,
+	struct ClusterPcmOwnSnapshot *completed);
+/* Lend the pending conversion to one authenticated predecessor. The
+ * requester always retains the identity of its original REQUEST. */
+typedef enum ResourceXControlSStatusAction {
+	RESOURCE_X_CONTROL_S_STAGE,
+	RESOURCE_X_CONTROL_S_ABORT,
+	RESOURCE_X_CONTROL_S_COMMIT,
+	RESOURCE_X_CONTROL_S_REPLAY
+} ResourceXControlSStatusAction;
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_control_s_status_exact(
+	const ResourceXDecodedFrame *block, int32 master, uint64 r4, uint32 ingress, int32 buffer_id,
+	const struct ClusterPcmOwnSnapshot *own, ResourceXControlSStatusAction action);
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_control_s_loan_exact(
+	const ResourceXDecodedFrame *block, int32 master, uint64 r4, uint32 ingress, uint64 local_boot,
+	int32 buffer_id, const struct ClusterPcmOwnSnapshot *pending,
+	ResourceXDecodedAcquireIntent *episode);
+extern ResourceXApplyResult
+cluster_pcm_lock_resource_x_control_s_loan_end_exact(const ResourceXDecodedFrame *block,
+													 const ResourceXDecodedAcquireIntent *episode,
+													 const struct ClusterPcmOwnSnapshot *quiet);
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_s_preemption_exact(
+	const ResourceXSourceDrainWork *work, const ResourceXDecodedFrame *block, int32 buffer_id,
+	const struct ClusterPcmOwnSnapshot *pending, ResourceXDecodedAcquireIntent *episode);
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_s_preemption_abort_exact(
+	const ResourceXSourceDrainWork *work, const ResourceXDecodedFrame *block, int32 buffer_id,
+	const ResourceXDecodedAcquireIntent *episode);
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_s_preemption_resume_exact(
+	const ResourceXDecodedFrame *block, int32 master, int32 buffer_id,
+	const struct ClusterPcmOwnSnapshot *pending, ResourceXDecodedAcquireIntent *episode);
+/* NULL wal is valid only after the physical caller has proved an empty
+ * native registry and verified the full historical image against the cut. */
+extern bool cluster_pcm_lock_resource_x_quiet_pi_exact(int32 buffer_id,
+													   const struct ClusterPcmOwnSnapshot *native,
+													   const ClusterPageWalBindingV1 *wal,
+													   const char *page);
+extern bool cluster_pcm_lock_resource_x_resident_pi_wait_exact(
+	int32 buffer_id, const struct ClusterPcmOwnSnapshot *pending, bool require_empty_pi_history,
+	const char page[BLCKSZ]);
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_preempted_base_exact(
+	const ResourceXInstallClaimJoinObservation *observation,
+	const ResourceXDecodedAcquireIntent *episode, struct ClusterPcmOwnSnapshot *base);
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_s_source_handoff_exact(
+	const ResourceXDecodedFrame *block, int32 authenticated_master_node, int32 buffer_id,
+	const struct ClusterPcmOwnSnapshot *pending, const struct ClusterPcmOwnSnapshot *completed);
+/* Process-local copy only, with no owned pin or grant. All outputs remain
+ * unchanged on refusal. The source worker must revalidate the live native
+ * descriptor before finish, then publish the same retained reservation. */
+typedef enum ResourceXAcquireSSourceState {
+	RESOURCE_X_ACQUIRE_S_SOURCE_PENDING = 1,
+	RESOURCE_X_ACQUIRE_S_SOURCE_PUBLISHED = 2,
+	/* No native/image yet: snapshot returns buffer_id=-1 and zero tuples. */
+	RESOURCE_X_ACQUIRE_S_SOURCE_FORWARD = 3
+} ResourceXAcquireSSourceState;
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_s_source_snapshot_exact(
+	const ResourceXDecodedFrame *block, int32 authenticated_master_node, int32 *buffer_id,
+	struct ClusterPcmOwnSnapshot *prepared, ResourceXDecodedFrame *image,
+	ResourceXAcquireSSourceState *pair_state);
 extern ResourceXApplyResult cluster_pcm_lock_resource_x_block_to_n_prepared_s_source_exact(
 	const ResourceXDecodedFrame *block, int32 authenticated_master_node,
 	const ResourceXDecodedFrame *blocked_status, const ResourceXDecodedFrame *image_envelope,
-	const struct ClusterPcmOwnSnapshot *prepared_source, XLogRecPtr prepared_page_lsn,
-	uint64 prepared_page_scn, uint32 prepared_page_checksum);
+	const struct ClusterPcmOwnSnapshot *prepared_source, int32 buffer_id, uint64 r4,
+	XLogRecPtr prepared_page_lsn, uint64 prepared_page_scn, uint32 prepared_page_checksum);
 /* Retention is PENDING and transport-invisible.  Publish the indivisible pair
  * only after the caller completed the exact physical source revoke.  The
  * query returns NOT_FOUND when only an exact older same-domain attempt is
@@ -1884,6 +2344,12 @@ cluster_pcm_lock_resource_x_local_proof_exact(const ResourceXDecodedFrame *local
 extern ResourceXApplyResult
 cluster_pcm_lock_resource_x_durable_proof_exact(const ResourceXDurableProof *durable_proof,
 												ResourceXMasterSnapshot *out);
+extern bool cluster_pcm_lock_resource_x_master_durable_work_matches_exact(
+	const ResourceXMasterDurableWork *work);
+extern ResourceXApplyResult
+cluster_pcm_lock_resource_x_master_durable_work_proof_exact(const ResourceXMasterDurableWork *work,
+															const ResourceXDurableProof *proof,
+															ResourceXMasterSnapshot *out);
 extern ResourceXApplyResult
 cluster_pcm_lock_resource_x_master_snapshot_exact(const ResourceXAssertion *assertion,
 												  ResourceXMasterSnapshot *out);
@@ -1910,6 +2376,23 @@ extern ResourceXApplyResult cluster_pcm_lock_resource_x_requester_join_current_e
 extern ResourceXApplyResult cluster_pcm_lock_resource_x_requester_join_frames_exact(
 	const ResourceXAssertion *assertion, ResourceXDecodedFrame *grant_out,
 	ResourceXDecodedFrame *image_out, ResourceXRequesterJoinSnapshot *out);
+/* Read-only complete ordinary materials for the original native executor.
+ * APPLIED is neither a lease, IO permission nor native completion. Caller
+ * must revalidate current admission/peer domains and claim its executor.
+ * Distinct outputs are unchanged on refusal; no legacy READY is published. */
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_requester_acquire_frames_exact(
+	const ResourceXInstallClaimJoinObservation *observation,
+	const ResourceXDecodedAcquireIntent *episode, ResourceXDecodedFrame *grant_out,
+	ResourceXDecodedFrame *image_out, ResourceXRequesterJoinSnapshot *out);
+/* One pre-native executor in the original round, not permission for IO/C.
+ * Caller must release in FINALLY until an exact native handoff is made. */
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_requester_acquire_claim_exact(
+	const ResourceXInstallClaimJoinObservation *observation,
+	const ResourceXDecodedAcquireIntent *episode, ResourceXDecodedFrame *grant_out,
+	ResourceXDecodedFrame *image_out, ResourceXRequesterJoinSnapshot *out,
+	ResourceXDeliveryClaim *claim_out);
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_requester_acquire_claim_release_exact(
+	const ResourceXDeliveryClaim *claim);
 extern ResourceXApplyResult
 cluster_pcm_lock_resource_x_install_settlement_exact(const ResourceXDecodedFrame *settlement,
 													 int32 authenticated_source_node,
@@ -1948,6 +2431,11 @@ typedef struct ResourceXSourceSettlementPlan {
 	uint8 reserved;
 	bool valid;
 } ResourceXSourceSettlementPlan;
+extern ResourceXApplyResult
+cluster_pcm_lock_resource_x_control_s_source_plan_exact(const ResourceXSourceSettlementPlan *plan,
+														ResourceXDecodedFrame *block,
+														ResourceXDecodedAcquireIntent *episode);
+
 
 extern ResourceXApplyResult cluster_pcm_lock_resource_x_source_settlement_prepare_exact(
 	const ResourceXDecodedFrame *settlement, int32 authenticated_master_node,
@@ -2105,6 +2593,17 @@ extern ResourceXIntentResult
 cluster_pcm_lock_resource_x_requester_send_begin_exact(const ResourceXDecodedFrame *frame,
 													   int32 master, uint32 frame_count,
 													   uint64 now_us, ResourceXIntentSlot *out);
+/* A caller deadline limits the first handoff only. NOT_ADMITTED means the
+ * validated, unsent E was still owned by the caller at expiration. */
+extern ResourceXIntentResult cluster_pcm_lock_resource_x_requester_send_begin_until_exact(
+	const ResourceXDecodedFrame *frame, int32 master, uint32 frame_count, uint64 now_us,
+	uint64 deadline_us, ResourceXIntentSlot *out);
+/* Read-only original-producer full-E capacity predicate. STAGED means E may
+ * try ring admission; it is no ticket, reservation, authority or native C.
+ * NOT_DUE means the one logical send already belongs to its original owner. */
+extern ResourceXIntentResult
+cluster_pcm_lock_resource_x_requester_acquire_send_observe_exact(const ResourceXDecodedFrame *frame,
+																 int32 master, uint64 now_us);
 extern bool
 cluster_pcm_lock_resource_x_requester_send_current_exact(const ResourceXIntentSlot *ticket);
 extern bool
@@ -2121,6 +2620,9 @@ extern ResourceXIntentProbeResult cluster_pcm_lock_resource_x_outbound_intent_pr
 	uint32 probe_budget, ResourceXIntentSlot *slot_out, void *payload_out, uint16 payload_capacity,
 	uint32 *examined_out);
 extern long cluster_pcm_lock_resource_x_outbound_wait_timeout(long idle_timeout_ms);
+extern ResourceXIntentProbeResult
+cluster_pcm_lock_resource_x_hot_work_probe_exact(ResourceXBootstrapWork *bootstrap,
+												 ResourceXSourceDrainWork *drain);
 extern ResourceXIntentProbeResult cluster_pcm_lock_resource_x_outbound_work_probe_exact(
 	uint32 probe_budget, ResourceXIntentSlot *slot_out, void *payload_out, uint16 payload_capacity,
 	uint32 *examined_out, ResourceXAcquisitionRef *delivery_out);
@@ -2131,6 +2633,11 @@ extern bool cluster_pcm_lock_resource_x_gate_snapshot(ResourceXGateSnapshot *sna
 extern ResourceXApplyResult
 cluster_pcm_lock_resource_x_gate_fail_closed_exact(const ResourceXGateSnapshot *expected);
 extern bool cluster_pcm_lock_resource_x_gate_open_exact(uint64 formation);
+extern bool cluster_pcm_lock_resource_x_gate_thawed_exact(const ResourceXGateSnapshot *sampled_gate,
+														  ResourceXGateSnapshot *thawed_out);
+extern bool cluster_pcm_rx_last_step_gate_thawed_exact(const ResourceXGateSnapshot *sampled_gate,
+													   bool *frozen_out,
+													   ResourceXGateSnapshot *thawed_out);
 extern bool cluster_pcm_lock_resource_x_executor_enter(const ResourceXAcquisitionRef *ref,
 													   ResourceXActivationGateToken *out_gate);
 extern void cluster_pcm_lock_resource_x_executor_leave(ResourceXActivationGateToken *gate);
@@ -2226,8 +2733,8 @@ extern void cluster_pcm_grd_init(void);
  *	  fail-closed ereport(ERRCODE_FEATURE_NOT_SUPPORTED) (HC60).
  * ============================================================ */
 extern bool cluster_pcm_transition_legal(PcmState from, PcmState to, PcmLockTransition trans);
-extern void cluster_pcm_transition_apply(struct GrdEntry *entry, PcmLockTransition trans,
-										 int holder_node_id);
+extern ResourceXApplyResult
+cluster_pcm_transition_apply(struct GrdEntry *entry, PcmLockTransition trans, int holder_node_id);
 extern PcmGcsTransitionApplyResult
 cluster_pcm_lock_apply_gcs_transition_result(BufferTag tag, PcmLockTransition trans,
 											 int holder_node_id);
@@ -2281,6 +2788,9 @@ extern uint64 cluster_pcm_get_trans_s_to_x_cleanout_count(void);
  */
 extern void cluster_pcm_lock_module_init(void);
 
+/* Register process-exit cleanup for PCM stack waits and the executor probe. */
+extern void cluster_pcm_lock_register_backend_exit_hook(void);
+
 /* ============================================================
  * PGRAC: spec-2.36 D5 HC117 + HC124 — S barrier helpers.
  *
@@ -2298,8 +2808,16 @@ extern void cluster_pcm_lock_module_init(void);
  * ============================================================ */
 /* Legacy request-scoped producer.  OCCUPIED means a live barrier is already
  * present; callers must retry/deny without overwriting it. */
+extern PcmPendingXReserveResult
+cluster_pcm_lock_set_remote_grant_pending_x(BufferTag tag, int32 requester, uint64 lsn,
+											PcmLegacySelfXGrant *source);
+extern void cluster_pcm_lock_cancel_remote_grant_pending_x(const PcmLegacySelfXGrant *source,
+														   uint64 epoch);
 extern PcmPendingXReserveResult cluster_pcm_lock_set_pending_x(BufferTag tag, int32 requester_node,
 															   uint64 current_lsn);
+/* Observe the original local reservation without issuing or clearing a request. */
+extern bool cluster_pcm_lock_wait_pending_x_until(BufferTag tag, uint64 epoch,
+												  TimestampTz deadline);
 /* Queue-head reservation: claim only an idle barrier.  Even the same node is
  * occupied without separate ticket-exact queue-engine proof. */
 extern PcmPendingXReserveResult
@@ -2532,5 +3050,173 @@ extern void cluster_pcm_lock_pi_holder_note(BufferTag tag, int32 holder_node);
 extern bool cluster_pcm_lock_pi_discard_collect(BufferTag tag, SCN written_scn,
 												uint32 *holders_out);
 
+/* Ordinary native reservations alone can consume a settled resident S
+ * authorization. Generic/bootstrap callers retain their original WAIT. */
+extern ResourceXBootstrapRoundAction cluster_pcm_lock_resource_x_acquire_round_step_exact(
+	const ResourceXAssertion *assertion, int32 master, uint64 formation, uint64 session, uint64 r4,
+	uint32 sender, uint32 ingress, uint64 deadline, uint64 budget, uint64 now, uint64 slice,
+	const struct ClusterPcmOwnSnapshot *base, const ResourceXDecodedAcquireIntent *episode,
+	ResourceXDecodedFrame *dispatch, ResourceXAcquisitionRef *terminal);
+
+struct ResourceXAcquireRoundWait;
+extern ResourceXBootstrapRoundAction cluster_pcm_lock_resource_x_acquire_round_step_observe_exact(
+	const ResourceXAssertion *assertion, int32 master, uint64 formation, uint64 session, uint64 r4,
+	uint32 sender, uint32 ingress, uint64 deadline, uint64 budget, uint64 now, uint64 slice,
+	const struct ClusterPcmOwnSnapshot *base, const ResourceXDecodedAcquireIntent *episode,
+	ResourceXDecodedFrame *dispatch, ResourceXAcquisitionRef *terminal,
+	struct ResourceXAcquireRoundWait *wait);
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_prior_wait(
+	const BufferTag *tag, struct ResourceXAcquireRoundWait *wait, uint64 deadline_us,
+	bool *barrier_refused, struct ClusterWriterFailure *cause);
+
+/* Original full-E preparation only. Generic delivery claims reject PREPARED.
+ * Revert requires bufmgr's exact unpublished/zero-hold native observation;
+ * neither operation grants physical IO, image installation or native C. */
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_requester_acquire_stage_observe_exact(
+	const ResourceXDeliveryClaim *claim, const ResourceXDecodedAcquireIntent *episode);
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_requester_acquire_stage_begin_exact(
+	const ResourceXDeliveryClaim *claim, const ResourceXDecodedAcquireIntent *episode,
+	ResourceXDeliveryClaim *out);
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_requester_acquire_stage_revert_exact(
+	const ResourceXDeliveryClaim *claim, const ResourceXDecodedAcquireIntent *episode,
+	const struct ClusterPcmOwnSnapshot *quiet);
+
+/* Original full-E execution: PREPARED rollback is closed before physical
+ * work. Materials do not prove installed bytes or native completion. */
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_requester_acquire_execute_begin_exact(
+	const ResourceXDeliveryClaim *prepared, const ResourceXDecodedAcquireIntent *episode,
+	ResourceXDecodedFrame *grant_out, ResourceXDecodedFrame *image_out,
+	ResourceXRequesterJoinSnapshot *out, ResourceXDeliveryClaim *execution_out);
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_requester_acquire_execute_frames_exact(
+	const ResourceXDeliveryClaim *execution, const ResourceXDecodedAcquireIntent *episode,
+	ResourceXDecodedFrame *grant_out, ResourceXDecodedFrame *image_out,
+	ResourceXRequesterJoinSnapshot *out);
+
+/* Original first-fill S disk executor only. Full E/A/H/domain are decoded
+ * under the original entry lock. No old join/install receipt is rewritten. */
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_requester_acquire_read_owner_exact(
+	const ResourceXDeliveryClaim *execution, const ResourceXDecodedAcquireIntent *episode,
+	ResourceXDeliveryClaim *current_out, ResourceXAcquireReadReceipt *receipt_out);
+/* Restore only the same original capability after execution handoff. This
+ * observes its retained phase; it does not claim or complete native work. */
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_requester_acquire_read_resume_exact(
+	const ResourceXDeliveryClaim *original, const ResourceXDecodedAcquireIntent *episode,
+	ResourceXDeliveryClaim *current_out, ResourceXAcquireReadReceipt *receipt_out);
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_requester_acquire_read_arm_exact(
+	const ResourceXDeliveryClaim *execution, const ResourceXDecodedAcquireIntent *episode,
+	const ResourceXAcquireReadReceipt *receipt);
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_requester_acquire_read_complete_exact(
+	const ResourceXDeliveryClaim *execution, const ResourceXDecodedAcquireIntent *episode,
+	const ResourceXAcquireReadReceipt *receipt, const struct ClusterPcmOwnSnapshot *terminal);
+
+/* Arm the original asynchronous DONE only after exact released native C.
+ * LOCAL_WAIT preserves both the occupied original slot and this E/A/I. */
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_requester_acquire_read_notice_exact(
+	const ResourceXDeliveryClaim *execution, const ResourceXDecodedAcquireIntent *episode,
+	const ResourceXAcquireReadReceipt *receipt, const struct ClusterPcmOwnSnapshot *terminal);
+/* Only the original BufferDesc adapter may roll forward an already-installed
+ * C and hand off its released native proof. Neither API permits new IO/C. */
+extern ResourceXApplyResult
+cluster_pcm_lock_resource_x_requester_acquire_read_recover_complete_exact(
+	const ResourceXDeliveryClaim *execution, const ResourceXDecodedAcquireIntent *episode,
+	const ResourceXAcquireReadReceipt *receipt, const struct ClusterPcmOwnSnapshot *terminal);
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_requester_acquire_read_handoff_exact(
+	const ResourceXDeliveryClaim *execution, const ResourceXDecodedAcquireIntent *episode,
+	const ResourceXAcquireReadReceipt *receipt, const struct ClusterPcmOwnSnapshot *terminal);
+/* Process-local observation of the occupied settlement slot under its entry lock. */
+typedef struct ResourceXSettlementSlotObservation {
+	int state;
+	uint64 occupant_request, new_request;
+} ResourceXSettlementSlotObservation;
+extern ResourceXApplyResult
+cluster_pcm_lock_resource_x_requester_acquire_read_handoff_observed_exact(
+	const ResourceXDeliveryClaim *execution, const ResourceXDecodedAcquireIntent *episode,
+	const ResourceXAcquireReadReceipt *receipt, const struct ClusterPcmOwnSnapshot *terminal,
+	volatile ResourceXSettlementSlotObservation *observation);
+/* Observe only an already-retained exact handoff; never native permission. */
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_requester_acquire_read_handed_off_exact(
+	const ResourceXDeliveryClaim *execution, const ResourceXDecodedAcquireIntent *episode);
+/* Master consumption is independent of local physical delivery quiescence. */
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_requester_acquire_read_consumed_exact(
+	const ResourceXDecodedFrame *notice, int32 authenticated_master, uint32 authenticated_ingress,
+	int32 current_master, uint32 master_ingress, uint64 r4_generation);
+/* The original native executor retires NOTICE, retaining full stable S evidence. */
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_requester_acquire_read_settle_exact(
+	const ResourceXDeliveryClaim *execution, const ResourceXDecodedAcquireIntent *episode,
+	const ResourceXAcquireReadReceipt *receipt, const struct ClusterPcmOwnSnapshot *terminal);
+
+/* Local unpublished cleanup retains the original receipt independently of
+ * live admission. QUIET is not master consumption or permission to reuse E. */
+extern ResourceXApplyResult
+cluster_pcm_lock_resource_x_requester_acquire_read_close_observe_slot_exact(
+	const ResourceXDeliveryClaim *execution, const ResourceXDecodedAcquireIntent *episode,
+	ResourceXDeliveryClaim *current_out, ResourceXAcquireReadReceipt *receipt_out,
+	volatile ResourceXSettlementSlotObservation *slot);
+extern ResourceXApplyResult
+cluster_pcm_lock_resource_x_requester_acquire_read_close_observe_provenance_exact(
+	const ResourceXDeliveryClaim *execution, const ResourceXDecodedAcquireIntent *episode,
+	ResourceXDeliveryClaim *current_out, ResourceXAcquireReadReceipt *receipt_out,
+	volatile ResourceXSettlementSlotObservation *slot, bool *has_lsn_origin_out,
+	uint8 *lsn_origin_out);
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_requester_acquire_read_close_observe_exact(
+	const ResourceXDeliveryClaim *execution, const ResourceXDecodedAcquireIntent *episode,
+	ResourceXDeliveryClaim *current_out, ResourceXAcquireReadReceipt *receipt_out);
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_requester_acquire_read_seal_exact(
+	const ResourceXDeliveryClaim *execution, const ResourceXDecodedAcquireIntent *episode,
+	const ResourceXAcquireReadReceipt *receipt, const struct ClusterPcmOwnSnapshot *unpublished);
+/* No published I: only original A and exact write-IO are retained. */
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_requester_acquire_unarmed_seal_exact(
+	const ResourceXDeliveryClaim *execution, const ResourceXDecodedAcquireIntent *episode,
+	const ResourceXAcquireReadReceipt *receipt, const struct ClusterPcmOwnSnapshot *unpublished);
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_requester_acquire_read_quiet_exact(
+	const ResourceXDeliveryClaim *execution, const ResourceXDecodedAcquireIntent *episode,
+	const ResourceXAcquireReadReceipt *receipt, const struct ClusterPcmOwnSnapshot *terminal);
+
+/* Consume authenticated full E/A/I under the original master owner. Early
+ * receipts remain in that owner until the original transport is quiescent. */
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_done_exact(
+	const ResourceXDecodedFrame *notice, int32 authenticated_sender, uint32 authenticated_ingress,
+	uint32 master_outbound, uint64 r4_generation);
+extern ResourceXApplyResult
+cluster_pcm_lock_resource_x_acquire_done_resume_exact(const ResourceXBootstrapWork *work);
+
+/* Retire only a compatible clean source's transport pair. Native S and all
+ * independent PI/WAL authority stay with their original owners. */
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_acquire_read_source_settlement_exact(
+	const ResourceXDecodedFrame *frame, int32 master, uint32 peer_generation);
+
+/* Read-only source-receipt join for the original, revalidated master work.
+ * APPLIED proves matching A, original holder ACK and completed FORWARD sends;
+ * it does not settle the source carrier, grant directory state, or authorize
+ * a consumed notification. Output is unchanged on every other result. */
+extern ResourceXApplyResult
+cluster_pcm_lock_resource_x_acquire_source_done_snapshot_exact(const ResourceXBootstrapWork *work,
+															   ResourceXDecodedFrame *notice_out);
+
+struct ClusterPageDataTargetV1;
+/* Compare an authenticated incoming version to the original held PI.
+ * NOT_FOUND requests an independently observed incoming identity. */
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_wait_incoming_capacity(
+	const ResourceXInstallClaimJoinObservation *observation);
+extern ResourceXApplyResult
+cluster_pcm_lock_resource_x_predecessor_version(const BufferTag *tag,
+												const struct ClusterPageDataTargetV1 *incoming,
+												const char *page, bool standard_main);
+
+/* Preserve an exact original local PI in the existing holder-body quota if
+ * that body is empty; existing E/A/fence evidence is never replaced. This
+ * grants no access. The caller protects/rechecks native GP and page bytes. */
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_resident_image_preserved_evidence(
+	const struct ClusterPcmOwnSnapshot *base, const char *page, bool standard_main,
+	const ClusterPageWalBindingV1 *resident_wal, struct ClusterWriterFailure *cause,
+	struct ResourceXAcquireRoundWait *wait);
+extern ResourceXApplyResult cluster_pcm_lock_resource_x_resident_image_preserved_layout(
+	const struct ClusterPcmOwnSnapshot *base, const char *page, bool standard_main,
+	const ClusterPageWalBindingV1 *resident_wal);
+extern ResourceXApplyResult
+cluster_pcm_lock_resource_x_resident_image_preserved_exact(const struct ClusterPcmOwnSnapshot *base,
+														   const char *page);
+
 #endif /* USE_PGRAC_CLUSTER */
+
 #endif /* CLUSTER_PCM_LOCK_H */

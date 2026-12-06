@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Run the TAP node's pg_ctl in its disposable PRE2 member's original context."""
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import shutil
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'pre2'))
+from blackbox import BlackBox
+from cohort_entry import CohortEntry
+
+
+def control(driver, member, argv):
+    layout = driver.layout
+    name = layout["name"]
+    if not re.fullmatch(r"pi_(holder|requester|retire)_\w+", name):
+        raise ValueError("unexpected test cohort")
+    node = layout["nodes"][member]
+    if node["id"] != member:
+        raise ValueError("member differs from layout")
+    data, logfile = node["data_dir"], node["logfile"]
+    stop = ["-D", data, "-m", "immediate", "stop"]
+    start = ["-w", "-D", data, "-l", logfile, "-o",
+             "--cluster-name=" + name + "_node" + str(member), "start"]
+    if argv not in (stop, start):
+        raise ValueError("unexpected TAP member arguments")
+    state = json.loads(driver.state_path.read_text())
+    offset = state["log_offsets"][str(member)]
+    receipt = driver.root / "pi-test-immediate-stop.json"
+
+    if argv == stop:
+        if receipt.exists() or not driver.native_ready(node):
+            raise ValueError("expected the original running member")
+        with open(logfile, "rb") as stream:
+            stream.seek(offset)
+            prefix = stream.read()
+            boundary = stream.tell()
+        if re.search(rb"PANIC:|terminated by signal|abnormal database system shutdown|reinitializing|server process .*exited with exit code [1-9]", prefix):
+            raise RuntimeError("unexpected failure before immediate stop")
+        driver.command("pg_ctl", argv)
+        if not driver.is_stopped(node):
+            raise RuntimeError("member still running")
+        with receipt.open("x") as output:
+            json.dump(dict(node=member, data=data, offset=offset, boundary=boundary), output)
+        return
+
+    cut = json.loads(receipt.read_text())
+    if (cut["node"], cut["data"], cut["offset"]) != (member, data, offset) or not driver.is_stopped(node):
+        raise ValueError("original stopped DATA required")
+    with open(logfile, "rb") as stream:
+        stream.seek(cut["boundary"])
+        tail = stream.read()
+        restart_offset = stream.tell()
+    if b"received immediate shutdown request" not in tail or b"PANIC:" in tail:
+        raise RuntimeError("immediate stop was not witnessed")
+    # The normal-stop judge must see the entire new boot, including startup.
+    # Keep the old boot, its interval and the exact stop command in the journal.
+    driver.record(dict(immediate_stop=cut, restart_offset=restart_offset))
+    driver.command("pg_ctl", argv)
+    state["log_offsets"][str(member)] = restart_offset
+    tmp = driver.state_path.with_suffix(".pi-restart")
+    tmp.write_text(json.dumps(state))
+    tmp.replace(driver.state_path)
+
+
+if __name__ == "__main__":
+    layout = json.loads(Path(os.environ["PI_TAP_LAYOUT"]).read_text())
+    profile = json.loads(Path(os.environ["PGRAC_PRE2_ENTRY_FILE"]).read_text())
+    if os.environ.get("PGRAC_PRE2_BINDIR"):
+        bindir = Path(os.environ["PGRAC_PRE2_BINDIR"]).resolve(strict=True)
+    else:
+        init = shutil.which("pgrac-init")
+        if not init:
+            raise ValueError("installed pgrac-init not found")
+        bindir = Path(init).resolve(strict=True).parent
+    if (bindir / "pg_ctl").resolve() == Path(__file__).resolve():
+        raise ValueError("installed pg_ctl required")
+    factory = CohortEntry if profile.get("fixture", {}).get("kind") == "local-cohort-v1" else BlackBox
+    driver = factory(layout, str(bindir), profile)
+    driver.validate()
+    driver.phase_budget(60)
+    control(driver, int(os.environ["PI_TAP_MEMBER"]), sys.argv[1:])

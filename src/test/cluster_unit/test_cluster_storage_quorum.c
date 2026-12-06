@@ -618,6 +618,20 @@ UT_TEST(test_provider_failure_detail_travels_with_the_rejected_generation)
 	UT_ASSERT_EQ(check.result, CLUSTER_STORAGE_CHECK_PROVIDER);
 }
 
+UT_TEST(test_refresh_reports_only_completed_publications)
+{
+	uint32 seq;
+
+	ready();
+	seq = pg_atomic_read_u32(&test_state.sequence);
+	supplied.reason = CLUSTER_STORAGE_QUORUM_INCOMPLETE;
+	UT_ASSERT(!cluster_storage_quorum_refresh(101, 50));
+	UT_ASSERT_EQ(pg_atomic_read_u32(&test_state.sequence), seq);
+	supplied.reason = CLUSTER_STORAGE_QUORUM_READY;
+	UT_ASSERT(cluster_storage_quorum_refresh(101, 50));
+	UT_ASSERT_EQ(pg_atomic_read_u32(&test_state.sequence), seq + 2);
+}
+
 UT_TEST(test_incomplete_never_retains_invalid_or_expired_evidence)
 {
 	unsigned scenario;
@@ -665,7 +679,7 @@ UT_TEST(test_incomplete_never_retains_invalid_or_expired_evidence)
 int
 main(void)
 {
-	UT_PLAN(21);
+	UT_PLAN(22);
 	UT_RUN(test_mid_wait_clock_regression_above_start_never_qualifies);
 	UT_RUN(test_final_qualification_cannot_reaccept_an_expired_view_after_clock_regression);
 	UT_RUN(test_final_qualification_keeps_zero_clock_and_original_wait_deadline);
@@ -675,6 +689,7 @@ main(void)
 	UT_RUN(test_completed_publisher_does_not_hide_oversleep_or_clock_failure);
 	UT_RUN(test_stuck_publisher_wait_is_bounded_and_does_not_change_loss_history);
 	UT_RUN(test_incomplete_never_retains_invalid_or_expired_evidence);
+	UT_RUN(test_refresh_reports_only_completed_publications);
 	UT_RUN(test_mapping_rejects_aliases_missing_slots_and_overflow);
 	UT_RUN(test_provider_component_requires_exact_mapping_and_local_identity);
 	UT_RUN(test_current_component_gates_self_peers_and_candidate_as_one_snapshot);

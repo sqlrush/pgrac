@@ -31,6 +31,7 @@
 #include "access/xlog.h"
 #include "access/xlog_internal.h"
 #include "access/xloginsert.h"
+#include "cluster/cluster_scn.h"
 #include "catalog/pg_control.h"
 #include "common/pg_lzcompress.h"
 #include "executor/instrument.h"
@@ -156,6 +157,7 @@ XLogEncodePageVersionEdgeV1(uint8 *output, Size output_capacity,
 	for (i = 0; i < entry_count; i++)
 	{
 		if (!xlog_page_edge_entry_valid(&entries[i]) ||
+			!scn_page_token_follows(result_token, entries[i].before.mutation_token) ||
 			(i > 0 && entries[i - 1].block_id >= entries[i].block_id))
 			return false;
 		for (j = 0; j < i; j++)
@@ -192,6 +194,24 @@ XLogEncodePageVersionEdgeV1(uint8 *output, Size output_capacity,
 }
 
 #ifndef PGRAC_XLOG_PAGE_EDGE_ENCODER_ONLY
+
+/*
+ * Only a known local LSN has a position in our checkpoint stream.  Treat
+ * foreign or unmarked pages as preceding redo so their coordinates cannot
+ * enter the fpw_lsn used to recheck skipped images at insertion.
+ */
+static inline XLogRecPtr
+XLogPageLSNForFullPageWrite(Page page)
+{
+#ifdef USE_PGRAC_CLUSTER
+	int			origin;
+
+	if (cluster_shared_config &&
+		(!PageGetLSNOrigin(page, &origin) || origin != cluster_node_id))
+		return InvalidXLogRecPtr;
+#endif
+	return PageGetLSN(page);
+}
 
 /*
  * Guess the maximum buffer size required to store a compressed version of
@@ -926,7 +946,7 @@ XLogRecordAssemble(RmgrId rmid, uint8 info,
 		/* Determine if this block needs to be backed up.  STOP-06 explicit
 		 * FORCE_IMAGE wins over NO_IMAGE/WILL_INIT and !doPageWrites. */
 		{
-			XLogRecPtr	page_lsn = PageGetLSN(regbuf->page);
+			XLogRecPtr	page_lsn = XLogPageLSNForFullPageWrite(regbuf->page);
 
 			needs_backup = XLogPageVersionImageRequiredV1(regbuf->flags,
 				doPageWrites, page_lsn, RedoRecPtr);
@@ -1421,7 +1441,7 @@ XLogCheckBufferNeedsBackup(Buffer buffer)
 
 	page = BufferGetPage(buffer);
 
-	if (doPageWrites && PageGetLSN(page) <= RedoRecPtr)
+	if (doPageWrites && XLogPageLSNForFullPageWrite(page) <= RedoRecPtr)
 		return true;			/* buffer requires backup */
 
 	return false;				/* buffer does not need to be backed up */
@@ -1457,6 +1477,7 @@ XLogSaveBufferForHint(Buffer buffer, bool buffer_std)
 #ifdef USE_PGRAC_CLUSTER
 	bool rebuildable = false;
 	RfPageProducerBatchV1 hint_batch;
+	PageHeaderData coordinate = {0};
 
 	if (cluster_shared_config && !BufferIsLocal(buffer) && BufferIsPermanent(buffer))
 	{
@@ -1490,7 +1511,15 @@ XLogSaveBufferForHint(Buffer buffer, bool buffer_std)
 	 * only holding a share-lock on the page, we must take the buffer header
 	 * lock when we look at the LSN.
 	 */
-	lsn = BufferGetLSNAtomic(buffer);
+#ifdef USE_PGRAC_CLUSTER
+	if (cluster_shared_config)
+	{
+		BufferCopyLSNAtomic(buffer, (Page) &coordinate);
+		lsn = XLogPageLSNForFullPageWrite((Page) &coordinate);
+	}
+	else
+#endif
+		lsn = BufferGetLSNAtomic(buffer);
 
 	if (lsn <= RedoRecPtr)
 	{
@@ -1532,6 +1561,11 @@ XLogSaveBufferForHint(Buffer buffer, bool buffer_std)
 		else
 			memcpy(copied_buffer.data, origdata, BLCKSZ);
 
+#ifdef USE_PGRAC_CLUSTER
+		/* A concurrent hint writer may have restamped the source after unlock. */
+		if (cluster_shared_config)
+			PageCopyLSN(copied_buffer.data, (Page) &coordinate);
+#endif
 		XLogBeginInsert();
 
 		if (buffer_std)

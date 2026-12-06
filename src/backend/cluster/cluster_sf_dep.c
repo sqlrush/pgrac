@@ -22,6 +22,7 @@
 #include "access/xlog.h"
 #include "miscadmin.h"
 #include "port/atomics.h"
+#include "storage/latch.h"
 #include "storage/lwlock.h"
 #include "storage/proc.h"
 #include "storage/shmem.h"
@@ -222,6 +223,29 @@ cluster_sf_dep_shmem_register(void)
 	cluster_shmem_register_region(&cluster_sf_dep_region);
 }
 
+/* HELLO subscribers name their peer. Reply-slot subscribers reread their
+ * own binding when any existing connection is withdrawn or replaced. */
+static void
+sf_peer_capability_wake(int32 peer, bool binding_lost)
+{
+	uint32 event = WAIT_EVENT_PCM_PEER_HELLO + peer;
+
+	if (ProcGlobal == NULL || ProcGlobal->allProcs == NULL)
+		return;
+	pg_memory_barrier();
+	for (uint32 i = 0; i < ProcGlobal->allProcCount; i++) {
+		PGPROC *proc = &ProcGlobal->allProcs[i];
+		uint32 waiting = *(volatile uint32 *)&proc->wait_event_info;
+
+		if (waiting == WAIT_EVENT_PCM_ACQUIRE_MATERIAL || waiting == WAIT_EVENT_PCM_PEER_OBSERVATION
+			|| (event <= WAIT_EVENT_PCM_PEER_HELLO_LAST && waiting == event)
+			|| (binding_lost
+				&& (waiting == WAIT_EVENT_GCS_BLOCK_SHIP_WAIT
+					|| waiting == WAIT_EVENT_GCS_BLOCK_INVALIDATE_ACK_WAIT)))
+			SetLatch(&proc->procLatch);
+	}
+}
+
 /*
  * cluster_sf_note_peer_hello_capabilities_gen
  *
@@ -234,12 +258,35 @@ cluster_sf_dep_shmem_register(void)
 void
 cluster_sf_note_peer_hello_capabilities_gen(int32 peer_id, uint32 capabilities, uint32 generation)
 {
+	ClusterSfPeerCap before;
+	bool changed;
+
 	if (ClusterSfDep == NULL || peer_id < 0 || peer_id >= CLUSTER_MAX_NODES)
 		return;
-
 	LWLockAcquire(&ClusterSfDep->lock, LW_EXCLUSIVE);
+	before = ClusterSfDep->peer_capabilities[peer_id];
 	cluster_sf_peer_cap_note(&ClusterSfDep->peer_capabilities[peer_id], capabilities, generation);
+	changed = !before.valid || before.bits != capabilities
+			  || before.generation != ClusterSfDep->peer_capabilities[peer_id].generation;
 	LWLockRelease(&ClusterSfDep->lock);
+	if (changed)
+		sf_peer_capability_wake(peer_id, before.valid);
+}
+
+/* Serialize event enrollment and the final negative sample with the actual
+ * HELLO publisher. A live record is returned even when its word is zero. */
+bool
+cluster_sf_peer_hello_observe(int32 peer_id, bool enroll, ClusterSfPeerCap *out)
+{
+	if (ClusterSfDep == NULL || out == NULL || peer_id < 0 || peer_id >= CLUSTER_MAX_NODES
+		|| peer_id > WAIT_EVENT_PCM_PEER_HELLO_LAST - WAIT_EVENT_PCM_PEER_HELLO)
+		return false;
+	LWLockAcquire(&ClusterSfDep->lock, LW_SHARED);
+	*out = ClusterSfDep->peer_capabilities[peer_id];
+	if (!out->valid && enroll)
+		pgstat_report_wait_start(WAIT_EVENT_PCM_PEER_HELLO + peer_id);
+	LWLockRelease(&ClusterSfDep->lock);
+	return true;
 }
 
 bool
@@ -531,6 +578,25 @@ cluster_sf_peer_capability_record_snapshot(int32 peer_id, ClusterSfPeerCap *out)
 	return true;
 }
 
+bool
+cluster_sf_peer_capability_table_try_snapshot(ClusterSfPeerCap *out, uint32 capacity, bool *busy)
+{
+	if (busy != NULL)
+		*busy = false;
+	if (out != NULL)
+		MemSet(out, 0, Min(capacity, (uint32)CLUSTER_MAX_NODES) * sizeof(*out));
+	if (out == NULL || capacity != CLUSTER_MAX_NODES || ClusterSfDep == NULL)
+		return false;
+	if (!LWLockConditionalAcquire(&ClusterSfDep->lock, LW_SHARED)) {
+		if (busy != NULL)
+			*busy = true;
+		return false;
+	}
+	memcpy(out, ClusterSfDep->peer_capabilities, CLUSTER_MAX_NODES * sizeof(*out));
+	LWLockRelease(&ClusterSfDep->lock);
+	return true;
+}
+
 /* Required-capability positive sample; unavailable still exports no proof. */
 bool
 cluster_sf_peer_capability_word_sample(int32 peer_id, uint32 required_capabilities,
@@ -673,12 +739,17 @@ cluster_sf_peer_pcm_x_connection_generation(int32 peer_id, uint32 *generation)
 void
 cluster_sf_note_peer_disconnected_gen(int32 peer_id, uint32 generation)
 {
+	bool lost;
+
 	if (ClusterSfDep == NULL || peer_id < 0 || peer_id >= CLUSTER_MAX_NODES)
 		return;
 
 	LWLockAcquire(&ClusterSfDep->lock, LW_EXCLUSIVE);
-	(void)cluster_sf_peer_cap_invalidate_gen(&ClusterSfDep->peer_capabilities[peer_id], generation);
+	lost
+		= cluster_sf_peer_cap_invalidate_gen(&ClusterSfDep->peer_capabilities[peer_id], generation);
 	LWLockRelease(&ClusterSfDep->lock);
+	if (lost)
+		sf_peer_capability_wake(peer_id, true);
 }
 
 /*
@@ -692,13 +763,18 @@ cluster_sf_note_peer_disconnected_gen(int32 peer_id, uint32 generation)
 void
 cluster_sf_note_peer_disconnected(int32 peer_id)
 {
+	bool lost;
+
 	if (ClusterSfDep == NULL || peer_id < 0 || peer_id >= CLUSTER_MAX_NODES)
 		return;
 
 	LWLockAcquire(&ClusterSfDep->lock, LW_EXCLUSIVE);
+	lost = ClusterSfDep->peer_capabilities[peer_id].valid;
 	ClusterSfDep->peer_capabilities[peer_id].bits = 0;
 	ClusterSfDep->peer_capabilities[peer_id].valid = false;
 	LWLockRelease(&ClusterSfDep->lock);
+	if (lost)
+		sf_peer_capability_wake(peer_id, true);
 }
 
 /*

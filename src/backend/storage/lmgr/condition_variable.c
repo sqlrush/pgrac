@@ -16,6 +16,14 @@
  *-------------------------------------------------------------------------
  */
 
+/*
+ * PGRAC MODIFICATIONS
+ * Modified by: SqlRush <sqlrush@gmail.com>
+ *
+ * Allow a waiter to recheck its stop predicate after a latch wakeup
+ * and distinguish a signal, timeout and predicate change.
+ */
+
 #include "postgres.h"
 
 #include "miscadmin.h"
@@ -26,6 +34,7 @@
 #include "storage/proclist.h"
 #include "storage/spin.h"
 #include "utils/memutils.h"
+#include "utils/wait_event.h"
 
 /* Initially, we are not prepared to sleep on any condition variable. */
 static ConditionVariable *cv_sleep_target = NULL;
@@ -108,9 +117,9 @@ ConditionVariableSleep(ConditionVariable *cv, uint32 wait_event_info)
  *
  * See ConditionVariableSleep() for general usage.
  */
-bool
-ConditionVariableTimedSleep(ConditionVariable *cv, long timeout,
-							uint32 wait_event_info)
+static inline ConditionVariableWaitResult
+ConditionVariableTimedSleepInternal(ConditionVariable *cv, long timeout, uint32 wait_event_info,
+								   bool (*stop_wait)(void *), void *arg)
 {
 	long		cur_timeout = -1;
 	instr_time	start_time;
@@ -135,7 +144,7 @@ ConditionVariableTimedSleep(ConditionVariable *cv, long timeout,
 	if (cv_sleep_target != cv)
 	{
 		ConditionVariablePrepareToSleep(cv);
-		return false;
+		return CV_WAIT_SIGNALED;
 	}
 
 	/*
@@ -155,6 +164,21 @@ ConditionVariableTimedSleep(ConditionVariable *cv, long timeout,
 	while (true)
 	{
 		bool		done = false;
+
+		/* Publish before sampling. A process that changes the predicate
+		 * may find waiters by event and set their latches without removing
+		 * them from this CV. Its publication must order before its scan. */
+		if (stop_wait != NULL)
+		{
+			pgstat_report_wait_start(wait_event_info);
+			pg_memory_barrier();
+			if (stop_wait(arg))
+				return CV_WAIT_STOPPED;
+			/* A contended lock inside the predicate can replace the
+			 * published event. Enroll again before trusting that sample. */
+			if (*(volatile uint32 *) my_wait_event_info != wait_event_info)
+				goto check_timeout;
+		}
 
 		/*
 		 * Wait for latch to be set.  (If we're awakened for some other
@@ -197,10 +221,16 @@ ConditionVariableTimedSleep(ConditionVariable *cv, long timeout,
 		if (cv != cv_sleep_target)
 			done = true;
 
+		/* Recheck after every actual latch event, including a simultaneous
+		 * CV signal or timeout. The caller still owns CV cancellation. */
+		if (stop_wait != NULL && stop_wait(arg))
+			return CV_WAIT_STOPPED;
+
 		/* We were signaled, so return */
 		if (done)
-			return false;
+			return CV_WAIT_SIGNALED;
 
+		check_timeout:
 		/* If we're not done, update cur_timeout for next iteration */
 		if (timeout >= 0)
 		{
@@ -210,9 +240,34 @@ ConditionVariableTimedSleep(ConditionVariable *cv, long timeout,
 
 			/* Have we crossed the timeout threshold? */
 			if (cur_timeout <= 0)
-				return true;
+				return CV_WAIT_TIMED_OUT;
 		}
 	}
+}
+
+bool
+ConditionVariableTimedSleep(ConditionVariable *cv, long timeout, uint32 wait_event_info)
+{
+	return ConditionVariableTimedSleepInternal(cv, timeout, wait_event_info, NULL, NULL)
+		== CV_WAIT_TIMED_OUT;
+}
+
+ConditionVariableWaitResult
+ConditionVariableTimedSleepWithCheck(ConditionVariable *cv, long timeout, uint32 wait_event_info,
+								   bool (*stop_wait)(void *), void *arg)
+{
+	volatile ConditionVariableWaitResult result;
+
+	PG_TRY();
+	{
+		result = ConditionVariableTimedSleepInternal(cv, timeout, wait_event_info, stop_wait, arg);
+	}
+	PG_FINALLY();
+	{
+		pgstat_report_wait_end();
+	}
+	PG_END_TRY();
+	return result;
 }
 
 /*

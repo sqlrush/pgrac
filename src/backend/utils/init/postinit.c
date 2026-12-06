@@ -12,6 +12,12 @@
  *
  *
  *-------------------------------------------------------------------------
+ *
+ * PGRAC MODIFICATIONS
+ * Modified by: SqlRush <sqlrush@gmail.com>
+ * Install PCM wait cleanup before standalone recovery or a worker entry point.
+ *
+ *-------------------------------------------------------------------------
  */
 #include "postgres.h"
 
@@ -63,12 +69,15 @@
 #include "utils/pg_locale.h"
 #include "utils/portal.h"
 #include "utils/ps_status.h"
+#include "utils/resowner.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
 #include "utils/timeout.h"
 
 #ifdef USE_PGRAC_CLUSTER
+#include "cluster/cluster_guc.h"
 #include "cluster/cluster_grd.h" /* spec-2.24 D7 cleanup_on_backend_exit_callback */
+#include "cluster/cluster_pcm_lock.h"
 #include "cluster/cluster_gcs_block_dedup.h" /* spec-6.14 D11 eager exit-hook registration */
 #include "cluster/cluster_tx_enqueue.h" /* spec-8.4 D9 exact wait exit cleanup */
 #endif
@@ -662,6 +671,12 @@ BaseInit(void)
 	InitSync();
 	smgrinit();
 	InitBufferPoolAccess();
+#ifdef USE_PGRAC_CLUSTER
+	/* Standalone recovery and a worker's entry point can access shared
+	 * buffers before InitPostgres registers the normal backend hooks. */
+	if ((!IsUnderPostmaster || IsBackgroundWorker) && cluster_pcm_is_configured())
+		cluster_pcm_lock_register_backend_exit_hook();
+#endif
 
 	/*
 	 * Initialize temporary file access after pgstat, so that the temporary
@@ -827,6 +842,33 @@ InitPostgres(const char *in_dbname, Oid dboid,
 	 * Load relcache entries for the shared system catalogs.  This must create
 	 * at least entries for pg_database and catalogs used for authentication.
 	 */
+#ifdef USE_PGRAC_CLUSTER
+	if (cluster_shared_config && CurrentResourceOwner == NULL)
+	{
+		ResourceOwner owner = ResourceOwnerCreate(NULL, "shared catalog initialization");
+		MemoryContext oldcontext = CurrentMemoryContext;
+		volatile bool completed = false;
+
+		/* Control and ROOT hashing precede the first transaction here. */
+		CurrentResourceOwner = owner;
+		PG_TRY();
+		{
+			RelationCacheInitializePhase2();
+			completed = true;
+		}
+		PG_FINALLY();
+		{
+			MemoryContextSwitchTo(oldcontext);
+			CurrentResourceOwner = NULL;
+			ResourceOwnerRelease(owner, RESOURCE_RELEASE_BEFORE_LOCKS, completed, true);
+			ResourceOwnerRelease(owner, RESOURCE_RELEASE_LOCKS, completed, true);
+			ResourceOwnerRelease(owner, RESOURCE_RELEASE_AFTER_LOCKS, completed, true);
+			ResourceOwnerDelete(owner);
+		}
+		PG_END_TRY();
+	}
+	else
+#endif
 	RelationCacheInitializePhase2();
 
 	/*
@@ -876,6 +918,9 @@ InitPostgres(const char *in_dbname, Oid dboid,
 	 * their calls as no-op backstops for processes that skip InitPostgres.
 	 */
 	cluster_gcs_block_dedup_register_backend_exit_hook();
+	/* Ordinary backends release PCM waits before GRD cleanup (LIFO). */
+	if (IsUnderPostmaster || cluster_pcm_is_configured())
+		cluster_pcm_lock_register_backend_exit_hook();
 #endif
 
 	/* The autovacuum launcher is done here */

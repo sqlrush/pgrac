@@ -169,6 +169,14 @@ BufferGetLSNAtomic(Buffer buffer)
 {
 	return PageGetLSN(page.data);
 }
+void
+BufferCopyLSNAtomic(Buffer buffer, Page copy)
+{
+	PageCopyLSN(copy, page.data);
+}
+#define TEST_PAGE_CLOCK next_token
+#include "test_page_producer_clock.h"
+
 SCN
 cluster_scn_advance(void)
 {
@@ -304,6 +312,8 @@ terminal_census_publish(Buffer buffer, const ClusterHeapItlTerminalCensus *censu
 	RfPageProducerBatchV1 hint_batch pg_attribute_unused();
 	ClusterSpaceHintResult hint_result pg_attribute_unused() = CLUSTER_SPACE_HINT_NATIVE;
 	bool tuple_refs_changed = false;
+	bool same_plan = true;
+	uint8 eligible = census->terminal_mask;
 	uint8 i;
 #include "test_cluster_space_census_mutation.inc"
 }
@@ -1052,6 +1062,7 @@ UT_TEST(test_terminal_census_preserves_required_cleanup_and_versions_it)
 		PGAlignedBlock tuple_bytes;
 
 		(void)hint_setup(!missing);
+		expected_xlog_info = XLOG_FPI;
 		PageInitHeapPage(page.data, BLCKSZ, 0);
 		((PageHeader)page.data)->pd_block_scn = 20;
 		memset(&tuple_bytes, 0, sizeof(tuple_bytes));

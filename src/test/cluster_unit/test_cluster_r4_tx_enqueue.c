@@ -105,6 +105,7 @@ static ClusterLmdVertex test_wfg_waiter;
 static ClusterLmdVertex test_wfg_blocker;
 static int test_wait_publish_calls;
 static int test_wait_clear_calls;
+static int test_content_wait_clear_calls;
 static int test_wait_read_calls;
 static uint8 test_wait_kind;
 static uint64 test_wait_epoch;
@@ -113,6 +114,9 @@ static ClusterLmdWaitStateSnapshot test_wait_snapshot;
 static int test_wait_latch_calls;
 static int test_set_latch_calls[TEST_NSLOTS];
 static bool test_wait_latch_throws;
+static const ClusterTxLocator *test_wait_original;
+static ClusterTTStatusKey test_wait_hint;
+static uint16 test_finished_wrap;
 static bool test_wait_latch_sleeps;
 static bool test_wait_latch_delivers_cancel;
 static bool test_scripted_clock;
@@ -137,6 +141,39 @@ static int test_pending_fatal_deliveries;
 static bool test_cancel_token_pending;
 static uint64 test_current_mx_stats[CMX_STAT_COUNT];
 static sigjmp_buf test_fail_stop_stack;
+
+bool cluster_trace_tx_identity = false;
+static ClusterTxIdentityTraceKind test_trace_kinds[16];
+static ClusterTxIdentityTrace test_trace_rows[16];
+static unsigned test_trace_count;
+static unsigned test_resource_trace_count;
+static ClusterWaitTraceSite test_resource_trace_site;
+static uint64 test_resource_trace_seq;
+static uint32 test_resource_trace_xid;
+
+void
+cluster_tx_identity_trace_emit(ClusterTxIdentityTraceKind kind, const ClusterTxIdentityTrace *row)
+{
+	UT_ASSERT(cluster_trace_tx_identity);
+	UT_ASSERT(test_trace_count < lengthof(test_trace_rows));
+	test_trace_kinds[test_trace_count] = kind;
+	test_trace_rows[test_trace_count++] = *row;
+}
+
+void
+cluster_buffer_trace_tx_wait(ClusterWaitTraceSite site, uint64 wait_seq, uint32 tx_xid,
+							 uint64 request_seq)
+{
+	if (!cluster_trace_tx_identity)
+		return;
+	UT_ASSERT(test_trace_count > 0);
+	UT_ASSERT_EQ(request_seq, 0);
+	UT_ASSERT_EQ(wait_seq, test_trace_rows[test_trace_count - 1].wait_seq);
+	test_resource_trace_count++;
+	test_resource_trace_site = site;
+	test_resource_trace_seq = wait_seq;
+	test_resource_trace_xid = tx_xid;
+}
 
 PGPROC *MyProc;
 PROC_HDR *ProcGlobal;
@@ -278,6 +315,15 @@ cluster_tx_resolve_exact(const ClusterTxLocator *locator pg_attribute_unused(),
 {
 	int pos;
 
+	if (test_wait_original) {
+		UT_ASSERT_EQ(mode, CLUSTER_TX_RESOLVE_ROW_WAIT);
+		UT_ASSERT(memcmp(locator, test_wait_original, sizeof(*locator)) == 0);
+		test_resolve_pos++;
+		memset(out, 0, sizeof(*out));
+		*reason_out = CLUSTER_TX_RESOLVE_NONE;
+		return locator->tt_wrap == test_finished_wrap ? CLUSTER_TX_COMMITTED
+													  : CLUSTER_TX_IN_PROGRESS;
+	}
 	UT_ASSERT_EQ((int)mode, (int)CLUSTER_TX_RESOLVE_ROW_WAIT);
 	UT_ASSERT(test_resolve_count > 0);
 	pos = test_resolve_pos < test_resolve_count ? test_resolve_pos++ : test_resolve_count - 1;
@@ -336,6 +382,14 @@ cluster_lmd_wait_state_clear(ClusterLmdProcWaitState *ws)
 	test_real_wait_state_clear(ws);
 	test_wait_write_ws = NULL;
 	test_wait_read_result = test_real_wait_state_read_exact(ws, &test_wait_snapshot);
+}
+
+/* Diagnostic retirement is separate from the authoritative wait-state clear. */
+void
+cluster_content_trace_wait_clear(ClusterContentTraceWait kind)
+{
+	UT_ASSERT_EQ(kind, CLCONTENT_TX);
+	test_content_wait_clear_calls++;
 }
 
 ClusterLmdWaitStateReadResult
@@ -427,6 +481,16 @@ WaitLatch(Latch *latch pg_attribute_unused(), int wakeEvents pg_attribute_unused
 		  uint32 wait_event_info pg_attribute_unused())
 {
 	test_wait_latch_calls++;
+	if (test_wait_original) {
+		int previous = test_set_latch_calls[0];
+
+		/* The first notification is for the other incarnation. */
+		if (test_wait_latch_calls == 2)
+			test_finished_wrap = test_wait_original->tt_wrap;
+		cluster_txw_wake_waiters(&test_wait_hint);
+		UT_ASSERT_EQ(test_set_latch_calls[0], previous + 1);
+		return WL_LATCH_SET;
+	}
 	if (test_scripted_clock) {
 		UT_ASSERT(timeout > 0 && timeout <= CLUSTER_TXW_TICK_MS);
 		test_clock_ms += UINT64_C(75000);
@@ -551,6 +615,9 @@ reset_fixture(void)
 {
 	ClusterTxwShmem *state = (ClusterTxwShmem *)test_txw_storage;
 
+	cluster_trace_tx_identity = false;
+	test_trace_count = 0;
+	test_resource_trace_count = 0;
 	memset(test_txw_storage, 0, sizeof(test_txw_storage));
 	state->nslots = TEST_NSLOTS;
 	pg_atomic_init_u32(&state->active_waiters, 0);
@@ -595,6 +662,7 @@ reset_fixture(void)
 	memset(&test_wfg_blocker, 0, sizeof(test_wfg_blocker));
 	test_wait_publish_calls = 0;
 	test_wait_clear_calls = 0;
+	test_content_wait_clear_calls = 0;
 	test_wait_read_calls = 0;
 	test_wait_kind = 0;
 	test_wait_epoch = 0;
@@ -604,6 +672,7 @@ reset_fixture(void)
 	memset(test_set_latch_calls, 0, sizeof(test_set_latch_calls));
 	memset(test_current_mx_stats, 0, sizeof(test_current_mx_stats));
 	test_wait_latch_throws = false;
+	test_wait_original = NULL;
 	test_wait_latch_sleeps = false;
 	test_wait_latch_delivers_cancel = false;
 	test_scripted_clock = false;
@@ -713,6 +782,7 @@ assert_panic_before_cleanup_mutation(const TestD9AuthoritySnapshot *before)
 	UT_ASSERT_EQ(test_wfg_cancel_calls, 0);
 	UT_ASSERT_EQ(test_wfg_exact_cancel_calls, 0);
 	UT_ASSERT_EQ(test_wait_clear_calls, 0);
+	UT_ASSERT_EQ(test_content_wait_clear_calls, 0);
 	assert_d9_authorities_equal(before);
 }
 
@@ -769,6 +839,7 @@ UT_TEST(test_live_post_registration_terminal_race_resolves)
 	ClusterTxResolveReason reason = CLUSTER_TX_RESOLVE_PROTOCOL;
 
 	reset_fixture();
+	cluster_trace_tx_identity = true;
 	script_resolve(0, CLUSTER_TX_IN_PROGRESS, CLUSTER_TX_RESOLVE_NONE);
 	script_resolve(1, CLUSTER_TX_ABORTED, CLUSTER_TX_RESOLVE_NONE);
 	UT_ASSERT_EQ(cluster_tx_enqueue_wait_exact(&locator, 1000, &reason), CLUSTER_TXW_RESOLVED);
@@ -789,6 +860,21 @@ UT_TEST(test_live_post_registration_terminal_race_resolves)
 	UT_ASSERT_EQ(test_wfg_blocker.cluster_epoch, TEST_EPOCH);
 	UT_ASSERT_EQ((int)test_wfg_blocker.xid, (int)locator.xid);
 	UT_ASSERT_EQ(test_wait_latch_calls, 0);
+	UT_ASSERT_EQ(test_trace_count, 2);
+	UT_ASSERT_EQ(test_trace_kinds[0], CLTXID_WAIT_TARGET);
+	UT_ASSERT_EQ(test_trace_kinds[1], CLTXID_WAIT_END);
+	UT_ASSERT(test_trace_rows[0].target_known);
+	UT_ASSERT(!test_trace_rows[0].tt_known);
+	UT_ASSERT(!test_trace_rows[0].generation_known);
+	UT_ASSERT_EQ(test_trace_rows[0].uba0, locator.uba.raw[0]);
+	UT_ASSERT_EQ(test_trace_rows[0].uba1, locator.uba.raw[1]);
+	UT_ASSERT_EQ(test_trace_rows[0].itl_wrap, locator.tt_wrap);
+	UT_ASSERT_EQ(test_trace_rows[0].wait_seq, test_trace_rows[1].wait_seq);
+	UT_ASSERT_EQ(test_trace_rows[1].status, CLUSTER_TXW_RESOLVED);
+	UT_ASSERT_EQ(test_resource_trace_count, 1);
+	UT_ASSERT_EQ(test_resource_trace_site, CLWAIT_SITE_TX_TARGET);
+	UT_ASSERT_EQ(test_resource_trace_seq, test_trace_rows[0].wait_seq);
+	UT_ASSERT_EQ(test_resource_trace_xid, locator.xid);
 	assert_slot_clean();
 }
 
@@ -1138,20 +1224,69 @@ UT_TEST(test_error_longjmp_runs_same_cleanup_funnel)
 	}
 }
 
-UT_TEST(test_hint_waker_matches_source_discriminant_only)
+UT_TEST(test_hint_waker_matches_exact_source_key)
 {
 	ClusterTTStatusKey source = test_source_key();
+	ClusterTTStatusKey other = source;
 
 	reset_fixture();
-	memcpy(&ClusterTxw->slots[0], &source, sizeof(source));
-	ClusterTxw->slots[0].waiting = 1;
-	memcpy(&ClusterTxw->slots[1], &source, sizeof(source));
-	ClusterTxw->slots[1].waiting = 2;
-	pg_atomic_write_u32(&ClusterTxw->active_waiters, 2);
+	other.cluster_epoch++;
+	UT_ASSERT(txw_slot_set(0, &source, false));
+	UT_ASSERT(txw_slot_set(1, &other, false));
 	cluster_txw_wake_waiters(&source);
 	UT_ASSERT_EQ(test_set_latch_calls[0], 1);
 	UT_ASSERT_EQ(test_set_latch_calls[1], 0);
-	UT_ASSERT_EQ(pg_atomic_read_u64(&ClusterTxw->wakeup_count), 1);
+}
+
+UT_TEST(test_terminal_hint_signals_matching_target)
+{
+	ClusterTTStatusKey hint = test_source_key();
+	ClusterTxLocator target = test_locator();
+	ClusterTxLocator other = target;
+
+	reset_fixture();
+	cluster_trace_tx_identity = true;
+	hint.origin_node_id = uba_origin_node_id(target.uba);
+	hint.tt_slot_id = cluster_tt_slot_offset_to_id(uba_get_tt_slot_offset(target.uba));
+	other.xid++;
+	UT_ASSERT(txw_target_slot_set_if_free(0, &target));
+	UT_ASSERT(txw_target_slot_set_if_free(1, &other));
+	hint.origin_node_id++;
+	cluster_txw_wake_waiters(&hint);
+	UT_ASSERT_EQ(test_set_latch_calls[0], 0);
+	hint.origin_node_id--;
+	hint.tt_slot_id++;
+	cluster_txw_wake_waiters(&hint);
+	UT_ASSERT_EQ(test_set_latch_calls[0], 0);
+	hint.tt_slot_id--;
+	cluster_txw_wake_waiters(&hint);
+	UT_ASSERT_EQ(test_set_latch_calls[0], 1);
+	UT_ASSERT_EQ(test_set_latch_calls[1], 0);
+	UT_ASSERT_EQ(test_trace_kinds[2], CLTXID_WAKE);
+	UT_ASSERT_EQ(test_trace_rows[2].status, CLUSTER_TXW_SLOT_TARGET);
+	UT_ASSERT_EQ(test_trace_rows[3].skipped_targets, 1);
+}
+
+UT_TEST(test_wrong_incarnation_hint_requires_original_target_to_finish)
+{
+	ClusterTxLocator original = test_locator();
+	ClusterTxLocator reused = original;
+	ClusterTxResolveReason reason;
+
+	reset_fixture();
+	reused.tt_wrap++;
+	test_wait_original = &original;
+	test_wait_hint = test_source_key();
+	test_wait_hint.origin_node_id = uba_origin_node_id(reused.uba);
+	test_wait_hint.tt_slot_id = cluster_tt_slot_offset_to_id(uba_get_tt_slot_offset(reused.uba));
+	test_wait_hint.local_xid = reused.xid;
+	test_finished_wrap = reused.tt_wrap;
+	UT_ASSERT_EQ(cluster_tx_enqueue_wait_exact(&original, 1000, &reason), CLUSTER_TXW_RESOLVED);
+	UT_ASSERT_EQ(reason, CLUSTER_TX_RESOLVE_NONE);
+	UT_ASSERT_EQ(test_wait_latch_calls, 2);
+	UT_ASSERT_EQ(test_resolve_pos, 4);
+	test_wait_original = NULL;
+	assert_slot_clean();
 }
 
 UT_TEST(test_current_mx_waker_counts_only_current_source)
@@ -1159,6 +1294,7 @@ UT_TEST(test_current_mx_waker_counts_only_current_source)
 	ClusterTTStatusKey source = test_source_key();
 
 	reset_fixture();
+	cluster_trace_tx_identity = true;
 	UT_ASSERT(txw_slot_set(0, &source, true));
 	UT_ASSERT(txw_slot_set(1, &source, false));
 	cluster_txw_wake_waiters(&source);
@@ -1166,6 +1302,13 @@ UT_TEST(test_current_mx_waker_counts_only_current_source)
 	UT_ASSERT_EQ(test_set_latch_calls[1], 1);
 	UT_ASSERT_EQ(pg_atomic_read_u64(&ClusterTxw->wakeup_count), 2);
 	UT_ASSERT_EQ(test_current_mx_stats[CMX_STAT_WAKEUP], 1);
+	UT_ASSERT_EQ(test_trace_count, 3);
+	UT_ASSERT_EQ(test_trace_rows[0].peer_procno, 0);
+	UT_ASSERT_EQ(test_trace_rows[1].peer_procno, 1);
+	UT_ASSERT_EQ(test_trace_rows[0].status, CLUSTER_TXW_SLOT_SOURCE_CURRENT_MX);
+	UT_ASSERT_EQ(test_trace_rows[1].status, CLUSTER_TXW_SLOT_SOURCE);
+	UT_ASSERT_EQ(test_trace_kinds[2], CLTXID_WAKE_SUMMARY);
+	UT_ASSERT_EQ(test_trace_rows[2].count, 2);
 }
 
 UT_TEST(test_current_mx_source_wait_consumes_deadlock_token_after_cleanup)
@@ -1174,6 +1317,7 @@ UT_TEST(test_current_mx_source_wait_consumes_deadlock_token_after_cleanup)
 	uint64 deadline_mono_us = 0;
 
 	reset_fixture();
+	cluster_trace_tx_identity = true;
 	test_cancel_token_pending = true;
 	UT_ASSERT_EQ(cluster_tx_enqueue_wait_current_mx(&source, 1000, &deadline_mono_us),
 				 CLUSTER_TXW_DEADLOCK);
@@ -1181,6 +1325,10 @@ UT_TEST(test_current_mx_source_wait_consumes_deadlock_token_after_cleanup)
 	UT_ASSERT(!test_cancel_token_pending);
 	UT_ASSERT_EQ(test_wait_clear_calls, 1);
 	UT_ASSERT_EQ(test_wfg_exact_cancel_calls, 1);
+	UT_ASSERT_EQ(test_resource_trace_count, 1);
+	UT_ASSERT_EQ(test_resource_trace_site, CLWAIT_SITE_TX_SOURCE);
+	UT_ASSERT_EQ(test_resource_trace_seq, test_trace_rows[0].wait_seq);
+	UT_ASSERT_EQ(test_resource_trace_xid, source.local_xid);
 	assert_slot_clean();
 }
 
@@ -1253,6 +1401,7 @@ UT_TEST(test_backend_exit_cleans_exact_target_and_allows_procno_reuse)
 	UT_ASSERT(!test_wfg_live);
 	UT_ASSERT_EQ(test_wait_clear_calls, 1);
 	UT_ASSERT_EQ(test_wait_read_result, CLUSTER_LMD_WAIT_STATE_READ_INACTIVE);
+	UT_ASSERT_EQ(test_content_wait_clear_calls, 1);
 	assert_slot_clean();
 
 	/* Re-entry after cleanup is a no-op, and the reused procno is writable. */
@@ -1260,6 +1409,7 @@ UT_TEST(test_backend_exit_cleans_exact_target_and_allows_procno_reuse)
 	UT_ASSERT_EQ(test_wfg_cancel_calls, 0);
 	UT_ASSERT_EQ(test_wfg_exact_cancel_calls, 1);
 	UT_ASSERT_EQ(test_wait_clear_calls, 1);
+	UT_ASSERT_EQ(test_content_wait_clear_calls, 1);
 	UT_ASSERT(txw_target_slot_set_if_free(0, &locator));
 	UT_ASSERT_EQ(pg_atomic_read_u32(&ClusterTxw->active_waiters), 1);
 	txw_slot_clear(0, CLUSTER_TXW_SLOT_TARGET);
@@ -1288,6 +1438,7 @@ UT_TEST(test_backend_exit_cleans_exact_source_and_allows_procno_reuse)
 	UT_ASSERT(!test_wfg_live);
 	UT_ASSERT_EQ(test_wait_clear_calls, 1);
 	UT_ASSERT_EQ(test_wait_read_result, CLUSTER_LMD_WAIT_STATE_READ_INACTIVE);
+	UT_ASSERT_EQ(test_content_wait_clear_calls, 1);
 	assert_slot_clean();
 
 	/* A duplicate callback is harmless and the procno can be reused now. */
@@ -1295,6 +1446,7 @@ UT_TEST(test_backend_exit_cleans_exact_source_and_allows_procno_reuse)
 	UT_ASSERT_EQ(test_wfg_cancel_calls, 0);
 	UT_ASSERT_EQ(test_wfg_exact_cancel_calls, 1);
 	UT_ASSERT_EQ(test_wait_clear_calls, 1);
+	UT_ASSERT_EQ(test_content_wait_clear_calls, 1);
 	UT_ASSERT(txw_target_slot_set_if_free(0, &locator));
 	UT_ASSERT_EQ(pg_atomic_read_u32(&ClusterTxw->active_waiters), 1);
 	txw_slot_clear(0, CLUSTER_TXW_SLOT_TARGET);
@@ -1325,6 +1477,7 @@ UT_TEST(test_source_normal_cleanup_cancels_wfg_before_state_and_slot)
 	UT_ASSERT_EQ(test_cleanup_events[1], 'W');
 	UT_ASSERT_EQ(test_wfg_cancel_calls, 0);
 	UT_ASSERT_EQ(test_wfg_exact_cancel_calls, 1);
+	UT_ASSERT_EQ(test_content_wait_clear_calls, 1);
 	assert_slot_clean();
 }
 
@@ -1350,6 +1503,7 @@ UT_TEST(test_source_error_cleanup_cancels_wfg_before_state_and_slot)
 	UT_ASSERT_EQ(test_cleanup_events[1], 'W');
 	UT_ASSERT_EQ(test_wfg_cancel_calls, 0);
 	UT_ASSERT_EQ(test_wfg_exact_cancel_calls, 1);
+	UT_ASSERT_EQ(test_content_wait_clear_calls, 1);
 	assert_slot_clean();
 }
 
@@ -1671,10 +1825,81 @@ UT_TEST(test_backend_exit_counter_underflow_fails_stop_without_freeing_slot)
 	ClusterTxw->slots[0].waiting = CLUSTER_TXW_SLOT_FREE;
 }
 
+UT_TEST(test_wait_snapshot_copies_real_source_and_target_without_mutation)
+{
+	ClusterTTStatusKey source = test_source_key();
+	ClusterTxLocator locator = test_locator();
+	ClusterTxWaitSnapshot rows[2];
+	char before[sizeof(test_txw_storage)];
+	int copied = -1;
+	int required = -1;
+
+	reset_fixture();
+	UT_ASSERT(txw_slot_set(0, &source, false));
+	UT_ASSERT(txw_target_slot_set_if_free(1, &locator));
+	memcpy(before, test_txw_storage, sizeof(before));
+	UT_ASSERT(cluster_tx_enqueue_snapshot(rows, 2, &copied, &required));
+	UT_ASSERT_EQ(copied, 2);
+	UT_ASSERT_EQ(required, 2);
+	UT_ASSERT_EQ(rows[0].procno, 0);
+	UT_ASSERT_EQ(rows[0].kind, CLUSTER_TXW_SLOT_SOURCE);
+	UT_ASSERT_EQ(memcmp(&rows[0].source_key, &source, sizeof(source)), 0);
+	UT_ASSERT_EQ(rows[1].procno, 1);
+	UT_ASSERT_EQ(rows[1].kind, CLUSTER_TXW_SLOT_TARGET);
+	UT_ASSERT_EQ(memcmp(&rows[1].target_locator, &locator, sizeof(locator)), 0);
+	UT_ASSERT_EQ(memcmp(before, test_txw_storage, sizeof(before)), 0);
+}
+
+UT_TEST(test_wait_snapshot_truncation_is_not_empty)
+{
+	ClusterTTStatusKey key = test_source_key();
+	ClusterTxWaitSnapshot rows[2];
+	ClusterTxWaitSnapshot sentinel;
+	int copied;
+	int required;
+
+	reset_fixture();
+	UT_ASSERT(txw_slot_set(0, &key, true));
+	key.local_xid++;
+	UT_ASSERT(txw_slot_set(1, &key, false));
+	memset(rows, 0xa5, sizeof(rows));
+	sentinel = rows[1];
+	UT_ASSERT(cluster_tx_enqueue_snapshot(rows, 1, &copied, &required));
+	UT_ASSERT_EQ(copied, 1);
+	UT_ASSERT_EQ(required, 2);
+	UT_ASSERT_EQ(rows[0].kind, CLUSTER_TXW_SLOT_SOURCE_CURRENT_MX);
+	UT_ASSERT_EQ(memcmp(&sentinel, &rows[1], sizeof(sentinel)), 0);
+	UT_ASSERT(cluster_tx_enqueue_snapshot(NULL, 0, &copied, &required));
+	UT_ASSERT_EQ(copied, 0);
+	UT_ASSERT_EQ(required, 2);
+	UT_ASSERT_EQ(pg_atomic_read_u32(&ClusterTxw->active_waiters), 2);
+}
+
+UT_TEST(test_wait_snapshot_unavailable_and_invalid_are_not_empty)
+{
+	int copied = 9;
+	int required = 9;
+
+	reset_fixture();
+	UT_ASSERT(cluster_tx_enqueue_snapshot(NULL, 0, &copied, &required));
+	UT_ASSERT_EQ(copied, 0);
+	UT_ASSERT_EQ(required, 0);
+	ClusterTxw = NULL;
+	UT_ASSERT(!cluster_tx_enqueue_snapshot(NULL, 0, &copied, &required));
+	reset_fixture();
+	UT_ASSERT(!cluster_tx_enqueue_snapshot(NULL, 1, &copied, &required));
+	UT_ASSERT(!cluster_tx_enqueue_snapshot(NULL, -1, &copied, &required));
+	UT_ASSERT(!cluster_tx_enqueue_snapshot(NULL, 0, NULL, &required));
+	UT_ASSERT(!cluster_tx_enqueue_snapshot(NULL, 0, &copied, NULL));
+}
+
 int
 main(void)
 {
-	UT_PLAN(44);
+	UT_PLAN(49);
+	UT_RUN(test_wait_snapshot_copies_real_source_and_target_without_mutation);
+	UT_RUN(test_wait_snapshot_truncation_is_not_empty);
+	UT_RUN(test_wait_snapshot_unavailable_and_invalid_are_not_empty);
 	UT_RUN(test_parallel_tx_wait_preserves_group_and_exact_cancel_identity);
 	UT_RUN(test_exact_wait_abi_and_shmem_size_are_frozen);
 	UT_RUN(test_fixed_false_precedes_malformed_and_shared_state);
@@ -1694,7 +1919,9 @@ main(void)
 	UT_RUN(test_reentrant_source_and_target_slots_are_not_overwritten);
 	UT_RUN(test_wfg_capacity_refusal_runs_full_cleanup);
 	UT_RUN(test_error_longjmp_runs_same_cleanup_funnel);
-	UT_RUN(test_hint_waker_matches_source_discriminant_only);
+	UT_RUN(test_hint_waker_matches_exact_source_key);
+	UT_RUN(test_terminal_hint_signals_matching_target);
+	UT_RUN(test_wrong_incarnation_hint_requires_original_target_to_finish);
 	UT_RUN(test_current_mx_waker_counts_only_current_source);
 	UT_RUN(test_current_mx_source_wait_consumes_deadlock_token_after_cleanup);
 	UT_RUN(test_current_mx_active_poll_retries_without_dormant_source);

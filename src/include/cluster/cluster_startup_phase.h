@@ -179,6 +179,8 @@ typedef struct PhaseRunFailContext {
 extern const char *cluster_startup_phase_to_string(ClusterStartupPhase phase);
 extern ClusterStartupPhase cluster_current_phase(void);
 extern TimestampTz cluster_phase_started_at(ClusterStartupPhase phase);
+/* Original phase-3 deadline passed to StartupXLOG; zero when none was issued. */
+extern TimestampTz cluster_phase3_startup_deadline(void);
 
 
 /* ----------
@@ -250,8 +252,8 @@ extern void cluster_phase_history_format(char *buf, size_t size);
  *	cluster_phase_started_at, cluster_phase_elapsed_seconds,
  *	cluster_phase_history_format).
  *
- *	LWLock LWTRANCHE_CLUSTER_STARTUP_PHASE guards the struct.
- *	cluster_advance_phase takes LW_EXCLUSIVE; readers take LW_SHARED.
+ *	PGRAC: the postmaster publishes phase payload under a change counter.
+ *	The LWLock continues to protect the independent authority binding.
  * ============================================================ */
 
 typedef struct PhaseHistoryEntry {
@@ -269,8 +271,9 @@ typedef enum ClusterAuthorityReadiness {
 } ClusterAuthorityReadiness;
 
 typedef struct ClusterPhaseSharedState {
-	LWLock lwlock;					/* LWTRANCHE_CLUSTER_STARTUP_PHASE */
-	pg_atomic_uint32 current_phase; /* AD-023 A1: lock-free reads */
+	LWLock lwlock;						 /* LWTRANCHE_CLUSTER_STARTUP_PHASE */
+	pg_atomic_uint32 current_phase;		 /* single-word lock-free reads */
+	pg_atomic_uint32 phase_change_count; /* PGRAC: sole postmaster writer */
 	TimestampTz phase_start_times[CLUSTER_PHASE_LAST + 1];
 	PhaseHistoryEntry phase_history[CLUSTER_PHASE_HISTORY_RING_SIZE];
 	int phase_history_count; /* total entries ever written (lifetime) */
@@ -291,6 +294,7 @@ typedef struct ClusterPhaseSharedState {
 	uint64 authority_storage_generation;
 	ClusterFenceAuthorityProof authority_fence;
 	ClusterFormationSnapshotV1 authority_formation;
+	pg_atomic_uint64 startup_recovery_deadline;
 } ClusterPhaseSharedState;
 
 
@@ -345,6 +349,7 @@ struct ClusterQvotecAdmissionCheck;
 extern bool
 cluster_authority_serving_admission_current_v1(const struct ClusterQvotecAdmissionCheck *check,
 											   bool *pending);
+extern bool cluster_authority_wait_for_admission_publication(void);
 extern bool cluster_authority_serving_rebind_lmon(void);
 /* RF-ROOT P6 (L5 shutdown handoff): the committed LEAVER's serving rebind
  * (no local episode closes for its own departure; re-stamps from its own

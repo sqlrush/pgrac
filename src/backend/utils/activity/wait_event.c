@@ -24,6 +24,8 @@
  *	  Modified by: SqlRush <sqlrush@gmail.com>
  *	  Stage:        0.11
  *
+ *	  Register the local startup-phase publication snapshot wait.
+ *
  *	  Wired the 10 cluster wait classes (PG_WAIT_CLUSTER_* defined in
  *	  cluster_wait_events.h) into pgstat_get_wait_event_type() and
  *	  pgstat_get_wait_event(), and added 10 sub-helpers
@@ -940,6 +942,9 @@ pgstat_get_wait_cluster_pcm(WaitEventCluster w)
 {
 	const char *event_name = "unknown wait event";
 
+	if (w >= WAIT_EVENT_PCM_PEER_HELLO && w <= WAIT_EVENT_PCM_PEER_HELLO_LAST)
+		return "ClusterPcmPeerHello";
+
 	switch (w) {
 	case WAIT_EVENT_PCM_BLOCK_READ_N_S:
 		event_name = "PcmBlockReadNS";
@@ -1053,8 +1058,29 @@ pgstat_get_wait_cluster_pcm(WaitEventCluster w)
 	case WAIT_EVENT_GCS_MULTIXACT_MEMBER_PROOF_WAIT:
 		event_name = "GcsMultixactMemberProofWait";
 		break;
+	case WAIT_EVENT_PCM_PRIOR_ROUND:
+		event_name = "PcmPriorRound";
+		break;
+	case WAIT_EVENT_PCM_NATIVE_SLOT:
+		event_name = "PcmNativeSlot";
+		break;
+	case WAIT_EVENT_PCM_ACQUIRE_MATERIAL:
+		event_name = "ClusterPcmAcquireMaterial";
+		break;
+	case WAIT_EVENT_PCM_S_BARRIER:
+		event_name = "PcmSBarrier";
+		break;
 	case WAIT_EVENT_GCS_MULTIXACT_STATS_WAIT:
 		event_name = "GcsMultixactStatsWait";
+		break;
+	case WAIT_EVENT_PCM_NATIVE_CHANGE:
+		event_name = "ClusterPcmNativeChange";
+		break;
+	case WAIT_EVENT_PCM_PEER_OBSERVATION:
+		event_name = "ClusterPcmPeerObservation";
+		break;
+	case WAIT_EVENT_PCM_GRD_CAPACITY:
+		event_name = "ClusterPcmGrdCapacity";
 		break;
 	default:
 		break;
@@ -1428,6 +1454,9 @@ pgstat_get_wait_cluster_startup_phase(WaitEventCluster w)
 		break;
 	case WAIT_EVENT_CLUSTER_STARTUP_PHASE_4:
 		event_name = "ClusterStartupPhase4Wait";
+		break;
+	case WAIT_EVENT_CLUSTER_STARTUP_PHASE_PUBLISH:
+		event_name = "ClusterStartupPhasePublishWait";
 		break;
 	default:
 		break;

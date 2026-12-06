@@ -41,6 +41,16 @@
 #include "storage/bufmgr.h"
 #include "storage/proc.h"
 
+#ifdef USE_PGRAC_CLUSTER
+#include "cluster/cluster_pcm_own.h"
+
+static void
+buffer_wake_pcm_native_waiters(int buf_id)
+{
+	ConditionVariableBroadcast(BufferDescriptorGetIOCV(GetBufferDescriptor(buf_id)));
+}
+#endif
+
 BufferDescPadded *BufferDescriptors;
 char	   *BufferBlocks;
 ConditionVariableMinimallyPadded *BufferIOCVArray;
@@ -174,6 +184,10 @@ InitBufferPool(void)
 		/* Correct last entry of linked list */
 		GetBufferDescriptor(NBuffers - 1)->freeNext = FREENEXT_END_OF_LIST;
 	}
+
+#ifdef USE_PGRAC_CLUSTER
+	cluster_pcm_native_wakeup_hook = buffer_wake_pcm_native_waiters;
+#endif
 
 	/* Init other shared buffer-management stuff */
 	StrategyInitialize(!foundDescs);

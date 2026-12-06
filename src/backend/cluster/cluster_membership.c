@@ -25,6 +25,7 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "cluster/cluster_pcm_wakeup.h"
 #include "cluster/cluster_storage_quorum.h"
 
 #include "cluster/cluster_guc.h" /* cluster_node_id (spec-5.22e D5-8) */
@@ -117,9 +118,11 @@ membership_cut_write_end(uint64 generation)
 	pg_write_barrier();
 	if (generation == 0 || pg_atomic_read_u64(MembershipCutGeneration) != generation + 1) {
 		pg_atomic_write_u64(MembershipCutGeneration, UINT64_MAX);
+		cluster_pcm_wake_gate_waiters();
 		return;
 	}
 	pg_atomic_write_u64(MembershipCutGeneration, generation + 2);
+	cluster_pcm_wake_gate_waiters();
 }
 
 /* node_id is a declared-topology index in [0, CLUSTER_MAX_NODES) */

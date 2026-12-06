@@ -57,6 +57,20 @@ typedef struct ClusterPageWalInstallV1 {
 	uint16 source_slot;
 } ClusterPageWalInstallV1;
 
+/* Retry one source reservation outside content and header locks. */
+extern void cluster_page_wal_wait_for_source_v1(const ClusterWalSourceRef *source);
+
+static inline bool
+cluster_page_wal_image_layout_valid_v1(const char page[BLCKSZ])
+{
+	const PageHeader header = (const PageHeader)page;
+
+	return !PageIsNew((Page)page) && PageGetPageSize((Page)page) == BLCKSZ
+		   && PageGetPageLayoutVersion((Page)page) == PG_PAGE_LAYOUT_VERSION
+		   && header->pd_lower >= SizeOfPageHeaderData && header->pd_lower <= header->pd_upper
+		   && header->pd_upper <= header->pd_special && header->pd_special <= BLCKSZ;
+}
+
 /* Pure carrier consistency. Validation cannot certify a new flush or grant
  * authority. The match helper also requires aligned page bytes and an
  * independently selected physical address. */
@@ -108,10 +122,31 @@ extern bool cluster_page_wal_flush_source_v1(const ClusterPageWalBindingV1 *bind
 											 ClusterPageWalBindingV1 *certified);
 extern bool cluster_page_wal_same_mutation_v1(const ClusterPageWalBindingV1 *a,
 											  const ClusterPageWalBindingV1 *b);
+static inline bool
+cluster_page_wal_same_source_v1(const ClusterWalSourceRef *a, const ClusterWalSourceRef *b)
+{
+	return memcmp(&a->claim.identity, &b->claim.identity, sizeof(a->claim.identity)) == 0
+		   && a->claim.database_incarnation == b->claim.database_incarnation
+		   && a->claim.max_config_generation == b->claim.max_config_generation
+		   && memcmp(a->claim.claim_sha256, b->claim.claim_sha256, 32) == 0
+		   && a->timeline == b->timeline;
+}
+
+/* Two distinct WAL records can describe one page version. Two descriptions
+ * of the same immutable record must agree on its boundary and contents. */
+static inline bool
+cluster_page_wal_record_conflicts_v1(const ClusterPageWalBindingV1 *a,
+									 const ClusterPageWalBindingV1 *b)
+{
+	return a->record_start == b->record_start
+		   && cluster_page_wal_same_source_v1(&a->source, &b->source)
+		   && (a->record_end != b->record_end || a->record_crc != b->record_crc
+			   || a->rmid != b->rmid || a->info != b->info);
+}
 
 extern Size cluster_page_wal_shmem_size(void);
 extern void cluster_page_wal_shmem_init(void);
-extern void cluster_page_wal_shmem_register(void);
+extern void cluster_page_wal_shmem_register(void (*notify)(void));
 
 /* Cold redo failure latches before releasing the suspect page's content-X.
  * Allocation/error-free, shared across processes, reset only with new shared
@@ -216,12 +251,25 @@ extern bool cluster_page_wal_output_snapshot_v1(Buffer buffer, ClusterPageWalBin
 /* Exact empty latest slot under the output owner's existing content lock.
  * A failed snapshot is not evidence of absence. No PI or I/O permission. */
 extern bool cluster_page_wal_output_binding_absent_v1(Buffer buffer);
+/* Exact clean SPACE source under content-X: latest, first and first LSN are empty. */
+extern bool cluster_page_wal_clean_source_unbound_v1(struct BufferDesc *buf);
 
 /* Strict frozen PI projection under the descriptor header lock. No pin or
  * content lock is borrowed; !BM_VALID/PI/N/no-I/O excludes byte mutation.
  * The caller must revalidate descriptor generation before any discard. */
 extern bool cluster_page_wal_pi_snapshot_locked_v1(struct BufferDesc *buf,
 												   ClusterPageWalBindingV1 *out);
+
+/* UNATTRIBUTED requires both native WAL slots and the first floor to be empty. */
+extern ClusterPageWalCaptureResultV1
+cluster_page_wal_resident_pi_snapshot_locked_v1(struct BufferDesc *buf,
+												ClusterPageWalBindingV1 *out);
+
+/* Exact first duty (empty or attributed) copied under the native header.
+ * Incomplete publication or unattributed first is refused. No reference is acquired. */
+extern bool cluster_page_wal_pi_first_snapshot_locked_v1(struct BufferDesc *buf,
+														 ClusterPageWalRefV1 *ref,
+														 ClusterPageWalBindingV1 *binding);
 
 /* Original cached-X eviction owner: header locked, exact X+REVOKING fence,
  * clean bytes and only the caller's optional pin. An absent attribution is
@@ -241,7 +289,27 @@ cluster_page_wal_eviction_snapshot_locked_v1(struct BufferDesc *buf,
 extern bool cluster_page_wal_prepare_install_v1(Buffer buffer,
 												const ClusterPageWalBindingV1 *carrier, Page image,
 												ClusterPageWalInstallV1 *prepared);
+extern bool cluster_page_wal_prepare_install_with_wait_v1(Buffer buffer,
+														  const ClusterPageWalBindingV1 *carrier,
+														  Page image,
+														  ClusterPageWalInstallV1 *prepared,
+														  bool *capacity_wait);
+/* Original first-fill IO, content-X and exact native delivery fence. This
+ * prepares attribution only; the caller publishes in the same lock hold. */
+struct BufferDesc;
+struct ClusterPcmOwnSnapshot;
+/* Default-off read-only input-refusal diagnostic; caller holds no locks. */
+extern void cluster_page_wal_log_input_refusal_v1(void);
+extern bool cluster_page_wal_prepare_input_install_v1(
+	struct BufferDesc *buf, const struct ClusterPcmOwnSnapshot *pending, uint64 attempt,
+	const ClusterPageWalBindingV1 *carrier, Page image, ClusterPageWalInstallV1 *prepared);
+extern bool cluster_page_wal_prepare_input_install_with_wait_v1(
+	struct BufferDesc *buf, const struct ClusterPcmOwnSnapshot *pending, uint64 attempt,
+	const ClusterPageWalBindingV1 *carrier, Page image, ClusterPageWalInstallV1 *prepared,
+	bool *capacity_wait);
 extern bool cluster_page_wal_publish_install_v1(Buffer buffer, ClusterPageWalInstallV1 *prepared);
+extern void cluster_page_wal_release_install_observed_v1(ClusterPageWalInstallV1 *prepared,
+														 void (*on_failure)(void *), void *context);
 extern void cluster_page_wal_release_install_v1(ClusterPageWalInstallV1 *prepared);
 /* Original T2/T3 owner, still content-X: compare the installed attribution
  * with that acquisition's original carrier, including explicit absence.

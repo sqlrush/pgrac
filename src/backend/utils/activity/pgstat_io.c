@@ -27,6 +27,9 @@
  *	  buffers.  Those two auxiliary types participate in IO statistics; the
  *	  remaining cluster aux types stay untracked.
  *
+ *	  pgstat_tracks_io_op() counts checkpointer relation reads, hits and
+ *	  evictions in cluster storage mode.
+ *
  *	  See docs/background-process-design.md and spec-5.7-misc-enqueue-classes.md.
  *
  * -------------------------------------------------------------------------
@@ -34,6 +37,9 @@
 
 #include "postgres.h"
 
+#ifdef USE_PGRAC_CLUSTER
+#include "cluster/cluster_mode.h"
+#endif
 #include "executor/instrument.h"
 #include "storage/bufmgr.h"
 #include "utils/pgstat_internal.h"
@@ -503,7 +509,15 @@ pgstat_tracks_io_op(BackendType bktype, IOObject io_object,
 	 */
 	if ((bktype == B_BG_WRITER || bktype == B_CHECKPOINTER) &&
 		(io_op == IOOP_READ || io_op == IOOP_EVICT || io_op == IOOP_HIT))
+	{
+#ifdef USE_PGRAC_CLUSTER
+		/* Both auxiliary writers read SPACE identity pages in shared buffers. */
+		if (io_object == IOOBJECT_RELATION &&
+			cluster_storage_mode_enabled())
+			return true;
+#endif
 		return false;
+	}
 
 	if ((bktype == B_AUTOVAC_LAUNCHER || bktype == B_BG_WRITER ||
 		 bktype == B_CHECKPOINTER) && io_op == IOOP_EXTEND)

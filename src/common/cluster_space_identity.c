@@ -60,8 +60,8 @@ all_zero(const uint8 *bytes, size_t length)
 	return true;
 }
 
-static bool
-key_valid(const ClusterSpaceIdentityKey *key)
+bool
+cluster_space_identity_key_valid(const ClusterSpaceIdentityKey *key)
 {
 	return key != NULL && key->system_identifier != 0 && key->database_incarnation != 0
 		   && !all_zero(key->storage_uuid, 16) && key->locator.spcOid != InvalidOid
@@ -81,14 +81,14 @@ key_equal(const ClusterSpaceIdentityKey *left, const ClusterSpaceIdentityKey *ri
 static bool
 identity_valid(const ClusterSpaceIdentity *identity)
 {
-	return identity != NULL && key_valid(&identity->key) && !all_zero(identity->incarnation, 16)
+	return identity != NULL && cluster_space_identity_key_valid(&identity->key) && !all_zero(identity->incarnation, 16)
 		   && identity->sequence != 0 && identity->operation != 0
 		   && (identity->state == CLUSTER_SPACE_IDENTITY_LIVE
 			   || identity->state == CLUSTER_SPACE_IDENTITY_TOMBSTONED);
 }
 
-static bool
-identity_equal(const ClusterSpaceIdentity *left, const ClusterSpaceIdentity *right)
+bool
+cluster_space_identity_equal(const ClusterSpaceIdentity *left, const ClusterSpaceIdentity *right)
 {
 	return key_equal(&left->key, &right->key)
 		   && memcmp(left->incarnation, right->incarnation, 16) == 0
@@ -169,7 +169,7 @@ cluster_space_identity_decode(const void *bytes, size_t length,
 {
 	ClusterSpaceIdentity decoded;
 
-	if (out == NULL || !key_valid(expected) || !decode_payload(bytes, length, &decoded)
+	if (out == NULL || !cluster_space_identity_key_valid(expected) || !decode_payload(bytes, length, &decoded)
 		|| !key_equal(&decoded.key, expected))
 		return false;
 	*out = decoded;
@@ -225,6 +225,22 @@ decode_page(const void *page, size_t length, ClusterSpaceIdentity *out, uint64 *
 	return true;
 }
 
+/* Observe the segment identifier of this validated page for a local
+ * comparison. This observation does not grant access to the segment. */
+bool
+cluster_space_identity_page_incarnation(const void *page, RelFileLocator locator, uint8 incarnation[16])
+{
+	ClusterSpaceIdentity decoded;
+	uint64 token;
+
+	if (!decode_page(page, BLCKSZ, &decoded, &token) ||
+		!RelFileLocatorEquals(decoded.key.locator, locator) ||
+		decoded.state != CLUSTER_SPACE_IDENTITY_LIVE)
+		return false;
+	memcpy(incarnation, decoded.incarnation, 16);
+	return true;
+}
+
 bool
 cluster_space_identity_page_valid(const void *page, size_t length)
 {
@@ -243,7 +259,7 @@ cluster_space_identity_page_decode(const void *page, size_t length, ForkNumber f
 	uint64 token;
 
 	if (out == NULL || mutation_token == NULL || forknum != SPACE_FORKNUM || block != 0
-		|| !key_valid(expected) || !decode_page(page, length, &decoded, &token)
+		|| !cluster_space_identity_key_valid(expected) || !decode_page(page, length, &decoded, &token)
 		|| !key_equal(&decoded.key, expected))
 		return false;
 	*out = decoded;
@@ -267,9 +283,9 @@ cluster_space_identity_transition(const ClusterSpaceIdentity *current,
 	if ((result->state == CLUSTER_SPACE_IDENTITY_LIVE && same_incarnation)
 		|| (result->state == CLUSTER_SPACE_IDENTITY_TOMBSTONED && !same_incarnation))
 		return CLUSTER_SPACE_IDENTITY_INVALID;
-	if (identity_equal(current, result))
+	if (cluster_space_identity_equal(current, result))
 		return CLUSTER_SPACE_IDENTITY_ALREADY;
-	if (identity_equal(current, expected))
+	if (cluster_space_identity_equal(current, expected))
 		return CLUSTER_SPACE_IDENTITY_APPLY;
 	return CLUSTER_SPACE_IDENTITY_MISMATCH;
 }
@@ -308,7 +324,7 @@ wal_change_valid(const ClusterSpaceWalChange *change)
 }
 
 bool
-cluster_space_wal_encode(const ClusterSpaceWalChange *change, void *bytes, size_t length)
+cluster_space_wal_reencode(const ClusterSpaceWalChange *change, void *bytes, size_t length)
 {
 	uint8 encoded[CLUSTER_SPACE_WAL_BYTES];
 
@@ -329,6 +345,13 @@ cluster_space_wal_encode(const ClusterSpaceWalChange *change, void *bytes, size_
 		return false;
 	memcpy(bytes, encoded, sizeof(encoded));
 	return true;
+}
+
+bool
+cluster_space_wal_encode(const ClusterSpaceWalChange *change, void *bytes, size_t length)
+{
+	return change != NULL && scn_page_token_follows(change->result_token, change->before_token)
+		&& cluster_space_wal_reencode(change, bytes, length);
 }
 
 bool
@@ -364,7 +387,7 @@ cluster_space_wal_apply(const ClusterSpaceWalChange *change,
 	ClusterSpaceIdentity current;
 	uint64 current_token;
 
-	if (page == NULL || length != BLCKSZ || !key_valid(expected_key) || !wal_change_valid(change))
+	if (page == NULL || length != BLCKSZ || !cluster_space_identity_key_valid(expected_key) || !wal_change_valid(change))
 		return CLUSTER_SPACE_IDENTITY_INVALID;
 	if (!key_equal(expected_key, &change->result.key))
 		return CLUSTER_SPACE_IDENTITY_MISMATCH;
@@ -374,10 +397,10 @@ cluster_space_wal_apply(const ClusterSpaceWalChange *change,
 	} else {
 		if (!decode_page(page, BLCKSZ, &current, &current_token))
 			return CLUSTER_SPACE_IDENTITY_INVALID;
-		if (identity_equal(&current, &change->result) && current_token == change->result_token)
+		if (cluster_space_identity_equal(&current, &change->result) && current_token == change->result_token)
 			return CLUSTER_SPACE_IDENTITY_ALREADY;
 		if (change->action == CLUSTER_SPACE_WAL_CREATE
-			|| !identity_equal(&current, &change->expected)
+			|| !cluster_space_identity_equal(&current, &change->expected)
 			|| current_token != change->before_token)
 			return CLUSTER_SPACE_IDENTITY_MISMATCH;
 	}

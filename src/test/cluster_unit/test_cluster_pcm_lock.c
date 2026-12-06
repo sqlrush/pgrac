@@ -43,10 +43,13 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "cluster/cluster_block_io_trace.h"
 
 #include "cluster/cluster_buffer_desc.h" /* PcmState (1.6) */
 #include "cluster/cluster_clean_leave.h"
+#include "cluster/cluster_content_trace.h"
 #include "cluster/cluster_cssd.h" /* spec-4.7a D4 — ClusterCssdPeerState for stub */
+#include "cluster/cluster_epoch.h"
 #include "cluster/cluster_inject.h"
 #include "cluster/cluster_ic_tier1.h"
 #include "cluster/cluster_gcs.h"
@@ -54,14 +57,22 @@
 #include "cluster/cluster_gcs_block.h" /* spec-4.7 D1 — ClusterGcsBlockPhase + phase_for_tag proto */
 #include "cluster/cluster_lms.h"
 #include "cluster/cluster_pcm_lock.h"
+#include "storage/proc.h"
 #include "cluster/cluster_pi_write.h"
 #include "cluster/cluster_wal_thread.h"
 #include "cluster/cluster_qvotec.h"
+#include "cluster/cluster_reconfig.h"
 #include "cluster/storage/cluster_undo_block0_current.h"
 #include "cluster/cluster_pcm_x_bufmgr.h"
+#include "cluster/cluster_ko.h"
+#include "cluster/storage/cluster_smgr.h"
 #include "cluster/cluster_resource_x_identity.h"
 #include "cluster/cluster_resource_x_node_wire.h"
 #include "cluster/cluster_shmem.h"
+#include "cluster/cluster_semantic_activation.h"
+#include "cluster/cluster_wait_trace.h"
+#include "cluster/cluster_wait_graph.h"
+#include "port/pg_crc32c.h"
 #include "miscadmin.h"
 #include "storage/backendid.h"	   /* spec-6.14 D9 amend — MyBackendId stub */
 #include "storage/buf_internals.h" /* BufferTag */
@@ -82,9 +93,10 @@ cluster_pcm_lock_resource_x_settled_retire_exact(const ResourceXAssertion *asser
 extern ResourceXApplyResult cluster_pcm_lock_resource_x_block_to_n_prepared_s_source_exact(
 	const ResourceXDecodedFrame *block, int32 authenticated_master_node,
 	const ResourceXDecodedFrame *blocked_status, const ResourceXDecodedFrame *image_envelope,
-	const ClusterPcmOwnSnapshot *prepared_source, XLogRecPtr prepared_page_lsn,
-	uint64 prepared_page_scn, uint32 prepared_page_checksum);
+	const ClusterPcmOwnSnapshot *prepared_source, int32 buffer_id, uint64 r4,
+	XLogRecPtr prepared_page_lsn, uint64 prepared_page_scn, uint32 prepared_page_checksum);
 #include "utils/timestamp.h"
+#include "utils/timeout.h"
 #include "utils/wait_event.h"
 
 #include <setjmp.h>
@@ -94,9 +106,12 @@ extern ResourceXApplyResult cluster_pcm_lock_resource_x_block_to_n_prepared_s_so
 #undef printf
 
 #include "unit_test.h"
+
+int MaxBackends = 1024;
 #include "cluster/cluster_pi_rebuild.h"
 #include "test_cluster_pcm_source_owner_layout.inc"
 #include "test_cluster_pcm_stop_fields.inc"
+#include "test_cluster_pcm_master_receipt.inc"
 
 
 UT_DEFINE_GLOBALS();
@@ -116,6 +131,11 @@ int cluster_injection_armed_count = 0;
 int cluster_gcs_reply_timeout_ms = 1;
 static uint64 ut_lms_master_generation = (UINT64_C(1) << 32) | UINT64_C(1);
 static uint64 ut_master_session = 31;
+static uint32 ready_connection_generation = 61;
+static bool ready_peer_ok = true;
+static uint32 bootstrap_ingress_generation;
+static unsigned bootstrap_ack_count;
+static ResourceXDecodedFrame bootstrap_last_ack;
 uint64
 cluster_qvotec_get_self_incarnation(void)
 {
@@ -128,6 +148,13 @@ cluster_grd_pi_rebuild_blocked_v1(BufferTag tag)
 {
 	return pi_service_blocked;
 }
+static bool pi_rebuild_observation_pending;
+bool
+cluster_grd_pi_rebuild_blocked_sample_v1(BufferTag tag, bool *pending)
+{
+	*pending = pi_service_blocked && pi_rebuild_observation_pending;
+	return cluster_grd_pi_rebuild_blocked_v1(tag);
+}
 static bool stop_new_work_allowed = true;
 static int stop_new_work_calls;
 static bool stop_pi_cut_allowed;
@@ -138,12 +165,15 @@ static ClusterPcmPiWriteCutV1 pi_receipt_cut;
 static ClusterPcmPiWriteCutV1 pi_ack_cut;
 static ClusterPcmPiStorageCutV1 pi_storage_receipt_cut, pi_storage_ack_cut;
 static bool pi_receipt_valid;
+static SCN pi_disk_token;
+static ClusterPageDataTargetV1 pi_disk_target;
 static bool pi_storage_receipt_valid;
 static char pi_receipt_fixture;
 static char pi_ack_fixtures[3];
 static uint32 pi_ack_available;
 static uint32 pi_ack_imported;
 static bool local_pi_writer_ready, local_pi_covered;
+static bool (*local_pi_coverage_filter)(const ClusterPcmLocalPiSnapshotV1 *);
 static char structural_receipt_fixture, structural_ack_fixture;
 static bool structural_ack_valid;
 static char structural_master_receipt_fixture, structural_master_ack_fixture;
@@ -151,7 +181,188 @@ static bool structural_master_receipt_valid, structural_master_ack_valid;
 static ClusterPcmPiWriteCutV1 structural_master_write_cut;
 static ClusterPcmPiStorageCutV1 structural_master_storage_cut;
 static void (*structural_master_ack_hook)(void);
+/* Controlled IPC leaf, with the same strict LIFO rule as native ipc.c.
+ * The real PG_ENSURE_ERROR_CLEANUP macros use this stack. */
+#include "storage/ipc.h"
+/* Match ipc.c's per-process before_shmem_exit capacity. */
+static pg_on_exit_callback disk_exit_callbacks[20];
+static Datum disk_exit_arguments[lengthof(disk_exit_callbacks)];
+static void (*disk_exit_full)(void);
+static int disk_exit_count, disk_exit_lifo_errors;
+
+void
+before_shmem_exit(pg_on_exit_callback callback, Datum arg)
+{
+	if (disk_exit_count == lengthof(disk_exit_callbacks)) {
+		if (disk_exit_full != NULL)
+			disk_exit_full();
+		abort();
+	}
+	disk_exit_callbacks[disk_exit_count] = callback;
+	disk_exit_arguments[disk_exit_count++] = arg;
+}
+void
+cancel_before_shmem_exit(pg_on_exit_callback callback, Datum arg)
+{
+	if (disk_exit_count == 0 || disk_exit_callbacks[disk_exit_count - 1] != callback
+		|| disk_exit_arguments[disk_exit_count - 1] != arg) {
+		disk_exit_lifo_errors++;
+		pg_re_throw();
+	}
+	disk_exit_count--;
+}
+
 static int fake_lwlock_depth = 0;
+static ClusterWaitTrace wait_trace_rows[128];
+static ClusterWaitTraceKind wait_trace_kinds[128];
+static unsigned wait_trace_count;
+static ClusterWaitSendGate send_gate_last;
+static BufferTag send_gate_tag;
+static unsigned send_gate_count;
+static unsigned requester_gate_count;
+static ClusterWaitRequesterGate requester_gate_last;
+static BufferTag requester_gate_tag;
+
+void
+cluster_wait_trace_requester_gate_emit(const ClusterWaitRequesterGate *gate)
+{
+	UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	UT_ASSERT(cluster_trace_tx_identity && gate->known);
+	requester_gate_last = *gate;
+	requester_gate_tag = gate->tag;
+	requester_gate_count++;
+}
+
+void
+cluster_wait_trace_send_gate_emit(const BufferTag *tag, const ClusterWaitSendGate *gate)
+{
+	UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	UT_ASSERT(cluster_trace_tx_identity);
+	send_gate_tag = *tag;
+	send_gate_last = *gate;
+	send_gate_count++;
+}
+/* This fixture captures PCM rows, not the separate content-owner registry. */
+PROC_HDR *ProcGlobal = NULL;
+PGPROC *MyProc = NULL;
+static unsigned source_drain_latch_wakes;
+static Latch *source_drain_woken_latch;
+static void (*source_drain_latch_hook)(Latch *latch);
+
+void
+SetLatch(Latch *latch)
+{
+	source_drain_latch_wakes++;
+	source_drain_woken_latch = latch;
+	if (source_drain_latch_hook)
+		source_drain_latch_hook(latch);
+}
+
+void
+cluster_content_trace_wait_set(ClusterContentTraceWait kind pg_attribute_unused(),
+							   const ClusterWaitTrace *row pg_attribute_unused())
+{}
+
+void
+cluster_content_trace_wait_clear(ClusterContentTraceWait kind pg_attribute_unused())
+{}
+
+uint64
+cluster_wait_trace_begin(ClusterWaitTraceKind kind pg_attribute_unused())
+{
+	return cluster_trace_tx_identity ? wait_trace_count + 1 : 0;
+}
+
+void
+cluster_wait_trace_emit(ClusterWaitTraceKind kind, const ClusterWaitTrace *row)
+{
+	UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	UT_ASSERT(cluster_trace_tx_identity);
+	UT_ASSERT(wait_trace_count < lengthof(wait_trace_rows));
+	wait_trace_kinds[wait_trace_count] = kind;
+	wait_trace_rows[wait_trace_count++] = *row;
+}
+/* Object admission is a boundary fixture; PCM round/caller transitions below
+ * remain the real product object. Tests may race the original entry lock. */
+int cluster_interconnect_tier = CLUSTER_IC_TIER_1;
+static bool object_admission_allowed = true;
+static bool object_current_continuation;
+static bool object_delivery_allowed = true;
+static int object_delivery_samples;
+static uint64 object_admission_revision = 1;
+static int object_admission_samples;
+static int object_smgr_route = 1;
+static void (*object_entry_lock_hook)(void);
+static bool object_entry_hook_exclusive_only;
+int
+cluster_smgr_which_for(RelFileLocator locator pg_attribute_unused(),
+					   BackendId backend pg_attribute_unused())
+{
+	return object_smgr_route;
+}
+bool
+cluster_ko_peer_admission_begin_v3(RelFileLocator locator, ClusterKoPeerAdmissionV3 *out)
+{
+	Assert(fake_lwlock_depth == 0);
+	object_admission_samples++;
+	memset(out, 0, sizeof(*out));
+	if (!object_admission_allowed)
+		return false;
+	out->locator = locator;
+	out->revision = object_admission_revision;
+	return true;
+}
+bool
+cluster_ko_peer_admission_current_v3(const ClusterKoPeerAdmissionV3 *sample, RelFileLocator locator)
+{
+	Assert(fake_lwlock_depth > 0);
+	return sample != NULL && sample->revision != 0 && sample->revision == object_admission_revision
+		   && RelFileLocatorEquals(sample->locator, locator);
+}
+bool
+cluster_ko_peer_current_begin_v3(RelFileLocator locator, ForkNumber fork, BlockNumber block,
+								 ClusterKoCurrentAdmissionV3 *out)
+{
+	bool allowed;
+	if (object_current_continuation) {
+		Assert(fake_lwlock_depth == 0);
+		object_admission_samples++;
+		memset(out, 0, sizeof(*out));
+		out->target.locator = locator;
+		out->target.revision = object_admission_revision;
+		out->target.cleaner.serial = 1;
+		allowed = true;
+	} else
+		allowed = cluster_ko_peer_admission_begin_v3(locator, &out->target);
+	out->target.fork = fork;
+	out->target.block = block;
+	return allowed;
+}
+bool
+cluster_ko_peer_current_valid_v3(const ClusterKoCurrentAdmissionV3 *sample, RelFileLocator locator,
+								 ForkNumber fork, BlockNumber block)
+{
+	return sample != NULL && sample->target.fork == fork && sample->target.block == block
+		   && (sample->target.cleaner.serial == 0 || object_current_continuation)
+		   && cluster_ko_peer_admission_current_v3(&sample->target, locator);
+}
+
+bool
+cluster_ko_peer_delivery_begin_v3(RelFileLocator locator pg_attribute_unused(), uint64 *revision)
+{
+	UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	object_delivery_samples++;
+	*revision = object_delivery_allowed ? object_admission_revision : 0;
+	return object_delivery_allowed;
+}
+
+bool
+cluster_ko_peer_delivery_current_v3(uint64 revision)
+{
+	UT_ASSERT(fake_lwlock_depth > 0);
+	return revision != 0 && revision == object_admission_revision;
+}
+
 static ClusterWalSourceRef local_pi_writer;
 static union {
 	uint64 align;
@@ -166,6 +377,15 @@ cluster_wal_thread_current_v2_ref(ClusterWalSourceRef *out)
 	return true;
 }
 bool
+cluster_page_data_receipt_read_v1(const ClusterPageDataReceiptV1 *receipt,
+								  ClusterPageDataTargetV1 *target)
+{
+	if ((const void *)receipt != &pi_receipt_fixture || !pi_receipt_valid)
+		return false;
+	*target = pi_disk_target;
+	return true;
+}
+bool
 cluster_page_data_covers_local_pi_v1(const ClusterPageDataReceiptV1 *receipt,
 									 const RfPageOnlinePlanV1 *plan,
 									 const ClusterWalSourceRef *sources, uint32 source_count,
@@ -173,13 +393,22 @@ cluster_page_data_covers_local_pi_v1(const ClusterPageDataReceiptV1 *receipt,
 {
 	/* The actual sealed-plan/physical receipt owner is exercised separately
 	 * in test_cluster_page_data. This fixture never constructs DATA proof. */
-	return local_pi_covered && (const void *)receipt == &pi_receipt_fixture;
+	if (local->last.record_start != InvalidXLogRecPtr) {
+		pi_disk_target.identity = local->last.identity;
+		pi_disk_target.database_incarnation = local->last.source.claim.database_incarnation;
+		pi_disk_target.version = local->last.version;
+		pi_disk_target.version.mutation_token
+			= pi_disk_token ? pi_disk_token : scn_encode(0, 100000);
+	}
+	return local_pi_covered && (const void *)receipt == &pi_receipt_fixture
+		   && (local_pi_coverage_filter == NULL || local_pi_coverage_filter(local));
 }
 bool
 cluster_page_structural_covers_local_pi_v2(const ClusterPageStructuralReceiptV2 *receipt,
 										   const ClusterPcmLocalPiSnapshotV1 *local)
 {
-	return local_pi_covered && (const void *)receipt == &structural_receipt_fixture;
+	return local_pi_covered && (const void *)receipt == &structural_receipt_fixture
+		   && (local_pi_coverage_filter == NULL || local_pi_coverage_filter(local));
 }
 bool
 cluster_page_structural_pi_ack_read_v2(const ClusterPiStructuralAckV2 *ack,
@@ -271,6 +500,14 @@ cluster_page_data_pi_ack_read_v1(const ClusterPiPhysicalAckV1 *ack,
 	return false;
 }
 
+static bool fixture_normal_stop_requested;
+
+bool
+cluster_normal_stop_requested(void)
+{
+	return fixture_normal_stop_requested;
+}
+
 bool
 cluster_normal_stop_service_new_work(bool modifies_data)
 {
@@ -298,20 +535,25 @@ cluster_lms_get_shard_master_generation(void)
 }
 
 static int fake_lms0_wakeup_count;
+static int fake_lms0_wakeup_lock_depth;
 
 void
 cluster_lms_wakeup(int worker_id)
 {
-	if (worker_id == 0)
+	if (worker_id == 0) {
 		fake_lms0_wakeup_count++;
+		fake_lms0_wakeup_lock_depth = fake_lwlock_depth;
+	}
 }
 
 #define FAKE_PCM_MAX_ENTRIES 24
-#define FAKE_PCM_ENTRY_BYTES 1304
+#define FAKE_PCM_ENTRY_BYTES 1744
 StaticAssertDecl(sizeof(struct StopPcmEntryLayout) == FAKE_PCM_ENTRY_BYTES,
 				 "negative fixture field offsets must match the generated original entry");
 
 static uint64 fake_pcm_clock_us;
+static uint64 fixture_cssd_dead_generation;
+static TimestampTz fixture_compat_wall_clock;
 static uint64 fake_rx_stream_generation = 61;
 static uint32 fake_rx_capability_generation = 61;
 uint64
@@ -320,6 +562,46 @@ cluster_ic_tier1_resource_x_stream_generation(int32 peer, int channel)
 	UT_ASSERT(peer >= 0 && peer < CLUSTER_MAX_NODES);
 	UT_ASSERT(channel >= 0 && channel < CLUSTER_IC_TIER1_DATA_CHANNELS);
 	return fake_rx_stream_generation;
+}
+
+/* QVOTEC/HELLO observation providers used by the actual GCS session sampler. */
+static uint64 auth_peer_boot = 31, auth_slot_generation = 1, auth_epoch = 17;
+static bool auth_connection_valid = true, auth_slot_valid = true, auth_fresh = true;
+static unsigned auth_slot_reads, auth_connection_reads;
+static void (*auth_observation_hook)(int32 node, unsigned slot_read);
+
+bool
+cluster_sf_peer_pcm_x_connection_generation(int32 node, uint32 *generation)
+{
+	UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	UT_ASSERT(node >= 0 && node < RESOURCE_X_PROTOCOL_NODE_LIMIT);
+	auth_connection_reads++;
+	*generation = fake_rx_capability_generation;
+	return auth_connection_valid;
+}
+
+bool
+cluster_reconfig_get_observed_slot(int32 node, uint64 *incarnation, uint64 *generation)
+{
+	UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	auth_slot_reads++;
+	if (auth_observation_hook != NULL)
+		auth_observation_hook(node, auth_slot_reads);
+	*incarnation = auth_peer_boot;
+	*generation = auth_slot_generation;
+	return auth_slot_valid;
+}
+
+uint64
+cluster_reconfig_get_observed_epoch(int32 node pg_attribute_unused())
+{
+	return auth_epoch;
+}
+
+bool
+cluster_reconfig_get_observed_fresh_alive(int32 node pg_attribute_unused())
+{
+	return auth_fresh;
 }
 
 static void (*fake_pcm_clock_hook)(void);
@@ -344,16 +626,30 @@ cluster_test_pcm_clock_gettime(clockid_t clock_id, struct timespec *time_out)
 
 static union {
 	uint64 force_align;
-	/* Sized above sizeof(ClusterPcmShared) plus the 17-entry Resource-X
-	 * reconfiguration fixture.  The retained holder image adds one full
-	 * page per Resource-X master state; fake ShmemInitStruct asserts fit. */
-	char data[2097152];
+	/* Cover the original 24-entry pump cohort including bounded per-holder
+	 * grant provenance and full conditional send bodies. Keep the exact
+	 * ShmemInitStruct fit assertion below. */
+	char data[2902208];
 } fake_pcm_header;
 
-static union {
+union FakePcmEntries {
 	uint64 force_align;
 	char data[FAKE_PCM_MAX_ENTRIES][FAKE_PCM_ENTRY_BYTES];
-} fake_pcm_entries;
+};
+#ifdef PCM_FORKED_WAIT_TEST
+/* Composed fixtures keep their normal private table unless a wait-exit
+ * test explicitly maps it for the second pin holder. */
+static union FakePcmEntries private_pcm_entries;
+static union FakePcmEntries *shared_pcm_entries = &private_pcm_entries;
+#define fake_pcm_entries (*shared_pcm_entries)
+#else
+static union FakePcmEntries fake_pcm_entries;
+#endif
+
+/* The overflow test uses the real 129-entry directory. The usual fixture
+ * keeps its original small arrays and whole-header snapshot semantics. */
+static char (*hot_capacity_entries)[FAKE_PCM_ENTRY_BYTES];
+static void *hot_capacity_header;
 
 static char fake_pcm_htab_token;
 static bool fake_pcm_header_found = false;
@@ -371,6 +667,39 @@ static uint32 fake_init_wait_event_seen = 0;
 static uint32 fake_lwlock_wait_event_seen = 0;
 static bool fake_lwlock_conditional_fail_once = false;
 
+/* Object publication and its entered-I/O drain are tested by the KO fixture.
+ * This directory fixture supplies only their exact immutable terminal result. */
+int MyProcPid = 4242; /* Explicit backend identity for the diagnostic boundary. */
+
+static bool object_drop_retired;
+static bool object_origin_discard;
+static RelFileLocator object_drop_locator;
+static unsigned object_drop_queries;
+bool cluster_ko_directory_drop_retired_v3(RelFileLocator locator);
+#ifndef Z_PCM_ORIGINAL_KO
+bool
+cluster_ko_directory_drop_retired_v3(RelFileLocator locator)
+{
+	UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	object_drop_queries++;
+	return object_drop_retired && RelFileLocatorEquals(locator, object_drop_locator);
+}
+bool cluster_ko_local_drop_discard_current_v4(RelFileLocator locator);
+bool
+cluster_ko_local_drop_discard_current_v4(RelFileLocator locator)
+{
+	return cluster_ko_directory_drop_retired_v3(locator)
+		   || (object_origin_discard && RelFileLocatorEquals(locator, object_drop_locator));
+}
+#endif
+
+/* Backend-local diagnostics are not KO authority in this PCM fixture. */
+void
+cluster_ko_origin_discard_detail_v1(const ClusterKoDiscardDetailV1 *detail)
+{
+	(void)detail;
+}
+
 /* PGRAC: spec-2.31 D1 v0.4 — ConditionVariable stub counters (declared
  * here so reset_fake_pcm_runtime() can clear them;  definitions of the
  * stub functions themselves live below LWLockHeldByMeInMode). */
@@ -381,10 +710,33 @@ static int fake_cv_cancel_count = 0;
 static int fake_cv_broadcast_count = 0;
 static long fake_cv_timed_sleep_timeout = 0;
 static bool fake_cv_timed_sleep_timed_out = false;
+static ConditionVariable *prior_test_sleep_cv;
+static Latch *prior_test_blocked_latch;
+static bool prior_test_forbid_timer;
 static bool fake_cv_prepared = false;
 static bool fake_cv_signaled = false;
 static uint32 fake_cv_sleep_wait_event = 0;
+static bool fake_cv_shutdown_on_sleep = false;
+static bool fake_error_use_pg_exception_stack = false;
+static bool fake_capture_round_log;
+static bool fake_handling_log;
+static char fake_round_detail[1024];
+static bool fake_capture_eviction_debug;
+static char fake_eviction_debug_message[512];
+static int fake_last_sqlerrcode = 0;
+volatile sig_atomic_t ProcDiePending = false;
+volatile uint32 InterruptHoldoffCount = 0;
+volatile uint32 CritSectionCount = 0;
 static void (*fake_cv_prepare_hook)(void) = NULL;
+static ConditionVariable *fake_cv_prepared_on;
+static void (*native_cv_sleep_hook)(ConditionVariable *, long);
+static void (*fake_cv_broadcast_hook)(ConditionVariable *);
+/* Run a completion after registration and predicate check, at the actual
+ * OS-sleep boundary. Capture only broadcasts on the tested waiter's CV. */
+static void (*fake_cv_sleep_hook)(ConditionVariable *, long, uint32);
+static ConditionVariable *fake_cv_watch;
+static unsigned fake_cv_watch_broadcasts;
+
 static struct {
 	BufferTag tag;
 	int holder_node;
@@ -413,6 +765,7 @@ static int fake_local_x_transfer_count = 0;
 static int fake_local_x_transfer_holder = -1;
 static PcmAuthoritySnapshot fake_local_x_transfer_expected;
 static bool fake_pcm_x_local_s_barrier_active = false;
+static bool fake_pcm_x_probe_real_s_barrier;
 static int fake_pcm_x_local_s_barrier_checks = 0;
 static ResourceXSidecarNeutralizeResult fake_neutralize_result = RESOURCE_X_SIDECAR_NEUTRALIZED;
 static int fake_neutralize_count = 0;
@@ -480,6 +833,8 @@ pg_re_throw(void)
 {
 	if (PG_exception_stack != NULL)
 		siglongjmp(*PG_exception_stack, 1);
+	if (ut_ereport_jump_armed)
+		siglongjmp(ut_ereport_jump, 1);
 	abort();
 }
 
@@ -494,6 +849,21 @@ make_tag(uint32 blockno)
 	tag.relNumber = 100;
 	tag.forkNum = MAIN_FORKNUM;
 	tag.blockNum = blockno;
+#ifdef PGRAC_TEST_REAL_SOURCE_COVERAGE
+	if (blockno == 850)
+		tag.forkNum = coverage_fork;
+	if (coverage_heap_successor && blockno == 850) {
+		tag.dbOid = 5;
+		tag.relNumber = 16389;
+		tag.blockNum = 786;
+	}
+	if (coverage_space && blockno == 850) {
+		tag.dbOid = 5;
+		tag.relNumber = 16389;
+		tag.forkNum = SPACE_FORKNUM;
+		tag.blockNum = coverage_space_block;
+	}
+#endif
 	return tag;
 }
 
@@ -539,6 +909,25 @@ s_lock(volatile slock_t *lock, const char *file pg_attribute_unused(),
 static void
 reset_fake_pcm_runtime(int max_entries)
 {
+	local_pi_coverage_filter = NULL;
+	auth_peer_boot = 31;
+	auth_slot_generation = 1;
+	auth_epoch = 17;
+	auth_connection_valid = auth_slot_valid = auth_fresh = true;
+	auth_slot_reads = auth_connection_reads = 0;
+	auth_observation_hook = NULL;
+	object_drop_retired = object_origin_discard = false;
+	memset(&object_drop_locator, 0, sizeof(object_drop_locator));
+	object_drop_queries = 0;
+	cluster_interconnect_tier = CLUSTER_IC_TIER_1;
+	object_admission_allowed = true;
+	object_current_continuation = false;
+	object_delivery_allowed = true;
+	object_delivery_samples = 0;
+	object_admission_revision = 1;
+	object_admission_samples = 0;
+	object_smgr_route = 1;
+	object_entry_lock_hook = NULL;
 	cluster_shared_config = false;
 	pi_service_blocked = false;
 	stop_new_work_allowed = true;
@@ -546,6 +935,8 @@ reset_fake_pcm_runtime(int max_entries)
 	MyAuxProcType = NotAnAuxProcess;
 	stop_new_work_calls = 0;
 	fake_pcm_clock_us = 0;
+	fixture_compat_wall_clock = 0;
+	fixture_cssd_dead_generation = 0;
 	fake_rx_stream_generation = 61;
 	fake_rx_capability_generation = 61;
 	fake_pcm_clock_hook = NULL;
@@ -568,6 +959,7 @@ reset_fake_pcm_runtime(int max_entries)
 	fake_lwlock_conditional_fail_once = false;
 	ut_wait_event_info_storage = 0;
 	ut_ereport_fired_count = 0;
+	fake_last_sqlerrcode = 0;
 	ut_ereport_jump_armed = false;
 	fake_cv_init_count = 0;
 	fake_cv_prepare_count = 0;
@@ -579,7 +971,14 @@ reset_fake_pcm_runtime(int max_entries)
 	fake_cv_prepared = false;
 	fake_cv_signaled = false;
 	fake_cv_sleep_wait_event = 0;
+	fake_cv_shutdown_on_sleep = false;
 	fake_cv_prepare_hook = NULL;
+	fake_cv_prepared_on = NULL;
+	native_cv_sleep_hook = NULL;
+	fake_cv_broadcast_hook = NULL;
+	fake_cv_sleep_hook = NULL;
+	fake_cv_watch = NULL;
+	fake_cv_watch_broadcasts = 0;
 	fake_cv_wake_release.armed = false;
 	fake_cv_wake_pending_x_clear.armed = false;
 	fake_acquire_entry_handoff_armed = false;
@@ -589,6 +988,7 @@ reset_fake_pcm_runtime(int max_entries)
 	memset(&fake_local_read_image_expected, 0, sizeof(fake_local_read_image_expected));
 	fake_local_x_upgrade_result = false;
 	fake_pcm_x_local_s_barrier_active = false;
+	fake_pcm_x_probe_real_s_barrier = false;
 	fake_pcm_x_local_s_barrier_checks = 0;
 	fake_neutralize_result = RESOURCE_X_SIDECAR_NEUTRALIZED;
 	fake_neutralize_count = 0;
@@ -651,10 +1051,26 @@ cluster_gcs_block_local_x_upgrade(BufferTag tag)
 	return cluster_pcm_lock_apply_gcs_transition(tag, PCM_TRANS_S_TO_X_UPGRADE, cluster_node_id);
 }
 
+bool cluster_gcs_block_local_x_upgrade_until(BufferTag tag, TimestampTz deadline, bool *expired);
+bool
+cluster_gcs_block_local_x_upgrade_until(BufferTag tag, TimestampTz deadline pg_attribute_unused(),
+										bool *expired)
+{
+	if (expired != NULL)
+		*expired = false;
+	return cluster_gcs_block_local_x_upgrade(tag);
+}
+
 /* spec-4.7a D4 — stub CSSD peer liveness for the other-live-holder gate.
  * Default: every peer ALIVE.  A test sets fake_cssd_dead_node to mark one
  * peer DEAD (to verify a dead holder is NOT counted by the D4 gate). */
 static int32 fake_cssd_dead_node = -1;
+
+uint64
+cluster_cssd_get_dead_generation(void)
+{
+	return fixture_cssd_dead_generation;
+}
 
 ClusterCssdPeerState
 cluster_cssd_get_peer_state(int32 peer_id)
@@ -702,12 +1118,14 @@ ShmemInitStruct(const char *name pg_attribute_unused(), Size size, bool *foundPt
 		*foundPtr = false;
 		return local_pi_wal_memory.bytes;
 	}
-	Assert(size <= sizeof(fake_pcm_header.data));
+	if (hot_capacity_entries != NULL && !fake_pcm_header_found)
+		hot_capacity_header = calloc(1, size);
+	Assert(hot_capacity_header != NULL || size <= sizeof(fake_pcm_header.data));
 	fake_pcm_header_requested_size = size;
 	fake_init_wait_event_seen = ut_wait_event_info_storage;
 	*foundPtr = fake_pcm_header_found;
 	fake_pcm_header_found = true;
-	return fake_pcm_header.data;
+	return hot_capacity_entries != NULL ? hot_capacity_header : fake_pcm_header.data;
 }
 
 HTAB *
@@ -717,7 +1135,7 @@ ShmemInitHash(const char *name pg_attribute_unused(), long init_size pg_attribut
 {
 	Assert((hash_flags & HASH_ELEM) != 0);
 	Assert(infoP->entrysize <= FAKE_PCM_ENTRY_BYTES);
-	Assert(max_size <= FAKE_PCM_MAX_ENTRIES);
+	Assert(max_size <= FAKE_PCM_MAX_ENTRIES || (hot_capacity_entries != NULL && max_size == 129));
 	fake_pcm_keysize = infoP->keysize;
 	fake_pcm_entrysize = infoP->entrysize;
 	fake_pcm_entry_max = max_size;
@@ -731,20 +1149,22 @@ hash_search(HTAB *hashp pg_attribute_unused(), const void *keyPtr pg_attribute_u
 			HASHACTION action pg_attribute_unused(), bool *foundPtr pg_attribute_unused())
 {
 	long i;
+	char(*entries)[FAKE_PCM_ENTRY_BYTES]
+		= hot_capacity_entries != NULL ? hot_capacity_entries : fake_pcm_entries.data;
 
 	Assert(hashp == (HTAB *)&fake_pcm_htab_token);
 	Assert(fake_pcm_keysize > 0);
 	Assert(fake_pcm_entrysize > 0);
 
 	for (i = 0; i < fake_pcm_entry_count; i++) {
-		char *entry = fake_pcm_entries.data[i];
+		char *entry = entries[i];
 
 		if (memcmp(entry, keyPtr, fake_pcm_keysize) == 0) {
 			if (foundPtr != NULL)
 				*foundPtr = true;
 			if (action == HASH_REMOVE) {
 				if (i + 1 < fake_pcm_entry_count)
-					memmove(fake_pcm_entries.data[i], fake_pcm_entries.data[i + 1],
+					memmove(entries[i], entries[i + 1],
 							(size_t)(fake_pcm_entry_count - i - 1) * FAKE_PCM_ENTRY_BYTES);
 				fake_pcm_entry_count--;
 				return entry;
@@ -760,7 +1180,7 @@ hash_search(HTAB *hashp pg_attribute_unused(), const void *keyPtr pg_attribute_u
 	if (action == HASH_ENTER_NULL && fake_pcm_entry_count >= fake_pcm_entry_max)
 		return NULL;
 	if (action == HASH_ENTER || action == HASH_ENTER_NULL) {
-		char *entry = fake_pcm_entries.data[fake_pcm_entry_count++];
+		char *entry = entries[fake_pcm_entry_count++];
 
 		memset(entry, 0, FAKE_PCM_ENTRY_BYTES);
 		memcpy(entry, keyPtr, fake_pcm_keysize);
@@ -794,6 +1214,8 @@ hash_seq_search(HASH_SEQ_STATUS *status)
 {
 	if (status->curBucket >= (uint32)fake_pcm_entry_count)
 		return NULL;
+	if (hot_capacity_entries != NULL)
+		return hot_capacity_entries[status->curBucket++];
 	return fake_pcm_entries.data[status->curBucket++];
 }
 
@@ -809,8 +1231,15 @@ bool
 LWLockAcquire(LWLock *lock, LWLockMode mode)
 {
 	if ((uintptr_t)lock >= (uintptr_t)&fake_pcm_entries
-		&& (uintptr_t)lock < (uintptr_t)&fake_pcm_entries + sizeof(fake_pcm_entries))
+		&& (uintptr_t)lock < (uintptr_t)&fake_pcm_entries + sizeof(fake_pcm_entries)) {
 		fake_last_entry_lock = lock;
+		if (object_entry_lock_hook != NULL
+			&& (!object_entry_hook_exclusive_only || mode == LW_EXCLUSIVE)) {
+			void (*hook)(void) = object_entry_lock_hook;
+			object_entry_lock_hook = NULL;
+			hook();
+		}
+	}
 	Assert(fake_lwlock_depth < (int)lengthof(fake_lwlock_stack));
 	fake_lwlock_stack[fake_lwlock_depth] = lock;
 	fake_lwlock_mode_stack[fake_lwlock_depth] = mode;
@@ -821,9 +1250,12 @@ LWLockAcquire(LWLock *lock, LWLockMode mode)
 	return true;
 }
 
+static int wait_graph_conditional_fail_at;
 bool
 LWLockConditionalAcquire(LWLock *lock, LWLockMode mode)
 {
+	if (wait_graph_conditional_fail_at > 0 && --wait_graph_conditional_fail_at == 0)
+		return false;
 	if (fake_lwlock_conditional_fail_once) {
 		fake_lwlock_conditional_fail_once = false;
 		return false;
@@ -907,6 +1339,7 @@ stop_pcm_retire(void)
  *	Counter variable declarations live above (before reset_fake_pcm_runtime).
  * ----------
  */
+#ifndef PCM_NATIVE_CV_TEST
 void
 ConditionVariableInit(ConditionVariable *cv pg_attribute_unused())
 {
@@ -914,10 +1347,12 @@ ConditionVariableInit(ConditionVariable *cv pg_attribute_unused())
 }
 
 void
-ConditionVariablePrepareToSleep(ConditionVariable *cv pg_attribute_unused())
+ConditionVariablePrepareToSleep(ConditionVariable *cv)
 {
 	fake_cv_prepare_count++;
+	prior_test_sleep_cv = cv;
 	fake_cv_prepared = true;
+	fake_cv_prepared_on = cv;
 	if (fake_cv_prepare_hook != NULL) {
 		void (*hook)(void) = fake_cv_prepare_hook;
 
@@ -927,10 +1362,17 @@ ConditionVariablePrepareToSleep(ConditionVariable *cv pg_attribute_unused())
 }
 
 void
-ConditionVariableSleep(ConditionVariable *cv pg_attribute_unused(), uint32 wait_event_info)
+ConditionVariableSleep(ConditionVariable *cv, uint32 wait_event_info)
 {
+	if (fake_cv_sleep_hook) {
+		void (*hook)(ConditionVariable *, long, uint32) = fake_cv_sleep_hook;
+		fake_cv_sleep_hook = NULL;
+		hook(cv, -1, wait_event_info);
+	}
 	fake_cv_sleep_count++;
 	fake_cv_sleep_wait_event = wait_event_info;
+	if (native_cv_sleep_hook != NULL)
+		native_cv_sleep_hook(cv, -1);
 	if (fake_cv_wake_release.armed) {
 		int save_node = cluster_node_id;
 
@@ -948,15 +1390,48 @@ ConditionVariableSleep(ConditionVariable *cv pg_attribute_unused(), uint32 wait_
 }
 
 bool
-ConditionVariableTimedSleep(ConditionVariable *cv pg_attribute_unused(), long timeout,
-							uint32 wait_event_info)
+ConditionVariableTimedSleep(ConditionVariable *cv, long timeout, uint32 wait_event_info)
 {
+	if (fake_cv_sleep_hook) {
+		void (*hook)(ConditionVariable *, long, uint32) = fake_cv_sleep_hook;
+		fake_cv_sleep_hook = NULL;
+		hook(cv, timeout, wait_event_info);
+	}
 	fake_cv_sleep_count++;
+	if (prior_test_forbid_timer && wait_event_info == WAIT_EVENT_PCM_COMPATIBLE_STATE_WAIT) {
+		printf("# unexpected prior timed poll ms=%ld\n", timeout);
+		UT_ASSERT(false);
+		pg_re_throw();
+	}
 	fake_cv_timed_sleep_timeout = timeout;
 	fake_cv_sleep_wait_event = wait_event_info;
+	if (native_cv_sleep_hook != NULL)
+		native_cv_sleep_hook(cv, timeout);
 	fake_cv_timed_sleep_timed_out = !fake_cv_signaled;
+	if (fixture_compat_wall_clock > 0 && fake_cv_timed_sleep_timed_out
+		&& wait_event_info == WAIT_EVENT_PCM_COMPATIBLE_STATE_WAIT)
+		fixture_compat_wall_clock = TimestampTzPlusMilliseconds(fixture_compat_wall_clock, timeout);
 	fake_cv_signaled = false;
+	if (fake_cv_shutdown_on_sleep) {
+		fake_cv_shutdown_on_sleep = false;
+		ProcDiePending = true;
+	}
 	return fake_cv_timed_sleep_timed_out;
+}
+
+ConditionVariableWaitResult
+ConditionVariableTimedSleepWithCheck(ConditionVariable *cv, long timeout, uint32 event,
+									 bool (*stop_wait)(void *), void *arg)
+{
+	if (stop_wait && stop_wait(arg))
+		return CV_WAIT_STOPPED;
+	if (MyProc != NULL)
+		pgstat_report_wait_start(event);
+	if (timeout < 0)
+		ConditionVariableSleep(cv, event);
+	else if (ConditionVariableTimedSleep(cv, timeout, event))
+		return stop_wait && stop_wait(arg) ? CV_WAIT_STOPPED : CV_WAIT_TIMED_OUT;
+	return stop_wait && stop_wait(arg) ? CV_WAIT_STOPPED : CV_WAIT_SIGNALED;
 }
 
 bool
@@ -964,14 +1439,21 @@ ConditionVariableCancelSleep(void)
 {
 	fake_cv_cancel_count++;
 	fake_cv_prepared = false;
+	fake_cv_prepared_on = NULL;
 	fake_cv_signaled = false;
 	return false;
 }
 
 void
-ConditionVariableBroadcast(ConditionVariable *cv pg_attribute_unused())
+ConditionVariableBroadcast(ConditionVariable *cv)
 {
 	fake_cv_broadcast_count++;
+	if (fake_cv_broadcast_hook != NULL)
+		fake_cv_broadcast_hook(cv);
+	if (prior_test_blocked_latch && fake_cv_prepared && prior_test_sleep_cv == cv)
+		SetLatch(prior_test_blocked_latch);
+	if (cv == fake_cv_watch)
+		fake_cv_watch_broadcasts++;
 	if (fake_cv_prepared)
 		fake_cv_signaled = true;
 }
@@ -981,11 +1463,28 @@ ConditionVariableSignal(ConditionVariable *cv pg_attribute_unused())
 {
 	/* unused by cluster_pcm_lock.c but linker may require */
 }
+#endif /* PCM_NATIVE_CV_TEST */
 
 TimestampTz
 GetCurrentTimestamp(void)
 {
-	return (TimestampTz)0;
+	return fixture_compat_wall_clock;
+}
+
+/* The legacy tag-only waiter can consume an already armed backend
+ * statement timer. Other directory fixtures leave it disabled. */
+static TimestampTz fixture_statement_deadline;
+bool
+get_timeout_active(TimeoutId id)
+{
+	return id == STATEMENT_TIMEOUT && fixture_statement_deadline > 0;
+}
+
+TimestampTz
+get_timeout_finish_time(TimeoutId id)
+{
+	UT_ASSERT_EQ(id, STATEMENT_TIMEOUT);
+	return fixture_statement_deadline;
 }
 
 Size
@@ -1086,6 +1585,25 @@ cluster_gcs_send_block_request_and_wait(struct BufferDesc *buf pg_attribute_unus
 	abort();
 }
 
+/* Ordinary lock fixtures do not execute the first-fill transport owner. */
+bool
+cluster_gcs_send_block_request_source_and_wait(BufferDesc *buf pg_attribute_unused(),
+											   int master pg_attribute_unused(),
+											   bool *retry pg_attribute_unused(),
+											   ClusterPcmReadSource *source pg_attribute_unused())
+{
+	abort();
+}
+
+bool
+cluster_gcs_local_master_read_source_and_wait(
+	BufferDesc *buf pg_attribute_unused(),
+	const PcmAuthoritySnapshot *expected pg_attribute_unused(), bool one pg_attribute_unused(),
+	bool *retry pg_attribute_unused(), ClusterPcmReadSource *source pg_attribute_unused())
+{
+	abort();
+}
+
 /* spec-5.2 D2 sub-case B stub: local-master read-image forward.  The pcm_lock
  * fixture records the selected holder so optimistic-precheck handoff tests can
  * prove the buffer-aware S path routes to the existing one-shot image helper
@@ -1120,9 +1638,12 @@ cluster_gcs_local_master_x_transfer_and_wait(struct BufferDesc *buf pg_attribute
 }
 
 bool
-cluster_gcs_block_resource_x_local_s_barrier_active(BufferTag tag pg_attribute_unused())
+cluster_gcs_block_resource_x_local_s_barrier_active(BufferTag tag)
 {
 	fake_pcm_x_local_s_barrier_checks++;
+	if (fake_pcm_x_probe_real_s_barrier)
+		return cluster_pcm_lock_resource_x_s_barrier_active(&tag)
+			   || cluster_pcm_lock_resource_x_requester_s_barrier_active_exact(&tag);
 	return fake_pcm_x_local_s_barrier_active;
 }
 
@@ -1149,7 +1670,9 @@ cluster_gcs_block_fallback_verify_refresh(struct BufferDesc *buf pg_attribute_un
 bool
 errstart(int elevel, const char *domain pg_attribute_unused())
 {
-	return elevel >= ERROR;
+	fake_handling_log = (elevel == LOG && fake_capture_round_log)
+						|| (elevel == DEBUG1 && fake_capture_eviction_debug);
+	return fake_handling_log || elevel >= ERROR;
 }
 
 bool
@@ -1162,14 +1685,21 @@ void
 errfinish(const char *filename pg_attribute_unused(), int lineno pg_attribute_unused(),
 		  const char *funcname pg_attribute_unused())
 {
+	if (fake_handling_log) {
+		fake_handling_log = false;
+		return;
+	}
 	ut_ereport_fired_count++;
+	if ((fake_error_use_pg_exception_stack || ut_ereport_jump_armed) && PG_exception_stack != NULL)
+		siglongjmp(*PG_exception_stack, 1);
 	if (ut_ereport_jump_armed)
 		siglongjmp(ut_ereport_jump, 1);
 }
 
 int
-errcode(int sqlerrcode pg_attribute_unused())
+errcode(int sqlerrcode)
 {
+	fake_last_sqlerrcode = sqlerrcode;
 	return 0;
 }
 
@@ -1180,8 +1710,15 @@ errmsg(const char *fmt pg_attribute_unused(), ...)
 }
 
 int
-errmsg_internal(const char *fmt pg_attribute_unused(), ...)
+errmsg_internal(const char *fmt, ...)
 {
+	if (fake_capture_eviction_debug && strstr(fmt, "deferred remote S release") != NULL) {
+		va_list args;
+
+		va_start(args, fmt);
+		vsnprintf(fake_eviction_debug_message, sizeof(fake_eviction_debug_message), fmt, args);
+		va_end(args);
+	}
 	return 0;
 }
 
@@ -1192,8 +1729,17 @@ errhint(const char *fmt pg_attribute_unused(), ...)
 }
 
 int
-errdetail(const char *fmt pg_attribute_unused(), ...)
+errdetail(const char *fmt, ...)
 {
+	if (fake_handling_log
+		&& (strstr(fmt, "fail_branch=") != NULL
+			|| strstr(fmt, "PGRAC_FAMILY=ITL_RECYCLE_CLAIM") != NULL)) {
+		va_list args;
+
+		va_start(args, fmt);
+		vsnprintf(fake_round_detail, sizeof(fake_round_detail), fmt, args);
+		va_end(args);
+	}
 	return 0;
 }
 
@@ -1357,8 +1903,9 @@ UT_TEST(test_pcm_illegal_transition_validator_rejects)
 UT_TEST(test_pcm_disable_path_counters_return_zero)
 {
 	/*
-	 * In cluster_unit binary cluster_pcm_grd_init is never called so
-	 * ClusterPcm stays NULL — all 9 counter accessors return 0.
+	 * The startup-only section runs before cluster_pcm_grd_init, so
+	 * ClusterPcm is NULL and all nine accessors must return zero. Later
+	 * runtime fixtures initialize the region and exercise real counters.
 	 */
 	UT_ASSERT_EQ((int)cluster_pcm_get_trans_n_to_s_count(), 0);
 	UT_ASSERT_EQ((int)cluster_pcm_get_trans_n_to_x_count(), 0);
@@ -1540,7 +2087,7 @@ UT_TEST(test_pcm_real_summary_counts_live_entries)
 UT_TEST(test_pcm_grd_entry_abi_includes_resource_x_executor_state)
 {
 	reset_fake_pcm_runtime(4);
-	UT_ASSERT_EQ(fake_pcm_entrysize, 1304);
+	UT_ASSERT_EQ(fake_pcm_entrysize, FAKE_PCM_ENTRY_BYTES);
 	UT_ASSERT_EQ(cluster_pcm_grd_shmem_size(), add_size(fake_pcm_header_requested_size,
 														hash_estimate_size(4, fake_pcm_entrysize)));
 }
@@ -1642,20 +2189,26 @@ UT_TEST(test_pcm_d2_cv_wait_holds_pin_and_exact_wait_reference)
 				  ? strstr(wait_begin, "ConditionVariablePrepareToSleep(&entry->wait_cv);")
 				  : NULL;
 	UT_ASSERT_NOT_NULL(prepare);
-	sleep = prepare != NULL ? strstr(prepare, "ConditionVariableSleep(&entry->wait_cv,") : NULL;
+	sleep = prepare != NULL
+				? strstr(prepare, "ConditionVariableTimedSleepWithCheck(&entry->wait_cv,")
+				: NULL;
 	UT_ASSERT_NOT_NULL(sleep);
 	revalidate
 		= sleep != NULL ? strstr(sleep, "pcm_entry_ref_identity_exact(&wait_context->ref)") : NULL;
 	UT_ASSERT_NOT_NULL(revalidate);
 
-	wrapper = revalidate != NULL ? strstr(revalidate, "\npcm_lock_acquire_local(") : NULL;
+	wrapper = revalidate != NULL ? strstr(revalidate, "\npcm_lock_acquire_local_wait(") : NULL;
 	UT_ASSERT_NOT_NULL(wrapper);
-	UT_ASSERT_NOT_NULL(wrapper != NULL
-						   ? strstr(wrapper, "pcm_entry_ref_acquire(&tag, true, &wait_context.ref,")
-						   : NULL);
-	finally_cleanup = wrapper != NULL
-						  ? strstr(wrapper, "pcm_entry_wait_context_cleanup(&wait_context);")
-						  : NULL;
+	UT_ASSERT_NOT_NULL(
+		wrapper != NULL
+			? strstr(wrapper, "pcm_entry_ref_acquire_internal(&tag, true, &wait_context->ref,")
+			: NULL);
+	wrapper = wrapper != NULL ? strstr(wrapper, "if (wait_context->ref.pinned)") : NULL;
+	UT_ASSERT_NOT_NULL(wrapper);
+	wrapper = wrapper != NULL ? strstr(wrapper, "PG_FINALLY();") : NULL;
+	UT_ASSERT_NOT_NULL(wrapper);
+	finally_cleanup
+		= wrapper != NULL ? strstr(wrapper, "pcm_entry_wait_context_cleanup(wait_context);") : NULL;
 	UT_ASSERT_NOT_NULL(finally_cleanup);
 	UT_ASSERT(finally_cleanup != NULL && wrapper != NULL && finally_cleanup > wrapper);
 	free(source);
@@ -1808,6 +2361,20 @@ make_resource_x_acquisition_ref(BufferTag tag, int32 requester_node, uint64 form
 	return ref;
 }
 
+static void
+check_requester_activation_wakeup(ConditionVariable *cv)
+{
+	UT_ASSERT(cv == fake_cv_watch);
+	if (fake_cv_watch_broadcasts == 0) {
+		/* Retiring the active acquisition wakes its waiters under the entry lock. */
+		UT_ASSERT_EQ(fake_lwlock_depth, 1);
+		UT_ASSERT_EQ(fake_lwlock_mode, LW_EXCLUSIVE);
+	} else {
+		/* The successful activation publishes completion after dropping the lock. */
+		UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	}
+}
+
 UT_TEST(test_resource_x_executor_t1_t2_t3_is_exact_and_blocks_no_progress)
 {
 	BufferTag tag = make_tag(65);
@@ -1822,6 +2389,7 @@ UT_TEST(test_resource_x_executor_t1_t2_t3_is_exact_and_blocks_no_progress)
 	ResourceXBufferInstallProof install;
 	ResourceXBufferActivationProof activation;
 	uint64 binding_generation;
+	ConditionVariable *activation_cv;
 
 	reset_fake_pcm_runtime(4);
 	ref = make_resource_x_acquisition_ref(tag, 2, 17, 41);
@@ -1852,6 +2420,8 @@ UT_TEST(test_resource_x_executor_t1_t2_t3_is_exact_and_blocks_no_progress)
 				 RESOURCE_X_EXECUTOR_BLOCKED);
 	UT_ASSERT(!pcm_entry_retire_classify_exact(&tag, binding_generation, &why));
 	UT_ASSERT_EQ(why, PCM_RETIRE_REFUSAL_WAITER_PRESENT);
+	activation_cv = fake_cv_prepared_on;
+	UT_ASSERT(activation_cv != NULL);
 	UT_ASSERT_EQ(fake_cv_prepare_count, 2);
 	UT_ASSERT_EQ(fake_cv_cancel_count, 1);
 	UT_ASSERT_EQ(snapshot.no_progress_generation, ref.acquisition_generation);
@@ -1894,23 +2464,33 @@ UT_TEST(test_resource_x_executor_t1_t2_t3_is_exact_and_blocks_no_progress)
 	UT_ASSERT_EQ(snapshot.no_progress_generation, 0);
 	UT_ASSERT_EQ(snapshot.no_progress_reason, RESOURCE_X_NO_PROGRESS_NONE);
 
+	UT_ASSERT_EQ(fake_cv_broadcast_count, 6);
+	fake_cv_watch = activation_cv;
+	fake_cv_watch_broadcasts = 0;
+	fake_cv_broadcast_hook = check_requester_activation_wakeup;
 	memset(&activation, 0, sizeof(activation));
 	activation.ownership_generation = install.ownership_generation;
 	activation.writer_activation_token = install.writer_activation_token;
 	activation.resource_x_activation_generation = ref.acquisition_generation;
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_requester_activate_exact(&ref, &activation),
 				 RESOURCE_X_APPLY_STALE);
+	UT_ASSERT_EQ(fake_cv_broadcast_count, 6);
 	activation.writer_activation_token = 0;
 	activation.resource_x_activation_generation = 0;
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_requester_activate_exact(&ref, &activation),
 				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(fake_cv_watch_broadcasts, 2);
+	UT_ASSERT_EQ(fake_cv_broadcast_count, 8);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_requester_activate_exact(&ref, &activation),
 				 RESOURCE_X_APPLY_DUPLICATE);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_executor_probe_exact(&ref, &snapshot),
 				 RESOURCE_X_EXECUTOR_COMPLETE);
 	UT_ASSERT_EQ(snapshot.progress_flags,
 				 RESOURCE_X_PROGRESS_T1 | RESOURCE_X_PROGRESS_T2 | RESOURCE_X_PROGRESS_T3);
-	UT_ASSERT_EQ(fake_cv_broadcast_count, 7);
+	UT_ASSERT_EQ(fake_cv_watch_broadcasts, 2);
+	UT_ASSERT_EQ(fake_cv_broadcast_count, 8);
+	fake_cv_broadcast_hook = NULL;
+	fake_cv_watch = NULL;
 }
 
 static void
@@ -2111,6 +2691,45 @@ UT_TEST(test_resource_x_native_gate_snapshot_and_exact_fail_closed)
 	UT_ASSERT_EQ(stale.freeze_generation, snapshot.freeze_generation);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_fail_closed_exact(&snapshot),
 				 RESOURCE_X_APPLY_DUPLICATE);
+}
+
+/* Gate changes can occur while a backend is asleep on a resource-specific
+ * completion event. Neither a time slice nor an unrelated latch may be needed. */
+static void
+test_gate_latches(bool freeze)
+{
+	PROC_HDR registry = { 0 };
+	PGPROC procs[2] = { { 0 } };
+	PROC_HDR *saved = ProcGlobal;
+	ResourceXGateSnapshot before;
+	ResourceXReconfigToken token;
+	unsigned wakes;
+
+	reset_fake_pcm_runtime(4);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT(cluster_pcm_lock_resource_x_gate_snapshot(&before));
+	registry.allProcs = procs;
+	registry.allProcCount = lengthof(procs);
+	procs[0].wait_event_info = WAIT_EVENT_PCM_GRD_CAPACITY;
+	procs[1].wait_event_info = WAIT_EVENT_BUFFER_IO;
+	ProcGlobal = &registry;
+	wakes = source_drain_latch_wakes;
+	if (freeze)
+		UT_ASSERT(cluster_resource_x_reconfig_freeze(17, 18, &token));
+	else
+		(void)cluster_pcm_lock_resource_x_gate_fail_closed_exact(&before);
+	UT_ASSERT_EQ(source_drain_latch_wakes, wakes + 1);
+	UT_ASSERT(source_drain_woken_latch == &procs[0].procLatch);
+	ProcGlobal = saved;
+}
+UT_TEST(freeze_wakes_original_pcm_waiter_immediately)
+{
+	test_gate_latches(true);
+}
+UT_TEST(fail_closed_wakes_original_pcm_waiter_immediately)
+{
+	test_gate_latches(false);
 }
 
 UT_TEST(test_resource_x_reconfig_freeze_closes_activation_drains_and_thaws_empty)
@@ -2827,7 +3446,7 @@ UT_TEST(test_pcm_d4_tombstone_reuse_is_generation_exact)
 
 	request = make_resource_x_bootstrap_request(retired_tag, 1);
 	UT_ASSERT_EQ(
-		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 1, 61, 77, 31, 71, &ack),
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 1, 61, 77, 31, 71, 31, &ack),
 		RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT(ack.common.base_authority_generation > UINT64_C(1));
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_exact(&old_assertion, 1, &snapshot),
@@ -2860,7 +3479,7 @@ UT_TEST(test_pcm_d4_reused_binding_first_grant_keeps_generation_lineage)
 
 	request = make_resource_x_bootstrap_request(tag, 1);
 	UT_ASSERT_EQ(
-		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 1, 61, 77, 31, 71, &ack),
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 1, 61, 77, 31, 71, 31, &ack),
 		RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT(ack.common.base_authority_generation > UINT64_C(1));
 	assertion = ack;
@@ -2869,7 +3488,7 @@ UT_TEST(test_pcm_d4_reused_binding_first_grant_keeps_generation_lineage)
 	assertion.common.authority_generation = assertion.common.base_authority_generation;
 	assertion.common.outcome = RESOURCE_X_OUTCOME_NONE;
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_bootstrapped_exact(&assertion, 1, 61, 77, 31,
-																	   71, &snapshot),
+																	   71, 31, &snapshot),
 				 RESOURCE_X_APPLY_APPLIED);
 
 	memset(&durable, 0, sizeof(durable));
@@ -2956,7 +3575,7 @@ UT_TEST(test_pcm_d4_displaced_tombstone_preserves_authority_floor)
 	pcm_entry_ref_release(&ref);
 	request = make_resource_x_bootstrap_request(retired_tag, 1);
 	UT_ASSERT_EQ(
-		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 1, 61, 77, 31, 71, &ack),
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 1, 61, 77, 31, 71, 31, &ack),
 		RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT(ack.common.base_authority_generation > retired_authority);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_exact(&old_assertion, 1, &snapshot),
@@ -3081,6 +3700,33 @@ UT_TEST(test_pcm_d5_remote_master_s_eviction_fast_retires_closed_requester_proje
 	pcm_entry_ref_release(&ref);
 }
 
+UT_TEST(test_aux_eviction_identifies_the_original_space_tag_and_remote_master)
+{
+	BufferTag tag = { .spcOid = 1663,
+					  .dbOid = 5,
+					  .relNumber = 2610,
+					  .forkNum = SPACE_FORKNUM,
+					  .blockNum = 0 };
+	BackendId saved_id = MyBackendId;
+
+	reset_fake_pcm_runtime(4);
+	cluster_node_id = 0;
+	fake_gcs_master_node = 1;
+	MyBackendId = InvalidBackendId;
+	fake_eviction_debug_message[0] = '\0';
+	fake_capture_eviction_debug = true;
+	cluster_pcm_lock_release_saved_tag_for_eviction(tag, PCM_LOCK_MODE_S);
+	fake_capture_eviction_debug = false;
+	MyBackendId = saved_id;
+	UT_ASSERT_EQ(cluster_pcm_get_evict_release_deferred_aux_count(), 1);
+	UT_ASSERT_EQ(fake_gcs_transition_count, 0);
+	UT_ASSERT(strstr(fake_eviction_debug_message, "tag=1663/5/2610/4/0") != NULL);
+	UT_ASSERT(strstr(fake_eviction_debug_message, "node=0 master=1") != NULL);
+	/* A non-holder has no S to defer. */
+	cluster_pcm_lock_release_saved_tag_for_eviction(tag, PCM_LOCK_MODE_N);
+	UT_ASSERT_EQ(cluster_pcm_get_evict_release_deferred_aux_count(), 1);
+}
+
 UT_TEST(test_pcm_d5_remote_master_s_eviction_never_retires_rebound_projection)
 {
 	BufferTag tag = make_tag(325);
@@ -3104,6 +3750,25 @@ UT_TEST(test_pcm_d5_remote_master_s_eviction_never_retires_rebound_projection)
 	UT_ASSERT(pcm_entry_ref_acquire(&tag, false, &ref, &acquire_result));
 	UT_ASSERT_EQ(ref.binding_generation, fake_gcs_transition_rebound_generation);
 	pcm_entry_ref_release(&ref);
+}
+
+UT_TEST(test_pcm_saved_s_eviction_cannot_release_an_exclusive_grant)
+{
+	BufferTag tag = make_tag(326);
+	PcmAuthoritySnapshot before;
+	PcmAuthoritySnapshot after;
+
+	reset_fake_pcm_runtime(4);
+	cluster_node_id = 0;
+	cluster_pcm_lock_acquire(tag, PCM_LOCK_MODE_X);
+	UT_ASSERT(cluster_pcm_lock_authority_snapshot(tag, &before));
+	/* Even a later X owned by the same node is not the saved S grant. */
+	UT_EXPECT_EREPORT(cluster_pcm_lock_release_saved_tag_for_eviction(tag, PCM_LOCK_MODE_S));
+	UT_ASSERT(cluster_pcm_lock_authority_snapshot(tag, &after));
+	UT_ASSERT_EQ(after.state, before.state);
+	UT_ASSERT_EQ(after.x_holder_node, before.x_holder_node);
+	UT_ASSERT_EQ(after.s_holders_bitmap, before.s_holders_bitmap);
+	UT_ASSERT_EQ(after.transition_count, before.transition_count);
 }
 
 UT_TEST(test_pcm_d7_remote_s_eviction_closes_pending_x_to_s_master_state)
@@ -3503,7 +4168,7 @@ UT_TEST(test_resource_x_native_head_is_exact_s_admission_barrier)
 
 	request = make_resource_x_bootstrap_request(tag, 1);
 	UT_ASSERT_EQ(
-		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 1, 61, 77, 31, 71, &ack),
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 1, 61, 77, 31, 71, 31, &ack),
 		RESOURCE_X_APPLY_APPLIED);
 	/* A kind-9 receipt is intentionally non-authority and cannot deny S. */
 	UT_ASSERT(!cluster_pcm_lock_resource_x_s_barrier_active_exact(&tag));
@@ -3514,7 +4179,7 @@ UT_TEST(test_resource_x_native_head_is_exact_s_admission_barrier)
 	assertion.common.authority_generation = assertion.common.base_authority_generation;
 	assertion.common.outcome = RESOURCE_X_OUTCOME_NONE;
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_bootstrapped_exact(&assertion, 1, 61, 77, 31,
-																	   71, &snapshot),
+																	   71, 31, &snapshot),
 				 RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT_EQ(snapshot.phase, RESOURCE_X_MASTER_WAIT_PROOF);
 	UT_ASSERT(cluster_pcm_lock_resource_x_s_barrier_active_exact(&tag));
@@ -3578,7 +4243,7 @@ UT_TEST(test_resource_x_bootstrap_receipt_replays_and_consumes_exactly)
 	request = make_resource_x_bootstrap_request(tag, 1);
 	UT_ASSERT(!cluster_pcm_lock_resource_x_s_barrier_active(&tag));
 	UT_ASSERT_EQ(
-		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 1, 61, 77, 31, 71, &ack),
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 1, 61, 77, 31, 71, 31, &ack),
 		RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT(cluster_pcm_lock_resource_x_s_barrier_active(&tag));
 	UT_ASSERT_EQ(ack.kind, RESOURCE_X_WIRE_PREASSERT_BOOTSTRAP);
@@ -3597,7 +4262,7 @@ UT_TEST(test_resource_x_bootstrap_receipt_replays_and_consumes_exactly)
 
 	memset(&replay_ack, 0, sizeof(replay_ack));
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 1, 61, 77, 31, 71,
-																	 &replay_ack),
+																	 31, &replay_ack),
 				 RESOURCE_X_APPLY_DUPLICATE);
 	UT_ASSERT(memcmp(&ack, &replay_ack, sizeof(ack)) == 0);
 
@@ -3607,33 +4272,33 @@ UT_TEST(test_resource_x_bootstrap_receipt_replays_and_consumes_exactly)
 	assertion.common.authority_generation = assertion.common.base_authority_generation;
 	assertion.common.outcome = RESOURCE_X_OUTCOME_NONE;
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_bootstrapped_exact(&assertion, 1, 61, 77, 31,
-																	   71, &snapshot),
+																	   71, 31, &snapshot),
 				 RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_bootstrapped_exact(&assertion, 1, 61, 77, 31,
-																	   71, &snapshot),
+																	   71, 31, &snapshot),
 				 RESOURCE_X_APPLY_DUPLICATE);
 	mutated = assertion;
 	mutated.common.observed_mode = PCM_STATE_S;
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_bootstrapped_exact(&mutated, 1, 61, 77, 31, 71,
-																	   &snapshot),
+																	   31, &snapshot),
 				 RESOURCE_X_APPLY_INVALID);
 	mutated = assertion;
 	mutated.common.source_candidate = 1;
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_bootstrapped_exact(&mutated, 1, 61, 77, 31, 71,
-																	   &snapshot),
+																	   31, &snapshot),
 				 RESOURCE_X_APPLY_INVALID);
 	mutated = assertion;
 	mutated.common.ordered_lane = 1;
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_bootstrapped_exact(&mutated, 1, 61, 77, 31, 71,
-																	   &snapshot),
+																	   31, &snapshot),
 				 RESOURCE_X_APPLY_INVALID);
 	mutated = assertion;
 	mutated.payload_bytes--;
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_bootstrapped_exact(&mutated, 1, 61, 77, 31, 71,
-																	   &snapshot),
+																	   31, &snapshot),
 				 RESOURCE_X_APPLY_INVALID);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 1, 61, 77, 31, 71,
-																	 &replay_ack),
+																	 31, &replay_ack),
 				 RESOURCE_X_APPLY_STALE);
 	UT_ASSERT_EQ(stop_new_work_calls, 0);
 }
@@ -3667,12 +4332,23 @@ UT_TEST(test_resource_x_remote_admission_is_one_canonical_transaction)
 		request = make_resource_x_bootstrap_request(tag, 1);
 		request.common.flags = UINT8_C(0x08);
 		request.common.semantic_crc32c = 0;
+		wait_trace_count = 0;
+		cluster_trace_tx_identity = true;
 		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 1, 61, 77, 31,
-																		 71, &reply),
+																		 71, 31, &reply),
 					 RESOURCE_X_APPLY_APPLIED);
+		cluster_trace_tx_identity = false;
+		UT_ASSERT(wait_trace_count > 0);
+		UT_ASSERT_EQ(wait_trace_kinds[0], CLWAIT_PCM_ADMISSION);
+		UT_ASSERT_EQ(wait_trace_rows[0].base, request.common.base_authority_generation);
+		UT_ASSERT_EQ(wait_trace_rows[0].requester_connection, 51);
+		UT_ASSERT_EQ(wait_trace_rows[0].ingress_connection, 61);
+		for (unsigned i = 1; i < wait_trace_count; i++)
+			UT_ASSERT(!wait_trace_rows[i].admission.known);
 		UT_ASSERT_EQ(reply.common.flags, 0);
 		UT_ASSERT(reply.common.base_authority_generation > 0);
 		if (shape == 0 || shape == 3) {
+			UT_ASSERT(!wait_trace_rows[0].admission.known);
 			/* Local/durable admission still needs its original proof path. */
 			UT_ASSERT_EQ(reply.kind, RESOURCE_X_WIRE_PREASSERT_BOOTSTRAP);
 			UT_ASSERT_EQ(reply.common.authority_generation, 0);
@@ -3688,11 +4364,22 @@ UT_TEST(test_resource_x_remote_admission_is_one_canonical_transaction)
 					 RESOURCE_X_APPLY_APPLIED);
 		UT_ASSERT_EQ(snapshot.phase, RESOURCE_X_MASTER_WAIT_BLOCKERS);
 		UT_ASSERT_EQ(snapshot.incompatible_holders_bitmap, UINT32_C(1) << 2);
+		UT_ASSERT(wait_trace_rows[0].admission.known);
+		UT_ASSERT_EQ(wait_trace_rows[0].admission.r4, 77);
+		UT_ASSERT_EQ(wait_trace_rows[0].admission.base, snapshot.base_authority_generation);
+		UT_ASSERT_EQ(wait_trace_rows[0].admission.request_seq, snapshot.assertion_sequence);
+		UT_ASSERT_EQ(wait_trace_rows[0].admission.phase, RESOURCE_X_MASTER_WAIT_BLOCKERS);
+		UT_ASSERT_EQ(wait_trace_rows[0].admission.requester_connection, 0);
+		UT_ASSERT_EQ(wait_trace_rows[0].admission.ingress_connection, 51);
 		UT_ASSERT(cluster_pcm_lock_resource_x_s_barrier_active_exact(&tag));
 		before = snapshot;
+		wait_trace_count = 0;
+		cluster_trace_tx_identity = true;
 		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 1, 61, 77, 31,
-																		 71, &replay),
+																		 71, 31, &replay),
 					 RESOURCE_X_APPLY_DUPLICATE);
+		cluster_trace_tx_identity = false;
+		UT_ASSERT(wait_trace_rows[0].admission.known);
 		UT_ASSERT(memcmp(&reply, &replay, sizeof(reply)) == 0);
 		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_master_snapshot_exact(
 						 &request.common.logical_assertion, &snapshot),
@@ -3700,28 +4387,34 @@ UT_TEST(test_resource_x_remote_admission_is_one_canonical_transaction)
 		UT_ASSERT(memcmp(&snapshot, &before, sizeof(snapshot)) == 0);
 		wrong = request;
 		wrong.common.sender_connection_generation++;
-		UT_ASSERT_EQ(
-			cluster_pcm_lock_resource_x_bootstrap_request_exact(&wrong, 1, 61, 77, 31, 71, &replay),
-			RESOURCE_X_APPLY_STALE);
+		wait_trace_count = 0;
+		cluster_trace_tx_identity = true;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(&wrong, 1, 61, 77, 31, 71,
+																		 31, &replay),
+					 RESOURCE_X_APPLY_STALE);
+		cluster_trace_tx_identity = false;
+		UT_ASSERT(wait_trace_count > 0);
+		UT_ASSERT(!wait_trace_rows[0].admission.known);
 		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 1, 62, 77, 31,
-																		 71, &replay),
+																		 71, 31, &replay),
 					 RESOURCE_X_APPLY_STALE);
 		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 1, 61, 78, 31,
-																		 71, &replay),
+																		 71, 31, &replay),
 					 RESOURCE_X_APPLY_STALE);
 		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 1, 61, 77, 31,
-																		 72, &replay),
+																		 72, 31, &replay),
 					 RESOURCE_X_APPLY_STALE);
 		wrong = request;
 		wrong.common.assertion_sequence++;
-		UT_ASSERT_EQ(
-			cluster_pcm_lock_resource_x_bootstrap_request_exact(&wrong, 1, 61, 77, 31, 71, &replay),
-			RESOURCE_X_APPLY_STALE);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(&wrong, 1, 61, 77, 31, 71,
+																		 31, &replay),
+					 RESOURCE_X_APPLY_STALE);
 		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_master_snapshot_exact(
 						 &request.common.logical_assertion, &snapshot),
 					 RESOURCE_X_APPLY_APPLIED);
 		UT_ASSERT(memcmp(&snapshot, &before, sizeof(snapshot)) == 0);
 	}
+	wait_trace_count = 0;
 }
 
 UT_TEST(test_resource_x_bootstrap_receipt_drift_invalidates_but_keeps_floor)
@@ -3740,7 +4433,7 @@ UT_TEST(test_resource_x_bootstrap_receipt_drift_invalidates_but_keeps_floor)
 				 RESOURCE_X_APPLY_APPLIED);
 	request = make_resource_x_bootstrap_request(tag, 1);
 	UT_ASSERT_EQ(
-		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 1, 61, 77, 31, 71, &ack),
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 1, 61, 77, 31, 71, 31, &ack),
 		RESOURCE_X_APPLY_APPLIED);
 
 	/* The requester sender coordinate changed independently of the unchanged
@@ -3748,15 +4441,15 @@ UT_TEST(test_resource_x_bootstrap_receipt_drift_invalidates_but_keeps_floor)
 	 * but the exact attempt cannot be reused. */
 	different_sender = make_resource_x_bootstrap_request_values(tag, 1, 17, 31, 41, 52);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(&different_sender, 1, 61, 77,
-																	 31, 71, &ack),
+																	 31, 71, 31, &ack),
 				 RESOURCE_X_APPLY_STALE);
 	UT_ASSERT_EQ(
-		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 1, 61, 77, 31, 71, &ack),
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 1, 61, 77, 31, 71, 31, &ack),
 		RESOURCE_X_APPLY_STALE);
 
 	higher = make_resource_x_bootstrap_request_values(tag, 1, 17, 31, 42, 52);
 	UT_ASSERT_EQ(
-		cluster_pcm_lock_resource_x_bootstrap_request_exact(&higher, 1, 61, 77, 31, 72, &ack),
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&higher, 1, 61, 77, 31, 72, 31, &ack),
 		RESOURCE_X_APPLY_APPLIED);
 	assertion = ack;
 	assertion.kind = RESOURCE_X_WIRE_ASSERT_X;
@@ -3767,10 +4460,10 @@ UT_TEST(test_resource_x_bootstrap_receipt_drift_invalidates_but_keeps_floor)
 	/* An R4 record-generation change destroys the receipt.  Returning to the
 	 * old value cannot resurrect it, and no canonical ASSERT was created. */
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_bootstrapped_exact(&assertion, 1, 61, 78, 31,
-																	   72, &snapshot),
+																	   72, 31, &snapshot),
 				 RESOURCE_X_APPLY_STALE);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_bootstrapped_exact(&assertion, 1, 61, 77, 31,
-																	   72, &snapshot),
+																	   72, 31, &snapshot),
 				 RESOURCE_X_APPLY_STALE);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_master_snapshot_exact(&higher.common.logical_assertion,
 																   &snapshot),
@@ -3778,10 +4471,10 @@ UT_TEST(test_resource_x_bootstrap_receipt_drift_invalidates_but_keeps_floor)
 
 	higher = make_resource_x_bootstrap_request_values(tag, 1, 17, 31, 43, 52);
 	UT_ASSERT_EQ(
-		cluster_pcm_lock_resource_x_bootstrap_request_exact(&higher, 1, 61, 78, 31, 72, &ack),
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&higher, 1, 61, 78, 31, 72, 31, &ack),
 		RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT_EQ(
-		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 1, 61, 78, 31, 72, &ack),
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 1, 61, 78, 31, 72, 31, &ack),
 		RESOURCE_X_APPLY_STALE);
 }
 
@@ -3804,7 +4497,7 @@ UT_TEST(test_resource_x_bootstrap_terminal_retire_clears_binding_not_floor)
 				 RESOURCE_X_APPLY_APPLIED);
 	request = make_resource_x_bootstrap_request_values(tag, 3, 17, 31, 41, 51);
 	UT_ASSERT_EQ(
-		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 3, 61, 77, 31, 71, &ack),
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 3, 61, 77, 31, 71, 31, &ack),
 		RESOURCE_X_APPLY_APPLIED);
 	assertion = ack;
 	assertion.kind = RESOURCE_X_WIRE_ASSERT_X;
@@ -3812,7 +4505,7 @@ UT_TEST(test_resource_x_bootstrap_terminal_retire_clears_binding_not_floor)
 	assertion.common.authority_generation = assertion.common.base_authority_generation;
 	assertion.common.outcome = RESOURCE_X_OUTCOME_NONE;
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_bootstrapped_exact(&assertion, 3, 61, 77, 31,
-																	   71, &snapshot),
+																	   71, 31, &snapshot),
 				 RESOURCE_X_APPLY_APPLIED);
 
 	memset(&durable, 0, sizeof(durable));
@@ -3857,16 +4550,1190 @@ UT_TEST(test_resource_x_bootstrap_terminal_retire_clears_binding_not_floor)
 				 RESOURCE_X_APPLY_APPLIED);
 
 	UT_ASSERT_EQ(
-		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 3, 61, 77, 31, 71, &ack),
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 3, 61, 77, 31, 71, 31, &ack),
 		RESOURCE_X_APPLY_STALE);
 	next_request = make_resource_x_bootstrap_request_values(tag, 3, 17, 31, 42, 51);
-	UT_ASSERT_EQ(
-		cluster_pcm_lock_resource_x_bootstrap_request_exact(&next_request, 3, 61, 77, 31, 71, &ack),
-		RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(&next_request, 3, 61, 77, 31,
+																	 71, 31, &ack),
+				 RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT_EQ(ack.common.base_authority_generation, UINT64_C(2));
 }
 
-UT_TEST(test_resource_x_bootstrap_dispatches_one_current_base_at_a_time)
+UT_TEST(test_resource_x_preassert_replacement_requires_exact_empty_canonical)
+{
+	BufferTag tag = make_tag(752);
+	ResourceXDecodedFrame old, higher, ack;
+	ClusterPcmResourceXBootstrapReceipt receipt = { 0 };
+	ClusterPcmResourceXMasterRequest canonical = { 0 };
+
+	reset_fake_pcm_runtime(4);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+				 RESOURCE_X_APPLY_APPLIED);
+	old = make_resource_x_bootstrap_request_values(tag, 0, 17, 31, 41, 51);
+	higher = make_resource_x_bootstrap_request_values(tag, 0, 17, 31, 42, 51);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&old, 0, 61, 77, 31, 71, 31, &ack),
+		RESOURCE_X_APPLY_APPLIED);
+	receipt.request = old.common;
+	receipt.ack = ack.common;
+	receipt.highest_attempt_floor = 41;
+	receipt.sampled_base = 1;
+	receipt.r4_record_generation = 77;
+	receipt.authenticated_requester_boot = 31;
+	receipt.authenticated_ingress_connection_generation = 61;
+	receipt.state = RESOURCE_X_BOOTSTRAP_RECEIPT_RECEIVED;
+	UT_ASSERT(pcm_resource_x_bootstrap_receipt_supersedable(&receipt, &canonical, &higher.common, 1,
+															77, 61, 71));
+	/* Every residual byte, including padding and phase-NONE fields, must
+	 * retain the old responsibility. Use the extracted production layout. */
+	for (Size byte = 0; byte < sizeof(canonical); byte++) {
+		((unsigned char *)&canonical)[byte] = 1;
+		UT_ASSERT(!pcm_resource_x_bootstrap_receipt_supersedable(&receipt, &canonical,
+																 &higher.common, 1, 77, 61, 71));
+		((unsigned char *)&canonical)[byte] = 0;
+	}
+	for (int drift = 0; drift < 15; drift++) {
+		ClusterPcmResourceXBootstrapReceipt changed = receipt;
+		ResourceXDecodedCommon incoming = higher.common;
+		uint64 authority = 1, r4 = 77;
+		uint32 ingress = 61, sender = 71;
+		switch (drift) {
+		case 0:
+			changed.state = RESOURCE_X_BOOTSTRAP_RECEIPT_CONSUMED_BY_ASSERT;
+			break;
+		case 1:
+			changed.reserved[0] = 1;
+			break;
+		case 2:
+			changed.highest_attempt_floor = incoming.assertion_sequence;
+			break;
+		case 3:
+			incoming.logical_assertion.resource.blockNum++;
+			break;
+		case 4:
+			incoming.logical_assertion.requester_node++;
+			break;
+		case 5:
+			incoming.resource_formation++;
+			break;
+		case 6:
+			incoming.master_session_incarnation++;
+			break;
+		case 7:
+			incoming.sender_connection_generation++;
+			break;
+		case 8:
+			incoming.assertion_sequence = 41;
+			break;
+		case 9:
+			incoming.assertion_sequence = 40;
+			break;
+		case 10:
+			incoming.assertion_sequence = UINT64_MAX;
+			break;
+		case 11:
+			authority++;
+			break;
+		case 12:
+			r4++;
+			break;
+		case 13:
+			ingress++;
+			break;
+		case 14:
+			sender++;
+			break;
+		}
+		UT_ASSERT(!pcm_resource_x_bootstrap_receipt_supersedable(&changed, &canonical, &incoming,
+																 authority, r4, ingress, sender));
+	}
+}
+
+/* Exercise the real master, including the retained LMS work, rather than
+ * replacing dispatch with a test scheduler. */
+static ResourceXBootstrapWork
+bootstrap_next_work(void)
+{
+	ResourceXBootstrapWork work = { 0 };
+	ResourceXIntentSlot slot;
+	ResourceXAcquisitionRef delivery;
+	ResourceXIntentProbeResult result = RESOURCE_X_INTENT_PROBE_IDLE;
+	uint8 payload[RESOURCE_X_PROOF_V1_BYTES];
+	uint32 examined;
+
+	for (int i = 0; i < 32; i++) {
+		result = cluster_pcm_lock_resource_x_outbound_work_probe_exact(
+			1, &slot, payload, sizeof(payload), &examined, &delivery);
+		UT_ASSERT(examined <= 1);
+		UT_ASSERT(result != RESOURCE_X_INTENT_PROBE_CORRUPT);
+		if (result == RESOURCE_X_INTENT_PROBE_BOOTSTRAP)
+			break;
+	}
+	UT_ASSERT_EQ(result, RESOURCE_X_INTENT_PROBE_BOOTSTRAP);
+	if (result == RESOURCE_X_INTENT_PROBE_BOOTSTRAP)
+		memcpy(&work, payload, sizeof(work));
+	return work;
+}
+
+/* Complete ordinary intents use the original master FIFO, without sampling
+ * authority or constructing a bootstrap ACK. The native executor is not here. */
+static ResourceXDecodedFrame
+make_resource_x_acquire_request(BufferTag tag, int32 node, uint8 path, PcmState observed,
+								PcmState target)
+{
+	ResourceXDecodedFrame frame = make_resource_x_bootstrap_request(tag, node);
+	ResourceXDecodedFrame decoded;
+	ResourceXWireReject reject;
+	uint8 wire[RESOURCE_X_ACQUIRE_V3_BYTES];
+	uint16 len = 0;
+	frame.kind = RESOURCE_X_WIRE_ASSERT_X;
+	frame.payload_bytes = RESOURCE_X_ACQUIRE_V3_BYTES;
+	frame.has_acquire_intent = true;
+	frame.common.observed_mode = observed;
+	frame.common.target_mode = target;
+	frame.common.semantic_crc32c = 0;
+	memset(&frame.body, 0, sizeof(frame.body));
+	frame.body.acquire_intent.requester_incarnation = 101;
+	frame.body.acquire_intent.backend_generation = 102;
+	frame.body.acquire_intent.reservation_token = 103;
+	frame.body.acquire_intent.cluster_epoch = 104;
+	frame.body.acquire_intent.r4_generation = 77;
+	frame.body.acquire_intent.backend_id = 0;
+	frame.body.acquire_intent.buffer_id = 0;
+	frame.body.acquire_intent.path = path;
+	UT_ASSERT(cluster_resource_x_wire_encode(RESOURCE_X_MSG_ASSERT_X, &frame, wire, sizeof(wire),
+											 &len, &reject));
+	UT_ASSERT(
+		cluster_resource_x_wire_decode(RESOURCE_X_MSG_ASSERT_X, wire, len, &decoded, &reject));
+	return decoded;
+}
+
+static bool
+admit_resource_x_acquire(const ResourceXDecodedFrame *frame)
+{
+	ResourceXDecodedFrame retained;
+	ResourceXApplyResult result = cluster_pcm_lock_resource_x_bootstrap_request_exact(
+		frame, frame->common.logical_assertion.requester_node, 61, 77, 31, 71,
+		frame->body.acquire_intent.requester_incarnation, &retained);
+	UT_ASSERT_EQ(result, RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(retained.kind, 0); /* No ACK, assertion, grant or image is produced. */
+	return result == RESOURCE_X_APPLY_APPLIED;
+}
+
+/* Arm a grant in the last slot, with the first slot already behind the
+ * scanner. Leave the grant ARMED so rewinding its owner cursor replays it. */
+static BufferTag
+hot_probe_park_scanner(uint64 *target_binding)
+{
+	BufferTag slots[4];
+	ResourceXDecodedFrame assertion;
+	ResourceXMasterSnapshot master;
+	ResourceXDurableProof proof = { 0 };
+	ResourceXIntentSlot grant;
+	uint8 bytes[RESOURCE_X_PROOF_V1_BYTES];
+	uint32 examined;
+
+	reset_fake_pcm_runtime(4);
+	for (int i = 0; i < 4; i++) {
+		BufferTag tag = make_tag(6530 + i);
+		PcmEntryRef ref;
+		PcmEntryAcquireResult acquired;
+
+		UT_ASSERT(pcm_entry_ref_acquire(&tag, true, &ref, &acquired));
+		slots[ref.registry_slot] = tag;
+		if (ref.registry_slot == 0)
+			*target_binding = ref.binding_generation;
+		pcm_entry_ref_release(&ref);
+	}
+	fake_pcm_clock_us = 200;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+				 RESOURCE_X_APPLY_APPLIED);
+	assertion = make_resource_x_master_frame(RESOURCE_X_WIRE_ASSERT_X, slots[3], 2, 2);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_exact(&assertion, 2, &master),
+				 RESOURCE_X_APPLY_APPLIED);
+	proof.assertion = assertion.common.logical_assertion;
+	proof.base_authority_generation = 1;
+	proof.resource_formation = 17;
+	proof.master_session_incarnation = 31;
+	proof.assertion_sequence = proof.requester_target_generation = 41;
+	proof.page_scn_lsn = 82;
+	proof.page_checksum = 0x12345678;
+	proof.source_proof_crc32c = 0x87654321;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_durable_proof_exact(&proof, &master),
+				 RESOURCE_X_APPLY_APPLIED);
+	for (int i = 0; i < 4; i++) {
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_outbound_intent_probe_exact(
+						 1, &grant, bytes, sizeof(bytes), &examined),
+					 i == 3 ? RESOURCE_X_INTENT_PROBE_FOUND : RESOURCE_X_INTENT_PROBE_MORE);
+		UT_ASSERT_EQ(examined, 1);
+	}
+	UT_ASSERT_EQ(grant.kind, RESOURCE_X_WIRE_AUTHORITY_GRANT);
+	return slots[0];
+}
+
+static void
+hot_probe_check_scanner_continuation(void)
+{
+	ResourceXIntentSlot grant;
+	uint32 examined;
+	uint8 bytes[RESOURCE_X_PROOF_V1_BYTES];
+
+	/* Exactly the rest of slot 3: a rewind can expose slot 0 or the
+	 * still-armed grant, and skipping slot 3 would examine zero slots. */
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_outbound_intent_probe_exact(1, &grant, bytes,
+																		 sizeof(bytes), &examined),
+				 RESOURCE_X_INTENT_PROBE_COMPLETE);
+	UT_ASSERT_EQ(examined, 1);
+}
+
+UT_TEST(test_resource_x_hot_bootstrap_behind_both_scanner_cursors)
+{
+	uint64 binding = 0;
+	BufferTag tag = hot_probe_park_scanner(&binding);
+	ResourceXDecodedFrame request = make_resource_x_acquire_request(
+		tag, 1, RESOURCE_X_ACQUIRE_FIRST_FILL, PCM_STATE_N, PCM_STATE_S);
+	ResourceXBootstrapWork hot = { 0 }, scanned;
+	ResourceXSourceDrainWork drain = { 0 };
+	BackendType saved = MyBackendType;
+	ResourceXIntentProbeResult result;
+
+	if (!admit_resource_x_acquire(&request))
+		return;
+	MyBackendType = B_LMS_WORKER;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_hot_work_probe_exact(&hot, &drain),
+				 RESOURCE_X_INTENT_PROBE_IDLE);
+	MyBackendType = B_LMS;
+	result = cluster_pcm_lock_resource_x_hot_work_probe_exact(&hot, &drain);
+	MyBackendType = saved;
+	UT_ASSERT_EQ(result, RESOURCE_X_INTENT_PROBE_BOOTSTRAP);
+	hot_probe_check_scanner_continuation();
+	scanned = bootstrap_next_work();
+	UT_ASSERT_EQ(scanned.binding_generation, binding);
+	UT_ASSERT_EQ(scanned.authenticated_ingress_connection_generation, 61);
+	UT_ASSERT_EQ(scanned.master_sender_connection_generation, 71);
+	UT_ASSERT_EQ(scanned.r4_record_generation, 77);
+	UT_ASSERT(scanned.has_acquire_intent && scanned.enqueue_order > 0);
+	UT_ASSERT_EQ(memcmp(&scanned.request, &request.common, sizeof(scanned.request)), 0);
+	UT_ASSERT_EQ(memcmp(&scanned.acquire_intent, &request.body.acquire_intent,
+						sizeof(scanned.acquire_intent)),
+				 0);
+	if (result == RESOURCE_X_INTENT_PROBE_BOOTSTRAP)
+		UT_ASSERT_EQ(memcmp(&hot, &scanned, sizeof(hot)), 0);
+}
+
+static bool
+hot_probe_encode_forward(BufferTag tag, ResourceXDecodedFrame *out)
+{
+	ResourceXDecodedFrame request = make_resource_x_acquire_request(
+		tag, 1, RESOURCE_X_ACQUIRE_FIRST_FILL, PCM_STATE_N, PCM_STATE_S);
+	ResourceXDecodedFrame block = { 0 };
+	ResourceXDecodedAcquireDecision *decision = &block.body.acquire_decision;
+	ResourceXWireReject reject;
+	uint8 wire[RESOURCE_X_DECISION_V4_BYTES];
+	uint16 length;
+
+	block.kind = RESOURCE_X_WIRE_BLOCK_TO_N;
+	block.payload_bytes = sizeof(wire);
+	block.has_acquire_decision = true;
+	block.common = request.common;
+	block.common.action_node = 0;
+	block.common.base_authority_generation = 55;
+	block.common.authority_generation = 56;
+	decision->episode = request.body.acquire_intent;
+	decision->resource_binding = 9;
+	decision->enqueue_order = 8;
+	decision->source_service_generation = 55;
+	decision->master_node = 2;
+	decision->source_node = 0;
+	decision->holders_bitmap = 1;
+	decision->requester_ingress_generation = 61;
+	decision->master_ingress_generation = 71;
+	decision->directory_mode = PCM_STATE_S;
+	decision->source_kind = RESOURCE_X_ACQUIRE_SOURCE_REMOTE_CURRENT;
+	decision->holders[0].boot_incarnation = ut_master_session;
+	decision->holders[0].grant_generation = 55;
+	return cluster_resource_x_wire_encode(RESOURCE_X_MSG_BLOCK_TO_N, &block, wire, sizeof(wire),
+										  &length, &reject)
+		   && length == sizeof(wire)
+		   && cluster_resource_x_wire_decode(RESOURCE_X_MSG_BLOCK_TO_N, wire, length, out, &reject);
+}
+
+static ResourceXIntentProbeResult
+hot_probe_scan_first_slot(ResourceXSourceDrainWork *work)
+{
+	ResourceXIntentSlot slot;
+	uint8 bytes[RESOURCE_X_PROOF_V1_BYTES];
+	uint32 examined;
+	ResourceXIntentProbeResult result = cluster_pcm_lock_resource_x_outbound_intent_probe_exact(
+		1, &slot, bytes, sizeof(bytes), &examined);
+
+	if (result == RESOURCE_X_INTENT_PROBE_SOURCE_DRAIN)
+		memcpy(work, bytes, sizeof(*work));
+	return result;
+}
+
+UT_TEST(test_resource_x_hot_source_forward_claim_preserves_release_and_scanner)
+{
+	uint64 binding = 0;
+	BufferTag tag = hot_probe_park_scanner(&binding);
+	ResourceXDecodedFrame block = { 0 }, retained;
+	ResourceXBootstrapWork bootstrap = { 0 };
+	ResourceXSourceDrainWork work = { 0 }, next = { 0 };
+	ResourceXIntentProbeResult result;
+	bool encoded = hot_probe_encode_forward(tag, &block);
+
+	UT_ASSERT(encoded);
+	if (!encoded)
+		return;
+	fake_gcs_master_node = 2;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_forward_exact(&block, 2, 77, 61),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_s_source_forward_exact(&block, 2, 77, 61),
+				 RESOURCE_X_APPLY_DUPLICATE);
+	result = cluster_pcm_lock_resource_x_hot_work_probe_exact(&bootstrap, &work);
+	UT_ASSERT_EQ(result, RESOURCE_X_INTENT_PROBE_SOURCE_DRAIN);
+	hot_probe_check_scanner_continuation();
+	/* On a missing hot claim, still establish that the original scanner can
+	 * claim the very same already-retained forward. */
+	if (result != RESOURCE_X_INTENT_PROBE_SOURCE_DRAIN) {
+		result = hot_probe_scan_first_slot(&work);
+		UT_ASSERT_EQ(result, RESOURCE_X_INTENT_PROBE_SOURCE_DRAIN);
+		if (result != RESOURCE_X_INTENT_PROBE_SOURCE_DRAIN)
+			return;
+	}
+	UT_ASSERT_EQ(work.attempt_generation & 1, 1);
+	UT_ASSERT_EQ(work.master_node, 2);
+	UT_ASSERT_EQ(work.r4_record_generation, 77);
+	UT_ASSERT_EQ(work.authenticated_connection_generation, 61);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_acquire_s_source_drain_snapshot_exact(&work, &retained),
+		RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(memcmp(&retained, &block, sizeof(block)), 0);
+
+	cluster_pcm_lock_resource_x_source_drain_content_released();
+	/* Scan twice around the table, including the slot with the running
+	 * claim. A release during its odd attempt cannot grant a second claim. */
+	for (int i = 0; i < 12; i++) {
+		result = hot_probe_scan_first_slot(&next);
+		UT_ASSERT(result != RESOURCE_X_INTENT_PROBE_SOURCE_DRAIN
+				  && result != RESOURCE_X_INTENT_PROBE_CORRUPT);
+	}
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_source_drain_complete_exact(&work, RESOURCE_X_APPLY_BAD_STATE),
+		RESOURCE_X_APPLY_APPLIED);
+	/* Completing an odd attempt after a release makes this exact slot
+	 * eligible again, without a second incoming BLOCK_TO_N. */
+	result = cluster_pcm_lock_resource_x_hot_work_probe_exact(&bootstrap, &next);
+	UT_ASSERT_EQ(result, RESOURCE_X_INTENT_PROBE_SOURCE_DRAIN);
+	if (result != RESOURCE_X_INTENT_PROBE_SOURCE_DRAIN) {
+		for (int i = 0; i < 8; i++) {
+			result = hot_probe_scan_first_slot(&next);
+			if (result == RESOURCE_X_INTENT_PROBE_SOURCE_DRAIN)
+				break;
+		}
+		UT_ASSERT_EQ(result, RESOURCE_X_INTENT_PROBE_SOURCE_DRAIN);
+	}
+	UT_ASSERT_EQ(next.attempt_generation, work.attempt_generation + 2);
+	UT_ASSERT_EQ(memcmp(&next.request, &work.request, sizeof(work.request)), 0);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_source_drain_complete_exact(&next, RESOURCE_X_APPLY_BAD_STATE),
+		RESOURCE_X_APPLY_APPLIED);
+	for (int i = 0; i < 12; i++) {
+		result = hot_probe_scan_first_slot(&next);
+		UT_ASSERT(result != RESOURCE_X_INTENT_PROBE_SOURCE_DRAIN
+				  && result != RESOURCE_X_INTENT_PROBE_CORRUPT);
+	}
+}
+
+UT_TEST(test_resource_x_hot_stale_slot_hints_coalesce)
+{
+	ResourceXDecodedFrame first, second;
+	ResourceXBootstrapWork work;
+	ResourceXSourceDrainWork drain;
+	BufferTag tag = make_tag(6550), other = make_tag(6551);
+	PcmEntryRef rebound;
+	PcmEntryAcquireResult acquired;
+
+	reset_fake_pcm_runtime(1);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+				 RESOURCE_X_APPLY_APPLIED);
+	first = make_resource_x_acquire_request(tag, 1, RESOURCE_X_ACQUIRE_FIRST_FILL, PCM_STATE_N,
+											PCM_STATE_S);
+	second = make_resource_x_acquire_request(tag, 2, RESOURCE_X_ACQUIRE_FIRST_FILL, PCM_STATE_N,
+											 PCM_STATE_S);
+	if (!admit_resource_x_acquire(&first) || !admit_resource_x_acquire(&second))
+		return;
+	/* Two distinct successful enqueues and promotion of the second head all
+	 * target the same slot. Retire both using the independent global scanner. */
+	work = bootstrap_next_work();
+	UT_ASSERT_EQ(work.request.logical_assertion.requester_node, 1);
+	cluster_pcm_lock_resource_x_bootstrap_forget_exact(&work);
+	work = bootstrap_next_work();
+	UT_ASSERT_EQ(work.request.logical_assertion.requester_node, 2);
+	cluster_pcm_lock_resource_x_bootstrap_forget_exact(&work);
+	/* Reuse the only directory slot before popping its stale index. */
+	UT_ASSERT(pcm_entry_try_retire_exact(&tag, work.binding_generation,
+										 PCM_RETIRE_REASON_BOUNDED_RECLAIM));
+	if (!pcm_entry_ref_acquire(&other, true, &rebound, &acquired)) {
+		UT_ASSERT(false);
+		return;
+	}
+	UT_ASSERT_EQ(rebound.registry_slot, 0);
+	UT_ASSERT(rebound.binding_generation != work.binding_generation);
+	pcm_entry_ref_release(&rebound);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_hot_work_probe_exact(&work, &drain),
+				 RESOURCE_X_INTENT_PROBE_MORE);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_hot_work_probe_exact(&work, &drain),
+				 RESOURCE_X_INTENT_PROBE_IDLE);
+}
+
+UT_TEST(test_resource_x_hot_ring_overflow_leaves_last_head_scannable)
+{
+	const int capacity = 128;
+	ResourceXBootstrapWork work = { 0 };
+	ResourceXSourceDrainWork drain = { 0 };
+	ResourceXDecodedFrame tail;
+	int popped = 0;
+	bool tail_found = false;
+
+	hot_capacity_entries = calloc(capacity + 1, sizeof(*hot_capacity_entries));
+	UT_ASSERT_NOT_NULL(hot_capacity_entries);
+	if (hot_capacity_entries == NULL)
+		return;
+	reset_fake_pcm_runtime(capacity + 1);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+				 RESOURCE_X_APPLY_APPLIED);
+	for (int i = 0; i <= capacity; i++) {
+		tail = make_resource_x_acquire_request(make_tag(6600 + i), 1, RESOURCE_X_ACQUIRE_FIRST_FILL,
+											   PCM_STATE_N, PCM_STATE_S);
+		if (!admit_resource_x_acquire(&tail))
+			goto done;
+	}
+	while (popped <= capacity) {
+		ResourceXIntentProbeResult result
+			= cluster_pcm_lock_resource_x_hot_work_probe_exact(&work, &drain);
+		BufferTag expected = make_tag(6600 + popped);
+
+		if (result == RESOURCE_X_INTENT_PROBE_IDLE)
+			break;
+		UT_ASSERT_EQ(result, RESOURCE_X_INTENT_PROBE_BOOTSTRAP);
+		if (result != RESOURCE_X_INTENT_PROBE_BOOTSTRAP)
+			break;
+		UT_ASSERT(BufferTagsEqual(&work.request.logical_assertion.resource, &expected));
+		popped++;
+	}
+	UT_ASSERT_EQ(popped, capacity);
+	/* Every slot holds one live head. The dropped FIFO item must still
+	 * have its complete admission record in the ordinary scanner. */
+	for (int i = 0; i <= capacity; i++) {
+		work = bootstrap_next_work();
+		if (resource_x_assertion_equal(&work.request.logical_assertion,
+									   &tail.common.logical_assertion)) {
+			UT_ASSERT(!tail_found);
+			UT_ASSERT_EQ(memcmp(&work.request, &tail.common, sizeof(work.request)), 0);
+			UT_ASSERT_EQ(memcmp(&work.acquire_intent, &tail.body.acquire_intent,
+								sizeof(work.acquire_intent)),
+						 0);
+			tail_found = true;
+		}
+	}
+	UT_ASSERT(tail_found);
+done:
+	free(hot_capacity_entries);
+	free(hot_capacity_header);
+	hot_capacity_entries = NULL;
+	hot_capacity_header = NULL;
+	reset_fake_pcm_runtime(4);
+}
+
+UT_TEST(test_resource_x_acquire_queue_retains_complete_native_episode)
+{
+	for (int path = RESOURCE_X_ACQUIRE_FIRST_FILL; path <= RESOURCE_X_ACQUIRE_RESIDENT; path++)
+		for (int observed = PCM_STATE_N; observed <= PCM_STATE_X; observed++)
+			for (int target = PCM_STATE_S; target <= PCM_STATE_X; target++) {
+				ResourceXDecodedFrame frame;
+				ResourceXBootstrapWork work;
+				ResourceXMasterSnapshot master;
+				PcmAuthoritySnapshot authority;
+				ResourceXAssertion assertion;
+				BufferTag tag = make_tag(830);
+				if (path == RESOURCE_X_ACQUIRE_FIRST_FILL && observed != PCM_STATE_N)
+					continue;
+				reset_fake_pcm_runtime(4);
+				UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+							 RESOURCE_X_APPLY_APPLIED);
+				frame = make_resource_x_acquire_request(tag, 1, path, observed, target);
+				if (!admit_resource_x_acquire(&frame))
+					return;
+				work = bootstrap_next_work();
+				UT_ASSERT(work.has_acquire_intent);
+				UT_ASSERT_EQ(work.acquire_intent.requester_incarnation, 101);
+				UT_ASSERT_EQ(work.acquire_intent.backend_generation, 102);
+				UT_ASSERT_EQ(work.acquire_intent.base_generation, 0);
+				UT_ASSERT_EQ(work.acquire_intent.reservation_token, 103);
+				UT_ASSERT_EQ(work.acquire_intent.cluster_epoch, 104);
+				UT_ASSERT_EQ(work.acquire_intent.r4_generation, 77);
+				UT_ASSERT_EQ(work.acquire_intent.backend_id, 0);
+				UT_ASSERT_EQ(work.acquire_intent.buffer_id, 0);
+				UT_ASSERT_EQ(work.acquire_intent.path, path);
+				UT_ASSERT_EQ(work.request.observed_mode, observed);
+				UT_ASSERT_EQ(work.request.target_mode, target);
+				UT_ASSERT_EQ(work.request.base_authority_generation, 0);
+				UT_ASSERT_EQ(work.request.authority_generation, 0);
+				UT_ASSERT_EQ(work.authenticated_ingress_connection_generation, 61);
+				UT_ASSERT_EQ(work.master_sender_connection_generation, 71);
+				UT_ASSERT(resource_x_assertion_init(&tag, 1, &assertion));
+				UT_ASSERT_EQ(cluster_pcm_lock_resource_x_master_snapshot_exact(&assertion, &master),
+							 RESOURCE_X_APPLY_NOT_FOUND);
+				UT_ASSERT_EQ(master.phase, RESOURCE_X_MASTER_NONE);
+				UT_ASSERT_EQ(master.final_authority_generation, 0);
+				UT_ASSERT(cluster_pcm_lock_authority_snapshot(tag, &authority));
+				UT_ASSERT_EQ(authority.state, PCM_STATE_N);
+				UT_ASSERT_EQ(authority.x_holder_node, -1);
+				UT_ASSERT_EQ(authority.pending_x_requester_node, -1);
+				UT_ASSERT(cluster_pcm_lock_resource_x_s_barrier_active(&tag));
+			}
+}
+
+UT_TEST(test_resource_x_acquire_queue_duplicate_and_drift_keep_original)
+{
+	ResourceXDecodedFrame frame, changed, out;
+	ResourceXBootstrapWork original, after;
+	reset_fake_pcm_runtime(4);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+				 RESOURCE_X_APPLY_APPLIED);
+	frame = make_resource_x_acquire_request(make_tag(831), 1, RESOURCE_X_ACQUIRE_RESIDENT,
+											PCM_STATE_S, PCM_STATE_X);
+	if (!admit_resource_x_acquire(&frame))
+		return;
+	original = bootstrap_next_work();
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&frame, 1, 61, 77, 31, 71, 31, &out),
+		RESOURCE_X_APPLY_DUPLICATE);
+	for (int drift = 0; drift < 16; drift++) {
+		changed = frame;
+		switch (drift) {
+		case 0:
+			changed.body.acquire_intent.requester_incarnation++;
+			break;
+		case 1:
+			changed.body.acquire_intent.backend_generation++;
+			break;
+		case 2:
+			changed.body.acquire_intent.base_generation++;
+			break;
+		case 3:
+			changed.body.acquire_intent.reservation_token++;
+			break;
+		case 4:
+			changed.body.acquire_intent.cluster_epoch++;
+			break;
+		case 5:
+			changed.body.acquire_intent.backend_id++;
+			break;
+		case 6:
+			changed.body.acquire_intent.buffer_id++;
+			break;
+		case 7:
+			changed.body.acquire_intent.path = RESOURCE_X_ACQUIRE_FIRST_FILL;
+			changed.common.observed_mode = PCM_STATE_N;
+			break;
+		case 8:
+			changed.common.observed_mode = PCM_STATE_N;
+			break;
+		case 9:
+			changed.common.target_mode = PCM_STATE_S;
+			break;
+		case 10:
+			changed.common.sender_connection_generation++;
+			break;
+		case 11:
+			changed.common.resource_formation++;
+			break;
+		case 12:
+			changed.common.master_session_incarnation++;
+			break;
+		case 13:
+			changed.common.assertion_sequence--;
+			break;
+		case 14:
+			changed.common.flags = RESOURCE_X_COMMON_FLAG_REMOTE_ADMISSION;
+			break;
+		case 15:
+			changed.has_acquire_intent = false;
+			changed.kind = RESOURCE_X_WIRE_PREASSERT_BOOTSTRAP;
+			changed.payload_bytes = RESOURCE_X_CONTROL_V1_BYTES;
+			changed.common.observed_mode = PCM_STATE_N;
+			break;
+		}
+		UT_ASSERT(cluster_pcm_lock_resource_x_bootstrap_request_exact(&changed, 1, 61, 77, 31, 71,
+																	  31, &out)
+				  != RESOURCE_X_APPLY_APPLIED);
+		after = bootstrap_next_work();
+		UT_ASSERT(memcmp(&original, &after, sizeof(after)) == 0);
+	}
+}
+
+UT_TEST(test_resource_x_acquire_queue_fifo_and_same_requester_capacity)
+{
+	ResourceXDecodedFrame a, b, c, higher, out;
+	ResourceXBootstrapWork first, second, third;
+	reset_fake_pcm_runtime(4);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+				 RESOURCE_X_APPLY_APPLIED);
+	a = make_resource_x_acquire_request(make_tag(832), 1, RESOURCE_X_ACQUIRE_RESIDENT, PCM_STATE_N,
+										PCM_STATE_X);
+	b = make_resource_x_acquire_request(make_tag(832), 2, RESOURCE_X_ACQUIRE_FIRST_FILL,
+										PCM_STATE_N, PCM_STATE_S);
+	c = make_resource_x_acquire_request(make_tag(832), 3, RESOURCE_X_ACQUIRE_RESIDENT, PCM_STATE_X,
+										PCM_STATE_S);
+	if (!admit_resource_x_acquire(&a) || !admit_resource_x_acquire(&b)
+		|| !admit_resource_x_acquire(&c))
+		return;
+	first = bootstrap_next_work();
+	higher = a;
+	higher.common.assertion_sequence++;
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&higher, 1, 61, 77, 31, 71, 31, &out),
+		RESOURCE_X_APPLY_BAD_STATE);
+	UT_ASSERT_EQ(bootstrap_next_work().enqueue_order, first.enqueue_order);
+	cluster_pcm_lock_resource_x_bootstrap_forget_exact(&first);
+	second = bootstrap_next_work();
+	UT_ASSERT_EQ(second.request.logical_assertion.requester_node, 2);
+	UT_ASSERT(second.enqueue_order > first.enqueue_order);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&higher, 1, 61, 77, 31, 71, 31, &out),
+		RESOURCE_X_APPLY_APPLIED);
+	cluster_pcm_lock_resource_x_bootstrap_forget_exact(&second);
+	third = bootstrap_next_work();
+	UT_ASSERT_EQ(third.request.logical_assertion.requester_node, 3);
+	UT_ASSERT(third.enqueue_order > second.enqueue_order);
+	cluster_pcm_lock_resource_x_bootstrap_forget_exact(&third);
+	UT_ASSERT_EQ(bootstrap_next_work().request.logical_assertion.requester_node, 1);
+}
+
+UT_TEST(test_resource_x_acquire_queue_cancel_is_full_episode_exact)
+{
+	ResourceXDecodedFrame frame;
+	ResourceXBootstrapWork original, changed, after;
+	reset_fake_pcm_runtime(4);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+				 RESOURCE_X_APPLY_APPLIED);
+	frame = make_resource_x_acquire_request(make_tag(833), 1, RESOURCE_X_ACQUIRE_FIRST_FILL,
+											PCM_STATE_N, PCM_STATE_X);
+	if (!admit_resource_x_acquire(&frame))
+		return;
+	original = bootstrap_next_work();
+	for (int drift = 0; drift < 19; drift++) {
+		changed = original;
+		switch (drift) {
+		case 0:
+			changed.acquire_intent.requester_incarnation++;
+			break;
+		case 1:
+			changed.acquire_intent.backend_generation++;
+			break;
+		case 2:
+			changed.acquire_intent.base_generation++;
+			break;
+		case 3:
+			changed.acquire_intent.reservation_token++;
+			break;
+		case 4:
+			changed.acquire_intent.cluster_epoch++;
+			break;
+		case 5:
+			changed.acquire_intent.r4_generation++;
+			break;
+		case 6:
+			changed.acquire_intent.backend_id++;
+			break;
+		case 7:
+			changed.acquire_intent.buffer_id++;
+			break;
+		case 8:
+			changed.acquire_intent.path = RESOURCE_X_ACQUIRE_RESIDENT;
+			break;
+		case 9:
+			changed.binding_generation++;
+			break;
+		case 10:
+			changed.enqueue_order++;
+			break;
+		case 11:
+			changed.r4_record_generation++;
+			break;
+		case 12:
+			changed.authenticated_ingress_connection_generation++;
+			break;
+		case 13:
+			changed.master_sender_connection_generation++;
+			break;
+		case 14:
+			changed.request.assertion_sequence++;
+			break;
+		case 15:
+			changed.request.sender_connection_generation++;
+			break;
+		case 16:
+			changed.request.target_mode = PCM_STATE_S;
+			break;
+		case 17:
+			changed.has_acquire_intent = false;
+			break;
+		case 18:
+			changed.reserved[0] = 1;
+			break;
+		}
+		cluster_pcm_lock_resource_x_bootstrap_forget_exact(&changed);
+		after = bootstrap_next_work();
+		UT_ASSERT(memcmp(&original, &after, sizeof(after)) == 0);
+	}
+	cluster_pcm_lock_resource_x_bootstrap_forget_exact(&original);
+	UT_ASSERT(
+		!cluster_pcm_lock_resource_x_s_barrier_active(&frame.common.logical_assertion.resource));
+}
+
+UT_TEST(test_resource_x_acquire_queue_floor_survives_cancel_and_late_work)
+{
+	ResourceXDecodedFrame frame, higher, out;
+	ResourceXBootstrapWork old, current;
+	reset_fake_pcm_runtime(4);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+				 RESOURCE_X_APPLY_APPLIED);
+	frame = make_resource_x_acquire_request(make_tag(834), 1, RESOURCE_X_ACQUIRE_RESIDENT,
+											PCM_STATE_N, PCM_STATE_S);
+	if (!admit_resource_x_acquire(&frame))
+		return;
+	old = bootstrap_next_work();
+	cluster_pcm_lock_resource_x_bootstrap_forget_exact(&old);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&frame, 1, 61, 77, 31, 71, 31, &out),
+		RESOURCE_X_APPLY_STALE);
+	higher = frame;
+	higher.common.assertion_sequence++;
+	if (!admit_resource_x_acquire(&higher))
+		return;
+	current = bootstrap_next_work();
+	cluster_pcm_lock_resource_x_bootstrap_forget_exact(&old);
+	UT_ASSERT_EQ(bootstrap_next_work().enqueue_order, current.enqueue_order);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_resume_exact(&old, &out),
+				 RESOURCE_X_APPLY_STALE);
+}
+
+UT_TEST(test_resource_x_acquire_queue_never_uses_legacy_ack_or_assert)
+{
+	ResourceXDecodedFrame frame, out, legacy;
+	ResourceXBootstrapWork work, after;
+	ResourceXMasterSnapshot master;
+	reset_fake_pcm_runtime(4);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+				 RESOURCE_X_APPLY_APPLIED);
+	frame = make_resource_x_acquire_request(make_tag(835), 1, RESOURCE_X_ACQUIRE_FIRST_FILL,
+											PCM_STATE_N, PCM_STATE_X);
+	if (!admit_resource_x_acquire(&frame))
+		return;
+	work = bootstrap_next_work();
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_resume_exact(&work, &out),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(out.kind, 0);
+	UT_ASSERT(cluster_pcm_lock_resource_x_s_barrier_active_exact(
+		&frame.common.logical_assertion.resource));
+	legacy = make_resource_x_master_frame(RESOURCE_X_WIRE_ASSERT_X,
+										  frame.common.logical_assertion.resource, 1, 1);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_exact(&legacy, 1, &master),
+				 RESOURCE_X_APPLY_BAD_STATE);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_bootstrapped_exact(&frame, 1, 61, 77, 31, 71,
+																	   31, &master),
+				 RESOURCE_X_APPLY_INVALID);
+	after = bootstrap_next_work();
+	UT_ASSERT(memcmp(&work, &after, sizeof(work)) == 0);
+}
+
+UT_TEST(test_resource_x_acquire_queue_stop_seal_keeps_only_existing_work)
+{
+	ResourceXDecodedFrame frame, other, out;
+	reset_fake_pcm_runtime(4);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+				 RESOURCE_X_APPLY_APPLIED);
+	frame = make_resource_x_acquire_request(make_tag(836), 1, RESOURCE_X_ACQUIRE_RESIDENT,
+											PCM_STATE_N, PCM_STATE_S);
+	if (!admit_resource_x_acquire(&frame))
+		return;
+	stop_new_work_allowed = false;
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&frame, 1, 61, 77, 31, 71, 31, &out),
+		RESOURCE_X_APPLY_DUPLICATE);
+	other = frame;
+	other.common.logical_assertion.requester_node = 2;
+	other.common.action_node = 2;
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&other, 2, 61, 77, 31, 71, 31, &out),
+		RESOURCE_X_APPLY_BAD_STATE);
+	UT_ASSERT_EQ(bootstrap_next_work().request.logical_assertion.requester_node, 1);
+	stop_new_work_allowed = true;
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&other, 2, 61, 77, 31, 71, 31, &out),
+		RESOURCE_X_APPLY_APPLIED);
+}
+
+UT_TEST(test_resource_x_acquire_queue_reconfig_retires_identity_not_floor)
+{
+	ResourceXDecodedFrame frame, next, out;
+	ResourceXBootstrapWork old;
+	ResourceXReconfigToken token;
+	ResourceXReconfigBatch batch;
+	reset_fake_pcm_runtime(4);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+				 RESOURCE_X_APPLY_APPLIED);
+	frame = make_resource_x_acquire_request(make_tag(837), 1, RESOURCE_X_ACQUIRE_RESIDENT,
+											PCM_STATE_N, PCM_STATE_S);
+	if (!admit_resource_x_acquire(&frame))
+		return;
+	old = bootstrap_next_work();
+	UT_ASSERT(cluster_resource_x_reconfig_freeze(17, 18, &token));
+	UT_ASSERT_EQ(cluster_resource_x_reconfig_sweep(&token, 4, &batch), RESOURCE_X_RECONFIG_MORE);
+	UT_ASSERT_EQ(cluster_resource_x_reconfig_sweep(&token, 4, &batch), RESOURCE_X_RECONFIG_DONE);
+	UT_ASSERT(cluster_resource_x_reconfig_thaw_exact(&token));
+	next = frame;
+	next.common.resource_formation = 18;
+	next.common.master_session_incarnation = 32;
+	next.body.acquire_intent.r4_generation = 78;
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&next, 1, 61, 78, 32, 71, 31, &out),
+		RESOURCE_X_APPLY_STALE);
+	next.common.assertion_sequence++;
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&next, 1, 61, 78, 32, 71, 31, &out),
+		RESOURCE_X_APPLY_APPLIED);
+	cluster_pcm_lock_resource_x_bootstrap_forget_exact(&old);
+	UT_ASSERT_EQ(bootstrap_next_work().request.assertion_sequence, next.common.assertion_sequence);
+}
+
+UT_TEST(test_resource_x_acquire_queue_untyped_death_preserves_exact_episode)
+{
+	ResourceXDecodedFrame frame, other, out;
+	ResourceXBootstrapWork old, after;
+	reset_fake_pcm_runtime(4);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+				 RESOURCE_X_APPLY_APPLIED);
+	frame = make_resource_x_acquire_request(make_tag(838), 1, RESOURCE_X_ACQUIRE_RESIDENT,
+											PCM_STATE_N, PCM_STATE_X);
+	other = make_resource_x_acquire_request(make_tag(838), 2, RESOURCE_X_ACQUIRE_RESIDENT,
+											PCM_STATE_N, PCM_STATE_S);
+	if (!admit_resource_x_acquire(&frame) || !admit_resource_x_acquire(&other))
+		return;
+	old = bootstrap_next_work();
+	UT_ASSERT_EQ(cluster_pcm_lock_cleanup_on_node_dead(1), 0);
+	after = bootstrap_next_work();
+	UT_ASSERT(memcmp(&old, &after, sizeof(old)) == 0);
+	UT_ASSERT_EQ(bootstrap_next_work().request.logical_assertion.requester_node, 1);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&frame, 1, 61, 77, 31, 71, 31, &out),
+		RESOURCE_X_APPLY_DUPLICATE);
+	cluster_pcm_lock_resource_x_bootstrap_forget_exact(&old);
+	UT_ASSERT_EQ(bootstrap_next_work().request.logical_assertion.requester_node, 2);
+}
+
+UT_TEST(test_resource_x_acquire_queue_checks_identity_before_mutation)
+{
+	ResourceXDecodedFrame frame, changed, out;
+	BufferTag tag = make_tag(839);
+	for (int drift = 0; drift < 24; drift++) {
+		int32 source = 1;
+		uint32 ingress = 61, sender = 71;
+		uint64 r4 = 77, session = 31;
+		reset_fake_pcm_runtime(4);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+					 RESOURCE_X_APPLY_APPLIED);
+		frame = make_resource_x_acquire_request(tag, 1, RESOURCE_X_ACQUIRE_FIRST_FILL, PCM_STATE_N,
+												PCM_STATE_S);
+		changed = frame;
+		switch (drift) {
+		case 0:
+			changed.payload_bytes--;
+			break;
+		case 1:
+			changed.kind = RESOURCE_X_WIRE_PREASSERT_BOOTSTRAP;
+			break;
+		case 2:
+			changed.blocked_has_remote_proof = true;
+			break;
+		case 3:
+			changed.common.base_authority_generation = 1;
+			break;
+		case 4:
+			changed.common.authority_generation = 1;
+			break;
+		case 5:
+			changed.common.ordered_lane = 1;
+			break;
+		case 6:
+			changed.common.action_node = 2;
+			break;
+		case 7:
+			changed.common.observed_mode = PCM_STATE_S;
+			break;
+		case 8:
+			changed.common.target_mode = PCM_STATE_N;
+			break;
+		case 9:
+			changed.common.flags = RESOURCE_X_COMMON_FLAG_REMOTE_ADMISSION;
+			break;
+		case 10:
+			changed.body.acquire_intent.requester_incarnation = 0;
+			break;
+		case 11:
+			changed.body.acquire_intent.backend_generation = UINT64_MAX;
+			break;
+		case 12:
+			changed.body.acquire_intent.base_generation = UINT64_MAX;
+			break;
+		case 13:
+			changed.body.acquire_intent.reservation_token = 0;
+			break;
+		case 14:
+			changed.body.acquire_intent.cluster_epoch = UINT64_MAX;
+			break;
+		case 15:
+			changed.body.acquire_intent.r4_generation++;
+			break;
+		case 16:
+			changed.body.acquire_intent.backend_id = -1;
+			break;
+		case 17:
+			changed.body.acquire_intent.buffer_id = -1;
+			break;
+		case 18:
+			changed.body.acquire_intent.path = 0;
+			break;
+		case 19:
+			source = 2;
+			break;
+		case 20:
+			ingress = UINT32_MAX;
+			break;
+		case 21:
+			sender = 0;
+			break;
+		case 22:
+			r4++;
+			break;
+		case 23:
+			session++;
+			break;
+		}
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(
+						 &changed, source, ingress, r4, session, sender, 31, &out),
+					 RESOURCE_X_APPLY_INVALID);
+		UT_ASSERT_EQ(out.kind, 0);
+		UT_ASSERT(!cluster_pcm_lock_resource_x_s_barrier_active(&tag));
+		if (!admit_resource_x_acquire(&frame))
+			return;
+		UT_ASSERT_EQ(bootstrap_next_work().enqueue_order, 1);
+	}
+}
+
+UT_TEST(test_resource_x_acquire_queue_legacy_receipt_retirement_preserves_fifo)
+{
+	BufferTag tag = make_tag(840);
+	ResourceXDecodedFrame old, first, next, later, out;
+	ResourceXBootstrapWork work;
+	uint64 order;
+	reset_fake_pcm_runtime(4);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+				 RESOURCE_X_APPLY_APPLIED);
+	old = make_resource_x_bootstrap_request(tag, 0);
+	first = make_resource_x_bootstrap_request(tag, 1);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&old, 0, 61, 77, 31, 71, 31, &out),
+		RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&first, 1, 61, 77, 31, 71, 101, &out),
+		RESOURCE_X_APPLY_BAD_STATE);
+	next = make_resource_x_acquire_request(tag, 0, RESOURCE_X_ACQUIRE_FIRST_FILL, PCM_STATE_N,
+										   PCM_STATE_X);
+	next.common.assertion_sequence++;
+	/* A reboot cannot retire the prior boot's receipt even on the same
+	 * connection numbers. The original boot may retire its own receipt. */
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(
+			&next, 0, 61, 77, 31, 71, next.body.acquire_intent.requester_incarnation, &out),
+		RESOURCE_X_APPLY_BAD_STATE);
+	next.body.acquire_intent.requester_incarnation = 31;
+	if (!admit_resource_x_acquire(&next))
+		return;
+	later = make_resource_x_acquire_request(tag, 2, RESOURCE_X_ACQUIRE_RESIDENT, PCM_STATE_N,
+											PCM_STATE_S);
+	if (!admit_resource_x_acquire(&later))
+		return;
+	work = bootstrap_next_work();
+	UT_ASSERT_EQ(work.request.logical_assertion.requester_node, 1);
+	UT_ASSERT(!work.has_acquire_intent);
+	order = work.enqueue_order;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_resume_exact(&work, &out),
+				 RESOURCE_X_APPLY_APPLIED);
+	first = make_resource_x_acquire_request(tag, 1, RESOURCE_X_ACQUIRE_RESIDENT, PCM_STATE_S,
+											PCM_STATE_X);
+	first.common.assertion_sequence++;
+	if (!admit_resource_x_acquire(&first))
+		return;
+	work = bootstrap_next_work();
+	UT_ASSERT_EQ(work.request.logical_assertion.requester_node, 0);
+	UT_ASSERT(work.has_acquire_intent);
+	UT_ASSERT(work.enqueue_order > order);
+	cluster_pcm_lock_resource_x_bootstrap_forget_exact(&work);
+	UT_ASSERT_EQ(bootstrap_next_work().request.logical_assertion.requester_node, 2);
+}
+
+UT_TEST(test_resource_x_higher_preassert_attempt_retires_receipt_before_fifo)
+{
+	BufferTag tag = make_tag(753);
+	ResourceXDecodedFrame old, next, first, second, ack, old_ack, assertion;
+	ResourceXMasterSnapshot snapshot;
+	ResourceXBootstrapWork work;
+	uint64 first_order, second_order;
+
+	reset_fake_pcm_runtime(4);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+				 RESOURCE_X_APPLY_APPLIED);
+	old = make_resource_x_bootstrap_request_values(tag, 0, 17, 31, 41, 51);
+	next = make_resource_x_bootstrap_request_values(tag, 0, 17, 31, 42, 51);
+	first = make_resource_x_bootstrap_request_values(tag, 1, 17, 31, 51, 52);
+	second = make_resource_x_bootstrap_request_values(tag, 2, 17, 31, 61, 53);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&old, 0, 61, 77, 31, 71, 31, &old_ack),
+		RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&first, 1, 62, 77, 31, 72, 31, &ack),
+		RESOURCE_X_APPLY_BAD_STATE);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&second, 2, 63, 77, 31, 73, 31, &ack),
+		RESOURCE_X_APPLY_BAD_STATE);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&next, 0, 61, 77, 31, 71, 31, &ack),
+		RESOURCE_X_APPLY_BAD_STATE);
+	UT_ASSERT_EQ(ack.kind, 0); /* Retirement never grants the tail an ACK. */
+
+	/* The old ACK may still be owned by transport. It must no longer be
+	 * consumable after the higher attempt retired its exact receipt. */
+	assertion = old_ack;
+	assertion.kind = RESOURCE_X_WIRE_ASSERT_X;
+	assertion.common.sender_connection_generation = 51;
+	assertion.common.authority_generation = assertion.common.base_authority_generation;
+	assertion.common.outcome = RESOURCE_X_OUTCOME_NONE;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_bootstrapped_exact(&assertion, 0, 61, 77, 31,
+																	   71, 31, &snapshot),
+				 RESOURCE_X_APPLY_STALE);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&old, 0, 61, 77, 31, 71, 31, &ack),
+		RESOURCE_X_APPLY_STALE);
+
+	/* No fresh R1 packet: the original queue item is sufficient. */
+	work = bootstrap_next_work();
+	UT_ASSERT_EQ(work.request.logical_assertion.requester_node, 1);
+	first_order = work.enqueue_order;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_resume_exact(&work, &ack),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(ack.common.assertion_sequence, UINT64_C(51));
+
+	/* Retiring that unconsumed receipt still cannot bypass R2 with a new
+	 * R1 attempt. Each successor joins behind the already retained items. */
+	first = make_resource_x_bootstrap_request_values(tag, 1, 17, 31, 52, 52);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&first, 1, 62, 77, 31, 72, 31, &ack),
+		RESOURCE_X_APPLY_BAD_STATE);
+	work = bootstrap_next_work();
+	UT_ASSERT_EQ(work.request.logical_assertion.requester_node, 2);
+	second_order = work.enqueue_order;
+	UT_ASSERT(second_order > first_order);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_resume_exact(&work, &ack),
+				 RESOURCE_X_APPLY_APPLIED);
+	second = make_resource_x_bootstrap_request_values(tag, 2, 17, 31, 62, 53);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&second, 2, 63, 77, 31, 73, 31, &ack),
+		RESOURCE_X_APPLY_BAD_STATE);
+	work = bootstrap_next_work();
+	UT_ASSERT_EQ(work.request.logical_assertion.requester_node, 0);
+	UT_ASSERT_EQ(work.request.assertion_sequence, UINT64_C(42));
+	UT_ASSERT(work.enqueue_order > second_order);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_resume_exact(&work, &ack),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(ack.common.assertion_sequence, UINT64_C(42));
+	UT_ASSERT_EQ(ack.common.base_authority_generation, UINT64_C(1));
+}
+
+UT_TEST(test_resource_x_preassert_replacement_keeps_same_lower_and_foreign_receipts)
+{
+	BufferTag tag = make_tag(754);
+	ResourceXDecodedFrame old, other, lower, ack, old_ack;
+
+	reset_fake_pcm_runtime(4);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+				 RESOURCE_X_APPLY_APPLIED);
+	old = make_resource_x_bootstrap_request_values(tag, 0, 17, 31, 41, 51);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&old, 0, 61, 77, 31, 71, 31, &old_ack),
+		RESOURCE_X_APPLY_APPLIED);
+	other = make_resource_x_bootstrap_request_values(tag, 1, 17, 31, 99, 52);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&other, 1, 62, 77, 31, 72, 31, &ack),
+		RESOURCE_X_APPLY_BAD_STATE);
+	lower = make_resource_x_bootstrap_request_values(tag, 0, 17, 31, 40, 51);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&lower, 0, 61, 77, 31, 71, 31, &ack),
+		RESOURCE_X_APPLY_STALE);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&old, 0, 61, 77, 31, 71, 31, &ack),
+		RESOURCE_X_APPLY_DUPLICATE);
+	UT_ASSERT_EQ(memcmp(&ack, &old_ack, sizeof(ack)), 0);
+	other = make_resource_x_bootstrap_request_values(make_tag(755), 0, 17, 31, 99, 51);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&other, 0, 61, 77, 31, 71, 31, &ack),
+		RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&old, 0, 61, 77, 31, 71, 31, &ack),
+		RESOURCE_X_APPLY_DUPLICATE);
+	UT_ASSERT_EQ(memcmp(&ack, &old_ack, sizeof(ack)), 0);
+}
+
+UT_TEST(test_resource_x_preassert_replacement_keeps_consumed_canonical_authority)
+{
+	BufferTag tag = make_tag(756);
+	ResourceXDecodedFrame old, higher, other, ack, assertion;
+	ResourceXMasterSnapshot before, after;
+
+	reset_fake_pcm_runtime(4);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+				 RESOURCE_X_APPLY_APPLIED);
+	old = make_resource_x_bootstrap_request_values(tag, 0, 17, 31, 41, 51);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&old, 0, 61, 77, 31, 71, 31, &ack),
+		RESOURCE_X_APPLY_APPLIED);
+	assertion = ack;
+	assertion.kind = RESOURCE_X_WIRE_ASSERT_X;
+	assertion.common.sender_connection_generation = 51;
+	assertion.common.authority_generation = assertion.common.base_authority_generation;
+	assertion.common.outcome = RESOURCE_X_OUTCOME_NONE;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_bootstrapped_exact(&assertion, 0, 61, 77, 31,
+																	   71, 31, &before),
+				 RESOURCE_X_APPLY_APPLIED);
+	higher = make_resource_x_bootstrap_request_values(tag, 0, 17, 31, 42, 51);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&higher, 0, 61, 77, 31, 71, 31, &ack),
+		RESOURCE_X_APPLY_STALE);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_master_snapshot_exact(&old.common.logical_assertion, &after),
+		RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(memcmp(&before, &after, sizeof(before)), 0);
+	other = make_resource_x_bootstrap_request_values(tag, 1, 17, 31, 99, 52);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&other, 1, 62, 77, 31, 72, 31, &ack),
+		RESOURCE_X_APPLY_BAD_STATE);
+}
+
+static void
+check_resource_x_bootstrap_active_queue(int drift)
 {
 	BufferTag tag = make_tag(151);
 	ResourceXDecodedFrame first_request;
@@ -3891,7 +5758,7 @@ UT_TEST(test_resource_x_bootstrap_dispatches_one_current_base_at_a_time)
 	second_request = make_resource_x_bootstrap_request_values(tag, 2, 17, 31, 41, 52);
 	third_request = make_resource_x_bootstrap_request_values(tag, 3, 17, 31, 41, 53);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(&first_request, 1, 61, 77, 31,
-																	 71, &first_ack),
+																	 71, 31, &first_ack),
 				 RESOURCE_X_APPLY_APPLIED);
 
 	/* A second requester must not freeze the same current base while the
@@ -3900,23 +5767,26 @@ UT_TEST(test_resource_x_bootstrap_dispatches_one_current_base_at_a_time)
 	memset(&second_ack, 0xa5, sizeof(second_ack));
 	memset(&zero_ack, 0, sizeof(zero_ack));
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(&second_request, 2, 62, 77, 31,
-																	 72, &second_ack),
+																	 72, 31, &second_ack),
 				 RESOURCE_X_APPLY_BAD_STATE);
 	UT_ASSERT(memcmp(&second_ack, &zero_ack, sizeof(second_ack)) == 0);
 
-	/* The first otherwise-admissible rejection owns the single exact next
-	 * admission.  A later requester cannot overwrite that identity. */
+	/* Every otherwise-admissible node has one bounded queue item. Later
+	 * arrivals cannot overwrite or bypass the first retained identity. */
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(&third_request, 3, 63, 77, 31,
+																	 73, 31, &second_ack),
+				 RESOURCE_X_APPLY_BAD_STATE);
 	stop_new_work_allowed = false;
 	stop_new_work_calls = 0;
 	memset(&second_ack, 0xa5, sizeof(second_ack));
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(&third_request, 3, 63, 77, 31,
-																	 73, &second_ack),
+																	 73, 31, &second_ack),
 				 RESOURCE_X_APPLY_BAD_STATE);
 	UT_ASSERT(memcmp(&second_ack, &zero_ack, sizeof(second_ack)) == 0);
 
 	memset(&replay_ack, 0, sizeof(replay_ack));
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(&first_request, 1, 61, 77, 31,
-																	 71, &replay_ack),
+																	 71, 31, &replay_ack),
 				 RESOURCE_X_APPLY_DUPLICATE);
 	UT_ASSERT(memcmp(&first_ack, &replay_ack, sizeof(first_ack)) == 0);
 
@@ -3926,12 +5796,12 @@ UT_TEST(test_resource_x_bootstrap_dispatches_one_current_base_at_a_time)
 	assertion.common.authority_generation = assertion.common.base_authority_generation;
 	assertion.common.outcome = RESOURCE_X_OUTCOME_NONE;
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_bootstrapped_exact(&assertion, 1, 61, 77, 31,
-																	   71, &snapshot),
+																	   71, 31, &snapshot),
 				 RESOURCE_X_APPLY_APPLIED);
 
 	memset(&second_ack, 0xa5, sizeof(second_ack));
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(&second_request, 2, 62, 77, 31,
-																	 72, &second_ack),
+																	 72, 31, &second_ack),
 				 RESOURCE_X_APPLY_BAD_STATE);
 	UT_ASSERT(memcmp(&second_ack, &zero_ack, sizeof(second_ack)) == 0);
 
@@ -3976,20 +5846,138 @@ UT_TEST(test_resource_x_bootstrap_dispatches_one_current_base_at_a_time)
 					 &assertion.common.logical_assertion, 41, &snapshot),
 				 RESOURCE_X_APPLY_APPLIED);
 
+	/* A retained successor must become LMS work without another requester
+	 * packet or advancing the 500ms physical-loss clock. */
+	{
+		ResourceXIntentSlot slot;
+		ResourceXAcquisitionRef delivery;
+		ResourceXIntentProbeResult result = RESOURCE_X_INTENT_PROBE_IDLE;
+		uint8 payload[RESOURCE_X_PROOF_V1_BYTES];
+		uint32 examined;
+		ResourceXBootstrapWork work;
+		ResourceXBootstrapWork stale;
+
+		for (int i = 0; i < 32; i++) {
+			result = cluster_pcm_lock_resource_x_outbound_work_probe_exact(
+				1, &slot, payload, sizeof(payload), &examined, &delivery);
+			UT_ASSERT(examined <= 1);
+			UT_ASSERT(result != RESOURCE_X_INTENT_PROBE_CORRUPT);
+			if (result == RESOURCE_X_INTENT_PROBE_BOOTSTRAP
+				|| result == RESOURCE_X_INTENT_PROBE_IDLE
+				|| result == RESOURCE_X_INTENT_PROBE_COMPLETE)
+				break;
+		}
+		UT_ASSERT_EQ(result, RESOURCE_X_INTENT_PROBE_BOOTSTRAP);
+		memcpy(&work, payload, sizeof(work));
+		UT_ASSERT_EQ(work.request.logical_assertion.requester_node, 2);
+		/* A late scan snapshot cannot delete a different exact queue item. */
+		stale = work;
+		stale.enqueue_order++;
+		cluster_pcm_lock_resource_x_bootstrap_forget_exact(&stale);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_resume_exact(&stale, &replay_ack),
+					 RESOURCE_X_APPLY_STALE);
+		ready_connection_generation = 72;
+		bootstrap_ingress_generation = 62;
+		bootstrap_ack_count = 0;
+		ready_peer_ok = false;
+		UT_ASSERT_EQ(cluster_gcs_block_resource_x_bootstrap_tick(&work),
+					 RESOURCE_X_APPLY_BAD_STATE);
+		UT_ASSERT_EQ(bootstrap_ack_count, 0);
+		ready_peer_ok = true;
+		if (drift != 0) {
+			if (drift == 1)
+				bootstrap_ingress_generation++;
+			else
+				ready_connection_generation++;
+			UT_ASSERT_EQ(cluster_gcs_block_resource_x_bootstrap_tick(&work),
+						 RESOURCE_X_APPLY_STALE);
+			UT_ASSERT_EQ(bootstrap_ack_count, 0);
+			UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_resume_exact(&work, &replay_ack),
+						 RESOURCE_X_APPLY_STALE);
+			ready_connection_generation = 61;
+			bootstrap_ingress_generation = 0;
+			/* Invalidating the old head exposes the next retained requester. */
+			UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(
+							 &third_request, 3, 63, 77, 31, 73, 31, &replay_ack),
+						 RESOURCE_X_APPLY_APPLIED);
+			UT_ASSERT_EQ(replay_ack.common.base_authority_generation, UINT64_C(2));
+			return;
+		}
+		UT_ASSERT_EQ(cluster_gcs_block_resource_x_bootstrap_tick(&work), RESOURCE_X_APPLY_APPLIED);
+		UT_ASSERT_EQ(bootstrap_ack_count, 1);
+		UT_ASSERT_EQ(bootstrap_last_ack.common.logical_assertion.requester_node, 2);
+		UT_ASSERT_EQ(bootstrap_last_ack.common.base_authority_generation, UINT64_C(2));
+		ready_connection_generation = 61;
+		bootstrap_ingress_generation = 0;
+	}
+
 	/* Retirement does not let a fresh contender bypass the retained exact
 	 * successor.  The priority never froze base 1: only the exact successor
 	 * replay may now sample current base 2 and create an ordinary receipt. */
 	memset(&replay_ack, 0xa5, sizeof(replay_ack));
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(&third_request, 3, 63, 77, 31,
-																	 73, &replay_ack),
+																	 73, 31, &replay_ack),
 				 RESOURCE_X_APPLY_BAD_STATE);
 	UT_ASSERT(memcmp(&replay_ack, &zero_ack, sizeof(replay_ack)) == 0);
 
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(&second_request, 2, 62, 77, 31,
-																	 72, &second_ack),
-				 RESOURCE_X_APPLY_APPLIED);
+																	 72, 31, &second_ack),
+				 RESOURCE_X_APPLY_DUPLICATE);
 	UT_ASSERT_EQ(second_ack.common.base_authority_generation, UINT64_C(2));
 	UT_ASSERT_EQ(stop_new_work_calls, 0);
+}
+
+UT_TEST(test_resource_x_bootstrap_dispatches_one_current_base_at_a_time)
+{
+	check_resource_x_bootstrap_active_queue(0);
+}
+
+UT_TEST(test_resource_x_bootstrap_active_queue_rejects_ingress_drift)
+{
+	check_resource_x_bootstrap_active_queue(1);
+}
+
+UT_TEST(test_resource_x_bootstrap_active_queue_rejects_outbound_drift)
+{
+	check_resource_x_bootstrap_active_queue(2);
+}
+
+UT_TEST(test_resource_x_wait_trace_keeps_exact_master_queue_and_unlocked_logging)
+{
+	BufferTag tag = make_tag(151);
+	bool admission = false;
+	bool priority = false;
+
+	UT_ASSERT_EQ(wait_trace_count, 0); /* Existing OFF paths emitted nothing. */
+	cluster_trace_tx_identity = true;
+	check_resource_x_bootstrap_active_queue(0);
+	cluster_trace_tx_identity = false;
+	for (unsigned i = 0; i < wait_trace_count; i++) {
+		const ClusterWaitTrace *row = &wait_trace_rows[i];
+
+		UT_ASSERT(row->tag_known);
+		UT_ASSERT(BufferTagsEqual(&row->tag, &tag));
+		UT_ASSERT(row->entry_known && row->master_view);
+		UT_ASSERT_EQ(row->mode, PCM_LOCK_MODE_X);
+		UT_ASSERT_EQ(row->expected_master, 0);
+		UT_ASSERT(row->binding != 0);
+		if (wait_trace_kinds[i] == CLWAIT_PCM_ADMISSION) {
+			admission = true;
+			UT_ASSERT(row->request_known);
+			UT_ASSERT_EQ(row->request_seq, 41);
+		}
+		if (wait_trace_kinds[i] == CLWAIT_PCM_QUEUE && row->queue_kind == 2
+			&& row->requester == 2) {
+			priority = true;
+			UT_ASSERT_EQ(row->formation, 17);
+			UT_ASSERT_EQ(row->master_session, 31);
+			UT_ASSERT_EQ(row->request_seq, 41);
+			UT_ASSERT_EQ(row->requester_connection, 52);
+			UT_ASSERT_EQ(row->ingress_connection, 62);
+		}
+	}
+	UT_ASSERT(admission && priority);
+	wait_trace_count = 0;
 }
 
 UT_TEST(test_resource_x_bootstrap_r8_clears_old_binding_not_attempt_floor)
@@ -4012,12 +6000,12 @@ UT_TEST(test_resource_x_bootstrap_r8_clears_old_binding_not_attempt_floor)
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
 				 RESOURCE_X_APPLY_APPLIED);
 	old_request = make_resource_x_bootstrap_request_values(tag, 1, 17, 31, 41, 51);
-	UT_ASSERT_EQ(
-		cluster_pcm_lock_resource_x_bootstrap_request_exact(&old_request, 1, 61, 77, 31, 71, &ack),
-		RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(&old_request, 1, 61, 77, 31,
+																	 71, 31, &ack),
+				 RESOURCE_X_APPLY_APPLIED);
 	waiting_request = make_resource_x_bootstrap_request_values(tag, 2, 17, 31, 41, 53);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(&waiting_request, 2, 63, 77,
-																	 31, 71, &ack),
+																	 31, 71, 31, &ack),
 				 RESOURCE_X_APPLY_BAD_STATE);
 	UT_ASSERT(resource_x_assertion_init(&tag, 0, &round_assertion));
 	round_action = cluster_pcm_lock_resource_x_bootstrap_round_step_exact(
@@ -4034,13 +6022,13 @@ UT_TEST(test_resource_x_bootstrap_r8_clears_old_binding_not_attempt_floor)
 	UT_ASSERT(cluster_resource_x_reconfig_thaw_exact(&token));
 
 	new_request = make_resource_x_bootstrap_request_values(tag, 1, 18, 32, 41, 52);
-	UT_ASSERT_EQ(
-		cluster_pcm_lock_resource_x_bootstrap_request_exact(&new_request, 1, 62, 78, 32, 72, &ack),
-		RESOURCE_X_APPLY_STALE);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(&new_request, 1, 62, 78, 32,
+																	 72, 31, &ack),
+				 RESOURCE_X_APPLY_STALE);
 	new_request = make_resource_x_bootstrap_request_values(tag, 1, 18, 32, 42, 52);
-	UT_ASSERT_EQ(
-		cluster_pcm_lock_resource_x_bootstrap_request_exact(&new_request, 1, 62, 78, 32, 72, &ack),
-		RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(&new_request, 1, 62, 78, 32,
+																	 72, 31, &ack),
+				 RESOURCE_X_APPLY_APPLIED);
 
 	round_action = cluster_pcm_lock_resource_x_bootstrap_round_step_exact(
 		&round_assertion, 0, 18, 32, 78, 52, 62, UINT64_C(2000), (UINT64_C(2000)) - (UINT64_C(200)),
@@ -4053,7 +6041,8 @@ UT_TEST(test_resource_x_bootstrap_round_fans_in_and_retries_same_attempt)
 {
 	BufferTag tag = make_tag(151);
 	ResourceXAssertion assertion;
-	ResourceXDecodedFrame first_dispatch;
+	ResourceXDecodedFrame first_dispatch, release;
+	ResourceXLocalOwnerHandle eviction;
 	ResourceXDecodedFrame retry_dispatch;
 	ResourceXDecodedFrame ack;
 	ResourceXDecodedFrame first_assertion;
@@ -4201,7 +6190,19 @@ UT_TEST(test_resource_x_bootstrap_round_fans_in_and_retries_same_attempt)
 	/* Losing node X clears only the joinable binding.  The next acquisition
 	 * advances past the retained/retired floor.  A mismatching follower cannot
 	 * clear that request, even if it presents the mismatch repeatedly. */
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_target_evict_prepare_exact(&tag, 0, 17, 31, 77, 91, 13,
+																		81, 7, &release, &eviction),
+				 RESOURCE_X_APPLY_APPLIED);
 	cluster_pcm_lock_release(tag);
+	/* The tag-only physical release supplies no requester identity. The old
+	 * record remains under EVICTING until its exact release consumes it. */
+	UT_ASSERT(
+		cluster_pcm_lock_resource_x_bootstrap_round_cover_matches_exact(&expected_ref, 31, 77, 91));
+	UT_ASSERT(!cluster_pcm_lock_resource_x_bootstrap_round_cover_matches_exact(&expected_ref, 31,
+																			   77, 92));
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_target_evict_commit_exact(&release, 0, 77, 91, &eviction),
+		RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT(!cluster_pcm_lock_resource_x_bootstrap_round_cover_matches_exact(&expected_ref, 31,
 																			   77, 91));
 	action = cluster_pcm_lock_resource_x_bootstrap_round_step_exact(
@@ -4354,6 +6355,74 @@ UT_TEST(test_resource_x_round_wait_rechecks_progress_in_finite_slices)
 					 &assertion, 0, 17, 31, 77, 51, 61, 2000, UINT64_MAX - 1, 50),
 				 RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT_EQ(cluster_pcm_rx_take_wait_failure(), PCM_RX_WAIT_FAILURE_NONE);
+}
+
+/* Exercise the real registered wait and its PG_FINALLY, rather than a
+ * standalone interrupt predicate. A content LWLock's holdoff must remain
+ * intact while ERROR returns through exact CV/entry-pin cleanup. */
+UT_TEST(test_resource_x_shutdown_unwinds_bootstrap_cv_and_pin)
+{
+	BackendType saved_backend = MyBackendType;
+	for (int cut = 0; cut < 5; cut++) {
+		BufferTag tag = make_tag(6480 + cut);
+		ResourceXAssertion assertion;
+		ResourceXDecodedFrame request;
+		ResourceXAcquisitionRef terminal;
+		ResourceXBootstrapRoundFailureSnapshot after;
+		struct StopPcmEntryLayout *entry;
+		volatile bool caught = false;
+
+		reset_fake_pcm_runtime(4);
+		cluster_node_id = 1;
+		fake_pcm_clock_us = 100000;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+					 RESOURCE_X_APPLY_APPLIED);
+		UT_ASSERT(resource_x_assertion_init(&tag, 1, &assertion));
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_step_exact(
+						 &assertion, 0, 17, 31, 77, 51, 61, 500000, 5000, 100000, 2000, false, 0,
+						 &request, &terminal),
+					 RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST);
+		/* Cuts 0/1 are SIGTERM before/after sleep. The remaining cuts
+		 * must keep the existing background/native/critical behavior. */
+		MyBackendType = cut == 2 ? B_LMS : B_BACKEND;
+		InterruptHoldoffCount = cut == 3 ? 0 : 1;
+		CritSectionCount = cut == 4 ? 1 : 0;
+		ProcDiePending = cut != 1;
+		fake_cv_shutdown_on_sleep = cut == 1;
+		fake_error_use_pg_exception_stack = true;
+		PG_TRY();
+		{
+			(void)cluster_pcm_lock_resource_x_bootstrap_round_wait_exact(
+				&assertion, 0, 17, 31, 77, 51, 61, 2000, UINT64_MAX - 1, 50);
+		}
+		PG_CATCH();
+		{
+			caught = true;
+		}
+		PG_END_TRY();
+		fake_error_use_pg_exception_stack = false;
+		UT_ASSERT_EQ(caught, cut < 2);
+		if (caught)
+			UT_ASSERT_EQ(fake_last_sqlerrcode, ERRCODE_ADMIN_SHUTDOWN);
+		UT_ASSERT(ProcDiePending); /* native disconnect still owns SIGTERM */
+		UT_ASSERT_EQ(InterruptHoldoffCount, cut == 3 ? 0 : 1);
+		UT_ASSERT_EQ(CritSectionCount, cut == 4 ? 1 : 0);
+		UT_ASSERT_EQ(fake_cv_sleep_count, cut == 0 ? 0 : 1);
+		UT_ASSERT_EQ(fake_cv_prepare_count, fake_cv_cancel_count);
+		UT_ASSERT_EQ(fake_lwlock_depth, 0);
+		entry = hash_search((HTAB *)&fake_pcm_htab_token, &tag, HASH_FIND, NULL);
+		UT_ASSERT_NOT_NULL(entry);
+		UT_ASSERT_EQ(pg_atomic_read_u32(&entry->pin_count), 0);
+		UT_ASSERT_EQ(pg_atomic_read_u32(&entry->wait_refcount), 0);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_failure_snapshot_exact(
+						 &assertion, 0, 17, 31, 77, 51, 61, 50, &after),
+					 RESOURCE_X_APPLY_APPLIED);
+		UT_ASSERT_EQ(after.head_failure_reason, RESOURCE_X_HEAD_FAILURE_NONE);
+		ProcDiePending = false;
+		InterruptHoldoffCount = 0;
+		CritSectionCount = 0;
+	}
+	MyBackendType = saved_backend;
 }
 
 UT_TEST(test_resource_x_reply_wait_metrics_are_shared_and_bucket_exact)
@@ -5282,6 +7351,28 @@ UT_TEST(test_resource_x_failed_caller_cannot_join_later_head)
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_accept_ack_exact(&ack, 0, 62, 77, 1051,
 																			  &dispatch),
 				 RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED);
+	/* An absent failure witness cannot retire that head. Restore the exact old
+	 * witness before the ordinary rearm and its independent new caller. */
+	{
+		struct StopPcmEntryLayout *entry
+			= hash_search((HTAB *)&fake_pcm_htab_token, &tag, HASH_FIND, NULL);
+		ClusterPcmResourceXBootstrapRound before;
+		if (entry == NULL) {
+			UT_ASSERT(false);
+			return;
+		}
+		UT_ASSERT_EQ(entry->resource_x_bootstrap_round.failed_attempt_floor,
+					 first.common.assertion_sequence);
+		before = entry->resource_x_bootstrap_round;
+		entry->resource_x_bootstrap_round.failed_attempt_floor = 0;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_step_exact(
+						 &assertion, 0, 17, 31, 77, 51, 61, 4000, 900, 1052, 50, false, 0,
+						 &dispatch, &terminal),
+					 RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED);
+		UT_ASSERT_EQ(entry->resource_x_bootstrap_round.request.assertion_sequence,
+					 first.common.assertion_sequence);
+		entry->resource_x_bootstrap_round = before;
+	}
 	/* The existing exact empty-binding recovery permits a different caller
 	 * to create attempt2. The failed caller must not inherit that request. */
 	UT_ASSERT_EQ(
@@ -5413,6 +7504,52 @@ UT_TEST(test_resource_x_dispatch_observation_projects_existing_claim_without_mut
 	}
 }
 
+UT_TEST(test_pre_assert_clear_keeps_retained_request_and_cancel_floor)
+{
+	BufferTag tag = make_tag(216);
+	ResourceXAssertion assertion;
+	ResourceXDecodedFrame request;
+	ResourceXAcquisitionRef terminal;
+	ResourceXCallerWitness caller = { 0 };
+	struct StopPcmEntryLayout *entry;
+	ClusterPcmResourceXBootstrapRound before;
+	volatile bool raised = false;
+	volatile ResourceXApplyResult result = RESOURCE_X_APPLY_INVALID;
+
+	reset_fake_pcm_runtime(4);
+	cluster_node_id = 1;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT(resource_x_assertion_init(&tag, 1, &assertion));
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_step_caller_exact(
+					 &assertion, 0, 17, 31, 77, 51, 61, 10000, 9500, 100, 50, 0, 0, true, false,
+					 false, 0, &caller, &request, &terminal),
+				 RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST);
+	entry = hash_search((HTAB *)&fake_pcm_htab_token, &tag, HASH_FIND, NULL);
+	UT_ASSERT(entry != NULL);
+	if (entry == NULL)
+		return;
+	/* An exact wire key without ACK is insufficient to give up retained E. */
+	entry->resource_x_bootstrap_round.has_acquire_intent = 1;
+	before = entry->resource_x_bootstrap_round;
+	fake_error_use_pg_exception_stack = true;
+	PG_TRY();
+	{
+		result
+			= cluster_pcm_lock_resource_x_bootstrap_round_discard_pre_assert_authority_drift_exact(
+				&request, 0, 77, 61, 50, 10000, 0, 0);
+	}
+	PG_CATCH();
+	{
+		raised = true;
+	}
+	PG_END_TRY();
+	fake_error_use_pg_exception_stack = false;
+	UT_ASSERT(!raised);
+	UT_ASSERT_EQ(result, RESOURCE_X_APPLY_BAD_STATE);
+	UT_ASSERT(memcmp(&entry->resource_x_bootstrap_round, &before, sizeof(before)) == 0);
+}
+
 UT_TEST(test_resource_x_pre_assert_authority_drift_cannot_discard_admitted_capable_round)
 {
 	BufferTag tag = make_tag(216);
@@ -5439,7 +7576,7 @@ UT_TEST(test_resource_x_pre_assert_authority_drift_cannot_discard_admitted_capab
 	/* Missing ACK cannot distinguish a harmless receipt from a canonical
 	 * remote admission. A caller cannot discard either by assumption. */
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(&first_request, 1, 61, 77, 31,
-																	 71, &first_ack),
+																	 71, 31, &first_ack),
 				 RESOURCE_X_APPLY_APPLIED);
 	result = cluster_pcm_lock_resource_x_bootstrap_round_discard_pre_assert_authority_drift_exact(
 		&first_request, 0, 77, 61, UINT64_C(50), UINT64_C(10000), 0, 0);
@@ -5566,7 +7703,7 @@ check_resource_x_terminal_local_owner_recycle_and_revoke(int32 next_requester,
 	uint64 old_source_generation = 0;
 
 	reset_fake_pcm_runtime(4);
-	tag.forkNum = VISIBILITYMAP_FORKNUM;
+	tag.forkNum = FSM_FORKNUM;
 	cluster_node_id = 1;
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
 				 RESOURCE_X_APPLY_APPLIED);
@@ -5811,7 +7948,7 @@ check_resource_x_terminal_local_owner_recycle_and_revoke(int32 next_requester,
 	UT_ASSERT(cluster_pcm_lock_resource_x_terminal_x_revoke_revalidate_held_exact(
 		&successor_block, 0, 77, 91, &revoke, &lineage));
 
-	/* A prior VM conversion may be fully DRAINed before replacement removes
+	/* A prior FSM conversion may be fully DRAINed before replacement removes
 	 * and later recreates the BufferDesc.  Its carrier generation therefore
 	 * belongs to the old descriptor episode even when the new episode reaches
 	 * the same numeric value. */
@@ -5959,7 +8096,7 @@ check_resource_x_terminal_local_owner_recycle_and_revoke(int32 next_requester,
 					 &successor_block, 0, &status, &image, &revoking, &revoke, NULL),
 				 RESOURCE_X_APPLY_APPLIED);
 
-	/* VM/FSM DROP has no retained N+PI descriptor on which SourceSettlement
+	/* FSM DROP has no retained N+PI descriptor on which SourceSettlement
 	 * could later serialize terminal-cover cleanup.  The exact type-17 owner
 	 * must therefore consume its own cover only after the physical X->N
 	 * generation transition.  A mismatched post-drop snapshot changes neither
@@ -8575,6 +10712,14 @@ UT_TEST(test_resource_x_cached_x_to_s_commit_clears_only_exact_terminal_cover)
 				 RESOURCE_X_APPLY_STALE);
 	UT_ASSERT(
 		cluster_pcm_lock_resource_x_bootstrap_round_cover_matches_exact(&expected_ref, 31, 77, 8));
+	/* A late notification for an older native X cannot retire a newer terminal cover. */
+	revoking.generation = 7;
+	shared.generation = 8;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_note_x_to_s_exact(&revoking, &shared),
+				 RESOURCE_X_APPLY_NOT_FOUND);
+	UT_ASSERT(
+		cluster_pcm_lock_resource_x_bootstrap_round_cover_matches_exact(&expected_ref, 31, 77, 8));
+	revoking.generation = 8;
 	shared.generation = 9;
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_note_x_to_s_exact(&revoking, &shared),
 				 RESOURCE_X_APPLY_APPLIED);
@@ -9000,7 +11145,7 @@ UT_TEST(test_cached_x_eviction_keeps_logical_pi_after_release)
 }
 
 static void
-local_master_release_case(bool shared)
+local_master_release_case(bool shared, int physical_history, bool tombstone)
 {
 	BufferTag tag = make_tag(203);
 	ResourceXAssertion assertion;
@@ -9017,24 +11162,43 @@ local_master_release_case(bool shared)
 	ResourceXBootstrapRoundAction action;
 	ResourceXDurableProof durable;
 	ResourceXMasterSnapshot snapshot;
+	PcmAuthoritySnapshot before_release;
+	PcmAuthoritySnapshot after_release;
+	ResourceXApplyResult release_result;
 
 	reset_fake_pcm_runtime(4);
 	cluster_node_id = 0;
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
 				 RESOURCE_X_APPLY_APPLIED);
+	if (physical_history != 0) {
+		/* Ordinary prior S holders advance the physical axis before this
+		 * request exists.  Do not fabricate a transition counter or make
+		 * physical history part of Resource-X wire authority. */
+		cluster_pcm_lock_acquire(tag, PCM_LOCK_MODE_S);
+		for (int node = 1; node < 4; node++) {
+			cluster_node_id = node;
+			cluster_pcm_lock_acquire(tag, PCM_LOCK_MODE_S);
+			cluster_pcm_lock_release(tag);
+		}
+		cluster_node_id = 0;
+		if (physical_history == 2)
+			UT_ASSERT_EQ(
+				cluster_pcm_lock_apply_gcs_transition_result(tag, PCM_TRANS_S_TO_X_UPGRADE, 0),
+				PCM_GCS_TRANSITION_APPLIED);
+	}
 	UT_ASSERT(resource_x_assertion_init(&tag, 0, &assertion));
 	action = cluster_pcm_lock_resource_x_bootstrap_round_step_direct_init_exact(
 		&assertion, 0, 17, 31, 77, 51, 61, UINT64_C(1000), (UINT64_C(1000)) - (UINT64_C(100)),
 		UINT64_C(100), UINT64_C(50), 7, 5, false, 0, &request, &terminal_ref);
 	UT_ASSERT_EQ(action, RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST);
 	UT_ASSERT_EQ(
-		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 0, 61, 77, 31, 71, &ack),
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 0, 61, 77, 31, 71, 31, &ack),
 		RESOURCE_X_APPLY_APPLIED);
 	action = cluster_pcm_lock_resource_x_bootstrap_round_accept_ack_exact(
 		&ack, 0, 61, 77, UINT64_C(110), &assert_frame);
 	UT_ASSERT_EQ(action, RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_ASSERT);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_bootstrapped_exact(&assert_frame, 0, 61, 77, 31,
-																	   71, &snapshot),
+																	   71, 31, &snapshot),
 				 RESOURCE_X_APPLY_APPLIED);
 
 	memset(&durable, 0, sizeof(durable));
@@ -9047,9 +11211,39 @@ local_master_release_case(bool shared)
 	durable.page_scn_lsn = 82;
 	durable.page_checksum = UINT32_C(0x12345678);
 	durable.source_proof_crc32c = UINT32_C(0x87654321);
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_durable_proof_exact(&durable, &snapshot),
-				 RESOURCE_X_APPLY_APPLIED);
+	if (physical_history == 0)
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_durable_proof_exact(&durable, &snapshot),
+					 RESOURCE_X_APPLY_APPLIED);
+	else {
+		ResourceXDecodedFrame local = assert_frame;
+
+		local.kind = RESOURCE_X_WIRE_LOCAL_PROOF_DECLARATION;
+		local.common.observed_mode = physical_history == 2 ? PCM_STATE_X : PCM_STATE_S;
+		local.common.outcome = RESOURCE_X_OUTCOME_OK;
+		memset(&local.body, 0, sizeof(local.body));
+		local.body.local_proof.local_holder_authority_generation = 7;
+		local.body.local_proof.requester_target_generation = durable.requester_target_generation;
+		local.body.local_proof.page_scn_lsn = durable.page_scn_lsn;
+		local.body.local_proof.page_checksum = durable.page_checksum;
+		local.body.local_proof.local_image_proof_crc32c = durable.source_proof_crc32c;
+		local.body.local_proof.requester_connection_generation = 91;
+		local.body.local_proof.local_proof_generation = 1;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_local_proof_exact(&local, 0, &snapshot),
+					 RESOURCE_X_APPLY_APPLIED);
+	}
 	UT_ASSERT_EQ(snapshot.phase, RESOURCE_X_MASTER_GRANT_COMMITTED);
+	if (tombstone) {
+		ResourceXIntentSlot intent;
+		uint8 payload[RESOURCE_X_PROOF_V1_BYTES];
+
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_grant_intent_snapshot_exact(
+						 &assertion, &intent, payload, sizeof(payload)),
+					 RESOURCE_X_APPLY_APPLIED);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_grant_intent_stage_exact(
+						 &intent, intent.first_armed_us + 1),
+					 RESOURCE_X_INTENT_STAGED);
+		UT_ASSERT(cluster_pcm_lock_resource_x_grant_intent_complete_exact(&intent));
+	}
 
 	expected_ref
 		= make_resource_x_acquisition_ref(tag, 0, 17, assert_frame.common.assertion_sequence);
@@ -9085,6 +11279,10 @@ local_master_release_case(bool shared)
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_install_settlement_exact(&settlement, 0, &snapshot),
 				 RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT_EQ(snapshot.phase, RESOURCE_X_MASTER_SETTLED);
+	if (tombstone)
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_settled_retire_exact(
+						 &assertion, assert_frame.common.assertion_sequence, &snapshot),
+					 RESOURCE_X_APPLY_APPLIED);
 
 	action = cluster_pcm_lock_resource_x_bootstrap_round_step_direct_init_exact(
 		&assertion, 0, 17, 31, 77, 51, 61, UINT64_C(1000), (UINT64_C(1000)) - (UINT64_C(115)),
@@ -9110,8 +11308,37 @@ local_master_release_case(bool shared)
 	 * requester cover is still the immutable admission evidence required by
 	 * the matching release commit.  Only that commit may clear it. */
 	cluster_shared_config = shared;
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_release_x_exact(&release, 0, &snapshot),
-				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT(cluster_pcm_lock_authority_snapshot(tag, &before_release));
+	if (physical_history != 0)
+		UT_ASSERT(before_release.transition_count > release.common.authority_generation);
+	release_result = cluster_pcm_lock_resource_x_release_x_exact(&release, 0, &snapshot);
+	UT_ASSERT_EQ(release_result, RESOURCE_X_APPLY_APPLIED);
+	if (release_result != RESOURCE_X_APPLY_APPLIED) {
+		cluster_shared_config = false;
+		return;
+	}
+	UT_ASSERT(cluster_pcm_lock_authority_snapshot(tag, &after_release));
+	UT_ASSERT_EQ(after_release.state, PCM_STATE_N);
+	UT_ASSERT_EQ(after_release.transition_count, before_release.transition_count + 1);
+	{
+		ResourceXAssertion next;
+		uint64 canonical_base = 0;
+
+		UT_ASSERT(resource_x_assertion_init(&tag, 1, &next));
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_adapter_successor_base_exact(
+						 &next, 17, &after_release, &canonical_base),
+					 RESOURCE_X_APPLY_APPLIED);
+		UT_ASSERT_EQ(canonical_base, release.common.authority_generation + 1);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_release_x_exact(&release, 0, &snapshot),
+					 RESOURCE_X_APPLY_DUPLICATE);
+		UT_ASSERT(cluster_pcm_lock_authority_snapshot(tag, &after_release));
+		UT_ASSERT_EQ(after_release.state, PCM_STATE_N);
+		UT_ASSERT_EQ(after_release.transition_count, before_release.transition_count + 1);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_adapter_successor_base_exact(
+						 &next, 17, &after_release, &canonical_base),
+					 RESOURCE_X_APPLY_APPLIED);
+		UT_ASSERT_EQ(canonical_base, release.common.authority_generation + 1);
+	}
 	UT_ASSERT(
 		cluster_pcm_lock_resource_x_bootstrap_round_cover_matches_exact(&expected_ref, 31, 77, 8));
 	UT_ASSERT_EQ(
@@ -9130,12 +11357,19 @@ local_master_release_case(bool shared)
 
 UT_TEST(test_resource_x_local_master_release_keeps_cached_cover_until_commit)
 {
-	local_master_release_case(false);
+	local_master_release_case(false, 0, false);
 }
 
 UT_TEST(test_shared_local_master_release_preserves_cover_and_retirement_candidate)
 {
-	local_master_release_case(true);
+	local_master_release_case(true, 0, false);
+}
+
+UT_TEST(test_resource_x_local_master_release_preserves_prior_physical_history)
+{
+	for (int history = 1; history <= 2; history++)
+		for (int tombstone = 0; tombstone <= 1; tombstone++)
+			local_master_release_case(true, history, tombstone != 0);
 }
 
 UT_TEST(test_resource_x_local_n_without_evicting_owner_is_post_mutation_ambiguity)
@@ -9170,13 +11404,13 @@ UT_TEST(test_resource_x_local_n_without_evicting_owner_is_post_mutation_ambiguit
 		UINT64_C(100), UINT64_C(50), 7, 5, false, 0, &request, &terminal_ref);
 	UT_ASSERT_EQ(action, RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST);
 	UT_ASSERT_EQ(
-		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 0, 61, 77, 31, 71, &ack),
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 0, 61, 77, 31, 71, 31, &ack),
 		RESOURCE_X_APPLY_APPLIED);
 	action = cluster_pcm_lock_resource_x_bootstrap_round_accept_ack_exact(
 		&ack, 0, 61, 77, UINT64_C(110), &assert_frame);
 	UT_ASSERT_EQ(action, RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_ASSERT);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_bootstrapped_exact(&assert_frame, 0, 61, 77, 31,
-																	   71, &snapshot),
+																	   71, 31, &snapshot),
 				 RESOURCE_X_APPLY_APPLIED);
 	successor_assert = make_resource_x_master_frame(RESOURCE_X_WIRE_ASSERT_X, tag, 1, 1);
 	successor_assert.common.base_authority_generation
@@ -9640,20 +11874,11 @@ UT_TEST(test_resource_x_adapter_head_rebinds_only_before_assert)
 }
 
 static void
-setup_pi_write_master_with_holders(BufferTag tag, uint32 holders)
+add_pi_write_master_with_holders(BufferTag tag, uint32 holders)
 {
 	ResourceXDecodedFrame assertion, settlement;
 	ResourceXDurableProof durable = { 0 };
 	ResourceXMasterSnapshot snapshot;
-	reset_fake_pcm_runtime(4);
-	cluster_node_id = 0;
-	cluster_shared_config = true;
-	pi_receipt_valid = false;
-	pi_storage_receipt_valid = false;
-	pi_ack_available = 7;
-	pi_ack_imported = 6; /* Explicit successful remote-import boundary. */
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
-				 RESOURCE_X_APPLY_APPLIED);
 	assertion = make_resource_x_master_frame(RESOURCE_X_WIRE_ASSERT_X, tag, 2, 2);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_exact(&assertion, 2, &snapshot),
 				 RESOURCE_X_APPLY_APPLIED);
@@ -9702,6 +11927,90 @@ setup_pi_write_master_with_holders(BufferTag tag, uint32 holders)
 			cluster_pcm_lock_pi_holder_note(tag, node);
 	UT_ASSERT_EQ(cluster_pcm_lock_pi_write_snapshot_v1(tag, &pi_receipt_cut), holders != 0);
 	pi_ack_cut = pi_receipt_cut;
+}
+
+static void
+setup_pi_write_master_with_holders(BufferTag tag, uint32 holders)
+{
+	reset_fake_pcm_runtime(4);
+	cluster_node_id = 0;
+	cluster_shared_config = true;
+	pi_receipt_valid = false;
+	pi_storage_receipt_valid = false;
+	pi_ack_available = 7;
+	pi_ack_imported = 6; /* Explicit successful remote-import boundary. */
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+				 RESOURCE_X_APPLY_APPLIED);
+	add_pi_write_master_with_holders(tag, holders);
+}
+
+/* Build a valid local SETTLED directory record, then release its physical
+ * N/X state.  The relation-role fixture uses this to prove that terminal
+ * history remains directory debt without reopening local work. */
+static void
+setup_local_settled_terminal_without_physical(BufferTag tag)
+{
+	ResourceXDecodedFrame assertion, settlement;
+	ResourceXDurableProof durable = { 0 };
+	ResourceXMasterSnapshot snapshot;
+
+	reset_fake_pcm_runtime(4);
+	cluster_node_id = 0;
+	cluster_shared_config = true;
+	pi_receipt_valid = false;
+	pi_storage_receipt_valid = false;
+	pi_ack_available = 7;
+	pi_ack_imported = 6;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+				 RESOURCE_X_APPLY_APPLIED);
+	assertion = make_resource_x_master_frame(RESOURCE_X_WIRE_ASSERT_X, tag, 0, 0);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_exact(&assertion, 0, &snapshot),
+				 RESOURCE_X_APPLY_APPLIED);
+	durable.assertion = assertion.common.logical_assertion;
+	durable.base_authority_generation = 1;
+	durable.resource_formation = 17;
+	durable.master_session_incarnation = 31;
+	durable.assertion_sequence = 41;
+	durable.requester_target_generation = 41;
+	durable.page_scn_lsn = 82;
+	durable.page_checksum = UINT32_C(0x12345678);
+	durable.source_proof_crc32c = UINT32_C(0x87654321);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_durable_proof_exact(&durable, &snapshot),
+				 RESOURCE_X_APPLY_APPLIED);
+	{
+		ResourceXIntentSlot intent;
+		uint8 payload[RESOURCE_X_PROOF_V1_BYTES];
+
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_grant_intent_snapshot_exact(
+						 &assertion.common.logical_assertion, &intent, payload, sizeof(payload)),
+					 RESOURCE_X_APPLY_APPLIED);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_grant_intent_stage_exact(
+						 &intent, intent.first_armed_us + 1),
+					 RESOURCE_X_INTENT_STAGED);
+		UT_ASSERT(cluster_pcm_lock_resource_x_grant_intent_complete_exact(&intent));
+	}
+	settlement = make_resource_x_master_frame(RESOURCE_X_WIRE_INSTALL_SETTLEMENT, tag, 0, 0);
+	settlement.common.outcome = RESOURCE_X_OUTCOME_OK;
+	settlement.common.authority_generation = 2;
+	settlement.body.install_settlement.conversion_base_generation = 1;
+	settlement.body.install_settlement.final_authority_generation = 2;
+	settlement.body.install_settlement.requester_connection_generation = 91;
+	settlement.body.install_settlement.requester_target_generation = 41;
+	settlement.body.install_settlement.page_scn_lsn = 82;
+	settlement.body.install_settlement.page_checksum = UINT32_C(0x12345678);
+	settlement.body.install_settlement.source_proof_crc32c = UINT32_C(0x87654321);
+	settlement.body.install_settlement.installed_mode = PCM_STATE_X;
+	settlement.body.install_settlement.requester_role = RESOURCE_X_REQUESTER_ROLE_ACQUIRER;
+	settlement.body.install_settlement.terminal_outcome = RESOURCE_X_OUTCOME_OK;
+	settlement.body.install_settlement.terminal_state = RESOURCE_X_SETTLEMENT_TERMINAL_INSTALLED;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_install_settlement_exact(&settlement, 0, &snapshot),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(snapshot.phase, RESOURCE_X_MASTER_SETTLED);
+	/* Physical N state is independent of the terminal directory record.  Use
+	 * the native transition owner to drop the local X residency while leaving
+	 * the SETTLED request intact. */
+	UT_ASSERT_EQ(cluster_pcm_lock_apply_gcs_transition_result(tag, PCM_TRANS_X_TO_N_RELEASE, 0),
+				 PCM_GCS_TRANSITION_APPLIED);
 }
 
 static void
@@ -10034,6 +12343,82 @@ UT_TEST(test_pi_storage_cut_tracks_n_s_and_rejects_changed_authority)
 	cluster_shared_config = false;
 }
 
+static void
+assert_queued_acquire_after_pi_retirement(bool resident, bool structural)
+{
+	const ClusterPiStructuralAckV2 *acks[] = { (void *)&structural_master_ack_fixture };
+	BufferTag tag = make_tag(6516);
+	ResourceXDecodedFrame request, outbound;
+	ResourceXBootstrapWork work;
+	ResourceXAcquireDecisionPlan plan;
+	ClusterPcmPiStorageCutV1 cut;
+	ResourceXMasterSnapshot head;
+	uint32 holders = 0;
+	int wakes;
+
+	reset_fake_pcm_runtime(4);
+	cluster_shared_config = true;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT(cluster_gcs_block_master_rebuild_from_redeclare(tag, PCM_STATE_N, 80, 90, 0, 7));
+	request = make_resource_x_acquire_request(
+		tag, 2, resident ? RESOURCE_X_ACQUIRE_RESIDENT : RESOURCE_X_ACQUIRE_FIRST_FILL, PCM_STATE_N,
+		resident ? PCM_STATE_X : PCM_STATE_S);
+	if (!admit_resource_x_acquire(&request))
+		return;
+	work = bootstrap_next_work();
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_resume_exact(&work, &outbound),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_decision_plan_exact(&work, NULL, &plan),
+				 RESOURCE_X_APPLY_BAD_STATE);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_master_snapshot_exact(&request.common.logical_assertion, &head),
+		RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(head.phase, RESOURCE_X_MASTER_QUEUED);
+	UT_ASSERT_EQ(head.is_head, 1);
+	if (!cluster_pcm_lock_pi_storage_snapshot_v1(tag, &cut)) {
+		UT_ASSERT(false);
+		return;
+	}
+	UT_ASSERT_EQ(cut.authority.state, PCM_STATE_N);
+	UT_ASSERT_EQ(cut.pi_holders_bitmap, 1);
+	UT_ASSERT(memcmp(&cut.waiting, &head, sizeof(head)) == 0);
+	wakes = fake_lms0_wakeup_count;
+	if (structural) {
+		memset(&structural_master_write_cut, 0, sizeof(structural_master_write_cut));
+		structural_master_storage_cut = cut;
+		structural_master_receipt_valid = structural_master_ack_valid = true;
+		UT_ASSERT(cluster_pcm_lock_pi_structural_complete_v2(
+			(void *)&structural_master_receipt_fixture, acks, 1, &holders));
+		structural_master_receipt_valid = structural_master_ack_valid = false;
+	} else {
+		pi_storage_receipt_cut = pi_storage_ack_cut = cut;
+		pi_storage_receipt_valid = true;
+		pi_ack_available = 1;
+		UT_ASSERT(cluster_pcm_lock_pi_storage_complete_v1((void *)&pi_receipt_fixture, NULL, NULL,
+														  0, pi_acks, 1, &holders));
+		pi_storage_receipt_valid = false;
+	}
+	UT_ASSERT_EQ(holders, 1);
+	UT_ASSERT_EQ(fake_lms0_wakeup_count, wakes + 1);
+	UT_ASSERT_EQ(fake_lms0_wakeup_lock_depth, 0);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_decision_plan_exact(&work, NULL, &plan),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(plan.decision.pi_holders_bitmap, 0);
+	UT_ASSERT_EQ(plan.decision.source_kind, RESOURCE_X_ACQUIRE_SOURCE_DISK);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_decision_publish_exact(&work, &plan.input),
+				 RESOURCE_X_APPLY_APPLIED);
+	cluster_shared_config = false;
+}
+
+UT_TEST(test_queued_acquire_publishes_disk_after_storage_or_structural_PI_retirement)
+{
+	assert_queued_acquire_after_pi_retirement(false, false);
+	assert_queued_acquire_after_pi_retirement(true, false);
+	assert_queued_acquire_after_pi_retirement(false, true);
+	assert_queued_acquire_after_pi_retirement(true, true);
+}
+
 UT_TEST(test_pi_storage_cut_allows_waiting_storage_x_without_grant)
 {
 	BufferTag tag = make_tag(6516);
@@ -10110,6 +12495,7 @@ UT_TEST(test_pi_storage_completion_is_exact_and_idempotent)
 			BufferTag tag = make_tag(6520 + mode);
 			struct StopPcmEntryLayout *entry, expected;
 			uint32 holders;
+			ClusterPiVersionEvents events = cluster_pcm_pi_version_events();
 			setup_pi_write_master(tag);
 			release_pi_write_master(tag, mode != 0);
 			UT_ASSERT(cluster_pcm_lock_pi_storage_snapshot_v1(tag, &pi_storage_receipt_cut));
@@ -10141,6 +12527,8 @@ UT_TEST(test_pi_storage_completion_is_exact_and_idempotent)
 																  NULL, 0, pi_acks, 3, &holders));
 				UT_ASSERT_EQ(holders, 7);
 			}
+			UT_ASSERT_EQ(cluster_pcm_pi_version_events().retired_master,
+						 events.retired_master + (race == 0));
 			UT_ASSERT_EQ(memcmp(entry, &expected, sizeof(expected)), 0);
 			if (race == 6)
 				ut_master_session--;
@@ -10162,6 +12550,41 @@ UT_TEST(test_pi_write_master_requires_physical_confirmation)
 													 NULL, 0, &holders));
 	UT_ASSERT_EQ(holders, 0);
 	UT_ASSERT_EQ(memcmp(entry, &before, sizeof(before)), 0);
+	cluster_shared_config = false;
+}
+
+UT_TEST(test_pi_candidate_scan_returns_all_versioned_pages_without_skipping)
+{
+	BufferTag expected[3] = { make_tag(6591), make_tag(6592), make_tag(6593) };
+	BufferTag batch[4];
+	bool seen[3] = { false };
+	uint32 cursor = 0, total = 0;
+
+	expected[1].forkNum = SPACE_FORKNUM;
+	expected[1].blockNum = 1;
+	expected[2].forkNum = VISIBILITYMAP_FORKNUM;
+	setup_pi_write_master_with_holders(expected[0], 3);
+	add_pi_write_master_with_holders(expected[1], 3);
+	add_pi_write_master_with_holders(expected[2], 3);
+	for (unsigned slice = 0; slice < 4; slice++) {
+		uint32 count = cluster_pcm_lock_pi_candidates_v1(&cursor, 4, batch, lengthof(batch));
+		if (slice == 0)
+			UT_ASSERT_EQ(count, 3);
+		for (uint32 i = 0; i < count; i++) {
+			for (unsigned j = 0; j < lengthof(expected); j++) {
+				if (BufferTagsEqual(&batch[i], &expected[j])) {
+					UT_ASSERT(!seen[j]);
+					seen[j] = true;
+				}
+			}
+		}
+		total += count;
+		if (cursor == 0)
+			break;
+	}
+	UT_ASSERT_EQ(cursor, 0);
+	UT_ASSERT_EQ(total, 3);
+	UT_ASSERT(seen[0] && seen[1] && seen[2]);
 	cluster_shared_config = false;
 }
 
@@ -10232,10 +12655,14 @@ UT_TEST(test_pi_write_master_exact_retirement)
 		UT_ASSERT_EQ(holders, 0);
 		UT_ASSERT_EQ(memcmp(entry, &expected, sizeof(expected)), 0);
 	}
+	fake_cv_watch = &entry->wait_cv;
+	fake_cv_watch_broadcasts = 0;
 	pi_receipt_cut = original;
 	UT_ASSERT(cluster_pcm_lock_pi_write_complete_v1((void *)&pi_receipt_fixture, NULL, NULL, 0,
 													pi_acks, 2, &holders));
 	UT_ASSERT_EQ(holders, 3);
+	UT_ASSERT(fake_cv_watch_broadcasts > 0);
+	fake_cv_watch = NULL;
 	pg_atomic_write_u32(&expected.pi_holders_bitmap, 0);
 	UT_ASSERT_EQ(memcmp(entry, &expected, sizeof(expected)), 0);
 	/* Completion is retried only after all physical acknowledgements. It
@@ -10623,6 +13050,9 @@ UT_TEST(test_resource_x_settled_retirement_tombstone_replays_and_frees_live_slot
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_install_settlement_exact(&settlement, 3, &snapshot),
 				 RESOURCE_X_APPLY_DUPLICATE);
 	UT_ASSERT_EQ(snapshot.phase, RESOURCE_X_MASTER_SETTLED);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_settled_retire_exact(
+					 &first_assert.common.logical_assertion, 41, &snapshot),
+				 RESOURCE_X_APPLY_DUPLICATE);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_master_snapshot_exact(
 					 &next_assert.common.logical_assertion, &snapshot),
 				 RESOURCE_X_APPLY_APPLIED);
@@ -10923,14 +13353,14 @@ resource_x_admitted_test_assert(BufferTag tag, int32 requester, ResourceXMasterS
 	ResourceXDecodedFrame assertion = { 0 };
 
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(&bootstrap, requester, 61, 77,
-																	 31, 71, &assertion),
+																	 31, 71, 31, &assertion),
 				 RESOURCE_X_APPLY_APPLIED);
 	assertion.kind = RESOURCE_X_WIRE_ASSERT_X;
 	assertion.common.sender_connection_generation = 51;
 	assertion.common.authority_generation = assertion.common.base_authority_generation;
 	assertion.common.outcome = RESOURCE_X_OUTCOME_NONE;
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_bootstrapped_exact(&assertion, requester, 61,
-																	   77, 31, 71, snapshot),
+																	   77, 31, 71, 31, snapshot),
 				 RESOURCE_X_APPLY_APPLIED);
 	return assertion;
 }
@@ -10980,7 +13410,7 @@ UT_TEST(test_resource_x_delegates_final_x_without_standalone_grant)
 				 RESOURCE_X_APPLY_NOT_FOUND);
 	/* An exact ASSERT replay cannot recreate a second physical grant. */
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_bootstrapped_exact(&assertion, 2, 61, 77, 31,
-																	   71, &snapshot),
+																	   71, 31, &snapshot),
 				 RESOURCE_X_APPLY_DUPLICATE);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_grant_intent_snapshot_exact(
 					 &assertion.common.logical_assertion, &intent, payload, sizeof(payload)),
@@ -11019,7 +13449,7 @@ check_resource_x_delegated_replay_preserves_live_send(bool staged, bool fused, b
 		bootstrap.common.flags = RESOURCE_X_COMMON_FLAG_REMOTE_ADMISSION;
 		bootstrap.common.semantic_crc32c = 0;
 		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(&bootstrap, 2, 61, 77, 31,
-																		 71, &assertion),
+																		 71, 31, &assertion),
 					 RESOURCE_X_APPLY_APPLIED);
 		UT_ASSERT_EQ(assertion.kind, RESOURCE_X_WIRE_ASSERT_X);
 	} else
@@ -11052,10 +13482,10 @@ check_resource_x_delegated_replay_preserves_live_send(bool staged, bool fused, b
 	fake_pcm_clock_us = 2000;
 	if (fused)
 		replay_result = cluster_pcm_lock_resource_x_bootstrap_request_exact(&bootstrap, 2, 61, 77,
-																			31, 71, &replay);
+																			31, 71, 31, &replay);
 	else
-		replay_result = cluster_pcm_lock_resource_x_assert_bootstrapped_exact(&assertion, 2, 61, 77,
-																			  31, 71, &snapshot);
+		replay_result = cluster_pcm_lock_resource_x_assert_bootstrapped_exact(
+			&assertion, 2, 61, 77, 31, 71, 31, &snapshot);
 	UT_ASSERT_EQ(replay_result, RESOURCE_X_APPLY_DUPLICATE);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_block_intent_snapshot_exact(
 					 &assertion.common.logical_assertion, 0, &intent, payload, sizeof(payload)),
@@ -11077,10 +13507,10 @@ check_resource_x_delegated_replay_preserves_live_send(bool staged, bool fused, b
 	fake_pcm_clock_us = 3000;
 	if (fused)
 		replay_result = cluster_pcm_lock_resource_x_bootstrap_request_exact(&bootstrap, 2, 61, 77,
-																			31, 71, &replay);
+																			31, 71, 31, &replay);
 	else
-		replay_result = cluster_pcm_lock_resource_x_assert_bootstrapped_exact(&assertion, 2, 61, 77,
-																			  31, 71, &snapshot);
+		replay_result = cluster_pcm_lock_resource_x_assert_bootstrapped_exact(
+			&assertion, 2, 61, 77, 31, 71, 31, &snapshot);
 	UT_ASSERT_EQ(replay_result, RESOURCE_X_APPLY_DUPLICATE);
 	if (ut_current_failed)
 		return;
@@ -11100,10 +13530,10 @@ check_resource_x_delegated_replay_preserves_live_send(bool staged, bool fused, b
 	wrong.common.assertion_sequence++;
 	if (fused)
 		replay_result = cluster_pcm_lock_resource_x_bootstrap_request_exact(&wrong, 2, 61, 77, 31,
-																			71, &replay);
+																			71, 31, &replay);
 	else
 		replay_result = cluster_pcm_lock_resource_x_assert_bootstrapped_exact(&wrong, 2, 61, 77, 31,
-																			  71, &snapshot);
+																			  71, 31, &snapshot);
 	UT_ASSERT_EQ(replay_result, RESOURCE_X_APPLY_STALE);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_master_snapshot_exact(
 					 &assertion.common.logical_assertion, &snapshot),
@@ -11386,7 +13816,7 @@ UT_TEST(test_resource_x_remote_lane0_settlement_retires_only_after_exact_source_
 				 RESOURCE_X_APPLY_APPLIED);
 	bootstrap = make_resource_x_bootstrap_request(tag, 2);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(&bootstrap, 2, 61, 77, 31, 71,
-																	 &bootstrap_ack),
+																	 31, &bootstrap_ack),
 				 RESOURCE_X_APPLY_APPLIED);
 	assertion = bootstrap_ack;
 	assertion.kind = RESOURCE_X_WIRE_ASSERT_X;
@@ -11394,7 +13824,7 @@ UT_TEST(test_resource_x_remote_lane0_settlement_retires_only_after_exact_source_
 	assertion.common.authority_generation = assertion.common.base_authority_generation;
 	assertion.common.outcome = RESOURCE_X_OUTCOME_NONE;
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_bootstrapped_exact(&assertion, 2, 61, 77, 31,
-																	   71, &snapshot),
+																	   71, 31, &snapshot),
 				 RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT_EQ(snapshot.phase, RESOURCE_X_MASTER_WAIT_BLOCKERS);
 
@@ -11406,7 +13836,7 @@ UT_TEST(test_resource_x_remote_lane0_settlement_retires_only_after_exact_source_
 	successor_request = make_resource_x_bootstrap_request_values(tag, 0, 17, 31, 41, 53);
 	memset(&successor_ack, 0, sizeof(successor_ack));
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(&successor_request, 0, 63, 77,
-																	 31, 71, &successor_ack),
+																	 31, 71, 31, &successor_ack),
 				 RESOURCE_X_APPLY_BAD_STATE);
 	UT_ASSERT_EQ(successor_ack.common.base_authority_generation, UINT64_C(0));
 
@@ -11488,23 +13918,68 @@ UT_TEST(test_resource_x_remote_lane0_settlement_retires_only_after_exact_source_
 	 * interlock, so this rejected attempt must not claim master priority. */
 	memset(&successor_ack, 0, sizeof(successor_ack));
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(&successor_request, 0, 63, 77,
-																	 31, 71, &successor_ack),
+																	 31, 71, 31, &successor_ack),
 				 RESOURCE_X_APPLY_BAD_STATE);
 	UT_ASSERT_EQ(successor_ack.common.base_authority_generation, UINT64_C(0));
 
 	/* Sending retains the source debt; cadence does not substitute for ACK. */
+	send_gate_count = 0;
+	cluster_trace_tx_identity = true;
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_outbound_intent_stage_capture_exact(
 					 &intent, intent.first_armed_us + 1, &sent_episode),
 				 RESOURCE_X_INTENT_STAGED);
+	cluster_trace_tx_identity = false;
+	UT_ASSERT_EQ(send_gate_count, 0); /* No callback before the transport handoff. */
 	UT_ASSERT(cluster_pcm_lock_resource_x_outbound_transport_complete_exact(
 		&sent_episode, true, intent.first_armed_us + 2));
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_outbound_intent_snapshot_exact(
 					 &intent, &observed, payload, sizeof(payload)),
 				 RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT_EQ(observed.last_send_us, intent.first_armed_us + 2);
+	{
+		uint64 saved_clock = fake_pcm_clock_us;
+		uint32 examined;
+		ResourceXIntentSlot probe_slot;
+		ResourceXIntentProbeResult probe_result;
+
+		fake_pcm_clock_us = intent.first_armed_us + 500001;
+		cluster_trace_tx_identity = true;
+		for (int i = 0; i < 64 && send_gate_count == 0; i++) {
+			probe_result = cluster_pcm_lock_resource_x_outbound_intent_probe_exact(
+				4, &probe_slot, payload, sizeof(payload), &examined);
+			if (probe_result == RESOURCE_X_INTENT_PROBE_COMPLETE
+				|| probe_result == RESOURCE_X_INTENT_PROBE_IDLE
+				|| probe_result == RESOURCE_X_INTENT_PROBE_CORRUPT)
+				break;
+		}
+		cluster_trace_tx_identity = false;
+		fake_pcm_clock_us = saved_clock;
+		UT_ASSERT(send_gate_count > 0);
+		UT_ASSERT_EQ(send_gate_last.site, CLWAIT_SEND_PROBE);
+		UT_ASSERT_EQ(send_gate_last.reason, CLWAIT_SEND_RETRY_AGE);
+		UT_ASSERT(BufferTagsEqual(&send_gate_tag, &intent.body.assertion.resource));
+		send_gate_count = 0;
+	}
+	cluster_trace_tx_identity = true;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_outbound_intent_stage_exact(&intent, 0),
+				 RESOURCE_X_INTENT_NOT_DUE);
+	cluster_trace_tx_identity = false;
+	UT_ASSERT_EQ(send_gate_count, 1);
+	UT_ASSERT_EQ(send_gate_last.reason, CLWAIT_SEND_CLOCK);
+	cluster_trace_tx_identity = true;
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_outbound_intent_stage_exact(
 					 &intent, intent.first_armed_us + 500001),
 				 RESOURCE_X_INTENT_NOT_DUE);
+	cluster_trace_tx_identity = false;
+	UT_ASSERT_EQ(send_gate_count, 2);
+	UT_ASSERT_EQ(send_gate_last.reason, CLWAIT_SEND_RETRY_AGE);
+	UT_ASSERT_EQ(send_gate_last.site, CLWAIT_SEND_STAGE);
+	UT_ASSERT_EQ(send_gate_last.last_attempt_us, observed.last_attempt_us);
+	UT_ASSERT_EQ(send_gate_last.logical_generation, observed.logical_generation);
+	UT_ASSERT_EQ(send_gate_last.owner_generation, observed.body.owner_generation);
+	UT_ASSERT_EQ(send_gate_last.authority_generation, observed.authority_generation);
+	UT_ASSERT_EQ(send_gate_last.requester, observed.body.assertion.requester_node);
+	UT_ASSERT(BufferTagsEqual(&send_gate_tag, &intent.body.assertion.resource));
 	/* Authenticated nonterminal response owns a wait, never a success. */
 	cluster_node_id = 2; /* Exercise a remote source's two connection lifetimes. */
 	memset(&busy, 0, sizeof(busy));
@@ -11523,13 +13998,23 @@ UT_TEST(test_resource_x_remote_lane0_settlement_retires_only_after_exact_source_
 				 RESOURCE_X_APPLY_INVALID);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_settlement_busy_exact(&busy, 0, 0, 61),
 				 RESOURCE_X_APPLY_APPLIED);
+	cluster_trace_tx_identity = true;
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_outbound_intent_stage_exact(
 					 &intent, intent.first_armed_us + 500002),
 				 RESOURCE_X_INTENT_NOT_DUE);
+	cluster_trace_tx_identity = false;
+	UT_ASSERT_EQ(send_gate_count, 3);
+	UT_ASSERT_EQ(send_gate_last.reason, CLWAIT_SEND_STREAM_BUSY);
+	UT_ASSERT(send_gate_last.busy);
 	fake_rx_stream_generation = 0;
+	cluster_trace_tx_identity = true;
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_outbound_intent_stage_exact(
 					 &intent, intent.first_armed_us + 1000002),
 				 RESOURCE_X_INTENT_NOT_DUE);
+	cluster_trace_tx_identity = false;
+	UT_ASSERT_EQ(send_gate_count, 4);
+	UT_ASSERT_EQ(send_gate_last.reason, CLWAIT_SEND_STREAM_BUSY);
+	UT_ASSERT_EQ(send_gate_last.stream_generation, 0);
 	/* DATA did not change: CONTROL alone invalidates receiver continuation. */
 	fake_rx_stream_generation = 61;
 	fake_rx_capability_generation = 62;
@@ -11553,9 +14038,14 @@ UT_TEST(test_resource_x_remote_lane0_settlement_retires_only_after_exact_source_
 	UT_ASSERT(cluster_pcm_rx_stats_snapshot(&stats));
 	UT_ASSERT_EQ(stats.count[PCM_RX_POTENTIAL_LOSS], 1);
 	/* WB, then local refusal, cannot recount the same unanswered send. */
+	cluster_trace_tx_identity = true;
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_outbound_intent_stage_exact(
 					 &intent, intent.first_armed_us + 2000003),
 				 RESOURCE_X_INTENT_STALE);
+	cluster_trace_tx_identity = false;
+	UT_ASSERT_EQ(send_gate_count, 5);
+	UT_ASSERT_EQ(send_gate_last.reason, CLWAIT_SEND_PHYSICAL_OWNER);
+	UT_ASSERT_EQ(send_gate_last.state, RESOURCE_X_INTENT_SLOT_STAGED);
 	UT_ASSERT(cluster_pcm_lock_resource_x_outbound_transport_complete_exact(
 		&retry_episode, false, intent.first_armed_us + 2000003));
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_outbound_intent_stage_capture_exact(
@@ -11585,7 +14075,7 @@ UT_TEST(test_resource_x_remote_lane0_settlement_retires_only_after_exact_source_
 	 * an orphan priority for attempt 41 would incorrectly reject it. */
 	successor_retry = make_resource_x_bootstrap_request_values(tag, 0, 17, 31, 42, 53);
 	retry_result = cluster_pcm_lock_resource_x_bootstrap_request_exact(&successor_retry, 0, 63, 77,
-																	   31, 71, &successor_ack);
+																	   31, 71, 31, &successor_ack);
 	UT_ASSERT_EQ(retry_result, RESOURCE_X_APPLY_APPLIED);
 	if (retry_result != RESOURCE_X_APPLY_APPLIED)
 		return;
@@ -12065,7 +14555,7 @@ UT_TEST(test_resource_x_prepared_s_source_retains_one_exact_matching_pair)
 		prepared.flags = PCM_OWN_FLAG_REVOKING;
 		prepared.pcm_state = PCM_STATE_S;
 		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_block_to_n_prepared_s_source_exact(
-						 &block, 1, &status, &image, &prepared,
+						 &block, 1, &status, &image, &prepared, 0, 77,
 						 PageGetLSN((Page)image.body.image_envelope.page_bytes),
 						 image.body.image_envelope.page_scn_lsn,
 						 image.body.image_envelope.page_checksum),
@@ -12947,8 +15437,26 @@ retain_resource_x_test_settlement_pair_at_attempt(BufferTag tag, uint8 source_mo
 		prepared.reservation_token = 77;
 		prepared.flags = PCM_OWN_FLAG_REVOKING;
 		prepared.pcm_state = PCM_STATE_S;
+		struct StopPcmEntryLayout *local
+			= hash_search((HTAB *)&fake_pcm_htab_token, &tag, HASH_FIND, NULL);
+		if (local && local->resource_x_bootstrap_round.phase == 1 /* REQUEST_DISPATCHED */) {
+			ClusterPcmResourceXBootstrapRound *round = &local->resource_x_bootstrap_round;
+			ResourceXDecodedFrame unused;
+
+			round->master_session_incarnation++;
+			UT_ASSERT_EQ(cluster_pcm_lock_resource_x_block_to_n_prepared_s_source_exact(
+							 &block, 0, &status, &image, &prepared, 0, 77,
+							 PageGetLSN((Page)image.body.image_envelope.page_bytes),
+							 image.body.image_envelope.page_scn_lsn,
+							 image.body.image_envelope.page_checksum),
+						 RESOURCE_X_APPLY_BAD_STATE);
+			UT_ASSERT(cluster_pcm_lock_resource_x_holder_image_exact(
+						  &block.common.logical_assertion, &unused)
+					  != RESOURCE_X_APPLY_APPLIED);
+			round->master_session_incarnation--;
+		}
 		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_block_to_n_prepared_s_source_exact(
-						 &block, 0, &status, &image, &prepared,
+						 &block, 0, &status, &image, &prepared, 0, 77,
 						 PageGetLSN((Page)image.body.image_envelope.page_bytes),
 						 image.body.image_envelope.page_scn_lsn,
 						 image.body.image_envelope.page_checksum),
@@ -13186,9 +15694,22 @@ UT_TEST(test_resource_x_predecessor_cv_observes_settlement_without_a_head)
 	retain_resource_x_test_settlement_pair(tag, PCM_STATE_S, 60, 61, 5,
 										   &predecessor_wait_settlement);
 	UT_ASSERT(resource_x_assertion_init(&tag, 1, &assertion));
+	wait_trace_count = 0;
+	cluster_trace_tx_identity = true;
 	UT_ASSERT_EQ(
 		cluster_pcm_lock_resource_x_predecessor_wait_exact(&tag, 0, 31, 17, 0, 102500, 10000),
 		RESOURCE_X_APPLY_APPLIED);
+	cluster_trace_tx_identity = false;
+	UT_ASSERT_EQ(wait_trace_count, 1);
+	UT_ASSERT_EQ(wait_trace_rows[0].site, CLWAIT_SITE_PCM_PREDECESSOR);
+	UT_ASSERT(wait_trace_rows[0].request_known);
+	UT_ASSERT_EQ(wait_trace_rows[0].request_seq,
+				 predecessor_wait_settlement.common.assertion_sequence);
+	UT_ASSERT_EQ(wait_trace_rows[0].requester,
+				 predecessor_wait_settlement.common.logical_assertion.requester_node);
+	UT_ASSERT_EQ(wait_trace_rows[0].base,
+				 predecessor_wait_settlement.common.base_authority_generation);
+	wait_trace_count = 0;
 	UT_ASSERT_EQ(fake_cv_sleep_count, 1);
 	UT_ASSERT_EQ(fake_cv_timed_sleep_timeout, 10);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_failure_snapshot_exact(
@@ -13412,7 +15933,7 @@ UT_TEST(test_resource_x_s_predecessor_retained_pair_blocks_local_bootstrap)
 	UT_ASSERT_EQ(bootstrap.common.assertion_sequence, UINT64_C(1));
 }
 
-UT_TEST(test_resource_x_s_predecessor_cancels_only_unbound_preassert_round)
+UT_TEST(test_resource_x_s_predecessor_preserves_dispatched_request)
 {
 	BufferTag tag = make_tag(226);
 	ResourceXAssertion assertion;
@@ -13424,6 +15945,8 @@ UT_TEST(test_resource_x_s_predecessor_cancels_only_unbound_preassert_round)
 	ResourceXSourceSettlementCommitObservation observation;
 	ResourceXSourceSettlementPlan plan;
 	ResourceXCallerWitness caller = { 0 };
+	ClusterPcmResourceXBootstrapRound retained;
+	struct StopPcmEntryLayout *entry;
 	ResourceXCallerWitness wrong_binding;
 
 	reset_fake_pcm_runtime(4);
@@ -13433,11 +15956,7 @@ UT_TEST(test_resource_x_s_predecessor_cancels_only_unbound_preassert_round)
 				 RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT(resource_x_assertion_init(&tag, 1, &assertion));
 
-	/* The successor sampled the resource before the predecessor pair became
-	 * visible, but it has dispatched only a non-authoritative kind-9 request:
-	 * no ACK/base or ASSERT exists yet.  Installing the exact older S pair must
-	 * atomically return that local round to EMPTY so SourceSettlement retains
-	 * its frozen EMPTY-only physical-release contract. */
+	/* This local request already owns its kind-9 attempt on the master. */
 	action = cluster_pcm_lock_resource_x_bootstrap_round_step_caller_exact(
 		&assertion, 0, 17, 31, 77, 51, 61, UINT64_C(1000), (UINT64_C(1000)) - (UINT64_C(100)),
 		UINT64_C(100), UINT64_C(50), 0, 0, true, true, false, 0, &caller, &bootstrap,
@@ -13445,10 +15964,12 @@ UT_TEST(test_resource_x_s_predecessor_cancels_only_unbound_preassert_round)
 	UT_ASSERT_EQ(action, RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST);
 	UT_ASSERT_EQ(bootstrap.common.assertion_sequence, UINT64_C(1));
 
+	entry = (struct StopPcmEntryLayout *)fake_pcm_entries.data[0];
+	retained = entry->resource_x_bootstrap_round;
 	retain_resource_x_test_settlement_pair(tag, PCM_STATE_S, UINT64_C(60), UINT64_C(61),
 										   UINT64_C(5), &settlement);
-	/* Cancellation does not let a witness cross a namespace just because the
-	 * local round is now EMPTY.  These reads must leave the saved witness intact. */
+	UT_ASSERT(memcmp(&retained, &entry->resource_x_bootstrap_round, sizeof(retained)) == 0);
+	/* The original caller still owns precisely its original namespace. */
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_caller_observe_exact(&assertion, 18, 31, 77, &caller),
 				 RESOURCE_X_APPLY_STALE);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_caller_observe_exact(&assertion, 17, 32, 77, &caller),
@@ -13462,7 +15983,7 @@ UT_TEST(test_resource_x_s_predecessor_cancels_only_unbound_preassert_round)
 		cluster_pcm_lock_resource_x_caller_observe_exact(&assertion, 17, 31, 77, &wrong_binding),
 		RESOURCE_X_APPLY_STALE);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_caller_observe_exact(&assertion, 17, 31, 77, &caller),
-				 RESOURCE_X_APPLY_DUPLICATE);
+				 RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT_EQ(caller.failed_attempt, UINT64_C(0));
 	memset(&plan, 0, sizeof(plan));
 	prepare_result
@@ -13474,29 +15995,36 @@ UT_TEST(test_resource_x_s_predecessor_cancels_only_unbound_preassert_round)
 	UT_ASSERT_EQ(plan.source_mode, (uint8)PCM_STATE_S);
 	UT_ASSERT_EQ(plan.cover_action, (uint8)RESOURCE_X_SETTLEMENT_COVER_NO_COVER);
 
-	/* Before drain, the same foreground invocation keeps its original absolute
-	 * deadline but owns no replacement round. */
-	action = cluster_pcm_lock_resource_x_bootstrap_round_step_caller_exact(
-		&assertion, 0, 17, 31, 77, 51, 61, UINT64_C(1000), (UINT64_C(1000)) - (UINT64_C(125)),
-		UINT64_C(125), UINT64_C(50), 0, 0, true, true, false, 0, &caller, &bootstrap,
-		&terminal_ref);
-	UT_ASSERT_EQ(action, RESOURCE_X_BOOTSTRAP_ROUND_PREDECESSOR_WAIT);
-	UT_ASSERT_EQ(bootstrap.kind, UINT8_C(0));
+	/* A change after BLOCK admission must still refuse both settlement phases.
+	 * Restoring the original round makes the same unconsumed plan usable. */
+	{
+		ResourceXSourceSettlementPlan refused;
+
+		entry->resource_x_bootstrap_round.master_session_incarnation++;
+		UT_ASSERT_EQ(
+			cluster_pcm_lock_resource_x_source_settlement_prepare_exact(&settlement, 0, &refused),
+			RESOURCE_X_APPLY_BAD_STATE);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_settlement_commit_exact(
+						 &settlement, 0, &plan, &observation),
+					 RESOURCE_X_APPLY_BAD_STATE);
+		entry->resource_x_bootstrap_round.master_session_incarnation--;
+		entry->resource_x_bootstrap_round.delivery_target.reservation_token = 7;
+		UT_ASSERT_EQ(
+			cluster_pcm_lock_resource_x_source_settlement_prepare_exact(&settlement, 0, &refused),
+			RESOURCE_X_APPLY_RECOVERY_BLOCKED);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_settlement_commit_exact(
+						 &settlement, 0, &plan, &observation),
+					 RESOURCE_X_APPLY_RECOVERY_BLOCKED);
+		entry->resource_x_bootstrap_round.delivery_target.reservation_token = 0;
+	}
+
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_settlement_commit_exact(&settlement, 0, &plan,
 																			&observation),
 				 RESOURCE_X_APPLY_APPLIED);
-
-	/* Cancellation preserves the attempt floor.  The next legal round uses a
-	 * strictly higher attempt without refreshing the caller's deadline. */
-	action = cluster_pcm_lock_resource_x_bootstrap_round_step_caller_exact(
-		&assertion, 0, 17, 31, 77, 51, 61, UINT64_C(1000), (UINT64_C(1000)) - (UINT64_C(150)),
-		UINT64_C(150), UINT64_C(50), 0, 0, true, true, false, 0, &caller, &bootstrap,
-		&terminal_ref);
-	UT_ASSERT_EQ(action, RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST);
-	UT_ASSERT_EQ(bootstrap.common.assertion_sequence, UINT64_C(2));
+	UT_ASSERT(memcmp(&retained, &entry->resource_x_bootstrap_round, sizeof(retained)) == 0);
 }
 
-UT_TEST(test_resource_x_s_predecessor_cancellation_supersedes_old_wait)
+UT_TEST(test_resource_x_s_predecessor_settlement_preserves_original_wait)
 {
 	BufferTag tag = make_tag(227);
 	ResourceXAssertion assertion;
@@ -13507,6 +16035,8 @@ UT_TEST(test_resource_x_s_predecessor_cancellation_supersedes_old_wait)
 	ResourceXSourceSettlementCommitObservation observation;
 	ResourceXSourceSettlementPlan plan;
 	ResourceXCallerWitness caller = { 0 };
+	ClusterPcmResourceXBootstrapRound retained;
+	struct StopPcmEntryLayout *entry;
 
 	reset_fake_pcm_runtime(4);
 	cluster_node_id = 1;
@@ -13515,11 +16045,7 @@ UT_TEST(test_resource_x_s_predecessor_cancellation_supersedes_old_wait)
 				 RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT(resource_x_assertion_init(&tag, 1, &assertion));
 
-	/* This caller has already received WAIT for attempt 1 when the exact older
-	 * S predecessor becomes retained.  Retention legally cancels only that
-	 * unbound request.  The subsequent wait recheck must report that its old
-	 * predicate was superseded, rather than terminating the acquisition as a
-	 * generic stale failure. */
+	/* An enrolled caller can continue to wait on its original attempt. */
 	action = cluster_pcm_lock_resource_x_bootstrap_round_step_caller_exact(
 		&assertion, 0, 17, 31, 77, 51, 61, UINT64_C(1000), (UINT64_C(1000)) - (UINT64_C(100)),
 		UINT64_C(100), UINT64_C(50), 0, 0, true, true, false, 0, &caller, &bootstrap,
@@ -13532,26 +16058,11 @@ UT_TEST(test_resource_x_s_predecessor_cancellation_supersedes_old_wait)
 		&terminal_ref);
 	UT_ASSERT_EQ(action, RESOURCE_X_BOOTSTRAP_ROUND_WAIT);
 
+	entry = (struct StopPcmEntryLayout *)fake_pcm_entries.data[0];
+	retained = entry->resource_x_bootstrap_round;
 	retain_resource_x_test_settlement_pair(tag, PCM_STATE_S, UINT64_C(60), UINT64_C(61),
 										   UINT64_C(5), &settlement);
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_wait_exact(
-					 &assertion, 0, 17, 31, 77, 51, 61, UINT64_C(50), UINT64_MAX - 1, 1),
-				 RESOURCE_X_APPLY_DUPLICATE);
-
-	/* The old wait neither creates a replacement round nor refreshes the
-	 * caller's absolute deadline.  Until the exact pair drains, the next step
-	 * observes the predecessor; after drain it allocates attempt 2. */
-	action = cluster_pcm_lock_resource_x_bootstrap_round_step_caller_exact(
-		&assertion, 0, 17, 31, 77, 51, 61, UINT64_C(1000), (UINT64_C(1000)) - (UINT64_C(150)),
-		UINT64_C(150), UINT64_C(50), 0, 0, true, true, false, 0, &caller, &bootstrap,
-		&terminal_ref);
-	UT_ASSERT_EQ(action, RESOURCE_X_BOOTSTRAP_ROUND_REOBSERVE);
-	UT_ASSERT_EQ(bootstrap.kind, 0);
-	UT_ASSERT_EQ(terminal_ref.acquisition_generation, UINT64_C(0));
-	action = cluster_pcm_lock_resource_x_bootstrap_round_step_caller_exact(
-		&assertion, 0, 17, 31, 77, 51, 61, UINT64_C(1000), UINT64_C(850), UINT64_C(150),
-		UINT64_C(50), 0, 0, true, true, false, 0, &caller, &bootstrap, &terminal_ref);
-	UT_ASSERT_EQ(action, RESOURCE_X_BOOTSTRAP_ROUND_PREDECESSOR_WAIT);
+	UT_ASSERT(memcmp(&retained, &entry->resource_x_bootstrap_round, sizeof(retained)) == 0);
 	memset(&plan, 0, sizeof(plan));
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_settlement_prepare_exact(&settlement, 0, &plan),
 				 RESOURCE_X_APPLY_APPLIED);
@@ -13559,12 +16070,12 @@ UT_TEST(test_resource_x_s_predecessor_cancellation_supersedes_old_wait)
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_settlement_commit_exact(&settlement, 0, &plan,
 																			&observation),
 				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT(memcmp(&retained, &entry->resource_x_bootstrap_round, sizeof(retained)) == 0);
 	action = cluster_pcm_lock_resource_x_bootstrap_round_step_caller_exact(
-		&assertion, 0, 17, 31, 77, 51, 61, UINT64_C(1000), (UINT64_C(1000)) - (UINT64_C(175)),
-		UINT64_C(175), UINT64_C(50), 0, 0, true, true, false, 0, &caller, &bootstrap,
-		&terminal_ref);
-	UT_ASSERT_EQ(action, RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST);
-	UT_ASSERT_EQ(bootstrap.common.assertion_sequence, UINT64_C(2));
+		&assertion, 0, 17, 31, 77, 51, 61, UINT64_C(1000), UINT64_C(871), UINT64_C(129),
+		UINT64_C(50), 0, 0, true, true, false, 0, &caller, &bootstrap, &terminal_ref);
+	UT_ASSERT_EQ(action, RESOURCE_X_BOOTSTRAP_ROUND_WAIT);
+	UT_ASSERT_EQ(caller.joined_request.assertion_sequence, UINT64_C(1));
 }
 
 UT_TEST(test_resource_x_source_settlement_accepts_multi_blocker_authority_span)
@@ -14115,7 +16626,9 @@ run_actual_gcs_predecessor_consumer(BufferTag resource, uint64 observed_generati
 		}
 #define gcs_block_resource_x_requester_wait_note(state, reason)                                    \
 	(*(state) |= UINT64_C(1) << (reason))
+#define gcs_block_wait_native_predecessor(buf, own, slice) UT_ASSERT(false) /* entry-CV fixture */
 #include "test_cluster_pcm_predecessor_consumer.inc"
+#undef gcs_block_wait_native_predecessor
 #undef gcs_block_resource_x_requester_wait_note
 		result = RESOURCE_X_APPLY_BAD_STATE; /* No production exit may fall through. */
 		break;
@@ -14161,7 +16674,6 @@ UT_TEST(test_resource_x_gcs_predecessor_reobserve_is_not_authority)
  * suite. Synthetic endless-probe mode tests just the scheduler's16 bound. */
 BackendType MyBackendType = B_LMS;
 int cluster_lms_workers = 2;
-static bool ready_peer_ok = true;
 static bool ready_ring_full;
 static bool ready_interleave_once;
 static bool ready_stale_interleave_once;
@@ -14169,11 +16681,23 @@ static int ready_enqueue_calls;
 static bool ready_endless_probe;
 static ResourceXIntentSlot ready_synthetic_slot;
 
+#ifndef PGRAC_TEST_REAL_SOURCE_COVERAGE
+ClusterControlRootResult
+cluster_pi_writeback_source_begin_v1(const ResourceXSourceDrainWork *work,
+									 const ResourceXDecodedFrame *forward)
+{
+	(void)work;
+	(void)forward;
+	UT_ASSERT(false); /* These fixtures do not authorize a coverage job. */
+	return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+}
+#endif
+
 static bool
 gcs_block_pcm_x_resource_x_peer_ready_exact(int32 node, uint32 *connection)
 {
 	UT_ASSERT(node >= 0 && node < RESOURCE_X_PROTOCOL_NODE_LIMIT);
-	*connection = 61;
+	*connection = ready_connection_generation;
 	return ready_peer_ok;
 }
 
@@ -14478,6 +17002,69 @@ setup_terminal_delivery_observer(DeliveryObserverFixture *fixture)
 	setup_delivery_observer(fixture, true);
 }
 
+UT_TEST(test_eviction_waits_only_for_completable_delivery)
+{
+	DeliveryObserverFixture f;
+	ResourceXDecodedFrame release;
+	ResourceXLocalOwnerHandle handle;
+	ClusterPcmResourceXBootstrapRound *round;
+	setup_terminal_delivery_observer(&f);
+	round = &((struct StopPcmEntryLayout *)fake_pcm_entries.data[0])->resource_x_bootstrap_round;
+	/* Prepare a real eviction, then inject the reported overlap at commit.
+	 * A fresh eviction is itself excluded while this executor is active. */
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_delivery_complete_exact(&f.delivery, &f.installed),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_target_evict_prepare_exact(
+					 &f.assertion.resource, 0, 17, 31, 77, 8, 3, 81, 7, &release, &handle),
+				 RESOURCE_X_APPLY_APPLIED);
+	round->delivery_target = f.delivery.target;
+	round->delivery_executor_purpose = f.delivery.purpose;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_target_evict_commit_exact(&release, 0, 77, 8, &handle),
+				 RESOURCE_X_APPLY_LOCAL_WAIT);
+	round->delivery_target.generation++;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_target_evict_commit_exact(&release, 0, 77, 8, &handle),
+				 RESOURCE_X_APPLY_BAD_STATE);
+	round->delivery_target.generation--;
+	round->install_claim_reservation_token = 0;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_target_evict_commit_exact(&release, 0, 77, 8, &handle),
+				 RESOURCE_X_APPLY_BAD_STATE);
+	round->install_claim_reservation_token = 1;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_delivery_complete_exact(&f.delivery, &f.installed),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_target_evict_commit_exact(&release, 0, 77, 8, &handle),
+				 RESOURCE_X_APPLY_APPLIED);
+}
+
+UT_TEST(test_legacy_x_release_and_downgrade_report_malformed_target)
+{
+	for (int downgrade = 0; downgrade <= 1; downgrade++) {
+		BufferTag tag = make_tag(291);
+		volatile bool refused = false;
+		reset_fake_pcm_runtime(4);
+		cluster_pcm_lock_acquire(tag, PCM_LOCK_MODE_X);
+		struct StopPcmEntryLayout *entry
+			= hash_search((HTAB *)&fake_pcm_htab_token, &tag, HASH_FIND, NULL);
+		entry->resource_x_bootstrap_round.delivery_target.reservation_token = 7;
+		fake_error_use_pg_exception_stack = true;
+		PG_TRY();
+		{
+			if (downgrade)
+				cluster_pcm_lock_downgrade(tag, PCM_LOCK_MODE_S, true);
+			else
+				cluster_pcm_lock_release(tag);
+		}
+		PG_CATCH();
+		{
+			refused = true;
+		}
+		PG_END_TRY();
+		fake_error_use_pg_exception_stack = false;
+		UT_ASSERT(refused);
+		UT_ASSERT_EQ(cluster_pcm_lock_query(tag), PCM_LOCK_MODE_X);
+		UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	}
+}
+
 UT_TEST(test_resource_x_wait_threshold_does_not_fail_owned_delivery)
 {
 	DeliveryObserverFixture fixture;
@@ -14722,9 +17309,21 @@ UT_TEST(test_resource_x_terminal_delivery_holds_reference_until_release)
 				 RESOURCE_X_BOOTSTRAP_ROUND_WAIT);
 	UT_ASSERT_EQ(memcmp(&terminal, &empty, sizeof(empty)), 0);
 	sleeps = fake_cv_sleep_count;
+	wait_trace_count = 0;
+	cluster_trace_tx_identity = true;
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_wait_exact(
 					 &fixture.assertion, 0, 17, 31, 77, 51, 61, 50, 4000, 1),
 				 RESOURCE_X_APPLY_APPLIED);
+	cluster_trace_tx_identity = false;
+	UT_ASSERT_EQ(wait_trace_count, 1);
+	UT_ASSERT_EQ(wait_trace_rows[0].site, CLWAIT_SITE_PCM_BOOTSTRAP);
+	UT_ASSERT(wait_trace_rows[0].request_known);
+	UT_ASSERT_EQ(wait_trace_rows[0].request_seq, fixture.ref.acquisition_generation);
+	UT_ASSERT_EQ(wait_trace_rows[0].formation, 17);
+	UT_ASSERT_EQ(wait_trace_rows[0].master_session, 31);
+	UT_ASSERT_EQ(wait_trace_rows[0].requester_connection, 51);
+	UT_ASSERT_EQ(wait_trace_rows[0].ingress_connection, 61);
+	wait_trace_count = 0;
 	UT_ASSERT_EQ(fake_cv_sleep_count, sleeps + 1);
 	UT_ASSERT_EQ(
 		cluster_pcm_lock_resource_x_delivery_complete_exact(&fixture.delivery, &fixture.installed),
@@ -14771,9 +17370,21 @@ UT_TEST(test_resource_x_install_follow_waits_for_delivery_release)
 					 &wrong, &fixture.installed, &terminal),
 				 RESOURCE_X_TARGET_INSTALL_STALE);
 	sleeps = fake_cv_sleep_count;
+	wait_trace_count = 0;
+	cluster_trace_tx_identity = true;
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_target_install_wait_exact(
 					 &follow, RESOURCE_X_TARGET_INSTALL_INFLIGHT, 1),
 				 RESOURCE_X_APPLY_APPLIED);
+	cluster_trace_tx_identity = false;
+	UT_ASSERT_EQ(wait_trace_count, 1);
+	UT_ASSERT_EQ(wait_trace_rows[0].site, CLWAIT_SITE_PCM_INSTALL);
+	UT_ASSERT(wait_trace_rows[0].request_known);
+	UT_ASSERT_EQ(wait_trace_rows[0].request_seq, fixture.ref.acquisition_generation);
+	UT_ASSERT_EQ(wait_trace_rows[0].formation, 17);
+	UT_ASSERT_EQ(wait_trace_rows[0].master_session, 31);
+	UT_ASSERT_EQ(wait_trace_rows[0].requester_connection, 51);
+	UT_ASSERT_EQ(wait_trace_rows[0].ingress_connection, 61);
+	wait_trace_count = 0;
 	UT_ASSERT_EQ(fake_cv_sleep_count, sleeps + 1);
 	UT_ASSERT_EQ(
 		cluster_pcm_lock_resource_x_delivery_complete_exact(&fixture.delivery, &fixture.installed),
@@ -14784,6 +17395,81 @@ UT_TEST(test_resource_x_install_follow_waits_for_delivery_release)
 	UT_ASSERT_EQ(terminal.acquisition_generation, fixture.ref.acquisition_generation);
 }
 
+UT_TEST(test_resource_x_install_trace_keeps_queue_continuations_separate)
+{
+	DeliveryObserverFixture fixture;
+	ResourceXTargetInstallContinuation follow;
+	ResourceXDecodedFrame first, next, ack, assertion;
+	ResourceXMasterSnapshot snapshot;
+	bool saw_install = false, saw_canonical = false, saw_priority = false;
+
+	setup_terminal_delivery_observer(&fixture);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_bootstrap_round_target_install_capture_exact(
+			&fixture.assertion, 0, 17, 31, 77, 51, 61, 50, 4000, &fixture.installed, &follow),
+		RESOURCE_X_TARGET_INSTALL_INFLIGHT);
+	/* Independent master requests share the tag, never this waiter's
+	 * physical INSTALL continuation. Use the actual admission APIs. */
+	cluster_node_id = 0;
+	first = make_resource_x_bootstrap_request_values(fixture.assertion.resource, 1, 17, 31, 41, 51);
+	next = make_resource_x_bootstrap_request_values(fixture.assertion.resource, 3, 17, 31, 43, 53);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&first, 1, 61, 77, 31, 71, 31, &ack),
+		RESOURCE_X_APPLY_APPLIED);
+	assertion = ack;
+	assertion.kind = RESOURCE_X_WIRE_ASSERT_X;
+	assertion.common.sender_connection_generation = 51;
+	assertion.common.authority_generation = assertion.common.base_authority_generation;
+	assertion.common.outcome = RESOURCE_X_OUTCOME_NONE;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_bootstrapped_exact(&assertion, 1, 61, 77, 31,
+																	   71, 31, &snapshot),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&next, 3, 63, 77, 31, 73, 31, &ack),
+		RESOURCE_X_APPLY_BAD_STATE);
+	cluster_node_id = 2;
+	wait_trace_count = 0;
+	cluster_trace_tx_identity = true;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_target_install_wait_exact(
+					 &follow, RESOURCE_X_TARGET_INSTALL_INFLIGHT, 1),
+				 RESOURCE_X_APPLY_APPLIED);
+	cluster_trace_tx_identity = false;
+	for (int i = 0; i < wait_trace_count; i++) {
+		const ClusterWaitTrace *row = &wait_trace_rows[i];
+
+		if (wait_trace_kinds[i] == CLWAIT_PCM_WAIT) {
+			UT_ASSERT_EQ(row->site, CLWAIT_SITE_PCM_INSTALL);
+			UT_ASSERT(row->continuation_known);
+			UT_ASSERT_EQ(row->requester, 2);
+			UT_ASSERT_EQ(row->request_seq, fixture.ref.acquisition_generation);
+			saw_install = true;
+		} else if (wait_trace_kinds[i] == CLWAIT_PCM_QUEUE) {
+			UT_ASSERT(row->request_known);
+			UT_ASSERT(!row->continuation_known);
+			UT_ASSERT_EQ(row->continuation_pending, 0);
+			UT_ASSERT_EQ(row->continuation_expected_x, 0);
+			UT_ASSERT_EQ(row->continuation_reservation, 0);
+			UT_ASSERT_EQ(row->continuation_claim_pending, 0);
+			UT_ASSERT_EQ(row->continuation_claim_reservation, 0);
+			UT_ASSERT_EQ(row->wait_head_change, 0);
+			UT_ASSERT_EQ(row->acquisition, 0);
+			if (row->queue_kind == 1) {
+				UT_ASSERT_EQ(row->requester, 1);
+				UT_ASSERT_EQ(row->request_seq, 41);
+				UT_ASSERT(row->caller_matches_head);
+				saw_canonical = true;
+			} else {
+				UT_ASSERT_EQ(row->queue_kind, 2);
+				UT_ASSERT_EQ(row->requester, 3);
+				UT_ASSERT_EQ(row->request_seq, 43);
+				saw_priority = true;
+			}
+		}
+	}
+	UT_ASSERT(saw_install && saw_canonical && saw_priority);
+	wait_trace_count = 0;
+}
+
 static DeliveryObserverFixture *delivery_release_on_enroll;
 
 static void
@@ -14792,6 +17478,25 @@ release_delivery_after_wait_enrollment(void)
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_delivery_complete_exact(
 					 &delivery_release_on_enroll->delivery, &delivery_release_on_enroll->installed),
 				 RESOURCE_X_APPLY_APPLIED);
+}
+
+UT_TEST(test_legacy_x_release_waits_for_original_delivery)
+{
+	DeliveryObserverFixture fixture;
+
+	setup_terminal_delivery_observer(&fixture);
+	/* The tag-only release is a local-master entry point. Install the
+	 * corresponding directory holder alongside the real delivery. */
+	fake_gcs_master_node = cluster_node_id;
+	cluster_pcm_lock_acquire(fixture.assertion.resource, PCM_LOCK_MODE_X);
+	delivery_release_on_enroll = &fixture;
+	fake_cv_prepare_hook = release_delivery_after_wait_enrollment;
+	cluster_pcm_lock_release(fixture.assertion.resource);
+	UT_ASSERT(fake_cv_prepare_hook == NULL);
+	UT_ASSERT_EQ(cluster_pcm_lock_query(fixture.assertion.resource), PCM_LOCK_MODE_N);
+	UT_ASSERT_EQ(fake_cv_prepare_count, fake_cv_cancel_count);
+	UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	delivery_release_on_enroll = NULL;
 }
 
 UT_TEST(test_resource_x_delivery_release_before_sleep_and_original_deadline)
@@ -15017,8 +17722,10 @@ UT_TEST(test_resource_x_late_delivery_requires_exact_normal_executor)
 		memcpy(header_before, &fake_pcm_header, sizeof(header_before));
 		memcpy(entries_before, &fake_pcm_entries, sizeof(entries_before));
 		for (transition = 0; transition < lengthof(transitions); transition++) {
-			UT_EXPECT_EREPORT(cluster_pcm_transition_apply(entry_ref.entry, transitions[transition],
-														   cluster_node_id));
+			/* The live delivery executor retains its target until its own completion. */
+			UT_ASSERT_EQ(cluster_pcm_transition_apply(entry_ref.entry, transitions[transition],
+													  cluster_node_id),
+						 RESOURCE_X_APPLY_LOCAL_WAIT);
 			UT_ASSERT_EQ(memcmp(entries_before, &fake_pcm_entries, sizeof(entries_before)), 0);
 			UT_ASSERT_EQ(memcmp(header_before, &fake_pcm_header, sizeof(header_before)), 0);
 		}
@@ -16219,6 +18926,7 @@ UT_TEST(test_resource_x_x_source_defers_self_master_grd_transition_to_ingress)
 
 /* The actual ingress and LMS pump share the real PCM owner here. Only the
  * BufferDesc boundary is made BUSY, then released, without a second packet. */
+static ClusterPcmOwnResult (*settlement_native_release)(const BufferTag *, uint64, bool *);
 static unsigned settlement_test_release_calls;
 static unsigned settlement_test_fences;
 
@@ -16227,6 +18935,8 @@ cluster_bufmgr_pcm_own_release_retained_fence_preserve_pi(const BufferTag *tag, 
 														  bool *complete)
 {
 	UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	if (settlement_native_release != NULL)
+		return settlement_native_release(tag, generation, complete);
 	UT_ASSERT_EQ(generation, 60);
 	UT_ASSERT_EQ(tag->blockNum, make_tag(194).blockNum);
 	settlement_test_release_calls++;
@@ -16245,6 +18955,14 @@ cluster_grd_outbound_enqueue_backend_msg(uint8 type, uint32 dest, const void *pa
 {
 	ResourceXDecodedFrame frame;
 	ResourceXWireReject reject;
+	if (type == RESOURCE_X_MSG_IMAGE_OR_GRANT) {
+		UT_ASSERT(cluster_resource_x_wire_decode(type, payload, length, &frame, &reject));
+		UT_ASSERT_EQ(frame.kind, RESOURCE_X_WIRE_PREASSERT_BOOTSTRAP);
+		UT_ASSERT_EQ(dest, frame.common.logical_assertion.requester_node);
+		bootstrap_last_ack = frame;
+		bootstrap_ack_count++;
+		return true;
+	}
 	UT_ASSERT_EQ(type, RESOURCE_X_MSG_BLOCKED_TO_N);
 	UT_ASSERT_EQ(dest, 0);
 	UT_ASSERT(cluster_resource_x_wire_decode(type, payload, length, &frame, &reject));
@@ -16259,7 +18977,15 @@ cluster_grd_outbound_enqueue_backend_msg(uint8 type, uint32 dest, const void *pa
 #define gcs_block_resource_x_source_settlement_failure_record(...) ((void)0)
 #define gcs_block_resource_x_fail_closed_current() (settlement_test_fences++)
 #define gcs_block_resource_x_diagnostic_should_log(...) false
+/* The legacy settlement fixture below only exercises an idle or settled X
+ * owner. Native control-S loan tests execute the physical release. */
+#define cluster_bufmgr_pcm_own_release_pi_carrier_rearm_exact(...)                                 \
+	(abort(), CLUSTER_PCM_OWN_INVALID)
+#define gcs_block_resource_x_control_s_release test_settlement_unexpected_s_release
 #include "test_cluster_pcm_settlement_ingress.inc"
+#undef gcs_block_resource_x_control_s_release
+#undef cluster_bufmgr_pcm_own_release_pi_carrier_rearm_exact
+
 #undef gcs_block_resource_x_source_settlement_failure_record
 #undef gcs_block_resource_x_fail_closed_current
 #undef gcs_block_resource_x_diagnostic_should_log
@@ -16593,12 +19319,26 @@ check_resource_x_source_settlement_drains_only_the_exact_retained_pair(bool dele
 		UT_ASSERT(settlement_test_release_calls > before);
 		UT_ASSERT_EQ(settlement_test_acks, 0);
 		UT_ASSERT_EQ(settlement_test_staged_ack.state, RESOURCE_X_INTENT_SLOT_STAGED);
+		/* A legacy settlement retains a short proof in the original physical
+		 * ACK slot.  Only its callback discharges that transport dependency. */
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_predecessor_wait_exact(
+						 &tag, 0, settlement.common.master_session_incarnation,
+						 settlement.common.resource_formation, 0, fake_pcm_clock_us + 5000, 1000),
+					 RESOURCE_X_APPLY_APPLIED);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_predecessor_wait_exact(
+						 &tag, 0, settlement.common.master_session_incarnation + 1,
+						 settlement.common.resource_formation, 0, fake_pcm_clock_us + 5000, 1000),
+					 RESOURCE_X_APPLY_STALE);
 		UT_ASSERT_EQ(gcs_block_resource_x_source_settlement_ingress(&env, &settlement, 61),
 					 RESOURCE_X_APPLY_DUPLICATE);
 		UT_ASSERT_EQ(settlement_test_fences, 0);
 		UT_ASSERT(cluster_pcm_lock_resource_x_outbound_transport_complete_exact(
 			&settlement_test_staged_ack, true, fake_pcm_clock_us));
 		settlement_test_acks++;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_predecessor_wait_exact(
+						 &tag, 0, settlement.common.master_session_incarnation,
+						 settlement.common.resource_formation, 0, fake_pcm_clock_us + 5000, 1000),
+					 RESOURCE_X_APPLY_DUPLICATE);
 		settlement_test_wb = false;
 		UT_ASSERT_EQ(settlement_test_acks, 1);
 		UT_ASSERT_EQ(settlement_test_fences, 0);
@@ -16727,12 +19467,12 @@ UT_TEST(test_resource_x_source_settlement_debt_participates_in_same_token_r8_r10
 	UT_ASSERT_NOT_NULL(clean);
 	UT_ASSERT_NOT_NULL(clean_end);
 	UT_ASSERT(strstr(proof, "pcm_resource_x_source_settlement_debt_decode_locked(") < proof_end);
-	UT_ASSERT(strstr(proof, "RESOURCE_X_SOURCE_SETTLEMENT_PENDING") < proof_end);
+	UT_ASSERT(strstr(proof, "pcm_resource_x_source_settlement_live(state)") < proof_end);
 	UT_ASSERT(strstr(proof, "RESOURCE_X_SOURCE_SETTLEMENT_ACKED") < proof_end);
 	UT_ASSERT(strstr(sweep, "pcm_resource_x_source_settlement_debt_decode_locked(") < sweep_end);
 	UT_ASSERT(strstr(sweep, "memset(&master_state->source_settlement") < sweep_end);
 	UT_ASSERT(strstr(clean, "pcm_resource_x_source_settlement_debt_decode_locked(") < clean_end);
-	UT_ASSERT(strstr(clean, "RESOURCE_X_SOURCE_SETTLEMENT_PENDING") < clean_end);
+	UT_ASSERT(strstr(clean, "pcm_resource_x_source_settlement_live(state)") < clean_end);
 	UT_ASSERT(strstr(clean, "RESOURCE_X_SOURCE_SETTLEMENT_ACKED") < clean_end);
 	free(source);
 }
@@ -16968,6 +19708,7 @@ static ResourceXDecodedFrame prepared_finish_block;
 static ResourceXDecodedFrame prepared_finish_image;
 static ResourceXLocalOwnerHandle prepared_finish_owner;
 static ClusterPcmOwnSnapshot prepared_finish_revoking;
+static bool prepared_finish_before_pair;
 
 static void
 check_resource_x_prepared_retain_episode_mode(uint64 old_generation, int old_requester,
@@ -17111,6 +19852,11 @@ check_resource_x_prepared_retain_episode_mode(uint64 old_generation, int old_req
 				 RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT(cluster_pcm_lock_resource_x_terminal_x_revoke_revalidate_held_exact(
 		&block, 0, 77, 91, &owner, &lineage));
+	if (prepared_finish_before_pair) {
+		prepared_finish_block = block;
+		prepared_finish_owner = owner;
+		return;
+	}
 
 	make_resource_x_remote_join_pair(tag, 2, &grant, &image);
 	retarget_resource_x_remote_join_pair(&grant, &image, source_base + 2, UINT64_C(42));
@@ -17206,6 +19952,261 @@ UT_TEST(test_resource_x_retained_source_replay_outlives_handoff_age)
 				 RESOURCE_X_APPLY_APPLIED);
 }
 
+UT_TEST(test_resource_x_corrupt_probe_waits_for_new_wake_or_release)
+{
+	ResourceXIntentSlot slot;
+	ResourceXAcquisitionRef delivery;
+	ResourceXSourceDrainWork saved, work;
+	ResourceXIntentProbeResult result = RESOURCE_X_INTENT_PROBE_IDLE;
+	ResourceXDecodedFrame assertion;
+	ResourceXMasterSnapshot snapshot;
+	ResourceXDurableProof durable = { 0 };
+	struct StopPcmEntryLayout *entry;
+	uint8 payload[RESOURCE_X_IMAGE_V2_BYTES];
+	uint32 examined;
+
+	prepared_finish_before_pair = true;
+	check_resource_x_prepared_retain_episode_mode(0, 2, true, false);
+	prepared_finish_before_pair = false;
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_terminal_x_revoke_yield_exact(&prepared_finish_owner, 131),
+		RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_source_drain_defer_exact(&prepared_finish_block, 0, 77, 51),
+		RESOURCE_X_APPLY_APPLIED);
+	entry = hash_search((HTAB *)&fake_pcm_htab_token,
+						&prepared_finish_block.common.logical_assertion.resource, HASH_FIND, NULL);
+	UT_ASSERT_NOT_NULL(entry);
+	if (entry == NULL)
+		return;
+	saved = entry->resource_x_source_drain;
+	entry->resource_x_source_drain.attempt_generation = UINT64_MAX - 1;
+#define PROBE_CORRUPT_WORK()                                                                       \
+	cluster_pcm_lock_resource_x_outbound_work_probe_exact(1, &slot, payload, sizeof(payload),      \
+														  &examined, &delivery)
+	for (int i = 0; i < 32 && result != RESOURCE_X_INTENT_PROBE_CORRUPT; i++)
+		result = PROBE_CORRUPT_WORK();
+	UT_ASSERT_EQ(result, RESOURCE_X_INTENT_PROBE_CORRUPT);
+	for (int i = 0; i < 2; i++) {
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_outbound_wait_timeout(1000L), 100L);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_outbound_wait_timeout(17L), 17L);
+		UT_ASSERT_EQ(PROBE_CORRUPT_WORK(), RESOURCE_X_INTENT_PROBE_CORRUPT);
+		UT_ASSERT_EQ(entry->resource_x_source_drain.r4_record_generation,
+					 saved.r4_record_generation);
+		UT_ASSERT_EQ(entry->resource_x_source_drain_release_generation, UINT64_MAX);
+	}
+	/* A separate master's grant arms a fresh immediate wake on this node. */
+	cluster_node_id = 0;
+	assertion = make_resource_x_master_frame(RESOURCE_X_WIRE_ASSERT_X, make_tag(1760), 2, 2);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_exact(&assertion, 2, &snapshot),
+				 RESOURCE_X_APPLY_APPLIED);
+	durable.assertion = assertion.common.logical_assertion;
+	durable.base_authority_generation = 1;
+	durable.resource_formation = 17;
+	durable.master_session_incarnation = 31;
+	durable.assertion_sequence = durable.requester_target_generation = 41;
+	durable.page_scn_lsn = 82;
+	durable.page_checksum = UINT32_C(0x12345678);
+	durable.source_proof_crc32c = UINT32_C(0x87654321);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_durable_proof_exact(&durable, &snapshot),
+				 RESOURCE_X_APPLY_APPLIED);
+	cluster_node_id = 1;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_outbound_wait_timeout(1000L), 0);
+	UT_ASSERT_EQ(PROBE_CORRUPT_WORK(), RESOURCE_X_INTENT_PROBE_CORRUPT);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_outbound_wait_timeout(1000L), 100L);
+	/* A release during a rejected probe must not be acknowledged by that probe. */
+	object_entry_lock_hook = cluster_pcm_lock_resource_x_source_drain_content_released;
+	UT_ASSERT_EQ(PROBE_CORRUPT_WORK(), RESOURCE_X_INTENT_PROBE_CORRUPT);
+	UT_ASSERT(object_entry_lock_hook == NULL);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_outbound_wait_timeout(1000L), 0);
+	UT_ASSERT_EQ(PROBE_CORRUPT_WORK(), RESOURCE_X_INTENT_PROBE_CORRUPT);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_outbound_wait_timeout(1000L), 100L);
+
+	/* The very next budget-one call reaches the original owner and obligation. */
+	entry->resource_x_source_drain.attempt_generation = saved.attempt_generation;
+	UT_ASSERT_EQ(PROBE_CORRUPT_WORK(), RESOURCE_X_INTENT_PROBE_SOURCE_DRAIN);
+	memcpy(&work, payload, sizeof(work));
+	UT_ASSERT_EQ(work.r4_record_generation, saved.r4_record_generation);
+	UT_ASSERT_EQ(work.attempt_generation, saved.attempt_generation + 1);
+	UT_ASSERT(resource_x_assertion_equal(&work.request.logical_assertion,
+										 &saved.request.logical_assertion));
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_outbound_wait_timeout(1000L), 0);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_source_drain_complete_exact(&work, RESOURCE_X_APPLY_APPLIED),
+		RESOURCE_X_APPLY_APPLIED);
+	for (int i = 0; i < 32 && result != RESOURCE_X_INTENT_PROBE_COMPLETE; i++)
+		result = PROBE_CORRUPT_WORK();
+	UT_ASSERT_EQ(result, RESOURCE_X_INTENT_PROBE_COMPLETE);
+#undef PROBE_CORRUPT_WORK
+}
+
+UT_TEST(test_resource_x_content_release_requeues_exact_source_without_new_frame)
+{
+	ResourceXSourceDrainWork work;
+	ResourceXIntentSlot slot;
+	ResourceXAcquisitionRef delivery;
+	uint8 payload[RESOURCE_X_IMAGE_V2_BYTES];
+	uint32 examined;
+	bool found;
+	PGPROC proc = { 0 };
+	PROC_HDR proc_header = { 0 };
+	PGPROC *saved_proc = MyProc;
+	PROC_HDR *saved_global = ProcGlobal;
+	BackendType saved_backend = MyBackendType;
+
+	prepared_finish_before_pair = true;
+	check_resource_x_prepared_retain_episode_mode(0, 2, true, false);
+	prepared_finish_before_pair = false;
+	proc_header.allProcs = &proc;
+	proc_header.allProcCount = 1;
+	MyProc = &proc;
+	ProcGlobal = &proc_header;
+	MyBackendType = B_LMS;
+	source_drain_latch_wakes = 0;
+	source_drain_woken_latch = NULL;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_terminal_x_revoke_yield_exact(&prepared_finish_owner,
+																		   UINT64_C(131)),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_source_drain_defer_exact(&prepared_finish_block, 0, 77, 0),
+		RESOURCE_X_APPLY_INVALID);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_source_drain_defer_exact(&prepared_finish_block, 0, 78, 51),
+		RESOURCE_X_APPLY_STALE);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_source_drain_defer_exact(&prepared_finish_block, 0, 77, 51),
+		RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_source_drain_defer_exact(&prepared_finish_block, 0, 77, 52),
+		RESOURCE_X_APPLY_STALE);
+	for (int pass = 0; pass < 3; pass++) {
+		found = false;
+		/* BUSY work is discoverable once initially and once per subsequent
+		 * content-release event, without a new type-17/requester packet. */
+		for (int calls = 0; calls < 64; calls++) {
+			ResourceXIntentProbeResult probe
+				= cluster_pcm_lock_resource_x_outbound_work_probe_exact(
+					1, &slot, payload, sizeof(payload), &examined, &delivery);
+			UT_ASSERT(probe != RESOURCE_X_INTENT_PROBE_CORRUPT);
+			if (probe == RESOURCE_X_INTENT_PROBE_SOURCE_DRAIN) {
+				memcpy(&work, payload, sizeof(work));
+				UT_ASSERT_EQ(work.master_node, 0);
+				UT_ASSERT_EQ(work.r4_record_generation, UINT64_C(77));
+				UT_ASSERT_EQ(work.authenticated_connection_generation, UINT32_C(51));
+				UT_ASSERT(
+					resource_x_assertion_equal(&work.request.logical_assertion,
+											   &prepared_finish_block.common.logical_assertion));
+				UT_ASSERT_EQ(work.request.assertion_sequence, UINT64_C(42));
+				found = true;
+				break;
+			}
+			if (probe == RESOURCE_X_INTENT_PROBE_COMPLETE
+				&& cluster_pcm_lock_resource_x_outbound_wait_timeout(1000L) == 0)
+				continue;
+			if (probe == RESOURCE_X_INTENT_PROBE_COMPLETE || probe == RESOURCE_X_INTENT_PROBE_IDLE)
+				break;
+		}
+		UT_ASSERT(found);
+		{
+			ResourceXSourceDrainWork stale = work;
+			ResourceXTerminalXLineage lineage;
+			ResourceXLocalOwnerHandle retry;
+
+			stale.attempt_generation++;
+			UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_drain_complete_exact(
+							 &stale, RESOURCE_X_APPLY_APPLIED),
+						 RESOURCE_X_APPLY_STALE);
+			/* Exercise the real HANDOFF consumption, not just a synthetic
+			 * complete(BUSY): source claim must retain the parked request. */
+			UT_ASSERT_EQ(cluster_pcm_lock_resource_x_terminal_x_revoke_claim_exact(
+							 &prepared_finish_block, 0, 77, 91, 12, 9, UINT64_C(132) + pass * 2,
+							 &lineage, &retry),
+						 RESOURCE_X_APPLY_APPLIED);
+			if (pass == 1)
+				cluster_pcm_lock_resource_x_source_drain_content_released();
+			UT_ASSERT_EQ(cluster_pcm_lock_resource_x_terminal_x_revoke_yield_exact(
+							 &retry, UINT64_C(133) + pass * 2),
+						 RESOURCE_X_APPLY_APPLIED);
+		}
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_drain_complete_exact(
+						 &work, RESOURCE_X_APPLY_BAD_STATE),
+					 RESOURCE_X_APPLY_APPLIED);
+		found = false;
+		for (int calls = 0; calls < 64; calls++) {
+			ResourceXIntentProbeResult probe
+				= cluster_pcm_lock_resource_x_outbound_work_probe_exact(
+					1, &slot, payload, sizeof(payload), &examined, &delivery);
+			if (probe == RESOURCE_X_INTENT_PROBE_SOURCE_DRAIN) {
+				UT_ASSERT(!found && pass == 1);
+				memcpy(&work, payload, sizeof(work));
+				UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_drain_complete_exact(
+								 &work, RESOURCE_X_APPLY_BAD_STATE),
+							 RESOURCE_X_APPLY_APPLIED);
+				found = true;
+			}
+			if (probe == RESOURCE_X_INTENT_PROBE_COMPLETE
+				&& cluster_pcm_lock_resource_x_outbound_wait_timeout(1000L) == 0)
+				continue;
+			if (probe == RESOURCE_X_INTENT_PROBE_COMPLETE || probe == RESOURCE_X_INTENT_PROBE_IDLE)
+				break;
+		}
+		/* Only the release during an attempt permits another call. No
+		 * notification is lost between a failed drain and its BUSY return. */
+		UT_ASSERT_EQ(found, pass == 1);
+		cluster_pcm_lock_resource_x_source_drain_content_released();
+	}
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_source_drain_complete_exact(&work, RESOURCE_X_APPLY_APPLIED),
+		RESOURCE_X_APPLY_APPLIED);
+	cluster_pcm_lock_resource_x_source_drain_content_released();
+	found = false;
+	for (int calls = 0; calls < 64; calls++) {
+		ResourceXIntentProbeResult probe = cluster_pcm_lock_resource_x_outbound_work_probe_exact(
+			1, &slot, payload, sizeof(payload), &examined, &delivery);
+		found |= probe == RESOURCE_X_INTENT_PROBE_SOURCE_DRAIN;
+		if (probe == RESOURCE_X_INTENT_PROBE_COMPLETE || probe == RESOURCE_X_INTENT_PROBE_IDLE)
+			break;
+	}
+	UT_ASSERT(!found);
+	UT_ASSERT_EQ(source_drain_latch_wakes, 4);
+	UT_ASSERT(source_drain_woken_latch == &proc.procLatch);
+	MyProc = saved_proc;
+	ProcGlobal = saved_global;
+	MyBackendType = saved_backend;
+}
+
+UT_TEST(test_resource_x_parked_source_retires_with_exact_owner)
+{
+	ResourceXTerminalXLineage lineage;
+	ResourceXLocalOwnerHandle owner;
+	ResourceXIntentSlot slot;
+	ResourceXAcquisitionRef delivery;
+	uint8 payload[RESOURCE_X_IMAGE_V2_BYTES];
+	uint32 examined;
+
+	prepared_finish_before_pair = true;
+	check_resource_x_prepared_retain_episode_mode(0, 2, true, false);
+	prepared_finish_before_pair = false;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_terminal_x_revoke_yield_exact(&prepared_finish_owner,
+																		   UINT64_C(131)),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_source_drain_defer_exact(&prepared_finish_block, 0, 77, 51),
+		RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_terminal_x_revoke_claim_exact(
+					 &prepared_finish_block, 0, 77, 91, 12, 9, UINT64_C(132), &lineage, &owner),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_terminal_x_revoke_release_exact(&owner),
+				 RESOURCE_X_APPLY_APPLIED);
+	for (int calls = 0; calls < 64; calls++) {
+		ResourceXIntentProbeResult probe = cluster_pcm_lock_resource_x_outbound_work_probe_exact(
+			1, &slot, payload, sizeof(payload), &examined, &delivery);
+		UT_ASSERT(probe != RESOURCE_X_INTENT_PROBE_SOURCE_DRAIN);
+		if (probe == RESOURCE_X_INTENT_PROBE_COMPLETE || probe == RESOURCE_X_INTENT_PROBE_IDLE)
+			break;
+	}
+}
+
 UT_TEST(test_resource_x_deferred_source_pin_claim_is_exact_and_single_owner)
 {
 	ResourceXSourceFinishClaim claim;
@@ -17217,6 +20218,11 @@ UT_TEST(test_resource_x_deferred_source_pin_claim_is_exact_and_single_owner)
 	ResourceXDecodedFrame retained;
 	ResourceXTerminalXLineage lineage;
 	int cycle;
+	PGPROC proc = { 0 };
+	PGPROC *saved_proc = MyProc;
+	bool saved_trace = cluster_trace_tx_identity;
+	ClusterWaitGraphPcmSnapshot *cut = calloc(1, sizeof(*cut));
+	UT_ASSERT(cut != NULL);
 
 	check_resource_x_prepared_retain_episode_mode(0, 2, true, false);
 	owner = prepared_finish_owner;
@@ -17308,8 +20314,17 @@ UT_TEST(test_resource_x_deferred_source_pin_claim_is_exact_and_single_owner)
 		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_finish_claim_exact(&successor, 20, &claim),
 					 RESOURCE_X_APPLY_STALE);
 		successor.formation--;
+		proc.pgprocno = 20;
+		proc.pid = MyProcPid;
+		proc.cluster_grd_generation = 71 + cycle;
+		MyProc = &proc;
+		cluster_trace_tx_identity = true;
 		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_source_finish_claim_exact(&successor, 20, &claim),
 					 RESOURCE_X_APPLY_APPLIED);
+		cluster_pcm_wait_graph_snapshot(&successor.assertion.resource, cut);
+		UT_ASSERT_EQ(cut->local_owner.claim.pid, MyProcPid);
+		UT_ASSERT_EQ(cut->local_owner.claim.proc_generation, 71 + cycle);
+		UT_ASSERT_EQ(cut->local_owner.claim.owner_generation, claim.owner.owner_generation);
 		UT_ASSERT_EQ(claim.buffer_id, 1);
 		UT_ASSERT_EQ(claim.master_node, 0);
 		UT_ASSERT_EQ(claim.owner.owner_generation, owner.owner_generation + 1);
@@ -17322,12 +20337,18 @@ UT_TEST(test_resource_x_deferred_source_pin_claim_is_exact_and_single_owner)
 			cluster_pcm_lock_resource_x_source_finish_claim_exact(&successor, 21, &duplicate),
 			RESOURCE_X_APPLY_BAD_STATE);
 		UT_ASSERT_EQ(duplicate.buffer_id, -1);
+		cluster_pcm_wait_graph_snapshot(&successor.assertion.resource, cut);
+		UT_ASSERT_EQ(cut->local_owner.claim.proc_generation, 71 + cycle);
+		UT_ASSERT_EQ(cut->local_owner.claim.owner_generation, claim.owner.owner_generation);
 		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_terminal_x_revoke_release_exact(&owner),
 					 RESOURCE_X_APPLY_STALE);
 		owner = claim.owner;
 	}
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_terminal_x_revoke_release_exact(&owner),
 				 RESOURCE_X_APPLY_APPLIED);
+	MyProc = saved_proc;
+	cluster_trace_tx_identity = saved_trace;
+	free(cut);
 }
 
 UT_TEST(test_resource_x_source_replay_observes_concurrent_finish_publication)
@@ -17483,6 +20504,7 @@ check_resource_x_self_master_source_episode(bool with_history, ForkNumber fork,
 											uint64 holder_generation, int next_requester)
 {
 	BufferTag tag = make_tag(177);
+	bool retain = (fork == MAIN_FORKNUM || fork == VISIBILITYMAP_FORKNUM);
 	PcmAuthoritySnapshot authority;
 	ResourceXAcquisitionRef expected_ref;
 	ResourceXAcquisitionRef terminal_ref;
@@ -17529,15 +20551,15 @@ check_resource_x_self_master_source_episode(bool with_history, ForkNumber fork,
 		 * reconstruction. The new current acquisition below is a real FSM. */
 		request = make_resource_x_bootstrap_request_values(tag, 3, 17, 31, 41, 51);
 		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 3, 61, 77, 31,
-																		 71, &previous_assert),
+																		 71, 31, &previous_assert),
 					 RESOURCE_X_APPLY_APPLIED);
 		previous_assert.kind = RESOURCE_X_WIRE_ASSERT_X;
 		previous_assert.common.sender_connection_generation = 51;
 		previous_assert.common.authority_generation
 			= previous_assert.common.base_authority_generation;
 		previous_assert.common.outcome = RESOURCE_X_OUTCOME_NONE;
-		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_bootstrapped_exact(&previous_assert, 3, 61,
-																		   77, 31, 71, &snapshot),
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_bootstrapped_exact(
+						 &previous_assert, 3, 61, 77, 31, 71, 31, &snapshot),
 					 RESOURCE_X_APPLY_APPLIED);
 		UT_ASSERT_EQ(snapshot.phase, RESOURCE_X_MASTER_WAIT_BLOCKERS);
 		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_block_intent_snapshot_exact(
@@ -17644,7 +20666,7 @@ check_resource_x_self_master_source_episode(bool with_history, ForkNumber fork,
 			5, false, 0, &request, &terminal_ref);
 	UT_ASSERT_EQ(action, RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST);
 	UT_ASSERT_EQ(
-		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 0, 61, 77, 31, 71, &ack),
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 0, 61, 77, 31, 71, 31, &ack),
 		RESOURCE_X_APPLY_APPLIED);
 	if (with_history) {
 		UT_ASSERT_EQ(ack.kind, RESOURCE_X_WIRE_ASSERT_X);
@@ -17657,7 +20679,7 @@ check_resource_x_self_master_source_episode(bool with_history, ForkNumber fork,
 			&ack, 0, 61, 77, UINT64_C(110), &assert_frame);
 		UT_ASSERT_EQ(action, RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_ASSERT);
 		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_bootstrapped_exact(&assert_frame, 0, 61, 77,
-																		   31, 71, &snapshot),
+																		   31, 71, 31, &snapshot),
 					 RESOURCE_X_APPLY_APPLIED);
 	}
 	if (ut_current_failed)
@@ -17832,8 +20854,11 @@ check_resource_x_self_master_source_episode(bool with_history, ForkNumber fork,
 	revoking.flags = PCM_OWN_FLAG_REVOKING;
 	revoking.pcm_state = (uint8)PCM_STATE_X;
 
-	/* The local GRD is the authority for a self-master DROP.  The remote-only
-	 * prepared-X provenance class must not veto this exact existing path. */
+	/* The local GRD supplies the authority for both self-master finish modes. */
+	if (fork == VISIBILITYMAP_FORKNUM)
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_block_to_n_drop_x_source_exact(
+						 &block, 0, &status, &image, &revoking, &owner, NULL),
+					 RESOURCE_X_APPLY_STALE);
 	if (with_history && holder_generation <= 60) {
 		ResourceXLocalOwnerHandle stale_owner = owner;
 		ClusterPcmOwnSnapshot stale_revoking = revoking;
@@ -17843,7 +20868,7 @@ check_resource_x_self_master_source_episode(bool with_history, ForkNumber fork,
 			RESOURCE_X_APPLY_STALE);
 		stale_owner.owner_procno++;
 		stale_revoking.reservation_token++;
-		if (fork == MAIN_FORKNUM) {
+		if (retain) {
 			UT_ASSERT_EQ(cluster_pcm_lock_resource_x_block_to_n_prepared_x_source_exact(
 							 &block, 0, &status, &image, &revoking, &stale_owner, NULL),
 						 RESOURCE_X_APPLY_STALE);
@@ -17859,7 +20884,7 @@ check_resource_x_self_master_source_episode(bool with_history, ForkNumber fork,
 						 RESOURCE_X_APPLY_STALE);
 		}
 	}
-	if (fork == MAIN_FORKNUM)
+	if (retain)
 		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_block_to_n_prepared_x_source_exact(
 						 &block, 0, &status, &image, &revoking, &owner, NULL),
 					 RESOURCE_X_APPLY_APPLIED);
@@ -17918,14 +20943,14 @@ UT_TEST(test_resource_x_target_waits_for_retained_pi_rebuild)
 	assertion = make_resource_x_master_frame(RESOURCE_X_WIRE_ASSERT_X, tag, 2, 2);
 	pi_service_blocked = true;
 	UT_ASSERT_EQ(
-		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 2, 61, 77, 31, 71, &ack),
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 2, 61, 77, 31, 71, 31, &ack),
 		RESOURCE_X_APPLY_RECOVERY_BLOCKED);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_exact(&assertion, 2, &snapshot),
 				 RESOURCE_X_APPLY_RECOVERY_BLOCKED);
 	UT_ASSERT_EQ(fake_pcm_entry_count, 0);
 	pi_service_blocked = false;
 	UT_ASSERT_EQ(
-		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 2, 61, 77, 31, 71, &ack),
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 2, 61, 77, 31, 71, 31, &ack),
 		RESOURCE_X_APPLY_APPLIED);
 }
 
@@ -18685,7 +21710,10 @@ UT_TEST(test_resource_x_intent_retains_logical_owner_across_physical_scarcity)
 
 UT_TEST(test_resource_x_intent_sparse_probe_rediscovers_exact_rearm)
 {
-	BufferTag tag = make_tag(154);
+	BufferTag tag;
+	PcmEntryRef ref;
+	PcmEntryAcquireResult acquired;
+	uint32 slot_index = UINT32_MAX;
 	ResourceXDecodedFrame assertion;
 	ResourceXDecodedFrame decoded;
 	ResourceXDurableProof durable;
@@ -18698,7 +21726,16 @@ UT_TEST(test_resource_x_intent_sparse_probe_rediscovers_exact_rearm)
 	uint32 examined = 0;
 	int calls;
 
-	reset_fake_pcm_runtime(4);
+	/* Select the actual first registry slot, so the rearm lands behind the cursor. */
+	for (int choice = 0; choice < 32 && slot_index != 0; choice++) {
+		reset_fake_pcm_runtime(4);
+		tag = make_tag(154 + choice);
+		UT_ASSERT(pcm_entry_ref_acquire(&tag, true, &ref, &acquired));
+		slot_index = ref.registry_slot;
+		pcm_entry_ref_release(&ref);
+	}
+	UT_ASSERT_EQ(slot_index, 0);
+	fake_pcm_clock_us = 200;
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
 				 RESOURCE_X_APPLY_APPLIED);
 	assertion = make_resource_x_master_frame(RESOURCE_X_WIRE_ASSERT_X, tag, 2, 2);
@@ -18736,6 +21773,11 @@ UT_TEST(test_resource_x_intent_sparse_probe_rediscovers_exact_rearm)
 	staged_intent = intent;
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_grant_intent_stage_exact(&staged_intent, 201),
 				 RESOURCE_X_INTENT_STAGED);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_outbound_intent_probe_exact(
+					 1, &intent, payload, sizeof(payload), &examined),
+				 RESOURCE_X_INTENT_PROBE_MORE);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_grant_intent_hard_rearm_exact(&staged_intent, 202),
+				 RESOURCE_X_INTENT_HARD_REARMED);
 	for (calls = 0; calls < 8; calls++) {
 		probe_result = cluster_pcm_lock_resource_x_outbound_intent_probe_exact(
 			1, &intent, payload, sizeof(payload), &examined);
@@ -18746,8 +21788,22 @@ UT_TEST(test_resource_x_intent_sparse_probe_rediscovers_exact_rearm)
 	}
 	UT_ASSERT_EQ(probe_result, RESOURCE_X_INTENT_PROBE_COMPLETE);
 
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_grant_intent_hard_rearm_exact(&staged_intent, 202),
-				 RESOURCE_X_INTENT_HARD_REARMED);
+	/* The scan that just completed started before the new wake. */
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_outbound_wait_timeout(100L), 0);
+	/* At age 1 us the same real owner is retained quietly for a later retry. */
+	fake_pcm_clock_us = 203;
+	for (calls = 0; calls < 8; calls++) {
+		probe_result = cluster_pcm_lock_resource_x_outbound_intent_probe_exact(
+			1, &intent, payload, sizeof(payload), &examined);
+		if (probe_result == RESOURCE_X_INTENT_PROBE_COMPLETE)
+			break;
+		UT_ASSERT_EQ(probe_result, RESOURCE_X_INTENT_PROBE_MORE);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_outbound_wait_timeout(100L), 0);
+	}
+	UT_ASSERT_EQ(probe_result, RESOURCE_X_INTENT_PROBE_COMPLETE);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_outbound_wait_timeout(100L), 100L);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_outbound_wait_timeout(1000L), 500L);
+	fake_pcm_clock_us = 500202;
 	for (calls = 0; calls < 8; calls++) {
 		probe_result = cluster_pcm_lock_resource_x_outbound_intent_probe_exact(
 			1, &intent, payload, sizeof(payload), &examined);
@@ -18953,7 +22009,7 @@ UT_TEST(test_resource_x_duplicate_assert_redrives_completed_grant_delivery)
 				 RESOURCE_X_APPLY_APPLIED);
 	request = make_resource_x_bootstrap_request_values(tag, 2, 17, 31, 41, 51);
 	UT_ASSERT_EQ(
-		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 2, 61, 77, 31, 71, &ack),
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 2, 61, 77, 31, 71, 31, &ack),
 		RESOURCE_X_APPLY_APPLIED);
 	assertion = ack;
 	assertion.kind = RESOURCE_X_WIRE_ASSERT_X;
@@ -18961,7 +22017,7 @@ UT_TEST(test_resource_x_duplicate_assert_redrives_completed_grant_delivery)
 	assertion.common.authority_generation = assertion.common.base_authority_generation;
 	assertion.common.outcome = RESOURCE_X_OUTCOME_NONE;
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_bootstrapped_exact(&assertion, 2, 61, 77, 31,
-																	   71, &snapshot),
+																	   71, 31, &snapshot),
 				 RESOURCE_X_APPLY_APPLIED);
 
 	memset(&durable, 0, sizeof(durable));
@@ -18988,7 +22044,7 @@ UT_TEST(test_resource_x_duplicate_assert_redrives_completed_grant_delivery)
 	 * replay must reconstruct the same frozen grant from the canonical
 	 * GRANT_COMMITTED request, without changing authority or attempt. */
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_bootstrapped_exact(&assertion, 2, 61, 77, 31,
-																	   71, &snapshot),
+																	   71, 31, &snapshot),
 				 RESOURCE_X_APPLY_DUPLICATE);
 	UT_ASSERT_EQ(snapshot.phase, RESOURCE_X_MASTER_GRANT_COMMITTED);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_grant_intent_snapshot_exact(
@@ -19267,7 +22323,12 @@ UT_TEST(test_pcm_b_local_master_remote_x_holder_fail_closed)
 	/* node 1 (local master) wants X with hold-until-revoked on → fail-closed. */
 	cluster_node_id = 1;
 	cluster_gcs_block_local_cache = true;
+	fixture_compat_wall_clock = 100000;
 	UT_EXPECT_EREPORT(cluster_pcm_lock_acquire(tag, PCM_LOCK_MODE_X));
+	UT_ASSERT_EQ(fixture_compat_wall_clock,
+				 TimestampTzPlusMilliseconds(100000, cluster_gcs_reply_timeout_ms));
+	UT_ASSERT_EQ(cluster_pcm_master_holder_node_by_tag(tag), 2);
+	fixture_compat_wall_clock = 0;
 	cluster_gcs_block_local_cache = save;
 
 	/* The holder is untouched — no illegal transition applied on the fail-closed
@@ -19906,9 +22967,9 @@ UT_TEST(test_dead_space_reservation_holder_cannot_become_cold_n)
 	request = make_resource_x_bootstrap_request(tag, 1);
 	request.common.flags = UINT8_C(0x08);
 	request.common.semantic_crc32c = 0;
-	UT_ASSERT_EQ(
-		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 1, 61, 77, 31, 71, &reply),
-		RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 1, 61, 77, 31, 71,
+																	 31, &reply),
+				 RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT_EQ(reply.kind, RESOURCE_X_WIRE_ASSERT_X);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_master_snapshot_exact(
 					 &request.common.logical_assertion, &snapshot),
@@ -19975,6 +23036,268 @@ UT_TEST(test_pcm_dead_node_cleanup_drops_holder_records)
 	UT_ASSERT_EQ(cluster_pcm_lock_clear_pending_x_if(stag, 2), true);
 	UT_ASSERT_EQ(cluster_pcm_lock_query_pending_x_requester(stag), -1);
 	UT_ASSERT_EQ(cluster_pcm_lock_clear_pending_x_if(stag, 2), false);
+}
+
+UT_TEST(test_pcm_wait_graph_copy_is_owned_and_busy_never_waits)
+{
+	BufferTag tag = make_tag(1097), absent = make_tag(1098);
+	ClusterWaitGraphPcmSnapshot *snapshot = calloc(1, sizeof(*snapshot));
+	uint64 transitions;
+	UT_ASSERT(snapshot != NULL);
+	reset_fake_pcm_runtime(4);
+	cluster_node_id = 1;
+	cluster_pcm_lock_acquire(tag, PCM_LOCK_MODE_S);
+	cluster_node_id = 2;
+	cluster_pcm_lock_acquire(tag, PCM_LOCK_MODE_S);
+	cluster_pcm_lock_set_pending_x(tag, 3, 0x1234);
+	transitions = cluster_pcm_get_trans_n_to_s_count();
+	cluster_pcm_wait_graph_snapshot(&tag, snapshot);
+	UT_ASSERT_EQ(snapshot->status, CLWG_OBSERVED);
+	UT_ASSERT(snapshot->view.tag_known && snapshot->view.entry_known);
+	UT_ASSERT_EQ(snapshot->view.s_holders, (1U << 1) | (1U << 2));
+	UT_ASSERT_EQ(snapshot->view.pending_requester, 3);
+	UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	for (int fail_at = 1; fail_at <= 2; fail_at++) {
+		wait_graph_conditional_fail_at = fail_at;
+		cluster_pcm_wait_graph_snapshot(&tag, snapshot);
+		UT_ASSERT_EQ(snapshot->status, CLWG_BUSY);
+		UT_ASSERT_EQ(snapshot->nqueued, 0);
+		UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	}
+	cluster_pcm_wait_graph_snapshot(&absent, snapshot);
+	UT_ASSERT_EQ(snapshot->status, CLWG_ABSENT);
+	cluster_pcm_wait_graph_snapshot(NULL, snapshot);
+	UT_ASSERT_EQ(snapshot->status, CLWG_INVALID);
+	UT_ASSERT_EQ(cluster_pcm_get_trans_n_to_s_count(), transitions);
+	free(snapshot);
+}
+
+UT_TEST(test_pcm_wait_graph_retained_block_is_owned_after_slot_retirement)
+{
+	BufferTag tag = make_tag(1099);
+	ResourceXDecodedFrame assertion;
+	ResourceXMasterSnapshot master;
+	ResourceXIntentSlot intent;
+	uint8 payload[RESOURCE_X_PROOF_V1_BYTES];
+	ClusterWaitGraphPcmSnapshot *cut = calloc(1, sizeof(*cut));
+	ClusterWaitGraphPcmBlock saved, malformed;
+	UT_ASSERT(cut != NULL);
+	reset_fake_pcm_runtime(4);
+	cluster_node_id = 0;
+	cluster_pcm_lock_acquire(tag, PCM_LOCK_MODE_X);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+				 RESOURCE_X_APPLY_APPLIED);
+	assertion = make_resource_x_master_frame(RESOURCE_X_WIRE_ASSERT_X, tag, 2, 2);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_exact(&assertion, 2, &master),
+				 RESOURCE_X_APPLY_APPLIED);
+	cluster_pcm_wait_graph_snapshot(&tag, cut);
+	UT_ASSERT_EQ(cut->status, CLWG_OBSERVED);
+	UT_ASSERT_EQ(cut->nblocks, 1);
+	UT_ASSERT_EQ(cut->omitted_blocks, 0);
+	UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	saved = cut->blocks[0];
+	UT_ASSERT(saved.decoded && saved.slot_matches && saved.neutral_sender);
+	UT_ASSERT_EQ(saved.holder, 0);
+	UT_ASSERT_EQ(saved.request.request_seq, 41);
+	UT_ASSERT_EQ(saved.request.source_candidate, 1);
+	UT_ASSERT_EQ(saved.request.retain_pi_if_dirty, 1);
+	UT_ASSERT_EQ(saved.request.authority, 3);
+	UT_ASSERT_EQ(saved.request.base, 1);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_block_intent_snapshot_exact(
+					 &assertion.common.logical_assertion, 0, &intent, payload, sizeof(payload)),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT(memcmp(saved.payload, payload, RESOURCE_X_CONTROL_V1_BYTES) == 0);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_outbound_intent_stage_exact(&intent, intent.first_armed_us + 1),
+		RESOURCE_X_INTENT_STAGED);
+	UT_ASSERT(cluster_pcm_lock_resource_x_outbound_intent_complete_exact(&intent));
+	cluster_pcm_wait_graph_snapshot(&tag, cut);
+	UT_ASSERT_EQ(cut->nblocks, 1);
+	UT_ASSERT(cut->blocks[0].decoded);
+	UT_ASSERT_EQ(cut->blocks[0].slot.state, RESOURCE_X_INTENT_SLOT_EMPTY);
+	UT_ASSERT(!cut->blocks[0].slot_matches);
+	UT_ASSERT(memcmp(saved.payload, cut->blocks[0].payload, RESOURCE_X_CONTROL_V1_BYTES) == 0);
+	UT_ASSERT_EQ(saved.slot.state, RESOURCE_X_INTENT_SLOT_ARMED);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_block_intent_snapshot_exact(
+					 &assertion.common.logical_assertion, 0, &intent, payload, sizeof(payload)),
+				 RESOURCE_X_APPLY_NOT_FOUND);
+	/* Diagnostic decoding mutates only this caller-owned copy. */
+	malformed = saved;
+	malformed.slot.payload_bytes = 0;
+	cluster_pcm_wait_graph_decode_block(&malformed);
+	UT_ASSERT(malformed.decoded && !malformed.slot_matches);
+	malformed = saved;
+	malformed.slot.body.owner_kind = RESOURCE_X_INTENT_OWNER_HOLDER_STATUS;
+	cluster_pcm_wait_graph_decode_block(&malformed);
+	UT_ASSERT(!malformed.slot_matches);
+	malformed = saved;
+	malformed.slot.state = UINT8_MAX;
+	cluster_pcm_wait_graph_decode_block(&malformed);
+	UT_ASSERT(!malformed.slot_matches);
+	malformed = saved;
+	malformed.payload[5] ^= 1;
+	cluster_pcm_wait_graph_decode_block(&malformed);
+	UT_ASSERT(!malformed.decoded && !malformed.slot_matches);
+	UT_ASSERT(malformed.reject != RESOURCE_X_WIRE_REJECT_NONE);
+	UT_ASSERT(!malformed.request.tag_known);
+	UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	for (int fail_at = 1; fail_at <= 2; fail_at++) {
+		wait_graph_conditional_fail_at = fail_at;
+		cluster_pcm_wait_graph_snapshot(&tag, cut);
+		UT_ASSERT_EQ(cut->status, CLWG_BUSY);
+		UT_ASSERT_EQ(cut->nblocks, 0);
+		UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	}
+	free(cut);
+}
+
+static ResourceXDecodedFrame
+wait_graph_claim_fixture(BufferTag tag)
+{
+	ResourceXDecodedFrame successor;
+	reset_fake_pcm_runtime(4);
+	cluster_node_id = 1;
+	fake_gcs_master_node = 0;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+				 RESOURCE_X_APPLY_APPLIED);
+	(void)setup_resource_x_test_terminal_cover(tag, 60);
+	successor = make_resource_x_master_frame(RESOURCE_X_WIRE_BLOCK_TO_N, tag, 2, 1);
+	successor.payload_bytes = RESOURCE_X_CONTROL_V1_BYTES;
+	successor.common.base_authority_generation = successor.common.authority_generation = 3;
+	successor.common.assertion_sequence = 42;
+	successor.common.ordered_lane = 0;
+	successor.common.observed_mode = PCM_STATE_X;
+	successor.common.target_mode = PCM_STATE_N;
+	successor.common.source_candidate = successor.common.retain_pi_if_dirty = 1;
+	return successor;
+}
+
+UT_TEST(test_pcm_wait_graph_claim_identity_is_original_not_proc_slot_sample)
+{
+	const struct {
+		bool enabled, present;
+		int32 slot, pid;
+		uint64 generation;
+		bool known;
+	} cases[] = { { true, true, 9, 4242, 71, true },		 { false, true, 9, 4242, 71, false },
+				  { true, false, 9, 4242, 71, false },		 { true, true, 8, 4242, 71, false },
+				  { true, true, 9, 4243, 71, false },		 { true, true, 9, 4242, 0, false },
+				  { true, true, 9, 4242, UINT64_MAX, false } };
+	PGPROC proc = { 0 };
+	PGPROC *saved_proc = MyProc;
+	bool saved_trace = cluster_trace_tx_identity;
+	ClusterWaitGraphPcmSnapshot *cut = calloc(1, sizeof(*cut));
+	ClusterWaitGraphPcmOwner saved;
+	UT_ASSERT(cut != NULL);
+	for (uint32 i = 0; i < lengthof(cases); i++) {
+		BufferTag tag = make_tag(1101 + i);
+		ResourceXDecodedFrame successor;
+		ResourceXLocalOwnerHandle handle, replay;
+		ResourceXTerminalXLineage lineage;
+		cluster_trace_tx_identity = false;
+		MyProc = NULL;
+		successor = wait_graph_claim_fixture(tag);
+		proc.pgprocno = cases[i].slot;
+		proc.pid = cases[i].pid;
+		proc.cluster_grd_generation = cases[i].generation;
+		MyProc = cases[i].present ? &proc : NULL;
+		cluster_trace_tx_identity = cases[i].enabled;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_terminal_x_revoke_claim_exact(
+						 &successor, 0, 77, 60, 19, 9, 127, &lineage, &handle),
+					 RESOURCE_X_APPLY_APPLIED);
+		cluster_pcm_wait_graph_snapshot(&tag, cut);
+		UT_ASSERT_EQ(cut->status, CLWG_OBSERVED);
+		UT_ASSERT(cut->local_owner.valid);
+		UT_ASSERT_EQ(cut->local_owner.claim.pid, cases[i].known ? 4242 : 0);
+		UT_ASSERT_EQ(cut->local_owner.claim.proc_generation, cases[i].known ? 71 : 0);
+		UT_ASSERT_EQ(cut->local_owner.claim.owner_generation,
+					 cases[i].known ? handle.owner_generation : 0);
+		saved = cut->local_owner;
+		/* A reused slot and a failed claim must not rewrite the original cut. */
+		proc.cluster_grd_generation = 72;
+		proc.pid = 4343;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_terminal_x_revoke_claim_exact(
+						 &successor, 0, 77, 60, 20, 9, 127, &lineage, &replay),
+					 RESOURCE_X_APPLY_BAD_STATE);
+		cluster_pcm_wait_graph_snapshot(&tag, cut);
+		UT_ASSERT(memcmp(&saved.claim, &cut->local_owner.claim, sizeof(saved.claim)) == 0);
+		cluster_trace_tx_identity = false;
+		cluster_pcm_wait_graph_snapshot(&tag, cut);
+		UT_ASSERT(memcmp(&saved.claim, &cut->local_owner.claim, sizeof(saved.claim)) == 0);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_terminal_x_revoke_release_exact(&handle),
+					 RESOURCE_X_APPLY_APPLIED);
+		cluster_pcm_wait_graph_snapshot(&tag, cut);
+		UT_ASSERT_EQ(cut->local_owner.claim.pid, 0);
+		UT_ASSERT_EQ(cut->local_owner.claim.proc_generation, 0);
+		UT_ASSERT_EQ(cut->local_owner.claim.owner_generation, 0);
+		UT_ASSERT_EQ(saved.claim.proc_generation, cases[i].known ? 71 : 0);
+		UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	}
+	MyProc = saved_proc;
+	cluster_trace_tx_identity = saved_trace;
+	free(cut);
+}
+
+UT_TEST(test_pcm_wait_graph_local_owner_preserves_holder_and_successor)
+{
+	BufferTag tag = make_tag(1100);
+	ResourceXAcquisitionRef holder;
+	ResourceXDecodedFrame successor;
+	ResourceXLocalOwnerHandle handle;
+	ResourceXTerminalXLineage lineage;
+	ClusterWaitGraphPcmSnapshot *cut = calloc(1, sizeof(*cut));
+	ClusterWaitGraphPcmOwner saved;
+
+	UT_ASSERT(cut != NULL);
+	reset_fake_pcm_runtime(4);
+	cluster_node_id = 1;
+	fake_gcs_master_node = 0;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+				 RESOURCE_X_APPLY_APPLIED);
+	holder = setup_resource_x_test_terminal_cover(tag, 60);
+	successor = make_resource_x_master_frame(RESOURCE_X_WIRE_BLOCK_TO_N, tag, 2, 1);
+	successor.payload_bytes = RESOURCE_X_CONTROL_V1_BYTES;
+	successor.common.base_authority_generation = 3;
+	successor.common.authority_generation = 3;
+	successor.common.assertion_sequence = 42;
+	successor.common.ordered_lane = 0;
+	successor.common.observed_mode = PCM_STATE_X;
+	successor.common.target_mode = PCM_STATE_N;
+	successor.common.source_candidate = successor.common.retain_pi_if_dirty = 1;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_terminal_x_revoke_claim_exact(
+					 &successor, 0, 77, 60, 19, 9, 127, &lineage, &handle),
+				 RESOURCE_X_APPLY_APPLIED);
+	cluster_pcm_wait_graph_snapshot(&tag, cut);
+	UT_ASSERT_EQ(cut->status, CLWG_OBSERVED);
+	UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	UT_ASSERT(cut->local_owner.valid && cut->local_owner.successor_known);
+	UT_ASSERT_EQ(cut->local_owner.state, 2);
+	UT_ASSERT(memcmp(&cut->local_owner.handle, &handle, sizeof(handle)) == 0);
+	UT_ASSERT_EQ(cut->local_owner.handle.ref.acquisition_generation, holder.acquisition_generation);
+	UT_ASSERT_EQ(cut->local_owner.handle.ref.assertion.requester_node, 1);
+	UT_ASSERT_EQ(cut->local_owner.successor.requester, 2);
+	UT_ASSERT_EQ(cut->local_owner.successor.request_seq, 42);
+	UT_ASSERT_EQ(cut->local_owner.successor.expected_master, 0);
+	UT_ASSERT_EQ(cut->local_owner.successor.r4, 77);
+	UT_ASSERT_EQ(cut->local_owner.highest_generation, handle.owner_generation);
+	saved = cut->local_owner;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_terminal_x_revoke_release_exact(&handle),
+				 RESOURCE_X_APPLY_APPLIED);
+	cluster_pcm_wait_graph_snapshot(&tag, cut);
+	UT_ASSERT(cut->local_owner.valid);
+	UT_ASSERT_EQ(cut->local_owner.state, 0);
+	UT_ASSERT_EQ(cut->local_owner.handle.owner_generation, 0);
+	UT_ASSERT_EQ(saved.state, 2);
+	UT_ASSERT_EQ(saved.handle.owner_generation, handle.owner_generation);
+	UT_ASSERT_EQ(saved.handle.absolute_deadline_us, handle.absolute_deadline_us);
+	for (int fail_at = 1; fail_at <= 2; fail_at++) {
+		wait_graph_conditional_fail_at = fail_at;
+		cluster_pcm_wait_graph_snapshot(&tag, cut);
+		UT_ASSERT_EQ(cut->status, CLWG_BUSY);
+		UT_ASSERT(!cut->local_owner.valid);
+		UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	}
+	free(cut);
 }
 
 UT_TEST(test_pcm_authority_snapshot_is_one_entry_lock_view)
@@ -20433,6 +23756,39 @@ UT_TEST(test_resource_x_trace_is_exact_bounded_and_cannot_erase_unexported_evide
 	UT_ASSERT_EQ(cluster_pcm_grd_count(), 0);
 }
 
+UT_TEST(test_resource_x_trace_reserves_capacity_for_high_signal_events)
+{
+	BufferTag tag = make_tag(493);
+	ResourceXTraceStats stats;
+	ResourceXTraceEvent event = { 0 };
+	ResourceXTraceEvent exported[64];
+	uint64 cursor = 0;
+
+	reset_fake_pcm_runtime(16);
+	event.assertion.resource = tag;
+	event.assertion.requester_node = 0;
+	event.kind = RESOURCE_X_TRACE_PREUSE;
+	UT_ASSERT(cluster_pcm_lock_resource_x_trace_begin(&tag, 1));
+	for (uint32 i = 0; i < 16 * 64; i++)
+		cluster_pcm_lock_resource_x_trace_note(&event);
+	event.kind = RESOURCE_X_TRACE_SEND;
+	for (uint32 i = 0; i < 4 * 64; i++)
+		cluster_pcm_lock_resource_x_trace_note(&event);
+	cluster_pcm_lock_resource_x_trace_note(&event);
+	UT_ASSERT(cluster_pcm_lock_resource_x_trace_seal(1));
+	UT_ASSERT(cluster_pcm_lock_resource_x_trace_snapshot(&stats));
+	UT_ASSERT_EQ(stats.count, 16 * 64);
+	UT_ASSERT_EQ(stats.overflow, 1);
+	UT_ASSERT_EQ(stats.suppressed, 16 * 64 / 4);
+	while (cursor < stats.count) {
+		uint32 copied
+			= cluster_pcm_lock_resource_x_trace_read(1, cursor, exported, lengthof(exported));
+		UT_ASSERT_EQ(copied, Min((uint64)lengthof(exported), stats.count - cursor));
+		cursor += copied;
+	}
+	UT_ASSERT(cluster_pcm_lock_resource_x_trace_release(1));
+}
+
 
 static void
 pi_relation_scan_setup(void)
@@ -20572,7 +23928,7 @@ UT_TEST(test_pi_relation_scan_rejects_wrong_gate_and_pending_transfer)
 				 CLUSTER_PCM_PI_RELATION_INVALID);
 	request = make_resource_x_bootstrap_request(tag, 1);
 	UT_ASSERT_EQ(
-		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 1, 61, 77, 31, 71, &ack),
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 1, 61, 77, 31, 71, 31, &ack),
 		RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT_EQ(cluster_pcm_lock_pi_relation_scan_v2(locator, 17, 4, &cursor),
 				 CLUSTER_PCM_PI_RELATION_PENDING);
@@ -20966,7 +24322,7 @@ UT_TEST(test_stop_seal_rejects_new_bootstrap_not_an_existing_receipt)
 	request = make_resource_x_bootstrap_request(tag, 1);
 	stop_new_work_allowed = false;
 	UT_ASSERT_EQ(
-		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 1, 61, 77, 31, 71, &ack),
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 1, 61, 77, 31, 71, 31, &ack),
 		RESOURCE_X_APPLY_BAD_STATE);
 	UT_ASSERT_EQ(stop_new_work_calls, 1);
 	UT_ASSERT_EQ(memcmp(&ack, &zero, sizeof(ack)), 0);
@@ -20976,13 +24332,13 @@ UT_TEST(test_stop_seal_rejects_new_bootstrap_not_an_existing_receipt)
 				 RESOURCE_X_APPLY_NOT_FOUND);
 	stop_new_work_allowed = true;
 	UT_ASSERT_EQ(
-		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 1, 61, 77, 31, 71, &ack),
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 1, 61, 77, 31, 71, 31, &ack),
 		RESOURCE_X_APPLY_APPLIED);
 	stop_new_work_allowed = false;
 	stop_new_work_calls = 0;
-	UT_ASSERT_EQ(
-		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 1, 61, 77, 31, 71, &replay),
-		RESOURCE_X_APPLY_DUPLICATE);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 1, 61, 77, 31, 71,
+																	 31, &replay),
+				 RESOURCE_X_APPLY_DUPLICATE);
 	UT_ASSERT_EQ(stop_new_work_calls, 0);
 	UT_ASSERT_EQ(memcmp(&ack, &replay, sizeof(ack)), 0);
 }
@@ -21000,27 +24356,27 @@ UT_TEST(test_stop_seal_rejects_new_priority_without_overwriting_predecessor)
 	first = make_resource_x_bootstrap_request(tag, 1);
 	second = make_resource_x_bootstrap_request_values(tag, 2, 17, 31, 41, 52);
 	UT_ASSERT_EQ(
-		cluster_pcm_lock_resource_x_bootstrap_request_exact(&first, 1, 61, 77, 31, 71, &ack),
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&first, 1, 61, 77, 31, 71, 31, &ack),
 		RESOURCE_X_APPLY_APPLIED);
 	memcpy(before, fake_pcm_entries.data, sizeof(before));
 	stop_new_work_allowed = false;
 	stop_new_work_calls = 0;
-	UT_ASSERT_EQ(
-		cluster_pcm_lock_resource_x_bootstrap_request_exact(&second, 2, 62, 77, 31, 72, &replay),
-		RESOURCE_X_APPLY_BAD_STATE);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(&second, 2, 62, 77, 31, 72, 31,
+																	 &replay),
+				 RESOURCE_X_APPLY_BAD_STATE);
 	UT_ASSERT_EQ(stop_new_work_calls, 1);
 	UT_ASSERT_EQ(memcmp(&replay, &zero, sizeof(replay)), 0);
 	UT_ASSERT_EQ(memcmp(before, fake_pcm_entries.data, sizeof(before)), 0);
 	UT_ASSERT_EQ(
-		cluster_pcm_lock_resource_x_bootstrap_request_exact(&first, 1, 61, 77, 31, 71, &replay),
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&first, 1, 61, 77, 31, 71, 31, &replay),
 		RESOURCE_X_APPLY_DUPLICATE);
 	UT_ASSERT_EQ(memcmp(&ack, &replay, sizeof(ack)), 0);
 	/* Denial did not retain a successor: a second identical call still has
 	 * to pass new-work admission, unlike a retained exact priority replay. */
 	stop_new_work_calls = 0;
-	UT_ASSERT_EQ(
-		cluster_pcm_lock_resource_x_bootstrap_request_exact(&second, 2, 62, 77, 31, 72, &replay),
-		RESOURCE_X_APPLY_BAD_STATE);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(&second, 2, 62, 77, 31, 72, 31,
+																	 &replay),
+				 RESOURCE_X_APPLY_BAD_STATE);
 	UT_ASSERT_EQ(stop_new_work_calls, 1);
 }
 
@@ -21128,7 +24484,7 @@ UT_TEST(test_stop_seal_keeps_original_identity_validation_first)
 	request = make_resource_x_bootstrap_request(tag, 1);
 	stop_new_work_allowed = false;
 	UT_ASSERT_EQ(
-		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 2, 61, 77, 31, 71, &ack),
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 2, 61, 77, 31, 71, 31, &ack),
 		RESOURCE_X_APPLY_INVALID);
 	UT_ASSERT_EQ(stop_new_work_calls, 0);
 	UT_ASSERT_EQ(fake_pcm_entry_count, 0);
@@ -21169,6 +24525,49 @@ local_pi_setup(BufferTag tag)
 	local_pi_writer_ready = true;
 	local_pi_covered = false;
 	return b;
+}
+
+UT_TEST(test_resident_first_grant_uses_reservation_token_after_slot_reuse)
+{
+	ClusterPcmOwnSnapshot base = { 0 };
+	PcmEntryRef entry_ref;
+	PcmEntryAcquireResult acquired;
+	PGAlignedBlock page = { 0 };
+
+	reset_fake_pcm_runtime(4);
+	base.tag = make_tag(752);
+	base.pcm_state = PCM_STATE_N;
+	base.buffer_type = BUF_TYPE_CURRENT;
+	base.semantic_buf_state = BM_TAG_VALID | BM_VALID;
+	UT_ASSERT(pcm_entry_ref_acquire(&base.tag, true, &entry_ref, &acquired));
+
+	/* Reusing the descriptor advances its generation before its first grant. */
+	base.generation = 1;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&base, page.data),
+				 RESOURCE_X_APPLY_APPLIED);
+	base.generation = 7;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&base, page.data),
+				 RESOURCE_X_APPLY_APPLIED);
+
+	/* A released reservation on an otherwise unowned mapping keeps its bytes. */
+	base.reservation_token = 2;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&base, page.data),
+				 RESOURCE_X_APPLY_APPLIED);
+	base.semantic_buf_state = BM_VALID;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&base, page.data),
+				 RESOURCE_X_APPLY_INVALID);
+	base.semantic_buf_state = BM_TAG_VALID | BM_VALID;
+
+	base.generation = 0;
+	base.reservation_token = 1;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&base, page.data),
+				 RESOURCE_X_APPLY_INVALID);
+	base.generation = 1;
+	base.reservation_token = 0;
+	base.buffer_type = BUF_TYPE_PI;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_resident_image_preserved_exact(&base, page.data),
+				 RESOURCE_X_APPLY_INVALID);
+	pcm_entry_ref_release(&entry_ref);
 }
 
 UT_TEST(test_local_pi_keeps_first_and_latest_across_master_changes)
@@ -21284,6 +24683,7 @@ UT_TEST(test_local_pi_retirement_requires_exact_responsibility_and_physical_ack)
 	ClusterPageWalBindingV1 b = local_pi_setup(tag);
 	ClusterPcmLocalPiSnapshotV1 before = { 0 }, current = { 0 }, empty = { 0 };
 	const ClusterPageDataReceiptV1 *receipt = (const void *)&pi_receipt_fixture;
+	uint64 released_before = cluster_pcm_pi_version_events().retired_holder;
 	UT_ASSERT(cluster_pcm_local_pi_record_v1(tag, &b));
 	UT_ASSERT(cluster_pcm_local_pi_snapshot_v1(tag, &before));
 	pi_receipt_valid = true;
@@ -21306,6 +24706,9 @@ UT_TEST(test_local_pi_retirement_requires_exact_responsibility_and_physical_ack)
 	UT_ASSERT_EQ(empty.first.record_start, 0);
 	UT_ASSERT_EQ(empty.last.record_start, 0);
 	UT_ASSERT(empty.revision > current.revision);
+	UT_ASSERT_EQ(cluster_pcm_pi_version_events().retired_holder, released_before + 1);
+	UT_ASSERT(cluster_pcm_local_pi_retire_v1(&empty, receipt, NULL, NULL, 0, pi_acks[0]));
+	UT_ASSERT_EQ(cluster_pcm_pi_version_events().retired_holder, released_before + 1);
 	UT_ASSERT(cluster_pcm_local_pi_record_v1(tag, &b));
 	UT_ASSERT(!cluster_pcm_local_pi_retire_v1(&current, receipt, NULL, NULL, 0, pi_acks[0]));
 	local_pi_writer_ready = false;
@@ -22185,7 +25588,7 @@ UT_TEST(test_local_pi_read_only_carrier_does_not_create_writer_responsibility)
 	prepared.flags = PCM_OWN_FLAG_REVOKING;
 	prepared.pcm_state = PCM_STATE_S;
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_block_to_n_prepared_s_source_exact(
-					 &block, 1, &status, &image, &prepared, binding.record_end,
+					 &block, 1, &status, &image, &prepared, 0, 77, binding.record_end,
 					 binding.version.mutation_token, image.body.image_envelope.page_checksum),
 				 RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_holder_pair_publish_exact(
@@ -22675,6 +26078,111 @@ UT_TEST(test_local_pi_floor_is_read_only_and_refuses_a_broken_entry)
 /* Exercise the production pump against the real PCM registry and clock.
  * Only the OS wake/capability/ring and local callback boundaries are doubles. */
 static int pump_delivery_calls;
+static bool master_durable_admission = true;
+static bool master_durable_read_ok = true;
+static int master_durable_reads;
+static int master_durable_admission_depth;
+static void (*master_durable_read_hook)(BufferTag tag);
+
+ClusterSemanticAdmissionResult
+cluster_semantic_activation_enter(uint64 feature, ClusterSemanticAdmissionSide side,
+								  ClusterSemanticAdmissionToken *token)
+{
+	UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	memset(token, 0, sizeof(*token));
+	if (!master_durable_admission)
+		return CLUSTER_SEMANTIC_ADMISSION_CLOSED;
+	token->feature_bit = feature;
+	token->side = side;
+	token->record_generation = 77;
+	token->formation_epoch = 17;
+	token->entered = true;
+	master_durable_admission_depth++;
+	return CLUSTER_SEMANTIC_ADMISSION_OK;
+}
+
+bool
+cluster_semantic_activation_recheck(const ClusterSemanticAdmissionToken *token)
+{
+	UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	return token->entered && master_durable_admission;
+}
+
+void
+cluster_semantic_activation_leave(ClusterSemanticAdmissionToken *token)
+{
+	UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	UT_ASSERT(token->entered);
+	token->entered = false;
+	master_durable_admission_depth--;
+}
+
+static PcmXSessionAuthResult
+gcs_block_resource_x_gate_session_snapshot_result(const BufferTag *tag, ResourceXGateSnapshot *gate,
+												  int32 *master, uint64 *session)
+{
+	UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	if (!cluster_pcm_lock_resource_x_gate_snapshot(gate) || gate->phase != RESOURCE_X_GATE_OPEN)
+		return PCM_X_SESSION_AUTH_INVALID;
+	*master = cluster_gcs_lookup_master(*tag);
+	*session = ut_master_session;
+	return PCM_X_SESSION_AUTH_OK;
+}
+
+bool
+cluster_bufmgr_read_storage_image_for_resource_x(BufferTag tag, char *image, XLogRecPtr *lsn,
+												 uint64 *scn)
+{
+	UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	master_durable_reads++;
+	if (master_durable_read_hook != NULL)
+		master_durable_read_hook(tag);
+	memset(image, 0x31, BLCKSZ);
+	*lsn = 82;
+	*scn = 82;
+	return master_durable_read_ok;
+}
+
+/* Storage I/O and semantic/session admission are environment doubles;
+ * proof bytes, the callback, directory rechecks and grant intent are real. */
+#include "test_cluster_pcm_master_durable.inc"
+
+uint64
+cluster_epoch_get_current(void)
+{
+	return 17;
+}
+
+ClusterSemanticResourceXPeerOpenResult
+cluster_semantic_activation_resource_x_peer_open_check(const ClusterSemanticAdmissionToken *token,
+													   int32 node, uint32 generation)
+{
+	UT_ASSERT(token->entered);
+	UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	UT_ASSERT(node >= 0 && node < RESOURCE_X_PROTOCOL_NODE_LIMIT);
+	return bootstrap_ingress_generation == 0 || generation == bootstrap_ingress_generation
+			   ? CLUSTER_SEMANTIC_RESOURCE_X_PEER_OPEN_MATCH
+			   : CLUSTER_SEMANTIC_RESOURCE_X_PEER_OPEN_CAPABILITY_DRIFT;
+}
+
+ClusterSemanticResourceXPeerOpenResult
+cluster_semantic_activation_resource_x_peer_open_capture(const ClusterSemanticAdmissionToken *token,
+														 int32 node, uint32 generation,
+														 uint64 *boot)
+{
+	ClusterSemanticResourceXPeerOpenResult result
+		= cluster_semantic_activation_resource_x_peer_open_check(token, node, generation);
+
+	if (boot != NULL)
+		*boot = result == CLUSTER_SEMANTIC_RESOURCE_X_PEER_OPEN_MATCH ? auth_peer_boot : 0;
+	return result;
+}
+
+static PcmXSessionAuthResult
+gcs_block_pcm_x_authenticated_session_result(int32 node, uint64 epoch, uint64 *session,
+											 ClusterGcsPcmXAuthSample *sample);
+
+#include "test_cluster_pcm_bootstrap_tick.inc"
 
 static uint64
 lms_outbound_monotonic_us(void)
@@ -22721,6 +26229,14 @@ cluster_gcs_block_resource_x_source_finish_tick(const ResourceXAcquisitionRef *r
 {
 	(void)ref;
 	UT_ASSERT(false); /* No source-finish work in this fixture. */
+	return RESOURCE_X_APPLY_BAD_STATE;
+}
+
+ResourceXApplyResult
+cluster_gcs_block_resource_x_source_drain_tick(const ResourceXSourceDrainWork *work)
+{
+	(void)work;
+	UT_ASSERT(false); /* This fixture probes metadata without running GCS. */
 	return RESOURCE_X_APPLY_BAD_STATE;
 }
 
@@ -23014,6 +26530,13 @@ UT_TEST(test_real_lms_wait_retains_quiet_retry_deadline)
 				 RESOURCE_X_INTENT_STAGED);
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_outbound_intent_hard_rearm_exact(&intent, 100001),
 				 RESOURCE_X_INTENT_HARD_REARMED);
+	/* Hard rearm wakes LMS. Only after it observes the not-yet-due slot
+	 * and completes that scan is the remaining debt a quiet retry. */
+	UT_ASSERT_EQ(actual_lms_intent_wait(1000), 0);
+	fake_pcm_clock_us = 100002;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_outbound_intent_probe_exact(
+					 4, &selected, payload, sizeof(payload), &examined),
+				 RESOURCE_X_INTENT_PROBE_COMPLETE);
 	UT_ASSERT_EQ(actual_lms_intent_wait(1000), 500);
 	UT_ASSERT_EQ(actual_lms_intent_wait(3), 3);
 	UT_ASSERT_EQ(actual_lms_intent_wait(0), 0);
@@ -23103,21 +26626,43 @@ UT_TEST(test_requester_transport_owner_bounds_both_dispatch_roots)
 		cluster_pcm_lock_resource_x_requester_send_begin_exact(&request, 0, 1, 100000, &first),
 		RESOURCE_X_INTENT_STAGED);
 	UT_ASSERT(cluster_pcm_lock_resource_x_requester_send_current_exact(&first));
+	/* A live physical send owner must be observable as a local eligibility
+	 * rejection, without expiring it into another request. */
+	requester_gate_count = 0;
+	cluster_trace_tx_identity = true;
 	UT_ASSERT_EQ(
 		cluster_pcm_lock_resource_x_requester_send_begin_exact(&request, 0, 1, 1000000, &second),
 		RESOURCE_X_INTENT_NOT_DUE);
+	UT_ASSERT_EQ(requester_gate_count, 1);
+	UT_ASSERT_EQ(requester_gate_last.reason, CLWAIT_SEND_PHYSICAL_OWNER);
+	UT_ASSERT_EQ(requester_gate_last.site, CLWAIT_REQUESTER_BEGIN);
+	UT_ASSERT_EQ(requester_gate_last.episode, first.send_episode);
+	UT_ASSERT_EQ(requester_gate_last.pending, 1);
+	UT_ASSERT_EQ(requester_gate_last.r4, 77);
+	UT_ASSERT_EQ(requester_gate_last.binding, first.body.owner_generation);
+	UT_ASSERT_EQ(requester_gate_last.request_seq, request.common.assertion_sequence);
+	UT_ASSERT_EQ(requester_gate_last.requester_connection, 51);
+	UT_ASSERT(BufferTagsEqual(&requester_gate_tag, &tag));
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_step_exact(
 					 &assertion, 0, 17, 31, 77, 51, 61, 9000000, 8900000, 1000000, 10000, false, 0,
 					 &retry, &terminal),
 				 RESOURCE_X_BOOTSTRAP_ROUND_WAIT);
+	UT_ASSERT_EQ(requester_gate_count, 2);
+	UT_ASSERT_EQ(requester_gate_last.site, CLWAIT_REQUESTER_ROUND);
 	UT_ASSERT(cluster_pcm_lock_resource_x_requester_send_complete_exact(&first, true, 1000001));
 	UT_ASSERT(!cluster_pcm_lock_resource_x_requester_send_complete_exact(&first, true, 1000002));
 	UT_ASSERT_EQ(
 		cluster_pcm_lock_resource_x_requester_send_begin_exact(&request, 0, 1, 1500000, &second),
 		RESOURCE_X_INTENT_NOT_DUE);
+	UT_ASSERT_EQ(requester_gate_count, 3);
+	UT_ASSERT_EQ(requester_gate_last.reason, CLWAIT_SEND_RETRY_AGE);
+	UT_ASSERT_EQ(requester_gate_last.completed_us, 1000001);
+	UT_ASSERT_EQ(requester_gate_last.observed_us, 1500000);
 	UT_ASSERT_EQ(
 		cluster_pcm_lock_resource_x_requester_send_begin_exact(&request, 0, 1, 1500001, &second),
 		RESOURCE_X_INTENT_STAGED);
+	UT_ASSERT_EQ(requester_gate_count, 3); /* No new callback on transport handoff. */
+	cluster_trace_tx_identity = false;
 	UT_ASSERT_EQ(second.logical_generation, first.logical_generation);
 	UT_ASSERT_EQ(second.send_episode, first.send_episode + 1);
 	UT_ASSERT(cluster_pcm_rx_stats_snapshot(&stats));
@@ -23160,30 +26705,726 @@ UT_TEST(test_requester_transport_owner_bounds_both_dispatch_roots)
 	UT_ASSERT_EQ(
 		cluster_pcm_lock_resource_x_requester_send_begin_exact(&request, 0, 1, 110, &first),
 		RESOURCE_X_INTENT_STAGED);
+	requester_gate_count = 0;
+	cluster_trace_tx_identity = true;
 	fake_pcm_clock_us = 1000000;
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_delivery_dispatch_exact(&fixture.delivery, &retry),
 				 RESOURCE_X_APPLY_BAD_STATE);
+	UT_ASSERT_EQ(requester_gate_count, 1);
+	UT_ASSERT_EQ(requester_gate_last.reason, CLWAIT_SEND_PHYSICAL_OWNER);
+	UT_ASSERT_EQ(requester_gate_last.site, CLWAIT_REQUESTER_RECHECK);
 	UT_ASSERT(cluster_pcm_lock_resource_x_requester_send_complete_exact(&first, true, 1000000));
 	fake_pcm_clock_us = 1499999;
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_delivery_dispatch_exact(&fixture.delivery, &retry),
 				 RESOURCE_X_APPLY_BAD_STATE);
+	UT_ASSERT_EQ(requester_gate_count, 2);
+	UT_ASSERT_EQ(requester_gate_last.reason, CLWAIT_SEND_RETRY_AGE);
+	UT_ASSERT_EQ(requester_gate_last.completed_us, 1000000);
+	UT_ASSERT_EQ(requester_gate_last.observed_us, 1499999);
 	fake_pcm_clock_us = 1500000;
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_delivery_dispatch_exact(&fixture.delivery, &retry),
 				 RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT_EQ(retry.common.assertion_sequence, request.common.assertion_sequence);
+	UT_ASSERT_EQ(requester_gate_count, 2);
+	cluster_trace_tx_identity = false;
+}
+
+static void
+master_durable_pay_pi(BufferTag tag)
+{
+	ClusterPcmPiStorageCutV1 cut;
+	uint32 holders;
+
+	UT_ASSERT(cluster_pcm_lock_pi_storage_snapshot_v1(tag, &cut));
+	pi_receipt_valid = false;
+	pi_storage_receipt_valid = true;
+	pi_storage_receipt_cut = pi_storage_ack_cut = cut;
+	pi_ack_available = 1;
+	UT_ASSERT(cluster_pcm_lock_pi_storage_complete_v1((void *)&pi_receipt_fixture, NULL, NULL, 0,
+													  pi_acks, 1, &holders));
+	UT_ASSERT_EQ(holders, 1);
+}
+
+/* payment: 0 remains owed, 1 pays after admission, 2 pays before admission. */
+static ResourceXDecodedFrame
+master_durable_setup(BufferTag tag, int payment)
+{
+	ResourceXDecodedFrame request, ack, assertion;
+	ResourceXMasterSnapshot snapshot;
+
+	reset_fake_pcm_runtime(4);
+	cluster_shared_config = true;
+	MyBackendType = B_LMS;
+	fake_pcm_clock_us = 100000;
+	ut_master_session = 31;
+	ut_lms_master_generation = (UINT64_C(1) << 32) | UINT64_C(1);
+	master_durable_admission = master_durable_read_ok = true;
+	master_durable_reads = master_durable_admission_depth = 0;
+	master_durable_read_hook = NULL;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT(cluster_gcs_block_master_rebuild_from_redeclare(tag, PCM_STATE_N, 80, 90, 0, 7));
+	if (payment == 2)
+		master_durable_pay_pi(tag);
+	request = make_resource_x_bootstrap_request(tag, 2);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_bootstrap_request_exact(&request, 2, 61, 77, 31, 71, 31, &ack),
+		RESOURCE_X_APPLY_APPLIED);
+	assertion = ack;
+	assertion.kind = RESOURCE_X_WIRE_ASSERT_X;
+	assertion.common.sender_connection_generation = 51;
+	assertion.common.authority_generation = assertion.common.base_authority_generation;
+	assertion.common.outcome = RESOURCE_X_OUTCOME_NONE;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_bootstrapped_exact(&assertion, 2, 61, 77, 31,
+																	   71, 31, &snapshot),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(snapshot.phase, RESOURCE_X_MASTER_WAIT_PROOF);
+	if (payment == 1)
+		master_durable_pay_pi(tag);
+	return assertion;
+}
+
+static void
+master_durable_pump(void)
+{
+	for (int i = 0; i < 8; i++)
+		(void)cluster_lms_outbound_resource_x_intent_pump();
+}
+
+static ResourceXMasterDurableWork
+master_durable_capture(void)
+{
+	ResourceXMasterDurableWork work = { 0 };
+	ResourceXIntentSlot slot;
+	ResourceXAcquisitionRef local;
+	uint8 payload[RESOURCE_X_PROOF_V1_BYTES];
+	uint32 examined;
+	for (int i = 0; i < 16; i++) {
+		ResourceXIntentProbeResult r = cluster_pcm_lock_resource_x_outbound_work_probe_exact(
+			1, &slot, payload, sizeof(payload), &examined, &local);
+		UT_ASSERT(examined <= 1);
+		UT_ASSERT(r != RESOURCE_X_INTENT_PROBE_CORRUPT);
+		if (r == RESOURCE_X_INTENT_PROBE_MASTER_DURABLE) {
+			UT_ASSERT_EQ(slot.state, RESOURCE_X_INTENT_SLOT_EMPTY);
+			memcpy(&work, payload, sizeof(work));
+			return work;
+		}
+		if (r == RESOURCE_X_INTENT_PROBE_COMPLETE || r == RESOURCE_X_INTENT_PROBE_IDLE)
+			break;
+	}
+	UT_ASSERT(false);
+	return work;
+}
+
+/* A consumed bootstrap receipt is the admission owner. Completing its PI
+ * must not require another authenticated ASSERT to drive the existing head. */
+UT_TEST(test_resource_x_pi_complete_resumes_native_master_without_new_assert)
+{
+	BufferTag tag = make_tag(6541);
+	ResourceXDecodedFrame assertion = master_durable_setup(tag, 1);
+	ResourceXMasterSnapshot snapshot, after;
+	ResourceXIntentSlot intent;
+	uint8 payload[RESOURCE_X_PROOF_V1_BYTES];
+
+	/* No new packet, synthetic durable proof or manual grant is injected. */
+	master_durable_pump();
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_master_snapshot_exact(
+					 &assertion.common.logical_assertion, &snapshot),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(snapshot.phase, RESOURCE_X_MASTER_GRANT_COMMITTED);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_grant_intent_snapshot_exact(
+					 &assertion.common.logical_assertion, &intent, payload, sizeof(payload)),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(master_durable_reads, 1);
+	master_durable_pump();
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_master_snapshot_exact(
+					 &assertion.common.logical_assertion, &after),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(memcmp(&snapshot, &after, sizeof(after)), 0);
+	UT_ASSERT_EQ(master_durable_reads, 1);
+	UT_ASSERT_EQ(master_durable_admission_depth, 0);
+	cluster_shared_config = false;
+}
+
+UT_TEST(test_resource_x_master_work_never_substitutes_for_pi_or_admission)
+{
+	BufferTag tag = make_tag(6542);
+	ResourceXDecodedFrame assertion = master_durable_setup(tag, 0);
+	ResourceXMasterSnapshot snapshot;
+	ResourceXMasterDurableWork work;
+
+	fake_lms0_wakeup_count = 0;
+	master_durable_pump();
+	UT_ASSERT_EQ(master_durable_reads, 0);
+	UT_ASSERT_EQ(fake_lms0_wakeup_count, 0);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_master_snapshot_exact(
+					 &assertion.common.logical_assertion, &snapshot),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(snapshot.phase, RESOURCE_X_MASTER_WAIT_PROOF);
+	master_durable_pay_pi(tag);
+	UT_ASSERT(fake_lms0_wakeup_count > 0);
+	work = master_durable_capture();
+	master_durable_admission = false;
+	UT_ASSERT_EQ(cluster_gcs_block_resource_x_master_durable_tick(&work), RESOURCE_X_APPLY_STALE);
+	UT_ASSERT_EQ(master_durable_reads, 0);
+	master_durable_admission = true;
+	master_durable_read_ok = false;
+	fake_lms0_wakeup_count = 0;
+	master_durable_pump();
+	UT_ASSERT(master_durable_reads > 0);
+	UT_ASSERT_EQ(fake_lms0_wakeup_count, 0); /* Refused proof is not a busy wake. */
+	UT_ASSERT_EQ(master_durable_admission_depth, 0);
+	master_durable_read_ok = true;
+	master_durable_pump();
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_master_snapshot_exact(
+					 &assertion.common.logical_assertion, &snapshot),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(snapshot.phase, RESOURCE_X_MASTER_GRANT_COMMITTED);
+	/* The opposite admission/completion ordering also arms the same owner. */
+	assertion = master_durable_setup(tag, 2);
+	master_durable_pump();
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_master_snapshot_exact(
+					 &assertion.common.logical_assertion, &snapshot),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(snapshot.phase, RESOURCE_X_MASTER_GRANT_COMMITTED);
+	cluster_shared_config = false;
+}
+
+UT_TEST(test_resource_x_master_work_rejects_stale_capture_before_io)
+{
+	BufferTag tag = make_tag(6543);
+	ResourceXMasterDurableWork work, stale;
+
+	(void)master_durable_setup(tag, 1);
+	work = master_durable_capture();
+	for (int i = 0; i < 11; i++) {
+		stale = work;
+		switch (i) {
+		case 0:
+			stale.binding_generation++;
+			break;
+		case 1:
+			stale.head.assertion.resource.blockNum++;
+			break;
+		case 2:
+			stale.head.assertion.requester_node = 1;
+			break;
+		case 3:
+			stale.head.resource_formation++;
+			break;
+		case 4:
+			stale.head.master_session_incarnation++;
+			break;
+		case 5:
+			stale.head.assertion_sequence++;
+			break;
+		case 6:
+			stale.head.base_authority_generation++;
+			break;
+		case 7:
+			stale.master_generation++;
+			break;
+		case 8:
+			stale.transition_generation++;
+			break;
+		case 9:
+			stale.r4_record_generation++;
+			break;
+		case 10:
+			stale.master_node = 1;
+			break;
+		}
+		UT_ASSERT_EQ(cluster_gcs_block_resource_x_master_durable_tick(&stale),
+					 RESOURCE_X_APPLY_STALE);
+		UT_ASSERT_EQ(master_durable_reads, 0);
+	}
+	UT_ASSERT_EQ(cluster_gcs_block_resource_x_master_durable_tick(&work), RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(cluster_gcs_block_resource_x_master_durable_tick(&work), RESOURCE_X_APPLY_STALE);
+	UT_ASSERT_EQ(master_durable_reads, 1);
+	cluster_shared_config = false;
+}
+
+static int master_durable_race;
+static void
+master_durable_drift_during_io(BufferTag tag)
+{
+	struct StopPcmEntryLayout *entry
+		= hash_search((HTAB *)&fake_pcm_htab_token, &tag, HASH_FIND, NULL);
+	ResourceXGateSnapshot gate;
+
+	switch (master_durable_race) {
+	case 0:
+		pg_atomic_write_u32(&entry->pi_holders_bitmap, 1);
+		break;
+	case 1:
+		entry->binding_generation++;
+		break;
+	case 2:
+		pg_atomic_fetch_add_u64(&entry->transition_count_local, 1);
+		break;
+	case 3:
+		ut_master_session++;
+		break;
+	case 4:
+		ut_lms_master_generation++;
+		break;
+	case 5:
+		fake_gcs_master_node = 1;
+		break;
+	case 6:
+		UT_ASSERT(cluster_pcm_lock_resource_x_gate_snapshot(&gate));
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_fail_closed_exact(&gate),
+					 RESOURCE_X_APPLY_APPLIED);
+		break;
+	case 7:
+		master_durable_admission = false;
+		break;
+	case 8:
+		pg_atomic_write_u32(&entry->master_state, PCM_STATE_S);
+		pg_atomic_write_u32(&entry->s_holders_bitmap, 1);
+		break;
+	case 9:
+		entry->resource_x_formation++;
+		break;
+	}
+}
+
+UT_TEST(test_resource_x_master_work_rechecks_after_storage_io)
+{
+	BufferTag tag = make_tag(6544);
+	for (master_durable_race = 0; master_durable_race < 10; master_durable_race++) {
+		ResourceXDecodedFrame assertion = master_durable_setup(tag, 1);
+		ResourceXMasterDurableWork work = master_durable_capture();
+		ResourceXMasterSnapshot snapshot;
+		ResourceXApplyResult result;
+
+		master_durable_read_hook = master_durable_drift_during_io;
+		result = cluster_gcs_block_resource_x_master_durable_tick(&work);
+		UT_ASSERT(result != RESOURCE_X_APPLY_APPLIED && result != RESOURCE_X_APPLY_DUPLICATE);
+		UT_ASSERT_EQ(master_durable_reads, 1);
+		UT_ASSERT_EQ(master_durable_admission_depth, 0);
+		UT_ASSERT_EQ(fake_lwlock_depth, 0);
+		if (master_durable_race != 1) {
+			UT_ASSERT_EQ(cluster_pcm_lock_resource_x_master_snapshot_exact(
+							 &assertion.common.logical_assertion, &snapshot),
+						 RESOURCE_X_APPLY_APPLIED);
+			UT_ASSERT_EQ(snapshot.phase, RESOURCE_X_MASTER_WAIT_PROOF);
+		}
+	}
+	master_durable_read_hook = NULL;
+	cluster_shared_config = false;
+}
+
+static ResourceXDecodedFrame master_durable_duplicate_assertion;
+static void
+master_durable_duplicate_during_io(BufferTag tag)
+{
+	ResourceXMasterSnapshot snapshot;
+	(void)tag;
+	master_durable_read_hook = NULL;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_assert_bootstrapped_exact(
+					 &master_durable_duplicate_assertion, 2, 61, 77, 31, 71, 31, &snapshot),
+				 RESOURCE_X_APPLY_DUPLICATE);
+	UT_ASSERT_EQ(gcs_block_pcm_x_resource_x_master_durable_try(&master_durable_duplicate_assertion,
+															   &snapshot, &snapshot),
+				 RESOURCE_X_APPLY_APPLIED);
+}
+
+static void
+master_durable_error_during_io(BufferTag tag)
+{
+	(void)tag;
+	pg_re_throw();
+}
+
+UT_TEST(test_resource_x_master_work_duplicate_and_error_leave_original_owner)
+{
+	BufferTag tag = make_tag(6545);
+	ResourceXMasterDurableWork work;
+	ResourceXMasterSnapshot snapshot;
+	volatile bool caught = false;
+
+	master_durable_duplicate_assertion = master_durable_setup(tag, 1);
+	work = master_durable_capture();
+	master_durable_read_hook = master_durable_duplicate_during_io;
+	UT_ASSERT_EQ(cluster_gcs_block_resource_x_master_durable_tick(&work), RESOURCE_X_APPLY_STALE);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_master_snapshot_exact(&work.head.assertion, &snapshot),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(snapshot.phase, RESOURCE_X_MASTER_GRANT_COMMITTED);
+	UT_ASSERT_EQ(snapshot.final_authority_generation, work.head.base_authority_generation + 1);
+	UT_ASSERT_EQ(master_durable_admission_depth, 0);
+	(void)master_durable_setup(tag, 1);
+	work = master_durable_capture();
+	master_durable_read_hook = master_durable_error_during_io;
+	PG_TRY();
+	{
+		(void)cluster_gcs_block_resource_x_master_durable_tick(&work);
+	}
+	PG_CATCH();
+	{
+		caught = true;
+	}
+	PG_END_TRY();
+	UT_ASSERT(caught);
+	UT_ASSERT_EQ(master_durable_admission_depth, 0);
+	UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_master_snapshot_exact(&work.head.assertion, &snapshot),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(snapshot.phase, RESOURCE_X_MASTER_WAIT_PROOF);
+	master_durable_read_hook = NULL;
+	UT_ASSERT_EQ(cluster_gcs_block_resource_x_master_durable_tick(&work), RESOURCE_X_APPLY_APPLIED);
+	cluster_shared_config = false;
+}
+
+UT_TEST(test_resource_x_legacy_requester_rejects_conditional_decision_before_join)
+{
+	BufferTag tag = make_tag(155);
+	ResourceXDecodedFrame grant, image;
+	ResourceXRequesterJoinSnapshot snapshot;
+	char unchanged[sizeof(fake_pcm_entries)];
+
+	reset_fake_pcm_runtime(4);
+	cluster_node_id = 2;
+	cluster_pcm_lock_acquire(tag, PCM_LOCK_MODE_S);
+	cluster_pcm_lock_release(tag);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+				 RESOURCE_X_APPLY_APPLIED);
+	make_resource_x_remote_join_pair(tag, 2, &grant, &image);
+	/* Even an otherwise complete old grant must not erase the typed boundary. */
+	grant.has_acquire_decision = true;
+	memcpy(unchanged, &fake_pcm_entries, sizeof(unchanged));
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_requester_join_exact(&grant, 2, &snapshot),
+				 RESOURCE_X_APPLY_INVALID);
+	UT_ASSERT(memcmp(unchanged, &fake_pcm_entries, sizeof(unchanged)) == 0);
+	grant.has_acquire_decision = false;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_requester_join_exact(&grant, 2, &snapshot),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(snapshot.flags, RESOURCE_X_REQUESTER_JOIN_HAS_GRANT);
+}
+
+UT_TEST(test_resource_x_legacy_holder_rejects_conditional_decision_before_revoke)
+{
+	BufferTag tag = make_tag(175);
+	ResourceXDecodedFrame block;
+	char unchanged[sizeof(fake_pcm_entries)];
+
+	reset_fake_pcm_runtime(4);
+	cluster_node_id = 0;
+	cluster_pcm_lock_acquire(tag, PCM_LOCK_MODE_S);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+				 RESOURCE_X_APPLY_APPLIED);
+	block = make_resource_x_master_frame(RESOURCE_X_WIRE_BLOCK_TO_N, tag, 2, 0);
+	block.common.observed_mode = PCM_STATE_S;
+	block.common.target_mode = PCM_STATE_N;
+	block.common.source_candidate = 0;
+	block.common.retain_pi_if_dirty = 0;
+	block.has_acquire_decision = true;
+	memcpy(unchanged, &fake_pcm_entries, sizeof(unchanged));
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_block_to_n_exact(&block, 0), RESOURCE_X_APPLY_INVALID);
+	UT_ASSERT(memcmp(unchanged, &fake_pcm_entries, sizeof(unchanged)) == 0);
+	block.has_acquire_decision = false;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_block_to_n_exact(&block, 0), RESOURCE_X_APPLY_APPLIED);
+}
+
+
+/* Complete E binds at the original requester send handoff. No native grant,
+ * image or cancellation quiescence is supplied by these owner tests. */
+static bool
+episode_request(ResourceXDecodedFrame *request, ResourceXDecodedFrame *legacy, PcmState observed,
+				PcmState target, uint8 path)
+{
+	ResourceXAssertion a;
+	ResourceXAcquisitionRef terminal;
+	ResourceXWireReject reject;
+	uint8 bytes[RESOURCE_X_ACQUIRE_V3_BYTES];
+	uint16 len;
+	BufferTag tag = make_tag(892);
+	reset_fake_pcm_runtime(4);
+	cluster_node_id = 1;
+	fake_pcm_clock_us = 100;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT(resource_x_assertion_init(&tag, 1, &a));
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_bootstrap_round_step_exact(
+			&a, 0, 17, 31, 77, 51, 61, 9000000, 8900000, 100, 10000, false, 0, legacy, &terminal),
+		RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST);
+	*request = make_resource_x_acquire_request(tag, 1, path, observed, target);
+	request->common = legacy->common;
+	request->common.flags = 0;
+	request->common.observed_mode = observed;
+	request->common.target_mode = target;
+	request->body.acquire_intent.cluster_epoch = 17;
+	return cluster_resource_x_wire_encode(RESOURCE_X_MSG_ASSERT_X, request, bytes, sizeof(bytes),
+										  &len, &reject)
+		   && cluster_resource_x_wire_decode(RESOURCE_X_MSG_ASSERT_X, bytes, len, request, &reject);
+}
+
+static bool
+episode_begin(ResourceXDecodedFrame *request, ResourceXDecodedFrame *legacy,
+			  ResourceXIntentSlot *ticket, PcmState observed, PcmState target, uint8 path)
+{
+	ResourceXIntentResult result;
+	UT_ASSERT(episode_request(request, legacy, observed, target, path));
+	result = cluster_pcm_lock_resource_x_requester_send_begin_exact(request, 0, 1, 101, ticket);
+	UT_ASSERT_EQ(result, RESOURCE_X_INTENT_STAGED);
+	return result == RESOURCE_X_INTENT_STAGED;
+}
+
+UT_TEST(test_complete_request_original_owner_retains_first_fill_and_resident_modes)
+{
+	for (PcmState target = PCM_STATE_S; target <= PCM_STATE_X; target++)
+		for (PcmState observed = PCM_STATE_N; observed <= PCM_STATE_X; observed++) {
+			ResourceXDecodedFrame request, legacy;
+			ResourceXIntentSlot ticket;
+			if (!episode_begin(&request, &legacy, &ticket, observed, target,
+							   observed == PCM_STATE_N ? RESOURCE_X_ACQUIRE_FIRST_FILL
+													   : RESOURCE_X_ACQUIRE_RESIDENT))
+				continue;
+			UT_ASSERT_EQ(ticket.payload_bytes, 160);
+			UT_ASSERT_EQ(ticket.kind, RESOURCE_X_WIRE_ASSERT_X);
+			UT_ASSERT_EQ(ticket.send_episode, 1);
+			UT_ASSERT_EQ(ticket.logical_generation, 1);
+			UT_ASSERT_EQ(ticket.authority_generation, 0);
+			UT_ASSERT(cluster_pcm_lock_resource_x_requester_send_current_exact(&ticket));
+		}
+}
+
+UT_TEST(test_complete_request_successful_callback_does_not_rearm_request)
+{
+	ResourceXDecodedFrame request, legacy;
+	ResourceXIntentSlot ticket, retry;
+	if (!episode_begin(&request, &legacy, &ticket, PCM_STATE_N, PCM_STATE_X,
+					   RESOURCE_X_ACQUIRE_FIRST_FILL))
+		return;
+	UT_ASSERT(cluster_pcm_lock_resource_x_requester_send_complete_exact(&ticket, true, 102));
+	UT_ASSERT(!cluster_pcm_lock_resource_x_requester_send_current_exact(&ticket));
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_requester_send_begin_exact(&request, 0, 1, 10000000, &retry),
+		RESOURCE_X_INTENT_NOT_DUE);
+	UT_ASSERT(!cluster_pcm_lock_resource_x_requester_send_complete_exact(&ticket, true, 10000001));
+}
+
+UT_TEST(test_complete_request_failed_callback_does_not_rearm_request)
+{
+	ResourceXDecodedFrame request, legacy;
+	ResourceXIntentSlot ticket, retry;
+	if (!episode_begin(&request, &legacy, &ticket, PCM_STATE_N, PCM_STATE_S,
+					   RESOURCE_X_ACQUIRE_FIRST_FILL))
+		return;
+	UT_ASSERT(cluster_pcm_lock_resource_x_requester_send_complete_exact(&ticket, false, 102));
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_requester_send_begin_exact(&request, 0, 1, 10000000, &retry),
+		RESOURCE_X_INTENT_NOT_DUE);
+}
+
+UT_TEST(test_complete_request_changed_native_or_process_identity_cannot_borrow_episode)
+{
+	for (int n = 0; n < 9; n++) {
+		ResourceXDecodedFrame request, legacy, changed;
+		ResourceXIntentSlot ticket, rejected;
+		ResourceXWireReject reject;
+		uint8 bytes[160];
+		uint16 len;
+		if (!episode_begin(&request, &legacy, &ticket, PCM_STATE_N, PCM_STATE_X,
+						   RESOURCE_X_ACQUIRE_FIRST_FILL))
+			continue;
+		changed = request;
+		switch (n) {
+		case 0:
+			changed.body.acquire_intent.requester_incarnation++;
+			break;
+		case 1:
+			changed.body.acquire_intent.backend_generation++;
+			break;
+		case 2:
+			changed.body.acquire_intent.base_generation++;
+			break;
+		case 3:
+			changed.body.acquire_intent.reservation_token++;
+			break;
+		case 4:
+			changed.body.acquire_intent.cluster_epoch++;
+			break;
+		case 5:
+			changed.body.acquire_intent.r4_generation++;
+			break;
+		case 6:
+			changed.body.acquire_intent.backend_id++;
+			break;
+		case 7:
+			changed.body.acquire_intent.buffer_id++;
+			break;
+		case 8:
+			changed.body.acquire_intent.path = RESOURCE_X_ACQUIRE_RESIDENT;
+			break;
+		}
+		UT_ASSERT(cluster_resource_x_wire_encode(RESOURCE_X_MSG_ASSERT_X, &changed, bytes,
+												 sizeof(bytes), &len, &reject));
+		UT_ASSERT(
+			cluster_resource_x_wire_decode(RESOURCE_X_MSG_ASSERT_X, bytes, len, &changed, &reject));
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_requester_send_begin_exact(&changed, 0, 1, 1000000,
+																			&rejected),
+					 RESOURCE_X_INTENT_STALE);
+		UT_ASSERT(cluster_pcm_lock_resource_x_requester_send_current_exact(&ticket));
+		UT_ASSERT(
+			cluster_pcm_lock_resource_x_requester_send_complete_exact(&ticket, false, 1000001));
+	}
+}
+
+UT_TEST(test_complete_request_changed_mode_cannot_borrow_episode)
+{
+	ResourceXDecodedFrame request, legacy, changed;
+	ResourceXIntentSlot ticket, rejected;
+	if (!episode_begin(&request, &legacy, &ticket, PCM_STATE_N, PCM_STATE_X,
+					   RESOURCE_X_ACQUIRE_FIRST_FILL))
+		return;
+	changed = request;
+	changed.common.target_mode = PCM_STATE_S;
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_requester_send_begin_exact(&changed, 0, 1, 1000000, &rejected),
+		RESOURCE_X_INTENT_STALE);
+	changed = request;
+	changed.common.observed_mode = PCM_STATE_S;
+	changed.body.acquire_intent.path = RESOURCE_X_ACQUIRE_RESIDENT;
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_requester_send_begin_exact(&changed, 0, 1, 1000000, &rejected),
+		RESOURCE_X_INTENT_STALE);
+	UT_ASSERT(cluster_pcm_lock_resource_x_requester_send_current_exact(&ticket));
+}
+
+UT_TEST(test_complete_request_cannot_fall_back_to_bootstrap_or_local_proof)
+{
+	ResourceXDecodedFrame request, legacy;
+	ResourceXIntentSlot ticket, rejected;
+	if (!episode_begin(&request, &legacy, &ticket, PCM_STATE_N, PCM_STATE_X,
+					   RESOURCE_X_ACQUIRE_FIRST_FILL))
+		return;
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_requester_send_begin_exact(&legacy, 0, 1, 1000000, &rejected),
+		RESOURCE_X_INTENT_STALE);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_requester_send_begin_exact(&request, 0, 2, 1000000, &rejected),
+		RESOURCE_X_INTENT_STALE);
+	UT_ASSERT(cluster_pcm_lock_resource_x_requester_send_current_exact(&ticket));
+}
+
+UT_TEST(test_complete_request_old_ack_does_not_create_assert_or_change_owner)
+{
+	ResourceXDecodedFrame request, legacy, ack, output;
+	ResourceXIntentSlot ticket, retry;
+	if (!episode_begin(&request, &legacy, &ticket, PCM_STATE_N, PCM_STATE_X,
+					   RESOURCE_X_ACQUIRE_FIRST_FILL))
+		return;
+	ack = make_resource_x_bootstrap_ack_values(&legacy, 9, 71);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_bootstrap_round_accept_ack_exact(&ack, 0, 61, 77, 200, &output),
+		RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED);
+	UT_ASSERT_EQ(output.kind, 0);
+	UT_ASSERT(cluster_pcm_lock_resource_x_requester_send_current_exact(&ticket));
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_requester_send_begin_exact(&request, 0, 1, 1000000, &retry),
+		RESOURCE_X_INTENT_NOT_DUE);
+}
+
+UT_TEST(test_complete_request_follower_age_never_dispatches_or_allocates_new_attempt)
+{
+	ResourceXDecodedFrame request, legacy, output;
+	ResourceXIntentSlot ticket, retry;
+	ResourceXAcquisitionRef terminal;
+	if (!episode_begin(&request, &legacy, &ticket, PCM_STATE_N, PCM_STATE_X,
+					   RESOURCE_X_ACQUIRE_FIRST_FILL))
+		return;
+	UT_ASSERT(cluster_pcm_lock_resource_x_requester_send_complete_exact(&ticket, true, 102));
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_step_exact(
+					 &legacy.common.logical_assertion, 0, 17, 31, 77, 51, 61, 20000000, 8900000,
+					 10000000, 10000, false, 0, &output, &terminal),
+				 RESOURCE_X_BOOTSTRAP_ROUND_WAIT);
+	UT_ASSERT_EQ(output.kind, 0);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_requester_send_begin_exact(&request, 0, 1, 10000001, &retry),
+		RESOURCE_X_INTENT_NOT_DUE);
+}
+
+UT_TEST(test_complete_request_existing_legacy_physical_owner_cannot_be_replaced)
+{
+	ResourceXDecodedFrame request, legacy;
+	ResourceXIntentSlot old, rejected;
+	UT_ASSERT(episode_request(&request, &legacy, PCM_STATE_N, PCM_STATE_X,
+							  RESOURCE_X_ACQUIRE_FIRST_FILL));
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_requester_send_begin_exact(&legacy, 0, 1, 101, &old),
+				 RESOURCE_X_INTENT_STAGED);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_requester_send_begin_exact(&request, 0, 1, 102, &rejected),
+		RESOURCE_X_INTENT_STALE);
+	UT_ASSERT(cluster_pcm_lock_resource_x_requester_send_current_exact(&old));
+}
+
+UT_TEST(test_complete_request_wire_corruption_before_claim_preserves_legacy_owner)
+{
+	ResourceXDecodedFrame request, legacy, changed;
+	ResourceXIntentSlot old, rejected;
+	UT_ASSERT(episode_request(&request, &legacy, PCM_STATE_N, PCM_STATE_X,
+							  RESOURCE_X_ACQUIRE_FIRST_FILL));
+	changed = request;
+	changed.body.acquire_intent.reservation_token = 0;
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_requester_send_begin_exact(&changed, 0, 1, 101, &rejected),
+		RESOURCE_X_INTENT_STALE);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_requester_send_begin_exact(&legacy, 0, 1, 102, &old),
+				 RESOURCE_X_INTENT_STAGED);
+}
+
+UT_TEST(test_complete_request_reconfiguration_preserves_semantic_debt_after_physical_callback)
+{
+	for (int sent = 0; sent <= 1; sent++) {
+		ResourceXDecodedFrame request, legacy;
+		ResourceXIntentSlot ticket;
+		ResourceXReconfigToken token;
+		ResourceXReconfigBatch batch;
+		ResourceXReconfigStats stats;
+		ResourceXZeroResidualProof zero;
+
+		if (!episode_begin(&request, &legacy, &ticket, PCM_STATE_N, PCM_STATE_X,
+						   RESOURCE_X_ACQUIRE_FIRST_FILL))
+			continue;
+		UT_ASSERT(
+			cluster_pcm_lock_resource_x_requester_send_complete_exact(&ticket, sent != 0, 102));
+		UT_ASSERT(cluster_resource_x_reconfig_freeze_exact(17, 18, 0, &token));
+		UT_ASSERT_EQ(cluster_resource_x_reconfig_sweep(&token, 4, &batch),
+					 RESOURCE_X_RECONFIG_ORPHAN);
+		UT_ASSERT_EQ(batch.orphan_count, 1);
+		UT_ASSERT_EQ(batch.residual_count, 1);
+		UT_ASSERT(!cluster_resource_x_reconfig_zero_proof_exact(&token, &zero));
+		UT_ASSERT(!cluster_resource_x_reconfig_thaw_exact(&token));
+		cluster_resource_x_reconfig_stats_snapshot(&stats);
+		UT_ASSERT_EQ(stats.orphan_count, 1);
+		UT_ASSERT(!cluster_pcm_lock_resource_x_requester_send_complete_exact(&ticket, true, 103));
+	}
 }
 
 int
 main(void)
 {
 	setvbuf(stdout, NULL, _IOLBF, 0);
-	UT_PLAN(355);
+	UT_PLAN(417);
+	/* Observe the actual startup state before any runtime fixture overrides
+	 * the postmaster GUC or initializes shared PCM state and counters. */
+	UT_RUN(test_pcm_grd_max_entries_default_is_minus_one);
+	UT_RUN(test_pcm_disable_path_counters_return_zero);
 	UT_RUN(test_pcm_normal_stop_missing_is_not_empty);
+	UT_RUN(test_pcm_wait_graph_copy_is_owned_and_busy_never_waits);
+	UT_RUN(test_pcm_wait_graph_retained_block_is_owned_after_slot_retirement);
+
+	UT_RUN(test_resource_x_pi_complete_resumes_native_master_without_new_assert);
+	UT_RUN(test_resource_x_master_work_never_substitutes_for_pi_or_admission);
+	UT_RUN(test_resource_x_master_work_rejects_stale_capture_before_io);
+	UT_RUN(test_resource_x_master_work_rechecks_after_storage_io);
+	UT_RUN(test_resource_x_master_work_duplicate_and_error_leave_original_owner);
 
 	UT_RUN(test_pcm_lock_mode_constant_aliases_match_pcm_state);
 	UT_RUN(test_pcm_lock_transition_count_is_9);
 	UT_RUN(test_pcm_lock_transition_enum_values_are_1_to_9);
-	UT_RUN(test_pcm_grd_max_entries_default_is_minus_one);
 	UT_RUN(test_pcm_buffer_desc_invariants_hold_at_stage_2_30);
 	UT_RUN(test_pcm_lock_module_init_symbol_is_callable);
 	UT_RUN(test_pcm_trans_1_n_to_s_validator_accepts);
@@ -23196,9 +27437,9 @@ main(void)
 	UT_RUN(test_pcm_trans_8_s_to_n_release_validator_accepts);
 	UT_RUN(test_pcm_trans_9_cleanout_validator_reachable_but_apply_fail_closed);
 	UT_RUN(test_pcm_illegal_transition_validator_rejects);
-	UT_RUN(test_pcm_disable_path_counters_return_zero);
 	UT_RUN(test_pcm_wait_margin_keeps_each_ratio_pair_and_separate_lifetimes);
 	UT_RUN(test_resource_x_trace_is_exact_bounded_and_cannot_erase_unexported_evidence);
+	UT_RUN(test_resource_x_trace_reserves_capacity_for_high_signal_events);
 	UT_RUN(test_resource_x_trace_observes_actual_head_and_same_ref_waiters);
 	UT_RUN(test_resource_x_trace_preserves_physical_authority_image_flags);
 	UT_RUN(test_pcm_vm_metrics_distinguish_requests_completions_and_latency);
@@ -23223,7 +27464,9 @@ main(void)
 	UT_RUN(test_pcm_d5_bounded_reclaim_never_exceeds_probe_budget);
 	UT_RUN(test_pcm_d5_last_holder_release_fast_retires_exact_binding);
 	UT_RUN(test_pcm_d5_remote_master_s_eviction_fast_retires_closed_requester_projection);
+	UT_RUN(test_aux_eviction_identifies_the_original_space_tag_and_remote_master);
 	UT_RUN(test_pcm_d5_remote_master_s_eviction_never_retires_rebound_projection);
+	UT_RUN(test_pcm_saved_s_eviction_cannot_release_an_exclusive_grant);
 	UT_RUN(test_pcm_d7_remote_s_eviction_closes_pending_x_to_s_master_state);
 	UT_RUN(test_pcm_d5_durable_pi_discard_fast_retires_exact_binding);
 	UT_RUN(test_shared_pi_responsibilities_survive_legacy_retirement);
@@ -23240,6 +27483,8 @@ main(void)
 	UT_RUN(test_resource_x_probe_t3_wait_window_observes_retired_duplicate);
 	UT_RUN(test_resource_x_executor_admission_is_formation_exact_and_balanced);
 	UT_RUN(test_resource_x_native_gate_snapshot_and_exact_fail_closed);
+	UT_RUN(freeze_wakes_original_pcm_waiter_immediately);
+	UT_RUN(fail_closed_wakes_original_pcm_waiter_immediately);
 	UT_RUN(test_resource_x_reconfig_freeze_closes_activation_drains_and_thaws_empty);
 	UT_RUN(test_resource_x_reconfig_pending_freeze_binds_only_published_formation);
 	UT_RUN(test_resource_x_cutover_formation_pair_is_native_not_r4_arithmetic);
@@ -23258,7 +27503,29 @@ main(void)
 	UT_RUN(test_resource_x_remote_admission_is_one_canonical_transaction);
 	UT_RUN(test_resource_x_bootstrap_receipt_drift_invalidates_but_keeps_floor);
 	UT_RUN(test_resource_x_bootstrap_terminal_retire_clears_binding_not_floor);
+	UT_RUN(test_resource_x_preassert_replacement_requires_exact_empty_canonical);
+	UT_RUN(test_resource_x_hot_bootstrap_behind_both_scanner_cursors);
+	UT_RUN(test_resource_x_hot_source_forward_claim_preserves_release_and_scanner);
+	UT_RUN(test_resource_x_hot_stale_slot_hints_coalesce);
+	UT_RUN(test_resource_x_hot_ring_overflow_leaves_last_head_scannable);
+	UT_RUN(test_resource_x_acquire_queue_retains_complete_native_episode);
+	UT_RUN(test_resource_x_acquire_queue_duplicate_and_drift_keep_original);
+	UT_RUN(test_resource_x_acquire_queue_fifo_and_same_requester_capacity);
+	UT_RUN(test_resource_x_acquire_queue_cancel_is_full_episode_exact);
+	UT_RUN(test_resource_x_acquire_queue_floor_survives_cancel_and_late_work);
+	UT_RUN(test_resource_x_acquire_queue_never_uses_legacy_ack_or_assert);
+	UT_RUN(test_resource_x_acquire_queue_stop_seal_keeps_only_existing_work);
+	UT_RUN(test_resource_x_acquire_queue_reconfig_retires_identity_not_floor);
+	UT_RUN(test_resource_x_acquire_queue_untyped_death_preserves_exact_episode);
+	UT_RUN(test_resource_x_acquire_queue_checks_identity_before_mutation);
+	UT_RUN(test_resource_x_acquire_queue_legacy_receipt_retirement_preserves_fifo);
+	UT_RUN(test_resource_x_higher_preassert_attempt_retires_receipt_before_fifo);
+	UT_RUN(test_resource_x_preassert_replacement_keeps_same_lower_and_foreign_receipts);
+	UT_RUN(test_resource_x_preassert_replacement_keeps_consumed_canonical_authority);
 	UT_RUN(test_resource_x_bootstrap_dispatches_one_current_base_at_a_time);
+	UT_RUN(test_resource_x_wait_trace_keeps_exact_master_queue_and_unlocked_logging);
+	UT_RUN(test_resource_x_bootstrap_active_queue_rejects_ingress_drift);
+	UT_RUN(test_resource_x_bootstrap_active_queue_rejects_outbound_drift);
 	UT_RUN(test_resource_x_bootstrap_r8_clears_old_binding_not_attempt_floor);
 	UT_RUN(test_resource_x_bootstrap_round_fans_in_and_retries_same_attempt);
 	UT_RUN(test_resource_x_node_fanin_ignores_caller_deadline_and_retry_slice);
@@ -23267,6 +27534,7 @@ main(void)
 	UT_RUN(test_resource_x_exact_ack_sample_before_retry_is_not_failure);
 	UT_RUN(test_resource_x_head_budget_and_owned_progress_are_independent);
 	UT_RUN(test_resource_x_round_wait_rechecks_progress_in_finite_slices);
+	UT_RUN(test_resource_x_shutdown_unwinds_bootstrap_cv_and_pin);
 	UT_RUN(test_resource_x_reply_wait_metrics_are_shared_and_bucket_exact);
 	UT_RUN(test_resource_x_expired_follower_cannot_cancel_live_head);
 	UT_RUN(test_resource_x_post_ack_rejected_follower_preserves_shared_head);
@@ -23279,6 +27547,7 @@ main(void)
 	UT_RUN(test_resource_x_s_caller_retains_ack_local_proof_admission);
 	UT_RUN(test_resource_x_bootstrap_round_binds_exact_direct_init_reservation);
 	UT_RUN(test_resource_x_dispatch_observation_projects_existing_claim_without_mutation);
+	UT_RUN(test_pre_assert_clear_keeps_retained_request_and_cancel_floor);
 	UT_RUN(test_resource_x_pre_assert_authority_drift_cannot_discard_admitted_capable_round);
 	UT_RUN(test_resource_x_direct_init_observer_is_join_only_and_keeps_round_deadline);
 	UT_RUN(test_resource_x_terminal_local_owner_serializes_recycle_and_revoke);
@@ -23315,6 +27584,7 @@ main(void)
 	UT_RUN(test_cached_x_eviction_keeps_logical_pi_after_release);
 	UT_RUN(test_resource_x_local_master_release_keeps_cached_cover_until_commit);
 	UT_RUN(test_shared_local_master_release_preserves_cover_and_retirement_candidate);
+	UT_RUN(test_resource_x_local_master_release_preserves_prior_physical_history);
 	UT_RUN(test_resource_x_local_n_without_evicting_owner_is_post_mutation_ambiguity);
 	UT_RUN(test_resource_x_terminal_remote_holder_binds_exact_final_authority);
 	UT_RUN(test_resource_x_adapter_adopts_only_exact_pristine_legacy_base);
@@ -23322,6 +27592,7 @@ main(void)
 	UT_RUN(test_resource_x_settled_retirement_tombstone_replays_and_frees_live_slot);
 	UT_RUN(test_pi_write_master_exact_retirement);
 	UT_RUN(test_pi_write_master_requires_physical_confirmation);
+	UT_RUN(test_pi_candidate_scan_returns_all_versioned_pages_without_skipping);
 	UT_RUN(test_pi_master_rejects_unqualified_foreign_ack_and_scans_bounded);
 	UT_RUN(test_pi_completion_requires_entire_unique_confirmation_set);
 	UT_RUN(test_shared_eviction_release_retires_through_the_original_storage_cut);
@@ -23330,6 +27601,7 @@ main(void)
 	UT_RUN(test_shared_remote_holder_downgrade_registers_cached_reader);
 	UT_RUN(test_nonshared_legacy_grant_keeps_original_behavior);
 	UT_RUN(test_pi_storage_cut_tracks_n_s_and_rejects_changed_authority);
+	UT_RUN(test_queued_acquire_publishes_disk_after_storage_or_structural_PI_retirement);
 	UT_RUN(test_pi_storage_cut_allows_waiting_storage_x_without_grant);
 	UT_RUN(test_pi_write_master_refuses_later_handoff_and_pending);
 	UT_RUN(test_structural_master_completion_retires_only_the_exact_local_set);
@@ -23377,8 +27649,12 @@ main(void)
 	UT_RUN(test_resource_x_actual_wait_does_not_reject_own_terminal_delivery);
 	UT_RUN(test_resource_x_terminal_delivery_holds_reference_until_release);
 	UT_RUN(test_resource_x_install_follow_waits_for_delivery_release);
+	UT_RUN(test_resource_x_install_trace_keeps_queue_continuations_separate);
 	UT_RUN(test_resource_x_delivery_release_before_sleep_and_original_deadline);
 	UT_RUN(test_resource_x_observed_step_preserves_strict_successor_proof);
+	UT_RUN(test_eviction_waits_only_for_completable_delivery);
+	UT_RUN(test_legacy_x_release_waits_for_original_delivery);
+	UT_RUN(test_legacy_x_release_and_downgrade_report_malformed_target);
 	UT_RUN(test_resource_x_wait_threshold_does_not_fail_owned_delivery);
 	UT_RUN(test_resource_x_delayed_image_uses_same_live_authority_after_threshold);
 	UT_RUN(test_resource_x_lost_image_replays_pair_after_physical_completion);
@@ -23401,8 +27677,8 @@ main(void)
 	UT_RUN(test_resource_x_predecessor_newer_pair_does_not_hide_contradictions);
 	UT_RUN(test_resource_x_predecessor_malformed_pair_is_not_progress);
 	UT_RUN(test_resource_x_gcs_predecessor_reobserve_is_not_authority);
-	UT_RUN(test_resource_x_s_predecessor_cancels_only_unbound_preassert_round);
-	UT_RUN(test_resource_x_s_predecessor_cancellation_supersedes_old_wait);
+	UT_RUN(test_resource_x_s_predecessor_preserves_dispatched_request);
+	UT_RUN(test_resource_x_s_predecessor_settlement_preserves_original_wait);
 	UT_RUN(test_resource_x_source_settlement_accepts_multi_blocker_authority_span);
 	UT_RUN(test_resource_x_source_settlement_drains_only_the_exact_retained_pair);
 	UT_RUN(test_resource_x_delegated_source_settlement_drains_only_exact_final);
@@ -23416,6 +27692,9 @@ main(void)
 	UT_RUN(test_resource_x_remote_retain_reuse_orders_by_proven_current_authority);
 	UT_RUN(test_resource_x_delegated_reentry_requires_physical_cover_and_drain);
 	UT_RUN(test_resource_x_retained_source_replay_outlives_handoff_age);
+	UT_RUN(test_resource_x_corrupt_probe_waits_for_new_wake_or_release);
+	UT_RUN(test_resource_x_content_release_requeues_exact_source_without_new_frame);
+	UT_RUN(test_resource_x_parked_source_retires_with_exact_owner);
 	UT_RUN(test_resource_x_deferred_source_pin_claim_is_exact_and_single_owner);
 	UT_RUN(test_resource_x_deferred_source_rejects_corruption_exhaustion_and_reconfig);
 	UT_RUN(test_resource_x_source_replay_observes_concurrent_finish_publication);
@@ -23490,6 +27769,7 @@ main(void)
 	UT_RUN(test_stop_seal_unreceipted_assert_is_new_but_replay_is_not);
 	UT_RUN(test_stop_seal_keeps_original_identity_validation_first);
 	UT_RUN(test_stop_seal_service_new_round_but_not_existing_round_or_backend);
+	UT_RUN(test_resident_first_grant_uses_reservation_token_after_slot_reuse);
 	UT_RUN(test_local_pi_keeps_first_and_latest_across_master_changes);
 	UT_RUN(test_output_retry_pi_absence_is_read_only_and_nonblocking);
 	UT_RUN(test_local_pi_rejects_unqualified_replacement_without_losing_anchors);
@@ -23534,6 +27814,21 @@ main(void)
 	UT_RUN(test_pi_relation_scan_never_retires_master_or_local_pi);
 	UT_RUN(test_pi_relation_scan_refuses_orphan_and_preheld_lock);
 	UT_RUN(test_pi_relation_scan_rejects_wrong_gate_and_pending_transfer);
+	UT_RUN(test_pcm_wait_graph_claim_identity_is_original_not_proc_slot_sample);
+	UT_RUN(test_pcm_wait_graph_local_owner_preserves_holder_and_successor);
+	UT_RUN(test_resource_x_legacy_requester_rejects_conditional_decision_before_join);
+	UT_RUN(test_resource_x_legacy_holder_rejects_conditional_decision_before_revoke);
+	UT_RUN(test_complete_request_original_owner_retains_first_fill_and_resident_modes);
+	UT_RUN(test_complete_request_successful_callback_does_not_rearm_request);
+	UT_RUN(test_complete_request_failed_callback_does_not_rearm_request);
+	UT_RUN(test_complete_request_changed_native_or_process_identity_cannot_borrow_episode);
+	UT_RUN(test_complete_request_changed_mode_cannot_borrow_episode);
+	UT_RUN(test_complete_request_cannot_fall_back_to_bootstrap_or_local_proof);
+	UT_RUN(test_complete_request_old_ack_does_not_create_assert_or_change_owner);
+	UT_RUN(test_complete_request_follower_age_never_dispatches_or_allocates_new_attempt);
+	UT_RUN(test_complete_request_existing_legacy_physical_owner_cannot_be_replaced);
+	UT_RUN(test_complete_request_wire_corruption_before_claim_preserves_legacy_owner);
+	UT_RUN(test_complete_request_reconfiguration_preserves_semantic_debt_after_physical_callback);
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;
 }

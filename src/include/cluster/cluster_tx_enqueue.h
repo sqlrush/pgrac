@@ -104,11 +104,11 @@ extern ClusterTxwResult cluster_tx_enqueue_wait_current_mx(const ClusterTTStatus
 /*
  * cluster_txw_wake_waiters — wake every backend waiting on holder_key.
  *
- *   Called from the TT-status-hint apply path when a holder transaction's
- *   status becomes terminal (COMMITTED/ABORTED), and from the dead-holder /
- *   reconfig fence path.  Matches on the FULL 24B key (H1):  the same
- *   (origin, xid, epoch) with a different undo_segment_id / tt_slot_id (slot
- *   reuse) must NOT be woken.
+ *   Called after any terminal TT publication (direct install, prepared-
+ *   commit resolution, or hint apply), and from the dead-holder / reconfig
+ *   fence path. SOURCE matches its full key. TARGET can take an advisory
+ *   latch signal for a matching origin, xid and TT slot. The waiter must
+ *   recheck its original full locator and wrap on every wake.
  */
 extern void cluster_txw_wake_waiters(const ClusterTTStatusKey *holder_key);
 
@@ -121,6 +121,21 @@ extern void cluster_tx_enqueue_shmem_register(void);
 extern uint64 cluster_txw_get_wait_count(void);
 extern uint64 cluster_txw_get_wakeup_count(void);
 extern uint64 cluster_txw_get_timeout_count(void);
+
+/* Diagnostic value copies only; neither form is a transaction verdict.
+ * kind uses the native slot discriminator: 1 SOURCE, 2 TARGET, 3 current-MX.
+ * False means unavailable/invalid, never an initialized empty observation.
+ * required counts every active slot; copied may be smaller than required.
+ * The original waiter storage, counters and wake/exit lifecycle are unchanged. */
+typedef struct ClusterTxWaitSnapshot {
+	int procno;
+	uint32 kind;
+	ClusterTTStatusKey source_key;
+	ClusterTxLocator target_locator;
+} ClusterTxWaitSnapshot;
+
+extern bool cluster_tx_enqueue_snapshot(ClusterTxWaitSnapshot *out, int capacity, int *copied,
+										int *required);
 
 #endif /* USE_PGRAC_CLUSTER */
 

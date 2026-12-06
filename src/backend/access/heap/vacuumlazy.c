@@ -28,6 +28,12 @@
  * IDENTIFICATION
  *	  src/backend/access/heap/vacuumlazy.c
  *
+ * PGRAC MODIFICATIONS
+ *    Modified by: SqlRush <sqlrush@gmail.com>
+ *    Retain shared relation version identity during native maintenance and
+ *    preserve peer MultiXact pages and freeze cutoffs until their references
+ *    can be maintained safely.
+ *
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
@@ -69,6 +75,7 @@
 /* PGRAC: native maintenance retains pre-lock relation version identity. */
 #include "catalog/pg_control.h"
 #include "cluster/cluster_guc.h"
+#include "cluster/cluster_mode.h"
 #include "cluster/cluster_space_storage.h"
 #include "cluster/storage/cluster_smgr.h"
 #endif
@@ -150,11 +157,14 @@ typedef struct LVRelState
 {
 	/* Target heap relation and its indexes */
 	Relation	rel;
+	bool		shared_maintenance_restricted;
 	Relation   *indrels;
 	int			nindexes;
 #ifdef USE_PGRAC_CLUSTER
 	bool		versioned;
 	ClusterSpaceIdentity identity;
+	BlockNumber shared_mx_deferred_pages;
+	int64		shared_mx_deferred_tuples;
 #endif
 
 	/* Buffer access strategy and parallel vacuum state */
@@ -253,6 +263,9 @@ typedef struct LVSavedErrInfo
 
 /* non-export function prototypes */
 static void lazy_scan_heap(LVRelState *vacrel);
+#ifdef USE_PGRAC_CLUSTER
+static bool lazy_scan_shared_mx(LVRelState *vacrel, Page page, BlockNumber blkno);
+#endif
 static BlockNumber lazy_scan_skip(LVRelState *vacrel, Buffer *vmbuffer,
 								  BlockNumber next_block,
 								  bool *next_unskippable_allvis,
@@ -310,6 +323,11 @@ static void restore_vacuum_error_info(LVRelState *vacrel,
  *
  *		At entry, we have already established a transaction and opened
  *		and locked the relation.
+ *
+ * PGRAC modifications by SqlRush <sqlrush@gmail.com>:
+ * What changed: Retained peer MX pages suppress both freeze cutoffs and are
+ * reported by the common instrumentation path.
+ * Why: Unexamined references cannot authorize removal of their history.
  */
 void
 heap_vacuum_rel(Relation rel, VacuumParams *params,
@@ -376,6 +394,7 @@ heap_vacuum_rel(Relation rel, VacuumParams *params,
 
 	/* Set up high level stuff about rel and its indexes */
 	vacrel->rel = rel;
+	vacrel->shared_maintenance_restricted = cluster_heap_maintenance_restricted(rel);
 #ifdef USE_PGRAC_CLUSTER
 	/* Copy before any heap content lock; the relation lifecycle lock stays held. */
 	vacrel->versioned = cluster_shared_config
@@ -388,6 +407,13 @@ heap_vacuum_rel(Relation rel, VacuumParams *params,
 	vac_open_indexes(vacrel->rel, RowExclusiveLock, &vacrel->nindexes,
 					 &vacrel->indrels);
 	vacrel->bstrategy = bstrategy;
+	/* PGRAC: an explicit request must not report deferred freezing as done. */
+	if (vacrel->shared_maintenance_restricted && (params->options & VACOPT_FREEZE))
+		ereport(WARNING,
+				(errcode(ERRCODE_WARNING),
+				 errmsg("freezing of shared heap %s is deferred", vacrel->relname),
+				 errhint("VACUUM scans the relation but does not advance relfrozenxid or relminmxid.")));
+
 	if (instrument && vacrel->nindexes > 0)
 	{
 		/* Copy index names used by instrumentation (not error reporting) */
@@ -561,14 +587,25 @@ heap_vacuum_rel(Relation rel, VacuumParams *params,
 	 * value >= FreezeLimit, and relminmxid to a value >= MultiXactCutoff.
 	 * Non-aggressive VACUUMs may advance them by any amount, or not at all.
 	 */
-	Assert(vacrel->NewRelfrozenXid == vacrel->cutoffs.OldestXmin ||
+	Assert(vacrel->shared_maintenance_restricted ||
+		   vacrel->NewRelfrozenXid == vacrel->cutoffs.OldestXmin ||
 		   TransactionIdPrecedesOrEquals(vacrel->aggressive ? vacrel->cutoffs.FreezeLimit :
 										 vacrel->cutoffs.relfrozenxid,
 										 vacrel->NewRelfrozenXid));
-	Assert(vacrel->NewRelminMxid == vacrel->cutoffs.OldestMxact ||
+	Assert(vacrel->shared_maintenance_restricted ||
+		   vacrel->NewRelminMxid == vacrel->cutoffs.OldestMxact ||
 		   MultiXactIdPrecedesOrEquals(vacrel->aggressive ? vacrel->cutoffs.MultiXactCutoff :
 									   vacrel->cutoffs.relminmxid,
 									   vacrel->NewRelminMxid));
+#ifdef USE_PGRAC_CLUSTER
+	/* PGRAC: unexamined members cannot authorize either freeze cutoff. */
+	if (vacrel->shared_maintenance_restricted || vacrel->shared_mx_deferred_pages > 0)
+	{
+		vacrel->NewRelfrozenXid = InvalidTransactionId;
+		vacrel->NewRelminMxid = InvalidMultiXactId;
+	}
+	else
+#endif
 	if (vacrel->skippedallvis)
 	{
 		/*
@@ -586,7 +623,15 @@ heap_vacuum_rel(Relation rel, VacuumParams *params,
 	 * pg_class.relpages to
 	 */
 	new_rel_pages = vacrel->rel_pages;	/* After possible rel truncation */
-	visibilitymap_count(rel, &new_rel_allvisible, NULL);
+	/* PGRAC: raw positive bits cannot authorize shared visibility statistics. */
+	if (vacrel->shared_maintenance_restricted)
+	{
+		Assert(vacrel->NewRelfrozenXid == InvalidTransactionId &&
+			   vacrel->NewRelminMxid == InvalidMultiXactId && vacrel->frozen_pages == 0);
+		new_rel_allvisible = 0;
+	}
+	else
+		visibilitymap_count(rel, &new_rel_allvisible, NULL);
 	if (new_rel_allvisible > new_rel_pages)
 		new_rel_allvisible = new_rel_pages;
 
@@ -689,6 +734,17 @@ heap_vacuum_rel(Relation rel, VacuumParams *params,
 							 (long long) vacrel->tuples_deleted,
 							 (long long) vacrel->new_rel_tuples,
 							 (long long) vacrel->recently_dead_tuples);
+#ifdef USE_PGRAC_CLUSTER
+			/* PGRAC: report retention in manual and automatic VACUUM logs. */
+			if (vacrel->shared_maintenance_restricted)
+				appendStringInfoString(&buf,
+					_("shared freeze deferred; relfrozenxid and relminmxid not advanced\n"));
+			if (vacrel->shared_mx_deferred_pages > 0)
+				appendStringInfo(&buf,
+					_("shared MultiXact references retained: %u pages, %lld tuples; relfrozenxid and relminmxid not advanced\n"),
+					vacrel->shared_mx_deferred_pages,
+					(long long) vacrel->shared_mx_deferred_tuples);
+#endif
 			if (vacrel->missed_dead_tuples > 0)
 				appendStringInfo(&buf,
 								 _("tuples missed: %lld dead from %u pages not removed due to cleanup lock contention\n"),
@@ -879,6 +935,11 @@ lazy_clear_visibility_versioned(Relation rel, const ClusterSpaceIdentity *identi
  *		However, we process indexes in full every time lazy_vacuum is called,
  *		which makes index processing very inefficient when memory is in short
  *		supply.
+ *
+ * PGRAC modifications by SqlRush <sqlrush@gmail.com>:
+ * What changed: Both lock branches preserve peer MX pages before native
+ * pruning or member enumeration.
+ * Why: Cleanup locking does not provide remote member authority.
  */
 
 static void
@@ -1032,6 +1093,15 @@ lazy_scan_heap(LVRelState *vacrel)
 				continue;
 			}
 
+#ifdef USE_PGRAC_CLUSTER
+			/* PGRAC: retain references before native member enumeration. */
+			if (lazy_scan_shared_mx(vacrel, page, blkno))
+			{
+				UnlockReleaseBuffer(buf);
+				continue;
+			}
+#endif
+
 			/* Collect LP_DEAD items in dead_items array, count tuples */
 			if (lazy_scan_noprune(vacrel, buf, blkno, page, &hastup,
 								  &recordfreespace))
@@ -1069,6 +1139,15 @@ lazy_scan_heap(LVRelState *vacrel)
 			/* Processed as new/empty page (lock and pin released) */
 			continue;
 		}
+
+#ifdef USE_PGRAC_CLUSTER
+		/* PGRAC: cleanup ownership does not prove peer member state. */
+		if (lazy_scan_shared_mx(vacrel, page, blkno))
+		{
+			UnlockReleaseBuffer(buf);
+			continue;
+		}
+#endif
 
 		/*
 		 * Prune, freeze, and count tuples.
@@ -1148,7 +1227,8 @@ lazy_scan_heap(LVRelState *vacrel)
 		 * Handle setting visibility map bit based on information from the VM
 		 * (as of last lazy_scan_skip() call), and from prunestate
 		 */
-		if (!all_visible_according_to_vm && prunestate.all_visible)
+		if (!vacrel->shared_maintenance_restricted &&
+			!all_visible_according_to_vm && prunestate.all_visible)
 		{
 			uint8		flags = VISIBILITYMAP_ALL_VISIBLE;
 
@@ -1245,7 +1325,8 @@ lazy_scan_heap(LVRelState *vacrel)
 		 * mark it as all-frozen.  Note that all_frozen is only valid if
 		 * all_visible is true, so we must check both prunestate fields.
 		 */
-		else if (all_visible_according_to_vm && prunestate.all_visible &&
+		else if (!vacrel->shared_maintenance_restricted &&
+				 all_visible_according_to_vm && prunestate.all_visible &&
 				 prunestate.all_frozen &&
 				 !VM_ALL_FROZEN(vacrel->rel, blkno, &vmbuffer))
 		{
@@ -1360,6 +1441,47 @@ lazy_scan_heap(LVRelState *vacrel)
 		lazy_cleanup_all_indexes(vacrel);
 }
 
+#ifdef USE_PGRAC_CLUSTER
+/*
+ * Preserve a peer MX page while holding its original share or cleanup lock.
+ * The physical tuple count follows the shared maintenance KEEP convention;
+ * it does not assert transaction visibility or release any reference.
+ */
+static bool
+lazy_scan_shared_mx(LVRelState *vacrel, Page page, BlockNumber blkno)
+{
+	OffsetNumber maxoff;
+	int64		tuples = 0;
+	bool		has_multi = false;
+
+	if (!vacrel->versioned || !cluster_peer_mode_enabled())
+		return false;
+
+	maxoff = PageGetMaxOffsetNumber(page);
+	for (OffsetNumber offnum = FirstOffsetNumber; offnum <= maxoff;
+		 offnum = OffsetNumberNext(offnum))
+	{
+		ItemId		item = PageGetItemId(page, offnum);
+		HeapTupleHeader tuple;
+
+		if (!ItemIdIsNormal(item))
+			continue;
+		tuple = (HeapTupleHeader) PageGetItem(page, item);
+		tuples++;
+		if (tuple->t_infomask & HEAP_XMAX_IS_MULTI)
+			has_multi = true;
+	}
+	if (!has_multi)
+		return false;
+
+	vacrel->shared_mx_deferred_pages++;
+	vacrel->shared_mx_deferred_tuples += tuples;
+	vacrel->live_tuples += tuples;
+	vacrel->nonempty_pages = blkno + 1;
+	return true;
+}
+#endif
+
 /*
  *	lazy_scan_skip() -- set up range of skippable blocks using visibility map.
  *
@@ -1391,6 +1513,13 @@ lazy_scan_skip(LVRelState *vacrel, Buffer *vmbuffer, BlockNumber next_block,
 				nskippable_blocks = 0;
 	bool		skipsallvis = false;
 
+	/* PGRAC: do not even consult raw VM bits to skip shared heap work. */
+	if (vacrel->shared_maintenance_restricted)
+	{
+		*next_unskippable_allvis = false;
+		*skipping_current_range = false;
+		return next_block;
+	}
 	*next_unskippable_allvis = true;
 	while (next_unskippable_block < rel_pages)
 	{
@@ -1560,7 +1689,7 @@ lazy_scan_new_or_empty(LVRelState *vacrel, Buffer buf, BlockNumber blkno,
 		 * Unlike new pages, empty pages are always set all-visible and
 		 * all-frozen.
 		 */
-		if (!PageIsAllVisible(page))
+		if (!vacrel->shared_maintenance_restricted && !PageIsAllVisible(page))
 		{
 #ifdef USE_PGRAC_CLUSTER
 			/* PGRAC: shared initialization already has its own version/WAL.
@@ -1705,8 +1834,8 @@ retry:
 	 */
 	prunestate->hastup = false;
 	prunestate->has_lpdead_items = false;
-	prunestate->all_visible = true;
-	prunestate->all_frozen = true;
+	prunestate->all_visible = !vacrel->shared_maintenance_restricted;
+	prunestate->all_frozen = !vacrel->shared_maintenance_restricted;
 	prunestate->visibility_cutoff_xid = InvalidTransactionId;
 
 	for (offnum = FirstOffsetNumber;
@@ -1876,6 +2005,10 @@ retry:
 
 		prunestate->hastup = true;	/* page makes rel truncation unsafe */
 
+		/* PGRAC: retention must not become a freeze plan or cutoff proof. */
+		if (vacrel->shared_maintenance_restricted)
+			continue;
+
 		/* Tuple with storage -- consider need to freeze */
 		if (heap_prepare_freeze_tuple(tuple.t_data, &vacrel->cutoffs, &pagefrz,
 									  &frozen[tuples_frozen], &totally_frozen))
@@ -1907,7 +2040,11 @@ retry:
 	 * freeze when pruning generated an FPI, if doing so means that we set the
 	 * page all-frozen afterwards (might not happen until final heap pass).
 	 */
-	if (pagefrz.freeze_required || tuples_frozen == 0 ||
+	if (vacrel->shared_maintenance_restricted)
+	{
+		Assert(tuples_frozen == 0 && !prunestate->all_visible && !prunestate->all_frozen);
+	}
+	else if (pagefrz.freeze_required || tuples_frozen == 0 ||
 		(prunestate->all_visible && prunestate->all_frozen &&
 		 fpi_before != pgWalUsage.wal_fpi))
 	{
@@ -2128,7 +2265,8 @@ lazy_scan_noprune(LVRelState *vacrel,
 
 		*hastup = true;			/* page prevents rel truncation */
 		tupleheader = (HeapTupleHeader) PageGetItem(page, itemid);
-		if (heap_tuple_should_freeze(tupleheader, &vacrel->cutoffs,
+		if (!vacrel->shared_maintenance_restricted &&
+			heap_tuple_should_freeze(tupleheader, &vacrel->cutoffs,
 									 &NoFreezePageRelfrozenXid,
 									 &NoFreezePageRelminMxid))
 		{
@@ -2211,8 +2349,11 @@ lazy_scan_noprune(LVRelState *vacrel,
 	 * this particular page until the next VACUUM.  Remember its details now.
 	 * (lazy_scan_prune expects a clean slate, so we have to do this last.)
 	 */
-	vacrel->NewRelfrozenXid = NoFreezePageRelfrozenXid;
-	vacrel->NewRelminMxid = NoFreezePageRelminMxid;
+	if (!vacrel->shared_maintenance_restricted)
+	{
+		vacrel->NewRelfrozenXid = NoFreezePageRelfrozenXid;
+		vacrel->NewRelminMxid = NoFreezePageRelminMxid;
+	}
 
 	/* Save any LP_DEAD items found on the page in dead_items array */
 	if (vacrel->nindexes == 0)
@@ -2718,7 +2859,8 @@ lazy_vacuum_heap_page(LVRelState *vacrel, BlockNumber blkno, Buffer buffer,
 	 * emitted.
 	 */
 	Assert(!PageIsAllVisible(page));
-	if (heap_page_is_all_visible(vacrel, buffer, &visibility_cutoff_xid,
+	if (!vacrel->shared_maintenance_restricted &&
+		heap_page_is_all_visible(vacrel, buffer, &visibility_cutoff_xid,
 								 &all_frozen))
 	{
 		uint8		flags = VISIBILITYMAP_ALL_VISIBLE;
@@ -3389,6 +3531,9 @@ heap_page_is_all_visible(LVRelState *vacrel, Buffer buf,
 	bool		all_visible = true;
 
 	*visibility_cutoff_xid = InvalidTransactionId;
+	*all_frozen = false;
+	if (vacrel->shared_maintenance_restricted)
+		return false;
 	*all_frozen = true;
 
 	maxoff = PageGetMaxOffsetNumber(page);

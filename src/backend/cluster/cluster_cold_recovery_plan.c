@@ -43,6 +43,7 @@
 #ifdef USE_PGRAC_CLUSTER
 
 #include "cluster/cluster_cold_recovery_plan_internal.h"
+#include "cluster/cluster_scn.h"
 
 static int
 identity_compare(const RfPageIdentityV1 *left, const RfPageIdentityV1 *right)
@@ -480,7 +481,9 @@ cluster_cold_plan_feed_v1(ClusterColdPlanV1 *plan, uint32 participant,
 			owner->last_end = record->end_rec_ptr;
 			if (record->end_rec_ptr > owner->cut.native_redo)
 				owner->replay_records++;
-			plan->max_scn = Max(plan->max_scn, record->scn);
+			/* Preserve an original WAL stamp at the highest logical time. */
+			if (plan->max_scn == InvalidScn || scn_local(record->scn) > scn_local(plan->max_scn))
+				plan->max_scn = record->scn;
 		}
 	}
 	if (detail != CLUSTER_COLD_OK)

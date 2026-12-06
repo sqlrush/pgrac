@@ -31,6 +31,7 @@
 #include "cluster/storage/cluster_undo_xlog.h"
 #include "storage/standbydefs.h"
 
+#include "test_space_historical_wal.h"
 #include "unit_test.h"
 
 UT_DEFINE_GLOBALS();
@@ -2259,9 +2260,9 @@ make_space_commit(FakeXactRecord *fake, const ClusterSpaceStructureChange *drops
 	memcpy(fake->data + fake->u.decoded.main_data_len, &count, sizeof(count));
 	fake->u.decoded.main_data_len += sizeof(count);
 	for (uint32 i = 0; i < count; i++) {
-		UT_ASSERT(cluster_space_structure_wal_encode(&drops[i],
-													 fake->data + fake->u.decoded.main_data_len,
-													 CLUSTER_SPACE_STRUCTURE_WAL_BYTES));
+		UT_ASSERT(cluster_space_structure_wal_reencode(&drops[i],
+													   fake->data + fake->u.decoded.main_data_len,
+													   CLUSTER_SPACE_STRUCTURE_WAL_BYTES));
 		fake->u.decoded.main_data_len += CLUSTER_SPACE_STRUCTURE_WAL_BYTES;
 	}
 }
@@ -2337,7 +2338,7 @@ UT_TEST(test_space_commit_owned_multiple_targets_close_exact_source_chains)
 	RfPageProofDetailV1 detail;
 
 	reset_prepare_apply();
-	UT_ASSERT(cluster_space_reservation_wal_encode(&advance, wal, sizeof(wal)));
+	UT_ASSERT(historical_reservation_wal(&advance, wal, sizeof(wal)));
 	UT_ASSERT_EQ(space_online_feed(plan, XLOG_SMGR_SPACE_RESERVATION, wal, sizeof(wal), 100, false),
 				 RF_PAGE_PROOF_DETAIL_OK);
 	make_space_commit(&fake, drops, 2);
@@ -2528,7 +2529,7 @@ UT_TEST(test_space_plan_owns_exact_chain_and_requires_observed_namespace)
 	UT_ASSERT(
 		cluster_space_reservation_page_encode(&c.before, c.before_token, pages[1].data, BLCKSZ));
 	for (int i = 0; i < 2; i++) {
-		UT_ASSERT(cluster_space_reservation_wal_encode(&c, wal, sizeof(wal)));
+		UT_ASSERT(historical_reservation_wal(&c, wal, sizeof(wal)));
 		UT_ASSERT_EQ(space_online_feed(plan, XLOG_SMGR_SPACE_RESERVATION, wal, sizeof(wal),
 									   100 + i * 100, false),
 					 RF_PAGE_PROOF_DETAIL_OK);
@@ -2601,7 +2602,7 @@ UT_TEST(test_space_plan_structural_pair_and_standalone_tombstone)
 	change.reservation.action = CLUSTER_SPACE_RESERVATION_INIT;
 	change.reservation.result.identity = change.identity.result;
 	change.reservation.result_token = 50;
-	UT_ASSERT(cluster_space_structure_wal_encode(&change, wal, sizeof(wal)));
+	UT_ASSERT(cluster_space_structure_wal_reencode(&change, wal, sizeof(wal)));
 	UT_ASSERT_EQ(space_online_feed(plan, XLOG_SMGR_SPACE_IDENTITY, wal, sizeof(wal), 100, false),
 				 RF_PAGE_PROOF_DETAIL_OK);
 	UT_ASSERT(!rf_side_online_plan_bind_database_v1(plan, 43));
@@ -2632,7 +2633,7 @@ UT_TEST(test_space_plan_structural_pair_and_standalone_tombstone)
 	change.reservation.before_token = change.identity.before_token;
 	change.reservation.result.identity = change.identity.result;
 	change.reservation.result_token = change.identity.result_token;
-	UT_ASSERT(cluster_space_structure_wal_encode(&change, wal, sizeof(wal)));
+	UT_ASSERT(cluster_space_structure_wal_reencode(&change, wal, sizeof(wal)));
 	plan = space_online_plan(200);
 	UT_ASSERT(space_online_feed(plan, XLOG_SMGR_SPACE_IDENTITY, wal, sizeof(wal), 100, false)
 			  != RF_PAGE_PROOF_DETAIL_OK);
@@ -2646,7 +2647,7 @@ UT_TEST(test_space_seal_rejects_incomplete_source_chains_before_target_io)
 		RfSideOnlinePlanV1 *plan = space_online_plan(300);
 		uint8 wal[CLUSTER_SPACE_RESERVATION_WAL_BYTES];
 
-		UT_ASSERT(cluster_space_reservation_wal_encode(&c, wal, sizeof(wal)));
+		UT_ASSERT(historical_reservation_wal(&c, wal, sizeof(wal)));
 		UT_ASSERT_EQ(
 			space_online_feed(plan, XLOG_SMGR_SPACE_RESERVATION, wal, sizeof(wal), 100, false),
 			RF_PAGE_PROOF_DETAIL_OK);
@@ -2664,7 +2665,7 @@ UT_TEST(test_space_seal_rejects_incomplete_source_chains_before_target_io)
 		c.result = c.before;
 		c.first_block = c.before.next_block;
 		c.result.next_block += c.granted;
-		UT_ASSERT(cluster_space_reservation_wal_encode(&c, wal, sizeof(wal)));
+		UT_ASSERT(historical_reservation_wal(&c, wal, sizeof(wal)));
 		UT_ASSERT_EQ(
 			space_online_feed(plan, XLOG_SMGR_SPACE_RESERVATION, wal, sizeof(wal), 200, false),
 			RF_PAGE_PROOF_DETAIL_OK);
@@ -2687,13 +2688,13 @@ UT_TEST(test_space_seal_enumerates_every_unique_commit_and_smgr_target)
 
 	UT_ASSERT_EQ(rf_side_online_plan_space_target_count_v1(plan), UINT32_MAX);
 	c.before.identity.key.locator.relNumber = c.result.identity.key.locator.relNumber = 16385;
-	UT_ASSERT(cluster_space_reservation_wal_encode(&c, wal, sizeof(wal)));
+	UT_ASSERT(historical_reservation_wal(&c, wal, sizeof(wal)));
 	UT_ASSERT_EQ(space_online_feed(plan, XLOG_SMGR_SPACE_RESERVATION, wal, sizeof(wal), 100, false),
 				 RF_PAGE_PROOF_DETAIL_OK);
 	make_space_commit(&fake, drops, 2);
 	UT_ASSERT_EQ(space_commit_feed(plan, &fake, 200), RF_PAGE_PROOF_DETAIL_OK);
 	c.before.identity.key.locator.relNumber = c.result.identity.key.locator.relNumber = 16383;
-	UT_ASSERT(cluster_space_reservation_wal_encode(&c, wal, sizeof(wal)));
+	UT_ASSERT(historical_reservation_wal(&c, wal, sizeof(wal)));
 	UT_ASSERT_EQ(space_online_feed(plan, XLOG_SMGR_SPACE_RESERVATION, wal, sizeof(wal), 300, false),
 				 RF_PAGE_PROOF_DETAIL_OK);
 	UT_ASSERT(rf_side_online_plan_bind_database_v1(plan, 42));
@@ -2729,7 +2730,7 @@ UT_TEST(test_space_plan_rejects_unbound_native_shapes)
 			c.result.identity.key.storage_uuid[0]++;
 		if (variant <= 1)
 			c.before.identity.key = c.result.identity.key;
-		UT_ASSERT(cluster_space_reservation_wal_encode(&c, wal, sizeof(wal)));
+		UT_ASSERT(historical_reservation_wal(&c, wal, sizeof(wal)));
 		if (variant == 2)
 			len--;
 		if (variant == 3)
@@ -3726,7 +3727,7 @@ UT_TEST(test_space_contribution_census_includes_history_and_every_drop_page)
 	UT_ASSERT(!rf_side_online_plan_contribution_owners_v1(plan, 0, &owners));
 	UT_ASSERT(memcmp(&owners, &saved_owners, sizeof(owners)) == 0);
 	UT_ASSERT(memcmp(&contribution, &saved, sizeof(saved)) == 0);
-	UT_ASSERT(cluster_space_reservation_wal_encode(&advance, wal, sizeof(wal)));
+	UT_ASSERT(historical_reservation_wal(&advance, wal, sizeof(wal)));
 	UT_ASSERT_EQ(space_online_feed(plan, XLOG_SMGR_SPACE_RESERVATION, wal, sizeof(wal), 100, false),
 				 RF_PAGE_PROOF_DETAIL_OK);
 	make_space_commit(&fake, drops, 2);
@@ -4628,8 +4629,8 @@ UT_TEST(test_stream_census_checks_native_and_space_payloads_without_replay)
 			rf_side_record_census_v1(&record, &identity, &cut, 42, census_space, &calls, &owners),
 			RF_PAGE_PROOF_DETAIL_OK);
 	}
-	UT_ASSERT(cluster_space_reservation_wal_encode(&change, payload.data,
-												   CLUSTER_SPACE_RESERVATION_WAL_BYTES));
+	UT_ASSERT(
+		historical_reservation_wal(&change, payload.data, CLUSTER_SPACE_RESERVATION_WAL_BYTES));
 	make_projection_record(&fake, RM_SMGR_ID, XLOG_SMGR_SPACE_RESERVATION, payload.data,
 						   CLUSTER_SPACE_RESERVATION_WAL_BYTES);
 	identity = make_identity(&fake, uuid);
@@ -4666,7 +4667,7 @@ UT_TEST(test_space_retained_ancestry_covers_history_and_each_committed_drop)
 		memset(&untouched, 0xa5, sizeof(untouched));
 		ended = untouched;
 
-		UT_ASSERT(cluster_space_reservation_wal_encode(&advance, wal, sizeof(wal)));
+		UT_ASSERT(historical_reservation_wal(&advance, wal, sizeof(wal)));
 		UT_ASSERT_EQ(
 			space_online_feed(plan, XLOG_SMGR_SPACE_RESERVATION, wal, sizeof(wal), 100, false),
 			RF_PAGE_PROOF_DETAIL_OK);
@@ -4738,7 +4739,7 @@ UT_TEST(test_space_retained_ancestry_rejects_broken_history_before_live_suffix)
 		RfSideSpaceTerminalV1 selected, untouched;
 		memset(&untouched, 0xa5, sizeof(untouched));
 		selected = untouched;
-		UT_ASSERT(cluster_space_reservation_wal_encode(&advance, wal, sizeof(wal)));
+		UT_ASSERT(historical_reservation_wal(&advance, wal, sizeof(wal)));
 		UT_ASSERT_EQ(
 			space_online_feed(plan, XLOG_SMGR_SPACE_RESERVATION, wal, sizeof(wal), 100, false),
 			RF_PAGE_PROOF_DETAIL_OK);
@@ -4759,7 +4760,7 @@ UT_TEST(test_space_retained_ancestry_rejects_broken_history_before_live_suffix)
 		advance.result = advance.before;
 		advance.result.next_block += advance.granted;
 		advance.result_token = 60;
-		UT_ASSERT(cluster_space_reservation_wal_encode(&advance, wal, sizeof(wal)));
+		UT_ASSERT(historical_reservation_wal(&advance, wal, sizeof(wal)));
 		UT_ASSERT_EQ(
 			space_online_feed(plan, XLOG_SMGR_SPACE_RESERVATION, wal, sizeof(wal), 200, false),
 			RF_PAGE_PROOF_DETAIL_OK);
@@ -4813,7 +4814,7 @@ UT_TEST(test_space_retained_ancestry_orders_interleaved_writers_not_feed_or_toke
 		FakeXactRecord fake;
 		RfDetachedRecordPlanV1 record;
 		RfPageOnlineRecordIdentityV1 identity;
-		UT_ASSERT(cluster_space_reservation_wal_encode(&chain[origin], wal, sizeof(wal)));
+		UT_ASSERT(historical_reservation_wal(&chain[origin], wal, sizeof(wal)));
 		make_projection_record(&fake, RM_SMGR_ID,
 							   XLOG_SMGR_SPACE_RESERVATION | XLR_SPECIAL_REL_UPDATE, wal,
 							   sizeof(wal));
@@ -4854,8 +4855,7 @@ UT_TEST(test_space_retained_ancestry_does_not_retire_prior_truncate_incarnation)
 	RfSideOnlinePlanV1 *plan = space_online_plan(300);
 	uint8 wal[CLUSTER_SPACE_STRUCTURE_WAL_BYTES];
 	bool terminal = false;
-	UT_ASSERT(
-		cluster_space_reservation_wal_encode(&advance, wal, CLUSTER_SPACE_RESERVATION_WAL_BYTES));
+	UT_ASSERT(historical_reservation_wal(&advance, wal, CLUSTER_SPACE_RESERVATION_WAL_BYTES));
 	UT_ASSERT_EQ(space_online_feed(plan, XLOG_SMGR_SPACE_RESERVATION, wal,
 								   CLUSTER_SPACE_RESERVATION_WAL_BYTES, 100, false),
 				 RF_PAGE_PROOF_DETAIL_OK);
@@ -4876,7 +4876,7 @@ UT_TEST(test_space_retained_ancestry_does_not_retire_prior_truncate_incarnation)
 	truncate.reservation.first_block = 2;
 	truncate.reservation.before_token = advance.result_token;
 	truncate.reservation.result_token = 60;
-	UT_ASSERT(cluster_space_structure_wal_encode(&truncate, wal, sizeof(wal)));
+	UT_ASSERT(cluster_space_structure_wal_reencode(&truncate, wal, sizeof(wal)));
 	UT_ASSERT_EQ(space_online_feed(plan, XLOG_SMGR_SPACE_IDENTITY, wal, sizeof(wal), 200, false),
 				 RF_PAGE_PROOF_DETAIL_OK);
 	UT_ASSERT(rf_side_online_plan_bind_database_v1(plan, 42));
@@ -4908,7 +4908,7 @@ UT_TEST(test_space_retained_ancestry_create_and_independent_page_terminal)
 	create.reservation.action = CLUSTER_SPACE_RESERVATION_INIT;
 	create.reservation.result.identity = create.identity.result;
 	create.reservation.result_token = 50;
-	UT_ASSERT(cluster_space_structure_wal_encode(&create, wal, sizeof(wal)));
+	UT_ASSERT(cluster_space_structure_wal_reencode(&create, wal, sizeof(wal)));
 	UT_ASSERT_EQ(space_online_feed(plan, XLOG_SMGR_SPACE_IDENTITY, wal, sizeof(wal), 100, false),
 				 RF_PAGE_PROOF_DETAIL_OK);
 	advance.before = create.reservation.result;
@@ -4916,8 +4916,7 @@ UT_TEST(test_space_retained_ancestry_create_and_independent_page_terminal)
 	advance.first_block = 0;
 	advance.result = advance.before;
 	advance.result.next_block = advance.granted;
-	UT_ASSERT(
-		cluster_space_reservation_wal_encode(&advance, wal, CLUSTER_SPACE_RESERVATION_WAL_BYTES));
+	UT_ASSERT(historical_reservation_wal(&advance, wal, CLUSTER_SPACE_RESERVATION_WAL_BYTES));
 	UT_ASSERT_EQ(space_online_feed(plan, XLOG_SMGR_SPACE_RESERVATION, wal,
 								   CLUSTER_SPACE_RESERVATION_WAL_BYTES, 200, false),
 				 RF_PAGE_PROOF_DETAIL_OK);
@@ -4980,9 +4979,9 @@ UT_TEST(test_space_incarnation_end_requires_an_actual_later_space0_contribution)
 		uint32 length = origin == 0 ? CLUSTER_SPACE_RESERVATION_WAL_BYTES : sizeof(wal);
 		uint8 opcode = origin == 0 ? XLOG_SMGR_SPACE_RESERVATION : XLOG_SMGR_SPACE_IDENTITY;
 		if (origin == 0)
-			UT_ASSERT(cluster_space_reservation_wal_encode(&advance, wal, length));
+			UT_ASSERT(historical_reservation_wal(&advance, wal, length));
 		else
-			UT_ASSERT(cluster_space_structure_wal_encode(&changes[origin - 1], wal, length));
+			UT_ASSERT(cluster_space_structure_wal_reencode(&changes[origin - 1], wal, length));
 		make_projection_record(&fake, RM_SMGR_ID, opcode | XLR_SPECIAL_REL_UPDATE, wal, length);
 		fake.u.decoded.max_block_id = -1;
 		identity = make_identity(&fake, request.storage_uuid);
@@ -5065,13 +5064,12 @@ UT_TEST(test_space_incarnation_end_rejects_old_uuid_reappearance_and_retained_ga
 			changes[1].reservation.before_token++;
 		if (fault == 4)
 			changes[1].reservation.before.next_block++;
-		UT_ASSERT(cluster_space_reservation_wal_encode(&advance, wal,
-													   CLUSTER_SPACE_RESERVATION_WAL_BYTES));
+		UT_ASSERT(historical_reservation_wal(&advance, wal, CLUSTER_SPACE_RESERVATION_WAL_BYTES));
 		UT_ASSERT_EQ(space_online_feed(plan, XLOG_SMGR_SPACE_RESERVATION, wal,
 									   CLUSTER_SPACE_RESERVATION_WAL_BYTES, 100, false),
 					 RF_PAGE_PROOF_DETAIL_OK);
 		for (int i = 0; i < 2; i++) {
-			UT_ASSERT(cluster_space_structure_wal_encode(&changes[i], wal, sizeof(wal)));
+			UT_ASSERT(cluster_space_structure_wal_reencode(&changes[i], wal, sizeof(wal)));
 			UT_ASSERT_EQ(space_online_feed(plan, XLOG_SMGR_SPACE_IDENTITY, wal, sizeof(wal),
 										   200 + i * 100, false),
 						 RF_PAGE_PROOF_DETAIL_OK);

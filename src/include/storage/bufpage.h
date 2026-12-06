@@ -623,6 +623,21 @@ PageSetLSNPreserveOrigin(Page page, XLogRecPtr lsn)
 	PageXLogRecPtrSet(((PageHeader)page)->pd_lsn, lsn);
 }
 #endif
+
+/* Keep an existing WAL coordinate when rebuilding a page or taking a snapshot. */
+static inline void
+PageCopyLSN(Page dest, Page src)
+{
+	PageHeader	dst = (PageHeader) dest;
+	PageHeader	source = (PageHeader) src;
+
+	dst->pd_lsn = source->pd_lsn;
+#ifdef USE_PGRAC_CLUSTER
+	dst->pd_flags = (dst->pd_flags & ~(PD_LSN_ORIGIN_MASK | PD_LSN_ORIGIN_VALID)) |
+		(source->pd_flags & (PD_LSN_ORIGIN_MASK | PD_LSN_ORIGIN_VALID));
+#endif
+}
+
 #if defined(USE_PGRAC_CLUSTER) && !defined(FRONTEND)
 /*
  * PGRAC: spec-4.5a §3.3b -- merged-recovery window state, defined in

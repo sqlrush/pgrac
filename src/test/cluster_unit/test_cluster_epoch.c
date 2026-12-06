@@ -37,6 +37,8 @@
 #include "postgres.h"
 
 #include "cluster/cluster_epoch.h"
+#include "storage/proc.h"
+#include "utils/wait_event.h"
 
 #undef printf
 #undef fprintf
@@ -200,10 +202,49 @@ UT_TEST(test_t7_adopt_admitted_unbounded_monotonic)
 
 UT_DEFINE_GLOBALS();
 
+static PGPROC epoch_waiters[2];
+PROC_HDR *ProcGlobal;
+static unsigned epoch_notifications;
+
+void
+SetLatch(Latch *latch)
+{
+	UT_ASSERT(latch == &epoch_waiters[0].procLatch);
+	epoch_notifications++;
+}
+
+UT_TEST(epoch_publishers_wake_only_registered_pcm_waiters)
+{
+	PROC_HDR registry = { 0 };
+	uint64 old, current;
+
+	test_shmem_initialized = false;
+	cluster_epoch_shmem_init();
+	registry.allProcs = epoch_waiters;
+	registry.allProcCount = lengthof(epoch_waiters);
+	epoch_waiters[0].wait_event_info = WAIT_EVENT_PCM_PRIOR_ROUND;
+	epoch_waiters[1].wait_event_info = WAIT_EVENT_BUFFER_IO;
+	ProcGlobal = &registry;
+	epoch_notifications = 0;
+	cluster_epoch_advance_for_reconfig(&old, &current);
+	UT_ASSERT_EQ(epoch_notifications, 1);
+	cluster_epoch_adopt_admitted(current + 1);
+	cluster_epoch_adopt_admitted(current);
+	UT_ASSERT_EQ(epoch_notifications, 2);
+	UT_ASSERT(!cluster_epoch_advance_for_reconfig_if_baseline(current, &old));
+	UT_ASSERT_EQ(epoch_notifications, 2);
+	UT_ASSERT(cluster_epoch_advance_for_reconfig_if_baseline(current + 1, &old));
+	UT_ASSERT_EQ(epoch_notifications, 3);
+	UT_ASSERT(cluster_epoch_observe_remote(old + 1));
+	UT_ASSERT(!cluster_epoch_observe_remote(old));
+	UT_ASSERT_EQ(epoch_notifications, 4);
+	ProcGlobal = NULL;
+}
+
 int
 main(void)
 {
-	UT_PLAN(7);
+	UT_PLAN(8);
 
 	UT_RUN(test_t1_shmem_size_64);
 	UT_RUN(test_t2_get_current_before_init_returns_zero);
@@ -212,6 +253,7 @@ main(void)
 	UT_RUN(test_t5_no_setter_api_exported);
 	UT_RUN(test_t6_layout_64_byte_cache_line);
 	UT_RUN(test_t7_adopt_admitted_unbounded_monotonic);
+	UT_RUN(epoch_publishers_wake_only_registered_pcm_waiters);
 
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;

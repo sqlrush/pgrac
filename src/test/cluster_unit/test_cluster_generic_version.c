@@ -111,6 +111,9 @@ BufferIsPermanent(Buffer buffer)
 	return buffer > 0 && buffer <= 4;
 }
 
+#define TEST_PAGE_CLOCK next_token
+#include "test_page_producer_clock.h"
+
 SCN
 cluster_scn_advance(void)
 {

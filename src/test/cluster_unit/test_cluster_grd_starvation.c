@@ -65,6 +65,7 @@ BackendType MyBackendType = B_LMON;
 #include "cluster/cluster_ges_mode.h"	 /* spec-5.1b — frozen matrix + convert classification */
 #include "access/transam.h"				 /* spec-5.8 D1c — InvalidTransactionId */
 #include "cluster/cluster_grd.h"
+#include "cluster/cluster_ko.h"
 #include "cluster/cluster_qvotec.h"
 #include "cluster/cluster_hw.h"				 /* spec-4.6a HW remaster watchdog stubs */
 #include "cluster/cluster_lmd.h"			 /* spec-5.8 D1b — WFG vertex + submit/cancel edge */
@@ -691,6 +692,12 @@ GetNamedLWLockTranche(const char *tranche_name pg_attribute_unused())
 	return dummy_locks;
 }
 
+/* The diagnostic walk is not called by this native fairness fixture. */
+volatile sig_atomic_t InterruptPending = false;
+void
+ProcessInterrupts(void)
+{}
+
 static LWLock *held_locks[8];
 static int held_lock_count;
 
@@ -701,6 +708,13 @@ LWLockAcquire(LWLock *lock, LWLockMode mode pg_attribute_unused())
 		abort();
 	held_locks[held_lock_count++] = lock;
 	return true;
+}
+
+/* Native try-reader link boundary; this fixture has no contended LWLocks. */
+bool
+LWLockConditionalAcquire(LWLock *lock, LWLockMode mode)
+{
+	return LWLockAcquire(lock, mode);
 }
 
 void
@@ -2150,3 +2164,26 @@ main(int argc pg_attribute_unused(), char *argv[] pg_attribute_unused())
 
 	return ut_failed_count == 0 ? 0 : 1;
 }
+
+/* This legacy fairness fixture has no KO runtime. Model only ko_state == NULL;
+ * retained-operation cleanup is covered by the real GRD/KO cancellation tests. */
+void
+cluster_ko_ax_cleanup_sample_v3(const ClusterResId *resid, int dead_procno, int32 dead_node,
+								ClusterKoAxCleanupV3 *sample)
+{
+	memset(sample, 0, sizeof(*sample));
+}
+bool
+cluster_ko_ax_cleanup_claim_v3(const ClusterKoAxCleanupV3 *sample)
+{
+	return sample->revision == 0 && sample->count == 0;
+}
+bool
+cluster_ko_ax_cleanup_retains_v3(const ClusterKoAxCleanupV3 *sample,
+								 const ClusterGrdHolderId *holder)
+{
+	return false;
+}
+void
+cluster_ko_ax_cleanup_finish_v3(const ClusterKoAxCleanupV3 *sample)
+{}

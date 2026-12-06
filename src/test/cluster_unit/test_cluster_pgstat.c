@@ -41,7 +41,9 @@
  */
 #include "postgres.h"
 
+#include "cluster/cluster_mode.h"
 #include "cluster/cluster_pgstat.h"
+#include "pgstat.h"
 
 #undef printf
 #undef fprintf
@@ -77,6 +79,8 @@
  * behaviour.
  */
 int cluster_injection_armed_count = 0;
+bool cluster_enabled = false;
+int cluster_node_id = -1;
 
 /*
  * Stage 0.30 sweep: cluster_pgstat_sync_mirrors gained CLUSTER_INJECTION_POINT.
@@ -302,10 +306,39 @@ UT_TEST(test_pgstat_inject_mirror_replicate)
 }
 
 
+UT_TEST(auxiliary_relation_io_follows_cluster_storage_mode)
+{
+	const IOOp ops[] = { IOOP_READ, IOOP_HIT, IOOP_EVICT };
+	const BackendType writers[] = { B_CHECKPOINTER, B_BG_WRITER };
+
+	for (unsigned w = 0; w < lengthof(writers); w++) {
+		BackendType writer = writers[w];
+
+		for (unsigned i = 0; i < lengthof(ops); i++) {
+			cluster_enabled = false;
+			cluster_node_id = 0;
+			UT_ASSERT(!pgstat_tracks_io_op(writer, IOOBJECT_RELATION, IOCONTEXT_NORMAL, ops[i]));
+			cluster_enabled = true;
+			cluster_node_id = -1;
+			UT_ASSERT(!pgstat_tracks_io_op(writer, IOOBJECT_RELATION, IOCONTEXT_NORMAL, ops[i]));
+			cluster_node_id = 0;
+			UT_ASSERT(pgstat_tracks_io_op(writer, IOOBJECT_RELATION, IOCONTEXT_NORMAL, ops[i]));
+			UT_ASSERT(
+				!pgstat_tracks_io_op(writer, IOOBJECT_TEMP_RELATION, IOCONTEXT_NORMAL, ops[i]));
+			UT_ASSERT(!pgstat_tracks_io_op(writer, IOOBJECT_RELATION, IOCONTEXT_BULKREAD, ops[i]));
+		}
+		UT_ASSERT(!pgstat_tracks_io_op(writer, IOOBJECT_RELATION, IOCONTEXT_NORMAL, IOOP_EXTEND));
+		UT_ASSERT(pgstat_tracks_io_op(writer, IOOBJECT_RELATION, IOCONTEXT_NORMAL, IOOP_WRITE));
+	}
+	cluster_enabled = false;
+	cluster_node_id = -1;
+}
+
 int
 main(void)
 {
-	UT_PLAN(13);
+	UT_PLAN(14);
+	UT_RUN(auxiliary_relation_io_follows_cluster_storage_mode);
 	UT_RUN(test_pgstat_count_compile_constant);
 	UT_RUN(test_pgstat_lookup_known_name);
 	UT_RUN(test_pgstat_lookup_unknown);

@@ -52,7 +52,10 @@
 #include "postgres.h"
 #include "cluster/cluster_lmon.h"
 #include "cluster/cluster_conf.h"
+#include "cluster/cluster_epoch.h"
 #include "cluster/cluster_reconfig.h"
+#include "cluster/cluster_startup_phase.h"
+#include "postmaster/startup.h"
 #include "cluster/cluster_wal_claim.h"
 #include "cluster/cluster_wal_thread.h"
 #include "cluster/cluster_wal_writer.h"
@@ -130,6 +133,7 @@ cluster_conf_lookup_node(int32 node_id pg_attribute_unused())
 #include <unistd.h>
 
 #include "cluster/cluster_qvotec.h"
+#include "cluster/cluster_pcm_wakeup.h"
 #include "cluster/cluster_cr_server.h"
 #include "cluster/cluster_gcs_block.h"
 #include "cluster/cluster_gcs_block_dedup.h"
@@ -369,22 +373,16 @@ cluster_pcm_lock_resource_x_cutover_current_proof_digest_exact(bool thawed pg_at
 	return false;
 }
 
-bool
-cluster_reconfig_get_observed_slot(int32 node_id pg_attribute_unused(), uint64 *incarnation,
-								   uint64 *generation)
-{
-	if (incarnation != NULL)
-		*incarnation = 0;
-	if (generation != NULL)
-		*generation = 0;
-	return false;
-}
-
-uint64
-cluster_reconfig_get_observed_epoch(int32 node_id pg_attribute_unused())
-{
-	return 0;
-}
+/* Only the stop tests attach this region. Preserve the existing poll counters. */
+static ClusterReconfigState *ReconfigShmem;
+static uint64 current_epoch;
+static void test_observation_begin(void);
+static void test_observation_end(void);
+#define cluster_reconfig_bootstrap_publish_begin test_observation_begin
+#define cluster_reconfig_bootstrap_publish_end test_observation_end
+#include "test_cluster_qvotec_observation.inc"
+#undef cluster_reconfig_bootstrap_publish_begin
+#undef cluster_reconfig_bootstrap_publish_end
 
 void
 ExceptionalCondition(const char *conditionName pg_attribute_unused(),
@@ -497,13 +495,24 @@ ShmemInitStruct(const char *name pg_attribute_unused(), Size size, bool *foundPt
 
 #include "datatype/timestamp.h"
 #include <time.h>
+static bool delay_after_read_wall;
+static bool arm_cold_delay;
+static bool delay_before_read_wall;
+/* Signed latency, negative when the wall value is captured before the delay. */
+static int wall_read_latency_us;
 static TimestampTz mock_now = 1700000000000000LL;
 static void (*admission_sample_interleave)(void);
+static unsigned admission_clock_reads_to_skip;
 static void (*admission_sleep_interleave)(void);
 static void (*storage_clock_interleave)(void);
 static uint64 fence_mock_monotonic_us;
 static uint64 fence_mock_storage_us;
 static bool storage_clock_unavailable;
+extern bool cluster_qvotec_test_admission_publication_open(void);
+static bool sample_during_publication;
+static bool fail_lease_publish_sample;
+
+static uint64 observed_fence_expiry;
 static bool storage_sleep_overshoots;
 static ClusterStorageQuorumView storage_sample;
 
@@ -511,11 +520,26 @@ int cluster_qvotec_test_clock_gettime(clockid_t clock_id, struct timespec *out);
 int
 cluster_qvotec_test_clock_gettime(clockid_t clock_id, struct timespec *out)
 {
-	uint64 now = fence_mock_storage_us != 0
-					 ? fence_mock_storage_us
-					 : (fence_mock_monotonic_us != 0 ? fence_mock_monotonic_us : (uint64)mock_now);
+	uint64 now;
+
+	if (admission_sample_interleave != NULL && admission_clock_reads_to_skip > 0)
+		admission_clock_reads_to_skip--;
+	else if (admission_sample_interleave != NULL) {
+		void (*callback)(void) = admission_sample_interleave;
+
+		admission_sample_interleave = NULL;
+		callback();
+	}
+	now = fence_mock_storage_us != 0
+			  ? fence_mock_storage_us
+			  : (fence_mock_monotonic_us != 0 ? fence_mock_monotonic_us : (uint64)mock_now);
 
 	Assert(clock_id == CLOCK_MONOTONIC);
+	if (fail_lease_publish_sample && cluster_qvotec_test_admission_publication_open()) {
+		sample_during_publication = true;
+		fail_lease_publish_sample = false;
+		return -1;
+	}
 	if (storage_clock_unavailable)
 		return -1;
 	out->tv_sec = now / 1000000;
@@ -561,16 +585,52 @@ cluster_storage_corosync_sample(ClusterStorageQuorumView *out)
 	*out = storage_sample;
 }
 
+/* These fixtures never run the normal Startup formation loop. */
+void
+HandleStartupProcInterrupts(void)
+{
+	abort();
+}
+
+uint64
+cluster_reconfig_self_join_deadline_us(void)
+{
+	abort();
+}
+
+bool
+cluster_reconfig_try_startup_formation_v1(
+	uint16 thread pg_attribute_unused(),
+	struct ClusterFormationSnapshotV1 *out pg_attribute_unused(), bool *busy pg_attribute_unused())
+{
+	abort();
+}
+
+/* The voting fixture never runs the postmaster startup phase. */
+TimestampTz
+cluster_phase3_startup_deadline(void)
+{
+	return 0;
+}
+
 TimestampTz
 GetCurrentTimestamp(void)
 {
-	if (admission_sample_interleave != NULL) {
-		void (*callback)(void) = admission_sample_interleave;
-
-		admission_sample_interleave = NULL;
-		callback();
+	TimestampTz sampled = mock_now;
+	if (delay_after_read_wall) {
+		delay_after_read_wall = false;
+		mock_now += 2 * USECS_PER_SEC;
+		fence_mock_monotonic_us += 2 * USECS_PER_SEC;
 	}
-	return mock_now;
+	if (wall_read_latency_us) {
+		uint64 elapsed = abs(wall_read_latency_us);
+
+		mock_now += elapsed;
+		fence_mock_monotonic_us += elapsed;
+		if (fence_mock_storage_us)
+			fence_mock_storage_us += elapsed;
+	}
+	return delay_before_read_wall || wall_read_latency_us > 0 ? mock_now : sampled;
 }
 
 void
@@ -621,11 +681,14 @@ WaitLatch(struct Latch *latch pg_attribute_unused(), int wakeEvents pg_attribute
 {
 	return 0;
 }
+static bool prior_probe_timed;
 static int injected_sleeps;
 static long injected_sleep_us;
 void
 pg_usleep(long microsec)
 {
+	if (prior_probe_timed)
+		fence_mock_storage_us += microsec;
 	injected_sleeps++;
 	injected_sleep_us = microsec;
 	if (admission_sleep_interleave != NULL) {
@@ -950,6 +1013,16 @@ MemoryContextAllocZero(MemoryContext context pg_attribute_unused(), Size size)
 {
 	return calloc(1, size);
 }
+static bool prior_boot_clean;
+bool cluster_control_bootstrap_clean_restart(void);
+bool
+cluster_control_bootstrap_clean_restart(void)
+{
+	return prior_boot_clean;
+}
+
+int cluster_cssd_heartbeat_interval_ms = 1000;
+int cluster_cssd_dead_deadband_factor = 3;
 int cluster_quorum_poll_interval_ms = 2000;
 int cluster_voting_disk_io_timeout_ms = 5000;
 int cluster_adg_lease_takeover_grace_ms = 5000;
@@ -959,11 +1032,18 @@ int cluster_adg_lease_takeover_grace_ms = 5000;
  * fence.o + cluster_guc.o are not linked here.  poll_pending returns "no pending
  * submit" so the qvotec poll path is unchanged in this unit harness. */
 int cluster_write_fence_lease_ms = 6000;
+void
+cluster_write_fence_revoke_lease(void)
+{
+	observed_fence_expiry = 0;
+}
 void cluster_write_fence_refresh_from_marker(const ClusterFenceMarker *m, uint64 lease_expire_us);
 void
 cluster_write_fence_refresh_from_marker(const ClusterFenceMarker *m pg_attribute_unused(),
-										uint64 lease_expire_us pg_attribute_unused())
-{}
+										uint64 lease_expire_us)
+{
+	observed_fence_expiry = lease_expire_us;
+}
 void cluster_write_fence_note_minority_marker(void);
 void
 cluster_write_fence_note_minority_marker(void)
@@ -1080,20 +1160,16 @@ cluster_reconfig_get_clean_departed_epoch(int32 node_id pg_attribute_unused())
 /* spec-5.15 D1/D4: qvotec poll publishes observed slots into the reconfig region
  * and mediates the join-commit marker handshake; stub all the reconfig symbols
  * qvotec.o now references (cluster_reconfig.o is not linked into this test). */
-void cluster_reconfig_record_observed_slot(int32 node_id, uint64 incarnation, uint64 generation,
-										   uint64 epoch);
-void
-cluster_reconfig_record_observed_slot(int32 node_id pg_attribute_unused(),
-									  uint64 incarnation pg_attribute_unused(),
-									  uint64 generation pg_attribute_unused(),
-									  uint64 epoch pg_attribute_unused())
-{}
 /* spec-5.15 Hardening v1.3: qvotec.o now also publishes per-node fresh-alive. */
+static bool observed_fresh[CLUSTER_MAX_NODES];
+static bool bootstrap_quorum;
+static unsigned bootstrap_begin_count, bootstrap_end_count;
 void cluster_reconfig_record_observed_fresh_alive(int32 node_id, bool fresh_alive);
 void
-cluster_reconfig_record_observed_fresh_alive(int32 node_id pg_attribute_unused(),
-											 bool fresh_alive pg_attribute_unused())
-{}
+cluster_reconfig_record_observed_fresh_alive(int32 node_id, bool fresh_alive)
+{
+	observed_fresh[node_id] = fresh_alive;
+}
 /* RF-ROOT P9 verification (cold-formation): qvotec.o now also drives the
  * cold-formation marker mailbox (region 7) and the bootstrap-observation
  * window (per-node observed incarnation/generation/epoch + fresh-alive +
@@ -1102,6 +1178,7 @@ cluster_reconfig_record_observed_fresh_alive(int32 node_id pg_attribute_unused()
  * the other reconfig symbols.  The formation-marker tests live in
  * test_cluster_formation_marker / test_cluster_reconfig. */
 static bool formation_snapshot_requested;
+static bool formation_marker_observed;
 static ClusterFormationDiskSnapshot formation_snapshot_observed;
 
 bool
@@ -1134,22 +1211,34 @@ void
 cluster_reconfig_formation_qvotec_publish_observed(
 	const ClusterFormationCommitMarker *marker pg_attribute_unused(),
 	const uint64 *incarnation_by_node pg_attribute_unused())
-{}
+{
+	formation_marker_observed = true;
+}
 void
 cluster_reconfig_formation_qvotec_clear_observed(void)
-{}
+{
+	formation_marker_observed = false;
+}
 void
 cluster_reconfig_publish_formation_qvotec_latch(struct Latch *latch pg_attribute_unused())
 {}
 void
 cluster_reconfig_bootstrap_publish_begin(void)
-{}
+{
+	test_observation_begin();
+	bootstrap_begin_count++;
+}
 void
-cluster_reconfig_bootstrap_publish_in_quorum(bool in_quorum pg_attribute_unused())
-{}
+cluster_reconfig_bootstrap_publish_in_quorum(bool in_quorum)
+{
+	bootstrap_quorum = in_quorum;
+}
 void
 cluster_reconfig_bootstrap_publish_end(void)
-{}
+{
+	test_observation_end();
+	bootstrap_end_count++;
+}
 /* RF-ROOT P9 verification (cold-formation): cluster_semantic_activation.o
  * (linked here) references the control-root + formation-marker surfaces of
  * the bit22 cutover chain; cluster_control_root.o / cluster_formation_
@@ -1388,10 +1477,13 @@ void
 cluster_xid_stripe_scan_disks(const int *fds pg_attribute_unused(),
 							  int n_disks pg_attribute_unused())
 {}
+static uint64 after_vote_delay_us;
 void
 cluster_xid_stripe_service_seed(const int *fds pg_attribute_unused(),
 								int n_disks pg_attribute_unused())
-{}
+{
+	fence_mock_monotonic_us += after_vote_delay_us;
+}
 ClusterXidStripeDiskState
 cluster_xid_stripe_disk_state(void)
 {
@@ -1440,7 +1532,7 @@ uint64 cluster_epoch_get_current(void);
 uint64
 cluster_epoch_get_current(void)
 {
-	return 0;
+	return current_epoch;
 }
 void cluster_undo_horizon_note_self_member(void);
 void
@@ -1626,7 +1718,7 @@ UT_TEST(test_qvotec_shmem_and_mailbox_layout)
 	UT_ASSERT_EQ(sizeof(ClusterStorageQuorumState), 168);
 	UT_ASSERT_EQ(offsetof(ClusterStorageQuorumState, loss_generation), 64);
 	UT_ASSERT_EQ(offsetof(ClusterStorageQuorumState, diagnostic), 72);
-	UT_ASSERT_EQ(cluster_qvotec_shmem_size(), 4296); /* Volatile history and diagnostics. */
+	UT_ASSERT_EQ(cluster_qvotec_shmem_size(), 4304); /* Volatile history and diagnostics. */
 	UT_ASSERT_EQ(sizeof(ClusterQvotecPriorExitObservation), 3600);
 	UT_ASSERT_EQ(sizeof(ClusterQvotecMailbox), 320);
 	UT_ASSERT_EQ(offsetof(ClusterQvotecMailbox, request_seq), 0);
@@ -2154,6 +2246,7 @@ UT_TEST(test_quorum_lease_thirty_polls_preserves_exact_expiry_and_fail_closed)
 	memcpy(saved, shmem_storage, sizeof(saved));
 	cluster_quorum_poll_interval_ms = 2000;
 	pg_atomic_write_u32((pg_atomic_uint32 *)(shmem_storage + 4), CLUSTER_QVOTEC_QUORUM_OK);
+	mock_now = 1000000;
 	publish(1000000);
 	UT_ASSERT_EQ(pg_atomic_read_u64((pg_atomic_uint64 *)(shmem_storage + 24)), 1000000);
 	UT_ASSERT_EQ(pg_atomic_read_u64((pg_atomic_uint64 *)(shmem_storage + 32)), 61000000);
@@ -2184,6 +2277,7 @@ UT_TEST(test_quorum_lease_thirty_polls_preserves_exact_expiry_and_fail_closed)
 
 	/* Only the existing publisher renews; it does not turn a LOST state OK. */
 	pg_atomic_write_u32((pg_atomic_uint32 *)(shmem_storage + 4), CLUSTER_QVOTEC_QUORUM_LOST);
+	mock_now = 14000000;
 	publish(14000000);
 	UT_ASSERT_EQ(pg_atomic_read_u64((pg_atomic_uint64 *)(shmem_storage + 32)), 74000000);
 	UT_ASSERT_EQ(cluster_qvotec_get_quorum_state(), CLUSTER_QVOTEC_QUORUM_LOST);
@@ -2442,6 +2536,9 @@ cluster_qvotec_test_pread(int fd, void *buf, size_t size, off_t offset)
 	return pread(fd, buf, size, offset);
 }
 
+static uint64 late_disk_delay_us;
+static uint64 late_disk_wall_delay_us;
+static bool fail_vote_disk_clock;
 static int fence_read_action;
 static char fence_poll_config[PGSA_TEST_DISKS * MAXPGPATH];
 static ClusterFenceMarker fence_replacement;
@@ -2451,6 +2548,12 @@ extern ClusterVotingDiskIoState cluster_qvotec_test_poll_read_slot(int fd, uint3
 static ClusterVotingDiskIoState
 fence_poll_after_read(uint32 disk, uint32 node, ClusterVotingDiskIoState rc)
 {
+	if (disk == 1 && node == 0) {
+		fence_mock_monotonic_us += late_disk_delay_us;
+		mock_now += late_disk_wall_delay_us;
+		if (fail_vote_disk_clock)
+			storage_clock_unavailable = true;
+	}
 	if (disk == 0 && node == 1) {
 		int action = fence_read_action;
 
@@ -2474,15 +2577,29 @@ cluster_qvotec_test_poll_read_slot(int fd, uint32 disk, uint32 node, ClusterVoti
 	return fence_poll_after_read(disk, node, cluster_voting_disk_read_slot(fd, disk, node, out));
 }
 
-void cluster_qvotec_test_poll_read_slots(int fd, int disk, uint32 first, uint32 count,
+ClusterVotingDiskIoState cluster_qvotec_test_sample_slot(int, int, uint32, ClusterVotingSlot *,
+														 bool *);
+ClusterVotingDiskIoState
+cluster_qvotec_test_sample_slot(int fd, int disk, uint32 node, ClusterVotingSlot *out,
+								bool *readable)
+{
+	ClusterVotingDiskIoState state = cluster_voting_disk_sample_slot(fd, disk, node, out, readable);
+
+	return fence_poll_after_read(disk, node, state);
+}
+
+bool cluster_qvotec_test_poll_read_slots(int fd, int disk, uint32 first, uint32 count,
 										 ClusterVotingSlot *out, ClusterVotingDiskIoState *states);
-void
+bool
 cluster_qvotec_test_poll_read_slots(int fd, int disk, uint32 first, uint32 count,
 									ClusterVotingSlot *out, ClusterVotingDiskIoState *states)
 {
-	cluster_voting_disk_read_slots(fd, disk, first, count, out, states);
+	bool readable = cluster_voting_disk_read_slots(fd, disk, first, count, out, states);
+	if (arm_cold_delay && disk == 0)
+		delay_after_read_wall = true;
 	for (uint32 i = 0; i < count; ++i)
 		states[i] = fence_poll_after_read(disk, first + i, states[i]);
+	return readable;
 }
 
 static void
@@ -2552,6 +2669,276 @@ fence_poll_close(PgsaDiskSet *set)
 	fence_mock_monotonic_us = 0;
 	fence_mock_storage_us = 0;
 	fence_read_action = 0;
+}
+
+UT_TEST(test_failed_poll_does_not_write)
+{
+	PgsaDiskSet set;
+	ClusterFenceMarker marker;
+	ClusterVotingSlot before, after;
+
+	unsigned begin, end;
+
+	UT_ASSERT(fence_poll_fixture(&set, &marker));
+	fence_poll_write(&set, 0, 19, &marker);
+	cluster_qvotec_test_poll_once(set.fds, PGSA_TEST_DISKS, 901);
+	UT_ASSERT(observed_fence_expiry != 0);
+	UT_ASSERT(bootstrap_quorum && observed_fresh[19]);
+	begin = bootstrap_begin_count;
+	end = bootstrap_end_count;
+	UT_ASSERT_EQ(cluster_voting_disk_read_slot(set.fds[0], 0, 0, &before),
+				 CLUSTER_VOTING_DISK_IO_OK);
+	formation_marker_observed = true;
+	fail_lease_publish_sample = true;
+	cluster_qvotec_test_poll_once(set.fds, PGSA_TEST_DISKS, 901);
+	UT_ASSERT(!fail_lease_publish_sample);
+	UT_ASSERT(sample_during_publication);
+	UT_ASSERT(!formation_marker_observed);
+	UT_ASSERT_EQ(observed_fence_expiry, 0);
+	UT_ASSERT_EQ(cluster_qvotec_get_quorum_state(), CLUSTER_QVOTEC_QUORUM_LOST);
+	UT_ASSERT_EQ(cluster_voting_disk_read_slot(set.fds[0], 0, 0, &after),
+				 CLUSTER_VOTING_DISK_IO_OK);
+	UT_ASSERT_EQ(after.generation, before.generation);
+	UT_ASSERT(!bootstrap_quorum && !observed_fresh[19]);
+	UT_ASSERT_EQ(bootstrap_begin_count, begin + 1);
+	UT_ASSERT_EQ(bootstrap_end_count, end + 1);
+	UT_ASSERT(!fence_cache_valid && observed_fence_expiry == 0);
+	fence_poll_close(&set);
+}
+
+UT_TEST(test_poll_slot_progress_ignores_wall_steps)
+{
+	PgsaDiskSet set;
+	ClusterFenceMarker marker;
+	ClusterVotingSlot slot;
+	TimestampTz wall = mock_now;
+	uint64 timeout = (uint64)cluster_quorum_poll_interval_ms * 2000;
+	int peer = 17;
+
+	UT_ASSERT(fence_poll_fixture(&set, &marker));
+	fence_poll_write(&set, 0, peer, &marker);
+	UT_ASSERT_EQ(cluster_voting_disk_read_slot(set.fds[0], 0, peer, &slot),
+				 CLUSTER_VOTING_DISK_IO_OK);
+	mock_now += 30000000;
+	cluster_qvotec_test_poll_once(set.fds, PGSA_TEST_DISKS, 901);
+	UT_ASSERT(!observed_fresh[peer]); /* stale at first sight */
+	mock_now -= 60000000;
+	fence_mock_monotonic_us++;
+	cluster_qvotec_test_poll_once(set.fds, PGSA_TEST_DISKS, 901);
+	UT_ASSERT(!observed_fresh[peer]); /* clock rollback cannot revive residue */
+	for (int step = 0; step < 2; step++) {
+		slot.generation++;
+		slot.heartbeat_ts_us = mock_now;
+		UT_ASSERT_EQ(cluster_voting_disk_write_slot(set.fds[0], &slot), CLUSTER_VOTING_DISK_IO_OK);
+		mock_now += step == 0 ? 30000000 : -30000000;
+		fence_mock_monotonic_us += timeout;
+		cluster_qvotec_test_poll_once(set.fds, PGSA_TEST_DISKS, 901);
+		UT_ASSERT(observed_fresh[peer]);
+	}
+	fence_mock_monotonic_us += timeout - 1;
+	cluster_qvotec_test_poll_once(set.fds, PGSA_TEST_DISKS, 901);
+	UT_ASSERT(observed_fresh[peer]);
+	fence_mock_monotonic_us++;
+	cluster_qvotec_test_poll_once(set.fds, PGSA_TEST_DISKS, 901);
+	UT_ASSERT(!observed_fresh[peer]);
+	mock_now = wall;
+	fence_poll_close(&set);
+}
+
+UT_TEST(test_slot_generation_high_water_survives_replay)
+{
+	PgsaDiskSet set;
+	ClusterFenceMarker marker;
+	ClusterVotingSlot slot;
+	uint32 peer = 18;
+
+	UT_ASSERT(fence_poll_fixture(&set, &marker));
+	fence_poll_write(&set, 0, peer, &marker);
+	cluster_qvotec_test_poll_once(set.fds, PGSA_TEST_DISKS, 901);
+	UT_ASSERT(observed_fresh[peer]);
+	UT_ASSERT_EQ(cluster_voting_disk_read_slot(set.fds[0], 0, peer, &slot),
+				 CLUSTER_VOTING_DISK_IO_OK);
+	fence_mock_monotonic_us += (uint64)cluster_quorum_poll_interval_ms * 2000;
+	for (int replay = 0; replay < 3; replay++) {
+		slot.generation = 9 + replay;
+		UT_ASSERT_EQ(cluster_voting_disk_write_slot(set.fds[0], &slot), CLUSTER_VOTING_DISK_IO_OK);
+		cluster_qvotec_test_poll_once(set.fds, PGSA_TEST_DISKS, 901);
+		UT_ASSERT_EQ(observed_fresh[peer], replay == 2);
+	}
+	fence_poll_close(&set);
+}
+
+UT_TEST(test_slot_rejects_retired_incarnation_replays)
+{
+	PgsaDiskSet set;
+	ClusterFenceMarker marker;
+	ClusterVotingSlot slot;
+	const uint64 incarnations[] = { 101, 102, 101, 101, 101, 102, 102 };
+	const uint64 generations[] = { 42, 1, 41, 42, 43, 1, 2 };
+	const bool fresh[] = { true, true, false, false, true, false, true };
+	const uint32 peer = 23;
+
+	UT_ASSERT(fence_poll_fixture(&set, &marker));
+	fence_poll_write(&set, 0, peer, &marker);
+	UT_ASSERT_EQ(cluster_voting_disk_read_slot(set.fds[0], 0, peer, &slot),
+				 CLUSTER_VOTING_DISK_IO_OK);
+	for (int i = 0; i < lengthof(generations); i++) {
+		slot.generation = generations[i];
+		slot.incarnation = incarnations[i];
+		UT_ASSERT_EQ(cluster_voting_disk_write_slot(set.fds[0], &slot), CLUSTER_VOTING_DISK_IO_OK);
+		cluster_qvotec_test_poll_once(set.fds, PGSA_TEST_DISKS, 901);
+		UT_ASSERT_EQ(observed_fresh[peer], fresh[i]);
+	}
+	fence_poll_close(&set);
+}
+
+UT_TEST(test_slot_history_overflow_preserves_uncertain_self_slot)
+{
+	PgsaDiskSet set;
+	ClusterFenceMarker marker;
+	ClusterVotingSlot slot;
+
+	UT_ASSERT(fence_poll_fixture(&set, &marker));
+	cluster_node_id = 27;
+	storage_fixture_ready();
+	fence_poll_write(&set, 0, cluster_node_id, &marker);
+	UT_ASSERT_EQ(cluster_voting_disk_read_slot(set.fds[0], 0, cluster_node_id, &slot),
+				 CLUSTER_VOTING_DISK_IO_OK);
+	for (uint64 inc = 1000; inc <= 1016; inc++) {
+		slot.incarnation = inc;
+		UT_ASSERT_EQ(cluster_voting_disk_write_slot(set.fds[0], &slot), CLUSTER_VOTING_DISK_IO_OK);
+		cluster_qvotec_test_poll_once(set.fds, PGSA_TEST_DISKS, 901);
+	}
+	/* At capacity, an unrecognized live writer at our own address is
+	 * neither freshness evidence nor permission to overwrite that writer. */
+	slot.incarnation = 899;
+	UT_ASSERT_EQ(cluster_voting_disk_write_slot(set.fds[0], &slot), CLUSTER_VOTING_DISK_IO_OK);
+	cluster_qvotec_test_poll_once(set.fds, PGSA_TEST_DISKS, 901);
+	UT_ASSERT_EQ(cluster_voting_disk_read_slot(set.fds[0], 0, cluster_node_id, &slot),
+				 CLUSTER_VOTING_DISK_IO_OK);
+	UT_ASSERT_EQ(slot.incarnation, 899);
+	UT_ASSERT(!bootstrap_quorum && !observed_fresh[27]);
+	cluster_node_id = 0;
+	fence_poll_close(&set);
+}
+
+UT_TEST(test_cold_slot_accounts_for_io_before_and_after_read)
+{
+	PgsaDiskSet set;
+	ClusterFenceMarker marker;
+	TimestampTz saved_wall = mock_now;
+
+	mock_now = 100 * USECS_PER_SEC;
+	UT_ASSERT(fence_poll_fixture(&set, &marker));
+	fence_poll_write(&set, 0, 24, &marker);
+	fence_poll_write(&set, 1, 25, &marker);
+	mock_now += 2 * USECS_PER_SEC + 1;
+	fence_poll_write(&set, 0, 26, &marker);
+	mock_now += USECS_PER_SEC - 1;
+	late_disk_wall_delay_us = late_disk_delay_us = 3 * USECS_PER_SEC;
+	cluster_qvotec_test_poll_once(set.fds, PGSA_TEST_DISKS, 901);
+	late_disk_wall_delay_us = late_disk_delay_us = 0;
+
+	/* Disk zero was three seconds old at observation and six at publication.
+	 * Disk one was already six seconds old when its read completed. */
+	UT_ASSERT(!observed_fresh[24]);
+	UT_ASSERT(!observed_fresh[25]);
+	UT_ASSERT(observed_fresh[26]); /* One microsecond left at publication. */
+	fence_mock_monotonic_us++;
+	cluster_qvotec_test_poll_once(set.fds, PGSA_TEST_DISKS, 901);
+	UT_ASSERT(!observed_fresh[26]);
+	mock_now = saved_wall;
+	fence_poll_close(&set);
+}
+
+static void
+check_cold_read_pair(bool delayed_wall_sample)
+{
+	PgsaDiskSet set;
+	ClusterFenceMarker marker;
+	TimestampTz saved_wall = mock_now;
+	const int self = delayed_wall_sample ? 35 : 32;
+
+	mock_now = 100 * USECS_PER_SEC;
+	UT_ASSERT(fence_poll_fixture(&set, &marker));
+	cluster_node_id = self;
+	storage_fixture_ready();
+	fence_poll_write(&set, 0, self - 2, &marker);
+	fence_poll_write(&set, 0, self - 1, &marker);
+	fence_poll_write(&set, 0, self, &marker);
+	mock_now += USECS_PER_SEC;
+	delay_before_read_wall = delayed_wall_sample;
+	arm_cold_delay = true;
+	cluster_qvotec_test_poll_once(set.fds, PGSA_TEST_DISKS, 900);
+	arm_cold_delay = false;
+	delay_before_read_wall = false;
+	UT_ASSERT(!delay_after_read_wall);
+	UT_ASSERT_EQ(mock_now, 103 * USECS_PER_SEC);
+	UT_ASSERT(observed_fresh[self - 1]);
+	UT_ASSERT_STR_EQ(cluster_qvotec_get_collision_state_name(), "observed_older_slot");
+	fence_mock_monotonic_us += USECS_PER_SEC;
+	mock_now += USECS_PER_SEC;
+	cluster_qvotec_test_poll_once(set.fds, PGSA_TEST_DISKS, 900);
+	UT_ASSERT(!observed_fresh[self - 1]);
+	fence_poll_close(&set);
+	cluster_node_id = 0;
+	mock_now = saved_wall;
+}
+
+UT_TEST(test_cold_slots_share_the_disk_completion_sample)
+{
+	check_cold_read_pair(false); /* Preempted on the way to the slot loop. */
+	check_cold_read_pair(true);	 /* Preempted between monotonic and wall reads. */
+}
+
+UT_TEST(test_vote_slot_sample_age_includes_remaining_io)
+{
+	PgsaDiskSet set;
+	ClusterFenceMarker marker;
+
+	UT_ASSERT(fence_poll_fixture(&set, &marker));
+	fence_poll_write(&set, 0, 19, &marker);
+	fence_poll_write(&set, 1, 20, &marker);
+	late_disk_delay_us = (uint64)cluster_quorum_poll_interval_ms * 2000 + 1;
+	cluster_qvotec_test_poll_once(set.fds, PGSA_TEST_DISKS, 901);
+	late_disk_delay_us = 0;
+	UT_ASSERT(!observed_fresh[19]);
+	UT_ASSERT(observed_fresh[20]);
+	after_vote_delay_us = (uint64)cluster_quorum_poll_interval_ms * 2000;
+	cluster_qvotec_test_poll_once(set.fds, PGSA_TEST_DISKS, 901);
+	after_vote_delay_us = 0;
+	UT_ASSERT(!observed_fresh[20]);
+	fence_poll_close(&set);
+}
+
+UT_TEST(test_vote_clock_failure_prevents_self_write)
+{
+	PgsaDiskSet set;
+	ClusterFenceMarker marker;
+	ClusterVotingSlot before, slot;
+
+	unsigned begin, end;
+
+	UT_ASSERT(fence_poll_fixture(&set, &marker));
+	fence_poll_write(&set, 0, 19, &marker);
+	cluster_qvotec_test_poll_once(set.fds, PGSA_TEST_DISKS, 901);
+	UT_ASSERT(bootstrap_quorum && observed_fresh[19]);
+	begin = bootstrap_begin_count;
+	end = bootstrap_end_count;
+	UT_ASSERT_EQ(cluster_voting_disk_read_slot(set.fds[0], 0, 0, &before),
+				 CLUSTER_VOTING_DISK_IO_OK);
+	fail_vote_disk_clock = true;
+	cluster_qvotec_test_poll_once(set.fds, PGSA_TEST_DISKS, 901);
+	fail_vote_disk_clock = false;
+	storage_clock_unavailable = false;
+	UT_ASSERT_EQ(cluster_voting_disk_read_slot(set.fds[0], 0, 0, &slot), CLUSTER_VOTING_DISK_IO_OK);
+	UT_ASSERT_EQ(slot.generation, before.generation);
+	UT_ASSERT(!cluster_qvotec_in_quorum());
+	UT_ASSERT(!bootstrap_quorum && !observed_fresh[19]);
+	UT_ASSERT_EQ(bootstrap_begin_count, begin + 1);
+	UT_ASSERT_EQ(bootstrap_end_count, end + 1);
+	UT_ASSERT(!fence_cache_valid && observed_fence_expiry == 0);
+	fence_poll_close(&set);
 }
 
 static ClusterFenceAuthorityCacheResult
@@ -2836,20 +3223,114 @@ pgrd_test_image(uint8 root_kind, int32 owner_node, uint8 uuid_marker,
 static bool
 normal_stop_startup_probe(const PgsaDiskSet *set, bool *unclean)
 {
+	uint64 saved_clock = fence_mock_storage_us;
+
 	*unclean = false;
+	prior_probe_timed = cluster_shared_config;
+	if (prior_probe_timed && !fence_mock_storage_us)
+		fence_mock_storage_us = 100000;
 	startup_error_level = 0;
 	startup_error_code = 0;
 	startup_error_armed = true;
 	if (sigsetjmp(startup_error_env, 1) != 0) {
+		prior_probe_timed = false;
+		fence_mock_storage_us = saved_clock;
 		startup_error_armed = false;
 		return false;
 	}
 	shmem_init_done = false; /* A new postmaster's real region initializer. */
 	cluster_qvotec_shmem_init();
 	cluster_qvotec_test_probe_prior_slots(set->fds, PGSA_TEST_DISKS, 902);
+	prior_probe_timed = false;
+	fence_mock_storage_us = saved_clock;
 	startup_error_armed = false;
 	*unclean = cluster_qvotec_prior_unclean_death();
 	return true;
+}
+
+static void
+check_clock_span_at_poll(int latency, int peer, bool accepted)
+{
+	PgsaDiskSet set;
+	ClusterFenceMarker marker;
+	TimestampTz saved_wall = mock_now;
+	bool fresh, quorum;
+
+	mock_now = 100 * USECS_PER_SEC;
+	UT_ASSERT(fence_poll_fixture(&set, &marker));
+	fence_poll_write(&set, 0, peer, &marker);
+	mock_now += USECS_PER_SEC;
+	wall_read_latency_us = latency;
+	cluster_qvotec_test_poll_once(set.fds, PGSA_TEST_DISKS, 901);
+	fresh = observed_fresh[peer];
+	quorum = bootstrap_quorum;
+	wall_read_latency_us = 0;
+	if (accepted) {
+		fence_mock_monotonic_us = 4 * USECS_PER_SEC;
+		mock_now = 104 * USECS_PER_SEC;
+		cluster_qvotec_test_poll_once(set.fds, PGSA_TEST_DISKS, 901);
+		UT_ASSERT(!observed_fresh[peer]);
+	}
+	fence_poll_close(&set);
+	mock_now = saved_wall;
+	UT_ASSERT_EQ(quorum, accepted);
+	UT_ASSERT_EQ(fresh, accepted);
+}
+
+UT_TEST(test_cold_slot_with_bounded_clock_read_latency)
+{
+	check_clock_span_at_poll(1, 81, true);
+	check_clock_span_at_poll(-2, 82, true);
+	check_clock_span_at_poll(1000, 83, true);
+	check_clock_span_at_poll(1001, 84, false);
+}
+
+UT_TEST(test_prior_alive_with_healthy_clock_reads)
+{
+	for (int i = 0; i < 2; i++) {
+		PgsaDiskSet set;
+		ClusterFenceMarker marker;
+		TimestampTz saved_wall = mock_now;
+		bool unclean, ok;
+
+		UT_ASSERT(fence_poll_fixture(&set, &marker));
+		wall_read_latency_us = i == 0 ? 1 : -2;
+		ok = normal_stop_startup_probe(&set, &unclean);
+		wall_read_latency_us = 0;
+		fence_poll_close(&set);
+		mock_now = saved_wall;
+		UT_ASSERT(ok && unclean);
+		UT_ASSERT_EQ(startup_error_level, 0);
+	}
+}
+
+UT_TEST(test_prior_slot_backoff_ages_future_wall_stamp)
+{
+	PgsaDiskSet set;
+	ClusterFenceMarker marker;
+	ClusterVotingSlot slot;
+	TimestampTz wall = mock_now;
+	uint64 timeout = (uint64)cluster_quorum_poll_interval_ms * 2000;
+	bool unclean;
+	int sleeps = injected_sleeps;
+
+	UT_ASSERT(fence_poll_fixture(&set, &marker));
+	mock_now -= 30000000;
+	UT_ASSERT(normal_stop_startup_probe(&set, &unclean));
+	UT_ASSERT(unclean);
+	UT_ASSERT(injected_sleeps > sleeps);
+	UT_ASSERT(injected_sleep_us <= timeout);
+	fence_mock_monotonic_us += timeout;
+	startup_error_level = 0;
+	startup_error_armed = true;
+	if (sigsetjmp(startup_error_env, 1) == 0)
+		cluster_qvotec_test_poll_once(set.fds, PGSA_TEST_DISKS, 902);
+	startup_error_armed = false;
+	UT_ASSERT_EQ(startup_error_level, 0);
+	UT_ASSERT_EQ(cluster_voting_disk_read_slot(set.fds[0], 0, 0, &slot), CLUSTER_VOTING_DISK_IO_OK);
+	UT_ASSERT_EQ(slot.incarnation, 902);
+	mock_now = wall;
+	fence_poll_close(&set);
 }
 
 static bool
@@ -2893,6 +3374,186 @@ normal_stop_disk_set(PgsaDiskSet *set)
 			return false;
 	}
 	return true;
+}
+
+extern bool test_qvotec_terminal_identity(const uint64 boots[4], uint64 transition_epoch);
+
+typedef enum StopPeerCase {
+	STOP_EXIT,
+	STOP_STALE_ALIVE,
+	STOP_WRONG_EPOCH,
+	STOP_WRONG_BOOT,
+	STOP_WRONG_ADMISSION,
+	STOP_MATCHING_EPOCH,
+	STOP_PARTIAL_EXIT
+} StopPeerCase;
+
+static const char *const stop_case_names[]
+	= { "exit",			  "stale-alive", "wrong-epoch", "wrong-boot", "wrong-admission",
+		"matching-epoch", "partial-exit" };
+
+static void
+check_last_member_after_peer_exit(StopPeerCase scenario)
+{
+	const uint64 boots[4] = { 901, 902, 903, 904 };
+	const uint64 transition_epoch = 7;
+	PgsaDiskSet set;
+	ClusterFenceMarker marker;
+	ClusterMembershipTable members = { 0 };
+	ClusterReconfigState observed = { 0 };
+	ClusterVotingSlot winner = { 0 };
+	bool retained;
+	uint64 expected_epoch
+		= (scenario == STOP_EXIT || scenario == STOP_STALE_ALIVE || scenario == STOP_PARTIAL_EXIT)
+			  ? CLUSTER_EPOCH_INITIAL
+			  : transition_epoch;
+
+	UT_ASSERT(fence_poll_fixture(&set, &marker));
+	/* Each case starts with the observer's own empty slot and cold history. */
+	cluster_node_id = 3;
+	cluster_qvotec_test_probe_prior_slots(set.fds, PGSA_TEST_DISKS, boots[3]);
+	storage_sample.members[0] = 0xf;
+	cluster_storage_quorum_refresh(cluster_storage_quorum_now_us(), 1000000);
+	cluster_membership_attach(&members);
+	for (int node = 0; node < 4; node++) {
+		cluster_membership_record_admitted(node, boots[node]);
+		cluster_membership_set_state(node, CLUSTER_MEMBER_MEMBER);
+	}
+	normal_stop_requested = normal_stop_closed = true;
+	for (int node = 0; node < 3; node++) {
+		int fds[PGSA_TEST_DISKS];
+
+		cluster_node_id = node;
+		current_epoch = transition_epoch;
+		for (int d = 0; d < PGSA_TEST_DISKS; d++) {
+			ClusterVotingSlot slot = { 0 };
+
+			fds[d] = open(set.paths[d], O_RDWR);
+			UT_ASSERT(fds[d] >= 0);
+			slot.magic = CLUSTER_VOTING_SLOT_MAGIC;
+			slot.version = CLUSTER_VOTING_SLOT_VERSION;
+			slot.node_id = node;
+			slot.disk_index = d;
+			slot.incarnation = boots[node];
+			slot.generation = 10 + d;
+			slot.current_epoch = transition_epoch; /* last heartbeat */
+			slot.flags = CLUSTER_VOTING_SLOT_FLAG_ALIVE;
+			slot.heartbeat_ts_us = (uint64)mock_now;
+			UT_ASSERT_EQ(cluster_voting_disk_write_slot(fds[d], &slot), CLUSTER_VOTING_DISK_IO_OK);
+		}
+		if (scenario == STOP_PARTIAL_EXIT && node == 2) {
+			int first_only[PGSA_TEST_DISKS] = { fds[0], -1, -1 };
+
+			UT_ASSERT(
+				!cluster_qvotec_test_clean_shutdown(first_only, PGSA_TEST_DISKS, boots[node], 12));
+		} else
+			UT_ASSERT(cluster_qvotec_test_clean_shutdown(fds, PGSA_TEST_DISKS, boots[node], 12));
+		for (int d = 0; d < PGSA_TEST_DISKS; d++) {
+			ClusterVotingSlot slot = { 0 };
+
+			UT_ASSERT_EQ(close(fds[d]), 0);
+			UT_ASSERT_EQ(cluster_voting_disk_read_slot(set.fds[d], d, node, &slot),
+						 CLUSTER_VOTING_DISK_IO_OK);
+			UT_ASSERT_EQ(slot.incarnation, boots[node]);
+			if (scenario == STOP_PARTIAL_EXIT && node == 2 && d != 0) {
+				UT_ASSERT_EQ(slot.generation, 10 + d);
+				UT_ASSERT((slot.flags & CLUSTER_VOTING_SLOT_FLAG_ALIVE) != 0);
+				continue;
+			}
+			UT_ASSERT_EQ(slot.generation, 13 + d);
+			UT_ASSERT_EQ(slot.flags & CLUSTER_VOTING_SLOT_FLAG_ALIVE, 0);
+			UT_ASSERT_EQ(slot.current_epoch, CLUSTER_EPOCH_INITIAL);
+			/* Negative controls isolate node 2. The stale-ALIVE twin differs
+			 * from normal exit only in the slot flag and heartbeat age. */
+			if (scenario != STOP_EXIT && scenario != STOP_STALE_ALIVE
+				&& scenario != STOP_PARTIAL_EXIT)
+				slot.current_epoch = transition_epoch;
+			if (node == 2) {
+				if (scenario == STOP_STALE_ALIVE) {
+					slot.flags |= CLUSTER_VOTING_SLOT_FLAG_ALIVE;
+					slot.heartbeat_ts_us = 1;
+				} else if (scenario == STOP_WRONG_EPOCH)
+					slot.current_epoch++;
+				else if (scenario == STOP_WRONG_BOOT)
+					slot.incarnation++;
+			}
+			if (scenario != STOP_EXIT && scenario != STOP_PARTIAL_EXIT)
+				UT_ASSERT_EQ(cluster_voting_disk_write_slot(set.fds[d], &slot),
+							 CLUSTER_VOTING_DISK_IO_OK);
+		}
+	}
+
+	/* No peer can send another heartbeat. The ordinary coherent membership
+	 * snapshot is unavailable; the terminal check consumes the last poll. */
+	cluster_node_id = 3;
+	current_epoch = transition_epoch;
+	cluster_qvotec_publish_self_incarnation(boots[3]);
+	if (scenario == STOP_WRONG_ADMISSION)
+		cluster_membership_record_admitted(2, boots[2] + 1);
+	ReconfigShmem = &observed;
+	cluster_qvotec_test_poll_once(set.fds, PGSA_TEST_DISKS, boots[3]);
+	for (int node = 0; node < 3; node++) {
+		uint64 incarnation, generation;
+
+		UT_ASSERT(!observed_fresh[node]);
+		UT_ASSERT(cluster_reconfig_get_observed_slot(node, &incarnation, &generation));
+		UT_ASSERT_EQ(incarnation, boots[node] + (node == 2 && scenario == STOP_WRONG_BOOT));
+		UT_ASSERT_EQ(generation, node == 2 && scenario == STOP_PARTIAL_EXIT ? 13 : 15);
+		UT_ASSERT_EQ(cluster_reconfig_get_observed_epoch(node),
+					 expected_epoch + (node == 2 && scenario == STOP_WRONG_EPOCH));
+	}
+	retained = test_qvotec_terminal_identity(boots, transition_epoch);
+	UT_ASSERT_EQ(cluster_voting_disk_read_slot(set.fds[scenario == STOP_PARTIAL_EXIT ? 0 : 2],
+											   scenario == STOP_PARTIAL_EXIT ? 0 : 2, 2, &winner),
+				 CLUSTER_VOTING_DISK_IO_OK);
+	UT_ASSERT_EQ((winner.flags & CLUSTER_VOTING_SLOT_FLAG_ALIVE) != 0,
+				 scenario == STOP_STALE_ALIVE);
+	printf("# %s raw-ALIVE=%u boot=%llu generation=%llu epoch=%llu fresh=%d retained=%d\n",
+		   stop_case_names[scenario], (unsigned)(winner.flags & CLUSTER_VOTING_SLOT_FLAG_ALIVE),
+		   (unsigned long long)winner.incarnation, (unsigned long long)winner.generation,
+		   (unsigned long long)cluster_reconfig_get_observed_epoch(2), observed_fresh[2], retained);
+	UT_ASSERT_EQ(retained, scenario == STOP_EXIT || scenario == STOP_MATCHING_EPOCH);
+	ReconfigShmem = NULL;
+	current_epoch = 0;
+	cluster_membership_attach(NULL);
+	normal_stop_requested = normal_stop_closed = false;
+	cluster_node_id = 0;
+	fence_poll_close(&set);
+}
+
+UT_TEST(test_last_member_exit)
+{
+	check_last_member_after_peer_exit(STOP_EXIT);
+}
+
+UT_TEST(test_last_member_stale_alive)
+{
+	check_last_member_after_peer_exit(STOP_STALE_ALIVE);
+}
+
+UT_TEST(test_last_member_wrong_epoch)
+{
+	check_last_member_after_peer_exit(STOP_WRONG_EPOCH);
+}
+
+UT_TEST(test_last_member_wrong_boot)
+{
+	check_last_member_after_peer_exit(STOP_WRONG_BOOT);
+}
+
+UT_TEST(test_last_member_wrong_admission)
+{
+	check_last_member_after_peer_exit(STOP_WRONG_ADMISSION);
+}
+
+UT_TEST(test_last_member_partial_exit)
+{
+	check_last_member_after_peer_exit(STOP_PARTIAL_EXIT);
+}
+
+UT_TEST(test_last_member_matching_epoch)
+{
+	check_last_member_after_peer_exit(STOP_MATCHING_EPOCH);
 }
 
 UT_TEST(test_normal_stop_all_disks_and_real_startup_consumer)
@@ -3099,13 +3760,50 @@ UT_TEST(test_prior_exit_cannot_be_replaced_by_another_probe)
 }
 
 /*
- * PGRAC (S9P2-05, founder self-seal): the boot's own pre-heartbeat snapshot
- * proves an old incarnation dead only when every configured slot names
- * exactly that incarnation and its last heartbeat is older than both the
- * caller's death threshold and this node's write lease (so a still-living
- * old instance could no longer commit).  Author: SqlRush <sqlrush@gmail.com>
+ * The new boot observes unchanged predecessor slots for the larger of the
+ * configured death threshold and the old writer's lease duration.
  */
 #define DEATH_LEASE_US ((uint64)2000 * 30 * 1000)
+
+static int prior_progress_fd;
+static int prior_progress_fault;
+static void
+advance_prior_slot(void)
+{
+	ClusterVotingSlot slot;
+	if (cluster_voting_disk_read_slot(prior_progress_fd, 1, 0, &slot) != 0)
+		abort();
+	if (prior_progress_fault == 0)
+		slot.generation++;
+	else if (prior_progress_fault == 1)
+		slot.heartbeat_ts_us++;
+	else
+		slot.incarnation++;
+	slot.crc32c = cluster_voting_disk_compute_crc32c(&slot);
+	if (pwrite(prior_progress_fd, &slot, sizeof(slot), 0) != sizeof(slot))
+		abort();
+}
+
+UT_TEST(test_prior_death_rejects_progress_despite_old_wall_stamp)
+{
+	PgsaDiskSet set;
+	bool unclean;
+
+	UT_ASSERT(normal_stop_disk_set(&set));
+	cluster_shared_config = true;
+	prior_progress_fd = set.fds[1];
+	for (prior_progress_fault = 0; prior_progress_fault < 3; prior_progress_fault++) {
+		admission_sleep_interleave = advance_prior_slot;
+		UT_ASSERT(!normal_stop_startup_probe(&set, &unclean));
+		UT_ASSERT_EQ(startup_error_level, FATAL);
+	}
+	storage_clock_unavailable = true;
+	UT_ASSERT(!normal_stop_startup_probe(&set, &unclean));
+	UT_ASSERT_EQ(startup_error_level, FATAL);
+	storage_clock_unavailable = false;
+	cluster_shared_config = false;
+	pgsa_disk_set_close(&set);
+}
 
 UT_TEST(test_prior_death_proves_stale_unclean_slots)
 {
@@ -3117,37 +3815,40 @@ UT_TEST(test_prior_death_proves_stale_unclean_slots)
 	cluster_shared_config = true;
 	UT_ASSERT(normal_stop_startup_probe(&set, &unclean));
 	UT_ASSERT(unclean);
-	UT_ASSERT(
-		cluster_qvotec_prior_death_observe(0, 901, 902, 1 + DEATH_LEASE_US + 1, 3000000, &out));
+	UT_ASSERT(cluster_qvotec_prior_death_observe(0, 901, 902, DEATH_LEASE_US, &out));
 	UT_ASSERT_EQ(out.observing_incarnation, 902);
 	UT_ASSERT_EQ(out.n_disks, 3);
 	UT_ASSERT_EQ(out.slots[2].incarnation, 901);
-	/* not older than the write lease yet */
-	UT_ASSERT(!cluster_qvotec_prior_death_observe(0, 901, 902, 1 + DEATH_LEASE_US, 3000000, &out));
+	/* Elapsed wall time after capture cannot extend the proof. */
+	UT_ASSERT(!cluster_qvotec_prior_death_observe(0, 901, 902, DEATH_LEASE_US + 1, &out));
 	UT_ASSERT_EQ(out.n_disks, 0);
-	/* a death threshold above the lease rules */
-	UT_ASSERT(!cluster_qvotec_prior_death_observe(0, 901, 902, 1 + DEATH_LEASE_US + 1,
-												  DEATH_LEASE_US * 2, &out));
-	UT_ASSERT(cluster_qvotec_prior_death_observe(0, 901, 902, 1 + DEATH_LEASE_US * 2 + 1,
-												 DEATH_LEASE_US * 2, &out));
 	cluster_shared_config = false;
 	pgsa_disk_set_close(&set);
 
-	/* A cleanly closed old incarnation is dead too. */
+	/* A closed slot can still be needed when native recovery is required. */
 	UT_ASSERT(normal_stop_disk_set(&set));
 	UT_ASSERT(cluster_qvotec_test_clean_shutdown(set.fds, 3, 901, 12));
 	cluster_shared_config = true;
 	UT_ASSERT(normal_stop_startup_probe(&set, &unclean));
 	UT_ASSERT(!unclean);
-	UT_ASSERT(cluster_qvotec_prior_death_observe(
-		0, 901, 902, (uint64)GetCurrentTimestamp() + DEATH_LEASE_US + 1, 3000000, &out));
+	UT_ASSERT(cluster_qvotec_prior_death_observe(0, 901, 902, 3000000, &out));
+	/* Exact clean bootstrap plus closed slots needs no death certificate. */
+	prior_boot_clean = true;
+	{
+		int sleeps = injected_sleeps;
+		UT_ASSERT(normal_stop_startup_probe(&set, &unclean));
+		UT_ASSERT_EQ(injected_sleeps, sleeps);
+		UT_ASSERT(cluster_qvotec_prior_exit_observe(0, 901, 902, &out));
+		UT_ASSERT(!cluster_qvotec_prior_death_observe(0, 901, 902, 3000000, &out));
+	}
+	prior_boot_clean = false;
 	cluster_shared_config = false;
 	pgsa_disk_set_close(&set);
 }
 
 UT_TEST(test_prior_death_refuses_mixed_fresh_or_other_boot)
 {
-	for (int fault = 0; fault < 10; fault++) {
+	for (int fault = 0; fault < 11; fault++) {
 		PgsaDiskSet set;
 		ClusterVotingSlot slot;
 		ClusterQvotecPriorExitObservation out, zero = { 0 };
@@ -3166,6 +3867,8 @@ UT_TEST(test_prior_death_refuses_mixed_fresh_or_other_boot)
 			slot.heartbeat_ts_us = now - 10; /* still within the lease */
 		else if (fault == 4)
 			slot.flags |= UINT64_C(1) << 5; /* unknown flag */
+		else if (fault == 10)
+			slot.heartbeat_ts_us = 0;
 		UT_ASSERT_EQ(cluster_voting_disk_write_slot(set.fds[1], &slot), 0);
 		cluster_shared_config = true;
 		UT_ASSERT(normal_stop_startup_probe(&set, &unclean));
@@ -3174,12 +3877,14 @@ UT_TEST(test_prior_death_refuses_mixed_fresh_or_other_boot)
 		if (fault == 6)
 			cluster_voting_disks = "disk0,disk1";
 		memset(&out, 0xff, sizeof(out));
-		UT_ASSERT(!cluster_qvotec_prior_death_observe(fault == 7 ? 1 : 0,
-													  fault == 8   ? 902
-													  : fault == 9 ? 0
-																   : 901,
-													  902, now, 3000000, &out));
-		UT_ASSERT_EQ(memcmp(&out, &zero, sizeof(out)), 0);
+		UT_ASSERT(cluster_qvotec_prior_death_observe(fault == 7 ? 1 : 0,
+													 fault == 8	  ? 902
+													 : fault == 9 ? 0
+																  : 901,
+													 902, 3000000, &out)
+				  == (fault == 2 || fault == 3));
+		if (fault != 2 && fault != 3)
+			UT_ASSERT_EQ(memcmp(&out, &zero, sizeof(out)), 0);
 		cluster_shared_config = false;
 		pgsa_disk_set_close(&set);
 	}
@@ -4746,7 +5451,7 @@ admission_fixture_ready(void)
 	cluster_shared_config = true;
 	cluster_thaw_writes_set();
 	cluster_qvotec_test_publish_quorum_state(CLUSTER_QVOTEC_QUORUM_OK);
-	cluster_qvotec_test_publish_poll_lease(mock_now);
+	cluster_qvotec_test_publish_poll_lease(cluster_storage_quorum_now_us());
 	storage_fixture_ready();
 }
 
@@ -4765,7 +5470,7 @@ UT_TEST(test_admission_continuity_survives_only_uninterrupted_renewal)
 	UT_ASSERT(first.continuity.storage_generation > 0);
 	mock_now++;
 	storage_fixture_ready();
-	cluster_qvotec_test_publish_poll_lease(mock_now);
+	cluster_qvotec_test_publish_poll_lease(cluster_storage_quorum_now_us());
 	UT_ASSERT(cluster_qvotec_check_admission(&next));
 	UT_ASSERT(next.continuity_valid);
 	UT_ASSERT_EQ(memcmp(&first.continuity, &next.continuity, sizeof(first.continuity)), 0);
@@ -4812,7 +5517,7 @@ UT_TEST(test_ready_cannot_hide_published_loss_or_unobserved_expiry)
 			break;
 		case 3:
 			mock_now = first.lease_expire_us;
-			cluster_qvotec_test_publish_poll_lease(mock_now);
+			cluster_qvotec_test_publish_poll_lease(cluster_storage_quorum_now_us());
 			storage_fixture_ready();
 			break;
 		case 4:
@@ -4946,7 +5651,7 @@ UT_TEST(test_admission_continuity_unknown_and_saturation_are_sticky)
 		UT_ASSERT_EQ(check.continuity.quorum_generation, 0);
 		UT_ASSERT_EQ(check.continuity.storage_generation, 0);
 		cluster_qvotec_shmem_init(); /* Reattachment is not postmaster initialization. */
-		cluster_qvotec_test_publish_poll_lease(mock_now);
+		cluster_qvotec_test_publish_poll_lease(cluster_storage_quorum_now_us());
 		storage_fixture_ready();
 		UT_ASSERT(cluster_qvotec_check_admission(&check));
 		UT_ASSERT(!check.continuity_valid);
@@ -4969,6 +5674,7 @@ UT_TEST(test_admission_continuity_rejects_interleaved_owner_publication)
 	admission_fixture_ready();
 	UT_ASSERT(cluster_qvotec_check_admission(&first));
 	UT_ASSERT(first.continuity_valid);
+	admission_clock_reads_to_skip = 1;
 	admission_sample_interleave = admission_publish_loss_then_ready;
 	UT_ASSERT(cluster_qvotec_check_admission(&during));
 	UT_ASSERT_EQ(during.result, CLUSTER_QVOTEC_ADMISSION_ALLOWED);
@@ -5093,10 +5799,11 @@ UT_TEST(test_admission_continuity_cannot_revive_after_wall_clock_rollback)
 	storage_fixture_ready();
 	UT_ASSERT(!cluster_qvotec_check_admission(&after));
 	UT_ASSERT_EQ(after.result, CLUSTER_QVOTEC_ADMISSION_LEASE);
-	mock_now = first.now_us + 1;					   /* Wall time returns inside the old lease. */
-	UT_ASSERT(cluster_qvotec_check_admission(&after)); /* Preserve original bool. */
+	mock_now = first.now_us + 1; /* Wall time returns inside the old lease. */
+	UT_ASSERT(!cluster_qvotec_check_admission(&after));
+	UT_ASSERT_EQ(after.result, CLUSTER_QVOTEC_ADMISSION_LEASE);
 	UT_ASSERT(!after.continuity_valid);
-	cluster_qvotec_test_publish_poll_lease(mock_now);
+	cluster_qvotec_test_publish_poll_lease(cluster_storage_quorum_now_us());
 	UT_ASSERT(cluster_qvotec_check_admission(&after));
 	UT_ASSERT(after.continuity_valid);
 	UT_ASSERT(after.continuity.quorum_generation > first.continuity.quorum_generation);
@@ -5105,54 +5812,70 @@ UT_TEST(test_admission_continuity_cannot_revive_after_wall_clock_rollback)
 	fence_mock_storage_us = saved_storage_clock;
 }
 
-UT_TEST(test_wall_clock_only_lease_loss_survives_rollback_and_reattach)
+static void
+ready_wait_step_clocks(void)
 {
+	mock_now -= 30000000;
+	fence_mock_storage_us += 10000;
+}
+
+UT_TEST(test_ready_wait_uses_monotonic_deadline)
+{
+	uint64 saved_clock = fence_mock_storage_us;
+	TimestampTz saved_wall = mock_now;
+	pg_atomic_uint32 *state = (pg_atomic_uint32 *)shmem_storage;
+	uint32 saved_state = pg_atomic_read_u32(state);
+
+	fence_mock_storage_us = 1000000;
+	pg_atomic_write_u32(state, CLUSTER_QVOTEC_STARTING);
+	admission_sleep_interleave = ready_wait_step_clocks;
+	UT_ASSERT(!cluster_qvotec_wait_for_ready(10));
+	UT_ASSERT(admission_sleep_interleave == NULL);
+	pg_atomic_write_u32(state, CLUSTER_QVOTEC_READY);
+	UT_ASSERT(cluster_qvotec_wait_for_ready(10));
+	storage_clock_unavailable = true;
+	UT_ASSERT(!cluster_qvotec_wait_for_ready(10));
+	storage_clock_unavailable = false;
+	pg_atomic_write_u32(state, saved_state);
+	mock_now = saved_wall;
+	fence_mock_storage_us = saved_clock;
+}
+
+UT_TEST(test_wall_jumps_preserve_admission)
+{
+	const TimestampTz jumps[] = { -2300000, 3500000, -30000000, 30000000 };
 	bool saved_shared = cluster_shared_config;
 	TimestampTz saved_now = mock_now;
 	uint64 saved_storage_clock = fence_mock_storage_us;
+	ClusterQvotecAdmissionCheck first, after;
 
-	for (unsigned typed = 0; typed < 2; typed++) {
-		ClusterQvotecAdmissionCheck first, after;
-
-		mock_now = saved_now;
-		fence_mock_storage_us = 5000000;
-		admission_fixture_ready();
-		UT_ASSERT(cluster_qvotec_check_admission(&first));
-		UT_ASSERT(first.continuity_valid);
-		/* No monotonic time passes, and the storage observation stays valid.
-		 * An independent caller sees the original wall-clock lease refusal. */
-		mock_now = first.lease_expire_us + 1;
-		if (typed) {
-			UT_ASSERT(!cluster_qvotec_check_admission(&after));
-			UT_ASSERT_EQ(after.result, CLUSTER_QVOTEC_ADMISSION_LEASE);
-		} else {
-			UT_ASSERT(!cluster_qvotec_in_quorum());
-		}
-		mock_now = first.now_us + 1;
-		UT_ASSERT(cluster_qvotec_check_admission(&after)); /* Original bool. */
-		UT_ASSERT(!after.continuity_valid);
-		cluster_qvotec_shmem_init(); /* Attaching cannot erase the report. */
-		UT_ASSERT(cluster_qvotec_check_admission(&after));
-		UT_ASSERT(!after.continuity_valid);
-		cluster_qvotec_test_publish_poll_lease(mock_now);
+	mock_now = 100000000;
+	fence_mock_storage_us = mock_now;
+	admission_fixture_ready();
+	UT_ASSERT(cluster_qvotec_check_admission(&first));
+	UT_ASSERT(first.continuity_valid);
+	for (unsigned i = 0; i < lengthof(jumps); i++) {
+		mock_now += jumps[i];
+		fence_mock_storage_us += 1000;
+		UT_ASSERT(cluster_qvotec_in_quorum());
+		cluster_qvotec_test_publish_poll_lease(fence_mock_storage_us);
 		UT_ASSERT(cluster_qvotec_check_admission(&after));
 		UT_ASSERT(after.continuity_valid);
-		UT_ASSERT(after.continuity.quorum_generation > first.continuity.quorum_generation);
-		UT_ASSERT_EQ(after.continuity.storage_generation, first.continuity.storage_generation);
+		UT_ASSERT_EQ(after.continuity.quorum_generation, first.continuity.quorum_generation);
 	}
 	cluster_shared_config = saved_shared;
 	mock_now = saved_now;
 	fence_mock_storage_us = saved_storage_clock;
 }
 
-static uint64 wall_clock_renewal_deadline;
+static uint64 monotonic_renewal_deadline;
 
 static unsigned final_clock_failure;
 
 static void
 admission_fail_final_continuity_clock(void)
 {
-	/* GetCurrentTimestamp is sampled after storage's READY predicate. */
+	/* Inject after storage has sampled its READY predicate. */
 	if (final_clock_failure == 0)
 		storage_clock_unavailable = true;
 	else
@@ -5171,8 +5894,9 @@ UT_TEST(test_final_continuity_clock_failure_cannot_revive_the_old_generation)
 		admission_fixture_ready();
 		UT_ASSERT(cluster_qvotec_check_admission(&first));
 		UT_ASSERT(first.continuity_valid);
+		admission_clock_reads_to_skip = 1;
 		admission_sample_interleave = admission_fail_final_continuity_clock;
-		UT_ASSERT(cluster_qvotec_check_admission(&failed)); /* Original bool. */
+		UT_ASSERT(!cluster_qvotec_check_admission(&failed));
 		UT_ASSERT_EQ(failed.storage.result, CLUSTER_STORAGE_CHECK_ALLOWED);
 		UT_ASSERT(failed.storage.stable);
 		UT_ASSERT(admission_sample_interleave == NULL);
@@ -5186,7 +5910,7 @@ UT_TEST(test_final_continuity_clock_failure_cannot_revive_the_old_generation)
 		cluster_qvotec_shmem_init();
 		UT_ASSERT(cluster_qvotec_check_admission(&after));
 		UT_ASSERT(!after.continuity_valid);
-		cluster_qvotec_test_publish_poll_lease(mock_now);
+		cluster_qvotec_test_publish_poll_lease(cluster_storage_quorum_now_us());
 		UT_ASSERT(cluster_qvotec_check_admission(&after));
 		UT_ASSERT(after.continuity_valid);
 		UT_ASSERT(after.continuity.quorum_generation > first.continuity.quorum_generation);
@@ -5197,11 +5921,11 @@ UT_TEST(test_final_continuity_clock_failure_cannot_revive_the_old_generation)
 }
 
 static void
-admission_renew_before_old_wall_clock_deadline(void)
+admission_renew_before_old_deadline(void)
 {
-	mock_now = wall_clock_renewal_deadline - 1;
-	cluster_qvotec_test_publish_poll_lease(mock_now);
-	mock_now = wall_clock_renewal_deadline + 1;
+	fence_mock_storage_us = monotonic_renewal_deadline - 1;
+	cluster_qvotec_test_publish_poll_lease(cluster_storage_quorum_now_us());
+	fence_mock_storage_us = monotonic_renewal_deadline + 1;
 }
 
 UT_TEST(test_interleaved_timely_renewal_is_not_a_published_lease_loss)
@@ -5215,10 +5939,13 @@ UT_TEST(test_interleaved_timely_renewal_is_not_a_published_lease_loss)
 	admission_fixture_ready();
 	UT_ASSERT(cluster_qvotec_check_admission(&first));
 	UT_ASSERT(first.continuity_valid);
-	wall_clock_renewal_deadline = first.lease_expire_us;
+	monotonic_renewal_deadline = first.lease_expire_us;
+	cluster_storage_quorum_refresh(fence_mock_storage_us,
+								   first.lease_expire_us - first.now_us + 1000);
 	/* Reread the whole mixed publication. A timely renewal does not create
 	 * a loss, and the returned complete sample must retain the old lineage. */
-	admission_sample_interleave = admission_renew_before_old_wall_clock_deadline;
+	admission_clock_reads_to_skip = 1;
+	admission_sample_interleave = admission_renew_before_old_deadline;
 	UT_ASSERT(cluster_qvotec_check_admission(&during));
 	UT_ASSERT_EQ(during.result, CLUSTER_QVOTEC_ADMISSION_ALLOWED);
 	UT_ASSERT(during.continuity_valid);
@@ -5228,7 +5955,7 @@ UT_TEST(test_interleaved_timely_renewal_is_not_a_published_lease_loss)
 	UT_ASSERT(after.continuity_valid);
 	UT_ASSERT_EQ(after.continuity.quorum_generation, first.continuity.quorum_generation);
 	UT_ASSERT_EQ(after.continuity.storage_generation, first.continuity.storage_generation);
-	cluster_qvotec_test_publish_poll_lease(mock_now);
+	cluster_qvotec_test_publish_poll_lease(cluster_storage_quorum_now_us());
 	UT_ASSERT(cluster_qvotec_check_admission(&after));
 	UT_ASSERT(after.continuity_valid);
 	UT_ASSERT_EQ(after.continuity.quorum_generation, first.continuity.quorum_generation);
@@ -5299,7 +6026,7 @@ UT_TEST(test_whole_admission_has_one_wait_budget_and_keeps_real_loss)
 int
 main(void)
 {
-	UT_PLAN(105);
+	UT_PLAN(126);
 	UT_RUN(test_voting_slot_size_512);
 	UT_RUN(test_voting_slot_field_offsets);
 	UT_RUN(test_qvotec_preserves_replacement_request_per_disk_fail_closed);
@@ -5326,6 +6053,18 @@ main(void)
 	UT_RUN(test_qvotec_main_symbol_link_resolves);
 	UT_RUN(test_qvotec_poll_cadence_subtracts_cycle_work);
 	UT_RUN(test_qvotec_poll_pre_injection_only_target_and_once);
+	UT_RUN(test_failed_poll_does_not_write);
+	UT_RUN(test_poll_slot_progress_ignores_wall_steps);
+	UT_RUN(test_slot_generation_high_water_survives_replay);
+	UT_RUN(test_slot_rejects_retired_incarnation_replays);
+	UT_RUN(test_slot_history_overflow_preserves_uncertain_self_slot);
+	UT_RUN(test_cold_slot_accounts_for_io_before_and_after_read);
+	UT_RUN(test_cold_slots_share_the_disk_completion_sample);
+	UT_RUN(test_vote_slot_sample_age_includes_remaining_io);
+	UT_RUN(test_vote_clock_failure_prevents_self_write);
+	UT_RUN(test_prior_slot_backoff_ages_future_wall_stamp);
+	UT_RUN(test_cold_slot_with_bounded_clock_read_latency);
+	UT_RUN(test_prior_alive_with_healthy_clock_reads);
 	UT_RUN(test_qvotec_status_enum_values);
 	UT_RUN(test_quorum_state_enum_values);
 	UT_RUN(test_voting_disk_io_state_enum_values);
@@ -5364,6 +6103,13 @@ main(void)
 	UT_RUN(test_epoch_ballot_formation_rejects_fixture_disks);
 	UT_RUN(test_pgrd_formation_accepts_only_bounded_nonlinux_development_disks);
 	UT_RUN(test_pgsa_source_graph_and_test_linkage_are_exact);
+	UT_RUN(test_last_member_exit);
+	UT_RUN(test_last_member_stale_alive);
+	UT_RUN(test_last_member_wrong_epoch);
+	UT_RUN(test_last_member_wrong_boot);
+	UT_RUN(test_last_member_wrong_admission);
+	UT_RUN(test_last_member_matching_epoch);
+	UT_RUN(test_last_member_partial_exit);
 	UT_RUN(test_normal_stop_all_disks_and_real_startup_consumer);
 	UT_RUN(test_pre2_startup_unread_predecessor_cannot_reach_ready);
 	UT_RUN(test_pre2_startup_torn_predecessor_is_not_a_clean_observation);
@@ -5371,6 +6117,7 @@ main(void)
 	UT_RUN(test_prior_exit_retains_exact_preheartbeat_slots);
 	UT_RUN(test_prior_exit_refuses_empty_mixed_live_or_other_boot);
 	UT_RUN(test_prior_exit_cannot_be_replaced_by_another_probe);
+	UT_RUN(test_prior_death_rejects_progress_despite_old_wall_stamp);
 	UT_RUN(test_prior_death_proves_stale_unclean_slots);
 	UT_RUN(test_prior_death_refuses_mixed_fresh_or_other_boot);
 	UT_RUN(test_normal_stop_third_disk_write_failure_is_not_majority_success);
@@ -5400,7 +6147,8 @@ main(void)
 	UT_RUN(test_admission_continuity_detects_delayed_lease_publication);
 	UT_RUN(test_admission_continuity_cannot_hide_observed_storage_expiry);
 	UT_RUN(test_admission_continuity_cannot_revive_after_wall_clock_rollback);
-	UT_RUN(test_wall_clock_only_lease_loss_survives_rollback_and_reattach);
+	UT_RUN(test_wall_jumps_preserve_admission);
+	UT_RUN(test_ready_wait_uses_monotonic_deadline);
 	UT_RUN(test_final_continuity_clock_failure_cannot_revive_the_old_generation);
 	UT_RUN(test_interleaved_timely_renewal_is_not_a_published_lease_loss);
 	UT_RUN(test_whole_admission_waits_for_publication_without_extending_lease);

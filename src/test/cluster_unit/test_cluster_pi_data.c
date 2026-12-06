@@ -39,7 +39,7 @@ uint32 *my_wait_event_info = &wait_event;
 static uint64 epoch = 17, boots[2] = { 31, 41 }, serial;
 static bool quorum = true, prebump, new_work = true, native_ready = true;
 static bool data_ready = true, cut_ready = true, native_changes, stop_during_io;
-static bool io_error;
+static bool io_error, needs_identity;
 static ClusterPiDataMessageV1 fixture;
 static ClusterWalWriterToken writers[2];
 static unsigned sends, writes, imports, freed;
@@ -150,7 +150,9 @@ cluster_lmon_wakeup(void)
 {}
 void
 SetLatch(Latch *latch)
-{}
+{
+	latch->is_set = true;
+}
 void
 RegisterResourceReleaseCallback(ResourceReleaseCallback f, void *arg)
 {
@@ -218,6 +220,12 @@ cluster_wal_writer_begin(TimeLineID tli, ClusterWalWriterToken *out)
 	*out = writers[cluster_node_id];
 	return CLUSTER_CONTROL_ROOT_OK_PRIMARY;
 }
+bool
+cluster_bufmgr_pi_identity_read_pending_v1(void)
+{
+	return needs_identity;
+}
+
 bool
 cluster_bufmgr_write_tag_data_at_cut_v1(const ClusterSpaceIdentityKey *key,
 										const ClusterPcmPiWriteCutV1 *cut,
@@ -405,6 +413,269 @@ actual_job_requires_holder_completion(void)
 	UT_ASSERT(job == NULL);
 }
 static void
+owner_reissues_after_cut_change_and_rejects_delayed_data(void)
+{
+	ClusterPiDataV1 *old, *fresh;
+	ClusterPageDataReceiptV1 *receipt = NULL;
+	ClusterPiDataMessageV1 reply;
+	uint8 delayed[CLUSTER_PI_DATA_BYTES];
+	uint64 nonce, revision;
+
+	reset();
+	old = begin();
+	if (old == NULL)
+		return;
+	nonce = old->requested.nonce;
+	revision = old->revision;
+	reply = old->requested;
+	reply.verb = CLUSTER_PI_DATA_WRITTEN;
+	reply.binding = fixture.binding;
+	UT_ASSERT(cluster_pi_data_encode_v1(&reply, delayed));
+	fixture.cut.transition_count++;
+	fixture.binding.version.segment_incarnation[0]++;
+	deliver(1, 0, delayed);
+	MyBackendType = B_CHECKPOINTER;
+	UT_ASSERT_EQ(cluster_pi_data_poll_v1(old, &receipt), CLUSTER_CONTROL_ROOT_STALE_TOKEN);
+	UT_ASSERT(receipt == NULL && imports == 0);
+	cluster_pi_data_release_v1(&old);
+	fresh = begin();
+	if (fresh == NULL)
+		return;
+	UT_ASSERT(fresh->requested.nonce != nonce && fresh->revision > revision);
+	deliver(1, 0, delayed);
+	MyBackendType = B_CHECKPOINTER;
+	UT_ASSERT_EQ(cluster_pi_data_poll_v1(fresh, &receipt), CLUSTER_CONTROL_ROOT_RECONFIG_WAIT);
+	UT_ASSERT(receipt == NULL && !pi_data_shared->outbound_complete);
+	exchange();
+	deliver(1, 0, delayed);
+	MyBackendType = B_CHECKPOINTER;
+	UT_ASSERT_EQ(cluster_pi_data_poll_v1(fresh, &receipt), CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+	UT_ASSERT(receipt && imports == 1 && writes == 1);
+	UT_ASSERT(memcmp(&fresh->accepted.binding, &fixture.binding, sizeof(fixture.binding)) == 0);
+	cluster_pi_data_release_v1(&fresh);
+}
+
+/* Both replies are created by the holder. Reorder only delivery to master. */
+static void
+resumed_space_job_imports_only_its_current_reply(void)
+{
+	for (int old_first = 0; old_first < 2; old_first++) {
+		ClusterPiDataV1 *job;
+		ClusterPageDataReceiptV1 *receipt = NULL;
+		uint8 old[CLUSTER_PI_DATA_BYTES], fresh[CLUSTER_PI_DATA_BYTES];
+		uint8 request[CLUSTER_PI_DATA_BYTES];
+		uint64 logical, revision;
+		PROC_HDR procs = { 0 };
+		Latch wake = { 0 };
+
+		reset();
+		procs.checkpointerLatch = &wake;
+		ProcGlobal = &procs;
+		fixture.cut.holder.assertion.resource.forkNum = SPACE_FORKNUM;
+		fixture.cut.holder.assertion.resource.blockNum = 1;
+		fixture.binding.identity.forknum = SPACE_FORKNUM;
+		fixture.binding.identity.blockno = 1;
+		MyBackendType = B_CHECKPOINTER;
+		job = begin();
+		if (!job) {
+			ProcGlobal = NULL;
+			continue;
+		}
+		logical = job->requested.nonce;
+		revision = job->revision;
+		MyBackendType = B_LMON;
+		cluster_pi_data_lmon_tick_v1();
+		deliver(0, 1, sent);
+		/* Old work is already QUEUED at the holder when master suspends. */
+		cluster_node_id = 0;
+		MyBackendType = B_CHECKPOINTER;
+		UT_ASSERT(cluster_pi_data_suspend_v1(job));
+		UT_ASSERT_EQ(pi_data_shared->outbound_pid, 0);
+		UT_ASSERT_EQ(cluster_pi_data_resume_v1(job), CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+		UT_ASSERT(job->logical_nonce == logical && job->requested.nonce != logical);
+		UT_ASSERT(job->revision > revision);
+		MyBackendType = B_LMON;
+		cluster_pi_data_lmon_tick_v1();
+		memcpy(request, sent, sizeof(request));
+		/* Loss or a busy holder can require transport retry while this
+		 * registration is current. Identical frames must match its nonce. */
+		{
+			unsigned sent_before = sends;
+
+			clock_us += PI_DATA_RETRY_US;
+			cluster_pi_data_lmon_tick_v1();
+			UT_ASSERT_EQ(sends, sent_before + 1);
+			UT_ASSERT_EQ(memcmp(request, sent, sizeof(request)), 0);
+		}
+		deliver(0, 1, request);
+		UT_ASSERT_EQ(pi_data_shared->inbound.nonce, logical);
+		MyBackendType = B_BG_WRITER;
+		UT_ASSERT(cluster_pi_data_bgwriter_tick_v1());
+		MyBackendType = B_LMON;
+		cluster_pi_data_lmon_tick_v1();
+		memcpy(old, sent, sizeof(old));
+		UT_ASSERT_EQ(pi_data_shared->inbound_state, PI_DATA_EMPTY);
+
+		fixture.binding.version.mutation_token++;
+		fixture.binding.record_start += 0x200;
+		fixture.binding.record_end += 0x200;
+		/* Ordinary delivery retry can now enter the vacated holder slot. */
+		deliver(0, 1, request);
+		UT_ASSERT_EQ(pi_data_shared->inbound.nonce, job->requested.nonce);
+		MyBackendType = B_BG_WRITER;
+		UT_ASSERT(cluster_pi_data_bgwriter_tick_v1());
+		MyBackendType = B_LMON;
+		cluster_pi_data_lmon_tick_v1();
+		memcpy(fresh, sent, sizeof(fresh));
+		UT_ASSERT_EQ(pi_data_shared->inbound_state, PI_DATA_EMPTY);
+		wake.is_set = false;
+		if (old_first) {
+			deliver(1, 0, old);
+			UT_ASSERT(!wake.is_set);
+			UT_ASSERT(!pi_data_shared->outbound_complete);
+		}
+		deliver(1, 0, fresh);
+		UT_ASSERT(wake.is_set);
+		deliver(1, 0, old);
+		MyBackendType = B_CHECKPOINTER;
+		UT_ASSERT(!cluster_pi_data_suspend_v1(job));
+		UT_ASSERT_EQ(cluster_pi_data_poll_v1(job, &receipt), CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+		UT_ASSERT(receipt && imports == 1 && writes == 2);
+		UT_ASSERT(job->accepted.binding.version.mutation_token
+				  == fixture.binding.version.mutation_token);
+		receipt = NULL;
+		deliver(1, 0, fresh);
+		MyBackendType = B_CHECKPOINTER;
+		UT_ASSERT(cluster_pi_data_poll_v1(job, &receipt) != CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+		UT_ASSERT(!receipt && imports == 1 && pi_data_shared->outbound_pid == 0);
+		UT_ASSERT(!cluster_page_data_from_remote_v1(job, &receipt));
+		UT_ASSERT(!receipt && imports == 1);
+		ProcGlobal = NULL;
+		cluster_pi_data_release_v1(&job);
+	}
+}
+
+static void
+second_prerequisite_cannot_reuse_an_earlier_wire_attempt(void)
+{
+	ClusterPiDataV1 *job;
+	uint64 first, second;
+
+	reset();
+	MyBackendType = B_CHECKPOINTER;
+	job = begin();
+	if (!job)
+		return;
+	first = job->requested.nonce;
+	UT_ASSERT(cluster_pi_data_suspend_v1(job));
+	UT_ASSERT_EQ(cluster_pi_data_resume_v1(job), CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+	second = job->requested.nonce;
+	UT_ASSERT(first != second);
+	UT_ASSERT(cluster_pi_data_suspend_v1(job));
+	serial = first - 1;
+	UT_ASSERT_EQ(cluster_pi_data_resume_v1(job), CLUSTER_CONTROL_ROOT_STALE_TOKEN);
+	serial = second - 1;
+	UT_ASSERT_EQ(cluster_pi_data_resume_v1(job), CLUSTER_CONTROL_ROOT_STALE_TOKEN);
+	UT_ASSERT_EQ(cluster_pi_data_resume_v1(job), CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+	UT_ASSERT(job->logical_nonce == first && job->requested.nonce != first
+			  && job->requested.nonce != second);
+	UT_ASSERT_EQ(writes + imports, 0);
+	cluster_pi_data_release_v1(&job);
+}
+
+static void
+old_reply_cannot_complete_or_release_the_prerequisite(void)
+{
+	ClusterPiDataV1 *reservation, *identity;
+	ClusterPiDataMessageV1 reply;
+	ClusterPageDataReceiptV1 *receipt = NULL;
+	uint8 old[CLUSTER_PI_DATA_BYTES];
+
+	reset();
+	MyBackendType = B_CHECKPOINTER;
+	fixture.cut.holder.assertion.resource.forkNum = SPACE_FORKNUM;
+	fixture.cut.holder.assertion.resource.blockNum = 1;
+	fixture.binding.identity.forknum = SPACE_FORKNUM;
+	fixture.binding.identity.blockno = 1;
+	reservation = begin();
+	if (!reservation)
+		return;
+	reply = reservation->requested;
+	reply.verb = CLUSTER_PI_DATA_WRITTEN;
+	reply.binding = fixture.binding;
+	UT_ASSERT(cluster_pi_data_encode_v1(&reply, old));
+	UT_ASSERT(cluster_pi_data_suspend_v1(reservation));
+
+	fixture.cut.holder.assertion.resource.blockNum = 0;
+	fixture.binding.identity.blockno = 0;
+	identity = begin();
+	if (identity) {
+		deliver(1, 0, old);
+		MyBackendType = B_CHECKPOINTER;
+		cluster_pi_data_release_v1(&reservation);
+		UT_ASSERT(pi_data_active == identity);
+		UT_ASSERT_EQ(pi_data_shared->outbound_pid, MyProcPid);
+		UT_ASSERT_EQ(pi_data_shared->outbound_revision, identity->revision);
+		UT_ASSERT(!pi_data_shared->outbound_complete && !imports);
+		exchange();
+		MyBackendType = B_CHECKPOINTER;
+		UT_ASSERT_EQ(cluster_pi_data_poll_v1(identity, &receipt), CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+		UT_ASSERT(receipt != NULL && imports == 1);
+		cluster_pi_data_release_v1(&identity);
+	}
+	cluster_pi_data_release_v1(&reservation);
+}
+
+static void
+parked_job_requires_a_distinct_registration(void)
+{
+	for (int exhausted = 0; exhausted <= 1; exhausted++) {
+		ClusterPiDataV1 *job;
+
+		reset();
+		MyBackendType = B_CHECKPOINTER;
+		job = begin();
+		if (!job)
+			continue;
+		UT_ASSERT(cluster_pi_data_suspend_v1(job));
+		if (exhausted)
+			pi_data_shared->outbound_revision = UINT64_MAX;
+		else
+			serial = job->logical_nonce - 1;
+		UT_ASSERT_EQ(cluster_pi_data_resume_v1(job), CLUSTER_CONTROL_ROOT_STALE_TOKEN);
+		UT_ASSERT(job->suspended && !pi_data_active && !pi_data_shared->outbound_pid);
+		UT_ASSERT_EQ(imports + writes, 0);
+		cluster_pi_data_release_v1(&job);
+	}
+}
+
+static void
+missing_identity_finishes_holder_attempt_without_a_receipt(void)
+{
+	ClusterPiDataV1 *job;
+	ClusterPageDataReceiptV1 *receipt = NULL;
+
+	reset();
+	fixture.cut.holder.assertion.resource.forkNum = SPACE_FORKNUM;
+	fixture.cut.holder.assertion.resource.blockNum = 1;
+	fixture.binding.identity.forknum = SPACE_FORKNUM;
+	fixture.binding.identity.blockno = 1;
+	MyBackendType = B_CHECKPOINTER;
+	job = begin();
+	data_ready = false;
+	needs_identity = true;
+	exchange();
+	UT_ASSERT_EQ(pi_data_shared->inbound_state, PI_DATA_EMPTY);
+	UT_ASSERT_EQ(pi_data_shared->inbound_pid, 0);
+	UT_ASSERT(!pi_data_shared->outbound_complete && !pi_data_shared->inbound_reply_pending);
+	MyBackendType = B_CHECKPOINTER;
+	UT_ASSERT_EQ(cluster_pi_data_poll_v1(job, &receipt), CLUSTER_CONTROL_ROOT_RECONFIG_WAIT);
+	UT_ASSERT(!receipt && !imports);
+	needs_identity = false;
+	cluster_pi_data_release_v1(&job);
+}
+
+static void
 codec_rejects_unqualified_binding(void)
 {
 	ClusterPiDataMessageV1 m, decoded;
@@ -561,8 +832,8 @@ wrong_sender_nonce_and_duplicate_cannot_replace_completion(void)
 	out = NULL;
 	deliver(1, 0, bytes);
 	MyBackendType = B_BG_WRITER;
-	UT_ASSERT_EQ(cluster_pi_data_poll_v1(job, &out), CLUSTER_CONTROL_ROOT_OK_PRIMARY);
-	UT_ASSERT_EQ(imports, 2);
+	UT_ASSERT(cluster_pi_data_poll_v1(job, &out) != CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+	UT_ASSERT(out == NULL && imports == 1);
 	cluster_pi_data_release_v1(&job);
 }
 static void
@@ -649,6 +920,8 @@ completed_reply_sends_only_when_requested(void)
 	cluster_pi_data_lmon_tick_v1();
 	UT_ASSERT_EQ(sends, sent_once + 2);
 	UT_ASSERT_EQ(writes, 1);
+	UT_ASSERT_EQ(pi_data_shared->inbound_state, PI_DATA_EMPTY);
+	UT_ASSERT(!pi_data_shared->inbound_reply_pending);
 }
 
 int
@@ -656,7 +929,13 @@ main(void)
 {
 	cluster_pi_data_shmem_register_v1();
 	cluster_pi_data_register_v1();
-	UT_PLAN(8);
+	UT_PLAN(14);
+	UT_RUN(second_prerequisite_cannot_reuse_an_earlier_wire_attempt);
+	UT_RUN(old_reply_cannot_complete_or_release_the_prerequisite);
+	UT_RUN(parked_job_requires_a_distinct_registration);
+	UT_RUN(missing_identity_finishes_holder_attempt_without_a_receipt);
+	UT_RUN(resumed_space_job_imports_only_its_current_reply);
+	UT_RUN(owner_reissues_after_cut_change_and_rejects_delayed_data);
 	UT_RUN(completed_reply_sends_only_when_requested);
 	UT_RUN(wrong_sender_nonce_and_duplicate_cannot_replace_completion);
 	UT_RUN(server_error_and_producer_cut_release_pending_work);

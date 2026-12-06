@@ -132,9 +132,18 @@ extern PGDLLIMPORT bool Trace_lwlocks;
 #endif
 
 extern bool LWLockAcquire(LWLock *lock, LWLockMode mode);
+#if defined(USE_PGRAC_CLUSTER) && defined(USE_ASSERT_CHECKING)
+/* PGRAC: only the postmaster's child-service lifetime forbids waiting entries. */
+extern PGDLLIMPORT bool PostmasterLWLockWaitForbidden;
+#endif
+
 extern bool LWLockConditionalAcquire(LWLock *lock, LWLockMode mode);
 extern bool LWLockAcquireOrWait(LWLock *lock, LWLockMode mode);
 extern void LWLockRelease(LWLock *lock);
+#ifdef USE_PGRAC_CLUSTER
+/* For unchanged, read-only source probes; native lock waiters still wake. */
+extern void LWLockReleaseWithoutSourceProgress(LWLock *lock);
+#endif
 extern void LWLockReleaseClearVar(LWLock *lock, uint64 *valptr, uint64 val);
 extern void LWLockReleaseAll(void);
 extern void ForEachLWLockHeldByMe(void (*callback)(LWLock *, LWLockMode, void *), void *context);

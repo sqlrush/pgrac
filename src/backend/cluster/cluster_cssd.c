@@ -58,6 +58,7 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "cluster/cluster_pcm_wakeup.h"
 
 #ifdef USE_PGRAC_CLUSTER
 
@@ -83,6 +84,7 @@
 #include "cluster/cluster_cssd.h"
 #include "cluster/cluster_cf_phase2.h" /* respond_tick: steady-state probe ack (spec-5.6a) */
 #include "cluster/cluster_conf.h"	   /* cluster_conf_lookup_node (SRF row filter) */
+#include "cluster/cluster_storage_quorum.h"
 #include "cluster/cluster_guc.h"	   /* cluster_node_id + cssd_* GUCs */
 #include "cluster/cluster_ic_router.h" /* ClusterICFanoutResult (heartbeat tick read result) */
 #include "cluster/cluster_inject.h"	   /* CLUSTER_INJECTION_POINT (spec-2.5 D11) */
@@ -148,6 +150,8 @@ cluster_cssd_peer_state_to_string(ClusterCssdPeerState s)
 		return "suspected";
 	case CLUSTER_CSSD_PEER_DEAD:
 		return "dead";
+	case CLUSTER_CSSD_PEER_UNKNOWN:
+		return "unknown";
 	}
 	return "(unknown)";
 }
@@ -183,10 +187,14 @@ cluster_cssd_shmem_init(void)
 		pg_atomic_init_u64(&CssdShmem->total_heartbeat_recv_count, 0);
 		/* spec-2.29 D19: dead_generation monotonic counter init = 0. */
 		pg_atomic_init_u64(&CssdShmem->dead_generation, 0);
+		pg_atomic_init_u64(&CssdShmem->clock_loss_generation, 0);
 
 		for (peer = 0; peer < CLUSTER_MAX_NODES; peer++) {
 			pg_atomic_init_u32(&CssdShmem->peers[peer].state, CLUSTER_CSSD_PEER_ALIVE);
+			pg_atomic_init_u64(&CssdShmem->peers[peer].recv_clock_generation, 0);
+			pg_atomic_init_u64(&CssdShmem->peers[peer].state_clock_generation, 0);
 			pg_atomic_init_u64(&CssdShmem->peers[peer].last_heartbeat_recv_at_us, 0);
+			pg_atomic_init_u64(&CssdShmem->peers[peer].last_heartbeat_recv_wall_us, 0);
 			pg_atomic_init_u64(&CssdShmem->peers[peer].last_heartbeat_send_at_us, 0);
 			pg_atomic_init_u64(&CssdShmem->peers[peer].heartbeat_send_count, 0);
 			pg_atomic_init_u64(&CssdShmem->peers[peer].heartbeat_recv_count, 0);
@@ -352,6 +360,26 @@ cluster_cssd_get_total_heartbeat_recv_count(void)
 	return pg_atomic_read_u64(&CssdShmem->total_heartbeat_recv_count);
 }
 
+static uint64
+cssd_clock_now_us(void)
+{
+	uint64 now_us = cluster_storage_quorum_now_us();
+
+	if (now_us == 0) {
+		uint64 previous = pg_atomic_fetch_add_u64(&CssdShmem->clock_loss_generation, 1);
+
+		/* Only the first loss of an actually published view invalidates
+		 * that route. Persistent clock failure must not self-wake a reader. */
+		for (int peer = 0; peer < CLUSTER_MAX_NODES; peer++) {
+			if (pg_atomic_read_u64(&CssdShmem->peers[peer].state_clock_generation) == previous) {
+				cluster_pcm_wake_gate_waiters();
+				break;
+			}
+		}
+	}
+	return now_us;
+}
+
 int
 cluster_cssd_get_alive_peer_count(void)
 {
@@ -374,7 +402,7 @@ cluster_cssd_get_alive_peer_count(void)
 		 */
 		if (cluster_conf_lookup_node(peer) == NULL)
 			continue;
-		if (pg_atomic_read_u32(&CssdShmem->peers[peer].state) == CLUSTER_CSSD_PEER_ALIVE)
+		if (cluster_cssd_get_peer_state(peer) == CLUSTER_CSSD_PEER_ALIVE)
 			alive++;
 	}
 	return alive;
@@ -383,11 +411,20 @@ cluster_cssd_get_alive_peer_count(void)
 ClusterCssdPeerState
 cluster_cssd_get_peer_state(int32 peer_id)
 {
-	if (CssdShmem == NULL)
-		return CLUSTER_CSSD_PEER_ALIVE;
-	if (peer_id < 0 || peer_id >= CLUSTER_MAX_NODES)
-		return CLUSTER_CSSD_PEER_ALIVE;
-	return (ClusterCssdPeerState)pg_atomic_read_u32(&CssdShmem->peers[peer_id].state);
+	ClusterCssdPeerState state;
+	uint64 generation;
+
+	if (CssdShmem == NULL || peer_id < 0 || peer_id >= CLUSTER_MAX_NODES)
+		return CLUSTER_CSSD_PEER_UNKNOWN;
+	if (cssd_clock_now_us() == 0)
+		return CLUSTER_CSSD_PEER_UNKNOWN;
+	generation = pg_atomic_read_u64(&CssdShmem->peers[peer_id].state_clock_generation);
+	pg_read_barrier(); /* Acquire the scan-published peer state. */
+	state = (ClusterCssdPeerState)pg_atomic_read_u32(&CssdShmem->peers[peer_id].state);
+	pg_read_barrier();
+	if (generation != pg_atomic_read_u64(&CssdShmem->clock_loss_generation))
+		return CLUSTER_CSSD_PEER_UNKNOWN;
+	return state;
 }
 
 /*
@@ -438,7 +475,7 @@ cluster_cssd_get_declared_alive_count(void)
 			continue;
 		if (cluster_conf_lookup_node(peer) == NULL)
 			continue;
-		if (pg_atomic_read_u32(&CssdShmem->peers[peer].state) == CLUSTER_CSSD_PEER_ALIVE)
+		if (cluster_cssd_get_peer_state(peer) == CLUSTER_CSSD_PEER_ALIVE)
 			alive++;
 	}
 	return alive;
@@ -460,7 +497,7 @@ cluster_cssd_get_declared_alive_bitmap(uint8 out_bitmap[CLUSTER_CSSD_PEER_ALIVE_
 			continue;
 		if (cluster_conf_lookup_node(peer) == NULL)
 			continue;
-		if (pg_atomic_read_u32(&CssdShmem->peers[peer].state) == CLUSTER_CSSD_PEER_ALIVE)
+		if (cluster_cssd_get_peer_state(peer) == CLUSTER_CSSD_PEER_ALIVE)
 			out_bitmap[peer / 8] |= (uint8)(1u << (peer % 8));
 	}
 }
@@ -472,7 +509,7 @@ cluster_cssd_get_peer_last_recv_at(int32 peer_id)
 		return 0;
 	if (peer_id < 0 || peer_id >= CLUSTER_MAX_NODES)
 		return 0;
-	return (TimestampTz)pg_atomic_read_u64(&CssdShmem->peers[peer_id].last_heartbeat_recv_at_us);
+	return (TimestampTz)pg_atomic_read_u64(&CssdShmem->peers[peer_id].last_heartbeat_recv_wall_us);
 }
 
 ClusterCssdOutboundSlot *
@@ -556,6 +593,8 @@ void
 cluster_cssd_dispatch_heartbeat(const ClusterICEnvelope *env, const void *payload)
 {
 	int32 sender;
+	uint64 received_us;
+	uint64 generation;
 	ClusterCssdHeartbeatPayload hb;
 
 	if (env == NULL || payload == NULL)
@@ -571,7 +610,14 @@ cluster_cssd_dispatch_heartbeat(const ClusterICEnvelope *env, const void *payloa
 
 	memcpy(&hb, payload, sizeof(hb)); /* L34 unaligned safe */
 
-	pg_atomic_write_u64(&CssdShmem->peers[sender].last_heartbeat_recv_at_us,
+	generation = pg_atomic_read_u64(&CssdShmem->clock_loss_generation);
+	received_us = cssd_clock_now_us();
+	if (received_us == 0)
+		return;
+	pg_atomic_write_u64(&CssdShmem->peers[sender].last_heartbeat_recv_at_us, received_us);
+	pg_write_barrier(); /* Publish the receive timestamp before its generation. */
+	pg_atomic_write_u64(&CssdShmem->peers[sender].recv_clock_generation, generation);
+	pg_atomic_write_u64(&CssdShmem->peers[sender].last_heartbeat_recv_wall_us,
 						(uint64)GetCurrentTimestamp());
 	pg_atomic_add_fetch_u64(&CssdShmem->peers[sender].heartbeat_recv_count, 1);
 	pg_atomic_add_fetch_u64(&CssdShmem->total_heartbeat_recv_count, 1);
@@ -759,48 +805,80 @@ cssd_heartbeat_broadcast_tick(void)
  *       counter on transition;hysteresis ALIVE recovery on recv.
  * ============================================================ */
 
-static void
+/* Return the earliest monotonic time a silent peer can next become DEAD. */
+static uint64
 cssd_deadband_scan_tick(void)
 {
 	uint64 now_us;
+	uint64 next_deadline = UINT64_MAX;
 	uint64 grace_until;
+	uint64 generation;
 	int factor;
 	int interval_ms;
 	int suspected_factor;
 	int suspected_threshold_ms;
 	int dead_threshold_ms;
+	uint64 dead_after_us;
 	int peer;
+	bool route_changed = false;
 
 	if (CssdShmem == NULL)
-		return;
+		return UINT64_MAX;
 
-	now_us = (uint64)GetCurrentTimestamp();
+	generation = pg_atomic_read_u64(&CssdShmem->clock_loss_generation);
+	now_us = cssd_clock_now_us();
+	/* An unavailable local clock provides no evidence about remote peers. */
+	if (now_us == 0)
+		return UINT64_MAX;
+
 	LWLockAcquire(&CssdShmem->lwlock, LW_SHARED);
 	grace_until = CssdShmem->first_tick_grace_until_us;
 	LWLockRelease(&CssdShmem->lwlock);
 
-	/* Grace period: skip transitions until grace_until_us elapsed. */
+	/* If READY could not sample the clock, start grace at the first
+	 * successful scan.  CSSD is the sole writer of the deadline. */
+	if (grace_until == 0) {
+		uint64 grace = (uint64)cluster_cssd_dead_deadband_factor
+					   * (uint64)cluster_cssd_heartbeat_interval_ms * 1000ULL;
+
+		LWLockAcquire(&CssdShmem->lwlock, LW_EXCLUSIVE);
+		CssdShmem->first_tick_grace_until_us = now_us + grace;
+		LWLockRelease(&CssdShmem->lwlock);
+		return UINT64_MAX;
+	}
+	if (generation != CssdShmem->scan_clock_generation) {
+		CssdShmem->scan_clock_generation = generation;
+		CssdShmem->scan_clock_recovered_at_us = now_us;
+	}
 	if (now_us < grace_until)
-		return;
+		return grace_until;
 
 	factor = cluster_cssd_dead_deadband_factor;
 	interval_ms = cluster_cssd_heartbeat_interval_ms;
 	suspected_factor = (factor - 1 < 2) ? 2 : factor - 1;
 	suspected_threshold_ms = suspected_factor * interval_ms;
 	dead_threshold_ms = factor * interval_ms;
+	dead_after_us = (uint64)dead_threshold_ms * 1000;
 
 	for (peer = 0; peer < CLUSTER_MAX_NODES; peer++) {
 		uint64 last_recv_us;
 		uint64 elapsed_us;
-		int elapsed_ms;
+		uint64 elapsed_ms;
 		ClusterCssdPeerState old_state, new_state;
+		bool current_heartbeat;
 
 		if (peer == cluster_node_id)
 			continue;
 		if (cluster_conf_lookup_node(peer) == NULL)
 			continue;
 
-		last_recv_us = pg_atomic_read_u64(&CssdShmem->peers[peer].last_heartbeat_recv_at_us);
+		current_heartbeat
+			= pg_atomic_read_u64(&CssdShmem->peers[peer].recv_clock_generation) == generation;
+		pg_read_barrier();
+
+		last_recv_us = current_heartbeat
+						   ? pg_atomic_read_u64(&CssdShmem->peers[peer].last_heartbeat_recv_at_us)
+						   : CssdShmem->scan_clock_recovered_at_us;
 
 		/* spec-2.5 hardening v1.0.1 F1 (L78 default-state-vs-deadband-
 		 * baseline):  never-received-heartbeat peer must NOT stay ALIVE
@@ -815,15 +893,27 @@ cssd_deadband_scan_tick(void)
 		if (last_recv_us == 0)
 			last_recv_us = grace_until;
 
-		if (now_us <= last_recv_us)
-			continue; /* clock skew defense */
+		/* A heartbeat can arrive after this scan sampled its clock. */
+		if (now_us < last_recv_us)
+			continue;
 		elapsed_us = now_us - last_recv_us;
-		elapsed_ms = (int)(elapsed_us / 1000);
+		elapsed_ms = elapsed_us / 1000;
+
+		/* A later heartbeat moves this deadline out. The scheduled scan
+		 * always reads the latest receive sample before publishing DEAD. */
+		if (elapsed_us < dead_after_us && last_recv_us <= UINT64_MAX - dead_after_us)
+			next_deadline = Min(next_deadline, last_recv_us + dead_after_us);
 
 		old_state = (ClusterCssdPeerState)pg_atomic_read_u32(&CssdShmem->peers[peer].state);
-		if (elapsed_ms > dead_threshold_ms)
+		if (elapsed_ms >= (uint64)dead_threshold_ms)
 			new_state = CLUSTER_CSSD_PEER_DEAD;
-		else if (elapsed_ms > suspected_threshold_ms)
+		else if (!current_heartbeat) {
+			/* Keep old DEAD evidence; a peer from the previous clock
+			 * generation stays UNKNOWN to readers until it sends again. */
+			if (old_state != CLUSTER_CSSD_PEER_DEAD)
+				continue;
+			new_state = CLUSTER_CSSD_PEER_DEAD;
+		} else if (elapsed_ms >= (uint64)suspected_threshold_ms)
 			new_state = CLUSTER_CSSD_PEER_SUSPECTED;
 		else
 			new_state = CLUSTER_CSSD_PEER_ALIVE;
@@ -850,20 +940,25 @@ cssd_deadband_scan_tick(void)
 			pg_atomic_add_fetch_u64(&CssdShmem->dead_generation, 1);
 
 			switch (new_state) {
+			case CLUSTER_CSSD_PEER_UNKNOWN:
+				pg_unreachable(); /* Returned by readers only. */
 			case CLUSTER_CSSD_PEER_SUSPECTED:
-				pg_atomic_write_u64(&CssdShmem->peers[peer].suspected_since_us, now_us);
+				pg_atomic_write_u64(&CssdShmem->peers[peer].suspected_since_us,
+									(uint64)GetCurrentTimestamp());
 				pg_atomic_add_fetch_u64(&CssdShmem->peers[peer].suspected_transitions, 1);
 				ereport(LOG, (errcode(ERRCODE_CLUSTER_CSSD_PEER_SUSPECTED),
 							  errmsg("cssd: peer %d transitioned ALIVE → SUSPECTED "
-									 "(elapsed %d ms > %d ms)",
+									 "(elapsed " UINT64_FORMAT " ms, threshold %d ms)",
 									 peer, elapsed_ms, suspected_threshold_ms)));
 				break;
 			case CLUSTER_CSSD_PEER_DEAD:
-				pg_atomic_write_u64(&CssdShmem->peers[peer].dead_since_us, now_us);
+				pg_atomic_write_u64(&CssdShmem->peers[peer].dead_since_us,
+									(uint64)GetCurrentTimestamp());
 				pg_atomic_add_fetch_u64(&CssdShmem->peers[peer].dead_transitions, 1);
 				ereport(WARNING, (errcode(ERRCODE_CLUSTER_CSSD_PEER_DEAD),
 								  errmsg("cssd: peer %d transitioned %s → DEAD "
-										 "(elapsed %d ms > %d ms);NO reconfig in spec-2.5",
+										 "(elapsed " UINT64_FORMAT
+										 " ms, threshold %d ms);NO reconfig in spec-2.5",
 										 peer, cluster_cssd_peer_state_to_string(old_state),
 										 elapsed_ms, dead_threshold_ms)));
 				break;
@@ -877,7 +972,15 @@ cssd_deadband_scan_tick(void)
 				break;
 			}
 		}
+		if ((old_state == CLUSTER_CSSD_PEER_DEAD) != (new_state == CLUSTER_CSSD_PEER_DEAD)
+			|| pg_atomic_read_u64(&CssdShmem->peers[peer].state_clock_generation) != generation)
+			route_changed = true;
+		pg_write_barrier(); /* Publish the state before its evidence generation. */
+		pg_atomic_write_u64(&CssdShmem->peers[peer].state_clock_generation, generation);
 	}
+	if (route_changed)
+		cluster_pcm_wake_gate_waiters();
+	return next_deadline;
 }
 
 
@@ -928,17 +1031,17 @@ CssdMain(void)
 	cssd_publish_status(CLUSTER_CSSD_READY);
 
 	/* spec-2.5 Q6 first-tick grace period:
-	 *   grace_until_us = ready_at + (factor × heartbeat_interval × 1000)
+	 *   grace_until_us = monotonic time at READY + (factor × heartbeat_interval × 1000)
 	 * (per §3.2.1).  During this window deadband-scan does not trigger
 	 * SUSPECTED/DEAD transitions, avoiding spawn-immediate-reconfig
 	 * storm before peer connections finish establishing. */
 	{
-		uint64 ready_us = (uint64)GetCurrentTimestamp();
+		uint64 ready_us = cssd_clock_now_us();
 		uint64 grace = (uint64)cluster_cssd_dead_deadband_factor
 					   * (uint64)cluster_cssd_heartbeat_interval_ms * 1000ULL;
 
 		LWLockAcquire(&CssdShmem->lwlock, LW_EXCLUSIVE);
-		CssdShmem->first_tick_grace_until_us = ready_us + grace;
+		CssdShmem->first_tick_grace_until_us = ready_us ? ready_us + grace : 0;
 		LWLockRelease(&CssdShmem->lwlock);
 	}
 
@@ -959,6 +1062,7 @@ CssdMain(void)
 			int timeout_ms;
 			uint64 now_us;
 			int64 heartbeat_due_ms;
+			uint64 route_deadline;
 
 			CHECK_FOR_INTERRUPTS();
 
@@ -977,8 +1081,8 @@ CssdMain(void)
 			/* spec-2.5 §3.2 + v1.0.2 F2: heartbeat broadcast — only fire
 			 * when next_heartbeat_at reached.  next_heartbeat_at == 0
 			 * forces first-tick fire immediately after READY publish. */
-			now_us = (uint64)GetCurrentTimestamp();
-			if (now_us >= next_heartbeat_at) {
+			now_us = cssd_clock_now_us();
+			if (now_us != 0 && now_us >= next_heartbeat_at) {
 				cssd_heartbeat_broadcast_tick();
 
 				/* spec-5.6a: ack any rejoining peer's cf phase-2 probe at
@@ -993,14 +1097,26 @@ CssdMain(void)
 			/* spec-2.5 §3.4: deadband-scan runs every main loop tick
 			 * (deadband transitions are bounded by elapsed since last
 			 * recv, not coupled to heartbeat send cadence). */
-			cssd_deadband_scan_tick();
+			route_deadline = cssd_deadband_scan_tick();
 
-			/* WaitLatch timeout = min(main_loop_interval, heartbeat_due).
-			 * Floor at 1 ms to avoid 0-timeout busy spin. */
+			/* Keep the configured loop and broadcast periods, but wake earlier
+			 * if a route decision falls between them. */
 			heartbeat_due_ms = (int64)(next_heartbeat_at - now_us) / 1000;
 			if (heartbeat_due_ms < 1)
 				heartbeat_due_ms = 1;
 			timeout_ms = (int)Min(cluster_cssd_main_loop_interval_ms, heartbeat_due_ms);
+
+			if (route_deadline != UINT64_MAX) {
+				uint64 after_scan = cssd_clock_now_us();
+
+				if (after_scan != 0) {
+					uint64 remaining
+						= route_deadline > after_scan ? route_deadline - after_scan : 0;
+					uint64 route_due_ms = remaining / 1000 + (remaining % 1000 != 0);
+
+					timeout_ms = (int)Min((uint64)timeout_ms, route_due_ms);
+				}
+			}
 
 			rc = WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, timeout_ms,
 						   WAIT_EVENT_CLUSTER_BGPROC_CSSD_MAIN_LOOP);
@@ -1146,7 +1262,7 @@ cluster_get_cssd_peers(PG_FUNCTION_ARGS)
 	} while (0)
 
 		ADD_TS_ATOMIC(last_heartbeat_send_at_us);
-		ADD_TS_ATOMIC(last_heartbeat_recv_at_us);
+		ADD_TS_ATOMIC(last_heartbeat_recv_wall_us);
 
 		values[col++] = Int64GetDatum((int64)pg_atomic_read_u64(&p->heartbeat_send_count));
 		values[col++] = Int64GetDatum((int64)pg_atomic_read_u64(&p->heartbeat_recv_count));

@@ -17,6 +17,7 @@
 #include "access/xlog_internal.h"
 #include "cluster/cluster_initdb_cohort.h"
 #include "cluster/cluster_initdb_config.h"
+#include "cluster/cluster_scn.h"
 #include "cluster/cluster_wal_thread.h"
 #include "common/file_perm.h"
 #include "common/cryptohash.h"
@@ -1020,6 +1021,15 @@ creation_derived_current(const InitdbDirectory *global, const InitdbDirectory *s
 		refuse("original backup ROOT changed before primary publication");
 }
 
+static SCN
+creation_checkpoint_high_water(SCN high_water, SCN checkpoint_scn)
+{
+	/* Keep the complete stamp of the checkpoint with the greatest logical time. */
+	if (high_water == InvalidScn || scn_local(checkpoint_scn) > scn_local(high_water))
+		return checkpoint_scn;
+	return high_water;
+}
+
 static void
 create_root_objects(const PgracInitdbCohortContext *request, InitdbDirectory roots[4],
 					InitdbOrigin *origins, const ClusterSharedConfigRef *config,
@@ -1080,8 +1090,8 @@ create_root_objects(const PgracInitdbCohortContext *request, InitdbDirectory roo
 		sources->refs[node] = origin->input.refs;
 		sources->publisher_node[node] = node;
 		sources->publisher_incarnation[node] = origin->input.publisher_incarnation;
-		shared->global_scn_high_water
-			= Max(shared->global_scn_high_water, origin->checkpoint.checkpoint_scn);
+		shared->global_scn_high_water = creation_checkpoint_high_water(
+			shared->global_scn_high_water, origin->checkpoint.checkpoint_scn);
 		creation_hash_number(hash, node, 4);
 		creation_hash_feed(hash, origin->control_sha256, 32);
 		creation_hash_feed(hash, origin->wal_observed.content, 32);

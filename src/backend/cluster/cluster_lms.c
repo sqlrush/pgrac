@@ -54,6 +54,7 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "cluster/cluster_wait_probe.h"
 #include "cluster/cluster_cf_enqueue.h"
 #include "cluster/cluster_service_observe.h"
 #include "cluster/cluster_lock_owner.h"
@@ -485,11 +486,14 @@ cluster_lms_start(void)
 		 * POSTMASTER GUC is off.  Mark DISABLED so SQL/debug surfaces can
 		 * distinguish intentional opt-out from "not started yet".
 		 */
-		if (cluster_lms_state != NULL) {
-			LWLockAcquire(&cluster_lms_state->lwlock, LW_EXCLUSIVE);
+		/* PGRAC: disabled is only a pre-spawn state, never child retirement. */
+		if (cluster_postmaster_lms_pid() != 0
+			|| (cluster_lms_state != NULL && lms_get_state() != CLUSTER_LMS_NOT_STARTED
+				&& lms_get_state() != CLUSTER_LMS_DISABLED))
+			ereport(FATAL, (errcode(ERRCODE_CLUSTER_LMS_UNAVAILABLE),
+							errmsg("cannot disable an already active LMS process")));
+		if (cluster_lms_state != NULL)
 			lms_set_state(CLUSTER_LMS_DISABLED);
-			LWLockRelease(&cluster_lms_state->lwlock);
-		}
 		return 0;
 	}
 
@@ -605,23 +609,6 @@ cluster_lms_request_serving(void)
 	return true;
 }
 
-void
-cluster_lms_request_shutdown(void)
-{
-	Assert(!IsUnderPostmaster);
-
-	if (cluster_lms_state == NULL)
-		return;
-
-	LWLockAcquire(&cluster_lms_state->lwlock, LW_EXCLUSIVE);
-	cluster_lms_state->shutdown_requested = true;
-	LWLockRelease(&cluster_lms_state->lwlock);
-
-	/* Wake any future CV-based LMS waiter; current skeleton also polls latch. */
-	ConditionVariableBroadcast(&cluster_lms_state->cv);
-}
-
-
 /* ============================================================
  * Read-only accessors (LW_SHARED + atomic reads).
  * ============================================================ */
@@ -637,6 +624,8 @@ cluster_lms_get_pid(void)
 {
 	pid_t pid;
 
+	if (!IsUnderPostmaster && MyProc == NULL)
+		return cluster_postmaster_lms_pid();
 	if (cluster_lms_state == NULL)
 		return 0;
 	LWLockAcquire(&cluster_lms_state->lwlock, LW_SHARED);
@@ -1140,6 +1129,7 @@ LmsMain(void)
 	}
 	if (ShutdownRequestPending || lms_shutdown_requested()) {
 		pg_atomic_write_u64(&cluster_lms_state->recovery_ready_generation, 0);
+		cluster_wait_probe_flush(true);
 		proc_exit(0);
 	}
 
@@ -1178,6 +1168,7 @@ LmsMain(void)
 		volatile bool work_completed = false;
 
 		CHECK_FOR_INTERRUPTS();
+		cluster_wait_probe_flush(false);
 
 		if (ConfigReloadPending) {
 			ConfigReloadPending = false;
@@ -1244,12 +1235,20 @@ LmsMain(void)
 				/* R10 C-intent: worker 0 performs the sole bounded semantic
 			 * scan and stages each found owner handle onto its tag shard's
 			 * DATA ring before the normal per-worker drain consumes it. */
+				(void)cluster_lms_outbound_resource_x_hot_pump();
 				(void)cluster_lms_outbound_resource_x_intent_pump();
-				(void)cluster_lms_outbound_drain_send(0); /* spec-7.3 D4: worker 0's ring */
+				if (cluster_lms_outbound_drain_send(0) > 0) {
+					/* Self-dispatch may have armed a reply on this same ring. */
+					(void)cluster_lms_outbound_resource_x_hot_pump();
+					(void)cluster_lms_outbound_resource_x_intent_pump();
+					(void)cluster_lms_outbound_drain_send(0);
+				}
 				/* GCS serve-stall round-5 A2 — retry PINNED invalidate
 			 * directives parked by the dispatch handler (bounded, one
 			 * attempt each;  never waits on a pin). */
 				cluster_gcs_block_invalidate_park_tick();
+				cluster_gcs_block_pending_s_tick();
+				cluster_gcs_block_first_fill_tick();
 			}
 			work_completed = true;
 		}
@@ -1264,11 +1263,11 @@ LmsMain(void)
 			ereport(FATAL, (errmsg_internal("LMS failed normal-stop responsibility check")));
 		/* DATA tick owns separate management/dispatch brackets. Neither
 		 * its WaitEventSetWait nor this fallback may retain our active bit. */
-		lms_wait_timeout_ms
-			= cluster_pcm_lock_resource_x_outbound_wait_timeout(lms_wait_timeout_ms);
-		if (cluster_lms_data_plane_enabled())
+		if (cluster_lms_data_plane_enabled()) {
+			lms_wait_timeout_ms
+				= cluster_pcm_lock_resource_x_outbound_wait_timeout(lms_wait_timeout_ms);
 			cluster_lms_data_plane_tick(lms_wait_timeout_ms);
-		else {
+		} else {
 			(void)WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
 							lms_wait_timeout_ms, WAIT_EVENT_PG_SLEEP);
 			ResetLatch(MyLatch);
@@ -1294,6 +1293,7 @@ LmsMain(void)
 	pg_atomic_write_u64(&cluster_lms_state->recovery_ready_generation, 0);
 	pg_atomic_write_u64(&cluster_lms_state->serving_requested_generation, 0);
 
+	cluster_wait_probe_flush(true);
 	proc_exit(0);
 }
 
@@ -1393,6 +1393,7 @@ LmsWorkerMain(int worker_id)
 		volatile bool work_completed = false;
 
 		CHECK_FOR_INTERRUPTS();
+		cluster_wait_probe_flush(false);
 
 		if (ConfigReloadPending) {
 			ConfigReloadPending = false;
@@ -1424,10 +1425,13 @@ LmsWorkerMain(int worker_id)
 			 * the mesh.  REPLY / INVALIDATE-ACK for blocks we received are
 			 * sent directly from the dispatch handler in THIS process, so
 			 * they already ride this worker's channel. */
-				(void)cluster_lms_outbound_drain_send(worker_id);
+				if (cluster_lms_outbound_drain_send(worker_id) > 0)
+					(void)cluster_lms_outbound_drain_send(worker_id);
 				/* GCS serve-stall round-5 A2 — retry PINNED invalidate
 			 * directives parked by this worker's dispatch handler. */
 				cluster_gcs_block_invalidate_park_tick();
+				cluster_gcs_block_pending_s_tick();
+				cluster_gcs_block_first_fill_tick();
 			}
 			work_completed = true;
 		}

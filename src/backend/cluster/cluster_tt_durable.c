@@ -32,6 +32,7 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "cluster/cluster_native_itl_trace.h"
 #include "cluster/cluster_undo_recovery.h"
 
 #include "access/transam.h"
@@ -40,6 +41,7 @@
 #include "storage/proc.h"
 #include "utils/elog.h"
 #include "utils/timestamp.h"
+#include "utils/wait_event.h"
 
 #include "cluster/cluster_guc.h" /* cluster_node_id */
 #include "cluster/cluster_epoch.h"
@@ -303,6 +305,7 @@ cluster_tt_slot_durable_publish_active(const ClusterTTSlotCurrentOwner *expected
 	bool target_side;
 	bool root_available;
 	bool ctrc_reserve_perpetual;
+	volatile bool release_wait_registered = false;
 	volatile bool current_active = false;
 	volatile bool pin_held = false;
 	volatile bool ctrc_pre_bind_cancel_armed = false;
@@ -540,6 +543,8 @@ cluster_tt_slot_durable_publish_active(const ClusterTTSlotCurrentOwner *expected
 		ctrc_key.root_generation = root.root_generation;
 		ctrc_reserve_result = cluster_ctrc_origin_reserve_active(&ctrc_key, &ctrc_reservation);
 		if (ctrc_reserve_result == CLUSTER_CTRC_ORIGIN_RESERVE_RETRY_RELEASED) {
+			ConditionVariable *cv = cluster_undo_cleaner_release_cv();
+
 			/* The old row needs cleaner progress before it can be reclaimed.
 			 * Never retain block-0 current or its content pin across that
 			 * asynchronous wait: the cleaner can require the same authority
@@ -554,18 +559,32 @@ cluster_tt_slot_durable_publish_active(const ClusterTTSlotCurrentOwner *expected
 				current_active = false;
 				MemSet(&guard, 0, sizeof(guard));
 			}
-			/* Terminal publication already woke the first cleaner pass.  Re-arm
-			 * explicitly for an overlap observed between passes, then poll only
-			 * the CTRC row.  Reacquiring block-0 XCUR while the released row is
-			 * unchanged creates no new evidence and can starve the cleaner/GES
-			 * path that must deliver the notification. */
+			/* Enroll before checking the row. Even an immediate reply between
+			 * the check and sleep is retained by the capacity CV. */
+			if (cv == NULL)
+				ereport(ERROR, (errcode(ERRCODE_CLUSTER_RECONFIG_IN_PROGRESS),
+								errmsg("canonical ACTIVE CTRC release event is unavailable")));
+			if (unlikely(cluster_trace_tx_identity))
+				ereport(LOG, (errmsg("CTRC release wait: segment=%u slot=%u wrap=%u xid=%u",
+									 ctrc_key.segment_id, ctrc_key.slot_offset, ctrc_key.slot_wrap,
+									 ctrc_key.xid)));
 			cluster_undo_cleaner_wakeup();
+			ConditionVariablePrepareToSleep(cv);
+			release_wait_registered = true;
 			while (cluster_ctrc_origin_release_overlap_pending(&ctrc_key)) {
-				if (!ctrc_reserve_perpetual && GetCurrentTimestamp() >= ctrc_reserve_deadline)
-					break;
+				long remaining = ctrc_reserve_perpetual
+									 ? -1
+									 : TimestampDifferenceMilliseconds(GetCurrentTimestamp(),
+																	   ctrc_reserve_deadline);
+
 				CHECK_FOR_INTERRUPTS();
-				pg_usleep(1000L);
+				if (remaining == 0)
+					break;
+				(void)ConditionVariableTimedSleep(cv, remaining,
+												  WAIT_EVENT_CLUSTER_BGPROC_UNDO_CLEANER_MAIN_LOOP);
 			}
+			ConditionVariableCancelSleep();
+			release_wait_registered = false;
 			if (ctrc_reserve_perpetual || GetCurrentTimestamp() < ctrc_reserve_deadline) {
 				CHECK_FOR_INTERRUPTS();
 				goto retry_active_snapshot;
@@ -590,6 +609,10 @@ cluster_tt_slot_durable_publish_active(const ClusterTTSlotCurrentOwner *expected
 									  ctrc_key.slot_offset, ctrc_key.slot_wrap, ctrc_key.xid,
 									  cluster_ges_request_timeout_ms)));
 		ctrc_pre_bind_cancel_armed = ctrc_reserve_result == CLUSTER_CTRC_ORIGIN_RESERVED_PENDING;
+		if (unlikely(cluster_trace_tx_identity))
+			cluster_native_itl_trace_tt(CLNITL_TT_ADMITTED, &ctrc_key,
+										&disk_header->tt_slots[expected_owner->slot_offset],
+										InvalidXLogRecPtr);
 
 		switch (cluster_tt_active_transition_decide(
 			&disk_header->tt_slots[expected_owner->slot_offset], disk_header->wrap_count,
@@ -668,10 +691,15 @@ cluster_tt_slot_durable_publish_active(const ClusterTTSlotCurrentOwner *expected
 
 		*segment_generation_out = generation.value;
 		*successor_out = successor;
+		if (unlikely(cluster_trace_tx_identity))
+			cluster_native_itl_trace_tt(CLNITL_TT_ACTIVE_PUBLISHED, &ctrc_key, &successor,
+										(XLogRecPtr)bind_lsn);
 	active_publication_done:;
 	}
 	PG_FINALLY();
 	{
+		if (release_wait_registered)
+			ConditionVariableCancelSleep();
 		if (ctrc_pre_bind_cancel_armed) {
 			(void)cluster_ctrc_origin_cancel_pre_bind(&ctrc_reservation);
 			ctrc_pre_bind_cancel_armed = false;
@@ -1073,6 +1101,7 @@ typedef struct TTCommitStage {
 	TTSlot predecessor;
 	TTSlot successor;
 	ClusterUndoBlock0Pin pin;
+	ClusterCanonicalTxnBinding trace_binding;
 } TTCommitStage;
 
 static TTCommitStage tt_commit_stage = { .fd = -1, .pin = { .slot = -1 } };
@@ -1320,6 +1349,8 @@ tt_slot_durable_terminal_exact(uint32 segment_id, uint32 segment_generation, uin
 			stage->intent = root.intent;
 			stage->predecessor = disk_header->tt_slots[slot_offset];
 			stage->successor = successor;
+			if (unlikely(cluster_trace_tx_identity))
+				(void)cluster_tt_local_get_published_binding(xid, &stage->trace_binding);
 			stage->armed = true;
 		}
 		*successor_out = successor;
@@ -1414,6 +1445,10 @@ cluster_tt_slot_durable_commit_apply(XLogRecPtr commit_end)
 						errmsg("could not write canonical TT commit stamp of undo segment %u: %m",
 							   stage->segment_id)));
 	memcpy(&resident->tt_slots[stage->slot_offset], &stage->successor, sizeof(TTSlot));
+	if (unlikely(cluster_trace_tx_identity))
+		cluster_native_itl_trace_terminal(CLNITL_TT_COMMITTED, stage->owner, stage->segment_id,
+										  stage->generation.value, stage->slot_offset,
+										  &stage->successor, commit_end, &stage->trace_binding);
 	cluster_undo_block0_unpin(&stage->pin);
 	tt_commit_stage_clear(stage);
 	cluster_tt_durable_count_commit();
@@ -1465,6 +1500,12 @@ cluster_tt_slot_durable_abort_exact(uint32 segment_id, uint32 segment_generation
 		MyProc->delayChkptFlags &= ~DELAY_CHKPT_START;
 	}
 	PG_END_TRY();
+	if (unlikely(cluster_trace_tx_identity)) {
+		ClusterCanonicalTxnBinding trace_binding;
+		(void)cluster_tt_local_get_published_binding(xid, &trace_binding);
+		cluster_native_itl_trace_terminal(CLNITL_TT_ABORTED, owner, segment_id, segment_generation,
+										  slot_offset, successor_out, abort_lsn, &trace_binding);
+	}
 	return abort_lsn;
 }
 

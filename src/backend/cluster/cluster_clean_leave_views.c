@@ -54,6 +54,7 @@ PG_FUNCTION_INFO_V1(pg_cluster_clean_leave_request);
 
 #ifdef USE_PGRAC_CLUSTER
 
+#include "cluster/cluster_storage_quorum.h"
 #include "utils/timestamp.h" /* TimestampTz + TimestampTzGetDatum */
 
 /* count set bits in the survivor-ack bitmap (survivor_ack_count column). */
@@ -86,6 +87,7 @@ cluster_get_clean_leave_state(PG_FUNCTION_ARGS)
 	ClusterLeaveState st;
 	Datum values[9];
 	bool nulls[9];
+	TimestampTz projected;
 
 	InitMaterializedSRF(fcinfo, 0);
 	rsinfo = (ReturnSetInfo *)fcinfo->resultinfo;
@@ -105,10 +107,14 @@ cluster_get_clean_leave_state(PG_FUNCTION_ARGS)
 	values[5] = Int64GetDatum((int64)pg_atomic_read_u64(&st.shards_remastered));
 	values[6]
 		= Int32GetDatum(cl_views_popcount(st.ack_bitmap, CLUSTER_CLEAN_LEAVE_ACK_BITMAP_BYTES));
-	if (st.barrier_deadline_us == 0)
-		nulls[7] = true; /* idle — no deadline */
+	/* Only the SQL display projects the local deadline onto the wall clock. */
+	if (st.barrier_deadline_us != 0
+		&& cluster_clean_leave_deadline_timestamp(st.barrier_deadline_us,
+												  cluster_storage_quorum_now_us(),
+												  GetCurrentTimestamp(), &projected))
+		values[7] = TimestampTzGetDatum(projected);
 	else
-		values[7] = TimestampTzGetDatum((TimestampTz)st.barrier_deadline_us);
+		nulls[7] = true;
 	values[8] = Int64GetDatum((int64)pg_atomic_read_u64(&st.escalate_count));
 
 	tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);

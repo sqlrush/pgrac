@@ -28,6 +28,9 @@
 #define cluster_lms_get_shard_master_generation retained_grd_generation
 #define errfinish retained_grd_errfinish
 #define ProcGlobal retained_grd_proc_global
+#define InterruptPending retained_grd_interrupt_pending
+#define ProcessInterrupts retained_grd_process_interrupts
+#define errcode retained_grd_errcode
 #include "test_cluster_grd.c"
 #undef main
 #undef ShmemInitStruct
@@ -39,17 +42,24 @@
 #undef cluster_lms_get_shard_master_generation
 #undef errfinish
 #undef ProcGlobal
+#undef InterruptPending
+#undef ProcessInterrupts
+#undef errcode
 
 #include <sys/wait.h>
 #include <unistd.h>
 #include "access/xact.h"
+#include "utils/timeout.h"
 #include "cluster/cluster_cf_enqueue.h"
+#include "cluster/cluster_content_trace.h"
 #include "cluster/cluster_ges.h"
+#include "cluster/cluster_ges_holder.h"
 #include "cluster/cluster_ges_dedup.h"
 #include "cluster/cluster_ges_reply_wait.h"
 #include "cluster/cluster_grd_work_queue.h"
 #include "cluster/cluster_ic_envelope.h"
 #include "cluster/cluster_lock_acquire.h"
+#include "cluster/cluster_ko.h"
 #include "cluster/cluster_lock_owner.h"
 #include "cluster/cluster_lmd_wait_state.h"
 #include "cluster/cluster_native_lock_probe.h"
@@ -63,6 +73,31 @@
 #include "storage/latch.h"
 
 /* Storage/transport observers retain complete keys; the GRD is always real. */
+/* Legacy control fixtures deliberately do not execute object queries. */
+#ifndef PGRAC_REAL_HOLDER_PROBE
+bool
+cluster_ges_holder_probe_is_frame(const void *payload, Size length)
+{
+	(void)payload;
+	(void)length;
+	return false;
+}
+void
+cluster_ges_holder_probe_ingress(const ClusterICEnvelope *env, const void *payload)
+{
+	(void)env;
+	(void)payload;
+	abort();
+}
+void
+cluster_ges_holder_probe_drain(const ClusterGrdWorkItem *item)
+{
+	(void)item;
+	abort();
+}
+#endif
+static bool (*hw_probe_work_enqueue)(uint32, const void *, uint16);
+static bool (*hw_probe_work_dequeue)(ClusterGrdWorkItem *);
 static void (*hw_dedup_remove_observe)(const ClusterGesDedupKey *key);
 static void (*hw_dedup_record_observe)(const ClusterGesDedupKey *key, const GesReplyPayload *reply);
 static bool (*hw_control_retire_observe)(uint32 node, uint32 proc, uint64 epoch, uint64 request);
@@ -138,6 +173,74 @@ typedef enum HandoffFault {
 
 static HandoffFault fault;
 static bool relation_case;
+static int ko_sample_calls;
+static int ko_accept_calls;
+
+/* This composition has no KO shared registry or content-trace publisher.
+ * Keep those external boundaries explicitly empty; GRD/GES are real. */
+bool
+cluster_ko_ax_native_wait_v3(const LOCKTAG *tag, bool dontwait)
+{
+	return true;
+}
+
+bool
+cluster_ko_ax_acquire_pending_v3(const ClusterResId *resid, uint32 procno, uint32 group)
+{
+	return false;
+}
+
+void
+cluster_content_trace_wait_clear(ClusterContentTraceWait kind)
+{}
+
+void
+cluster_content_trace_enqueue_wait_set(const ClusterResId *resid pg_attribute_unused(),
+									   const ClusterGrdHolderId *holder pg_attribute_unused(),
+									   int32 mode pg_attribute_unused(),
+									   int32 current_mode pg_attribute_unused(),
+									   bool convert pg_attribute_unused(),
+									   uint64 request pg_attribute_unused(),
+									   uint64 epoch pg_attribute_unused(),
+									   uint64 wait_seq pg_attribute_unused())
+{}
+
+void
+cluster_content_trace_enqueue_wait_clear(void)
+{}
+
+void
+cluster_content_trace_enqueue_granted(const ClusterResId *resid pg_attribute_unused(),
+									  const ClusterGrdHolderId *holder pg_attribute_unused(),
+									  int32 mode pg_attribute_unused())
+{}
+
+void
+cluster_content_trace_enqueue_releasing(const ClusterResId *resid pg_attribute_unused(),
+										const ClusterGrdHolderId *holder pg_attribute_unused())
+{}
+
+/* Real S3/GES/S5, with the KO owner an explicit boundary. Acceptance must
+ * arrive before consumption, after both exact promotion/proof checks. */
+uint64
+cluster_ko_peer_fence_request_sample_v3(void)
+{
+	ko_sample_calls++;
+	return 42;
+}
+
+bool
+cluster_ko_peer_fence_fresh_grant_v3(const ClusterLockAcquireRequest *request)
+{
+	UT_ASSERT(request->hw_grant.local_promoted);
+	UT_ASSERT(!request->hw_grant.consumed);
+	UT_ASSERT(request->hw_grant.cleanup_pending);
+	UT_ASSERT(cluster_ges_relation_grant_is_current(&request->hw_grant, &request->resid,
+													&request->holder, request->request_id,
+													request->lockmode, request->dontwait));
+	ko_accept_calls++;
+	return false; /* No KO shared memory or retirement fabricated here. */
+}
 static uint8 relation_type = LOCKTAG_RELATION;
 static LOCKMODE relation_mode = ShareLock;
 static uint64 advisory_counts[CLUSTER_ADVISORY_COUNTER_COUNT];
@@ -165,6 +268,17 @@ static bool release_case;
 static ReleaseFault release_fault;
 static bool release_route_changed;
 static int cooperative_sleeps;
+static int hw_release_after_sleeps;
+static int hw_signal_on_wait;
+static bool hw_lock_timeout, hw_statement_timeout;
+static TimestampTz hw_lock_timeout_finish, hw_statement_timeout_finish;
+static int hw_signal_error_code;
+/* The embedded GRD fixture renamed the first miscadmin declarations. */
+extern volatile sig_atomic_t InterruptPending;
+void ProcessInterrupts(void);
+int errcode(int code);
+static ConditionVariable *hw_wait_cv;
+static unsigned hw_wait_broadcasts;
 static int cooperative_drift;
 static bool guard_armed;
 static int guard_reads;
@@ -177,6 +291,32 @@ static bool hw_error_after_wait_release;
 static bool hw_local_case;
 static GesReplyPayload actual_reply;
 static ClusterICEnvelope actual_envelope;
+
+int
+errcode(int code)
+{
+	hw_signal_error_code = code;
+	return 0;
+}
+
+bool
+get_timeout_indicator(TimeoutId id, bool reset)
+{
+	bool *flag = id == LOCK_TIMEOUT ? &hw_lock_timeout : &hw_statement_timeout;
+	bool pending = *flag;
+
+	HW_CHECK(id == LOCK_TIMEOUT || id == STATEMENT_TIMEOUT);
+	if (reset)
+		*flag = false;
+	return pending;
+}
+
+TimestampTz
+get_timeout_finish_time(TimeoutId id)
+{
+	HW_CHECK(id == LOCK_TIMEOUT || id == STATEMENT_TIMEOUT);
+	return id == LOCK_TIMEOUT ? hw_lock_timeout_finish : hw_statement_timeout_finish;
+}
 
 void
 errfinish(const char *file, int line, const char *function)
@@ -347,15 +487,24 @@ ConditionVariableCancelSleep(void)
 void
 ConditionVariableBroadcast(ConditionVariable *cv)
 {
-	(void)cv;
+	if (hw_local_case && cv == hw_wait_cv)
+		hw_wait_broadcasts++;
 }
 bool
 ConditionVariableTimedSleep(ConditionVariable *cv, long ms, uint32 event)
 {
-	(void)cv;
+	hw_wait_cv = cv;
 	(void)event;
 	cooperative_sleeps++;
-	if (hw_release_on_wait != NULL) {
+	if (hw_signal_on_wait != 0 && cooperative_sleeps == 1) {
+		ProcDiePending = hw_signal_on_wait == 1;
+		QueryCancelPending = hw_signal_on_wait >= 2;
+		InterruptPending = true;
+		/* Match the production CV's interrupt check. A held content LWLock
+		 * makes native ProcessInterrupts defer these signals. */
+		CHECK_FOR_INTERRUPTS();
+	}
+	if (hw_release_on_wait != NULL && cooperative_sleeps >= hw_release_after_sleeps) {
 		const ClusterLockAcquireRequest *owner = hw_release_on_wait;
 		int procno = MyProc->pgprocno;
 		hw_release_on_wait = NULL;
@@ -596,15 +745,23 @@ cluster_touched_peers_stamp(int32 node, ClusterTouchKind kind)
 	return true;
 }
 volatile sig_atomic_t InterruptPending = false;
+volatile sig_atomic_t ProcDiePending = false;
+volatile sig_atomic_t QueryCancelPending = false;
 volatile uint32 InterruptHoldoffCount = 0;
+volatile uint32 QueryCancelHoldoffCount = 0;
+volatile uint32 CritSectionCount = 0;
 void
 ProcessInterrupts(void)
 {
+	if (InterruptHoldoffCount != 0 || CritSectionCount != 0)
+		return;
 	abort();
 }
 bool
 cluster_grd_work_queue_enqueue(uint32 source, const void *payload, uint16 length)
 {
+	if (hw_probe_work_enqueue != NULL)
+		return hw_probe_work_enqueue(source, payload, length);
 	(void)source;
 	(void)payload;
 	(void)length;
@@ -668,6 +825,8 @@ fixture_cf_master(const ClusterResId *resid)
 bool
 cluster_grd_work_queue_dequeue(ClusterGrdWorkItem *out)
 {
+	if (hw_probe_work_dequeue != NULL)
+		return hw_probe_work_dequeue(out);
 	if (!master_work_pending)
 		return false;
 	memset(out, 0, sizeof(*out));
@@ -1037,6 +1196,7 @@ setup_case(ClusterLockAcquireRequest *req, bool sibling)
 			cluster_grd_try_reserve(&req->resid, &other, req->lockmode, 1, NULL, &generation),
 			CLUSTER_GRD_ENTRY_OK);
 	cleanup_sent = request_sent = invalid_replies_rejected = cancel_sent = 0;
+	ko_sample_calls = ko_accept_calls = 0;
 	local_native_probes = 0;
 	memset(&local_cleanup_release, 0, sizeof(local_cleanup_release));
 	memset(&actual_reply, 0, sizeof(actual_reply));
@@ -1065,6 +1225,16 @@ run_case(bool sibling, HandoffFault selected)
 
 	fault = selected;
 	setup_case(&req, sibling);
+	if (relation_case && relation_type == LOCKTAG_RELATION) {
+		UT_ASSERT_EQ(cluster_grd_cancel_reservation_by_id(&req.resid, &req.holder),
+					 CLUSTER_GRD_ENTRY_OK);
+		MyProc->pgprocno = req.holder.procno;
+		UT_ASSERT_EQ(cluster_lock_acquire_s3_partition_reservation(&req),
+					 CLUSTER_LOCK_ACQUIRE_OK_GRANTED);
+		UT_ASSERT_EQ(ko_sample_calls, 1);
+		UT_ASSERT_EQ(req.ko_fence_serial_limit, 42);
+		UT_ASSERT_EQ(req.ko_fence_request_id, req.request_id);
+	}
 	original = req.holder;
 	original_resid = req.resid;
 	other = grd_lifecycle_holder(1, 22, 202);
@@ -1092,6 +1262,8 @@ run_case(bool sibling, HandoffFault selected)
 	}
 	PG_END_TRY();
 	UT_ASSERT(PG_exception_stack == saved_exception_stack);
+	if (relation_case && relation_type == LOCKTAG_RELATION)
+		UT_ASSERT_EQ(ko_accept_calls, selected == HW_NORMAL ? 1 : 0);
 	UT_ASSERT_EQ(caught, s4_error || s5_error);
 	UT_ASSERT_EQ(MyProc->cluster_lmd_wait.active, 0);
 	if (selected == HW_NORMAL) {
@@ -1205,6 +1377,11 @@ run_local_relation_case(bool abandon, bool nowait_conflict)
 	req.dontwait = nowait_conflict;
 	UT_ASSERT_EQ(cluster_lock_acquire_s3_partition_reservation(&req),
 				 CLUSTER_LOCK_ACQUIRE_OK_GRANTED); /* Dispatch S4, not the old shortcut. */
+	if (!cf_case && relation_type == LOCKTAG_RELATION) {
+		UT_ASSERT_EQ(ko_sample_calls, 1);
+		UT_ASSERT_EQ(req.ko_fence_serial_limit, 42);
+		UT_ASSERT_EQ(req.ko_fence_request_id, req.request_id);
+	}
 	UT_ASSERT(!cluster_grd_holder_mode_by_id(&req.resid, &req.holder, &mode));
 	successor = grd_lifecycle_holder(2, 23, 203);
 	if (nowait_conflict)
@@ -1269,6 +1446,8 @@ run_local_relation_case(bool abandon, bool nowait_conflict)
 	}
 	UT_ASSERT_EQ(cluster_grd_entry_count(), 0);
 	UT_ASSERT_EQ(cluster_ges_reply_wait_table_active_count(), 0);
+	if (!cf_case && relation_type == LOCKTAG_RELATION)
+		UT_ASSERT_EQ(ko_accept_calls, !abandon && !nowait_conflict ? 1 : 0);
 	MyProc = NULL;
 	relation_case = false;
 }
@@ -1785,6 +1964,12 @@ hw_local_competitors(ClusterLockAcquireRequest *a, ClusterLockAcquireRequest *b)
 	hw_local_case = true;
 	hw_release_on_wait = NULL;
 	cooperative_sleeps = 0;
+	hw_release_after_sleeps = 0;
+	hw_signal_on_wait = 0;
+	hw_lock_timeout = hw_statement_timeout = false;
+	hw_signal_error_code = 0;
+	hw_wait_cv = NULL;
+	hw_wait_broadcasts = 0;
 	*b = *a;
 	b->holder = grd_lifecycle_holder(3, 22, 202);
 	b->holder.cluster_epoch = 1;
@@ -1829,6 +2014,128 @@ UT_TEST(hw_local_two_reservations_survive_exact_grants)
 	UT_ASSERT_EQ(request_sent, 0);
 	UT_ASSERT_EQ(ut_mock_epoch, 1);
 	MyProc = NULL;
+}
+
+UT_TEST(hw_blocking_queue_survives_retry_ticks_until_holder_wakes_it)
+{
+	ClusterLockAcquireRequest a, b;
+	ClusterLockAcquireResult a3, b3;
+	TimestampTz started;
+
+	hw_local_competitors(&a, &b);
+	b.timeout_ms = -1; /* The HW wrapper's blocking policy. */
+	cluster_ges_request_timeout_ms = 1;
+	a3 = cluster_lock_acquire_s3_partition_reservation(&a);
+	MyProc->pgprocno = 22;
+	b3 = cluster_lock_acquire_s3_partition_reservation(&b);
+	hw_dispatch_reserved(&a, a3);
+	UT_ASSERT_EQ(cluster_lock_acquire_s5_promote(&a), CLUSTER_LOCK_ACQUIRE_OK_GRANTED);
+	hw_release_on_wait = &a;
+	hw_release_after_sleeps = 4;
+	started = GetCurrentTimestamp();
+	/* Real GRD queue + S6 drain + reply publication; only scheduling and
+	 * CV sleep are cooperative fixtures. Three recovery ticks are not errors. */
+	hw_dispatch_reserved(&b, b3);
+	UT_ASSERT_EQ(cooperative_sleeps, 4);
+	UT_ASSERT(GetCurrentTimestamp() - started >= 3000000);
+	UT_ASSERT(hw_wait_broadcasts > 0);
+	UT_ASSERT(hw_release_on_wait == NULL);
+	UT_ASSERT_EQ(cluster_lock_acquire_s5_promote(&b), CLUSTER_LOCK_ACQUIRE_OK_GRANTED);
+	UT_ASSERT_EQ(cluster_lock_acquire_s6_release(&b), CLUSTER_LOCK_ACQUIRE_OK_GRANTED);
+	UT_ASSERT_EQ(cluster_grd_entry_count(), 0);
+	UT_ASSERT_EQ(request_sent, 0); /* Local-master wait needs no polling messages. */
+	cluster_ges_request_timeout_ms = 5000;
+}
+
+static void
+hw_pending_signal_under_content_lock(int signal_kind, bool critical, bool cancel_held)
+{
+	static ClusterLockAcquireRequest a, b; /* Survive the ERROR unwind. */
+	volatile bool caught = false;
+	LOCKMODE mode = NoLock;
+
+	hw_local_competitors(&a, &b);
+	b.timeout_ms = -1;
+	hw_dispatch_reserved(&a, cluster_lock_acquire_s3_partition_reservation(&a));
+	UT_ASSERT_EQ(cluster_lock_acquire_s5_promote(&a), CLUSTER_LOCK_ACQUIRE_OK_GRANTED);
+	MyProc->pgprocno = b.holder.procno;
+	UT_ASSERT_EQ(cluster_lock_acquire_s3_partition_reservation(&b),
+				 CLUSTER_LOCK_ACQUIRE_OK_GRANTED);
+	hw_release_on_wait = &a;
+	hw_release_after_sleeps = 2; /* Bound the original RED; never hang the test. */
+	hw_signal_on_wait = signal_kind;
+	hw_lock_timeout = signal_kind == 3 || signal_kind >= 5;
+	hw_statement_timeout = signal_kind >= 4;
+	hw_statement_timeout_finish = 100;
+	hw_lock_timeout_finish = signal_kind == 5 ? 200 : 100;
+	InterruptHoldoffCount = 1; /* An outer index buffer content lock. */
+	CritSectionCount = critical;
+	QueryCancelHoldoffCount = cancel_held;
+	PG_TRY();
+	{
+		(void)cluster_lock_acquire_s4_remote_request_wait(&b);
+	}
+	PG_CATCH();
+	{
+		caught = true;
+		FlushErrorState();
+	}
+	PG_END_TRY();
+	/* A caught query_canceled must not re-deliver the same request. Shutdown
+	 * stays armed so native recovery disconnects after exact cleanup. */
+	UT_ASSERT_EQ(caught, !critical && !cancel_held);
+	UT_ASSERT_EQ(ProcDiePending, signal_kind == 1);
+	UT_ASSERT_EQ(QueryCancelPending, signal_kind >= 2 && !caught);
+	if (caught) {
+		int expected = signal_kind == 1							? ERRCODE_ADMIN_SHUTDOWN
+					   : (signal_kind == 3 || signal_kind == 6) ? ERRCODE_LOCK_NOT_AVAILABLE
+																: ERRCODE_QUERY_CANCELED;
+
+		UT_ASSERT_EQ(hw_signal_error_code, expected);
+		UT_ASSERT(!hw_lock_timeout && !hw_statement_timeout);
+	}
+	InterruptPending = ProcDiePending = QueryCancelPending = false;
+	InterruptHoldoffCount = CritSectionCount = QueryCancelHoldoffCount = 0;
+	hw_signal_on_wait = 0;
+	UT_ASSERT_EQ(cluster_ges_reply_wait_table_active_count(), 0);
+	if (caught) {
+		UT_ASSERT_EQ(cooperative_sleeps, 1);
+		UT_ASSERT(!b.hw_grant.cleanup_pending);
+		UT_ASSERT(!cluster_grd_holder_mode_by_id(&b.resid, &b.holder, &mode));
+		UT_ASSERT(cluster_grd_holder_mode_by_id(&a.resid, &a.holder, &mode));
+		hw_release_on_wait = NULL;
+		MyProc->pgprocno = a.holder.procno;
+		UT_ASSERT_EQ(cluster_lock_acquire_s6_release(&a), CLUSTER_LOCK_ACQUIRE_OK_GRANTED);
+	} else {
+		UT_ASSERT_EQ(cooperative_sleeps, 2);
+		UT_ASSERT_EQ(cluster_lock_acquire_s5_promote(&b), CLUSTER_LOCK_ACQUIRE_OK_GRANTED);
+		UT_ASSERT_EQ(cluster_lock_acquire_s6_release(&b), CLUSTER_LOCK_ACQUIRE_OK_GRANTED);
+	}
+	UT_ASSERT_EQ(cluster_grd_entry_count(), 0);
+}
+
+UT_TEST(hw_shutdown_pending_under_content_lock_unwinds_exact_waiter)
+{
+	hw_pending_signal_under_content_lock(1, false, false);
+}
+
+UT_TEST(hw_query_cancel_under_content_lock_unwinds_exact_waiter)
+{
+	hw_pending_signal_under_content_lock(2, false, false);
+}
+
+UT_TEST(hw_signal_keeps_critical_and_cancel_holdoff_boundaries)
+{
+	hw_pending_signal_under_content_lock(1, true, false);
+	hw_pending_signal_under_content_lock(2, false, true);
+}
+
+UT_TEST(hw_query_cancel_consumes_native_timeout_causes_once)
+{
+	hw_pending_signal_under_content_lock(3, false, false);
+	hw_pending_signal_under_content_lock(4, false, false);
+	hw_pending_signal_under_content_lock(5, false, false);
+	hw_pending_signal_under_content_lock(6, false, false);
 }
 
 UT_TEST(object_startup_compatible_reservations_survive_registration)
@@ -2453,7 +2760,7 @@ main(void)
 	MyBackendType = B_BACKEND; /* Definition belongs to the embedded GRD fixture. */
 	setvbuf(stdout, NULL, _IONBF, 0);
 	alarm(30); /* Standalone fixture owner, not a database deadline. */
-	UT_PLAN(51);
+	UT_PLAN(56);
 	UT_RUN(no_sibling_control);
 	UT_RUN(real_grant_sibling_promotes);
 	UT_RUN(relation_share_grant_survives_compatible_sibling);
@@ -2494,6 +2801,11 @@ main(void)
 	UT_RUN(hw_local_cancel_after_grant_keeps_exact_cleanup_owner);
 	UT_RUN(hw_local_grant_rejects_epoch_change_before_promotion);
 	UT_RUN(hw_local_two_reservations_survive_exact_grants);
+	UT_RUN(hw_blocking_queue_survives_retry_ticks_until_holder_wakes_it);
+	UT_RUN(hw_shutdown_pending_under_content_lock_unwinds_exact_waiter);
+	UT_RUN(hw_query_cancel_under_content_lock_unwinds_exact_waiter);
+	UT_RUN(hw_signal_keeps_critical_and_cancel_holdoff_boundaries);
+	UT_RUN(hw_query_cancel_consumes_native_timeout_causes_once);
 	UT_RUN(object_startup_compatible_reservations_survive_registration);
 	UT_RUN(native_request_reservation_capacity_remains_bounded);
 	UT_RUN(hw_local_release_does_not_invalidate_another_reserved_request);

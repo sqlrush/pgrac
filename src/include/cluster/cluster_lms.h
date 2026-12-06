@@ -381,11 +381,6 @@ extern int cluster_lms_start(void);
 extern bool cluster_lms_wait_for_ready(int timeout_ms);
 
 /*
- * Postmaster shutdown signal.  Idempotent.  Asserts !IsUnderPostmaster.
- */
-extern void cluster_lms_request_shutdown(void);
-
-/*
  * LMS main entry — invoked from auxprocess.c dispatch.  Asserts
  * IsUnderPostmaster (reverse defense in depth).  Never returns.
  */
@@ -455,6 +450,8 @@ extern bool cluster_lms_data_plane_test_peer_snapshot(int32 peer_id, int *fd_out
  * [0, CLUSTER_LMS_MAX_WORKERS).
  */
 extern void cluster_lms_wakeup(int worker_id);
+extern ConditionVariable *cluster_lms_outbound_prepare_capacity(int worker, bool *full);
+extern bool cluster_lms_outbound_wait_capacity(int worker_id, uint64 epoch);
 extern void cluster_lms_outbound_shmem_register(void);
 extern void cluster_lms_outbound_request_lwlocks(void);
 /* Local staging only: FULL owns no frame and is distinct from a bad route or
@@ -464,7 +461,8 @@ typedef enum ClusterLmsEnqueueResult {
 	CLUSTER_LMS_ENQUEUE_FULL,
 	CLUSTER_LMS_ENQUEUE_INVALID,
 	CLUSTER_LMS_ENQUEUE_UNAVAILABLE,
-	CLUSTER_LMS_ENQUEUE_NOT_DUE
+	CLUSTER_LMS_ENQUEUE_NOT_DUE,
+	CLUSTER_LMS_ENQUEUE_EXPIRED_UNSENT
 } ClusterLmsEnqueueResult;
 extern ClusterLmsEnqueueResult cluster_lms_outbound_try_enqueue(int worker_id, uint8 msg_type,
 																uint32 dest_node_id,
@@ -484,6 +482,23 @@ extern ClusterLmsEnqueueResult
 cluster_lms_outbound_enqueue_resource_x_requester(int32 master,
 												  const struct ResourceXDecodedFrame *control,
 												  const struct ResourceXDecodedFrame *proof);
+
+struct BufferDesc;
+struct ClusterSemanticAdmissionToken;
+/* Bind native identity to the original prepared, unsent ordinary round.
+ * ADMITTED means physical transport takeover only, never authority or C.
+ * Foreground callers wait on original ring capacity without a content lock;
+ * each wake rechecks the same E, leaving completion intake available.
+ * Caller retains native/domain/terminal cleanup; no reservation is allocated. */
+extern ClusterLmsEnqueueResult cluster_lms_outbound_enqueue_resource_x_acquire(
+	int32 master, const struct ResourceXDecodedFrame *prepared, struct BufferDesc *buf,
+	const struct ClusterPcmOwnSnapshot *base, uint64 reservation_token, uint8 path,
+	uint8 requested_mode, const struct ClusterSemanticAdmissionToken *admission);
+extern ClusterLmsEnqueueResult cluster_lms_outbound_enqueue_resource_x_acquire_until(
+	int32 master, const struct ResourceXDecodedFrame *prepared, struct BufferDesc *buf,
+	const struct ClusterPcmOwnSnapshot *base, uint64 reservation_token, uint8 path,
+	uint8 requested_mode, const struct ClusterSemanticAdmissionToken *admission,
+	uint64 deadline_us);
 
 extern ClusterLmsEnqueueResult
 cluster_lms_outbound_enqueue_resource_x_intent(int worker_id,
@@ -510,6 +525,7 @@ extern ClusterPcmOwnResult cluster_lms_outbound_publish_resource_x_remote_s_stat
 	const ClusterLmsRemoteSStatusHandle *handle, const struct ClusterPcmOwnSnapshot *released_n);
 extern ClusterPcmOwnResult cluster_lms_outbound_cancel_resource_x_remote_s_status_exact(
 	const ClusterLmsRemoteSStatusHandle *handle);
+extern int cluster_lms_outbound_resource_x_hot_pump(void);
 extern int cluster_lms_outbound_resource_x_intent_pump(void);
 struct GcsBlockReplyHeader;
 extern bool cluster_lms_outbound_enqueue_zero_block_reply(int worker_id, uint32 dest_node_id,

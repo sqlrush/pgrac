@@ -833,9 +833,21 @@ cluster_wal_retained_cut_after_checkpoint_v1(void)
 	started = GetCurrentTimestamp();
 	result = cluster_wal_retained_cut_compute_v1(&self, &cut, &detail);
 	censused = GetCurrentTimestamp();
-	if (result == CLUSTER_CONTROL_ROOT_OK_PRIMARY && cut.lower > cut.old_lower)
+	if (result == CLUSTER_CONTROL_ROOT_OK_PRIMARY && cut.lower > cut.old_lower) {
 		result = cluster_control_root_v3_retained_lower_publish(
 			&self.claim.identity, &cut.root_token, cut.native_redo, cut.lower, &published);
+		if (cluster_trace_tx_identity && result == CLUSTER_CONTROL_ROOT_OK_PRIMARY
+			&& published.checkpoint_lower_lsn > cut.old_lower)
+			fprintf(stderr,
+					"PI event=PI_WAL_LOWER_PUBLISHED wal_node=%d wal_boot=" UINT64_FORMAT
+					" thread=%u database=" UINT64_FORMAT " system=" UINT64_FORMAT
+					" old_lower=" UINT64_FORMAT " new_lower=" UINT64_FORMAT "\n",
+					(int)self.claim.identity.origin_node_id,
+					self.claim.identity.origin_owner_incarnation,
+					self.claim.identity.origin_thread_id, self.claim.database_incarnation,
+					self.claim.identity.system_identifier, cut.old_lower,
+					published.checkpoint_lower_lsn);
+	}
 	retained_report_readings(&cut, result, censused - started, GetCurrentTimestamp() - censused);
 	retained_report(result, detail, result == CLUSTER_CONTROL_ROOT_OK_PRIMARY ? cut.pin : 0, &cut);
 }

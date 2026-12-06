@@ -155,6 +155,7 @@ struct ClusterICWc {
 };
 
 typedef struct ClusterICRdmaInboundFrame {
+	ClusterICDataObservation observation;
 	int32 peer_id;
 	size_t len;
 	size_t consumed;
@@ -1575,8 +1576,11 @@ rdma_dispatch_pending_frames(void)
 		vrc = cluster_ic_envelope_verify(&env, payload, env.payload_length, (uint32)cluster_node_id,
 										 sender);
 		if (vrc == CLUSTER_IC_ENVELOPE_OK) {
-			dispatched = cluster_ic_dispatch_envelope(&env, payload, sender);
+			dispatched
+				= cluster_ic_dispatch_data_envelope(&env, payload, sender, &frame->observation);
 			if (dispatched == CLUSTER_IC_DISPATCH_PENDING) {
+				if (RdmaPeers[sender].id != connection)
+					goto consumed;
 				frame->next = NULL;
 				if (RdmaInboundTail != NULL)
 					RdmaInboundTail->next = frame;

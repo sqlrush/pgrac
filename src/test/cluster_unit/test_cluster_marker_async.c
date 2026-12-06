@@ -229,10 +229,28 @@ UT_TEST(test_release_stage_clears_staged_record)
 	UT_ASSERT_EQ(a.staged_expect_epoch, 0);
 }
 
+UT_TEST(test_clock_failure_rejects_submission_and_ack)
+{
+	ClusterMarkerAsync a;
+	pg_atomic_uint64 req, done;
+	pg_atomic_uint32 result;
+
+	ut_reset(&a, &req, &done, &result);
+	UT_ASSERT(!cluster_marker_async_submit(&a, &req, &done, NULL, 0, 5000,
+										   CLUSTER_MARKER_KIND_JOIN_PREPARE, 2));
+	UT_ASSERT_EQ(pg_atomic_read_u64(&req), 0);
+	UT_ASSERT(cluster_marker_async_submit(&a, &req, &done, NULL, 1000, 5000,
+										  CLUSTER_MARKER_KIND_JOIN_PREPARE, 2));
+	pg_atomic_write_u64(&done, 1);
+	UT_ASSERT_EQ(cluster_marker_async_poll(&a, &done, &result, 0, NULL, NULL),
+				 CLUSTER_MARKER_POLL_TIMEOUT);
+}
+
 int
 main(void)
 {
-	UT_PLAN(8);
+	UT_PLAN(9);
+	UT_RUN(test_clock_failure_rejects_submission_and_ack);
 	UT_RUN(test_init_defaults_idle);
 	UT_RUN(test_submit_publishes_one_request);
 	UT_RUN(test_poll_pending_before_completion);

@@ -57,11 +57,13 @@
 #include "cluster/cluster_guc.h"
 #include "cluster/cluster_ic.h"
 #include "cluster/cluster_ic_tier1.h"
+#include "cluster/cluster_ic_router.h"
 #include "cluster/cluster_ic_rdma.h"
 #include "cluster/cluster_inject.h" /* PGRAC: spec-7.2 D6 injection points */
 #include "cluster/cluster_lms.h"
 #include "miscadmin.h"
 #include "storage/latch.h"
+#include "storage/proc.h"
 #include "utils/timestamp.h"
 #include "utils/wait_event.h"
 
@@ -98,6 +100,7 @@ static bool dp_enabled = false;
  * a completed drain must conversely REVOKE the interest (a level-triggered
  * WRITEABLE on an idle healthy socket would busy-spin the worker). */
 static bool dp_wes_writable[CLUSTER_MAX_NODES];
+static bool dp_wes_observation[CLUSTER_MAX_NODES];
 
 /*
  * cluster_lms_data_plane_startup — bind the DATA listener + init the mesh.
@@ -229,6 +232,7 @@ dp_rebuild_wes(void)
 	 * substates) never reach the per-peer assignment — reset first so no
 	 * stale WRITEABLE-interest record survives a peer teardown. */
 	memset(dp_wes_writable, 0, sizeof(dp_wes_writable));
+	memset(dp_wes_observation, 0, sizeof(dp_wes_observation));
 
 	if (dp_wes != NULL) {
 		FreeWaitEventSet(dp_wes);
@@ -256,7 +260,10 @@ dp_rebuild_wes(void)
 			events = WL_SOCKET_READABLE;
 			break;
 		case LMS_DP_CONNECTED:
-			events = WL_SOCKET_READABLE;
+			/* Later bytes behind this complete frame cannot satisfy its
+			 * observation. Keep writes and all other peers serviceable. */
+			dp_wes_observation[pi] = cluster_ic_tier1_recv_observation_pending(pi);
+			events = dp_wes_observation[pi] ? 0 : WL_SOCKET_READABLE;
 			if (cluster_ic_tier1_pending_outbound(pi))
 				events |= WL_SOCKET_WRITEABLE;
 			break;
@@ -267,7 +274,8 @@ dp_rebuild_wes(void)
 		/* Round-4c F3: remember the registered WRITEABLE interest so the
 		 * tick can detect pending-state drift without a rebuild. */
 		dp_wes_writable[pi] = (events & WL_SOCKET_WRITEABLE) != 0;
-		AddWaitEventToSet(dp_wes, events, dp_track[pi].fd, NULL, (void *)(intptr_t)pi);
+		if (events != 0)
+			AddWaitEventToSet(dp_wes, events, dp_track[pi].fd, NULL, (void *)(intptr_t)pi);
 	}
 
 	for (pi = 0; pi < CLUSTER_MAX_NODES; pi++) {
@@ -288,8 +296,8 @@ dp_rebuild_wes(void)
  *	reset here, so the caller must run its latch-driven drains (CR
  *	park-serve etc.) BEFORE calling in, mirroring the LMON loop shape.
  */
-void
-cluster_lms_data_plane_tick(long timeout_ms)
+static void
+dp_tick(long timeout_ms, uint32 *previous_stats)
 {
 	WaitEvent ev[2 * CLUSTER_MAX_NODES + 3];
 	TimestampTz now;
@@ -484,7 +492,8 @@ cluster_lms_data_plane_tick(long timeout_ms)
 	 */
 		for (pi = 0; pi < CLUSTER_MAX_NODES; pi++) {
 			if (dp_track[pi].fd >= 0 && dp_track[pi].substate == LMS_DP_CONNECTED
-				&& cluster_ic_tier1_pending_outbound(pi) != dp_wes_writable[pi]) {
+				&& (cluster_ic_tier1_pending_outbound(pi) != dp_wes_writable[pi]
+					|| cluster_ic_tier1_recv_observation_pending(pi) != dp_wes_observation[pi])) {
 				dp_wes_dirty = true;
 				break;
 			}
@@ -519,6 +528,19 @@ cluster_lms_data_plane_tick(long timeout_ms)
 	PG_END_TRY();
 	if (cluster_lms_normal_stop_idle() == CLUSTER_NORMAL_STOP_INVALID)
 		ereport(FATAL, (errmsg_internal("LMS DATA management failed normal-stop check")));
+	/* A complete retained frame has no socket edge. Leave the existing
+	 * peer-observation subscription visible from the final retry through
+	 * the wait. An observation first deferred in this pass needs one
+	 * immediate enrolled retry before it can sleep. */
+	if (cluster_ic_data_observation_waiting(false)) {
+		wait_kind = WAIT_EVENT_PCM_PEER_OBSERVATION;
+		if (previous_stats == NULL && MyProc != NULL)
+			SetLatch(MyLatch);
+	}
+	if (previous_stats != NULL) {
+		my_wait_event_info = previous_stats;
+		*(volatile uint32 *)&MyProc->wait_event_info = wait_kind;
+	}
 	n_events = WaitEventSetWait(dp_wes, timeout_ms, ev, lengthof(ev), wait_kind);
 	if (n_events <= 0)
 		return; /* A timeout does not create another work/dispatch segment. */
@@ -528,13 +550,18 @@ cluster_lms_data_plane_tick(long timeout_ms)
 	work_completed = false;
 	PG_TRY();
 	{
+		/* A socket handler can set the latch again in this dispatch batch. */
+		for (i = 0; i < n_events; i++) {
+			if (ev[i].events & WL_LATCH_SET) {
+				ResetLatch(MyLatch);
+				break;
+			}
+		}
 		for (i = 0; i < n_events; i++) {
 			intptr_t tag = (intptr_t)ev[i].user_data;
 
-			if (ev[i].events & WL_LATCH_SET) {
-				ResetLatch(MyLatch);
+			if (ev[i].events & WL_LATCH_SET)
 				continue;
-			}
 
 			if (tag == -1) {
 				/* Listener: drain all pending accepts into anon slots. */
@@ -679,6 +706,38 @@ cluster_lms_data_plane_tick(long timeout_ms)
 	PG_END_TRY();
 	if (cluster_lms_normal_stop_idle() == CLUSTER_NORMAL_STOP_INVALID)
 		ereport(FATAL, (errmsg_internal("LMS DATA dispatch failed normal-stop check")));
+}
+
+void
+cluster_lms_data_plane_tick(long timeout_ms)
+{
+	uint32 previous_event;
+	uint32 *previous_stats;
+	uint32 nested_wait = 0;
+
+	if (!cluster_ic_data_observation_waiting(true) || MyProc == NULL) {
+		dp_tick(timeout_ms, NULL);
+		return;
+	}
+	/* Register before retrying the retained input. An LWLock taken by the
+	 * authority checks must not erase this subscription as it releases. */
+	previous_event = MyProc->wait_event_info;
+	previous_stats = my_wait_event_info;
+	my_wait_event_info = &nested_wait;
+	*(volatile uint32 *)&MyProc->wait_event_info = WAIT_EVENT_PCM_PEER_OBSERVATION;
+	pg_memory_barrier();
+	PG_TRY();
+	{
+		dp_tick(timeout_ms, previous_stats);
+	}
+	PG_FINALLY();
+	{
+		my_wait_event_info = previous_stats;
+		*(volatile uint32 *)&MyProc->wait_event_info = previous_event;
+		if (previous_event != 0)
+			SetLatch(MyLatch);
+	}
+	PG_END_TRY();
 }
 
 /* Close everything we own (LmsMain teardown path). */

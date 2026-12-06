@@ -2495,20 +2495,30 @@ UT_TEST(test_ctrc_cleaner_resource_x_not_ready_is_a_clean_retry)
 	UT_ASSERT(source_file_contains("src/backend/storage/buffer/bufmgr.c",
 								   "ClusterLockBufferExclusiveRetryAware(Buffer buffer)"));
 	UT_ASSERT_EQ(source_file_occurrences("src/backend/cluster/cluster_terminal_ref_census.c",
-										 "ClusterLockBufferExclusiveRetryAware(buffer)"),
-				 5);
+										 "ClusterLockBufferForCleanout(buffer, true)"),
+				 4);
+	UT_ASSERT_EQ(source_file_occurrences("src/backend/cluster/cluster_terminal_ref_census.c",
+										 "ClusterLockBufferForCleanout(buffer, false)"),
+				 1);
 	UT_ASSERT_EQ(source_file_occurrences("src/backend/cluster/cluster_terminal_ref_census.c",
 										 "LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);"),
 				 0);
 	UT_ASSERT_EQ(source_file_occurrences("src/backend/cluster/cluster_terminal_ref_census.c",
-										 "if (!ClusterLockBufferExclusiveRetryAware(buffer)) {\n"
+										 "if (!ClusterLockBufferForCleanout(buffer, true)) {\n"
 										 "\t\tReleaseBuffer(buffer);\n"
 										 "\t\tcluster_semantic_activation_leave(&admission);\n"
 										 "\t\treturn false;\n"
 										 "\t}"),
-				 4);
+				 3);
 	UT_ASSERT_EQ(source_file_occurrences("src/backend/cluster/cluster_terminal_ref_census.c",
-										 "if (!ClusterLockBufferExclusiveRetryAware(buffer)) {\n"
+										 "if (!ClusterLockBufferForCleanout(buffer, false)) {\n"
+										 "\t\tReleaseBuffer(buffer);\n"
+										 "\t\tcluster_semantic_activation_leave(&admission);\n"
+										 "\t\treturn false;\n"
+										 "\t}"),
+				 1);
+	UT_ASSERT_EQ(source_file_occurrences("src/backend/cluster/cluster_terminal_ref_census.c",
+										 "if (!ClusterLockBufferForCleanout(buffer, true)) {\n"
 										 "\t\t\tReleaseBuffer(buffer);\n"
 										 "\t\t\tcluster_semantic_activation_leave(&admission);\n"
 										 "\t\t\treturn false;\n"

@@ -510,6 +510,119 @@ cluster_scn_advance(void)
 	return encoded;
 }
 
+static void
+scn_record_observe_bump(void)
+{
+	/* Success.  Bump observe_bump_count.
+	 * Atomic compound consistency: spec-1.17 atomic-only path
+	 * means dump may observe ns-scale partial state windows --
+	 * acceptable for monitoring (vs spec-1.16 LWLock-protected
+	 * compound which had the same issue caught by round 9 P2). */
+	pg_atomic_fetch_add_u64(&cluster_scn_state->observe_bump_count, 1);
+
+	/*
+	 * spec-2.12 D3:  staleness / lag metric update (all-atomic,
+	 * NO LWLock per L106 lesson — matches spec-1.17 v0.2 Q2
+	 * lock-free CAS invariant).
+	 *
+	 *   Q3.2 semantic:  this site = "cross-node SCN real advance"
+	 *   (CAS-Lamport bump succeeded).  NOT envelope_observe_scn
+	 *   entry (an idle heartbeat without an SCN advance does not refresh the timestamp).
+	 *
+	 *   Race tolerated:  if concurrent observe overlaps,either
+	 *   ordering yields acceptable race results (each successful
+	 *   observe gets its own delta_ms vs whatever prev_bits was
+	 *   at swap time;  atomic-max ensures monotonic non-decreasing
+	 *   peak preserved).
+	 */
+	{
+		TimestampTz now_ts = GetCurrentTimestamp();
+		uint64 now_bits = (uint64)now_ts;
+		uint64 prev_bits;
+		TimestampTz prev_ts;
+
+		/* Step 1:  atomic swap last_observe_at_us;  recover prev. */
+		prev_bits = pg_atomic_exchange_u64(&cluster_scn_state->last_observe_at_us, now_bits);
+		prev_ts = (TimestampTz)prev_bits;
+
+		if (prev_ts != 0) {
+			/* μs → ms.  TimestampTz is signed int64;  cast to
+			 * unsigned uint64 for delta_ms (guaranteed positive
+			 * because now_ts is monotonic forward — wall clock
+			 * may jump back but only via NTP step,not normal). */
+			int64 delta_us = (int64)now_ts - (int64)prev_ts;
+
+			if (delta_us > 0) {
+				uint64 delta_ms = (uint64)(delta_us / 1000);
+
+				/* Step 2:  atomic-max CAS (mirror
+				 * boc_max_batch_size pattern from spec-1.17). */
+				uint64 cur_max;
+
+				for (;;) {
+					cur_max = pg_atomic_read_u64(&cluster_scn_state->observed_max_observe_gap_ms);
+					if (delta_ms <= cur_max)
+						break;
+					if (pg_atomic_compare_exchange_u64(
+							&cluster_scn_state->observed_max_observe_gap_ms, &cur_max, delta_ms))
+						break;
+				}
+			}
+		}
+	}
+}
+
+static void
+scn_record_observed_max(uint64 remote_local)
+{
+	/* Stat: atomic-max via CAS loop on max_observed_remote_scn. */
+	for (;;) {
+		uint64 cur_max = pg_atomic_read_u64(&cluster_scn_state->max_observed_remote_scn);
+
+		if (remote_local <= cur_max)
+			break;
+		if (pg_atomic_compare_exchange_u64(&cluster_scn_state->max_observed_remote_scn, &cur_max,
+										   remote_local))
+			break;
+	}
+}
+
+
+/* Reserve the receive (when needed) and the writer tick in one CAS. A
+ * concurrent advance invalidates the calculation, including its headroom. */
+SCN
+cluster_scn_allocate_page_token(SCN predecessor)
+{
+	uint64 floor = scn_local(predecessor);
+	uint64 cur;
+	NodeId node;
+
+	Assert(cluster_scn_state != NULL);
+	node = cluster_scn_state->node_id;
+	if (!SCN_NODE_ID_VALID(node))
+		return InvalidScn;
+
+	cur = pg_atomic_read_u64(&cluster_scn_state->current_local_scn);
+	for (;;) {
+		bool receive = cur < floor;
+		uint64 next;
+
+		if (cur >= SCN_WRAP_PANIC_THRESHOLD - 1
+			|| (receive && floor >= SCN_WRAP_PANIC_THRESHOLD - 2))
+			return InvalidScn;
+		next = receive ? floor + 2 : cur + 1;
+		if (receive)
+			scn_check_wraparound_watermark(floor + 1);
+		if (pg_atomic_compare_exchange_u64(&cluster_scn_state->current_local_scn, &cur, next)) {
+			if (receive) {
+				scn_record_observe_bump();
+				scn_record_observed_max(floor);
+			}
+			return scn_encode(node, next);
+		}
+	}
+}
+
 /*
  * cluster_scn_observe -- Lamport-bump local SCN from a remote SCN.
  *
@@ -538,7 +651,6 @@ void
 cluster_scn_observe(SCN remote_scn)
 {
 	uint64 remote_local;
-	bool bumped = false;
 
 	Assert(cluster_scn_state != NULL);
 
@@ -596,85 +708,13 @@ cluster_scn_observe(SCN remote_scn)
 		scn_check_wraparound_watermark(target);
 
 		if (pg_atomic_compare_exchange_u64(&cluster_scn_state->current_local_scn, &cur, target)) {
-			/* Success.  Bump observe_bump_count.
-			 * Atomic compound consistency: spec-1.17 atomic-only path
-			 * means dump may observe ns-scale partial state windows --
-			 * acceptable for monitoring (vs spec-1.16 LWLock-protected
-			 * compound which had the same issue caught by round 9 P2). */
-			pg_atomic_fetch_add_u64(&cluster_scn_state->observe_bump_count, 1);
-
-			/*
-			 * spec-2.12 D3:  staleness / lag metric update (all-atomic,
-			 * NO LWLock per L106 lesson — matches spec-1.17 v0.2 Q2
-			 * lock-free CAS invariant).
-			 *
-			 *   Q3.2 semantic:  this site = "cross-node SCN real advance"
-			 *   (CAS-Lamport bump succeeded).  NOT envelope_observe_scn
-			 *   entry (idle heartbeat with no SCN advance 不刷新).
-			 *
-			 *   Race tolerated:  if concurrent observe overlaps,either
-			 *   ordering yields acceptable race results (each successful
-			 *   observe gets its own delta_ms vs whatever prev_bits was
-			 *   at swap time;  atomic-max ensures monotonic non-decreasing
-			 *   peak preserved).
-			 */
-			{
-				TimestampTz now_ts = GetCurrentTimestamp();
-				uint64 now_bits = (uint64)now_ts;
-				uint64 prev_bits;
-				TimestampTz prev_ts;
-
-				/* Step 1:  atomic swap last_observe_at_us;  recover prev. */
-				prev_bits
-					= pg_atomic_exchange_u64(&cluster_scn_state->last_observe_at_us, now_bits);
-				prev_ts = (TimestampTz)prev_bits;
-
-				if (prev_ts != 0) {
-					/* μs → ms.  TimestampTz is signed int64;  cast to
-					 * unsigned uint64 for delta_ms (guaranteed positive
-					 * because now_ts is monotonic forward — wall clock
-					 * may jump back but only via NTP step,not normal). */
-					int64 delta_us = (int64)now_ts - (int64)prev_ts;
-
-					if (delta_us > 0) {
-						uint64 delta_ms = (uint64)(delta_us / 1000);
-
-						/* Step 2:  atomic-max CAS (mirror
-						 * boc_max_batch_size pattern from spec-1.17). */
-						uint64 cur_max;
-
-						for (;;) {
-							cur_max = pg_atomic_read_u64(
-								&cluster_scn_state->observed_max_observe_gap_ms);
-							if (delta_ms <= cur_max)
-								break;
-							if (pg_atomic_compare_exchange_u64(
-									&cluster_scn_state->observed_max_observe_gap_ms, &cur_max,
-									delta_ms))
-								break;
-						}
-					}
-				}
-			}
-
-			bumped = true;
+			scn_record_observe_bump();
 			break;
 		}
 		/* CAS failed: cur was reloaded by primitive; retry. */
 	}
 
-	/* Stat: atomic-max via CAS loop on max_observed_remote_scn. */
-	for (;;) {
-		uint64 cur_max = pg_atomic_read_u64(&cluster_scn_state->max_observed_remote_scn);
-
-		if (remote_local <= cur_max)
-			break;
-		if (pg_atomic_compare_exchange_u64(&cluster_scn_state->max_observed_remote_scn, &cur_max,
-										   remote_local))
-			break;
-	}
-
-	(void)bumped; /* result not currently used by callers */
+	scn_record_observed_max(remote_local);
 }
 
 /*
@@ -871,6 +911,25 @@ cluster_scn_recovery_replay_observe(SCN scn)
 	CLUSTER_INJECTION_POINT("cluster-scn-replay-observe-pre");
 
 	cluster_scn_observe(scn);
+}
+
+/* A sealed replay peak is a publication prerequisite, unlike optional XACT observations. */
+bool
+cluster_scn_recovery_cover_peak(SCN peak)
+{
+	uint64 local = scn_local(peak);
+
+	if (peak == InvalidScn)
+		return true; /* An all-zero history has no clock requirement. */
+	/* Observe needs one tick beyond the peak, below the clock's hard stop. */
+	if (!SCN_NODE_ID_VALID(scn_node_id(peak)) || local == 0
+		|| local >= SCN_WRAP_PANIC_THRESHOLD - 1)
+		return false;
+
+	cluster_scn_recovery_replay_observe(peak);
+	/* Early recovery can skip observation or lack a readable local stamp. */
+	return cluster_enabled && cluster_scn_state != NULL
+		   && scn_local(cluster_scn_current()) >= local;
 }
 
 static bool

@@ -49,6 +49,7 @@
 #include "cluster/cluster_guc.h"
 #include "cluster/cluster_space_storage.h"
 #include "cluster/cluster_itl.h"
+#include "cluster/cluster_ko.h"
 #include "cluster/cluster_mode.h"
 #include "cluster/cluster_mxid_stripe.h"
 #include "cluster/cluster_pcm_x_bufmgr.h"
@@ -65,6 +66,7 @@
 #include "cluster/storage/cluster_undo_block0.h"
 #include "cluster/storage/cluster_undo_block0_current.h"
 #include "cluster/storage/cluster_undo_xlog.h"
+#include "cluster/storage/cluster_smgr.h"
 #include "cluster/cluster_undo_segment.h"
 #include "cluster/cluster_uba.h"
 #include "cluster/cluster_xid_stripe.h"
@@ -1888,6 +1890,27 @@ ctrc_origin_certificate_snapshot_index_locked(uint64 origin_index,
 														  snapshot);
 }
 
+/* Called with origin_lock held. A woken publisher rechecks its own physical
+ * slot under the same lock. The CV has no release or reuse authority. */
+static void
+ctrc_wake_release_waiters(void)
+{
+	ConditionVariable *cv = cluster_undo_cleaner_release_cv();
+
+	if (cv != NULL)
+		ConditionVariableBroadcast(cv);
+}
+
+static void
+ctrc_block_origin_locked(ClusterCtrcOriginEntry *origin)
+{
+	bool was_released = origin->state == CTRC_ORIGIN_RELEASE_PROVEN;
+
+	origin->state = CTRC_ORIGIN_BLOCKED;
+	if (was_released)
+		ctrc_wake_release_waiters();
+}
+
 /* Caller holds origin_lock. Release proof is
  * already canonical on block 0; this only reclaims the exact volatile inbox
  * and origin entry after every participant has acknowledged notification. */
@@ -1926,6 +1949,8 @@ ctrc_origin_release_reclaim_locked(uint64 origin_index)
 	MemSet(&ctrc_origin_ack_entries()[origin_index * nodes], 0,
 		   nodes * sizeof(ClusterCtrcLocalReleaseAckV1));
 	MemSet(origin, 0, sizeof(*origin));
+	if (certifying.touched_bitmap != 0)
+		ctrc_wake_release_waiters();
 	return true;
 }
 
@@ -2559,6 +2584,7 @@ cluster_ctrc_origin_reserve_active(const ClusterCtrcTxnKeyV1 *key,
 	uint64 index;
 	uint64 reservation_generation;
 	ClusterCtrcOriginReserveResult result;
+	bool was_released;
 
 	if (reservation == NULL)
 		return CLUSTER_CTRC_ORIGIN_RESERVE_REFUSED;
@@ -2568,8 +2594,8 @@ cluster_ctrc_origin_reserve_active(const ClusterCtrcTxnKeyV1 *key,
 
 	LWLockAcquire(&CtrcShared->origin_lock, LW_EXCLUSIVE);
 	origin = &ctrc_origin_entries()[index];
-	if (origin->state == CTRC_ORIGIN_RELEASE_PROVEN
-		&& memcmp(&origin->key, key, sizeof(*key)) != 0) {
+	was_released = origin->state == CTRC_ORIGIN_RELEASE_PROVEN;
+	if (was_released && memcmp(&origin->key, key, sizeof(*key)) != 0) {
 		LWLockRelease(&CtrcShared->origin_lock);
 		return CLUSTER_CTRC_ORIGIN_RESERVE_RETRY_RELEASED;
 	}
@@ -2585,8 +2611,11 @@ cluster_ctrc_origin_reserve_active(const ClusterCtrcTxnKeyV1 *key,
 	}
 	result = cluster_ctrc_origin_reserve_entry(origin, key, index, reservation_generation,
 											   reservation);
-	if (result == CLUSTER_CTRC_ORIGIN_RESERVE_REFUSED)
+	if (result == CLUSTER_CTRC_ORIGIN_RESERVE_REFUSED) {
 		CtrcShared->full_refusal_count++;
+		if (was_released && origin->state == CTRC_ORIGIN_BLOCKED)
+			ctrc_wake_release_waiters();
+	}
 	LWLockRelease(&CtrcShared->origin_lock);
 	return result;
 #else
@@ -2747,7 +2776,7 @@ cluster_ctrc_origin_touch_exact(const ClusterCtrcTxnKeyV1 *key,
 	LWLockAcquire(&CtrcShared->origin_lock, LW_EXCLUSIVE);
 	origin = &ctrc_origin_entries()[index];
 	if (memcmp(&origin->key, key, sizeof(*key)) != 0) {
-		origin->state = CTRC_ORIGIN_BLOCKED;
+		ctrc_block_origin_locked(origin);
 		CtrcShared->full_refusal_count++;
 		result = CLUSTER_CTRC_TOUCH_REFUSED;
 	} else
@@ -3203,8 +3232,8 @@ cluster_ctrc_origin_note_close_reply_shared(uint64 request_id, uint16 participan
 			|| candidate->close_request_id[participant_node_id] != request_id)
 			continue;
 		if (matched != NULL) {
-			matched->state = CTRC_ORIGIN_BLOCKED;
-			candidate->state = CTRC_ORIGIN_BLOCKED;
+			ctrc_block_origin_locked(matched);
+			ctrc_block_origin_locked(candidate);
 			matched = NULL;
 			break;
 		}
@@ -3245,7 +3274,7 @@ ctrc_origin_note_certificate_match_locked(uint64 index, uint64 request_id,
 	if (noted && matched->close_confirmed_bitmap == matched->touched_bitmap) {
 		noted = ctrc_origin_release_reclaim_locked(index);
 		if (!noted && matched->state == CTRC_ORIGIN_RELEASE_PROVEN)
-			matched->state = CTRC_ORIGIN_BLOCKED;
+			ctrc_block_origin_locked(matched);
 	}
 	return noted;
 }
@@ -3276,8 +3305,8 @@ cluster_ctrc_origin_note_certificate_reply_shared(uint64 request_id, uint16 part
 			|| candidate->close_request_id[participant_node_id] != request_id)
 			continue;
 		if (matched != NULL) {
-			matched->state = CTRC_ORIGIN_BLOCKED;
-			candidate->state = CTRC_ORIGIN_BLOCKED;
+			ctrc_block_origin_locked(matched);
+			ctrc_block_origin_locked(candidate);
 			matched = NULL;
 			matched_index = UINT64_MAX;
 			break;
@@ -3418,8 +3447,8 @@ cluster_ctrc_origin_note_local_certificate_batch_shared(const ClusterCtrcCloseDi
 		bool progressed = false;
 
 		if (lookup.second[i] != UINT64_MAX) {
-			ctrc_origin_entries()[lookup.first[i]].state = CTRC_ORIGIN_BLOCKED;
-			ctrc_origin_entries()[lookup.second[i]].state = CTRC_ORIGIN_BLOCKED;
+			ctrc_block_origin_locked(&ctrc_origin_entries()[lookup.first[i]]);
+			ctrc_block_origin_locked(&ctrc_origin_entries()[lookup.second[i]]);
 		} else if (lookup.first[i] != UINT64_MAX)
 			progress[i] = ctrc_origin_note_certificate_match_locked(
 							  lookup.first[i], dispatches[i].request_id, (uint16)cluster_node_id,
@@ -3475,8 +3504,8 @@ cluster_ctrc_origin_note_local_close_batch_shared(const ClusterCtrcCloseDispatch
 		if (results[i] == CTRC_SEAL_REPLY_LOCAL_RELEASE_ACK)
 			noted = ctrc_origin_ack_land_locked(dispatches[i].request_id, &acks[i], &progress[i]);
 		else if (lookup.second[i] != UINT64_MAX) {
-			ctrc_origin_entries()[lookup.first[i]].state = CTRC_ORIGIN_BLOCKED;
-			ctrc_origin_entries()[lookup.second[i]].state = CTRC_ORIGIN_BLOCKED;
+			ctrc_block_origin_locked(&ctrc_origin_entries()[lookup.first[i]]);
+			ctrc_block_origin_locked(&ctrc_origin_entries()[lookup.second[i]]);
 		} else if (lookup.first[i] != UINT64_MAX)
 			noted = ctrc_origin_note_close_match_locked(lookup.first[i], dispatches[i].request_id,
 														(uint16)cluster_node_id, results[i],
@@ -3558,7 +3587,7 @@ cluster_ctrc_origin_begin_seal_shared(const ClusterCtrcTxnKeyV1 *key)
 	LWLockAcquire(&CtrcShared->origin_lock, LW_EXCLUSIVE);
 	origin = &ctrc_origin_entries()[index];
 	if (memcmp(&origin->key, key, sizeof(*key)) != 0) {
-		origin->state = CTRC_ORIGIN_BLOCKED;
+		ctrc_block_origin_locked(origin);
 		LWLockRelease(&CtrcShared->origin_lock);
 		return false;
 	}
@@ -3739,6 +3768,74 @@ ctrc_dispatch_batch_collect(void)
 		pg_atomic_write_u64(&row->observed_at_us, now);
 	}
 }
+
+static bool
+ctrc_arm_dispatch_locked(ClusterCtrcOriginEntry *origin, uint16 node_id,
+						 bool certificate_notification, ClusterCtrcCloseDispatch *dispatch_out)
+{
+	uint64 request_id;
+
+	request_id = origin->close_request_id[node_id];
+	if (request_id == 0) {
+		if (CtrcShared->global_request_generation == 0
+			|| CtrcShared->global_request_generation == UINT64_MAX) {
+			ctrc_block_origin_locked(origin);
+			CtrcShared->full_refusal_count++;
+			return false;
+		}
+		request_id = CtrcShared->global_request_generation++;
+	}
+	if (!(certificate_notification
+			  ? cluster_ctrc_origin_arm_certificate_entry(origin, node_id, request_id)
+			  : cluster_ctrc_origin_arm_close_entry(origin, node_id, request_id))) {
+		if (certificate_notification && origin->state == CTRC_ORIGIN_BLOCKED)
+			ctrc_wake_release_waiters();
+		return false;
+	}
+	MemSet(dispatch_out, 0, sizeof(*dispatch_out));
+	dispatch_out->key = origin->key;
+	dispatch_out->participant = origin->touched[node_id];
+	dispatch_out->request_id = request_id;
+	dispatch_out->seal_generation = origin->seal_generation;
+	dispatch_out->grant_generation = origin->grant_generation;
+	dispatch_out->suboperation
+		= certificate_notification ? CTRC_SEAL_CERTIFICATE_COMMITTED : CTRC_SEAL_CLOSE_AND_CLEAN;
+	return true;
+}
+
+/* After block-0 publication, notify every frozen participant before this
+ * worker can block on a different page. Enqueue alone never reclaims a row;
+ * the ordinary dispatcher retries with the same correlation on refusal. */
+static Size
+ctrc_published_notifications(const ClusterCtrcOriginCertificateSnapshot *snapshot,
+							 ClusterCtrcCloseDispatch *out)
+{
+	ClusterCtrcOriginEntry *origin;
+	Size count = 0;
+
+	if (snapshot->ack_count == 0)
+		return 0;
+	LWLockAcquire(&CtrcShared->origin_lock, LW_EXCLUSIVE);
+	origin = &ctrc_origin_entries()[snapshot->origin_index];
+	if (origin->state == CTRC_ORIGIN_RELEASE_PROVEN
+		&& memcmp(&origin->key, &snapshot->origin.key, sizeof(origin->key)) == 0
+		&& origin->grant_generation == snapshot->origin.grant_generation
+		&& origin->seal_generation == snapshot->origin.seal_generation) {
+		for (unsigned i = 0; i < snapshot->ack_count; i++) {
+			uint16 participant = snapshot->acks[i].participant_node_id;
+
+			if ((origin->close_confirmed_bitmap & (UINT32_C(1) << participant)) != 0)
+				continue;
+			if (!ctrc_arm_dispatch_locked(origin, participant, true, &out[count])) {
+				count = 0;
+				break;
+			}
+			count++;
+		}
+	}
+	LWLockRelease(&CtrcShared->origin_lock);
+	return count;
+}
 #endif
 
 bool
@@ -3767,33 +3864,13 @@ cluster_ctrc_origin_next_close_dispatch_shared(ClusterCtrcCloseDispatch *dispatc
 		for (visited = 0; visited < CLUSTER_CTRC_MAX_PARTICIPANTS; visited++) {
 			uint16 node_id = (hint->participant_cursor + visited) % CLUSTER_CTRC_MAX_PARTICIPANTS;
 			uint32 bit = UINT32_C(1) << node_id;
-			uint64 request_id;
 
 			if ((origin->touched_bitmap & bit) == 0
 				|| (certificate_notification ? (origin->close_confirmed_bitmap & bit) != 0
 											 : (origin->ack_bitmap & bit) != 0))
 				continue;
-			request_id = origin->close_request_id[node_id];
-			if (request_id == 0) {
-				if (CtrcShared->global_request_generation == 0
-					|| CtrcShared->global_request_generation == UINT64_MAX) {
-					origin->state = CTRC_ORIGIN_BLOCKED;
-					CtrcShared->full_refusal_count++;
-					break;
-				}
-				request_id = CtrcShared->global_request_generation++;
-			}
-			if (!(certificate_notification
-					  ? cluster_ctrc_origin_arm_certificate_entry(origin, node_id, request_id)
-					  : cluster_ctrc_origin_arm_close_entry(origin, node_id, request_id)))
+			if (!ctrc_arm_dispatch_locked(origin, node_id, certificate_notification, dispatch_out))
 				break;
-			dispatch_out->key = origin->key;
-			dispatch_out->participant = origin->touched[node_id];
-			dispatch_out->request_id = request_id;
-			dispatch_out->seal_generation = origin->seal_generation;
-			dispatch_out->grant_generation = origin->grant_generation;
-			dispatch_out->suboperation = certificate_notification ? CTRC_SEAL_CERTIFICATE_COMMITTED
-																  : CTRC_SEAL_CLOSE_AND_CLEAN;
 			hint->participant_cursor = (node_id + 1) % CLUSTER_CTRC_MAX_PARTICIPANTS;
 			found = true;
 			break;
@@ -4583,22 +4660,13 @@ cluster_ctrc_cleaner_run_pass(void)
 	CtrcBatch.remaining[CTRC_SCAN_CERTIFICATE] = CtrcShared->origin_key_entries;
 	PG_TRY();
 	{
-		/* Service the terminal pipeline before admitting new seals. Each
-		 * selector walks at most one table circumference per pass; a
-		 * retained item consumes its attempt and cannot block its peers. */
-		for (unsigned i = 0;
-			 i < CTRC_CLEANER_RECEIPT_BATCH && CtrcBatch.remaining[CTRC_SCAN_RECEIPT] != 0; i++) {
-			CHECK_FOR_INTERRUPTS();
-			cluster_ctrc_stat_bump(CTRC_STAT_CLEANER_ATTEMPT);
-			if (ctrc_cleaner_clean_next_receipt())
-				ctrc_semantic_progress(false);
-		}
 		{
 			Size frozen = ctrc_participant_freeze_ack_batch_shared(CTRC_CLEANER_ACK_BATCH);
 
 			for (Size i = 0; i < frozen; i++)
 				ctrc_semantic_progress(false);
 		}
+		/* Retry outstanding notifications before unrelated physical cleanout. */
 		ctrc_dispatch_batch_collect();
 		{
 			ClusterCtrcCloseDispatch dispatches[CTRC_CLEANER_DISPATCH_BATCH];
@@ -4618,6 +4686,13 @@ cluster_ctrc_cleaner_run_pass(void)
 			cluster_gcs_ctrc_dispatch_batch(dispatches, dispatch_count);
 		}
 		for (unsigned i = 0;
+			 i < CTRC_CLEANER_RECEIPT_BATCH && CtrcBatch.remaining[CTRC_SCAN_RECEIPT] != 0; i++) {
+			CHECK_FOR_INTERRUPTS();
+			cluster_ctrc_stat_bump(CTRC_STAT_CLEANER_ATTEMPT);
+			if (ctrc_cleaner_clean_next_receipt())
+				ctrc_semantic_progress(false);
+		}
+		for (unsigned i = 0;
 			 i < CTRC_CLEANER_CERTIFICATE_BATCH && CtrcBatch.remaining[CTRC_SCAN_CERTIFICATE] != 0;
 			 i++) {
 			ClusterCtrcOriginCertificateSnapshot certificate;
@@ -4625,8 +4700,14 @@ cluster_ctrc_cleaner_run_pass(void)
 			CHECK_FOR_INTERRUPTS();
 			cluster_ctrc_stat_bump(CTRC_STAT_CLEANER_ATTEMPT);
 			if (ctrc_origin_next_certificate_snapshot_shared(&certificate)
-				&& ctrc_cleaner_publish_certificate(&certificate))
+				&& ctrc_cleaner_publish_certificate(&certificate)) {
+				ClusterCtrcCloseDispatch notices[CLUSTER_CTRC_MAX_PARTICIPANTS];
+				Size notice_count = ctrc_published_notifications(&certificate, notices);
+
 				ctrc_semantic_progress(false);
+				if (notice_count != 0)
+					cluster_gcs_ctrc_dispatch_batch(notices, notice_count);
+			}
 		}
 		for (unsigned i = 0;
 			 i < CTRC_CLEANER_SEAL_BATCH && CtrcBatch.remaining[CTRC_SCAN_OPEN] != 0; i++) {
@@ -5121,6 +5202,40 @@ ctrc_receipt_prepare_locators_valid_locked(const ClusterCtrcTxnKeyV1 *key,
 	}
 	return true;
 }
+
+/* A fenced retry may retrieve an already accepted exact receipt, but it
+ * cannot open a participant or allocate another row. The caller has checked
+ * the original chain under participant -> receipt locks. */
+static ClusterCtrcPrepareResult
+ctrc_receipt_prepare_existing_locked(ClusterCtrcParticipantEntry *participant,
+									 uint64 participant_index, const ClusterCtrcTxnKeyV1 *key,
+									 const ClusterCtrcParticipantIdentity *identity,
+									 uint32 grant_generation,
+									 const ClusterCtrcPublicationIdV1 *publication,
+									 const ClusterCtrcTargetV1 *target, uint64 *receipt_index)
+{
+	uint64 cursor;
+
+	if (participant->state != CTRC_PARTICIPANT_OPEN
+		|| participant->grant_generation != grant_generation
+		|| memcmp(&participant->key, key, sizeof(*key)) != 0
+		|| memcmp(&participant->identity, identity, sizeof(*identity)) != 0
+		|| !ctrc_publication_prepare_valid(participant, publication, target))
+		return CLUSTER_CTRC_PREPARE_REFUSED;
+	for (cursor = ctrc_participant_receipt_heads()[participant_index]; cursor != 0;
+		 cursor = ctrc_receipt_links()[cursor - 1].next_plus_one) {
+		const ClusterCtrcReceipt *receipt = &ctrc_receipt_entries()[cursor - 1];
+
+		if (ctrc_receipt_publication_matches(receipt, key, publication)
+			&& memcmp(&receipt->target, target, sizeof(*target)) == 0
+			&& receipt->publication.journal_sequence != 0 && receipt->publication.key_sequence != 0
+			&& receipt->publication.journal_slot_generation != 0) {
+			*receipt_index = cursor - 1;
+			return CLUSTER_CTRC_PREPARE_DUPLICATE;
+		}
+	}
+	return CLUSTER_CTRC_PREPARE_REFUSED;
+}
 #endif
 
 static ClusterCtrcPrepareResult
@@ -5132,22 +5247,26 @@ ctrc_receipt_prepare_refused(bool invalid_namespace)
 	return CLUSTER_CTRC_PREPARE_REFUSED;
 }
 
-ClusterCtrcPrepareResult
-cluster_ctrc_receipt_prepare_shared(const ClusterCtrcTxnKeyV1 *key,
-									const ClusterCtrcParticipantIdentity *identity,
-									uint32 grant_generation,
-									const ClusterCtrcPublicationIdV1 *publication,
-									const ClusterCtrcTargetV1 *target,
-									ClusterCtrcReceiptHandle *handle)
-{
 #ifndef CLUSTER_CTRC_UNIT_TEST
+static ClusterCtrcPrepareResult
+ctrc_receipt_prepare_shared_internal(const ClusterCtrcTxnKeyV1 *key,
+									 const ClusterCtrcParticipantIdentity *identity,
+									 uint32 grant_generation,
+									 const ClusterCtrcPublicationIdV1 *publication,
+									 const ClusterCtrcTargetV1 *target,
+									 ClusterCtrcReceiptHandle *handle,
+									 const ClusterKoPeerAdmissionV3 *continuation)
+{
 	ClusterCtrcParticipantEntry *participant;
 	ClusterCtrcReceipt *receipts;
 	ClusterCtrcPrepareResult result;
 	uint64 participant_index;
 	uint64 receipt_index = UINT64_MAX;
-	uint64 journal_sequence;
-#endif
+	uint64 journal_sequence = 0;
+	ClusterKoPeerAdmissionV3 admission;
+	RelFileLocator locator;
+	bool check_object;
+	bool sampled = false;
 
 	if (handle != NULL)
 		MemSet(handle, 0, sizeof(*handle));
@@ -5156,12 +5275,24 @@ cluster_ctrc_receipt_prepare_shared(const ClusterCtrcTxnKeyV1 *key,
 	if (target != NULL
 		&& !ctrc_relation_namespace_valid(target->spc_oid, target->db_oid, target->rel_number))
 		return ctrc_receipt_prepare_refused(true);
-#ifndef CLUSTER_CTRC_UNIT_TEST
 	if (handle == NULL || identity == NULL || publication == NULL || target == NULL
 		|| cluster_node_id < 0 || identity->node_id != (uint16)cluster_node_id
 		|| !cluster_ctrc_shmem_ready()
-		|| !ctrc_participant_index(key, identity->node_id, &participant_index)
-		|| !ctrc_allocate_journal_sequence(&journal_sequence))
+		|| !ctrc_participant_index(key, identity->node_id, &participant_index))
+		return ctrc_receipt_prepare_refused(false);
+	locator = (RelFileLocator){ target->spc_oid, target->db_oid, target->rel_number };
+	check_object = cluster_shared_config && cluster_interconnect_tier == CLUSTER_IC_TIER_1
+				   && cluster_smgr_which_for(locator, InvalidBackendId) == 1;
+	if (check_object) {
+		if (continuation != NULL) {
+			admission = *continuation;
+			sampled = true;
+		} else
+			sampled = cluster_ko_peer_admission_begin_v3(locator, &admission);
+	}
+	/* No object lock may be acquired under the original CTRC locks. A
+	 * refused sample only looks for an exact already accepted duplicate. */
+	if ((!check_object || sampled) && !ctrc_allocate_journal_sequence(&journal_sequence))
 		return ctrc_receipt_prepare_refused(false);
 
 	participant = &ctrc_participant_entries()[participant_index];
@@ -5172,6 +5303,17 @@ cluster_ctrc_receipt_prepare_shared(const ClusterCtrcTxnKeyV1 *key,
 		|| !ctrc_receipt_prepare_locators_valid_locked(key, publication)) {
 		participant->state = CTRC_PARTICIPANT_BLOCKED;
 		result = CLUSTER_CTRC_PREPARE_REFUSED;
+	} else if (check_object
+			   && (!sampled
+				   || (continuation != NULL
+						   ? admission.extension_serial != 0
+								 || !cluster_ko_peer_read_current_v3(
+									 &admission, locator, (ForkNumber)target->fork_number,
+									 target->block_number)
+						   : !cluster_ko_peer_admission_current_v3(&admission, locator)))) {
+		result = ctrc_receipt_prepare_existing_locked(participant, participant_index, key, identity,
+													  grant_generation, publication, target,
+													  &receipt_index);
 	} else {
 		result = cluster_ctrc_receipt_prepare_table_locked(
 			participant, key, identity, grant_generation, publication, target, receipts,
@@ -5204,12 +5346,30 @@ cluster_ctrc_receipt_prepare_shared(const ClusterCtrcTxnKeyV1 *key,
 	else if (result == CLUSTER_CTRC_PREPARE_REFUSED)
 		return ctrc_receipt_prepare_refused(false);
 	return result;
+}
+#endif
+
+ClusterCtrcPrepareResult
+cluster_ctrc_receipt_prepare_shared(const ClusterCtrcTxnKeyV1 *key,
+									const ClusterCtrcParticipantIdentity *identity,
+									uint32 grant_generation,
+									const ClusterCtrcPublicationIdV1 *publication,
+									const ClusterCtrcTargetV1 *target,
+									ClusterCtrcReceiptHandle *handle)
+{
+#ifndef CLUSTER_CTRC_UNIT_TEST
+	return ctrc_receipt_prepare_shared_internal(key, identity, grant_generation, publication,
+												target, handle, NULL);
 #else
+	if (handle != NULL)
+		MemSet(handle, 0, sizeof(*handle));
+	if (target != NULL
+		&& !ctrc_relation_namespace_valid(target->spc_oid, target->db_oid, target->rel_number))
+		return ctrc_receipt_prepare_refused(true);
 	(void)key;
 	(void)identity;
 	(void)grant_generation;
 	(void)publication;
-	(void)target;
 	return ctrc_receipt_prepare_refused(false);
 #endif
 }
@@ -7788,6 +7948,10 @@ ctrc_cleaner_cancel_successor_receipts(ClusterCtrcReceiptHandle *handles, const 
 			(void)cluster_ctrc_receipt_cancel_shared(&handles[i]);
 }
 
+/* A private call site, not an admission API for arbitrary publishers. */
+static bool ctrc_cleaner_successor_admission(const ClusterCtrcReceipt *predecessor,
+											 ClusterKoPeerAdmissionV3 *sample);
+
 static bool
 ctrc_cleaner_prepare_current_mx_successor(
 	const ClusterCtrcReceipt *predecessor, const CtrcCleanerCurrentMxCapture *capture,
@@ -7808,12 +7972,22 @@ ctrc_cleaner_prepare_current_mx_successor(
 	uint16 prepared_count = 0;
 	uint16 i;
 	int successor_origin;
+	ClusterKoPeerAdmissionV3 admission;
+	bool check_object;
 
 	if (predecessor == NULL || capture == NULL || members == NULL || proofs == NULL
 		|| proof_capability_generations == NULL || plan == NULL || planned_header == NULL
 		|| successor_target == NULL || transfer == NULL
 		|| plan->kind != CTRC_CURRENT_MX_REWRITE_SUCCESSOR || plan->survivor_count == 0
-		|| plan->survivor_count > nmembers
+		|| plan->survivor_count > nmembers)
+		return false;
+	check_object = cluster_shared_config && cluster_interconnect_tier == CLUSTER_IC_TIER_1
+				   && cluster_smgr_which_for((RelFileLocator){ predecessor->target.spc_oid,
+															   predecessor->target.db_oid,
+															   predecessor->target.rel_number },
+											 InvalidBackendId)
+						  == 1;
+	if ((check_object && !ctrc_cleaner_successor_admission(predecessor, &admission))
 		|| !ctrc_allocate_journal_sequence(&successor_operation_id))
 		return false;
 	MemSet(handles, 0, sizeof(handles));
@@ -7916,8 +8090,9 @@ ctrc_cleaner_prepare_current_mx_successor(
 		publication.reference_kind = CTRC_REF_RECOMPOSED_SURVIVOR;
 		publication.target_kind = CTRC_TARGET_PAGE_PENDING_OFFNUM;
 		publication.grant_generation = grant;
-		prepare_result = cluster_ctrc_receipt_prepare_shared(
-			&key, &participant, grant, &publication, &pending_target, &handles[prepared_count]);
+		prepare_result = ctrc_receipt_prepare_shared_internal(
+			&key, &participant, grant, &publication, &pending_target, &handles[prepared_count],
+			check_object ? &admission : NULL);
 		if (prepare_result != CLUSTER_CTRC_PREPARE_READY
 			&& prepare_result != CLUSTER_CTRC_PREPARE_DUPLICATE)
 			goto successor_failed;
@@ -8036,7 +8211,7 @@ ctrc_cleaner_clean_current_mx_receipt(const ClusterCtrcParticipantEntry *partici
 	}
 
 	cluster_ctrc_cleaner_reason_set(CTRC_CLEANER_REASON_RESOURCE_X);
-	if (!ClusterLockBufferExclusiveRetryAware(buffer)) {
+	if (!ClusterLockBufferForCleanout(buffer, true)) {
 		ReleaseBuffer(buffer);
 		cluster_semantic_activation_leave(&admission);
 		return false;
@@ -8084,7 +8259,7 @@ ctrc_cleaner_clean_current_mx_receipt(const ClusterCtrcParticipantEntry *partici
 			goto current_mx_retain_unlocked;
 		}
 		cluster_ctrc_cleaner_reason_set(CTRC_CLEANER_REASON_RESOURCE_X);
-		if (!ClusterLockBufferExclusiveRetryAware(buffer)) {
+		if (!ClusterLockBufferForCleanout(buffer, true)) {
 			ReleaseBuffer(buffer);
 			cluster_semantic_activation_leave(&admission);
 			return false;
@@ -8184,7 +8359,8 @@ ctrc_cleaner_clean_current_mx_receipt(const ClusterCtrcParticipantEntry *partici
 	}
 
 	cluster_ctrc_cleaner_reason_set(CTRC_CLEANER_REASON_RESOURCE_X);
-	if (!ClusterLockBufferExclusiveRetryAware(buffer)) {
+	/* The successor receipt may already be APPLIED. */
+	if (!ClusterLockBufferForCleanout(buffer, false)) {
 		ReleaseBuffer(buffer);
 		cluster_semantic_activation_leave(&admission);
 		return false;
@@ -8434,7 +8610,7 @@ ctrc_cleaner_clean_itl_receipt(const ClusterCtrcParticipantEntry *participant,
 	/* First Resource-X round captures page dependencies, then releases every
 	 * page lock before sampling foreign durability. */
 	cluster_ctrc_cleaner_reason_set(CTRC_CLEANER_REASON_RESOURCE_X);
-	if (!ClusterLockBufferExclusiveRetryAware(buffer)) {
+	if (!ClusterLockBufferForCleanout(buffer, true)) {
 		ReleaseBuffer(buffer);
 		cluster_semantic_activation_leave(&admission);
 		return false;
@@ -8518,7 +8694,7 @@ ctrc_cleaner_clean_itl_receipt(const ClusterCtrcParticipantEntry *participant,
 	/* Reacquire a fresh exact Resource-X/current page and require the
 	 * dependency vector to be unchanged before the WAL-protected rewrite. */
 	cluster_ctrc_cleaner_reason_set(CTRC_CLEANER_REASON_RESOURCE_X);
-	if (!ClusterLockBufferExclusiveRetryAware(buffer)) {
+	if (!ClusterLockBufferForCleanout(buffer, true)) {
 		ReleaseBuffer(buffer);
 		cluster_semantic_activation_leave(&admission);
 		return false;
@@ -8651,6 +8827,210 @@ itl_retain_locked:
 	return false;
 }
 
+/* Bound by the original receipt selector; never a caller-supplied role
+ * bypass or a second shared work queue. */
+typedef struct CtrcCleanerReadScope {
+	bool active;
+	uint64 serial;
+	int32 pid;
+	uint32 worker;
+	uint64 participant_index;
+	uint64 receipt_index;
+	ClusterCtrcParticipantEntry participant;
+	ClusterCtrcReceipt receipt;
+} CtrcCleanerReadScope;
+
+static CtrcCleanerReadScope CtrcReadScope;
+static uint64 CtrcReadSerial;
+
+static bool
+ctrc_cleaner_read_scope_owner(void)
+{
+	return MyProcPid > 0 && MyBackendType == B_UNDO_CLEANER && CtrcWorkerId >= 0
+		   && CtrcWorkerId < CLUSTER_CTRC_CLEANER_WORKERS
+		   && ClusterUndoCleanerWorkerIdForType(MyAuxProcType) == CtrcWorkerId;
+}
+
+/* Original participant -> receipt lock order, never under a buffer lock. */
+static bool
+ctrc_cleaner_read_scope_exact(const ClusterCtrcParticipantEntry *participant,
+							  const ClusterCtrcReceipt *receipt, uint64 participant_index,
+							  uint64 receipt_index)
+{
+	uint64 expected_index;
+	uint32 mask;
+	bool exact;
+
+	if (!ctrc_cleaner_read_scope_owner() || participant == NULL || receipt == NULL
+		|| !cluster_ctrc_shmem_ready() || !ctrc_txn_key_valid(&receipt->key)
+		|| !ctrc_cleaner_owns_key(&receipt->key)
+		|| !ctrc_participant_identity_valid(&receipt->key, &participant->identity)
+		|| participant->identity.node_id != cluster_node_id
+		|| participant->state != CTRC_PARTICIPANT_CLOSED_DRAINING
+		|| participant->seal_generation == 0 || participant->applied_count == 0
+		|| receipt->state != CTRC_RECEIPT_APPLIED
+		|| receipt->publication.grant_generation != participant->grant_generation
+		|| receipt->publication.journal_slot_generation == 0
+		|| memcmp(&receipt->key, &participant->key, sizeof(receipt->key)) != 0
+		|| receipt->target.fork_number < 0 || receipt->target.fork_number > MAX_FORKNUM
+		|| (receipt->publication.reference_kind == CTRC_REF_HEAP_ITL_UBA
+				? !ctrc_target_exact_itl_valid(&receipt->key, &receipt->target)
+				: !ctrc_target_exact_tid_valid(&receipt->publication, &receipt->target))
+		|| !ctrc_participant_index(&receipt->key, participant->identity.node_id, &expected_index)
+		|| expected_index != participant_index || receipt_index >= CtrcShared->receipt_entries)
+		return false;
+	mask = ctrc_participant_lock_mask(participant_index);
+	ctrc_participant_locks_acquire(mask);
+	LWLockAcquire(&CtrcShared->receipt_lock, LW_SHARED);
+	exact
+		= memcmp(&ctrc_participant_entries()[participant_index], participant, sizeof(*participant))
+			  == 0
+		  && memcmp(&ctrc_receipt_entries()[receipt_index], receipt, sizeof(*receipt)) == 0
+		  && ctrc_receipt_probe_states()[receipt_index] == CTRC_RECEIPT_PROBE_OCCUPIED
+		  && ctrc_receipt_links()[receipt_index].participant_plus_one == participant_index + 1
+		  && ctrc_receipt_links()[receipt_index].journal_generation
+				 == receipt->publication.journal_slot_generation;
+	LWLockRelease(&CtrcShared->receipt_lock);
+	ctrc_participant_locks_release(mask);
+	return exact;
+}
+
+static ClusterCtrcCleanerReadScopeV3
+ctrc_cleaner_read_scope_identity(void)
+{
+	ClusterCtrcCleanerReadScopeV3 proof = { 0 };
+
+	proof.serial = CtrcReadScope.serial;
+	proof.pid = CtrcReadScope.pid;
+	proof.worker = CtrcReadScope.worker;
+	proof.system_identifier = CtrcReadScope.receipt.key.system_identifier;
+	proof.formation_epoch = CtrcReadScope.participant.identity.formation_epoch;
+	proof.boot_incarnation = CtrcReadScope.participant.identity.boot_incarnation;
+	return proof;
+}
+
+static bool
+ctrc_cleaner_read_scope_target(RelFileLocator locator, ForkNumber fork, BlockNumber block)
+{
+	const ClusterCtrcTargetV1 *target = &CtrcReadScope.receipt.target;
+
+	return CtrcReadScope.active && ctrc_cleaner_read_scope_owner() && CtrcReadScope.pid == MyProcPid
+		   && CtrcReadScope.worker == (unsigned)CtrcWorkerId && locator.spcOid == target->spc_oid
+		   && locator.dbOid == target->db_oid && locator.relNumber == target->rel_number
+		   && ((fork == target->fork_number && block == target->block_number)
+			   || (fork == SPACE_FORKNUM && block == 0));
+}
+
+/* Only the original validated current-MX successor producer can use this
+ * sample. It is bound to the entire selected APPLIED receipt and the finite
+ * registered attempt, not merely the cleaner role or a reference-kind bit.
+ * Original member/TT proof, PREPARE/APPLY, descriptor flush and final page
+ * recheck remain mandatory. No object/CTRC lock crosses the sample. */
+static bool
+ctrc_cleaner_successor_admission(const ClusterCtrcReceipt *predecessor,
+								 ClusterKoPeerAdmissionV3 *sample)
+{
+	RelFileLocator locator;
+
+	if (predecessor == NULL || !CtrcReadScope.active
+		|| memcmp(predecessor, &CtrcReadScope.receipt, sizeof(*predecessor)) != 0
+		|| predecessor->target.kind != CTRC_TARGET_EXACT_TID
+		|| predecessor->state != CTRC_RECEIPT_APPLIED)
+		return false;
+	locator = (RelFileLocator){ predecessor->target.spc_oid, predecessor->target.db_oid,
+								predecessor->target.rel_number };
+	if (!ctrc_cleaner_read_scope_target(locator, (ForkNumber)predecessor->target.fork_number,
+										predecessor->target.block_number)
+		|| !cluster_ko_peer_read_begin_v3(locator, (ForkNumber)predecessor->target.fork_number,
+										  predecessor->target.block_number, sample)
+		|| sample->extension_serial != 0)
+		return false;
+	return true;
+}
+
+static bool
+ctrc_cleaner_read_scope_begin(const ClusterCtrcParticipantEntry *participant,
+							  const ClusterCtrcReceipt *receipt, uint64 participant_index,
+							  uint64 receipt_index, volatile uint64 *serial)
+{
+	ClusterCtrcCleanerReadScopeV3 proof;
+	RelFileLocator locator;
+
+	if (serial == NULL || CtrcReadScope.active || CtrcReadSerial == UINT64_MAX
+		|| !ctrc_cleaner_read_scope_exact(participant, receipt, participant_index, receipt_index))
+		return false;
+	CtrcReadScope.participant = *participant;
+	CtrcReadScope.receipt = *receipt;
+	CtrcReadScope.participant_index = participant_index;
+	CtrcReadScope.receipt_index = receipt_index;
+	CtrcReadScope.pid = MyProcPid;
+	CtrcReadScope.worker = CtrcWorkerId;
+	CtrcReadScope.serial = ++CtrcReadSerial;
+	CtrcReadScope.active = true;
+	*serial = CtrcReadScope.serial;
+	proof = ctrc_cleaner_read_scope_identity();
+	locator = (RelFileLocator){ receipt->target.spc_oid, receipt->target.db_oid,
+								receipt->target.rel_number };
+	/* Keep the finite attempt visible even if a concurrent original abort
+	 * cleanout discharges its receipt. No CTRC lock crosses this call. */
+	if (!cluster_ko_cleaner_enter_v3(locator, &proof)) {
+		CtrcReadScope.active = false;
+		*serial = 0;
+		return false;
+	}
+	return true;
+}
+
+static bool
+ctrc_cleaner_read_scope_end(uint64 serial)
+{
+	ClusterCtrcCleanerReadScopeV3 proof;
+	RelFileLocator locator;
+
+	if (!CtrcReadScope.active || serial == 0 || serial != CtrcReadScope.serial
+		|| CtrcReadScope.pid != MyProcPid)
+		return false;
+	proof = ctrc_cleaner_read_scope_identity();
+	locator = (RelFileLocator){ CtrcReadScope.receipt.target.spc_oid,
+								CtrcReadScope.receipt.target.db_oid,
+								CtrcReadScope.receipt.target.rel_number };
+	CtrcReadScope.active = false;
+	cluster_ko_cleaner_leave_v3(locator, &proof);
+	return true;
+}
+
+bool
+cluster_ctrc_cleaner_read_scope_snapshot_v3(RelFileLocator locator, ForkNumber fork,
+											BlockNumber block, ClusterCtrcCleanerReadScopeV3 *out)
+{
+	if (out != NULL)
+		MemSet(out, 0, sizeof(*out));
+	/* This is the selected finite attempt, not a second APPLIED claim. The
+	 * original physical consumer still rechecks target/receipt at discharge.
+	 * Concurrent cleanout cannot strand this registered attempt behind the
+	 * very fence whose READY must wait for its finally exit. */
+	if (out == NULL || !ctrc_cleaner_read_scope_target(locator, fork, block))
+		return false;
+	*out = ctrc_cleaner_read_scope_identity();
+	return true;
+}
+
+bool
+cluster_ctrc_cleaner_read_scope_current_v3(const ClusterCtrcCleanerReadScopeV3 *scope,
+										   RelFileLocator locator, ForkNumber fork,
+										   BlockNumber block)
+{
+	/* No shared-table read or lock here. The original attempt stays registered
+	 * with the drain owner until finally, independently of concurrent receipt
+	 * discharge. This is finite read admission, not page/current authority. */
+	return scope != NULL && ctrc_cleaner_read_scope_target(locator, fork, block)
+		   && scope->serial == CtrcReadScope.serial && scope->pid == CtrcReadScope.pid
+		   && scope->worker == CtrcReadScope.worker
+		   && scope->system_identifier == CtrcReadScope.receipt.key.system_identifier
+		   && scope->formation_epoch == CtrcReadScope.participant.identity.formation_epoch
+		   && scope->boot_incarnation == CtrcReadScope.participant.identity.boot_incarnation;
+}
+
 static bool
 ctrc_cleaner_clean_next_receipt(void)
 {
@@ -8658,17 +9038,29 @@ ctrc_cleaner_clean_next_receipt(void)
 	ClusterCtrcReceipt receipt;
 	uint64 participant_index;
 	uint64 receipt_index;
-	bool cleaned;
+	volatile uint64 serial = 0;
+	bool cleaned = false;
 
 	if (!ctrc_cleaner_next_applied_receipt(&participant, &receipt, &participant_index,
 										   &receipt_index))
 		return false;
-	if (receipt.publication.reference_kind == CTRC_REF_HEAP_ITL_UBA)
-		cleaned = ctrc_cleaner_clean_itl_receipt(&participant, &receipt, participant_index,
-												 receipt_index);
-	else
-		cleaned = ctrc_cleaner_clean_current_mx_receipt(&participant, &receipt, participant_index,
-														receipt_index);
+	PG_TRY();
+	{
+		if (ctrc_cleaner_read_scope_begin(&participant, &receipt, participant_index, receipt_index,
+										  &serial)) {
+			if (receipt.publication.reference_kind == CTRC_REF_HEAP_ITL_UBA)
+				cleaned = ctrc_cleaner_clean_itl_receipt(&participant, &receipt, participant_index,
+														 receipt_index);
+			else
+				cleaned = ctrc_cleaner_clean_current_mx_receipt(&participant, &receipt,
+																participant_index, receipt_index);
+		}
+	}
+	PG_FINALLY();
+	{
+		(void)ctrc_cleaner_read_scope_end(serial);
+	}
+	PG_END_TRY();
 	if (cleaned)
 		cluster_ctrc_cleaner_reason_set(CTRC_CLEANER_REASON_NONE);
 	return cleaned;

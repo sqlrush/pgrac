@@ -71,6 +71,7 @@
 #include "cluster/cluster_tt_local.h"
 #include "cluster/cluster_tt_slot.h"
 #include "cluster/cluster_tt_status.h"
+#include "cluster/cluster_tx_identity_trace.h"
 #include "cluster/cluster_tx_resolve.h"
 #include "cluster/cluster_uba.h"
 #include "cluster/cluster_undo_authority.h" /* dead-owner serve authority (D4-4) */
@@ -1026,86 +1027,97 @@ cluster_runtime_visibility_current_owner_lookup_internal(
 											 CLUSTER_SEMANTIC_TARGET_SIDE, &admission)
 			   != CLUSTER_SEMANTIC_ADMISSION_OK)
 		return false;
-	if (cluster_tt_local_get_published_binding(xid, &local_binding)) {
-		if (!cluster_runtime_visibility_current_owner_from_local_binding(xid, &local_binding,
-																		 &owner))
-			goto done;
-		expected_binding = &local_binding;
-	} else if (!cluster_tt_slot_current_owner_by_xid(cluster_node_id, xid, &owner)
-			   || !cluster_runtime_visibility_current_owner_shape_valid(xid, &owner))
-		goto done;
-	logical.owner_instance = (uint8)((uint32)cluster_node_id + 1);
-	logical.segment_id = owner.segment_id;
-	if (!cluster_runtime_visibility_resolve_root_admitted(
-			CLUSTER_TX_RESOLVE_VISIBILITY, &admission, CLUSTER_UNDO_PATH_RUNTIME_SHARED,
-			logical.owner_instance, logical.segment_id, &root)
-		|| !cluster_runtime_visibility_admission_current(CLUSTER_TX_RESOLVE_VISIBILITY, &admission))
-		goto done;
-
-	cluster_runtime_visibility_ensure_exit_hooks();
-	PG_ENSURE_ERROR_CLEANUP(cluster_runtime_visibility_candidate_cleanup,
-							PointerGetDatum(&cleanup));
+	/* The borrowed guard must unwind before this caller-owned admission. */
+	PG_TRY();
 	{
-		if (cluster_runtime_visibility_candidate_acquire(&logical, &admission, &guard, &cleanup,
-														 &current_result)
-			== CLUSTER_UNDO_BLOCK0_CURRENT_HELD)
-			sampled = cluster_runtime_visibility_current_owner_sample_held_internal(
-				xid, &owner, expected_binding, &admission, &guard, &root, key_out, result_out,
-				&ctrc_physical_active);
-		if (sampled && ctrc_required && !ctrc_physical_active)
-			sampled = false;
-		if (sampled && ctrc_required && result_out->status == CLUSTER_TT_STATUS_IN_PROGRESS) {
-			ClusterCtrcTouchResult touch_result;
+		if (cluster_tt_local_get_published_binding(xid, &local_binding)) {
+			if (!cluster_runtime_visibility_current_owner_from_local_binding(xid, &local_binding,
+																			 &owner))
+				goto done;
+			expected_binding = &local_binding;
+		} else if (!cluster_tt_slot_current_owner_by_xid(cluster_node_id, xid, &owner)
+				   || !cluster_runtime_visibility_current_owner_shape_valid(xid, &owner))
+			goto done;
+		logical.owner_instance = (uint8)((uint32)cluster_node_id + 1);
+		logical.segment_id = owner.segment_id;
+		if (!cluster_runtime_visibility_resolve_root_admitted(
+				CLUSTER_TX_RESOLVE_VISIBILITY, &admission, CLUSTER_UNDO_PATH_RUNTIME_SHARED,
+				logical.owner_instance, logical.segment_id, &root)
+			|| !cluster_runtime_visibility_admission_current(CLUSTER_TX_RESOLVE_VISIBILITY,
+															 &admission))
+			goto done;
 
-			if (admission.record_generation > UINT32_MAX
-				|| cluster_undo_block0_current_sample_generation(&guard, &root, &ctrc_generation)
-					   != CLUSTER_UNDO_BLOCK0_OK
-				|| !cluster_runtime_visibility_ctrc_key_fill(&owner, &ctrc_generation, &root,
-															 &admission, &ctrc_key))
-				sampled = false;
-			else {
-				participant.node_id = (uint16)cluster_node_id;
-				participant.capability_record_generation = (uint32)admission.record_generation;
-				participant.boot_incarnation = ctrc_key.origin_boot_incarnation;
-				participant.formation_epoch = admission.formation_epoch;
-				participant.admission_record_generation = admission.record_generation;
-				touch_result = cluster_ctrc_origin_touch_exact(&ctrc_key, &participant,
-															   CTRC_PROOF_ACTIVE, &grant);
-				sampled = touch_result == CLUSTER_CTRC_TOUCH_RECORDED
-						  || touch_result == CLUSTER_CTRC_TOUCH_DUPLICATE;
-				if (sampled
-					&& (grant == 0
-						|| cluster_undo_block0_current_sample_generation(&guard, &root,
-																		 &final_generation)
-							   != CLUSTER_UNDO_BLOCK0_OK
-						|| !final_generation.known
-						|| final_generation.value != ctrc_generation.value
-						|| !cluster_runtime_visibility_resolve_root_admitted(
-							CLUSTER_TX_RESOLVE_VISIBILITY, &admission,
-							CLUSTER_UNDO_PATH_RUNTIME_SHARED, (uint32)cluster_node_id + 1,
-							owner.segment_id, &final_root)
-						|| !cluster_runtime_visibility_candidate_root_matches(&root, &final_root)
-						|| !cluster_runtime_visibility_admission_current(
-							CLUSTER_TX_RESOLVE_VISIBILITY, &admission)
-						|| cluster_qvotec_get_self_incarnation()
-							   != ctrc_key.origin_boot_incarnation))
-					sampled = false;
-			}
-		}
-		if (cleanup.active) {
-			if (cluster_runtime_visibility_candidate_release(&guard, &current_result)
-				!= CLUSTER_UNDO_BLOCK0_CURRENT_RELEASED) {
-				cluster_undo_block0_current_cancel(&guard);
-				sampled = false;
-			}
-			cleanup.active = false;
-		}
-	}
-	PG_END_ENSURE_ERROR_CLEANUP(cluster_runtime_visibility_candidate_cleanup,
+		cluster_runtime_visibility_ensure_exit_hooks();
+		PG_ENSURE_ERROR_CLEANUP(cluster_runtime_visibility_candidate_cleanup,
 								PointerGetDatum(&cleanup));
+		{
+			if (cluster_runtime_visibility_candidate_acquire(&logical, &admission, &guard, &cleanup,
+															 &current_result)
+				== CLUSTER_UNDO_BLOCK0_CURRENT_HELD)
+				sampled = cluster_runtime_visibility_current_owner_sample_held_internal(
+					xid, &owner, expected_binding, &admission, &guard, &root, key_out, result_out,
+					&ctrc_physical_active);
+			if (sampled && ctrc_required && !ctrc_physical_active)
+				sampled = false;
+			if (sampled && ctrc_required && result_out->status == CLUSTER_TT_STATUS_IN_PROGRESS) {
+				ClusterCtrcTouchResult touch_result;
 
-done:
-	cluster_semantic_activation_leave(&admission);
+				if (admission.record_generation > UINT32_MAX
+					|| cluster_undo_block0_current_sample_generation(&guard, &root,
+																	 &ctrc_generation)
+						   != CLUSTER_UNDO_BLOCK0_OK
+					|| !cluster_runtime_visibility_ctrc_key_fill(&owner, &ctrc_generation, &root,
+																 &admission, &ctrc_key))
+					sampled = false;
+				else {
+					participant.node_id = (uint16)cluster_node_id;
+					participant.capability_record_generation = (uint32)admission.record_generation;
+					participant.boot_incarnation = ctrc_key.origin_boot_incarnation;
+					participant.formation_epoch = admission.formation_epoch;
+					participant.admission_record_generation = admission.record_generation;
+					touch_result = cluster_ctrc_origin_touch_exact(&ctrc_key, &participant,
+																   CTRC_PROOF_ACTIVE, &grant);
+					sampled = touch_result == CLUSTER_CTRC_TOUCH_RECORDED
+							  || touch_result == CLUSTER_CTRC_TOUCH_DUPLICATE;
+					if (sampled
+						&& (grant == 0
+							|| cluster_undo_block0_current_sample_generation(&guard, &root,
+																			 &final_generation)
+								   != CLUSTER_UNDO_BLOCK0_OK
+							|| !final_generation.known
+							|| final_generation.value != ctrc_generation.value
+							|| !cluster_runtime_visibility_resolve_root_admitted(
+								CLUSTER_TX_RESOLVE_VISIBILITY, &admission,
+								CLUSTER_UNDO_PATH_RUNTIME_SHARED, (uint32)cluster_node_id + 1,
+								owner.segment_id, &final_root)
+							|| !cluster_runtime_visibility_candidate_root_matches(&root,
+																				  &final_root)
+							|| !cluster_runtime_visibility_admission_current(
+								CLUSTER_TX_RESOLVE_VISIBILITY, &admission)
+							|| cluster_qvotec_get_self_incarnation()
+								   != ctrc_key.origin_boot_incarnation))
+						sampled = false;
+				}
+			}
+			if (cleanup.active) {
+				if (cluster_runtime_visibility_candidate_release(&guard, &current_result)
+					!= CLUSTER_UNDO_BLOCK0_CURRENT_RELEASED) {
+					cluster_undo_block0_current_cancel(&guard);
+					sampled = false;
+				}
+				cleanup.active = false;
+			}
+		}
+		PG_END_ENSURE_ERROR_CLEANUP(cluster_runtime_visibility_candidate_cleanup,
+									PointerGetDatum(&cleanup));
+
+	done:;
+	}
+	PG_FINALLY();
+	{
+		cluster_semantic_activation_leave(&admission);
+	}
+	PG_END_TRY();
 	if (!sampled) {
 		memset(key_out, 0, sizeof(*key_out));
 		memset(result_out, 0, sizeof(*result_out));
@@ -1224,55 +1236,64 @@ cluster_runtime_visibility_local_terminal_lookup_exact(TransactionId xid,
 
 	if (cluster_semantic_activation_enter(CLUSTER_SEMANTIC_FEATURE_R4_SYNC_CR_V1,
 										  CLUSTER_SEMANTIC_TARGET_SIDE, &admission)
-			!= CLUSTER_SEMANTIC_ADMISSION_OK
-		|| admission.formation_epoch != epoch)
-		goto done;
-	logical.owner_instance = (uint8)((uint32)cluster_node_id + 1);
-	logical.segment_id = segment_id;
-	if (!cluster_runtime_visibility_resolve_root_admitted(
-			CLUSTER_TX_RESOLVE_VISIBILITY, &admission, CLUSTER_UNDO_PATH_RUNTIME_SHARED,
-			logical.owner_instance, logical.segment_id, &root)
-		|| !cluster_runtime_visibility_admission_current(CLUSTER_TX_RESOLVE_VISIBILITY, &admission))
-		goto done;
-
-	cluster_runtime_visibility_ensure_exit_hooks();
-	PG_ENSURE_ERROR_CLEANUP(cluster_runtime_visibility_candidate_cleanup,
-							PointerGetDatum(&cleanup));
+		!= CLUSTER_SEMANTIC_ADMISSION_OK)
+		return false;
+	/* The borrowed guard must unwind before this caller-owned admission. */
+	PG_TRY();
 	{
-		if (cluster_runtime_visibility_candidate_acquire(&logical, &admission, &guard, &cleanup,
-														 &current_result)
-			== CLUSTER_UNDO_BLOCK0_CURRENT_HELD)
-			sampled = cluster_runtime_visibility_physical_locator_sample_held(
-				&locator, &admission, &guard, &root, key_out, result_out, &physical_active,
-				&precommit_retry);
-		if (sampled
-			&& (physical_active
-				|| (result_out->status != CLUSTER_TT_STATUS_COMMITTED
-					&& result_out->status != CLUSTER_TT_STATUS_ABORTED)))
-			sampled = false;
-		if (cleanup.active) {
-			if (cluster_runtime_visibility_candidate_release(&guard, &current_result)
-				!= CLUSTER_UNDO_BLOCK0_CURRENT_RELEASED) {
-				cluster_undo_block0_current_cancel(&guard);
-				sampled = false;
-				precommit_retry = false;
-			}
-			cleanup.active = false;
-		}
-	}
-	PG_END_ENSURE_ERROR_CLEANUP(cluster_runtime_visibility_candidate_cleanup,
-								PointerGetDatum(&cleanup));
-	if ((sampled || precommit_retry)
-		&& (cluster_epoch_get_current() != epoch
+		if (admission.formation_epoch != epoch)
+			goto done;
+		logical.owner_instance = (uint8)((uint32)cluster_node_id + 1);
+		logical.segment_id = segment_id;
+		if (!cluster_runtime_visibility_resolve_root_admitted(
+				CLUSTER_TX_RESOLVE_VISIBILITY, &admission, CLUSTER_UNDO_PATH_RUNTIME_SHARED,
+				logical.owner_instance, logical.segment_id, &root)
 			|| !cluster_runtime_visibility_admission_current(CLUSTER_TX_RESOLVE_VISIBILITY,
-															 &admission))) {
-		sampled = false;
-		precommit_retry = false;
-	}
+															 &admission))
+			goto done;
 
-done:
-	if (admission.entered)
+		cluster_runtime_visibility_ensure_exit_hooks();
+		PG_ENSURE_ERROR_CLEANUP(cluster_runtime_visibility_candidate_cleanup,
+								PointerGetDatum(&cleanup));
+		{
+			if (cluster_runtime_visibility_candidate_acquire(&logical, &admission, &guard, &cleanup,
+															 &current_result)
+				== CLUSTER_UNDO_BLOCK0_CURRENT_HELD)
+				sampled = cluster_runtime_visibility_physical_locator_sample_held(
+					&locator, &admission, &guard, &root, key_out, result_out, &physical_active,
+					&precommit_retry);
+			if (sampled
+				&& (physical_active
+					|| (result_out->status != CLUSTER_TT_STATUS_COMMITTED
+						&& result_out->status != CLUSTER_TT_STATUS_ABORTED)))
+				sampled = false;
+			if (cleanup.active) {
+				if (cluster_runtime_visibility_candidate_release(&guard, &current_result)
+					!= CLUSTER_UNDO_BLOCK0_CURRENT_RELEASED) {
+					cluster_undo_block0_current_cancel(&guard);
+					sampled = false;
+					precommit_retry = false;
+				}
+				cleanup.active = false;
+			}
+		}
+		PG_END_ENSURE_ERROR_CLEANUP(cluster_runtime_visibility_candidate_cleanup,
+									PointerGetDatum(&cleanup));
+		if ((sampled || precommit_retry)
+			&& (cluster_epoch_get_current() != epoch
+				|| !cluster_runtime_visibility_admission_current(CLUSTER_TX_RESOLVE_VISIBILITY,
+																 &admission))) {
+			sampled = false;
+			precommit_retry = false;
+		}
+
+	done:;
+	}
+	PG_FINALLY();
+	{
 		cluster_semantic_activation_leave(&admission);
+	}
+	PG_END_TRY();
 	if (!sampled) {
 		MemSet(key_out, 0, sizeof(*key_out));
 		MemSet(result_out, 0, sizeof(*result_out));
@@ -1726,6 +1747,13 @@ cluster_runtime_visibility_origin_plan_freeze_data_internal(
 		reason = CLUSTER_TX_RESOLVE_AUTHORITY_STALE;
 		goto failed;
 	}
+	/* Already sampled canonical identity; no extra lookup or authority. */
+	plan_data->candidate.local_canonical.segment_id = plan_data->tt_logical.segment_id;
+	plan_data->candidate.local_canonical.xid = plan_data->canonical_locator.xid;
+	plan_data->candidate.local_canonical.slot_offset = plan_data->tt_slot_offset;
+	plan_data->candidate.local_canonical.wrap = plan_data->canonical_locator.tt_wrap;
+	plan_data->candidate.local_canonical_generation = generation.value;
+	plan_data->candidate.local_canonical_valid = true;
 	*out = plan_data->candidate;
 	plan_data->candidate_valid = true;
 	if (reason_out != NULL)
@@ -1941,6 +1969,13 @@ cluster_runtime_visibility_origin_plan_sample_canonical_held(
 	}
 	plan_data->canonical_diagnostic.first_failure
 		= CLUSTER_RUNTIME_VISIBILITY_CANONICAL_FAILURE_NONE;
+	/* Already sampled canonical identity; no extra lookup or authority. */
+	plan_data->candidate.local_canonical.segment_id = plan_data->tt_logical.segment_id;
+	plan_data->candidate.local_canonical.xid = plan_data->canonical_locator.xid;
+	plan_data->candidate.local_canonical.slot_offset = plan_data->tt_slot_offset;
+	plan_data->candidate.local_canonical.wrap = plan_data->canonical_locator.tt_wrap;
+	plan_data->candidate.local_canonical_generation = generation.value;
+	plan_data->candidate.local_canonical_valid = true;
 	plan_data->candidate_valid = true;
 	if (reason_out != NULL)
 		*reason_out = CLUSTER_TX_RESOLVE_NONE;
@@ -2116,7 +2151,6 @@ cluster_runtime_visibility_current_mx_updater_provenance_exact(
 	bool physical_active = false;
 	bool sampled = false;
 	bool precommit_retry = false;
-	bool entered = false;
 
 	if (precommit_retry_out != NULL)
 		*precommit_retry_out = false;
@@ -2173,161 +2207,174 @@ cluster_runtime_visibility_current_mx_updater_provenance_exact(
 											 CLUSTER_SEMANTIC_TARGET_SIDE, &admission)
 			   != CLUSTER_SEMANTIC_ADMISSION_OK)
 		return false;
-	entered = true;
-	if (admission.formation_epoch != epoch)
-		goto done;
-
-	data_logical.owner_instance = (uint8)((uint32)origin + 1);
-	data_logical.segment_id = data_segment;
-	if (!cluster_runtime_visibility_resolve_root_admitted(
-			CLUSTER_TX_RESOLVE_VISIBILITY, &admission, CLUSTER_UNDO_PATH_RUNTIME_SHARED,
-			data_logical.owner_instance, data_logical.segment_id, &data_root)
-		|| !cluster_runtime_visibility_admission_current(CLUSTER_TX_RESOLVE_VISIBILITY, &admission))
-		goto done;
-
-	cluster_runtime_visibility_ensure_exit_hooks();
-	PG_ENSURE_ERROR_CLEANUP(cluster_runtime_visibility_candidate_cleanup,
-							PointerGetDatum(&cleanup));
+	/* The borrowed guard must unwind before this caller-owned admission. */
+	PG_TRY();
 	{
-		if (cluster_runtime_visibility_candidate_acquire_until(&data_logical, &admission, &guard,
-															   &cleanup, &current_result, deadline)
-			!= CLUSTER_UNDO_BLOCK0_CURRENT_HELD)
-			goto protected_done;
-		phase_root = data_root;
-		origin_step = cluster_runtime_visibility_origin_plan_freeze_data_held(
-			locator, CLUSTER_TX_RESOLVE_VISIBILITY, &admission, NULL, &guard, &phase_root, &plan,
-			&resolution, &reason);
-		if (origin_step == CLUSTER_RUNTIME_VISIBILITY_ORIGIN_FAILED
-			|| !cluster_runtime_visibility_origin_plan_canonical_physical(&plan, &physical,
-																		  &same_segment)
-			|| (origin_step == CLUSTER_RUNTIME_VISIBILITY_ORIGIN_COMPLETE && !same_segment)
-			|| (origin_step == CLUSTER_RUNTIME_VISIBILITY_ORIGIN_NEEDS_CANONICAL && same_segment))
-			goto protected_done;
+		if (admission.formation_epoch != epoch)
+			goto done;
 
-		if (!same_segment) {
-			if (cluster_runtime_visibility_candidate_release_until(&guard, &current_result,
-																   deadline)
-				!= CLUSTER_UNDO_BLOCK0_CURRENT_RELEASED)
-				goto protected_done;
-			cleanup.active = false;
-			memset(&guard, 0, sizeof(guard));
-			if (!cluster_runtime_visibility_origin_plan_canonical_logical(&plan, &tt_logical)
-				|| !cluster_runtime_visibility_resolve_root_admitted(
-					CLUSTER_TX_RESOLVE_VISIBILITY, &admission, CLUSTER_UNDO_PATH_RUNTIME_SHARED,
-					tt_logical.owner_instance, tt_logical.segment_id, &phase_root)
-				|| cluster_runtime_visibility_candidate_acquire_until(
-					   &tt_logical, &admission, &guard, &cleanup, &current_result, deadline)
-					   != CLUSTER_UNDO_BLOCK0_CURRENT_HELD
-				|| !cluster_runtime_visibility_origin_plan_sample_canonical_held(
-					&plan, CLUSTER_TX_RESOLVE_VISIBILITY, &admission, &guard, &phase_root, &reason))
-				goto protected_done;
-		}
-
-		if (!cluster_runtime_visibility_physical_locator_sample_held(
-				&physical, &admission, &guard, &phase_root, &sampled_key, &sampled_result,
-				&physical_active, &precommit_retry))
-			goto protected_done;
-		/* This observation cannot authorize a member or updater proof.  Let
-		 * cleanup release SCUR before the caller can retry the whole batch. */
-		if (precommit_retry)
-			goto protected_done;
-		if (sampled_result.status == CLUSTER_TT_STATUS_IN_PROGRESS) {
-			owner.segment_id = physical.segment_id;
-			owner.xid = physical.xid;
-			owner.slot_offset = physical.slot_offset;
-			owner.wrap = physical.wrap;
-			if (!physical_active || admission.record_generation > UINT32_MAX
-				|| cluster_undo_block0_current_sample_generation(&guard, &phase_root, &generation)
-					   != CLUSTER_UNDO_BLOCK0_OK
-				|| !cluster_runtime_visibility_ctrc_key_fill(&owner, &generation, &phase_root,
-															 &admission, &ctrc_key))
-				goto protected_done;
-			participant.node_id = (uint16)cluster_node_id;
-			participant.capability_record_generation = (uint32)admission.record_generation;
-			participant.boot_incarnation = ctrc_key.origin_boot_incarnation;
-			participant.formation_epoch = admission.formation_epoch;
-			participant.admission_record_generation = admission.record_generation;
-			touch_result = cluster_ctrc_origin_touch_exact(&ctrc_key, &participant,
-														   CTRC_PROOF_ACTIVE, &grant);
-			if ((touch_result != CLUSTER_CTRC_TOUCH_RECORDED
-				 && touch_result != CLUSTER_CTRC_TOUCH_DUPLICATE)
-				|| grant == 0
-				|| cluster_undo_block0_current_sample_generation(&guard, &phase_root,
-																 &final_generation)
-					   != CLUSTER_UNDO_BLOCK0_OK
-				|| !final_generation.known || final_generation.value != generation.value
-				|| !cluster_runtime_visibility_resolve_root_admitted(
-					CLUSTER_TX_RESOLVE_VISIBILITY, &admission, CLUSTER_UNDO_PATH_RUNTIME_SHARED,
-					same_segment ? data_logical.owner_instance : tt_logical.owner_instance,
-					physical.segment_id, &final_tt_root)
-				|| !cluster_runtime_visibility_candidate_root_matches(&phase_root, &final_tt_root)
-				|| cluster_qvotec_get_self_incarnation() != ctrc_key.origin_boot_incarnation)
-				goto protected_done;
-		} else if (physical_active
-				   || (sampled_result.status != CLUSTER_TT_STATUS_COMMITTED
-					   && sampled_result.status != CLUSTER_TT_STATUS_ABORTED))
-			goto protected_done;
-
-		if (!same_segment) {
-			if (cluster_runtime_visibility_candidate_release_until(&guard, &current_result,
-																   deadline)
-				!= CLUSTER_UNDO_BLOCK0_CURRENT_RELEASED)
-				goto protected_done;
-			cleanup.active = false;
-			memset(&guard, 0, sizeof(guard));
-			if (!cluster_runtime_visibility_resolve_root_admitted(
-					CLUSTER_TX_RESOLVE_VISIBILITY, &admission, CLUSTER_UNDO_PATH_RUNTIME_SHARED,
-					data_logical.owner_instance, data_logical.segment_id, &final_data_root)
-				|| !cluster_runtime_visibility_candidate_root_matches(&data_root, &final_data_root)
-				|| cluster_runtime_visibility_candidate_acquire_until(
-					   &data_logical, &admission, &guard, &cleanup, &current_result, deadline)
-					   != CLUSTER_UNDO_BLOCK0_CURRENT_HELD)
-				goto protected_done;
-			phase_root = final_data_root;
-		}
-		outcome = cluster_runtime_visibility_origin_plan_recheck_data_held(
-			&plan, CLUSTER_TX_RESOLVE_VISIBILITY, &admission, &guard, &phase_root, &resolution,
-			&reason);
-		if (outcome == CLUSTER_TX_UNKNOWN
-			|| !cluster_tx_locator_reply_matches(locator, &resolution.locator_echo)
-			|| (outcome == CLUSTER_TX_IN_PROGRESS
-				&& sampled_result.status != CLUSTER_TT_STATUS_IN_PROGRESS)
-			|| (outcome == CLUSTER_TX_COMMITTED
-				&& sampled_result.status != CLUSTER_TT_STATUS_COMMITTED)
-			|| (outcome == CLUSTER_TX_ABORTED && sampled_result.status != CLUSTER_TT_STATUS_ABORTED)
-			|| (grant != 0
-				&& !cluster_ctrc_origin_grant_publishable(&ctrc_key, &participant, grant)))
-			goto protected_done;
-		sampled = true;
-
-	protected_done:
-		if (cleanup.active) {
-			if (cluster_runtime_visibility_candidate_release_until(&guard, &current_result,
-																   deadline)
-				!= CLUSTER_UNDO_BLOCK0_CURRENT_RELEASED) {
-				cluster_undo_block0_current_cancel(&guard);
-				sampled = false;
-				precommit_retry = false;
-			}
-			cleanup.active = false;
-		}
-	}
-	PG_END_ENSURE_ERROR_CLEANUP(cluster_runtime_visibility_candidate_cleanup,
-								PointerGetDatum(&cleanup));
-
-	if ((sampled || precommit_retry)
-		&& (cluster_epoch_get_current() != epoch
+		data_logical.owner_instance = (uint8)((uint32)origin + 1);
+		data_logical.segment_id = data_segment;
+		if (!cluster_runtime_visibility_resolve_root_admitted(
+				CLUSTER_TX_RESOLVE_VISIBILITY, &admission, CLUSTER_UNDO_PATH_RUNTIME_SHARED,
+				data_logical.owner_instance, data_logical.segment_id, &data_root)
 			|| !cluster_runtime_visibility_admission_current(CLUSTER_TX_RESOLVE_VISIBILITY,
-															 &admission)
-			|| (grant != 0
-				&& !cluster_ctrc_origin_grant_publishable(&ctrc_key, &participant, grant)))) {
-		sampled = false;
-		precommit_retry = false;
-	}
+															 &admission))
+			goto done;
 
-done:
-	if (entered)
+		cluster_runtime_visibility_ensure_exit_hooks();
+		PG_ENSURE_ERROR_CLEANUP(cluster_runtime_visibility_candidate_cleanup,
+								PointerGetDatum(&cleanup));
+		{
+			if (cluster_runtime_visibility_candidate_acquire_until(
+					&data_logical, &admission, &guard, &cleanup, &current_result, deadline)
+				!= CLUSTER_UNDO_BLOCK0_CURRENT_HELD)
+				goto protected_done;
+			phase_root = data_root;
+			origin_step = cluster_runtime_visibility_origin_plan_freeze_data_held(
+				locator, CLUSTER_TX_RESOLVE_VISIBILITY, &admission, NULL, &guard, &phase_root,
+				&plan, &resolution, &reason);
+			if (origin_step == CLUSTER_RUNTIME_VISIBILITY_ORIGIN_FAILED
+				|| !cluster_runtime_visibility_origin_plan_canonical_physical(&plan, &physical,
+																			  &same_segment)
+				|| (origin_step == CLUSTER_RUNTIME_VISIBILITY_ORIGIN_COMPLETE && !same_segment)
+				|| (origin_step == CLUSTER_RUNTIME_VISIBILITY_ORIGIN_NEEDS_CANONICAL
+					&& same_segment))
+				goto protected_done;
+
+			if (!same_segment) {
+				if (cluster_runtime_visibility_candidate_release_until(&guard, &current_result,
+																	   deadline)
+					!= CLUSTER_UNDO_BLOCK0_CURRENT_RELEASED)
+					goto protected_done;
+				cleanup.active = false;
+				memset(&guard, 0, sizeof(guard));
+				if (!cluster_runtime_visibility_origin_plan_canonical_logical(&plan, &tt_logical)
+					|| !cluster_runtime_visibility_resolve_root_admitted(
+						CLUSTER_TX_RESOLVE_VISIBILITY, &admission, CLUSTER_UNDO_PATH_RUNTIME_SHARED,
+						tt_logical.owner_instance, tt_logical.segment_id, &phase_root)
+					|| cluster_runtime_visibility_candidate_acquire_until(
+						   &tt_logical, &admission, &guard, &cleanup, &current_result, deadline)
+						   != CLUSTER_UNDO_BLOCK0_CURRENT_HELD
+					|| !cluster_runtime_visibility_origin_plan_sample_canonical_held(
+						&plan, CLUSTER_TX_RESOLVE_VISIBILITY, &admission, &guard, &phase_root,
+						&reason))
+					goto protected_done;
+			}
+
+			if (!cluster_runtime_visibility_physical_locator_sample_held(
+					&physical, &admission, &guard, &phase_root, &sampled_key, &sampled_result,
+					&physical_active, &precommit_retry))
+				goto protected_done;
+			/* This observation cannot authorize a member or updater proof.  Let
+			 * cleanup release SCUR before the caller can retry the whole batch. */
+			if (precommit_retry)
+				goto protected_done;
+			if (sampled_result.status == CLUSTER_TT_STATUS_IN_PROGRESS) {
+				owner.segment_id = physical.segment_id;
+				owner.xid = physical.xid;
+				owner.slot_offset = physical.slot_offset;
+				owner.wrap = physical.wrap;
+				if (!physical_active || admission.record_generation > UINT32_MAX
+					|| cluster_undo_block0_current_sample_generation(&guard, &phase_root,
+																	 &generation)
+						   != CLUSTER_UNDO_BLOCK0_OK
+					|| !cluster_runtime_visibility_ctrc_key_fill(&owner, &generation, &phase_root,
+																 &admission, &ctrc_key))
+					goto protected_done;
+				participant.node_id = (uint16)cluster_node_id;
+				participant.capability_record_generation = (uint32)admission.record_generation;
+				participant.boot_incarnation = ctrc_key.origin_boot_incarnation;
+				participant.formation_epoch = admission.formation_epoch;
+				participant.admission_record_generation = admission.record_generation;
+				touch_result = cluster_ctrc_origin_touch_exact(&ctrc_key, &participant,
+															   CTRC_PROOF_ACTIVE, &grant);
+				if ((touch_result != CLUSTER_CTRC_TOUCH_RECORDED
+					 && touch_result != CLUSTER_CTRC_TOUCH_DUPLICATE)
+					|| grant == 0
+					|| cluster_undo_block0_current_sample_generation(&guard, &phase_root,
+																	 &final_generation)
+						   != CLUSTER_UNDO_BLOCK0_OK
+					|| !final_generation.known || final_generation.value != generation.value
+					|| !cluster_runtime_visibility_resolve_root_admitted(
+						CLUSTER_TX_RESOLVE_VISIBILITY, &admission, CLUSTER_UNDO_PATH_RUNTIME_SHARED,
+						same_segment ? data_logical.owner_instance : tt_logical.owner_instance,
+						physical.segment_id, &final_tt_root)
+					|| !cluster_runtime_visibility_candidate_root_matches(&phase_root,
+																		  &final_tt_root)
+					|| cluster_qvotec_get_self_incarnation() != ctrc_key.origin_boot_incarnation)
+					goto protected_done;
+			} else if (physical_active
+					   || (sampled_result.status != CLUSTER_TT_STATUS_COMMITTED
+						   && sampled_result.status != CLUSTER_TT_STATUS_ABORTED))
+				goto protected_done;
+
+			if (!same_segment) {
+				if (cluster_runtime_visibility_candidate_release_until(&guard, &current_result,
+																	   deadline)
+					!= CLUSTER_UNDO_BLOCK0_CURRENT_RELEASED)
+					goto protected_done;
+				cleanup.active = false;
+				memset(&guard, 0, sizeof(guard));
+				if (!cluster_runtime_visibility_resolve_root_admitted(
+						CLUSTER_TX_RESOLVE_VISIBILITY, &admission, CLUSTER_UNDO_PATH_RUNTIME_SHARED,
+						data_logical.owner_instance, data_logical.segment_id, &final_data_root)
+					|| !cluster_runtime_visibility_candidate_root_matches(&data_root,
+																		  &final_data_root)
+					|| cluster_runtime_visibility_candidate_acquire_until(
+						   &data_logical, &admission, &guard, &cleanup, &current_result, deadline)
+						   != CLUSTER_UNDO_BLOCK0_CURRENT_HELD)
+					goto protected_done;
+				phase_root = final_data_root;
+			}
+			outcome = cluster_runtime_visibility_origin_plan_recheck_data_held(
+				&plan, CLUSTER_TX_RESOLVE_VISIBILITY, &admission, &guard, &phase_root, &resolution,
+				&reason);
+			if (outcome == CLUSTER_TX_UNKNOWN
+				|| !cluster_tx_locator_reply_matches(locator, &resolution.locator_echo)
+				|| (outcome == CLUSTER_TX_IN_PROGRESS
+					&& sampled_result.status != CLUSTER_TT_STATUS_IN_PROGRESS)
+				|| (outcome == CLUSTER_TX_COMMITTED
+					&& sampled_result.status != CLUSTER_TT_STATUS_COMMITTED)
+				|| (outcome == CLUSTER_TX_ABORTED
+					&& sampled_result.status != CLUSTER_TT_STATUS_ABORTED)
+				|| (grant != 0
+					&& !cluster_ctrc_origin_grant_publishable(&ctrc_key, &participant, grant)))
+				goto protected_done;
+			sampled = true;
+
+		protected_done:
+			if (cleanup.active) {
+				if (cluster_runtime_visibility_candidate_release_until(&guard, &current_result,
+																	   deadline)
+					!= CLUSTER_UNDO_BLOCK0_CURRENT_RELEASED) {
+					cluster_undo_block0_current_cancel(&guard);
+					sampled = false;
+					precommit_retry = false;
+				}
+				cleanup.active = false;
+			}
+		}
+		PG_END_ENSURE_ERROR_CLEANUP(cluster_runtime_visibility_candidate_cleanup,
+									PointerGetDatum(&cleanup));
+
+		if ((sampled || precommit_retry)
+			&& (cluster_epoch_get_current() != epoch
+				|| !cluster_runtime_visibility_admission_current(CLUSTER_TX_RESOLVE_VISIBILITY,
+																 &admission)
+				|| (grant != 0
+					&& !cluster_ctrc_origin_grant_publishable(&ctrc_key, &participant, grant)))) {
+			sampled = false;
+			precommit_retry = false;
+		}
+
+	done:;
+	}
+	PG_FINALLY();
+	{
 		cluster_semantic_activation_leave(&admission);
+	}
+	PG_END_TRY();
 	if (precommit_retry_out != NULL)
 		*precommit_retry_out = precommit_retry;
 	if (!sampled)
@@ -2509,6 +2556,10 @@ cluster_runtime_visibility_resolve_exact_origin_admitted(
 	if (origin != (NodeId)cluster_node_id) {
 		outcome = cluster_gcs_block_r4_tx_resolve_fetch_and_wait(
 			(int32)origin, locator, UINT32_MAX, admission->formation_epoch, out, &reason);
+		/* This metadata belongs to an in-process origin call, never a peer. */
+		memset(&out->local_canonical, 0, sizeof(out->local_canonical));
+		out->local_canonical_generation = 0;
+		out->local_canonical_valid = false;
 		goto recheck;
 	}
 	logical.owner_instance = (uint8)((uint32)origin + 1);
@@ -2556,6 +2607,7 @@ recheck:
 		}
 		if (reason_out != NULL)
 			*reason_out = CLUSTER_TX_RESOLVE_NONE;
+		cluster_tx_identity_trace_origin(locator, out, origin, admission->formation_epoch);
 		return outcome;
 	}
 
@@ -3056,9 +3108,9 @@ rtvis_try_origin_verdict(int origin_node, uint32 undo_segment_id, TransactionId 
 	 * verdict path is unchanged (回归安全).
 	 */
 	if (cluster_undo_gcs_coherence && cluster_peer_mode_enabled()
-		&& !cluster_undo_serve_allowed(cluster_cssd_get_peer_state((int32)origin_node)
-										   != CLUSTER_CSSD_PEER_DEAD,
-									   cluster_grd_recovery_in_progress())) {
+		&& !cluster_undo_serve_allowed(
+			cluster_cssd_peer_may_serve(cluster_cssd_get_peer_state(origin_node)),
+			cluster_grd_recovery_in_progress())) {
 		cluster_rtvis_verdict_note_failclosed();
 		return false;
 	}

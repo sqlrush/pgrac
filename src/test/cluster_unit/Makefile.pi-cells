@@ -1,0 +1,45 @@
+# Extra host-only targets. Use make -f Makefile -f Makefile.pi-cells <target>.
+test_pi_cell_image: test_pi_cell_image.c unit_test.h $(top_srcdir)/src/include/cluster/cluster_page_image_compare.h
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< -o $@
+
+test_pi_cell_holder: PAGE_DATA_SPACE_OBJS = $(CLUSTER_THREAD_RECOVERY_FABRIC_PLAN_O) \
+		$(CLUSTER_SIDE_ONLINE_PLAN_TEST_O) $(CLUSTER_SIDE_XACT_O) $(SIDE_XACT_XACTDESC_O) \
+		$(SIDE_XACT_TT_2PC_RECORD_O) test_cluster_side_xact_undo_product.o \
+		$(CLUSTER_SIDE_ROUTE_O) $(CLUSTER_REMOTE_XACT_IDENTITY_O)
+test_pi_cell_holder: test_pi_cell_holder.c test_pi_cell_states.h test_cluster_source_coverage
+	$(CC) $(CFLAGS) $(CPPFLAGS) \
+		-DGCS_BLOCK_SOURCE_PATH='"$(top_srcdir)/src/backend/cluster/cluster_gcs_block.c"' \
+		-DPCM_LOCK_SOURCE_PATH='"$(top_srcdir)/src/backend/cluster/cluster_pcm_lock.c"' \
+		$< $(R4_RUNTIME_VIS_TEST_DEAD_STRIP) test_cluster_space_bufpage_product.o \
+		test_cluster_page_wal_product.o test_cluster_page_data_stable.o \
+		$(PAGE_DATA_SPACE_OBJS) $(CLUSTER_RF_ROUTE_O) $(CLUSTER_VERSION_O) $(CLUSTER_PAGE_ONLINE_PLAN_O) $(CLUSTER_WAL_CLAIM_O) test_cluster_pi_replace_pcm.o \
+		$(CLUSTER_RESOURCE_X_IDENTITY_O) $(CLUSTER_RESOURCE_X_NODE_WIRE_O) $(CLUSTER_PCM_OWN_O) \
+		$(LDFLAGS) $(CLUSTER_UNIT_CRYPTOHASH_O) $(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PORT_LIBS) \
+		$(filter -lcrypto,$(LIBS)) -o $@
+
+test_pi_cell_requester: test_pi_cell_requester.c test_pi_cell_states.h test_cluster_native_resident_x test_cluster_native_resident_lock
+	$(CC) $(CFLAGS) $(CPPFLAGS) \
+		-DGCS_BLOCK_SOURCE_PATH='"$(top_srcdir)/src/backend/cluster/cluster_gcs_block.c"' \
+		-DPCM_LOCK_SOURCE_PATH='"$(top_srcdir)/src/backend/cluster/cluster_pcm_lock.c"' \
+		$< test_cluster_space_bufpage_product.o test_cluster_page_wal_product.o test_cluster_page_data_stable.o \
+		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(CLUSTER_VERSION_O) \
+		test_cluster_pcm_lock_clock_product.o $(CLUSTER_RESOURCE_X_IDENTITY_O) \
+		$(CLUSTER_RESOURCE_X_NODE_WIRE_O) $(CLUSTER_PCM_OWN_O) \
+		$(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PORT_LIBS) -o $@
+
+test_pi_cell_holder: test_pi_cell_holder_fixture.inc test_pi_cell_g2.h $(CLUSTER_RF_ROUTE_O) $(CLUSTER_WAL_CLAIM_O)
+test_cluster_source_coverage: $(CLUSTER_RF_ROUTE_O) $(CLUSTER_WAL_CLAIM_O)
+test_pi_cell_holder_fixture.inc: test_cluster_source_coverage.c Makefile.pi-cells
+	awk '/^int main\(/ { found++; exit } {print} END {if (found != 1) exit 1}' $< > $@.tmp
+	mv $@.tmp $@
+test_pi_cell_requester: test_cluster_native_resident_x_fixture.inc test_cluster_native_resident_lock_fixture.inc
+
+test_pi_cell_roles: test_pi_cell_roles.c test_cluster_native_remote_x test_cluster_native_remote_x_fixture.inc test_cluster_native_resident_lock test_cluster_native_resident_lock_fixture.inc
+	$(CC) $(CFLAGS) $(CPPFLAGS) \
+		-DGCS_BLOCK_SOURCE_PATH='"$(top_srcdir)/src/backend/cluster/cluster_gcs_block.c"' \
+		-DPCM_LOCK_SOURCE_PATH='"$(top_srcdir)/src/backend/cluster/cluster_pcm_lock.c"' \
+		$< test_cluster_space_bufpage_product.o test_cluster_page_wal_product.o test_cluster_page_data_stable.o \
+		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(CLUSTER_VERSION_O) \
+		test_cluster_pcm_lock_clock_product.o $(CLUSTER_RESOURCE_X_IDENTITY_O) \
+		$(CLUSTER_RESOURCE_X_NODE_WIRE_O) $(CLUSTER_PCM_OWN_O) $(CLUSTER_SCN_O) \
+		$(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PORT_LIBS) -o $@
