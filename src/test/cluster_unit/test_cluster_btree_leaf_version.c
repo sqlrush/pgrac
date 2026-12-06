@@ -177,6 +177,9 @@ BufferGetBlockNumber(Buffer buffer)
 	UT_ASSERT_EQ(buffer, 1);
 	return expected_info == XLOG_BTREE_META_CLEANUP ? 0 : 7;
 }
+#define TEST_PAGE_CLOCK next_token
+#include "test_page_producer_clock.h"
+
 SCN
 cluster_scn_advance(void)
 {
@@ -224,6 +227,7 @@ MarkBufferDirtyHint(Buffer buffer, bool standard)
 	UT_ASSERT(buffer == 1 && content_locked && standard);
 	hints++;
 }
+#ifndef TEST_ASSEMBLED_WAL
 void
 XLogBeginInsert(void)
 {
@@ -267,6 +271,8 @@ XLogInsert(RmgrId rmgr, uint8 info)
 	inserts++;
 	return UINT64_C(0x9000);
 }
+
+#endif /* TEST_ASSEMBLED_WAL */
 
 /* Single integer key fixture; native posting-list construction stays real. */
 int

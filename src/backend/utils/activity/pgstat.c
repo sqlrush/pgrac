@@ -571,14 +571,15 @@ pgstat_shutdown_hook(int code, Datum arg)
 #ifdef USE_PGRAC_CLUSTER
 /*
  * Called from the existing auxiliary-process before_shmem_exit callback.
- * Only PGRAC cluster auxiliaries may become followers, and only after the
+ * Retained cluster auxiliaries, including the parked background writer,
+ * may become followers only after the
  * checkpointer has irreversibly closed the shared statistics epoch.
  */
 void
 pgstat_prepare_for_server_shutdown_follower(void)
 {
-	Assert(MyAuxProcType >= LmonProcess &&
-		   MyAuxProcType < NUM_AUXPROCTYPES);
+	Assert(AmBackgroundWriterProcess() ||
+		   (MyAuxProcType >= LmonProcess && MyAuxProcType < NUM_AUXPROCTYPES));
 
 	if (pgStatLocal.shmem->is_shutdown)
 		pgstat_server_shutdown_follower = true;

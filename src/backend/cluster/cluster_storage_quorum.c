@@ -172,11 +172,11 @@ cluster_storage_quorum_attach(ClusterStorageQuorumState *state, bool initialize)
 /*
  * cluster_storage_quorum_refresh -- Publish a new observation from QVOTEC.
  * Inputs: cycle start and the existing database observation lease duration.
- * Returns: void; incomplete notifications cannot renew a prior observation.
+ * Returns: true when a new view was published; incomplete notifications cannot renew a prior observation.
  * Side Effects: calls the storage provider; atomically replaces the shared view.
  * No observer calls this function and no disk ALIVE evidence is discarded.
  */
-void
+bool
 cluster_storage_quorum_refresh(uint64 now_us, uint64 duration_us)
 {
 	ClusterStorageQuorumView view;
@@ -188,7 +188,7 @@ cluster_storage_quorum_refresh(uint64 now_us, uint64 duration_us)
 	bool lost;
 
 	if (!cluster_shared_config || storage_state == NULL)
-		return;
+		return false;
 	/* Independent diagnostic fields: OUTCOME=0 and FINISHED=0 mean in flight.
 	 * None of these timestamps participate in a lease or continuity check. */
 	pg_atomic_write_u64(&storage_state->diagnostic[CLUSTER_STORAGE_DIAG_OUTCOME], 0);
@@ -218,7 +218,7 @@ cluster_storage_quorum_refresh(uint64 now_us, uint64 duration_us)
 			pg_atomic_write_u64(&storage_state->diagnostic[CLUSTER_STORAGE_DIAG_OUTCOME], 2);
 			pg_atomic_write_u64(&storage_state->diagnostic[CLUSTER_STORAGE_DIAG_FINISHED],
 								cluster_storage_quorum_now_us());
-			return;
+			return false;
 		}
 	}
 	if (view.reason != CLUSTER_STORAGE_QUORUM_READY) {
@@ -264,6 +264,7 @@ cluster_storage_quorum_refresh(uint64 now_us, uint64 duration_us)
 	pg_atomic_write_u64(&storage_state->diagnostic[CLUSTER_STORAGE_DIAG_OUTCOME], 1);
 	pg_atomic_write_u64(&storage_state->diagnostic[CLUSTER_STORAGE_DIAG_FINISHED],
 						cluster_storage_quorum_now_us());
+	return true;
 }
 
 /* Record an original libquorum callback, never a Corosync token receipt.

@@ -39,6 +39,7 @@
 #include "cluster/cluster_cf_enqueue.h"
 #include "cluster/cluster_epoch.h"
 #include "cluster/cluster_ges.h"
+#include "cluster/cluster_ges_holder.h"
 #include "cluster/cluster_ges_mode.h"		/* spec-5.1b D1: ges_modes_compatible (frozen matrix) */
 #include "cluster/cluster_ges_reply_wait.h" /* spec-2.23 D1 5-tuple wait HTAB */
 #include "cluster/cluster_grd.h"
@@ -53,6 +54,8 @@
 #include "cluster/cluster_membership.h"		   /* RF-ROOT P6 diag */
 #include "cluster/cluster_native_lock_probe.h" /* spec-2.25 D5 — probe protocol handlers */
 #include "cluster/cluster_grd_work_queue.h"
+#include "cluster/cluster_wait_trace.h"
+#include "cluster/cluster_content_trace.h"
 #include "cluster/cluster_guc.h"		   /* cluster_node_id + cluster_ges_request_timeout_ms */
 #include "cluster/cluster_touched_peers.h" /* spec-5.14 D2 class 1 */
 #include "cluster/cluster_wal_retention.h" /* RF-ROOT P6 WALR conditional convert */
@@ -79,6 +82,7 @@
 #include "port/atomics.h"
 #include "storage/shmem.h"
 #include "utils/elog.h"
+#include "utils/timeout.h"
 #include "utils/wait_event.h"
 
 
@@ -612,6 +616,11 @@ cluster_ges_request_handler(const ClusterICEnvelope *env, const void *payload)
 	 * Ordinary request validation below is deliberately unchanged. */
 	if (cluster_shared_config && cluster_control_retire_is_frame(payload, env->payload_length)) {
 		cluster_control_retire_ingress(env, payload);
+		return;
+	}
+
+	if (cluster_shared_config && cluster_ges_holder_probe_is_frame(payload, env->payload_length)) {
+		cluster_ges_holder_probe_ingress(env, payload);
 		return;
 	}
 
@@ -1628,6 +1637,11 @@ cluster_ges_lmon_drain_work_queue(void)
 			cluster_control_retire_drain(&item);
 			continue;
 		}
+		if (cluster_shared_config
+			&& cluster_ges_holder_probe_is_frame(item.payload, item.payload_len)) {
+			cluster_ges_holder_probe_drain(&item);
+			continue;
+		}
 		if (item.payload_len != sizeof(GesRequestPayload)) {
 			cluster_grd_inc_ges_inbound_validation_fail();
 			continue;
@@ -2641,17 +2655,63 @@ ges_arm_local_request_grant(ClusterGesHwGrant *grant, const ClusterResId *resid,
 	grant->cleanup_pending = true;
 }
 
+static void
+ges_hw_wait_check_interrupts(const ClusterResId *resid)
+{
+	/* An index split may hold its original content LWLock while acquiring
+	 * HW. Native ProcessInterrupts defers under that lock. At this wait
+	 * boundary no extension has been performed: ERROR can use S4's exact
+	 * waiter/grant cleanup, followed by native transaction/LWLock cleanup.
+	 * Never clear the caller's holdoff counts and resume its protected work.
+	 * Keep ProcDiePending set so native shutdown disconnects after unwind. */
+	if (resid == NULL || resid->type != CLUSTER_HW_RESID_TYPE || MyBackendType != B_BACKEND
+		|| InterruptHoldoffCount == 0 || CritSectionCount != 0 || QueryCancelHoldoffCount != 0)
+		return;
+	if (ProcDiePending)
+		ereport(ERROR, (errcode(ERRCODE_ADMIN_SHUTDOWN),
+						errmsg("canceling statement during administrator shutdown while waiting "
+							   "for cluster relation extension")));
+	if (QueryCancelPending) {
+		bool lock_timeout, statement_timeout;
+
+		/* Match native cancellation consumption, including EXCEPTION
+		 * handlers that catch this ERROR without reaching PostgresMain. */
+		QueryCancelPending = false;
+		lock_timeout = get_timeout_indicator(LOCK_TIMEOUT, true);
+		statement_timeout = get_timeout_indicator(STATEMENT_TIMEOUT, true);
+		if (lock_timeout && statement_timeout
+			&& get_timeout_finish_time(STATEMENT_TIMEOUT) < get_timeout_finish_time(LOCK_TIMEOUT))
+			lock_timeout = false;
+		if (lock_timeout)
+			ereport(ERROR, (errcode(ERRCODE_LOCK_NOT_AVAILABLE),
+							errmsg("canceling statement due to lock timeout")));
+		if (statement_timeout)
+			ereport(ERROR, (errcode(ERRCODE_QUERY_CANCELED),
+							errmsg("canceling statement due to statement timeout")));
+		ereport(ERROR,
+				(errcode(ERRCODE_QUERY_CANCELED),
+				 errmsg("canceling statement while waiting for cluster relation extension")));
+	}
+}
+
 /* Startup uses private signal flags. Check both sides of each real sleep so
  * a reply racing SIGTERM cannot turn a cancelled wait into further recovery.
  * Original proc_exit owns CV/native-lock cleanup and shared CONTROL transfer. */
 static bool
-ges_timed_sleep(ConditionVariable *cv, long timeout_ms, uint32 wait_event)
+ges_timed_sleep(ConditionVariable *cv, long timeout_ms, uint32 wait_event,
+				const ClusterResId *resid, uint64 request_id)
 {
 	bool timed_out;
 
 	if (AmStartupProcess() && !proc_exit_inprogress)
 		HandleStartupProcInterrupts();
+	if (cluster_trace_tx_identity && resid != NULL && resid->type == LOCKTAG_TRANSACTION)
+		cluster_buffer_trace_tx_wait(CLWAIT_SITE_GES_TX, ges_local_wait_seq(), resid->field1,
+									 request_id);
 	timed_out = ConditionVariableTimedSleep(cv, timeout_ms, wait_event);
+#ifdef USE_PGRAC_CLUSTER
+	cluster_content_trace_wait_clear(CLCONTENT_TX);
+#endif
 	if (AmStartupProcess() && !proc_exit_inprogress)
 		HandleStartupProcInterrupts();
 	return timed_out;
@@ -2937,7 +2997,9 @@ ges_send_request_opcode_and_wait(const struct ClusterResId *resid, uint32 lockmo
 						sleep_ms = (int)remaining_ms;
 				}
 
-				(void)ges_timed_sleep(&entry->cv, sleep_ms, wait_ev);
+				ges_hw_wait_check_interrupts(resid);
+				(void)ges_timed_sleep(&entry->cv, sleep_ms, wait_ev, resid, request_id);
+				ges_hw_wait_check_interrupts(resid);
 				CHECK_FOR_INTERRUPTS();
 			}
 		}
@@ -3140,6 +3202,7 @@ ges_send_request_opcode_and_wait(const struct ClusterResId *resid, uint32 lockmo
 	while (!entry->ready) {
 		int sleep_ms;
 		long remaining_ms;
+		bool sleep_timed_out;
 
 		/*
 		 * spec-5.7 Direction B — dead-master native-safe abort.
@@ -3226,7 +3289,10 @@ ges_send_request_opcode_and_wait(const struct ClusterResId *resid, uint32 lockmo
 				sleep_ms = (int)remaining_ms;
 		}
 
-		if (!ges_timed_sleep(&entry->cv, sleep_ms, wait_ev)) {
+		ges_hw_wait_check_interrupts(resid);
+		sleep_timed_out = ges_timed_sleep(&entry->cv, sleep_ms, wait_ev, resid, request_id);
+		ges_hw_wait_check_interrupts(resid);
+		if (!sleep_timed_out) {
 			/* CV signaled — re-check loop predicate. */
 			continue;
 		}
@@ -3910,7 +3976,8 @@ ges_release_send_owned(const struct ClusterResId *resid, const struct ClusterGrd
 					sleep_ms = (int)remaining_ms;
 			}
 
-			if (!ges_timed_sleep(&entry->cv, sleep_ms, effective_wait_event))
+			if (!ges_timed_sleep(&entry->cv, sleep_ms, effective_wait_event, resid,
+								 holder->request_id))
 				continue;
 
 			if (pending)
@@ -3980,6 +4047,147 @@ ges_release_send_owned(const struct ClusterResId *resid, const struct ClusterGrd
 		cluster_ges_inc_release_ack();
 
 	return reject_reason;
+}
+
+/* Advance only the original RELEASE result slot and transport attempt. */
+static ClusterGesRedeclareResult
+ges_release_poll_remote(ClusterGesReleaseAttempt *owned, int32 master)
+{
+	ClusterGesRedeclareAttempt *attempt = &owned->exchange;
+	GesReplyWaitVerdict verdict;
+	GesReplyWaitPollResult poll;
+	TimestampTz now;
+
+	/* insert can ERROR after publishing a slot (pressure logging).
+	 * Preserve that window in the original owner before entering it. */
+	if (owned->registering) {
+		poll = cluster_ges_reply_wait_poll_consume(&attempt->key, &verdict);
+		if (poll == GES_REPLY_WAIT_POLL_MISSING)
+			owned->registering = false;
+		else if (poll == GES_REPLY_WAIT_POLL_PENDING) {
+			attempt->wait_registered = true;
+			owned->registering = false;
+		} else {
+			attempt->invalid = true;
+			return CLUSTER_GES_REDECLARE_INVALID;
+		}
+	}
+	if (!attempt->wait_registered) {
+		owned->registering = true;
+		if (cluster_ges_reply_wait_insert(&attempt->key, 0) == NULL) {
+			owned->registering = false;
+			return CLUSTER_GES_REDECLARE_PENDING;
+		}
+		attempt->wait_registered = true;
+		owned->registering = false;
+	}
+	poll = cluster_ges_reply_wait_poll_consume(&attempt->key, &verdict);
+	if (poll == GES_REPLY_WAIT_POLL_DELIVERED) {
+		attempt->wait_registered = false;
+		if (!attempt->sent || verdict.reply_opcode != GES_REPLY_OPCODE_GRANT
+			|| verdict.reject_reason != GES_REJECT_REASON_NONE) {
+			attempt->rejected = true;
+			attempt->reject_reason = verdict.reject_reason;
+			return CLUSTER_GES_REDECLARE_REJECTED;
+		}
+		attempt->confirmed = true;
+	} else if (poll != GES_REPLY_WAIT_POLL_PENDING)
+		return CLUSTER_GES_REDECLARE_PENDING;
+	if (!attempt->confirmed) {
+		now = GetCurrentTimestamp();
+		if (now >= attempt->next_send_at) {
+			bool was_sent = attempt->sent;
+			attempt->next_send_at = TimestampTzPlusMilliseconds(now, attempt->retry_ms);
+			attempt->retry_ms = Min(attempt->retry_ms * 2, 1600);
+			attempt->sent = true;
+			if (!cluster_grd_outbound_enqueue_backend_request((uint32)master, &attempt->request,
+															  sizeof(attempt->request)))
+				attempt->sent = was_sent;
+			else if (cluster_ges_state != NULL)
+				pg_atomic_fetch_add_u64(&cluster_ges_state->reply_defer_count, 1);
+		}
+		return CLUSTER_GES_REDECLARE_PENDING;
+	}
+	return CLUSTER_GES_REDECLARE_CONFIRMED;
+}
+
+/*
+ * cluster_ges_release_poll -- advance an exact holder's nonblocking release.
+ * Inputs: original holder, route cut and persistent-in-owner attempt state.
+ * Returns: confirmed only for the original result and unchanged cut.
+ * Side effects: sends or consumes the original RELEASE; never waits for IO.
+ * Author: SqlRush <sqlrush@gmail.com>
+ */
+ClusterGesRedeclareResult
+cluster_ges_release_poll(ClusterGesReleaseAttempt *owned, const ClusterResId *resid,
+						 const ClusterGrdHolderId *holder, int32 master, uint64 route_generation,
+						 uint32 group)
+{
+	ClusterGesRedeclareAttempt *attempt;
+	uint64 generation;
+	bool pending, serving;
+
+	if (owned == NULL || resid == NULL || holder == NULL || holder->request_id == 0
+		|| holder->node_id != (uint32)cluster_node_id || master < 0 || route_generation == 0)
+		return CLUSTER_GES_REDECLARE_INVALID;
+	attempt = &owned->exchange;
+	if (holder->cluster_epoch != cluster_epoch_get_current()
+		|| cluster_grd_lookup_master_gen(resid, &generation) != master
+		|| generation != route_generation)
+		return CLUSTER_GES_REDECLARE_CUT_CHANGED;
+	serving = ges_serving_observe(&pending);
+	if (pending)
+		return CLUSTER_GES_REDECLARE_PENDING;
+	if (!ges_readiness_allows_local_release_origin(resid, serving))
+		return CLUSTER_GES_REDECLARE_CUT_CHANGED;
+	if (!attempt->initialized) {
+		if (!ges_attempt_initialize(attempt, resid, NoLock, holder, GES_REQ_OPCODE_RELEASE))
+			return CLUSTER_GES_REDECLARE_PENDING;
+		attempt->request.lock_group_procno_plus_one = group;
+		/* RELEASE's generation is the original sender token, not a second
+		 * query of the remote master's grant. The route cut is checked above. */
+		attempt->master_generation = cluster_lms_get_shard_master_generation();
+		attempt->request.shard_master_generation_lo = (uint32)attempt->master_generation;
+		attempt->request.shard_master_generation_hi = (uint32)(attempt->master_generation >> 32);
+	}
+	if (!ges_attempt_input_matches(attempt, resid, NoLock, holder, GES_REQ_OPCODE_RELEASE)
+		|| attempt->master != master || attempt->request.lock_group_procno_plus_one != group)
+		return CLUSTER_GES_REDECLARE_INVALID;
+	if (attempt->invalid)
+		return CLUSTER_GES_REDECLARE_INVALID;
+	if (attempt->rejected)
+		return CLUSTER_GES_REDECLARE_REJECTED;
+	if (!attempt->confirmed && master == cluster_node_id) {
+		uint32 reason = ges_release_and_drain_local_admitted(resid, holder, serving);
+		if (reason != GES_REJECT_REASON_NONE) {
+			attempt->rejected = true;
+			attempt->reject_reason = reason;
+			return CLUSTER_GES_REDECLARE_REJECTED;
+		}
+		attempt->confirmed = true;
+	}
+	if (!attempt->confirmed && master != cluster_node_id) {
+		ClusterGesRedeclareResult result = ges_release_poll_remote(owned, master);
+		if (result != CLUSTER_GES_REDECLARE_CONFIRMED)
+			return result;
+	}
+	/* A real result must still name the original route/epoch. Local copies
+	 * are removed only after remote confirmation, never as its substitute. */
+	if (holder->cluster_epoch != cluster_epoch_get_current()
+		|| cluster_grd_lookup_master_gen(resid, &generation) != master
+		|| generation != route_generation)
+		return CLUSTER_GES_REDECLARE_CUT_CHANGED;
+	serving = ges_serving_observe(&pending);
+	if (pending)
+		return CLUSTER_GES_REDECLARE_PENDING;
+	if (!ges_readiness_allows_local_release_origin(resid, serving))
+		return CLUSTER_GES_REDECLARE_CUT_CHANGED;
+	if (master != cluster_node_id) {
+		ClusterGrdEntryResult removed = cluster_grd_release_holder_by_id(resid, holder);
+		if (removed != CLUSTER_GRD_ENTRY_OK && removed != CLUSTER_GRD_ENTRY_NOT_FOUND)
+			return CLUSTER_GES_REDECLARE_PENDING;
+	}
+	return CLUSTER_GES_REDECLARE_CONFIRMED;
 }
 
 uint32
@@ -4180,7 +4388,8 @@ cluster_ges_send_convert_and_wait(const struct ClusterResId *resid, uint32 reque
 			remaining_ms = 1;
 		if (remaining_ms > 100)
 			remaining_ms = 100;
-		(void)ges_timed_sleep(&entry->cv, remaining_ms, WAIT_EVENT_GES_CONVERT_WAIT);
+		(void)ges_timed_sleep(&entry->cv, remaining_ms, WAIT_EVENT_GES_CONVERT_WAIT, resid,
+							  convert_request_id);
 	}
 	ConditionVariableCancelSleep();
 	cluster_xp_end(&xp_wait); /* PGRAC: spec-5.59 D2 profiling */

@@ -34,8 +34,22 @@
 #include "postgres.h"
 
 #include "cluster/cluster_clean_leave.h"
+#include "common/int.h"
 #include "port/pg_crc32c.h"
 
+
+/* Estimated wall timestamp for the SQL view, including already expired deadlines. */
+bool
+cluster_clean_leave_deadline_timestamp(uint64 deadline_us, uint64 now_us, TimestampTz wall_now,
+									   TimestampTz *projected)
+{
+	if (deadline_us == 0 || deadline_us > PG_INT64_MAX || now_us == 0 || now_us > PG_INT64_MAX
+		|| !IS_VALID_TIMESTAMP(wall_now))
+		return false;
+
+	return !pg_add_s64_overflow(wall_now, (int64)deadline_us - (int64)now_us, projected)
+		   && IS_VALID_TIMESTAMP(*projected);
+}
 
 /* ============================================================
  * Phase-FSM transition validity (D2 / U2)

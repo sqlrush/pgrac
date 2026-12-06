@@ -16,7 +16,7 @@
  *
  *	  Each BufferDesc in pgrac 1.6+ contains ~76B of cluster fields:
  *	    - 12B hot tail in 64B BufferDesc segment 1 ([52, 64); buffer_type / pcm_state
- *	      / pi_flags / cluster_padding_1 / block_scn).
+ *	      / pi_flags / standard_main_page / block_scn).
  *	    - 64B cold body in 64B BufferDesc segment 2 ([64, 128); cr_chain_head /
  *	      cr_chain_next / cr_scn / pi_buf_id / pi_lsn / grd_master_node
  *	      / grd_master_seq / cf_state / cf_owner_node / cf_request_count

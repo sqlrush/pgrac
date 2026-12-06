@@ -201,6 +201,15 @@ cluster_control_bootstrap_prepare(const char *pgdata, const char *shared_root, c
 	pfree(state);
 }
 
+/* The forked QVOTEC uses this only to skip a crash-only observation on
+ * normal restart. A missing inherited observation takes the slower path. */
+bool
+cluster_control_bootstrap_clean_restart(void)
+{
+	return bootstrap_prepared_valid && cluster_node_id == (int)bootstrap_prepared.applied.node_id
+		   && bootstrap_prepared.snapshot.control.state == DB_SHUTDOWNED;
+}
+
 static bool
 bootstrap_catalog_context_valid(void)
 {

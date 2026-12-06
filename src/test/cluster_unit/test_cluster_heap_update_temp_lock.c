@@ -591,11 +591,15 @@ hint_stamp(RfPageProducerBatchV1 *batch)
 	(void)buffer;
 	(void)newbuf;
 }
+static SCN hint_clock;
+#define TEST_PAGE_CLOCK hint_clock
+#include "test_page_producer_clock.h"
+
 SCN
 cluster_scn_advance(void)
 {
 	UT_ASSERT_EQ(CritSectionCount, 0);
-	return 40;
+	return ++hint_clock;
 }
 void
 MarkBufferDirty(Buffer buffer)
@@ -617,6 +621,8 @@ static void
 hint_reset(void)
 {
 	PageHeader old, next;
+
+	hint_clock = 39;
 	memset(&current_page, 0, sizeof(current_page));
 	memset(&hint_new_page, 0, sizeof(hint_new_page));
 	old = (PageHeader)current_page.data;

@@ -293,6 +293,9 @@ cluster_space_prepare_buffer_versions(const ClusterSpaceIdentity *identity, cons
 	return rf_page_producer_prepare_v1(&component, 1, batch);
 }
 
+#define TEST_PAGE_CLOCK token
+#include "test_page_producer_clock.h"
+
 SCN
 cluster_scn_advance(void)
 {
@@ -374,6 +377,7 @@ errfinish(const char *file, int line, const char *func)
 	abort();
 }
 
+#define vm_page_is_new(buffer) PageIsNew(BufferGetPage(buffer))
 #include "test_cluster_vm_version.inc"
 
 static void

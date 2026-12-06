@@ -230,6 +230,12 @@ GetCurrentTimestamp(void)
 	return g_mock_now;
 }
 
+long
+TimestampDifferenceMilliseconds(TimestampTz start, TimestampTz stop)
+{
+	return stop > start ? (stop - start + 999) / 1000 : 0;
+}
+
 bool
 cluster_ctrc_shmem_ready(void)
 {
@@ -581,6 +587,45 @@ static int g_ctrc_release_overlap_pending_countdown = 0;
 static int g_ctrc_release_overlap_pending_polls = 0;
 static void (*g_ctrc_overlap_hook)(void) = NULL;
 static int g_undo_cleaner_wakeup_calls = 0;
+static ConditionVariable release_cv;
+static bool release_prepared;
+static unsigned release_sleeps;
+static unsigned release_cancels;
+static bool complete_during_sleep;
+
+ConditionVariable *
+cluster_undo_cleaner_release_cv(void)
+{
+	return &release_cv;
+}
+
+void
+ConditionVariablePrepareToSleep(ConditionVariable *cv)
+{
+	UT_ASSERT(cv == &release_cv && !g_current_active);
+	release_prepared = true;
+}
+
+bool
+ConditionVariableTimedSleep(ConditionVariable *cv, long timeout, uint32 event pg_attribute_unused())
+{
+	UT_ASSERT(release_prepared && cv == &release_cv && !g_current_active);
+	UT_ASSERT(timeout == -1 || timeout > 0);
+	release_sleeps++;
+	if (complete_during_sleep)
+		g_ctrc_release_overlap_pending_countdown = 0;
+	return false;
+}
+
+bool
+ConditionVariableCancelSleep(void)
+{
+	UT_ASSERT(release_prepared);
+	release_prepared = false;
+	release_cancels++;
+	return false;
+}
+
 static bool g_ctrc_open_ok = true;
 static uint32 g_ctrc_open_grant = 7;
 static int g_ctrc_cancel_pre_bind_calls = 0;
@@ -1002,6 +1047,9 @@ reset_current_write_mock(void)
 	g_before_current_acquire_hook = NULL;
 	g_after_bind_emit_hook = NULL;
 	g_ctrc_overlap_hook = NULL;
+	release_prepared = false;
+	release_sleeps = release_cancels = 0;
+	complete_during_sleep = false;
 	g_process_interrupt_error = false;
 	InterruptPending = false;
 	g_current_segment = 1;
@@ -1690,10 +1738,106 @@ UT_TEST(test_active_publish_waits_for_released_origin_notification_before_bind)
 	UT_ASSERT_EQ(g_current_unpin_calls, 2);
 	UT_ASSERT_EQ(g_current_cancel_calls, 2);
 	UT_ASSERT_EQ(g_ctrc_release_overlap_pending_polls, 6);
+	UT_ASSERT_EQ(release_sleeps, 5);
+	UT_ASSERT_EQ(release_cancels, 1);
 	UT_ASSERT_EQ(g_undo_cleaner_wakeup_calls, 1);
 	UT_ASSERT_EQ(g_bind_emit_calls, 1);
 	UT_ASSERT_EQ(g_ctrc_open_calls, 1);
 	UT_ASSERT(g_ctrc_reserve_order < g_ctrc_bind_order);
+}
+
+static void
+prepare_release_wait_case(void)
+{
+	UndoSegmentHeaderData *disk = (UndoSegmentHeaderData *)g_canned_block;
+
+	reset_current_write_mock();
+	disk->segment_id = disk->owner_instance = 1;
+	disk->tt_slots_count = TT_SLOTS_PER_SEGMENT;
+	disk->wrap_count = 4;
+	memcpy(g_current_resident, disk, BLCKSZ);
+	g_ctrc_reserve_retry_countdown = 1;
+	g_ctrc_release_overlap_pending_countdown = INT_MAX;
+}
+
+UT_TEST(test_release_event_between_probe_and_sleep_resumes_once)
+{
+	ClusterSemanticAdmissionToken admission = target_modifier_token();
+	TTSlot successor;
+	uint32 generation;
+
+	prepare_release_wait_case();
+	complete_during_sleep = true;
+	UT_ASSERT_EQ(cluster_tt_slot_durable_publish_active(&g_allocator_owner, &admission, &generation,
+														&successor),
+				 (XLogRecPtr)0xabcdef);
+	UT_ASSERT_EQ(release_sleeps, 1);
+	UT_ASSERT_EQ(g_ctrc_release_overlap_pending_polls, 2);
+	UT_ASSERT_EQ(release_cancels, 1);
+	UT_ASSERT_EQ(g_bind_emit_calls, 1);
+}
+
+static void
+cancel_release_probe(void)
+{
+	UT_ASSERT(release_prepared && !g_current_active);
+	InterruptPending = true;
+	g_process_interrupt_error = true;
+}
+
+UT_TEST(test_cancel_released_slot_wait_detaches_without_bind)
+{
+	ClusterSemanticAdmissionToken admission = target_modifier_token();
+	TTSlot successor;
+	uint32 generation;
+	volatile bool caught = false;
+
+	prepare_release_wait_case();
+	g_ctrc_overlap_hook = cancel_release_probe;
+	PG_TRY();
+	{
+		(void)cluster_tt_slot_durable_publish_active(&g_allocator_owner, &admission, &generation,
+													 &successor);
+	}
+	PG_CATCH();
+	{
+		caught = true;
+	}
+	PG_END_TRY();
+	UT_ASSERT(caught);
+	UT_ASSERT_EQ(last_ereport_errcode, ERRCODE_QUERY_CANCELED);
+	UT_ASSERT(!release_prepared);
+	UT_ASSERT_EQ(release_cancels, 1);
+	UT_ASSERT_EQ(release_sleeps, 0);
+	UT_ASSERT_EQ(g_bind_emit_calls, 0);
+}
+
+UT_TEST(test_missing_certificate_reply_obeys_original_deadline)
+{
+	ClusterSemanticAdmissionToken admission = target_modifier_token();
+	TTSlot successor;
+	uint32 generation;
+	volatile bool caught = false;
+	int saved_timeout = cluster_ges_request_timeout_ms;
+
+	prepare_release_wait_case();
+	cluster_ges_request_timeout_ms = 3;
+	PG_TRY();
+	{
+		(void)cluster_tt_slot_durable_publish_active(&g_allocator_owner, &admission, &generation,
+													 &successor);
+	}
+	PG_CATCH();
+	{
+		caught = true;
+	}
+	PG_END_TRY();
+	cluster_ges_request_timeout_ms = saved_timeout;
+	UT_ASSERT(caught);
+	UT_ASSERT_EQ(last_ereport_errcode, ERRCODE_CLUSTER_RECONFIG_IN_PROGRESS);
+	UT_ASSERT_EQ(g_ctrc_reserve_calls, 1);
+	UT_ASSERT_EQ(g_bind_emit_calls, 0);
+	UT_ASSERT_EQ(release_cancels, 1);
 }
 
 UT_TEST(test_active_publish_final_xcur_drift_stays_unpublished)
@@ -3623,7 +3767,7 @@ UT_TEST(test_revert_delete_identity_mismatch_failclosed)
 int
 main(int argc, char **argv)
 {
-	UT_PLAN(110);
+	UT_PLAN(113);
 
 	UT_RUN(test_layout_sizes);
 
@@ -3657,6 +3801,9 @@ main(int argc, char **argv)
 	UT_RUN(test_terminal_transition_requires_same_exact_active_entity);
 	UT_RUN(test_active_publish_wal_precedes_identical_disk_and_resident_successor);
 	UT_RUN(test_active_publish_waits_for_released_origin_notification_before_bind);
+	UT_RUN(test_release_event_between_probe_and_sleep_resumes_once);
+	UT_RUN(test_cancel_released_slot_wait_detaches_without_bind);
+	UT_RUN(test_missing_certificate_reply_obeys_original_deadline);
 	UT_RUN(test_active_publish_final_xcur_drift_stays_unpublished);
 	UT_RUN(test_active_publish_prebind_failures_cancel_only_owned_pending_reservation);
 	UT_RUN(test_active_publish_postbind_failures_block_owned_pending_reservation);

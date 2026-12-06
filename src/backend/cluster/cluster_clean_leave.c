@@ -37,6 +37,8 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "cluster/cluster_content_trace.h"
+#include "cluster/cluster_pcm_x_bufmgr.h"
 
 #include "cluster/cluster_lmd.h"
 
@@ -55,6 +57,9 @@
 #include "utils/wait_event.h" /* RF-ROOT P6: WAIT_EVENT_RECONFIG_BARRIER_WAIT */
 
 #include "cluster/cluster_clean_leave.h"
+#include "cluster/cluster_cf_enqueue.h"
+#include "cluster/cluster_lock_owner.h"
+#include "cluster/cluster_ko.h"
 #include "cluster/cluster_conf.h"
 #include "cluster/cluster_cssd.h"
 #include "cluster/cluster_epoch.h"	   /* cluster_epoch_get_current (version-coherent) */
@@ -75,7 +80,9 @@
 #include "cluster/cluster_semantic_activation.h"
 #include "cluster/cluster_membership.h" /* v1.0.4 — cluster_membership_is_member (P1-2 INV-J8) */
 #include "cluster/cluster_shmem.h"
+#include "cluster/cluster_sf_dep.h"
 #include "cluster/cluster_startup_phase.h"
+#include "cluster/cluster_storage_quorum.h"
 #include "cluster/cluster_terminal_ref_census.h"
 #include "cluster/cluster_undo_cleaner.h"
 #include "cluster/cluster_voting_disk_io.h" /* leave-slot raw I/O + CLUSTER_VOTING_SLOT_BYTES */
@@ -161,6 +168,8 @@ static void cl_normal_stop_fronts_lmon_tick(void);
 static void cl_normal_stop_post_lmon_tick(void);
 static ClusterNormalStopPollResult cl_normal_stop_release_observe(ClusterPhase1FullStopPlan *out,
 																  const char **reason_out);
+static ClusterNormalStopPollResult
+cl_normal_stop_request_cleaner_quiesce(ClusterNormalStopModuleObservation *observation_out);
 static bool cl_phase1_full_stop_send_admitted(ClusterICSendResult result);
 static ClusterICSendResult cl_phase1_full_stop_send_release_announce(int32 dest_node,
 																	 uint8 wire_round, uint64 nonce,
@@ -865,6 +874,8 @@ cluster_normal_stop_fail(ClusterNormalStopFailure reason)
 		|| reason > CLUSTER_NORMAL_STOP_FAILURE_LATE_UNSEALED_WORK)
 		reason = CLUSTER_NORMAL_STOP_FAILURE_STATE;
 	(void)pg_atomic_compare_exchange_u32(&cl_normal_stop->failure_reason, &expected, reason);
+	if (reason == CLUSTER_NORMAL_STOP_FAILURE_DEADLINE)
+		cluster_content_trace_deadline_dump(reason);
 }
 
 ClusterNormalStopFailure
@@ -1337,6 +1348,27 @@ cluster_normal_stop_protocol_closed(void)
 		   && cluster_normal_stop_failure() == CLUSTER_NORMAL_STOP_FAILURE_NONE;
 }
 
+/* Shared deadlines are local CLOCK_MONOTONIC microseconds. Zero is unarmed. */
+static uint64
+cl_barrier_deadline(uint64 now)
+{
+	uint64 budget;
+
+	if (cluster_clean_leave_drain_timeout_ms <= 0)
+		return 0;
+	budget = (uint64)cluster_clean_leave_drain_timeout_ms * UINT64_C(1000);
+	return now != 0 && now < UINT64_MAX - budget ? now + budget : 0;
+}
+
+/* The operator/legacy handoff has historically expired strictly after the deadline. */
+static bool
+cl_handoff_deadline_passed(uint64 deadline)
+{
+	uint64 now = cluster_storage_quorum_now_us();
+
+	return now == 0 || deadline == 0 || deadline == UINT64_MAX || now > deadline;
+}
+
 ClusterNormalStopPollResult
 cluster_normal_stop_fronts_poll(ClusterPhase1FullStopPlan *plan_out, const char **reason_out)
 {
@@ -1367,7 +1399,7 @@ cluster_normal_stop_fronts_poll(ClusterPhase1FullStopPlan *plan_out, const char 
 
 	/* Reserve one attempt BEFORE waiting for the durable identity reader.
 	 * Repeated polls never renew its deadline or erase a peer's early request. */
-	now = (uint64)GetCurrentTimestamp();
+	now = cluster_storage_quorum_now_us();
 	LWLockAcquire(&cl_state->lock, LW_EXCLUSIVE);
 	phase = pg_atomic_read_u32(&cl_normal_stop->phase);
 	if (cluster_normal_stop_failure() != CLUSTER_NORMAL_STOP_FAILURE_NONE
@@ -1377,14 +1409,11 @@ cluster_normal_stop_fronts_poll(ClusterPhase1FullStopPlan *plan_out, const char 
 	} else if (pg_atomic_read_u32(&cl_state->request_in_progress) == 0) {
 		uint32 expected = 0;
 		uint64 prior_nonce = pg_atomic_read_u64(&cl_state->leave_attempt_nonce);
-		uint64 timeout = cluster_clean_leave_drain_timeout_ms > 0
-							 ? (uint64)cluster_clean_leave_drain_timeout_ms * UINT64_C(1000)
-							 : 0;
+		uint64 new_deadline = cl_barrier_deadline(now);
 
 		nonce = now == prior_nonce ? now + 1 : now;
-		if (phase != CLUSTER_NORMAL_STOP_IDLE || now == 0 || nonce == 0 || nonce == UINT64_MAX
-			|| timeout == 0 || now >= UINT64_MAX - timeout
-			|| pg_atomic_read_u32(&cl_state->shutdown_driven) != 0
+		if (phase != CLUSTER_NORMAL_STOP_IDLE || new_deadline == 0 || nonce == 0
+			|| nonce == UINT64_MAX || pg_atomic_read_u32(&cl_state->shutdown_driven) != 0
 			|| pg_atomic_read_u32(&cl_state->preflight_pending) != 0
 			|| pg_atomic_read_u32(&cl_state->preflight_sent) != 0
 			|| pg_atomic_read_u32(&cl_state->phase1_release_pending) != 0
@@ -1395,7 +1424,7 @@ cluster_normal_stop_fronts_poll(ClusterPhase1FullStopPlan *plan_out, const char 
 		else {
 			pg_atomic_write_u32(&cl_state->shutdown_driven, 1);
 			pg_atomic_write_u64(&cl_state->leave_attempt_nonce, nonce);
-			cl_state->barrier_deadline_us = now + timeout;
+			cl_state->barrier_deadline_us = new_deadline;
 		}
 	}
 	nonce = pg_atomic_read_u64(&cl_state->leave_attempt_nonce);
@@ -1404,7 +1433,7 @@ cluster_normal_stop_fronts_poll(ClusterPhase1FullStopPlan *plan_out, const char 
 		|| pg_atomic_read_u32(&cl_state->shutdown_driven) != 1 || nonce == 0 || nonce == UINT64_MAX
 		|| deadline == 0 || deadline == UINT64_MAX)
 		cluster_normal_stop_fail(CLUSTER_NORMAL_STOP_FAILURE_STATE);
-	else if (now >= deadline) {
+	else if (now == 0 || now >= deadline) {
 		cluster_normal_stop_fail(CLUSTER_NORMAL_STOP_FAILURE_DEADLINE);
 		reason = "NORMAL_STOP_FRONT_CUT_DEADLINE";
 	}
@@ -1419,10 +1448,10 @@ cluster_normal_stop_fronts_poll(ClusterPhase1FullStopPlan *plan_out, const char 
 	reason = "NORMAL_STOP_PEER_FRONTENDS_PENDING";
 	own_bit = UINT32_C(1) << cluster_node_id;
 	peer_bits = cl_normal_stop_member_mask() & ~own_bit;
-	now = (uint64)GetCurrentTimestamp();
+	now = cluster_storage_quorum_now_us();
 	LWLockAcquire(&cl_state->lock, LW_EXCLUSIVE);
 	phase = pg_atomic_read_u32(&cl_normal_stop->phase);
-	if (now >= deadline)
+	if (now == 0 || now >= deadline)
 		cluster_normal_stop_fail(CLUSTER_NORMAL_STOP_FAILURE_DEADLINE);
 	if (phase > CLUSTER_NORMAL_STOP_DRAIN || pg_atomic_read_u32(&cl_state->request_in_progress) != 1
 		|| pg_atomic_read_u32(&cl_state->shutdown_driven) != 1
@@ -1717,7 +1746,7 @@ cl_normal_stop_fronts_lmon_tick(void)
 	for (peer = 0; peer < CLUSTER_PHASE1_FULL_STOP_MEMBER_COUNT; peer++) {
 		ClusterLeaveAnnouncePayload request;
 		ClusterICSendResult sent;
-		uint64 nonce = 0, deadline = 0;
+		uint64 nonce = 0, deadline = 0, now;
 		uint32 bit = UINT32_C(1) << peer;
 		bool needed;
 
@@ -1743,7 +1772,8 @@ cl_normal_stop_fronts_lmon_tick(void)
 			return;
 		if (!needed)
 			continue;
-		if ((uint64)GetCurrentTimestamp() >= deadline) {
+		now = cluster_storage_quorum_now_us();
+		if (now == 0 || now >= deadline || deadline == UINT64_MAX) {
 			cluster_normal_stop_fail(CLUSTER_NORMAL_STOP_FAILURE_DEADLINE);
 			return;
 		}
@@ -1777,7 +1807,7 @@ cl_normal_stop_fronts_lmon_tick(void)
 		ClusterLeaveAckPayload ack;
 		ClusterICSendResult sent;
 		uint32 bit = UINT32_C(1) << peer;
-		uint64 nonce = 0, deadline = 0;
+		uint64 nonce = 0, deadline = 0, now;
 		bool needed;
 		if (peer == cluster_node_id || observed.member_incarnations[peer] == 0)
 			continue;
@@ -1804,7 +1834,8 @@ cl_normal_stop_fronts_lmon_tick(void)
 			return;
 		if (!needed)
 			continue;
-		if ((uint64)GetCurrentTimestamp() >= deadline) {
+		now = cluster_storage_quorum_now_us();
+		if (now == 0 || now >= deadline || deadline == UINT64_MAX) {
 			cluster_normal_stop_fail(CLUSTER_NORMAL_STOP_FAILURE_DEADLINE);
 			return;
 		}
@@ -1839,8 +1870,8 @@ cl_normal_stop_modules_poll(bool post_checkpoint, bool require_pi_retired,
 							const ClusterPhase1FullStopPlan *current_observation)
 {
 	static const char *const names[]
-		= { "ACTIVE_WRITE", "TT_SLOT", "UNDO_BLOCK0", "CTRC", "PCM",	  "GCS", "SF",
-			"GES_REPLY",	"GRD",	   "BUFMGR",	  "OID",  "SEQUENCE", "HW",	 "CF" };
+		= { "ACTIVE_WRITE", "TT_SLOT", "UNDO_BLOCK0", "CTRC",	  "PCM", "GCS", "SF", "GES_REPLY",
+			"GRD",			"BUFMGR",  "OID",		  "SEQUENCE", "HW",	 "CF",	"KO" };
 	ClusterNormalStopModuleObservation ignored;
 	ClusterPhase1FullStopPlan identity;
 	ClusterNormalStopPollResult result, aggregate = CLUSTER_NORMAL_STOP_READY;
@@ -1944,13 +1975,24 @@ cl_normal_stop_modules_poll(bool post_checkpoint, bool require_pi_retired,
 		case 8:
 			result = cluster_grd_normal_stop_poll(&resid, &index, &current.reason);
 			break;
-		case 9:
-			result = post_checkpoint && !require_pi_retired
-						 ? cluster_bufmgr_normal_stop_local_checkpoint_poll(&tag, &backend,
-																			&current.reason)
-						 : cluster_bufmgr_normal_stop_poll(post_checkpoint, &tag, &backend,
-														   &current.reason);
+		case 9: {
+			ClusterBufferStopObservation observed;
+
+			result = cluster_bufmgr_normal_stop_observed(
+				post_checkpoint, post_checkpoint && require_pi_retired, &tag, &backend,
+				&current.reason, &observed);
+			snprintf(current.object, sizeof(current.object),
+					 "tag=%u/%u/%u/%u/%u buffer=%d state=%08x refs=%u waitproc=%d "
+					 "pcm=%u type=%u gen=" UINT64_FORMAT " flags=%x token=" UINT64_FORMAT
+					 " activation=" UINT64_FORMAT " r4=" UINT64_FORMAT " delivery=" UINT64_FORMAT,
+					 tag.spcOid, tag.dbOid, tag.relNumber, (unsigned)tag.forkNum, tag.blockNum,
+					 backend, observed.state, BUF_STATE_GET_REFCOUNT(observed.state),
+					 observed.wait_backend_pgprocno, observed.own.pcm_state,
+					 observed.own.buffer_type, observed.own.generation, observed.own.flags,
+					 observed.own.reservation_token, observed.own.writer_activation_token,
+					 observed.own.resource_x_activation_generation, observed.delivery);
 			break;
+		}
 		case 10:
 			result = cluster_oid_lease_normal_stop_poll(&current.reason);
 			strlcpy(current.object, "oid-lease", sizeof(current.object));
@@ -1968,10 +2010,21 @@ cl_normal_stop_modules_poll(bool post_checkpoint, bool require_pi_retired,
 			result = cluster_cf_normal_stop_poll(post_checkpoint, &current.reason);
 			strlcpy(current.object, "cf-local-and-shared", sizeof(current.object));
 			break;
+		case 14:
+			/* LMON's published idle bit can precede an accepted native
+			 * handoff or promotion. Observe its original KO owner again in
+			 * the same fresh census used before and after the producer seal.
+			 * This is passive even after seal; it never executes a DROP,
+			 * admits new work, retires a peer or extends the stop deadline.
+			 * Author: SqlRush <sqlrush@gmail.com> */
+			result = cluster_shared_config ? cluster_ko_shared_normal_stop_poll_v2(&current.reason)
+										   : CLUSTER_NORMAL_STOP_READY;
+			strlcpy(current.object, "native-context-peer-send-directory", sizeof(current.object));
+			break;
 		default:
 			result = CLUSTER_NORMAL_STOP_INVALID;
 		}
-		if (owner == 4 || owner == 9)
+		if (owner == 4)
 			snprintf(current.object, sizeof(current.object), "tag=%u/%u/%u/%u/%u slot=%u buffer=%d",
 					 tag.spcOid, tag.dbOid, tag.relNumber, (unsigned)tag.forkNum, tag.blockNum,
 					 index, backend);
@@ -2097,9 +2150,10 @@ cl_normal_stop_post_state_locked(const ClusterPhase1FullStopPlan *plan, uint32 p
 	if (cl_normal_stop->post_checkpoint_deadline_us != 0
 		&& cl_normal_stop->post_checkpoint_deadline_us != cl_state->barrier_deadline_us)
 		cluster_normal_stop_fail(CLUSTER_NORMAL_STOP_FAILURE_IDENTITY);
-	if ((phase != CLUSTER_NORMAL_STOP_CHECKPOINT
-		 || cl_normal_stop->post_checkpoint_deadline_us != 0)
-		&& now >= cl_state->barrier_deadline_us)
+	if (now == 0
+		|| ((phase != CLUSTER_NORMAL_STOP_CHECKPOINT
+			 || cl_normal_stop->post_checkpoint_deadline_us != 0)
+			&& now >= cl_state->barrier_deadline_us))
 		cluster_normal_stop_fail(CLUSTER_NORMAL_STOP_FAILURE_DEADLINE);
 	return cluster_normal_stop_failure() == CLUSTER_NORMAL_STOP_FAILURE_NONE;
 }
@@ -2109,6 +2163,57 @@ cl_normal_stop_post_arm_state_locked(const ClusterPhase1FullStopPlan *plan, uint
 									 uint64 now, uint32 expected_services)
 {
 	return cl_normal_stop_post_state_locked(plan, phase, now, expected_services, false);
+}
+
+/* PGRAC: called by the original checkpointer only after ShutdownXLOG.
+ * Start the tail timer without consuming STOPPED, peer ACKs, or a new nonce.
+ * Author: SqlRush <sqlrush@gmail.com> */
+bool
+cluster_normal_stop_checkpoint_tail_begin(ClusterPhase1FullStopPlan *plan,
+										  ClusterNormalStopModuleObservation *observation)
+{
+	ClusterNormalStopModuleObservation ignored;
+	ClusterNormalStopPollResult result;
+	uint32 phase;
+	uint64 now;
+
+	if (observation == NULL)
+		observation = &ignored;
+	memset(observation, 0, sizeof(*observation));
+	observation->module = "COORDINATOR";
+	observation->reason = "NORMAL_STOP_CHECKPOINT_TAIL_CONTEXT_INVALID";
+	if (!IsUnderPostmaster || !AmCheckpointerProcess() || plan == NULL || cl_state == NULL
+		|| cl_normal_stop == NULL || !cluster_enabled || cluster_node_id < 0
+		|| cluster_node_id >= CLUSTER_PHASE1_FULL_STOP_MEMBER_COUNT
+		|| cluster_normal_stop_failure() != CLUSTER_NORMAL_STOP_FAILURE_NONE)
+		return false;
+	now = cluster_storage_quorum_now_us();
+	LWLockAcquire(&cl_state->lock, LW_EXCLUSIVE);
+	phase = pg_atomic_read_u32(&cl_normal_stop->phase);
+	result
+		= cl_normal_stop_post_arm_state_locked(plan, phase, now, cl_normal_stop_expected_services)
+			  ? CLUSTER_NORMAL_STOP_READY
+			  : CLUSTER_NORMAL_STOP_INVALID;
+	if (result == CLUSTER_NORMAL_STOP_READY && phase != CLUSTER_NORMAL_STOP_CHECKPOINT) {
+		cluster_normal_stop_fail(CLUSTER_NORMAL_STOP_FAILURE_STATE);
+		result = CLUSTER_NORMAL_STOP_INVALID;
+	}
+	if (result == CLUSTER_NORMAL_STOP_READY && cl_normal_stop->post_checkpoint_deadline_us == 0) {
+		uint64 deadline = cl_barrier_deadline(now);
+
+		if (phase != CLUSTER_NORMAL_STOP_CHECKPOINT || deadline == 0) {
+			cluster_normal_stop_fail(CLUSTER_NORMAL_STOP_FAILURE_STATE);
+			result = CLUSTER_NORMAL_STOP_INVALID;
+		} else {
+			cl_normal_stop->post_checkpoint_deadline_us = deadline;
+			cl_state->barrier_deadline_us = deadline;
+			plan->absolute_deadline_us = deadline;
+		}
+	}
+	LWLockRelease(&cl_state->lock);
+	if (result == CLUSTER_NORMAL_STOP_READY)
+		observation->reason = "NORMAL_STOP_CHECKPOINT_TAIL_STARTED";
+	return result == CLUSTER_NORMAL_STOP_READY;
 }
 
 static ClusterNormalStopPollResult
@@ -2133,7 +2238,7 @@ cl_normal_stop_post_checkpoint_arm(ClusterPhase1FullStopPlan *plan,
 		|| cluster_node_id >= CLUSTER_PHASE1_FULL_STOP_MEMBER_COUNT
 		|| cluster_normal_stop_failure() != CLUSTER_NORMAL_STOP_FAILURE_NONE)
 		return CLUSTER_NORMAL_STOP_INVALID;
-	now = (uint64)GetCurrentTimestamp();
+	now = cluster_storage_quorum_now_us();
 	LWLockAcquire(&cl_state->lock, LW_EXCLUSIVE);
 	phase = pg_atomic_read_u32(&cl_normal_stop->phase);
 	result
@@ -2141,19 +2246,8 @@ cl_normal_stop_post_checkpoint_arm(ClusterPhase1FullStopPlan *plan,
 			  ? CLUSTER_NORMAL_STOP_READY
 			  : CLUSTER_NORMAL_STOP_INVALID;
 	if (result == CLUSTER_NORMAL_STOP_READY && cl_normal_stop->post_checkpoint_deadline_us == 0) {
-		uint64 budget = cluster_clean_leave_drain_timeout_ms > 0
-							? (uint64)cluster_clean_leave_drain_timeout_ms * UINT64_C(1000)
-							: 0;
-
-		if (phase != CLUSTER_NORMAL_STOP_CHECKPOINT || now == 0 || budget == 0
-			|| now >= UINT64_MAX - budget) {
-			cluster_normal_stop_fail(CLUSTER_NORMAL_STOP_FAILURE_STATE);
-			result = CLUSTER_NORMAL_STOP_INVALID;
-		} else {
-			cl_normal_stop->post_checkpoint_deadline_us = now + budget;
-			cl_state->barrier_deadline_us = now + budget;
-			plan->absolute_deadline_us = now + budget;
-		}
+		cluster_normal_stop_fail(CLUSTER_NORMAL_STOP_FAILURE_STATE);
+		result = CLUSTER_NORMAL_STOP_INVALID;
 	}
 	LWLockRelease(&cl_state->lock);
 	if (result != CLUSTER_NORMAL_STOP_READY)
@@ -2169,7 +2263,7 @@ cl_normal_stop_post_checkpoint_arm(ClusterPhase1FullStopPlan *plan,
 	result = cl_normal_stop_modules_poll(true, false, observation, current_observation);
 	if (result != CLUSTER_NORMAL_STOP_READY)
 		return result;
-	now = (uint64)GetCurrentTimestamp();
+	now = cluster_storage_quorum_now_us();
 	next_nonce = now;
 	if (!cluster_clean_leave_phase1_full_stop_nonce_fresh(plan->attempt_nonce, next_nonce))
 		next_nonce = plan->attempt_nonce < UINT64_MAX - 1 ? plan->attempt_nonce + 1
@@ -2223,7 +2317,7 @@ cl_normal_stop_post_tick_state_locked(const ClusterPhase1FullStopPlan *plan, uin
 			&& pg_atomic_read_u32(&cl_state->phase1_release_pending) == 1))
 		return false;
 	return cl_normal_stop_post_arm_state_locked(plan, CLUSTER_NORMAL_STOP_POST_STOPPED,
-												(uint64)GetCurrentTimestamp(), expected);
+												cluster_storage_quorum_now_us(), expected);
 }
 
 static bool
@@ -2477,7 +2571,7 @@ cl_normal_stop_release_state_locked(const ClusterPhase1FullStopPlan *plan, uint3
 			cl_state->phase1_release_request_sent,		 cl_state->phase1_release_request_seen,
 			cl_state->phase1_release_reply_sent,		 cl_state->phase1_release_reply_seen,
 			cl_state->phase1_release_receipt_sent,		 cl_state->phase1_release_receipt_seen };
-	if (!cl_normal_stop_post_state_locked(plan, phase, (uint64)GetCurrentTimestamp(), expected,
+	if (!cl_normal_stop_post_state_locked(plan, phase, cluster_storage_quorum_now_us(), expected,
 										  armed))
 		return false;
 	if (phase < CLUSTER_NORMAL_STOP_POST_STOPPED)
@@ -2603,7 +2697,7 @@ cluster_normal_stop_pi_retirement_allowed(void)
 		|| cluster_node_id >= CLUSTER_PHASE1_FULL_STOP_MEMBER_COUNT
 		|| !cluster_normal_stop_requested())
 		return false;
-	now = (uint64)GetCurrentTimestamp();
+	now = cluster_storage_quorum_now_us();
 	peers = cl_normal_stop_member_mask() & ~(UINT32_C(1) << cluster_node_id);
 	LWLockAcquire(&cl_state->lock, LW_SHARED);
 	phase = pg_atomic_read_u32(&cl_normal_stop->phase);
@@ -2688,19 +2782,23 @@ cl_normal_stop_retire_pi(ClusterNormalStopModuleObservation *observation)
  * authority. This dynamic owner exists only after the real controller's
  * producer, PI and module cuts, and is cleared even on ERROR. Control
  * actors may run inside the publication; DATA is already sealed.
+ * Distinguish transient identity resampling (PENDING) from ownership or
+ * identity rejection (INVALID).
  * Author: SqlRush <sqlrush@gmail.com> */
-bool
-cluster_normal_stop_durable_close_owned(const ClusterPhase1FullStopPlan *plan)
+ClusterNormalStopPollResult
+cluster_normal_stop_durable_close_ownership(const ClusterPhase1FullStopPlan *plan)
 {
 	ClusterPhase1FullStopPlan verified;
+	ClusterNormalStopPollResult recheck;
 	bool valid;
 	uint32 peers;
 	if (!cluster_shared_config || !IsUnderPostmaster || !AmCheckpointerProcess() || plan == NULL
 		|| cl_durable_close_owner != plan || cl_state == NULL || cl_normal_stop == NULL
-		|| cluster_node_id < 0 || cluster_node_id >= CLUSTER_PHASE1_FULL_STOP_MEMBER_COUNT
-		|| cl_normal_stop_identity_recheck(true, plan, &verified, NULL)
-			   != CLUSTER_NORMAL_STOP_READY)
-		return false;
+		|| cluster_node_id < 0 || cluster_node_id >= CLUSTER_PHASE1_FULL_STOP_MEMBER_COUNT)
+		return CLUSTER_NORMAL_STOP_INVALID;
+	recheck = cl_normal_stop_identity_recheck(true, plan, &verified, NULL);
+	if (recheck != CLUSTER_NORMAL_STOP_READY)
+		return recheck;
 	peers = cl_normal_stop_member_mask() & ~(UINT32_C(1) << cluster_node_id);
 	LWLockAcquire(&cl_state->lock, LW_EXCLUSIVE);
 	valid = cl_normal_stop_release_state_locked(plan, cl_normal_stop_expected_services, false)
@@ -2708,7 +2806,13 @@ cluster_normal_stop_durable_close_owned(const ClusterPhase1FullStopPlan *plan)
 			&& cl_state->phase1_post_stopped_reply_sent[0] == peers
 			&& cl_state->phase1_post_stopped_reply_pending[0] == 0;
 	LWLockRelease(&cl_state->lock);
-	return valid;
+	return valid ? CLUSTER_NORMAL_STOP_READY : CLUSTER_NORMAL_STOP_INVALID;
+}
+
+bool
+cluster_normal_stop_durable_close_owned(const ClusterPhase1FullStopPlan *plan)
+{
+	return cluster_normal_stop_durable_close_ownership(plan) == CLUSTER_NORMAL_STOP_READY;
 }
 
 static ClusterNormalStopPollResult
@@ -3423,9 +3527,106 @@ cl_normal_stop_checkpoint_state_locked(uint32 expected_services, uint32 phase, u
 			cluster_normal_stop_fail(CLUSTER_NORMAL_STOP_FAILURE_IDENTITY);
 	if (((active | idle) & ~expected_services) != 0 || (active & idle) != 0)
 		cluster_normal_stop_fail(CLUSTER_NORMAL_STOP_FAILURE_SERVICE);
-	if (now >= deadline)
+	if (now == 0 || now >= deadline)
 		cluster_normal_stop_fail(CLUSTER_NORMAL_STOP_FAILURE_DEADLINE);
 	return cluster_normal_stop_failure() == CLUSTER_NORMAL_STOP_FAILURE_NONE;
+}
+
+/* Diagnostic-only coherent buffer observation before any frontend cut is
+ * consumed. It grants no cut, creates no work/reference and never changes
+ * the caller's verdict. The original DRAIN census must still run later. */
+static void
+cl_normal_stop_trace_pre_front_buffer(void)
+{
+	static TimestampTz last_trace;
+	ClusterBufferStopObservation observed;
+	BufferTag tag = { 0 };
+	const char *reason;
+	ClusterNormalStopPollResult result;
+	TimestampTz now;
+	uint32 mask;
+	int buffer = -1;
+
+	if (!cluster_trace_cleanup || CritSectionCount != 0 || !AmCheckpointerProcess())
+		return;
+	now = GetCurrentTimestamp();
+	if (last_trace != 0 && now >= last_trace && now - last_trace < INT64CONST(1000000))
+		return;
+	last_trace = now;
+	result = cluster_bufmgr_normal_stop_observed(false, false, &tag, &buffer, &reason, &observed);
+	mask = (BUF_STATE_GET_REFCOUNT(observed.state) != 0 ? 1u : 0u)
+		   | ((observed.state & BM_IO_IN_PROGRESS) != 0 ? 2u : 0u)
+		   | ((observed.state & BM_PIN_COUNT_WAITER) != 0 ? 4u : 0u)
+		   | (observed.own.flags != 0 ? 8u : 0u)
+		   | (observed.own.writer_activation_token != 0 ? 16u : 0u)
+		   | (observed.own.resource_x_activation_generation != 0 ? 32u : 0u)
+		   | (observed.delivery != 0 ? 64u : 0u)
+		   | (observed.own.pcm_state == PCM_STATE_READ_IMAGE ? 128u : 0u);
+	elog(LOG,
+		 "normal-stop passive pre-frontend buffer result=%d reason=%s "
+		 "mask=%u tag=%u/%u/%u/%u/%u buffer=%d state=%08x refs=%u waitproc=%d "
+		 "pcm=%u type=%u gen=" UINT64_FORMAT " flags=%x token=" UINT64_FORMAT
+		 " activation=" UINT64_FORMAT " r4=" UINT64_FORMAT " delivery=" UINT64_FORMAT,
+		 (int)result, reason, mask, tag.spcOid, tag.dbOid, tag.relNumber, (unsigned)tag.forkNum,
+		 tag.blockNum, buffer, observed.state, BUF_STATE_GET_REFCOUNT(observed.state),
+		 observed.wait_backend_pgprocno, observed.own.pcm_state, observed.own.buffer_type,
+		 observed.own.generation, observed.own.flags, observed.own.reservation_token,
+		 observed.own.writer_activation_token, observed.own.resource_x_activation_generation,
+		 observed.delivery);
+}
+
+/* Each instance emits its own owner state; peer records are joined offline
+ * by the original stop nonces and KO operation identity. No new RPC, atomic
+ * cross-node snapshot, or completion proof is implied by this diagnostic.
+ * Copy under the leave lock, then release it before observing KO/logging.
+ * Author: SqlRush <sqlrush@gmail.com> */
+static void
+cl_normal_stop_trace_peer_acks(void)
+{
+	static TimestampTz last_trace, changed[CLUSTER_PHASE1_FULL_STOP_MEMBER_COUNT];
+	static uint32 previous_ack, previous_sent, previous_pending;
+	uint64 nonce, epoch, peer_nonce[CLUSTER_PHASE1_FULL_STOP_MEMBER_COUNT];
+	uint32 ack, sent, pending, phase;
+	TimestampTz now;
+
+	if (!cluster_trace_normal_stop || cl_normal_stop == NULL || cl_state == NULL)
+		return;
+	now = GetCurrentTimestamp();
+	if (last_trace != 0 && now >= last_trace && now - last_trace < INT64CONST(1000000))
+		return;
+	LWLockAcquire(&cl_state->lock, LW_SHARED);
+	epoch = cl_normal_stop->epoch;
+	nonce = pg_atomic_read_u64(&cl_state->leave_attempt_nonce);
+	ack = cl_state->ack_bitmap[0];
+	sent = cl_normal_stop->peer_reply_sent;
+	pending = cl_normal_stop->peer_reply_pending;
+	phase = pg_atomic_read_u32(&cl_normal_stop->phase);
+	memcpy(peer_nonce, cl_normal_stop->peer_request_nonce, sizeof(peer_nonce));
+	LWLockRelease(&cl_state->lock);
+	for (int peer = 0; peer < CLUSTER_PHASE1_FULL_STOP_MEMBER_COUNT; peer++) {
+		uint32 bit = UINT32_C(1) << peer;
+
+		if (peer == cluster_node_id)
+			continue;
+		if (last_trace == 0 || now < last_trace
+			|| (((ack ^ previous_ack) | (sent ^ previous_sent) | (pending ^ previous_pending))
+				& bit)
+				   != 0)
+			changed[peer] = now;
+		ereport(LOG, (errmsg("normal-stop producer peer diagnostic"),
+					  errdetail("node=%d peer=%d epoch=" UINT64_FORMAT " nonce=" UINT64_FORMAT
+								" peer_nonce=" UINT64_FORMAT
+								" phase=%u ack=%u reply_sent=%u reply_pending=%u"
+								" last_change_pg_us=" INT64_FORMAT " peer_owner=peer_local_log",
+								cluster_node_id, peer, epoch, nonce, peer_nonce[peer], phase,
+								(ack & bit) != 0, (sent & bit) != 0, (pending & bit) != 0,
+								changed[peer])));
+	}
+	previous_ack = ack;
+	previous_sent = sent;
+	previous_pending = pending;
+	last_trace = now;
+	cluster_ko_normal_stop_trace_v1();
 }
 
 static ClusterNormalStopPollResult
@@ -3462,6 +3663,7 @@ cl_normal_stop_checkpoint_poll(uint32 expected_services, ClusterPhase1FullStopPl
 	phase = pg_atomic_read_u32(&cl_normal_stop->phase);
 	if (phase <= CLUSTER_NORMAL_STOP_DRAIN
 		&& (!cluster_shared_config || !progress->identity_ready)) {
+		cl_normal_stop_trace_pre_front_buffer();
 		result = cluster_normal_stop_fronts_poll(&observed, &observation->reason);
 		if (result != CLUSTER_NORMAL_STOP_READY)
 			return result;
@@ -3471,7 +3673,7 @@ cl_normal_stop_checkpoint_poll(uint32 expected_services, ClusterPhase1FullStopPl
 			progress->identity_ready = true;
 		}
 	}
-	now = (uint64)GetCurrentTimestamp();
+	now = cluster_storage_quorum_now_us();
 	LWLockAcquire(&cl_state->lock, LW_EXCLUSIVE);
 	result = cl_normal_stop_checkpoint_state_locked(expected_services, phase, now)
 				 ? CLUSTER_NORMAL_STOP_READY
@@ -3503,9 +3705,7 @@ cl_normal_stop_checkpoint_poll(uint32 expected_services, ClusterPhase1FullStopPl
 	if (result != CLUSTER_NORMAL_STOP_READY)
 		return result;
 	if (phase == CLUSTER_NORMAL_STOP_DRAIN) {
-		result = cluster_normal_stop_request_cleaner_quiesce();
-		observation->module = "CLEANER";
-		observation->reason = "NORMAL_STOP_AWAIT_EACH_OUTER_PASS_PARK";
+		result = cl_normal_stop_request_cleaner_quiesce(observation);
 		return result == CLUSTER_NORMAL_STOP_READY ? CLUSTER_NORMAL_STOP_PENDING : result;
 	}
 	if (!cluster_normal_stop_cleaners_are_parked()) {
@@ -3549,7 +3749,7 @@ cl_normal_stop_checkpoint_poll(uint32 expected_services, ClusterPhase1FullStopPl
 	result = CLUSTER_NORMAL_STOP_PENDING;
 	observation->module = "COORDINATOR";
 	observation->reason = "NORMAL_STOP_AWAIT_DRAIN_ACK_OR_OWNER_IDLE";
-	now = (uint64)GetCurrentTimestamp();
+	now = cluster_storage_quorum_now_us();
 	peer_bits = cl_normal_stop_member_mask() & ~(UINT32_C(1) << cluster_node_id);
 	LWLockAcquire(&cl_state->lock, LW_EXCLUSIVE);
 	if (!cl_normal_stop_checkpoint_state_locked(expected_services, phase, now))
@@ -3611,6 +3811,51 @@ cl_normal_stop_wait_snapshot(char *out, Size out_size)
 	return true;
 }
 
+static void
+cl_normal_stop_trace_closure_proofs(const char *reason)
+{
+	ClusterSfPeerCap control[CLUSTER_MAX_NODES];
+	bool control_sample, control_busy;
+	uint32 maps[9], transport_drained;
+	uint64 epoch, request[CLUSTER_PHASE1_FULL_STOP_MEMBER_COUNT];
+	uint64 release[CLUSTER_PHASE1_FULL_STOP_MEMBER_COUNT];
+	uint64 incarnation[CLUSTER_PHASE1_FULL_STOP_MEMBER_COUNT];
+
+	LWLockAcquire(&cl_state->lock, LW_SHARED);
+	epoch = cl_normal_stop->epoch;
+	maps[0] = cl_state->ack_bitmap[0];
+	maps[1] = cl_state->phase1_release_request_sent[0];
+	maps[2] = cl_state->phase1_release_request_seen[0];
+	maps[3] = cl_state->phase1_release_reply_sent[0];
+	maps[4] = cl_state->phase1_release_reply_seen[0];
+	maps[5] = cl_state->phase1_release_receipt_sent[0];
+	maps[6] = cl_state->phase1_release_receipt_seen[0];
+	maps[7] = cl_state->phase1_post_stopped_reply_sent[0];
+	maps[8] = cl_state->phase1_post_stopped_reply_pending[0];
+	transport_drained = pg_atomic_read_u32(&cl_state->phase1_release_transport_drained);
+	for (int node = 0; node < CLUSTER_PHASE1_FULL_STOP_MEMBER_COUNT; node++) {
+		request[node] = cl_normal_stop->peer_request_nonce[node];
+		release[node] = cl_state->phase1_release_request_nonce[node];
+		incarnation[node] = cl_normal_stop->member_incarnations[node];
+	}
+	LWLockRelease(&cl_state->lock);
+	control_sample
+		= cluster_sf_peer_capability_table_try_snapshot(control, CLUSTER_MAX_NODES, &control_busy);
+	elog(LOG,
+		 "semantic stop closure reason=%s epoch=" UINT64_FORMAT
+		 " ack=%x requests_sent/seen=%x/%x replies_sent/seen=%x/%x receipts_sent/seen=%x/%x"
+		 " stopped_reply_sent/pending=%x/%x transport_drained=%u",
+		 reason, epoch, maps[0], maps[1], maps[2], maps[3], maps[4], maps[5], maps[6], maps[7],
+		 maps[8], transport_drained);
+	for (int node = 0; node < CLUSTER_PHASE1_FULL_STOP_MEMBER_COUNT; node++)
+		elog(LOG,
+			 "semantic stop closure peer=%d incarnation=" UINT64_FORMAT
+			 " predecessor_nonce=" UINT64_FORMAT " release_nonce=" UINT64_FORMAT
+			 " control_sample=%d control_busy=%d control_valid=%d control_generation=%u",
+			 node, incarnation[node], request[node], release[node], control_sample, control_busy,
+			 control_sample && control[node].valid, control_sample ? control[node].generation : 0);
+}
+
 /* Wait on the original checkpointer latch and the attempt's existing absolute
  * deadline. LMON's original completed duty and each cleaner's park wake this
  * latch; no sleep timer, renewed budget or second shutdown driver is added. */
@@ -3623,6 +3868,8 @@ cl_normal_stop_checkpoint_run(ClusterPhase1FullStopPlan *plan,
 	ClNormalStopCheckpointProgress progress = { 0 };
 	unsigned step = after_checkpoint ? 1 : 0;
 	uint32 expected = cl_normal_stop_config_service_mask();
+	const char *last_closure_reason = NULL;
+	uint64 last_closure_us = 0;
 	uint64 last_diagnostic_us = 0;
 	progress.after_checkpoint = after_checkpoint;
 	if (observation == NULL)
@@ -3641,6 +3888,39 @@ cl_normal_stop_checkpoint_run(ClusterPhase1FullStopPlan *plan,
 		 * remains visible. READY is consumed once, never repolled as a new
 		 * checkpoint or a new post-STOPPED nonce. */
 		ResetLatch(MyLatch);
+		cl_normal_stop_trace_peer_acks();
+		cluster_cf_retirement_poll();
+		cluster_lock_owners_service_poll();
+		if (step == 0 && !after_checkpoint
+			&& pg_atomic_read_u32(&cl_normal_stop->phase) < CLUSTER_NORMAL_STOP_CHECKPOINT
+			&& pg_atomic_read_u32(&cl_normal_stop->service_seal) == 0
+			&& cluster_normal_stop_failure() == CLUSTER_NORMAL_STOP_FAILURE_NONE) {
+			PcmReclaimBatch retired = { 0 };
+			bool owner_progress;
+			/* Continue the original bounded no-I/O master consumer before
+			 * the producer cut. Same cursor, gates, owner and absolute budget;
+			 * passive module census never executes native physical work. */
+			LWLockAcquire(&cl_state->lock, LW_SHARED);
+			deadline = cl_state->barrier_deadline_us;
+			LWLockRelease(&cl_state->lock);
+			now = cluster_storage_quorum_now_us();
+			if (now != 0 && deadline != UINT64_MAX && now < deadline) {
+				owner_progress = cluster_ko_shared_native_poll_v2();
+				if (cluster_pcm_lock_reclaim_bounded(128, &retired) && retired.examined_count != 0
+					&& (!retired.complete_wrap || retired.retired_count != 0))
+					owner_progress = true;
+				if (owner_progress) {
+					/* Finish productive bounded continuations before repeating the
+					 * full-pool passive census. A census after every 128 slots
+					 * makes a retained DROP quadratic in the pool size. The next
+					 * pass rechecks the same deadline, failure, phase and seal;
+					 * only the final fresh census can authorize the producer cut.
+					 * Author: SqlRush <sqlrush@gmail.com> */
+					CHECK_FOR_INTERRUPTS();
+					continue;
+				}
+			}
+		}
 		if (step == 0)
 			result = cl_normal_stop_checkpoint_poll(expected, plan, observation, &progress);
 		else if (step == 1)
@@ -3649,7 +3929,17 @@ cl_normal_stop_checkpoint_run(ClusterPhase1FullStopPlan *plan,
 			result = cl_normal_stop_close_poll(plan, observation, &progress);
 		if (result != CLUSTER_NORMAL_STOP_READY) {
 			char snapshot[256];
-			uint64 diagnostic_now = (uint64)GetCurrentTimestamp();
+			uint64 diagnostic_now = cluster_storage_quorum_now_us();
+			if (cluster_trace_tx_identity && step == 2 && observation->reason != NULL
+				&& (last_closure_reason == NULL
+					|| strcmp(last_closure_reason, observation->reason) != 0
+					|| result == CLUSTER_NORMAL_STOP_INVALID
+					|| (diagnostic_now >= last_closure_us
+						&& diagnostic_now - last_closure_us >= UINT64_C(1000000)))) {
+				cl_normal_stop_trace_closure_proofs(observation->reason);
+				last_closure_reason = observation->reason;
+				last_closure_us = diagnostic_now;
+			}
 			/* Passive on the existing wake path: no new timer or retry. */
 			if ((result == CLUSTER_NORMAL_STOP_INVALID
 				 || cluster_normal_stop_failure() != CLUSTER_NORMAL_STOP_FAILURE_NONE
@@ -3679,7 +3969,7 @@ cl_normal_stop_checkpoint_run(ClusterPhase1FullStopPlan *plan,
 		LWLockAcquire(&cl_state->lock, LW_SHARED);
 		deadline = cl_state->barrier_deadline_us;
 		LWLockRelease(&cl_state->lock);
-		now = (uint64)GetCurrentTimestamp();
+		now = cluster_storage_quorum_now_us();
 		if (deadline == 0 || deadline == UINT64_MAX || now == 0 || now >= deadline) {
 			cluster_normal_stop_fail(CLUSTER_NORMAL_STOP_FAILURE_DEADLINE);
 			return false;
@@ -3743,16 +4033,29 @@ cluster_normal_stop_maintenance_cut(void)
 	return cut;
 }
 
-ClusterNormalStopPollResult
-cluster_normal_stop_request_cleaner_quiesce(void)
+static ClusterNormalStopPollResult
+cl_normal_stop_request_cleaner_quiesce(ClusterNormalStopModuleObservation *observation_out)
 {
 	ClusterCtrcNormalStopObservation observation;
 	ClusterNormalStopPollResult result;
+	uint32 active = 0;
+	uint32 idle = 0;
 
-	if (!IsUnderPostmaster || !AmCheckpointerProcess() || !cluster_normal_stop_requested())
+	if (!IsUnderPostmaster || !AmCheckpointerProcess() || !cluster_normal_stop_requested()) {
+		if (observation_out != NULL) {
+			observation_out->module = "COORDINATOR";
+			observation_out->reason = "NORMAL_STOP_QUIESCE_CONTEXT_INVALID";
+			observation_out->object[0] = '\0';
+		}
 		return CLUSTER_NORMAL_STOP_INVALID;
+	}
 	if (!cl_normal_stop_service_mask_valid(cl_normal_stop_expected_services)) {
 		cluster_normal_stop_fail(CLUSTER_NORMAL_STOP_FAILURE_SERVICE);
+		if (observation_out != NULL) {
+			observation_out->module = "SERVICE";
+			observation_out->reason = "NORMAL_STOP_SERVICE_MASK_INVALID";
+			observation_out->object[0] = '\0';
+		}
 		return CLUSTER_NORMAL_STOP_INVALID;
 	}
 	/* The coordinator already checked the other DRAIN owners. Never take
@@ -3761,9 +4064,22 @@ cluster_normal_stop_request_cleaner_quiesce(void)
 	if (result != CLUSTER_NORMAL_STOP_READY) {
 		if (result == CLUSTER_NORMAL_STOP_INVALID)
 			cluster_normal_stop_fail(CLUSTER_NORMAL_STOP_FAILURE_MODULE);
+		if (observation_out != NULL) {
+			observation_out->module = "CTRC";
+			observation_out->reason = "NORMAL_STOP_CTRC_OWNER_RESULT";
+			snprintf(observation_out->object, sizeof(observation_out->object),
+					 "domain=%u reason=%u index=" UINT64_FORMAT
+					 " state=%u segment=%u generation=%u slot=%u wrap=%u xid=%u",
+					 (unsigned)observation.domain, (unsigned)observation.reason,
+					 observation.object_index, observation.state, observation.key.segment_id,
+					 observation.key.segment_generation, observation.key.slot_offset,
+					 observation.key.slot_wrap, observation.key.xid);
+		}
 		return result;
 	}
 	LWLockAcquire(&cl_state->lock, LW_EXCLUSIVE);
+	active = pg_atomic_read_u32(&cl_normal_stop->service_active_mask);
+	idle = pg_atomic_read_u32(&cl_normal_stop->service_idle_mask);
 	if (cluster_normal_stop_failure() != CLUSTER_NORMAL_STOP_FAILURE_NONE
 		|| pg_atomic_read_u32(&cl_normal_stop->phase) != CLUSTER_NORMAL_STOP_DRAIN
 		|| pg_atomic_read_u32(&cl_normal_stop->frontends_gone) != 1
@@ -3772,25 +4088,51 @@ cluster_normal_stop_request_cleaner_quiesce(void)
 		|| pg_atomic_read_u32(&cl_normal_stop->cleaner_quiesced_mask) != 0) {
 		cluster_normal_stop_fail(CLUSTER_NORMAL_STOP_FAILURE_STATE);
 		result = CLUSTER_NORMAL_STOP_INVALID;
-	} else if ((pg_atomic_read_u32(&cl_normal_stop->service_active_mask)
-				| pg_atomic_read_u32(&cl_normal_stop->service_idle_mask))
-			   & ~cl_normal_stop_expected_services) {
+		if (observation_out != NULL) {
+			observation_out->module = "COORDINATOR";
+			observation_out->reason = "NORMAL_STOP_QUIESCE_STATE_INVALID";
+			observation_out->object[0] = '\0';
+		}
+	} else if ((active | idle) & ~cl_normal_stop_expected_services) {
 		cluster_normal_stop_fail(CLUSTER_NORMAL_STOP_FAILURE_SERVICE);
 		result = CLUSTER_NORMAL_STOP_INVALID;
-	} else if (pg_atomic_read_u32(&cl_normal_stop->service_active_mask) != 0
-			   || pg_atomic_read_u32(&cl_normal_stop->service_idle_mask)
-					  != cl_normal_stop_expected_services) {
+		if (observation_out != NULL) {
+			observation_out->module = "SERVICE";
+			observation_out->reason = "NORMAL_STOP_SERVICE_MASK_INVALID";
+			snprintf(observation_out->object, sizeof(observation_out->object),
+					 "active=%u idle=%u expected=%u", active, idle,
+					 cl_normal_stop_expected_services);
+		}
+	} else if (active != 0 || idle != cl_normal_stop_expected_services) {
 		/* A private input is still owned by a service: shared tables being
 		 * empty cannot park its eventual completion worker. */
 		result = CLUSTER_NORMAL_STOP_PENDING;
+		if (observation_out != NULL) {
+			observation_out->module = "SERVICE";
+			observation_out->reason = "NORMAL_STOP_AWAIT_ALL_SERVICES_IDLE_BEFORE_QUIESCE";
+			snprintf(observation_out->object, sizeof(observation_out->object),
+					 "active=%u idle=%u expected=%u missing=%u", active, idle,
+					 cl_normal_stop_expected_services, cl_normal_stop_expected_services & ~idle);
+		}
 	} else {
 		pg_atomic_write_u32(&cl_normal_stop->phase, CLUSTER_NORMAL_STOP_QUIESCE);
 		pg_atomic_write_u32(&cl_normal_stop->cleaner_quiesce_requested, 1);
+		if (observation_out != NULL) {
+			observation_out->module = "CLEANER";
+			observation_out->reason = "NORMAL_STOP_AWAIT_EACH_OUTER_PASS_PARK";
+			observation_out->object[0] = '\0';
+		}
 	}
 	LWLockRelease(&cl_state->lock);
 	if (result == CLUSTER_NORMAL_STOP_READY)
 		cluster_undo_cleaner_wakeup();
 	return result;
+}
+
+ClusterNormalStopPollResult
+cluster_normal_stop_request_cleaner_quiesce(void)
+{
+	return cl_normal_stop_request_cleaner_quiesce(NULL);
 }
 
 bool
@@ -4072,6 +4414,32 @@ cluster_normal_stop_service_data_sealed(void)
 	if (seal > 2)
 		cluster_normal_stop_fail(CLUSTER_NORMAL_STOP_FAILURE_STATE);
 	return seal != 0;
+}
+
+bool
+cluster_normal_stop_continuation_allowed(void)
+{
+	uint32 phase;
+	uint64 now, deadline;
+	bool allowed;
+
+	if (!cluster_normal_stop_requested())
+		return true;
+	if (!IsUnderPostmaster || !cluster_enabled || cl_state == NULL || cl_normal_stop == NULL)
+		return false;
+	now = cluster_storage_quorum_now_us();
+	/* Called outside module locks. This only bounds an existing owner's
+	 * execution; it neither admits work nor replaces its exact authority. */
+	LWLockAcquire(&cl_state->lock, LW_SHARED);
+	phase = pg_atomic_read_u32(&cl_normal_stop->phase);
+	deadline = cl_state->barrier_deadline_us;
+	allowed = cluster_normal_stop_failure() == CLUSTER_NORMAL_STOP_FAILURE_NONE
+			  && pg_atomic_read_u32(&cl_normal_stop->identity_published) == 1
+			  && phase >= CLUSTER_NORMAL_STOP_DRAIN && phase < CLUSTER_NORMAL_STOP_CHECKPOINT
+			  && pg_atomic_read_u32(&cl_normal_stop->service_seal) == 0 && now != 0 && deadline != 0
+			  && deadline != UINT64_MAX && now < deadline;
+	LWLockRelease(&cl_state->lock);
+	return allowed;
 }
 
 bool
@@ -4438,11 +4806,11 @@ cl_phase1_full_stop_release_announce_handler(const ClusterICEnvelope *env,
 	current.valid = true;
 	current.attempt_nonce = pg_atomic_read_u64(&cl_state->leave_attempt_nonce);
 	current.absolute_deadline_us = cl_state->barrier_deadline_us;
-	now_us = (uint64)GetCurrentTimestamp();
+	now_us = cluster_storage_quorum_now_us();
 	round_active = pg_atomic_read_u32(&cl_state->request_in_progress) != 0
 				   && pg_atomic_read_u32(&cl_state->shutdown_driven) != 0;
 	exact = exact && cluster_clean_leave_phase1_full_stop_plan_valid(&current) && round_active
-			&& now_us < current.absolute_deadline_us;
+			&& now_us != 0 && now_us < current.absolute_deadline_us;
 	if (!exact) {
 		if (round_active) {
 			pg_atomic_write_u32(&cl_state->nak_received, 1);
@@ -5160,7 +5528,7 @@ cl_start_lmon_marker_stage(const ClusterLeaveIntentMarker *m, int phase, int32 l
 static ClusterLeaveAsyncMarkerResult
 cl_poll_lmon_marker_stage(void)
 {
-	TimestampTz now;
+	uint64 now;
 	uint32 result = CLUSTER_LEAVE_MARKER_SUBMIT_FAILED;
 	uint64 elapsed_us = 0;
 	ClusterMarkerPollResult pr;
@@ -5169,7 +5537,7 @@ cl_poll_lmon_marker_stage(void)
 	if (!cl_lmon_marker_async.has_staged_event)
 		return CL_LEAVE_ASYNC_FAILED;
 
-	now = GetCurrentTimestamp();
+	now = cluster_storage_quorum_now_us();
 	kind = cl_marker_phase_kind(cl_lmon_marker_phase);
 	if (!cl_lmon_marker_submitted) {
 		if (!cluster_clean_leave_submit_marker_async(&cl_lmon_marker_async, &cl_lmon_marker, kind,
@@ -5238,11 +5606,16 @@ cluster_clean_leave_submit_marker(const ClusterLeaveIntentMarker *m)
 {
 	uint64 seq;
 	Latch *qlatch;
-	uint64 deadline_us;
-	int wait_ms;
+	uint64 started_us;
+	uint64 budget_us;
 
 	if (cl_state == NULL || m == NULL)
 		return CLUSTER_LEAVE_MARKER_SUBMIT_FAILED;
+
+	started_us = cluster_storage_quorum_now_us();
+	if (started_us == 0)
+		return CLUSTER_LEAVE_MARKER_SUBMIT_TIMEOUT;
+	budget_us = ((uint64)cluster_quorum_poll_interval_ms * 3 + 2000) * UINT64_C(1000);
 
 	/* Stage the marker, then publish the request (write barrier between so
 	 * qvotec never reads a half-written marker). */
@@ -5261,23 +5634,23 @@ cluster_clean_leave_submit_marker(const ClusterLeaveIntentMarker *m)
 	 * poll cycles is enough for qvotec to pick it up + write + fdatasync; on
 	 * timeout the driver fails closed (no false "durable").
 	 */
-	wait_ms = cluster_quorum_poll_interval_ms * 3 + 2000;
-	deadline_us = (uint64)GetCurrentTimestamp() + (uint64)wait_ms * 1000ULL;
 	for (;;) {
-		if (pg_atomic_read_u64(&cl_state->marker_completion_seq) == seq) {
+		uint64 completed = pg_atomic_read_u64(&cl_state->marker_completion_seq);
+		uint64 now_us = cluster_storage_quorum_now_us();
+
+		if (now_us < started_us || now_us - started_us >= budget_us)
+			return CLUSTER_LEAVE_MARKER_SUBMIT_TIMEOUT;
+		if (completed == seq) {
 			pg_read_barrier();
 			return (ClusterLeaveMarkerSubmitResult)pg_atomic_read_u32(&cl_state->marker_result);
 		}
-		if ((uint64)GetCurrentTimestamp() >= deadline_us)
-			return CLUSTER_LEAVE_MARKER_SUBMIT_TIMEOUT;
 		pg_usleep(2 * 1000); /* 2 ms */
 	}
 }
 
 bool
 cluster_clean_leave_submit_marker_async(ClusterMarkerAsync *a, const ClusterLeaveIntentMarker *m,
-										ClusterMarkerAsyncKind kind, int32 target_node,
-										TimestampTz now)
+										ClusterMarkerAsyncKind kind, int32 target_node, uint64 now)
 {
 	int wait_ms;
 
@@ -5297,7 +5670,7 @@ cluster_clean_leave_submit_marker_async(ClusterMarkerAsync *a, const ClusterLeav
 }
 
 ClusterMarkerPollResult
-cluster_clean_leave_poll_marker_async(ClusterMarkerAsync *a, TimestampTz now, uint32 *out_result,
+cluster_clean_leave_poll_marker_async(ClusterMarkerAsync *a, uint64 now, uint32 *out_result,
 									  uint64 *out_elapsed_us)
 {
 	if (cl_state == NULL || a == NULL)
@@ -5496,6 +5869,7 @@ static int32
 cl_compute_coordinator(int32 leaving)
 {
 	int32 i;
+	ClusterCssdPeerState state;
 
 	for (i = 0; i < CLUSTER_MAX_NODES; i++) {
 		if (i == leaving)
@@ -5511,7 +5885,10 @@ cl_compute_coordinator(int32 leaving)
 			continue;
 		if (i == cluster_node_id)
 			return i; /* self is alive by definition */
-		if (cluster_cssd_get_peer_state(i) != CLUSTER_CSSD_PEER_DEAD)
+		state = cluster_cssd_get_peer_state(i);
+		if (state == CLUSTER_CSSD_PEER_UNKNOWN)
+			return -1;
+		if (state != CLUSTER_CSSD_PEER_DEAD)
 			return i;
 	}
 	return -1;
@@ -5673,7 +6050,7 @@ cl_escalate(void)
 static ClusterLeaveRequestResult
 cl_request_body(void)
 {
-	uint64 baseline_epoch;
+	uint64 baseline_epoch, now, deadline;
 	int32 coordinator;
 	ClusterLeaveIntentMarker m;
 
@@ -5719,7 +6096,7 @@ cl_request_body(void)
 	 * the LMON broadcasts it, we wait for the replies, then proceed or reject.
 	 */
 	{
-		uint64 nonce = (uint64)GetCurrentTimestamp();
+		uint64 nonce = cluster_storage_quorum_now_us();
 		int i;
 
 		LWLockAcquire(&cl_state->lock, LW_EXCLUSIVE);
@@ -5733,6 +6110,12 @@ cl_request_body(void)
 			LWLockRelease(&cl_state->lock);
 			return CLUSTER_LEAVE_REQ_REJECTED_IN_PROGRESS;
 		}
+		if (nonce == 0 || nonce >= UINT64_MAX - 1) {
+			LWLockRelease(&cl_state->lock);
+			ereport(ERROR, (errmsg("cannot start clean leave without a valid monotonic clock")));
+		}
+		if (nonce == pg_atomic_read_u64(&cl_state->leave_attempt_nonce))
+			nonce++;
 		pg_atomic_write_u64(&cl_state->leave_attempt_nonce, nonce);
 		memset(cl_state->ack_bitmap, 0, sizeof(cl_state->ack_bitmap));
 		pg_atomic_write_u32(&cl_state->nak_received, 0);
@@ -5794,13 +6177,18 @@ cl_request_body(void)
 		LWLockRelease(&cl_state->lock);
 		return CLUSTER_LEAVE_REQ_REJECTED_IN_PROGRESS;
 	}
+	now = cluster_storage_quorum_now_us();
+	deadline = cl_barrier_deadline(now);
+	if (deadline == 0) {
+		LWLockRelease(&cl_state->lock);
+		ereport(ERROR, (errmsg("cannot establish clean-leave drain deadline")));
+	}
 	cl_state->leaving_node_id = cluster_node_id;
 	cl_state->leave_epoch = baseline_epoch;
 	cl_state->leave_baseline_dead_gen = cluster_cssd_get_dead_generation();
 	/* spec-2.29a ②b: snapshot the others-dead set (excludes self, the leaver). */
 	cl_others_dead_snapshot(cluster_node_id, cl_state->leave_baseline_others_dead);
-	cl_state->barrier_deadline_us
-		= (uint64)GetCurrentTimestamp() + (uint64)cluster_clean_leave_drain_timeout_ms * 1000ULL;
+	cl_state->barrier_deadline_us = deadline;
 	/*
 	 * Hardening v1.0.3 (P1, nonce pollution): the REAL announce gets a FRESH nonce,
 	 * distinct from the preflight's.  The ack handler binds an ACK to the current
@@ -5808,12 +6196,10 @@ cl_request_body(void)
 	 * nonce (v1.0.2), a preflight ACK arriving AFTER the ack_bitmap memset below
 	 * could re-set a survivor's bit and pollute the real readiness tally.  A fresh
 	 * nonce makes any late preflight ACK/NAK fail the nonce gate and be dropped.
-	 * GetCurrentTimestamp() is microseconds-monotonic and the preflight wait was
-	 * seconds, so it already differs; the guard is belt-and-suspenders.
 	 */
 	{
 		uint64 preflight_nonce = pg_atomic_read_u64(&cl_state->leave_attempt_nonce);
-		uint64 real_nonce = (uint64)GetCurrentTimestamp();
+		uint64 real_nonce = now;
 
 		if (real_nonce == preflight_nonce)
 			real_nonce++;
@@ -5940,7 +6326,7 @@ cluster_clean_leave_phase1_full_stop_prepare_exact(ClusterPhase1FullStopPlan *pl
 {
 	ClusterPhase1FullStopPlan plan;
 	uint64 now_us;
-	uint64 timeout_us;
+	uint64 deadline;
 	uint64 prior_nonce;
 	uint32 expected = 0;
 	bool complete = false;
@@ -5950,12 +6336,9 @@ cluster_clean_leave_phase1_full_stop_prepare_exact(ClusterPhase1FullStopPlan *pl
 	memset(plan_out, 0, sizeof(*plan_out));
 	if (!cl_phase1_full_stop_capture_identity(CLUSTER_WAL_SLOT_STATE_ACTIVE, true, &plan))
 		return CLUSTER_PHASE1_FULL_STOP_NOT_APPLICABLE;
-	now_us = (uint64)GetCurrentTimestamp();
-	if (cluster_clean_leave_drain_timeout_ms <= 0
-		|| (uint64)cluster_clean_leave_drain_timeout_ms > UINT64_MAX / UINT64_C(1000))
-		return CLUSTER_PHASE1_FULL_STOP_ATTEMPT_FAILED;
-	timeout_us = (uint64)cluster_clean_leave_drain_timeout_ms * UINT64_C(1000);
-	if (now_us == 0 || now_us == UINT64_MAX || now_us > UINT64_MAX - timeout_us)
+	now_us = cluster_storage_quorum_now_us();
+	deadline = cl_barrier_deadline(now_us);
+	if (deadline == 0)
 		return CLUSTER_PHASE1_FULL_STOP_ATTEMPT_FAILED;
 	if (!pg_atomic_compare_exchange_u32(&cl_state->request_in_progress, &expected, 1))
 		return CLUSTER_PHASE1_FULL_STOP_ATTEMPT_FAILED;
@@ -5977,7 +6360,7 @@ cluster_clean_leave_phase1_full_stop_prepare_exact(ClusterPhase1FullStopPlan *pl
 		}
 		plan.attempt_nonce++;
 	}
-	plan.absolute_deadline_us = now_us + timeout_us;
+	plan.absolute_deadline_us = deadline;
 	plan.valid = true;
 	if (!cluster_clean_leave_phase1_full_stop_plan_valid(&plan)) {
 		LWLockRelease(&cl_state->lock);
@@ -6010,10 +6393,12 @@ cluster_clean_leave_phase1_full_stop_prepare_exact(ClusterPhase1FullStopPlan *pl
 		if (cluster_clean_leave_phase1_full_stop_ack_complete(&plan, cluster_node_id, ack_bitmap,
 															  sizeof(ack_bitmap))) {
 			complete = cl_phase1_full_stop_identity_matches(&plan, CLUSTER_WAL_SLOT_STATE_ACTIVE);
+			now_us = cluster_storage_quorum_now_us();
+			complete = complete && now_us != 0 && now_us < plan.absolute_deadline_us;
 			break;
 		}
-		now_us = (uint64)GetCurrentTimestamp();
-		if (now_us >= plan.absolute_deadline_us)
+		now_us = cluster_storage_quorum_now_us();
+		if (now_us == 0 || now_us >= plan.absolute_deadline_us)
 			break;
 		timeout_ms = (long)((plan.absolute_deadline_us - now_us + UINT64_C(999)) / UINT64_C(1000));
 		if (timeout_ms > INT_MAX)
@@ -6043,7 +6428,7 @@ cl_phase1_full_stop_post_stopped_barrier(ClusterPhase1FullStopPlan *plan)
 	if (!cluster_clean_leave_phase1_full_stop_plan_valid(plan)
 		|| !cl_phase1_full_stop_identity_matches(plan, CLUSTER_WAL_SLOT_STATE_STOPPED))
 		return false;
-	now_us = (uint64)GetCurrentTimestamp();
+	now_us = cluster_storage_quorum_now_us();
 	if (now_us == 0 || now_us == UINT64_MAX || now_us >= plan->absolute_deadline_us)
 		return false;
 	prior_nonce = plan->attempt_nonce;
@@ -6097,10 +6482,12 @@ cl_phase1_full_stop_post_stopped_barrier(ClusterPhase1FullStopPlan *plan)
 			&& cluster_clean_leave_phase1_full_stop_ack_complete(plan, cluster_node_id, reply_sent,
 																 sizeof(reply_sent))) {
 			complete = cl_phase1_full_stop_identity_matches(plan, CLUSTER_WAL_SLOT_STATE_STOPPED);
+			now_us = cluster_storage_quorum_now_us();
+			complete = complete && now_us != 0 && now_us < plan->absolute_deadline_us;
 			break;
 		}
-		now_us = (uint64)GetCurrentTimestamp();
-		if (now_us >= plan->absolute_deadline_us)
+		now_us = cluster_storage_quorum_now_us();
+		if (now_us == 0 || now_us >= plan->absolute_deadline_us)
 			break;
 		timeout_ms = (long)((plan->absolute_deadline_us - now_us + UINT64_C(999)) / UINT64_C(1000));
 		if (timeout_ms > INT_MAX)
@@ -6145,8 +6532,8 @@ cl_phase1_full_stop_release_completion(ClusterPhase1FullStopPlan *plan)
 	if (!cluster_clean_leave_phase1_full_stop_plan_valid(plan)
 		|| !cl_phase1_full_stop_identity_matches(plan, CLUSTER_WAL_SLOT_STATE_STOPPED))
 		return false;
-	now_us = (uint64)GetCurrentTimestamp();
-	if (now_us >= plan->absolute_deadline_us)
+	now_us = cluster_storage_quorum_now_us();
+	if (now_us == 0 || now_us >= plan->absolute_deadline_us)
 		return false;
 
 	LWLockAcquire(&cl_state->lock, LW_EXCLUSIVE);
@@ -6217,10 +6604,12 @@ cl_phase1_full_stop_release_completion(ClusterPhase1FullStopPlan *plan)
 				plan, cluster_node_id, request_sent, request_seen, reply_sent, reply_seen,
 				receipt_sent, receipt_seen, sizeof(request_sent), transport_drained)) {
 			complete = cl_phase1_full_stop_identity_matches(plan, CLUSTER_WAL_SLOT_STATE_STOPPED);
+			now_us = cluster_storage_quorum_now_us();
+			complete = complete && now_us != 0 && now_us < plan->absolute_deadline_us;
 			break;
 		}
-		now_us = (uint64)GetCurrentTimestamp();
-		if (now_us >= plan->absolute_deadline_us)
+		now_us = cluster_storage_quorum_now_us();
+		if (now_us == 0 || now_us >= plan->absolute_deadline_us)
 			break;
 		timeout_ms = (long)((plan->absolute_deadline_us - now_us + UINT64_C(999)) / UINT64_C(1000));
 		if (timeout_ms > INT_MAX)
@@ -6545,19 +6934,21 @@ cluster_clean_leave_shutdown_drain(void)
 
 	PG_TRY();
 	{
+		uint64 now, deadline;
+
 		baseline_epoch = cluster_epoch_get_current();
 
 		LWLockAcquire(&cl_state->lock, LW_EXCLUSIVE);
-		if (cl_state->leaving_node_id == -1) {
+		now = cluster_storage_quorum_now_us();
+		deadline = cl_barrier_deadline(now);
+		if (deadline != 0 && cl_state->leaving_node_id == -1) {
 			cl_state->leaving_node_id = cluster_node_id;
 			cl_state->leave_epoch = baseline_epoch;
 			cl_state->leave_baseline_dead_gen = cluster_cssd_get_dead_generation();
 			cl_others_dead_snapshot(cluster_node_id, cl_state->leave_baseline_others_dead);
-			cl_state->barrier_deadline_us
-				= (uint64)GetCurrentTimestamp()
-				  + (uint64)cluster_clean_leave_drain_timeout_ms * 1000ULL;
+			cl_state->barrier_deadline_us = deadline;
 			preflight_nonce = pg_atomic_read_u64(&cl_state->leave_attempt_nonce);
-			real_nonce = (uint64)GetCurrentTimestamp();
+			real_nonce = now;
 			if (real_nonce == preflight_nonce)
 				real_nonce++;
 			pg_atomic_write_u64(&cl_state->leave_attempt_nonce, real_nonce);
@@ -6601,7 +6992,7 @@ cluster_clean_leave_shutdown_drain(void)
 						result = false;
 						break;
 					}
-					if ((uint64)GetCurrentTimestamp() > cl_state->barrier_deadline_us) {
+					if (cl_handoff_deadline_passed(cl_state->barrier_deadline_us)) {
 						ereport(LOG, (errmsg("cluster clean-leave: shutdown handoff did not "
 											 "commit before the barrier deadline; failing "
 											 "closed (the departure is handled as an "
@@ -6632,7 +7023,7 @@ cluster_clean_leave_shutdown_drain(void)
 			for (;;) {
 				if (cluster_serving_ready_is_current())
 					break;
-				if ((uint64)GetCurrentTimestamp() > cl_state->barrier_deadline_us) {
+				if (cl_handoff_deadline_passed(cl_state->barrier_deadline_us)) {
 					ereport(WARNING, (errmsg("cluster clean-leave: committed but the local "
 											 "serving authority did not re-confirm before the "
 											 "barrier deadline; proceeding with the shutdown "
@@ -6747,7 +7138,7 @@ cl_leaving_barrier_tick(void)
 	 * commit_point_observed guard is belt-and-braces: the latch above transitions
 	 * out of BARRIER_WAIT in the same tick it sets the flag. */
 	if (!pg_atomic_read_u32(&cl_state->commit_point_observed)
-		&& (uint64)GetCurrentTimestamp() > cl_state->barrier_deadline_us) {
+		&& cl_handoff_deadline_passed(cl_state->barrier_deadline_us)) {
 		cl_escalate();
 		return;
 	}
@@ -7091,7 +7482,7 @@ cl_phase1_full_stop_post_stopped_request_lmon_tick(void)
 		memset(cl_phase1_post_stopped_request_sent, 0, sizeof(cl_phase1_post_stopped_request_sent));
 	}
 
-	now_us = (uint64)GetCurrentTimestamp();
+	now_us = cluster_storage_quorum_now_us();
 	if (local_nonce == 0 || local_nonce == UINT64_MAX || deadline_us == 0 || now_us == 0
 		|| now_us >= deadline_us) {
 		pg_atomic_write_u32(&cl_state->nak_received, 1);
@@ -7189,7 +7580,7 @@ cl_phase1_full_stop_consume_request_ahead_lmon_tick(void)
 	LWLockRelease(&cl_state->lock);
 	if (!post_requests_sent)
 		return;
-	now_us = (uint64)GetCurrentTimestamp();
+	now_us = cluster_storage_quorum_now_us();
 	if (now_us == 0 || now_us >= deadline_us) {
 		fail_closed = true;
 		goto out;
@@ -7262,7 +7653,7 @@ cl_phase1_full_stop_post_stopped_reply_lmon_tick(void)
 	if (!have_pending)
 		return;
 
-	now_us = (uint64)GetCurrentTimestamp();
+	now_us = cluster_storage_quorum_now_us();
 	if (!round_active || deadline_us == 0 || now_us == 0 || now_us >= deadline_us
 		|| !cl_phase1_full_stop_capture_identity(CLUSTER_WAL_SLOT_STATE_STOPPED, true, &current)) {
 		pg_atomic_write_u32(&cl_state->nak_received, 1);
@@ -7339,8 +7730,8 @@ cl_phase1_full_stop_release_lmon_tick(void)
 	LWLockRelease(&cl_state->lock);
 	if (!pending)
 		return;
-	now_us = (uint64)GetCurrentTimestamp();
-	if (local_nonce == 0 || local_nonce == UINT64_MAX || deadline_us == 0
+	now_us = cluster_storage_quorum_now_us();
+	if (local_nonce == 0 || local_nonce == UINT64_MAX || deadline_us == 0 || now_us == 0
 		|| now_us >= deadline_us) {
 		pg_atomic_write_u32(&cl_state->nak_received, 1);
 		wake = true;
@@ -7439,7 +7830,11 @@ cl_phase1_full_stop_release_lmon_tick(void)
 			if (pg_atomic_read_u32(&cl_state->phase1_release_pending) != 0
 				&& pg_atomic_read_u64(&cl_state->leave_attempt_nonce) == local_nonce
 				&& cl_state->barrier_deadline_us == deadline_us) {
-				pg_atomic_write_u32(&cl_state->phase1_release_transport_drained, 1);
+				now_us = cluster_storage_quorum_now_us();
+				if (now_us != 0 && now_us < deadline_us)
+					pg_atomic_write_u32(&cl_state->phase1_release_transport_drained, 1);
+				else
+					pg_atomic_write_u32(&cl_state->nak_received, 1);
 				wake = true;
 			}
 			LWLockRelease(&cl_state->lock);

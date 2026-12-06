@@ -112,6 +112,8 @@
 #include "cluster/cluster_tt_slot.h"		 /* cluster_tt_slot_shmem_register (spec-3.4b D3) */
 #include "cluster/cluster_tt_status_hint.h" /* cluster_tt_status_hint_shmem_register (spec-3.2 D3) */
 #include "cluster/cluster_tx_enqueue.h"		/* cluster_tx_enqueue_shmem_register (spec-5.2 D4/D6) */
+#include "cluster/cluster_content_trace.h"	/* bounded content-lock wait diagnostics */
+#include "cluster/cluster_native_itl_trace.h"
 #include "cluster/cluster_multixact_current_stats.h"
 #include "cluster/cluster_terminal_ref_census.h"
 #include "cluster/cluster_subtrans.h"		 /* cluster_subtrans_shmem_register (spec-3.5 D5) */
@@ -512,6 +514,12 @@ cluster_init_shmem_module(void)
 	if (cluster_shmem_lookup_region("pgrac cluster tx enqueue") == NULL)
 		cluster_tx_enqueue_shmem_register();
 
+	/* bounded content-lock owner/wait diagnostics; default-off payload. */
+	if (cluster_shmem_lookup_region("pgrac content lock trace") == NULL)
+		cluster_content_trace_shmem_register();
+	if (cluster_shmem_lookup_region("pgrac native itl trace") == NULL)
+		cluster_native_itl_trace_shmem_register();
+
 	/* spec-3.6b D4: current-DML MultiXact authority counters. */
 	if (cluster_shmem_lookup_region("pgrac current multixact stats") == NULL)
 		cluster_multixact_current_stats_shmem_register();
@@ -698,7 +706,7 @@ cluster_init_shmem_module(void)
 	if (cluster_shmem_lookup_region("pgrac cluster pcm ownership") == NULL)
 		cluster_pcm_own_shmem_register();
 	if (cluster_shmem_lookup_region("pgrac page WAL binding") == NULL)
-		cluster_page_wal_shmem_register();
+		cluster_page_wal_shmem_register(cluster_pcm_lock_resource_x_source_drain_content_released);
 
 	/* spec-5.6 Dc4: register cluster_cf_stats shmem region (CF shared-
 	 * authority observability counters; 5 atomic uint64; lock-free). */

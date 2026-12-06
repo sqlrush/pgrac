@@ -13,6 +13,10 @@
  *
  *-------------------------------------------------------------------------
  */
+/* PGRAC MODIFICATIONS
+ * Modified by: SqlRush <sqlrush@gmail.com>
+ * Exact read-only BufferIO inspection for native acquisition execution.
+ */
 #ifndef RESOWNER_PRIVATE_H
 #define RESOWNER_PRIVATE_H
 
@@ -34,6 +38,8 @@ extern void ResourceOwnerForgetBuffer(ResourceOwner owner, Buffer buffer);
 extern void ResourceOwnerEnlargeBufferIOs(ResourceOwner owner);
 extern void ResourceOwnerRememberBufferIO(ResourceOwner owner, Buffer buffer);
 extern void ResourceOwnerForgetBufferIO(ResourceOwner owner, Buffer buffer);
+/* PGRAC: exact read-only membership, never inferred from BM_IO_IN_PROGRESS. */
+extern bool ResourceOwnerHasBufferIO(ResourceOwner owner, Buffer buffer);
 
 /* support for local lock management */
 extern void ResourceOwnerRememberLock(ResourceOwner owner, LOCALLOCK *locallock);

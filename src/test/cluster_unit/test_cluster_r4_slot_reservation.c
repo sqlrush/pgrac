@@ -134,6 +134,14 @@ MemoryContext CurrentMemoryContext = (MemoryContext)&ut_initial_memory_context_s
 static MemoryContext ut_context_at_flush;
 static int ut_refusal_observe_calls;
 static ClusterCrBuildReason ut_refusal_observed_reason;
+bool cluster_trace_block_io;
+
+/* Buffer-manager leaf. The actual typed refusal is asserted in the log. */
+const char *
+cluster_bufmgr_gcs_copy_refusal_name(ClusterBufmgrGcsCopyRefusal refusal)
+{
+	return "fixture_copy_refusal";
+}
 static int ut_log_level;
 static int ut_protocol_logs;
 static int ut_protocol_total_logs;
@@ -1642,8 +1650,10 @@ UT_TEST(test_r4_submit_copy_refusal_mapping_is_closed)
 		ClusterLmsCrSlot *slot;
 		ClusterCrBuildReason reason = CLUSTER_CR_BUILD_NONE;
 		ClusterCrBuildResult result;
+		char expected[64];
 
 		reset_submit_fixture(&state);
+		cluster_trace_block_io = true;
 		ut_copy_ok = false;
 		ut_copy_refusal = cases[i].refusal;
 		slot = &ut_cr_server_shared.slots[0];
@@ -1651,6 +1661,10 @@ UT_TEST(test_r4_submit_copy_refusal_mapping_is_closed)
 		result = cluster_lms_cr_submit_r4(&forward, &admission, UT_REQUESTER_CAPABILITY_GENERATION,
 										  UT_MASTER_CAPABILITY_GENERATION, &reason);
 
+		snprintf(expected, sizeof(expected), "copy_refusal=%d ", (int)cases[i].refusal);
+		UT_ASSERT_STR_CONTAINS(ut_last_log, expected);
+		UT_ASSERT_STR_CONTAINS(ut_last_log, "expected_page_scn=");
+		cluster_trace_block_io = false;
 		UT_ASSERT_EQ(result, cases[i].result);
 		UT_ASSERT_EQ(reason, cases[i].reason);
 		UT_ASSERT_EQ(memcmp(&admission, &admission_before, sizeof(admission)), 0);

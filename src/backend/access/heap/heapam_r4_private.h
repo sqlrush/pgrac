@@ -259,6 +259,62 @@ typedef enum ClusterHeapMultiInsertRoute
 	CLUSTER_HEAP_MULTI_INSERT_RECEIPT_SAFE_PER_TUPLE
 } ClusterHeapMultiInsertRoute;
 
+#ifdef USE_PGRAC_CLUSTER
+/* A retry count belongs to one DML call. Only blocker identities and
+ * publication phases count as progress; elapsed time and page LSN do not. */
+typedef struct ClusterHeapItlRetryKey
+{
+	BufferTag tag;
+	uint64 generation, token, activation, writer_token;
+	uint64 receipt_sequence;
+	uint32 flags;
+	uint8 pcm_state, pending, prepared, applied;
+	struct {
+		TransactionId xid;
+		uint16 wrap;
+		uint8 flags;
+		UBA uba;
+	} slots[CLUSTER_ITL_INITRANS_DEFAULT];
+} ClusterHeapItlRetryKey;
+
+typedef enum ClusterHeapItlRetryReason {
+	HEAP_ITL_RETRY_NONE,
+	HEAP_ITL_RETRY_CENSUS_IDENTITY,
+	HEAP_ITL_RETRY_PCM_REVOKING,
+	HEAP_ITL_RETRY_CAPACITY_FULL,
+	HEAP_ITL_RETRY_DML_IDENTITY,
+	HEAP_ITL_RETRY_RECEIPT_RECHECK,
+	HEAP_ITL_RETRY_PENDING_IDENTITY,
+	HEAP_ITL_RETRY_PREPARE_PENDING,
+	HEAP_ITL_RETRY_PREPARED_IDENTITY,
+} ClusterHeapItlRetryReason;
+
+typedef struct ClusterHeapItlRetry
+{
+	ClusterHeapItlRetryReason reason;
+	ClusterHeapItlRetryKey key;
+	uint64 total;
+	uint32 same;
+} ClusterHeapItlRetry;
+
+typedef enum ClusterHeapItlRetryAction {
+	CLUSTER_ITL_REQUALIFY,
+	CLUSTER_ITL_WAITED_UNLOCKED,
+	CLUSTER_ITL_WOULD_BLOCK
+} ClusterHeapItlRetryAction;
+
+extern ClusterHeapItlRetryAction cluster_heap_itl_retry_wait(ClusterHeapItlRetry *retry, ClusterHeapItlRetryReason reason,
+	Buffer oldbuf, Buffer newbuf, Buffer fullbuf, TransactionId xid, bool lock_only,
+	const ClusterUndoRecordPrepareReceipt *receipt, uint64 *deadline_us);
+extern void cluster_heap_tuple_lock_retry_undo(Buffer buffer, bool content_unlocked,
+	const ClusterHeapItlRetry *retry, ClusterUndoRecordPrepareReceipt *receipt,
+	bool targets_invalidated, uint16 segment_id, uint16 slot_offset, uint64 prepare_deadline_us,
+	uint64 *wait_deadline_us);
+extern bool cluster_heap_itl_finish_pending_prepare(ClusterHeapItlRetryReason reason,
+	ClusterUndoRecordPrepareReceipt *receipt, bool targets_invalidated);
+
+#endif
+
 /* A27: capacity is not boolean.  An exact Resource-X successor lifecycle is
  * caller-owned requalification; only unknown/invalid evidence is refusal. */
 typedef enum ClusterHeapItlCapacityResult
@@ -304,6 +360,8 @@ extern TableIndexFetchTupleResult cluster_heap_test_r4_index_hot_result(
 	bool *call_again, bool *all_dead);
 extern bool cluster_heap_test_itl_alloc_with_terminal_census(
 	Buffer buffer, TransactionId xid, bool lock_only, uint8 *slot_index_out);
+extern ClusterHeapItlCapacityResult cluster_heap_test_itl_retry_capacity(
+	Buffer buffer, TransactionId xid, bool lock_only, int attempts);
 extern ClusterHeapItlCapacityResult cluster_heap_test_itl_capacity_outcome(
 	Buffer buffer, TransactionId xid, bool lock_only);
 extern ClusterVisEvidence

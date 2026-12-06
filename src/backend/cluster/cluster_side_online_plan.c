@@ -14,7 +14,10 @@
 #include "access/xlog.h"
 #include "access/xlog_internal.h"
 #include "catalog/pg_control.h"
+#include "catalog/pg_tablespace_d.h"
 #include "catalog/storage_xlog.h"
+#include "common/hashfn.h"
+#include "port/pg_bitutils.h"
 #include "storage/standbydefs.h"
 #include "cluster/cluster_side_online_plan.h"
 #include "cluster/cluster_native_startup.h"
@@ -35,10 +38,45 @@
 
 #define RF_SIDE_ONLINE_PLAN_MAGIC UINT32_C(0x53495031)
 
+typedef struct SideNativeStructureIndex {
+	uint32 native;
+	uint32 typed;
+} SideNativeStructureIndex;
+
+/* PI keeps the validated participant identity once per cut and retains only
+ * the active decoded kind. The full public operation is materialized on read. */
+typedef struct SidePiOperation {
+	XLogRecPtr read_lsn;
+	XLogRecPtr end_lsn;
+	SCN control_scn;
+	RfOpcodeRouteV1 route;
+	TransactionId source_xid;
+	uint32 crc;
+	uint32 payload_offset;
+	uint32 payload_length;
+	uint32 next_structure;
+	uint16 participant;
+	uint16 detail_offset;
+	uint16 detail_length;
+	uint8 kind;
+	uint8 rmid;
+	uint8 info;
+	bool history_only;
+	char detail[FLEXIBLE_ARRAY_MEMBER];
+} SidePiOperation;
+
+typedef struct SidePiChunk {
+	struct SidePiChunk *previous;
+	Size capacity;
+	Size used;
+	char data[FLEXIBLE_ARRAY_MEMBER];
+} SidePiChunk;
+
 struct RfSideOnlinePlanV1 {
 	uint32 magic;
 	bool sealed;
-	uint8 reserved5[3];
+	bool failed;
+	RfSidePlanPurposeV1 purpose;
 	uint64 system_identifier;
 	uint64 database_incarnation;
 	uint8 storage_uuid[16];
@@ -50,14 +88,68 @@ struct RfSideOnlinePlanV1 {
 	XLogRecPtr *last_record_end;
 	bool *participant_seen;
 	RfSideOnlineOperationV1 *operations;
+	SidePiOperation **pi_operations;
+	SidePiChunk *pi_chunks;
+	uint32 first_structure;
+	uint32 last_structure;
 	uint32 operation_count;
 	uint32 operation_capacity;
+	SideNativeStructureIndex *native_structure_indices;
+	uint32 native_structure_count;
 	uint8 *owned_payload;
 	uint32 owned_payload_bytes;
 	uint32 owned_payload_capacity;
 	ClusterSpaceIdentityKey *space_targets;
 	uint32 space_target_count;
 };
+
+static const RfSideOnlineOperationV1 *
+side_operation_at(const RfSideOnlinePlanV1 *plan, uint32 index, RfSideOnlineOperationV1 *expanded)
+{
+	const SidePiOperation *pi;
+	const RfContributorStreamCutV1 *cut;
+	RfPageReplayRecordIdentityV1 *record = &expanded->identity.record;
+
+	if (plan->purpose != RF_SIDE_PLAN_PI_CONTRIBUTIONS)
+		return &plan->operations[index];
+	pi = plan->pi_operations[index];
+	cut = &plan->physical_cuts[pi->participant];
+	memset(expanded, 0, sizeof(*expanded));
+	expanded->identity.participant_index = pi->participant;
+	record->system_identifier = plan->system_identifier;
+	memcpy(record->storage_uuid, plan->storage_uuid, sizeof(record->storage_uuid));
+	record->origin_thread = cut->failed_thread;
+	record->timeline_id = cut->timeline_id;
+	record->read_rec_ptr = pi->read_lsn;
+	record->end_rec_ptr = pi->end_lsn;
+	record->record_crc = pi->crc;
+	record->rmid = pi->rmid;
+	record->info = pi->info;
+	expanded->route = pi->route;
+	expanded->kind = pi->kind;
+	expanded->owned_payload_offset = pi->payload_offset;
+	expanded->owned_payload_length = pi->payload_length;
+	expanded->history_only = pi->history_only;
+	expanded->control_scn = pi->control_scn;
+	expanded->purpose = plan->purpose;
+	expanded->source_xid = pi->source_xid;
+	memcpy((char *)expanded + pi->detail_offset, pi->detail, pi->detail_length);
+	return expanded;
+}
+
+/* The PI structural list includes history, embedded XACT drops, and native
+ * CREATE records. Each link is an original operation index plus one. */
+static uint32
+side_structure_next(const RfSideOnlinePlanV1 *plan, uint32 previous)
+{
+	uint32 next;
+
+	if (plan->purpose != RF_SIDE_PLAN_PI_CONTRIBUTIONS)
+		return previous == UINT32_MAX ? 0 : previous + 1;
+	next = previous == UINT32_MAX ? plan->first_structure
+								  : plan->pi_operations[previous]->next_structure;
+	return next == 0 ? plan->operation_count : next - 1;
+}
 
 static bool
 side_bytes_nonzero(const uint8 *bytes, Size length)
@@ -77,6 +169,7 @@ rf_side_online_plan_multixact_page_retired_v1(const RfSideOnlinePlanV1 *plan, ui
 											  XLogRecPtr source_lsn, XLogRecPtr source_end_lsn,
 											  bool members, uint32 page)
 {
+	RfSideOnlineOperationV1 expanded;
 	uint32 per_page
 		= members ? CLUSTER_NATIVE_MX_MEMBERS_PER_PAGE : CLUSTER_NATIVE_MX_OFFSETS_PER_PAGE;
 	uint32 source_index = UINT32_MAX;
@@ -88,7 +181,7 @@ rf_side_online_plan_multixact_page_retired_v1(const RfSideOnlinePlanV1 *plan, ui
 		|| rf_side_online_plan_origin_operation_count_v1(plan, (uint16)origin_thread) == UINT32_MAX)
 		return false;
 	for (uint32 i = 0; i < plan->operation_count; i++) {
-		const RfSideOnlineOperationV1 *entry = &plan->operations[i];
+		const RfSideOnlineOperationV1 *entry = side_operation_at(plan, i, &expanded);
 		const ClusterSideProjectionOperationV1 *op = &entry->projection;
 		uint32 first, last;
 
@@ -111,7 +204,7 @@ rf_side_online_plan_multixact_page_retired_v1(const RfSideOnlinePlanV1 *plan, ui
 	if (source_index == UINT32_MAX)
 		return false;
 	for (uint32 i = source_index + 1; i < plan->operation_count; i++) {
-		const RfSideOnlineOperationV1 *entry = &plan->operations[i];
+		const RfSideOnlineOperationV1 *entry = side_operation_at(plan, i, &expanded);
 		const ClusterSideProjectionOperationV1 *op = &entry->projection;
 		uint32 first, last;
 
@@ -195,7 +288,10 @@ side_record_identity_validate(RfSideOnlinePlanV1 *plan, const RfDetachedRecordPl
 static bool
 side_ensure_operation_capacity(RfSideOnlinePlanV1 *plan)
 {
-	RfSideOnlineOperationV1 *operations;
+	bool pi = plan->purpose == RF_SIDE_PLAN_PI_CONTRIBUTIONS;
+	Size width = pi ? sizeof(*plan->pi_operations) : sizeof(*plan->operations);
+	void *old = pi ? (void *)plan->pi_operations : (void *)plan->operations;
+	void *entries;
 	uint32 capacity;
 	Size delta;
 
@@ -204,24 +300,106 @@ side_ensure_operation_capacity(RfSideOnlinePlanV1 *plan)
 	capacity = plan->operation_capacity == 0 ? 16 : plan->operation_capacity * 2;
 	if (capacity < plan->operation_capacity)
 		return false;
-	delta = (Size)(capacity - plan->operation_capacity) * sizeof(*operations);
+	delta = (Size)(capacity - plan->operation_capacity) * width;
 	if (!side_plan_reserve(plan, delta))
 		return false;
-	if (plan->operations == NULL)
-		operations = (RfSideOnlineOperationV1 *)side_alloc0((Size)capacity * sizeof(*operations));
-	else {
-		operations = (RfSideOnlineOperationV1 *)side_realloc(plan->operations,
-															 (Size)capacity * sizeof(*operations));
-		if (operations != NULL)
-			memset(operations + plan->operation_capacity, 0, delta);
-	}
-	if (operations == NULL) {
+	entries = old == NULL ? side_alloc0((Size)capacity * width)
+						  : side_realloc(old, (Size)capacity * width);
+	if (entries == NULL) {
 		plan->memory_used -= delta;
 		return false;
 	}
-	plan->operations = operations;
+	if (pi)
+		plan->pi_operations = entries;
+	else
+		plan->operations = entries;
 	plan->operation_capacity = capacity;
 	return true;
+}
+
+/* Keep offsets into the original payload arena stable. Separate fixed-size
+ * chunks for the decoded fields avoid doubling a large arena at the budget
+ * boundary and permit a pointer-sized index for every operation. */
+static SidePiOperation *
+side_pi_append(RfSideOnlinePlanV1 *plan, const RfSideOnlineOperationV1 *op)
+{
+	SidePiChunk *chunk = plan->pi_chunks;
+	SidePiOperation *pi;
+	Size offset = 0, length = 0, bytes;
+	const char *detail;
+
+	switch (op->kind) {
+	case RF_SIDE_ONLINE_OPERATION_XACT:
+		offset = offsetof(RfSideOnlineOperationV1, xact);
+		/* Only prepared records populate the binding, GID or 2PC arrays. */
+		length = (op->xact.kind == RF_SIDE_XACT_COMMIT || op->xact.kind == RF_SIDE_XACT_ABORT)
+					 ? offsetof(RfSideXactOperationV1, prepare_binding)
+					 : sizeof(op->xact);
+		break;
+	case RF_SIDE_ONLINE_OPERATION_UNDO:
+		offset = offsetof(RfSideOnlineOperationV1, undo);
+		length = sizeof(op->undo);
+		break;
+	case RF_SIDE_ONLINE_OPERATION_PROJECTION:
+		offset = offsetof(RfSideOnlineOperationV1, projection);
+		length = sizeof(op->projection);
+		break;
+	case RF_SIDE_ONLINE_OPERATION_SPACE:
+		offset = offsetof(RfSideOnlineOperationV1, space_key);
+		length = sizeof(op->space_key);
+		break;
+	case RF_SIDE_ONLINE_OPERATION_NATIVE_CONTROL:
+	case RF_SIDE_ONLINE_OPERATION_NATIVE_STRUCTURE:
+		break;
+	default:
+		return NULL;
+	}
+	StaticAssertStmt(sizeof(*op) < UINT16_MAX, "SIDE compact operation offsets overflow");
+	detail = (const char *)op + offset;
+	/* Decoders zero their output. Preserve the exact populated prefix,
+	 * including any sparse prepared arrays, and restore its zero suffix. */
+	while (length != 0 && detail[length - 1] == 0)
+		length--;
+	bytes = MAXALIGN(offsetof(SidePiOperation, detail) + length);
+	if (chunk == NULL || bytes > chunk->capacity - chunk->used) {
+		Size available = plan->memory_budget - plan->memory_used;
+		Size header = offsetof(SidePiChunk, data);
+		Size capacity;
+
+		if (available < header + bytes)
+			return NULL;
+		capacity = Max(bytes, Min((Size)65536, plan->memory_budget / 64));
+		capacity = Min(capacity, available - header);
+		if (!side_plan_reserve(plan, header + capacity))
+			return NULL;
+		chunk = side_alloc0(header + capacity);
+		if (chunk == NULL) {
+			plan->memory_used -= header + capacity;
+			return NULL;
+		}
+		chunk->previous = plan->pi_chunks;
+		chunk->capacity = capacity;
+		plan->pi_chunks = chunk;
+	}
+	pi = (SidePiOperation *)(chunk->data + chunk->used);
+	chunk->used += bytes;
+	pi->participant = op->identity.participant_index;
+	pi->read_lsn = op->identity.record.read_rec_ptr;
+	pi->end_lsn = op->identity.record.end_rec_ptr;
+	pi->crc = op->identity.record.record_crc;
+	pi->rmid = op->identity.record.rmid;
+	pi->info = op->identity.record.info;
+	pi->control_scn = op->control_scn;
+	pi->source_xid = op->source_xid;
+	pi->route = op->route;
+	pi->kind = op->kind;
+	pi->payload_offset = op->owned_payload_offset;
+	pi->payload_length = op->owned_payload_length;
+	pi->history_only = op->history_only;
+	pi->detail_offset = offset;
+	pi->detail_length = length;
+	memcpy(pi->detail, detail, length);
+	return pi;
 }
 
 static bool
@@ -342,7 +520,9 @@ side_operation_space_input(const RfSideOnlinePlanV1 *plan, const RfSideOnlineOpe
 		ClusterSpaceStructureChange drop;
 
 		if (op->owned_payload_length != op->xact.completion_payload_length
-			|| !rf_side_xact_structural_preflight_v1(&op->xact))
+			|| (plan->purpose == RF_SIDE_PLAN_PI_CONTRIBUTIONS
+					? !rf_side_xact_inspection_preflight_v1(&op->xact)
+					: !rf_side_xact_structural_preflight_v1(&op->xact)))
 			return false;
 		candidate.data = (const uint8 *)candidate.data + op->xact.space_drop_offset
 						 + (Size)item * CLUSTER_SPACE_STRUCTURE_WAL_BYTES;
@@ -557,7 +737,7 @@ rf_side_online_plan_create_v1(const RfSideOnlinePlanRequestV1 *request,
 							  RfSideOnlinePlanV1 **out_plan)
 {
 	RfSideOnlinePlanV1 *plan;
-	Size budget;
+	Size budget, max_budget;
 	Size arrays_size;
 	uint32 i;
 
@@ -565,12 +745,18 @@ rf_side_online_plan_create_v1(const RfSideOnlinePlanRequestV1 *request,
 		return RF_PAGE_PROOF_DETAIL_INVALID_ARGUMENT;
 	*out_plan = NULL;
 	if (request == NULL || request->system_identifier == 0
+		|| (request->purpose != RF_SIDE_PLAN_RECOVERY
+			&& request->purpose != RF_SIDE_PLAN_PI_CONTRIBUTIONS)
+		|| (request->purpose == RF_SIDE_PLAN_PI_CONTRIBUTIONS && request->redo_starts != NULL)
 		|| !side_bytes_nonzero(request->storage_uuid, 16) || request->physical_cuts == NULL
 		|| request->participant_count == 0
 		|| request->participant_count > RF_PAGE_STABLE_MAX_PARTICIPANTS)
 		return RF_PAGE_PROOF_DETAIL_INVALID_ARGUMENT;
-	budget = request->memory_budget == 0 ? RF_SIDE_ONLINE_PLAN_MAX_BYTES : request->memory_budget;
-	if (budget > RF_SIDE_ONLINE_PLAN_MAX_BYTES || budget < sizeof(*plan))
+	max_budget = request->purpose == RF_SIDE_PLAN_PI_CONTRIBUTIONS
+					 ? RF_SIDE_PI_CONTRIBUTIONS_MAX_BYTES
+					 : RF_SIDE_ONLINE_PLAN_MAX_BYTES;
+	budget = request->memory_budget == 0 ? max_budget : request->memory_budget;
+	if (budget > max_budget || budget < sizeof(*plan))
 		return RF_PAGE_PROOF_DETAIL_INVALID_ARGUMENT;
 	for (i = 0; i < request->participant_count; i++) {
 		const RfContributorStreamCutV1 *cut = &request->physical_cuts[i];
@@ -625,6 +811,7 @@ rf_side_online_plan_create_v1(const RfSideOnlinePlanRequestV1 *request,
 								   ? request->redo_starts[i]
 								   : request->physical_cuts[i].scan_begin_inclusive;
 	plan->magic = RF_SIDE_ONLINE_PLAN_MAGIC;
+	plan->purpose = request->purpose;
 	plan->system_identifier = request->system_identifier;
 	memcpy(plan->storage_uuid, request->storage_uuid, 16);
 	plan->participant_count = request->participant_count;
@@ -816,7 +1003,7 @@ side_decode_record(RfSideOnlinePlanV1 *plan, const RfDetachedRecordPlanV1 *recor
 {
 	RfPageProofDetailV1 detail;
 
-	if (plan == NULL || plan->magic != RF_SIDE_ONLINE_PLAN_MAGIC || plan->sealed)
+	if (plan == NULL || plan->magic != RF_SIDE_ONLINE_PLAN_MAGIC || plan->sealed || plan->failed)
 		return RF_PAGE_PROOF_DETAIL_INVALID_ARGUMENT;
 	detail = side_record_identity_validate(plan, record_plan, identity);
 	if (detail != RF_PAGE_PROOF_DETAIL_OK)
@@ -853,12 +1040,16 @@ side_decode_record(RfSideOnlinePlanV1 *plan, const RfDetachedRecordPlanV1 *recor
 			*payload = (const uint8 *)XLogRecGetData(record_plan->source_record);
 		} else if (record_plan->route.rmid == RM_XACT_ID
 				   && record_plan->route.codec_id == RF_ROUTE_CODEC_SIDE_STANDARD) {
-			if (!rf_side_xact_decode_v1(record_plan->source_record, plan->system_identifier,
-										identity->record.origin_thread, &candidate->xact))
+			if (!(plan->purpose == RF_SIDE_PLAN_PI_CONTRIBUTIONS
+					  ? rf_side_xact_inspect_pi_v1(record_plan->source_record,
+												   plan->system_identifier,
+												   identity->record.origin_thread, &candidate->xact)
+					  : rf_side_xact_decode_v1(record_plan->source_record, plan->system_identifier,
+											   identity->record.origin_thread, &candidate->xact)))
 				return RF_PAGE_PROOF_DETAIL_SIDE_INCOMPLETE;
 			candidate->kind = RF_SIDE_ONLINE_OPERATION_XACT;
 			if (candidate->xact.kind == RF_SIDE_XACT_PREPARE
-				|| candidate->xact.space_drop_count != 0) {
+				|| candidate->xact.completion_payload_length != 0) {
 				uint32 length = XLogRecGetDataLen(record_plan->source_record);
 				uint32 expected = candidate->xact.kind == RF_SIDE_XACT_PREPARE
 									  ? candidate->xact.prepare_payload_length
@@ -882,7 +1073,9 @@ side_decode_record(RfSideOnlinePlanV1 *plan, const RfDetachedRecordPlanV1 *recor
 				   && record_plan->route.codec_id == RF_ROUTE_CODEC_SIDE_CLUSTER_UNDO) {
 			uint32 length = XLogRecGetDataLen(record_plan->source_record);
 			if (!cluster_undo_decode(record_plan->source_record, &candidate->undo)
-				|| !cluster_undo_preflight(&candidate->undo)
+				|| (plan->purpose == RF_SIDE_PLAN_PI_CONTRIBUTIONS
+						? !cluster_undo_inspect_pi(&candidate->undo)
+						: !cluster_undo_preflight(&candidate->undo))
 				|| candidate->undo.instance != identity->record.origin_thread
 				|| candidate->undo.payload_offset > length
 				|| candidate->undo.payload_length > length - candidate->undo.payload_offset)
@@ -891,9 +1084,31 @@ side_decode_record(RfSideOnlinePlanV1 *plan, const RfDetachedRecordPlanV1 *recor
 			candidate->owned_payload_length = candidate->undo.payload_length;
 			*payload = (const uint8 *)XLogRecGetData(record_plan->source_record)
 					   + candidate->undo.payload_offset;
+			if (plan->purpose == RF_SIDE_PLAN_PI_CONTRIBUTIONS
+				&& candidate->undo.kind == CLUSTER_UNDO_KIND_TT_CTRC_RELEASE) {
+				candidate->owned_payload_length = length;
+				*payload = (const uint8 *)XLogRecGetData(record_plan->source_record);
+			}
 		} else if (record_plan->route.rmid == RM_SMGR_ID
 				   && record_plan->route.codec_id == RF_ROUTE_CODEC_SIDE_STANDARD) {
-			if (!side_space_decode(plan, record_plan, candidate))
+			if (plan->purpose == RF_SIDE_PLAN_PI_CONTRIBUTIONS
+				&& record_plan->route.normalized_info == XLOG_SMGR_CREATE) {
+				xl_smgr_create create;
+				if (XLogRecHasAnyBlockRefs(record_plan->source_record)
+					|| XLogRecGetInfo(record_plan->source_record)
+						   != (XLOG_SMGR_CREATE | XLR_SPECIAL_REL_UPDATE)
+					|| XLogRecGetDataLen(record_plan->source_record) != sizeof(create))
+					return RF_PAGE_PROOF_DETAIL_SIDE_INCOMPLETE;
+				memcpy(&create, XLogRecGetData(record_plan->source_record), sizeof(create));
+				/* Other fork creation has no demonstrated typed pairing here. */
+				if (create.forkNum != MAIN_FORKNUM || create.rlocator.relNumber == 0
+					|| !OidIsValid(create.rlocator.spcOid)
+					|| ((create.rlocator.spcOid == GLOBALTABLESPACE_OID)
+						!= (create.rlocator.dbOid == InvalidOid)))
+					return RF_PAGE_PROOF_DETAIL_SIDE_INCOMPLETE;
+				candidate->kind = RF_SIDE_ONLINE_OPERATION_NATIVE_STRUCTURE;
+				candidate->owned_payload_length = sizeof(create);
+			} else if (!side_space_decode(plan, record_plan, candidate))
 				return RF_PAGE_PROOF_DETAIL_SIDE_INCOMPLETE;
 			*payload = (const uint8 *)XLogRecGetData(record_plan->source_record);
 		} else if ((record_plan->route.rmid == RM_CLOG_ID
@@ -910,6 +1125,8 @@ side_decode_record(RfSideOnlinePlanV1 *plan, const RfDetachedRecordPlanV1 *recor
 			return RF_PAGE_PROOF_DETAIL_OPCODE_UNSUPPORTED;
 		candidate->identity = *identity;
 		candidate->route = record_plan->route;
+		candidate->purpose = plan->purpose;
+		candidate->source_xid = XLogRecGetXid(record_plan->source_record);
 		candidate->history_only
 			= identity->record.end_rec_ptr <= plan->redo_starts[identity->participant_index];
 	} else if (record_plan->route.record_owner != RF_ROUTE_OWNER_PAGE_CODEC
@@ -928,19 +1145,47 @@ rf_side_online_plan_feed_record_v1(RfSideOnlinePlanV1 *plan,
 	RfPageProofDetailV1 detail;
 
 	detail = side_decode_record(plan, record_plan, identity, &candidate, &payload);
-	if (detail != RF_PAGE_PROOF_DETAIL_OK)
+	if (detail != RF_PAGE_PROOF_DETAIL_OK) {
+		if (plan != NULL && plan->magic == RF_SIDE_ONLINE_PLAN_MAGIC
+			&& plan->purpose == RF_SIDE_PLAN_PI_CONTRIBUTIONS)
+			plan->failed = true;
 		return detail;
+	}
 	if (candidate.kind != RF_SIDE_ONLINE_OPERATION_INVALID) {
 		if (!side_ensure_operation_capacity(plan)
-			|| !side_ensure_payload_capacity(plan, candidate.owned_payload_length))
+			|| !side_ensure_payload_capacity(plan, candidate.owned_payload_length)) {
+			if (plan->purpose == RF_SIDE_PLAN_PI_CONTRIBUTIONS)
+				plan->failed = true;
 			return RF_PAGE_PROOF_DETAIL_CAPACITY;
+		}
 		candidate.owned_payload_offset = plan->owned_payload_bytes;
+		if (plan->purpose == RF_SIDE_PLAN_PI_CONTRIBUTIONS) {
+			SidePiOperation *pi = side_pi_append(plan, &candidate);
+			uint32 next = plan->operation_count + 1;
+
+			if (pi == NULL) {
+				plan->failed = true;
+				return RF_PAGE_PROOF_DETAIL_CAPACITY;
+			}
+			plan->pi_operations[plan->operation_count] = pi;
+			if (candidate.kind == RF_SIDE_ONLINE_OPERATION_NATIVE_STRUCTURE
+				|| side_operation_space_count(&candidate) != 0) {
+				if (plan->last_structure != 0)
+					plan->pi_operations[plan->last_structure - 1]->next_structure = next;
+				else
+					plan->first_structure = next;
+				plan->last_structure = next;
+			}
+		} else
+			plan->operations[plan->operation_count] = candidate;
 		if (candidate.owned_payload_length > 0) {
 			memcpy(plan->owned_payload + candidate.owned_payload_offset, payload,
 				   candidate.owned_payload_length);
 			plan->owned_payload_bytes += candidate.owned_payload_length;
 		}
-		plan->operations[plan->operation_count++] = candidate;
+		plan->operation_count++;
+		if (candidate.kind == RF_SIDE_ONLINE_OPERATION_NATIVE_STRUCTURE)
+			plan->native_structure_count++;
 	}
 	plan->participant_seen[identity->participant_index] = true;
 	plan->last_record_end[identity->participant_index] = identity->record.end_rec_ptr;
@@ -950,19 +1195,24 @@ rf_side_online_plan_feed_record_v1(RfSideOnlinePlanV1 *plan,
 bool
 rf_side_online_plan_bind_database_v1(RfSideOnlinePlanV1 *plan, uint64 database_incarnation)
 {
+	RfSideOnlineOperationV1 expanded;
 	if (plan == NULL || plan->magic != RF_SIDE_ONLINE_PLAN_MAGIC || plan->sealed
 		|| database_incarnation == 0
 		|| (plan->database_incarnation != 0 && plan->database_incarnation != database_incarnation))
 		return false;
-	for (uint32 i = 0; i < plan->operation_count; i++)
-		for (uint32 j = 0; j < side_operation_space_count(&plan->operations[i]); j++) {
+	for (uint32 i = side_structure_next(plan, UINT32_MAX); i < plan->operation_count;
+		 i = side_structure_next(plan, i)) {
+		const RfSideOnlineOperationV1 *op = side_operation_at(plan, i, &expanded);
+
+		for (uint32 j = 0; j < side_operation_space_count(op); j++) {
 			ClusterSpaceIdentityKey key;
 			ClusterSpaceRecoveryInput input;
 
-			if (!side_operation_space_input(plan, &plan->operations[i], j, &key, &input)
+			if (!side_operation_space_input(plan, op, j, &key, &input)
 				|| key.database_incarnation != database_incarnation)
 				return false;
 		}
+	}
 	plan->database_incarnation = database_incarnation;
 	return true;
 }
@@ -981,8 +1231,8 @@ rf_side_online_plan_replay_start_matches_v1(const RfSideOnlinePlanV1 *plan, uint
 											XLogRecPtr native_redo)
 {
 	if (plan == NULL || plan->magic != RF_SIDE_ONLINE_PLAN_MAGIC || !plan->sealed
-		|| database_incarnation == 0 || plan->database_incarnation != database_incarnation
-		|| XLogRecPtrIsInvalid(native_redo))
+		|| plan->purpose != RF_SIDE_PLAN_RECOVERY || database_incarnation == 0
+		|| plan->database_incarnation != database_incarnation || XLogRecPtrIsInvalid(native_redo))
 		return false;
 	for (uint32 i = 0; i < plan->participant_count; i++)
 		if (plan->physical_cuts[i].failed_thread == thread
@@ -1023,6 +1273,7 @@ side_plan_prepare_space(const RfSideOnlinePlanV1 *plan, const ClusterSpaceIdenti
 						uint32 capacity, uint32 *out_count, ClusterSpaceRecoveryImage *out,
 						bool prefix, uint32 through)
 {
+	RfSideOnlineOperationV1 expanded;
 	ClusterSpaceRecoveryInput *inputs = NULL;
 	uint32 *indices = NULL, *sorted = NULL;
 	ClusterSpaceRecoveryImage prepared;
@@ -1040,16 +1291,20 @@ side_plan_prepare_space(const RfSideOnlinePlanV1 *plan, const ClusterSpaceIdenti
 		|| expected->system_identifier != plan->system_identifier
 		|| memcmp(expected->storage_uuid, plan->storage_uuid, 16) != 0)
 		return RF_PAGE_PROOF_DETAIL_IDENTITY_MISMATCH;
-	for (uint32 i = 0; i < plan->operation_count; i++)
-		for (uint32 j = 0; j < side_operation_replay_space_count(&plan->operations[i]); j++) {
+	for (uint32 i = side_structure_next(plan, UINT32_MAX); i < plan->operation_count;
+		 i = side_structure_next(plan, i)) {
+		const RfSideOnlineOperationV1 *op = side_operation_at(plan, i, &expanded);
+
+		for (uint32 j = 0; j < side_operation_replay_space_count(op); j++) {
 			ClusterSpaceIdentityKey key;
 			ClusterSpaceRecoveryInput input;
 
-			if (!side_operation_space_input(plan, &plan->operations[i], j, &key, &input))
+			if (!side_operation_space_input(plan, op, j, &key, &input))
 				return RF_PAGE_PROOF_DETAIL_SIDE_INCOMPLETE;
 			if (RelFileLocatorEquals(key.locator, expected->locator))
 				count++;
 		}
+	}
 	if (count == 0)
 		return RF_PAGE_PROOF_DETAIL_COMPONENT_INCOMPLETE;
 	if (prefix && through >= count)
@@ -1069,8 +1324,9 @@ side_plan_prepare_space(const RfSideOnlinePlanV1 *plan, const ClusterSpaceIdenti
 		detail = RF_PAGE_PROOF_DETAIL_OOM;
 		goto done;
 	}
-	for (uint32 i = 0; i < plan->operation_count; i++) {
-		const RfSideOnlineOperationV1 *op = &plan->operations[i];
+	for (uint32 i = side_structure_next(plan, UINT32_MAX); i < plan->operation_count;
+		 i = side_structure_next(plan, i)) {
+		const RfSideOnlineOperationV1 *op = side_operation_at(plan, i, &expanded);
 
 		for (uint32 j = 0; j < side_operation_replay_space_count(op); j++) {
 			ClusterSpaceIdentityKey key;
@@ -1156,16 +1412,18 @@ bool
 rf_side_online_plan_contains_commit_v1(const RfSideOnlinePlanV1 *plan,
 									   const RfSideXactOperationV1 *operation)
 {
+	RfSideOnlineOperationV1 expanded;
 	if (plan == NULL || plan->magic != RF_SIDE_ONLINE_PLAN_MAGIC || !plan->sealed
 		|| operation == NULL || operation->kind != RF_SIDE_XACT_COMMIT
 		|| rf_side_online_plan_origin_operation_count_v1(plan, operation->origin_thread)
 			   == UINT32_MAX)
 		return false;
-	for (uint32 i = 0; i < plan->operation_count; i++)
-		if (!plan->operations[i].history_only
-			&& plan->operations[i].kind == RF_SIDE_ONLINE_OPERATION_XACT
-			&& memcmp(&plan->operations[i].xact, operation, sizeof(*operation)) == 0)
+	for (uint32 i = 0; i < plan->operation_count; i++) {
+		const RfSideOnlineOperationV1 *op = side_operation_at(plan, i, &expanded);
+		if (!op->history_only && op->kind == RF_SIDE_ONLINE_OPERATION_XACT
+			&& memcmp(&op->xact, operation, sizeof(*operation)) == 0)
 			return true;
+	}
 	return false;
 }
 
@@ -1223,6 +1481,7 @@ side_plan_prepare_slots(const RfSideOnlinePlanV1 *plan, uint8 instance, uint32 s
 						uint32 begin, uint32 end, const char *base, const char *observed,
 						bool full_image, RfSideUndoHeaderImageV1 *prepared)
 {
+	RfSideOnlineOperationV1 expanded;
 	PGAlignedBlock scratch;
 	const UndoSegmentHeaderData *original = (const UndoSegmentHeaderData *)observed;
 	UndoSegmentHeaderData *candidate = (UndoSegmentHeaderData *)scratch.data;
@@ -1238,7 +1497,7 @@ side_plan_prepare_slots(const RfSideOnlinePlanV1 *plan, uint8 instance, uint32 s
 		if (full_image && original != NULL)
 			proved = memcmp(&candidate->tt_slots[s], &original->tt_slots[s], sizeof(TTSlot)) == 0;
 		for (uint32 i = begin; i < end; i++) {
-			const RfSideOnlineOperationV1 *op = &plan->operations[i];
+			const RfSideOnlineOperationV1 *op = side_operation_at(plan, i, &expanded);
 			ClusterUndoHeaderPrepareResultV1 result;
 			uint16 slot;
 
@@ -1297,7 +1556,7 @@ side_plan_prepare_slots(const RfSideOnlinePlanV1 *plan, uint8 instance, uint32 s
 	}
 	/* RECYCLE changes no slot and follows the same exact generation. */
 	for (uint32 i = begin; i < end; i++) {
-		const RfSideOnlineOperationV1 *op = &plan->operations[i];
+		const RfSideOnlineOperationV1 *op = side_operation_at(plan, i, &expanded);
 
 		if (op->kind == RF_SIDE_ONLINE_OPERATION_UNDO && op->undo.instance == instance
 			&& op->undo.segment_id == segment
@@ -1318,6 +1577,7 @@ rf_side_online_plan_prepare_undo_block_v1(const RfSideOnlinePlanV1 *plan, uint8 
 										  uint32 segment_id, uint32 block_no,
 										  RfSideUndoBlockImageV1 *out)
 {
+	RfSideOnlineOperationV1 expanded;
 	RfSideUndoBlockImageV1 prepared;
 	bool anchored = false;
 	Size scratch = sizeof(prepared) + BLCKSZ;
@@ -1332,7 +1592,7 @@ rf_side_online_plan_prepare_undo_block_v1(const RfSideOnlinePlanV1 *plan, uint8 
 	memset(&prepared, 0, sizeof(prepared));
 	prepared.source_index = UINT32_MAX;
 	for (uint32 i = 0; i < plan->operation_count; i++) {
-		const RfSideOnlineOperationV1 *op = &plan->operations[i];
+		const RfSideOnlineOperationV1 *op = side_operation_at(plan, i, &expanded);
 		const ClusterUndoDecoded *d = &op->undo;
 
 		if (op->kind != RF_SIDE_ONLINE_OPERATION_UNDO || d->instance != instance
@@ -1365,6 +1625,7 @@ rf_side_online_plan_prepare_undo_header_v1(const RfSideOnlinePlanV1 *plan, uint8
 										   uint32 segment_id, const char *base,
 										   RfSideUndoHeaderImageV1 *out)
 {
+	RfSideOnlineOperationV1 expanded, prior_expanded;
 	RfSideUndoHeaderImageV1 prepared;
 	PGAlignedBlock seed;
 	Size scratch = sizeof(prepared) + 4 * BLCKSZ;
@@ -1382,7 +1643,7 @@ rf_side_online_plan_prepare_undo_header_v1(const RfSideOnlinePlanV1 *plan, uint8
 	prepared.source_index = UINT32_MAX;
 	base_valid = base != NULL && UndoSegmentHeader_identity_matches(base, segment_id, instance);
 	for (uint32 i = 0; i < plan->operation_count; i++) {
-		const RfSideOnlineOperationV1 *op = &plan->operations[i];
+		const RfSideOnlineOperationV1 *op = side_operation_at(plan, i, &expanded);
 		uint16 slot;
 
 		if (side_plan_slot_operation(op, instance, segment_id, &slot))
@@ -1402,7 +1663,7 @@ rf_side_online_plan_prepare_undo_header_v1(const RfSideOnlinePlanV1 *plan, uint8
 	if (first_image == UINT32_MAX)
 		memcpy(seed.data, base, BLCKSZ);
 	else {
-		const RfSideOnlineOperationV1 *op = &plan->operations[first_image];
+		const RfSideOnlineOperationV1 *op = side_operation_at(plan, first_image, &expanded);
 
 		if (cluster_undo_prepare_header_v1(&op->undo,
 										   plan->owned_payload + op->owned_payload_offset,
@@ -1419,7 +1680,7 @@ rf_side_online_plan_prepare_undo_header_v1(const RfSideOnlinePlanV1 *plan, uint8
 	prepared.page = seed;
 	for (uint32 i = 0; i <= plan->operation_count; i++) {
 		const RfSideOnlineOperationV1 *op
-			= i == plan->operation_count ? NULL : &plan->operations[i];
+			= i == plan->operation_count ? NULL : side_operation_at(plan, i, &expanded);
 		const char *target;
 
 		if (op != NULL) {
@@ -1434,7 +1695,8 @@ rf_side_online_plan_prepare_undo_header_v1(const RfSideOnlinePlanV1 *plan, uint8
 					return RF_PAGE_PROOF_DETAIL_SIDE_INCOMPLETE;
 				for (uint32 j = begin; j < i; j++) {
 					uint16 slot;
-					const RfSideOnlineOperationV1 *prior = &plan->operations[j];
+					const RfSideOnlineOperationV1 *prior
+						= side_operation_at(plan, j, &prior_expanded);
 					if (side_plan_slot_operation(prior, instance, segment_id, &slot)
 						|| (prior->kind == RF_SIDE_ONLINE_OPERATION_UNDO
 							&& prior->undo.instance == instance
@@ -1502,6 +1764,7 @@ side_space_input_compare(const void *a, const void *b)
 static RfPageProofDetailV1
 side_space_sources_seal(RfSideOnlinePlanV1 *plan)
 {
+	RfSideOnlineOperationV1 expanded;
 	SideSpaceSourceInput *entries = NULL;
 	ClusterSpaceRecoveryInput *inputs = NULL;
 	ClusterSpaceIdentityKey *targets = NULL;
@@ -1511,8 +1774,9 @@ side_space_sources_seal(RfSideOnlinePlanV1 *plan)
 	size_t scratch;
 	RfPageProofDetailV1 detail = RF_PAGE_PROOF_DETAIL_VERSION_MISMATCH;
 
-	for (uint32 i = 0; i < plan->operation_count; i++) {
-		uint32 n = side_operation_replay_space_count(&plan->operations[i]);
+	for (uint32 i = side_structure_next(plan, UINT32_MAX); i < plan->operation_count;
+		 i = side_structure_next(plan, i)) {
+		uint32 n = side_operation_replay_space_count(side_operation_at(plan, i, &expanded));
 
 		if (n > UINT32_MAX - count)
 			return RF_PAGE_PROOF_DETAIL_CAPACITY;
@@ -1541,17 +1805,20 @@ side_space_sources_seal(RfSideOnlinePlanV1 *plan)
 		detail = RF_PAGE_PROOF_DETAIL_OOM;
 		goto done;
 	}
-	for (uint32 i = 0; i < plan->operation_count; i++)
-		for (uint32 j = 0; j < side_operation_replay_space_count(&plan->operations[i]); j++) {
+	for (uint32 i = side_structure_next(plan, UINT32_MAX); i < plan->operation_count;
+		 i = side_structure_next(plan, i)) {
+		const RfSideOnlineOperationV1 *op = side_operation_at(plan, i, &expanded);
+
+		for (uint32 j = 0; j < side_operation_replay_space_count(op); j++) {
 			SideSpaceSourceInput *entry = &entries[next++];
 
-			if (!side_operation_space_input(plan, &plan->operations[i], j, &entry->key,
-											&entry->input)
+			if (!side_operation_space_input(plan, op, j, &entry->key, &entry->input)
 				|| entry->key.database_incarnation != plan->database_incarnation) {
 				detail = RF_PAGE_PROOF_DETAIL_IDENTITY_MISMATCH;
 				goto done;
 			}
 		}
+	}
 	qsort(entries, count, sizeof(*entries), side_space_input_compare);
 	for (uint32 first = 0; first < count;) {
 		uint32 end = first + 1;
@@ -1582,6 +1849,160 @@ done:
 	return detail;
 }
 
+/* A participant may have an outstanding native CREATE for each locator.
+ * A second native CREATE before the first matching typed record is ambiguous. */
+typedef struct SideCreateSlot {
+	RelFileLocator locator;
+	uint32 participant;
+	uint32 index_plus_one;
+} SideCreateSlot;
+
+static SideCreateSlot *
+side_create_slot(SideCreateSlot *slots, uint32 mask, uint32 participant, RelFileLocator locator)
+{
+	uint32 hash = hash_combine(hash_combine(participant, locator.spcOid),
+							   hash_combine(locator.dbOid, locator.relNumber));
+	uint32 slot = murmurhash32(hash) & mask;
+
+	while (slots[slot].index_plus_one != 0
+		   && (slots[slot].participant != participant
+			   || !RelFileLocatorEquals(slots[slot].locator, locator)))
+		slot = (slot + 1) & mask;
+	return &slots[slot];
+}
+
+/* Match retained original operations once, in WAL input order, then discard
+ * the lookup workspace. Only the bound operation indices live past seal. */
+static RfPageProofDetailV1
+side_pi_structures_covered(RfSideOnlinePlanV1 *plan)
+{
+	RfSideOnlineOperationV1 expanded, prior_expanded;
+	SideNativeStructureIndex *indices;
+	SideCreateSlot *slots;
+	uint32 slot_count, natives = 0, matched = 0;
+	Size bytes, scratch;
+	RfPageProofDetailV1 detail = RF_PAGE_PROOF_DETAIL_SIDE_INCOMPLETE;
+
+	if (plan->native_structure_count == 0)
+		return RF_PAGE_PROOF_DETAIL_OK;
+	/* Count is bounded by the retained operation array (and its 256 MB budget). */
+	slot_count = pg_nextpower2_32(2 * plan->native_structure_count);
+	bytes = (Size)plan->native_structure_count * sizeof(*indices);
+	scratch = (Size)slot_count * sizeof(*slots);
+	if (!side_plan_reserve(plan, bytes + scratch))
+		return RF_PAGE_PROOF_DETAIL_CAPACITY;
+	indices = side_alloc0(bytes);
+	slots = side_alloc0(scratch);
+	if (indices == NULL || slots == NULL) {
+		detail = RF_PAGE_PROOF_DETAIL_OOM;
+		goto done;
+	}
+	for (uint32 i = side_structure_next(plan, UINT32_MAX); i < plan->operation_count;
+		 i = side_structure_next(plan, i)) {
+		const RfSideOnlineOperationV1 *op = side_operation_at(plan, i, &expanded);
+		uint32 participant = op->identity.participant_index;
+		SideCreateSlot *slot;
+
+		if (op->kind == RF_SIDE_ONLINE_OPERATION_NATIVE_STRUCTURE) {
+			xl_smgr_create create;
+
+			if (op->owned_payload_length != sizeof(create)
+				|| op->owned_payload_offset > plan->owned_payload_bytes
+				|| sizeof(create) > plan->owned_payload_bytes - op->owned_payload_offset)
+				goto done;
+			memcpy(&create, plan->owned_payload + op->owned_payload_offset, sizeof(create));
+			slot = side_create_slot(slots, slot_count - 1, participant, create.rlocator);
+			if (slot->index_plus_one != 0 && indices[slot->index_plus_one - 1].typed == UINT32_MAX)
+				goto done;
+			indices[natives].native = i;
+			indices[natives].typed = UINT32_MAX;
+			slot->participant = participant;
+			slot->locator = create.rlocator;
+			slot->index_plus_one = ++natives;
+		} else if (op->kind == RF_SIDE_ONLINE_OPERATION_SPACE
+				   && op->route.normalized_info == XLOG_SMGR_SPACE_IDENTITY) {
+			SideNativeStructureIndex *index;
+			const RfSideOnlineOperationV1 *native;
+			ClusterSpaceStructureChange change;
+
+			slot = side_create_slot(slots, slot_count - 1, participant, op->space_key.locator);
+			if (slot->index_plus_one == 0)
+				continue;
+			index = &indices[slot->index_plus_one - 1];
+			if (index->typed != UINT32_MAX)
+				continue;
+			native = side_operation_at(plan, index->native, &prior_expanded);
+			if (op->source_xid != native->source_xid
+				|| op->identity.record.read_rec_ptr < native->identity.record.end_rec_ptr
+				|| !cluster_space_structure_wal_decode(plan->owned_payload
+														   + op->owned_payload_offset,
+													   op->owned_payload_length, &change)
+				|| change.identity.action != CLUSTER_SPACE_WAL_CREATE)
+				goto done;
+			index->typed = i;
+			matched++;
+		}
+	}
+	if (matched == plan->native_structure_count) {
+		plan->native_structure_indices = indices;
+		indices = NULL;
+		detail = RF_PAGE_PROOF_DETAIL_OK;
+	}
+done:
+	if (indices != NULL)
+		side_free(indices);
+	if (slots != NULL)
+		side_free(slots);
+	plan->memory_used -= scratch;
+	if (detail != RF_PAGE_PROOF_DETAIL_OK)
+		plan->memory_used -= bytes;
+	return detail;
+}
+
+bool
+rf_side_online_plan_page_lifecycle_v1(const RfSideOnlinePlanV1 *plan,
+									  const RfPageOnlineTargetViewV1 *target)
+{
+	RfSideOnlineOperationV1 expanded;
+	if (plan == NULL || plan->magic != RF_SIDE_ONLINE_PLAN_MAGIC || !plan->sealed
+		|| plan->purpose != RF_SIDE_PLAN_PI_CONTRIBUTIONS || target == NULL
+		|| target->page_identity.system_identifier != plan->system_identifier
+		|| memcmp(target->page_identity.storage_uuid, plan->storage_uuid, 16) != 0)
+		return false;
+	for (uint32 i = 0; i < plan->native_structure_count; i++) {
+		const RfSideOnlineOperationV1 *creation
+			= side_operation_at(plan, plan->native_structure_indices[i].typed, &expanded);
+		ClusterSpaceStructureChange change;
+		const RfContributorVectorV1 *contributors = target->contributors;
+
+		if (!RelFileLocatorEquals(target->page_identity.locator, creation->space_key.locator))
+			continue;
+		if (!cluster_space_structure_wal_decode(plan->owned_payload
+													+ creation->owned_payload_offset,
+												creation->owned_payload_length, &change))
+			return false;
+		/* Fork creation/lifecycle for this locator must be proved too; a
+		 * MAIN creation does not grant an unrelated VM/FSM incarnation. */
+		if (contributors == NULL || contributors->edge_count == 0 || contributors->edges == NULL)
+			return false;
+		for (uint32 e = 0; e < contributors->edge_count; e++) {
+			const RfPageStableEdgeInputV1 *edge = &contributors->edges[e];
+
+			if (!rf_page_identity_equal_v1(&edge->page_identity, &target->page_identity)
+				|| memcmp(edge->edge.result_incarnation, change.identity.result.incarnation, 16)
+					   != 0
+				|| (edge->edge.before_kind == RF_PAGE_STATE_PRESENT
+					&& memcmp(edge->edge.before.segment_incarnation,
+							  change.identity.result.incarnation, 16)
+						   != 0)
+				|| (edge->participant_index == creation->identity.participant_index
+					&& edge->record_identity.read_rec_ptr < creation->identity.record.end_rec_ptr))
+				return false;
+		}
+	}
+	return true;
+}
+
 RfPageProofDetailV1
 rf_side_online_plan_seal_v1(RfSideOnlinePlanV1 *plan)
 {
@@ -1590,6 +2011,8 @@ rf_side_online_plan_seal_v1(RfSideOnlinePlanV1 *plan)
 
 	if (plan == NULL || plan->magic != RF_SIDE_ONLINE_PLAN_MAGIC || plan->sealed)
 		return RF_PAGE_PROOF_DETAIL_INVALID_ARGUMENT;
+	if (plan->failed)
+		return RF_PAGE_PROOF_DETAIL_COMPONENT_INCOMPLETE;
 	for (i = 0; i < plan->participant_count; i++) {
 		const RfContributorStreamCutV1 *cut = &plan->physical_cuts[i];
 		bool empty = (cut->flags & RF_CONTRIBUTOR_CUT_EXPLICIT_EMPTY) != 0;
@@ -1600,9 +2023,21 @@ rf_side_online_plan_seal_v1(RfSideOnlinePlanV1 *plan)
 					|| plan->last_record_end[i] != cut->scan_end_exclusive)))
 			return RF_PAGE_PROOF_DETAIL_SOURCE_GAP;
 	}
+	if (plan->purpose == RF_SIDE_PLAN_PI_CONTRIBUTIONS) {
+		detail = side_pi_structures_covered(plan);
+		if (detail != RF_PAGE_PROOF_DETAIL_OK)
+			return detail;
+	}
 	detail = side_space_sources_seal(plan);
-	if (detail != RF_PAGE_PROOF_DETAIL_OK)
+	if (detail != RF_PAGE_PROOF_DETAIL_OK) {
+		if (plan->native_structure_indices != NULL) {
+			side_free(plan->native_structure_indices);
+			plan->native_structure_indices = NULL;
+			plan->memory_used
+				-= (Size)plan->native_structure_count * sizeof(SideNativeStructureIndex);
+		}
 		return detail;
+	}
 	plan->sealed = true;
 	return RF_PAGE_PROOF_DETAIL_OK;
 }
@@ -1626,23 +2061,25 @@ rf_side_online_plan_space_target_count_v1(const RfSideOnlinePlanV1 *plan)
 uint32
 rf_side_online_plan_space_contribution_count_v1(const RfSideOnlinePlanV1 *plan, uint32 operation)
 {
+	RfSideOnlineOperationV1 expanded;
 	if (plan == NULL || plan->magic != RF_SIDE_ONLINE_PLAN_MAGIC || !plan->sealed
 		|| operation >= plan->operation_count)
 		return UINT32_MAX;
-	return side_operation_space_count(&plan->operations[operation]);
+	return side_operation_space_count(side_operation_at(plan, operation, &expanded));
 }
 
 bool
 rf_side_online_plan_contribution_owners_v1(const RfSideOnlinePlanV1 *plan, uint32 operation,
 										   RfSideContributionOwnersV1 *out)
 {
+	RfSideOnlineOperationV1 expanded;
 	const RfSideOnlineOperationV1 *op;
 	RfSideContributionOwnersV1 result = { 0 };
 
 	if (plan == NULL || plan->magic != RF_SIDE_ONLINE_PLAN_MAGIC || !plan->sealed
 		|| operation >= plan->operation_count || out == NULL)
 		return false;
-	op = &plan->operations[operation];
+	op = side_operation_at(plan, operation, &expanded);
 	/* Feed decoded every component under the original route and forbade
 	 * routed PAGE references without an owner. Do not turn a new typed kind
 	 * into an empty PCM census by default. */
@@ -1654,6 +2091,20 @@ rf_side_online_plan_contribution_owners_v1(const RfSideOnlinePlanV1 *plan, uint3
 		switch (op->xact.kind) {
 		case RF_SIDE_XACT_COMMIT:
 			result.owners = RF_SIDE_CONTRIBUTION_UNDO_HEADER | RF_SIDE_CONTRIBUTION_TERMINAL;
+			if (op->xact.pi_read_only) {
+				if (op->xact.invalidation_count != 0
+					|| XactCompletionRelcacheInitFileInval(op->xact.xinfo))
+					result.owners |= RF_SIDE_CONTRIBUTION_INVALIDATION;
+				if (op->xact.relation_count != 0)
+					result.owners |= RF_SIDE_CONTRIBUTION_NATIVE_STRUCTURE;
+				/* Native pgstat deletion remains its original completion
+				 * owner's duty, even without any completion flags. */
+				if ((op->xact.xinfo
+					 & (XACT_COMPLETION_FORCE_SYNC_COMMIT | XACT_COMPLETION_APPLY_FEEDBACK
+						| XACT_XINFO_HAS_AE_LOCKS | XACT_XINFO_HAS_DROPPED_STATS))
+					!= 0)
+					result.owners |= RF_SIDE_CONTRIBUTION_COMPLETION;
+			}
 			break;
 		case RF_SIDE_XACT_ABORT:
 			/* Its TT transition is a separate original UNDO record. */
@@ -1709,6 +2160,9 @@ rf_side_online_plan_contribution_owners_v1(const RfSideOnlinePlanV1 *plan, uint3
 	case RF_SIDE_ONLINE_OPERATION_NATIVE_CONTROL:
 		result.owners = RF_SIDE_CONTRIBUTION_NATIVE_CONTROL;
 		break;
+	case RF_SIDE_ONLINE_OPERATION_NATIVE_STRUCTURE:
+		result.owners = RF_SIDE_CONTRIBUTION_NATIVE_STRUCTURE;
+		break;
 	default:
 		return false;
 	}
@@ -1731,6 +2185,7 @@ side_space_input_contribution(const ClusterSpaceRecoveryInput *input,
 			|| change.action != CLUSTER_SPACE_RESERVATION_ADVANCE)
 			return false;
 		contribution.result = change.result.identity;
+		contribution.next_block = change.result.next_block;
 		contribution.result_token[1] = change.result_token;
 		contribution.page_mask = 2;
 	} else {
@@ -1739,6 +2194,7 @@ side_space_input_contribution(const ClusterSpaceRecoveryInput *input,
 		if (!cluster_space_structure_wal_decode(input->data, input->length, &change))
 			return false;
 		contribution.result = change.identity.result;
+		contribution.next_block = change.reservation.result.next_block;
 		contribution.result_token[0] = change.identity.result_token;
 		contribution.result_token[1] = change.reservation.result_token;
 		contribution.page_mask = 3;
@@ -1751,14 +2207,15 @@ bool
 rf_side_online_plan_space_contribution_v1(const RfSideOnlinePlanV1 *plan, uint32 operation,
 										  uint32 locator_index, RfSideSpaceContributionV1 *out)
 {
+	RfSideOnlineOperationV1 expanded;
 	ClusterSpaceIdentityKey key;
 	ClusterSpaceRecoveryInput input;
 	uint32 count = rf_side_online_plan_space_contribution_count_v1(plan, operation);
 
 	if (out == NULL || count == UINT32_MAX || locator_index >= count
 		|| plan->database_incarnation == 0
-		|| !side_operation_space_input(plan, &plan->operations[operation], locator_index, &key,
-									   &input)
+		|| !side_operation_space_input(plan, side_operation_at(plan, operation, &expanded),
+									   locator_index, &key, &input)
 		|| key.database_incarnation != plan->database_incarnation)
 		return false;
 	return side_space_input_contribution(&input, out);
@@ -1770,6 +2227,7 @@ side_space_ancestry(const RfSideOnlinePlanV1 *plan, const ClusterSpaceIdentityKe
 					bool *terminal, RfSideSpaceTerminalV1 *selected, const uint8 incarnation[16],
 					RfSideSpaceIncarnationEndV1 *ended)
 {
+	RfSideOnlineOperationV1 expanded;
 	ClusterSpaceRecoveryInput *inputs = NULL;
 	uint32 *operations = NULL, *order = NULL;
 	RfSideSpaceContributionV1 ancestor = { 0 }, completed = { 0 };
@@ -1795,13 +2253,16 @@ side_space_ancestry(const RfSideOnlinePlanV1 *plan, const ClusterSpaceIdentityKe
 		return false;
 	/* Replay deliberately omits history. Ancestry cannot: validate every
 	 * retained typed input for this locator before considering either end. */
-	for (uint32 i = 0; i < plan->operation_count; i++)
-		for (uint32 j = 0; j < side_operation_space_count(&plan->operations[i]); j++) {
+	for (uint32 i = side_structure_next(plan, UINT32_MAX); i < plan->operation_count;
+		 i = side_structure_next(plan, i)) {
+		const RfSideOnlineOperationV1 *op = side_operation_at(plan, i, &expanded);
+
+		for (uint32 j = 0; j < side_operation_space_count(op); j++) {
 			ClusterSpaceIdentityKey observed;
 			ClusterSpaceRecoveryInput input;
 			RfSideSpaceContributionV1 contribution;
 
-			if (!side_operation_space_input(plan, &plan->operations[i], j, &observed, &input))
+			if (!side_operation_space_input(plan, op, j, &observed, &input))
 				return false;
 			if (!RelFileLocatorEquals(observed.locator, key->locator))
 				continue;
@@ -1826,6 +2287,7 @@ side_space_ancestry(const RfSideOnlinePlanV1 *plan, const ClusterSpaceIdentityKe
 				completed_found = true;
 			}
 		}
+	}
 	if ((selected == NULL && !completed_found)
 		|| (selected == NULL && ended == NULL
 			&& (!ancestor_found
@@ -1845,11 +2307,14 @@ side_space_ancestry(const RfSideOnlinePlanV1 *plan, const ClusterSpaceIdentityKe
 	order = side_alloc0((Size)count * sizeof(*order));
 	if (inputs == NULL || operations == NULL || order == NULL)
 		goto done;
-	for (uint32 i = 0; i < plan->operation_count; i++)
-		for (uint32 j = 0; j < side_operation_space_count(&plan->operations[i]); j++) {
+	for (uint32 i = side_structure_next(plan, UINT32_MAX); i < plan->operation_count;
+		 i = side_structure_next(plan, i)) {
+		const RfSideOnlineOperationV1 *op = side_operation_at(plan, i, &expanded);
+
+		for (uint32 j = 0; j < side_operation_space_count(op); j++) {
 			ClusterSpaceIdentityKey observed;
 			ClusterSpaceRecoveryInput input;
-			if (!side_operation_space_input(plan, &plan->operations[i], j, &observed, &input))
+			if (!side_operation_space_input(plan, op, j, &observed, &input))
 				goto done;
 			if (!RelFileLocatorEquals(observed.locator, key->locator))
 				continue;
@@ -1858,6 +2323,7 @@ side_space_ancestry(const RfSideOnlinePlanV1 *plan, const ClusterSpaceIdentityKe
 			inputs[next] = input;
 			operations[next++] = i;
 		}
+	}
 	if (next != count || !cluster_space_recovery_order(inputs, count, key, order))
 		goto done;
 	for (uint32 i = 0; i < count; i++) {
@@ -1964,6 +2430,177 @@ rf_side_online_plan_space_terminal_v1(const RfSideOnlinePlanV1 *plan,
 }
 
 bool
+rf_side_online_plan_pi_storage_lifecycle_v1(const RfSideOnlinePlanV1 *plan,
+											const RfPageOnlineTargetViewV1 *target,
+											const ClusterWalSourceRef *sources, uint32 count,
+											const RfSidePiStorageCaptureV1 *capture)
+{
+	RfSideOnlineOperationV1 expanded;
+	ClusterSpaceIdentityKey key = { 0 };
+	RfSideSpaceTerminalV1 terminal;
+	RfSideSpaceContributionV1 captured = { 0 };
+	uint32 captured_operation = UINT32_MAX;
+	bool last, typed_seen = false, identity_seen = false, incarnation_ended = false;
+
+	if (plan == NULL || plan->magic != RF_SIDE_ONLINE_PLAN_MAGIC || !plan->sealed || plan->failed
+		|| plan->purpose != RF_SIDE_PLAN_PI_CONTRIBUTIONS || target == NULL || sources == NULL
+		|| count != plan->participant_count || count == 0 || plan->database_incarnation == 0
+		|| target->page_identity.forknum == SPACE_FORKNUM
+		|| !rf_page_version_present_v1(&target->expected_result)
+		|| !rf_side_online_plan_page_lifecycle_v1(plan, target))
+		return false;
+	key.system_identifier = plan->system_identifier;
+	key.database_incarnation = plan->database_incarnation;
+	memcpy(key.storage_uuid, plan->storage_uuid, 16);
+	key.locator = target->page_identity.locator;
+	for (uint32 i = 0; i < count; i++) {
+		const ClusterWalSourceRef *source = &sources[i];
+		const RfContributorStreamCutV1 *cut = &plan->physical_cuts[i];
+		if (source->claim.identity.system_identifier != key.system_identifier
+			|| source->claim.database_incarnation != key.database_incarnation
+			|| memcmp(source->claim.identity.storage_uuid, key.storage_uuid, 16) != 0
+			|| source->claim.identity.origin_thread_id != cut->failed_thread
+			|| source->claim.identity.origin_owner_incarnation == 0
+			|| source->claim.identity.origin_owner_incarnation != cut->origin_owner_incarnation
+			|| source->timeline != cut->timeline_id)
+			return false;
+	}
+	if (capture != NULL
+		&& (capture->key.system_identifier != key.system_identifier
+			|| capture->key.database_incarnation != key.database_incarnation
+			|| memcmp(capture->key.storage_uuid, key.storage_uuid, 16) != 0
+			|| !RelFileLocatorEquals(capture->key.locator, key.locator)
+			|| memcmp(capture->incarnation, target->expected_result.segment_incarnation, 16) != 0
+			|| capture->token == 0 || capture->token == UINT64_MAX || capture->batch_id == 0
+			|| capture->origin_boot == 0 || capture->origin_node < 0))
+		return false;
+	for (uint32 i = side_structure_next(plan, UINT32_MAX); i < plan->operation_count;
+		 i = side_structure_next(plan, i)) {
+		const RfSideOnlineOperationV1 *op = side_operation_at(plan, i, &expanded);
+
+		for (uint32 j = 0; j < side_operation_space_count(op); j++) {
+			ClusterSpaceIdentityKey observed;
+			ClusterSpaceRecoveryInput input;
+			if (!side_operation_space_input(plan, op, j, &observed, &input))
+				return false;
+			if (!RelFileLocatorEquals(observed.locator, key.locator))
+				continue;
+			typed_seen = true;
+			if (input.length == CLUSTER_SPACE_STRUCTURE_WAL_BYTES) {
+				ClusterSpaceStructureChange change;
+				identity_seen = true;
+				if (!cluster_space_structure_wal_decode(input.data, input.length, &change))
+					return false;
+				if ((change.identity.action == CLUSTER_SPACE_WAL_TRUNCATE
+					 || change.identity.action == CLUSTER_SPACE_WAL_TOMBSTONE)
+					&& memcmp(change.identity.expected.incarnation,
+							  target->expected_result.segment_incarnation, 16)
+						   == 0) {
+					/* Matching endpoint UUIDs cannot bridge an intervening
+					 * TRUNCATE or a later reuse of a tombstoned incarnation. */
+					if (change.identity.action == CLUSTER_SPACE_WAL_TRUNCATE)
+						return false;
+					incarnation_ended = true;
+				}
+			}
+		}
+	}
+	/* A receiver covers an already authenticated DATA fact, including the
+	 * original resident-identity producer. An empty retained SPACE set is
+	 * not a replacement identity for a new file observation. */
+	if (!typed_seen)
+		return capture == NULL;
+	/* A resident producer may predate the retained input's SPACE0 edge.
+	 * Cover any retained ADVANCE-only history through the original strict
+	 * SPACE1 ancestry; it cannot supply a new captured SPACE0 identity. */
+	if (!identity_seen)
+		return capture == NULL && rf_side_online_plan_space_terminal_v1(plan, &key, 1, &terminal)
+			   && terminal.contribution.result.state == CLUSTER_SPACE_IDENTITY_LIVE
+			   && memcmp(terminal.contribution.result.incarnation,
+						 target->expected_result.segment_incarnation, 16)
+					  == 0;
+	if (!rf_side_online_plan_space_terminal_v1(plan, &key, 0, &terminal)
+		|| memcmp(terminal.contribution.result.incarnation,
+				  target->expected_result.segment_incarnation, 16)
+			   != 0)
+		return false;
+	/* A captured SPACE0 token selects an exact retained identity, never a
+	 * PAGE token or a numerical predecessor. Ancestry includes history. */
+	if (capture != NULL) {
+		for (uint32 i = side_structure_next(plan, UINT32_MAX); i < plan->operation_count;
+			 i = side_structure_next(plan, i)) {
+			const RfSideOnlineOperationV1 *op = side_operation_at(plan, i, &expanded);
+
+			for (uint32 j = 0; j < side_operation_space_count(op); j++) {
+				RfSideSpaceContributionV1 item;
+				if (!rf_side_online_plan_space_contribution_v1(plan, i, j, &item))
+					return false;
+				if ((item.page_mask & 1) == 0 || item.result_token[0] != capture->token
+					|| !RelFileLocatorEquals(item.result.key.locator, key.locator)
+					|| memcmp(item.result.incarnation, capture->incarnation, 16) != 0)
+					continue;
+				if (captured_operation != UINT32_MAX
+					|| item.result.state != CLUSTER_SPACE_IDENTITY_LIVE)
+					return false;
+				captured = item;
+				captured_operation = i;
+			}
+		}
+		if (captured_operation == UINT32_MAX
+			|| !rf_side_online_plan_space_covers_v1(plan, &key, 0, captured_operation,
+													terminal.operation, &last)
+			|| !last)
+			return false;
+	}
+	if (terminal.contribution.result.state == CLUSTER_SPACE_IDENTITY_LIVE)
+		return !incarnation_ended;
+	if (terminal.contribution.result.state == CLUSTER_SPACE_IDENTITY_TOMBSTONED) {
+		RfSideSpaceIncarnationEndV1 end;
+		RfSideOnlineOperationV1 operation;
+		xl_xact_parsed_commit parsed;
+		uint32 markers = 0;
+		if (!rf_side_online_plan_space_incarnation_end_v1(
+				plan, &key, target->expected_result.segment_incarnation, terminal.operation, &end)
+			|| !end.terminal || end.operation != terminal.operation
+			|| end.change.identity.action != CLUSTER_SPACE_WAL_TOMBSTONE
+			|| !rf_side_online_plan_operation_v1(plan, end.operation, &operation)
+			|| operation.kind != RF_SIDE_ONLINE_OPERATION_XACT
+			|| operation.identity.record.rmid != RM_XACT_ID
+			|| (operation.identity.record.info & XLOG_XACT_OPMASK) != XLOG_XACT_COMMIT
+			|| operation.identity.participant_index >= count
+			|| !ParseCommitRecord(operation.identity.record.info,
+								  (xl_xact_commit *)operation.owned_payload,
+								  operation.owned_payload_length, &parsed))
+			return false;
+		if (capture != NULL) {
+			const ClusterWalSourceRef *source = &sources[operation.identity.participant_index];
+			uint8 before[CLUSTER_SPACE_IDENTITY_BYTES], expected[CLUSTER_SPACE_IDENTITY_BYTES];
+			if (end.change.identity.before_token != capture->token
+				|| source->claim.identity.origin_node_id != capture->origin_node
+				|| source->claim.identity.origin_owner_incarnation != capture->origin_boot
+				|| !cluster_space_identity_encode(&end.change.identity.expected, before,
+												  sizeof(before))
+				|| !cluster_space_identity_encode(&captured.result, expected, sizeof(expected))
+				|| memcmp(before, expected, sizeof(before)) != 0)
+				return false;
+		}
+		/* The authenticated DATA fact can be covered at a peer without a
+		 * fresh KO capture. The marker here is ancestry, not publication ACK. */
+		for (int i = 0; i < parsed.nmsgs; i++) {
+			const SharedInvalidationMessage *message = &parsed.msgs[i];
+			if (message->id != SHAREDINVALKO_COMMIT_ID)
+				continue;
+			if (!SharedInvalKoCommitIsValid(&message->ko))
+				return false;
+			if (capture == NULL || SharedInvalKoCommitBatchId(&message->ko) == capture->batch_id)
+				markers++;
+		}
+		return capture == NULL ? markers != 0 : markers == 1;
+	}
+	return false;
+}
+
+bool
 rf_side_online_plan_space_target_v1(const RfSideOnlinePlanV1 *plan, uint32 index,
 									ClusterSpaceIdentityKey *out)
 {
@@ -2063,7 +2700,10 @@ rf_side_online_plan_operation_v1(const RfSideOnlinePlanV1 *plan, uint32 index,
 	if (plan == NULL || plan->magic != RF_SIDE_ONLINE_PLAN_MAGIC || !plan->sealed
 		|| index >= plan->operation_count || out_operation == NULL)
 		return false;
-	*out_operation = plan->operations[index];
+	if (plan->purpose == RF_SIDE_PLAN_PI_CONTRIBUTIONS)
+		side_operation_at(plan, index, out_operation);
+	else
+		*out_operation = plan->operations[index];
 	if (out_operation->owned_payload_length > 0)
 		out_operation->owned_payload = plan->owned_payload + out_operation->owned_payload_offset;
 	return true;
@@ -2072,6 +2712,7 @@ rf_side_online_plan_operation_v1(const RfSideOnlinePlanV1 *plan, uint32 index,
 uint32
 rf_side_online_plan_origin_operation_count_v1(const RfSideOnlinePlanV1 *plan, uint16 source_thread)
 {
+	RfSideOnlineOperationV1 expanded;
 	bool found = false;
 	uint32 count = 0;
 
@@ -2088,11 +2729,12 @@ rf_side_online_plan_origin_operation_count_v1(const RfSideOnlinePlanV1 *plan, ui
 		}
 	if (!found)
 		return UINT32_MAX;
-	for (uint32 i = 0; i < plan->operation_count; i++)
-		if (!plan->operations[i].history_only
-			&& (source_thread == 0
-				|| plan->operations[i].identity.record.origin_thread == source_thread))
+	for (uint32 i = 0; i < plan->operation_count; i++) {
+		const RfSideOnlineOperationV1 *op = side_operation_at(plan, i, &expanded);
+		if (!op->history_only
+			&& (source_thread == 0 || op->identity.record.origin_thread == source_thread))
 			count++;
+	}
 	return count;
 }
 
@@ -2101,7 +2743,8 @@ side_plan_apply_ops_valid(const RfSideOnlinePlanV1 *plan, const RfSideOnlineAppl
 {
 	uint32 i;
 
-	if (plan == NULL || plan->magic != RF_SIDE_ONLINE_PLAN_MAGIC || !plan->sealed || ops == NULL)
+	if (plan == NULL || plan->magic != RF_SIDE_ONLINE_PLAN_MAGIC || !plan->sealed || ops == NULL
+		|| plan->purpose != RF_SIDE_PLAN_RECOVERY)
 		return false;
 	if (ops->begin_protected_set == NULL || ops->end_protected_set == NULL)
 		return false;
@@ -2277,6 +2920,15 @@ rf_side_online_plan_destroy_v1(RfSideOnlinePlanV1 **plan_address)
 		side_free(plan->participant_seen);
 	if (plan->operations != NULL)
 		side_free(plan->operations);
+	if (plan->pi_operations != NULL)
+		side_free(plan->pi_operations);
+	while (plan->pi_chunks != NULL) {
+		SidePiChunk *previous = plan->pi_chunks->previous;
+		side_free(plan->pi_chunks);
+		plan->pi_chunks = previous;
+	}
+	if (plan->native_structure_indices != NULL)
+		side_free(plan->native_structure_indices);
 	if (plan->owned_payload != NULL)
 		side_free(plan->owned_payload);
 	if (plan->space_targets != NULL)

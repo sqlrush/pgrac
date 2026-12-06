@@ -56,10 +56,17 @@
 #include "utils/timestamp.h"
 
 #ifdef USE_PGRAC_CLUSTER
+#include "cluster/cluster_cf_enqueue.h"
+#include "cluster/cluster_guc.h"
+#include "cluster/cluster_lock_owner.h"
 #include "cluster/cluster_pi_data.h"
 #include "cluster/cluster_pi_writeback.h"
+#include "cluster/cluster_clean_leave.h"
 #include "cluster/cluster_pi_rebuild.h"
 #include "cluster/cluster_wal_cut.h"
+
+/* Process lifetime: once parked, even a subsequent failed stop cannot reopen IO. */
+bool BgWriterStatsRetired;
 #endif
 
 /*
@@ -241,10 +248,37 @@ BackgroundWriterMain(void)
 
 		HandleMainLoopInterrupts();
 
+#ifdef USE_PGRAC_CLUSTER
+		/* The retained writer serves old IO through the protocol close. Flush
+		 * this writer's last pass before withdrawing its wake target. The
+		 * checkpointer can then persist stats while we await the original
+		 * postmaster SIGTERM. ResetLatch above precedes both observations. */
+		if (BgWriterStatsRetired || (cluster_shared_config && cluster_normal_stop_protocol_closed()))
+		{
+			if (!BgWriterStatsRetired)
+			{
+				pgstat_report_bgwriter();
+				pgstat_report_stat(true); /* includes pending WAL, IO and SLRU */
+				if (!cluster_pi_writeback_bgwriter_retire())
+					elog(FATAL, "lost retained background writer registration at shutdown");
+				BgWriterStatsRetired = true;
+			}
+			(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_EXIT_ON_PM_DEATH, 0,
+							 WAIT_EVENT_BGWRITER_MAIN);
+			continue;
+		}
+#endif
+
 		/*
 		 * Do one cycle of dirty-buffer writing.
 		 */
-		can_hibernate = BgBufferSync(&wb_context);
+#ifdef USE_PGRAC_CLUSTER
+		if (cluster_normal_stop_requested()) {
+			can_hibernate = true;
+			cluster_pi_writeback_bgwriter_quiesced_v1();
+		} else
+#endif
+			can_hibernate = BgBufferSync(&wb_context);
 #ifdef USE_PGRAC_CLUSTER
 		/* GCS write requests execute here, outside CONTROL dispatch and with
 		 * the native auxiliary ResourceOwner/error cleanup. Runnable census
@@ -261,6 +295,7 @@ BackgroundWriterMain(void)
 					can_hibernate = false;
 				if (cluster_pi_writeback_bgwriter_tick_v1())
 					can_hibernate = false;
+				cluster_pi_writeback_service_identity_v1();
 				rebuild = cluster_pi_rebuild_bgwriter_tick_v1();
 				if (rebuild != CLUSTER_PI_REBUILD_IDLE)
 					can_hibernate = false;
@@ -302,7 +337,13 @@ BackgroundWriterMain(void)
 		 * Checkpointer, when active, is barely ever in its mainloop and thus
 		 * makes it hard to log regularly.
 		 */
-		if (XLogStandbyInfoActive() && !RecoveryInProgress())
+		if (XLogStandbyInfoActive() && !RecoveryInProgress()
+#ifdef USE_PGRAC_CLUSTER
+			/* The retained BG serves old I/O; new ordinary WAL must stop
+			 * before quiescence and the final shutdown checkpoint. */
+			&& !cluster_normal_stop_requested()
+#endif
+		)
 		{
 			TimestampTz timeout = 0;
 			TimestampTz now = GetCurrentTimestamp();
@@ -335,6 +376,16 @@ BackgroundWriterMain(void)
 		 * down with latch events that are likely to happen frequently during
 		 * normal operation.
 		 */
+#ifdef USE_PGRAC_CLUSTER
+		/* A nested WALR release can consume a cut, queue or peer-offer wake. */
+		/* A terminal CONTROL receipt wakes its original owner. Consume both
+		 * CF and lock-owner retirements before ordinary sleep or hibernation. */
+		cluster_cf_retirement_poll();
+		cluster_lock_owners_service_poll();
+		if (cluster_wal_cut_consume_completion_v1() || cluster_pi_writeback_bgwriter_needs_wakeup_v1() ||
+			(cluster_shared_config && cluster_normal_stop_protocol_closed()))
+			SetLatch(MyLatch);
+#endif
 		rc = WaitLatch(MyLatch,
 					   WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
 					   BgWriterDelay /* ms */ , WAIT_EVENT_BGWRITER_MAIN);

@@ -21,9 +21,76 @@
  * import it. Neither this value nor its codec grants physical disposal. */
 typedef struct ClusterPiDataFactV1 {
 	ClusterPageWalBindingV1 binding;
-	ClusterPcmPiWriteCutV1 write_cut;
+	union {
+		ClusterPcmPiWriteCutV1 write_cut;
+		/* No X owner on a storage readback. Zero denotes unknown LSN origin. */
+		struct {
+			uint64 database_incarnation;
+			uint32 origin_plus_one;
+		} readback;
+	};
 	ClusterPcmPiStorageCutV1 storage_cut;
 } ClusterPiDataFactV1;
+
+static inline bool
+cluster_pi_data_is_readback(const ClusterPiDataFactV1 *fact)
+{
+	return fact->storage_cut.binding_generation != 0 && fact->readback.database_incarnation != 0;
+}
+
+static inline uint64
+cluster_pi_data_database_incarnation(const ClusterPiDataFactV1 *fact)
+{
+	return cluster_pi_data_is_readback(fact) ? fact->readback.database_incarnation
+											 : fact->binding.source.claim.database_incarnation;
+}
+
+static inline bool
+cluster_pi_data_fact_shape_v1(const ClusterPiDataFactV1 *fact)
+{
+	static const ClusterPcmPiWriteCutV1 no_x;
+	static const ClusterWalSourceRef no_source;
+	static const ClusterPcmPiStorageCutV1 no_storage;
+	const ClusterPageWalBindingV1 *b;
+	const BufferTag *resource;
+	BufferTag tag;
+
+	if (fact == NULL)
+		return false;
+	b = &fact->binding;
+	if (cluster_pi_data_is_readback(fact)) {
+		ClusterPiDataFactV1 expected = { 0 };
+		expected.readback.database_incarnation = fact->readback.database_incarnation;
+		expected.readback.origin_plus_one = fact->readback.origin_plus_one;
+		if (expected.readback.database_incarnation == UINT64_MAX
+			|| expected.readback.origin_plus_one > PGRAC_PAGE_LSN_ORIGIN_MAX + 1
+			|| memcmp(&fact->write_cut, &expected.write_cut, sizeof(no_x)) != 0
+			|| memcmp(&b->source, &no_source, sizeof(no_source)) != 0 || b->record_start != 0
+			|| b->record_crc != 0 || b->rmid != 0 || b->info != 0 || b->flags != 0
+			|| !cluster_pi_versioned_page(b->identity.forknum, b->identity.blockno)
+			|| !rf_page_identity_valid_v1(&b->identity) || !rf_page_version_present_v1(&b->version)
+			|| scn_local(b->version.mutation_token) == 0
+			|| !SCN_NODE_ID_VALID(scn_node_id(b->version.mutation_token)))
+			return false;
+	} else if (!cluster_page_wal_binding_shape_v1(b))
+		return false;
+	if (fact->storage_cut.binding_generation != 0) {
+		if (!cluster_pcm_pi_storage_cut_valid_v1(&fact->storage_cut)
+			|| fact->storage_cut.pi_holders_bitmap == 0
+			|| (!cluster_pi_data_is_readback(fact)
+				&& memcmp(&fact->write_cut, &no_x, sizeof(no_x)) != 0))
+			return false;
+		resource = &fact->storage_cut.resource;
+	} else {
+		if (!cluster_pcm_pi_write_cut_valid_v1(&fact->write_cut)
+			|| fact->write_cut.pi_holders_bitmap == 0 || b->flags != CLUSTER_PAGE_WAL_NATIVE_FLUSHED
+			|| memcmp(&fact->storage_cut, &no_storage, sizeof(no_storage)) != 0)
+			return false;
+		resource = &fact->write_cut.holder.assertion.resource;
+	}
+	InitBufferTag(&tag, &b->identity.locator, b->identity.forknum, b->identity.blockno);
+	return BufferTagsEqual(&tag, resource);
+}
 
 typedef struct ClusterPiWritebackMessageV1 {
 	uint32 verb;
@@ -93,6 +160,14 @@ extern bool cluster_pi_writeback_ack_matches_v2(const ClusterPiWritebackMessageV
  * Requires the separate v2 capability, which is not yet advertised. */
 extern bool cluster_pi_writeback_request_current_v2(const ClusterPiWritebackMessageV2 *request,
 													bool sending);
+/* Original BG loop's normal flush has completed and will not restart.
+ * Does not certify WB I/O, reply ownership, or a producer seal. */
+extern void cluster_pi_writeback_bgwriter_quiesced_v1(void);
+extern bool cluster_pi_writeback_bgwriter_retire(void);
+extern ClusterNormalStopPollResult cluster_pi_writeback_bgwriter_retirement(int *original_pid);
+/* Derived WAL input read only, bound to this original BG notice. This
+ * neither admits a new WB request nor proves any physical completion. */
+extern bool cluster_pi_writeback_retained_read_current_v1(const ClusterWalSourceRef *source);
 
 typedef struct ClusterPiWritebackNoticeV1 ClusterPiWritebackNoticeV1;
 typedef struct ClusterPiWritebackJobV1 ClusterPiWritebackJobV1;
@@ -181,6 +256,11 @@ extern bool cluster_pi_writeback_ack_current_v1(const ClusterPiDataFactV1 *fact,
  * receipt must already have exact DATA/ancestry proof in the caller's held
  * full input. Poll completes the batch; only exact acknowledged indices
  * may be imported. A partial reply never clears the omitted obligations. */
+/* Local original holder service; shares the existing bounded BG job slot. */
+#define CLUSTER_PI_SOURCE_COVERAGE_V1 1
+extern ClusterControlRootResult
+cluster_pi_writeback_source_begin_v1(const ResourceXSourceDrainWork *work,
+									 const ResourceXDecodedFrame *forward);
 extern ClusterControlRootResult
 cluster_pi_writeback_begin_v1(const ClusterPageDataReceiptV1 *const *receipts, uint32 count,
 							  const ClusterWalSourceRef *peer, ClusterPiWritebackJobV1 **out);
@@ -201,9 +281,18 @@ extern bool cluster_pi_writeback_structure_offer_ack_v2(const ClusterPiWriteback
 extern ClusterControlRootResult cluster_pi_writeback_poll_v1(ClusterPiWritebackJobV1 *job);
 extern void cluster_pi_writeback_release_v1(ClusterPiWritebackJobV1 **job);
 
+/* Local physical/ACK-owner projection only, never a master completion proof.
+ * Sample outside KO/PCM locks; the final READY owner checks only the atomic
+ * revision. An unaccepted reply or an in-flight physical notice is not closed. */
+extern bool cluster_pi_writeback_local_relation_closed_v3(RelFileLocator locator, uint64 formation,
+														  uint64 *revision);
+extern bool cluster_pi_writeback_local_revision_current_v3(uint64 revision);
+
 extern void cluster_pi_writeback_ingress_v1(const ClusterICEnvelope *env, const void *payload);
 extern void cluster_pi_writeback_lmon_tick_v1(void);
 extern bool cluster_pi_writeback_bgwriter_tick_v1(void);
+extern bool cluster_pi_writeback_bgwriter_needs_wakeup_v1(void);
+extern void cluster_pi_writeback_service_identity_v1(void);
 extern bool cluster_pi_writeback_checkpointer_tick_v1(void);
 extern void cluster_pi_writeback_checkpointer_release_v1(void);
 extern ClusterNormalStopPollResult cluster_pi_writeback_normal_stop_poll_v1(const char **reason);

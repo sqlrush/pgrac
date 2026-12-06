@@ -66,11 +66,13 @@ typedef struct ClusterPcmOwnEntry {
 	pg_atomic_uint64 writer_activation_token; /* committed X not yet activated under content X */
 	pg_atomic_uint64 resource_x_activation_generation; /* target T2 bound, T3 not yet open */
 	pg_atomic_uint32 flags;							   /* PCM_OWN_FLAG_* */
-	uint32 _pad;									   /* keep naturally aligned */
-	pg_atomic_uint64 delivery_attempt;				   /* non-authoritative target residency hold */
+	uint32 service_waiters;				  /* LMS worker bits, protected by the buffer header. */
+	pg_atomic_uint64 delivery_attempt;	  /* non-authoritative target residency hold */
+	pg_atomic_uint64 write_io_generation; /* odd: native output IO; even: completed. */
+	uint64 service_event_generation;	  /* non-authoritative, under buffer header */
 } ClusterPcmOwnEntry;
 
-StaticAssertDecl(sizeof(ClusterPcmOwnEntry) == 48, "ClusterPcmOwnEntry must remain 48 bytes");
+StaticAssertDecl(sizeof(ClusterPcmOwnEntry) == 64, "ClusterPcmOwnEntry must remain 64 bytes");
 StaticAssertDecl(offsetof(ClusterPcmOwnEntry, writer_activation_token) == 16,
 				 "writer activation fence offset must remain stable");
 StaticAssertDecl(offsetof(ClusterPcmOwnEntry, resource_x_activation_generation) == 24,
@@ -104,9 +106,24 @@ cluster_pcm_own_classify_live_flags(uint32 flags, uint64 reservation_token)
 /* Shmem array, NBuffers entries, indexed by buf_id. */
 extern PGDLLIMPORT ClusterPcmOwnEntry *ClusterPcmOwnArray;
 
+/* Process-local publisher installed when the descriptor IO CVs are ready. */
+extern PGDLLIMPORT void (*cluster_pcm_native_wakeup_hook)(int buf_id);
+
+/* Call only after releasing BufHdr for a completed reservation change. */
+static inline void
+cluster_pcm_own_wake_native(int buf_id)
+{
+	if (cluster_pcm_native_wakeup_hook != NULL)
+		cluster_pcm_native_wakeup_hook(buf_id);
+}
+
 extern Size cluster_pcm_own_shmem_size(void);
 extern void cluster_pcm_own_shmem_init(void);
 extern void cluster_pcm_own_shmem_register(void);
+
+/* Native output IO witness only; never a PCM grant. Caller holds BufHdr. */
+extern ClusterPcmOwnResult cluster_pcm_own_write_io_begin(int buf_id);
+extern ClusterPcmOwnResult cluster_pcm_own_write_io_complete(int buf_id, uint32 *workers);
 
 /*
  * Raw exact helpers.  PRECONDITION: the caller holds the matching
@@ -126,6 +143,8 @@ extern ClusterPcmOwnResult cluster_pcm_own_reservation_abort_exact(int buf_id,
  * instead of allocating a parallel grant token.  This exact, idempotent role
  * handoff changes only the singleton live flag; generation and token remain
  * unchanged until grant_commit_exact performs the sole ownership bump. */
+extern ClusterPcmOwnResult
+cluster_pcm_own_grant_to_revoke_handoff_exact(int buf_id, uint64 generation, uint64 token);
 extern ClusterPcmOwnResult cluster_pcm_own_revoke_to_grant_handoff_exact(int buf_id,
 																		 uint64 expected_generation,
 																		 uint64 reservation_token);
@@ -133,6 +152,14 @@ extern ClusterPcmOwnResult cluster_pcm_own_grant_commit_exact(int buf_id,
 															  uint64 expected_generation,
 															  uint64 reservation_token,
 															  uint64 *out_committed_generation);
+/* Read-executor-only singleton GP consumption. Caller proves full E/usable
+ * S bytes and descriptor mode under the original BufHdr/content owners.
+ * Preserves the exact delivery hold for later IO/shared completion. It is
+ * neither an installer nor replay/semantic completion; old-base replay is
+ * STALE. Output IO must still match the original quiet generation. */
+extern ClusterPcmOwnResult cluster_pcm_own_delivery_read_commit_exact(
+	int buf_id, uint64 expected_generation, uint64 reservation_token, uint64 delivery_attempt,
+	uint64 expected_write_io_generation, uint64 *out_committed_generation);
 extern ClusterPcmOwnResult cluster_pcm_own_revoke_commit_exact(int buf_id,
 															   uint64 expected_generation,
 															   uint64 reservation_token,
@@ -196,6 +223,9 @@ extern ClusterPcmOwnResult cluster_pcm_own_delivery_grant_begin_exact(int buf_id
 																	  uint64 expected_generation,
 																	  uint64 delivery_attempt,
 																	  uint64 *out_token);
+/* BufHdr-owned unpublished withdrawal; preserves GP and token/generation. */
+extern ClusterPcmOwnResult cluster_pcm_own_delivery_hold_unadopt_grant_exact(
+	int buf_id, uint64 expected_generation, uint64 reservation_token, uint64 delivery_attempt);
 extern ClusterPcmOwnResult cluster_pcm_own_delivery_hold_release_exact(int buf_id,
 																	   uint64 expected_generation,
 																	   uint64 delivery_attempt);

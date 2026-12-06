@@ -43,9 +43,20 @@ extern bool cluster_wal_cut_decode_v1(const void *bytes, Size length, ClusterWal
  * ResourceOwner/child-exit cleanup cancels a still-pending observation. */
 extern ClusterControlRootResult cluster_wal_cut_begin_v1(const ClusterWalSourceRef *source,
 														 ClusterWalCutV1 **out);
+/* On contention, remember the exact occupied mailbox until its owner releases it. */
+extern ClusterControlRootResult cluster_wal_cut_begin_wait_v1(const ClusterWalSourceRef *source,
+															  ClusterWalCutV1 **out,
+															  uint64 *occupied);
+extern bool cluster_wal_cut_slot_busy_v1(uint64 revision);
 extern ClusterControlRootResult cluster_wal_cut_poll_v1(ClusterWalCutV1 *cut,
 														ClusterWalWriterFlushV1 *out);
 extern void cluster_wal_cut_release_v1(ClusterWalCutV1 **cut);
+
+/* Once per completed local job, let the original loop retry poll before
+ * sleeping, even if an intervening confirmed lock release consumed its latch.
+ * This is only a scheduling hint, with no change to poll's proof obligations. */
+extern bool cluster_wal_cut_consume_completion_v1(void);
+extern ClusterControlRootResult cluster_wal_cut_wait_result_v1(const ClusterWalCutV1 *cut);
 
 /* Existing CONTROL owner only; no CF, WAL I/O, native LWLock wait or SQL. */
 extern void cluster_wal_cut_ingress_v1(const ClusterICEnvelope *env, const void *payload);

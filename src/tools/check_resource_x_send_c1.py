@@ -533,18 +533,21 @@ def _compile_mutation_binary(
 
     if binary_name in {"test_cluster_pcm_lock", "test_cluster_lms_outbound"}:
         mutated_object = temporary / f"{row['id'].lower()}-{pathlib.Path(source_relative).stem}.o"
+        section_flags = (
+            [] if sys.platform == "darwin" else ["-ffunction-sections", "-fdata-sections"]
+        )
         fixture_flags = (
             ["-Dclock_gettime=cluster_test_pcm_clock_gettime"]
             if binary_name == "test_cluster_pcm_lock"
             else ["-DCLUSTER_LMS_OUTBOUND_UNIT_TEST"]
         )
         _run_compile(
-            compiler + common_flags + include_flags + fixture_flags
+            compiler + common_flags + section_flags + include_flags + fixture_flags
             + ["-c", str(mutated_path), "-o", str(mutated_object)],
             unit_directory,
             f"{row['id']} mutation object compile",
         )
-        link = compiler + common_flags + include_flags
+        link = compiler + common_flags + section_flags + include_flags
         if binary_name == "test_cluster_pcm_lock":
             link += [
                 f'-DGCS_BLOCK_SOURCE_PATH="{backend / "cluster_gcs_block.c"}"',

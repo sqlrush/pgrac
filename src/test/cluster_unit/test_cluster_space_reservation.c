@@ -11,6 +11,7 @@
 #include "cluster/cluster_space_reservation.h"
 #include "port/pg_crc32c.h"
 #include "storage/bufpage.h"
+#include "test_space_historical_wal.h"
 #include "unit_test.h"
 
 UT_DEFINE_GLOBALS();
@@ -78,7 +79,8 @@ UT_TEST(test_literal_unaligned_payload_and_wal)
 	UT_ASSERT(cluster_space_reservation_decode(p, sizeof(bytes) - 1, &s.identity.key, &out));
 	UT_ASSERT_EQ(out.next_block, s.next_block);
 	UT_ASSERT(memcmp(out.identity.incarnation, s.identity.incarnation, 16) == 0);
-	UT_ASSERT(cluster_space_reservation_wal_encode(&c, wal + 1, sizeof(wal) - 1));
+	UT_ASSERT(!cluster_space_reservation_wal_encode(&c, wal + 1, sizeof(wal) - 1));
+	UT_ASSERT(historical_reservation_wal(&c, wal + 1, sizeof(wal) - 1));
 	UT_ASSERT(memcmp(wal + 1, "PSV1\1\0\160\1", 8) == 0); /* 368 LE */
 	UT_ASSERT(cluster_space_reservation_wal_decode(wal + 1, sizeof(wal) - 1, &decoded));
 	UT_ASSERT_EQ(decoded.before_token, 201);
@@ -185,9 +187,10 @@ UT_TEST(test_same_token_wrong_bytes_and_numeric_larger_are_not_proof)
 {
 	ClusterSpaceReservationChange c = advance();
 	ClusterSpaceReservation bad;
-	PGAlignedBlock page = { 0 }, saved;
+	PGAlignedBlock page = { 0 };
 
 	for (int variant = 0; variant < 4; variant++) {
+		PGAlignedBlock saved;
 		uint64 token = c.result_token;
 
 		bad = c.result;
@@ -216,6 +219,7 @@ UT_TEST(test_exhaustion_overflow_and_structural_identity)
 	uint8 wal[CLUSTER_SPACE_RESERVATION_WAL_BYTES] = { 0 };
 	PGAlignedBlock page = { 0 };
 
+	c.result_token = c.before_token + 1;
 	c.before.next_block = c.first_block = MaxBlockNumber;
 	c.granted = 1;
 	c.result.next_block = InvalidBlockNumber;
@@ -225,6 +229,7 @@ UT_TEST(test_exhaustion_overflow_and_structural_identity)
 	c.result.next_block = 0;
 	UT_ASSERT(!cluster_space_reservation_wal_encode(&c, wal, sizeof(wal)));
 	c = advance();
+	c.result_token = c.before_token + 1;
 	c.action = CLUSTER_SPACE_RESERVATION_RESET;
 	c.first_block = c.result.next_block = 3;
 	c.granted = 0;
@@ -237,6 +242,7 @@ UT_TEST(test_exhaustion_overflow_and_structural_identity)
 	memcpy(c.result.identity.incarnation, c.before.identity.incarnation, 16);
 	UT_ASSERT(!cluster_space_reservation_wal_encode(&c, wal, sizeof(wal)));
 	c = advance();
+	c.result_token = c.before_token + 1;
 	c.action = CLUSTER_SPACE_RESERVATION_TOMBSTONE;
 	c.first_block = c.granted = 0;
 	c.result.next_block = c.before.next_block;
@@ -247,6 +253,7 @@ UT_TEST(test_exhaustion_overflow_and_structural_identity)
 	UT_ASSERT_EQ(cluster_space_reservation_apply(&c, &c.result.identity.key, page.data, BLCKSZ),
 				 CLUSTER_SPACE_IDENTITY_APPLY);
 	c = advance();
+	c.result_token = c.before_token + 1;
 	c.before.identity.state = c.result.identity.state = CLUSTER_SPACE_IDENTITY_TOMBSTONED;
 	UT_ASSERT(!cluster_space_reservation_wal_encode(&c, wal, sizeof(wal)));
 }
@@ -263,7 +270,7 @@ UT_TEST(test_wal_and_page_refusals_preserve_outputs)
 
 	memset(&sentinel, 0xa5, sizeof(sentinel));
 	memset(&saved, 0xa5, sizeof(saved));
-	UT_ASSERT(cluster_space_reservation_wal_encode(&c, wal, sizeof(wal)));
+	UT_ASSERT(historical_reservation_wal(&c, wal, sizeof(wal)));
 	for (size_t i = 0; i < lengthof(offsets); i++) {
 		memcpy(broken, wal, sizeof(wal));
 		broken[offsets[i]] ^= 0x80;
@@ -345,6 +352,36 @@ UT_TEST(test_structural_record_binds_both_identities_and_actions)
 	c = structure(false);
 	c.identity.nblocks++;
 	UT_ASSERT(!cluster_space_structure_wal_encode(&c, bytes, sizeof(bytes)));
+}
+
+UT_TEST(test_new_structure_requires_both_forward_edges_and_replays_old_tokens)
+{
+	ClusterSpaceStructureChange c = structure(false), decoded;
+	uint8 wal[CLUSTER_SPACE_STRUCTURE_WAL_BYTES], saved[sizeof(wal)];
+	PGAlignedBlock id, reservation;
+	uint8 mask = 0;
+
+	memset(saved, 0xaa, sizeof(saved));
+	for (int high_page = 0; high_page < 2; ++high_page) {
+		c.identity.before_token = scn_encode(1, high_page == 0 ? 100 : 10);
+		c.reservation.before_token = scn_encode(1, high_page == 1 ? 100 : 10);
+		c.identity.result_token = c.reservation.result_token = 18;
+		memcpy(wal, saved, sizeof(wal));
+		UT_ASSERT(!cluster_space_structure_wal_encode(&c, wal, sizeof(wal)));
+		UT_ASSERT(memcmp(wal, saved, sizeof(wal)) == 0);
+		UT_ASSERT(cluster_space_structure_wal_reencode(&c, wal, sizeof(wal)));
+		UT_ASSERT(cluster_space_structure_wal_decode(wal, sizeof(wal), &decoded));
+		UT_ASSERT(cluster_space_identity_page_encode(&c.identity.expected, c.identity.before_token,
+													 id.data, BLCKSZ));
+		UT_ASSERT(cluster_space_reservation_page_encode(
+			&c.reservation.before, c.reservation.before_token, reservation.data, BLCKSZ));
+		UT_ASSERT_EQ(cluster_space_structure_apply(&decoded, &c.identity.result.key, id.data,
+												   reservation.data, BLCKSZ, &mask),
+					 CLUSTER_SPACE_IDENTITY_APPLY);
+		UT_ASSERT_EQ(mask, 3);
+		UT_ASSERT_EQ(((PageHeader)id.data)->pd_block_scn, 18);
+		UT_ASSERT_EQ(((PageHeader)reservation.data)->pd_block_scn, 18);
+	}
 }
 
 UT_TEST(test_structural_preflight_never_partially_changes_outputs)
@@ -464,13 +501,13 @@ recovery_fixture(RecoveryFixture *f)
 			both.identity = *id;
 			both.reservation = *c;
 			len = CLUSTER_SPACE_STRUCTURE_WAL_BYTES;
-			if (!cluster_space_structure_wal_encode(&both, f->wal[i], len)
+			if (!cluster_space_structure_wal_reencode(&both, f->wal[i], len)
 				|| !cluster_space_identity_page_encode(&id->result, identity_token,
 													   f->pages[i + 1][0].data, BLCKSZ))
 				abort();
 		} else {
 			len = CLUSTER_SPACE_RESERVATION_WAL_BYTES;
-			if (!cluster_space_reservation_wal_encode(c, f->wal[i], len))
+			if (!historical_reservation_wal(c, f->wal[i], len))
 				abort();
 		}
 		if (!cluster_space_reservation_page_encode(&c->result, c->result_token,
@@ -533,7 +570,7 @@ UT_TEST(test_recovery_missing_duplicate_fork_and_cycle_refuse)
 			} /* cycle */
 			if (variant == 4)
 				extra.result_token = 1200; /* same result: merge */
-			UT_ASSERT(cluster_space_reservation_wal_encode(&extra, wal, sizeof(wal)));
+			UT_ASSERT(historical_reservation_wal(&extra, wal, sizeof(wal)));
 			f.input[4] = (ClusterSpaceRecoveryInput){ wal, sizeof(wal) };
 		}
 		out = saved;
@@ -625,14 +662,14 @@ UT_TEST(test_recovery_requires_both_typed_before_chains)
 	wrong.identity = f.identities[2];
 	wrong.reservation = f.changes[2];
 	wrong.identity.before_token = 777;
-	UT_ASSERT(cluster_space_structure_wal_encode(&wrong, f.wal[2], sizeof(f.wal[2])));
+	UT_ASSERT(cluster_space_structure_wal_reencode(&wrong, f.wal[2], sizeof(f.wal[2])));
 	UT_ASSERT(!cluster_space_recovery_prepare(f.input, 5, &wrong.identity.result.key,
 											  f.pages[1][0].data, f.pages[1][1].data, order, &out));
 	recovery_fixture(&f);
 	wrong.identity = f.identities[2];
 	wrong.reservation = f.changes[2];
 	wrong.reservation.before.next_block++;
-	UT_ASSERT(cluster_space_structure_wal_encode(&wrong, f.wal[2], sizeof(f.wal[2])));
+	UT_ASSERT(cluster_space_structure_wal_reencode(&wrong, f.wal[2], sizeof(f.wal[2])));
 	UT_ASSERT(!cluster_space_recovery_prepare(f.input, 5, &wrong.identity.result.key,
 											  f.pages[1][0].data, f.pages[1][1].data, order, &out));
 }
@@ -671,7 +708,7 @@ UT_TEST(test_source_order_refuses_missing_or_inconsistent_chain_atomically)
 	wrong.identity = f.identities[2];
 	wrong.reservation = f.changes[2];
 	wrong.identity.before_token = 777;
-	UT_ASSERT(cluster_space_structure_wal_encode(&wrong, f.wal[2], sizeof(f.wal[2])));
+	UT_ASSERT(cluster_space_structure_wal_reencode(&wrong, f.wal[2], sizeof(f.wal[2])));
 	UT_ASSERT(!cluster_space_recovery_order(f.input, 5, &f.changes[0].result.identity.key, order));
 	UT_ASSERT(memcmp(order, saved, sizeof(order)) == 0);
 }
@@ -692,7 +729,7 @@ UT_TEST(test_recovery_interleaved_advances_and_later_target)
 	changes[1].before_token = 7;
 	changes[1].result_token = 3;
 	for (int i = 0; i < 2; i++) {
-		UT_ASSERT(cluster_space_reservation_wal_encode(&changes[i], wal[i], sizeof(wal[i])));
+		UT_ASSERT(historical_reservation_wal(&changes[i], wal[i], sizeof(wal[i])));
 		input[1 - i] = (ClusterSpaceRecoveryInput){ wal[i], sizeof(wal[i]) };
 	}
 	UT_ASSERT(cluster_space_recovery_order(input, 2, &changes[0].before.identity.key, order));
@@ -761,7 +798,7 @@ UT_TEST(test_recovery_successor_does_not_cover_gaps_ahead_or_conflicts)
 			changes[1].result.identity = changes[1].before.identity;
 		}
 		for (int i = 0; i < 2; i++) {
-			UT_ASSERT(cluster_space_reservation_wal_encode(&changes[i], wal[i], sizeof(wal[i])));
+			UT_ASSERT(historical_reservation_wal(&changes[i], wal[i], sizeof(wal[i])));
 			input[i] = (ClusterSpaceRecoveryInput){ wal[i], sizeof(wal[i]) };
 		}
 		UT_ASSERT(cluster_space_identity_page_encode(&at.identity, 9001, id.data, BLCKSZ));
@@ -867,7 +904,7 @@ UT_TEST(test_recovery_through_advances_preserves_survivor_bytes_and_gap_proof)
 		changes[1].before_token = cases[i].second_start == 18 ? 101 : 7;
 		changes[1].result_token = 3;
 		for (int j = 0; j < 2; j++) {
-			UT_ASSERT(cluster_space_reservation_wal_encode(&changes[j], wal[j], sizeof(wal[j])));
+			UT_ASSERT(historical_reservation_wal(&changes[j], wal[j], sizeof(wal[j])));
 			input[1 - j] = (ClusterSpaceRecoveryInput){ wal[j], sizeof(wal[j]) };
 		}
 		target.next_block = cases[i].target_hwm;
@@ -980,7 +1017,7 @@ UT_TEST(test_structural_history_gap_prefix_preserves_the_later_before_image)
 	/* A's 0->9, B's omitted 9->18, then B's retained TRUNCATE. */
 	truncate.reservation.before.next_block = 18;
 	truncate.reservation.before_token = 14;
-	UT_ASSERT(cluster_space_structure_wal_encode(&truncate, f.wal[2], sizeof(f.wal[2])));
+	UT_ASSERT(cluster_space_structure_wal_reencode(&truncate, f.wal[2], sizeof(f.wal[2])));
 	inputs[0] = f.input[0];
 	inputs[1] = f.input[2];
 	memset(&saved, 0xa5, sizeof(saved));
@@ -1052,7 +1089,8 @@ UT_TEST(test_structural_history_later_live_target_is_not_rewound)
 int
 main(void)
 {
-	UT_PLAN(26);
+	UT_PLAN(27);
+	UT_RUN(test_new_structure_requires_both_forward_edges_and_replays_old_tokens);
 	UT_RUN(test_structural_history_advances_require_a_target_after_every_gap);
 	UT_RUN(test_structural_history_gap_prefix_preserves_the_later_before_image);
 	UT_RUN(test_structural_history_later_live_target_is_not_rewound);

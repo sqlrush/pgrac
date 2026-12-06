@@ -39,6 +39,14 @@
  *-------------------------------------------------------------------------
  */
 
+/*
+ * PGRAC MODIFICATIONS
+ * Modified by: SqlRush <sqlrush@gmail.com>
+ *
+ * Check whether a tuple command ID can be resolved using the local
+ * combo command ID map.
+ */
+
 #include "postgres.h"
 
 #include "access/htup_details.h"
@@ -99,6 +107,20 @@ static CommandId GetRealCmax(CommandId combocid);
  * reason to examine a tuple's t_cid field from a transaction other than
  * the originating one, use HeapTupleHeaderGetRawCommandId() directly.
  */
+
+/* Immutable FULL consumers cannot infer a local combo map from an integer.
+ * This check supplies no transaction authority; it only makes the original
+ * getters safe after the caller has proved exact SELF ownership. */
+bool
+HeapTupleHeaderCommandIdIsAvailable(HeapTupleHeader tup)
+{
+	CommandId cid = HeapTupleHeaderGetRawCommandId(tup);
+
+	if ((tup->t_infomask & HEAP_MOVED) != 0 || cid == InvalidCommandId)
+		return false;
+	return (tup->t_infomask & HEAP_COMBOCID) == 0
+		|| (comboCids != NULL && cid < (CommandId) usedComboCids);
+}
 
 CommandId
 HeapTupleHeaderGetCmin(HeapTupleHeader tup)

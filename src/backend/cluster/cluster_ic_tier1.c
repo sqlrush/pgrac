@@ -291,6 +291,7 @@ tier1_note_peer_capabilities(int32 peer, uint32 capabilities)
  */
 static uint8 tier1_recv_buf[CLUSTER_MAX_NODES][PGRAC_IC_ENVELOPE_BYTES];
 static int tier1_recv_buf_len[CLUSTER_MAX_NODES];
+static ClusterICDataObservation tier1_recv_observation[CLUSTER_MAX_NODES];
 
 /*
  * Hardening v1.0.1 F1: per-peer HELLO send + recv buffers + state for
@@ -2848,6 +2849,13 @@ cluster_ic_tier1_recv_dispatch_pending(int32 peer_id)
 }
 
 bool
+cluster_ic_tier1_recv_observation_pending(int32 peer_id)
+{
+	return cluster_ic_tier1_recv_dispatch_pending(peer_id)
+		   && tier1_recv_observation[peer_id].connection_generation != 0;
+}
+
+bool
 cluster_ic_tier1_recv_heartbeat_drain(int32 peer_id, int peer_fd)
 {
 	uint32 frames_consumed = 0;
@@ -2884,6 +2892,8 @@ cluster_ic_tier1_recv_heartbeat_drain(int32 peer_id, int peer_fd)
 			int need = PGRAC_IC_ENVELOPE_BYTES - buf_len;
 
 			Assert(need > 0);
+			if (buf_len == 0)
+				memset(&tier1_recv_observation[peer_id], 0, sizeof(ClusterICDataObservation));
 
 			pgstat_report_wait_start(WAIT_EVENT_CLUSTER_IC_TCP_RECV);
 			got = recv(peer_fd, &tier1_recv_buf[peer_id][buf_len], (size_t)need, 0);
@@ -3085,8 +3095,23 @@ cluster_ic_tier1_recv_heartbeat_drain(int32 peer_id, int peer_fd)
 			 * can route to chunk_dispatch_frame with caller's known peer.
 			 */
 		{
-			ClusterICDispatchResult dispatched
-				= cluster_ic_dispatch_envelope(&env, payload, peer_id);
+			ClusterICDispatchResult dispatched;
+			ClusterICTier1Stream stream;
+			ClusterICControlIngress ingress = { 0 };
+
+			if (tier1_my_plane == CLUSTER_IC_PLANE_CONTROL) {
+				if (tier1_peer_fds[peer_id] == peer_fd
+					&& cluster_ic_tier1_stream_capture(peer_id, &stream)) {
+					ingress.serial = stream.serial;
+					ingress.epoch = stream.epoch;
+					ingress.owner_pid = stream.owner_pid;
+					ingress.source_node = peer_id;
+					ingress.carrier = CLUSTER_IC_CONTROL_TCP;
+				}
+				dispatched = cluster_ic_dispatch_control_envelope(&env, payload, peer_id, &ingress);
+			} else
+				dispatched = cluster_ic_dispatch_data_envelope(&env, payload, peer_id,
+															   &tier1_recv_observation[peer_id]);
 
 			if (dispatched == CLUSTER_IC_DISPATCH_PENDING)
 				return true; /* retain bytes; never report peer failure */
@@ -3283,7 +3308,7 @@ tier1_terminal_stream_sample(int32 peer, ClusterICPlane plane, int channel, uint
 							 uint32 control_capability_generation)
 {
 	ClusterICTier1Shmem *shared = Tier1ShmemSlots[tier1_slot_of(plane, channel)];
-	const ClusterICPeerStateShmem *state;
+	ClusterICPeerStateShmem *state;
 	uint64 serial;
 
 	if (shared == NULL || shared->magic != PGRAC_IC_TIER1_SHMEM_MAGIC)

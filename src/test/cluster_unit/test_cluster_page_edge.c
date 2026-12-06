@@ -8,6 +8,7 @@
 #include "postgres.h"
 
 #include "access/xloginsert.h"
+#include "cluster/cluster_scn.h"
 
 #include "unit_test.h"
 
@@ -99,9 +100,13 @@ UT_TEST(test_encoder_failure_leaves_outputs_untouched)
 	Size wire_size;
 
 	make_ordinary(&entry, 0);
+	entry.before.mutation_token = scn_encode(1, 100);
+	UT_ASSERT(!encode_entries(18, &entry, 1, wire, sizeof(wire), &wire_size));
+	UT_ASSERT(!encode_entries(scn_encode(2, 100), &entry, 1, wire, sizeof(wire), &wire_size));
 	UT_ASSERT(!encode_entries(0, &entry, 1, wire, sizeof(wire), &wire_size));
 	UT_ASSERT_EQ(wire[0], 0xa5);
 	UT_ASSERT_EQ(wire_size, SIZE_MAX);
+	entry.before.mutation_token = 10;
 	UT_ASSERT(!encode_entries(11, &entry, 1, wire, 63, &wire_size));
 	UT_ASSERT_EQ(wire[0], 0xa5);
 	UT_ASSERT_EQ(wire_size, SIZE_MAX);

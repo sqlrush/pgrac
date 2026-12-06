@@ -28,28 +28,40 @@ static ClusterLockOwner *private_owners;
 static bool private_walk_active;
 static uint64 owner_sequence;
 static ClusterControlRequestOwner control_creator;
+static bool lock_owner_exit_registered;
 static bool lock_owner_release_wait(ClusterLockOwner *owner, int timeout_ms, uint32 event);
 
 static void
 lock_owner_exit(int code pg_attribute_unused(), Datum argument pg_attribute_unused())
 {
+	if (control_creator.incarnation == 0)
+		return;
 	/* Explicit transfer survives the process. No network wait in exit. */
 	cluster_control_request_owner_exit(&control_creator);
 	cluster_lmon_wakeup();
 }
 
+/* Register during buffer startup. The first shared control request can run
+ * inside a cancellable buffer cleanup, where a permanent hook would break LIFO. */
+void
+cluster_lock_owner_register_exit_hook(void)
+{
+	if (cluster_shared_config && !lock_owner_exit_registered) {
+		before_shmem_exit(lock_owner_exit, (Datum)0);
+		lock_owner_exit_registered = true;
+	}
+}
+
 static bool
 lock_owner_creator(void)
 {
-	if (MyProc == NULL || MyProcPid <= 0)
+	if (!lock_owner_exit_registered || MyProc == NULL || MyProcPid <= 0)
 		return false;
 	if (control_creator.incarnation != 0)
 		return control_creator.pid == MyProcPid
 			   && control_creator.procno == (uint32)MyProc->pgprocno;
-	if (!cluster_control_request_owner_init((uint32)MyProc->pgprocno, MyProcPid, &control_creator))
-		return false;
-	before_shmem_exit(lock_owner_exit, (Datum)0);
-	return true;
+	return cluster_control_request_owner_init((uint32)MyProc->pgprocno, MyProcPid,
+											  &control_creator);
 }
 
 static ClusterLockOwner *
@@ -204,6 +216,8 @@ lock_owner_retire_handle(ClusterControlRequestHandle *handle)
 		|| !cluster_control_request_forget(handle, &control_creator, &current))
 		return false;
 	memset(handle, 0, sizeof(*handle));
+	if (cluster_control_request_empty())
+		cluster_lmon_wakeup();
 	return true;
 }
 

@@ -16,8 +16,18 @@
  *	  src/backend/storage/ipc/ipc.c
  *
  *-------------------------------------------------------------------------
+ *
+ * PGRAC MODIFICATIONS
+ * Modified by: SqlRush <sqlrush@gmail.com>
+ * Restore initialization locking before postmaster exit callbacks.
+ *
+ *-------------------------------------------------------------------------
  */
+
 #include "postgres.h"
+#ifdef USE_PGRAC_CLUSTER
+#include "cluster/cluster_wait_probe.h"
+#endif
 
 #include <signal.h>
 #include <unistd.h>
@@ -107,6 +117,10 @@ proc_exit(int code)
 	/* not safe if forked by system(), etc. */
 	if (MyProcPid != (int) getpid())
 		elog(PANIC, "proc_exit() called in child process");
+
+#ifdef USE_PGRAC_CLUSTER
+	cluster_wait_probe_exit_summary();
+#endif
 
 	/* Clean up everything that must be cleaned up */
 	proc_exit_prepare(code);
@@ -228,6 +242,12 @@ proc_exit_prepare(int code)
 void
 shmem_exit(int code)
 {
+#if defined(USE_PGRAC_CLUSTER) && defined(USE_ASSERT_CHECKING)
+	/* PGRAC: normal exit and crash reinitialization run original callbacks. */
+	if (!IsUnderPostmaster)
+		PostmasterLWLockWaitForbidden = false;
+#endif
+
 	shmem_exit_inprogress = true;
 
 	/*

@@ -39,6 +39,10 @@ extern ClusterControlRootResult cluster_pi_data_begin_v1(const ClusterSpaceIdent
 														 ClusterPiDataV1 **out);
 extern ClusterControlRootResult cluster_pi_data_poll_v1(ClusterPiDataV1 *job,
 														ClusterPageDataReceiptV1 **out);
+/* The checkpointer may park one unanswered attempt. Resume revalidates its
+ * cut and registers a fresh wire nonce. The logical handle stays private. */
+extern bool cluster_pi_data_suspend_v1(ClusterPiDataV1 *job);
+extern ClusterControlRootResult cluster_pi_data_resume_v1(ClusterPiDataV1 *job);
 extern void cluster_pi_data_release_v1(ClusterPiDataV1 **job);
 
 /* Bufmgr's import boundary. Revalidates the opaque accepted job, peer boot,
@@ -53,6 +57,7 @@ extern void cluster_pi_data_ingress_v1(const ClusterICEnvelope *env, const void 
 extern void cluster_pi_data_lmon_tick_v1(void);
 extern bool cluster_pi_data_bgwriter_tick_v1(void);
 extern ClusterNormalStopPollResult cluster_pi_data_normal_stop_poll_v1(const char **reason);
+extern void cluster_pi_data_register_cleanup_v1(void);
 extern void cluster_pi_data_register_v1(void);
 extern void cluster_pi_data_shmem_register_v1(void);
 

@@ -5,6 +5,19 @@
 CI/CD helpers for the current MVP gates in `fast.yml` and `nightly.yml`.
 Historical extended qualification remains in `legacy-extended.yml`.
 
+## Before pushing a release branch
+
+Run `scripts/ci/check-push-privacy.py origin/main HEAD` to check outgoing commit
+messages, changed paths and added content. A nonzero exit blocks publication.
+For a release, also run `scripts/ci/check-push-privacy.py --tree HEAD` to check
+every tracked path and file in the proposed tree.
+
+To enforce the check for a push, run
+`git -c core.hooksPath=scripts/ci/hooks push origin <branch>` from the
+repository root. If you already use a pre-push hook, invoke the provided
+hook from it, passing Git's two arguments and ref updates on standard input.
+The hook checks all outgoing commits and annotated tag messages.
+
 ## Current MVP release gate
 
 The release policy is [mvp-policy.json](mvp-policy.json). Both workflows must

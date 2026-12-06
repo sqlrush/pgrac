@@ -54,6 +54,9 @@ typedef enum ClusterSpaceIdentityTransition {
 } ClusterSpaceIdentityTransition;
 
 /* No I/O, allocation, authority acquisition or output mutation on failure. */
+extern bool cluster_space_identity_key_valid(const ClusterSpaceIdentityKey *key);
+extern bool cluster_space_identity_equal(const ClusterSpaceIdentity *left,
+										 const ClusterSpaceIdentity *right);
 extern bool cluster_space_identity_encode(const ClusterSpaceIdentity *identity, void *bytes,
 										  size_t length);
 extern bool cluster_space_identity_decode(const void *bytes, size_t length,
@@ -67,6 +70,8 @@ extern bool cluster_space_identity_page_decode(const void *page, size_t length, 
 											   ClusterSpaceIdentity *out, uint64 *mutation_token);
 
 /* Structural validity alone never grants identity, allocation or page access. */
+extern bool cluster_space_identity_page_incarnation(const void *page, RelFileLocator locator,
+													uint8 incarnation[16]);
 extern bool cluster_space_identity_page_valid(const void *page, size_t length);
 extern ClusterSpaceIdentityTransition
 cluster_space_identity_transition(const ClusterSpaceIdentity *current,
@@ -95,6 +100,9 @@ typedef struct ClusterSpaceWalChange {
 
 extern bool cluster_space_wal_encode(const ClusterSpaceWalChange *change, void *bytes,
 									 size_t length);
+/* Canonical bytes for an existing record or recovery receipt. */
+extern bool cluster_space_wal_reencode(const ClusterSpaceWalChange *change, void *bytes,
+									   size_t length);
 extern bool cluster_space_wal_decode(const void *bytes, size_t length, ClusterSpaceWalChange *out);
 /* Byte transition only; no locks, I/O, WAL insertion, or implicit authority.
  * Refusal and ALREADY leave the entire page unchanged. APPLY creates bytes

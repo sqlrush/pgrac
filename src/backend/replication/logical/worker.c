@@ -135,6 +135,13 @@
  *-------------------------------------------------------------------------
  */
 
+/*
+ * PGRAC MODIFICATIONS
+ * Modified by: SqlRush <sqlrush@gmail.com>
+ *
+ * Treat a replicated TRUNCATE as an internal command for storage checks.
+ */
+
 #include "postgres.h"
 
 #include <sys/stat.h>
@@ -3262,7 +3269,8 @@ apply_handle_truncate(StringInfo s)
 						relids_logged,
 						DROP_RESTRICT,
 						restart_seqs,
-						!MySubscription->runasowner);
+						!MySubscription->runasowner,
+						false); /* Internal apply is not a top-level user DDL. */
 	foreach(lc, remote_rels)
 	{
 		LogicalRepRelMapEntry *rel = lfirst(lc);

@@ -66,6 +66,11 @@
 #include <execinfo.h>
 #endif
 
+#ifdef USE_PGRAC_CLUSTER
+#include "cluster/cluster_guc.h"
+#include "cluster/cluster_wait_probe.h"
+#endif
+
 #include "access/transam.h"
 #include "access/xact.h"
 #include "libpq/libpq.h"
@@ -148,6 +153,18 @@ static void write_eventlog(int level, const char *line, int len);
 #define ERRORDATA_STACK_SIZE  5
 
 static ErrorData errordata[ERRORDATA_STACK_SIZE];
+
+#ifdef USE_PGRAC_CLUSTER
+/* Snapshot at raise, including errors which a PG_CATCH never emits. Keep the
+ * snapshot on its own depth so cleanup cannot replace the original evidence. */
+typedef struct PcmErrorObservation {
+	uint64 prior;
+	int original_depth;
+	ClusterWaitProbeReason reason;
+} PcmErrorObservation;
+static PcmErrorObservation pcm_errors[ERRORDATA_STACK_SIZE];
+static uint64 pcm_error_count;
+#endif
 
 static int	errordata_stack_depth = -1; /* index of topmost active frame */
 
@@ -489,6 +506,24 @@ errfinish(const char *filename, int lineno, const char *funcname)
 	set_stack_entry_location(edata, filename, lineno, funcname);
 
 	elevel = edata->elevel;
+
+#ifdef USE_PGRAC_CLUSTER
+	if (cluster_trace_tx_identity && elevel >= ERROR)
+	{
+		PcmErrorObservation *sample = &pcm_errors[errordata_stack_depth];
+		const ClusterWaitProbeReason *reason = cluster_wait_probe_last_reason();
+
+		sample->prior = pcm_error_count++;
+		sample->original_depth = -1;
+		for (int i = 0; i < errordata_stack_depth; ++i)
+			if (errordata[i].elevel >= ERROR)
+			{
+				sample->original_depth = i;
+				break;
+			}
+		sample->reason = reason ? *reason : (ClusterWaitProbeReason){0};
+	}
+#endif
 
 	/*
 	 * Do processing in ErrorContext, which we hope has enough reserved space
@@ -1569,6 +1604,34 @@ geterrcode(void)
 	CHECK_STACK_DEPTH();
 
 	return edata->sqlerrcode;
+}
+
+/* Borrow the active primary message without allocating in an error handler.
+ * The caller must copy it before FlushErrorState() or another error report. */
+const char *
+geterrmsg(void)
+{
+	return errordata_stack_depth >= 0 ? errordata[errordata_stack_depth].message : NULL;
+}
+
+/*
+ * Report the original error below this diagnostic's own error frame. A
+ * nested cleanup error may also be pending. Do not pop, copy or flush either.
+ */
+int
+errdetail_log_pending_error(void)
+{
+	for (int i = 0; i < errordata_stack_depth; i++)
+	{
+		const ErrorData *e = &errordata[i];
+
+		if (e->elevel >= ERROR)
+			return errdetail_log("original_sqlstate=%s original_message=%s original_location=%s:%d original_function=%s",
+								 unpack_sql_state(e->sqlerrcode), e->message ? e->message : "-",
+								 e->filename ? e->filename : "-", e->lineno,
+								 e->funcname ? e->funcname : "-");
+	}
+	return errdetail_log("original_error=none");
 }
 
 /*
@@ -3207,6 +3270,46 @@ send_message_to_server_log(ErrorData *edata)
 						 edata->internalpos);
 
 	appendStringInfoChar(&buf, '\n');
+
+#ifdef USE_PGRAC_CLUSTER
+	if (cluster_trace_tx_identity && edata->elevel >= ERROR && !in_error_recursion_trouble() &&
+		errordata_stack_depth >= 0 && edata == &errordata[errordata_stack_depth])
+	{
+		const PcmErrorObservation *sample = &pcm_errors[errordata_stack_depth];
+		const ClusterWaitProbeReason *r = &sample->reason;
+
+		log_line_prefix(&buf, edata);
+		appendStringInfo(&buf, "PCM_SURVEY_ERROR node=%d pid=%d prior_errors=" UINT64_FORMAT
+						 " original_error=%s location=%s:%d function=%s sqlstate=%s"
+						 " last_exit=%d predicate=%s actual=" UINT64_FORMAT " expected=" UINT64_FORMAT
+						 " kind=%d result=%d owner=%s generation=" UINT64_FORMAT " event=%s\n",
+						 cluster_node_id, MyProcPid, sample->prior,
+						 sample->original_depth < 0 ? "none" : "active",
+						 edata->filename ? edata->filename : "-", edata->lineno,
+						 edata->funcname ? edata->funcname : "-", unpack_sql_state(edata->sqlerrcode),
+						 r->id, r->field ? r->field : "-", r->actual, r->expected,
+						 r->decision, r->decision ? (int) r->result : -1, r->owner ? r->owner : "-", r->owner_generation,
+						 r->event ? r->event : "-");
+
+		/* PANIC exits without proc_exit. Append to this same server record;
+		 * do not enter elog or touch shared state during error processing. */
+		if (edata->elevel >= FATAL)
+		{
+			unsigned rows;
+			uint64 overflow;
+			const ClusterWaitProbeTotal *t = cluster_wait_probe_totals(&rows, &overflow);
+
+			for (unsigned i = 0; i < rows; ++i)
+				appendStringInfo(&buf, "PCM_DECISION_TOTAL node=%d pid=%d site=%d observed=" UINT64_FORMAT
+								 " wait=" UINT64_FORMAT " resample=" UINT64_FORMAT " refuse=" UINT64_FORMAT "\n",
+								 cluster_node_id, MyProcPid, t[i].site, t[i].counts[0],
+								 t[i].counts[1], t[i].counts[2], t[i].counts[3]);
+			if (overflow)
+				appendStringInfo(&buf, "PCM_DECISION_TOTAL_OVERFLOW pid=%d omitted=" UINT64_FORMAT "\n",
+								 MyProcPid, overflow);
+		}
+	}
+#endif
 
 	if (Log_error_verbosity >= PGERROR_DEFAULT)
 	{

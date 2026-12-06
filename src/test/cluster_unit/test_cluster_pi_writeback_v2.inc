@@ -60,7 +60,7 @@ UT_TEST(writeback_v2_data_job_reaches_actual_remote_ack)
 			CLUSTER_CONTROL_ROOT_OK_PRIMARY);
 		wb_select(0, B_LMON);
 		cluster_pi_writeback_lmon_tick_v1();
-		physical_pi_from_source(&wb_sources[1], 19);
+		physical_pi_from_source(&wb_sources[1], 6);
 		if (!wb_v2_data_reply(&request, &reply))
 			goto done;
 		UT_ASSERT_EQ(request.facts[0].kind, CLUSTER_PI_WRITEBACK_DATA_V2);
@@ -99,7 +99,7 @@ UT_TEST(writeback_v2_data_job_preserves_partial_ack_and_master_cut)
 				 CLUSTER_CONTROL_ROOT_OK_PRIMARY);
 	wb_select(0, B_LMON);
 	cluster_pi_writeback_lmon_tick_v1();
-	physical_pi_from_source(&wb_sources[1], 19);
+	physical_pi_from_source(&wb_sources[1], 6);
 	pg_atomic_fetch_add_u32(&descriptors[1].bufferdesc.state, 1);
 	if (!wb_v2_data_reply(&request, &reply))
 		goto done;
@@ -136,7 +136,7 @@ UT_TEST(writeback_v2_data_job_rejects_unrelated_and_old_ack)
 	Size length;
 	wb_local_caps = wb_peer_caps = PGRAC_IC_HELLO_CAP_PI_STRUCTURAL_V2;
 	job = wb_start(data);
-	physical_pi_from_source(&wb_sources[1], 19);
+	physical_pi_from_source(&wb_sources[1], 6);
 	if (!wb_v2_data_reply(&request, &reply))
 		goto done;
 	for (unsigned fault = 0; fault < 10; fault++) {
@@ -194,7 +194,7 @@ UT_TEST(writeback_v2_data_job_original_owner_retires_late_ack)
 	Size length;
 	wb_local_caps = wb_peer_caps = PGRAC_IC_HELLO_CAP_PI_STRUCTURAL_V2;
 	job = wb_start(data);
-	physical_pi_from_source(&wb_sources[1], 19);
+	physical_pi_from_source(&wb_sources[1], 6);
 	if (!wb_v2_data_reply(&request, &reply))
 		goto done;
 	UT_ASSERT(cluster_pi_writeback_encode_v2(&reply, late, sizeof(late), &length));
@@ -1115,8 +1115,17 @@ UT_TEST(writeback_v2_ingress_reaches_real_data_disposal_and_exact_reply)
 	ClusterPiWritebackMessageV2 m, ack;
 	uint8 bytes[CLUSTER_PI_WRITEBACK_MAX_BYTES_V2];
 	Size length = wb_v2_request(receipt, &m, bytes, false);
-	physical_pi_from_source(&wb_sources[1], 19);
+	physical_pi_from_source(&wb_sources[1], 6);
+	/* Retain the authenticated V2 bytes until the local source releases the slot. */
+	wb_select(1, B_LMON);
+	wb_shared->inbound_version = WB_LOCAL_SOURCE;
+	wb_shared->inbound_state = WB_RUNNING;
 	wb_deliver(0, 1, bytes, length);
+	UT_ASSERT(wb_shared->source_yielded_us != 0);
+	UT_ASSERT_EQ(wb_shared->inbound_state, WB_RUNNING);
+	wb_shared->inbound_state = WB_EMPTY;
+	cluster_pi_writeback_lmon_tick_v1();
+	UT_ASSERT_EQ(wb_shared->source_yielded_us, 0);
 	UT_ASSERT_EQ(wb_shared->inbound_state, WB_QUEUED);
 	wb_select(1, B_BG_WRITER);
 	UT_ASSERT(cluster_pi_writeback_bgwriter_tick_v1());
@@ -1136,7 +1145,7 @@ UT_TEST(writeback_v2_ingress_reaches_real_data_disposal_and_exact_reply)
 	cluster_pi_writeback_lmon_tick_v1();
 	UT_ASSERT_EQ(wb_sends, 2);
 	UT_ASSERT_EQ(pi_discards, 1);
-	UT_ASSERT_EQ(wb_plan_builds, 1);
+	UT_ASSERT_EQ(wb_plan_builds, 0);
 	UT_ASSERT_EQ(wb_master_completions, 0);
 	wb_select(0, B_CHECKPOINTER);
 	cluster_page_data_receipt_free_v1(&receipt);
@@ -1152,9 +1161,9 @@ UT_TEST(writeback_v2_notice_is_authenticated_before_structural_consumer)
 	uint8 bytes[CLUSTER_PI_WRITEBACK_MAX_BYTES_V2];
 	uint64 revision = 0;
 	Size length = wb_v2_request(receipt, &m, bytes, true);
-	physical_pi_from_source(&wb_sources[1], 19);
+	physical_pi_from_source(&wb_sources[1], 6);
 	wb_deliver(0, 1, bytes, length);
-	wb_input_wait = true;
+	wb_resume_wait = true;
 	wb_select(1, B_BG_WRITER);
 	UT_ASSERT(cluster_pi_writeback_bgwriter_tick_v1());
 	UT_ASSERT(cluster_pi_writeback_structural_notice_read_v2(wb_notice, 1, &revision, &fact));
@@ -1162,7 +1171,7 @@ UT_TEST(writeback_v2_notice_is_authenticated_before_structural_consumer)
 	UT_ASSERT_EQ(memcmp(&fact, &m.facts[1], sizeof(fact)), 0);
 	UT_ASSERT(!wb_inputs_pinned[1]);
 	UT_ASSERT_EQ(pi_discards | wb_sends, 0);
-	wb_input_wait = false;
+	wb_resume_wait = false;
 	UT_ASSERT(cluster_pi_writeback_bgwriter_tick_v1());
 	/* The real PAGE ancestry accepts DATA; absent typed structural WAL can
 	 * never manufacture a structural ACK from a valid wire representation. */
@@ -1179,6 +1188,79 @@ UT_TEST(writeback_v2_notice_is_authenticated_before_structural_consumer)
 	cluster_page_data_receipt_free_v1(&receipt);
 	rf_page_online_plan_destroy_v1(&wb_page_plan);
 	clean();
+}
+
+UT_TEST(remote_plan_rejection_is_visible_but_ordinary_cut_wait_is_silent)
+{
+	ClusterPageDataReceiptV1 *data = wb_setup();
+	ClusterPiWritebackMessageV2 request;
+	uint8 bytes[CLUSTER_PI_WRITEBACK_MAX_BYTES_V2];
+	Size length;
+	ClusterPiWritebackRejectionsV1 observed;
+	physical_pi_from_source(&wb_sources[1], 6);
+	wb_v2_request(data, &request, bytes, true);
+	request.facts[0] = request.facts[1];
+	request.count = 1;
+	UT_ASSERT(cluster_pi_writeback_encode_v2(&request, bytes, sizeof(bytes), &length));
+	wb_deliver(0, 1, bytes, length);
+	wb_select(1, B_BG_WRITER);
+	wb_resume_wait = true;
+	UT_ASSERT(cluster_pi_writeback_bgwriter_tick_v1());
+	UT_ASSERT_EQ(wb_log_calls[1], 0);
+	wb_resume_wait = false;
+	wb_plan_failure_wait = true;
+	rebuild_plan_failure = RF_PAGE_PROOF_DETAIL_CAPACITY;
+	for (unsigned attempt = 0; attempt < 2; attempt++) {
+		UT_ASSERT(cluster_pi_writeback_bgwriter_tick_v1());
+		UT_ASSERT_EQ(pi_discards, 0);
+		UT_ASSERT_EQ(wb_shared->inbound_state, WB_RUNNING);
+		UT_ASSERT(!wb_inputs_pinned[1]);
+	}
+	UT_ASSERT_EQ(wb_log_calls[1], 1);
+	UT_ASSERT(cluster_pi_writeback_rejections_v1(&observed));
+	UT_ASSERT_EQ(observed.attempts[CLUSTER_PI_WRITEBACK_CONTRIBUTION_PLAN], 2);
+	UT_ASSERT_EQ(observed.last_plan_result, CLUSTER_CONTROL_ROOT_RECONFIG_WAIT);
+	UT_ASSERT_EQ(observed.last_plan_detail, RF_PAGE_PROOF_DETAIL_CAPACITY);
+	if (wb_notice != NULL)
+		wb_server_finish(NULL);
+	wb_select(0, B_CHECKPOINTER);
+	cluster_page_data_receipt_free_v1(&data);
+	rf_page_online_plan_destroy_v1(&wb_page_plan);
+	clean();
+}
+
+UT_TEST(writeback_mixed_notice_retires_ordinary_data_when_structure_plan_is_unavailable)
+{
+	for (unsigned pending = 0; pending < 2; pending++) {
+		ClusterPageDataReceiptV1 *receipt = wb_setup();
+		ClusterPiWritebackMessageV2 request, reply;
+		uint8 bytes[CLUSTER_PI_WRITEBACK_MAX_BYTES_V2];
+		Size length = wb_v2_request(receipt, &request, bytes, true);
+
+		physical_pi_from_source(&wb_sources[1], 6);
+		wb_deliver(0, 1, bytes, length);
+		wb_select(1, B_BG_WRITER);
+		wb_plan_failure_wait = pending != 0;
+		rebuild_plan_failure = RF_PAGE_PROOF_DETAIL_SIDE_INCOMPLETE;
+		UT_ASSERT(cluster_pi_writeback_bgwriter_tick_v1());
+		UT_ASSERT_EQ(pi_discards, 1);
+		UT_ASSERT_EQ(wb_structure_completions, 0);
+		wb_select(1, B_LMON);
+		cluster_pi_writeback_lmon_tick_v1();
+		if (wb_sends == 1 && cluster_pi_writeback_decode_v2(wb_wire, wb_length, &reply)) {
+			UT_ASSERT_EQ(reply.count, 1);
+			UT_ASSERT_EQ(reply.facts[0].kind, CLUSTER_PI_WRITEBACK_DATA_V2);
+			UT_ASSERT(cluster_pi_writeback_ack_matches_v2(&request, &reply));
+		} else
+			UT_ASSERT(false);
+		wb_select(1, B_BG_WRITER);
+		if (wb_notice != NULL)
+			wb_server_finish(NULL);
+		wb_select(0, B_CHECKPOINTER);
+		cluster_page_data_receipt_free_v1(&receipt);
+		rf_page_online_plan_destroy_v1(&wb_page_plan);
+		clean();
+	}
 }
 
 static bool
@@ -1208,7 +1290,7 @@ UT_TEST(writeback_v2_original_queue_survives_busy_drift_and_allocation_error)
 		uint8 bytes[CLUSTER_PI_WRITEBACK_MAX_BYTES_V2];
 		Size length = wb_v2_request(receipt, &m, bytes, false);
 		uint64 revision;
-		physical_pi_from_source(&wb_sources[1], 19);
+		physical_pi_from_source(&wb_sources[1], 6);
 		wb_deliver(0, 1, bytes, length);
 		revision = wb_shared->inbound_revision;
 		wb_select(1, B_BG_WRITER);
@@ -1217,7 +1299,7 @@ UT_TEST(writeback_v2_original_queue_survives_busy_drift_and_allocation_error)
 			UT_ASSERT(wb_notice == NULL);
 			UT_ASSERT_EQ(wb_shared->inbound_state, WB_QUEUED);
 		}
-		wb_input_wait = true;
+		wb_resume_wait = true;
 		UT_ASSERT(cluster_pi_writeback_bgwriter_tick_v1());
 		m.nonce++;
 		UT_ASSERT(cluster_pi_writeback_encode_v2(&m, bytes, sizeof(bytes), &length));
@@ -1225,7 +1307,7 @@ UT_TEST(writeback_v2_original_queue_survives_busy_drift_and_allocation_error)
 		UT_ASSERT_EQ(wb_shared->inbound_revision, revision);
 		UT_ASSERT_EQ(wb_shared->inbound_state, WB_RUNNING);
 		wb_select(1, B_BG_WRITER);
-		wb_input_wait = false;
+		wb_resume_wait = false;
 		if (fault == 1)
 			wb_peer_caps = 0;
 		if (fault == 2)
@@ -1325,7 +1407,7 @@ UT_TEST(writeback_v2_reply_rechecks_identity_after_physical_completion)
 		ClusterPiWritebackMessageV2 m;
 		uint8 bytes[CLUSTER_PI_WRITEBACK_MAX_BYTES_V2];
 		Size length = wb_v2_request(receipt, &m, bytes, false);
-		physical_pi_from_source(&wb_sources[1], 19);
+		physical_pi_from_source(&wb_sources[1], 6);
 		wb_deliver(0, 1, bytes, length);
 		wb_select(1, B_BG_WRITER);
 		UT_ASSERT(cluster_pi_writeback_bgwriter_tick_v1());
@@ -1342,7 +1424,7 @@ UT_TEST(writeback_v2_reply_rechecks_identity_after_physical_completion)
 			wb_shared->reply_v2.facts[0].proof.data.storage_cut.authority.transition_count++;
 		cluster_pi_writeback_lmon_tick_v1();
 		UT_ASSERT_EQ(wb_sends | wb_master_completions, 0);
-		UT_ASSERT(wb_shared->reply_pending);
+		UT_ASSERT_EQ(wb_shared->reply_pending, fault == 0 || fault == 3);
 		UT_ASSERT(!wb_inputs_pinned[1]);
 		wb_select(0, B_CHECKPOINTER);
 		cluster_page_data_receipt_free_v1(&receipt);
@@ -1359,7 +1441,7 @@ UT_TEST(writeback_v2_ack_preserves_selected_claim_ceiling)
 	Size length = wb_v2_request(receipt, &m, bytes, false);
 	m.peer.claim.max_config_generation++;
 	UT_ASSERT(cluster_pi_writeback_encode_v2(&m, bytes, sizeof(bytes), &length));
-	physical_pi_from_source(&wb_sources[1], 19);
+	physical_pi_from_source(&wb_sources[1], 6);
 	wb_deliver(0, 1, bytes, length);
 	wb_select(1, B_BG_WRITER);
 	UT_ASSERT(cluster_pi_writeback_bgwriter_tick_v1());
@@ -1948,7 +2030,7 @@ UT_TEST(writeback_v2_checkpointer_empty_ack_keeps_offer_and_yields_to_data)
 {
 	ClusterPageDataReceiptV1 *receipt = wb_setup();
 	ClusterPiWritebackRejectionsV1 rejected;
-	unsigned plans;
+	unsigned absorbs;
 	wb_offer_setup(receipt);
 	wb_offer_observed.proof.structural.ko.origin_node = 0;
 	wb_offer_observed.proof.structural.terminal.binding.source = wb_sources[0];
@@ -1975,9 +2057,9 @@ UT_TEST(writeback_v2_checkpointer_empty_ack_keeps_offer_and_yields_to_data)
 	UT_ASSERT(cluster_pi_writeback_rejections_v1(&rejected));
 	UT_ASSERT_EQ(rejected.attempts[CLUSTER_PI_WRITEBACK_STRUCTURE_OWNER], 1);
 	UT_ASSERT_EQ(wb_log_calls[0], 1);
-	plans = wb_plan_builds;
+	absorbs = wb_absorbs;
 	UT_ASSERT(cluster_pi_writeback_checkpointer_tick_v1());
-	UT_ASSERT(!wb_candidates && wb_plan_builds > plans);
+	UT_ASSERT(!wb_candidates && wb_absorbs > absorbs && wb_plan_builds == 0);
 	UT_ASSERT(wb_batch == NULL || !wb_batch->structure_offer);
 done:
 	wb_select(0, B_CHECKPOINTER);
@@ -1994,7 +2076,7 @@ UT_TEST(writeback_v2_checkpointer_pending_offer_yields_without_clearing_obligati
 		ClusterPiWritebackRejectionsV1 rejected;
 		uint8 late[CLUSTER_PI_WRITEBACK_MAX_BYTES_V2];
 		Size late_length = 0;
-		unsigned plans;
+		unsigned absorbs;
 		wb_offer_setup(receipt);
 		wb_offer_observed.proof.structural.ko.origin_node = 0;
 		wb_offer_observed.proof.structural.terminal.binding.source = wb_sources[0];
@@ -2026,9 +2108,9 @@ UT_TEST(writeback_v2_checkpointer_pending_offer_yields_without_clearing_obligati
 		UT_ASSERT_EQ(wb_offer_accepted | wb_offer_complete_calls | wb_plan_builds, 0);
 		UT_ASSERT(cluster_pi_writeback_rejections_v1(&rejected));
 		UT_ASSERT_EQ(rejected.attempts[CLUSTER_PI_WRITEBACK_STRUCTURE_OWNER], 0);
-		plans = wb_plan_builds;
+		absorbs = wb_absorbs;
 		UT_ASSERT(cluster_pi_writeback_checkpointer_tick_v1());
-		UT_ASSERT(!wb_candidates && wb_plan_builds > plans);
+		UT_ASSERT(!wb_candidates && wb_absorbs > absorbs && wb_plan_builds == 0);
 		UT_ASSERT(wb_batch == NULL || !wb_batch->structure_offer);
 		if (late_length != 0)
 			wb_deliver(1, 0, late, late_length);
@@ -2060,7 +2142,7 @@ UT_TEST(writeback_v2_checkpointer_offer_input_wait_yields_to_data)
 		UT_ASSERT_EQ(wb_offer_accepted | wb_offer_complete_calls | wb_plan_builds, 0);
 		wb_resume_wait = false;
 		UT_ASSERT(cluster_pi_writeback_checkpointer_tick_v1());
-		UT_ASSERT(!wb_candidates && wb_plan_builds > 0);
+		UT_ASSERT(!wb_candidates && wb_absorbs > 0 && wb_plan_builds == 0);
 		UT_ASSERT(wb_batch == NULL || !wb_batch->structure_offer);
 		cluster_pi_writeback_checkpointer_release_v1();
 		cluster_page_data_receipt_free_v1(&receipt);

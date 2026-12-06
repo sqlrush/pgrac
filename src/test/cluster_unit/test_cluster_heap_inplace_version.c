@@ -41,6 +41,20 @@
 #include "utils/inval.h"
 #include "utils/rel.h"
 #include "unit_test.h"
+#include "storage/condition_variable.h"
+
+/* This fixture has no waiter on the page-WAL source pool. */
+void
+ConditionVariableInit(ConditionVariable *cv)
+{
+	memset(cv, 0, sizeof(*cv));
+}
+void
+ConditionVariableBroadcast(ConditionVariable *cv)
+{
+	UT_ASSERT(false);
+}
+
 
 UT_DEFINE_GLOBALS();
 bool cluster_enabled = true, cluster_shared_config = true;
@@ -193,6 +207,9 @@ BufferIsPermanent(Buffer buffer)
 {
 	return buffer == 1;
 }
+#define TEST_PAGE_CLOCK next_token
+#include "test_page_producer_clock.h"
+
 SCN
 cluster_scn_advance(void)
 {

@@ -166,7 +166,7 @@ typedef struct ClusterLeaveState {
 									 * now uses leave_baseline_others_dead, spec-2.29a
 									 * ②b — the scalar counted the leaving node's own
 									 * expected DEAD and falsely escalated) */
-	uint64 barrier_deadline_us;		/* fail-closed deadline (drain_timeout_ms) */
+	uint64 barrier_deadline_us;		/* local CLOCK_MONOTONIC deadline (drain_timeout_ms) */
 	uint8 ack_bitmap[CLUSTER_CLEAN_LEAVE_ACK_BITMAP_BYTES]; /* survivor acks */
 	/* spec-2.29a ②b: CSSD dead set (EXCLUDING the leaving node) snapshotted when
 	 * the leave was bound; the coherence gate escalates only if a THIRD-PARTY
@@ -373,7 +373,7 @@ typedef struct ClusterPhase1FullStopPlan {
 	uint8 _pad0[7];
 	uint64 epoch;
 	uint64 attempt_nonce;
-	uint64 absolute_deadline_us;
+	uint64 absolute_deadline_us; /* CLOCK_MONOTONIC on this node only. */
 	int64 own_wal_started_at;
 	uint64 member_incarnations[CLUSTER_PHASE1_FULL_STOP_MEMBER_COUNT];
 	/* PGRAC: per-poll selected-root observations, not shared or wire state.
@@ -385,6 +385,8 @@ typedef struct ClusterPhase1FullStopPlan {
 
 /* Process-local ownership of the actual durable-close call. A supplied
  * plan alone is not authority; the controller must have run its census. */
+extern ClusterNormalStopPollResult
+cluster_normal_stop_durable_close_ownership(const ClusterPhase1FullStopPlan *plan);
 extern bool cluster_normal_stop_durable_close_owned(const ClusterPhase1FullStopPlan *plan);
 
 typedef enum ClusterNormalStopPhase {
@@ -437,7 +439,8 @@ typedef struct ClusterNormalStopState {
 	pg_atomic_uint32 service_active_mask;
 	pg_atomic_uint32 service_idle_mask;
 	pg_atomic_uint32 service_seal;
-	uint64 post_checkpoint_deadline_us; /* Once-only tail budget; zero before checkpoint return. */
+	uint64
+		post_checkpoint_deadline_us; /* Local monotonic deadline; zero before checkpoint return. */
 } ClusterNormalStopState;
 
 typedef struct ClusterCleanLeaveSharedState {
@@ -495,6 +498,8 @@ extern bool cluster_clean_leave_phase_valid_transition(ClusterLeavePhase from,
 
 /* canonical lowercase name for a phase (SRF / dump). */
 extern const char *cluster_clean_leave_phase_str(int phase);
+extern bool cluster_clean_leave_deadline_timestamp(uint64 deadline_us, uint64 now_us,
+												   TimestampTz wall_now, TimestampTz *projected);
 
 /* writable-only quiesce gate (U5 / CL-I6): abort iff in a transaction that has
  * a real top-level xid (a writable tx); read-only / idle absorb. */
@@ -644,7 +649,7 @@ cluster_normal_stop_fronts_poll(ClusterPhase1FullStopPlan *plan_out, const char 
 typedef struct ClusterNormalStopModuleObservation {
 	const char *module;
 	const char *reason;
-	char object[192];
+	char object[512];
 } ClusterNormalStopModuleObservation;
 /* Checkpointer, or LMON for the post-checkpoint send cut only. Original
  * shared polls execute outside the leave lock; private actor ownership is
@@ -655,6 +660,11 @@ cluster_normal_stop_modules_poll(bool post_checkpoint,
 extern ClusterNormalStopPollResult
 cluster_normal_stop_checkpoint_poll(uint32 expected_services, ClusterPhase1FullStopPlan *plan_out,
 									ClusterNormalStopModuleObservation *observation);
+/* PGRAC: once-only tail timing after ShutdownXLOG, before STOPPED readback.
+ * This changes no protocol phase, receipt, or nonce. */
+extern bool
+cluster_normal_stop_checkpoint_tail_begin(ClusterPhase1FullStopPlan *plan,
+										  ClusterNormalStopModuleObservation *observation);
 /* After the actual ShutdownXLOG and own durable STOPPED publication. READY
  * arms only the existing post-STOPPED round, never protocol completion. */
 extern ClusterNormalStopPollResult
@@ -724,6 +734,9 @@ cluster_normal_stop_service_idle(ClusterNormalStopPollResult modules);
 extern ClusterNormalStopPollResult cluster_normal_stop_service_seal(uint32 expected_services,
 																	uint32 next_seal);
 extern bool cluster_normal_stop_service_new_work(bool modifies_data);
+/* Scheduling only: existing exact owners still validate their own authority.
+ * Passive EMPTY/revision/census observations do not use this execution gate. */
+extern bool cluster_normal_stop_continuation_allowed(void);
 /* Proactive maintenance stops minting new work after the first cut. This is
  * not admission for a received frame or permission to retire owned work. */
 extern bool cluster_normal_stop_service_data_sealed(void);
@@ -831,10 +844,15 @@ extern ClusterNormalStopPollResult cluster_hw_normal_stop_poll(const char **doma
 extern ClusterNormalStopPollResult cluster_undo_block0_normal_stop_poll(
 	bool post_checkpoint, const uint8 root_descriptor[CLUSTER_UNDO_ROOT_DESCRIPTOR_BYTES],
 	uint64 expected_epoch, uint32 *segment_out, int *tt_slot_out, const char **reason_out);
+struct ClusterBufferStopObservation;
+extern ClusterNormalStopPollResult cluster_bufmgr_normal_stop_observed(
+	bool post_checkpoint, bool require_pi_retired, struct buftag *tag_out, int *buffer_id_out,
+	const char **reason_out, struct ClusterBufferStopObservation *observation);
 extern ClusterNormalStopPollResult cluster_bufmgr_normal_stop_poll(bool post_checkpoint,
 																   struct buftag *tag_out,
 																   int *buffer_id_out,
 																   const char **reason_out);
+extern void cluster_pcm_normal_stop_report_owned(void);
 extern ClusterNormalStopPollResult cluster_pcm_normal_stop_poll(bool post_checkpoint,
 																struct buftag *tag_out,
 																uint32 *slot_out,
@@ -877,10 +895,9 @@ cluster_clean_leave_submit_marker(const ClusterLeaveIntentMarker *m);
 extern bool cluster_clean_leave_submit_marker_async(ClusterMarkerAsync *a,
 													const ClusterLeaveIntentMarker *m,
 													ClusterMarkerAsyncKind kind, int32 target_node,
-													TimestampTz now);
+													uint64 now);
 extern ClusterMarkerPollResult cluster_clean_leave_poll_marker_async(ClusterMarkerAsync *a,
-																	 TimestampTz now,
-																	 uint32 *out_result,
+																	 uint64 now, uint32 *out_result,
 																	 uint64 *out_elapsed_us);
 extern bool cluster_clean_leave_qvotec_poll_pending(void *out_slot512);
 extern void cluster_clean_leave_qvotec_complete(bool acked);

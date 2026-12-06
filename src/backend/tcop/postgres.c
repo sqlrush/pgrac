@@ -27,6 +27,9 @@
  */
 
 #include "postgres.h"
+#ifdef USE_PGRAC_CLUSTER
+#include "cluster/cluster_wait_probe.h"
+#endif
 
 #include <fcntl.h>
 #include <limits.h>
@@ -4393,6 +4396,10 @@ PostgresMain(const char *dbname, const char *username)
 			/* Report any recently-changed GUC options */
 			ReportChangedGUCOptions();
 
+#ifdef USE_PGRAC_CLUSTER
+			cluster_wait_probe_flush(false);
+			cluster_wait_probe_reset_reason();
+#endif
 			ReadyForQuery(whereToSendOutput);
 			send_ready_for_query = false;
 		}
@@ -4683,6 +4690,10 @@ PostgresMain(const char *dbname, const char *username)
 				 * it will fail to be called during other backend-shutdown
 				 * scenarios.
 				 */
+#ifdef USE_PGRAC_CLUSTER
+			if (AmRegularBackendProcess())
+				cluster_wait_probe_flush(true);
+#endif
 			proc_exit(0);
 
 		case 'd': /* copy data */

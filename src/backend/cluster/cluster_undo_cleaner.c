@@ -203,6 +203,13 @@ cluster_undo_cleaner_wakeup(void)
 			SetLatch(latches[i]);
 }
 
+/* Physical TT-slot waiters share the existing capacity event. */
+ConditionVariable *
+cluster_undo_cleaner_release_cv(void)
+{
+	return undo_cleaner_state == NULL ? NULL : &undo_cleaner_state->capacity_cv;
+}
+
 bool
 cluster_undo_cleaner_worker_snapshot(unsigned worker_id, UndoCleanerWorkerState *out)
 {

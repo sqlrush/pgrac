@@ -44,6 +44,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "cluster/cluster_epoch.h"
 #include "cluster/cluster_xnode_lever.h"
 #include "storage/proc.h"
 
@@ -80,10 +81,18 @@ bool cluster_block_self_contained = false;
 bool cluster_ges_bast = false;
 bool cluster_past_image = false;
 bool cluster_xnode_profile_enabled = false;
+bool cluster_trace_tx_identity = false;
 
 /* Backend identity: the memo stamps entries with MyProc->lxid. */
 static PGPROC ut_proc;
 PGPROC *MyProc = &ut_proc;
+static uint64 ut_epoch = 5;
+
+uint64
+cluster_epoch_get_current(void)
+{
+	return ut_epoch;
+}
 
 /* L105 union force-align ShmemInitStruct stub. */
 void *
@@ -155,7 +164,7 @@ UT_TEST(test_lever_shmem_init_zeroes)
 
 UT_TEST(test_lever_guc_off_inert)
 {
-	ClusterTTStatusKey k = mk_key(1, 2, 33, 0, 1000);
+	ClusterTTStatusKey k = mk_key(1, 2, 33, 5, 1000);
 	uint8 status = 0;
 	SCN scn = 0;
 
@@ -178,7 +187,7 @@ UT_TEST(test_lever_guc_off_inert)
 
 UT_TEST(test_lever_committed_roundtrip)
 {
-	ClusterTTStatusKey k = mk_key(1, 2, 33, 0, 1000);
+	ClusterTTStatusKey k = mk_key(1, 2, 33, 5, 1000);
 	uint8 status = 0;
 	SCN scn = 0;
 
@@ -196,7 +205,7 @@ UT_TEST(test_lever_committed_roundtrip)
 
 UT_TEST(test_lever_nonterminal_never_installed)
 {
-	ClusterTTStatusKey k = mk_key(3, 4, 55, 0, 2000);
+	ClusterTTStatusKey k = mk_key(3, 4, 55, 5, 2000);
 	uint8 status = 0;
 	SCN scn = 0;
 	uint64 pre_install = ctr(&ClusterXnodeLeverCtl->c_memo_install_count);
@@ -217,7 +226,7 @@ UT_TEST(test_lever_nonterminal_never_installed)
 
 UT_TEST(test_lever_lxid_scope_fencing)
 {
-	ClusterTTStatusKey k = mk_key(1, 2, 34, 0, 1001);
+	ClusterTTStatusKey k = mk_key(1, 2, 34, 5, 1001);
 	uint8 status = 0;
 	SCN scn = 0;
 
@@ -229,6 +238,39 @@ UT_TEST(test_lever_lxid_scope_fencing)
 	/* next top-level transaction: prior entries never replay */
 	ut_proc.lxid = 8;
 	UT_ASSERT(!cluster_vis_memo_probe(&k, &status, &scn));
+	/* Old numeric lxid reuse must not resurrect entries from an earlier
+	 * observed transaction, even if the local counter eventually wraps. */
+	ut_proc.lxid = 7;
+	UT_ASSERT(!cluster_vis_memo_probe(&k, &status, &scn));
+}
+
+UT_TEST(test_lever_epoch_drift_and_incomplete_identity_never_replay)
+{
+	ClusterTTStatusKey k = mk_key(1, 2, 40, 5, 3100);
+	ClusterTTStatusKey incomplete;
+	uint8 status = 0;
+	SCN scn = 0;
+
+	cluster_page_scn_shortcut = true;
+	ut_epoch = 5;
+	ut_proc.lxid = 10;
+	cluster_vis_memo_install(&k, CLUSTER_TT_STATUS_COMMITTED, (SCN)710);
+	UT_ASSERT(cluster_vis_memo_probe(&k, &status, &scn));
+	ut_epoch = 6;
+	UT_ASSERT(!cluster_vis_memo_probe(&k, &status, &scn));
+	/* A stale key cannot be installed under the new identity domain. */
+	cluster_vis_memo_install(&k, CLUSTER_TT_STATUS_ABORTED, InvalidScn);
+	UT_ASSERT(!cluster_vis_memo_probe(&k, &status, &scn));
+	ut_epoch = 5;
+	UT_ASSERT(!cluster_vis_memo_probe(&k, &status, &scn));
+	incomplete = k;
+	incomplete.tt_slot_id = 0;
+	cluster_vis_memo_install(&incomplete, CLUSTER_TT_STATUS_COMMITTED, (SCN)720);
+	UT_ASSERT(!cluster_vis_memo_probe(&incomplete, &status, &scn));
+	incomplete = k;
+	incomplete.local_xid = InvalidTransactionId;
+	cluster_vis_memo_install(&incomplete, CLUSTER_TT_STATUS_ABORTED, InvalidScn);
+	UT_ASSERT(!cluster_vis_memo_probe(&incomplete, &status, &scn));
 }
 
 UT_TEST(test_lever_exact_key_discipline)
@@ -254,7 +296,7 @@ UT_TEST(test_lever_exact_key_discipline)
 
 UT_TEST(test_lever_aborted_roundtrip)
 {
-	ClusterTTStatusKey k = mk_key(2, 1, 77, 0, 4000);
+	ClusterTTStatusKey k = mk_key(2, 1, 77, 5, 4000);
 	uint8 status = 0;
 	SCN scn = 12345; /* poisoned; must come back InvalidScn */
 
@@ -298,22 +340,209 @@ UT_TEST(test_lever_measure_mode_counters)
 	cluster_xnode_profile_enabled = false;
 }
 
+UT_TEST(test_lever_by_xid_memo_terminal_and_negative_rules)
+{
+	uint8 status = 0;
+	SCN scn = InvalidScn;
+	uint64 pre_hit;
+	uint64 pre_install;
+
+	cluster_page_scn_shortcut = true;
+	ut_epoch = 5;
+	ut_proc.lxid = 41;
+	cluster_rtvis_scan_stats_reset();
+
+	pre_hit = ctr(&ClusterXnodeLeverCtl->c_memo_hit_count);
+	pre_install = ctr(&ClusterXnodeLeverCtl->c_memo_install_count);
+
+	/* Non-terminal and missing-SCN statuses must NEVER enter by-xid memo. */
+	cluster_vis_memo_install_by_xid(1, 5, 8100, CLUSTER_TT_STATUS_IN_PROGRESS, (SCN)500);
+	cluster_vis_memo_install_by_xid(1, 5, 8100, CLUSTER_TT_STATUS_UNKNOWN, (SCN)500);
+	cluster_vis_memo_install_by_xid(1, 5, 8100, CLUSTER_TT_STATUS_SUBCOMMITTED, (SCN)500);
+	cluster_vis_memo_install_by_xid(1, 5, 8100, CLUSTER_TT_STATUS_CLEANED_OUT, (SCN)500);
+	cluster_vis_memo_install_by_xid(1, 5, 8100, CLUSTER_TT_STATUS_COMMITTED, InvalidScn);
+	UT_ASSERT(!cluster_vis_memo_probe_by_xid(1, 5, 8100, &status, &scn));
+	UT_ASSERT_EQ(ctr(&ClusterXnodeLeverCtl->c_memo_install_count), pre_install);
+
+	/* COMMITTED (+exact SCN) and ABORTED (normalized InvalidScn) never confuse each other. */
+	cluster_vis_memo_install_by_xid(1, 5, 8101, CLUSTER_TT_STATUS_COMMITTED, (SCN)9101);
+	cluster_vis_memo_install_by_xid(1, 5, 8102, CLUSTER_TT_STATUS_ABORTED, (SCN)9999);
+	cluster_vis_memo_install_by_xid(2, 5, 8101, CLUSTER_TT_STATUS_ABORTED, (SCN)8888);
+
+	UT_ASSERT(cluster_vis_memo_probe_by_xid(1, 5, 8101, &status, &scn));
+	UT_ASSERT_EQ((int)status, (int)CLUSTER_TT_STATUS_COMMITTED);
+	UT_ASSERT_EQ((uint64)scn, (uint64)9101);
+
+	scn = (SCN)12345;
+	UT_ASSERT(cluster_vis_memo_probe_by_xid(1, 5, 8102, &status, &scn));
+	UT_ASSERT_EQ((int)status, (int)CLUSTER_TT_STATUS_ABORTED);
+	UT_ASSERT_EQ((uint64)scn, (uint64)InvalidScn);
+
+	scn = (SCN)12345;
+	UT_ASSERT(cluster_vis_memo_probe_by_xid(2, 5, 8101, &status, &scn));
+	UT_ASSERT_EQ((int)status, (int)CLUSTER_TT_STATUS_ABORTED);
+	UT_ASSERT_EQ((uint64)scn, (uint64)InvalidScn);
+
+	UT_ASSERT_EQ(ctr(&ClusterXnodeLeverCtl->c_memo_install_count), pre_install + 3);
+	UT_ASSERT_EQ(ctr(&ClusterXnodeLeverCtl->c_memo_hit_count), pre_hit + 3);
+
+	/* Epoch drift retires entries; reverting numeric epoch cannot resurrect them. */
+	ut_epoch = 6;
+	UT_ASSERT(!cluster_vis_memo_probe_by_xid(1, 5, 8101, &status, &scn));
+	UT_ASSERT(!cluster_vis_memo_probe_by_xid(1, 6, 8101, &status, &scn));
+	ut_epoch = 5;
+	UT_ASSERT(!cluster_vis_memo_probe_by_xid(1, 5, 8101, &status, &scn));
+
+	/* lxid change retires entries; reverting numeric lxid cannot resurrect them. */
+	cluster_vis_memo_install_by_xid(1, 5, 8103, CLUSTER_TT_STATUS_COMMITTED, (SCN)9103);
+	UT_ASSERT(cluster_vis_memo_probe_by_xid(1, 5, 8103, &status, &scn));
+	ut_proc.lxid = 42;
+	UT_ASSERT(!cluster_vis_memo_probe_by_xid(1, 5, 8103, &status, &scn));
+	ut_proc.lxid = 41;
+	UT_ASSERT(!cluster_vis_memo_probe_by_xid(1, 5, 8103, &status, &scn));
+
+	/* GUC off disables both probe and install. */
+	cluster_page_scn_shortcut = false;
+	cluster_vis_memo_install_by_xid(1, 5, 8104, CLUSTER_TT_STATUS_COMMITTED, (SCN)9104);
+	UT_ASSERT(!cluster_vis_memo_probe_by_xid(1, 5, 8104, &status, &scn));
+}
+
+UT_TEST(test_lever_rtvis_xid_seen_untouched_when_trace_off)
+{
+	ClusterRtvisScanStats stats;
+	uint8 status = 0;
+	SCN scn = InvalidScn;
+	uint32 i;
+	uint64 writes_after_on;
+
+	cluster_page_scn_shortcut = true;
+	cluster_trace_tx_identity = false;
+	ut_epoch = 7;
+	ut_proc.lxid = 51;
+
+	/* Before trace is ever enabled, repeated stats notes, memo hits, and
+	 * domain resets must accumulate integer counters without touching the
+	 * 512 KiB rtvis_xid_seen table. */
+	UT_ASSERT_EQ(cluster_rtvis_xid_seen_table_writes(), 0u);
+	for (i = 0; i < 64; i++) {
+		ut_proc.lxid = 51 + i;
+		cluster_rtvis_scan_stats_reset();
+	}
+	ut_proc.lxid = 200;
+	cluster_rtvis_scan_stats_reset();
+	for (i = 0; i < 200; i++) {
+		TransactionId xid = (TransactionId)(10000u + i);
+
+		cluster_rtvis_scan_stats_note_rpc1_skipped(1, xid);
+		cluster_rtvis_scan_stats_note_rpc2_sent(1, xid);
+		cluster_rtvis_scan_stats_note_rpc2_outcome(true, false, true, false);
+		cluster_vis_memo_install_by_xid(1, 7, xid, CLUSTER_TT_STATUS_COMMITTED, (SCN)(50000 + i));
+		UT_ASSERT(cluster_vis_memo_probe_by_xid(1, 7, xid, &status, &scn));
+	}
+	cluster_rtvis_scan_stats_snapshot(&stats);
+	UT_ASSERT_EQ(stats.rpc1_skipped, 200u);
+	UT_ASSERT_EQ(stats.rpc2_sent, 200u);
+	UT_ASSERT_EQ(stats.rpc2_exact_terminal, 200u);
+	UT_ASSERT_EQ(stats.memo_hits, 200u);
+	UT_ASSERT_EQ(stats.memo_installs, 200u);
+	UT_ASSERT_EQ(stats.distinct_remote_xids, 0u);
+	UT_ASSERT_EQ(stats.distinct_xid_overflow, 0u);
+	UT_ASSERT_EQ(cluster_rtvis_xid_seen_table_writes(), 0u);
+
+	/* Turning trace on populates the table; turning it back off stops all writes. */
+	cluster_trace_tx_identity = true;
+	ut_proc.lxid = 201;
+	cluster_rtvis_scan_stats_note_rpc1_skipped(1, 12001);
+	cluster_rtvis_scan_stats_note_rpc2_sent(1, 12001); /* duplicate xid -> no extra write */
+	cluster_rtvis_scan_stats_note_rpc2_sent(2, 12002);
+	cluster_rtvis_scan_stats_snapshot(&stats);
+	UT_ASSERT_EQ(stats.distinct_remote_xids, 2u);
+	writes_after_on = cluster_rtvis_xid_seen_table_writes();
+	UT_ASSERT_EQ(writes_after_on, 2u);
+
+	cluster_trace_tx_identity = false;
+	ut_proc.lxid = 202;
+	cluster_rtvis_scan_stats_note_rpc1_skipped(3, 12003);
+	cluster_rtvis_scan_stats_note_rpc2_sent(3, 12003);
+	cluster_rtvis_scan_stats_snapshot(&stats);
+	UT_ASSERT_EQ(stats.rpc1_skipped, 1u);
+	UT_ASSERT_EQ(stats.rpc2_sent, 1u);
+	UT_ASSERT_EQ(stats.distinct_remote_xids, 0u);
+	UT_ASSERT_EQ(cluster_rtvis_xid_seen_table_writes(), writes_after_on);
+}
+
+UT_TEST(test_lever_rtvis_scan_stats_accounting_and_reset)
+{
+	ClusterRtvisScanStats stats;
+	uint8 status = 0;
+	SCN scn = InvalidScn;
+	uint32 snap_lxid = 0;
+	uint64 snap_epoch = 0;
+
+	cluster_page_scn_shortcut = true;
+	cluster_trace_tx_identity = true;
+	ut_epoch = 7;
+	ut_proc.lxid = 55;
+	cluster_rtvis_scan_stats_reset();
+
+	cluster_rtvis_scan_stats_note_rpc1_skipped(1, 9001);
+	cluster_rtvis_scan_stats_note_rpc2_sent(1, 9001);
+	cluster_rtvis_scan_stats_note_rpc2_outcome(true, false, true, false);
+	cluster_vis_memo_install_by_xid(1, 7, 9001, CLUSTER_TT_STATUS_COMMITTED, (SCN)7001);
+	UT_ASSERT(cluster_vis_memo_probe_by_xid(1, 7, 9001, &status, &scn));
+
+	cluster_rtvis_scan_stats_note_rpc1_skipped(2, 9002);
+	cluster_rtvis_scan_stats_note_rpc2_sent(2, 9002);
+	cluster_rtvis_scan_stats_note_rpc2_outcome(true, false, true, true);
+
+	cluster_rtvis_scan_stats_note_rpc1_sent(3, 9003);
+	cluster_rtvis_scan_stats_note_rpc2_sent(3, 9003);
+	cluster_rtvis_scan_stats_note_rpc2_outcome(true, true, false, false);
+
+	cluster_rtvis_scan_stats_note_rpc2_outcome(false, false, false, false);
+
+	cluster_rtvis_scan_stats_snapshot(&stats);
+	UT_ASSERT_EQ(stats.rpc1_sent, 1);
+	UT_ASSERT_EQ(stats.rpc1_skipped, 2);
+	UT_ASSERT_EQ(stats.rpc2_sent, 3);
+	UT_ASSERT_EQ(stats.rpc2_exact_terminal, 1);
+	UT_ASSERT_EQ(stats.rpc2_below_horizon, 1);
+	UT_ASSERT_EQ(stats.rpc2_in_progress, 1);
+	UT_ASSERT_EQ(stats.rpc2_failclosed, 1);
+	UT_ASSERT_EQ(stats.memo_hits, 1);
+	UT_ASSERT_EQ(stats.by_xid_memo_hits, 1);
+	UT_ASSERT_EQ(stats.memo_installs, 1);
+	UT_ASSERT_EQ(stats.distinct_remote_xids, 3);
+	UT_ASSERT_EQ(stats.distinct_xid_overflow, 0);
+
+	UT_ASSERT(cluster_rtvis_scan_stats_snapshot_and_reset(&stats, &snap_lxid, &snap_epoch));
+	UT_ASSERT_EQ(snap_lxid, 55u);
+	UT_ASSERT_EQ(snap_epoch, 7u);
+	UT_ASSERT(!cluster_rtvis_scan_stats_snapshot_and_reset(&stats, &snap_lxid, &snap_epoch));
+	UT_ASSERT_EQ(stats.distinct_remote_xids, 0);
+	cluster_trace_tx_identity = false;
+}
+
 
 UT_DEFINE_GLOBALS();
 
 int
 main(int argc pg_attribute_unused(), char *argv[] pg_attribute_unused())
 {
-	UT_PLAN(8);
+	UT_PLAN(12);
 
 	UT_RUN(test_lever_shmem_init_zeroes);
 	UT_RUN(test_lever_guc_off_inert);
 	UT_RUN(test_lever_committed_roundtrip);
 	UT_RUN(test_lever_nonterminal_never_installed);
 	UT_RUN(test_lever_lxid_scope_fencing);
+	UT_RUN(test_lever_epoch_drift_and_incomplete_identity_never_replay);
 	UT_RUN(test_lever_exact_key_discipline);
 	UT_RUN(test_lever_aborted_roundtrip);
 	UT_RUN(test_lever_measure_mode_counters);
+	UT_RUN(test_lever_by_xid_memo_terminal_and_negative_rules);
+	UT_RUN(test_lever_rtvis_xid_seen_untouched_when_trace_off);
+	UT_RUN(test_lever_rtvis_scan_stats_accounting_and_reset);
 
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;

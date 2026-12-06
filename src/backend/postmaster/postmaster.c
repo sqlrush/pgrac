@@ -45,6 +45,11 @@
  *	  Modified by: SqlRush <sqlrush@gmail.com>
  *	  Stages:       0.13, 0.14, 1.10, 5.6
  *
+ *	  Arm the runtime wait guard after initialization and use the local
+ *	  LMS child roster to prevent duplicate startup dispatch.
+ *	  Publish EXEC_BACKEND child parameters before early cluster children.
+ *	  Refuse unsupported EXEC_BACKEND cluster startup before shared writes.
+ *
  *	  Added a comment in PostmasterMain explaining where pgrac cluster
  *	  initialization happens.  Call sites live in miscinit.c because PG
  *	  has phase-specific gates that must be respected:
@@ -731,12 +736,13 @@ StaticAssertDecl(CLUSTER_LMS_MAX_WORKERS == 8,
  * Postmaster-private process ledger. Never shared, durable or a protocol
  * authority. Slots 0..9 are the immutable service-bit layout; the remaining
  * original lock/lease/cleaner actors are retained but do not sign idle bits. */
-#define NORMAL_STOP_AUX_COUNT 22
+#define NORMAL_STOP_AUX_COUNT 23
 typedef struct NormalStopPostmaster {
 	bool selected;
 	bool exit_released;
 	bool checkpoint_exited;
 	bool lmd_enabled;
+	bool bgwriter_retained;
 	int lms_workers;
 	uint32 expected, reaped;
 	pid_t pids[NORMAL_STOP_AUX_COUNT];
@@ -758,6 +764,7 @@ NormalStopPostmasterPids(pid_t pids[NORMAL_STOP_AUX_COUNT])
 	pids[13] = CssdPID;
 	for (int worker = 0; worker < 8; worker++)
 		pids[14 + worker] = UndoCleanerPIDs[worker];
+	pids[22] = cluster_shared_config ? BgWriterPID : 0;
 }
 
 static bool NormalStopPostmasterRosterMatches(void);
@@ -796,7 +803,8 @@ NormalStopPostmasterPreselectReady(void)
 	NormalStopPostmasterPids(pids);
 	for (int i = 0; i < NORMAL_STOP_AUX_COUNT; i++) {
 		bool expected
-			= !(i >= 1 && i <= 8 && i > cluster_lms_workers) && !(i == 11 && !cluster_lmd_enabled);
+			= !(i >= 1 && i <= 8 && i > cluster_lms_workers) && !(i == 11 && !cluster_lmd_enabled)
+			&& !(i == 22 && !cluster_shared_config);
 		if (expected ? pids[i] <= 0 : pids[i] != 0)
 			return false;
 		if (expected)
@@ -829,12 +837,14 @@ NormalStopPostmasterBegin(void)
 	normal_stop_pm.selected = true;
 	normal_stop_pm.lms_workers = cluster_lms_workers;
 	normal_stop_pm.lmd_enabled = cluster_lmd_enabled;
+	normal_stop_pm.bgwriter_retained = cluster_shared_config;
 	NormalStopPostmasterPids(normal_stop_pm.pids);
 	normal_stop_pm.checkpointer = CheckpointerPID;
 	/* Requirements come from the boot configuration, NEVER from which
 	 * child happens to remain alive when shutdown was requested. */
 	for (int i = 0; i < NORMAL_STOP_AUX_COUNT; i++)
-		if (!(i >= 1 && i <= 8 && i > cluster_lms_workers) && !(i == 11 && !cluster_lmd_enabled))
+		if (!(i >= 1 && i <= 8 && i > cluster_lms_workers) && !(i == 11 && !cluster_lmd_enabled)
+			&& !(i == 22 && !normal_stop_pm.bgwriter_retained))
 			normal_stop_pm.expected |= UINT32_C(1) << i;
 	if (!cluster_normal_stop_postmaster_request())
 		cluster_normal_stop_fail(CLUSTER_NORMAL_STOP_FAILURE_STATE);
@@ -850,6 +860,8 @@ NormalStopPostmasterRosterMatches(void)
 	if (normal_stop_pm.lms_workers < 1 || normal_stop_pm.lms_workers > 8 || !cluster_lms_enabled
 		|| cluster_lms_workers != normal_stop_pm.lms_workers
 		|| cluster_lmd_enabled != normal_stop_pm.lmd_enabled || LmsWorkerPIDs[0] != 0)
+		cluster_normal_stop_fail(CLUSTER_NORMAL_STOP_FAILURE_CHILD_EXIT);
+	if (normal_stop_pm.bgwriter_retained != cluster_shared_config)
 		cluster_normal_stop_fail(CLUSTER_NORMAL_STOP_FAILURE_CHILD_EXIT);
 	NormalStopPostmasterPids(current);
 	for (int i = 0; i < NORMAL_STOP_AUX_COUNT; i++) {
@@ -1368,6 +1380,19 @@ PostmasterMain(int argc, char *argv[])
 	process_shared_preload_libraries();
 
 #ifdef USE_PGRAC_CLUSTER
+#ifdef EXEC_BACKEND
+	/*
+	 * PGRAC: inspect registered effective GUCs before shared startup writes.
+	 * Read-only parameter queries do not start a cluster.
+	 */
+	if (output_config_variable == NULL &&
+		(cluster_enabled || cluster_shared_config))
+		ereport(FATAL,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cluster mode is not supported in an EXEC_BACKEND build"),
+				 errdetail("reason=CLUSTER_EXEC_BACKEND_UNSUPPORTED"),
+				 errhint("Use a build without EXEC_BACKEND to start this cluster.")));
+#endif
 
 	/*
 	 * PGRAC: spec-5.6 Da3.  Now that the cluster GUCs are registered (the
@@ -1492,6 +1517,22 @@ PostmasterMain(int argc, char *argv[])
 	 */
 	InitPostmasterDeathWatchHandle();
 
+#ifdef EXEC_BACKEND
+	/* PGRAC: early cluster children need the same GUCs as later children. */
+	/* Write out nondefault GUC settings for child processes to use */
+	write_nondefault_variables(PGC_POSTMASTER);
+
+	/*
+	 * Clean out the temp directory used to transmit parameters to child
+	 * processes (see internal_forkexec, below).  We must do this before
+	 * launching any child processes, else we have a race condition: we could
+	 * remove a parameter file before the child can read it.  It should be
+	 * safe to do so now, because we verified earlier that there are no
+	 * conflicting Postgres processes in this data directory.
+	 */
+	RemovePgTempFilesInDir(PG_TEMP_FILES_DIR, true, false);
+#endif
+
 #ifdef USE_PGRAC_CLUSTER
 	/* Cluster phase 1 forks LMON before the native auxiliary start point.
 	 * Publish the same postmaster boot time to early and late children; a
@@ -1537,21 +1578,6 @@ PostmasterMain(int argc, char *argv[])
 	win32ChildQueue = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
 	if (win32ChildQueue == NULL)
 		ereport(FATAL, (errmsg("could not create I/O completion port for child queue")));
-#endif
-
-#ifdef EXEC_BACKEND
-	/* Write out nondefault GUC settings for child processes to use */
-	write_nondefault_variables(PGC_POSTMASTER);
-
-	/*
-	 * Clean out the temp directory used to transmit parameters to child
-	 * processes (see internal_forkexec, below).  We must do this before
-	 * launching any child processes, else we have a race condition: we could
-	 * remove a parameter file before the child can read it.  It should be
-	 * safe to do so now, because we verified earlier that there are no
-	 * conflicting Postgres processes in this data directory.
-	 */
-	RemovePgTempFilesInDir(PG_TEMP_FILES_DIR, true, false);
 #endif
 
 	/*
@@ -4578,9 +4604,10 @@ PostmasterStateMachine(void)
 		/* and the autovac launcher too */
 		if (AutoVacPID != 0)
 			signal_child(AutoVacPID, SIGTERM);
-		/* and the bgwriter too */
+#ifndef USE_PGRAC_CLUSTER
 		if (BgWriterPID != 0)
 			signal_child(BgWriterPID, SIGTERM);
+#endif
 		/* and the walwriter too */
 		if (WalWriterPID != 0)
 			signal_child(WalWriterPID, SIGTERM);
@@ -4592,6 +4619,10 @@ PostmasterStateMachine(void)
 											  && cluster_clean_leave_phase1_full_stop_candidate();
 			bool retain_shutdown_coordination
 				= retain_normal_stop || retain_rf_a1_coordination || retain_phase1_coordination;
+			/* Its old WB I/O/replies remain this original process's duty.
+			 * Normal flushes quiesce before the module can grant producer seal. */
+			if ((!retain_normal_stop || !normal_stop_pm.bgwriter_retained) && BgWriterPID != 0)
+				signal_child(BgWriterPID, SIGTERM);
 
 			/*
 			 * A formed RF A1 registry stops Stats first so W4 cannot race
@@ -4695,7 +4726,12 @@ PostmasterStateMachine(void)
 		 * after writing the checkpoint record.
 		 */
 		if (CountChildren(BACKEND_TYPE_ALL - BACKEND_TYPE_WALSND) == 0 && StartupPID == 0
-			&& WalReceiverPID == 0 && BgWriterPID == 0
+			&& WalReceiverPID == 0
+#ifdef USE_PGRAC_CLUSTER
+			&& ((retain_normal_stop && normal_stop_pm.bgwriter_retained) || BgWriterPID == 0)
+#else
+			&& BgWriterPID == 0
+#endif
 			&& (CheckpointerPID == 0 || (!FatalError && Shutdown < ImmediateShutdown))
 			&& WalWriterPID == 0 &&
 #ifdef USE_PGRAC_CLUSTER
@@ -4814,7 +4850,7 @@ PostmasterStateMachine(void)
 		 * left by now anyway; what we're really waiting for is walsenders and
 		 * archiver.
 		 */
-		if (PgArchPID == 0 && CountChildren(BACKEND_TYPE_ALL) == 0
+		if (PgArchPID == 0 && BgWriterPID == 0 && CountChildren(BACKEND_TYPE_ALL) == 0
 #ifdef USE_PGRAC_CLUSTER
 			&& LmonPID == 0 && CssdPID == 0 && QvotecPID == 0 && LmsPID == 0
 			&& LmsWorkersAllReaped() && LckPID == 0 && LmdPID == 0 && SinvalBcastPID == 0
@@ -6669,7 +6705,17 @@ cluster_postmaster_start_lms(void)
 {
 	Assert(!IsUnderPostmaster);
 
-	LmsPID = StartLms();
+	/* PGRAC: the original roster owns this child until reaped. */
+	if (LmsPID == 0)
+		LmsPID = StartLms();
+	return LmsPID;
+}
+
+/* PGRAC: process-local roster identity, not a service-readiness proof. */
+pid_t
+cluster_postmaster_lms_pid(void)
+{
+	Assert(!IsUnderPostmaster);
 	return LmsPID;
 }
 

@@ -26,7 +26,7 @@ typedef struct ClusterPcmPiWriteCutV1 {
 	uint32 pi_holders_bitmap;
 } ClusterPcmPiWriteCutV1;
 
-StaticAssertDecl(sizeof(ClusterPcmPiWriteCutV1) == 128,
+StaticAssertDecl(sizeof(ClusterPcmPiWriteCutV1) == 136,
 				 "PI write cut must remain a bounded value projection");
 
 /* No current X exists. Capture residency and any not-yet-granted storage
@@ -45,7 +45,7 @@ typedef struct ClusterPcmPiStorageCutV1 {
 	uint32 reserved;
 } ClusterPcmPiStorageCutV1;
 
-StaticAssertDecl(sizeof(ClusterPcmPiStorageCutV1) == 232,
+StaticAssertDecl(sizeof(ClusterPcmPiStorageCutV1) == 240,
 				 "PI storage cut must remain a bounded transient projection");
 
 static inline bool
@@ -56,13 +56,13 @@ cluster_pcm_pi_storage_cut_valid_v1(const ClusterPcmPiStorageCutV1 *cut)
 	if (cut == NULL)
 		return false;
 	a = &cut->authority;
-	return cut->reserved == 0 && cut->binding_generation != 0
-		   && cut->binding_generation != UINT64_MAX && cut->resource_formation != 0
-		   && cut->resource_formation != UINT64_MAX && cut->authority_generation != 0
-		   && cut->authority_generation != UINT64_MAX && cut->master_generation != 0
-		   && cut->master_generation != UINT64_MAX && cut->master_session_incarnation != 0
-		   && cut->master_session_incarnation != UINT64_MAX && cut->master_node >= 0
-		   && cut->master_node < RESOURCE_X_PROTOCOL_NODE_LIMIT
+	return cut->waiting.requester_boot_incarnation == 0 && cut->reserved == 0
+		   && cut->binding_generation != 0 && cut->binding_generation != UINT64_MAX
+		   && cut->resource_formation != 0 && cut->resource_formation != UINT64_MAX
+		   && cut->authority_generation != 0 && cut->authority_generation != UINT64_MAX
+		   && cut->master_generation != 0 && cut->master_generation != UINT64_MAX
+		   && cut->master_session_incarnation != 0 && cut->master_session_incarnation != UINT64_MAX
+		   && cut->master_node >= 0 && cut->master_node < RESOURCE_X_PROTOCOL_NODE_LIMIT
 		   && (cut->resource.forkNum == MAIN_FORKNUM
 			   || cut->resource.forkNum == VISIBILITYMAP_FORKNUM
 			   || (cut->resource.forkNum == SPACE_FORKNUM && cut->resource.blockNum <= 1))
@@ -76,17 +76,44 @@ cluster_pcm_pi_storage_cut_valid_v1(const ClusterPcmPiStorageCutV1 *cut)
 			   || (a->pending_x_requester_node >= 0 && a->pending_x_requester_node < 32
 				   && a->pending_x_since_lsn != 0))
 		   && (memcmp(&cut->waiting, &no_waiter, sizeof(no_waiter)) == 0
-			   || (a->state == PCM_STATE_N && cut->waiting.phase == RESOURCE_X_MASTER_WAIT_PROOF
+			   || (a->state == PCM_STATE_N
+				   && (cut->waiting.phase == RESOURCE_X_MASTER_WAIT_PROOF
+					   || (cut->waiting.phase == RESOURCE_X_MASTER_QUEUED
+						   && cut->waiting.is_head == 1
+						   && cut->waiting.assertion.requester_node >= 0
+						   && cut->waiting.assertion.requester_node < RESOURCE_X_PROTOCOL_NODE_LIMIT
+						   && cut->waiting.base_authority_generation != 0
+						   && cut->waiting.base_authority_generation != UINT64_MAX
+						   && cut->waiting.assertion_sequence != 0
+						   && cut->waiting.assertion_sequence != UINT64_MAX
+						   && cut->waiting.final_authority_generation == 0
+						   && cut->waiting.source_node == -1
+						   && cut->waiting.source_carrier_generation == 0
+						   && cut->waiting.requester_target_generation == 0
+						   && cut->waiting.incompatible_holders_bitmap == 0
+						   && cut->waiting.blocked_holders_bitmap == 0
+						   && cut->waiting.proof_kind == 0 && cut->waiting.source_disposition == 0))
 				   && cut->waiting.resource_formation == cut->resource_formation
 				   && cut->waiting.master_session_incarnation == cut->master_session_incarnation
 				   && BufferTagsEqual(&cut->waiting.assertion.resource, &cut->resource)));
 }
 
 /* Master-local, read-only. An X grant or any exact cut change invalidates
- * the observation. A WAIT_PROOF head may coexist with N + unpaid PI. */
+ * the observation. An unsealed acquire or WAIT_PROOF head may wait on N + PI. */
 extern bool cluster_pcm_lock_pi_storage_snapshot_v1(BufferTag tag, ClusterPcmPiStorageCutV1 *out);
 extern bool cluster_pcm_lock_pi_storage_matches_v1(const ClusterPcmPiStorageCutV1 *cut);
 
+/* Verify a versioned page against the complete current ROOT scope across sync. */
+extern bool cluster_bufmgr_readback_pi_storage_v1(const ClusterPageDataTargetV1 *target,
+												  const ClusterPcmPiStorageCutV1 *cut,
+												  ClusterWalInputsV1 *inputs,
+												  ClusterPageDataReceiptV1 **out);
+/* A verified tombstone selects the existing SIDE terminal path; it is never DATA. */
+extern bool cluster_bufmgr_readback_pi_storage_status_v1(const ClusterPageDataTargetV1 *target,
+														 const ClusterPcmPiStorageCutV1 *cut,
+														 ClusterWalInputsV1 *inputs,
+														 ClusterPageDataReceiptV1 **out,
+														 bool *tombstoned);
 /* Read/fsync/read storage under the original SPACE0 identity owner. The
  * requested version must be terminal in the sealed full-source plan.
  * No DATA write or X acquisition. Output/ERROR ownership matches DATA. */
@@ -96,6 +123,13 @@ extern bool cluster_bufmgr_observe_pi_storage_v1(const ClusterPageDataTargetV1 *
 												 const ClusterWalSourceRef *sources,
 												 uint32 source_count,
 												 ClusterPageDataReceiptV1 **out);
+/* Same storage owner with a complete PI-only fabric. An exact runtime DROP
+ * may use its captured identity and typed lifecycle instead of a resident
+ * SPACE current. The original resident path is otherwise unchanged. */
+extern bool cluster_bufmgr_observe_pi_storage_plan_v1(
+	const ClusterPageDataTargetV1 *target, const ClusterPcmPiStorageCutV1 *cut,
+	const struct ClusterThreadRecoveryFabricPlanV1 *plan, const ClusterWalSourceRef *sources,
+	uint32 source_count, ClusterPageDataReceiptV1 **out);
 /* Typed SPACE terminal selected from the complete retained input. SPACE0
  * is its own identity: exact master N/S cut plus typed read/fsync/read needs
  * no resident current image. SPACE1 retains the original SPACE0 identity-S.
@@ -114,7 +148,10 @@ typedef enum ClusterPiPhysicalResultV1 {
 	CLUSTER_PI_PHYSICAL_RETRY = 0,
 	CLUSTER_PI_PHYSICAL_ABSENT,
 	CLUSTER_PI_PHYSICAL_REPLACED,
-	CLUSTER_PI_PHYSICAL_DISCARDED
+	CLUSTER_PI_PHYSICAL_DISCARDED,
+	/* Exact DATA covers the clean historical bytes retained under a resident pin. */
+	CLUSTER_PI_PHYSICAL_RETAINED_COVERED,
+	CLUSTER_PI_PHYSICAL_PREPARED /* Internal DATA observation awaiting joint consumption. */
 } ClusterPiPhysicalResultV1;
 
 /* Local physical consumer only. Drops a strictly unpinned, unfenced PI
@@ -209,11 +246,79 @@ extern bool cluster_page_data_covers_local_pi_v1(const ClusterPageDataReceiptV1 
 												 const ClusterWalSourceRef *sources,
 												 uint32 source_count,
 												 const ClusterPcmLocalPiSnapshotV1 *local);
+static inline bool
+cluster_pi_ordinary_version_fork(ForkNumber forknum)
+{
+	return forknum == MAIN_FORKNUM || forknum == VISIBILITYMAP_FORKNUM;
+}
+
+static inline bool
+cluster_pi_versioned_page(ForkNumber forknum, BlockNumber blockno)
+{
+	return cluster_pi_ordinary_version_fork(forknum) || (forknum == SPACE_FORKNUM && blockno <= 1);
+}
+
+/* Process-local observations. Consumers take differences within one process
+ * lifetime or aggregate the lock-free trace records by producer. */
+typedef struct ClusterPiVersionEvents {
+	uint64 superseded;
+	uint64 supersede_not_newer;
+	uint64 retired_holder;
+	uint64 retire_not_newer;
+	uint64 retired_master;
+} ClusterPiVersionEvents;
+
+extern ClusterPiVersionEvents cluster_pcm_pi_version_events(void);
+typedef enum ClusterPiTraceOutcome {
+	CLUSTER_PI_CREATE,
+	CLUSTER_PI_SUPERSEDE,
+	CLUSTER_PI_REPLAY,
+	CLUSTER_PI_WAIT,
+	CLUSTER_PI_REVERSE,
+	CLUSTER_PI_REPLACE_REFUSED,
+	CLUSTER_PI_RELEASE_HOLDER,
+	CLUSTER_PI_CLEAR_MASTER,
+	CLUSTER_PI_RETIRE_REFUSED,
+	CLUSTER_PI_SHUTDOWN,
+	CLUSTER_PI_OUTCOME_COUNT
+} ClusterPiTraceOutcome;
+
+/* Optional observer, installed before fork. It cannot authorize a transition.
+ * The callback must not throw, allocate, or acquire a database lock.
+ * SHUTDOWN tags are delivered under the directory lock. Buffer them until
+ * the matching NULL-tag callback after lock release before doing any I/O. */
+typedef void (*ClusterPiTraceHook)(const BufferTag *, ClusterPiTraceOutcome);
+extern PGDLLIMPORT ClusterPiTraceHook cluster_pcm_pi_trace_hook;
+
+/* Read-only check of the sealed PI body before DATA can discard a native
+ * buffer. The release owner must still revalidate its snapshot under lock. */
+/* Process-local participants of one DATA consumption. The callback only
+ * commits a previously validated native discard. Failure leaves it intact. */
+typedef struct ClusterPiDataConsumption {
+	uint64 carrier_revision;
+	bool check_revision;
+	/* Receipt-bound DATA readback, valid through this synchronous call. */
+	const char *space_disk_page;
+	bool (*commit_discard)(void *);
+	void *discard;
+} ClusterPiDataConsumption;
+
+extern bool cluster_pcm_local_pi_data_admissible_v1(const ClusterPcmLocalPiSnapshotV1 *local,
+													const ClusterPageDataTargetV1 *disk,
+													bool absence_only, uint64 *carrier_revision,
+													bool *older, bool *needs_space_image);
+extern void cluster_pcm_pi_retire_image_conflict(const BufferTag *tag, SCN version);
 extern bool cluster_pcm_local_pi_retire_v1(const ClusterPcmLocalPiSnapshotV1 *local,
 										   const ClusterPageDataReceiptV1 *receipt,
 										   const RfPageOnlinePlanV1 *plan,
 										   const ClusterWalSourceRef *sources, uint32 source_count,
 										   const ClusterPiPhysicalAckV1 *ack);
+extern bool cluster_pcm_local_pi_consume_v1(const ClusterPcmLocalPiSnapshotV1 *local,
+											const ClusterPageDataReceiptV1 *receipt,
+											const RfPageOnlinePlanV1 *plan,
+											const ClusterWalSourceRef *sources, uint32 source_count,
+											const ClusterPiPhysicalAckV1 *ack,
+											const ClusterPiDataConsumption *consumption);
 
 extern bool
 cluster_page_structural_covers_local_pi_v2(const ClusterPageStructuralReceiptV2 *receipt,
@@ -247,6 +352,11 @@ extern bool cluster_bufmgr_ack_pi_at_data_v1(const ClusterPageDataReceiptV1 *rec
 											 const ClusterWalSourceRef *sources,
 											 uint32 source_count, ClusterWalInputsV1 *inputs,
 											 ClusterPiPhysicalAckV1 **out);
+extern bool cluster_bufmgr_ack_pi_at_data_status_v1(const ClusterPageDataReceiptV1 *receipt,
+													const RfPageOnlinePlanV1 *plan,
+													const ClusterWalSourceRef *sources,
+													uint32 source_count, ClusterWalInputsV1 *inputs,
+													ClusterPiPhysicalAckV1 **out, bool *disk_older);
 /* Master-local alternative for a durably recovered DEAD executor, not a
  * physical observation at a remote instance. Requires the complete selected
  * input set and terminal DATA ancestry for this page. The acknowledgement
@@ -275,7 +385,7 @@ cluster_pcm_pi_write_cut_valid_v1(const ClusterPcmPiWriteCutV1 *cut)
 		   && cut->transition_count != 0 && cut->transition_count != UINT64_MAX
 		   && cut->master_generation != 0 && cut->master_generation != UINT64_MAX
 		   && cut->master_node >= 0 && cut->master_node < RESOURCE_X_PROTOCOL_NODE_LIMIT
-		   && h->assertion.requester_node >= 0
+		   && h->requester_boot_incarnation == 0 && h->assertion.requester_node >= 0
 		   && h->assertion.requester_node < RESOURCE_X_PROTOCOL_NODE_LIMIT
 		   && (h->assertion.resource.forkNum == MAIN_FORKNUM
 			   || h->assertion.resource.forkNum == VISIBILITYMAP_FORKNUM
@@ -311,10 +421,94 @@ typedef enum ClusterPcmPiRelationScanV2 {
 	CLUSTER_PCM_PI_RELATION_MORE,
 	CLUSTER_PCM_PI_RELATION_EMPTY
 } ClusterPcmPiRelationScanV2;
+
+/* Read-only identity captured by the KO origin scanner at the exact registry
+ * entry which returned PENDING.  This is diagnostic evidence only: it is not
+ * a PI receipt, a DATA proof, or permission to retire the entry.  The page WAL
+ * references are copied as values while the entry lock is held; no ownership
+ * is acquired or released by the scanner. */
+#define CLUSTER_PCM_PI_PENDING_LOCAL_ACTIVE UINT32_C(0x00000001)
+#define CLUSTER_PCM_PI_PENDING_LOCAL_OWNER UINT32_C(0x00000002)
+#define CLUSTER_PCM_PI_PENDING_BOOTSTRAP_ROUND UINT32_C(0x00000004)
+#define CLUSTER_PCM_PI_PENDING_CURRENT_HOLDER UINT32_C(0x00000008)
+#define CLUSTER_PCM_PI_PENDING_LOCAL_PI UINT32_C(0x00000010)
+#define CLUSTER_PCM_PI_PENDING_AGGREGATE_REF UINT32_C(0x00000020)
+#define CLUSTER_PCM_PI_PENDING_MASTER_REQUEST UINT32_C(0x00000040)
+#define CLUSTER_PCM_PI_PENDING_BOOTSTRAP_RECEIPT UINT32_C(0x00000080)
+#define CLUSTER_PCM_PI_PENDING_BLOCK_INTENT UINT32_C(0x00000100)
+#define CLUSTER_PCM_PI_PENDING_GRANT_INTENT UINT32_C(0x00000200)
+#define CLUSTER_PCM_PI_PENDING_REQUESTER_JOIN UINT32_C(0x00000400)
+#define CLUSTER_PCM_PI_PENDING_SETTLEMENT UINT32_C(0x00000800)
+#define CLUSTER_PCM_PI_PENDING_HOLDER_PAIR UINT32_C(0x00001000)
+#define CLUSTER_PCM_PI_PENDING_DIRECTORY_STATE UINT32_C(0x00002000)
+#define CLUSTER_PCM_PI_PENDING_WATERMARK UINT32_C(0x00004000)
+#define CLUSTER_PCM_PI_PENDING_X_REQUEST UINT32_C(0x00008000)
+
+typedef struct ClusterPcmPiPendingIdentityV1 {
+	uint32 registry_slot;
+	BufferTag tag;
+	uint64 binding_generation;
+	uint64 local_pi_revision;
+	uint32 pcm_state;
+	int32 current_holder_node;
+	int32 master_holder_node;
+	int32 master_node;
+	int32 pending_x_requester_node;
+	uint32 s_holders_bitmap;
+	uint32 pi_holders_bitmap;
+	int32 pi_source_node_first;
+	int32 pi_source_node_last;
+	uint64 pi_source_boot_first;
+	uint64 pi_source_boot_last;
+	uint16 pi_source_slot_first;
+	uint16 pi_source_slot_last;
+	uint32 pending_predicate_mask;
+	ClusterPageWalRefV1 local_pi_first;
+	ClusterPageWalRefV1 local_pi_last;
+	bool valid;
+} ClusterPcmPiPendingIdentityV1;
+
+StaticAssertDecl(sizeof(ClusterPcmPiPendingIdentityV1) == 208,
+				 "KO pending PI identity diagnostic shape must remain bounded");
+
 extern ClusterPcmPiRelationScanV2 cluster_pcm_lock_pi_relation_scan_v2(RelFileLocator locator,
 																	   uint64 formation,
 																	   uint32 budget,
 																	   uint32 *cursor);
+
+/* Object-drain observation covers every supported fork and current holder.
+ * EMPTY is only a bounded directory observation, never the complete READY
+ * conjunction. The caller must exclude new producers and bind the scan to
+ * its unchanged object operation and gate/freeze generation. */
+extern ClusterPcmPiRelationScanV2 cluster_pcm_lock_ko_relation_scan_v3(RelFileLocator locator,
+																	   uint64 formation,
+																	   uint32 budget,
+																	   uint32 *cursor);
+
+/* AM01 F04 role projections.  Both are read-only bounded observations and
+ * retain the same gate, formation, registry and 128-entry budget as the
+ * combined observer above.  The local projection admits only work which can
+ * still produce a local buffer/current/install or local PI effect; the
+ * directory projection observes canonical master/head/grant/PI responsibility
+ * independently.  Unknown aggregate references remain PENDING in both. */
+extern ClusterPcmPiRelationScanV2 cluster_pcm_lock_ko_local_relation_scan_v3(RelFileLocator locator,
+																			 uint64 formation,
+																			 uint32 budget,
+																			 uint32 *cursor);
+/* Committed old-object consumer, not a read-only census. Requires the
+ * immutable I/O-retired identity; releases only exact local PI references
+ * when all other local owners are closed. Master responsibility is retained.
+ * The caller still supplies physical closure and the full READY conjunction. */
+extern ClusterPcmPiRelationScanV2
+cluster_pcm_lock_ko_local_relation_discard_v4(RelFileLocator locator, uint64 formation,
+											  uint32 budget, uint32 *cursor);
+extern ClusterPcmPiRelationScanV2
+cluster_pcm_lock_ko_local_relation_scan_v3_identity(RelFileLocator locator, uint64 formation,
+													uint32 budget, uint32 *cursor,
+													ClusterPcmPiPendingIdentityV1 *pending_out);
+extern ClusterPcmPiRelationScanV2
+cluster_pcm_lock_ko_directory_relation_scan_v3(RelFileLocator locator, uint64 formation,
+											   uint32 budget, uint32 *cursor);
 
 /* Actual holder DATA write. The cut is captured before this call; it must
  * match the installed current-X buffer generation. No ownership acquisition.
@@ -334,6 +528,10 @@ extern bool cluster_bufmgr_write_current_data_at_cut_v1(const ClusterPageDataTar
  * not the holder's current version. Sample incarnation from locked SPACE0
  * and version from the actual current binding. Original background I/O only;
  * this neither creates an identity nor acquires X. */
+extern bool cluster_bufmgr_pi_load_deferred_identity_v1(void);
+extern bool cluster_bufmgr_pi_identity_read_pending_v1(void);
+extern bool (*cluster_pcm_identity_wait_service)(const BufferTag *tag, bool sleep);
+extern bool cluster_bufmgr_pi_reading_identity_v1(const BufferTag *tag);
 extern bool cluster_bufmgr_write_tag_data_at_cut_v1(const ClusterSpaceIdentityKey *key,
 													const ClusterPcmPiWriteCutV1 *cut,
 													ClusterPageDataReceiptV1 **out);

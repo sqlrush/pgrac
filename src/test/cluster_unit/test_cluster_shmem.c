@@ -52,6 +52,8 @@
 #include "postgres.h"
 
 #include "access/xlog.h"
+#include "cluster/cluster_content_trace.h"
+#include "cluster/cluster_native_itl_trace.h"
 #include "miscadmin.h"
 #include "cluster/cluster_cold_recovery.h"
 #include "cluster/cluster_conf.h"
@@ -510,6 +512,19 @@ void
 cluster_tx_enqueue_shmem_register(void)
 {}
 
+/* This link-only fixture must not initialize either diagnostic region. */
+void
+cluster_content_trace_shmem_register(void)
+{
+	abort();
+}
+
+void
+cluster_native_itl_trace_shmem_register(void)
+{
+	abort();
+}
+
 /* spec-3.2 D5b stub: cluster_init_shmem_module also calls
  * cluster_visibility_inject_shmem_register. */
 void
@@ -885,10 +900,17 @@ cluster_pcm_own_shmem_register(void)
 {}
 
 /* The actual per-buffer source region is exercised by test_cluster_page_wal. */
-void cluster_page_wal_shmem_register(void);
+void cluster_pcm_lock_resource_x_source_drain_content_released(void);
 void
-cluster_page_wal_shmem_register(void)
+cluster_pcm_lock_resource_x_source_drain_content_released(void)
 {}
+
+void cluster_page_wal_shmem_register(void (*notify)(void));
+void
+cluster_page_wal_shmem_register(void (*notify)(void))
+{
+	UT_ASSERT(notify == cluster_pcm_lock_resource_x_source_drain_content_released);
+}
 
 /* Existing control-request owner is outside this registry-only fixture. */
 void cluster_control_request_shmem_register(void);

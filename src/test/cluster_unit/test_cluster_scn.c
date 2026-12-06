@@ -13,11 +13,9 @@
  *	  thresholds + total_cmp / time_cmp tie-break semantics + recovery_cmp
  *	  three-level tie-break.
  *
- *	  cmp functions (scn_time_cmp / scn_total_cmp / scn_recovery_cmp) are
- *	  pure functions; this binary links cluster_scn.o with PG-backend
- *	  symbols stubbed.  Runtime advance / observe paths (LWLock,
- *	  shmem, GetCurrentTimestamp) are NOT exercised here -- they live in
- *	  TAP t/065_scn_encoding.pl where postmaster orchestration is real.
+ *	  The page and recovery cases run the production allocator and observer
+ *	  against process-local shared-memory banks. The tested Startup finish
+ *	  calls a publication fixture that samples the clock at entry.
  *
  *	  Spec: spec-1.15-scn-encoding-layer.md §4 cluster_unit list (12 UT)
  *	  Design: docs/scn-protocol-design.md v1.1 §3.1 + §3.2.1
@@ -41,6 +39,7 @@
  */
 #include "postgres.h"
 
+#include <setjmp.h>
 #include <signal.h>
 #include <string.h>
 
@@ -48,6 +47,14 @@
 #include "cluster/cluster_conf.h"		 /* CLUSTER_MAX_NODES */
 #include "cluster/cluster_ic_envelope.h" /* spec-2.9 D4:  ClusterICEnvelope + PGRAC_IC_MSG_BOC_BROADCAST */
 #include "cluster/cluster_ic_router.h" /* spec-2.9 D4: ClusterICFanoutResult */
+#include "access/xloginsert.h"
+#include "access/xlogrecovery.h"
+#include "cluster/cluster_recovery_merge.h"
+#include "cluster/cluster_write_fence.h"
+#include "storage/condition_variable.h"
+#include "storage/spin.h"
+#include "cluster/cluster_cold_recovery.h"
+#include "cluster/cluster_page_producer.h"
 #include "cluster/cluster_scn.h"
 #include "cluster/cluster_wal_thread.h"
 #include "utils/memutils.h"
@@ -71,13 +78,7 @@
 #include "unit_test.h"
 
 
-/* ----------
- * Stubs needed to link cluster_scn.o standalone.  Runtime paths
- * (advance/observe with LWLock + shmem + ereport) are not exercised
- * here; only the pure-function cmp layer is invoked.
- * ----------
- */
-
+/* Backend services for the in-process clock. */
 bool IsUnderPostmaster = false;
 MemoryContext TopMemoryContext;
 /* No original initdb creator in this runtime fixture. */
@@ -108,15 +109,23 @@ ExceptionalCondition(const char *conditionName pg_attribute_unused(),
 	abort();
 }
 
+static bool testing_finish;
+static jmp_buf finish_failure;
+static int finish_level;
+
 bool
-errstart(int e pg_attribute_unused(), const char *d pg_attribute_unused())
+errstart(int e, const char *d pg_attribute_unused())
 {
+	if (testing_finish && e >= ERROR) {
+		finish_level = e;
+		longjmp(finish_failure, 1);
+	}
 	return false;
 }
 bool
-errstart_cold(int e pg_attribute_unused(), const char *d pg_attribute_unused())
+errstart_cold(int e, const char *d)
 {
-	return false;
+	return errstart(e, d);
 }
 void
 errfinish(const char *f pg_attribute_unused(), int l pg_attribute_unused(),
@@ -175,6 +184,8 @@ elog_finish(int e pg_attribute_unused(), const char *f pg_attribute_unused(), ..
  *	→ cluster_scn_shmem_init body 执行 atomic init zero loop →
  *	cluster_scn_state 真指向 valid buffer → atomic ops 真生效.
  */
+static bool use_page_clocks;
+
 void *
 ShmemInitStruct(const char *name, Size size, bool *foundPtr)
 {
@@ -186,14 +197,17 @@ ShmemInitStruct(const char *name, Size size, bool *foundPtr)
 		uint64 force_align;
 		char data[16384]; /* generous;  spec-7.4 D1 grew the state past 8KB
 		                   * (durable frontier registry + remote cache) */
-	} scn_buf;
-	static bool scn_initialized = false;
+	} scn_buf[4];
+	static bool scn_initialized[4];
 
 	if (name != NULL && strcmp(name, "pgrac cluster scn") == 0) {
-		Assert(size <= sizeof(scn_buf.data)); /* catch shmem layout growth */
-		*foundPtr = scn_initialized;
-		scn_initialized = true; /* subsequent calls see found=true */
-		return scn_buf.data;
+		unsigned bank = cluster_node_id < 0 ? 3 : (use_page_clocks ? 1 + cluster_node_id : 0);
+
+		if (size > sizeof(scn_buf[bank].data))
+			abort();
+		*foundPtr = scn_initialized[bank];
+		scn_initialized[bank] = true;
+		return scn_buf[bank].data;
 	}
 
 	/* All other names:  retain spec-1.X stub behavior. */
@@ -1143,10 +1157,310 @@ UT_TEST(test_unadmitted_scn_does_not_create_initdb_authority)
 	UT_ASSERT(!cluster_scn_initdb_base_begin());
 }
 
+/* These page tests stop before WAL insertion. */
+void
+XLogRegisterPageVersionEdge(uint64 token, const RfPageVersionEdgeEntryV1 *entries, uint8 count)
+{
+	abort();
+}
+
+static void
+page_clock_component(RfPageProducerComponentV1 *entry, PGAlignedBlock *block, uint8 id, SCN before)
+{
+	PageHeader page = (PageHeader)block->data;
+
+	memset(block, 0, sizeof(*block));
+	page->pd_upper = BLCKSZ;
+	page->pd_block_scn = before;
+	memset(entry, 0, sizeof(*entry));
+	entry->component_ordinal = entry->block_id = id;
+	entry->before_kind = RF_PAGE_STATE_PRESENT;
+	entry->page_class = RF_PAGE_CLASS_ORDINARY;
+	entry->segment_incarnation[0] = 1;
+	entry->page = block->data;
+}
+
+UT_TEST(test_page_clock_covers_all_predecessors)
+{
+	PGAlignedBlock pages[2];
+	RfPageProducerComponentV1 entries[2];
+	RfPageProducerBatchV1 batch;
+
+	cluster_node_id = 0;
+	cluster_scn_shmem_init();
+	UT_ASSERT(scn_local(cluster_scn_current()) < 100);
+	page_clock_component(&entries[0], &pages[0], 0, scn_encode(1, 100));
+	page_clock_component(&entries[1], &pages[1], 1, scn_encode(2, 50));
+	UT_ASSERT(rf_page_producer_prepare_v1(entries, 2, &batch));
+	UT_ASSERT(rf_page_producer_stamp_v1(&batch));
+	UT_ASSERT_EQ(scn_node_id(batch.result_token), 0);
+	UT_ASSERT(scn_local(batch.result_token) > 100);
+	UT_ASSERT_EQ(((PageHeader)pages[0].data)->pd_block_scn, batch.result_token);
+	UT_ASSERT_EQ(((PageHeader)pages[1].data)->pd_block_scn, batch.result_token);
+}
+
+UT_TEST(test_page_clock_three_round_trips)
+{
+	PGAlignedBlock page;
+	RfPageProducerComponentV1 entry;
+	RfPageProducerBatchV1 batch;
+
+	page_clock_component(&entry, &page, 0, scn_encode(1, 100));
+	for (int handoff = 0; handoff < 6; handoff++) {
+		SCN before = ((PageHeader)page.data)->pd_block_scn;
+
+		cluster_node_id = handoff % 2;
+		cluster_scn_shmem_init();
+		UT_ASSERT(rf_page_producer_prepare_v1(&entry, 1, &batch));
+		UT_ASSERT(rf_page_producer_stamp_v1(&batch));
+		UT_ASSERT_EQ(scn_node_id(((PageHeader)page.data)->pd_block_scn), cluster_node_id);
+		UT_ASSERT(scn_time_cmp(((PageHeader)page.data)->pd_block_scn, before) > 0);
+	}
+	cluster_node_id = 0;
+	cluster_scn_shmem_init();
+}
+
+/* Use the allocator's real atomic clock and a later malformed page in the batch. */
+static void
+check_invalid_predecessor(SCN valid, SCN invalid)
+{
+	PGAlignedBlock pages[2], original_pages[2];
+	RfPageProducerComponentV1 entries[2];
+	RfPageProducerBatchV1 batch, original_batch;
+	SCN clock = cluster_scn_current();
+	uint64 bumps = cluster_scn_observe_bump_count();
+
+	page_clock_component(&entries[0], &pages[0], 0, valid);
+	page_clock_component(&entries[1], &pages[1], 1, invalid);
+	memcpy(original_pages, pages, sizeof(pages));
+	memset(&original_batch, 0x5a, sizeof(original_batch));
+	memcpy(&batch, &original_batch, sizeof(batch));
+
+	UT_ASSERT(!rf_page_producer_prepare_v1(entries, 2, &batch));
+	UT_ASSERT_EQ(cluster_scn_current(), clock);
+	UT_ASSERT_EQ(cluster_scn_observe_bump_count(), bumps);
+	UT_ASSERT(memcmp(&batch, &original_batch, sizeof(batch)) == 0);
+	UT_ASSERT(memcmp(pages, original_pages, sizeof(pages)) == 0);
+}
+
+UT_TEST(test_invalid_present_predecessor_preserves_batch_and_clock)
+{
+	uint64 ahead = scn_local(cluster_scn_current()) + 100;
+	SCN reserved = (SCN)128 << SCN_NODE_ID_SHIFT;
+
+	check_invalid_predecessor(scn_encode(0, ahead), reserved | (ahead + 1));
+	check_invalid_predecessor(scn_encode(0, ahead), reserved | 1);
+	check_invalid_predecessor(scn_encode(0, ahead), scn_encode(1, 0));
+}
+
+/* Feed the two WAL streams in either order and run Startup's clock consumer. */
+UT_TEST(test_replayed_clock_covers_all_origins)
+{
+	ClusterColdParticipantV1 parts[2] = { 0 };
+	const SCN scns[] = { scn_encode(0, 500), scn_encode(1, 100) };
+	ClusterColdRecordV1 record = { 0 };
+
+	for (int i = 0; i < 2; i++) {
+		parts[i].thread_id = i + 1;
+		parts[i].timeline = 1;
+		parts[i].owner_incarnation = 11 + i;
+		parts[i].physical_lower = parts[i].native_redo = 0x1000;
+		parts[i].tail_end = 0x1100;
+	}
+	record.prev_rec_ptr = 0xfc0;
+	record.read_rec_ptr = 0x1000;
+	record.end_rec_ptr = 0x1100;
+	record.rmid = RM_XLOG_ID;
+	record.record_crc = 1;
+	for (int founder = 0; founder < 2; founder++) {
+		ClusterColdPlanV1 *plan = NULL;
+		SCN maximum;
+
+		cluster_node_id = founder;
+		cluster_scn_shmem_init();
+		UT_ASSERT(scn_local(cluster_scn_current()) < 500);
+		UT_ASSERT_EQ(cluster_cold_plan_create_v1(parts, 2, 1024 * 1024, &plan), CLUSTER_COLD_OK);
+		for (int i = 0; i < 2; i++) {
+			int participant = (founder + i) % 2;
+
+			record.scn = scns[participant];
+			UT_ASSERT_EQ(cluster_cold_plan_feed_v1(plan, participant, &record), CLUSTER_COLD_OK);
+		}
+		maximum = cluster_cold_plan_max_scn_v1(plan);
+		cluster_scn_recovery_replay_observe(maximum);
+		UT_ASSERT_EQ(maximum, scns[0]);
+		UT_ASSERT(scn_local(cluster_scn_current()) >= 500);
+		cluster_cold_plan_destroy_v1(&plan);
+	}
+}
+
+/* The fence leaves below only need a stable handle for this episode. */
+struct ClusterRecoveryFencePlan {
+	int unused;
+};
+
+struct ClusterColdTypedReplay;
+static void cluster_typed_replay_publish(struct ClusterColdTypedReplay *rep,
+										 const ClusterColdReplayResultV1 *result);
+
+static struct XLogRecoveryCtlData *XLogRecoveryCtl;
+#include "test_cluster_scn_finish.inc"
+
+static unsigned finish_publishes;
+static SCN clock_at_publish;
+static bool sample_clock;
+
+static void
+cluster_typed_replay_publish(ClusterColdTypedReplay *rep, const ClusterColdReplayResultV1 *result)
+{
+	finish_publishes++;
+	if (sample_clock)
+		clock_at_publish = cluster_scn_current();
+}
+
+/* History-only replay has no own-stream progress to update under the spinlock. */
+int
+s_lock(volatile slock_t *lock, const char *file, int line, const char *func)
+{
+	abort();
+}
+
+bool
+cluster_recovery_merge_fence_plan_revalidate_nowait(ClusterRecoveryFencePlan *plan)
+{
+	return true;
+}
+
+bool
+cluster_recovery_merge_fence_plan_release_serial(ClusterRecoveryFencePlan *plan)
+{
+	return true;
+}
+
+void
+cluster_recovery_merge_fence_plan_destroy(ClusterRecoveryFencePlan **plan)
+{
+	*plan = NULL;
+}
+
+void
+cluster_write_fence_note_external_publish_gate_blocked(void)
+{
+	abort();
+}
+
+static bool
+unexpected_history_page(void *arg, const RfPageIdentityV1 *page, ClusterColdDataV1 *out)
+{
+	abort();
+}
+
+/* Two history-only sources, both fully fed and sealed before Startup's finish. */
+static void
+check_finish(SCN first, SCN second, bool reverse, int expected_level)
+{
+	ClusterColdParticipantV1 parts[2] = { 0 };
+	ClusterColdRecordV1 record = { 0 };
+	ClusterColdTypedV1 typed = { 0 };
+	ClusterRecoveryFencePlan fence_storage = { 0 };
+	ClusterRecoveryFencePlan *fence = &fence_storage;
+	ClusterColdTypedReplay rep = { .typed = &typed, .fence_plan = &fence };
+	ClusterColdReplayResultV1 result = { 0 };
+
+	for (int i = 0; i < 2; i++) {
+		parts[i].thread_id = i + 1;
+		parts[i].timeline = 1;
+		parts[i].owner_incarnation = 11 + i;
+		parts[i].physical_lower = 0x1000;
+		parts[i].native_redo = parts[i].tail_end = 0x1100;
+	}
+	UT_ASSERT_EQ(cluster_cold_plan_create_v1(parts, 2, 1024 * 1024, &typed.plan), CLUSTER_COLD_OK);
+	record.prev_rec_ptr = 0xfc0;
+	record.read_rec_ptr = 0x1000;
+	record.end_rec_ptr = 0x1100;
+	record.rmid = RM_XLOG_ID;
+	record.record_crc = 1;
+	for (int i = 0; i < 2; i++) {
+		int participant = reverse ? 1 - i : i;
+
+		record.scn = participant == 0 ? first : second;
+		UT_ASSERT_EQ(cluster_cold_plan_feed_v1(typed.plan, participant, &record), CLUSTER_COLD_OK);
+	}
+	UT_ASSERT_EQ(cluster_cold_plan_seal_v1(typed.plan, unexpected_history_page, NULL, NULL),
+				 CLUSTER_COLD_OK);
+
+	finish_publishes = 0;
+	clock_at_publish = InvalidScn;
+	testing_finish = true;
+	finish_level = 0;
+	if (setjmp(finish_failure) == 0)
+		cluster_typed_replay_finish(&rep, &result);
+	testing_finish = false;
+	UT_ASSERT_EQ(finish_level, expected_level);
+	UT_ASSERT_EQ(finish_publishes, expected_level == 0 ? 1 : 0);
+	if (expected_level == 0 && sample_clock) {
+		UT_ASSERT(scn_local(clock_at_publish) >= scn_local(first));
+		UT_ASSERT(scn_local(clock_at_publish) >= scn_local(second));
+	}
+	cluster_cold_plan_destroy_v1(&typed.plan);
+}
+
+UT_TEST(test_finish_before_clock_attach)
+{
+	check_finish(0, 0, false, 0);
+	check_finish(scn_encode(1, 500), 0, false, FATAL);
+}
+
+UT_TEST(test_finish_refuses_exhausted_peak_in_either_order)
+{
+	for (int reverse = 0; reverse < 2; reverse++)
+		check_finish(scn_encode(0, SCN_MAX_LOCAL), scn_encode(1, 500), reverse, FATAL);
+}
+
+UT_TEST(test_finish_requires_usable_clock_for_nonzero_peak)
+{
+	cluster_enabled = false;
+	check_finish(scn_encode(1, 800), 0, false, FATAL);
+	cluster_enabled = true;
+}
+
+UT_TEST(test_finish_rejects_unusable_peak_encodings)
+{
+	SCN before = cluster_scn_current();
+
+	check_finish(((SCN)128 << SCN_NODE_ID_SHIFT) | 800, 0, false, FATAL);
+	check_finish(scn_encode(1, 0), 0, false, FATAL);
+	check_finish(scn_encode(1, SCN_WRAP_PANIC_THRESHOLD - 1), 0, false, FATAL);
+	UT_ASSERT_EQ(cluster_scn_current(), before);
+}
+
+UT_TEST(test_finish_requires_readable_local_clock)
+{
+	/* An attached clock without a local node can observe, but cannot report coverage. */
+	cluster_node_id = -1;
+	cluster_scn_shmem_init();
+	check_finish(scn_encode(1, 500), 0, false, FATAL);
+	UT_ASSERT_EQ(cluster_scn_current(), InvalidScn);
+	cluster_node_id = 0;
+	cluster_scn_shmem_init();
+}
+
+UT_TEST(test_finish_clock_covers_peak_at_publication)
+{
+	sample_clock = true;
+	for (int reverse = 0; reverse < 2; reverse++) {
+		SCN peak = scn_encode(0, scn_local(cluster_scn_current()) + 500);
+
+		check_finish(peak, scn_encode(1, 100), reverse, 0);
+	}
+	sample_clock = false;
+}
+
 int
 main(void)
 {
-	UT_PLAN(50);
+	UT_PLAN(60);
+	UT_RUN(test_finish_before_clock_attach);
 	UT_RUN(test_unadmitted_scn_does_not_create_initdb_authority);
 
 	/* Stage 1.4 stub (5) */
@@ -1232,6 +1546,16 @@ main(void)
 	UT_RUN(test_spec212_single_observe_real_behavior);
 	UT_RUN(test_spec212_max_gap_update_ascending_remote_scn);
 
+	use_page_clocks = true;
+	UT_RUN(test_page_clock_covers_all_predecessors);
+	UT_RUN(test_page_clock_three_round_trips);
+	UT_RUN(test_replayed_clock_covers_all_origins);
+	UT_RUN(test_invalid_present_predecessor_preserves_batch_and_clock);
+	UT_RUN(test_finish_refuses_exhausted_peak_in_either_order);
+	UT_RUN(test_finish_requires_usable_clock_for_nonzero_peak);
+	UT_RUN(test_finish_rejects_unusable_peak_encodings);
+	UT_RUN(test_finish_requires_readable_local_clock);
+	UT_RUN(test_finish_clock_covers_peak_at_publication);
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;
 }

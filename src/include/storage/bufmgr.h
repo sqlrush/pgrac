@@ -28,6 +28,8 @@
 #include "utils/snapmgr.h"
 
 typedef void *Block;
+struct HwLock;
+struct ClusterSpaceIdentity;
 
 /*
  * Possible arguments for GetAccessStrategy().
@@ -190,6 +192,7 @@ extern void ReleaseBuffer(Buffer buffer);
 extern void UnlockReleaseBuffer(Buffer buffer);
 extern void MarkBufferDirty(Buffer buffer);
 extern void IncrBufferRefCount(Buffer buffer);
+extern bool BufferIsPinnedByMe(Buffer buffer);
 extern void CheckBufferIsPinnedOnce(Buffer buffer);
 extern Buffer ReleaseAndReadBuffer(Buffer buffer, Relation relation,
 								   BlockNumber blockNum);
@@ -198,6 +201,21 @@ extern Buffer ExtendBufferedRel(BufferManagerRelation bmr,
 								ForkNumber forkNum,
 								BufferAccessStrategy strategy,
 								uint32 flags);
+#ifdef USE_PGRAC_CLUSTER
+/* B-tree allocation after its caller acquired exact MAIN HW before page locks.
+ * Resolve the complete SPACE identity before HW and pass the owned snapshot;
+ * the original reservation consumer must still recheck canonical current bytes.
+ * Register the exact KO extension owner before HW; pass its original serial.
+ * The caller retains both owners: release HW and then end KO after dropping
+ * content locks; on ERROR release HW and abort KO for ResourceOwner cleanup.
+ * This consumer neither reacquires HW, waits for KO admission nor ends KO. */
+extern Buffer ExtendBufferedRelWithHW(BufferManagerRelation bmr,
+									 ForkNumber forkNum,
+									 BufferAccessStrategy strategy,
+									 uint32 flags,
+									 const struct HwLock *preheld_hw,
+									 const struct ClusterSpaceIdentity *space_identity, uint64 preheld_ko_serial);
+#endif
 extern BlockNumber ExtendBufferedRelBy(BufferManagerRelation bmr,
 									   ForkNumber fork,
 									   BufferAccessStrategy strategy,
@@ -233,6 +251,31 @@ extern bool FlushOneBufferForSpaceRecovery(Buffer buffer,
 #endif
 extern void FlushRelationBuffers(Relation rel);
 extern void FlushRelationsAllBuffers(struct SMgrRelationData **smgrs, int nrels);
+#ifdef USE_PGRAC_CLUSTER
+/* Original abort pending-delete owns the exact newly created shared storage.
+ * Use the ordinary writer, then check that it left no dirty/IO/error image.
+ * This grants no eviction/death authority; the original clean eviction and
+ * physical deletion contracts must still complete. False retains that owner. */
+extern bool cluster_bufmgr_flush_created_abort_v1(struct SMgrRelationData *smgr);
+
+typedef enum ClusterBufferDrainResult {
+	CLUSTER_BUFFER_DRAIN_INVALID = 0,
+	CLUSTER_BUFFER_DRAIN_MORE,
+	CLUSTER_BUFFER_DRAIN_WAIT,
+	CLUSTER_BUFFER_DRAIN_REDIRTIED,
+	CLUSTER_BUFFER_DRAIN_EMPTY
+} ClusterBufferDrainResult;
+
+extern ClusterBufferDrainResult cluster_bufmgr_drain_relation_v3(struct SMgrRelationData *smgr,
+																 bool flush, uint32 *budget,
+																 uint32 *cursor);
+/* Only an immutable, I/O-retired committed old-object tombstone admits this
+ * no-write discard. Directory responsibility is not completed here. */
+extern ClusterBufferDrainResult cluster_bufmgr_discard_relation_v4(RelFileLocator locator,
+																 uint32 *budget, uint32 *cursor);
+
+#endif
+
 extern void CreateAndCopyRelationData(RelFileLocator src_rlocator,
 									  RelFileLocator dst_rlocator,
 									  bool permanent);
@@ -249,6 +292,9 @@ extern void DropDatabaseBuffers(Oid dbid);
 
 extern bool BufferIsPermanent(Buffer buffer);
 extern XLogRecPtr BufferGetLSNAtomic(Buffer buffer);
+#ifdef USE_PGRAC_CLUSTER
+extern void BufferCopyLSNAtomic(Buffer buffer, Page copy);
+#endif
 
 #ifdef NOT_USED
 extern void PrintPinnedBufs(void);
@@ -260,6 +306,9 @@ extern void MarkBufferDirtyHint(Buffer buffer, bool buffer_std);
 
 extern void UnlockBuffers(void);
 extern void LockBuffer(Buffer buffer, int mode);
+/* Acquire second while first is held only for a normalized, pinned MAIN
+ * heap pair. False leaves second untouched; caller still owns first. */
+extern bool ClusterLockBufferHeapPair(Relation relation, Buffer first, Buffer second);
 
 /*
  * PGRAC Stage-8 R2 D11: evidence-only identities for the seven real
@@ -335,6 +384,8 @@ extern bool ClusterBufferDirectInitObservationUnowned(Buffer buffer);
 /* PGRAC: EXCLUSIVE lock for pass-based auxiliary work.  False is a clean
  * pre-content-X Resource-X retry; the caller retains only its original pin. */
 extern bool ClusterLockBufferExclusiveRetryAware(Buffer buffer);
+/* A final cleanout lock can follow durable successor publication. */
+extern bool ClusterLockBufferForCleanout(Buffer buffer, bool before_publication);
 /* PGRAC: SHARE counterpart with the same clean-refusal contract. */
 extern bool ClusterLockBufferShareBarrierAware(Buffer buffer);
 /* PGRAC: operation-scoped PCM-X direct-init entrances for zero VM/FSM pages. */
@@ -344,6 +395,9 @@ extern bool ClusterLockBufferShareBarrierAware(Buffer buffer);
 extern Buffer LockBufferForVisibilityMapPageInit(Buffer buffer);
 extern Buffer LockBufferForFreeSpaceMapPageInit(Buffer buffer);
 extern bool ConditionalLockBuffer(Buffer buffer);
+/* As above; non-NULL pin_invalid is always set. True requests a normal
+ * reread, not a busy-lock retry. The caller must still own a releasable pin. */
+extern bool ConditionalLockBufferWithPinCheck(Buffer buffer, bool *pin_invalid);
 extern void LockBufferForCleanup(Buffer buffer);
 extern bool ConditionalLockBufferForCleanup(Buffer buffer);
 extern bool IsBufferCleanupOK(Buffer buffer);

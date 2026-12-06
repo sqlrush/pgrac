@@ -19,9 +19,12 @@
  *	  measured at ~2.7us per tuple with zero amortization.  Non-terminal
  *	  statuses (IN_PROGRESS / SUBCOMMITTED / CLEANED_OUT / UNKNOWN) are
  *	  NEVER memoized (rule 8.A: nothing uncertain is replayed).  Entries
- *	  are scoped to the installing top-level transaction (lxid-stamped),
- *	  which keeps the memo inside the snapshot-horizon guarantees the
- *	  exact-key TT lookup itself relies on.
+ *	  are scoped to the installing top-level transaction and current epoch;
+ *	  an observed domain change clears all entries. Incomplete identities
+ *	  never enter. Recycled TT slots still use origin-side wrap validation
+ *	  before the resolver can install a terminal fact. Transaction scoping
+ *	  keeps the memo inside the snapshot-horizon guarantees the exact-key
+ *	  TT lookup itself relies on.
  *
  *	  Backend-only header (pg_atomic + PGPROC dependencies).
  *
@@ -164,13 +167,62 @@ extern void cluster_xnode_lever_shmem_register(void);
  * Wave-c resolver memo (backend-local storage, shared counters).
  *
  * cluster_vis_memo_probe: true + fills status/scn only for a terminal
- * outcome installed by THIS top-level transaction under the exact key.
+ * outcome installed by THIS top-level transaction under the exact complete
+ * key in the current epoch. Observed transaction/epoch drift retires entries.
  * cluster_vis_memo_install: no-op unless status is terminal (COMMITTED
  * with a valid SCN, or ABORTED).  Both are no-ops while
  * cluster.page_scn_shortcut is off.
  */
 extern bool cluster_vis_memo_probe(const ClusterTTStatusKey *key, uint8 *status_out, SCN *scn_out);
 extern void cluster_vis_memo_install(const ClusterTTStatusKey *key, uint8 status, SCN commit_scn);
+
+/*
+ * By-xid terminal memo for remote visibility verdict consumers (recycled
+ * remote ITL refs and fresh-ref misses on striped xids).
+ *
+ * Keyed by (origin_node_id, cluster_epoch, local_xid) and fenced by the same
+ * backend-local (MyProc->lxid, current_epoch) retirement domain and
+ * cluster.page_scn_shortcut gate as cluster_vis_memo_probe/install.  Only
+ * origin-proven exact terminal facts enter: COMMITTED with a valid exact SCN,
+ * or ABORTED.  IN_PROGRESS, UNKNOWN, and bound-only horizon commits never
+ * enter.
+ */
+extern bool cluster_vis_memo_probe_by_xid(uint16 origin_node_id, uint32 cluster_epoch,
+										  TransactionId local_xid, uint8 *status_out, SCN *scn_out);
+extern void cluster_vis_memo_install_by_xid(uint16 origin_node_id, uint32 cluster_epoch,
+											TransactionId local_xid, uint8 status, SCN commit_scn);
+
+/*
+ * Backend-local per-transaction/per-scan remote visibility counters.
+ * Kept strictly process-local (no shared-memory layout impact).
+ */
+typedef struct ClusterRtvisScanStats {
+	uint64 rpc1_sent;			  /* block0 S-grant / legacy fetch RPCs sent */
+	uint64 rpc1_skipped;		  /* coherent S-grant RPCs skipped (authority_scn invalid) */
+	uint64 rpc2_sent;			  /* origin verdict RPCs sent */
+	uint64 rpc2_exact_terminal;	  /* RPC2 exact COMMITTED or ABORTED results */
+	uint64 rpc2_below_horizon;	  /* RPC2 COMMITTED_BELOW_HORIZON bound results */
+	uint64 rpc2_in_progress;	  /* RPC2 IN_PROGRESS live results */
+	uint64 rpc2_failclosed;		  /* RPC2 unproven/refused results */
+	uint64 memo_hits;			  /* exact-key + by-xid terminal memo hits */
+	uint64 exact_memo_hits;		  /* exact ClusterTTStatusKey memo hits */
+	uint64 by_xid_memo_hits;	  /* by-xid (origin, epoch, xid) memo hits */
+	uint64 memo_installs;		  /* exact-key + by-xid terminal memo installs */
+	uint64 distinct_remote_xids;  /* distinct remote (origin, xid) observed */
+	uint64 distinct_xid_overflow; /* distinct-set overflow count */
+} ClusterRtvisScanStats;
+
+extern void cluster_rtvis_scan_stats_note_rpc1_sent(uint16 origin_node_id, TransactionId xid);
+extern void cluster_rtvis_scan_stats_note_rpc1_skipped(uint16 origin_node_id, TransactionId xid);
+extern void cluster_rtvis_scan_stats_note_rpc2_sent(uint16 origin_node_id, TransactionId xid);
+extern void cluster_rtvis_scan_stats_note_rpc2_outcome(bool resolved, bool in_progress,
+													   bool committed, bool is_bound);
+extern void cluster_rtvis_scan_stats_snapshot(ClusterRtvisScanStats *out);
+extern bool cluster_rtvis_scan_stats_snapshot_and_reset(ClusterRtvisScanStats *out,
+														uint32 *lxid_out, uint64 *epoch_out);
+extern void cluster_rtvis_scan_stats_reset(void);
+/* Read-only observability: count of writes to the trace-only distinct-xid table. */
+extern uint64 cluster_rtvis_xid_seen_table_writes(void);
 
 /*
  * D0 measure hooks for the resolver (cheap; gated on wave GUC or

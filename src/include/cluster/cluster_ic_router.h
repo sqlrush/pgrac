@@ -262,12 +262,47 @@ cluster_ic_dispatch_send_result(ClusterICDispatchResult result)
 												 : CLUSTER_IC_SEND_HARD_ERROR;
 }
 
+/* Receiver-private fences for one complete DATA frame. TCP resets them at
+ * the next header; RDMA owns them with its original receive credit. */
+typedef struct ClusterICDataObservation {
+	uint64 record_generation;
+	uint64 freeze_generation;
+	uint32 connection_generation;
+} ClusterICDataObservation;
+
+extern ClusterICDispatchResult
+cluster_ic_dispatch_data_envelope(const ClusterICEnvelope *env, const void *payload, int32 peer_id,
+								  ClusterICDataObservation *observation);
+extern ClusterICDataObservation *cluster_ic_dispatch_data_observation(const ClusterICEnvelope *env);
+extern bool cluster_ic_data_observation_waiting(bool clear);
+
 /* Only the currently executing DATA handler can consume this same-call proof. */
 extern bool cluster_ic_dispatch_data_admitted(const ClusterICEnvelope *env);
 /* Reuse only the active DATA handler observation; outside it, sample normally. */
 extern bool cluster_ic_data_send_admission(bool *pending);
 /* Call only for the current frame, before mutation or ownership transfer. */
 extern void cluster_ic_dispatch_defer(const ClusterICEnvelope *env);
+
+typedef enum ClusterICControlCarrier {
+	CLUSTER_IC_CONTROL_UNKNOWN = 0,
+	CLUSTER_IC_CONTROL_TCP
+} ClusterICControlCarrier;
+
+/* Local receive provenance, not a wire identity or a prefix acknowledgement.
+ * The receive owner captures it before transferring the frame to a handler. */
+typedef struct ClusterICControlIngress {
+	uint64 serial;
+	uint64 epoch;
+	int32 owner_pid;
+	int32 source_node;
+	ClusterICControlCarrier carrier;
+} ClusterICControlIngress;
+
+extern bool cluster_ic_dispatch_control_ingress(const ClusterICEnvelope *env,
+												ClusterICControlIngress *out);
+extern ClusterICDispatchResult
+cluster_ic_dispatch_control_envelope(const ClusterICEnvelope *env, const void *payload,
+									 int32 peer_id, const ClusterICControlIngress *ingress);
 
 extern ClusterICDispatchResult cluster_ic_dispatch_envelope(const ClusterICEnvelope *env,
 															const void *payload, int32 peer_id);

@@ -100,6 +100,11 @@ static int cold_plan_min_value = -1;
 static int cold_plan_max_value = -1;
 static GucContext cold_plan_context = PGC_INTERNAL;
 static int cold_plan_flags = 0;
+static char **visibility_trace_addr;
+static const char *visibility_trace_boot;
+static GucContext visibility_trace_context = PGC_INTERNAL;
+static GucStringCheckHook visibility_trace_check;
+static GucStringAssignHook visibility_trace_assign;
 
 static int *undo_buffers_value_addr = NULL;
 static int undo_buffers_boot_value = -1;
@@ -216,7 +221,13 @@ DefineCustomStringVariable(const char *name, const char *short_desc pg_attribute
 						   GucStringAssignHook assign_hook pg_attribute_unused(),
 						   GucShowHook show_hook pg_attribute_unused())
 {
-	if (strcmp(name, "cluster.external_fence_socket_path") == 0) {
+	if (strcmp(name, "cluster.trace_visibility_relids") == 0) {
+		visibility_trace_addr = valueAddr;
+		visibility_trace_boot = bootValue;
+		visibility_trace_context = context;
+		visibility_trace_check = check_hook;
+		visibility_trace_assign = assign_hook;
+	} else if (strcmp(name, "cluster.external_fence_socket_path") == 0) {
 		external_fence_socket_value_addr = valueAddr;
 		external_fence_socket_boot_value = bootValue;
 		external_fence_socket_context = context;
@@ -240,6 +251,13 @@ int wal_level = WAL_LEVEL_REPLICA;
 static bool *smart_fusion_value_addr = NULL;
 static bool smart_fusion_boot_value = true;
 static GucContext smart_fusion_context = PGC_INTERNAL;
+static bool *tx_identity_value_addr = NULL;
+static bool tx_identity_boot_value = true;
+static GucContext tx_identity_context = PGC_INTERNAL;
+static bool *writer_chain_value_addr = NULL;
+static bool writer_chain_boot_value = false;
+static GucContext writer_chain_context = PGC_INTERNAL;
+static GucBoolCheckHook writer_chain_check_hook = NULL;
 
 void
 DefineCustomBoolVariable(const char *name, const char *short_desc pg_attribute_unused(),
@@ -256,6 +274,17 @@ DefineCustomBoolVariable(const char *name, const char *short_desc pg_attribute_u
 		smart_fusion_value_addr = valueAddr;
 		smart_fusion_boot_value = bootValue;
 		smart_fusion_context = context;
+	}
+	if (strcmp(name, "cluster.trace_tx_identity") == 0) {
+		tx_identity_value_addr = valueAddr;
+		tx_identity_boot_value = bootValue;
+		tx_identity_context = context;
+	}
+	if (strcmp(name, "cluster.crossnode_write_write") == 0) {
+		writer_chain_value_addr = valueAddr;
+		writer_chain_boot_value = bootValue;
+		writer_chain_context = context;
+		writer_chain_check_hook = check_hook;
 	}
 }
 
@@ -789,14 +818,65 @@ UT_TEST(test_shared_catalog_requires_durable_checkpoint_publication)
 	cluster_shared_catalog = false;
 }
 
+UT_TEST(test_catalog_trace_is_off_and_superuser_scoped)
+{
+	cluster_init_guc();
+	UT_ASSERT_NOT_NULL(visibility_trace_addr);
+	UT_ASSERT_NOT_NULL(visibility_trace_boot);
+	UT_ASSERT_EQ(visibility_trace_context, PGC_SUSET);
+	UT_ASSERT_NOT_NULL(visibility_trace_check);
+	UT_ASSERT_NOT_NULL(visibility_trace_assign);
+	if (visibility_trace_boot != NULL)
+		UT_ASSERT_EQ(strlen(visibility_trace_boot), 0);
+	if (visibility_trace_check != NULL && visibility_trace_assign != NULL) {
+		char *valid = "1259,1249,1247,16385,4294967295";
+		char *invalid = "1259,4294967296";
+		void *extra = NULL;
+		UT_ASSERT(visibility_trace_check(&valid, &extra, PGC_S_SESSION));
+		visibility_trace_assign(valid, NULL);
+		UT_ASSERT(cluster_trace_visibility_enabled);
+		UT_ASSERT(!visibility_trace_check(&invalid, &extra, PGC_S_SESSION));
+		visibility_trace_assign("", NULL);
+		UT_ASSERT(!cluster_trace_visibility_enabled);
+	}
+}
+
+UT_TEST(test_tx_identity_trace_is_off_and_superuser_scoped)
+{
+	UT_ASSERT(!cluster_trace_tx_identity);
+	cluster_init_guc();
+	UT_ASSERT(tx_identity_value_addr == &cluster_trace_tx_identity);
+	UT_ASSERT(!tx_identity_boot_value);
+	UT_ASSERT_EQ(tx_identity_context, PGC_SUSET);
+}
+
+UT_TEST(test_terminal_writer_chaining_defaults_on)
+{
+	UT_ASSERT(cluster_crossnode_write_write);
+}
+
+UT_TEST(test_terminal_writer_chaining_registration_defaults_on)
+{
+	cluster_init_guc();
+	UT_ASSERT(writer_chain_value_addr == &cluster_crossnode_write_write);
+	UT_ASSERT(writer_chain_boot_value);
+	UT_ASSERT_EQ(writer_chain_context, PGC_SUSET);
+	/* Explicit OFF remains available for the conservative comparison. */
+	UT_ASSERT(writer_chain_check_hook == NULL);
+}
+
 int
 main(void)
 {
 #ifdef ENABLE_INJECTION
-	UT_PLAN(12);
+	UT_PLAN(16);
 #else
-	UT_PLAN(11);
+	UT_PLAN(15);
 #endif
+	UT_RUN(test_terminal_writer_chaining_defaults_on);
+	UT_RUN(test_terminal_writer_chaining_registration_defaults_on);
+	UT_RUN(test_tx_identity_trace_is_off_and_superuser_scoped);
+	UT_RUN(test_catalog_trace_is_off_and_superuser_scoped);
 	UT_RUN(test_cluster_node_id_default_is_minus_one);
 	UT_RUN(test_cluster_node_id_address_stable);
 	UT_RUN(test_cluster_init_guc_symbol_is_linkable);

@@ -71,7 +71,7 @@ GetSystemIdentifier(void)
 uint64
 cluster_qvotec_get_self_incarnation(void)
 {
-	return 1101;
+	return 1101 + cluster_node_id;
 }
 uint64
 cluster_membership_get_last_admitted_incarnation(int node)
@@ -788,10 +788,154 @@ UT_TEST(test_actual_gcs_mixed_operations_preserve_order_and_remote_enqueue)
 	UT_ASSERT_EQ(allocated, 0);
 }
 
+/* Supply the durable block-0 edge and the DATA transport boundary. The
+ * cleaner's pass, arm, origin identity, reply and slot reuse are real. */
+static ClusterCtrcOriginCertificateSnapshot published;
+
+static bool
+commit_test_certificate(const ClusterCtrcOriginCertificateSnapshot *snapshot)
+{
+	published = *snapshot;
+	return ctrc_origin_certificate_commit_shared(snapshot);
+}
+
+static void
+run_released_slot(unsigned slot, TransactionId old_xid, TransactionId new_xid, bool accept_reply)
+{
+	const unsigned index = 9 * TT_SLOTS_PER_SEGMENT + slot;
+	ClusterCtrcOriginEntry *origin;
+	ClusterCtrcParticipantEntry participant;
+	ClusterCtrcReceipt receipt;
+	ClusterCtrcLocalReleaseAckV1 ack;
+	ClusterCtrcOriginReservation reservation;
+	ClusterCtrcTxnKeyV1 next;
+	uint64 pi, ri, request;
+	ClusterCtrcCloseDispatch retried[CLUSTER_CTRC_MAX_PARTICIPANTS];
+
+	reset_dispatch_fixture();
+	origin = seed_origin(index, 1);
+	origin->key.owner_instance = 2;
+	origin->key.origin_node_id = 1;
+	origin->key.origin_boot_incarnation = 1102;
+	origin->key.segment_id = 266;
+	origin->key.segment_generation = 0;
+	origin->key.slot_wrap = 0;
+	origin->key.xid = old_xid;
+	/* Node 0 prepares and freezes its ACK; node 1 owns the origin. */
+	UT_ASSERT(seed_cancelled_origin_ack(origin, &participant, &receipt, &ack, &pi, &ri));
+	UT_ASSERT(ctrc_participant_freeze_ack_exact(pi, &participant, &receipt, 1, &ack));
+	cluster_node_id = 1;
+	UT_ASSERT(cluster_ctrc_origin_arm_close_entry(origin, 0, 19000 + slot));
+	UT_ASSERT(
+		cluster_ctrc_origin_ack_land_shared(19000 + slot, &ctrc_participant_ack_entries()[pi]));
+	UT_ASSERT(bind_test_worker(1));
+	next = origin->key;
+	next.slot_wrap++;
+	next.xid = new_xid;
+	driver_publish = commit_test_certificate;
+	driver_send = cluster_gcs_ctrc_dispatch_batch;
+	UT_ASSERT(ctrc_fixture_run_pass());
+	driver_publish = NULL;
+	driver_send = NULL;
+	request = origin->close_request_id[0];
+	UT_ASSERT_EQ(enqueues, 1);
+	UT_ASSERT(request != 0 && request != 19000 + slot);
+	UT_ASSERT_EQ(origin->state, CTRC_ORIGIN_RELEASE_PROVEN);
+	memset(retried, 0xA5, sizeof(retried));
+	UT_ASSERT_EQ(ctrc_published_notifications(&published, retried), 1);
+	UT_ASSERT_EQ(retried[0].request_id, request);
+	UT_ASSERT_EQ(retried[0].reserved32, 0);
+	UT_ASSERT(ctrc_bytes_zero(retried[0].reserved8, sizeof(retried[0].reserved8)));
+	published.origin.seal_generation++;
+	UT_ASSERT_EQ(ctrc_published_notifications(&published, retried), 0);
+	UT_ASSERT(cluster_ctrc_origin_release_overlap_pending(&next));
+	UT_ASSERT_EQ(cluster_ctrc_origin_reserve_active(&next, &reservation),
+				 CLUSTER_CTRC_ORIGIN_RESERVE_RETRY_RELEASED);
+	UT_ASSERT(!cluster_ctrc_origin_note_certificate_reply_shared(
+		request + 1, 0, CTRC_SEAL_REPLY_CERTIFICATE_RECLAIMED));
+	UT_ASSERT(!cluster_ctrc_origin_note_certificate_reply_shared(request, 0,
+																 CTRC_SEAL_REPLY_PENDING_DRAIN));
+	UT_ASSERT(cluster_ctrc_origin_release_overlap_pending(&next));
+	UT_ASSERT_EQ(release_broadcasts, 0);
+	if (accept_reply) {
+		UT_ASSERT(cluster_ctrc_origin_note_certificate_reply_shared(
+			request, 0, CTRC_SEAL_REPLY_CERTIFICATE_RECLAIMED));
+		UT_ASSERT_EQ(release_broadcasts, 1);
+		UT_ASSERT(!cluster_ctrc_origin_release_overlap_pending(&next));
+		UT_ASSERT_EQ(cluster_ctrc_origin_reserve_active(&next, &reservation),
+					 CLUSTER_CTRC_ORIGIN_RESERVED_PENDING);
+	}
+	cluster_node_id = 0;
+}
+
+UT_TEST(test_slot11_sends_certificate_before_unrelated_block_wait)
+{
+	run_released_slot(11, 4242049, 4242689, true);
+}
+
+UT_TEST(test_slot4_without_matching_reply_remains_reserved)
+{
+	run_released_slot(4, 4241937, 4242705, false);
+}
+
+/* Stop the worker exactly as it enters unrelated physical I/O. The two
+ * retained local notices must have gone through the real batched reply
+ * consumers before this point, even if an earlier dispatch was refused. */
+static void
+stop_at_physical_receipt(void)
+{
+	UT_ASSERT_EQ(held_count, 0);
+	pg_re_throw();
+}
+
+UT_TEST(test_outstanding_slot_pair_retries_before_blocking_receipt)
+{
+	const unsigned slots[] = { 11, 4 };
+
+	for (int accept = 0; accept <= 1; accept++) {
+		ClusterCtrcTxnKeyV1 next[lengthof(slots)];
+		volatile bool stopped = false;
+
+		reset_dispatch_fixture();
+		for (unsigned i = 0; i < lengthof(slots); i++) {
+			ClusterCtrcCloseDispatch dispatch;
+			uint64 participant_index, receipt_index;
+
+			UT_ASSERT(seed_certificate_notification(9 * TT_SLOTS_PER_SEGMENT + slots[i], &dispatch,
+													&participant_index, &receipt_index));
+			next[i] = dispatch.key;
+			next[i].slot_wrap++;
+			next[i].xid++;
+		}
+		UT_ASSERT(bind_test_worker(1));
+		root_exact = accept;
+		driver_send = cluster_gcs_ctrc_dispatch_batch;
+		driver_before_receipt = stop_at_physical_receipt;
+		PG_TRY();
+		{
+			(void)ctrc_fixture_run_pass();
+		}
+		PG_CATCH();
+		{
+			stopped = true;
+		}
+		PG_END_TRY();
+		driver_before_receipt = NULL;
+		driver_send = NULL;
+		UT_ASSERT(stopped);
+		for (unsigned i = 0; i < lengthof(slots); i++)
+			UT_ASSERT_EQ(cluster_ctrc_origin_release_overlap_pending(&next[i]), !accept);
+		UT_ASSERT_EQ(enters, leaves);
+	}
+}
+
 int
 main(void)
 {
-	UT_PLAN(15);
+	UT_PLAN(18);
+	UT_RUN(test_outstanding_slot_pair_retries_before_blocking_receipt);
+	UT_RUN(test_slot11_sends_certificate_before_unrelated_block_wait);
+	UT_RUN(test_slot4_without_matching_reply_remains_reserved);
 	UT_RUN(test_actual_gcs_close_replies_share_full_census);
 	UT_RUN(test_local_close_batch_matches_all_scalar_results);
 	UT_RUN(test_local_close_invalid_shape_has_no_mutation);

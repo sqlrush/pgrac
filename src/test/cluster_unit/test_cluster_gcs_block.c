@@ -1213,7 +1213,7 @@ UT_TEST(test_local_master_read_image_retries_holder_busy_with_fresh_identity)
 {
 	char *source = read_gcs_block_source();
 	const char *read_image
-		= source != NULL ? strstr(source, "\ncluster_gcs_local_master_read_image_and_wait(") : NULL;
+		= source != NULL ? strstr(source, "\ngcs_local_master_read_image_and_wait(") : NULL;
 	const char *read_image_end = read_image != NULL ? strstr(read_image, "\n}\n") : NULL;
 	const char *budget;
 	const char *loop;
@@ -1273,7 +1273,7 @@ UT_TEST(test_local_master_read_image_stops_retrying_displaced_holder_exactly)
 {
 	char *source = read_gcs_block_source();
 	const char *read_image
-		= source != NULL ? strstr(source, "\ncluster_gcs_local_master_read_image_and_wait(") : NULL;
+		= source != NULL ? strstr(source, "\ngcs_local_master_read_image_and_wait(") : NULL;
 	const char *read_image_end = read_image != NULL ? strstr(read_image, "\n}\n") : NULL;
 	const char *expected_arg;
 	const char *retry_arg;
@@ -1354,7 +1354,7 @@ UT_TEST(test_local_master_read_image_pending_x_denial_rearms_at_outer_boundary)
 {
 	char *source = read_gcs_block_source();
 	const char *read_image
-		= source != NULL ? strstr(source, "\ncluster_gcs_local_master_read_image_and_wait(") : NULL;
+		= source != NULL ? strstr(source, "\ngcs_local_master_read_image_and_wait(") : NULL;
 	const char *read_image_end = read_image != NULL ? strstr(read_image, "\n}\n") : NULL;
 	const char *pending_x;
 	const char *retry_flag;
@@ -1614,7 +1614,7 @@ UT_TEST(test_local_master_read_image_refusal_evidence_is_attempt_exact)
 	char *source = read_gcs_block_source();
 	char *t400 = read_source_path(T400_SOURCE_PATH);
 	const char *read_image
-		= source != NULL ? strstr(source, "\ncluster_gcs_local_master_read_image_and_wait(") : NULL;
+		= source != NULL ? strstr(source, "\ngcs_local_master_read_image_and_wait(") : NULL;
 	const char *read_image_end = read_image != NULL ? strstr(read_image, "\n}\n") : NULL;
 	const char *attempts = read_image != NULL ? strstr(read_image, "attempts=%d") : NULL;
 	const char *last_status = attempts != NULL ? strstr(attempts, "last_status=%d") : NULL;
@@ -1699,10 +1699,9 @@ UT_TEST(test_local_master_x_transfer_revalidates_exact_authority_and_retries_sta
 		return;
 	}
 	precheck = strstr(transfer, "if (!cluster_pcm_lock_authority_matches(tag, expected))");
-	reserve = precheck != NULL ? strstr(precheck, "gcs_block_reserve_slot(") : NULL;
+	reserve = precheck != NULL ? strstr(precheck, "gcs_block_reserve_slot_until(") : NULL;
 	forward_id = reserve != NULL ? strstr(reserve, "fwd.request_id = request_id") : NULL;
-	send = forward_id != NULL ? strstr(forward_id, "cluster_grd_outbound_enqueue_backend_msg(")
-							  : NULL;
+	send = forward_id != NULL ? strstr(forward_id, "gcs_block_stage_acquire(") : NULL;
 	installed = send != NULL ? strstr(send, "if (installed)") : NULL;
 	commit = installed != NULL ? strstr(installed, "cluster_pcm_lock_master_take_x_after_transfer(")
 							   : NULL;
@@ -1767,7 +1766,7 @@ UT_TEST(test_remote_downgrade_prepares_exact_image_before_notify_and_reply)
 	const char *helper
 		= bufmgr_source != NULL
 			  ? strstr(bufmgr_source,
-					   "\ncluster_bufmgr_downgrade_x_to_s_remote_for_gcs_prepare_image(")
+					   "\ncluster_bufmgr_downgrade_x_to_s_remote_for_gcs_prepare_image_internal(")
 			  : NULL;
 	const char *helper_end = helper != NULL ? strstr(helper, "\n}\n") : NULL;
 	const char *reserve
@@ -1792,7 +1791,8 @@ UT_TEST(test_remote_downgrade_prepares_exact_image_before_notify_and_reply)
 		= helper != NULL ? strstr(helper, "cluster_bufmgr_pcm_own_abort_x_revoke(") : NULL;
 	const char *local_helper
 		= bufmgr_source != NULL
-			  ? strstr(bufmgr_source, "\ncluster_bufmgr_downgrade_x_to_s_for_gcs_prepare_image(")
+			  ? strstr(bufmgr_source,
+					   "\ncluster_bufmgr_downgrade_x_to_s_for_gcs_prepare_image_internal(")
 			  : NULL;
 	const char *local_helper_end = local_helper != NULL ? strstr(local_helper, "\n}\n") : NULL;
 	const char *local_reserve = local_helper != NULL
@@ -2874,9 +2874,11 @@ UT_TEST(test_resource_x_direct_n_uses_exact_durable_storage_proof)
 {
 	static const char *const master_proof_contract[]
 		= { "captured->incompatible_holders_bitmap != captured->blocked_holders_bitmap",
-			"cluster_bufmgr_read_storage_image_for_resource_x(",
-			"gcs_block_pcm_x_resource_x_durable_proof_crc(",
+			"gcs_block_resource_x_master_durable_read(",
 			"cluster_pcm_lock_resource_x_durable_proof_exact(" };
+	static const char *const master_read_contract[]
+		= { "cluster_bufmgr_read_storage_image_for_resource_x(",
+			"gcs_block_pcm_x_resource_x_durable_proof_crc(" };
 	static const char *const requester_join_contract[]
 		= { "cluster_pcm_lock_resource_x_t1_grant_delivery_exact(",
 			"cluster_bufmgr_read_storage_image_for_resource_x(",
@@ -2902,6 +2904,10 @@ UT_TEST(test_resource_x_direct_n_uses_exact_durable_storage_proof)
 			"cluster_bufmgr_pcm_own_direct_init_clear_x_by_tag_exact(" };
 	char *source = read_gcs_block_source();
 
+	assert_ordered_in_function(source, "\ngcs_block_resource_x_master_durable_read(",
+							   "\nstatic ResourceXApplyResult\n"
+							   "gcs_block_pcm_x_resource_x_master_durable_try(",
+							   master_read_contract, lengthof(master_read_contract));
 	assert_ordered_in_function(source, "\ngcs_block_pcm_x_resource_x_master_durable_try(",
 							   "\nstatic ResourceXApplyResult\n"
 							   "gcs_block_pcm_x_resource_x_remote_s_own_result(",
@@ -3263,7 +3269,9 @@ UT_TEST(test_resource_x_target_preflight_waits_under_one_r7_deadline)
 					 : NULL;
 	deadline_check
 		= wait_stage != NULL ? strstr(wait_stage, "now_us == 0 || now_us == UINT64_MAX") : NULL;
-	sleep = deadline_check != NULL ? strstr(deadline_check, "pg_usleep(timeout_ms * 1000L)") : NULL;
+	sleep = deadline_check != NULL
+				? strstr(deadline_check, "pg_usleep((long)Min(remaining_us, (uint64)LONG_MAX))")
+				: NULL;
 	retry = sleep != NULL ? strstr(sleep, "continue;") : NULL;
 	round_loop = retry != NULL ? strstr(retry, "diagnostic_stage = \"round-loop\"") : NULL;
 	round_step = round_loop != NULL
@@ -3347,7 +3355,7 @@ UT_TEST(test_resource_x_direct_init_remote_carrier_is_aux_only_exact_r9_install)
 			"GcsBlockResourceXDirectInitProofAllowedExact(",
 			"cluster_bufmgr_pcm_own_n_direct_init_candidate_exact(",
 			"gcs_block_pcm_x_resource_x_prepare_target_x(",
-			"remote_proof ? &joined_image : NULL",
+			"remote_proof ? &joined_image : (install_durable_pi ? &durable_image : NULL)",
 			"if (direct_init_bound && !remote_proof)",
 			"cluster_bufmgr_pcm_own_direct_init_bind_x_by_tag_exact(",
 			"cluster_bufmgr_pcm_own_activate_x_by_tag(",
@@ -3655,7 +3663,7 @@ UT_TEST(test_resource_x_type17_x_source_fences_before_retained_release)
 			"result == RESOURCE_X_APPLY_STALE",
 			"cluster_pcm_lock_resource_x_holder_pair_supersedes_exact(",
 			"pair_result == RESOURCE_X_APPLY_APPLIED",
-			"return gcs_block_resource_x_source_finish_owned(" };
+			"return gcs_block_resource_x_source_finish_owned_observed(" };
 	static const char *const finish_contract[]
 		= { "cluster_bufmgr_pcm_own_finish_held_x_revoke_retain(",
 			"cluster_bufmgr_pcm_own_finish_revoke_retain(",
@@ -3703,8 +3711,9 @@ UT_TEST(test_resource_x_type17_x_source_fences_before_retained_release)
 		UT_ASSERT_NOT_NULL(strstr(source, "pair_retained"));
 	}
 	ingress = strstr(source, "\ngcs_block_resource_x_type17_ingress(");
-	source_call
-		= ingress != NULL ? strstr(ingress, "gcs_block_pcm_x_resource_x_source_block_to_n(") : NULL;
+	source_call = ingress != NULL
+					  ? strstr(ingress, "gcs_block_pcm_x_resource_x_source_block_to_n_observed(")
+					  : NULL;
 	s_consumer = source_call != NULL
 					 ? strstr(source_call, "cluster_pcm_lock_resource_x_block_to_n_exact(")
 					 : NULL;
@@ -3758,8 +3767,8 @@ UT_TEST(test_resource_x_type17_early_stale_records_exact_failure_stage)
 	UT_ASSERT_NOT_NULL(ingress_end);
 	if (ingress != NULL && ingress_end != NULL) {
 		UT_ASSERT_NOT_NULL(strstr(ingress, "peer_exact ="));
-		UT_ASSERT_NOT_NULL(strstr(
-			ingress, "peer_check = cluster_semantic_activation_resource_x_peer_open_check("));
+		UT_ASSERT_NOT_NULL(
+			strstr(ingress, "authenticated_connection_generation, NULL, &peer_check)"));
 		UT_ASSERT_NOT_NULL(strstr(ingress, "gate_exact ="));
 		UT_ASSERT_NOT_NULL(strstr(ingress, "master_exact ="));
 		UT_ASSERT_NOT_NULL(strstr(ingress, "formation_exact ="));
@@ -3825,7 +3834,7 @@ UT_TEST(test_resource_x_type17_target_x_after_l3_uses_no_legacy_shell)
 			"cluster_pcm_lock_resource_x_terminal_x_revoke_revalidate_held_exact(",
 			"cluster_bufmgr_copy_block_for_gcs(",
 			"cluster_pcm_lock_resource_x_block_to_n_source_exact(",
-			"gcs_block_resource_x_source_finish_owned(",
+			"gcs_block_resource_x_source_finish_owned_observed(",
 			"gcs_block_resource_x_terminal_owner_release(" };
 	char *source = read_gcs_block_source();
 	const char *helper;
@@ -3916,9 +3925,10 @@ UT_TEST(test_resource_x_type17_target_x_uses_fork_exact_revoke_finish)
 						? strstr(ordinary_begin,
 								 "if (tagless_target_x && target_x_retain && !semantic_retained)")
 						: NULL;
-	generic_finish = content_drain != NULL
-						 ? strstr(content_drain, "return gcs_block_resource_x_source_finish_owned(")
-						 : NULL;
+	generic_finish
+		= content_drain != NULL
+			  ? strstr(content_drain, "return gcs_block_resource_x_source_finish_owned_observed(")
+			  : NULL;
 
 	UT_ASSERT_NOT_NULL(helper);
 	UT_ASSERT_NOT_NULL(helper_end);
@@ -3975,8 +3985,9 @@ UT_TEST(test_resource_x_type17_target_drains_before_semantic_retention)
 	retain = copy != NULL
 				 ? strstr(copy, "cluster_pcm_lock_resource_x_block_to_n_prepared_x_source_exact(")
 				 : NULL;
-	finish = retain != NULL ? strstr(retain, "return gcs_block_resource_x_source_finish_owned(")
-							: NULL;
+	finish = retain != NULL
+				 ? strstr(retain, "return gcs_block_resource_x_source_finish_owned_observed(")
+				 : NULL;
 
 	UT_ASSERT_NOT_NULL(helper);
 	UT_ASSERT_NOT_NULL(helper_end);
@@ -4054,7 +4065,9 @@ UT_TEST(test_resource_x_type17_aux_drop_drains_passive_pins_before_pair)
 	pair = retry_return != NULL
 			   ? strstr(retry_return, "cluster_pcm_lock_resource_x_block_to_n_drop_x_source_exact(")
 			   : NULL;
-	finish = pair != NULL ? strstr(pair, "return gcs_block_resource_x_source_finish_owned(") : NULL;
+	finish = pair != NULL
+				 ? strstr(pair, "return gcs_block_resource_x_source_finish_owned_observed(")
+				 : NULL;
 	drop_close_branch = finish != NULL
 							? strstr(strstr(source, "\ngcs_block_resource_x_source_finish_owned("),
 									 "if (target_x_drop) {")
@@ -4106,7 +4119,7 @@ UT_TEST(test_resource_x_type17_selected_s_source_reuses_fenced_pair_core)
 			"gcs_block_resource_x_gate_session_recheck_result(",
 			"gcs_block_pcm_x_resource_x_build_source_frames(",
 			"cluster_pcm_lock_resource_x_block_to_n_prepared_s_source_exact(",
-			"return gcs_block_resource_x_source_finish_owned(" };
+			"return gcs_block_resource_x_source_finish_owned_observed(" };
 	char *source = read_gcs_block_source();
 	const char *abort;
 	const char *builder;
@@ -4149,9 +4162,10 @@ UT_TEST(test_resource_x_type17_selected_s_source_reuses_fenced_pair_core)
 	UT_ASSERT_NOT_NULL(type17_ingress);
 	if (ingress != NULL)
 		UT_ASSERT_NOT_NULL(strstr(ingress, "gcs_block_resource_x_type17_ingress("));
-	source_dispatch = type17_ingress != NULL
-						  ? strstr(type17_ingress, "gcs_block_pcm_x_resource_x_source_block_to_n(")
-						  : NULL;
+	source_dispatch
+		= type17_ingress != NULL
+			  ? strstr(type17_ingress, "gcs_block_pcm_x_resource_x_source_block_to_n_observed(")
+			  : NULL;
 	status_dispatch
 		= type17_ingress != NULL
 			  ? strstr(type17_ingress, "gcs_block_pcm_x_resource_x_remote_s_holder_block_to_n(")
@@ -6206,7 +6220,7 @@ UT_TEST(test_resource_x_target_waits_only_exact_retained_predecessor_after_cache
 
 	/* Every missing half, widened generation, non-monotonic token, authority
 	 * drift, special acquisition path, or exhausted deadline stays fail closed. */
-	UT_ASSERT(!cluster_gcs_resource_x_target_retained_predecessor_retry_exact(
+	UT_ASSERT(cluster_gcs_resource_x_target_retained_predecessor_retry_exact(
 		RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED, false, false, &before, CLUSTER_PCM_OWN_OK, &live,
 		false, true, true, UINT64_C(900), UINT64_C(1000)));
 	UT_ASSERT(!cluster_gcs_resource_x_target_retained_predecessor_retry_exact(

@@ -39,6 +39,7 @@ include $(top_builddir)/src/Makefile.global
 ifeq ($(enable_pgrac_cluster), yes)
 OBJS = \
 	cluster.o \
+	cluster_catalog_trace.o \
 	cluster_initdb_base.o \
 	cluster_initdb_config.o \
 	cluster_initdb_cohort.o \
@@ -139,6 +140,7 @@ OBJS = \
 	cluster_fence_authority.o \
 	cluster_write_fence.o \
 	cluster_ges.o \
+	cluster_ges_holder.o \
 	cluster_ges_dedup.o \
 	cluster_ges_handoff.o \
 	cluster_ges_handoff_policy.o \
@@ -361,6 +363,11 @@ OBJS = \
 	cluster_xnode_lever.o \
 	cluster_xnode_profile.o \
 	cluster_update_trace.o \
+	cluster_wait_probe.o \
+	cluster_tx_identity_trace.o \
+	cluster_block_io_trace.o \
+	cluster_content_trace.o \
+	cluster_native_itl_trace.o \
 	storage/cluster_shared_fs.o \
 	storage/cluster_shared_fs_stub.o \
 	storage/cluster_shared_fs_local.o \
@@ -418,6 +425,11 @@ cluster_wal_inputs.o: $(top_srcdir)/src/include/cluster/cluster_wal_inputs.h \
 	$(srcdir)/cluster_control_root_private.h $(srcdir)/cluster_recovery_anchor_private.h
 cluster_wal_cut.o: $(top_srcdir)/src/include/cluster/cluster_wal_cut.h \
 	$(top_srcdir)/src/include/cluster/cluster_wal_writer.h
+# Stack snapshots and the PI messages that embed them must agree on layout.
+cluster_pcm_lock.o cluster_gcs_block.o cluster_lms_outbound.o cluster_ko_lock.o \
+cluster_pi_data.o cluster_pi_writeback.o: $(top_srcdir)/src/include/cluster/cluster_pcm_lock.h
+cluster_pcm_lock.o cluster_ko_lock.o cluster_pi_data.o cluster_pi_writeback.o: \
+	$(top_srcdir)/src/include/cluster/cluster_pi_write.h
 cluster_pi_data.o cluster_pi_writeback.o: $(srcdir)/cluster_pi_data_wire.h \
 	$(top_srcdir)/src/include/cluster/cluster_pi_writeback.h
 
@@ -451,3 +463,13 @@ cluster_initdb_wal.o: $(top_srcdir)/src/bin/initdb/pgrac_wal.c $(top_srcdir)/src
 
 cluster_initdb_side.o: $(top_srcdir)/src/bin/initdb/pgrac_side.c $(top_srcdir)/src/bin/initdb/pgrac_side.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
+
+# Native owned diagnostic copy layouts.
+# The DROP trace producer and its SQL reader share the same record layout.
+cluster_ko_lock.o cluster_debug.o: $(top_srcdir)/src/include/cluster/cluster_ko.h
+cluster_pcm_lock.o cluster_ko_lock.o: $(top_srcdir)/src/include/cluster/cluster_wait_graph.h
+cluster_grd.o cluster_ko_lock.o: $(top_srcdir)/src/include/storage/spin.h
+
+# Native opt-in diagnostic publisher layout.
+cluster_content_trace.o cluster_lock_acquire.o cluster_ges.o cluster_pcm_lock.o cluster_gcs_block.o cluster_tx_enqueue.o cluster_shmem.o: $(top_srcdir)/src/include/cluster/cluster_content_trace.h
+cluster_grd.o: $(top_srcdir)/src/include/cluster/cluster_grd.h

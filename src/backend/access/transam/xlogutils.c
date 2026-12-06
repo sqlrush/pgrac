@@ -23,7 +23,8 @@
  *	by the page's pd_block_scn watermark instead of pd_lsn while the
  *	merged-recovery window is active (spec-4.5a §3.3b): cross-thread
  *	pd_lsn values come from different nodes' LSN sequences and are
- *	incomparable.  Outside the window the function is byte-identical.
+ *	incomparable.  Compare logical SCN time; on a tie only the same stamp
+ *	can use the native record-end check within its stream.
  *
  *	Why:  spec-4.5a-shared-storage-data-backend.md §3.3b; the window
  *	state is exported by cluster_recovery_merge.c and stamped by the
@@ -42,6 +43,7 @@
 #include "access/xlogutils.h"
 #ifdef USE_PGRAC_CLUSTER
 #include "cluster/cluster_page_cold_redo.h"
+#include "cluster/cluster_scn.h"
 #endif
 #include "miscadmin.h"
 #include "pgstat.h"
@@ -471,19 +473,25 @@ XLogReadBufferForRedoExtended(XLogReaderState *record,
 			 * pd_block_scn watermark instead (stamped by the PageSetLSN
 			 * window hook): an older SCN was already applied
 			 * (first run or crash-rerun) -> BLK_DONE; a newer SCN must be
-			 * replayed -> BLK_NEEDS_REDO.  Equal-SCN records are common
-			 * inside one transaction, so they fall through to the native LSN
-			 * comparison below to preserve intra-thread record order.
+			 * replayed -> BLK_NEEDS_REDO.  At equal logical time a foreign
+			 * watermark already covers the version.  Within one stream a
+			 * transaction can log several records with the identical SCN;
+			 * the native LSN check distinguishes their record ends.
 			 * Outside the window this block is dead.
 			 */
 			if (cluster_recmerge_window_active)
 			{
-				uint64		page_scn = (uint64) ((PageHeader) BufferGetPage(*buf))->pd_block_scn;
+				SCN			page_scn = ((PageHeader) BufferGetPage(*buf))->pd_block_scn;
+				SCN			record_scn = cluster_recmerge_window_scn;
+				uint64		page_time = scn_local(page_scn);
+				uint64		record_time = scn_local(record_scn);
 
-				if (cluster_recmerge_window_scn < page_scn)
+				if (record_time < page_time)
 					return BLK_DONE;
-				if (cluster_recmerge_window_scn > page_scn)
+				if (record_time > page_time)
 					return BLK_NEEDS_REDO;
+				if (record_scn != page_scn)
+					return BLK_DONE;
 			}
 #endif
 			if (lsn <= PageGetLSN(BufferGetPage(*buf)))

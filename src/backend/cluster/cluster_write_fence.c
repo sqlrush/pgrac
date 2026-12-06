@@ -40,6 +40,7 @@
 #include "utils/timestamp.h"
 #include "utils/wait_event.h" /* D4 marker-write + D6 verify wait events */
 
+#include "cluster/cluster_storage_quorum.h"
 #include "cluster/cluster_epoch.h" /* cluster_epoch_get_current */
 #include "cluster/cluster_clean_leave.h"
 #include "cluster/cluster_guc.h"		 /* cluster_node_id, cluster_voting_disks */
@@ -436,6 +437,7 @@ write_fence_allowed_observed(ClusterWriteFenceObservation *out)
 	uint64 epoch_current = cluster_epoch_get_current();
 	uint64 authorized_epoch = 0;
 	uint64 lease_expire_us = 0;
+	uint64 issued_at_us = 0;
 	bool self_fenced = false;
 	bool fence_engaged = false;
 	uint64 now_us = 0;
@@ -456,6 +458,7 @@ write_fence_allowed_observed(ClusterWriteFenceObservation *out)
 		 */
 		lease_expire_us = pg_atomic_read_u64(&cluster_write_fence_shmem->lease_expire_at_us);
 		pg_read_barrier();
+		issued_at_us = pg_atomic_read_u64(&cluster_write_fence_shmem->last_authority_refresh_us);
 		authorized_epoch = pg_atomic_read_u64(&cluster_write_fence_shmem->authorized_epoch);
 		self_fenced = (pg_atomic_read_u32(&cluster_write_fence_shmem->self_fenced) != 0);
 		/* D3 latch: a relaxed read is fine -- it is one-way, so the worst stale
@@ -470,15 +473,14 @@ write_fence_allowed_observed(ClusterWriteFenceObservation *out)
 	 * startup_self_check before the node serves, so a self-fenced node never gets
 	 * the grace.  After the latch, fall through to the strict pure judge.
 	 */
+	now_us = cluster_storage_quorum_now_us();
 	if (cluster_write_fence_grace_before_engage(enforcement_on, region_attached, fence_engaged,
 												self_fenced))
-		allowed = true;
+		allowed = now_us != 0;
 	else {
-		/* Same wall-clock domain as the lease; retain this very evaluation. */
-		now_us = (uint64)GetCurrentTimestamp();
-		allowed
-			= cluster_write_fence_decide(enforcement_on, region_attached, epoch_current,
-										 authorized_epoch, now_us, lease_expire_us, self_fenced);
+		allowed = cluster_write_fence_decide(enforcement_on, region_attached, epoch_current,
+											 authorized_epoch, now_us, lease_expire_us, self_fenced)
+				  && (!enforcement_on || (issued_at_us > 0 && now_us >= issued_at_us));
 	}
 
 	if (out != NULL) {
@@ -491,6 +493,7 @@ write_fence_allowed_observed(ClusterWriteFenceObservation *out)
 		out->epoch_current = epoch_current;
 		out->authorized_epoch = authorized_epoch;
 		out->now_us = now_us;
+		out->last_refresh_us = issued_at_us;
 		out->expiry_us = lease_expire_us;
 	}
 	return allowed;
@@ -511,6 +514,8 @@ cluster_write_fence_observation_reason(const ClusterWriteFenceObservation *s)
 		return "SHMEM_UNAVAILABLE";
 	if (s->self_fenced)
 		return "SELF_FENCED";
+	if (s->now_us == 0)
+		return "CLOCK_UNAVAILABLE";
 	if (!s->engaged)
 		return "BRINGUP_GRACE";
 	if (s->epoch_current != s->authorized_epoch)
@@ -519,6 +524,8 @@ cluster_write_fence_observation_reason(const ClusterWriteFenceObservation *s)
 		return "LEASE_ZERO";
 	if (s->now_us >= s->expiry_us)
 		return "LEASE_EXPIRED";
+	if (s->last_refresh_us == 0 || s->now_us < s->last_refresh_us)
+		return "LEASE_NOT_ISSUED";
 	return "ALLOWED";
 }
 
@@ -529,11 +536,8 @@ cluster_write_fence_observe(ClusterWriteFenceObservation *out)
 		return;
 	(void)write_fence_allowed_observed(out);
 	/* Metadata, not part of the retained gate evaluation. Non-atomic snapshot. */
-	if (cluster_write_fence_shmem != NULL) {
-		out->last_refresh_us
-			= pg_atomic_read_u64(&cluster_write_fence_shmem->last_authority_refresh_us);
+	if (cluster_write_fence_shmem != NULL)
 		out->event_id = pg_atomic_read_u64(&cluster_write_fence_shmem->fence_event_id);
-	}
 }
 
 static int
@@ -710,6 +714,13 @@ cluster_write_fence_reject_if_fenced(const char *op)
 					 "membership reconfiguration declared this node dead (self-fenced).")));
 }
 
+void
+cluster_write_fence_revoke_lease(void)
+{
+	if (cluster_write_fence_shmem != NULL)
+		pg_atomic_write_u64(&cluster_write_fence_shmem->lease_expire_at_us, 0);
+}
+
 /*
  * cluster_write_fence_refresh_from_marker -- qvotec poll refresh (spec-4.12 D2).
  *	Publishes the authoritative fence tuple into the local token.  Lease-published-
@@ -726,8 +737,10 @@ void
 cluster_write_fence_refresh_from_marker(const ClusterFenceMarker *m, uint64 lease_expire_us)
 {
 	bool self_fenced;
+	bool wake_lmon = false;
 	uint64 latched_epoch;
 	uint64 latched_lease;
+	uint64 now_us = cluster_storage_quorum_now_us();
 	uint8 latched_dead[CLUSTER_FENCE_MARKER_DEAD_BITMAP_BYTES];
 
 	if (cluster_write_fence_shmem == NULL)
@@ -761,8 +774,8 @@ cluster_write_fence_refresh_from_marker(const ClusterFenceMarker *m, uint64 leas
 		&& pg_atomic_read_u32(&cluster_write_fence_shmem->fence_engaged) == 1
 		&& m->fence_epoch == latched_epoch && latched_epoch == cluster_epoch_get_current()
 		&& m->fence_event_id == pg_atomic_read_u64(&cluster_write_fence_shmem->fence_event_id)
-		&& memcmp(m->fenced_dead_bitmap, latched_dead, sizeof(latched_dead)) == 0
-		&& latched_lease > (uint64)GetCurrentTimestamp() && lease_expire_us >= latched_lease)
+		&& memcmp(m->fenced_dead_bitmap, latched_dead, sizeof(latched_dead)) == 0 && now_us != 0
+		&& latched_lease > now_us && lease_expire_us >= latched_lease)
 		goto publish_lease;
 
 	/*
@@ -797,6 +810,7 @@ cluster_write_fence_refresh_from_marker(const ClusterFenceMarker *m, uint64 leas
 	}
 
 	/* 1. invalidate the lease so any concurrent reader fails closed mid-update. */
+	wake_lmon = (!self_fenced && now_us != 0 && lease_expire_us != 0);
 	pg_atomic_write_u64(&cluster_write_fence_shmem->lease_expire_at_us, 0);
 	pg_write_barrier();
 
@@ -827,12 +841,10 @@ publish_lease:
 	if (cluster_write_fence_test_before_lease_publish_hook != NULL)
 		cluster_write_fence_test_before_lease_publish_hook();
 #endif
-	pg_atomic_write_u64(&cluster_write_fence_shmem->lease_expire_at_us, lease_expire_us);
-
-	/* spec-4.12b D6: record the refresh time so observability can derive the
-	 * authority age (now - last refresh). */
-	pg_atomic_write_u64(&cluster_write_fence_shmem->last_authority_refresh_us,
-						(uint64)GetCurrentTimestamp());
+	pg_atomic_write_u64(&cluster_write_fence_shmem->last_authority_refresh_us, now_us);
+	pg_write_barrier();
+	pg_atomic_write_u64(&cluster_write_fence_shmem->lease_expire_at_us,
+						now_us != 0 ? lease_expire_us : 0);
 
 	/*
 	 * spec-4.12b D3: the first authority just latched.  Engage the one-way
@@ -843,6 +855,8 @@ publish_lease:
 	 * path; only the NON-self-fence (healthy) authority first engages here.
 	 */
 	pg_atomic_write_u32(&cluster_write_fence_shmem->fence_engaged, 1);
+	if (wake_lmon)
+		cluster_lmon_marker_complete_wakeup();
 }
 
 /*
@@ -955,7 +969,7 @@ cluster_write_fence_get_baseline_authority_age_us(void)
 	last = pg_atomic_read_u64(&cluster_write_fence_shmem->last_authority_refresh_us);
 	if (last == 0)
 		return 0; /* never refreshed */
-	now = (uint64)GetCurrentTimestamp();
+	now = cluster_storage_quorum_now_us();
 	return now > last ? now - last : 0;
 }
 
@@ -1080,9 +1094,10 @@ ClusterFenceMarkerSubmitResult
 cluster_write_fence_submit_marker(const ClusterFenceMarker *m)
 {
 	uint64 seq;
+	uint64 start_us = cluster_storage_quorum_now_us();
 	Latch *qlatch;
 
-	if (cluster_write_fence_shmem == NULL)
+	if (cluster_write_fence_shmem == NULL || start_us == 0)
 		return CLUSTER_FENCE_MARKER_SUBMIT_FAILED; /* region not attached (pre-D7) */
 
 	/* stage the marker, then publish the request (barrier between so qvotec never
@@ -1099,19 +1114,20 @@ cluster_write_fence_submit_marker(const ClusterFenceMarker *m)
 	/* bounded synchronous wait for qvotec to complete THIS exact request. */
 	{
 		ClusterFenceMarkerSubmitResult result;
-		uint64 deadline_us
-			= (uint64)GetCurrentTimestamp() + (uint64)cluster_write_fence_lease_ms * 1000ULL;
+		uint64 deadline_us = start_us + (uint64)cluster_write_fence_lease_ms * 1000ULL;
 
 		pgstat_report_wait_start(WAIT_EVENT_CLUSTER_WRITE_FENCE_MARKER_WRITE);
 		for (;;) {
+			uint64 now_us = cluster_storage_quorum_now_us();
+
+			if (now_us < start_us || now_us >= deadline_us) {
+				result = CLUSTER_FENCE_MARKER_SUBMIT_TIMEOUT;
+				break;
+			}
 			if (pg_atomic_read_u64(&cluster_write_fence_shmem->marker_completion_seq) == seq) {
 				pg_read_barrier();
 				result = (ClusterFenceMarkerSubmitResult)pg_atomic_read_u32(
 					&cluster_write_fence_shmem->marker_result);
-				break;
-			}
-			if ((uint64)GetCurrentTimestamp() >= deadline_us) {
-				result = CLUSTER_FENCE_MARKER_SUBMIT_TIMEOUT;
 				break;
 			}
 			pg_usleep(2 * 1000); /* 2 ms */
@@ -1123,10 +1139,11 @@ cluster_write_fence_submit_marker(const ClusterFenceMarker *m)
 
 bool
 cluster_write_fence_submit_marker_async(ClusterMarkerAsync *a, const ClusterFenceMarker *m,
-										ClusterMarkerAsyncKind kind, int32 target_node,
-										TimestampTz now)
+										ClusterMarkerAsyncKind kind, int32 target_node)
 {
-	if (cluster_write_fence_shmem == NULL || m == NULL || a == NULL)
+	uint64 now = cluster_storage_quorum_now_us();
+
+	if (now == 0 || cluster_write_fence_shmem == NULL || m == NULL || a == NULL)
 		return false;
 	if (cluster_marker_async_is_submitted(a))
 		return true;
@@ -1142,11 +1159,22 @@ cluster_write_fence_submit_marker_async(ClusterMarkerAsync *a, const ClusterFenc
 }
 
 ClusterMarkerPollResult
-cluster_write_fence_poll_marker_async(ClusterMarkerAsync *a, TimestampTz now, uint32 *out_result,
+cluster_write_fence_poll_marker_async(ClusterMarkerAsync *a, uint32 *out_result,
 									  uint64 *out_elapsed_us)
 {
+	uint64 now = cluster_storage_quorum_now_us();
+
 	if (cluster_write_fence_shmem == NULL || a == NULL)
 		return CLUSTER_MARKER_POLL_IDLE;
+	if (cluster_marker_async_is_submitted(a)
+		&& (now < (uint64)a->submitted_at || now >= a->deadline_us)) {
+		if (out_result != NULL)
+			*out_result = 0;
+		if (out_elapsed_us != NULL)
+			*out_elapsed_us = now >= (uint64)a->submitted_at ? now - a->submitted_at : 0;
+		a->state = CLUSTER_MARKER_ASYNC_IDLE;
+		return CLUSTER_MARKER_POLL_TIMEOUT;
+	}
 	return cluster_marker_async_poll(a, &cluster_write_fence_shmem->marker_completion_seq,
 									 &cluster_write_fence_shmem->marker_result, now, out_result,
 									 out_elapsed_us);

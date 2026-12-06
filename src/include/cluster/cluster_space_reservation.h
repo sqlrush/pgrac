@@ -66,6 +66,26 @@ extern bool cluster_space_reservation_page_decode(const void *page, size_t lengt
 												  ForkNumber forknum, BlockNumber block,
 												  const ClusterSpaceIdentityKey *expected,
 												  ClusterSpaceReservation *out, uint64 *token);
+extern bool cluster_space_reservation_page_incarnation(const void *page, RelFileLocator locator,
+													   uint8 incarnation[16]);
+/* Both SPACE page formats carry the complete physical key and incarnation. */
+static inline bool
+cluster_space_page_identity(const void *page, BlockNumber block, const ClusterSpaceIdentityKey *key,
+							ClusterSpaceIdentity *identity, uint64 *token)
+{
+	ClusterSpaceReservation reservation;
+
+	if (identity == NULL || token == NULL)
+		return false;
+	if (block == 0)
+		return cluster_space_identity_page_decode(page, BLCKSZ, SPACE_FORKNUM, block, key, identity,
+												  token);
+	if (!cluster_space_reservation_page_decode(page, BLCKSZ, SPACE_FORKNUM, block, key,
+											   &reservation, token))
+		return false;
+	*identity = reservation.identity;
+	return true;
+}
 extern bool cluster_space_reservation_page_valid(const void *page, size_t length);
 extern bool cluster_space_reservation_wal_encode(const ClusterSpaceReservationChange *change,
 												 void *bytes, size_t length);
@@ -87,6 +107,9 @@ cluster_space_reservation_apply(const ClusterSpaceReservationChange *change,
  * apply_mask bit0/bit1 identifies changed pages; output is untouched on refusal. */
 extern bool cluster_space_structure_wal_encode(const ClusterSpaceStructureChange *change,
 											   void *bytes, size_t length);
+/* Canonical bytes for an existing record or recovery receipt. */
+extern bool cluster_space_structure_wal_reencode(const ClusterSpaceStructureChange *change,
+												 void *bytes, size_t length);
 extern bool cluster_space_structure_wal_decode(const void *bytes, size_t length,
 											   ClusterSpaceStructureChange *out);
 extern ClusterSpaceIdentityTransition

@@ -27,10 +27,19 @@
 #include "cluster/cluster_qvotec.h"
 #include "cluster/cluster_reconfig.h"
 #include "cluster/cluster_sf_dep.h"
+#include "cluster/cluster_startup_phase.h"
 #include "cluster/cluster_undo_smgr.h"
 #include "cluster/storage/cluster_undo_block0_current.h"
+#include "postmaster/startup.h"
 #include "storage/ipc.h"
 #include "access/xlog.h"
+
+void
+cluster_gcs_block_acquire_stale_observe(const char *name pg_attribute_unused(),
+										uint64 left pg_attribute_unused(),
+										uint64 right pg_attribute_unused(),
+										bool failed pg_attribute_unused())
+{}
 
 int MyProcPid = 101;
 volatile sig_atomic_t InterruptPending = false;
@@ -60,7 +69,40 @@ void
 ProcessInterrupts(void)
 {}
 
+/* These fixtures never run the normal Startup formation loop. */
+void
+HandleStartupProcInterrupts(void)
+{
+	abort();
+}
+
+uint64
+cluster_reconfig_self_join_deadline_us(void)
+{
+	abort();
+}
+
+bool
+cluster_reconfig_try_startup_formation_v1(
+	uint16 thread pg_attribute_unused(),
+	struct ClusterFormationSnapshotV1 *out pg_attribute_unused(), bool *busy pg_attribute_unused())
+{
+	abort();
+}
+
+uint64
+cluster_storage_quorum_now_us(void)
+{
+	abort();
+}
+
 /* Dependency-light tests do not establish a clean startup. */
+TimestampTz
+cluster_phase3_startup_deadline(void)
+{
+	return 0;
+}
+
 bool
 cluster_qvotec_prior_unclean_death(void)
 {

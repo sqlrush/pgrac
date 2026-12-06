@@ -41,6 +41,9 @@
  */
 #include "postgres.h"
 
+#include "cluster/cluster_pcm_wakeup.h"
+#include "cluster/cluster_storage_quorum.h"
+
 #include "port/pg_bitutils.h" /* pg_number_of_ones (cold-formation bitmap) */
 #include "portability/instr_time.h"
 
@@ -624,7 +627,7 @@ static bool cluster_reconfig_terminal_closed_matches_episode(
 	const ClusterEpochAuthorityValue *head, const ClusterEpochBallotId *ballot,
 	const ClusterReplacementCommitMarkerV3 *marker, const ClusterReplacementEpisode *episode);
 static void cluster_reconfig_release_ready_stage(void);
-static bool cluster_reconfig_lmon_submit_ready_observer_pair(TimestampTz now);
+static bool cluster_reconfig_lmon_submit_ready_observer_pair(uint64 now);
 
 static bool cluster_reconfig_lmon_ready_cache_current(int32 *coordinator_node_id);
 
@@ -714,6 +717,8 @@ cluster_reconfig_shmem_init(void)
 		}
 		/* RF-ROOT P9 verification (cold-formation): bootstrap publication
 		 * seqlock starts even (stable, seq 0) + in-quorum snapshot closed. */
+		for (int i = 0; i < lengthof(ReconfigShmem->observed_alive_cleared); i++)
+			pg_atomic_init_u64(&ReconfigShmem->observed_alive_cleared[i], 0);
 		pg_atomic_init_u64(&ReconfigShmem->observed_bootstrap_seq, 0);
 		pg_atomic_init_u64(&ReconfigShmem->bootstrap_in_quorum, 0);
 
@@ -745,6 +750,7 @@ cluster_reconfig_shmem_init(void)
 		pg_atomic_init_u64(&ReconfigShmem->join_pending_count, 0);
 		pg_atomic_init_u64(&ReconfigShmem->join_apply_count, 0);
 		pg_atomic_init_u64(&ReconfigShmem->join_reject_count, 0);
+		pg_atomic_init_u64(&ReconfigShmem->self_join_deadline_us, 0);
 		pg_atomic_init_u64(&ReconfigShmem->join_timeout_count, 0);
 		pg_atomic_init_u64(&ReconfigShmem->clean_departed_cleared_count, 0);
 		pg_atomic_init_u64(&ReconfigShmem->marker_slow_ack_count, 0);
@@ -841,24 +847,25 @@ cluster_reconfig_capture_formation_locked(int32 origin_node, ClusterFormationSna
 	out->local_epoch = cluster_epoch_get_current();
 }
 
-bool
-cluster_reconfig_capture_formation_snapshot_v1(uint16 origin_thread,
-											   ClusterFormationSnapshotV1 *out)
+static bool
+cluster_reconfig_capture_formation(uint16 origin_thread, ClusterFormationSnapshotV1 *out,
+								   bool *busy)
 {
 	int32 origin_node;
 
+	if (busy != NULL)
+		*busy = false;
 	if (out == NULL || origin_thread == 0 || origin_thread > CLUSTER_MAX_NODES
 		|| ReconfigShmem == NULL)
 		return false;
 	origin_node = (int32)origin_thread - 1;
 	memset(out, 0, sizeof(*out));
-	/* A1: Postmaster drives phase 3 before StartupProcess exists, so it has
-	 * no PGPROC with which LWLockAcquire could queue.  Preserve blocking
-	 * snapshot semantics for ordinary processes; the no-PGPROC caller may
-	 * only take an immediately available shared lock and lets the existing
-	 * phase-3 deadline loop retry contention. */
-	if (MyProc == NULL) {
+	/* Postmaster cannot queue without a PGPROC. The normal Startup reader
+	 * supplies busy so that its original deadline also bounds lock contention. */
+	if (MyProc == NULL || busy != NULL) {
 		if (!LWLockConditionalAcquire(&ReconfigShmem->lock, LW_SHARED)) {
+			if (busy != NULL)
+				*busy = true;
 			return false;
 		}
 	} else
@@ -872,6 +879,27 @@ cluster_reconfig_capture_formation_snapshot_v1(uint16 origin_thread,
 		return false;
 	}
 	return true;
+}
+
+bool
+cluster_reconfig_capture_formation_snapshot_v1(uint16 origin_thread,
+											   ClusterFormationSnapshotV1 *out)
+{
+	return cluster_reconfig_capture_formation(origin_thread, out, NULL);
+}
+
+bool
+cluster_reconfig_try_startup_formation_v1(uint16 origin_thread, ClusterFormationSnapshotV1 *out,
+										  bool *busy)
+{
+	return busy != NULL && cluster_reconfig_capture_formation(origin_thread, out, busy);
+}
+
+/* LMON owns this OS-monotonic deadline. A contended reader cannot take its lock. */
+uint64
+cluster_reconfig_self_join_deadline_us(void)
+{
+	return ReconfigShmem == NULL ? 0 : pg_atomic_read_u64(&ReconfigShmem->self_join_deadline_us);
 }
 
 static void
@@ -1809,14 +1837,24 @@ void
 cluster_reconfig_record_observed_slot(int32 node_id, uint64 incarnation, uint64 generation,
 									  uint64 epoch)
 {
+	bool changed;
+
 	if (ReconfigShmem == NULL || node_id < 0 || node_id >= CLUSTER_MAX_NODES)
 		return;
+	/* The heartbeat generation advances routinely within a session. Only
+	 * a different binding or availability changes a wait predicate. */
+	changed = pg_atomic_read_u64(&ReconfigShmem->observed_incarnation[node_id]) != incarnation
+			  || pg_atomic_read_u64(&ReconfigShmem->observed_epoch[node_id]) != epoch
+			  || (pg_atomic_read_u64(&ReconfigShmem->observed_generation[node_id]) == 0)
+					 != (generation == 0);
 	/* RF-ROOT P6: generation is the publish gate -- write the data fields
 	 * first and the generation LAST so a reader that re-checks the
 	 * generation before/after sees one exact torn-free sample. */
 	pg_atomic_write_u64(&ReconfigShmem->observed_incarnation[node_id], incarnation);
 	pg_atomic_write_u64(&ReconfigShmem->observed_epoch[node_id], epoch);
 	pg_atomic_write_u64(&ReconfigShmem->observed_generation[node_id], generation);
+	if (changed)
+		cluster_pcm_wake_gate_waiters();
 }
 
 uint64
@@ -2280,7 +2318,10 @@ cluster_reconfig_record_observed_fresh_alive(int32 node_id, bool fresh_alive)
 {
 	if (ReconfigShmem == NULL || node_id < 0 || node_id >= CLUSTER_MAX_NODES)
 		return;
-	pg_atomic_write_u64(&ReconfigShmem->observed_fresh_alive[node_id], fresh_alive ? 1 : 0);
+	if ((pg_atomic_read_u64(&ReconfigShmem->observed_fresh_alive[node_id]) != 0) != fresh_alive) {
+		pg_atomic_write_u64(&ReconfigShmem->observed_fresh_alive[node_id], fresh_alive ? 1 : 0);
+		cluster_pcm_wake_gate_waiters();
+	}
 }
 
 bool
@@ -2307,7 +2348,55 @@ cluster_reconfig_bootstrap_publish_begin(void)
 	if (ReconfigShmem != NULL) {
 		pg_atomic_fetch_add_u64(&ReconfigShmem->observed_bootstrap_seq, 1);
 		pg_write_barrier();
+		/* An aborted poll also opens this window, but publishes no slots. */
+		for (int i = 0; i < lengthof(ReconfigShmem->observed_alive_cleared); i++)
+			pg_atomic_write_u64(&ReconfigShmem->observed_alive_cleared[i], 0);
 	}
+}
+
+void
+cluster_reconfig_publish_alive_cleared(const uint64 *cleared)
+{
+	if (ReconfigShmem != NULL)
+		for (int i = 0; i < lengthof(ReconfigShmem->observed_alive_cleared); i++)
+			pg_atomic_write_u64(&ReconfigShmem->observed_alive_cleared[i], cleared[i]);
+}
+
+/* Bracket stop-only observations, including the selected boot and generation. */
+uint64
+cluster_reconfig_stop_observation_sequence(void)
+{
+	uint64 seq;
+
+	pg_read_barrier();
+	seq = ReconfigShmem == NULL ? 0 : pg_atomic_read_u64(&ReconfigShmem->observed_bootstrap_seq);
+	pg_read_barrier();
+	return seq;
+}
+
+/* Bind the all-readable-disks exit proof to its published identity. */
+bool
+cluster_reconfig_observed_exit_matches(int32 node_id, uint64 incarnation, uint64 generation)
+{
+	uint64 seq;
+	bool matches;
+
+	if (ReconfigShmem == NULL || node_id < 0 || node_id >= CLUSTER_MAX_NODES || incarnation == 0
+		|| generation == 0)
+		return false;
+	seq = pg_atomic_read_u64(&ReconfigShmem->observed_bootstrap_seq);
+	if (seq == 0 || (seq & 1) != 0)
+		return false;
+	pg_read_barrier();
+	matches
+		= pg_atomic_read_u64(&ReconfigShmem->observed_incarnation[node_id]) == incarnation
+		  && pg_atomic_read_u64(&ReconfigShmem->observed_generation[node_id]) == generation
+		  && pg_atomic_read_u64(&ReconfigShmem->observed_epoch[node_id]) == CLUSTER_EPOCH_INITIAL
+		  && (pg_atomic_read_u64(&ReconfigShmem->observed_alive_cleared[node_id / 64])
+			  & (UINT64_C(1) << (node_id % 64)))
+				 != 0;
+	pg_read_barrier();
+	return matches && seq == pg_atomic_read_u64(&ReconfigShmem->observed_bootstrap_seq);
 }
 
 void
@@ -3158,12 +3247,11 @@ cluster_reconfig_has_pending_prebump_stage(void)
 
 static bool
 cluster_reconfig_submit_fence_stage(ClusterReconfigFenceStage *stage, ClusterMarkerAsyncKind kind,
-									int32 target_node, TimestampTz now)
+									int32 target_node)
 {
 	if (stage->submitted)
 		return true;
-	if (!cluster_write_fence_submit_marker_async(&stage->async, &stage->marker, kind, target_node,
-												 now))
+	if (!cluster_write_fence_submit_marker_async(&stage->async, &stage->marker, kind, target_node))
 		return false;
 	stage->submitted = true;
 	return true;
@@ -3172,7 +3260,6 @@ cluster_reconfig_submit_fence_stage(ClusterReconfigFenceStage *stage, ClusterMar
 static bool
 cluster_reconfig_poll_failstop_fence_stage(void)
 {
-	TimestampTz now;
 	uint32 result = CLUSTER_FENCE_MARKER_SUBMIT_FAILED;
 	uint64 elapsed_us = 0;
 	ClusterMarkerPollResult pr;
@@ -3180,14 +3267,12 @@ cluster_reconfig_poll_failstop_fence_stage(void)
 	if (!failstop_fence_stage.async.has_staged_event)
 		return false;
 
-	now = GetCurrentTimestamp();
 	if (!cluster_reconfig_submit_fence_stage(&failstop_fence_stage,
 											 CLUSTER_MARKER_KIND_FENCE_FAILSTOP,
-											 failstop_fence_stage.event.coordinator_node_id, now))
+											 failstop_fence_stage.event.coordinator_node_id))
 		return true;
 
-	pr = cluster_write_fence_poll_marker_async(&failstop_fence_stage.async, now, &result,
-											   &elapsed_us);
+	pr = cluster_write_fence_poll_marker_async(&failstop_fence_stage.async, &result, &elapsed_us);
 	if (pr == CLUSTER_MARKER_POLL_PENDING || pr == CLUSTER_MARKER_POLL_IDLE)
 		return true;
 	if (pr == CLUSTER_MARKER_POLL_TIMEOUT) {
@@ -3220,7 +3305,6 @@ static uint64
 cluster_reconfig_poll_node_removed_fence_stage(int32 removed_node_id, uint64 removal_event_id,
 											   uint64 last_incarnation)
 {
-	TimestampTz now;
 	uint32 result = CLUSTER_FENCE_MARKER_SUBMIT_FAILED;
 	uint64 elapsed_us = 0;
 	ClusterMarkerPollResult pr;
@@ -3231,13 +3315,11 @@ cluster_reconfig_poll_node_removed_fence_stage(int32 removed_node_id, uint64 rem
 		|| node_removed_fence_stage.removal_event_id != removal_event_id)
 		return 0;
 
-	now = GetCurrentTimestamp();
-	if (!cluster_reconfig_submit_fence_stage(&node_removed_fence_stage,
-											 CLUSTER_MARKER_KIND_FENCE_NODE_REMOVED,
-											 removed_node_id, now))
+	if (!cluster_reconfig_submit_fence_stage(
+			&node_removed_fence_stage, CLUSTER_MARKER_KIND_FENCE_NODE_REMOVED, removed_node_id))
 		return 0;
 
-	pr = cluster_write_fence_poll_marker_async(&node_removed_fence_stage.async, now, &result,
+	pr = cluster_write_fence_poll_marker_async(&node_removed_fence_stage.async, &result,
 											   &elapsed_us);
 	if (pr == CLUSTER_MARKER_POLL_PENDING || pr == CLUSTER_MARKER_POLL_IDLE)
 		return 0;
@@ -3296,7 +3378,7 @@ cluster_reconfig_release_join_prepare_stage(void)
  * every deadline period — the P1-1 bump storm.) */
 
 static bool
-cluster_reconfig_submit_join_prepare_current(TimestampTz now)
+cluster_reconfig_submit_join_prepare_current(uint64 now)
 {
 	ClusterJoinCommitMarker m;
 	int i;
@@ -3353,7 +3435,7 @@ cluster_reconfig_node_removed_fence_stage_pending(void)
 static bool
 cluster_reconfig_poll_join_prepare_stage(void)
 {
-	TimestampTz now;
+	uint64 now;
 	uint32 result = CLUSTER_JOIN_MARKER_SUBMIT_FAILED;
 	uint64 elapsed_us = 0;
 	ClusterMarkerPollResult pr;
@@ -3362,7 +3444,7 @@ cluster_reconfig_poll_join_prepare_stage(void)
 	if (!join_prepare_stage.async.has_staged_event)
 		return false;
 
-	now = GetCurrentTimestamp();
+	now = cluster_storage_quorum_now_us();
 	if (!join_prepare_stage.submitted) {
 		(void)cluster_reconfig_submit_join_prepare_current(now);
 		return true;
@@ -3596,7 +3678,7 @@ cluster_reconfig_publish_prepared_join_commit(void)
 }
 
 static bool
-cluster_reconfig_poll_join_fence_stage(TimestampTz now)
+cluster_reconfig_poll_join_fence_stage(void)
 {
 	uint32 result = CLUSTER_FENCE_MARKER_SUBMIT_FAILED;
 	uint64 elapsed_us = 0;
@@ -3607,13 +3689,13 @@ cluster_reconfig_poll_join_fence_stage(TimestampTz now)
 
 		fence_submit_ok = cluster_write_fence_submit_marker_async(
 			&join_commit_stage.fence_async, &join_commit_stage.fence_marker,
-			CLUSTER_MARKER_KIND_JOIN_COMMITTED, join_commit_stage.node_id, now);
+			CLUSTER_MARKER_KIND_JOIN_COMMITTED, join_commit_stage.node_id);
 		if (!fence_submit_ok)
 			return true;
 		return true;
 	}
 
-	pr = cluster_write_fence_poll_marker_async(&join_commit_stage.fence_async, now, &result,
+	pr = cluster_write_fence_poll_marker_async(&join_commit_stage.fence_async, &result,
 											   &elapsed_us);
 	if (pr == CLUSTER_MARKER_POLL_PENDING || pr == CLUSTER_MARKER_POLL_IDLE)
 		return true;
@@ -3645,7 +3727,7 @@ cluster_reconfig_poll_join_fence_stage(TimestampTz now)
 static bool
 cluster_reconfig_poll_join_commit_stage(void)
 {
-	TimestampTz now;
+	uint64 now;
 	uint32 result = CLUSTER_JOIN_MARKER_SUBMIT_FAILED;
 	uint64 elapsed_us = 0;
 	uint64 admitted_incarnation = 0;
@@ -3655,9 +3737,9 @@ cluster_reconfig_poll_join_commit_stage(void)
 	if (!join_commit_stage.async.has_staged_event)
 		return false;
 
-	now = GetCurrentTimestamp();
+	now = cluster_storage_quorum_now_us();
 	if (join_commit_stage.fence_ready)
-		return cluster_reconfig_poll_join_fence_stage(now);
+		return cluster_reconfig_poll_join_fence_stage();
 	if (!join_commit_stage.submitted) {
 		if (!cluster_reconfig_submit_join_marker_async(
 				&join_commit_stage.async, join_commit_stage.node_id, &join_commit_stage.marker,
@@ -3715,7 +3797,7 @@ cluster_reconfig_poll_join_commit_stage(void)
 	}
 
 	if (cluster_write_fence_enforcement == CLUSTER_WRITE_FENCE_ENFORCE_ON)
-		return cluster_reconfig_poll_join_fence_stage(now);
+		return cluster_reconfig_poll_join_fence_stage();
 	if (!cluster_reconfig_publish_prepared_join_commit())
 		pg_atomic_fetch_add_u64(&ReconfigShmem->join_reject_count, 1);
 	cluster_reconfig_release_join_commit_stage();
@@ -4360,7 +4442,7 @@ cluster_reconfig_lmon_replacement_ready_tick(void)
 		return;
 	if (replacement_ready_stage.phase == CLUSTER_REPLACEMENT_READY_STAGE_IDLE) {
 		cluster_marker_async_init(&replacement_ready_stage.marker_async);
-		(void)cluster_reconfig_lmon_submit_ready_observer_pair(GetCurrentTimestamp());
+		(void)cluster_reconfig_lmon_submit_ready_observer_pair(cluster_storage_quorum_now_us());
 		return;
 	}
 	if (replacement_ready_stage.phase == CLUSTER_REPLACEMENT_READY_STAGE_DRAIN_AUTHORITY) {
@@ -4375,8 +4457,8 @@ cluster_reconfig_lmon_replacement_ready_tick(void)
 	if (replacement_ready_stage.phase == CLUSTER_REPLACEMENT_READY_STAGE_WAIT_PAIR) {
 		if (!replacement_ready_stage.marker_completed) {
 			marker_poll = cluster_reconfig_poll_join_marker_async(
-				&replacement_ready_stage.marker_async, GetCurrentTimestamp(), &marker_result,
-				&elapsed_us);
+				&replacement_ready_stage.marker_async, cluster_storage_quorum_now_us(),
+				&marker_result, &elapsed_us);
 			if (marker_poll == CLUSTER_MARKER_POLL_PENDING
 				|| marker_poll == CLUSTER_MARKER_POLL_IDLE)
 				return;
@@ -4699,7 +4781,7 @@ cluster_reconfig_lmon_replacement_admit_tick(void)
 	ClusterMarkerPollResult marker_poll;
 	uint32 marker_result = CLUSTER_JOIN_MARKER_SUBMIT_FAILED;
 	uint64 elapsed_us = 0;
-	TimestampTz now;
+	uint64 now;
 
 	switch (replacement_admit_stage.phase) {
 	case CLUSTER_REPLACEMENT_ADMIT_IDLE:
@@ -4754,7 +4836,7 @@ cluster_reconfig_lmon_replacement_admit_tick(void)
 			return;
 		}
 	}
-		now = GetCurrentTimestamp();
+		now = cluster_storage_quorum_now_us();
 		if (cluster_reconfig_submit_replacement_marker_v3_async(
 				&replacement_admit_stage.marker_async,
 				replacement_admit_stage.admitted_marker.target_node_id,
@@ -4763,7 +4845,7 @@ cluster_reconfig_lmon_replacement_admit_tick(void)
 		return;
 
 	case CLUSTER_REPLACEMENT_ADMIT_MARKER_WAIT:
-		now = GetCurrentTimestamp();
+		now = cluster_storage_quorum_now_us();
 		marker_poll = cluster_reconfig_poll_join_marker_async(&replacement_admit_stage.marker_async,
 															  now, &marker_result, &elapsed_us);
 		if (marker_poll == CLUSTER_MARKER_POLL_PENDING || marker_poll == CLUSTER_MARKER_POLL_IDLE)
@@ -4839,7 +4921,7 @@ cluster_reconfig_publish_replacement_member_closed(
 	cluster_membership_set_state(cluster_node_id, CLUSTER_MEMBER_MEMBER);
 	ReconfigShmem->self_join_admitted = 0;
 	ReconfigShmem->self_join_failed = 0;
-	ReconfigShmem->self_join_deadline_us = 0;
+	pg_atomic_write_u64(&ReconfigShmem->self_join_deadline_us, 0);
 	LWLockRelease(&ReconfigShmem->lock);
 	return true;
 }
@@ -4934,7 +5016,7 @@ cluster_reconfig_qvotec_observe_replacement_admitted(const int *fds, int n_disks
 	cluster_membership_record_admitted(cluster_node_id, admitted.fresh_incarnation);
 	ReconfigShmem->self_join_admitted = 0;
 	ReconfigShmem->self_join_failed = 0;
-	ReconfigShmem->self_join_deadline_us = 0;
+	pg_atomic_write_u64(&ReconfigShmem->self_join_deadline_us, 0);
 	published = true;
 
 out:
@@ -4963,7 +5045,7 @@ cluster_reconfig_open_replacement_admission(const ClusterReplacementEpisode *exp
 
 	cluster_write_fence_authority_cache_invalidate();
 	ReconfigShmem->self_join_admitted = 1;
-	ReconfigShmem->self_join_deadline_us = 0;
+	pg_atomic_write_u64(&ReconfigShmem->self_join_deadline_us, 0);
 	LWLockRelease(&ReconfigShmem->lock);
 	return true;
 }
@@ -5106,7 +5188,7 @@ cluster_reconfig_note_self_admitted(uint64 admitted_epoch, const ClusterFenceMar
 	cluster_membership_set_state(cluster_node_id, CLUSTER_MEMBER_MEMBER);
 	ReconfigShmem->self_join_admitted = 1;
 	ReconfigShmem->self_join_failed = 0;
-	ReconfigShmem->self_join_deadline_us = 0;
+	pg_atomic_write_u64(&ReconfigShmem->self_join_deadline_us, 0);
 	LWLockRelease(&ReconfigShmem->lock);
 }
 
@@ -5363,7 +5445,7 @@ cluster_reconfig_pre_publish_handoff_locked_current(uint64 expected_self_incarna
 
 	membership = cluster_membership_get_state(cluster_node_id);
 	return ReconfigShmem->self_join_admitted == 0 && ReconfigShmem->self_join_failed == 0
-		   && ReconfigShmem->self_join_deadline_us == 0
+		   && cluster_reconfig_self_join_deadline_us() == 0
 		   && cluster_replacement_episode_is_empty(&ReconfigShmem->replacement_episode)
 		   && !clean_departed_test_bit_locked(ReconfigShmem->removed_bitmap, cluster_node_id)
 		   && cluster_membership_get_last_admitted_incarnation(cluster_node_id)
@@ -5651,7 +5733,7 @@ cluster_reconfig_joiner_self_tick(void)
 	bool managed_join_readonly_pivot;
 	bool replacement_admitted;
 	bool in_quorum;
-	uint64 now_us;
+	uint64 now_us, join_deadline_us;
 
 	if (ReconfigShmem == NULL || (!cluster_online_join && !offpath_fast_rejoin_active_local))
 		return;
@@ -5685,7 +5767,9 @@ cluster_reconfig_joiner_self_tick(void)
 	if (replacement_admitted)
 		return;
 
-	now_us = (uint64)GetCurrentTimestamp();
+	now_us = cluster_storage_quorum_now_us();
+	if (now_us == 0)
+		return;
 	in_quorum = cluster_qvotec_in_quorum();
 	clean_leave_active = cluster_clean_leave_in_progress();
 	/* The managed bridge is not inferred from OFF+JOINING.  It is the exact
@@ -5764,7 +5848,7 @@ cluster_reconfig_joiner_self_tick(void)
 				cluster_write_fence_authority_cache_invalidate();
 				ReconfigShmem->self_join_admitted = 0;
 				ReconfigShmem->self_join_failed = 0;
-				ReconfigShmem->self_join_deadline_us = 0;
+				pg_atomic_write_u64(&ReconfigShmem->self_join_deadline_us, 0);
 				cluster_membership_set_state(cluster_node_id, CLUSTER_MEMBER_JOINING);
 				LWLockRelease(&ReconfigShmem->lock);
 			}
@@ -5824,7 +5908,7 @@ cluster_reconfig_joiner_self_tick(void)
 				LWLockAcquire(&ReconfigShmem->lock, LW_EXCLUSIVE);
 				ReconfigShmem->self_join_admitted = 0;
 				ReconfigShmem->self_join_failed = 0;
-				ReconfigShmem->self_join_deadline_us = 0;
+				pg_atomic_write_u64(&ReconfigShmem->self_join_deadline_us, 0);
 				if (sv != CLUSTER_XID_STRIPE_JOIN_HOLD
 					|| !cluster_reconfig_publish_self_current_floor_locked(cluster_node_id,
 																		   control_incarnation)) {
@@ -5845,13 +5929,13 @@ cluster_reconfig_joiner_self_tick(void)
 				cluster_write_fence_authority_cache_invalidate();
 				ReconfigShmem->self_join_admitted = 0;
 				ReconfigShmem->self_join_failed = 0;
-				ReconfigShmem->self_join_deadline_us = 0;
+				pg_atomic_write_u64(&ReconfigShmem->self_join_deadline_us, 0);
 				cluster_membership_set_state(cluster_node_id, CLUSTER_MEMBER_JOINING);
 				LWLockRelease(&ReconfigShmem->lock);
 				return;
 			}
 			ReconfigShmem->self_join_failed = 0;
-			ReconfigShmem->self_join_deadline_us = 0;
+			pg_atomic_write_u64(&ReconfigShmem->self_join_deadline_us, 0);
 			/* MEMBER is already visible with an equal floor.  Only now may the
 			 * write gate and process-local decision latch open. */
 			ReconfigShmem->self_join_admitted = 1;
@@ -5940,7 +6024,7 @@ cluster_reconfig_joiner_self_tick(void)
 			if (!ReconfigShmem->self_join_admitted && !ReconfigShmem->self_join_failed) {
 				cluster_write_fence_authority_cache_invalidate();
 				ReconfigShmem->self_join_failed = 1;
-				ReconfigShmem->self_join_deadline_us = 0;
+				pg_atomic_write_u64(&ReconfigShmem->self_join_deadline_us, 0);
 				cluster_membership_set_state(cluster_node_id, CLUSTER_MEMBER_REJECTED);
 			}
 			LWLockRelease(&ReconfigShmem->lock);
@@ -5956,9 +6040,9 @@ cluster_reconfig_joiner_self_tick(void)
 		if (progress == STRIPE_JOIN_CLAIM_OWNED || progress == STRIPE_JOIN_PROCEED) {
 			LWLockAcquire(&ReconfigShmem->lock, LW_EXCLUSIVE);
 			if (!ReconfigShmem->self_join_admitted && !ReconfigShmem->self_join_failed
-				&& ReconfigShmem->self_join_deadline_us == 0)
-				ReconfigShmem->self_join_deadline_us
-					= now_us + (uint64)cluster_join_convergence_timeout_ms * 1000ULL;
+				&& cluster_reconfig_self_join_deadline_us() == 0)
+				pg_atomic_write_u64(&ReconfigShmem->self_join_deadline_us,
+									now_us + (uint64)cluster_join_convergence_timeout_ms * 1000ULL);
 			LWLockRelease(&ReconfigShmem->lock);
 		}
 	}
@@ -5966,9 +6050,9 @@ cluster_reconfig_joiner_self_tick(void)
 	/* Gate decided.  If closed + not yet admitted, fail closed on timeout (53R61);
 	 * note_self_admitted opens the gate directly when self's COMMITTED marker is
 	 * observed. */
+	join_deadline_us = cluster_reconfig_self_join_deadline_us();
 	if (!ReconfigShmem->self_join_admitted && !ReconfigShmem->self_join_failed
-		&& ReconfigShmem->self_join_deadline_us != 0
-		&& now_us >= ReconfigShmem->self_join_deadline_us) {
+		&& join_deadline_us != 0 && now_us >= join_deadline_us) {
 		LWLockAcquire(&ReconfigShmem->lock, LW_EXCLUSIVE);
 		cluster_write_fence_authority_cache_invalidate();
 		ReconfigShmem->self_join_failed = 1;
@@ -6054,7 +6138,7 @@ cold_formation_survivor_verdict(void)
 	}
 }
 
-void
+static void
 cluster_reconfig_offpath_rejoin_tick(void)
 {
 	static bool offpath_decided_local = false;
@@ -6417,12 +6501,17 @@ cluster_reconfig_lmon_tick(void)
 	}
 
 	for (i = 0; i < CLUSTER_MAX_NODES; i++) {
+		ClusterCssdPeerState peer_state;
+
 		if (i == self_id)
 			continue;
 		if (cluster_conf_lookup_node(i) == NULL)
 			continue; /* F11: skip un-declared peer */
 
-		if (cluster_cssd_get_peer_state(i) == CLUSTER_CSSD_PEER_DEAD) {
+		peer_state = cluster_cssd_get_peer_state(i);
+		if (peer_state == CLUSTER_CSSD_PEER_UNKNOWN)
+			return; /* An incomplete survivor set cannot drive membership. */
+		if (peer_state == CLUSTER_CSSD_PEER_DEAD) {
 			dead_bitmap_set_bit(dead_bitmap, i);
 		}
 	}
@@ -6558,9 +6647,9 @@ cluster_reconfig_lmon_tick(void)
 				 && cluster_reconfig_publish_self_current_floor_locked(self_id,
 																	   self_floor_incarnation)) {
 			/* Exact helper retained MEMBER; ordinary writes remain closed. */
-		} else if ((ReconfigShmem->self_join_admitted && !ReconfigShmem->self_join_failed
-						&& (cluster_online_join
-							/*
+		} else if (((ReconfigShmem->self_join_admitted && !ReconfigShmem->self_join_failed
+					 && (cluster_online_join
+						 /*
 					   * RF-ROOT P6 (crash-rejoin): a durably admitted
 					   * shared-CF fast rejoiner keeps self MEMBER while the
 					   * boot-decided latch is still held.  The admission is
@@ -6575,8 +6664,8 @@ cluster_reconfig_lmon_tick(void)
 					   * membership byte, and the re-declare ingress that
 					   * would lift the latch is exactly what they gate.
 					   */
-							|| offpath_fast_rejoin_active_local
-							|| (self_floor_authority && cluster_grd_offpath_boot_decided()))
+						 || offpath_fast_rejoin_active_local
+						 || (self_floor_authority && cluster_grd_offpath_boot_decided())))
 					/*
 				  * RF-ROOT P9 verification / cold-formation cold-formation
 				  * ruling: after the quorum-majority COMMITTED formation
@@ -7271,9 +7360,8 @@ cluster_reconfig_apply_epoch_bump_as_coordinator(
 		failstop_fence_stage.marker = marker;
 		failstop_fence_stage.node_id = coordinator_node_id;
 		failstop_fence_stage.async.has_staged_event = true;
-		(void)cluster_reconfig_submit_fence_stage(&failstop_fence_stage,
-												  CLUSTER_MARKER_KIND_FENCE_FAILSTOP,
-												  coordinator_node_id, GetCurrentTimestamp());
+		(void)cluster_reconfig_submit_fence_stage(
+			&failstop_fence_stage, CLUSTER_MARKER_KIND_FENCE_FAILSTOP, coordinator_node_id);
 		/* LMON path: the local staged flag now covers the pending window. */
 		cluster_reconfig_set_prebump_sync_active(0);
 		return; /* fail-closed until the staged marker is majority-durable */
@@ -7692,7 +7780,7 @@ cluster_reconfig_release_ready_stage(void)
 }
 
 static bool
-cluster_reconfig_lmon_submit_ready_observer_pair(TimestampTz now)
+cluster_reconfig_lmon_submit_ready_observer_pair(uint64 now)
 {
 	static const uint8 zero_value[CLUSTER_QVOTEC_AUTHORITY_VALUE_BYTES] = { 0 };
 	ClusterReplacementEpisode capability_episode;
@@ -7861,10 +7949,15 @@ cluster_reconfig_r4_membership_observations_current(
 	ClusterR4MembershipSnapshot *candidate, bool freeze_generations,
 	const ClusterSemanticActivationRecord *stop_record, const uint8 *stop_root, int32 terminal_peer)
 {
+	bool has_stop_identity = stop_record != NULL && stop_root != NULL;
+	/* The serving observer also calls the semantic stop matcher. */
+	bool stopping = has_stop_identity && cluster_normal_stop_requested();
+	uint64 seq = stopping ? cluster_reconfig_stop_observation_sequence() : 0;
 	int node;
 
-	if (candidate == NULL || cluster_qvotec_get_status() != CLUSTER_QVOTEC_READY
-		|| !cluster_qvotec_in_quorum() || cluster_epoch_get_current() != candidate->formation_epoch
+	if ((stopping && (seq & 1) != 0) || candidate == NULL
+		|| cluster_qvotec_get_status() != CLUSTER_QVOTEC_READY || !cluster_qvotec_in_quorum()
+		|| cluster_epoch_get_current() != candidate->formation_epoch
 		|| !cluster_storage_quorum_allows_members(candidate->admitted_members_lo,
 												  candidate->admitted_members_hi)
 		|| cluster_qvotec_get_self_incarnation() != candidate->local_self_boot_incarnation)
@@ -7872,6 +7965,8 @@ cluster_reconfig_r4_membership_observations_current(
 	for (node = 0; node < CLUSTER_MAX_NODES; node++) {
 		uint64 generation = 0;
 		uint64 incarnation = 0;
+		uint64 epoch;
+		bool stale;
 		bool admitted = node < 64
 							? (candidate->admitted_members_lo & (UINT64_C(1) << node)) != 0
 							: (candidate->admitted_members_hi & (UINT64_C(1) << (node - 64))) != 0;
@@ -7880,19 +7975,29 @@ cluster_reconfig_r4_membership_observations_current(
 			continue;
 		if (cluster_conf_lookup_node(node) == NULL
 			|| !cluster_reconfig_get_observed_slot(node, &incarnation, &generation)
-			|| generation == 0 || incarnation != candidate->admitted_incarnation[node]
-			|| (node != terminal_peer && !cluster_reconfig_get_observed_fresh_alive(node)
-				&& (stop_record == NULL || stop_root == NULL || node == cluster_node_id
-					|| !cluster_normal_stop_peer_receipt_tail(stop_record, stop_root, node,
-															  incarnation)))
-			|| cluster_reconfig_get_observed_epoch(node) != candidate->formation_epoch)
+			|| generation == 0 || incarnation != candidate->admitted_incarnation[node])
 			return false;
+		/* Normal membership still needs a current heartbeat and epoch.
+		 * RELEASE receipts cover a stopped peer's liveness. Only a complete
+		 * same-boot exit can also account for its INITIAL epoch. */
+		stale = node != terminal_peer && !cluster_reconfig_get_observed_fresh_alive(node);
+		epoch = cluster_reconfig_get_observed_epoch(node);
+		if (stale || epoch != candidate->formation_epoch) {
+			if (!has_stop_identity || node == cluster_node_id
+				|| !cluster_normal_stop_peer_receipt_tail(stop_record, stop_root, node,
+														  incarnation))
+				return false;
+			if (epoch != candidate->formation_epoch
+				&& (!stopping || epoch != CLUSTER_EPOCH_INITIAL
+					|| !cluster_reconfig_observed_exit_matches(node, incarnation, generation)))
+				return false;
+		}
 		if (freeze_generations)
 			candidate->observed_generation[node] = generation;
 		else if (candidate->observed_generation[node] != generation)
 			return false;
 	}
-	return true;
+	return !stopping || seq == cluster_reconfig_stop_observation_sequence();
 }
 
 /* Exact projection of the admitted MEMBER SSOT, also used by initial mount.
@@ -8060,7 +8165,7 @@ cluster_reconfig_release_closed_stage(void)
 }
 
 static bool
-cluster_reconfig_lmon_submit_closed_observer_pair(TimestampTz now)
+cluster_reconfig_lmon_submit_closed_observer_pair(uint64 now)
 {
 	static const uint8 zero_value[CLUSTER_QVOTEC_AUTHORITY_VALUE_BYTES] = { 0 };
 	ClusterReplacementEpisode capability_episode;
@@ -8343,14 +8448,14 @@ cluster_reconfig_lmon_replacement_closed_tick(void)
 	ClusterMarkerPollResult marker_poll;
 	uint32 marker_result = CLUSTER_JOIN_MARKER_SUBMIT_FAILED;
 	uint64 elapsed_us = 0;
-	TimestampTz now;
+	uint64 now;
 
 	if (!cluster_enabled || MyBackendType != B_LMON || !cluster_qvotec_in_quorum()
 		|| cluster_node_id < 0 || cluster_node_id >= CLUSTER_MAX_NODES)
 		return;
 	if (replacement_closed_stage.phase == CLUSTER_REPLACEMENT_CLOSED_STAGE_IDLE) {
 		cluster_marker_async_init(&replacement_closed_stage.marker_async);
-		(void)cluster_reconfig_lmon_submit_closed_observer_pair(GetCurrentTimestamp());
+		(void)cluster_reconfig_lmon_submit_closed_observer_pair(cluster_storage_quorum_now_us());
 		return;
 	}
 	if (replacement_closed_stage.phase == CLUSTER_REPLACEMENT_CLOSED_STAGE_DRAIN_AUTHORITY) {
@@ -8360,7 +8465,7 @@ cluster_reconfig_lmon_replacement_closed_tick(void)
 		return;
 	}
 
-	now = GetCurrentTimestamp();
+	now = cluster_storage_quorum_now_us();
 	if (!replacement_closed_stage.marker_completed) {
 		marker_poll = cluster_reconfig_poll_join_marker_async(
 			&replacement_closed_stage.marker_async, now, &marker_result, &elapsed_us);
@@ -8434,7 +8539,7 @@ cluster_reconfig_submit_join_marker(int32 target_node, const ClusterJoinCommitMa
 bool
 cluster_reconfig_submit_join_marker_async(ClusterMarkerAsync *a, int32 target_node,
 										  const ClusterJoinCommitMarker *m,
-										  ClusterMarkerAsyncKind kind, TimestampTz now)
+										  ClusterMarkerAsyncKind kind, uint64 now)
 {
 	int wait_ms;
 	struct Latch *qlatch;
@@ -8470,7 +8575,7 @@ cluster_reconfig_submit_join_marker_async(ClusterMarkerAsync *a, int32 target_no
 bool
 cluster_reconfig_submit_replacement_marker_v3_async(ClusterMarkerAsync *a, int32 target_node,
 													const ClusterReplacementCommitMarkerV3 *marker,
-													ClusterMarkerAsyncKind kind, TimestampTz now)
+													ClusterMarkerAsyncKind kind, uint64 now)
 {
 	uint8 image[CLUSTER_JCMK_REPLACEMENT_BYTES];
 	int wait_ms;
@@ -8509,7 +8614,7 @@ cluster_reconfig_submit_replacement_marker_v3_async(ClusterMarkerAsync *a, int32
 
 bool
 cluster_reconfig_verify_replacement_committed_closed_async(ClusterMarkerAsync *a, int32 target_node,
-														   TimestampTz now)
+														   uint64 now)
 {
 	int wait_ms;
 	struct Latch *qlatch;
@@ -8541,7 +8646,7 @@ cluster_reconfig_verify_replacement_committed_closed_async(ClusterMarkerAsync *a
 }
 
 ClusterMarkerPollResult
-cluster_reconfig_poll_join_marker_async(ClusterMarkerAsync *a, TimestampTz now, uint32 *out_result,
+cluster_reconfig_poll_join_marker_async(ClusterMarkerAsync *a, uint64 now, uint32 *out_result,
 										uint64 *out_elapsed_us)
 {
 	if (ReconfigShmem == NULL || a == NULL)
@@ -8884,7 +8989,7 @@ static bool
 cluster_reconfig_formation_disk_snapshot_current(void)
 {
 	const ClusterFormationDiskSnapshot *s = &ReconfigShmem->formation_disk_snapshot;
-	uint64 now = (uint64)GetCurrentTimestamp();
+	uint64 now = cluster_storage_quorum_now_us();
 	uint64 lease = (uint64)cluster_quorum_poll_interval_ms * 30 * 1000;
 
 	return cluster_write_fence_enforcement == CLUSTER_WRITE_FENCE_ENFORCE_ON && s->complete
@@ -9407,7 +9512,7 @@ cluster_reconfig_cold_formation_admit(const ClusterFormationCommitMarker *marker
 		memcpy(ReconfigShmem->startup_formation_incarnations, incarnation_by_node,
 			   sizeof(ReconfigShmem->startup_formation_incarnations));
 		ReconfigShmem->self_join_admitted = 0;
-		ReconfigShmem->self_join_deadline_us = 0;
+		pg_atomic_write_u64(&ReconfigShmem->self_join_deadline_us, 0);
 		joiner_gate_decided = false;
 		return; /* native startup, never this marker, earns writer installation */
 	}
@@ -9478,7 +9583,7 @@ cluster_reconfig_cold_formation_admit(const ClusterFormationCommitMarker *marker
 	joiner_gate_decided = true;
 	ReconfigShmem->self_join_admitted = 1;
 	ReconfigShmem->self_join_failed = 0;
-	ReconfigShmem->self_join_deadline_us = 0;
+	pg_atomic_write_u64(&ReconfigShmem->self_join_deadline_us, 0);
 	cold_formation_state.admission_done = true;
 	ereport(LOG, (errmsg("cluster membership: node %d cold formation admitted "
 						 "(generation %llu, %u members) via quorum-majority "
@@ -9575,11 +9680,11 @@ cluster_reconfig_shared_cold_formation_tick_locked(void)
 		if (!cluster_marker_async_is_submitted(&cold_formation_state.initial_fence)) {
 			(void)cluster_write_fence_submit_marker_async(
 				&cold_formation_state.initial_fence, &baseline,
-				CLUSTER_MARKER_KIND_FORMATION_BASELINE, cluster_node_id, GetCurrentTimestamp());
+				CLUSTER_MARKER_KIND_FORMATION_BASELINE, cluster_node_id);
 			return;
 		}
-		if (cluster_write_fence_poll_marker_async(&cold_formation_state.initial_fence,
-												  GetCurrentTimestamp(), &result, NULL)
+		if (cluster_write_fence_poll_marker_async(&cold_formation_state.initial_fence, &result,
+												  NULL)
 				!= CLUSTER_MARKER_POLL_ACKED
 			|| result != CLUSTER_FENCE_MARKER_SUBMIT_ACK)
 			return;
@@ -9845,7 +9950,7 @@ cluster_reconfig_cold_formation_tick(void)
 		ereport(
 			LOG,
 			(errmsg_internal("cluster INITIAL formation consumer diagnostic"),
-			 errdetail("node=%d now_pg_us=%llu snapshot_complete=%u sampled_pg_us=%llu "
+			 errdetail("node=%d now_pg_us=%llu snapshot_complete=%u sampled_mono_us=%llu "
 					   "snapshot_boot=%llu self_boot=%llu max_epoch=%llu max_generation=%llu "
 					   "bootstrap_seq=%llu/%llu known=%016llx/%016llx fresh=%016llx/%016llx "
 					   "observe_ticks=%llu staged=%u fence_acked=%u marker_seq=%llu/%llu "
@@ -10634,6 +10739,24 @@ cluster_reconfig_bootstrap_publish_begin(void)
 {}
 
 void
+cluster_reconfig_publish_alive_cleared(const uint64 *cleared pg_attribute_unused())
+{}
+
+uint64
+cluster_reconfig_stop_observation_sequence(void)
+{
+	return 0;
+}
+
+bool
+cluster_reconfig_observed_exit_matches(int32 node_id pg_attribute_unused(),
+									   uint64 incarnation pg_attribute_unused(),
+									   uint64 generation pg_attribute_unused())
+{
+	return false;
+}
+
+void
 cluster_reconfig_bootstrap_publish_in_quorum(bool in_quorum pg_attribute_unused())
 {}
 
@@ -10659,7 +10782,7 @@ bool
 cluster_reconfig_submit_replacement_marker_v3_async(
 	ClusterMarkerAsync *a pg_attribute_unused(), int32 target_node pg_attribute_unused(),
 	const ClusterReplacementCommitMarkerV3 *marker pg_attribute_unused(),
-	ClusterMarkerAsyncKind kind pg_attribute_unused(), TimestampTz now pg_attribute_unused())
+	ClusterMarkerAsyncKind kind pg_attribute_unused(), uint64 now pg_attribute_unused())
 {
 	return false;
 }
@@ -10667,7 +10790,7 @@ cluster_reconfig_submit_replacement_marker_v3_async(
 bool
 cluster_reconfig_verify_replacement_committed_closed_async(
 	ClusterMarkerAsync *a pg_attribute_unused(), int32 target_node pg_attribute_unused(),
-	TimestampTz now pg_attribute_unused())
+	uint64 now pg_attribute_unused())
 {
 	return false;
 }

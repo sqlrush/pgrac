@@ -35,6 +35,7 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "cluster/cluster_visibility_trace_filter.h"
 
 #include <limits.h>
 #include <sys/stat.h>
@@ -114,6 +115,14 @@ int cluster_recovery_merge_wait_timeout = 10000;
 bool cluster_xnode_profile_enabled = false;
 /* Diagnostic per-storage-UPDATE phase trace; default OFF. */
 bool cluster_update_trace_enabled = false;
+bool cluster_trace_tx_identity = false;
+bool cluster_trace_gcs_capacity = false;
+bool cluster_trace_block_io = false;
+bool cluster_trace_cleanup = false;
+bool cluster_trace_normal_stop = false;
+char *cluster_trace_visibility_relids = NULL;
+bool cluster_trace_visibility_enabled = false;
+ClusterVisibilityTraceFilter cluster_trace_visibility_filter = { 0 };
 /* spec-6.4: ADG physical standby / read-only service knobs. */
 int cluster_dg_role = CLUSTER_DG_ROLE_PRIMARY;
 int cluster_dg_mode = CLUSTER_DG_MODE_ASYNC;
@@ -128,8 +137,8 @@ int cluster_adg_lease_takeover_grace_ms = 5000;
 int cluster_adg_barrier_interval_ms = 1000;
 int cluster_wal_sender_timeout_sec = 60;
 int cluster_wal_receiver_timeout_sec = 60;
-/* spec-6.12c: read-layer-3 resolver terminal memo (default OFF). */
-bool cluster_page_scn_shortcut = false;
+/* spec-6.12c: read-layer-3 resolver terminal memo (default ON). */
+bool cluster_page_scn_shortcut = true;
 /* spec-6.12a: quiescent-block S-cache via X->S downgrade (default OFF). */
 bool cluster_read_scache = false;
 /* spec-6.12e1: GES release-side handoff verify + counters (default OFF). */
@@ -800,10 +809,11 @@ bool cluster_gcs_block_local_cache = true;
 bool cluster_tx_enqueue_wait_enabled = true;
 bool cluster_ic_duty_lazy = true; /* spec-7.2 D1 duty-chain on-demand gating */
 
-/* PGRAC: spec-7.1a D0 -- cross-node write-write chaining (default off).
- * Off keeps the pre-7.1a floor: a TERMINAL remote writer holder fails
- * closed (SQLSTATE 53R9H) instead of chaining to a sound TM_Result. */
-bool cluster_crossnode_write_write = false;
+/* PGRAC: spec-7.1a D0 -- cross-node write-write chaining (default on).
+ * Proven terminal outcomes use the native TM_Result/EPQ continuation.
+ * Explicit off keeps the pre-7.1a 53R9H floor; unprovable outcomes still
+ * fail closed in either mode. */
+bool cluster_crossnode_write_write = true;
 int cluster_gcs_block_dedup_max_entries = 16384; /* spec-7.2a: raised from 1024 */
 /*
  * spec-7.2a test-only: when non-zero, the drop-reply injection only fires for
@@ -1081,6 +1091,24 @@ check_cluster_sinval_ack_mode(int *newval, void **extra, GucSource source)
 		return false;
 	}
 	return true;
+}
+
+static bool
+check_trace_visibility_relids(char **newval, void **extra pg_attribute_unused(),
+							  GucSource source pg_attribute_unused())
+{
+	ClusterVisibilityTraceFilter parsed;
+	return cluster_visibility_trace_parse(*newval, &parsed);
+}
+
+static void
+assign_trace_visibility_relids(const char *newval, void *extra pg_attribute_unused())
+{
+	ClusterVisibilityTraceFilter parsed;
+	if (!cluster_visibility_trace_parse(newval, &parsed))
+		return;
+	cluster_trace_visibility_filter = parsed;
+	cluster_trace_visibility_enabled = parsed.count != 0;
 }
 
 static bool
@@ -1705,6 +1733,41 @@ cluster_init_guc(void)
 		gettext_noop("A full diagnostic capture drops new records, never overwrites."),
 		&cluster_update_trace_enabled, false, PGC_SUSET, 0, NULL, NULL, NULL);
 
+	DefineCustomBoolVariable(
+		"cluster.trace_tx_identity", gettext_noop("Log exact transaction identity observations."),
+		gettext_noop(
+			"Bounded per-process diagnostic capture; unknown identity fields stay unknown."),
+		&cluster_trace_tx_identity, false, PGC_SUSET, 0, NULL, NULL, NULL);
+
+	DefineCustomBoolVariable(
+		"cluster.trace_gcs_capacity",
+		gettext_noop("Observe full GCS requester tables and LMS receipt scans."),
+		gettext_noop(
+			"Requires trace_tx_identity; sends at most eight local UDP captures per process."),
+		&cluster_trace_gcs_capacity, false, PGC_SUSET, 0, NULL, NULL, NULL);
+
+	DefineCustomBoolVariable(
+		"cluster.trace_block_io",
+		gettext_noop("Record block read sources, failed pages and write receipts."), NULL,
+		&cluster_trace_block_io, false, PGC_SUSET, 0, NULL, NULL, NULL);
+
+	DefineCustomBoolVariable(
+		"cluster.trace_cleanup",
+		gettext_noop("Log transaction cleanup and buffer invalidation phases."), NULL,
+		&cluster_trace_cleanup, false, PGC_SUSET, 0, NULL, NULL, NULL);
+	DefineCustomBoolVariable(
+		"cluster.trace_normal_stop",
+		gettext_noop("Log passive producer ACK and retained DROP progress during normal stop."),
+		gettext_noop("Correlate peer-local owner records by formation, origin, batch and locator."),
+		&cluster_trace_normal_stop, false, PGC_SIGHUP, 0, NULL, NULL, NULL);
+
+	DefineCustomStringVariable(
+		"cluster.trace_visibility_relids",
+		gettext_noop("Trace visibility and descriptors for a comma-separated relation OID list."),
+		gettext_noop("An empty list disables diagnostic logging; at most 64 distinct OIDs."),
+		&cluster_trace_visibility_relids, "", PGC_SUSET, 0, check_trace_visibility_relids,
+		assign_trace_visibility_relids, NULL);
+
 	/*
 	 * spec-6.4 ADG role and read-only service knobs.  Defaults keep existing
 	 * primary behavior byte-identical: ADG is off and no standby apply process
@@ -1813,15 +1876,17 @@ cluster_init_guc(void)
 	 * replays them instead of repeating the TT overlay lookup for every
 	 * tuple.  Terminal outcomes are immutable, so the memo never answers
 	 * anything the same transaction's authoritative lookup did not
-	 * already answer.  Default OFF: resolver behaviour byte-identical to
-	 * the 5.59 baseline.  SUSET for measurement-window toggling (same
+	 * already answer.  Default ON: this exact terminal memo is the normal
+	 * read path; explicit OFF remains available for compatibility and
+	 * diagnostic comparisons.  SUSET for measurement-window toggling (same
 	 * rationale as cluster.xnode_profile).
 	 */
 	DefineCustomBoolVariable(
 		"cluster.page_scn_shortcut",
 		gettext_noop("Enable the cross-node visibility resolver terminal-outcome memo."),
-		gettext_noop("Off keeps the per-tuple TT lookup path byte-identical."),
-		&cluster_page_scn_shortcut, false, PGC_SUSET, 0, NULL, NULL, NULL);
+		gettext_noop("Off disables the memo for compatibility or diagnostic comparison; "
+					 "fail-closed checks remain active."),
+		&cluster_page_scn_shortcut, true, PGC_SUSET, 0, NULL, NULL, NULL);
 
 	/*
 	 * cluster.read_scache -- spec-6.12 wave a (read layer 1).  When on, a
@@ -4426,14 +4491,14 @@ cluster_init_guc(void)
 	DefineCustomBoolVariable(
 		"cluster.crossnode_write_write",
 		gettext_noop("Chain a local write past a terminal remote writer."),
-		gettext_noop("When on, a write that conflicts with a remote writer "
+		gettext_noop("When on (default), a write that conflicts with a remote writer "
 					 "that already committed or aborted maps the outcome onto "
 					 "the native TM_Result contract (remote UPDATE -> chase the "
 					 "new version via EvalPlanQual; remote DELETE -> deleted; "
-					 "aborted -> proceed).  Off (default) keeps the fail-closed "
+					 "aborted -> proceed).  Off keeps the fail-closed "
 					 "floor: SQLSTATE 53R9H, retry.  Unprovable outcomes fail "
 					 "closed either way.  spec-7.1a D0.  PGC_SUSET."),
-		&cluster_crossnode_write_write, false, PGC_SUSET, 0, NULL, NULL, NULL);
+		&cluster_crossnode_write_write, true, PGC_SUSET, 0, NULL, NULL, NULL);
 	DefineCustomIntVariable(
 		"cluster.gcs_block_retransmit_initial_backoff_ms",
 		gettext_noop("Initial backoff before retry 1 (subsequent retries double)."),

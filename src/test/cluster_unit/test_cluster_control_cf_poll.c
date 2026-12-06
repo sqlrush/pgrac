@@ -269,6 +269,7 @@ UT_TEST(cf_owner_poll_retains_grant_when_s5_observation_is_pending)
 	memset(&owner.request.holder, 0, sizeof(owner.request.holder));
 	owner.request.control_owner_id = 0;
 	MyProcPid = 7001;
+	cluster_lock_owner_register_exit_hook();
 	MyBackendType = B_LMON;
 	pending_s5_grant = &owner.request.hw_grant;
 	UT_ASSERT_EQ(cluster_lock_owner_acquire_poll(&owner), CLUSTER_LOCK_ACQUIRE_PENDING);

@@ -34,6 +34,7 @@
 #include "access/clog.h" /* GCS-race round-3b P0-2: inline native-prehistory status */
 #include "access/htup_details.h"
 #include "access/transam.h"
+#include "access/xact.h"
 #include "access/xlog.h"
 #include "storage/bufmgr.h"
 #include "storage/bufpage.h"
@@ -42,6 +43,7 @@
 #include "utils/snapmgr.h"
 #include "utils/wait_event.h" /* spec-6.14 D10b ClusterCatalogVisResolve */
 
+#include "cluster/cluster_catalog_trace.h"
 #include "cluster/cluster_catalog_stats.h" /* spec-6.14 D10b counters */
 #include "cluster/cluster_cr.h"			   /* spec-6.15 D4: underivable counter */
 #include "cluster/cluster_epoch.h"
@@ -52,11 +54,12 @@
 #include "cluster/cluster_remote_xact.h"		/* spec-4.5a G6: wrap-checked authority */
 #include "cluster/cluster_runtime_visibility.h" /* spec-6.12i CP3: active-runtime resolve */
 #include "cluster/cluster_subtrans.h"			/* SUBCOMMITTED parent follow */
-#include "cluster/cluster_tt_durable.h"			/* spec-4.8 D2 remote_active_failclosed counter */
-#include "cluster/cluster_tt_status.h"			/* lookup_exact / Key / Result */
-#include "cluster/cluster_touched_peers.h"		/* spec-5.14 D2 class 4 */
-#include "cluster/cluster_undo_horizon.h"		/* Fresh admission for historical proof reuse. */
-#include "cluster/cluster_tx_resolve.h"			/* exact DATA->canonical TT fallback */
+#include "cluster/cluster_tt_local.h"
+#include "cluster/cluster_tt_durable.h"	   /* spec-4.8 D2 remote_active_failclosed counter */
+#include "cluster/cluster_tt_status.h"	   /* lookup_exact / Key / Result */
+#include "cluster/cluster_touched_peers.h" /* spec-5.14 D2 class 4 */
+#include "cluster/cluster_undo_horizon.h"  /* Fresh admission for historical proof reuse. */
+#include "cluster/cluster_tx_resolve.h"	   /* exact DATA->canonical TT fallback */
 #include "cluster/cluster_visibility_resolve.h"
 #include "cluster/cluster_wal_state.h"	   /* CLUSTER_WAL_STATE_SLOT_COUNT */
 #include "cluster/cluster_xid_authority.h" /* GCS-race round-2 RC-E: native-prehistory gate */
@@ -76,6 +79,31 @@
 static int8 vis_origin_materialized_cache[CLUSTER_WAL_STATE_SLOT_COUNT]; /* 0 ? / 1 / -1 */
 static bool vis_freshref_first_unproven_logged = false;
 static bool vis_scratch_history_first_unproven_logged = false;
+static LocalTransactionId vis_memo_trace_lxid = InvalidLocalTransactionId;
+static uint32 vis_memo_trace_count = 0;
+
+static inline void
+vis_maybe_trace_memo_decision(const char *branch, const char *action, uint16 origin_node_id,
+							  uint32 cluster_epoch, TransactionId raw_xid, uint8 status, SCN scn)
+{
+	LocalTransactionId lxid;
+
+	if (likely(!cluster_trace_tx_identity))
+		return;
+	lxid = MyProc != NULL ? MyProc->lxid : InvalidLocalTransactionId;
+	if (vis_memo_trace_lxid != lxid) {
+		vis_memo_trace_lxid = lxid;
+		vis_memo_trace_count = 0;
+	}
+	if (vis_memo_trace_count < 16) {
+		vis_memo_trace_count++;
+		elog(LOG,
+			 "PGRAC rtvis memo decision: node=%d branch=%s action=%s origin=%u epoch=%u xid=%u "
+			 "status=%u commit_scn=" UINT64_FORMAT,
+			 cluster_node_id, branch, action, (unsigned)origin_node_id, cluster_epoch, raw_xid,
+			 (unsigned)status, (uint64)scn);
+	}
+}
 
 /* Round-3b RISK-1: the pure prehistory status mapper mirrors the CLOG
  * alphabet without dragging clog.h into the standalone unit layer; pin the
@@ -429,12 +457,19 @@ resolve_live_overlay_miss_via_origin(TransactionId raw_xid, const ClusterUndoTTS
 		out->status = CLUSTER_TT_STATUS_COMMITTED;
 		out->commit_scn = scn;
 		out->commit_scn_is_bound = is_bound;
-		if (!is_bound)
+		if (!is_bound && SCN_VALID(scn)) {
 			cluster_vis_memo_install(key, (uint8)CLUSTER_TT_STATUS_COMMITTED, scn);
+			if (cluster_xid_origin_slot(raw_xid) == (int32)ref->origin_node_id)
+				cluster_vis_memo_install_by_xid(ref->origin_node_id, ref->cluster_epoch, raw_xid,
+												(uint8)CLUSTER_TT_STATUS_COMMITTED, scn);
+		}
 	} else {
 		out->status = CLUSTER_TT_STATUS_ABORTED;
 		out->commit_scn = InvalidScn;
 		cluster_vis_memo_install(key, (uint8)CLUSTER_TT_STATUS_ABORTED, InvalidScn);
+		if (cluster_xid_origin_slot(raw_xid) == (int32)ref->origin_node_id)
+			cluster_vis_memo_install_by_xid(ref->origin_node_id, ref->cluster_epoch, raw_xid,
+											(uint8)CLUSTER_TT_STATUS_ABORTED, InvalidScn);
 	}
 }
 
@@ -938,9 +973,38 @@ classify_ref_guts(TransactionId raw_xid, const ClusterUndoTTSlotRef *ref, XLogRe
 				return;
 			}
 			if (derived_origin >= 0) {
+				uint64 cur_epoch = cluster_epoch_get_current();
+				uint8 memo_status = 0;
+				SCN memo_scn = InvalidScn;
 				bool committed = false;
 				SCN scn = InvalidScn;
 				bool is_bound = false;
+
+				/*
+				 * Reuse an exact terminal outcome already proven in this
+				 * transaction and membership epoch for (derived_origin, epoch,
+				 * raw_xid).  Enforce the same read-admission gate as a miss.
+				 */
+				if (cur_epoch != 0 && cur_epoch <= UINT32_MAX
+					&& cluster_vis_memo_probe_by_xid((uint16)derived_origin, (uint32)cur_epoch,
+													 raw_xid, &memo_status, &memo_scn)) {
+					if (cluster_undo_horizon_read_admission_enforce(read_scn)) {
+						out->evidence = CLUSTER_VIS_EVIDENCE_REMOTE;
+						out->status = memo_status;
+						out->commit_scn
+							= (memo_status == CLUSTER_TT_STATUS_COMMITTED) ? memo_scn : InvalidScn;
+						out->commit_scn_is_bound = false;
+						vis_maybe_trace_memo_decision("recycled", "hit", (uint16)derived_origin,
+													  (uint32)cur_epoch, raw_xid, memo_status,
+													  out->commit_scn);
+						cluster_vis_evidence_note(CLUSTER_VIS_METRIC_ORIGIN_TERMINAL);
+						return;
+					}
+					cluster_tt_recovery_count_remote_active_failclosed();
+					out->evidence = CLUSTER_VIS_EVIDENCE_STALE_OR_AMBIGUOUS;
+					cluster_vis_bump_vis_variant_unknown_failclosed_count();
+					return;
+				}
 
 				cluster_vis_evidence_note(CLUSTER_VIS_METRIC_ORIGIN_ASK);
 				if (cluster_runtime_visibility_try_resolve_remote(
@@ -952,6 +1016,24 @@ classify_ref_guts(TransactionId raw_xid, const ClusterUndoTTSlotRef *ref, XLogRe
 						= committed ? CLUSTER_TT_STATUS_COMMITTED : CLUSTER_TT_STATUS_ABORTED;
 					out->commit_scn = committed ? scn : InvalidScn;
 					out->commit_scn_is_bound = committed ? is_bound : false;
+					/*
+					 * Only exact terminal verdicts (origin CLOG-confirmed
+					 * COMMITTED with exact commit SCN, or ABORTED) enter the
+					 * memo; bound-only horizon commits remain uncached.
+					 */
+					if (cur_epoch != 0 && cur_epoch <= UINT32_MAX
+						&& cluster_epoch_get_current() == cur_epoch
+						&& (!committed || (!is_bound && SCN_VALID(scn)))) {
+						uint8 install_status = committed ? (uint8)CLUSTER_TT_STATUS_COMMITTED
+														 : (uint8)CLUSTER_TT_STATUS_ABORTED;
+						SCN install_scn = committed ? scn : InvalidScn;
+
+						cluster_vis_memo_install_by_xid((uint16)derived_origin, (uint32)cur_epoch,
+														raw_xid, install_status, install_scn);
+						vis_maybe_trace_memo_decision("recycled", "install", (uint16)derived_origin,
+													  (uint32)cur_epoch, raw_xid, install_status,
+													  install_scn);
+					}
 					cluster_vis_evidence_note(CLUSTER_VIS_METRIC_ORIGIN_TERMINAL);
 					return;
 				}
@@ -1018,11 +1100,38 @@ classify_ref_guts(TransactionId raw_xid, const ClusterUndoTTSlotRef *ref, XLogRe
 			 * internally (cluster_runtime_visibility.c:424/427/444/446/449), so
 			 * the dedicated fresh-ref counter is the ONLY extra bump here -- an
 			 * explicit rtvis_resolve_note here would double-count. */
+			uint64 cur_epoch = cluster_epoch_get_current();
+			bool by_xid_eligible = derived == (int32)ref->origin_node_id && cur_epoch != 0
+								   && cur_epoch <= UINT32_MAX
+								   && ref->cluster_epoch == (uint32)cur_epoch;
+			uint8 memo_status = 0;
+			SCN memo_scn = InvalidScn;
 			bool freshref_pair = cluster_vis_freshref_c1b_pair_request_eligible(
 				raw_xid, ref->local_xid, ref->has_cached_status, ref->cached_commit_scn,
-				ref->cluster_epoch, cluster_epoch_get_current(), (int32)ref->origin_node_id,
-				cluster_node_id, (uint32)ref->undo_segment_id, (uint32)ref->tt_slot_id);
+				ref->cluster_epoch, cur_epoch, (int32)ref->origin_node_id, cluster_node_id,
+				(uint32)ref->undo_segment_id, (uint32)ref->tt_slot_id);
 			ClusterUndoVerdictResult v;
+
+			/* Probe by-xid exact terminal memo before issuing a fresh-ref wire
+			 * verdict so an xid already resolved on a recycled or sibling slot
+			 * in this transaction reuses its exact immutable terminal verdict. */
+			if (by_xid_eligible
+				&& cluster_vis_memo_probe_by_xid(ref->origin_node_id, ref->cluster_epoch, raw_xid,
+												 &memo_status, &memo_scn)) {
+				if (cluster_undo_horizon_read_admission_enforce(read_scn)) {
+					out->evidence = CLUSTER_VIS_EVIDENCE_REMOTE;
+					out->status = memo_status;
+					out->commit_scn
+						= (memo_status == CLUSTER_TT_STATUS_COMMITTED) ? memo_scn : InvalidScn;
+					out->commit_scn_is_bound = false;
+					vis_maybe_trace_memo_decision("freshref", "hit", ref->origin_node_id,
+												  ref->cluster_epoch, raw_xid, memo_status,
+												  out->commit_scn);
+					cluster_vis_evidence_note(CLUSTER_VIS_METRIC_ORIGIN_TERMINAL);
+					cluster_vis_freshref_verdict_note_resolved();
+					return;
+				}
+			}
 
 			if (freshref_pair && vis_snapshot_bound_probe(ref, read_scn, out)) {
 				cluster_vis_freshref_verdict_note_resolved();
@@ -1050,6 +1159,11 @@ classify_ref_guts(TransactionId raw_xid, const ClusterUndoTTSlotRef *ref, XLogRe
 				if ((v.kind == CLUSTER_UNDO_VERDICT_COMMITTED_EXACT && SCN_VALID(v.commit_scn))
 					|| v.kind == CLUSTER_UNDO_VERDICT_ABORTED) {
 					ClusterTTStatusKey memo_key;
+					uint8 install_status = v.kind == CLUSTER_UNDO_VERDICT_COMMITTED_EXACT
+											   ? (uint8)CLUSTER_TT_STATUS_COMMITTED
+											   : (uint8)CLUSTER_TT_STATUS_ABORTED;
+					SCN install_scn = v.kind == CLUSTER_UNDO_VERDICT_COMMITTED_EXACT ? v.commit_scn
+																					 : InvalidScn;
 
 					memset(&memo_key, 0, sizeof(memo_key));
 					memo_key.origin_node_id = ref->origin_node_id;
@@ -1057,12 +1171,14 @@ classify_ref_guts(TransactionId raw_xid, const ClusterUndoTTSlotRef *ref, XLogRe
 					memo_key.tt_slot_id = ref->tt_slot_id;
 					memo_key.cluster_epoch = ref->cluster_epoch;
 					memo_key.local_xid = raw_xid;
-					cluster_vis_memo_install(
-						&memo_key,
-						v.kind == CLUSTER_UNDO_VERDICT_COMMITTED_EXACT
-							? (uint8)CLUSTER_TT_STATUS_COMMITTED
-							: (uint8)CLUSTER_TT_STATUS_ABORTED,
-						v.kind == CLUSTER_UNDO_VERDICT_COMMITTED_EXACT ? v.commit_scn : InvalidScn);
+					cluster_vis_memo_install(&memo_key, install_status, install_scn);
+					if (by_xid_eligible && cluster_epoch_get_current() == cur_epoch) {
+						cluster_vis_memo_install_by_xid(ref->origin_node_id, ref->cluster_epoch,
+														raw_xid, install_status, install_scn);
+						vis_maybe_trace_memo_decision("freshref", "install", ref->origin_node_id,
+													  ref->cluster_epoch, raw_xid, install_status,
+													  install_scn);
+					}
 				}
 				if (freshref_pair && v.kind == CLUSTER_UNDO_VERDICT_COMMITTED_BOUND)
 					vis_snapshot_bound_install(ref, read_scn, v.commit_scn);
@@ -1240,6 +1356,63 @@ cluster_visibility_resolve_from_ref_scn(TransactionId raw_xid, const ClusterUndo
 	classify_ref(raw_xid, ref, anchor_lsn, read_scn, NULL, out);
 }
 
+/* The exact origin service has already validated DATA -> canonical TT,
+ * generation, wrap, incarnation/admission and ACTIVE/native status. Project
+ * SELF only when that result still names our current transaction and this
+ * backend owns its published canonical receipt. The receipt alone is not
+ * authority. Recycled/history, foreign origins and terminal memos never enter. */
+static bool
+vis_scratch_self_proven(const ClusterUndoTTSlotRef *ref, const ClusterTxLocator *locator,
+						const ClusterTxResolution *resolution, uint64 epoch)
+{
+	ClusterCanonicalTxnBinding binding;
+
+	if (cluster_node_id < 0 || cluster_node_id >= CLUSTER_MAX_NODES
+		|| ref->origin_node_id != cluster_node_id || ref->local_xid != locator->xid
+		|| epoch > UINT32_MAX || ref->cluster_epoch != (uint32)epoch
+		|| resolution->authority.origin_epoch != epoch
+		|| !SCN_VALID(resolution->authority.authority_scn)
+		|| uba_origin_node_id(locator->uba) != cluster_node_id
+		|| resolution->outcome != CLUSTER_TX_IN_PROGRESS
+		|| resolution->proof_kind != CLUSTER_TX_PROOF_ORIGIN_DURABLE_TT_CLOG
+		|| !cluster_tx_locator_reply_matches(locator, &resolution->locator_echo)
+		|| !resolution->local_canonical_valid || resolution->local_canonical.xid != locator->xid
+		|| resolution->local_canonical.wrap != resolution->locator_echo.tt_wrap
+		|| !TransactionIdIsCurrentTransactionId(locator->xid)
+		|| !TransactionIdIsCurrentTransactionId(resolution->top_xid)
+		|| !cluster_tt_local_get_published_binding(resolution->top_xid, &binding))
+		return false;
+
+	if (unlikely(cluster_trace_visibility_enabled)) {
+		cluster_catalog_trace_event("scratch.self.binding", "canonical_segment",
+									resolution->local_canonical.segment_id);
+		cluster_catalog_trace_event("scratch.self.binding", "canonical_generation",
+									resolution->local_canonical_generation);
+		cluster_catalog_trace_event("scratch.self.binding", "canonical_offset",
+									resolution->local_canonical.slot_offset);
+		cluster_catalog_trace_event("scratch.self.binding", "canonical_wrap",
+									resolution->local_canonical.wrap);
+		cluster_catalog_trace_event("scratch.self.binding", "published_segment",
+									binding.segment_id);
+		cluster_catalog_trace_event("scratch.self.binding", "published_generation",
+									binding.segment_generation);
+		cluster_catalog_trace_event("scratch.self.binding", "published_offset",
+									binding.slot_offset);
+		cluster_catalog_trace_event("scratch.self.binding", "published_wrap", binding.slot_wrap);
+	}
+
+	return binding.xid == resolution->top_xid && binding.segment_id != 0
+		   && binding.segment_id <= UINT16_MAX && binding.segment_generation != UINT32_MAX
+		   && binding.segment_id == resolution->local_canonical.segment_id
+		   && binding.segment_generation == resolution->local_canonical_generation
+		   && binding.slot_offset == resolution->local_canonical.slot_offset
+		   && binding.slot_offset < TT_SLOTS_PER_SEGMENT && binding.slot_wrap != TT_WRAP_INVALID
+		   && binding.slot_wrap == resolution->locator_echo.tt_wrap
+		   && binding.origin_instance == cluster_node_id + 1
+		   && binding.publish_state == CLUSTER_CANONICAL_TXN_PUBLISHED && binding.reserved16 == 0
+		   && !XLogRecPtrIsInvalid(binding.active_lsn) && cluster_epoch_get_current() == epoch;
+}
+
 void
 cluster_visibility_resolve_scratch_scn(Page page, uint8 slot_index, TransactionId raw_xid,
 									   SCN read_scn, ClusterVisResolve *out)
@@ -1414,6 +1587,7 @@ cluster_visibility_resolve_scratch_scn(Page page, uint8 slot_index, TransactionI
 		VisScratchProofKey before;
 		VisScratchProofKey after;
 		bool eligible = vis_scratch_proof_key(&ref, &locator, slot, read_scn, &before);
+		uint64 self_epoch = cluster_epoch_get_current();
 
 		if (eligible && vis_scratch_proof.valid
 			&& memcmp(&before, &vis_scratch_proof.key, sizeof(before)) == 0) {
@@ -1476,7 +1650,18 @@ cluster_visibility_resolve_scratch_scn(Page page, uint8 slot_index, TransactionI
 				reason = CLUSTER_TX_RESOLVE_AUTHORITY_UNAVAILABLE;
 				outcome = cluster_tx_resolve_exact(&locator, CLUSTER_TX_RESOLVE_VISIBILITY,
 												   &resolution, &reason);
-				if (!cluster_vis_from_exact_tx_resolution(outcome, &resolution, out)) {
+				if (cluster_vis_from_exact_tx_resolution(outcome, &resolution, out)) {
+					if (outcome == CLUSTER_TX_IN_PROGRESS
+						&& TransactionIdIsCurrentTransactionId(raw_xid)) {
+						if (vis_scratch_self_proven(&ref, &locator, &resolution, self_epoch))
+							out->scratch_self = true;
+						else {
+							out->evidence = CLUSTER_VIS_EVIDENCE_STALE_OR_AMBIGUOUS;
+							out->status = CLUSTER_TT_STATUS_UNKNOWN;
+							out->diagnostic_reason = "SCRATCH_SELF_BINDING_UNPROVEN";
+						}
+					}
+				} else {
 					out->diagnostic_reason = cluster_tx_resolve_reason_name(reason);
 					cluster_vis_log_freshref_unproven(raw_xid, &ref, pair, retained, &locator,
 													  outcome, reason);

@@ -11,6 +11,24 @@
 
 #include "cluster/cluster_pcm_direct_init.h"
 
+/* Ordinary X acquisition joins a resident page reservation and rechecks the
+ * page under content X, even if another writer initialized it meanwhile. */
+bool
+cluster_pcm_direct_init_resident_vm(ClusterPcmDirectInitKind kind,
+									const ClusterPcmDirectInitSnapshot *snapshot)
+{
+	if (kind != CLUSTER_PCM_DIRECT_INIT_VM || snapshot == NULL
+		|| snapshot->tag.forkNum != VISIBILITYMAP_FORKNUM || snapshot->private_refcount <= 0
+		|| cluster_pcm_own_classify_live_flags(snapshot->flags, snapshot->reservation_token)
+			   == CLUSTER_PCM_OWN_CORRUPT)
+		return false;
+	if (snapshot->pcm_state == PCM_STATE_X)
+		return true;
+	if (snapshot->pcm_state == PCM_STATE_S)
+		return snapshot->buffer_type == BUF_TYPE_SCUR;
+	return snapshot->pcm_state == PCM_STATE_N && snapshot->buffer_type == BUF_TYPE_PI;
+}
+
 static bool
 cluster_pcm_direct_init_kind_valid(ClusterPcmDirectInitKind kind)
 {

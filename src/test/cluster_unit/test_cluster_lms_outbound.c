@@ -64,12 +64,86 @@
 #include "port/pg_crc32c.h"
 #include "storage/lwlock.h"
 #include "storage/shmem.h"
+#include "storage/condition_variable.h"
 
 #undef printf
 
 #include "unit_test.h"
 
 UT_DEFINE_GLOBALS();
+
+sigjmp_buf *PG_exception_stack = NULL;
+ErrorContextCallback *error_context_stack = NULL;
+static ConditionVariable *ut_space_wait;
+static unsigned ut_space_sleeps, ut_space_broadcasts;
+static int ut_space_action;
+static unsigned ut_matching_wakes;
+static bool ut_before_second_send;
+static unsigned ut_credit_send_baseline;
+static bool ut_watch_first_credit;
+static ConditionVariable *ut_capacity_target;
+static unsigned ut_observed_sends(void);
+static bool ut_space_cancel;
+
+void
+pg_re_throw(void)
+{
+	if (PG_exception_stack != NULL)
+		siglongjmp(*PG_exception_stack, 1);
+	abort();
+}
+
+/* This drain fixture has no native descriptor/reservation owner. The native
+ * requester fixture supplies the real capture; an accidental call here fails. */
+ClusterPcmOwnResult
+cluster_bufmgr_pcm_own_acquire_intent_exact(BufferDesc *buf, const ClusterPcmOwnSnapshot *base,
+											uint64 reservation_token, uint8 path,
+											const ClusterSemanticAdmissionToken *admission,
+											const ResourceXDecodedAcquireIntent *expected,
+											ResourceXDecodedAcquireIntent *out)
+{
+	abort();
+}
+
+void
+cluster_pcm_lock_check_shutdown_wait(void)
+{
+	if (ut_space_cancel)
+		pg_re_throw();
+}
+
+void
+ConditionVariableInit(ConditionVariable *cv)
+{
+	memset(cv, 0, sizeof(*cv));
+}
+
+void
+ConditionVariablePrepareToSleep(ConditionVariable *cv)
+{
+	UT_ASSERT(ut_space_wait == NULL);
+	ut_capacity_target = cv;
+	ut_space_wait = cv;
+}
+
+bool
+ConditionVariableCancelSleep(void)
+{
+	bool waiting = ut_space_wait != NULL;
+	ut_space_wait = NULL;
+	return waiting;
+}
+
+void
+ConditionVariableBroadcast(ConditionVariable *cv pg_attribute_unused())
+{
+	ut_space_broadcasts++;
+	if (cv == ut_capacity_target) {
+		ut_matching_wakes++;
+		if (ut_watch_first_credit && ut_matching_wakes == 1)
+			ut_before_second_send = (ut_observed_sends() == ut_credit_send_baseline + 1);
+	}
+}
 
 bool
 errstart(int elevel pg_attribute_unused(), const char *domain pg_attribute_unused())
@@ -100,6 +174,7 @@ extern ClusterLmsEnqueueResult
 cluster_lms_outbound_enqueue_resource_x_intent(int worker_id, const ResourceXIntentSlot *intent,
 											   uint32 connection_generation, uint64 deadline_us);
 extern int cluster_lms_outbound_resource_x_intent_pump(void);
+extern int cluster_lms_outbound_resource_x_hot_pump(void);
 extern ClusterPcmOwnResult cluster_lms_outbound_stage_resource_x_remote_s_status_exact(
 	int worker_id, uint32 dest_node_id, const void *payload, uint16 payload_len,
 	const ClusterPcmOwnSnapshot *expected_revoking, ClusterLmsRemoteSStatusHandle *handle_out);
@@ -131,6 +206,37 @@ uint64
 cluster_epoch_get_current(void)
 {
 	return ut_request_epoch;
+}
+
+bool
+ConditionVariableTimedSleep(ConditionVariable *cv, long ms, uint32 event pg_attribute_unused())
+{
+	UT_ASSERT(cv == ut_space_wait);
+	UT_ASSERT_EQ(ms, -1);
+	ut_space_sleeps++;
+	if (ut_space_action == 1) {
+		BackendType saved = MyBackendType;
+		MyBackendType = B_LMS;
+		UT_ASSERT(cluster_lms_outbound_drain_send(1) > 0);
+		MyBackendType = saved;
+	} else if (ut_space_action == 2)
+		ut_request_epoch++;
+	else if (ut_space_action == 3)
+		ut_space_cancel = true;
+	else
+		UT_ASSERT(false);
+	return false;
+}
+
+ConditionVariableWaitResult
+ConditionVariableTimedSleepWithCheck(ConditionVariable *cv, long ms, uint32 event,
+									 bool (*stop_wait)(void *), void *arg)
+{
+	(void)ConditionVariableTimedSleep(cv, ms, event);
+	if (stop_wait && stop_wait(arg))
+		return CV_WAIT_STOPPED;
+	UT_ASSERT(ut_matching_wakes > 0);
+	return CV_WAIT_SIGNALED;
 }
 
 uint64
@@ -172,7 +278,7 @@ cluster_ic_tier1_resource_x_stream_generation(int32 peer, int channel)
 static uint32 ut_peer_capabilities[CLUSTER_MAX_NODES];
 static uint32 ut_peer_cap_generation[CLUSTER_MAX_NODES];
 static ResourceXIntentSlot ut_resource_x_owner_slot;
-static uint8 ut_resource_x_owner_payload[RESOURCE_X_IMAGE_V2_BYTES];
+static uint8 ut_resource_x_owner_payload[RESOURCE_X_ACQUIRE_IMAGE_V4_BYTES];
 static int ut_resource_x_stage_count = 0;
 static bool ut_resource_x_stage_not_due;
 static int ut_resource_x_rearm_count = 0;
@@ -186,10 +292,16 @@ cluster_pcm_rx_metric_note(PcmRxMetric metric)
 }
 
 static ResourceXIntentProbeResult ut_resource_x_probe_mode = RESOURCE_X_INTENT_PROBE_IDLE;
+#define UT_RESOURCE_X_PROBE_SCRIPT_MAX 8
+static ResourceXIntentProbeResult ut_resource_x_probe_script[UT_RESOURCE_X_PROBE_SCRIPT_MAX];
+static int ut_resource_x_probe_script_len = 0;
+static int ut_resource_x_probe_script_pos = 0;
 static int ut_resource_x_probe_call_count = 0;
 static int ut_resource_x_probe_more_prefix = 0;
 static int ut_resource_x_delivery_tick_count = 0;
 static int ut_resource_x_source_finish_tick_count = 0;
+static int ut_resource_x_source_drain_tick_count = 0;
+static int ut_hot_probes, ut_hot_bootstraps;
 static uint32 ut_resource_x_probe_max_budget = 0;
 static int ut_resource_x_rebind_count = 0;
 static uint32 ut_resource_x_rebind_generation = 0;
@@ -212,13 +324,27 @@ static uint32 ut_requester_pending;
 static bool ut_requester_not_due;
 static ResourceXIntentSlot ut_requester_ticket;
 
+/* The native requester suite checks this predicate against actual PCM.
+ * This suite owns only ring admission/drain and never enters native capture. */
+ResourceXIntentResult
+cluster_pcm_lock_resource_x_requester_acquire_send_observe_exact(const ResourceXDecodedFrame *frame,
+																 int32 master, uint64 now)
+{
+	UT_ASSERT(frame->has_acquire_intent);
+	UT_ASSERT(master >= 0 && now != 0);
+	return ut_requester_not_due || ut_requester_pending != 0 ? RESOURCE_X_INTENT_NOT_DUE
+															 : RESOURCE_X_INTENT_STAGED;
+}
+
 bool
 cluster_resource_x_wire_encode(uint8 type, const ResourceXDecodedFrame *frame, void *out,
 							   uint16 capacity, uint16 *length, ResourceXWireReject *reject)
 {
 	UT_ASSERT_EQ(type, RESOURCE_X_MSG_ASSERT_X);
-	*length = frame->kind == RESOURCE_X_WIRE_LOCAL_PROOF_DECLARATION ? RESOURCE_X_SHORT_V1_BYTES
-																	 : RESOURCE_X_CONTROL_V1_BYTES;
+	*length = frame->has_acquire_intent ? RESOURCE_X_ACQUIRE_V3_BYTES
+			  : frame->kind == RESOURCE_X_WIRE_LOCAL_PROOF_DECLARATION
+				  ? RESOURCE_X_SHORT_V1_BYTES
+				  : RESOURCE_X_CONTROL_V1_BYTES;
 	UT_ASSERT(capacity >= *length);
 	memset(out, frame->kind, *length);
 	*reject = RESOURCE_X_WIRE_REJECT_NONE;
@@ -245,6 +371,16 @@ cluster_pcm_lock_resource_x_requester_send_begin_exact(const ResourceXDecodedFra
 	ut_requester_ticket = *out;
 	ut_requester_pending = (1U << count) - 1;
 	return RESOURCE_X_INTENT_STAGED;
+}
+
+ResourceXIntentResult
+cluster_pcm_lock_resource_x_requester_send_begin_until_exact(const ResourceXDecodedFrame *frame,
+															 int32 master, uint32 count, uint64 now,
+															 uint64 deadline_us,
+															 ResourceXIntentSlot *out)
+{
+	UT_ASSERT_EQ(deadline_us, 0);
+	return cluster_pcm_lock_resource_x_requester_send_begin_exact(frame, master, count, now, out);
 }
 
 bool
@@ -393,6 +529,8 @@ cluster_pcm_lock_resource_x_outbound_intent_probe_exact(uint32 probe_budget,
 		return RESOURCE_X_INTENT_PROBE_CORRUPT;
 	if (ut_resource_x_probe_call_count <= ut_resource_x_probe_more_prefix)
 		return RESOURCE_X_INTENT_PROBE_MORE;
+	if (ut_resource_x_probe_script_pos < ut_resource_x_probe_script_len)
+		return ut_resource_x_probe_script[ut_resource_x_probe_script_pos++];
 	if (ut_resource_x_probe_mode == RESOURCE_X_INTENT_PROBE_FOUND) {
 		*slot_out = ut_resource_x_owner_slot;
 		memcpy(payload_out, ut_resource_x_owner_payload, ut_resource_x_owner_slot.payload_bytes);
@@ -413,6 +551,34 @@ cluster_gcs_block_resource_x_delivery_tick(const ResourceXAcquisitionRef *ref)
 }
 
 ResourceXIntentProbeResult
+cluster_pcm_lock_resource_x_hot_work_probe_exact(ResourceXBootstrapWork *bootstrap,
+												 ResourceXSourceDrainWork *drain)
+{
+	ut_hot_probes++;
+	if (ut_hot_probes == 1) {
+		bootstrap->enqueue_order = 67;
+		return RESOURCE_X_INTENT_PROBE_BOOTSTRAP;
+	}
+	if (ut_hot_probes == 2) {
+		drain->request.resource_formation = 17;
+		drain->request.assertion_sequence = 41;
+		drain->r4_record_generation = 77;
+		drain->authenticated_connection_generation = 51;
+		drain->master_node = 0;
+		return RESOURCE_X_INTENT_PROBE_SOURCE_DRAIN;
+	}
+	return RESOURCE_X_INTENT_PROBE_MORE;
+}
+
+ResourceXApplyResult
+cluster_gcs_block_resource_x_bootstrap_tick(const ResourceXBootstrapWork *work)
+{
+	UT_ASSERT_EQ(work->enqueue_order, 67);
+	ut_hot_bootstraps++;
+	return RESOURCE_X_APPLY_BAD_STATE;
+}
+
+ResourceXIntentProbeResult
 cluster_pcm_lock_resource_x_outbound_work_probe_exact(uint32 probe_budget,
 													  ResourceXIntentSlot *slot_out,
 													  void *payload_out, uint16 payload_capacity,
@@ -423,12 +589,27 @@ cluster_pcm_lock_resource_x_outbound_work_probe_exact(uint32 probe_budget,
 		probe_budget, slot_out, payload_out, payload_capacity, examined_out);
 
 	memset(delivery_out, 0, sizeof(*delivery_out));
+	if (result == RESOURCE_X_INTENT_PROBE_SOURCE_DRAIN) {
+		ResourceXSourceDrainWork work = { 0 };
+
+		UT_ASSERT(payload_capacity >= sizeof(work));
+		work.request.resource_formation = 17;
+		work.request.assertion_sequence = 41;
+		work.r4_record_generation = 77;
+		work.authenticated_connection_generation = 51;
+		work.master_node = 0;
+		memcpy(payload_out, &work, sizeof(work));
+		*examined_out = 1;
+		if (ut_resource_x_probe_script_pos >= ut_resource_x_probe_script_len)
+			ut_resource_x_probe_mode = RESOURCE_X_INTENT_PROBE_COMPLETE;
+	}
 	if (result == RESOURCE_X_INTENT_PROBE_DELIVERY
 		|| result == RESOURCE_X_INTENT_PROBE_SOURCE_FINISH) {
 		delivery_out->formation = 17;
 		delivery_out->acquisition_generation = 41;
 		*examined_out = 1;
-		ut_resource_x_probe_mode = RESOURCE_X_INTENT_PROBE_COMPLETE;
+		if (ut_resource_x_probe_script_pos >= ut_resource_x_probe_script_len)
+			ut_resource_x_probe_mode = RESOURCE_X_INTENT_PROBE_COMPLETE;
 	}
 	return result;
 }
@@ -442,11 +623,31 @@ cluster_gcs_block_resource_x_source_settlement_tick(const ResourceXAcquisitionRe
 }
 
 ResourceXApplyResult
+cluster_gcs_block_resource_x_master_durable_tick(const ResourceXMasterDurableWork *work)
+{
+	(void)work;
+	UT_ASSERT(false); /* The native PCM fixture exercises this local callback. */
+	return RESOURCE_X_APPLY_BAD_STATE;
+}
+
+ResourceXApplyResult
 cluster_gcs_block_resource_x_source_finish_tick(const ResourceXAcquisitionRef *ref)
 {
 	UT_ASSERT_EQ(ref->formation, UINT64_C(17));
 	UT_ASSERT_EQ(ref->acquisition_generation, UINT64_C(41));
 	ut_resource_x_source_finish_tick_count++;
+	return RESOURCE_X_APPLY_BAD_STATE;
+}
+
+ResourceXApplyResult
+cluster_gcs_block_resource_x_source_drain_tick(const ResourceXSourceDrainWork *work)
+{
+	UT_ASSERT_EQ(work->request.resource_formation, UINT64_C(17));
+	UT_ASSERT_EQ(work->request.assertion_sequence, UINT64_C(41));
+	UT_ASSERT_EQ(work->r4_record_generation, UINT64_C(77));
+	UT_ASSERT_EQ(work->authenticated_connection_generation, UINT32_C(51));
+	UT_ASSERT_EQ(work->master_node, 0);
+	ut_resource_x_source_drain_tick_count++;
 	return RESOURCE_X_APPLY_BAD_STATE;
 }
 
@@ -643,6 +844,15 @@ LWLockRelease(LWLock *lock)
 		abort();
 	ut_lock_depth--;
 	ut_held_lock = ut_lock_depth == 0 ? NULL : ut_lock_stack[ut_lock_depth - 1];
+}
+
+bool
+LWLockHeldByMe(LWLock *lock)
+{
+	for (unsigned i = 0; i < ut_lock_depth; i++)
+		if (ut_lock_stack[i] == lock)
+			return true;
+	return false;
 }
 
 /* LMS wakeup + GCS pre-send hook: count-only stubs. */
@@ -851,6 +1061,13 @@ ut_count_marker(uint8 marker)
 static void
 ut_reset_log(void)
 {
+	UT_ASSERT(ut_space_wait == NULL);
+	ut_space_sleeps = ut_space_broadcasts = 0;
+	ut_space_action = 0;
+	ut_capacity_target = NULL;
+	ut_matching_wakes = 0;
+	ut_before_second_send = ut_watch_first_credit = false;
+	ut_space_cancel = false;
 	ut_refill_worker = -1;
 	ut_refill_admitted = 0;
 	ut_request_epoch = 7;
@@ -881,9 +1098,15 @@ ut_reset_log(void)
 	ut_resource_x_rearm_count = 0;
 	ut_resource_x_complete_count = 0;
 	ut_resource_x_probe_mode = RESOURCE_X_INTENT_PROBE_IDLE;
+	memset(ut_resource_x_probe_script, 0, sizeof(ut_resource_x_probe_script));
+	ut_resource_x_probe_script_len = 0;
+	ut_resource_x_probe_script_pos = 0;
 	ut_resource_x_probe_call_count = 0;
 	ut_resource_x_probe_more_prefix = 0;
 	ut_resource_x_probe_max_budget = 0;
+	ut_resource_x_delivery_tick_count = 0;
+	ut_resource_x_source_finish_tick_count = 0;
+	ut_resource_x_source_drain_tick_count = 0;
 	ut_resource_x_rebind_count = 0;
 	ut_resource_x_rebind_generation = 0;
 	ut_resource_x_decode_count = 0;
@@ -1814,6 +2037,18 @@ UT_TEST(test_resource_x_intent_physical_deadline_rearms_before_send)
 	UT_ASSERT_EQ(ut_resource_x_owner_slot.state, RESOURCE_X_INTENT_SLOT_ARMED);
 }
 
+UT_TEST(test_resource_x_hot_pump_bounds_hints_without_spending_global_scan_budget)
+{
+	MyBackendType = B_LMS;
+	ut_hot_probes = ut_hot_bootstraps = ut_resource_x_source_drain_tick_count = 0;
+	ut_resource_x_probe_call_count = 0;
+	(void)cluster_lms_outbound_resource_x_hot_pump();
+	UT_ASSERT_EQ(ut_hot_probes, 16);
+	UT_ASSERT_EQ(ut_hot_bootstraps, 1);
+	UT_ASSERT_EQ(ut_resource_x_source_drain_tick_count, 1);
+	UT_ASSERT_EQ(ut_resource_x_probe_call_count, 0);
+}
+
 UT_TEST(test_resource_x_intent_pump_stages_found_owner_on_tag_shard)
 {
 	ResourceXIntentSlot intent;
@@ -1913,11 +2148,31 @@ UT_TEST(test_resource_x_intent_pump_drives_local_delivery_without_wire_or_busy_s
 	UT_ASSERT_EQ(ut_wakeup_count, 0);
 }
 
+UT_TEST(test_resource_x_intent_pump_defers_busy_and_serves_next_work)
+{
+	ut_reset_log();
+	ut_resource_x_probe_script[0] = RESOURCE_X_INTENT_PROBE_SOURCE_DRAIN;
+	ut_resource_x_probe_script[1] = RESOURCE_X_INTENT_PROBE_DELIVERY;
+	ut_resource_x_probe_script[2] = RESOURCE_X_INTENT_PROBE_SOURCE_FINISH;
+	ut_resource_x_probe_script[3] = RESOURCE_X_INTENT_PROBE_COMPLETE;
+	ut_resource_x_probe_script_len = 4;
+	ut_wakeup_count = 0;
+
+	UT_ASSERT_EQ(cluster_lms_outbound_resource_x_intent_pump(), 0);
+	UT_ASSERT_EQ(ut_resource_x_source_drain_tick_count, 1);
+	UT_ASSERT_EQ(ut_resource_x_source_finish_tick_count, 1);
+	UT_ASSERT_EQ(ut_resource_x_delivery_tick_count, 1);
+	UT_ASSERT_EQ(ut_resource_x_probe_call_count, 4);
+	UT_ASSERT_EQ(ut_wakeup_count, 0);
+	UT_ASSERT_EQ(ut_sent_n, 0);
+}
+
 UT_TEST(test_resource_x_intent_pump_reschedules_every_exhausted_last_result)
 {
 	ResourceXIntentProbeResult results[]
 		= { RESOURCE_X_INTENT_PROBE_DELIVERY, RESOURCE_X_INTENT_PROBE_SOURCE_FINISH,
-			RESOURCE_X_INTENT_PROBE_FOUND, RESOURCE_X_INTENT_PROBE_MORE };
+			RESOURCE_X_INTENT_PROBE_SOURCE_DRAIN, RESOURCE_X_INTENT_PROBE_FOUND,
+			RESOURCE_X_INTENT_PROBE_MORE };
 	int i;
 
 	for (i = 0; i < lengthof(results); i++) {
@@ -2480,9 +2735,11 @@ UT_TEST(test_first_read_reserves_return_capacity_during_concurrent_refill)
 	ut_refill_worker = 1;
 	sent = cluster_lms_outbound_drain_send(1);
 	UT_ASSERT_EQ(sent, 63);
-	UT_ASSERT_EQ(ut_refill_admitted, 254);
+	/* The refused first frame keeps its credit. Each completed send
+	 * except the last is visible to the next concurrent refill. */
+	UT_ASSERT_EQ(ut_refill_admitted, 254 + sent - 1);
 	UT_ASSERT_EQ(ut_requeue_drop_count, drops);
-	UT_ASSERT_EQ(cluster_lms_outbound_depth(1), 256 - sent);
+	UT_ASSERT_EQ(cluster_lms_outbound_depth(1), 2 + ut_refill_admitted - sent);
 	ut_refill_worker = -1;
 	ut_peer_rc[UT_PEER_X] = CLUSTER_IC_SEND_DONE;
 	ut_sent_n = 0;
@@ -2612,10 +2869,134 @@ UT_TEST(test_plain_frame_old_head_does_not_block_new_cut_frame)
 	UT_ASSERT_EQ(ut_sent_log[0].marker, 0xa9);
 }
 
+static unsigned
+ut_observed_sends(void)
+{
+	return ut_sent_n;
+}
+
+UT_TEST(test_data_capacity_credit_is_visible_before_second_send)
+{
+	bool full;
+	ConditionVariable *cv;
+
+	ut_captured_region->init_fn();
+	ut_reset_log();
+	for (int i = 0; i < 256; i++)
+		UT_ASSERT(ut_enqueue_marker(1, UT_PEER_X, 0xa1));
+	for (int i = 0; i < 256; i++)
+		UT_ASSERT(ut_enqueue_marker(0, UT_PEER_X, 0xa2));
+	ut_peer_rc[UT_PEER_X] = CLUSTER_IC_SEND_DONE;
+	cv = cluster_lms_outbound_prepare_capacity(1, &full);
+	UT_ASSERT_NOT_NULL(cv);
+	UT_ASSERT(full);
+	ut_watch_first_credit = true;
+	UT_ASSERT_EQ(cluster_lms_outbound_drain_send(0), 64);
+	UT_ASSERT(ut_space_broadcasts > 0);
+	UT_ASSERT_EQ(ut_matching_wakes, 0);
+	ut_credit_send_baseline = ut_observed_sends();
+	(void)cluster_lms_outbound_drain_send(1);
+	UT_ASSERT(ut_before_second_send);
+	UT_ASSERT(ut_matching_wakes > 0);
+	ConditionVariableCancelSleep();
+}
+
+UT_TEST(test_foreground_capacity_wait_resumes_after_native_drain)
+{
+	ut_captured_region->init_fn();
+	ut_reset_log();
+	for (int i = 0; i < 256; i++)
+		UT_ASSERT(ut_enqueue_marker(1, UT_PEER_X, 0xe2));
+	UT_ASSERT(!ut_enqueue_first_read(1, UT_PEER_X, 0xbc));
+	ut_peer_rc[UT_PEER_X] = CLUSTER_IC_SEND_DONE;
+	ut_space_action = 1;
+	MyBackendType = B_BACKEND;
+	UT_ASSERT(cluster_lms_outbound_wait_capacity(1, ut_request_epoch));
+	MyBackendType = B_LMS;
+	UT_ASSERT_EQ(ut_space_sleeps, 1);
+	UT_ASSERT(ut_space_broadcasts > 0);
+	UT_ASSERT(ut_space_wait == NULL);
+	UT_ASSERT(ut_enqueue_first_read(1, UT_PEER_X, 0xbc));
+	while (cluster_lms_outbound_depth(1) > 0)
+		(void)cluster_lms_outbound_drain_send(1);
+	UT_ASSERT_EQ(ut_count_marker(0xbc), 1);
+	UT_ASSERT_EQ(ut_sent_n, 257);
+}
+
+UT_TEST(test_capacity_wait_membership_and_cancel_remove_subscription)
+{
+	for (int action = 2; action <= 3; action++) {
+		volatile bool caught = false;
+		ut_captured_region->init_fn();
+		ut_reset_log();
+		for (int i = 0; i < 256; i++)
+			UT_ASSERT(ut_enqueue_marker(1, UT_PEER_X, 0xe2));
+		ut_space_action = action;
+		MyBackendType = B_BACKEND;
+		PG_TRY();
+		{
+			UT_ASSERT(!cluster_lms_outbound_wait_capacity(1, ut_request_epoch));
+		}
+		PG_CATCH();
+		{
+			caught = true;
+		}
+		PG_END_TRY();
+		MyBackendType = B_LMS;
+		UT_ASSERT_EQ(caught, action == 3);
+		UT_ASSERT_EQ(ut_space_sleeps, 1);
+		UT_ASSERT(ut_space_wait == NULL);
+		UT_ASSERT_EQ(cluster_lms_outbound_depth(1), 256);
+		UT_ASSERT_EQ(ut_sent_n, 0);
+	}
+}
+
+UT_TEST(test_ordinary_request_leaves_completion_capacity_and_real_drain_wakes)
+{
+	ResourceXDecodedFrame command = { 0 };
+	ResourceXIntentSlot completion;
+	ClusterLmsEnqueueResult result;
+	int worker = 1;
+	ut_captured_region->init_fn();
+	ut_reset_log();
+	command.kind = RESOURCE_X_WIRE_ASSERT_X;
+	command.has_acquire_intent = true;
+	command.common.logical_assertion.resource.blockNum = 1;
+	command.common.sender_connection_generation = 77;
+	for (int i = 0; i < 255; i++)
+		UT_ASSERT(ut_enqueue_marker(worker, UT_PEER_X, 0xc1));
+	result = cluster_lms_outbound_enqueue_resource_x_requester(UT_PEER_X, &command, NULL);
+	UT_ASSERT_EQ(result, CLUSTER_LMS_ENQUEUE_FULL);
+	if (result != CLUSTER_LMS_ENQUEUE_FULL)
+		return;
+	UT_ASSERT_EQ(ut_requester_begins, 0);
+	UT_ASSERT_EQ(cluster_lms_outbound_depth(worker), 255);
+	/* Actual completion intake and actual drain; semantic owner/codec and
+	 * the transport's takeover are the established explicit fixture leaves. */
+	completion = ut_resource_x_settlement_intent(UT_PEER_X);
+	ut_resource_x_owner_slot = completion;
+	ut_resource_x_owner_payload[0] = 0xc2;
+	ut_peer_capabilities[UT_PEER_X] = PGRAC_IC_HELLO_CAP_GCS_RESOURCE_X_CONVERT_V1;
+	ut_peer_cap_generation[UT_PEER_X] = 77;
+	ut_peer_rc[UT_PEER_X] = CLUSTER_IC_SEND_DONE;
+	UT_ASSERT_EQ(
+		cluster_lms_outbound_enqueue_resource_x_intent(worker, &completion, 77, UINT64_MAX),
+		CLUSTER_LMS_ENQUEUE_ADMITTED);
+	UT_ASSERT_EQ(cluster_lms_outbound_depth(worker), 256);
+	while (cluster_lms_outbound_depth(worker) > 0)
+		(void)cluster_lms_outbound_drain_send(worker);
+	UT_ASSERT_EQ(ut_sent_n, 256);
+	UT_ASSERT_EQ(ut_count_marker(0xc2), 1);
+	UT_ASSERT_EQ(ut_resource_x_owner_slot.state, RESOURCE_X_INTENT_SLOT_EMPTY);
+	UT_ASSERT_EQ(ut_resource_x_complete_count, 1);
+	UT_ASSERT(ut_space_broadcasts > 0);
+	UT_ASSERT_NULL(ut_held_lock);
+}
+
 int
 main(void)
 {
-	UT_PLAN(58);
+	UT_PLAN(64);
 
 	UT_RUN(test_normal_stop_missing_outbound_is_not_empty);
 	UT_RUN(test_ring_shmem_init);
@@ -2647,11 +3028,13 @@ main(void)
 	UT_RUN(test_resource_x_intent_transport_refusal_rearms_without_ring_copy);
 	UT_RUN(test_resource_x_intent_capability_drift_rearms_before_send);
 	UT_RUN(test_resource_x_intent_physical_deadline_rearms_before_send);
+	UT_RUN(test_resource_x_hot_pump_bounds_hints_without_spending_global_scan_budget);
 	UT_RUN(test_resource_x_intent_pump_stages_found_owner_on_tag_shard);
 	UT_RUN(test_resource_x_intent_pump_not_admitted_preserves_owner);
 	UT_RUN(test_resource_x_intent_pump_not_due_does_not_renew_attempt);
 	UT_RUN(test_resource_x_intent_pump_is_bounded_to_sixteen_four_probes);
 	UT_RUN(test_resource_x_intent_pump_drives_local_delivery_without_wire_or_busy_spin);
+	UT_RUN(test_resource_x_intent_pump_defers_busy_and_serves_next_work);
 	UT_RUN(test_resource_x_intent_pump_reschedules_every_exhausted_last_result);
 	UT_RUN(test_resource_x_intent_pump_stops_after_a_terminal_scan);
 	UT_RUN(test_resource_x_type14_assert_and_local_proof_share_one_data_fifo);
@@ -2675,6 +3058,10 @@ main(void)
 	UT_RUN(test_plain_frame_unknown_cut_has_no_delayed_send_qualification);
 	UT_RUN(test_plain_frame_enqueue_rechecks_cut_around_stream_sample);
 	UT_RUN(test_plain_frame_old_head_does_not_block_new_cut_frame);
+	UT_RUN(test_data_capacity_credit_is_visible_before_second_send);
+	UT_RUN(test_foreground_capacity_wait_resumes_after_native_drain);
+	UT_RUN(test_capacity_wait_membership_and_cancel_remove_subscription);
+	UT_RUN(test_ordinary_request_leaves_completion_capacity_and_real_drain_wakes);
 
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;

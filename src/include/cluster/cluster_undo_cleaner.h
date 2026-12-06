@@ -287,6 +287,7 @@ extern const char *cluster_undo_cleaner_status_to_string(UndoCleanerStatus s);
  * the cleaner is not running.  Never throws.
  */
 extern void cluster_undo_cleaner_wakeup(void);
+extern ConditionVariable *cluster_undo_cleaner_release_cv(void);
 
 /*
  * Postmaster shutdown request (belt-and-suspenders besides SIGTERM).

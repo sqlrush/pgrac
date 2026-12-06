@@ -59,6 +59,7 @@
 #include "miscadmin.h"
 #include "port/atomics.h"
 #include "storage/lwlock.h"
+#include "storage/proc.h"
 #include "storage/condition_variable.h"
 #include "storage/pmsignal.h"
 #include "storage/shmem.h"
@@ -1530,9 +1531,9 @@ cluster_xid_stripe_lazy_latch(void)
  * Companion one-way lazy latch for the mxid stripe face (spec-7.1
  * D3-a).  Latches only when the published activation carried a valid
  * "PGXM" extension floor; a pre-extension activation (mxid_floor 0)
- * leaves the mxid face unlatched for the life of the process --
- * allocation stays vanilla dense and readers keep failing closed on
- * foreign multis (honest degrade, never a misattribution).
+ * leaves the mxid face unlatched for the life of the process. PGRAC:
+ * shared-config allocation then refuses; this observer does not grant
+ * permission for dense allocation. Foreign reads still fail closed.
  */
 void
 cluster_mxid_stripe_lazy_latch(void)
@@ -1609,7 +1610,12 @@ cluster_xid_stripe_disk_state(void)
 	if (StripeBootShmem == NULL)
 		return CLUSTER_XID_STRIPE_DISK_UNKNOWN;
 
-	LWLockAcquire(&StripeBootShmem->lock, LW_SHARED);
+	/* PGRAC: a busy publication is unknown to callers without a PGPROC. */
+	if (MyProc == NULL) {
+		if (!LWLockConditionalAcquire(&StripeBootShmem->lock, LW_SHARED))
+			return CLUSTER_XID_STRIPE_DISK_UNKNOWN;
+	} else
+		LWLockAcquire(&StripeBootShmem->lock, LW_SHARED);
 	state = StripeBootShmem->disk_state;
 	LWLockRelease(&StripeBootShmem->lock);
 	return (ClusterXidStripeDiskState)state;

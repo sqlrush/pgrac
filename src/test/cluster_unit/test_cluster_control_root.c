@@ -188,6 +188,10 @@ MemoryContextAlloc(MemoryContext context, Size size)
 	return palloc(size);
 }
 static bool test_close_owned;
+static unsigned test_close_ownership_calls;
+static unsigned test_close_ownership_fault_from;
+static unsigned test_close_ownership_fault_to;
+static ClusterNormalStopPollResult test_close_ownership_fault_result = CLUSTER_NORMAL_STOP_READY;
 static bool test_reserve_mode, test_reserve_provider, test_reserve_quorum;
 static ClusterStartupExitResult test_reserve_evidence;
 static ClusterFormationSnapshotV1 test_reserve_formation;
@@ -257,10 +261,23 @@ cluster_startup_exit_request(const ClusterStartupExitCut *cut, uint8 digest[32])
 	return test_reserve_evidence;
 }
 
+ClusterNormalStopPollResult
+cluster_normal_stop_durable_close_ownership(const ClusterPhase1FullStopPlan *plan)
+{
+	test_close_ownership_calls++;
+	if (!test_close_owned || plan == NULL)
+		return CLUSTER_NORMAL_STOP_INVALID;
+	if (test_close_ownership_fault_from != 0
+		&& test_close_ownership_calls >= test_close_ownership_fault_from
+		&& test_close_ownership_calls <= test_close_ownership_fault_to)
+		return test_close_ownership_fault_result;
+	return CLUSTER_NORMAL_STOP_READY;
+}
+
 bool
 cluster_normal_stop_durable_close_owned(const ClusterPhase1FullStopPlan *plan)
 {
-	return test_close_owned && plan != NULL;
+	return cluster_normal_stop_durable_close_ownership(plan) == CLUSTER_NORMAL_STOP_READY;
 }
 
 /* PGRAC: root-publisher tests inject formation/provider owners at their API
@@ -501,10 +518,9 @@ static bool test_death_proven;
 static uint64 test_death_prior, test_death_observer, test_death_min_us;
 static int test_death_calls;
 bool
-cluster_qvotec_prior_death_observe(uint32 node, uint64 prior, uint64 observer, uint64 now_us,
-								   uint64 min_dead_us, ClusterQvotecPriorExitObservation *out)
+cluster_qvotec_prior_death_observe(uint32 node, uint64 prior, uint64 observer, uint64 min_dead_us,
+								   ClusterQvotecPriorExitObservation *out)
 {
-	(void)now_us;
 	memset(out, 0, sizeof(*out));
 	test_death_calls++;
 	test_death_prior = prior;
@@ -6339,6 +6355,7 @@ static WalTestRecord test_checkpoint_prefix;
 static char test_checkpoint_prefix_path[MAXPGPATH];
 static ClusterWalSourceRef test_restart_ref;
 static bool test_restart_ref_valid;
+static uint64 test_initialized_writer_epoch;
 static unsigned checkpoint_observations;
 static ClusterControlRootSnapshot checkpoint_observed;
 static XLogRecPtr checkpoint_observed_redo;
@@ -6367,6 +6384,17 @@ cluster_wal_thread_current_v2_ref(ClusterWalSourceRef *out)
 {
 	*out = test_checkpoint_prefix_ref;
 	return test_wal_validated;
+}
+
+bool
+cluster_wal_thread_initialized_writer_matches(const ClusterWalSourceRef *expected, uint64 epoch)
+{
+	ClusterWalSourceRef current;
+	/* The shared-memory publication boundary; the fixture below consumes real
+	 * INITIALIZED inputs and performs the original native checkpoint/INSTALL. */
+	return expected != NULL && epoch != 0 && test_initialized_writer_epoch == epoch
+		   && cluster_wal_thread_current_v2_ref(&current)
+		   && memcmp(expected, &current, sizeof(current)) == 0;
 }
 
 static void v2_checkpoint_append_noop(void);
@@ -8053,6 +8081,35 @@ UT_TEST(test_v2_stop_observation_error_releases_file_and_walr_ownership)
 	v2_assert_primary_unchanged(before);
 }
 
+static void
+checkpoint_cf_refusal_with_discard_failure(void)
+{
+	test_cf_grant = false;
+	test_history_sync_count = 0;
+	test_history_fail_sync = 1;
+}
+
+UT_TEST(test_checkpoint_cf_refusal_cannot_hide_staging_discard_failure)
+{
+	uint8 before[66048];
+	ClusterControlRootIdentity self;
+	ClusterControlRootSnapshot out;
+	ClusterControlRootFileToken token;
+	ControlFileData candidate;
+	ClusterControlRootResult result;
+
+	v2_checkpoint_fixture(before, &self, &candidate);
+	test_checkpoint_x_hook = checkpoint_cf_refusal_with_discard_failure;
+	result = v2_checkpoint_publish(&self, &candidate, &out, &token);
+	test_checkpoint_x_hook = NULL;
+	test_cf_grant = true;
+	test_history_fail_sync = 0;
+	UT_ASSERT_EQ(result, CLUSTER_CONTROL_ROOT_IO_ERROR);
+	UT_ASSERT_EQ(test_walr_begin_calls, test_walr_end_calls);
+	UT_ASSERT(v2_zero(&out, sizeof(out)) && v2_zero(&token, sizeof(token)));
+	v2_assert_primary_unchanged(before);
+}
+
 UT_TEST(test_v2_checkpoint_error_unwind_releases_owned_work)
 {
 	uint8 before[66048];
@@ -8493,6 +8550,10 @@ v2_close_fixture(uint8 before[66048], ClusterPhase1FullStopPlan *plan)
 	plan->own_wal_started_at = self.thread_claim_created_at;
 	plan->pre2_member_phase[0] = CLUSTER_CONTROL_ROOT_STOP_CHECKPOINT;
 	test_close_owned = true;
+	test_close_ownership_calls = 0;
+	test_close_ownership_fault_from = 0;
+	test_close_ownership_fault_to = 0;
+	test_close_ownership_fault_result = CLUSTER_NORMAL_STOP_READY;
 }
 
 static ClusterWalSourceRef
@@ -19726,6 +19787,112 @@ UT_TEST(test_v3_normal_close_cannot_discard_foreign_pending_initialization)
 	UT_ASSERT_EQ(test_actual_cf, NoLock);
 }
 
+UT_TEST(test_v3_normal_close_transient_ownership_pending_resamples_and_rejects_invalid)
+{
+	/* Sites 1..3 precede durable root publication: transient PENDING returns
+	 * ADMISSION_PENDING with primary untouched, then retries cleanly. */
+	for (unsigned site = 1; site <= 3; site++) {
+		uint8 before[66048];
+		ClusterPhase1FullStopPlan plan;
+		bool complete = true;
+		v2_close_fixture(before, &plan);
+		root_fixture_version3(before);
+		v2_write_roots(before);
+		test_close_ownership_calls = 0;
+		test_close_ownership_fault_from = site;
+		test_close_ownership_fault_to = site;
+		test_close_ownership_fault_result = CLUSTER_NORMAL_STOP_PENDING;
+		UT_ASSERT_EQ(cluster_control_root_v3_normal_stop_close(&plan, &complete),
+					 CLUSTER_CONTROL_ROOT_ADMISSION_PENDING);
+		UT_ASSERT(!complete);
+		UT_ASSERT_EQ(test_actual_cf, NoLock);
+		UT_ASSERT_EQ(test_walr_begin_calls, test_walr_end_calls);
+		v2_assert_primary_unchanged(before);
+		test_close_ownership_fault_from = test_close_ownership_fault_to = 0;
+		UT_ASSERT_EQ(cluster_control_root_v3_normal_stop_close(&plan, &complete),
+					 CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+		UT_ASSERT(complete);
+		UT_ASSERT_EQ(test_actual_cf, NoLock);
+		UT_ASSERT_EQ(test_walr_begin_calls, test_walr_end_calls);
+	}
+
+	/* Site 4 (post-publish before projection) finishes projection under CF-X
+	 * on transient PENDING; site 5 (post-cleanup) still enforces READY. */
+	{
+		uint8 before[66048];
+		ClusterPhase1FullStopPlan plan;
+		bool complete = false;
+		v2_close_fixture(before, &plan);
+		root_fixture_version3(before);
+		v2_write_roots(before);
+		test_close_ownership_calls = 0;
+		test_close_ownership_fault_from = 4;
+		test_close_ownership_fault_to = 4;
+		test_close_ownership_fault_result = CLUSTER_NORMAL_STOP_PENDING;
+		UT_ASSERT_EQ(cluster_control_root_v3_normal_stop_close(&plan, &complete),
+					 CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+		UT_ASSERT(complete);
+		UT_ASSERT_EQ(test_actual_cf, NoLock);
+		UT_ASSERT_EQ(test_walr_begin_calls, test_walr_end_calls);
+	}
+
+	/* Site 4 + site 5 both PENDING defer completion to ADMISSION_PENDING;
+	 * already-closed site 3 PENDING also resamples before returning OK. */
+	{
+		uint8 before[66048];
+		ClusterPhase1FullStopPlan plan;
+		bool complete = true;
+		v2_close_fixture(before, &plan);
+		root_fixture_version3(before);
+		v2_write_roots(before);
+		test_close_ownership_calls = 0;
+		test_close_ownership_fault_from = 4;
+		test_close_ownership_fault_to = 5;
+		test_close_ownership_fault_result = CLUSTER_NORMAL_STOP_PENDING;
+		UT_ASSERT_EQ(cluster_control_root_v3_normal_stop_close(&plan, &complete),
+					 CLUSTER_CONTROL_ROOT_ADMISSION_PENDING);
+		UT_ASSERT(!complete);
+		UT_ASSERT_EQ(test_actual_cf, NoLock);
+		UT_ASSERT_EQ(test_walr_begin_calls, test_walr_end_calls);
+		test_close_ownership_calls = 0;
+		test_close_ownership_fault_from = 3;
+		test_close_ownership_fault_to = 3;
+		test_close_ownership_fault_result = CLUSTER_NORMAL_STOP_PENDING;
+		UT_ASSERT_EQ(cluster_control_root_v3_normal_stop_close(&plan, &complete),
+					 CLUSTER_CONTROL_ROOT_ADMISSION_PENDING);
+		UT_ASSERT(!complete);
+		UT_ASSERT_EQ(test_actual_cf, NoLock);
+		test_close_ownership_fault_from = test_close_ownership_fault_to = 0;
+		UT_ASSERT_EQ(cluster_control_root_v3_normal_stop_close(&plan, &complete),
+					 CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+		UT_ASSERT(complete);
+		UT_ASSERT_EQ(test_actual_cf, NoLock);
+	}
+
+	/* Genuine INVALID rejection at every site remains fail-closed. */
+	for (unsigned site = 1; site <= 5; site++) {
+		uint8 before[66048];
+		ClusterPhase1FullStopPlan plan;
+		bool complete = true;
+		ClusterControlRootResult expected
+			= site == 1 ? CLUSTER_CONTROL_ROOT_INVALID_ARGUMENT : CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+		v2_close_fixture(before, &plan);
+		root_fixture_version3(before);
+		v2_write_roots(before);
+		test_close_ownership_calls = 0;
+		test_close_ownership_fault_from = site;
+		test_close_ownership_fault_to = site;
+		test_close_ownership_fault_result = CLUSTER_NORMAL_STOP_INVALID;
+		UT_ASSERT_EQ(cluster_control_root_v3_normal_stop_close(&plan, &complete), expected);
+		UT_ASSERT(!complete);
+		UT_ASSERT_EQ(test_actual_cf, NoLock);
+		UT_ASSERT_EQ(test_walr_begin_calls, test_walr_end_calls);
+		if (site <= 3)
+			v2_assert_primary_unchanged(before);
+	}
+	test_close_ownership_fault_from = test_close_ownership_fault_to = 0;
+}
+
 /* PGRAC: production config publisher, actual objects/root/thread inputs.
  * Only runtime authority/syscall timing and native-policy boundary are faked.
  * Author: SqlRush <sqlrush@gmail.com> */
@@ -20584,8 +20751,10 @@ struct ClusterWalCutV1 {
 };
 
 ClusterControlRootResult
-cluster_wal_cut_begin_v1(const ClusterWalSourceRef *source, ClusterWalCutV1 **out)
+cluster_wal_cut_begin_wait_v1(const ClusterWalSourceRef *source, ClusterWalCutV1 **out,
+							  uint64 *occupied)
 {
+	*occupied = 0;
 	UT_ASSERT(inputs_pin_held && test_actual_cf == NoLock);
 	UT_ASSERT(source->claim.identity.origin_node_id != cluster_node_id);
 	UT_ASSERT(*out == NULL);
@@ -20607,6 +20776,19 @@ cluster_wal_cut_poll_v1(ClusterWalCutV1 *cut, ClusterWalWriterFlushV1 *out)
 	}
 	*out = cut->accepted;
 	return CLUSTER_CONTROL_ROOT_OK_PRIMARY;
+}
+
+bool
+cluster_wal_cut_slot_busy_v1(uint64 revision)
+{
+	(void)revision;
+	return false;
+}
+
+ClusterControlRootResult
+cluster_wal_cut_wait_result_v1(const ClusterWalCutV1 *cut)
+{
+	return cut ? inputs_peer_result : CLUSTER_CONTROL_ROOT_STALE_TOKEN;
 }
 
 void
@@ -21349,7 +21531,17 @@ UT_TEST(test_wal_inputs_remote_confirmation_feeds_complete_contribution_plan)
 				 CLUSTER_CONTROL_ROOT_RECONFIG_WAIT);
 	UT_ASSERT(plan == NULL);
 	UT_ASSERT_EQ(records, 0);
+	UT_ASSERT_EQ(cluster_wal_inputs_waiting_cut_v1(inputs, false), CLUSTER_CONTROL_ROOT_ABSENT);
+	UT_ASSERT_EQ(cluster_wal_inputs_suspend_v1(inputs), CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+	UT_ASSERT(!inputs_pin_held);
+	UT_ASSERT_EQ(cluster_wal_inputs_waiting_cut_v1(inputs, true),
+				 CLUSTER_CONTROL_ROOT_RECONFIG_WAIT);
 	inputs_peer_confirm(peer);
+	UT_ASSERT_EQ(cluster_wal_inputs_waiting_cut_v1(inputs, false), CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+	UT_ASSERT_EQ(cluster_wal_inputs_waiting_cut_v1(inputs, true), CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+	UT_ASSERT_EQ(cluster_wal_inputs_waiting_cut_v1(inputs, false), CLUSTER_CONTROL_ROOT_ABSENT);
+	UT_ASSERT(!inputs_pin_held);
+	UT_ASSERT_EQ(cluster_wal_inputs_resume_v1(inputs), CLUSTER_CONTROL_ROOT_OK_PRIMARY);
 	UT_ASSERT_EQ(cluster_wal_inputs_contributions_v1(inputs, true, &plan, &records, &detail), 0);
 	UT_ASSERT_EQ(records, 2);
 	UT_ASSERT_EQ(cluster_thread_recovery_fabric_participant_count_v1(plan), 2);
@@ -21844,6 +22036,89 @@ UT_TEST(test_wal_inputs_missing_peer_or_pending_never_partial)
 		UT_ASSERT(inputs == NULL && !inputs_pin_held);
 		UT_ASSERT_EQ(test_actual_cf, NoLock);
 	}
+	MyBackendType = B_INVALID;
+}
+
+UT_TEST(test_wal_inputs_initialized_predecessor_needs_exact_installed_origin)
+{
+	ClusterWalInputsV1 *inputs = NULL;
+	ClusterWalSourceRef current = { 0 }, prior = { 0 }, saved, bad;
+	uint64 epoch;
+
+	/* Real creation ROOT, immutable INITIALIZED inputs, native checkpoints and
+	 * INSTALL for the complete sparse cohort; no prior admitted exit exists. */
+	test_first_start_binds_original_inputs_without_clean_exit();
+	if (ut_current_failed)
+		return;
+	cluster_node_id = 0;
+	MyBackendType = B_BG_WRITER;
+	inputs_pin_held = inputs_pin_refuse = inputs_pin_race = inputs_pin_throw = false;
+	inputs_pin_current = true;
+	inputs_exit_valid = false;
+	UT_ASSERT_EQ(cluster_wal_inputs_begin_v1(v2_storage, TEST_SYSID, &inputs), 0);
+	if (inputs == NULL)
+		return;
+	for (uint32 i = 0; i < cluster_wal_inputs_count_v1(inputs); i++) {
+		const ClusterWalInputV1 *item = cluster_wal_inputs_at_v1(inputs, i);
+		if (item->source.claim.identity.origin_node_id == 0) {
+			if (item->current)
+				current = item->source;
+			else
+				prior = item->source;
+		}
+	}
+	UT_ASSERT_EQ(prior.claim.identity.root_lineage_seq, 1);
+	UT_ASSERT_EQ(current.claim.identity.root_lineage_seq, 2);
+	test_self_incarnation = current.claim.identity.origin_owner_incarnation;
+	test_checkpoint_prefix_ref = current;
+	test_restart_ref = prior;
+	test_restart_ref_valid = test_wal_validated = true;
+	epoch = test_epoch;
+	test_initialized_writer_epoch = epoch;
+	UT_ASSERT(cluster_wal_inputs_local_predecessor_retired_v1(inputs, &prior, &current));
+	/* CLOSED/lineage alone, CLEAN INSTALL, another epoch or an unavailable
+	 * publication cannot qualify a never-served predecessor. */
+	test_initialized_writer_epoch = 0;
+	UT_ASSERT(!cluster_wal_inputs_local_predecessor_retired_v1(inputs, &prior, &current));
+	test_initialized_writer_epoch = epoch + 1;
+	UT_ASSERT(!cluster_wal_inputs_local_predecessor_retired_v1(inputs, &prior, &current));
+	test_initialized_writer_epoch = epoch;
+	test_wal_validated = false;
+	UT_ASSERT(!cluster_wal_inputs_local_predecessor_retired_v1(inputs, &prior, &current));
+	test_wal_validated = true;
+	test_restart_ref_valid = false;
+	UT_ASSERT(!cluster_wal_inputs_local_predecessor_retired_v1(inputs, &prior, &current));
+	test_restart_ref_valid = true;
+	saved = test_restart_ref;
+	test_restart_ref.claim.claim_sha256[0] ^= 1;
+	UT_ASSERT(!cluster_wal_inputs_local_predecessor_retired_v1(inputs, &prior, &current));
+	test_restart_ref = saved;
+	test_restart_ref.claim.identity.origin_owner_incarnation++;
+	UT_ASSERT(!cluster_wal_inputs_local_predecessor_retired_v1(inputs, &prior, &current));
+	test_restart_ref = saved;
+	bad = prior;
+	bad.claim.claim_sha256[0] ^= 1;
+	UT_ASSERT(!cluster_wal_inputs_local_predecessor_retired_v1(inputs, &bad, &current));
+	bad = current;
+	bad.claim.identity.origin_node_id++;
+	UT_ASSERT(!cluster_wal_inputs_local_predecessor_retired_v1(inputs, &prior, &bad));
+	test_checkpoint_prefix_ref.claim.claim_sha256[0] ^= 1;
+	UT_ASSERT(!cluster_wal_inputs_local_predecessor_retired_v1(inputs, &prior, &current));
+	test_checkpoint_prefix_ref = current;
+	/* A changed epoch during the qualification cannot escape as success. */
+	test_change_epoch_read = test_epoch_reads + 2;
+	UT_ASSERT(!cluster_wal_inputs_local_predecessor_retired_v1(inputs, &prior, &current));
+	test_change_epoch_read = 0;
+	test_epoch = epoch;
+	UT_ASSERT_EQ(cluster_wal_inputs_suspend_v1(inputs), 0);
+	UT_ASSERT(!cluster_wal_inputs_local_predecessor_retired_v1(inputs, &prior, &current));
+	UT_ASSERT_EQ(cluster_wal_inputs_resume_v1(inputs), 0);
+	UT_ASSERT(cluster_wal_inputs_local_predecessor_retired_v1(inputs, &prior, &current));
+	inputs_pin_current = false;
+	UT_ASSERT(!cluster_wal_inputs_local_predecessor_retired_v1(inputs, &prior, &current));
+	inputs_pin_current = true;
+	cluster_wal_inputs_release_v1(&inputs);
+	test_initialized_writer_epoch = 0;
 	MyBackendType = B_INVALID;
 }
 
@@ -22531,7 +22806,7 @@ main(int argc, char **argv)
 		return ut_failed_count ? 1 : 0;
 	}
 	if (getenv("PGRAC_PRE2_TEST_WAL_INPUTS") != NULL) {
-		UT_PLAN(35);
+		UT_PLAN(36);
 		UT_RUN(test_wal_inputs_cold_all_origins_exact_native_anchor);
 		UT_RUN(test_wal_inputs_cold_retained_generations_remain_distinct);
 		UT_RUN(test_wal_inputs_cold_terminal_and_pending_are_not_checkpoint_sources);
@@ -22558,6 +22833,7 @@ main(int argc, char **argv)
 		UT_RUN(test_wal_inputs_all_origins_exact_native_anchor);
 		UT_RUN(test_wal_inputs_missing_peer_or_pending_never_partial);
 		UT_RUN(test_wal_inputs_installed_predecessor_needs_exact_original_exit);
+		UT_RUN(test_wal_inputs_initialized_predecessor_needs_exact_installed_origin);
 		UT_RUN(test_wal_inputs_recovered_prefix_requires_exact_terminal_and_source);
 		UT_RUN(test_wal_inputs_recovered_prefix_never_outlives_original_scope);
 		UT_RUN(test_wal_inputs_recovered_owner_requires_installed_contiguous_history);
@@ -22577,7 +22853,14 @@ main(int argc, char **argv)
 		UT_DONE();
 		return ut_failed_count ? 1 : 0;
 	}
-	UT_PLAN(446);
+	if (getenv("PGRAC_CHECKPOINT_CLEANUP_ONLY") != NULL) {
+		UT_PLAN(1);
+		UT_RUN(test_checkpoint_cf_refusal_cannot_hide_staging_discard_failure);
+		UT_DONE();
+		return ut_failed_count ? 1 : 0;
+	}
+	UT_PLAN(449);
+	UT_RUN(test_checkpoint_cf_refusal_cannot_hide_staging_discard_failure);
 	UT_RUN(test_clean_restart_without_provider_keeps_collective_exit_and_actual_install);
 	UT_RUN(test_clean_restart_without_provider_refuses_missing_exit_formation_and_fence);
 	UT_RUN(test_serving_clean_restart_keeps_old_open_with_current_epoch);
@@ -22647,6 +22930,7 @@ main(int argc, char **argv)
 	UT_RUN(test_wal_inputs_all_origins_exact_native_anchor);
 	UT_RUN(test_wal_inputs_missing_peer_or_pending_never_partial);
 	UT_RUN(test_wal_inputs_installed_predecessor_needs_exact_original_exit);
+	UT_RUN(test_wal_inputs_initialized_predecessor_needs_exact_installed_origin);
 	UT_RUN(test_wal_inputs_recovered_prefix_requires_exact_terminal_and_source);
 	UT_RUN(test_wal_inputs_recovered_prefix_never_outlives_original_scope);
 	UT_RUN(test_wal_inputs_recovered_owner_requires_installed_contiguous_history);
@@ -22762,6 +23046,7 @@ main(int argc, char **argv)
 	UT_RUN(test_v3_publishers_do_not_fallback_or_weaken_physical_checks);
 	UT_RUN(test_v3_normal_close_sparse_pair_preserves_exact_roster);
 	UT_RUN(test_v3_normal_close_cannot_discard_foreign_pending_initialization);
+	UT_RUN(test_v3_normal_close_transient_ownership_pending_resamples_and_rejects_invalid);
 	UT_RUN(test_v3_runtime_retention_and_canonical_use_exact_new_root);
 	UT_RUN(test_v3_runtime_pending_is_not_stale_or_a_usable_view);
 	UT_RUN(test_shared_runtime_dispatches_only_startup_capable_root);

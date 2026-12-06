@@ -11,6 +11,13 @@
  *
  *-------------------------------------------------------------------------
  */
+
+/*
+ * PGRAC MODIFICATIONS
+ * Modified by: SqlRush <sqlrush@gmail.com>
+ *
+ * Expose the pending error message and its log detail.
+ */
 #ifndef ELOG_H
 #define ELOG_H
 
@@ -185,6 +192,7 @@ extern int	errmsg_plural(const char *fmt_singular, const char *fmt_plural,
 extern int	errdetail(const char *fmt,...) pg_attribute_printf(1, 2);
 extern int	errdetail_internal(const char *fmt,...) pg_attribute_printf(1, 2);
 
+extern int errdetail_log_pending_error(void);
 extern int	errdetail_log(const char *fmt,...) pg_attribute_printf(1, 2);
 
 extern int	errdetail_log_plural(const char *fmt_singular,
@@ -226,6 +234,7 @@ extern int	internalerrquery(const char *query);
 extern int	err_generic_string(int field, const char *str);
 
 extern int	geterrcode(void);
+extern const char *geterrmsg(void);
 extern int	geterrlevel(void);
 extern int	geterrposition(void);
 extern int	getinternalerrposition(void);

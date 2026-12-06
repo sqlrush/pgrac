@@ -581,6 +581,7 @@ main(void)
 	cluster_control_request_shmem_init();
 	retire_driver = cluster_control_request_driver_start();
 	cluster_shared_config = true;
+	cluster_lock_owner_register_exit_hook();
 	MyBackendType = B_LMON; /* Nonblocking release; ACKs are explicit above. */
 	UT_PLAN(12);
 	UT_RUN(ir_copied_set_compacts_without_losing_cleanup_owner);

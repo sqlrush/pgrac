@@ -15,6 +15,8 @@
  */
 #include "postgres.h"
 #include "cluster/cluster_page_wal.h"
+#include "cluster/cluster_block_io_trace.h"
+#include "cluster/cluster_inject.h"
 #include <unistd.h>
 
 #include "access/xlog.h"
@@ -44,6 +46,7 @@
 #include "storage/checksum.h"
 #include "storage/checksum_impl.h"
 #include "utils/resowner.h"
+#include "test_space_historical_wal.h"
 #include "unit_test.h"
 
 UT_DEFINE_GLOBALS();
@@ -106,10 +109,12 @@ static bool cluster_pcm_x_finish_retain_flush_error_context_pushed;
 static ErrorContextCallback *cluster_pcm_x_finish_retain_flush_error_context_previous;
 #ifdef ENABLE_INJECTION
 static bool cluster_pcm_x_finish_retain_flush_fault_active;
+#undef CLUSTER_INJECTION_POINT
 #define CLUSTER_INJECTION_POINT(name) ((void)0)
 #define cluster_injection_should_skip(name) false
 #endif
 static const ClusterThreadRecoveryFabricPlanV1 *fabric = (void *)1;
+static bool pi_read_only;
 static RfSideOnlinePlanV1 *side;
 static ResourceOwner source_owner = (void *)6;
 
@@ -290,6 +295,12 @@ fault(int at)
 		InterruptHoldoffCount = 0;
 		pg_re_throw();
 	}
+}
+
+bool
+cluster_thread_recovery_fabric_replay_allowed_v1(const ClusterThreadRecoveryFabricPlanV1 *p)
+{
+	return p == fabric && !pi_read_only;
 }
 
 const RfSideOnlinePlanV1 *
@@ -630,6 +641,30 @@ cluster_gcs_block_pi_write_note(BufferTag tag, uint64 scn)
 {
 	abort();
 }
+
+/* The original SPACE flush runs with pause injection and diagnostics off. */
+bool
+cluster_injection_is_armed(const char *name)
+{
+	UT_ASSERT(strcmp(name, "cluster-pcm-write-before-data") == 0);
+	return false;
+}
+
+void
+cluster_block_io_trace_note(BufferTag tag, const char *event, uint64 version, uint64 sequence,
+							uint32 holders)
+{
+	abort();
+}
+
+void
+cluster_block_io_trace_write(BufferDesc *buf, const char *bytes)
+{
+	UT_ASSERT(buf->buf_id >= 0 && buf->buf_id < NBuffers);
+	UT_ASSERT_NOT_NULL(bytes);
+	UT_ASSERT(writes > 0);
+}
+
 char *
 PageSetChecksumCopy(Page page, BlockNumber block)
 {
@@ -706,8 +741,8 @@ make_plan(void)
 			change.reservation.action = CLUSTER_SPACE_RESERVATION_INIT;
 			change.reservation.result = changes[0].before;
 			change.reservation.result_token = changes[0].before_token;
-			UT_ASSERT(cluster_space_structure_wal_encode(&change, structural_bytes,
-														 sizeof(structural_bytes)));
+			UT_ASSERT(cluster_space_structure_wal_reencode(&change, structural_bytes,
+														   sizeof(structural_bytes)));
 			decoded.main_data = (char *)structural_bytes;
 			decoded.main_data_len = sizeof(structural_bytes);
 			identity.record.info = XLOG_SMGR_SPACE_IDENTITY | XLR_SPECIAL_REL_UPDATE;
@@ -729,8 +764,8 @@ make_plan(void)
 			change.reservation.result.next_block = change.reservation.first_block = 5;
 			change.reservation.before_token = 80;
 			change.reservation.result_token = 19;
-			UT_ASSERT(cluster_space_structure_wal_encode(&change, structural_bytes,
-														 sizeof(structural_bytes)));
+			UT_ASSERT(cluster_space_structure_wal_reencode(&change, structural_bytes,
+														   sizeof(structural_bytes)));
 			decoded.main_data = (char *)structural_bytes;
 			decoded.main_data_len = sizeof(structural_bytes);
 			identity.record.info = XLOG_SMGR_SPACE_IDENTITY | XLR_SPECIAL_REL_UPDATE;
@@ -826,8 +861,7 @@ reset(void)
 		native_redo[i] = 100;
 		source_redo[i] = 100;
 		source_database[i] = 42;
-		UT_ASSERT(
-			cluster_space_reservation_wal_encode(&changes[i], payload[i], sizeof(payload[i])));
+		UT_ASSERT(historical_reservation_wal(&changes[i], payload[i], sizeof(payload[i])));
 		operations[i].kind = RF_SIDE_ONLINE_OPERATION_SPACE;
 		operations[i].space_key = key;
 		operations[i].owned_payload = payload[i];
@@ -894,6 +928,20 @@ static void
 space_end(void *arg, bool complete)
 {
 	UT_ASSERT(arg != NULL);
+}
+
+UT_TEST(test_pi_plan_never_acquires_a_space_apply_batch)
+{
+	ClusterSpaceRecoveryBatchV1 *batch = NULL;
+	reset();
+	pi_read_only = true;
+	UT_ASSERT(!cluster_space_recovery_preflight_v1(fabric, sources, 2, &batch));
+	UT_ASSERT_NULL(batch);
+	UT_ASSERT_EQ(writes, 0);
+	UT_ASSERT_EQ(syncs, 0);
+	UT_ASSERT(!pins && !locks && !hw_held);
+	cluster_space_recovery_destroy_v1(&batch);
+	pi_read_only = false;
 }
 
 UT_TEST(test_actual_reservation_install_and_repeat)
@@ -1262,7 +1310,7 @@ UT_TEST(test_interleaved_writers_use_durable_successor_before_suffix)
 	changes[1].before.next_block = changes[1].first_block = 9;
 	changes[1].result.next_block = 13;
 	changes[1].before_token = 7;
-	UT_ASSERT(cluster_space_reservation_wal_encode(&changes[1], payload[1], sizeof(payload[1])));
+	UT_ASSERT(historical_reservation_wal(&changes[1], payload[1], sizeof(payload[1])));
 	make_plan();
 	survivor_advance(9, 7, true);
 	UT_ASSERT(cluster_space_recovery_preflight_v1(fabric, sources, 2, &batch));
@@ -1472,7 +1520,7 @@ create_input(int shape)
 	changes[0].before.next_block = changes[0].first_block = 0;
 	changes[0].result.next_block = 4;
 	changes[1] = changes[0];
-	UT_ASSERT(cluster_space_reservation_wal_encode(&changes[1], payload[1], sizeof(payload[1])));
+	UT_ASSERT(historical_reservation_wal(&changes[1], payload[1], sizeof(payload[1])));
 	make_plan();
 	exists = shape != 0;
 	existing_blocks = shape < 2 ? 0 : (shape == 2 ? 1 : 2);
@@ -1873,8 +1921,7 @@ UT_TEST(test_compact_cold_history_successor_requires_physical_proof)
 		changes[1].before.next_block = changes[1].first_block = 9;
 		changes[1].result.next_block = 13;
 		changes[1].before_token = 7;
-		UT_ASSERT(
-			cluster_space_reservation_wal_encode(&changes[1], payload[1], sizeof(payload[1])));
+		UT_ASSERT(historical_reservation_wal(&changes[1], payload[1], sizeof(payload[1])));
 		make_plan();
 		survivor_advance(9, 7, durable);
 		before = pages[1];
@@ -2023,8 +2070,7 @@ compact_lifecycle(ClusterSpaceRecoveryInput inputs[4], ClusterSpaceColdSourceV1 
 	advance.result.next_block = 9;
 	advance.before_token = 19;
 	advance.result_token = 77;
-	UT_ASSERT(cluster_space_reservation_wal_encode(&advance, bytes[2],
-												   CLUSTER_SPACE_RESERVATION_WAL_BYTES));
+	UT_ASSERT(historical_reservation_wal(&advance, bytes[2], CLUSTER_SPACE_RESERVATION_WAL_BYTES));
 	drop = (ClusterSpaceStructureChange){ 0 };
 	drop.identity.action = CLUSTER_SPACE_WAL_TOMBSTONE;
 	drop.identity.nblocks = InvalidBlockNumber;
@@ -2041,7 +2087,7 @@ compact_lifecycle(ClusterSpaceRecoveryInput inputs[4], ClusterSpaceColdSourceV1 
 	drop.reservation.result.identity = drop.identity.result;
 	drop.reservation.before_token = 77;
 	drop.reservation.result_token = 88;
-	UT_ASSERT(cluster_space_structure_wal_encode(&drop, bytes[3], sizeof(bytes[3])));
+	UT_ASSERT(cluster_space_structure_wal_reencode(&drop, bytes[3], sizeof(bytes[3])));
 	for (int i = 0; i < 4; i++) {
 		inputs[i]
 			= (ClusterSpaceRecoveryInput){ bytes[i], i % 2 ? CLUSTER_SPACE_STRUCTURE_WAL_BYTES
@@ -2178,7 +2224,7 @@ UT_TEST(test_compact_cold_truncate_qualifies_history_advance_gap)
 		UT_ASSERT(cluster_space_structure_wal_decode(bytes[1], sizeof(bytes[1]), &truncate));
 		truncate.reservation.before.next_block = 9;
 		truncate.reservation.before_token = 7;
-		UT_ASSERT(cluster_space_structure_wal_encode(&truncate, bytes[1], sizeof(bytes[1])));
+		UT_ASSERT(cluster_space_structure_wal_reencode(&truncate, bytes[1], sizeof(bytes[1])));
 		survivor_advance(9, 7, durable);
 		cold_main_blocks = 9;
 		UT_ASSERT_EQ(cluster_space_cold_install_v1(&key, inputs, origin, 4, 1, SMGR_TRUNCATE_ALL),
@@ -2348,7 +2394,7 @@ UT_TEST(test_compact_cold_physical_refusal_precedes_all_prefix_mutations)
 	truncate.reservation.result.next_block = truncate.reservation.first_block = 2;
 	truncate.reservation.before_token = 80;
 	truncate.reservation.result_token = 19;
-	UT_ASSERT(cluster_space_structure_wal_encode(&truncate, bytes, sizeof(bytes)));
+	UT_ASSERT(cluster_space_structure_wal_reencode(&truncate, bytes, sizeof(bytes)));
 	inputs[2] = (ClusterSpaceRecoveryInput){ bytes, sizeof(bytes) };
 	origins[2] = (ClusterSpaceColdSourceV1){ 2, 160 };
 	memcpy(before, pages, sizeof(before));
@@ -2366,7 +2412,7 @@ UT_TEST(test_compact_cold_physical_refusal_precedes_all_prefix_mutations)
 int
 main(void)
 {
-	UT_PLAN(47);
+	UT_PLAN(48);
 	UT_RUN(test_compact_cold_vm_shrink_does_not_shrink_main);
 	UT_RUN(test_compact_cold_named_shrink_runs_even_when_space_is_already_durable);
 	UT_RUN(test_compact_cold_unrequested_shrink_does_not_inspect_or_modify_data);
@@ -2406,6 +2452,7 @@ main(void)
 	UT_RUN(test_install_then_survivor_extend_then_retry);
 	UT_RUN(test_successor_cache_without_physical_proof_refuses);
 	UT_RUN(test_actual_reservation_install_and_repeat);
+	UT_RUN(test_pi_plan_never_acquires_a_space_apply_batch);
 	UT_RUN(test_sources_and_structure_refuse_before_mutation);
 	UT_RUN(test_target_and_late_authority_refuse);
 	UT_RUN(test_disk_failure_never_completes);

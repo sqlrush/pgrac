@@ -302,8 +302,9 @@ reuse_read(RelFileLocator locator pg_attribute_unused(), ForkNumber forknum, Blo
 }
 
 static bool
-reuse_lock(Buffer buffer)
+reuse_lock(Buffer buffer, bool before_publication)
 {
+	UT_ASSERT(before_publication);
 	Assert(buffer == 1 && reuse_pins == 1 && reuse_xlocks == 0);
 	reuse_locks++;
 	if (reuse_locks == reuse_fail_lock)
@@ -417,7 +418,8 @@ reuse_xlog_abort(GenericXLogState *state)
 #define smgrnblocks(smgr, forknum)                                                                 \
 	((void)(smgr), (void)(forknum), reuse_receipt.target.block_number + 1)
 #define ReadBufferWithoutRelcache reuse_read
-#define ClusterLockBufferExclusiveRetryAware reuse_lock
+#define ClusterLockBufferForCleanout(buffer, before_publication)                                   \
+	reuse_lock(buffer, before_publication)
 #define LockBuffer reuse_unlock
 #define ReleaseBuffer reuse_release
 #define UnlockReleaseBuffer reuse_unlock_release
@@ -438,7 +440,7 @@ reuse_xlog_abort(GenericXLogState *state)
 #undef smgrexists
 #undef smgrnblocks
 #undef ReadBufferWithoutRelcache
-#undef ClusterLockBufferExclusiveRetryAware
+#undef ClusterLockBufferForCleanout
 #undef LockBuffer
 #undef ReleaseBuffer
 #undef UnlockReleaseBuffer
@@ -752,6 +754,24 @@ UT_TEST(test_malformed_page_and_tuple_geometry_retains_without_write)
 			break;
 		}
 		reuse_expect_retained();
+	}
+}
+
+UT_TEST(test_deferred_cleaner_receipt_progresses_on_the_next_pass)
+{
+	for (int lock = 1; lock <= 2; lock++) {
+		reuse_setup(true);
+		reuse_fail_lock = lock;
+		reuse_expect_retained();
+		UT_ASSERT_EQ(reuse_locks, lock);
+		UT_ASSERT_EQ(reuse_pins, 0);
+		UT_ASSERT_EQ(reuse_enters, reuse_leaves);
+		/* The next pass reobserves this same APPLIED receipt. */
+		reuse_fail_lock = 0;
+		UT_ASSERT(reuse_run());
+		UT_ASSERT_EQ(reuse_handle.participant->cleaned_count, 1);
+		UT_ASSERT_EQ(reuse_pins, 0);
+		UT_ASSERT_EQ(reuse_xlocks, 0);
 	}
 }
 
@@ -2030,7 +2050,8 @@ UT_TEST(test_shared_cleaner_missing_identity_retains_receipt_without_mutation)
 int
 main(void)
 {
-	UT_PLAN(49);
+	UT_PLAN(50);
+	UT_RUN(test_deferred_cleaner_receipt_progresses_on_the_next_pass);
 	UT_RUN(test_aborted_history_final_guard_rejects_change_after_second_current);
 	UT_RUN(test_aborted_history_retires_only_with_all_three_proofs_without_floor);
 	UT_RUN(test_aborted_history_never_uses_absence_of_live_owner_as_abort_proof);

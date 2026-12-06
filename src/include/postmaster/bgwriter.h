@@ -32,6 +32,8 @@ extern void CheckpointerMain(void) pg_attribute_noreturn();
 
 extern void RequestCheckpoint(int flags);
 #ifdef USE_PGRAC_CLUSTER
+/* Set by the original retained bgwriter after its final stats flush. */
+extern bool BgWriterStatsRetired;
 /* Actual startup file-sync completion, not a checkpoint or writer grant. */
 extern bool RequestStartupSync(void);
 #endif

@@ -79,6 +79,9 @@
  * PGRAC MODIFICATIONS
  *	  Modified by: SqlRush <sqlrush@gmail.com>
  *
+ *	  Guard runtime postmaster wait-queue entry while allowing original
+ *	  initialization and shared-memory exit locking.
+ *
  *	  Use the held-LWLock ceiling exported by storage/lwlock.h so cluster
  *	  shared-memory sizing and the lock manager share one definition.
  *
@@ -87,6 +90,10 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+#ifdef USE_PGRAC_CLUSTER
+#include "cluster/cluster_content_trace.h"
+#include "cluster/cluster_pcm_lock.h"
+#endif
 
 #include "miscadmin.h"
 #include "pg_trace.h"
@@ -105,6 +112,15 @@
 #include "utils/hsearch.h"
 #endif
 
+
+#if defined(USE_PGRAC_CLUSTER) && defined(USE_ASSERT_CHECKING)
+/* PGRAC: initialization and exit callbacks retain their original locking. */
+bool PostmasterLWLockWaitForbidden = false;
+#define AssertPostmasterLWLockMayWait() \
+	Assert(!(PostmasterLWLockWaitForbidden && !IsUnderPostmaster && MyProc == NULL))
+#else
+#define AssertPostmasterLWLockMayWait() ((void)0)
+#endif
 
 /* We use the ShmemLock spinlock to protect LWLockCounter */
 extern slock_t *ShmemLock;
@@ -805,6 +821,10 @@ LWLockInitialize(LWLock *lock, int tranche_id)
 static inline void
 LWLockReportWaitStart(LWLock *lock)
 {
+#ifdef USE_PGRAC_CLUSTER
+	if (MyProc != NULL)
+		cluster_content_trace_native_wait_set(lock, MyProc->lwWaitMode);
+#endif
 	pgstat_report_wait_start(PG_WAIT_LWLOCK | lock->tranche);
 }
 
@@ -814,6 +834,9 @@ LWLockReportWaitStart(LWLock *lock)
 static inline void
 LWLockReportWaitEnd(void)
 {
+#ifdef USE_PGRAC_CLUSTER
+	cluster_content_trace_native_wait_clear();
+#endif
 	pgstat_report_wait_end();
 }
 
@@ -1246,6 +1269,8 @@ LWLockAcquire(LWLock *lock, LWLockMode mode)
 
 	Assert(mode == LW_SHARED || mode == LW_EXCLUSIVE);
 
+	AssertPostmasterLWLockMayWait();
+
 	PRINT_LWDEBUG("LWLockAcquire", lock, mode);
 
 #ifdef LWLOCK_STATS
@@ -1382,6 +1407,9 @@ LWLockAcquire(LWLock *lock, LWLockMode mode)
 	/* Add lock to list of locks held by this backend */
 	held_lwlocks[num_held_lwlocks].lock = lock;
 	held_lwlocks[num_held_lwlocks++].mode = mode;
+#ifdef USE_PGRAC_CLUSTER
+	cluster_content_trace_lock_changed(lock);
+#endif
 
 	/*
 	 * Fix the process wait semaphore's count for any absorbed wakeups.
@@ -1433,6 +1461,9 @@ LWLockConditionalAcquire(LWLock *lock, LWLockMode mode)
 		/* Add lock to list of locks held by this backend */
 		held_lwlocks[num_held_lwlocks].lock = lock;
 		held_lwlocks[num_held_lwlocks++].mode = mode;
+#ifdef USE_PGRAC_CLUSTER
+		cluster_content_trace_lock_changed(lock);
+#endif
 		if (TRACE_POSTGRESQL_LWLOCK_CONDACQUIRE_ENABLED())
 			TRACE_POSTGRESQL_LWLOCK_CONDACQUIRE(T_NAME(lock), mode);
 	}
@@ -1466,6 +1497,8 @@ LWLockAcquireOrWait(LWLock *lock, LWLockMode mode)
 #endif
 
 	Assert(mode == LW_SHARED || mode == LW_EXCLUSIVE);
+
+	AssertPostmasterLWLockMayWait();
 
 	PRINT_LWDEBUG("LWLockAcquireOrWait", lock, mode);
 
@@ -1557,6 +1590,9 @@ LWLockAcquireOrWait(LWLock *lock, LWLockMode mode)
 		/* Add lock to list of locks held by this backend */
 		held_lwlocks[num_held_lwlocks].lock = lock;
 		held_lwlocks[num_held_lwlocks++].mode = mode;
+#ifdef USE_PGRAC_CLUSTER
+		cluster_content_trace_lock_changed(lock);
+#endif
 		if (TRACE_POSTGRESQL_LWLOCK_ACQUIRE_OR_WAIT_ENABLED())
 			TRACE_POSTGRESQL_LWLOCK_ACQUIRE_OR_WAIT(T_NAME(lock), mode);
 	}
@@ -1638,6 +1674,8 @@ LWLockWaitForVar(LWLock *lock, uint64 *valptr, uint64 oldval, uint64 *newval)
 
 	lwstats = get_lwlock_stats_entry(lock);
 #endif
+
+	AssertPostmasterLWLockMayWait();
 
 	PRINT_LWDEBUG("LWLockWaitForVar", lock, LW_WAIT_UNTIL_FREE);
 
@@ -1815,8 +1853,8 @@ LWLockUpdateVar(LWLock *lock, uint64 *valptr, uint64 val)
 /*
  * LWLockRelease - release a previously acquired lock
  */
-void
-LWLockRelease(LWLock *lock)
+static void
+LWLockReleaseInternal(LWLock *lock, bool source_progress pg_attribute_unused())
 {
 	LWLockMode mode;
 	uint32 oldstate;
@@ -1836,6 +1874,9 @@ LWLockRelease(LWLock *lock)
 
 	mode = held_lwlocks[i].mode;
 
+#ifdef USE_PGRAC_CLUSTER
+	cluster_content_trace_lock_invalidating(lock);
+#endif
 	num_held_lwlocks--;
 	for (; i < num_held_lwlocks; i++)
 		held_lwlocks[i] = held_lwlocks[i + 1];
@@ -1878,11 +1919,38 @@ LWLockRelease(LWLock *lock)
 		LWLockWakeup(lock);
 	}
 
+#ifdef USE_PGRAC_CLUSTER
+	/* Publish only after the lock and its native waiter handoff are released.
+	 * The notifier is lock-free and is inert without a deferred source task. */
+	if (lock->tranche == LWTRANCHE_BUFFER_CONTENT && source_progress)
+		cluster_pcm_lock_resource_x_source_drain_content_released();
+	cluster_content_trace_lock_changed(lock);
+#endif
+
 	/*
 	 * Now okay to allow cancel/die interrupts.
 	 */
 	RESUME_INTERRUPTS();
 }
+
+void
+LWLockRelease(LWLock *lock)
+{
+	LWLockReleaseInternal(lock, true);
+}
+
+#ifdef USE_PGRAC_CLUSTER
+/* A source probe that only observes active ITL must not wake itself. Keep
+ * the ordinary waiter handoff, tracing and interrupt release unchanged.
+ * No page, native ownership or IO state may have changed under this lock.
+ * Author: SqlRush <sqlrush@gmail.com> */
+void
+LWLockReleaseWithoutSourceProgress(LWLock *lock)
+{
+	Assert(lock->tranche == LWTRANCHE_BUFFER_CONTENT);
+	LWLockReleaseInternal(lock, false);
+}
+#endif
 
 /*
  * LWLockReleaseClearVar - release a previously acquired lock, reset variable
@@ -1927,6 +1995,9 @@ LWLockReleaseAll(void)
 	}
 
 	Assert(num_held_lwlocks == 0);
+#ifdef USE_PGRAC_CLUSTER
+	cluster_content_trace_error_cleanup();
+#endif
 }
 
 

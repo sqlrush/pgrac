@@ -50,6 +50,7 @@ typedef struct ClusterLockOwner {
 	ClusterLockOwnerState state;
 } ClusterLockOwner;
 
+extern void cluster_lock_owner_register_exit_hook(void);
 extern bool cluster_lock_owner_install(ClusterLockOwner *owner);
 extern ClusterLockAcquireResult cluster_lock_owner_acquire(ClusterLockOwner *owner);
 extern ClusterLockAcquireResult cluster_lock_owner_acquire_poll(ClusterLockOwner *owner);

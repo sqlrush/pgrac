@@ -72,6 +72,7 @@
 #include "cluster/cluster_gcs_reqid.h"
 #include "cluster/cluster_pcm_lock.h" /* PcmLockTransition */
 #include "cluster/cluster_pcm_x_bufmgr.h"
+#include "cluster/cluster_wait_probe.h"
 #include "cluster/cluster_semantic_activation.h"
 #include "cluster/cluster_sf_dep.h" /* ClusterSfDepVec / max origins */
 #include "cluster/cluster_terminal_ref_census.h"
@@ -81,14 +82,120 @@
 
 #ifdef USE_PGRAC_CLUSTER
 
+/* Diagnostic evidence copied at an acquisition return. No wire or shared state. */
+typedef struct ClusterWriterFailure {
+	const char *function;
+	int line;
+	const char *predicate;
+	uint64 actual;
+	uint64 expected;
+	ResourceXDecodedCommon request;
+	ClusterPcmDecisionKind decision;
+	bool unissued;
+} ClusterWriterFailure;
+
+static inline void
+cluster_writer_failure_set(ClusterWriterFailure *cause, const char *function, int line,
+						   const char *predicate, uint64 actual, uint64 expected)
+{
+	if (cause == NULL)
+		return;
+	cause->function = function;
+	cause->line = line;
+	cause->predicate = predicate;
+	cause->actual = actual;
+	cause->expected = expected;
+	cause->decision = CLUSTER_PCM_DECISION_NONE;
+	cause->unissued = false;
+}
+
+static inline void
+cluster_writer_failure_decided(ClusterWriterFailure *cause, const char *function, int line,
+							   ClusterPcmDecision decision)
+{
+	if (cause) {
+		cluster_writer_failure_set(cause, function, line, decision.predicate, decision.actual,
+								   decision.expected);
+		cause->decision = decision.kind;
+	}
+}
+
+/* Used only on the false side of a checked invariant, under its original lock. */
+static inline bool
+cluster_writer_failure_at(ClusterWriterFailure *cause, const char *function, int line,
+						  const char *predicate, uint64 actual, uint64 expected)
+{
+	cluster_writer_failure_set(cause, function, line, predicate, actual, expected);
+	return true;
+}
+
+/* Stack-only observations; authority stays in the original PCM round. */
+typedef struct ClusterGcsFirstFill {
+	ClusterWriterFailure failure;
+	ClusterSemanticAdmissionToken admission;
+	ResourceXGateSnapshot gate;
+	ResourceXDecodedFrame prepared;
+	ResourceXDecodedAcquireIntent episode;
+	ResourceXInstallClaimJoinObservation observation;
+	ResourceXAcquireRoundWait prior_wait;
+	uint64 master_session;
+	uint64 s_write_generation; /* Native witness sampled before S conversion. */
+	int32 master_node;
+	uint32 requester_connection;
+	uint32 master_connection;
+	bool preparing;
+	bool round_prepared;
+	bool send_expired;			/* Caller must still prove the prepared E was never issued. */
+	bool periodic_writer;		/* Permit deferring a proven, unissued freeze. */
+	bool resample_torn_session; /* Unissued resident S can withdraw and reobserve once. */
+} ClusterGcsFirstFill;
+
+/* One S/X request on the original owned reservation. Joining evidence does
+ * not install bytes, commit native ownership or activate an X writer. */
+extern ResourceXApplyResult
+cluster_gcs_block_acquire_begin(BufferDesc *buf, const ClusterPcmOwnSnapshot *base, uint64 token,
+								uint8 path, uint8 target_mode, ClusterGcsFirstFill *fill);
+/* Absolute monotonic deadline before the original handoff; zero is unbounded. */
+extern ResourceXApplyResult
+cluster_gcs_block_acquire_begin_until(BufferDesc *buf, const ClusterPcmOwnSnapshot *base,
+									  uint64 token, uint8 path, uint8 target_mode,
+									  uint64 deadline_us, ClusterGcsFirstFill *fill);
+extern ResourceXApplyResult cluster_gcs_block_first_fill_begin(BufferDesc *buf,
+															   const ClusterPcmOwnSnapshot *base,
+															   uint64 token,
+															   ClusterGcsFirstFill *fill);
+/* Shares the stack request/wait context; native resident installation is
+ * separate from joining a master decision. Only N/CURRENT or N/PI -> S. */
+extern ResourceXApplyResult cluster_gcs_block_resident_read_begin(BufferDesc *buf,
+																  const ClusterPcmOwnSnapshot *base,
+																  uint64 token,
+																  ClusterGcsFirstFill *fill);
+extern ResourceXApplyResult cluster_gcs_block_first_fill_wait(ClusterGcsFirstFill *fill);
+extern void cluster_gcs_block_first_fill_end(ClusterGcsFirstFill *fill);
+/* Same episode's physical owner, outside content/header/entry locks.
+ * Unavailable authentication observations wait locally; no new REQUEST. */
+extern ResourceXApplyResult cluster_gcs_block_acquire_domain_recheck_exact(
+	const ResourceXInstallClaimJoinObservation *observation,
+	const ClusterSemanticAdmissionToken *admission);
+
 /* One bounded, local requester-delivery callback on the existing LMS loop.
  * No wire ownership or foreground success is implied by this result. */
 extern ResourceXApplyResult
 cluster_gcs_block_resource_x_delivery_tick(const ResourceXAcquisitionRef *ref);
+extern ResourceXApplyResult
+cluster_gcs_block_resource_x_master_durable_tick(const ResourceXMasterDurableWork *work);
+extern ResourceXApplyResult
+cluster_gcs_block_resource_x_bootstrap_tick(const ResourceXBootstrapWork *work);
 
 /* One bounded source-side callback; claims the existing continuous pin. */
 extern ResourceXApplyResult
 cluster_gcs_block_resource_x_source_finish_tick(const ResourceXAcquisitionRef *ref);
+struct RfPageOnlinePlanV1;
+extern ResourceXApplyResult cluster_gcs_block_resource_x_source_coverage_capture(
+	const ResourceXSourceDrainWork *work, const ResourceXDecodedFrame *expected,
+	const ClusterPcmSourceCoverage *coverage, const char **coverage_failure);
+extern ResourceXApplyResult
+cluster_gcs_block_resource_x_source_drain_tick(const ResourceXSourceDrainWork *work);
 
 /* Stage 8 8.15-PRE-CAP D1: diagnostic-only failure axes.  These values are
  * process-internal observability, not wire outcomes or a second authority.
@@ -398,9 +505,9 @@ cluster_gcs_resource_x_target_retained_predecessor_retry_exact(
 {
 	if (action != RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED || direct_init || join_only
 		|| before_x == NULL || live_n == NULL || live_result != CLUSTER_PCM_OWN_OK
-		|| !retained_pair_exact || !retained_buffer_exact || !authority_recheck_allows_resample
-		|| now_us == 0 || now_us == UINT64_MAX || absolute_deadline_us == 0
-		|| absolute_deadline_us == UINT64_MAX)
+		|| (!retained_pair_exact && live_n->flags != PCM_OWN_FLAG_REVOKING)
+		|| !retained_buffer_exact || !authority_recheck_allows_resample || now_us == 0
+		|| now_us == UINT64_MAX || absolute_deadline_us == 0 || absolute_deadline_us == UINT64_MAX)
 		return false;
 	if (!BufferTagsEqual(&before_x->tag, &live_n->tag) || before_x->pcm_state != (uint8)PCM_STATE_X
 		|| before_x->flags != 0 || before_x->generation == 0
@@ -555,6 +662,10 @@ cluster_gcs_resource_x_remote_s_failure_decide(ResourceXRemoteSStage stage,
  * half-old identity.  Zero is a valid value for INITIAL epoch and for the
  * registered RDMA connection generation; the explicit *_valid bits carry
  * presence. */
+/* Bounded, process-local observation; never changes an acquisition result. */
+extern void cluster_gcs_block_acquire_stale_observe(const char *name, uint64 left, uint64 right,
+													bool failed);
+
 typedef struct ClusterGcsPcmXAuthSample {
 	uint64 session_before;
 	uint64 session_after;
@@ -612,6 +723,13 @@ cluster_gcs_pcm_x_auth_sample_classify(const ClusterGcsPcmXAuthSample *sample,
 	if (sample->connection_generation_before != sample->connection_generation_after)
 		return PCM_X_SESSION_AUTH_CONNECTION_TORN;
 	return PCM_X_SESSION_AUTH_OK;
+}
+
+static inline bool
+cluster_gcs_pcm_x_auth_sample_changed(PcmXSessionAuthResult result)
+{
+	return result == PCM_X_SESSION_AUTH_SLOT_TORN || result == PCM_X_SESSION_AUTH_EPOCH_TORN
+		   || result == PCM_X_SESSION_AUTH_CONNECTION_TORN;
 }
 
 /* These results mean an observation is unavailable, not that identity is
@@ -1368,6 +1486,18 @@ StaticAssertDecl(sizeof(GcsBlockRequestPayload) == 64,
  *	leaves it 0 → existing conservative path unchanged (inv ①).  ABI stays
  *	64B (reserved-byte overlay). */
 static inline void
+GcsBlockRequestPayloadSetReadMiss(GcsBlockRequestPayload *p, bool enabled)
+{
+	p->reserved_0[6] = enabled ? 1 : 0;
+}
+
+static inline bool
+GcsBlockRequestPayloadIsReadMiss(const GcsBlockRequestPayload *p)
+{
+	return p->reserved_0[6] == 1;
+}
+
+static inline void
 GcsBlockRequestPayloadSetCleanEligible(GcsBlockRequestPayload *p, bool eligible)
 {
 	p->reserved_0[0] = eligible ? (uint8)1 : (uint8)0;
@@ -1724,6 +1854,243 @@ StaticAssertDecl(sizeof(GcsBlockForwardPayload) == 64,
 StaticAssertDecl(offsetof(GcsBlockForwardPayload, expected_pi_watermark_scn_bytes) == 49,
 				 "spec-2.41 D1 — expected_pi_watermark_scn_bytes[8] must land at "
 				 "offset 49 immediately after transition_id byte at offset 48");
+
+/* First-fill reuses the existing families; markers never grant by themselves. */
+#define GCS_BLOCK_FORWARD_KIND_FIRST_FILL_S ((uint8)12)
+#define GCS_BLOCK_PENDING_S_REPLY_MARK ((uint8)0x53)
+#define GCS_BLOCK_DONE_PENDING_S_CONFIRM ((uint8)0xa1)
+#define GCS_BLOCK_DONE_PENDING_S_NACK ((uint8)0xa2)
+#define GCS_BLOCK_DONE_PENDING_S_HOLDER ((uint8)0xa3)
+#define GCS_BLOCK_DONE_PENDING_S_RETIRED ((uint8)0xa4)
+#define GCS_BLOCK_DONE_PENDING_S_RETURN ((uint8)0xa5)
+#define GCS_BLOCK_DONE_PENDING_S_RETURNED ((uint8)0xa6)
+#define GCS_BLOCK_DONE_PENDING_S_SEAL ((uint8)0xa7)
+#define GCS_BLOCK_DONE_PENDING_S_SEALED ((uint8)0xa8)
+#define GCS_BLOCK_INVALIDATE_KIND_PENDING_S ((uint8)2)
+
+static inline bool
+GcsBlockForwardPayloadIsFirstFillS(const GcsBlockForwardPayload *p)
+{
+	return p != NULL && p->reserved_0[6] == GCS_BLOCK_FORWARD_KIND_FIRST_FILL_S;
+}
+
+/* First-fill extends the existing family without reusing generic flag bytes. */
+typedef struct GcsBlockFirstFillForwardPayload {
+	GcsBlockForwardPayload forward;
+	uint64 binding_generation;
+	uint32 service_generation;
+	uint32 reserved;
+} GcsBlockFirstFillForwardPayload;
+StaticAssertDecl(sizeof(GcsBlockFirstFillForwardPayload) == 80,
+				 "first-fill source service wire size");
+
+static inline bool
+GcsBlockFirstFillForwardPayloadValid(const void *payload, uint32 bytes)
+{
+	const GcsBlockFirstFillForwardPayload *p = payload;
+	const GcsBlockForwardPayload *f;
+	if (p == NULL || bytes != sizeof(*p))
+		return false;
+	f = &p->forward;
+	return GcsBlockForwardPayloadIsFirstFillS(f) && f->transition_id == PCM_TRANS_N_TO_S
+		   && f->request_id != 0 && f->request_id != UINT64_MAX && f->epoch != 0
+		   && f->epoch != UINT64_MAX && f->original_requester_node >= 0
+		   && f->original_requester_node < 32 && f->master_node >= 0 && f->master_node < 32
+		   && f->requester_backend_id > 0 && f->reserved_0[0] <= 1 && f->reserved_0[1] == 0
+		   && f->reserved_0[2] == 0 && f->reserved_0[3] == f->reserved_0[0] && f->reserved_0[4] == 0
+		   && f->reserved_0[5] == 0 && p->binding_generation != 0
+		   && p->binding_generation != UINT64_MAX && p->service_generation != 0
+		   && p->service_generation != UINT32_MAX && p->reserved == 0;
+}
+
+static inline bool
+GcsBlockFirstFillForwardPayloadGrant(const GcsBlockFirstFillForwardPayload *p, int32 holder,
+									 ClusterPcmReadGrant *grant)
+{
+	if (!GcsBlockFirstFillForwardPayloadValid(p, sizeof(*p)) || grant == NULL || holder < 0
+		|| holder >= 32 || holder == p->forward.original_requester_node)
+		return false;
+	memset(grant, 0, sizeof(*grant));
+	grant->key.tag = p->forward.tag;
+	grant->key.request_id = p->forward.request_id;
+	grant->key.epoch = p->forward.epoch;
+	grant->key.requester_node = p->forward.original_requester_node;
+	grant->key.backend_id = p->forward.requester_backend_id;
+	grant->binding_generation = p->binding_generation;
+	grant->service_generation = p->service_generation;
+	grant->holder_node = holder;
+	grant->holder_was_x = p->forward.reserved_0[0] != 0;
+	return true;
+}
+static inline bool
+GcsBlockReplyHeaderHasPendingS(const GcsBlockReplyHeader *p)
+{
+	if (p == NULL || p->reserved_0[5] != GCS_BLOCK_PENDING_S_REPLY_MARK
+		|| p->transition_id != PCM_TRANS_N_TO_S)
+		return false;
+	for (int i = 0; i < 5; i++)
+		if (p->reserved_0[i] != 0)
+			return false;
+	return p->status == GCS_BLOCK_REPLY_GRANTED
+		   || p->status == GCS_BLOCK_REPLY_GRANTED_STORAGE_FALLBACK
+		   || p->status == GCS_BLOCK_REPLY_GRANTED_FROM_HOLDER
+		   || p->status == GCS_BLOCK_REPLY_S_GRANTED_XHOLDER_DOWNGRADE;
+}
+static inline bool
+GcsBlockDonePayloadPendingSKey(const GcsBlockDonePayload *p, ClusterPcmReadGrantKey *key)
+{
+	bool holder_action;
+	bool return_action;
+	if (p == NULL || key == NULL || p->transition_id != PCM_TRANS_N_TO_S
+		|| (p->reserved_0[0] != GCS_BLOCK_DONE_PENDING_S_CONFIRM
+			&& p->reserved_0[0] != GCS_BLOCK_DONE_PENDING_S_NACK
+			&& p->reserved_0[0] != GCS_BLOCK_DONE_PENDING_S_HOLDER
+			&& p->reserved_0[0] != GCS_BLOCK_DONE_PENDING_S_RETIRED
+			&& p->reserved_0[0] != GCS_BLOCK_DONE_PENDING_S_RETURN
+			&& p->reserved_0[0] != GCS_BLOCK_DONE_PENDING_S_RETURNED
+			&& p->reserved_0[0] != GCS_BLOCK_DONE_PENDING_S_SEAL
+			&& p->reserved_0[0] != GCS_BLOCK_DONE_PENDING_S_SEALED)
+		|| p->reserved_0[1] >= 32 || p->request_id == 0 || p->epoch == 0
+		|| p->requester_backend_id <= 0 || p->sender_node < 0 || p->sender_node >= 32)
+		return false;
+	return_action = p->reserved_0[0] == GCS_BLOCK_DONE_PENDING_S_RETURN
+					|| p->reserved_0[0] == GCS_BLOCK_DONE_PENDING_S_RETURNED
+					|| p->reserved_0[0] == GCS_BLOCK_DONE_PENDING_S_SEAL
+					|| p->reserved_0[0] == GCS_BLOCK_DONE_PENDING_S_SEALED;
+	holder_action = return_action || p->reserved_0[0] == GCS_BLOCK_DONE_PENDING_S_HOLDER
+					|| (p->reserved_0[0] == GCS_BLOCK_DONE_PENDING_S_NACK
+						&& p->sender_node != p->reserved_0[1]);
+	if (holder_action) {
+		uint64 binding;
+		uint32 generation;
+		memcpy(&binding, &p->reserved_0[2], sizeof(binding));
+		memcpy(&generation, &p->reserved_0[10], sizeof(generation));
+		if ((!return_action && p->sender_node == p->reserved_0[1]) || binding == 0
+			|| binding == UINT64_MAX || generation == 0 || generation == UINT32_MAX
+			|| p->reserved_0[14] > 1)
+			return false;
+		if (return_action
+			&& (p->reserved_0[15] == 0 || p->reserved_0[15] > 32
+				|| p->reserved_0[15] - 1 == p->reserved_0[1]
+				|| ((p->reserved_0[0] == GCS_BLOCK_DONE_PENDING_S_RETURN
+					 || p->reserved_0[0] == GCS_BLOCK_DONE_PENDING_S_SEALED)
+					&& p->reserved_0[15] - 1 != p->sender_node)))
+			return false;
+	}
+	for (int i = return_action ? 16 : (holder_action ? 15 : 2); i < (int)sizeof(p->reserved_0); i++)
+		if (p->reserved_0[i] != 0)
+			return false;
+	memset(key, 0, sizeof(*key));
+	key->tag = p->tag;
+	key->request_id = p->request_id;
+	key->epoch = p->epoch;
+	key->requester_node = p->reserved_0[1];
+	key->backend_id = p->requester_backend_id;
+	return return_action || p->reserved_0[0] == GCS_BLOCK_DONE_PENDING_S_NACK
+		   || p->reserved_0[0] == GCS_BLOCK_DONE_PENDING_S_HOLDER
+		   || p->reserved_0[0] == GCS_BLOCK_DONE_PENDING_S_RETIRED
+		   || p->sender_node == key->requester_node;
+}
+
+static inline void
+GcsBlockDonePayloadSetPendingSService(GcsBlockDonePayload *p, const ClusterPcmReadGrant *service)
+{
+	memcpy(&p->reserved_0[2], &service->binding_generation, sizeof(uint64));
+	memcpy(&p->reserved_0[10], &service->service_generation, sizeof(uint32));
+	p->reserved_0[14] = service->holder_was_x ? 1 : 0;
+	if (p->reserved_0[0] == GCS_BLOCK_DONE_PENDING_S_RETURN
+		|| p->reserved_0[0] == GCS_BLOCK_DONE_PENDING_S_RETURNED
+		|| p->reserved_0[0] == GCS_BLOCK_DONE_PENDING_S_SEAL
+		|| p->reserved_0[0] == GCS_BLOCK_DONE_PENDING_S_SEALED)
+		p->reserved_0[15] = (uint8)(service->holder_node + 1);
+}
+
+static inline bool
+GcsBlockDonePayloadPendingSService(const GcsBlockDonePayload *p, ClusterPcmReadGrant *service)
+{
+	ClusterPcmReadGrantKey key;
+	if (service == NULL || !GcsBlockDonePayloadPendingSKey(p, &key)
+		|| (p->sender_node == key.requester_node
+			&& p->reserved_0[0] != GCS_BLOCK_DONE_PENDING_S_RETURNED
+			&& p->reserved_0[0] != GCS_BLOCK_DONE_PENDING_S_SEAL)
+		|| (p->reserved_0[0] != GCS_BLOCK_DONE_PENDING_S_HOLDER
+			&& p->reserved_0[0] != GCS_BLOCK_DONE_PENDING_S_NACK
+			&& p->reserved_0[0] != GCS_BLOCK_DONE_PENDING_S_RETURN
+			&& p->reserved_0[0] != GCS_BLOCK_DONE_PENDING_S_RETURNED
+			&& p->reserved_0[0] != GCS_BLOCK_DONE_PENDING_S_SEAL
+			&& p->reserved_0[0] != GCS_BLOCK_DONE_PENDING_S_SEALED))
+		return false;
+	memset(service, 0, sizeof(*service));
+	service->key = key;
+	memcpy(&service->binding_generation, &p->reserved_0[2], sizeof(uint64));
+	memcpy(&service->service_generation, &p->reserved_0[10], sizeof(uint32));
+	service->holder_node = p->reserved_0[0] == GCS_BLOCK_DONE_PENDING_S_RETURN
+								   || p->reserved_0[0] == GCS_BLOCK_DONE_PENDING_S_RETURNED
+								   || p->reserved_0[0] == GCS_BLOCK_DONE_PENDING_S_SEAL
+								   || p->reserved_0[0] == GCS_BLOCK_DONE_PENDING_S_SEALED
+							   ? (int32)p->reserved_0[15] - 1
+							   : p->sender_node;
+	service->holder_was_x = p->reserved_0[14] != 0;
+	return true;
+}
+static inline void
+GcsBlockInvalidatePayloadSetPendingS(GcsBlockInvalidatePayload *p,
+									 const ClusterPcmReadGrantKey *key)
+{
+	p->reserved_0[0] = GCS_BLOCK_INVALIDATE_KIND_PENDING_S;
+	for (int i = 0; i < 8; i++)
+		p->reserved_1[i] = (uint8)(key->epoch >> (8 * i));
+	for (int i = 0; i < 4; i++)
+		p->reserved_1[8 + i] = (uint8)((uint32)key->backend_id >> (8 * i));
+}
+static inline uint64
+GcsBlockInvalidatePayloadPendingSEpoch(const GcsBlockInvalidatePayload *p)
+{
+	uint64 epoch = 0;
+	for (int i = 0; i < 8; i++)
+		epoch |= (uint64)p->reserved_1[i] << (8 * i);
+	return epoch;
+}
+static inline int32
+GcsBlockInvalidatePayloadPendingSBackend(const GcsBlockInvalidatePayload *p)
+{
+	uint32 backend = 0;
+	for (int i = 0; i < 4; i++)
+		backend |= (uint32)p->reserved_1[8 + i] << (8 * i);
+	return (int32)backend;
+}
+static inline void
+GcsBlockInvalidateAckPayloadEchoPendingS(GcsBlockInvalidateAckPayload *ack,
+										 const GcsBlockInvalidatePayload *inv)
+{
+	ack->reserved_0[1] = GCS_BLOCK_INVALIDATE_KIND_PENDING_S;
+	ack->epoch = GcsBlockInvalidatePayloadPendingSEpoch(inv);
+	memcpy(ack->reserved_1, inv->reserved_1 + 8, 4);
+}
+static inline bool
+GcsBlockInvalidateAckPayloadPendingSKey(const GcsBlockInvalidateAckPayload *p,
+										ClusterPcmReadGrantKey *key)
+{
+	uint32 backend = 0;
+	if (p == NULL || key == NULL || p->reserved_0[1] != GCS_BLOCK_INVALIDATE_KIND_PENDING_S
+		|| p->request_id == 0 || p->epoch == 0 || p->sender_node < 0 || p->sender_node >= 32
+		|| p->reserved_0[0] > 1)
+		return false;
+	for (int i = 2; i < (int)sizeof(p->reserved_0); i++)
+		if (p->reserved_0[i] != 0)
+			return false;
+	for (int i = 0; i < 4; i++)
+		backend |= (uint32)p->reserved_1[i] << (8 * i);
+	if (backend == 0 || backend > INT_MAX)
+		return false;
+	memset(key, 0, sizeof(*key));
+	key->tag = p->tag;
+	key->request_id = p->request_id;
+	key->epoch = p->epoch;
+	key->requester_node = p->sender_node;
+	key->backend_id = (int32)backend;
+	return true;
+}
 
 /* PGRAC: spec-2.41 D1/D3 — little-endian SCN helpers (the @49 carrier now holds
  * the detector's expected pi_watermark_scn, NOT a page_lsn). */
@@ -3962,6 +4329,10 @@ extern bool cluster_bufmgr_snapshot_pi_block(BufferTag tag, char *dst, SCN *out_
  * pre-6.12a bounded fail-closed, Rule 8.A). */
 extern bool cluster_gcs_block_local_x_upgrade(BufferTag tag);
 extern bool cluster_gcs_block_local_x_upgrade_ext(BufferTag tag, bool *out_busy);
+/* Wait on the original ACK slot until this absolute deadline. A non-NULL
+ * retry receiver can unwind immediately on BUSY or deadline exhaustion. */
+extern bool cluster_gcs_block_local_x_upgrade_until(BufferTag tag, TimestampTz caller_deadline,
+													bool *out_retry_denied);
 
 /* PGRAC: spec-6.12a — master==holder quiescent X->S self-downgrade.  Flushes
  * a dirty page to shared storage first (every S copy stays storage-
@@ -3976,6 +4347,13 @@ typedef enum ClusterBufmgrGcsDowngradeOutcome {
 extern bool cluster_bufmgr_downgrade_x_to_s_for_gcs(BufferTag tag);
 extern ClusterBufmgrGcsDowngradeOutcome cluster_bufmgr_downgrade_x_to_s_for_gcs_prepare_image(
 	BufferTag tag, XLogRecPtr *out_page_lsn, char *dst, ClusterBufmgrGcsCopyRefusal *out_refusal);
+extern ClusterBufmgrGcsDowngradeOutcome
+cluster_bufmgr_first_fill_s_prepare_image(const ClusterPcmReadGrant *service, int32 master_node,
+										  XLogRecPtr *out_page_lsn, char *dst,
+										  ClusterBufmgrGcsCopyRefusal *out_refusal);
+extern bool cluster_gcs_block_read_grant_holder_notify(const ClusterPcmReadGrant *service,
+													   int32 master_node);
+extern bool cluster_bufmgr_pending_s_aborted(BufferTag tag);
 extern bool cluster_bufmgr_downgrade_x_to_s_remote_for_gcs(BufferTag tag, int32 master_node);
 extern ClusterBufmgrGcsDowngradeOutcome
 cluster_bufmgr_downgrade_x_to_s_remote_for_gcs_prepare_image(
@@ -4085,6 +4463,23 @@ extern int cluster_pcm_local_pi_redeclare_scan_chunk(int start, int max_scan, ui
  * must exact-abort its GRANT_PENDING reservation before waiting/re-entering.
  * Terminal denials ereport(ERROR) and do not return.
  */
+/* Install permanent exit owners during buffer startup, before any read. */
+extern void cluster_gcs_block_read_source_init_backend(void);
+extern bool cluster_gcs_block_read_source_quiescent(BufferDesc *buf);
+extern void cluster_gcs_block_read_source_complete(BufferDesc *buf, ClusterPcmReadSource *source,
+												   bool installed);
+extern void cluster_gcs_block_pending_s_tick(void);
+extern void cluster_gcs_block_first_fill_tick(void);
+
+extern bool cluster_gcs_block_read_source_quiesce(BufferDesc *buf,
+												  const ClusterPcmReadSource *source);
+extern bool cluster_gcs_local_master_read_source_and_wait(BufferDesc *buf,
+														  const PcmAuthoritySnapshot *expected,
+														  bool force_one_shot, bool *retry,
+														  ClusterPcmReadSource *source);
+extern bool cluster_gcs_send_block_request_source_and_wait(BufferDesc *buf, int master_node,
+														   bool *out_retry_denied,
+														   ClusterPcmReadSource *source);
 extern bool cluster_gcs_send_block_request_and_wait(BufferDesc *buf,
 													PcmLockTransition transition_id,
 													int master_node, bool clean_eligible,
@@ -4545,9 +4940,12 @@ cluster_gcs_resource_x_acquire_failure_reason(bool head_expired, bool caller_exp
 	return "ACQUIRE_FAILURE_CAUSE_UNPROVEN";
 }
 
+extern bool cluster_gcs_resource_x_peek_acquire_failure(int buffer_id, ResourceXApplyResult result,
+														ClusterWriterFailure *cause);
 extern const char *cluster_gcs_resource_x_take_acquire_failure_reason(int buffer_id,
 																	  ResourceXApplyResult result,
-																	  uint64 *attempt_out);
+																	  uint64 *attempt_out,
+																	  ClusterWriterFailure *cause);
 
 extern ResourceXApplyResult
 cluster_gcs_resource_x_target_acquire_exact(BufferDesc *buf, uint64 r4_record_generation,
@@ -4555,9 +4953,11 @@ cluster_gcs_resource_x_target_acquire_exact(BufferDesc *buf, uint64 r4_record_ge
 /* Stack-only retry variant for the bufmgr pre-use handoff.  A zero input
  * freezes the ordinary R7 absolute deadline; subsequent calls must present
  * the same nonzero value and can never refresh it. */
+/* A pass-based caller may yield its unjoined local wait to its scheduler.
+ * The out flag is true only for that adjudicated pre-dispatch decision. */
 extern ResourceXApplyResult cluster_gcs_resource_x_target_acquire_until_exact(
 	BufferDesc *buf, const BufferTag *expected_resource, uint64 r4_record_generation,
-	uint64 *absolute_deadline_us_io, ResourceXAcquisitionRef *ref_out);
+	uint64 *absolute_deadline_us_io, bool *pass_deferred, ResourceXAcquisitionRef *ref_out);
 
 /* Only a deliberate, unpinned VM/FSM handoff owner may opt into this entry.
  * NOT_FOUND plus context->reobserve exports no authority and requires the
@@ -4591,6 +4991,11 @@ cluster_gcs_resource_x_target_context_recheck_exact(const ResourceXWriterUseCont
  * never permission. Callers must revalidate their physical proof after wait. */
 extern ResourceXApplyResult cluster_gcs_resource_x_target_context_recheck_result_exact(
 	const ResourceXWriterUseContext *context);
+/* Only a changed double sample can return REOBSERVE to a phase that will
+ * recheck its complete native proof. Stable gaps keep their BAD_STATE. */
+extern ResourceXApplyResult
+cluster_gcs_resource_x_target_context_observe_exact(const ResourceXWriterUseContext *context,
+													bool resample_torn);
 extern ResourceXApplyResult
 cluster_gcs_resource_x_target_itl_recycle_begin_exact(const ResourceXWriterUseContext *context,
 													  const ClusterPcmOwnSnapshot *observed,

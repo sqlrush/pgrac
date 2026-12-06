@@ -33,8 +33,11 @@
 
 #include "cluster/cluster_pcm_own.h"
 #include "cluster/cluster_shmem.h"
+#include "cluster/cluster_guc.h"
+#include "cluster/cluster_wait_probe.h"
 
 ClusterPcmOwnEntry *ClusterPcmOwnArray = NULL;
+void (*cluster_pcm_native_wakeup_hook)(int buf_id) = NULL;
 
 Size
 cluster_pcm_own_shmem_size(void)
@@ -58,8 +61,10 @@ cluster_pcm_own_shmem_init(void)
 			pg_atomic_init_u64(&ClusterPcmOwnArray[i].writer_activation_token, 0);
 			pg_atomic_init_u64(&ClusterPcmOwnArray[i].resource_x_activation_generation, 0);
 			pg_atomic_init_u32(&ClusterPcmOwnArray[i].flags, 0);
-			ClusterPcmOwnArray[i]._pad = 0;
+			ClusterPcmOwnArray[i].service_waiters = 0;
 			pg_atomic_init_u64(&ClusterPcmOwnArray[i].delivery_attempt, 0);
+			pg_atomic_init_u64(&ClusterPcmOwnArray[i].write_io_generation, 0);
+			ClusterPcmOwnArray[i].service_event_generation = 0;
 		}
 	}
 }
@@ -81,6 +86,45 @@ cluster_pcm_own_reservation_flag_valid(uint32 reservation_flag)
 {
 	return reservation_flag == PCM_OWN_FLAG_GRANT_PENDING
 		   || reservation_flag == PCM_OWN_FLAG_REVOKING;
+}
+
+/* Called only with the native buffer header locked. IO is serialized by
+ * BM_IO_IN_PROGRESS, and its witness survives retagging to exclude ABA. */
+ClusterPcmOwnResult
+cluster_pcm_own_write_io_begin(int buf_id)
+{
+	ClusterPcmOwnEntry *entry;
+	uint64 generation;
+	if (!cluster_pcm_own_entry_for_buf(buf_id, &entry))
+		return CLUSTER_PCM_OWN_NOT_READY;
+	generation = pg_atomic_read_u64(&entry->write_io_generation);
+	if ((generation & 1) != 0)
+		return CLUSTER_PCM_OWN_BUSY;
+	if (generation >= UINT64_MAX - 1)
+		return CLUSTER_PCM_OWN_EXHAUSTED;
+	pg_atomic_write_u64(&entry->write_io_generation, generation + 1);
+	return CLUSTER_PCM_OWN_OK;
+}
+
+ClusterPcmOwnResult
+cluster_pcm_own_write_io_complete(int buf_id, uint32 *workers)
+{
+	ClusterPcmOwnEntry *entry;
+	uint64 generation;
+	if (workers == NULL)
+		return CLUSTER_PCM_OWN_INVALID;
+	*workers = 0;
+	if (!cluster_pcm_own_entry_for_buf(buf_id, &entry))
+		return CLUSTER_PCM_OWN_NOT_READY;
+	generation = pg_atomic_read_u64(&entry->write_io_generation);
+	if ((generation & 1) == 0 || generation == UINT64_MAX)
+		return CLUSTER_PCM_OWN_STALE;
+	pg_atomic_write_u64(&entry->write_io_generation, generation + 1);
+	*workers = entry->service_waiters;
+	entry->service_waiters = 0;
+	if (*workers != 0 && entry->service_event_generation != UINT64_MAX)
+		entry->service_event_generation++;
+	return CLUSTER_PCM_OWN_OK;
 }
 
 static ClusterPcmOwnResult
@@ -133,6 +177,9 @@ cluster_pcm_own_reservation_begin_internal(int buf_id, uint64 expected_generatio
 	 * monotonic and is never cleared. */
 	pg_atomic_write_u64(&entry->reservation_token, old_token);
 	pg_atomic_write_u32(&entry->flags, reservation_flag);
+	if (cluster_trace_tx_identity)
+		cluster_wait_probe_edge(buf_id, expected_generation, old_token, 0, reservation_flag,
+								"begin");
 	*out_token = old_token;
 	return CLUSTER_PCM_OWN_OK;
 }
@@ -177,6 +224,9 @@ cluster_pcm_own_reservation_abort_exact(int buf_id, uint64 expected_generation,
 		return CLUSTER_PCM_OWN_BUSY;
 
 	pg_atomic_write_u32(&entry->flags, 0);
+	if (cluster_trace_tx_identity)
+		cluster_wait_probe_edge(buf_id, expected_generation, reservation_token, reservation_flag, 0,
+								"abort");
 	return CLUSTER_PCM_OWN_OK;
 }
 
@@ -216,7 +266,17 @@ cluster_pcm_own_reservation_handoff_exact(int buf_id, uint64 expected_generation
 		return CLUSTER_PCM_OWN_BUSY;
 
 	pg_atomic_write_u32(&entry->flags, target_flag);
+	if (cluster_trace_tx_identity)
+		cluster_wait_probe_edge(buf_id, expected_generation, reservation_token, source_flag,
+								target_flag, "handoff");
 	return CLUSTER_PCM_OWN_OK;
+}
+
+ClusterPcmOwnResult
+cluster_pcm_own_grant_to_revoke_handoff_exact(int buf_id, uint64 generation, uint64 token)
+{
+	return cluster_pcm_own_reservation_handoff_exact(
+		buf_id, generation, token, PCM_OWN_FLAG_GRANT_PENDING, PCM_OWN_FLAG_REVOKING);
 }
 
 ClusterPcmOwnResult
@@ -260,8 +320,8 @@ cluster_pcm_own_grant_commit_exact(int buf_id, uint64 expected_generation, uint6
 		return CLUSTER_PCM_OWN_BUSY;
 	if (live_token != reservation_token)
 		return CLUSTER_PCM_OWN_STALE;
-	/* An adopted delivery grant is consumed only by the exact writer T2,
-	 * never by the generic read/shared grant path. */
+	/* An adopted delivery grant requires its exact read executor or writer
+	 * T2, never this generic read/shared grant path. */
 	if (pg_atomic_read_u64(&entry->delivery_attempt) != 0)
 		return CLUSTER_PCM_OWN_BUSY;
 	if (generation == UINT64_MAX)
@@ -270,7 +330,62 @@ cluster_pcm_own_grant_commit_exact(int buf_id, uint64 expected_generation, uint6
 	generation++;
 	pg_atomic_write_u64(&entry->generation, generation);
 	pg_atomic_write_u32(&entry->flags, 0);
+	if (cluster_trace_tx_identity)
+		cluster_wait_probe_edge(buf_id, expected_generation, reservation_token, flags, 0, "grant");
 	*out_committed_generation = generation;
+	return CLUSTER_PCM_OWN_OK;
+}
+
+/* Raw read-executor commit. The matching BufHdr owner proves the usable
+ * S image and full acquisition before this call, and publishes descriptor
+ * mode under that same lock. Keep delivery residency across the generation
+ * change until the original IO/shared completion owner hands it off. */
+ClusterPcmOwnResult
+cluster_pcm_own_delivery_read_commit_exact(int buf_id, uint64 expected_generation,
+										   uint64 reservation_token, uint64 delivery_attempt,
+										   uint64 expected_write_io_generation,
+										   uint64 *out_committed_generation)
+{
+	ClusterPcmOwnEntry *entry;
+	uint64 live_token, write_io_generation;
+	uint32 flags;
+
+	if (out_committed_generation == NULL)
+		return CLUSTER_PCM_OWN_INVALID;
+	*out_committed_generation = 0;
+	if (reservation_token == 0 || delivery_attempt == 0 || delivery_attempt == UINT64_MAX
+		|| (expected_write_io_generation & 1) != 0)
+		return CLUSTER_PCM_OWN_INVALID;
+	if (expected_generation == UINT64_MAX || reservation_token == UINT64_MAX)
+		return CLUSTER_PCM_OWN_EXHAUSTED;
+	if (!cluster_pcm_own_entry_for_buf(buf_id, &entry))
+		return CLUSTER_PCM_OWN_NOT_READY;
+	live_token = pg_atomic_read_u64(&entry->reservation_token);
+	flags = pg_atomic_read_u32(&entry->flags);
+	if (cluster_pcm_own_classify_live_flags(flags, live_token) == CLUSTER_PCM_OWN_CORRUPT
+		|| pg_atomic_read_u64(&entry->writer_activation_token) != 0
+		|| pg_atomic_read_u64(&entry->resource_x_activation_generation) != 0)
+		return CLUSTER_PCM_OWN_CORRUPT;
+	if (pg_atomic_read_u64(&entry->generation) != expected_generation
+		|| live_token != reservation_token
+		|| pg_atomic_read_u64(&entry->delivery_attempt) != delivery_attempt)
+		return CLUSTER_PCM_OWN_STALE;
+	if (flags == 0)
+		return CLUSTER_PCM_OWN_STALE;
+	if (flags != PCM_OWN_FLAG_GRANT_PENDING)
+		return CLUSTER_PCM_OWN_BUSY;
+	write_io_generation = pg_atomic_read_u64(&entry->write_io_generation);
+	if ((write_io_generation & 1) != 0)
+		return CLUSTER_PCM_OWN_BUSY;
+	if (write_io_generation != expected_write_io_generation)
+		return CLUSTER_PCM_OWN_STALE;
+	/* No ERROR-capable work or IO occurs between these stores. The caller's
+	 * existing header lock makes this one coherent native transition. */
+	pg_atomic_write_u64(&entry->generation, expected_generation + 1);
+	pg_atomic_write_u32(&entry->flags, 0);
+	if (cluster_trace_tx_identity)
+		cluster_wait_probe_edge(buf_id, expected_generation, reservation_token, flags, 0, "read");
+	*out_committed_generation = expected_generation + 1;
 	return CLUSTER_PCM_OWN_OK;
 }
 
@@ -314,6 +429,8 @@ cluster_pcm_own_writer_grant_commit_exact(int buf_id, uint64 expected_generation
 	generation++;
 	pg_atomic_write_u64(&entry->generation, generation);
 	pg_atomic_write_u32(&entry->flags, 0);
+	if (cluster_trace_tx_identity)
+		cluster_wait_probe_edge(buf_id, expected_generation, reservation_token, flags, 0, "writer");
 	pg_atomic_write_u64(&entry->writer_activation_token, reservation_token);
 	*out_committed_generation = generation;
 	return CLUSTER_PCM_OWN_OK;
@@ -474,6 +591,8 @@ cluster_pcm_own_revoke_commit_exact(int buf_id, uint64 expected_generation,
 	generation++;
 	pg_atomic_write_u64(&entry->generation, generation);
 	pg_atomic_write_u32(&entry->flags, 0);
+	if (cluster_trace_tx_identity)
+		cluster_wait_probe_edge(buf_id, expected_generation, reservation_token, flags, 0, "revoke");
 	*out_committed_generation = generation;
 	return CLUSTER_PCM_OWN_OK;
 }
@@ -518,6 +637,9 @@ cluster_pcm_own_revoke_retain_commit_exact(int buf_id, uint64 expected_generatio
 	pg_atomic_write_u64(&entry->generation, generation);
 	/* Unlike an ordinary revoke, this token is the descriptor-retention pin.
 	 * Keep REVOKING published until exact image-record drain. */
+	if (cluster_trace_tx_identity)
+		cluster_wait_probe_edge(buf_id, expected_generation, reservation_token, flags, flags,
+								"retain");
 	*out_committed_generation = generation;
 	return CLUSTER_PCM_OWN_OK;
 }
@@ -552,6 +674,9 @@ cluster_pcm_own_revoke_retain_release_exact(int buf_id, uint64 committed_generat
 		return CLUSTER_PCM_OWN_STALE;
 
 	pg_atomic_write_u32(&entry->flags, 0);
+	if (cluster_trace_tx_identity)
+		cluster_wait_probe_edge(buf_id, committed_generation, reservation_token, flags, 0,
+								"release");
 	return CLUSTER_PCM_OWN_OK;
 }
 
@@ -637,6 +762,33 @@ cluster_pcm_own_delivery_hold_adopt_grant_exact(int buf_id, uint64 expected_gene
 	if (live_attempt != 0 && live_attempt != delivery_attempt)
 		return CLUSTER_PCM_OWN_BUSY;
 	pg_atomic_write_u64(&entry->delivery_attempt, delivery_attempt);
+	return CLUSTER_PCM_OWN_OK;
+}
+
+/* Unpublished preparation only: retain the original GP reservation and
+ * semantic buffer state. The bufmgr caller holds BufHdr and proves no
+ * physical action has begun; this is not general reservation cancellation. */
+ClusterPcmOwnResult
+cluster_pcm_own_delivery_hold_unadopt_grant_exact(int buf_id, uint64 expected_generation,
+												  uint64 reservation_token, uint64 delivery_attempt)
+{
+	ClusterPcmOwnEntry *entry;
+
+	if (delivery_attempt == 0 || delivery_attempt == UINT64_MAX || expected_generation == UINT64_MAX
+		|| reservation_token == 0 || reservation_token == UINT64_MAX)
+		return CLUSTER_PCM_OWN_INVALID;
+	if (!cluster_pcm_own_entry_for_buf(buf_id, &entry))
+		return CLUSTER_PCM_OWN_NOT_READY;
+	if (pg_atomic_read_u64(&entry->generation) != expected_generation
+		|| pg_atomic_read_u64(&entry->reservation_token) != reservation_token
+		|| pg_atomic_read_u64(&entry->delivery_attempt) != delivery_attempt)
+		return CLUSTER_PCM_OWN_STALE;
+	if (pg_atomic_read_u32(&entry->flags) != PCM_OWN_FLAG_GRANT_PENDING
+		|| pg_atomic_read_u64(&entry->writer_activation_token) != 0
+		|| pg_atomic_read_u64(&entry->resource_x_activation_generation) != 0
+		|| (pg_atomic_read_u64(&entry->write_io_generation) & 1) != 0)
+		return CLUSTER_PCM_OWN_BUSY;
+	pg_atomic_write_u64(&entry->delivery_attempt, 0);
 	return CLUSTER_PCM_OWN_OK;
 }
 

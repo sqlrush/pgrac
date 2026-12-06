@@ -101,7 +101,7 @@ jobs:
           echo "Changed files:"
           cat changed-files.txt
 
-          if grep -Ev '^(docs/|specs/|README($|[.])|CHANGELOG($|[.])|ROADMAP($|[.])|.*[.]md$)' changed-files.txt | grep -q .; then
+          if grep -qEv '^(docs/|specs/|README($|[.])|CHANGELOG($|[.])|ROADMAP($|[.])|.*[.]md$)' changed-files.txt; then
             echo "code_changed=true" >> "$GITHUB_OUTPUT"
             echo "Code-impacting change detected: heavy jobs enabled."
           else
@@ -198,8 +198,8 @@ jobs:
     needs: validate
     if: needs.validate.outputs.code_changed == 'true'
     runs-on: ubuntu-24.04
-    # Full unit compilation precedes the unchanged 20-minute native controller.
-    timeout-minutes: 45
+    # Full 631-binary unit suite precedes the unchanged 20-minute native controller.
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -386,7 +386,7 @@ jobs:
     needs: validate
     if: needs.validate.outputs.code_changed == 'true'
     runs-on: macos-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v4

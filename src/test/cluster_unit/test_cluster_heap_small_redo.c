@@ -27,6 +27,9 @@
 #include "cluster/cluster_block_apply.h"
 #include "cluster/cluster_guc.h"
 #include "cluster/cluster_itl.h"
+#include "cluster/cluster_page_online_plan.h"
+#include "cluster/cluster_page_wal.h"
+#include "storage/checksum.h"
 #include "cluster/cluster_uba.h"
 #include "storage/bufmgr.h"
 #include "storage/freespace.h"
@@ -204,46 +207,6 @@ visibilitymap_set(Relation rel, BlockNumber block, Buffer heapbuf, XLogRecPtr ls
 	(void)identity;
 	abort();
 }
-char *
-XLogRecGetBlockData(XLogReaderState *record, uint8 id, Size *length)
-{
-	const DecodedBkpBlock *block = XLogRecGetBlock(record, id);
-	if (length != NULL)
-		*length = block->data_len;
-	return block->has_data ? block->data : NULL;
-}
-void
-XLogRecGetBlockTag(XLogReaderState *record, uint8 id, RelFileLocator *locator, ForkNumber *forknum,
-				   BlockNumber *blkno)
-{
-	const DecodedBkpBlock *block = XLogRecGetBlock(record, id);
-	if (locator != NULL)
-		*locator = block->rlocator;
-	if (forknum != NULL)
-		*forknum = block->forknum;
-	if (blkno != NULL)
-		*blkno = block->blkno;
-}
-bool
-XLogRecGetBlockTagExtended(XLogReaderState *record, uint8 id, RelFileLocator *locator,
-						   ForkNumber *forknum, BlockNumber *blkno, Buffer *prefetch_buffer)
-{
-	if (!XLogRecHasBlockRef(record, id))
-		return false;
-	XLogRecGetBlockTag(record, id, locator, forknum, blkno);
-	if (prefetch_buffer != NULL)
-		*prefetch_buffer = InvalidBuffer;
-	return true;
-}
-bool
-RestoreBlockImage(XLogReaderState *record, uint8 id, char *page)
-{
-	(void)record;
-	(void)id;
-	(void)page;
-	abort();
-}
-
 #include "test_cluster_heap_small_scn.inc"
 #include "test_cluster_heap_small_native.inc"
 static void page_verify_redirects(Page page);
@@ -862,6 +825,137 @@ UT_TEST(test_update_variants_match_native)
 }
 
 
+/*
+ * Feed the decoded INSERT/UPDATE fixtures through actual PAGE preflight and
+ * detached replay. Every block 0 here is WILL_INIT; UPDATE block 1 is the
+ * old page produced by the INSERT.
+ */
+static void
+feed_heap_record(RfPageOnlinePlanV1 *plan, const ClusterWalSourceRef *source, uint64 token,
+				 XLogRecPtr start, ClusterPageWalBindingV1 *old_binding)
+{
+	RfPageOnlineRecordIdentityV1 id = { 0 };
+	RfDetachedRecordPlanV1 detached;
+	DecodedBkpBlock *old = &decoded->blocks[decoded->max_block_id];
+
+	reader.system_identifier = id.record.system_identifier
+		= source->claim.identity.system_identifier;
+	memcpy(id.record.storage_uuid, source->claim.identity.storage_uuid, 16);
+	id.record.origin_thread = source->claim.identity.origin_thread_id;
+	id.record.timeline_id = source->timeline;
+	id.record.read_rec_ptr = decoded->lsn = reader.ReadRecPtr = start;
+	id.record.end_rec_ptr = decoded->next_lsn = reader.EndRecPtr = start + 0x100;
+	id.record.record_crc = decoded->header.xl_crc = (pg_crc32c)token;
+	id.record.rmid = decoded->header.xl_rmid;
+	id.record.info = decoded->header.xl_info;
+	decoded->has_page_version_edge = true;
+	decoded->page_version_edge.result_token = token;
+	decoded->page_version_edge.entry_count = decoded->max_block_id + 1;
+	for (int i = 0; i <= decoded->max_block_id; i++) {
+		RfPageVersionEdgeEntryV1 *edge = &decoded->page_version_edge.entries[i];
+		edge->block_id = edge->component_ordinal = decoded->blocks[i].component_ordinal = i;
+		edge->page_class = RF_PAGE_CLASS_ORDINARY;
+		edge->result_kind = RF_PAGE_STATE_PRESENT;
+		memset(edge->result_incarnation, 7, 16);
+		if (i == 0) {
+			edge->before_kind = RF_PAGE_STATE_UNFORMATTED;
+			edge->edge_flags = RF_PAGE_EDGE_WILL_INIT | RF_PAGE_EDGE_FULL_COVERAGE;
+		} else {
+			edge->before_kind = RF_PAGE_STATE_PRESENT;
+			memset(edge->before.segment_incarnation, 7, 16);
+			edge->before.mutation_token = token - 1;
+		}
+	}
+	old_binding->source = *source;
+	old_binding->identity.system_identifier = id.record.system_identifier;
+	memcpy(old_binding->identity.storage_uuid, id.record.storage_uuid, 16);
+	old_binding->identity.locator = old->rlocator;
+	old_binding->identity.forknum = old->forknum;
+	old_binding->identity.blockno = old->blkno;
+	memset(old_binding->version.segment_incarnation, 7, 16);
+	old_binding->version.mutation_token = token;
+	old_binding->record_start = id.record.read_rec_ptr;
+	old_binding->record_end = id.record.end_rec_ptr;
+	old_binding->record_crc = id.record.record_crc;
+	old_binding->rmid = id.record.rmid;
+	old_binding->info = id.record.info;
+	UT_ASSERT_EQ(rf_page_detached_preflight_v1(&reader, false, NULL, &detached),
+				 RF_PAGE_PROOF_DETAIL_OK);
+	UT_ASSERT_EQ(rf_page_online_plan_feed_record_v1(plan, &detached, &id), RF_PAGE_PROOF_DETAIL_OK);
+}
+
+UT_TEST(test_cross_update_old_page_full_holder_and_exact_data)
+{
+	RfContributorStreamCutV1 cut = { 0 };
+	RfPageOnlinePlanRequestV1 request = { 0 };
+	RfPageOnlinePlanV1 *plan = NULL;
+	ClusterWalSourceRef source = { 0 };
+	ClusterPageWalBindingV1 first = { 0 }, last = { 0 };
+	PGAlignedBlock physical;
+	Page page = physical.data;
+	const char *reason = NULL;
+
+	source.claim.identity.system_identifier = request.system_identifier = 99;
+	memset(source.claim.identity.storage_uuid, 3, 16);
+	memcpy(request.storage_uuid, source.claim.identity.storage_uuid, 16);
+	source.claim.identity.authority_uuid[0] = 1;
+	source.claim.identity.origin_thread_id = cut.failed_thread = 1;
+	source.claim.identity.origin_owner_incarnation = cut.origin_owner_incarnation = 41;
+	source.claim.identity.thread_claim_created_at = 20;
+	source.claim.identity.root_lineage_seq = 10;
+	source.claim.database_incarnation = source.claim.max_config_generation = 1;
+	source.claim.claim_sha256[0] = 1;
+	source.timeline = cut.timeline_id = 1;
+	cut.flags = RF_CONTRIBUTOR_CUT_COMPLETE;
+	cut.scan_begin_inclusive = 0x100;
+	cut.scan_end_exclusive = 0x300;
+	request.physical_cuts = &cut;
+	request.participant_count = 1;
+	request.retention_binding_cookie = 41;
+	UT_ASSERT_EQ(rf_page_online_plan_create_v1(&request, &plan), RF_PAGE_PROOF_DETAIL_OK);
+	if (plan == NULL)
+		return;
+	UT_ASSERT(rf_page_online_plan_bind_sources_v1(plan, &source, 1));
+	cluster_shared_config = true;
+	reset_insert(false, true, 3, 0);
+	decoded->blocks[0].blkno = block_number + 1;
+	feed_heap_record(plan, &source, 11, 0x100, &first);
+	heap_xlog_insert(&reader);
+	physical = native_page;
+	((PageHeader)page)->pd_block_scn = first.version.mutation_token;
+	UT_ASSERT(!PageIsFull(page));
+
+	reset_update(true, true, false, 3, 0, false);
+	native_pages[1] = physical;
+	feed_heap_record(plan, &source, 12, 0x200, &last);
+	heap_xlog_update(&reader, false);
+	UT_ASSERT(PageIsFull(native_pages[1].data));
+	UT_ASSERT(!PageIsFull(native_page.data));
+	UT_ASSERT_EQ(rf_page_online_plan_seal_v1(plan), RF_PAGE_PROOF_DETAIL_OK);
+
+	physical = native_pages[1];
+	/* Independent writer invariant: heap_update marks the old page full. */
+	PageSetFull(page);
+	((PageHeader)page)->pd_block_scn = last.version.mutation_token;
+	UT_ASSERT(PageSetLSNOrigin(page, source.claim.identity.origin_node_id));
+	UT_ASSERT(cluster_page_wal_binding_matches_v1(&last, last.identity.locator, MAIN_FORKNUM,
+												  last.identity.blockno, page));
+	UT_ASSERT(rf_page_online_plan_image_covers_v1(plan, &last, page, &first, &last));
+	UT_ASSERT(rf_page_online_plan_holder_image_covers_v1(plan, &last, page, &first, &last, false,
+														 &reason));
+	((PageHeader)page)->pd_checksum = pg_checksum_page(page, last.identity.blockno);
+	UT_ASSERT(rf_page_online_plan_holder_image_covers_v1(plan, &last, page, &first, &last, true,
+														 &reason));
+	/* DATA verifies the disk checksum separately, then compares checksum-zero bytes. */
+	((PageHeader)page)->pd_checksum = 0;
+	PageClearFull(page);
+	UT_ASSERT(!rf_page_online_plan_image_covers_v1(plan, &last, page, &first, &last));
+	UT_ASSERT(!rf_page_online_plan_holder_image_covers_v1(plan, &last, page, &first, &last, false,
+														  &reason));
+	UT_ASSERT_STR_EQ(reason, "page_header");
+	rf_page_online_plan_destroy_v1(&plan);
+}
+
 UT_TEST(test_init_cold_skip_and_restored_never_reinitialize)
 {
 	for (int multi = 0; multi < 2; multi++) {
@@ -1309,7 +1403,7 @@ UT_TEST(test_bad_maintenance_does_not_modify_output)
 int
 main(void)
 {
-	UT_PLAN(17);
+	UT_PLAN(18);
 	UT_RUN(test_confirm_and_inplace_match_native);
 	UT_RUN(test_lock_and_updated_lock_match_native);
 	UT_RUN(test_zero_length_inplace_payload_matches_native);
@@ -1323,6 +1417,7 @@ main(void)
 	UT_RUN(test_insert_reuses_unused_pointer_and_delete_logical_trailer);
 	UT_RUN(test_insert_delete_bad_shapes_do_not_modify_output);
 	UT_RUN(test_update_variants_match_native);
+	UT_RUN(test_cross_update_old_page_full_holder_and_exact_data);
 	UT_RUN(test_init_cold_skip_and_restored_never_reinitialize);
 	UT_RUN(test_update_bad_shapes_do_not_modify_output);
 	UT_RUN(test_visible_heap_matches_native_and_producer_lsn);

@@ -20,7 +20,16 @@
 #define cluster_grd_recovery_authority_for_admission fixture_grd_admission
 #define cluster_grd_recovery_authority_is_current fixture_grd_current
 #define cluster_lms_get_lms_restart_generation fixture_lms_generation
+#define MyLatch phase_fixture_MyLatch
+#define ProcessInterrupts phase_fixture_ProcessInterrupts
+#define ResetLatch phase_fixture_ResetLatch
+#define WaitLatch phase_fixture_WaitLatch
 #include "test_cluster_startup_phase.c"
+#undef MyLatch
+#undef ProcessInterrupts
+#undef ResetLatch
+#undef WaitLatch
+
 #undef cluster_lms_get_lms_restart_generation
 #undef cluster_grd_recovery_authority_is_current
 #undef cluster_grd_recovery_authority_for_admission
@@ -46,6 +55,7 @@
 #include "cluster/cluster_write_fence.h"
 #include "postmaster/interrupt.h"
 #include "postmaster/bgwriter.h"
+#include "postmaster/checkpointer.h"
 #include "utils/elog.h"
 
 static ClusterPhaseSharedState sample_phase;
@@ -278,6 +288,11 @@ cluster_cf_held_is_clusterwide(LOCKMODE mode)
 {
 	return mode == ShareLock && phase_test_cf_held;
 }
+bool
+cluster_cf_held_is_usable(LOCKMODE mode)
+{
+	return mode == ShareLock && phase_test_cf_held;
+}
 ClusterCfReleaseResult
 cluster_cf_unlock_confirmed(LOCKMODE mode)
 {
@@ -307,6 +322,62 @@ static void
 ClusterStartupCheckpointPrepare(int flags, ControlFileData *selected)
 {
 	UT_ASSERT(false);
+}
+
+/* PGRAC: this sampler fixture has no outstanding CF owner. Retirement and
+ * budget mechanics are exercised by the native-consumer and budget suites. */
+uint64
+cluster_cf_attempt_sequence(void)
+{
+	return 1;
+}
+bool
+cluster_cf_last_attempt_since(uint64 before, ClusterCfAttemptObservation *out)
+{
+	UT_ASSERT(false); /* The lock boundary above always grants. */
+	return false;
+}
+bool
+cluster_cf_attempt_wait_slice(const ClusterCfAttemptObservation *observed)
+{
+	UT_ASSERT(false);
+	return false;
+}
+void
+cluster_cf_retirement_poll(void)
+{
+	UT_ASSERT(!phase_test_cf_held);
+}
+void
+cluster_lock_owners_service_poll(void)
+{
+	UT_ASSERT(!phase_test_cf_held);
+}
+bool
+cluster_cf_release_completed(LOCKMODE mode, uint64 cookie)
+{
+	UT_ASSERT(false);
+	return false;
+}
+bool
+cluster_normal_stop_requested(void)
+{
+	return ShutdownRequestPending;
+}
+uint64
+cluster_checkpoint_wait_budget_now(void)
+{
+	UT_ASSERT(ShutdownRequestPending);
+	return 1;
+}
+long
+cluster_checkpoint_wait_budget_charge(bool waiting, uint64 started_us,
+									  const ClusterWalSourceRef *ref, uint64 epoch)
+{
+	UT_ASSERT(ShutdownRequestPending && started_us == 1);
+	UT_ASSERT_EQ(memcmp(ref, &sample_ref, sizeof(*ref)), 0);
+	UT_ASSERT_EQ(epoch, phase_test_formation_epoch);
+	return 20;
 }
 void
 ProcessInterrupts(void)
@@ -433,6 +504,19 @@ sample_setup(void)
 	UT_ASSERT_EQ(phase4_quorum_check_calls, 0);
 }
 
+UT_TEST(serving_follows_monotonic_lease_across_wall_steps)
+{
+	sample_setup();
+	phase4_test_now += 90000000;
+	sample_mono_us++;
+	UT_ASSERT(cluster_serving_ready_is_current());
+	phase4_test_now -= 30000000;
+	sample_mono_us = 60999999;
+	UT_ASSERT(cluster_serving_ready_is_current());
+	sample_mono_us++;
+	UT_ASSERT(!cluster_serving_ready_is_current());
+}
+
 UT_TEST(deadline_projects_pending_through_real_formation_and_grd)
 {
 	ClusterQvotecAdmissionCheck check;
@@ -474,6 +558,7 @@ UT_TEST(serving_deadline_preserves_binding_until_proven_loss_or_identity_drift)
 	before = sample_phase.authority_formation;
 	pg_atomic_fetch_add_u32(&QvotecShmem->storage_quorum.sequence, 1);
 	sample_oversleep = true;
+	UT_ASSERT(cluster_authority_wait_for_admission_publication());
 	UT_ASSERT(!cluster_serving_ready_check(&pending, &predicate));
 	UT_ASSERT(pending);
 	UT_ASSERT_STR_EQ(predicate, "QUORUM_OBSERVATION_PENDING");
@@ -482,6 +567,7 @@ UT_TEST(serving_deadline_preserves_binding_until_proven_loss_or_identity_drift)
 	UT_ASSERT_EQ(sample_phase.authority_boot_incarnation, 11);
 	UT_ASSERT_EQ(sample_phase.authority_lms_generation, 7);
 	pg_atomic_fetch_add_u32(&QvotecShmem->storage_quorum.sequence, 1);
+	UT_ASSERT(!cluster_authority_wait_for_admission_publication());
 	UT_ASSERT(cluster_serving_ready_check(&pending, &predicate));
 	UT_ASSERT(!pending);
 	pg_atomic_write_u32(&QvotecShmem->quorum_state, CLUSTER_QVOTEC_QUORUM_LOST);
@@ -637,7 +723,8 @@ UT_TEST(checkpoint_prepare_waits_for_real_formation_lock_and_refuses_real_loss)
 int
 main(void)
 {
-	UT_PLAN(7);
+	UT_PLAN(8);
+	UT_RUN(serving_follows_monotonic_lease_across_wall_steps);
 	UT_RUN(deadline_projects_pending_through_real_formation_and_grd);
 	UT_RUN(serving_deadline_preserves_binding_until_proven_loss_or_identity_drift);
 	UT_RUN(lock_entry_keeps_real_serving_deadline_pending);

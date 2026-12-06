@@ -63,12 +63,37 @@ ExceptionalCondition(const char *condition, const char *file, int line)
 }
 
 static ClusterHeapItlCapacityResult
-cluster_heap_itl_ensure_capacity_with_terminal_census(Buffer buffer, TransactionId xid,
-													  bool lock_only)
+cluster_heap_itl_check_capacity(Buffer buffer, TransactionId xid, bool lock_only,
+								ClusterHeapItlRetryReason *reason)
 {
-	return fault == 1	? CLUSTER_HEAP_ITL_CAPACITY_EXHAUSTED_OR_REFUSED
-		   : fault == 2 ? CLUSTER_HEAP_ITL_CAPACITY_RETRY_REQUALIFY
-						: CLUSTER_HEAP_ITL_CAPACITY_READY;
+	if (fault == 2) {
+		*reason = HEAP_ITL_RETRY_CENSUS_IDENTITY;
+		return CLUSTER_HEAP_ITL_CAPACITY_RETRY_REQUALIFY;
+	}
+	return fault == 1 ? CLUSTER_HEAP_ITL_CAPACITY_EXHAUSTED_OR_REFUSED
+					  : CLUSTER_HEAP_ITL_CAPACITY_READY;
+}
+
+static ClusterHeapItlRetryAction retry_action;
+static unsigned retry_calls;
+
+ClusterHeapItlRetryAction
+cluster_heap_itl_retry_wait(ClusterHeapItlRetry *retry, ClusterHeapItlRetryReason reason,
+							Buffer old_buffer, Buffer new_buffer, Buffer full_buffer,
+							TransactionId xid, bool lock_only,
+							const ClusterUndoRecordPrepareReceipt *receipt, uint64 *deadline)
+{
+	retry_calls++;
+	UT_ASSERT(retry != NULL);
+	UT_ASSERT_EQ(reason, HEAP_ITL_RETRY_CAPACITY_FULL);
+	UT_ASSERT_EQ(old_buffer, 1);
+	UT_ASSERT_EQ(new_buffer, old_buffer);
+	UT_ASSERT_EQ(full_buffer, old_buffer);
+	UT_ASSERT_EQ(xid, 700);
+	UT_ASSERT(lock_only);
+	UT_ASSERT_EQ(receipt->ctrc_applied_mask, 0);
+	UT_ASSERT_EQ(*deadline, 12345);
+	return retry_action;
 }
 
 static bool
@@ -147,7 +172,7 @@ check_prepare(int cause, bool applied, int expected, const char *reason)
 	observed = "old cause must not leak";
 	result = cluster_heap_itl_prepare_prepared_undo(
 		NULL, 1, NULL, 700, request_lock_only, &receipt, 64, &invalidated, &observed,
-		capacity_requested ? &capacity_deadline : NULL, &content_unlocked);
+		capacity_requested ? &capacity_deadline : NULL, &content_unlocked, NULL);
 #elif defined(PREPARE_HAS_DIAGNOSTIC)
 	observed = "old cause must not leak";
 	result = cluster_heap_itl_prepare_prepared_undo(NULL, 1, NULL, 700, true, &receipt, 64,
@@ -231,9 +256,9 @@ UT_TEST(capacity_wait_preserves_receipt_and_original_budgets)
 		wait_result = wakes[i];
 		wait_calls = 0;
 		content_unlocked = false;
-		UT_ASSERT_EQ(cluster_heap_itl_prepare_prepared_undo(NULL, 1, NULL, 700, true, &receipt, 64,
-															&invalidated, &reason,
-															&capacity_deadline, &content_unlocked),
+		UT_ASSERT_EQ(cluster_heap_itl_prepare_prepared_undo(
+						 NULL, 1, NULL, 700, true, &receipt, 64, &invalidated, &reason,
+						 &capacity_deadline, &content_unlocked, NULL),
 					 CLUSTER_HEAP_PREPARED_UNDO_RETRY_REQUIRED);
 		UT_ASSERT(!invalidated);
 		UT_ASSERT(content_unlocked);
@@ -257,23 +282,52 @@ UT_TEST(capacity_wake_does_not_bypass_fresh_target_recheck)
 		receipt.ctrc_pending_mask = receipt.ctrc_prepared_mask = 1;
 		fault = 1;
 		wait_result = CLUSTER_TXW_RESOLVED;
-		UT_ASSERT_EQ(cluster_heap_itl_prepare_prepared_undo(NULL, 1, NULL, 700, true, &receipt, 64,
-															&invalidated, &reason,
-															&capacity_deadline, &content_unlocked),
+		UT_ASSERT_EQ(cluster_heap_itl_prepare_prepared_undo(
+						 NULL, 1, NULL, 700, true, &receipt, 64, &invalidated, &reason,
+						 &capacity_deadline, &content_unlocked, NULL),
 					 CLUSTER_HEAP_PREPARED_UNDO_RETRY_REQUIRED);
 		UT_ASSERT(!invalidated);
 		/* Simulate the caller's fresh page bracket. Actual pending-target
 		 * mismatch still invalidates; a wake alone never publishes READY. */
 		fault = rechecks[i];
-		UT_ASSERT_EQ(cluster_heap_itl_prepare_prepared_undo(NULL, 1, NULL, 700, true, &receipt, 64,
-															&invalidated, &reason,
-															&capacity_deadline, &content_unlocked),
-					 i == 0 ? CLUSTER_HEAP_PREPARED_UNDO_READY
-							: CLUSTER_HEAP_PREPARED_UNDO_RETRY_REQUIRED);
+		UT_ASSERT_EQ(
+			cluster_heap_itl_prepare_prepared_undo(NULL, 1, NULL, 700, true, &receipt, 64,
+												   &invalidated, &reason, &capacity_deadline,
+												   &content_unlocked, NULL),
+			i == 0 ? CLUSTER_HEAP_PREPARED_UNDO_READY : CLUSTER_HEAP_PREPARED_UNDO_RETRY_REQUIRED);
 		UT_ASSERT_EQ(invalidated, i != 0);
 		UT_ASSERT(!content_unlocked);
 		UT_ASSERT_EQ(receipt.ctrc_applied_mask, 0);
 		UT_ASSERT_EQ(capacity_deadline, 12345);
+	}
+}
+
+UT_TEST(full_lock_routes_through_supplied_retry_context)
+{
+	const ClusterHeapItlRetryAction actions[]
+		= { CLUSTER_ITL_WAITED_UNLOCKED, CLUSTER_ITL_WOULD_BLOCK };
+	ClusterUndoRecordPrepareReceipt receipt = { 0 };
+	ClusterHeapItlRetry retry = { 0 };
+	uint64 deadline = 12345;
+
+	fault = 1;
+	wait_calls = retry_calls = 0;
+	for (unsigned i = 0; i < lengthof(actions); i++) {
+		bool invalidated = true;
+		bool unlocked = false;
+		const char *reason = NULL;
+
+		retry_action = actions[i];
+		UT_ASSERT_EQ(cluster_heap_itl_prepare_prepared_undo(NULL, 1, NULL, 700, true, &receipt, 64,
+															&invalidated, &reason, &deadline,
+															&unlocked, &retry),
+					 retry_action == CLUSTER_ITL_WOULD_BLOCK
+						 ? CLUSTER_HEAP_PREPARED_UNDO_WOULD_BLOCK
+						 : CLUSTER_HEAP_PREPARED_UNDO_RETRY_REQUIRED);
+		UT_ASSERT_EQ(unlocked, retry_action == CLUSTER_ITL_WAITED_UNLOCKED);
+		UT_ASSERT(!invalidated && reason == NULL);
+		UT_ASSERT_EQ(retry_calls, i + 1);
+		UT_ASSERT_EQ(wait_calls, 0);
 	}
 }
 
@@ -301,7 +355,8 @@ UT_TEST(success_and_preapply_retries_remain_unchanged)
 int
 main(void)
 {
-	UT_PLAN(6);
+	UT_PLAN(7);
+	UT_RUN(full_lock_routes_through_supplied_retry_context);
 	UT_RUN(refusals_have_unique_exact_causes);
 	UT_RUN(success_and_preapply_retries_remain_unchanged);
 	UT_RUN(full_lock_capacity_waits_then_requalifies_without_apply);

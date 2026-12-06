@@ -34,6 +34,9 @@
 #include "storage/buf_internals.h"
 #include "utils/rel.h"
 #include "unit_test.h"
+#include "cluster/cluster_mode.h"
+#include "access/visibilitymap.h"
+#include "test_cluster_heap_maintenance_policy.inc"
 
 UT_DEFINE_GLOBALS();
 
@@ -69,7 +72,7 @@ static bool deleting, updating, temp_locking, tuple_locking, chain_locking;
 static bool confirming, spec_aborting;
 static bool multi_inserting;
 static unsigned vm_locks;
-static unsigned vm_shares;
+static unsigned vm_shares, vm_status_reads;
 static bool vm_share_refused, vm_refresh_frozen;
 
 void
@@ -250,6 +253,7 @@ visibilitymap_get_status(Relation rel, BlockNumber heapblock, Buffer *buffer)
 {
 	if (rel != &relation_data || !visibilitymap_pin_ok(heapblock, *buffer))
 		abort();
+	vm_status_reads++;
 	return pages[*buffer - 1].data[SizeOfPageHeaderData];
 }
 
@@ -268,6 +272,7 @@ cluster_pcm_vm_clear_note(const BufferTag *tag, BlockNumber heapblock)
 	(void)heapblock;
 }
 
+#ifndef TEST_ASSEMBLED_WAL
 bool
 XLogCheckBufferNeedsBackup(Buffer buffer)
 {
@@ -276,12 +281,22 @@ XLogCheckBufferNeedsBackup(Buffer buffer)
 	return false;
 }
 
+#endif
+
+#define TEST_PAGE_CLOCK next_token
+#include "test_page_producer_clock.h"
+
 SCN
 cluster_scn_advance(void)
 {
+#ifdef TEST_ASSEMBLED_WAL
+	return scn_encode(cluster_node_id, ++next_token);
+#else
 	return ++next_token;
+#endif
 }
 
+#ifndef TEST_ASSEMBLED_WAL
 void
 XLogBeginInsert(void)
 {
@@ -381,6 +396,8 @@ XLogInsert(RmgrId rmid, uint8 info)
 	begun = false;
 	return 200;
 }
+
+#endif /* TEST_ASSEMBLED_WAL */
 
 bool
 errstart(int elevel, const char *domain)
@@ -553,6 +570,7 @@ reset(bool versioned, bool vm, bool bit_set)
 	begun = false;
 	want_vm = vm;
 	CritSectionCount = 0;
+	cluster_enabled = versioned;
 	cluster_shared_config = versioned;
 	if (!versioned)
 		return;
@@ -1190,11 +1208,12 @@ UT_TEST(test_vm_clear_skip_requires_qualified_current_observation)
 		prepare_update(true, false, 1, true);
 		pages[1].data[SizeOfPageHeaderData]
 			= mode == 0 ? VISIBILITYMAP_VALID_BITS : VISIBILITYMAP_ALL_VISIBLE;
-		vm_locks = vm_shares = 0;
+		vm_locks = vm_shares = vm_status_reads = 0;
 		vm_share_refused = mode == 2;
 		vm_refresh_frozen = mode == 3;
 		UT_ASSERT_EQ(cluster_heap_lock_vm_needs_clear(&relation_data, blocks[0], 2), mode != 1);
-		UT_ASSERT_EQ(vm_shares, mode == 0 ? 0 : 1);
+		UT_ASSERT_EQ(vm_shares, 1);
+		UT_ASSERT_EQ(vm_status_reads, vm_share_refused ? 0 : 1);
 		UT_ASSERT_EQ(vm_locks, 0);
 		UT_ASSERT(!dirty[1]);
 	}
@@ -1389,12 +1408,12 @@ run_multi(bool versioned, bool frozen)
 #include "test_cluster_heap_multi_version.inc"
 }
 
-UT_TEST(test_native_multi_versions_actual_batch_and_frozen_option)
+UT_TEST(test_native_multi_versions_actual_batch)
 {
-	for (int mode = 0; mode < 3; mode++) {
+	for (int mode = 0; mode < 2; mode++) {
 		bool vm = mode == 1;
 		reset(true, vm, vm);
-		run_multi(true, mode == 2);
+		run_multi(true, false);
 		UT_ASSERT_EQ(edge_count, vm ? 2 : 1);
 		UT_ASSERT_EQ(edge_token, 100);
 		UT_ASSERT_EQ(edges[0].before.mutation_token, 17);
@@ -1409,21 +1428,24 @@ UT_TEST(test_native_multi_versions_actual_batch_and_frozen_option)
 			UT_ASSERT_EQ(PageGetLSN(pages[1].data), 200);
 			UT_ASSERT_EQ(register_flags[1], REGBUF_FORCE_IMAGE);
 			UT_ASSERT((heap_flags & XLH_INSERT_ALL_VISIBLE_CLEARED) != 0);
-		} else if (mode == 2) {
-			UT_ASSERT(PageIsAllVisible(pages[0].data));
-			UT_ASSERT((heap_flags & XLH_INSERT_ALL_FROZEN_SET) != 0);
 		}
 	}
 }
 UT_TEST(test_nonshared_multi_keeps_native_wal_shape)
 {
-	reset(false, true, true);
-	run_multi(false, false);
-	UT_ASSERT_EQ(edge_count, 0);
-	UT_ASSERT_EQ(((PageHeader)pages[0].data)->pd_block_scn, 17);
-	UT_ASSERT_EQ(PageGetMaxOffsetNumber(pages[0].data), 2);
-	UT_ASSERT(!registered[1]);
-	UT_ASSERT_EQ(inserts, 1);
+	for (int frozen = 0; frozen <= 1; frozen++) {
+		reset(false, !frozen, !frozen);
+		run_multi(false, frozen != 0);
+		UT_ASSERT_EQ(edge_count, 0);
+		UT_ASSERT_EQ(((PageHeader)pages[0].data)->pd_block_scn, 17);
+		UT_ASSERT_EQ(PageGetMaxOffsetNumber(pages[0].data), 2);
+		UT_ASSERT(!registered[1]);
+		UT_ASSERT_EQ(inserts, 1);
+		if (frozen) {
+			UT_ASSERT(PageIsAllVisible(pages[0].data));
+			UT_ASSERT((heap_flags & XLH_INSERT_ALL_FROZEN_SET) != 0);
+		}
+	}
 }
 UT_TEST(test_actual_multi_capture_leaves_both_pages_unchanged)
 {
@@ -1453,7 +1475,7 @@ int
 main(void)
 {
 	UT_PLAN(26);
-	UT_RUN(test_native_multi_versions_actual_batch_and_frozen_option);
+	UT_RUN(test_native_multi_versions_actual_batch);
 	UT_RUN(test_nonshared_multi_keeps_native_wal_shape);
 	UT_RUN(test_actual_multi_capture_leaves_both_pages_unchanged);
 	UT_RUN(test_native_insert_publishes_heap_edge_with_itl_delta);

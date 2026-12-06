@@ -139,6 +139,9 @@ extern bool cluster_smgr_exists(SMgrRelation reln, ForkNumber forknum);
 extern void cluster_smgr_unlink(RelFileLocatorBackend rlocator, ForkNumber forknum, bool isRedo);
 extern void cluster_smgr_extend(SMgrRelation reln, ForkNumber forknum, BlockNumber blocknum,
 								const void *buffer, bool skipFsync);
+/* Exact abandoned reservation only; allocate absent bytes without rewriting
+ * any existing current image, then publish native size invalidation. */
+extern bool cluster_smgr_finish_extension_page_v3(RelFileLocator locator, BlockNumber block);
 extern void cluster_smgr_zeroextend(SMgrRelation reln, ForkNumber forknum, BlockNumber blocknum,
 									int nblocks, bool skipFsync);
 extern bool cluster_smgr_prefetch(SMgrRelation reln, ForkNumber forknum, BlockNumber blocknum);
@@ -154,6 +157,9 @@ extern void cluster_smgr_truncate(SMgrRelation reln, ForkNumber forknum, BlockNu
 extern void cluster_smgr_immedsync(SMgrRelation reln, ForkNumber forknum);
 
 /* spec-6.0a: sync.c handler for cluster shared-storage relation tags. */
+/* Local callback result: cancel the old FileTag, without counting an fsync.
+ * Only ProcessSyncRequests consumes this; it carries no durability proof. */
+#define CLUSTER_SMGR_SYNC_OBJECT_RETIRED 1
 extern int cluster_smgr_syncfiletag(const FileTag *ftag, char *path);
 extern int cluster_smgr_unlinkfiletag(const FileTag *ftag, char *path);
 extern bool cluster_smgr_filetagmatches(const FileTag *ftag, const FileTag *candidate);

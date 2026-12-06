@@ -5515,63 +5515,107 @@ checkpoint_v2_input_observe(CheckpointV2Work *work, const ControlFileData *contr
 									   : CLUSTER_CONTROL_ROOT_BAD_RECORD_CRC;
 }
 
+/* PGRAC: cleanup uncertainty must not become another publication attempt.
+ * Preserve the first hard result and report every later failed action.
+ * Author: SqlRush <sqlrush@gmail.com> */
+static ClusterControlRootResult
+checkpoint_cleanup_result_merge(ClusterControlRootResult primary, ClusterControlRootResult cleanup,
+								const char *action)
+{
+	ClusterControlRootResult hard = cleanup;
+
+	if (cleanup == CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+		return primary;
+	if (cleanup == CLUSTER_CONTROL_ROOT_CAS_CONFLICT
+		|| cleanup == CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE
+		|| cleanup == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT
+		|| cleanup == CLUSTER_CONTROL_ROOT_ADMISSION_PENDING)
+		hard = CLUSTER_CONTROL_ROOT_IO_ERROR;
+	ereport(LOG,
+			(errmsg("checkpoint cleanup could not confirm resource release"),
+			 errdetail("PGRAC_FAMILY=CHECKPOINT_CLEANUP action=%s primary=%d result=%d hard=%d",
+					   action, (int)primary, (int)cleanup, (int)hard)));
+	if (primary == CLUSTER_CONTROL_ROOT_OK_PRIMARY || primary == CLUSTER_CONTROL_ROOT_CAS_CONFLICT
+		|| primary == CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE
+		|| primary == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT
+		|| primary == CLUSTER_CONTROL_ROOT_ADMISSION_PENDING)
+		return hard;
+	return primary;
+}
+
 static ClusterControlRootResult
 checkpoint_v2_cleanup(CheckpointV2Work *work, ClusterControlRootResult result)
 {
-	ClusterControlRootResult discarded;
-
 	if (work->close_history != NULL) {
-		pfree(work->close_history);
+		ClusterWalHistoryImage *history = work->close_history;
 		work->close_history = NULL;
+		pfree(history);
 	}
 	if (work->checkpoint_history != NULL) {
-		pfree(work->checkpoint_history);
+		ClusterWalHistoryImage *history = work->checkpoint_history;
 		work->checkpoint_history = NULL;
+		pfree(history);
 	}
 	if (work->checkpoint_history_check != NULL) {
-		pfree(work->checkpoint_history_check);
+		ClusterWalHistoryImage *history = work->checkpoint_history_check;
 		work->checkpoint_history_check = NULL;
+		pfree(history);
 	}
 	cluster_wal_prefix_identity_free(&work->prefix_identity);
 	if (work->wal_reader != NULL) {
-		XLogReaderFree(work->wal_reader);
+		XLogReaderState *reader = work->wal_reader;
 		work->wal_reader = NULL;
+		XLogReaderFree(reader);
 	}
 	for (size_t i = 0; i < lengthof(work->wal_segments); ++i) {
 		int fd = work->wal_segments[i];
 		work->wal_segments[i] = -1;
 		if (fd >= 0 && close(fd) != 0)
-			result = CLUSTER_CONTROL_ROOT_IO_ERROR;
+			result = checkpoint_cleanup_result_merge(result, CLUSTER_CONTROL_ROOT_IO_ERROR,
+													 "close_wal_segment");
 	}
 	for (size_t i = 0; i < lengthof(work->wal_dirs); ++i) {
 		int fd = work->wal_dirs[i];
 		work->wal_dirs[i] = -1;
 		if (fd >= 0 && close(fd) != 0)
-			result = CLUSTER_CONTROL_ROOT_IO_ERROR;
+			result = checkpoint_cleanup_result_merge(result, CLUSTER_CONTROL_ROOT_IO_ERROR,
+													 "close_wal_directory");
 	}
 	if (work->cf_mode != NoLock) {
 		LOCKMODE mode = work->cf_mode;
+		uint64 cookie = cluster_cf_owner_cookie(mode);
+		ClusterControlRootResult released;
 
 		work->cf_mode = NoLock;
-		result = release_cf(mode, result);
+		released = release_cf(mode, CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+		if (released != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+			ereport(LOG, (errmsg("checkpoint control-file release remains unconfirmed"),
+						  errdetail("PGRAC_FAMILY=CHECKPOINT_CLEANUP action=release_cf mode=%d "
+									"caller_cookie=" UINT64_FORMAT,
+									(int)mode, cookie)));
+		result = checkpoint_cleanup_result_merge(result, released, "release_cf");
 	}
-	if (work->walr != NULL
-		&& cluster_wal_retention_root_publish_end(&work->walr) != CLUSTER_WALR_RELEASE_CONFIRMED)
-		result = CLUSTER_CONTROL_ROOT_RELEASE_UNCERTAIN;
+	if (work->walr != NULL) {
+		ClusterWalRootPublishGuard *guard = work->walr;
+		work->walr = NULL;
+		/* The retention owner keeps an unconfirmed guard in stable storage. */
+		if (cluster_wal_retention_root_publish_end(&guard) != CLUSTER_WALR_RELEASE_CONFIRMED)
+			result = checkpoint_cleanup_result_merge(result, CLUSTER_CONTROL_ROOT_RELEASE_UNCERTAIN,
+													 "release_walr");
+	}
 	/* Discard only the operation's own temporary entry, never a formal object.
 	 * This is also safe after root publication or ERROR during CF acquisition. */
 	if (work->checkpoint_history_stage.owner_pid != 0) {
-		discarded = cluster_wal_history_discard(&work->checkpoint_history_stage);
-		if (discarded != CLUSTER_CONTROL_ROOT_OK_PRIMARY
-			&& result == CLUSTER_CONTROL_ROOT_OK_PRIMARY)
-			result = discarded;
+		ClusterWalHistoryStage stage = work->checkpoint_history_stage;
+		memset(&work->checkpoint_history_stage, 0, sizeof(work->checkpoint_history_stage));
+		result = checkpoint_cleanup_result_merge(result, cluster_wal_history_discard(&stage),
+												 "discard_checkpoint_history");
 	}
 	if (work->stage.owner_pid != 0) {
-		discarded = cluster_recovery_anchor_v2_discard(&work->stage);
-		if (discarded != CLUSTER_CONTROL_ROOT_OK_PRIMARY
-			&& (result == CLUSTER_CONTROL_ROOT_OK_PRIMARY
-				|| result == CLUSTER_CONTROL_ROOT_CAS_CONFLICT))
-			result = discarded;
+		ClusterRecoveryAnchorStageV2 stage = work->stage;
+		memset(&work->stage, 0, sizeof(work->stage));
+		result = checkpoint_cleanup_result_merge(result, cluster_recovery_anchor_v2_discard(&stage),
+												 "discard_recovery_anchor");
 	}
 	return result;
 }
@@ -7047,10 +7091,10 @@ static ClusterControlRootResult
 startup_checkpoint_cleanup(StartupCheckpointWork *work, ClusterControlRootResult result)
 {
 	if (work->operation_stage.owner_pid != 0) {
-		ClusterControlRootResult discarded = cluster_wal_startup_discard(&work->operation_stage);
-		if (discarded != CLUSTER_CONTROL_ROOT_OK_PRIMARY
-			&& result == CLUSTER_CONTROL_ROOT_OK_PRIMARY)
-			result = discarded;
+		ClusterWalStartupStage stage = work->operation_stage;
+		memset(&work->operation_stage, 0, sizeof(work->operation_stage));
+		result = checkpoint_cleanup_result_merge(result, cluster_wal_startup_discard(&stage),
+												 "discard_startup_operation");
 	}
 	return checkpoint_v2_cleanup(&work->scan, result);
 }
@@ -7418,10 +7462,10 @@ static ClusterControlRootResult
 startup_install_cleanup(StartupInstallWork *work, ClusterControlRootResult result)
 {
 	if (work->history_stage.owner_pid != 0) {
-		ClusterControlRootResult discarded = cluster_wal_history_discard(&work->history_stage);
-		if (discarded != CLUSTER_CONTROL_ROOT_OK_PRIMARY
-			&& result == CLUSTER_CONTROL_ROOT_OK_PRIMARY)
-			result = discarded;
+		ClusterWalHistoryStage stage = work->history_stage;
+		memset(&work->history_stage, 0, sizeof(work->history_stage));
+		result = checkpoint_cleanup_result_merge(result, cluster_wal_history_discard(&stage),
+												 "discard_installed_history");
 	}
 	return startup_checkpoint_cleanup(&work->checkpoint, result);
 }
@@ -7892,7 +7936,7 @@ typedef struct FailureInputV2Work {
  * holding PostgreSQL's data-directory interlock; the quorum admitted this
  * boot's strictly newer incarnation of the node as a MEMBER; this boot's
  * pre-heartbeat voting snapshot shows the old incarnation on every disk with
- * a last heartbeat older than both the death threshold and the write lease;
+ * a locally observed unchanged interval covering the death threshold and write lease;
  * and the bootstrap-validated restart input names exactly this root's claim.
  * Residual risk (same node id restarted elsewhere while the old instance,
  * partitioned, still writes) is a deployment limit.  Author: SqlRush
@@ -7925,9 +7969,9 @@ self_predecessor_authorized(const ClusterRecoverySerialRequest *request,
 			|| restart.claim.max_config_generation != work->base.header.v2.config_generation
 			|| restart.timeline != work->base.records[index].checkpoint_tli))
 		return false;
-	return cluster_qvotec_prior_death_observe(
-		(uint32)cluster_node_id, request->duty.origin_owner_incarnation, self,
-		(uint64)GetCurrentTimestamp(), work->self_min_dead_us, &death);
+	return cluster_qvotec_prior_death_observe((uint32)cluster_node_id,
+											  request->duty.origin_owner_incarnation, self,
+											  work->self_min_dead_us, &death);
 }
 
 static bool
@@ -9517,14 +9561,18 @@ normal_stop_v2_publish_work(CheckpointV2Work *work, const ClusterWalSourceRef *r
 	const ClusterControlRootIdentity *self = &ref->claim.identity;
 	ClusterControlRootSnapshot *own = &work->next.records[self->origin_thread_id - 1];
 	ClusterControlRootResult result;
+	ClusterNormalStopPollResult ownership;
 	ControlFileData closed_view = work->old_view;
 	ClusterRecoveryAnchorRefV2 anchor = { 0 };
 	bool already_closed = own->lifecycle == CLUSTER_CONTROL_ROOT_LIFECYCLE_CLOSED;
 	int index = self->origin_thread_id - 1;
 
-	if (work->next.header.v2.serving[0] != members || work->next.header.v2.serving[1] != 0
-		|| !cluster_normal_stop_durable_close_owned(plan))
+	if (work->next.header.v2.serving[0] != members || work->next.header.v2.serving[1] != 0)
 		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+	ownership = cluster_normal_stop_durable_close_ownership(plan);
+	if (ownership != CLUSTER_NORMAL_STOP_READY)
+		return ownership == CLUSTER_NORMAL_STOP_PENDING ? CLUSTER_CONTROL_ROOT_ADMISSION_PENDING
+														: CLUSTER_CONTROL_ROOT_STALE_TOKEN;
 	for (int node = 0; node < CLUSTER_PHASE1_FULL_STOP_MEMBER_COUNT; node++)
 		if (plan->member_incarnations[node] != 0
 			&& (!work->next.present[node]
@@ -9589,8 +9637,11 @@ normal_stop_v2_publish_work(CheckpointV2Work *work, const ClusterWalSourceRef *r
 		 * writer permission or rewrite a previous immutable close. */
 		*complete = *complete
 					&& work->next.header.v2.database_state == CLUSTER_CONTROL_ROOT_DATABASE_CLOSED;
-		return cluster_normal_stop_durable_close_owned(plan) ? CLUSTER_CONTROL_ROOT_OK_PRIMARY
-															 : CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+		ownership = cluster_normal_stop_durable_close_ownership(plan);
+		if (ownership == CLUSTER_NORMAL_STOP_READY)
+			return CLUSTER_CONTROL_ROOT_OK_PRIMARY;
+		return ownership == CLUSTER_NORMAL_STOP_PENDING ? CLUSTER_CONTROL_ROOT_ADMISSION_PENDING
+														: CLUSTER_CONTROL_ROOT_STALE_TOKEN;
 	}
 	if (own->root_publish_seq == UINT64_MAX || work->next.header.file_txn_seq == UINT64_MAX)
 		return CLUSTER_CONTROL_ROOT_SEQUENCE_EXHAUSTED;
@@ -9606,8 +9657,11 @@ normal_stop_v2_publish_work(CheckpointV2Work *work, const ClusterWalSourceRef *r
 	result = encode_extended_image(&work->next, work->format_version);
 	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 		return result;
-	if (!cluster_normal_stop_durable_close_owned(plan)
-		|| !checkpoint_v2_wal_paths_current(work, self)
+	ownership = cluster_normal_stop_durable_close_ownership(plan);
+	if (ownership != CLUSTER_NORMAL_STOP_READY)
+		return ownership == CLUSTER_NORMAL_STOP_PENDING ? CLUSTER_CONTROL_ROOT_ADMISSION_PENDING
+														: CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+	if (!checkpoint_v2_wal_paths_current(work, self)
 		|| !shutdown_v2_owner_current(ref, plan->epoch, own->validated_tail_lsn_exclusive,
 									  work->serving_admitted))
 		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
@@ -9624,7 +9678,11 @@ normal_stop_v2_publish_work(CheckpointV2Work *work, const ClusterWalSourceRef *r
 		return result;
 	if (memcmp(work->base.bytes, work->next.bytes, CLUSTER_CONTROL_ROOT_FILE_BYTES) != 0)
 		return CLUSTER_CONTROL_ROOT_POSTREAD_FAILED;
-	if (!cluster_normal_stop_durable_close_owned(plan)
+	/* Finish the matching control-file projection under CF-X when only a
+	 * transient identity resample is pending; post-cleanup rechecks READY
+	 * outside CF before reporting completion. Genuine rejection still stops. */
+	ownership = cluster_normal_stop_durable_close_ownership(plan);
+	if (ownership == CLUSTER_NORMAL_STOP_INVALID
 		|| !shutdown_v2_owner_current(ref, plan->epoch, own->validated_tail_lsn_exclusive,
 									  work->serving_admitted))
 		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
@@ -9637,6 +9695,7 @@ normal_stop_close_version(const ClusterPhase1FullStopPlan *plan, bool *all_close
 	CheckpointV2Work *work;
 	ClusterWalSourceRef ref;
 	ClusterControlRootResult result;
+	ClusterNormalStopPollResult ownership;
 	uint64 members = 0;
 	bool complete = false;
 	bool pending = false;
@@ -9646,11 +9705,15 @@ normal_stop_close_version(const ClusterPhase1FullStopPlan *plan, bool *all_close
 		*all_closed = false;
 	if (all_closed == NULL || plan == NULL || !plan->valid || !plan->pre2_root_observed
 		|| !cluster_shared_config || !AmCheckpointerProcess() || !ShutdownRequestPending
-		|| !enableFsync || !cluster_normal_stop_durable_close_owned(plan)
-		|| !cluster_wal_thread_current_v2_ref(&ref) || ref.claim.identity.origin_thread_id == 0
+		|| !enableFsync || !cluster_wal_thread_current_v2_ref(&ref)
+		|| ref.claim.identity.origin_thread_id == 0
 		|| ref.claim.identity.origin_thread_id > CLUSTER_CONTROL_ROOT_RECORD_COUNT
 		|| ref.claim.identity.system_identifier != GetSystemIdentifier())
 		return CLUSTER_CONTROL_ROOT_INVALID_ARGUMENT;
+	ownership = cluster_normal_stop_durable_close_ownership(plan);
+	if (ownership != CLUSTER_NORMAL_STOP_READY)
+		return ownership == CLUSTER_NORMAL_STOP_PENDING ? CLUSTER_CONTROL_ROOT_ADMISSION_PENDING
+														: CLUSTER_CONTROL_ROOT_INVALID_ARGUMENT;
 	if (cluster_cf_held(ShareLock) || cluster_cf_held(ExclusiveLock))
 		return CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE;
 	index = ref.claim.identity.origin_thread_id - 1;
@@ -9685,12 +9748,17 @@ normal_stop_close_version(const ClusterPhase1FullStopPlan *plan, bool *all_close
 	}
 	PG_END_TRY();
 	result = checkpoint_v2_cleanup(work, result);
-	if (result == CLUSTER_CONTROL_ROOT_OK_PRIMARY
-		&& (!cluster_normal_stop_durable_close_owned(plan)
-			|| !shutdown_v2_owner_current(&ref, plan->epoch,
-										  work->base.records[index].validated_tail_lsn_exclusive,
-										  work->serving_admitted)))
-		result = CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+	if (result == CLUSTER_CONTROL_ROOT_OK_PRIMARY) {
+		ownership = cluster_normal_stop_durable_close_ownership(plan);
+		if (ownership != CLUSTER_NORMAL_STOP_READY)
+			result = ownership == CLUSTER_NORMAL_STOP_PENDING
+						 ? CLUSTER_CONTROL_ROOT_ADMISSION_PENDING
+						 : CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+		else if (!shutdown_v2_owner_current(&ref, plan->epoch,
+											work->base.records[index].validated_tail_lsn_exclusive,
+											work->serving_admitted))
+			result = CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+	}
 	if (result == CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 		*all_closed = complete;
 	pfree(work);

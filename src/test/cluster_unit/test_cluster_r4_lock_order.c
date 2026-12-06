@@ -81,6 +81,14 @@ ShmemInitStruct(const char *name pg_attribute_unused(), Size size pg_attribute_u
 
 /* This lock-policy fixture does not install a native startup writer or
  * run its CLEAN formation owner. Retained ELF sections must still link. */
+/* The standalone fixture has no postmaster waiters. */
+PROC_HDR *ProcGlobal;
+void
+SetLatch(Latch *latch pg_attribute_unused())
+{
+	abort();
+}
+
 AuxProcType MyAuxProcType = NotAnAuxProcess;
 
 bool
@@ -401,14 +409,19 @@ static int ut_hot_requester_requalify_barrier_calls;
 static int ut_hot_requester_requalify_barrier_lock_calls;
 static bool ut_itl_census_active;
 static bool ut_itl_census_mutate_wrap;
+static bool ut_itl_census_mutate_uba;
+static bool ut_itl_census_lose_authority;
+static bool ut_itl_census_drain_after_relock;
 static bool ut_itl_census_lock_only;
 static bool ut_itl_census_protected_history;
 static int ut_itl_census_alloc_calls;
 static int ut_itl_census_capacity_calls;
+static uint64 ut_itl_base_generation = 17;
 static int ut_itl_census_resolve_calls;
 static int ut_itl_census_retained_resolve_calls;
 static int ut_itl_census_preflight_calls;
 static int ut_itl_census_dirty_hint_calls;
+static int ut_itl_census_wal_images;
 static int ut_itl_recycle_guard_arm_calls;
 static int ut_itl_recycle_guard_unlock_calls;
 static int ut_itl_recycle_guard_relock_calls;
@@ -428,6 +441,54 @@ static int ut_itl_wait_budget_ms;
 static bool ut_writer_perpetual_wait_expected;
 static uint64 ut_evidence_metrics[CLUSTER_VIS_METRIC_COUNT];
 
+static int ut_owned_prepares;
+static int ut_native_itl_completions;
+bool
+cluster_undo_record_ctrc_prepare_pending(ClusterUndoRecordPrepareReceipt *receipt, uint8 ordinal)
+{
+	UT_ASSERT(!ut_hot_content_lock_held);
+	UT_ASSERT_EQ(ordinal, 0);
+	UT_ASSERT_EQ(receipt->ctrc_applied_mask, 0);
+	receipt->ctrc_prepared_mask |= 1;
+	ut_owned_prepares++;
+	return true;
+}
+
+static int ut_undo_recheck_calls;
+static uint64 *ut_undo_expire_on_recheck;
+static const ClusterUndoRecordPrepareReceipt *ut_expected_undo_receipt;
+
+ClusterUndoRecordPrepareResult
+cluster_undo_record_requalify_for_retry(ClusterUndoRecordPrepareReceipt *receipt,
+										uint16 payload_len, bool targets_invalidated)
+{
+	UT_ASSERT(receipt == ut_expected_undo_receipt);
+	UT_ASSERT(!ut_hot_content_lock_held);
+	UT_ASSERT_EQ(payload_len, sizeof(UndoItlPayload));
+	UT_ASSERT(!targets_invalidated);
+	if (ut_undo_expire_on_recheck)
+		*ut_undo_expire_on_recheck = 1;
+	ut_undo_recheck_calls++;
+	return CLUSTER_UNDO_RECORD_PREPARE_READY;
+}
+
+const char *
+cluster_undo_record_receipt_last_reason(void)
+{
+	return "fixture";
+}
+bool cluster_trace_tx_identity;
+ResourceXApplyResult
+cluster_bufmgr_pcm_wait_native_change(BufferDesc *buf pg_attribute_unused(),
+									  const ClusterPcmOwnSnapshot *expected, uint64 deadline)
+{
+	UT_ASSERT(!ut_hot_content_lock_held);
+	UT_ASSERT_EQ(expected->flags, PCM_OWN_FLAG_REVOKING);
+	UT_ASSERT(deadline != 0);
+	ut_itl_census_pcm_flags = 0;
+	ut_native_itl_completions++;
+	return RESOURCE_X_APPLY_REOBSERVE;
+}
 void
 cluster_vis_evidence_note(ClusterVisEvidenceMetric metric)
 {
@@ -436,6 +497,7 @@ cluster_vis_evidence_note(ClusterVisEvidenceMetric metric)
 }
 static ClusterTxwResult ut_itl_wait_result = CLUSTER_TXW_RESOLVED;
 static bool ut_itl_wait_past_budget;
+static bool ut_itl_commit_at_wait;
 static bool ut_itl_pair_active;
 static bool ut_itl_pair_content_lock_held[2];
 static Buffer ut_itl_pair_lock_buffers[4];
@@ -468,6 +530,14 @@ cluster_tx_enqueue_wait_exact(const ClusterTxLocator *locator, int effective_tim
 		UT_ASSERT_EQ(effective_timeout_ms, -1);
 	else
 		UT_ASSERT(effective_timeout_ms > 0);
+	if (ut_itl_commit_at_wait) {
+		/* The chosen owner can take the page while the waiter is registered. */
+		LockBuffer(1, BUFFER_LOCK_EXCLUSIVE);
+		UT_ASSERT_EQ(ClusterPageGetItlSlots(BufferGetPage(1))[0].flags, ITL_FLAG_ACTIVE);
+		ut_itl_census_outcomes[0] = CLUSTER_TX_COMMITTED;
+		ut_itl_recycle_guard_arm_result = CLUSTER_BUFMGR_ITL_RECYCLE_ARMED;
+		LockBuffer(1, BUFFER_LOCK_UNLOCK);
+	}
 	if (ut_itl_wait_past_budget)
 		pg_usleep((long)(effective_timeout_ms + 20) * 1000L);
 	*reason_out = ut_itl_wait_result == CLUSTER_TXW_TIMEOUT ? CLUSTER_TX_RESOLVE_TIMEOUT
@@ -744,7 +814,7 @@ BufferGetLSNAtomic(Buffer buffer pg_attribute_unused())
 bool
 BufferIsPermanent(Buffer buffer pg_attribute_unused())
 {
-	if (cluster_shared_config)
+	if (cluster_shared_config || ut_itl_census_active)
 		return true;
 	UT_ASSERT(false);
 	return false;
@@ -926,6 +996,16 @@ MarkBufferDirty(Buffer buffer pg_attribute_unused())
 	ut_scratch_dirty_calls++;
 }
 
+XLogRecPtr
+log_newpage_buffer(Buffer buffer, bool standard)
+{
+	UT_ASSERT(ut_itl_census_active && ut_hot_content_lock_held && standard);
+	UT_ASSERT(CritSectionCount > 0 && buffer == (Buffer)1);
+	ut_itl_census_wal_images++;
+	PageSetLSN(BufferGetPage(buffer), PageGetLSN(BufferGetPage(buffer)) + 1);
+	return PageGetLSN(BufferGetPage(buffer));
+}
+
 GlobalVisState *
 GlobalVisTestFor(Relation relation pg_attribute_unused())
 {
@@ -996,9 +1076,13 @@ cluster_bufmgr_pcm_own_snapshot(BufferDesc *buf, ClusterPcmOwnSnapshot *out)
 	out->generation = (ut_itl_census_replace_current_page || ut_itl_census_stale_first_round_full)
 							  && ut_hot_pcm_snapshot_calls > 1
 						  ? 18
-						  : 17;
+						  : ut_itl_base_generation;
 	out->reservation_token = ut_itl_census_pcm_reservation_token;
 	out->flags = ut_itl_census_pcm_flags;
+	if (ut_itl_census_drain_after_relock && ut_hot_pcm_snapshot_calls == 2) {
+		out->flags = PCM_OWN_FLAG_REVOKING;
+		out->reservation_token++;
+	}
 	if (ut_hot_current_mx_active && ut_hot_current_mx_one_shot) {
 		UT_ASSERT_EQ(ut_hot_current_mx_pcm_state, (uint8)PCM_STATE_READ_IMAGE);
 		UT_ASSERT(ut_hot_current_read_bracket > 0);
@@ -1278,6 +1362,10 @@ ut_itl_resolve_fixture(const ClusterTxLocator *locator, ClusterTxResolveMode mod
 		UT_ASSERT(!ut_hot_content_lock_held);
 	UT_ASSERT(locator->itl_slot_index < CLUSTER_ITL_INITRANS_DEFAULT);
 	UT_ASSERT_EQ(locator->tt_wrap, TT_WRAP_INVALID);
+	if (ut_itl_census_mutate_uba && ut_itl_census_resolve_calls == 0)
+		ClusterPageGetItlSlots(BufferGetPage((Buffer)1))[0].undo_segment_head.raw[1] ^= 1;
+	if (ut_itl_census_lose_authority && ut_itl_census_resolve_calls == 0)
+		ut_itl_census_force_pcm_n = true;
 	if (ut_itl_census_mutate_wrap && ut_itl_census_resolve_calls == 0)
 		ClusterPageGetItlSlots(BufferGetPage((Buffer)1))[0].wrap++;
 	if (ut_itl_census_mutate_activation && ut_itl_census_resolve_calls == 0)
@@ -2116,12 +2204,16 @@ cluster_wal_writer_ready(TimeLineID timeline pg_attribute_unused())
 	/* Native first-start INSTALL is outside this lock-order fixture. */
 	abort();
 }
+static SCN ut_prune_clock;
+#define TEST_PAGE_CLOCK ut_prune_clock
+#include "test_page_producer_clock.h"
+
 SCN
 cluster_scn_advance(void)
 {
 	UT_ASSERT(ut_prune_fixture_active && ut_hot_content_lock_held);
 	UT_ASSERT_EQ(CritSectionCount, 0);
-	return 101;
+	return ++ut_prune_clock;
 }
 void
 XLogRegisterPageVersionEdge(uint64 token, const RfPageVersionEdgeEntryV1 *edges, uint8 count)
@@ -4430,7 +4522,11 @@ ut_itl_census_begin(UtR4HotProductFixture *fixture, HeapHotSearchResult *result,
 	}
 	PageSetLSN((Page)fixture->live_page, (XLogRecPtr)UINT64_C(0x334455));
 	ut_itl_census_active = true;
+	ut_itl_base_generation = 17;
 	ut_itl_census_mutate_wrap = false;
+	ut_itl_census_mutate_uba = false;
+	ut_itl_census_lose_authority = false;
+	ut_itl_census_drain_after_relock = false;
 	ut_itl_census_lock_only = lock_only;
 	ut_itl_census_protected_history = false;
 	ut_itl_census_alloc_calls = 0;
@@ -4439,6 +4535,7 @@ ut_itl_census_begin(UtR4HotProductFixture *fixture, HeapHotSearchResult *result,
 	ut_itl_census_retained_resolve_calls = 0;
 	ut_itl_census_preflight_calls = 0;
 	ut_itl_census_dirty_hint_calls = 0;
+	ut_itl_census_wal_images = 0;
 	ut_itl_recycle_guard_arm_calls = 0;
 	ut_itl_recycle_guard_unlock_calls = 0;
 	ut_itl_recycle_guard_relock_calls = 0;
@@ -4532,7 +4629,7 @@ UT_TEST(test_41_data_itl_full_census_resolves_terminal_without_content_lock)
 	UT_ASSERT_EQ((uint64)slots[0].commit_scn, UINT64_C(9001));
 	UT_ASSERT_EQ(ut_itl_census_alloc_calls, 1);
 	UT_ASSERT_EQ(ut_itl_census_resolve_calls, CLUSTER_ITL_INITRANS_DEFAULT);
-	UT_ASSERT_EQ(ut_itl_census_dirty_hint_calls, 1);
+	UT_ASSERT_EQ(ut_itl_census_wal_images, 1);
 	UT_ASSERT_EQ(fixture.lock_calls, 2);
 	UT_ASSERT_EQ(fixture.lock_modes[0], BUFFER_LOCK_UNLOCK);
 	UT_ASSERT_EQ(fixture.lock_modes[1], BUFFER_LOCK_EXCLUSIVE);
@@ -4557,7 +4654,7 @@ UT_TEST(test_42_lock_only_itl_full_census_recycles_exact_abort)
 	UT_ASSERT_EQ((uint64)slots[0].commit_scn, (uint64)InvalidScn);
 	UT_ASSERT_EQ(ut_itl_census_alloc_calls, 1);
 	UT_ASSERT_EQ(ut_itl_census_resolve_calls, CLUSTER_ITL_INITRANS_DEFAULT);
-	UT_ASSERT_EQ(ut_itl_census_dirty_hint_calls, 1);
+	UT_ASSERT_EQ(ut_itl_census_wal_images, 1);
 	ut_itl_census_end();
 }
 
@@ -4578,7 +4675,7 @@ UT_TEST(test_43_prepared_and_unknown_census_preserve_every_slot)
 	UT_ASSERT_EQ(slot_index, CLUSTER_ITL_SLOT_UNALLOCATED);
 	UT_ASSERT_EQ(ut_itl_census_alloc_calls, 0);
 	UT_ASSERT_EQ(ut_itl_census_resolve_calls, 8);
-	UT_ASSERT_EQ(ut_itl_census_dirty_hint_calls, 0);
+	UT_ASSERT_EQ(ut_itl_census_wal_images, 0);
 	ut_itl_census_end();
 }
 
@@ -4598,7 +4695,7 @@ UT_TEST(test_44_wrap_aba_recycles_only_after_fresh_second_census)
 	UT_ASSERT_EQ(cluster_heap_test_itl_capacity_outcome(UT_HOT_BUFFER, (TransactionId)1303, false),
 				 CLUSTER_HEAP_ITL_CAPACITY_RETRY_REQUALIFY);
 	UT_ASSERT_EQ(ut_itl_census_alloc_calls, 0);
-	UT_ASSERT_EQ(ut_itl_census_dirty_hint_calls, 0);
+	UT_ASSERT_EQ(ut_itl_census_wal_images, 0);
 	/* A fresh call represents the DML owner's requalified plan. */
 	ut_itl_census_admission = NULL;
 	UT_ASSERT(cluster_heap_test_itl_alloc_with_terminal_census(UT_HOT_BUFFER, (TransactionId)1303,
@@ -4609,7 +4706,7 @@ UT_TEST(test_44_wrap_aba_recycles_only_after_fresh_second_census)
 	UT_ASSERT_EQ(slot_index, 0);
 	UT_ASSERT_EQ(ut_itl_census_alloc_calls, 1);
 	UT_ASSERT_EQ(ut_itl_census_resolve_calls, 2 * CLUSTER_ITL_INITRANS_DEFAULT);
-	UT_ASSERT_EQ(ut_itl_census_dirty_hint_calls, 1);
+	UT_ASSERT_EQ(ut_itl_census_wal_images, 1);
 	ut_itl_census_end();
 }
 
@@ -4632,7 +4729,7 @@ UT_TEST(test_45_cross_page_census_resolves_below_neither_content_lock)
 	UT_ASSERT_EQ(ut_itl_pair_lock_calls, 2);
 	UT_ASSERT_EQ(ut_itl_pair_lock_buffers[0], (Buffer)2);
 	UT_ASSERT_EQ(ut_itl_pair_lock_buffers[1], (Buffer)1);
-	UT_ASSERT_EQ(ut_itl_census_dirty_hint_calls, 0);
+	UT_ASSERT_EQ(ut_itl_census_wal_images, 0);
 	ut_itl_census_end();
 }
 
@@ -4651,7 +4748,7 @@ UT_TEST(test_46_activation_generation_drift_preserves_terminal_candidate)
 	slots = ClusterPageGetItlSlots((Page)fixture.live_page);
 	UT_ASSERT_EQ(slot_index, CLUSTER_ITL_SLOT_UNALLOCATED);
 	UT_ASSERT_EQ(slots[0].flags, ITL_FLAG_ACTIVE);
-	UT_ASSERT_EQ(ut_itl_census_dirty_hint_calls, 0);
+	UT_ASSERT_EQ(ut_itl_census_wal_images, 0);
 	ut_itl_census_end();
 }
 
@@ -4670,7 +4767,7 @@ UT_TEST(test_47_origin_tt_generation_is_not_compared_to_requester_counter)
 	slots = ClusterPageGetItlSlots((Page)fixture.live_page);
 	UT_ASSERT_EQ(slot_index, 0);
 	UT_ASSERT_EQ(slots[0].flags, ITL_FLAG_COMMITTED);
-	UT_ASSERT_EQ(ut_itl_census_dirty_hint_calls, 1);
+	UT_ASSERT_EQ(ut_itl_census_wal_images, 1);
 	UT_ASSERT_EQ(ut_itl_census_resolve_calls, CLUSTER_ITL_INITRANS_DEFAULT);
 	ut_itl_census_end();
 }
@@ -4713,7 +4810,7 @@ UT_TEST(test_49_known_single_node_pcm_n_resolves_and_recycles)
 	UT_ASSERT_EQ(ut_hot_last_pcm_snapshot_state, (uint8)PCM_STATE_N);
 	UT_ASSERT_EQ(ut_itl_census_resolve_calls, CLUSTER_ITL_INITRANS_DEFAULT);
 	UT_ASSERT_EQ(ut_itl_census_alloc_calls, 1);
-	UT_ASSERT_EQ(ut_itl_census_dirty_hint_calls, 1);
+	UT_ASSERT_EQ(ut_itl_census_wal_images, 1);
 	UT_ASSERT_EQ(fixture.lock_calls, 2);
 	UT_ASSERT(ut_hot_content_lock_held);
 	ut_itl_census_end();
@@ -4737,6 +4834,99 @@ UT_TEST(test_50_peer_pcm_n_refuses_before_resolve)
 	UT_ASSERT_EQ(ut_itl_census_alloc_calls, 0);
 	UT_ASSERT_EQ(fixture.lock_calls, 0);
 	UT_ASSERT(ut_hot_content_lock_held);
+	ut_itl_census_end();
+}
+
+UT_TEST(test_terminal_proof_cannot_cross_uba_reuse_or_loss_of_x)
+{
+	for (int lose_x = 0; lose_x < 2; lose_x++) {
+		UtR4HotProductFixture fixture;
+		HeapHotSearchResult hot;
+		ClusterItlSlotData before;
+
+		ut_itl_census_begin(&fixture, &hot, false);
+		before = ClusterPageGetItlSlots(BufferGetPage(1))[0];
+		ut_itl_census_outcomes[0] = CLUSTER_TX_COMMITTED;
+		ut_itl_census_mutate_uba = !lose_x;
+		ut_itl_census_lose_authority = lose_x;
+		UT_ASSERT_EQ(cluster_heap_test_itl_capacity_outcome(1, 9900, false),
+					 lose_x ? CLUSTER_HEAP_ITL_CAPACITY_EXHAUSTED_OR_REFUSED
+							: CLUSTER_HEAP_ITL_CAPACITY_RETRY_REQUALIFY);
+		if (!lose_x)
+			before.undo_segment_head.raw[1] ^= 1;
+		UT_ASSERT_EQ(memcmp(&before, &ClusterPageGetItlSlots(BufferGetPage(1))[0], sizeof(before)),
+					 0);
+		UT_ASSERT_EQ(ut_itl_census_wal_images, 0);
+		ut_itl_census_end();
+	}
+}
+
+UT_TEST(test_terminal_proof_publishes_before_newly_arrived_drain)
+{
+	UtR4HotProductFixture fixture;
+	HeapHotSearchResult hot;
+
+	ut_itl_census_begin(&fixture, &hot, false);
+	ut_itl_census_outcomes[0] = CLUSTER_TX_COMMITTED;
+	ut_itl_census_drain_after_relock = true;
+	UT_ASSERT_EQ(cluster_heap_test_itl_capacity_outcome(1, 9900, false),
+				 CLUSTER_HEAP_ITL_CAPACITY_RETRY_REQUALIFY);
+	UT_ASSERT_EQ(ClusterPageGetItlSlots(BufferGetPage(1))[0].flags, ITL_FLAG_COMMITTED);
+	UT_ASSERT_EQ(ut_itl_census_wal_images, 1);
+	UT_ASSERT_EQ(ut_itl_wait_calls + ut_itl_recycle_guard_arm_calls, 0);
+	ut_itl_census_end();
+}
+
+UT_TEST(test_main819_keeps_waiters_active_lock_only_slot)
+{
+	static const struct {
+		TransactionId xid;
+		uint16 wrap;
+		uint8 flags;
+		uint64 uba0, uba1;
+	} observed[] = { { 4236688, 3, 1, UINT64_C(15689515532289), UINT64_C(1310766) },
+					 { 4207201, 4, 1, UINT64_C(231928234241), UINT64_C(786436) },
+					 { 4207233, 3, 1, UINT64_C(214748365057), UINT64_C(1441831) },
+					 { 4207185, 3, 1, UINT64_C(266287972609), UINT64_C(524325) },
+					 { 4207217, 5, 1, UINT64_C(249108103425), UINT64_C(852006) },
+					 { 4236848, 6, 1, UINT64_C(15693810499585), UINT64_C(8) },
+					 { 4236896, 5, 1, UINT64_C(15693810499585), UINT64_C(131083) },
+					 { 4236560, 5, 5, UINT64_C(15663745728513), UINT64_C(1507366) } };
+	UtR4HotProductFixture fixture;
+	HeapHotSearchResult result;
+	ClusterItlSlotData *slots;
+	ClusterItlSlotData own;
+	uint8 slot_index = CLUSTER_ITL_SLOT_UNALLOCATED;
+
+	ut_itl_census_begin(&fixture, &result, false);
+	ut_itl_census_tag.blockNum = 819;
+	ut_itl_base_generation = 43;
+	ut_itl_census_pcm_reservation_token = 69;
+	slots = ClusterPageGetItlSlots((Page)fixture.live_page);
+	for (int i = 0; i < lengthof(observed); i++) {
+		slots[i].xid = observed[i].xid;
+		slots[i].wrap = observed[i].wrap;
+		slots[i].flags = observed[i].flags;
+		slots[i].undo_segment_head.raw[0] = observed[i].uba0;
+		slots[i].undo_segment_head.raw[1] = observed[i].uba1;
+		ut_itl_census_outcomes[i] = i == 7 ? CLUSTER_TX_IN_PROGRESS : CLUSTER_TX_COMMITTED;
+	}
+	/* Replay with the directory unable to grant RECYCLING (outstanding
+	 * PI/handoff). Even a contradictory terminal echo cannot retire self. */
+	ut_itl_recycle_guard_arm_result = CLUSTER_BUFMGR_ITL_RECYCLE_RETRY_REQUALIFY;
+	ut_itl_census_outcomes[7] = CLUSTER_TX_COMMITTED;
+	memcpy(&own, &slots[7], sizeof(own));
+	UT_ASSERT(cluster_heap_test_itl_alloc_with_terminal_census(UT_HOT_BUFFER, own.xid, false,
+															   &slot_index));
+	UT_ASSERT(slot_index < 7);
+	UT_ASSERT_EQ(ut_itl_recycle_guard_arm_calls, 0);
+	UT_ASSERT_EQ(ut_itl_census_resolve_calls, 8);
+	for (int i = 0; i < 7; i++)
+		UT_ASSERT_EQ(slots[i].flags, ITL_FLAG_COMMITTED);
+	UT_ASSERT_EQ(memcmp(&slots[7], &own, sizeof(own)), 0);
+	UT_ASSERT_EQ(ut_itl_wait_calls, 0);
+	UT_ASSERT_EQ(ut_itl_census_wal_images, 1);
+	UT_ASSERT_EQ(ut_itl_census_dirty_hint_calls, 0);
 	ut_itl_census_end();
 }
 
@@ -4775,7 +4965,7 @@ UT_TEST(test_51_terminal_census_resolves_and_stamps_complete_eight_slot_set)
 	UT_ASSERT_EQ(terminal_mask, UINT8_MAX);
 	UT_ASSERT_EQ(terminal_count, CLUSTER_ITL_INITRANS_DEFAULT);
 	UT_ASSERT_EQ(ut_itl_census_alloc_calls, 1);
-	UT_ASSERT_EQ(ut_itl_census_dirty_hint_calls, 1);
+	UT_ASSERT_EQ(ut_itl_census_wal_images, 1);
 	ut_itl_census_end();
 }
 
@@ -4812,14 +5002,14 @@ UT_TEST(test_53_stale_census_retries_only_the_relocked_current_page_once)
 	UT_ASSERT(cluster_heap_test_itl_alloc_with_terminal_census(UT_HOT_BUFFER, (TransactionId)1310,
 															   false, &slot_index));
 	slots = ClusterPageGetItlSlots((Page)fixture.live_page);
-	UT_ASSERT_EQ(slot_index, 4);
-	UT_ASSERT_EQ(slots[0].flags, ITL_FLAG_ACTIVE);
-	UT_ASSERT(!SCN_VALID(slots[0].commit_scn));
+	UT_ASSERT_EQ(slot_index, 0);
+	UT_ASSERT_EQ(slots[0].flags, ITL_FLAG_COMMITTED);
+	UT_ASSERT(slots[0].commit_scn == 9001);
 	UT_ASSERT_EQ(slots[4].flags, ITL_FLAG_COMMITTED);
 	UT_ASSERT_EQ((uint64)slots[4].commit_scn, UINT64_C(8001));
 	UT_ASSERT_EQ(ut_itl_census_alloc_calls, 1);
 	UT_ASSERT_EQ(ut_itl_census_resolve_calls, CLUSTER_ITL_INITRANS_DEFAULT);
-	UT_ASSERT_EQ(ut_itl_census_dirty_hint_calls, 0);
+	UT_ASSERT_EQ(ut_itl_census_wal_images, 1);
 	UT_ASSERT_EQ(ut_hot_pcm_snapshot_calls, 2);
 	UT_ASSERT_EQ(fixture.lock_calls, 2);
 	UT_ASSERT(ut_hot_content_lock_held);
@@ -4845,7 +5035,7 @@ UT_TEST(test_54_stale_single_node_pcm_n_does_not_retry_current_page)
 	UT_ASSERT(!SCN_VALID(slots[0].commit_scn));
 	UT_ASSERT_EQ(ut_itl_census_alloc_calls, 0);
 	UT_ASSERT_EQ(ut_itl_census_resolve_calls, CLUSTER_ITL_INITRANS_DEFAULT);
-	UT_ASSERT_EQ(ut_itl_census_dirty_hint_calls, 0);
+	UT_ASSERT_EQ(ut_itl_census_wal_images, 0);
 	UT_ASSERT_EQ(ut_hot_pcm_snapshot_calls, 2);
 	UT_ASSERT_EQ(ut_hot_last_pcm_snapshot_state, (uint8)PCM_STATE_N);
 	UT_ASSERT(ut_hot_content_lock_held);
@@ -4865,7 +5055,7 @@ UT_TEST(test_55_second_census_recaptures_fresh_identity_after_current_page_full)
 	UT_ASSERT_EQ(cluster_heap_test_itl_capacity_outcome(UT_HOT_BUFFER, (TransactionId)1312, false),
 				 CLUSTER_HEAP_ITL_CAPACITY_RETRY_REQUALIFY);
 	UT_ASSERT_EQ(ut_itl_census_alloc_calls, 0);
-	UT_ASSERT_EQ(ut_itl_census_dirty_hint_calls, 0);
+	UT_ASSERT_EQ(ut_itl_census_wal_images, 0);
 	ut_itl_census_admission = NULL;
 	UT_ASSERT(cluster_heap_test_itl_alloc_with_terminal_census(UT_HOT_BUFFER, (TransactionId)1312,
 															   false, &slot_index));
@@ -4877,14 +5067,14 @@ UT_TEST(test_55_second_census_recaptures_fresh_identity_after_current_page_full)
 	UT_ASSERT_EQ((uint64)slots[0].commit_scn, UINT64_C(9001));
 	UT_ASSERT_EQ(ut_itl_census_alloc_calls, 1);
 	UT_ASSERT_EQ(ut_itl_census_resolve_calls, 2 * CLUSTER_ITL_INITRANS_DEFAULT);
-	UT_ASSERT_EQ(ut_itl_census_dirty_hint_calls, 1);
+	UT_ASSERT_EQ(ut_itl_census_wal_images, 1);
 	UT_ASSERT_EQ(ut_hot_pcm_snapshot_calls, 4);
 	UT_ASSERT_EQ(fixture.lock_calls, 4);
 	UT_ASSERT(ut_hot_content_lock_held);
 	ut_itl_census_end();
 }
 
-UT_TEST(test_56_second_census_drift_overflows_without_third_retry)
+UT_TEST(test_56_fresh_proof_stamps_same_slot_across_unrelated_drift)
 {
 	UtR4HotProductFixture fixture;
 	HeapHotSearchResult result;
@@ -4903,11 +5093,11 @@ UT_TEST(test_56_second_census_drift_overflows_without_third_retry)
 	UT_ASSERT(ut_itl_census_second_round_fresh_locator_seen);
 	UT_ASSERT_EQ(slot_index, CLUSTER_ITL_SLOT_UNALLOCATED);
 	UT_ASSERT_EQ(slots[0].xid, (TransactionId)1400);
-	UT_ASSERT_EQ(slots[0].flags, ITL_FLAG_ACTIVE);
-	UT_ASSERT(!SCN_VALID(slots[0].commit_scn));
+	UT_ASSERT_EQ(slots[0].flags, ITL_FLAG_COMMITTED);
+	UT_ASSERT(slots[0].commit_scn == 9001);
 	UT_ASSERT_EQ(ut_itl_census_alloc_calls, 0);
 	UT_ASSERT_EQ(ut_itl_census_resolve_calls, 2 * CLUSTER_ITL_INITRANS_DEFAULT);
-	UT_ASSERT_EQ(ut_itl_census_dirty_hint_calls, 0);
+	UT_ASSERT_EQ(ut_itl_census_wal_images, 1);
 	UT_ASSERT_EQ(ut_hot_pcm_snapshot_calls, 4);
 	UT_ASSERT_EQ(fixture.lock_calls, 4);
 	UT_ASSERT(ut_hot_content_lock_held);
@@ -4928,7 +5118,7 @@ UT_TEST(test_57_terminal_census_validates_all_before_mutating_any)
 	UT_ASSERT_EQ(cluster_heap_test_itl_capacity_outcome(UT_HOT_BUFFER, (TransactionId)1314, false),
 				 CLUSTER_HEAP_ITL_CAPACITY_RETRY_REQUALIFY);
 	UT_ASSERT_EQ(ut_itl_census_alloc_calls, 0);
-	UT_ASSERT_EQ(ut_itl_census_dirty_hint_calls, 0);
+	UT_ASSERT_EQ(ut_itl_census_wal_images, 0);
 	UT_ASSERT(cluster_heap_test_itl_alloc_with_terminal_census(UT_HOT_BUFFER, (TransactionId)1314,
 															   false, &slot_index));
 	slots = ClusterPageGetItlSlots((Page)fixture.live_page);
@@ -4940,7 +5130,7 @@ UT_TEST(test_57_terminal_census_validates_all_before_mutating_any)
 	UT_ASSERT_EQ((uint64)slots[4].commit_scn, UINT64_C(8001));
 	UT_ASSERT_EQ(ut_itl_census_resolve_calls, CLUSTER_ITL_INITRANS_DEFAULT);
 	UT_ASSERT_EQ(ut_itl_census_alloc_calls, 1);
-	UT_ASSERT_EQ(ut_itl_census_dirty_hint_calls, 0);
+	UT_ASSERT_EQ(ut_itl_census_wal_images, 0);
 	ut_itl_census_end();
 }
 
@@ -4971,7 +5161,7 @@ UT_TEST(test_58_terminal_census_continues_past_nonterminal_outcomes)
 	UT_ASSERT_EQ(slots[6].flags, ITL_FLAG_ACTIVE);
 	UT_ASSERT_EQ(slots[7].flags, ITL_FLAG_COMMITTED);
 	UT_ASSERT_EQ(ut_itl_census_resolve_calls, CLUSTER_ITL_INITRANS_DEFAULT);
-	UT_ASSERT_EQ(ut_itl_census_dirty_hint_calls, 1);
+	UT_ASSERT_EQ(ut_itl_census_wal_images, 1);
 	ut_itl_census_end();
 }
 
@@ -5005,11 +5195,11 @@ UT_TEST(test_59_one_batch_leaves_capacity_for_three_stale_followers)
 	UT_ASSERT_EQ(reusable_count, 4);
 	UT_ASSERT_EQ(ut_itl_census_resolve_calls, CLUSTER_ITL_INITRANS_DEFAULT);
 	UT_ASSERT_EQ(ut_itl_census_alloc_calls, 4);
-	UT_ASSERT_EQ(ut_itl_census_dirty_hint_calls, 1);
+	UT_ASSERT_EQ(ut_itl_census_wal_images, 1);
 	ut_itl_census_end();
 }
 
-UT_TEST(test_60_same_page_peer_census_uses_exact_holder_singleflight)
+UT_TEST(test_60_same_page_peer_census_reacquires_native_x)
 {
 	UtR4HotProductFixture fixture;
 	HeapHotSearchResult result;
@@ -5020,9 +5210,9 @@ UT_TEST(test_60_same_page_peer_census_uses_exact_holder_singleflight)
 	UT_ASSERT(cluster_heap_test_itl_alloc_with_terminal_census(UT_HOT_BUFFER, (TransactionId)1320,
 															   false, &slot_index));
 	UT_ASSERT_EQ(slot_index, 0);
-	UT_ASSERT_EQ(ut_itl_recycle_guard_arm_calls, 1);
-	UT_ASSERT_EQ(ut_itl_recycle_guard_unlock_calls, 1);
-	UT_ASSERT_EQ(ut_itl_recycle_guard_relock_calls, 1);
+	UT_ASSERT_EQ(ut_itl_recycle_guard_arm_calls, 0);
+	UT_ASSERT_EQ(ut_itl_recycle_guard_unlock_calls, 0);
+	UT_ASSERT_EQ(ut_itl_recycle_guard_relock_calls, 0);
 	UT_ASSERT_EQ(ut_itl_recycle_guard_cancel_calls, 0);
 	UT_ASSERT(!ut_itl_recycle_guard_active);
 	UT_ASSERT(ut_hot_content_lock_held);
@@ -5048,7 +5238,7 @@ UT_TEST(test_61_precommit_cleanout_requires_exact_terminal_census)
 	UT_ASSERT_EQ(slots[0].flags, ITL_FLAG_COMMITTED);
 	UT_ASSERT_EQ((uint64)slots[0].commit_scn, UINT64_C(9001));
 	UT_ASSERT_EQ(ut_itl_census_resolve_calls, CLUSTER_ITL_INITRANS_DEFAULT);
-	UT_ASSERT_EQ(ut_itl_census_dirty_hint_calls, 1);
+	UT_ASSERT_EQ(ut_itl_census_wal_images, 1);
 	ut_itl_census_end();
 }
 
@@ -5071,7 +5261,7 @@ UT_TEST(test_62_in_progress_cleanout_evidence_is_never_stamped)
 	UT_ASSERT_EQ(slots[0].flags, ITL_FLAG_NEEDS_CLEANOUT);
 	UT_ASSERT_EQ((uint64)slots[0].commit_scn, UINT64_C(8001));
 	UT_ASSERT_EQ(ut_itl_census_resolve_calls, CLUSTER_ITL_INITRANS_DEFAULT);
-	UT_ASSERT_EQ(ut_itl_census_dirty_hint_calls, 0);
+	UT_ASSERT_EQ(ut_itl_census_wal_images, 0);
 	ut_itl_census_end();
 }
 
@@ -5093,7 +5283,7 @@ UT_TEST(test_63_cleanout_evidence_scn_drift_is_never_stamped)
 	UT_ASSERT_EQ(slot_index, CLUSTER_ITL_SLOT_UNALLOCATED);
 	UT_ASSERT_EQ(slots[0].flags, ITL_FLAG_NEEDS_CLEANOUT);
 	UT_ASSERT_EQ((uint64)slots[0].commit_scn, UINT64_C(8001));
-	UT_ASSERT_EQ(ut_itl_census_dirty_hint_calls, 0);
+	UT_ASSERT_EQ(ut_itl_census_wal_images, 0);
 	ut_itl_census_end();
 }
 
@@ -5210,18 +5400,18 @@ UT_TEST(test_81_terminal_census_transient_lifecycle_is_typed_retry)
 	HeapHotSearchResult result;
 	ClusterHeapItlCapacityResult capacity_result;
 
-	/* HANDOFF can become visible between capture and the exact RECYCLING
-	 * claim.  The bufmgr seam reports that collision without arming debt. */
+	/* A pending directory handoff cannot veto a proven local slot. */
 	ut_itl_census_begin(&fixture, &result, false);
 	ut_itl_recycle_guard_arm_result = CLUSTER_BUFMGR_ITL_RECYCLE_RETRY_REQUALIFY;
+	ut_itl_census_outcomes[0] = CLUSTER_TX_COMMITTED;
 	capacity_result
 		= cluster_heap_test_itl_capacity_outcome(UT_HOT_BUFFER, (TransactionId)1381, false);
-	UT_ASSERT_EQ(capacity_result, CLUSTER_HEAP_ITL_CAPACITY_RETRY_REQUALIFY);
-	UT_ASSERT_EQ(ut_itl_recycle_guard_arm_calls, 1);
+	UT_ASSERT_EQ(capacity_result, CLUSTER_HEAP_ITL_CAPACITY_READY);
+	UT_ASSERT_EQ(ut_itl_recycle_guard_arm_calls, 0);
 	UT_ASSERT_EQ(ut_itl_recycle_guard_unlock_calls, 0);
 	UT_ASSERT_EQ(ut_itl_recycle_guard_relock_calls, 0);
 	UT_ASSERT_EQ(ut_itl_recycle_guard_cancel_calls, 0);
-	UT_ASSERT_EQ(ut_itl_census_resolve_calls, 0);
+	UT_ASSERT_EQ(ut_itl_census_resolve_calls, 8);
 	UT_ASSERT(!ut_itl_recycle_guard_active);
 	UT_ASSERT(ut_hot_content_lock_held);
 	ut_itl_census_end();
@@ -5238,6 +5428,324 @@ UT_TEST(test_81_terminal_census_transient_lifecycle_is_typed_retry)
 	UT_ASSERT_EQ(ut_itl_recycle_guard_arm_calls, 0);
 	UT_ASSERT_EQ(ut_itl_census_resolve_calls, 0);
 	UT_ASSERT(ut_hot_content_lock_held);
+	ut_itl_census_end();
+}
+
+/* A12/5598 and A12/5605: the same X grant and full ITL page survive
+ * re-entry. A committed historical xmin cannot release any current slot. */
+UT_TEST(test_full_itl_retry_waits_for_a_current_owner)
+{
+	for (int lock_only = 0; lock_only <= 1; lock_only++) {
+		UtR4HotProductFixture fixture;
+		HeapHotSearchResult result;
+		ClusterHeapItlCapacityResult outcome = CLUSTER_HEAP_ITL_CAPACITY_RETRY_REQUALIFY;
+		TransactionId xid = lock_only ? 4225715 : 4211810;
+
+		ut_itl_census_begin(&fixture, &result, false);
+		ut_itl_census_tag.blockNum = lock_only ? 897 : 836;
+		ut_itl_base_generation = lock_only ? 65 : 73;
+		ut_itl_census_pcm_reservation_token = lock_only ? 189 : 147;
+		ut_itl_recycle_guard_arm_result = CLUSTER_BUFMGR_ITL_RECYCLE_RETRY_REQUALIFY;
+		for (int i = 0; i < CLUSTER_ITL_INITRANS_DEFAULT; i++)
+			ut_itl_census_outcomes[i] = CLUSTER_TX_IN_PROGRESS;
+		ut_itl_commit_at_wait = true;
+		outcome = cluster_heap_test_itl_retry_capacity(1, xid, lock_only, 5);
+		UT_ASSERT_EQ(outcome, CLUSTER_HEAP_ITL_CAPACITY_READY);
+		UT_ASSERT_EQ(ut_itl_wait_calls, 1);
+		/* Initial terminal census, exact blocker selection, one post-event census. */
+		UT_ASSERT_EQ(ut_itl_census_resolve_calls, 3 * CLUSTER_ITL_INITRANS_DEFAULT);
+		UT_ASSERT_EQ(ClusterPageGetItlSlots(BufferGetPage(1))[0].flags, ITL_FLAG_COMMITTED);
+		UT_ASSERT_EQ(ClusterPageGetItlSlots(BufferGetPage(1))[1].flags, ITL_FLAG_ACTIVE);
+		ut_itl_commit_at_wait = false;
+		ut_itl_census_end();
+	}
+}
+
+/* A14 MAIN/757. Replay the four native observations and the original eight-slot page. */
+UT_TEST(test_main757_one_census_while_pi_is_outstanding)
+{
+	static const uint64 grants[][2] = { { 123, 178 }, { 125, 181 }, { 127, 184 }, { 129, 187 } };
+	static const struct {
+		TransactionId xid;
+		uint16 wrap;
+		uint8 flags;
+		uint64 uba0, uba1;
+	} original[] = { { 4225251, 31, 1, UINT64_C(554050781953), 1703940 },
+					 { 4225283, 26, 1, UINT64_C(558345749249), 6 },
+					 { 4225539, 26, 4, UINT64_C(558345749249), 589846 },
+					 { 4227811, 25, 1, UINT64_C(545460847361), 20 },
+					 { 4226162, 20, 5, UINT64_C(588410520065), 24 },
+					 { 4226162, 17, 4, UINT64_C(588410520065), 65560 },
+					 { 4232576, 16, 5, UINT64_C(15539191676929), 1572910 },
+					 { 4232576, 13, 4, UINT64_C(15539191676929), 1638446 } };
+
+
+	for (size_t g = 0; g < lengthof(grants); g++) {
+		UtR4HotProductFixture fixture;
+		HeapHotSearchResult result;
+		ClusterItlSlotData *slots;
+
+		ut_itl_census_begin(&fixture, &result, false);
+		ut_itl_census_tag.blockNum = 757;
+		ut_itl_base_generation = grants[g][0];
+		ut_itl_census_pcm_reservation_token = grants[g][1];
+		slots = ClusterPageGetItlSlots((Page)fixture.live_page);
+		for (size_t i = 0; i < lengthof(original); i++) {
+			slots[i].xid = original[i].xid;
+			slots[i].wrap = original[i].wrap;
+			slots[i].flags = original[i].flags;
+			slots[i].undo_segment_head.raw[0] = original[i].uba0;
+			slots[i].undo_segment_head.raw[1] = original[i].uba1;
+			slots[i].commit_scn = slots[i].flags == ITL_FLAG_NEEDS_CLEANOUT ? 9001 : InvalidScn;
+			ut_itl_census_outcomes[i] = CLUSTER_TX_COMMITTED;
+		}
+		ut_itl_recycle_guard_arm_result = CLUSTER_BUFMGR_ITL_RECYCLE_RETRY_REQUALIFY;
+		UT_ASSERT_EQ(cluster_heap_test_itl_retry_capacity(1, 4230642, true, 2),
+					 CLUSTER_HEAP_ITL_CAPACITY_READY);
+		UT_ASSERT_EQ(ut_itl_census_preflight_calls, 1);
+		UT_ASSERT_EQ(ut_itl_recycle_guard_arm_calls, 0);
+		UT_ASSERT_EQ(ut_itl_wait_calls, 0);
+		ut_itl_census_end();
+	}
+}
+
+UT_TEST(test_itl_retry_counts_slot_identity_and_caps_unchanged_requalification)
+{
+	UtR4HotProductFixture fixture;
+	HeapHotSearchResult result;
+	ClusterHeapItlRetry retry = { 0 };
+	ClusterUndoRecordPrepareReceipt receipt = { 0 };
+	uint64 deadline = 0;
+
+	ut_itl_census_begin(&fixture, &result, false);
+	for (int i = 0; i < CLUSTER_ITL_INITRANS_DEFAULT; i++)
+		ut_itl_census_outcomes[i] = CLUSTER_TX_IN_PROGRESS;
+	for (int pass = 0; pass < 2; pass++) {
+		for (int i = 1; i <= 3; i++) {
+			UT_ASSERT(!cluster_heap_itl_retry_wait(&retry, HEAP_ITL_RETRY_CENSUS_IDENTITY, 1, 1, 1,
+												   9900, false, &receipt, &deadline));
+			UT_ASSERT_EQ(retry.same, i);
+			UT_ASSERT_EQ(ut_itl_wait_calls, 0);
+			LockBuffer(1, BUFFER_LOCK_UNLOCK);
+			LockBuffer(1, BUFFER_LOCK_EXCLUSIVE);
+		}
+		if (pass == 0)
+			ClusterPageGetItlSlots(BufferGetPage(1))[2].wrap++;
+	}
+	ut_itl_commit_at_wait = true;
+	UT_ASSERT(cluster_heap_itl_retry_wait(&retry, HEAP_ITL_RETRY_CENSUS_IDENTITY, 1, 1, 1, 9900,
+										  false, &receipt, &deadline));
+	UT_ASSERT_EQ(retry.same, 4);
+	UT_ASSERT_EQ(retry.total, 7);
+	UT_ASSERT_EQ(ut_itl_wait_calls, 1);
+	UT_ASSERT(!ut_hot_content_lock_held);
+	LockBuffer(1, BUFFER_LOCK_EXCLUSIVE);
+	ut_itl_commit_at_wait = false;
+	ut_itl_census_end();
+}
+
+UT_TEST(test_itl_revocation_waits_without_resolving_a_transaction)
+{
+	UtR4HotProductFixture fixture;
+	HeapHotSearchResult result;
+
+	ut_itl_census_begin(&fixture, &result, false);
+	ut_itl_census_pcm_reservation_token = UINT64_C(18);
+	ut_itl_census_pcm_flags = PCM_OWN_FLAG_REVOKING;
+	ut_native_itl_completions = 0;
+	ut_itl_census_outcomes[0] = CLUSTER_TX_COMMITTED;
+	UT_ASSERT_EQ(cluster_heap_test_itl_retry_capacity(1, 9900, false, 2),
+				 CLUSTER_HEAP_ITL_CAPACITY_READY);
+	UT_ASSERT_EQ(ut_native_itl_completions, 1);
+	UT_ASSERT_EQ(ut_itl_wait_calls, 0);
+	UT_ASSERT_EQ(ut_itl_census_preflight_calls, 1);
+	ut_itl_census_end();
+}
+
+UT_TEST(test_itl_unproved_occupants_do_not_grant_a_slot)
+{
+	{
+		UtR4HotProductFixture fixture;
+		HeapHotSearchResult result;
+		PGAlignedBlock before;
+		volatile bool caught = false;
+
+		ut_itl_census_begin(&fixture, &result, false);
+		ut_itl_recycle_guard_arm_result = CLUSTER_BUFMGR_ITL_RECYCLE_RETRY_REQUALIFY;
+		for (int i = 0; i < CLUSTER_ITL_INITRANS_DEFAULT; i++)
+			ut_itl_census_outcomes[i] = CLUSTER_TX_UNKNOWN;
+		memcpy(before.data, fixture.live_page, BLCKSZ);
+		ut_capture_error = true;
+		PG_TRY();
+		{
+			(void)cluster_heap_test_itl_retry_capacity(1, 9900, false, 5);
+		}
+		PG_CATCH();
+		{
+			caught = true;
+		}
+		PG_END_TRY();
+		ut_capture_error = false;
+		UT_ASSERT(caught);
+		UT_ASSERT(!ut_hot_content_lock_held);
+		UT_ASSERT_EQ(ut_itl_recycle_guard_arm_calls, 0);
+		UT_ASSERT_EQ(ut_itl_wait_calls, 0);
+		UT_ASSERT_EQ(memcmp(before.data, fixture.live_page, BLCKSZ), 0);
+		LockBuffer(1, BUFFER_LOCK_EXCLUSIVE);
+		ut_itl_census_end();
+	}
+}
+
+UT_TEST(test_receipt_recheck_uses_undo_instead_of_waiting_for_free_itl_slots)
+{
+	/* A13/N3 7050, 7051 and N1 17304. Omitted slots were free. */
+	static const struct {
+		BlockNumber block;
+		TransactionId waiter;
+		uint8 token;
+		uint8 pending;
+		struct {
+			TransactionId xid;
+			uint8 flags;
+			uint64 uba0;
+			uint64 uba1;
+		} slots[CLUSTER_ITL_INITRANS_DEFAULT];
+	} pages[] = { { 596,
+					4196675,
+					2,
+					0,
+					{ { 4195664, 2, UINT64_C(11952893984769), 720896 },
+					  { 4195314, 6, UINT64_C(38654706177), 262157 },
+					  { 4195314, 2, UINT64_C(38654706177), 327693 } } },
+				  { 711,
+					4196739,
+					2,
+					1,
+					{ { 4195744, 2, UINT64_C(14242111553537), 2424836 },
+					  { 4195824, 6, UINT64_C(14950781157377), 3 },
+					  { 4195824, 2, UINT64_C(14950781157377), 65539 },
+					  { 4195537, 6, UINT64_C(55834575105), 786456 },
+					  { 4195537, 2, UINT64_C(55834575105), 851992 } } },
+				  { 172,
+					4196705,
+					4,
+					1,
+					{ { 4195376, 2, UINT64_C(3500398346241), 1769475 },
+					  { 4196464, 6, UINT64_C(14950781157377), 1179690 },
+					  { 4196464, 2, UINT64_C(14950781157377), 1245226 } } } };
+
+	for (size_t n = 0; n < lengthof(pages); n++) {
+		UtR4HotProductFixture fixture;
+		HeapHotSearchResult search;
+		ClusterHeapItlRetry retry = { 0 };
+		ClusterUndoRecordPrepareReceipt receipt = { 0 };
+		ClusterItlSlotData *slots;
+		uint64 deadline = 0;
+		volatile bool caught = false;
+
+		ut_itl_census_begin(&fixture, &search, true);
+		ut_itl_census_tag.blockNum = pages[n].block;
+		ut_itl_base_generation = 2;
+		ut_itl_census_pcm_reservation_token = pages[n].token;
+		ut_undo_recheck_calls = 0;
+		ut_expected_undo_receipt = &receipt;
+		receipt.record_type = UNDO_RECORD_ITL;
+		receipt.reservation_sequence = 37;
+		receipt.tt_slot_segment_id = 3;
+		receipt.tt_slot_offset = 1;
+		receipt.ctrc_pending_mask = receipt.ctrc_prepared_mask = pages[n].pending;
+		slots = ClusterPageGetItlSlots((Page)fixture.live_page);
+		memset(slots, 0, CLUSTER_ITL_INITRANS_DEFAULT * sizeof(*slots));
+		for (int i = 0; i < CLUSTER_ITL_INITRANS_DEFAULT; i++) {
+			slots[i].xid = pages[n].slots[i].xid;
+			slots[i].flags = pages[n].slots[i].flags;
+			slots[i].undo_segment_head.raw[0] = pages[n].slots[i].uba0;
+			slots[i].undo_segment_head.raw[1] = pages[n].slots[i].uba1;
+		}
+		ut_capture_error = true;
+		PG_TRY();
+		{
+			for (int i = 0; i < 5; i++) {
+				/* The tuple-lock caller owns unlock and exact undo recheck. */
+				UT_ASSERT_EQ(cluster_heap_itl_retry_wait(&retry, HEAP_ITL_RETRY_RECEIPT_RECHECK, 1,
+														 1, 1, pages[n].waiter, true, &receipt,
+														 &deadline),
+							 CLUSTER_ITL_REQUALIFY);
+				UT_ASSERT(ut_hot_content_lock_held);
+				cluster_heap_tuple_lock_retry_undo(1, false, &retry, &receipt, false, 3, 1, 1,
+												   &deadline);
+				UT_ASSERT(!ut_hot_content_lock_held);
+				LockBuffer(1, BUFFER_LOCK_EXCLUSIVE);
+			}
+		}
+		PG_CATCH();
+		{
+			caught = true;
+		}
+		PG_END_TRY();
+		ut_capture_error = false;
+		UT_ASSERT(!caught);
+		UT_ASSERT_EQ(ut_undo_recheck_calls, 5);
+		UT_ASSERT_EQ(retry.same, 5);
+		UT_ASSERT(deadline != 0);
+		UT_ASSERT_EQ(ut_itl_census_resolve_calls, 0);
+		UT_ASSERT_EQ(ut_itl_wait_calls, 0);
+		if (!ut_hot_content_lock_held)
+			LockBuffer(1, BUFFER_LOCK_EXCLUSIVE);
+		memset(&retry, 0, sizeof(retry));
+		UT_ASSERT_EQ(cluster_heap_itl_retry_wait(&retry, HEAP_ITL_RETRY_RECEIPT_RECHECK, 1, 1, 1,
+												 pages[n].waiter, true, &receipt, NULL),
+					 CLUSTER_ITL_WOULD_BLOCK);
+		UT_ASSERT(ut_hot_content_lock_held);
+		/* The same operation can consume its budget inside the blocking sample.
+		 * Neither a READY result nor a new reservation renews that deadline. */
+		ut_undo_expire_on_recheck = &deadline;
+		ut_capture_error = true;
+		caught = false;
+		PG_TRY();
+		{
+			cluster_heap_tuple_lock_retry_undo(1, false, &retry, &receipt, false, 3, 1, 1,
+											   &deadline);
+		}
+		PG_CATCH();
+		{
+			caught = true;
+		}
+		PG_END_TRY();
+		ut_capture_error = false;
+		ut_undo_expire_on_recheck = NULL;
+		ut_expected_undo_receipt = NULL;
+		UT_ASSERT(caught);
+		UT_ASSERT_EQ(ut_undo_recheck_calls, 6);
+		UT_ASSERT(!ut_hot_content_lock_held);
+		LockBuffer(1, BUFFER_LOCK_EXCLUSIVE);
+		ut_itl_census_end();
+	}
+}
+
+UT_TEST(test_itl_own_prepare_runs_once_outside_content)
+{
+	UtR4HotProductFixture fixture;
+	HeapHotSearchResult result;
+	ClusterHeapItlRetry retry = { 0 };
+	ClusterUndoRecordPrepareReceipt receipt = { 0 };
+	uint64 deadline = 0;
+
+	ut_itl_census_begin(&fixture, &result, true);
+	ut_owned_prepares = 0;
+	receipt.ctrc_pending_mask = 1;
+	UT_ASSERT(!cluster_heap_itl_retry_wait(&retry, HEAP_ITL_RETRY_PREPARE_PENDING, 1, 1, 1, 9900,
+										   true, &receipt, &deadline));
+	LockBuffer(1, BUFFER_LOCK_UNLOCK);
+	UT_ASSERT(
+		!cluster_heap_itl_finish_pending_prepare(HEAP_ITL_RETRY_PENDING_IDENTITY, &receipt, true));
+	UT_ASSERT(cluster_heap_itl_finish_pending_prepare(retry.reason, &receipt, false));
+	LockBuffer(1, BUFFER_LOCK_EXCLUSIVE);
+	UT_ASSERT_EQ(receipt.ctrc_prepared_mask, 1);
+	UT_ASSERT_EQ(receipt.ctrc_applied_mask, 0);
+	UT_ASSERT(!cluster_heap_itl_finish_pending_prepare(retry.reason, &receipt, false));
+	UT_ASSERT_EQ(ut_owned_prepares, 1);
+	UT_ASSERT_EQ(ut_itl_wait_calls, 0);
 	ut_itl_census_end();
 }
 
@@ -6452,7 +6960,8 @@ UT_TEST(test_itl_wait_negative_boundaries_preserve_page_and_close_owners)
 		for (i = 0; i < CLUSTER_ITL_INITRANS_DEFAULT; i++)
 			ut_itl_census_outcomes[i] = CLUSTER_TX_IN_PROGRESS;
 		if (leg == 0)
-			ut_itl_census_outcomes[0] = CLUSTER_TX_UNKNOWN;
+			for (i = 0; i < CLUSTER_ITL_INITRANS_DEFAULT; i++)
+				ut_itl_census_outcomes[i] = CLUSTER_TX_UNKNOWN;
 		if (leg == 1 || leg == 2) {
 			expected = CLUSTER_TXW_TIMEOUT;
 			ut_itl_wait_result = CLUSTER_TXW_TIMEOUT;
@@ -6515,7 +7024,8 @@ UT_TEST(test_itl_refusal_reports_capture_or_exact_slot_without_new_reads)
 		const char *reason;
 		ut_itl_census_begin(&fixture, &result, false);
 		ut_itl_census_force_pcm_n = leg == 0;
-		ut_itl_census_outcomes[0] = CLUSTER_TX_UNKNOWN;
+		for (int i = 0; i < CLUSTER_ITL_INITRANS_DEFAULT; i++)
+			ut_itl_census_outcomes[i] = CLUSTER_TX_UNKNOWN;
 		ut_capture_miss_log = true;
 		ut_itl_capacity_log[0] = '\0';
 		UT_ASSERT_EQ(cluster_heap_test_itl_wait_capacity(1, 1, 1, 9900, &deadline, &reason),
@@ -6646,6 +7156,7 @@ ut_prune_begin(UtR4HotProductFixture *fixture, HeapHotSearchResult *hot, Relatio
 	ut_prune_recycled = false;
 	ut_prune_verdict_kind = CLUSTER_UNDO_VERDICT_COMMITTED_EXACT;
 	ut_prune_fixture_active = true;
+	ut_prune_clock = 100;
 	ut_prune_reclaimed = 0;
 	ut_prune_resolve_calls = 0;
 	ut_prune_member = true;
@@ -7126,7 +7637,7 @@ UT_TEST(test_census_clearing_target_lock_returns_to_dml_owner)
 	UT_ASSERT_EQ(slot->flags, ITL_FLAG_LOCK_ONLY_COMMITTED);
 	UT_ASSERT((tuple->t_infomask & HEAP_XMAX_INVALID) != 0);
 	UT_ASSERT_EQ(ut_itl_census_alloc_calls, 0);
-	UT_ASSERT_EQ(ut_itl_census_dirty_hint_calls, 1);
+	UT_ASSERT_EQ(ut_itl_census_wal_images, 1);
 	ut_itl_census_end();
 }
 
@@ -7211,7 +7722,8 @@ UT_TEST(pinned_hot_slot_must_keep_selected_tuple_after_remote_image_replacement)
 int
 main(void)
 {
-	UT_PLAN(144);
+	UT_PLAN(154);
+	UT_RUN(test_main757_one_census_while_pi_is_outstanding);
 	UT_RUN(test_shared_hot_prune_captures_identity_before_cleanup);
 	UT_RUN(test_live_miss_evidence_preserves_result_and_rejects_unreadable_metadata);
 	UT_RUN(pinned_hot_slot_must_keep_selected_tuple_after_remote_image_replacement);
@@ -7321,21 +7833,30 @@ main(void)
 	UT_RUN(test_48_same_page_full_without_borrowed_census_never_leaves_token);
 	UT_RUN(test_49_known_single_node_pcm_n_resolves_and_recycles);
 	UT_RUN(test_50_peer_pcm_n_refuses_before_resolve);
+	UT_RUN(test_terminal_proof_cannot_cross_uba_reuse_or_loss_of_x);
+	UT_RUN(test_terminal_proof_publishes_before_newly_arrived_drain);
+	UT_RUN(test_main819_keeps_waiters_active_lock_only_slot);
 	UT_RUN(test_51_terminal_census_resolves_and_stamps_complete_eight_slot_set);
 	UT_RUN(test_52_writer_activation_projection_drift_is_not_pcm_identity_drift);
 	UT_RUN(test_53_stale_census_retries_only_the_relocked_current_page_once);
 	UT_RUN(test_54_stale_single_node_pcm_n_does_not_retry_current_page);
 	UT_RUN(test_55_second_census_recaptures_fresh_identity_after_current_page_full);
-	UT_RUN(test_56_second_census_drift_overflows_without_third_retry);
+	UT_RUN(test_56_fresh_proof_stamps_same_slot_across_unrelated_drift);
 	UT_RUN(test_57_terminal_census_validates_all_before_mutating_any);
 	UT_RUN(test_58_terminal_census_continues_past_nonterminal_outcomes);
 	UT_RUN(test_59_one_batch_leaves_capacity_for_three_stale_followers);
-	UT_RUN(test_60_same_page_peer_census_uses_exact_holder_singleflight);
+	UT_RUN(test_60_same_page_peer_census_reacquires_native_x);
 	UT_RUN(test_61_precommit_cleanout_requires_exact_terminal_census);
 	UT_RUN(test_62_in_progress_cleanout_evidence_is_never_stamped);
 	UT_RUN(test_63_cleanout_evidence_scn_drift_is_never_stamped);
 	UT_RUN(test_64_dml_guard_allows_terminal_hint_lsn_but_rejects_authority_drift);
 	UT_RUN(test_81_terminal_census_transient_lifecycle_is_typed_retry);
+	UT_RUN(test_full_itl_retry_waits_for_a_current_owner);
+	UT_RUN(test_itl_retry_counts_slot_identity_and_caps_unchanged_requalification);
+	UT_RUN(test_receipt_recheck_uses_undo_instead_of_waiting_for_free_itl_slots);
+	UT_RUN(test_itl_own_prepare_runs_once_outside_content);
+	UT_RUN(test_itl_unproved_occupants_do_not_grant_a_slot);
+	UT_RUN(test_itl_revocation_waits_without_resolving_a_transaction);
 	UT_RUN(test_82_cross_page_transient_census_releases_both_locks);
 	UT_RUN(test_69_dml_guard_rejects_selected_itl_slot_only_aba);
 	UT_RUN(test_70_all_heap_callers_retry_only_from_zero_apply_drift);
