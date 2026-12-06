@@ -28,7 +28,31 @@ ifeq ($(PORTNAME), darwin)
 R4_RUNTIME_VIS_TEST_DEAD_STRIP = -Wl,-dead_strip
 else
 R4_RUNTIME_VIS_TEST_DEAD_STRIP = -Wl,--gc-sections
+override CFLAGS += -ffunction-sections -fdata-sections
 endif
+
+# Standalone gc-sections unit-test objects so Linux builds without global
+# -ffunction-sections/-fdata-sections can dead-strip unused backend helpers
+# under -Wl,--gc-sections without altering production backend objects.
+# Define these object variables before any target rules so immediate
+# prerequisite expansion always sees them.
+test_cluster_unit_gc_%.o: $(top_srcdir)/src/backend/cluster/%.c
+	$(CC) $(CFLAGS) $(CPPFLAGS) -I$(top_srcdir)/src/backend/cluster -ffunction-sections -fdata-sections -c $< -o $@
+
+CLUSTER_SCN_O = test_cluster_unit_gc_cluster_scn.o
+CLUSTER_PCM_OWN_O = test_cluster_unit_gc_cluster_pcm_own.o
+CLUSTER_BLOCK_APPLY_O = test_cluster_unit_gc_cluster_block_apply.o \
+		test_cluster_block_apply_btree_product.o
+CLUSTER_KO_O = test_cluster_unit_gc_cluster_ko.o
+CLUSTER_PAGE_DETACHED_O = test_cluster_unit_gc_cluster_page_detached.o
+CLUSTER_SIDE_ROUTE_O = test_cluster_unit_gc_cluster_side_route.o
+CLUSTER_HW_LEASE_O = test_cluster_unit_gc_cluster_hw_lease.o
+CLUSTER_WAL_CLAIM_O = test_cluster_unit_gc_cluster_wal_claim.o
+
+clean distclean maintainer-clean: clean-unit-gc-objs
+.PHONY: clean-unit-gc-objs
+clean-unit-gc-objs:
+	rm -f test_cluster_unit_gc_*.o
 
 # The backend CRC dispatcher logs its hardware selection on some platforms.
 # Retain that real dispatcher; supply a fail-stop standalone logging boundary.
@@ -278,7 +302,7 @@ CLUSTER_REPLACEMENT_WIRE_O = $(top_builddir)/src/backend/cluster/cluster_replace
 CLUSTER_UNDO_ROOT_DESCRIPTOR_O = $(top_builddir)/src/backend/cluster/cluster_undo_root_descriptor.o
 CLUSTER_VOTING_DISK_IO_O = $(top_builddir)/src/backend/cluster/cluster_voting_disk_io.o
 CLUSTER_QUORUM_DECISION_O = $(top_builddir)/src/backend/cluster/cluster_quorum_decision.o
-CLUSTER_SCN_O = $(top_builddir)/src/backend/cluster/cluster_scn.o
+CLUSTER_SCN_O = test_cluster_unit_gc_cluster_scn.o
 CLUSTER_ADG_O = $(top_builddir)/src/backend/cluster/cluster_adg.o
 CLUSTER_LNS_O = $(top_builddir)/src/backend/cluster/cluster_lns.o
 CLUSTER_GES_O = $(top_builddir)/src/backend/cluster/cluster_ges.o
@@ -295,7 +319,7 @@ CLUSTER_LOCK_ACQUIRE_O = $(top_builddir)/src/backend/cluster/cluster_lock_acquir
 # the transition validator + counter accessors standalone (20 PG-runtime
 # deps stubbed in the test binary).
 CLUSTER_PCM_LOCK_O = $(top_builddir)/src/backend/cluster/cluster_pcm_lock.o
-CLUSTER_PCM_OWN_O = $(top_builddir)/src/backend/cluster/cluster_pcm_own.o
+CLUSTER_PCM_OWN_O = test_cluster_unit_gc_cluster_pcm_own.o
 CLUSTER_PCM_DIRECT_INIT_O = $(top_builddir)/src/backend/cluster/cluster_pcm_direct_init.o
 CLUSTER_RESOURCE_X_IDENTITY_O = \
 	$(top_builddir)/src/backend/cluster/cluster_resource_x_identity.o
@@ -514,7 +538,7 @@ TESTS += test_cluster_undo_recovery
 TESTS += test_cluster_remote_xact_directory
 TESTS += test_cluster_multixact_recovery
 TESTS += test_cluster_space_reservation
-CLUSTER_BLOCK_APPLY_O = $(top_builddir)/src/backend/cluster/cluster_block_apply.o \
+CLUSTER_BLOCK_APPLY_O = test_cluster_unit_gc_cluster_block_apply.o \
 		test_cluster_block_apply_btree_product.o
 SIMPLE_TESTS := $(filter-out test_cluster_page_anchor_cache,$(SIMPLE_TESTS))
 SIMPLE_TESTS := $(filter-out test_cluster_page_stable_base,$(SIMPLE_TESTS))
@@ -775,7 +799,7 @@ test_cluster_ts: test_cluster_ts.c unit_test.h $(CLUSTER_VERSION_O) \
 # cluster_dl.o/cluster_ir.o/cluster_hw.o (resid encoders, for the KO-vs-others
 # namespace-distinctness test).  Pure layer, no PG-backend deps beyond the Assert
 # hook.
-CLUSTER_KO_O = $(top_builddir)/src/backend/cluster/cluster_ko.o
+CLUSTER_KO_O = test_cluster_unit_gc_cluster_ko.o
 test_cluster_ko: test_cluster_ko.c unit_test.h $(CLUSTER_VERSION_O) \
 		$(CLUSTER_KO_O) $(CLUSTER_DL_O) $(CLUSTER_IR_O) $(CLUSTER_HW_O) \
 		$(top_srcdir)/src/include/cluster/cluster_ko.h
@@ -1413,7 +1437,7 @@ test_cluster_rf_route: test_cluster_rf_route.c unit_test.h \
 		-lssl -lcrypto -o $@
 
 CLUSTER_PAGE_DETACHED_O = \
-		$(top_builddir)/src/backend/cluster/cluster_page_detached.o
+		test_cluster_unit_gc_cluster_page_detached.o
 
 CLUSTER_PAGE_INSTALL_O = cluster_page_install_test.o
 
@@ -3126,7 +3150,7 @@ test_cluster_side_recovery: test_cluster_side_recovery.c unit_test.h \
 		$(CLUSTER_UNIT_PORT_LIBS) -o $@
 
 # RF-SIDE D-SIDE-01: total route registry (§3.2 matrix) + §2.1 verdicts.
-CLUSTER_SIDE_ROUTE_O = $(top_builddir)/src/backend/cluster/cluster_side_route.o
+CLUSTER_SIDE_ROUTE_O = test_cluster_unit_gc_cluster_side_route.o
 test_cluster_side_route: test_cluster_side_route.c unit_test.h \
 		$(CLUSTER_SIDE_ROUTE_O) $(CLUSTER_RF_ROUTE_O)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(CLUSTER_SIDE_ROUTE_O) $(CLUSTER_RF_ROUTE_O) \
@@ -4703,7 +4727,7 @@ test_cluster_reverse_key: test_cluster_reverse_key.c unit_test.h $(CLUSTER_REVER
 # U-d): locks the slot-table bookkeeping (install/consume roundtrip, pair
 # isolation, replacement/LRU orphan accounting).  LWLock/shmem stubbed
 # (single-threaded); the real cross-node path is cluster_tap t/353.
-CLUSTER_HW_LEASE_O = $(top_builddir)/src/backend/cluster/cluster_hw_lease.o
+CLUSTER_HW_LEASE_O = test_cluster_unit_gc_cluster_hw_lease.o
 test_cluster_hw_lease: test_cluster_hw_lease.c unit_test.h $(CLUSTER_HW_LEASE_O)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< \
 		$(CLUSTER_HW_LEASE_O) -o $@
@@ -8929,7 +8953,7 @@ test_cluster_recovery_plan: test_cluster_recovery_plan.c unit_test.h \
 # spec-4.1 D8: test_cluster_wal_thread — 12 pure-helper tests for the
 # PGRAC: legacy routing helpers plus real v2 claim codec/filesystem reader.
 # Author: SqlRush <sqlrush@gmail.com>
-CLUSTER_WAL_CLAIM_O = $(top_builddir)/src/backend/cluster/cluster_wal_claim.o
+CLUSTER_WAL_CLAIM_O = test_cluster_unit_gc_cluster_wal_claim.o
 
 # Declare this after the object variable; the recipe retains the real validator.
 test_cluster_page_dependency: $(CLUSTER_WAL_CLAIM_O)
@@ -10206,7 +10230,20 @@ clean-space-close-policy:
 	rm -f test_cluster_space_drop_state.inc test_cluster_space_drop_state.inc.tmp
 
 # Link the original PCM and kernel fixture in a private symbol namespace.
-test_cluster_z_pcm_probe.o: test_cluster_drop_z_pcm.c test_cluster_pcm_lock.c test_cluster_pcm_object_retire
+test_cluster_z_pcm_probe.o: test_cluster_drop_z_pcm.c test_cluster_pcm_lock.c unit_test.h \
+		test_cluster_pcm_source_owner_layout.inc \
+		test_cluster_pcm_stop_fields.inc \
+		test_cluster_pcm_master_receipt.inc \
+		test_cluster_pcm_predecessor_consumer.inc \
+		test_cluster_pcm_ready_scheduler.inc \
+		test_cluster_pcm_wait_consumer.inc \
+		test_cluster_pcm_source_replay.inc \
+		test_cluster_pcm_source_replay_consumer.inc \
+		test_cluster_pcm_settlement_ingress.inc \
+		test_cluster_pcm_master_durable.inc \
+		test_cluster_pcm_bootstrap_tick.inc \
+		test_cluster_pcm_lms_intent_pump.inc \
+		test_cluster_pcm_lms_intent_wait.inc
 	$(CC) $(CFLAGS) $(CPPFLAGS) -DGCS_BLOCK_SOURCE_PATH='"$(top_srcdir)/src/backend/cluster/cluster_gcs_block.c"' -DPCM_LOCK_SOURCE_PATH='"$(top_srcdir)/src/backend/cluster/cluster_pcm_lock.c"' -c $< -o $@
 test_cluster_z_pcm_symbols.inc: test_cluster_z_pcm_probe.o test_cluster_pcm_lock_clock_product.o cluster_drop_pcm_symbols.py
 	python3 cluster_drop_pcm_symbols.py $@ test_cluster_z_pcm_probe.o test_cluster_pcm_lock_clock_product.o

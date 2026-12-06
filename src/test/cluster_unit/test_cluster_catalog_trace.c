@@ -84,9 +84,8 @@ errfinish(const char *file, int line, const char *func)
 	(void)line;
 	(void)func;
 }
-static union {
-	long align;
-	char data[1024];
+static struct {
+	pg_attribute_aligned(MAXIMUM_ALIGNOF) char data[1024];
 } storage;
 static HeapTupleData tuple;
 static SnapshotData snap;
@@ -187,9 +186,8 @@ UT_TEST(descriptor_outside_natts_is_logged_without_attribute_access)
 {
 	RelationData relation;
 	FormData_pg_class form;
-	union {
-		long align;
-		char data[1024];
+	struct {
+		pg_attribute_aligned(MAXIMUM_ALIGNOF) char data[1024];
 	} desc;
 	memset(&relation, 0, sizeof(relation));
 	memset(&form, 0, sizeof(form));

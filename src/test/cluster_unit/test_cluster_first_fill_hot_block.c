@@ -194,7 +194,16 @@ fixture_close(Relation rel, LOCKMODE lock)
 	} while (0)
 #define ReleaseBuffer fixture_release
 #define relation_close fixture_close
-#define palloc malloc
+static void *
+fixture_palloc(size_t sz)
+{
+	void *p = malloc(sz);
+
+	if (p == NULL)
+		abort();
+	return p;
+}
+#define palloc fixture_palloc
 #define cluster_storage_quorum_now_us() fixture_clock()
 #define WaitLatch(latch, events, timeout_ms, wait_event)                                           \
 	fixture_wait(events, timeout_ms, wait_event)

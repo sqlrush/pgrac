@@ -467,7 +467,6 @@ run_actual_visibility_repair(bool lpdead)
 		Relation rel;
 		const char *relname;
 		bool versioned;
-		bool shared_maintenance_restricted;
 		ClusterSpaceIdentity identity;
 	} state, *vacrel = &state;
 	Buffer buf pg_attribute_unused() = 1, vmbuffer = 2;

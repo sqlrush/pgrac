@@ -36,6 +36,8 @@ typedef struct ImageCoverageFixture {
 	PGAlignedBlock image;
 } ImageCoverageFixture;
 
+static volatile bool image_coverage_enabled = true;
+
 static bool
 image_coverage_available(void)
 {
@@ -43,7 +45,7 @@ image_coverage_available(void)
 	UT_ASSERT(false); /* Missing original-owner coverage interface. */
 	return false;
 #else
-	return true;
+	return image_coverage_enabled;
 #endif
 }
 

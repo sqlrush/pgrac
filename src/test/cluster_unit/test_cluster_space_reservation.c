@@ -187,9 +187,10 @@ UT_TEST(test_same_token_wrong_bytes_and_numeric_larger_are_not_proof)
 {
 	ClusterSpaceReservationChange c = advance();
 	ClusterSpaceReservation bad;
-	PGAlignedBlock page = { 0 }, saved;
+	PGAlignedBlock page = { 0 };
 
 	for (int variant = 0; variant < 4; variant++) {
+		PGAlignedBlock saved;
 		uint64 token = c.result_token;
 
 		bad = c.result;

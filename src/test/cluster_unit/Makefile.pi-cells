@@ -30,7 +30,10 @@ test_pi_cell_requester: test_pi_cell_requester.c test_pi_cell_states.h test_clus
 test_pi_cell_holder: test_pi_cell_holder_fixture.inc test_pi_cell_g2.h $(CLUSTER_RF_ROUTE_O) $(CLUSTER_WAL_CLAIM_O)
 test_cluster_source_coverage: $(CLUSTER_RF_ROUTE_O) $(CLUSTER_WAL_CLAIM_O)
 test_pi_cell_holder_fixture.inc: test_cluster_source_coverage.c Makefile.pi-cells
-	awk '/^int main\(/ { found++; exit } {print} END {if (found != 1) exit 1}' $< > $@.tmp
+	awk '/^int main\(/ { found++; exit } \
+	     prev == "int" && /^main\(/ { found++; exit } \
+	     NR > 1 { print prev } { prev = $$0 } \
+	     END { if (found != 1) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 test_pi_cell_requester: test_cluster_native_resident_x_fixture.inc test_cluster_native_resident_lock_fixture.inc
 

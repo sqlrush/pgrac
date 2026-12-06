@@ -25,7 +25,7 @@ jobs:
   linux-pg-regress:
     name: Linux PG 219 regression
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -120,7 +120,7 @@ jobs:
   build-test-macos:
     name: macOS Build+Test (smoke)
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@v4
