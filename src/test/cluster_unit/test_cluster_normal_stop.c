@@ -2603,6 +2603,8 @@ static unsigned durable_close_calls;
 static ClusterControlRootResult durable_close_result = CLUSTER_CONTROL_ROOT_OK_PRIMARY;
 static unsigned durable_close_post_fault;
 static void (*durable_close_hook)(void);
+static bool durable_close_inject_identity_once;
+static ClusterNormalStopPollResult durable_close_inject_identity_result = CLUSTER_NORMAL_STOP_READY;
 
 /* Root-file/WAL publication is tested by the real root program. This
  * boundary makes the real controller prove that it waits for that result. */
@@ -2611,6 +2613,16 @@ cluster_control_root_v3_normal_stop_close(const ClusterPhase1FullStopPlan *plan,
 {
 	if (lock_holds != 0 || !AmCheckpointerProcess() || plan == NULL)
 		abort();
+	if (durable_close_inject_identity_once) {
+		ClusterNormalStopPollResult ownership;
+		durable_close_inject_identity_once = false;
+		identity_match_result = durable_close_inject_identity_result;
+		ownership = cluster_normal_stop_durable_close_ownership(plan);
+		identity_match_result = CLUSTER_NORMAL_STOP_READY;
+		if (ownership != CLUSTER_NORMAL_STOP_READY)
+			return ownership == CLUSTER_NORMAL_STOP_PENDING ? CLUSTER_CONTROL_ROOT_ADMISSION_PENDING
+															: CLUSTER_CONTROL_ROOT_INVALID_ARGUMENT;
+	}
 	UT_ASSERT(cluster_normal_stop_durable_close_owned(plan));
 	durable_close_calls++;
 	*all_closed = durable_close_result == CLUSTER_CONTROL_ROOT_OK_PRIMARY && durable_close_all;
@@ -3010,6 +3022,8 @@ reset_identity(void)
 	identity_pre2_checkpoint_debt = false;
 	identity_pre2_checkpoint_reads = 0;
 	durable_close_hook = NULL;
+	durable_close_inject_identity_once = false;
+	durable_close_inject_identity_result = CLUSTER_NORMAL_STOP_READY;
 	identity_pre2_enforce_cf_admission = false;
 	identity_pre2_change = 0;
 	for (node = 0; node < 4; node++)
@@ -6664,6 +6678,8 @@ static void
 checkpoint_release_during_publication(void)
 {
 	durable_close_hook = NULL;
+	durable_close_inject_identity_once = false;
+	durable_close_inject_identity_result = CLUSTER_NORMAL_STOP_READY;
 	/* The peer's original message arrives after our read but before our
 	 * publisher returns. It is a notification, never all-CLOSED authority. */
 	release_peer_message(0, CLUSTER_PHASE1_FULL_STOP_WIRE_RELEASE, 3000);
@@ -6698,6 +6714,8 @@ UT_TEST(test_pre2_actual_close_does_not_lose_release_during_publication)
 	UT_ASSERT_EQ(cluster_normal_stop_failure(), CLUSTER_NORMAL_STOP_FAILURE_NONE);
 	durable_close_all = true;
 	durable_close_hook = NULL;
+	durable_close_inject_identity_once = false;
+	durable_close_inject_identity_result = CLUSTER_NORMAL_STOP_READY;
 	cluster_shared_config = false;
 }
 
@@ -6810,6 +6828,43 @@ UT_TEST(test_pre2_durable_close_failure_preserves_terminal_gates)
 		UT_ASSERT(!cluster_normal_stop_durable_close_owned(&plan));
 		durable_close_result = CLUSTER_CONTROL_ROOT_OK_PRIMARY;
 	}
+	cluster_shared_config = false;
+}
+
+UT_TEST(test_pre2_durable_close_transient_identity_pending_resamples_not_root23)
+{
+	ClusterPhase1FullStopPlan plan;
+	ClusterNormalStopModuleObservation observation;
+	UT_ASSERT(pre2_declared_to_post_barrier(15, 3, &plan));
+	/* Outside cl_normal_stop_durable_close, ownership is always INVALID even
+	 * when an identity recheck would otherwise report transient PENDING. */
+	identity_match_result = CLUSTER_NORMAL_STOP_PENDING;
+	UT_ASSERT_EQ(cluster_normal_stop_durable_close_ownership(&plan), CLUSTER_NORMAL_STOP_INVALID);
+	identity_match_result = CLUSTER_NORMAL_STOP_READY;
+	durable_close_calls = 0;
+	durable_close_all = true;
+	durable_close_inject_identity_once = true;
+	durable_close_inject_identity_result = CLUSTER_NORMAL_STOP_PENDING;
+	memset(&observation, 0, sizeof(observation));
+	UT_ASSERT_EQ(cluster_normal_stop_close_poll(&plan, &observation), CLUSTER_NORMAL_STOP_PENDING);
+	UT_ASSERT_EQ(cluster_normal_stop_failure(), CLUSTER_NORMAL_STOP_FAILURE_NONE);
+	UT_ASSERT_EQ(observation.object[0], '\0');
+	UT_ASSERT_EQ(pg_atomic_read_u32(&cl_state->phase1_release_pending), 0);
+	UT_ASSERT_EQ(cluster_normal_stop_close_poll(&plan, &observation), CLUSTER_NORMAL_STOP_PENDING);
+	UT_ASSERT_EQ(cluster_normal_stop_failure(), CLUSTER_NORMAL_STOP_FAILURE_NONE);
+	UT_ASSERT_EQ(durable_close_calls, 1);
+	UT_ASSERT_EQ(pg_atomic_read_u32(&cl_state->phase1_release_pending), 1);
+
+	/* Genuine identity rejection inside durable close still fails closed. */
+	UT_ASSERT(pre2_declared_to_post_barrier(15, 3, &plan));
+	durable_close_calls = 0;
+	durable_close_all = true;
+	durable_close_inject_identity_once = true;
+	durable_close_inject_identity_result = CLUSTER_NORMAL_STOP_INVALID;
+	memset(&observation, 0, sizeof(observation));
+	UT_ASSERT_EQ(cluster_normal_stop_close_poll(&plan, &observation), CLUSTER_NORMAL_STOP_INVALID);
+	UT_ASSERT_EQ(cluster_normal_stop_failure(), CLUSTER_NORMAL_STOP_FAILURE_IDENTITY);
+	UT_ASSERT_EQ(pg_atomic_read_u32(&cl_state->phase1_release_pending), 0);
 	cluster_shared_config = false;
 }
 
@@ -7070,7 +7125,7 @@ main(int argc, char **argv)
 		UT_DONE();
 		return ut_failed_count != 0;
 	}
-	UT_PLAN(176);
+	UT_PLAN(177);
 	UT_RUN(test_wall_steps_do_not_move_front_cut);
 	UT_RUN(test_wall_steps_do_not_move_checkpoint_tail);
 	UT_RUN(test_unavailable_clock_cannot_start_or_extend_stop);
@@ -7243,6 +7298,7 @@ main(int argc, char **argv)
 	UT_RUN(test_pre2_actual_release_cannot_replace_global_close_proof);
 	UT_RUN(test_pre2_actual_completed_publication_keeps_nonce_deadline_and_owner_checks);
 	UT_RUN(test_pre2_durable_close_failure_preserves_terminal_gates);
+	UT_RUN(test_pre2_durable_close_transient_identity_pending_resamples_not_root23);
 	UT_RUN(test_pre2_pair_release_never_shrinks_or_rebinds_members);
 	UT_RUN(test_pre2_pair_rejects_nondeclared_release_reply_even_after_seal);
 	UT_RUN(test_pre2_pair_identity_rejects_root_serving_set_mismatch);

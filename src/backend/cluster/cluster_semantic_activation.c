@@ -812,6 +812,7 @@ semantic_activation_ack_wire_value_valid(const ClusterSemanticActivationAckWireV
 static bool semantic_activation_bytes_are_zero(const uint8 *bytes, Size len);
 static bool semantic_activation_ack_sample_digest(const ClusterSemanticActivationAckTableV1 *image,
 												  uint64 *digest_out);
+static bool semantic_activation_first_writer(ClusterWalSourceRef *out, uint64 epoch);
 static bool semantic_activation_first_writer_live(void);
 static bool semantic_activation_r4_initial_clean_sample_basis(uint64 expected_generation,
 															  bool coordinator_only);
@@ -3989,6 +3990,30 @@ semantic_activation_ack_stop_open_round(void)
 	return true;
 }
 
+static bool
+semantic_activation_source_zero_startup_pending(void)
+{
+	ClusterSemanticActivationAckTableV1 image;
+	SemanticActivationAdmissionSnapshot snapshot;
+	ClusterWalSourceRef writer;
+	uint64 epoch;
+
+	if (cluster_semantic_normal_start_state() != CLUSTER_NORMAL_START_SOURCE_ZERO)
+		return false;
+	if (RecoveryInProgress())
+		return true;
+	if (semantic_activation_ack_ingress_pending(&semantic_activation_ack_local_ingress) == 0)
+		return false;
+	if (!semantic_activation_ack_table_snapshot(&image) || image.expected_members_lo != 0
+		|| image.expected_members_hi != 0 || !semantic_activation_snapshot(&snapshot)
+		|| snapshot.record_generation != 0 || snapshot.active_bits != 0)
+		return false;
+	epoch = cluster_epoch_get_current();
+	return semantic_activation_first_writer(&writer, epoch)
+		   && cluster_wal_writer_ready(writer.timeline) == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT
+		   && semantic_activation_first_writer(&writer, epoch);
+}
+
 static void
 semantic_activation_ack_lmon_drain_active(void)
 {
@@ -4015,7 +4040,8 @@ semantic_activation_ack_lmon_drain_active(void)
 		&& (cluster_semantic_normal_start_state() == CLUSTER_NORMAL_START_UNCLASSIFIED
 			|| cluster_semantic_normal_start_state() == CLUSTER_NORMAL_START_TARGET_LOADING
 			|| (cluster_semantic_normal_start_state() == CLUSTER_NORMAL_START_TARGET_READY
-				&& RecoveryInProgress())))
+				&& RecoveryInProgress())
+			|| semantic_activation_source_zero_startup_pending()))
 		return;
 
 	/* Recovery ingress remains non-authoritative while a coherent observation

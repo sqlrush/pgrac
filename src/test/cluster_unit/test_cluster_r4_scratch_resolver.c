@@ -236,6 +236,16 @@ static bool ut_recycled_proven;
 static bool ut_recycled_committed;
 static bool ut_recycled_bound;
 static bool ut_recycled_foreign;
+static bool ut_xid_memo_valid;
+static uint16 ut_xid_memo_origin;
+static uint32 ut_xid_memo_epoch;
+static TransactionId ut_xid_memo_xid;
+static uint8 ut_xid_memo_status;
+static SCN ut_xid_memo_scn;
+static int ut_xid_memo_probes;
+static int ut_xid_memo_hits;
+static int ut_xid_memo_installs;
+bool cluster_trace_tx_identity = false;
 static uint64 ut_evidence_metrics[CLUSTER_VIS_METRIC_COUNT];
 bool cluster_enabled = true;
 int cluster_tt_status_hint_outbound_capacity = 2;
@@ -453,6 +463,16 @@ ut_reset(ClusterTTStatus status, SCN scn)
 	ut_recycled_committed = true;
 	ut_recycled_bound = false;
 	ut_recycled_foreign = false;
+	ut_xid_memo_valid = false;
+	ut_xid_memo_origin = 0;
+	ut_xid_memo_epoch = 0;
+	ut_xid_memo_xid = InvalidTransactionId;
+	ut_xid_memo_status = CLUSTER_TT_STATUS_UNKNOWN;
+	ut_xid_memo_scn = InvalidScn;
+	ut_xid_memo_probes = 0;
+	ut_xid_memo_hits = 0;
+	ut_xid_memo_installs = 0;
+	cluster_trace_tx_identity = false;
 	ut_exit_fixture = false;
 	ut_exit_exact_proof = false;
 	ut_full_scratch_fixture = false;
@@ -557,6 +577,36 @@ cluster_vis_memo_install(const ClusterTTStatusKey *key, uint8 status, SCN commit
 	ut_memo_status = (ClusterTTStatus)status;
 	ut_memo_scn = commit_scn;
 	ut_memo_hit = true;
+}
+
+bool
+cluster_vis_memo_probe_by_xid(uint16 origin_node_id, uint32 cluster_epoch, TransactionId local_xid,
+							  uint8 *status_out, SCN *scn_out)
+{
+	ut_xid_memo_probes++;
+	if (!ut_xid_memo_valid || ut_xid_memo_origin != origin_node_id
+		|| ut_xid_memo_epoch != cluster_epoch || ut_xid_memo_xid != local_xid)
+		return false;
+	*status_out = ut_xid_memo_status;
+	*scn_out = ut_xid_memo_scn;
+	ut_xid_memo_hits++;
+	return true;
+}
+
+void
+cluster_vis_memo_install_by_xid(uint16 origin_node_id, uint32 cluster_epoch,
+								TransactionId local_xid, uint8 status, SCN commit_scn)
+{
+	if (status != (uint8)CLUSTER_TT_STATUS_ABORTED
+		&& !(status == (uint8)CLUSTER_TT_STATUS_COMMITTED && SCN_VALID(commit_scn)))
+		return;
+	ut_xid_memo_installs++;
+	ut_xid_memo_valid = true;
+	ut_xid_memo_origin = origin_node_id;
+	ut_xid_memo_epoch = cluster_epoch;
+	ut_xid_memo_xid = local_xid;
+	ut_xid_memo_status = status;
+	ut_xid_memo_scn = (status == (uint8)CLUSTER_TT_STATUS_COMMITTED) ? commit_scn : InvalidScn;
 }
 
 void
@@ -3201,10 +3251,125 @@ UT_TEST(test_history_bounded_capacity_evicts_to_original_proof)
 	UT_ASSERT_EQ(ut_origin_asks, CLUSTER_ITL_INITRANS_DEFAULT + 2);
 }
 
+UT_TEST(test_recycled_terminal_memo_reuses_exact_and_skips_bound)
+{
+	ClusterUndoTTSlotRef ref = ut_exact_peer_ref();
+	ClusterVisResolve out;
+
+	/* 1. Exact COMMITTED on recycled ref installs into by-xid memo and hits on second call. */
+	ut_reset(CLUSTER_TT_STATUS_UNKNOWN, InvalidScn);
+	ut_history_memo_fixture = true;
+	ut_scratch_snapshot.read_scn = UT_READ_SCN;
+	ref.local_xid++;
+	ut_memo_hit = false;
+	ut_recycled_proven = true;
+	ut_recycled_committed = true;
+	ut_recycled_bound = false;
+	cluster_crossnode_runtime_visibility = true;
+
+	cluster_visibility_resolve_from_ref_scn(UT_RAW_XID, &ref, UT_ANCHOR_LSN, UT_READ_SCN, &out);
+	UT_ASSERT_EQ(ut_recycled_asks, 1);
+	UT_ASSERT_EQ(ut_xid_memo_installs, 1);
+	UT_ASSERT_EQ(ut_xid_memo_hits, 0);
+	UT_ASSERT_EQ(out.status, CLUSTER_TT_STATUS_COMMITTED);
+	UT_ASSERT_EQ(out.commit_scn, UT_COMMIT_SCN);
+	UT_ASSERT(!out.commit_scn_is_bound);
+
+	/* Second lookup on same recycled remote xid hits memo without a second remote RPC,
+	 * while still enforcing read admission. */
+	memset(&out, 0, sizeof(out));
+	cluster_visibility_resolve_from_ref_scn(UT_RAW_XID, &ref, UT_ANCHOR_LSN, UT_READ_SCN, &out);
+	UT_ASSERT_EQ(ut_recycled_asks, 1);
+	UT_ASSERT_EQ(ut_xid_memo_hits, 1);
+	UT_ASSERT_EQ(ut_history_read_admission_calls, 1);
+	UT_ASSERT_EQ(out.evidence, CLUSTER_VIS_EVIDENCE_REMOTE);
+	UT_ASSERT_EQ(out.status, CLUSTER_TT_STATUS_COMMITTED);
+	UT_ASSERT_EQ(out.commit_scn, UT_COMMIT_SCN);
+	UT_ASSERT(!out.commit_scn_is_bound);
+
+	/* 2. Epoch drift invalidates the memo hit and re-asks origin. */
+	ut_current_epoch = UT_CLUSTER_EPOCH + 1;
+	memset(&out, 0, sizeof(out));
+	cluster_visibility_resolve_from_ref_scn(UT_RAW_XID, &ref, UT_ANCHOR_LSN, UT_READ_SCN, &out);
+	UT_ASSERT_EQ(ut_recycled_asks, 2);
+	UT_ASSERT_EQ(ut_xid_memo_hits, 1);
+
+	/* 3. Bound-only COMMITTED_BELOW_HORIZON never enters by-xid memo. */
+	ut_reset(CLUSTER_TT_STATUS_UNKNOWN, InvalidScn);
+	ref = ut_exact_peer_ref();
+	ref.local_xid++;
+	ut_memo_hit = false;
+	ut_recycled_proven = true;
+	ut_recycled_committed = true;
+	ut_recycled_bound = true;
+	cluster_crossnode_runtime_visibility = true;
+
+	cluster_visibility_resolve_from_ref_scn(UT_RAW_XID, &ref, UT_ANCHOR_LSN, UT_READ_SCN, &out);
+	UT_ASSERT_EQ(ut_recycled_asks, 1);
+	UT_ASSERT_EQ(ut_xid_memo_installs, 0);
+	UT_ASSERT(out.commit_scn_is_bound);
+
+	cluster_visibility_resolve_from_ref_scn(UT_RAW_XID, &ref, UT_ANCHOR_LSN, UT_READ_SCN, &out);
+	UT_ASSERT_EQ(ut_recycled_asks, 2);
+	UT_ASSERT_EQ(ut_xid_memo_hits, 0);
+}
+
+UT_TEST(test_freshref_cross_branch_reuses_by_xid_memo_and_skips_in_progress)
+{
+	ClusterUndoTTSlotRef recycled = ut_exact_peer_ref();
+	ClusterUndoTTSlotRef fresh = ut_exact_peer_ref();
+	ClusterVisResolve out;
+
+	/* Seed by-xid memo via recycled branch (ABORTED), then verify freshref hits it. */
+	ut_reset(CLUSTER_TT_STATUS_UNKNOWN, InvalidScn);
+	ut_history_memo_fixture = true;
+	ut_scratch_snapshot.read_scn = UT_READ_SCN;
+	recycled.local_xid++;
+	ut_memo_hit = false;
+	ut_recycled_proven = true;
+	ut_recycled_committed = false;
+	ut_recycled_bound = false;
+	cluster_crossnode_runtime_visibility = true;
+
+	cluster_visibility_resolve_from_ref_scn(UT_RAW_XID, &recycled, UT_ANCHOR_LSN, UT_READ_SCN,
+											&out);
+	UT_ASSERT_EQ(ut_recycled_asks, 1);
+	UT_ASSERT_EQ(ut_xid_memo_installs, 1);
+	UT_ASSERT_EQ(out.status, CLUSTER_TT_STATUS_ABORTED);
+	UT_ASSERT_EQ(out.commit_scn, InvalidScn);
+
+	/* Fresh ref for same xid misses exact memo + overlay, then hits by-xid memo without RPC,
+	 * while still enforcing read admission. */
+	memset(&out, 0, sizeof(out));
+	cluster_visibility_resolve_from_ref_scn(UT_RAW_XID, &fresh, UT_ANCHOR_LSN, UT_READ_SCN, &out);
+	UT_ASSERT_EQ(ut_origin_asks, 0);
+	UT_ASSERT_EQ(ut_xid_memo_hits, 1);
+	UT_ASSERT_EQ(ut_history_read_admission_calls, 1);
+	UT_ASSERT_EQ(out.evidence, CLUSTER_VIS_EVIDENCE_REMOTE);
+	UT_ASSERT_EQ(out.status, CLUSTER_TT_STATUS_ABORTED);
+	UT_ASSERT_EQ(out.commit_scn, InvalidScn);
+
+	/* Negative: IN_PROGRESS on freshref must NEVER install into by-xid memo. */
+	ut_reset(CLUSTER_TT_STATUS_UNKNOWN, InvalidScn);
+	ut_memo_hit = false;
+	cluster_crossnode_runtime_visibility = true;
+	ut_origin_verdict.kind = CLUSTER_UNDO_VERDICT_IN_PROGRESS;
+	ut_origin_verdict.commit_scn = InvalidScn;
+
+	cluster_visibility_resolve_from_ref_scn(UT_RAW_XID, &fresh, UT_ANCHOR_LSN, UT_READ_SCN, &out);
+	UT_ASSERT_EQ(ut_origin_asks, 1);
+	UT_ASSERT_EQ(ut_xid_memo_installs, 0);
+	UT_ASSERT_EQ(out.status, CLUSTER_TT_STATUS_IN_PROGRESS);
+
+	cluster_visibility_resolve_from_ref_scn(UT_RAW_XID, &fresh, UT_ANCHOR_LSN, UT_READ_SCN, &out);
+	UT_ASSERT_EQ(ut_origin_asks, 2);
+	UT_ASSERT_EQ(ut_xid_memo_hits, 0);
+}
+
 int
 main(void)
 {
-	UT_PLAN(68);
+	UT_PLAN(70);
 	UT_RUN(test_history_terminal_reuses_same_retained_identity_for_both_origins);
 	UT_RUN(test_history_alternating_tuple_sides_preserve_distinct_proofs);
 	UT_RUN(test_history_changed_key_or_retention_never_rescues_unknown);
@@ -3273,6 +3438,8 @@ main(void)
 	UT_RUN(test_full_scratch_retained_scn_both_origins_and_tuple_sides);
 	UT_RUN(test_full_scratch_retained_unknown_malformed_missing_and_epoch_change);
 	UT_RUN(test_full_scratch_retained_pair_error_unwinds_then_exact_live_works);
+	UT_RUN(test_recycled_terminal_memo_reuses_exact_and_skips_bound);
+	UT_RUN(test_freshref_cross_branch_reuses_by_xid_memo_and_skips_in_progress);
 	UT_ASSERT(ut_snapshot_scope == NULL);
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;

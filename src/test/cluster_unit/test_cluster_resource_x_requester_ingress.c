@@ -36,8 +36,10 @@ static unsigned ingress_cleanup_calls, ingress_terminal_calls, ingress_master_ca
 static unsigned ingress_requester_calls, ingress_unrelated_calls;
 static ResourceXApplyResult ingress_last_master, ingress_last_requester;
 static bool ingress_session_drift;
+static PcmXSessionAuthResult ingress_session_gap = PCM_X_SESSION_AUTH_OK;
 static ClusterICDataObservation *ingress_data_carrier;
 static unsigned ingress_outer_hello_samples;
+static unsigned ingress_deferrals;
 
 static bool
 ingress_sample_hello(int32 node, uint32 required, uint32 *capability, uint32 *generation)
@@ -55,6 +57,8 @@ gcs_block_resource_x_gate_session_snapshot_result(const BufferTag *tag, Resource
 		return PCM_X_SESSION_AUTH_INVALID;
 	*master = cluster_gcs_lookup_master(*tag);
 	*session = ingress_master_session + ingress_session_drift;
+	if (ingress_session_gap != PCM_X_SESSION_AUTH_OK)
+		return ingress_session_gap;
 	return PCM_X_SESSION_AUTH_OK;
 }
 
@@ -109,7 +113,13 @@ ingress_terminal(void)
 #define gcs_block_resource_x_kind9_ingress(...) ((void)ingress_unrelated())
 #define cluster_ic_dispatch_data_observation(env) ingress_data_carrier
 #define cluster_sf_peer_capability_word_sample ingress_sample_hello
-#define cluster_ic_dispatch_defer(env) ((void)ingress_unrelated())
+#define cluster_ic_dispatch_defer(env)                                                             \
+	do {                                                                                           \
+		if (ingress_data_carrier != NULL)                                                          \
+			ingress_deferrals++;                                                                   \
+		else                                                                                       \
+			(void)ingress_unrelated();                                                             \
+	} while (0)
 #define cluster_authority_wait_for_admission_publication() true
 #define gcs_block_resource_x_type17_ingress(...) ingress_unrelated()
 #define gcs_block_resource_x_source_settlement_ingress(...) ingress_unrelated()
@@ -150,6 +160,8 @@ ingress_begin(EvidenceFixture *f, int profile)
 	ingress_requester_calls = ingress_unrelated_calls = 0;
 	ingress_master_session = 31;
 	ingress_session_drift = false;
+	ingress_session_gap = PCM_X_SESSION_AUTH_OK;
+	ingress_deferrals = 0;
 	ingress_last_master = ingress_last_requester = RESOURCE_X_APPLY_INVALID;
 	master_durable_admission = true;
 	master_durable_admission_depth = 0;
@@ -211,6 +223,14 @@ ingress_connection_changes_during_observation(int32 node, unsigned read)
 	ingress_boot_observation(node, read);
 	if (read == 2)
 		fake_rx_capability_generation++;
+}
+
+static void
+ingress_torn_boot_observation(int32 node, unsigned read)
+{
+	ingress_boot_observation(node, read);
+	if (read == 2)
+		auth_slot_generation++;
 }
 
 UT_TEST(test_ingress_classifier_recognizes_all_complete_carriers)
@@ -300,6 +320,276 @@ UT_TEST(test_type14_replay_uses_original_DATA_hello)
 	ingress_data_carrier = NULL;
 	acquire_data_env = NULL;
 	auth_slot_valid = true;
+}
+
+UT_TEST(test_master_done_replay_uses_original_DATA_hello)
+{
+	static const uint8 outcomes[3]
+		= { RESOURCE_X_OUTCOME_OK, RESOURCE_X_OUTCOME_QUIET, RESOURCE_X_OUTCOME_QUIET_NO_IMAGE };
+
+	for (int i = 0; i < 3; i++) {
+		PublishFixture f;
+		ResourceXDecodedFrame grant, done;
+		ClusterICEnvelope env = { 0 };
+		ResourceXWireReject reject;
+		uint8 wire[RESOURCE_X_SOURCE_COMPLETE_V11_BYTES];
+		uint16 size = 0;
+		bool v11 = i > 0;
+
+		ingress_master_session = 31;
+		ingress_session_drift = false;
+		ingress_session_gap = PCM_X_SESSION_AUTH_OK;
+		auth_observation_hook = NULL;
+		if (!publish_start(v11 ? 2 : 0, PCM_STATE_S, &f))
+			return;
+		publish_apply(&f);
+		grant = publish_decode(f.state->grant_intent.payload, false);
+		memset(&done, 0, sizeof(done));
+		done.kind = RESOURCE_X_WIRE_INSTALL_SETTLEMENT;
+		done.payload_bytes
+			= v11 ? RESOURCE_X_SOURCE_COMPLETE_V11_BYTES : RESOURCE_X_COMPLETE_V5_BYTES;
+		done.has_acquire_decision = true;
+		done.common = grant.common;
+		done.common.action_node = done.common.logical_assertion.requester_node;
+		done.common.outcome = outcomes[i];
+		done.common.sender_connection_generation = 71;
+		done.body.acquire_completion.decision = grant.body.acquire_decision;
+		done.body.acquire_completion.native_generation
+			= grant.body.acquire_decision.episode.base_generation
+			  + (outcomes[i] == RESOURCE_X_OUTCOME_OK ? 1 : 0);
+		if (outcomes[i] != RESOURCE_X_OUTCOME_QUIET_NO_IMAGE) {
+			done.body.acquire_completion.page_lsn = 201;
+			done.body.acquire_completion.page_scn
+				= scn_local(grant.body.acquire_decision.disk_watermark_scn) + 3;
+			done.body.acquire_completion.page_crc32c = 99;
+		}
+		done.body.acquire_completion.decision_crc32c = grant.common.semantic_crc32c;
+		env.msg_type = RESOURCE_X_MSG_SETTLEMENT_OR_RELEASE;
+		env.source_node_id = done.common.logical_assertion.requester_node;
+		env.dest_node_id = cluster_node_id;
+		env.epoch = 17;
+		env.payload_length = done.payload_bytes;
+		UT_ASSERT(cluster_resource_x_wire_encode(env.msg_type, &done, wire, sizeof(wire), &size,
+												 &reject));
+		UT_ASSERT_EQ(size, env.payload_length);
+		acquire_data_env = &env;
+		ingress_data_carrier = &acquire_carrier;
+		memset(&acquire_carrier, 0, sizeof(acquire_carrier));
+		ingress_outer_hello_samples = acquire_deferrals = 0;
+		auth_slot_valid = false;
+		UT_ASSERT(gcs_block_try_resource_x_frame(&env, wire));
+		UT_ASSERT_EQ(acquire_deferrals, 1);
+		UT_ASSERT_EQ(ingress_outer_hello_samples, 1);
+		UT_ASSERT_EQ(f.state->deferred_settlement.present, 0);
+		if (acquire_deferrals == 1) {
+			auth_slot_valid = true;
+			UT_ASSERT(gcs_block_try_resource_x_frame(&env, wire));
+			UT_ASSERT_EQ(ingress_outer_hello_samples, 1);
+			UT_ASSERT_EQ(acquire_deferrals, 1);
+			UT_ASSERT_EQ(f.state->deferred_settlement.present, v11 ? 4 : 2);
+		}
+		ingress_data_carrier = NULL;
+		acquire_data_env = NULL;
+		auth_slot_valid = true;
+	}
+}
+
+/* One-shot IMAGE_ENVELOPE (kind=5) across both source!=master and
+ * source==master topologies: transient GCS gap or PCM slot publication must
+ * retain the original DATA carrier, replay with the original HELLO, complete
+ * the join and wake waiters, remain idempotent on duplicate replay, and drop
+ * on hard contradictions. */
+UT_TEST(test_image_envelope_replay_uses_original_DATA_hello_both_topologies)
+{
+	/* leg 0: source!=master GCS slot torn -> replay APPLIED + wake + DUPLICATE
+	 * leg 1: source!=master GCS master_hello not ready -> replay APPLIED + DUPLICATE
+	 * leg 2: source!=master PCM heartbeat slot publication (REOBSERVE) -> replay APPLIED
+	 * leg 3: source==master GCS slot torn -> replay APPLIED + DUPLICATE
+	 * leg 4: source==master PCM heartbeat slot publication (REOBSERVE) -> replay APPLIED
+	 * leg 5: contradiction: master session drift after retain -> STALE, no join
+	 * leg 6: contradiction: freeze_generation drift after retain -> STALE, no join
+	 * leg 7: contradiction: record_generation drift after retain -> STALE, no join
+	 * leg 8: contradiction: connection_generation drift after retain -> STALE, no join
+	 * leg 9: contradiction: source boot changed on PCM retry -> STALE, no join */
+	for (int leg = 0; leg < 10; leg++) {
+		EvidenceFixture f;
+		ResourceXRequesterJoinSnapshot out;
+		ClusterICDataObservation carrier = { 0 };
+		ClusterICEnvelope env;
+		unsigned wakes, broadcasts;
+		bool same_source_master = (leg == 3 || leg == 4);
+
+		if (!ingress_begin(&f, 2)) {
+			UT_ASSERT(false);
+			return;
+		}
+		if (same_source_master) {
+			ResourceXDecodedAcquireDecision *a = &f.decision.body.acquire_decision;
+			ResourceXDecodedAcquireWitness *w = &f.image.body.acquire_image.source;
+			memset(a->holders, 0, sizeof(a->holders));
+			a->source_node = 0;
+			a->holders_bitmap = UINT32_C(1) << 0;
+			a->holders[0].boot_incarnation = 31;
+			a->holders[0].grant_generation = 50;
+			f.decision.common.semantic_crc32c = 0;
+			UT_ASSERT(evidence_wire(&f.decision));
+			f.image.common.action_node = 0;
+			f.image.common.semantic_crc32c = 0;
+			w->decision = *a;
+			w->original_ack.action_node = 0;
+			test_put_u32_be(w->original_proof.source_fence, 0);
+			test_put_u64_be(w->original_proof.source_fence + 4, 31);
+			memcpy(f.image.body.acquire_image.original_image.source_fence,
+				   w->original_proof.source_fence, sizeof(w->original_proof.source_fence));
+			{
+				ResourceXDecodedFrame original = { 0 };
+				uint8 bytes[RESOURCE_X_ACQUIRE_IMAGE_V4_BYTES];
+				uint16 len = 0;
+				ResourceXWireReject reject;
+				original.kind = RESOURCE_X_WIRE_IMAGE_ENVELOPE;
+				original.common = f.image.body.acquire_image.original_common;
+				original.common.target_mode = PCM_STATE_X;
+				original.body.image_envelope = f.image.body.acquire_image.original_image;
+				UT_ASSERT(cluster_resource_x_wire_encode(RESOURCE_X_MSG_IMAGE_OR_GRANT, &original,
+														 bytes, sizeof(bytes), &len, &reject));
+				bytes[73] = PCM_STATE_S;
+				test_reseal(bytes, len);
+				w->original_proof.source_proof_crc32c = ship_get_u32(bytes + 4);
+			}
+			UT_ASSERT(evidence_wire(&f.image));
+		}
+		env = ingress_envelope(&f.image);
+		ingress_data_carrier = &carrier;
+		ingress_outer_hello_samples = ingress_deferrals = 0;
+		ingress_requester_calls = 0;
+		memset(&gcs_resource_x_data_retain_stats, 0, sizeof(gcs_resource_x_data_retain_stats));
+		wakes = source_drain_latch_wakes;
+		auth_slot_reads = 0;
+		if (leg == 1)
+			ready_peer_ok = false;
+		else if (leg == 2 || leg == 4 || leg == 9)
+			auth_observation_hook = ingress_torn_boot_observation;
+		else
+			ingress_session_gap = PCM_X_SESSION_AUTH_SLOT_TORN;
+		UT_ASSERT(ingress_deliver_as(&f.image, env));
+		ingress_session_gap = PCM_X_SESSION_AUTH_OK;
+		ready_peer_ok = true;
+		auth_observation_hook = ingress_boot_observation;
+		UT_ASSERT_EQ(ingress_deferrals, 1);
+		UT_ASSERT_EQ(gcs_resource_x_data_retain_stats.retained, 1);
+		UT_ASSERT_EQ(gcs_resource_x_data_retain_stats.dropped_contradiction, 0);
+		UT_ASSERT_EQ(ingress_outer_hello_samples, 1);
+		UT_ASSERT_EQ(carrier.connection_generation, 61);
+		UT_ASSERT_EQ(carrier.record_generation, 77);
+		if (leg != 1)
+			UT_ASSERT(source_drain_latch_wakes > wakes);
+		UT_ASSERT_EQ(ingress_snapshot(&f, &out), RESOURCE_X_APPLY_NOT_FOUND);
+		if (ingress_deferrals == 1) {
+			if (leg == 5)
+				ingress_session_drift = true;
+			if (leg == 6)
+				carrier.freeze_generation++;
+			if (leg == 7)
+				carrier.record_generation--;
+			if (leg == 8)
+				fake_rx_capability_generation = bootstrap_ingress_generation = 62;
+			if (leg == 9) {
+				auth_observation_hook = NULL;
+				auth_peer_boot = 999;
+			}
+			broadcasts = fake_cv_broadcast_count;
+			UT_ASSERT(ingress_deliver_as(&f.image, env));
+			UT_ASSERT_EQ(ingress_outer_hello_samples, 1);
+			UT_ASSERT_EQ(ingress_deferrals, 1);
+			if (leg < 5) {
+				UT_ASSERT_EQ(ingress_last_requester, RESOURCE_X_APPLY_APPLIED);
+				UT_ASSERT_EQ(gcs_resource_x_data_retain_stats.replayed_applied, 1);
+				UT_ASSERT(fake_cv_broadcast_count > broadcasts);
+				UT_ASSERT_EQ(ingress_snapshot(&f, &out), RESOURCE_X_APPLY_BAD_STATE);
+				UT_ASSERT(out.flags & RESOURCE_X_REQUESTER_JOIN_ACQUIRE);
+				UT_ASSERT(out.flags & RESOURCE_X_REQUESTER_JOIN_HAS_IMAGE);
+				UT_ASSERT(out.flags & RESOURCE_X_REQUESTER_JOIN_EVIDENCE_COMPLETE);
+				UT_ASSERT_EQ(out.image_source_node, same_source_master ? 0 : 2);
+				/* Duplicate replay is idempotent and does not defer again. */
+				UT_ASSERT(ingress_deliver_as(&f.image, env));
+				UT_ASSERT_EQ(ingress_last_requester, RESOURCE_X_APPLY_DUPLICATE);
+				UT_ASSERT_EQ(gcs_resource_x_data_retain_stats.replayed_duplicate, 1);
+				UT_ASSERT_EQ(ingress_deferrals, 1);
+			} else {
+				UT_ASSERT_EQ(ingress_snapshot(&f, &out), RESOURCE_X_APPLY_NOT_FOUND);
+				UT_ASSERT_EQ(gcs_resource_x_data_retain_stats.dropped_contradiction, 1);
+			}
+		}
+		ingress_data_carrier = NULL;
+	}
+}
+
+UT_TEST(test_authority_grant_and_blocked_to_n_replay_use_original_DATA_hello)
+{
+	/* mode 0: AUTHORITY_GRANT (kind=6) GCS gap -> replay -> DUPLICATE
+	 * mode 1: AUTHORITY_GRANT (kind=6) PCM slot torn -> replay -> DUPLICATE
+	 * mode 2: BLOCKED_TO_N (kind=3, requester_role) GCS gap -> replay -> DUPLICATE
+	 * mode 3: BLOCKED_TO_N (kind=3, requester_role) PCM slot torn -> replay -> DUPLICATE
+	 * mode 4: AUTHORITY_GRANT contradiction (epoch drift) -> dropped without join */
+	for (int mode = 0; mode < 5; mode++) {
+		EvidenceFixture f;
+		ResourceXRequesterJoinSnapshot out;
+		ClusterICDataObservation carrier = { 0 };
+		ClusterICEnvelope env;
+		const ResourceXDecodedFrame *target;
+		unsigned broadcasts;
+		bool is_witness = (mode == 2 || mode == 3);
+
+		if (!ingress_begin(&f, is_witness ? 4 : 0)) {
+			UT_ASSERT(false);
+			return;
+		}
+		target = is_witness ? &f.witness : &f.decision;
+		env = ingress_envelope(target);
+		ingress_data_carrier = &carrier;
+		ingress_outer_hello_samples = ingress_deferrals = 0;
+		memset(&gcs_resource_x_data_retain_stats, 0, sizeof(gcs_resource_x_data_retain_stats));
+		auth_slot_reads = 0;
+		if (mode == 4) {
+			env.epoch = 18;
+			UT_ASSERT(ingress_deliver_as(target, env));
+			UT_ASSERT_EQ(ingress_deferrals, 0);
+			UT_ASSERT_EQ(gcs_resource_x_data_retain_stats.dropped_contradiction, 1);
+			UT_ASSERT_EQ(ingress_snapshot(&f, &out), RESOURCE_X_APPLY_NOT_FOUND);
+			ingress_data_carrier = NULL;
+			continue;
+		}
+		if (mode == 1 || mode == 3)
+			auth_observation_hook = ingress_torn_boot_observation;
+		else
+			ingress_session_gap = PCM_X_SESSION_AUTH_SLOT_TORN;
+		UT_ASSERT(ingress_deliver_as(target, env));
+		ingress_session_gap = PCM_X_SESSION_AUTH_OK;
+		auth_observation_hook = ingress_boot_observation;
+		UT_ASSERT_EQ(ingress_deferrals, 1);
+		UT_ASSERT_EQ(gcs_resource_x_data_retain_stats.retained, 1);
+		UT_ASSERT_EQ(gcs_resource_x_data_retain_stats.dropped_contradiction, 0);
+		UT_ASSERT_EQ(ingress_outer_hello_samples, 1);
+		UT_ASSERT_EQ(carrier.connection_generation, 61);
+		UT_ASSERT_EQ(carrier.record_generation, 77);
+		UT_ASSERT_EQ(ingress_snapshot(&f, &out), RESOURCE_X_APPLY_NOT_FOUND);
+		if (ingress_deferrals == 1) {
+			broadcasts = fake_cv_broadcast_count;
+			UT_ASSERT(ingress_deliver_as(target, env));
+			UT_ASSERT_EQ(ingress_outer_hello_samples, 1);
+			UT_ASSERT_EQ(ingress_deferrals, 1);
+			UT_ASSERT_EQ(ingress_last_requester, RESOURCE_X_APPLY_APPLIED);
+			UT_ASSERT(fake_cv_broadcast_count > broadcasts);
+			UT_ASSERT_EQ(ingress_snapshot(&f, &out), RESOURCE_X_APPLY_BAD_STATE);
+			UT_ASSERT(out.flags & RESOURCE_X_REQUESTER_JOIN_ACQUIRE);
+			if (!is_witness)
+				UT_ASSERT(out.flags & RESOURCE_X_REQUESTER_JOIN_EVIDENCE_COMPLETE);
+			UT_ASSERT(ingress_deliver_as(target, env));
+			UT_ASSERT_EQ(ingress_last_requester, RESOURCE_X_APPLY_DUPLICATE);
+			UT_ASSERT_EQ(ingress_deferrals, 1);
+		}
+		ingress_data_carrier = NULL;
+	}
 }
 
 UT_TEST(test_ingress_disk_grant_retains_decision_without_native_c)
@@ -667,10 +957,13 @@ UT_TEST(test_ingress_actual_compatible_source_ack_preserves_s_without_claiming_p
 int
 main(void)
 {
-	UT_PLAN(21);
+	UT_PLAN(24);
 	UT_RUN(test_ingress_classifier_recognizes_all_complete_carriers);
 	UT_RUN(test_routed_master_ACK_keeps_original_receiver_hello);
 	UT_RUN(test_type14_replay_uses_original_DATA_hello);
+	UT_RUN(test_master_done_replay_uses_original_DATA_hello);
+	UT_RUN(test_image_envelope_replay_uses_original_DATA_hello_both_topologies);
+	UT_RUN(test_authority_grant_and_blocked_to_n_replay_use_original_DATA_hello);
 	UT_RUN(test_ingress_disk_grant_retains_decision_without_native_c);
 	UT_RUN(test_ingress_remote_image_is_collected_without_a_second_master_frame);
 	UT_RUN(test_ingress_non_source_witness_is_a_requester_receipt_not_a_master_ack);

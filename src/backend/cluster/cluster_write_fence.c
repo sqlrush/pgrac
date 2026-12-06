@@ -737,6 +737,7 @@ void
 cluster_write_fence_refresh_from_marker(const ClusterFenceMarker *m, uint64 lease_expire_us)
 {
 	bool self_fenced;
+	bool wake_lmon = false;
 	uint64 latched_epoch;
 	uint64 latched_lease;
 	uint64 now_us = cluster_storage_quorum_now_us();
@@ -809,6 +810,7 @@ cluster_write_fence_refresh_from_marker(const ClusterFenceMarker *m, uint64 leas
 	}
 
 	/* 1. invalidate the lease so any concurrent reader fails closed mid-update. */
+	wake_lmon = (!self_fenced && now_us != 0 && lease_expire_us != 0);
 	pg_atomic_write_u64(&cluster_write_fence_shmem->lease_expire_at_us, 0);
 	pg_write_barrier();
 
@@ -853,6 +855,8 @@ publish_lease:
 	 * path; only the NON-self-fence (healthy) authority first engages here.
 	 */
 	pg_atomic_write_u32(&cluster_write_fence_shmem->fence_engaged, 1);
+	if (wake_lmon)
+		cluster_lmon_marker_complete_wakeup();
 }
 
 /*

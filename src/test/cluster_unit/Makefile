@@ -7293,6 +7293,7 @@ test_cluster_gcs_shared_registration.inc: $(top_srcdir)/src/backend/cluster/clus
 # fixture doubles; the master/source decision and call sequence are product C.
 test_cluster_resource_x_terminal_owner.inc: $(top_srcdir)/src/backend/cluster/cluster_gcs_block.c Makefile
 	awk '/^\/\* BEGIN holder source diagnostics \*\//,/^\/\* END holder source diagnostics \*\// { print; next } \
+	     /^\/\* BEGIN resource-x data retain helpers \*\//,/^\/\* END resource-x data retain helpers \*\// { print; next } \
 	     /^\/\* Begin ordinary acquire STALE observation/ { observation=1 } \
 	     observation { print } /^\/\* End ordinary acquire STALE observation/ { observation=0 } \
 	     /^gcs_block_pcm_service_admission\(/ { print "static void"; emit=1; service_admission++ } \
@@ -7314,15 +7315,15 @@ test_cluster_resource_x_terminal_owner.inc: $(top_srcdir)/src/backend/cluster/cl
 	     /^gcs_block_resource_x_bootstrap_admitted\(/ { print "static ResourceXApplyResult"; emit=1; resume++ } \
 	     /^gcs_block_resource_x_bootstrapped_assert_ingress\(/ { print "static ResourceXApplyResult"; emit=1; assertion++ } \
 	     /^typedef struct GcsAcquireDataCheck / { emit=1 } \
-	     /^gcs_block_resource_x_acquire_(context_result|data_result|ingress)\(/ { print "static ResourceXApplyResult"; emit=1; acquisition++ } \
-	     /^gcs_block_resource_x_(defer_master_ack|requester_join_ingress)\(/ { print "static ResourceXApplyResult"; emit=1; join++ } \
+	     /^gcs_block_resource_x_acquire_(context_result|data_result|ingress|done_ingress)\(/ { print "static ResourceXApplyResult"; emit=1; acquisition++ } \
+	     /^gcs_block_resource_x_(defer_requester_join|requester_join_ingress)\(/ { print "static ResourceXApplyResult"; emit=1; join++ } \
 	     /^cluster_gcs_resource_x_target_context_(recheck_result|observe)_exact\(/ { print "ResourceXApplyResult"; emit=1; context++ } \
 	     /^cluster_gcs_resource_x_target_context_recheck_exact\(/ { print "bool"; emit=1; context_bool++ } \
 	     /^gcs_block_resource_x_target_recycle_inputs_exact\(/ { print "static bool"; emit=1; recycle_input++ } \
 	     /^gcs_block_resource_x_target_recycle_inputs_result_exact\(/ { print "static ResourceXApplyResult"; emit=1; recycle_input++ } \
 	     /^cluster_gcs_resource_x_target_itl_recycle_(begin|finish)_exact\(/ { print "ResourceXApplyResult"; emit=1; recycle++ } \
 	     emit { print } /^}/ { emit=0 } \
-	     END { if (service_admission != 1 || service_tick != 2 || owner != 1 || admission != 1 || join != 2 || finish != 1 || run != 1 || tick != 1 || cleanup != 1 || context != 2 || context_bool != 1 || peer != 1 || type17 != 1 || assertion != 1 || resume != 1 || acquisition != 3 || recycle_input != 1 || recycle != 2) exit 1 }' $< > $@.tmp
+	     END { if (service_admission != 1 || service_tick != 2 || owner != 1 || admission != 1 || join != 2 || finish != 1 || run != 1 || tick != 1 || cleanup != 1 || context != 2 || context_bool != 1 || peer != 1 || type17 != 1 || assertion != 1 || resume != 1 || acquisition != 4 || recycle_input != 1 || recycle != 2) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
 test_cluster_resource_x_terminal_gate_consumer.inc: $(top_srcdir)/src/backend/cluster/cluster_gcs_block.c Makefile
@@ -10595,7 +10596,8 @@ all: test_cluster_resource_x_acquire_ingress
 test_cluster_resource_x_acquire_ingress: test_cluster_resource_x_acquire_candidate.inc cluster_unit_port_stubs.o
 
 test_cluster_resource_x_acquire_candidate.inc: $(top_srcdir)/src/backend/cluster/cluster_gcs_block.c Makefile
-	awk '/^gcs_block_resource_x_payload_candidate\(/ { print "static bool"; emit=1; count++ } \
+	awk '/^\/\* BEGIN resource-x data retain helpers \*\//,/^\/\* END resource-x data retain helpers \*\// { print; next } \
+	     /^gcs_block_resource_x_payload_candidate\(/ { print "static bool"; emit=1; count++ } \
 	     /^gcs_block_resource_x_acquire_(data_result|ingress)\(/ { print "static ResourceXApplyResult"; emit=1; count++ } \
 	     /^gcs_block_resource_x_bootstrapped_assert_ingress\(/ { print "static ResourceXApplyResult"; emit=1; count++ } \
 	     emit { print } /^}/ { emit=0 } \
@@ -10870,9 +10872,10 @@ test_cluster_resource_x_requester_evidence_fixture.inc: test_cluster_resource_x_
 
 test_cluster_resource_x_requester_ingress.inc: $(top_srcdir)/src/backend/cluster/cluster_gcs_block.c Makefile
 	awk '/^\/\* BEGIN holder source diagnostics \*\//,/^\/\* END holder source diagnostics \*\// { print; next } \
+	     /^\/\* BEGIN resource-x data retain helpers \*\//,/^\/\* END resource-x data retain helpers \*\// { print; next } \
 	     /^typedef enum GcsBlockResourceXDiagnostic / { emit=1; types++ } \
 	     /^gcs_block_resource_x_frame_diagnostic\(/ { print "static GcsBlockResourceXDiagnostic"; emit=1; bodies++ } \
-	     /^gcs_block_resource_x_(defer_master_ack|requester_join_ingress)\(/ { print "static ResourceXApplyResult"; emit=1; bodies++ } \
+	     /^gcs_block_resource_x_(defer_requester_join|requester_join_ingress)\(/ { print "static ResourceXApplyResult"; emit=1; bodies++ } \
 	     /^gcs_block_resource_x_gate_session_recheck_result\(/ { print "static ResourceXApplyResult"; emit=1; bodies++ } \
 	     /^gcs_block_try_resource_x_frame\(/ { print "static bool"; emit=1; bodies++ } \
 	     emit { print } /^}/ { emit=0 } \
@@ -11349,8 +11352,9 @@ test_cluster_native_disk_done_fixture.inc: test_cluster_native_disk_done.c Makef
 	     END { if (!stop || lines < 100) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 test_cluster_native_read_settle_ingress.inc: $(top_srcdir)/src/backend/cluster/cluster_gcs_block.c Makefile
-	awk '/^gcs_block_resource_x_gate_session_recheck_result\(/ { print "static ResourceXApplyResult"; emit=1; found++ } \
-	     /^gcs_block_resource_x_(defer_master_ack|requester_join_ingress)\(/ { print "static ResourceXApplyResult"; emit=1; found++ } \
+	awk '/^\/\* BEGIN resource-x data retain helpers \*\//,/^\/\* END resource-x data retain helpers \*\// { print; next } \
+	     /^gcs_block_resource_x_gate_session_recheck_result\(/ { print "static ResourceXApplyResult"; emit=1; found++ } \
+	     /^gcs_block_resource_x_(defer_requester_join|requester_join_ingress)\(/ { print "static ResourceXApplyResult"; emit=1; found++ } \
 	     emit { print } /^}/ { emit=0 } \
 	     END { if (found != 3 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
@@ -11994,6 +11998,7 @@ clean-resource-x-pi-handoff:
 
 test_cluster_resource_x_settlement_dispatch.inc: $(top_srcdir)/src/backend/cluster/cluster_gcs_block.c Makefile
 	awk '/^\/\* BEGIN holder source diagnostics \*\//,/^\/\* END holder source diagnostics \*\// { print; next } \
+	     /^\/\* BEGIN resource-x data retain helpers \*\//,/^\/\* END resource-x data retain helpers \*\// { print; next } \
 	     /^gcs_block_resource_x_fail_closed_current\(/ { print "static void"; emit=1; fence++ } \
 	     /^gcs_block_try_resource_x_frame\(/ { print "static bool"; emit=1; dispatch++ } \
 	     emit { print } /^}/ { emit=0 } \
@@ -12865,6 +12870,25 @@ clean-native-stop-census:
 TESTS += test_cluster_resource_x_acquire_stale
 all: test_cluster_resource_x_acquire_stale
 test_cluster_resource_x_acquire_stale: test_cluster_resource_x_acquire_stale.c test_cluster_resource_x_acquire_ingress.c test_cluster_resource_x_acquire_fixture.inc test_cluster_resource_x_acquire_candidate.inc cluster_unit_port_stubs.o
+
+TESTS += test_cluster_rtvis_g8
+all: test_cluster_rtvis_g8
+test_cluster_rtvis_g8: test_cluster_rtvis_g8.c unit_test.h \
+		$(CLUSTER_R4_RUNTIME_VIS_TEST_O) $(CLUSTER_R4_SCRATCH_RESOLVER_TEST_O) \
+		$(CLUSTER_XNODE_LEVER_O) $(CLUSTER_RUNTIME_VIS_POLICY_O) $(CLUSTER_VIS_VERDICT_O) \
+		$(CLUSTER_UNDO_AUTHORITY_O) $(CLUSTER_UNDO_GCS_O) $(CLUSTER_UNDO_RESID_O) \
+		$(CLUSTER_R4_RUNTIME_VIS_UBA_O) $(CLUSTER_VERSION_O) $(CLUSTER_UNIT_PORT_LIBS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -DUSE_CLUSTER_UNIT -ffunction-sections -fdata-sections $< \
+		$(CLUSTER_R4_RUNTIME_VIS_TEST_O) $(CLUSTER_R4_SCRATCH_RESOLVER_TEST_O) \
+		$(CLUSTER_XNODE_LEVER_O) $(CLUSTER_RUNTIME_VIS_POLICY_O) $(CLUSTER_VIS_VERDICT_O) \
+		$(CLUSTER_UNDO_AUTHORITY_O) $(CLUSTER_UNDO_GCS_O) $(CLUSTER_UNDO_RESID_O) \
+		$(CLUSTER_R4_RUNTIME_VIS_UBA_O) $(CLUSTER_VERSION_O) $(R4_RUNTIME_VIS_TEST_DEAD_STRIP) \
+		$(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PORT_LIBS) -o $@
+
+clean distclean maintainer-clean: clean-rtvis-g8
+.PHONY: clean-rtvis-g8
+clean-rtvis-g8:
+	rm -f test_cluster_rtvis_g8
 
 # Rebuild the isolated consumers when their clock fixture changes.
 test_cluster_btree_build_version test_cluster_btree_leaf_version test_cluster_btree_structure_version \

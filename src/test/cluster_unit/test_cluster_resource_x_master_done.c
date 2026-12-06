@@ -625,10 +625,50 @@ UT_TEST(test_master_done_extended_receipt_tail_cannot_hide_other_responsibility)
 	}
 }
 
+UT_TEST(test_master_done_v5_retains_original_data_carrier_until_publication)
+{
+#ifndef DISK_MASTER_DONE_RED
+	PublishFixture f;
+	ResourceXDecodedFrame done;
+	ClusterICEnvelope env = { 0 };
+	unsigned broadcasts;
+
+	if (!master_done_start(&f, &done))
+		return;
+	master_done_send(&f);
+	env.msg_type = RESOURCE_X_MSG_SETTLEMENT_OR_RELEASE;
+	env.source_node_id = done.common.logical_assertion.requester_node;
+	env.dest_node_id = cluster_node_id;
+	env.epoch = 17;
+	env.payload_length = RESOURCE_X_COMPLETE_V5_BYTES;
+	acquire_data_env = &env;
+	acquire_deferrals = 0;
+	memset(&acquire_carrier, 0, sizeof(acquire_carrier));
+	auth_slot_valid = false;
+	UT_ASSERT_EQ(gcs_block_resource_x_acquire_done_ingress(&env, &done, 61),
+				 RESOURCE_X_APPLY_BAD_STATE);
+	UT_ASSERT_EQ(acquire_deferrals, 1);
+	UT_ASSERT_EQ(acquire_carrier.connection_generation, 61);
+	UT_ASSERT_EQ(acquire_carrier.record_generation, 77);
+	UT_ASSERT_EQ(f.state->deferred_settlement.present, 0);
+	auth_slot_valid = true;
+	broadcasts = fake_cv_broadcast_count;
+	UT_ASSERT_EQ(gcs_block_resource_x_acquire_done_ingress(&env, &done, 61),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT(fake_cv_broadcast_count > broadcasts);
+	UT_ASSERT_EQ(acquire_deferrals, 1);
+	UT_ASSERT_EQ(gcs_block_resource_x_acquire_done_ingress(&env, &done, 61),
+				 RESOURCE_X_APPLY_DUPLICATE);
+	UT_ASSERT_EQ(acquire_deferrals, 1);
+	master_done_quiet(&f);
+	acquire_data_env = NULL;
+#endif
+}
+
 int
 main(void)
 {
-	UT_PLAN(27);
+	UT_PLAN(28);
 	UT_RUN(test_master_done_consumes_exact_c_after_real_grant_callback);
 	UT_RUN(test_master_done_duplicate_keeps_generation_and_current_provenance);
 	UT_RUN(test_master_done_before_callback_retained_and_drained_by_original_tick);
@@ -656,6 +696,7 @@ main(void)
 	UT_RUN(test_master_done_decoded_discriminators_cannot_alias_another_body);
 	UT_RUN(test_master_done_history_requires_monotonic_floor_and_authority);
 	UT_RUN(test_master_done_extended_receipt_tail_cannot_hide_other_responsibility);
+	UT_RUN(test_master_done_v5_retains_original_data_carrier_until_publication);
 	UT_DONE();
 	return ut_failed_count ? 1 : 0;
 }

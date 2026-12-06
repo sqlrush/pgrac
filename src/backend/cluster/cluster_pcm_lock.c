@@ -39467,25 +39467,47 @@ cluster_pcm_lock_resource_x_requester_join_exact(const ResourceXDecodedFrame *fr
 /* Sample outside entry_lock, in the original observed-slot domain. This
  * authenticates a material's producer; it does not validate native C or
  * turn an observation of a boot into a grant. */
+static ResourceXApplyResult
+pcm_resource_x_requester_acquire_peer_result(int32 node, uint64 boot, uint64 epoch, uint32 ingress)
+{
+	ClusterGcsPcmXAuthSample sample = { 0 };
+
+	if (node == cluster_node_id)
+		return ingress == 1 && boot != 0 && cluster_qvotec_get_self_incarnation() == boot
+				   ? RESOURCE_X_APPLY_APPLIED
+				   : RESOURCE_X_APPLY_STALE;
+
+	sample.connection_before_valid
+		= cluster_sf_peer_pcm_x_connection_generation(node, &sample.connection_generation_before);
+	sample.slot_before_valid = cluster_reconfig_get_observed_slot(node, &sample.session_before,
+																  &sample.slot_generation_before);
+	sample.observed_epoch_before = cluster_reconfig_get_observed_epoch(node);
+	sample.fresh_before = cluster_reconfig_get_observed_fresh_alive(node);
+	sample.slot_after_valid = cluster_reconfig_get_observed_slot(node, &sample.session_after,
+																 &sample.slot_generation_after);
+	sample.connection_after_valid
+		= cluster_sf_peer_pcm_x_connection_generation(node, &sample.connection_generation_after);
+	sample.observed_epoch_after = cluster_reconfig_get_observed_epoch(node);
+	sample.fresh_after = cluster_reconfig_get_observed_fresh_alive(node);
+
+	if (sample.slot_generation_before == UINT64_MAX || sample.slot_generation_after == UINT64_MAX
+		|| (sample.observed_epoch_before == sample.observed_epoch_after
+			&& sample.observed_epoch_before > epoch)
+		|| (sample.connection_before_valid && sample.connection_generation_before != ingress)
+		|| (sample.connection_after_valid && sample.connection_generation_after != ingress)
+		|| (sample.slot_before_valid && sample.session_before != boot)
+		|| (sample.slot_after_valid && sample.session_after != boot))
+		return RESOURCE_X_APPLY_STALE;
+	if (cluster_gcs_pcm_x_auth_sample_classify(&sample, epoch) != PCM_X_SESSION_AUTH_OK)
+		return RESOURCE_X_APPLY_REOBSERVE;
+	return RESOURCE_X_APPLY_APPLIED;
+}
+
 static bool
 pcm_resource_x_requester_acquire_peer(int32 node, uint64 boot, uint64 epoch, uint32 ingress)
 {
-	uint64 before, after, generation, after_generation;
-	uint32 connection_before, connection_after;
-
-	if (node == cluster_node_id)
-		return ingress == 1 && boot != 0 && cluster_qvotec_get_self_incarnation() == boot;
-	return cluster_sf_peer_pcm_x_connection_generation(node, &connection_before)
-		   && connection_before == ingress
-		   && cluster_reconfig_get_observed_slot(node, &before, &generation) && before == boot
-		   && generation != 0 && generation != UINT64_MAX
-		   && cluster_reconfig_get_observed_epoch(node) == epoch
-		   && cluster_reconfig_get_observed_fresh_alive(node)
-		   && cluster_reconfig_get_observed_slot(node, &after, &after_generation) && before == after
-		   && generation == after_generation
-		   && cluster_sf_peer_pcm_x_connection_generation(node, &connection_after)
-		   && connection_after == ingress && cluster_reconfig_get_observed_epoch(node) == epoch
-		   && cluster_reconfig_get_observed_fresh_alive(node);
+	return pcm_resource_x_requester_acquire_peer_result(node, boot, epoch, ingress)
+		   == RESOURCE_X_APPLY_APPLIED;
 }
 
 /* Collect exact A/I/all-H material in the original bounded join. The
@@ -39543,6 +39565,7 @@ pcm_resource_x_requester_acquire_join(const ResourceXDecodedFrame *frame, int32 
 	 * Authenticate each local observation in its own domain; canonical A below
 	 * still retains every original directional field byte-for-byte. */
 	if (a == NULL || a->master_node != master || a->episode.r4_generation != r4
+		|| cluster_epoch_get_current() != a->episode.cluster_epoch
 		|| cluster_qvotec_get_self_incarnation() != a->episode.requester_incarnation
 		|| (is_grant ? source != master : source != decoded.common.action_node)
 		|| (is_image
@@ -39552,9 +39575,13 @@ pcm_resource_x_requester_acquire_join(const ResourceXDecodedFrame *frame, int32 
 		return RESOURCE_X_APPLY_STALE;
 	boot = is_grant ? decoded.common.master_session_incarnation
 					: a->holders[source].boot_incarnation;
-	if (!pcm_resource_x_requester_acquire_peer(source, boot, a->episode.cluster_epoch,
-											   source_ingress))
-		return RESOURCE_X_APPLY_STALE;
+	{
+		ResourceXApplyResult peer_result = pcm_resource_x_requester_acquire_peer_result(
+			source, boot, a->episode.cluster_epoch, source_ingress);
+
+		if (peer_result != RESOURCE_X_APPLY_APPLIED)
+			return peer_result;
+	}
 	canonical = decoded;
 	canonical.common.sender_connection_generation = PGRAC_RESOURCE_X_RETAINED_SENDER_GENERATION;
 	canonical.common.semantic_crc32c = 0;
@@ -42665,12 +42692,15 @@ cluster_pcm_lock_resource_x_requester_acquire_read_consumed_exact(
 	if (a->master_node != master || decoded.common.action_node != master
 		|| a->episode.r4_generation != r4
 		|| cluster_qvotec_get_self_incarnation() != a->episode.requester_incarnation
-		|| cluster_epoch_get_current() != a->episode.cluster_epoch
-		|| !pcm_resource_x_requester_acquire_peer(master, decoded.common.master_session_incarnation,
-												  a->episode.cluster_epoch, ingress)
-		|| !pcm_resource_x_requester_acquire_peer(master, decoded.common.master_session_incarnation,
-												  a->episode.cluster_epoch, master_ingress))
+		|| cluster_epoch_get_current() != a->episode.cluster_epoch || ingress != master_ingress)
 		return RESOURCE_X_APPLY_STALE;
+	/* The ACK and the master share this receiver's exact HELLO. A slot
+	 * publication during the sample leaves the original DATA responsible.
+	 * No receipt or lock has been touched at this point. */
+	result = pcm_resource_x_requester_acquire_peer_result(
+		master, decoded.common.master_session_incarnation, a->episode.cluster_epoch, ingress);
+	if (result != RESOURCE_X_APPLY_APPLIED)
+		return result;
 	normalized = decoded;
 	normalized.common.sender_connection_generation = PGRAC_RESOURCE_X_RETAINED_SENDER_GENERATION;
 	normalized.common.semantic_crc32c = 0;

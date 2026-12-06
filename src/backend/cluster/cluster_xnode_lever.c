@@ -131,22 +131,234 @@ cluster_xnode_lever_shmem_register(void)
 
 /* ---------------- wave-c terminal-outcome memo ---------------- */
 
-/* Direct-mapped, power of two; ~14kB of backend-local static storage. */
-#define CLUSTER_VIS_MEMO_SLOTS 256
+/* Direct-mapped exact-key memo (backend-local static storage, O(1) gen reset). */
+#define CLUSTER_VIS_MEMO_SLOTS 4096
+
+/* 4-way set-associative by-xid terminal memo (8192 * 4 = 32768 entries,
+ * backend-local static BSS, zero shmem, O(1) generation retirement). */
+#define CLUSTER_VIS_XID_MEMO_SETS 8192
+#define CLUSTER_VIS_XID_MEMO_WAYS 4
+
+/* Backend-local open-addressed distinct remote (origin, xid) tracker for
+ * per-scan/per-xact remote visibility accounting (65536 * 8B = 512 KiB BSS). */
+#define CLUSTER_RTVIS_XID_SEEN_SLOTS 65536
+#define CLUSTER_RTVIS_XID_SEEN_MAX_LOAD 58982
+#define CLUSTER_RTVIS_XID_SEEN_MAX_PROBES 64
 
 typedef struct ClusterVisMemoEntry {
 	ClusterTTStatusKey key;
+	uint32 gen;				 /* installing domain generation */
 	LocalTransactionId lxid; /* installing top-level transaction */
 	uint8 status;			 /* COMMITTED or ABORTED only */
 	SCN commit_scn;
 } ClusterVisMemoEntry;
 
+typedef struct ClusterVisXidMemoEntry {
+	uint32 gen;
+	uint32 cluster_epoch;
+	TransactionId local_xid;
+	uint16 origin_node_id;
+	uint8 status; /* COMMITTED or ABORTED only */
+	uint8 _pad;
+	SCN commit_scn;
+} ClusterVisXidMemoEntry;
+
+typedef struct ClusterRtvisXidSeenEntry {
+	TransactionId xid;
+	uint16 origin_node_id;
+	uint16 gen;
+} ClusterRtvisXidSeenEntry;
+
 static ClusterVisMemoEntry cluster_vis_memo[CLUSTER_VIS_MEMO_SLOTS];
+static ClusterVisXidMemoEntry cluster_vis_xid_memo[CLUSTER_VIS_XID_MEMO_SETS]
+												  [CLUSTER_VIS_XID_MEMO_WAYS];
+static uint32 cluster_vis_memo_gen;
+static uint32 cluster_vis_xid_memo_rr;
 static LocalTransactionId cluster_vis_memo_lxid;
 static uint64 cluster_vis_memo_epoch;
 
+static ClusterRtvisScanStats rtvis_scan_stats;
+static LocalTransactionId rtvis_scan_stats_lxid;
+static uint64 rtvis_scan_stats_epoch;
+static bool rtvis_scan_stats_domain_init;
+static ClusterRtvisXidSeenEntry rtvis_xid_seen[CLUSTER_RTVIS_XID_SEEN_SLOTS];
+static uint16 rtvis_xid_seen_gen;
+static bool rtvis_xid_seen_dirty;
+static uint64 rtvis_xid_seen_write_count;
+
+static inline uint32
+vis_memo_mix32(uint32 h)
+{
+	h ^= h >> 16;
+	h *= 0x7FEB352Du;
+	h ^= h >> 15;
+	h *= 0x846CA68Bu;
+	h ^= h >> 16;
+	return h;
+}
+
+static inline void
+rtvis_scan_stats_reset_internal(LocalTransactionId lxid, uint64 epoch)
+{
+	memset(&rtvis_scan_stats, 0, sizeof(rtvis_scan_stats));
+	rtvis_scan_stats_lxid = lxid;
+	rtvis_scan_stats_epoch = epoch;
+	rtvis_scan_stats_domain_init = true;
+	/* Only advance/clear the 512 KiB distinct-xid table if trace previously wrote it,
+	 * keeping it completely untouched (zero RSS faulted) when trace is off. */
+	if (rtvis_xid_seen_dirty) {
+		rtvis_xid_seen_dirty = false;
+		rtvis_xid_seen_gen++;
+		if (rtvis_xid_seen_gen == 0) {
+			memset(rtvis_xid_seen, 0, sizeof(rtvis_xid_seen));
+			rtvis_xid_seen_write_count++;
+			rtvis_xid_seen_gen = 1;
+		}
+	}
+}
+
+static inline void
+rtvis_scan_stats_sync_domain(void)
+{
+	LocalTransactionId lxid = MyProc != NULL ? MyProc->lxid : InvalidLocalTransactionId;
+	uint64 epoch = cluster_epoch_get_current();
+
+	if (!rtvis_scan_stats_domain_init || rtvis_scan_stats_lxid != lxid
+		|| rtvis_scan_stats_epoch != epoch)
+		rtvis_scan_stats_reset_internal(lxid, epoch);
+}
+
+static inline void
+rtvis_xid_seen_record(uint16 origin_node_id, TransactionId xid)
+{
+	uint32 slot;
+	uint32 probe;
+
+	if (likely(!cluster_trace_tx_identity))
+		return;
+	if (origin_node_id >= CLUSTER_MAX_NODES || !TransactionIdIsNormal(xid))
+		return;
+	if (rtvis_xid_seen_gen == 0)
+		rtvis_xid_seen_gen = 1;
+	if (rtvis_scan_stats.distinct_remote_xids >= CLUSTER_RTVIS_XID_SEEN_MAX_LOAD) {
+		rtvis_scan_stats.distinct_xid_overflow++;
+		return;
+	}
+
+	slot = vis_memo_mix32(((uint32)origin_node_id << 20) ^ (uint32)xid)
+		   & (CLUSTER_RTVIS_XID_SEEN_SLOTS - 1);
+	for (probe = 0; probe < CLUSTER_RTVIS_XID_SEEN_MAX_PROBES; probe++) {
+		ClusterRtvisXidSeenEntry *e
+			= &rtvis_xid_seen[(slot + probe) & (CLUSTER_RTVIS_XID_SEEN_SLOTS - 1)];
+
+		if (e->gen != rtvis_xid_seen_gen) {
+			e->gen = rtvis_xid_seen_gen;
+			e->origin_node_id = origin_node_id;
+			e->xid = xid;
+			rtvis_xid_seen_dirty = true;
+			rtvis_xid_seen_write_count++;
+			rtvis_scan_stats.distinct_remote_xids++;
+			return;
+		}
+		if (e->origin_node_id == origin_node_id && e->xid == xid)
+			return;
+	}
+	rtvis_scan_stats.distinct_xid_overflow++;
+}
+
+void
+cluster_rtvis_scan_stats_note_rpc1_sent(uint16 origin_node_id, TransactionId xid)
+{
+	rtvis_scan_stats_sync_domain();
+	rtvis_scan_stats.rpc1_sent++;
+	rtvis_xid_seen_record(origin_node_id, xid);
+}
+
+void
+cluster_rtvis_scan_stats_note_rpc1_skipped(uint16 origin_node_id, TransactionId xid)
+{
+	rtvis_scan_stats_sync_domain();
+	rtvis_scan_stats.rpc1_skipped++;
+	rtvis_xid_seen_record(origin_node_id, xid);
+}
+
+void
+cluster_rtvis_scan_stats_note_rpc2_sent(uint16 origin_node_id, TransactionId xid)
+{
+	rtvis_scan_stats_sync_domain();
+	rtvis_scan_stats.rpc2_sent++;
+	rtvis_xid_seen_record(origin_node_id, xid);
+}
+
+void
+cluster_rtvis_scan_stats_note_rpc2_outcome(bool resolved, bool in_progress, bool committed,
+										   bool is_bound)
+{
+	rtvis_scan_stats_sync_domain();
+	if (!resolved)
+		rtvis_scan_stats.rpc2_failclosed++;
+	else if (in_progress)
+		rtvis_scan_stats.rpc2_in_progress++;
+	else if (committed && is_bound)
+		rtvis_scan_stats.rpc2_below_horizon++;
+	else
+		rtvis_scan_stats.rpc2_exact_terminal++;
+}
+
+void
+cluster_rtvis_scan_stats_snapshot(ClusterRtvisScanStats *out)
+{
+	if (out == NULL)
+		return;
+	rtvis_scan_stats_sync_domain();
+	*out = rtvis_scan_stats;
+}
+
+bool
+cluster_rtvis_scan_stats_snapshot_and_reset(ClusterRtvisScanStats *out, uint32 *lxid_out,
+											uint64 *epoch_out)
+{
+	bool had_activity;
+
+	if (!rtvis_scan_stats_domain_init) {
+		if (out != NULL)
+			memset(out, 0, sizeof(*out));
+		if (lxid_out != NULL)
+			*lxid_out = (uint32)InvalidLocalTransactionId;
+		if (epoch_out != NULL)
+			*epoch_out = 0;
+		return false;
+	}
+	had_activity
+		= (rtvis_scan_stats.rpc1_sent + rtvis_scan_stats.rpc1_skipped + rtvis_scan_stats.rpc2_sent
+		   + rtvis_scan_stats.memo_hits + rtvis_scan_stats.memo_installs)
+		  > 0;
+	if (out != NULL)
+		*out = rtvis_scan_stats;
+	if (lxid_out != NULL)
+		*lxid_out = (uint32)rtvis_scan_stats_lxid;
+	if (epoch_out != NULL)
+		*epoch_out = rtvis_scan_stats_epoch;
+	rtvis_scan_stats_reset_internal(MyProc != NULL ? MyProc->lxid : InvalidLocalTransactionId,
+									cluster_epoch_get_current());
+	return had_activity;
+}
+
+void
+cluster_rtvis_scan_stats_reset(void)
+{
+	rtvis_scan_stats_reset_internal(MyProc != NULL ? MyProc->lxid : InvalidLocalTransactionId,
+									cluster_epoch_get_current());
+}
+
+uint64
+cluster_rtvis_xid_seen_table_writes(void)
+{
+	return rtvis_xid_seen_write_count;
+}
+
 static inline bool
-vis_memo_active(const ClusterTTStatusKey *key)
+vis_memo_domain_active(uint64 *epoch_out)
 {
 	uint64 epoch;
 
@@ -157,16 +369,34 @@ vis_memo_active(const ClusterTTStatusKey *key)
 	epoch = cluster_epoch_get_current();
 	/* Retire the whole observed identity domain, so restoring a prior numeric
 	 * lxid or epoch cannot resurrect an earlier transaction's facts. */
-	if (cluster_vis_memo_lxid != MyProc->lxid || cluster_vis_memo_epoch != epoch) {
-		memset(cluster_vis_memo, 0, sizeof(cluster_vis_memo));
+	if (cluster_vis_memo_lxid != MyProc->lxid || cluster_vis_memo_epoch != epoch
+		|| cluster_vis_memo_gen == 0) {
+		cluster_vis_memo_gen++;
+		if (cluster_vis_memo_gen == 0) {
+			memset(cluster_vis_memo, 0, sizeof(cluster_vis_memo));
+			memset(cluster_vis_xid_memo, 0, sizeof(cluster_vis_xid_memo));
+			cluster_vis_memo_gen = 1;
+		}
 		cluster_vis_memo_lxid = MyProc->lxid;
 		cluster_vis_memo_epoch = epoch;
 	}
+	if (epoch == 0 || epoch > UINT32_MAX)
+		return false;
+	*epoch_out = epoch;
+	return true;
+}
+
+static inline bool
+vis_memo_active(const ClusterTTStatusKey *key)
+{
+	uint64 epoch = 0;
+
+	if (!vis_memo_domain_active(&epoch))
+		return false;
 	/* Legacy/incomplete identities still use the authoritative resolver. */
-	return key != NULL && epoch != 0 && epoch <= UINT32_MAX && key->cluster_epoch == epoch
-		   && key->origin_node_id < CLUSTER_MAX_NODES && key->undo_segment_id != 0
-		   && key->tt_slot_id != 0 && TransactionIdIsNormal(key->local_xid) && key->_reserved == 0
-		   && key->_reserved2 == 0;
+	return key != NULL && key->cluster_epoch == epoch && key->origin_node_id < CLUSTER_MAX_NODES
+		   && key->undo_segment_id != 0 && key->tt_slot_id != 0
+		   && TransactionIdIsNormal(key->local_xid) && key->_reserved == 0 && key->_reserved2 == 0;
 }
 
 static inline uint32
@@ -178,7 +408,17 @@ vis_memo_slot(const ClusterTTStatusKey *key)
 	h ^= key->tt_slot_id;
 	h ^= key->cluster_epoch * 0x9E3779B9u;
 	h ^= (uint32)key->local_xid * 0x85EBCA6Bu;
-	return (h ^ (h >> 16)) & (CLUSTER_VIS_MEMO_SLOTS - 1);
+	return vis_memo_mix32(h) & (CLUSTER_VIS_MEMO_SLOTS - 1);
+}
+
+static inline uint32
+vis_memo_xid_set(uint16 origin_node_id, uint32 cluster_epoch, TransactionId local_xid)
+{
+	uint32 h;
+
+	h = ((uint32)origin_node_id << 16) ^ (cluster_epoch * 0x9E3779B9u);
+	h ^= (uint32)local_xid * 0x85EBCA6Bu;
+	return vis_memo_mix32(h) & (CLUSTER_VIS_XID_MEMO_SETS - 1);
 }
 
 static inline bool
@@ -198,7 +438,7 @@ cluster_vis_memo_probe(const ClusterTTStatusKey *key, uint8 *status_out, SCN *sc
 		return false;
 
 	e = &cluster_vis_memo[vis_memo_slot(key)];
-	if (e->lxid != MyProc->lxid)
+	if (e->gen != cluster_vis_memo_gen || e->lxid != MyProc->lxid)
 		return false; /* stale transaction's entry: never replayed */
 	if (memcmp(&e->key, key, sizeof(ClusterTTStatusKey)) != 0)
 		return false;
@@ -208,6 +448,10 @@ cluster_vis_memo_probe(const ClusterTTStatusKey *key, uint8 *status_out, SCN *sc
 	*scn_out = e->commit_scn;
 	if (ClusterXnodeLeverCtl != NULL)
 		pg_atomic_fetch_add_u64(&ClusterXnodeLeverCtl->c_memo_hit_count, 1);
+	rtvis_scan_stats_sync_domain();
+	rtvis_scan_stats.memo_hits++;
+	rtvis_scan_stats.exact_memo_hits++;
+	rtvis_xid_seen_record(key->origin_node_id, key->local_xid);
 	return true;
 }
 
@@ -223,11 +467,98 @@ cluster_vis_memo_install(const ClusterTTStatusKey *key, uint8 status, SCN commit
 
 	e = &cluster_vis_memo[vis_memo_slot(key)];
 	e->key = *key;
+	e->gen = cluster_vis_memo_gen;
 	e->lxid = MyProc->lxid;
 	e->status = status;
 	e->commit_scn = (status == CLUSTER_TT_STATUS_COMMITTED) ? commit_scn : InvalidScn;
 	if (ClusterXnodeLeverCtl != NULL)
 		pg_atomic_fetch_add_u64(&ClusterXnodeLeverCtl->c_memo_install_count, 1);
+	rtvis_scan_stats_sync_domain();
+	rtvis_scan_stats.memo_installs++;
+}
+
+bool
+cluster_vis_memo_probe_by_xid(uint16 origin_node_id, uint32 cluster_epoch, TransactionId local_xid,
+							  uint8 *status_out, SCN *scn_out)
+{
+	uint64 epoch = 0;
+	uint32 set_idx;
+	int way;
+
+	if (status_out == NULL || scn_out == NULL)
+		return false;
+	if (!vis_memo_domain_active(&epoch))
+		return false;
+	if (cluster_epoch != (uint32)epoch || origin_node_id >= CLUSTER_MAX_NODES
+		|| !TransactionIdIsNormal(local_xid))
+		return false;
+
+	set_idx = vis_memo_xid_set(origin_node_id, cluster_epoch, local_xid);
+	for (way = 0; way < CLUSTER_VIS_XID_MEMO_WAYS; way++) {
+		ClusterVisXidMemoEntry *e = &cluster_vis_xid_memo[set_idx][way];
+
+		if (e->gen != cluster_vis_memo_gen)
+			continue;
+		if (e->origin_node_id == origin_node_id && e->cluster_epoch == cluster_epoch
+			&& e->local_xid == local_xid) {
+			Assert(vis_memo_status_terminal(e->status, e->commit_scn));
+			*status_out = e->status;
+			*scn_out = e->commit_scn;
+			if (ClusterXnodeLeverCtl != NULL)
+				pg_atomic_fetch_add_u64(&ClusterXnodeLeverCtl->c_memo_hit_count, 1);
+			rtvis_scan_stats_sync_domain();
+			rtvis_scan_stats.memo_hits++;
+			rtvis_scan_stats.by_xid_memo_hits++;
+			rtvis_xid_seen_record(origin_node_id, local_xid);
+			return true;
+		}
+	}
+	return false;
+}
+
+void
+cluster_vis_memo_install_by_xid(uint16 origin_node_id, uint32 cluster_epoch,
+								TransactionId local_xid, uint8 status, SCN commit_scn)
+{
+	uint64 epoch = 0;
+	uint32 set_idx;
+	int way;
+	int target_way = -1;
+	ClusterVisXidMemoEntry *e;
+
+	if (!vis_memo_domain_active(&epoch))
+		return;
+	if (cluster_epoch != (uint32)epoch || origin_node_id >= CLUSTER_MAX_NODES
+		|| !TransactionIdIsNormal(local_xid))
+		return;
+	if (!vis_memo_status_terminal(status, commit_scn))
+		return; /* 8.A: only immutable exact terminal facts enter */
+
+	set_idx = vis_memo_xid_set(origin_node_id, cluster_epoch, local_xid);
+	for (way = 0; way < CLUSTER_VIS_XID_MEMO_WAYS; way++) {
+		e = &cluster_vis_xid_memo[set_idx][way];
+		if (e->gen == cluster_vis_memo_gen && e->origin_node_id == origin_node_id
+			&& e->cluster_epoch == cluster_epoch && e->local_xid == local_xid) {
+			target_way = way;
+			break;
+		}
+		if (e->gen != cluster_vis_memo_gen && target_way < 0)
+			target_way = way;
+	}
+	if (target_way < 0)
+		target_way = (int)((cluster_vis_xid_memo_rr++) & (CLUSTER_VIS_XID_MEMO_WAYS - 1));
+
+	e = &cluster_vis_xid_memo[set_idx][target_way];
+	e->gen = cluster_vis_memo_gen;
+	e->cluster_epoch = cluster_epoch;
+	e->local_xid = local_xid;
+	e->origin_node_id = origin_node_id;
+	e->status = status;
+	e->commit_scn = (status == CLUSTER_TT_STATUS_COMMITTED) ? commit_scn : InvalidScn;
+	if (ClusterXnodeLeverCtl != NULL)
+		pg_atomic_fetch_add_u64(&ClusterXnodeLeverCtl->c_memo_install_count, 1);
+	rtvis_scan_stats_sync_domain();
+	rtvis_scan_stats.memo_installs++;
 }
 
 /* ---------------- D0 measure hooks ---------------- */

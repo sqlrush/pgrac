@@ -480,6 +480,99 @@ UT_TEST(test_source_read_callback_before_ACK_keeps_logical_debt)
 	UT_ASSERT_EQ(request_entry()->resource_x_bootstrap_round.delivery_executor_purpose,
 				 RESOURCE_X_DELIVERY_ACQUIRE_READ_SETTLED);
 }
+
+/* A reverse master ACK must keep its original DATA carrier across a PCM
+ * heartbeat slot publication and wake an enrolled S-barrier waiter. */
+static void
+sr_publish_slot_generation(int32 node, unsigned read)
+{
+	UT_ASSERT_EQ(node, 0);
+	if (read == 2)
+		auth_slot_generation++;
+}
+
+extern int (*cluster_unit_wait_latch_hook)(Latch *, int, long, uint32);
+static ResourceXDecodedFrame *sr_waiting_ack;
+static ClusterICEnvelope *sr_waiting_env;
+
+static int
+sr_deliver_ack_to_waiter(Latch *latch, int events, long timeout, uint32 event)
+{
+	unsigned wakes = source_drain_latch_wakes;
+
+	UT_ASSERT_EQ(event, WAIT_EVENT_PCM_S_BARRIER);
+	UT_ASSERT_EQ(timeout, -1);
+	UT_ASSERT((events & WL_LATCH_SET) && !(events & WL_TIMEOUT));
+	UT_ASSERT(fake_cv_prepared_on == &request_entry()->wait_cv);
+	UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	cluster_unit_wait_latch_hook = NULL;
+	prior_test_blocked_latch = latch;
+	UT_ASSERT_EQ(settle_gcs(sr_waiting_ack, sr_waiting_env), RESOURCE_X_APPLY_APPLIED);
+	prior_test_blocked_latch = NULL;
+	UT_ASSERT(source_drain_latch_wakes > wakes && source_drain_woken_latch == latch);
+	return WL_LATCH_SET;
+}
+
+UT_TEST(test_source_read_reverse_ACK_keeps_original_DATA_across_PCM_slot_publication)
+{
+	EvidenceFixture f;
+	ResourceXIntentSlot staged;
+	ResourceXDecodedFrame ack;
+	ClusterICEnvelope env = { .msg_type = RESOURCE_X_MSG_SETTLEMENT_OR_RELEASE,
+							  .source_node_id = 0,
+							  .dest_node_id = 1,
+							  .epoch = 17,
+							  .payload_length = RESOURCE_X_SOURCE_COMPLETE_V11_BYTES };
+	const BufferTag *tag;
+	unsigned broadcasts;
+
+	if (!sr_start(&f, 2) || !sr_arm() || !sr_complete(true)) {
+		UT_ASSERT(false);
+		return;
+	}
+	ack = sr_frame();
+	ack.common.action_node = env.source_node_id;
+	ack.common.outcome = RESOURCE_X_OUTCOME_DUPLICATE;
+	ack.common.sender_connection_generation = 71;
+	UT_ASSERT(sr_wire(&ack));
+	if (!sr_stage(&staged))
+		return;
+	UT_ASSERT(cluster_pcm_lock_resource_x_outbound_transport_complete_exact(&staged, true,
+																			++fake_pcm_clock_us));
+	tag = &ack.common.logical_assertion.resource;
+	UT_ASSERT(cluster_pcm_lock_resource_x_requester_s_barrier_active_exact(tag));
+	settle_data_env = &env;
+	memset(&settle_data_fence, 0, sizeof(settle_data_fence));
+	settle_gap_sample = settle_samples = settle_deferrals = settle_latch_wakes = 0;
+	auth_slot_reads = 0;
+	auth_observation_hook = sr_publish_slot_generation;
+	UT_ASSERT_EQ(settle_gcs(&ack, &env), RESOURCE_X_APPLY_BAD_STATE);
+	auth_observation_hook = NULL;
+	UT_ASSERT_EQ(settle_deferrals, 1);
+	UT_ASSERT_EQ(settle_latch_wakes, 1);
+	UT_ASSERT(cluster_pcm_lock_resource_x_requester_s_barrier_active_exact(tag));
+
+	if (settle_deferrals == 1) {
+		broadcasts = fake_cv_broadcast_count;
+		sr_waiting_ack = &ack;
+		sr_waiting_env = &env;
+		cluster_unit_wait_latch_hook = sr_deliver_ack_to_waiter;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_wait_s_barrier(tag), RESOURCE_X_APPLY_APPLIED);
+		UT_ASSERT(cluster_unit_wait_latch_hook == NULL && !fake_cv_prepared);
+		cluster_unit_wait_latch_hook = NULL;
+		sr_waiting_ack = NULL;
+		sr_waiting_env = NULL;
+		UT_ASSERT(fake_cv_broadcast_count > broadcasts);
+		UT_ASSERT(!cluster_pcm_lock_resource_x_requester_s_barrier_active_exact(tag));
+		UT_ASSERT_EQ(settle_gcs(&ack, &env), RESOURCE_X_APPLY_DUPLICATE);
+		UT_ASSERT_EQ(settle_deferrals, 1);
+	}
+	/* A different stable boot is a different sender, even on the same HELLO. */
+	auth_peer_boot++;
+	UT_ASSERT_EQ(settle_gcs(&ack, &env), RESOURCE_X_APPLY_STALE);
+	UT_ASSERT_EQ(settle_deferrals, 1);
+	settle_data_env = NULL;
+}
 UT_TEST(test_source_read_failed_callback_after_ACK_does_not_reoffer)
 {
 	EvidenceFixture f;
@@ -986,7 +1079,7 @@ UT_TEST(test_displaced_S_X_disk_and_remote_use_one_original_E_through_T3_and_DON
 int
 main(void)
 {
-	UT_PLAN(21);
+	UT_PLAN(22);
 	UT_RUN(test_1510_waiter_with_wrong_original_session_cannot_park);
 	UT_RUN(test_1510_resident_writer_wakes_at_each_original_read_completion);
 	UT_RUN(test_1510_sent_notice_with_corrupt_original_payload_refuses_writer);
@@ -998,6 +1091,7 @@ main(void)
 	UT_RUN(test_handoff_observes_occupied_settlement_without_changing_it);
 	UT_RUN(test_source_read_ACK_then_callback_settles_exactly_once);
 	UT_RUN(test_source_read_callback_before_ACK_keeps_logical_debt);
+	UT_RUN(test_source_read_reverse_ACK_keeps_original_DATA_across_PCM_slot_publication);
 	UT_RUN(test_source_read_failed_callback_after_ACK_does_not_reoffer);
 	UT_RUN(test_source_read_NOT_ADMITTED_keeps_exact_original_offer);
 	UT_RUN(test_source_read_ACK_cannot_change_holder_or_I);

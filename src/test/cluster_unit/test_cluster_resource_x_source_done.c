@@ -431,10 +431,111 @@ UT_TEST(test_source_done_resume_rechecks_retained_receipt_before_waiting)
 	}
 }
 
+/* The requester sends this V11 DONE only once. A pre-PCM observation gap must
+ * keep the original DATA carrier until publication or proven drift. */
+UT_TEST(test_main283_original_done_reaches_master_after_publication)
+{
+	for (int leg = 0; leg < 7; leg++) {
+		PublishFixture f;
+		ResourceXDecodedFrame done, ack;
+		ClusterICEnvelope env = { 0 };
+		ClusterPcmResourceXDeferredSettlement settled;
+		uint32 ingress = 61;
+		unsigned wakes;
+
+		if (!source_done_start(1, RESOURCE_X_OUTCOME_OK, &f, &done, &ack))
+			return;
+		env.msg_type = RESOURCE_X_MSG_SETTLEMENT_OR_RELEASE;
+		env.source_node_id = done.common.logical_assertion.requester_node;
+		env.dest_node_id = cluster_node_id;
+		env.epoch = 17;
+		env.payload_length = done.payload_bytes;
+		acquire_data_env = &env;
+		acquire_deferrals = 0;
+		memset(&acquire_carrier, 0, sizeof(acquire_carrier));
+		wakes = source_drain_latch_wakes;
+		auth_slot_reads = 0;
+		if (leg == 1)
+			auth_observation_hook = acquire_torn_observation;
+		else
+			auth_slot_valid = false;
+		UT_ASSERT_EQ(gcs_block_resource_x_acquire_done_ingress(&env, &done, ingress),
+					 RESOURCE_X_APPLY_BAD_STATE);
+		UT_ASSERT_EQ(acquire_deferrals, 1);
+		UT_ASSERT_EQ(source_drain_latch_wakes, wakes + (leg == 1 ? 1 : 0));
+		UT_ASSERT_EQ(f.state->deferred_settlement.present, 0);
+		auth_observation_hook = NULL;
+		auth_slot_valid = true;
+		if (acquire_deferrals == 1) {
+			UT_ASSERT_EQ(acquire_carrier.connection_generation, ingress);
+			UT_ASSERT_EQ(acquire_carrier.record_generation, 77);
+			if (leg == 2)
+				auth_peer_boot++;
+			if (leg == 3)
+				acquire_carrier.freeze_generation++;
+			if (leg == 4)
+				acquire_carrier.record_generation--;
+			if (leg == 5)
+				bootstrap_ingress_generation = ingress = 62;
+			if (leg == 6)
+				ut_master_session++;
+			if (leg < 2) {
+				UT_ASSERT_EQ(gcs_block_resource_x_acquire_done_ingress(&env, &done, ingress),
+							 RESOURCE_X_APPLY_APPLIED);
+				UT_ASSERT_EQ(f.state->deferred_settlement.present, 4);
+				settled = f.state->deferred_settlement;
+				UT_ASSERT_EQ(gcs_block_resource_x_acquire_done_ingress(&env, &done, ingress),
+							 RESOURCE_X_APPLY_DUPLICATE);
+				UT_ASSERT(memcmp(&settled, &f.state->deferred_settlement, sizeof(settled)) == 0);
+			} else {
+				UT_ASSERT_EQ(gcs_block_resource_x_acquire_done_ingress(&env, &done, ingress),
+							 RESOURCE_X_APPLY_STALE);
+				UT_ASSERT_EQ(f.state->deferred_settlement.present, 0);
+			}
+			UT_ASSERT_EQ(acquire_deferrals, 1);
+		}
+		acquire_data_env = NULL;
+	}
+}
+
+UT_TEST(test_source_done_quiet_outcomes_retain_original_data_carrier)
+{
+	static const uint8 outcomes[2]
+		= { RESOURCE_X_OUTCOME_QUIET, RESOURCE_X_OUTCOME_QUIET_NO_IMAGE };
+
+	for (int i = 0; i < 2; i++) {
+		PublishFixture f;
+		ResourceXDecodedFrame done, ack;
+		ClusterICEnvelope env = { 0 };
+
+		if (!source_done_start(1, outcomes[i], &f, &done, &ack))
+			return;
+		env.msg_type = RESOURCE_X_MSG_SETTLEMENT_OR_RELEASE;
+		env.source_node_id = done.common.logical_assertion.requester_node;
+		env.dest_node_id = cluster_node_id;
+		env.epoch = 17;
+		env.payload_length = done.payload_bytes;
+		acquire_data_env = &env;
+		acquire_deferrals = 0;
+		memset(&acquire_carrier, 0, sizeof(acquire_carrier));
+		auth_slot_valid = false;
+		UT_ASSERT_EQ(gcs_block_resource_x_acquire_done_ingress(&env, &done, 61),
+					 RESOURCE_X_APPLY_BAD_STATE);
+		UT_ASSERT_EQ(acquire_deferrals, 1);
+		UT_ASSERT_EQ(f.state->deferred_settlement.present, 0);
+		auth_slot_valid = true;
+		UT_ASSERT_EQ(gcs_block_resource_x_acquire_done_ingress(&env, &done, 61),
+					 RESOURCE_X_APPLY_APPLIED);
+		UT_ASSERT_EQ(acquire_deferrals, 1);
+		UT_ASSERT_EQ(f.state->deferred_settlement.present, 4);
+		acquire_data_env = NULL;
+	}
+}
+
 int
 main(void)
 {
-	UT_PLAN(17);
+	UT_PLAN(19);
 	UT_RUN(test_source_done_retains_both_source_directory_modes);
 	UT_RUN(test_source_done_keeps_image_quiet_and_unarmed_quiet);
 	UT_RUN(test_source_done_duplicate_and_outer_rebind_keep_one_exact_receipt);
@@ -452,6 +553,8 @@ main(void)
 	UT_RUN(test_source_done_late_work_does_not_read_another_episode);
 	UT_RUN(test_source_done_pending_cannot_be_forgotten_or_consumed_as_legacy);
 	UT_RUN(test_source_done_resume_rechecks_retained_receipt_before_waiting);
+	UT_RUN(test_main283_original_done_reaches_master_after_publication);
+	UT_RUN(test_source_done_quiet_outcomes_retain_original_data_carrier);
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;
 }

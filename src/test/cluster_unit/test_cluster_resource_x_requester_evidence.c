@@ -396,11 +396,16 @@ UT_TEST(test_evidence_unknown_or_old_slot_observation_does_not_anchor_a)
 	for (int n = 0; n < 3; n++) {
 		EvidenceFixture f;
 		ResourceXRequesterJoinSnapshot out;
+		ResourceXDecodedFrame grant, image;
 		UT_ASSERT(evidence_begin(&f, 0));
 		auth_slot_valid = n != 0;
 		auth_epoch = n == 1 ? 18 : 17;
 		auth_fresh = n != 2;
-		UT_ASSERT_EQ(evidence_offer(&f.decision, &out), RESOURCE_X_APPLY_STALE);
+		UT_ASSERT_EQ(evidence_offer(&f.decision, &out),
+					 n == 1 ? RESOURCE_X_APPLY_STALE : RESOURCE_X_APPLY_REOBSERVE);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_requester_join_frames_exact(
+						 &f.request.common.logical_assertion, &grant, &image, &out),
+					 RESOURCE_X_APPLY_NOT_FOUND);
 	}
 }
 
@@ -591,7 +596,7 @@ UT_TEST(test_evidence_same_boot_with_a_changed_observation_revision_is_not_stabl
 	ResourceXDecodedFrame grant, image;
 	UT_ASSERT(evidence_begin(&f, 0));
 	auth_observation_hook = evidence_observation_aba;
-	UT_ASSERT_EQ(evidence_offer(&f.decision, &out), RESOURCE_X_APPLY_STALE);
+	UT_ASSERT_EQ(evidence_offer(&f.decision, &out), RESOURCE_X_APPLY_REOBSERVE);
 	auth_observation_hook = NULL;
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_requester_join_frames_exact(
 					 &f.request.common.logical_assertion, &grant, &image, &out),

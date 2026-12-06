@@ -2782,19 +2782,23 @@ cl_normal_stop_retire_pi(ClusterNormalStopModuleObservation *observation)
  * authority. This dynamic owner exists only after the real controller's
  * producer, PI and module cuts, and is cleared even on ERROR. Control
  * actors may run inside the publication; DATA is already sealed.
+ * Distinguish transient identity resampling (PENDING) from ownership or
+ * identity rejection (INVALID).
  * Author: SqlRush <sqlrush@gmail.com> */
-bool
-cluster_normal_stop_durable_close_owned(const ClusterPhase1FullStopPlan *plan)
+ClusterNormalStopPollResult
+cluster_normal_stop_durable_close_ownership(const ClusterPhase1FullStopPlan *plan)
 {
 	ClusterPhase1FullStopPlan verified;
+	ClusterNormalStopPollResult recheck;
 	bool valid;
 	uint32 peers;
 	if (!cluster_shared_config || !IsUnderPostmaster || !AmCheckpointerProcess() || plan == NULL
 		|| cl_durable_close_owner != plan || cl_state == NULL || cl_normal_stop == NULL
-		|| cluster_node_id < 0 || cluster_node_id >= CLUSTER_PHASE1_FULL_STOP_MEMBER_COUNT
-		|| cl_normal_stop_identity_recheck(true, plan, &verified, NULL)
-			   != CLUSTER_NORMAL_STOP_READY)
-		return false;
+		|| cluster_node_id < 0 || cluster_node_id >= CLUSTER_PHASE1_FULL_STOP_MEMBER_COUNT)
+		return CLUSTER_NORMAL_STOP_INVALID;
+	recheck = cl_normal_stop_identity_recheck(true, plan, &verified, NULL);
+	if (recheck != CLUSTER_NORMAL_STOP_READY)
+		return recheck;
 	peers = cl_normal_stop_member_mask() & ~(UINT32_C(1) << cluster_node_id);
 	LWLockAcquire(&cl_state->lock, LW_EXCLUSIVE);
 	valid = cl_normal_stop_release_state_locked(plan, cl_normal_stop_expected_services, false)
@@ -2802,7 +2806,13 @@ cluster_normal_stop_durable_close_owned(const ClusterPhase1FullStopPlan *plan)
 			&& cl_state->phase1_post_stopped_reply_sent[0] == peers
 			&& cl_state->phase1_post_stopped_reply_pending[0] == 0;
 	LWLockRelease(&cl_state->lock);
-	return valid;
+	return valid ? CLUSTER_NORMAL_STOP_READY : CLUSTER_NORMAL_STOP_INVALID;
+}
+
+bool
+cluster_normal_stop_durable_close_owned(const ClusterPhase1FullStopPlan *plan)
+{
+	return cluster_normal_stop_durable_close_ownership(plan) == CLUSTER_NORMAL_STOP_READY;
 }
 
 static ClusterNormalStopPollResult

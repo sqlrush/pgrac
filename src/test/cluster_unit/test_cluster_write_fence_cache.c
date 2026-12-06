@@ -131,9 +131,13 @@ SetLatch(Latch *latch)
 	(void)latch;
 }
 
+static unsigned test_lmon_marker_wakes;
+
 void
 cluster_lmon_marker_complete_wakeup(void)
-{}
+{
+	test_lmon_marker_wakes++;
+}
 
 bool
 cluster_qvotec_in_quorum(void)
@@ -853,15 +857,48 @@ UT_TEST(test_stop_rejects_self_fence_and_impossible_mailbox)
 	cluster_write_fence_authority_cache_mutation_end(seq);
 }
 
+UT_TEST(test_fence_lease_publish_wakes_lmon_on_transition_only)
+{
+	ClusterFenceMarker marker = cache_marker(31);
+
+	attach_cache();
+	attach_epoch();
+	marker.fence_epoch = cluster_epoch_get_current();
+	test_lmon_marker_wakes = 0;
+
+	/* First usable lease publication wakes LMON. */
+	cluster_write_fence_refresh_from_marker(&marker, 500);
+	UT_ASSERT(cluster_write_fence_allowed());
+	UT_ASSERT_EQ(test_lmon_marker_wakes, 1);
+
+	/* Steady-state identical renewal must not generate extra LMON wakeups. */
+	cluster_write_fence_refresh_from_marker(&marker, 900);
+	UT_ASSERT(cluster_write_fence_allowed());
+	UT_ASSERT_EQ(test_lmon_marker_wakes, 1);
+
+	/* A new fence event that goes through invalidate-then-publish wakes LMON. */
+	marker.fence_event_id++;
+	cluster_write_fence_refresh_from_marker(&marker, 1200);
+	UT_ASSERT(cluster_write_fence_allowed());
+	UT_ASSERT_EQ(test_lmon_marker_wakes, 2);
+
+	/* A self-fenced marker does not publish a live writer lease wakeup. */
+	marker.fence_event_id++;
+	marker.fenced_dead_bitmap[0] = 1;
+	cluster_write_fence_refresh_from_marker(&marker, 1500);
+	UT_ASSERT_EQ(test_lmon_marker_wakes, 2);
+}
+
 int
 main(void)
 {
 #ifdef USE_ASSERT_CHECKING
-	UT_PLAN(19);
+	UT_PLAN(20);
 #else
-	UT_PLAN(18);
+	UT_PLAN(19);
 #endif
 	UT_RUN(test_stop_requires_owning_lmon_and_region);
+	UT_RUN(test_fence_lease_publish_wakes_lmon_on_transition_only);
 	UT_RUN(test_cache_publish_revalidate_and_invalidate);
 #ifdef USE_ASSERT_CHECKING
 	UT_RUN(test_invalidate_waits_out_preexisting_publisher);

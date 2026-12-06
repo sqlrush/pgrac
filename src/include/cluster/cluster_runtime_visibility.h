@@ -494,4 +494,12 @@ extern bool cluster_runtime_visibility_try_resolve_remote(int origin_node, uint3
 														  SCN *out_commit_scn,
 														  bool *out_commit_scn_is_bound);
 
+#ifdef USE_CLUSTER_UNIT
+extern bool cluster_rtvis_test_force_coherent_sgrant_rpc1;
+extern bool cluster_rtvis_test_try_resolve_remote_internal(
+	int origin_node, uint32 undo_segment_id, uint32 expected_tt_slot_id, TransactionId raw_xid,
+	uint32 ref_epoch, SCN freshref_pair_scn, SCN read_scn, bool authoritative, bool *out_committed,
+	bool *out_in_progress, SCN *out_commit_scn, bool *out_commit_scn_is_bound);
+#endif
+
 #endif /* CLUSTER_RUNTIME_VISIBILITY_H */

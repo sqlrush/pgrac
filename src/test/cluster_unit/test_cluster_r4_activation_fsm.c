@@ -11982,7 +11982,10 @@ main(int argc, char **argv)
 		stop_open_ack_retry(argv[2], strcmp(argv[1], "--stop-open-ack-odd") == 0);
 		return ut_current_failed != 0;
 	}
-	UT_PLAN(407);
+	UT_PLAN(410);
+	UT_RUN(test_first_open_early_sample_ack_during_recovery_retains_and_completes);
+	UT_RUN(test_first_open_early_sample_ack_during_writer_wait_retains_and_completes);
+	UT_RUN(test_first_open_early_sample_ack_rejects_wrong_epoch_or_token);
 	UT_RUN(test_member_commit_gap_before_all_peer_receipts);
 	UT_RUN(test_member_commit_request_waits_for_real_predecessor_receipts);
 	UT_RUN(test_member_commit_request_rejects_old_or_changed_identity);

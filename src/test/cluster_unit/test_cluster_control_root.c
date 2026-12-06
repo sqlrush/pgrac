@@ -188,6 +188,10 @@ MemoryContextAlloc(MemoryContext context, Size size)
 	return palloc(size);
 }
 static bool test_close_owned;
+static unsigned test_close_ownership_calls;
+static unsigned test_close_ownership_fault_from;
+static unsigned test_close_ownership_fault_to;
+static ClusterNormalStopPollResult test_close_ownership_fault_result = CLUSTER_NORMAL_STOP_READY;
 static bool test_reserve_mode, test_reserve_provider, test_reserve_quorum;
 static ClusterStartupExitResult test_reserve_evidence;
 static ClusterFormationSnapshotV1 test_reserve_formation;
@@ -257,10 +261,23 @@ cluster_startup_exit_request(const ClusterStartupExitCut *cut, uint8 digest[32])
 	return test_reserve_evidence;
 }
 
+ClusterNormalStopPollResult
+cluster_normal_stop_durable_close_ownership(const ClusterPhase1FullStopPlan *plan)
+{
+	test_close_ownership_calls++;
+	if (!test_close_owned || plan == NULL)
+		return CLUSTER_NORMAL_STOP_INVALID;
+	if (test_close_ownership_fault_from != 0
+		&& test_close_ownership_calls >= test_close_ownership_fault_from
+		&& test_close_ownership_calls <= test_close_ownership_fault_to)
+		return test_close_ownership_fault_result;
+	return CLUSTER_NORMAL_STOP_READY;
+}
+
 bool
 cluster_normal_stop_durable_close_owned(const ClusterPhase1FullStopPlan *plan)
 {
-	return test_close_owned && plan != NULL;
+	return cluster_normal_stop_durable_close_ownership(plan) == CLUSTER_NORMAL_STOP_READY;
 }
 
 /* PGRAC: root-publisher tests inject formation/provider owners at their API
@@ -8533,6 +8550,10 @@ v2_close_fixture(uint8 before[66048], ClusterPhase1FullStopPlan *plan)
 	plan->own_wal_started_at = self.thread_claim_created_at;
 	plan->pre2_member_phase[0] = CLUSTER_CONTROL_ROOT_STOP_CHECKPOINT;
 	test_close_owned = true;
+	test_close_ownership_calls = 0;
+	test_close_ownership_fault_from = 0;
+	test_close_ownership_fault_to = 0;
+	test_close_ownership_fault_result = CLUSTER_NORMAL_STOP_READY;
 }
 
 static ClusterWalSourceRef
@@ -19766,6 +19787,112 @@ UT_TEST(test_v3_normal_close_cannot_discard_foreign_pending_initialization)
 	UT_ASSERT_EQ(test_actual_cf, NoLock);
 }
 
+UT_TEST(test_v3_normal_close_transient_ownership_pending_resamples_and_rejects_invalid)
+{
+	/* Sites 1..3 precede durable root publication: transient PENDING returns
+	 * ADMISSION_PENDING with primary untouched, then retries cleanly. */
+	for (unsigned site = 1; site <= 3; site++) {
+		uint8 before[66048];
+		ClusterPhase1FullStopPlan plan;
+		bool complete = true;
+		v2_close_fixture(before, &plan);
+		root_fixture_version3(before);
+		v2_write_roots(before);
+		test_close_ownership_calls = 0;
+		test_close_ownership_fault_from = site;
+		test_close_ownership_fault_to = site;
+		test_close_ownership_fault_result = CLUSTER_NORMAL_STOP_PENDING;
+		UT_ASSERT_EQ(cluster_control_root_v3_normal_stop_close(&plan, &complete),
+					 CLUSTER_CONTROL_ROOT_ADMISSION_PENDING);
+		UT_ASSERT(!complete);
+		UT_ASSERT_EQ(test_actual_cf, NoLock);
+		UT_ASSERT_EQ(test_walr_begin_calls, test_walr_end_calls);
+		v2_assert_primary_unchanged(before);
+		test_close_ownership_fault_from = test_close_ownership_fault_to = 0;
+		UT_ASSERT_EQ(cluster_control_root_v3_normal_stop_close(&plan, &complete),
+					 CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+		UT_ASSERT(complete);
+		UT_ASSERT_EQ(test_actual_cf, NoLock);
+		UT_ASSERT_EQ(test_walr_begin_calls, test_walr_end_calls);
+	}
+
+	/* Site 4 (post-publish before projection) finishes projection under CF-X
+	 * on transient PENDING; site 5 (post-cleanup) still enforces READY. */
+	{
+		uint8 before[66048];
+		ClusterPhase1FullStopPlan plan;
+		bool complete = false;
+		v2_close_fixture(before, &plan);
+		root_fixture_version3(before);
+		v2_write_roots(before);
+		test_close_ownership_calls = 0;
+		test_close_ownership_fault_from = 4;
+		test_close_ownership_fault_to = 4;
+		test_close_ownership_fault_result = CLUSTER_NORMAL_STOP_PENDING;
+		UT_ASSERT_EQ(cluster_control_root_v3_normal_stop_close(&plan, &complete),
+					 CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+		UT_ASSERT(complete);
+		UT_ASSERT_EQ(test_actual_cf, NoLock);
+		UT_ASSERT_EQ(test_walr_begin_calls, test_walr_end_calls);
+	}
+
+	/* Site 4 + site 5 both PENDING defer completion to ADMISSION_PENDING;
+	 * already-closed site 3 PENDING also resamples before returning OK. */
+	{
+		uint8 before[66048];
+		ClusterPhase1FullStopPlan plan;
+		bool complete = true;
+		v2_close_fixture(before, &plan);
+		root_fixture_version3(before);
+		v2_write_roots(before);
+		test_close_ownership_calls = 0;
+		test_close_ownership_fault_from = 4;
+		test_close_ownership_fault_to = 5;
+		test_close_ownership_fault_result = CLUSTER_NORMAL_STOP_PENDING;
+		UT_ASSERT_EQ(cluster_control_root_v3_normal_stop_close(&plan, &complete),
+					 CLUSTER_CONTROL_ROOT_ADMISSION_PENDING);
+		UT_ASSERT(!complete);
+		UT_ASSERT_EQ(test_actual_cf, NoLock);
+		UT_ASSERT_EQ(test_walr_begin_calls, test_walr_end_calls);
+		test_close_ownership_calls = 0;
+		test_close_ownership_fault_from = 3;
+		test_close_ownership_fault_to = 3;
+		test_close_ownership_fault_result = CLUSTER_NORMAL_STOP_PENDING;
+		UT_ASSERT_EQ(cluster_control_root_v3_normal_stop_close(&plan, &complete),
+					 CLUSTER_CONTROL_ROOT_ADMISSION_PENDING);
+		UT_ASSERT(!complete);
+		UT_ASSERT_EQ(test_actual_cf, NoLock);
+		test_close_ownership_fault_from = test_close_ownership_fault_to = 0;
+		UT_ASSERT_EQ(cluster_control_root_v3_normal_stop_close(&plan, &complete),
+					 CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+		UT_ASSERT(complete);
+		UT_ASSERT_EQ(test_actual_cf, NoLock);
+	}
+
+	/* Genuine INVALID rejection at every site remains fail-closed. */
+	for (unsigned site = 1; site <= 5; site++) {
+		uint8 before[66048];
+		ClusterPhase1FullStopPlan plan;
+		bool complete = true;
+		ClusterControlRootResult expected
+			= site == 1 ? CLUSTER_CONTROL_ROOT_INVALID_ARGUMENT : CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+		v2_close_fixture(before, &plan);
+		root_fixture_version3(before);
+		v2_write_roots(before);
+		test_close_ownership_calls = 0;
+		test_close_ownership_fault_from = site;
+		test_close_ownership_fault_to = site;
+		test_close_ownership_fault_result = CLUSTER_NORMAL_STOP_INVALID;
+		UT_ASSERT_EQ(cluster_control_root_v3_normal_stop_close(&plan, &complete), expected);
+		UT_ASSERT(!complete);
+		UT_ASSERT_EQ(test_actual_cf, NoLock);
+		UT_ASSERT_EQ(test_walr_begin_calls, test_walr_end_calls);
+		if (site <= 3)
+			v2_assert_primary_unchanged(before);
+	}
+	test_close_ownership_fault_from = test_close_ownership_fault_to = 0;
+}
+
 /* PGRAC: production config publisher, actual objects/root/thread inputs.
  * Only runtime authority/syscall timing and native-policy boundary are faked.
  * Author: SqlRush <sqlrush@gmail.com> */
@@ -22732,7 +22859,7 @@ main(int argc, char **argv)
 		UT_DONE();
 		return ut_failed_count ? 1 : 0;
 	}
-	UT_PLAN(448);
+	UT_PLAN(449);
 	UT_RUN(test_checkpoint_cf_refusal_cannot_hide_staging_discard_failure);
 	UT_RUN(test_clean_restart_without_provider_keeps_collective_exit_and_actual_install);
 	UT_RUN(test_clean_restart_without_provider_refuses_missing_exit_formation_and_fence);
@@ -22919,6 +23046,7 @@ main(int argc, char **argv)
 	UT_RUN(test_v3_publishers_do_not_fallback_or_weaken_physical_checks);
 	UT_RUN(test_v3_normal_close_sparse_pair_preserves_exact_roster);
 	UT_RUN(test_v3_normal_close_cannot_discard_foreign_pending_initialization);
+	UT_RUN(test_v3_normal_close_transient_ownership_pending_resamples_and_rejects_invalid);
 	UT_RUN(test_v3_runtime_retention_and_canonical_use_exact_new_root);
 	UT_RUN(test_v3_runtime_pending_is_not_stale_or_a_usable_view);
 	UT_RUN(test_shared_runtime_dispatches_only_startup_capable_root);

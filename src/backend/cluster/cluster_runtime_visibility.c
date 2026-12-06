@@ -46,6 +46,7 @@
 #include "access/subtrans.h"
 #include "access/transam.h"
 #include "access/twophase.h"
+#include "access/xact.h"
 #include "access/xlog.h"
 #include "cluster/cluster_cr.h"
 #include "cluster/cluster_cr_cache.h"
@@ -83,10 +84,13 @@
 #include "cluster/cluster_undo_verdict.h" /* verdict taxonomy + entry (D3-3/D3-4) */
 #include "cluster/cluster_undo_horizon.h" /* D5-8 read admission (spec-5.22e) */
 #include "cluster/cluster_xid_stripe.h"
+#include "cluster/cluster_xnode_lever.h" /* rtvis scan stats + terminal memo */
 #include "cluster/storage/cluster_undo_block0_current.h"
 #include "cluster/storage/cluster_undo_buf.h"
+#include "miscadmin.h" /* MyProcPid */
 #include "storage/ipc.h"
 #include "storage/lwlock.h"
+#include "storage/proc.h" /* MyProc */
 #include "storage/procarray.h"
 #include "utils/snapmgr.h"
 
@@ -96,6 +100,135 @@ cluster_runtime_visibility_direct_xid_status(TransactionId xid)
 	XLogRecPtr xid_lsn;
 
 	return TransactionIdGetStatus(xid, &xid_lsn);
+}
+
+/*
+ * D2 coherent S-grant wire does not yet carry authority_scn (it always sets
+ * auth.authority_scn = InvalidScn), so cluster_vis_live_authority_covers()
+ * unconditionally refuses the fetched block0 image.  Keep the S-grant code
+ * intact behind this predicate until the grant wire transports authority_scn.
+ */
+#ifdef USE_CLUSTER_UNIT
+bool cluster_rtvis_test_force_coherent_sgrant_rpc1 = false;
+#endif
+
+static inline bool
+rtvis_coherent_sgrant_carries_authority_scn(void)
+{
+#ifdef USE_CLUSTER_UNIT
+	return cluster_rtvis_test_force_coherent_sgrant_rpc1;
+#else
+	return false;
+#endif
+}
+
+static uint32 rtvis_rpc1_skip_trace_lxid;
+static uint32 rtvis_rpc1_skip_trace_count;
+static uint64 rtvis_progress_trace_last_total;
+
+static void
+rtvis_emit_scan_summary(const char *phase, uint32 lxid, uint64 epoch,
+						const ClusterRtvisScanStats *stats)
+{
+	elog(cluster_trace_tx_identity ? LOG : DEBUG1,
+		 "PGRAC rtvis scan summary: phase=%s node=%d pid=%d lxid=%u epoch=" UINT64_FORMAT
+		 " rpc1_sent=" UINT64_FORMAT " rpc1_skipped=" UINT64_FORMAT " rpc2_sent=" UINT64_FORMAT
+		 " rpc2_exact=" UINT64_FORMAT " rpc2_bound=" UINT64_FORMAT
+		 " rpc2_in_progress=" UINT64_FORMAT " rpc2_failclosed=" UINT64_FORMAT
+		 " memo_hits=" UINT64_FORMAT " exact_memo_hits=" UINT64_FORMAT
+		 " by_xid_memo_hits=" UINT64_FORMAT " memo_installs=" UINT64_FORMAT
+		 " distinct_remote_xids=" UINT64_FORMAT " distinct_overflow=" UINT64_FORMAT,
+		 phase, cluster_node_id, MyProcPid, lxid, epoch, stats->rpc1_sent, stats->rpc1_skipped,
+		 stats->rpc2_sent, stats->rpc2_exact_terminal, stats->rpc2_below_horizon,
+		 stats->rpc2_in_progress, stats->rpc2_failclosed, stats->memo_hits, stats->exact_memo_hits,
+		 stats->by_xid_memo_hits, stats->memo_installs, stats->distinct_remote_xids,
+		 stats->distinct_xid_overflow);
+}
+
+#ifndef USE_CLUSTER_UNIT
+static bool rtvis_scan_stats_xact_cb_registered = false;
+
+static void
+rtvis_scan_stats_xact_callback(XactEvent event, void *arg pg_attribute_unused())
+{
+	ClusterRtvisScanStats stats;
+	uint32 lxid = 0;
+	uint64 epoch = 0;
+	const char *phase;
+
+	switch (event) {
+	case XACT_EVENT_COMMIT:
+	case XACT_EVENT_PARALLEL_COMMIT:
+		phase = "commit";
+		break;
+	case XACT_EVENT_ABORT:
+	case XACT_EVENT_PARALLEL_ABORT:
+		phase = "abort";
+		break;
+	default:
+		return;
+	}
+
+	rtvis_progress_trace_last_total = 0;
+	if (cluster_rtvis_scan_stats_snapshot_and_reset(&stats, &lxid, &epoch))
+		rtvis_emit_scan_summary(phase, lxid, epoch, &stats);
+}
+
+static inline void
+rtvis_scan_stats_ensure_xact_hook(void)
+{
+	if (unlikely(!rtvis_scan_stats_xact_cb_registered)) {
+		RegisterXactCallback(rtvis_scan_stats_xact_callback, NULL);
+		rtvis_scan_stats_xact_cb_registered = true;
+	}
+}
+#else
+static inline void
+rtvis_scan_stats_ensure_xact_hook(void)
+{}
+#endif
+
+static inline void
+rtvis_maybe_trace_rpc1_skip(int origin_node, TransactionId raw_xid, uint32 undo_segment_id,
+							uint32 expected_tt_slot_id)
+{
+	uint32 lxid;
+
+	if (likely(!cluster_trace_tx_identity))
+		return;
+	lxid = MyProc != NULL ? (uint32)MyProc->lxid : (uint32)InvalidLocalTransactionId;
+	if (rtvis_rpc1_skip_trace_lxid != lxid) {
+		rtvis_rpc1_skip_trace_lxid = lxid;
+		rtvis_rpc1_skip_trace_count = 0;
+	}
+	if (rtvis_rpc1_skip_trace_count < 16) {
+		rtvis_rpc1_skip_trace_count++;
+		elog(LOG,
+			 "PGRAC rtvis rpc1 decision: node=%d pid=%d origin=%d xid=%u seg=%u slot=%u "
+			 "action=skip reason=coherent_sgrant_authority_scn_invalid coherence=%d peer_mode=%d",
+			 cluster_node_id, MyProcPid, origin_node, raw_xid, undo_segment_id, expected_tt_slot_id,
+			 (int)cluster_undo_gcs_coherence, (int)cluster_peer_mode_enabled());
+	}
+}
+
+static inline void
+rtvis_maybe_trace_progress(void)
+{
+	ClusterRtvisScanStats stats;
+	uint64 total;
+
+	if (likely(!cluster_trace_tx_identity))
+		return;
+	cluster_rtvis_scan_stats_snapshot(&stats);
+	total = stats.rpc1_sent + stats.rpc1_skipped + stats.rpc2_sent;
+	if (total < rtvis_progress_trace_last_total)
+		rtvis_progress_trace_last_total = 0;
+	if (total - rtvis_progress_trace_last_total >= 4096) {
+		rtvis_progress_trace_last_total = total;
+		rtvis_emit_scan_summary(
+			"progress", MyProc != NULL ? (uint32)MyProc->lxid : (uint32)InvalidLocalTransactionId,
+			cluster_epoch_get_current(), &stats);
+	}
 }
 
 void
@@ -3318,28 +3451,40 @@ rtvis_try_resolve_remote_internal(int origin_node, uint32 undo_segment_id,
 	 * the slot wrap, so the proof fails NONE -> fail-closed).
 	 */
 	if (cluster_undo_gcs_coherence && cluster_peer_mode_enabled()) {
-		ClusterResId rid;
-		ClusterUndoGrantResult res;
-		uint32 gen = 0; /* Amendment-1: rid.field3 == gen, self-consistent */
+		if (rtvis_coherent_sgrant_carries_authority_scn()) {
+			ClusterResId rid;
+			ClusterUndoGrantResult res;
+			uint32 gen = 0; /* Amendment-1: rid.field3 == gen, self-consistent */
 
-		cluster_undo_resid_encode((int32)origin_node, undo_segment_id, 0 /* block0 */, gen, &rid);
-		if (cluster_undo_block_acquire_shared(&rid, gen, page.data, &res)) {
-			/* Reconstruct the co-sampled authority the SCN-covers gate below
-			 * needs (D2 kept only the triple, not the struct).  The D2 grant
-			 * wire predates the spec-7.1a authority_scn co-sample, so the
-			 * clock rides as InvalidScn -- the covers gate then refuses
-			 * conservatively and this leg falls to the verdict leg (fail-
-			 * closed; the coherent fast leg re-arms once the grant wire
-			 * carries the clock, merge-window follow-up). */
-			auth.origin_epoch = res.origin_epoch;
-			auth.live_hwm_lsn = res.live_hwm_lsn;
-			auth.tt_generation = res.tt_generation;
-			auth.authority_scn = InvalidScn;
-			got_block = true;
+			rtvis_scan_stats_ensure_xact_hook();
+			cluster_rtvis_scan_stats_note_rpc1_sent((uint16)origin_node, raw_xid);
+			cluster_undo_resid_encode((int32)origin_node, undo_segment_id, 0 /* block0 */, gen,
+									  &rid);
+			if (cluster_undo_block_acquire_shared(&rid, gen, page.data, &res)) {
+				/* Reconstruct the co-sampled authority the SCN-covers gate below
+				 * needs (D2 kept only the triple, not the struct).  The D2 grant
+				 * wire predates the spec-7.1a authority_scn co-sample, so the
+				 * clock rides as InvalidScn -- the covers gate then refuses
+				 * conservatively and this leg falls to the verdict leg (fail-
+				 * closed; the coherent fast leg re-arms once the grant wire
+				 * carries the clock, merge-window follow-up). */
+				auth.origin_epoch = res.origin_epoch;
+				auth.live_hwm_lsn = res.live_hwm_lsn;
+				auth.tt_generation = res.tt_generation;
+				auth.authority_scn = InvalidScn;
+				got_block = true;
+			}
+		} else {
+			rtvis_scan_stats_ensure_xact_hook();
+			cluster_rtvis_scan_stats_note_rpc1_skipped((uint16)origin_node, raw_xid);
+			rtvis_maybe_trace_rpc1_skip(origin_node, raw_xid, undo_segment_id, expected_tt_slot_id);
 		}
-	} else
+	} else {
+		rtvis_scan_stats_ensure_xact_hook();
+		cluster_rtvis_scan_stats_note_rpc1_sent((uint16)origin_node, raw_xid);
 		got_block = cluster_undo_block_fetch_for_visibility(
 			origin_node, uba_encode(undo_segment_id, 0, 0, 0), page.data, &auth);
+	}
 
 	if (got_block) {
 		/* Lamport-observe the co-sampled clock BEFORE the gate can refuse
@@ -3383,18 +3528,33 @@ rtvis_try_resolve_remote_internal(int origin_node, uint32 undo_segment_id,
 	 * fetch/covers miss proves nothing either — ask the origin for the
 	 * complete own-TT verdict instead of failing closed outright.
 	 */
-	if (rtvis_try_origin_verdict(origin_node, undo_segment_id, raw_xid, expected_tt_slot_id,
-								 ref_epoch, freshref_pair_scn, demand_scn, read_scn, authoritative,
-								 out_committed, out_in_progress, out_commit_scn,
-								 out_commit_scn_is_bound)) {
-		if (*out_in_progress) {
-			/* Non-terminal positive proof: do not fold it into either of the
-			 * terminal committed/aborted census buckets. */
-		} else if (*out_committed)
-			cluster_rtvis_resolve_note_committed();
-		else
-			cluster_rtvis_resolve_note_aborted();
-		return true;
+	{
+		bool serve_blocked
+			= cluster_undo_gcs_coherence && cluster_peer_mode_enabled()
+			  && !cluster_undo_serve_allowed(
+				  cluster_cssd_peer_may_serve(cluster_cssd_get_peer_state(origin_node)),
+				  cluster_grd_recovery_in_progress());
+		bool resolved;
+
+		if (!serve_blocked)
+			cluster_rtvis_scan_stats_note_rpc2_sent((uint16)origin_node, raw_xid);
+		resolved = rtvis_try_origin_verdict(
+			origin_node, undo_segment_id, raw_xid, expected_tt_slot_id, ref_epoch,
+			freshref_pair_scn, demand_scn, read_scn, authoritative, out_committed, out_in_progress,
+			out_commit_scn, out_commit_scn_is_bound);
+		cluster_rtvis_scan_stats_note_rpc2_outcome(resolved, *out_in_progress, *out_committed,
+												   *out_commit_scn_is_bound);
+		rtvis_maybe_trace_progress();
+		if (resolved) {
+			if (*out_in_progress) {
+				/* Non-terminal positive proof: do not fold it into either of the
+				 * terminal committed/aborted census buckets. */
+			} else if (*out_committed)
+				cluster_rtvis_resolve_note_committed();
+			else
+				cluster_rtvis_resolve_note_aborted();
+			return true;
+		}
 	}
 	cluster_rtvis_resolve_note_failclosed();
 	return false;
@@ -3951,5 +4111,21 @@ cluster_undo_verdict_resolve_freshref_c1b_pair(int origin_node, uint32 undo_segm
 												 expected_tt_slot_id, read_scn, true, ref_xid,
 												 ref_epoch, cached_commit_scn);
 }
+
+#ifdef USE_CLUSTER_UNIT
+bool
+cluster_rtvis_test_try_resolve_remote_internal(int origin_node, uint32 undo_segment_id,
+											   uint32 expected_tt_slot_id, TransactionId raw_xid,
+											   uint32 ref_epoch, SCN freshref_pair_scn,
+											   SCN read_scn, bool authoritative,
+											   bool *out_committed, bool *out_in_progress,
+											   SCN *out_commit_scn, bool *out_commit_scn_is_bound)
+{
+	return rtvis_try_resolve_remote_internal(origin_node, undo_segment_id, expected_tt_slot_id,
+											 raw_xid, ref_epoch, freshref_pair_scn, read_scn,
+											 authoritative, out_committed, out_in_progress,
+											 out_commit_scn, out_commit_scn_is_bound);
+}
+#endif
 
 #endif /* USE_PGRAC_CLUSTER */

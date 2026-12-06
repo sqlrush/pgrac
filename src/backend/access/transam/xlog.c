@@ -286,6 +286,7 @@
 #include "cluster/cluster_recovery_anchor.h" /* PGRAC: spec-5.6a per-node recovery anchor */
 #include "cluster/cluster_write_fence.h" /* PGRAC: RF-ROOT P6 checkpoint fence deferral */
 #include "cluster/cluster_lms.h" /* PGRAC: spec-5.6 GES-ready boundary for CF X */
+#include "cluster/cluster_lmon.h"		   /* PGRAC: wake LMON when recovery completes */
 #include "cluster/cluster_recovery_duty.h" /* PGRAC: RF-ROOT P7 G1a canonical checkpoint advance */
 #include "cluster/cluster_epoch.h"
 #include "cluster/cluster_reconfig.h"
@@ -7952,6 +7953,11 @@ StartupXLOG(void)
 #endif
 
 	LWLockRelease(ControlFileLock);
+
+#ifdef USE_PGRAC_CLUSTER
+	if (cluster_shared_config)
+		cluster_lmon_marker_complete_wakeup();
+#endif
 
 #ifdef USE_PGRAC_CLUSTER
 

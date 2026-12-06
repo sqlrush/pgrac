@@ -38,6 +38,7 @@ static int leaves;
 int cluster_node_id;
 bool cluster_shared_config;
 static int kind9_requests;
+static int done_settlements;
 static uint64 open_row_boot = UINT64_C(0x1000000a3);
 static uint64 pcm_received_boot;
 static bool drift_after_open;
@@ -260,6 +261,19 @@ cluster_pcm_lock_resource_x_bootstrap_request_exact(const ResourceXDecodedFrame 
 	reply->common.flags = 0;
 	reply->common.base_authority_generation = 2;
 	reply->common.authority_generation = fused_reply ? 2 : 0;
+	return RESOURCE_X_APPLY_APPLIED;
+}
+
+ResourceXApplyResult
+cluster_pcm_lock_resource_x_acquire_done_exact(
+	const ResourceXDecodedFrame *notice pg_attribute_unused(), int32 authenticated_sender,
+	uint32 ingress, uint32 outbound, uint64 r4)
+{
+	UT_ASSERT_EQ(authenticated_sender, 1);
+	UT_ASSERT_EQ(ingress, 61);
+	UT_ASSERT_EQ(outbound, 61);
+	UT_ASSERT_EQ(r4, 77);
+	done_settlements++;
 	return RESOURCE_X_APPLY_APPLIED;
 }
 
@@ -3113,6 +3127,105 @@ UT_TEST(test_type14_OPEN_gap_before_gate_capture_keeps_only_original_master)
 	reset_delivery_fixture();
 }
 
+UT_TEST(test_master_done_OPEN_gap_before_gate_capture_keeps_only_original_master)
+{
+	ClusterICEnvelope env = { .source_node_id = 1,
+							  .dest_node_id = 0,
+							  .epoch = 17,
+							  .msg_type = RESOURCE_X_MSG_SETTLEMENT_OR_RELEASE,
+							  .payload_length = RESOURCE_X_SOURCE_COMPLETE_V11_BYTES };
+	ResourceXDecodedFrame done = { 0 };
+
+	reset_delivery_fixture();
+	cluster_node_id = master = 0;
+	service_real_formation = true;
+	done_settlements = 0;
+	done.kind = RESOURCE_X_WIRE_INSTALL_SETTLEMENT;
+	done.has_acquire_decision = true;
+	done.payload_bytes = env.payload_length;
+	done.common.logical_assertion = delivery_ref.assertion;
+	done.common.logical_assertion.requester_node = 1;
+	done.common.resource_formation = 17;
+	done.common.master_session_incarnation = 31;
+	done.common.outcome = RESOURCE_X_OUTCOME_OK;
+	done.body.acquire_completion.decision.episode.cluster_epoch = env.epoch;
+	done.body.acquire_completion.decision.episode.r4_generation = 77;
+	done.body.acquire_completion.decision.episode.requester_incarnation = 31;
+	peer_observation_gap = CLUSTER_SEMANTIC_RESOURCE_X_PEER_OPEN_TABLE_TORN;
+	retained_envelope = NULL;
+	type17_latch_wakes = 0;
+	cluster_trace_tx_identity = true;
+	UT_ASSERT_EQ(gcs_block_resource_x_acquire_done_ingress(&env, &done, 61),
+				 RESOURCE_X_APPLY_BAD_STATE);
+	UT_ASSERT(retained_envelope == &env);
+	UT_ASSERT_EQ(receive_observation.record_generation, 77);
+	UT_ASSERT_EQ(receive_observation.connection_generation, 61);
+	UT_ASSERT_EQ(type17_latch_wakes, 1);
+	UT_ASSERT_EQ(done_settlements, 0);
+	retained_envelope = NULL;
+	master = 2;
+	UT_ASSERT_EQ(gcs_block_resource_x_acquire_done_ingress(&env, &done, 61),
+				 RESOURCE_X_APPLY_STALE);
+	UT_ASSERT_NULL(retained_envelope);
+	UT_ASSERT_EQ(done_settlements, 0);
+	cluster_trace_tx_identity = false;
+	reset_delivery_fixture();
+}
+
+UT_TEST(test_image_envelope_OPEN_gap_keeps_only_valid_requester_and_master)
+{
+	ClusterICEnvelope env = { .source_node_id = 1,
+							  .dest_node_id = 0,
+							  .epoch = 17,
+							  .msg_type = RESOURCE_X_MSG_IMAGE_OR_GRANT,
+							  .payload_length = RESOURCE_X_ACQUIRE_IMAGE_V4_BYTES };
+	ResourceXDecodedFrame image = { 0 };
+	ResourceXRequesterJoinSnapshot out;
+
+	reset_delivery_fixture();
+	cluster_node_id = 0;
+	master = 2;
+	service_real_formation = true;
+	joins = 0;
+	image.kind = RESOURCE_X_WIRE_IMAGE_ENVELOPE;
+	image.has_acquire_decision = true;
+	image.payload_bytes = env.payload_length;
+	image.common.logical_assertion = delivery_ref.assertion;
+	image.common.logical_assertion.requester_node = 0;
+	image.common.action_node = 1;
+	image.common.resource_formation = 17;
+	image.common.master_session_incarnation = 31;
+	image.body.acquire_image.source.decision.master_node = 2;
+	image.body.acquire_image.source.decision.source_node = 1;
+	image.body.acquire_image.source.decision.episode.cluster_epoch = env.epoch;
+	image.body.acquire_image.source.decision.episode.r4_generation = 77;
+	image.body.acquire_image.source.decision.holders[1].boot_incarnation = 31;
+	peer_observation_gap = CLUSTER_SEMANTIC_RESOURCE_X_PEER_OPEN_TABLE_TORN;
+	retained_envelope = NULL;
+	type17_latch_wakes = 0;
+	UT_ASSERT_EQ(gcs_block_resource_x_requester_join_ingress(&env, &image, 61, &out),
+				 RESOURCE_X_APPLY_BAD_STATE);
+	UT_ASSERT(retained_envelope == &env);
+	UT_ASSERT_EQ(receive_observation.record_generation, 77);
+	UT_ASSERT_EQ(receive_observation.connection_generation, 61);
+	UT_ASSERT_EQ(type17_latch_wakes, 1);
+	UT_ASSERT_EQ(joins, 0);
+	/* Master drift or wrong requester is a hard contradiction and must drop. */
+	retained_envelope = NULL;
+	master = 3;
+	UT_ASSERT_EQ(gcs_block_resource_x_requester_join_ingress(&env, &image, 61, &out),
+				 RESOURCE_X_APPLY_STALE);
+	UT_ASSERT_NULL(retained_envelope);
+	UT_ASSERT_EQ(joins, 0);
+	master = 2;
+	image.common.logical_assertion.requester_node = 3;
+	UT_ASSERT_EQ(gcs_block_resource_x_requester_join_ingress(&env, &image, 61, &out),
+				 RESOURCE_X_APPLY_STALE);
+	UT_ASSERT_NULL(retained_envelope);
+	UT_ASSERT_EQ(joins, 0);
+	reset_delivery_fixture();
+}
+
 UT_TEST(test_type17_replay_keeps_original_receiver_fences)
 {
 	ClusterICEnvelope env = { .source_node_id = 1 };
@@ -3475,7 +3588,7 @@ UT_TEST(test_actual_x_current_lms_preserves_same_claim_through_capture_and_finis
 int
 main(void)
 {
-	UT_PLAN(55);
+	UT_PLAN(57);
 	UT_RUN(test_actual_terminal_ingress_keeps_master_and_physical_source_distinct);
 	UT_RUN(test_actual_kind9_ingress_does_not_send_ack_for_fused_admission);
 	UT_RUN(test_known_new_provenance_at_both_ingress_boundaries);
@@ -3500,6 +3613,8 @@ main(void)
 	UT_RUN(test_actual_type17_and_assert_admission_keep_unproven_work_pending);
 	UT_RUN(test_main431_single_block_survives_unfinished_admission);
 	UT_RUN(test_type14_OPEN_gap_before_gate_capture_keeps_only_original_master);
+	UT_RUN(test_master_done_OPEN_gap_before_gate_capture_keeps_only_original_master);
+	UT_RUN(test_image_envelope_OPEN_gap_keeps_only_valid_requester_and_master);
 	UT_RUN(test_type17_replay_keeps_original_receiver_fences);
 	UT_RUN(test_type17_completed_publication_immediately_kicks_original_carrier);
 	UT_RUN(test_actual_remote_s_observation_gap_cancels_exact_status_and_revoke);

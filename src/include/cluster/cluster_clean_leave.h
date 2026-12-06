@@ -385,6 +385,8 @@ typedef struct ClusterPhase1FullStopPlan {
 
 /* Process-local ownership of the actual durable-close call. A supplied
  * plan alone is not authority; the controller must have run its census. */
+extern ClusterNormalStopPollResult
+cluster_normal_stop_durable_close_ownership(const ClusterPhase1FullStopPlan *plan);
 extern bool cluster_normal_stop_durable_close_owned(const ClusterPhase1FullStopPlan *plan);
 
 typedef enum ClusterNormalStopPhase {
