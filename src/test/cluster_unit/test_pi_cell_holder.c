@@ -426,8 +426,6 @@ selected_source_cell(void)
 		coverage_space_block = 0;
 		old_owner = &f.old;
 		pi_seed_page = space_invalid_ancestor ? seed_created_identity : seed_identity_page;
-	}
-	if (cell == PI_SPACE_NO_WAL) {
 		UT_ASSERT(
 			pi_start_target_service_connection(&f.old, true, 2, PCM_STATE_S, PCM_STATE_S, 0, 2));
 		if (ut_current_failed)

@@ -6,8 +6,8 @@ static bool g2_unchanged;
 static int g2_version_cell = -1;
 
 static bool
-g2_finish(ReplaceFixture *f, const ResourceXSourceDrainWork *work, ClusterPageWalBindingV1 *wal,
-		  Page page)
+g2_finish(ReplaceFixture *f, const ResourceXSourceDrainWork *work,
+		  const ClusterPageWalBindingV1 *wal, Page page)
 {
 	ResourceXSourceDrainWork queued;
 	if (work == NULL) {

@@ -141,7 +141,6 @@ cluster_itl_cleanout_committed_tuples(Page page, TransactionId proven_xid, SCN p
 	OffsetNumber maxoff;
 	OffsetNumber off;
 	uint16 changed = 0;
-	uint8 i;
 
 	if (page == NULL || !PageHasItlCleanoutHeader(page) || !TransactionIdIsNormal(proven_xid)
 		|| !SCN_VALID(proof_scn))
@@ -171,6 +170,7 @@ cluster_itl_cleanout_committed_tuples(Page page, TransactionId proven_xid, SCN p
 	 */
 	{
 		uint8 same_xid_slots = 0;
+		uint8 i;
 
 		for (i = 0; i < CLUSTER_ITL_INITRANS_DEFAULT; i++) {
 			if (proven_slot != NULL && &slots[i] == proven_slot)
@@ -234,8 +234,8 @@ cluster_itl_cleanout_committed_tuples(Page page, TransactionId proven_xid, SCN p
 }
 
 static inline uint16
-cluster_itl_cleanout_committed_slot_tuples(Page page, uint8 slot_idx, ClusterItlSlotData *slot,
-										   bool cross_slot_allowed)
+cluster_itl_cleanout_committed_slot_tuples(Page page, uint8 slot_idx,
+										   const ClusterItlSlotData *slot, bool cross_slot_allowed)
 {
 	if (slot == NULL || slot->flags != ITL_FLAG_COMMITTED || !SCN_VALID(slot->commit_scn))
 		return 0;

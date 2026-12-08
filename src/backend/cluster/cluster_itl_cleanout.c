@@ -281,7 +281,6 @@ cluster_itl_cleanout_item_has_work(Page page, const ClusterPageCleanoutItem *ite
 	bool slot_matched = false;
 	OffsetNumber maxoff;
 	OffsetNumber off;
-	uint8 i;
 
 	if (!TransactionIdIsNormal(item->xid) || !SCN_VALID(item->proof_scn))
 		return false;
@@ -304,6 +303,7 @@ cluster_itl_cleanout_item_has_work(Page page, const ClusterPageCleanoutItem *ite
 	/* Mirror cluster_itl_cleanout_committed_tuples ambiguity guard. */
 	{
 		uint8 same_xid_slots = 0;
+		uint8 i;
 
 		for (i = 0; i < CLUSTER_ITL_INITRANS_DEFAULT; i++) {
 			if (slot_matched && i == effective_slot)
