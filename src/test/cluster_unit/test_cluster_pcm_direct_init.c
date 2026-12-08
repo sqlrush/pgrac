@@ -73,10 +73,8 @@ make_snapshot(ClusterPcmDirectInitKind kind)
 
 	if (kind == CLUSTER_PCM_DIRECT_INIT_VM)
 		snapshot.tag.forkNum = VISIBILITYMAP_FORKNUM;
-	else if (kind == CLUSTER_PCM_DIRECT_INIT_FSM)
-		snapshot.tag.forkNum = FSM_FORKNUM;
 
-	if (kind == CLUSTER_PCM_DIRECT_INIT_VM || kind == CLUSTER_PCM_DIRECT_INIT_FSM)
+	if (kind == CLUSTER_PCM_DIRECT_INIT_VM)
 		snapshot.buf_state = BM_TAG_VALID | BM_VALID | 1;
 	else
 		snapshot.buf_state = BM_TAG_VALID | BM_IO_IN_PROGRESS | 1;
@@ -204,7 +202,9 @@ UT_TEST(test_resident_vm_init_requires_pin_and_coherent_prior_image)
 	s.private_refcount = 0;
 	UT_ASSERT(!cluster_pcm_direct_init_resident_vm(CLUSTER_PCM_DIRECT_INIT_VM, &s));
 	s.private_refcount = 1;
-	UT_ASSERT(!cluster_pcm_direct_init_resident_vm(CLUSTER_PCM_DIRECT_INIT_FSM, &s));
+	UT_ASSERT(!cluster_pcm_direct_init_resident_vm(CLUSTER_PCM_DIRECT_INIT_EXTEND, &s));
+	s.tag.forkNum = FSM_FORKNUM;
+	UT_ASSERT(!cluster_pcm_direct_init_resident_vm(CLUSTER_PCM_DIRECT_INIT_VM, &s));
 	s.tag.forkNum = MAIN_FORKNUM;
 	UT_ASSERT(!cluster_pcm_direct_init_resident_vm(CLUSTER_PCM_DIRECT_INIT_VM, &s));
 }
@@ -254,10 +254,65 @@ UT_TEST(test_valid_extend_proof)
 	expect_valid_round_trip(CLUSTER_PCM_DIRECT_INIT_EXTEND);
 }
 
-UT_TEST(test_valid_vm_and_fsm_proofs)
+UT_TEST(test_valid_vm_proof)
 {
 	expect_valid_round_trip(CLUSTER_PCM_DIRECT_INIT_VM);
-	expect_valid_round_trip(CLUSTER_PCM_DIRECT_INIT_FSM);
+}
+
+/* FSM pages are outside PCM ownership.  Whatever kind names the operation,
+ * every arm, consume, observer, and target validator refuses an FSM fork as
+ * INVALID rather than as a retryable STALE/BUSY shape. */
+UT_TEST(test_fsm_fork_refused_by_every_direct_init_kind)
+{
+	static const ClusterPcmDirectInitKind kinds[]
+		= { CLUSTER_PCM_DIRECT_INIT_READ_MISS, CLUSTER_PCM_DIRECT_INIT_EXTEND,
+			CLUSTER_PCM_DIRECT_INIT_VM };
+
+	for (size_t i = 0; i < lengthof(kinds); i++) {
+		ClusterPcmDirectInitKind kind = kinds[i];
+		ClusterPcmDirectInitProof proof;
+		ClusterPcmDirectInitSnapshot base = make_snapshot(kind);
+		ClusterPcmDirectInitSnapshot fsm = base;
+		ClusterPcmDirectInitSnapshot pending;
+		ClusterPcmDirectInitSnapshot committed;
+
+		fsm.tag.forkNum = FSM_FORKNUM;
+		UT_ASSERT_EQ(cluster_pcm_direct_init_proof_arm(kind, &fsm, &proof),
+					 CLUSTER_PCM_OWN_INVALID);
+		UT_ASSERT(!proof.armed);
+
+		UT_ASSERT_EQ(cluster_pcm_direct_init_proof_arm(kind, &base, &proof), CLUSTER_PCM_OWN_OK);
+		UT_ASSERT_EQ(cluster_pcm_direct_init_proof_consume(kind, &fsm, &proof),
+					 CLUSTER_PCM_OWN_INVALID);
+		UT_ASSERT(!proof.armed);
+
+		UT_ASSERT_EQ(cluster_pcm_direct_init_proof_arm(kind, &base, &proof), CLUSTER_PCM_OWN_OK);
+		UT_ASSERT_EQ(cluster_pcm_direct_init_proof_consume(kind, &base, &proof),
+					 CLUSTER_PCM_OWN_OK);
+		pending = base;
+		pending.flags = PCM_OWN_FLAG_GRANT_PENDING;
+		pending.reservation_token++;
+		UT_ASSERT_EQ(cluster_pcm_direct_init_target_pending_validate(kind, &pending, &proof),
+					 CLUSTER_PCM_OWN_OK);
+		pending.tag.forkNum = FSM_FORKNUM;
+		UT_ASSERT_EQ(cluster_pcm_direct_init_target_pending_validate(kind, &pending, &proof),
+					 CLUSTER_PCM_OWN_INVALID);
+		committed = base;
+		committed.generation++;
+		committed.reservation_token++;
+		committed.buffer_type = (uint8)BUF_TYPE_XCUR;
+		committed.pcm_state = (uint8)PCM_STATE_X;
+		UT_ASSERT_EQ(cluster_pcm_direct_init_target_commit_validate(kind, &committed, &proof),
+					 CLUSTER_PCM_OWN_OK);
+		committed.tag.forkNum = FSM_FORKNUM;
+		UT_ASSERT_EQ(cluster_pcm_direct_init_target_commit_validate(kind, &committed, &proof),
+					 CLUSTER_PCM_OWN_INVALID);
+
+		pending.flags = PCM_OWN_FLAG_GRANT_PENDING;
+		UT_ASSERT_EQ(cluster_pcm_direct_init_aux_pending_observer_validate(kind, &pending),
+					 CLUSTER_PCM_OWN_INVALID);
+		UT_ASSERT(!cluster_pcm_direct_init_resident_vm(kind, &fsm));
+	}
 }
 
 UT_TEST(test_proof_is_single_use_and_kind_exact)
@@ -382,28 +437,33 @@ UT_TEST(test_aux_pending_observer_accepts_only_exact_existing_reservation)
 																	   &snapshot),
 				 CLUSTER_PCM_OWN_STALE);
 
-	snapshot = make_snapshot(CLUSTER_PCM_DIRECT_INIT_FSM);
+	snapshot = make_snapshot(CLUSTER_PCM_DIRECT_INIT_VM);
 	snapshot.flags = PCM_OWN_FLAG_GRANT_PENDING | PCM_OWN_FLAG_REVOKING;
 	snapshot.reservation_token = 9;
-	UT_ASSERT_EQ(cluster_pcm_direct_init_aux_pending_observer_validate(CLUSTER_PCM_DIRECT_INIT_FSM,
+	UT_ASSERT_EQ(cluster_pcm_direct_init_aux_pending_observer_validate(CLUSTER_PCM_DIRECT_INIT_VM,
 																	   &snapshot),
 				 CLUSTER_PCM_OWN_CORRUPT);
 
-	snapshot = make_snapshot(CLUSTER_PCM_DIRECT_INIT_FSM);
+	snapshot = make_snapshot(CLUSTER_PCM_DIRECT_INIT_VM);
 	snapshot.flags = PCM_OWN_FLAG_GRANT_PENDING;
 	snapshot.reservation_token = 9;
 	snapshot.page_is_new = false;
-	UT_ASSERT_EQ(cluster_pcm_direct_init_aux_pending_observer_validate(CLUSTER_PCM_DIRECT_INIT_FSM,
+	UT_ASSERT_EQ(cluster_pcm_direct_init_aux_pending_observer_validate(CLUSTER_PCM_DIRECT_INIT_VM,
 																	   &snapshot),
 				 CLUSTER_PCM_OWN_STALE);
 	snapshot.page_is_new = true;
 	snapshot.pcm_state = (uint8)PCM_STATE_X;
-	UT_ASSERT_EQ(cluster_pcm_direct_init_aux_pending_observer_validate(CLUSTER_PCM_DIRECT_INIT_FSM,
+	UT_ASSERT_EQ(cluster_pcm_direct_init_aux_pending_observer_validate(CLUSTER_PCM_DIRECT_INIT_VM,
 																	   &snapshot),
 				 CLUSTER_PCM_OWN_STALE);
 	snapshot.pcm_state = (uint8)PCM_STATE_N;
+	snapshot.tag.forkNum = FSM_FORKNUM;
+	UT_ASSERT_EQ(cluster_pcm_direct_init_aux_pending_observer_validate(CLUSTER_PCM_DIRECT_INIT_VM,
+																	   &snapshot),
+				 CLUSTER_PCM_OWN_INVALID);
+	snapshot.tag.forkNum = VISIBILITYMAP_FORKNUM;
 	snapshot.generation = UINT64_MAX;
-	UT_ASSERT_EQ(cluster_pcm_direct_init_aux_pending_observer_validate(CLUSTER_PCM_DIRECT_INIT_FSM,
+	UT_ASSERT_EQ(cluster_pcm_direct_init_aux_pending_observer_validate(CLUSTER_PCM_DIRECT_INIT_VM,
 																	   &snapshot),
 				 CLUSTER_PCM_OWN_EXHAUSTED);
 }
@@ -437,31 +497,34 @@ UT_TEST(test_revalidate_rejects_state_pin_and_reservation_changes)
 UT_TEST(test_missing_backend_pin_is_rejected)
 {
 	ClusterPcmDirectInitProof proof;
-	ClusterPcmDirectInitSnapshot snapshot = make_snapshot(CLUSTER_PCM_DIRECT_INIT_FSM);
+	ClusterPcmDirectInitSnapshot snapshot = make_snapshot(CLUSTER_PCM_DIRECT_INIT_VM);
 
 	snapshot.private_refcount = 0;
-	UT_ASSERT_EQ(cluster_pcm_direct_init_proof_arm(CLUSTER_PCM_DIRECT_INIT_FSM, &snapshot, &proof),
+	UT_ASSERT_EQ(cluster_pcm_direct_init_proof_arm(CLUSTER_PCM_DIRECT_INIT_VM, &snapshot, &proof),
 				 CLUSTER_PCM_OWN_STALE);
 
-	snapshot = make_snapshot(CLUSTER_PCM_DIRECT_INIT_FSM);
+	snapshot = make_snapshot(CLUSTER_PCM_DIRECT_INIT_VM);
 	snapshot.buf_state &= ~BUF_REFCOUNT_MASK;
-	UT_ASSERT_EQ(cluster_pcm_direct_init_proof_arm(CLUSTER_PCM_DIRECT_INIT_FSM, &snapshot, &proof),
+	UT_ASSERT_EQ(cluster_pcm_direct_init_proof_arm(CLUSTER_PCM_DIRECT_INIT_VM, &snapshot, &proof),
 				 CLUSTER_PCM_OWN_STALE);
 }
 
-UT_TEST(test_vm_fsm_fork_and_valid_shape_are_exact)
+UT_TEST(test_vm_fork_and_valid_shape_are_exact)
 {
 	ClusterPcmDirectInitProof proof;
 	ClusterPcmDirectInitSnapshot snapshot = make_snapshot(CLUSTER_PCM_DIRECT_INIT_VM);
 
 	snapshot.tag.forkNum = FSM_FORKNUM;
 	UT_ASSERT_EQ(cluster_pcm_direct_init_proof_arm(CLUSTER_PCM_DIRECT_INIT_VM, &snapshot, &proof),
+				 CLUSTER_PCM_OWN_INVALID);
+	snapshot.tag.forkNum = MAIN_FORKNUM;
+	UT_ASSERT_EQ(cluster_pcm_direct_init_proof_arm(CLUSTER_PCM_DIRECT_INIT_VM, &snapshot, &proof),
 				 CLUSTER_PCM_OWN_STALE);
 
-	snapshot = make_snapshot(CLUSTER_PCM_DIRECT_INIT_FSM);
+	snapshot = make_snapshot(CLUSTER_PCM_DIRECT_INIT_VM);
 	snapshot.buf_state &= ~BM_VALID;
 	snapshot.buf_state |= BM_IO_IN_PROGRESS;
-	UT_ASSERT_EQ(cluster_pcm_direct_init_proof_arm(CLUSTER_PCM_DIRECT_INIT_FSM, &snapshot, &proof),
+	UT_ASSERT_EQ(cluster_pcm_direct_init_proof_arm(CLUSTER_PCM_DIRECT_INIT_VM, &snapshot, &proof),
 				 CLUSTER_PCM_OWN_STALE);
 }
 
@@ -632,20 +695,42 @@ UT_TEST(test_extend_proof_is_after_zeroextend_and_before_lock)
 	}
 }
 
-UT_TEST(test_vm_fsm_use_dedicated_init_wrappers)
+/* VM page init uses its dedicated PCM entrance.  FSM pages are not
+ * PCM-tracked, so fsm_readbuf keeps the native content-lock bracket. */
+UT_TEST(test_vm_uses_dedicated_init_wrapper_and_fsm_stays_native)
 {
 	char *vm_source = read_source(VM_SOURCE_PATH);
 	char *fsm_source = read_source(FSM_SOURCE_PATH);
+	char *bufmgr = read_source(BUFMGR_SOURCE_PATH);
 
 	UT_ASSERT(vm_source != NULL);
 	UT_ASSERT(fsm_source != NULL);
+	UT_ASSERT(bufmgr != NULL);
 	if (vm_source != NULL) {
 		UT_ASSERT(strstr(vm_source, "LockBufferForVisibilityMapPageInit(buf)") != NULL);
 		free(vm_source);
 	}
 	if (fsm_source != NULL) {
-		UT_ASSERT(strstr(fsm_source, "LockBufferForFreeSpaceMapPageInit(buf)") != NULL);
+		char *readbuf = source_function(fsm_source,
+										"fsm_readbuf(Relation rel, FSMAddress addr, bool extend)");
+		static const char *const native_order[]
+			= { "if (PageIsNew(BufferGetPage(buf)))", "LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);",
+				"PageInit(BufferGetPage(buf), BLCKSZ, 0);", "LockBuffer(buf, BUFFER_LOCK_UNLOCK);",
+				"return buf;" };
+
+		UT_ASSERT(strstr(fsm_source, "LockBufferForFreeSpaceMapPageInit") == NULL);
+		UT_ASSERT(readbuf != NULL);
+		if (readbuf != NULL) {
+			assert_ordered(readbuf, native_order, lengthof(native_order));
+			UT_ASSERT(strstr(readbuf, "continue;") == NULL);
+			free(readbuf);
+		}
 		free(fsm_source);
+	}
+	if (bufmgr != NULL) {
+		UT_ASSERT(strstr(bufmgr, "LockBufferForFreeSpaceMapPageInit") == NULL);
+		UT_ASSERT(strstr(bufmgr, "CLUSTER_PCM_DIRECT_INIT_FSM") == NULL);
+		free(bufmgr);
 	}
 }
 
@@ -800,16 +885,14 @@ UT_TEST(test_valid_n_s_x_without_proof_uses_target_or_s_reservation)
 UT_TEST(test_direct_init_one_shot_image_cannot_return_without_x)
 {
 	char *source = read_source(BUFMGR_SOURCE_PATH);
-	static const char *const order[]
-		= { "cluster_gcs_resource_x_target_direct_init_acquire_exact(",
-			"aux_pin_required ? &creation_reobserve : NULL",
-			"resource_x_result == RESOURCE_X_APPLY_NOT_FOUND && creation_reobserve",
-			"resource_x_result != RESOURCE_X_APPLY_APPLIED",
-			"cluster_pcm_own_abort_grant_after_error(",
-			"cluster_bufmgr_resource_x_writer_report_failure(",
-			"cluster_pcm_direct_init_target_commit_validate(",
-			"cluster_bufmgr_pcm_x_writer_track_target_direct_init(",
-			"return;" };
+	static const char *const order[] = { "cluster_gcs_resource_x_target_direct_init_acquire_exact(",
+										 "pending_token, &terminal_ref);",
+										 "resource_x_result != RESOURCE_X_APPLY_APPLIED",
+										 "cluster_pcm_own_abort_grant_after_error(",
+										 "cluster_bufmgr_resource_x_writer_report_failure(",
+										 "cluster_pcm_direct_init_target_commit_validate(",
+										 "cluster_bufmgr_pcm_x_writer_track_target_direct_init(",
+										 "return;" };
 
 	UT_ASSERT(source != NULL);
 	if (source != NULL) {
@@ -989,95 +1072,10 @@ UT_TEST(test_heap_update_drops_vm_pin_across_heap_pcm_wait)
 	}
 }
 
-/* VM/FSM pin-only readers cannot retain a caller pin across a distributed
- * Resource-X conversion.  Ordinary X, direct-init leader, and pending
- * follower all use the same stack-only handoff: release every private ref,
- * wait, then repin only the same BufferTag in the same descriptor before any
- * content lock or page access. */
-UT_TEST(test_vm_fsm_resource_x_wait_releases_and_exactly_repins)
-{
-	char *bufmgr = read_source(BUFMGR_SOURCE_PATH);
-	const char *handoff;
-	const char *handoff_end;
-	const char *ordinary;
-	const char *ordinary_end;
-	const char *direct;
-	const char *direct_end;
-	const char *follower;
-	const char *follower_end;
-	static const char *const handoff_order[]
-		= { "cluster_pcm_x_revoke_finish_mode(expected_resource, 0)",
-			"GetPrivateRefCount(buffer)",
-			"BufferTagsEqual(expected_resource, &buf->tag)",
-			"handoff->tag = buf->tag",
-			"ReleaseBuffer(buffer)",
-			"ReadRecentBuffer(",
-			"BufferTagsEqual(&handoff->tag, &buf->tag)" };
-	static const char *const ordinary_order[]
-		= { "cluster_bufmgr_pcm_aux_pin_handoff_begin(",
-			"cluster_bufmgr_pcm_x_writer_prepare_target(",
-			"cluster_bufmgr_pcm_aux_pin_handoff_finish_exact(", "LWLockAcquire(" };
-	static const char *const direct_order[]
-		= { "aux_pin_required = cluster_pcm_x_revoke_finish_mode(&buf->tag, 0) == "
-			"CLUSTER_PCM_X_REVOKE_FINISH_DROP",
-			"cluster_pcm_own_reservation_begin_exact(",
-			"if (aux_pin_required\n\t\t&& !cluster_bufmgr_pcm_aux_pin_handoff_begin(",
-			"cluster_gcs_resource_x_target_direct_init_acquire_exact(",
-			"if (aux_pin_required\n\t\t\t\t&& !cluster_bufmgr_pcm_aux_pin_handoff_finish_exact(",
-			"cluster_pcm_direct_init_target_commit_validate(" };
-	static const char *const follower_order[]
-		= { "cluster_bufmgr_pcm_aux_pin_handoff_begin(",
-			"cluster_gcs_resource_x_target_direct_init_join_exact(",
-			"cluster_bufmgr_resource_x_wait_retry(",
-			"cluster_bufmgr_pcm_aux_pin_handoff_finish_exact(" };
-
-	UT_ASSERT(bufmgr != NULL);
-	if (bufmgr == NULL)
-		return;
-	handoff = strstr(bufmgr, "\ncluster_bufmgr_pcm_aux_pin_handoff_begin(");
-	handoff_end
-		= handoff != NULL
-			  ? strstr(handoff, "\nstatic bool\ncluster_bufmgr_pcm_aux_pin_handoff_finish_exact(")
-			  : NULL;
-	ordinary = strstr(bufmgr, "\nLockBufferInternal(");
-	ordinary_end = ordinary != NULL ? strstr(ordinary, "\nvoid\nLockBuffer(") : NULL;
-	direct = strstr(bufmgr, "\ncluster_bufmgr_pcm_gate_direct_init(");
-	direct_end = direct != NULL ? strstr(direct, "\n}\n\n#endif") : NULL;
-	follower = strstr(bufmgr, "\ncluster_bufmgr_pcm_join_aux_direct_init_exact(");
-	follower_end = follower != NULL
-					   ? strstr(follower, "\ntypedef enum ClusterBufmgrPcmDirectInitArmResult")
-					   : NULL;
-
-	UT_ASSERT(handoff != NULL);
-	UT_ASSERT(handoff_end != NULL);
-	UT_ASSERT(ordinary != NULL);
-	UT_ASSERT(ordinary_end != NULL);
-	UT_ASSERT(direct != NULL);
-	UT_ASSERT(direct_end != NULL);
-	UT_ASSERT(follower != NULL);
-	UT_ASSERT(follower_end != NULL);
-	if (handoff != NULL && handoff_end != NULL) {
-		const char *pregrant_current_image
-			= strstr(handoff, "cluster_bufmgr_pcm_current_image_locked(buf, buf_state)");
-
-		assert_ordered(handoff, handoff_order, lengthof(handoff_order));
-		UT_ASSERT(pregrant_current_image == NULL || pregrant_current_image >= handoff_end);
-	}
-	if (ordinary != NULL && ordinary_end != NULL)
-		assert_ordered(ordinary, ordinary_order, lengthof(ordinary_order));
-	if (direct != NULL && direct_end != NULL)
-		assert_ordered(direct, direct_order, lengthof(direct_order));
-	if (follower != NULL && follower_end != NULL)
-		assert_ordered(follower, follower_order, lengthof(follower_order));
-	free(bufmgr);
-}
-
-/* Proof arm still requires the caller's fresh pin.  Once that proof has
- * atomically published exact VM/FSM GRANT_PENDING, however, the approved
- * pin handoff deliberately drives the Resource-X round with shared refcount
- * zero.  The live token/T2/T3 sidecars and fork-exact descriptor shape must
- * cover that bounded interval; MAIN/INIT must retain their pin requirement. */
-UT_TEST(test_aux_direct_init_pending_lifecycle_survives_pin_handoff_only)
+/* Every known-new certification requires a live shared pin.  FSM pages are
+ * outside PCM ownership and are refused before any shape check; VM is the
+ * only valid-page auxiliary fork.  The candidate check reuses this helper. */
+UT_TEST(test_known_new_requires_pin_and_refuses_fsm_fork)
 {
 	char *bufmgr = read_source(BUFMGR_SOURCE_PATH);
 	const char *known_new;
@@ -1107,23 +1105,18 @@ UT_TEST(test_aux_direct_init_pending_lifecycle_survives_pin_handoff_only)
 	UT_ASSERT(candidate != NULL);
 	UT_ASSERT(candidate_end != NULL);
 	if (known_new != NULL && known_new_end != NULL) {
-		const char *aux_guard = strstr(known_new, "aux_pin_handoff_protected");
+		static const char *const order[]
+			= { "if (buf->tag.forkNum == FSM_FORKNUM)", "return false;",
+				"&& buf->tag.forkNum == VISIBILITYMAP_FORKNUM;",
+				"&& BUF_STATE_GET_REFCOUNT(buf_state) != 0\n" };
 		const char *pending = strstr(known_new, "PCM_OWN_FLAG_GRANT_PENDING");
-		const char *writer = strstr(known_new, "cluster_pcm_own_writer_activation_token_get");
-		const char *resource_x
-			= strstr(known_new, "cluster_pcm_own_resource_x_activation_generation_get");
-		const char *fork_vm = strstr(known_new, "VISIBILITYMAP_FORKNUM");
-		const char *fork_fsm = strstr(known_new, "FSM_FORKNUM");
+		const char *handoff = strstr(known_new, "aux_pin_handoff");
+		const char *finish_mode = strstr(known_new, "cluster_pcm_x_revoke_finish_mode(");
 
-		UT_ASSERT(aux_guard != NULL && aux_guard < known_new_end);
-		UT_ASSERT(pending != NULL && pending < known_new_end);
-		UT_ASSERT(writer != NULL && writer < known_new_end);
-		UT_ASSERT(resource_x != NULL && resource_x < known_new_end);
-		UT_ASSERT(fork_vm != NULL && fork_vm < known_new_end);
-		UT_ASSERT(fork_fsm != NULL && fork_fsm < known_new_end);
-		UT_ASSERT(strstr(known_new,
-						 "BUF_STATE_GET_REFCOUNT(buf_state) != 0\n\t\t|| aux_pin_handoff_protected")
-				  < known_new_end);
+		assert_ordered(known_new, order, lengthof(order));
+		UT_ASSERT(pending == NULL || pending > known_new_end);
+		UT_ASSERT(handoff == NULL || handoff > known_new_end);
+		UT_ASSERT(finish_mode == NULL || finish_mode > known_new_end);
 	}
 	if (candidate != NULL && candidate_end != NULL)
 		UT_ASSERT(
@@ -1301,17 +1294,15 @@ UT_TEST(test_d11_passive_identity_probe_has_exact_sites_and_phase_chain)
 	}
 }
 
-/* A VM/FSM handoff deliberately drops every backend pin before waiting on
- * Resource-X.  If replacement reuses the old BufferDesc during that window,
- * the stale numeric Buffer handle is no longer safe to return to the caller.
- * This is pre-mutation authority drift: the exact round/proof must be retried
- * through the relation read path, without globally fencing the current R4
- * gate and without silently treating the old descriptor as current. */
-UT_TEST(test_aux_repin_replacement_restarts_from_fresh_relation_ref)
+/* VM direct-init never releases the caller's pin while it waits on
+ * Resource-X: neither the pending follower nor the creator hands its pin off,
+ * so no stale numeric Buffer handle can reach the caller.  The VM reader keeps
+ * its InvalidBuffer retry through the relation read path, and FSM has no
+ * PCM-gated initialization entrance at all. */
+UT_TEST(test_aux_direct_init_keeps_caller_pin_and_vm_reader_retry)
 {
 	char *bufmgr = read_source(BUFMGR_SOURCE_PATH);
 	char *vm = read_source(VM_SOURCE_PATH);
-	char *fsm = read_source(FSM_SOURCE_PATH);
 	const char *join;
 	const char *join_decl;
 	const char *join_end;
@@ -1319,12 +1310,9 @@ UT_TEST(test_aux_repin_replacement_restarts_from_fresh_relation_ref)
 	const char *gate_end;
 	const char *aux;
 	const char *aux_end;
-	const char *repin;
-	const char *post_t3;
 
 	UT_ASSERT(bufmgr != NULL);
 	UT_ASSERT(vm != NULL);
-	UT_ASSERT(fsm != NULL);
 	if (bufmgr != NULL) {
 		join_decl = strstr(bufmgr, "static bool\ncluster_bufmgr_pcm_join_aux_direct_init_exact(");
 		join = join_decl == NULL
@@ -1344,26 +1332,34 @@ UT_TEST(test_aux_repin_replacement_restarts_from_fresh_relation_ref)
 		UT_ASSERT(gate_end != NULL);
 		UT_ASSERT(aux != NULL);
 		UT_ASSERT(aux_end != NULL);
+		UT_ASSERT(strstr(bufmgr, "ClusterBufmgrPcmAuxPinHandoff") == NULL);
+		UT_ASSERT(strstr(bufmgr, "cluster_bufmgr_pcm_aux_pin_handoff_") == NULL);
+		UT_ASSERT(strstr(bufmgr, "ClusterBufferDirectInitObservationUnowned") == NULL);
 		if (join != NULL && join_end != NULL) {
-			UT_ASSERT(strstr(join, "pin_handoff.active = false;") < join_end);
-			UT_ASSERT(strstr(join, "cluster_bufmgr_resource_x_fail_closed_current()") == NULL
-					  || strstr(join, "cluster_bufmgr_resource_x_fail_closed_current()")
-							 >= join_end);
+			const char *joined
+				= strstr(join, "cluster_gcs_resource_x_target_direct_init_join_exact(");
+			const char *done = strstr(join, "return true;");
+			const char *fail_closed
+				= strstr(join, "cluster_bufmgr_resource_x_fail_closed_current()");
+
+			UT_ASSERT(joined != NULL && done != NULL && joined < done && done < join_end);
+			UT_ASSERT(fail_closed == NULL || fail_closed >= join_end);
+			UT_ASSERT(strstr(join, "return false;") == NULL
+					  || strstr(join, "return false;") >= join_end);
 		}
 		if (gate != NULL && gate_end != NULL) {
-			UT_ASSERT(strstr(gate, "bool *pin_replaced") < gate_end);
-			repin = strstr(gate, "cluster_bufmgr_pcm_aux_pin_handoff_finish_exact(");
-			post_t3 = strstr(gate, "The terminal round has already completed T2/T3");
-			UT_ASSERT(repin != NULL);
-			UT_ASSERT(post_t3 != NULL);
-			if (repin != NULL && post_t3 != NULL) {
-				UT_ASSERT(repin < post_t3);
-				UT_ASSERT(strstr(repin, "*pin_replaced = true;") < post_t3);
-				UT_ASSERT(strstr(repin, "return false;") < post_t3);
-				UT_ASSERT(strstr(repin, "if (pin_replaced == NULL)") < post_t3);
-				UT_ASSERT(strstr(repin, "cluster_bufmgr_resource_x_fail_closed_current()")
-						  < post_t3);
-			}
+			const char *signature = strstr(gate, "bool *pin_replaced");
+			const char *cleared = strstr(gate, "*pin_replaced = false;");
+			const char *acquire
+				= strstr(gate, "cluster_gcs_resource_x_target_direct_init_acquire_exact(");
+			const char *post_t3 = strstr(gate, "The terminal round has already completed T2/T3");
+			const char *creation = strstr(gate, "creation_reobserve");
+
+			UT_ASSERT(signature != NULL && signature < gate_end);
+			UT_ASSERT(cleared != NULL && acquire != NULL && post_t3 != NULL);
+			if (cleared != NULL && acquire != NULL && post_t3 != NULL)
+				UT_ASSERT(cleared < acquire && acquire < post_t3 && post_t3 < gate_end);
+			UT_ASSERT(creation == NULL || creation >= gate_end);
 		}
 		if (aux != NULL && aux_end != NULL) {
 			UT_ASSERT(strstr(aux, "static Buffer") < aux);
@@ -1384,21 +1380,12 @@ UT_TEST(test_aux_repin_replacement_restarts_from_fresh_relation_ref)
 			UT_ASSERT(lock < invalid && invalid < retry);
 		free(vm);
 	}
-	if (fsm != NULL) {
-		const char *lock = strstr(fsm, "buf = LockBufferForFreeSpaceMapPageInit(buf);");
-		const char *invalid = lock == NULL ? NULL : strstr(lock, "if (!BufferIsValid(buf))");
-		const char *retry = invalid == NULL ? NULL : strstr(invalid, "continue;");
-
-		UT_ASSERT(lock != NULL);
-		UT_ASSERT(invalid != NULL);
-		UT_ASSERT(retry != NULL);
-		if (lock != NULL && invalid != NULL && retry != NULL)
-			UT_ASSERT(lock < invalid && invalid < retry);
-		free(fsm);
-	}
 }
 
-/* Preserve the wrapper's replacement channel for DROP callers. */
+/* The barrier-aware wrapper keeps its pin_replaced out-parameter for the heap
+ * callers, while LockBufferInternal still uses a NULL pin_replaced to select
+ * the retry-aware pass deferral.  A barrier refusal never reports a replaced
+ * pin: no auxiliary handoff releases the caller's pin. */
 UT_TEST(test_ordinary_aux_repin_replacement_reaches_heap_retry)
 {
 	char *bufmgr = read_source(BUFMGR_SOURCE_PATH);
@@ -1429,13 +1416,14 @@ UT_TEST(test_ordinary_aux_repin_replacement_reaches_heap_retry)
 		}
 		if (refusal != NULL) {
 			const char *common_empty = strstr(refusal, "CLUSTER_BUFFER_BARRIER_PHASE_COMMON_EMPTY");
+			const char *replaced = strstr(refusal, "*pcm_pin_replaced = true;");
 
 			UT_ASSERT(common_empty != NULL);
-			if (common_empty != NULL) {
-				UT_ASSERT(strstr(refusal, "if (pcm_pin_replaced != NULL)") < common_empty);
-				UT_ASSERT(strstr(refusal, "*pcm_pin_replaced = true;") < common_empty);
-			}
+			UT_ASSERT(replaced == NULL || (common_empty != NULL && replaced > common_empty));
 		}
+		UT_ASSERT(strstr(bufmgr, "pcm_pin_replaced == NULL ? pcm_x_transient_refused : NULL")
+				  != NULL);
+		UT_ASSERT(strstr(bufmgr, "*pcm_pin_replaced = true;") == NULL);
 		free(bufmgr);
 	}
 	if (heapam != NULL) {
@@ -1540,7 +1528,8 @@ main(void)
 	UT_RUN(test_resident_vm_init_requires_pin_and_coherent_prior_image);
 	UT_RUN(test_valid_read_miss_proof);
 	UT_RUN(test_valid_extend_proof);
-	UT_RUN(test_valid_vm_and_fsm_proofs);
+	UT_RUN(test_valid_vm_proof);
+	UT_RUN(test_fsm_fork_refused_by_every_direct_init_kind);
 	UT_RUN(test_proof_is_single_use_and_kind_exact);
 	UT_RUN(test_identity_mismatch_rejects_buf_tag_generation_and_token);
 	UT_RUN(test_reuse_dirty_and_shape_are_rejected);
@@ -1548,7 +1537,7 @@ main(void)
 	UT_RUN(test_aux_pending_observer_accepts_only_exact_existing_reservation);
 	UT_RUN(test_revalidate_rejects_state_pin_and_reservation_changes);
 	UT_RUN(test_missing_backend_pin_is_rejected);
-	UT_RUN(test_vm_fsm_fork_and_valid_shape_are_exact);
+	UT_RUN(test_vm_fork_and_valid_shape_are_exact);
 	UT_RUN(test_target_pending_reservation_remains_bound_to_consumed_known_new_proof);
 	UT_RUN(test_target_post_t3_commit_revalidates_exact_known_new_identity);
 	UT_RUN(test_target_fresh_generation_zero_is_exact_known_new_identity);
@@ -1556,18 +1545,17 @@ main(void)
 	UT_RUN(test_target_direct_init_uses_exact_resource_x_round_without_legacy_fallback);
 	UT_RUN(test_read_miss_and_found_hit_have_no_raw_unproven_lock);
 	UT_RUN(test_extend_proof_is_after_zeroextend_and_before_lock);
-	UT_RUN(test_vm_fsm_use_dedicated_init_wrappers);
+	UT_RUN(test_vm_uses_dedicated_init_wrapper_and_fsm_stays_native);
 	UT_RUN(test_aux_pending_direct_init_joins_exact_round_without_second_proof);
 	UT_RUN(test_valid_n_s_x_without_proof_uses_target_or_s_reservation);
 	UT_RUN(test_direct_init_one_shot_image_cannot_return_without_x);
 	UT_RUN(test_wire_throw_exact_aborts_reservation_before_rethrow);
 	UT_RUN(test_precrit_vm_barrier_refusal_unwinds_to_caller);
 	UT_RUN(test_heap_update_drops_vm_pin_across_heap_pcm_wait);
-	UT_RUN(test_vm_fsm_resource_x_wait_releases_and_exactly_repins);
-	UT_RUN(test_aux_direct_init_pending_lifecycle_survives_pin_handoff_only);
+	UT_RUN(test_known_new_requires_pin_and_refuses_fsm_fork);
 	UT_RUN(test_cross_page_heap_pair_probes_then_blocks_in_exact_ordered_scope);
 	UT_RUN(test_d11_passive_identity_probe_has_exact_sites_and_phase_chain);
-	UT_RUN(test_aux_repin_replacement_restarts_from_fresh_relation_ref);
+	UT_RUN(test_aux_direct_init_keeps_caller_pin_and_vm_reader_retry);
 	UT_RUN(test_ordinary_aux_repin_replacement_reaches_heap_retry);
 	UT_RUN(test_vm_clear_observation_uses_existing_pcm_relation_scope);
 	UT_RUN(test_temp_lock_releases_vm_before_nested_work_and_requalifies);

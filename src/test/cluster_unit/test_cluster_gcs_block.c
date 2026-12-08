@@ -2961,47 +2961,6 @@ UT_TEST(test_resource_x_target_x_freezes_exact_committed_generation_before_repla
 	free(source);
 }
 
-UT_TEST(test_resource_x_target_undrained_current_predecessor_shape)
-{
-	ClusterPcmOwnSnapshot current;
-
-	memset(&current, 0, sizeof(current));
-	current.tag.spcOid = 1663;
-	current.tag.dbOid = 5;
-	current.tag.relNumber = 16384;
-	current.tag.forkNum = VISIBILITYMAP_FORKNUM;
-	current.tag.blockNum = 0;
-	current.pcm_state = (uint8)PCM_STATE_N;
-	current.generation = 2;
-	current.reservation_token = 2;
-
-	/* An exact undrained predecessor plus an independently revalidated clean
-	 * N+CURRENT descriptor grants no authority.  It only permits the normal
-	 * empty-round step to return PREDECESSOR_WAIT under its original deadline. */
-	UT_ASSERT(cluster_gcs_resource_x_target_undrained_current_predecessor_exact(
-		true, false, CLUSTER_PCM_OWN_OK, &current));
-
-	/* N+PI stays on SourceSettlement's retained-release wait.  Missing pair,
-	 * non-exact candidate, active flags, and malformed identity remain closed. */
-	UT_ASSERT(!cluster_gcs_resource_x_target_undrained_current_predecessor_exact(
-		true, true, CLUSTER_PCM_OWN_OK, &current));
-	UT_ASSERT(!cluster_gcs_resource_x_target_undrained_current_predecessor_exact(
-		false, false, CLUSTER_PCM_OWN_OK, &current));
-	UT_ASSERT(!cluster_gcs_resource_x_target_undrained_current_predecessor_exact(
-		true, false, CLUSTER_PCM_OWN_STALE, &current));
-	current.flags = PCM_OWN_FLAG_REVOKING;
-	UT_ASSERT(!cluster_gcs_resource_x_target_undrained_current_predecessor_exact(
-		true, false, CLUSTER_PCM_OWN_OK, &current));
-	current.flags = 0;
-	current.generation = 0;
-	UT_ASSERT(!cluster_gcs_resource_x_target_undrained_current_predecessor_exact(
-		true, false, CLUSTER_PCM_OWN_OK, &current));
-	current.generation = 2;
-	current.reservation_token = UINT64_MAX;
-	UT_ASSERT(!cluster_gcs_resource_x_target_undrained_current_predecessor_exact(
-		true, false, CLUSTER_PCM_OWN_OK, &current));
-}
-
 UT_TEST(test_resource_x_native_target_accepts_only_exact_clean_n_before_bootstrap)
 {
 	char *source = read_gcs_block_source();
@@ -3015,7 +2974,6 @@ UT_TEST(test_resource_x_native_target_accepts_only_exact_clean_n_before_bootstra
 	const char *continuation_capture;
 	const char *retained_pair_helper;
 	const char *retained_buffer_helper;
-	const char *undrained_current_helper;
 	const char *retained_wait;
 	const char *retained_admission_recheck;
 	const char *retained_gate_recheck;
@@ -3076,11 +3034,6 @@ UT_TEST(test_resource_x_native_target_accepts_only_exact_clean_n_before_bootstra
 		= retained_pair_helper != NULL
 			  ? strstr(retained_pair_helper, "cluster_bufmgr_pcm_own_n_predecessor_observe_exact(")
 			  : NULL;
-	undrained_current_helper
-		= retained_buffer_helper != NULL
-			  ? strstr(retained_buffer_helper,
-					   "cluster_gcs_resource_x_target_undrained_current_predecessor_exact(")
-			  : NULL;
 	retained_wait = retained_buffer_helper != NULL
 						? strstr(retained_buffer_helper, "if (target_retained_release_inflight)")
 						: NULL;
@@ -3135,7 +3088,6 @@ UT_TEST(test_resource_x_native_target_accepts_only_exact_clean_n_before_bootstra
 	UT_ASSERT_NOT_NULL(continuation_capture);
 	UT_ASSERT_NOT_NULL(retained_pair_helper);
 	UT_ASSERT_NOT_NULL(retained_buffer_helper);
-	UT_ASSERT_NOT_NULL(undrained_current_helper);
 	UT_ASSERT_NOT_NULL(retained_wait);
 	UT_ASSERT_NOT_NULL(retained_admission_recheck);
 	UT_ASSERT_NOT_NULL(retained_gate_recheck);
@@ -3153,12 +3105,12 @@ UT_TEST(test_resource_x_native_target_accepts_only_exact_clean_n_before_bootstra
 	if (target_end != NULL && snapshot != NULL && n_branch != NULL && continuation_valid != NULL
 		&& continuation_classify != NULL && continuation_wait != NULL
 		&& continuation_capture != NULL && retained_pair_helper != NULL
-		&& retained_buffer_helper != NULL && undrained_current_helper != NULL
-		&& retained_wait != NULL && retained_admission_recheck != NULL
-		&& retained_gate_recheck != NULL && retained_deadline != NULL && retained_sleep != NULL
-		&& retained_continue != NULL && n_candidate != NULL && step != NULL
-		&& predecessor_wait != NULL && predecessor_deadline != NULL && predecessor_sleep != NULL
-		&& predecessor_continue != NULL && round_wait != NULL && readonly_wait != NULL) {
+		&& retained_buffer_helper != NULL && retained_wait != NULL
+		&& retained_admission_recheck != NULL && retained_gate_recheck != NULL
+		&& retained_deadline != NULL && retained_sleep != NULL && retained_continue != NULL
+		&& n_candidate != NULL && step != NULL && predecessor_wait != NULL
+		&& predecessor_deadline != NULL && predecessor_sleep != NULL && predecessor_continue != NULL
+		&& round_wait != NULL && readonly_wait != NULL) {
 		UT_ASSERT(snapshot < continuation_valid);
 		UT_ASSERT(continuation_valid < continuation_classify);
 		UT_ASSERT(continuation_classify < continuation_wait);
@@ -3166,8 +3118,6 @@ UT_TEST(test_resource_x_native_target_accepts_only_exact_clean_n_before_bootstra
 		UT_ASSERT(continuation_capture < n_branch);
 		UT_ASSERT(n_branch < retained_pair_helper);
 		UT_ASSERT(retained_pair_helper < retained_buffer_helper);
-		UT_ASSERT(retained_buffer_helper < undrained_current_helper);
-		UT_ASSERT(undrained_current_helper < n_candidate);
 		UT_ASSERT(retained_buffer_helper < n_candidate);
 		UT_ASSERT(continuation_capture < n_candidate);
 		UT_ASSERT(n_candidate < step);
@@ -3393,16 +3343,19 @@ UT_TEST(test_resource_x_direct_init_remote_carrier_is_aux_only_exact_r9_install)
 	char *source = read_gcs_block_source();
 	BufferTag tag;
 
-	/* A local VM/FSM page-init proof cannot override a current remote holder.
+	/* A local VM page-init proof cannot override a current remote holder.
 	 * Once that same exact round has a joined REMOTE_CARRIER grant/image, the
 	 * existing R9 installer may consume only its byte-exact GRANT_PENDING
 	 * reservation.  MAIN/INIT and every non-remote/non-durable proof remain
-	 * outside this user-approved seam. */
+	 * outside this user-approved seam.  FSM pages are outside PCM ownership,
+	 * so neither a remote nor a durable proof may cover one. */
 	memset(&tag, 0, sizeof(tag));
 	tag.forkNum = VISIBILITYMAP_FORKNUM;
 	UT_ASSERT(GcsBlockResourceXDirectInitProofAllowedExact(&tag, false, true));
+	UT_ASSERT(GcsBlockResourceXDirectInitProofAllowedExact(&tag, true, false));
 	tag.forkNum = FSM_FORKNUM;
-	UT_ASSERT(GcsBlockResourceXDirectInitProofAllowedExact(&tag, false, true));
+	UT_ASSERT(!GcsBlockResourceXDirectInitProofAllowedExact(&tag, false, true));
+	UT_ASSERT(!GcsBlockResourceXDirectInitProofAllowedExact(&tag, true, false));
 	tag.forkNum = MAIN_FORKNUM;
 	UT_ASSERT(!GcsBlockResourceXDirectInitProofAllowedExact(&tag, false, true));
 	tag.forkNum = INIT_FORKNUM;
@@ -3482,7 +3435,7 @@ UT_TEST(test_resource_x_source_settlement_uses_exact_typed_debt_and_ack)
 			"cluster_pcm_lock_resource_x_source_settlement_receive_begin_exact(",
 			"&prepare_observation",
 			"if (result == RESOURCE_X_APPLY_APPLIED && plan.valid)",
-			"cluster_pcm_x_revoke_finish_mode(&plan.assertion.resource, 0)",
+			"cluster_pcm_x_revoke_finish_mode(&plan.assertion.resource)",
 			"settlement_finish_mode == CLUSTER_PCM_X_REVOKE_FINISH_RETAIN",
 			"cluster_bufmgr_pcm_own_release_retained_fence_preserve_pi(",
 			"&plan.assertion.resource",
@@ -3588,7 +3541,7 @@ UT_TEST(test_resource_x_source_settlement_uses_exact_typed_debt_and_ack)
 	free(source);
 }
 
-UT_TEST(test_resource_x_source_settlement_distinguishes_retained_and_dropped_carriers)
+UT_TEST(test_resource_x_source_settlement_releases_only_retained_carriers)
 {
 	char *source = read_gcs_block_source();
 	const char *handler;
@@ -3597,7 +3550,6 @@ UT_TEST(test_resource_x_source_settlement_distinguishes_retained_and_dropped_car
 	const char *retain_branch;
 	const char *release;
 	const char *drop_branch;
-	const char *drop_complete;
 	const char *invalid_branch;
 	const char *fail_closed;
 	const char *commit;
@@ -3614,11 +3566,9 @@ UT_TEST(test_resource_x_source_settlement_distinguishes_retained_and_dropped_car
 		return;
 	}
 
-	/* MAIN/INIT keep the retained N+PI+REVOKING release.  VM/FSM have
-	 * already completed their exact unpinned DROP before the pair can become
-	 * PUBLISHED, so settlement must not look up a descriptor that no longer
-	 * exists.  Any unclassified fork remains fail closed. */
-	classify = strstr(handler, "cluster_pcm_x_revoke_finish_mode(&plan.assertion.resource, 0)");
+	/* Every PCM-tracked fork keeps the retained N+PI+REVOKING release.  FSM
+	 * and any other unclassified fork have no carrier and fail closed. */
+	classify = strstr(handler, "cluster_pcm_x_revoke_finish_mode(&plan.assertion.resource)");
 	retain_branch
 		= classify != NULL
 			  ? strstr(classify, "settlement_finish_mode == CLUSTER_PCM_X_REVOKE_FINISH_RETAIN")
@@ -3627,13 +3577,8 @@ UT_TEST(test_resource_x_source_settlement_distinguishes_retained_and_dropped_car
 		= retain_branch != NULL
 			  ? strstr(retain_branch, "cluster_bufmgr_pcm_own_release_retained_fence_preserve_pi(")
 			  : NULL;
-	drop_branch
-		= release != NULL
-			  ? strstr(release, "settlement_finish_mode == CLUSTER_PCM_X_REVOKE_FINISH_DROP")
-			  : NULL;
-	drop_complete
-		= drop_branch != NULL ? strstr(drop_branch, "carrier_release_complete = true") : NULL;
-	invalid_branch = drop_complete != NULL ? strstr(drop_complete, "else {") : NULL;
+	drop_branch = strstr(handler, "CLUSTER_PCM_X_REVOKE_FINISH_DROP");
+	invalid_branch = release != NULL ? strstr(release, "} else {") : NULL;
 	fail_closed = invalid_branch != NULL
 					  ? strstr(invalid_branch, "gcs_block_resource_x_fail_closed_current()")
 					  : NULL;
@@ -3645,15 +3590,13 @@ UT_TEST(test_resource_x_source_settlement_distinguishes_retained_and_dropped_car
 	UT_ASSERT_NOT_NULL(classify);
 	UT_ASSERT_NOT_NULL(retain_branch);
 	UT_ASSERT_NOT_NULL(release);
-	UT_ASSERT_NOT_NULL(drop_branch);
-	UT_ASSERT_NOT_NULL(drop_complete);
+	UT_ASSERT(drop_branch == NULL || drop_branch >= handler_end);
 	UT_ASSERT_NOT_NULL(invalid_branch);
 	UT_ASSERT_NOT_NULL(fail_closed);
 	UT_ASSERT_NOT_NULL(commit);
-	if (classify != NULL && retain_branch != NULL && release != NULL && drop_branch != NULL
-		&& drop_complete != NULL && invalid_branch != NULL && fail_closed != NULL && commit != NULL)
-		UT_ASSERT(classify < retain_branch && retain_branch < release && release < drop_branch
-				  && drop_branch < drop_complete && drop_complete < invalid_branch
+	if (classify != NULL && retain_branch != NULL && release != NULL && invalid_branch != NULL
+		&& fail_closed != NULL && commit != NULL)
+		UT_ASSERT(classify < retain_branch && retain_branch < release && release < invalid_branch
 				  && invalid_branch < fail_closed && fail_closed < commit && commit < handler_end);
 	free(source);
 }
@@ -3692,8 +3635,6 @@ UT_TEST(test_resource_x_type17_x_source_fences_before_retained_release)
 			"PCM-X Resource-X finish-error evidence exact",
 			"finish_result != CLUSTER_PCM_OWN_OK",
 			"cluster_pcm_lock_resource_x_source_finish_defer_exact(",
-			"if (target_x_drop)",
-			"cluster_pcm_lock_resource_x_terminal_x_revoke_finish_drop_exact(",
 			"cluster_pcm_lock_resource_x_holder_pair_publish_exact(",
 			"gcs_block_resource_x_terminal_owner_release(" };
 	char *source = read_gcs_block_source();
@@ -3917,12 +3858,14 @@ UT_TEST(test_resource_x_type17_target_x_uses_fork_exact_revoke_finish)
 	const char *helper;
 	const char *helper_end;
 	const char *finish_mode;
+	const char *non_retain_refusal;
 	const char *retain_branch;
 	const char *held_begin;
-	const char *drop_branch;
+	const char *corrupt_branch;
 	const char *ordinary_begin;
 	const char *content_drain;
 	const char *generic_finish;
+	const char *drop;
 
 	UT_ASSERT_NOT_NULL(source);
 	if (source == NULL)
@@ -3934,13 +3877,22 @@ UT_TEST(test_resource_x_type17_target_x_uses_fork_exact_revoke_finish)
 		= helper != NULL
 			  ? strstr(helper, "target_x_finish_mode\n\t\t\t= cluster_pcm_x_revoke_finish_mode(")
 			  : NULL;
-	retain_branch = finish_mode != NULL ? strstr(finish_mode, "if (target_x_retain) {") : NULL;
+	/* Only RETAIN may serve a tagless target X; FSM and any other mode are
+	 * refused before the descriptor is sampled. */
+	non_retain_refusal
+		= finish_mode != NULL
+			  ? strstr(finish_mode,
+					   "if (!target_x_retain) {\n\t\t\tfailure_stage = \"target-x-finish-mode\";")
+			  : NULL;
+	retain_branch
+		= non_retain_refusal != NULL ? strstr(non_retain_refusal, "if (target_x_retain) {") : NULL;
 	held_begin = retain_branch != NULL
 					 ? strstr(retain_branch, "cluster_bufmgr_pcm_own_begin_x_revoke_held_by_tag(")
 					 : NULL;
-	drop_branch = held_begin != NULL ? strstr(held_begin, "else if (target_x_drop)") : NULL;
-	ordinary_begin = drop_branch != NULL
-						 ? strstr(drop_branch, "cluster_bufmgr_pcm_own_begin_x_revoke(")
+	corrupt_branch
+		= held_begin != NULL ? strstr(held_begin, "own_result = CLUSTER_PCM_OWN_CORRUPT;") : NULL;
+	ordinary_begin = corrupt_branch != NULL
+						 ? strstr(corrupt_branch, "cluster_bufmgr_pcm_own_begin_x_revoke(")
 						 : NULL;
 	content_drain = ordinary_begin != NULL
 						? strstr(ordinary_begin,
@@ -3954,19 +3906,25 @@ UT_TEST(test_resource_x_type17_target_x_uses_fork_exact_revoke_finish)
 	UT_ASSERT_NOT_NULL(helper);
 	UT_ASSERT_NOT_NULL(helper_end);
 	UT_ASSERT_NOT_NULL(finish_mode);
+	UT_ASSERT_NOT_NULL(non_retain_refusal);
 	UT_ASSERT_NOT_NULL(retain_branch);
 	UT_ASSERT_NOT_NULL(held_begin);
-	UT_ASSERT_NOT_NULL(drop_branch);
+	UT_ASSERT_NOT_NULL(corrupt_branch);
 	UT_ASSERT_NOT_NULL(ordinary_begin);
 	UT_ASSERT_NOT_NULL(content_drain);
 	UT_ASSERT_NOT_NULL(generic_finish);
-	if (helper_end != NULL && finish_mode != NULL && retain_branch != NULL && held_begin != NULL
-		&& drop_branch != NULL && ordinary_begin != NULL && content_drain != NULL
-		&& generic_finish != NULL) {
-		UT_ASSERT(helper < finish_mode && finish_mode < retain_branch && retain_branch < held_begin
-				  && held_begin < drop_branch && drop_branch < ordinary_begin
+	if (helper_end != NULL && finish_mode != NULL && non_retain_refusal != NULL
+		&& retain_branch != NULL && held_begin != NULL && corrupt_branch != NULL
+		&& ordinary_begin != NULL && content_drain != NULL && generic_finish != NULL) {
+		UT_ASSERT(helper < finish_mode && finish_mode < non_retain_refusal
+				  && non_retain_refusal < retain_branch && retain_branch < held_begin
+				  && held_begin < corrupt_branch && corrupt_branch < ordinary_begin
 				  && ordinary_begin < content_drain && content_drain < generic_finish
 				  && generic_finish < helper_end);
+		drop = strstr(helper, "target_x_drop");
+		UT_ASSERT(drop == NULL || drop >= helper_end);
+		drop = strstr(helper, "CLUSTER_PCM_X_REVOKE_FINISH_DROP");
+		UT_ASSERT(drop == NULL || drop >= helper_end);
 	}
 	free(source);
 }
@@ -3985,7 +3943,6 @@ UT_TEST(test_resource_x_type17_target_drains_before_semantic_retention)
 	const char *retain;
 	const char *finish;
 	const char *second_yield;
-	const char *third_yield;
 	const char *forbidden;
 
 	UT_ASSERT_NOT_NULL(source);
@@ -4001,7 +3958,8 @@ UT_TEST(test_resource_x_type17_target_drains_before_semantic_retention)
 	yield = abort != NULL
 				? strstr(abort, "cluster_pcm_lock_resource_x_terminal_x_revoke_yield_exact(")
 				: NULL;
-	retry_return = yield != NULL ? strstr(yield, "return RESOURCE_X_APPLY_BAD_STATE;") : NULL;
+	retry_return
+		= yield != NULL ? strstr(yield, "failure_result = RESOURCE_X_APPLY_BAD_STATE;") : NULL;
 	copy = retry_return != NULL ? strstr(retry_return, "cluster_bufmgr_copy_block_for_gcs(") : NULL;
 	retain = copy != NULL
 				 ? strstr(copy, "cluster_pcm_lock_resource_x_block_to_n_prepared_x_source_exact(")
@@ -4039,92 +3997,7 @@ UT_TEST(test_resource_x_type17_target_drains_before_semantic_retention)
 		UT_ASSERT(forbidden == NULL || forbidden >= retry_return);
 		second_yield
 			= strstr(yield + 1, "cluster_pcm_lock_resource_x_terminal_x_revoke_yield_exact(");
-		third_yield = second_yield != NULL
-						  ? strstr(second_yield + 1,
-								   "cluster_pcm_lock_resource_x_terminal_x_revoke_yield_exact(")
-						  : NULL;
-		UT_ASSERT_NOT_NULL(second_yield);
-		UT_ASSERT(second_yield == NULL || second_yield < helper_end);
-		UT_ASSERT(third_yield == NULL || third_yield >= helper_end);
-	}
-	free(source);
-}
-
-UT_TEST(test_resource_x_type17_aux_drop_drains_passive_pins_before_pair)
-{
-	char *source = read_gcs_block_source();
-	const char *helper;
-	const char *helper_end;
-	const char *drop_begin;
-	const char *drop_drain;
-	const char *busy;
-	const char *abort;
-	const char *yield;
-	const char *retry_return;
-	const char *pair;
-	const char *finish;
-	const char *drop_close_branch;
-	const char *close_cover;
-	const char *publish;
-
-	UT_ASSERT_NOT_NULL(source);
-	if (source == NULL)
-		return;
-	helper = strstr(source, "\ngcs_block_pcm_x_resource_x_source_block_to_n(");
-	helper_end = helper != NULL ? strstr(helper, "\n\n/* Install the exact retained remote carrier")
-								: NULL;
-	drop_begin = helper != NULL ? strstr(helper, "else if (target_x_drop)") : NULL;
-	drop_drain = drop_begin != NULL
-					 ? strstr(drop_begin, "cluster_bufmgr_pcm_own_try_drain_drop_x_revoke(")
-					 : NULL;
-	busy = drop_drain != NULL ? strstr(drop_drain, "own_result == CLUSTER_PCM_OWN_BUSY") : NULL;
-	abort = busy != NULL ? strstr(busy, "cluster_bufmgr_pcm_own_abort_x_revoke(") : NULL;
-	yield = abort != NULL
-				? strstr(abort, "cluster_pcm_lock_resource_x_terminal_x_revoke_yield_exact(")
-				: NULL;
-	retry_return = yield != NULL ? strstr(yield, "return RESOURCE_X_APPLY_BAD_STATE;") : NULL;
-	pair = retry_return != NULL
-			   ? strstr(retry_return, "cluster_pcm_lock_resource_x_block_to_n_drop_x_source_exact(")
-			   : NULL;
-	finish = pair != NULL
-				 ? strstr(pair, "return gcs_block_resource_x_source_finish_owned_observed(")
-				 : NULL;
-	drop_close_branch = finish != NULL
-							? strstr(strstr(source, "\ngcs_block_resource_x_source_finish_owned("),
-									 "if (target_x_drop) {")
-							: NULL;
-	close_cover = drop_close_branch != NULL
-					  ? strstr(drop_close_branch,
-							   "cluster_pcm_lock_resource_x_terminal_x_revoke_finish_drop_exact(")
-					  : NULL;
-	publish = close_cover != NULL
-				  ? strstr(close_cover, "cluster_pcm_lock_resource_x_holder_pair_publish_exact(")
-				  : NULL;
-
-	UT_ASSERT_NOT_NULL(helper);
-	UT_ASSERT_NOT_NULL(helper_end);
-	UT_ASSERT_NOT_NULL(drop_begin);
-	UT_ASSERT_NOT_NULL(drop_drain);
-	UT_ASSERT_NOT_NULL(busy);
-	UT_ASSERT_NOT_NULL(abort);
-	UT_ASSERT_NOT_NULL(yield);
-	UT_ASSERT_NOT_NULL(retry_return);
-	UT_ASSERT_NOT_NULL(pair);
-	UT_ASSERT_NOT_NULL(finish);
-	UT_ASSERT_NOT_NULL(drop_close_branch);
-	UT_ASSERT_NOT_NULL(close_cover);
-	UT_ASSERT_NOT_NULL(publish);
-	if (helper_end != NULL && drop_begin != NULL && drop_drain != NULL && busy != NULL
-		&& abort != NULL && yield != NULL && retry_return != NULL && pair != NULL && finish != NULL
-		&& drop_close_branch != NULL && close_cover != NULL && publish != NULL) {
-		UT_ASSERT(drop_begin < drop_drain && drop_drain < busy && busy < abort && abort < yield
-				  && yield < retry_return && retry_return < pair && pair < finish
-				  && finish < helper_end && drop_close_branch < close_cover && close_cover < publish
-				  && publish < helper);
-		UT_ASSERT(strstr(drop_drain, "LWLockAcquire(") == NULL
-				  || strstr(drop_drain, "LWLockAcquire(") >= retry_return);
-		UT_ASSERT(strstr(drop_drain, "pg_usleep(") == NULL
-				  || strstr(drop_drain, "pg_usleep(") >= retry_return);
+		UT_ASSERT(second_yield == NULL || second_yield >= helper_end);
 	}
 	free(source);
 }
@@ -6123,10 +5996,7 @@ UT_TEST(test_resource_x_capture_domain_is_bound_at_every_real_call)
 	static const char *const domain_contract[]
 		= { "memset(continuation_out, 0, sizeof(*continuation_out))",
 			"gcs_block_resource_x_target_own_observation_result(",
-			"before, &assertion->resource, observation_unowned)",
-			"observation_result == RESOURCE_X_APPLY_NOT_FOUND",
-			"*follow_state_out = RESOURCE_X_TARGET_INSTALL_RESAMPLE",
-			"return RESOURCE_X_APPLY_APPLIED",
+			"before, &assertion->resource);",
 			"observation_result != RESOURCE_X_APPLY_APPLIED",
 			"return observation_result",
 			"cluster_pcm_lock_resource_x_bootstrap_round_target_install_capture_exact(",
@@ -6152,13 +6022,14 @@ UT_TEST(test_resource_x_capture_domain_is_bound_at_every_real_call)
 				  != NULL
 		   && cursor < end) {
 		const char *close = strstr(cursor, ");");
-		const char *mode = strstr(cursor, "aux_context != NULL && !direct_init && !join_only");
-		const char *owner = strstr(cursor, "ClusterBufferAuxiliaryObservationUnowned(");
-		const char *handle = strstr(cursor, "BufferDescriptorGetBuffer(buf)");
+		const char *state = strstr(cursor, "&target_install_follow_state,");
+		const char *mode = strstr(cursor, "aux_context");
+		const char *owner = strstr(cursor, "ObservationUnowned(");
 
 		UT_ASSERT(close && close < end);
-		UT_ASSERT(mode && owner && handle && close && mode < owner && owner < handle
-				  && handle < close);
+		UT_ASSERT(state && close && state < close);
+		UT_ASSERT(mode == NULL || (close && mode > close));
+		UT_ASSERT(owner == NULL || (close && owner > close));
 		count++;
 		cursor++;
 	}
@@ -6176,9 +6047,6 @@ UT_TEST(test_resource_x_direct_init_reprobes_exact_same_round_after_candidate_dr
 			"gcs_block_resource_x_target_install_capture_coherent(",
 			"retry_slice_us, absolute_deadline_us,",
 			"&failure_live,",
-			"aux_context != NULL && !direct_init && !join_only",
-			"ClusterBufferAuxiliaryObservationUnowned(",
-			"BufferDescriptorGetBuffer(buf)",
 			"&target_install_follow_state,",
 			"&target_install_follow)",
 			"RESOURCE_X_TARGET_INSTALL_RESAMPLE",
@@ -6645,7 +6513,7 @@ UT_TEST(test_resource_x_predecessor_wait_rechecks_gate_and_admission_after_wakeu
 int
 main(void)
 {
-	UT_PLAN(127);
+	UT_PLAN(125);
 	UT_RUN(test_resource_x_predecessor_wait_rechecks_gate_and_admission_after_wakeup);
 	UT_RUN(test_gcs_block_msg_type_enum_values_no_collision);
 	UT_RUN(test_gcs_block_payload_sizes_locked);
@@ -6712,7 +6580,6 @@ main(void)
 	UT_RUN(test_resource_x_duplicate_type15_tick_rearms_only_exact_buffer_busy);
 	UT_RUN(test_resource_x_direct_n_uses_exact_durable_storage_proof);
 	UT_RUN(test_resource_x_target_x_freezes_exact_committed_generation_before_replay);
-	UT_RUN(test_resource_x_target_undrained_current_predecessor_shape);
 	UT_RUN(test_resource_x_native_target_accepts_only_exact_clean_n_before_bootstrap);
 	UT_RUN(test_resource_x_target_preflight_waits_under_one_r7_deadline);
 	UT_RUN(test_resource_x_passive_pi_waits_for_exact_remote_image_before_x);
@@ -6720,14 +6587,13 @@ main(void)
 	UT_RUN(test_resource_x_settlement_removes_exact_wfg_before_locator_completion);
 	UT_RUN(test_resource_x_native_settlement_has_no_legacy_locator_cleanup);
 	UT_RUN(test_resource_x_source_settlement_uses_exact_typed_debt_and_ack);
-	UT_RUN(test_resource_x_source_settlement_distinguishes_retained_and_dropped_carriers);
+	UT_RUN(test_resource_x_source_settlement_releases_only_retained_carriers);
 	UT_RUN(test_resource_x_type17_x_source_fences_before_retained_release);
 	UT_RUN(test_resource_x_type17_early_stale_records_exact_failure_stage);
 	UT_RUN(test_resource_x_type17_x_source_separates_wire_and_local_fence_formations);
 	UT_RUN(test_resource_x_type17_target_x_after_l3_uses_no_legacy_shell);
 	UT_RUN(test_resource_x_type17_target_x_uses_fork_exact_revoke_finish);
 	UT_RUN(test_resource_x_type17_target_drains_before_semantic_retention);
-	UT_RUN(test_resource_x_type17_aux_drop_drains_passive_pins_before_pair);
 	UT_RUN(test_resource_x_type17_selected_s_source_reuses_fenced_pair_core);
 	UT_RUN(test_resource_x_type17_remote_s_holder_uses_exact_buffer_evidence);
 	UT_RUN(test_resource_x_type17_stable_n_replay_is_zero_mutation_and_revalidated);

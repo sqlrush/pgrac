@@ -1285,7 +1285,6 @@ typedef enum PcmResourceXClearSite {
 	RX_CLEAR_SETTLED_REQUESTER = 5,
 	RX_CLEAR_FAILED_RESTART = 6,
 	RX_CLEAR_PRE_ASSERT_DRIFT = 7,
-	RX_CLEAR_REVOKE_FINISH = 8,
 	RX_CLEAR_EVICT = 9,
 	RX_CLEAR_X_TO_S = 10,
 	RX_CLEAR_S_PREDECESSOR = 11,
@@ -23455,117 +23454,6 @@ pcm_resource_x_target_install_terminal_observation_exact(
 		   && observed->resource_x_activation_generation == 0;
 }
 
-/* A creator that deliberately dropped every pin can miss its completed
- * installation and source release. Physical replacement alone is not enough:
- * pair it with the exact existing lifecycle, and export no authority. */
-ResourceXApplyResult
-cluster_pcm_lock_resource_x_aux_creation_reobserve_exact(
-	const ResourceXAssertion *assertion, int32 master_node, uint64 formation, uint64 master_session,
-	uint64 r4_generation, uint32 requester_connection, uint32 master_connection,
-	const ResourceXCallerWitness *caller, uint64 pending_generation, uint64 reservation_token,
-	const ClusterPcmOwnSnapshot *observed)
-{
-	PcmEntryRef entry_ref;
-	PcmEntryAcquireResult acquire_result;
-	struct GrdEntry *entry;
-	const ClusterPcmResourceXBootstrapRound *round;
-	const ClusterPcmResourceXLocalOwner *owner;
-	ResourceXApplyResult history = RESOURCE_X_APPLY_NOT_FOUND;
-	ResourceXApplyResult result = RESOURCE_X_APPLY_NOT_FOUND;
-	bool same_claim;
-	uint64 attempt;
-
-	if (!resource_x_assertion_valid(assertion) || assertion->requester_node != cluster_node_id
-		|| (BufTagGetForkNum(&assertion->resource) != VISIBILITYMAP_FORKNUM
-			&& BufTagGetForkNum(&assertion->resource) != FSM_FORKNUM)
-		|| master_node < 0 || master_node >= RESOURCE_X_PROTOCOL_NODE_LIMIT || formation == 0
-		|| formation == UINT64_MAX || master_session == 0 || master_session == UINT64_MAX
-		|| r4_generation == 0 || r4_generation == UINT64_MAX || requester_connection == 0
-		|| requester_connection == UINT32_MAX || master_connection == 0
-		|| master_connection == UINT32_MAX || pending_generation >= UINT64_MAX - 1
-		|| reservation_token == 0 || reservation_token >= UINT64_MAX - 1 || caller == NULL
-		|| observed == NULL)
-		return RESOURCE_X_APPLY_INVALID;
-	if (caller->failed_attempt != 0)
-		return RESOURCE_X_APPLY_RECOVERY_BLOCKED;
-	if (observed->generation == UINT64_MAX || observed->reservation_token == UINT64_MAX)
-		return RESOURCE_X_APPLY_STALE;
-	/* The original N reservation and its first installed X still belong to
-	 * the existing path. A token cycle alone does not prove consumption. */
-	if (BufferTagsEqual(&observed->tag, &assertion->resource)
-		&& (observed->generation <= pending_generation + 1
-			|| observed->reservation_token <= reservation_token))
-		return RESOURCE_X_APPLY_NOT_FOUND;
-	if (!pcm_resource_x_caller_namespace_matches(caller, assertion, formation, master_session,
-												 r4_generation))
-		return RESOURCE_X_APPLY_STALE;
-	attempt = caller->joined_request.assertion_sequence;
-	if (attempt != 0
-		&& (caller->master_node != master_node
-			|| caller->master_ingress_connection_generation != master_connection
-			|| caller->joined_request.sender_connection_generation != requester_connection))
-		return RESOURCE_X_APPLY_STALE;
-	if (!pcm_entry_ref_acquire(&assertion->resource, false, &entry_ref, &acquire_result))
-		return RESOURCE_X_APPLY_NOT_FOUND;
-	entry = entry_ref.entry;
-	LWLockAcquire(&entry->entry_lock.lock, LW_SHARED);
-	round = &entry->resource_x_bootstrap_round;
-	owner = &entry->resource_x_local_owner;
-	if (attempt != 0 && caller->entry_binding_generation != entry_ref.binding_generation)
-		result = RESOURCE_X_APPLY_STALE;
-	else if (!cluster_pcm_lock_resource_x_gate_open_exact(formation)
-			 || !pcm_resource_x_local_owner_valid_locked(owner)
-			 || round->phase >= RESOURCE_X_BOOTSTRAP_ROUND_FAILED_CLOSED
-			 || (entry->resource_x_progress_flags & RESOURCE_X_PROGRESS_RECOVERY_BLOCKED) != 0
-			 || (entry->resource_x_progress_flags & ~RESOURCE_X_PROGRESS_KNOWN_MASK) != 0
-			 || (attempt == 0 && round->failed_attempt_floor != 0))
-		result = RESOURCE_X_APPLY_RECOVERY_BLOCKED;
-	else if (round->phase != RESOURCE_X_BOOTSTRAP_ROUND_EMPTY
-			 && !pcm_resource_x_node_request_key_matches_locked(
-				 round, assertion, master_node, formation, master_session, r4_generation,
-				 requester_connection, master_connection))
-		result = RESOURCE_X_APPLY_STALE;
-	else if (!pcm_resource_x_install_claim_valid_locked(round)
-			 || round->cancelled_attempt_floor > round->highest_attempt_floor
-			 || round->failed_attempt_floor > round->highest_attempt_floor
-			 || round->highest_attempt_floor == UINT64_MAX
-			 || (owner->state != RESOURCE_X_LOCAL_OWNER_EMPTY
-				 && !pcm_resource_x_local_owner_round_exact_locked(entry, round)))
-		result = RESOURCE_X_APPLY_RECOVERY_BLOCKED;
-	else {
-		if (attempt != 0)
-			history = pcm_resource_x_observation_history_locked(entry, attempt, false);
-		same_claim = round->install_claim_source == RESOURCE_X_INSTALL_CLAIM_DIRECT_INIT
-					 && round->install_claim_pending_generation == pending_generation
-					 && round->install_claim_reservation_token == reservation_token;
-		if (history == RESOURCE_X_APPLY_RECOVERY_BLOCKED || history == RESOURCE_X_APPLY_STALE)
-			result = history;
-		else if (history == RESOURCE_X_APPLY_DUPLICATE)
-			result = RESOURCE_X_APPLY_APPLIED;
-		else if (same_claim && round->phase == RESOURCE_X_BOOTSTRAP_ROUND_TERMINAL_X_CACHED
-				 && round->delivery_target.buffer_id_plus_one == 0
-				 && pcm_resource_x_bootstrap_round_terminal_cover_exact_locked(
-					 entry, round, &round->terminal_ref, master_session, r4_generation,
-					 pending_generation + 1))
-			result = RESOURCE_X_APPLY_APPLIED;
-		else if ((attempt == 0 || history == RESOURCE_X_APPLY_APPLIED) && !same_claim
-				 && round->failed_attempt_floor == 0 && round->cancelled_attempt_floor != 0
-				 && (round->phase == RESOURCE_X_BOOTSTRAP_ROUND_EMPTY
-						 ? (round->highest_attempt_floor == round->cancelled_attempt_floor
-							&& owner->state == RESOURCE_X_LOCAL_OWNER_EMPTY
-							&& pcm_resource_x_active_empty_locked(entry))
-						 : (round->request.assertion_sequence > round->cancelled_attempt_floor
-							&& round->request.assertion_sequence == round->highest_attempt_floor)))
-			/* The creator can miss the entire completed install before its
-			 * first head observation. Zero failure history and an exact closed
-			 * head/successor prove no old creation obligation, not old authority. */
-			result = RESOURCE_X_APPLY_APPLIED;
-	}
-	LWLockRelease(&entry->entry_lock.lock);
-	pcm_entry_ref_release(&entry_ref);
-	return result;
-}
-
 /* A process-local observer may miss any number of completed acquisitions.
  * Use the same exact-owner closed floor as caller history, not a predicted
  * physical generation or the retired acquisition floor (which also includes
@@ -25345,96 +25233,6 @@ cluster_pcm_lock_resource_x_terminal_x_revoke_revalidate_held_exact(
 	LWLockRelease(&entry->entry_lock.lock);
 	pcm_entry_ref_release(&entry_ref);
 	return matches;
-}
-
-/* VM/FSM DROP removes the exact descriptor mapping and therefore has no
- * retained N+PI carrier on which SourceSettlement can later serialize cover
- * cleanup.  Consume the old cached-X cover only after the caller presents the
- * exact post-drop generation produced from this REVOKING owner.  The
- * transition grants no authority: it only closes the terminal binding and its
- * process-local owner in one entry-lock critical section. */
-ResourceXApplyResult
-cluster_pcm_lock_resource_x_terminal_x_revoke_finish_drop_exact(
-	const ResourceXDecodedFrame *successor_block, int32 authenticated_master_node,
-	uint64 r4_record_generation, const ClusterPcmOwnSnapshot *revoking,
-	const ClusterPcmOwnSnapshot *dropped, const ResourceXLocalOwnerHandle *handle)
-{
-	ClusterPcmResourceXBootstrapRound *round;
-	ClusterPcmResourceXLocalOwner *owner;
-	ResourceXTerminalXLineage lineage;
-	ResourceXDecodedCommon holder = { 0 };
-	PcmEntryRef entry_ref;
-	PcmEntryAcquireResult acquire_result;
-	struct GrdEntry *entry;
-	ResourceXApplyResult result;
-	bool broadcast = false;
-
-	memset(&lineage, 0, sizeof(lineage));
-	if (!pcm_resource_x_local_owner_handle_valid(handle) || revoking == NULL || dropped == NULL
-		|| !pcm_resource_x_terminal_x_lineage_args_valid(successor_block, authenticated_master_node,
-														 r4_record_generation, revoking->generation)
-		|| revoking->pcm_state != (uint8)PCM_STATE_X || revoking->flags != PCM_OWN_FLAG_REVOKING
-		|| revoking->generation == 0 || revoking->generation == UINT64_MAX
-		|| revoking->reservation_token == 0 || revoking->reservation_token == UINT64_MAX
-		|| revoking->writer_activation_token != 0 || revoking->resource_x_activation_generation != 0
-		|| dropped->pcm_state != (uint8)PCM_STATE_N || dropped->flags != 0
-		|| dropped->writer_activation_token != 0 || dropped->resource_x_activation_generation != 0)
-		return RESOURCE_X_APPLY_INVALID;
-	if (!BufferTagsEqual(&revoking->tag, &dropped->tag)
-		|| !BufferTagsEqual(&revoking->tag, &successor_block->common.logical_assertion.resource)
-		|| dropped->generation != revoking->generation + 1
-		|| dropped->reservation_token != revoking->reservation_token
-		|| handle->buffer_ownership_generation != revoking->generation
-		|| revoking->reservation_token != handle->reservation_token + 1
-		|| handle->r4_record_generation != r4_record_generation)
-		return RESOURCE_X_APPLY_STALE;
-	if (!pcm_entry_ref_acquire(&revoking->tag, false, &entry_ref, &acquire_result))
-		return RESOURCE_X_APPLY_NOT_FOUND;
-	entry = entry_ref.entry;
-
-	pcm_entry_lock_exclusive(entry);
-	round = &entry->resource_x_bootstrap_round;
-	owner = &entry->resource_x_local_owner;
-	if (!pcm_resource_x_local_owner_valid_locked(owner))
-		result = RESOURCE_X_APPLY_RECOVERY_BLOCKED;
-	else if (owner->state == RESOURCE_X_LOCAL_OWNER_EMPTY)
-		result = RESOURCE_X_APPLY_NOT_FOUND;
-	else if (owner->state != RESOURCE_X_LOCAL_OWNER_REVOKING
-			 || !pcm_resource_x_local_owner_handle_equal(&owner->handle, handle)
-			 || !pcm_resource_x_local_handoff_valid(&owner->handoff)
-			 || !pcm_resource_x_local_handoff_successor_exact(
-				 &owner->handoff, successor_block, authenticated_master_node, r4_record_generation,
-				 revoking->generation)
-			 || !pcm_resource_x_local_handoff_round_current_locked(&owner->handoff, round)
-			 || !cluster_pcm_lock_resource_x_gate_open_exact(
-				 successor_block->common.resource_formation)
-			 || !pcm_resource_x_terminal_x_lineage_locked(
-				 entry, round, successor_block, authenticated_master_node, r4_record_generation,
-				 revoking->generation, false, &lineage)
-			 || !pcm_resource_x_bootstrap_round_terminal_cover_exact_locked(
-				 entry, round, &handle->ref, handle->master_session_incarnation,
-				 handle->r4_record_generation, handle->buffer_ownership_generation))
-		result = RESOURCE_X_APPLY_STALE;
-	else {
-		holder.logical_assertion = handle->ref.assertion;
-		holder.assertion_sequence = handle->ref.acquisition_generation;
-		holder.resource_formation = handle->ref.formation;
-		holder.master_session_incarnation = handle->master_session_incarnation;
-		if (!pcm_resource_x_bootstrap_round_clear_binding_locked(round, RX_CLEAR_REVOKE_FINISH,
-																 &holder)) {
-			result = RESOURCE_X_APPLY_BAD_STATE;
-			goto unlock;
-		}
-		pcm_resource_x_local_owner_clear_locked(entry);
-		broadcast = true;
-		result = RESOURCE_X_APPLY_APPLIED;
-	}
-unlock:
-	if (broadcast)
-		ConditionVariableBroadcast(&entry->wait_cv);
-	LWLockRelease(&entry->entry_lock.lock);
-	pcm_entry_ref_release(&entry_ref);
-	return result;
 }
 
 /* Return a pre-semantic terminal-X claimant to its exact bounded priority
@@ -29593,7 +29391,7 @@ pcm_resource_x_source_finish_snapshot_locked(struct GrdEntry *entry,
 			   != owner->handle.buffer_ownership_generation
 		|| out->image.body.image_envelope.source_carrier_generation
 			   != owner->handle.buffer_ownership_generation + 1
-		|| cluster_pcm_x_revoke_finish_mode(&entry->tag, 0) != CLUSTER_PCM_X_REVOKE_FINISH_RETAIN
+		|| cluster_pcm_x_revoke_finish_mode(&entry->tag) != CLUSTER_PCM_X_REVOKE_FINISH_RETAIN
 		|| !pcm_resource_x_local_handoff_successor_exact(handoff, &out->block, handoff->master_node,
 														 owner->handle.r4_record_generation,
 														 owner->handle.buffer_ownership_generation)
@@ -29724,7 +29522,7 @@ cluster_pcm_lock_resource_x_source_drain_defer_exact(const ResourceXDecodedFrame
 		|| block->payload_bytes != RESOURCE_X_CONTROL_V1_BYTES
 		|| block->common.observed_mode != PCM_STATE_X || block->common.target_mode != PCM_STATE_N
 		|| block->common.source_candidate != 1 || block->common.retain_pi_if_dirty != 1
-		|| cluster_pcm_x_revoke_finish_mode(&block->common.logical_assertion.resource, 0)
+		|| cluster_pcm_x_revoke_finish_mode(&block->common.logical_assertion.resource)
 			   != CLUSTER_PCM_X_REVOKE_FINISH_RETAIN
 		|| authenticated_connection_generation == 0 || r4_record_generation == 0
 		|| r4_record_generation == UINT64_MAX)
@@ -30109,13 +29907,12 @@ pcm_resource_x_block_to_n_source_exact_internal(
 	}
 	if (prepared_x_source != NULL || x_owner != NULL
 		|| required_x_finish_mode != CLUSTER_PCM_X_REVOKE_FINISH_INVALID) {
-		if (prepared_x_source == NULL || x_owner == NULL || shared_s_source)
+		if (prepared_x_source == NULL || x_owner == NULL || shared_s_source
+			|| required_x_finish_mode != CLUSTER_PCM_X_REVOKE_FINISH_RETAIN
+			|| cluster_pcm_x_revoke_finish_mode(&block->common.logical_assertion.resource)
+				   != required_x_finish_mode)
 			return RESOURCE_X_APPLY_INVALID;
-		if ((required_x_finish_mode != CLUSTER_PCM_X_REVOKE_FINISH_RETAIN
-			 && required_x_finish_mode != CLUSTER_PCM_X_REVOKE_FINISH_DROP)
-			|| !pcm_resource_x_local_owner_handle_valid(x_owner)
-			|| cluster_pcm_x_revoke_finish_mode(&block->common.logical_assertion.resource, 0)
-				   != required_x_finish_mode
+		if (!pcm_resource_x_local_owner_handle_valid(x_owner)
 			|| !BufferTagsEqual(&prepared_x_source->tag, &block->common.logical_assertion.resource)
 			|| prepared_x_source->pcm_state != (uint8)PCM_STATE_X
 			|| prepared_x_source->flags != PCM_OWN_FLAG_REVOKING
@@ -30256,7 +30053,7 @@ pcm_resource_x_block_to_n_source_exact_internal(
 		  && entry->x_holder_node == -1 && pg_atomic_read_u32(&entry->s_holders_bitmap) == 0;
 	/* The prepared terminal-X predicate is the remote-master provenance
 	 * class added for a holder whose local GRD is only an N mirror.  A
-	 * self-master DROP is instead admitted by local_grd_source below; its
+	 * self-master prepared source is instead admitted by local_grd_source; its
 	 * exact REVOKING snapshot remains a physical-finish fence and must not
 	 * replace or veto that canonical local GRD authority. */
 	if (prepared_x_source_exact && authenticated_master_node != cluster_node_id
@@ -30276,7 +30073,6 @@ pcm_resource_x_block_to_n_source_exact_internal(
 		ResourceXApplyResult result;
 		bool exact_existing;
 		bool exact_existing_drained;
-		bool exact_drop_episode_restart = false;
 		bool canonical_successor;
 
 		exact_existing
@@ -30352,7 +30148,7 @@ pcm_resource_x_block_to_n_source_exact_internal(
 			  && entry->x_holder_node == -1 && pg_atomic_read_u32(&entry->s_holders_bitmap) == 0;
 		/* Descriptor generations order one physical carrier episode only.
 		 * A later proven current-X acquisition has the same canonical order
-		 * for local/remote masters and RETAIN/DROP.  Neither a bare mirror nor
+		 * for local and remote masters.  Neither a bare mirror nor
 		 * a larger base without the exact current owner/cover supplies it. */
 		canonical_successor
 			= result == RESOURCE_X_APPLY_APPLIED && physical_current_x
@@ -30362,14 +30158,6 @@ pcm_resource_x_block_to_n_source_exact_internal(
 				  || (old_image.common.flags == RESOURCE_X_COMMON_FLAG_AUTHORITY_WITH_IMAGE
 					  && block->common.base_authority_generation
 							 == old_image.common.authority_generation));
-		if (result == RESOURCE_X_APPLY_APPLIED && prepared_terminal_x_source_exact
-			&& required_x_finish_mode == CLUSTER_PCM_X_REVOKE_FINISH_DROP
-			&& (decoded_image.body.image_envelope.source_carrier_generation
-					== old_image.body.image_envelope.source_carrier_generation
-				&& resource_x_assertion_equal(&block->common.logical_assertion,
-											  &old_status.common.logical_assertion)
-				&& status_record.logical_generation > state->holder_status.logical_generation))
-			exact_drop_episode_restart = true;
 		if (result != RESOURCE_X_APPLY_APPLIED
 			|| (!local_grd_source && !installed_remote_source && !prepared_remote_s_source
 				&& !prepared_terminal_x_source_exact)
@@ -30393,7 +30181,7 @@ pcm_resource_x_block_to_n_source_exact_internal(
 				&& status_record.logical_generation <= state->holder_status.logical_generation)
 			|| (decoded_image.body.image_envelope.source_carrier_generation
 					<= old_image.body.image_envelope.source_carrier_generation
-				&& !exact_drop_episode_restart && !canonical_successor)) {
+				&& !canonical_successor)) {
 			LWLockRelease(&entry->entry_lock.lock);
 			pcm_entry_ref_release(&entry_ref);
 			return result == RESOURCE_X_APPLY_RECOVERY_BLOCKED ? result : RESOURCE_X_APPLY_STALE;
@@ -31126,20 +30914,6 @@ cluster_pcm_lock_resource_x_block_to_n_source_exact(const ResourceXDecodedFrame 
 	return pcm_resource_x_block_to_n_source_exact_internal(
 		block, authenticated_master_node, blocked_status, image_envelope, NULL, -1, 0,
 		InvalidXLogRecPtr, 0, 0, NULL, NULL, CLUSTER_PCM_X_REVOKE_FINISH_INVALID, holder_first);
-}
-
-ResourceXApplyResult
-cluster_pcm_lock_resource_x_block_to_n_drop_x_source_exact(
-	const ResourceXDecodedFrame *block, int32 authenticated_master_node,
-	const ResourceXDecodedFrame *blocked_status, const ResourceXDecodedFrame *image_envelope,
-	const ClusterPcmOwnSnapshot *revoking, const ResourceXLocalOwnerHandle *owner,
-	ClusterPageWalRefV1 *holder_first)
-{
-	if (revoking == NULL || owner == NULL)
-		return RESOURCE_X_APPLY_INVALID;
-	return pcm_resource_x_block_to_n_source_exact_internal(
-		block, authenticated_master_node, blocked_status, image_envelope, NULL, -1, 0,
-		InvalidXLogRecPtr, 0, 0, revoking, owner, CLUSTER_PCM_X_REVOKE_FINISH_DROP, holder_first);
 }
 
 ResourceXApplyResult

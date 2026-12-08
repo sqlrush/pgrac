@@ -191,9 +191,7 @@ join_unexpected(const char *name)
 #define gcs_block_resource_x_first_failure_record(f) ((void)(f))
 #define gcs_block_resource_x_target_acquire_internal_trace_impl cell_full_driver
 #define cluster_pcm_lock_resource_x_caller_observe_exact join_observe
-#define gcs_block_resource_x_aux_creation_reobserve_coherent(...) join_unexpected("direct init")
 #define cluster_bufmgr_pcm_own_n_direct_init_candidate_exact(...) join_unexpected("direct init")
-#define ClusterBufferAuxiliaryObservationUnowned(...) join_unexpected("pinless auxiliary")
 #define gcs_block_resource_x_bootstrap_request_stage_exact(...)                                    \
 	join_unexpected("new bootstrap stage")
 #define gcs_block_resource_x_native_assert_stage_exact(...) join_unexpected("new assert stage")
@@ -221,9 +219,7 @@ join_unexpected(const char *name)
 #undef cluster_pcm_lock_resource_x_bootstrap_round_wait_caller_exact
 #undef gcs_block_resource_x_native_assert_stage_exact
 #undef gcs_block_resource_x_bootstrap_request_stage_exact
-#undef ClusterBufferAuxiliaryObservationUnowned
 #undef cluster_bufmgr_pcm_own_n_direct_init_candidate_exact
-#undef gcs_block_resource_x_aux_creation_reobserve_coherent
 #undef cluster_pcm_lock_resource_x_caller_observe_exact
 #undef gcs_block_resource_x_target_acquire_internal_trace_impl
 #undef gcs_block_resource_x_first_failure_record
@@ -281,8 +277,7 @@ static ResourceXApplyResult
 cell_resume_writer(BufferDesc *buf, const BufferTag *tag, uint64 r4, uint64 *deadline,
 				   ResourceXAcquisitionRef *ref)
 {
-	ResourceXApplyResult result
-		= cell_full_driver(buf, tag, r4, 0, 0, false, deadline, NULL, NULL, NULL, ref);
+	ResourceXApplyResult result = cell_full_driver(buf, tag, r4, 0, 0, false, deadline, NULL, ref);
 	printf("# full driver result=%d reason=%s attempt=" UINT64_FORMAT "\n", result,
 		   gcs_resource_x_acquire_diagnostic.valid ? gcs_resource_x_acquire_diagnostic.reason
 												   : "none",

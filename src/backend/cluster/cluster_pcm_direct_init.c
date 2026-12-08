@@ -32,7 +32,7 @@ cluster_pcm_direct_init_resident_vm(ClusterPcmDirectInitKind kind,
 static bool
 cluster_pcm_direct_init_kind_valid(ClusterPcmDirectInitKind kind)
 {
-	return kind >= CLUSTER_PCM_DIRECT_INIT_READ_MISS && kind <= CLUSTER_PCM_DIRECT_INIT_FSM;
+	return kind >= CLUSTER_PCM_DIRECT_INIT_READ_MISS && kind <= CLUSTER_PCM_DIRECT_INIT_VM;
 }
 
 static ClusterPcmOwnResult
@@ -43,6 +43,9 @@ cluster_pcm_direct_init_snapshot_validate(ClusterPcmDirectInitKind kind,
 	bool valid_page_kind;
 
 	if (!cluster_pcm_direct_init_kind_valid(kind) || snapshot == NULL)
+		return CLUSTER_PCM_OWN_INVALID;
+	/* FSM pages are outside PCM ownership; no direct-init kind may cover one. */
+	if (snapshot->tag.forkNum == FSM_FORKNUM)
 		return CLUSTER_PCM_OWN_INVALID;
 
 	live_result = cluster_pcm_own_classify_live_flags(snapshot->flags, snapshot->reservation_token);
@@ -61,7 +64,7 @@ cluster_pcm_direct_init_snapshot_validate(ClusterPcmDirectInitKind kind,
 		|| snapshot->resource_x_activation_generation != 0 || !snapshot->page_is_new)
 		return CLUSTER_PCM_OWN_STALE;
 
-	valid_page_kind = kind == CLUSTER_PCM_DIRECT_INIT_VM || kind == CLUSTER_PCM_DIRECT_INIT_FSM;
+	valid_page_kind = kind == CLUSTER_PCM_DIRECT_INIT_VM;
 	if (valid_page_kind) {
 		if ((snapshot->buf_state & BM_VALID) == 0 || (snapshot->buf_state & BM_IO_IN_PROGRESS) != 0)
 			return CLUSTER_PCM_OWN_STALE;
@@ -69,8 +72,7 @@ cluster_pcm_direct_init_snapshot_validate(ClusterPcmDirectInitKind kind,
 			   || (snapshot->buf_state & BM_IO_IN_PROGRESS) == 0)
 		return CLUSTER_PCM_OWN_STALE;
 
-	if ((kind == CLUSTER_PCM_DIRECT_INIT_VM && snapshot->tag.forkNum != VISIBILITYMAP_FORKNUM)
-		|| (kind == CLUSTER_PCM_DIRECT_INIT_FSM && snapshot->tag.forkNum != FSM_FORKNUM))
+	if (kind == CLUSTER_PCM_DIRECT_INIT_VM && snapshot->tag.forkNum != VISIBILITYMAP_FORKNUM)
 		return CLUSTER_PCM_OWN_STALE;
 
 	return CLUSTER_PCM_OWN_OK;
@@ -140,6 +142,8 @@ cluster_pcm_direct_init_target_shape_validate(ClusterPcmDirectInitKind kind,
 
 	if (!cluster_pcm_direct_init_kind_valid(kind) || snapshot == NULL)
 		return CLUSTER_PCM_OWN_INVALID;
+	if (snapshot->tag.forkNum == FSM_FORKNUM)
+		return CLUSTER_PCM_OWN_INVALID;
 	if (snapshot->buf_id < 0 || snapshot->private_refcount <= 0
 		|| BUF_STATE_GET_REFCOUNT(snapshot->buf_state) == 0
 		|| (snapshot->buf_state & BM_TAG_VALID) == 0
@@ -150,20 +154,19 @@ cluster_pcm_direct_init_target_shape_validate(ClusterPcmDirectInitKind kind,
 		|| !snapshot->page_is_new)
 		return CLUSTER_PCM_OWN_STALE;
 
-	valid_page_kind = kind == CLUSTER_PCM_DIRECT_INIT_VM || kind == CLUSTER_PCM_DIRECT_INIT_FSM;
+	valid_page_kind = kind == CLUSTER_PCM_DIRECT_INIT_VM;
 	if (valid_page_kind) {
 		if ((snapshot->buf_state & BM_VALID) == 0 || (snapshot->buf_state & BM_IO_IN_PROGRESS) != 0)
 			return CLUSTER_PCM_OWN_STALE;
 	} else if ((snapshot->buf_state & BM_VALID) != 0
 			   || (snapshot->buf_state & BM_IO_IN_PROGRESS) == 0)
 		return CLUSTER_PCM_OWN_STALE;
-	if ((kind == CLUSTER_PCM_DIRECT_INIT_VM && snapshot->tag.forkNum != VISIBILITYMAP_FORKNUM)
-		|| (kind == CLUSTER_PCM_DIRECT_INIT_FSM && snapshot->tag.forkNum != FSM_FORKNUM))
+	if (kind == CLUSTER_PCM_DIRECT_INIT_VM && snapshot->tag.forkNum != VISIBILITYMAP_FORKNUM)
 		return CLUSTER_PCM_OWN_STALE;
 	return CLUSTER_PCM_OWN_OK;
 }
 
-/* A second VM/FSM initializer may observe the exact GRANT_PENDING sidecar
+/* A second VM initializer may observe the exact GRANT_PENDING sidecar
  * published by the process-local proof owner.  This predicate grants no
  * initialization authority and cannot arm a proof: it only validates the
  * immutable known-new shape needed to join that existing Resource-X round. */
@@ -173,8 +176,8 @@ cluster_pcm_direct_init_aux_pending_observer_validate(ClusterPcmDirectInitKind k
 {
 	ClusterPcmOwnResult live_result;
 
-	if ((kind != CLUSTER_PCM_DIRECT_INIT_VM && kind != CLUSTER_PCM_DIRECT_INIT_FSM)
-		|| snapshot == NULL)
+	if (kind != CLUSTER_PCM_DIRECT_INIT_VM || snapshot == NULL
+		|| snapshot->tag.forkNum == FSM_FORKNUM)
 		return CLUSTER_PCM_OWN_INVALID;
 	if (snapshot->generation == UINT64_MAX)
 		return CLUSTER_PCM_OWN_EXHAUSTED;

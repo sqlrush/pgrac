@@ -12535,8 +12535,6 @@ gcs_block_pcm_trace_refusal(const ClusterPcmOwnFinishRefusal *refusal)
 	case CLUSTER_PCM_OWN_FINISH_REFUSAL_IO_IN_PROGRESS:
 	case CLUSTER_PCM_OWN_FINISH_REFUSAL_DATA_IO_RETRY:
 		return CLWAIT_GUARD_IO;
-	case CLUSTER_PCM_OWN_FINISH_REFUSAL_VM_FSM_PINNED:
-		return CLWAIT_GUARD_RETAINED;
 	case CLUSTER_PCM_OWN_FINISH_REFUSAL_LIVE_FLAGS:
 		return CLWAIT_GUARD_FLAGS;
 	default:
@@ -12787,7 +12785,7 @@ gcs_block_resource_x_acquire_s_source_finish_owned(const ResourceXDecodedFrame *
 		return gcs_block_resource_x_acquire_s_read_finish_owned(block, master, r4_generation, buf,
 																caller_prepared);
 	if (buf == NULL || r4_generation == 0 || r4_generation == UINT64_MAX
-		|| cluster_pcm_x_revoke_finish_mode(&block->common.logical_assertion.resource, 0)
+		|| cluster_pcm_x_revoke_finish_mode(&block->common.logical_assertion.resource)
 			   != CLUSTER_PCM_X_REVOKE_FINISH_RETAIN
 		|| cluster_pcm_lock_resource_x_acquire_s_source_snapshot_exact(
 			   block, master, &buffer_id, &prepared, &image, &pair_state)
@@ -12884,8 +12882,7 @@ gcs_block_resource_x_source_finish_owned(
 	uint64 writer_r4_generation, BufferDesc *buf, ClusterPcmOwnSnapshot revoking,
 	const ResourceXDecodedFrame *image, ClusterPcmOwnHeldXRevoke held_x_revoke,
 	ResourceXLocalOwnerHandle target_revoke_owner, volatile bool held_x_revoke_active,
-	bool target_revoke_owner_held, bool tagless_target_x, bool target_x_drop,
-	ResourceXApplyResult result)
+	bool target_revoke_owner_held, bool tagless_target_x, ResourceXApplyResult result)
 {
 	MemoryContext error_context = CurrentMemoryContext;
 	ClusterPcmOwnFinishRefusal finish_refusal;
@@ -12901,7 +12898,7 @@ gcs_block_resource_x_source_finish_owned(
 	XLogRecPtr page_lsn;
 
 	if (block->has_acquire_decision) {
-		if (held_x_revoke_active || target_revoke_owner_held || tagless_target_x || target_x_drop) {
+		if (held_x_revoke_active || target_revoke_owner_held || tagless_target_x) {
 			gcs_block_resource_x_fail_closed_current();
 			if (held_x_revoke_active)
 				(void)cluster_bufmgr_pcm_own_abandon_held_x_revoke_after_fail_closed(
@@ -13005,9 +13002,7 @@ gcs_block_resource_x_source_finish_owned(
 		if (finish_result == CLUSTER_PCM_OWN_BUSY
 			&& (finish_refusal.reason == CLUSTER_PCM_OWN_FINISH_REFUSAL_CONTENT_LOCK
 				|| finish_refusal.reason == CLUSTER_PCM_OWN_FINISH_REFUSAL_IO_IN_PROGRESS
-				|| finish_refusal.reason == CLUSTER_PCM_OWN_FINISH_REFUSAL_DATA_IO_RETRY
-				|| (!tagless_target_x
-					&& finish_refusal.reason == CLUSTER_PCM_OWN_FINISH_REFUSAL_VM_FSM_PINNED))) {
+				|| finish_refusal.reason == CLUSTER_PCM_OWN_FINISH_REFUSAL_DATA_IO_RETRY)) {
 			if (held_x_revoke_active && target_revoke_owner_held
 				&& cluster_bufmgr_pcm_own_validate_held_x_revoke(&held_x_revoke)
 					   == CLUSTER_PCM_OWN_OK
@@ -13074,24 +13069,6 @@ gcs_block_resource_x_source_finish_owned(
 		cluster_content_trace_emit(&trace, &content_cut);
 		return refusal_result;
 	}
-	if (target_x_drop) {
-		/* VM/FSM DROP has already removed the exact descriptor mapping, so it
-		 * cannot preserve the cached-X cover for the N+PI SourceSettlement
-		 * path.  Close that cover and the exact REVOKING owner together after
-		 * the physical generation commit, while the retained pair still blocks
-		 * any successor bootstrap. */
-		pair_result = cluster_pcm_lock_resource_x_terminal_x_revoke_finish_drop_exact(
-			block, authenticated_master_node, writer_r4_generation, &revoking, &retained,
-			&target_revoke_owner);
-		if (pair_result != RESOURCE_X_APPLY_APPLIED) {
-			/* The physical drop is irreversible.  Preserve the entry-local owner
-			 * and cover as ambiguity evidence after closing the current gate. */
-			gcs_block_resource_x_fail_closed_current();
-			return RESOURCE_X_APPLY_RECOVERY_BLOCKED;
-		}
-		memset(&target_revoke_owner, 0, sizeof(target_revoke_owner));
-		target_revoke_owner_held = false;
-	}
 	pair_result = cluster_pcm_lock_resource_x_holder_pair_publish_exact(
 		&block->common.logical_assertion, block->common.assertion_sequence,
 		authenticated_master_node, block->common.master_session_incarnation);
@@ -13116,8 +13093,8 @@ gcs_block_resource_x_source_finish_owned_observed(
 	uint64 writer_r4_generation, BufferDesc *buf, ClusterPcmOwnSnapshot revoking,
 	const ResourceXDecodedFrame *image, ClusterPcmOwnHeldXRevoke held_x_revoke,
 	ResourceXLocalOwnerHandle target_revoke_owner, volatile bool held_x_revoke_active,
-	bool target_revoke_owner_held, bool tagless_target_x, bool target_x_drop,
-	ResourceXApplyResult result, const ClusterWaitPcmAdmission *admission)
+	bool target_revoke_owner_held, bool tagless_target_x, ResourceXApplyResult result,
+	const ClusterWaitPcmAdmission *admission)
 {
 	ClusterContentTraceServiceScope scope;
 	volatile ResourceXApplyResult observed;
@@ -13126,7 +13103,7 @@ gcs_block_resource_x_source_finish_owned_observed(
 		return gcs_block_resource_x_source_finish_owned(
 			block, authenticated_master_node, writer_r4_generation, buf, revoking, image,
 			held_x_revoke, target_revoke_owner, held_x_revoke_active, target_revoke_owner_held,
-			tagless_target_x, target_x_drop, result);
+			tagless_target_x, result);
 	gcs_block_pcm_service_begin(&scope, &block->common, CLWAIT_SITE_PCM_SOURCE_FINISH,
 								authenticated_master_node, writer_r4_generation, admission);
 	PG_TRY();
@@ -13134,7 +13111,7 @@ gcs_block_resource_x_source_finish_owned_observed(
 		observed = gcs_block_resource_x_source_finish_owned(
 			block, authenticated_master_node, writer_r4_generation, buf, revoking, image,
 			held_x_revoke, target_revoke_owner, held_x_revoke_active, target_revoke_owner_held,
-			tagless_target_x, target_x_drop, result);
+			tagless_target_x, result);
 	}
 	PG_FINALLY();
 	{
@@ -13281,7 +13258,6 @@ gcs_block_pcm_x_resource_x_source_block_to_n(const ResourceXDecodedFrame *block,
 	bool control_s_loan = false;
 	ResourceXDecodedAcquireIntent control_episode;
 	bool tagless_target_x = false;
-	bool target_x_drop = false;
 	bool target_x_retain = false;
 	bool target_revoke_owner_held = false;
 	bool revoke_started = false;
@@ -13376,10 +13352,9 @@ gcs_block_pcm_x_resource_x_source_block_to_n(const ResourceXDecodedFrame *block,
 	tagless_target_x = source_mode == (uint8)PCM_STATE_X;
 	if (tagless_target_x) {
 		target_x_finish_mode
-			= cluster_pcm_x_revoke_finish_mode(&block->common.logical_assertion.resource, 0);
+			= cluster_pcm_x_revoke_finish_mode(&block->common.logical_assertion.resource);
 		target_x_retain = target_x_finish_mode == CLUSTER_PCM_X_REVOKE_FINISH_RETAIN;
-		target_x_drop = target_x_finish_mode == CLUSTER_PCM_X_REVOKE_FINISH_DROP;
-		if (!target_x_retain && !target_x_drop) {
+		if (!target_x_retain) {
 			failure_stage = "target-x-finish-mode";
 			failure_result = RESOURCE_X_APPLY_RECOVERY_BLOCKED;
 			goto pre_retained_failure;
@@ -13559,9 +13534,7 @@ gcs_block_pcm_x_resource_x_source_block_to_n(const ResourceXDecodedFrame *block,
 					revoking = held_x_revoke.revoking;
 					held_x_revoke_active = true;
 				}
-			} else if (target_x_drop)
-				own_result = cluster_bufmgr_pcm_own_begin_x_revoke(buf, &current, &revoking);
-			else
+			} else
 				own_result = CLUSTER_PCM_OWN_CORRUPT;
 		} else
 			own_result = cluster_bufmgr_pcm_own_begin_x_revoke(buf, &current, &revoking);
@@ -13663,45 +13636,6 @@ gcs_block_pcm_x_resource_x_source_block_to_n(const ResourceXDecodedFrame *block,
 			goto pre_retained_failure;
 		}
 	}
-	if (tagless_target_x && target_x_drop && !semantic_retained) {
-		ResourceXApplyResult yield_result;
-
-		failure_stage = "terminal-aux-pin-drain";
-		own_result = cluster_bufmgr_pcm_own_try_drain_drop_x_revoke(buf, &revoking);
-		if (own_result == CLUSTER_PCM_OWN_BUSY) {
-			/* REVOKING already refuses every new passive VM/FSM first pin.
-			 * A nonzero refcount therefore names only predecessors.  Do not
-			 * wait in DATA/LMON or publish the pair: restore exact X and yield
-			 * the existing terminal owner to the same HANDOFF identity. */
-			own_result = cluster_bufmgr_pcm_own_abort_x_revoke(buf, &revoking);
-			if (own_result != CLUSTER_PCM_OWN_OK) {
-				gcs_block_resource_x_fail_closed_current();
-				(void)gcs_block_resource_x_terminal_owner_release(&target_revoke_owner,
-																  &target_revoke_owner_held);
-				return RESOURCE_X_APPLY_RECOVERY_BLOCKED;
-			}
-			revoke_started = false;
-			yield_result = cluster_pcm_lock_resource_x_terminal_x_revoke_yield_exact(
-				&target_revoke_owner, gcs_block_pcm_x_monotonic_us());
-			if (yield_result != RESOURCE_X_APPLY_APPLIED) {
-				gcs_block_resource_x_fail_closed_current();
-				if (target_revoke_owner_held)
-					(void)cluster_pcm_lock_resource_x_terminal_x_revoke_release_exact(
-						&target_revoke_owner);
-				target_revoke_owner_held = false;
-				return RESOURCE_X_APPLY_RECOVERY_BLOCKED;
-			}
-			memset(&target_revoke_owner, 0, sizeof(target_revoke_owner));
-			target_revoke_owner_held = false;
-			return RESOURCE_X_APPLY_BAD_STATE;
-		}
-		if (own_result != CLUSTER_PCM_OWN_OK) {
-			failure_result = own_result == CLUSTER_PCM_OWN_STALE
-								 ? RESOURCE_X_APPLY_STALE
-								 : RESOURCE_X_APPLY_RECOVERY_BLOCKED;
-			goto pre_retained_failure;
-		}
-	}
 	if (!semantic_retained) {
 		failure_stage = "source-copy";
 		/* Both the receiving current holder and the original master must
@@ -13754,11 +13688,6 @@ gcs_block_pcm_x_resource_x_source_block_to_n(const ResourceXDecodedFrame *block,
 					block, authenticated_master_node, &status, &image, &revoking, buffer_id,
 					r4_record_generation, page_lsn, page_scn,
 					image.body.image_envelope.page_checksum);
-			else if (tagless_target_x && target_x_drop)
-				result = cluster_pcm_lock_resource_x_block_to_n_drop_x_source_exact(
-					block, authenticated_master_node, &status, &image, &revoking,
-					&target_revoke_owner,
-					semantic_retained ? NULL : (ClusterPageWalRefV1 *)&page_first);
 			else if (tagless_target_x && target_x_retain)
 				result = cluster_pcm_lock_resource_x_block_to_n_prepared_x_source_exact(
 					block, authenticated_master_node, &status, &image, &revoking,
@@ -13834,7 +13763,7 @@ gcs_block_pcm_x_resource_x_source_block_to_n(const ResourceXDecodedFrame *block,
 	return gcs_block_resource_x_source_finish_owned_observed(
 		block, authenticated_master_node, writer_r4_generation, buf, revoking, &image,
 		held_x_revoke, target_revoke_owner, held_x_revoke_active, target_revoke_owner_held,
-		tagless_target_x, target_x_drop, result, NULL);
+		tagless_target_x, result, NULL);
 
 pre_retained_failure:
 	(void)cluster_page_wal_ref_release_v1((ClusterPageWalRefV1 *)&page_first);
@@ -16181,7 +16110,7 @@ gcs_block_resource_x_source_finish_run_exact(const ResourceXAcquisitionRef *ref,
 	return gcs_block_resource_x_source_finish_owned_observed(
 		&claim.block, master_node, admission->record_generation,
 		GetBufferDescriptor(claim.buffer_id), held.revoking, &claim.image, held, claim.owner, true,
-		true, true, false, RESOURCE_X_APPLY_APPLIED, observation);
+		true, true, RESOURCE_X_APPLY_APPLIED, observation);
 }
 
 ResourceXApplyResult
@@ -16843,7 +16772,7 @@ cluster_gcs_block_resource_x_source_drain_tick(const ResourceXSourceDrainWork *w
 							result = gcs_block_resource_x_source_finish_owned_observed(
 								&block, master, admission.record_generation,
 								GetBufferDescriptor(buffer_id), prepared, &image, held_x, owner,
-								false, false, false, false, RESOURCE_X_APPLY_APPLIED, &observation);
+								false, false, false, RESOURCE_X_APPLY_APPLIED, &observation);
 						}
 					}
 				} else {
@@ -18649,7 +18578,7 @@ gcs_block_resource_x_source_settlement_run(const ClusterICEnvelope *env,
 		if (loan != RESOURCE_X_APPLY_NOT_FOUND && loan != RESOURCE_X_APPLY_APPLIED
 			&& loan != RESOURCE_X_APPLY_DUPLICATE)
 			return loan;
-		settlement_finish_mode = cluster_pcm_x_revoke_finish_mode(&plan.assertion.resource, 0);
+		settlement_finish_mode = cluster_pcm_x_revoke_finish_mode(&plan.assertion.resource);
 		if (loan == RESOURCE_X_APPLY_DUPLICATE)
 			carrier_release_complete = true;
 		else if (loan == RESOURCE_X_APPLY_APPLIED) {
@@ -18694,11 +18623,6 @@ gcs_block_resource_x_source_settlement_run(const ClusterICEnvelope *env,
 				gcs_block_resource_x_fail_closed_current();
 				return RESOURCE_X_APPLY_RECOVERY_BLOCKED;
 			}
-		} else if (settlement_finish_mode == CLUSTER_PCM_X_REVOKE_FINISH_DROP) {
-			/* VM/FSM publish this exact pair only after the unpinned DROP and
-			 * terminal-cover close both succeed.  No BufferDesc remains to
-			 * release; prepare already revalidated the PUBLISHED pair identity. */
-			carrier_release_complete = true;
 		} else {
 			gcs_block_resource_x_source_settlement_failure_record(
 				settlement, NULL, RESOURCE_X_SOURCE_SETTLEMENT_STAGE_LOCAL_RELEASE,
@@ -19098,32 +19022,14 @@ gcs_block_resource_x_target_install_snapshot_result(ClusterPcmOwnResult snapshot
 	return RESOURCE_X_APPLY_RECOVERY_BLOCKED;
 }
 
-/* A descriptor observed after deliberate unpin is not a retained identity.
- * The caller computes unowned from its handoff context, never from the new
- * occupant's writer flags. A torn generation remains a hard contradiction. */
+/* The caller's pinned descriptor is its retained identity.  A different tag
+ * or a torn generation is a hard contradiction for that observation. */
 static ResourceXApplyResult
 gcs_block_resource_x_target_own_observation_result(const ClusterPcmOwnSnapshot *own,
-												   const BufferTag *resource, bool unowned)
+												   const BufferTag *resource)
 {
-	if (own->generation == UINT64_MAX)
+	if (own->generation == UINT64_MAX || !BufferTagsEqual(&own->tag, resource))
 		return RESOURCE_X_APPLY_STALE;
-	if (!BufferTagsEqual(&own->tag, resource))
-		return unowned ? RESOURCE_X_APPLY_NOT_FOUND : RESOURCE_X_APPLY_STALE;
-	/* Tag equality does not make an unpinned auxiliary handle read-ready.
-	 * BufferAlloc publishes the tag before input I/O, and SourceSettlement
-	 * may leave an invalid CURRENT image for the next ordinary reader.
-	 * Return both pre-read and in-read windows to the original pin owner:
-	 * it can start/wait for ReadBuffer I/O and redo every pre-use check.
-	 * Do not relax the shared N assertion or retained/delivery predicates. */
-	if (unowned && cluster_pcm_x_revoke_finish_mode(resource, 0) == CLUSTER_PCM_X_REVOKE_FINISH_DROP
-		&& own->pcm_state == (uint8)PCM_STATE_N && own->buffer_type == (uint8)BUF_TYPE_CURRENT
-		&& own->flags == 0 && own->writer_activation_token == 0
-		&& own->resource_x_activation_generation == 0 && own->reservation_token != UINT64_MAX
-		&& (own->semantic_buf_state & (BM_TAG_VALID | BM_VALID)) == BM_TAG_VALID
-		&& (own->semantic_buf_state
-			& (BM_IO_ERROR | BM_DIRTY | BM_JUST_DIRTIED | BM_CHECKPOINT_NEEDED))
-			   == 0)
-		return RESOURCE_X_APPLY_NOT_FOUND;
 	return RESOURCE_X_APPLY_APPLIED;
 }
 
@@ -19136,7 +19042,7 @@ gcs_block_resource_x_target_install_capture_coherent(
 	uint64 resource_formation, uint64 master_session_incarnation, uint64 r4_record_generation,
 	uint32 requester_sender_connection_generation, uint32 master_ingress_connection_generation,
 	uint64 retry_slice_us, uint64 caller_absolute_deadline_us, const ClusterPcmOwnSnapshot *before,
-	bool observation_unowned, ResourceXTargetInstallFollowState *follow_state_out,
+	ResourceXTargetInstallFollowState *follow_state_out,
 	ResourceXTargetInstallContinuation *continuation_out)
 {
 	ClusterPcmOwnSnapshot after;
@@ -19154,14 +19060,9 @@ gcs_block_resource_x_target_install_capture_coherent(
 		return RESOURCE_X_APPLY_INVALID;
 	/* A fresh B returned by a failed header check need not still describe
 	 * this resource.  Coherent B-E-B equality cannot repair that lost
-	 * domain.  Discard only an explicitly unowned observation before E;
-	 * the original caller owns relookup/read and every new pre-use check. */
-	observation_result = gcs_block_resource_x_target_own_observation_result(
-		before, &assertion->resource, observation_unowned);
-	if (observation_result == RESOURCE_X_APPLY_NOT_FOUND) {
-		*follow_state_out = RESOURCE_X_TARGET_INSTALL_RESAMPLE;
-		return RESOURCE_X_APPLY_APPLIED;
-	}
+	 * domain, so the observation is refused before E. */
+	observation_result
+		= gcs_block_resource_x_target_own_observation_result(before, &assertion->resource);
 	if (observation_result != RESOURCE_X_APPLY_APPLIED)
 		return observation_result;
 	memset(&candidate, 0, sizeof(candidate));
@@ -19373,40 +19274,10 @@ gcs_block_resource_x_requester_wait_note(GcsResourceXWaitDiagnostic *diagnostic,
 }
 
 
-/* A creation observer is not an authority carrier. The entry decides only
- * whether its original obligation is gone; B-E-B keeps that decision from
- * being combined with an unrelated physical sample. */
-static ResourceXApplyResult
-gcs_block_resource_x_aux_creation_reobserve_coherent(
-	BufferDesc *buf, const ResourceXAssertion *assertion, int32 master_node, uint64 formation,
-	uint64 master_session, uint64 r4_generation, uint32 requester_connection,
-	uint32 master_connection, const ResourceXCallerWitness *caller, uint64 pending_generation,
-	uint64 reservation_token, const ClusterPcmOwnSnapshot *before)
-{
-	ResourceXApplyResult result;
-	ClusterPcmOwnSnapshot after;
-	ClusterPcmOwnResult sampled;
-
-	if (!ClusterBufferDirectInitObservationUnowned(BufferDescriptorGetBuffer(buf)))
-		return RESOURCE_X_APPLY_NOT_FOUND;
-	result = cluster_pcm_lock_resource_x_aux_creation_reobserve_exact(
-		assertion, master_node, formation, master_session, r4_generation, requester_connection,
-		master_connection, caller, pending_generation, reservation_token, before);
-	if (result == RESOURCE_X_APPLY_NOT_FOUND)
-		return result;
-	sampled = cluster_bufmgr_pcm_own_snapshot(buf, &after);
-	if (sampled != CLUSTER_PCM_OWN_OK)
-		return gcs_block_resource_x_target_install_snapshot_result(sampled);
-	if (!cluster_pcm_own_snapshot_equal_exact(before, &after))
-		return RESOURCE_X_APPLY_DUPLICATE;
-	return result;
-}
-
 static ResourceXApplyResult gcs_block_resource_x_target_acquire_internal_trace_impl(
 	BufferDesc *buf, const BufferTag *expected_resource, uint64 r4_record_generation,
 	uint64 direct_init_ownership_generation, uint64 direct_init_reservation_token, bool join_only,
-	uint64 *absolute_deadline_us_io, ResourceXAuxiliaryAcquireContext *aux_context,
-	bool *creation_reobserve_out, bool *pass_deferred, ResourceXAcquisitionRef *ref_out);
+	uint64 *absolute_deadline_us_io, bool *pass_deferred, ResourceXAcquisitionRef *ref_out);
 
 /* A completed ordinary X keeps node residency independently of its original
  * executor. Export its original ref to the existing writer/use ledger; this
@@ -19415,7 +19286,7 @@ static ResourceXApplyResult
 gcs_block_resource_x_acquire_cached_x_ref_exact(BufferDesc *buf, const BufferTag *expected_resource,
 												uint64 r4_record_generation,
 												const uint64 *absolute_deadline_us_io,
-												bool auxiliary, ResourceXAcquisitionRef *ref_out)
+												ResourceXAcquisitionRef *ref_out)
 {
 	ClusterPcmOwnSnapshot own;
 	ClusterWriterFailure cause = { 0 };
@@ -19443,10 +19314,6 @@ gcs_block_resource_x_acquire_cached_x_ref_exact(BufferDesc *buf, const BufferTag
 		|| (pg_atomic_read_u64(&ClusterPcmOwnArray[buf->buf_id].write_io_generation) & 1) != 0)
 		return RESOURCE_X_APPLY_NOT_FOUND;
 	if (!BufferTagsEqual(&own.tag, expected_resource)) {
-		/* Only the original auxiliary owner can classify an unpinned
-		 * descriptor's reuse as caller-owned repin rather than stale. */
-		if (auxiliary)
-			return RESOURCE_X_APPLY_NOT_FOUND;
 		cluster_writer_failure_set(&cause, __func__, __LINE__, "cached_buffer_tag_exact", false,
 								   true);
 		return gcs_block_cached_writer_refused(buf, expected_resource, RESOURCE_X_APPLY_STALE,
@@ -19487,8 +19354,6 @@ gcs_block_resource_x_acquire_cached_x_ref_exact(BufferDesc *buf, const BufferTag
 									   true);
 			result = RESOURCE_X_APPLY_RECOVERY_BLOCKED;
 		} else if (!BufferTagsEqual(&after.tag, expected_resource)) {
-			if (auxiliary)
-				return RESOURCE_X_APPLY_NOT_FOUND;
 			cluster_writer_failure_set(&cause, __func__, __LINE__, "cached_buffer_tag_exact", false,
 									   true);
 			result = RESOURCE_X_APPLY_STALE;
@@ -19511,8 +19376,8 @@ gcs_block_resource_x_acquire_cached_x_ref_exact(BufferDesc *buf, const BufferTag
 										  cause.request.assertion_sequence, session, -1,
 										  buf->buf_id, &after);
 			}
-			if (auxiliary || !absolute_deadline_us_io)
-				return RESOURCE_X_APPLY_NOT_FOUND; /* Original acquisition/repin driver. */
+			if (!absolute_deadline_us_io)
+				return RESOURCE_X_APPLY_NOT_FOUND; /* Original acquisition driver. */
 		}
 	}
 	if (cause.predicate)
@@ -19539,11 +19404,12 @@ gcs_block_resource_x_defer_unjoined_pass(ResourceXBootstrapRoundAction action,
 /* Keep the existing trace bracket around cached ordinary use and the
  * original non-cached/direct-init owner. */
 static ResourceXApplyResult
-gcs_block_resource_x_target_acquire_internal(
-	BufferDesc *buf, const BufferTag *expected_resource, uint64 r4_record_generation,
-	uint64 direct_init_ownership_generation, uint64 direct_init_reservation_token, bool join_only,
-	uint64 *absolute_deadline_us_io, ResourceXAuxiliaryAcquireContext *aux_context,
-	bool *creation_reobserve_out, bool *pass_deferred, ResourceXAcquisitionRef *ref_out)
+gcs_block_resource_x_target_acquire_internal(BufferDesc *buf, const BufferTag *expected_resource,
+											 uint64 r4_record_generation,
+											 uint64 direct_init_ownership_generation,
+											 uint64 direct_init_reservation_token, bool join_only,
+											 uint64 *absolute_deadline_us_io, bool *pass_deferred,
+											 ResourceXAcquisitionRef *ref_out)
 {
 	ClusterXpScope trace;
 	ResourceXApplyResult result;
@@ -19553,15 +19419,14 @@ gcs_block_resource_x_target_acquire_internal(
 		if (expected_resource != NULL && direct_init_ownership_generation == 0
 			&& direct_init_reservation_token == 0 && !join_only) {
 			result = gcs_block_resource_x_acquire_cached_x_ref_exact(
-				buf, expected_resource, r4_record_generation, absolute_deadline_us_io,
-				aux_context != NULL, ref_out);
+				buf, expected_resource, r4_record_generation, absolute_deadline_us_io, ref_out);
 			if (result != RESOURCE_X_APPLY_NOT_FOUND)
 				return result;
 		}
 		return gcs_block_resource_x_target_acquire_internal_trace_impl(
 			buf, expected_resource, r4_record_generation, direct_init_ownership_generation,
-			direct_init_reservation_token, join_only, absolute_deadline_us_io, aux_context,
-			creation_reobserve_out, pass_deferred, ref_out);
+			direct_init_reservation_token, join_only, absolute_deadline_us_io, pass_deferred,
+			ref_out);
 	}
 	cluster_xp_begin(&trace, CLXP_RESOURCE_X_ACQUIRE);
 	PG_TRY();
@@ -19570,13 +19435,12 @@ gcs_block_resource_x_target_acquire_internal(
 		if (expected_resource != NULL && direct_init_ownership_generation == 0
 			&& direct_init_reservation_token == 0 && !join_only)
 			result = gcs_block_resource_x_acquire_cached_x_ref_exact(
-				buf, expected_resource, r4_record_generation, absolute_deadline_us_io,
-				aux_context != NULL, ref_out);
+				buf, expected_resource, r4_record_generation, absolute_deadline_us_io, ref_out);
 		if (result == RESOURCE_X_APPLY_NOT_FOUND)
 			result = gcs_block_resource_x_target_acquire_internal_trace_impl(
 				buf, expected_resource, r4_record_generation, direct_init_ownership_generation,
-				direct_init_reservation_token, join_only, absolute_deadline_us_io, aux_context,
-				creation_reobserve_out, pass_deferred, ref_out);
+				direct_init_reservation_token, join_only, absolute_deadline_us_io, pass_deferred,
+				ref_out);
 	}
 	PG_FINALLY();
 	{
@@ -19734,8 +19598,7 @@ static ResourceXApplyResult
 gcs_block_resource_x_target_acquire_internal_trace_impl(
 	BufferDesc *buf, const BufferTag *expected_resource, uint64 r4_record_generation,
 	uint64 direct_init_ownership_generation, uint64 direct_init_reservation_token, bool join_only,
-	uint64 *absolute_deadline_us_io, ResourceXAuxiliaryAcquireContext *aux_context,
-	bool *creation_reobserve_out, bool *pass_deferred, ResourceXAcquisitionRef *ref_out)
+	uint64 *absolute_deadline_us_io, bool *pass_deferred, ResourceXAcquisitionRef *ref_out)
 {
 	BufferTag resource;
 	ClusterPcmOwnSnapshot own;
@@ -19755,9 +19618,7 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(
 	ResourceXBootstrapRoundFailureSnapshot failure_round;
 	ResourceXTargetInstallContinuation target_install_follow;
 	ResourceXCallerWitness local_caller_witness;
-	ResourceXCallerWitness creation_caller = { 0 };
-	ResourceXCallerWitness *caller_witness
-		= aux_context != NULL ? &aux_context->caller : &local_caller_witness;
+	ResourceXCallerWitness *caller_witness = &local_caller_witness;
 	GcsResourceXWaitDiagnostic wait_diagnostic = { 0 };
 	ResourceXTargetInstallFollowState target_install_follow_state
 		= RESOURCE_X_TARGET_INSTALL_INVALID;
@@ -19805,7 +19666,6 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(
 	int32 terminal_master_node = -1;
 	bool cached_local_x = false;
 	bool direct_init;
-	bool creation_reobserve = false;
 	bool direct_init_pending_n = false;
 	bool dispatch_admission_current = false;
 	bool dispatch_gate_session_current = false;
@@ -19834,8 +19694,6 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(
 	const char *volatile diagnostic_stage = "entry";
 
 	gcs_resource_x_acquire_diagnostic.valid = false;
-	if (creation_reobserve_out != NULL)
-		*creation_reobserve_out = false;
 	if (ref_out != NULL)
 		memset(ref_out, 0, sizeof(*ref_out));
 	memset(&own, 0, sizeof(own));
@@ -19867,12 +19725,6 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(
 			return result;
 	}
 	diagnostic_request_sequence = gcs_block_resource_x_next_diagnostic_request_sequence();
-	if (aux_context != NULL) {
-		if (aux_context->diagnostic_request_sequence == 0)
-			aux_context->diagnostic_request_sequence = diagnostic_request_sequence;
-		diagnostic_request_sequence = aux_context->diagnostic_request_sequence;
-		wait_diagnostic.state = aux_context->wait_state;
-	}
 	wait_diagnostic.tag = &resource;
 	wait_diagnostic.caller = caller_witness;
 	wait_diagnostic.request_sequence = diagnostic_request_sequence;
@@ -20099,7 +19951,7 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(
 				/* A wait/step or the pre-use check may have dropped the old
 				 * witness. Hand control to the pinned ordinary owner before
 				 * another observation can attach this caller to a new head. */
-				if (expected_resource != NULL && !direct_init && !join_only && aux_context == NULL
+				if (expected_resource != NULL && !direct_init && !join_only
 					&& absolute_deadline_us_io != NULL
 					&& caller_witness->joined_request.assertion_sequence == 0
 					&& caller_witness->reobserve_attempt != 0
@@ -20119,9 +19971,6 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(
 					break;
 				}
 				target_retained_release_inflight = false;
-				if (direct_init && creation_caller.joined_request.assertion_sequence == 0
-					&& caller_witness->joined_request.assertion_sequence != 0)
-					creation_caller = *caller_witness;
 				result = cluster_pcm_lock_resource_x_caller_observe_exact(
 					&assertion, gate.formation, master_session, admission.record_generation,
 					caller_witness);
@@ -20140,9 +19989,6 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(
 					diagnostic_stage = "caller-history-reject";
 					break;
 				}
-				if (direct_init && creation_caller.joined_request.assertion_sequence == 0
-					&& caller_witness->joined_request.assertion_sequence != 0)
-					creation_caller = *caller_witness;
 				target_retained_release_post_mutation = false;
 				memset(&own, 0, sizeof(own));
 				diagnostic_stage = "own-snapshot";
@@ -20154,64 +20000,10 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(
 								 : RESOURCE_X_APPLY_RECOVERY_BLOCKED;
 					break;
 				}
-				if (direct_init && !join_only && creation_reobserve_out != NULL
-					&& (BufTagGetForkNum(&resource) == VISIBILITYMAP_FORKNUM
-						|| BufTagGetForkNum(&resource) == FSM_FORKNUM)) {
-					result = gcs_block_resource_x_aux_creation_reobserve_coherent(
-						buf, &assertion, master_node, gate.formation, master_session,
-						admission.record_generation, requester_sender_connection_generation,
-						master_ingress_connection_generation, &creation_caller,
-						direct_init_ownership_generation, direct_init_reservation_token, &own);
-					if (result == RESOURCE_X_APPLY_DUPLICATE) {
-						gcs_block_resource_x_requester_wait_note(&wait_diagnostic,
-																 PCM_RX_WAIT_OBSERVATION);
-						continue;
-					}
-					if (result == RESOURCE_X_APPLY_APPLIED) {
-						creation_reobserve = true;
-						diagnostic_stage = "auxiliary-creation-reobserve";
-						gcs_block_resource_x_requester_wait_note(&wait_diagnostic,
-																 PCM_RX_WAIT_OBSERVATION);
-						result = RESOURCE_X_APPLY_NOT_FOUND;
-						break;
-					}
-					if (result != RESOURCE_X_APPLY_NOT_FOUND)
-						break;
-				}
-				result = gcs_block_resource_x_target_own_observation_result(
-					&own, &assertion.resource,
-					aux_context != NULL && !direct_init && !join_only
-						&& ClusterBufferAuxiliaryObservationUnowned(
-							BufferDescriptorGetBuffer(buf)));
-				if (result != RESOURCE_X_APPLY_APPLIED) {
-					if (result == RESOURCE_X_APPLY_NOT_FOUND && aux_context != NULL) {
-						aux_context->reobserve = true;
-						if (aux_context->reobserve_count < UINT64_MAX)
-							aux_context->reobserve_count++;
-						diagnostic_stage = "auxiliary-handle-reobserve";
-						gcs_block_resource_x_requester_wait_note(&wait_diagnostic,
-																 PCM_RX_WAIT_OBSERVATION);
-						if (aux_context->reobserve_count == 1)
-							ereport(
-								LOG,
-								(errmsg_internal(
-									 "Resource-X auxiliary observation needs requalification"),
-								 errdetail(
-									 "PGRAC_FAMILY=RESOURCE_X_DIAGNOSTIC "
-									 "PGRAC_REASON=AUX_HANDLE_REOBSERVE request=" UINT64_FORMAT
-									 " buffer=%d tag=%u/%u/%u/%u/%u observed=%u/%u/%u/%u/%u "
-									 "age_us=" UINT64_FORMAT " action=caller_owned_repin "
-									 "own_pcm=%u own_type=%u own_flags=%u own_semantic_state=%u",
-									 diagnostic_request_sequence, buf->buf_id, resource.spcOid,
-									 resource.dbOid, resource.relNumber, (unsigned)resource.forkNum,
-									 resource.blockNum, own.tag.spcOid, own.tag.dbOid,
-									 own.tag.relNumber, (unsigned)own.tag.forkNum, own.tag.blockNum,
-									 wait_diagnostic.state.total_age_us, (unsigned)own.pcm_state,
-									 (unsigned)own.buffer_type, own.flags,
-									 own.semantic_buf_state)));
-					}
+				result
+					= gcs_block_resource_x_target_own_observation_result(&own, &assertion.resource);
+				if (result != RESOURCE_X_APPLY_APPLIED)
 					break;
-				}
 				if (target_install_follow.valid) {
 					diagnostic_stage = "target-install-follow-classify";
 					diagnostic_follow_attempt = target_install_follow.acquisition_generation;
@@ -20375,11 +20167,7 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(
 						buf, &assertion, master_node, gate.formation, master_session,
 						admission.record_generation, requester_sender_connection_generation,
 						master_ingress_connection_generation, retry_slice_us, absolute_deadline_us,
-						&own,
-						aux_context != NULL && !direct_init && !join_only
-							&& ClusterBufferAuxiliaryObservationUnowned(
-								BufferDescriptorGetBuffer(buf)),
-						&target_install_follow_state, &target_install_follow);
+						&own, &target_install_follow_state, &target_install_follow);
 				if (target_install_observation_result != RESOURCE_X_APPLY_APPLIED) {
 					result = target_install_observation_result;
 					break;
@@ -20423,9 +20211,6 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(
 												requester_sender_connection_generation,
 												master_ingress_connection_generation,
 												retry_slice_us, absolute_deadline_us, &failure_live,
-												aux_context != NULL && !direct_init && !join_only
-													&& ClusterBufferAuxiliaryObservationUnowned(
-														BufferDescriptorGetBuffer(buf)),
 												&target_install_follow_state,
 												&target_install_follow);
 										if (target_install_observation_result
@@ -20466,11 +20251,8 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(
 								buf, &assertion, master_node, gate.formation, master_session,
 								admission.record_generation, requester_sender_connection_generation,
 								master_ingress_connection_generation, retry_slice_us,
-								absolute_deadline_us, &own,
-								aux_context != NULL && !direct_init && !join_only
-									&& ClusterBufferAuxiliaryObservationUnowned(
-										BufferDescriptorGetBuffer(buf)),
-								&target_install_follow_state, &target_install_follow);
+								absolute_deadline_us, &own, &target_install_follow_state,
+								&target_install_follow);
 						if (target_install_observation_result != RESOURCE_X_APPLY_APPLIED) {
 							result = target_install_observation_result;
 							break;
@@ -20521,7 +20303,6 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(
 							ClusterPcmOwnResult current_candidate_result = CLUSTER_PCM_OWN_INVALID;
 							bool pair_exact;
 							bool buffer_exact = false;
-							bool undrained_current_predecessor = false;
 
 							diagnostic_stage = "n-predecessor-observe";
 							pair_exact
@@ -20553,15 +20334,7 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(
 								  && (own.flags == PCM_OWN_FLAG_REVOKING || pair_exact);
 							target_retained_release_post_mutation
 								= target_retained_release_inflight && own.flags == 0;
-							if (pair_exact && !buffer_exact && own.flags == 0) {
-								/* DROP's clean CURRENT and retained PI classification
-								 * came from one physical observation above. Neither
-								 * grants authority or consumes the predecessor. */
-								undrained_current_predecessor
-									= cluster_gcs_resource_x_target_undrained_current_predecessor_exact(
-										pair_exact, buffer_exact, current_candidate_result, &own);
-							}
-							if ((pair_exact && !buffer_exact && !undrained_current_predecessor)
+							if ((pair_exact && !buffer_exact)
 								|| (own.flags == PCM_OWN_FLAG_REVOKING
 									&& !target_retained_release_inflight)) {
 								memset(&resampled, 0, sizeof(resampled));
@@ -20596,9 +20369,6 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(
 											requester_sender_connection_generation,
 											master_ingress_connection_generation, retry_slice_us,
 											absolute_deadline_us, &failure_live,
-											aux_context != NULL && !direct_init && !join_only
-												&& ClusterBufferAuxiliaryObservationUnowned(
-													BufferDescriptorGetBuffer(buf)),
 											&target_install_follow_state, &target_install_follow);
 									if (target_install_observation_result
 										!= RESOURCE_X_APPLY_APPLIED) {
@@ -20788,9 +20558,6 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(
 				if (cached_local_x)
 					cluster_content_trace_pair_event(BufferDescriptorGetBuffer(buf),
 													 CLPAIR_CACHED_X_SAMPLE, 0);
-				if (direct_init && creation_caller.joined_request.assertion_sequence == 0
-					&& caller_witness->joined_request.assertion_sequence != 0)
-					creation_caller = *caller_witness;
 
 			target_install_terminal_recheck:
 				if (action == RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED
@@ -20940,16 +20707,6 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(
 					/* The terminal entry cannot signal native IO completion. The
 					 * buffer CV helper enrolls before rereading this exact sample. */
 					diagnostic_stage = "terminal-buffer-io";
-					if (aux_context != NULL
-						&& ClusterBufferAuxiliaryObservationUnowned(
-							BufferDescriptorGetBuffer(buf))) {
-						/* Only the ordinary owner can repin this auxiliary tag. */
-						aux_context->reobserve = true;
-						if (aux_context->reobserve_count < UINT64_MAX)
-							aux_context->reobserve_count++;
-						result = RESOURCE_X_APPLY_NOT_FOUND;
-						break;
-					}
 					gcs_block_resource_x_requester_wait_note(&wait_diagnostic,
 															 PCM_RX_WAIT_TERMINAL);
 					result = cluster_bufmgr_pcm_wait_native_change(
@@ -21370,7 +21127,6 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(
 								 * Keep the caller deadline while leaving that
 								 * retired, non-authoritative attempt. */
 								memset(caller_witness, 0, sizeof(*caller_witness));
-								memset(&creation_caller, 0, sizeof(creation_caller));
 								master_node = rebound_master_node;
 								master_session = rebound_master_session;
 								requester_sender_connection_generation
@@ -21511,32 +21267,6 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(
 		return result;
 	if (pass_deferred != NULL && *pass_deferred)
 		return result;
-	if (creation_reobserve) {
-		Assert(result == RESOURCE_X_APPLY_NOT_FOUND);
-		Assert(creation_reobserve_out != NULL);
-		memset(ref_out, 0, sizeof(*ref_out));
-		*creation_reobserve_out = true;
-		ereport(LOG,
-				(errmsg_internal("Resource-X auxiliary creation observation retired"),
-				 errdetail("PGRAC_FAMILY=RESOURCE_X_DIAGNOSTIC "
-						   "PGRAC_REASON=AUX_CREATION_REOBSERVE request=" UINT64_FORMAT
-						   " tag=%u/%u/%u/%u/%u pending_generation=" UINT64_FORMAT
-						   " pending_token=" UINT64_FORMAT " observed_generation=" UINT64_FORMAT
-						   " observed_token=" UINT64_FORMAT " action=caller_owned_repin",
-						   diagnostic_request_sequence, resource.spcOid, resource.dbOid,
-						   resource.relNumber, (unsigned)resource.forkNum, resource.blockNum,
-						   direct_init_ownership_generation, direct_init_reservation_token,
-						   own.generation, own.reservation_token)));
-		return result;
-	}
-	if (aux_context != NULL) {
-		aux_context->wait_state = wait_diagnostic.state;
-		if (aux_context->reobserve) {
-			Assert(result == RESOURCE_X_APPLY_NOT_FOUND);
-			memset(ref_out, 0, sizeof(*ref_out));
-			return result;
-		}
-	}
 	if (result != RESOURCE_X_APPLY_APPLIED && !first_failure_recorded) {
 		memset(&failure_round, 0, sizeof(failure_round));
 		failure_snapshot_result
@@ -21978,7 +21708,7 @@ cluster_gcs_resource_x_target_acquire_exact(BufferDesc *buf, uint64 r4_record_ge
 											ResourceXAcquisitionRef *ref_out)
 {
 	return gcs_block_resource_x_target_acquire_internal(buf, NULL, r4_record_generation, 0, 0,
-														false, NULL, NULL, NULL, NULL, ref_out);
+														false, NULL, NULL, ref_out);
 }
 
 ResourceXApplyResult
@@ -21991,56 +21721,25 @@ cluster_gcs_resource_x_target_acquire_until_exact(
 	if (expected_resource == NULL || absolute_deadline_us_io == NULL)
 		return RESOURCE_X_APPLY_INVALID;
 	return gcs_block_resource_x_target_acquire_internal(
-		buf, expected_resource, r4_record_generation, 0, 0, false, absolute_deadline_us_io, NULL,
-		NULL, pass_deferred, ref_out);
+		buf, expected_resource, r4_record_generation, 0, 0, false, absolute_deadline_us_io,
+		pass_deferred, ref_out);
 }
 
 ResourceXApplyResult
-cluster_gcs_resource_x_target_acquire_reobserve_exact(BufferDesc *buf,
-													  const BufferTag *expected_resource,
-													  uint64 r4_record_generation,
-													  ResourceXAuxiliaryAcquireContext *context,
-													  ResourceXAcquisitionRef *ref_out)
+cluster_gcs_resource_x_target_direct_init_acquire_exact(BufferDesc *buf,
+														const BufferTag *expected_resource,
+														uint64 r4_record_generation,
+														uint64 direct_init_ownership_generation,
+														uint64 direct_init_reservation_token,
+														ResourceXAcquisitionRef *ref_out)
 {
-	/* A previous non-authoritative result must never survive a later genuine
-	 * namespace/input rejection and turn it into a clean retry upstream. */
-	if (context != NULL)
-		context->reobserve = false;
-	if (ref_out != NULL)
-		memset(ref_out, 0, sizeof(*ref_out));
-	if (context == NULL || expected_resource == NULL || buf == NULL || ref_out == NULL
-		|| r4_record_generation == 0 || r4_record_generation == UINT64_MAX
-		|| (BufTagGetForkNum(expected_resource) != VISIBILITYMAP_FORKNUM
-			&& BufTagGetForkNum(expected_resource) != FSM_FORKNUM))
-		return RESOURCE_X_APPLY_INVALID;
-	if (!context->active) {
-		memset(context, 0, sizeof(*context));
-		context->resource = *expected_resource;
-		context->r4_record_generation = r4_record_generation;
-		context->active = true;
-	} else if (!BufferTagsEqual(&context->resource, expected_resource)
-			   || context->r4_record_generation != r4_record_generation)
-		return RESOURCE_X_APPLY_STALE;
-	return gcs_block_resource_x_target_acquire_internal(
-		buf, expected_resource, r4_record_generation, 0, 0, false, &context->absolute_deadline_us,
-		context, NULL, NULL, ref_out);
-}
-
-ResourceXApplyResult
-cluster_gcs_resource_x_target_direct_init_acquire_exact(
-	BufferDesc *buf, const BufferTag *expected_resource, uint64 r4_record_generation,
-	uint64 direct_init_ownership_generation, uint64 direct_init_reservation_token,
-	bool *creation_reobserve_out, ResourceXAcquisitionRef *ref_out)
-{
-	if (creation_reobserve_out != NULL)
-		*creation_reobserve_out = false;
 	if (ref_out != NULL)
 		memset(ref_out, 0, sizeof(*ref_out));
 	if (expected_resource == NULL || direct_init_reservation_token == 0)
 		return RESOURCE_X_APPLY_INVALID;
 	return gcs_block_resource_x_target_acquire_internal(
 		buf, expected_resource, r4_record_generation, direct_init_ownership_generation,
-		direct_init_reservation_token, false, NULL, NULL, creation_reobserve_out, NULL, ref_out);
+		direct_init_reservation_token, false, NULL, NULL, ref_out);
 }
 
 ResourceXApplyResult
@@ -22054,7 +21753,7 @@ cluster_gcs_resource_x_target_direct_init_join_exact(BufferDesc *buf,
 		return RESOURCE_X_APPLY_INVALID;
 	return gcs_block_resource_x_target_acquire_internal(
 		buf, expected_resource, 0, direct_init_ownership_generation, direct_init_reservation_token,
-		true, NULL, NULL, NULL, NULL, ref_out);
+		true, NULL, NULL, ref_out);
 }
 
 ResourceXApplyResult

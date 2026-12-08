@@ -182,7 +182,7 @@ cell_capture(const ClusterPcmOwnSnapshot *sample, uint64 deadline,
 		&request_buf, &r->request.logical_assertion, r->current_master_node, r->resource_formation,
 		r->master_session_incarnation, r->r4_record_generation,
 		r->requester_sender_connection_generation, r->master_ingress_connection_generation, 10000,
-		deadline, sample, false, state, follow);
+		deadline, sample, state, follow);
 }
 
 /* Capture while the original cached X has reversible output IO. The old
@@ -653,8 +653,8 @@ terminal_io_case(TerminalIOCut cut)
 	after_io_step = terminal_io_after_step;
 	join_iterations = 0;
 	deadline = io_deadline = fake_pcm_clock_us + 4321000;
-	result = cell_full_driver(&request_buf, &request_buf.tag, 77, 0, 0, false, &deadline, NULL,
-							  NULL, soft ? &deferred : NULL, &ref);
+	result = cell_full_driver(&request_buf, &request_buf.tag, 77, 0, 0, false, &deadline,
+							  soft ? &deferred : NULL, &ref);
 	after_io_step = NULL;
 	fake_cv_sleep_hook = NULL;
 	UT_ASSERT(!inject_joined_io_witness);

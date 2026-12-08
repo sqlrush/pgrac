@@ -362,8 +362,8 @@ extern void ClusterObserveBufferBarrierReceipt(ClusterBufferBarrierSiteId site_i
 											uint64 proof_mask);
 /* PGRAC: EXCLUSIVE lock that hands a nested-guard BARRIER_CLOSED refusal or
  * pre-mutation Resource-X drift back to the caller (false, nothing held)
- * instead of raising an ERROR.  pin_replaced reports that a deliberate
- * VM/FSM pin handoff let the old numeric BufferDesc be reused. */
+ * instead of raising an ERROR.  pin_replaced is kept for callers and is
+ * always false: no auxiliary pin handoff releases the caller's pin. */
 extern bool ClusterLockBufferExclusiveBarrierAware(Buffer buffer,
 											 ClusterBufferBarrierSiteId site_id,
 											 bool *pin_replaced);
@@ -379,8 +379,6 @@ extern bool
 ClusterLockBufferExclusiveAuxiliaryAliasAware(Buffer *buffer, Buffer *alias,
 											  const ClusterBufferBarrierSiteId *site,
 											  struct ResourceXAuxiliaryAcquireContext *context);
-extern bool ClusterBufferAuxiliaryObservationUnowned(Buffer buffer);
-extern bool ClusterBufferDirectInitObservationUnowned(Buffer buffer);
 /* PGRAC: EXCLUSIVE lock for pass-based auxiliary work.  False is a clean
  * pre-content-X Resource-X retry; the caller retains only its original pin. */
 extern bool ClusterLockBufferExclusiveRetryAware(Buffer buffer);
@@ -388,12 +386,12 @@ extern bool ClusterLockBufferExclusiveRetryAware(Buffer buffer);
 extern bool ClusterLockBufferForCleanout(Buffer buffer, bool before_publication);
 /* PGRAC: SHARE counterpart with the same clean-refusal contract. */
 extern bool ClusterLockBufferShareBarrierAware(Buffer buffer);
-/* PGRAC: operation-scoped PCM-X direct-init entrances for zero VM/FSM pages. */
+/* PGRAC: operation-scoped PCM-X direct-init entrance for zero VM pages.
+ * FSM pages are not PCM-tracked and initialize under a plain LockBuffer. */
 /* Returns InvalidBuffer when the caller's pin was deliberately released for
  * a Resource-X wait and the old descriptor was reused.  The relation-level
- * VM/FSM reader must obtain a fresh pin and restart its exact init path. */
+ * VM reader must obtain a fresh pin and restart its exact init path. */
 extern Buffer LockBufferForVisibilityMapPageInit(Buffer buffer);
-extern Buffer LockBufferForFreeSpaceMapPageInit(Buffer buffer);
 extern bool ConditionalLockBuffer(Buffer buffer);
 /* As above; non-NULL pin_invalid is always set. True requests a normal
  * reread, not a busy-lock retry. The caller must still own a releasable pin. */

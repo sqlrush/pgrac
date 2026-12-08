@@ -108,8 +108,7 @@ static ResourceXApplyResult
 gcs_block_resource_x_target_acquire_internal_trace_impl(BufferDesc *buf, const BufferTag *tag,
 														uint64 r4, uint64 native, uint64 token,
 														bool join, uint64 *deadline,
-														ResourceXAuxiliaryAcquireContext *aux,
-														bool *creation, bool *pass_deferred,
+														bool *pass_deferred,
 														ResourceXAcquisitionRef *ref)
 {
 #ifdef G6_JOIN_DRIVER
@@ -127,19 +126,12 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(BufferDesc *buf, const B
 	(void)token;
 	(void)join;
 	(void)deadline;
-	(void)aux;
-	(void)creation;
 	(void)pass_deferred;
 	(void)ref;
 	wc_legacy++;
 	/* Preserve the original driver's input rejection at this leaf. */
 	if (deadline != NULL && *deadline == UINT64_MAX)
 		return RESOURCE_X_APPLY_INVALID;
-	if (aux != NULL) {
-		UT_ASSERT(aux->active && !aux->reobserve);
-		UT_ASSERT(BufferTagsEqual(tag, &aux->resource));
-		UT_ASSERT(deadline == &aux->absolute_deadline_us);
-	}
 	return RESOURCE_X_APPLY_RECOVERY_BLOCKED;
 }
 #define gcs_block_resource_x_gate_session_snapshot_result wc_session
@@ -2548,13 +2540,13 @@ UT_TEST(test_space0_cached_writer_observes_new_dispatched_request)
 	cluster_enabled = cluster_shared_config = true;
 	rx_space0_old_x();
 	/* The GRD request without any matching native progress cannot drop X. */
-	UT_ASSERT_EQ(gcs_block_resource_x_acquire_cached_x_ref_exact(&request_buf, &tag, 6, &deadline,
-																 false, &cached),
-				 RESOURCE_X_APPLY_RECOVERY_BLOCKED);
+	UT_ASSERT_EQ(
+		gcs_block_resource_x_acquire_cached_x_ref_exact(&request_buf, &tag, 6, &deadline, &cached),
+		RESOURCE_X_APPLY_RECOVERY_BLOCKED);
 	rx_after_cached_sample = rx_space0_successor_gp;
-	UT_ASSERT_EQ(gcs_block_resource_x_acquire_cached_x_ref_exact(&request_buf, &tag, 6, &deadline,
-																 false, &cached),
-				 RESOURCE_X_APPLY_REOBSERVE);
+	UT_ASSERT_EQ(
+		gcs_block_resource_x_acquire_cached_x_ref_exact(&request_buf, &tag, 6, &deadline, &cached),
+		RESOURCE_X_APPLY_REOBSERVE);
 	UT_ASSERT(rx_after_cached_sample == NULL);
 	rx_space0_old_x();
 	MyBackendType = B_UNDO_CLEANER;
@@ -2718,7 +2710,7 @@ UT_TEST(test_cached_x_reobserves_newer_resident_x_stages_and_completed_install)
 	zero_deadline = 0;
 	UT_ASSERT_EQ(gcs_block_resource_x_acquire_cached_x_ref_exact(&request_buf, &request_buf.tag,
 																 round->r4_record_generation,
-																 &zero_deadline, false, &cached),
+																 &zero_deadline, &cached),
 				 RESOURCE_X_APPLY_REOBSERVE);
 	UT_ASSERT(rx_after_cached_sample == NULL);
 	UT_ASSERT_EQ(wc_legacy, 0);
@@ -2850,7 +2842,7 @@ UT_TEST(test_cached_x_reobserves_newer_resident_s_read_and_quiet_x_rounds)
 	zero_deadline = 0;
 	UT_ASSERT_EQ(gcs_block_resource_x_acquire_cached_x_ref_exact(&request_buf, &request_buf.tag,
 																 round->r4_record_generation,
-																 &zero_deadline, false, &cached),
+																 &zero_deadline, &cached),
 				 RESOURCE_X_APPLY_REOBSERVE);
 	UT_ASSERT(rx_after_cached_sample == NULL);
 	UT_ASSERT_EQ(wc_legacy, 0);
@@ -2887,7 +2879,7 @@ UT_TEST(test_cached_x_reobserves_newer_resident_s_read_and_quiet_x_rounds)
 	zero_deadline = 0;
 	UT_ASSERT_EQ(gcs_block_resource_x_acquire_cached_x_ref_exact(&request_buf, &request_buf.tag,
 																 round->r4_record_generation,
-																 &zero_deadline, false, &cached),
+																 &zero_deadline, &cached),
 				 RESOURCE_X_APPLY_REOBSERVE);
 	UT_ASSERT(rx_after_cached_sample == NULL);
 	UT_ASSERT_EQ(wc_legacy, 0);
@@ -2913,7 +2905,7 @@ UT_TEST(test_cached_x_reobserves_newer_resident_s_read_and_quiet_x_rounds)
 	zero_deadline = 0;
 	UT_ASSERT_EQ(gcs_block_resource_x_acquire_cached_x_ref_exact(&request_buf, &request_buf.tag,
 																 round->r4_record_generation,
-																 &zero_deadline, false, &cached),
+																 &zero_deadline, &cached),
 				 RESOURCE_X_APPLY_REOBSERVE);
 	UT_ASSERT(rx_after_cached_sample == NULL);
 	UT_ASSERT_EQ(wc_legacy, 0);
@@ -3024,7 +3016,7 @@ UT_TEST(test_cached_x_rejects_identity_domain_and_stationary_mismatches)
 	deadline = 0;
 	UT_ASSERT_EQ(gcs_block_resource_x_acquire_cached_x_ref_exact(&request_buf, &request_buf.tag,
 																 round->r4_record_generation,
-																 &deadline, false, &cached),
+																 &deadline, &cached),
 				 RESOURCE_X_APPLY_RECOVERY_BLOCKED);
 	UT_ASSERT_EQ(wc_legacy, 0);
 
@@ -3032,7 +3024,7 @@ UT_TEST(test_cached_x_rejects_identity_domain_and_stationary_mismatches)
 	deadline = UINT64_MAX;
 	UT_ASSERT_EQ(gcs_block_resource_x_acquire_cached_x_ref_exact(&request_buf, &request_buf.tag,
 																 round->r4_record_generation,
-																 &deadline, false, &cached),
+																 &deadline, &cached),
 				 RESOURCE_X_APPLY_INVALID);
 	UT_ASSERT_EQ(wc_legacy, 0);
 	rx_cached_reobs_restore_live();

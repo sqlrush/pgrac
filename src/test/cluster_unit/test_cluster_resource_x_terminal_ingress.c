@@ -893,7 +893,7 @@ gcs_block_resource_x_source_finish_owned_observed(
 	const ResourceXDecodedFrame *block, int32 node, uint64 r4, BufferDesc *buf,
 	ClusterPcmOwnSnapshot prepared, const ResourceXDecodedFrame *image,
 	ClusterPcmOwnHeldXRevoke held_x, ResourceXLocalOwnerHandle owner, volatile bool held_x_active,
-	bool owner_held, bool tagless, bool drop, ResourceXApplyResult result,
+	bool owner_held, bool tagless, ResourceXApplyResult result,
 	const ClusterWaitPcmAdmission *admission)
 {
 	ClusterPcmOwnHeldXRevoke empty_x = { 0 };
@@ -906,7 +906,7 @@ gcs_block_resource_x_source_finish_owned_observed(
 	UT_ASSERT_EQ(r4, 77);
 	UT_ASSERT(memcmp(&held_x, &empty_x, sizeof(held_x)) == 0);
 	UT_ASSERT(memcmp(&owner, &empty_owner, sizeof(owner)) == 0);
-	UT_ASSERT(!held_x_active && !owner_held && !tagless && !drop);
+	UT_ASSERT(!held_x_active && !owner_held && !tagless);
 	UT_ASSERT_EQ(result, RESOURCE_X_APPLY_APPLIED);
 	acquire_drain_admission = *admission;
 	acquire_drain_finishes++;
@@ -2027,10 +2027,10 @@ run_actual_source_first_cleanup(int route, bool semantic_retained)
 	volatile ClusterPageWalRefV1 page_first = { 0 };
 	PGAlignedBlock aligned_page = { { 0 } };
 	uint64 page_scn pg_attribute_unused();
-	bool shared_s_source = route == 3;
+	bool shared_s_source = route == 2;
 	bool finish_required = true;
-	bool tagless_target_x = route == 1 || route == 2;
-	bool target_x_drop = route == 1, target_x_retain = route == 2;
+	bool tagless_target_x = route == 1;
+	bool target_x_retain = route == 1;
 	ResourceXApplyResult result, failure_result;
 	const char *failure_stage pg_attribute_unused();
 	uint32 capability_word = first_requester_caps;
@@ -2041,8 +2041,6 @@ run_actual_source_first_cleanup(int route, bool semantic_retained)
 #define cluster_sf_peer_capability_word_sample first_master_capability_sample
 #define gcs_block_pcm_x_resource_x_build_source_frames(...) first_frame_fixture()
 #define cluster_pcm_lock_resource_x_block_to_n_prepared_s_source_exact(...) first_pair_fixture(NULL)
-#define cluster_pcm_lock_resource_x_block_to_n_drop_x_source_exact(a, b, c, d, e, f, first)        \
-	first_pair_fixture((ClusterPageWalRefV1 *)(first))
 #define cluster_pcm_lock_resource_x_block_to_n_prepared_x_source_exact(a, b, c, d, e, f, first)    \
 	first_pair_fixture((ClusterPageWalRefV1 *)(first))
 #define cluster_pcm_lock_resource_x_block_to_n_source_exact(a, b, c, d, first)                     \
@@ -2067,7 +2065,6 @@ pre_retained_failure:
 #undef cluster_sf_peer_capability_word_sample
 #undef gcs_block_pcm_x_resource_x_build_source_frames
 #undef cluster_pcm_lock_resource_x_block_to_n_prepared_s_source_exact
-#undef cluster_pcm_lock_resource_x_block_to_n_drop_x_source_exact
 #undef cluster_pcm_lock_resource_x_block_to_n_prepared_x_source_exact
 #undef cluster_pcm_lock_resource_x_block_to_n_source_exact
 #undef cluster_page_wal_ref_release_v1
@@ -2075,11 +2072,11 @@ pre_retained_failure:
 
 UT_TEST(test_actual_source_first_ref_is_released_across_errors)
 {
-	for (int route = 0; route < 4; route++) {
+	for (int route = 0; route < 3; route++) {
 		for (int step = 0; step < 6; step++) {
 			volatile bool caught = false;
 			ResourceXApplyResult result = RESOURCE_X_APPLY_INVALID;
-			bool moved = route != 3 && (step == 0 || step == 3);
+			bool moved = route != 2 && (step == 0 || step == 3);
 
 			first_error_step = step;
 			first_private_refs = first_pending_refs = first_releases = 0;
@@ -2095,7 +2092,7 @@ UT_TEST(test_actual_source_first_ref_is_released_across_errors)
 			UT_ASSERT_EQ(caught, step >= 1 && step <= 3);
 			UT_ASSERT_EQ(first_private_refs, 0);
 			UT_ASSERT_EQ(first_pending_refs, moved ? 1 : 0);
-			UT_ASSERT_EQ(first_releases, route != 3 && !moved ? 1 : 0);
+			UT_ASSERT_EQ(first_releases, route != 2 && !moved ? 1 : 0);
 			if (!caught)
 				UT_ASSERT_EQ(result, step == 0	 ? RESOURCE_X_APPLY_APPLIED
 									 : step == 4 ? RESOURCE_X_APPLY_RECOVERY_BLOCKED
@@ -2306,7 +2303,6 @@ run_actual_dispatch_observation(ResourceXBootstrapRoundAction action, bool join_
 	ResourceXGateSnapshot gate = { 0 }, rebound_gate;
 	ResourceXDecodedFrame dispatch = { 0 };
 	ResourceXCallerWitness local_caller_witness, saved_witness;
-	ResourceXCallerWitness creation_caller = { 0 };
 	ResourceXCallerWitness *caller_witness = &local_caller_witness;
 	ResourceXApplyResult dispatch_gate_session_result pg_attribute_unused();
 	ResourceXApplyResult hello_result, discard_result, result = RESOURCE_X_APPLY_INVALID;

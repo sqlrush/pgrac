@@ -78,11 +78,13 @@ gcs_block_pcm_x_resource_x_source_block_to_n(const ResourceXDecodedFrame *block,
 }
 
 static ResourceXApplyResult
-gcs_block_resource_x_source_finish_owned(
-	const ResourceXDecodedFrame *block, int32 master, uint64 r4, BufferDesc *buffer,
-	ClusterPcmOwnSnapshot revoking, const ResourceXDecodedFrame *image,
-	ClusterPcmOwnHeldXRevoke held, ResourceXLocalOwnerHandle owner, volatile bool held_active,
-	bool owner_held, bool tagless, bool drop, ResourceXApplyResult result)
+gcs_block_resource_x_source_finish_owned(const ResourceXDecodedFrame *block, int32 master,
+										 uint64 r4, BufferDesc *buffer,
+										 ClusterPcmOwnSnapshot revoking,
+										 const ResourceXDecodedFrame *image,
+										 ClusterPcmOwnHeldXRevoke held,
+										 ResourceXLocalOwnerHandle owner, volatile bool held_active,
+										 bool owner_held, bool tagless, ResourceXApplyResult result)
 {
 	finish_calls++;
 	UT_ASSERT(buffer == buf(2));
@@ -93,7 +95,6 @@ gcs_block_resource_x_source_finish_owned(
 	UT_ASSERT(held_active);
 	UT_ASSERT(owner_held);
 	UT_ASSERT(tagless);
-	UT_ASSERT(!drop);
 	UT_ASSERT_EQ(result, RESOURCE_X_APPLY_APPLIED);
 	return service_boundary(block, master, r4, CLWAIT_SITE_PCM_SOURCE_FINISH);
 }
@@ -144,7 +145,7 @@ run_nested_finish(void)
 	ResourceXLocalOwnerHandle owner = { .owner_generation = 203 };
 	return gcs_block_resource_x_source_finish_owned_observed(&frame, 2, 103, buf(2), revoking,
 															 &frame, held, owner, true, true, true,
-															 false, RESOURCE_X_APPLY_APPLIED, NULL);
+															 RESOURCE_X_APPLY_APPLIED, NULL);
 }
 
 UT_TEST(source_wrapper_preserves_result_and_retires)
@@ -203,7 +204,7 @@ UT_TEST(finish_wrapper_preserves_native_arguments_and_error)
 	held.buffer_id = 202;
 	owner.owner_generation = 203;
 	UT_ASSERT_EQ(gcs_block_resource_x_source_finish_owned_observed(
-					 &frame, 2, 103, buf(2), revoking, &frame, held, owner, true, true, true, false,
+					 &frame, 2, 103, buf(2), revoking, &frame, held, owner, true, true, true,
 					 RESOURCE_X_APPLY_APPLIED, &admission),
 				 RESOURCE_X_APPLY_STALE);
 	UT_ASSERT(!local_owner.pcm_serving);
@@ -212,7 +213,7 @@ UT_TEST(finish_wrapper_preserves_native_arguments_and_error)
 	PG_TRY();
 	{
 		(void)gcs_block_resource_x_source_finish_owned_observed(
-			&frame, 2, 103, buf(2), revoking, &frame, held, owner, true, true, true, false,
+			&frame, 2, 103, buf(2), revoking, &frame, held, owner, true, true, true,
 			RESOURCE_X_APPLY_APPLIED, &admission);
 	}
 	PG_CATCH();

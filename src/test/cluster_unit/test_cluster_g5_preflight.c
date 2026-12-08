@@ -238,9 +238,7 @@ preflight_unexpected(void)
 	((void)(r), (void)(last_wait = diagnostic_stage))
 #define gcs_block_resource_x_first_failure_record(f) ((void)(f))
 #define gcs_block_resource_x_target_acquire_internal_trace_impl preflight_driver
-#define gcs_block_resource_x_aux_creation_reobserve_coherent(...) preflight_unexpected()
 #define cluster_bufmgr_pcm_own_n_direct_init_candidate_exact(...) preflight_unexpected()
-#define ClusterBufferAuxiliaryObservationUnowned(...) preflight_unexpected()
 #define gcs_block_resource_x_bootstrap_request_stage_exact preflight_stage
 #define gcs_block_resource_x_native_assert_stage_exact(...) preflight_unexpected()
 #define cluster_content_trace_pair_event(b, e, v)                                                  \
@@ -259,7 +257,7 @@ static ResourceXApplyResult
 cell_resume_writer(BufferDesc *buf, const BufferTag *tag, uint64 r4, uint64 *original,
 				   ResourceXAcquisitionRef *ref)
 {
-	return preflight_driver(buf, tag, r4, 0, 0, false, original, NULL, NULL, NULL, ref);
+	return preflight_driver(buf, tag, r4, 0, 0, false, original, NULL, ref);
 }
 
 static void
@@ -317,7 +315,7 @@ run_preflight(PreflightCase test, uint64 budget)
 	PG_TRY();
 	{
 		result = preflight_driver(&request_buf, &request_buf.tag, 77, 0, 0, false, &deadline, NULL,
-								  NULL, NULL, &ref);
+								  &ref);
 	}
 	PG_CATCH();
 	{
@@ -391,8 +389,8 @@ reject_corrupt_head(bool maintenance)
 	scenario = PREFLIGHT_READY;
 	samples = sleeps = preflight_staged = 0;
 	ordinary_peer_samples = ordinary_current_calls = 0;
-	result = preflight_driver(&request_buf, &request_buf.tag, 77, 0, 0, false, &deadline, NULL,
-							  NULL, maintenance ? &deferred : NULL, &ref);
+	result = preflight_driver(&request_buf, &request_buf.tag, 77, 0, 0, false, &deadline,
+							  maintenance ? &deferred : NULL, &ref);
 	UT_ASSERT_EQ(result, RESOURCE_X_APPLY_RECOVERY_BLOCKED);
 	UT_ASSERT(!deferred);
 	UT_ASSERT_EQ(ref.acquisition_generation, 0);
