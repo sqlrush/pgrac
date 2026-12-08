@@ -14,7 +14,7 @@ my $clock = 0;
 	sub safe_psql
 	{
 		my ($self, $db, $sql) = @_;
-		return '123|202609290' if $sql =~ /pg_control_system/;
+		return '123|202612060' if $sql =~ /pg_control_system/;
 		return 'on|on|on|on|on' if $sql =~ /current_setting/;
 		return $self->{id} if $sql =~ /node_id/;
 		die 'unexpected unit SQL';

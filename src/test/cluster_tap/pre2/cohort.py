@@ -3,8 +3,43 @@
 Only configuration text is produced here, never persistent authority bytes.
 Author: SqlRush <sqlrush@gmail.com>
 """
+from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN
 from pathlib import Path
 import re
+
+DEFAULT_CSSD_HEARTBEAT_MS = 1000
+MIN_CF_ENQUEUE_TIMEOUT_MS = 3000
+MAX_CF_ENQUEUE_TIMEOUT_MS = 600000
+_TIME_UNIT_MS = {
+    '': Decimal(1),
+    'us': Decimal('0.001'),
+    'ms': Decimal(1),
+    's': Decimal(1000),
+    'min': Decimal(60000),
+    'h': Decimal(3600000),
+    'd': Decimal(86400000),
+}
+
+
+def default_cf_enqueue_timeout_ms(extra_common):
+    """Default CF timeout >= max(3000, 3 * effective cssd_heartbeat_interval_ms)."""
+    heartbeat_ms = DEFAULT_CSSD_HEARTBEAT_MS
+    raw = extra_common.get('cluster.cssd_heartbeat_interval_ms')
+    if raw is not None:
+        match = re.fullmatch(
+            r'\s*(\+?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))\s*([a-zA-Z]*)\s*',
+            raw,
+        )
+        if match and match.group(2) in _TIME_UNIT_MS:
+            try:
+                scaled = Decimal(match.group(1)) * _TIME_UNIT_MS[match.group(2)]
+                parsed = int(scaled.to_integral_value(rounding=ROUND_HALF_EVEN))
+            except (InvalidOperation, OverflowError, ValueError):
+                parsed = 0
+            if parsed > 0:
+                heartbeat_ms = parsed
+    timeout_ms = max(MIN_CF_ENQUEUE_TIMEOUT_MS, 3 * heartbeat_ms)
+    return str(min(MAX_CF_ENQUEUE_TIMEOUT_MS, timeout_ms))
 
 
 def quote(value):
@@ -70,7 +105,7 @@ def request(layout, quorum_name, addresses, system_identifier, authority_uuid, s
         'cluster.lms_workers': '1', 'cluster.online_join': 'on', 'cluster.xid_striping': 'on',
         'cluster.crossnode_runtime_visibility': 'on', 'cluster.undo_gcs_coherence': 'on',
         'cluster.page_scn_shortcut': 'on',
-        'cluster.cf_enqueue_timeout_ms': '1000',
+        'cluster.cf_enqueue_timeout_ms': str(MIN_CF_ENQUEUE_TIMEOUT_MS),
         'cluster.storage_quorum_cluster': quorum_name,
         'cluster.storage_quorum_nodes': ','.join(f'{n}:{n+1}' for n in range(len(nodes))),
     }
@@ -82,6 +117,7 @@ def request(layout, quorum_name, addresses, system_identifier, authority_uuid, s
     fixed.update({'cluster.node_id': None, 'listen_addresses': None,
                   'port': None, 'unix_socket_directories': None})
     extra_common, extra_instance = test_settings(layout.get('extra_conf', []), fixed)
+    common['cluster.cf_enqueue_timeout_ms'] = default_cf_enqueue_timeout_ms(extra_common)
     common.update(extra_common)
     text = (f'@authority_uuid={authority_uuid}\n@configured_0={(1 << len(nodes))-1:016x}\n'
             f'@configured_1=0000000000000000\n@database_incarnation=1\n@format=1\n@generation=1\n'

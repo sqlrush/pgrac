@@ -1,32 +1,13 @@
-/*-------------------------------------------------------------------------
- *
- * test_pi_cell_g2.h
- *	  Set up backend state for past-image handoff tests.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_pi_cell_g2.h
- *
- * NOTES
- *	  Each invocation starts a fresh backend fixture. The original node
- *	  handoff, settlement, native publication, and WAL reference
- *	  implementation are linked.
- *
- *-------------------------------------------------------------------------
- */
+/* Each invocation starts a fresh backend fixture. The original node handoff,
+ * settlement, native publication, and WAL reference implementation are linked. */
 static int g2_site;
 static bool g2_control;
 static bool g2_unchanged;
 static int g2_version_cell = -1;
 
 static bool
-g2_finish(ReplaceFixture *f, const ResourceXSourceDrainWork *work,
-		  const ClusterPageWalBindingV1 *wal, Page page)
+g2_finish(ReplaceFixture *f, const ResourceXSourceDrainWork *work, ClusterPageWalBindingV1 *wal,
+		  Page page)
 {
 	ResourceXSourceDrainWork queued;
 	if (work == NULL) {

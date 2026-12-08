@@ -1,21 +1,3 @@
-#-------------------------------------------------------------------------
-#
-# PIRecovery.pm
-#	  Shared restart and fault-injection checks for past-image recovery.
-#
-# Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
-# Portions Copyright (c) 1994, Regents of the University of California
-# Portions Copyright (c) 2026, pgrac contributors
-#
-# Author: SqlRush <sqlrush@gmail.com>
-#
-# IDENTIFICATION
-#	  src/test/cluster_tap/lib/pi_recovery/PIRecovery.pm
-#
-# NOTES
-#	  Checks SQL results and WAL receipts at each recovery boundary.
-#
-#-------------------------------------------------------------------------
 package PIRecovery;
 use strict;
 use warnings FATAL => 'uninitialized';

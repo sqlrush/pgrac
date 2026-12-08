@@ -137,7 +137,7 @@ is($n0->safe_psql('postgres', q{SELECT pad FROM v314_hot WHERE id = 1}), 'd',
 # ============================================================
 my $vis_rows = $n0->safe_psql('postgres',
 	q{SELECT count(*) FROM pg_cluster_state WHERE category = 'visibility'});
-is($vis_rows, '11', 'L5 visibility category exposes 6 D8 + 5 spec-7.1a D6 counters');
+is($vis_rows, '47', 'L5 visibility category exposes 11 core + 1 availability + 35 evidence metrics');
 
 my $vis_keys = $n0->safe_psql('postgres',
 	q{SELECT string_agg(key, ',' ORDER BY key) FROM pg_cluster_state

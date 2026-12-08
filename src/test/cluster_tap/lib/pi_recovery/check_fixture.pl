@@ -1,22 +1,5 @@
 #!/usr/bin/env perl
-#-------------------------------------------------------------------------
-#
-# check_fixture.pl
-#	  Validate past-image recovery test inputs and receipts.
-#
-# Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
-# Portions Copyright (c) 1994, Regents of the University of California
-# Portions Copyright (c) 2026, pgrac contributors
-#
-# Author: SqlRush <sqlrush@gmail.com>
-#
-# IDENTIFICATION
-#	  src/test/cluster_tap/lib/pi_recovery/check_fixture.pl
-#
-# NOTES
-#	  Offline receipt and input checks. No client or server is started.
-#
-#-------------------------------------------------------------------------
+# Offline receipt and input checks. No client or server is started.
 use strict;
 use warnings;
 use FindBin;

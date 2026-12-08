@@ -3654,6 +3654,53 @@ UT_TEST(test_read_pin_resource_owner_cleans_error_and_publisher_borrow)
 	reset_pin_fakes();
 }
 
+UT_TEST(test_root_publish_begin_exact_separates_transient_and_hard_ges_results)
+{
+	ClusterWalRetentionInterval interval = { .thread_id = 1,
+											 .tli = 1,
+											 .start_lsn = TEST_WAL_SEG_SIZE,
+											 .end_lsn = TEST_WAL_SEG_SIZE * 2 };
+	ClusterWalRetentionPinThreadRequest request = make_pin_request(1, &interval, 1);
+	ClusterLockAcquireResult transient[]
+		= { CLUSTER_LOCK_ACQUIRE_NOT_AVAIL, CLUSTER_LOCK_ACQUIRE_FAIL_TIMEOUT,
+			CLUSTER_LOCK_ACQUIRE_FAIL_SHARD_REMASTERING, CLUSTER_LOCK_ACQUIRE_FAIL_STALE_GENERATION,
+			CLUSTER_LOCK_ACQUIRE_FAIL_RESERVATION_FULL };
+	ClusterLockAcquireResult hard[] = { CLUSTER_LOCK_ACQUIRE_FAIL_LMS_UNAVAILABLE,
+										CLUSTER_LOCK_ACQUIRE_FAIL_GRD_NOT_READY,
+										CLUSTER_LOCK_ACQUIRE_FAIL_DEADLOCK,
+										CLUSTER_LOCK_ACQUIRE_FAIL_CANCEL,
+										CLUSTER_LOCK_ACQUIRE_FAIL_INTERNAL,
+										CLUSTER_LOCK_ACQUIRE_FAIL_LMD_WAIT_EDGE_FULL,
+										CLUSTER_LOCK_ACQUIRE_FAIL_FEATURE_NOT_SUPPORTED,
+										CLUSTER_LOCK_ACQUIRE_FAIL_ILLEGAL_CONVERT };
+
+	for (unsigned i = 0; i < lengthof(transient); i++) {
+		ClusterWalRootPublishGuard *publisher = NULL;
+
+		reset_pin_fakes();
+		cluster_shared_config = true;
+		fake_acquire_results[0] = transient[i];
+		fake_acquire_result_count = 1;
+		UT_ASSERT_EQ(
+			cluster_wal_retention_root_publish_begin_exact(&request.root_read, false, &publisher),
+			CLUSTER_WAL_PIN_UNAVAILABLE);
+		UT_ASSERT_NULL(publisher);
+	}
+	for (unsigned i = 0; i < lengthof(hard); i++) {
+		ClusterWalRootPublishGuard *publisher = NULL;
+
+		reset_pin_fakes();
+		cluster_shared_config = true;
+		fake_acquire_results[0] = hard[i];
+		fake_acquire_result_count = 1;
+		UT_ASSERT_EQ(
+			cluster_wal_retention_root_publish_begin_exact(&request.root_read, false, &publisher),
+			CLUSTER_WAL_PIN_INVALID);
+		UT_ASSERT_NULL(publisher);
+	}
+	reset_pin_fakes();
+}
+
 int
 main(int argc, char **argv)
 {
@@ -3662,7 +3709,7 @@ main(int argc, char **argv)
 		return write_fixture_wal_segment(argc, argv);
 	if (argc != 1)
 		return 2;
-	UT_PLAN(74);
+	UT_PLAN(75);
 	UT_RUN(test_cold_borrow_returns_original_complete_set_without_acquiring);
 	UT_RUN(test_cold_borrow_never_exports_a_partial_or_stale_set);
 	UT_RUN(test_cold_borrow_preserves_the_original_owner_and_closed_phase);
@@ -3737,6 +3784,7 @@ main(int argc, char **argv)
 	UT_RUN(test_fold_empty_open_interval_is_not_bounded);
 	UT_RUN(test_pending_pin_protects_input_without_fake_checkpoint_interval);
 	UT_RUN(test_pending_pin_refuses_stale_or_mixed_inputs_before_retaining_owner);
+	UT_RUN(test_root_publish_begin_exact_separates_transient_and_hard_ges_results);
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;
 }

@@ -1,25 +1,6 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_native_read_settle.c
- *	  Test settlement of an outstanding native read.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_native_read_settle.c
- *
- * NOTES
- *	  Actual native C/DONE, codec, PCM and authenticated requester
- *	  ingress. The reverse frame is explicit authenticated peer input, not
- *	  a live peer. RED uses the original evidence receiver/DONE replay as
- *	  absent seams.
- *
- *-------------------------------------------------------------------------
- */
+/* Actual native C/DONE, codec, PCM and authenticated requester ingress.
+ * The reverse frame is explicit authenticated peer input, not a live peer.
+ * RED uses the original evidence receiver/DONE replay as absent seams. */
 #define gcs_block_resource_x_gate_session_snapshot_result settle_original_session
 #define gcs_block_resource_x_gate_session_recheck_result settle_original_recheck
 #include "test_cluster_native_disk_done_fixture.inc"

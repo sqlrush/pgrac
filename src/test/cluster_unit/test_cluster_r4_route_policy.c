@@ -161,23 +161,38 @@ static bool route_ereport_caught;
 static int route_ereport_sqlstate;
 static int route_ereport_level;
 static sigjmp_buf *route_fatal_boundary;
-static pg_on_exit_callback route_exit_cleanup;
-static Datum route_exit_cleanup_arg;
+#define ROUTE_EXIT_CLEANUP_MAX 8
+static struct {
+	pg_on_exit_callback callback;
+	Datum arg;
+} route_exit_cleanup_stack[ROUTE_EXIT_CLEANUP_MAX];
+static int route_exit_cleanup_depth;
+
+static void
+pg_attribute_unused() route_exit_cleanup_reset(void)
+{
+	memset(route_exit_cleanup_stack, 0, sizeof(route_exit_cleanup_stack));
+	route_exit_cleanup_depth = 0;
+}
 
 void
 before_shmem_exit(pg_on_exit_callback callback, Datum arg)
 {
-	UT_ASSERT(route_exit_cleanup == NULL);
-	route_exit_cleanup = callback;
-	route_exit_cleanup_arg = arg;
+	UT_ASSERT(route_exit_cleanup_depth < ROUTE_EXIT_CLEANUP_MAX);
+	route_exit_cleanup_stack[route_exit_cleanup_depth].callback = callback;
+	route_exit_cleanup_stack[route_exit_cleanup_depth].arg = arg;
+	route_exit_cleanup_depth++;
 }
 
 void
 cancel_before_shmem_exit(pg_on_exit_callback callback, Datum arg)
 {
-	UT_ASSERT(route_exit_cleanup == callback);
-	UT_ASSERT_EQ(route_exit_cleanup_arg, arg);
-	route_exit_cleanup = NULL;
+	UT_ASSERT(route_exit_cleanup_depth > 0);
+	route_exit_cleanup_depth--;
+	UT_ASSERT(route_exit_cleanup_stack[route_exit_cleanup_depth].callback == callback);
+	UT_ASSERT_EQ(route_exit_cleanup_stack[route_exit_cleanup_depth].arg, arg);
+	route_exit_cleanup_stack[route_exit_cleanup_depth].callback = NULL;
+	route_exit_cleanup_stack[route_exit_cleanup_depth].arg = (Datum)0;
 }
 int MaxBackends = 32;
 bool cluster_enabled = true;
@@ -886,6 +901,35 @@ cluster_lms_outbound_prepare_capacity(int worker, bool *full)
 }
 #endif
 static bool reply_cv_timed_sleep_raise;
+static bool reply_cv_timed_sleep_fatal;
+typedef void (*route_reply_sleep_hook_fn)(void);
+static route_reply_sleep_hook_fn reply_cv_timed_sleep_hook;
+#ifndef G5_ROUTE_RUNTIME
+PGPROC *MyProc = NULL;
+
+bool
+LWLockHeldByMe(LWLock *lock pg_attribute_unused())
+{
+	return false;
+}
+
+int
+s_lock(volatile slock_t *lock pg_attribute_unused(), const char *file pg_attribute_unused(),
+	   int line pg_attribute_unused(), const char *func pg_attribute_unused())
+{
+	abort();
+}
+
+PcmXTransferCommitResult
+cluster_pcm_lock_master_take_x_after_transfer(
+	BufferTag tag pg_attribute_unused(), const PcmAuthoritySnapshot *expected pg_attribute_unused(),
+	XLogRecPtr page_lsn pg_attribute_unused(), SCN page_scn pg_attribute_unused(),
+	int32 holder_node pg_attribute_unused(), uint32 requester_procno pg_attribute_unused(),
+	uint64 request_id pg_attribute_unused(), uint64 epoch pg_attribute_unused())
+{
+	abort();
+}
+#endif
 
 void
 ResetLatch(Latch *latch)
@@ -973,6 +1017,16 @@ ConditionVariableTimedSleep(ConditionVariable *cv pg_attribute_unused(),
 		return true;
 	}
 	reply_cv_timed_sleep_calls++;
+	if (reply_cv_timed_sleep_hook != NULL) {
+		route_reply_sleep_hook_fn hook = reply_cv_timed_sleep_hook;
+
+		reply_cv_timed_sleep_hook = NULL;
+		hook();
+		return false;
+	}
+	if (reply_cv_timed_sleep_fatal)
+		ereport(FATAL, (errcode(ERRCODE_ADMIN_SHUTDOWN),
+						errmsg("terminating connection due to administrator command")));
 	if (reply_cv_timed_sleep_raise)
 		siglongjmp(*PG_exception_stack, 1);
 	if (reply_wait_epoch_drift)
@@ -1042,6 +1096,7 @@ cluster_sf_dep_note_lost_failclosed(void){}
 
 typedef struct RouteSeamCapture {
 	ClusterSemanticAdmissionResult admission_result;
+	bool allow_source_side;
 	uint64 activation_generation;
 	bool capability_ok;
 	bool peer_open_ok;
@@ -1502,6 +1557,8 @@ route_seam_reset(void)
 	route_test_now = 0;
 	route_test_epoch = UT_FORMATION_EPOCH;
 	reply_cv_timed_sleep_raise = false;
+	reply_cv_timed_sleep_fatal = false;
+	reply_cv_timed_sleep_hook = NULL;
 	retry_latch_wait_calls = 0;
 	retry_latch_cancel = false;
 	retry_latch_epoch_drift = false;
@@ -1704,6 +1761,8 @@ cluster_grd_outbound_enqueue_backend_msg(uint8 msg_type, uint32 dest_node_id, co
 		if (sync_forward_full_left-- > 0)
 			return false;
 		sync_forward_admitted++;
+		if (requester_send.suppress_reply)
+			return true;
 		memset(&tt_reply, 0, sizeof(tt_reply));
 		tt_reply.header.request_id = forward->request_id;
 		tt_reply.header.epoch = forward->epoch;
@@ -1818,6 +1877,13 @@ cluster_grd_outbound_enqueue_backend_msg(uint8 msg_type, uint32 dest_node_id, co
 		env = route_test_envelope(PGRAC_IC_MSG_GCS_BLOCK_REPLY, dest_node_id,
 								  (uint32)cluster_node_id, sizeof(reply));
 		cluster_gcs_handle_block_reply_envelope(&env, &reply);
+		return true;
+	}
+	if (payload != NULL && msg_type == PGRAC_IC_MSG_GCS_BLOCK_FORWARD
+		&& payload_len == sizeof(GcsBlockForwardPayload) && requester_send.suppress_reply) {
+		sync_forward_first = *(const GcsBlockForwardPayload *)payload;
+		sync_forward_calls++;
+		sync_forward_admitted++;
 		return true;
 	}
 	if (payload == NULL
@@ -2027,12 +2093,18 @@ errfinish(const char *filename pg_attribute_unused(), int lineno pg_attribute_un
 	if (route_ereport_armed) {
 		route_ereport_caught = true;
 		if (route_ereport_level == FATAL && route_fatal_boundary != NULL) {
-			/* Native FATAL runs exit callbacks, never consumer PG_CATCH. */
-			if (route_exit_cleanup != NULL) {
-				pg_on_exit_callback callback = route_exit_cleanup;
-				Datum arg = route_exit_cleanup_arg;
-				route_exit_cleanup = NULL;
-				callback(1, arg);
+			/* Native FATAL runs exit callbacks in LIFO order, never consumer PG_CATCH. */
+			while (route_exit_cleanup_depth > 0) {
+				pg_on_exit_callback callback;
+				Datum arg;
+
+				route_exit_cleanup_depth--;
+				callback = route_exit_cleanup_stack[route_exit_cleanup_depth].callback;
+				arg = route_exit_cleanup_stack[route_exit_cleanup_depth].arg;
+				route_exit_cleanup_stack[route_exit_cleanup_depth].callback = NULL;
+				route_exit_cleanup_stack[route_exit_cleanup_depth].arg = (Datum)0;
+				if (callback != NULL)
+					callback(1, arg);
 			}
 			siglongjmp(*route_fatal_boundary, 1);
 		}
@@ -2254,7 +2326,9 @@ cluster_semantic_activation_enter(uint64 feature_bit, ClusterSemanticAdmissionSi
 	if (route_seam.admission_result != CLUSTER_SEMANTIC_ADMISSION_OK)
 		return route_seam.admission_result;
 	if (feature_bit != CLUSTER_SEMANTIC_FEATURE_R4_SYNC_CR_V1
-		|| side != CLUSTER_SEMANTIC_TARGET_SIDE || token == NULL)
+		|| (side != CLUSTER_SEMANTIC_TARGET_SIDE
+			&& !(route_seam.allow_source_side && side == CLUSTER_SEMANTIC_SOURCE_SIDE))
+		|| token == NULL)
 		return CLUSTER_SEMANTIC_ADMISSION_CLOSED;
 	token->feature_bit = feature_bit;
 	token->record_generation = route_seam.activation_generation;
@@ -6727,6 +6801,8 @@ UT_TEST(test_kind2_requester_sleep_error_cancels_cv_before_slot_release)
 	}
 	PG_END_TRY();
 	reply_cv_timed_sleep_raise = false;
+	reply_cv_timed_sleep_fatal = false;
+	reply_cv_timed_sleep_hook = NULL;
 	UT_ASSERT(caught);
 	UT_ASSERT_EQ(reply_cv_prepare_calls, 1);
 	UT_ASSERT_EQ(reply_cv_timed_sleep_calls, 1);
@@ -7509,10 +7585,651 @@ UT_TEST(test_native_retry_trace_samples_owner_generation_and_clears)
 	NBuffers = saved_buffers;
 }
 
+#ifndef G5_ROUTE_RUNTIME
+static void
+route_test_assert_normal_stop_ready(void)
+{
+	int saved_max_backends = MaxBackends;
+	int stop_backend = -2;
+	int stop_slot = -2;
+	const char *stop_reason = NULL;
+	ClusterNormalStopPollResult poll;
+
+	MaxBackends = 1;
+	poll = cluster_gcs_block_normal_stop_poll(false, &stop_backend, &stop_slot, &stop_reason);
+	MaxBackends = saved_max_backends;
+	UT_ASSERT_EQ(poll, CLUSTER_NORMAL_STOP_READY);
+	UT_ASSERT_EQ(stop_backend, -1);
+	UT_ASSERT_EQ(stop_slot, -1);
+	UT_ASSERT_NOT_NULL(stop_reason);
+	if (stop_reason != NULL)
+		UT_ASSERT_EQ(strcmp(stop_reason, "NONE"), 0);
+}
+
+static void
+route_test_deliver_undo_verdict_reply(uint64 request_id, uint64 epoch, int32 sender_node,
+									  uint8 verdict_code, SCN commit_scn, uint64 tt_gen)
+{
+	struct {
+		GcsBlockReplyHeader header;
+		char page[GCS_BLOCK_DATA_SIZE];
+		ClusterGcsUndoAuthTrailer trailer;
+	} reply;
+	ClusterGcsUndoVerdictPage verdict = { 0 };
+	ClusterICEnvelope env;
+
+	memset(&reply, 0, sizeof(reply));
+	reply.header.request_id = request_id;
+	reply.header.epoch = epoch;
+	reply.header.page_lsn = UINT64_C(0xabcdef);
+	reply.header.sender_node = sender_node;
+	reply.header.requester_backend_id = (int32)MyBackendId;
+	reply.header.transition_id = (uint8)PCM_TRANS_N_TO_S;
+	reply.header.status = GCS_BLOCK_REPLY_UNDO_VERDICT_RESULT;
+	GcsBlockReplyHeaderSetForwardingMasterNode(&reply.header, cluster_node_id);
+	verdict.magic = CLUSTER_GCS_UNDO_VERDICT_MAGIC;
+	verdict.version = CLUSTER_GCS_UNDO_VERDICT_VERSION;
+	verdict.xid_echo = 798;
+	verdict.verdict = verdict_code;
+	verdict.commit_scn = commit_scn;
+	verdict.wrap = 19;
+	memcpy(reply.page, &verdict, sizeof(verdict));
+	reply.header.checksum = cluster_gcs_block_compute_checksum(reply.page);
+	ClusterGcsUndoAuthTrailerSetTtGeneration(&reply.trailer, tt_gen);
+	ClusterGcsUndoAuthTrailerSetAuthorityScn(&reply.trailer, UINT64_C(103));
+	env = route_test_envelope(PGRAC_IC_MSG_GCS_BLOCK_REPLY, (uint32)sender_node,
+							  (uint32)cluster_node_id, sizeof(reply));
+	env.epoch = epoch;
+	cluster_gcs_handle_block_reply_envelope(&env, &reply);
+}
+
+static void
+route_test_deliver_r4_cr_reply(uint64 request_id, uint64 epoch, uint8 fill_byte)
+{
+	struct {
+		GcsBlockReplyHeader header;
+		char page[GCS_BLOCK_DATA_SIZE];
+	} reply;
+	ClusterICEnvelope env;
+
+	memset(&reply, 0, sizeof(reply));
+	reply.header.request_id = request_id;
+	reply.header.epoch = epoch;
+	reply.header.page_lsn = UINT64_C(0xabcdef);
+	reply.header.sender_node = UT_HOLDER_NODE;
+	reply.header.requester_backend_id = (int32)MyBackendId;
+	reply.header.transition_id = (uint8)PCM_TRANS_N_TO_S;
+	reply.header.status = GCS_BLOCK_REPLY_R4_CR_FULL;
+	GcsBlockReplyHeaderSetForwardingMasterNode(&reply.header, UT_MASTER_NODE);
+	memset(reply.page, fill_byte, sizeof(reply.page));
+	reply.header.checksum = cluster_gcs_block_compute_checksum(reply.page);
+	env = route_test_envelope(PGRAC_IC_MSG_GCS_BLOCK_REPLY, UT_HOLDER_NODE, (uint32)cluster_node_id,
+							  sizeof(reply));
+	env.epoch = epoch;
+	cluster_gcs_handle_block_reply_envelope(&env, &reply);
+}
+
+static void
+route_test_deliver_current_mx_describe_reply(uint64 request_id, uint64 epoch, int32 origin_node)
+{
+	struct {
+		GcsBlockReplyHeader header;
+		ClusterCurrentMxDescribeReplyPage page;
+	} reply;
+	ClusterICEnvelope env;
+
+	memset(&reply, 0, sizeof(reply));
+	reply.header.request_id = request_id;
+	reply.header.epoch = epoch;
+	reply.header.page_lsn = 0;
+	reply.header.sender_node = origin_node;
+	reply.header.requester_backend_id = (int32)MyBackendId;
+	reply.header.transition_id = 0;
+	reply.header.status = GCS_BLOCK_REPLY_CURRENT_MX_DESCRIBE_RESULT;
+	GcsBlockReplyHeaderSetForwardingMasterNode(&reply.header, GCS_BLOCK_REPLY_NO_FORWARDING_MASTER);
+	reply.page.header.magic = CLUSTER_CURRENT_MX_WIRE_MAGIC;
+	reply.page.header.version = CLUSTER_CURRENT_MX_WIRE_VERSION;
+	reply.page.header.kind = GCS_BLOCK_FORWARD_KIND_CURRENT_MX_DESCRIBE;
+	reply.page.header.source_node_id = (uint32)origin_node;
+	reply.page.header.request_id = request_id;
+	reply.page.header.mxkey.origin_node_id = (uint16)origin_node;
+	reply.page.header.mxkey.multixact_id = (MultiXactId)42;
+	reply.page.header.mxkey.cluster_epoch = (uint32)epoch;
+	reply.header.checksum = cluster_gcs_block_compute_checksum((const char *)&reply.page);
+	env = route_test_envelope(PGRAC_IC_MSG_GCS_BLOCK_REPLY, (uint32)origin_node,
+							  (uint32)cluster_node_id, sizeof(reply));
+	env.epoch = epoch;
+	cluster_gcs_handle_block_reply_envelope(&env, &reply);
+}
+
+static uint64 late_reply_old_id;
+static uint64 late_reply_new_id;
+static uint64 late_reply_epoch;
+static int late_reply_domain_mode;
+
+static void
+route_test_sleep_hook_late_then_current_reply(void)
+{
+	GcsBlockReplyHeader snap_hdr;
+	char snap_page[GCS_BLOCK_DATA_SIZE];
+	bool snap_received = true;
+	uint64 drop_before = 0;
+	uint64 drop_after = 0;
+	uint64 slot_req_id = 0;
+	bool in_use = false;
+	uint8 domain = 0;
+	uint8 trans = 0;
+	BufferTag tag;
+	uint64 slot_epoch = 0;
+	int32 master = -1;
+	ClusterGcsBlockDirectState dstate = GCS_BLOCK_DIRECT_ABORTED;
+	bool dprep = true;
+
+	UT_ASSERT(cluster_gcs_block_test_snapshot_r4_requester_slot(
+		&in_use, &domain, &slot_req_id, &trans, &tag, &slot_epoch, &master, &dstate, &dprep));
+	UT_ASSERT(in_use);
+	UT_ASSERT(slot_req_id > late_reply_old_id);
+	late_reply_new_id = slot_req_id;
+
+	UT_ASSERT(cluster_gcs_block_test_snapshot_r4_reply_slot(&snap_hdr, snap_page, &snap_received,
+															&drop_before));
+	UT_ASSERT(!snap_received);
+
+	/* First deliver the late reply carrying the dead backend's old request_id. */
+	if (late_reply_domain_mode == 0)
+		route_test_deliver_undo_verdict_reply(late_reply_old_id, late_reply_epoch, UT_MASTER_NODE,
+											  CLUSTER_GCS_UNDO_VERDICT_ABORTED, 999, 77);
+	else if (late_reply_domain_mode == 1)
+		route_test_deliver_r4_cr_reply(late_reply_old_id, late_reply_epoch, 0xee);
+	else
+		route_test_deliver_current_mx_describe_reply(late_reply_old_id, late_reply_epoch,
+													 UT_MASTER_NODE);
+
+	UT_ASSERT(cluster_gcs_block_test_snapshot_r4_reply_slot(&snap_hdr, snap_page, &snap_received,
+															&drop_after));
+	UT_ASSERT(!snap_received);
+	UT_ASSERT_EQ(snap_hdr.request_id, UINT64_C(0));
+	UT_ASSERT_EQ(snap_hdr.status, 0);
+	UT_ASSERT_EQ(drop_after, drop_before);
+
+	/* Now deliver the matching reply for the reusing backend's new request_id. */
+	if (late_reply_domain_mode == 0)
+		route_test_deliver_undo_verdict_reply(late_reply_new_id, late_reply_epoch, UT_MASTER_NODE,
+											  CLUSTER_GCS_UNDO_VERDICT_COMMITTED_EXACT, 101, 17);
+	else if (late_reply_domain_mode == 1)
+		route_test_deliver_r4_cr_reply(late_reply_new_id, late_reply_epoch, 0x6d);
+	else
+		route_test_deliver_current_mx_describe_reply(late_reply_new_id, late_reply_epoch,
+													 UT_MASTER_NODE);
+}
+
+static void
+route_test_sleep_hook_wrong_epoch_and_domain_then_current(void)
+{
+	GcsBlockReplyHeader snap_hdr;
+	char snap_page[GCS_BLOCK_DATA_SIZE];
+	bool snap_received = true;
+	uint64 drop_before = 0;
+	uint64 drop_after = 0;
+	uint64 slot_req_id = 0;
+	bool in_use = false;
+	uint8 domain = 0;
+	uint8 trans = 0;
+	BufferTag tag;
+	uint64 slot_epoch = 0;
+	int32 master = -1;
+	ClusterGcsBlockDirectState dstate = GCS_BLOCK_DIRECT_ABORTED;
+	bool dprep = true;
+
+	UT_ASSERT(cluster_gcs_block_test_snapshot_r4_requester_slot(
+		&in_use, &domain, &slot_req_id, &trans, &tag, &slot_epoch, &master, &dstate, &dprep));
+	UT_ASSERT(in_use);
+	late_reply_new_id = slot_req_id;
+
+	UT_ASSERT(cluster_gcs_block_test_snapshot_r4_reply_slot(&snap_hdr, snap_page, &snap_received,
+															&drop_before));
+	UT_ASSERT(!snap_received);
+
+	/* Stale epoch with the current request_id must be rejected. */
+	if (late_reply_domain_mode == 0) {
+		route_test_deliver_undo_verdict_reply(slot_req_id, slot_epoch - 1, UT_MASTER_NODE,
+											  CLUSTER_GCS_UNDO_VERDICT_ABORTED, 999, 77);
+		/* Cross-domain R4_CR reply must also be rejected on a legacy slot. */
+		route_test_deliver_r4_cr_reply(slot_req_id, slot_epoch, 0xee);
+		/* Cross-domain CURRENT_MX reply must also be rejected on a legacy slot. */
+		route_test_deliver_current_mx_describe_reply(slot_req_id, slot_epoch, UT_MASTER_NODE);
+	} else {
+		route_test_deliver_r4_cr_reply(slot_req_id, slot_epoch - 1, 0xee);
+		/* Cross-domain legacy reply must be rejected on an R4_CR slot. */
+		route_test_deliver_undo_verdict_reply(slot_req_id, slot_epoch, UT_MASTER_NODE,
+											  CLUSTER_GCS_UNDO_VERDICT_ABORTED, 999, 77);
+	}
+
+	UT_ASSERT(cluster_gcs_block_test_snapshot_r4_reply_slot(&snap_hdr, snap_page, &snap_received,
+															&drop_after));
+	UT_ASSERT(!snap_received);
+	UT_ASSERT_EQ(snap_hdr.request_id, UINT64_C(0));
+	UT_ASSERT_EQ(snap_hdr.status, 0);
+	UT_ASSERT_EQ(drop_after, drop_before + (uint64)(late_reply_domain_mode == 0 ? 3 : 2));
+
+	/* Deliver the exact valid reply so the requester finishes cleanly. */
+	if (late_reply_domain_mode == 0)
+		route_test_deliver_undo_verdict_reply(slot_req_id, slot_epoch, UT_MASTER_NODE,
+											  CLUSTER_GCS_UNDO_VERDICT_COMMITTED_EXACT, 101, 17);
+	else
+		route_test_deliver_r4_cr_reply(slot_req_id, slot_epoch, 0x6d);
+}
+
+UT_TEST(test_fatal_reply_wait_releases_slot_across_all_eleven_reserve_sites)
+{
+	int saved_node = cluster_node_id;
+	bool saved_shared_config = cluster_shared_config;
+	int site;
+
+	cluster_node_id = UT_REQUESTER_NODE;
+	for (site = 0; site < 11; site++) {
+		char page[GCS_BLOCK_DATA_SIZE];
+		ClusterLiveAuthority authority;
+		ClusterGcsUndoVerdictPage verdict;
+		BufferDesc buffer;
+		PcmAuthoritySnapshot holder;
+		ClusterCurrentMxKey mx_key;
+		ClusterCurrentMxMemberDesc mx_members[2];
+		ClusterCurrentMxProofForwardV2 proof_req;
+		ClusterCurrentMemberProof proofs[2];
+		ClusterCurrentUpdaterProof updater;
+		ClusterTxLocator locator;
+		ClusterTxResolution resolution;
+		ClusterTxResolveReason tx_reason = CLUSTER_TX_RESOLVE_NONE;
+		ClusterCrBuildReason cr_reason = CLUSTER_CR_BUILD_NONE;
+		ClusterR4SourceCrRequest src_req;
+		ClusterR4SourceCrResult src_res;
+		uint16 members_count = 0;
+		uint16 proof_count = 0;
+		uint32 reported_total = 0;
+		uint32 cap_gen = 0;
+		bool retry_denied = false;
+		volatile bool caught = false;
+
+		route_test_reset_public_target_requester();
+		requester_send.suppress_reply = true;
+		requester_send.legacy_read = (site == 0);
+		route_seam.allow_source_side = (site == 6);
+		sync_forward_fixture = (site == 1 || site == 6 || site == 7 || site == 8 || site == 10);
+		sync_forward_kind = (site == 8 ? 1 : ((site == 1 || site == 10) ? 2 : 0));
+		sync_forward_full_left = 0;
+		sync_forward_calls = sync_forward_admitted = 0;
+		sync_forward_authority_current = true;
+		cluster_shared_config = (site != 10);
+		reply_cv_timed_sleep_fatal = true;
+		route_ereport_armed = true;
+		route_ereport_level = 0;
+		route_ereport_sqlstate = 0;
+
+		memset(page, 0xa5, sizeof(page));
+		memset(&buffer, 0, sizeof(buffer));
+		buffer.tag = route_test_tag();
+		memset(&holder, 0, sizeof(holder));
+		holder.state = PCM_STATE_X;
+		holder.x_holder_node = UT_MASTER_NODE;
+		holder.master_holder.node_id = UT_MASTER_NODE;
+
+		memset(&mx_key, 0, sizeof(mx_key));
+		mx_key.origin_node_id = UT_MASTER_NODE;
+		mx_key.multixact_id = (MultiXactId)42;
+		mx_key.cluster_epoch = (uint32)UT_FORMATION_EPOCH;
+
+		memset(&proof_req, 0, sizeof(proof_req));
+		proof_req.prefix.request_id = 1;
+		proof_req.prefix.epoch = UT_FORMATION_EPOCH;
+		proof_req.prefix.mxkey.origin_node_id = UT_MASTER_NODE;
+		proof_req.prefix.mxkey.multixact_id = (MultiXactId)45;
+		proof_req.prefix.mxkey.cluster_epoch = (uint32)UT_FORMATION_EPOCH;
+		proof_req.prefix.original_requester_node = UT_REQUESTER_NODE;
+		proof_req.prefix.requester_backend_id = (int32)MyBackendId;
+		proof_req.prefix.total_count = 2;
+		ClusterCurrentMxProofPrefixSetDescriptorHash(&proof_req.prefix, UINT64_C(0x12345678));
+		proof_req.prefix.entry_count = 1;
+		proof_req.prefix.body_kind = CLUSTER_CURRENT_MX_PROOF_BODY_MEMBER_ASKS;
+		proof_req.prefix.kind = GCS_BLOCK_FORWARD_KIND_CURRENT_MX_MEMBER_PROOF;
+		proof_req.trailer.magic = CLUSTER_CURRENT_MX_WIRE_MAGIC;
+		proof_req.trailer.version = CLUSTER_CURRENT_MX_WIRE_VERSION;
+		proof_req.trailer.body.asks[0].xid = (TransactionId)501;
+		proof_req.trailer.body.asks[0].member_ordinal = 0;
+		proof_req.trailer.body.asks[0].member_status = MultiXactStatusForShare;
+
+		memset(&locator, 0, sizeof(locator));
+		locator.uba = uba_encode(5, 408, 6, 1);
+		locator.xid = (TransactionId)798;
+		locator.tt_wrap = TT_WRAP_INVALID;
+		locator.itl_kind = ITL_FLAG_ACTIVE;
+		locator.itl_slot_index = 3;
+
+		memset(&src_req, 0, sizeof(src_req));
+		src_req.tag = route_test_tag();
+		src_req.read_scn = UT_READ_SCN;
+		src_req.origin_node = UT_MASTER_NODE;
+		src_req.dst_page = page;
+
+		PG_TRY();
+		{
+			route_fatal_boundary = PG_exception_stack;
+			switch (site) {
+			case 0:
+				(void)cluster_gcs_send_block_request_and_wait(&buffer, PCM_TRANS_N_TO_S,
+															  UT_MASTER_NODE, false, &retry_denied);
+				break;
+			case 1:
+				(void)cluster_gcs_local_master_read_image_and_wait(&buffer, &holder, true,
+																   &retry_denied);
+				break;
+			case 2:
+				(void)cluster_gcs_current_mx_describe_fetch_and_wait(
+					UT_MASTER_NODE, &mx_key, mx_members, lengthof(mx_members), &members_count,
+					&reported_total);
+				break;
+			case 3:
+				(void)cluster_gcs_current_mx_member_proof_fetch_and_wait(
+					UT_MASTER_NODE, &proof_req, proofs, lengthof(proofs), &proof_count, &updater,
+					&cap_gen,
+					GetCurrentTimestamp() + (TimestampTz)cluster_gcs_reply_timeout_ms * 10000);
+				break;
+			case 4:
+				(void)cluster_gcs_block_cr_fetch_and_wait(route_test_tag(), UT_READ_SCN, page,
+														  &cr_reason);
+				break;
+			case 5:
+				(void)cluster_gcs_block_r4_tx_resolve_fetch_and_wait(
+					UT_MASTER_NODE, &locator, 9, UT_FORMATION_EPOCH, &resolution, &tx_reason);
+				break;
+			case 6:
+				(void)cluster_r4_source_cr_dispatch(CLUSTER_R4_SOURCE_CR_FETCH, &src_req, &src_res);
+				break;
+			case 7:
+				(void)cluster_gcs_block_undo_tt_fetch_and_wait(UT_MASTER_NODE, 5, 0, page,
+															   &authority);
+				break;
+			case 8:
+				(void)cluster_gcs_block_undo_verdict_fetch_and_wait(UT_MASTER_NODE, 5, 7, 798,
+																	false, &verdict, &authority);
+				break;
+			case 9:
+				(void)cluster_gcs_block_undo_multi_verdict_fetch_and_wait(
+					UT_MASTER_NODE, (MultiXactId)42, page, &authority);
+				break;
+			case 10:
+				(void)cluster_gcs_local_master_x_transfer_and_wait(&buffer, &holder, false,
+																   &retry_denied);
+				break;
+			}
+		}
+		PG_CATCH();
+		{
+			caught = true;
+		}
+		PG_END_TRY();
+		route_fatal_boundary = NULL;
+		route_ereport_armed = false;
+		reply_cv_timed_sleep_fatal = false;
+		sync_forward_fixture = false;
+
+		UT_ASSERT(caught);
+		UT_ASSERT_EQ(route_ereport_level, FATAL);
+		UT_ASSERT_EQ(route_ereport_sqlstate, ERRCODE_ADMIN_SHUTDOWN);
+		UT_ASSERT_EQ(reply_cv_timed_sleep_calls, 1);
+		UT_ASSERT_EQ(route_exit_cleanup_depth, 0);
+		route_test_assert_public_target_slot_is_canonical();
+		route_test_assert_normal_stop_ready();
+	}
+	cluster_shared_config = saved_shared_config;
+	cluster_node_id = saved_node;
+}
+
+UT_TEST(test_late_reply_after_fatal_release_discarded_when_empty_and_on_slot_reuse)
+{
+	int saved_node = cluster_node_id;
+	int mode;
+
+	cluster_node_id = UT_REQUESTER_NODE;
+	for (mode = 0; mode < 3; mode++) {
+		char page[GCS_BLOCK_DATA_SIZE];
+		ClusterLiveAuthority authority;
+		ClusterGcsUndoVerdictPage verdict;
+		ClusterCurrentMxKey mx_key;
+		ClusterCurrentMxMemberDesc mx_members[2];
+		uint16 members_count = 0;
+		uint32 reported_total = 0;
+		ClusterCrBuildReason cr_reason = CLUSTER_CR_BUILD_PROTOCOL;
+		volatile bool caught = false;
+
+		route_test_reset_public_target_requester();
+		late_reply_domain_mode = mode;
+		late_reply_epoch = UT_FORMATION_EPOCH;
+		late_reply_old_id = 0;
+		late_reply_new_id = 0;
+
+		memset(&mx_key, 0, sizeof(mx_key));
+		mx_key.origin_node_id = UT_MASTER_NODE;
+		mx_key.multixact_id = (MultiXactId)42;
+		mx_key.cluster_epoch = (uint32)UT_FORMATION_EPOCH;
+
+		/* Step 1: First backend reserves slot, sends request, then exits FATAL during wait. */
+		requester_send.suppress_reply = true;
+		sync_forward_fixture = (mode == 0);
+		sync_forward_kind = 1;
+		sync_forward_full_left = 0;
+		sync_forward_calls = sync_forward_admitted = 0;
+		reply_cv_timed_sleep_fatal = true;
+		route_ereport_armed = true;
+		PG_TRY();
+		{
+			route_fatal_boundary = PG_exception_stack;
+			if (mode == 0)
+				(void)cluster_gcs_block_undo_verdict_fetch_and_wait(UT_MASTER_NODE, 5, 7, 798,
+																	false, &verdict, &authority);
+			else if (mode == 1)
+				(void)cluster_gcs_block_cr_fetch_and_wait(route_test_tag(), UT_READ_SCN, page,
+														  &cr_reason);
+			else
+				(void)cluster_gcs_current_mx_describe_fetch_and_wait(
+					UT_MASTER_NODE, &mx_key, mx_members, lengthof(mx_members), &members_count,
+					&reported_total);
+		}
+		PG_CATCH();
+		{
+			caught = true;
+		}
+		PG_END_TRY();
+		route_fatal_boundary = NULL;
+		route_ereport_armed = false;
+		reply_cv_timed_sleep_fatal = false;
+		UT_ASSERT(caught);
+		route_test_assert_public_target_slot_is_canonical();
+		route_test_assert_normal_stop_ready();
+
+		if (mode == 0)
+			late_reply_old_id = sync_forward_first.request_id;
+		else if (mode == 1)
+			late_reply_old_id = requester_send.request.base.request_id;
+		else
+			late_reply_old_id
+				= ((const ClusterCurrentMxDescribeForwardV2 *)route_seam.enqueue_payload)
+					  ->prefix.request_id;
+		UT_ASSERT(late_reply_old_id != 0);
+
+		/* Step 2: Late reply arriving while slot is empty must be discarded safely. */
+		if (mode == 0)
+			route_test_deliver_undo_verdict_reply(late_reply_old_id, late_reply_epoch,
+												  UT_MASTER_NODE, CLUSTER_GCS_UNDO_VERDICT_ABORTED,
+												  999, 77);
+		else if (mode == 1)
+			route_test_deliver_r4_cr_reply(late_reply_old_id, late_reply_epoch, 0xee);
+		else
+			route_test_deliver_current_mx_describe_reply(late_reply_old_id, late_reply_epoch,
+														 UT_MASTER_NODE);
+		route_test_assert_public_target_slot_is_canonical();
+		route_test_assert_normal_stop_ready();
+
+		/* Step 3: Next backend reuses the same MyBackendId and slot WITHOUT resetting
+		 * next_request_id; the late old reply is dropped and only the new reply lands. */
+		memset(&requester_send, 0, sizeof(requester_send));
+		requester_send.suppress_reply = true;
+		sync_forward_calls = sync_forward_admitted = 0;
+		route_seam_reset();
+		route_seam.current_mx_validate_result = CMX_DESC_OK;
+		reply_cv_timed_sleep_hook = route_test_sleep_hook_late_then_current_reply;
+
+		if (mode == 0) {
+			memset(&verdict, 0, sizeof(verdict));
+			memset(&authority, 0, sizeof(authority));
+			UT_ASSERT(cluster_gcs_block_undo_verdict_fetch_and_wait(UT_MASTER_NODE, 5, 7, 798,
+																	false, &verdict, &authority));
+			UT_ASSERT_EQ(verdict.verdict, CLUSTER_GCS_UNDO_VERDICT_COMMITTED_EXACT);
+			UT_ASSERT_EQ(verdict.commit_scn, UINT64_C(101));
+			UT_ASSERT_EQ(authority.tt_generation, UINT64_C(17));
+		} else if (mode == 1) {
+			memset(page, 0xa5, sizeof(page));
+			UT_ASSERT_EQ(cluster_gcs_block_cr_fetch_and_wait(route_test_tag(), UT_READ_SCN, page,
+															 &cr_reason),
+						 CLUSTER_CR_BUILD_FULL);
+			UT_ASSERT_EQ((unsigned char)page[0], 0x6d);
+		} else {
+			UT_ASSERT_EQ(cluster_gcs_current_mx_describe_fetch_and_wait(
+							 UT_MASTER_NODE, &mx_key, mx_members, lengthof(mx_members),
+							 &members_count, &reported_total),
+						 CMX_DESC_OK);
+		}
+		sync_forward_fixture = false;
+		UT_ASSERT(late_reply_new_id > late_reply_old_id);
+		UT_ASSERT_EQ(route_exit_cleanup_depth, 0);
+		route_test_assert_public_target_slot_is_canonical();
+		route_test_assert_normal_stop_ready();
+	}
+	cluster_node_id = saved_node;
+}
+
+UT_TEST(test_late_reply_wrong_epoch_or_domain_discarded_on_reused_slot)
+{
+	int saved_node = cluster_node_id;
+	int mode;
+
+	cluster_node_id = UT_REQUESTER_NODE;
+	for (mode = 0; mode < 2; mode++) {
+		char page[GCS_BLOCK_DATA_SIZE];
+		ClusterLiveAuthority authority;
+		ClusterGcsUndoVerdictPage verdict;
+		ClusterCrBuildReason cr_reason = CLUSTER_CR_BUILD_PROTOCOL;
+
+		route_test_reset_public_target_requester();
+		late_reply_domain_mode = mode;
+		requester_send.suppress_reply = true;
+		sync_forward_fixture = (mode == 0);
+		sync_forward_kind = 1;
+		sync_forward_full_left = 0;
+		sync_forward_calls = sync_forward_admitted = 0;
+		reply_cv_timed_sleep_hook = route_test_sleep_hook_wrong_epoch_and_domain_then_current;
+
+		if (mode == 0) {
+			memset(&verdict, 0, sizeof(verdict));
+			UT_ASSERT(cluster_gcs_block_undo_verdict_fetch_and_wait(UT_MASTER_NODE, 5, 7, 798,
+																	false, &verdict, &authority));
+			UT_ASSERT_EQ(verdict.verdict, CLUSTER_GCS_UNDO_VERDICT_COMMITTED_EXACT);
+			UT_ASSERT_EQ(verdict.commit_scn, UINT64_C(101));
+		} else {
+			memset(page, 0xa5, sizeof(page));
+			UT_ASSERT_EQ(cluster_gcs_block_cr_fetch_and_wait(route_test_tag(), UT_READ_SCN, page,
+															 &cr_reason),
+						 CLUSTER_CR_BUILD_FULL);
+			UT_ASSERT_EQ((unsigned char)page[0], 0x6d);
+		}
+		sync_forward_fixture = false;
+		UT_ASSERT_EQ(route_exit_cleanup_depth, 0);
+		route_test_assert_public_target_slot_is_canonical();
+		route_test_assert_normal_stop_ready();
+	}
+	route_test_epoch = UT_FORMATION_EPOCH;
+	cluster_node_id = saved_node;
+}
+
+UT_TEST(test_ordinary_and_error_paths_keep_slot_cleanup_and_exit_stack_balanced)
+{
+	int saved_node = cluster_node_id;
+	char page[GCS_BLOCK_DATA_SIZE];
+	ClusterLiveAuthority authority;
+	ClusterGcsUndoVerdictPage verdict;
+	ClusterCrBuildReason cr_reason = CLUSTER_CR_BUILD_PROTOCOL;
+	volatile bool caught = false;
+
+	cluster_node_id = UT_REQUESTER_NODE;
+
+	/* Ordinary success path (undo verdict site #9): clean return, zero exit stack residue. */
+	route_test_reset_public_target_requester();
+	sync_forward_fixture = true;
+	sync_forward_kind = 1;
+	sync_forward_full_left = 0;
+	sync_forward_calls = sync_forward_admitted = 0;
+	UT_ASSERT(cluster_gcs_block_undo_verdict_fetch_and_wait(UT_MASTER_NODE, 5, 7, 798, false,
+															&verdict, &authority));
+	sync_forward_fixture = false;
+	UT_ASSERT_EQ(verdict.commit_scn, UINT64_C(101));
+	UT_ASSERT_EQ(route_exit_cleanup_depth, 0);
+	route_test_assert_public_target_slot_is_canonical();
+	route_test_assert_normal_stop_ready();
+
+	/* ERROR path (undo verdict site #9): PG_CATCH + outer cleanup both run, error rethrown. */
+	route_test_reset_public_target_requester();
+	requester_send.suppress_reply = true;
+	sync_forward_fixture = true;
+	sync_forward_kind = 1;
+	sync_forward_full_left = 0;
+	sync_forward_calls = sync_forward_admitted = 0;
+	reply_cv_timed_sleep_raise = true;
+	caught = false;
+	PG_TRY();
+	{
+		(void)cluster_gcs_block_undo_verdict_fetch_and_wait(UT_MASTER_NODE, 5, 7, 798, false,
+															&verdict, &authority);
+	}
+	PG_CATCH();
+	{
+		caught = true;
+	}
+	PG_END_TRY();
+	reply_cv_timed_sleep_raise = false;
+	sync_forward_fixture = false;
+	UT_ASSERT(caught);
+	UT_ASSERT_EQ(route_exit_cleanup_depth, 0);
+	route_test_assert_public_target_slot_is_canonical();
+	route_test_assert_normal_stop_ready();
+
+	/* ERROR path (R4 CR site #5): slot released, exit stack balanced, normal-stop ready. */
+	route_test_reset_public_target_requester();
+	requester_send.suppress_reply = true;
+	reply_cv_timed_sleep_raise = true;
+	caught = false;
+	PG_TRY();
+	{
+		(void)cluster_gcs_block_cr_fetch_and_wait(route_test_tag(), UT_READ_SCN, page, &cr_reason);
+	}
+	PG_CATCH();
+	{
+		caught = true;
+	}
+	PG_END_TRY();
+	reply_cv_timed_sleep_raise = false;
+	UT_ASSERT(caught);
+	UT_ASSERT_EQ(route_exit_cleanup_depth, 0);
+	route_test_assert_public_target_slot_is_canonical();
+	route_test_assert_normal_stop_ready();
+
+	cluster_node_id = saved_node;
+}
+#endif
+
 int
 main(void)
 {
-	UT_PLAN(139);
+	UT_PLAN(143);
 	UT_RUN(test_native_retry_trace_samples_owner_generation_and_clears);
 	UT_RUN(test_current_mx_updater_precommit_final_release_failure_is_unknown);
 	UT_RUN(test_current_mx_origin_retry_keeps_unknown_release_and_deadline_fences);
@@ -7652,6 +8369,12 @@ main(void)
 	UT_RUN(test_read_image_full_holder_change_returns_outer_reobserve);
 	UT_RUN(test_undo_full_with_content_lock_honors_cancel_before_admission);
 	UT_RUN(test_undo_full_with_content_lock_honors_termination_before_admission);
+#ifndef G5_ROUTE_RUNTIME
+	UT_RUN(test_fatal_reply_wait_releases_slot_across_all_eleven_reserve_sites);
+	UT_RUN(test_late_reply_after_fatal_release_discarded_when_empty_and_on_slot_reuse);
+	UT_RUN(test_late_reply_wrong_epoch_or_domain_discarded_on_reused_slot);
+	UT_RUN(test_ordinary_and_error_paths_keep_slot_cleanup_and_exit_stack_balanced);
+#endif
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;
 }

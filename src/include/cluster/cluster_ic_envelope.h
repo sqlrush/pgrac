@@ -466,6 +466,18 @@ extern ClusterICEnvelopeVerifyResult cluster_ic_envelope_verify(const ClusterICE
 																uint32 self_node_id, int32 peer_id);
 
 /*
+ * Two-segment variant of cluster_ic_envelope_verify for scattered payloads
+ * (such as RDMA direct-land sidecar header + landed 8KB block page).
+ * Executes the exact same Steps 1-7 with a single-pass CRC32C over
+ * env[0..32] + part1 + part2.  When out_crc_failed is non-NULL, it is set
+ * to true iff verification failed specifically at Step 6 (CRC mismatch).
+ */
+extern ClusterICEnvelopeVerifyResult
+cluster_ic_envelope_verify_two_part(const ClusterICEnvelope *env, const void *part1,
+									uint32 part1_len, const void *part2, uint32 part2_len,
+									uint32 self_node_id, int32 peer_id, bool *out_crc_failed);
+
+/*
  * spec-2.4 §2.7 Q2 修订 -- stateful Lamport SCN observe API.
  *
  *   cluster_ic_envelope_observe_scn -- advance local SCN per L21

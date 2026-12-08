@@ -1,23 +1,5 @@
 #!/usr/bin/env perl
-#-------------------------------------------------------------------------
-#
-# test_cluster_first_fill_hot_block_order.pl
-#	  Verify the completion order for first-fill requests.
-#
-# Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
-# Portions Copyright (c) 1994, Regents of the University of California
-# Portions Copyright (c) 2026, pgrac contributors
-#
-# Author: SqlRush <sqlrush@gmail.com>
-#
-# IDENTIFICATION
-#	  src/test/cluster_unit/test_cluster_first_fill_hot_block_order.pl
-#
-# NOTES
-#	  Execute the real native TAP completion predicate without starting a
-#	  cluster.
-#
-#-------------------------------------------------------------------------
+# Execute the real native TAP completion predicate without starting a cluster.
 use strict;
 use warnings;
 use FindBin;

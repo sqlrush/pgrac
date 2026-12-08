@@ -1,22 +1,4 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_tx_identity_trace.c
- *	  Test transaction identity tracing.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_tx_identity_trace.c
- *
- * NOTES
- *	  Opt-in exact identity diagnostics: exercise the real bounded logger.
- *
- *-------------------------------------------------------------------------
- */
+/* Opt-in exact identity diagnostics: exercise the real bounded logger. */
 #define USE_PGRAC_CLUSTER 1
 #include "postgres.h"
 #include "cluster/cluster_tx_identity_trace.h"

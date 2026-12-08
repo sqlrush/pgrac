@@ -37,20 +37,29 @@ int NLocBuffer = 0;
 int wal_level = WAL_LEVEL_REPLICA;
 char *BufferBlocks = NULL;
 Block *LocalBufferBlockPointers = NULL;
-static BufferDescPadded probe_descriptors[1];
+static BufferDescPadded probe_descriptors[2];
 BufferDescPadded *BufferDescriptors = probe_descriptors;
 bool cluster_recmerge_window_active = false;
 bool cluster_recmerge_apply_foreign = false;
 uint64 cluster_recmerge_window_scn = 0;
 uint64 cluster_recmerge_window_own_lsn = 0;
+bool cluster_shared_config = false;
 static ClusterPcmOwnSnapshot probe_pcm;
+static ClusterPcmOwnSnapshot probe_pcm_second;
 static ClusterHeapDmlAuthorityGuard probe_guard;
+
+int
+cluster_smgr_which_for(RelFileLocator locator pg_attribute_unused(),
+					   BackendId backend pg_attribute_unused())
+{
+	return 0;
+}
 
 BlockNumber
 BufferGetBlockNumber(Buffer buffer)
 {
-	Assert(buffer == 1);
-	return probe_descriptors[0].bufferdesc.tag.blockNum;
+	Assert(buffer == 1 || buffer == 2);
+	return probe_descriptors[buffer - 1].bufferdesc.tag.blockNum;
 }
 
 OffsetNumber
@@ -77,10 +86,17 @@ heap_receipt_test_current_mode(uint8 state)
 ClusterPcmOwnResult
 cluster_bufmgr_pcm_own_snapshot(BufferDesc *buf, ClusterPcmOwnSnapshot *out)
 {
-	if (buf != &probe_descriptors[0].bufferdesc || out == NULL)
+	if (out == NULL)
 		return CLUSTER_PCM_OWN_CORRUPT;
-	*out = probe_pcm;
-	return CLUSTER_PCM_OWN_OK;
+	if (buf == &probe_descriptors[0].bufferdesc) {
+		*out = probe_pcm;
+		return CLUSTER_PCM_OWN_OK;
+	}
+	if (buf == &probe_descriptors[1].bufferdesc) {
+		*out = probe_pcm_second;
+		return CLUSTER_PCM_OWN_OK;
+	}
+	return CLUSTER_PCM_OWN_CORRUPT;
 }
 
 uint64
@@ -123,7 +139,7 @@ heap_receipt_test_capture(Page page, bool first, uint8 operation, ClusterCtrcTar
 		probe_guard = current;
 	form.relpersistence = RELPERSISTENCE_PERMANENT;
 	relation.rd_rel = &form;
-	return cluster_heap_ctrc_pending_itl_target(&relation, 1, &current, operation, target);
+	return cluster_heap_ctrc_pending_itl_target(&relation, 1, &current, operation, NULL, target);
 }
 
 uint32
@@ -206,4 +222,199 @@ heap_receipt_test_error_detail(const ClusterUndoRecordPrepareReceipt *receipt,
 
 	targets[0] = *observed;
 	return cluster_heap_undo_retry_errdetail(receipt, targets, 1, 0, 1);
+}
+
+typedef struct HeapCmxRetryObservation {
+	bool decided_1;
+	bool decided_2;
+	bool active_after_decide_1;
+	bool finished_after_decide_1;
+	bool finished_after_finish;
+	uint64 op_id_1;
+	uint64 op_id_after_restart;
+	uint64 op_id_2;
+	uint64 deadline_1;
+	uint64 deadline_after_restart;
+	uint64 deadline_2;
+	uint32 restarts_1;
+	uint32 restarts_after_restart;
+	uint32 attempt_1;
+	uint32 attempt_2;
+} HeapCmxRetryObservation;
+
+bool heap_receipt_test_cmx_retry_chain(Page pages, bool use_authorize,
+									   HeapCmxRetryObservation *obs);
+
+static void
+heap_receipt_test_cmx_init_buffers(Page pages)
+{
+	NBuffers = 2;
+	BufferBlocks = pages;
+	memset(probe_descriptors, 0, sizeof(probe_descriptors));
+	memset(&probe_pcm, 0, sizeof(probe_pcm));
+	probe_pcm.tag.spcOid = 1663;
+	probe_pcm.tag.dbOid = 5;
+	probe_pcm.tag.relNumber = 9001;
+	probe_pcm.tag.forkNum = MAIN_FORKNUM;
+	probe_pcm.tag.blockNum = 44;
+	probe_pcm.generation = 17;
+	probe_pcm.pcm_state = PCM_STATE_X;
+	probe_descriptors[0].bufferdesc.tag = probe_pcm.tag;
+
+	probe_pcm_second = probe_pcm;
+	probe_pcm_second.tag.blockNum = 45;
+	probe_pcm_second.generation = 23;
+	probe_descriptors[1].bufferdesc.tag = probe_pcm_second.tag;
+}
+
+bool
+heap_receipt_test_cmx_retry_chain(Page pages, bool use_authorize, HeapCmxRetryObservation *obs)
+{
+	RelationData relation = { 0 };
+	FormData_pg_class form = { 0 };
+	HeapTupleData tuple = { 0 };
+	ClusterCurrentMxHeapResult heap_result = { 0 };
+	ClusterCurrentMxOperationState operation = { 0 };
+	ClusterCurrentMxHeapDisposition disp1;
+	ClusterCurrentMxHeapDisposition disp2;
+	ItemId item;
+
+	memset(obs, 0, sizeof(*obs));
+	heap_receipt_test_cmx_init_buffers(pages);
+	form.relpersistence = RELPERSISTENCE_PERMANENT;
+	relation.rd_rel = &form;
+	item = PageGetItemId(pages, FirstOffsetNumber);
+	tuple.t_data = (HeapTupleHeader)PageGetItem(pages, item);
+	tuple.t_len = ItemIdGetLength(item);
+	ItemPointerSet(&tuple.t_self, 44, FirstOffsetNumber);
+
+	if (use_authorize)
+		disp1 = cluster_current_mx_authorize(&relation, 1, &tuple, 700, CCM_ACTION_LOCK,
+											 LockTupleShare, false, LockWaitBlock, true, false,
+											 &heap_result, &operation);
+	else
+		disp1 = cluster_current_mx_compose_remote_single(1, &tuple, 700, LockTupleShare, false,
+														 &heap_result, &operation);
+
+	obs->decided_1 = (disp1 == CCMH_DECIDED && heap_result.result == TM_Ok);
+	obs->active_after_decide_1 = operation.active;
+	obs->finished_after_decide_1 = operation.finished;
+	obs->op_id_1 = operation.operation_id;
+	obs->deadline_1 = operation.proof_deadline;
+	obs->restarts_1 = operation.restarts;
+	obs->attempt_1 = heap_result.attempt_generation;
+
+	cluster_current_mx_operation_restart(&operation);
+	obs->op_id_after_restart = operation.operation_id;
+	obs->deadline_after_restart = operation.proof_deadline;
+	obs->restarts_after_restart = operation.restarts;
+
+	if (use_authorize)
+		disp2 = cluster_current_mx_authorize(&relation, 1, &tuple, 700, CCM_ACTION_LOCK,
+											 LockTupleShare, false, LockWaitBlock, true, false,
+											 &heap_result, &operation);
+	else
+		disp2 = cluster_current_mx_compose_remote_single(1, &tuple, 700, LockTupleShare, false,
+														 &heap_result, &operation);
+
+	obs->decided_2 = (disp2 == CCMH_DECIDED && heap_result.result == TM_Ok);
+	obs->op_id_2 = operation.operation_id;
+	obs->deadline_2 = operation.proof_deadline;
+	obs->attempt_2 = heap_result.attempt_generation;
+
+	cluster_current_mx_operation_finish(&operation);
+	obs->finished_after_finish = operation.finished && !operation.active;
+	NBuffers = 1;
+	return obs->decided_1 && obs->decided_2;
+}
+
+typedef struct HeapCmxStampObservation {
+	int prepare_result; /* ClusterCurrentMxStampPrepareResult */
+	uint32 failure_prepare_result;
+	TransactionId failure_member_xid;
+	uint16 failure_participant_node_id;
+	bool caught_refused_error;
+	bool operation_finished;
+	uint32 operation_restarts;
+	uint64 op_id_before_restart;
+	uint64 op_id_after_restart;
+	uint64 deadline_before_restart;
+	uint64 deadline_after_restart;
+} HeapCmxStampObservation;
+
+bool heap_receipt_test_cmx_stamp_prepare(Page pages, bool update_pair, const char *site,
+										 bool raise_on_refused, bool do_restart_on_retry,
+										 HeapCmxStampObservation *obs);
+
+bool
+heap_receipt_test_cmx_stamp_prepare(Page pages, bool update_pair, const char *site,
+									bool raise_on_refused, bool do_restart_on_retry,
+									HeapCmxStampObservation *obs)
+{
+	RelationData relation = { 0 };
+	FormData_pg_class form = { 0 };
+	HeapTupleData tuple = { 0 };
+	ClusterCurrentMxHeapResult heap_result = { 0 };
+	ClusterCurrentMxOperationState operation = { 0 };
+	ClusterCurrentMxStampPlan plan_old = { 0 };
+	ClusterCurrentMxStampPlan plan_new = { 0 };
+	ClusterCurrentMxStampPrepareFailure failure = { 0 };
+	ClusterCurrentMxStampPrepareResult res;
+	ClusterCurrentMxHeapDisposition disp;
+	TransactionId xmax_old = InvalidTransactionId;
+	TransactionId xmax_new = InvalidTransactionId;
+	uint16 infomask_old = 0, infomask2_old = 0;
+	uint16 infomask_new = 0, infomask2_new = 0;
+	ItemId item;
+
+	memset(obs, 0, sizeof(*obs));
+	heap_receipt_test_cmx_init_buffers(pages);
+	form.relpersistence = RELPERSISTENCE_PERMANENT;
+	relation.rd_rel = &form;
+	item = PageGetItemId(pages, FirstOffsetNumber);
+	tuple.t_data = (HeapTupleHeader)PageGetItem(pages, item);
+	tuple.t_len = ItemIdGetLength(item);
+	ItemPointerSet(&tuple.t_self, 44, FirstOffsetNumber);
+
+	disp = cluster_current_mx_compose_remote_single(
+		1, &tuple, 700, update_pair ? LockTupleNoKeyExclusive : LockTupleShare, update_pair,
+		&heap_result, &operation);
+	if (disp != CCMH_DECIDED) {
+		NBuffers = 1;
+		return false;
+	}
+	obs->op_id_before_restart = operation.operation_id;
+	obs->deadline_before_restart = operation.proof_deadline;
+
+	if (update_pair)
+		res = cluster_current_mx_stamp_prepare_update_pair(
+			&relation, 1, &tuple, 2, &heap_result, 700, LockTupleNoKeyExclusive, NULL, &plan_old,
+			&plan_new, &xmax_old, &infomask_old, &infomask2_old, &xmax_new, &infomask_new,
+			&infomask2_new, &failure);
+	else
+		res = cluster_current_mx_stamp_prepare_existing(
+			&relation, 1, &tuple, &heap_result, 700, CCMH_STAMP_TEMP_LOCK, LockTupleShare, NULL,
+			&plan_old, &xmax_old, &infomask_old, &infomask2_old, &failure);
+
+	obs->prepare_result = (int)res;
+	obs->failure_prepare_result = (uint32)failure.prepare_result;
+	obs->failure_member_xid = failure.member_xid;
+	obs->failure_participant_node_id = failure.participant_node_id;
+
+	if (res == CCMH_STAMP_PREPARE_REFUSED && raise_on_refused) {
+		NBuffers = 1;
+		cluster_current_mx_stamp_prepare_refused_error(&operation, site, &failure);
+	} else if (res == CCMH_STAMP_PREPARE_RETRY && do_restart_on_retry) {
+		cluster_current_mx_operation_restart(&operation);
+		obs->op_id_after_restart = operation.operation_id;
+		obs->deadline_after_restart = operation.proof_deadline;
+	}
+
+	obs->operation_finished = operation.finished;
+	obs->operation_restarts = operation.restarts;
+	cluster_current_mx_stamp_cancel(&plan_old);
+	cluster_current_mx_stamp_cancel(&plan_new);
+	cluster_current_mx_operation_finish(&operation);
+	NBuffers = 1;
+	return true;
 }

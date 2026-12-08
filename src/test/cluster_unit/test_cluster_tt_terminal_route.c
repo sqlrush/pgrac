@@ -55,6 +55,7 @@ static ClusterConf test_conf;
 ClusterConf *ClusterConfShmem = &test_conf;
 static bool pair_proven;
 static bool ordinary_live;
+static SCN ordinary_bound;
 static int ordinary_calls;
 static int pair_calls;
 static int route_failures;
@@ -299,6 +300,12 @@ rtvis_try_resolve_remote_internal(int origin, uint32 segment, uint32 slot, Trans
 	*bound = false;
 	if (!SCN_VALID(pair)) {
 		ordinary_calls++;
+		if (SCN_VALID(ordinary_bound)) {
+			*committed = true;
+			*scn = ordinary_bound;
+			*bound = true;
+			return true;
+		}
 		*in_progress = ordinary_live;
 		return ordinary_live;
 	}
@@ -373,6 +380,7 @@ reset_fixture(void)
 	test_conf.node_count = 4;
 	pair_proven = true;
 	ordinary_live = false;
+	ordinary_bound = InvalidScn;
 	ordinary_calls = pair_calls = route_failures = resolve_failures = 0;
 	enter_calls = capture_calls = current_calls = leave_calls = 0;
 	target_admitted = capture_ok = current_ok = covers_ok = true;
@@ -625,10 +633,38 @@ UT_TEST(terminal_transport_error_releases_admission_and_rethrows)
 	UT_ASSERT_EQ(current_calls, 0);
 }
 
+UT_TEST(fresh_owner_rejects_retained_stamp_above_origin_bound)
+{
+	ClusterUndoVerdictResult result;
+
+	/* Symmetric with local retained-read S-b: an origin upper bound below the
+	 * retained exact page stamp contradicts that stamp and must fail closed
+	 * instead of returning the bound or falling through to the exact pair. */
+	reset_fixture();
+	member_fresh[1] = true;
+	ordinary_bound = TEST_SCN - 1;
+	result = sample(true);
+	UT_ASSERT_EQ(result.kind, CLUSTER_UNDO_VERDICT_UNKNOWN_FAIL_CLOSED);
+	UT_ASSERT_EQ(ordinary_calls, 1);
+	UT_ASSERT_EQ(pair_calls, 0);
+	UT_ASSERT_EQ(resolve_failures, 1);
+
+	/* An origin upper bound covering the retained stamp remains valid. */
+	reset_fixture();
+	member_fresh[1] = true;
+	ordinary_bound = TEST_SCN;
+	result = sample(true);
+	UT_ASSERT_EQ(result.kind, CLUSTER_UNDO_VERDICT_COMMITTED_BOUND);
+	UT_ASSERT_EQ(result.commit_scn, TEST_SCN);
+	UT_ASSERT_EQ(ordinary_calls, 1);
+	UT_ASSERT_EQ(pair_calls, 0);
+}
+
 int
 main(void)
 {
-	UT_PLAN(22);
+	UT_PLAN(23);
+	UT_RUN(fresh_owner_rejects_retained_stamp_above_origin_bound);
 	UT_RUN(stale_member_route_is_still_unknown);
 	UT_RUN(stale_member_terminal_request_can_obtain_existing_proof);
 	UT_RUN(stale_member_failed_proof_remains_unknown);

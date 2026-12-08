@@ -1,25 +1,6 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_resource_x_local_done.c
- *	  Test local completion of exclusive acquisitions.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_resource_x_local_done.c
- *
- * NOTES
- *	  Actual master publication, independent holder ACKs, DONE, LMS and
- *	  callback owners. Native C/revoke and authenticated peer/process
- *	  observations remain explicit inputs. This does not qualify requester
- *	  installation or use.
- *
- *-------------------------------------------------------------------------
- */
+/* Actual master publication, independent holder ACKs, DONE, LMS and callback
+ * owners. Native C/revoke and authenticated peer/process observations remain
+ * explicit inputs. This does not qualify requester installation or use. */
 #include "test_cluster_resource_x_source_done_fixture.inc"
 #include "test_cluster_resource_x_consumed_ring.inc"
 ClusterLmsEnqueueResult local_actual_lms_enqueue(int worker, const ResourceXIntentSlot *intent,

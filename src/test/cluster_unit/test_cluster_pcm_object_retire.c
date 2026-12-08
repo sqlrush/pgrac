@@ -1256,11 +1256,10 @@ UT_TEST(test_drop_local_requester_send_completes_before_terminal_consumption)
 		CLUSTER_PCM_PI_RELATION_EMPTY);
 }
 
-/* Real master assertion/grant/install/SETTLED producer, followed by LOCAL. */
-static BufferTag
-drop_settled_master_fixture(bool tombstone)
+/* Seed one real master assertion/grant/install/SETTLED entry on node 0 for requester 3. */
+static void
+seed_settled_master_entry(BufferTag tag, bool tombstone)
 {
-	BufferTag tag = make_tag(7300);
 	PcmAuthoritySnapshot authority;
 	ResourceXDecodedFrame assertion;
 	ResourceXDecodedFrame settlement;
@@ -1269,10 +1268,7 @@ drop_settled_master_fixture(bool tombstone)
 	ResourceXMasterSnapshot snapshot;
 	uint8 grant_bytes[RESOURCE_X_PROOF_V1_BYTES];
 
-	reset_fake_pcm_runtime(4);
 	cluster_node_id = 0;
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
-				 RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT_EQ(cluster_pcm_lock_apply_gcs_transition_result(tag, PCM_TRANS_N_TO_X, 0),
 				 PCM_GCS_TRANSITION_APPLIED);
 	UT_ASSERT_EQ(cluster_pcm_lock_apply_gcs_transition_result(tag, PCM_TRANS_X_TO_N_RELEASE, 0),
@@ -1333,6 +1329,31 @@ drop_settled_master_fixture(bool tombstone)
 						 &assertion.common.logical_assertion, assertion.common.assertion_sequence,
 						 &snapshot),
 					 RESOURCE_X_APPLY_APPLIED);
+}
+
+static void
+discard_all_local_relation_entries(RelFileLocator locator)
+{
+	uint32 cursor = 0;
+	ClusterPcmPiRelationScanV2 scan;
+
+	do {
+		scan = cluster_pcm_lock_ko_local_relation_discard_v4(locator, 17, 128, &cursor);
+		UT_ASSERT(scan == CLUSTER_PCM_PI_RELATION_MORE || scan == CLUSTER_PCM_PI_RELATION_EMPTY);
+	} while (scan == CLUSTER_PCM_PI_RELATION_MORE);
+}
+
+/* Real master assertion/grant/install/SETTLED producer, followed by LOCAL. */
+static BufferTag
+drop_settled_master_fixture(bool tombstone)
+{
+	BufferTag tag = make_tag(7300);
+
+	reset_fake_pcm_runtime(4);
+	cluster_node_id = 0;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+				 RESOURCE_X_APPLY_APPLIED);
+	seed_settled_master_entry(tag, tombstone);
 
 	cluster_node_id = 3; /* Original requester now runs its local consumer. */
 	object_drop_locator = BufTagGetRelFileLocator(&tag);
@@ -1608,12 +1629,736 @@ UT_TEST(test_pcm_stop_refusal_distinguishes_original_protocol_and_outer_guards)
 	}
 }
 
+UT_TEST(test_multiple_settled_local_drops_stay_pending_until_original_am03_retirement)
+{
+	for (unsigned tombstone = 0; tombstone < 2; tombstone++) {
+		BufferTag tags[3];
+		struct StopPcmEntryLayout *entries[3];
+		struct StopPcmEntryLayout before[3];
+		BufferTag out_tag = { 0 };
+		uint32 out_slot = PG_UINT32_MAX;
+		const char *reason = NULL;
+		PcmNormalStopRefusalV1 first = { 0 };
+		PcmReclaimBatch batch;
+		unsigned queries_before;
+
+		tags[0] = make_tag(7300);
+		tags[1] = make_tag(0);
+		tags[1].forkNum = SPACE_FORKNUM;
+		tags[2] = make_tag(1);
+		tags[2].forkNum = SPACE_FORKNUM;
+
+		reset_fake_pcm_runtime(8);
+		cluster_node_id = 0;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+					 RESOURCE_X_APPLY_APPLIED);
+		for (unsigned i = 0; i < lengthof(tags); i++)
+			seed_settled_master_entry(tags[i], tombstone != 0);
+
+		cluster_node_id = 3;
+		object_drop_locator = BufTagGetRelFileLocator(&tags[0]);
+		object_drop_retired = false;
+		object_origin_discard = true;
+		cluster_enabled = cluster_shared_config = true;
+
+		UT_ASSERT_EQ(stop_pcm_poll(false, NULL, NULL, NULL), CLUSTER_NORMAL_STOP_READY);
+		discard_all_local_relation_entries(object_drop_locator);
+		for (unsigned i = 0; i < lengthof(tags); i++) {
+			entries[i] = directory_entry(tags[i]);
+			UT_ASSERT_NOT_NULL(entries[i]);
+			UT_ASSERT_EQ(pg_atomic_read_u32(&entries[i]->master_state), PCM_STATE_N);
+			UT_ASSERT_EQ(entries[i]->x_holder_node, -1);
+			UT_ASSERT_EQ(entries[i]->local_pi_first.source_flags, 0);
+		}
+
+		/* Before the immutable KO drop proof is published, code 218 remains INVALID. */
+		UT_ASSERT_EQ(stop_pcm_poll(false, &out_tag, &out_slot, &reason),
+					 CLUSTER_NORMAL_STOP_INVALID);
+		UT_ASSERT_STR_EQ(reason, "PCM_PROTOCOL_INVALID");
+		UT_ASSERT(cluster_pcm_normal_stop_first_refusal_v1(&first));
+		UT_ASSERT_EQ(first.code, 218);
+		UT_ASSERT_EQ(fake_lwlock_depth, 0);
+
+		/* After drop proof publication, all 3 coexisting entries downgrade to PENDING
+		 * via unlocked per-candidate verification without mutating directory state. */
+		object_origin_discard = false;
+		object_drop_retired = true;
+		for (unsigned i = 0; i < lengthof(tags); i++)
+			before[i] = *entries[i];
+		queries_before = object_drop_queries;
+		UT_ASSERT_EQ(stop_pcm_poll(false, &out_tag, &out_slot, &reason),
+					 CLUSTER_NORMAL_STOP_PENDING);
+		UT_ASSERT_STR_EQ(reason, "PCM_OBJECT_RETIRE_PENDING");
+		UT_ASSERT_EQ(object_drop_queries - queries_before, 3u);
+		UT_ASSERT(BufferTagsEqual(&out_tag, &tags[0]));
+		UT_ASSERT_EQ(out_slot, entries[0]->registry_slot);
+		for (unsigned i = 0; i < lengthof(tags); i++)
+			UT_ASSERT(memcmp(entries[i], &before[i], sizeof(before[i])) == 0);
+		UT_ASSERT_EQ(fake_lwlock_depth, 0);
+
+		/* Retiring only the lowest live registry slot leaves the remaining 2 blocks PENDING. */
+		{
+			unsigned first_idx = 0;
+			uint32 min_slot = entries[0]->registry_slot;
+
+			for (unsigned i = 1; i < lengthof(tags); i++) {
+				if (entries[i]->registry_slot < min_slot) {
+					min_slot = entries[i]->registry_slot;
+					first_idx = i;
+				}
+			}
+			UT_ASSERT(cluster_pcm_lock_reclaim_bounded(min_slot + 1u, &batch));
+			UT_ASSERT_EQ(batch.examined_count, min_slot + 1u);
+			UT_ASSERT_EQ(batch.retired_count, 1u);
+			for (unsigned i = 0; i < lengthof(tags); i++) {
+				if (i == first_idx)
+					UT_ASSERT(directory_entry(tags[i]) == NULL);
+				else
+					UT_ASSERT(directory_entry(tags[i]) != NULL);
+			}
+		}
+		queries_before = object_drop_queries;
+		UT_ASSERT_EQ(stop_pcm_poll(false, &out_tag, &out_slot, &reason),
+					 CLUSTER_NORMAL_STOP_PENDING);
+		UT_ASSERT_STR_EQ(reason, "PCM_OBJECT_RETIRE_PENDING");
+		UT_ASSERT_EQ(object_drop_queries - queries_before, 2u);
+		UT_ASSERT_EQ(fake_lwlock_depth, 0);
+
+		/* Retiring the remaining slots reaches READY cleanly. */
+		UT_ASSERT(cluster_pcm_lock_reclaim_bounded(8, &batch));
+		UT_ASSERT_EQ(batch.retired_count, 2u);
+		for (unsigned i = 0; i < lengthof(tags); i++)
+			UT_ASSERT(directory_entry(tags[i]) == NULL);
+		UT_ASSERT_EQ(stop_pcm_poll(false, NULL, NULL, &reason), CLUSTER_NORMAL_STOP_READY);
+		UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	}
+}
+
+UT_TEST(test_mixed_settled_retire_pending_and_live_218_fails_closed_both_orders)
+{
+	for (unsigned live_first = 0; live_first < 2; live_first++) {
+		BufferTag dead_tag = make_tag(7320);
+		BufferTag live_tag = make_tag(7321);
+		struct StopPcmEntryLayout *dead_entry, *live_entry;
+		struct StopPcmEntryLayout dead_before, live_before;
+		BufferTag out_tag = { 0 };
+		uint32 out_slot = PG_UINT32_MAX;
+		const char *reason = NULL;
+		PcmNormalStopRefusalV1 first = { 0 };
+		unsigned queries_before;
+
+		live_tag.relNumber++;
+		reset_fake_pcm_runtime(8);
+		cluster_node_id = 0;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+					 RESOURCE_X_APPLY_APPLIED);
+		if (live_first) {
+			seed_settled_master_entry(live_tag, true);
+			seed_settled_master_entry(dead_tag, true);
+		} else {
+			seed_settled_master_entry(dead_tag, true);
+			seed_settled_master_entry(live_tag, true);
+		}
+
+		cluster_node_id = 3;
+		object_drop_retired = false;
+		object_origin_discard = true;
+		cluster_enabled = cluster_shared_config = true;
+		object_drop_locator = BufTagGetRelFileLocator(&dead_tag);
+		discard_all_local_relation_entries(object_drop_locator);
+		object_drop_locator = BufTagGetRelFileLocator(&live_tag);
+		discard_all_local_relation_entries(object_drop_locator);
+
+		/* Only dead_tag is committed-dropped; live_tag is an unretired code-218 refusal. */
+		object_drop_locator = BufTagGetRelFileLocator(&dead_tag);
+		object_origin_discard = false;
+		object_drop_retired = true;
+
+		dead_entry = directory_entry(dead_tag);
+		live_entry = directory_entry(live_tag);
+		UT_ASSERT_NOT_NULL(dead_entry);
+		UT_ASSERT_NOT_NULL(live_entry);
+		dead_before = *dead_entry;
+		live_before = *live_entry;
+		queries_before = object_drop_queries;
+
+		UT_ASSERT_EQ(stop_pcm_poll(false, &out_tag, &out_slot, &reason),
+					 CLUSTER_NORMAL_STOP_INVALID);
+		UT_ASSERT_STR_EQ(reason, "PCM_PROTOCOL_INVALID");
+		UT_ASSERT_EQ(object_drop_queries - queries_before, live_first ? 1u : 2u);
+		UT_ASSERT(BufferTagsEqual(&out_tag, &live_tag));
+		UT_ASSERT_EQ(out_slot, live_entry->registry_slot);
+		UT_ASSERT(cluster_pcm_normal_stop_first_refusal_v1(&first));
+		UT_ASSERT_EQ(first.code, 218);
+		UT_ASSERT(BufferTagsEqual(&first.tag, &live_tag));
+		UT_ASSERT_EQ(first.slot, live_entry->registry_slot);
+		UT_ASSERT_EQ(first.binding, live_entry->binding_generation);
+		UT_ASSERT(memcmp(dead_entry, &dead_before, sizeof(dead_before)) == 0);
+		UT_ASSERT(memcmp(live_entry, &live_before, sizeof(live_before)) == 0);
+		UT_ASSERT(directory_entry(dead_tag) != NULL && directory_entry(live_tag) != NULL);
+		UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	}
+}
+
+UT_TEST(test_multiple_retire_pending_never_hides_other_invalid_registry_or_overflow)
+{
+	/* Subcase A: 2 valid dead-object 218 entries plus non-218 / shape / reverse
+	 * orphan, tested in both orders (valid 218 first and fault entry first). */
+	for (unsigned fault_first = 0; fault_first < 2; fault_first++) {
+		for (unsigned fault = 0; fault < 3; fault++) {
+			BufferTag tags[2] = { make_tag(7340), make_tag(7341) };
+			BufferTag other = tags[0];
+			struct StopPcmEntryLayout *entries[2];
+			struct StopPcmEntryLayout before[2];
+			PcmNormalStopRefusalV1 first = { 0 };
+			const char *reason = NULL;
+			unsigned queries_before;
+			bool found = false;
+
+			other.relNumber++;
+			reset_fake_pcm_runtime(8);
+			cluster_node_id = 0;
+			UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+						 RESOURCE_X_APPLY_APPLIED);
+			if (fault_first) {
+				cluster_shared_config = true;
+				UT_ASSERT(cluster_gcs_block_master_rebuild_from_redeclare(other, PCM_STATE_N, 80,
+																		  90, 0, 7));
+				cluster_shared_config = false;
+			}
+			seed_settled_master_entry(tags[0], true);
+			seed_settled_master_entry(tags[1], true);
+
+			cluster_node_id = 3;
+			object_drop_locator = BufTagGetRelFileLocator(&tags[0]);
+			object_drop_retired = false;
+			object_origin_discard = true;
+			cluster_enabled = cluster_shared_config = true;
+			discard_all_local_relation_entries(object_drop_locator);
+			object_origin_discard = false;
+			object_drop_retired = true;
+
+			entries[0] = directory_entry(tags[0]);
+			entries[1] = directory_entry(tags[1]);
+			UT_ASSERT_NOT_NULL(entries[0]);
+			UT_ASSERT_NOT_NULL(entries[1]);
+			UT_ASSERT_EQ(stop_pcm_poll(false, NULL, NULL, &reason), CLUSTER_NORMAL_STOP_PENDING);
+			UT_ASSERT_STR_EQ(reason, "PCM_OBJECT_RETIRE_PENDING");
+			before[0] = *entries[0];
+			before[1] = *entries[1];
+
+			if (!fault_first)
+				UT_ASSERT(cluster_gcs_block_master_rebuild_from_redeclare(other, PCM_STATE_N, 80,
+																		  90, 0, 7));
+			if (fault == 0 || fault == 1) {
+				struct StopPcmEntryLayout *other_entry = directory_entry(other);
+
+				UT_ASSERT_NOT_NULL(other_entry);
+				if (other_entry != NULL) {
+					if (fault == 0)
+						pg_atomic_write_u32(&other_entry->lifecycle, UINT32_MAX);
+					else
+						pg_atomic_write_u32(&other_entry->master_state, 99);
+				}
+			} else {
+				(void)hash_search((HTAB *)&fake_pcm_htab_token, &other, HASH_REMOVE, &found);
+				UT_ASSERT(found);
+			}
+
+			queries_before = object_drop_queries;
+			UT_ASSERT_EQ(stop_pcm_poll(false, NULL, NULL, &reason), CLUSTER_NORMAL_STOP_INVALID);
+			UT_ASSERT_EQ(object_drop_queries - queries_before, 0u);
+			{
+				struct StopPcmEntryLayout *after0 = directory_entry(tags[0]);
+				struct StopPcmEntryLayout *after1 = directory_entry(tags[1]);
+
+				UT_ASSERT_NOT_NULL(after0);
+				UT_ASSERT_NOT_NULL(after1);
+				if (after0 != NULL)
+					UT_ASSERT(memcmp(after0, &before[0], sizeof(before[0])) == 0);
+				if (after1 != NULL)
+					UT_ASSERT(memcmp(after1, &before[1], sizeof(before[1])) == 0);
+			}
+			if (fault_first && fault == 0) {
+				UT_ASSERT(cluster_pcm_normal_stop_first_refusal_v1(&first));
+				UT_ASSERT_EQ(first.code, 101);
+				UT_ASSERT(BufferTagsEqual(&first.tag, &other));
+			} else if (fault_first && fault == 1) {
+				UT_ASSERT_STR_EQ(reason, "PCM_DIRECTORY_SHAPE_INVALID");
+				UT_ASSERT(!cluster_pcm_normal_stop_first_refusal_v1(&first));
+			} else {
+				UT_ASSERT(cluster_pcm_normal_stop_first_refusal_v1(&first));
+				UT_ASSERT_EQ(first.code, 218);
+				UT_ASSERT(BufferTagsEqual(&first.tag, &tags[0]));
+			}
+			UT_ASSERT_EQ(fake_lwlock_depth, 0);
+		}
+	}
+
+	/* Subcase B: exact 64-candidate cap passes to PENDING; appending the 65th
+	 * entry on the same 129-slot runtime fails closed with 0 unlocked queries. */
+	{
+		BufferTag first_tag = make_tag(7400);
+		PcmNormalStopRefusalV1 first = { 0 };
+		const char *reason = NULL;
+		unsigned queries_before;
+
+		hot_capacity_entries = calloc(129, sizeof(*hot_capacity_entries));
+		UT_ASSERT_NOT_NULL(hot_capacity_entries);
+		if (hot_capacity_entries == NULL)
+			return;
+		reset_fake_pcm_runtime(129);
+		cluster_node_id = 0;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+					 RESOURCE_X_APPLY_APPLIED);
+		for (unsigned i = 0; i < 64; i++)
+			seed_settled_master_entry(make_tag(7400 + i), true);
+
+		cluster_node_id = 3;
+		object_drop_locator = BufTagGetRelFileLocator(&first_tag);
+		object_drop_retired = false;
+		object_origin_discard = true;
+		cluster_enabled = cluster_shared_config = true;
+		discard_all_local_relation_entries(object_drop_locator);
+		object_origin_discard = false;
+		object_drop_retired = true;
+
+		queries_before = object_drop_queries;
+		UT_ASSERT_EQ(stop_pcm_poll(false, NULL, NULL, &reason), CLUSTER_NORMAL_STOP_PENDING);
+		UT_ASSERT_STR_EQ(reason, "PCM_OBJECT_RETIRE_PENDING");
+		UT_ASSERT_EQ(object_drop_queries - queries_before, 64u);
+		UT_ASSERT_EQ(fake_lwlock_depth, 0);
+
+		/* Append the 65th dead-object 218 entry on the same runtime. */
+		cluster_shared_config = false;
+		cluster_node_id = 0;
+		seed_settled_master_entry(make_tag(7464), true);
+		cluster_node_id = 3;
+		cluster_shared_config = true;
+		object_drop_retired = false;
+		object_origin_discard = true;
+		discard_all_local_relation_entries(object_drop_locator);
+		object_origin_discard = false;
+		object_drop_retired = true;
+
+		queries_before = object_drop_queries;
+		UT_ASSERT_EQ(stop_pcm_poll(false, NULL, NULL, &reason), CLUSTER_NORMAL_STOP_INVALID);
+		UT_ASSERT_STR_EQ(reason, "PCM_PROTOCOL_INVALID");
+		UT_ASSERT_EQ(object_drop_queries - queries_before, 0u);
+		UT_ASSERT(cluster_pcm_normal_stop_first_refusal_v1(&first));
+		UT_ASSERT_EQ(first.code, 218);
+		UT_ASSERT(BufferTagsEqual(&first.tag, &first_tag));
+		UT_ASSERT_EQ(fake_lwlock_depth, 0);
+
+		free(hot_capacity_entries);
+		free(hot_capacity_header);
+		hot_capacity_entries = NULL;
+		hot_capacity_header = NULL;
+		reset_fake_pcm_runtime(4);
+	}
+}
+
+UT_TEST(test_multiple_retire_pending_never_hides_blocked_gate_or_failed_closed_round)
+{
+	/* Overlay 1: PCM_PROTOCOL_BLOCKED gate state alongside 2 valid dead-object
+	 * 218 entries must remain fail-closed INVALID with 0 unlocked queries. */
+	{
+		BufferTag tags[2] = { make_tag(7500), make_tag(7501) };
+		struct StopPcmEntryLayout *entries[2];
+		struct StopPcmEntryLayout before[2];
+		ResourceXGateSnapshot gate = { 0 };
+		const char *reason = NULL;
+		unsigned queries_before;
+
+		reset_fake_pcm_runtime(8);
+		cluster_node_id = 0;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+					 RESOURCE_X_APPLY_APPLIED);
+		seed_settled_master_entry(tags[0], true);
+		seed_settled_master_entry(tags[1], true);
+
+		cluster_node_id = 3;
+		object_drop_locator = BufTagGetRelFileLocator(&tags[0]);
+		object_drop_retired = false;
+		object_origin_discard = true;
+		cluster_enabled = cluster_shared_config = true;
+		discard_all_local_relation_entries(object_drop_locator);
+		object_origin_discard = false;
+		object_drop_retired = true;
+
+		entries[0] = directory_entry(tags[0]);
+		entries[1] = directory_entry(tags[1]);
+		UT_ASSERT_NOT_NULL(entries[0]);
+		UT_ASSERT_NOT_NULL(entries[1]);
+		if (entries[0] == NULL || entries[1] == NULL)
+			return;
+		UT_ASSERT_EQ(stop_pcm_poll(false, NULL, NULL, &reason), CLUSTER_NORMAL_STOP_PENDING);
+		UT_ASSERT_STR_EQ(reason, "PCM_OBJECT_RETIRE_PENDING");
+		before[0] = *entries[0];
+		before[1] = *entries[1];
+
+		UT_ASSERT(cluster_pcm_lock_resource_x_gate_snapshot(&gate));
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_fail_closed_exact(&gate),
+					 RESOURCE_X_APPLY_APPLIED);
+
+		queries_before = object_drop_queries;
+		UT_ASSERT_EQ(stop_pcm_poll(false, NULL, NULL, &reason), CLUSTER_NORMAL_STOP_INVALID);
+		UT_ASSERT_STR_EQ(reason, "PCM_PROTOCOL_BLOCKED");
+		UT_ASSERT_EQ(object_drop_queries - queries_before, 0u);
+		UT_ASSERT(memcmp(entries[0], &before[0], sizeof(before[0])) == 0);
+		UT_ASSERT(memcmp(entries[1], &before[1], sizeof(before[1])) == 0);
+		UT_ASSERT(directory_entry(tags[0]) != NULL && directory_entry(tags[1]) != NULL);
+		UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	}
+
+	/* Overlay 2: FAILED_CLOSED bootstrap round alongside a valid dead-object
+	 * 218 entry in both scan orders must stay INVALID with 0 unlocked queries. */
+	for (unsigned failed_first = 0; failed_first < 2; failed_first++) {
+		BufferTag tags[2] = { make_tag(7510), make_tag(7511) };
+		struct StopPcmEntryLayout *entries[2];
+		struct StopPcmEntryLayout before[2];
+		PcmNormalStopRefusalV1 first = { 0 };
+		const char *reason = NULL;
+		unsigned queries_before;
+		unsigned failed_idx = failed_first ? 0u : 1u;
+
+		reset_fake_pcm_runtime(8);
+		cluster_node_id = 0;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+					 RESOURCE_X_APPLY_APPLIED);
+		seed_settled_master_entry(tags[0], true);
+		seed_settled_master_entry(tags[1], true);
+
+		cluster_node_id = 3;
+		object_drop_locator = BufTagGetRelFileLocator(&tags[0]);
+		object_drop_retired = false;
+		object_origin_discard = true;
+		cluster_enabled = cluster_shared_config = true;
+		discard_all_local_relation_entries(object_drop_locator);
+		object_origin_discard = false;
+		object_drop_retired = true;
+
+		entries[0] = directory_entry(tags[0]);
+		entries[1] = directory_entry(tags[1]);
+		UT_ASSERT_NOT_NULL(entries[0]);
+		UT_ASSERT_NOT_NULL(entries[1]);
+		if (entries[0] == NULL || entries[1] == NULL)
+			continue;
+		UT_ASSERT_EQ(stop_pcm_poll(false, NULL, NULL, &reason), CLUSTER_NORMAL_STOP_PENDING);
+		UT_ASSERT_STR_EQ(reason, "PCM_OBJECT_RETIRE_PENDING");
+
+		entries[failed_idx]->resource_x_bootstrap_round.phase = UINT8_C(5);
+		before[0] = *entries[0];
+		before[1] = *entries[1];
+
+		queries_before = object_drop_queries;
+		UT_ASSERT_EQ(stop_pcm_poll(false, NULL, NULL, &reason), CLUSTER_NORMAL_STOP_INVALID);
+		UT_ASSERT_STR_EQ(reason, "PCM_PROTOCOL_INVALID");
+		UT_ASSERT_EQ(object_drop_queries - queries_before, 0u);
+		UT_ASSERT(cluster_pcm_normal_stop_first_refusal_v1(&first));
+		UT_ASSERT_EQ(first.code, failed_first ? 302 : 218);
+		UT_ASSERT(BufferTagsEqual(&first.tag, &tags[0]));
+		UT_ASSERT_EQ(first.round_phase, failed_first ? UINT8_C(5) : UINT8_C(0));
+		UT_ASSERT(memcmp(entries[0], &before[0], sizeof(before[0])) == 0);
+		UT_ASSERT(memcmp(entries[1], &before[1], sizeof(before[1])) == 0);
+		UT_ASSERT(directory_entry(tags[0]) != NULL && directory_entry(tags[1]) != NULL);
+		UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	}
+}
+
+static BufferTag debt_gap_target_tag;
+static uint64 debt_gap_target_generation;
+static unsigned debt_gap_hook_fired;
+static bool debt_gap_retire_in_hook;
+
+static void
+debt_snapshot_gap_query_hook(RelFileLocator locator)
+{
+	if (!RelFileLocatorEquals(locator, BufTagGetRelFileLocator(&debt_gap_target_tag)))
+		return;
+	object_drop_query_hook = NULL;
+	debt_gap_hook_fired++;
+	if (debt_gap_retire_in_hook) {
+		UT_ASSERT(pcm_entry_try_retire_exact(&debt_gap_target_tag, debt_gap_target_generation,
+											 PCM_RETIRE_REASON_OBJECT_RETIRED));
+	} else {
+		struct StopPcmEntryLayout *entry = directory_entry(debt_gap_target_tag);
+
+		UT_ASSERT_NOT_NULL(entry);
+		if (entry != NULL)
+			entry->pending_x_requester_node = 2;
+	}
+}
+
+UT_TEST(test_debt_snapshot_classifies_retired_drop_218_as_retire_pending_not_invalid)
+{
+	for (unsigned tombstone = 0; tombstone < 2; tombstone++) {
+		BufferTag tag = make_tag(7600);
+		struct StopPcmEntryLayout *entry;
+		struct StopPcmEntryLayout before;
+		PcmGrdProtocolDebtStats debt;
+		unsigned queries_before;
+
+		reset_fake_pcm_runtime(8);
+		cluster_node_id = 0;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+					 RESOURCE_X_APPLY_APPLIED);
+		seed_settled_master_entry(tag, tombstone != 0);
+
+		cluster_node_id = 3;
+		object_drop_locator = BufTagGetRelFileLocator(&tag);
+		object_drop_retired = false;
+		object_origin_discard = true;
+		cluster_enabled = cluster_shared_config = true;
+		discard_all_local_relation_entries(object_drop_locator);
+		object_origin_discard = false;
+
+		entry = directory_entry(tag);
+		UT_ASSERT_NOT_NULL(entry);
+		if (entry == NULL)
+			continue;
+		before = *entry;
+
+		/* Negative: before KO retirement is published, code 218 stays invalid. */
+		cluster_pcm_grd_protocol_debt_snapshot(&debt);
+		UT_ASSERT_EQ(debt.invalid_entry_count, UINT64_C(1));
+		UT_ASSERT_EQ(debt.retire_pending_entry_count, UINT64_C(0));
+		UT_ASSERT(memcmp(entry, &before, sizeof(before)) == 0);
+		UT_ASSERT_EQ(fake_lwlock_depth, 0);
+
+		/* Positive: after KO retirement is published, verified code 218 is retire-pending. */
+		object_drop_retired = true;
+		queries_before = object_drop_queries;
+		cluster_pcm_grd_protocol_debt_snapshot(&debt);
+		UT_ASSERT_EQ(debt.invalid_entry_count, UINT64_C(0));
+		UT_ASSERT_EQ(debt.retire_pending_entry_count, UINT64_C(1));
+		UT_ASSERT_EQ(object_drop_queries - queries_before, 1u);
+		UT_ASSERT(memcmp(entry, &before, sizeof(before)) == 0);
+		UT_ASSERT_EQ(fake_lwlock_depth, 0);
+
+		/* Negative: non-218 invalid round phase (code 104) is never queued as a 218 candidate. */
+		entry->resource_x_bootstrap_round.phase = UINT8_C(6);
+		queries_before = object_drop_queries;
+		cluster_pcm_grd_protocol_debt_snapshot(&debt);
+		UT_ASSERT_EQ(debt.invalid_entry_count, UINT64_C(1));
+		UT_ASSERT_EQ(debt.retire_pending_entry_count, UINT64_C(0));
+		UT_ASSERT_EQ(object_drop_queries - queries_before, 0u);
+		UT_ASSERT_EQ(fake_lwlock_depth, 0);
+		entry->resource_x_bootstrap_round.phase = before.resource_x_bootstrap_round.phase;
+
+		/* Negative: blocked Resource-X gate keeps even a KO-retired 218 entry invalid. */
+		{
+			ResourceXGateSnapshot gate = { 0 };
+
+			UT_ASSERT(cluster_pcm_lock_resource_x_gate_snapshot(&gate));
+			UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_fail_closed_exact(&gate),
+						 RESOURCE_X_APPLY_APPLIED);
+			cluster_pcm_grd_protocol_debt_snapshot(&debt);
+			UT_ASSERT_EQ(debt.invalid_entry_count, UINT64_C(1));
+			UT_ASSERT_EQ(debt.retire_pending_entry_count, UINT64_C(0));
+			UT_ASSERT_EQ(fake_lwlock_depth, 0);
+		}
+	}
+
+	/* Mixed: 1 KO-retired 218 + 1 unretired 218 + 1 non-218 invalid entry -> invalid=2. */
+	{
+		BufferTag dead_tag = make_tag(7610);
+		BufferTag live_tag = make_tag(7611);
+		BufferTag bad_tag = make_tag(7612);
+		struct StopPcmEntryLayout *bad_entry;
+		PcmGrdProtocolDebtStats debt;
+
+		live_tag.relNumber++;
+		bad_tag.relNumber += 2;
+		reset_fake_pcm_runtime(8);
+		cluster_node_id = 0;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+					 RESOURCE_X_APPLY_APPLIED);
+		seed_settled_master_entry(dead_tag, true);
+		seed_settled_master_entry(live_tag, true);
+		cluster_shared_config = true;
+		UT_ASSERT(
+			cluster_gcs_block_master_rebuild_from_redeclare(bad_tag, PCM_STATE_N, 80, 90, 0, 7));
+		cluster_shared_config = false;
+
+		cluster_node_id = 3;
+		object_drop_retired = false;
+		object_origin_discard = true;
+		cluster_enabled = cluster_shared_config = true;
+		object_drop_locator = BufTagGetRelFileLocator(&dead_tag);
+		discard_all_local_relation_entries(object_drop_locator);
+		object_drop_locator = BufTagGetRelFileLocator(&live_tag);
+		discard_all_local_relation_entries(object_drop_locator);
+		object_origin_discard = false;
+
+		bad_entry = directory_entry(bad_tag);
+		UT_ASSERT_NOT_NULL(bad_entry);
+		if (bad_entry == NULL)
+			return;
+		pg_atomic_write_u32(&bad_entry->lifecycle, UINT32_C(99));
+
+		object_drop_locator = BufTagGetRelFileLocator(&dead_tag);
+		object_drop_retired = true;
+		cluster_pcm_grd_protocol_debt_snapshot(&debt);
+		UT_ASSERT_EQ(debt.invalid_entry_count, UINT64_C(2));
+		UT_ASSERT_EQ(debt.retire_pending_entry_count, UINT64_C(1));
+		UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	}
+}
+
+UT_TEST(test_debt_snapshot_handles_gap_retire_disappearance_and_gap_mutation)
+{
+	/* Subcase A: entry retires to an exact tombstone in the unlocked gap -> invalid=0. */
+	{
+		BufferTag tag = make_tag(7620);
+		struct StopPcmEntryLayout *entry;
+		PcmGrdProtocolDebtStats debt;
+
+		reset_fake_pcm_runtime(8);
+		cluster_node_id = 0;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+					 RESOURCE_X_APPLY_APPLIED);
+		seed_settled_master_entry(tag, true);
+
+		cluster_node_id = 3;
+		object_drop_locator = BufTagGetRelFileLocator(&tag);
+		object_drop_retired = false;
+		object_origin_discard = true;
+		cluster_enabled = cluster_shared_config = true;
+		discard_all_local_relation_entries(object_drop_locator);
+		object_origin_discard = false;
+		object_drop_retired = true;
+
+		entry = directory_entry(tag);
+		UT_ASSERT_NOT_NULL(entry);
+		if (entry == NULL)
+			return;
+		debt_gap_target_tag = tag;
+		debt_gap_target_generation = entry->binding_generation;
+		debt_gap_hook_fired = 0;
+		debt_gap_retire_in_hook = true;
+		object_drop_query_hook = debt_snapshot_gap_query_hook;
+
+		cluster_pcm_grd_protocol_debt_snapshot(&debt);
+		UT_ASSERT_EQ(debt_gap_hook_fired, 1u);
+		UT_ASSERT(directory_entry(tag) == NULL);
+		UT_ASSERT_EQ(debt.invalid_entry_count, UINT64_C(0));
+		UT_ASSERT_EQ(debt.retire_pending_entry_count, UINT64_C(0));
+		UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	}
+
+	/* Subcase B: entry mutates into another invalid state in the unlocked gap -> invalid=1. */
+	{
+		BufferTag tag = make_tag(7621);
+		struct StopPcmEntryLayout *entry;
+		PcmGrdProtocolDebtStats debt;
+
+		reset_fake_pcm_runtime(8);
+		cluster_node_id = 0;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+					 RESOURCE_X_APPLY_APPLIED);
+		seed_settled_master_entry(tag, true);
+
+		cluster_node_id = 3;
+		object_drop_locator = BufTagGetRelFileLocator(&tag);
+		object_drop_retired = false;
+		object_origin_discard = true;
+		cluster_enabled = cluster_shared_config = true;
+		discard_all_local_relation_entries(object_drop_locator);
+		object_origin_discard = false;
+		object_drop_retired = true;
+
+		entry = directory_entry(tag);
+		UT_ASSERT_NOT_NULL(entry);
+		if (entry == NULL)
+			return;
+		debt_gap_target_tag = tag;
+		debt_gap_target_generation = entry->binding_generation;
+		debt_gap_hook_fired = 0;
+		debt_gap_retire_in_hook = false;
+		object_drop_query_hook = debt_snapshot_gap_query_hook;
+
+		cluster_pcm_grd_protocol_debt_snapshot(&debt);
+		UT_ASSERT_EQ(debt_gap_hook_fired, 1u);
+		UT_ASSERT_EQ(debt.invalid_entry_count, UINT64_C(1));
+		UT_ASSERT_EQ(debt.retire_pending_entry_count, UINT64_C(0));
+		UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	}
+}
+
+UT_TEST(test_debt_snapshot_overflow_beyond_candidate_cap_counts_excess_as_invalid)
+{
+	BufferTag first_tag = make_tag(7640);
+	PcmGrdProtocolDebtStats debt;
+	unsigned queries_before;
+
+	hot_capacity_entries = calloc(129, sizeof(*hot_capacity_entries));
+	UT_ASSERT_NOT_NULL(hot_capacity_entries);
+	if (hot_capacity_entries == NULL)
+		return;
+	reset_fake_pcm_runtime(129);
+	cluster_node_id = 0;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+				 RESOURCE_X_APPLY_APPLIED);
+	for (unsigned i = 0; i < 64; i++)
+		seed_settled_master_entry(make_tag(7640 + i), true);
+
+	cluster_node_id = 3;
+	object_drop_locator = BufTagGetRelFileLocator(&first_tag);
+	object_drop_retired = false;
+	object_origin_discard = true;
+	cluster_enabled = cluster_shared_config = true;
+	discard_all_local_relation_entries(object_drop_locator);
+	object_origin_discard = false;
+	object_drop_retired = true;
+
+	/* Exact 64-candidate cap: all 64 verified unlocked -> invalid=0, retire_pending=64. */
+	queries_before = object_drop_queries;
+	cluster_pcm_grd_protocol_debt_snapshot(&debt);
+	UT_ASSERT_EQ(debt.invalid_entry_count, UINT64_C(0));
+	UT_ASSERT_EQ(debt.retire_pending_entry_count, UINT64_C(64));
+	UT_ASSERT_EQ(object_drop_queries - queries_before, 64u);
+	UT_ASSERT_EQ(fake_lwlock_depth, 0);
+
+	/* 65th dead-object 218 entry exceeds fixed cap -> excess 1 counted as invalid. */
+	cluster_shared_config = false;
+	cluster_node_id = 0;
+	seed_settled_master_entry(make_tag(7640 + 64), true);
+	cluster_node_id = 3;
+	cluster_shared_config = true;
+	object_drop_retired = false;
+	object_origin_discard = true;
+	discard_all_local_relation_entries(object_drop_locator);
+	object_origin_discard = false;
+	object_drop_retired = true;
+
+	queries_before = object_drop_queries;
+	cluster_pcm_grd_protocol_debt_snapshot(&debt);
+	UT_ASSERT_EQ(debt.invalid_entry_count, UINT64_C(1));
+	UT_ASSERT_EQ(debt.retire_pending_entry_count, UINT64_C(64));
+	UT_ASSERT_EQ(object_drop_queries - queries_before, 64u);
+	UT_ASSERT_EQ(fake_lwlock_depth, 0);
+
+	free(hot_capacity_entries);
+	free(hot_capacity_header);
+	hot_capacity_entries = NULL;
+	hot_capacity_header = NULL;
+	reset_fake_pcm_runtime(4);
+}
+
 int
 main(void)
 {
-	UT_PLAN(39);
+	UT_PLAN(46);
+	UT_RUN(test_debt_snapshot_classifies_retired_drop_218_as_retire_pending_not_invalid);
+	UT_RUN(test_debt_snapshot_handles_gap_retire_disappearance_and_gap_mutation);
+	UT_RUN(test_debt_snapshot_overflow_beyond_candidate_cap_counts_excess_as_invalid);
 	UT_RUN(test_failed_checkpoint_reports_each_retained_receipt_outside_locks);
 	UT_RUN(test_object_retire_pending_never_hides_another_invalid_entry_or_registry);
+	UT_RUN(test_multiple_settled_local_drops_stay_pending_until_original_am03_retirement);
+	UT_RUN(test_mixed_settled_retire_pending_and_live_218_fails_closed_both_orders);
+	UT_RUN(test_multiple_retire_pending_never_hides_other_invalid_registry_or_overflow);
+	UT_RUN(test_multiple_retire_pending_never_hides_blocked_gate_or_failed_closed_round);
 	UT_RUN(test_settled_object_retirement_keeps_every_unqualified_responsibility);
 	UT_RUN(test_pcm_stop_refusal_distinguishes_original_protocol_and_outer_guards);
 	UT_RUN(test_pcm_stop_first_refusal_keeps_original_locked_identity);

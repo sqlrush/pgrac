@@ -1,25 +1,6 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_resource_x_disk_x_done.c
- *	  Test exclusive disk grant completion.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_resource_x_disk_x_done.c
- *
- * NOTES
- *	  Real codec, master, ingress, LMS queue and transport callback
- *	  owners. Native X completion is explicit authenticated peer input.
- *	  These tests do not exercise physical X installation, T1--T3 or
- *	  writer activation.
- *
- *-------------------------------------------------------------------------
- */
+/* Real codec, master, ingress, LMS queue and transport callback owners.
+ * Native X completion is explicit authenticated peer input. These tests do
+ * not exercise physical X installation, T1--T3 or writer activation. */
 #include "test_cluster_resource_x_master_consumed_fixture.inc"
 
 static bool

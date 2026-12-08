@@ -1,24 +1,5 @@
-/*-------------------------------------------------------------------------
- *
- * test_pi_cell_roles.c
- *	  Test past-image exchange between master, requester and holder.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_pi_cell_roles.c
- *
- * NOTES
- *	  The master, requester and holder exchange real frames in separate
- *	  host processes. Observe the PI while the source's settlement ACK is
- *	  staged.
- *
- *-------------------------------------------------------------------------
- */
+/* The master, requester and holder exchange real frames in separate host
+ * processes. Observe the PI while the source's settlement ACK is staged. */
 #include "postgres.h"
 #include "cluster/cluster_pcm_lock.h"
 

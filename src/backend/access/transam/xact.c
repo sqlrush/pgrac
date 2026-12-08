@@ -183,6 +183,7 @@
 #include "cluster/cluster_scn.h"
 #ifdef USE_PGRAC_CLUSTER
 #include "cluster/cluster_tt_local.h" /* PGRAC: spec-3.1 D6 commit/abort hook */
+#include "cluster/cluster_itl_cleanout.h" /* PGRAC: abort reset for reader batch */
 #include "cluster/cluster_itl_touch.h" /* PGRAC: spec-3.4a D6 pre-commit/abort */
 #include "cluster/cluster_tt_2pc.h"	 /* PGRAC: spec-3.15 PREPARE record */
 #include "cluster/cluster_subtrans.h"  /* PGRAC: spec-3.5 D7 subxact lifecycle hook */
@@ -1955,8 +1956,9 @@ RecordTransactionCommit(
 	 * not by raw TransactionIdDidCommit(xid) (HC180 / HC181 / L176).
 	 *
 	 * Self-consumer lookup (spec-3.1 v0.4 N7) lives inside
-	 * cluster_tt_local_record_commit — keeps D5/D6 wired in every build
-	 * and is exercised by D10 L2 TAP via the self_consumer_hit counter.
+	 * cluster_tt_local_record_commit under USE_ASSERT_CHECKING and is
+	 * exercised by D10 L2 TAP via self_consumer_hit_count in assert builds
+	 * (non-assert builds report SQL NULL for that key).
 	 */
 #ifdef USE_PGRAC_CLUSTER
 	if (markXidCommitted && cluster_storage_mode_enabled() && cluster_tt_local_has_binding(xid))
@@ -3619,6 +3621,7 @@ AbortTransactionBody(void)
 	 * no-recursion depth decrement; reset it so the catalog-snapshot guard
 	 * does not false-positive on the next catalog scan. */
 	cluster_vis_resolve_abort_reset();
+	cluster_itl_cleanout_batch_reset();
 
 	/* spec-6.14 D5: a pre-commit failure in the relmap authority write path
 	 * (lock taken in AtEOXact_RelationMap, before the commit record) aborts
@@ -6069,6 +6072,7 @@ AbortSubTransaction(void)
 	/* spec-6.14 D8: mirror AbortTransaction -- clear the resolver's
 	 * no-recursion depth counter after an ERROR escaped mid-resolve. */
 	cluster_vis_resolve_abort_reset();
+	cluster_itl_cleanout_batch_reset();
 #endif
 
 	/* Reset WAL record construction state */

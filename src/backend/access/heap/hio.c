@@ -634,14 +634,12 @@ RelationAddBlocks(Relation relation, BulkInsertState bistate,
 
 		/* Production checks, not assertions: preserve only a real heap page.
 		 * Tuple space and VM state are rechecked by the caller after relock. */
-		if (!PageHasItl(page)
-			|| PageGetPageSize(page) != BufferGetPageSize(buffer)
+		if (!PageHasItl(page) || PageGetPageSize(page) != BufferGetPageSize(buffer)
 			|| PageGetPageLayoutVersion(page) != PG_PAGE_LAYOUT_VERSION
-			|| header->pd_special != BufferGetPageSize(buffer) - MAXALIGN(HeapPageSpecialSize)
+			|| !ClusterPageItlSpecialSizeValid(PageGetSpecialSize(page))
 			|| header->pd_lower < SizeOfPageHeaderData
 			|| (header->pd_lower - SizeOfPageHeaderData) % sizeof(ItemIdData) != 0
-			|| header->pd_lower > header->pd_upper
-			|| header->pd_upper > header->pd_special)
+			|| header->pd_lower > header->pd_upper || header->pd_upper > header->pd_special)
 			elog(ERROR, "invalid current heap page %u of relation \"%s\" after extension",
 				 first_block, RelationGetRelationName(relation));
 	}

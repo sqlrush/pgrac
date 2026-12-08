@@ -37,14 +37,8 @@
  *	  src/backend/utils/time/combocid.c
  *
  *-------------------------------------------------------------------------
- */
-
-/*
- * PGRAC MODIFICATIONS
- * Modified by: SqlRush <sqlrush@gmail.com>
- *
- * Check whether a tuple command ID can be resolved using the local
- * combo command ID map.
+ 
+ * PGRAC: cluster modifications
  */
 
 #include "postgres.h"

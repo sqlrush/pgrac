@@ -1,23 +1,4 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_btree_handoff_wal.c
- *	  Test WAL registration during a B-tree leaf handoff.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_btree_handoff_wal.c
- *
- * NOTES
- *	  A non-initializing B-tree leaf vacuum registers an ordinary STANDARD
- *	  block.
- *
- *-------------------------------------------------------------------------
- */
+/* A non-initializing B-tree leaf vacuum registers an ordinary STANDARD block. */
 int btree_registration_tests_main(void);
 #define TEST_ASSEMBLED_WAL
 #define main btree_registration_tests_main

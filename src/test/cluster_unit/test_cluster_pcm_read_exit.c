@@ -37,14 +37,7 @@ fixture_error(void)
 #define ereport(level, rest) fixture_error()
 #define elog(...) fixture_error()
 
-/* The included ipc.c owners operate on their native callback stack. */
-#define MAX_ON_EXITS 20
-struct ONEXIT {
-	pg_on_exit_callback function;
-	Datum arg;
-};
-static struct ONEXIT before_shmem_exit_list[MAX_ON_EXITS];
-static int before_shmem_exit_index;
+/* The included ipc.c defines MAX_ON_EXITS, struct ONEXIT and the native stack. */
 static bool atexit_callback_setup = true;
 static bool dedup_backend_exit_hook_registered;
 static void
@@ -486,10 +479,104 @@ UT_TEST(test_deferred_space_read_arms_pi_owners_outside_resident_guard)
 	UT_ASSERT(before_shmem_exit_list[10].function == pi_data_exit);
 }
 
+UT_TEST(test_nested_before_shmem_exit_capacity_and_lifo_bounds)
+{
+	volatile bool refused;
+	int base_slots;
+
+	UT_ASSERT_EQ(MAX_ON_EXITS, 40);
+
+	/* 30 nested registrations from empty stack, then full LIFO cancellation. */
+	reset_fixture();
+	refused = false;
+	fixture_catching = true;
+	if (sigsetjmp(fixture_error_stack, 0) == 0) {
+		for (int i = 0; i < 30; i++)
+			before_shmem_exit(temporary_cleanup, (Datum)(i + 1));
+	} else
+		refused = true;
+	fixture_catching = false;
+	UT_ASSERT(!refused);
+	UT_ASSERT_EQ(before_shmem_exit_index, 30);
+
+	refused = false;
+	fixture_catching = true;
+	if (sigsetjmp(fixture_error_stack, 0) == 0) {
+		for (int i = 29; i >= 0; i--)
+			cancel_before_shmem_exit(temporary_cleanup, (Datum)(i + 1));
+	} else
+		refused = true;
+	fixture_catching = false;
+	UT_ASSERT(!refused);
+	UT_ASSERT_EQ(before_shmem_exit_index, 0);
+
+	/* 30 nested guards on top of shared-config startup hooks (33 total). */
+	reset_fixture();
+	cluster_shared_config = true;
+	InitBufferPoolAccess();
+	base_slots = before_shmem_exit_index;
+	UT_ASSERT_EQ(base_slots, 3);
+	refused = false;
+	fixture_catching = true;
+	if (sigsetjmp(fixture_error_stack, 0) == 0) {
+		for (int i = 0; i < 30; i++)
+			before_shmem_exit(temporary_cleanup, (Datum)(100 + i));
+		for (int i = 29; i >= 0; i--)
+			cancel_before_shmem_exit(temporary_cleanup, (Datum)(100 + i));
+	} else
+		refused = true;
+	fixture_catching = false;
+	UT_ASSERT(!refused);
+	UT_ASSERT_EQ(before_shmem_exit_index, base_slots);
+
+	/* Out-of-order cancellation at depth 30 still fails closed, then LIFO drains. */
+	reset_fixture();
+	for (int i = 0; i < 30; i++)
+		before_shmem_exit(temporary_cleanup, (Datum)(200 + i));
+	refused = false;
+	fixture_catching = true;
+	if (sigsetjmp(fixture_error_stack, 0) == 0)
+		cancel_before_shmem_exit(temporary_cleanup, (Datum)228);
+	else
+		refused = true;
+	fixture_catching = false;
+	UT_ASSERT(refused);
+	UT_ASSERT_EQ(before_shmem_exit_index, 30);
+	for (int i = 29; i >= 0; i--)
+		cancel_before_shmem_exit(temporary_cleanup, (Datum)(200 + i));
+	UT_ASSERT_EQ(before_shmem_exit_index, 0);
+
+	/* Full capacity (MAX_ON_EXITS) succeeds; one slot past capacity still fails closed. */
+	reset_fixture();
+	refused = false;
+	fixture_catching = true;
+	if (sigsetjmp(fixture_error_stack, 0) == 0) {
+		for (int i = 0; i < MAX_ON_EXITS; i++)
+			before_shmem_exit(temporary_cleanup, (Datum)(300 + i));
+	} else
+		refused = true;
+	fixture_catching = false;
+	UT_ASSERT(!refused);
+	UT_ASSERT_EQ(before_shmem_exit_index, MAX_ON_EXITS);
+
+	refused = false;
+	fixture_catching = true;
+	if (sigsetjmp(fixture_error_stack, 0) == 0)
+		before_shmem_exit(temporary_cleanup, (Datum)(300 + MAX_ON_EXITS));
+	else
+		refused = true;
+	fixture_catching = false;
+	UT_ASSERT(refused);
+	UT_ASSERT_EQ(before_shmem_exit_index, MAX_ON_EXITS);
+	for (int i = MAX_ON_EXITS - 1; i >= 0; i--)
+		cancel_before_shmem_exit(temporary_cleanup, (Datum)(300 + i));
+	UT_ASSERT_EQ(before_shmem_exit_index, 0);
+}
+
 int
 main(void)
 {
-	UT_PLAN(10);
+	UT_PLAN(11);
 	UT_RUN(test_startup_installs_persistent_owners_before_backend_id);
 	UT_RUN(test_first_source_does_not_displace_nested_native_cleanup);
 	UT_RUN(test_exit_retires_exact_source_before_low_level_resources);
@@ -500,6 +587,7 @@ main(void)
 	UT_RUN(test_owner_without_startup_or_with_wrong_identity_is_refused);
 	UT_RUN(test_idle_owner_and_wrong_lifo_cancellation);
 	UT_RUN(test_deferred_space_read_arms_pi_owners_outside_resident_guard);
+	UT_RUN(test_nested_before_shmem_exit_capacity_and_lifo_bounds);
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;
 }

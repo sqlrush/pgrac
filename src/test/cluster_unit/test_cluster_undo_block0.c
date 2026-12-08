@@ -21,10 +21,12 @@
  */
 #include "postgres.h"
 
+#include "access/transam.h"
 #include "access/xlog.h"
 #include "miscadmin.h"
 #include "cluster/cluster_reconfig.h"
 #include "cluster/cluster_clean_leave.h"
+#include "cluster/cluster_tt_slot.h"
 #include "cluster/cluster_undo_root_descriptor.h"
 #include "cluster/storage/cluster_undo_block0.h"
 #include "cluster/storage/cluster_undo_block0_current.h"
@@ -115,6 +117,7 @@ static void *resource_release_arg = NULL;
 static int lwlock_acquire_calls = 0;
 static int lwlock_throw_on_call = 0;
 static int lwlock_release_without_holdoff_count = 0;
+static bool lwlock_conditional_busy = false;
 static ClusterUndoSmgrFinalState smgr_probe_state = CLUSTER_UNDO_SMGR_FINAL_EXACT;
 static ClusterUndoSmgrPublishResult smgr_publish_result = CLUSTER_UNDO_SMGR_PUBLISH_PUBLISHED;
 static char smgr_probe_image[BLCKSZ];
@@ -220,6 +223,8 @@ LWLockAcquire(LWLock *lock pg_attribute_unused(), LWLockMode mode pg_attribute_u
 bool
 LWLockConditionalAcquire(LWLock *lock, LWLockMode mode)
 {
+	if (lwlock_conditional_busy)
+		return false;
 	return LWLockAcquire(lock, mode);
 }
 
@@ -492,6 +497,7 @@ fresh_block0_region(uint32 frame_count)
 	empty_probe_during_fill_result = CLUSTER_UNDO_BLOCK0_OK;
 	lwlock_acquire_calls = 0;
 	lwlock_throw_on_call = 0;
+	lwlock_conditional_busy = false;
 	smgr_probe_state = CLUSTER_UNDO_SMGR_FINAL_EXACT;
 	smgr_publish_result = CLUSTER_UNDO_SMGR_PUBLISH_PUBLISHED;
 	memcpy(smgr_probe_image, smgr_image, BLCKSZ);
@@ -2434,10 +2440,197 @@ UT_TEST(test_stop_block0_two_actual_segment_roots_share_one_pgrd_not_one_file_id
 	}
 }
 
+UT_TEST(test_block0_own_scan_prefers_resident_and_fails_closed_when_writer_busy)
+{
+	ClusterUndoBlock0LogicalKey logical = make_key(1, 1);
+	ClusterUndoBlock0ResolvedRoot root
+		= make_root(CLUSTER_UNDO_PATH_RUNTIME_SHARED, UINT64CONST(0x7100), 1);
+	ClusterUndoBlock0AuthorityProof proof = make_live_proof(1, 11);
+	ClusterUndoBlock0FrameToken token;
+	ClusterUndoBlock0Pin pin;
+	char *page = NULL;
+	char copied[BLCKSZ];
+	UndoSegmentHeaderData *hdr;
+
+	fresh_block0_region(1);
+	make_valid_block0(1, 1, 2, 0x00);
+	hdr = (UndoSegmentHeaderData *)smgr_image;
+	hdr->tt_slots[3].status = TT_SLOT_COMMITTED;
+	hdr->tt_slots[3].xid = (TransactionId)555;
+	hdr->tt_slots[3].wrap = 4;
+	hdr->tt_slots[3].commit_scn = (SCN)900;
+
+	/* Admit into resident memory, then mutate the smgr backing to prove
+	 * copy_for_own_scan serves the consistent resident frame without I/O. */
+	memset(&token, 0, sizeof(token));
+	UT_ASSERT_EQ(cluster_undo_block0_frame_reserve_batch(1, &token), CLUSTER_UNDO_BLOCK0_OK);
+	UT_ASSERT_EQ(cluster_undo_block0_admit_runtime(&logical, &root, &proof, &token, &pin, &page),
+				 CLUSTER_UNDO_BLOCK0_OK);
+	cluster_undo_block0_unpin(&pin);
+
+	smgr_read_calls = 0;
+	memset(copied, 0xee, sizeof(copied));
+	UT_ASSERT_EQ(
+		cluster_undo_block0_copy_for_own_scan(1, 1, CLUSTER_UNDO_PATH_RUNTIME_SHARED, copied),
+		CLUSTER_UNDO_BLOCK0_OK);
+	UT_ASSERT_EQ(smgr_read_calls, 0);
+	UT_ASSERT_EQ(((UndoSegmentHeaderData *)copied)->tt_slots[3].xid, (TransactionId)555);
+	UT_ASSERT_EQ(((UndoSegmentHeaderData *)copied)->tt_slots[3].commit_scn, (SCN)900);
+
+	/* Contended writer lock must return CAPACITY_UNAVAILABLE non-blockingly
+	 * without touching smgr or overwriting the caller buffer. */
+	lwlock_conditional_busy = true;
+	memset(copied, 0xcc, sizeof(copied));
+	UT_ASSERT_EQ(
+		cluster_undo_block0_copy_for_own_scan(1, 1, CLUSTER_UNDO_PATH_RUNTIME_SHARED, copied),
+		CLUSTER_UNDO_BLOCK0_CAPACITY_UNAVAILABLE);
+	UT_ASSERT_EQ(smgr_read_calls, 0);
+	UT_ASSERT_EQ((unsigned char)copied[0], 0xcc);
+	lwlock_conditional_busy = false;
+
+	/* Cold (non-resident) segment reads from smgr under the shared content lock. */
+	make_valid_block0(2, 1, 5, 0x00);
+	hdr = (UndoSegmentHeaderData *)smgr_image;
+	hdr->tt_slots[1].status = TT_SLOT_COMMITTED;
+	hdr->tt_slots[1].xid = (TransactionId)777;
+	hdr->tt_slots[1].wrap = 2;
+	hdr->tt_slots[1].commit_scn = (SCN)950;
+	smgr_read_calls = 0;
+	UT_ASSERT_EQ(
+		cluster_undo_block0_copy_for_own_scan(1, 2, CLUSTER_UNDO_PATH_RUNTIME_SHARED, copied),
+		CLUSTER_UNDO_BLOCK0_OK);
+	UT_ASSERT_EQ(smgr_read_calls, 1);
+	UT_ASSERT_EQ(((UndoSegmentHeaderData *)copied)->tt_slots[1].xid, (TransactionId)777);
+
+	/* Missing segment file returns NOT_FOUND so the caller can probe existence. */
+	smgr_read_ok = false;
+	UT_ASSERT_EQ(
+		cluster_undo_block0_copy_for_own_scan(1, 2, CLUSTER_UNDO_PATH_RUNTIME_SHARED, copied),
+		CLUSTER_UNDO_BLOCK0_NOT_FOUND);
+	smgr_read_ok = true;
+
+	/* Detached shmem fails closed with NOT_PUBLISHED. */
+	cluster_undo_block0_shmem_detach();
+	UT_ASSERT_EQ(
+		cluster_undo_block0_copy_for_own_scan(1, 1, CLUSTER_UNDO_PATH_RUNTIME_SHARED, copied),
+		CLUSTER_UNDO_BLOCK0_NOT_PUBLISHED);
+}
+
+UT_TEST(test_block0_own_scan_rejects_corrupt_header_and_slot_images)
+{
+	char copied[BLCKSZ];
+	UndoSegmentHeaderData *hdr;
+	PageHeader ph;
+	int fault;
+
+	fresh_block0_region(1);
+
+	for (fault = 0; fault < 6; fault++) {
+		make_valid_block0(2, 1, 5, 0x00);
+		ph = (PageHeader)smgr_image;
+		hdr = (UndoSegmentHeaderData *)smgr_image;
+		if (fault == 0)
+			ph->pd_flags = 0;
+		else if (fault == 1)
+			hdr->segment_id = 99;
+		else if (fault == 2)
+			hdr->segment_state = 99;
+		else if (fault == 3)
+			hdr->tt_slots[12].status = TT_SLOT_INVALID;
+		else if (fault == 4)
+			hdr->tt_slots[28].wrap = TT_WRAP_INVALID;
+		else {
+			hdr->tt_slots[44].status = TT_SLOT_COMMITTED;
+			hdr->tt_slots[44].xid = InvalidTransactionId;
+		}
+		memset(copied, 0xdd, sizeof(copied));
+		UT_ASSERT_EQ(
+			cluster_undo_block0_copy_for_own_scan(1, 2, CLUSTER_UNDO_PATH_RUNTIME_SHARED, copied),
+			CLUSTER_UNDO_BLOCK0_IDENTITY_MISMATCH);
+		UT_ASSERT_EQ((unsigned char)copied[0], 0xdd);
+	}
+
+	/* Delayed-cleanout COMMITTED slot with valid xid and InvalidScn remains valid. */
+	make_valid_block0(2, 1, 5, 0x00);
+	hdr = (UndoSegmentHeaderData *)smgr_image;
+	hdr->tt_slots[4].status = TT_SLOT_COMMITTED;
+	hdr->tt_slots[4].xid = (TransactionId)888;
+	hdr->tt_slots[4].wrap = 1;
+	hdr->tt_slots[4].commit_scn = InvalidScn;
+	UT_ASSERT_EQ(
+		cluster_undo_block0_copy_for_own_scan(1, 2, CLUSTER_UNDO_PATH_RUNTIME_SHARED, copied),
+		CLUSTER_UNDO_BLOCK0_OK);
+	UT_ASSERT_EQ(((UndoSegmentHeaderData *)copied)->tt_slots[4].xid, (TransactionId)888);
+}
+
+UT_TEST(test_block0_own_scan_blocking_acquires_shared_lock_when_contended)
+{
+	ClusterUndoBlock0LogicalKey logical = make_key(1, 1);
+	ClusterUndoBlock0ResolvedRoot root
+		= make_root(CLUSTER_UNDO_PATH_RUNTIME_SHARED, UINT64CONST(0x7108), 1);
+	ClusterUndoBlock0AuthorityProof proof = make_live_proof(1, 12);
+	ClusterUndoBlock0FrameToken token;
+	ClusterUndoBlock0Pin pin;
+	char *page = NULL;
+	char copied[BLCKSZ];
+	UndoSegmentHeaderData *hdr;
+
+	fresh_block0_region(1);
+	make_valid_block0(1, 1, 2, 0x00);
+	hdr = (UndoSegmentHeaderData *)smgr_image;
+	hdr->tt_slots[3].status = TT_SLOT_COMMITTED;
+	hdr->tt_slots[3].xid = (TransactionId)555;
+	hdr->tt_slots[3].wrap = 4;
+	hdr->tt_slots[3].commit_scn = (SCN)900;
+
+	memset(&token, 0, sizeof(token));
+	UT_ASSERT_EQ(cluster_undo_block0_frame_reserve_batch(1, &token), CLUSTER_UNDO_BLOCK0_OK);
+	UT_ASSERT_EQ(cluster_undo_block0_admit_runtime(&logical, &root, &proof, &token, &pin, &page),
+				 CLUSTER_UNDO_BLOCK0_OK);
+	cluster_undo_block0_unpin(&pin);
+
+	/* Contended conditional lock falls back to blocking LWLockAcquire(LW_SHARED)
+	 * and serves the consistent resident frame without smgr I/O. */
+	lwlock_conditional_busy = true;
+	lwlock_acquire_calls = 0;
+	smgr_read_calls = 0;
+	memset(copied, 0xcc, sizeof(copied));
+	UT_ASSERT_EQ(cluster_undo_block0_copy_for_own_scan_blocking(
+					 1, 1, CLUSTER_UNDO_PATH_RUNTIME_SHARED, copied),
+				 CLUSTER_UNDO_BLOCK0_OK);
+	UT_ASSERT_EQ(lwlock_acquire_calls, 1);
+	UT_ASSERT_EQ(smgr_read_calls, 0);
+	UT_ASSERT_EQ((int)InterruptHoldoffCount, 0);
+	UT_ASSERT_EQ(((UndoSegmentHeaderData *)copied)->tt_slots[3].xid, (TransactionId)555);
+	UT_ASSERT_EQ(((UndoSegmentHeaderData *)copied)->tt_slots[3].commit_scn, (SCN)900);
+
+	/* Corrupt image under blocking shared acquire still fails closed. */
+	make_valid_block0(2, 1, 5, 0x00);
+	hdr = (UndoSegmentHeaderData *)smgr_image;
+	hdr->tt_slots[12].status = TT_SLOT_INVALID;
+	memset(copied, 0xdd, sizeof(copied));
+	UT_ASSERT_EQ(cluster_undo_block0_copy_for_own_scan_blocking(
+					 1, 2, CLUSTER_UNDO_PATH_RUNTIME_SHARED, copied),
+				 CLUSTER_UNDO_BLOCK0_IDENTITY_MISMATCH);
+	UT_ASSERT_EQ(lwlock_acquire_calls, 2);
+	UT_ASSERT_EQ((int)InterruptHoldoffCount, 0);
+	UT_ASSERT_EQ((unsigned char)copied[0], 0xdd);
+	lwlock_conditional_busy = false;
+
+	/* Detached shmem still fails closed with NOT_PUBLISHED. */
+	cluster_undo_block0_shmem_detach();
+	UT_ASSERT_EQ(cluster_undo_block0_copy_for_own_scan_blocking(
+					 1, 1, CLUSTER_UNDO_PATH_RUNTIME_SHARED, copied),
+				 CLUSTER_UNDO_BLOCK0_NOT_PUBLISHED);
+}
+
 int
 main(void)
 {
-	UT_PLAN(58);
+	UT_PLAN(61);
+	UT_RUN(test_block0_own_scan_prefers_resident_and_fails_closed_when_writer_busy);
+	UT_RUN(test_block0_own_scan_blocking_acquires_shared_lock_when_contended);
+	UT_RUN(test_block0_own_scan_rejects_corrupt_header_and_slot_images);
 	UT_RUN(test_block0_key_endpoints_map_to_direct_slots);
 	UT_RUN(test_block0_key_rejects_owner_segment_aliases);
 	UT_RUN(test_block0_root_requires_pgrd_identity_and_declared_intent);

@@ -463,8 +463,12 @@ UT_TEST(test_retained_cut_driver_publishes_only_an_advance)
 	ShutdownRequestPending = true;
 	cluster_wal_retained_cut_after_checkpoint_v1();
 	ShutdownRequestPending = false;
+	fake_normal_stop_requested = true;
+	cluster_wal_retained_cut_after_checkpoint_v1();
+	fake_normal_stop_requested = false;
 	UT_ASSERT_EQ(publish_calls, 3);
 	UT_ASSERT_EQ(scopes_open, 0);
+	UT_ASSERT_EQ(log_count, 3);
 	/* With log_checkpoints, every census also reports its readings. */
 	log_checkpoints = true;
 	cluster_wal_retained_cut_after_checkpoint_v1();

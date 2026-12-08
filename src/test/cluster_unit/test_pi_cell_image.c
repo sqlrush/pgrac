@@ -1,23 +1,5 @@
-/*-------------------------------------------------------------------------
- *
- * test_pi_cell_image.c
- *	  Test identification of past images by their WAL coordinates.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_pi_cell_image.c
- *
- * NOTES
- *	  The two page-LSN origin fields label a WAL coordinate. They are
- *	  independent of the origin bits embedded in pd_block_scn itself.
- *
- *-------------------------------------------------------------------------
- */
+/* The two page-LSN origin fields label a WAL coordinate. They are
+ * independent of the origin bits embedded in pd_block_scn itself. */
 #include "postgres.h"
 #include "cluster/cluster_page_image_compare.h"
 #include "unit_test.h"

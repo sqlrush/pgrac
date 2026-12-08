@@ -1,22 +1,4 @@
-/*-------------------------------------------------------------------------
- *
- * cluster_wait_probe.c
- *	  Record Resource-X waits and reservations in the local backend.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/backend/cluster/cluster_wait_probe.c
- *
- * NOTES
- *	  Local Resource-X wait and reservation observations.
- *
- *-------------------------------------------------------------------------
- */
+/* Local Resource-X wait and reservation observations. */
 #include "postgres.h"
 #ifdef USE_PGRAC_CLUSTER
 #include "miscadmin.h"

@@ -688,6 +688,7 @@ UT_TEST(checkpoint_prepare_waits_for_real_formation_lock_and_refuses_real_loss)
 		for (int shutdown = 0; shutdown < 2; shutdown++) {
 			static ControlFileData selected;
 			volatile bool raised = false;
+			volatile bool prepared = false;
 			sample_setup();
 			memset(&sample_ref, 0, sizeof(sample_ref));
 			sample_ref.claim.identity.system_identifier = 1234;
@@ -701,12 +702,13 @@ UT_TEST(checkpoint_prepare_waits_for_real_formation_lock_and_refuses_real_loss)
 			phase_lwlock_conditional_result = false;
 			phase4_capture_fatal = true;
 			if (setjmp(phase4_fatal_jump) == 0)
-				ClusterCheckpointV3Prepare(shutdown ? CHECKPOINT_IS_SHUTDOWN : CHECKPOINT_FORCE,
-										   &selected);
+				prepared = ClusterCheckpointV3Prepare(
+					shutdown ? CHECKPOINT_IS_SHUTDOWN : CHECKPOINT_FORCE, &selected);
 			else
 				raised = true;
 			phase4_capture_fatal = false;
 			UT_ASSERT_EQ(raised, fault != 0);
+			UT_ASSERT_EQ(prepared, fault == 0);
 			UT_ASSERT_EQ(sample_checkpoint_waits, 1);
 			UT_ASSERT_EQ(sample_cf_reads, 2);
 			UT_ASSERT_EQ(sample_cf_releases, 2);

@@ -526,19 +526,54 @@ aux_cycle_internal(FunctionCallInfo fcinfo, bool describe)
 	heap_page = aux_mutation_heap_proof(heap_buffer);
 
 	if (fork_arg == VISIBILITYMAP_FORKNUM) {
+		const uint32 heapblocks_per_byte = BITS_PER_BYTE / BITS_PER_HEAPBLOCK;
+		const uint32 heapblocks_per_page
+			= (uint32)(BLCKSZ - MAXALIGN(SizeOfPageHeaderData)) * heapblocks_per_byte;
+		const uint32 map_byte = (block % heapblocks_per_page) / heapblocks_per_byte;
+		const uint8 map_offset = (uint8)((block % heapblocks_per_byte) * BITS_PER_HEAPBLOCK);
 		bool cleared = false;
+		Size after_clear = 0;
 
-		before = visibilitymap_get_status(relation, block, &vm_buffer);
-		if (before != VISIBILITYMAP_VALID_BITS)
-			ereport(ERROR, (errmsg("auxiliary mutation requires a pre-frozen visibility map")));
-		while (!visibilitymap_clear_retry_aware(relation, block, &vm_buffer,
-												VISIBILITYMAP_VALID_BITS, &aux_context, &cleared)) {
+		/* Acquire exclusive VM authority directly (N->X) instead of calling
+		 * visibilitymap_get_status(), which takes a pre-X SHARE lock and
+		 * downgrades a remote X holder to S before an S->X local upgrade. */
+		for (;;) {
+			Page vm_page;
+
+			if (!BufferIsValid(vm_buffer) || !visibilitymap_pin_ok(block, vm_buffer))
+				ereport(ERROR,
+						(errmsg("wrong visibility map buffer pinned for auxiliary mutation")));
+			if (ClusterLockBufferExclusiveAuxiliaryAware(&vm_buffer, &aux_context)) {
+				const uint8 *map;
+
+				vm_page = BufferGetPage(vm_buffer);
+				map = (const uint8 *)PageGetContents(vm_page);
+				if (PageIsNew(vm_page))
+					before = 0;
+				else
+					before = (map[map_byte] >> map_offset) & VISIBILITYMAP_VALID_BITS;
+				if (before != VISIBILITYMAP_VALID_BITS) {
+					LockBuffer(vm_buffer, BUFFER_LOCK_UNLOCK);
+					ereport(ERROR,
+							(errmsg("auxiliary mutation requires a pre-frozen visibility map")));
+				}
+				cleared = visibilitymap_clear_locked(relation, block, vm_buffer,
+													 VISIBILITYMAP_VALID_BITS);
+				vm_page = BufferGetPage(vm_buffer);
+				map = (const uint8 *)PageGetContents(vm_page);
+				if (PageIsNew(vm_page))
+					after_clear = 0;
+				else
+					after_clear = (map[map_byte] >> map_offset) & VISIBILITYMAP_VALID_BITS;
+				LockBuffer(vm_buffer, BUFFER_LOCK_UNLOCK);
+				break;
+			}
 			LockBuffer(heap_buffer, BUFFER_LOCK_UNLOCK);
 			CHECK_FOR_INTERRUPTS();
 			cluster_heap_lock_with_vm_repin(relation, block, heap_buffer, &vm_buffer);
 			heap_page = aux_mutation_heap_proof(heap_buffer);
 		}
-		if (!cleared || visibilitymap_get_status(relation, block, &vm_buffer) != 0)
+		if (!cleared || after_clear != 0)
 			ereport(ERROR, (errmsg("auxiliary mutation did not clear the exact visibility bits")));
 		/* The page is independently proven frozen under content-X.  Clearing
 		 * is conservative; only the existing WAL-producing set API restores it. */
@@ -554,7 +589,29 @@ aux_cycle_internal(FunctionCallInfo fcinfo, bool describe)
 			heap_page = aux_mutation_heap_proof(heap_buffer);
 			MarkBufferDirty(heap_buffer);
 		}
-		after = visibilitymap_get_status(relation, block, &vm_buffer);
+		for (;;) {
+			Page vm_page;
+
+			if (!BufferIsValid(vm_buffer) || !visibilitymap_pin_ok(block, vm_buffer))
+				ereport(ERROR,
+						(errmsg("wrong visibility map buffer pinned for auxiliary mutation")));
+			if (ClusterLockBufferExclusiveAuxiliaryAware(&vm_buffer, &aux_context)) {
+				const uint8 *map;
+
+				vm_page = BufferGetPage(vm_buffer);
+				map = (const uint8 *)PageGetContents(vm_page);
+				if (PageIsNew(vm_page))
+					after = 0;
+				else
+					after = (map[map_byte] >> map_offset) & VISIBILITYMAP_VALID_BITS;
+				LockBuffer(vm_buffer, BUFFER_LOCK_UNLOCK);
+				break;
+			}
+			LockBuffer(heap_buffer, BUFFER_LOCK_UNLOCK);
+			CHECK_FOR_INTERRUPTS();
+			cluster_heap_lock_with_vm_repin(relation, block, heap_buffer, &vm_buffer);
+			heap_page = aux_mutation_heap_proof(heap_buffer);
+		}
 		ReleaseBuffer(vm_buffer);
 	} else {
 		available = PageGetHeapFreeSpace(heap_page);
@@ -716,8 +773,11 @@ test_pgrac_micro_heap_lock_step(PG_FUNCTION_ARGS)
 				(errmsg("heap lock probe requires the existing single-block typed fixture")));
 	sequence = probe_next_operation();
 	probe_operation(relation, MAIN_FORKNUM, 0, RESOURCE_X_TRACE_OPERATION_BEGIN, sequence, worker);
+	/* Acquire exclusive authority directly so the first lock on block 0 performs
+	 * a remote N->X handoff instead of downgrading the remote X holder via SHARE.
+	 * Subsequent heap_lock_tuple() and post-check reuse the local cached X grant. */
 	buffer = ReadBuffer(relation, 0);
-	LockBuffer(buffer, BUFFER_LOCK_SHARE);
+	LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
 	before = heap_lock_probe_tuple(relation, buffer, worker);
 	saved = heap_copytuple(&before);
 	header = (PageHeader)BufferGetPage(buffer);
@@ -739,7 +799,7 @@ test_pgrac_micro_heap_lock_step(PG_FUNCTION_ARGS)
 	);
 	if (result != TM_Ok)
 		ereport(ERROR, (errmsg("heap lock probe ordinary tuple lock failed: %d", (int)result)));
-	LockBuffer(buffer, BUFFER_LOCK_SHARE);
+	LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
 	after = heap_lock_probe_tuple(relation, buffer, worker);
 	header = (PageHeader)BufferGetPage(buffer);
 	if (header->pd_lower != lower || header->pd_upper != upper || header->pd_special != special

@@ -119,7 +119,7 @@ class Fixture:
             assert not (Path(node["data_dir"]) / "backup_label").exists(), "backup clone used as fresh node"
             value = self.sql(i, "SELECT system_identifier::text||'|'||catalog_version_no FROM pg_control_system()")
             sysid, catalog = value.split("|")
-            assert int(sysid) > 0 and catalog == "202609290", "PRE2 format activation is not complete"
+            assert int(sysid) > 0 and catalog == "202612060", "PRE2 format activation is not complete"
             identities.append(sysid)
             assert self.sql(i, "SELECT current_setting('cluster.enabled')||'|'||"
                             "current_setting('cluster.shared_catalog')||'|'||current_setting('cluster.shared_config')") == "on|on|on"

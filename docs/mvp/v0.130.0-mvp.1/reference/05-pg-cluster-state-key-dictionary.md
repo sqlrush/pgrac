@@ -833,6 +833,7 @@ Author: SqlRush <sqlrush@gmail.com>
 | `resource_x_local_owner_debt_count` | 查询节点的文本投影；与同分类状态和日志联合解释 |
 | `resource_x_proof_readiness` | 查询节点的文本投影；与同分类状态和日志联合解释 |
 | `resource_x_retained_debt_count` | 查询节点的文本投影；与同分类状态和日志联合解释 |
+| `resource_x_retire_pending_count` | 已提交删除并等待后台目录回收的当前条目数（不计入无效协议债务）；查询节点的文本投影，与同分类状态和日志联合解释 |
 | `resource_x_writer_path` | 查询节点的文本投影；与同分类状态和日志联合解释 |
 | `resource_x_writer_r4_generation` | 查询节点的文本投影；与同分类状态和日志联合解释 |
 | `restore_aba_detected_count` | 查询节点的文本投影；与同分类状态和日志联合解释 |
@@ -1109,7 +1110,7 @@ Author: SqlRush <sqlrush@gmail.com>
 | `install_count` | 查询节点的文本投影；与同分类状态和日志联合解释 |
 | `lookup_hit_count` | 查询节点的文本投影；与同分类状态和日志联合解释 |
 | `lookup_miss_count` | 查询节点的文本投影；与同分类状态和日志联合解释 |
-| `self_consumer_hit_count` | 查询节点的文本投影；与同分类状态和日志联合解释 |
+| `self_consumer_hit_count` | 仅在开启断言的构建中计数，其他构建为 NULL |
 ## category = `tt_status_hint`
 
 | 静态 key | 读取范围 |

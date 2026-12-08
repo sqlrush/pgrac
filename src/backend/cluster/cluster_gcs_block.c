@@ -1438,6 +1438,10 @@ gcs_block_release_slot(ClusterGcsBlockOutstandingSlot *slot)
 	bool released_live_direct = false;
 
 	LWLockAcquire(&blk->lock.lock, LW_EXCLUSIVE);
+	if (!slot->in_use && !slot->first_fill.armed) {
+		LWLockRelease(&blk->lock.lock);
+		return;
+	}
 	if (slot->in_use && slot->direct_target_prepared) {
 		released_tag = slot->tag;
 		released_request_id = slot->request_id;
@@ -1505,22 +1509,6 @@ gcs_block_direct_finish_target(BufferDesc *target_buf, bool prepared, bool valid
 {
 	if (target_buf != NULL && prepared)
 		cluster_bufmgr_finish_direct_land_target_for_gcs(target_buf, valid, page_lsn);
-}
-
-static uint32
-gcs_block_direct_envelope_crc(const ClusterICEnvelope *env, const GcsBlockReplyHeader *hdr,
-							  const void *page)
-{
-	pg_crc32c crc;
-	const uint8 *env_bytes = (const uint8 *)env;
-	const size_t crc_offset = offsetof(ClusterICEnvelope, payload_crc32c);
-
-	INIT_CRC32C(crc);
-	COMP_CRC32C(crc, env_bytes, crc_offset);
-	COMP_CRC32C(crc, hdr, sizeof(*hdr));
-	COMP_CRC32C(crc, page, GCS_BLOCK_DATA_SIZE);
-	FIN_CRC32C(crc);
-	return (uint32)crc;
 }
 
 static bool
@@ -4246,10 +4234,13 @@ gcs_block_try_stage_acquire(int worker, const BufferTag *tag, uint8 type, int pe
 	return RESOURCE_X_APPLY_INVALID;
 }
 
-/* proc_exit skips PG_CATCH. The original slot and any unposted direct
- * target still belong to this backend while its frame remains unsent. */
+/*
+ * Clean up an active requester slot on either ERROR (via PG_CATCH inside
+ * PG_END_ENSURE_ERROR_CLEANUP) or FATAL/proc_exit (via before_shmem_exit,
+ * which bypasses PG_CATCH).
+ */
 static void
-gcs_block_unsent_capacity_exit(int code pg_attribute_unused(), Datum arg)
+gcs_block_slot_error_cleanup(int code pg_attribute_unused(), Datum arg)
 {
 	ClusterGcsBlockOutstandingSlot *slot = (ClusterGcsBlockOutstandingSlot *)DatumGetPointer(arg);
 
@@ -4259,10 +4250,10 @@ gcs_block_unsent_capacity_exit(int code pg_attribute_unused(), Datum arg)
 }
 
 static ResourceXApplyResult
-gcs_block_stage_acquire(ClusterGcsBlockOutstandingSlot *slot, const BufferTag *tag, uint8 type,
-						int peer, const void *payload, uint16 bytes, uint64 request, uint64 epoch,
-						TimestampTz deadline, const PcmAuthoritySnapshot *expected,
-						bool already_admitted)
+gcs_block_stage_acquire(ClusterGcsBlockOutstandingSlot *slot pg_attribute_unused(),
+						const BufferTag *tag, uint8 type, int peer, const void *payload,
+						uint16 bytes, uint64 request, uint64 epoch, TimestampTz deadline,
+						const PcmAuthoritySnapshot *expected, bool already_admitted)
 {
 	int worker = cluster_gcs_block_payload_shard(type, payload, bytes, cluster_lms_workers);
 	GcsBlockPeerWait cut = { epoch, peer };
@@ -4279,7 +4270,6 @@ gcs_block_stage_acquire(ClusterGcsBlockOutstandingSlot *slot, const BufferTag *t
 	if (cv == NULL)
 		return gcs_block_try_stage_acquire(worker, tag, type, peer, payload, bytes, request, epoch,
 										   deadline, expected, false);
-	before_shmem_exit(gcs_block_unsent_capacity_exit, PointerGetDatum(slot));
 	PG_TRY();
 	{
 		while (result == RESOURCE_X_APPLY_LOCAL_WAIT) {
@@ -4308,7 +4298,6 @@ gcs_block_stage_acquire(ClusterGcsBlockOutstandingSlot *slot, const BufferTag *t
 	}
 	PG_FINALLY();
 	{
-		cancel_before_shmem_exit(gcs_block_unsent_capacity_exit, PointerGetDatum(slot));
 		ConditionVariableCancelSleep();
 	}
 	PG_END_TRY();
@@ -4378,7 +4367,6 @@ gcs_send_block_request_and_wait(BufferDesc *buf, PcmLockTransition transition_id
 	bool no_done_due = false;
 	bool request_admitted = false;
 	bool retry_after_timeout = false;
-	volatile bool staging_unsent = false;
 	bool retransmit_warning_emitted = false;
 	bool suppress_direct_land = source != NULL;
 	bool awaiting_holder_refusal_master_cleanup = false;
@@ -4535,7 +4523,7 @@ gcs_send_block_request_and_wait(BufferDesc *buf, PcmLockTransition transition_id
 	if (source != NULL)
 		max_retries = 0; /* IO/master event drives this first-fill identity. */
 
-	PG_TRY();
+	PG_ENSURE_ERROR_CLEANUP(gcs_block_slot_error_cleanup, PointerGetDatum(slot));
 	{
 		for (retry_attempt = 0; retry_attempt <= max_retries; retry_attempt++) {
 			TimestampTz deadline;
@@ -4668,11 +4656,9 @@ gcs_send_block_request_and_wait(BufferDesc *buf, PcmLockTransition transition_id
 				stage = RESOURCE_X_APPLY_APPLIED;
 				got_reply = true;
 			} else {
-				staging_unsent = !request_admitted;
 				stage = gcs_block_stage_acquire(
 					slot, &tag, PGRAC_IC_MSG_GCS_BLOCK_REQUEST, current_master, &payload,
 					sizeof(payload), request_id, payload.epoch, deadline, NULL, request_admitted);
-				staging_unsent = false;
 			}
 			if (stage == RESOURCE_X_APPLY_APPLIED)
 				request_admitted = true;
@@ -5238,15 +5224,7 @@ gcs_send_block_request_and_wait(BufferDesc *buf, PcmLockTransition transition_id
 			break;
 		}
 	}
-	PG_CATCH();
-	{
-		ConditionVariableCancelSleep();
-		if (staging_unsent)
-			gcs_block_clear_unsent_direct(slot);
-		gcs_block_release_slot(slot);
-		PG_RE_THROW();
-	}
-	PG_END_TRY();
+	PG_END_ENSURE_ERROR_CLEANUP(gcs_block_slot_error_cleanup, PointerGetDatum(slot));
 
 	/*
 	 * GCS-race round-2 review F4: capture the accepted attempt's identity
@@ -5622,27 +5600,14 @@ cluster_gcs_block_read_source_quiesce(BufferDesc *buf, const ClusterPcmReadSourc
 	return safe && cluster_gcs_block_read_source_quiescent(buf);
 }
 
-static void
-gcs_block_unsent_slot_cleanup(int code pg_attribute_unused(), Datum arg)
-{
-	gcs_block_release_slot((ClusterGcsBlockOutstandingSlot *)DatumGetPointer(arg));
-}
-
-/* A native FATAL skips PG_CATCH. Bind the unsent requester slot to both
- * native error exits while this admission wait owns it. */
+/* Caller already guards the reserved requester slot with
+ * PG_ENSURE_ERROR_CLEANUP(gcs_block_slot_error_cleanup, slot). */
 static bool
-gcs_block_stage_forward_wait(ClusterGcsBlockOutstandingSlot *slot, int32 destination,
-							 const GcsBlockForwardPayload *forward,
+gcs_block_stage_forward_wait(ClusterGcsBlockOutstandingSlot *slot pg_attribute_unused(),
+							 int32 destination, const GcsBlockForwardPayload *forward,
 							 const PcmAuthoritySnapshot *expected, bool *retry_denied)
 {
-	bool admitted;
-
-	PG_ENSURE_ERROR_CLEANUP(gcs_block_unsent_slot_cleanup, PointerGetDatum(slot));
-	{
-		admitted = gcs_block_stage_forward_wait_impl(destination, forward, expected, retry_denied);
-	}
-	PG_END_ENSURE_ERROR_CLEANUP(gcs_block_unsent_slot_cleanup, PointerGetDatum(slot));
-	return admitted;
+	return gcs_block_stage_forward_wait_impl(destination, forward, expected, retry_denied);
 }
 
 static bool
@@ -5713,7 +5678,7 @@ gcs_local_master_read_image_and_wait(BufferDesc *buf, const PcmAuthoritySnapshot
 					  ? cluster_gcs_block_retransmit_max_retries
 					  : 4;
 
-	PG_TRY();
+	PG_ENSURE_ERROR_CLEANUP(gcs_block_slot_error_cleanup, PointerGetDatum(slot));
 	{
 		ClusterGcsBlockBackendBlock *blk = gcs_block_my_block();
 		TimestampTz deadline;
@@ -5914,12 +5879,7 @@ gcs_local_master_read_image_and_wait(BufferDesc *buf, const PcmAuthoritySnapshot
 			break;
 		}
 	}
-	PG_CATCH();
-	{
-		gcs_block_release_slot(slot);
-		PG_RE_THROW();
-	}
-	PG_END_TRY();
+	PG_END_ENSURE_ERROR_CLEANUP(gcs_block_slot_error_cleanup, PointerGetDatum(slot));
 
 	gcs_block_release_slot(slot);
 
@@ -6024,7 +5984,7 @@ cluster_gcs_current_mx_describe_fetch_and_wait(int32 origin_node, const ClusterC
 	if (slot == NULL)
 		return CMX_DESC_UNKNOWN;
 
-	PG_TRY();
+	PG_ENSURE_ERROR_CLEANUP(gcs_block_slot_error_cleanup, PointerGetDatum(slot));
 	{
 		ClusterGcsBlockBackendBlock *blk = gcs_block_my_block();
 		TimestampTz deadline;
@@ -6107,12 +6067,7 @@ cluster_gcs_current_mx_describe_fetch_and_wait(int32 origin_node, const ClusterC
 
 	describe_done:;
 	}
-	PG_CATCH();
-	{
-		gcs_block_release_slot(slot);
-		PG_RE_THROW();
-	}
-	PG_END_TRY();
+	PG_END_ENSURE_ERROR_CLEANUP(gcs_block_slot_error_cleanup, PointerGetDatum(slot));
 
 	gcs_block_release_slot(slot);
 	return result;
@@ -6175,7 +6130,7 @@ cluster_gcs_current_mx_member_proof_fetch_and_wait(
 	if (slot == NULL)
 		return CMX_RESOLVE_UNKNOWN;
 
-	PG_TRY();
+	PG_ENSURE_ERROR_CLEANUP(gcs_block_slot_error_cleanup, PointerGetDatum(slot));
 	{
 		ClusterGcsBlockBackendBlock *blk = gcs_block_my_block();
 
@@ -6260,12 +6215,7 @@ cluster_gcs_current_mx_member_proof_fetch_and_wait(
 
 	proof_done:;
 	}
-	PG_CATCH();
-	{
-		gcs_block_release_slot(slot);
-		PG_RE_THROW();
-	}
-	PG_END_TRY();
+	PG_END_ENSURE_ERROR_CLEANUP(gcs_block_slot_error_cleanup, PointerGetDatum(slot));
 
 	gcs_block_release_slot(slot);
 	return result;
@@ -6400,19 +6350,20 @@ gcs_block_r4_cr_fetch_and_wait_raw(BufferTag tag, SCN read_scn, int32 real_maste
 			*reason_out = CLUSTER_CR_BUILD_CAPACITY;
 			return CLUSTER_CR_BUILD_RETRYABLE;
 		}
-		if (unlikely(cluster_update_trace_enabled)) {
-			ClusterUpdateTraceEvent event = { 0 };
 
-			event.kind = CLUTRACE_CR_LINK;
-			event.request_id = request_id;
-			event.requester_node = cluster_node_id;
-			event.requester_backend = MyBackendId;
-			cluster_update_trace_event(&event);
-		}
-
-		PG_TRY();
+		PG_ENSURE_ERROR_CLEANUP(gcs_block_slot_error_cleanup, PointerGetDatum(slot));
 		{
 			bool request_admitted = false;
+
+			if (unlikely(cluster_update_trace_enabled)) {
+				ClusterUpdateTraceEvent event = { 0 };
+
+				event.kind = CLUTRACE_CR_LINK;
+				event.request_id = request_id;
+				event.requester_node = cluster_node_id;
+				event.requester_backend = MyBackendId;
+				cluster_update_trace_event(&event);
+			}
 
 			memset(&request, 0, sizeof(request));
 			request.base.request_id = request_id;
@@ -6522,13 +6473,7 @@ gcs_block_r4_cr_fetch_and_wait_raw(BufferTag tag, SCN read_scn, int32 real_maste
 				}
 			}
 		}
-		PG_CATCH();
-		{
-			ConditionVariableCancelSleep();
-			gcs_block_release_slot(slot);
-			PG_RE_THROW();
-		}
-		PG_END_TRY();
+		PG_END_ENSURE_ERROR_CLEANUP(gcs_block_slot_error_cleanup, PointerGetDatum(slot));
 
 		/* Copy the terminal physical identity before release canonicalizes
 		 * the slot.  Malformed FULL and unvalidated headers never qualify. */
@@ -6630,7 +6575,7 @@ cluster_gcs_block_r4_tx_resolve_fetch_and_wait_trace_impl(
 	if (slot == NULL)
 		return CLUSTER_TX_UNKNOWN;
 
-	PG_TRY();
+	PG_ENSURE_ERROR_CLEANUP(gcs_block_slot_error_cleanup, PointerGetDatum(slot));
 	{
 		memset(&forward, 0, sizeof(forward));
 		forward.base.request_id = request_id;
@@ -6708,13 +6653,7 @@ cluster_gcs_block_r4_tx_resolve_fetch_and_wait_trace_impl(
 
 	tx_done:;
 	}
-	PG_CATCH();
-	{
-		ConditionVariableCancelSleep();
-		gcs_block_release_slot(slot);
-		PG_RE_THROW();
-	}
-	PG_END_TRY();
+	PG_END_ENSURE_ERROR_CLEANUP(gcs_block_slot_error_cleanup, PointerGetDatum(slot));
 
 	gcs_block_release_slot(slot);
 	if (reason_out != NULL)
@@ -6886,7 +6825,7 @@ cluster_gcs_block_cr_fetch_and_wait_raw_trace_impl(BufferTag tag, SCN read_scn, 
 	slot
 		= gcs_block_reserve_slot(tag, (uint8)PCM_TRANS_N_TO_S, cluster_node_id, &request_id, false);
 
-	PG_TRY();
+	PG_ENSURE_ERROR_CLEANUP(gcs_block_slot_error_cleanup, PointerGetDatum(slot));
 	{
 		ClusterGcsBlockBackendBlock *blk = gcs_block_my_block();
 		TimestampTz deadline;
@@ -6974,12 +6913,7 @@ cluster_gcs_block_cr_fetch_and_wait_raw_trace_impl(BufferTag tag, SCN read_scn, 
 			}
 		}
 	}
-	PG_CATCH();
-	{
-		gcs_block_release_slot(slot);
-		PG_RE_THROW();
-	}
-	PG_END_TRY();
+	PG_END_ENSURE_ERROR_CLEANUP(gcs_block_slot_error_cleanup, PointerGetDatum(slot));
 
 	gcs_block_release_slot(slot);
 
@@ -7065,7 +6999,7 @@ cluster_gcs_block_undo_tt_fetch_and_wait(int32 origin_node, uint32 segment_id, u
 	slot
 		= gcs_block_reserve_slot(tag, (uint8)PCM_TRANS_N_TO_S, cluster_node_id, &request_id, false);
 
-	PG_TRY();
+	PG_ENSURE_ERROR_CLEANUP(gcs_block_slot_error_cleanup, PointerGetDatum(slot));
 	{
 		ClusterGcsBlockBackendBlock *blk = gcs_block_my_block();
 		TimestampTz deadline;
@@ -7154,12 +7088,7 @@ cluster_gcs_block_undo_tt_fetch_and_wait(int32 origin_node, uint32 segment_id, u
 			}
 		}
 	}
-	PG_CATCH();
-	{
-		gcs_block_release_slot(slot);
-		PG_RE_THROW();
-	}
-	PG_END_TRY();
+	PG_END_ENSURE_ERROR_CLEANUP(gcs_block_slot_error_cleanup, PointerGetDatum(slot));
 
 	gcs_block_release_slot(slot);
 
@@ -7299,139 +7228,142 @@ gcs_block_undo_verdict_wire_exchange_trace_impl(
 	slot
 		= gcs_block_reserve_slot(tag, (uint8)PCM_TRANS_N_TO_S, cluster_node_id, &request_id, false);
 
-	PG_TRY();
+	PG_ENSURE_ERROR_CLEANUP(gcs_block_slot_error_cleanup, PointerGetDatum(slot));
 	{
-		ClusterGcsBlockBackendBlock *blk = gcs_block_my_block();
-		TimestampTz deadline;
+		PG_TRY();
+		{
+			ClusterGcsBlockBackendBlock *blk = gcs_block_my_block();
+			TimestampTz deadline;
 
-		LWLockAcquire(&blk->lock.lock, LW_EXCLUSIVE);
-		slot->reply_received = false;
-		memset(&slot->reply_header, 0, sizeof(slot->reply_header));
-		memset(slot->reply_block_data, 0, sizeof(slot->reply_block_data));
-		slot->reply_sf_dep_valid = false;
-		slot->reply_sf_flags = 0;
-		cluster_sf_dep_vec_reset(&slot->reply_sf_dep_vec);
-		slot->reply_undo_trailer_valid = false;
-		slot->reply_undo_tt_generation = 0;
-		slot->reply_undo_authority_scn = 0;
-		slot->request_epoch = stamped_epoch;
-		slot->expected_master_node = cluster_node_id;
-		slot->stale = false;
-		slot->first_fill_revoked = false;
-		LWLockRelease(&blk->lock.lock);
+			LWLockAcquire(&blk->lock.lock, LW_EXCLUSIVE);
+			slot->reply_received = false;
+			memset(&slot->reply_header, 0, sizeof(slot->reply_header));
+			memset(slot->reply_block_data, 0, sizeof(slot->reply_block_data));
+			slot->reply_sf_dep_valid = false;
+			slot->reply_sf_flags = 0;
+			cluster_sf_dep_vec_reset(&slot->reply_sf_dep_vec);
+			slot->reply_undo_trailer_valid = false;
+			slot->reply_undo_tt_generation = 0;
+			slot->reply_undo_authority_scn = 0;
+			slot->request_epoch = stamped_epoch;
+			slot->expected_master_node = cluster_node_id;
+			slot->stale = false;
+			slot->first_fill_revoked = false;
+			LWLockRelease(&blk->lock.lock);
 
-		memset(&fwd, 0, sizeof(fwd));
-		fwd.request_id = request_id;
-		fwd.epoch = stamped_epoch;
-		fwd.tag = tag;
-		fwd.original_requester_node = cluster_node_id;
-		fwd.requester_backend_id = (int32)MyBackendId;
-		fwd.master_node = cluster_node_id;
-		fwd.transition_id = (uint8)PCM_TRANS_N_TO_S;
-		if (freshref_pair)
-			GcsBlockForwardPayloadSetUndoFreshRefC1bPairRequest(&fwd);
-		else if (authority_kind)
-			GcsBlockForwardPayloadSetUndoAuthorityVerdictRequest(&fwd);
-		else
-			GcsBlockForwardPayloadSetUndoVerdictRequest(&fwd, authoritative);
-		/* Kinds 2/4/5 carry the widened xid here.  Kind 10 binds xid in the
+			memset(&fwd, 0, sizeof(fwd));
+			fwd.request_id = request_id;
+			fwd.epoch = stamped_epoch;
+			fwd.tag = tag;
+			fwd.original_requester_node = cluster_node_id;
+			fwd.requester_backend_id = (int32)MyBackendId;
+			fwd.master_node = cluster_node_id;
+			fwd.transition_id = (uint8)PCM_TRANS_N_TO_S;
+			if (freshref_pair)
+				GcsBlockForwardPayloadSetUndoFreshRefC1bPairRequest(&fwd);
+			else if (authority_kind)
+				GcsBlockForwardPayloadSetUndoAuthorityVerdictRequest(&fwd);
+			else
+				GcsBlockForwardPayloadSetUndoVerdictRequest(&fwd, authoritative);
+			/* Kinds 2/4/5 carry the widened xid here.  Kind 10 binds xid in the
 		 * synthetic tag and carries the exact retained page SCN instead. */
-		GcsBlockForwardPayloadSetExpectedPiWatermarkScn(&fwd, freshref_pair ? freshref_pair_scn
-																			: (SCN)(uint64)xid);
+			GcsBlockForwardPayloadSetExpectedPiWatermarkScn(&fwd, freshref_pair ? freshref_pair_scn
+																				: (SCN)(uint64)xid);
 
-		if (!gcs_block_stage_forward_wait(slot, dest_node, &fwd, NULL, NULL)) {
-			if (authority_kind)
+			if (!gcs_block_stage_forward_wait(slot, dest_node, &fwd, NULL, NULL)) {
+				if (authority_kind)
+					ereport(ERROR,
+							(errcode(ERRCODE_CONNECTION_FAILURE),
+							 errmsg("cluster_gcs_block: failed to enqueue undo-verdict fetch "
+									"to authority node %d",
+									(int)dest_node),
+							 errdetail("PGRAC_FAMILY=TRANSPORT "
+									   "PGRAC_REASON=TRANSPORT_OUTBOUND_ENQUEUE_REFUSED "
+									   "PGRAC_NODE=%d PGRAC_ATTEMPT=0 ",
+									   cluster_node_id)));
 				ereport(
 					ERROR,
 					(errcode(ERRCODE_CONNECTION_FAILURE),
-					 errmsg("cluster_gcs_block: failed to enqueue undo-verdict fetch "
-							"to authority node %d",
+					 errmsg("cluster_gcs_block: failed to enqueue undo-verdict fetch to "
+							"origin node %d",
 							(int)dest_node),
 					 errdetail(
 						 "PGRAC_FAMILY=TRANSPORT PGRAC_REASON=TRANSPORT_OUTBOUND_ENQUEUE_REFUSED "
 						 "PGRAC_NODE=%d PGRAC_ATTEMPT=0 ",
 						 cluster_node_id)));
-			ereport(
-				ERROR,
-				(errcode(ERRCODE_CONNECTION_FAILURE),
-				 errmsg("cluster_gcs_block: failed to enqueue undo-verdict fetch to "
-						"origin node %d",
-						(int)dest_node),
-				 errdetail("PGRAC_FAMILY=TRANSPORT PGRAC_REASON=TRANSPORT_OUTBOUND_ENQUEUE_REFUSED "
-						   "PGRAC_NODE=%d PGRAC_ATTEMPT=0 ",
-						   cluster_node_id)));
-		}
-
-		deadline = GetCurrentTimestamp()
-				   + ((TimestampTz)cluster_gcs_reply_timeout_ms) * (TimestampTz)1000;
-
-		ConditionVariablePrepareToSleep(&slot->reply_cv);
-		for (;;) {
-			TimestampTz now;
-			long timeout_ms;
-			bool have_reply;
-
-			LWLockAcquire(&blk->lock.lock, LW_SHARED);
-			have_reply = slot->in_use && slot->reply_received;
-			if ((freshref_pair || ordinary_diagnostic) && have_reply) {
-				diagnostic.received = true;
-				diagnostic.status = slot->reply_header.status;
-				diagnostic.trailer = slot->reply_undo_trailer_valid;
 			}
-			LWLockRelease(&blk->lock.lock);
-			if (have_reply) {
-				got_reply = true;
-				break;
+
+			deadline = GetCurrentTimestamp()
+					   + ((TimestampTz)cluster_gcs_reply_timeout_ms) * (TimestampTz)1000;
+
+			ConditionVariablePrepareToSleep(&slot->reply_cv);
+			for (;;) {
+				TimestampTz now;
+				long timeout_ms;
+				bool have_reply;
+
+				LWLockAcquire(&blk->lock.lock, LW_SHARED);
+				have_reply = slot->in_use && slot->reply_received;
+				if ((freshref_pair || ordinary_diagnostic) && have_reply) {
+					diagnostic.received = true;
+					diagnostic.status = slot->reply_header.status;
+					diagnostic.trailer = slot->reply_undo_trailer_valid;
+				}
+				LWLockRelease(&blk->lock.lock);
+				if (have_reply) {
+					got_reply = true;
+					break;
+				}
+				now = GetCurrentTimestamp();
+				if (now >= deadline)
+					break;
+				timeout_ms = (long)((deadline - now) / 1000);
+				if (timeout_ms <= 0)
+					timeout_ms = 1;
+				(void)ConditionVariableTimedSleep(&slot->reply_cv, timeout_ms,
+												  WAIT_EVENT_GCS_BLOCK_SHIP_WAIT);
 			}
-			now = GetCurrentTimestamp();
-			if (now >= deadline)
-				break;
-			timeout_ms = (long)((deadline - now) / 1000);
-			if (timeout_ms <= 0)
-				timeout_ms = 1;
-			(void)ConditionVariableTimedSleep(&slot->reply_cv, timeout_ms,
-											  WAIT_EVENT_GCS_BLOCK_SHIP_WAIT);
-		}
-		ConditionVariableCancelSleep();
+			ConditionVariableCancelSleep();
 
-		if (got_reply && slot->reply_header.status == (uint8)GCS_BLOCK_REPLY_UNDO_VERDICT_RESULT
-			&& slot->reply_undo_trailer_valid) {
-			uint32 expected = slot->reply_header.checksum;
-			uint32 got = gcs_block_compute_checksum(slot->reply_block_data);
+			if (got_reply && slot->reply_header.status == (uint8)GCS_BLOCK_REPLY_UNDO_VERDICT_RESULT
+				&& slot->reply_undo_trailer_valid) {
+				uint32 expected = slot->reply_header.checksum;
+				uint32 got = gcs_block_compute_checksum(slot->reply_block_data);
 
-			if (freshref_pair || ordinary_diagnostic)
-				diagnostic.checksum_ok = expected == got;
-			if (expected == got) {
-				if (hdr_out != NULL)
-					*hdr_out = slot->reply_header;
-				if (page_out != NULL)
-					memcpy(page_out, slot->reply_block_data, sizeof(*page_out));
-				if (tt_generation_out != NULL)
-					*tt_generation_out = slot->reply_undo_tt_generation;
-				/* PGRAC: spec-7.1a D3 — the origin's co-sampled SCN clock
+				if (freshref_pair || ordinary_diagnostic)
+					diagnostic.checksum_ok = expected == got;
+				if (expected == got) {
+					if (hdr_out != NULL)
+						*hdr_out = slot->reply_header;
+					if (page_out != NULL)
+						memcpy(page_out, slot->reply_block_data, sizeof(*page_out));
+					if (tt_generation_out != NULL)
+						*tt_generation_out = slot->reply_undo_tt_generation;
+					/* PGRAC: spec-7.1a D3 — the origin's co-sampled SCN clock
 				 * rides the reply trailer; raw copy-out like the other
 				 * carriers (the acceptance policy stays in the wrappers). */
-				if (authority_scn_out != NULL)
-					*authority_scn_out = slot->reply_undo_authority_scn;
-				fetched = true;
-			} else {
-				pg_atomic_fetch_add_u64(&ClusterGcsBlock->block_checksum_fail_count, 1);
+					if (authority_scn_out != NULL)
+						*authority_scn_out = slot->reply_undo_authority_scn;
+					fetched = true;
+				} else {
+					pg_atomic_fetch_add_u64(&ClusterGcsBlock->block_checksum_fail_count, 1);
+				}
 			}
 		}
+		PG_CATCH();
+		{
+			if (freshref_pair)
+				gcs_freshref_pair_log_refusal("EXCHANGE_EXCEPTION", dest_node, tag, xid,
+											  freshref_pair_scn, stamped_epoch, request_id,
+											  &diagnostic);
+			if (ordinary_diagnostic)
+				gcs_ordinary_verdict_refusal("EXCHANGE_EXCEPTION", dest_node, tag, xid,
+											 stamped_epoch, request_id, &diagnostic, NULL);
+			PG_RE_THROW();
+		}
+		PG_END_TRY();
 	}
-	PG_CATCH();
-	{
-		gcs_block_release_slot(slot);
-		if (freshref_pair)
-			gcs_freshref_pair_log_refusal("EXCHANGE_EXCEPTION", dest_node, tag, xid,
-										  freshref_pair_scn, stamped_epoch, request_id,
-										  &diagnostic);
-		if (ordinary_diagnostic)
-			gcs_ordinary_verdict_refusal("EXCHANGE_EXCEPTION", dest_node, tag, xid, stamped_epoch,
-										 request_id, &diagnostic, NULL);
-		PG_RE_THROW();
-	}
-	PG_END_TRY();
+	PG_END_ENSURE_ERROR_CLEANUP(gcs_block_slot_error_cleanup, PointerGetDatum(slot));
 
 	gcs_block_release_slot(slot);
 	if (freshref_pair && !fetched)
@@ -7735,7 +7667,7 @@ cluster_gcs_block_undo_multi_verdict_fetch_and_wait(int32 origin_node, MultiXact
 	slot
 		= gcs_block_reserve_slot(tag, (uint8)PCM_TRANS_N_TO_S, cluster_node_id, &request_id, false);
 
-	PG_TRY();
+	PG_ENSURE_ERROR_CLEANUP(gcs_block_slot_error_cleanup, PointerGetDatum(slot));
 	{
 		ClusterGcsBlockBackendBlock *blk = gcs_block_my_block();
 		TimestampTz deadline;
@@ -7860,12 +7792,7 @@ cluster_gcs_block_undo_multi_verdict_fetch_and_wait(int32 origin_node, MultiXact
 			}
 		}
 	}
-	PG_CATCH();
-	{
-		gcs_block_release_slot(slot);
-		PG_RE_THROW();
-	}
-	PG_END_TRY();
+	PG_END_ENSURE_ERROR_CLEANUP(gcs_block_slot_error_cleanup, PointerGetDatum(slot));
 
 	gcs_block_release_slot(slot);
 
@@ -7949,7 +7876,7 @@ cluster_gcs_local_master_x_transfer_and_wait(BufferDesc *buf, const PcmAuthority
 		*out_retry_denied = true;
 		return false;
 	}
-	PG_TRY();
+	PG_ENSURE_ERROR_CLEANUP(gcs_block_slot_error_cleanup, PointerGetDatum(slot));
 	{
 		ClusterGcsBlockBackendBlock *blk = gcs_block_my_block();
 		ResourceXApplyResult stage;
@@ -8099,13 +8026,7 @@ cluster_gcs_local_master_x_transfer_and_wait(BufferDesc *buf, const PcmAuthority
 		}
 	finish_forward:;
 	}
-	PG_CATCH();
-	{
-		ConditionVariableCancelSleep();
-		gcs_block_release_slot(slot);
-		PG_RE_THROW();
-	}
-	PG_END_TRY();
+	PG_END_ENSURE_ERROR_CLEANUP(gcs_block_slot_error_cleanup, PointerGetDatum(slot));
 
 	gcs_block_release_slot(slot);
 	if (*out_retry_denied)
@@ -18294,9 +18215,12 @@ gcs_block_resource_x_defer_requester_join(const ClusterICEnvelope *env,
 	}
 	sample = gcs_block_resource_x_gate_session_snapshot_result(
 		&frame->common.logical_assertion.resource, &gate, &master, &session);
+	/* Only compare against first_gate when the caller actually sampled a live
+	 * gate: RESOURCE_X_GATE_OPEN is 0, matching a zero-initialized struct. */
 	if (gate.phase != RESOURCE_X_GATE_OPEN || gate.formation != frame->common.resource_formation
-		|| (first_gate->phase == RESOURCE_X_GATE_OPEN
-			&& first_gate->freeze_generation != gate.freeze_generation)
+		|| (first_gate != NULL && first_gate->formation != 0
+			&& (first_gate->phase != RESOURCE_X_GATE_OPEN || first_gate->formation != gate.formation
+				|| first_gate->freeze_generation != gate.freeze_generation))
 		|| master != expected_master || (source_is_master && master != source)
 		|| (was_retained
 			&& (carrier->connection_generation != connection
@@ -18400,6 +18324,7 @@ gcs_block_resource_x_requester_join_ingress(const ClusterICEnvelope *env,
 	ClusterICDataObservation *carrier;
 	bool pcm_entered = false;
 	bool deferred = false;
+	bool have_first_gate = false;
 	bool was_retained = false;
 	bool source_is_master = false;
 	PcmXSessionAuthResult session_check = PCM_X_SESSION_AUTH_INVALID;
@@ -18452,6 +18377,7 @@ gcs_block_resource_x_requester_join_ingress(const ClusterICEnvelope *env,
 			check = "master_session";
 			session_check = gcs_block_resource_x_gate_session_snapshot_result(
 				&frame->common.logical_assertion.resource, &gate, &master_node, &master_session);
+			have_first_gate = gate.phase == RESOURCE_X_GATE_OPEN && gate.formation != 0;
 			if (!cluster_semantic_activation_recheck(&admission)
 				|| gate.formation != frame->common.resource_formation)
 				result = RESOURCE_X_APPLY_STALE;
@@ -18511,8 +18437,8 @@ gcs_block_resource_x_requester_join_ingress(const ClusterICEnvelope *env,
 			if (pcm_entered)
 				check = "pcm_peer_sample";
 			result = gcs_block_resource_x_defer_requester_join(
-				env, frame, &admission, carrier, &gate, authenticated_connection_generation,
-				pcm_entered, check, &deferred);
+				env, frame, &admission, carrier, have_first_gate ? &gate : NULL,
+				authenticated_connection_generation, pcm_entered, check, &deferred);
 		} else if (carrier != NULL) {
 			gcs_block_resource_x_data_retain_note(env, frame, result, check, (int)session_check,
 												  false, false, was_retained);
@@ -19585,7 +19511,7 @@ gcs_block_resource_x_acquire_cached_x_ref_exact(BufferDesc *buf, const BufferTag
 										  cause.request.assertion_sequence, session, -1,
 										  buf->buf_id, &after);
 			}
-			if (auxiliary || !absolute_deadline_us_io || !*absolute_deadline_us_io)
+			if (auxiliary || !absolute_deadline_us_io)
 				return RESOURCE_X_APPLY_NOT_FOUND; /* Original acquisition/repin driver. */
 		}
 	}
@@ -19758,6 +19684,52 @@ gcs_block_resource_x_peer_mismatch_exact(const ClusterSemanticAdmissionToken *ad
 	return check;
 }
 
+/* A non-direct-init target_install_follow receipt is process-local observation
+ * state only.  When classify or wait reports STALE while semantic admission,
+ * gate formation, master node, authenticated master session, peer connection
+ * generations, and the existing caller deadline all remain current, discard
+ * only the stale local receipt and re-observe.  Any domain/session/admission/
+ * connection drift, direct-init receipt without prior PREUSE_RETRY, or expired
+ * deadline stays STALE (fail-closed) and never mints a new deadline. */
+static bool
+gcs_block_resource_x_target_install_follow_stale_reobserve_ok(
+	const BufferTag *resource, const ClusterSemanticAdmissionToken *admission,
+	const ResourceXGateSnapshot *gate, int32 master_node, uint64 master_session,
+	uint32 requester_sender_connection_generation, uint32 master_ingress_connection_generation,
+	bool direct_init, bool preuse_retry_seen, const ResourceXTargetInstallContinuation *follow,
+	uint64 absolute_deadline_us)
+{
+	ResourceXGateSnapshot current_gate;
+	PcmXSessionAuthResult session_check;
+	int32 current_master_node = -1;
+	uint64 current_master_session = 0;
+	uint32 current_peer_conn = 0;
+	uint64 now_us;
+
+	if (resource == NULL || admission == NULL || gate == NULL || follow == NULL)
+		return false;
+	if ((direct_init
+		 || (follow->capture_flags & RESOURCE_X_TARGET_INSTALL_CAPTURE_DIRECT_INIT) != 0)
+		&& !preuse_retry_seen)
+		return false;
+	now_us = gcs_block_pcm_x_monotonic_us();
+	if (now_us == 0 || now_us == UINT64_MAX || now_us >= absolute_deadline_us)
+		return false;
+	if (!cluster_semantic_activation_recheck(admission))
+		return false;
+	memset(&current_gate, 0, sizeof(current_gate));
+	session_check = gcs_block_resource_x_gate_session_snapshot_result(
+		resource, &current_gate, &current_master_node, &current_master_session);
+	if (session_check != PCM_X_SESSION_AUTH_OK || memcmp(&current_gate, gate, sizeof(*gate)) != 0
+		|| current_master_node != master_node || current_master_session != master_session)
+		return false;
+	if (!gcs_block_pcm_x_resource_x_peer_ready_exact(master_node, &current_peer_conn)
+		|| current_peer_conn != requester_sender_connection_generation
+		|| current_peer_conn != master_ingress_connection_generation)
+		return false;
+	return true;
+}
+
 static ResourceXApplyResult
 gcs_block_resource_x_target_acquire_internal_trace_impl(
 	BufferDesc *buf, const BufferTag *expected_resource, uint64 r4_record_generation,
@@ -19817,7 +19789,6 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(
 	uint64 master_session = 0;
 	uint64 rebound_master_session = 0;
 	uint64 terminal_master_session = 0;
-	uint64 pending_terminal_resample_mismatch = RESOURCE_X_PENDING_TERMINAL_MISMATCH_NONE;
 	uint64 now_us = 0;
 	uint64 remaining_us;
 	uint64 retry_slice_us = 0;
@@ -20159,6 +20130,10 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(
 															 caller_witness->reobserve_reason);
 					memset(&target_install_follow, 0, sizeof(target_install_follow));
 					target_install_preuse_retry_seen = false;
+					diagnostic_follow_attempt = 0;
+					diagnostic_follow_generation = 0;
+					diagnostic_follow_token = 0;
+					target_install_follow_state = RESOURCE_X_TARGET_INSTALL_INVALID;
 					continue;
 				}
 				if (result != RESOURCE_X_APPLY_APPLIED) {
@@ -20256,6 +20231,10 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(
 																 PCM_RX_WAIT_OBSERVATION);
 						memset(&target_install_follow, 0, sizeof(target_install_follow));
 						target_install_preuse_retry_seen = false;
+						diagnostic_follow_attempt = 0;
+						diagnostic_follow_generation = 0;
+						diagnostic_follow_token = 0;
+						target_install_follow_state = RESOURCE_X_TARGET_INSTALL_INVALID;
 						continue;
 					}
 					if (target_install_follow_state == RESOURCE_X_TARGET_INSTALL_TERMINAL) {
@@ -20281,17 +20260,37 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(
 						if (wait_result == RESOURCE_X_APPLY_DUPLICATE) {
 							memset(&target_install_follow, 0, sizeof(target_install_follow));
 							target_install_preuse_retry_seen = false;
+							diagnostic_follow_attempt = 0;
+							diagnostic_follow_generation = 0;
+							diagnostic_follow_token = 0;
+							target_install_follow_state = RESOURCE_X_TARGET_INSTALL_INVALID;
 							continue;
 						}
 						if (wait_result == RESOURCE_X_APPLY_APPLIED) {
 							memset(&target_install_follow, 0, sizeof(target_install_follow));
 							target_install_preuse_retry_seen = false;
+							diagnostic_follow_attempt = 0;
+							diagnostic_follow_generation = 0;
+							diagnostic_follow_token = 0;
+							target_install_follow_state = RESOURCE_X_TARGET_INSTALL_INVALID;
 							continue;
 						}
 						if (wait_result == RESOURCE_X_APPLY_STALE
-							&& target_install_preuse_retry_seen) {
+							&& gcs_block_resource_x_target_install_follow_stale_reobserve_ok(
+								&resource, &admission, &gate, master_node, master_session,
+								requester_sender_connection_generation,
+								master_ingress_connection_generation, direct_init,
+								target_install_preuse_retry_seen, &target_install_follow,
+								absolute_deadline_us)) {
+							gcs_block_resource_x_requester_wait_note(&wait_diagnostic,
+																	 PCM_RX_WAIT_OBSERVATION);
 							memset(&target_install_follow, 0, sizeof(target_install_follow));
 							target_install_preuse_retry_seen = false;
+							diagnostic_follow_attempt = 0;
+							diagnostic_follow_generation = 0;
+							diagnostic_follow_token = 0;
+							target_install_follow_state = RESOURCE_X_TARGET_INSTALL_INVALID;
+							gcs_block_resource_x_observation_pause();
 							continue;
 						}
 						result = wait_result;
@@ -20316,21 +20315,49 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(
 							|| wait_result == RESOURCE_X_APPLY_DUPLICATE) {
 							memset(&target_install_follow, 0, sizeof(target_install_follow));
 							target_install_preuse_retry_seen = false;
+							diagnostic_follow_attempt = 0;
+							diagnostic_follow_generation = 0;
+							diagnostic_follow_token = 0;
+							target_install_follow_state = RESOURCE_X_TARGET_INSTALL_INVALID;
 							continue;
 						}
 						if (wait_result == RESOURCE_X_APPLY_STALE
-							&& target_install_preuse_retry_seen) {
+							&& gcs_block_resource_x_target_install_follow_stale_reobserve_ok(
+								&resource, &admission, &gate, master_node, master_session,
+								requester_sender_connection_generation,
+								master_ingress_connection_generation, direct_init,
+								target_install_preuse_retry_seen, &target_install_follow,
+								absolute_deadline_us)) {
+							gcs_block_resource_x_requester_wait_note(&wait_diagnostic,
+																	 PCM_RX_WAIT_OBSERVATION);
 							memset(&target_install_follow, 0, sizeof(target_install_follow));
 							target_install_preuse_retry_seen = false;
+							diagnostic_follow_attempt = 0;
+							diagnostic_follow_generation = 0;
+							diagnostic_follow_token = 0;
+							target_install_follow_state = RESOURCE_X_TARGET_INSTALL_INVALID;
+							gcs_block_resource_x_observation_pause();
 							continue;
 						}
 						result = wait_result;
 						break;
 					}
 					if (target_install_follow_state == RESOURCE_X_TARGET_INSTALL_STALE
-						&& target_install_preuse_retry_seen) {
+						&& gcs_block_resource_x_target_install_follow_stale_reobserve_ok(
+							&resource, &admission, &gate, master_node, master_session,
+							requester_sender_connection_generation,
+							master_ingress_connection_generation, direct_init,
+							target_install_preuse_retry_seen, &target_install_follow,
+							absolute_deadline_us)) {
+						gcs_block_resource_x_requester_wait_note(&wait_diagnostic,
+																 PCM_RX_WAIT_OBSERVATION);
 						memset(&target_install_follow, 0, sizeof(target_install_follow));
 						target_install_preuse_retry_seen = false;
+						diagnostic_follow_attempt = 0;
+						diagnostic_follow_generation = 0;
+						diagnostic_follow_token = 0;
+						target_install_follow_state = RESOURCE_X_TARGET_INSTALL_INVALID;
+						gcs_block_resource_x_observation_pause();
 						continue;
 					}
 					result = target_install_follow_state == RESOURCE_X_TARGET_INSTALL_STALE
@@ -20795,16 +20822,37 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(
 							result = target_install_observation_result;
 							break;
 						}
-						if (target_install_follow_state == RESOURCE_X_TARGET_INSTALL_RESAMPLE)
+						if (target_install_follow_state == RESOURCE_X_TARGET_INSTALL_RESAMPLE) {
+							gcs_block_resource_x_requester_wait_note(&wait_diagnostic,
+																	 PCM_RX_WAIT_OBSERVATION);
+							memset(&target_install_follow, 0, sizeof(target_install_follow));
+							target_install_preuse_retry_seen = false;
+							diagnostic_follow_attempt = 0;
+							diagnostic_follow_generation = 0;
+							diagnostic_follow_token = 0;
+							target_install_follow_state = RESOURCE_X_TARGET_INSTALL_INVALID;
 							continue;
+						}
 						if (target_install_follow_state == RESOURCE_X_TARGET_INSTALL_PREUSE_RETRY) {
 							target_install_preuse_retry_seen = true;
 							continue;
 						}
 						if (target_install_follow_state == RESOURCE_X_TARGET_INSTALL_STALE
-							&& target_install_preuse_retry_seen) {
+							&& gcs_block_resource_x_target_install_follow_stale_reobserve_ok(
+								&resource, &admission, &gate, master_node, master_session,
+								requester_sender_connection_generation,
+								master_ingress_connection_generation, direct_init,
+								target_install_preuse_retry_seen, &target_install_follow,
+								absolute_deadline_us)) {
+							gcs_block_resource_x_requester_wait_note(&wait_diagnostic,
+																	 PCM_RX_WAIT_OBSERVATION);
 							memset(&target_install_follow, 0, sizeof(target_install_follow));
 							target_install_preuse_retry_seen = false;
+							diagnostic_follow_attempt = 0;
+							diagnostic_follow_generation = 0;
+							diagnostic_follow_token = 0;
+							target_install_follow_state = RESOURCE_X_TARGET_INSTALL_INVALID;
+							gcs_block_resource_x_observation_pause();
 							continue;
 						}
 						if (target_install_follow_state != RESOURCE_X_TARGET_INSTALL_TERMINAL) {
@@ -20849,6 +20897,10 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(
 					}
 					memset(&target_install_follow, 0, sizeof(target_install_follow));
 					target_install_preuse_retry_seen = false;
+					diagnostic_follow_attempt = 0;
+					diagnostic_follow_generation = 0;
+					diagnostic_follow_token = 0;
+					target_install_follow_state = RESOURCE_X_TARGET_INSTALL_INVALID;
 					*ref_out = terminal_ref;
 					/* All success paths, including coherent install-follow and
 					 * cached-X/direct-init resampling, converge here.  A background
@@ -20878,6 +20930,10 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(
 															 caller_witness->reobserve_reason);
 					memset(&target_install_follow, 0, sizeof(target_install_follow));
 					target_install_preuse_retry_seen = false;
+					diagnostic_follow_attempt = 0;
+					diagnostic_follow_generation = 0;
+					diagnostic_follow_token = 0;
+					target_install_follow_state = RESOURCE_X_TARGET_INSTALL_INVALID;
 					continue;
 				}
 				if (action == RESOURCE_X_BOOTSTRAP_ROUND_WAIT_BUFFER_IO) {
@@ -21057,6 +21113,21 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(
 						= diagnostic_wait_failure == PCM_RX_WAIT_CALLER_DEADLINE_EXPIRED;
 					if (wait_result != RESOURCE_X_APPLY_APPLIED
 						&& wait_result != RESOURCE_X_APPLY_DUPLICATE) {
+						result = wait_result;
+						break;
+					}
+					CHECK_FOR_INTERRUPTS();
+					wait_result = gcs_block_resource_x_gate_session_recheck_result(
+						&resource, &gate, master_node, master_session);
+					if (!cluster_semantic_activation_recheck(&admission))
+						wait_result = RESOURCE_X_APPLY_STALE;
+					if (wait_result == RESOURCE_X_APPLY_BAD_STATE) {
+						gcs_block_resource_x_requester_wait_note(&wait_diagnostic,
+																 PCM_RX_WAIT_OBSERVATION);
+						gcs_block_resource_x_observation_pause();
+						continue;
+					}
+					if (wait_result != RESOURCE_X_APPLY_APPLIED) {
 						result = wait_result;
 						break;
 					}
@@ -21402,72 +21473,6 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(
 					= diagnostic_wait_failure == PCM_RX_WAIT_HEAD_NO_PROGRESS_EXPIRED;
 				if (wait_result != RESOURCE_X_APPLY_APPLIED
 					&& wait_result != RESOURCE_X_APPLY_DUPLICATE) {
-					/* The registered wait and BufferDesc use independent lock
-					 * domains.  A same-node T1 executor can publish terminal X
-					 * between the wait predicate and this return, making the old
-					 * wait identity STALE even though the exact requested install
-					 * completed.  Admit no generic STALE retry: independently
-					 * resample both domains and require the frozen pending(T) ->
-					 * terminal-X(T+1) proof before restarting the full driver. */
-					if (!direct_init && !join_only && wait_result == RESOURCE_X_APPLY_STALE
-						&& own.pcm_state == (uint8)PCM_STATE_N
-						&& own.flags == PCM_OWN_FLAG_GRANT_PENDING) {
-						diagnostic_stage = "wait-terminal-resample";
-						memset(&failure_live, 0, sizeof(failure_live));
-						own_result = cluster_bufmgr_pcm_own_snapshot(buf, &failure_live);
-						memset(&failure_round, 0, sizeof(failure_round));
-						failure_snapshot_result
-							= cluster_pcm_lock_resource_x_bootstrap_round_failure_snapshot_exact(
-								&assertion, master_node, gate.formation, master_session,
-								admission.record_generation, requester_sender_connection_generation,
-								master_ingress_connection_generation, retry_slice_us,
-								&failure_round);
-						pending_terminal_resample_mismatch
-							= own_result == CLUSTER_PCM_OWN_OK
-								  ? cluster_gcs_resource_x_pending_terminal_resample_mismatch(
-										&own, &failure_live, failure_snapshot_result,
-										&failure_round)
-								  : RESOURCE_X_PENDING_TERMINAL_MISMATCH_INPUT;
-						ereport(
-							LOG,
-							(errmsg_internal("Resource-X pending terminal resample diagnostic"),
-							 errdetail(
-								 "mismatch=0x%016llx live_result=%d round_result=%d "
-								 "before_state=%u before_flags=0x%x before_generation=%llu "
-								 "before_token=%llu before_writer=%llu before_resource_x=%llu "
-								 "live_state=%u live_flags=0x%x live_generation=%llu "
-								 "live_token=%llu live_writer=%llu live_resource_x=%llu "
-								 "round_terminal=%u round_phase=%u round_buffer_generation=%llu "
-								 "round_requester=%d round_formation=%llu round_acquisition=%llu "
-								 "round_base_authority=%llu round_authority=%llu round_r4=%llu "
-								 "round_session=%llu round_deadline=%llu round_retired=%llu "
-								 "round_progress=0x%x",
-								 (unsigned long long)pending_terminal_resample_mismatch,
-								 (int)own_result, (int)failure_snapshot_result,
-								 (unsigned)own.pcm_state, own.flags,
-								 (unsigned long long)own.generation,
-								 (unsigned long long)own.reservation_token,
-								 (unsigned long long)own.writer_activation_token,
-								 (unsigned long long)own.resource_x_activation_generation,
-								 (unsigned)failure_live.pcm_state, failure_live.flags,
-								 (unsigned long long)failure_live.generation,
-								 (unsigned long long)failure_live.reservation_token,
-								 (unsigned long long)failure_live.writer_activation_token,
-								 (unsigned long long)failure_live.resource_x_activation_generation,
-								 (unsigned)failure_round.terminal,
-								 (unsigned)failure_round.round_phase,
-								 (unsigned long long)failure_round.buffer_ownership_generation,
-								 failure_round.ref.assertion.requester_node,
-								 (unsigned long long)failure_round.ref.formation,
-								 (unsigned long long)failure_round.ref.acquisition_generation,
-								 (unsigned long long)failure_round.base_authority_generation,
-								 (unsigned long long)failure_round.authority_generation,
-								 (unsigned long long)failure_round.r4_record_generation,
-								 (unsigned long long)failure_round.master_session_incarnation,
-								 (unsigned long long)failure_round.absolute_deadline_us,
-								 (unsigned long long)failure_round.retired_acquisition_generation,
-								 failure_round.progress_flags)));
-					}
 					result = wait_result;
 					break;
 				}
@@ -25389,10 +25394,11 @@ cluster_gcs_block_lmon_handle_direct_land_completion(int32 peer_node, uint64 wr_
 	int slot_idx;
 	ClusterGcsBlockBackendBlock *blk;
 	ClusterGcsBlockOutstandingSlot *slot;
-	const ClusterICEnvelope *env;
-	const GcsBlockReplyHeader *hdr;
+	ClusterICEnvelope env_copy;
+	GcsBlockReplyHeader hdr_copy;
 	void *page;
-	uint32 env_crc;
+	ClusterICEnvelopeVerifyResult env_rc;
+	bool env_crc_failed = false;
 	GcsBlockReplyStatus status;
 	bool success_status;
 	bool identity_ok;
@@ -25422,30 +25428,34 @@ cluster_gcs_block_lmon_handle_direct_land_completion(int32 peer_node, uint64 wr_
 		return;
 	}
 
-	env = (const ClusterICEnvelope *)sidecar;
-	hdr = (const GcsBlockReplyHeader *)((const char *)sidecar + PGRAC_IC_ENVELOPE_BYTES);
+	/* Sidecar entries have 84-byte stride (4-byte aligned); copy out before
+	 * reading native 64-bit fields (L34 alignment discipline). */
+	memcpy(&env_copy, sidecar, sizeof(env_copy));
+	memcpy(&hdr_copy, (const char *)sidecar + PGRAC_IC_ENVELOPE_BYTES, sizeof(hdr_copy));
 	page = slot->direct_target_addr;
-	if (page == NULL || env->magic != PGRAC_IC_ENVELOPE_MAGIC
-		|| env->version != PGRAC_IC_ENVELOPE_VERSION_V1
-		|| env->msg_type != PGRAC_IC_MSG_GCS_BLOCK_REPLY || (int32)env->source_node_id != peer_node
-		|| env->dest_node_id != (uint32)cluster_node_id
-		|| env->payload_length != GCS_BLOCK_REPLY_PAYLOAD_TOTAL_SIZE) {
+	if (page == NULL || env_copy.msg_type != PGRAC_IC_MSG_GCS_BLOCK_REPLY
+		|| env_copy.dest_node_id != (uint32)cluster_node_id) {
 		gcs_block_direct_fail_slot(blk, slot, GCS_BLOCK_DIRECT_ABORT_BAD_SIDECAR, false, NULL);
 		return;
 	}
-	env_crc = gcs_block_direct_envelope_crc(env, hdr, page);
-	if (env->payload_crc32c != env_crc) {
-		gcs_block_direct_fail_slot(blk, slot, GCS_BLOCK_DIRECT_ABORT_BAD_CHECKSUM, false, NULL);
+	env_rc = cluster_ic_envelope_verify_two_part(&env_copy, &hdr_copy, (uint32)sizeof(hdr_copy),
+												 page, GCS_BLOCK_DATA_SIZE, (uint32)cluster_node_id,
+												 peer_node, &env_crc_failed);
+	if (env_rc != CLUSTER_IC_ENVELOPE_OK) {
+		gcs_block_direct_fail_slot(blk, slot,
+								   env_crc_failed ? GCS_BLOCK_DIRECT_ABORT_BAD_CHECKSUM
+												  : GCS_BLOCK_DIRECT_ABORT_BAD_SIDECAR,
+								   false, NULL);
 		return;
 	}
 
-	status = (GcsBlockReplyStatus)hdr->status;
+	status = (GcsBlockReplyStatus)hdr_copy.status;
 	success_status = GcsBlockReplyStatusAllowsDirectLandInstall(status);
-	fwd_master = GcsBlockReplyHeaderGetForwardingMasterNode(hdr);
-	identity_ok = hdr->request_id == slot->request_id
-				  && hdr->requester_backend_id == backend_idx + 1
-				  && hdr->transition_id == slot->transition_id && hdr->epoch >= slot->request_epoch
-				  && hdr->sender_node == peer_node;
+	fwd_master = GcsBlockReplyHeaderGetForwardingMasterNode(&hdr_copy);
+	identity_ok = hdr_copy.request_id == slot->request_id
+				  && hdr_copy.requester_backend_id == backend_idx + 1
+				  && hdr_copy.transition_id == slot->transition_id
+				  && hdr_copy.epoch >= slot->request_epoch && hdr_copy.sender_node == peer_node;
 	if (identity_ok) {
 		if (fwd_master == GCS_BLOCK_REPLY_NO_FORWARDING_MASTER)
 			identity_ok = GcsBlockReplyStatusAllowsDirectLandNoForwardIdentity(status);
@@ -25457,19 +25467,28 @@ cluster_gcs_block_lmon_handle_direct_land_completion(int32 peer_node, uint64 wr_
 							  || status == GCS_BLOCK_REPLY_DENIED_LOST_WRITE);
 	}
 	if (cluster_shared_config
-		&& (!cluster_pcm_legacy_transition_allowed(true, (PcmLockTransition)hdr->transition_id)
+		&& (!cluster_pcm_legacy_transition_allowed(true, (PcmLockTransition)hdr_copy.transition_id)
 			|| status == GCS_BLOCK_REPLY_X_GRANTED_FROM_HOLDER))
 		identity_ok = false;
 	if (!identity_ok) {
 		gcs_block_direct_fail_slot(blk, slot, GCS_BLOCK_DIRECT_ABORT_BAD_IDENTITY, false, NULL);
 		return;
 	}
-	if (hdr->checksum != gcs_block_compute_checksum((const char *)page)) {
+	if (hdr_copy.checksum != gcs_block_compute_checksum((const char *)page)) {
 		gcs_block_direct_fail_slot(blk, slot, GCS_BLOCK_DIRECT_ABORT_BAD_CHECKSUM, false, NULL);
 		return;
 	}
+
+	/*
+	 * All envelope (Steps 1-7), reply identity, and landed-page checksum
+	 * checks have passed.  Observe the authenticated sender Lamport clock
+	 * BEFORE either authoritative-denial wakeup or buffer publish /
+	 * INSTALLED wakeup (all-atomic, 0 LWLocks).
+	 */
+	(void)cluster_ic_envelope_observe_scn(&env_copy, peer_node);
+
 	if (!success_status) {
-		gcs_block_direct_fail_slot(blk, slot, GCS_BLOCK_DIRECT_ABORT_BAD_STATUS, true, hdr);
+		gcs_block_direct_fail_slot(blk, slot, GCS_BLOCK_DIRECT_ABORT_BAD_STATUS, true, &hdr_copy);
 		return;
 	}
 
@@ -25483,14 +25502,14 @@ cluster_gcs_block_lmon_handle_direct_land_completion(int32 peer_node, uint64 wr_
 	}
 
 	cluster_bufmgr_finish_direct_land_target_for_gcs(slot->direct_target_buf, true,
-													 (XLogRecPtr)hdr->page_lsn);
+													 (XLogRecPtr)hdr_copy.page_lsn);
 	slot->direct_target_prepared = false;
 	slot->direct_target_buf = NULL;
 	slot->direct_target_addr = NULL;
 	slot->direct_target_lkey = 0;
 	slot->direct_target_kind = GCS_BLOCK_DIRECT_TARGET_NONE;
 	slot->direct_state = GCS_BLOCK_DIRECT_INSTALLED;
-	slot->reply_header = *hdr;
+	slot->reply_header = hdr_copy;
 	memset(slot->reply_block_data, 0, sizeof(slot->reply_block_data));
 	slot->reply_sf_dep_valid = false;
 	slot->reply_sf_flags = 0;

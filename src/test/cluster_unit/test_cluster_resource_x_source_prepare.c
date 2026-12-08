@@ -1,23 +1,4 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_resource_x_source_prepare.c
- *	  Test directed holder preparation.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_resource_x_source_prepare.c
- *
- * NOTES
- *	  Directed holder prepare outcomes with the real PCM, wire and WAL
- *	  owners.
- *
- *-------------------------------------------------------------------------
- */
+/* Directed holder prepare outcomes with the real PCM, wire and WAL owners. */
 #include "test_cluster_source_coverage_replace.inc"
 
 typedef struct PrepareGuard {

@@ -1400,6 +1400,87 @@ UT_TEST(test_t55_unproven_horizon_retains_until_finite_sample)
 	UT_ASSERT_EQ((int)cluster_tt_slot_get_wrap(NODE0_SEG, first), 1);
 }
 
+UT_TEST(test_recycle_bound_for_xid_scoped_to_clean_startup_cycle)
+{
+	int fault;
+
+	/* Before confirmation (state 0 / 1 / 4), volatile recycle bound stays refused. */
+	reset_allocator();
+	cluster_tt_slot_note_gated_recycle_horizon((SCN)120);
+	UT_ASSERT_EQ(cluster_tt_slot_recycle_bound_for_xid(1500), InvalidScn);
+	cluster_tt_slot_capture_startup_checkpoint((SCN)100, FullTransactionIdFromU64(1000));
+	UT_ASSERT_EQ(cluster_tt_slot_recycle_bound_for_xid(1500), InvalidScn);
+
+	/* Clean shutdown restart with valid own checkpoint SCN (state 2). */
+	cluster_tt_slot_confirm_clean_start(true, 0);
+	UT_ASSERT_EQ(cluster_tt_slot_recycle_bound_for_xid(500), InvalidScn);
+	UT_ASSERT_EQ(cluster_tt_slot_recycle_bound_for_xid(999), InvalidScn);
+	UT_ASSERT_EQ(cluster_tt_slot_recycle_bound_for_xid(1000), (SCN)120);
+	UT_ASSERT_EQ(cluster_tt_slot_recycle_bound_for_xid(1500), (SCN)120);
+	UT_ASSERT_EQ(cluster_tt_slot_recycle_bound_for_xid(FrozenTransactionId), InvalidScn);
+	/* Later refusal permanently disables the bound; re-confirm cannot rearm. */
+	cluster_tt_slot_confirm_clean_start(false, 0);
+	cluster_tt_slot_confirm_clean_start(true, 0);
+	UT_ASSERT_EQ(cluster_tt_slot_recycle_bound_for_xid(1500), InvalidScn);
+
+	/* Fresh initdb / foreign-SCN clean boot (state 4 -> 5): never grants
+	 * startup_committed_bound, while scoping H=120 to xids >= cutoff. */
+	for (fault = 0; fault < 2; fault++) {
+		reset_allocator();
+		cluster_tt_slot_capture_startup_checkpoint(fault == 0 ? InvalidScn : scn_encode(1, 100),
+												   FullTransactionIdFromU64(1000));
+		cluster_tt_slot_note_gated_recycle_horizon((SCN)120);
+		UT_ASSERT_EQ(cluster_tt_slot_recycle_bound_for_xid(1500), InvalidScn);
+		cluster_tt_slot_confirm_clean_start(true, 0);
+		UT_ASSERT_EQ(cluster_tt_slot_startup_committed_bound(500), InvalidScn);
+		UT_ASSERT_EQ(cluster_tt_slot_recycle_bound_for_xid(500), InvalidScn);
+		UT_ASSERT_EQ(cluster_tt_slot_recycle_bound_for_xid(999), InvalidScn);
+		UT_ASSERT_EQ(cluster_tt_slot_recycle_bound_for_xid(1000), (SCN)120);
+		UT_ASSERT_EQ(cluster_tt_slot_recycle_bound_for_xid(1500), (SCN)120);
+		/* Idempotent clean re-confirm preserves state 5; refusal revokes it. */
+		cluster_tt_slot_confirm_clean_start(true, 0);
+		UT_ASSERT_EQ(cluster_tt_slot_recycle_bound_for_xid(1000), (SCN)120);
+		cluster_tt_slot_confirm_clean_start(true, 1);
+		cluster_tt_slot_confirm_clean_start(true, 0);
+		UT_ASSERT_EQ(cluster_tt_slot_recycle_bound_for_xid(1000), InvalidScn);
+	}
+
+	/* Crash start, prepared > 0, prepared < 0, non-zero epoch, invalid xid,
+	 * missing capture, and double capture all stay permanently fail-closed. */
+	for (fault = 0; fault < 7; fault++) {
+		reset_allocator();
+		if (fault == 0) {
+			/* Crash start: no shutdown capture, clean=false. */
+			cluster_tt_slot_confirm_clean_start(false, 0);
+		} else if (fault == 1) {
+			cluster_tt_slot_capture_startup_checkpoint((SCN)100, FullTransactionIdFromU64(1000));
+			cluster_tt_slot_confirm_clean_start(true, 1);
+			cluster_tt_slot_confirm_clean_start(true, 0);
+		} else if (fault == 2) {
+			cluster_tt_slot_capture_startup_checkpoint((SCN)100, FullTransactionIdFromU64(1000));
+			cluster_tt_slot_confirm_clean_start(true, -1);
+		} else if (fault == 3) {
+			cluster_tt_slot_capture_startup_checkpoint(
+				(SCN)100, FullTransactionIdFromU64(UINT64_C(0x1000003e8)));
+			cluster_tt_slot_confirm_clean_start(true, 0);
+		} else if (fault == 4) {
+			cluster_tt_slot_capture_startup_checkpoint(
+				(SCN)100, FullTransactionIdFromU64(FrozenTransactionId));
+			cluster_tt_slot_confirm_clean_start(true, 0);
+		} else if (fault == 5) {
+			cluster_tt_slot_confirm_clean_start(true, 0);
+		} else {
+			cluster_tt_slot_capture_startup_checkpoint((SCN)100, FullTransactionIdFromU64(1000));
+			cluster_tt_slot_capture_startup_checkpoint((SCN)101, FullTransactionIdFromU64(1000));
+			cluster_tt_slot_confirm_clean_start(true, 0);
+		}
+		cluster_tt_slot_note_gated_recycle_horizon((SCN)120);
+		UT_ASSERT_EQ(cluster_tt_slot_recycle_bound_for_xid(500), InvalidScn);
+		UT_ASSERT_EQ(cluster_tt_slot_recycle_bound_for_xid(1500), InvalidScn);
+	}
+	reset_allocator();
+}
+
 UT_TEST(test_clean_checkpoint_bound_is_separate_immutable_and_pre_start_only)
 {
 	int fault;
@@ -1575,7 +1656,8 @@ UT_TEST(test_stop_tt_last_invalid_is_not_hidden_by_first_active)
 int
 main(void)
 {
-	UT_PLAN(62);
+	UT_PLAN(63);
+	UT_RUN(test_recycle_bound_for_xid_scoped_to_clean_startup_cycle);
 	cluster_tt_slot_shmem_init(); /* one-time init for tests that
 										   don't call reset_allocator */
 

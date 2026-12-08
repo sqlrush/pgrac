@@ -146,5 +146,112 @@ class Identity(unittest.TestCase):
                         conns[n].close.assert_awaited_once_with()
                     self.assertEqual(files(), before)
 
+
+def ctrc_connection(snapshots, encoding='UTF8'):
+    """Mock a control connection returning sequential CTRC state snapshots."""
+    pending = list(snapshots)
+
+    async def execute(sql, *args, **kwargs):
+        if sql == 'SELECT 1':
+            return SimpleNamespace(fetchall=AsyncMock(return_value=[(1,)]))
+        if sql != driver.CTRC_SQL:
+            raise AssertionError(f'unexpected SQL: {sql}')
+        snap = pending.pop(0) if len(pending) > 1 else pending[0]
+        rows = [
+            (k.encode('ascii') if encoding == 'SQL_ASCII' else k,
+             str(v).encode('ascii') if encoding == 'SQL_ASCII' else v)
+            for k, v in snap.items()
+        ]
+        return SimpleNamespace(fetchall=AsyncMock(return_value=rows))
+
+    return SimpleNamespace(execute=AsyncMock(side_effect=execute))
+
+
+def zero_ctrc(**override):
+    state = {k: 0 for k in driver.CTRC_REQUIRED_KEYS}
+    state.update(override)
+    return state
+
+
+class CtrcSettle(unittest.TestCase):
+    def test_settle_drains_active_receipts_and_requires_two_quiet_reads(self):
+        conns = [
+            ctrc_connection([zero_ctrc(receipt_applied=2), zero_ctrc(), zero_ctrc()],
+                            encoding='SQL_ASCII' if n == 0 else 'UTF8')
+            for n in range(4)
+        ]
+        receipt = asyncio.run(driver.settle_ctrc(conns, timeout_seconds=5.0,
+                                                 poll_seconds=0.0, stable_seconds=0.0))
+        self.assertEqual(receipt['attempts'], 3)
+        self.assertEqual(receipt['nodes'], [zero_ctrc()] * 4)
+        for conn in conns:
+            sqls = [call.args[0] for call in conn.execute.await_args_list]
+            self.assertEqual(sqls, [driver.CTRC_SQL, 'SELECT 1', driver.CTRC_SQL, driver.CTRC_SQL])
+
+    def test_settle_fails_closed_on_blocked_counter(self):
+        conns = [
+            ctrc_connection([zero_ctrc(receipt_blocked=1 if n == 2 else 0)])
+            for n in range(4)
+        ]
+        with self.assertRaisesRegex(driver.EvidenceError, 'CTRC cleaner blocked on node 2'):
+            asyncio.run(driver.settle_ctrc(conns, timeout_seconds=5.0,
+                                           poll_seconds=0.0, stable_seconds=0.0))
+
+    def test_settle_fails_closed_on_missing_ctrc_keys(self):
+        incomplete = zero_ctrc()
+        del incomplete['receipt_applied']
+        conns = [
+            ctrc_connection([incomplete if n == 1 else zero_ctrc()])
+            for n in range(4)
+        ]
+        with self.assertRaisesRegex(driver.EvidenceError, 'incomplete CTRC state on node 1'):
+            asyncio.run(driver.settle_ctrc(conns, timeout_seconds=5.0,
+                                           poll_seconds=0.0, stable_seconds=0.0))
+
+    def test_settle_fails_closed_on_timeout(self):
+        conns = [ctrc_connection([zero_ctrc(origin_sealing=1)]) for _ in range(4)]
+        with self.assertRaisesRegex(driver.EvidenceError, 'CTRC cleaner did not settle'):
+            asyncio.run(driver.settle_ctrc(conns, timeout_seconds=0.0,
+                                           poll_seconds=0.0, stable_seconds=0.0))
+
+    def test_settle_resets_quiet_streak_if_activity_reappears(self):
+        conns = [
+            ctrc_connection([
+                zero_ctrc(),
+                zero_ctrc(participant_draining=1 if n == 3 else 0),
+                zero_ctrc(),
+                zero_ctrc(),
+            ])
+            for n in range(4)
+        ]
+        receipt = asyncio.run(driver.settle_ctrc(conns, timeout_seconds=5.0,
+                                                 poll_seconds=0.0, stable_seconds=0.0))
+        self.assertEqual(receipt['attempts'], 4)
+
+    def test_phase_marks_scenario_fail_when_ctrc_settle_fails(self):
+        scenario = ('heap', 'pingpong.micro_heap', 0, 0)
+        tag = (1663, 5, 16393, 0, 0)
+        conns = [
+            ctrc_connection([zero_ctrc(receipt_blocked=1 if n == 2 else 0)])
+            for n in range(4)
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / 'heap'
+            with patch.object(driver, 'tag_for', new=AsyncMock(return_value=tag)), \
+                    patch.object(driver, 'pi_samples', side_effect=AssertionError('pi_samples')), \
+                    patch.object(driver, 'collect_segment', side_effect=AssertionError('collect')):
+                report = asyncio.run(driver.phase(
+                    scenario, folder, conns, {}, [], {}, 1, RuntimeError))
+            persisted = json.loads((folder / 'result.json').read_text())
+        self.assertEqual(report['status'], 'FAIL')
+        self.assertEqual(persisted['status'], 'FAIL')
+        self.assertEqual(report['tag'], tag)
+        self.assertEqual(persisted['tag'], list(tag))
+        self.assertEqual(persisted['evidence_error'], report['evidence_error'])
+        self.assertIn('CTRC cleaner blocked on node 2', report['evidence_error'])
+        self.assertNotIn('ctrc_settle', report)
+        self.assertNotIn('ctrc_settle', persisted)
+
+
 if __name__ == '__main__':
     unittest.main()

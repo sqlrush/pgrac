@@ -1,23 +1,4 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_content_trace.c
- *	  Verify content trace publication and retrieval.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_content_trace.c
- *
- * NOTES
- *	  Actual diagnostic publisher/reader; fixture supplies only backend
- *	  state.
- *
- *-------------------------------------------------------------------------
- */
+/* Actual diagnostic publisher/reader; fixture supplies only backend state. */
 #define USE_PGRAC_CLUSTER 1
 #include "postgres.h"
 #include "cluster/cluster_content_trace.h"

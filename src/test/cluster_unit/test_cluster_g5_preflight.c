@@ -1,24 +1,5 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_g5_preflight.c
- *	  Test requester preflight under changes in peer state.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_g5_preflight.c
- *
- * NOTES
- *	  Run the real target loop with deterministic authenticated-peer
- *	  publications and a monotonic clock. The setup and cached directory
- *	  are production bodies.
- *
- *-------------------------------------------------------------------------
- */
+/* Run the real target loop with deterministic authenticated-peer publications
+ * and a monotonic clock. The setup and cached directory are production bodies. */
 #define SUCCESSOR_CELLS_FIXTURE
 #include "test_cluster_native_local_master.c"
 #undef SUCCESSOR_CELLS_FIXTURE

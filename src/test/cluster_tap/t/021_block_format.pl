@@ -56,7 +56,7 @@ my $has_visibility_inject =
 # and +1 for the unconditional "pgrac cluster cr admit stats" region (spec-5.52 D9;
 # and +1 for the unconditional "pgrac cluster cr relgen" region (spec-5.56 D4;
 # full enumerated region list + count lives in t/020).
-  my $expected_region_count = $has_visibility_inject ? '89' : '88'; # full cumulative registry authority lives in t/020
+  my $expected_region_count = $has_visibility_inject ? '91' : '90'; # full cumulative registry authority lives in t/020
 
 
 # ----------
@@ -134,15 +134,15 @@ SKIP: {
 	});
 
 	# L6: heap PageInit (1.4) -> heap PageInitHeapPage (1.5 PIVOT A).
-	# Stage 1.5 reserves 384B ITL array in PG special area at page tail,
+	# Heap pages reserve CLUSTER_ITL_SPECIAL_SIZE (400B) in PG special area,
 	# so pd_lower = 32 + 4 (first ItemId) = 36 (not 420 like pre-PIVOT).
-	# pagesize = 8192; layout version = 5; pd_special = 7800.
+	# pagesize = 8192; layout version = 5; pd_special = 7792.
 	is($node->safe_psql(
 			'postgres', q{
 		SELECT lower::text || ',' || pagesize::text || ',' || version::text || ',' || special::text
 		  FROM page_header(get_raw_page('t1', 0))}),
-	   '36,8192,5,7800',
-	   'L6 heap page first INSERT (PIVOT A): lower=36, pagesize=8192, version=5, special=7800 (ITL in special area)');
+	   '36,8192,5,7792',
+	   'L6 heap page first INSERT (PIVOT A): lower=36, pagesize=8192, version=5, special=7792 (ITL in special area)');
 
 	# L7: btree index PageInit -- root page version = 5.
 	$node->safe_psql('postgres', q{
@@ -188,8 +188,8 @@ is($node->safe_psql(
 is($node->safe_psql(
 		'postgres',
 		'SELECT count(*) FROM pg_stat_cluster_injections'),
-   '187',
-   'L11 pg_stat_cluster_injections is 187 (full breakdown in t/015)');
+   '195',
+   'L11 pg_stat_cluster_injections is 195 (full breakdown in t/015)');
 
 
 # ----------

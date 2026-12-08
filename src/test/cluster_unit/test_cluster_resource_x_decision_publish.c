@@ -1,26 +1,11 @@
 /*-------------------------------------------------------------------------
- *
  * test_cluster_resource_x_decision_publish.c
- *	  Test publication of the master's acquisition decision.
+ *    Real master publication and original transport/cancellation owners.
  *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_resource_x_decision_publish.c
- *
- * NOTES
- *	  Real master publication and original transport/cancellation owners.
- *
- *	  Admission, plans, codec, shared containers, staging and callbacks
- *	  are real. The inherited environment providers remain explicit.
- *	  Multi-holder metadata injections test policy/identity boundaries,
- *	  not remote grant authentication. Conditional holder/native consumers
- *	  are not qualified by these tests.
- *
+ * Admission, plans, codec, shared containers, staging and callbacks are real.
+ * The inherited environment providers remain explicit. Multi-holder metadata
+ * injections test policy/identity boundaries, not remote grant authentication.
+ * Conditional holder/native consumers are not qualified by these tests.
  *-------------------------------------------------------------------------
  */
 #define cluster_test_pcm_clock_gettime cluster_publish_fixture_clock_gettime

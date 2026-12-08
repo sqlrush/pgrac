@@ -120,6 +120,8 @@ is(raise_and_get_sqlstate('cluster_ic_rdma_fabric_error'), '58R16',
 	"cluster_ic_rdma_fabric_error -> 58R16");
 is(raise_and_get_sqlstate('cluster_external_fence_unavailable'), '58R17',
 	"cluster_external_fence_unavailable -> 58R17");
+is(raise_and_get_sqlstate('cluster_storage_contract_unverified'), '58R18',
+	"cluster_storage_contract_unverified -> 58R18");
 
 
 # ----------

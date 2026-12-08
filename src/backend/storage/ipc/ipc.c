@@ -20,6 +20,8 @@
  * PGRAC MODIFICATIONS
  * Modified by: SqlRush <sqlrush@gmail.com>
  * Restore initialization locking before postmaster exit callbacks.
+ * Increase MAX_ON_EXITS from 20 to 40 so cluster backends and auxiliary
+ * processes retain exit-callback headroom under nested cleanup guards.
  *
  *-------------------------------------------------------------------------
  */
@@ -79,7 +81,8 @@ static void proc_exit_prepare(int code);
  * ----------------------------------------------------------------
  */
 
-#define MAX_ON_EXITS 20
+/* PGRAC: cluster backends and auxiliary processes register more exit callbacks; raise capacity to preserve headroom */
+#define MAX_ON_EXITS 40
 
 struct ONEXIT
 {

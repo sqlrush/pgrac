@@ -100,7 +100,7 @@ class SourceContract(unittest.TestCase):
             source_contract.parse_policy_table('config_policies[] = {\n { "x", POLICY_NEW } };')
 
     def test_catalog_requirement_read_from_fixture(self):
-        self.assertEqual(CONTRACT["required_catalog_version"], 202609290)
+        self.assertEqual(CONTRACT["required_catalog_version"], 202612060)
         self.assertIsInstance(CONTRACT["catalog_version"], int)
 
 

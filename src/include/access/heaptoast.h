@@ -22,16 +22,12 @@
 #endif
 
 /*
- * PGRAC (stage 1.5 hardening, codex review 2026-05-02 P2 #3):
- *
- * Heap pages reserve CLUSTER_ITL_SPECIAL_SIZE (spec-3.10 §v0.5: 392B =
- * 384B slot array + 8B ITL page header) bytes of special space (PIVOT A:
- * ITL lives in PG special area at page tail).  All heap-only capacity
- * formulas must subtract this reserved area; index am pages have separate
+ * Heap pages reserve CLUSTER_ITL_SPECIAL_SIZE (400B = 384B slot array + 16B
+ * ClusterItlPageHeader) bytes of special space at page tail.  All heap-only
+ * capacity formulas subtract this reserved area; index am pages have separate
  * special areas and are not affected by this macro.
  *
- * Spec: spec-stage1-codex-fixes.md §1.2 Deliverable 2 + spec-1.5 §11
- *       + spec-3.10 §v0.5 (header grows special 384 -> 392)
+ * Spec: spec-stage1-codex-fixes.md, spec-1.5, spec-3.10
  */
 #ifdef USE_PGRAC_CLUSTER
 #define HeapPageSpecialSize CLUSTER_ITL_SPECIAL_SIZE
@@ -106,7 +102,15 @@
  */
 #define EXTERN_TUPLES_PER_PAGE	4	/* tweak only this */
 
+#ifdef USE_PGRAC_CLUSTER
+#define EXTERN_TUPLE_MAX_SIZE                                                                      \
+	MAXALIGN_DOWN(                                                                                 \
+		(BLCKSZ - MAXALIGN(SizeOfPageHeaderData + (EXTERN_TUPLES_PER_PAGE) * sizeof(ItemIdData))   \
+		 - CLUSTER_ITL_SPECIAL_SIZE_V1)                                                            \
+		/ (EXTERN_TUPLES_PER_PAGE))
+#else
 #define EXTERN_TUPLE_MAX_SIZE	MaximumBytesPerTuple(EXTERN_TUPLES_PER_PAGE)
+#endif
 
 #define TOAST_MAX_CHUNK_SIZE	\
 	(EXTERN_TUPLE_MAX_SIZE -							\
@@ -114,6 +118,11 @@
 	 sizeof(Oid) -										\
 	 sizeof(int32) -									\
 	 VARHDRSZ)
+
+#if defined(USE_PGRAC_CLUSTER) && BLCKSZ == 8192 && MAXIMUM_ALIGNOF == 8
+StaticAssertDecl(TOAST_MAX_CHUNK_SIZE == 1900,
+				 "TOAST_MAX_CHUNK_SIZE must stay 1900 across 392B->400B ITL special growth");
+#endif
 
 /* ----------
  * heap_toast_insert_or_update -

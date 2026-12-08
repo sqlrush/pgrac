@@ -12,6 +12,8 @@
  */
 #include "postgres.h"
 #include "cluster/cluster_config_members.h"
+#include "cluster/cluster_conf.h"
+#include "cluster/cluster_cssd.h"
 #include "cluster/cluster_guc.h"
 #include "cluster/cluster_ic.h"
 #include "cluster/cluster_ic_router.h"
@@ -282,6 +284,60 @@ cluster_config_members_mount_status(void)
 	if (memcmp(&common, &proof.common, sizeof(common)) != 0)
 		return CLUSTER_CONFIG_MOUNT_MISMATCH;
 	return proof.result;
+}
+
+int
+cluster_config_members_format_missing_peers(char *buf, size_t buflen, uint64 *admitted_mask_lo_out)
+{
+	ClusterR4MembershipSnapshot members;
+	bool has_members;
+	size_t used = 0;
+	int missing = 0;
+	int id;
+
+	has_members = cluster_reconfig_lmon_snapshot_r4_membership(&members);
+	if (admitted_mask_lo_out != NULL)
+		*admitted_mask_lo_out = has_members ? members.admitted_members_lo : 0;
+	if (buf == NULL || buflen == 0)
+		return 0;
+	buf[0] = '\0';
+
+	for (id = 0; id < CLUSTER_MAX_NODES; id++) {
+		ClusterCssdPeerState peer_state;
+		bool not_alive;
+		bool not_admitted;
+		int written;
+
+		if (id == cluster_node_id || cluster_conf_lookup_node(id) == NULL)
+			continue;
+		peer_state = cluster_cssd_get_peer_state(id);
+		not_alive = (peer_state != CLUSTER_CSSD_PEER_ALIVE);
+		not_admitted = (has_members
+						&& !in_set((const uint64[2]){ members.admitted_members_lo,
+													  members.admitted_members_hi },
+								   (unsigned)id));
+		if (!not_alive && !not_admitted)
+			continue;
+		missing++;
+		if (used + 1 >= buflen)
+			continue;
+		if (not_alive && not_admitted)
+			written
+				= snprintf(buf + used, buflen - used, "%snode%d(%s,not_admitted)",
+						   used > 0 ? "," : "", id, cluster_cssd_peer_state_to_string(peer_state));
+		else if (not_alive)
+			written = snprintf(buf + used, buflen - used, "%snode%d(%s)", used > 0 ? "," : "", id,
+							   cluster_cssd_peer_state_to_string(peer_state));
+		else
+			written = snprintf(buf + used, buflen - used, "%snode%d(not_admitted)",
+							   used > 0 ? "," : "", id);
+		if (written > 0)
+			used += (size_t)written < (buflen - used) ? (size_t)written : (buflen - used - 1);
+	}
+
+	if (missing == 0)
+		snprintf(buf, buflen, "none(awaiting_config_replies)");
+	return missing;
 }
 
 /* Static parent values cannot change online. This boot/member observation

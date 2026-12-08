@@ -1,3 +1,4 @@
+# PGRAC: cluster build integration
 #-------------------------------------------------------------------------
 #
 # Makefile--
@@ -7,11 +8,6 @@
 #    src/backend/storage/buffer/Makefile
 #
 #-------------------------------------------------------------------------
-
-# PGRAC MODIFICATIONS
-# Modified by: SqlRush <sqlrush@gmail.com>
-# Rebuild the buffer manager when trace, Resource-X or past-image
-# layouts change.
 
 subdir = src/backend/storage/buffer
 top_builddir = ../../../..

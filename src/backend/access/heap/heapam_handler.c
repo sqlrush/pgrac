@@ -504,8 +504,14 @@ heapam_tuple_satisfies_snapshot(Relation rel, TupleTableSlot *slot,
 		lp = PageGetItemId(page, off);
 		if (!ItemIdIsNormal(lp) || ItemIdGetLength(lp) != owned->t_len
 			|| ItemIdGetOffset(lp) < header->pd_upper
-			|| (uint32) ItemIdGetOffset(lp) + ItemIdGetLength(lp) > header->pd_special
-			|| memcmp(PageGetItem(page, lp), owned->t_data, owned->t_len) != 0)
+			|| (uint32)ItemIdGetOffset(lp) + ItemIdGetLength(lp) > header->pd_special
+			|| !cluster_heap_tuple_header_cleanout_equivalent(
+				page, owned->t_data, PageGetItem(page, lp), HEAP2_CLUSTER_CLEANED_MASK)
+			|| (owned->t_len > SizeofHeapTupleHeader
+				&& memcmp((const char *)PageGetItem(page, lp) + SizeofHeapTupleHeader,
+						  (const char *)owned->t_data + SizeofHeapTupleHeader,
+						  owned->t_len - SizeofHeapTupleHeader)
+					   != 0))
 			ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
 				errmsg("cluster materialized tuple changed before snapshot recheck")));
 		current = *owned;

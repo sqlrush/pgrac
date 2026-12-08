@@ -887,6 +887,8 @@ cluster_reconfig_formation_qvotec_publish_observed(const ClusterFormationCommitM
 extern void cluster_reconfig_formation_qvotec_clear_observed(void);
 extern void cluster_reconfig_publish_formation_qvotec_latch(struct Latch *latch);
 extern void cluster_reconfig_cold_formation_tick(void);
+extern int cluster_reconfig_format_cold_formation_missing_peers(char *buf, size_t buflen,
+																int *declared_out, int *fresh_out);
 
 extern void cluster_reconfig_note_marker_slow_ack(ClusterMarkerAsyncKind kind, int32 target_node,
 												  uint64 elapsed_us);

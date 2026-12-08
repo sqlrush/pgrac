@@ -1,25 +1,6 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_native_request_send.c
- *	  Test transmission of a native page request.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_native_request_send.c
- *
- * NOTES
- *	  Actual native capture + ownership object + requester ring/PCM
- *	  handoff. PGPROC, pin/provider, shmem-lock and OS-wakeup leaves are
- *	  explicit fixtures. Transport takeover here is neither authority,
- *	  disk permission nor native C.
- *
- *-------------------------------------------------------------------------
- */
+/* Actual native capture + ownership object + requester ring/PCM handoff.
+ * PGPROC, pin/provider, shmem-lock and OS-wakeup leaves are explicit fixtures.
+ * Transport takeover here is neither authority, disk permission nor native C. */
 int native_request_pcm_main(void);
 #define main native_request_pcm_main
 #define cluster_semantic_activation_recheck native_request_legacy_recheck

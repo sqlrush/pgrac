@@ -1,24 +1,5 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_successor_cells.c
- *	  Test successor requests across page ownership changes.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_successor_cells.c
- *
- * NOTES
- *	  Each case owns a fresh real request, master entry, installed page
- *	  and requester. The host fixture schedules one successor before the
- *	  observer.
- *
- *-------------------------------------------------------------------------
- */
+/* Each case owns a fresh real request, master entry, installed page and
+ * requester. The host fixture schedules one successor before the observer. */
 #define SUCCESSOR_CELLS_FIXTURE
 #include "test_cluster_native_local_master.c"
 #undef SUCCESSOR_CELLS_FIXTURE

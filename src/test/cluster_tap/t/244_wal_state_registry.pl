@@ -406,7 +406,7 @@ $node->start;
 # ============================================================
 is($node->safe_psql('postgres',
 		q{SELECT count(*) FROM pg_cluster_state WHERE category = 'wal_thread'}),
-	'10', 'L10 wal_thread category has exactly 10 keys (spec-4.2 +5)');
+	'22', 'L10 wal_thread category has exactly 22 keys (10 base/registry + 12 writer/observed keys)');
 is($node->safe_psql('postgres',
 		q{SELECT count(*) FROM pg_stat_cluster_wait_events
 		  WHERE name IN ('ClusterWalStateRead', 'ClusterWalStateWrite')}),

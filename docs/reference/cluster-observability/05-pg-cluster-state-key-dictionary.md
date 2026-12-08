@@ -811,7 +811,7 @@
 | `lookup_miss_count` | 十进制整数文本 | `lookup` / `miss`的累计计数。 | 先做时间窗增量；单个绝对值不能直接判定当前故障。 |
 | `evict_count` | 十进制整数文本 | `evict`的累计计数。 | 先做时间窗增量；单个绝对值不能直接判定当前故障。 |
 | `flush_count` | 十进制整数文本 | 刷写的累计计数。 | 先做时间窗增量；单个绝对值不能直接判定当前故障。 |
-| `self_consumer_hit_count` | 十进制整数文本 | 本节点 / `consumer` / `hit`的累计计数。 | 先做时间窗增量；单个绝对值不能直接判定当前故障。 |
+| `self_consumer_hit_count` | 十进制整数文本（开启断言的构建）；其他构建为 SQL NULL | 本节点 / `consumer` / `hit` 的累计计数，仅在开启断言的构建中计数。 | 先做时间窗增量；单个绝对值不能直接判定当前故障。非断言构建为 NULL，表示该计数不适用，不等于 0。 |
 | `evict_fail_count` | 十进制整数文本 | `evict` / `fail`的累计计数。 | 非零或异常枚举需要与同类成功计数、epoch 和日志关联分析。 |
 
 ## category = `tt_status_hint`

@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import sys
 import tempfile
@@ -29,14 +30,50 @@ import time
 root = Path(__file__).parent
 plan = json.loads((root / 'plan.json').read_text())
 is_reader = Path(sys.argv[0]).name == 'psql'
+is_invariant = is_reader and '-c' in sys.argv
 node = int(sys.argv[sys.argv.index('-d') + 1].split('=')[1]) if is_reader else int(sys.argv[-1].split('=')[1])
-kind = 'reader' if is_reader else 'worker'
+kind = 'invariant' if is_invariant else ('reader' if is_reader else 'worker')
 (root / ('%s-%d.pid' % (kind, node))).write_text(str(os.getpid()))
 def stopped(signum, frame):
     (root / ('%s-%d.stopped' % (kind, node))).write_text(str(signum))
     sys.exit(0)
 signal.signal(signal.SIGTERM, stopped)
-if is_reader:
+if is_invariant:
+    (root / ('invariant-pgoptions-%d.txt' % node)).write_text(os.environ.get('PGOPTIONS', ''))
+    sql = sys.argv[sys.argv.index('-c') + 1]
+    if 'lab.stop_load' not in sql or 'state_digest' not in sql:
+        print('ERROR: unexpected invariant SQL', file=sys.stderr, flush=True)
+        sys.exit(2)
+    scenario = plan['scenario']
+    if scenario == 'invariant_query_error' and node == 2:
+        print('ERROR: relation scan refused', file=sys.stderr, flush=True)
+        sys.exit(1)
+    metrics = dict(
+        row_count=131072,
+        distinct_id_count=131072,
+        min_id=1,
+        max_id=131072,
+        id_sum=8590000128,
+        v_sum=28,
+        min_v=0,
+        negative_v_count=0,
+        state_digest='digest-ok',
+    )
+    if scenario == 'invariant_row_count' and node == 1:
+        metrics['row_count'] = 131071
+    elif scenario == 'invariant_dup_cancel' and node == 0:
+        metrics['distinct_id_count'] = 131071
+        metrics['id_sum'] = 8590000129
+    elif scenario == 'invariant_v_sum' and node == 0:
+        metrics['v_sum'] = 27
+    elif scenario == 'invariant_negative_v' and node == 2:
+        metrics['min_v'] = -1
+        metrics['negative_v_count'] = 1
+    elif scenario == 'invariant_digest_mismatch' and node == 3:
+        metrics['state_digest'] = 'digest-stale-n3'
+    print(json.dumps(metrics), flush=True)
+    sys.exit(0)
+elif is_reader:
     local_reads = 0
     with (root / ('queries-%d.jsonl' % node)).open('w') as log:
         for line in sys.stdin:
@@ -84,7 +121,33 @@ if is_reader:
             elif not sql.startswith('PREPARE '):
                 sys.exit(2)
 else:
+    script_path = Path(sys.argv[sys.argv.index('-f') + 1])
+    if 'RETURNING v AS updated_v \\gset' not in script_path.read_text():
+        print('pgbench: error: missing single-row RETURNING gset guard', file=sys.stderr, flush=True)
+        sys.exit(99)
+    emitted = set()
     while not (root / 'finish').exists() or (plan['scenario'] in ('client_error', 'early') and node != 0):
+        if plan['scenario'] == 'live_update_zero' and node == 2 and 'z' not in emitted and (root / 'trigger_stderr').exists():
+            print('pgbench: error: client 1 script 0 command 2 query 0: expected one row, got 0',
+                  file=sys.stderr, flush=True)
+            (root / 'stderr_emitted').touch()
+            emitted.add('z')
+        elif plan['scenario'] == 'live_update_two' and node == 1 and 't' not in emitted and (root / 'trigger_stderr').exists():
+            print('pgbench: error: client 0 script 0 command 2 query 0: expected one row, got 2',
+                  file=sys.stderr, flush=True)
+            (root / 'stderr_emitted').touch()
+            emitted.add('t')
+        elif plan['scenario'] == 'split_rowcount_stderr' and node == 2:
+            if 's1' not in emitted and (root / 'trigger_split_1').exists():
+                sys.stderr.write('pgb')
+                sys.stderr.flush()
+                (root / 'split_1_emitted').touch()
+                emitted.add('s1')
+            if 's2' not in emitted and (root / 'trigger_split_2').exists():
+                sys.stderr.write('ench: error: client 0 script 0 command 2 query 0: expected one row, got 0\n')
+                sys.stderr.flush()
+                (root / 'split_2_emitted').touch()
+                emitted.add('s2')
         time.sleep(.005)
     rc = 3 if plan['scenario'] == 'all_client_error' or (plan['scenario'] == 'client_error' and node == 0) else 0
     print('number of clients: 4\nnumber of threads: 4\nmaximum number of tries: 1\n'
@@ -123,7 +186,25 @@ class WorkloadClock:
                 log.write('FA' if self.sleeps == 1 else 'TAL: catalog read refused\n')
             self.now += .25
             return
-        full_duration = self.scenario in ('success', 'empty', 'late_log_error', 'split_fatal')
+        if self.scenario in ('live_update_zero', 'live_update_two'):
+            (self.root / 'trigger_stderr').touch()
+            while not (self.root / 'stderr_emitted').exists():
+                if time.monotonic() >= deadline:
+                    raise AssertionError('worker did not emit stderr rowcount failure')
+                time.sleep(.005)
+            self.now += .25
+            return
+        if self.scenario == 'split_rowcount_stderr':
+            step = 1 if self.sleeps == 1 else 2
+            (self.root / ('trigger_split_%d' % step)).touch()
+            while not (self.root / ('split_%d_emitted' % step)).exists():
+                if time.monotonic() >= deadline:
+                    raise AssertionError('worker did not emit split stderr chunk %d' % step)
+                time.sleep(.005)
+            self.now += .25
+            return
+        full_duration = (self.scenario in ('success', 'empty', 'late_log_error', 'split_fatal')
+                         or self.scenario.startswith('invariant_'))
         if full_duration or self.scenario in ('client_error', 'early', 'all_client_error', 'all_early'):
             (self.root / 'finish').touch()
             self.now += 180 if full_duration else .25
@@ -167,15 +248,31 @@ class FirstErrorTests(unittest.TestCase):
             # and all eight child process lifetimes remain real.
             clock = WorkloadClock(root, scenario)
             popen = load.subprocess.Popen
+            sub_run = load.subprocess.run
+            invariant_calls = []
             def spawn(command, **kwargs):
                 process = popen(command, **kwargs)
                 if command[0] == str(root / 'pgbench'):
                     clock.workers.append(process)
                 return process
+            def run_child(command, **kwargs):
+                if command and command[0] == str(root / 'psql') and '-c' in command:
+                    env = kwargs.get('env') or {}
+                    invariant_calls.append(dict(
+                        command=list(command),
+                        timeout=kwargs.get('timeout'),
+                        pgoptions=env.get('PGOPTIONS', ''),
+                    ))
+                return sub_run(command, **kwargs)
             with patch.object(load.shutil, 'which', side_effect=lambda name: str(root / name)), \
                     patch.object(load.subprocess, 'Popen', side_effect=spawn), \
+                    patch.object(load.subprocess, 'run', side_effect=run_child), \
                     patch.object(load, 'time', clock), redirect_stdout(io.StringIO()):
                 rc = load.run(root / 'config.json', root / 'output')
+            self.last_invariant_calls = invariant_calls
+            self.last_invariant_child_pgoptions = [
+                path.read_text() for path in sorted(root.glob('invariant-pgoptions-*.txt'))
+            ]
             result = json.loads((root / 'output/result.json').read_text())
             for pidfile in root.glob('*.pid'):
                 with self.assertRaises(ProcessLookupError, msg=pidfile.name):
@@ -311,11 +408,47 @@ class FirstErrorTests(unittest.TestCase):
         for sql in queries:
             self.assertEqual(sql.count('EXECUTE pgrac_wg_local;'), 3)
 
+    @staticmethod
+    def _parse_pgoptions(raw):
+        tokens = shlex.split(raw)
+        if len(tokens) % 2 != 0:
+            raise AssertionError('malformed PGOPTIONS tokens: %r' % (tokens,))
+        options = {}
+        for index in range(0, len(tokens), 2):
+            if tokens[index] != '-c' or '=' not in tokens[index + 1]:
+                raise AssertionError('unexpected PGOPTIONS pair: %r' % (tokens[index:index + 2],))
+            key, value = tokens[index + 1].split('=', 1)
+            if key in options:
+                raise AssertionError('duplicate PGOPTIONS key: %r' % (key,))
+            options[key] = value
+        return options
+
     def test_original_workload_and_success_judge_are_preserved(self):
         result, queries, cuts, graph = self.exercise('success')
         self.assertEqual(result['status'], 'PASS')
         self.assertEqual(result['commits'], 28)
         self.assertEqual(result['clients_total'], 16)
+        self.assertEqual(result['rowcount_check'], 'pgbench_returning_gset_exact_one')
+        self.assertEqual(result['post_load_invariants']['status'], 'PASS')
+        self.assertEqual(result['post_load_invariants']['expected_rows'], 131072)
+        self.assertEqual(result['post_load_invariants']['expected_commits'], 28)
+        self.assertEqual(result['post_load_invariants']['state_digest'], 'digest-ok')
+        self.assertEqual(result['post_load_invariants']['violations'], [])
+        expected_pgoptions = {
+            'statement_timeout': '300000',
+            'lock_timeout': '10000',
+            'enable_indexscan': 'off',
+            'enable_indexonlyscan': 'off',
+            'enable_bitmapscan': 'off',
+        }
+        self.assertEqual(len(self.last_invariant_calls), 4)
+        self.assertEqual(len(self.last_invariant_child_pgoptions), 4)
+        for call, child_pgoptions in zip(self.last_invariant_calls, self.last_invariant_child_pgoptions):
+            self.assertEqual(child_pgoptions, call['pgoptions'])
+            parsed = self._parse_pgoptions(child_pgoptions)
+            self.assertEqual(parsed, expected_pgoptions)
+            self.assertEqual(call['timeout'], 330)
+            self.assertGreater(call['timeout'], int(parsed['statement_timeout']) / 1000.0)
         self.assertNotIn('wait_graph', result)
         self.assertEqual(cuts, [])
         self.assertIsNone(graph)
@@ -330,6 +463,89 @@ class FirstErrorTests(unittest.TestCase):
 
     def test_zero_commits_still_fails_original_judge(self):
         self.failed_capture('empty', 'no successful transaction')
+
+    def test_update_script_enforces_exact_single_row_gset(self):
+        lines = load.UPDATE_SCRIPT.splitlines()
+        self.assertIn(
+            'UPDATE lab.stop_load SET v=v+1 WHERE id=:id RETURNING v AS updated_v \\gset',
+            lines)
+        self.assertFalse(any('; \\gset' in line or ';\\gset' in line for line in lines))
+        base = (
+            'number of clients: 4\nnumber of threads: 4\nmaximum number of tries: 1\n'
+            'duration: 180\nnumber of failed transactions: 0\n'
+            'number of transactions actually processed: 7\n'
+        )
+        self.assertEqual(load.validate_worker(base, 0, 180, node=0), 7)
+        with self.assertRaisesRegex(ValueError, 'affected 0 rows \\(expected 1\\) on node 2'):
+            load.validate_worker(
+                base + 'pgbench: error: client 0 script 0 command 2 query 0: expected one row, got 0\n',
+                0, 180, node=2)
+        with self.assertRaisesRegex(ValueError, 'affected 2 rows \\(expected 1\\) on node 1'):
+            load.validate_worker(
+                base + 'pgbench: error: client 0 script 0 command 2 query 0: expected one row, got 2\n',
+                0, 180, node=1)
+        failed_tx = base.replace('number of failed transactions: 0', 'number of failed transactions: 1')
+        with self.assertRaisesRegex(ValueError, 'wrong number of failed transactions'):
+            load.validate_worker(failed_tx, 0, 180, node=3)
+
+    def test_live_update_zero_captures_before_cleaning_live_workers(self):
+        result, cuts, graph = self.failed_capture(
+            'live_update_zero', 'single-row UPDATE affected 0 rows (expected 1) on node 2')
+        self.assertTrue(graph['complete'])
+        for cut in cuts:
+            self.assertEqual(cut['workers_alive'], [0, 1, 2, 3])
+        self.assertTrue(all(w['forced_client_cleanup'] for w in result['workers']))
+
+    def test_live_update_two_captures_before_cleaning_live_workers(self):
+        result, cuts, graph = self.failed_capture(
+            'live_update_two', 'single-row UPDATE affected 2 rows (expected 1) on node 1')
+        self.assertTrue(graph['complete'])
+        for cut in cuts:
+            self.assertEqual(cut['workers_alive'], [0, 1, 2, 3])
+        self.assertTrue(all(w['forced_client_cleanup'] for w in result['workers']))
+
+    def test_split_rowcount_error_in_worker_stderr_is_caught_live(self):
+        result, cuts, graph = self.failed_capture(
+            'split_rowcount_stderr', 'single-row UPDATE affected 0 rows (expected 1) on node 2')
+        self.assertTrue(graph['complete'])
+        for cut in cuts:
+            self.assertEqual(cut['workers_alive'], [0, 1, 2, 3])
+        self.assertTrue(all(w['forced_client_cleanup'] for w in result['workers']))
+
+    def test_post_load_invariant_rejects_row_count_mismatch(self):
+        result, _, _ = self.failed_capture(
+            'invariant_row_count', 'node 1: row_count=131071 != 131072')
+        self.assertEqual(result['post_load_invariants']['status'], 'FAIL')
+        self.assertEqual(len(result['post_load_invariants']['nodes']), 4)
+
+    def test_post_load_invariant_rejects_duplicate_and_missing_id_cancellation(self):
+        result, _, _ = self.failed_capture(
+            'invariant_dup_cancel', 'node 0: distinct_id_count=131071 != 131072')
+        self.assertIn('node 0: id_sum=8590000129 != 8590000128', result['error'])
+        self.assertEqual(result['post_load_invariants']['status'], 'FAIL')
+
+    def test_post_load_invariant_rejects_v_sum_mismatch(self):
+        result, _, _ = self.failed_capture(
+            'invariant_v_sum', 'node 0: v_sum=27 != 28')
+        self.assertEqual(result['post_load_invariants']['status'], 'FAIL')
+
+    def test_post_load_invariant_rejects_negative_v(self):
+        result, _, _ = self.failed_capture(
+            'invariant_negative_v', 'node 2: negative_v_count=1 != 0')
+        self.assertIn('node 2: min_v=-1 < 0', result['error'])
+        self.assertEqual(result['post_load_invariants']['status'], 'FAIL')
+
+    def test_post_load_invariant_rejects_cross_node_digest_divergence(self):
+        result, _, _ = self.failed_capture(
+            'invariant_digest_mismatch', 'cross-node state_digest mismatch')
+        self.assertIn('n3=digest-stale-n3', result['error'])
+        self.assertEqual(result['post_load_invariants']['status'], 'FAIL')
+
+    def test_post_load_invariant_query_failure_is_fail_closed(self):
+        result, _, _ = self.failed_capture(
+            'invariant_query_error', 'psql rc=1')
+        self.assertEqual(result['post_load_invariants']['status'], 'FAIL')
+        self.assertEqual(len(result['post_load_invariants']['nodes']), 4)
 
 
 METHODS = (
@@ -351,15 +567,25 @@ METHODS = (
     'test_watchdog_keeps_its_reason_without_second_capture',
     'test_original_workload_and_success_judge_are_preserved',
     'test_zero_commits_still_fails_original_judge',
+    'test_update_script_enforces_exact_single_row_gset',
+    'test_live_update_zero_captures_before_cleaning_live_workers',
+    'test_live_update_two_captures_before_cleaning_live_workers',
+    'test_split_rowcount_error_in_worker_stderr_is_caught_live',
+    'test_post_load_invariant_rejects_row_count_mismatch',
+    'test_post_load_invariant_rejects_duplicate_and_missing_id_cancellation',
+    'test_post_load_invariant_rejects_v_sum_mismatch',
+    'test_post_load_invariant_rejects_negative_v',
+    'test_post_load_invariant_rejects_cross_node_digest_divergence',
+    'test_post_load_invariant_query_failure_is_fail_closed',
 )
 
 
 def main():
     discovered = unittest.defaultTestLoader.getTestCaseNames(FirstErrorTests)
-    if len(METHODS) != 18 or len(set(METHODS)) != 18 or set(discovered) != set(METHODS):
+    if len(METHODS) != 28 or len(set(METHODS)) != 28 or set(discovered) != set(METHODS):
         print('Bail out! first-error method plan differs from discovery')
         return 1
-    print('1..18', flush=True)
+    print('1..28', flush=True)
     failed = False
     for number, name in enumerate(METHODS, 1):
         result = unittest.TestResult()

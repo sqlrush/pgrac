@@ -63,11 +63,19 @@ ExceptionalCondition(const char *condition_name, const char *file_name, int line
 bool cluster_enabled = true;
 bool cluster_shared_config = true;
 volatile sig_atomic_t ShutdownRequestPending = false;
+static bool fake_normal_stop_requested = false;
 volatile sig_atomic_t InterruptPending = false;
 volatile uint32 CritSectionCount = 0;
 AuxProcType MyAuxProcType = CheckpointerProcess;
 bool log_checkpoints = false;
 static TimestampTz fixture_now;
+
+bool cluster_normal_stop_requested(void);
+bool
+cluster_normal_stop_requested(void)
+{
+	return fake_normal_stop_requested;
+}
 
 TimestampTz
 GetCurrentTimestamp(void)

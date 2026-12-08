@@ -131,8 +131,8 @@ is($node->safe_psql(
 is($node->safe_psql(
 		'postgres',
 		'SELECT count(*) FROM pg_stat_cluster_injections'),
-	'187',
-	'L9 total injection registry size is 187 (authority synchronized with t/015)');
+	'195',
+	'L9 total injection registry size is 195 (authority synchronized with t/015)');
 
 
 # ----------

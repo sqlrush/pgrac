@@ -83,7 +83,7 @@
 #endif
 
 #define CLUSTER_CTRC_SHMEM_MAGIC UINT32_C(0x43545243)
-#define CLUSTER_CTRC_SHMEM_VERSION UINT32_C(11)
+#define CLUSTER_CTRC_SHMEM_VERSION UINT32_C(12)
 #ifndef CLUSTER_CTRC_TEST_TABLE_VISIT
 #define CLUSTER_CTRC_TEST_TABLE_VISIT(kind) ((void)0)
 #endif
@@ -152,6 +152,8 @@ static const char *const ctrc_stat_names[CTRC_STAT_COUNT] = {
 	[CTRC_STAT_OBSERVATION_AGE_MS] = "observation_age_ms",
 	[CTRC_STAT_RECEIPT_PREPARE_REFUSED] = "receipt_prepare_refused_count",
 	[CTRC_STAT_RECEIPT_NAMESPACE_REFUSED] = "receipt_namespace_refused_count",
+	[CTRC_STAT_RECEIPT_DROP_RETIRED] = "receipt_drop_retired_count",
+	[CTRC_STAT_RECEIPT_DROP_PROBE_INVALID] = "receipt_drop_probe_invalid_count",
 };
 
 static const char *const ctrc_cleaner_reason_names[CTRC_CLEANER_REASON_COUNT] = {
@@ -995,7 +997,10 @@ ctrc_target_itl_finalizes_exact(const ClusterCtrcTargetV1 *pending,
 		   && pending->publication_acquisition_epoch == final_target->publication_acquisition_epoch
 		   && pending->relation_persistence == final_target->relation_persistence
 		   && pending->needs_wal == final_target->needs_wal
-		   && pending->page_operation_kind == final_target->page_operation_kind;
+		   && pending->page_operation_kind == final_target->page_operation_kind
+		   && memcmp(pending->space_incarnation, final_target->space_incarnation,
+					 sizeof(pending->space_incarnation))
+				  == 0;
 }
 
 /* Only a new PREPARED ITL receipt has an observation floor. The APPLIED
@@ -1148,7 +1153,10 @@ ctrc_target_offnum_finalizes_exact(const ClusterCtrcPublicationIdV1 *publication
 		   && pending->publication_acquisition_epoch == final_target->publication_acquisition_epoch
 		   && pending->relation_persistence == final_target->relation_persistence
 		   && pending->needs_wal == final_target->needs_wal
-		   && pending->intended_descriptor_hash == final_target->descriptor_hash;
+		   && pending->intended_descriptor_hash == final_target->descriptor_hash
+		   && memcmp(pending->space_incarnation, final_target->space_incarnation,
+					 sizeof(pending->space_incarnation))
+				  == 0;
 }
 
 static bool
@@ -1307,12 +1315,14 @@ ctrc_target_encode(const ClusterCtrcTargetV1 *target,
 		|| !ctrc_tlv_u8(bytes, CLUSTER_CTRC_TARGET_ENCODING_MAX_BYTES, &offset, 12,
 						target->needs_wal)
 		|| !ctrc_tlv_u16(bytes, CLUSTER_CTRC_TARGET_ENCODING_MAX_BYTES, &offset, 13,
-						 target->predecessor_page_lsn_origin_node_id))
+						 target->predecessor_page_lsn_origin_node_id)
+		|| !ctrc_tlv_bytes(bytes, CLUSTER_CTRC_TARGET_ENCODING_MAX_BYTES, &offset, 14,
+						   target->space_incarnation, sizeof(target->space_incarnation)))
 		return false;
 
 	switch ((ClusterCtrcTargetKind)target->kind) {
 	case CTRC_TARGET_EXACT_ITL_SLOT:
-		expected_length = 226;
+		expected_length = 246;
 		if (!ctrc_tlv_u16(bytes, sizeof(uint8) * CLUSTER_CTRC_TARGET_ENCODING_MAX_BYTES, &offset,
 						  20, target->itl_slot_index)
 			|| !ctrc_tlv_u16(bytes, CLUSTER_CTRC_TARGET_ENCODING_MAX_BYTES, &offset, 21,
@@ -1332,13 +1342,13 @@ ctrc_target_encode(const ClusterCtrcTargetV1 *target,
 			return false;
 		break;
 	case CTRC_TARGET_PAGE_PENDING_ITL_SLOT:
-		expected_length = 114;
+		expected_length = 134;
 		if (!ctrc_tlv_u8(bytes, CLUSTER_CTRC_TARGET_ENCODING_MAX_BYTES, &offset, 27,
 						 target->page_operation_kind))
 			return false;
 		break;
 	case CTRC_TARGET_EXACT_TID:
-		expected_length = 239;
+		expected_length = 259;
 		if (!ctrc_tlv_u16(bytes, CLUSTER_CTRC_TARGET_ENCODING_MAX_BYTES, &offset, 30,
 						  target->offset_number)
 			|| !ctrc_tlv_u16(bytes, CLUSTER_CTRC_TARGET_ENCODING_MAX_BYTES, &offset, 31,
@@ -1363,7 +1373,7 @@ ctrc_target_encode(const ClusterCtrcTargetV1 *target,
 			return false;
 		break;
 	case CTRC_TARGET_PAGE_PENDING_OFFNUM:
-		expected_length = 121;
+		expected_length = 141;
 		if (!ctrc_tlv_u64(bytes, CLUSTER_CTRC_TARGET_ENCODING_MAX_BYTES, &offset, 40,
 						  target->intended_descriptor_hash))
 			return false;
@@ -1428,8 +1438,10 @@ typedef struct ClusterCtrcSharedHeader {
 	pg_atomic_uint64 stats[CTRC_STAT_COUNT];
 	pg_atomic_uint64 test_barrier_hit_count;
 	pg_atomic_uint32 test_barrier_phase;
+	pg_atomic_uint32 drop_retire_logged;
 	CtrcCleanerWorkerObservationShared workers[CLUSTER_CTRC_CLEANER_WORKERS];
-	uint8 reserved[24];
+	pg_atomic_uint32 drop_retire_invalid_logged;
+	uint8 reserved[20];
 } ClusterCtrcSharedHeader;
 
 static bool
@@ -1515,7 +1527,7 @@ cluster_ctrc_runtime_full_disposition(void)
 
 bool
 cluster_ctrc_participant_index_compute(uint64 origin_index, uint64 origin_entries,
-									   uint64 participant_entries, uint16 participant_node_id,
+									   uint64 participant_entries, uint16 origin_node_id,
 									   uint64 *index_out)
 {
 	uint64 nodes;
@@ -1525,9 +1537,9 @@ cluster_ctrc_participant_index_compute(uint64 origin_index, uint64 origin_entrie
 		|| participant_entries % origin_entries != 0)
 		return false;
 	nodes = participant_entries / origin_entries;
-	if (nodes == 0 || nodes > CLUSTER_CTRC_MAX_PARTICIPANTS || participant_node_id >= nodes)
+	if (nodes == 0 || nodes > CLUSTER_CTRC_MAX_PARTICIPANTS || origin_node_id >= nodes)
 		return false;
-	index = origin_index * nodes + participant_node_id;
+	index = origin_index * nodes + origin_node_id;
 	if (index >= participant_entries)
 		return false;
 	*index_out = index;
@@ -1825,12 +1837,18 @@ ctrc_participant_index(const ClusterCtrcTxnKeyV1 *key, uint16 participant_node_i
 					   uint64 *index_out)
 {
 	uint64 origin_index;
+	uint64 nodes;
 
-	if (CtrcShared == NULL || index_out == NULL || !ctrc_origin_index(key, &origin_index))
+	if (CtrcShared == NULL || index_out == NULL || !ctrc_origin_index(key, &origin_index)
+		|| CtrcShared->origin_key_entries == 0
+		|| CtrcShared->participant_key_entries % CtrcShared->origin_key_entries != 0)
+		return false;
+	nodes = CtrcShared->participant_key_entries / CtrcShared->origin_key_entries;
+	if (nodes == 0 || nodes > CLUSTER_CTRC_MAX_PARTICIPANTS || participant_node_id >= nodes)
 		return false;
 	return cluster_ctrc_participant_index_compute(origin_index, CtrcShared->origin_key_entries,
 												  CtrcShared->participant_key_entries,
-												  participant_node_id, index_out);
+												  key->origin_node_id, index_out);
 }
 
 static bool
@@ -2134,6 +2152,8 @@ cluster_ctrc_shmem_init(void)
 			pg_atomic_init_u64(&CtrcShared->stats[i], 0);
 		pg_atomic_init_u64(&CtrcShared->test_barrier_hit_count, 0);
 		pg_atomic_init_u32(&CtrcShared->test_barrier_phase, CTRC_TEST_BARRIER_NONE);
+		pg_atomic_init_u32(&CtrcShared->drop_retire_logged, 0);
+		pg_atomic_init_u32(&CtrcShared->drop_retire_invalid_logged, 0);
 		for (unsigned i = 0; i < CLUSTER_CTRC_CLEANER_WORKERS; i++) {
 			pg_atomic_init_u64(&CtrcShared->workers[i].dispatch_backlog, 0);
 			pg_atomic_init_u64(&CtrcShared->workers[i].certificate_backlog, 0);
@@ -5912,6 +5932,181 @@ cluster_ctrc_receipt_discharge_current_mx_shared(const ClusterCtrcReceiptHandle 
 #endif
 }
 
+static ClusterCtrcDischargeResult
+ctrc_receipt_discharge_dropped_internal(ClusterCtrcParticipantEntry *participant,
+										ClusterCtrcReceipt *receipt, RelFileLocator dropped_locator,
+										const uint8 dropped_incarnation[16], bool ko_drop_retired,
+										bool space_tombstoned,
+										const ClusterCtrcDurability *durability,
+										bool *transitioned_out)
+{
+	uint32 expected;
+	bool valid_target;
+
+	if (transitioned_out != NULL)
+		*transitioned_out = false;
+	if (participant == NULL || receipt == NULL || durability == NULL || dropped_incarnation == NULL
+		|| !ko_drop_retired || !space_tombstoned || dropped_locator.spcOid == 0
+		|| dropped_locator.relNumber == 0
+		|| ctrc_bytes_zero(dropped_incarnation, sizeof(receipt->target.space_incarnation))
+		|| ctrc_bytes_zero(receipt->target.space_incarnation,
+						   sizeof(receipt->target.space_incarnation))
+		|| memcmp(&receipt->key, &participant->key, sizeof(receipt->key)) != 0
+		|| receipt->publication.grant_generation != participant->grant_generation
+		|| participant->state != CTRC_PARTICIPANT_CLOSED_DRAINING
+		|| receipt->target.spc_oid != dropped_locator.spcOid
+		|| receipt->target.db_oid != dropped_locator.dbOid
+		|| receipt->target.rel_number != dropped_locator.relNumber
+		|| memcmp(receipt->target.space_incarnation, dropped_incarnation,
+				  sizeof(receipt->target.space_incarnation))
+			   != 0)
+		return CLUSTER_CTRC_DISCHARGE_RETAIN;
+
+	if (receipt->publication.reference_kind == CTRC_REF_HEAP_ITL_UBA) {
+		valid_target = receipt->publication.target_kind == CTRC_TARGET_PAGE_PENDING_ITL_SLOT
+					   && ctrc_target_exact_itl_valid(&participant->key, &receipt->target);
+	} else if (receipt->publication.reference_kind >= CTRC_REF_CURRENT_MX_LOCKER
+			   && receipt->publication.reference_kind <= CTRC_REF_HOT_FOLLOW_EDGE) {
+		valid_target = receipt->publication.target_kind == CTRC_TARGET_PAGE_PENDING_OFFNUM
+					   && ctrc_target_exact_tid_valid(&receipt->publication, &receipt->target);
+	} else {
+		valid_target = false;
+	}
+	if (!valid_target)
+		return CLUSTER_CTRC_DISCHARGE_RETAIN;
+
+	expected = pg_atomic_read_u32((pg_atomic_uint32 *)&receipt->state);
+	if (expected == CTRC_RECEIPT_CLEANED) {
+		return receipt->disposition == (uint8)CTRC_RELEASE_CLEANED_ABSENT
+					   && ctrc_reference_durability_covers(&receipt->target,
+														   receipt->highest_local_wal_lsn,
+														   receipt->required_lsn, durability)
+				   ? CLUSTER_CTRC_DISCHARGE_CLEANED
+				   : CLUSTER_CTRC_DISCHARGE_RETAIN;
+	}
+	if (expected != CTRC_RECEIPT_APPLIED
+		|| !ctrc_reference_durability_covers(&receipt->target, durability->highest_local_lsn,
+											 durability->required_lsn, durability))
+		return CLUSTER_CTRC_DISCHARGE_RETAIN;
+
+	receipt->highest_local_wal_lsn = durability->highest_local_lsn;
+	memcpy(receipt->required_lsn, durability->required_lsn, sizeof(receipt->required_lsn));
+	receipt->disposition = (uint8)CTRC_RELEASE_CLEANED_ABSENT;
+	pg_write_barrier();
+	expected = CTRC_RECEIPT_APPLIED;
+	if (!pg_atomic_compare_exchange_u32((pg_atomic_uint32 *)&receipt->state, &expected,
+										CTRC_RECEIPT_CLEANED))
+		return expected == CTRC_RECEIPT_CLEANED
+					   && receipt->disposition == (uint8)CTRC_RELEASE_CLEANED_ABSENT
+				   ? CLUSTER_CTRC_DISCHARGE_CLEANED
+				   : CLUSTER_CTRC_DISCHARGE_RETAIN;
+	(void)pg_atomic_fetch_sub_u64((pg_atomic_uint64 *)&participant->applied_count, 1);
+	(void)pg_atomic_fetch_add_u64((pg_atomic_uint64 *)&participant->cleaned_count, 1);
+	if (transitioned_out != NULL)
+		*transitioned_out = true;
+	return CLUSTER_CTRC_DISCHARGE_CLEANED;
+}
+
+ClusterCtrcDischargeResult
+cluster_ctrc_receipt_discharge_dropped(ClusterCtrcParticipantEntry *participant,
+									   ClusterCtrcReceipt *receipt, RelFileLocator dropped_locator,
+									   const uint8 dropped_incarnation[16], bool ko_drop_retired,
+									   bool space_tombstoned,
+									   const ClusterCtrcDurability *durability)
+{
+	return ctrc_receipt_discharge_dropped_internal(participant, receipt, dropped_locator,
+												   dropped_incarnation, ko_drop_retired,
+												   space_tombstoned, durability, NULL);
+}
+
+#ifndef CLUSTER_CTRC_UNIT_TEST
+static void
+ctrc_format_incarnation_hex(const uint8 incarnation[16], char out[33])
+{
+	static const char hex[] = "0123456789abcdef";
+	unsigned i;
+
+	for (i = 0; i < 16; i++) {
+		out[i * 2] = hex[(incarnation[i] >> 4) & 0x0f];
+		out[i * 2 + 1] = hex[incarnation[i] & 0x0f];
+	}
+	out[32] = '\0';
+}
+#endif
+
+ClusterCtrcDischargeResult
+cluster_ctrc_receipt_discharge_dropped_shared(const ClusterCtrcReceiptHandle *handle,
+											  RelFileLocator dropped_locator,
+											  const uint8 dropped_incarnation[16],
+											  bool ko_drop_retired, bool space_tombstoned,
+											  const ClusterCtrcDurability *durability,
+											  const char *disk_state_tag)
+{
+#ifndef CLUSTER_CTRC_UNIT_TEST
+	ClusterCtrcDischargeResult result;
+	bool transitioned = false;
+	ClusterCtrcTxnKeyV1 log_key = { 0 };
+	uint64 log_journal = 0;
+	uint8 log_ref_kind = 0;
+
+	if (!ctrc_receipt_handle_exact(handle)) {
+		cluster_ctrc_stat_bump(CTRC_STAT_TARGET_RETAINED);
+		return CLUSTER_CTRC_DISCHARGE_RETAIN;
+	}
+	ctrc_participant_locks_acquire(ctrc_participant_lock_mask(handle->participant_index));
+	LWLockAcquire(&CtrcShared->receipt_lock, LW_SHARED);
+	if (ctrc_receipt_handle_exact(handle)) {
+		result = ctrc_receipt_discharge_dropped_internal(
+			handle->participant, handle->receipt, dropped_locator, dropped_incarnation,
+			ko_drop_retired, space_tombstoned, durability, &transitioned);
+		if (transitioned) {
+			log_key = handle->receipt->key;
+			log_journal = handle->receipt->publication.journal_sequence;
+			log_ref_kind = handle->receipt->publication.reference_kind;
+		}
+	} else {
+		result = CLUSTER_CTRC_DISCHARGE_RETAIN;
+	}
+	LWLockRelease(&CtrcShared->receipt_lock);
+	ctrc_participant_locks_release(ctrc_participant_lock_mask(handle->participant_index));
+	if (result == CLUSTER_CTRC_DISCHARGE_CLEANED) {
+		if (transitioned) {
+			uint32 expected_logged = 0;
+
+			cluster_ctrc_stat_bump(CTRC_STAT_TARGET_ABSENT);
+			cluster_ctrc_stat_bump(CTRC_STAT_RECEIPT_DROP_RETIRED);
+			if (ctrc_runtime_attached()
+				&& pg_atomic_compare_exchange_u32(&CtrcShared->drop_retire_logged, &expected_logged,
+												  1)) {
+				char inc_hex[33];
+
+				ctrc_format_incarnation_hex(dropped_incarnation, inc_hex);
+				ereport(LOG, (errmsg("CTRC receipt discharged for KO-retired relation"),
+							  errdetail("PGRAC_FAMILY=CTRC_DROP_RETIRE node=%d origin=%u xid=%u "
+										"journal=" UINT64_FORMAT " ref_kind=%u locator=%u/%u/%u "
+										"incarnation=%s disk_state=%s",
+										cluster_node_id, log_key.origin_node_id, log_key.xid,
+										log_journal, log_ref_kind, dropped_locator.spcOid,
+										dropped_locator.dbOid, dropped_locator.relNumber, inc_hex,
+										disk_state_tag != NULL ? disk_state_tag : "UNKNOWN")));
+			}
+			cluster_undo_cleaner_wakeup();
+		}
+	} else
+		cluster_ctrc_stat_bump(CTRC_STAT_TARGET_RETAINED);
+	return result;
+#else
+	(void)handle;
+	(void)dropped_locator;
+	(void)dropped_incarnation;
+	(void)ko_drop_retired;
+	(void)space_tombstoned;
+	(void)durability;
+	(void)disk_state_tag;
+	return CLUSTER_CTRC_DISCHARGE_RETAIN;
+#endif
+}
+
 ClusterCtrcCloseResult
 cluster_ctrc_participant_close_or_tombstone(ClusterCtrcParticipantEntry *participant,
 											const ClusterCtrcTxnKeyV1 *key,
@@ -7140,7 +7335,7 @@ ctrc_cleaner_itl_page_exact(Buffer buffer, const ClusterCtrcTargetV1 *target, Pa
 		|| ((PageHeader)page)->pd_lower < SizeOfPageHeaderData
 		|| ((PageHeader)page)->pd_lower > ((PageHeader)page)->pd_upper
 		|| ((PageHeader)page)->pd_upper > ((PageHeader)page)->pd_special
-		|| ((PageHeader)page)->pd_special != BLCKSZ - CLUSTER_ITL_SPECIAL_SIZE
+		|| !ClusterPageItlSpecialSizeValid(PageGetSpecialSize(page))
 		|| (((PageHeader)page)->pd_lower - SizeOfPageHeaderData) % sizeof(ItemIdData) != 0
 		|| target->itl_slot_index >= CLUSTER_ITL_INITRANS_DEFAULT
 		|| !ctrc_page_version_capture(page, &page_lsn_origin, &page_lsn, &page_scn)
@@ -7238,7 +7433,7 @@ ctrc_cleaner_retired_itl_page(Page page, const ClusterCtrcTxnKeyV1 *key,
 		|| PageGetPageLayoutVersion(page) != PG_PAGE_LAYOUT_VERSION
 		|| header->pd_lower < SizeOfPageHeaderData || header->pd_lower > header->pd_upper
 		|| header->pd_upper > header->pd_special
-		|| header->pd_special != BLCKSZ - CLUSTER_ITL_SPECIAL_SIZE
+		|| !ClusterPageItlSpecialSizeValid(PageGetSpecialSize(page))
 		|| (header->pd_lower - SizeOfPageHeaderData) % sizeof(ItemIdData) != 0)
 		return false;
 	memcpy(&old_uba, target->uba, sizeof(old_uba));
@@ -7434,7 +7629,8 @@ ctrc_cleaner_companion_target_matches(const ClusterCtrcReceipt *original,
 		   && b->relation_persistence == a->relation_persistence && b->needs_wal == a->needs_wal
 		   && b->itl_slot_index == index && b->itl_slot_wrap == slot->wrap
 		   && b->itl_xid == slot->xid && b->itl_class == (data ? 1 : 2)
-		   && memcmp(b->uba, &slot->undo_segment_head, sizeof(UBA)) == 0;
+		   && memcmp(b->uba, &slot->undo_segment_head, sizeof(UBA)) == 0
+		   && memcmp(b->space_incarnation, a->space_incarnation, sizeof(b->space_incarnation)) == 0;
 }
 
 /* Called only after current/content release. The APPLIED original keeps the
@@ -7920,6 +8116,7 @@ ctrc_cleaner_current_mx_plan_header(const CtrcCleanerCurrentMxCapture *capture,
 
 	memcpy(planned_header, capture->tuple_header, SizeofHeapTupleHeader);
 	tuple->t_infomask &= ~HEAP_XMAX_BITS;
+	tuple->t_infomask2 &= ~HEAP_CLUSTER_XMAX_CLEANED;
 	if (plan->kind == CTRC_CURRENT_MX_REWRITE_INVALIDATE) {
 		HeapTupleHeaderSetXmax(tuple, InvalidTransactionId);
 		tuple->t_infomask |= HEAP_XMAX_INVALID;
@@ -7987,7 +8184,10 @@ ctrc_cleaner_prepare_current_mx_successor(
 															   predecessor->target.rel_number },
 											 InvalidBackendId)
 						  == 1;
-	if ((check_object && !ctrc_cleaner_successor_admission(predecessor, &admission))
+	if ((check_object
+		 && (ctrc_bytes_zero(predecessor->target.space_incarnation,
+							 sizeof(predecessor->target.space_incarnation))
+			 || !ctrc_cleaner_successor_admission(predecessor, &admission)))
 		|| !ctrc_allocate_journal_sequence(&successor_operation_id))
 		return false;
 	MemSet(handles, 0, sizeof(handles));
@@ -8026,6 +8226,8 @@ ctrc_cleaner_prepare_current_mx_successor(
 	pending_target.rel_number = predecessor->target.rel_number;
 	pending_target.fork_number = predecessor->target.fork_number;
 	pending_target.block_number = predecessor->target.block_number;
+	memcpy(pending_target.space_incarnation, predecessor->target.space_incarnation,
+		   sizeof(pending_target.space_incarnation));
 	pending_target.predecessor_page_lsn_origin_node_id = capture->page_lsn_origin_node_id;
 	pending_target.predecessor_page_lsn = capture->page_lsn;
 	pending_target.predecessor_page_scn = capture->page_scn;
@@ -8774,6 +8976,10 @@ ctrc_cleaner_clean_itl_receipt(const ClusterCtrcParticipantEntry *participant,
 	if (receipt->target.itl_class == 2)
 		(void)cluster_itl_clear_terminal_lock_refs(
 			image, &ClusterPageGetItlSlots(image)[receipt->target.itl_slot_index]);
+	else if (receipt->target.itl_class == 1 && terminal_status == CTRC_TERMINAL_COMMITTED)
+		(void)cluster_itl_cleanout_committed_slot_tuples(
+			image, receipt->target.itl_slot_index,
+			&ClusterPageGetItlSlots(image)[receipt->target.itl_slot_index], false);
 	cleanout_lsn = GenericXLogFinish(xlog_state);
 	UnlockReleaseBuffer(buffer);
 	cluster_semantic_activation_leave(&admission);
@@ -9031,6 +9237,152 @@ cluster_ctrc_cleaner_read_scope_current_v3(const ClusterCtrcCleanerReadScopeV3 *
 		   && scope->boot_incarnation == CtrcReadScope.participant.identity.boot_incarnation;
 }
 
+/*
+ * Try to discharge an APPLIED receipt whose exact (locator, space_incarnation)
+ * has entered KO_DROP_IDENTITY_RETIRED. Called with no CTRC/KO/Buffer locks.
+ * Returns:
+ *   0  -> relation identity is not KO-retired; proceed with normal cleaning
+ *   1  -> receipt discharged to CLEANED
+ *  -1  -> relation identity is KO-retired but not yet dischargeable (retain
+ *         for retry; do not enter live-page cleaning)
+ */
+static int
+ctrc_cleaner_try_discharge_dropped_receipt(const ClusterCtrcParticipantEntry *participant,
+										   const ClusterCtrcReceipt *receipt,
+										   uint64 participant_index, uint64 receipt_index)
+{
+	RelFileLocator locator;
+	bool space_tombstoned = false;
+	const char *disk_tag = "CACHED_TOMBSTONED";
+	ClusterSemanticAdmissionToken admission;
+	ClusterCtrcDurability durability;
+	ClusterCtrcReceiptHandle handle;
+	ClusterCtrcDischargeResult discharge_res;
+	volatile int rc = -1;
+
+	if (participant == NULL || receipt == NULL || !cluster_shared_config
+		|| !cluster_ctrc_shmem_ready() || participant_index >= CtrcShared->participant_key_entries
+		|| receipt_index >= CtrcShared->receipt_entries
+		|| participant->state != CTRC_PARTICIPANT_CLOSED_DRAINING
+		|| receipt->state != CTRC_RECEIPT_APPLIED
+		|| ctrc_bytes_zero(receipt->target.space_incarnation,
+						   sizeof(receipt->target.space_incarnation)))
+		return 0;
+
+	locator.spcOid = receipt->target.spc_oid;
+	locator.dbOid = receipt->target.db_oid;
+	locator.relNumber = receipt->target.rel_number;
+	if (!cluster_ko_directory_drop_retired_identity_v4(locator, receipt->target.space_incarnation,
+													   &space_tombstoned))
+		return 0;
+
+	MemSet(&admission, 0, sizeof(admission));
+	if (cluster_semantic_activation_enter_r4_terminal_census(&admission)
+		!= CLUSTER_SEMANTIC_ADMISSION_OK)
+		return -1;
+
+	PG_TRY();
+	{
+		if (admission.formation_epoch != receipt->key.formation_epoch
+			|| admission.record_generation != receipt->key.admission_record_generation)
+			goto drop_done;
+
+		if (receipt->publication.reference_kind == CTRC_REF_HEAP_ITL_UBA) {
+			ClusterCtrcTerminalStatus terminal_status = CTRC_TERMINAL_COMMITTED;
+			SCN commit_scn = InvalidScn;
+
+			if (receipt->key.origin_node_id != (uint16)cluster_node_id
+				|| !ctrc_target_exact_itl_valid(&receipt->key, &receipt->target)
+				|| !ctrc_cleaner_terminal_sample_exact(&receipt->key, &terminal_status,
+													   &commit_scn))
+				goto drop_done;
+		} else if (receipt->publication.reference_kind >= CTRC_REF_CURRENT_MX_LOCKER
+				   && receipt->publication.reference_kind <= CTRC_REF_HOT_FOLLOW_EDGE) {
+			if (!ctrc_target_exact_tid_valid(&receipt->publication, &receipt->target))
+				goto drop_done;
+		} else {
+			goto drop_done;
+		}
+
+		if (!space_tombstoned) {
+			ClusterSpaceDropDiskState disk_state = cluster_space_drop_probe_disk_state_v4(
+				locator, receipt->target.space_incarnation);
+
+			if (disk_state == CLUSTER_SPACE_DROP_DISK_TOMBSTONED_SAME) {
+				disk_tag = "TOMBSTONED_SAME";
+				(void)cluster_ko_directory_drop_mark_space_tombstoned_v4(
+					locator, receipt->target.space_incarnation);
+				space_tombstoned = true;
+			} else if (disk_state == CLUSTER_SPACE_DROP_DISK_UNLINKED_EMPTY) {
+				disk_tag = "UNLINKED_EMPTY";
+				(void)cluster_ko_directory_drop_mark_space_tombstoned_v4(
+					locator, receipt->target.space_incarnation);
+				space_tombstoned = true;
+			} else if (disk_state == CLUSTER_SPACE_DROP_DISK_LIVE_SAME) {
+				/* Peer Phase 1: origin has not finished writing SPACE TOMBSTONED yet. */
+				goto drop_done;
+			} else {
+				uint32 expected_logged = 0;
+
+				cluster_ctrc_stat_bump(CTRC_STAT_RECEIPT_DROP_PROBE_INVALID);
+				cluster_ctrc_stat_bump(CTRC_STAT_TARGET_RETAINED);
+				if (ctrc_runtime_attached()
+					&& pg_atomic_compare_exchange_u32(&CtrcShared->drop_retire_invalid_logged,
+													  &expected_logged, 1)) {
+					char inc_hex[33];
+
+					ctrc_format_incarnation_hex(receipt->target.space_incarnation, inc_hex);
+					ereport(
+						LOG,
+						(errmsg(
+							 "CTRC drop-retired receipt retained due to invalid SPACE disk state"),
+						 errdetail("PGRAC_FAMILY=CTRC_DROP_RETIRE_INVALID node=%d origin=%u "
+								   "xid=%u journal=" UINT64_FORMAT " ref_kind=%u "
+								   "locator=%u/%u/%u incarnation=%s",
+								   cluster_node_id, receipt->key.origin_node_id, receipt->key.xid,
+								   receipt->publication.journal_sequence,
+								   receipt->publication.reference_kind, locator.spcOid,
+								   locator.dbOid, locator.relNumber, inc_hex)));
+				}
+				goto drop_done;
+			}
+		}
+
+		ctrc_participant_capture_durability(&durability);
+		if (receipt->target.needs_wal && XLogRecPtrIsInvalid(durability.local_flush_lsn))
+			goto drop_done;
+		durability.highest_local_lsn
+			= receipt->target.needs_wal ? durability.local_flush_lsn : InvalidXLogRecPtr;
+		MemSet(durability.required_lsn, 0, sizeof(durability.required_lsn));
+
+		if (!cluster_semantic_activation_recheck_r4_terminal_census(&admission))
+			goto drop_done;
+
+		MemSet(&handle, 0, sizeof(handle));
+		handle.participant = &ctrc_participant_entries()[participant_index];
+		handle.receipt = &ctrc_receipt_entries()[receipt_index];
+		handle.key = receipt->key;
+		handle.participant_index = participant_index;
+		handle.receipt_index = receipt_index;
+		handle.journal_slot_generation = receipt->publication.journal_slot_generation;
+		handle.valid = true;
+
+		discharge_res = cluster_ctrc_receipt_discharge_dropped_shared(
+			&handle, locator, receipt->target.space_incarnation, true, space_tombstoned,
+			&durability, disk_tag);
+		if (discharge_res == CLUSTER_CTRC_DISCHARGE_CLEANED)
+			rc = 1;
+
+	drop_done:;
+	}
+	PG_FINALLY();
+	{
+		cluster_semantic_activation_leave(&admission);
+	}
+	PG_END_TRY();
+	return rc;
+}
+
 static bool
 ctrc_cleaner_clean_next_receipt(void)
 {
@@ -9040,10 +9392,18 @@ ctrc_cleaner_clean_next_receipt(void)
 	uint64 receipt_index;
 	volatile uint64 serial = 0;
 	bool cleaned = false;
+	int drop_rc;
 
 	if (!ctrc_cleaner_next_applied_receipt(&participant, &receipt, &participant_index,
 										   &receipt_index))
 		return false;
+	drop_rc = ctrc_cleaner_try_discharge_dropped_receipt(&participant, &receipt, participant_index,
+														 receipt_index);
+	if (drop_rc != 0) {
+		if (drop_rc > 0)
+			cluster_ctrc_cleaner_reason_set(CTRC_CLEANER_REASON_NONE);
+		return drop_rc > 0;
+	}
 	PG_TRY();
 	{
 		if (ctrc_cleaner_read_scope_begin(&participant, &receipt, participant_index, receipt_index,

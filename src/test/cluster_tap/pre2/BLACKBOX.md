@@ -140,7 +140,7 @@ JSON replies contain observations only, without `status`, `version` or
   exact sorted `members`, and `writer: {node, thread, incarnation,
   wal_generation, boot}`. Query the named node. The fixture requires one common
   root cut across all members, distinct WAL threads, actual configuration C,
-  and native catalog version 202609290. After restart, `writer.predecessor`
+  and native catalog version 202612060. After restart, `writer.predecessor`
   must identify the exact prior CLOSED `{thread, incarnation, wal_generation,
   boot}`. The root and WAL generations must advance and the boot must change.
 - `shutdown_observation`, input `{nodes, writers}`: **offline product CLI**

@@ -308,8 +308,9 @@ extern void cluster_tt_status_shmem_register(void);
 
 /*
  * cluster_tt_status_bump_self_consumer_hit -- internal counter bump used
- * ONLY by D5/D6 commit hook to record the runtime N7 self-consumer
- * lookup (spec-3.1 v0.4 N7).  Do not call from unrelated paths.
+ * ONLY by D5/D6 commit/abort hook in assert builds (USE_ASSERT_CHECKING)
+ * to record the N7 self-consumer lookup.  Non-assert builds expose SQL
+ * NULL for self_consumer_hit_count in pg_cluster_state.
  */
 /*
  * Counter getters — exposed via pg_cluster_state "tt_status" category

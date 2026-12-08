@@ -4196,9 +4196,12 @@ eviction_legacy_tail(BufferDesc *buf, BufferTag *tag, uint32 state, PcmLockMode 
 	eviction_legacy_tail(buf, tag, state, mode)
 /* This fixture owns current/PI only. Native CR chains use the real mapping
  * and invalidation bodies in test_cluster_buffer_cr; crossing here is a bug. */
+BackendId MyBackendId = 1;
+#define cluster_gcs_lookup_master(tag) ((void)(tag), cluster_node_id)
 #define cluster_bufmgr_cr_invalidate_locked(buf, hash, state) (abort(), CLUSTER_PCM_OWN_INVALID)
 #include "test_cluster_pcm_eviction_gate.inc"
 #undef cluster_bufmgr_cr_invalidate_locked
+#undef cluster_gcs_lookup_master
 #undef InvalidateBufferCommitTailLocked
 
 /* Failed-read cleanup uses both original eviction bodies. TARGET and CR

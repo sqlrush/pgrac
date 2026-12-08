@@ -1852,14 +1852,76 @@ UT_TEST(cf_attempt_other_refusals_never_become_waiting)
 	}
 	for (unsigned source = 0; source <= CLUSTER_GES_TSRC_BLOCK0_MASTER_REJECT + 1; ++source) {
 		uint64 before = cluster_cf_attempt_sequence();
+		bool expected = source == CLUSTER_GES_TSRC_CV_WAIT_TIMEOUT
+						|| source == CLUSTER_GES_TSRC_REPLY_WAIT_TABLE_FULL
+						|| source == CLUSTER_GES_TSRC_MASTER_WAIT_QUEUE_FULL
+						|| source == CLUSTER_GES_TSRC_OUTBOUND_RING_FULL
+						|| source == CLUSTER_GES_TSRC_RETRANSMIT_EXHAUSTED
+						|| source == CLUSTER_GES_TSRC_MASTER_REJECT_QUEUE_FULL
+						|| source == CLUSTER_GES_TSRC_MASTER_REJECT_TIMEOUT;
 		g_seven_result = CLUSTER_LOCK_ACQUIRE_FAIL_TIMEOUT;
 		g_timeout_detail.source = source;
 		UT_ASSERT(!cluster_cf_lock(ShareLock));
 		UT_ASSERT(cluster_cf_last_attempt_since(before, &observation));
-		UT_ASSERT_EQ(cluster_cf_attempt_wait_slice(&observation),
-					 source == CLUSTER_GES_TSRC_CV_WAIT_TIMEOUT);
+		UT_ASSERT_EQ(cluster_cf_attempt_wait_slice(&observation), expected);
 	}
 	g_seven_result = CLUSTER_LOCK_ACQUIRE_OK_GRANTED;
+}
+
+UT_TEST(cf_attempt_transient_ges_sources_require_empty_or_valid_retiring_owner)
+{
+	static const ClusterGesTimeoutSrc transient[]
+		= { CLUSTER_GES_TSRC_REPLY_WAIT_TABLE_FULL,	   CLUSTER_GES_TSRC_MASTER_WAIT_QUEUE_FULL,
+			CLUSTER_GES_TSRC_OUTBOUND_RING_FULL,	   CLUSTER_GES_TSRC_RETRANSMIT_EXHAUSTED,
+			CLUSTER_GES_TSRC_MASTER_REJECT_QUEUE_FULL, CLUSTER_GES_TSRC_MASTER_REJECT_TIMEOUT };
+	static const ClusterLockAcquireResult hard_results[]
+		= { CLUSTER_LOCK_ACQUIRE_FAIL_LMS_UNAVAILABLE, CLUSTER_LOCK_ACQUIRE_FAIL_GRD_NOT_READY,
+			CLUSTER_LOCK_ACQUIRE_FAIL_DEADLOCK,		   CLUSTER_LOCK_ACQUIRE_FAIL_CANCEL,
+			CLUSTER_LOCK_ACQUIRE_FAIL_INTERNAL,		   CLUSTER_LOCK_ACQUIRE_NOT_AVAIL };
+
+	for (unsigned i = 0; i < lengthof(transient); ++i) {
+		ClusterCfAttemptObservation observation;
+		ClusterCfAttemptObservation retiring_with_cookie;
+		ClusterCfAttemptObservation retiring_without_cookie;
+		uint64 before;
+
+		/* EMPTY owner + FAIL_TIMEOUT + transient GES congestion -> classified wait. */
+		before = cluster_cf_attempt_sequence();
+		g_seven_result = CLUSTER_LOCK_ACQUIRE_FAIL_TIMEOUT;
+		g_timeout_detail.source = transient[i];
+		fail_after_publication = false;
+		UT_ASSERT(!cluster_cf_lock(ShareLock));
+		UT_ASSERT(cluster_cf_last_attempt_since(before, &observation));
+		UT_ASSERT_EQ(observation.owner_state_at_return, CLUSTER_LOCK_OWNER_EMPTY);
+		UT_ASSERT(cluster_cf_attempt_wait_slice(&observation));
+
+		/* RETIRING requires a nonzero control_owner_id cookie. */
+		retiring_with_cookie = observation;
+		retiring_with_cookie.owner_state_at_return = CLUSTER_LOCK_OWNER_RETIRING;
+		retiring_with_cookie.control_owner_id = 777 + i;
+		UT_ASSERT(cluster_cf_attempt_wait_slice(&retiring_with_cookie));
+		retiring_without_cookie = retiring_with_cookie;
+		retiring_without_cookie.control_owner_id = 0;
+		UT_ASSERT(!cluster_cf_attempt_wait_slice(&retiring_without_cookie));
+
+		/* Non-EMPTY / non-RETIRING states never become waiting. */
+		retiring_with_cookie.owner_state_at_return = CLUSTER_LOCK_OWNER_HELD;
+		UT_ASSERT(!cluster_cf_attempt_wait_slice(&retiring_with_cookie));
+		retiring_with_cookie.owner_state_at_return = CLUSTER_LOCK_OWNER_ACQUIRING;
+		UT_ASSERT(!cluster_cf_attempt_wait_slice(&retiring_with_cookie));
+
+		/* Non-timeout hard results never become waiting even with transient source. */
+		for (unsigned j = 0; j < lengthof(hard_results); ++j) {
+			before = cluster_cf_attempt_sequence();
+			g_seven_result = hard_results[j];
+			g_timeout_detail.source = transient[i];
+			UT_ASSERT(!cluster_cf_lock(ShareLock));
+			UT_ASSERT(cluster_cf_last_attempt_since(before, &observation));
+			UT_ASSERT(!cluster_cf_attempt_wait_slice(&observation));
+		}
+	}
+	g_seven_result = CLUSTER_LOCK_ACQUIRE_OK_GRANTED;
+	g_timeout_detail.source = CLUSTER_GES_TSRC_NONE;
 }
 
 UT_TEST(cf_attempt_error_and_foreign_duty_cannot_reuse_prior_wait)
@@ -1973,7 +2035,7 @@ main(void)
 	pg_atomic_init_u32(&owner_proc.cluster_grd_registered_count, 0);
 	pg_atomic_init_u64(&owner_proc.cluster_grd_redeclare_acked, 0);
 	pg_atomic_init_u64(&owner_proc.cluster_grd_redeclare_acked_epoch, 0);
-	UT_PLAN(45);
+	UT_PLAN(46);
 	UT_RUN(test_cf_resid_encode);
 	UT_RUN(test_lock_grant_then_release);
 	UT_RUN(test_held_and_write_permitted);
@@ -2017,6 +2079,7 @@ main(void)
 	UT_RUN(cf_attempt_wait_slice_requires_exact_source_and_owner);
 	UT_RUN(cf_attempt_s_then_x_and_next_acquire_invalidate_old_observation);
 	UT_RUN(cf_attempt_other_refusals_never_become_waiting);
+	UT_RUN(cf_attempt_transient_ges_sources_require_empty_or_valid_retiring_owner);
 	UT_RUN(cf_attempt_error_and_foreign_duty_cannot_reuse_prior_wait);
 	UT_RUN(shared_cf_late_and_duplicate_ack_keep_the_new_owner);
 	UT_DONE();

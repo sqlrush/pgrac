@@ -870,17 +870,37 @@ ClusterPageGetItlSlots(Page page)
 }
 
 /*
- * ClusterPageGetItlHeader -- pointer to the 8-byte per-page ITL header
- *	(spec-3.10 §v0.5), which lives at the END of the special area, right
- *	after the 384-byte slot array (special offset CLUSTER_ITL_ARRAY_SIZE).
- *	Carries itl_recycle_watermark_scn (slot-reuse fail-closed guard).
+ * ClusterPageGetItlHeader -- pointer to the per-page ITL header placed right
+ *	after the 384-byte slot array.  Legacy 392-byte pages carry only the
+ *	first 8 bytes (itl_recycle_watermark_scn); callers accessing
+ *	itl_cleanout_upper_scn must guard with PageHasItlCleanoutHeader().
  */
 static inline ClusterItlPageHeader *
 ClusterPageGetItlHeader(Page page)
 {
 	Assert(PageHasItl(page));
-	Assert(PageGetSpecialSize(page) >= CLUSTER_ITL_SPECIAL_SIZE);
+	Assert(PageGetSpecialSize(page) >= CLUSTER_ITL_SPECIAL_SIZE_V1);
 	return (ClusterItlPageHeader *)((char *)PageGetSpecialPointer(page) + CLUSTER_ITL_ARRAY_SIZE);
+}
+
+static inline bool
+PageHasItlCleanoutHeader(Page page)
+{
+	return page != NULL && PageHasItl(page) && PageGetSpecialSize(page) >= CLUSTER_ITL_SPECIAL_SIZE;
+}
+
+static inline SCN
+ClusterPageGetItlCleanoutUpperScn(Page page)
+{
+	if (!PageHasItlCleanoutHeader(page))
+		return InvalidScn;
+	return ClusterPageGetItlHeader(page)->itl_cleanout_upper_scn;
+}
+
+static inline bool
+ClusterPageItlSpecialSizeValid(Size special_size)
+{
+	return special_size == CLUSTER_ITL_SPECIAL_SIZE_V1 || special_size == CLUSTER_ITL_SPECIAL_SIZE;
 }
 
 /*

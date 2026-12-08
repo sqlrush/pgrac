@@ -1573,8 +1573,8 @@ rdma_dispatch_pending_frames(void)
 			payload = palloc(env.payload_length);
 			memcpy(payload, frame->data + sizeof(env), env.payload_length);
 		}
-		vrc = cluster_ic_envelope_verify(&env, payload, env.payload_length, (uint32)cluster_node_id,
-										 sender);
+		vrc = cluster_ic_envelope_accept_and_observe(&env, payload, env.payload_length,
+													 (uint32)cluster_node_id, sender);
 		if (vrc == CLUSTER_IC_ENVELOPE_OK) {
 			dispatched
 				= cluster_ic_dispatch_data_envelope(&env, payload, sender, &frame->observation);

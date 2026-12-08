@@ -607,9 +607,12 @@ pg_strong_random(void *ptr, size_t length)
 	memcpy(ptr, &wb_nonce, length);
 	return true;
 }
+static unsigned wb_lmon_wakeups;
 void
 cluster_lmon_wakeup(void)
-{}
+{
+	wb_lmon_wakeups++;
+}
 void
 SetLatch(Latch *latch)
 {
@@ -1216,6 +1219,7 @@ wb_setup(void)
 	memset(wb_inputs_pinned, 0, sizeof(wb_inputs_pinned));
 	wb_resumes = 0;
 	wb_absorbs = 0;
+	wb_lmon_wakeups = 0;
 	wb_resume_wait = false;
 	wb_master_completions = 0;
 	wb_candidates = false;
@@ -4403,11 +4407,154 @@ UT_TEST(checkpointer_identity_wait_bounds_self_wake_to_one_full_pass_and_gates)
 	clean();
 }
 
+UT_TEST(normal_stop_poll_wakes_hibernating_bgwriter_and_quiesce_wakes_lmon)
+{
+	ClusterPageDataReceiptV1 *data = wb_setup();
+	PROC_HDR hdr = { 0 };
+	PGPROC procs[2];
+	const char *reason = NULL;
+	PGPROC *saved_proc = MyProc;
+	PROC_HDR *saved_global = ProcGlobal;
+
+	memset(procs, 0, sizeof(procs));
+	procs[0].pid = 100;
+	procs[0].pgprocno = 0;
+	procs[1].pid = 200;
+	procs[1].pgprocno = 1;
+	hdr.allProcs = procs;
+	hdr.allProcCount = lengthof(procs);
+	ProcGlobal = &hdr;
+
+	/* Bgwriter registers its procno/pid on an ordinary tick, then hibernates. */
+	wb_select(0, B_BG_WRITER);
+	MyProc = &procs[0];
+	UT_ASSERT(!cluster_pi_writeback_bgwriter_tick_v1());
+	UT_ASSERT_EQ(wb_shared->bgwriter_procno, 0);
+	UT_ASSERT_EQ(wb_shared->bgwriter_pid, 100);
+	UT_ASSERT(!wb_shared->bgwriter_flush_quiesced);
+	procs[0].procLatch.is_set = false;
+	procs[1].procLatch.is_set = false;
+	wb_lmon_wakeups = 0;
+
+	/* Fast shutdown arrives while bgwriter sleeps in WAIT_EVENT_BGWRITER_HIBERNATE. */
+	wb_stop = true;
+	wb_select(0, B_LMON);
+	MyProc = &procs[1];
+	UT_ASSERT_EQ(cluster_pi_writeback_normal_stop_poll_v1(&reason), CLUSTER_NORMAL_STOP_PENDING);
+	UT_ASSERT(reason != NULL && strcmp(reason, "PI_WRITEBACK_PHYSICAL_COMPLETION_PENDING") == 0);
+	UT_ASSERT(procs[0].procLatch.is_set);
+	UT_ASSERT(!procs[1].procLatch.is_set);
+
+	/* Bgwriter wakes up, quiesces once, and directly wakes LMON once. */
+	wb_select(0, B_BG_WRITER);
+	MyProc = &procs[0];
+	procs[0].procLatch.is_set = false;
+	cluster_pi_writeback_bgwriter_quiesced_v1();
+	UT_ASSERT(wb_shared->bgwriter_flush_quiesced);
+	UT_ASSERT_EQ(wb_lmon_wakeups, 1);
+
+	/* Repeated quiesce notifications must not re-wake LMON. */
+	cluster_pi_writeback_bgwriter_quiesced_v1();
+	UT_ASSERT_EQ(wb_lmon_wakeups, 1);
+
+	/* Next LMON poll sees READY and does not re-wake bgwriter. */
+	wb_select(0, B_LMON);
+	MyProc = &procs[1];
+	UT_ASSERT_EQ(cluster_pi_writeback_normal_stop_poll_v1(&reason), CLUSTER_NORMAL_STOP_READY);
+	UT_ASSERT(!procs[0].procLatch.is_set);
+
+	MyProc = saved_proc;
+	ProcGlobal = saved_global;
+	cluster_page_data_receipt_free_v1(&data);
+	rf_page_online_plan_destroy_v1(&wb_page_plan);
+	clean();
+}
+
+UT_TEST(bgwriter_needs_wakeup_before_sleep_catches_unquiesced_normal_stop)
+{
+	ClusterPageDataReceiptV1 *data = wb_setup();
+	PGPROC bg = { 0 };
+	PGPROC *saved_proc = MyProc;
+
+	bg.pid = 100;
+	bg.pgprocno = 0;
+	wb_select(0, B_BG_WRITER);
+	MyProc = &bg;
+	UT_ASSERT(!cluster_pi_writeback_bgwriter_tick_v1());
+	UT_ASSERT(!cluster_pi_writeback_bgwriter_needs_wakeup_v1());
+
+	/* Stop turns true after the top-of-loop flush check, before WaitLatch. */
+	wb_stop = true;
+	UT_ASSERT(!wb_shared->bgwriter_flush_quiesced);
+	UT_ASSERT(cluster_pi_writeback_bgwriter_needs_wakeup_v1());
+
+	/* Once quiesced with no inbound work, needs_wakeup returns false (no spin). */
+	cluster_pi_writeback_bgwriter_quiesced_v1();
+	UT_ASSERT(wb_shared->bgwriter_flush_quiesced);
+	UT_ASSERT(!cluster_pi_writeback_bgwriter_needs_wakeup_v1());
+
+	MyProc = saved_proc;
+	cluster_page_data_receipt_free_v1(&data);
+	rf_page_online_plan_destroy_v1(&wb_page_plan);
+	clean();
+}
+
+UT_TEST(normal_stop_poll_refuses_stale_or_invalid_bgwriter_wake_target)
+{
+	ClusterPageDataReceiptV1 *data = wb_setup();
+	PROC_HDR hdr = { 0 };
+	PGPROC procs[2];
+	const char *reason = NULL;
+	PROC_HDR *saved_global = ProcGlobal;
+
+	memset(procs, 0, sizeof(procs));
+	procs[0].pid = 777;
+	procs[0].pgprocno = 0;
+	procs[1].pid = 888;
+	procs[1].pgprocno = 1;
+	hdr.allProcs = procs;
+	hdr.allProcCount = lengthof(procs);
+	ProcGlobal = &hdr;
+	wb_select(0, B_LMON);
+
+	/* 1) Normal-stop not requested: must not wake bgwriter. */
+	wb_shared->bgwriter_procno = 0;
+	wb_shared->bgwriter_pid = 777;
+	wb_shared->bgwriter_flush_quiesced = false;
+	wb_stop = false;
+	UT_ASSERT_EQ(cluster_pi_writeback_normal_stop_poll_v1(&reason), CLUSTER_NORMAL_STOP_READY);
+	UT_ASSERT(!procs[0].procLatch.is_set);
+
+	/* 2) Stale PID mismatch: must not wake unrelated occupant of that procno. */
+	wb_stop = true;
+	wb_shared->bgwriter_pid = 999;
+	UT_ASSERT_EQ(cluster_pi_writeback_normal_stop_poll_v1(&reason), CLUSTER_NORMAL_STOP_PENDING);
+	UT_ASSERT(!procs[0].procLatch.is_set && !procs[1].procLatch.is_set);
+
+	/* 3) Out-of-range procno: must stay safe and wake nobody. */
+	wb_shared->bgwriter_procno = 99;
+	wb_shared->bgwriter_pid = 777;
+	UT_ASSERT_EQ(cluster_pi_writeback_normal_stop_poll_v1(&reason), CLUSTER_NORMAL_STOP_PENDING);
+	UT_ASSERT(!procs[0].procLatch.is_set && !procs[1].procLatch.is_set);
+
+	/* 4) Corrupted inbound_state (INVALID): must return INVALID and wake nobody. */
+	wb_shared->bgwriter_procno = 0;
+	wb_shared->bgwriter_pid = 777;
+	wb_shared->inbound_state = WB_REPLIED + 1;
+	UT_ASSERT_EQ(cluster_pi_writeback_normal_stop_poll_v1(&reason), CLUSTER_NORMAL_STOP_INVALID);
+	UT_ASSERT(!procs[0].procLatch.is_set && !procs[1].procLatch.is_set);
+
+	ProcGlobal = saved_global;
+	cluster_page_data_receipt_free_v1(&data);
+	rf_page_online_plan_destroy_v1(&wb_page_plan);
+	clean();
+}
+
 int
 main(void)
 {
 	printf("# sizeof_WritebackShared=%zu\n", sizeof(WritebackShared));
-	UT_PLAN(119);
+	UT_PLAN(122);
 	UT_RUN(retained_bgwriter_stops_ordinary_snapshot_wal_before_service_seal);
 	UT_RUN(retained_bgwriter_cancels_only_original_rebuild_input_scope_on_stop);
 	UT_RUN(writeback_original_bg_flush_stops_before_quiescence_is_reported);
@@ -4527,6 +4674,9 @@ main(void)
 	UT_RUN(checkpointer_identity_wait_scans_full_round_without_one_second_sleeps);
 	UT_RUN(checkpointer_identity_wait_relays_completed_batch_without_spinning_on_remote_rpc);
 	UT_RUN(checkpointer_identity_wait_bounds_self_wake_to_one_full_pass_and_gates);
+	UT_RUN(normal_stop_poll_wakes_hibernating_bgwriter_and_quiesce_wakes_lmon);
+	UT_RUN(bgwriter_needs_wakeup_before_sleep_catches_unquiesced_normal_stop);
+	UT_RUN(normal_stop_poll_refuses_stale_or_invalid_bgwriter_wake_target);
 	UT_DONE();
 	return ut_failed_count ? 1 : 0;
 }

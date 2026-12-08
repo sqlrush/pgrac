@@ -202,29 +202,31 @@ typedef struct ClusterItlSlotData {
 
 
 /*
- * ClusterItlPageHeader -- 8-byte per-page ITL header (spec-3.10 §v0.5).
+ * Internal per-slot metadata flag carried in the unused lock_count byte.
+ * Indicates that page tuples referencing this committed DATA slot have
+ * already been stamped with cleanout bits and folded into the page upper SCN.
+ */
+#define ITL_SLOT_META_TUPLES_CLEANED 0x01U
+
+/*
+ * ClusterItlPageHeader -- 16-byte per-page ITL header.
  *
  *	Stored at the END of the heap page special area, immediately AFTER the
- *	384-byte slot array (special layout: slots[8] (384B) || header (8B) =
- *	392B).  Placing the header after the slots keeps slot 0 at
- *	PageGetSpecialPointer(page), so every existing ClusterPageGetItlSlots
- *	caller and the 26 CLUSTER_ITL_ARRAY_SIZE slot-access sites are
- *	unchanged; only the special-area SIZE grows 384 -> 392.
+ *	384-byte slot array (special layout: slots[8] (384B) || header (16B) =
+ *	400B).  Placing the header after the slots keeps slot 0 at
+ *	PageGetSpecialPointer(page) and keeps itl_recycle_watermark_scn at
+ *	offset 384, preserving layout compatibility with legacy 392-byte pages.
  *
- *	itl_recycle_watermark_scn:  the maximum write_scn of any *completed
- *	data* ITL slot evicted from this page by slot reuse (i.e. recycled by
- *	cluster_itl_alloc_or_reuse_slot when no FREE slot was available).  CR
- *	construction fails closed (53R9F SNAPSHOT_TOO_OLD) when this watermark
- *	is newer than a reader's read_scn: a post-read_scn writer's undo-chain
- *	anchor may have been overwritten and is therefore absent from the
- *	candidate set, and page-level prune cannot distinguish that case from a
- *	legitimate pre-read_scn creator (spec-3.10 §v0.5.A).  Monotone
- *	non-decreasing; restored by ITL delta WAL redo (NOT FPI-only).
- *	InvalidScn at page init.  spec-3.11 durable TT replaces the fail-closed
- *	with precise per-writer commit_scn resolution.
+ *	itl_recycle_watermark_scn:  the maximum write_scn of any completed
+ *	data ITL slot evicted from this page by slot reuse.
+ *
+ *	itl_cleanout_upper_scn:  monotone non-decreasing upper bound SCN across
+ *	all tuples on this page carrying HEAP_CLUSTER_XMIN_CLEANED or
+ *	HEAP_CLUSTER_XMAX_CLEANED.  Never decreased; InvalidScn at page init.
  */
 typedef struct ClusterItlPageHeader {
 	SCN itl_recycle_watermark_scn; /* offset 0; InvalidScn at init */
+	SCN itl_cleanout_upper_scn;	   /* offset 8; InvalidScn at init */
 } ClusterItlPageHeader;
 
 
@@ -241,14 +243,16 @@ typedef struct ClusterItlPageHeader {
 #define CLUSTER_ITL_ARRAY_SIZE (CLUSTER_ITL_SLOT_SIZE * CLUSTER_ITL_INITRANS_DEFAULT) /* 384 */
 
 /*
- * spec-3.10 §v0.5: heap page special area = 384-byte slot array + 8-byte
- * ClusterItlPageHeader (recycle watermark) = 392 bytes.  CLUSTER_ITL_ARRAY_SIZE
- * (384) is still the slot-array size (slots stay at special offset 0);
- * CLUSTER_ITL_SPECIAL_SIZE (392) is the total reserved special area and is what
- * PageInitHeapPage / MaxHeapTupleSize / HeapPageSpecialSize must use.
+ * Legacy 392-byte special size (384B slots + 8B recycle watermark) vs current
+ * 400-byte special size (384B slots + 16B ClusterItlPageHeader).  Array sizes
+ * and read/replay bounds use CLUSTER_ITL_SPECIAL_SIZE_V1 so legacy pages never
+ * overflow; new-page allocation and insertion limits use CLUSTER_ITL_SPECIAL_SIZE.
  */
-#define CLUSTER_ITL_PAGE_HEADER_SIZE 8
-#define CLUSTER_ITL_SPECIAL_SIZE (CLUSTER_ITL_ARRAY_SIZE + CLUSTER_ITL_PAGE_HEADER_SIZE) /* 392 */
+#define CLUSTER_ITL_PAGE_HEADER_SIZE_V1 8
+#define CLUSTER_ITL_SPECIAL_SIZE_V1                                                                \
+	(CLUSTER_ITL_ARRAY_SIZE + CLUSTER_ITL_PAGE_HEADER_SIZE_V1) /* 392 */
+#define CLUSTER_ITL_PAGE_HEADER_SIZE 16
+#define CLUSTER_ITL_SPECIAL_SIZE (CLUSTER_ITL_ARRAY_SIZE + CLUSTER_ITL_PAGE_HEADER_SIZE) /* 400 */
 
 
 /*

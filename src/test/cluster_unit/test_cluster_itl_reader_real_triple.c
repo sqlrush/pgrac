@@ -166,6 +166,14 @@ ExceptionalCondition(const char *conditionName pg_attribute_unused(),
 
 
 /* cluster_itl.c references these PG-side helpers we stub. */
+volatile uint32 CritSectionCount = 0;
+
+bool
+TransactionIdDidCommit(TransactionId xid pg_attribute_unused())
+{
+	return false;
+}
+
 void
 MarkBufferDirty(Buffer buf pg_attribute_unused())
 {}

@@ -1,23 +1,4 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_native_itl_trace.c
- *	  Test the native ITL diagnostic recorder.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_native_itl_trace.c
- *
- * NOTES
- *	  Actual finite recorder; only backend environment is supplied by the
- *	  test.
- *
- *-------------------------------------------------------------------------
- */
+/* Actual finite recorder; only backend environment is supplied by the test. */
 #define USE_PGRAC_CLUSTER 1
 #include "postgres.h"
 #include "cluster/cluster_native_itl_trace.h"

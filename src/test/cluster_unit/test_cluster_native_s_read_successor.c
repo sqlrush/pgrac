@@ -16,6 +16,7 @@
 
 static bool ss_check_lifecycle;
 static bool ss_check_same_slot;
+static bool ss_check_retire_evicted_s_broadcast;
 static ResourceXDecodedFrame ss_old_consumed;
 static ResourceXIntentSlot ss_old_callback;
 
@@ -339,6 +340,126 @@ ss_revoked_same_slot_first_fill(void)
 	fflush(NULL);
 	_exit(ut_current_failed ? 1 : 0);
 }
+
+static struct {
+	BufferTag tag;
+	uint64 generation;
+	uint64 token;
+	uint64 binding;
+} ss_retire_ctx;
+
+static void
+ss_retire_evicted_s_at_sleep(ConditionVariable *cv, long timeout, uint32 event)
+{
+	struct StopPcmEntryLayout *entry = request_entry();
+
+	UT_ASSERT(entry != NULL);
+	UT_ASSERT(cv == &entry->wait_cv && cv == fake_cv_prepared_on);
+	UT_ASSERT_EQ(event, WAIT_EVENT_PCM_COMPATIBLE_STATE_WAIT);
+	UT_ASSERT_EQ(timeout, 10);
+	UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	UT_ASSERT_EQ(pg_atomic_read_u32(&entry->wait_refcount), 1);
+	fake_cv_watch = cv;
+	fake_cv_watch_broadcasts = 0;
+	cluster_pcm_lock_retire_evicted_s(&ss_retire_ctx.tag, 0, PCM_STATE_S, ss_retire_ctx.generation,
+									  ss_retire_ctx.token);
+	UT_ASSERT(request_entry() == entry);
+	UT_ASSERT_EQ(entry->binding_generation, ss_retire_ctx.binding);
+	UT_ASSERT_EQ(entry->resource_x_bootstrap_round.phase, 0);
+	UT_ASSERT_EQ(fake_cv_watch_broadcasts, 1);
+	fake_cv_watch = NULL;
+}
+
+/* Evicting a settled-S copy while a slow-path waiter is enrolled on entry->wait_cv
+ * must broadcast wait_cv when the settled requester history is cleared, and must
+ * not broadcast when no retirement occurs. */
+static void
+ss_retire_evicted_s_broadcast_probe(void)
+{
+	pid_t child;
+
+	fflush(NULL);
+	child = fork();
+	UT_ASSERT(child >= 0);
+	if (child != 0) {
+		if (child > 0)
+			nm_wait_child(child);
+		return;
+	}
+	{
+		struct StopPcmEntryLayout *entry = request_entry();
+		ClusterPcmResourceXBootstrapRound old = entry->resource_x_bootstrap_round;
+		ClusterPcmOwnSnapshot native;
+		ResourceXCallerWitness caller = { 0 };
+		ResourceXDecodedFrame dispatch = { 0 };
+		ResourceXAcquisitionRef terminal = { 0 };
+		ResourceXBootstrapRoundAction action;
+		ResourceXApplyResult waited;
+		BufferTag tag = request_buf.tag;
+		uint64 old_gen = cluster_pcm_own_gen_get(0);
+		uint64 evict_gen = old_gen + 1;
+		uint64 token = cluster_pcm_own_reservation_token_get(0);
+		uint64 deadline = fake_pcm_clock_us + 50000;
+		int sleeps;
+
+		UT_ASSERT_EQ(old.phase, 1); /* REQUEST_DISPATCHED */
+		UT_ASSERT_EQ(old.resident_s_authorized, 1);
+		UT_ASSERT_EQ(old.has_acquire_intent, 0);
+		UT_ASSERT_EQ(old.delivery_target.buffer_id_plus_one, 1);
+		UT_ASSERT_EQ(old.delivery_target.generation, old_gen);
+		UT_ASSERT_EQ(cluster_bufmgr_pcm_own_snapshot(&request_buf, &native), CLUSTER_PCM_OWN_OK);
+
+		/* Negative checks: mismatched buffer or stale generation must not clear or broadcast. */
+		fake_cv_watch = &entry->wait_cv;
+		fake_cv_watch_broadcasts = 0;
+		cluster_pcm_lock_retire_evicted_s(&tag, 1, PCM_STATE_S, evict_gen, token);
+		UT_ASSERT(memcmp(&entry->resource_x_bootstrap_round, &old, sizeof(old)) == 0);
+		UT_ASSERT_EQ(fake_cv_watch_broadcasts, 0);
+		cluster_pcm_lock_retire_evicted_s(&tag, 0, PCM_STATE_S, old.delivery_target.generation,
+										  token);
+		UT_ASSERT(memcmp(&entry->resource_x_bootstrap_round, &old, sizeof(old)) == 0);
+		UT_ASSERT_EQ(fake_cv_watch_broadcasts, 0);
+		fake_cv_watch = NULL;
+
+		/* Positive check: slow-path waiter sleeps on entry->wait_cv with wait_refcount == 1
+		 * and must be signaled (not timed out) when retire_evicted_s clears the settled S. */
+		action = cluster_pcm_lock_resource_x_bootstrap_round_step_observed_exact(
+			&old.request.logical_assertion, old.current_master_node, old.resource_formation,
+			old.master_session_incarnation, old.r4_record_generation,
+			old.requester_sender_connection_generation, old.master_ingress_connection_generation,
+			deadline, 10000, fake_pcm_clock_us, 10, 0, 0, true, true, false, 0, &caller, &native,
+			&dispatch, &terminal);
+		UT_ASSERT_EQ(action, RESOURCE_X_BOOTSTRAP_ROUND_WAIT);
+
+		ss_retire_ctx.tag = tag;
+		ss_retire_ctx.generation = evict_gen;
+		ss_retire_ctx.token = token;
+		ss_retire_ctx.binding = entry->binding_generation;
+		sleeps = fake_cv_sleep_count;
+		fake_cv_sleep_hook = ss_retire_evicted_s_at_sleep;
+		waited = cluster_pcm_lock_resource_x_bootstrap_round_wait_caller_exact(
+			&old.request.logical_assertion, old.current_master_node, old.resource_formation,
+			old.master_session_incarnation, old.r4_record_generation,
+			old.requester_sender_connection_generation, old.master_ingress_connection_generation,
+			10000, deadline, 10, &caller);
+		UT_ASSERT_EQ(waited, RESOURCE_X_APPLY_APPLIED);
+		UT_ASSERT_EQ(fake_cv_sleep_count, sleeps + 1);
+		UT_ASSERT(fake_cv_sleep_hook == NULL);
+		UT_ASSERT(!fake_cv_timed_sleep_timed_out);
+		UT_ASSERT_EQ(pg_atomic_read_u32(&entry->wait_refcount), 0);
+
+		action = cluster_pcm_lock_resource_x_bootstrap_round_step_observed_exact(
+			&old.request.logical_assertion, old.current_master_node, old.resource_formation,
+			old.master_session_incarnation, old.r4_record_generation,
+			old.requester_sender_connection_generation, old.master_ingress_connection_generation,
+			deadline, 10000, ++fake_pcm_clock_us, 10, 0, 0, true, true, false, 0, &caller, &native,
+			&dispatch, &terminal);
+		UT_ASSERT_EQ(action, RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST);
+		UT_ASSERT_EQ(dispatch.common.assertion_sequence, old.highest_attempt_floor + 1);
+	}
+	fflush(NULL);
+	_exit(ut_current_failed ? 1 : 0);
+}
 static bool
 ss_reader(int master, int writer, int mode)
 {
@@ -416,6 +537,8 @@ ss_reader(int master, int writer, int mode)
 	UT_ASSERT_EQ(request_entry()->resource_x_bootstrap_round.has_acquire_intent, 0);
 	UT_ASSERT_EQ(request_entry()->resource_x_bootstrap_round.send.pending, 0);
 	NM_REQUIRE(!cluster_pcm_lock_s_eviction_pending(&request_buf.tag, request_buf.buf_id));
+	if (ss_check_retire_evicted_s_broadcast)
+		ss_retire_evicted_s_broadcast_probe();
 	/* The next local reader consumes the resulting real S without REQUEST. */
 	NM_REQUIRE(rl_run(NULL));
 	rl_actual_unlock(&request_buf);
@@ -861,6 +984,12 @@ UT_TEST(test_revoked_S_allows_a_new_first_fill_on_the_same_later_slot)
 	ss_check_same_slot = true;
 	ss_run(0);
 	ss_check_same_slot = false;
+}
+UT_TEST(test_retire_evicted_s_broadcasts_wait_cv_to_sleeping_bootstrap_waiter)
+{
+	ss_check_retire_evicted_s_broadcast = true;
+	ss_run(0);
+	ss_check_retire_evicted_s_broadcast = false;
 }
 UT_TEST(test_revoked_S_reacquires_S_through_real_peer_writer)
 {
@@ -1388,12 +1517,13 @@ main(int argc, char **argv)
 		UT_DONE();
 		return ut_failed_count != 0;
 	}
-	UT_PLAN(10);
+	UT_PLAN(11);
 	UT_RUN(test_survey2_retired_prior_reenters_after_same_binding_successor);
 	UT_RUN(test_m8139_active_S_to_X_reader_waits_for_original_holder);
 	UT_RUN(test_m8139_reader_observes_bytes_from_completed_S_to_X);
 	UT_RUN(test_settled_S_and_revoked_N_drop_evict_and_first_fill);
 	UT_RUN(test_revoked_S_allows_a_new_first_fill_on_the_same_later_slot);
+	UT_RUN(test_retire_evicted_s_broadcasts_wait_cv_to_sleeping_bootstrap_waiter);
 	UT_RUN(test_revoked_S_reacquires_S_through_real_peer_writer);
 	UT_RUN(test_S_read_successor_DONE_precedes_holder_ACK);
 	UT_RUN(test_S_read_successor_retains_inflight_image_and_notice);

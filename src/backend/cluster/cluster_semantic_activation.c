@@ -5627,7 +5627,6 @@ semantic_activation_ack_lmon_bit22_commit_applied_begin(
 	ClusterSemanticActivationAckWireV1 request;
 	ClusterControlRootFileToken out_token;
 	ClusterControlRootResult act_result;
-	uint64 self_bit;
 	int node;
 
 	if (before == NULL || before->stage != CLUSTER_SEMANTIC_ACTIVATION_ACK_STAGE_PREPARED
@@ -5656,7 +5655,6 @@ semantic_activation_ack_lmon_bit22_commit_applied_begin(
 		|| !semantic_activation_ack_matches(&after.expected[cluster_node_id], &self))
 		return true;
 
-	self_bit = UINT64_C(1) << cluster_node_id;
 	next = after;
 	next.stage = CLUSTER_SEMANTIC_ACTIVATION_ACK_STAGE_COMMIT_APPLIED;
 	next.flags = CLUSTER_SEMANTIC_ACTIVATION_ACK_FLAG_EXPECTED_VALID;
@@ -7869,7 +7867,6 @@ semantic_activation_ack_lmon_progress_member_commit_applied_bit22(
 	SemanticActivationAckPendingSend pending;
 	SemanticActivationAckTuple self;
 	ClusterSemanticActivationAckWireV1 request;
-	ClusterControlRootFileToken token;
 	ClusterControlRootResult root_result;
 	uint64 self_bit;
 	bool all_observed;

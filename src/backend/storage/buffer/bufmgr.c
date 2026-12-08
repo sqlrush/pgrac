@@ -251,6 +251,10 @@ static bool cluster_pcm_x_finish_retain_flush_fault_active = false;
 static bool cluster_pcm_x_finish_retain_flush_io_active = false;
 static bool cluster_pcm_x_finish_retain_flush_error_context_pushed = false;
 static ErrorContextCallback *cluster_pcm_x_finish_retain_flush_error_context_previous = NULL;
+/* PGRAC: Process-local tag set only when GetVictimBuffer() hits the auxiliary
+ * remote-S victim skip cap, so best-effort deferred identity warmup can
+ * abandon that exact condition without swallowing unrelated ERRORs. */
+static bool cluster_bufmgr_aux_remote_s_victim_exhausted = false;
 
 static ClusterPcmOwnResult
 cluster_pcm_own_bump_failure(BufferDesc *buf, uint64 generation, uint32 *out_flags)
@@ -5351,7 +5355,7 @@ cluster_bufmgr_pcm_x_writer_prepare_target(BufferDesc *buf, const BufferTag *exp
 				else if (terminal_ref.acquisition_generation != 0)
 					decision = cluster_pcm_decide_refuse(4842, "settled_join_empty_acquisition",
 						terminal_ref.acquisition_generation, 0, RESOURCE_X_APPLY_BAD_STATE);
-				else if (*absolute_deadline_us == 0 || *absolute_deadline_us == UINT64_MAX)
+				else if (*absolute_deadline_us == UINT64_MAX)
 					decision = cluster_pcm_decide_refuse(4842, "original_deadline_valid",
 						false, true, RESOURCE_X_APPLY_INVALID);
 				else if (!BufferTagsEqual(expected_resource, &buf->tag))
@@ -8670,8 +8674,14 @@ cluster_bufmgr_pcm_acquire_resident_x(BufferDesc *buf, const BufferTag *expected
 							0, 0, -1, buf->buf_id, &read->base);
 					break;
 				}
-				if (read->base.pcm_state != PCM_STATE_N && read->base.pcm_state != PCM_STATE_S)
+				if (read->base.pcm_state != PCM_STATE_N && read->base.pcm_state != PCM_STATE_S) {
+					if (*deadline != 0 && can_yield
+						&& cluster_bufmgr_resident_x_remaining(deadline) == 0) {
+						expired_site = 1509;
+						result = RESOURCE_X_APPLY_LOCAL_WAIT;
+					}
 					break; /* completed X uses the existing local cover */
+				}
 				/* Without a valid flag/token pair there is no reservation owner
 				 * that could end a wait. Preserve the sampled native evidence. */
 				native = cluster_pcm_own_classify_live_flags(read->base.flags, read->base.reservation_token);
@@ -8925,11 +8935,13 @@ cluster_bufmgr_pcm_acquire_resident_x(BufferDesc *buf, const BufferTag *expected
 					CHECK_FOR_INTERRUPTS();
 					continue;
 				}
-				if (result == RESOURCE_X_APPLY_REOBSERVE)
+				if (can_yield && result == RESOURCE_X_APPLY_REOBSERVE)
 					break;
-				if (!cluster_bufmgr_resource_x_wait_retry(BufferDescriptorGetContentLock(buf),
-						buf->buf_id, waits, barrier,
-					1510, "unissued_resident_x", result, 0)) {
+				if (!cluster_bufmgr_resource_x_wait_retry(
+						BufferDescriptorGetContentLock(buf), buf->buf_id, waits, barrier, 1510,
+						result == RESOURCE_X_APPLY_REOBSERVE ? "unissued_observation_released"
+															 : "unissued_resident_x",
+						result, 0)) {
 					cluster_writer_failure_set(cause, __func__, __LINE__, "unissued_resident_wait_retry", 0, 1);
 					result = RESOURCE_X_APPLY_RECOVERY_BLOCKED;
 					break;
@@ -11147,6 +11159,19 @@ InvalidateVictimBuffer(BufferDesc *buf_hdr)
 		return cluster_bufmgr_resource_x_target_evict_locked(
 			buf_hdr, &tag, hash, partition_lock, buf_state,
 			&eviction_capture, r4_record_generation, 1, false);
+	/* PGRAC: Defensive recheck for a concurrent N->remote-S promotion after
+	 * GetVictimBuffer() pinned this slot: auxiliary processes must never
+	 * emit a tag-only remote S eviction release. */
+	if (MyBackendId == InvalidBackendId && cluster_pcm_is_active()
+		&& eviction_capture.pcm_state == (uint8)PCM_STATE_S
+		&& cluster_pcm_x_buffer_tag_tracked(&tag, cluster_shared_catalog)
+		&& cluster_pcm_x_aux_victim_remote_s_skip(
+			true, true, true, true, eviction_capture.pcm_state, cluster_gcs_lookup_master(tag),
+			cluster_node_id)) {
+		UnlockBufHdr(buf_hdr, buf_state);
+		LWLockRelease(partition_lock);
+		return false;
+	}
 	if (cluster_shared_config && eviction_capture.pcm_state == PCM_STATE_S && cluster_pcm_is_active()
 		&& !cluster_bufmgr_s_eviction_ready_locked(buf_hdr, partition_lock, &buf_state, &eviction_capture)) {
 		UnlockBufHdr(buf_hdr, buf_state);
@@ -11250,6 +11275,10 @@ GetVictimBuffer(BufferAccessStrategy strategy, IOContext io_context)
 	Buffer		buf;
 	uint32		buf_state;
 	bool		from_ring;
+#ifdef USE_PGRAC_CLUSTER
+	int64 aux_remote_s_skips = 0;
+	int64 aux_remote_s_skip_limit = (int64)NBuffers * (BM_MAX_USAGE_COUNT + 1);
+#endif
 
 	/*
 	 * Ensure, while the spinlock's not yet held, that there's a free refcount
@@ -11283,6 +11312,26 @@ again:
 	if (!cluster_bufmgr_pcm_aux_pin_admission_locked(buf_hdr))
 	{
 		UnlockBufHdr(buf_hdr, buf_state);
+		goto again;
+	}
+	/* PGRAC: Auxiliary processes lack a normal backend slot and synchronous GCS
+	 * eviction path; skip remote-master tracked S victims before pinning or
+	 * counting IOOP_EVICT, bounded by (BM_MAX_USAGE_COUNT + 1) * NBuffers so a
+	 * hot evictable buffer at max usage_count can still be reached while an
+	 * all-remote-S pool cannot livelock. */
+	if (MyBackendId == InvalidBackendId && (buf_state & BM_TAG_VALID) != 0
+		&& buf_hdr->pcm_state == (uint8)PCM_STATE_S && cluster_pcm_is_active()
+		&& cluster_bufmgr_should_pcm_track(buf_hdr)
+		&& cluster_pcm_x_aux_victim_remote_s_skip(true, true, true, true, buf_hdr->pcm_state,
+												  cluster_gcs_lookup_master(buf_hdr->tag),
+												  cluster_node_id)) {
+		UnlockBufHdr(buf_hdr, buf_state);
+		if (++aux_remote_s_skips >= aux_remote_s_skip_limit) {
+			cluster_bufmgr_aux_remote_s_victim_exhausted = true;
+			ereport(ERROR,
+					(errcode(ERRCODE_INSUFFICIENT_RESOURCES),
+					 errmsg("auxiliary process found no evictable non-remote-S victim buffer")));
+		}
 		goto again;
 	}
 #endif
@@ -13994,7 +14043,7 @@ AssertNotCatalogBufferLock(LWLock *lock, LWLockMode mode,
 	 * pcm_lock (offset 104).  The address-range check above matches both --
 	 * pcm_lock is also "in BufferDescriptors range".
 	 *
-	 * Without this guard, when the active ownership path acquires pcm_lock
+	 * Without this guard, when Stage 2 真值激活 acquires pcm_lock
 	 * exclusively, this debug helper would interpret it as content_lock and
 	 * reverse-deref using offsetof(content_lock) -- yielding a BufferDesc
 	 * pointer pointing to garbage (pcm_lock_addr - 36 falls in the middle of
@@ -14498,11 +14547,11 @@ FlushBufferWithRecovery(BufferDesc *buf, SMgrRelation reln, IOObject io_object,
 	cluster_block_io_trace_write(buf, bufToWrite);
 
 	/*
-	 * After a successful page write, a cluster-tracked block's
+	 * PGRAC spec-6.12h D-h2 (Q25-A "写盘成功" face): a cluster-tracked block's
 	 * CURRENT copy was just written toward shared storage.  Record (tag,
 	 * pd_block_scn) in the PI-discard note ring; the note becomes a discard
 	 * trigger only after the checkpointer's sync phase proves it durable
-	 * (checkpoint progress is recorded around ProcessSyncRequests).  bufToWrite
+	 * (the "checkpoint 推进" face brackets ProcessSyncRequests).  bufToWrite
 	 * is the flushed image, so the recorded pd_block_scn is exactly the
 	 * version that reached storage (the page LSN is deliberately not part of
 	 * the protocol: per-thread WAL keeps LSNs in per-node spaces, so only
@@ -15541,6 +15590,7 @@ cluster_bufmgr_discard_buffer_v4(BufferDesc *buf)
 	LWLock *partition;
 	uint32 delivery = UINT32_MAX;
 	bool fence_sampled = false, fence_matches = false;
+	bool tracked = cluster_pcm_x_buffer_tag_tracked(&tag, cluster_shared_catalog);
 	ClusterKoDiscardDetailV1 detail = {
 		.locator = BufTagGetRelFileLocator(&tag), .forknum = tag.forkNum,
 		.blocknum = tag.blockNum, .slot = buf->buf_id,
@@ -15568,11 +15618,25 @@ cluster_bufmgr_discard_buffer_v4(BufferDesc *buf)
 		LWLockRelease(partition);
 		return true;
 	}
+	/*
+	 * Buffers excluded from PCM tracking (e.g. FSM pages or non-shared catalog
+	 * pages) never establish a PCM ownership generation on virgin cold slots,
+	 * so only tracked buffers apply the PCM-derived ownership predicates below.
+	 * Read-only CR copies (BUF_TYPE_CR) likewise hold no PCM ownership and may
+	 * be published into cold slots with generation == 0 by
+	 * cluster_bufmgr_cr_publish_v1(); exempt only their generation == 0 check
+	 * while retaining pin, I/O, delivery, pcm_state, fence, tag, mapping, and
+	 * CR invalidation-tail checks.  Tracked non-CR buffers still fail closed on
+	 * generation == 0.
+	 */
 	if (BUF_STATE_GET_REFCOUNT(state) != 0 || (state & (BM_IO_IN_PROGRESS | BM_IO_ERROR)) != 0
-		|| capture.generation == 0 || (delivery = cluster_pcm_own_delivery_attempt_get(buf->buf_id)) != 0
-		|| (buf->pcm_state != PCM_STATE_N && buf->pcm_state != PCM_STATE_S
-			&& buf->pcm_state != PCM_STATE_X)
-		|| !(fence_sampled = true, fence_matches = cluster_pcm_own_fence_matches_locked(buf, &capture))
+		|| (tracked
+			&& ((capture.generation == 0 && buf->buffer_type != BUF_TYPE_CR)
+				|| (delivery = cluster_pcm_own_delivery_attempt_get(buf->buf_id)) != 0
+				|| (buf->pcm_state != PCM_STATE_N && buf->pcm_state != PCM_STATE_S
+					&& buf->pcm_state != PCM_STATE_X)
+				|| !(fence_sampled = true,
+					 fence_matches = cluster_pcm_own_fence_matches_locked(buf, &capture))))
 		|| (buf->buffer_type != BUF_TYPE_CURRENT && buf->buffer_type != BUF_TYPE_PI
 			&& buf->buffer_type != BUF_TYPE_CR && buf->buffer_type != BUF_TYPE_SCUR
 			&& buf->buffer_type != BUF_TYPE_XCUR)) {
@@ -15582,12 +15646,16 @@ cluster_bufmgr_discard_buffer_v4(BufferDesc *buf)
 		detail.refs = BUF_STATE_GET_REFCOUNT(state);
 		detail.flags = buf->pcm_state;
 		detail.value = delivery;
-		detail.predicate_mask = detail.refs != 0 ? 2
-			: (state & (BM_IO_IN_PROGRESS | BM_IO_ERROR)) != 0 ? 4
-			: capture.generation == 0 ? 8 : delivery != 0 ? 16
-			: (buf->pcm_state != PCM_STATE_N && buf->pcm_state != PCM_STATE_S
-				&& buf->pcm_state != PCM_STATE_X) ? 32
-			: fence_sampled && !fence_matches ? 64 : 128;
+		detail.predicate_mask
+			= detail.refs != 0															? 2
+			  : (state & (BM_IO_IN_PROGRESS | BM_IO_ERROR)) != 0						? 4
+			  : (tracked && capture.generation == 0 && buf->buffer_type != BUF_TYPE_CR) ? 8
+			  : (tracked && delivery != 0)												? 16
+			  : (tracked && buf->pcm_state != PCM_STATE_N && buf->pcm_state != PCM_STATE_S
+				 && buf->pcm_state != PCM_STATE_X)
+				  ? 32
+			  : (tracked && fence_sampled && !fence_matches) ? 64
+															 : 128;
 		if (detail.refs != 0)
 			detail.value2 = GetPrivateRefCount(BufferDescriptorGetBuffer(buf));
 		cluster_ko_origin_discard_detail_v1(&detail);
@@ -16200,18 +16268,22 @@ cluster_bufmgr_pi_load_deferred_identity_v1(void)
 	ClusterSpaceIdentity identity;
 	RelFileLocator locator = pi_identity_pending;
 	bool trace = cluster_trace_tx_identity && MyBackendType == B_CHECKPOINTER;
+	MemoryContext caller_context = CurrentMemoryContext;
 	instr_time start;
+	volatile bool abandoned = false;
 
 	if (locator.relNumber == InvalidOid || pi_identity_reading.relNumber != InvalidOid)
 		return false;
 	pi_identity_pending.relNumber = InvalidOid;
 	pi_identity_reading = locator;
+	cluster_bufmgr_aux_remote_s_victim_exhausted = false;
+	INSTR_TIME_SET_ZERO(start);
+	if (trace)
+		INSTR_TIME_SET_CURRENT(start);
 	PG_TRY();
 	{
 		bool loaded;
 
-		if (trace)
-			INSTR_TIME_SET_CURRENT(start);
 		loaded = cluster_space_relation_read_identity(locator, &identity);
 		if (trace) {
 			instr_time elapsed;
@@ -16223,12 +16295,34 @@ cluster_bufmgr_pi_load_deferred_identity_v1(void)
 				INSTR_TIME_GET_MICROSEC(elapsed), loaded);
 		}
 	}
-	PG_FINALLY();
+	PG_CATCH();
 	{
+		bool exhausted = cluster_bufmgr_aux_remote_s_victim_exhausted
+						 && geterrcode() == ERRCODE_INSUFFICIENT_RESOURCES;
+
 		pi_identity_reading.relNumber = InvalidOid;
+		cluster_bufmgr_aux_remote_s_victim_exhausted = false;
+		if (!exhausted)
+			PG_RE_THROW();
+		MemoryContextSwitchTo(caller_context);
+		FlushErrorState();
+		abandoned = true;
+		if (trace) {
+			instr_time elapsed;
+
+			INSTR_TIME_SET_CURRENT(elapsed);
+			INSTR_TIME_SUBTRACT(elapsed, start);
+			fprintf(stderr,
+					"PI event=SPACE_IDENTITY_READ tag=%u/%u/%u/%d/0 elapsed_us=" INT64_FORMAT
+					" loaded=0\n",
+					locator.spcOid, locator.dbOid, locator.relNumber, SPACE_FORKNUM,
+					INSTR_TIME_GET_MICROSEC(elapsed));
+		}
 	}
 	PG_END_TRY();
-	return true;
+	pi_identity_reading.relNumber = InvalidOid;
+	cluster_bufmgr_aux_remote_s_victim_exhausted = false;
+	return !abandoned;
 }
 
 static bool

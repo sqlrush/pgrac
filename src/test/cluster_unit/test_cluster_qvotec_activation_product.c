@@ -1,22 +1,4 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_qvotec_activation_product.c
- *	  Test quorum vote activation.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_qvotec_activation_product.c
- *
- * NOTES
- *	  Exercise the same terminal identity check used when peers have left.
- *
- *-------------------------------------------------------------------------
- */
+/* Exercise the same terminal identity check used when peers have left. */
 #include "../../backend/cluster/cluster_semantic_activation.c"
 
 extern bool test_qvotec_terminal_identity(const uint64 boots[4], uint64 transition_epoch);

@@ -223,6 +223,54 @@ class CohortTest(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.render(layout)
 
+    def test_cf_enqueue_timeout_scales_with_cssd_heartbeat_and_honors_explicit_override(self):
+        for count in (2, 4):
+            with self.subTest(case='default', count=count):
+                self.assertIn("common.cluster.cf_enqueue_timeout_ms='3000'\n",
+                              self.render(self.layout(count)))
+        for heartbeat, expected in (
+            ('500', '3000'),
+            ('1000', '3000'),
+            ('2000', '6000'),
+            ('5000', '15000'),
+            ('10000', '30000'),
+            ('2s', '6000'),
+            ("'2s'", '6000'),
+            ("'2 s'", '6000'),
+            ("'2.5s'", '7500'),
+            ("'2500ms'", '7500'),
+            ("'2000000us'", '6000'),
+            ("'2000600us'", '6003'),
+            ("'500ms'", '3000'),
+            ("'1min'", '180000'),
+            ("'2S'", '3000'),
+            ('0', '3000'),
+            ('-2000', '3000'),
+            ('bogus', '3000'),
+            ('300000', '600000'),
+        ):
+            layout = self.layout(4)
+            layout['extra_conf'] = [f'cluster.cssd_heartbeat_interval_ms = {heartbeat}']
+            with self.subTest(heartbeat=heartbeat):
+                text = self.render(layout)
+                self.assertIn(f"common.cluster.cf_enqueue_timeout_ms='{expected}'\n", text)
+        for extra_conf, expected in (
+            (['cluster.cf_enqueue_timeout_ms = 1000'], '1000'),
+            (['cluster.cssd_heartbeat_interval_ms = 2000',
+              'cluster.cf_enqueue_timeout_ms = 1000'], '1000'),
+            (["cluster.cssd_heartbeat_interval_ms = '2s'",
+              'cluster.cf_enqueue_timeout_ms = 1000'], '1000'),
+            (['cluster.cf_enqueue_timeout_ms = 30000'], '30000'),
+            (['cluster.quorum_poll_interval_ms = 500',
+              'cluster.cssd_heartbeat_interval_ms = 2000',
+              'cluster.cssd_dead_deadband_factor = 10'], '6000'),
+        ):
+            layout = self.layout(4)
+            layout['extra_conf'] = extra_conf
+            with self.subTest(extra_conf=extra_conf):
+                text = self.render(layout)
+                self.assertIn(f"common.cluster.cf_enqueue_timeout_ms='{expected}'\n", text)
+
     def test_connected_tls_profile_requires_actual_qdevice_votes(self):
         device = 'Algorithm:\t\tLMS\nState:\t\t\tConnected\n'
         good = 'Quorate:          Yes\n  1  1 A,V,NMW (local)\n  2  1 A,V,NMW \n'

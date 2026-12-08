@@ -1,24 +1,5 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_resource_x_master_consumed.c
- *	  Test consumption of grants at the master.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_resource_x_master_consumed.c
- *
- * NOTES
- *	  Real master consume/ready/stage/callback owners. Native C is
- *	  authenticated peer input, not a live requester or native/network
- *	  qualification.
- *
- *-------------------------------------------------------------------------
- */
+/* Real master consume/ready/stage/callback owners. Native C is authenticated
+ * peer input, not a live requester or native/network qualification. */
 #include "test_cluster_resource_x_master_done_fixture.inc"
 #include "test_cluster_resource_x_consumed_ring.inc"
 ClusterLmsEnqueueResult consumed_actual_lms_enqueue(int worker, const ResourceXIntentSlot *intent,

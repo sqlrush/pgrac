@@ -531,6 +531,21 @@ cluster_pcm_x_aux_pin_admission_allowed(bool runtime_active, bool tracked, ForkN
 	return !runtime_active || !tracked || !auxiliary || (flags & PCM_OWN_FLAG_REVOKING) == 0;
 }
 
+/* Auxiliary processes (MyBackendId == InvalidBackendId) have no normal
+ * backend slot and no synchronous GCS eviction path; evicting a remote-master
+ * tracked S buffer would publish a tag-only release while a concurrent
+ * same-node S acquisition is in flight.  Skip remote-master (or unroutable)
+ * tracked S victims during auxiliary clock-sweep selection while preserving
+ * local-master, untracked, and ordinary-backend eviction. */
+static inline bool
+cluster_pcm_x_aux_victim_remote_s_skip(bool is_auxiliary, bool runtime_active, bool valid,
+									   bool tracked, uint8 pcm_state, int master_node,
+									   int self_node)
+{
+	return is_auxiliary && runtime_active && valid && tracked && pcm_state == (uint8)PCM_STATE_S
+		   && (master_node < 0 || master_node != self_node);
+}
+
 /* A committed node X is cache residency authority, not a fresh writer
  * conversion.  Consult the coherent ownership tuple before JOIN so repeated
  * local LockBuffer(X) calls keep the spec-4.7a hold-until-revoked fast path.

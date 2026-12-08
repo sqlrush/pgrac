@@ -136,13 +136,14 @@ rtvis_emit_scan_summary(const char *phase, uint32 lxid, uint64 epoch,
 		 " rpc2_exact=" UINT64_FORMAT " rpc2_bound=" UINT64_FORMAT
 		 " rpc2_in_progress=" UINT64_FORMAT " rpc2_failclosed=" UINT64_FORMAT
 		 " memo_hits=" UINT64_FORMAT " exact_memo_hits=" UINT64_FORMAT
-		 " by_xid_memo_hits=" UINT64_FORMAT " memo_installs=" UINT64_FORMAT
-		 " distinct_remote_xids=" UINT64_FORMAT " distinct_overflow=" UINT64_FORMAT,
+		 " by_xid_memo_hits=" UINT64_FORMAT " bound_memo_hits=" UINT64_FORMAT
+		 " memo_installs=" UINT64_FORMAT " distinct_remote_xids=" UINT64_FORMAT
+		 " distinct_overflow=" UINT64_FORMAT,
 		 phase, cluster_node_id, MyProcPid, lxid, epoch, stats->rpc1_sent, stats->rpc1_skipped,
 		 stats->rpc2_sent, stats->rpc2_exact_terminal, stats->rpc2_below_horizon,
 		 stats->rpc2_in_progress, stats->rpc2_failclosed, stats->memo_hits, stats->exact_memo_hits,
-		 stats->by_xid_memo_hits, stats->memo_installs, stats->distinct_remote_xids,
-		 stats->distinct_xid_overflow);
+		 stats->by_xid_memo_hits, stats->bound_memo_hits, stats->memo_installs,
+		 stats->distinct_remote_xids, stats->distinct_xid_overflow);
 }
 
 #ifndef USE_CLUSTER_UNIT
@@ -3671,9 +3672,19 @@ rtvis_resolve_own_xid_freshref_c1b_pair(TransactionId raw_xid, uint32 undo_segme
 
 		if (cluster_epoch_get_current() != epoch)
 			return result;
-		if (ordinary.kind == CLUSTER_UNDO_VERDICT_COMMITTED_BOUND
-			|| (ordinary.kind == CLUSTER_UNDO_VERDICT_COMMITTED_EXACT
-				&& SCN_VALID(ordinary.commit_scn) && ordinary.commit_scn == retained_commit_scn))
+		if (ordinary.kind == CLUSTER_UNDO_VERDICT_COMMITTED_BOUND) {
+			/*
+			 * PGRAC: a retained exact page stamp cannot exceed the origin's
+			 * upper bound for the same transaction.  Fail closed instead of
+			 * returning a snapshot-relative bound or trying another proof.
+			 */
+			if (SCN_VALID(retained_commit_scn) && SCN_VALID(ordinary.commit_scn)
+				&& scn_time_cmp(retained_commit_scn, ordinary.commit_scn) <= 0)
+				return ordinary;
+			return result;
+		}
+		if (ordinary.kind == CLUSTER_UNDO_VERDICT_COMMITTED_EXACT && SCN_VALID(ordinary.commit_scn)
+			&& ordinary.commit_scn == retained_commit_scn)
 			return ordinary;
 	}
 
@@ -4073,6 +4084,17 @@ cluster_undo_verdict_resolve_internal(int origin_node, uint32 undo_segment_id,
 												  .wrap = 0 };
 
 				return live;
+			}
+			if (committed && is_bound
+				&& (!SCN_VALID(commit_scn) || scn_time_cmp(freshref_pair_scn, commit_scn) > 0)) {
+				/*
+				 * PGRAC: symmetric with the local retained-read guard: an
+				 * origin upper bound below the retained exact page stamp
+				 * contradicts that stamp.  Fail closed instead of returning a
+				 * contradictory bound or falling back to the exact pair.
+				 */
+				cluster_rtvis_resolve_note_failclosed();
+				return unknown;
 			}
 			return cluster_undo_verdict_from_resolve(true, committed, commit_scn, is_bound);
 		}

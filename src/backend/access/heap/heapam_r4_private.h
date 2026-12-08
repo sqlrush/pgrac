@@ -74,6 +74,57 @@ cluster_heap_copy_read_tuple(char storage[BLCKSZ], HeapTuple tuple)
 	memcpy(storage, tuple->t_data, tuple->t_len);
 }
 
+/*
+ * Return true if live_header matches saved_header up to legal, monotonic
+ * 0 -> 1 in-page cleanout bits permitted by allowed_cleaned_mask on a page
+ * that carries a valid cleanout upper SCN.  Writer guards must pass only
+ * HEAP_CLUSTER_XMIN_CLEANED: observing a newly set HEAP_CLUSTER_XMAX_CLEANED
+ * on an unchanged normal non-lock xmax proves that xmax committed and is a
+ * real write conflict.  Reader snapshot rechecks may pass
+ * HEAP2_CLUSTER_CLEANED_MASK because HeapTupleSatisfiesVisibility() still runs
+ * in full afterward.
+ */
+static inline bool
+cluster_heap_tuple_header_cleanout_equivalent(Page page, const void *saved_header,
+											  const void *live_header, uint16 allowed_cleaned_mask)
+{
+	HeapTupleHeaderData saved = { 0 };
+	HeapTupleHeaderData live = { 0 };
+	uint16 added;
+	uint16 cleared;
+
+	if (saved_header == NULL || live_header == NULL)
+		return false;
+	if (memcmp(live_header, saved_header, SizeofHeapTupleHeader) == 0)
+		return true;
+	allowed_cleaned_mask &= HEAP2_CLUSTER_CLEANED_MASK;
+	if (allowed_cleaned_mask == 0 || page == NULL || !PageHasItlCleanoutHeader(page)
+		|| !SCN_VALID(ClusterPageGetItlCleanoutUpperScn(page)))
+		return false;
+
+	memcpy(&saved, saved_header, SizeofHeapTupleHeader);
+	memcpy(&live, live_header, SizeofHeapTupleHeader);
+
+	added = (uint16)(live.t_infomask2 & ~saved.t_infomask2);
+	cleared = (uint16)(saved.t_infomask2 & ~live.t_infomask2);
+	if (added == 0 || cleared != 0 || (added & ~allowed_cleaned_mask) != 0)
+		return false;
+
+	if ((added & HEAP_CLUSTER_XMIN_CLEANED) != 0
+		&& (HeapTupleHeaderXminFrozen(&saved) || (saved.t_infomask & HEAP_XMIN_INVALID) != 0
+			|| !TransactionIdIsNormal(HeapTupleHeaderGetRawXmin(&saved))))
+		return false;
+
+	if ((added & HEAP_CLUSTER_XMAX_CLEANED) != 0
+		&& ((saved.t_infomask & (HEAP_XMAX_INVALID | HEAP_XMAX_IS_MULTI)) != 0
+			|| HEAP_XMAX_IS_LOCKED_ONLY(saved.t_infomask)
+			|| !TransactionIdIsNormal(HeapTupleHeaderGetRawXmax(&saved))))
+		return false;
+
+	saved.t_infomask2 |= added;
+	return memcmp(&live, &saved, SizeofHeapTupleHeader) == 0;
+}
+
 static inline void
 cluster_heap_scan_capture_page(HeapScanDesc scan)
 {
@@ -382,6 +433,8 @@ extern bool cluster_heap_test_itl_update_same_page_failure_cleanup(void);
 extern void cluster_heap_test_itl_last_census_stats(
 	uint8 *locator_mask, uint8 *attempted_mask,
 	uint8 *terminal_mask, uint8 *terminal_count);
+extern uint32 cluster_heap_test_dml_authority_guard_mismatch_with_hook(
+	Buffer buffer, HeapTuple tuple, ClusterHeapDmlAuthorityGuardTestHook hook, void *hook_arg);
 extern bool cluster_heap_test_dml_authority_guard_recheck_with_hook(
 	Buffer buffer, HeapTuple tuple,
 	ClusterHeapDmlAuthorityGuardTestHook hook, void *hook_arg);

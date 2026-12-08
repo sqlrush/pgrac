@@ -1,26 +1,7 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_resource_x_requester_ingress.c
- *	  Test authenticated acquisition messages at requester ingress.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_resource_x_requester_ingress.c
- *
- * NOTES
- *	  Actual GCS receiver/admission and original PCM evidence/ACK
- *	  consumers. Session/capability observations are explicit environment
- *	  providers; native completion and unrelated service leaves must never
- *	  run in these cases. This suite does not qualify a complete ordinary
- *	  native acquisition.
- *
- *-------------------------------------------------------------------------
- */
+/* Actual GCS receiver/admission and original PCM evidence/ACK consumers.
+ * Session/capability observations are explicit environment providers; native
+ * completion and unrelated service leaves must never run in these cases.
+ * This suite does not qualify a complete ordinary native acquisition. */
 #include "postgres.h"
 #include "cluster/cluster_ic_router.h"
 #define gcs_block_resource_x_gate_session_snapshot_result ingress_prior_session
@@ -40,6 +21,14 @@ static PcmXSessionAuthResult ingress_session_gap = PCM_X_SESSION_AUTH_OK;
 static ClusterICDataObservation *ingress_data_carrier;
 static unsigned ingress_outer_hello_samples;
 static unsigned ingress_deferrals;
+static ClusterSemanticResourceXPeerOpenResult ingress_peer_open_override
+	= CLUSTER_SEMANTIC_RESOURCE_X_PEER_OPEN_NOT_CHECKED;
+static unsigned ingress_peer_open_override_count;
+static unsigned ingress_gate_snapshot_calls;
+static uint64 ingress_gate_freeze_generation;
+static unsigned ingress_gate_freeze_bump_on_sample;
+static unsigned ingress_gate_freeze_phase_on_sample;
+static unsigned ingress_gate_formation_bump_on_sample;
 
 static bool
 ingress_sample_hello(int32 node, uint32 required, uint32 *capability, uint32 *generation)
@@ -53,13 +42,69 @@ gcs_block_resource_x_gate_session_snapshot_result(const BufferTag *tag, Resource
 												  int32 *master, uint64 *session)
 {
 	UT_ASSERT_EQ(fake_lwlock_depth, 0);
-	if (!cluster_pcm_lock_resource_x_gate_snapshot(gate) || gate->phase != RESOURCE_X_GATE_OPEN)
+	memset(gate, 0, sizeof(*gate));
+	*master = -1;
+	*session = 0;
+	ingress_gate_snapshot_calls++;
+	if (ingress_gate_freeze_phase_on_sample != 0
+		&& ingress_gate_snapshot_calls == ingress_gate_freeze_phase_on_sample)
 		return PCM_X_SESSION_AUTH_INVALID;
+	if (!cluster_pcm_lock_resource_x_gate_snapshot(gate) || gate->phase != RESOURCE_X_GATE_OPEN) {
+		memset(gate, 0, sizeof(*gate));
+		return PCM_X_SESSION_AUTH_INVALID;
+	}
+	if (ingress_gate_freeze_bump_on_sample != 0
+		&& ingress_gate_snapshot_calls == ingress_gate_freeze_bump_on_sample)
+		ingress_gate_freeze_generation++;
+	gate->freeze_generation += ingress_gate_freeze_generation;
+	if (ingress_gate_formation_bump_on_sample != 0
+		&& ingress_gate_snapshot_calls == ingress_gate_formation_bump_on_sample)
+		gate->formation++;
 	*master = cluster_gcs_lookup_master(*tag);
 	*session = ingress_master_session + ingress_session_drift;
 	if (ingress_session_gap != PCM_X_SESSION_AUTH_OK)
 		return ingress_session_gap;
 	return PCM_X_SESSION_AUTH_OK;
+}
+
+static ResourceXApplyResult
+ingress_target_peer_capture(const ClusterSemanticAdmissionToken *admission, int32 peer_node,
+							uint32 authenticated_connection_generation, uint64 *authenticated_boot,
+							ClusterSemanticResourceXPeerOpenResult *observed)
+{
+	UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	if (ingress_peer_open_override_count > 0) {
+		ClusterSemanticResourceXPeerOpenResult raw = ingress_peer_open_override;
+
+		ingress_peer_open_override_count--;
+		if (observed != NULL)
+			*observed = raw;
+		if (authenticated_boot != NULL)
+			*authenticated_boot = 0;
+		if (!cluster_semantic_activation_recheck(admission))
+			return RESOURCE_X_APPLY_STALE;
+		switch (raw) {
+		case CLUSTER_SEMANTIC_RESOURCE_X_PEER_OPEN_AUTHORITY_UNAVAILABLE:
+		case CLUSTER_SEMANTIC_RESOURCE_X_PEER_OPEN_CAPABILITY_NOT_READY:
+		case CLUSTER_SEMANTIC_RESOURCE_X_PEER_OPEN_TABLE_TORN:
+		case CLUSTER_SEMANTIC_RESOURCE_X_PEER_OPEN_IMAGE_OBSERVATION_PENDING:
+			return RESOURCE_X_APPLY_BAD_STATE;
+		case CLUSTER_SEMANTIC_RESOURCE_X_PEER_OPEN_MATCH:
+			break;
+		default:
+			return RESOURCE_X_APPLY_STALE;
+		}
+	}
+	return gcs_block_resource_x_target_peer_capture_exact(
+		admission, peer_node, authenticated_connection_generation, authenticated_boot, observed);
+}
+
+static ResourceXApplyResult
+ingress_target_peer_result(const ClusterSemanticAdmissionToken *admission, int32 peer_node,
+						   uint32 authenticated_connection_generation)
+{
+	return ingress_target_peer_capture(admission, peer_node, authenticated_connection_generation,
+									   NULL, NULL);
 }
 
 static ResourceXApplyResult
@@ -128,7 +173,11 @@ ingress_terminal(void)
 #define cluster_ic_tier1_my_data_channel() 0
 #define cluster_pcm_lock_resource_x_requester_join_current_exact ingress_collect
 #define cluster_pcm_lock_resource_x_blocked_to_n_exact ingress_master_ack
+#define gcs_block_resource_x_target_peer_capture_exact ingress_target_peer_capture
+#define gcs_block_resource_x_target_peer_result_exact ingress_target_peer_result
 #include "test_cluster_resource_x_requester_ingress.inc"
+#undef gcs_block_resource_x_target_peer_result_exact
+#undef gcs_block_resource_x_target_peer_capture_exact
 #undef cluster_pcm_lock_resource_x_blocked_to_n_exact
 #undef cluster_pcm_lock_resource_x_requester_join_current_exact
 #undef cluster_ic_tier1_my_data_channel
@@ -162,6 +211,13 @@ ingress_begin(EvidenceFixture *f, int profile)
 	ingress_session_drift = false;
 	ingress_session_gap = PCM_X_SESSION_AUTH_OK;
 	ingress_deferrals = 0;
+	ingress_peer_open_override = CLUSTER_SEMANTIC_RESOURCE_X_PEER_OPEN_NOT_CHECKED;
+	ingress_peer_open_override_count = 0;
+	ingress_gate_snapshot_calls = 0;
+	ingress_gate_freeze_generation = 0;
+	ingress_gate_freeze_bump_on_sample = 0;
+	ingress_gate_freeze_phase_on_sample = 0;
+	ingress_gate_formation_bump_on_sample = 0;
 	ingress_last_master = ingress_last_requester = RESOURCE_X_APPLY_INVALID;
 	master_durable_admission = true;
 	master_durable_admission_depth = 0;
@@ -954,10 +1010,170 @@ UT_TEST(test_ingress_actual_compatible_source_ack_preserves_s_without_claiming_p
 	ready_ring_full = false;
 }
 
+/* Pre-gate peer observation gap (source_peer == BAD_STATE) skips the first
+ * gate snapshot in requester_join_ingress. Under post-cutover steady state
+ * (freeze_generation >= 1), defer_requester_join must not mistake the
+ * unsampled zero-initialized gate (phase 0 == RESOURCE_X_GATE_OPEN) for a
+ * freeze_generation drift and drop the one-shot frame as STALE. */
+UT_TEST(test_image_envelope_pre_gate_peer_gap_retains_with_nonzero_freeze_generation)
+{
+	/* leg 0: source!=master IMAGE_ENVELOPE, single AUTHORITY_UNAVAILABLE before
+	 *        first gate sample; defer recheck sees MATCH -> retain + immediate
+	 *        wake + replay APPLIED + CV broadcast + DUPLICATE
+	 * leg 1: source!=master IMAGE_ENVELOPE, AUTHORITY_UNAVAILABLE spans both
+	 *        requester_join_ingress and defer recheck -> retain with carrier
+	 *        freeze_generation == 3, then replay APPLIED once cleared
+	 * leg 2: source!=master IMAGE_ENVELOPE, TABLE_TORN spans both samples ->
+	 *        retain + immediate wake, then replay APPLIED once cleared
+	 * leg 3: source==master AUTHORITY_GRANT, single AUTHORITY_UNAVAILABLE before
+	 *        first gate sample -> retain + immediate wake + replay APPLIED */
+	for (int leg = 0; leg < 4; leg++) {
+		EvidenceFixture f;
+		ResourceXRequesterJoinSnapshot out;
+		ClusterICDataObservation carrier = { 0 };
+		ClusterICEnvelope env;
+		const ResourceXDecodedFrame *target;
+		unsigned wakes, broadcasts;
+
+		if (!ingress_begin(&f, leg == 3 ? 0 : 2)) {
+			UT_ASSERT(false);
+			return;
+		}
+		ingress_gate_freeze_generation = 3;
+		target = leg == 3 ? &f.decision : &f.image;
+		env = ingress_envelope(target);
+		ingress_data_carrier = &carrier;
+		ingress_outer_hello_samples = ingress_deferrals = 0;
+		ingress_requester_calls = 0;
+		ingress_gate_snapshot_calls = 0;
+		memset(&gcs_resource_x_data_retain_stats, 0, sizeof(gcs_resource_x_data_retain_stats));
+		wakes = source_drain_latch_wakes;
+		ingress_peer_open_override
+			= leg == 2 ? CLUSTER_SEMANTIC_RESOURCE_X_PEER_OPEN_TABLE_TORN
+					   : CLUSTER_SEMANTIC_RESOURCE_X_PEER_OPEN_AUTHORITY_UNAVAILABLE;
+		ingress_peer_open_override_count = (leg == 1 || leg == 2) ? 2 : 1;
+
+		UT_ASSERT(ingress_deliver_as(target, env));
+		/* First gate sample was skipped; only defer_requester_join sampled gate. */
+		UT_ASSERT_EQ(ingress_gate_snapshot_calls, 1);
+		UT_ASSERT_EQ(ingress_deferrals, 1);
+		UT_ASSERT_EQ(gcs_resource_x_data_retain_stats.retained, 1);
+		UT_ASSERT_EQ(gcs_resource_x_data_retain_stats.dropped_contradiction, 0);
+		UT_ASSERT_EQ(ingress_outer_hello_samples, 1);
+		UT_ASSERT_EQ(carrier.connection_generation, 61);
+		UT_ASSERT_EQ(carrier.record_generation, 77);
+		UT_ASSERT_EQ(carrier.freeze_generation, 3);
+		if (leg != 1)
+			UT_ASSERT(source_drain_latch_wakes > wakes);
+		UT_ASSERT_EQ(ingress_snapshot(&f, &out), RESOURCE_X_APPLY_NOT_FOUND);
+
+		if (ingress_deferrals == 1) {
+			broadcasts = fake_cv_broadcast_count;
+			UT_ASSERT(ingress_deliver_as(target, env));
+			UT_ASSERT_EQ(ingress_outer_hello_samples, 1);
+			UT_ASSERT_EQ(ingress_deferrals, 1);
+			UT_ASSERT_EQ(ingress_last_requester, RESOURCE_X_APPLY_APPLIED);
+			UT_ASSERT_EQ(gcs_resource_x_data_retain_stats.replayed_applied, 1);
+			UT_ASSERT(fake_cv_broadcast_count > broadcasts);
+			UT_ASSERT_EQ(ingress_snapshot(&f, &out), RESOURCE_X_APPLY_BAD_STATE);
+			UT_ASSERT(out.flags & RESOURCE_X_REQUESTER_JOIN_ACQUIRE);
+			UT_ASSERT(out.flags & RESOURCE_X_REQUESTER_JOIN_EVIDENCE_COMPLETE);
+			if (leg != 3) {
+				UT_ASSERT(out.flags & RESOURCE_X_REQUESTER_JOIN_HAS_IMAGE);
+				UT_ASSERT_EQ(out.image_source_node, 2);
+			}
+			UT_ASSERT(ingress_deliver_as(target, env));
+			UT_ASSERT_EQ(ingress_last_requester, RESOURCE_X_APPLY_DUPLICATE);
+			UT_ASSERT_EQ(gcs_resource_x_data_retain_stats.replayed_duplicate, 1);
+			UT_ASSERT_EQ(ingress_deferrals, 1);
+		}
+		ingress_data_carrier = NULL;
+	}
+}
+
+/* Genuine freeze_generation, gate phase, formation, session, or peer
+ * contradictions must still be rejected as STALE without deferring or joining. */
+UT_TEST(test_defer_requester_join_keeps_real_freeze_and_identity_contradictions_stale)
+{
+	/* neg 0: first gate WAS sampled (freeze=3), then freeze advances to 4
+	 *        before defer_requester_join re-samples -> STALE drop
+	 * neg 1: already retained carrier (freeze=3) replays through a pre-gate
+	 *        peer BAD_STATE after freeze advances to 4 -> carrier fence STALE drop
+	 * neg 2: pre-gate peer BAD_STATE enters defer while gate is FROZEN -> STALE
+	 * neg 3: pre-gate peer BAD_STATE enters defer after formation drift -> STALE
+	 * neg 4: pre-gate peer BAD_STATE enters defer after master session drift -> STALE
+	 * neg 5: pre-gate peer BAD_STATE enters defer and recheck sees CAPABILITY_DRIFT -> STALE */
+	for (int neg = 0; neg < 6; neg++) {
+		EvidenceFixture f;
+		ResourceXRequesterJoinSnapshot out;
+		ClusterICDataObservation carrier = { 0 };
+		ClusterICEnvelope env;
+
+		if (!ingress_begin(&f, 2)) {
+			UT_ASSERT(false);
+			return;
+		}
+		ingress_gate_freeze_generation = 3;
+		env = ingress_envelope(&f.image);
+		ingress_data_carrier = &carrier;
+		ingress_outer_hello_samples = ingress_deferrals = 0;
+		ingress_gate_snapshot_calls = 0;
+		memset(&gcs_resource_x_data_retain_stats, 0, sizeof(gcs_resource_x_data_retain_stats));
+
+		if (neg == 0) {
+			/* First gate sample sees freeze=3; session gap triggers defer;
+			 * second sample inside defer sees freeze=4 -> must reject STALE. */
+			ingress_session_gap = PCM_X_SESSION_AUTH_SLOT_TORN;
+			ingress_gate_freeze_bump_on_sample = 2;
+			UT_ASSERT(ingress_deliver_as(&f.image, env));
+			UT_ASSERT_EQ(ingress_gate_snapshot_calls, 2);
+			UT_ASSERT_EQ(ingress_deferrals, 0);
+			UT_ASSERT_EQ(gcs_resource_x_data_retain_stats.retained, 0);
+			UT_ASSERT_EQ(gcs_resource_x_data_retain_stats.dropped_contradiction, 1);
+			UT_ASSERT_EQ(ingress_snapshot(&f, &out), RESOURCE_X_APPLY_NOT_FOUND);
+		} else if (neg == 1) {
+			/* Retain cleanly at freeze=3, then bump freeze to 4 and replay
+			 * with a pre-gate peer gap: carrier->freeze_generation must reject. */
+			ingress_peer_open_override
+				= CLUSTER_SEMANTIC_RESOURCE_X_PEER_OPEN_AUTHORITY_UNAVAILABLE;
+			ingress_peer_open_override_count = 1;
+			UT_ASSERT(ingress_deliver_as(&f.image, env));
+			UT_ASSERT_EQ(ingress_deferrals, 1);
+			UT_ASSERT_EQ(carrier.freeze_generation, 3);
+			ingress_gate_freeze_generation = 4;
+			ingress_peer_open_override
+				= CLUSTER_SEMANTIC_RESOURCE_X_PEER_OPEN_AUTHORITY_UNAVAILABLE;
+			ingress_peer_open_override_count = 1;
+			UT_ASSERT(ingress_deliver_as(&f.image, env));
+			UT_ASSERT_EQ(ingress_deferrals, 1);
+			UT_ASSERT_EQ(gcs_resource_x_data_retain_stats.dropped_contradiction, 1);
+			UT_ASSERT_EQ(ingress_snapshot(&f, &out), RESOURCE_X_APPLY_NOT_FOUND);
+		} else {
+			ingress_peer_open_override
+				= CLUSTER_SEMANTIC_RESOURCE_X_PEER_OPEN_AUTHORITY_UNAVAILABLE;
+			ingress_peer_open_override_count = 1;
+			if (neg == 2)
+				ingress_gate_freeze_phase_on_sample = 1;
+			else if (neg == 3)
+				ingress_gate_formation_bump_on_sample = 1;
+			else if (neg == 4)
+				ingress_session_drift = true;
+			else if (neg == 5)
+				bootstrap_ingress_generation = 62;
+			UT_ASSERT(ingress_deliver_as(&f.image, env));
+			UT_ASSERT_EQ(ingress_deferrals, 0);
+			UT_ASSERT_EQ(gcs_resource_x_data_retain_stats.retained, 0);
+			UT_ASSERT_EQ(gcs_resource_x_data_retain_stats.dropped_contradiction, 1);
+			UT_ASSERT_EQ(ingress_snapshot(&f, &out), RESOURCE_X_APPLY_NOT_FOUND);
+		}
+		ingress_data_carrier = NULL;
+	}
+}
+
 int
 main(void)
 {
-	UT_PLAN(24);
+	UT_PLAN(26);
 	UT_RUN(test_ingress_classifier_recognizes_all_complete_carriers);
 	UT_RUN(test_routed_master_ACK_keeps_original_receiver_hello);
 	UT_RUN(test_type14_replay_uses_original_DATA_hello);
@@ -982,6 +1198,8 @@ main(void)
 	UT_RUN(test_ingress_coincident_roles_do_not_silently_discard_either_consumer);
 	UT_RUN(test_ingress_malformed_complete_candidate_never_falls_back);
 	UT_RUN(test_ingress_actual_compatible_source_ack_preserves_s_without_claiming_pi);
+	UT_RUN(test_image_envelope_pre_gate_peer_gap_retains_with_nonzero_freeze_generation);
+	UT_RUN(test_defer_requester_join_keeps_real_freeze_and_identity_contradictions_stale);
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;
 }

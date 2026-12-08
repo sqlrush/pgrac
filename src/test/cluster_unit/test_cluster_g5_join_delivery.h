@@ -1,23 +1,4 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_g5_join_delivery.h
- *	  Deliver requests to independent native buffers.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_g5_join_delivery.h
- *
- * NOTES
- *	  Both requesters use the same backing file and separate native
- *	  buffers.
- *
- *-------------------------------------------------------------------------
- */
+/* Both requesters use the same backing file and separate native buffers. */
 #include "test_cluster_native_clean_evict.inc"
 
 static uint64 join_fresh_sequence;

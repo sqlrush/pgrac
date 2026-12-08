@@ -14,14 +14,8 @@
  * src/backend/storage/lmgr/condition_variable.c
  *
  *-------------------------------------------------------------------------
- */
-
-/*
- * PGRAC MODIFICATIONS
- * Modified by: SqlRush <sqlrush@gmail.com>
- *
- * Allow a waiter to recheck its stop predicate after a latch wakeup
- * and distinguish a signal, timeout and predicate change.
+ 
+ * PGRAC: cluster modifications
  */
 
 #include "postgres.h"

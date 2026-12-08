@@ -963,6 +963,8 @@ wb_background(void)
 void
 cluster_pi_writeback_bgwriter_quiesced_v1(void)
 {
+	bool was_quiesced;
+
 	/* The original BG loop calls after its ordinary flush pass has returned
 	 * or was suppressed. Existing WB I/O is independently retained below. */
 	if (MyBackendType != B_BG_WRITER || wb_shared == NULL || CritSectionCount != 0
@@ -973,6 +975,7 @@ cluster_pi_writeback_bgwriter_quiesced_v1(void)
 	if (cluster_shared_config && MyProc != NULL)
 		wb_cleanup_register();
 	SpinLockAcquire(&wb_shared->lock);
+	was_quiesced = wb_shared->bgwriter_flush_quiesced;
 	wb_shared->bgwriter_flush_quiesced = true;
 	if (cluster_shared_config && MyProc != NULL && wb_shared->bgwriter_pid == 0
 		&& wb_shared->bgwriter_procno == -1) {
@@ -980,6 +983,8 @@ cluster_pi_writeback_bgwriter_quiesced_v1(void)
 		wb_shared->bgwriter_procno = MyProc->pgprocno;
 	}
 	SpinLockRelease(&wb_shared->lock);
+	if (!was_quiesced)
+		cluster_lmon_wakeup();
 }
 
 /* After protocol close there are no more writeback requests. Keep the
@@ -2572,7 +2577,8 @@ cluster_pi_writeback_bgwriter_needs_wakeup_v1(void)
 		   && wb_shared->inbound_revision != wb_seen_queue_revision)
 		  || (wb_shared->inbound_version == WB_LOCAL_SOURCE && wb_shared->source_yielded_us
 			  && (wb_shared->inbound_state == WB_QUEUED || wb_shared->inbound_state == WB_RUNNING)
-			  && wb_shared->inbound_revision != wb_seen_offer_revision);
+			  && wb_shared->inbound_revision != wb_seen_offer_revision)
+		  || (cluster_normal_stop_requested() && !wb_shared->bgwriter_flush_quiesced);
 	SpinLockRelease(&wb_shared->lock);
 	return runnable;
 }
@@ -4066,7 +4072,9 @@ cluster_pi_writeback_lmon_tick_v1(void)
 ClusterNormalStopPollResult
 cluster_pi_writeback_normal_stop_poll_v1(const char **reason)
 {
-	bool active, invalid;
+	bool active, invalid, wake_bg = false;
+	int32 bg_procno = -1, bg_pid = 0;
+
 	if (reason != NULL)
 		*reason = NULL;
 	if (!cluster_shared_config)
@@ -4086,7 +4094,16 @@ cluster_pi_writeback_normal_stop_poll_v1(const char **reason)
 			 || (wb_shared->inbound_state == WB_REPLIED && wb_shared->reply_pending)
 			 || wb_shared->checkpointer_pid != 0
 			 || (cluster_normal_stop_requested() && !wb_shared->bgwriter_flush_quiesced);
+	if (!invalid && cluster_normal_stop_requested() && !wb_shared->bgwriter_flush_quiesced) {
+		wake_bg = true;
+		bg_procno = wb_shared->bgwriter_procno;
+		bg_pid = wb_shared->bgwriter_pid;
+	}
 	SpinLockRelease(&wb_shared->lock);
+	if (wake_bg && ProcGlobal != NULL && bg_procno >= 0
+		&& (uint32)bg_procno < ProcGlobal->allProcCount && bg_pid > 0
+		&& ProcGlobal->allProcs[bg_procno].pid == bg_pid)
+		SetLatch(&ProcGlobal->allProcs[bg_procno].procLatch);
 	if (invalid) {
 		if (reason != NULL)
 			*reason = "PI_WRITEBACK_STATE_INVALID";

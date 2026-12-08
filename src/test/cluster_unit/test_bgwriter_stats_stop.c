@@ -1,25 +1,6 @@
-/*-------------------------------------------------------------------------
- *
- * test_bgwriter_stats_stop.c
- *	  Exercise background writer and checkpointer shutdown.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_bgwriter_stats_stop.c
- *
- * NOTES
- *	  The scheduler controls only when the two native loops receive their
- *	  latch. No sleeps or OS scheduling assumptions. Run each case in a
- *	  fresh child so the real assertion handler and signal status reach
- *	  the TAP parent.
- *
- *-------------------------------------------------------------------------
- */
+/* The scheduler controls only when the two native loops receive their latch.
+ * No sleeps or OS scheduling assumptions. Run each case in a fresh child so
+ * the real assertion handler and signal status reach the TAP parent. */
 #include "postgres.h"
 #include "miscadmin.h"
 #include "utils/pgstat_internal.h"
@@ -56,7 +37,7 @@ static bool requested = true, closed, parked, lost, persisted;
 static bool pgstat_server_shutdown_follower;
 static int64 persisted_clean;
 static bool pgstat_is_initialized = true, pgstat_is_shutdown;
-static int service, dirty, wal, forced, turns, bg_wakes, cp_wakes;
+static int service, dirty, wal, forced, turns, bg_wakes, cp_wakes, lmon_wakes;
 static bool park_first, drain_first;
 static jmp_buf dispatch, failure;
 static struct {
@@ -162,6 +143,7 @@ WaitLatch(Latch *l, int events, long timeout, uint32 wait_event)
 #define cluster_normal_stop_protocol_closed() closed
 #define cluster_storage_quorum_now_us() UINT64_C(100)
 #define wb_cleanup_register() ((void)0)
+#define cluster_lmon_wakeup() (++lmon_wakes)
 #include "writeback.inc"
 #include "wait.inc"
 
@@ -247,7 +229,7 @@ main(int argc, char **argv)
 	if (strcmp(argv[1], "ordinary") == 0) {
 		requested = false;
 		pass();
-		return !(dirty == 1 && service == 1 && wal == 1 && !parked);
+		return !(dirty == 1 && service == 1 && wal == 1 && !parked && lmon_wakes == 0);
 	}
 	if (strcmp(argv[1], "nested_wake") == 0) {
 		nested_wake = true;
@@ -261,7 +243,7 @@ main(int argc, char **argv)
 	}
 	if (drain_first) {
 		pass();
-		Assert(service == 1 && dirty == 0 && wal == 1);
+		Assert(service == 1 && dirty == 0 && wal == 1 && lmon_wakes == 1);
 	}
 	registration.bgwriter_flush_quiesced = true;
 	PendingBgWriterStats.buf_written_clean = 2;

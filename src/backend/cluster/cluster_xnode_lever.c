@@ -49,6 +49,7 @@
 #include "cluster/cluster_conf.h"
 #include "cluster/cluster_epoch.h"
 #include "cluster/cluster_guc.h"
+#include "cluster/cluster_runtime_visibility.h"
 #include "cluster/cluster_shmem.h"
 #include "cluster/cluster_xnode_lever.h"
 #include "storage/proc.h"
@@ -134,10 +135,12 @@ cluster_xnode_lever_shmem_register(void)
 /* Direct-mapped exact-key memo (backend-local static storage, O(1) gen reset). */
 #define CLUSTER_VIS_MEMO_SLOTS 4096
 
-/* 4-way set-associative by-xid terminal memo (8192 * 4 = 32768 entries,
- * backend-local static BSS, zero shmem, O(1) generation retirement). */
-#define CLUSTER_VIS_XID_MEMO_SETS 8192
-#define CLUSTER_VIS_XID_MEMO_WAYS 4
+/* 8-way set-associative LRU by-xid terminal/bound memo (4096 * 8 = 32768
+ * entries = 768 KiB backend-local static BSS, zero shmem, O(1) generation
+ * retirement).  8 ways keeps conflict evictions near zero at 15k+ distinct
+ * remote xids without increasing memory footprint. */
+#define CLUSTER_VIS_XID_MEMO_SETS 4096
+#define CLUSTER_VIS_XID_MEMO_WAYS 8
 
 /* Backend-local open-addressed distinct remote (origin, xid) tracker for
  * per-scan/per-xact remote visibility accounting (65536 * 8B = 512 KiB BSS). */
@@ -158,10 +161,12 @@ typedef struct ClusterVisXidMemoEntry {
 	uint32 cluster_epoch;
 	TransactionId local_xid;
 	uint16 origin_node_id;
-	uint8 status; /* COMMITTED or ABORTED only */
-	uint8 _pad;
+	uint8 status;	/* COMMITTED or ABORTED only */
+	uint8 is_bound; /* 1 iff status == COMMITTED and commit_scn is an upper bound */
 	SCN commit_scn;
 } ClusterVisXidMemoEntry;
+
+StaticAssertDecl(sizeof(ClusterVisXidMemoEntry) == 24, "by-xid memo entry size");
 
 typedef struct ClusterRtvisXidSeenEntry {
 	TransactionId xid;
@@ -173,7 +178,6 @@ static ClusterVisMemoEntry cluster_vis_memo[CLUSTER_VIS_MEMO_SLOTS];
 static ClusterVisXidMemoEntry cluster_vis_xid_memo[CLUSTER_VIS_XID_MEMO_SETS]
 												  [CLUSTER_VIS_XID_MEMO_WAYS];
 static uint32 cluster_vis_memo_gen;
-static uint32 cluster_vis_xid_memo_rr;
 static LocalTransactionId cluster_vis_memo_lxid;
 static uint64 cluster_vis_memo_epoch;
 
@@ -477,15 +481,35 @@ cluster_vis_memo_install(const ClusterTTStatusKey *key, uint8 status, SCN commit
 	rtvis_scan_stats.memo_installs++;
 }
 
+static inline bool
+vis_memo_by_xid_entry_valid(uint8 status, SCN commit_scn, bool is_bound)
+{
+	if (is_bound)
+		return status == CLUSTER_TT_STATUS_COMMITTED && SCN_VALID(commit_scn);
+	return vis_memo_status_terminal(status, commit_scn);
+}
+
+static inline void
+vis_memo_xid_promote_mru(ClusterVisXidMemoEntry *set, int from_way,
+						 const ClusterVisXidMemoEntry *entry)
+{
+	int i;
+
+	for (i = from_way; i > 0; i--)
+		set[i] = set[i - 1];
+	set[0] = *entry;
+}
+
 bool
 cluster_vis_memo_probe_by_xid(uint16 origin_node_id, uint32 cluster_epoch, TransactionId local_xid,
-							  uint8 *status_out, SCN *scn_out)
+							  SCN read_scn, uint8 *status_out, SCN *scn_out, bool *is_bound_out)
 {
 	uint64 epoch = 0;
 	uint32 set_idx;
+	ClusterVisXidMemoEntry *set;
 	int way;
 
-	if (status_out == NULL || scn_out == NULL)
+	if (status_out == NULL || scn_out == NULL || is_bound_out == NULL)
 		return false;
 	if (!vis_memo_domain_active(&epoch))
 		return false;
@@ -494,21 +518,38 @@ cluster_vis_memo_probe_by_xid(uint16 origin_node_id, uint32 cluster_epoch, Trans
 		return false;
 
 	set_idx = vis_memo_xid_set(origin_node_id, cluster_epoch, local_xid);
+	set = cluster_vis_xid_memo[set_idx];
 	for (way = 0; way < CLUSTER_VIS_XID_MEMO_WAYS; way++) {
-		ClusterVisXidMemoEntry *e = &cluster_vis_xid_memo[set_idx][way];
+		ClusterVisXidMemoEntry *e = &set[way];
 
 		if (e->gen != cluster_vis_memo_gen)
 			continue;
 		if (e->origin_node_id == origin_node_id && e->cluster_epoch == cluster_epoch
 			&& e->local_xid == local_xid) {
-			Assert(vis_memo_status_terminal(e->status, e->commit_scn));
-			*status_out = e->status;
-			*scn_out = e->commit_scn;
+			ClusterVisXidMemoEntry hit = *e;
+
+			Assert(vis_memo_by_xid_entry_valid(hit.status, hit.commit_scn, hit.is_bound != 0));
+			/*
+			 * A cached COMMITTED_BELOW_HORIZON bound decides for read_scn iff
+			 * the canonical visibility gate admits it (exact same comparison
+			 * and boundary polarity as the origin-verdict caller).  Otherwise
+			 * treat as a miss so the caller re-queries origin normally.
+			 */
+			if (hit.is_bound != 0
+				&& !cluster_vis_committed_bound_admissible(hit.commit_scn, read_scn))
+				return false;
+			if (way > 0)
+				vis_memo_xid_promote_mru(set, way, &hit);
+			*status_out = hit.status;
+			*scn_out = hit.commit_scn;
+			*is_bound_out = (hit.is_bound != 0);
 			if (ClusterXnodeLeverCtl != NULL)
 				pg_atomic_fetch_add_u64(&ClusterXnodeLeverCtl->c_memo_hit_count, 1);
 			rtvis_scan_stats_sync_domain();
 			rtvis_scan_stats.memo_hits++;
 			rtvis_scan_stats.by_xid_memo_hits++;
+			if (hit.is_bound != 0)
+				rtvis_scan_stats.bound_memo_hits++;
 			rtvis_xid_seen_record(origin_node_id, local_xid);
 			return true;
 		}
@@ -518,43 +559,65 @@ cluster_vis_memo_probe_by_xid(uint16 origin_node_id, uint32 cluster_epoch, Trans
 
 void
 cluster_vis_memo_install_by_xid(uint16 origin_node_id, uint32 cluster_epoch,
-								TransactionId local_xid, uint8 status, SCN commit_scn)
+								TransactionId local_xid, uint8 status, SCN commit_scn,
+								bool is_bound)
 {
 	uint64 epoch = 0;
 	uint32 set_idx;
+	ClusterVisXidMemoEntry *set;
+	ClusterVisXidMemoEntry entry;
+	SCN norm_scn;
 	int way;
-	int target_way = -1;
-	ClusterVisXidMemoEntry *e;
+	int match_way = -1;
+	int empty_way = -1;
+	int target_way;
 
 	if (!vis_memo_domain_active(&epoch))
 		return;
 	if (cluster_epoch != (uint32)epoch || origin_node_id >= CLUSTER_MAX_NODES
 		|| !TransactionIdIsNormal(local_xid))
 		return;
-	if (!vis_memo_status_terminal(status, commit_scn))
-		return; /* 8.A: only immutable exact terminal facts enter */
+	if (!vis_memo_by_xid_entry_valid(status, commit_scn, is_bound))
+		return; /* 8.A: only immutable terminal outcomes or valid committed bounds enter */
 
+	norm_scn = (status == CLUSTER_TT_STATUS_COMMITTED) ? commit_scn : InvalidScn;
 	set_idx = vis_memo_xid_set(origin_node_id, cluster_epoch, local_xid);
+	set = cluster_vis_xid_memo[set_idx];
 	for (way = 0; way < CLUSTER_VIS_XID_MEMO_WAYS; way++) {
-		e = &cluster_vis_xid_memo[set_idx][way];
+		ClusterVisXidMemoEntry *e = &set[way];
+
 		if (e->gen == cluster_vis_memo_gen && e->origin_node_id == origin_node_id
 			&& e->cluster_epoch == cluster_epoch && e->local_xid == local_xid) {
-			target_way = way;
+			match_way = way;
 			break;
 		}
-		if (e->gen != cluster_vis_memo_gen && target_way < 0)
-			target_way = way;
+		if (e->gen != cluster_vis_memo_gen && empty_way < 0)
+			empty_way = way;
 	}
-	if (target_way < 0)
-		target_way = (int)((cluster_vis_xid_memo_rr++) & (CLUSTER_VIS_XID_MEMO_WAYS - 1));
 
-	e = &cluster_vis_xid_memo[set_idx][target_way];
-	e->gen = cluster_vis_memo_gen;
-	e->cluster_epoch = cluster_epoch;
-	e->local_xid = local_xid;
-	e->origin_node_id = origin_node_id;
-	e->status = status;
-	e->commit_scn = (status == CLUSTER_TT_STATUS_COMMITTED) ? commit_scn : InvalidScn;
+	if (match_way >= 0) {
+		const ClusterVisXidMemoEntry *cur = &set[match_way];
+
+		/* Exact outcome always takes precedence over a bound; never downgrade. */
+		if (cur->is_bound == 0 && is_bound)
+			return;
+		/* Between two bounds, retain the tighter (smaller) upper bound. */
+		if (cur->is_bound != 0 && is_bound && scn_time_cmp(norm_scn, cur->commit_scn) >= 0)
+			return;
+		target_way = match_way;
+	} else {
+		target_way = (empty_way >= 0) ? empty_way : (CLUSTER_VIS_XID_MEMO_WAYS - 1);
+	}
+
+	entry.gen = cluster_vis_memo_gen;
+	entry.cluster_epoch = cluster_epoch;
+	entry.local_xid = local_xid;
+	entry.origin_node_id = origin_node_id;
+	entry.status = status;
+	entry.is_bound = is_bound ? 1 : 0;
+	entry.commit_scn = norm_scn;
+	vis_memo_xid_promote_mru(set, target_way, &entry);
+
 	if (ClusterXnodeLeverCtl != NULL)
 		pg_atomic_fetch_add_u64(&ClusterXnodeLeverCtl->c_memo_install_count, 1);
 	rtvis_scan_stats_sync_domain();

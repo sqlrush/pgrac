@@ -77,7 +77,7 @@ CLUSTER_UNIT_CRYPTOHASH_O = $(top_builddir)/src/common/cryptohash.o \
 endif
 
 # Test source files (each becomes a standalone executable)
-TESTS = test_cluster_relation_size test_cluster_vm_read_visibility test_cluster_heap_maintenance test_cluster_vacuum_shared_mx test_cluster_heap_cr_reuse test_cluster_buffer_cr test_cluster_buffer_mapping test_cluster_pi_contribution_stream test_cluster_drop_work test_cluster_smgr_drop test_cluster_shared_fs_drop test_cluster_formation_restart test_cluster_basic test_cluster_version test_cluster_backend_types test_cluster_port_runtime \
+TESTS = test_cluster_relation_size test_cluster_vm_read_visibility test_cluster_heap_maintenance test_cluster_vacuum_shared_mx test_cluster_heap_cr_reuse test_cluster_buffer_cr test_cluster_buffer_mapping test_cluster_pi_contribution_stream test_cluster_drop_work test_cluster_smgr_drop test_cluster_shared_fs_drop test_cluster_space_drop_probe test_cluster_formation_restart test_cluster_basic test_cluster_version test_cluster_backend_types test_cluster_port_runtime \
         test_cluster_initdb_wal test_cluster_initdb_base test_cluster_initdb_side test_cluster_initdb_relmap test_cluster_initdb_config test_cluster_initdb_origin test_cluster_initdb_common test_cluster_catalog_manifest test_cluster_catalog_init test_cluster_catalog_startup test_cluster_initdb_tree test_cluster_initdb_cohort \
         test_pgrac_control_binding test_pgrac_protected_set test_pgrac_fenced_drain test_pgrac_fenced_pacemaker test_pgrac_fenced_cib \
         test_pgrac_fenced_map_filter test_pgrac_fenced_drain_sign_filter \
@@ -87,8 +87,8 @@ TESTS = test_cluster_relation_size test_cluster_vm_read_visibility test_cluster_
         test_cluster_native_itl_trace test_cluster_tt_terminal_trace test_cluster_update_trace test_cluster_wait_resources test_cluster_content_trace test_cluster_content_trace_exec test_cluster_pcm_service_trace test_cluster_tx_identity_trace test_cluster_cr_dependency test_cluster_startup_exit test_cluster_config_members test_cluster_config_mount \
         test_cluster_heap_prepare_diagnostic test_cluster_generic_version test_cluster_generic_redo \
         test_cluster_r4_production_reachability test_cluster_heap_update_temp_lock test_cluster_heap_dml_lifetime \
-        test_cluster_gcs_reqid test_cluster_ctrc_cleaner test_cluster_ctrc_successor_fence test_cluster_ctrc_dispatch test_cluster_heap_receipt \
-        test_cluster_ctrc_capacity test_cluster_undo_cleaner_capacity test_cluster_ctrc_itl_reuse test_cluster_normal_stop test_cluster_ic_chunk_stop test_cluster_gcs_stop test_cluster_sinval_stop test_cluster_catalog_inval test_cluster_ges_holder test_cluster_ko_relation_scan test_cluster_ko_current_admission test_cluster_storage_quorum test_cluster_storage_corosync test_cluster_storage_sql_route test_cluster_storage_backend test_cluster_ko_stop test_cluster_ko_wait_trace test_cluster_ko_extend_range test_cluster_ko_extend_recovery test_cluster_rdma_stop test_cluster_rdma_stop_disabled test_cluster_ic_stop \
+        test_cluster_gcs_reqid test_cluster_ctrc_cleaner test_cluster_ctrc_successor_fence test_cluster_ctrc_drop_retire test_cluster_ctrc_dispatch test_cluster_heap_receipt \
+        test_cluster_ctrc_capacity test_cluster_undo_cleaner_capacity test_cluster_ctrc_itl_reuse test_cluster_normal_stop test_cluster_ic_chunk_stop test_cluster_gcs_stop test_cluster_sinval_stop test_cluster_catalog_inval test_cluster_ges_holder test_cluster_ko_relation_scan test_cluster_ko_current_admission test_cluster_storage_quorum test_cluster_storage_corosync test_cluster_storage_sql_route test_cluster_storage_backend test_cluster_ko_stop test_cluster_ko_drop_retire test_cluster_ko_wait_trace test_cluster_ko_extend_range test_cluster_ko_extend_recovery test_cluster_rdma_stop test_cluster_rdma_stop_disabled test_cluster_rdma_scn_observe test_cluster_ic_stop \
         test_cluster_bufmgr_stop test_cluster_allocation_stop test_cluster_hw_cold test_cluster_hw_initdb test_cluster_shared_parameters test_cluster_shared_config_alter test_cluster_checkpoint_pi_tick test_cluster_native_wal_stop test_cluster_checkpointer_stop test_cluster_postmaster_stop test_cluster_xnode_profile test_cluster_adg \
         test_cluster_xnode_lever test_cluster_ges_handoff \
         test_cluster_reverse_key test_cluster_hw_lease test_cluster_pi_shadow \
@@ -446,7 +446,7 @@ test_cluster_backup: test_cluster_backup.c unit_test.h $(CLUSTER_VERSION_O) \
 # separate rules because they also link additional cluster_*.o
 # objects (the test files stub the PG backend symbols those
 # objects reference).
-SIMPLE_TESTS = $(filter-out test_cluster_current_mx_publication_cassert test_cluster_current_mx_publication_nocassert test_cluster_native_itl_trace test_cluster_catalog_trace test_cluster_grd_capacity test_cluster_grd_dsa test_cluster_cr_shared_route test_cluster_tt_rollback_entry test_cluster_drop_work test_cluster_smgr_drop test_cluster_shared_fs_drop test_cluster_formation_restart test_cluster_cold_recovery_validate test_cluster_cold_recovery_io test_cluster_cold_recovery_complete test_cluster_recovery_merge_seal test_cluster_recovery_merge_complete test_cluster_typed_redo test_cluster_cold_recovery_space test_cluster_cold_recovery_space_refail test_cluster_cold_recovery_refail test_cluster_cold_recovery_replay test_cluster_cold_recovery_plan test_cluster_cold_recovery_decode test_cluster_cold_recovery_startup test_cluster_update_trace test_cluster_wait_resources test_cluster_content_trace test_cluster_content_trace_exec test_cluster_pcm_service_trace test_cluster_tx_identity_trace test_cluster_ic_tier1_partial test_cluster_lms_outbound test_cluster_guc test_cluster_shmem test_cluster_signal test_cluster_views test_cluster_gviews test_cluster_ic test_cluster_conf test_cluster_ic_mock test_cluster_inject test_cluster_pgstat test_cluster_debug test_cluster_shared_fs test_cluster_shared_fs_sharedfs test_cluster_shared_fs_block_device test_cluster_smgr test_cluster_startup_phase test_cluster_authority_storage test_cluster_serving_sample test_cluster_lmon test_cluster_lck test_cluster_diag test_cluster_stats test_cluster_cssd test_cluster_qvotec test_cluster_voting_disk_io test_cluster_quorum_decision test_cluster_scn test_cluster_scn_frontier test_cluster_adg test_cluster_epoch test_cluster_epoch_ballot_codec test_cluster_fence test_cluster_reconfig test_cluster_ges test_cluster_grd_outbound test_cluster_grd test_cluster_grd_starvation test_cluster_lmd test_cluster_lmd_graph test_cluster_lmd_groups test_cluster_lmd_wait_state test_cluster_cancel_token test_cluster_lmd_probe_collector test_cluster_lock_acquire test_cluster_advisory test_cluster_terminal_authority test_cluster_retention test_cluster_visibility_variants test_cluster_writer_chain test_cluster_tt_2pc test_cluster_stage3_acceptance test_cluster_undo_buf test_cluster_block_apply test_cluster_thread_apply test_cluster_thread_replay test_cluster_thread_driver test_cluster_thread_orchestrator test_cluster_write_fence test_cluster_write_fence_durable test_cluster_write_fence_cache test_cluster_stage4_acceptance test_cluster_stage5_integrated_acceptance test_cluster_stage5_beta_acceptance test_cluster_ges_mode test_cluster_sequence test_cluster_shared_catalog test_cluster_hw test_cluster_dl test_cluster_extend_gate test_cluster_recovery_serial test_cluster_ts test_cluster_ko test_cluster_hw_snapshot test_cluster_cf_authority test_cluster_control_root test_cluster_recovery_duty test_cluster_formation_witness test_cluster_cf_storage test_cluster_cf_enqueue test_cluster_cf_phase2 test_cluster_cf_stats test_cluster_hang test_cluster_hang_resolve test_cluster_cr_server_policy test_cluster_touched_peers test_cluster_clean_leave test_cluster_membership test_cluster_node_remove test_cluster_resolver_cache test_cluster_backup test_cluster_hang_acceptance test_cluster_gcs_reqid test_cluster_runtime_visibility test_cluster_xid_stripe test_cluster_mxid_stripe test_cluster_share_barrier test_cluster_heap_barrier test_cluster_bufmgr_pcm_hook test_cluster_cr test_cluster_cr_admit test_cluster_cr_admit_stat test_cluster_cr_cache test_cluster_cr_coordinator test_cluster_cr_key test_cluster_cr_lifecycle test_cluster_cr_pool test_cluster_cr_tuple test_cluster_cr_tuple_stat test_cluster_gcs_block test_cluster_gcs_block_2way test_cluster_gcs_block_3way test_cluster_gcs_block_lost_write test_cluster_gcs_block_retransmit test_cluster_gcs_block_dedup_reclaim test_cluster_gcs_block_dedup_htab test_cluster_gcs_dispatch test_cluster_ges_handoff test_cluster_heap_lock_tuple test_cluster_hw_lease test_cluster_ic_envelope test_cluster_ic_router test_cluster_itl_cleanout test_cluster_itl_cleanout_perf test_cluster_itl_reader_real_triple test_cluster_itl_touch test_cluster_active_itl_transfer test_cluster_itl_wal test_cluster_multixact test_cluster_multixact_current test_cluster_multixact_served test_cluster_pcm_lock test_cluster_pcm_own test_cluster_pcm_direct_init test_cluster_perf_gates test_cluster_recovery_merge test_cluster_recovery_plan test_cluster_recovery_worker test_cluster_reverse_key test_cluster_sinval test_cluster_sinval_ack test_cluster_snapshot_source test_cluster_stage2_acceptance test_cluster_stage5_5_cr_acceptance test_cluster_subtrans test_cluster_tt_durable test_cluster_tt_slot_allocator test_cluster_tt_status test_cluster_tt_status_hint test_cluster_uba test_cluster_undo_format test_cluster_undo_lifecycle test_cluster_undo_record test_cluster_undo_block0 test_cluster_undo_smgr_publication test_cluster_visibility_decide_scn test_cluster_visibility_fork test_cluster_visibility_inject test_cluster_wal_state test_cluster_wal_thread test_cluster_xnode_lever test_cluster_xnode_profile test_cluster_pi_shadow test_cluster_oid_lease test_cluster_xid_authority test_cluster_recovery_anchor test_cluster_relmap_authority test_cluster_lms_shard test_cluster_gcs_block_dedup test_cluster_gcs_block_shard test_cluster_undo_resid test_cluster_undo_authority test_cluster_undo_gcs test_cluster_undo_verdict test_cluster_vis_undo_verdict_map test_cluster_undo_horizon test_cluster_r4_static_model test_cluster_r4_tx_locator test_cluster_r4_tx_outcome test_cluster_r4_cr_walk test_cluster_r4_activation_record test_cluster_r4_activation_fsm test_cluster_r4_lock_order,$(TESTS))
+SIMPLE_TESTS = $(filter-out test_cluster_current_mx_publication_cassert test_cluster_current_mx_publication_nocassert test_cluster_native_itl_trace test_cluster_catalog_trace test_cluster_grd_capacity test_cluster_grd_dsa test_cluster_cr_shared_route test_cluster_tt_rollback_entry test_cluster_drop_work test_cluster_smgr_drop test_cluster_shared_fs_drop test_cluster_space_drop_probe test_cluster_formation_restart test_cluster_cold_recovery_validate test_cluster_cold_recovery_io test_cluster_cold_recovery_complete test_cluster_recovery_merge_seal test_cluster_recovery_merge_complete test_cluster_typed_redo test_cluster_cold_recovery_space test_cluster_cold_recovery_space_refail test_cluster_cold_recovery_refail test_cluster_cold_recovery_replay test_cluster_cold_recovery_plan test_cluster_cold_recovery_decode test_cluster_cold_recovery_startup test_cluster_update_trace test_cluster_wait_resources test_cluster_content_trace test_cluster_content_trace_exec test_cluster_pcm_service_trace test_cluster_tx_identity_trace test_cluster_ic_tier1_partial test_cluster_lms_outbound test_cluster_guc test_cluster_shmem test_cluster_signal test_cluster_views test_cluster_gviews test_cluster_ic test_cluster_conf test_cluster_ic_mock test_cluster_inject test_cluster_pgstat test_cluster_debug test_cluster_shared_fs test_cluster_shared_fs_sharedfs test_cluster_shared_fs_block_device test_cluster_smgr test_cluster_startup_phase test_cluster_authority_storage test_cluster_serving_sample test_cluster_lmon test_cluster_lck test_cluster_diag test_cluster_stats test_cluster_cssd test_cluster_qvotec test_cluster_voting_disk_io test_cluster_quorum_decision test_cluster_scn test_cluster_scn_frontier test_cluster_adg test_cluster_epoch test_cluster_epoch_ballot_codec test_cluster_fence test_cluster_reconfig test_cluster_ges test_cluster_grd_outbound test_cluster_grd test_cluster_grd_starvation test_cluster_lmd test_cluster_lmd_graph test_cluster_lmd_groups test_cluster_lmd_wait_state test_cluster_cancel_token test_cluster_lmd_probe_collector test_cluster_lock_acquire test_cluster_advisory test_cluster_terminal_authority test_cluster_retention test_cluster_visibility_variants test_cluster_writer_chain test_cluster_tt_2pc test_cluster_stage3_acceptance test_cluster_undo_buf test_cluster_block_apply test_cluster_thread_apply test_cluster_thread_replay test_cluster_thread_driver test_cluster_thread_orchestrator test_cluster_write_fence test_cluster_write_fence_durable test_cluster_write_fence_cache test_cluster_stage4_acceptance test_cluster_stage5_integrated_acceptance test_cluster_stage5_beta_acceptance test_cluster_ges_mode test_cluster_sequence test_cluster_shared_catalog test_cluster_hw test_cluster_dl test_cluster_extend_gate test_cluster_recovery_serial test_cluster_ts test_cluster_ko test_cluster_hw_snapshot test_cluster_cf_authority test_cluster_control_root test_cluster_recovery_duty test_cluster_formation_witness test_cluster_cf_storage test_cluster_cf_enqueue test_cluster_cf_phase2 test_cluster_cf_stats test_cluster_hang test_cluster_hang_resolve test_cluster_cr_server_policy test_cluster_touched_peers test_cluster_clean_leave test_cluster_membership test_cluster_node_remove test_cluster_resolver_cache test_cluster_backup test_cluster_hang_acceptance test_cluster_gcs_reqid test_cluster_runtime_visibility test_cluster_xid_stripe test_cluster_mxid_stripe test_cluster_share_barrier test_cluster_heap_barrier test_cluster_bufmgr_pcm_hook test_cluster_cr test_cluster_cr_admit test_cluster_cr_admit_stat test_cluster_cr_cache test_cluster_cr_coordinator test_cluster_cr_key test_cluster_cr_lifecycle test_cluster_cr_pool test_cluster_cr_tuple test_cluster_cr_tuple_stat test_cluster_gcs_block test_cluster_gcs_block_2way test_cluster_gcs_block_3way test_cluster_gcs_block_lost_write test_cluster_gcs_block_retransmit test_cluster_gcs_block_dedup_reclaim test_cluster_gcs_block_dedup_htab test_cluster_gcs_dispatch test_cluster_ges_handoff test_cluster_heap_lock_tuple test_cluster_hw_lease test_cluster_ic_envelope test_cluster_ic_router test_cluster_itl_cleanout test_cluster_itl_cleanout_perf test_cluster_itl_reader_real_triple test_cluster_itl_touch test_cluster_active_itl_transfer test_cluster_itl_wal test_cluster_multixact test_cluster_multixact_current test_cluster_multixact_served test_cluster_pcm_lock test_cluster_pcm_own test_cluster_pcm_direct_init test_cluster_perf_gates test_cluster_recovery_merge test_cluster_recovery_plan test_cluster_recovery_worker test_cluster_reverse_key test_cluster_sinval test_cluster_sinval_ack test_cluster_snapshot_source test_cluster_stage2_acceptance test_cluster_stage5_5_cr_acceptance test_cluster_subtrans test_cluster_tt_durable test_cluster_tt_slot_allocator test_cluster_tt_status test_cluster_tt_status_hint test_cluster_uba test_cluster_undo_format test_cluster_undo_lifecycle test_cluster_undo_record test_cluster_undo_block0 test_cluster_undo_smgr_publication test_cluster_visibility_decide_scn test_cluster_visibility_fork test_cluster_visibility_inject test_cluster_wal_state test_cluster_wal_thread test_cluster_xnode_lever test_cluster_xnode_profile test_cluster_pi_shadow test_cluster_oid_lease test_cluster_xid_authority test_cluster_recovery_anchor test_cluster_relmap_authority test_cluster_lms_shard test_cluster_gcs_block_dedup test_cluster_gcs_block_shard test_cluster_undo_resid test_cluster_undo_authority test_cluster_undo_gcs test_cluster_undo_verdict test_cluster_vis_undo_verdict_map test_cluster_undo_horizon test_cluster_r4_static_model test_cluster_r4_tx_locator test_cluster_r4_tx_outcome test_cluster_r4_cr_walk test_cluster_r4_activation_record test_cluster_r4_activation_fsm test_cluster_r4_lock_order,$(TESTS))
 SIMPLE_TESTS := $(filter-out test_cluster_startup_relcache_owner,$(SIMPLE_TESTS))
 SIMPLE_TESTS := $(filter-out test_cluster_tt_terminal_trace,$(SIMPLE_TESTS))
 SIMPLE_TESTS := $(filter-out test_cluster_relation_size,$(SIMPLE_TESTS))
@@ -472,8 +472,8 @@ SIMPLE_TESTS := $(filter-out test_cluster_heap_cr_reuse test_cluster_snapshot_ad
 		test_cluster_r4_scratch_resolver,$(SIMPLE_TESTS))
 SIMPLE_TESTS := $(filter-out test_cluster_native_wal_stop test_cluster_hw_initdb test_cluster_hw_cold test_cluster_cr_inline_stop test_cluster_mrp_stop test_cluster_backup_stop test_cluster_recovery_stop test_cluster_node_remove_stop test_cluster_postmaster_stop test_cluster_checkpointer_stop test_cluster_allocation_stop test_cluster_raw_device_capacity test_cluster_replacement_wire \
 		test_cluster_external_fence test_pgrac_external_fence_protocol \
-		test_cluster_wal_retention test_cluster_terminal_ref_census test_cluster_ctrc_cleaner test_cluster_ctrc_successor_fence test_cluster_ctrc_dispatch test_cluster_heap_receipt \
-		test_cluster_ctrc_capacity test_cluster_undo_cleaner_capacity test_cluster_normal_stop test_cluster_ic_chunk_stop test_cluster_gcs_stop test_cluster_sinval_stop test_cluster_catalog_inval test_cluster_ges_holder test_cluster_ko_relation_scan test_cluster_ko_current_admission test_cluster_storage_quorum test_cluster_storage_corosync test_cluster_storage_sql_route test_cluster_storage_backend test_cluster_ko_stop test_cluster_ko_wait_trace test_cluster_ko_extend_range test_cluster_ko_extend_recovery test_cluster_rdma_stop test_cluster_rdma_stop_disabled test_cluster_ic_stop,$(SIMPLE_TESTS))
+		test_cluster_wal_retention test_cluster_terminal_ref_census test_cluster_ctrc_cleaner test_cluster_ctrc_successor_fence test_cluster_ctrc_drop_retire test_cluster_ctrc_dispatch test_cluster_heap_receipt \
+		test_cluster_ctrc_capacity test_cluster_undo_cleaner_capacity test_cluster_normal_stop test_cluster_ic_chunk_stop test_cluster_gcs_stop test_cluster_sinval_stop test_cluster_catalog_inval test_cluster_ges_holder test_cluster_ko_relation_scan test_cluster_ko_current_admission test_cluster_storage_quorum test_cluster_storage_corosync test_cluster_storage_sql_route test_cluster_storage_backend test_cluster_ko_stop test_cluster_ko_drop_retire test_cluster_ko_wait_trace test_cluster_ko_extend_range test_cluster_ko_extend_recovery test_cluster_rdma_stop test_cluster_rdma_stop_disabled test_cluster_rdma_scn_observe test_cluster_ic_stop,$(SIMPLE_TESTS))
 
 SIMPLE_TESTS := $(filter-out test_pgrac_fenced_config test_pgrac_fenced_core \
 		test_pgrac_fenced_journal test_pgrac_fenced_provider \
@@ -855,7 +855,20 @@ $(CLUSTER_CR_SERVER_C0_TEST_O): $(top_srcdir)/src/backend/cluster/cluster_cr_ser
 	$(CC) $(CFLAGS) $(CPPFLAGS) -DUSE_CLUSTER_UNIT -ffunction-sections -fdata-sections \
 		-c $< -o $@
 
+# Compose the real startup-cycle state with the real origin verdict leaf.
+test_cluster_cr_startup_cycle.inc: $(top_srcdir)/src/backend/cluster/cluster_tt_slot.c Makefile
+	awk '/^(cluster_tt_slot_capture_startup_checkpoint|cluster_tt_slot_confirm_clean_start|cluster_tt_slot_startup_committed_bound|cluster_tt_slot_max_recycle_horizon|cluster_tt_slot_recycle_bound_for_xid)\(/ \
+	     { print "static " previous; emit=1; found++ } emit { print } /^}/ { emit=0 } \
+	     { previous=$$0 } END { if (found != 5 || emit) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
+clean distclean maintainer-clean: clean-cr-startup-cycle
+.PHONY: clean-cr-startup-cycle
+clean-cr-startup-cycle:
+	rm -f test_cluster_cr_startup_cycle.inc test_cluster_cr_startup_cycle.inc.tmp
+
 test_cluster_cr_server_policy: test_cluster_cr_server_policy.c unit_test.h $(CLUSTER_VERSION_O) \
+		test_cluster_cr_startup_cycle.inc \
 		$(CLUSTER_CR_SERVER_POLICY_O) $(CLUSTER_CR_SERVER_C0_TEST_O) \
 		$(top_builddir)/src/backend/cluster/cluster_undo_retention.o
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< \
@@ -1036,19 +1049,25 @@ test_cluster_checkpoint_error.inc: $(top_srcdir)/src/backend/postmaster/checkpoi
 	     END { if (blocks != 1 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
+test_cluster_checkpoint_yield.inc: $(top_srcdir)/src/backend/postmaster/checkpointer.c Makefile
+	awk '/^CheckpointerYieldCleanup\(/ { print "static void"; emit=1; functions++ } \
+	     emit { print } /^}/ { emit=0 } END { if (functions != 1 || emit) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
 test_cluster_checkpoint_request.inc: $(top_srcdir)/src/backend/postmaster/checkpointer.c Makefile
 	awk '/^RequestCheckpoint\(/ { print "void"; emit=1; functions++ } \
 	     emit { print } /^}/ { emit=0 } END { if (functions != 1 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
-test_cluster_checkpoint_error: test_cluster_checkpoint_error.c test_cluster_checkpointer_stop.c test_cluster_checkpointer_stop.inc test_cluster_cf_observation.inc test_cluster_checkpoint_error_state.inc test_cluster_checkpoint_error.inc test_cluster_checkpoint_request.inc unit_test.h
+test_cluster_checkpoint_error: test_cluster_checkpoint_error.c test_cluster_checkpointer_stop.c test_cluster_checkpointer_stop.inc test_cluster_cf_observation.inc test_cluster_checkpoint_error_state.inc test_cluster_checkpoint_error.inc test_cluster_checkpoint_yield.inc test_cluster_checkpoint_request.inc unit_test.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(CLUSTER_UNIT_PORT_LIBS) $(LDFLAGS) -o $@
 
 # PGRAC: execute the native adapter, not source-string assertions.
 # Author: SqlRush <sqlrush@gmail.com>
 test_cluster_checkpoint_native.inc: $(top_srcdir)/src/backend/access/transam/xlog.c Makefile
-	awk '/^Cluster(CheckpointV3|StartupCheckpoint)(Prepare|Publish)\(/ { print "static void"; emit=1; count++ } \
-	     /^ClusterCheckpointYieldForShutdown\(/ { print "static void"; emit=1 } \
+	awk '/^ClusterCheckpointV3(Prepare|Publish)\(/ { print "static bool"; emit=1; count++ } \
+	     /^ClusterStartupCheckpoint(Prepare|Publish)\(/ { print "static void"; emit=1; count++ } \
+	     /^ClusterCheckpointYieldForShutdown\(/ { print "static bool"; emit=1 } \
 	     /^ClusterStartupFileSync\(/ { print "static bool"; emit=1; count++ } \
 	     emit { print } /^}/ { emit=0 } END { if (count != 5) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
@@ -2735,7 +2754,7 @@ test_cluster_sync_smgr.inc: $(top_srcdir)/src/backend/cluster/storage/cluster_sm
 
 test_cluster_sync_error: test_cluster_sync_error.c test_cluster_page_data.c \
 		test_cluster_data_sync_policy.inc test_cluster_sync_providers.inc test_cluster_sync_dispatch.inc test_cluster_sync_smgr.inc
-test_cluster_shared_fs test_cluster_smgr test_cluster_shared_fs_sharedfs test_cluster_shared_fs_block_device test_cluster_shared_fs_drop: test_cluster_data_sync_policy.inc
+test_cluster_shared_fs test_cluster_smgr test_cluster_shared_fs_sharedfs test_cluster_shared_fs_block_device test_cluster_shared_fs_drop test_cluster_space_drop_probe: test_cluster_data_sync_policy.inc
 
 test_cluster_space_recovery: test_cluster_space_recovery.c unit_test.h test_cluster_space_recovery_flush.inc \
 		test_cluster_space_recovery_product.o test_cluster_space_storage_product.o $(CLUSTER_HW_O) $(CLUSTER_UNIT_CRYPTOHASH_O) \
@@ -4709,9 +4728,10 @@ test_cluster_xnode_profile: test_cluster_xnode_profile.c unit_test.h $(CLUSTER_X
 # stubs ShmemInitStruct / cluster_shmem_register_region; the real shmem
 # registration is exercised by cluster_tap t/020.
 CLUSTER_XNODE_LEVER_O = $(top_builddir)/src/backend/cluster/cluster_xnode_lever.o
-test_cluster_xnode_lever: test_cluster_xnode_lever.c unit_test.h $(CLUSTER_XNODE_LEVER_O)
+test_cluster_xnode_lever: test_cluster_xnode_lever.c unit_test.h \
+		$(CLUSTER_XNODE_LEVER_O) $(CLUSTER_RUNTIME_VIS_POLICY_O)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< \
-		$(CLUSTER_XNODE_LEVER_O) -o $@
+		$(CLUSTER_XNODE_LEVER_O) $(CLUSTER_RUNTIME_VIS_POLICY_O) -o $@
 
 # test_cluster_reverse_key links cluster_reverse_key.o standalone (spec-6.12
 # U-f): locks the byte-reversal math (involution / known patterns / width
@@ -4787,6 +4807,18 @@ test_cluster_shared_fs_drop: test_cluster_shared_fs_drop.c test_cluster_drop_wor
 		$(top_builddir)/src/common/libpgcommon_srv.a
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(CLUSTER_VERSION_O) \
 		$(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PORT_LIBS) -o $@
+
+test_cluster_space_drop_probe: test_cluster_space_drop_probe.c test_cluster_drop_work_unavailable.h \
+		test_cluster_shared_fs_sharedfs.c unit_test.h \
+		$(top_srcdir)/src/backend/cluster/storage/cluster_shared_fs_sharedfs.c \
+		test_cluster_space_storage_product.o $(CLUSTER_VERSION_O) \
+		$(top_builddir)/src/backend/storage/page/checksum.o \
+		$(top_builddir)/src/common/libpgcommon_srv.a
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
+		test_cluster_space_storage_product.o $(CLUSTER_VERSION_O) \
+		$(top_builddir)/src/backend/storage/page/checksum.o \
+		$(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PORT_LIBS) \
+		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) -o $@
 
 # spec-6.0a: runtime unit for the raw block_device backend over a
 # temporary regular file that stands in for a block device.  Links only
@@ -4929,8 +4961,8 @@ test_cluster_serving_root.inc: $(top_srcdir)/src/backend/cluster/cluster_control
 		$(top_srcdir)/src/backend/access/transam/xlog.c Makefile
 	awk '/^runtime_v2_owner_check\(/ { print "static ClusterControlRootResult"; emit=1; n++ } \
 	     /^(ClusterCfConsumerWaitSlice|ClusterCfRetirementPending)\(/ { print "static bool"; emit=1; n++ } \
-	     /^ClusterCheckpointYieldForShutdown\(/ { print "static void"; emit=1; n++ } \
-	     /^ClusterCheckpointV3Prepare\(/ { print "static void"; emit=1; n++ } \
+	     /^ClusterCheckpointYieldForShutdown\(/ { print "static bool"; emit=1; n++ } \
+	     /^ClusterCheckpointV3Prepare\(/ { print "static bool"; emit=1; n++ } \
 	     emit { print } /^}/ { emit=0 } END { if (n != 5 || emit) exit 1 }' $(filter %.c,$^) > $@.tmp
 	mv $@.tmp $@
 
@@ -5854,8 +5886,9 @@ test_cluster_pcm_bootstrap_tick.inc: $(top_srcdir)/src/backend/cluster/cluster_g
 	awk '/^\/\* Begin ordinary acquire STALE observation/ { observation=1 } \
 	     observation { print } /^\/\* End ordinary acquire STALE observation/ { observation=0 } \
 	     /^gcs_block_resource_x_target_peer_(capture|result)_exact\(/ { \
-	       sig=$$0; last=$$0; while (last !~ /[;{}]$$/ && (getline nxt) > 0) { sig = sig "\n" nxt; last = nxt } \
-	       if (last !~ /;$$/) { print "static ResourceXApplyResult"; print sig; emit=1; count++ }; next } \
+	       sig = $$0; while (sig !~ /\)/ && getline > 0) sig = sig "\n" $$0; \
+	       if (sig ~ /\)[[:space:]]*;[[:space:]]*$$/) next; \
+	       print "static ResourceXApplyResult"; print sig; emit=1; count++; next } \
 	     /^gcs_block_resource_x_bootstrap_ack_stage_exact\(/ { print "static bool"; emit=1; count++ } \
 	     /^gcs_block_resource_x_bootstrap_admitted\(/ { print "static ResourceXApplyResult"; emit=1; count++ } \
 	     /^cluster_gcs_block_resource_x_bootstrap_tick\(/ { print "ResourceXApplyResult"; emit=1; count++ } \
@@ -5872,11 +5905,10 @@ test_cluster_pcm_bootstrap_tick.inc: $(top_srcdir)/src/backend/cluster/cluster_g
 test_cluster_pcm_lms_intent_wait.inc: $(top_srcdir)/src/backend/cluster/cluster_lms.c Makefile
 	awk '/DATA tick owns separate management\/dispatch brackets/ { wait_section=1; begin++ } \
 	     wait_section && /if \(cluster_lms_data_plane_enabled\(\)\)/ { data=1 } \
-	     data && /lms_wait_timeout_ms[ \t]*=[ \t]*cluster_pcm_lock_resource_x_outbound_wait_timeout\(/ { print; adjusted++ } \
-	     data && /^[ \t]*lms_wait_timeout_ms[ \t]*$$/ { \
-	       line=$$0; \
-	       if ((getline nxt) > 0 && nxt ~ /^[ \t]*=[ \t]*cluster_pcm_lock_resource_x_outbound_wait_timeout\(/) { \
-	         print line; print nxt; adjusted++; next } } \
+	     data && /lms_wait_timeout_ms[[:space:]]*(=[[:space:]]*cluster_pcm_lock_resource_x_outbound_wait_timeout\(|$$)/ { \
+	       stmt = $$0; \
+	       if (stmt !~ /cluster_pcm_lock_resource_x_outbound_wait_timeout\(/) { if (getline > 0) stmt = stmt "\n" $$0 } \
+	       if (stmt ~ /cluster_pcm_lock_resource_x_outbound_wait_timeout\(/) { print stmt; adjusted++ } } \
 	     data && /cluster_lms_data_plane_tick\(lms_wait_timeout_ms\)/ { data=0; wait_section=0; end++ } \
 	     END { if (begin != 1 || adjusted != 1 || end != 1 || data || wait_section) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
@@ -7048,6 +7080,42 @@ test_cluster_rdma_stop: test_cluster_rdma_stop.c test_cluster_rdma_stop.inc unit
 test_cluster_rdma_stop_disabled: test_cluster_rdma_stop.c test_cluster_rdma_stop.inc unit_test.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -DPGRAC_TEST_RDMA_DISABLED $< -o $@
 
+test_cluster_rdma_scn_observe_rdma.inc: $(top_srcdir)/src/backend/cluster/cluster_ic_rdma.c Makefile
+	awk '/^#define CLUSTER_IC_RDMA_MAX_SGE / { print } \
+	     /^struct ClusterICQp \{/ || /^typedef struct ClusterICRdmaInboundFrame \{/ || /^typedef struct ClusterICRdmaPeer \{/ { emit=1 } \
+	     /^static ClusterICRdmaInboundFrame \*RdmaInbound/ || /^static ClusterICRdmaPeer RdmaPeers\[/ { print } \
+	     /^rdma_valid_peer_id\(/ { print "static bool"; emit=1; count++ } \
+	     /^rdma_inbound_enqueue\(/ || /^rdma_process_recv_completion\(/ || /^rdma_dispatch_pending_frames\(/ || /^rdma_inbound_drop_peer\(/ { print "static void"; emit=1; count++ } \
+	     emit { print } /^}/ { emit=0 } END { if (count != 5 || emit) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
+test_cluster_rdma_scn_observe_gcs.inc: $(top_srcdir)/src/backend/cluster/cluster_gcs_block.c Makefile
+	awk '/^#define MAX_OUTSTANDING_BLOCK_REQUESTS_PER_BACKEND / { print } \
+	     /^typedef struct GcsFirstFillReceipt \{/ || /^typedef struct ClusterGcsBlockOutstandingSlot \{/ || /^typedef struct ClusterGcsBlockBackendBlock \{/ { emit=1 } \
+	     /^static ClusterGcsBlockBackendBlock \*gcs_block_backend_blocks =/ { print } \
+	     /^gcs_block_direct_decode_arm_id\(/ { print "static bool"; emit=1; count++ } \
+	     /^gcs_block_direct_finish_target\(/ || /^gcs_block_direct_fail_slot\(/ { print "static void"; emit=1; count++ } \
+	     /^gcs_block_direct_envelope_crc\(/ { print "static uint32"; emit=1 } \
+	     /^gcs_block_compute_checksum\(/ { print "static uint32"; emit=1; count++ } \
+	     /^cluster_gcs_block_lmon_handle_direct_land_completion\(/ { print "void"; emit=1; count++ } \
+	     emit { print } /^}/ { emit=0 } END { if (count != 5 || emit) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
+test_cluster_rdma_scn_observe: test_cluster_rdma_scn_observe.c \
+		test_cluster_rdma_scn_observe_rdma.inc \
+		test_cluster_rdma_scn_observe_gcs.inc \
+		unit_test.h $(CLUSTER_VERSION_O) $(CLUSTER_IC_ENVELOPE_O)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< \
+		$(CLUSTER_VERSION_O) $(CLUSTER_IC_ENVELOPE_O) \
+		$(CLUSTER_UNIT_PORT_LIBS) -o $@
+
+clean distclean maintainer-clean: clean-rdma-scn-observe
+.PHONY: clean-rdma-scn-observe
+clean-rdma-scn-observe:
+	rm -f test_cluster_rdma_scn_observe test_cluster_rdma_scn_observe.d \
+		test_cluster_rdma_scn_observe_rdma.inc test_cluster_rdma_scn_observe_rdma.inc.tmp \
+		test_cluster_rdma_scn_observe_gcs.inc test_cluster_rdma_scn_observe_gcs.inc.tmp
+
 test_cluster_ko_postcommit.inc: $(top_srcdir)/src/backend/access/transam/xact.c Makefile
 	awk '/^CommitTransaction\(/ { inside=1 } \
 	     inside && /^\tProcArrayEndTransaction\(MyProc, latestXid\);/ { emit=1; found++; next } \
@@ -7079,7 +7147,7 @@ test_cluster_ko_writeback_codec.o: $(top_srcdir)/src/backend/cluster/cluster_pi_
 		$(top_srcdir)/src/include/cluster/cluster_pi_writeback.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
 
-test_cluster_ko_stop test_cluster_ko_wait_trace test_cluster_ko_extend_range test_cluster_ko_extend_recovery test_cluster_ko_cancel test_cluster_ko_ready_owner test_cluster_ko_drop_io test_cluster_ko_source_io test_cluster_ko_sync_io test_cluster_ko_writeback_io test_cluster_ko_origin_marker test_cluster_ko_native_route test_cluster_ko_origin_checkpoint test_cluster_ko_registration test_cluster_ko_runtime_wire: %: %.c test_cluster_ko_stop.c test_cluster_ko_space.inc test_cluster_ko_abandon.h test_cluster_ko_postcommit.inc test_cluster_ko_drop_buffers.inc test_cluster_ko_unlink.inc test_cluster_ko_checkpointer.inc unit_test.h $(CLUSTER_HW_LEASE_O) $(CLUSTER_KO_O) \
+test_cluster_ko_stop test_cluster_ko_drop_retire test_cluster_ko_wait_trace test_cluster_ko_extend_range test_cluster_ko_extend_recovery test_cluster_ko_cancel test_cluster_ko_ready_owner test_cluster_ko_drop_io test_cluster_ko_source_io test_cluster_ko_sync_io test_cluster_ko_writeback_io test_cluster_ko_origin_marker test_cluster_ko_native_route test_cluster_ko_origin_checkpoint test_cluster_ko_registration test_cluster_ko_runtime_wire: %: %.c test_cluster_ko_stop.c test_cluster_ko_space.inc test_cluster_ko_abandon.h test_cluster_ko_postcommit.inc test_cluster_ko_drop_buffers.inc test_cluster_ko_unlink.inc test_cluster_ko_checkpointer.inc unit_test.h $(CLUSTER_HW_LEASE_O) $(CLUSTER_KO_O) \
 		test_cluster_ko_writeback_codec.o test_cluster_page_data_stable.o $(CLUSTER_WAL_CLAIM_O) \
 		$(top_srcdir)/src/backend/cluster/cluster_ko_lock.c \
 		$(top_srcdir)/src/include/cluster/cluster_ko.h $(CLUSTER_UNIT_PORT_LIBS)
@@ -7097,7 +7165,7 @@ test_cluster_ko_native_capability.inc: $(top_srcdir)/src/backend/cluster/cluster
 	     emit { print } emit && /^}/ { emit=0 } END { if (n != 1 || emit) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
-test_cluster_ko_stop test_cluster_ko_wait_trace test_cluster_ko_extend_range test_cluster_ko_extend_recovery test_cluster_ko_cancel test_cluster_ko_ready_owner test_cluster_ko_drop_io test_cluster_ko_source_io test_cluster_ko_sync_io test_cluster_ko_writeback_io test_cluster_ko_origin_marker test_cluster_ko_native_route test_cluster_ko_origin_checkpoint test_cluster_ko_registration test_cluster_ko_runtime_wire test_cluster_drop_work test_cluster_drop_z test_cluster_drop_z_wb test_cluster_drop_z_full: test_cluster_ko_native_capability.inc
+test_cluster_ko_stop test_cluster_ko_drop_retire test_cluster_ko_wait_trace test_cluster_ko_extend_range test_cluster_ko_extend_recovery test_cluster_ko_cancel test_cluster_ko_ready_owner test_cluster_ko_drop_io test_cluster_ko_source_io test_cluster_ko_sync_io test_cluster_ko_writeback_io test_cluster_ko_origin_marker test_cluster_ko_native_route test_cluster_ko_origin_checkpoint test_cluster_ko_registration test_cluster_ko_runtime_wire test_cluster_drop_work test_cluster_drop_z test_cluster_drop_z_wb test_cluster_drop_z_full: test_cluster_ko_native_capability.inc
 
 # Actual original KO owner and storage consumer; syscall faults use real files.
 test_cluster_drop_work test_cluster_drop_z test_cluster_drop_z_wb test_cluster_drop_z_full: %: %.c test_cluster_drop_work.c test_cluster_ko_space.inc test_cluster_ko_abandon.h test_cluster_ko_stop.c test_cluster_ko_postcommit.inc test_cluster_ko_drop_buffers.inc test_cluster_ko_unlink.inc test_cluster_ko_checkpointer.inc unit_test.h \
@@ -7299,12 +7367,14 @@ test_cluster_resource_x_terminal_owner.inc: $(top_srcdir)/src/backend/cluster/cl
 	     /^gcs_block_pcm_service_admission\(/ { print "static void"; emit=1; service_admission++ } \
 	     /^gcs_block_resource_x_requester_terminal_try\(/ { print "static ResourceXApplyResult"; emit=1; owner++ } \
 	     /^gcs_block_resource_x_target_peer_(capture|result)_exact\(/ { \
-	       sig=$$0; last=$$0; while (last !~ /[;{}]$$/ && (getline nxt) > 0) { sig = sig "\n" nxt; last = nxt } \
-	       if (last !~ /;$$/) { print "static ResourceXApplyResult"; print sig; emit=1 }; next } \
+	       sig = $$0; while (sig !~ /\)/ && getline > 0) sig = sig "\n" $$0; \
+	       if (sig ~ /\)[[:space:]]*;[[:space:]]*$$/) next; \
+	       print "static ResourceXApplyResult"; print sig; emit=1; next } \
 	     /^gcs_block_resource_x_peer_(mismatch_exact|capability_conflict)\(/ { print "static ResourceXApplyResult"; emit=1 } \
 	     /^gcs_block_resource_x_target_peer_matches_exact\(/ { \
-	       sig=$$0; last=$$0; while (last !~ /[;{}]$$/ && (getline nxt) > 0) { sig = sig "\n" nxt; last = nxt } \
-	       if (last !~ /;$$/) { print "static bool"; print sig; emit=1; peer++ }; next } \
+	       sig = $$0; while (sig !~ /\)/ && getline > 0) sig = sig "\n" $$0; \
+	       if (sig ~ /\)[[:space:]]*;[[:space:]]*$$/) next; \
+	       print "static bool"; print sig; emit=1; peer++; next } \
 	     /^gcs_block_resource_x_delivery_finish_exact\(/ { print "static ResourceXApplyResult"; emit=1; finish++ } \
 	     /^gcs_block_resource_x_delivery_run_exact\(/ { print "static ResourceXApplyResult"; emit=1; run++ } \
 	     /^cluster_gcs_block_resource_x_delivery_tick\(/ { print "ResourceXApplyResult"; emit=1; tick++ } \
@@ -7462,6 +7532,7 @@ test_cluster_gcs_block: test_cluster_gcs_block.c unit_test.h \
 		-DLMON_SOURCE_PATH='"$(top_srcdir)/src/backend/cluster/cluster_lmon.c"' \
 		-DT400_SOURCE_PATH='"$(top_srcdir)/src/test/cluster_tap/t/400_pcm_x_queue_4node_liveness.pl"' \
 		-DT406_SOURCE_PATH='"$(top_srcdir)/src/test/cluster_tap/t/406_resource_x_finish_flush_failclosed_4node.pl"' \
+		-DT486_SOURCE_PATH='"$(top_srcdir)/src/test/cluster_tap/t/486_resource_x_finish_flush_positive_4node.pl"' \
 		$< \
 		$(CLUSTER_VERSION_O) $(CLUSTER_RESOURCE_X_IDENTITY_O) \
 		$(CLUSTER_RESOURCE_X_RETRY_O) \
@@ -8760,12 +8831,13 @@ test_cluster_ctrc_run_pass.inc: $(top_srcdir)/src/backend/cluster/cluster_termin
 	mv $@.tmp $@
 
 test_cluster_ctrc_read_scope.inc: $(top_srcdir)/src/backend/cluster/cluster_terminal_ref_census.c Makefile
-	awk '/^ctrc_cleaner_clean_next_receipt\(/ { print "static bool"; emit=1; count++ } \
-	     emit { print } /^}/ { emit=0 } END { if (count != 1) exit 1 }' $< > $@.tmp
+	awk '/^ctrc_cleaner_try_discharge_dropped_receipt\(/ { print "static int"; emit=1; drop++ } \
+	     /^ctrc_cleaner_clean_next_receipt\(/ { print "static bool"; emit=1; count++ } \
+	     emit { print } /^}/ { emit=0 } END { if (drop != 1 || count != 1) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 
 test_cluster_ctrc_cleaner test_cluster_ctrc_capacity test_cluster_ctrc_dispatch \
-test_cluster_ctrc_itl_reuse test_cluster_ctrc_successor_fence: test_cluster_ctrc_read_scope.inc
+test_cluster_ctrc_itl_reuse test_cluster_ctrc_successor_fence test_cluster_ctrc_drop_retire: test_cluster_ctrc_read_scope.inc
 
 test_cluster_ctrc_capacity: test_cluster_ctrc_capacity.c test_cluster_ctrc_cleaner.c test_cluster_ctrc_run_pass.inc \
 		$(top_srcdir)/src/backend/cluster/cluster_terminal_ref_census.c \
@@ -8787,6 +8859,14 @@ test_cluster_ctrc_cleaner: test_cluster_ctrc_cleaner.c test_cluster_ctrc_run_pas
 
 test_cluster_ctrc_successor_fence: test_cluster_ctrc_successor_fence.c test_cluster_ctrc_cleaner.c \
 		test_cluster_ctrc_run_pass.inc unit_test.h $(CLUSTER_SCN_O) \
+		$(top_srcdir)/src/backend/cluster/cluster_terminal_ref_census.c \
+		$(top_srcdir)/src/include/cluster/cluster_terminal_ref_census.h
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< $(CLUSTER_SCN_O) \
+		$(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PORT_LIBS) \
+		$(CLUSTER_UNDO_TEST_GC_SECTIONS) -o $@
+
+test_cluster_ctrc_drop_retire: test_cluster_ctrc_drop_retire.c test_cluster_ctrc_cleaner.c \
+		test_cluster_ctrc_run_pass.inc test_cluster_ctrc_read_scope.inc unit_test.h $(CLUSTER_SCN_O) \
 		$(top_srcdir)/src/backend/cluster/cluster_terminal_ref_census.c \
 		$(top_srcdir)/src/include/cluster/cluster_terminal_ref_census.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< $(CLUSTER_SCN_O) \
@@ -10137,9 +10217,15 @@ test_cluster_pcm_read_exit.inc: $(top_srcdir)/src/backend/storage/ipc/ipc.c \
 		$(top_srcdir)/src/backend/cluster/cluster_pi_data.c \
 		$(top_srcdir)/src/backend/cluster/cluster_pi_writeback.c \
 		$(top_srcdir)/src/backend/storage/buffer/bufmgr.c Makefile
-	awk '/^before_shmem_exit\(/ || /^cancel_before_shmem_exit\(/ \
+	awk '/^#define MAX_ON_EXITS / { print; cap++ } \
+	     /^struct ONEXIT$$/ { emit_struct=1; st++ } \
+	     emit_struct { print } \
+	     emit_struct && /^};$$/ { emit_struct=0 } \
+	     /^static struct ONEXIT before_shmem_exit_list\[MAX_ON_EXITS\];$$/ \
+	     { print; print "static int before_shmem_exit_index;"; arr++ } \
+	     /^before_shmem_exit\(/ || /^cancel_before_shmem_exit\(/ \
 	     { print "void"; emit=1; n++ } emit { print } emit && /^}/ { emit=0 } \
-	     END { if (n != 2 || emit) exit 1 }' $< > $@.tmp
+	     END { if (cap != 1 || st != 1 || emit_struct || arr != 1 || n != 2 || emit) exit 1 }' $< > $@.tmp
 	awk '/^dedup_backend_exit_callback\(/ { print "static void"; emit=1; n++ } \
 	     /^cluster_gcs_block_dedup_register_backend_exit_hook\(/ \
 	     { print "void"; emit=1; n++ } emit { print } emit && /^}/ { emit=0 } \
@@ -12467,9 +12553,9 @@ clean-native-unissued-pi:
 	rm -f test_cluster_native_unissued_pi test_cluster_native_unissued_input
 
 # Same-node requester/master through original native completion and cleanup.
-TESTS += test_cluster_native_local_master test_cluster_writer_join test_cluster_successor_cells test_cluster_g5_preflight
-all: test_cluster_native_local_master test_cluster_writer_join test_cluster_successor_cells test_cluster_g5_preflight
-test_cluster_native_local_master test_cluster_writer_join test_cluster_successor_cells test_cluster_g5_preflight: %: %.c \
+TESTS += test_cluster_native_local_master test_cluster_writer_join test_cluster_successor_cells test_cluster_g5_preflight test_cluster_rx_settled_preinstall_reobserve
+all: test_cluster_native_local_master test_cluster_writer_join test_cluster_successor_cells test_cluster_g5_preflight test_cluster_rx_settled_preinstall_reobserve
+test_cluster_native_local_master test_cluster_writer_join test_cluster_successor_cells test_cluster_g5_preflight test_cluster_rx_settled_preinstall_reobserve: %: %.c \
 		test_cluster_native_master test_cluster_native_resident_x \
 		test_cluster_native_master_fixture.inc test_cluster_native_resident_x_fixture.inc
 	$(CC) $(CFLAGS) $(CPPFLAGS) \
@@ -12480,7 +12566,7 @@ test_cluster_native_local_master test_cluster_writer_join test_cluster_successor
 		test_cluster_pcm_lock_clock_product.o $(CLUSTER_RESOURCE_X_IDENTITY_O) \
 		$(CLUSTER_RESOURCE_X_NODE_WIRE_O) $(CLUSTER_PCM_OWN_O) \
 		$(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PORT_LIBS) -o $@
-test_cluster_writer_join: test_cluster_native_local_master.c test_cluster_successor_driver.inc test_cluster_successor_observe.inc
+test_cluster_writer_join test_cluster_rx_settled_preinstall_reobserve: test_cluster_native_local_master.c test_cluster_successor_driver.inc test_cluster_successor_observe.inc
 test_cluster_g5_preflight: test_cluster_successor_driver.inc
 test_cluster_g5_preflight test_cluster_successor_cells: test_cluster_native_local_master.c test_cluster_successor_observe.inc $(CLUSTER_UNIT_PORT_LIBS)
 test_cluster_successor_cells: test_cluster_successor_join.h test_cluster_g5_join_delivery.h \
@@ -12502,7 +12588,7 @@ test_cluster_successor_observe.inc: $(top_srcdir)/src/backend/cluster/cluster_gc
 clean distclean maintainer-clean: clean-native-local-master
 .PHONY: clean-native-local-master
 clean-native-local-master:
-	rm -f test_cluster_native_local_master test_cluster_writer_join test_cluster_writer_report_failure.inc test_cluster_successor_cells test_cluster_successor_observe.inc test_cluster_successor_observe.inc.tmp test_cluster_successor_driver.inc test_cluster_successor_driver.inc.tmp
+	rm -f test_cluster_native_local_master test_cluster_writer_join test_cluster_rx_settled_preinstall_reobserve test_cluster_writer_report_failure.inc test_cluster_successor_cells test_cluster_successor_observe.inc test_cluster_successor_observe.inc.tmp test_cluster_successor_driver.inc test_cluster_successor_driver.inc.tmp
 
 # R/M share their real PCM entry while independently owned S peers revoke.
 TESTS += test_cluster_native_local_holders
@@ -12523,11 +12609,9 @@ test_cluster_native_multi_holder_fixture.inc: test_cluster_native_multi_holder.c
 	mv $@.tmp $@
 test_cluster_native_local_master_read_fixture.inc: test_cluster_native_local_master.c Makefile
 	awk '/^static PublishFixture lm_master;/ { emit=1; start++ } \
-	     /^static bool lm_writer\(/ { emit=0; stop++ } \
-	     emit && /^static bool$$/ { \
-	       if ((getline nxt) > 0) { \
-	         if (nxt ~ /^lm_writer\(/) { emit=0; stop++; next } \
-	         print; print nxt; next } } \
+	     /^static bool lm_writer\(/ { emit=0; stop++; next } \
+	     emit && /^static bool[[:space:]]*$$/ { \
+	       saved = $$0; if (getline > 0) { if ($$0 ~ /^lm_writer\(/) { emit=0; stop++; next } print saved } } \
 	     emit { print } END { if (start != 1 || stop != 1) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 test_cluster_native_clean_evict.inc: $(top_srcdir)/src/backend/storage/buffer/bufmgr.c Makefile
@@ -12560,6 +12644,25 @@ clean distclean maintainer-clean: clean-native-local-source
 .PHONY: clean-native-local-source
 clean-native-local-source:
 	rm -f test_cluster_native_local_source
+
+# Retire settled resident-S history across complete-A S->X settlement and KO discard.
+TESTS += test_cluster_native_s_source_retire
+all: test_cluster_native_s_source_retire
+test_cluster_native_s_source_retire: test_cluster_native_s_source_retire.c test_cluster_native_mapping_check.inc \
+		test_cluster_native_remote_x test_cluster_native_local_master test_cluster_native_resident_lock_fixture.inc \
+		test_cluster_native_remote_x_fixture.inc test_cluster_native_local_master_read_fixture.inc
+	$(CC) $(CFLAGS) $(CPPFLAGS) \
+		-DGCS_BLOCK_SOURCE_PATH='"$(top_srcdir)/src/backend/cluster/cluster_gcs_block.c"' \
+		-DPCM_LOCK_SOURCE_PATH='"$(top_srcdir)/src/backend/cluster/cluster_pcm_lock.c"' \
+		$< test_cluster_space_bufpage_product.o test_cluster_page_wal_product.o test_cluster_page_data_stable.o \
+		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(CLUSTER_VERSION_O) \
+		test_cluster_pcm_lock_clock_product.o $(CLUSTER_RESOURCE_X_IDENTITY_O) \
+		$(CLUSTER_RESOURCE_X_NODE_WIRE_O) $(CLUSTER_PCM_OWN_O) $(CLUSTER_SCN_O) \
+		$(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PORT_LIBS) -o $@
+clean distclean maintainer-clean: clean-native-s-source-retire
+.PHONY: clean-native-s-source-retire
+clean-native-s-source-retire:
+	rm -f test_cluster_native_s_source_retire
 
 # Run the ordinary exclusive writer against an independent retained S source.
 TESTS += test_cluster_source_chain_writer
@@ -12652,9 +12755,11 @@ test_cluster_native_hot_block_drain.inc: $(top_srcdir)/src/backend/cluster/clust
 
 test_cluster_native_hot_block_writer.inc: test_cluster_native_resident_x.c Makefile
 	awk '/^UT_TEST/ { stop=1; exit } \
-	     /if \(\+\+wc_waits > 8 \|\| rx_cancel_wait\) pg_re_throw\(\);/ { print; print "\thb_wait_event();"; waits++; next } \
-	     /if \(\+\+wc_waits > 8 \|\| rx_cancel_wait\)[ \t]*$$/ { \
-	       print; if ((getline nxt) > 0) { print nxt; if (nxt ~ /pg_re_throw\(\);/) { print "\thb_wait_event();"; waits++ } }; next } \
+	     /if \(\+\+wc_waits > 8 \|\| rx_cancel_wait\)/ { \
+	       print; \
+	       if ($$0 ~ /pg_re_throw\(\);/) { print "\thb_wait_event();"; waits++; next } \
+	       if (getline > 0) { print; if ($$0 ~ /pg_re_throw\(\);/) { print "\thb_wait_event();"; waits++ } } \
+	       next } \
 	     /^#include "test_cluster_native_resident_x_driver.inc"/ { \
 	       print "#define cluster_bufmgr_first_fill_error hb_error"; \
 	       print "#define LWLockConditionalAcquire hb_conditional"; \
@@ -12731,13 +12836,15 @@ TESTS += test_cluster_native_hot_cycle
 all: test_cluster_native_hot_cycle
 test_cluster_native_hot_cycle_roles.inc: test_cluster_native_three_role.c Makefile
 	awk '/^UT_TEST\(/ { stop=1; exit } \
-	     /NM_REQUIRE\(!holder_probe\(&next\)\); holder_content_busy = false;/ { \
-	       print "\t\tNM_REQUIRE(!holder_probe(&next)); hc_release_readers(); holder_content_busy = false;"; hooks++; next } \
-	     /NM_REQUIRE\(!holder_probe\(&next\)\);[ \t]*$$/ { \
-	       line=$$0; if ((getline nxt) > 0) { \
-	         if (nxt ~ /^[ \t]*holder_content_busy = false;/) { \
-	           print line; print "\t\thc_release_readers();"; print nxt; hooks++; next } \
-	         print line; print nxt; next } print line; next } \
+	     /NM_REQUIRE\(!holder_probe\(&next\)\);/ { \
+	       if ($$0 ~ /holder_content_busy = false;/) { \
+	         print "\t\tNM_REQUIRE(!holder_probe(&next)); hc_release_readers(); holder_content_busy = false;"; hooks++; next } \
+	       saved = $$0; \
+	       if (getline > 0) { \
+	         if ($$0 ~ /holder_content_busy = false;/) { \
+	           print "\t\tNM_REQUIRE(!holder_probe(&next)); hc_release_readers(); holder_content_busy = false;"; hooks++; next } \
+	         print saved; print $$0; next } \
+	       print saved; next } \
 	     { print } END { if (stop != 1 || hooks != 1) exit 1 }' $< > $@.tmp
 	mv $@.tmp $@
 test_cluster_native_hot_cycle_remote.inc: test_cluster_native_remote_x.c Makefile
@@ -12785,13 +12892,15 @@ test_cluster_native_stop_observer.inc: $(top_srcdir)/src/backend/storage/buffer/
 test_cluster_native_stop_roles.inc: test_cluster_native_three_role.c Makefile
 	awk '/^UT_TEST\(/ { stop=1; exit } \
 	     /NM_REQUIRE\(nm_master_admit\(&f, &request\)\);/ { print; print "\tns_cut(0, &request.common.logical_assertion.resource);"; live++; next } \
-	     /NM_REQUIRE\(!holder_probe\(&next\)\); holder_content_busy = false;/ { \
-	       print "\t\tNM_REQUIRE(!holder_probe(&next)); ns_cut(1, &request_buf.tag); hc_release_readers(); holder_content_busy = false;"; parks++; next } \
-	     /NM_REQUIRE\(!holder_probe\(&next\)\);[ \t]*$$/ { \
-	       line=$$0; if ((getline nxt) > 0) { \
-	         if (nxt ~ /^[ \t]*holder_content_busy = false;/) { \
-	           print line; print "\t\tns_cut(1, &request_buf.tag);"; print "\t\thc_release_readers();"; print nxt; parks++; next } \
-	         print line; print nxt; next } print line; next } \
+	     /NM_REQUIRE\(!holder_probe\(&next\)\);/ { \
+	       if ($$0 ~ /holder_content_busy = false;/) { \
+	         print "\t\tNM_REQUIRE(!holder_probe(&next)); ns_cut(1, &request_buf.tag); hc_release_readers(); holder_content_busy = false;"; parks++; next } \
+	       saved = $$0; \
+	       if (getline > 0) { \
+	         if ($$0 ~ /holder_content_busy = false;/) { \
+	           print "\t\tNM_REQUIRE(!holder_probe(&next)); ns_cut(1, &request_buf.tag); hc_release_readers(); holder_content_busy = false;"; parks++; next } \
+	         print saved; print $$0; next } \
+	       print saved; next } \
 	     /NM_REQUIRE\(nc_stage\(&state->holder_status_intent.slot, &proof_send\)\);/ { print "\tns_cut(2, &request_buf.tag);"; acks++ } \
 	     { print } /NM_REQUIRE\(nc_callback\(&proof_send\)\);/ { print "\tns_cut(3, &request_buf.tag);"; sent++ } \
 	     END { if (stop != 1 || live != 1 || parks != 1 || acks != 1 || sent != 1) exit 1 }' $< > $@.tmp
@@ -12871,6 +12980,27 @@ TESTS += test_cluster_resource_x_acquire_stale
 all: test_cluster_resource_x_acquire_stale
 test_cluster_resource_x_acquire_stale: test_cluster_resource_x_acquire_stale.c test_cluster_resource_x_acquire_ingress.c test_cluster_resource_x_acquire_fixture.inc test_cluster_resource_x_acquire_candidate.inc cluster_unit_port_stubs.o
 
+TESTS += test_cluster_rx_cached_x_stale_reobserve
+all: test_cluster_rx_cached_x_stale_reobserve
+test_cluster_rx_cached_x_stale_reobserve: test_cluster_rx_cached_x_stale_reobserve.c \
+		test_cluster_native_master test_cluster_native_resident_x \
+		test_cluster_native_master_fixture.inc test_cluster_native_resident_x_fixture.inc \
+		test_cluster_native_local_master.c test_cluster_successor_driver.inc \
+		test_cluster_successor_observe.inc $(CLUSTER_UNIT_PORT_LIBS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) \
+		-DGCS_BLOCK_SOURCE_PATH='"$(top_srcdir)/src/backend/cluster/cluster_gcs_block.c"' \
+		-DPCM_LOCK_SOURCE_PATH='"$(top_srcdir)/src/backend/cluster/cluster_pcm_lock.c"' \
+		$< test_cluster_space_bufpage_product.o test_cluster_page_wal_product.o test_cluster_page_data_stable.o \
+		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) $(CLUSTER_VERSION_O) \
+		test_cluster_pcm_lock_clock_product.o $(CLUSTER_RESOURCE_X_IDENTITY_O) \
+		$(CLUSTER_RESOURCE_X_NODE_WIRE_O) $(CLUSTER_PCM_OWN_O) \
+		$(top_builddir)/src/common/libpgcommon_srv.a $(CLUSTER_UNIT_PORT_LIBS) -o $@
+
+clean distclean maintainer-clean: clean-rx-cached-x-stale
+.PHONY: clean-rx-cached-x-stale
+clean-rx-cached-x-stale:
+	rm -f test_cluster_rx_cached_x_stale_reobserve
+
 TESTS += test_cluster_rtvis_g8
 all: test_cluster_rtvis_g8
 test_cluster_rtvis_g8: test_cluster_rtvis_g8.c unit_test.h \
@@ -12890,6 +13020,71 @@ clean distclean maintainer-clean: clean-rtvis-g8
 clean-rtvis-g8:
 	rm -f test_cluster_rtvis_g8
 
+TESTS += test_cluster_itl_cleanout_g8b
+all: test_cluster_itl_cleanout_g8b
+
+test_cluster_g8b_cleanout_product.o: $(top_srcdir)/src/backend/cluster/cluster_itl_cleanout.c
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
+
+test_cluster_g8b_cmx_plan.inc: $(top_srcdir)/src/backend/cluster/cluster_multixact_current.c Makefile
+	awk '/^cluster_multixact_current_plan_heap_header\(/ { print "bool"; emit=1; found++ } \
+	     emit { print } /^}/ { emit=0 } END { if (found != 1) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
+test_cluster_g8b_ctrc_plan.inc: $(top_srcdir)/src/backend/cluster/cluster_terminal_ref_census.c Makefile
+	awk '/^typedef struct CtrcCleanerCurrentMxCapture \{/ { emit=1; found++ } \
+	     /^ctrc_cleaner_current_mx_hint_bits\(/ { print "static void"; emit=1; found++ } \
+	     /^ctrc_cleaner_current_mx_plan_header\(/ { print "static void"; emit=1; found++ } \
+	     emit { print } /^\} CtrcCleanerCurrentMxCapture;/ { emit=0 } /^}/ { emit=0 } \
+	     END { if (found != 3) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
+test_cluster_g8b_toast_flatten.inc: $(top_srcdir)/src/backend/access/heap/heaptoast.c Makefile
+	awk '/^toast_flatten_tuple\(/ { print "HeapTuple"; emit=1; found++ } \
+	     emit { print } /^}/ { emit=0 } END { if (found != 1) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
+test_cluster_g8b_freeze.inc: $(top_srcdir)/src/backend/access/heap/heapam.c Makefile
+	awk '/^#define[ \t]+FRM_(NOOP|INVALIDATE_XMAX|RETURN_IS_XID|RETURN_IS_MULTI|MARK_COMMITTED)[ \t]/ { print; defs++ } \
+	     /^heap_prepare_freeze_tuple\(/ { print "bool"; emit=1; found++ } \
+	     /^heap_execute_freeze_tuple\(/ { print "static inline void"; emit=1; found++ } \
+	     /^heap_xlog_freeze_page\(/ { print "static void"; emit=1; found++ } \
+	     emit { print } /^}/ { emit=0 } END { if (defs != 5 || found != 3) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
+test_cluster_g8b_hot_needs_full.inc: $(top_srcdir)/src/backend/access/heap/heapam.c Makefile
+	awk '/^heap_hot_r4_data_slot\(/ { print "static bool"; emit=1; found++ } \
+	     /^heap_hot_r4_updated_xmin_needs_full\(/ { print "static bool"; emit=1; found++ } \
+	     emit { print } /^}/ { emit=0 } END { if (found != 2) exit 1 }' $< > $@.tmp
+	mv $@.tmp $@
+
+test_cluster_itl_cleanout_g8b: test_cluster_itl_cleanout_g8b.c unit_test.h \
+		cluster_snapshot_test_stubs.h \
+		test_cluster_heap_small_native.inc test_cluster_heap_small_scn.inc \
+		test_cluster_g8b_cmx_plan.inc test_cluster_g8b_ctrc_plan.inc \
+		test_cluster_g8b_toast_flatten.inc test_cluster_g8b_freeze.inc \
+		test_cluster_g8b_hot_needs_full.inc \
+		test_cluster_g8b_cleanout_product.o test_cluster_ctrc_itl_roles_product.o \
+		test_cluster_space_bufpage_product.o test_cluster_block_apply_heap_product.o \
+		test_cluster_heap_redo_uba_product.o test_cluster_vm_redo_reader.o \
+		$(CLUSTER_R4_HOT_VIS_TEST_O) $(CLUSTER_VIS_VERDICT_O) $(CLUSTER_VERSION_O)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections $< \
+		test_cluster_g8b_cleanout_product.o test_cluster_ctrc_itl_roles_product.o \
+		test_cluster_space_bufpage_product.o test_cluster_block_apply_heap_product.o \
+		test_cluster_heap_redo_uba_product.o test_cluster_vm_redo_reader.o \
+		$(CLUSTER_R4_HOT_VIS_TEST_O) $(CLUSTER_VIS_VERDICT_O) $(CLUSTER_VERSION_O) \
+		$(R4_RUNTIME_VIS_TEST_DEAD_STRIP) \
+		$(top_builddir)/src/common/libpgcommon_srv.a \
+		$(CLUSTER_UNIT_PORT_LIBS) -o $@
+
+clean distclean maintainer-clean: clean-g8b-cleanout
+.PHONY: clean-g8b-cleanout
+clean-g8b-cleanout:
+	rm -f test_cluster_itl_cleanout_g8b test_cluster_g8b_cleanout_product.o \
+		test_cluster_g8b_cmx_plan.inc test_cluster_g8b_ctrc_plan.inc \
+		test_cluster_g8b_toast_flatten.inc test_cluster_g8b_freeze.inc \
+		test_cluster_g8b_hot_needs_full.inc
+
 # Rebuild the isolated consumers when their clock fixture changes.
 test_cluster_btree_build_version test_cluster_btree_leaf_version test_cluster_btree_structure_version \
 	test_cluster_generic_version test_cluster_heap_inplace_version test_cluster_heap_insert_version \
@@ -12905,164 +13100,10 @@ test_cluster_page_data test_cluster_source_coverage test_cluster_space_reservati
 	test_cluster_pi_writeback test_cluster_abort_writer test_cluster_pi_contribution \
 	test_cluster_pi_drop_storage: test_space_historical_wal.h
 
+# Ensure shared port/trace stubs exist before parallel test links begin.
+$(TESTS): | $(CLUSTER_UNIT_PORT_LIBS)
+
 .PHONY: check_bgwriter_stats_stop
 check: check_bgwriter_stats_stop
 check_bgwriter_stats_stop:
 	$(PERL) $(srcdir)/test_bgwriter_stats_stop.pl $(abspath $(top_srcdir)) $(CC) $(CPPFLAGS) $(CFLAGS)
-
-# Parallel build prerequisites for shared standalone unit objects.
-test_cluster_r4_cr_walk: $(CLUSTER_HOT_BUFPAGE_TEST_O)
-test_cluster_source_coverage: $(CLUSTER_PAGE_ONLINE_PLAN_O)
-test_cluster_active_itl_transfer test_cluster_adg test_cluster_advisory test_cluster_allocation_stop \
-	test_cluster_backup test_cluster_backup_stop test_cluster_block_apply test_cluster_block_redeclare \
-	test_cluster_buffer_cr test_cluster_buffer_mapping test_cluster_bufmgr_pcm_hook test_cluster_cancel_token \
-	test_cluster_catalog_init test_cluster_catalog_manifest test_cluster_catalog_startup test_cluster_cf_authority \
-	test_cluster_cf_enqueue test_cluster_cf_phase2 test_cluster_cf_stats test_cluster_cf_storage \
-	test_cluster_checkpoint_buffers test_cluster_checkpoint_error test_cluster_checkpoint_native test_cluster_checkpoint_pi_tick \
-	test_cluster_checkpointer_stop test_cluster_cold_recovery_decode test_cluster_cold_recovery_plan test_cluster_cold_recovery_refail \
-	test_cluster_cold_recovery_replay test_cluster_cold_recovery_space test_cluster_cold_recovery_space_refail test_cluster_cold_recovery_startup \
-	test_cluster_cold_recovery_validate test_cluster_conf test_cluster_config_delivery_driver test_cluster_config_delivery_route \
-	test_cluster_config_members test_cluster_config_mount test_cluster_control_cf_poll test_cluster_control_ir \
-	test_cluster_control_request test_cluster_control_retire test_cluster_control_retire_master test_cluster_control_root \
-	test_cluster_control_transport test_cluster_control_walr test_cluster_cr test_cluster_cr_admit \
-	test_cluster_cr_admit_stat test_cluster_cr_cache test_cluster_cr_coordinator test_cluster_cr_dependency \
-	test_cluster_cr_inline_stop test_cluster_cr_key test_cluster_cr_lifecycle test_cluster_cr_mvcc_origin \
-	test_cluster_cr_native_origin test_cluster_cr_pool test_cluster_cr_server_policy test_cluster_cr_shared_route \
-	test_cluster_cr_tuple test_cluster_cr_tuple_stat test_cluster_ctrc_capacity test_cluster_ctrc_cleaner \
-	test_cluster_ctrc_dispatch test_cluster_ctrc_itl_reuse test_cluster_ctrc_successor_fence test_cluster_debug \
-	test_cluster_dl test_cluster_epoch test_cluster_epoch_ballot_codec test_cluster_extend_gate \
-	test_cluster_external_fence test_cluster_first_fill_holder_ingress test_cluster_first_fill_holder_ingress_tcp test_cluster_first_fill_ingress_tcp \
-	test_cluster_first_fill_request test_cluster_first_fill_retire test_cluster_first_fill_seal test_cluster_first_fill_send \
-	test_cluster_first_fill_wait test_cluster_formation_marker test_cluster_formation_restart test_cluster_formation_witness \
-	test_cluster_fresh_scope test_cluster_gcs_block test_cluster_gcs_block_2way test_cluster_gcs_block_3way \
-	test_cluster_gcs_block_dedup test_cluster_gcs_block_dedup_htab test_cluster_gcs_block_dedup_r4_route test_cluster_gcs_block_dedup_reclaim \
-	test_cluster_gcs_block_lost_write test_cluster_gcs_block_retransmit test_cluster_gcs_block_shard test_cluster_gcs_dispatch \
-	test_cluster_gcs_reqid test_cluster_gcs_stop test_cluster_ges_handoff test_cluster_ges_holder \
-	test_cluster_ges_mode test_cluster_ges_reply_wait test_cluster_grd_capacity test_cluster_grd_dsa \
-	test_cluster_grd_outbound test_cluster_grd_starvation test_cluster_hang test_cluster_hang_acceptance \
-	test_cluster_hang_resolve test_cluster_heap_barrier test_cluster_heap_dml_lifetime test_cluster_heap_epq_wait \
-	test_cluster_heap_extend_current test_cluster_heap_horizon test_cluster_heap_inplace test_cluster_heap_lock_tuple \
-	test_cluster_heap_maintenance test_cluster_heap_pair_scope test_cluster_heap_receipt test_cluster_hw \
-	test_cluster_hw_cold test_cluster_hw_handoff test_cluster_hw_snapshot test_cluster_ic_chunk_stop \
-	test_cluster_ic_envelope test_cluster_ic_router test_cluster_ic_stop test_cluster_ic_tier1_partial \
-	test_cluster_initdb_base test_cluster_initdb_catalog test_cluster_initdb_cohort test_cluster_initdb_common \
-	test_cluster_initdb_config test_cluster_initdb_origin test_cluster_initdb_tree test_cluster_itl_cleanout \
-	test_cluster_itl_cleanout_perf test_cluster_itl_reader_real_triple test_cluster_itl_touch test_cluster_itl_wal \
-	test_cluster_ko test_cluster_lmd test_cluster_lmd_graph test_cluster_lmd_groups \
-	test_cluster_lmd_probe_collector test_cluster_lmd_wait_state test_cluster_lms_native_probe test_cluster_lms_outbound \
-	test_cluster_lms_shard test_cluster_membership test_cluster_mrp_stop test_cluster_multixact \
-	test_cluster_multixact_limits test_cluster_multixact_served test_cluster_mxid_stripe test_cluster_native_acquire_claim \
-	test_cluster_native_acquire_execution test_cluster_native_acquire_input test_cluster_native_acquire_intent test_cluster_native_acquire_stage \
-	test_cluster_native_cancel_master test_cluster_native_current test_cluster_native_disk_complete test_cluster_native_disk_done \
-	test_cluster_native_disk_episode test_cluster_native_disk_guard test_cluster_native_disk_quiet test_cluster_native_disk_read \
-	test_cluster_native_disk_stage test_cluster_native_first_fill test_cluster_native_holder test_cluster_native_holder_writeback \
-	test_cluster_native_hot_block test_cluster_native_hot_cycle test_cluster_native_image_episode test_cluster_native_local_holders \
-	test_cluster_native_local_source test_cluster_native_master test_cluster_native_multi_holder test_cluster_native_quiet_notice \
-	test_cluster_native_read_commit test_cluster_native_read_continue test_cluster_native_read_resume test_cluster_native_read_settle \
-	test_cluster_native_remote_x test_cluster_native_request_send test_cluster_native_resident_fill test_cluster_native_resident_lock \
-	test_cluster_native_resident_request test_cluster_native_resident_x test_cluster_native_s_read_successor test_cluster_native_s_x_cancel_master \
-	test_cluster_native_s_x_domain test_cluster_native_stop_cancel test_cluster_native_stop_cycle test_cluster_native_stop_source_cancel \
-	test_cluster_native_three_role test_cluster_native_unarmed_quiet test_cluster_native_wait_cancel test_cluster_native_x_disk \
-	test_cluster_native_x_phase test_cluster_native_x_request test_cluster_native_x_writer test_cluster_node_remove \
-	test_cluster_node_remove_stop test_cluster_normal_stop test_cluster_oid_lease test_cluster_page_abi \
-	test_cluster_page_anchor_cache test_cluster_page_apply test_cluster_page_authority test_cluster_page_data_identity_driver \
-	test_cluster_page_dependency test_cluster_page_detached test_cluster_page_edge_reader test_cluster_page_guard \
-	test_cluster_page_handoff test_cluster_page_image_coverage test_cluster_page_install test_cluster_page_online_plan \
-	test_cluster_page_producer test_cluster_page_recovery test_cluster_page_recovery_matrix test_cluster_page_replay_batch \
-	test_cluster_page_rmgr test_cluster_page_set test_cluster_page_source test_cluster_page_stable_base \
-	test_cluster_page_stats test_cluster_page_version test_cluster_pcm_aux_consumer test_cluster_pcm_aux_mutation \
-	test_cluster_pcm_aux_reobserve test_cluster_pcm_direct_init test_cluster_pcm_own test_cluster_pcm_read_exit \
-	test_cluster_pcm_read_source test_cluster_perf_gates test_cluster_pi_contribution_stream test_cluster_pi_data \
-	test_cluster_port_runtime test_cluster_postmaster_lwlock test_cluster_qvotec test_cluster_r4_activation_fsm \
-	test_cluster_r4_activation_record test_cluster_r4_cr_walk test_cluster_r4_itl_capacity test_cluster_r4_lock_order \
-	test_cluster_r4_route_policy test_cluster_r4_scratch_resolver test_cluster_r4_slot_reservation test_cluster_r4_tx_locator \
-	test_cluster_r4_tx_outcome test_cluster_reconfig test_cluster_recovery_anchor test_cluster_recovery_cold_cut \
-	test_cluster_recovery_duty test_cluster_recovery_merge test_cluster_recovery_plan test_cluster_recovery_serial \
-	test_cluster_recovery_stop test_cluster_recovery_worker test_cluster_relmap_authority test_cluster_remote_xact_directory \
-	test_cluster_remote_xact_writer test_cluster_replacement_request test_cluster_resolver_cache test_cluster_resource_x_handoff \
-	test_cluster_resource_x_identity test_cluster_resource_x_master_publish_tick test_cluster_resource_x_node_wire test_cluster_resource_x_requester_evidence \
-	test_cluster_resource_x_requester_ingress test_cluster_resource_x_retry test_cluster_resource_x_terminal_ingress test_cluster_resource_x_transport \
-	test_cluster_retained_remote test_cluster_retention test_cluster_rf_route test_cluster_runtime_visibility \
-	test_cluster_scratch_self test_cluster_sequence test_cluster_service_observe test_cluster_sf_dep \
-	test_cluster_share_barrier test_cluster_shared_catalog test_cluster_shared_config test_cluster_shared_config_alter \
-	test_cluster_shared_fs test_cluster_shared_fs_block_device test_cluster_shared_fs_drop test_cluster_shared_fs_sharedfs \
-	test_cluster_shared_parameters test_cluster_side_corpus test_cluster_side_online_owner test_cluster_side_prepared \
-	test_cluster_side_projection test_cluster_side_recovery test_cluster_side_route test_cluster_side_space \
-	test_cluster_side_stats test_cluster_side_undo test_cluster_sinval test_cluster_sinval_ack \
-	test_cluster_sinval_stop test_cluster_smgr test_cluster_smgr_drop test_cluster_snapshot_admission \
-	test_cluster_snapshot_source test_cluster_source_chain_writer test_cluster_source_coverage test_cluster_source_read_receipts \
-	test_cluster_stage2_acceptance test_cluster_stage3_acceptance test_cluster_stage4_acceptance test_cluster_stage5_5_cr_acceptance \
-	test_cluster_stage5_beta_acceptance test_cluster_stage5_integrated_acceptance test_cluster_startup_cf_entry test_cluster_startup_exit \
-	test_cluster_startup_relcache_owner test_cluster_startup_sync test_cluster_storage_corosync test_cluster_storage_quorum \
-	test_cluster_subtrans test_cluster_subtrans_durability test_cluster_subtrans_order test_cluster_terminal_authority \
-	test_cluster_terminal_ref_census test_cluster_thread_apply test_cluster_thread_driver test_cluster_thread_orchestrator \
-	test_cluster_thread_recovery_authority test_cluster_thread_recovery_fabric_apply test_cluster_thread_recovery_fabric_execute test_cluster_thread_recovery_fabric_plan \
-	test_cluster_thread_recovery_fabric_scan test_cluster_thread_replay test_cluster_thread_replay_pi test_cluster_thread_tail \
-	test_cluster_touched_peers test_cluster_ts test_cluster_tt_2pc test_cluster_tt_2pc_finish \
-	test_cluster_tt_abort_owner test_cluster_tt_active_owner test_cluster_tt_durable test_cluster_tt_rollback_entry \
-	test_cluster_tt_slot_allocator test_cluster_tt_status test_cluster_tt_status_hint test_cluster_tt_terminal_route \
-	test_cluster_tt_terminal_trace test_cluster_typed_redo test_cluster_uba test_cluster_undo_authority \
-	test_cluster_undo_block0 test_cluster_undo_block0_current test_cluster_undo_buf test_cluster_undo_cleaner_capacity \
-	test_cluster_undo_extent_claim test_cluster_undo_format test_cluster_undo_gcs test_cluster_undo_header_durability \
-	test_cluster_undo_horizon test_cluster_undo_lifecycle test_cluster_undo_native_lifecycle test_cluster_undo_producer \
-	test_cluster_undo_record test_cluster_undo_recovery test_cluster_undo_resid test_cluster_undo_root_descriptor \
-	test_cluster_undo_smgr_publication test_cluster_undo_verdict test_cluster_vacuum_shared_mx test_cluster_vis_undo_verdict_map \
-	test_cluster_visibility_decide_scn test_cluster_visibility_fork test_cluster_visibility_inject test_cluster_visibility_variants \
-	test_cluster_vm_read_visibility test_cluster_voting_disk_io test_cluster_wal_checkpoint_sample test_cluster_wal_cut \
-	test_cluster_wal_restart_read test_cluster_wal_retention test_cluster_wal_state test_cluster_wal_state_rmw \
-	test_cluster_wal_thread test_cluster_wal_writer test_cluster_write_fence test_cluster_write_fence_cache \
-	test_cluster_write_fence_durable test_cluster_writer_chain test_cluster_xid_allocation test_cluster_xid_authority \
-	test_cluster_xid_stripe test_cluster_xid_stripe_evidence test_pgrac_external_fence_protocol test_pgrac_fenced_ctl: $(CLUSTER_UNIT_PORT_LIBS)
-test_cluster_native_acquire_claim test_cluster_native_acquire_execution test_cluster_native_acquire_input test_cluster_native_acquire_stage \
-	test_cluster_native_cancel_master test_cluster_native_current test_cluster_native_disk_complete test_cluster_native_disk_done \
-	test_cluster_native_disk_episode test_cluster_native_disk_guard test_cluster_native_disk_quiet test_cluster_native_disk_read \
-	test_cluster_native_disk_stage test_cluster_native_first_fill test_cluster_native_holder test_cluster_native_holder_writeback \
-	test_cluster_native_hot_block test_cluster_native_hot_cycle test_cluster_native_image_episode test_cluster_native_local_holders \
-	test_cluster_native_local_source test_cluster_native_master test_cluster_native_multi_holder test_cluster_native_quiet_notice \
-	test_cluster_native_read_continue test_cluster_native_read_resume test_cluster_native_read_settle test_cluster_native_remote_x \
-	test_cluster_native_request_send test_cluster_native_resident_fill test_cluster_native_resident_lock test_cluster_native_resident_request \
-	test_cluster_native_resident_x test_cluster_native_s_read_successor test_cluster_native_s_x_cancel_master test_cluster_native_s_x_domain \
-	test_cluster_native_stop_cancel test_cluster_native_stop_cycle test_cluster_native_stop_source_cancel test_cluster_native_three_role \
-	test_cluster_native_unarmed_quiet test_cluster_native_wait_cancel test_cluster_native_x_disk test_cluster_native_x_phase \
-	test_cluster_native_x_request test_cluster_native_x_writer test_cluster_page_data_identity_driver test_cluster_resource_x_master_publish_tick \
-	test_cluster_resource_x_requester_evidence test_cluster_resource_x_requester_ingress test_cluster_source_chain_writer test_cluster_source_coverage \
-	test_cluster_source_read_receipts: test_cluster_page_data_stable.o
-test_cluster_native_acquire_claim test_cluster_native_acquire_execution test_cluster_native_acquire_input test_cluster_native_acquire_stage \
-	test_cluster_native_cancel_master test_cluster_native_current test_cluster_native_disk_complete test_cluster_native_disk_done \
-	test_cluster_native_disk_episode test_cluster_native_disk_guard test_cluster_native_disk_quiet test_cluster_native_disk_read \
-	test_cluster_native_disk_stage test_cluster_native_first_fill test_cluster_native_holder test_cluster_native_holder_writeback \
-	test_cluster_native_hot_block test_cluster_native_hot_cycle test_cluster_native_image_episode test_cluster_native_local_holders \
-	test_cluster_native_local_source test_cluster_native_master test_cluster_native_multi_holder test_cluster_native_quiet_notice \
-	test_cluster_native_read_continue test_cluster_native_read_resume test_cluster_native_read_settle test_cluster_native_remote_x \
-	test_cluster_native_request_send test_cluster_native_resident_fill test_cluster_native_resident_lock test_cluster_native_resident_request \
-	test_cluster_native_resident_x test_cluster_native_s_read_successor test_cluster_native_s_x_cancel_master test_cluster_native_s_x_domain \
-	test_cluster_native_stop_cancel test_cluster_native_stop_cycle test_cluster_native_stop_source_cancel test_cluster_native_three_role \
-	test_cluster_native_unarmed_quiet test_cluster_native_wait_cancel test_cluster_native_x_disk test_cluster_native_x_phase \
-	test_cluster_native_x_request test_cluster_native_x_writer test_cluster_page_data_identity_driver test_cluster_resource_x_master_publish_tick \
-	test_cluster_resource_x_requester_evidence test_cluster_resource_x_requester_ingress test_cluster_source_chain_writer test_cluster_source_coverage \
-	test_cluster_source_read_receipts: test_cluster_page_wal_product.o
-test_cluster_native_acquire_claim test_cluster_native_acquire_execution test_cluster_native_acquire_input test_cluster_native_acquire_stage \
-	test_cluster_native_cancel_master test_cluster_native_current test_cluster_native_disk_complete test_cluster_native_disk_done \
-	test_cluster_native_disk_episode test_cluster_native_disk_guard test_cluster_native_disk_quiet test_cluster_native_disk_read \
-	test_cluster_native_disk_stage test_cluster_native_first_fill test_cluster_native_holder test_cluster_native_holder_writeback \
-	test_cluster_native_hot_block test_cluster_native_hot_cycle test_cluster_native_image_episode test_cluster_native_local_holders \
-	test_cluster_native_local_source test_cluster_native_master test_cluster_native_multi_holder test_cluster_native_quiet_notice \
-	test_cluster_native_read_continue test_cluster_native_read_resume test_cluster_native_read_settle test_cluster_native_remote_x \
-	test_cluster_native_request_send test_cluster_native_resident_fill test_cluster_native_resident_lock test_cluster_native_resident_request \
-	test_cluster_native_resident_x test_cluster_native_s_read_successor test_cluster_native_s_x_cancel_master test_cluster_native_s_x_domain \
-	test_cluster_native_stop_cancel test_cluster_native_stop_cycle test_cluster_native_stop_source_cancel test_cluster_native_three_role \
-	test_cluster_native_unarmed_quiet test_cluster_native_wait_cancel test_cluster_native_x_disk test_cluster_native_x_phase \
-	test_cluster_native_x_request test_cluster_native_x_writer test_cluster_page_data_identity_driver test_cluster_resource_x_master_publish_tick \
-	test_cluster_resource_x_requester_evidence test_cluster_resource_x_requester_ingress test_cluster_source_chain_writer test_cluster_source_read_receipts: test_cluster_pcm_lock_clock_product.o
-test_cluster_source_coverage: test_cluster_pi_replace_pcm.o
-test_cluster_native_cancel_master test_cluster_native_current test_cluster_native_disk_complete test_cluster_native_disk_done \
-	test_cluster_native_disk_episode test_cluster_native_disk_guard test_cluster_native_disk_quiet test_cluster_native_disk_stage \
-	test_cluster_native_first_fill test_cluster_native_holder test_cluster_native_holder_writeback test_cluster_native_hot_block \
-	test_cluster_native_hot_cycle test_cluster_native_image_episode test_cluster_native_local_holders test_cluster_native_local_source \
-	test_cluster_native_master test_cluster_native_multi_holder test_cluster_native_quiet_notice test_cluster_native_read_continue \
-	test_cluster_native_read_resume test_cluster_native_read_settle test_cluster_native_remote_x test_cluster_native_resident_fill \
-	test_cluster_native_resident_lock test_cluster_native_resident_request test_cluster_native_resident_x test_cluster_native_s_read_successor \
-	test_cluster_native_s_x_cancel_master test_cluster_native_s_x_domain test_cluster_native_stop_cancel test_cluster_native_stop_cycle \
-	test_cluster_native_stop_source_cancel test_cluster_native_three_role test_cluster_native_unarmed_quiet test_cluster_native_wait_cancel \
-	test_cluster_native_x_disk test_cluster_native_x_request test_cluster_native_x_writer test_cluster_page_data_identity_driver \
-	test_cluster_source_chain_writer test_cluster_source_coverage test_cluster_source_read_receipts: test_cluster_space_bufpage_product.o

@@ -21,10 +21,31 @@ from pingpong_metrics import (EvidenceError, MAX_CRITICAL_MESSAGES, MAX_ROUND_TR
 MAX_GROUPS = 3
 GROUP_SECONDS = 600
 TURNS_PER_EXPORT = 1024  # rotate between complete four-node rounds
+CTRC_SETTLE_SECONDS = 30.0
+CTRC_POLL_SECONDS = 0.1
+CTRC_STABLE_SECONDS = 0.2
+CTRC_ACTIVE_KEYS = (
+    'origin_open', 'origin_sealing',
+    'participant_open', 'participant_draining', 'participant_ack_ready',
+    'receipt_prepared', 'receipt_applied',
+)
+CTRC_BLOCKED_KEYS = ('origin_blocked', 'participant_blocked', 'receipt_blocked')
+CTRC_REQUIRED_KEYS = CTRC_ACTIVE_KEYS + CTRC_BLOCKED_KEYS
 SCENARIOS = [('heap', 'pingpong.micro_heap', 0, 0), ('vm', 'pingpong.aux_mutate', 2, 0),
              ('fsm', 'pingpong.aux_mutate', 1, 2)]
 HEAP_SQL = "SELECT pingpong.heap_step('pingpong.micro_heap', %s::integer)"
 AUX_SQL = "SELECT pingpong.aux_step('pingpong.aux_mutate', %s::integer, %s::integer)"
+CTRC_SQL = """
+SELECT key, value::bigint
+FROM cluster_dump_state()
+WHERE category = 'ctrc'
+  AND key IN (
+    'origin_open', 'origin_sealing',
+    'participant_open', 'participant_draining', 'participant_ack_ready',
+    'receipt_prepared', 'receipt_applied',
+    'origin_blocked', 'participant_blocked', 'receipt_blocked'
+  )
+"""
 # Hash on the server so that pg_settings values (including secrets) never leave it.
 IDENTITY = """
 SELECT current_setting('cluster.node_id')::int AS node,
@@ -173,6 +194,76 @@ async def tag_for(conn, rel, fork, block):
     return (*row, fork, block)
 
 
+async def ctrc_snapshot(control, node):
+    cur = await control.execute(CTRC_SQL)
+    rows = await cur.fetchall()
+    state = {}
+    for raw_key, raw_value in rows:
+        try:
+            key = raw_key.decode('ascii') if isinstance(raw_key, bytes) else raw_key
+        except UnicodeDecodeError as exc:
+            raise EvidenceError('invalid CTRC key encoding on node %d' % node) from exc
+        if not isinstance(key, str) or key in state:
+            raise EvidenceError('invalid or duplicate CTRC key on node %d' % node)
+        if isinstance(raw_value, bytes):
+            try:
+                raw_value = int(raw_value.decode('ascii'))
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise EvidenceError('invalid CTRC counter %s on node %d' % (key, node)) from exc
+        elif not isinstance(raw_value, int) or isinstance(raw_value, bool):
+            raise EvidenceError('invalid CTRC counter %s on node %d' % (key, node))
+        if raw_value < 0:
+            raise EvidenceError('negative CTRC counter %s on node %d' % (key, node))
+        state[key] = raw_value
+    missing = [k for k in CTRC_REQUIRED_KEYS if k not in state]
+    if missing:
+        raise EvidenceError('incomplete CTRC state on node %d: missing %s'
+                            % (node, ', '.join(missing)))
+    blocked = {k: state[k] for k in CTRC_BLOCKED_KEYS if state[k] != 0}
+    if blocked:
+        raise EvidenceError('CTRC cleaner blocked on node %d: %s'
+                            % (node, json.dumps(blocked, sort_keys=True)))
+    return state
+
+
+async def settle_ctrc(controls, timeout_seconds=CTRC_SETTLE_SECONDS,
+                      poll_seconds=CTRC_POLL_SECONDS, stable_seconds=CTRC_STABLE_SECONDS):
+    """Wait until all four nodes drain pre-existing CTRC cleaner work."""
+    if len(controls) != len(NODES):
+        raise EvidenceError('four control connections required for CTRC settle')
+    started = time.monotonic()
+    deadline = started + timeout_seconds
+    attempts = 0
+    quiet_reads = 0
+    while True:
+        attempts += 1
+        snapshots = list(await asyncio.gather(*(ctrc_snapshot(c, n) for n, c in enumerate(controls))))
+        pending = {
+            n: {k: snap[k] for k in CTRC_ACTIVE_KEYS if snap[k] != 0}
+            for n, snap in enumerate(snapshots)
+        }
+        pending = {n: counts for n, counts in pending.items() if counts}
+        if not pending:
+            quiet_reads += 1
+            if quiet_reads >= 2:
+                return dict(attempts=attempts,
+                            elapsed_ms=round((time.monotonic() - started) * 1000, 3),
+                            nodes=snapshots)
+            if time.monotonic() + stable_seconds > deadline:
+                raise EvidenceError('CTRC cleaner did not stabilize before capture')
+            await asyncio.sleep(stable_seconds)
+            continue
+        quiet_reads = 0
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise EvidenceError('CTRC cleaner did not settle before capture: %s'
+                                % json.dumps(pending, sort_keys=True))
+        # Issue a lightweight read-only query on every node so horizon reporting
+        # advances if a terminal receipt is waiting on HISTORY_FLOOR.
+        await asyncio.gather(*(c.execute('SELECT 1') for c in controls))
+        await asyncio.sleep(min(poll_seconds, remaining))
+
+
 async def pi_samples(controls, rel, fork, block):
     async def read(control):
         try:
@@ -294,6 +385,13 @@ async def phase(scenario, folder, controls, workers, nodes, sequences, clients_p
         raise EvidenceError('the four fixture BufferTags differ')
     tag = tags[0]
     report['tag'] = tag
+    try:
+        report['ctrc_settle'] = await settle_ctrc(controls)
+    except EvidenceError as exc:
+        report.update(status='FAIL', evidence_error=str(exc))
+        save_json(folder / 'result.json', report)
+        return report
+    save_json(folder / 'result.json', report)
     before = await pi_samples(controls, rel, fork, block)
     save_json(folder / 'pi-before.json', before)
     active_ns = calls = 0

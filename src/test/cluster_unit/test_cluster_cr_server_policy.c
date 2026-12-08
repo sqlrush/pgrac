@@ -31,6 +31,7 @@
 #include "cluster/cluster_cr_server.h"
 #include "cluster/cluster_tt_durable.h"
 #include "cluster/cluster_undo_retention.h"
+#include "cluster/storage/cluster_undo_block0.h"
 #include "cluster/cluster_xid_authority.h"
 #include "cluster/cluster_xid_stripe.h"
 #include "cluster/cluster_cr.h"
@@ -41,6 +42,7 @@
 #include "cluster/cluster_semantic_activation.h"
 #include "cluster/cluster_undo_record_api.h"
 #include "miscadmin.h"
+#include "port/atomics.h"
 #include "storage/lwlock.h"
 #include "storage/procarray.h"
 #include "utils/elog.h"
@@ -93,6 +95,7 @@ extern ClusterUndoVerdictKind cluster_cr_server_test_own_xid_verdict(Transaction
 																	 bool authoritative);
 extern bool cluster_cr_server_test_undo_verdict_serve(ClusterLmsCrSlot *slot);
 extern bool cluster_cr_server_test_multi_verdict_serve(ClusterLmsCrSlot *slot);
+extern bool cluster_cr_server_test_undo_fetch_serve(ClusterLmsCrSlot *slot);
 extern const char *cluster_cr_server_test_ordinary_reason(TransactionId xid, uint32 segment_hint,
 														  ClusterUndoVerdictKind *kind);
 extern ClusterUndoVerdictResult
@@ -116,6 +119,9 @@ extern ClusterUndoVerdictKind cluster_cr_server_freshref_c1b_pair_verdict(
 
 typedef enum C0TestEvent {
 	C0_EV_SCAN = 1,
+	C0_EV_COMMIT,
+	C0_EV_PRE_SCAN_LOCK,
+	C0_EV_PRE_SCAN_UNLOCK,
 	C0_EV_NATIVE_LOCK,
 	C0_EV_COVERED,
 	C0_EV_DISABLED,
@@ -149,6 +155,10 @@ int cluster_node_id = 0;
 bool cluster_undo_retention_horizon_enabled = true;
 bool cluster_crossnode_runtime_visibility = true;
 static bool c0_did_commit;
+static bool c0_commit_after_scan;
+static bool c0_recycled_before_rescan;
+static bool c0_truncate_clog_after_scan;
+static bool c0_scan_seen;
 static bool c0_commit_after_procarray;
 static bool c0_durable_drift_after_procarray;
 static bool c0_did_abort;
@@ -157,6 +167,7 @@ static bool c0_expect_procarray_under_native_lock;
 static bool c0_accept_resolved_scn;
 static XidStatus c0_raw_status;
 static bool c0_throw_on_clog;
+static bool c0_throw_on_commit;
 static bool c0_disable_before_native_recheck;
 static bool c0_epoch0_origin_provable;
 static int c0_native_lock_depth;
@@ -170,6 +181,11 @@ static int c0_did_abort_calls;
 static int c0_retention_calls;
 static int c0_bound_calls;
 static int c0_native_provable_calls;
+static ClusterUndoBlock0Result c0_undo_fetch_result;
+static int c0_undo_fetch_calls;
+static uint8 c0_undo_fetch_last_owner;
+static uint32 c0_undo_fetch_last_segment;
+static uint8 c0_undo_fetch_fill_byte;
 
 static void
 c0_note(C0TestEvent event)
@@ -199,9 +215,44 @@ c0_event_pos_after(C0TestEvent event, int after)
 	return -1;
 }
 
+/*
+ * Real atomic startup state and accessors from cluster_tt_slot.c, with only
+ * the shmem container reduced to the four existing fields they actually use.
+ * Normal fixtures retain their original providers; the crash/prepared/initdb
+ * cycle regression composes real product functions.
+ */
+static struct {
+	pg_atomic_uint64 retention_max_recycle_horizon;
+	pg_atomic_uint64 startup_checkpoint_scn;
+	pg_atomic_uint64 startup_checkpoint_next_xid;
+	pg_atomic_uint32 startup_checkpoint_state;
+} c0_cycle_state, *ClusterTTSlotShm = &c0_cycle_state;
+static bool c0_use_actual_cycle;
+static void c0_cycle_capture(SCN scn, FullTransactionId next_xid);
+static void c0_cycle_confirm(bool clean, int prepared);
+static SCN c0_cycle_startup_bound(TransactionId xid);
+static SCN c0_cycle_max_horizon(void);
+static SCN c0_cycle_bound_for_xid(TransactionId xid);
+#define cluster_tt_slot_capture_startup_checkpoint c0_cycle_capture
+#define cluster_tt_slot_confirm_clean_start c0_cycle_confirm
+#define cluster_tt_slot_startup_committed_bound c0_cycle_startup_bound
+#define cluster_tt_slot_max_recycle_horizon c0_cycle_max_horizon
+#define cluster_tt_slot_recycle_bound_for_xid c0_cycle_bound_for_xid
+#include "test_cluster_cr_startup_cycle.inc"
+#undef cluster_tt_slot_capture_startup_checkpoint
+#undef cluster_tt_slot_confirm_clean_start
+#undef cluster_tt_slot_startup_committed_bound
+#undef cluster_tt_slot_max_recycle_horizon
+#undef cluster_tt_slot_recycle_bound_for_xid
+
 static void
 c0_reset(void)
 {
+	c0_use_actual_cycle = false;
+	pg_atomic_init_u64(&c0_cycle_state.retention_max_recycle_horizon, 0);
+	pg_atomic_init_u64(&c0_cycle_state.startup_checkpoint_scn, 0);
+	pg_atomic_init_u64(&c0_cycle_state.startup_checkpoint_next_xid, 0);
+	pg_atomic_init_u32(&c0_cycle_state.startup_checkpoint_state, 0);
 	memset(c0_events, 0, sizeof(c0_events));
 	c0_event_count = 0;
 	c0_resolve = CLUSTER_TT_DURABLE_RECYCLED_ZERO_MATCH;
@@ -219,6 +270,10 @@ c0_reset(void)
 	cluster_node_id = 0;
 	cluster_undo_retention_horizon_enabled = true;
 	c0_did_commit = false;
+	c0_commit_after_scan = false;
+	c0_recycled_before_rescan = false;
+	c0_truncate_clog_after_scan = false;
+	c0_scan_seen = false;
 	c0_commit_after_procarray = false;
 	c0_durable_drift_after_procarray = false;
 	c0_did_abort = false;
@@ -227,6 +282,7 @@ c0_reset(void)
 	c0_accept_resolved_scn = false;
 	c0_raw_status = TRANSACTION_STATUS_IN_PROGRESS;
 	c0_throw_on_clog = false;
+	c0_throw_on_commit = false;
 	c0_disable_before_native_recheck = false;
 	c0_epoch0_origin_provable = true;
 	c0_native_lock_depth = 0;
@@ -240,17 +296,69 @@ c0_reset(void)
 	c0_retention_calls = 0;
 	c0_bound_calls = 0;
 	c0_native_provable_calls = 0;
+	c0_undo_fetch_result = CLUSTER_UNDO_BLOCK0_OK;
+	c0_undo_fetch_calls = 0;
+	c0_undo_fetch_last_owner = 0;
+	c0_undo_fetch_last_segment = 0;
+	c0_undo_fetch_fill_byte = 0x5a;
 	InterruptHoldoffCount = 0;
 	memset(&c0_variable_cache, 0, sizeof(c0_variable_cache));
 	c0_variable_cache.oldestClogXid = FirstNormalTransactionId;
 }
 
+ClusterUndoBlock0Result
+cluster_undo_block0_copy_for_own_scan(uint8 owner_instance, uint32 segment_id,
+									  ClusterUndoPathIntent intent pg_attribute_unused(),
+									  char private_page[BLCKSZ])
+{
+	c0_undo_fetch_calls++;
+	c0_undo_fetch_last_owner = owner_instance;
+	c0_undo_fetch_last_segment = segment_id;
+	if (c0_undo_fetch_result == CLUSTER_UNDO_BLOCK0_OK && private_page != NULL)
+		memset(private_page, c0_undo_fetch_fill_byte, BLCKSZ);
+	return c0_undo_fetch_result;
+}
+
+ClusterUndoBlock0Result
+cluster_undo_block0_copy_for_own_scan_blocking(uint8 owner_instance, uint32 segment_id,
+											   ClusterUndoPathIntent intent pg_attribute_unused(),
+											   char private_page[BLCKSZ])
+{
+	c0_undo_fetch_calls++;
+	c0_undo_fetch_last_owner = owner_instance;
+	c0_undo_fetch_last_segment = segment_id;
+	if ((c0_undo_fetch_result == CLUSTER_UNDO_BLOCK0_OK
+		 || c0_undo_fetch_result == CLUSTER_UNDO_BLOCK0_CAPACITY_UNAVAILABLE)
+		&& private_page != NULL) {
+		memset(private_page, c0_undo_fetch_fill_byte, BLCKSZ);
+		return CLUSTER_UNDO_BLOCK0_OK;
+	}
+	return c0_undo_fetch_result;
+}
+
 ClusterTTDurableResolve
-cluster_tt_slot_durable_resolve_by_xid(TransactionId xid pg_attribute_unused(),
+cluster_tt_slot_durable_resolve_by_xid(TransactionId xid,
 									   uint32 expected_wrap pg_attribute_unused(), SCN *commit_scn,
 									   uint16 *out_seg, uint16 *out_slot, uint16 *out_wrap)
 {
+	bool was_seen = c0_scan_seen;
+
 	c0_note(C0_EV_SCAN);
+	c0_scan_seen = true;
+	if (c0_truncate_clog_after_scan)
+		c0_variable_cache.oldestClogXid = xid + 1;
+	if (c0_commit_after_scan && was_seen) {
+		if (c0_recycled_before_rescan) {
+			/* The newly committed slot was also horizon-gated recycled before
+			 * the rescan ran, advancing H to cover SCN 200. */
+			c0_horizon_scn = (SCN)250;
+			return CLUSTER_TT_DURABLE_RECYCLED_ZERO_MATCH;
+		}
+		/* The same xid is now durably COMMITTED, not absent/recycled. */
+		if (commit_scn != NULL)
+			*commit_scn = (SCN)200;
+		return CLUSTER_TT_DURABLE_RESOLVED_SCN;
+	}
 	if (commit_scn != NULL)
 		*commit_scn = c0_resolved_scn;
 	if (out_seg != NULL)
@@ -267,7 +375,17 @@ bool
 TransactionIdDidCommit(TransactionId xid pg_attribute_unused())
 {
 	c0_did_commit_calls++;
-	return c0_did_commit || (c0_commit_after_procarray && c0_procarray_calls > 0);
+	c0_note(C0_EV_COMMIT);
+	if (c0_throw_on_commit) {
+		c0_slru_lock_depth++;
+		InterruptHoldoffCount = 0; /* ERROR's holdoff reset, like elog.c. */
+		UT_ASSERT_NOT_NULL(PG_exception_stack);
+		if (PG_exception_stack != NULL)
+			siglongjmp(*PG_exception_stack, 1);
+		abort();
+	}
+	return c0_did_commit || (c0_commit_after_scan && c0_scan_seen)
+		   || (c0_commit_after_procarray && c0_procarray_calls > 0);
 }
 
 bool
@@ -306,7 +424,7 @@ TransactionIdGetStatus(TransactionId xid pg_attribute_unused(), XLogRecPtr *lsn)
 			siglongjmp(*PG_exception_stack, 1);
 		abort();
 	}
-	return c0_raw_status;
+	return (c0_commit_after_scan && c0_scan_seen) ? TRANSACTION_STATUS_COMMITTED : c0_raw_status;
 }
 
 bool
@@ -511,13 +629,29 @@ cluster_tt_slot_max_recycle_horizon(void)
 {
 	c0_bound_calls++;
 	c0_note(C0_EV_BOUND);
+	if (c0_use_actual_cycle)
+		return c0_cycle_max_horizon();
 	return c0_retention_ok ? c0_horizon_scn : InvalidScn;
+}
+
+SCN cluster_tt_slot_recycle_bound_for_xid(TransactionId xid);
+SCN
+cluster_tt_slot_recycle_bound_for_xid(TransactionId xid)
+{
+	if (c0_use_actual_cycle) {
+		c0_bound_calls++;
+		c0_note(C0_EV_BOUND);
+		return c0_cycle_bound_for_xid(xid);
+	}
+	return cluster_tt_slot_max_recycle_horizon();
 }
 
 SCN cluster_tt_slot_startup_committed_bound(TransactionId xid);
 SCN
 cluster_tt_slot_startup_committed_bound(TransactionId xid)
 {
+	if (c0_use_actual_cycle)
+		return c0_cycle_startup_bound(xid);
 	return xid < 4275633 ? c0_startup_bound : InvalidScn;
 }
 
@@ -546,7 +680,7 @@ bool
 LWLockAcquire(LWLock *lock, LWLockMode mode pg_attribute_unused())
 {
 	UT_ASSERT(lock == XactTruncationLock);
-	c0_note(C0_EV_XACT_LOCK);
+	c0_note((c0_scan_seen || c0_native_lock_depth > 0) ? C0_EV_XACT_LOCK : C0_EV_PRE_SCAN_LOCK);
 	c0_xact_lock_depth++;
 	InterruptHoldoffCount++;
 	return true;
@@ -556,7 +690,7 @@ void
 LWLockRelease(LWLock *lock)
 {
 	UT_ASSERT(lock == XactTruncationLock);
-	c0_note(C0_EV_XACT_UNLOCK);
+	c0_note((c0_scan_seen || c0_native_lock_depth > 0) ? C0_EV_XACT_UNLOCK : C0_EV_PRE_SCAN_UNLOCK);
 	UT_ASSERT(c0_xact_lock_depth > 0);
 	UT_ASSERT(InterruptHoldoffCount > 0);
 	c0_xact_lock_depth--;
@@ -568,7 +702,7 @@ LWLockReleaseAll(void)
 {
 	c0_release_all_calls++;
 	c0_note(C0_EV_RELEASE_ALL);
-	UT_ASSERT_EQ(c0_native_lock_depth, 1);
+	UT_ASSERT_EQ(c0_native_lock_depth, c0_throw_on_commit ? 0 : 1);
 	UT_ASSERT_EQ(c0_xact_lock_depth, 1);
 	UT_ASSERT_EQ(c0_slru_lock_depth, 1);
 	/* ReleaseAll preserves its caller's interrupt holdoff level. */
@@ -1358,7 +1492,7 @@ UT_TEST(test_c0_real_zero_match_abort_live_and_self_disable)
 	kind = cluster_cr_server_test_own_xid_verdict(4195136, 1, 1, true);
 	UT_ASSERT_EQ((int)kind, (int)CLUSTER_UNDO_VERDICT_UNKNOWN_FAIL_CLOSED);
 	UT_ASSERT_EQ(c0_retention_calls, 0);
-	UT_ASSERT_EQ(c0_did_commit_calls, 0);
+	UT_ASSERT_EQ(c0_did_commit_calls, 1);
 	UT_ASSERT_EQ(c0_did_abort_calls, 0);
 
 	c0_reset();
@@ -1381,7 +1515,7 @@ UT_TEST(test_c0_real_zero_match_abort_live_and_self_disable)
 	UT_ASSERT_EQ((int)kind, (int)CLUSTER_UNDO_VERDICT_UNKNOWN_FAIL_CLOSED);
 	UT_ASSERT_EQ(c0_procarray_calls, 1);
 	UT_ASSERT_EQ(c0_retention_calls, 0);
-	UT_ASSERT_EQ(c0_did_commit_calls, 0);
+	UT_ASSERT_EQ(c0_did_commit_calls, 1);
 	UT_ASSERT_EQ(c0_did_abort_calls, 0);
 
 	c0_reset();
@@ -1699,7 +1833,9 @@ UT_TEST(test_ordinary_diagnostic_keeps_refusals_and_no_extra_reads)
 		UT_ASSERT_EQ(c0_raw_clog_calls, 0);
 		UT_ASSERT_EQ(c0_procarray_calls, 0);
 		UT_ASSERT_EQ(c0_bound_calls, 0);
-		UT_ASSERT_EQ(c0_did_commit_calls, i == 3 ? 1 : 0);
+		/* One pre-scan terminal sample precedes every scan; RESOLVED_SCN with
+		 * an uncommitted pre-scan sample performs one bounded post-scan recheck. */
+		UT_ASSERT_EQ(c0_did_commit_calls, i == 3 ? 2 : 1);
 		UT_ASSERT_EQ(c0_did_abort_calls, i == 2 ? 1 : 0);
 	}
 }
@@ -1721,14 +1857,14 @@ UT_TEST(test_ordinary_diagnostic_keeps_recycled_bound_and_refusal)
 	UT_ASSERT_STR_EQ(cluster_cr_server_test_ordinary_reason(4269296, 769, &kind),
 					 "RETENTION_UNAVAILABLE");
 	UT_ASSERT_EQ(kind, CLUSTER_UNDO_VERDICT_UNKNOWN_FAIL_CLOSED);
-	UT_ASSERT_EQ(c0_did_commit_calls, 0);
+	UT_ASSERT_EQ(c0_did_commit_calls, 2);
 	c0_reset();
 	c0_retention_ok = true;
 	UT_ASSERT_STR_EQ(cluster_cr_server_test_ordinary_reason(4269296, 769, &kind),
 					 "ZERO_MATCH_CLOG_UNPROVEN");
 	UT_ASSERT_EQ(kind, CLUSTER_UNDO_VERDICT_UNKNOWN_FAIL_CLOSED);
 	UT_ASSERT_EQ(c0_bound_calls, 1);
-	UT_ASSERT_EQ(c0_did_commit_calls, 1);
+	UT_ASSERT_EQ(c0_did_commit_calls, 2);
 	UT_ASSERT_EQ(c0_did_abort_calls, 1);
 }
 
@@ -2032,10 +2168,438 @@ UT_TEST(test_normal_ordinary_clog_error_releases_the_complete_lock_stack)
 	UT_ASSERT_EQ(InterruptHoldoffCount, 0);
 }
 
+/*
+ * The real verdict resolver observes ACTIVE during its first committed-only
+ * scan, and the transaction then publishes COMMITTED + CLOG at SCN 200 > old
+ * H 100.  It must never borrow old H 100 and must not turn that healthy
+ * concurrent commit into 53R97: re-sampling CLOG promotes sampled_commit
+ * before at most one complete durable TT rescan, returning COMMITTED_EXACT(200)
+ * when the slot is present or COMMITTED_BELOW_HORIZON(new H) when the rescan
+ * proves the slot was genuinely recycled after commit.
+ */
+UT_TEST(test_commit_between_scan_and_clog_cannot_use_old_recycle_bound)
+{
+	ClusterGcsUndoVerdictPage page;
+	int first_scan;
+	int second_commit;
+	int second_scan;
+	int bound_pos;
+
+	c0_reset();
+	c0_retention_ok = true;
+	c0_horizon_scn = (SCN)100;
+	c0_commit_after_scan = true;
+	c0_accept_resolved_scn = true;
+	UT_ASSERT_EQ(cluster_cr_server_test_own_xid_verdict(4195120, 1, 0, false),
+				 CLUSTER_UNDO_VERDICT_COMMITTED_EXACT);
+	UT_ASSERT_EQ(c0_bound_calls, 0);
+	first_scan = c0_event_pos(C0_EV_SCAN);
+	second_commit = c0_event_pos_after(C0_EV_COMMIT, first_scan);
+	second_scan = c0_event_pos_after(C0_EV_SCAN, first_scan);
+	UT_ASSERT(c0_event_pos(C0_EV_PRE_SCAN_LOCK) >= 0);
+	UT_ASSERT(c0_event_pos(C0_EV_PRE_SCAN_LOCK) < c0_event_pos(C0_EV_COMMIT));
+	UT_ASSERT(c0_event_pos(C0_EV_COMMIT) < c0_event_pos(C0_EV_PRE_SCAN_UNLOCK));
+	UT_ASSERT(c0_event_pos(C0_EV_PRE_SCAN_UNLOCK) < first_scan);
+	UT_ASSERT(first_scan < second_commit);
+	UT_ASSERT(second_commit < second_scan);
+	UT_ASSERT_EQ(c0_xact_lock_depth, 0);
+
+	/* The ordinary single-xid RPC consumer must rescan once to exact SCN 200
+	 * rather than borrowing old H=100 or returning a spurious 53R97. */
+	c0_reset();
+	c0_retention_ok = true;
+	c0_horizon_scn = (SCN)100;
+	c0_commit_after_scan = true;
+	c0_accept_resolved_scn = true;
+	memset(&page, 0, sizeof(page));
+	UT_ASSERT(cluster_lms_undo_verdict_fill_page(4195120, false, true, &page));
+	UT_ASSERT_EQ(page.verdict, CLUSTER_GCS_UNDO_VERDICT_COMMITTED_EXACT);
+	UT_ASSERT_EQ(page.commit_scn, (SCN)200);
+	UT_ASSERT_EQ(page.horizon_scn, InvalidScn);
+	UT_ASSERT_EQ(c0_bound_calls, 0);
+	UT_ASSERT_EQ(c0_native_lock_depth, 0);
+	UT_ASSERT_EQ(c0_xact_lock_depth, 0);
+
+	/* If the newly committed slot was also horizon-gated recycled before the
+	 * rescan finished, the post-rescan H=250 is sound because COMMITTED was
+	 * proven before the rescan began. */
+	c0_reset();
+	c0_retention_ok = true;
+	c0_horizon_scn = (SCN)100;
+	c0_commit_after_scan = true;
+	c0_recycled_before_rescan = true;
+	c0_accept_resolved_scn = true;
+	memset(&page, 0, sizeof(page));
+	UT_ASSERT(cluster_lms_undo_verdict_fill_page(4195120, false, true, &page));
+	UT_ASSERT_EQ(page.verdict, CLUSTER_GCS_UNDO_VERDICT_COMMITTED_BELOW_HORIZON);
+	UT_ASSERT_EQ(page.commit_scn, InvalidScn);
+	UT_ASSERT_EQ(page.horizon_scn, (SCN)250);
+	UT_ASSERT_EQ(c0_bound_calls, 1);
+	first_scan = c0_event_pos(C0_EV_SCAN);
+	second_commit = c0_event_pos_after(C0_EV_COMMIT, first_scan);
+	second_scan = c0_event_pos_after(C0_EV_SCAN, first_scan);
+	bound_pos = c0_event_pos(C0_EV_BOUND);
+	UT_ASSERT(first_scan >= 0 && first_scan < second_commit && second_commit < second_scan
+			  && second_scan < bound_pos);
+	UT_ASSERT_EQ(c0_native_lock_depth, 0);
+	UT_ASSERT_EQ(c0_xact_lock_depth, 0);
+
+	/* A recursive pre-sample cannot override C0's literal SUB_COMMITTED. */
+	c0_reset();
+	c0_retention_ok = true;
+	c0_did_commit = true;
+	c0_raw_status = TRANSACTION_STATUS_SUB_COMMITTED;
+	UT_ASSERT_EQ(cluster_cr_server_test_own_xid_verdict(4195120, 1, 1, true),
+				 CLUSTER_UNDO_VERDICT_UNKNOWN_FAIL_CLOSED);
+	UT_ASSERT_EQ(c0_bound_calls, 0);
+}
+
+/*
+ * A normal transaction may finish TT COMMITTED + CLOG COMMITTED during the
+ * durable TT scan window, so the pre-scan CLOG sample is false while the scan
+ * already matched RESOLVED_SCN(scn).  An ordinary allow_live=false lookup must
+ * re-sample CLOG once under XactTruncationLock and return COMMITTED_EXACT(scn),
+ * without ever allowing that post-scan commit to borrow old H on wrap-suspect.
+ */
+UT_TEST(test_resolved_scn_concurrent_commit_during_scan_succeeds_exact)
+{
+	ClusterUndoVerdictKind kind;
+	ClusterGcsUndoVerdictPage page;
+	const char *reason;
+	int scan_pos;
+	int lock_pos;
+	int commit_pos;
+	int unlock_pos;
+
+	c0_reset();
+	c0_resolve = CLUSTER_TT_DURABLE_RESOLVED_SCN;
+	c0_resolved_scn = (SCN)200;
+	c0_matched_segment = 1;
+	c0_matched_slot = 4;
+	c0_commit_after_scan = true;
+	c0_accept_resolved_scn = true;
+	reason = cluster_cr_server_test_ordinary_reason(4195120, 1, &kind);
+	UT_ASSERT_STR_EQ(reason, "COMMITTED_EXACT");
+	UT_ASSERT_EQ(kind, CLUSTER_UNDO_VERDICT_COMMITTED_EXACT);
+	UT_ASSERT_EQ(c0_did_commit_calls, 2);
+	UT_ASSERT_EQ(c0_bound_calls, 0);
+	scan_pos = c0_event_pos(C0_EV_SCAN);
+	lock_pos = c0_event_pos_after(C0_EV_XACT_LOCK, scan_pos);
+	commit_pos = c0_event_pos_after(C0_EV_COMMIT, lock_pos);
+	unlock_pos = c0_event_pos_after(C0_EV_XACT_UNLOCK, commit_pos);
+	UT_ASSERT(scan_pos >= 0 && scan_pos < lock_pos && lock_pos < commit_pos
+			  && commit_pos < unlock_pos);
+	UT_ASSERT_EQ(c0_xact_lock_depth, 0);
+
+	c0_reset();
+	c0_resolve = CLUSTER_TT_DURABLE_RESOLVED_SCN;
+	c0_resolved_scn = (SCN)200;
+	c0_matched_segment = 1;
+	c0_matched_slot = 4;
+	c0_commit_after_scan = true;
+	c0_accept_resolved_scn = true;
+	memset(&page, 0, sizeof(page));
+	UT_ASSERT(cluster_lms_undo_verdict_fill_page(4195120, false, true, &page));
+	UT_ASSERT_EQ(page.verdict, CLUSTER_GCS_UNDO_VERDICT_COMMITTED_EXACT);
+	UT_ASSERT_EQ(page.commit_scn, (SCN)200);
+	UT_ASSERT_EQ(page.horizon_scn, InvalidScn);
+	UT_ASSERT_EQ(c0_bound_calls, 0);
+	UT_ASSERT_EQ(c0_xact_lock_depth, 0);
+
+	/* Wrap-suspect fallback borrows H and must still refuse a post-scan commit. */
+	c0_reset();
+	c0_resolve = CLUSTER_TT_DURABLE_RESOLVED_SCN;
+	c0_resolved_scn = (SCN)200;
+	c0_matched_segment = 1;
+	c0_matched_slot = 4;
+	c0_retention_ok = true;
+	c0_horizon_scn = (SCN)100;
+	c0_commit_after_scan = true;
+	c0_accept_resolved_scn = false;
+	reason = cluster_cr_server_test_ordinary_reason(4195120, 1, &kind);
+	UT_ASSERT_STR_EQ(reason, "CLOG_NOT_TERMINAL");
+	UT_ASSERT_EQ(kind, CLUSTER_UNDO_VERDICT_UNKNOWN_FAIL_CLOSED);
+	UT_ASSERT_EQ(c0_bound_calls, 0);
+
+	/* CLOG truncation before the post-scan recheck must fail closed. */
+	c0_reset();
+	c0_resolve = CLUSTER_TT_DURABLE_RESOLVED_SCN;
+	c0_resolved_scn = (SCN)200;
+	c0_matched_segment = 1;
+	c0_matched_slot = 4;
+	c0_truncate_clog_after_scan = true;
+	c0_accept_resolved_scn = true;
+	reason = cluster_cr_server_test_ordinary_reason(4195120, 1, &kind);
+	UT_ASSERT_STR_EQ(reason, "CLOG_TRUNCATED");
+	UT_ASSERT_EQ(kind, CLUSTER_UNDO_VERDICT_UNKNOWN_FAIL_CLOSED);
+	UT_ASSERT_EQ(c0_xact_lock_depth, 0);
+}
+
+UT_TEST(test_pre_scan_clog_error_releases_slru_and_truncation_guard)
+{
+	volatile bool caught = false;
+
+	c0_reset();
+	c0_throw_on_commit = true;
+	PG_TRY();
+	{
+		(void)cluster_cr_server_test_own_xid_verdict(4195120, 1, 0, false);
+	}
+	PG_CATCH();
+	{
+		caught = true;
+	}
+	PG_END_TRY();
+	UT_ASSERT(caught);
+	UT_ASSERT_EQ(c0_release_all_calls, 1);
+	UT_ASSERT_EQ(c0_native_lock_depth, 0);
+	UT_ASSERT_EQ(c0_xact_lock_depth, 0);
+	UT_ASSERT_EQ(c0_slru_lock_depth, 0);
+	UT_ASSERT_EQ((int)InterruptHoldoffCount, 0);
+
+	/* An unavailable CLOG sample must not fall through into an exact
+	 * binding's recursive DidAbort/terminal recheck on a truncated xid. */
+	c0_reset();
+	c0_variable_cache.oldestClogXid = 4195121;
+	c0_resolve = CLUSTER_TT_DURABLE_RESOLVED_SCN;
+	c0_resolved_scn = (SCN)200;
+	c0_matched_segment = 1;
+	UT_ASSERT_EQ(cluster_cr_server_test_own_xid_verdict(4195120, 1, 1, true),
+				 CLUSTER_UNDO_VERDICT_UNKNOWN_FAIL_CLOSED);
+	UT_ASSERT_EQ(c0_did_commit_calls, 0);
+	UT_ASSERT_EQ(c0_did_abort_calls, 0);
+	UT_ASSERT(!c0_scan_seen);
+}
+
+/*
+ * lms_undo_fetch_serve reads own block 0 on the LMS hot path and must serialize
+ * through the blocking shared block0 copy helper instead of an unlocked pread
+ * or a conditional-only acquire that turns writer contention into 53R97.
+ */
+UT_TEST(test_lms_undo_fetch_serve_uses_block0_own_scan_not_raw_smgr)
+{
+	char *source = read_cr_server_source();
+	const char *function = source != NULL ? strstr(source, "\nlms_undo_fetch_serve(") : NULL;
+	const char *function_end = function != NULL ? strstr(function, "\n}\n") : NULL;
+	const char *own_scan = function != NULL
+							   ? strstr(function, "cluster_undo_block0_copy_for_own_scan_blocking(")
+							   : NULL;
+	const char *raw_read
+		= function != NULL ? strstr(function, "cluster_undo_smgr_read_block(") : NULL;
+
+	UT_ASSERT_NOT_NULL(function);
+	UT_ASSERT_NOT_NULL(function_end);
+	UT_ASSERT(own_scan != NULL && own_scan < function_end);
+	UT_ASSERT(raw_read == NULL || raw_read > function_end);
+	free(source);
+}
+
+UT_TEST(test_lms_undo_fetch_serve_fails_closed_when_block0_busy_or_corrupt)
+{
+	const ClusterUndoBlock0Result failures[] = {
+		CLUSTER_UNDO_BLOCK0_IDENTITY_MISMATCH,
+		CLUSTER_UNDO_BLOCK0_NOT_FOUND,
+		CLUSTER_UNDO_BLOCK0_NOT_PUBLISHED,
+	};
+	ClusterLmsCrSlot slot;
+	size_t i;
+
+	c0_reset();
+	memset(&slot, 0, sizeof(slot));
+	slot.undo_segment_id = 7;
+	slot.undo_block_no = 0;
+	c0_undo_fetch_result = CLUSTER_UNDO_BLOCK0_OK;
+	c0_undo_fetch_fill_byte = 0x6b;
+	UT_ASSERT(cluster_cr_server_test_undo_fetch_serve(&slot));
+	UT_ASSERT_EQ(c0_undo_fetch_calls, 1);
+	UT_ASSERT_EQ(c0_undo_fetch_last_owner, 1);
+	UT_ASSERT_EQ(c0_undo_fetch_last_segment, 7);
+	UT_ASSERT_EQ((unsigned char)slot.result_page[0], 0x6b);
+	UT_ASSERT_EQ((unsigned char)slot.result_page[BLCKSZ - 1], 0x6b);
+
+	for (i = 0; i < lengthof(failures); i++) {
+		c0_reset();
+		memset(&slot, 0, sizeof(slot));
+		memset(slot.result_page, 0xaa, sizeof(slot.result_page));
+		slot.undo_segment_id = 7;
+		slot.undo_block_no = 0;
+		c0_undo_fetch_result = failures[i];
+		UT_ASSERT(!cluster_cr_server_test_undo_fetch_serve(&slot));
+		UT_ASSERT_EQ(c0_undo_fetch_calls, 1);
+		UT_ASSERT_EQ((unsigned char)slot.result_page[0], 0xaa);
+	}
+}
+
+UT_TEST(test_lms_undo_fetch_serve_waits_for_contended_writer_lock)
+{
+	ClusterLmsCrSlot slot;
+
+	/* Contended writer lock must not fail closed with DENIED; blocking shared
+	 * acquire waits for the writer and returns the consistent block image. */
+	c0_reset();
+	memset(&slot, 0, sizeof(slot));
+	memset(slot.result_page, 0xaa, sizeof(slot.result_page));
+	slot.undo_segment_id = 7;
+	slot.undo_block_no = 0;
+	c0_undo_fetch_result = CLUSTER_UNDO_BLOCK0_CAPACITY_UNAVAILABLE;
+	c0_undo_fetch_fill_byte = 0x6b;
+	UT_ASSERT(cluster_cr_server_test_undo_fetch_serve(&slot));
+	UT_ASSERT_EQ(c0_undo_fetch_calls, 1);
+	UT_ASSERT_EQ(c0_undo_fetch_last_owner, 1);
+	UT_ASSERT_EQ(c0_undo_fetch_last_segment, 7);
+	UT_ASSERT_EQ((unsigned char)slot.result_page[0], 0x6b);
+	UT_ASSERT_EQ((unsigned char)slot.result_page[BLCKSZ - 1], 0x6b);
+}
+
+UT_TEST(test_new_cycle_recycle_cannot_bound_pre_start_crash_or_prepared_xid)
+{
+	/*
+	 * mode 0: crash start (clean=false, prepared=0) -> refused state 3
+	 * mode 1: clean start with prepared=1 -> refused state 3 (immutable)
+	 * mode 2: clean start with own checkpoint SCN 100 and prepared=0 -> state 2
+	 * mode 3: fresh initdb clean start with InvalidScn and prepared=0 -> cycle-only
+	 */
+	for (int mode = 0; mode < 4; mode++) {
+		c0_reset();
+		c0_use_actual_cycle = true;
+		c0_did_commit = true;
+		c0_raw_status = TRANSACTION_STATUS_COMMITTED;
+		if (mode != 0)
+			c0_cycle_capture(mode == 3 ? InvalidScn : (SCN)100, FullTransactionIdFromU64(4275633));
+		c0_cycle_confirm(mode != 0, mode == 1 ? 1 : 0);
+		if (mode == 1)
+			c0_cycle_confirm(true, 0); /* later empty prepared list cannot rearm */
+		/* A new-cycle recycle recorded H=120.  An older xid may have committed
+		 * at SCN 200 during crash recovery or after PREPARE, or above 100. */
+		pg_atomic_write_u64(&c0_cycle_state.retention_max_recycle_horizon, (SCN)120);
+
+		if (mode < 2) {
+			UT_ASSERT_EQ(cluster_tt_slot_startup_committed_bound(4195120), InvalidScn);
+			UT_ASSERT_EQ(cluster_cr_server_test_own_xid_verdict(4195120, 1, 0, false),
+						 CLUSTER_UNDO_VERDICT_UNKNOWN_FAIL_CLOSED);
+			UT_ASSERT_EQ(cluster_cr_server_test_own_xid_verdict(4275633, 1, 0, false),
+						 CLUSTER_UNDO_VERDICT_UNKNOWN_FAIL_CLOSED);
+			c0_event_count = 0;
+			UT_ASSERT_EQ(cluster_cr_server_test_own_xid_pair_verdict(4195120, 1, 1, (SCN)90).kind,
+						 CLUSTER_UNDO_VERDICT_UNKNOWN_FAIL_CLOSED);
+		} else if (mode == 2) {
+			ClusterGcsUndoVerdictPage page;
+
+			/* Clean restart with own checkpoint SCN 100: old xid uses the
+			 * independent checkpoint bound 100, never the higher new-cycle H=120. */
+			UT_ASSERT_EQ(cluster_cr_server_test_own_xid_verdict(4195120, 1, 0, false),
+						 CLUSTER_UNDO_VERDICT_COMMITTED_BOUND);
+			UT_ASSERT_EQ(cluster_cr_server_test_own_xid_verdict(4275633, 1, 0, false),
+						 CLUSTER_UNDO_VERDICT_COMMITTED_BOUND);
+			c0_event_count = 0;
+			memset(&page, 0, sizeof(page));
+			UT_ASSERT(cluster_lms_undo_verdict_fill_page(4195120, false, true, &page));
+			UT_ASSERT_EQ(page.verdict, CLUSTER_GCS_UNDO_VERDICT_COMMITTED_BELOW_HORIZON);
+			UT_ASSERT_EQ(page.horizon_scn, (SCN)100);
+			c0_event_count = 0;
+			memset(&page, 0, sizeof(page));
+			UT_ASSERT(cluster_lms_undo_verdict_fill_page(4275633, false, true, &page));
+			UT_ASSERT_EQ(page.verdict, CLUSTER_GCS_UNDO_VERDICT_COMMITTED_BELOW_HORIZON);
+			UT_ASSERT_EQ(page.horizon_scn, (SCN)120);
+			c0_event_count = 0;
+			UT_ASSERT_EQ(cluster_cr_server_test_own_xid_pair_verdict(4195120, 1, 1, (SCN)90).kind,
+						 CLUSTER_UNDO_VERDICT_COMMITTED_EXACT);
+			c0_event_count = 0;
+			UT_ASSERT_EQ(cluster_cr_server_test_own_xid_pair_verdict(4195120, 1, 1, (SCN)110).kind,
+						 CLUSTER_UNDO_VERDICT_UNKNOWN_FAIL_CLOSED);
+		} else {
+			/* Fresh initdb clean boot (InvalidScn): no checkpoint bound for
+			 * pre-start xids, while this cycle's xids (>= 4275633) keep H=120. */
+			UT_ASSERT_EQ(cluster_tt_slot_startup_committed_bound(4195120), InvalidScn);
+			UT_ASSERT_EQ(cluster_cr_server_test_own_xid_verdict(4195120, 1, 0, false),
+						 CLUSTER_UNDO_VERDICT_UNKNOWN_FAIL_CLOSED);
+			UT_ASSERT_EQ(cluster_cr_server_test_own_xid_verdict(4275633, 1, 0, false),
+						 CLUSTER_UNDO_VERDICT_COMMITTED_BOUND);
+			c0_event_count = 0;
+			UT_ASSERT_EQ(cluster_cr_server_test_own_xid_pair_verdict(4195120, 1, 1, (SCN)90).kind,
+						 CLUSTER_UNDO_VERDICT_UNKNOWN_FAIL_CLOSED);
+		}
+	}
+}
+
+/*
+ * Clean restart with a pre-start ABORTED xid whose TT slot was already
+ * recycled must not be blocked by the cycle-scoped commit recycle bound on
+ * MultiXact / legacy verdict resolution: CLOG ABORTED is terminal and needs
+ * no commit-SCN upper bound.
+ */
+UT_TEST(test_clean_restart_old_aborted_xid_multi_verdict_returns_aborted)
+{
+	ClusterLmsCrSlot slot;
+	ClusterGcsUndoMultiVerdictPage *v = (ClusterGcsUndoMultiVerdictPage *)slot.result_page;
+	int with_horizon;
+
+	/* Both after a new-cycle recycle (H=120) and before any recycle (H=0),
+	 * clean restart resolves pre-start ABORTED updater xid 4222256 < 4275633. */
+	for (with_horizon = 0; with_horizon < 2; with_horizon++) {
+		c0_reset();
+		c0_use_actual_cycle = true;
+		c0_raw_status = TRANSACTION_STATUS_ABORTED;
+		c0_did_abort = true;
+		c0_did_commit = false;
+		c0_cycle_capture((SCN)100, FullTransactionIdFromU64(4275633));
+		c0_cycle_confirm(true, 0);
+		pg_atomic_write_u64(&c0_cycle_state.retention_max_recycle_horizon,
+							with_horizon ? (SCN)120 : InvalidScn);
+		memset(&slot, 0, sizeof(slot));
+		slot.undo_xid = 9001;
+		slot.epoch = 7;
+		UT_ASSERT(cluster_cr_server_test_multi_verdict_serve(&slot));
+		UT_ASSERT_EQ(v->status, CLUSTER_GCS_UNDO_MULTI_VERDICT_SERVED);
+		UT_ASSERT_EQ(v->nmembers, 2);
+		UT_ASSERT_EQ(v->members[0].xid, (TransactionId)4222256);
+		UT_ASSERT_EQ(v->members[0].verdict, CLUSTER_GCS_UNDO_VERDICT_ABORTED);
+		UT_ASSERT_EQ(v->members[0].commit_scn, InvalidScn);
+		UT_ASSERT_EQ(v->members[0].horizon_scn, InvalidScn);
+		UT_ASSERT_EQ(c0_native_lock_depth, 0);
+		UT_ASSERT_EQ(c0_xact_lock_depth, 0);
+	}
+
+	/* Startup-abort proof retains literal CLOG, no-reuse, truncation, and
+	 * retention-integrity gates without leaking SUB_COMMITTED via DidAbort. */
+	for (int fault = 0; fault < 4; fault++) {
+		c0_reset();
+		c0_use_actual_cycle = true;
+		c0_raw_status = TRANSACTION_STATUS_ABORTED;
+		c0_did_abort = true;
+		c0_did_commit = false;
+		c0_cycle_capture((SCN)100, FullTransactionIdFromU64(4275633));
+		c0_cycle_confirm(true, 0);
+		pg_atomic_write_u64(&c0_cycle_state.retention_max_recycle_horizon, InvalidScn);
+		if (fault == 0)
+			c0_raw_status = TRANSACTION_STATUS_SUB_COMMITTED;
+		else if (fault == 1)
+			c0_disabled = true;
+		else if (fault == 2)
+			c0_variable_cache.oldestClogXid = 4222257;
+		else
+			c0_ungated_recycles = 1;
+		memset(&slot, 0, sizeof(slot));
+		slot.undo_xid = 9001;
+		slot.epoch = 7;
+		UT_ASSERT(!cluster_cr_server_test_multi_verdict_serve(&slot));
+		UT_ASSERT_EQ(c0_native_lock_depth, 0);
+		UT_ASSERT_EQ(c0_xact_lock_depth, 0);
+	}
+}
+
 int
 main(void)
 {
-	UT_PLAN(44);
+	UT_PLAN(52);
+	UT_RUN(test_clean_restart_old_aborted_xid_multi_verdict_returns_aborted);
+	UT_RUN(test_new_cycle_recycle_cannot_bound_pre_start_crash_or_prepared_xid);
+	UT_RUN(test_lms_undo_fetch_serve_waits_for_contended_writer_lock);
+	UT_RUN(test_lms_undo_fetch_serve_fails_closed_when_block0_busy_or_corrupt);
+	UT_RUN(test_lms_undo_fetch_serve_uses_block0_own_scan_not_raw_smgr);
+	UT_RUN(test_resolved_scn_concurrent_commit_during_scan_succeeds_exact);
+	UT_RUN(test_pre_scan_clog_error_releases_slru_and_truncation_guard);
+	UT_RUN(test_commit_between_scan_and_clog_cannot_use_old_recycle_bound);
 	UT_RUN(test_zero_native_history_preserves_ordinary_committed_bound);
 	UT_RUN(test_normal_ordinary_remote_uses_the_same_terminal_proof);
 	UT_RUN(test_normal_ordinary_permission_does_not_widen_other_roles);

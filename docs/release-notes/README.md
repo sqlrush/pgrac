@@ -1,5 +1,7 @@
 # Releases and version identification
 
+[v0.137.0 PRE2 preview](v0.137.0.md) adds 400-byte heap ITL cleanout watermarks (requiring fresh `initdb`), resolves `54000` ITL reclamation and lockless handoff races, and records PRE2 1.30 four-node acceptance.
+
 [v0.136.0 PRE2 preview](v0.136.0.md) covers four-node update concurrency, event-driven waits, and outstanding shutdown and ITL limitations.
 
 Author: SqlRush <sqlrush@gmail.com>

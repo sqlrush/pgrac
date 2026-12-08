@@ -1,23 +1,4 @@
-/*-------------------------------------------------------------------------
- *
- * cluster_wait_probe.h
- *	  Resource-X wait and reservation probe interface.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/include/cluster/cluster_wait_probe.h
- *
- * NOTES
- *	  Process-local observations. No field in this file belongs to a wire
- *	  or shared record.
- *
- *-------------------------------------------------------------------------
- */
+/* Process-local observations. No field in this file belongs to a wire or shared record. */
 #ifndef CLUSTER_WAIT_PROBE_H
 #define CLUSTER_WAIT_PROBE_H
 

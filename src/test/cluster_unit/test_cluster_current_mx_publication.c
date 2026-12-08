@@ -1,23 +1,4 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_current_mx_publication.c
- *	  Test publication of the current heap MultiXact.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_current_mx_publication.c
- *
- * NOTES
- *	  Execute the actual heap publication body with PostgreSQL assertions
- *	  on/off.
- *
- *-------------------------------------------------------------------------
- */
+/* Execute the actual heap publication body with PostgreSQL assertions on/off. */
 #include "postgres.h"
 #include <setjmp.h>
 #include "access/htup_details.h"

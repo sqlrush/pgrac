@@ -4409,6 +4409,21 @@ UT_TEST(test_origin_export_copies_only_the_final_revalidated_resident_data_page)
 	}
 }
 
+/* Author: PGRAC. A retained page stamp exceeding the origin upper bound
+ * is a contradiction and must fail closed without falling back. */
+UT_TEST(test_local_retained_read_rejects_page_stamp_above_origin_bound)
+{
+	ClusterUndoVerdictResult result;
+
+	reset_exact_origin_fixture();
+	test_local_origin_bound = test_commit_scn - 1;
+	result = cluster_runtime_visibility_test_local_retained_read(
+		TEST_ORIGIN_XID, TEST_RECORD_SEGMENT, TEST_TT_OFFSET + 1, test_commit_scn,
+		test_commit_scn + 1);
+	UT_ASSERT_EQ(result.kind, CLUSTER_UNDO_VERDICT_UNKNOWN_FAIL_CLOSED);
+	UT_ASSERT_EQ(test_local_freshref_pair_calls, 0);
+}
+
 /* Author: PGRAC. The real local consumer must not discard an already-proven
  * exact terminal merely because a later physical-alias pair would refuse. */
 UT_TEST(test_local_retained_read_preserves_same_stamp_origin_exact)
@@ -4534,7 +4549,8 @@ UT_TEST(test_self_fresh_role_does_not_inherit_ordinary_abort_permission)
 int
 main(void)
 {
-	UT_PLAN(135);
+	UT_PLAN(136);
+	UT_RUN(test_local_retained_read_rejects_page_stamp_above_origin_bound);
 	UT_RUN(test_local_updater_precommit_retries_only_after_guard_release);
 	UT_RUN(test_local_updater_precommit_release_and_admission_failure_stay_unknown);
 	UT_RUN(test_local_updater_does_not_retry_unproven_samples);

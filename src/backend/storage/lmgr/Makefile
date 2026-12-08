@@ -1,3 +1,4 @@
+# PGRAC: cluster build integration
 #-------------------------------------------------------------------------
 #
 # Makefile--
@@ -7,11 +8,6 @@
 #    src/backend/storage/lmgr/Makefile
 #
 #-------------------------------------------------------------------------
-
-# PGRAC MODIFICATIONS
-# Modified by: SqlRush <sqlrush@gmail.com>
-# Rebuild lightweight lock and process objects when the content trace
-# layout changes.
 
 subdir = src/backend/storage/lmgr
 top_builddir = ../../../..

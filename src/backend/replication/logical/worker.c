@@ -133,13 +133,8 @@
  * subscription oid and the xid of the prepared transaction) for each prepare
  * transaction on the subscriber.
  *-------------------------------------------------------------------------
- */
-
-/*
- * PGRAC MODIFICATIONS
- * Modified by: SqlRush <sqlrush@gmail.com>
- *
- * Treat a replicated TRUNCATE as an internal command for storage checks.
+ 
+ * PGRAC: cluster modifications
  */
 
 #include "postgres.h"

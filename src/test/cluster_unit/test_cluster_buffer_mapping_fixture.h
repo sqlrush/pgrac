@@ -36,6 +36,7 @@ static pg_atomic_uint64 generation_storage;
 static bool generation_found;
 static jmp_buf error_jump;
 static bool expect_error;
+int last_errcode;
 
 void
 ExceptionalCondition(const char *conditionName pg_attribute_unused(),
@@ -70,8 +71,9 @@ errhint(const char *fmt pg_attribute_unused(), ...)
 }
 
 int
-errcode(int code pg_attribute_unused())
+errcode(int code)
 {
+	last_errcode = code;
 	return 0;
 }
 
@@ -178,6 +180,7 @@ reset_mapping(void)
 	generation_found = false;
 	deny_new_entry = false;
 	expect_error = false;
+	last_errcode = 0;
 	pg_atomic_init_u64(&generation_storage, 0);
 	InitBufTable(NBuffers + NUM_BUFFER_PARTITIONS);
 	InitBufferTag(&tag, &locator, MAIN_FORKNUM, 7);

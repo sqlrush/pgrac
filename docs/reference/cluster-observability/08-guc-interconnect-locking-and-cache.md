@@ -455,7 +455,7 @@ SELECT name, setting, unit, context, source, pending_restart FROM pg_settings WH
 | 单位 | 毫秒 |
 | 内置短说明（与 `pg_settings.short_desc` 对应） | Timeout for acquiring the shared control-file (CF) enqueue (ms). |
 
-工作原理与调节影响：定义 `cf` / `enqueue` / 超时 / `ms` 的有界等待。调大可容忍更慢的 peer/I/O，但延长故障收敛；调小更快 fail-closed，也更容易把短抖动判为失败。
+工作原理与调节影响：定义 `cf` / `enqueue` / 超时 / `ms` 的有界等待，仅控制共享控制文件 CF enqueue 的获取等待超时，不控制多节点启动期跨节点共享存储验证的握手超时（后者由 `cluster.cssd_heartbeat_interval_ms` 按 `max(30000 ms, 3 × cluster.cssd_heartbeat_interval_ms)` 推导）。调大可容忍更慢的 peer/I/O，但延长故障收敛；调小更快 fail-closed，也更容易把短抖动判为失败。
 
 依赖与保护：无额外配置钩子；组合约束仍可能在启动或运行入口检查。
 

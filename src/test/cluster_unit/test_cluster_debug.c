@@ -90,8 +90,10 @@ static const char *captured_dump_categories[CAPTURED_DUMP_ROWS_MAX];
 static const char *captured_dump_keys[CAPTURED_DUMP_ROWS_MAX];
 static char captured_dump_key_storage[CAPTURED_DUMP_ROWS_MAX][128];
 static const char *captured_dump_values[CAPTURED_DUMP_ROWS_MAX];
+static bool captured_dump_value_isnull[CAPTURED_DUMP_ROWS_MAX];
 static char captured_dump_value_storage[CAPTURED_DUMP_ROWS_MAX][1025];
 static int captured_dump_row_count;
+static uint64 fake_tt_self_consumer_hit_count;
 static char captured_formatted_values[CAPTURED_FORMATTED_VALUES_MAX][128];
 static int captured_formatted_value_count;
 static int captured_undo_observation_ensure_calls;
@@ -571,6 +573,8 @@ cluster_ctrc_stat_name(ClusterCtrcStatId stat)
 		[CTRC_STAT_OBSERVATION_AGE_MS] = "observation_age_ms",
 		[CTRC_STAT_RECEIPT_PREPARE_REFUSED] = "receipt_prepare_refused_count",
 		[CTRC_STAT_RECEIPT_NAMESPACE_REFUSED] = "receipt_namespace_refused_count",
+		[CTRC_STAT_RECEIPT_DROP_RETIRED] = "receipt_drop_retired_count",
+		[CTRC_STAT_RECEIPT_DROP_PROBE_INVALID] = "receipt_drop_probe_invalid_count",
 	};
 
 	return stat >= 0 && stat < CTRC_STAT_COUNT ? names[stat] : NULL;
@@ -1366,6 +1370,7 @@ cluster_pcm_grd_protocol_debt_snapshot(PcmGrdProtocolDebtStats *out)
 	out->local_owner_entry_count = 17;
 	out->evicting_entry_count = 18;
 	out->invalid_entry_count = 19;
+	out->retire_pending_entry_count = 20;
 }
 
 bool
@@ -2280,7 +2285,7 @@ cluster_tt_status_get_flush_count(void)
 uint64
 cluster_tt_status_get_self_consumer_hit_count(void)
 {
-	return 0;
+	return fake_tt_self_consumer_hit_count;
 }
 uint64
 cluster_tt_status_get_evict_fail_count(void)
@@ -3714,8 +3719,7 @@ InitMaterializedSRF(FunctionCallInfo fcinfo pg_attribute_unused(),
 
 void
 tuplestore_putvalues(Tuplestorestate *state pg_attribute_unused(),
-					 TupleDesc tdesc pg_attribute_unused(), Datum *values,
-					 bool *isnull pg_attribute_unused())
+					 TupleDesc tdesc pg_attribute_unused(), Datum *values, bool *isnull)
 {
 	UT_ASSERT(captured_dump_row_count < CAPTURED_DUMP_ROWS_MAX);
 	if (captured_dump_row_count >= CAPTURED_DUMP_ROWS_MAX)
@@ -3728,15 +3732,21 @@ tuplestore_putvalues(Tuplestorestate *state pg_attribute_unused(),
 			 sizeof(captured_dump_key_storage[0]), "%s", (const char *)DatumGetPointer(values[1]));
 	captured_dump_keys[captured_dump_row_count]
 		= captured_dump_key_storage[captured_dump_row_count];
-	/* Values such as exact tags/phases can also be stack-backed. Match the
-	 * production tuplestore's ownership instead of retaining those addresses. */
-	UT_ASSERT(strlen((const char *)DatumGetPointer(values[2]))
-			  < sizeof(captured_dump_value_storage[0]));
-	snprintf(captured_dump_value_storage[captured_dump_row_count],
-			 sizeof(captured_dump_value_storage[0]), "%s",
-			 (const char *)DatumGetPointer(values[2]));
-	captured_dump_values[captured_dump_row_count]
-		= captured_dump_value_storage[captured_dump_row_count];
+	if (isnull != NULL && isnull[2]) {
+		captured_dump_value_isnull[captured_dump_row_count] = true;
+		captured_dump_values[captured_dump_row_count] = NULL;
+	} else {
+		/* Values such as exact tags/phases can also be stack-backed. Match the
+		 * production tuplestore's ownership instead of retaining those addresses. */
+		UT_ASSERT(strlen((const char *)DatumGetPointer(values[2]))
+				  < sizeof(captured_dump_value_storage[0]));
+		snprintf(captured_dump_value_storage[captured_dump_row_count],
+				 sizeof(captured_dump_value_storage[0]), "%s",
+				 (const char *)DatumGetPointer(values[2]));
+		captured_dump_value_isnull[captured_dump_row_count] = false;
+		captured_dump_values[captured_dump_row_count]
+			= captured_dump_value_storage[captured_dump_row_count];
+	}
 	captured_dump_row_count++;
 }
 
@@ -3964,6 +3974,7 @@ cluster_qvotec_get_status(void)
  * reports, startup activation poll, lifecycle dump row): the debug unit never
  * runs them, so each returns the neutral unavailable/false value. */
 #include "cluster/cluster_cf_enqueue.h"
+#include "cluster/cluster_cf_storage.h"
 #include "cluster/cluster_control_observe.h"
 AuxProcType MyAuxProcType = NotAnAuxProcess;
 volatile uint32 CritSectionCount = 0;
@@ -4145,6 +4156,25 @@ cluster_reconfig_stage_pre_publish_join_handoff(
 void
 cluster_cf_phase2_verify_or_fail(const char *pgdata pg_attribute_unused())
 {}
+
+ClusterCfContractState
+cluster_cf_contract_load(const char *pgdata pg_attribute_unused())
+{
+	return CLUSTER_CF_CONTRACT_CROSSNODE_VERIFIED;
+}
+
+int
+cluster_reconfig_format_cold_formation_missing_peers(char *buf, size_t buflen, int *declared_out,
+													 int *fresh_out)
+{
+	if (buf != NULL && buflen > 0)
+		snprintf(buf, buflen, "unknown");
+	if (declared_out != NULL)
+		*declared_out = 0;
+	if (fresh_out != NULL)
+		*fresh_out = 0;
+	return -1;
+}
 
 bool
 cluster_cf_phase2_peer_verified(void)
@@ -5300,6 +5330,48 @@ captured_dump_value(const char *category, const char *key)
 	return NULL;
 }
 
+static bool
+captured_dump_is_null(const char *category, const char *key)
+{
+	int i;
+
+	for (i = 0; i < captured_dump_row_count; i++) {
+		if (strcmp(captured_dump_categories[i], category) == 0
+			&& strcmp(captured_dump_keys[i], key) == 0)
+			return captured_dump_value_isnull[i];
+	}
+	return false;
+}
+
+UT_TEST(test_debug_dump_tt_status_self_consumer_hit_contract)
+{
+	LOCAL_FCINFO(fcinfo, 0);
+	ReturnSetInfo rsinfo;
+
+	memset(fcinfo, 0, SizeForFunctionCallInfo(0));
+	memset(&rsinfo, 0, sizeof(rsinfo));
+	memset(captured_dump_categories, 0, sizeof(captured_dump_categories));
+	memset(captured_dump_keys, 0, sizeof(captured_dump_keys));
+	memset(captured_dump_values, 0, sizeof(captured_dump_values));
+	memset(captured_dump_value_isnull, 0, sizeof(captured_dump_value_isnull));
+	captured_dump_row_count = 0;
+	captured_formatted_value_count = 0;
+	fake_tt_self_consumer_hit_count = 7;
+	fcinfo->resultinfo = (fmNodePtr)&rsinfo;
+	(void)cluster_dump_state(fcinfo);
+	fake_tt_self_consumer_hit_count = 0;
+
+	UT_ASSERT_EQ(captured_dump_count("tt_status", NULL), 7);
+	UT_ASSERT_EQ(captured_dump_count("tt_status", "self_consumer_hit_count"), 1);
+#ifdef USE_ASSERT_CHECKING
+	UT_ASSERT(!captured_dump_is_null("tt_status", "self_consumer_hit_count"));
+	UT_ASSERT_STR_EQ(captured_dump_value("tt_status", "self_consumer_hit_count"), "7");
+#else
+	UT_ASSERT(captured_dump_is_null("tt_status", "self_consumer_hit_count"));
+	UT_ASSERT_NULL(captured_dump_value("tt_status", "self_consumer_hit_count"));
+#endif
+}
+
 UT_TEST(test_debug_dump_omits_retired_legacy_pcm_x_compatibility_keys)
 {
 	static const char *const pcm_keys[] = {
@@ -5622,6 +5694,7 @@ UT_TEST(test_debug_dump_exposes_exact_current_protocol_debt_gauges)
 	UT_ASSERT_STR_EQ(captured_dump_value("pcm", "resource_x_local_owner_debt_count"), "17");
 	UT_ASSERT_STR_EQ(captured_dump_value("pcm", "resource_x_evicting_debt_count"), "18");
 	UT_ASSERT_STR_EQ(captured_dump_value("pcm", "resource_x_invalid_debt_count"), "19");
+	UT_ASSERT_STR_EQ(captured_dump_value("pcm", "resource_x_retire_pending_count"), "20");
 }
 
 UT_TEST(test_debug_dump_exposes_native_drop_context_and_real_io_observation)
@@ -6361,7 +6434,8 @@ UT_TEST(test_debug_phase_symbol_present)
 int
 main(void)
 {
-	UT_PLAN(25);
+	UT_PLAN(26);
+	UT_RUN(test_debug_dump_tt_status_self_consumer_hit_contract);
 	UT_RUN(test_debug_dump_exposes_native_drop_context_and_real_io_observation);
 	UT_RUN(test_debug_dump_exposes_pcm_first_refusal_identity_and_subpredicate);
 	UT_RUN(test_debug_dump_normal_completion_never_fabricates_unready_proof);

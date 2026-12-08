@@ -90,7 +90,7 @@ UNCHANGED_CALLERS = {
     (
         'src/backend/access/transam/xlog.c',
         'CreateCheckPoint',
-    ): '7ae23b2d177a85b7a27e1339546f301f65a0f55ff22bcf766906098f76908721',
+    ): '511dce964935971f12630408a26105767df17c02a9ee6552e62b795409f3a9b6',
     (
         'src/backend/cluster/cluster_control_root.c',
         'acquire_clusterwide_cf',

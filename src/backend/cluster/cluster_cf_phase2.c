@@ -28,6 +28,7 @@
 #include "postgres.h"
 
 #include <fcntl.h>
+#include <limits.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -35,6 +36,7 @@
 #include "cluster/cluster_cf_storage.h"
 #include "cluster/cluster_conf.h"
 #include "cluster/cluster_guc.h"
+#include "cluster/cluster_inject.h"
 #include "common/file_perm.h"
 #include "miscadmin.h"
 #include "port/pg_crc32c.h"
@@ -374,6 +376,27 @@ cluster_cf_phase2_read_probe(const char *shared_dir, int probe_owner, ClusterCfP
 								 false, out);
 }
 
+static inline bool
+cf_phase2_ack_inject_should_skip(void)
+{
+#if defined(USE_PGRAC_CLUSTER) && defined(ENABLE_INJECTION) && !defined(USE_CLUSTER_UNIT)
+	static bool logged_once = false;
+
+	if (cluster_injection_armed_count > 0
+		&& cluster_injection_is_armed("cluster-cf-phase2-skip-ack")) {
+		if (!logged_once) {
+			logged_once = true;
+			ereport(LOG, (errmsg("cluster injection skip: cluster-cf-phase2-skip-ack skipped "
+								 "phase-2 ACK write")));
+		}
+		return true;
+	}
+	return false;
+#else
+	return false;
+#endif
+}
+
 bool
 cluster_cf_phase2_write_ack(const char *shared_dir, int probe_owner, int responder,
 							uint64 probe_nonce)
@@ -382,6 +405,9 @@ cluster_cf_phase2_write_ack(const char *shared_dir, int probe_owner, int respond
 	ClusterCfPhase2RecordV2 probe;
 	char final_rel[MAXPGPATH];
 	char tmp_rel[MAXPGPATH];
+
+	if (cf_phase2_ack_inject_should_skip())
+		return false;
 
 	if (shared_dir == NULL || shared_dir[0] == '\0' || probe_nonce == 0
 		|| !cf_phase2_node_valid(probe_owner) || !cf_phase2_node_valid(responder)
@@ -503,6 +529,19 @@ cluster_cf_phase2_peer_verified(void)
 	return cf_phase2_peer_verified;
 }
 
+int
+cluster_cf_phase2_rendezvous_timeout_ms(int cssd_heartbeat_interval_ms)
+{
+	int scaled;
+
+	if (cssd_heartbeat_interval_ms <= 0)
+		return CLUSTER_CF_PHASE2_TIMEOUT_MIN_MS;
+	if (cssd_heartbeat_interval_ms > INT_MAX / CLUSTER_CF_PHASE2_HEARTBEAT_MULTIPLIER)
+		return INT_MAX;
+	scaled = cssd_heartbeat_interval_ms * CLUSTER_CF_PHASE2_HEARTBEAT_MULTIPLIER;
+	return Max(CLUSTER_CF_PHASE2_TIMEOUT_MIN_MS, scaled);
+}
+
 /*
  * cluster_cf_phase2_verify_or_fail -- backend entry (see header).
  */
@@ -510,6 +549,7 @@ void
 cluster_cf_phase2_verify_or_fail(const char *pgdata)
 {
 	int peer_id;
+	int timeout_ms;
 	uint64 nonce;
 	uint8 raw[8];
 
@@ -529,23 +569,41 @@ cluster_cf_phase2_verify_or_fail(const char *pgdata)
 	 */
 	peer_id = find_peer_node();
 	if (peer_id < 0) {
+		ereport(WARNING,
+				(errmsg("cluster cf phase-2: cannot verify cross-node storage rename contract: "
+						"no peer node is configured"),
+				 errdetail("PGRAC_FAMILY=CF_PHASE2 PGRAC_REASON=NO_PEER_CONFIGURED "
+						   "node=%d configured_nodes=%d",
+						   cluster_node_id, cluster_conf_node_count()),
+				 errhint("Verify pgrac.conf defines all cluster peer nodes before restarting.")));
 		return; /* no peer configured -> gate fails closed */
 	}
 
-	if (!pg_strong_random(raw, sizeof(raw)))
+	if (!pg_strong_random(raw, sizeof(raw))) {
+		ereport(WARNING,
+				(errmsg("cluster cf phase-2: cannot verify cross-node storage rename contract: "
+						"failed to generate random rendezvous nonce"),
+				 errdetail("PGRAC_FAMILY=CF_PHASE2 PGRAC_REASON=NONCE_UNAVAILABLE "
+						   "node=%d peer=%d",
+						   cluster_node_id, peer_id),
+				 errhint("Verify the system entropy source is available and restart this node.")));
 		return; /* no fresh nonce -> leave unverified */
+	}
 	memcpy(&nonce, raw, sizeof(nonce));
+	if (nonce == 0)
+		nonce = 1;
 
 	/*
-	 * Run the rendezvous bounded by cluster.cf_enqueue_timeout_ms.  The poll
-	 * loop itself waits for the peer's probe to appear (the peer publishes it
-	 * when it runs its own verify), so a peer that is merely slow to start is
-	 * tolerated; a peer that never appears, or storage without cross-node
-	 * rename visibility, times out and leaves the contract unverified (the
-	 * role gate then fails closed -- never a false CROSSNODE_VERIFIED).
+	 * Run the rendezvous bounded by max(30000 ms, 3 * cssd_heartbeat_interval_ms),
+	 * independent of cluster.cf_enqueue_timeout_ms.  The poll loop waits for the
+	 * peer's probe/ack to appear, so a peer that starts later within the window
+	 * is tolerated; a peer that never responds, or storage without cross-node
+	 * rename visibility, times out with a WARNING and leaves the contract
+	 * unverified (downstream gates then fail closed).
 	 */
+	timeout_ms = cluster_cf_phase2_rendezvous_timeout_ms(cluster_cssd_heartbeat_interval_ms);
 	if (cluster_cf_phase2_rendezvous(cluster_shared_data_dir, cluster_node_id, peer_id, nonce,
-									 cluster_cf_enqueue_timeout_ms)) {
+									 timeout_ms)) {
 		/*
 		 * Peer alive + storage cross-node verified this run.  Update only the
 		 * contract STATE (preserving the identity anchor written at migration --
@@ -559,6 +617,19 @@ cluster_cf_phase2_verify_or_fail(const char *pgdata)
 			LOG,
 			(errmsg("cluster cf phase-2: cross-node storage rename contract verified with node %d",
 					peer_id)));
+	} else {
+		ereport(
+			WARNING,
+			(errmsg("cluster cf phase-2: cross-node storage rename contract rendezvous with "
+					"node %d did not complete within %d ms",
+					peer_id, timeout_ms),
+			 errdetail("PGRAC_FAMILY=CF_PHASE2 PGRAC_REASON=RENDEZVOUS_TIMEOUT "
+					   "node=%d peer=%d timeout_ms=%d cssd_heartbeat_interval_ms=%d",
+					   cluster_node_id, peer_id, timeout_ms, cluster_cssd_heartbeat_interval_ms),
+			 errhint("Verify shared storage cross-node rename visibility and confirm peer "
+					 "node %d is running; if startup aborts with SQLSTATE 58R18, resolve the "
+					 "storage or peer connectivity issue and restart this node.",
+					 peer_id)));
 	}
 }
 

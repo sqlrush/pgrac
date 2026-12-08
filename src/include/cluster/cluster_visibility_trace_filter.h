@@ -1,23 +1,4 @@
-/*-------------------------------------------------------------------------
- *
- * cluster_visibility_trace_filter.h
- *	  Select relations for visibility tracing.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/include/cluster/cluster_visibility_trace_filter.h
- *
- * NOTES
- *	  Cached numeric OID-list selection for passive visibility
- *	  diagnostics.
- *
- *-------------------------------------------------------------------------
- */
+/* Cached numeric OID-list selection for passive visibility diagnostics. */
 #ifndef CLUSTER_VISIBILITY_TRACE_FILTER_H
 #define CLUSTER_VISIBILITY_TRACE_FILTER_H
 #include "c.h"

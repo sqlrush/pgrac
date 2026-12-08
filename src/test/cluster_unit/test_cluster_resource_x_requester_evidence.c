@@ -1,24 +1,5 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_resource_x_requester_evidence.c
- *	  Test acquisition evidence at the requester.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_resource_x_requester_evidence.c
- *
- * NOTES
- *	  Full acquisition evidence through the original PCM requester owner
- *	  and real codec. Native BufferDesc/PGPROC completion is not supplied
- *	  here.
- *
- *-------------------------------------------------------------------------
- */
+/* Full acquisition evidence through the original PCM requester owner and
+ * real codec. Native BufferDesc/PGPROC completion is not supplied here. */
 int requester_evidence_legacy_main(void);
 #define main requester_evidence_legacy_main
 #include "test_cluster_pcm_lock.c"

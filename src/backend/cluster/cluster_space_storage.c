@@ -2056,3 +2056,58 @@ done:
 			UnlockReleaseBuffer(buffers[i]);
 	return success;
 }
+
+static bool
+space_incarnation_is_zero(const uint8 incarnation[16])
+{
+	unsigned i;
+
+	if (incarnation == NULL)
+		return true;
+	for (i = 0; i < 16; i++)
+		if (incarnation[i] != 0)
+			return false;
+	return true;
+}
+
+ClusterSpaceDropDiskState
+cluster_space_drop_probe_disk_state_v4(RelFileLocator locator, const uint8 expected_incarnation[16])
+{
+	ClusterSpaceIdentityKey expected_key;
+	ClusterSpaceIdentity decoded;
+	const ClusterSharedFsOps *active_ops;
+	PGIOAlignedBlock disk;
+	uint64 token = 0;
+	bool space_present = false;
+	bool main_empty_regular = false;
+
+	if (!cluster_enabled || !cluster_shared_config || RecoveryInProgress()
+		|| space_incarnation_is_zero(expected_incarnation))
+		return CLUSTER_SPACE_DROP_DISK_INVALID;
+	if (!space_namespace(locator, false, &expected_key, NULL))
+		return CLUSTER_SPACE_DROP_DISK_INVALID;
+	active_ops = cluster_shared_fs_get_active_ops();
+	if (active_ops == NULL || active_ops->id != CLUSTER_SHARED_FS_BACKEND_CLUSTER_FS)
+		return CLUSTER_SPACE_DROP_DISK_INVALID;
+	if (!cluster_shared_fs_sharedfs_read_drop_probe(locator, disk.data, &space_present,
+													&main_empty_regular))
+		return CLUSTER_SPACE_DROP_DISK_INVALID;
+	if (!space_present)
+		return main_empty_regular ? CLUSTER_SPACE_DROP_DISK_UNLINKED_EMPTY
+								  : CLUSTER_SPACE_DROP_DISK_INVALID;
+	if (PageIsNew(disk.data))
+		return CLUSTER_SPACE_DROP_DISK_INVALID;
+	if (DataChecksumsEnabled()
+		&& ((PageHeader)disk.data)->pd_checksum != pg_checksum_page(disk.data, 0))
+		return CLUSTER_SPACE_DROP_DISK_INVALID;
+	if (!cluster_space_identity_page_decode(disk.data, BLCKSZ, SPACE_FORKNUM, 0, &expected_key,
+											&decoded, &token))
+		return CLUSTER_SPACE_DROP_DISK_INVALID;
+	if (memcmp(decoded.incarnation, expected_incarnation, 16) != 0)
+		return CLUSTER_SPACE_DROP_DISK_INVALID;
+	if (decoded.state == CLUSTER_SPACE_IDENTITY_TOMBSTONED)
+		return CLUSTER_SPACE_DROP_DISK_TOMBSTONED_SAME;
+	if (decoded.state == CLUSTER_SPACE_IDENTITY_LIVE)
+		return CLUSTER_SPACE_DROP_DISK_LIVE_SAME;
+	return CLUSTER_SPACE_DROP_DISK_INVALID;
+}

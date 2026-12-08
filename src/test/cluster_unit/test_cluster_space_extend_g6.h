@@ -1,25 +1,6 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_space_extend_g6.h
- *	  Test space extension and rollback.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_space_extend_g6.h
- *
- * NOTES
- *	  Execute the complete native extension and the isolated legacy
- *	  rollback. The native ownership sidecar and both sides of the local
- *	  rollback are real. Mapping, the master release, kernel IO and owner
- *	  scheduling are boundaries.
- *
- *-------------------------------------------------------------------------
- */
+/* Execute the complete native extension and the isolated legacy rollback.
+ * The native ownership sidecar and both sides of the local rollback are real.
+ * Mapping, the master release, kernel IO and owner scheduling are boundaries. */
 static ClusterPcmOwnEntry g6_owners[2];
 static LWLock g6_partition;
 static bool g6_partition_held;

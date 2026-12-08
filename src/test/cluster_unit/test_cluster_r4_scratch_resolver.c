@@ -242,6 +242,7 @@ static uint32 ut_xid_memo_epoch;
 static TransactionId ut_xid_memo_xid;
 static uint8 ut_xid_memo_status;
 static SCN ut_xid_memo_scn;
+static bool ut_xid_memo_is_bound;
 static int ut_xid_memo_probes;
 static int ut_xid_memo_hits;
 static int ut_xid_memo_installs;
@@ -469,6 +470,7 @@ ut_reset(ClusterTTStatus status, SCN scn)
 	ut_xid_memo_xid = InvalidTransactionId;
 	ut_xid_memo_status = CLUSTER_TT_STATUS_UNKNOWN;
 	ut_xid_memo_scn = InvalidScn;
+	ut_xid_memo_is_bound = false;
 	ut_xid_memo_probes = 0;
 	ut_xid_memo_hits = 0;
 	ut_xid_memo_installs = 0;
@@ -581,32 +583,51 @@ cluster_vis_memo_install(const ClusterTTStatusKey *key, uint8 status, SCN commit
 
 bool
 cluster_vis_memo_probe_by_xid(uint16 origin_node_id, uint32 cluster_epoch, TransactionId local_xid,
-							  uint8 *status_out, SCN *scn_out)
+							  SCN read_scn, uint8 *status_out, SCN *scn_out, bool *is_bound_out)
 {
 	ut_xid_memo_probes++;
 	if (!ut_xid_memo_valid || ut_xid_memo_origin != origin_node_id
-		|| ut_xid_memo_epoch != cluster_epoch || ut_xid_memo_xid != local_xid)
+		|| ut_xid_memo_epoch != cluster_epoch || ut_xid_memo_xid != local_xid || status_out == NULL
+		|| scn_out == NULL || is_bound_out == NULL)
+		return false;
+	if (ut_xid_memo_is_bound && !cluster_vis_committed_bound_admissible(ut_xid_memo_scn, read_scn))
 		return false;
 	*status_out = ut_xid_memo_status;
 	*scn_out = ut_xid_memo_scn;
+	*is_bound_out = ut_xid_memo_is_bound;
 	ut_xid_memo_hits++;
 	return true;
 }
 
 void
 cluster_vis_memo_install_by_xid(uint16 origin_node_id, uint32 cluster_epoch,
-								TransactionId local_xid, uint8 status, SCN commit_scn)
+								TransactionId local_xid, uint8 status, SCN commit_scn,
+								bool is_bound)
 {
-	if (status != (uint8)CLUSTER_TT_STATUS_ABORTED
-		&& !(status == (uint8)CLUSTER_TT_STATUS_COMMITTED && SCN_VALID(commit_scn)))
+	SCN norm_scn = (status == (uint8)CLUSTER_TT_STATUS_COMMITTED) ? commit_scn : InvalidScn;
+
+	if (is_bound) {
+		if (status != (uint8)CLUSTER_TT_STATUS_COMMITTED || !SCN_VALID(commit_scn))
+			return;
+	} else if (status != (uint8)CLUSTER_TT_STATUS_ABORTED
+			   && !(status == (uint8)CLUSTER_TT_STATUS_COMMITTED && SCN_VALID(commit_scn))) {
 		return;
+	}
+	if (ut_xid_memo_valid && ut_xid_memo_origin == origin_node_id
+		&& ut_xid_memo_epoch == cluster_epoch && ut_xid_memo_xid == local_xid) {
+		if (!ut_xid_memo_is_bound && is_bound)
+			return;
+		if (ut_xid_memo_is_bound && is_bound && scn_time_cmp(norm_scn, ut_xid_memo_scn) >= 0)
+			return;
+	}
 	ut_xid_memo_installs++;
 	ut_xid_memo_valid = true;
 	ut_xid_memo_origin = origin_node_id;
 	ut_xid_memo_epoch = cluster_epoch;
 	ut_xid_memo_xid = local_xid;
 	ut_xid_memo_status = status;
-	ut_xid_memo_scn = (status == (uint8)CLUSTER_TT_STATUS_COMMITTED) ? commit_scn : InvalidScn;
+	ut_xid_memo_scn = norm_scn;
+	ut_xid_memo_is_bound = is_bound;
 }
 
 void
@@ -752,6 +773,16 @@ cluster_undo_verdict_resolve_freshref_c1b_pair(int origin_node, uint32 undo_segm
 }
 
 bool
+cluster_vis_committed_bound_admissible(SCN horizon_scn, SCN read_scn)
+{
+	if (!SCN_VALID(horizon_scn))
+		return false;
+	if (!SCN_VALID(read_scn))
+		return true;
+	return scn_time_cmp(horizon_scn, read_scn) <= 0;
+}
+
+bool
 cluster_vis_freshref_c1b_pair_request_eligible(TransactionId raw_xid, TransactionId ref_xid,
 											   bool has_cached_status, SCN cached_commit_scn,
 											   uint32 ref_epoch, uint64 current_epoch,
@@ -779,6 +810,8 @@ int
 cluster_xid_origin_slot(TransactionId xid pg_attribute_unused())
 {
 	ut_calls.wire++;
+	if (ut_bound_fixture)
+		return -1; /* Underivable below-floor xid exercises vis_snapshot_bound directly. */
 	if (ut_native_scratch && xid != UT_RAW_XID)
 		return -1; /* Native prehistory has no cluster-era stripe origin. */
 	if (ut_full_scratch_fixture && ut_full_scratch_scenario >= 30) {
@@ -1257,6 +1290,20 @@ cluster_itl_cleanout_lazy(Buffer buffer pg_attribute_unused(), uint8 index pg_at
 	ut_hint_mutations++;
 	return false;
 }
+bool
+cluster_itl_cleanout_batch_active_for(Buffer buf pg_attribute_unused(),
+									  SCN snapshot_read_scn pg_attribute_unused())
+{
+	return false;
+}
+void
+cluster_itl_cleanout_batch_note(Buffer buf pg_attribute_unused(),
+								TransactionId xid pg_attribute_unused(),
+								SCN proof_scn pg_attribute_unused(),
+								uint8 slot_idx pg_attribute_unused(),
+								bool cross_slot_ok pg_attribute_unused(),
+								bool stamp_slot pg_attribute_unused())
+{}
 bool
 ItemPointerEquals(ItemPointer a, ItemPointer b)
 {
@@ -3251,7 +3298,7 @@ UT_TEST(test_history_bounded_capacity_evicts_to_original_proof)
 	UT_ASSERT_EQ(ut_origin_asks, CLUSTER_ITL_INITRANS_DEFAULT + 2);
 }
 
-UT_TEST(test_recycled_terminal_memo_reuses_exact_and_skips_bound)
+UT_TEST(test_recycled_terminal_memo_reuses_exact_and_bound)
 {
 	ClusterUndoTTSlotRef ref = ut_exact_peer_ref();
 	ClusterVisResolve out;
@@ -3294,8 +3341,12 @@ UT_TEST(test_recycled_terminal_memo_reuses_exact_and_skips_bound)
 	UT_ASSERT_EQ(ut_recycled_asks, 2);
 	UT_ASSERT_EQ(ut_xid_memo_hits, 1);
 
-	/* 3. Bound-only COMMITTED_BELOW_HORIZON never enters by-xid memo. */
+	/* 3. Admissible COMMITTED_BELOW_HORIZON enters by-xid memo, hits when
+	 * bound <= read_scn (preserving commit_scn_is_bound and enforcing read
+	 * admission), and misses/re-asks when bound > read_scn. */
 	ut_reset(CLUSTER_TT_STATUS_UNKNOWN, InvalidScn);
+	ut_history_memo_fixture = true;
+	ut_scratch_snapshot.read_scn = UT_READ_SCN;
 	ref = ut_exact_peer_ref();
 	ref.local_xid++;
 	ut_memo_hit = false;
@@ -3306,12 +3357,26 @@ UT_TEST(test_recycled_terminal_memo_reuses_exact_and_skips_bound)
 
 	cluster_visibility_resolve_from_ref_scn(UT_RAW_XID, &ref, UT_ANCHOR_LSN, UT_READ_SCN, &out);
 	UT_ASSERT_EQ(ut_recycled_asks, 1);
-	UT_ASSERT_EQ(ut_xid_memo_installs, 0);
+	UT_ASSERT_EQ(ut_xid_memo_installs, 1);
+	UT_ASSERT(out.commit_scn_is_bound);
+	UT_ASSERT_EQ(out.commit_scn, UT_COMMIT_SCN);
+
+	/* Hit when bound <= read_scn (zero new RPC, read admission enforced, is_bound preserved). */
+	memset(&out, 0, sizeof(out));
+	cluster_visibility_resolve_from_ref_scn(UT_RAW_XID, &ref, UT_ANCHOR_LSN, UT_READ_SCN, &out);
+	UT_ASSERT_EQ(ut_recycled_asks, 1);
+	UT_ASSERT_EQ(ut_xid_memo_hits, 1);
+	UT_ASSERT_EQ(ut_history_read_admission_calls, 1);
+	UT_ASSERT_EQ(out.status, CLUSTER_TT_STATUS_COMMITTED);
+	UT_ASSERT_EQ(out.commit_scn, UT_COMMIT_SCN);
 	UT_ASSERT(out.commit_scn_is_bound);
 
-	cluster_visibility_resolve_from_ref_scn(UT_RAW_XID, &ref, UT_ANCHOR_LSN, UT_READ_SCN, &out);
+	/* Miss and re-ask when read_scn < bound (UT_COMMIT_SCN - 1). */
+	memset(&out, 0, sizeof(out));
+	cluster_visibility_resolve_from_ref_scn(UT_RAW_XID, &ref, UT_ANCHOR_LSN, UT_COMMIT_SCN - 1,
+											&out);
 	UT_ASSERT_EQ(ut_recycled_asks, 2);
-	UT_ASSERT_EQ(ut_xid_memo_hits, 0);
+	UT_ASSERT_EQ(ut_xid_memo_hits, 1);
 }
 
 UT_TEST(test_freshref_cross_branch_reuses_by_xid_memo_and_skips_in_progress)
@@ -3438,7 +3503,7 @@ main(void)
 	UT_RUN(test_full_scratch_retained_scn_both_origins_and_tuple_sides);
 	UT_RUN(test_full_scratch_retained_unknown_malformed_missing_and_epoch_change);
 	UT_RUN(test_full_scratch_retained_pair_error_unwinds_then_exact_live_works);
-	UT_RUN(test_recycled_terminal_memo_reuses_exact_and_skips_bound);
+	UT_RUN(test_recycled_terminal_memo_reuses_exact_and_bound);
 	UT_RUN(test_freshref_cross_branch_reuses_by_xid_memo_and_skips_in_progress);
 	UT_ASSERT(ut_snapshot_scope == NULL);
 	UT_DONE();

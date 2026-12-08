@@ -22,6 +22,7 @@
  * PGRAC MODIFICATIONS
  * Modified by: SqlRush <sqlrush@gmail.com>
  * Inspect exact native BufferIO ownership without consuming a resource.
+ * Spec: spec-pre2-first-read-source-grant.md
  */
 #include "postgres.h"
 

@@ -10,13 +10,8 @@
  * src/include/utils/elog.h
  *
  *-------------------------------------------------------------------------
- */
-
-/*
- * PGRAC MODIFICATIONS
- * Modified by: SqlRush <sqlrush@gmail.com>
- *
- * Expose the pending error message and its log detail.
+ 
+ * PGRAC: cluster modifications
  */
 #ifndef ELOG_H
 #define ELOG_H

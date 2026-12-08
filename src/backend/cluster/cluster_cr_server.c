@@ -84,9 +84,10 @@
 #include "cluster/cluster_uba.h"
 #include "cluster/cluster_undo_authority.h"	 /* authority lookup + block0 prove (D4-6) */
 #include "cluster/cluster_undo_record_api.h" /* tt_retention_rollover_count */
-#include "cluster/cluster_undo_smgr.h"		 /* cluster_undo_smgr_read_block */
+#include "cluster/cluster_undo_smgr.h"		 /* cluster_undo_intent_for_owner */
 #include "cluster/cluster_write_fence.h"	 /* PGRAC: spec-7.3 D7 fence ×N gate */
 #include "cluster/cluster_xid_stripe.h"		 /* cluster_xid_is_mine (spec-6.15 D4) */
+#include "cluster/storage/cluster_undo_block0.h"
 #include "cluster/storage/cluster_undo_block0_current.h"
 #include "miscadmin.h"
 #include "storage/latch.h"
@@ -2246,11 +2247,16 @@ lms_undo_fetch_serve(ClusterLmsCrSlot *slot)
 	 * the content newer than claimed; additive and safe). */
 	slot->undo_auth.authority_scn = cluster_scn_current();
 
-	/* Serve only SELF-owned undo: the owner derives from this node's own
-	 * id, never from the wire (a forged request cannot redirect the read). */
-	return cluster_undo_smgr_read_block(cluster_undo_intent_for_owner((uint8)(cluster_node_id + 1)),
-										slot->undo_segment_id, (uint8)(cluster_node_id + 1),
-										slot->undo_block_no, slot->result_page);
+	/*
+	 * PGRAC: serve only SELF-owned undo block 0 through the blocking shared
+	 * block0 copy helper so LMS never ships a torn concurrent write and never
+	 * rejects healthy writer contention with DENIED (53R97 at the requester).
+	 * Corrupt, absent, or unpublished headers still return false.
+	 */
+	return cluster_undo_block0_copy_for_own_scan_blocking(
+			   (uint8)(cluster_node_id + 1), slot->undo_segment_id,
+			   cluster_undo_intent_for_owner((uint8)(cluster_node_id + 1)), slot->result_page)
+		   == CLUSTER_UNDO_BLOCK0_OK;
 }
 
 /*
@@ -2302,7 +2308,7 @@ typedef enum LmsOwnXidReason {
  * proves the terminal outcome and retains exact/bound consumer checks.
  * Never substitute the current clock or current reader horizon here. */
 static bool
-lms_own_xid_recycle_bound(SCN *out_horizon)
+lms_own_xid_recycle_bound(TransactionId xid, SCN *out_horizon)
 {
 	SCN horizon;
 
@@ -2310,7 +2316,7 @@ lms_own_xid_recycle_bound(SCN *out_horizon)
 	if (cluster_node_id < 0 || !cluster_undo_retention_horizon_enabled
 		|| cluster_tt_slot_retention_off_recycle_count() != 0)
 		return false;
-	horizon = cluster_tt_slot_max_recycle_horizon();
+	horizon = cluster_tt_slot_recycle_bound_for_xid(xid);
 	if (!SCN_VALID(horizon))
 		return false;
 	*out_horizon = horizon;
@@ -2467,7 +2473,7 @@ lms_resolve_own_xid_freshref_c1b_pair(TransactionId xid, uint32 expected_segment
 
 				if (clog_sampled && resolve == CLUSTER_TT_DURABLE_RECYCLED_ZERO_MATCH
 					&& raw_clog_status == TRANSACTION_STATUS_COMMITTED) {
-					retention_ok = lms_own_xid_recycle_bound(&horizon_scn);
+					retention_ok = lms_own_xid_recycle_bound(xid, &horizon_scn);
 					/* This path already holds the no-reuse reader fence and
 					 * literal own COMMITTED proof. A clean startup's durable
 					 * bound may cover the pre-start xid when volatile H cannot. */
@@ -2643,8 +2649,9 @@ lms_ordinary_native_status(TransactionId xid)
 	return result;
 }
 
-/* 0: no added proof; 1: committed bound; -1: own committed stamp contradicts
- * the validated shutdown checkpoint. Nothing here authorizes reclamation. */
+/* 0: no added proof; 1: committed bound; 2: pre-start aborted zero-match;
+ * -1: own committed stamp contradicts the validated shutdown checkpoint.
+ * Nothing here authorizes reclamation. */
 static int
 lms_own_xid_startup_bound(TransactionId xid, SCN stamped_scn, SCN *out_bound)
 {
@@ -2661,13 +2668,22 @@ lms_own_xid_startup_bound(TransactionId xid, SCN stamped_scn, SCN *out_bound)
 			LWLockAcquire(XactTruncationLock, LW_SHARED);
 			if (!TransactionIdPrecedes(xid, ShmemVariableCache->oldestClogXid)) {
 				XLogRecPtr lsn = InvalidXLogRecPtr;
-				if (TransactionIdGetStatus(xid, &lsn) == TRANSACTION_STATUS_COMMITTED) {
+				XidStatus status = TransactionIdGetStatus(xid, &lsn);
+
+				if (status == TRANSACTION_STATUS_COMMITTED) {
 					if (SCN_VALID(stamped_scn) && scn_time_cmp(stamped_scn, bound) > 0)
 						result = -1;
 					else {
 						*out_bound = bound;
 						result = 1;
 					}
+				} else if (!SCN_VALID(stamped_scn) && status == TRANSACTION_STATUS_ABORTED) {
+					/*
+					 * PGRAC: a clean shutdown with zero prepared transactions
+					 * guarantees every pre-start xid finished before startup;
+					 * literal CLOG ABORTED needs no commit-SCN recycle bound.
+					 */
+					result = 2;
 				}
 			}
 			LWLockRelease(XactTruncationLock);
@@ -2683,6 +2699,40 @@ lms_own_xid_startup_bound(TransactionId xid, SCN stamped_scn, SCN *out_bound)
 	}
 	PG_END_TRY(startup_bound);
 	return result;
+}
+
+/*
+ * PGRAC: sample CLOG commit status before the committed-only durable TT scan,
+ * including its early refusal paths.  Keep truncated CLOG unread under
+ * XactTruncationLock and release any SLRU/truncation locks left by a read
+ * ERROR before the long-lived LMS turns the exception into a denied reply.
+ */
+static bool
+lms_own_xid_commit_before_scan(TransactionId xid, bool *sampled)
+{
+	volatile bool committed = false;
+
+	*sampled = false;
+	if (!TransactionIdIsNormal(xid))
+		return false;
+	PG_TRY(commit_before_scan);
+	{
+		LWLockAcquire(XactTruncationLock, LW_SHARED);
+		if (!TransactionIdPrecedes(xid, ShmemVariableCache->oldestClogXid)) {
+			*sampled = true;
+			committed = TransactionIdDidCommit(xid);
+		}
+		LWLockRelease(XactTruncationLock);
+	}
+	PG_CATCH(commit_before_scan);
+	{
+		HOLD_INTERRUPTS();
+		LWLockReleaseAll();
+		RESUME_INTERRUPTS();
+		PG_RE_THROW();
+	}
+	PG_END_TRY(commit_before_scan);
+	return committed;
 }
 
 static LmsOwnXidReason
@@ -2701,6 +2751,7 @@ lms_resolve_own_xid_verdict_observed(TransactionId xid, uint32 expected_segment_
 	LmsOrdinaryVerdictDiagnostic ignored;
 	bool sampled_commit;
 	bool sampled_abort;
+	bool rescanned = false;
 
 	if (diagnostic == NULL)
 		diagnostic = &ignored;
@@ -2712,6 +2763,21 @@ lms_resolve_own_xid_verdict_observed(TransactionId xid, uint32 expected_segment_
 	*out_horizon_scn = InvalidScn;
 	*out_wrap = 0;
 
+	/*
+	 * PGRAC: durable TT COMMITTED is published before CLOG COMMITTED.  Sample
+	 * the terminal first so a later complete zero match can only mean a
+	 * recycled committed slot, not an ACTIVE slot skipped right before commit.
+	 * A concurrent commit observed after the scan triggers at most one
+	 * complete durable TT rescan with sampled_commit promoted before it; a
+	 * post-scan commit never borrows an older recycle bound without rescanning.
+	 */
+	sampled_commit = lms_own_xid_commit_before_scan(xid, &diagnostic->commit_sampled);
+	diagnostic->did_commit = sampled_commit;
+	if (!diagnostic->commit_sampled) {
+		diagnostic->predicate = "CLOG_TRUNCATED";
+		return LMS_OWN_XID_REFUSE_OTHER;
+	}
+rescan_durable_tt:
 	resolve = cluster_tt_slot_durable_resolve_by_xid(xid, CLUSTER_TT_WRAP_ANY, &scn,
 													 &matched_segment, &matched_slot, &wrap);
 	diagnostic->resolve = resolve;
@@ -2727,6 +2793,11 @@ lms_resolve_own_xid_verdict_observed(TransactionId xid, uint32 expected_segment_
 			diagnostic->predicate = "STARTUP_CHECKPOINT_CONTRADICTION";
 			return LMS_OWN_XID_REFUSE_OTHER;
 		}
+		if (startup == 2) {
+			diagnostic->predicate = "STARTUP_ABORTED";
+			*out_verdict = (uint8)CLUSTER_GCS_UNDO_VERDICT_ABORTED;
+			return LMS_OWN_XID_PROVEN;
+		}
 		if (startup > 0) {
 			diagnostic->predicate = "STARTUP_COMMITTED_BOUND";
 			diagnostic->horizon_scn = horizon;
@@ -2737,7 +2808,7 @@ lms_resolve_own_xid_verdict_observed(TransactionId xid, uint32 expected_segment_
 	}
 	switch (resolve) {
 	case CLUSTER_TT_DURABLE_RESOLVED_SCN: {
-		bool did_commit = TransactionIdDidCommit(xid);
+		bool did_commit = sampled_commit;
 		bool did_abort = false;
 		bool xid_is_mine = false;
 		bool xid_is_in_progress = false;
@@ -2809,6 +2880,27 @@ lms_resolve_own_xid_verdict_observed(TransactionId xid, uint32 expected_segment_
 						did_abort = false;
 					}
 				}
+			} else {
+				/*
+				 * PGRAC: the durable scan already matched xid's own COMMITTED
+				 * slot and commit_scn, so a concurrent commit during the scan
+				 * does not borrow an older recycle horizon.  Re-sample CLOG
+				 * once under XactTruncationLock and admit this post-scan proof
+				 * only on the exact-SCN exit below.
+				 */
+				bool recheck_sampled = false;
+				bool recheck_commit;
+
+				recheck_commit = lms_own_xid_commit_before_scan(xid, &recheck_sampled);
+				if (!recheck_sampled) {
+					diagnostic->commit_sampled = false;
+					diagnostic->predicate = "CLOG_TRUNCATED";
+					return LMS_OWN_XID_REFUSE_OTHER;
+				}
+				if (recheck_commit) {
+					did_commit = true;
+					diagnostic->did_commit = true;
+				}
 			}
 			exact_live = cluster_cr_server_live_binding_exact(
 				xid_is_mine, expected_segment_id, expected_tt_slot_id, matched_segment,
@@ -2836,6 +2928,15 @@ lms_resolve_own_xid_verdict_observed(TransactionId xid, uint32 expected_segment_
 			*out_wrap = wrap;
 			return LMS_OWN_XID_PROVEN;
 		}
+		if (!sampled_commit) {
+			/*
+			 * PGRAC: wrap-suspect fallback borrows the monotonic recycle
+			 * horizon, so it still requires commit proof sampled before the
+			 * durable scan began.
+			 */
+			diagnostic->predicate = "CLOG_NOT_TERMINAL";
+			return LMS_OWN_XID_REFUSE_OTHER;
+		}
 
 		/*
 		 * PGRAC: spec-7.1a hardening -- wrap-suspect stamped scn (below the
@@ -2860,7 +2961,7 @@ lms_resolve_own_xid_verdict_observed(TransactionId xid, uint32 expected_segment_
 		 * exactly this bound -- no serve forks on the wrap-suspect leg.
 		 */
 		diagnostic->predicate = "RETENTION_UNAVAILABLE";
-		if (!lms_own_xid_recycle_bound(&horizon))
+		if (!lms_own_xid_recycle_bound(xid, &horizon))
 			return LMS_OWN_XID_REFUSE_OTHER;
 		if (scn_time_cmp(scn, horizon) > 0)
 			horizon = scn;
@@ -2871,6 +2972,21 @@ lms_resolve_own_xid_verdict_observed(TransactionId xid, uint32 expected_segment_
 		return LMS_OWN_XID_PROVEN;
 
 	case CLUSTER_TT_DURABLE_RECYCLED_ZERO_MATCH:
+#if defined(USE_PGRAC_CLUSTER) && !defined(USE_CLUSTER_UNIT)
+		/*
+		 * PGRAC: scheduling-only seam between a zero-match durable TT scan
+		 * and post-scan CLOG sampling so four-node tests can deterministically
+		 * exercise concurrent commit publication across this window.
+		 */
+		if (!rescanned && cluster_injection_armed_count > 0
+			&& cluster_injection_is_armed("cluster-lms-verdict-zero-match-before-clog")) {
+			ereport(LOG, (errmsg("cluster injection pause: "
+								 "cluster-lms-verdict-zero-match-before-clog "
+								 "xid=%u consumer=%d allow_live=%d",
+								 xid, (int)consumer, allow_live ? 1 : 0)));
+			CLUSTER_INJECTION_POINT("cluster-lms-verdict-zero-match-before-clog");
+		}
+#endif
 		if (consumer == LMS_OWN_XID_ORDINARY_SINGLE) {
 			LmsOrdinaryNativeStatus status = lms_ordinary_native_status(xid);
 
@@ -2983,14 +3099,42 @@ lms_resolve_own_xid_verdict_observed(TransactionId xid, uint32 expected_segment_
 			if (c0_hard_refuse)
 				return LMS_OWN_XID_REFUSE_ZERO_MATCH;
 		}
-		diagnostic->predicate = "RETENTION_UNAVAILABLE";
-		if (!lms_own_xid_recycle_bound(&horizon))
-			return LMS_OWN_XID_REFUSE_OTHER;
-		diagnostic->horizon_scn = horizon;
+		if (!sampled_commit && !rescanned) {
+			/*
+			 * PGRAC: if xid finished committing during the first durable TT
+			 * scan, re-sampling CLOG under XactTruncationLock proves COMMITTED
+			 * BEFORE running at most one complete rescan: a hit returns
+			 * COMMITTED_EXACT(scn), while a second complete zero match legally
+			 * pairs with the post-rescan monotonic recycle horizon.
+			 */
+			bool recheck_sampled = false;
+			bool recheck_commit;
+
+			recheck_commit = lms_own_xid_commit_before_scan(xid, &recheck_sampled);
+			if (!recheck_sampled) {
+				diagnostic->commit_sampled = false;
+				diagnostic->predicate = "CLOG_TRUNCATED";
+				return LMS_OWN_XID_REFUSE_OTHER;
+			}
+			if (recheck_commit) {
+				sampled_commit = true;
+				diagnostic->did_commit = true;
+				rescanned = true;
+				scn = InvalidScn;
+				horizon = InvalidScn;
+				wrap = 0;
+				matched_segment = 0;
+				matched_slot = 0;
+				goto rescan_durable_tt;
+			}
+		}
 		diagnostic->commit_sampled = true;
-		sampled_commit = TransactionIdDidCommit(xid);
 		diagnostic->did_commit = sampled_commit;
 		if (sampled_commit) {
+			diagnostic->predicate = "RETENTION_UNAVAILABLE";
+			if (!lms_own_xid_recycle_bound(xid, &horizon))
+				return LMS_OWN_XID_REFUSE_OTHER;
+			diagnostic->horizon_scn = horizon;
 			diagnostic->predicate = "COMMITTED_BOUND";
 			*out_verdict = (uint8)CLUSTER_GCS_UNDO_VERDICT_COMMITTED_BELOW_HORIZON;
 			*out_horizon_scn = horizon;
@@ -3002,6 +3146,17 @@ lms_resolve_own_xid_verdict_observed(TransactionId xid, uint32 expected_segment_
 			diagnostic->predicate = "ORDINARY_NATIVE_UNPROVEN";
 			return LMS_OWN_XID_REFUSE_ZERO_MATCH;
 		}
+		/*
+		 * PGRAC: the cycle-scoped commit recycle bound applies only to
+		 * COMMITTED verdicts above; an ABORTED xid ships no commit-SCN bound,
+		 * so legacy callers need only retention-gate integrity and a recorded
+		 * gated recycle rather than xid >= startup_checkpoint_next_xid.
+		 */
+		diagnostic->predicate = "RETENTION_UNAVAILABLE";
+		if (cluster_node_id < 0 || !cluster_undo_retention_horizon_enabled
+			|| cluster_tt_slot_retention_off_recycle_count() != 0
+			|| !SCN_VALID(cluster_tt_slot_max_recycle_horizon()))
+			return LMS_OWN_XID_REFUSE_OTHER;
 		diagnostic->abort_sampled = true;
 		sampled_abort = TransactionIdDidAbort(xid);
 		diagnostic->did_abort = sampled_abort;
@@ -3146,6 +3301,13 @@ bool
 cluster_cr_server_test_pair_detail_admit(uint32 *emitted)
 {
 	return lms_freshref_pair_detail_admit(emitted);
+}
+
+bool cluster_cr_server_test_undo_fetch_serve(ClusterLmsCrSlot *slot);
+bool
+cluster_cr_server_test_undo_fetch_serve(ClusterLmsCrSlot *slot)
+{
+	return lms_undo_fetch_serve(slot);
 }
 #endif
 

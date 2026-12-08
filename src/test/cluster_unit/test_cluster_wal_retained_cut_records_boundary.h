@@ -37,6 +37,13 @@ AuxProcType MyAuxProcType = CheckpointerProcess;
 bool log_checkpoints = false;
 static TimestampTz fixture_now;
 
+bool cluster_normal_stop_requested(void);
+bool
+cluster_normal_stop_requested(void)
+{
+	return false;
+}
+
 TimestampTz
 GetCurrentTimestamp(void)
 {

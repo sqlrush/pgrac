@@ -2804,7 +2804,9 @@ cluster_init_guc(void)
 		gettext_noop("Timeout for acquiring the shared control-file (CF) enqueue (ms)."),
 		gettext_noop("Range [1000, 600000].  Default 30000 (30s).  A checkpoint or "
 					 "strong-consistency control-file read waits this long for the "
-					 "cross-node CF X/S grant before failing closed (53R70).  Only "
+					 "cross-node CF X/S grant before failing closed (53R70).  This "
+					 "setting applies only to CF enqueue waits and does not bound "
+					 "startup Phase-2 cross-node storage verification.  Only "
 					 "meaningful when cluster.controlfile_shared_authority is on."),
 		&cluster_cf_enqueue_timeout_ms, 30000, 1000, 600000, PGC_SIGHUP, GUC_UNIT_MS, NULL, NULL,
 		NULL);
@@ -3499,7 +3501,9 @@ cluster_init_guc(void)
 					 "(see cssd_dead_deadband_factor).  Tuning narrower (100-"
 					 "500ms) gives faster failover detection at the cost of "
 					 "extra cross-node traffic;wider (3-10s) reduces traffic "
-					 "but delays DEAD detection."),
+					 "but delays DEAD detection.  Startup Phase-2 cross-node "
+					 "storage rename verification uses max(30000 ms, 3 * this "
+					 "interval) as its rendezvous timeout."),
 		&cluster_cssd_heartbeat_interval_ms, 1000, 100, 10000, PGC_POSTMASTER, GUC_UNIT_MS, NULL,
 		NULL, NULL);
 

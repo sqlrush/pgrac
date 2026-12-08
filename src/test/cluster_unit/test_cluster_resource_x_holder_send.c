@@ -1,27 +1,9 @@
-/*-------------------------------------------------------------------------
+/* Complete holder envelopes in the two original PCM send owners.
  *
- * test_cluster_resource_x_holder_send.c
- *	  Test transmission of holder responses.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_resource_x_holder_send.c
- *
- * NOTES
- *	  Complete holder envelopes in the two original PCM send owners.
- *
- *	  The real PCM object, codec, scheduler and completion paths run. Only
- *	  the not-yet-connected conditional native publisher is substituted by
- *	  explicit typed input in a container found through a real old
- *	  published descriptor. This fixture does not qualify native service,
- *	  authority or semantic C.
- *
- *-------------------------------------------------------------------------
+ * The real PCM object, codec, scheduler and completion paths run. Only the
+ * not-yet-connected conditional native publisher is substituted by explicit
+ * typed input in a container found through a real old published descriptor.
+ * This fixture does not qualify native service, authority or semantic C.
  */
 int holder_send_pcm_fixture_main(void);
 #define main holder_send_pcm_fixture_main

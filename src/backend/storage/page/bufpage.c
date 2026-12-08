@@ -267,6 +267,7 @@ PageInitHeapPage(Page page, Size pageSize, Size specialSize)
 	 * watermark is newer than its read_scn).
 	 */
 	ClusterPageGetItlHeader(page)->itl_recycle_watermark_scn = InvalidScn;
+	ClusterPageGetItlHeader(page)->itl_cleanout_upper_scn = InvalidScn;
 }
 
 /*

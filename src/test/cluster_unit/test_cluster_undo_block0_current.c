@@ -12,6 +12,7 @@
 #include "postgres.h"
 
 #include "cluster/cluster_inject.h"
+#include "cluster/cluster_tt_slot.h"
 #include "cluster/cluster_undo_segment.h"
 #include "cluster/cluster_undo_segment_init.h"
 #include "cluster/storage/cluster_undo_block0_current.h"
@@ -205,6 +206,7 @@ cluster_undo_block0_reply_wait_metric_add(ClusterUndoBlock0ReplyWaitSite site,
 static int fake_reply_wait_held_tranche;
 static int reservation_cancel_calls;
 static int waiter_cancel_calls;
+static int local_grant_calls;
 static int local_release_calls;
 static int mirror_release_calls;
 static int generic_promote_calls;
@@ -226,6 +228,10 @@ static int frame_release_calls;
 static int provision_calls;
 static int provision_abort_calls;
 static int flush_sync_calls;
+static SCN noted_recycle_horizon;
+static SCN fake_max_recycle_horizon;
+static SCN required_recycle_bound;
+static bool check_recycle_bound_before_publication;
 static char last_flush_successor[BLCKSZ];
 static XLogRecPtr last_flush_lsn;
 static int reuse_wal_calls;
@@ -678,6 +684,8 @@ cluster_grd_entry_enqueue_or_grant(
 	UT_ASSERT(insert_event != 0);
 	UT_ASSERT(lockmode == ShareLock || lockmode == ExclusiveLock);
 	*n_conflict_out = 0;
+	if (fake_grant_action == CLUSTER_GRD_GRANT_NOW)
+		local_grant_calls++;
 	return fake_grant_action;
 }
 
@@ -869,12 +877,38 @@ cluster_undo_smgr_read_block(ClusterUndoPathIntent intent pg_attribute_unused(),
 }
 
 void
+cluster_tt_slot_note_gated_recycle_horizon(SCN horizon)
+{
+	/* The real transition must invoke this before publishing RECYCLABLE,
+	 * with its original exclusive pin and current owner still held. */
+	UT_ASSERT(pin_calls > unpin_calls);
+	if (check_recycle_bound_before_publication)
+		UT_ASSERT(local_grant_calls > local_release_calls);
+	if (SCN_VALID(horizon)
+		&& (!SCN_VALID(noted_recycle_horizon) || horizon > noted_recycle_horizon))
+		noted_recycle_horizon = horizon;
+	if (SCN_VALID(horizon)
+		&& (!SCN_VALID(fake_max_recycle_horizon) || horizon > fake_max_recycle_horizon))
+		fake_max_recycle_horizon = horizon;
+}
+
+SCN
+cluster_tt_slot_max_recycle_horizon(void)
+{
+	return fake_max_recycle_horizon;
+}
+
+void
 cluster_undo_block0_flush_sync(ClusterUndoBlock0Pin *pin, const char *successor_page,
 							   XLogRecPtr required_wal_lsn, bool fsync_parent)
 {
 	UT_ASSERT_NOT_NULL(pin);
 	UT_ASSERT_NOT_NULL(successor_page);
 	UT_ASSERT(!fsync_parent);
+	if (check_recycle_bound_before_publication
+		&& ((const UndoSegmentHeaderData *)successor_page)->segment_state == SEGMENT_RECYCLABLE)
+		UT_ASSERT(SCN_VALID(noted_recycle_horizon)
+				  && noted_recycle_horizon >= required_recycle_bound);
 	flush_sync_calls++;
 	last_flush_lsn = required_wal_lsn;
 	memcpy(last_flush_successor, successor_page, BLCKSZ);
@@ -1173,7 +1207,7 @@ reset_fixture(void)
 	reply_delete_calls = reply_poll_calls = reply_sleep_calls = 0;
 	memset(&reply_wait_stats, 0, sizeof(reply_wait_stats));
 	fake_reply_wait_held_tranche = 0;
-	reservation_cancel_calls = waiter_cancel_calls = local_release_calls = 0;
+	reservation_cancel_calls = waiter_cancel_calls = local_grant_calls = local_release_calls = 0;
 	mirror_release_calls = cancel_wait_calls = cleanup_release_calls = 0;
 	generic_promote_calls = remote_promote_calls = 0;
 	semantic_enter_calls = semantic_ordinary_recheck_calls = 0;
@@ -1183,6 +1217,10 @@ reset_fixture(void)
 	root_resolve_calls = frame_reserve_calls = frame_release_calls = 0;
 	provision_calls = provision_abort_calls = 0;
 	flush_sync_calls = 0;
+	noted_recycle_horizon = InvalidScn;
+	fake_max_recycle_horizon = InvalidScn;
+	required_recycle_bound = InvalidScn;
+	check_recycle_bound_before_publication = false;
 	last_flush_lsn = InvalidXLogRecPtr;
 	memset(last_flush_successor, 0, sizeof(last_flush_successor));
 	reuse_wal_calls = recycle_wal_calls = 0;
@@ -3551,6 +3589,96 @@ UT_TEST(test_live_owner_lifecycle_mutation_rebases_only_exact_current_tt_bytes)
 	UT_ASSERT(UndoSegmentFlags_is_full(current->segment_flags));
 }
 
+UT_TEST(test_recycle_bound_is_published_before_segment_can_be_wiped)
+{
+	ClusterUndoBlock0LogicalKey key = test_key(1);
+	UndoSegmentHeaderData *disk;
+
+	reset_fixture();
+	fake_modifier_side = CLUSTER_SEMANTIC_TARGET_SIDE;
+	fake_master = cluster_node_id;
+	fake_grant_action = CLUSTER_GRD_GRANT_NOW;
+	fake_sample_generation = (ClusterUndoBlock0Generation){ true, 7 };
+	init_recyclable_block0(fake_disk_page, key.segment_id, key.owner_instance, 7);
+	disk = (UndoSegmentHeaderData *)fake_disk_page;
+	disk->segment_state = SEGMENT_COMMITTED;
+	disk->tt_slots[0].status = TT_SLOT_COMMITTED;
+	disk->tt_slots[0].xid = (TransactionId)700;
+	disk->tt_slots[0].wrap = 3;
+	disk->tt_slots[0].commit_scn = (SCN)180;
+	disk->tt_slots[0].flags = TT_SLOT_FLAG_CTRC_RELEASE_PROVEN;
+	memcpy(fake_pin_page, fake_disk_page, BLCKSZ);
+	check_recycle_bound_before_publication = true;
+	required_recycle_bound = (SCN)200;
+	UT_ASSERT_EQ(
+		cluster_undo_block0_current_live_owner_recycle_exact(&key, (SCN)200, fake_epoch, 1000),
+		CLUSTER_UNDO_BLOCK0_RECYCLE_ADVANCED);
+	UT_ASSERT_EQ(noted_recycle_horizon, (SCN)200);
+	UT_ASSERT_EQ(flush_sync_calls, 1);
+}
+
+UT_TEST(test_recycle_already_recyclable_requires_horizon_coverage_before_sync)
+{
+	ClusterUndoBlock0LogicalKey key = test_key(1);
+	UndoSegmentHeaderData *disk;
+	UndoSegmentHeaderData *resident;
+
+	/* Disk already RECYCLABLE with committed slot at SCN 200, but no cycle
+	 * bound yet and caller horizon 100 < 200: must retain without syncing. */
+	reset_fixture();
+	fake_modifier_side = CLUSTER_SEMANTIC_TARGET_SIDE;
+	fake_master = cluster_node_id;
+	fake_grant_action = CLUSTER_GRD_GRANT_NOW;
+	fake_sample_generation = (ClusterUndoBlock0Generation){ true, 7 };
+	init_recyclable_block0(fake_disk_page, key.segment_id, key.owner_instance, 7);
+	disk = (UndoSegmentHeaderData *)fake_disk_page;
+	disk->segment_state = SEGMENT_RECYCLABLE;
+	disk->tt_slots[0].status = TT_SLOT_COMMITTED;
+	disk->tt_slots[0].xid = (TransactionId)700;
+	disk->tt_slots[0].wrap = 3;
+	disk->tt_slots[0].commit_scn = (SCN)200;
+	disk->tt_slots[0].flags = TT_SLOT_FLAG_CTRC_RELEASE_PROVEN;
+	memcpy(fake_pin_page, fake_disk_page, BLCKSZ);
+	resident = (UndoSegmentHeaderData *)fake_pin_page;
+	resident->segment_state = SEGMENT_COMMITTED;
+	UT_ASSERT_EQ(
+		cluster_undo_block0_current_live_owner_recycle_exact(&key, (SCN)100, fake_epoch, 1000),
+		CLUSTER_UNDO_BLOCK0_RECYCLE_RETAINED);
+	UT_ASSERT_EQ(flush_sync_calls, 0);
+	UT_ASSERT_EQ(noted_recycle_horizon, InvalidScn);
+
+	/* Once caller horizon 250 covers SCN 200, note the bound under the
+	 * exclusive owner before syncing RECYCLABLE into resident memory. */
+	check_recycle_bound_before_publication = true;
+	required_recycle_bound = (SCN)250;
+	UT_ASSERT_EQ(
+		cluster_undo_block0_current_live_owner_recycle_exact(&key, (SCN)250, fake_epoch, 1000),
+		CLUSTER_UNDO_BLOCK0_RECYCLE_ALREADY);
+	UT_ASSERT_EQ(noted_recycle_horizon, (SCN)250);
+	UT_ASSERT_EQ(flush_sync_calls, 1);
+
+	/* When the cycle bound already covers SCN 200, ALREADY needs no re-note. */
+	noted_recycle_horizon = InvalidScn;
+	check_recycle_bound_before_publication = false;
+	UT_ASSERT_EQ(
+		cluster_undo_block0_current_live_owner_recycle_exact(&key, (SCN)100, fake_epoch, 1000),
+		CLUSTER_UNDO_BLOCK0_RECYCLE_ALREADY);
+	UT_ASSERT_EQ(noted_recycle_horizon, InvalidScn);
+
+	/* An unexpected ACTIVE slot on an already-RECYCLABLE page must retain
+	 * rather than syncing or advancing past the live slot. */
+	disk->tt_slots[1].status = TT_SLOT_ACTIVE;
+	disk->tt_slots[1].xid = (TransactionId)701;
+	disk->tt_slots[1].wrap = 1;
+	disk->tt_slots[1].flags = TT_SLOT_FLAG_CTRC_RELEASE_PROVEN;
+	resident->tt_slots[1] = disk->tt_slots[1];
+	flush_sync_calls = 0;
+	UT_ASSERT_EQ(
+		cluster_undo_block0_current_live_owner_recycle_exact(&key, (SCN)250, fake_epoch, 1000),
+		CLUSTER_UNDO_BLOCK0_RECYCLE_RETAINED);
+	UT_ASSERT_EQ(flush_sync_calls, 0);
+}
+
 UT_TEST(test_live_owner_recycle_converges_exact_committed_disk_successor)
 {
 	ClusterUndoBlock0LogicalKey key = test_key(1);
@@ -3864,7 +3992,9 @@ UT_TEST(test_readiness_denial_names_first_false_gate_without_side_effects)
 int
 main(void)
 {
-	UT_PLAN(92);
+	UT_PLAN(94);
+	UT_RUN(test_recycle_bound_is_published_before_segment_can_be_wiped);
+	UT_RUN(test_recycle_already_recyclable_requires_horizon_coverage_before_sync);
 	UT_RUN(test_first_publication_deny_preserves_private_bytes_and_can_retry);
 	UT_RUN(test_first_publication_deny_does_not_intercept_existing_or_rejected_owners);
 	UT_RUN(test_first_publication_injected_error_uses_original_owner_cleanup);

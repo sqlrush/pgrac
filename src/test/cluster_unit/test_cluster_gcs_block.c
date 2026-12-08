@@ -1400,9 +1400,9 @@ UT_TEST(test_local_master_read_image_pending_x_denial_rearms_at_outer_boundary)
 	free(source);
 }
 
-UT_TEST(test_t400_positive_fixture_scopes_finish_flush_injection_to_exact_l2f_tag)
+UT_TEST(test_t486_positive_fixture_scopes_finish_flush_injection_to_exact_l2f_tag)
 {
-	char *t400 = read_source_path(T400_SOURCE_PATH);
+	char *t486 = read_source_path(T486_SOURCE_PATH);
 	const char *reload;
 	const char *reload_end;
 	const char *expected_target;
@@ -1419,16 +1419,17 @@ UT_TEST(test_t400_positive_fixture_scopes_finish_flush_injection_to_exact_l2f_ta
 	const char *explicit_disarm;
 	const char *target_clear;
 
-	/* t/400 is the positive Resource-X fixture.  Its retained-finish seam is
-	 * selected by one catalog-derived block-0 tag; destructive L5F ownership
-	 * and whole-cluster zero-debt serialization belong nowhere in this file. */
-	UT_ASSERT_NOT_NULL(t400);
-	if (t400 == NULL)
+	/* t/486 is the split positive finish-Flush injection fixture.  Its
+	 * retained-finish seam is selected by one catalog-derived block-0 tag;
+	 * destructive L5F ownership and whole-cluster zero-debt serialization
+	 * belong nowhere in this file. */
+	UT_ASSERT_NOT_NULL(t486);
+	if (t486 == NULL)
 		return;
-	UT_ASSERT(strstr(t400, "pcm_xq_flush_error") == NULL);
-	UT_ASSERT(strstr(t400, "wait_for_resource_x_protocol_quiescence") == NULL);
-	UT_ASSERT(strstr(t400, "L5F") == NULL);
-	catalog_helper = strstr(t400, "\nsub pcm_xq_dirty_retain_block0_tag\n");
+	UT_ASSERT(strstr(t486, "pcm_xq_flush_error") == NULL);
+	UT_ASSERT(strstr(t486, "wait_for_resource_x_protocol_quiescence") == NULL);
+	UT_ASSERT(strstr(t486, "L5F") == NULL);
+	catalog_helper = strstr(t486, "\nsub pcm_xq_dirty_retain_block0_tag\n");
 	catalog_helper_end = catalog_helper != NULL ? strstr(catalog_helper, "\n}\n") : NULL;
 	legacy_relation_size
 		= catalog_helper != NULL ? strstr(catalog_helper, "pg_relation_size(") : NULL;
@@ -1446,7 +1447,7 @@ UT_TEST(test_t400_positive_fixture_scopes_finish_flush_injection_to_exact_l2f_ta
 		UT_ASSERT(relation_path < shared_physical_path
 				  && shared_physical_path < catalog_helper_end);
 
-	reload = strstr(t400, "\nsub wait_for_lms_finish_flush_reload\n");
+	reload = strstr(t486, "\nsub wait_for_lms_finish_flush_reload\n");
 	reload_end = reload != NULL ? strstr(reload, "\n}\n") : NULL;
 	expected_target = reload != NULL ? strstr(reload, "$expected_target") : NULL;
 	target_capture
@@ -1461,7 +1462,7 @@ UT_TEST(test_t400_positive_fixture_scopes_finish_flush_injection_to_exact_l2f_ta
 	if (reload_end != NULL && target_match != NULL)
 		UT_ASSERT(target_match < reload_end);
 
-	catalog_tag = strstr(t400, "COALESCE(NULLIF(c.reltablespace, 0), d.dattablespace)");
+	catalog_tag = strstr(t486, "COALESCE(NULLIF(c.reltablespace, 0), d.dattablespace)");
 	target_guc = catalog_tag != NULL
 					 ? strstr(catalog_tag, "cluster.pcm_x_retain_flush_error_target")
 					 : NULL;
@@ -1482,6 +1483,24 @@ UT_TEST(test_t400_positive_fixture_scopes_finish_flush_injection_to_exact_l2f_ta
 		UT_ASSERT(target_guc < warning_arm);
 	if (explicit_disarm != NULL && target_clear != NULL)
 		UT_ASSERT(explicit_disarm < target_clear);
+	free(t486);
+}
+
+UT_TEST(test_t400_pre2_fixture_excludes_finish_flush_injection)
+{
+	char *t400 = read_source_path(T400_SOURCE_PATH);
+
+	/* t/400 runs directly against non-injection production PRE2 builds.
+	 * Retained finish-Flush injection ownership now resides in t/486 and
+	 * t/406, so t/400 must remain free of finish-Flush injection GUC hooks. */
+	UT_ASSERT_NOT_NULL(t400);
+	if (t400 == NULL)
+		return;
+	UT_ASSERT_NOT_NULL(strstr(t400, "PostgreSQL::Test::ClusterPRE2"));
+	UT_ASSERT(strstr(t400, "pcm_x_retain_flush_error_target") == NULL);
+	UT_ASSERT(strstr(t400, "cluster-pcm-x-retain-flush-error") == NULL);
+	UT_ASSERT(strstr(t400, "pcm_xq_flush_error") == NULL);
+	UT_ASSERT(strstr(t400, "L5F") == NULL);
 	free(t400);
 }
 
@@ -3272,6 +3291,8 @@ UT_TEST(test_resource_x_target_preflight_waits_under_one_r7_deadline)
 	sleep = deadline_check != NULL
 				? strstr(deadline_check, "pg_usleep((long)Min(remaining_us, (uint64)LONG_MAX))")
 				: NULL;
+	if (sleep == NULL && deadline_check != NULL)
+		sleep = strstr(deadline_check, "pg_usleep((long) Min(remaining_us, (uint64) LONG_MAX))");
 	retry = sleep != NULL ? strstr(sleep, "continue;") : NULL;
 	round_loop = retry != NULL ? strstr(retry, "diagnostic_stage = \"round-loop\"") : NULL;
 	round_step = round_loop != NULL
@@ -5574,83 +5595,14 @@ UT_TEST(test_resource_x_target_resamples_only_exact_terminal_install)
 
 UT_TEST(test_resource_x_target_resamples_exact_pending_install_after_terminal_publish)
 {
-	ClusterPcmOwnSnapshot pending;
-	ClusterPcmOwnSnapshot live;
-	ResourceXBootstrapRoundFailureSnapshot round;
 	char *source;
 	const char *driver;
 	const char *resample_stage;
 	const char *receipt_capture;
 	const char *generic_candidate;
 
-	memset(&pending, 0, sizeof(pending));
-	memset(&live, 0, sizeof(live));
-	memset(&round, 0, sizeof(round));
-	pending.tag.spcOid = 1663;
-	pending.tag.dbOid = 5;
-	pending.tag.relNumber = 16384;
-	pending.tag.forkNum = MAIN_FORKNUM;
-	pending.tag.blockNum = 223;
-	pending.pcm_state = (uint8)PCM_STATE_N;
-	pending.generation = 0;
-	pending.reservation_token = 8;
-	pending.flags = PCM_OWN_FLAG_GRANT_PENDING;
-	live = pending;
-	live.pcm_state = (uint8)PCM_STATE_X;
-	live.generation = 1;
-	live.flags = 0;
-	round.ref.assertion.resource = pending.tag;
-	round.ref.assertion.requester_node = 3;
-	round.ref.formation = 2;
-	round.ref.acquisition_generation = 14;
-	round.base_authority_generation = 2;
-	round.authority_generation = 4;
-	round.buffer_ownership_generation = 1;
-	round.r4_record_generation = 6;
-	round.master_session_incarnation = 841506228822606;
-	round.absolute_deadline_us = 991101455494;
-	round.retired_acquisition_generation = 14;
-	round.terminal = 1;
-
-	/* The requester sampled the exact T1 N+GRANT_PENDING carrier before the
-	 * same executor committed generation T+1 and published terminal X.  This
-	 * permits only a fresh driver iteration; the terminal ref is not returned
-	 * by this predicate. */
-	UT_ASSERT(cluster_gcs_resource_x_target_pending_terminal_resample_exact(
-		&pending, &live, RESOURCE_X_APPLY_APPLIED, &round));
-
-	/* Equal generation, a skipped generation, or a changed token cannot be
-	 * the one grant commit represented by the pending snapshot. */
-	live.generation = pending.generation;
-	UT_ASSERT(!cluster_gcs_resource_x_target_pending_terminal_resample_exact(
-		&pending, &live, RESOURCE_X_APPLY_APPLIED, &round));
-	live.generation = pending.generation + 2;
-	round.buffer_ownership_generation = live.generation;
-	UT_ASSERT(!cluster_gcs_resource_x_target_pending_terminal_resample_exact(
-		&pending, &live, RESOURCE_X_APPLY_APPLIED, &round));
-	live.generation = pending.generation + 1;
-	round.buffer_ownership_generation = live.generation;
-	live.reservation_token++;
-	UT_ASSERT(!cluster_gcs_resource_x_target_pending_terminal_resample_exact(
-		&pending, &live, RESOURCE_X_APPLY_APPLIED, &round));
-	live.reservation_token = pending.reservation_token;
-
-	/* Overflow and every non-terminal/non-exact round remain fail closed. */
-	pending.generation = UINT64_MAX;
-	live.generation = 1;
-	round.buffer_ownership_generation = live.generation;
-	UT_ASSERT(!cluster_gcs_resource_x_target_pending_terminal_resample_exact(
-		&pending, &live, RESOURCE_X_APPLY_APPLIED, &round));
-	pending.generation = 0;
-	round.terminal = 0;
-	UT_ASSERT(!cluster_gcs_resource_x_target_pending_terminal_resample_exact(
-		&pending, &live, RESOURCE_X_APPLY_APPLIED, &round));
-	round.terminal = 1;
-	UT_ASSERT(!cluster_gcs_resource_x_target_pending_terminal_resample_exact(
-		&pending, &live, RESOURCE_X_APPLY_STALE, &round));
-
-	/* Production must close this race before the generic clean-N candidate
-	 * rejects the stale pending preimage as INVALID. */
+	/* Production must close the pending-install race before the generic clean-N
+	 * candidate rejects the stale pending preimage as INVALID. */
 	source = read_gcs_block_source();
 	driver
 		= source != NULL ? strstr(source, "\ngcs_block_resource_x_target_acquire_internal(") : NULL;
@@ -5675,75 +5627,6 @@ UT_TEST(test_resource_x_target_resamples_exact_pending_install_after_terminal_pu
 	free(source);
 }
 
-UT_TEST(test_resource_x_pending_terminal_resample_diagnostic_names_exact_mismatch)
-{
-	ClusterPcmOwnSnapshot pending;
-	ClusterPcmOwnSnapshot live;
-	ResourceXBootstrapRoundFailureSnapshot round;
-	uint64 mismatch;
-
-	memset(&pending, 0, sizeof(pending));
-	memset(&live, 0, sizeof(live));
-	memset(&round, 0, sizeof(round));
-	pending.tag.spcOid = 1663;
-	pending.tag.dbOid = 5;
-	pending.tag.relNumber = 16384;
-	pending.tag.forkNum = MAIN_FORKNUM;
-	pending.tag.blockNum = 223;
-	pending.pcm_state = (uint8)PCM_STATE_N;
-	pending.generation = 14;
-	pending.reservation_token = 8;
-	pending.flags = PCM_OWN_FLAG_GRANT_PENDING;
-	live = pending;
-	live.pcm_state = (uint8)PCM_STATE_X;
-	live.generation = 15;
-	live.flags = 0;
-	round.ref.assertion.resource = pending.tag;
-	round.ref.assertion.requester_node = 3;
-	round.ref.formation = 2;
-	round.ref.acquisition_generation = 89;
-	round.base_authority_generation = 2;
-	round.authority_generation = 4;
-	round.buffer_ownership_generation = 15;
-	round.r4_record_generation = 6;
-	round.master_session_incarnation = 841757195326937;
-	round.absolute_deadline_us = 991101455494;
-	round.retired_acquisition_generation = 89;
-	round.terminal = 1;
-
-	mismatch = cluster_gcs_resource_x_pending_terminal_resample_mismatch(
-		&pending, &live, RESOURCE_X_APPLY_APPLIED, &round);
-	UT_ASSERT_EQ(mismatch, RESOURCE_X_PENDING_TERMINAL_MISMATCH_NONE);
-
-	round.buffer_ownership_generation++;
-	mismatch = cluster_gcs_resource_x_pending_terminal_resample_mismatch(
-		&pending, &live, RESOURCE_X_APPLY_APPLIED, &round);
-	UT_ASSERT_EQ(mismatch, RESOURCE_X_PENDING_TERMINAL_MISMATCH_ROUND_BUFFER_GENERATION);
-	round.buffer_ownership_generation--;
-
-	round.retired_acquisition_generation++;
-	mismatch = cluster_gcs_resource_x_pending_terminal_resample_mismatch(
-		&pending, &live, RESOURCE_X_APPLY_APPLIED, &round);
-	UT_ASSERT_EQ(mismatch, RESOURCE_X_PENDING_TERMINAL_MISMATCH_ROUND_RETIRED);
-	round.retired_acquisition_generation--;
-
-	round.ref.formation = 0;
-	mismatch = cluster_gcs_resource_x_pending_terminal_resample_mismatch(
-		&pending, &live, RESOURCE_X_APPLY_APPLIED, &round);
-	UT_ASSERT_EQ(mismatch, RESOURCE_X_PENDING_TERMINAL_MISMATCH_ROUND_FORMATION);
-	round.ref.formation = 2;
-
-	round.progress_flags = 1;
-	mismatch = cluster_gcs_resource_x_pending_terminal_resample_mismatch(
-		&pending, &live, RESOURCE_X_APPLY_APPLIED, &round);
-	UT_ASSERT_EQ(mismatch, RESOURCE_X_PENDING_TERMINAL_MISMATCH_ROUND_PROGRESS);
-	round.progress_flags = 0;
-
-	mismatch = cluster_gcs_resource_x_pending_terminal_resample_mismatch(
-		&pending, &live, RESOURCE_X_APPLY_STALE, &round);
-	UT_ASSERT_EQ(mismatch, RESOURCE_X_PENDING_TERMINAL_MISMATCH_ROUND_RESULT);
-}
-
 UT_TEST(test_resource_x_target_resamples_exact_pending_install_after_wait_wakeup)
 {
 	char *source = read_gcs_block_source();
@@ -5752,16 +5635,14 @@ UT_TEST(test_resource_x_target_resamples_exact_pending_install_after_wait_wakeup
 	const char *wait_stage;
 	const char *duplicate_guard;
 	const char *resample_stage;
-	const char *live_snapshot;
-	const char *round_snapshot;
 	const char *mismatch;
 	const char *legacy_retry;
 	const char *return_result;
 
-	/* The old generic round-wait diagnostic may still decompose a pending to
-	 * terminal race, but it can no longer authorize a retry. The receipt wait
-	 * lives earlier in the driver and returns to the same immutable continuation;
-	 * this block records the r115 mismatch mask and propagates its typed result. */
+	/* The receipt wait lives earlier in the driver and returns to the same
+	 * immutable continuation.  The obsolete round-wait pending-terminal
+	 * diagnostic was unreachable after n-assertion-candidate and has been
+	 * removed; round-wait failures propagate their typed wait_result directly. */
 	driver
 		= source != NULL ? strstr(source, "\ngcs_block_resource_x_target_acquire_internal(") : NULL;
 	wait_stage = driver != NULL ? strstr(driver, "diagnostic_stage = \"round-wait\"") : NULL;
@@ -5771,25 +5652,15 @@ UT_TEST(test_resource_x_target_resamples_exact_pending_install_after_wait_wakeup
 	duplicate_guard = wait_failure == NULL
 						  ? NULL
 						  : strstr(wait_failure, "&& wait_result != RESOURCE_X_APPLY_DUPLICATE)");
-	resample_stage = wait_failure != NULL
-						 ? strstr(wait_failure, "diagnostic_stage = \"wait-terminal-resample\"")
-						 : NULL;
-	live_snapshot = resample_stage != NULL
-						? strstr(resample_stage, "cluster_bufmgr_pcm_own_snapshot(")
-						: NULL;
-	round_snapshot
-		= live_snapshot != NULL
-			  ? strstr(live_snapshot,
-					   "cluster_pcm_lock_resource_x_bootstrap_round_failure_snapshot_exact(")
-			  : NULL;
-	mismatch
-		= round_snapshot != NULL
-			  ? strstr(round_snapshot, "cluster_gcs_resource_x_pending_terminal_resample_mismatch(")
-			  : NULL;
-	return_result = mismatch != NULL ? strstr(mismatch, "result = wait_result;") : NULL;
+	return_result = wait_failure != NULL ? strstr(wait_failure, "result = wait_result;") : NULL;
+	resample_stage
+		= driver != NULL ? strstr(driver, "diagnostic_stage = \"wait-terminal-resample\"") : NULL;
+	mismatch = driver != NULL
+				   ? strstr(driver, "cluster_gcs_resource_x_pending_terminal_resample_mismatch(")
+				   : NULL;
 	legacy_retry
-		= mismatch != NULL
-			  ? strstr(mismatch, "cluster_gcs_resource_x_target_pending_terminal_resample_exact(")
+		= driver != NULL
+			  ? strstr(driver, "cluster_gcs_resource_x_target_pending_terminal_resample_exact(")
 			  : NULL;
 	UT_ASSERT_NOT_NULL(driver);
 	UT_ASSERT_NOT_NULL(wait_stage);
@@ -5797,17 +5668,10 @@ UT_TEST(test_resource_x_target_resamples_exact_pending_install_after_wait_wakeup
 	UT_ASSERT_NOT_NULL(duplicate_guard);
 	if (wait_failure != NULL && duplicate_guard != NULL)
 		UT_ASSERT(duplicate_guard < strchr(wait_failure, '{'));
-	UT_ASSERT_NOT_NULL(resample_stage);
-	UT_ASSERT_NOT_NULL(live_snapshot);
-	UT_ASSERT_NOT_NULL(round_snapshot);
-	UT_ASSERT_NOT_NULL(mismatch);
 	UT_ASSERT_NOT_NULL(return_result);
-	if (resample_stage != NULL && live_snapshot != NULL && round_snapshot != NULL
-		&& mismatch != NULL && return_result != NULL) {
-		UT_ASSERT(resample_stage < live_snapshot && live_snapshot < round_snapshot
-				  && round_snapshot < mismatch && mismatch < return_result);
-		UT_ASSERT(legacy_retry == NULL || legacy_retry >= return_result);
-	}
+	UT_ASSERT(resample_stage == NULL);
+	UT_ASSERT(mismatch == NULL);
+	UT_ASSERT(legacy_retry == NULL);
 	free(source);
 }
 
@@ -6736,10 +6600,53 @@ UT_TEST(test_current_mx_updater_provenance_origin_plan_races)
 	free(source);
 }
 
+UT_TEST(test_resource_x_predecessor_wait_rechecks_gate_and_admission_after_wakeup)
+{
+	char *source = read_gcs_block_source();
+	const char *begin;
+	const char *end;
+	const char *wait_call;
+	const char *post_cfi;
+	const char *post_gate;
+	const char *post_adm;
+	const char *post_break;
+	const char *post_cont;
+
+	begin = source != NULL ? strstr(source, "diagnostic_stage = \"predecessor-settlement-wait\";")
+						   : NULL;
+	end = begin != NULL ? strstr(begin, "diagnostic_stage = \"dispatch-recheck\";") : NULL;
+	wait_call = begin != NULL ? strstr(begin, "cluster_pcm_lock_resource_x_predecessor_wait_exact(")
+							  : NULL;
+	post_cfi = wait_call != NULL ? strstr(wait_call, "CHECK_FOR_INTERRUPTS();") : NULL;
+	post_gate = post_cfi != NULL
+					? strstr(post_cfi, "gcs_block_resource_x_gate_session_recheck_result(")
+					: NULL;
+	post_adm = post_gate != NULL
+				   ? strstr(post_gate, "cluster_semantic_activation_recheck(&admission)")
+				   : NULL;
+	post_break = post_adm != NULL ? strstr(post_adm, "break;") : NULL;
+	post_cont = post_break != NULL ? strstr(post_break, "continue;") : NULL;
+
+	UT_ASSERT_NOT_NULL(begin);
+	UT_ASSERT_NOT_NULL(end);
+	UT_ASSERT_NOT_NULL(wait_call);
+	UT_ASSERT_NOT_NULL(post_cfi);
+	UT_ASSERT_NOT_NULL(post_gate);
+	UT_ASSERT_NOT_NULL(post_adm);
+	UT_ASSERT_NOT_NULL(post_break);
+	UT_ASSERT_NOT_NULL(post_cont);
+	if (end != NULL && wait_call != NULL && post_cfi != NULL && post_gate != NULL
+		&& post_adm != NULL && post_break != NULL && post_cont != NULL)
+		UT_ASSERT(wait_call < post_cfi && post_cfi < post_gate && post_gate < post_adm
+				  && post_adm < post_break && post_break < post_cont && post_cont < end);
+	free(source);
+}
+
 int
 main(void)
 {
-	UT_PLAN(126);
+	UT_PLAN(127);
+	UT_RUN(test_resource_x_predecessor_wait_rechecks_gate_and_admission_after_wakeup);
 	UT_RUN(test_gcs_block_msg_type_enum_values_no_collision);
 	UT_RUN(test_gcs_block_payload_sizes_locked);
 	UT_RUN(test_gcs_block_request_field_offsets);
@@ -6777,7 +6684,8 @@ main(void)
 	UT_RUN(test_local_master_read_image_retries_holder_busy_with_fresh_identity);
 	UT_RUN(test_local_master_read_image_stops_retrying_displaced_holder_exactly);
 	UT_RUN(test_local_master_read_image_pending_x_denial_rearms_at_outer_boundary);
-	UT_RUN(test_t400_positive_fixture_scopes_finish_flush_injection_to_exact_l2f_tag);
+	UT_RUN(test_t486_positive_fixture_scopes_finish_flush_injection_to_exact_l2f_tag);
+	UT_RUN(test_t400_pre2_fixture_excludes_finish_flush_injection);
 	UT_RUN(test_t406_isolated_fixture_owns_exact_target_finish_flush_failure);
 	UT_RUN(test_local_master_read_image_refusal_evidence_is_attempt_exact);
 	UT_RUN(test_remote_downgrade_prepares_exact_image_before_notify_and_reply);
@@ -6849,7 +6757,6 @@ main(void)
 	UT_RUN(test_resource_x_target_rebinds_exact_same_round_install_after_snapshot_drift);
 	UT_RUN(test_resource_x_target_resamples_only_exact_terminal_install);
 	UT_RUN(test_resource_x_target_resamples_exact_pending_install_after_terminal_publish);
-	UT_RUN(test_resource_x_pending_terminal_resample_diagnostic_names_exact_mismatch);
 	UT_RUN(test_resource_x_target_resamples_exact_pending_install_after_wait_wakeup);
 	UT_RUN(test_resource_x_target_retains_one_install_receipt_until_terminal_gate);
 	UT_RUN(test_resource_x_target_preuse_successor_discards_only_local_receipt);

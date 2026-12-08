@@ -191,6 +191,91 @@ cluster_ko_cleaner_leave_v3(RelFileLocator locator pg_attribute_unused(),
 	read_scope_left++;
 }
 
+static bool (*drop_retired_identity_hook)(RelFileLocator locator, const uint8 incarnation[16],
+										  bool *space_tombstoned_out);
+static bool (*drop_mark_tombstoned_hook)(RelFileLocator locator, const uint8 incarnation[16]);
+static ClusterSpaceDropDiskState (*drop_probe_disk_hook)(RelFileLocator locator,
+														 const uint8 expected_incarnation[16]);
+static ClusterSemanticAdmissionResult (*r4_admission_enter_hook)(
+	ClusterSemanticAdmissionToken *token);
+static bool (*r4_admission_recheck_hook)(const ClusterSemanticAdmissionToken *token);
+static void (*r4_admission_leave_hook)(ClusterSemanticAdmissionToken *token);
+static bool (*read_driver_terminal_hook)(const ClusterCtrcTxnKeyV1 *key,
+										 ClusterCtrcTerminalStatus *status_out,
+										 SCN *commit_scn_out);
+static bool capture_log_enabled;
+static int last_errstart_level;
+static unsigned captured_drop_retire_logs;
+static unsigned captured_drop_invalid_logs;
+static char captured_last_errdetail[512];
+
+#ifndef TEST_CTRC_CUSTOM_R4_ADMISSION
+ClusterSemanticAdmissionResult
+cluster_semantic_activation_enter_r4_terminal_census(ClusterSemanticAdmissionToken *token)
+{
+	UT_ASSERT_EQ(held_count, 0);
+	if (r4_admission_enter_hook != NULL)
+		return r4_admission_enter_hook(token);
+	if (token != NULL) {
+		MemSet(token, 0, sizeof(*token));
+		token->entered = true;
+	}
+	return CLUSTER_SEMANTIC_ADMISSION_OK;
+}
+
+bool
+cluster_semantic_activation_recheck_r4_terminal_census(const ClusterSemanticAdmissionToken *token)
+{
+	UT_ASSERT_EQ(held_count, 0);
+	if (r4_admission_recheck_hook != NULL)
+		return r4_admission_recheck_hook(token);
+	return token != NULL && token->entered;
+}
+
+void
+cluster_semantic_activation_leave(ClusterSemanticAdmissionToken *token)
+{
+	UT_ASSERT_EQ(held_count, 0);
+	if (r4_admission_leave_hook != NULL) {
+		r4_admission_leave_hook(token);
+		return;
+	}
+	if (token != NULL)
+		token->entered = false;
+}
+#endif
+
+bool
+cluster_ko_directory_drop_retired_identity_v4(RelFileLocator locator, const uint8 incarnation[16],
+											  bool *space_tombstoned_out)
+{
+	UT_ASSERT_EQ(held_count, 0);
+	if (space_tombstoned_out != NULL)
+		*space_tombstoned_out = false;
+	if (drop_retired_identity_hook != NULL)
+		return drop_retired_identity_hook(locator, incarnation, space_tombstoned_out);
+	return false;
+}
+
+bool
+cluster_ko_directory_drop_mark_space_tombstoned_v4(RelFileLocator locator,
+												   const uint8 incarnation[16])
+{
+	UT_ASSERT_EQ(held_count, 0);
+	if (drop_mark_tombstoned_hook != NULL)
+		return drop_mark_tombstoned_hook(locator, incarnation);
+	return false;
+}
+
+ClusterSpaceDropDiskState
+cluster_space_drop_probe_disk_state_v4(RelFileLocator locator, const uint8 expected_incarnation[16])
+{
+	UT_ASSERT_EQ(held_count, 0);
+	if (drop_probe_disk_hook != NULL)
+		return drop_probe_disk_hook(locator, expected_incarnation);
+	return CLUSTER_SPACE_DROP_DISK_INVALID;
+}
+
 bool
 cluster_normal_stop_service_new_work(bool modifies_data)
 {
@@ -419,8 +504,11 @@ cluster_undo_cleaner_wakeup(void)
 }
 
 bool
-errstart(int level pg_attribute_unused(), const char *domain pg_attribute_unused())
+errstart(int level, const char *domain pg_attribute_unused())
 {
+	last_errstart_level = level;
+	if (capture_log_enabled && level == LOG)
+		return true;
 	return false;
 }
 
@@ -448,10 +536,29 @@ errmsg_internal(const char *fmt pg_attribute_unused(), ...)
 	return 0;
 }
 
+int
+errdetail(const char *fmt, ...)
+{
+	va_list ap;
+
+	if (!capture_log_enabled || fmt == NULL)
+		return 0;
+	va_start(ap, fmt);
+	vsnprintf(captured_last_errdetail, sizeof(captured_last_errdetail), fmt, ap);
+	va_end(ap);
+	if (strstr(captured_last_errdetail, "PGRAC_FAMILY=CTRC_DROP_RETIRE_INVALID") != NULL)
+		captured_drop_invalid_logs++;
+	else if (strstr(captured_last_errdetail, "PGRAC_FAMILY=CTRC_DROP_RETIRE ") != NULL)
+		captured_drop_retire_logs++;
+	return 0;
+}
+
 void
 errfinish(const char *file pg_attribute_unused(), int line pg_attribute_unused(),
 		  const char *func pg_attribute_unused())
 {
+	if (capture_log_enabled && last_errstart_level == LOG)
+		return;
 	abort();
 }
 
@@ -488,6 +595,17 @@ reset_fixture(void)
 	barrier_hook = NULL;
 	pool_upgrade_hook = NULL;
 	wakeup_hook = NULL;
+	drop_retired_identity_hook = NULL;
+	drop_mark_tombstoned_hook = NULL;
+	drop_probe_disk_hook = NULL;
+	r4_admission_enter_hook = NULL;
+	r4_admission_recheck_hook = NULL;
+	r4_admission_leave_hook = NULL;
+	read_driver_terminal_hook = NULL;
+	capture_log_enabled = false;
+	captured_drop_retire_logs = 0;
+	captured_drop_invalid_logs = 0;
+	captured_last_errdetail[0] = '\0';
 	paused_actor_count = 0;
 	InterruptPending = 0;
 	MyAuxProcType = NotAnAuxProcess;
@@ -1270,10 +1388,27 @@ read_driver_physical(const ClusterCtrcParticipantEntry *participant pg_attribute
 	return read_driver_mode == 1;
 }
 
+static bool
+read_driver_terminal_sample(const ClusterCtrcTxnKeyV1 *key, ClusterCtrcTerminalStatus *status_out,
+							SCN *commit_scn_out)
+{
+	if (read_driver_terminal_hook != NULL)
+		return read_driver_terminal_hook(key, status_out, commit_scn_out);
+	if (status_out != NULL)
+		*status_out = CTRC_TERMINAL_COMMITTED;
+	if (commit_scn_out != NULL)
+		*commit_scn_out = UINT64_C(500);
+	return true;
+}
+
+#define ctrc_cleaner_try_discharge_dropped_receipt read_driver_try_drop
+#define ctrc_cleaner_terminal_sample_exact read_driver_terminal_sample
 #define ctrc_cleaner_clean_next_receipt read_driver_next
 #define ctrc_cleaner_clean_itl_receipt read_driver_physical
 #define ctrc_cleaner_clean_current_mx_receipt read_driver_physical
 #include "test_cluster_ctrc_read_scope.inc"
+#undef ctrc_cleaner_try_discharge_dropped_receipt
+#undef ctrc_cleaner_terminal_sample_exact
 #undef ctrc_cleaner_clean_next_receipt
 #undef ctrc_cleaner_clean_itl_receipt
 #undef ctrc_cleaner_clean_current_mx_receipt
@@ -2916,6 +3051,216 @@ UT_TEST(test_normal_stop_close_validation_and_local_caller_are_not_service_admis
 	UT_ASSERT_EQ(held_count, 0);
 }
 
+UT_TEST(test_same_participant_distinct_origins_same_slot_coexist_without_blocked)
+{
+	ClusterCtrcTxnKeyV1 key_local = { 0 };
+	ClusterCtrcTxnKeyV1 key_peer = { 0 };
+	ClusterCtrcParticipantIdentity participant_id = { 0 };
+	ClusterCtrcPublicationIdV1 pub_local = { 0 };
+	ClusterCtrcPublicationIdV1 pub_peer = { 0 };
+	ClusterCtrcTargetV1 target_local = { 0 };
+	ClusterCtrcTargetV1 target_peer = { 0 };
+	ClusterCtrcTargetV1 apply_local = { 0 };
+	ClusterCtrcTargetV1 apply_peer = { 0 };
+	ClusterCtrcReceiptHandle handle_local = { 0 };
+	ClusterCtrcReceiptHandle handle_peer = { 0 };
+	ClusterCtrcApplyToken tok_local = { 0 };
+	ClusterCtrcApplyToken tok_peer = { 0 };
+	ClusterCtrcLocalReleaseAckV1 ack_local = { 0 };
+	ClusterCtrcLocalReleaseAckV1 ack_peer = { 0 };
+	ClusterCtrcParticipantEntry snap_local = { 0 };
+	ClusterCtrcParticipantEntry snap_peer = { 0 };
+	ClusterCtrcReceipt rec_local = { 0 };
+	ClusterCtrcReceipt rec_peer = { 0 };
+	ClusterCtrcDurability durability = { 0 };
+	uint64 pi_local = UINT64_MAX;
+	uint64 pi_peer = UINT64_MAX;
+	uint64 pi_invalid = UINT64_MAX;
+	uint16 reason = 0;
+
+	reset_fixture();
+	cluster_node_id = 3;
+
+	/* Two distinct origins sharing identical (segment_ordinal=0, slot_offset=0):
+	 * origin 3 (owner_instance=4, seg=769) and origin 2 (owner_instance=3, seg=513). */
+	key_local.format_version = CLUSTER_CTRC_FORMAT_VERSION;
+	key_local.origin_node_id = 3;
+	key_local.owner_instance = 4;
+	key_local.segment_id = 3 * CLUSTER_UNDO_SEGS_PER_INSTANCE + 1;
+	key_local.segment_generation = 1;
+	key_local.slot_offset = 0;
+	key_local.slot_wrap = 1;
+	key_local.xid = 4195283;
+	key_local.cluster_epoch = test_cluster_epoch;
+	key_local.system_identifier = 42;
+	key_local.origin_boot_incarnation = 1104;
+	key_local.formation_epoch = 23;
+	key_local.admission_record_generation = 29;
+	key_local.root_descriptor_incarnation = 43;
+	key_local.root_id = 37;
+	key_local.root_generation = 43;
+
+	key_peer = key_local;
+	key_peer.origin_node_id = 2;
+	key_peer.owner_instance = 3;
+	key_peer.segment_id = 2 * CLUSTER_UNDO_SEGS_PER_INSTANCE + 1;
+	key_peer.xid = 4195122;
+	key_peer.origin_boot_incarnation = 1103;
+
+	/* Same participant node (3) maps distinct origins to distinct slots,
+	 * while out-of-range participant_node_id (4) is still rejected. */
+	UT_ASSERT(ctrc_participant_index(&key_local, 3, &pi_local));
+	UT_ASSERT(ctrc_participant_index(&key_peer, 3, &pi_peer));
+	UT_ASSERT_NE(pi_local, pi_peer);
+	UT_ASSERT_EQ(pi_local, UINT64_C(3));
+	UT_ASSERT_EQ(pi_peer, UINT64_C(2));
+	UT_ASSERT(!ctrc_participant_index(&key_local, 4, &pi_invalid));
+
+	participant_id.node_id = 3;
+	participant_id.boot_incarnation = 1104;
+	participant_id.capability_record_generation = test_capability_generation;
+	participant_id.formation_epoch = 23;
+	participant_id.admission_record_generation = 29;
+
+	pub_local.requester_node_id = 3;
+	pub_local.requester_boot_incarnation = participant_id.boot_incarnation;
+	pub_local.capability_record_generation = participant_id.capability_record_generation;
+	pub_local.requester_backend_id = 11;
+	pub_local.wire_request_id = 201;
+	pub_local.operation_id = 501;
+	pub_local.attempt_generation = 1;
+	pub_local.member_ordinal = UINT16_MAX;
+	pub_local.reference_kind = CTRC_REF_HEAP_ITL_UBA;
+	pub_local.target_kind = CTRC_TARGET_PAGE_PENDING_ITL_SLOT;
+	pub_local.grant_generation = 1;
+
+	target_local.kind = CTRC_TARGET_PAGE_PENDING_ITL_SLOT;
+	target_local.spc_oid = 1663;
+	target_local.db_oid = 5;
+	target_local.rel_number = 9001;
+	target_local.block_number = 44;
+	target_local.predecessor_page_lsn_origin_node_id = CLUSTER_CTRC_PAGE_LSN_ORIGIN_INVALID;
+	target_local.publication_own_generation = 17;
+	target_local.publication_acquisition_epoch = 19;
+	target_local.relation_persistence = 'p';
+	target_local.needs_wal = true;
+	target_local.page_operation_kind = 1;
+
+	apply_local = target_local;
+	apply_local.kind = CTRC_TARGET_EXACT_ITL_SLOT;
+	apply_local.itl_xid = key_local.xid;
+	apply_local.itl_class = 1;
+	apply_local.itl_slot_wrap = 1;
+	apply_local.uba[0] = 1;
+	apply_local.planned_predecessor_sha256[0] = 1;
+	apply_local.planned_successor_sha256[0] = 2;
+
+	pub_peer = pub_local;
+	pub_peer.wire_request_id = 202;
+	pub_peer.operation_id = 502;
+	pub_peer.reference_kind = CTRC_REF_RECOMPOSED_SURVIVOR;
+	pub_peer.target_kind = CTRC_TARGET_PAGE_PENDING_OFFNUM;
+	pub_peer.descriptor_hash = UINT64_C(0x123456789abcdef0);
+	pub_peer.member_ordinal = 0;
+	pub_peer.member_role = 1;
+	pub_peer.grant_generation = 2;
+
+	target_peer = target_local;
+	target_peer.kind = CTRC_TARGET_PAGE_PENDING_OFFNUM;
+	target_peer.block_number = 45;
+	target_peer.page_operation_kind = 0;
+	target_peer.intended_descriptor_hash = pub_peer.descriptor_hash;
+
+	apply_peer = target_peer;
+	apply_peer.kind = CTRC_TARGET_EXACT_TID;
+	apply_peer.offset_number = 1;
+	apply_peer.itemid_flags = 1;
+	apply_peer.itemid_offset = 100;
+	apply_peer.itemid_length = 32;
+	apply_peer.tuple_header_sha256[0] = 1;
+	apply_peer.mx_origin_node_id = 3;
+	apply_peer.multixact_id = 9001;
+	apply_peer.mx_cluster_epoch = (uint32)test_cluster_epoch;
+	apply_peer.descriptor_hash = pub_peer.descriptor_hash;
+	apply_peer.intended_descriptor_hash = 0;
+
+	/* Open and PREPARE origin 3 first, then close it into CLOSED_DRAINING
+	 * (simulating a horizon-pinned local transaction on node 3). */
+	UT_ASSERT_EQ(cluster_ctrc_receipt_prepare_shared(&key_local, &participant_id, 1, &pub_local,
+													 &target_local, &handle_local),
+				 CLUSTER_CTRC_PREPARE_READY);
+	UT_ASSERT(handle_local.valid);
+	UT_ASSERT_EQ(handle_local.participant_index, pi_local);
+	UT_ASSERT_EQ(cluster_ctrc_receipt_apply_shared(&handle_local, &apply_local, &tok_local),
+				 CLUSTER_CTRC_APPLY_APPLIED);
+	UT_ASSERT_EQ(cluster_ctrc_participant_request_shared(&key_local, &participant_id, 1, 1,
+														 CTRC_SEAL_CLOSE_AND_CLEAN, &reason,
+														 &ack_local),
+				 CTRC_SEAL_REPLY_PENDING_DRAIN);
+	UT_ASSERT_EQ(ctrc_participant_entries()[pi_local].state, CTRC_PARTICIPANT_CLOSED_DRAINING);
+
+	/* Now open and PREPARE origin 2 at the same (segment_ordinal=0, slot_offset=0):
+	 * must succeed and MUST NOT poison origin 3's participant entry to BLOCKED. */
+	UT_ASSERT_EQ(cluster_ctrc_receipt_prepare_shared(&key_peer, &participant_id, 2, &pub_peer,
+													 &target_peer, &handle_peer),
+				 CLUSTER_CTRC_PREPARE_READY);
+	UT_ASSERT(handle_peer.valid);
+	UT_ASSERT_EQ(handle_peer.participant_index, pi_peer);
+	UT_ASSERT_EQ(ctrc_participant_entries()[pi_local].state, CTRC_PARTICIPANT_CLOSED_DRAINING);
+	UT_ASSERT_EQ(ctrc_participant_entries()[pi_peer].state, CTRC_PARTICIPANT_OPEN);
+
+	/* Apply and drain both participants independently without cross-origin interference. */
+	UT_ASSERT_EQ(cluster_ctrc_receipt_apply_shared(&handle_peer, &apply_peer, &tok_peer),
+				 CLUSTER_CTRC_APPLY_APPLIED);
+	UT_ASSERT_EQ(cluster_ctrc_participant_request_shared(&key_peer, &participant_id, 2, 1,
+														 CTRC_SEAL_CLOSE_AND_CLEAN, &reason,
+														 &ack_peer),
+				 CTRC_SEAL_REPLY_PENDING_DRAIN);
+	UT_ASSERT_EQ(ctrc_participant_entries()[pi_local].state, CTRC_PARTICIPANT_CLOSED_DRAINING);
+	UT_ASSERT_EQ(ctrc_participant_entries()[pi_peer].state, CTRC_PARTICIPANT_CLOSED_DRAINING);
+
+	durability.highest_local_lsn = durability.local_flush_lsn = 100;
+	UT_ASSERT_EQ(
+		cluster_ctrc_receipt_discharge_itl(&ctrc_participant_entries()[pi_local],
+										   &ctrc_receipt_entries()[handle_local.receipt_index],
+										   CTRC_ITL_TERMINAL_INDEPENDENT, &durability),
+		CLUSTER_CTRC_DISCHARGE_CLEANED);
+	UT_ASSERT_EQ(cluster_ctrc_receipt_discharge_current_mx(
+					 &ctrc_participant_entries()[pi_peer],
+					 &ctrc_receipt_entries()[handle_peer.receipt_index], &apply_peer,
+					 CTRC_CLEANED_ABSENT, &durability),
+				 CLUSTER_CTRC_DISCHARGE_CLEANED);
+	UT_ASSERT_EQ(ctrc_participant_entries()[pi_local].applied_count, 0);
+	UT_ASSERT_EQ(ctrc_participant_entries()[pi_peer].applied_count, 0);
+	UT_ASSERT_EQ(cluster_ctrc_participant_close(&ctrc_participant_entries()[pi_local],
+												&participant_id, 1, 1),
+				 CLUSTER_CTRC_CLOSE_ACK_READY);
+	UT_ASSERT_EQ(
+		cluster_ctrc_participant_close(&ctrc_participant_entries()[pi_peer], &participant_id, 2, 1),
+		CLUSTER_CTRC_CLOSE_ACK_READY);
+	UT_ASSERT_EQ(ctrc_participant_entries()[pi_local].state, CTRC_PARTICIPANT_ACK_READY);
+	UT_ASSERT_EQ(ctrc_participant_entries()[pi_peer].state, CTRC_PARTICIPANT_ACK_READY);
+
+	snap_local = ctrc_participant_entries()[pi_local];
+	rec_local = ctrc_receipt_entries()[handle_local.receipt_index];
+	UT_ASSERT_EQ(cluster_ctrc_participant_ack_from_snapshot(&snap_local, &rec_local, 1, &durability,
+															&ack_local),
+				 CLUSTER_CTRC_ACK_RELEASED);
+	UT_ASSERT(ctrc_participant_freeze_ack_exact(pi_local, &snap_local, &rec_local, 1, &ack_local));
+
+	snap_peer = ctrc_participant_entries()[pi_peer];
+	rec_peer = ctrc_receipt_entries()[handle_peer.receipt_index];
+	UT_ASSERT_EQ(cluster_ctrc_participant_ack_from_snapshot(&snap_peer, &rec_peer, 1, &durability,
+															&ack_peer),
+				 CLUSTER_CTRC_ACK_RELEASED);
+	UT_ASSERT(ctrc_participant_freeze_ack_exact(pi_peer, &snap_peer, &rec_peer, 1, &ack_peer));
+
+	UT_ASSERT_EQ(ctrc_participant_entries()[pi_local].state, CTRC_PARTICIPANT_ACK_FROZEN);
+	UT_ASSERT_EQ(ctrc_participant_entries()[pi_peer].state, CTRC_PARTICIPANT_ACK_FROZEN);
+	UT_ASSERT_EQ(held_count, 0);
+	cluster_node_id = 0;
+}
+
 int
 main(void)
 {
@@ -2923,7 +3268,7 @@ main(void)
 
 	if (!cluster_ctrc_capacity_compute(NBuffers, MaxBackends, 4, &capacity))
 		abort();
-	UT_PLAN(63);
+	UT_PLAN(64);
 	printf("# CTRC header_bytes=%zu total_bytes=%zu\n", sizeof(ClusterCtrcSharedHeader),
 		   capacity.total_bytes);
 	UT_RUN(test_new_seals_do_not_starve_old_pending);
@@ -2989,6 +3334,7 @@ main(void)
 	UT_RUN(test_object_fence_refuses_new_receipt_without_publishing_participant);
 	UT_RUN(test_object_fence_retains_exact_duplicate_and_original_cancel);
 	UT_RUN(test_object_receipt_gate_does_not_change_private_or_other_tier);
+	UT_RUN(test_same_participant_distinct_origins_same_slot_coexist_without_blocked);
 	free(CtrcShared);
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;

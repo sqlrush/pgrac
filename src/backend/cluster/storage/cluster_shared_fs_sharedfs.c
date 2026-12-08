@@ -695,6 +695,115 @@ done:
 	return durable;
 }
 
+static bool
+sharedfs_drop_probe_pread_exact(int fd, char *buf, Size len)
+{
+	Size done = 0;
+
+	while (done < len) {
+		ssize_t rc = pread(fd, buf + done, len - done, (off_t)done);
+
+		if (rc < 0) {
+			if (errno == EINTR)
+				continue;
+			return false;
+		}
+		if (rc == 0)
+			return false;
+		done += (Size)rc;
+	}
+	return true;
+}
+
+bool
+cluster_shared_fs_sharedfs_read_drop_probe(RelFileLocator locator, char *space_block0_out,
+										   bool *space_present_out, bool *main_empty_regular_out)
+{
+	char *main_rel = NULL;
+	char *space_rel = NULL;
+	char parent[MAXPGPATH];
+	const char *main_name;
+	const char *space_name;
+	const char *slash;
+	int dir_fd = -1;
+	int space_fd = -1;
+	int main_fd = -1;
+	struct stat st;
+	int n;
+	bool ok = false;
+
+	if (space_present_out != NULL)
+		*space_present_out = false;
+	if (main_empty_regular_out != NULL)
+		*main_empty_regular_out = false;
+	if (space_block0_out == NULL || space_present_out == NULL || main_empty_regular_out == NULL
+		|| cluster_shared_data_dir == NULL || cluster_shared_data_dir[0] == '\0'
+		|| locator.spcOid == 0 || locator.relNumber == 0)
+		return false;
+
+	main_rel = relpathperm(locator, MAIN_FORKNUM);
+	space_rel = relpathperm(locator, SPACE_FORKNUM);
+	if (main_rel == NULL || space_rel == NULL)
+		goto done;
+	slash = strrchr(main_rel, '/');
+	if (slash == NULL || slash == main_rel)
+		goto done;
+	main_name = slash + 1;
+	space_name = strrchr(space_rel, '/');
+	if (space_name == NULL || space_name[1] == '\0')
+		goto done;
+	space_name++;
+	n = snprintf(parent, sizeof(parent), "%s/%.*s", cluster_shared_data_dir,
+				 (int)(slash - main_rel), main_rel);
+	if (n < 0 || (size_t)n >= sizeof(parent))
+		goto done;
+
+	dir_fd = open(parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | PG_BINARY);
+	if (dir_fd < 0)
+		goto done;
+
+	/* Step 1: inspect SPACE_FORKNUM read-only first. */
+	space_fd = openat(dir_fd, space_name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | PG_BINARY);
+	if (space_fd >= 0) {
+		if (fstat(space_fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == (off_t)(2 * BLCKSZ)
+			&& sharedfs_drop_probe_pread_exact(space_fd, space_block0_out, BLCKSZ)) {
+			*space_present_out = true;
+			ok = true;
+		}
+		goto done;
+	}
+	if (errno != ENOENT)
+		goto done;
+
+	/* Step 2: strictly after confirming SPACE == ENOENT, verify MAIN exists as
+	 * a regular 0-byte placeholder and reconfirm SPACE is still ENOENT. */
+	main_fd = openat(dir_fd, main_name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | PG_BINARY);
+	if (main_fd < 0)
+		goto done;
+	if (fstat(main_fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 0) {
+		struct stat sp_st;
+
+		if (fstatat(dir_fd, space_name, &sp_st, AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT) {
+			*space_present_out = false;
+			*main_empty_regular_out = true;
+			ok = true;
+		}
+	}
+
+done:
+	if (main_fd >= 0)
+		(void)close(main_fd);
+	if (space_fd >= 0)
+		(void)close(space_fd);
+	if (dir_fd >= 0)
+		(void)close(dir_fd);
+	if (space_rel != NULL)
+		pfree(space_rel);
+	if (main_rel != NULL)
+		pfree(main_rel);
+	return ok;
+}
+
 /* Original checkpointer work owns these raw descriptors across ERROR cleanup.
  * No pointer into a transaction/checkpointer scratch context is retained. */
 typedef struct SharedFsDropWorkFork {

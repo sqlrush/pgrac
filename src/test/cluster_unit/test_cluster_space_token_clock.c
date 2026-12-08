@@ -1,24 +1,5 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_space_token_clock.c
- *	  Test clocks and tokens during space allocation.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_space_token_clock.c
- *
- * NOTES
- *	  Link the real SPACE owner, WAL codec, page allocator and Lamport
- *	  clock. Use the existing SPACE fixture for HW, buffer IO, and WAL
- *	  flush capture.
- *
- *-------------------------------------------------------------------------
- */
+/* Link the real SPACE owner, WAL codec, page allocator and Lamport clock.
+ * Use the existing SPACE fixture for HW, buffer IO, and WAL flush capture. */
 int space_fixture_main(void);
 #define main space_fixture_main
 #define TEST_SPACE_REAL_PAGE_CLOCK

@@ -9,3 +9,5 @@ t/326_cluster_5_18_survivor_apply.pl                    PRE3            CR17
 t/363_cluster_2_29a_marker_async_liveness.pl            PRE3            CR17
 t/320_adg_physical_standby_smoke.pl                     ADG-outside-PRE2 CR17
 t/335_adg_two_thread_rfs_apply.pl                       ADG-outside-PRE2 CR17
+# crash-restart recycle horizon coverage deferred
+t/490_crash_restart_recycle_horizon_4node.pl            crash-recovery  deferred

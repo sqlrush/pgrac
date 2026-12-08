@@ -1,23 +1,5 @@
 #!/usr/bin/env perl
-#-------------------------------------------------------------------------
-#
-# 481_first_fill_hot_block_contention.pl
-#	  Test readers and a writer contending for the same first fills.
-#
-# Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
-# Portions Copyright (c) 1994, Regents of the University of California
-# Portions Copyright (c) 2026, pgrac contributors
-#
-# Author: SqlRush <sqlrush@gmail.com>
-#
-# IDENTIFICATION
-#	  src/test/cluster_tap/t/481_first_fill_hot_block_contention.pl
-#
-# NOTES
-#	  Eight real readers share three first fills, then release a waiting
-#	  writer.
-#
-#-------------------------------------------------------------------------
+# Eight real readers share three first fills, then release a waiting writer.
 use strict;
 use warnings;
 use FindBin;

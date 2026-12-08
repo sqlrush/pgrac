@@ -51,6 +51,7 @@
 #include "storage/buf_internals.h"
 #include "storage/bufmgr.h"
 #include "storage/bufpage.h"
+#include "storage/predicate.h"
 #include "storage/shmem.h"
 #include "storage/procarray.h"
 #include "utils/datum.h"
@@ -59,6 +60,10 @@
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
+
+bool ut_activation_errstart(int elevel, const char *domain);
+bool ut_activation_errstart_cold(int elevel, const char *domain);
+void ut_activation_errfinish(const char *filename, int lineno, const char *funcname);
 
 #define errstart ut_activation_errstart
 #define errstart_cold ut_activation_errstart_cold
@@ -183,6 +188,9 @@ BufferDescPadded *BufferDescriptors = ut_buffer_descriptors;
 TransactionId RecentXmin = FirstNormalTransactionId;
 int XactIsoLevel = XACT_READ_COMMITTED;
 bool cluster_enabled = true;
+#ifdef ENABLE_INJECTION
+bool cluster_test_force_visibility_cluster_path = false;
+#endif
 int cluster_node_id = 0;
 int cluster_ges_request_timeout_ms = 1000;
 
@@ -955,6 +963,11 @@ cluster_cr_satisfies_mvcc(HeapTuple htup pg_attribute_unused(),
 	return CLUSTER_CR_FAILCLOSED;
 }
 
+void cluster_heap_test_r4_conflict_out(bool visible, Relation relation, HeapTuple tuple,
+									   Buffer buffer, Snapshot snapshot);
+bool cluster_heap_test_r4_live_visibility(HeapTuple tuple, Snapshot snapshot, Buffer buffer);
+bool cluster_heap_test_r4_surely_dead(HeapTuple tuple, GlobalVisState *vistest);
+
 void
 cluster_heap_test_r4_conflict_out(bool visible pg_attribute_unused(),
 								  Relation relation pg_attribute_unused(),
@@ -1052,6 +1065,8 @@ cluster_xid_origin_slot(TransactionId xid)
 		UT_ASSERT(xid == 902 || xid == 903);
 		return ut_prune_self_origin_unknown ? -1 : 0;
 	}
+	if (ut_itl_census_active)
+		return -1;
 	UT_ASSERT_EQ(xid, UT_HOT_AUTH_UPDATER);
 	return UT_HOT_CURRENT_MX_ORIGIN;
 }

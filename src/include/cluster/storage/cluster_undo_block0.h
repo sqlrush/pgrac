@@ -196,6 +196,28 @@ extern ClusterUndoBlock0Result cluster_undo_block0_copy_readonly(
 	const ClusterUndoBlock0LogicalKey *logical, const ClusterUndoBlock0ResolvedRoot *read_root,
 	const ClusterUndoBlock0Generation *expected, const ClusterUndoBlock0AuthorityProof *proof,
 	char private_page[BLCKSZ]);
+/*
+ * Non-blocking online own-segment block0 copy for durable TT scans and cleaner
+ * inventory passes: takes content_lock conditionally in shared mode, copies
+ * from the resident frame when valid or reads from smgr under that shared
+ * lock, and validates the complete page header and TT slot table.
+ */
+extern ClusterUndoBlock0Result cluster_undo_block0_copy_for_own_scan(uint8 owner_instance,
+																	 uint32 segment_id,
+																	 ClusterUndoPathIntent intent,
+																	 char private_page[BLCKSZ]);
+/*
+ * PGRAC: blocking shared-lock variant of cluster_undo_block0_copy_for_own_scan
+ * for LMS undo block0 fetches and final-pass durable TT scan retries after
+ * non-blocking passes skipped contended segments.  Tries conditional shared
+ * acquire first and falls back to LWLockAcquire(LW_SHARED) so transient writer
+ * contention never fails a healthy business query; corrupt, absent, or
+ * unpublished headers still return their exact failure status.
+ */
+extern ClusterUndoBlock0Result
+cluster_undo_block0_copy_for_own_scan_blocking(uint8 owner_instance, uint32 segment_id,
+											   ClusterUndoPathIntent intent,
+											   char private_page[BLCKSZ]);
 extern ClusterUndoBlock0Result cluster_undo_block0_sample_resident_generation(
 	const ClusterUndoBlock0LogicalKey *logical, const ClusterUndoBlock0ResolvedRoot *expected_root,
 	const ClusterUndoBlock0AuthorityProof *proof, ClusterUndoBlock0Generation *observed_generation);

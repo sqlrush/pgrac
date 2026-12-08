@@ -2574,6 +2574,481 @@ UT_TEST(test_space0_cached_writer_observes_new_dispatched_request)
 	UT_ASSERT(memcmp(&saved, round, sizeof(saved)) == 0);
 }
 
+typedef struct RxCachedReobsNative {
+	uint8 pcm_state;
+	uint8 buffer_type;
+	uint32 state;
+	uint64 generation;
+	uint64 reservation_token;
+	uint32 flags;
+	uint64 delivery_attempt;
+	uint64 writer_activation_token;
+	uint64 resource_x_activation_generation;
+	uint64 write_io_generation;
+} RxCachedReobsNative;
+
+static RxCachedReobsNative rx_cached_reobs_live;
+static uint64 rx_cached_reobs_expire_at;
+
+static void
+rx_cached_reobs_save_live(void)
+{
+	rx_cached_reobs_live.pcm_state = request_buf.pcm_state;
+	rx_cached_reobs_live.buffer_type = request_buf.buffer_type;
+	rx_cached_reobs_live.state = pg_atomic_read_u32(&request_buf.state);
+	rx_cached_reobs_live.generation = cluster_pcm_own_gen_get(0);
+	rx_cached_reobs_live.reservation_token = cluster_pcm_own_reservation_token_get(0);
+	rx_cached_reobs_live.flags = cluster_pcm_own_flags_get(0);
+	rx_cached_reobs_live.delivery_attempt = cluster_pcm_own_delivery_attempt_get(0);
+	rx_cached_reobs_live.writer_activation_token = cluster_pcm_own_writer_activation_token_get(0);
+	rx_cached_reobs_live.resource_x_activation_generation
+		= cluster_pcm_own_resource_x_activation_generation_get(0);
+	rx_cached_reobs_live.write_io_generation = pg_atomic_read_u64(&request_own.write_io_generation);
+}
+
+static void
+rx_cached_reobs_restore_live(void)
+{
+	request_buf.pcm_state = rx_cached_reobs_live.pcm_state;
+	request_buf.buffer_type = rx_cached_reobs_live.buffer_type;
+	pg_atomic_write_u32(&request_buf.state, rx_cached_reobs_live.state);
+	pg_atomic_write_u64(&request_own.generation, rx_cached_reobs_live.generation);
+	pg_atomic_write_u64(&request_own.reservation_token, rx_cached_reobs_live.reservation_token);
+	pg_atomic_write_u32(&request_own.flags, rx_cached_reobs_live.flags);
+	pg_atomic_write_u64(&request_own.delivery_attempt, rx_cached_reobs_live.delivery_attempt);
+	pg_atomic_write_u64(&request_own.writer_activation_token,
+						rx_cached_reobs_live.writer_activation_token);
+	pg_atomic_write_u64(&request_own.resource_x_activation_generation,
+						rx_cached_reobs_live.resource_x_activation_generation);
+	pg_atomic_write_u64(&request_own.write_io_generation, rx_cached_reobs_live.write_io_generation);
+}
+
+static void
+rx_cached_reobs_restore_live_and_expire(void)
+{
+	rx_cached_reobs_restore_live();
+	fake_pcm_clock_us = rx_cached_reobs_expire_at;
+}
+
+static void
+rx_cached_reobs_stage_old_x(uint64 old_gen, uint64 old_token)
+{
+	request_buf.pcm_state = PCM_STATE_X;
+	request_buf.buffer_type = BUF_TYPE_XCUR;
+	pg_atomic_write_u32(&request_buf.state,
+						(rx_cached_reobs_live.state & ~CLUSTER_PCM_OWN_SEMANTIC_BUF_STATE_MASK)
+							| BM_TAG_VALID | BM_VALID);
+	pg_atomic_write_u64(&request_own.generation, old_gen);
+	pg_atomic_write_u64(&request_own.reservation_token, old_token);
+	pg_atomic_write_u32(&request_own.flags, 0);
+	pg_atomic_write_u64(&request_own.delivery_attempt, 0);
+	pg_atomic_write_u64(&request_own.writer_activation_token, 0);
+	pg_atomic_write_u64(&request_own.resource_x_activation_generation, 0);
+	pg_atomic_write_u64(&request_own.write_io_generation, 0);
+}
+
+static void
+rx_cached_reobs_sync_domain(const ClusterPcmResourceXBootstrapRound *round)
+{
+	wc_r4 = round->r4_record_generation;
+	wc_master = round->current_master_node;
+	wc_session_id = round->master_session_incarnation;
+	wc_path = RESOURCE_X_WRITER_TARGET;
+	wc_unavailable = 0;
+	wc_legacy = 0;
+	wc_failures = 0;
+	wc_waits = 0;
+	cluster_enabled = cluster_shared_config = cluster_gcs_block_local_cache = true;
+	MemSet(cluster_bufmgr_pcm_x_writer_ledger, 0, sizeof(cluster_bufmgr_pcm_x_writer_ledger));
+}
+
+/* Cached-X fast path observes a strictly newer resident X round in
+ * PREPARED or completed TERMINAL_X_CACHED (NOTICE / SETTLED) and re-observes
+ * through the pinned writer driver instead of raising RECOVERY_BLOCKED/STALE. */
+UT_TEST(test_cached_x_reobserves_newer_resident_x_stages_and_completed_install)
+{
+	ClusterGcsFirstFill request;
+	ClusterPcmResourceXBootstrapRound *round;
+	ResourceXAssertion assertion;
+	ResourceXAcquisitionRef cached = { 0 };
+	ClusterWriterFailure cause = { 0 };
+	ResourceXIntentSlot done;
+	ClusterPcmXWriterLedgerEntry *writer;
+	uint64 old_x_gen, old_x_token, zero_deadline = 0, live_deadline;
+	bool retry = false, barrier = false;
+	ClusterCleanerLockAttempt cleaner = { .before_publication = true };
+
+	resident_start(&request, 2);
+	ordinary_profile = 4;
+	rf_enlarge_error = false;
+	old_x_gen = request_base.generation - 1;
+	old_x_token = request_base.reservation_token > 1 ? request_base.reservation_token - 1 : 1;
+
+	/* Drive a real resident N/PI -> X round to PREPARED (purpose != 0). */
+	RESIDENT_REQUIRE_EQ(cluster_gcs_block_acquire_begin(&request_buf, &request_base, request_token,
+														RESOURCE_X_ACQUIRE_RESIDENT, PCM_STATE_X,
+														&request),
+						RESOURCE_X_APPLY_APPLIED);
+	RESIDENT_REQUIRE_EQ(cluster_gcs_block_first_fill_wait(&request), RESOURCE_X_APPLY_APPLIED);
+	RESIDENT_REQUIRE_EQ(claim_get(), RESOURCE_X_APPLY_APPLIED);
+	RESIDENT_REQUIRE_EQ(cluster_bufmgr_pcm_own_acquire_stage_begin_exact(
+							&request_buf, &request_base, request_token, RESOURCE_X_ACQUIRE_RESIDENT,
+							&request_admission, &acquire_claim, &prepared_claim),
+						RESOURCE_X_APPLY_APPLIED);
+	round = &request_entry()->resource_x_bootstrap_round;
+	RX_REQUIRE(round->delivery_executor_purpose == RESOURCE_X_DELIVERY_ACQUIRE_PREPARED);
+	RX_REQUIRE(resource_x_assertion_init(&request_buf.tag, cluster_node_id, &assertion));
+	rx_cached_reobs_sync_domain(round);
+
+	/* Lower layer must return REOBSERVE for the older cached-X generation. */
+	memset(&cause, 0, sizeof(cause));
+	memset(&cached, 0, sizeof(cached));
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_cached_x_ref_exact(
+					 &assertion, round->current_master_node, round->resource_formation,
+					 round->master_session_incarnation, round->r4_record_generation, old_x_gen,
+					 &cached, &cause),
+				 RESOURCE_X_APPLY_REOBSERVE);
+	UT_ASSERT_EQ(cached.acquisition_generation, 0);
+
+	/* Upper cached-X path with first-entry *deadline == 0 must return REOBSERVE
+	 * (not fall into legacy target_acquire_internal_trace_impl). */
+	rx_cached_reobs_save_live();
+	rx_cached_reobs_stage_old_x(old_x_gen, old_x_token);
+	rx_after_cached_sample = rx_cached_reobs_restore_live;
+	zero_deadline = 0;
+	UT_ASSERT_EQ(gcs_block_resource_x_acquire_cached_x_ref_exact(&request_buf, &request_buf.tag,
+																 round->r4_record_generation,
+																 &zero_deadline, false, &cached),
+				 RESOURCE_X_APPLY_REOBSERVE);
+	UT_ASSERT(rx_after_cached_sample == NULL);
+	UT_ASSERT_EQ(wc_legacy, 0);
+	rx_cached_reobs_restore_live();
+
+	/* Complete the real resident X install to TERMINAL_X_CACHED + READ_NOTICE. */
+	RESIDENT_REQUIRE_EQ(rf_run(), RESOURCE_X_APPLY_APPLIED);
+	cluster_gcs_block_first_fill_end(&request);
+	UT_ASSERT_EQ(round->delivery_executor_purpose, RESOURCE_X_DELIVERY_ACQUIRE_READ_NOTICE);
+	UT_ASSERT_EQ(round->cached_ownership_generation, request_base.generation + 1);
+
+	/* Older X generation sampled before replacement must REOBSERVE at READ_NOTICE. */
+	memset(&cause, 0, sizeof(cause));
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_cached_x_ref_exact(
+					 &assertion, round->current_master_node, round->resource_formation,
+					 round->master_session_incarnation, round->r4_record_generation, old_x_gen,
+					 &cached, &cause),
+				 RESOURCE_X_APPLY_REOBSERVE);
+	UT_ASSERT_EQ(cached.acquisition_generation, 0);
+
+	/* End-to-end prepare_target with *deadline == 0 re-enters and exports the new X(G+2). */
+	rx_cached_reobs_sync_domain(round);
+	rx_cached_reobs_save_live();
+	rx_cached_reobs_stage_old_x(old_x_gen, old_x_token);
+	rx_after_cached_sample = rx_cached_reobs_restore_live;
+	zero_deadline = 0;
+	writer = rx_prepare_until(NULL, &zero_deadline);
+	UT_ASSERT(rx_after_cached_sample == NULL);
+	UT_ASSERT_NOT_NULL(writer);
+	if (writer != NULL) {
+		UT_ASSERT_EQ(writer->granted.generation, request_base.generation + 1);
+		cluster_bufmgr_pcm_x_writer_clear(writer);
+	}
+	UT_ASSERT_EQ(wc_legacy, 0);
+	UT_ASSERT_EQ(wc_failures, 0);
+
+	/* Advance the real round all the way to READ_SETTLED and verify end-to-end again. */
+	cluster_lms_outbound_resource_x_send_complete(&ordinary_material.ticket, true);
+	done = qn_stage();
+	UT_ASSERT(cluster_pcm_lock_resource_x_outbound_transport_complete_exact(&done, true,
+																			++fake_pcm_clock_us));
+	RESIDENT_REQUIRE_EQ(rf_ack(false), RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(round->delivery_executor_purpose, RESOURCE_X_DELIVERY_ACQUIRE_READ_SETTLED);
+
+	rx_cached_reobs_sync_domain(round);
+	rx_cached_reobs_save_live();
+	rx_cached_reobs_stage_old_x(old_x_gen, old_x_token);
+	rx_after_cached_sample = rx_cached_reobs_restore_live;
+	zero_deadline = 0;
+	writer = rx_prepare_until(NULL, &zero_deadline);
+	UT_ASSERT(rx_after_cached_sample == NULL);
+	UT_ASSERT_NOT_NULL(writer);
+	if (writer != NULL) {
+		UT_ASSERT_EQ(writer->granted.generation, request_base.generation + 1);
+		cluster_bufmgr_pcm_x_writer_clear(writer);
+	}
+	UT_ASSERT_EQ(wc_legacy, 0);
+	UT_ASSERT_EQ(wc_failures, 0);
+
+	/* Bounded deadline yield for retry-aware caller and pre-publication cleaner. */
+	rx_cached_reobs_save_live();
+	rx_cached_reobs_stage_old_x(old_x_gen, old_x_token);
+	live_deadline = rx_cached_reobs_expire_at = fake_pcm_clock_us + 5000;
+	rx_after_cached_sample = rx_cached_reobs_restore_live_and_expire;
+	retry = barrier = false;
+	UT_ASSERT(cluster_bufmgr_pcm_x_writer_prepare_target(
+				  &request_buf, &request_buf.tag, PCM_LOCK_MODE_X, round->r4_record_generation,
+				  &live_deadline, &barrier, &retry, NULL, NULL, NULL)
+			  == NULL);
+	UT_ASSERT(retry && !barrier && rx_after_cached_sample == NULL);
+	UT_ASSERT_EQ(wc_legacy, 0);
+	UT_ASSERT_EQ(wc_failures, 0);
+
+	rx_cached_reobs_save_live();
+	rx_cached_reobs_stage_old_x(old_x_gen, old_x_token);
+	rx_after_cached_sample = rx_cached_reobs_restore_live;
+	zero_deadline = 0;
+	retry = barrier = false;
+	UT_ASSERT(cluster_bufmgr_pcm_x_writer_prepare_target(
+				  &request_buf, &request_buf.tag, PCM_LOCK_MODE_X, round->r4_record_generation,
+				  &zero_deadline, &barrier, &retry, NULL, NULL, &cleaner)
+			  == NULL);
+	UT_ASSERT(retry && !barrier && rx_after_cached_sample == NULL);
+	UT_ASSERT_EQ(wc_legacy, 0);
+	UT_ASSERT_EQ(wc_failures, 0);
+	complete_idle();
+}
+
+/* Cached-X fast path observes a newer resident S read round across
+ * dispatched (purpose == 0), PREPARED, and READ_NOTICE (before READ_SETTLED),
+ * and also handles a cancelled/quiet newer resident X round without error. */
+UT_TEST(test_cached_x_reobserves_newer_resident_s_read_and_quiet_x_rounds)
+{
+	ClusterGcsFirstFill request;
+	ClusterPcmResourceXBootstrapRound *round;
+	ResourceXAssertion assertion;
+	ResourceXAcquisitionRef cached = { 0 };
+	ClusterWriterFailure cause = { 0 };
+	ResourceXIntentSlot done;
+	uint64 old_x_gen, old_x_token, zero_deadline = 0;
+
+	/* Part 1: real resident N/PI -> S read round across all retained-intent stages. */
+	resident_start(&request, 2);
+	ordinary_profile = 2;
+	rf_enlarge_error = false;
+	old_x_gen = request_base.generation - 1;
+	old_x_token = request_base.reservation_token > 1 ? request_base.reservation_token - 1 : 1;
+
+	RESIDENT_REQUIRE_EQ(cluster_gcs_block_acquire_begin(&request_buf, &request_base, request_token,
+														RESOURCE_X_ACQUIRE_RESIDENT, PCM_STATE_S,
+														&request),
+						RESOURCE_X_APPLY_APPLIED);
+	round = &request_entry()->resource_x_bootstrap_round;
+	RX_REQUIRE(round->has_acquire_intent == 1);
+	RX_REQUIRE(round->request.target_mode == PCM_STATE_S);
+	RX_REQUIRE(round->delivery_executor_purpose == 0);
+	RX_REQUIRE(resource_x_assertion_init(&request_buf.tag, cluster_node_id, &assertion));
+	rx_cached_reobs_sync_domain(round);
+
+	/* Stage 1: resident S dispatched (purpose == 0). */
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_cached_x_ref_exact(
+					 &assertion, round->current_master_node, round->resource_formation,
+					 round->master_session_incarnation, round->r4_record_generation, old_x_gen,
+					 &cached, &cause),
+				 RESOURCE_X_APPLY_REOBSERVE);
+	rx_cached_reobs_save_live();
+	rx_cached_reobs_stage_old_x(old_x_gen, old_x_token);
+	rx_after_cached_sample = rx_cached_reobs_restore_live;
+	zero_deadline = 0;
+	UT_ASSERT_EQ(gcs_block_resource_x_acquire_cached_x_ref_exact(&request_buf, &request_buf.tag,
+																 round->r4_record_generation,
+																 &zero_deadline, false, &cached),
+				 RESOURCE_X_APPLY_REOBSERVE);
+	UT_ASSERT(rx_after_cached_sample == NULL);
+	UT_ASSERT_EQ(wc_legacy, 0);
+	rx_cached_reobs_restore_live();
+
+	/* Stage 2: resident S PREPARED (purpose == 3). */
+	RESIDENT_REQUIRE_EQ(cluster_gcs_block_first_fill_wait(&request), RESOURCE_X_APPLY_APPLIED);
+	RESIDENT_REQUIRE_EQ(claim_get(), RESOURCE_X_APPLY_APPLIED);
+	RESIDENT_REQUIRE_EQ(cluster_bufmgr_pcm_own_acquire_stage_begin_exact(
+							&request_buf, &request_base, request_token, RESOURCE_X_ACQUIRE_RESIDENT,
+							&request_admission, &acquire_claim, &prepared_claim),
+						RESOURCE_X_APPLY_APPLIED);
+	RX_REQUIRE(round->delivery_executor_purpose == RESOURCE_X_DELIVERY_ACQUIRE_PREPARED);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_cached_x_ref_exact(
+					 &assertion, round->current_master_node, round->resource_formation,
+					 round->master_session_incarnation, round->r4_record_generation, old_x_gen,
+					 &cached, &cause),
+				 RESOURCE_X_APPLY_REOBSERVE);
+
+	/* Stage 3: resident S installed at READ_NOTICE (completed == true, has_acquire_intent == 1). */
+	RESIDENT_REQUIRE_EQ(rf_run(), RESOURCE_X_APPLY_APPLIED);
+	cluster_gcs_block_first_fill_end(&request);
+	RX_REQUIRE(round->has_acquire_intent == 1);
+	RX_REQUIRE(round->delivery_executor_purpose == RESOURCE_X_DELIVERY_ACQUIRE_READ_NOTICE);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_cached_x_ref_exact(
+					 &assertion, round->current_master_node, round->resource_formation,
+					 round->master_session_incarnation, round->r4_record_generation, old_x_gen,
+					 &cached, &cause),
+				 RESOURCE_X_APPLY_REOBSERVE);
+
+	rx_cached_reobs_save_live();
+	rx_cached_reobs_stage_old_x(old_x_gen, old_x_token);
+	rx_after_cached_sample = rx_cached_reobs_restore_live;
+	zero_deadline = 0;
+	UT_ASSERT_EQ(gcs_block_resource_x_acquire_cached_x_ref_exact(&request_buf, &request_buf.tag,
+																 round->r4_record_generation,
+																 &zero_deadline, false, &cached),
+				 RESOURCE_X_APPLY_REOBSERVE);
+	UT_ASSERT(rx_after_cached_sample == NULL);
+	UT_ASSERT_EQ(wc_legacy, 0);
+	rx_cached_reobs_restore_live();
+
+	/* Settle the S read cleanly and verify settled resident_s_authorized == 1
+	 * also returns REOBSERVE (re-entering full-E acquire_resident_x rather than
+	 * falling into the legacy target driver). */
+	cluster_lms_outbound_resource_x_send_complete(&ordinary_material.ticket, true);
+	done = qn_stage();
+	UT_ASSERT(cluster_pcm_lock_resource_x_outbound_transport_complete_exact(&done, true,
+																			++fake_pcm_clock_us));
+	RESIDENT_REQUIRE_EQ(rf_ack(false), RESOURCE_X_APPLY_APPLIED);
+	RX_REQUIRE(round->resident_s_authorized == 1 && round->has_acquire_intent == 0);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_cached_x_ref_exact(
+					 &assertion, round->current_master_node, round->resource_formation,
+					 round->master_session_incarnation, round->r4_record_generation, old_x_gen,
+					 &cached, &cause),
+				 RESOURCE_X_APPLY_REOBSERVE);
+	rx_cached_reobs_save_live();
+	rx_cached_reobs_stage_old_x(old_x_gen, old_x_token);
+	rx_after_cached_sample = rx_cached_reobs_restore_live;
+	zero_deadline = 0;
+	UT_ASSERT_EQ(gcs_block_resource_x_acquire_cached_x_ref_exact(&request_buf, &request_buf.tag,
+																 round->r4_record_generation,
+																 &zero_deadline, false, &cached),
+				 RESOURCE_X_APPLY_REOBSERVE);
+	UT_ASSERT(rx_after_cached_sample == NULL);
+	UT_ASSERT_EQ(wc_legacy, 0);
+	rx_cached_reobs_restore_live();
+	complete_idle();
+
+	/* Part 2: cancelled/quiet newer resident X round (UNARMED_QUIET, has_acquire_intent == 1). */
+	RX_REQUIRE(rx_start(&request, 3, 6));
+	rx_local_bytes();
+	old_x_gen = request_base.generation - 1;
+	stage_after_content = rx_local_pre_C_error;
+	UT_ASSERT(rf_catches());
+	round = &request_entry()->resource_x_bootstrap_round;
+	RX_REQUIRE(round->has_acquire_intent == 1);
+	RX_REQUIRE(round->delivery_executor_purpose == RESOURCE_X_DELIVERY_ACQUIRE_UNARMED_QUIET);
+	RX_REQUIRE(resource_x_assertion_init(&request_buf.tag, cluster_node_id, &assertion));
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_cached_x_ref_exact(
+					 &assertion, round->current_master_node, round->resource_formation,
+					 round->master_session_incarnation, round->r4_record_generation, old_x_gen,
+					 &cached, &cause),
+				 RESOURCE_X_APPLY_REOBSERVE);
+	/* Wrong session on that same quiet round must still be refused. */
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_cached_x_ref_exact(
+					 &assertion, round->current_master_node, round->resource_formation,
+					 round->master_session_incarnation + 1, round->r4_record_generation, old_x_gen,
+					 &cached, &cause),
+				 RESOURCE_X_APPLY_RECOVERY_BLOCKED);
+	cluster_gcs_block_first_fill_end(&request);
+	complete_idle();
+}
+
+/* Negative controls: genuine identity/domain mismatches, closed gate,
+ * same-round base generation, and stationary BufferDesc (no native progress)
+ * must remain strictly rejected without falling back to legacy acquire. */
+UT_TEST(test_cached_x_rejects_identity_domain_and_stationary_mismatches)
+{
+	ClusterGcsFirstFill request;
+	ClusterPcmResourceXBootstrapRound *round;
+	ResourceXAssertion assertion, wrong_tag;
+	ResourceXAcquisitionRef cached = { 0 };
+	ClusterWriterFailure cause = { 0 };
+	ResourceXGateSnapshot gate;
+	uint64 old_x_gen, old_x_token, deadline;
+
+	resident_start(&request, 2);
+	ordinary_profile = 4;
+	rf_enlarge_error = false;
+	old_x_gen = request_base.generation - 1;
+	old_x_token = request_base.reservation_token > 1 ? request_base.reservation_token - 1 : 1;
+
+	RESIDENT_REQUIRE_EQ(cluster_gcs_block_acquire_begin(&request_buf, &request_base, request_token,
+														RESOURCE_X_ACQUIRE_RESIDENT, PCM_STATE_X,
+														&request),
+						RESOURCE_X_APPLY_APPLIED);
+	RESIDENT_REQUIRE_EQ(cluster_gcs_block_first_fill_wait(&request), RESOURCE_X_APPLY_APPLIED);
+	RESIDENT_REQUIRE_EQ(claim_get(), RESOURCE_X_APPLY_APPLIED);
+	RESIDENT_REQUIRE_EQ(cluster_bufmgr_pcm_own_acquire_stage_begin_exact(
+							&request_buf, &request_base, request_token, RESOURCE_X_ACQUIRE_RESIDENT,
+							&request_admission, &acquire_claim, &prepared_claim),
+						RESOURCE_X_APPLY_APPLIED);
+	RESIDENT_REQUIRE_EQ(rf_run(), RESOURCE_X_APPLY_APPLIED);
+	cluster_gcs_block_first_fill_end(&request);
+	round = &request_entry()->resource_x_bootstrap_round;
+	RX_REQUIRE(resource_x_assertion_init(&request_buf.tag, cluster_node_id, &assertion));
+	wrong_tag = assertion;
+	wrong_tag.resource.blockNum++;
+	rx_cached_reobs_sync_domain(round);
+
+	/* 1. Same-round base generation (not strictly older) stays STALE. */
+	memset(&cause, 0, sizeof(cause));
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_cached_x_ref_exact(
+					 &assertion, round->current_master_node, round->resource_formation,
+					 round->master_session_incarnation, round->r4_record_generation,
+					 request_base.generation, &cached, &cause),
+				 RESOURCE_X_APPLY_STALE);
+	UT_ASSERT(cause.predicate && strcmp(cause.predicate, "cached_ownership_generation") == 0);
+
+	/* 2. Domain/identity mismatches stay rejected even with older cached_gen. */
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_cached_x_ref_exact(
+					 &wrong_tag, round->current_master_node, round->resource_formation,
+					 round->master_session_incarnation, round->r4_record_generation, old_x_gen,
+					 &cached, &cause),
+				 RESOURCE_X_APPLY_NOT_FOUND);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_cached_x_ref_exact(
+					 &assertion, round->current_master_node ^ 1, round->resource_formation,
+					 round->master_session_incarnation, round->r4_record_generation, old_x_gen,
+					 &cached, &cause),
+				 RESOURCE_X_APPLY_STALE);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_cached_x_ref_exact(
+					 &assertion, round->current_master_node, round->resource_formation + 1,
+					 round->master_session_incarnation, round->r4_record_generation, old_x_gen,
+					 &cached, &cause),
+				 RESOURCE_X_APPLY_STALE);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_cached_x_ref_exact(
+					 &assertion, round->current_master_node, round->resource_formation,
+					 round->master_session_incarnation + 1, round->r4_record_generation, old_x_gen,
+					 &cached, &cause),
+				 RESOURCE_X_APPLY_STALE);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_cached_x_ref_exact(
+					 &assertion, round->current_master_node, round->resource_formation,
+					 round->master_session_incarnation, round->r4_record_generation + 1, old_x_gen,
+					 &cached, &cause),
+				 RESOURCE_X_APPLY_STALE);
+
+	/* 3. Stationary BufferDesc (after.generation == own.generation) is rejected. */
+	rx_cached_reobs_save_live();
+	rx_cached_reobs_stage_old_x(old_x_gen, old_x_token);
+	deadline = 0;
+	UT_ASSERT_EQ(gcs_block_resource_x_acquire_cached_x_ref_exact(&request_buf, &request_buf.tag,
+																 round->r4_record_generation,
+																 &deadline, false, &cached),
+				 RESOURCE_X_APPLY_RECOVERY_BLOCKED);
+	UT_ASSERT_EQ(wc_legacy, 0);
+
+	/* 4. UINT64_MAX deadline remains INVALID. */
+	deadline = UINT64_MAX;
+	UT_ASSERT_EQ(gcs_block_resource_x_acquire_cached_x_ref_exact(&request_buf, &request_buf.tag,
+																 round->r4_record_generation,
+																 &deadline, false, &cached),
+				 RESOURCE_X_APPLY_INVALID);
+	UT_ASSERT_EQ(wc_legacy, 0);
+	rx_cached_reobs_restore_live();
+
+	/* 5. Closed gate rejects even when native_base_generation > old_x_gen. */
+	UT_ASSERT(cluster_pcm_lock_resource_x_gate_snapshot(&gate));
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_fail_closed_exact(&gate),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_cached_x_ref_exact(
+					 &assertion, round->current_master_node, round->resource_formation,
+					 round->master_session_incarnation, round->r4_record_generation, old_x_gen,
+					 &cached, &cause),
+				 RESOURCE_X_APPLY_STALE);
+	complete_idle();
+}
+
 /* A completed local S->X install and a later heap page on the same stream.
  * A different delivery hold is a separate negative control. */
 static void
@@ -4079,11 +4554,230 @@ UT_TEST(test_ordinary_resident_x_reobserves_proved_thaw_and_rejects_unthawed_or_
 	}
 }
 
+static void
+rx_mutate_tag_on_wait(void)
+{
+	rx_on_wait = NULL;
+	request_buf.tag.blockNum++;
+}
+
+UT_TEST(test_ordinary_resident_x_reobserves_past_diagnostic_deadline_and_keeps_hard_refusals)
+{
+	/* Positive: ordinary SQL writer past diagnostic deadline still reobserves an
+	 * unissued REOBSERVE via wait_retry and succeeds instead of raising
+	 * settled_join_target_result. */
+	{
+		ClusterPcmXWriterLedgerEntry *writer;
+		uint64 deadline;
+
+		rx_writer_start(1, 4);
+		g6_is_first_fill = false;
+		g6_did_thaw = false;
+		deadline = UINT64_C(20);
+		fake_pcm_clock_us = deadline;
+		ordinary_on_now = g6_freeze_before_round;
+		g6_after_round = g6_thaw_after_round;
+		writer = rx_prepare_until(NULL, &deadline);
+		ordinary_on_now = NULL;
+		g6_after_round = NULL;
+		UT_ASSERT(writer != NULL);
+		UT_ASSERT(g6_did_thaw);
+		UT_ASSERT_EQ(wc_failures, 0);
+		UT_ASSERT_EQ(wc_waits, 1);
+		UT_ASSERT_EQ(ordinary_sends, 1);
+		if (writer != NULL) {
+			LWLockAcquire(writer->content_lock, LW_EXCLUSIVE);
+			UT_ASSERT(cluster_bufmgr_pcm_x_writer_activate(writer, true));
+			cluster_bufmgr_pcm_x_writer_mark_releasing(writer);
+			LWLockRelease(writer->content_lock);
+			cluster_bufmgr_pcm_x_writer_release(writer);
+		}
+		complete_idle();
+	}
+
+	/* Negative 1: resource identity (BufferTag) change during post-deadline retry
+	 * fails closed with STALE immediately on reobservation. */
+	{
+		ClusterPcmXWriterLedgerEntry *writer;
+		BufferTag original_tag;
+		uint64 deadline;
+
+		rx_writer_start(1, 4);
+		original_tag = request_buf.tag;
+		g6_is_first_fill = false;
+		g6_did_thaw = false;
+		deadline = UINT64_C(20);
+		fake_pcm_clock_us = deadline;
+		ordinary_on_now = g6_freeze_before_round;
+		g6_after_round = g6_thaw_after_round;
+		rx_on_wait = rx_mutate_tag_on_wait;
+		PG_TRY();
+		{
+			writer = cluster_bufmgr_pcm_x_writer_prepare_target(&request_buf, &original_tag,
+																PCM_LOCK_MODE_X, 77, &deadline,
+																NULL, NULL, NULL, NULL, NULL);
+		}
+		PG_CATCH();
+		{
+			writer = NULL;
+		}
+		PG_END_TRY();
+		ordinary_on_now = NULL;
+		g6_after_round = NULL;
+		rx_on_wait = NULL;
+		request_buf.tag = original_tag;
+		UT_ASSERT(writer == NULL);
+		UT_ASSERT_EQ(wc_failures, 1);
+		UT_ASSERT_EQ(wc_error_result, RESOURCE_X_APPLY_STALE);
+		UT_ASSERT(reported_predicate != NULL
+				  && strcmp(reported_predicate, "retained_tag_matches") == 0);
+		UT_ASSERT_EQ(ordinary_sends, 0);
+		UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0);
+		UT_ASSERT(cluster_bufmgr_pcm_x_writer_find(&request_buf) == NULL);
+		complete_idle();
+	}
+
+	/* Negative 2: unthawed gate freeze or forged formation past deadline still fails closed. */
+	for (g5_rx_thaw_case = 1; g5_rx_thaw_case < 3; g5_rx_thaw_case++) {
+		ClusterPcmXWriterLedgerEntry *writer;
+		uint64 deadline;
+
+		rx_writer_start(1, 4);
+		g6_is_first_fill = false;
+		g6_did_thaw = false;
+		deadline = UINT64_C(20);
+		fake_pcm_clock_us = deadline;
+		ordinary_on_now = g6_freeze_before_round;
+		g6_after_round = g5_rx_after_round_fault;
+		writer = rx_prepare_until(NULL, &deadline);
+		ordinary_on_now = NULL;
+		g6_after_round = NULL;
+		UT_ASSERT(writer == NULL);
+		UT_ASSERT_EQ(wc_failures, 1);
+		UT_ASSERT_EQ(ordinary_sends, 0);
+		UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0);
+		UT_ASSERT(cluster_bufmgr_pcm_x_writer_find(&request_buf) == NULL);
+		complete_idle();
+	}
+
+	/* Negative 3a: caller cancellation (CHECK_FOR_INTERRUPTS / statement_timeout)
+	 * past deadline unwinds wait_retry immediately without reporting a protocol failure. */
+	{
+		ClusterPcmXWriterLedgerEntry *volatile writer = NULL;
+		volatile bool cancelled = false;
+		uint64 deadline;
+
+		rx_writer_start(1, 4);
+		g6_is_first_fill = false;
+		g6_did_thaw = false;
+		deadline = UINT64_C(20);
+		fake_pcm_clock_us = deadline;
+		ordinary_on_now = g6_freeze_before_round;
+		g6_after_round = g6_thaw_after_round;
+		rx_cancel_wait = true;
+		PG_TRY();
+		{
+			writer = cluster_bufmgr_pcm_x_writer_prepare_target(&request_buf, &request_buf.tag,
+																PCM_LOCK_MODE_X, 77, &deadline,
+																NULL, NULL, NULL, NULL, NULL);
+		}
+		PG_CATCH();
+		{
+			cancelled = true;
+			writer = NULL;
+		}
+		PG_END_TRY();
+		ordinary_on_now = NULL;
+		g6_after_round = NULL;
+		rx_cancel_wait = false;
+		cluster_bufmgr_pcm_x_writer_exception_cleanup_all();
+		UT_ASSERT(cancelled);
+		UT_ASSERT(writer == NULL);
+		UT_ASSERT_EQ(wc_failures, 0);
+		UT_ASSERT_EQ(wc_waits, 1);
+		UT_ASSERT_EQ(ordinary_sends, 0);
+		UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0);
+		UT_ASSERT(cluster_bufmgr_pcm_x_writer_find(&request_buf) == NULL);
+		complete_idle();
+	}
+
+	/* Negative 3b: membership/gate closure during post-deadline wait_retry ends the wait cleanly. */
+	{
+		ClusterPcmXWriterLedgerEntry *writer = NULL;
+		bool barrier = false;
+		uint64 deadline;
+
+		rx_writer_start(1, 4);
+		g6_is_first_fill = false;
+		g6_did_thaw = false;
+		deadline = UINT64_C(20);
+		fake_pcm_clock_us = deadline;
+		ordinary_on_now = g6_freeze_before_round;
+		g6_after_round = g6_thaw_after_round;
+		rx_barrier = true;
+		PG_TRY();
+		{
+			writer = cluster_bufmgr_pcm_x_writer_prepare_target(&request_buf, &request_buf.tag,
+																PCM_LOCK_MODE_X, 77, &deadline,
+																&barrier, NULL, NULL, NULL, NULL);
+		}
+		PG_CATCH();
+		{
+			writer = NULL;
+		}
+		PG_END_TRY();
+		ordinary_on_now = NULL;
+		g6_after_round = NULL;
+		rx_barrier = false;
+		UT_ASSERT(writer == NULL);
+		UT_ASSERT(barrier);
+		UT_ASSERT_EQ(wc_failures, 0);
+		UT_ASSERT_EQ(wc_waits, 1);
+		UT_ASSERT_EQ(ordinary_sends, 0);
+		UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0);
+		UT_ASSERT(cluster_bufmgr_pcm_x_writer_find(&request_buf) == NULL);
+		complete_idle();
+	}
+
+	/* Negative 4: yielding (transient) caller still honors its deadline cleanly without retry. */
+	{
+		ClusterPcmXWriterLedgerEntry *writer = NULL;
+		bool transient = false;
+		uint64 deadline;
+
+		rx_writer_start(1, 4);
+		g6_is_first_fill = false;
+		g6_did_thaw = false;
+		deadline = UINT64_C(20);
+		fake_pcm_clock_us = deadline;
+		ordinary_on_now = g6_freeze_before_round;
+		g6_after_round = g6_thaw_after_round;
+		PG_TRY();
+		{
+			writer = cluster_bufmgr_pcm_x_writer_prepare_target(&request_buf, &request_buf.tag,
+																PCM_LOCK_MODE_X, 77, &deadline,
+																NULL, &transient, NULL, NULL, NULL);
+		}
+		PG_CATCH();
+		{}
+		PG_END_TRY();
+		ordinary_on_now = NULL;
+		g6_after_round = NULL;
+		UT_ASSERT(writer == NULL);
+		UT_ASSERT(transient);
+		UT_ASSERT_EQ(wc_failures + wc_waits + ordinary_sends, 0);
+		UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0);
+		UT_ASSERT(cluster_bufmgr_pcm_x_writer_find(&request_buf) == NULL);
+		complete_idle();
+	}
+}
+
 int
 main(void)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
-	UT_PLAN(89);
+	UT_PLAN(93);
+	UT_RUN(test_ordinary_resident_x_reobserves_past_diagnostic_deadline_and_keeps_hard_refusals);
 	UT_RUN(test_ordinary_resident_x_reobserves_proved_thaw_and_rejects_unthawed_or_forged);
 	UT_RUN(test_1509_member_loss_freezes_gate_and_preserves_original_revoke);
 	UT_RUN(test_cleanout_reobserves_three_unissued_producer_samples);
@@ -4159,6 +4853,9 @@ main(void)
 	UT_RUN(test_local_S_X_old_sender_observation_cannot_cancel_another_E);
 	UT_RUN(test_local_S_X_retains_exact_local_WAL_binding_and_independent_PI);
 	UT_RUN(test_space0_cached_writer_observes_new_dispatched_request);
+	UT_RUN(test_cached_x_reobserves_newer_resident_x_stages_and_completed_install);
+	UT_RUN(test_cached_x_reobserves_newer_resident_s_read_and_quiet_x_rounds);
+	UT_RUN(test_cached_x_rejects_identity_domain_and_stationary_mismatches);
 	UT_RUN(test_completed_local_heap_newer_page_keeps_original_receipt);
 	UT_RUN(test_completed_local_heap_distinguishes_foreign_delivery_hold);
 	UT_RUN(test_writer_reacquires_after_unissued_R11_generation_change);

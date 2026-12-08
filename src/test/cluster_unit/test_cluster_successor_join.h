@@ -1,24 +1,5 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_successor_join.h
- *	  Drive slow-path exclusive acquisition through writer admission.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_successor_join.h
- *
- * NOTES
- *	  Exercise the complete slow X loop, including its return into the
- *	  writer ledger. S has a separate production entry; it never consumes
- *	  an X caller witness.
- *
- *-------------------------------------------------------------------------
- */
+/* Exercise the complete slow X loop, including its return into the writer ledger.
+ * S has a separate production entry; it never consumes an X caller witness. */
 #define NATIVE_RESIDENT_LOCK_REUSE_FIXTURE
 #include "test_cluster_native_resident_lock_fixture.inc"
 #undef NATIVE_RESIDENT_LOCK_REUSE_FIXTURE

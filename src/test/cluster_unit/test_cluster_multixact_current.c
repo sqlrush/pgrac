@@ -2023,7 +2023,7 @@ UT_TEST(test_current_multixact_exact_target_uses_planned_successor_header)
 	plan.changing_partition = true;
 
 	actual_header->t_infomask &= ~(HEAP_XMAX_BITS | HEAP_MOVED);
-	actual_header->t_infomask2 &= ~HEAP_KEYS_UPDATED;
+	actual_header->t_infomask2 &= ~(HEAP_KEYS_UPDATED | HEAP_CLUSTER_XMAX_CLEANED);
 	actual_header->t_infomask |= plan.infomask;
 	actual_header->t_infomask2 |= plan.infomask2;
 	HeapTupleHeaderClearHotUpdated(actual_header);

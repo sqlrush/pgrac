@@ -18,14 +18,8 @@
  * src/include/storage/condition_variable.h
  *
  *-------------------------------------------------------------------------
- */
-
-/*
- * PGRAC MODIFICATIONS
- * Modified by: SqlRush <sqlrush@gmail.com>
- *
- * Declare condition-variable wait outcomes and the predicate-aware
- * sleep interface.
+ 
+ * PGRAC: cluster modifications
  */
 #ifndef CONDITION_VARIABLE_H
 #define CONDITION_VARIABLE_H

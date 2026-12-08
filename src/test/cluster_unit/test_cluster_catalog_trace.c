@@ -1,22 +1,4 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_catalog_trace.c
- *	  Verify relation-scoped catalog trace output.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_catalog_trace.c
- *
- * NOTES
- *	  Passive catalog trace: real logger, captured server log boundary.
- *
- *-------------------------------------------------------------------------
- */
+/* Passive catalog trace: real logger, captured server log boundary. */
 #include "postgres.h"
 #include <stdarg.h>
 #include "access/htup_details.h"

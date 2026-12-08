@@ -1,23 +1,5 @@
-/*-------------------------------------------------------------------------
- *
- * test_page_producer_allocate.h
- *	  Supply a page allocation clock for producer tests.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_page_producer_allocate.h
- *
- * NOTES
- *	  Single-threaded clock adapter for page producer fixtures. The shared
- *	  counter and its CAS are exercised by test_cluster_space_token_clock.
- *
- *-------------------------------------------------------------------------
- */
+/* Single-threaded clock adapter for page producer fixtures. The shared
+ * counter and its CAS are exercised by test_cluster_space_token_clock. */
 #include "cluster/cluster_scn.h"
 
 SCN

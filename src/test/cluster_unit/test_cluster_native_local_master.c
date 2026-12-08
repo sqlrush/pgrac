@@ -1155,10 +1155,110 @@ UT_TEST(test_2409_corrupt_notice_refuses_while_retaining_same_round)
 	complete_idle();
 }
 
+UT_TEST(test_handoff_preterminal_fenced_x_and_clean_evict_n_resample)
+{
+	ClusterPcmOwnSnapshot sample, fenced_x, evicted_n, bad;
+	ResourceXTargetInstallContinuation follow, drifted;
+	ResourceXAcquisitionRef ref = { 0 };
+	uint64 token, generation;
+	uint32 state;
+
+	if (!lm_writer(0, false))
+		return;
+	UT_ASSERT_EQ(cluster_bufmgr_pcm_own_snapshot(&request_buf, &sample), CLUSTER_PCM_OWN_OK);
+	UT_ASSERT_EQ(lm_install_capture(&sample, &follow), RESOURCE_X_TARGET_INSTALL_TERMINAL);
+	UT_ASSERT(follow.valid);
+
+	/* 1. Pre-T3 fenced-X lockless sample racing settled acquire_read_handoff=1
+	 * must resample rather than fail closed on writer_inactive. */
+	fenced_x = sample;
+	fenced_x.writer_activation_token = follow.reservation_token;
+	fenced_x.resource_x_activation_generation = follow.acquisition_generation;
+	memset(&ref, 0x5a, sizeof(ref));
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_target_install_classify_exact(
+					 &follow, &fenced_x, &ref),
+				 RESOURCE_X_TARGET_INSTALL_RESAMPLE);
+	UT_ASSERT_EQ(ref.acquisition_generation, UINT64_C(0));
+
+	/* Negative checks on fenced-X: IO error or foreign activation token stay
+	 * RECOVERY_BLOCKED; formation/session drift stays STALE. */
+	bad = fenced_x;
+	bad.semantic_buf_state |= BM_IO_ERROR;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_target_install_classify_exact(
+					 &follow, &bad, &ref),
+				 RESOURCE_X_TARGET_INSTALL_RECOVERY_BLOCKED);
+	bad = fenced_x;
+	bad.writer_activation_token++;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_target_install_classify_exact(
+					 &follow, &bad, &ref),
+				 RESOURCE_X_TARGET_INSTALL_RECOVERY_BLOCKED);
+	drifted = follow;
+	drifted.master_session_incarnation++;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_target_install_classify_exact(
+					 &drifted, &fenced_x, &ref),
+				 RESOURCE_X_TARGET_INSTALL_STALE);
+	drifted = follow;
+	drifted.resource_formation++;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_target_install_classify_exact(
+					 &drifted, &fenced_x, &ref),
+				 RESOURCE_X_TARGET_INSTALL_STALE);
+
+	/* 2. After settled handoff is revoked and cleanly evicted (BM_VALID cleared,
+	 * BM_TAG_VALID intact) and a fresh first-fill N+GRANT_PENDING(G+2) begins,
+	 * the stale install observer must resample with zero authority granted. */
+	state = request_header_lock(&request_buf);
+	UT_ASSERT_EQ(cluster_pcm_own_reservation_begin_exact(0, sample.generation,
+														 PCM_OWN_FLAG_REVOKING, &token),
+				 CLUSTER_PCM_OWN_OK);
+	UnlockBufHdr(&request_buf, state);
+	lm_x_directory_or_evict(1);
+	state = request_header_lock(&request_buf);
+	UT_ASSERT_EQ(
+		cluster_pcm_own_revoke_retain_commit_exact(0, sample.generation, token, &generation),
+		CLUSTER_PCM_OWN_OK);
+	request_buf.pcm_state = PCM_STATE_N;
+	request_buf.buffer_type = BUF_TYPE_PI;
+	UT_ASSERT_EQ(cluster_pcm_own_revoke_retain_release_exact(0, generation, token),
+				 CLUSTER_PCM_OWN_OK);
+	pg_atomic_write_u64(&request_own.generation, generation + 1);
+	UT_ASSERT_EQ(cluster_pcm_own_reservation_begin_exact(0, generation + 1,
+														 PCM_OWN_FLAG_GRANT_PENDING, &token),
+				 CLUSTER_PCM_OWN_OK);
+	UnlockBufHdr(&request_buf, state & ~BM_VALID);
+	UT_ASSERT_EQ(cluster_bufmgr_pcm_own_snapshot(&request_buf, &evicted_n), CLUSTER_PCM_OWN_OK);
+	UT_ASSERT_EQ(evicted_n.semantic_buf_state & BM_VALID, 0);
+	UT_ASSERT((evicted_n.semantic_buf_state & BM_TAG_VALID) != 0);
+	UT_ASSERT_EQ(evicted_n.generation, sample.generation + 2);
+	memset(&ref, 0x5a, sizeof(ref));
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_target_install_classify_exact(
+					 &follow, &evicted_n, &ref),
+				 RESOURCE_X_TARGET_INSTALL_RESAMPLE);
+	UT_ASSERT_EQ(ref.acquisition_generation, UINT64_C(0));
+
+	/* Negative checks on evicted N: IO error, missing BM_TAG_VALID, or token
+	 * regression must still refuse. */
+	bad = evicted_n;
+	bad.semantic_buf_state |= BM_IO_ERROR;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_target_install_classify_exact(
+					 &follow, &bad, &ref),
+				 RESOURCE_X_TARGET_INSTALL_RECOVERY_BLOCKED);
+	bad = evicted_n;
+	bad.semantic_buf_state &= ~BM_TAG_VALID;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_target_install_classify_exact(
+					 &follow, &bad, &ref),
+				 RESOURCE_X_TARGET_INSTALL_RECOVERY_BLOCKED);
+	bad = evicted_n;
+	bad.reservation_token = follow.reservation_token - 1;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_target_install_classify_exact(
+					 &follow, &bad, &ref),
+				 RESOURCE_X_TARGET_INSTALL_RECOVERY_BLOCKED);
+}
+
 int
 main(void)
 {
-	UT_PLAN(27);
+	UT_PLAN(28);
+	UT_RUN(test_handoff_preterminal_fenced_x_and_clean_evict_n_resample);
 	UT_RUN(test_settled_full_e_pi_is_visible_to_writeback_scan);
 	UT_RUN(test_2409_corrupt_notice_refuses_while_retaining_same_round);
 	UT_RUN(test_2409_real_notice_completion_allows_one_new_x);

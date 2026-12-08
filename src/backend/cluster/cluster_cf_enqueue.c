@@ -108,14 +108,26 @@ cluster_cf_last_attempt_since(uint64 before, ClusterCfAttemptObservation *out)
 bool
 cluster_cf_attempt_wait_slice(const ClusterCfAttemptObservation *observation)
 {
-	return observation != NULL && observation->sequence != 0 && observation->sequence != UINT64_MAX
-		   && observation->sequence == cf_attempt.sequence && observation->classified_wait
-		   && !observation->cooperative && observation->caller == NULL
-		   && observation->result == CLUSTER_LOCK_ACQUIRE_FAIL_TIMEOUT
-		   && observation->source == CLUSTER_GES_TSRC_CV_WAIT_TIMEOUT
-		   && (observation->owner_state_at_return == CLUSTER_LOCK_OWNER_EMPTY
-			   || (observation->owner_state_at_return == CLUSTER_LOCK_OWNER_RETIRING
-				   && observation->control_owner_id != 0));
+	if (observation == NULL || observation->sequence == 0 || observation->sequence == UINT64_MAX
+		|| observation->sequence != cf_attempt.sequence || !observation->classified_wait
+		|| observation->cooperative || observation->caller != NULL
+		|| observation->result != CLUSTER_LOCK_ACQUIRE_FAIL_TIMEOUT)
+		return false;
+	switch (observation->source) {
+	case CLUSTER_GES_TSRC_CV_WAIT_TIMEOUT:
+	case CLUSTER_GES_TSRC_REPLY_WAIT_TABLE_FULL:
+	case CLUSTER_GES_TSRC_MASTER_WAIT_QUEUE_FULL:
+	case CLUSTER_GES_TSRC_OUTBOUND_RING_FULL:
+	case CLUSTER_GES_TSRC_RETRANSMIT_EXHAUSTED:
+	case CLUSTER_GES_TSRC_MASTER_REJECT_QUEUE_FULL:
+	case CLUSTER_GES_TSRC_MASTER_REJECT_TIMEOUT:
+		break;
+	default:
+		return false;
+	}
+	return observation->owner_state_at_return == CLUSTER_LOCK_OWNER_EMPTY
+		   || (observation->owner_state_at_return == CLUSTER_LOCK_OWNER_RETIRING
+			   && observation->control_owner_id != 0);
 }
 
 /*
@@ -288,11 +300,25 @@ acquire:
 	cf_attempt.result = r;
 	cf_attempt.source = timeout != NULL ? timeout->source : CLUSTER_GES_TSRC_NONE;
 	cf_attempt_owner(slot);
-	cf_attempt.classified_wait = !cooperative && caller == NULL && cf_attempt.sequence != UINT64_MAX
-								 && r == CLUSTER_LOCK_ACQUIRE_FAIL_TIMEOUT
-								 && cf_attempt.source == CLUSTER_GES_TSRC_CV_WAIT_TIMEOUT
-								 && (slot->owner.state == CLUSTER_LOCK_OWNER_EMPTY
-									 || slot->owner.state == CLUSTER_LOCK_OWNER_RETIRING);
+	cf_attempt.classified_wait = false;
+	if (!cooperative && caller == NULL && cf_attempt.sequence != UINT64_MAX
+		&& r == CLUSTER_LOCK_ACQUIRE_FAIL_TIMEOUT
+		&& (slot->owner.state == CLUSTER_LOCK_OWNER_EMPTY
+			|| slot->owner.state == CLUSTER_LOCK_OWNER_RETIRING)) {
+		switch (cf_attempt.source) {
+		case CLUSTER_GES_TSRC_CV_WAIT_TIMEOUT:
+		case CLUSTER_GES_TSRC_REPLY_WAIT_TABLE_FULL:
+		case CLUSTER_GES_TSRC_MASTER_WAIT_QUEUE_FULL:
+		case CLUSTER_GES_TSRC_OUTBOUND_RING_FULL:
+		case CLUSTER_GES_TSRC_RETRANSMIT_EXHAUSTED:
+		case CLUSTER_GES_TSRC_MASTER_REJECT_QUEUE_FULL:
+		case CLUSTER_GES_TSRC_MASTER_REJECT_TIMEOUT:
+			cf_attempt.classified_wait = true;
+			break;
+		default:
+			break;
+		}
+	}
 
 	switch (r) {
 	case CLUSTER_LOCK_ACQUIRE_OK_NATIVE:

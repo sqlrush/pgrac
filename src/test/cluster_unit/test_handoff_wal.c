@@ -1,23 +1,5 @@
-/*-------------------------------------------------------------------------
- *
- * test_handoff_wal.c
- *	  Capture WAL assembled during handoff.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_handoff_wal.c
- *
- * NOTES
- *	  Use the native registration, assembly and retry loop. Replace only
- *	  the insertion destination and unrelated backend services.
- *
- *-------------------------------------------------------------------------
- */
+/* Use the native registration, assembly and retry loop. Replace only the
+ * insertion destination and unrelated backend services. */
 #include "../../backend/access/transam/xloginsert.c"
 #include "test_handoff_wal.h"
 

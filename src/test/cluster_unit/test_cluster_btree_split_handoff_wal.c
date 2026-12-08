@@ -1,22 +1,4 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_btree_split_handoff_wal.c
- *	  Test B-tree split WAL assembly across handoff.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_btree_split_handoff_wal.c
- *
- * NOTES
- *	  Exercise the native split and both WAL assembly attempts.
- *
- *-------------------------------------------------------------------------
- */
+/* Exercise the native split and both WAL assembly attempts. */
 int btree_structure_tests_main(void);
 #define TEST_ASSEMBLED_WAL
 #define main btree_structure_tests_main

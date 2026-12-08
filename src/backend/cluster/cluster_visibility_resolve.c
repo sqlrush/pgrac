@@ -84,7 +84,8 @@ static uint32 vis_memo_trace_count = 0;
 
 static inline void
 vis_maybe_trace_memo_decision(const char *branch, const char *action, uint16 origin_node_id,
-							  uint32 cluster_epoch, TransactionId raw_xid, uint8 status, SCN scn)
+							  uint32 cluster_epoch, TransactionId raw_xid, uint8 status, SCN scn,
+							  bool is_bound)
 {
 	LocalTransactionId lxid;
 
@@ -99,9 +100,9 @@ vis_maybe_trace_memo_decision(const char *branch, const char *action, uint16 ori
 		vis_memo_trace_count++;
 		elog(LOG,
 			 "PGRAC rtvis memo decision: node=%d branch=%s action=%s origin=%u epoch=%u xid=%u "
-			 "status=%u commit_scn=" UINT64_FORMAT,
+			 "status=%u commit_scn=" UINT64_FORMAT " bound=%d",
 			 cluster_node_id, branch, action, (unsigned)origin_node_id, cluster_epoch, raw_xid,
-			 (unsigned)status, (uint64)scn);
+			 (unsigned)status, (uint64)scn, (int)is_bound);
 	}
 }
 
@@ -435,6 +436,11 @@ resolve_live_overlay_miss_via_origin(TransactionId raw_xid, const ClusterUndoTTS
 									 SCN read_scn, const ClusterTTStatusKey *key,
 									 ClusterVisResolve *out)
 {
+	uint64 cur_epoch;
+	bool by_xid_eligible;
+	uint8 memo_status = 0;
+	SCN memo_scn = InvalidScn;
+	bool memo_is_bound = false;
 	bool committed = false;
 	SCN scn = InvalidScn;
 	bool is_bound = false;
@@ -443,6 +449,27 @@ resolve_live_overlay_miss_via_origin(TransactionId raw_xid, const ClusterUndoTTS
 		return; /* keep the pre-7.1a UNKNOWN floor byte-identical */
 	if ((int32)ref->origin_node_id == cluster_node_id)
 		return;
+
+	cur_epoch = cluster_epoch_get_current();
+	by_xid_eligible = cur_epoch != 0 && cur_epoch <= UINT32_MAX
+					  && ref->cluster_epoch == (uint32)cur_epoch
+					  && cluster_xid_origin_slot(raw_xid) == (int32)ref->origin_node_id;
+	if (by_xid_eligible
+		&& cluster_vis_memo_probe_by_xid(ref->origin_node_id, ref->cluster_epoch, raw_xid, read_scn,
+										 &memo_status, &memo_scn, &memo_is_bound)) {
+		if (cluster_undo_horizon_read_admission_enforce(read_scn)) {
+			out->status = memo_status;
+			out->commit_scn = (memo_status == CLUSTER_TT_STATUS_COMMITTED) ? memo_scn : InvalidScn;
+			out->commit_scn_is_bound
+				= (memo_status == CLUSTER_TT_STATUS_COMMITTED) ? memo_is_bound : false;
+			vis_maybe_trace_memo_decision("overlay_miss", "hit", ref->origin_node_id,
+										  ref->cluster_epoch, raw_xid, memo_status, out->commit_scn,
+										  out->commit_scn_is_bound);
+			cluster_vis_evidence_note(CLUSTER_VIS_METRIC_ORIGIN_TERMINAL);
+			return;
+		}
+		return; /* stay UNKNOWN -> fail-closed */
+	}
 
 	cluster_vis_evidence_note(CLUSTER_VIS_METRIC_ORIGIN_ASK);
 	if (!cluster_runtime_visibility_try_resolve_remote(
@@ -457,19 +484,28 @@ resolve_live_overlay_miss_via_origin(TransactionId raw_xid, const ClusterUndoTTS
 		out->status = CLUSTER_TT_STATUS_COMMITTED;
 		out->commit_scn = scn;
 		out->commit_scn_is_bound = is_bound;
-		if (!is_bound && SCN_VALID(scn)) {
+		if (!is_bound && SCN_VALID(scn))
 			cluster_vis_memo_install(key, (uint8)CLUSTER_TT_STATUS_COMMITTED, scn);
-			if (cluster_xid_origin_slot(raw_xid) == (int32)ref->origin_node_id)
-				cluster_vis_memo_install_by_xid(ref->origin_node_id, ref->cluster_epoch, raw_xid,
-												(uint8)CLUSTER_TT_STATUS_COMMITTED, scn);
+		if (by_xid_eligible && cluster_epoch_get_current() == cur_epoch && SCN_VALID(scn)
+			&& (!is_bound || cluster_vis_committed_bound_admissible(scn, read_scn))) {
+			cluster_vis_memo_install_by_xid(ref->origin_node_id, ref->cluster_epoch, raw_xid,
+											(uint8)CLUSTER_TT_STATUS_COMMITTED, scn, is_bound);
+			vis_maybe_trace_memo_decision("overlay_miss", "install", ref->origin_node_id,
+										  ref->cluster_epoch, raw_xid,
+										  (uint8)CLUSTER_TT_STATUS_COMMITTED, scn, is_bound);
 		}
 	} else {
 		out->status = CLUSTER_TT_STATUS_ABORTED;
 		out->commit_scn = InvalidScn;
+		out->commit_scn_is_bound = false;
 		cluster_vis_memo_install(key, (uint8)CLUSTER_TT_STATUS_ABORTED, InvalidScn);
-		if (cluster_xid_origin_slot(raw_xid) == (int32)ref->origin_node_id)
+		if (by_xid_eligible && cluster_epoch_get_current() == cur_epoch) {
 			cluster_vis_memo_install_by_xid(ref->origin_node_id, ref->cluster_epoch, raw_xid,
-											(uint8)CLUSTER_TT_STATUS_ABORTED, InvalidScn);
+											(uint8)CLUSTER_TT_STATUS_ABORTED, InvalidScn, false);
+			vis_maybe_trace_memo_decision("overlay_miss", "install", ref->origin_node_id,
+										  ref->cluster_epoch, raw_xid,
+										  (uint8)CLUSTER_TT_STATUS_ABORTED, InvalidScn, false);
+		}
 	}
 }
 
@@ -976,27 +1012,31 @@ classify_ref_guts(TransactionId raw_xid, const ClusterUndoTTSlotRef *ref, XLogRe
 				uint64 cur_epoch = cluster_epoch_get_current();
 				uint8 memo_status = 0;
 				SCN memo_scn = InvalidScn;
+				bool memo_is_bound = false;
 				bool committed = false;
 				SCN scn = InvalidScn;
 				bool is_bound = false;
 
 				/*
-				 * Reuse an exact terminal outcome already proven in this
-				 * transaction and membership epoch for (derived_origin, epoch,
-				 * raw_xid).  Enforce the same read-admission gate as a miss.
+				 * Reuse an exact terminal outcome or an admissible committed
+				 * upper bound already proven in this transaction and membership
+				 * epoch for (derived_origin, epoch, raw_xid).  Enforce the same
+				 * read-admission gate as a miss and preserve commit_scn_is_bound.
 				 */
 				if (cur_epoch != 0 && cur_epoch <= UINT32_MAX
 					&& cluster_vis_memo_probe_by_xid((uint16)derived_origin, (uint32)cur_epoch,
-													 raw_xid, &memo_status, &memo_scn)) {
+													 raw_xid, read_scn, &memo_status, &memo_scn,
+													 &memo_is_bound)) {
 					if (cluster_undo_horizon_read_admission_enforce(read_scn)) {
 						out->evidence = CLUSTER_VIS_EVIDENCE_REMOTE;
 						out->status = memo_status;
 						out->commit_scn
 							= (memo_status == CLUSTER_TT_STATUS_COMMITTED) ? memo_scn : InvalidScn;
-						out->commit_scn_is_bound = false;
+						out->commit_scn_is_bound
+							= (memo_status == CLUSTER_TT_STATUS_COMMITTED) ? memo_is_bound : false;
 						vis_maybe_trace_memo_decision("recycled", "hit", (uint16)derived_origin,
 													  (uint32)cur_epoch, raw_xid, memo_status,
-													  out->commit_scn);
+													  out->commit_scn, out->commit_scn_is_bound);
 						cluster_vis_evidence_note(CLUSTER_VIS_METRIC_ORIGIN_TERMINAL);
 						return;
 					}
@@ -1017,22 +1057,27 @@ classify_ref_guts(TransactionId raw_xid, const ClusterUndoTTSlotRef *ref, XLogRe
 					out->commit_scn = committed ? scn : InvalidScn;
 					out->commit_scn_is_bound = committed ? is_bound : false;
 					/*
-					 * Only exact terminal verdicts (origin CLOG-confirmed
-					 * COMMITTED with exact commit SCN, or ABORTED) enter the
-					 * memo; bound-only horizon commits remain uncached.
+					 * Cache origin-proven exact terminals (COMMITTED + exact SCN
+					 * or ABORTED) and admissible COMMITTED_BELOW_HORIZON bounds;
+					 * bound hits remain gated on read_scn and return is_bound=true.
 					 */
 					if (cur_epoch != 0 && cur_epoch <= UINT32_MAX
 						&& cluster_epoch_get_current() == cur_epoch
-						&& (!committed || (!is_bound && SCN_VALID(scn)))) {
+						&& (!committed
+							|| (SCN_VALID(scn)
+								&& (!is_bound
+									|| cluster_vis_committed_bound_admissible(scn, read_scn))))) {
 						uint8 install_status = committed ? (uint8)CLUSTER_TT_STATUS_COMMITTED
 														 : (uint8)CLUSTER_TT_STATUS_ABORTED;
 						SCN install_scn = committed ? scn : InvalidScn;
+						bool install_bound = committed ? is_bound : false;
 
 						cluster_vis_memo_install_by_xid((uint16)derived_origin, (uint32)cur_epoch,
-														raw_xid, install_status, install_scn);
+														raw_xid, install_status, install_scn,
+														install_bound);
 						vis_maybe_trace_memo_decision("recycled", "install", (uint16)derived_origin,
 													  (uint32)cur_epoch, raw_xid, install_status,
-													  install_scn);
+													  install_scn, install_bound);
 					}
 					cluster_vis_evidence_note(CLUSTER_VIS_METRIC_ORIGIN_TERMINAL);
 					return;
@@ -1106,31 +1151,42 @@ classify_ref_guts(TransactionId raw_xid, const ClusterUndoTTSlotRef *ref, XLogRe
 								   && ref->cluster_epoch == (uint32)cur_epoch;
 			uint8 memo_status = 0;
 			SCN memo_scn = InvalidScn;
+			bool memo_is_bound = false;
 			bool freshref_pair = cluster_vis_freshref_c1b_pair_request_eligible(
 				raw_xid, ref->local_xid, ref->has_cached_status, ref->cached_commit_scn,
 				ref->cluster_epoch, cur_epoch, (int32)ref->origin_node_id, cluster_node_id,
 				(uint32)ref->undo_segment_id, (uint32)ref->tt_slot_id);
 			ClusterUndoVerdictResult v;
 
-			/* Probe by-xid exact terminal memo before issuing a fresh-ref wire
-			 * verdict so an xid already resolved on a recycled or sibling slot
-			 * in this transaction reuses its exact immutable terminal verdict. */
+			/* Probe by-xid memo before issuing a fresh-ref wire verdict so an
+			 * xid already resolved on a recycled or sibling slot in this
+			 * transaction reuses its exact terminal verdict or admissible
+			 * committed upper bound (preserving commit_scn_is_bound). */
 			if (by_xid_eligible
 				&& cluster_vis_memo_probe_by_xid(ref->origin_node_id, ref->cluster_epoch, raw_xid,
-												 &memo_status, &memo_scn)) {
+												 read_scn, &memo_status, &memo_scn,
+												 &memo_is_bound)) {
 				if (cluster_undo_horizon_read_admission_enforce(read_scn)) {
 					out->evidence = CLUSTER_VIS_EVIDENCE_REMOTE;
 					out->status = memo_status;
 					out->commit_scn
 						= (memo_status == CLUSTER_TT_STATUS_COMMITTED) ? memo_scn : InvalidScn;
-					out->commit_scn_is_bound = false;
+					out->commit_scn_is_bound
+						= (memo_status == CLUSTER_TT_STATUS_COMMITTED) ? memo_is_bound : false;
 					vis_maybe_trace_memo_decision("freshref", "hit", ref->origin_node_id,
 												  ref->cluster_epoch, raw_xid, memo_status,
-												  out->commit_scn);
+												  out->commit_scn, out->commit_scn_is_bound);
 					cluster_vis_evidence_note(CLUSTER_VIS_METRIC_ORIGIN_TERMINAL);
 					cluster_vis_freshref_verdict_note_resolved();
 					return;
 				}
+				vis_snapshot_bound.valid = false;
+				out->evidence = CLUSTER_VIS_EVIDENCE_STALE_OR_AMBIGUOUS;
+				out->status = CLUSTER_TT_STATUS_UNKNOWN;
+				out->commit_scn = InvalidScn;
+				out->commit_scn_is_bound = false;
+				cluster_vis_freshref_verdict_note_failclosed();
+				return;
 			}
 
 			if (freshref_pair && vis_snapshot_bound_probe(ref, read_scn, out)) {
@@ -1155,7 +1211,9 @@ classify_ref_guts(TransactionId raw_xid, const ClusterUndoTTSlotRef *ref, XLogRe
 											  : CLUSTER_VIS_METRIC_ORIGIN_TERMINAL);
 				/* O2: an origin-proven exact terminal is immutable and may use
 				 * the existing backend-local, lxid-bound EXACT memo.  A bound
-				 * remains snapshot-relative and never enters that exact memo. */
+				 * never enters that exact memo, but enters the by-xid memo with
+				 * is_bound=true so later lookups hit only when admissible for
+				 * their read_scn. */
 				if ((v.kind == CLUSTER_UNDO_VERDICT_COMMITTED_EXACT && SCN_VALID(v.commit_scn))
 					|| v.kind == CLUSTER_UNDO_VERDICT_ABORTED) {
 					ClusterTTStatusKey memo_key;
@@ -1174,14 +1232,25 @@ classify_ref_guts(TransactionId raw_xid, const ClusterUndoTTSlotRef *ref, XLogRe
 					cluster_vis_memo_install(&memo_key, install_status, install_scn);
 					if (by_xid_eligible && cluster_epoch_get_current() == cur_epoch) {
 						cluster_vis_memo_install_by_xid(ref->origin_node_id, ref->cluster_epoch,
-														raw_xid, install_status, install_scn);
+														raw_xid, install_status, install_scn,
+														false);
 						vis_maybe_trace_memo_decision("freshref", "install", ref->origin_node_id,
 													  ref->cluster_epoch, raw_xid, install_status,
-													  install_scn);
+													  install_scn, false);
+					}
+				} else if (v.kind == CLUSTER_UNDO_VERDICT_COMMITTED_BOUND && SCN_VALID(v.commit_scn)
+						   && cluster_vis_committed_bound_admissible(v.commit_scn, read_scn)) {
+					if (freshref_pair)
+						vis_snapshot_bound_install(ref, read_scn, v.commit_scn);
+					if (by_xid_eligible && cluster_epoch_get_current() == cur_epoch) {
+						cluster_vis_memo_install_by_xid(ref->origin_node_id, ref->cluster_epoch,
+														raw_xid, (uint8)CLUSTER_TT_STATUS_COMMITTED,
+														v.commit_scn, true);
+						vis_maybe_trace_memo_decision(
+							"freshref", "install", ref->origin_node_id, ref->cluster_epoch, raw_xid,
+							(uint8)CLUSTER_TT_STATUS_COMMITTED, v.commit_scn, true);
 					}
 				}
-				if (freshref_pair && v.kind == CLUSTER_UNDO_VERDICT_COMMITTED_BOUND)
-					vis_snapshot_bound_install(ref, read_scn, v.commit_scn);
 				cluster_vis_freshref_verdict_note_resolved();
 				return;
 			}

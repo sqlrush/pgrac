@@ -64,6 +64,7 @@
 #include "cluster/cluster_config_members.h"
 #include "cluster/cluster_hw_remaster.h" /* contract: worker CF(S) admission */
 #include "cluster/cluster_cf_phase2.h"	 /* RF-ROOT P6: storage contract verify */
+#include "cluster/cluster_cf_storage.h"	 /* persisted storage contract gate */
 #include "cluster/cluster_cssd.h"		 /* cluster_cssd_start / wait_for_ready (2.5 Sprint A) */
 #include "cluster/cluster_qvotec.h" /* cluster_qvotec_start / wait_for_ready (spec-2.6 Step 3 D8) */
 #include "cluster/cluster_diag.h"	/* cluster_diag_start / wait_for_ready (1.13 Sprint A) */
@@ -2161,8 +2162,28 @@ phase_2_handler(PhaseRunFailContext *fail_ctx)
 }
 
 
+static bool
+cluster_phase3_is_cold_formation_missing(char *missing_peers, size_t buflen, int *declared_out,
+										 int *fresh_out)
+{
+	ClusterFormationWitnessDiagnosticV1 sample = { 0 };
+	int missing;
+
+	if (!cluster_shared_config || !cluster_phase4_wal_state_configured()
+		|| cluster_conf_node_count() <= 1)
+		return false;
+	if (!cluster_formation_witness_last_diagnostic_v1(&sample))
+		return false;
+	if (sample.formation_epoch != CLUSTER_EPOCH_INITIAL || sample.formation_generation != 0)
+		return false;
+	missing = cluster_reconfig_format_cold_formation_missing_peers(missing_peers, buflen,
+																   declared_out, fresh_out);
+	return (missing != 0);
+}
+
+
 static void
-cluster_phase3_report_formation(ClusterFormationWitnessResult result)
+cluster_phase3_report_formation(ClusterFormationWitnessResult result, TimestampTz wait_started)
 {
 	ClusterFormationWitnessDiagnosticV1 sample = { 0 };
 	static const char *names[] = { "READY",
@@ -2181,6 +2202,37 @@ cluster_phase3_report_formation(ClusterFormationWitnessResult result)
 		sample.predicate = "not_sampled";
 	else if (sample.result != result)
 		sample.predicate = "witness.copy_or_revalidate";
+
+	if (result != CLUSTER_FORMATION_WITNESS_READY && cluster_shared_config
+		&& cluster_conf_node_count() > 1 && sample.formation_epoch == CLUSTER_EPOCH_INITIAL
+		&& sample.formation_generation == 0
+		&& TimestampDifferenceExceeds(wait_started, GetCurrentTimestamp(), 5000)) {
+		char missing_peers[256];
+		int declared = 0;
+		int fresh = 0;
+		int missing = cluster_reconfig_format_cold_formation_missing_peers(
+			missing_peers, sizeof(missing_peers), &declared, &fresh);
+
+		if (missing != 0) {
+			ereport(
+				WARNING,
+				(errmsg("cluster phase 3: waiting for cold formation from missing declared "
+						"cluster member(s) (witness result=%u (%s), predicate=%s)",
+						(uint32)result,
+						(unsigned)result < lengthof(names) ? names[result] : "UNKNOWN",
+						sample.predicate),
+				 errdetail("PGRAC_FAMILY=COLD_FORMATION PGRAC_REASON=COLD_FORMATION_PENDING "
+						   "node=%d declared=%d fresh=%d missing_peers=%s "
+						   "formation_epoch=" UINT64_FORMAT " formation_generation=" UINT64_FORMAT,
+						   cluster_node_id, declared, fresh, missing_peers, sample.formation_epoch,
+						   sample.formation_generation),
+				 errhint("Start missing cluster member(s) (%s) and inspect their startup logs "
+						 "for failures (such as SQLSTATE 58R18 storage contract errors).",
+						 missing_peers)));
+			return;
+		}
+	}
+
 	ereport(
 		LOG,
 		(errmsg("cluster phase 3: recovery-control witness result=%u (%s), predicate=%s",
@@ -2207,6 +2259,7 @@ cluster_phase3_wait_for_live_formation(TimestampTz deadline, bool allow_join_rea
 {
 	ClusterFormationWitnessResult result = CLUSTER_FORMATION_WITNESS_UNSTABLE;
 	uint16 thread_id = cluster_wal_thread_id();
+	TimestampTz wait_started = GetCurrentTimestamp();
 	TimestampTz next_report = 0;
 
 	if (thread_id == XLP_THREAD_ID_LEGACY) {
@@ -2249,7 +2302,7 @@ cluster_phase3_wait_for_live_formation(TimestampTz deadline, bool allow_join_rea
 				result = cluster_formation_witness_revalidate_nowait(witness);
 			cluster_formation_witness_destroy(&witness);
 			if (result == CLUSTER_FORMATION_WITNESS_READY) {
-				cluster_phase3_report_formation(result);
+				cluster_phase3_report_formation(result, wait_started);
 				if (out_result != NULL)
 					*out_result = result;
 				return true;
@@ -2257,7 +2310,7 @@ cluster_phase3_wait_for_live_formation(TimestampTz deadline, bool allow_join_rea
 		}
 		cluster_formation_witness_destroy(&witness);
 		if (GetCurrentTimestamp() >= next_report) {
-			cluster_phase3_report_formation(result);
+			cluster_phase3_report_formation(result, wait_started);
 			next_report = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), 5000);
 		}
 
@@ -2278,7 +2331,7 @@ cluster_phase3_wait_for_live_formation(TimestampTz deadline, bool allow_join_rea
 
 	if (out_result != NULL)
 		*out_result = result;
-	cluster_phase3_report_formation(result);
+	cluster_phase3_report_formation(result, wait_started);
 	return false;
 }
 
@@ -2382,6 +2435,33 @@ phase_3_handler(PhaseRunFailContext *fail_ctx)
 		cluster_cf_phase2_verify_or_fail(DataDir);
 
 	/*
+	 * Fail closed immediately before starting CSSD/QVOTEC if this multi-node
+	 * shared-config instance still lacks a persisted CROSSNODE_VERIFIED
+	 * storage contract.  Directly ereport(FATAL) here so the outer phase
+	 * timeout check cannot overwrite SQLSTATE 58R18 with 53R08 or drop DETAIL.
+	 * A survivor restarting with an already-persisted CROSSNODE_VERIFIED
+	 * contract on the same storage passes; single-node clusters are unaffected.
+	 */
+	if (cluster_phase4_wal_state_configured() && cluster_shared_config
+		&& cluster_controlfile_shared_authority && cluster_conf_node_count() > 1) {
+		ClusterCfContractState contract = cluster_cf_contract_load(DataDir);
+
+		if (contract != CLUSTER_CF_CONTRACT_CROSSNODE_VERIFIED)
+			ereport(
+				FATAL,
+				(errcode(ERRCODE_CLUSTER_STORAGE_CONTRACT_UNVERIFIED),
+				 errmsg(
+					 "shared storage cross-node rename contract is not verified; aborting startup"),
+				 errdetail("PGRAC_FAMILY=CF_PHASE2 PGRAC_REASON=STORAGE_CONTRACT_UNVERIFIED "
+						   "node=%d configured_nodes=%d contract_state=%d",
+						   cluster_node_id, cluster_conf_node_count(), (int)contract),
+				 errhint("Confirm shared storage supports atomic cross-node rename visibility "
+						 "and that at least one peer node is reachable during startup. "
+						 "Review earlier \"cluster cf phase-2\" WARNING logs and "
+						 "cluster.cssd_heartbeat_interval_ms, then restart this node.")));
+	}
+
+	/*
 	 * RF-ROOT P6 E2: recovery-time WAL retirement needs the same live
 	 * formation authority as normal operation.  Establish CSSD then QVOTEC
 	 * before StartupXLOG, using one bounded phase-3 deadline for both READY
@@ -2444,6 +2524,33 @@ establish_recovery_authority:
 												   &formation_authority, &formation_snapshot)) {
 		ereport(LOG, (errmsg("cluster phase 3: live formation wait failed with witness result %u",
 							 (uint32)formation_result)));
+		if (GetCurrentTimestamp() >= phase3_recovery_deadline) {
+			char missing_peers[256];
+			int declared = 0;
+			int fresh = 0;
+
+			if (cluster_phase3_is_cold_formation_missing(missing_peers, sizeof(missing_peers),
+														 &declared, &fresh)) {
+				static char phase3_fail_detail[384];
+				static char phase3_fail_hint[384];
+
+				snprintf(phase3_fail_detail, sizeof(phase3_fail_detail),
+						 "PGRAC_FAMILY=COLD_FORMATION PGRAC_REASON=COLD_FORMATION_TIMEOUT "
+						 "node=%d declared=%d fresh=%d missing_peers=%s",
+						 cluster_node_id, declared, fresh, missing_peers);
+				snprintf(phase3_fail_hint, sizeof(phase3_fail_hint),
+						 "Start missing cluster member(s) (%s) and inspect their startup logs "
+						 "for failures (such as SQLSTATE 58R18) before increasing "
+						 "cluster.phase3_timeout.",
+						 missing_peers);
+				fail_ctx->errcode = ERRCODE_CLUSTER_PHASE_TRANSITION_TIMEOUT;
+				fail_ctx->errmsg
+					= "phase3_recovery exceeded timeout while waiting for live formation";
+				fail_ctx->errdetail = phase3_fail_detail;
+				fail_ctx->errhint = phase3_fail_hint;
+				return PHASE_RUN_FATAL;
+			}
+		}
 		fail_ctx->errcode = ERRCODE_CLUSTER_WAL_RETENTION_BLOCKED;
 		fail_ctx->errmsg = "cluster phase 3: live formation did not become ready before recovery";
 		fail_ctx->errhint = "Verify exact self MEMBER admission, the current QVOTEC "
@@ -3408,6 +3515,29 @@ cluster_run_startup_sequence(void)
 		if (timeout_secs > 0 && TimestampDifferenceExceeds(started, now, timeout_secs * 1000)) {
 			TimestampDifference(started, now, &elapsed_secs, &microsecs);
 			cluster_phase_fail_inject(phase);
+			if (phase == CLUSTER_PHASE_3_RECOVERY) {
+				char missing_peers[256];
+				int declared = 0;
+				int fresh = 0;
+
+				if (cluster_phase3_is_cold_formation_missing(missing_peers, sizeof(missing_peers),
+															 &declared, &fresh)) {
+					ereport(
+						FATAL,
+						(errcode(ERRCODE_CLUSTER_PHASE_TRANSITION_TIMEOUT),
+						 errmsg("cluster startup phase %s exceeded timeout (%ld.%03d s > %d s)",
+								cluster_startup_phase_to_string(phase), elapsed_secs,
+								microsecs / 1000, timeout_secs),
+						 errdetail(
+							 "PGRAC_FAMILY=COLD_FORMATION PGRAC_REASON=COLD_FORMATION_TIMEOUT "
+							 "node=%d declared=%d fresh=%d missing_peers=%s",
+							 cluster_node_id, declared, fresh, missing_peers),
+						 errhint("Start missing cluster member(s) (%s) and inspect their startup "
+								 "logs for failures (such as SQLSTATE 58R18) before increasing "
+								 "cluster.phase3_timeout.",
+								 missing_peers)));
+				}
+			}
 			ereport(FATAL, (errcode(ERRCODE_CLUSTER_PHASE_TRANSITION_TIMEOUT),
 							errmsg("cluster startup phase %s exceeded timeout (%ld.%03d s > %d s)",
 								   cluster_startup_phase_to_string(phase), elapsed_secs,
@@ -3433,8 +3563,8 @@ cluster_run_startup_sequence(void)
 			cluster_phase_fail_inject(phase);
 			/*
 			 * Spec-1.11.1 F13: use handler-supplied SQLSTATE / errmsg
-			 * / errhint when present (e.g. 53R0A LMON_SPAWN_FAILED for
-			 * phase_1_handler), else fall back to generic 53R09
+			 * / errdetail / errhint when present (e.g. 53R0A LMON_SPAWN_FAILED
+			 * for phase_1_handler), else fall back to generic 53R09
 			 * PHASE_PRECONDITION_FAILED.
 			 */
 			ereport(FATAL,
@@ -3444,6 +3574,7 @@ cluster_run_startup_sequence(void)
 							cluster_startup_phase_to_string(phase),
 							fail_ctx.errmsg != NULL ? fail_ctx.errmsg
 													: "see postmaster log for diagnostics"),
+					 fail_ctx.errdetail != NULL ? errdetail("%s", fail_ctx.errdetail) : 0,
 					 errhint("%s",
 							 fail_ctx.errhint != NULL
 								 ? fail_ctx.errhint

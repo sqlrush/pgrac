@@ -18,8 +18,10 @@
  */
 #include "postgres.h"
 
+#include "access/transam.h"
 #include "access/xlog.h"
 #include "miscadmin.h"
+#include "cluster/cluster_tt_slot.h"
 #include "cluster/cluster_undo_smgr.h"
 #include "cluster/cluster_undo_root_descriptor.h"
 #include "cluster/storage/cluster_undo_block0.h"
@@ -1192,6 +1194,107 @@ cluster_undo_block0_copy_readonly(const ClusterUndoBlock0LogicalKey *logical,
 }
 
 
+/*
+ * PGRAC: structural validation of all 48 TT slots for online own block0 scans
+ * and LMS block0 fetches.  Reject out-of-range status, corruption wrap
+ * sentinel, or occupied slots lacking a normal xid (e.g. torn header bytes).
+ */
+static bool
+block0_own_scan_slots_valid(const UndoSegmentHeaderData *hdr)
+{
+	int i;
+
+	for (i = 0; i < TT_SLOTS_PER_SEGMENT; i++) {
+		const TTSlot *slot = &hdr->tt_slots[i];
+
+		if (slot->status > TT_SLOT_RECYCLABLE || slot->wrap == TT_WRAP_INVALID)
+			return false;
+		if ((slot->status == TT_SLOT_ACTIVE || slot->status == TT_SLOT_COMMITTED
+			 || slot->status == TT_SLOT_ABORTED)
+			&& !TransactionIdIsNormal(slot->xid))
+			return false;
+	}
+	return true;
+}
+
+/*
+ * PGRAC: serialized read of one own undo block zero for durable TT scans,
+ * cleaner inventory passes, and LMS undo-fetch replies.  Always tries
+ * conditional shared content_lock first; when blocking is true and a writer
+ * currently holds the exclusive lock, falls back to LWLockAcquire(LW_SHARED)
+ * because every exclusive holder runs bounded local work and never waits on
+ * LMS.  Prefers the consistent resident frame when present, falls back to smgr
+ * read under the same shared lock, and validates both page header identity and
+ * all 48 TT slots.
+ */
+static ClusterUndoBlock0Result
+block0_copy_for_own_scan_internal(uint8 owner_instance, uint32 segment_id,
+								  ClusterUndoPathIntent intent, bool blocking,
+								  char private_page[BLCKSZ])
+{
+	ClusterUndoBlock0LogicalKey logical = {
+		.segment_id = segment_id,
+		.owner_instance = owner_instance,
+	};
+	ClusterUndoBlock0SlotData *meta;
+	ClusterUndoBlock0Generation observed;
+	ClusterUndoBlock0Result result = CLUSTER_UNDO_BLOCK0_OK;
+	PGAlignedBlock image;
+	uint32 slotno;
+	uint32 state;
+
+	if (private_page == NULL
+		|| cluster_undo_block0_logical_slot(&logical, &slotno) != CLUSTER_UNDO_BLOCK0_OK)
+		return CLUSTER_UNDO_BLOCK0_IDENTITY_MISMATCH;
+	if (Block0Ctl == NULL)
+		return CLUSTER_UNDO_BLOCK0_NOT_PUBLISHED;
+
+	meta = &Block0Slots[slotno].data;
+	if (!LWLockConditionalAcquire(&meta->content_lock, LW_SHARED)) {
+		if (!blocking)
+			return CLUSTER_UNDO_BLOCK0_CAPACITY_UNAVAILABLE;
+		LWLockAcquire(&meta->content_lock, LW_SHARED);
+	}
+
+	state = pg_atomic_read_u32(&meta->state);
+	if ((state == CLUSTER_UNDO_BLOCK0_SLOT_VALID_CLEAN
+		 || state == CLUSTER_UNDO_BLOCK0_SLOT_VALID_DIRTY)
+		&& meta->logical.segment_id == segment_id && meta->logical.owner_instance == owner_instance
+		&& meta->frame_index < Block0Ctl->frame_count) {
+		memcpy(image.data, BLOCK0_FRAME_DATA(meta->frame_index), BLCKSZ);
+	} else if (!cluster_undo_smgr_read_block(intent, segment_id, owner_instance, 0, image.data)) {
+		result = CLUSTER_UNDO_BLOCK0_NOT_FOUND;
+	}
+
+	if (result == CLUSTER_UNDO_BLOCK0_OK) {
+		if (!block0_page_identity(image.data, &logical, &observed)
+			|| !block0_own_scan_slots_valid((const UndoSegmentHeaderData *)image.data))
+			result = CLUSTER_UNDO_BLOCK0_IDENTITY_MISMATCH;
+		else
+			memcpy(private_page, image.data, BLCKSZ);
+	}
+
+	LWLockRelease(&meta->content_lock);
+	return result;
+}
+
+ClusterUndoBlock0Result
+cluster_undo_block0_copy_for_own_scan(uint8 owner_instance, uint32 segment_id,
+									  ClusterUndoPathIntent intent, char private_page[BLCKSZ])
+{
+	return block0_copy_for_own_scan_internal(owner_instance, segment_id, intent, false,
+											 private_page);
+}
+
+ClusterUndoBlock0Result
+cluster_undo_block0_copy_for_own_scan_blocking(uint8 owner_instance, uint32 segment_id,
+											   ClusterUndoPathIntent intent,
+											   char private_page[BLCKSZ])
+{
+	return block0_copy_for_own_scan_internal(owner_instance, segment_id, intent, true,
+											 private_page);
+}
+
 ClusterUndoBlock0Result
 cluster_undo_block0_sample_resident_generation(const ClusterUndoBlock0LogicalKey *logical,
 											   const ClusterUndoBlock0ResolvedRoot *expected_root,
@@ -1741,7 +1844,7 @@ void
 cluster_undo_block0_mark_wal_dirty(ClusterUndoBlock0Pin *pin, XLogRecPtr wal_lsn)
 {
 	ClusterUndoBlock0SlotData *meta;
-	uint32 state;
+	uint32 state PG_USED_FOR_ASSERTS_ONLY;
 
 	Assert(Block0Ctl != NULL);
 	Assert(pin != NULL && pin->slot >= 0 && pin->slot < CLUSTER_UNDO_BLOCK0_SLOT_COUNT);

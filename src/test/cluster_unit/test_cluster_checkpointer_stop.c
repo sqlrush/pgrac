@@ -53,7 +53,12 @@ static unsigned stop_wait_slices, retire_remaining;
 static bool bad_retirement_ack, tail_ok;
 static bool unexpected_usable_after_checkpoint;
 static LOCKMODE retiring_mode;
+static ClusterGesTimeoutSrc stop_wait_source = CLUSTER_GES_TSRC_CV_WAIT_TIMEOUT;
+static bool stop_wait_forever = false;
 static ClusterCfAttemptObservation cf_attempt;
+static unsigned v2_walr_left;
+static bool v2_walr_forever;
+static ClusterControlRootResult v2_hard_result;
 #include "test_cluster_cf_observation.inc"
 
 TimestampTz
@@ -327,21 +332,30 @@ cluster_control_root_v3_shutdown_observe(const ClusterWalSourceRef *ref,
 	v2_observe_calls++;
 	record('V');
 	cf_attempt_begin(ShareLock, false, NULL);
-	if (stop_wait_slices != 0) {
-		--stop_wait_slices;
+	if (stop_wait_slices != 0 || stop_wait_forever) {
+		if (stop_wait_slices != 0)
+			--stop_wait_slices;
 		cf_attempt.result = CLUSTER_LOCK_ACQUIRE_FAIL_TIMEOUT;
-		cf_attempt.source = CLUSTER_GES_TSRC_CV_WAIT_TIMEOUT;
+		cf_attempt.source = stop_wait_source;
 		cf_attempt.owner_state_at_return = CLUSTER_LOCK_OWNER_RETIRING;
 		cf_attempt.request_id = 100 + cf_attempt.sequence;
 		cf_attempt.request_epoch = 9;
 		cf_attempt.control_owner_id = 200 + cf_attempt.sequence;
 		cf_attempt.classified_wait = true;
 		retiring_mode = ShareLock;
-		retire_remaining = 3;
+		retire_remaining = stop_wait_forever ? 1 : 3;
 		return CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE;
 	}
 	if (stopped_pending_forever)
 		return CLUSTER_CONTROL_ROOT_ADMISSION_PENDING;
+	if (v2_walr_forever)
+		return CLUSTER_CONTROL_ROOT_WALR_UNAVAILABLE;
+	if (v2_walr_left != 0) {
+		--v2_walr_left;
+		return CLUSTER_CONTROL_ROOT_WALR_UNAVAILABLE;
+	}
+	if (v2_hard_result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+		return v2_hard_result;
 	if (v2_cas_left != 0) {
 		--v2_cas_left;
 		return CLUSTER_CONTROL_ROOT_CAS_CONFLICT;
@@ -359,7 +373,7 @@ WaitLatch(Latch *latch, int events, long timeout, uint32 wait_event)
 	v2_waits++;
 	if (v2_waits == 1)
 		fixture_wall_offset += wall_step_on_wait;
-	if (stopped_pending_forever) {
+	if (stopped_pending_forever || v2_walr_forever || stop_wait_forever) {
 		fixture_now += UINT64_C(2000000);
 		if (v2_waits > 5) {
 			exit_code = 1;
@@ -418,7 +432,8 @@ fixture_errmsg(const char *format, ...)
 	va_start(ap, format);
 	vsnprintf(last_message, sizeof(last_message), format, ap);
 	va_end(ap);
-	if (strcmp(last_message, "control-file wait continues under its original owner") == 0)
+	if (strcmp(last_message, "control-file wait continues under its original owner") == 0
+		|| strcmp(last_message, "WAL retention wait continues under its original owner") == 0)
 		++original_wait_logs;
 	return 0;
 }
@@ -471,10 +486,15 @@ reset_fixture(void)
 	fixture_wall_offset = wall_step_on_wait = 0;
 	budget_begins = budget_ends = tail_begins = retirement_polls = 0;
 	stop_wait_slices = retire_remaining = 0;
+	v2_walr_left = 0;
+	v2_walr_forever = false;
+	v2_hard_result = CLUSTER_CONTROL_ROOT_OK_PRIMARY;
 	bad_retirement_ack = false;
 	unexpected_usable_after_checkpoint = false;
 	tail_ok = true;
 	retiring_mode = NoLock;
+	stop_wait_source = CLUSTER_GES_TSRC_CV_WAIT_TIMEOUT;
+	stop_wait_forever = false;
 	memset(&cf_attempt, 0, sizeof(cf_attempt));
 	native_mode = false;
 	native_stopped_ok = true;
@@ -817,6 +837,96 @@ UT_TEST(stopped_rejects_usable_hold_without_spending_tail)
 	UT_ASSERT(strstr(last_detail, "NORMAL_STOP_CF_USABLE_HOLD") != NULL);
 }
 
+UT_TEST(stopped_retries_walr_unavailable_within_deadline_and_fails_hard)
+{
+	/* Transient WALR_UNAVAILABLE after CF-S OK_GRANTED retries and succeeds with one-shot LOG. */
+	reset_fixture();
+	cluster_shared_config = true;
+	v2_walr_left = 2;
+	run_handler();
+	UT_ASSERT_EQ(exit_code, 0);
+	UT_ASSERT_EQ(complete_calls, 1);
+	UT_ASSERT_EQ(v2_observe_calls, 3);
+	UT_ASSERT_EQ(v2_waits, 2);
+	UT_ASSERT_EQ(original_wait_logs, 1);
+
+	/* Sustained WALR_UNAVAILABLE is bounded by the original shutdown deadline. */
+	reset_fixture();
+	cluster_shared_config = true;
+	v2_walr_forever = true;
+	run_handler();
+	UT_ASSERT_EQ(exit_code, 1);
+	UT_ASSERT_EQ(complete_calls, 0);
+	UT_ASSERT_EQ(failure, CLUSTER_NORMAL_STOP_FAILURE_DEADLINE);
+	UT_ASSERT(v2_waits >= 2 && v2_waits <= 3);
+	UT_ASSERT_EQ(original_wait_logs, 1);
+
+	/* Hard errors never retry. */
+	{
+		ClusterControlRootResult hard[]
+			= { CLUSTER_CONTROL_ROOT_STALE_TOKEN, CLUSTER_CONTROL_ROOT_RELEASE_UNCERTAIN,
+				CLUSTER_CONTROL_ROOT_INVALID_ARGUMENT };
+		for (unsigned i = 0; i < lengthof(hard); i++) {
+			reset_fixture();
+			cluster_shared_config = true;
+			v2_hard_result = hard[i];
+			run_handler();
+			UT_ASSERT_EQ(exit_code, 1);
+			UT_ASSERT_EQ(complete_calls, 0);
+			UT_ASSERT_EQ(v2_observe_calls, 1);
+			UT_ASSERT_EQ(v2_waits, 0);
+		}
+	}
+}
+
+UT_TEST(stopped_retries_transient_ges_congestion_within_deadline_and_rejects_excluded)
+{
+	static const ClusterGesTimeoutSrc transient[]
+		= { CLUSTER_GES_TSRC_REPLY_WAIT_TABLE_FULL,	   CLUSTER_GES_TSRC_MASTER_WAIT_QUEUE_FULL,
+			CLUSTER_GES_TSRC_OUTBOUND_RING_FULL,	   CLUSTER_GES_TSRC_RETRANSMIT_EXHAUSTED,
+			CLUSTER_GES_TSRC_MASTER_REJECT_QUEUE_FULL, CLUSTER_GES_TSRC_MASTER_REJECT_TIMEOUT };
+	static const ClusterGesTimeoutSrc excluded[]
+		= { CLUSTER_GES_TSRC_NONE, CLUSTER_GES_TSRC_NULL_ARG, CLUSTER_GES_TSRC_NATIVE_PROBE_TIMEOUT,
+			CLUSTER_GES_TSRC_BLOCK0_REPLY_MISSING };
+
+	for (unsigned i = 0; i < lengthof(transient); ++i) {
+		reset_fixture();
+		cluster_shared_config = true;
+		stop_wait_source = transient[i];
+		stop_wait_slices = 2;
+		run_handler();
+		UT_ASSERT_EQ(exit_code, 0);
+		UT_ASSERT_EQ(complete_calls, 1);
+		UT_ASSERT_EQ(v2_observe_calls, 3);
+		UT_ASSERT_EQ(original_wait_logs, 1);
+	}
+
+	/* Sustained transient congestion is bounded by the original shutdown deadline. */
+	reset_fixture();
+	cluster_shared_config = true;
+	stop_wait_source = CLUSTER_GES_TSRC_MASTER_REJECT_QUEUE_FULL;
+	stop_wait_forever = true;
+	run_handler();
+	UT_ASSERT_EQ(exit_code, 1);
+	UT_ASSERT_EQ(complete_calls, 0);
+	UT_ASSERT_EQ(failure, CLUSTER_NORMAL_STOP_FAILURE_DEADLINE);
+	UT_ASSERT_EQ(original_wait_logs, 1);
+
+	/* Excluded sources fail closed immediately without retry. */
+	for (unsigned i = 0; i < lengthof(excluded); ++i) {
+		reset_fixture();
+		cluster_shared_config = true;
+		stop_wait_source = excluded[i];
+		stop_wait_slices = 1;
+		run_handler();
+		UT_ASSERT_EQ(exit_code, 1);
+		UT_ASSERT_EQ(complete_calls, 0);
+		UT_ASSERT_EQ(v2_observe_calls, 1);
+		UT_ASSERT_EQ(v2_waits, 0);
+		UT_ASSERT_EQ(original_wait_logs, 0);
+	}
+}
+
 int
 main(void)
 {
@@ -826,7 +936,7 @@ main(void)
 		UT_DONE();
 		return ut_failed_count != 0;
 	}
-	UT_PLAN(21);
+	UT_PLAN(23);
 	UT_RUN(stopped_observation_uses_monotonic_tail_across_wall_steps);
 	UT_RUN(stopped_rejects_usable_hold_without_spending_tail);
 	UT_RUN(stopped_wait_retires_exact_owner_before_reobserving);
@@ -848,6 +958,8 @@ main(void)
 	UT_RUN(v2_failed_stop_observation_cannot_complete);
 	UT_RUN(v2_missing_producer_cut_never_enters_legacy_drain);
 	UT_RUN(v2_peer_root_publication_reobserves_without_fake_failure);
+	UT_RUN(stopped_retries_walr_unavailable_within_deadline_and_fails_hard);
+	UT_RUN(stopped_retries_transient_ges_congestion_within_deadline_and_rejects_excluded);
 	UT_DONE();
 	return ut_failed_count ? 1 : 0;
 }

@@ -8734,10 +8734,102 @@ UT_TEST(test_membership_cut_generation_uses_original_shmem_owner)
 }
 
 
+UT_TEST(test_cold_formation_missing_peers_matches_declared_and_fresh_view)
+{
+	ClusterReconfigState *state;
+	char buf[128];
+	char small_buf[10];
+	int declared = 0;
+	int fresh = 0;
+	int rc;
+
+	ut_join_setup();
+	cluster_node_id = 1;
+	ut_declared_set[0] = true;
+	ut_declared_set[1] = true;
+	ut_declared_set[2] = true;
+	ut_declared_set[3] = true;
+	state = (ClusterReconfigState *)reconfig_shmem_storage;
+
+	/* Stable even bootstrap sequence with node2 & node3 fresh+gen>0, node0 missing. */
+	cluster_reconfig_record_observed_slot(2, 102, 1, 0);
+	cluster_reconfig_record_observed_slot(3, 103, 1, 0);
+	cluster_reconfig_record_observed_fresh_alive(2, true);
+	cluster_reconfig_record_observed_fresh_alive(3, true);
+	pg_atomic_write_u64(&state->observed_bootstrap_seq, 2);
+
+	rc = cluster_reconfig_format_cold_formation_missing_peers(buf, sizeof(buf), &declared, &fresh);
+	UT_ASSERT_EQ(rc, 1);
+	UT_ASSERT_EQ(declared, 4);
+	UT_ASSERT_EQ(fresh, 3);
+	UT_ASSERT_STR_EQ(buf, "[node0]");
+
+	/* Node2 loses fresh-alive while slot generation stays >0 -> missing [node0,node2]. */
+	cluster_reconfig_record_observed_fresh_alive(2, false);
+	rc = cluster_reconfig_format_cold_formation_missing_peers(buf, sizeof(buf), &declared, &fresh);
+	UT_ASSERT_EQ(rc, 2);
+	UT_ASSERT_EQ(declared, 4);
+	UT_ASSERT_EQ(fresh, 2);
+	UT_ASSERT_STR_EQ(buf, "[node0,node2]");
+
+	/* Truncation in a small buffer stays NUL-terminated and closes with ']'. */
+	rc = cluster_reconfig_format_cold_formation_missing_peers(small_buf, sizeof(small_buf),
+															  &declared, &fresh);
+	UT_ASSERT_EQ(rc, 2);
+	UT_ASSERT(small_buf[0] == '[');
+	UT_ASSERT(small_buf[strlen(small_buf) - 1] == ']');
+
+	/* All 4 declared nodes present and fresh -> empty list [] and rc == 0. */
+	cluster_reconfig_record_observed_slot(0, 100, 1, 0);
+	cluster_reconfig_record_observed_fresh_alive(0, true);
+	cluster_reconfig_record_observed_fresh_alive(2, true);
+	rc = cluster_reconfig_format_cold_formation_missing_peers(buf, sizeof(buf), &declared, &fresh);
+	UT_ASSERT_EQ(rc, 0);
+	UT_ASSERT_EQ(declared, 4);
+	UT_ASSERT_EQ(fresh, 4);
+	UT_ASSERT_STR_EQ(buf, "[]");
+}
+
+UT_TEST(test_cold_formation_missing_peers_unknown_fallback)
+{
+	ClusterReconfigState *state;
+	char buf[64];
+	int declared = 99;
+	int fresh = 99;
+	int rc;
+
+	ut_join_setup();
+	cluster_node_id = 1;
+	ut_declared_set[0] = true;
+	ut_declared_set[1] = true;
+	state = (ClusterReconfigState *)reconfig_shmem_storage;
+
+	/* Before first completed QVOTEC bootstrap publish (seq == 0) -> unknown. */
+	pg_atomic_write_u64(&state->observed_bootstrap_seq, 0);
+	rc = cluster_reconfig_format_cold_formation_missing_peers(buf, sizeof(buf), &declared, &fresh);
+	UT_ASSERT_EQ(rc, -1);
+	UT_ASSERT_EQ(declared, 0);
+	UT_ASSERT_EQ(fresh, 0);
+	UT_ASSERT_STR_EQ(buf, "unknown");
+
+	/* Odd seqlock (writer in progress) -> never guess, return unknown. */
+	pg_atomic_write_u64(&state->observed_bootstrap_seq, 3);
+	rc = cluster_reconfig_format_cold_formation_missing_peers(buf, sizeof(buf), &declared, &fresh);
+	UT_ASSERT_EQ(rc, -1);
+	UT_ASSERT_STR_EQ(buf, "unknown");
+
+	/* Zero declared nodes -> unknown. */
+	memset(ut_declared_set, 0, sizeof(ut_declared_set));
+	pg_atomic_write_u64(&state->observed_bootstrap_seq, 4);
+	rc = cluster_reconfig_format_cold_formation_missing_peers(buf, sizeof(buf), &declared, &fresh);
+	UT_ASSERT_EQ(rc, -1);
+	UT_ASSERT_STR_EQ(buf, "unknown");
+}
+
 int
 main(void)
 {
-	UT_PLAN(167);
+	UT_PLAN(169);
 	UT_RUN(test_stop_membership_terminal_peer_is_not_online_admission);
 	UT_RUN(test_stop_membership_preserves_all_nonliveness_requirements);
 	UT_RUN(test_stop_reconfig_shared_owners);
@@ -8941,6 +9033,8 @@ main(void)
 	UT_RUN(test_serving_formation_rechecks_epoch_after_owner_unlock);
 	UT_RUN(test_serving_formation_invalid_input_and_nonshared_refuse);
 	UT_RUN(test_serving_formation_legacy_capture_keeps_original_refusal_projection);
+	UT_RUN(test_cold_formation_missing_peers_matches_declared_and_fresh_view);
+	UT_RUN(test_cold_formation_missing_peers_unknown_fallback);
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;
 }

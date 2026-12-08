@@ -1,23 +1,4 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_tt_terminal_trace.c
- *	  Verify terminal transaction table trace records.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_tt_terminal_trace.c
- *
- * NOTES
- *	  Real TT publisher and diagnostic journal; only runtime/IO boundaries
- *	  are supplied.
- *
- *-------------------------------------------------------------------------
- */
+/* Real TT publisher and diagnostic journal; only runtime/IO boundaries are supplied. */
 int durable_fixture_main(int argc, char **argv);
 #define main durable_fixture_main
 #include "test_cluster_tt_durable.c"

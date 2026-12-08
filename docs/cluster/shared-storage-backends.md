@@ -25,6 +25,32 @@ those writes. Direct I/O bypasses buffered prefetch/writeback requests, so
 measure both read-heavy workloads and extension as well as steady overwrites
 on the intended filesystem before choosing a deployment setting.
 
+## Cross-Node Storage Rename Contract Verification
+
+In multi-node deployments with shared control-file authority, each node verifies
+during startup that the configured shared storage directory is visible across
+nodes and supports atomic rename visibility. The handshake waits up to
+`max(30000 ms, 3 * cluster.cssd_heartbeat_interval_ms)` and is independent of
+`cluster.cf_enqueue_timeout_ms`.
+
+If verification does not complete before the handshake timeout (for example,
+because a peer node has not started yet, the shared directory is misconfigured
+or isolated on one host, or shared-storage I/O stalls):
+
+- The node logs a `WARNING` identifying the target peer node, the effective
+  handshake timeout, and `cluster.cssd_heartbeat_interval_ms`.
+- Startup fails closed before entering the shared-configuration mount wait with
+  `FATAL` SQLSTATE `58R18` (`cluster_storage_contract_unverified`) and an
+  actionable `HINT`.
+- Peer nodes that already completed verification report missing peer states
+  every 5 seconds via `WARNING` while waiting for cluster mount completion, and
+  exit with `FATAL` SQLSTATE `53R08` when `cluster.phase3_timeout` expires.
+
+To resolve a `58R18` startup refusal, verify that all nodes mount the same
+shared storage directory with working atomic rename semantics, confirm that
+peer nodes start within the handshake window, check shared-storage health, and
+restart the cluster nodes.
+
 ## spec-6.0a Implementation Notes
 
 spec-6.0a lands the `block_device` production shared-storage backend on top of the `ClusterSharedFsOps` provider framework. The CI-portable path uses a regular-file raw image with `cluster.block_device_use_odirect=off`; production deployments should use a persistent block-device path with direct I/O enabled.

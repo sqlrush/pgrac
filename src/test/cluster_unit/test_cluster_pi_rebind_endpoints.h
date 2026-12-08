@@ -1,26 +1,7 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_pi_rebind_endpoints.h
- *	  Provide endpoints for past-image rebinding tests.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_pi_rebind_endpoints.h
- *
- * NOTES
- *	  A concrete history on one page. Each WAL mutation sets its own
- *	  persistent byte; replaying a prefix gives an independent oracle for
- *	  local coverage. The row with split endpoints is deliberate fault
- *	  injection. All normal intervals are installed through the product's
- *	  local WAL owner.
- *
- *-------------------------------------------------------------------------
- */
+/* A concrete history on one page. Each WAL mutation sets its own persistent
+ * byte; replaying a prefix gives an independent oracle for local coverage.
+ * The row with split endpoints is deliberate fault injection. All normal
+ * intervals are installed through the product's local WAL owner. */
 enum RebindPoint { PRIOR, FIRST, INSIDE, LAST, SUFFIX, INCOMING, FUTURE, POINT_COUNT };
 enum RebindFault {
 	CLEAN,

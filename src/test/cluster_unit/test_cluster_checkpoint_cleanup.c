@@ -188,8 +188,8 @@ UT_TEST(test_cleanup_failure_overrides_only_retryable_primary)
 	const ClusterControlRootResult primaries[]
 		= { CLUSTER_CONTROL_ROOT_OK_PRIMARY,		CLUSTER_CONTROL_ROOT_CAS_CONFLICT,
 			CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE,	CLUSTER_CONTROL_ROOT_RECONFIG_WAIT,
-			CLUSTER_CONTROL_ROOT_ADMISSION_PENDING, CLUSTER_CONTROL_ROOT_IDENTITY_MISMATCH,
-			CLUSTER_CONTROL_ROOT_RELEASE_UNCERTAIN };
+			CLUSTER_CONTROL_ROOT_ADMISSION_PENDING, CLUSTER_CONTROL_ROOT_WALR_UNAVAILABLE,
+			CLUSTER_CONTROL_ROOT_IDENTITY_MISMATCH, CLUSTER_CONTROL_ROOT_RELEASE_UNCERTAIN };
 	for (unsigned depth = 0; depth < 3; ++depth)
 		for (unsigned p = 0; p < lengthof(primaries); ++p)
 			for (unsigned action = 0; action <= ANCHOR + depth; ++action) {
@@ -209,7 +209,8 @@ UT_TEST(test_discard_refusal_is_hard_and_cleanup_is_once)
 {
 	const ClusterControlRootResult refusals[]
 		= { CLUSTER_CONTROL_ROOT_CAS_CONFLICT, CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE,
-			CLUSTER_CONTROL_ROOT_RECONFIG_WAIT, CLUSTER_CONTROL_ROOT_ADMISSION_PENDING };
+			CLUSTER_CONTROL_ROOT_RECONFIG_WAIT, CLUSTER_CONTROL_ROOT_ADMISSION_PENDING,
+			CLUSTER_CONTROL_ROOT_WALR_UNAVAILABLE };
 	for (unsigned depth = 0; depth < 3; ++depth)
 		for (unsigned r = 0; r < lengthof(refusals); ++r)
 			for (unsigned action = HISTORY; action <= ANCHOR + depth; ++action) {

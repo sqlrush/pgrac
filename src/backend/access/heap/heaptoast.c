@@ -402,8 +402,13 @@ toast_flatten_tuple(HeapTuple tup, TupleDesc tupleDesc)
 	new_tuple->t_data->t_infomask |=
 		tup->t_data->t_infomask & HEAP_XACT_MASK;
 	new_tuple->t_data->t_infomask2 &= ~HEAP2_XACT_MASK;
+#ifdef USE_PGRAC_CLUSTER
+	new_tuple->t_data->t_infomask2
+		|= tup->t_data->t_infomask2 & (HEAP2_XACT_MASK & ~HEAP2_CLUSTER_CLEANED_MASK);
+#else
 	new_tuple->t_data->t_infomask2 |=
 		tup->t_data->t_infomask2 & HEAP2_XACT_MASK;
+#endif
 
 	/*
 	 * Free allocated temp values

@@ -902,10 +902,153 @@ UT_TEST(test_resident_x_releases_unissued_reservation_before_pair_recheck)
 	UT_ASSERT_EQ(f.master.state->holder_status.valid, 2);
 }
 
+static ClusterPcmResourceXBootstrapRound xt_standalone_seed_round;
+
+static bool
+xt_seed_standalone_terminal_x(int master, int mode, int requester)
+{
+	ClusterPcmResourceXBootstrapRound *round;
+	ClusterPcmResourceXBootstrapRound old;
+
+	NM_REQUIRE(xt_seed(master, mode, requester));
+	round = &request_entry()->resource_x_bootstrap_round;
+	UT_ASSERT_EQ(round->phase, TEST_RX_BOOTSTRAP_PHASE_TERMINAL_X_CACHED);
+	old = *round;
+	/* Convert the seeded full-E X cover into an exact known-new standalone
+	 * TERMINAL_X_CACHED cover preserving all real master/grant authority. */
+	memset(round, 0, sizeof(*round));
+	round->phase = TEST_RX_BOOTSTRAP_PHASE_TERMINAL_X_CACHED;
+	round->current_master_node = old.current_master_node;
+	round->resource_formation = old.resource_formation;
+	round->master_session_incarnation = old.master_session_incarnation;
+	round->r4_record_generation = old.r4_record_generation;
+	round->requester_sender_connection_generation = old.requester_sender_connection_generation;
+	round->master_ingress_connection_generation = old.master_ingress_connection_generation;
+	round->highest_attempt_floor = old.highest_attempt_floor;
+	round->request = old.request;
+	round->accepted_base = old.accepted_base;
+	round->terminal_authority_generation = old.terminal_authority_generation;
+	round->cached_ownership_generation = old.cached_ownership_generation;
+	round->terminal_ref = old.terminal_ref;
+	xt_standalone_seed_round = *round;
+	return true;
+}
+
+static void
+xt_standalone_source_finished(void)
+{
+	ClusterPcmResourceXBootstrapRound *round = &request_entry()->resource_x_bootstrap_round;
+	ClusterPcmOwnSnapshot observed;
+	ResourceXAssertion assertion;
+	ResourceXCallerWitness caller = { 0 };
+	ResourceXDecodedFrame dispatch;
+	ResourceXAcquisitionRef terminal;
+	ResourceXBootstrapRoundAction action;
+	int sleeps;
+
+	xt_source_finished();
+	UT_ASSERT_EQ(round->phase, TEST_RX_BOOTSTRAP_PHASE_TERMINAL_X_CACHED);
+	UT_ASSERT_EQ(round->has_acquire_intent, 0);
+	UT_ASSERT_EQ(request_buf.pcm_state, PCM_STATE_N);
+	UT_ASSERT_EQ(request_buf.buffer_type, BUF_TYPE_PI);
+	UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0);
+	UT_ASSERT_EQ(cluster_bufmgr_pcm_own_snapshot(&request_buf, &observed), CLUSTER_PCM_OWN_OK);
+	UT_ASSERT(resource_x_assertion_init(&request_buf.tag, cluster_node_id, &assertion));
+	memset(&dispatch, 0, sizeof(dispatch));
+	memset(&terminal, 0, sizeof(terminal));
+	action = cluster_pcm_lock_resource_x_bootstrap_round_step_observed_exact(
+		&assertion, xt_standalone_seed_round.current_master_node,
+		xt_standalone_seed_round.resource_formation,
+		xt_standalone_seed_round.master_session_incarnation,
+		xt_standalone_seed_round.r4_record_generation,
+		xt_standalone_seed_round.requester_sender_connection_generation,
+		xt_standalone_seed_round.master_ingress_connection_generation, fake_pcm_clock_us + 5000000,
+		5000000, fake_pcm_clock_us, 1000, 0, 0, true, true, false, 0, &caller, &observed, &dispatch,
+		&terminal);
+	UT_ASSERT_EQ(action, RESOURCE_X_BOOTSTRAP_ROUND_PREDECESSOR_WAIT);
+	UT_ASSERT_EQ(round->phase, TEST_RX_BOOTSTRAP_PHASE_TERMINAL_X_CACHED);
+	sleeps = fake_cv_sleep_count;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_predecessor_wait_exact(
+					 &request_buf.tag, xt_standalone_seed_round.current_master_node,
+					 xt_standalone_seed_round.master_session_incarnation,
+					 xt_standalone_seed_round.resource_formation, 0, fake_pcm_clock_us + 5000000,
+					 2000),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(fake_cv_sleep_count, sleeps + 1);
+	UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	/* Watch entry->wait_cv across the real Master-generated SOURCE_SETTLEMENT_V2. */
+	fake_cv_watch = &request_entry()->wait_cv;
+	fake_cv_watch_broadcasts = 0;
+}
+
+static bool
+xt_standalone_holder_role(int master, int requester, int mode)
+{
+	ClusterPcmResourceXBootstrapRound *round;
+	ClusterPcmOwnSnapshot observed;
+	ResourceXAssertion assertion;
+	ResourceXCallerWitness caller = { 0 };
+	ResourceXDecodedFrame dispatch;
+	ResourceXAcquisitionRef terminal;
+	int sleeps;
+	bool ok = nt_holder(master, requester, mode);
+
+	fake_cv_watch = NULL;
+	NM_REQUIRE(ok);
+	round = &request_entry()->resource_x_bootstrap_round;
+	UT_ASSERT_EQ(round->phase, TEST_RX_BOOTSTRAP_PHASE_EMPTY);
+	UT_ASSERT_EQ(round->cancelled_attempt_floor, xt_standalone_seed_round.highest_attempt_floor);
+	UT_ASSERT(fake_cv_watch_broadcasts > 0);
+	sleeps = fake_cv_sleep_count;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_predecessor_wait_exact(
+					 &request_buf.tag, xt_standalone_seed_round.current_master_node,
+					 xt_standalone_seed_round.master_session_incarnation,
+					 xt_standalone_seed_round.resource_formation, 0, fake_pcm_clock_us + 5000000,
+					 2000),
+				 RESOURCE_X_APPLY_DUPLICATE);
+	UT_ASSERT_EQ(fake_cv_sleep_count, sleeps);
+	UT_ASSERT_EQ(cluster_bufmgr_pcm_own_snapshot(&request_buf, &observed), CLUSTER_PCM_OWN_OK);
+	UT_ASSERT(resource_x_assertion_init(&request_buf.tag, cluster_node_id, &assertion));
+	memset(&dispatch, 0, sizeof(dispatch));
+	memset(&terminal, 0, sizeof(terminal));
+	MyBackendType = B_BACKEND;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_step_observed_exact(
+					 &assertion, xt_standalone_seed_round.current_master_node,
+					 xt_standalone_seed_round.resource_formation,
+					 xt_standalone_seed_round.master_session_incarnation,
+					 xt_standalone_seed_round.r4_record_generation,
+					 xt_standalone_seed_round.requester_sender_connection_generation,
+					 xt_standalone_seed_round.master_ingress_connection_generation,
+					 fake_pcm_clock_us + 5000000, 5000000, fake_pcm_clock_us, 1000, 0, 0, true,
+					 true, false, 0, &caller, &observed, &dispatch, &terminal),
+				 RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST);
+	UT_ASSERT_EQ(dispatch.common.assertion_sequence,
+				 xt_standalone_seed_round.highest_attempt_floor + 1);
+	return true;
+}
+
+UT_TEST(test_remote_X_revokes_standalone_terminal_x_wakes_local_waiter)
+{
+	nt_source_mode = PCM_STATE_X;
+	nt_target_mode = PCM_STATE_X;
+	nt_seed_holder = xt_seed_standalone_terminal_x;
+	nt_source_finished = xt_standalone_source_finished;
+	nt_holder_role = xt_standalone_holder_role;
+	nt_keep_seed_bytes = true;
+	nt_requester = xt_requester;
+	/* Mode 4 exercises real Master SOURCE_SETTLEMENT_V2 arriving before the
+	 * image send callback completes (LOCAL_WAIT -> settlement_retry -> tick). */
+	nt_run(4);
+	nt_holder_role = nt_holder;
+	nt_seed_holder = nm_parent_as;
+	nt_source_finished = NULL;
+}
+
 int
 main(void)
 {
-	UT_PLAN(18);
+	UT_PLAN(19);
+	UT_RUN(test_remote_X_revokes_standalone_terminal_x_wakes_local_waiter);
 	UT_RUN(test_resident_x_releases_unissued_reservation_before_pair_recheck);
 	UT_RUN(test_published_control_s_loan_cancel_with_closed_gate);
 	UT_RUN(test_published_control_s_loan_cancel_with_replaced_formation);

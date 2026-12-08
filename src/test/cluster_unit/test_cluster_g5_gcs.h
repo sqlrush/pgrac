@@ -1,31 +1,14 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_g5_gcs.h
- *	  Supply backend services for legacy cache request tests.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_g5_gcs.h
- *
- * NOTES
- *	  The legacy requester fixture supplies backend error handling and the
- *	  unexercised reply/CR boundaries. The owners under test live in the
- *	  other translation unit.
- *
- *-------------------------------------------------------------------------
- */
+/* The legacy requester fixture supplies backend error handling and the
+ * unexercised reply/CR boundaries. The owners under test live in the other
+ * translation unit. */
 #define main g5_route_fixture_main
+int g5_route_fixture_main(void);
 #define cluster_grd_outbound_enqueue_backend_msg g5_unused_route_enqueue
 #define cluster_lms_outbound_try_enqueue g5_unused_route_try_enqueue
 #define cluster_lms_outbound_wait_capacity g5_unused_route_wait_capacity
 #define cluster_lms_outbound_enqueue_cap_bound g5_unused_route_enqueue_cap_bound
 #define cluster_lms_outbound_enqueue_zero_block_reply_cap_bound                                    \
-	g5_unused_route_enqueue_zero_block_reply_cap_bound
+	g5_unused_route_enqueue_zero_reply_cap_bound
 #define cluster_gcs_block_payload_shard g5_unused_route_shard
 #define cluster_lms_shard_for_tag g5_unused_route_tag_shard
 #define cluster_ic_get_msg_type_info g5_unused_route_msg_info
@@ -61,7 +44,7 @@ g5_reset_runtime(void)
 	route_ereport_sqlstate = 0;
 	route_ereport_caught = false;
 	route_test_epoch = UT_FORMATION_EPOCH;
-	route_exit_cleanup = NULL;
+	route_exit_cleanup_reset();
 	reply_lock_acquire_calls = reply_lock_release_calls = 0;
 }
 

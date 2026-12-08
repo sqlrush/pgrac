@@ -1,26 +1,11 @@
 /*-------------------------------------------------------------------------
- *
  * test_cluster_resource_x_decision_send.c
- *	  Test transport of conditional acquisition decisions.
+ *    Complete conditional frames in the original master transport owners.
  *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_resource_x_decision_send.c
- *
- * NOTES
- *	  Complete conditional frames in the original master transport owners.
- *
- *	  The real PCM object, codec, scheduler and callback implementations
- *	  run. Only the future conditional publisher is replaced by explicit
- *	  typed frame injection into the original containers, located by an
- *	  actual old intent. This does not qualify conditional authority,
- *	  holder witnesses or native C.
- *
+ * The real PCM object, codec, scheduler and callback implementations run.
+ * Only the future conditional publisher is replaced by explicit typed frame
+ * injection into the original containers, located by an actual old intent.
+ * This does not qualify conditional authority, holder witnesses or native C.
  *-------------------------------------------------------------------------
  */
 int pcm_decision_fixture_main(void);

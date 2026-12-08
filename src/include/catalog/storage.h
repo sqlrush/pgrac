@@ -10,14 +10,8 @@
  * src/include/catalog/storage.h
  *
  *-------------------------------------------------------------------------
- */
-
-/*
- * PGRAC MODIFICATIONS
- * Modified by: SqlRush <sqlrush@gmail.com>
- *
- * Declare checks for cluster-backed storage transactions, drains and
- * DDL.
+ 
+ * PGRAC: cluster modifications
  */
 #ifndef STORAGE_H
 #define STORAGE_H

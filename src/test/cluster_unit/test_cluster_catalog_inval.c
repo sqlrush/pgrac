@@ -31,9 +31,11 @@ GetCurrentTransactionNestLevel(void)
 {
 	return test_current_tx_nest_level;
 }
+#ifdef USE_ASSERT_CHECKING
 void
 AssertCouldGetRelation(void)
 {}
+#endif
 void *
 MemoryContextAlloc(MemoryContext context, Size size)
 {

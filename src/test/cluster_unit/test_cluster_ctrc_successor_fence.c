@@ -104,6 +104,7 @@ seed_mx_scope(ClusterCtrcReceipt *predecessor, uint64 *serial)
 	target.publication_acquisition_epoch = 19;
 	target.relation_persistence = 'p';
 	target.needs_wal = true;
+	MemSet(target.space_incarnation, 0x3c, sizeof(target.space_incarnation));
 	target.intended_descriptor_hash = 88;
 	if (cluster_ctrc_receipt_prepare_shared(&origin->key, &origin->touched[0],
 											origin->grant_generation, &publication, &target,
@@ -182,6 +183,12 @@ UT_TEST(test_original_finite_cleaner_can_publish_its_exact_successor)
 	UT_ASSERT(ctrc_participant_index(&survivor_origin->key, 0, &pi));
 	UT_ASSERT_EQ(ctrc_participant_entries()[pi].receipt_count, 1);
 	UT_ASSERT_EQ(ctrc_participant_entries()[pi].applied_count, 1);
+	UT_ASSERT_NE(ctrc_participant_receipt_heads()[pi], 0);
+	UT_ASSERT_EQ(memcmp(ctrc_receipt_entries()[ctrc_participant_receipt_heads()[pi] - 1]
+							.target.space_incarnation,
+						predecessor.target.space_incarnation,
+						sizeof(predecessor.target.space_incarnation)),
+				 0);
 	/* The same background role must not grant arbitrary new publication. */
 	UT_ASSERT_EQ(prepare_fixture_receipt(survivor_origin, 302, &unrelated),
 				 CLUSTER_CTRC_PREPARE_REFUSED);
@@ -192,7 +199,7 @@ UT_TEST(test_original_finite_cleaner_can_publish_its_exact_successor)
 
 UT_TEST(test_successor_requires_exact_live_predecessor_attempt)
 {
-	for (unsigned kind = 0; kind < 7; kind++) {
+	for (unsigned kind = 0; kind < 8; kind++) {
 		ClusterCtrcReceipt predecessor;
 		ClusterCtrcTransferState transfer;
 		uint64 serial = 0, pi;
@@ -219,6 +226,10 @@ UT_TEST(test_successor_requires_exact_live_predecessor_attempt)
 			break;
 		case 6:
 			fail_survivor_proof = true;
+			break;
+		case 7:
+			MemSet(predecessor.target.space_incarnation, 0,
+				   sizeof(predecessor.target.space_incarnation));
 			break;
 		}
 		UT_ASSERT(!prepare_successor(&predecessor, &transfer));

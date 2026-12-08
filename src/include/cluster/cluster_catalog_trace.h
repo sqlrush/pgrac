@@ -1,23 +1,4 @@
-/*-------------------------------------------------------------------------
- *
- * cluster_catalog_trace.h
- *	  Relation-scoped catalog trace interface.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/include/cluster/cluster_catalog_trace.h
- *
- * NOTES
- *	  Relation-scoped, passive catalog diagnostics. An empty list disables
- *	  tracing.
- *
- *-------------------------------------------------------------------------
- */
+/* Relation-scoped, passive catalog diagnostics. An empty list disables tracing. */
 #ifndef CLUSTER_CATALOG_TRACE_H
 #define CLUSTER_CATALOG_TRACE_H
 #include "access/htup.h"

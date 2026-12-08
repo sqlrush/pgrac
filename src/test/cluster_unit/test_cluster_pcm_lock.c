@@ -675,6 +675,7 @@ static bool object_drop_retired;
 static bool object_origin_discard;
 static RelFileLocator object_drop_locator;
 static unsigned object_drop_queries;
+static void (*object_drop_query_hook)(RelFileLocator locator);
 bool cluster_ko_directory_drop_retired_v3(RelFileLocator locator);
 #ifndef Z_PCM_ORIGINAL_KO
 bool
@@ -682,6 +683,8 @@ cluster_ko_directory_drop_retired_v3(RelFileLocator locator)
 {
 	UT_ASSERT_EQ(fake_lwlock_depth, 0);
 	object_drop_queries++;
+	if (object_drop_query_hook != NULL)
+		object_drop_query_hook(locator);
 	return object_drop_retired && RelFileLocatorEquals(locator, object_drop_locator);
 }
 bool cluster_ko_local_drop_discard_current_v4(RelFileLocator locator);
@@ -919,6 +922,7 @@ reset_fake_pcm_runtime(int max_entries)
 	object_drop_retired = object_origin_discard = false;
 	memset(&object_drop_locator, 0, sizeof(object_drop_locator));
 	object_drop_queries = 0;
+	object_drop_query_hook = NULL;
 	cluster_interconnect_tier = CLUSTER_IC_TIER_1;
 	object_admission_allowed = true;
 	object_current_continuation = false;
@@ -1518,6 +1522,12 @@ cluster_injection_run(const char *name)
 																fake_acquire_entry_handoff_target),
 					 1);
 	}
+}
+
+bool
+cluster_injection_is_armed(const char *name pg_attribute_unused())
+{
+	return false;
 }
 
 /* PGRAC spec-2.32 D5 stubs:  cluster_pcm_lock.c now calls cluster_gcs
@@ -12417,6 +12427,98 @@ UT_TEST(test_queued_acquire_publishes_disk_after_storage_or_structural_PI_retire
 	assert_queued_acquire_after_pi_retirement(true, false);
 	assert_queued_acquire_after_pi_retirement(false, true);
 	assert_queued_acquire_after_pi_retirement(true, true);
+}
+
+/* A22: the checkpointer can be asleep when the original acquire becomes
+ * the canonical storage waiter. Re-enter its actual snapshot at the wake. */
+static BufferTag pi_waiter_tag;
+static unsigned pi_waiter_wakes;
+
+static void
+observe_pi_waiter_wake(Latch *latch)
+{
+	ClusterPcmPiStorageCutV1 cut = { 0 };
+
+	UT_ASSERT(latch == ProcGlobal->checkpointerLatch);
+	UT_ASSERT_EQ(fake_lwlock_depth, 0);
+	UT_ASSERT(cluster_pcm_lock_pi_storage_snapshot_v1(pi_waiter_tag, &cut));
+	UT_ASSERT_EQ(cut.waiting.assertion_sequence, 6268);
+	UT_ASSERT_EQ(cut.waiting.assertion.requester_node, 0);
+	UT_ASSERT_EQ(cut.pi_holders_bitmap, 1);
+	pi_waiter_wakes++;
+}
+
+UT_TEST(test_space_canonical_pi_waiter_wakes_writeback_once)
+{
+	BufferTag tag = { .spcOid = 1663,
+					  .dbOid = 5,
+					  .relNumber = 1247,
+					  .forkNum = SPACE_FORKNUM,
+					  .blockNum = 0 };
+	PROC_HDR registry = { 0 };
+	Latch latch = { 0 };
+	PROC_HDR *saved = ProcGlobal;
+	uint64 saved_session = ut_master_session;
+	int saved_node = cluster_node_id;
+
+	for (int pi = 0; pi <= 1; pi++) {
+		ResourceXDecodedFrame request, decoded, outbound;
+		ResourceXWireReject why;
+		uint8 bytes[RESOURCE_X_ACQUIRE_V3_BYTES];
+		uint16 len = 0;
+		ResourceXBootstrapWork work;
+		ResourceXAcquireDecisionPlan plan;
+
+		reset_fake_pcm_runtime(4);
+		cluster_shared_config = true;
+		cluster_node_id = 1;
+		ut_master_session = UINT64CONST(849826531263710);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(2),
+					 RESOURCE_X_APPLY_APPLIED);
+		if (pi)
+			UT_ASSERT(cluster_gcs_block_master_rebuild_from_redeclare(
+				tag, PCM_STATE_N, InvalidXLogRecPtr, InvalidScn, 0, 1));
+		request = make_resource_x_acquire_request(tag, 0, RESOURCE_X_ACQUIRE_FIRST_FILL,
+												  PCM_STATE_N, PCM_STATE_S);
+		request.common.semantic_crc32c = 0;
+		request.common.assertion_sequence = 6268;
+		request.common.master_session_incarnation = ut_master_session;
+		request.common.resource_formation = 2;
+		request.body.acquire_intent.cluster_epoch = 1;
+		request.body.acquire_intent.r4_generation = 6;
+		request.body.acquire_intent.requester_incarnation = UINT64CONST(849826531263858);
+		request.body.acquire_intent.base_generation = 2;
+		request.body.acquire_intent.reservation_token = 1;
+		UT_ASSERT(cluster_resource_x_wire_encode(RESOURCE_X_MSG_ASSERT_X, &request, bytes,
+												 sizeof(bytes), &len, &why));
+		UT_ASSERT(
+			cluster_resource_x_wire_decode(RESOURCE_X_MSG_ASSERT_X, bytes, len, &decoded, &why));
+
+		pi_waiter_tag = tag;
+		pi_waiter_wakes = 0;
+		registry.checkpointerLatch = &latch;
+		ProcGlobal = &registry;
+		source_drain_latch_hook = observe_pi_waiter_wake;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_request_exact(
+						 &decoded, 0, 1, 6, ut_master_session, 1,
+						 decoded.body.acquire_intent.requester_incarnation, &outbound),
+					 RESOURCE_X_APPLY_APPLIED);
+		UT_ASSERT_EQ(pi_waiter_wakes, 0);
+		work = bootstrap_next_work();
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_resume_exact(&work, &outbound),
+					 RESOURCE_X_APPLY_APPLIED);
+		UT_ASSERT_EQ(pi_waiter_wakes, pi);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_resume_exact(&work, &outbound),
+					 RESOURCE_X_APPLY_DUPLICATE);
+		UT_ASSERT_EQ(pi_waiter_wakes, pi);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_acquire_decision_plan_exact(&work, NULL, &plan),
+					 pi ? RESOURCE_X_APPLY_BAD_STATE : RESOURCE_X_APPLY_APPLIED);
+		source_drain_latch_hook = NULL;
+		ProcGlobal = saved;
+		cluster_shared_config = false;
+	}
+	ut_master_session = saved_session;
+	cluster_node_id = saved_node;
 }
 
 UT_TEST(test_pi_storage_cut_allows_waiting_storage_x_without_grant)
@@ -27403,11 +27505,1145 @@ UT_TEST(test_complete_request_reconfiguration_preserves_semantic_debt_after_phys
 	}
 }
 
+/* Helper for Defect 1 draft -> bound full-E promotion tests:
+ * creates an unsent bootstrap draft (flags=REMOTE_ADMISSION, N->X, crc=0),
+ * lets a concurrent follower bind to that draft, then runs bind_acquire. */
+extern uint64 cluster_pcm_rx_draft_promote_count;
+extern uint64 cluster_pcm_rx_caller_draft_reobserve_count;
+extern uint64 cluster_pcm_rx_caller_draft_reject_count;
+
+static bool
+setup_draft_follower_and_promote(BufferTag tag, PcmState observed, PcmState target, uint8 path,
+								 ResourceXDecodedFrame *request_out,
+								 ResourceXDecodedFrame *legacy_out, ResourceXIntentSlot *ticket_out,
+								 ResourceXCallerWitness *caller_out,
+								 struct StopPcmEntryLayout **entry_out)
+{
+	ResourceXAssertion assertion;
+	ResourceXAcquisitionRef terminal;
+	ResourceXWireReject reject;
+	uint8 bytes[RESOURCE_X_ACQUIRE_V3_BYTES];
+	uint16 len = 0;
+
+	reset_fake_pcm_runtime(4);
+	cluster_node_id = 1;
+	fake_pcm_clock_us = 100;
+	memset(caller_out, 0, sizeof(*caller_out));
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT(resource_x_assertion_init(&tag, 1, &assertion));
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_step_exact(
+					 &assertion, 0, 17, 31, 77, 51, 61, 9000000, 8900000, 100, 10000, false, 0,
+					 legacy_out, &terminal),
+				 RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST);
+	UT_ASSERT_EQ(legacy_out->common.flags, RESOURCE_X_COMMON_FLAG_REMOTE_ADMISSION);
+	UT_ASSERT_EQ(legacy_out->common.observed_mode, PCM_STATE_N);
+	UT_ASSERT_EQ(legacy_out->common.target_mode, PCM_STATE_X);
+	UT_ASSERT_EQ(legacy_out->common.semantic_crc32c, UINT32_C(0));
+	/* Concurrent follower joins the unsent draft before requester_send_begin. */
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_caller_observe_exact(&assertion, 17, 31, 77, caller_out),
+		RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(caller_out->joined_request.assertion_sequence,
+				 legacy_out->common.assertion_sequence);
+	UT_ASSERT_EQ(caller_out->joined_request.flags, RESOURCE_X_COMMON_FLAG_REMOTE_ADMISSION);
+
+	*request_out = make_resource_x_acquire_request(tag, 1, path, observed, target);
+	request_out->common = legacy_out->common;
+	request_out->common.flags = 0;
+	request_out->common.observed_mode = observed;
+	request_out->common.target_mode = target;
+	request_out->common.semantic_crc32c = 0;
+	request_out->body.acquire_intent.cluster_epoch = 17;
+	UT_ASSERT(cluster_resource_x_wire_encode(RESOURCE_X_MSG_ASSERT_X, request_out, bytes,
+											 sizeof(bytes), &len, &reject));
+	UT_ASSERT(
+		cluster_resource_x_wire_decode(RESOURCE_X_MSG_ASSERT_X, bytes, len, request_out, &reject));
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_requester_send_begin_until_exact(
+					 request_out, 0, 1, 101, 9000000, ticket_out),
+				 RESOURCE_X_INTENT_STAGED);
+	*entry_out = (struct StopPcmEntryLayout *)hash_search((HTAB *)&fake_pcm_htab_token, &tag,
+														  HASH_FIND, NULL);
+	UT_ASSERT(*entry_out != NULL);
+	return !ut_current_failed;
+}
+
+UT_TEST(test_resource_x_caller_draft_promoted_n_to_x_reobserves)
+{
+	BufferTag tag = make_tag(818);
+	ResourceXDecodedFrame request, legacy, dispatch;
+	ResourceXIntentSlot ticket;
+	ResourceXCallerWitness caller, caller_step, caller_wait;
+	ResourceXAcquisitionRef terminal;
+	struct StopPcmEntryLayout *entry = NULL;
+	uint64 attempt, reobserve_before, promote_before;
+
+	if (!setup_draft_follower_and_promote(tag, PCM_STATE_N, PCM_STATE_X,
+										  RESOURCE_X_ACQUIRE_RESIDENT, &request, &legacy, &ticket,
+										  &caller, &entry))
+		return;
+	attempt = caller.joined_request.assertion_sequence;
+	caller_step = caller;
+	caller_wait = caller;
+	reobserve_before = cluster_pcm_rx_caller_draft_reobserve_count;
+	promote_before = cluster_pcm_rx_draft_promote_count;
+
+	/* Exact Defect 1 site: caller_observe_exact drops draft witness -> DUPLICATE. */
+	cluster_trace_tx_identity = true;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_caller_observe_exact(&legacy.common.logical_assertion,
+																  17, 31, 77, &caller),
+				 RESOURCE_X_APPLY_DUPLICATE);
+	cluster_trace_tx_identity = false;
+	UT_ASSERT_EQ(cluster_pcm_rx_caller_draft_reobserve_count, reobserve_before + 1);
+	UT_ASSERT_EQ(cluster_pcm_rx_draft_promote_count, promote_before + 1);
+	UT_ASSERT_EQ(caller.joined_request.assertion_sequence, UINT64_C(0));
+	UT_ASSERT_EQ(caller.failed_attempt, UINT64_C(0));
+	UT_ASSERT_EQ(caller.reobserve_attempt, attempt);
+	UT_ASSERT_EQ(caller.reobserve_reason, PCM_RX_WAIT_OBSERVATION);
+
+	/* Re-observing binds cleanly to the promoted full-E round (flags == 0). */
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_caller_observe_exact(&legacy.common.logical_assertion,
+																  17, 31, 77, &caller),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(caller.joined_request.assertion_sequence, attempt);
+	UT_ASSERT_EQ(caller.joined_request.flags, UINT16_C(0));
+
+	/* Other pcm_resource_x_caller_observe_locked entry points also re-observe cleanly. */
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_step_caller_exact(
+					 &legacy.common.logical_assertion, 0, 17, 31, 77, 51, 61, 9000000, 8900000, 102,
+					 10000, 0, 0, false, true, false, 0, &caller_step, &dispatch, &terminal),
+				 RESOURCE_X_BOOTSTRAP_ROUND_REOBSERVE);
+	UT_ASSERT_EQ(cluster_pcm_rx_caller_draft_reobserve_count, reobserve_before + 2);
+	UT_ASSERT_EQ(caller_step.joined_request.assertion_sequence, UINT64_C(0));
+	UT_ASSERT_EQ(caller_step.reobserve_attempt, attempt);
+
+	fake_cv_sleep_count = 0;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_wait_caller_exact(
+					 &legacy.common.logical_assertion, 0, 17, 31, 77, 51, 61, 10000, 9000000, 1,
+					 &caller_wait),
+				 RESOURCE_X_APPLY_DUPLICATE);
+	UT_ASSERT_EQ(cluster_pcm_rx_caller_draft_reobserve_count, reobserve_before + 3);
+	UT_ASSERT_EQ(fake_cv_sleep_count, 0);
+	UT_ASSERT_EQ(caller_wait.joined_request.assertion_sequence, UINT64_C(0));
+	UT_ASSERT_EQ(caller_wait.reobserve_attempt, attempt);
+}
+
+UT_TEST(test_resource_x_caller_draft_promoted_s_to_x_reobserves)
+{
+	BufferTag tag = make_tag(819);
+	ResourceXDecodedFrame request, legacy;
+	ResourceXIntentSlot ticket;
+	ResourceXCallerWitness caller;
+	struct StopPcmEntryLayout *entry = NULL;
+	uint64 attempt;
+
+	if (!setup_draft_follower_and_promote(tag, PCM_STATE_S, PCM_STATE_X,
+										  RESOURCE_X_ACQUIRE_RESIDENT, &request, &legacy, &ticket,
+										  &caller, &entry))
+		return;
+	attempt = caller.joined_request.assertion_sequence;
+
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_caller_observe_exact(&legacy.common.logical_assertion,
+																  17, 31, 77, &caller),
+				 RESOURCE_X_APPLY_DUPLICATE);
+	UT_ASSERT_EQ(caller.joined_request.assertion_sequence, UINT64_C(0));
+	UT_ASSERT_EQ(caller.reobserve_attempt, attempt);
+	UT_ASSERT_EQ(caller.reobserve_reason, PCM_RX_WAIT_OBSERVATION);
+
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_caller_observe_exact(&legacy.common.logical_assertion,
+																  17, 31, 77, &caller),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(caller.joined_request.assertion_sequence, attempt);
+	UT_ASSERT_EQ(caller.joined_request.observed_mode, PCM_STATE_S);
+	UT_ASSERT_EQ(caller.joined_request.target_mode, PCM_STATE_X);
+	UT_ASSERT_EQ(caller.joined_request.flags, UINT16_C(0));
+}
+
+UT_TEST(test_resource_x_caller_draft_promoted_n_to_s_and_resident_s_reobserves)
+{
+	BufferTag tag = make_tag(820);
+	ResourceXDecodedFrame request, legacy;
+	ResourceXIntentSlot ticket;
+	ResourceXCallerWitness caller, caller_settled_s;
+	struct StopPcmEntryLayout *entry = NULL;
+	ClusterPcmResourceXBootstrapRound *round;
+	uint64 attempt;
+
+	if (!setup_draft_follower_and_promote(tag, PCM_STATE_N, PCM_STATE_S,
+										  RESOURCE_X_ACQUIRE_FIRST_FILL, &request, &legacy, &ticket,
+										  &caller, &entry))
+		return;
+	attempt = caller.joined_request.assertion_sequence;
+	caller_settled_s = caller;
+
+	/* Subcase A: in-flight N->S promoted round. */
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_caller_observe_exact(&legacy.common.logical_assertion,
+																  17, 31, 77, &caller),
+				 RESOURCE_X_APPLY_DUPLICATE);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_caller_observe_exact(&legacy.common.logical_assertion,
+																  17, 31, 77, &caller),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(caller.joined_request.observed_mode, PCM_STATE_N);
+	UT_ASSERT_EQ(caller.joined_request.target_mode, PCM_STATE_S);
+	UT_ASSERT_EQ(caller.joined_request.flags, UINT16_C(0));
+
+	/* Subcase B: N->S already settled into resident_s_authorized == 1. */
+	UT_ASSERT(cluster_pcm_lock_resource_x_requester_send_complete_exact(&ticket, true, 102));
+	round = &entry->resource_x_bootstrap_round;
+	round->has_acquire_intent = 0;
+	round->resident_s_authorized = 1;
+	round->delivery_executor_purpose = RESOURCE_X_DELIVERY_ACQUIRE_READ_SETTLED;
+	round->acquire_read_receipt.authority_generation = 10;
+	round->delivery_target.generation = round->acquire_intent.base_generation + 1;
+	round->delivery_target.reservation_token = round->acquire_intent.reservation_token;
+	round->delivery_target.buffer_id_plus_one = (uint32)round->acquire_intent.buffer_id + 1;
+	round->delivery_target.flags = 0;
+
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_caller_observe_exact(&legacy.common.logical_assertion,
+																  17, 31, 77, &caller_settled_s),
+				 RESOURCE_X_APPLY_DUPLICATE);
+	UT_ASSERT_EQ(caller_settled_s.joined_request.assertion_sequence, UINT64_C(0));
+	UT_ASSERT_EQ(caller_settled_s.reobserve_attempt, attempt);
+	/* Re-observing sees resident_s_authorized == 1 and stays unbound for S->X. */
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_caller_observe_exact(&legacy.common.logical_assertion,
+																  17, 31, 77, &caller_settled_s),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(caller_settled_s.joined_request.assertion_sequence, UINT64_C(0));
+}
+
+UT_TEST(test_resource_x_caller_draft_promoted_terminal_x_cached_reobserves)
+{
+	BufferTag tag = make_tag(821);
+	ResourceXDecodedFrame request, legacy;
+	ResourceXIntentSlot ticket;
+	ResourceXCallerWitness caller;
+	struct StopPcmEntryLayout *entry = NULL;
+	ClusterPcmResourceXBootstrapRound *round;
+	uint64 attempt;
+
+	if (!setup_draft_follower_and_promote(tag, PCM_STATE_N, PCM_STATE_X,
+										  RESOURCE_X_ACQUIRE_RESIDENT, &request, &legacy, &ticket,
+										  &caller, &entry))
+		return;
+	attempt = caller.joined_request.assertion_sequence;
+	UT_ASSERT(cluster_pcm_lock_resource_x_requester_send_complete_exact(&ticket, true, 102));
+
+	round = &entry->resource_x_bootstrap_round;
+	round->phase = UINT8_C(4); /* RESOURCE_X_BOOTSTRAP_ROUND_TERMINAL_X_CACHED */
+	round->delivery_executor_purpose = RESOURCE_X_DELIVERY_ACQUIRE_READ_SETTLED;
+	round->accepted_base = 9;
+	round->terminal_authority_generation = 10;
+	round->cached_ownership_generation = round->acquire_intent.base_generation + 1;
+	round->terminal_ref.assertion = round->request.logical_assertion;
+	round->terminal_ref.formation = round->resource_formation;
+	round->terminal_ref.acquisition_generation = round->request.assertion_sequence;
+	round->acquire_read_receipt.authority_generation = 10;
+	round->delivery_target.generation = round->acquire_intent.base_generation + 1;
+	round->delivery_target.reservation_token = round->acquire_intent.reservation_token;
+	round->delivery_target.buffer_id_plus_one = (uint32)round->acquire_intent.buffer_id + 1;
+	round->delivery_target.flags = 0;
+
+	/* Dropping draft grants nothing; follower re-observes unbound against TERMINAL_X_CACHED. */
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_caller_observe_exact(&legacy.common.logical_assertion,
+																  17, 31, 77, &caller),
+				 RESOURCE_X_APPLY_DUPLICATE);
+	UT_ASSERT_EQ(caller.joined_request.assertion_sequence, UINT64_C(0));
+	UT_ASSERT_EQ(caller.reobserve_attempt, attempt);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_caller_observe_exact(&legacy.common.logical_assertion,
+																  17, 31, 77, &caller),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(caller.joined_request.assertion_sequence, UINT64_C(0));
+}
+
+UT_TEST(test_resource_x_caller_draft_promoted_failed_round_stays_recovery_blocked)
+{
+	BufferTag tag = make_tag(822);
+	ResourceXDecodedFrame request, legacy;
+	ResourceXIntentSlot ticket;
+	ResourceXCallerWitness caller;
+	struct StopPcmEntryLayout *entry = NULL;
+	uint64 attempt;
+
+	if (!setup_draft_follower_and_promote(tag, PCM_STATE_N, PCM_STATE_X,
+										  RESOURCE_X_ACQUIRE_RESIDENT, &request, &legacy, &ticket,
+										  &caller, &entry))
+		return;
+	attempt = caller.joined_request.assertion_sequence;
+
+	/* Even after valid bind_acquire, FAILED_CLOSED / failed_attempt_floor wins first. */
+	{
+		uint64 reobserve_before = cluster_pcm_rx_caller_draft_reobserve_count;
+
+		entry->resource_x_bootstrap_round.phase
+			= UINT8_C(5); /* RESOURCE_X_BOOTSTRAP_ROUND_FAILED_CLOSED */
+		entry->resource_x_bootstrap_round.failed_attempt_floor = attempt;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_caller_observe_exact(
+						 &legacy.common.logical_assertion, 17, 31, 77, &caller),
+					 RESOURCE_X_APPLY_RECOVERY_BLOCKED);
+		UT_ASSERT_EQ(cluster_pcm_rx_caller_draft_reobserve_count, reobserve_before);
+		UT_ASSERT_EQ(caller.failed_attempt, attempt);
+		UT_ASSERT_EQ(caller.joined_request.assertion_sequence, attempt);
+	}
+}
+
+UT_TEST(test_resource_x_caller_draft_promoted_binding_generation_change_stays_stale)
+{
+	BufferTag tag = make_tag(823);
+	ResourceXDecodedFrame request, legacy;
+	ResourceXIntentSlot ticket;
+	ResourceXCallerWitness caller;
+	struct StopPcmEntryLayout *entry = NULL;
+	uint64 attempt;
+
+	if (!setup_draft_follower_and_promote(tag, PCM_STATE_N, PCM_STATE_X,
+										  RESOURCE_X_ACQUIRE_RESIDENT, &request, &legacy, &ticket,
+										  &caller, &entry))
+		return;
+	attempt = caller.joined_request.assertion_sequence;
+
+	entry->binding_generation++;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_caller_observe_exact(&legacy.common.logical_assertion,
+																  17, 31, 77, &caller),
+				 RESOURCE_X_APPLY_STALE);
+	UT_ASSERT_EQ(caller.joined_request.assertion_sequence, attempt);
+}
+
+UT_TEST(test_resource_x_caller_draft_promoted_lineage_drift_stays_stale)
+{
+	for (int axis = 0; axis < 6; axis++) {
+		BufferTag tag = make_tag(824 + axis);
+		ResourceXDecodedFrame request, legacy;
+		ResourceXIntentSlot ticket;
+		ResourceXCallerWitness caller;
+		struct StopPcmEntryLayout *entry = NULL;
+		uint64 formation = 17, session = 31, r4 = 77;
+
+		if (!setup_draft_follower_and_promote(tag, PCM_STATE_N, PCM_STATE_X,
+											  RESOURCE_X_ACQUIRE_RESIDENT, &request, &legacy,
+											  &ticket, &caller, &entry))
+			return;
+		switch (axis) {
+		case 0:
+			formation = 18;
+			break;
+		case 1:
+			session = 32;
+			break;
+		case 2:
+			r4 = 78;
+			break;
+		case 3:
+			caller.master_node = 2;
+			break;
+		case 4:
+			caller.joined_request.sender_connection_generation = 52;
+			break;
+		case 5:
+			caller.master_ingress_connection_generation = 62;
+			break;
+		}
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_caller_observe_exact(
+						 &legacy.common.logical_assertion, formation, session, r4, &caller),
+					 RESOURCE_X_APPLY_STALE);
+	}
+}
+
+UT_TEST(test_resource_x_caller_bound_or_non_draft_mutation_stays_stale)
+{
+	/* Subcase A: already-bound witness (flags == 0) rejects any round->request mutation. */
+	{
+		BufferTag tag = make_tag(830);
+		ResourceXDecodedFrame request, legacy;
+		ResourceXIntentSlot ticket;
+		ResourceXCallerWitness caller = { 0 };
+		struct StopPcmEntryLayout *entry = NULL;
+		ResourceXCallerWitness draft_unused;
+
+		if (!setup_draft_follower_and_promote(tag, PCM_STATE_N, PCM_STATE_X,
+											  RESOURCE_X_ACQUIRE_RESIDENT, &request, &legacy,
+											  &ticket, &draft_unused, &entry))
+			return;
+		/* Join AFTER bind_acquire so caller holds flags == 0. */
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_caller_observe_exact(
+						 &legacy.common.logical_assertion, 17, 31, 77, &caller),
+					 RESOURCE_X_APPLY_APPLIED);
+		UT_ASSERT_EQ(caller.joined_request.flags, UINT16_C(0));
+		entry->resource_x_bootstrap_round.request.observed_mode = PCM_STATE_S;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_caller_observe_exact(
+						 &legacy.common.logical_assertion, 17, 31, 77, &caller),
+					 RESOURCE_X_APPLY_STALE);
+	}
+
+	/* Subcase B: non-draft caller witness (each draft precondition broken). */
+	for (int bad = 0; bad < 6; bad++) {
+		BufferTag tag = make_tag(831 + bad);
+		ResourceXDecodedFrame request, legacy;
+		ResourceXIntentSlot ticket;
+		ResourceXCallerWitness caller;
+		struct StopPcmEntryLayout *entry = NULL;
+
+		if (!setup_draft_follower_and_promote(tag, PCM_STATE_N, PCM_STATE_X,
+											  RESOURCE_X_ACQUIRE_RESIDENT, &request, &legacy,
+											  &ticket, &caller, &entry))
+			return;
+		switch (bad) {
+		case 0:
+			caller.joined_request.observed_mode = PCM_STATE_S;
+			break;
+		case 1:
+			caller.joined_request.target_mode = PCM_STATE_S;
+			break;
+		case 2:
+			caller.joined_request.base_authority_generation = 1;
+			break;
+		case 3:
+			caller.joined_request.authority_generation = 1;
+			break;
+		case 4:
+			caller.joined_request.outcome = RESOURCE_X_OUTCOME_OK;
+			break;
+		case 5:
+			caller.joined_request.semantic_crc32c = 0x12345678U;
+			break;
+		}
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_caller_observe_exact(
+						 &legacy.common.logical_assertion, 17, 31, 77, &caller),
+					 RESOURCE_X_APPLY_STALE);
+	}
+
+	/* Subcase C: non-promoted field mismatch in round->request. */
+	{
+		BufferTag tag = make_tag(837);
+		ResourceXDecodedFrame request, legacy;
+		ResourceXIntentSlot ticket;
+		ResourceXCallerWitness caller;
+		struct StopPcmEntryLayout *entry = NULL;
+
+		if (!setup_draft_follower_and_promote(tag, PCM_STATE_N, PCM_STATE_X,
+											  RESOURCE_X_ACQUIRE_RESIDENT, &request, &legacy,
+											  &ticket, &caller, &entry))
+			return;
+		caller.joined_request.retain_pi_if_dirty = 1;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_caller_observe_exact(
+						 &legacy.common.logical_assertion, 17, 31, 77, &caller),
+					 RESOURCE_X_APPLY_STALE);
+	}
+}
+
+UT_TEST(test_resource_x_caller_draft_promoted_invalid_acquire_round_stays_stale)
+{
+	/* Subcase A: legacy round (has_acquire_intent == 0) whose flags changed to 0. */
+	{
+		BufferTag tag = make_tag(838);
+		ResourceXAssertion assertion;
+		ResourceXDecodedFrame legacy;
+		ResourceXAcquisitionRef terminal;
+		ResourceXCallerWitness caller = { 0 };
+		struct StopPcmEntryLayout *entry;
+
+		reset_fake_pcm_runtime(4);
+		cluster_node_id = 1;
+		fake_pcm_clock_us = 100;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+					 RESOURCE_X_APPLY_APPLIED);
+		UT_ASSERT(resource_x_assertion_init(&tag, 1, &assertion));
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_step_exact(
+						 &assertion, 0, 17, 31, 77, 51, 61, 9000000, 8900000, 100, 10000, false, 0,
+						 &legacy, &terminal),
+					 RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST);
+		UT_ASSERT_EQ(
+			cluster_pcm_lock_resource_x_caller_observe_exact(&assertion, 17, 31, 77, &caller),
+			RESOURCE_X_APPLY_APPLIED);
+		entry = (struct StopPcmEntryLayout *)hash_search((HTAB *)&fake_pcm_htab_token, &tag,
+														 HASH_FIND, NULL);
+		UT_ASSERT(entry != NULL);
+		entry->resource_x_bootstrap_round.request.flags = 0;
+		UT_ASSERT_EQ(
+			cluster_pcm_lock_resource_x_caller_observe_exact(&assertion, 17, 31, 77, &caller),
+			RESOURCE_X_APPLY_STALE);
+	}
+
+	/* Subcase B: full-E round with corrupted acquire_intent (reservation_token == 0). */
+	{
+		BufferTag tag = make_tag(839);
+		ResourceXDecodedFrame request, legacy;
+		ResourceXIntentSlot ticket;
+		ResourceXCallerWitness caller;
+		struct StopPcmEntryLayout *entry = NULL;
+
+		if (!setup_draft_follower_and_promote(tag, PCM_STATE_N, PCM_STATE_X,
+											  RESOURCE_X_ACQUIRE_RESIDENT, &request, &legacy,
+											  &ticket, &caller, &entry))
+			return;
+		entry->resource_x_bootstrap_round.acquire_intent.reservation_token = 0;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_caller_observe_exact(
+						 &legacy.common.logical_assertion, 17, 31, 77, &caller),
+					 RESOURCE_X_APPLY_STALE);
+	}
+
+	/* Subcase C: full-E round with non-zero flags. */
+	{
+		BufferTag tag = make_tag(840);
+		ResourceXDecodedFrame request, legacy;
+		ResourceXIntentSlot ticket;
+		ResourceXCallerWitness caller;
+		struct StopPcmEntryLayout *entry = NULL;
+
+		uint64 reobserve_before = cluster_pcm_rx_caller_draft_reobserve_count;
+		uint64 reject_before = cluster_pcm_rx_caller_draft_reject_count;
+
+		if (!setup_draft_follower_and_promote(tag, PCM_STATE_N, PCM_STATE_X,
+											  RESOURCE_X_ACQUIRE_RESIDENT, &request, &legacy,
+											  &ticket, &caller, &entry))
+			return;
+		entry->resource_x_bootstrap_round.request.flags
+			= RESOURCE_X_COMMON_FLAG_AUTHORITY_WITH_IMAGE;
+		cluster_trace_tx_identity = true;
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_caller_observe_exact(
+						 &legacy.common.logical_assertion, 17, 31, 77, &caller),
+					 RESOURCE_X_APPLY_STALE);
+		cluster_trace_tx_identity = false;
+		UT_ASSERT_EQ(cluster_pcm_rx_caller_draft_reobserve_count, reobserve_before);
+		UT_ASSERT_EQ(cluster_pcm_rx_caller_draft_reject_count, reject_before + 1);
+	}
+}
+
+/* Prove both at runtime and structurally that sender (bind_acquire), follower
+ * (caller_observe_locked), and creator unsent-retire share one single
+ * pcm_resource_x_promote_draft_request() implementation. */
+UT_TEST(test_resource_x_draft_promote_shared_between_sender_and_follower)
+{
+	BufferTag tag = make_tag(841);
+	ResourceXAssertion assertion;
+	ResourceXDecodedFrame legacy, request, bad_sender;
+	ResourceXAcquisitionRef terminal;
+	ResourceXIntentSlot ticket, rejected_ticket;
+	ResourceXCallerWitness caller = { 0 };
+	ResourceXInstallClaimJoinObservation prepared = { 0 }, issued = { 0 };
+	ResourceXWireReject reject;
+	struct StopPcmEntryLayout *entry;
+	uint8 bytes[RESOURCE_X_ACQUIRE_V3_BYTES];
+	uint16 len = 0;
+	uint64 promote_before, reobserve_before, reject_before;
+	char *source;
+	const char *def1, *def2, *send_fn, *send_end, *follow_fn, *follow_end, *retire_fn, *retire_end;
+
+	reset_fake_pcm_runtime(4);
+	cluster_node_id = 1;
+	fake_pcm_clock_us = 100;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT(resource_x_assertion_init(&tag, 1, &assertion));
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_step_exact(
+					 &assertion, 0, 17, 31, 77, 51, 61, 9000000, 8900000, 100, 10000, false, 0,
+					 &legacy, &terminal),
+				 RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_install_claim_join_observe_exact(
+					 &assertion, 0, 17, 31, 77, 51, 61, &prepared),
+				 RESOURCE_X_APPLY_APPLIED);
+
+	promote_before = cluster_pcm_rx_draft_promote_count;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_caller_observe_exact(&assertion, 17, 31, 77, &caller),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(cluster_pcm_rx_draft_promote_count, promote_before);
+
+	/* Build an S->X acquire frame with wire-sealed non-zero semantic_crc32c so
+	 * all four promoted fields (observed_mode, target_mode, flags, crc) differ
+	 * or seal on bind_acquire. */
+	request = make_resource_x_acquire_request(tag, 1, RESOURCE_X_ACQUIRE_RESIDENT, PCM_STATE_S,
+											  PCM_STATE_X);
+	request.common = legacy.common;
+	request.common.flags = 0;
+	request.common.observed_mode = PCM_STATE_S;
+	request.common.target_mode = PCM_STATE_X;
+	request.common.semantic_crc32c = 0;
+	request.body.acquire_intent.cluster_epoch = 17;
+	UT_ASSERT(cluster_resource_x_wire_encode(RESOURCE_X_MSG_ASSERT_X, &request, bytes,
+											 sizeof(bytes), &len, &reject));
+	UT_ASSERT(
+		cluster_resource_x_wire_decode(RESOURCE_X_MSG_ASSERT_X, bytes, len, &request, &reject));
+	UT_ASSERT(request.common.semantic_crc32c != UINT32_C(0));
+
+	/* Non-promoted field altered: sender rejects through the shared helper. */
+	bad_sender = request;
+	bad_sender.common.retain_pi_if_dirty = 1;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_requester_send_begin_until_exact(
+					 &bad_sender, 0, 1, 101, 9000000, &rejected_ticket),
+				 RESOURCE_X_INTENT_STALE);
+
+	/* 1. Sender bind_acquire calls pcm_resource_x_promote_draft_request (+1). */
+	promote_before = cluster_pcm_rx_draft_promote_count;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_requester_send_begin_until_exact(&request, 0, 1, 101,
+																			  9000000, &ticket),
+				 RESOURCE_X_INTENT_STAGED);
+	UT_ASSERT_EQ(cluster_pcm_rx_draft_promote_count, promote_before + 1);
+	entry = (struct StopPcmEntryLayout *)hash_search((HTAB *)&fake_pcm_htab_token, &tag, HASH_FIND,
+													 NULL);
+	UT_ASSERT(entry != NULL);
+	UT_ASSERT_EQ(entry->resource_x_bootstrap_round.request.observed_mode, PCM_STATE_S);
+	UT_ASSERT_EQ(entry->resource_x_bootstrap_round.request.target_mode, PCM_STATE_X);
+	UT_ASSERT_EQ(entry->resource_x_bootstrap_round.request.flags, UINT16_C(0));
+	UT_ASSERT_EQ(entry->resource_x_bootstrap_round.request.semantic_crc32c,
+				 request.common.semantic_crc32c);
+
+	/* 2. Follower calls the exact same pcm_resource_x_promote_draft_request (+1). */
+	reobserve_before = cluster_pcm_rx_caller_draft_reobserve_count;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_caller_observe_exact(&assertion, 17, 31, 77, &caller),
+				 RESOURCE_X_APPLY_DUPLICATE);
+	UT_ASSERT_EQ(cluster_pcm_rx_draft_promote_count, promote_before + 2);
+	UT_ASSERT_EQ(cluster_pcm_rx_caller_draft_reobserve_count, reobserve_before + 1);
+
+	/* 3. Creator unsent-retire also calls the exact same shared helper. */
+	promote_before = cluster_pcm_rx_draft_promote_count;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_first_fill_retire_unsent_exact(
+					 &prepared, &request.body.acquire_intent, &issued),
+				 RESOURCE_X_APPLY_DUPLICATE);
+	UT_ASSERT(cluster_pcm_rx_draft_promote_count > promote_before);
+	UT_ASSERT_EQ(issued.request.observed_mode, PCM_STATE_S);
+	UT_ASSERT_EQ(issued.request.target_mode, PCM_STATE_X);
+	UT_ASSERT_EQ(issued.request.flags, UINT16_C(0));
+	UT_ASSERT_EQ(issued.request.semantic_crc32c, request.common.semantic_crc32c);
+
+	/* Symmetric non-promoted field mismatch is also rejected on follower side. */
+	reject_before = cluster_pcm_rx_caller_draft_reject_count;
+	caller.joined_request = prepared.request;
+	caller.joined_request.retain_pi_if_dirty = 1;
+	caller.entry_binding_generation = prepared.entry_binding_generation;
+	caller.r4_record_generation = prepared.r4_record_generation;
+	caller.master_node = prepared.master_node;
+	caller.master_ingress_connection_generation = prepared.master_ingress_connection_generation;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_caller_observe_exact(&assertion, 17, 31, 77, &caller),
+				 RESOURCE_X_APPLY_STALE);
+	UT_ASSERT_EQ(cluster_pcm_rx_caller_draft_reject_count, reject_before + 1);
+
+	/* Structural single-source-of-truth check in cluster_pcm_lock.c. */
+	source = read_text_file(PCM_LOCK_SOURCE_PATH);
+	UT_ASSERT_NOT_NULL(source);
+	if (source == NULL)
+		return;
+	def1 = strstr(source, "\npcm_resource_x_promote_draft_request(");
+	UT_ASSERT_NOT_NULL(def1);
+	if (def1 != NULL) {
+		def2 = strstr(def1 + 1, "\npcm_resource_x_promote_draft_request(");
+		UT_ASSERT(def2 == NULL);
+	}
+	send_fn = strstr(source, "\npcm_resource_x_requester_send_begin(");
+	UT_ASSERT_NOT_NULL(send_fn);
+	if (send_fn != NULL) {
+		const char *call;
+
+		send_end = strstr(send_fn + 1, "\nResourceXIntentResult\n");
+		UT_ASSERT_NOT_NULL(send_end);
+		call = strstr(send_fn, "pcm_resource_x_promote_draft_request(");
+		UT_ASSERT(call != NULL && send_end != NULL && call < send_end);
+		call = strstr(send_fn, "acquire_expected.flags = 0;");
+		UT_ASSERT(call == NULL || (send_end != NULL && call > send_end));
+	}
+	follow_fn = strstr(source, "\npcm_resource_x_caller_draft_promoted_locked(");
+	UT_ASSERT_NOT_NULL(follow_fn);
+	if (follow_fn != NULL) {
+		const char *call;
+
+		follow_end = strstr(follow_fn + 1, "\npcm_resource_x_caller_observe_locked(");
+		UT_ASSERT_NOT_NULL(follow_end);
+		call = strstr(follow_fn, "pcm_resource_x_promote_draft_request(");
+		UT_ASSERT(call != NULL && follow_end != NULL && call < follow_end);
+		call = strstr(follow_fn, "expected.flags = 0;");
+		UT_ASSERT(call == NULL || (follow_end != NULL && call > follow_end));
+	}
+	retire_fn = strstr(source, "\ncluster_pcm_lock_resource_x_first_fill_retire_unsent_exact(");
+	UT_ASSERT_NOT_NULL(retire_fn);
+	if (retire_fn != NULL) {
+		const char *call;
+
+		retire_end = strstr(retire_fn + 1, "\nstatic bool\n");
+		call = strstr(retire_fn, "pcm_resource_x_promote_draft_request(");
+		UT_ASSERT(call != NULL && (retire_end == NULL || call < retire_end));
+	}
+	free(source);
+}
+
+UT_TEST(test_resource_x_caller_reobserves_after_clean_entry_retire_absent_and_rebound)
+{
+	BufferTag tag = make_tag(842);
+	ResourceXAssertion assertion;
+	ResourceXDecodedFrame dispatch;
+	ResourceXAcquisitionRef terminal;
+	ResourceXCallerWitness caller_absent = { 0 };
+	ResourceXCallerWitness caller_wait = { 0 };
+	ResourceXCallerWitness caller_rebound = { 0 };
+	ResourceXCallerWitness caller_wait_rebound = { 0 };
+	ResourceXCallerWitness caller_step = { 0 };
+	PcmEntryRef ref;
+	PcmEntryAcquireResult acquire_result;
+	uint64 old_binding;
+	uint64 new_binding;
+
+	reset_fake_pcm_runtime(4);
+	cluster_node_id = 1;
+	fake_pcm_clock_us = 100;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT(resource_x_assertion_init(&tag, 1, &assertion));
+
+	/* Create an ordinary pre-assert round (attempt 1) on non-master node 1 and
+	 * bind five concurrent callers to its original entry binding_generation. */
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_step_caller_exact(
+					 &assertion, 0, 17, 31, 77, 51, 61, 9000000, 8900000, 100, 10000, 0, 0, true,
+					 false, false, 0, &caller_absent, &dispatch, &terminal),
+				 RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST);
+	UT_ASSERT_EQ(dispatch.common.assertion_sequence, UINT64_C(1));
+	UT_ASSERT_EQ(caller_absent.joined_request.assertion_sequence, UINT64_C(1));
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_caller_observe_exact(&assertion, 17, 31, 77, &caller_wait),
+		RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_caller_observe_exact(&assertion, 17, 31, 77, &caller_rebound),
+		RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_caller_observe_exact(&assertion, 17, 31, 77,
+																  &caller_wait_rebound),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_caller_observe_exact(&assertion, 17, 31, 77, &caller_step),
+		RESOURCE_X_APPLY_APPLIED);
+	old_binding = caller_absent.entry_binding_generation;
+	UT_ASSERT(old_binding != 0);
+
+	/* Cleanly cancel attempt 1 (failed_attempt_floor == 0) and retire the empty
+	 * entry via pcm_entry_try_retire_exact. */
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_bootstrap_round_discard_pre_assert_authority_drift_exact(
+			&dispatch, 0, 77, 61, 10000, 9000000, 0, 0),
+		RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT(pcm_entry_try_retire_exact(&tag, old_binding, PCM_RETIRE_REASON_HOLDER_RELEASE));
+	UT_ASSERT(!pcm_entry_ref_acquire(&tag, false, &ref, &acquire_result));
+
+	/* Case A: entry is currently absent from htab. Both caller_observe_exact
+	 * and bootstrap_round_wait_caller_exact must clear the retired witness and
+	 * request reobservation (DUPLICATE) rather than failing with STALE/NOT_FOUND. */
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_caller_observe_exact(&assertion, 17, 31, 77, &caller_absent),
+		RESOURCE_X_APPLY_DUPLICATE);
+	UT_ASSERT_EQ(caller_absent.joined_request.assertion_sequence, UINT64_C(0));
+	UT_ASSERT_EQ(caller_absent.reobserve_attempt, UINT64_C(1));
+	UT_ASSERT_EQ(caller_absent.reobserve_reason, PCM_RX_WAIT_TERMINAL);
+
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_wait_caller_exact(
+					 &assertion, 0, 17, 31, 77, 51, 61, 10000, 9000000, 1, &caller_wait),
+				 RESOURCE_X_APPLY_DUPLICATE);
+	UT_ASSERT_EQ(caller_wait.joined_request.assertion_sequence, UINT64_C(0));
+	UT_ASSERT_EQ(caller_wait.reobserve_attempt, UINT64_C(1));
+	UT_ASSERT_EQ(caller_wait.reobserve_reason, PCM_RX_WAIT_TERMINAL);
+
+	/* Case B: entry is recreated for the same tag with a strictly newer
+	 * binding_generation. Both caller_observe_exact and step_caller_exact must
+	 * reobserve cleanly rather than failing with STALE / FAIL_CLOSED. */
+	UT_ASSERT(pcm_entry_ref_acquire(&tag, true, &ref, &acquire_result));
+	new_binding = ref.binding_generation;
+	UT_ASSERT(new_binding > old_binding);
+	pcm_entry_ref_release(&ref);
+
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_caller_observe_exact(&assertion, 17, 31, 77, &caller_rebound),
+		RESOURCE_X_APPLY_DUPLICATE);
+	UT_ASSERT_EQ(caller_rebound.joined_request.assertion_sequence, UINT64_C(0));
+	UT_ASSERT_EQ(caller_rebound.reobserve_attempt, UINT64_C(1));
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_caller_observe_exact(&assertion, 17, 31, 77, &caller_rebound),
+		RESOURCE_X_APPLY_APPLIED);
+
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_wait_caller_exact(
+					 &assertion, 0, 17, 31, 77, 51, 61, 10000, 9000000, 1, &caller_wait_rebound),
+				 RESOURCE_X_APPLY_DUPLICATE);
+	UT_ASSERT_EQ(caller_wait_rebound.joined_request.assertion_sequence, UINT64_C(0));
+	UT_ASSERT_EQ(caller_wait_rebound.reobserve_attempt, UINT64_C(1));
+	UT_ASSERT_EQ(caller_wait_rebound.reobserve_reason, PCM_RX_WAIT_TERMINAL);
+
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_step_caller_exact(
+					 &assertion, 0, 17, 31, 77, 51, 61, 9000000, 8900000, 200, 10000, 0, 0, true,
+					 true, false, 0, &caller_step, &dispatch, &terminal),
+				 RESOURCE_X_BOOTSTRAP_ROUND_REOBSERVE);
+	UT_ASSERT_EQ(caller_step.joined_request.assertion_sequence, UINT64_C(0));
+	UT_ASSERT_EQ(caller_step.reobserve_attempt, UINT64_C(1));
+}
+
+UT_TEST(test_resource_x_failed_attempt_floor_blocks_live_entry_retire_and_stays_recovery_blocked)
+{
+	BufferTag tag = make_tag(843);
+	ResourceXAssertion assertion;
+	ResourceXDecodedFrame dispatch;
+	ResourceXAcquisitionRef terminal;
+	ResourceXCallerWitness caller = { 0 };
+	struct StopPcmEntryLayout *entry;
+	uint64 old_binding;
+
+	reset_fake_pcm_runtime(4);
+	cluster_node_id = 1;
+	fake_pcm_clock_us = 100;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT(resource_x_assertion_init(&tag, 1, &assertion));
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_step_exact(
+					 &assertion, 0, 17, 31, 77, 51, 61, 9000000, 8900000, 100, 10000, false, 0,
+					 &dispatch, &terminal),
+				 RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_caller_observe_exact(&assertion, 17, 31, 77, &caller),
+				 RESOURCE_X_APPLY_APPLIED);
+	old_binding = caller.entry_binding_generation;
+
+	/* Even if the round phase is EMPTY, a non-zero failed_attempt_floor on a
+	 * live object must never be retired and forgotten. */
+	entry = (struct StopPcmEntryLayout *)hash_search((HTAB *)&fake_pcm_htab_token, &tag, HASH_FIND,
+													 NULL);
+	UT_ASSERT(entry != NULL);
+	if (entry == NULL)
+		return;
+	memset(&entry->resource_x_bootstrap_round, 0, sizeof(entry->resource_x_bootstrap_round));
+	entry->resource_x_bootstrap_round.highest_attempt_floor = 1;
+	entry->resource_x_bootstrap_round.failed_attempt_floor = 1;
+	UT_ASSERT(!pcm_entry_try_retire_exact(&tag, old_binding, PCM_RETIRE_REASON_HOLDER_RELEASE));
+	UT_ASSERT(!pcm_entry_try_retire_exact(&tag, old_binding, PCM_RETIRE_REASON_BOUNDED_RECLAIM));
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_caller_observe_exact(&assertion, 17, 31, 77, &caller),
+				 RESOURCE_X_APPLY_RECOVERY_BLOCKED);
+	UT_ASSERT_EQ(caller.failed_attempt, UINT64_C(1));
+}
+
+UT_TEST(test_resource_x_caller_retired_binding_negative_guards_stay_stale)
+{
+	BufferTag tag = make_tag(844);
+	ResourceXAssertion assertion;
+	ResourceXDecodedFrame dispatch;
+	ResourceXAcquisitionRef terminal;
+	ResourceXCallerWitness base_caller = { 0 };
+	ResourceXCallerWitness bad;
+	ResourceXReconfigToken freeze;
+	PcmEntryRef ref;
+	PcmEntryAcquireResult acquire_result;
+	struct StopPcmEntryLayout *entry;
+	uint64 old_binding;
+	uint64 new_binding;
+
+	reset_fake_pcm_runtime(4);
+	cluster_node_id = 1;
+	fake_pcm_clock_us = 100;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT(resource_x_assertion_init(&tag, 1, &assertion));
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_step_caller_exact(
+					 &assertion, 0, 17, 31, 77, 51, 61, 9000000, 8900000, 100, 10000, 0, 0, true,
+					 false, false, 0, &base_caller, &dispatch, &terminal),
+				 RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST);
+	UT_ASSERT_EQ(base_caller.joined_request.assertion_sequence, UINT64_C(1));
+	old_binding = base_caller.entry_binding_generation;
+	UT_ASSERT_EQ(
+		cluster_pcm_lock_resource_x_bootstrap_round_discard_pre_assert_authority_drift_exact(
+			&dispatch, 0, 77, 61, 10000, 9000000, 0, 0),
+		RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT(pcm_entry_try_retire_exact(&tag, old_binding, PCM_RETIRE_REASON_HOLDER_RELEASE));
+
+	/* Negative 1 (absent): forged future binding_generation >= next_binding_generation. */
+	bad = base_caller;
+	bad.entry_binding_generation = old_binding + 1;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_caller_observe_exact(&assertion, 17, 31, 77, &bad),
+				 RESOURCE_X_APPLY_STALE);
+	UT_ASSERT_EQ(bad.joined_request.assertion_sequence, UINT64_C(1));
+
+	/* Negative 2 (absent): dropped/retired object via KO stays STALE. */
+	bad = base_caller;
+	cluster_shared_config = true;
+	cluster_interconnect_tier = CLUSTER_IC_TIER_1;
+	object_drop_retired = true;
+	object_drop_locator = BufTagGetRelFileLocator(&tag);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_caller_observe_exact(&assertion, 17, 31, 77, &bad),
+				 RESOURCE_X_APPLY_STALE);
+	UT_ASSERT_EQ(bad.joined_request.assertion_sequence, UINT64_C(1));
+	object_drop_retired = false;
+	cluster_shared_config = false;
+
+	/* Recreate entry at new_binding > old_binding. */
+	UT_ASSERT(pcm_entry_ref_acquire(&tag, true, &ref, &acquire_result));
+	new_binding = ref.binding_generation;
+	entry = (struct StopPcmEntryLayout *)ref.entry;
+	pcm_entry_ref_release(&ref);
+
+	/* Negative 3 (rebound): forged future binding_generation > new_binding. */
+	bad = base_caller;
+	bad.entry_binding_generation = new_binding + 1;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_caller_observe_exact(&assertion, 17, 31, 77, &bad),
+				 RESOURCE_X_APPLY_STALE);
+	UT_ASSERT_EQ(bad.joined_request.assertion_sequence, UINT64_C(1));
+
+	/* Negative 4 (rebound): R4 gate closed rejects retired-binding reobserve. */
+	bad = base_caller;
+	UT_ASSERT(cluster_resource_x_reconfig_cutover_begin_native_exact(&freeze));
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_caller_observe_exact(&assertion, 17, 31, 77, &bad),
+				 RESOURCE_X_APPLY_STALE);
+	UT_ASSERT_EQ(bad.joined_request.assertion_sequence, UINT64_C(1));
+
+	/* Negative 5 (rebound): entry->binding_generation corrupted out of sync with slot. */
+	bad = base_caller;
+	entry->binding_generation = new_binding + 1;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_caller_observe_exact(&assertion, 17, 31, 77, &bad),
+				 RESOURCE_X_APPLY_STALE);
+	entry->binding_generation = new_binding;
+}
+
+UT_TEST(test_resource_x_target_install_downgrade_to_s_and_successor_t1_reobserve)
+{
+	BufferTag tag = make_tag(299);
+	ResourceXAssertion assertion;
+	ResourceXDecodedFrame request;
+	ResourceXDecodedFrame ack;
+	ResourceXDecodedFrame assert_frame;
+	ResourceXDecodedFrame successor_block;
+	ResourceXAcquisitionRef ref;
+	ResourceXAcquisitionRef successor_ref;
+	ResourceXAcquisitionRef terminal_ref;
+	ResourceXBufferInstallProof install;
+	ResourceXBufferActivationProof activation;
+	ResourceXBootstrapRoundAction action;
+	ResourceXTargetInstallContinuation follow;
+	ResourceXTargetInstallContinuation revoke_follow;
+	ResourceXTargetInstallContinuation mutated;
+	ResourceXTargetInstallFollowState state;
+	ResourceXTerminalXLineage lineage;
+	ResourceXLocalOwnerHandle revoke;
+	ClusterPcmOwnSnapshot observed;
+	ClusterPcmOwnSnapshot changed;
+	ResourceXCallerWitness caller = { 0 };
+	BufferTag retired_tag = make_tag(300);
+	BufferTag failed_tag = make_tag(301);
+	ResourceXAssertion retired_assertion;
+	ResourceXAssertion failed_assertion;
+	ResourceXTargetInstallContinuation retired_follow;
+	ResourceXTargetInstallContinuation failed_follow;
+
+	reset_fake_pcm_runtime(4);
+	cluster_node_id = 1;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT(resource_x_assertion_init(&tag, 1, &assertion));
+	action = cluster_pcm_lock_resource_x_bootstrap_round_step_exact(
+		&assertion, 0, 17, 31, 77, 51, 61, UINT64_C(10000000), UINT64_C(10000000) - UINT64_C(100),
+		UINT64_C(100), UINT64_C(50), false, 0, &request, &terminal_ref);
+	UT_ASSERT_EQ(action, RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST);
+	ack = make_resource_x_bootstrap_ack_values(&request, UINT64_C(9), UINT32_C(71));
+	action = cluster_pcm_lock_resource_x_bootstrap_round_accept_ack_exact(
+		&ack, 0, 61, 77, UINT64_C(110), &assert_frame);
+	UT_ASSERT_EQ(action, RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_ASSERT);
+	ref = make_resource_x_acquisition_ref(tag, 1, 17, 1);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_t1_grant_exact(&ref), RESOURCE_X_APPLY_APPLIED);
+
+	memset(&observed, 0, sizeof(observed));
+	observed.tag = tag;
+	observed.pcm_state = (uint8)PCM_STATE_N;
+	observed.flags = PCM_OWN_FLAG_GRANT_PENDING;
+	observed.generation = 0;
+	observed.reservation_token = 12;
+	observed.semantic_buf_state = BM_TAG_VALID | BM_VALID;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_install_claim_bind_t1_exact(&ref, &observed),
+				 RESOURCE_X_APPLY_APPLIED);
+	memset(&follow, 0, sizeof(follow));
+	state = cluster_pcm_lock_resource_x_bootstrap_round_target_install_capture_exact(
+		&assertion, 0, 17, 31, 77, 51, 61, UINT64_C(50), UINT64_C(9000000), &observed, &follow);
+	UT_ASSERT_EQ(state, RESOURCE_X_TARGET_INSTALL_INFLIGHT);
+	UT_ASSERT(follow.valid);
+
+	memset(&install, 0, sizeof(install));
+	install.ownership_generation = 1;
+	install.writer_activation_token = 12;
+	install.resource_x_activation_generation = 1;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_requester_apply_exact(&ref, &install),
+				 RESOURCE_X_APPLY_APPLIED);
+	memset(&activation, 0, sizeof(activation));
+	activation.ownership_generation = 1;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_requester_activate_exact(&ref, &activation),
+				 RESOURCE_X_APPLY_APPLIED);
+	/* 0. Ordinary joined T3 publishes TERMINAL_X_CACHED atomically under
+	 * entry_lock, so ASSERT_DISPATCHED + PCM_RX_REF_RETIRED_EXACT without
+	 * terminal publication must stay fail-closed (RECOVERY_BLOCKED). */
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_target_install_wait_exact(
+					 &follow, RESOURCE_X_TARGET_INSTALL_INFLIGHT, 50),
+				 RESOURCE_X_APPLY_RECOVERY_BLOCKED);
+	UT_ASSERT_EQ(fake_cv_sleep_count, 0);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_publish_terminal_exact(
+					 &ref, 31, 77, 1, 10, UINT64_C(120)),
+				 RESOURCE_X_APPLY_APPLIED);
+
+	/* 1. Legal X(1) -> S(2) downgrade with newer token is PREUSE_RETRY,
+	 * both while the local revoke owner is active and after it releases. */
+	successor_block = make_resource_x_master_frame(RESOURCE_X_WIRE_BLOCK_TO_N, tag, 2, 1);
+	successor_block.payload_bytes = RESOURCE_X_CONTROL_V1_BYTES;
+	successor_block.common.base_authority_generation = UINT64_C(10);
+	successor_block.common.authority_generation = UINT64_C(10);
+	successor_block.common.assertion_sequence = UINT64_C(42);
+	successor_block.common.ordered_lane = 0;
+	successor_block.common.observed_mode = (uint8)PCM_STATE_X;
+	successor_block.common.target_mode = (uint8)PCM_STATE_N;
+	successor_block.common.source_candidate = 1;
+	successor_block.common.retain_pi_if_dirty = 1;
+	memset(&lineage, 0, sizeof(lineage));
+	memset(&revoke, 0, sizeof(revoke));
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_terminal_x_revoke_claim_exact(
+					 &successor_block, 0, 77, 1, 12, 8, UINT64_C(200), &lineage, &revoke),
+				 RESOURCE_X_APPLY_APPLIED);
+
+	/* Capture a revoke-token receipt during X+REVOKING, then observe S(2). */
+	observed.pcm_state = (uint8)PCM_STATE_X;
+	observed.flags = PCM_OWN_FLAG_REVOKING;
+	observed.generation = 1;
+	observed.reservation_token = 13;
+	memset(&revoke_follow, 0, sizeof(revoke_follow));
+	state = cluster_pcm_lock_resource_x_bootstrap_round_target_install_capture_exact(
+		&assertion, 0, 17, 31, 77, 51, 61, UINT64_C(50), UINT64_C(9000000), &observed,
+		&revoke_follow);
+	UT_ASSERT_EQ(state, RESOURCE_X_TARGET_INSTALL_PREUSE_RETRY);
+	UT_ASSERT((revoke_follow.capture_flags & RESOURCE_X_TARGET_INSTALL_CAPTURE_REVOKE_TOKEN) != 0);
+
+	observed.pcm_state = (uint8)PCM_STATE_S;
+	observed.flags = 0;
+	observed.generation = 2;
+	observed.reservation_token = 13;
+	assert_resource_x_target_install_follow_state(&follow, &observed,
+												  RESOURCE_X_TARGET_INSTALL_PREUSE_RETRY);
+	assert_resource_x_target_install_follow_state(&revoke_follow, &observed,
+												  RESOURCE_X_TARGET_INSTALL_PREUSE_RETRY);
+
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_terminal_x_revoke_release_exact(&revoke),
+				 RESOURCE_X_APPLY_APPLIED);
+	assert_resource_x_target_install_follow_state(&follow, &observed,
+												  RESOURCE_X_TARGET_INSTALL_PREUSE_RETRY);
+	assert_resource_x_target_install_follow_state(&revoke_follow, &observed,
+												  RESOURCE_X_TARGET_INSTALL_PREUSE_RETRY);
+
+	/* Negative checks on X -> S downgrade: IO error, non-adjacent S(3),
+	 * and unflagged same-token S(2) must still refuse. */
+	changed = observed;
+	changed.semantic_buf_state |= BM_IO_ERROR;
+	assert_resource_x_target_install_follow_state(&follow, &changed,
+												  RESOURCE_X_TARGET_INSTALL_RECOVERY_BLOCKED);
+	assert_resource_x_target_install_follow_state(&revoke_follow, &changed,
+												  RESOURCE_X_TARGET_INSTALL_RECOVERY_BLOCKED);
+	changed = observed;
+	changed.generation = 3;
+	memset(&terminal_ref, 0x7f, sizeof(terminal_ref));
+	state = cluster_pcm_lock_resource_x_bootstrap_round_target_install_classify_exact(
+		&follow, &changed, &terminal_ref);
+	UT_ASSERT(state != RESOURCE_X_TARGET_INSTALL_PREUSE_RETRY
+			  && state != RESOURCE_X_TARGET_INSTALL_RESAMPLE
+			  && state != RESOURCE_X_TARGET_INSTALL_TERMINAL);
+	UT_ASSERT_EQ(terminal_ref.acquisition_generation, UINT64_C(0));
+	mutated = revoke_follow;
+	mutated.capture_flags = 0;
+	state = cluster_pcm_lock_resource_x_bootstrap_round_target_install_classify_exact(
+		&mutated, &observed, &terminal_ref);
+	UT_ASSERT(state != RESOURCE_X_TARGET_INSTALL_PREUSE_RETRY
+			  && state != RESOURCE_X_TARGET_INSTALL_RESAMPLE
+			  && state != RESOURCE_X_TARGET_INSTALL_TERMINAL);
+
+	/* 2. A newer same-formation T1 active alongside the retained terminal cover
+	 * invalidates an ordinary INFLIGHT receipt for both classify and wait. */
+	observed.pcm_state = (uint8)PCM_STATE_X;
+	observed.flags = 0;
+	observed.generation = 1;
+	observed.reservation_token = 12;
+	successor_ref = make_resource_x_acquisition_ref(tag, 1, 17, 2);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_t1_grant_exact(&successor_ref),
+				 RESOURCE_X_APPLY_APPLIED);
+	assert_resource_x_target_install_follow_state(&follow, &observed,
+												  RESOURCE_X_TARGET_INSTALL_RESAMPLE);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_target_install_wait_exact(
+					 &follow, RESOURCE_X_TARGET_INSTALL_INFLIGHT, 50),
+				 RESOURCE_X_APPLY_DUPLICATE);
+	UT_ASSERT_EQ(fake_cv_sleep_count, 0);
+
+	/* Negative checks on successor-T1 coexistence: IO error, direct-init,
+	 * mismatched formation/session/binding, failed floor, and FAILED_CLOSED
+	 * must still refuse. */
+	changed = observed;
+	changed.semantic_buf_state |= BM_IO_ERROR;
+	assert_resource_x_target_install_follow_state(&follow, &changed,
+												  RESOURCE_X_TARGET_INSTALL_RECOVERY_BLOCKED);
+	mutated = follow;
+	mutated.capture_flags |= RESOURCE_X_TARGET_INSTALL_CAPTURE_DIRECT_INIT;
+	assert_resource_x_target_install_follow_state(&mutated, &observed,
+												  RESOURCE_X_TARGET_INSTALL_STALE);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_target_install_wait_exact(
+					 &mutated, RESOURCE_X_TARGET_INSTALL_INFLIGHT, 50),
+				 RESOURCE_X_APPLY_STALE);
+	mutated = follow;
+	mutated.resource_formation++;
+	assert_resource_x_target_install_follow_state(&mutated, &observed,
+												  RESOURCE_X_TARGET_INSTALL_STALE);
+	mutated = follow;
+	mutated.master_session_incarnation++;
+	assert_resource_x_target_install_follow_state(&mutated, &observed,
+												  RESOURCE_X_TARGET_INSTALL_STALE);
+	mutated = follow;
+	mutated.entry_binding_generation++;
+	assert_resource_x_target_install_follow_state(&mutated, &observed,
+												  RESOURCE_X_TARGET_INSTALL_STALE);
+
+	/* 3. Real retired round: clean snapshot -> RESAMPLE, BM_IO_ERROR -> RECOVERY_BLOCKED. */
+	reset_fake_pcm_runtime(4);
+	cluster_node_id = 1;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
+				 RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT(resource_x_assertion_init(&retired_tag, 1, &retired_assertion));
+	complete_install_observer_cycle(&retired_assertion, 0, &retired_follow, &caller, &observed);
+	if (ut_current_failed)
+		return;
+	changed = observed;
+	changed.semantic_buf_state &= ~BM_IO_ERROR;
+	assert_resource_x_target_install_follow_state(&retired_follow, &changed,
+												  RESOURCE_X_TARGET_INSTALL_RESAMPLE);
+	changed.semantic_buf_state |= BM_IO_ERROR;
+	assert_resource_x_target_install_follow_state(&retired_follow, &changed,
+												  RESOURCE_X_TARGET_INSTALL_RECOVERY_BLOCKED);
+
+	/* 4. Real FAILED_CLOSED round (sets failed_attempt_floor via real ingress
+	 * drift): both classify and INFLIGHT wait must stay RECOVERY_BLOCKED. */
+	UT_ASSERT(resource_x_assertion_init(&failed_tag, 1, &failed_assertion));
+	action = cluster_pcm_lock_resource_x_bootstrap_round_step_exact(
+		&failed_assertion, 0, 17, 31, 77, 51, 61, UINT64_C(10000000),
+		UINT64_C(10000000) - UINT64_C(100), UINT64_C(100), UINT64_C(50), false, 0, &request,
+		&terminal_ref);
+	UT_ASSERT_EQ(action, RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST);
+	ack = make_resource_x_bootstrap_ack_values(&request, UINT64_C(9), UINT32_C(71));
+	action = cluster_pcm_lock_resource_x_bootstrap_round_accept_ack_exact(
+		&ack, 0, 61, 77, UINT64_C(110), &assert_frame);
+	UT_ASSERT_EQ(action, RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_ASSERT);
+	ref = make_resource_x_acquisition_ref(failed_tag, 1, 17, request.common.assertion_sequence);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_t1_grant_exact(&ref), RESOURCE_X_APPLY_APPLIED);
+	memset(&observed, 0, sizeof(observed));
+	observed.tag = failed_tag;
+	observed.pcm_state = (uint8)PCM_STATE_N;
+	observed.flags = PCM_OWN_FLAG_GRANT_PENDING;
+	observed.generation = 0;
+	observed.reservation_token = 12;
+	observed.semantic_buf_state = BM_TAG_VALID | BM_VALID;
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_install_claim_bind_t1_exact(&ref, &observed),
+				 RESOURCE_X_APPLY_APPLIED);
+	memset(&failed_follow, 0, sizeof(failed_follow));
+	state = cluster_pcm_lock_resource_x_bootstrap_round_target_install_capture_exact(
+		&failed_assertion, 0, 17, 31, 77, 51, 61, UINT64_C(50), UINT64_C(9000000), &observed,
+		&failed_follow);
+	UT_ASSERT_EQ(state, RESOURCE_X_TARGET_INSTALL_INFLIGHT);
+	action = cluster_pcm_lock_resource_x_bootstrap_round_accept_ack_exact(
+		&ack, 0, 62, 77, UINT64_C(120), &assert_frame);
+	UT_ASSERT_EQ(action, RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED);
+	assert_resource_x_target_install_follow_state(&failed_follow, &observed,
+												  RESOURCE_X_TARGET_INSTALL_RECOVERY_BLOCKED);
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_target_install_wait_exact(
+					 &failed_follow, RESOURCE_X_TARGET_INSTALL_INFLIGHT, 50),
+				 RESOURCE_X_APPLY_RECOVERY_BLOCKED);
+}
+
 int
 main(void)
 {
 	setvbuf(stdout, NULL, _IOLBF, 0);
-	UT_PLAN(417);
+	UT_PLAN(432);
 	/* Observe the actual startup state before any runtime fixture overrides
 	 * the postmaster GUC or initializes shared PCM state and counters. */
 	UT_RUN(test_pcm_grd_max_entries_default_is_minus_one);
@@ -27602,6 +28838,7 @@ main(void)
 	UT_RUN(test_nonshared_legacy_grant_keeps_original_behavior);
 	UT_RUN(test_pi_storage_cut_tracks_n_s_and_rejects_changed_authority);
 	UT_RUN(test_queued_acquire_publishes_disk_after_storage_or_structural_PI_retirement);
+	UT_RUN(test_space_canonical_pi_waiter_wakes_writeback_once);
 	UT_RUN(test_pi_storage_cut_allows_waiting_storage_x_without_grant);
 	UT_RUN(test_pi_write_master_refuses_later_handoff_and_pending);
 	UT_RUN(test_structural_master_completion_retires_only_the_exact_local_set);
@@ -27829,6 +29066,21 @@ main(void)
 	UT_RUN(test_complete_request_existing_legacy_physical_owner_cannot_be_replaced);
 	UT_RUN(test_complete_request_wire_corruption_before_claim_preserves_legacy_owner);
 	UT_RUN(test_complete_request_reconfiguration_preserves_semantic_debt_after_physical_callback);
+	UT_RUN(test_resource_x_caller_draft_promoted_n_to_x_reobserves);
+	UT_RUN(test_resource_x_caller_draft_promoted_s_to_x_reobserves);
+	UT_RUN(test_resource_x_caller_draft_promoted_n_to_s_and_resident_s_reobserves);
+	UT_RUN(test_resource_x_caller_draft_promoted_terminal_x_cached_reobserves);
+	UT_RUN(test_resource_x_caller_draft_promoted_failed_round_stays_recovery_blocked);
+	UT_RUN(test_resource_x_caller_draft_promoted_binding_generation_change_stays_stale);
+	UT_RUN(test_resource_x_caller_draft_promoted_lineage_drift_stays_stale);
+	UT_RUN(test_resource_x_caller_bound_or_non_draft_mutation_stays_stale);
+	UT_RUN(test_resource_x_caller_draft_promoted_invalid_acquire_round_stays_stale);
+	UT_RUN(test_resource_x_draft_promote_shared_between_sender_and_follower);
+	UT_RUN(test_resource_x_caller_reobserves_after_clean_entry_retire_absent_and_rebound);
+	UT_RUN(
+		test_resource_x_failed_attempt_floor_blocks_live_entry_retire_and_stays_recovery_blocked);
+	UT_RUN(test_resource_x_caller_retired_binding_negative_guards_stay_stale);
+	UT_RUN(test_resource_x_target_install_downgrade_to_s_and_successor_t1_reobserve);
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;
 }

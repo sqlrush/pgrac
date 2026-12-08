@@ -245,7 +245,9 @@ typedef enum ClusterControlRootResult {
 	/* Valid historical input that this shared recovery profile cannot consume. */
 	CLUSTER_CONTROL_ROOT_PROFILE_UNSUPPORTED = 29,
 	/* No operation admitted and no ROOT mutation; retry outside all holds. */
-	CLUSTER_CONTROL_ROOT_ADMISSION_PENDING = 30
+	CLUSTER_CONTROL_ROOT_ADMISSION_PENDING = 30,
+	/* Transient WALR-S lock contention after CF-S release; retry outside holds. */
+	CLUSTER_CONTROL_ROOT_WALR_UNAVAILABLE = 31
 } ClusterControlRootResult;
 
 typedef struct ClusterControlRootMigrationImage {

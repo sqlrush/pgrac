@@ -325,12 +325,12 @@ ok(defined $postgres_bin && -x $postgres_bin,
 
 
 # ============================================================
-# §M  error injection 191 injection points + 7 fault types (6 tests)
+# Section M: error injection 195 injection points + 7 fault types (6 tests)
 # ============================================================
 
 is($node->safe_psql('postgres',
 		'SELECT count(*) FROM pg_stat_cluster_injections'),
-	'191', 'M1 191 injection points including extension and write-before-data hooks');
+	'195', 'M1 195 injection points including extension and write-before-data hooks');
 
 is($node->safe_psql('postgres',
 		q{SELECT string_agg(name, ',' ORDER BY name) FROM pg_stat_cluster_injections WHERE name LIKE 'cluster-init-%'}),
@@ -360,8 +360,8 @@ ok( $node->safe_psql(
 		'postgres',
 		q{SELECT count(DISTINCT key) FROM pg_cluster_state
 		   WHERE category='inject' AND (key LIKE '%.fault_type' OR key LIKE '%.hits')}
-	) eq '382',
-	'M5 inject category has 191×2 = 382 sub-keys (.fault_type + .hits)');
+	) eq '390',
+	'M5 inject category has 195*2 = 390 sub-keys (.fault_type + .hits)');
 
 is($node->get_cluster_state_value('inject', 'armed_count'),
 	'0', 'M6 inject.armed_count starts at 0 in fresh backend');
@@ -409,9 +409,21 @@ is($node->safe_psql('postgres',
 	join(',', sort @state_categories),
 	'O2 pg_cluster_state has all 71 categories, including lifecycle, normal start, cleaner workers and tracing');
 
-is($node->safe_psql('postgres',
-		q{SELECT count(*) FROM pg_cluster_state WHERE value IS NULL}),
-	'0', 'O3 no NULL values in pg_cluster_state (NOT NULL contract)');
+my $debug_assertions = $node->safe_psql('postgres', 'SHOW debug_assertions');
+if ($debug_assertions eq 'on')
+{
+	is($node->safe_psql('postgres',
+			q{SELECT count(*) FROM pg_cluster_state WHERE value IS NULL}),
+		'0', 'O3 no NULL values in pg_cluster_state in assert build');
+}
+else
+{
+	is($node->safe_psql('postgres',
+			q{SELECT string_agg(category || '.' || key, ',' ORDER BY category, key)
+			    FROM pg_cluster_state WHERE value IS NULL}),
+		'tt_status.self_consumer_hit_count',
+		'O3 pg_cluster_state NULL values in non-assert build are exclusively tt_status.self_consumer_hit_count');
+}
 
 # spec-5.56 D8: lifecycle counter existence + default GUC (Part B off by default).
 is($node->safe_psql('postgres',

@@ -1,22 +1,4 @@
-/*-------------------------------------------------------------------------
- *
- * cluster_pcm_decision.h
- *	  Classify Resource-X acquisition preconditions.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/include/cluster/cluster_pcm_decision.h
- *
- * NOTES
- *	  Process-local classification of an unmet Resource-X precondition.
- *
- *-------------------------------------------------------------------------
- */
+/* Process-local classification of an unmet Resource-X precondition. */
 #ifndef CLUSTER_PCM_DECISION_H
 #define CLUSTER_PCM_DECISION_H
 
